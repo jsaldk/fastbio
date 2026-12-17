@@ -1,0 +1,39 @@
+[package]
+name = "alphasurf-fast"
+version = "0.1.0"
+edition = "2021"
+description = "Pure Rust + C + CUDA high-throughput AlphaSurf protein surface encoder (continuous and discrete outputs)"
+license = "Apache-2.0"
+
+[lib]
+name = "alphasurf_fast"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "alphasurf-fast"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+bytemuck = "1.25"
+clap = { version = "4.6", features = ["derive", "env"] }
+crc32fast = "1.5"
+crossbeam-channel = "0.5"
+flate2 = "1.1"
+half = "2.7"
+libc = "0.2"
+libloading = "0.8"
+md-5 = "0.10"
+memmap2 = "0.9"
+rayon = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[build-dependencies]
+cc = "1.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

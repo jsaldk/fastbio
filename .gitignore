@@ -1,0 +1,27 @@
+# Build outputs
+target/
+dist/
+*.so
+*.o
+*.a
+*.dylib
+
+# Model weights, caches, and large data
+*.slae
+*.asurf
+*.ezm
+*.sp6
+*.catasub
+*.npy
+*.npz
+*.pt
+*.pth
+*.safetensors
+*.ckpt
+
+# Python & misc
+__pycache__/
+*.pyc
+.pytest_cache/
+logs/
+.DS_Store

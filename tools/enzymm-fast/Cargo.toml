@@ -1,0 +1,35 @@
+[package]
+name = "enzymm-fast"
+version = "0.1.0"
+edition = "2021"
+description = "Pure Rust + C + CUDA SIMD-accelerated rewrite of EnzyMM (M-CSA 3D geometric catalytic motif matching)"
+license = "MIT"
+
+[lib]
+name = "enzymm_fast"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "enzymm-fast"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.6", features = ["derive", "env"] }
+flate2 = "1.1"
+libc = "0.2"
+libloading = "0.8"
+memchr = "2.7"
+rayon = "1.11"
+rustc-hash = "2.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[build-dependencies]
+cc = "1.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

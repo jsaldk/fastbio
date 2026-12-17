@@ -1,0 +1,30 @@
+[package]
+name = "plmc-cuda"
+version = "0.1.0"
+edition = "2021"
+description = "Pure Rust + C + CUDA exact-parity rewrite of PLMC (Potts-model pseudolikelihood L-BFGS direct-coupling coevolution on MSAs)"
+license = "MIT"
+
+[lib]
+name = "plmc_cuda"
+path = "src/lib.rs"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "plmc-cuda"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+flate2 = "1.1"
+libc = "0.2"
+libloading = "0.8"
+rayon = "1.11"
+
+[build-dependencies]
+cc = "1.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

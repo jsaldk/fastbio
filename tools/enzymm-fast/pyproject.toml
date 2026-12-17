@@ -1,0 +1,12 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "enzymm-fast"
+version = "0.1.0"
+description = "Drop-in Python wrapper for enzymm-fast (Rust + C + CUDA M-CSA 3D geometric motif matcher)"
+requires-python = ">=3.9"
+
+[tool.setuptools.packages.find]
+where = ["python"]

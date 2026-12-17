@@ -1,0 +1,43 @@
+[package]
+name = "slae-fast"
+version = "0.2.0"
+edition = "2021"
+description = "Pure Rust + C + CUDA high-throughput SLAE protein structure encoder (continuous and discrete outputs)"
+license = "Apache-2.0"
+
+[lib]
+name = "slae_fast"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "slae-fast"
+path = "src/main.rs"
+
+[features]
+default = ["openblas"]
+openblas = []
+
+[dependencies]
+anyhow = "1.0"
+bytemuck = "1.25"
+clap = { version = "4.6", features = ["derive", "env"] }
+crossbeam-channel = "0.5"
+flate2 = "1.1"
+half = "2.7"
+libc = "0.2"
+libloading = "0.8"
+matrixmultiply = "0.3"
+md-5 = "0.10"
+memmap2 = "0.9"
+rayon = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[build-dependencies]
+cc = "1.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
