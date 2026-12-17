@@ -1,0 +1,12 @@
+[package]
+name = "fastbio"
+version = "0.1.0"
+edition = "2021"
+description = "Unified zero-dependency CLI for fastbio (Rust + C + CUDA bio kernels)"
+license = "MIT"
+
+[[bin]]
+name = "fastbio"
+path = "src/main.rs"
+
+[dependencies]

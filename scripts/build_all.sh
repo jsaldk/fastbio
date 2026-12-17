@@ -5,7 +5,27 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_BIN="$ROOT/dist/bin"
 mkdir -p "$DIST_BIN"
 
-TOOLS=(slae-fast catapro-fast enzymm-fast plmc-cuda alphasurf-fast)
+CPU_ONLY=0
+SELECTED=()
+for arg in "$@"; do
+  if [ "$arg" = "--cpu-only" ]; then
+    CPU_ONLY=1
+  else
+    SELECTED+=("$arg")
+  fi
+done
+
+echo "=== Building fastbio unified CLI ==="
+(cd "$ROOT/cli" && cargo build --release)
+CLI_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/cli/target}"
+cp "$CLI_TARGET_DIR/release/fastbio" "$DIST_BIN/fastbio"
+
+ALL_TOOLS=(slae-fast catapro-fast enzymm-fast plmc-cuda alphasurf-fast)
+if [ "${#SELECTED[@]}" -eq 0 ]; then
+  TOOLS=("${ALL_TOOLS[@]}")
+else
+  TOOLS=("${SELECTED[@]}")
+fi
 
 for tool in "${TOOLS[@]}"; do
   echo "=== Building $tool (Rust + C CPU backends) ==="
@@ -18,7 +38,7 @@ for tool in "${TOOLS[@]}"; do
   fi
 done
 
-if command -v nvcc >/dev/null 2>&1; then
+if [ "$CPU_ONLY" -eq 0 ] && command -v nvcc >/dev/null 2>&1; then
   echo "=== nvcc detected: building optional CUDA shared libraries ==="
   ARCH_FLAGS="${FASTBIO_CUDA_ARCHS:--gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90,code=sm_90}"
   build_cuda() {
@@ -29,13 +49,17 @@ if command -v nvcc >/dev/null 2>&1; then
       -I "$ROOT/tools/$tool/csrc" "$ROOT/tools/$tool/csrc/$cu" \
       -o "$DIST_BIN/$out" $libs
   }
-  build_cuda slae-fast      slae_cuda.cu      libslae_cuda.so      "-lcublasLt -lcublas"
-  build_cuda catapro-fast   catapro_cuda.cu   libcatapro_cuda.so   "-lcublasLt -lcublas"
-  build_cuda enzymm-fast    enzymm_cuda.cu    libenzymm_cuda.so    ""
-  build_cuda plmc-cuda      plmc_cuda.cu      libplmc_cuda.so      "-lcublasLt -lcublas"
-  build_cuda alphasurf-fast alphasurf_cuda.cu libalphasurf_cuda.so "-lcublasLt -lcublas"
+  for tool in "${TOOLS[@]}"; do
+    case "$tool" in
+      slae-fast)      build_cuda slae-fast      slae_cuda.cu      libslae_cuda.so      "-lcublasLt -lcublas" ;;
+      catapro-fast)   build_cuda catapro-fast   catapro_cuda.cu   libcatapro_cuda.so   "-lcublasLt -lcublas" ;;
+      enzymm-fast)    build_cuda enzymm-fast    enzymm_cuda.cu    libenzymm_cuda.so    "" ;;
+      plmc-cuda)      build_cuda plmc-cuda      plmc_cuda.cu      libplmc_cuda.so      "-lcublasLt -lcublas" ;;
+      alphasurf-fast) build_cuda alphasurf-fast alphasurf_cuda.cu libalphasurf_cuda.so "-lcublasLt -lcublas" ;;
+    esac
+  done
 else
-  echo "=== nvcc not found on PATH: built CPU-only binaries (CUDA .so skipped) ==="
+  echo "=== Built CPU binaries (CUDA .so skipped) ==="
 fi
 
 echo "Done. Installed artifacts in $DIST_BIN:"

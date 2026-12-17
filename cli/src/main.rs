@@ -1,0 +1,814 @@
+use std::env;
+use std::fs;
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
+use std::process::{self, Command, Stdio};
+
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+struct BenchRow {
+    backend: &'static str,
+    throughput: &'static str,
+    speedup: &'static str,
+    parity: &'static str,
+    vram: &'static str,
+}
+
+struct ToolSpec {
+    name: &'static str,
+    alias: &'static str,
+    dir: &'static str,
+    cuda_so: &'static str,
+    cuda_cu_file: &'static str,
+    cuda_libs: &'static [&'static str],
+    upstream: &'static str,
+    summary: &'static str,
+    peak_throughput: &'static str,
+    peak_speedup: &'static str,
+    exact_parity: &'static str,
+    vram: &'static str,
+    weights_hint: &'static str,
+    cache_subdir: &'static str,
+    example_cmd: &'static str,
+    benchmarks: &'static [BenchRow],
+}
+
+const TOOLS: &[ToolSpec] = &[
+    ToolSpec {
+        name: "slae-fast",
+        alias: "slae",
+        dir: "tools/slae-fast",
+        cuda_so: "libslae_cuda.so",
+        cuda_cu_file: "slae_cuda.cu",
+        cuda_libs: &["-lcublasLt", "-lcublas"],
+        upstream: "SLAE (local atomic structure encoder)",
+        summary: "Continuous (BF16/FP32) + discrete (code64/k512) protein structure encoder",
+        peak_throughput: "39,382 res/s",
+        peak_speedup: "480-1,005x CPU / 8.1x GPU",
+        exact_parity: "100.00% code64 (fp16/fp32)",
+        vram: "0.64 GB",
+        weights_hint: "Export upstream SLAE .ckpt via tools/slae-fast/tools/export_weights.py -> ~/.cache/fastbio/slae-fast/autoencoder.slae",
+        cache_subdir: "slae-fast",
+        example_cmd: "fastbio slae encode --weights ~/.cache/fastbio/slae-fast/autoencoder.slae --out ./out structures/*.pdb",
+        benchmarks: &[
+            BenchRow { backend: "H200 GPU BF16",         throughput: "39,382 res/s", speedup: "8.14x GPU / 480-1,005x CPU", parity: "99.84% code64",          vram: "0.64 GB" },
+            BenchRow { backend: "H200 GPU FP16 (def)",   throughput: "~37,400 res/s",speedup: "~7.7x GPU / ~456-954x CPU",  parity: "100.00% code64 (0 flip)",vram: "0.64 GB" },
+            BenchRow { backend: "H200 GPU TF32",         throughput: "20,879 res/s", speedup: "4.31x GPU / 255-533x CPU",   parity: "100.00% code64",         vram: "1.10 GB" },
+            BenchRow { backend: "CPU Xeon AMX-BF16 64t", throughput: "2,639 res/s",  speedup: "32.1-67.3x CPU",             parity: "99.92% (100% r=8)",      vram: "0.00 GB" },
+            BenchRow { backend: "CPU OpenBLAS FP32 64t", throughput: "620 res/s",    speedup: "15.8x CPU",                  parity: "100.00% (2.77e-5)",      vram: "0.00 GB" },
+        ],
+    },
+    ToolSpec {
+        name: "catapro-fast",
+        alias: "catapro",
+        dir: "tools/catapro-fast",
+        cuda_so: "libcatapro_cuda.so",
+        cuda_cu_file: "catapro_cuda.cu",
+        cuda_libs: &["-lcublasLt", "-lcublas"],
+        upstream: "ProtT5-XL + MolT5 + MACCS-167 + CataPro",
+        summary: "Enzyme kinetics (kcat, Km, kcat/Km) + standalone ProtT5-XL embeddings",
+        peak_throughput: "385.5 pairs/s",
+        peak_speedup: "88.4x GPU / 461-3,537x CPU",
+        exact_parity: "r=1.00000000 (fp32) / 0.99999996 (fp16)",
+        vram: "3.55 GB",
+        weights_hint: "Export ProtT5-XL + MolT5 + CataPro models via tools/catapro-fast/tools/export_weights.py -> ~/.cache/fastbio/catapro-fast/",
+        cache_subdir: "catapro-fast",
+        example_cmd: "fastbio catapro predict --weights-dir ~/.cache/fastbio/catapro-fast -i pairs.csv -o preds.csv",
+        benchmarks: &[
+            BenchRow { backend: "H200 GPU FP16 (def)",     throughput: "385.5 pairs/s", speedup: "88.4x GPU / 461-3,537x CPU", parity: "r=0.99999996 (4.19e-4)", vram: "3.55 GB" },
+            BenchRow { backend: "H200 GPU FP16 0-cache",   throughput: "304.6 pairs/s", speedup: "69.9x GPU / 364-2,794x CPU", parity: "r=0.99999946 (1.18e-3)", vram: "3.55 GB" },
+            BenchRow { backend: "A40 GPU CU12 FP16",       throughput: "82.2 pairs/s",  speedup: "42.0x A40 / 98-754x CPU",    parity: "r=0.99999998 (2.70e-4)", vram: "2.95 GB" },
+            BenchRow { backend: "CPU Xeon AMX-BF16 32t",   throughput: "6.1 pairs/s",   speedup: "1.8x H200 / 7.3-56x CPU",    parity: "r=0.99999938 (8.42e-4)", vram: "0.00 GB" },
+            BenchRow { backend: "H200 ProtT5-XL embed",    throughput: "214.6 seq/s",   speedup: "6.3-8.3x HF bs=1",           parity: "min_cos=0.99999998",     vram: "3.55 GB" },
+        ],
+    },
+    ToolSpec {
+        name: "enzymm-fast",
+        alias: "enzymm",
+        dir: "tools/enzymm-fast",
+        cuda_so: "libenzymm_cuda.so",
+        cuda_cu_file: "enzymm_cuda.cu",
+        cuda_libs: &[],
+        upstream: "EnzyMM 0.3.1 (M-CSA 3D catalytic motifs)",
+        summary: "Bit-exact 3D geometric M-CSA catalytic site motif matcher",
+        peak_throughput: "276 struct/s (1.87M q/s)",
+        peak_speedup: "655.6x 1t / 44.9x 64t",
+        exact_parity: "411/411 (0.000000 A/logE/deg)",
+        vram: "1.56-3.64 GiB",
+        weights_hint: "Pack upstream M-CSA Jess templates via: fastbio enzymm --build-pack ~/.cache/fastbio/enzymm-fast/mcsa_templates.ezm -t <templates_dir>",
+        cache_subdir: "enzymm-fast",
+        example_cmd: "fastbio enzymm -i structure.pdb -o matches.tsv",
+        benchmarks: &[
+            BenchRow { backend: "H200 GPU CU13 (825 str)", throughput: "276 struct/s",  speedup: "655.6x 1t / 44.9x 64t", parity: "2,055/2,055 (bit-exact)", vram: "3.64 GiB" },
+            BenchRow { backend: "H200 GPU CU13 (165 str)", throughput: "251 struct/s",  speedup: "596.0x 1t / 40.8x 64t", parity: "411/411 (0.000000 A)",    vram: "1.56 GiB" },
+            BenchRow { backend: "A40 GPU CU12 (165 str)",  throughput: "164 struct/s",  speedup: "389.3x 1t / 26.7x 64t", parity: "411/411 (bit-exact)",     vram: "-" },
+            BenchRow { backend: "CPU EPYC AVX2 64t",       throughput: "126 struct/s",  speedup: "299.7x 1t / 20.5x 64t", parity: "411/411 (bit-exact)",     vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 1t",        throughput: "9.7 struct/s",  speedup: "23.1x 1t / 1.58x 64t",  parity: "411/411 (bit-exact)",     vram: "0.00 GiB" },
+        ],
+    },
+    ToolSpec {
+        name: "plmc-cuda",
+        alias: "plmc",
+        dir: "tools/plmc-cuda",
+        cuda_so: "libplmc_cuda.so",
+        cuda_cu_file: "plmc_cuda.cu",
+        cuda_libs: &["-lcublasLt", "-lcublas"],
+        upstream: "PLMC (Potts-model L-BFGS coevolution)",
+        summary: "Exact FP64 / 2xFP16-split FP32 direct-coupling analysis optimizer",
+        peak_throughput: "2.76 MSA/s (DHFR fp32)",
+        peak_speedup: "491.4x 1t / 102.5x 16t",
+        exact_parity: "100.0% top-L, byte-exact .params (fp64)",
+        vram: "0.5-2.0 GiB",
+        weights_hint: "No weights required (self-contained Potts optimizer; takes .fasta / .a2m / .a3m)",
+        cache_subdir: "plmc-cuda",
+        example_cmd: "fastbio plmc -le 16.0 -lh 0.01 -m 100 -g -f DYR_ECOLI -c dhfr.ec -o dhfr.params DHFR.a2m",
+        benchmarks: &[
+            BenchRow { backend: "H200 GPU FP32 split",     throughput: "2.76 MSA/s (0.36s)", speedup: "491.4x 1t / 102.5x 16t", parity: "159/159 top-L",            vram: "<2 GiB" },
+            BenchRow { backend: "H200 GPU FP64 DMMA (def)",throughput: "1.81 MSA/s (0.55s)", speedup: "321.1x 1t / 67.1x 16t",  parity: "ec_r=1.00000000 (exact)",  vram: "<2 GiB" },
+            BenchRow { backend: "RTX 5090 FP32 / FP64",    throughput: "2.08 / 0.81 MSA/s",  speedup: "370x / 143x 1t",         parity: "159/159 top-L (exact)",    vram: "<2 GiB" },
+            BenchRow { backend: "A40 CU12 FP32 / FP64",    throughput: "0.78 / 0.25 MSA/s",  speedup: "138x / 44x 1t",          parity: "159/159 top-L (exact)",    vram: "<2 GiB" },
+            BenchRow { backend: "CPU Xeon AVX-512 64t",    throughput: "0.28 / 0.16 MSA/s",  speedup: "49.4x / 29.2x 1t",       parity: "159/159 top-L (exact)",    vram: "0.00 GiB" },
+        ],
+    },
+    ToolSpec {
+        name: "alphasurf-fast",
+        alias: "alphasurf",
+        dir: "tools/alphasurf-fast",
+        cuda_so: "libalphasurf_cuda.so",
+        cuda_cu_file: "alphasurf_cuda.cu",
+        cuda_libs: &["-lcublasLt", "-lcublas"],
+        upstream: "AlphaSurf 0.1.0 (surface + spectral + neural)",
+        summary: "Clean-room weighted Delaunay, spectral, and DiffusionNet surface encoder",
+        peak_throughput: "419.3 mono/s | 60.7 cplx/s",
+        peak_speedup: "36.4x cplx / 56.7-66.3x mono",
+        exact_parity: "23,423/23,423 (100.00% fp32)",
+        vram: "2.86 GiB",
+        weights_hint: "Export upstream AlphaSurf .pt via tools/alphasurf-fast/tools/export_weights.py -> ~/.cache/fastbio/alphasurf-fast/alphasurf_cleanroom_seed2.asurf",
+        cache_subdir: "alphasurf-fast",
+        example_cmd: "fastbio alphasurf encode --precision fp32 --weights ~/.cache/fastbio/alphasurf-fast/alphasurf_cleanroom_seed2.asurf --out ./out structures/",
+        benchmarks: &[
+            BenchRow { backend: "CPU Xeon AMX 32t (mono)", throughput: "419.3 struct/s",     speedup: "56.7x 1t / 38.9x H200", parity: "99.90% code64",             vram: "0.00 GiB" },
+            BenchRow { backend: "H200 GPU FP16 (mono)",    throughput: "394.5 struct/s",     speedup: "53.4x 1t / 36.6x H200", parity: "99.97% code64",             vram: "2.86 GiB" },
+            BenchRow { backend: "CPU EPYC FP32 64t (mono)",throughput: "382.4 struct/s",     speedup: "66.3x 1t / 35.5x H200", parity: "100.00% code64 (0 flips)",  vram: "0.00 GiB" },
+            BenchRow { backend: "H200 GPU FP32 (163 cplx)",throughput: "60.7 struct/s (2.69s)",speedup: "36.4x 12t / 32.6x H200",parity: "100.00% (23,423/23,423)",  vram: "2.86 GiB" },
+            BenchRow { backend: "A40 CU12 FP16 (163 cplx)",throughput: "46.2 struct/s (3.53s)",speedup: "27.7x 12t / 24.8x H200",parity: "100.00% (15 structs)",     vram: "-" },
+        ],
+    },
+];
+
+fn use_color() -> bool {
+    env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal()
+}
+
+fn bold(s: &str) -> String {
+    if use_color() {
+        format!("\x1b[1m{s}\x1b[0m")
+    } else {
+        s.to_string()
+    }
+}
+
+fn green(s: &str) -> String {
+    if use_color() {
+        format!("\x1b[32m{s}\x1b[0m")
+    } else {
+        s.to_string()
+    }
+}
+
+fn yellow(s: &str) -> String {
+    if use_color() {
+        format!("\x1b[33m{s}\x1b[0m")
+    } else {
+        s.to_string()
+    }
+}
+
+fn cyan(s: &str) -> String {
+    if use_color() {
+        format!("\x1b[36m{s}\x1b[0m")
+    } else {
+        s.to_string()
+    }
+}
+
+fn find_tool(query: &str) -> Option<&'static ToolSpec> {
+    let q = query.trim().to_ascii_lowercase();
+    TOOLS.iter().find(|t| t.name == q || t.alias == q)
+}
+
+fn find_repo_root() -> Option<PathBuf> {
+    if let Ok(r) = env::var("FASTBIO_ROOT") {
+        let p = PathBuf::from(r);
+        if p.join("tools").is_dir() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        for anc in exe.ancestors() {
+            if anc.join("tools").is_dir() && anc.join("scripts").is_dir() {
+                return Some(anc.to_path_buf());
+            }
+        }
+    }
+    if let Ok(cwd) = env::current_dir() {
+        for anc in cwd.ancestors() {
+            if anc.join("tools").is_dir() && anc.join("scripts").is_dir() {
+                return Some(anc.to_path_buf());
+            }
+        }
+    }
+    None
+}
+
+fn find_in_path(bin: &str) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        let cand = dir.join(bin);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn locate_tool_binary(tool: &ToolSpec) -> Option<PathBuf> {
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(tool.name);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    if let Some(root) = find_repo_root() {
+        let dist = root.join("dist").join("bin").join(tool.name);
+        if dist.is_file() {
+            return Some(dist);
+        }
+        let target = root
+            .join(tool.dir)
+            .join("target")
+            .join("release")
+            .join(tool.name);
+        if target.is_file() {
+            return Some(target);
+        }
+    }
+    find_in_path(tool.name)
+}
+
+fn locate_cuda_so(tool: &ToolSpec, bin_path: Option<&Path>) -> Option<PathBuf> {
+    let cu12 = tool.cuda_so.replace(".so", "_cu12.so");
+    if let Some(bp) = bin_path {
+        if let Some(dir) = bp.parent() {
+            for name in [tool.cuda_so, cu12.as_str()] {
+                let c = dir.join(name);
+                if c.is_file() {
+                    return Some(c);
+                }
+            }
+        }
+    }
+    if let Some(root) = find_repo_root() {
+        for name in [tool.cuda_so, cu12.as_str()] {
+            let c = root.join("dist").join("bin").join(name);
+            if c.is_file() {
+                return Some(c);
+            }
+        }
+    }
+    None
+}
+
+fn cmd_help() {
+    println!(
+        "{} v{} — AI accelerated evolution of AI tools for Bio (all CUDA, Rust, kernels)",
+        bold("fastbio"),
+        VERSION
+    );
+    println!();
+    println!("{}", bold("USAGE:"));
+    println!("  fastbio <command> [options]");
+    println!("  fastbio <tool> [tool-args...]    (direct zero-overhead exec)");
+    println!();
+    println!("{}", bold("COMMANDS:"));
+    println!("  list                         List all tools, install status, throughput, and speedups");
+    println!("  bench [tool]                 Show verified multi-hardware throughput (X/s) & speedup tables");
+    println!("  info  [tool]                 Show local CPU/GPU hardware or detailed info for one tool");
+    println!("  doctor                       Check toolchain, built binaries, ldd hygiene, and weight caches");
+    println!("  build [tool|all] [--cpu-only] [--cuda-archs \"...\"]");
+    println!("                               Build one or all native tools into dist/bin/");
+    println!("  run <tool> [args...]         Execute a tool binary directly");
+    println!("  version                      Print version");
+    println!("  help                         Print this help");
+    println!();
+    println!("{}", bold("TOOL SHORTCUTS:"));
+    for t in TOOLS {
+        println!("  {:<12} ({:<14})  {}", t.alias, t.name, t.summary);
+    }
+    println!();
+    println!("{}", bold("EXAMPLES:"));
+    println!("  fastbio list");
+    println!("  fastbio bench plmc");
+    println!("  fastbio info alphasurf");
+    println!("  fastbio build all");
+    println!("  fastbio enzymm -i protein.pdb -o hits.tsv");
+}
+
+fn cmd_list() {
+    println!(
+        "{}",
+        bold("fastbio — Native Rust + C + CUDA Bio Tool Catalog")
+    );
+    println!();
+    println!(
+        "{:<15} {:<10} {:<11} {:<26} {:<28} {}",
+        "Tool", "Alias", "Status", "Peak Throughput", "Peak Speedup", "Exact Parity"
+    );
+    println!(
+        "{:<15} {:<10} {:<11} {:<26} {:<28} {}",
+        "--------------",
+        "---------",
+        "----------",
+        "-------------------------",
+        "---------------------------",
+        "------------------------------"
+    );
+    for t in TOOLS {
+        let bin = locate_tool_binary(t);
+        let cuda = locate_cuda_so(t, bin.as_deref());
+        let status_plain = match (&bin, &cuda) {
+            (Some(_), Some(_)) => "gpu+cpu",
+            (Some(_), None) => "cpu",
+            (None, _) => "not built",
+        };
+        let status_styled = match (&bin, &cuda) {
+            (Some(_), Some(_)) => green(&format!("{:<11}", status_plain)),
+            (Some(_), None) => cyan(&format!("{:<11}", status_plain)),
+            (None, _) => yellow(&format!("{:<11}", status_plain)),
+        };
+        println!(
+            "{:<15} {:<10} {} {:<26} {:<28} {}",
+            t.name, t.alias, status_styled, t.peak_throughput, t.peak_speedup, t.exact_parity
+        );
+    }
+    println!();
+    println!("Run `fastbio bench [tool]` for full multi-hardware tables or `fastbio build all` to compile.");
+}
+
+fn print_tool_bench(t: &ToolSpec) {
+    println!("{} ({})", bold(t.name), t.upstream);
+    println!(
+        "  {:<26} {:<21} {:<26} {:<26} {}",
+        "Backend / Hardware", "Throughput", "Speedup", "Parity", "VRAM"
+    );
+    println!(
+        "  {:<26} {:<21} {:<26} {:<26} {}",
+        "-------------------------",
+        "--------------------",
+        "-------------------------",
+        "-------------------------",
+        "--------"
+    );
+    for b in t.benchmarks {
+        println!(
+            "  {:<26} {:<21} {:<26} {:<26} {}",
+            b.backend, b.throughput, b.speedup, b.parity, b.vram
+        );
+    }
+    println!();
+}
+
+fn cmd_bench(tool_arg: Option<&str>) -> i32 {
+    if let Some(q) = tool_arg {
+        match find_tool(q) {
+            Some(t) => {
+                print_tool_bench(t);
+                0
+            }
+            None => {
+                eprintln!("Unknown tool: {q}. Run `fastbio list` to see available tools.");
+                2
+            }
+        }
+    } else {
+        println!("{}", bold("fastbio — Verified Multi-Hardware Gains"));
+        println!();
+        for t in TOOLS {
+            print_tool_bench(t);
+        }
+        0
+    }
+}
+
+fn detect_cpu_info() -> (String, usize, Vec<&'static str>) {
+    let mut model = "unknown".to_string();
+    let mut flags_str = String::new();
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    if let Ok(txt) = fs::read_to_string("/proc/cpuinfo") {
+        for line in txt.lines() {
+            if model == "unknown" && line.starts_with("model name") {
+                if let Some((_, v)) = line.split_once(':') {
+                    model = v.trim().to_string();
+                }
+            }
+            if flags_str.is_empty() && line.starts_with("flags") {
+                if let Some((_, v)) = line.split_once(':') {
+                    flags_str = v.trim().to_string();
+                }
+            }
+        }
+    }
+    let mut isa = Vec::new();
+    for (flag, label) in [
+        ("amx_bf16", "AMX-BF16"),
+        ("avx512_bf16", "AVX-512-BF16"),
+        ("avx512f", "AVX-512F"),
+        ("avx2", "AVX2"),
+        ("fma", "FMA"),
+    ] {
+        if flags_str.split_whitespace().any(|f| f == flag) {
+            isa.push(label);
+        }
+    }
+    (model, cores, isa)
+}
+
+fn run_capture(program: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(program)
+        .args(args)
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if out.status.success() {
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        None
+    }
+}
+
+fn cmd_info(tool_arg: Option<&str>) -> i32 {
+    if let Some(q) = tool_arg {
+        let Some(t) = find_tool(q) else {
+            eprintln!("Unknown tool: {q}. Run `fastbio list` to see available tools.");
+            return 2;
+        };
+        let bin = locate_tool_binary(t);
+        let cuda = locate_cuda_so(t, bin.as_deref());
+        println!("{} ({})", bold(t.name), t.upstream);
+        println!("  Summary:    {}", t.summary);
+        println!("  Alias:      {}", t.alias);
+        println!("  Folder:     {}", t.dir);
+        println!(
+            "  Binary:     {}",
+            bin.as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "not built (run: fastbio build)".into())
+        );
+        println!(
+            "  CUDA lib:   {}",
+            cuda.as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "not found (CPU fallback active)".into())
+        );
+        println!("  Throughput: {}", t.peak_throughput);
+        println!("  Speedup:    {}", t.peak_speedup);
+        println!("  Parity:     {}", t.exact_parity);
+        println!("  Peak VRAM:  {}", t.vram);
+        println!("  Weights:    {}", t.weights_hint);
+        println!("  Example:    {}", t.example_cmd);
+        return 0;
+    }
+
+    let (cpu_model, cores, isa) = detect_cpu_info();
+    println!("{} v{}", bold("fastbio"), VERSION);
+    println!("  CPU:        {} ({} logical cores)", cpu_model, cores);
+    println!(
+        "  CPU ISA:    {}",
+        if isa.is_empty() {
+            "baseline x86_64".to_string()
+        } else {
+            isa.join(", ")
+        }
+    );
+    match run_capture(
+        "nvidia-smi",
+        &[
+            "--query-gpu=name,memory.total,driver_version",
+            "--format=csv,noheader",
+        ],
+    ) {
+        Some(gpus) if !gpus.is_empty() => {
+            for (i, line) in gpus.lines().enumerate() {
+                println!("  GPU {}:      {}", i, line.trim());
+            }
+        }
+        _ => println!("  GPU:        none visible (CPU fallback mode)"),
+    }
+    let nvcc = run_capture("nvcc", &["--version"])
+        .and_then(|s| s.lines().find(|l| l.contains("release")).map(|l| l.trim().to_string()))
+        .unwrap_or_else(|| "not on PATH".to_string());
+    println!("  nvcc:       {}", nvcc);
+    if let Some(root) = find_repo_root() {
+        println!("  Repo root:  {}", root.display());
+    }
+    println!();
+    cmd_list();
+    0
+}
+
+fn check_ldd_clean(bin: &Path) -> Result<bool, String> {
+    let out = Command::new("ldd")
+        .arg(bin)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err("ldd failed".to_string());
+    }
+    let allowed = ["linux-vdso", "libc.so", "libm.so", "libgcc_s.so", "ld-linux", "libdl.so", "libpthread.so", "librt.so"];
+    let txt = String::from_utf8_lossy(&out.stdout);
+    for line in txt.lines() {
+        let tok = line.trim().split_whitespace().next().unwrap_or("");
+        if tok.is_empty() || tok.starts_with("statically") {
+            continue;
+        }
+        if !allowed.iter().any(|a| tok.contains(a)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn cmd_doctor() -> i32 {
+    println!("{}", bold("fastbio doctor"));
+    println!();
+    println!("{}", bold("Toolchain:"));
+    for (bin, args) in [
+        ("rustc", &["--version"][..]),
+        ("cargo", &["--version"][..]),
+        ("cc", &["--version"][..]),
+        ("nvcc", &["--version"][..]),
+        ("python3", &["--version"][..]),
+    ] {
+        let ver = run_capture(bin, args).and_then(|s| {
+            s.lines()
+                .find(|l| !l.trim().is_empty() && (bin != "nvcc" || l.contains("release")))
+                .or_else(|| s.lines().next())
+                .map(|l| l.trim().to_string())
+        });
+        match ver {
+            Some(v) => println!("  [{}] {:<8} {}", green("OK"), bin, v),
+            None => println!("  [{}] {:<8} not found on PATH", yellow("--"), bin),
+        }
+    }
+
+    println!();
+    println!("{}", bold("Binaries & ldd zero-external-link check:"));
+    let home = env::var("HOME").unwrap_or_default();
+    for t in TOOLS {
+        let bin = locate_tool_binary(t);
+        let cuda = locate_cuda_so(t, bin.as_deref());
+        let cache_dir = PathBuf::from(&home).join(".cache/fastbio").join(t.cache_subdir);
+        let cache_ok = cache_dir.is_dir();
+        match bin {
+            Some(ref bp) => {
+                let ldd_str = match check_ldd_clean(bp) {
+                    Ok(true) => "ldd=clean",
+                    Ok(false) => "ldd=extra-deps",
+                    Err(_) => "ldd=n/a",
+                };
+                println!(
+                    "  [{}] {:<15} {} ({}, cuda={}, cache={})",
+                    green("OK"),
+                    t.name,
+                    bp.display(),
+                    ldd_str,
+                    if cuda.is_some() { "yes" } else { "cpu-only" },
+                    if cache_ok { "present" } else { "empty" }
+                );
+            }
+            None => {
+                println!(
+                    "  [{}] {:<15} not built (run: fastbio build {})",
+                    yellow("--"),
+                    t.name,
+                    t.alias
+                );
+            }
+        }
+    }
+    0
+}
+
+fn cmd_build(args: &[String]) -> i32 {
+    let Some(root) = find_repo_root() else {
+        eprintln!("Could not locate fastbio repository root (set FASTBIO_ROOT or run inside repo).");
+        return 1;
+    };
+    let mut cpu_only = false;
+    let mut cuda_archs: Option<String> = None;
+    let mut targets: Vec<&'static ToolSpec> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--cpu-only" => cpu_only = true,
+            "--cuda-archs" => {
+                if i + 1 >= args.len() {
+                    eprintln!("--cuda-archs requires a value");
+                    return 2;
+                }
+                i += 1;
+                cuda_archs = Some(args[i].clone());
+            }
+            "all" => targets = TOOLS.iter().collect(),
+            other => match find_tool(other) {
+                Some(t) => targets.push(t),
+                None => {
+                    eprintln!("Unknown build target: {other}");
+                    return 2;
+                }
+            },
+        }
+        i += 1;
+    }
+    if targets.is_empty() {
+        targets = TOOLS.iter().collect();
+    }
+
+    let dist_bin = root.join("dist").join("bin");
+    if let Err(e) = fs::create_dir_all(&dist_bin) {
+        eprintln!("Failed to create {}: {e}", dist_bin.display());
+        return 1;
+    }
+
+    let has_nvcc = !cpu_only && find_in_path("nvcc").is_some();
+    let arch_str = cuda_archs
+        .or_else(|| env::var("FASTBIO_CUDA_ARCHS").ok())
+        .unwrap_or_else(|| {
+            "-gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90,code=sm_90".to_string()
+        });
+
+    for t in &targets {
+        println!("=== Building {} ===", bold(t.name));
+        let tool_dir = root.join(t.dir);
+        let status = Command::new("cargo")
+            .args(["build", "--release"])
+            .current_dir(&tool_dir)
+            .status();
+        match status {
+            Ok(s) if s.success() => {}
+            _ => {
+                eprintln!("cargo build failed for {}", t.name);
+                return 1;
+            }
+        }
+        let target_dir = env::var("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| tool_dir.join("target"));
+        let bin_src = target_dir.join("release").join(t.name);
+        let bin_dst = dist_bin.join(t.name);
+        if let Err(e) = fs::copy(&bin_src, &bin_dst) {
+            eprintln!("Failed to copy {} -> {}: {e}", bin_src.display(), bin_dst.display());
+            return 1;
+        }
+        let lib_name = format!("lib{}.so", t.name.replace('-', "_"));
+        let lib_src = target_dir.join("release").join(&lib_name);
+        if lib_src.is_file() {
+            let _ = fs::copy(&lib_src, dist_bin.join(&lib_name));
+        }
+
+        if has_nvcc {
+            println!("  nvcc -> {}", t.cuda_so);
+            let mut cmd = Command::new("nvcc");
+            cmd.args(["-O3", "--shared", "-Xcompiler", "-fPIC"]);
+            for tok in arch_str.split_whitespace() {
+                cmd.arg(tok);
+            }
+            cmd.arg("-I")
+                .arg(tool_dir.join("csrc"))
+                .arg(tool_dir.join("csrc").join(t.cuda_cu_file))
+                .arg("-o")
+                .arg(dist_bin.join(t.cuda_so));
+            for lib in t.cuda_libs {
+                cmd.arg(lib);
+            }
+            match cmd.status() {
+                Ok(s) if s.success() => {}
+                _ => {
+                    eprintln!("nvcc failed for {} (CPU binary is still usable)", t.name);
+                    return 1;
+                }
+            }
+        }
+    }
+    println!(
+        "{} Built {} tool(s) into {}",
+        green("Done!"),
+        targets.len(),
+        dist_bin.display()
+    );
+    0
+}
+
+fn cmd_exec_tool(tool_name: &str, passthrough: &[String]) -> i32 {
+    let Some(t) = find_tool(tool_name) else {
+        eprintln!("Unknown command or tool: `{tool_name}`");
+        eprintln!("Run `fastbio help` or `fastbio list` to see available tools.");
+        return 2;
+    };
+    let Some(bin) = locate_tool_binary(t) else {
+        eprintln!("Binary `{}` is not built or on PATH.", t.name);
+        eprintln!("Build it with: fastbio build {}", t.alias);
+        return 127;
+    };
+    let mut cmd = Command::new(&bin);
+    cmd.args(passthrough);
+    #[cfg(unix)]
+    {
+        let err = cmd.exec();
+        eprintln!("Failed to exec {}: {err}", bin.display());
+        126
+    }
+    #[cfg(not(unix))]
+    {
+        match cmd.status() {
+            Ok(s) => s.code().unwrap_or(1),
+            Err(e) => {
+                eprintln!("Failed to run {}: {e}", bin.display());
+                126
+            }
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() {
+        cmd_help();
+        return;
+    }
+    let code = match args[0].as_str() {
+        "-h" | "--help" | "help" => {
+            cmd_help();
+            0
+        }
+        "-V" | "--version" | "version" => {
+            println!("fastbio {VERSION}");
+            0
+        }
+        "list" | "ls" => {
+            cmd_list();
+            0
+        }
+        "bench" | "benchmarks" => cmd_bench(args.get(1).map(|s| s.as_str())),
+        "info" => cmd_info(args.get(1).map(|s| s.as_str())),
+        "doctor" => cmd_doctor(),
+        "build" => cmd_build(&args[1..]),
+        "run" => {
+            if args.len() < 2 {
+                eprintln!("Usage: fastbio run <tool> [args...]");
+                2
+            } else {
+                cmd_exec_tool(&args[1], &args[2..])
+            }
+        }
+        other => cmd_exec_tool(other, &args[1..]),
+    };
+    if code != 0 {
+        process::exit(code);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_catalog_and_aliases() {
+        assert_eq!(TOOLS.len(), 5);
+        for (alias, full) in [
+            ("slae", "slae-fast"),
+            ("catapro", "catapro-fast"),
+            ("enzymm", "enzymm-fast"),
+            ("plmc", "plmc-cuda"),
+            ("alphasurf", "alphasurf-fast"),
+        ] {
+            assert_eq!(find_tool(alias).unwrap().name, full);
+            assert_eq!(find_tool(full).unwrap().alias, alias);
+            assert!(!find_tool(alias).unwrap().benchmarks.is_empty());
+        }
+        assert!(find_tool("nonexistent").is_none());
+    }
+
+    #[test]
+    fn test_bench_unknown_returns_2() {
+        assert_eq!(cmd_bench(Some("nope")), 2);
+        assert_eq!(cmd_info(Some("nope")), 2);
+    }
+}
