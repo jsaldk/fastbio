@@ -200,3 +200,52 @@ void famsa_cpu_lcs_avx512(
         famsa_cpu_lcs_scalar(U, W, target_seqs + i, target_lens + i, n_targets - i, out_lcs + i);
     }
 }
+
+void famsa_cpu_dp_dot_row_avx512(
+    const int64_t* s2_soa, uint32_t stride_j,
+    const uint32_t* col1_syms, const int64_t* col1_cnts, uint32_t col1_size,
+    uint32_t j_start, uint32_t j_end, int64_t* out_t)
+{
+    if (j_start > j_end) return;
+    if (col1_size == 0) {
+        for (uint32_t j = j_start; j <= j_end; ++j) out_t[j] = 0;
+        return;
+    }
+    const int64_t* r0 = s2_soa + (size_t)col1_syms[0] * stride_j;
+    int64_t c0 = col1_cnts[0];
+    __m512i vc0 = _mm512_set1_epi64(c0);
+    uint32_t j = j_start;
+    if (c0 == 1) {
+        for (; j + 8 <= j_end + 1; j += 8) {
+            _mm512_storeu_si512((__m512i*)(out_t + j), _mm512_loadu_si512((const __m512i*)(r0 + j)));
+        }
+        for (; j <= j_end; ++j) out_t[j] = r0[j];
+    } else {
+        for (; j + 8 <= j_end + 1; j += 8) {
+            __m512i vr = _mm512_loadu_si512((const __m512i*)(r0 + j));
+            _mm512_storeu_si512((__m512i*)(out_t + j), _mm512_mullo_epi64(vr, vc0));
+        }
+        for (; j <= j_end; ++j) out_t[j] = c0 * r0[j];
+    }
+    for (uint32_t k = 1; k < col1_size; ++k) {
+        const int64_t* rk = s2_soa + (size_t)col1_syms[k] * stride_j;
+        int64_t ck = col1_cnts[k];
+        __m512i vck = _mm512_set1_epi64(ck);
+        uint32_t jj = j_start;
+        if (ck == 1) {
+            for (; jj + 8 <= j_end + 1; jj += 8) {
+                __m512i acc = _mm512_loadu_si512((const __m512i*)(out_t + jj));
+                __m512i vr  = _mm512_loadu_si512((const __m512i*)(rk + jj));
+                _mm512_storeu_si512((__m512i*)(out_t + jj), _mm512_add_epi64(acc, vr));
+            }
+            for (; jj <= j_end; ++jj) out_t[jj] += rk[jj];
+        } else {
+            for (; jj + 8 <= j_end + 1; jj += 8) {
+                __m512i acc = _mm512_loadu_si512((const __m512i*)(out_t + jj));
+                __m512i vr  = _mm512_loadu_si512((const __m512i*)(rk + jj));
+                _mm512_storeu_si512((__m512i*)(out_t + jj), _mm512_add_epi64(acc, _mm512_mullo_epi64(vr, vck)));
+            }
+            for (; jj <= j_end; ++jj) out_t[jj] += ck * rk[jj];
+        }
+    }
+}

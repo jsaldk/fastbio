@@ -58,6 +58,34 @@ void famsa_cpu_lcs_avx512(
     uint32_t n_targets,
     uint32_t* out_lcs);
 
+// Stage 2/3 SIMD-accelerated profile-profile DP row computation:
+// Computes t[j] = sum_k col1_cnts[k] * s2_soa[col1_syms[k]][j] for j in [j_start..=j_end]
+// using unit-stride SoA AVX-512 (8x i64) / AVX2 (4x i64) / scalar.
+void famsa_cpu_dp_dot_row(
+    const int64_t* s2_soa,      // 30 * stride_j (sym * stride_j + j)
+    uint32_t stride_j,
+    const uint32_t* col1_syms,
+    const int64_t* col1_cnts,
+    uint32_t col1_size,
+    uint32_t j_start,
+    uint32_t j_end,
+    int64_t* out_t);
+
+void famsa_cpu_dp_dot_row_scalar(
+    const int64_t* s2_soa, uint32_t stride_j,
+    const uint32_t* col1_syms, const int64_t* col1_cnts, uint32_t col1_size,
+    uint32_t j_start, uint32_t j_end, int64_t* out_t);
+
+void famsa_cpu_dp_dot_row_avx2(
+    const int64_t* s2_soa, uint32_t stride_j,
+    const uint32_t* col1_syms, const int64_t* col1_cnts, uint32_t col1_size,
+    uint32_t j_start, uint32_t j_end, int64_t* out_t);
+
+void famsa_cpu_dp_dot_row_avx512(
+    const int64_t* s2_soa, uint32_t stride_j,
+    const uint32_t* col1_syms, const int64_t* col1_cnts, uint32_t col1_size,
+    uint32_t j_start, uint32_t j_end, int64_t* out_t);
+
 #ifdef __cplusplus
 }
 #endif

@@ -143,3 +143,41 @@ void famsa_cpu_lcs_avx2(
         famsa_cpu_lcs_scalar(U, W, target_seqs + i, target_lens + i, n_targets - i, out_lcs + i);
     }
 }
+
+void famsa_cpu_dp_dot_row_avx2(
+    const int64_t* s2_soa, uint32_t stride_j,
+    const uint32_t* col1_syms, const int64_t* col1_cnts, uint32_t col1_size,
+    uint32_t j_start, uint32_t j_end, int64_t* out_t)
+{
+    if (j_start > j_end) return;
+    if (col1_size == 0) {
+        for (uint32_t j = j_start; j <= j_end; ++j) out_t[j] = 0;
+        return;
+    }
+    const int64_t* r0 = s2_soa + (size_t)col1_syms[0] * stride_j;
+    int64_t c0 = col1_cnts[0];
+    if (c0 == 1) {
+        uint32_t j = j_start;
+        for (; j + 4 <= j_end + 1; j += 4) {
+            _mm256_storeu_si256((__m256i*)(out_t + j), _mm256_loadu_si256((const __m256i*)(r0 + j)));
+        }
+        for (; j <= j_end; ++j) out_t[j] = r0[j];
+    } else {
+        for (uint32_t j = j_start; j <= j_end; ++j) out_t[j] = c0 * r0[j];
+    }
+    for (uint32_t k = 1; k < col1_size; ++k) {
+        const int64_t* rk = s2_soa + (size_t)col1_syms[k] * stride_j;
+        int64_t ck = col1_cnts[k];
+        if (ck == 1) {
+            uint32_t j = j_start;
+            for (; j + 4 <= j_end + 1; j += 4) {
+                __m256i a = _mm256_loadu_si256((const __m256i*)(out_t + j));
+                __m256i b = _mm256_loadu_si256((const __m256i*)(rk + j));
+                _mm256_storeu_si256((__m256i*)(out_t + j), _mm256_add_epi64(a, b));
+            }
+            for (; j <= j_end; ++j) out_t[j] += rk[j];
+        } else {
+            for (uint32_t j = j_start; j <= j_end; ++j) out_t[j] += ck * rk[j];
+        }
+    }
+}

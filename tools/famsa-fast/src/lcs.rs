@@ -25,6 +25,16 @@ extern "C" {
         n_targets: u32,
         out_lcs: *mut u32,
     );
+    pub fn famsa_cpu_dp_dot_row(
+        s2_soa: *const i64,
+        stride_j: u32,
+        col1_syms: *const u32,
+        col1_cnts: *const i64,
+        col1_size: u32,
+        j_start: u32,
+        j_end: u32,
+        out_t: *mut i64,
+    );
 }
 
 pub fn cpu_isa_name() -> &'static str {

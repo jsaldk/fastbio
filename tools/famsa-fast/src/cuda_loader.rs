@@ -36,6 +36,34 @@ type QueriesLcsFn = unsafe extern "C" fn(
     *mut u32,
 ) -> c_int;
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FamsaDpTaskDesc {
+    pub w1: u32,
+    pub w2: u32,
+    pub card1: u32,
+    pub card2: u32,
+    pub c1_off: u64,
+    pub s1_off: u64,
+    pub c2_off: u64,
+    pub s2_off: u64,
+    pub path_off: u64,
+}
+
+type AlignWaveBatchFn = unsafe extern "C" fn(
+    *mut c_void,
+    u32,
+    *const FamsaDpTaskDesc,
+    *const i32, u64,
+    *const i64, u64,
+    *const i32, u64,
+    *const i64, u64,
+    i64, i64, i64, i64,
+    *mut u8, u64,
+    *mut u32,
+    *mut i64,
+) -> c_int;
+
 pub struct CudaBackend {
     dl_handle: *mut c_void,
     ctx: *mut c_void,
@@ -47,6 +75,7 @@ pub struct CudaBackend {
     boruvka_fn: BoruvkaFn,
     dist_mat_fn: DistMatFn,
     queries_lcs_fn: QueriesLcsFn,
+    align_wave_fn: Option<AlignWaveBatchFn>,
 }
 
 unsafe impl Send for CudaBackend {}
@@ -135,6 +164,7 @@ impl CudaBackend {
                 let sym_boruvka = libc::dlsym(handle, b"famsa_cuda_boruvka_mst\0".as_ptr() as *const c_char);
                 let sym_dist = libc::dlsym(handle, b"famsa_cuda_dist_matrix_f32\0".as_ptr() as *const c_char);
                 let sym_queries = libc::dlsym(handle, b"famsa_cuda_lcs_queries_vs_all\0".as_ptr() as *const c_char);
+                let sym_wave = libc::dlsym(handle, b"famsa_cuda_align_wave_batch\0".as_ptr() as *const c_char);
 
                 if sym_init.is_null()
                     || sym_destroy.is_null()
@@ -151,6 +181,11 @@ impl CudaBackend {
                 let boruvka_fn: BoruvkaFn = std::mem::transmute(sym_boruvka);
                 let dist_mat_fn: DistMatFn = std::mem::transmute(sym_dist);
                 let queries_lcs_fn: QueriesLcsFn = std::mem::transmute(sym_queries);
+                let align_wave_fn: Option<AlignWaveBatchFn> = if sym_wave.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute(sym_wave))
+                };
 
                 let mut name_buf = [0u8; 256];
                 let mut cc_major: c_int = 0;
@@ -181,6 +216,7 @@ impl CudaBackend {
                     boruvka_fn,
                     dist_mat_fn,
                     queries_lcs_fn,
+                    align_wave_fn,
                 });
             }
         }
@@ -278,5 +314,51 @@ impl CudaBackend {
         } else {
             Err(rc)
         }
+    }
+
+    pub fn align_wave_batch(
+        &self,
+        tasks: &[FamsaDpTaskDesc],
+        c1_buf: &[i32],
+        c1_cols_total: u64,
+        s1_buf: &[i64],
+        s1_cols_total: u64,
+        c2_buf: &[i32],
+        c2_cols_total: u64,
+        s2_buf: &[i64],
+        s2_cols_total: u64,
+        gap_open: i64,
+        gap_ext: i64,
+        gap_term_open: i64,
+        gap_term_ext: i64,
+        out_paths: &mut [u8],
+        out_path_lens: &mut [u32],
+        out_scores: &mut [i64],
+    ) -> Result<(), i32> {
+        let f = self.align_wave_fn.ok_or(-99)?;
+        let rc = unsafe {
+            f(
+                self.ctx,
+                tasks.len() as u32,
+                tasks.as_ptr(),
+                c1_buf.as_ptr(),
+                c1_cols_total,
+                s1_buf.as_ptr(),
+                s1_cols_total,
+                c2_buf.as_ptr(),
+                c2_cols_total,
+                s2_buf.as_ptr(),
+                s2_cols_total,
+                gap_open,
+                gap_ext,
+                gap_term_open,
+                gap_term_ext,
+                out_paths.as_mut_ptr(),
+                out_paths.len() as u64,
+                out_path_lens.as_mut_ptr(),
+                out_scores.as_mut_ptr(),
+            )
+        };
+        if rc == 0 { Ok(()) } else { Err(rc) }
     }
 }

@@ -67,6 +67,7 @@ fn main() {
             let status = Command::new(nvcc)
                 .args([
                     "-O3",
+                    "--threads", "4",
                     "--shared",
                     "-Xcompiler",
                     "-fPIC",

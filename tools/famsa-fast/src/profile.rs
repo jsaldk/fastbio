@@ -1,3 +1,5 @@
+use crate::cuda_loader::{CudaBackend, FamsaDpTaskDesc};
+use crate::lcs::famsa_cpu_dp_dot_row;
 use crate::params::{
     Params, GAP_EXT, GAP_OPEN, GAP_SYM, GAP_TERM_EXT, GAP_TERM_OPEN, NO_AMINOACIDS,
     NO_AMINOACIDS_AND_GAPS, NO_SYMBOLS, SCORE_INF,
@@ -292,6 +294,8 @@ pub struct DpScratch {
     pub dp_mat: Vec<u8>,
     pub prev_row: Vec<DpElem>,
     pub curr_row: Vec<DpElem>,
+    pub s2_soa: Vec<i64>,
+    pub t_row: Vec<i64>,
 }
 
 /// Align two profiles and return (merged Profile, forward traceback path of DIR_D/DIR_H/DIR_V, swapped).
@@ -350,9 +354,24 @@ fn align_prof_prof_ordered(
     scratch.prev_row.resize(stride, DpElem::default());
     scratch.curr_row.resize(stride, DpElem::default());
 
+    // Pre-transpose p2.scores into unit-stride SoA [30][w2+1] for AVX-512/AVX2 row dot products
+    let use_soa = w2 >= 32;
+    if use_soa {
+        scratch.s2_soa.resize(NO_AMINOACIDS_AND_GAPS * stride, 0);
+        scratch.t_row.resize(stride, 0);
+        for j in 1..=w2 {
+            let s2j = &p2.scores[j];
+            for k in 0..NO_AMINOACIDS_AND_GAPS {
+                scratch.s2_soa[k * stride + j] = s2j[k];
+            }
+        }
+    }
+
     let dp_mat = &mut scratch.dp_mat;
     let prev_row = &mut scratch.prev_row;
     let curr_row = &mut scratch.curr_row;
+    let s2_soa = &scratch.s2_soa;
+    let t_row = &mut scratch.t_row;
 
     let is_guided = col_map1.is_some() && col_map2.is_some();
     let row_ranges: Vec<(usize, usize)> = if is_guided {
@@ -414,7 +433,8 @@ fn align_prof_prof_ordered(
         prev_row[w2].h = -SCORE_INF;
     }
 
-    let mut col1_nz = [(0usize, 0i64); 32];
+    let mut col1_syms = [0u32; 32];
+    let mut col1_cnts = [0i64; 32];
 
     for i in 1..=w1 {
         let p1_go = p1.scores[i][GAP_OPEN];
@@ -453,7 +473,8 @@ fn align_prof_prof_ordered(
         for k in 0..NO_AMINOACIDS_AND_GAPS {
             let cnt = c1[k] as i64;
             if cnt != 0 {
-                col1_nz[col1_size] = (k, cnt);
+                col1_syms[col1_size] = k as u32;
+                col1_cnts[col1_size] = cnt;
                 col1_size += 1;
                 if k < NO_AMINOACIDS {
                     col1_n_non_gaps += cnt;
@@ -470,25 +491,46 @@ fn align_prof_prof_ordered(
         let j_start = r_lo.max(1);
         let p2_scores = &p2.scores;
 
+        if use_soa && j_start <= r_hi {
+            unsafe {
+                famsa_cpu_dp_dot_row(
+                    s2_soa.as_ptr(),
+                    stride as u32,
+                    col1_syms.as_ptr(),
+                    col1_cnts.as_ptr(),
+                    col1_size as u32,
+                    j_start as u32,
+                    r_hi as u32,
+                    t_row.as_mut_ptr(),
+                );
+            }
+        }
+
         for j in j_start..=r_hi {
             let s2 = &p2_scores[j];
 
-            // Sparse dot product t = sum_k col1_nz[k].cnt * s2[col1_nz[k].sym]
-            let t: i64 = match col1_size {
-                1 => col1_nz[0].1 * s2[col1_nz[0].0],
-                2 => col1_nz[0].1 * s2[col1_nz[0].0] + col1_nz[1].1 * s2[col1_nz[1].0],
-                3 => {
-                    col1_nz[0].1 * s2[col1_nz[0].0]
-                        + col1_nz[1].1 * s2[col1_nz[1].0]
-                        + col1_nz[2].1 * s2[col1_nz[2].0]
-                }
-                0 => 0,
-                _ => {
-                    let mut acc = 0i64;
-                    for k in 0..col1_size {
-                        acc += col1_nz[k].1 * s2[col1_nz[k].0];
+            let t: i64 = if use_soa {
+                t_row[j]
+            } else {
+                match col1_size {
+                    1 => col1_cnts[0] * s2[col1_syms[0] as usize],
+                    2 => {
+                        col1_cnts[0] * s2[col1_syms[0] as usize]
+                            + col1_cnts[1] * s2[col1_syms[1] as usize]
                     }
-                    acc
+                    3 => {
+                        col1_cnts[0] * s2[col1_syms[0] as usize]
+                            + col1_cnts[1] * s2[col1_syms[1] as usize]
+                            + col1_cnts[2] * s2[col1_syms[2] as usize]
+                    }
+                    0 => 0,
+                    _ => {
+                        let mut acc = 0i64;
+                        for k in 0..col1_size {
+                            acc += col1_cnts[k] * s2[col1_syms[k] as usize];
+                        }
+                        acc
+                    }
                 }
             };
 
@@ -856,12 +898,13 @@ pub fn apply_path_to_gapped_seqs(
     out
 }
 
-/// Progressive alignment with Wave-Parallel Rayon Scheduling + Lazy Tree-Op Gap Materialization.
+/// Progressive alignment with Wave-Parallel GPU/CPU Scheduling + Lazy Tree-Op Gap Materialization.
 /// Returns (root_width, unique_leaf_col_maps[0..n_unique-1], root_profile).
 pub fn run_progressive_alignment(
     unique_seqs: &[&Sequence],
     tree: &TreeStructure,
     params: &Params,
+    cuda: Option<&CudaBackend>,
 ) -> (usize, Vec<Vec<u32>>, Profile) {
     let n = unique_seqs.len();
     if n == 1 {
@@ -916,7 +959,123 @@ pub fn run_progressive_alignment(
             })
             .collect();
 
-        let results: Vec<(usize, Profile, Vec<u8>, bool)> = if tasks.len() >= 2 {
+        // Decide whether this wave is large enough to offload to GPU anti-diagonal DP
+        let total_dp_cells: u64 = tasks
+            .iter()
+            .map(|(_, p1, p2)| (p1.width as u64) * (p2.width as u64))
+            .sum();
+
+        let gpu_results: Option<Vec<(usize, Profile, Vec<u8>, bool)>> = if let Some(gpu) = cuda {
+            if total_dp_cells >= 32_768 && total_dp_cells <= 500_000_000 {
+                // Determine exact canonical ordering (swapped) per task and pack compact batch buffers
+                let mut ordered: Vec<(usize, bool)> = Vec::with_capacity(tasks.len());
+                let mut descs: Vec<FamsaDpTaskDesc> = Vec::with_capacity(tasks.len());
+                let mut c1_cols_tot = 0u64;
+                let mut c2_cols_tot = 0u64;
+                let mut paths_cap = 0u64;
+
+                for (idx, (_, p1, p2)) in tasks.iter().enumerate() {
+                    let swap_order = if p1.n_seqs == 1 && p2.n_seqs == 1 {
+                        false
+                    } else if p1.n_seqs == 1 {
+                        false
+                    } else if p2.n_seqs == 1 {
+                        true
+                    } else {
+                        p1.count_non_zeros() * p2.width >= p2.count_non_zeros() * p1.width
+                    };
+                    let (a, b) = if swap_order { (p2, p1) } else { (p1, p2) };
+                    ordered.push((idx, swap_order));
+                    descs.push(FamsaDpTaskDesc {
+                        w1: a.width as u32,
+                        w2: b.width as u32,
+                        card1: a.n_seqs as u32,
+                        card2: b.n_seqs as u32,
+                        c1_off: c1_cols_tot,
+                        s1_off: c1_cols_tot,
+                        c2_off: c2_cols_tot,
+                        s2_off: c2_cols_tot,
+                        path_off: paths_cap,
+                    });
+                    c1_cols_tot += (a.width + 1) as u64;
+                    c2_cols_tot += (b.width + 1) as u64;
+                    paths_cap += (a.width + b.width + 1) as u64;
+                }
+
+                let mut c1_buf = Vec::<i32>::with_capacity(c1_cols_tot as usize * NO_SYMBOLS);
+                let mut s1_buf = Vec::<i64>::with_capacity(c1_cols_tot as usize * NO_SYMBOLS);
+                let mut c2_buf = Vec::<i32>::with_capacity(c2_cols_tot as usize * NO_SYMBOLS);
+                let mut s2_buf = Vec::<i64>::with_capacity(c2_cols_tot as usize * NO_SYMBOLS);
+
+                for &(idx, swap_order) in &ordered {
+                    let (_, ref p1, ref p2) = tasks[idx];
+                    let (a, b) = if swap_order { (p2, p1) } else { (p1, p2) };
+                    for col in &a.counters {
+                        c1_buf.extend_from_slice(col);
+                    }
+                    for col in &a.scores {
+                        s1_buf.extend_from_slice(col);
+                    }
+                    for col in &b.counters {
+                        c2_buf.extend_from_slice(col);
+                    }
+                    for col in &b.scores {
+                        s2_buf.extend_from_slice(col);
+                    }
+                }
+
+                let mut out_paths = vec![0u8; paths_cap as usize];
+                let mut out_plens = vec![0u32; tasks.len()];
+                let mut out_scores = vec![0i64; tasks.len()];
+
+                if gpu
+                    .align_wave_batch(
+                        &descs,
+                        &c1_buf,
+                        c1_cols_tot,
+                        &s1_buf,
+                        c1_cols_tot,
+                        &c2_buf,
+                        c2_cols_tot,
+                        &s2_buf,
+                        c2_cols_tot,
+                        params.gap_open,
+                        params.gap_ext,
+                        params.gap_term_open,
+                        params.gap_term_ext,
+                        &mut out_paths,
+                        &mut out_plens,
+                        &mut out_scores,
+                    )
+                    .is_ok()
+                {
+                    let res: Vec<(usize, Profile, Vec<u8>, bool)> = (0..tasks.len())
+                        .into_par_iter()
+                        .map(|k| {
+                            let (u, ref p1, ref p2) = tasks[k];
+                            let swap_order = ordered[k].1;
+                            let (a, b) = if swap_order { (p2, p1) } else { (p1, p2) };
+                            let poff = descs[k].path_off as usize;
+                            let plen = out_plens[k] as usize;
+                            let path = out_paths[poff..poff + plen].to_vec();
+                            let merged = construct_merged_profile(a, b, &path, out_scores[k], params);
+                            (u, merged, path, swap_order)
+                        })
+                        .collect();
+                    Some(res)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let results: Vec<(usize, Profile, Vec<u8>, bool)> = if let Some(gr) = gpu_results {
+            gr
+        } else if tasks.len() >= 2 {
             tasks
                 .into_par_iter()
                 .map_init(DpScratch::default, |scratch, (u, p1, p2)| {

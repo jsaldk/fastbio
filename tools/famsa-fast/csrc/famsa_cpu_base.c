@@ -125,3 +125,46 @@ void famsa_cpu_lcs_one_vs_many(
         famsa_cpu_lcs_scalar(U, W, target_seqs, target_lens, n_targets, out_lcs);
     }
 }
+
+void famsa_cpu_dp_dot_row_scalar(
+    const int64_t* s2_soa, uint32_t stride_j,
+    const uint32_t* col1_syms, const int64_t* col1_cnts, uint32_t col1_size,
+    uint32_t j_start, uint32_t j_end, int64_t* out_t)
+{
+    if (j_start > j_end) return;
+    if (col1_size == 0) {
+        memset(out_t + j_start, 0, (size_t)(j_end - j_start + 1u) * sizeof(int64_t));
+        return;
+    }
+    const int64_t* r0 = s2_soa + (size_t)col1_syms[0] * stride_j;
+    int64_t c0 = col1_cnts[0];
+    if (c0 == 1) {
+        memcpy(out_t + j_start, r0 + j_start, (size_t)(j_end - j_start + 1u) * sizeof(int64_t));
+    } else {
+        for (uint32_t j = j_start; j <= j_end; ++j) out_t[j] = c0 * r0[j];
+    }
+    for (uint32_t k = 1; k < col1_size; ++k) {
+        const int64_t* rk = s2_soa + (size_t)col1_syms[k] * stride_j;
+        int64_t ck = col1_cnts[k];
+        if (ck == 1) {
+            for (uint32_t j = j_start; j <= j_end; ++j) out_t[j] += rk[j];
+        } else {
+            for (uint32_t j = j_start; j <= j_end; ++j) out_t[j] += ck * rk[j];
+        }
+    }
+}
+
+void famsa_cpu_dp_dot_row(
+    const int64_t* s2_soa, uint32_t stride_j,
+    const uint32_t* col1_syms, const int64_t* col1_cnts, uint32_t col1_size,
+    uint32_t j_start, uint32_t j_end, int64_t* out_t)
+{
+    int isa = famsa_cpu_detect_isa();
+    if (isa == FAMSA_ISA_AVX512) {
+        famsa_cpu_dp_dot_row_avx512(s2_soa, stride_j, col1_syms, col1_cnts, col1_size, j_start, j_end, out_t);
+    } else if (isa == FAMSA_ISA_AVX2) {
+        famsa_cpu_dp_dot_row_avx2(s2_soa, stride_j, col1_syms, col1_cnts, col1_size, j_start, j_end, out_t);
+    } else {
+        famsa_cpu_dp_dot_row_scalar(s2_soa, stride_j, col1_syms, col1_cnts, col1_size, j_start, j_end, out_t);
+    }
+}

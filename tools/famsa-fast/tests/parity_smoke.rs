@@ -105,7 +105,7 @@ fn end_to_end_mst_progressive_and_refine() {
     assert_eq!(tree.len(), 2 * seqs.len() - 1);
     assert!(mst_w.unwrap() > 0.0);
 
-    let (width, col_maps, _prof) = run_progressive_alignment(&refs, &tree, &params);
+    let (width, col_maps, _prof) = run_progressive_alignment(&refs, &tree, &params, None);
     assert!(width >= seqs[0].len());
     assert_eq!(col_maps.len(), seqs.len());
 

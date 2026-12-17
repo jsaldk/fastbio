@@ -13,7 +13,7 @@ Every tool lives in its own **self-contained** folder under `tools/<tool>/` with
 | **`enzymm-fast`** | `enzymm` | `276 struct/s` (`1.87M queries/s`) | `655.6x` 1t / `44.9x` 64t | `411/411` (`0.000000 A/logE/deg`) | `1.56–3.64 GiB` | [tools/enzymm-fast](tools/enzymm-fast/README.md) |
 | **`plmc-cuda`** | `plmc` | `2.76 MSA/s` (`0.36 s` DHFR `fp32`) | `491.4x` 1t / `102.5x` 16t | `100.0%` top-L, byte-exact `.params` (`fp64`) | `0.5–2.0 GiB` | [tools/plmc-cuda](tools/plmc-cuda/README.md) |
 | **`alphasurf-fast`** | `alphasurf` | `419.3 mono/s` (AMX) / `60.7 cplx/s` (H200) | `36.4x` cplx / `56.7–66.3x` mono | `23,423/23,423` (`100.00%` `fp32`) | `2.86 GiB` | [tools/alphasurf-fast](tools/alphasurf-fast/README.md) |
-| **`famsa-fast`** | `famsa` | `20,085 seq/s` (`2.49 s` 50k LRR, H200) | `59.2x` tree / `8.3x` 1t / `3.7x` 32t | `100.00%` bit-exact (`13/13` + `0.0` dist) | `0.28 GiB` | [tools/famsa-fast](tools/famsa-fast/README.md) |
+| **`famsa-fast`** | `famsa` | `30,972 seq/s` (`1.61 s` 50k LRR, H200) | `355.6x` tree / `8.95x` 1t / `5.76x` 32t | `100.00%` bit-exact (`16/16` + `0.0` dist) | `0.28–0.35 GiB` | [tools/famsa-fast](tools/famsa-fast/README.md) |
 
 ## Unified `fastbio` CLI
 

@@ -13,13 +13,30 @@ struct FamsaCudaCtx {
     int cc_major;
     int cc_minor;
     int sm_count;
+    // Persistent scratch slab for Stage 2 GPU DP (zero per-wave cudaMalloc)
+    void*  dp_slab;
+    size_t dp_slab_bytes;
 };
+
+static void* ensure_dp_slab(FamsaCudaCtx* ctx, size_t need) {
+    if (need <= ctx->dp_slab_bytes && ctx->dp_slab) return ctx->dp_slab;
+    if (ctx->dp_slab) {
+        cudaFree(ctx->dp_slab);
+        ctx->dp_slab = nullptr;
+        ctx->dp_slab_bytes = 0;
+    }
+    size_t alloc_sz = (need + (16ULL << 20) - 1ULL) & ~((16ULL << 20) - 1ULL);
+    if (cudaMalloc(&ctx->dp_slab, alloc_sz) != cudaSuccess) {
+        return nullptr;
+    }
+    ctx->dp_slab_bytes = alloc_sz;
+    return ctx->dp_slab;
+}
 
 // ============================================================================
 // PTX 3-instruction LOP3 + hardware carry-chain bit-parallel LCS helpers
 // ============================================================================
 
-// Single-word step (W == 1)
 __device__ __forceinline__ void lcs_step_1(uint32_t& v0, uint32_t u0) {
     uint32_t t0, v2;
     asm("and.b32 %0, %1, %3;\n\t"
@@ -29,7 +46,6 @@ __device__ __forceinline__ void lcs_step_1(uint32_t& v0, uint32_t u0) {
         : "r"(u0));
 }
 
-// 2-word step (W == 2)
 __device__ __forceinline__ void lcs_step_2(uint32_t& v0, uint32_t& v1, uint32_t u0, uint32_t u1) {
     uint32_t t0, t1, s0, s1;
     asm("and.b32 %0, %4, %6;\n\t"
@@ -42,7 +58,6 @@ __device__ __forceinline__ void lcs_step_2(uint32_t& v0, uint32_t& v1, uint32_t 
         : "r"(u0), "r"(u1));
 }
 
-// 3-word step (W == 3)
 __device__ __forceinline__ void lcs_step_3(
     uint32_t& v0, uint32_t& v1, uint32_t& v2,
     uint32_t u0, uint32_t u1, uint32_t u2)
@@ -63,7 +78,32 @@ __device__ __forceinline__ void lcs_step_3(
         : "r"(u0), "r"(u1), "r"(u2));
 }
 
-// 4-word step with carry_in (0 or 1) and carry_out (0 or 1)
+__device__ __forceinline__ void lcs_step_4_first(
+    uint32_t& v0, uint32_t& v1, uint32_t& v2, uint32_t& v3,
+    uint32_t u0, uint32_t u1, uint32_t u2, uint32_t u3,
+    uint32_t& carry)
+{
+    uint32_t t0, t1, t2, t3, s0, s1, s2, s3;
+    asm("and.b32 %0, %8,  %13;\n\t"
+        "and.b32 %1, %9,  %14;\n\t"
+        "and.b32 %2, %10, %15;\n\t"
+        "and.b32 %3, %11, %16;\n\t"
+        "add.cc.u32  %4, %8,  %0;\n\t"
+        "addc.cc.u32 %5, %9,  %1;\n\t"
+        "addc.cc.u32 %6, %10, %2;\n\t"
+        "addc.cc.u32 %7, %11, %3;\n\t"
+        "addc.u32    %12, 0, 0;\n\t"
+        "lop3.b32 %8,  %4, %13, %8,  0xF2;\n\t"
+        "lop3.b32 %9,  %5, %14, %9,  0xF2;\n\t"
+        "lop3.b32 %10, %6, %15, %10, 0xF2;\n\t"
+        "lop3.b32 %11, %7, %16, %11, 0xF2;"
+        : "=&r"(t0), "=&r"(t1), "=&r"(t2), "=&r"(t3),
+          "=&r"(s0), "=&r"(s1), "=&r"(s2), "=&r"(s3),
+          "+r"(v0), "+r"(v1), "+r"(v2), "+r"(v3),
+          "=r"(carry)
+        : "r"(u0), "r"(u1), "r"(u2), "r"(u3));
+}
+
 __device__ __forceinline__ void lcs_step_4_carry(
     uint32_t& v0, uint32_t& v1, uint32_t& v2, uint32_t& v3,
     uint32_t u0, uint32_t u1, uint32_t u2, uint32_t u3,
@@ -91,34 +131,6 @@ __device__ __forceinline__ void lcs_step_4_carry(
         : "r"(u0), "r"(u1), "r"(u2), "r"(u3));
 }
 
-// 4-word step starting at word 0 (no carry_in), outputting carry
-__device__ __forceinline__ void lcs_step_4_first(
-    uint32_t& v0, uint32_t& v1, uint32_t& v2, uint32_t& v3,
-    uint32_t u0, uint32_t u1, uint32_t u2, uint32_t u3,
-    uint32_t& carry)
-{
-    uint32_t t0, t1, t2, t3, s0, s1, s2, s3;
-    asm("and.b32 %0, %8,  %13;\n\t"
-        "and.b32 %1, %9,  %14;\n\t"
-        "and.b32 %2, %10, %15;\n\t"
-        "and.b32 %3, %11, %16;\n\t"
-        "add.cc.u32  %4, %8,  %0;\n\t"
-        "addc.cc.u32 %5, %9,  %1;\n\t"
-        "addc.cc.u32 %6, %10, %2;\n\t"
-        "addc.cc.u32 %7, %11, %3;\n\t"
-        "addc.u32    %12, 0, 0;\n\t"
-        "lop3.b32 %8,  %4, %13, %8,  0xF2;\n\t"
-        "lop3.b32 %9,  %5, %14, %9,  0xF2;\n\t"
-        "lop3.b32 %10, %6, %15, %10, 0xF2;\n\t"
-        "lop3.b32 %11, %7, %16, %11, 0xF2;"
-        : "=&r"(t0), "=&r"(t1), "=&r"(t2), "=&r"(t3),
-          "=&r"(s0), "=&r"(s1), "=&r"(s2), "=&r"(s3),
-          "+r"(v0), "+r"(v1), "+r"(v2), "+r"(v3),
-          "=r"(carry)
-        : "r"(u0), "r"(u1), "r"(u2), "r"(u3));
-}
-
-// 1-word step with carry_in and carry_out
 __device__ __forceinline__ void lcs_step_1_carry(uint32_t& v0, uint32_t u0, uint32_t& carry) {
     uint32_t t0, s0, dummy;
     asm("and.b32 %0, %2, %5;\n\t"
@@ -168,26 +180,76 @@ __device__ __forceinline__ uint32_t lcs_eval_fixed(
     uint32_t n_packs = (target_len + 3u) >> 2;
     for (uint32_t p = 0; p < n_packs; ++p) {
         uint32_t pack = packed_T[(size_t)p * N_pad + target_j];
-        uint32_t c0 = pack & 0xFFu;
-        uint32_t c1 = (pack >> 8) & 0xFFu;
-        uint32_t c2 = (pack >> 16) & 0xFFu;
-        uint32_t c3 = pack >> 24;
-        lcs_apply_char_fixed<W>(V, s_U + c0 * W);
-        lcs_apply_char_fixed<W>(V, s_U + c1 * W);
-        lcs_apply_char_fixed<W>(V, s_U + c2 * W);
-        lcs_apply_char_fixed<W>(V, s_U + c3 * W);
+        lcs_apply_char_fixed<W>(V, s_U + (pack & 0xFFu) * W);
+        lcs_apply_char_fixed<W>(V, s_U + ((pack >> 8) & 0xFFu) * W);
+        lcs_apply_char_fixed<W>(V, s_U + ((pack >> 16) & 0xFFu) * W);
+        lcs_apply_char_fixed<W>(V, s_U + (pack >> 24) * W);
     }
 
     uint32_t lcs = 0;
     #pragma unroll
-    for (int w = 0; w < W; ++w) {
-        lcs += __popc(~V[w]);
-    }
+    for (int w = 0; w < W; ++w) lcs += __popc(~V[w]);
     return lcs;
 }
 
-// General fallback for arbitrary W (L > 1024, or W up to 256 -> L <= 8192)
-// Uses global-memory U for query when W > 32 (s_U not big enough)
+// 4-query register-tiled LCS for small W (W <= 4): shares ONE coalesced packed_T load across 4 queries!
+template <int W>
+__device__ __forceinline__ void lcs_eval_fixed_q4(
+    const uint32_t* __restrict__ s_U0,
+    const uint32_t* __restrict__ s_U1,
+    const uint32_t* __restrict__ s_U2,
+    const uint32_t* __restrict__ s_U3,
+    uint32_t target_j,
+    uint32_t target_len,
+    const uint32_t* __restrict__ packed_T,
+    uint32_t N_pad,
+    uint32_t out4[4])
+{
+    uint32_t V0[W], V1[W], V2[W], V3[W];
+    #pragma unroll
+    for (int w = 0; w < W; ++w) {
+        V0[w] = 0xFFFFFFFFu; V1[w] = 0xFFFFFFFFu;
+        V2[w] = 0xFFFFFFFFu; V3[w] = 0xFFFFFFFFu;
+    }
+
+    uint32_t n_packs = (target_len + 3u) >> 2;
+    for (uint32_t p = 0; p < n_packs; ++p) {
+        uint32_t pack = packed_T[(size_t)p * N_pad + target_j];
+        uint32_t c0 = pack & 0xFFu;
+        uint32_t c1 = (pack >> 8) & 0xFFu;
+        uint32_t c2 = (pack >> 16) & 0xFFu;
+        uint32_t c3 = pack >> 24;
+
+        lcs_apply_char_fixed<W>(V0, s_U0 + c0 * W);
+        lcs_apply_char_fixed<W>(V1, s_U1 + c0 * W);
+        lcs_apply_char_fixed<W>(V2, s_U2 + c0 * W);
+        lcs_apply_char_fixed<W>(V3, s_U3 + c0 * W);
+
+        lcs_apply_char_fixed<W>(V0, s_U0 + c1 * W);
+        lcs_apply_char_fixed<W>(V1, s_U1 + c1 * W);
+        lcs_apply_char_fixed<W>(V2, s_U2 + c1 * W);
+        lcs_apply_char_fixed<W>(V3, s_U3 + c1 * W);
+
+        lcs_apply_char_fixed<W>(V0, s_U0 + c2 * W);
+        lcs_apply_char_fixed<W>(V1, s_U1 + c2 * W);
+        lcs_apply_char_fixed<W>(V2, s_U2 + c2 * W);
+        lcs_apply_char_fixed<W>(V3, s_U3 + c2 * W);
+
+        lcs_apply_char_fixed<W>(V0, s_U0 + c3 * W);
+        lcs_apply_char_fixed<W>(V1, s_U1 + c3 * W);
+        lcs_apply_char_fixed<W>(V2, s_U2 + c3 * W);
+        lcs_apply_char_fixed<W>(V3, s_U3 + c3 * W);
+    }
+
+    uint32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+    #pragma unroll
+    for (int w = 0; w < W; ++w) {
+        a0 += __popc(~V0[w]); a1 += __popc(~V1[w]);
+        a2 += __popc(~V2[w]); a3 += __popc(~V3[w]);
+    }
+    out4[0] = a0; out4[1] = a1; out4[2] = a2; out4[3] = a3;
+}
+
 __device__ uint32_t lcs_eval_dynamic(
     const uint32_t* __restrict__ U_query,
     uint32_t W,
@@ -212,34 +274,53 @@ __device__ uint32_t lcs_eval_dynamic(
         }
     }
     uint32_t lcs = 0;
-    for (uint32_t w = 0; w < W; ++w) {
-        lcs += __popc(~V_buf[w]);
-    }
+    for (uint32_t w = 0; w < W; ++w) lcs += __popc(~V_buf[w]);
     return lcs;
 }
 
-// Exact distance transform matching FAMSA 2.5.2 (double precision)
-__device__ __forceinline__ double calc_dist_f64(uint32_t lcs, uint32_t len1, uint32_t len2, int dist_mode) {
-    if (lcs == 0) {
-        return nextafter(DBL_MAX, 0.0);
-    }
-    double indel = (double)(len1 + len2 - 2u * lcs);
+// ============================================================================
+// LUT-accelerated exact distance helpers (ZERO libdevice pow() calls!)
+// ============================================================================
+
+__device__ __forceinline__ double calc_dist_lut_f64(
+    uint32_t lcs, uint32_t len1, uint32_t len2, int dist_mode,
+    const double* __restrict__ pow075_f64)
+{
+    if (lcs == 0u) return nextafter(DBL_MAX, 0.0);
+    uint32_t indel = len1 + len2 - 2u * lcs;
     if (dist_mode == FAMSA_DIST_INDEL075_DIV_LCS) {
-        return pow(indel, 0.75) / (double)lcs;
+        return pow075_f64[indel] / (double)lcs;
     } else {
-        return indel / (double)lcs;
+        return (double)indel / (double)lcs;
     }
 }
 
-__device__ __forceinline__ double min_possible_dist_f64(uint32_t len1, uint32_t len2, int dist_mode) {
+__device__ __forceinline__ float calc_dist_lut_f32_fast(
+    uint32_t lcs, uint32_t len1, uint32_t len2, int dist_mode,
+    const float* __restrict__ pow075_f32,
+    const float* __restrict__ inv_lcs_f32)
+{
+    if (lcs == 0u) return FLT_MAX;
+    uint32_t indel = len1 + len2 - 2u * lcs;
+    if (dist_mode == FAMSA_DIST_INDEL075_DIV_LCS) {
+        return pow075_f32[indel] * inv_lcs_f32[lcs];
+    } else {
+        return (float)indel * inv_lcs_f32[lcs];
+    }
+}
+
+__device__ __forceinline__ double min_possible_dist_lut_f64(
+    uint32_t len1, uint32_t len2, int dist_mode,
+    const double* __restrict__ pow075_f64)
+{
     uint32_t min_l = (len1 < len2) ? len1 : len2;
     uint32_t max_l = (len1 > len2) ? len1 : len2;
-    if (min_l == 0) return nextafter(DBL_MAX, 0.0);
-    double diff = (double)(max_l - min_l);
+    if (min_l == 0u) return nextafter(DBL_MAX, 0.0);
+    uint32_t diff = max_l - min_l;
     if (dist_mode == FAMSA_DIST_INDEL075_DIV_LCS) {
-        return pow(diff, 0.75) / (double)min_l;
+        return pow075_f64[diff] / (double)min_l;
     } else {
-        return diff / (double)min_l;
+        return (double)diff / (double)min_l;
     }
 }
 
@@ -250,8 +331,188 @@ __device__ __forceinline__ uint64_t pack_pair_key(uint32_t u, uint32_t v) {
 }
 
 // ============================================================================
-// Boruvka MST Kernel (1 block of 128 threads per active query vertex)
+// Turbo Boruvka MST Kernels:
+// 1. Q_TILE=4 register-tiled kernel for W <= 4 (4x less packed_T memory traffic!)
+// 2. LUT-accelerated single-query kernel for W = 5..32 (zero pow() calls + FP32 pre-filter!)
 // ============================================================================
+
+template <int W>
+__global__ void kernel_boruvka_q4(
+    const uint32_t* __restrict__ active_queries,
+    uint32_t n_active,
+    uint32_t n_seqs,
+    uint32_t N_pad,
+    const uint32_t* __restrict__ packed_T,
+    const uint32_t* __restrict__ lens,
+    const uint32_t* __restrict__ comp,
+    int dist_mode,
+    const double* __restrict__ pow075_f64,
+    const float*  __restrict__ pow075_f32,
+    const float*  __restrict__ inv_lcs_f32,
+    double* __restrict__ out_best_dist,
+    uint32_t* __restrict__ out_best_v)
+{
+    uint32_t base_q = blockIdx.x * 4u;
+    if (base_q >= n_active) return;
+
+    uint32_t q_cnt = (base_q + 4u <= n_active) ? 4u : (n_active - base_q);
+    uint32_t qis[4], qlens[4], qcomps[4];
+    for (int k = 0; k < 4; ++k) {
+        uint32_t idx = (k < (int)q_cnt) ? (base_q + k) : (n_active - 1u);
+        qis[k] = active_queries[idx];
+        qlens[k] = lens[qis[k]];
+        qcomps[k] = comp[qis[k]];
+    }
+
+    __shared__ uint32_t s_U[4 * 25 * W];
+    for (uint32_t idx = threadIdx.x; idx < 4u * 25u * W; idx += blockDim.x) {
+        s_U[idx] = 0u;
+    }
+    __syncthreads();
+
+    for (int k = 0; k < 4; ++k) {
+        uint32_t qi = qis[k];
+        uint32_t ql = qlens[k];
+        uint32_t qp = (ql + 3u) >> 2;
+        uint32_t* U_k = s_U + k * 25 * W;
+        for (uint32_t p = threadIdx.x; p < qp; p += blockDim.x) {
+            uint32_t pack = packed_T[(size_t)p * N_pad + qi];
+            for (int b = 0; b < 4; ++b) {
+                uint32_t pos = p * 4u + (uint32_t)b;
+                if (pos < ql) {
+                    uint32_t c = (pack >> (b * 8)) & 0xFFu;
+                    if (c < 20u) atomicOr(&U_k[c * W + (pos >> 5)], 1u << (pos & 31u));
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    double   best_d[4]   = {DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX};
+    float    best_df[4]  = {FLT_MAX, FLT_MAX, FLT_MAX, FLT_MAX};
+    uint32_t best_j[4]   = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    uint64_t best_key[4] = {~0ULL, ~0ULL, ~0ULL, ~0ULL};
+
+    __shared__ uint64_t s_prune[4];
+    if (threadIdx.x < 4) s_prune[threadIdx.x] = __double_as_longlong(DBL_MAX);
+    __syncthreads();
+
+    const uint32_t* U0 = s_U + 0 * 25 * W;
+    const uint32_t* U1 = s_U + 1 * 25 * W;
+    const uint32_t* U2 = s_U + 2 * 25 * W;
+    const uint32_t* U3 = s_U + 3 * 25 * W;
+
+    // Outward scan from qis[0] (sorted descending by length, so all 4 queries have very close lengths!)
+    uint32_t q_anchor = qis[0];
+    uint32_t q_max_len = qlens[0];
+    uint32_t q_min_len = qlens[3];
+
+    // Forward: j >= q_anchor
+    uint32_t prev_t_len = 0xFFFFFFFFu;
+    for (uint32_t step = threadIdx.x; ; step += blockDim.x) {
+        uint32_t j = q_anchor + step;
+        if (j >= n_seqs) break;
+        uint32_t t_len = lens[j];
+        if (t_len != prev_t_len) {
+            prev_t_len = t_len;
+            if (t_len < q_min_len) {
+                double max_b = __longlong_as_double(s_prune[0]);
+                for (int k = 1; k < 4; ++k) {
+                    double bk = __longlong_as_double(s_prune[k]);
+                    if (bk > max_b) max_b = bk;
+                }
+                if (min_possible_dist_lut_f64(q_min_len, t_len, dist_mode, pow075_f64) > max_b) break;
+            }
+        }
+        uint32_t tc = comp[j];
+        if (tc == qcomps[0] && tc == qcomps[1] && tc == qcomps[2] && tc == qcomps[3]) continue;
+
+        uint32_t lcs4[4];
+        lcs_eval_fixed_q4<W>(U0, U1, U2, U3, j, t_len, packed_T, N_pad, lcs4);
+
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            if (tc == qcomps[k]) continue;
+            float df = calc_dist_lut_f32_fast(lcs4[k], qlens[k], t_len, dist_mode, pow075_f32, inv_lcs_f32);
+            if (df <= best_df[k] * 1.00001f) {
+                double d = calc_dist_lut_f64(lcs4[k], qlens[k], t_len, dist_mode, pow075_f64);
+                uint64_t key = pack_pair_key(qis[k], j);
+                if (d < best_d[k] || (d == best_d[k] && key < best_key[k])) {
+                    best_d[k] = d; best_df[k] = (float)d; best_j[k] = j; best_key[k] = key;
+                    uint64_t db = __double_as_longlong(d);
+                    if (db < s_prune[k]) atomicMin((unsigned long long*)&s_prune[k], (unsigned long long)db);
+                }
+            }
+        }
+    }
+
+    // Backward: j < q_anchor
+    prev_t_len = 0xFFFFFFFFu;
+    for (uint32_t step = threadIdx.x + 1u; step <= q_anchor; step += blockDim.x) {
+        uint32_t j = q_anchor - step;
+        uint32_t t_len = lens[j];
+        if (t_len != prev_t_len) {
+            prev_t_len = t_len;
+            if (t_len > q_max_len) {
+                double max_b = __longlong_as_double(s_prune[0]);
+                for (int k = 1; k < 4; ++k) {
+                    double bk = __longlong_as_double(s_prune[k]);
+                    if (bk > max_b) max_b = bk;
+                }
+                if (min_possible_dist_lut_f64(q_max_len, t_len, dist_mode, pow075_f64) > max_b) break;
+            }
+        }
+        uint32_t tc = comp[j];
+        if (tc == qcomps[0] && tc == qcomps[1] && tc == qcomps[2] && tc == qcomps[3]) continue;
+
+        uint32_t lcs4[4];
+        lcs_eval_fixed_q4<W>(U0, U1, U2, U3, j, t_len, packed_T, N_pad, lcs4);
+
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            if (tc == qcomps[k]) continue;
+            float df = calc_dist_lut_f32_fast(lcs4[k], qlens[k], t_len, dist_mode, pow075_f32, inv_lcs_f32);
+            if (df <= best_df[k] * 1.00001f) {
+                double d = calc_dist_lut_f64(lcs4[k], qlens[k], t_len, dist_mode, pow075_f64);
+                uint64_t key = pack_pair_key(qis[k], j);
+                if (d < best_d[k] || (d == best_d[k] && key < best_key[k])) {
+                    best_d[k] = d; best_df[k] = (float)d; best_j[k] = j; best_key[k] = key;
+                    uint64_t db = __double_as_longlong(d);
+                    if (db < s_prune[k]) atomicMin((unsigned long long*)&s_prune[k], (unsigned long long)db);
+                }
+            }
+        }
+    }
+
+    // Block reduction for each of the 4 queries
+    __shared__ double   s_d[128];
+    __shared__ uint32_t s_j[128];
+    __shared__ uint64_t s_k[128];
+
+    for (uint32_t k = 0; k < q_cnt; ++k) {
+        s_d[threadIdx.x] = best_d[k];
+        s_j[threadIdx.x] = best_j[k];
+        s_k[threadIdx.x] = best_key[k];
+        __syncthreads();
+        for (uint32_t s = 64; s > 0; s >>= 1) {
+            if (threadIdx.x < s) {
+                double d2 = s_d[threadIdx.x + s];
+                uint64_t k2 = s_k[threadIdx.x + s];
+                if (d2 < s_d[threadIdx.x] || (d2 == s_d[threadIdx.x] && k2 < s_k[threadIdx.x])) {
+                    s_d[threadIdx.x] = d2;
+                    s_j[threadIdx.x] = s_j[threadIdx.x + s];
+                    s_k[threadIdx.x] = k2;
+                }
+            }
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) {
+            out_best_dist[base_q + k] = s_d[0];
+            out_best_v[base_q + k]    = s_j[0];
+        }
+        __syncthreads();
+    }
+}
 
 template <int W>
 __global__ void kernel_boruvka_fixed(
@@ -263,6 +524,9 @@ __global__ void kernel_boruvka_fixed(
     const uint32_t* __restrict__ lens,
     const uint32_t* __restrict__ comp,
     int dist_mode,
+    const double* __restrict__ pow075_f64,
+    const float*  __restrict__ pow075_f32,
+    const float*  __restrict__ inv_lcs_f32,
     double* __restrict__ out_best_dist,
     uint32_t* __restrict__ out_best_v)
 {
@@ -274,12 +538,9 @@ __global__ void kernel_boruvka_fixed(
     uint32_t q_comp = comp[qi];
 
     __shared__ uint32_t s_U[25 * W];
-    for (uint32_t idx = threadIdx.x; idx < 25 * W; idx += blockDim.x) {
-        s_U[idx] = 0u;
-    }
+    for (uint32_t idx = threadIdx.x; idx < 25 * W; idx += blockDim.x) s_U[idx] = 0u;
     __syncthreads();
 
-    // Build U[25][W] directly from packed_T for query qi
     uint32_t q_packs = (q_len + 3u) >> 2;
     for (uint32_t p = threadIdx.x; p < q_packs; p += blockDim.x) {
         uint32_t pack = packed_T[(size_t)p * N_pad + qi];
@@ -287,67 +548,66 @@ __global__ void kernel_boruvka_fixed(
             uint32_t pos = p * 4u + (uint32_t)b;
             if (pos < q_len) {
                 uint32_t c = (pack >> (b * 8)) & 0xFFu;
-                if (c < 20u) {
-                    atomicOr(&s_U[c * W + (pos >> 5)], 1u << (pos & 31u));
-                }
+                if (c < 20u) atomicOr(&s_U[c * W + (pos >> 5)], 1u << (pos & 31u));
             }
         }
     }
     __syncthreads();
 
-    double best_d = DBL_MAX;
+    double   best_d = DBL_MAX;
+    float    best_df = FLT_MAX;
     uint32_t best_j = 0xFFFFFFFFu;
-    uint64_t best_key = 0xFFFFFFFFFFFFFFFFULL;
+    uint64_t best_key = ~0ULL;
 
-    // Shared best_d for cross-thread length-bound pruning (updated periodically)
     __shared__ uint64_t s_prune_bits;
     if (threadIdx.x == 0) s_prune_bits = __double_as_longlong(DBL_MAX);
     __syncthreads();
 
-    // Scan outward from qi: first j > qi (monotonically decreasing length), then j < qi (monotonically increasing length)
-    // Outward scan finds close matches immediately, tightening the length-bound pruning!
+    uint32_t prev_t_len = 0xFFFFFFFFu;
     for (uint32_t step = threadIdx.x + 1u; ; step += blockDim.x) {
         uint32_t j = qi + step;
         if (j >= n_seqs) break;
         uint32_t t_len = lens[j];
-        double cur_bound = __longlong_as_double(s_prune_bits);
-        if (min_possible_dist_f64(q_len, t_len, dist_mode) > cur_bound) {
-            break; // All further j > qi have even smaller length -> larger min_possible_dist!
+        if (t_len != prev_t_len) {
+            prev_t_len = t_len;
+            if (min_possible_dist_lut_f64(q_len, t_len, dist_mode, pow075_f64) > __longlong_as_double(s_prune_bits)) break;
         }
         if (comp[j] == q_comp) continue;
         uint32_t lcs = lcs_eval_fixed<W>(s_U, j, t_len, packed_T, N_pad);
-        double d = calc_dist_f64(lcs, q_len, t_len, dist_mode);
-        uint64_t k = pack_pair_key(qi, j);
-        if (d < best_d || (d == best_d && k < best_key)) {
-            best_d = d;
-            best_j = j;
-            best_key = k;
-            uint64_t db = __double_as_longlong(d);
-            if (db < s_prune_bits) atomicMin((unsigned long long*)&s_prune_bits, (unsigned long long)db);
+        float df = calc_dist_lut_f32_fast(lcs, q_len, t_len, dist_mode, pow075_f32, inv_lcs_f32);
+        if (df <= best_df * 1.00001f) {
+            double d = calc_dist_lut_f64(lcs, q_len, t_len, dist_mode, pow075_f64);
+            uint64_t k = pack_pair_key(qi, j);
+            if (d < best_d || (d == best_d && k < best_key)) {
+                best_d = d; best_df = (float)d; best_j = j; best_key = k;
+                uint64_t db = __double_as_longlong(d);
+                if (db < s_prune_bits) atomicMin((unsigned long long*)&s_prune_bits, (unsigned long long)db);
+            }
         }
     }
 
+    prev_t_len = 0xFFFFFFFFu;
     for (uint32_t step = threadIdx.x + 1u; step <= qi; step += blockDim.x) {
         uint32_t j = qi - step;
         uint32_t t_len = lens[j];
-        double cur_bound = __longlong_as_double(s_prune_bits);
-        if (min_possible_dist_f64(q_len, t_len, dist_mode) > cur_bound) {
-            break; // All smaller j < qi have even larger length -> larger min_possible_dist!
+        if (t_len != prev_t_len) {
+            prev_t_len = t_len;
+            if (min_possible_dist_lut_f64(q_len, t_len, dist_mode, pow075_f64) > __longlong_as_double(s_prune_bits)) break;
         }
         if (comp[j] == q_comp) continue;
         uint32_t lcs = lcs_eval_fixed<W>(s_U, j, t_len, packed_T, N_pad);
-        double d = calc_dist_f64(lcs, q_len, t_len, dist_mode);
-        uint64_t k = pack_pair_key(qi, j);
-        if (d < best_d || (d == best_d && k < best_key)) {
-            best_d = d;
-            best_j = j;
-            best_key = k;
-            uint64_t db = __double_as_longlong(d);
-            if (db < s_prune_bits) atomicMin((unsigned long long*)&s_prune_bits, (unsigned long long)db);
+        float df = calc_dist_lut_f32_fast(lcs, q_len, t_len, dist_mode, pow075_f32, inv_lcs_f32);
+        if (df <= best_df * 1.00001f) {
+            double d = calc_dist_lut_f64(lcs, q_len, t_len, dist_mode, pow075_f64);
+            uint64_t k = pack_pair_key(qi, j);
+            if (d < best_d || (d == best_d && k < best_key)) {
+                best_d = d; best_df = (float)d; best_j = j; best_key = k;
+                uint64_t db = __double_as_longlong(d);
+                if (db < s_prune_bits) atomicMin((unsigned long long*)&s_prune_bits, (unsigned long long)db);
+            }
         }
     }
 
-    // Block reduction across 128 threads
     __shared__ double   s_d[128];
     __shared__ uint32_t s_j[128];
     __shared__ uint64_t s_k[128];
@@ -375,7 +635,6 @@ __global__ void kernel_boruvka_fixed(
     }
 }
 
-// General dynamic-W Boruvka kernel for L > 1024 (uses global scratch U and V)
 __global__ void kernel_boruvka_dynamic(
     const uint32_t* __restrict__ active_queries,
     uint32_t n_active,
@@ -386,14 +645,14 @@ __global__ void kernel_boruvka_dynamic(
     const uint32_t* __restrict__ lens,
     const uint32_t* __restrict__ comp,
     int dist_mode,
-    uint32_t* __restrict__ g_U_scratch, // gridDim.x * 25 * W_max
-    uint32_t* __restrict__ g_V_scratch, // gridDim.x * blockDim.x * W_max
+    const double* __restrict__ pow075_f64,
+    uint32_t* __restrict__ g_U_scratch,
+    uint32_t* __restrict__ g_V_scratch,
     double* __restrict__ out_best_dist,
     uint32_t* __restrict__ out_best_v)
 {
     uint32_t q_idx = blockIdx.x;
     if (q_idx >= n_active) return;
-
     uint32_t qi = active_queries[q_idx];
     uint32_t q_len = lens[qi];
     uint32_t q_comp = comp[qi];
@@ -403,9 +662,7 @@ __global__ void kernel_boruvka_dynamic(
     uint32_t* U_q = g_U_scratch + (size_t)blockIdx.x * 25u * W_max;
     uint32_t* V_t = g_V_scratch + ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * W_max;
 
-    for (uint32_t idx = threadIdx.x; idx < 25u * W; idx += blockDim.x) {
-        U_q[idx] = 0u;
-    }
+    for (uint32_t idx = threadIdx.x; idx < 25u * W; idx += blockDim.x) U_q[idx] = 0u;
     __syncthreads();
 
     uint32_t q_packs = (q_len + 3u) >> 2;
@@ -415,9 +672,7 @@ __global__ void kernel_boruvka_dynamic(
             uint32_t pos = p * 4u + (uint32_t)b;
             if (pos < q_len) {
                 uint32_t c = (pack >> (b * 8)) & 0xFFu;
-                if (c < 20u) {
-                    atomicOr(&U_q[(size_t)c * W + (pos >> 5)], 1u << (pos & 31u));
-                }
+                if (c < 20u) atomicOr(&U_q[(size_t)c * W + (pos >> 5)], 1u << (pos & 31u));
             }
         }
     }
@@ -425,7 +680,7 @@ __global__ void kernel_boruvka_dynamic(
 
     double best_d = DBL_MAX;
     uint32_t best_j = 0xFFFFFFFFu;
-    uint64_t best_key = 0xFFFFFFFFFFFFFFFFULL;
+    uint64_t best_key = ~0ULL;
 
     __shared__ uint64_t s_prune_bits;
     if (threadIdx.x == 0) s_prune_bits = __double_as_longlong(DBL_MAX);
@@ -435,10 +690,10 @@ __global__ void kernel_boruvka_dynamic(
         uint32_t j = qi + step;
         if (j >= n_seqs) break;
         uint32_t t_len = lens[j];
-        if (min_possible_dist_f64(q_len, t_len, dist_mode) > __longlong_as_double(s_prune_bits)) break;
+        if (min_possible_dist_lut_f64(q_len, t_len, dist_mode, pow075_f64) > __longlong_as_double(s_prune_bits)) break;
         if (comp[j] == q_comp) continue;
         uint32_t lcs = lcs_eval_dynamic(U_q, W, j, t_len, packed_T, N_pad, V_t);
-        double d = calc_dist_f64(lcs, q_len, t_len, dist_mode);
+        double d = calc_dist_lut_f64(lcs, q_len, t_len, dist_mode, pow075_f64);
         uint64_t k = pack_pair_key(qi, j);
         if (d < best_d || (d == best_d && k < best_key)) {
             best_d = d; best_j = j; best_key = k;
@@ -446,14 +701,13 @@ __global__ void kernel_boruvka_dynamic(
             if (db < s_prune_bits) atomicMin((unsigned long long*)&s_prune_bits, (unsigned long long)db);
         }
     }
-
     for (uint32_t step = threadIdx.x + 1u; step <= qi; step += blockDim.x) {
         uint32_t j = qi - step;
         uint32_t t_len = lens[j];
-        if (min_possible_dist_f64(q_len, t_len, dist_mode) > __longlong_as_double(s_prune_bits)) break;
+        if (min_possible_dist_lut_f64(q_len, t_len, dist_mode, pow075_f64) > __longlong_as_double(s_prune_bits)) break;
         if (comp[j] == q_comp) continue;
         uint32_t lcs = lcs_eval_dynamic(U_q, W, j, t_len, packed_T, N_pad, V_t);
-        double d = calc_dist_f64(lcs, q_len, t_len, dist_mode);
+        double d = calc_dist_lut_f64(lcs, q_len, t_len, dist_mode, pow075_f64);
         uint64_t k = pack_pair_key(qi, j);
         if (d < best_d || (d == best_d && k < best_key)) {
             best_d = d; best_j = j; best_key = k;
@@ -465,24 +719,18 @@ __global__ void kernel_boruvka_dynamic(
     __shared__ double   s_d[128];
     __shared__ uint32_t s_j[128];
     __shared__ uint64_t s_k[128];
-    s_d[threadIdx.x] = best_d;
-    s_j[threadIdx.x] = best_j;
-    s_k[threadIdx.x] = best_key;
+    s_d[threadIdx.x] = best_d; s_j[threadIdx.x] = best_j; s_k[threadIdx.x] = best_key;
     __syncthreads();
-
     for (uint32_t s = 64; s > 0; s >>= 1) {
         if (threadIdx.x < s) {
             double d2 = s_d[threadIdx.x + s];
             uint64_t k2 = s_k[threadIdx.x + s];
             if (d2 < s_d[threadIdx.x] || (d2 == s_d[threadIdx.x] && k2 < s_k[threadIdx.x])) {
-                s_d[threadIdx.x] = d2;
-                s_j[threadIdx.x] = s_j[threadIdx.x + s];
-                s_k[threadIdx.x] = k2;
+                s_d[threadIdx.x] = d2; s_j[threadIdx.x] = s_j[threadIdx.x + s]; s_k[threadIdx.x] = k2;
             }
         }
         __syncthreads();
     }
-
     if (threadIdx.x == 0) {
         out_best_dist[q_idx] = s_d[0];
         out_best_v[q_idx]    = s_j[0];
@@ -490,7 +738,7 @@ __global__ void kernel_boruvka_dynamic(
 }
 
 // ============================================================================
-// Distance Matrix & Batched Query LCS Kernels
+// Distance Matrix & Batched Query LCS Kernels (LUT-accelerated)
 // ============================================================================
 
 template <int W>
@@ -501,6 +749,7 @@ __global__ void kernel_dist_matrix_fixed(
     const uint32_t* __restrict__ lens,
     int dist_mode,
     int square,
+    const double* __restrict__ pow075_f64,
     float* __restrict__ out_mat)
 {
     uint32_t i = blockIdx.x;
@@ -533,7 +782,7 @@ __global__ void kernel_dist_matrix_fixed(
             uint32_t min_l = (q_len < t_len) ? q_len : t_len;
             val = (min_l > 0) ? ((float)lcs / (float)min_l) : 0.0f;
         } else {
-            val = (float)calc_dist_f64(lcs, q_len, t_len, dist_mode);
+            val = (float)calc_dist_lut_f64(lcs, q_len, t_len, dist_mode, pow075_f64);
         }
         if (square) {
             out_mat[(size_t)i * n_seqs + j] = val;
@@ -576,14 +825,304 @@ __global__ void kernel_lcs_queries_fixed(
     __syncthreads();
 
     for (uint32_t j = threadIdx.x; j < n_seqs; j += blockDim.x) {
-        uint32_t lcs = lcs_eval_fixed<W>(s_U, j, lens[j], packed_T, N_pad);
-        out_lcs[(size_t)q_idx * n_seqs + j] = lcs;
+        out_lcs[(size_t)q_idx * n_seqs + j] = lcs_eval_fixed<W>(s_U, j, lens[j], packed_T, N_pad);
     }
 }
 
 // ============================================================================
-// Host helper: pack sequences into transposed 4-AA uint32_t layout
+// Stage 2 GPU Wave-Batched & Wide-Profile Anti-Diagonal Affine-Gap DP Kernel
 // ============================================================================
+
+static constexpr int64_t DP_SCORE_INF = (1LL << 62);
+static constexpr int DP_GAP_OPEN      = 25;
+static constexpr int DP_GAP_EXT       = 26;
+static constexpr int DP_GAP_TERM_EXT  = 27;
+static constexpr int DP_GAP_TERM_OPEN = 28;
+static constexpr int DP_NO_AA         = 24;
+static constexpr int DP_NO_AA_GAPS    = 30;
+static constexpr uint8_t DP_DIR_D     = 0;
+static constexpr uint8_t DP_DIR_H     = 1;
+static constexpr uint8_t DP_DIR_V     = 2;
+
+struct GpuDpState {
+    int64_t d;
+    int64_t h;
+    int64_t v;
+};
+
+__global__ void kernel_align_wave_antidiag(
+    uint32_t n_tasks,
+    const FamsaDpTaskDesc* __restrict__ tasks,
+    const int32_t* __restrict__ c1_all,
+    const int64_t* __restrict__ s1_all,
+    const int32_t* __restrict__ c2_all,
+    const int64_t* __restrict__ s2_all,
+    const uint64_t* __restrict__ dp_mat_offs,
+    const uint64_t* __restrict__ aux_offs,
+    uint8_t* __restrict__ dp_mat_pool,
+    int64_t* __restrict__ aux_pool,
+    int64_t gap_open,
+    int64_t gap_ext,
+    int64_t gap_term_open,
+    int64_t gap_term_ext,
+    uint8_t* __restrict__ out_paths,
+    uint32_t* __restrict__ out_path_lens,
+    int64_t* __restrict__ out_scores)
+{
+    uint32_t tid = blockIdx.x;
+    if (tid >= n_tasks) return;
+
+    const FamsaDpTaskDesc td = tasks[tid];
+    const uint32_t w1 = td.w1;
+    const uint32_t w2 = td.w2;
+    const int64_t card1 = (int64_t)td.card1;
+    const int64_t card2 = (int64_t)td.card2;
+
+    const int32_t* c1 = c1_all + td.c1_off * 32ULL;
+    const int64_t* s1 = s1_all + td.s1_off * 32ULL;
+    const int32_t* c2 = c2_all + td.c2_off * 32ULL;
+    const int64_t* s2 = s2_all + td.s2_off * 32ULL;
+
+    const uint32_t stride = w2 + 1u;
+    uint8_t* dp_mat = dp_mat_pool + dp_mat_offs[tid];
+
+    // Layout inside aux_pool[aux_offs[tid]..]:
+    // - 3 rolling diagonals of GpuDpState (3 * 3 * (w1 + 1) int64_t)
+    // - row0_h[w2 + 1] (int64_t)
+    // - col0_v[w1 + 1] (int64_t)
+    // - p1_meta[(w1 + 1) * 9]: so, se, sto, ste, ce, cte, n_chg1, n_tchg1, n_nongaps1
+    // - p2_meta[(w2 + 1) * 7]: so, se, sto, ste, ce, cte, gaps_p2_change
+    int64_t* aux = aux_pool + aux_offs[tid];
+    GpuDpState* diag0 = (GpuDpState*)aux;
+    GpuDpState* diag1 = diag0 + (w1 + 1u);
+    GpuDpState* diag2 = diag1 + (w1 + 1u);
+    int64_t* row0_h = (int64_t*)(diag2 + (w1 + 1u));
+    int64_t* col0_v = row0_h + (w2 + 1u);
+    int64_t* p1_meta = col0_v + (w1 + 1u);
+    int64_t* p2_meta = p1_meta + (size_t)(w1 + 1u) * 9u;
+
+    // 1. Precompute p1_meta (parallel across i = 1..w1)
+    for (uint32_t i = threadIdx.x + 1u; i <= w1; i += blockDim.x) {
+        const int32_t* ci = c1 + (size_t)i * 32u;
+        int64_t so, se, sto, ste, ce, cte;
+        if (i >= w1) {
+            int64_t cnt = (int64_t)(ci[DP_GAP_TERM_OPEN] + ci[DP_GAP_TERM_EXT]);
+            so = 0; se = 0; sto = card1 - cnt; ste = cnt;
+            ce = 0; cte = card1;
+        } else {
+            int64_t next_to = (int64_t)c1[(size_t)(i + 1u) * 32u + DP_GAP_TERM_OPEN];
+            sto = next_to;
+            ste = (int64_t)(ci[DP_GAP_TERM_OPEN] + ci[DP_GAP_TERM_EXT]);
+            se  = (int64_t)(ci[DP_GAP_OPEN] + ci[DP_GAP_EXT]);
+            so  = card1 - se - sto - ste;
+            cte = next_to + ste;
+            ce  = card1 - cte;
+        }
+        int64_t n_ng = 0;
+        for (int k = 0; k < DP_NO_AA; ++k) n_ng += (int64_t)ci[k];
+        int64_t* m = p1_meta + (size_t)i * 9u;
+        m[0] = so; m[1] = se; m[2] = sto; m[3] = ste;
+        m[4] = ce; m[5] = cte;
+        m[6] = (int64_t)ci[DP_GAP_OPEN];
+        m[7] = (int64_t)ci[DP_GAP_TERM_OPEN];
+        m[8] = n_ng;
+    }
+
+    // 2. Precompute p2_meta (parallel across j = 1..w2)
+    for (uint32_t j = threadIdx.x + 1u; j <= w2; j += blockDim.x) {
+        const int32_t* cj = c2 + (size_t)j * 32u;
+        int64_t so, se, sto, ste, ce, cte;
+        if (j >= w2) {
+            int64_t cnt = (int64_t)(cj[DP_GAP_TERM_OPEN] + cj[DP_GAP_TERM_EXT]);
+            so = 0; se = 0; sto = card2 - cnt; ste = cnt;
+            ce = 0; cte = card2;
+        } else {
+            int64_t next_to = (int64_t)c2[(size_t)(j + 1u) * 32u + DP_GAP_TERM_OPEN];
+            sto = next_to;
+            ste = (int64_t)(cj[DP_GAP_TERM_OPEN] + cj[DP_GAP_TERM_EXT]);
+            se  = (int64_t)(cj[DP_GAP_OPEN] + cj[DP_GAP_EXT]);
+            so  = card2 - se - sto - ste;
+            cte = next_to + ste;
+            ce  = card2 - cte;
+        }
+        int64_t n_chg  = (int64_t)cj[DP_GAP_OPEN];
+        int64_t n_tchg = (int64_t)cj[DP_GAP_TERM_OPEN];
+        int64_t* m = p2_meta + (size_t)j * 7u;
+        m[0] = so; m[1] = se; m[2] = sto; m[3] = ste;
+        m[4] = ce; m[5] = cte;
+        m[6] = n_chg * (gap_ext - gap_open) + n_tchg * (gap_term_ext - gap_term_open);
+    }
+
+    // 3. Boundary row0_h & col0_v (thread 0, tiny O(w1+w2) prefix sum)
+    if (threadIdx.x == 0) {
+        dp_mat[0] = 0;
+        row0_h[0] = -DP_SCORE_INF;
+        if (w2 >= 1u) {
+            row0_h[1] = s2[1u * 32u + DP_GAP_TERM_OPEN] * card1;
+            dp_mat[1] = DP_DIR_H | (DP_DIR_H << 2) | (DP_DIR_H << 4);
+        }
+        for (uint32_t j = 2u; j <= w2; ++j) {
+            row0_h[j] = row0_h[j - 1u] + s2[(size_t)j * 32u + DP_GAP_TERM_EXT] * card1;
+            dp_mat[j] = DP_DIR_H | (DP_DIR_H << 2) | (DP_DIR_H << 4);
+        }
+        if (w2 >= 1u) row0_h[w2] = -DP_SCORE_INF;
+
+        col0_v[0] = -DP_SCORE_INF;
+        for (uint32_t i = 1u; i <= w1; ++i) {
+            dp_mat[(size_t)i * stride] = DP_DIR_V | (DP_DIR_V << 2) | (DP_DIR_V << 4);
+            if (i < w1) {
+                int64_t prev0 = (i == 1u) ? 0LL : col0_v[i - 1u];
+                int64_t g = (i == 1u) ? s1[(size_t)i * 32u + DP_GAP_TERM_OPEN]
+                                      : s1[(size_t)i * 32u + DP_GAP_TERM_EXT];
+                col0_v[i] = prev0 + g * card2;
+            } else {
+                col0_v[i] = -DP_SCORE_INF;
+            }
+        }
+    }
+    __syncthreads();
+
+    // 4. Anti-diagonal DP sweep: d = i + j from 2 to w1 + w2
+    // Rolling pointers: d_m2 holds diagonal d-2, d_m1 holds diagonal d-1, d_cur holds diagonal d
+    GpuDpState* d_m2  = diag0;
+    GpuDpState* d_m1  = diag1;
+    GpuDpState* d_cur = diag2;
+
+    if (threadIdx.x == 0) {
+        // Initialize d=0 at index i=0
+        d_m2[0] = {0LL, -DP_SCORE_INF, -DP_SCORE_INF};
+        // Initialize d=1: (i=0,j=1) and (i=1,j=0)
+        d_m1[0] = {-DP_SCORE_INF, (w2 >= 1u) ? row0_h[1] : -DP_SCORE_INF, -DP_SCORE_INF};
+        if (w1 >= 1u) {
+            d_m1[1] = {-DP_SCORE_INF, -DP_SCORE_INF, col0_v[1]};
+        }
+    }
+    __syncthreads();
+
+    for (uint32_t d = 2u; d <= w1 + w2; ++d) {
+        if (threadIdx.x == 0) {
+            if (d <= w2) d_cur[0] = {-DP_SCORE_INF, row0_h[d], -DP_SCORE_INF};
+            if (d <= w1) d_cur[d] = {-DP_SCORE_INF, -DP_SCORE_INF, col0_v[d]};
+        }
+        __syncthreads();
+
+        uint32_t i_min = (d > w2) ? (d - w2) : 1u;
+        uint32_t i_max = (d - 1u < w1) ? (d - 1u) : w1;
+
+        for (uint32_t i = i_min + threadIdx.x; i <= i_max; i += blockDim.x) {
+            uint32_t j = d - i;
+            const int32_t* ci = c1 + (size_t)i * 32u;
+            const int64_t* s1i = s1 + (size_t)i * 32u;
+            const int64_t* s2j = s2 + (size_t)j * 32u;
+            const int64_t* m1 = p1_meta + (size_t)i * 9u;
+            const int64_t* m2 = p2_meta + (size_t)j * 7u;
+
+            // Dot product t = sum_{k=0..29} ci[k] * s2j[k]
+            int64_t t = 0;
+            #pragma unroll 6
+            for (int k = 0; k < DP_NO_AA_GAPS; ++k) {
+                int32_t cnt = ci[k];
+                if (cnt) t += (int64_t)cnt * s2j[k];
+            }
+
+            // D state from (i-1, j-1) = d_m2[i-1]
+            GpuDpState pv = d_m2[i - 1u];
+            int64_t td = pv.d + t;
+            int64_t n_chg1 = m1[6], n_tchg1 = m1[7];
+            int64_t th = pv.h + t;
+            if (n_chg1 | n_tchg1) {
+                th += n_chg1 * (s2j[DP_GAP_EXT] - s2j[DP_GAP_OPEN])
+                    + n_tchg1 * (s2j[DP_GAP_TERM_EXT] - s2j[DP_GAP_TERM_OPEN]);
+            }
+            int64_t tv = pv.v + t + m2[6] * m1[8];
+
+            int64_t best_d; uint8_t dir_d;
+            if (td > th && td > tv) { best_d = td; dir_d = DP_DIR_D; }
+            else if (th > tv)       { best_d = th; dir_d = DP_DIR_H; }
+            else                    { best_d = tv; dir_d = DP_DIR_V; }
+
+            // H state from (i, j-1) = d_m1[i]
+            GpuDpState left = d_m1[i];
+            int64_t gap_corr_h = s2j[DP_GAP_OPEN] * m1[0]
+                               + s2j[DP_GAP_EXT] * m1[1]
+                               + s2j[DP_GAP_TERM_OPEN] * m1[2]
+                               + s2j[DP_GAP_TERM_EXT] * m1[3];
+            int64_t hd = left.d + gap_corr_h;
+            int64_t hh = left.h + s2j[DP_GAP_EXT] * m1[4] + s2j[DP_GAP_TERM_EXT] * m1[5];
+            int64_t best_h; uint8_t dir_h;
+            if (i > 1u && j > 1u) {
+                int64_t hv = left.v + gap_corr_h;
+                if (hd > hh && hd > hv) { best_h = hd; dir_h = DP_DIR_D; }
+                else if (hv > hh)       { best_h = hv; dir_h = DP_DIR_V; }
+                else                    { best_h = hh; dir_h = DP_DIR_H; }
+            } else {
+                if (hd > hh) { best_h = hd; dir_h = DP_DIR_D; }
+                else         { best_h = hh; dir_h = DP_DIR_H; }
+            }
+
+            // V state from (i-1, j) = d_m1[i-1]
+            GpuDpState up = d_m1[i - 1u];
+            int64_t gap_corr_v = s1i[DP_GAP_OPEN] * m2[0]
+                               + s1i[DP_GAP_EXT] * m2[1]
+                               + s1i[DP_GAP_TERM_OPEN] * m2[2]
+                               + s1i[DP_GAP_TERM_EXT] * m2[3];
+            int64_t vd = up.d + gap_corr_v;
+            int64_t vv = up.v + s1i[DP_GAP_EXT] * m2[4] + s1i[DP_GAP_TERM_EXT] * m2[5];
+            int64_t best_v; uint8_t dir_v;
+            if (i > 1u && j > 1u) {
+                int64_t vh = up.h + gap_corr_v;
+                if (vd > vh && vd > vv) { best_v = vd; dir_v = DP_DIR_D; }
+                else if (vh > vv)       { best_v = vh; dir_v = DP_DIR_H; }
+                else                    { best_v = vv; dir_v = DP_DIR_V; }
+            } else {
+                if (vd > vv) { best_v = vd; dir_v = DP_DIR_D; }
+                else         { best_v = vv; dir_v = DP_DIR_V; }
+            }
+
+            d_cur[i] = {best_d, best_h, best_v};
+            dp_mat[(size_t)i * stride + j] = dir_d | (dir_h << 2) | (dir_v << 4);
+        }
+        __syncthreads();
+
+        // Rotate rolling diagonal pointers
+        GpuDpState* tmp = d_m2;
+        d_m2 = d_m1;
+        d_m1 = d_cur;
+        d_cur = tmp;
+    }
+
+    // 5. Device-side traceback on thread 0 -> writes forward path directly to out_paths
+    if (threadIdx.x == 0) {
+        GpuDpState last = d_m1[w1]; // diagonal w1 + w2 is now in d_m1
+        uint8_t dir;
+        int64_t best_score;
+        if (last.d >= last.h && last.d >= last.v) { dir = DP_DIR_D; best_score = last.d; }
+        else if (last.h > last.v)                 { dir = DP_DIR_H; best_score = last.h; }
+        else                                      { dir = DP_DIR_V; best_score = last.v; }
+
+        uint8_t* dst = out_paths + td.path_off;
+        uint32_t plen = 0;
+        uint32_t ii = w1, jj = w2;
+        while (ii > 0u || jj > 0u) {
+            dst[plen++] = dir;
+            uint8_t cell = dp_mat[(size_t)ii * stride + jj];
+            if (dir == DP_DIR_D)      { dir = cell & 0x03u;        --ii; --jj; }
+            else if (dir == DP_DIR_H) { dir = (cell >> 2) & 0x03u; --jj; }
+            else                      { dir = (cell >> 4) & 0x03u; --ii; }
+        }
+        // Reverse in place to forward order
+        for (uint32_t l = 0, r = plen - 1u; l < r; ++l, --r) {
+            uint8_t tmp = dst[l]; dst[l] = dst[r]; dst[r] = tmp;
+        }
+        out_path_lens[tid] = plen;
+        out_scores[tid]    = best_score;
+    }
+}
+
+// ============================================================================
+// Host helpers
+// ============================================================================
+
 static void pack_transposed_host(
     uint32_t n_seqs,
     const uint8_t* seqs_flat,
@@ -604,7 +1143,7 @@ static void pack_transposed_host(
     out_N_pad = N_pad;
     out_P = P;
     out_max_len = max_len;
-    out_packed.assign((size_t)P * N_pad, 0x16161616u); // 22 = UNKNOWN_SYMBOL
+    out_packed.assign((size_t)P * N_pad, 0x16161616u);
 
     for (uint32_t i = 0; i < n_seqs; ++i) {
         const uint8_t* s = seqs_flat + offsets[i];
@@ -629,10 +1168,36 @@ static void pack_transposed_host(
     }
 }
 
-// Dispatch macro for W = 1..32
+static void build_luts_host(
+    uint32_t max_len,
+    std::vector<double>& pow075_f64,
+    std::vector<float>&  pow075_f32,
+    std::vector<float>&  inv_lcs_f32)
+{
+    uint32_t indel_n = 2u * max_len + 2u;
+    pow075_f64.resize(indel_n);
+    pow075_f32.resize(indel_n);
+    for (uint32_t k = 0; k < indel_n; ++k) {
+        double v = pow((double)k, 0.75);
+        pow075_f64[k] = v;
+        pow075_f32[k] = (float)v;
+    }
+    inv_lcs_f32.resize(max_len + 2u);
+    inv_lcs_f32[0] = FLT_MAX;
+    for (uint32_t k = 1u; k <= max_len + 1u; ++k) {
+        inv_lcs_f32[k] = 1.0f / (float)k;
+    }
+}
+
+#define DISPATCH_BORUVKA_Q4(W_VAL) \
+    kernel_boruvka_q4<W_VAL><<<(n_active + 3u) / 4u, 128>>>( \
+        d_active, n_active, n_seqs, N_pad, d_packed, d_lens, d_comp, dist_mode, \
+        d_pow075_f64, d_pow075_f32, d_inv_lcs_f32, d_best_dist, d_best_v)
+
 #define DISPATCH_BORUVKA(W_VAL) \
     kernel_boruvka_fixed<W_VAL><<<n_active, 128>>>( \
-        d_active, n_active, n_seqs, N_pad, d_packed, d_lens, d_comp, dist_mode, d_best_dist, d_best_v)
+        d_active, n_active, n_seqs, N_pad, d_packed, d_lens, d_comp, dist_mode, \
+        d_pow075_f64, d_pow075_f32, d_inv_lcs_f32, d_best_dist, d_best_v)
 
 static int launch_boruvka_round(
     uint32_t W,
@@ -644,9 +1209,23 @@ static int launch_boruvka_round(
     const uint32_t* d_lens,
     const uint32_t* d_comp,
     int dist_mode,
+    const double* d_pow075_f64,
+    const float*  d_pow075_f32,
+    const float*  d_inv_lcs_f32,
     double* d_best_dist,
     uint32_t* d_best_v)
 {
+    // Use 4-query register-tiled kernel when W <= 4 and enough active queries to saturate SMs
+    if (W <= 4 && n_active >= 256u) {
+        switch (W) {
+            case 1: DISPATCH_BORUVKA_Q4(1); break;
+            case 2: DISPATCH_BORUVKA_Q4(2); break;
+            case 3: DISPATCH_BORUVKA_Q4(3); break;
+            case 4: DISPATCH_BORUVKA_Q4(4); break;
+        }
+        return (cudaGetLastError() == cudaSuccess) ? 0 : -3;
+    }
+
     switch (W) {
         case  1: DISPATCH_BORUVKA( 1); break;
         case  2: DISPATCH_BORUVKA( 2); break;
@@ -664,24 +1243,11 @@ static int launch_boruvka_round(
         case 14: DISPATCH_BORUVKA(14); break;
         case 15: DISPATCH_BORUVKA(15); break;
         case 16: DISPATCH_BORUVKA(16); break;
-        case 17: DISPATCH_BORUVKA(17); break;
-        case 18: DISPATCH_BORUVKA(18); break;
-        case 19: DISPATCH_BORUVKA(19); break;
-        case 20: DISPATCH_BORUVKA(20); break;
-        case 21: DISPATCH_BORUVKA(21); break;
-        case 22: DISPATCH_BORUVKA(22); break;
-        case 23: DISPATCH_BORUVKA(23); break;
-        case 24: DISPATCH_BORUVKA(24); break;
-        case 25: DISPATCH_BORUVKA(25); break;
-        case 26: DISPATCH_BORUVKA(26); break;
-        case 27: DISPATCH_BORUVKA(27); break;
-        case 28: DISPATCH_BORUVKA(28); break;
-        case 29: DISPATCH_BORUVKA(29); break;
-        case 30: DISPATCH_BORUVKA(30); break;
-        case 31: DISPATCH_BORUVKA(31); break;
-        case 32: DISPATCH_BORUVKA(32); break;
+        case 17: case 18: case 19: case 20: DISPATCH_BORUVKA(20); break;
+        case 21: case 22: case 23: case 24: DISPATCH_BORUVKA(24); break;
+        case 25: case 26: case 27: case 28: DISPATCH_BORUVKA(28); break;
+        case 29: case 30: case 31: case 32: DISPATCH_BORUVKA(32); break;
         default: {
-            // Dynamic fallback for L > 1024: process in chunks of 256 queries to bound scratch VRAM
             uint32_t chunk = 256u;
             uint32_t* d_U_scr = nullptr;
             uint32_t* d_V_scr = nullptr;
@@ -693,7 +1259,7 @@ static int launch_boruvka_round(
                 uint32_t cnt = (off + chunk <= n_active) ? chunk : (n_active - off);
                 kernel_boruvka_dynamic<<<cnt, 128>>>(
                     d_active + off, cnt, n_seqs, N_pad, W, d_packed, d_lens, d_comp, dist_mode,
-                    d_U_scr, d_V_scr, d_best_dist + off, d_best_v + off);
+                    d_pow075_f64, d_U_scr, d_V_scr, d_best_dist + off, d_best_v + off);
             }
             cudaFree(d_U_scr);
             cudaFree(d_V_scr);
@@ -703,7 +1269,6 @@ static int launch_boruvka_round(
     return (cudaGetLastError() == cudaSuccess) ? 0 : -3;
 }
 
-// Disjoint-set union helper
 struct DSU {
     std::vector<uint32_t> parent;
     std::vector<uint32_t> sz;
@@ -746,14 +1311,11 @@ extern "C" FamsaCudaCtx* famsa_cuda_init(
     cudaDeviceProp prop;
     if (cudaGetDeviceProperties(&prop, gpu_id) != cudaSuccess) return nullptr;
 
-    // Verify runtime actually works with a tiny allocation
     void* probe = nullptr;
     if (cudaMalloc(&probe, 64) != cudaSuccess) return nullptr;
     cudaFree(probe);
 
-    if (name_buf && name_buf_len > 0) {
-        snprintf(name_buf, name_buf_len, "%s", prop.name);
-    }
+    if (name_buf && name_buf_len > 0) snprintf(name_buf, name_buf_len, "%s", prop.name);
     if (out_cc_major) *out_cc_major = prop.major;
     if (out_cc_minor) *out_cc_minor = prop.minor;
 
@@ -762,10 +1324,14 @@ extern "C" FamsaCudaCtx* famsa_cuda_init(
     ctx->cc_major = prop.major;
     ctx->cc_minor = prop.minor;
     ctx->sm_count = prop.multiProcessorCount;
+    ctx->dp_slab = nullptr;
+    ctx->dp_slab_bytes = 0;
     return ctx;
 }
 
 extern "C" void famsa_cuda_destroy(FamsaCudaCtx* ctx) {
+    if (!ctx) return;
+    if (ctx->dp_slab) cudaFree(ctx->dp_slab);
     delete ctx;
 }
 
@@ -789,12 +1355,20 @@ extern "C" int famsa_cuda_boruvka_mst(
     uint32_t W = (max_len + 31u) >> 5;
     if (W == 0) W = 1;
 
+    std::vector<double> h_pow075_f64;
+    std::vector<float>  h_pow075_f32;
+    std::vector<float>  h_inv_lcs_f32;
+    build_luts_host(max_len, h_pow075_f64, h_pow075_f32, h_inv_lcs_f32);
+
     uint32_t* d_packed = nullptr;
     uint32_t* d_lens   = nullptr;
     uint32_t* d_comp   = nullptr;
     uint32_t* d_active = nullptr;
     double*   d_best_d = nullptr;
     uint32_t* d_best_v = nullptr;
+    double*   d_pow64  = nullptr;
+    float*    d_pow32  = nullptr;
+    float*    d_inv32  = nullptr;
 
     auto cleanup = [&]() {
         if (d_packed) cudaFree(d_packed);
@@ -803,6 +1377,9 @@ extern "C" int famsa_cuda_boruvka_mst(
         if (d_active) cudaFree(d_active);
         if (d_best_d) cudaFree(d_best_d);
         if (d_best_v) cudaFree(d_best_v);
+        if (d_pow64)  cudaFree(d_pow64);
+        if (d_pow32)  cudaFree(d_pow32);
+        if (d_inv32)  cudaFree(d_inv32);
     };
 
     if (cudaMalloc(&d_packed, h_packed.size() * sizeof(uint32_t)) != cudaSuccess ||
@@ -810,13 +1387,19 @@ extern "C" int famsa_cuda_boruvka_mst(
         cudaMalloc(&d_comp,   n_seqs * sizeof(uint32_t)) != cudaSuccess ||
         cudaMalloc(&d_active, n_seqs * sizeof(uint32_t)) != cudaSuccess ||
         cudaMalloc(&d_best_d, n_seqs * sizeof(double))   != cudaSuccess ||
-        cudaMalloc(&d_best_v, n_seqs * sizeof(uint32_t)) != cudaSuccess) {
+        cudaMalloc(&d_best_v, n_seqs * sizeof(uint32_t)) != cudaSuccess ||
+        cudaMalloc(&d_pow64,  h_pow075_f64.size() * sizeof(double)) != cudaSuccess ||
+        cudaMalloc(&d_pow32,  h_pow075_f32.size() * sizeof(float))  != cudaSuccess ||
+        cudaMalloc(&d_inv32,  h_inv_lcs_f32.size() * sizeof(float)) != cudaSuccess) {
         cleanup();
         return -2;
     }
 
     if (cudaMemcpy(d_packed, h_packed.data(), h_packed.size() * sizeof(uint32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(d_lens,   lens, n_seqs * sizeof(uint32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaMemcpy(d_lens,   lens, n_seqs * sizeof(uint32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_pow64,  h_pow075_f64.data(), h_pow075_f64.size() * sizeof(double), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_pow32,  h_pow075_f32.data(), h_pow075_f32.size() * sizeof(float),  cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_inv32,  h_inv_lcs_f32.data(), h_inv_lcs_f32.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
         cleanup();
         return -3;
     }
@@ -828,64 +1411,77 @@ extern "C" int famsa_cuda_boruvka_mst(
     std::vector<double>   h_best_d(n_seqs);
     std::vector<uint32_t> h_best_v(n_seqs);
 
-    struct CompEdge {
-        double d;
-        uint32_t u;
-        uint32_t v;
-        uint64_t key;
-    };
+    struct CompEdge { double d; uint32_t u; uint32_t v; uint64_t key; };
     std::vector<CompEdge> comp_best(n_seqs);
 
     uint32_t n_edges = 0;
     uint32_t round = 0;
 
     while (n_edges < n_seqs - 1u) {
-        // Compute current component IDs and find largest component (skip it in rounds >= 1 by Cut Property!)
         uint32_t largest_comp = 0xFFFFFFFFu;
         uint32_t largest_sz = 0;
         for (uint32_t i = 0; i < n_seqs; ++i) {
             uint32_t r = dsu.find(i);
             h_comp[i] = r;
-            if (dsu.sz[r] > largest_sz) {
-                largest_sz = dsu.sz[r];
-                largest_comp = r;
-            }
+            if (dsu.sz[r] > largest_sz) { largest_sz = dsu.sz[r]; largest_comp = r; }
         }
 
         h_active.clear();
         for (uint32_t i = 0; i < n_seqs; ++i) {
-            if (round == 0 || h_comp[i] != largest_comp) {
-                h_active.push_back(i);
-            }
+            if (round == 0 || h_comp[i] != largest_comp) h_active.push_back(i);
         }
         uint32_t n_active = (uint32_t)h_active.size();
         if (n_active == 0) break;
 
         if (cudaMemcpy(d_comp,   h_comp.data(),   n_seqs   * sizeof(uint32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(d_active, h_active.data(), n_active * sizeof(uint32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
-            cleanup();
-            return -3;
+            cleanup(); return -3;
         }
 
-        int rc = launch_boruvka_round(W, n_active, n_seqs, N_pad, d_active, d_packed, d_lens, d_comp, dist_mode, d_best_d, d_best_v);
-        if (rc != 0 || cudaDeviceSynchronize() != cudaSuccess) {
-            cleanup();
-            return -4;
+        // Group contiguous sorted active_queries by actual per-query word count W_q
+        // so short queries (e.g. 99% of LRR 50k with W_q=1) don't pay max_len's W=15!
+        auto bucket_w = [](uint32_t len) -> uint32_t {
+            uint32_t wq = (len + 31u) >> 5;
+            if (wq <= 1u) return 1u;
+            if (wq <= 4u) return wq;
+            if (wq <= 8u) return 8u;
+            if (wq <= 12u) return 12u;
+            if (wq <= 16u) return 16u;
+            if (wq <= 20u) return 20u;
+            if (wq <= 24u) return 24u;
+            if (wq <= 28u) return 28u;
+            if (wq <= 32u) return 32u;
+            return wq;
+        };
+
+        uint32_t b_start = 0;
+        while (b_start < n_active) {
+            uint32_t bw = bucket_w(lens[h_active[b_start]]);
+            uint32_t b_end = b_start + 1u;
+            while (b_end < n_active && bucket_w(lens[h_active[b_end]]) == bw) {
+                ++b_end;
+            }
+            uint32_t b_cnt = b_end - b_start;
+            int rc = launch_boruvka_round(
+                bw, b_cnt, n_seqs, N_pad, d_active + b_start, d_packed, d_lens, d_comp, dist_mode,
+                d_pow64, d_pow32, d_inv32, d_best_d + b_start, d_best_v + b_start);
+            if (rc != 0) {
+                cleanup(); return -4;
+            }
+            b_start = b_end;
+        }
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            cleanup(); return -4;
         }
 
         if (cudaMemcpy(h_best_d.data(), d_best_d, n_active * sizeof(double),   cudaMemcpyDeviceToHost) != cudaSuccess ||
             cudaMemcpy(h_best_v.data(), d_best_v, n_active * sizeof(uint32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
-            cleanup();
-            return -5;
+            cleanup(); return -5;
         }
 
-        // Reduce per-vertex best edges to per-component best edges
         for (uint32_t idx = 0; idx < n_active; ++idx) {
             uint32_t c = h_comp[h_active[idx]];
-            comp_best[c].d = DBL_MAX;
-            comp_best[c].u = 0xFFFFFFFFu;
-            comp_best[c].v = 0xFFFFFFFFu;
-            comp_best[c].key = 0xFFFFFFFFFFFFFFFFULL;
+            comp_best[c] = {DBL_MAX, 0xFFFFFFFFu, 0xFFFFFFFFu, ~0ULL};
         }
         for (uint32_t idx = 0; idx < n_active; ++idx) {
             uint32_t u = h_active[idx];
@@ -901,27 +1497,19 @@ extern "C" int famsa_cuda_boruvka_mst(
             }
         }
 
-        // Merge components using exact minimum outgoing edges
         uint32_t added = 0;
         for (uint32_t idx = 0; idx < n_active; ++idx) {
             uint32_t c = h_comp[h_active[idx]];
             if (comp_best[c].u == 0xFFFFFFFFu) continue;
-            uint32_t u = comp_best[c].u;
-            uint32_t v = comp_best[c].v;
-            double d   = comp_best[c].d;
-            comp_best[c].u = 0xFFFFFFFFu; // mark processed
+            uint32_t u = comp_best[c].u, v = comp_best[c].v;
+            double d = comp_best[c].d;
+            comp_best[c].u = 0xFFFFFFFFu;
             if (dsu.unite(u, v)) {
-                out_u[n_edges] = u;
-                out_v[n_edges] = v;
-                out_dist[n_edges] = d;
-                ++n_edges;
-                ++added;
+                out_u[n_edges] = u; out_v[n_edges] = v; out_dist[n_edges] = d;
+                ++n_edges; ++added;
             }
         }
-        if (added == 0) {
-            cleanup();
-            return -6;
-        }
+        if (added == 0) { cleanup(); return -6; }
         ++round;
     }
 
@@ -931,7 +1519,7 @@ extern "C" int famsa_cuda_boruvka_mst(
 
 #define DISPATCH_DISTMAT(W_VAL) \
     kernel_dist_matrix_fixed<W_VAL><<<n_seqs, 128>>>( \
-        n_seqs, N_pad, d_packed, d_lens, dist_mode, square, d_out)
+        n_seqs, N_pad, d_packed, d_lens, dist_mode, square, d_pow64, d_out)
 
 extern "C" int famsa_cuda_dist_matrix_f32(
     FamsaCudaCtx* ctx,
@@ -951,31 +1539,37 @@ extern "C" int famsa_cuda_dist_matrix_f32(
     pack_transposed_host(n_seqs, seqs_flat, offsets, lens, N_pad, P, max_len, h_packed);
     uint32_t W = (max_len + 31u) >> 5;
     if (W == 0) W = 1;
-    if (W > 32) return -10; // let CPU handle ultra-long >1024 aa matrices seamlessly
+    if (W > 32) return -10;
+
+    std::vector<double> h_pow64;
+    std::vector<float>  h_pow32, h_inv32;
+    build_luts_host(max_len, h_pow64, h_pow32, h_inv32);
 
     size_t out_elems = square ? ((size_t)n_seqs * n_seqs) : (((size_t)n_seqs * (n_seqs - 1u)) / 2u);
     if (out_elems == 0) return 0;
 
     uint32_t* d_packed = nullptr;
     uint32_t* d_lens = nullptr;
+    double* d_pow64 = nullptr;
     float* d_out = nullptr;
     auto cleanup = [&]() {
         if (d_packed) cudaFree(d_packed);
         if (d_lens)   cudaFree(d_lens);
+        if (d_pow64)  cudaFree(d_pow64);
         if (d_out)    cudaFree(d_out);
     };
 
     if (cudaMalloc(&d_packed, h_packed.size() * sizeof(uint32_t)) != cudaSuccess ||
         cudaMalloc(&d_lens, n_seqs * sizeof(uint32_t)) != cudaSuccess ||
+        cudaMalloc(&d_pow64, h_pow64.size() * sizeof(double)) != cudaSuccess ||
         cudaMalloc(&d_out, out_elems * sizeof(float)) != cudaSuccess) {
-        cleanup();
-        return -2;
+        cleanup(); return -2;
     }
 
     if (cudaMemcpy(d_packed, h_packed.data(), h_packed.size() * sizeof(uint32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(d_lens, lens, n_seqs * sizeof(uint32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
-        cleanup();
-        return -3;
+        cudaMemcpy(d_lens, lens, n_seqs * sizeof(uint32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_pow64, h_pow64.data(), h_pow64.size() * sizeof(double), cudaMemcpyHostToDevice) != cudaSuccess) {
+        cleanup(); return -3;
     }
 
     switch (W) {
@@ -987,21 +1581,16 @@ extern "C" int famsa_cuda_dist_matrix_f32(
         case 11: DISPATCH_DISTMAT(11); break; case 12: DISPATCH_DISTMAT(12); break;
         case 13: DISPATCH_DISTMAT(13); break; case 14: DISPATCH_DISTMAT(14); break;
         case 15: DISPATCH_DISTMAT(15); break; case 16: DISPATCH_DISTMAT(16); break;
-        case 17: DISPATCH_DISTMAT(17); break; case 18: DISPATCH_DISTMAT(18); break;
-        case 19: DISPATCH_DISTMAT(19); break; case 20: DISPATCH_DISTMAT(20); break;
-        case 21: DISPATCH_DISTMAT(21); break; case 22: DISPATCH_DISTMAT(22); break;
-        case 23: DISPATCH_DISTMAT(23); break; case 24: DISPATCH_DISTMAT(24); break;
-        case 25: DISPATCH_DISTMAT(25); break; case 26: DISPATCH_DISTMAT(26); break;
-        case 27: DISPATCH_DISTMAT(27); break; case 28: DISPATCH_DISTMAT(28); break;
-        case 29: DISPATCH_DISTMAT(29); break; case 30: DISPATCH_DISTMAT(30); break;
-        case 31: DISPATCH_DISTMAT(31); break; case 32: DISPATCH_DISTMAT(32); break;
+        case 17: case 18: case 19: case 20: DISPATCH_DISTMAT(20); break;
+        case 21: case 22: case 23: case 24: DISPATCH_DISTMAT(24); break;
+        case 25: case 26: case 27: case 28: DISPATCH_DISTMAT(28); break;
+        case 29: case 30: case 31: case 32: DISPATCH_DISTMAT(32); break;
         default: cleanup(); return -10;
     }
 
     if (cudaDeviceSynchronize() != cudaSuccess ||
         cudaMemcpy(out_matrix, d_out, out_elems * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
-        cleanup();
-        return -4;
+        cleanup(); return -4;
     }
 
     cleanup();
@@ -1047,15 +1636,13 @@ extern "C" int famsa_cuda_lcs_queries_vs_all(
         cudaMalloc(&d_lens,   n_seqs * sizeof(uint32_t)) != cudaSuccess ||
         cudaMalloc(&d_qids,   n_queries * sizeof(uint32_t)) != cudaSuccess ||
         cudaMalloc(&d_out,    (size_t)n_queries * n_seqs * sizeof(uint32_t)) != cudaSuccess) {
-        cleanup();
-        return -2;
+        cleanup(); return -2;
     }
 
     if (cudaMemcpy(d_packed, h_packed.data(), h_packed.size() * sizeof(uint32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
         cudaMemcpy(d_lens,   lens, n_seqs * sizeof(uint32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
         cudaMemcpy(d_qids,   query_ids, n_queries * sizeof(uint32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
-        cleanup();
-        return -3;
+        cleanup(); return -3;
     }
 
     switch (W) {
@@ -1067,23 +1654,125 @@ extern "C" int famsa_cuda_lcs_queries_vs_all(
         case 11: DISPATCH_QUERIES(11); break; case 12: DISPATCH_QUERIES(12); break;
         case 13: DISPATCH_QUERIES(13); break; case 14: DISPATCH_QUERIES(14); break;
         case 15: DISPATCH_QUERIES(15); break; case 16: DISPATCH_QUERIES(16); break;
-        case 17: DISPATCH_QUERIES(17); break; case 18: DISPATCH_QUERIES(18); break;
-        case 19: DISPATCH_QUERIES(19); break; case 20: DISPATCH_QUERIES(20); break;
-        case 21: DISPATCH_QUERIES(21); break; case 22: DISPATCH_QUERIES(22); break;
-        case 23: DISPATCH_QUERIES(23); break; case 24: DISPATCH_QUERIES(24); break;
-        case 25: DISPATCH_QUERIES(25); break; case 26: DISPATCH_QUERIES(26); break;
-        case 27: DISPATCH_QUERIES(27); break; case 28: DISPATCH_QUERIES(28); break;
-        case 29: DISPATCH_QUERIES(29); break; case 30: DISPATCH_QUERIES(30); break;
-        case 31: DISPATCH_QUERIES(31); break; case 32: DISPATCH_QUERIES(32); break;
+        case 17: case 18: case 19: case 20: DISPATCH_QUERIES(20); break;
+        case 21: case 22: case 23: case 24: DISPATCH_QUERIES(24); break;
+        case 25: case 26: case 27: case 28: DISPATCH_QUERIES(28); break;
+        case 29: case 30: case 31: case 32: DISPATCH_QUERIES(32); break;
         default: cleanup(); return -10;
     }
 
     if (cudaDeviceSynchronize() != cudaSuccess ||
         cudaMemcpy(out_lcs, d_out, (size_t)n_queries * n_seqs * sizeof(uint32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
-        cleanup();
-        return -4;
+        cleanup(); return -4;
     }
 
     cleanup();
+    return 0;
+}
+
+extern "C" int famsa_cuda_align_wave_batch(
+    FamsaCudaCtx* ctx,
+    uint32_t n_tasks,
+    const FamsaDpTaskDesc* tasks,
+    const int32_t* c1_buf, uint64_t c1_cols_total,
+    const int64_t* s1_buf, uint64_t s1_cols_total,
+    const int32_t* c2_buf, uint64_t c2_cols_total,
+    const int64_t* s2_buf, uint64_t s2_cols_total,
+    int64_t gap_open,
+    int64_t gap_ext,
+    int64_t gap_term_open,
+    int64_t gap_term_ext,
+    uint8_t* out_paths,
+    uint64_t out_paths_cap,
+    uint32_t* out_path_lens,
+    int64_t* out_scores)
+{
+    if (!ctx || n_tasks == 0) return -1;
+    if (cudaSetDevice(ctx->gpu_id) != cudaSuccess) return -1;
+
+    std::vector<uint64_t> dp_mat_offs(n_tasks);
+    std::vector<uint64_t> aux_offs(n_tasks);
+    uint64_t total_dp_bytes = 0;
+    uint64_t total_aux_i64  = 0;
+    uint32_t max_min_w = 0;
+
+    for (uint32_t k = 0; k < n_tasks; ++k) {
+        uint64_t w1 = tasks[k].w1, w2 = tasks[k].w2;
+        dp_mat_offs[k] = total_dp_bytes;
+        total_dp_bytes += (w1 + 1ULL) * (w2 + 1ULL);
+        // Align to 16 bytes
+        total_dp_bytes = (total_dp_bytes + 15ULL) & ~15ULL;
+
+        aux_offs[k] = total_aux_i64;
+        uint64_t aux_cnt = 9ULL * (w1 + 1ULL) + (w2 + 1ULL) + (w1 + 1ULL)
+                         + 9ULL * (w1 + 1ULL) + 7ULL * (w2 + 1ULL);
+        total_aux_i64 += (aux_cnt + 7ULL) & ~7ULL;
+
+        uint32_t mw = (w1 < w2) ? (uint32_t)w1 : (uint32_t)w2;
+        if (mw > max_min_w) max_min_w = mw;
+    }
+
+    auto align16 = [](size_t x) -> size_t { return (x + 15ULL) & ~15ULL; };
+    size_t sz_tasks = align16((size_t)n_tasks * sizeof(FamsaDpTaskDesc));
+    size_t sz_c1    = align16((size_t)c1_cols_total * 32ULL * sizeof(int32_t));
+    size_t sz_s1    = align16((size_t)s1_cols_total * 32ULL * sizeof(int64_t));
+    size_t sz_c2    = align16((size_t)c2_cols_total * 32ULL * sizeof(int32_t));
+    size_t sz_s2    = align16((size_t)s2_cols_total * 32ULL * sizeof(int64_t));
+    size_t sz_dpoff = align16((size_t)n_tasks * sizeof(uint64_t));
+    size_t sz_axoff = align16((size_t)n_tasks * sizeof(uint64_t));
+    size_t sz_dpmat = align16((size_t)total_dp_bytes);
+    size_t sz_aux   = align16((size_t)total_aux_i64 * sizeof(int64_t));
+    size_t sz_paths = align16((size_t)out_paths_cap);
+    size_t sz_plens = align16((size_t)n_tasks * sizeof(uint32_t));
+    size_t sz_score = align16((size_t)n_tasks * sizeof(int64_t));
+
+    size_t total_slab = sz_tasks + sz_c1 + sz_s1 + sz_c2 + sz_s2 + sz_dpoff + sz_axoff
+                      + sz_dpmat + sz_aux + sz_paths + sz_plens + sz_score;
+    uint8_t* base = (uint8_t*)ensure_dp_slab(ctx, total_slab);
+    if (!base) return -2;
+
+    size_t cur = 0;
+    auto take = [&](size_t sz) -> void* { void* p = base + cur; cur += sz; return p; };
+
+    FamsaDpTaskDesc* d_tasks  = (FamsaDpTaskDesc*)take(sz_tasks);
+    int32_t*         d_c1     = (int32_t*)take(sz_c1);
+    int64_t*         d_s1     = (int64_t*)take(sz_s1);
+    int32_t*         d_c2     = (int32_t*)take(sz_c2);
+    int64_t*         d_s2     = (int64_t*)take(sz_s2);
+    uint64_t*        d_dpoffs = (uint64_t*)take(sz_dpoff);
+    uint64_t*        d_axoffs = (uint64_t*)take(sz_axoff);
+    uint8_t*         d_dpmat  = (uint8_t*)take(sz_dpmat);
+    int64_t*         d_aux    = (int64_t*)take(sz_aux);
+    uint8_t*         d_paths  = (uint8_t*)take(sz_paths);
+    uint32_t*        d_plens  = (uint32_t*)take(sz_plens);
+    int64_t*         d_scores = (int64_t*)take(sz_score);
+
+    if (cudaMemcpy(d_tasks,  tasks, (size_t)n_tasks * sizeof(FamsaDpTaskDesc), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_c1,     c1_buf, (size_t)c1_cols_total * 32ULL * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_s1,     s1_buf, (size_t)s1_cols_total * 32ULL * sizeof(int64_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_c2,     c2_buf, (size_t)c2_cols_total * 32ULL * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_s2,     s2_buf, (size_t)s2_cols_total * 32ULL * sizeof(int64_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_dpoffs, dp_mat_offs.data(), (size_t)n_tasks * sizeof(uint64_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_axoffs, aux_offs.data(), (size_t)n_tasks * sizeof(uint64_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+        return -3;
+    }
+
+    uint32_t threads = (max_min_w >= 512u && n_tasks <= 8u) ? 512u
+                     : (max_min_w >= 256u) ? 256u
+                     : 128u;
+
+    kernel_align_wave_antidiag<<<n_tasks, threads>>>(
+        n_tasks, d_tasks, d_c1, d_s1, d_c2, d_s2, d_dpoffs, d_axoffs, d_dpmat, d_aux,
+        gap_open, gap_ext, gap_term_open, gap_term_ext, d_paths, d_plens, d_scores);
+
+    if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+        return -4;
+    }
+
+    if (cudaMemcpy(out_paths, d_paths, (size_t)out_paths_cap, cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(out_path_lens, d_plens, (size_t)n_tasks * sizeof(uint32_t), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(out_scores, d_scores, (size_t)n_tasks * sizeof(int64_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        return -5;
+    }
     return 0;
 }

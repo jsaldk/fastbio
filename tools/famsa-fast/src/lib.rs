@@ -25,7 +25,7 @@ use crate::tree::{
 };
 use std::time::Instant;
 
-pub const VERSION: &str = "0.1.0 (FAMSA 2.5.2 parity)";
+pub const VERSION: &str = "0.2.0 (FAMSA 2.5.2 parity)";
 
 pub struct RunStats {
     pub n_sequences: usize,
@@ -303,10 +303,10 @@ pub fn run_pipeline(mut params: Params) -> Result<RunStats, String> {
         });
     }
 
-    // Stage 2: Progressive Alignment (Lazy Tree-Op Gap Materialization)
+    // Stage 2: Progressive Alignment (GPU Wave-Batched / CPU SIMD + Lazy Tree-Op Gap Materialization)
     let t_aln = Instant::now();
     let (mut aln_width, leaf_col_maps, _root_prof) =
-        run_progressive_alignment(&unique_refs, &tree, &params);
+        run_progressive_alignment(&unique_refs, &tree, &params, cuda.as_ref());
     let time_alignment = t_aln.elapsed().as_secs_f64();
 
     // Stage 3: Iterative Refinement (only materialize GappedSeqs when refinement actually runs!)
