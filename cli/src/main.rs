@@ -157,6 +157,30 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "A40 CU12 FP16 (163 cplx)",throughput: "46.2 struct/s (3.53s)",speedup: "27.7x 12t / 24.8x H200",parity: "100.00% (15 structs)",     vram: "-" },
         ],
     },
+    ToolSpec {
+        name: "famsa-fast",
+        alias: "famsa",
+        dir: "tools/famsa-fast",
+        cuda_so: "libfamsa_cuda.so",
+        cuda_cu_file: "famsa_cuda.cu",
+        cuda_libs: &[],
+        upstream: "FAMSA 2 (v2.5.2 multiple sequence alignment)",
+        summary: "Clean-room GPU Boruvka MST + AVX-512/AVX2 LCS + lazy tree-op MSA engine",
+        peak_throughput: "20,085 seq/s (50k LRR)",
+        peak_speedup: "59.2x tree / 8.3x 1t / 3.7x 32t",
+        exact_parity: "100.00% bit-exact (13/13 + 0.0 dist)",
+        vram: "0.28 GiB",
+        weights_hint: "No weights required (PFASUM43/31/60 and MIQS matrices are compiled in)",
+        cache_subdir: "famsa-fast",
+        example_cmd: "fastbio famsa -v input.fasta output.aln",
+        benchmarks: &[
+            BenchRow { backend: "H200 GPU CU13 (50k LRR)",  throughput: "20,085 seq/s (2.49s)", speedup: "3.38x 16t / 3.73x 32t",  parity: "Exact MST (0.0 diff)",     vram: "0.28 GiB" },
+            BenchRow { backend: "H200 GPU CU13 (15k LRR)",  throughput: "19,057 seq/s (0.79s)", speedup: "8.26x 1t / 2.91x 32t",   parity: "Exact MST (0.0 diff)",     vram: "0.26 GiB" },
+            BenchRow { backend: "H200 GPU CU13 (5k 500aa)", throughput: "0.186 s Stage-1 MST",  speedup: "19.3x 16t / 10.9x 32t",  parity: "Exact MST (0.0 diff)",     vram: "0.27 GiB" },
+            BenchRow { backend: "H200 GPU CU13 (4.2k hemo)",throughput: "0.013 s Stage-1 MST",  speedup: "59.2x 1t / 21.9x 32t",   parity: "100% bit-exact GPU==CPU",  vram: "0.25 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 32t (hemo)", throughput: "9,887 seq/s (0.42s)",  speedup: "2.21x 1t / 1.15x 32t",   parity: "100% bit-exact GPU==CPU",  vram: "0.00 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
@@ -791,13 +815,14 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 5);
+        assert_eq!(TOOLS.len(), 6);
         for (alias, full) in [
             ("slae", "slae-fast"),
             ("catapro", "catapro-fast"),
             ("enzymm", "enzymm-fast"),
             ("plmc", "plmc-cuda"),
             ("alphasurf", "alphasurf-fast"),
+            ("famsa", "famsa-fast"),
         ] {
             assert_eq!(find_tool(alias).unwrap().name, full);
             assert_eq!(find_tool(full).unwrap().alias, alias);

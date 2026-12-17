@@ -7,3 +7,4 @@
 3. **EnzyMM & M-CSA** (`tools/enzymm-fast`) — 3D catalytic motif matching against Mechanism and Catalytic Site Atlas (M-CSA) Jess templates (`EnzyMM 0.3.1`). Pack upstream template directories with `enzymm-fast pack`.
 4. **PLMC** (`tools/plmc-cuda`) — Potts-model direct-coupling analysis / coevolution inference (Marks Lab, MIT License).
 5. **AlphaSurf** (`tools/alphasurf-fast`) — Molecular surface geometric + spectral + DiffusionNet encoder. Obtain upstream checkpoints and export with `tools/alphasurf-fast/tools/export_weights.py`.
+6. **FAMSA 2** (`tools/famsa-fast`) — Clean-room Rust + C + CUDA implementation of the published FAMSA 2 (v2.5.2) bit-parallel LCS, single-linkage/UPGMA/NJ/medoid guide tree, progressive profile-profile alignment, and iterative refinement algorithms (Deorowicz, Debudaj-Grabysz, Gudys). Uses standard published substitution matrices (PFASUM43/31/60, MIQS).

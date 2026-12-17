@@ -20,7 +20,7 @@ echo "=== Building fastbio unified CLI ==="
 CLI_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/cli/target}"
 cp "$CLI_TARGET_DIR/release/fastbio" "$DIST_BIN/fastbio"
 
-ALL_TOOLS=(slae-fast catapro-fast enzymm-fast plmc-cuda alphasurf-fast)
+ALL_TOOLS=(slae-fast catapro-fast enzymm-fast plmc-cuda alphasurf-fast famsa-fast)
 if [ "${#SELECTED[@]}" -eq 0 ]; then
   TOOLS=("${ALL_TOOLS[@]}")
 else
@@ -56,6 +56,7 @@ if [ "$CPU_ONLY" -eq 0 ] && command -v nvcc >/dev/null 2>&1; then
       enzymm-fast)    build_cuda enzymm-fast    enzymm_cuda.cu    libenzymm_cuda.so    "" ;;
       plmc-cuda)      build_cuda plmc-cuda      plmc_cuda.cu      libplmc_cuda.so      "-lcublasLt -lcublas" ;;
       alphasurf-fast) build_cuda alphasurf-fast alphasurf_cuda.cu libalphasurf_cuda.so "-lcublasLt -lcublas" ;;
+      famsa-fast)     build_cuda famsa-fast     famsa_cuda.cu     libfamsa_cuda.so     "" ;;
     esac
   done
 else

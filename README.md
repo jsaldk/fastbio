@@ -13,13 +13,14 @@ Every tool lives in its own **self-contained** folder under `tools/<tool>/` with
 | **`enzymm-fast`** | `enzymm` | `276 struct/s` (`1.87M queries/s`) | `655.6x` 1t / `44.9x` 64t | `411/411` (`0.000000 A/logE/deg`) | `1.56–3.64 GiB` | [tools/enzymm-fast](tools/enzymm-fast/README.md) |
 | **`plmc-cuda`** | `plmc` | `2.76 MSA/s` (`0.36 s` DHFR `fp32`) | `491.4x` 1t / `102.5x` 16t | `100.0%` top-L, byte-exact `.params` (`fp64`) | `0.5–2.0 GiB` | [tools/plmc-cuda](tools/plmc-cuda/README.md) |
 | **`alphasurf-fast`** | `alphasurf` | `419.3 mono/s` (AMX) / `60.7 cplx/s` (H200) | `36.4x` cplx / `56.7–66.3x` mono | `23,423/23,423` (`100.00%` `fp32`) | `2.86 GiB` | [tools/alphasurf-fast](tools/alphasurf-fast/README.md) |
+| **`famsa-fast`** | `famsa` | `20,085 seq/s` (`2.49 s` 50k LRR, H200) | `59.2x` tree / `8.3x` 1t / `3.7x` 32t | `100.00%` bit-exact (`13/13` + `0.0` dist) | `0.28 GiB` | [tools/famsa-fast](tools/famsa-fast/README.md) |
 
 ## Unified `fastbio` CLI
 
 `fastbio` includes a zero-dependency pure-Rust launcher (`cli/`) that compiles in `<1 s` and provides hardware detection, benchmark tables, build orchestration, `ldd` checks, and zero-overhead `exec` dispatch to every tool:
 
 ```bash
-# Build the CLI and all 5 tools into dist/bin/
+# Build the CLI and all 6 tools into dist/bin/
 ./scripts/build_all.sh
 
 # Inspect catalog, verified gains (X/s + Xx), local CPU/GPU hardware, and toolchain health
@@ -33,6 +34,7 @@ Every tool lives in its own **self-contained** folder under `tools/<tool>/` with
 ./dist/bin/fastbio enzymm -i protein.pdb -o matches.tsv
 ./dist/bin/fastbio plmc -le 16.0 -lh 0.01 -m 100 -g -c out.ec msa.a3m
 ./dist/bin/fastbio alphasurf encode --precision fp32 --out ./out structures/
+./dist/bin/fastbio famsa -v input.fasta output.aln
 ```
 
 ## Design Principles

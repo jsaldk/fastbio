@@ -1,0 +1,282 @@
+use std::ffi::{CStr, CString};
+use std::os::raw::{c_char, c_int, c_void};
+use std::path::PathBuf;
+
+type InitFn = unsafe extern "C" fn(c_int, *mut c_char, usize, *mut c_int, *mut c_int) -> *mut c_void;
+type DestroyFn = unsafe extern "C" fn(*mut c_void);
+type BoruvkaFn = unsafe extern "C" fn(
+    *mut c_void,
+    u32,
+    *const u8,
+    *const u64,
+    *const u32,
+    c_int,
+    *mut u32,
+    *mut u32,
+    *mut f64,
+) -> c_int;
+type DistMatFn = unsafe extern "C" fn(
+    *mut c_void,
+    u32,
+    *const u8,
+    *const u64,
+    *const u32,
+    c_int,
+    c_int,
+    *mut f32,
+) -> c_int;
+type QueriesLcsFn = unsafe extern "C" fn(
+    *mut c_void,
+    u32,
+    *const u8,
+    *const u64,
+    *const u32,
+    *const u32,
+    u32,
+    *mut u32,
+) -> c_int;
+
+pub struct CudaBackend {
+    dl_handle: *mut c_void,
+    ctx: *mut c_void,
+    pub device_name: String,
+    pub cc_major: i32,
+    pub cc_minor: i32,
+    pub loaded_so: String,
+    destroy_fn: DestroyFn,
+    boruvka_fn: BoruvkaFn,
+    dist_mat_fn: DistMatFn,
+    queries_lcs_fn: QueriesLcsFn,
+}
+
+unsafe impl Send for CudaBackend {}
+unsafe impl Sync for CudaBackend {}
+
+impl Drop for CudaBackend {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.ctx.is_null() {
+                (self.destroy_fn)(self.ctx);
+            }
+            if !self.dl_handle.is_null() {
+                libc::dlclose(self.dl_handle);
+            }
+        }
+    }
+}
+
+fn candidate_so_paths() -> Vec<String> {
+    let mut paths = Vec::new();
+    let names = ["libfamsa_cuda.so", "libfamsa_cuda_cu12.so"];
+
+    if let Ok(exe) = std::env::current_exe() {
+        let exe_real = std::fs::canonicalize(&exe).unwrap_or(exe);
+        if let Some(dir) = exe_real.parent() {
+            for name in &names {
+                let p = dir.join(name);
+                if p.exists() {
+                    paths.push(p.to_string_lossy().into_owned());
+                }
+            }
+            if let Some(parent) = dir.parent() {
+                for sub in ["lib", "lib64", "."] {
+                    for name in &names {
+                        let p = parent.join(sub).join(name);
+                        if p.exists() {
+                            paths.push(p.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(compile_so) = option_env!("FAMSA_CUDA_SO_PATH") {
+        let p = PathBuf::from(compile_so);
+        if p.exists() {
+            paths.push(compile_so.to_string());
+        }
+        if let Some(dir) = p.parent() {
+            let cu12 = dir.join("libfamsa_cuda_cu12.so");
+            if cu12.exists() {
+                paths.push(cu12.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    for name in &names {
+        paths.push((*name).to_string());
+    }
+
+    // Deduplicate preserving order
+    let mut uniq = Vec::new();
+    for p in paths {
+        if !uniq.contains(&p) {
+            uniq.push(p);
+        }
+    }
+    uniq
+}
+
+impl CudaBackend {
+    pub fn try_load(gpu_id: i32) -> Option<Self> {
+        for cand in candidate_so_paths() {
+            let c_path = match CString::new(cand.as_str()) {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
+            unsafe {
+                let handle = libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+                if handle.is_null() {
+                    continue;
+                }
+                let sym_init = libc::dlsym(handle, b"famsa_cuda_init\0".as_ptr() as *const c_char);
+                let sym_destroy = libc::dlsym(handle, b"famsa_cuda_destroy\0".as_ptr() as *const c_char);
+                let sym_boruvka = libc::dlsym(handle, b"famsa_cuda_boruvka_mst\0".as_ptr() as *const c_char);
+                let sym_dist = libc::dlsym(handle, b"famsa_cuda_dist_matrix_f32\0".as_ptr() as *const c_char);
+                let sym_queries = libc::dlsym(handle, b"famsa_cuda_lcs_queries_vs_all\0".as_ptr() as *const c_char);
+
+                if sym_init.is_null()
+                    || sym_destroy.is_null()
+                    || sym_boruvka.is_null()
+                    || sym_dist.is_null()
+                    || sym_queries.is_null()
+                {
+                    libc::dlclose(handle);
+                    continue;
+                }
+
+                let init_fn: InitFn = std::mem::transmute(sym_init);
+                let destroy_fn: DestroyFn = std::mem::transmute(sym_destroy);
+                let boruvka_fn: BoruvkaFn = std::mem::transmute(sym_boruvka);
+                let dist_mat_fn: DistMatFn = std::mem::transmute(sym_dist);
+                let queries_lcs_fn: QueriesLcsFn = std::mem::transmute(sym_queries);
+
+                let mut name_buf = [0u8; 256];
+                let mut cc_major: c_int = 0;
+                let mut cc_minor: c_int = 0;
+                let ctx = init_fn(
+                    gpu_id as c_int,
+                    name_buf.as_mut_ptr() as *mut c_char,
+                    name_buf.len(),
+                    &mut cc_major,
+                    &mut cc_minor,
+                );
+                if ctx.is_null() {
+                    libc::dlclose(handle);
+                    continue;
+                }
+                let device_name = CStr::from_ptr(name_buf.as_ptr() as *const c_char)
+                    .to_string_lossy()
+                    .into_owned();
+
+                return Some(Self {
+                    dl_handle: handle,
+                    ctx,
+                    device_name,
+                    cc_major,
+                    cc_minor,
+                    loaded_so: cand,
+                    destroy_fn,
+                    boruvka_fn,
+                    dist_mat_fn,
+                    queries_lcs_fn,
+                });
+            }
+        }
+        None
+    }
+
+    pub fn boruvka_mst(
+        &self,
+        n_seqs: u32,
+        seqs_flat: &[u8],
+        offsets: &[u64],
+        lens: &[u32],
+        dist_mode: i32,
+    ) -> Result<(Vec<u32>, Vec<u32>, Vec<f64>), i32> {
+        let m = (n_seqs as usize).saturating_sub(1);
+        let mut out_u = vec![0u32; m];
+        let mut out_v = vec![0u32; m];
+        let mut out_d = vec![0.0f64; m];
+        let rc = unsafe {
+            (self.boruvka_fn)(
+                self.ctx,
+                n_seqs,
+                seqs_flat.as_ptr(),
+                offsets.as_ptr(),
+                lens.as_ptr(),
+                dist_mode as c_int,
+                out_u.as_mut_ptr(),
+                out_v.as_mut_ptr(),
+                out_d.as_mut_ptr(),
+            )
+        };
+        if rc == 0 {
+            Ok((out_u, out_v, out_d))
+        } else {
+            Err(rc)
+        }
+    }
+
+    pub fn dist_matrix_f32(
+        &self,
+        n_seqs: u32,
+        seqs_flat: &[u8],
+        offsets: &[u64],
+        lens: &[u32],
+        dist_mode: i32,
+        square: bool,
+    ) -> Result<Vec<f32>, i32> {
+        let n = n_seqs as usize;
+        let elems = if square { n * n } else { n * (n.saturating_sub(1)) / 2 };
+        let mut out = vec![0.0f32; elems];
+        let rc = unsafe {
+            (self.dist_mat_fn)(
+                self.ctx,
+                n_seqs,
+                seqs_flat.as_ptr(),
+                offsets.as_ptr(),
+                lens.as_ptr(),
+                dist_mode as c_int,
+                if square { 1 } else { 0 },
+                out.as_mut_ptr(),
+            )
+        };
+        if rc == 0 {
+            Ok(out)
+        } else {
+            Err(rc)
+        }
+    }
+
+    pub fn lcs_queries_vs_all(
+        &self,
+        n_seqs: u32,
+        seqs_flat: &[u8],
+        offsets: &[u64],
+        lens: &[u32],
+        query_ids: &[u32],
+    ) -> Result<Vec<u32>, i32> {
+        let n = n_seqs as usize;
+        let q = query_ids.len();
+        let mut out = vec![0u32; q * n];
+        let rc = unsafe {
+            (self.queries_lcs_fn)(
+                self.ctx,
+                n_seqs,
+                seqs_flat.as_ptr(),
+                offsets.as_ptr(),
+                lens.as_ptr(),
+                query_ids.as_ptr(),
+                q as u32,
+                out.as_mut_ptr(),
+            )
+        };
+        if rc == 0 {
+            Ok(out)
+        } else {
+            Err(rc)
+        }
+    }
+}

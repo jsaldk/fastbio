@@ -1,0 +1,29 @@
+[package]
+name = "famsa-fast"
+version = "0.1.0"
+edition = "2021"
+description = "Clean-room Rust + C + CUDA high-performance rewrite of FAMSA 2 (v2.5.2) multiple sequence alignment"
+license = "MIT"
+
+[lib]
+name = "famsa_fast"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "famsa-fast"
+path = "src/main.rs"
+
+[dependencies]
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+libc = "0.2"
+memchr = "2.7"
+rayon = "1.11"
+
+[build-dependencies]
+cc = "1.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
