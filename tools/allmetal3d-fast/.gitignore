@@ -1,0 +1,11 @@
+target/
+*.am3d
+*.bin
+*.pth
+*.cube
+weights/
+data/
+slurm/
+*.log
+*.out
+*.err

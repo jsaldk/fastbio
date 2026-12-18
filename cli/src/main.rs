@@ -181,6 +181,95 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "CPU EPYC AVX2 32t (100k)", throughput: "10,488 seq/s (9.54s)", speedup: "2.38x 32t / 2.17x tree",  parity: "Exact MST (0.0 diff)",     vram: "0.00 GiB" },
         ],
     },
+    ToolSpec {
+        name: "ligandlift-fast",
+        alias: "ligandlift",
+        dir: "tools/ligandlift-fast",
+        cuda_so: "",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "LigandLift / BioLiP2+ (queries + 3D Kabsch transfer)",
+        summary: "Zero-dep mmap BioLiP2 query engine + SIMD 3D Kabsch/clash ligand transfer",
+        peak_throughput: "24,211 q/s | 1,834 xfer/s",
+        peak_speedup: "598.4x batch / 167.1x CLI / 46.1x 3D",
+        exact_parity: "40/40 byte-exact + 6/6 Kabsch/clash",
+        vram: "0.00 GiB",
+        weights_hint: "Compile local BioLiP2 DuckDB via tools/ligandlift-fast/tools/export_pack.py -> ~/.cache/fastbio/ligandlift-fast/ligandlift.llpack",
+        cache_subdir: "ligandlift-fast",
+        example_cmd: "fastbio ligandlift uniprot P00533",
+        benchmarks: &[
+            BenchRow { backend: "CPU mmap batch (100 q)",   throughput: "24,211 q/s (4.13ms)", speedup: "598.4x Python API",      parity: "40/40 byte-exact",         vram: "0.00 GiB" },
+            BenchRow { backend: "CPU CLI single-q (100 q)", throughput: "485 q/s (2.06ms/q)",  speedup: "167.1x upstream CLI",    parity: "40/40 byte-exact",         vram: "0.00 GiB" },
+            BenchRow { backend: "CPU 8t 3D Kabsch/clash",   throughput: "1,834 xfer/s",        speedup: "46.1x Python ref",       parity: "6/6 (<4.4e-7 A, exact)",   vram: "0.00 GiB" },
+            BenchRow { backend: "CPU 1t 3D Kabsch/clash",   throughput: "365.7 xfer/s",        speedup: "9.2x Python ref",        parity: "6/6 (<4.4e-7 A, exact)",   vram: "0.00 GiB" },
+        ],
+    },
+    ToolSpec {
+        name: "grasp-fast",
+        alias: "grasp",
+        dir: "tools/grasp-fast",
+        cuda_so: "libgrasp_cuda.so",
+        cuda_cu_file: "grasp_cuda.cu",
+        cuda_libs: &["-std=c++17"],
+        upstream: "GrASP (GATv2 protein binding-site predictor)",
+        summary: "Native PDB/mmCIF featurizer + GATv2 pocket predictor (CPU AVX-512 + CUDA)",
+        peak_throughput: "701.1 graphs/s | 7.96 pdb/s",
+        peak_speedup: "140.3x e2e / 391.7x GPU GNN",
+        exact_parity: "r=1.00000000 (<2.3e-6 GNN, 5/5)",
+        vram: "0.11 GiB",
+        weights_hint: "Export upstream GrASP epoch_49 via tools/grasp-fast/tools/export_weights.py -> ~/.cache/fastbio/grasp-fast/grasp_full_cv0.grsp",
+        cache_subdir: "grasp-fast",
+        example_cmd: "fastbio grasp predict structures/ -o ./out --device auto",
+        benchmarks: &[
+            BenchRow { backend: "RTX 5090 GPU GNN steady",  throughput: "701.1 graphs/s",      speedup: "391.7x GNN infer",       parity: "r=1.00000000 (<=2.21e-6)", vram: "0.11 GiB" },
+            BenchRow { backend: "RTX 5090 GPU e2e (5 PDB)", throughput: "7.96 struct/s (0.63s)",speedup: "140.3x upstream e2e",   parity: "5/5 pockets (r=0.985)",    vram: "0.11 GiB" },
+            BenchRow { backend: "CPU AVX-512 4t e2e",       throughput: "4.58 struct/s (1.09s)",speedup: "80.7x upstream e2e",    parity: "r=1.00000000 (<=2.33e-6)", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU AVX-512 1t e2e",       throughput: "4.11 struct/s (1.22s)",speedup: "72.3x upstream e2e",    parity: "r=1.00000000 (<=2.33e-6)", vram: "0.00 GiB" },
+        ],
+    },
+    ToolSpec {
+        name: "allmetal3d-fast",
+        alias: "allmetal3d",
+        dir: "tools/allmetal3d-fast",
+        cuda_so: "liballmetal3d_cuda.so",
+        cuda_cu_file: "am3d_cuda.cu",
+        cuda_libs: &["-std=c++17"],
+        upstream: "AllMetal3D 0.7.3 + Water3D (3D CNN metal site predictor)",
+        summary: "Native 8-ch 32^3 voxelizer + 64^3 radix-2 FFT 3D CNN (zero cuFFT)",
+        peak_throughput: "30.1 boxes/s | 0.41 pdb/s",
+        peak_speedup: "13.9x GPU e2e / 56.6x CPU",
+        exact_parity: "r=1.0000000 (<2.4e-6 vox, 0.000 A)",
+        vram: "2.41 GiB",
+        weights_hint: "Export upstream AllMetal3D weights via tools/allmetal3d-fast/tools/export_weights.py -> ~/.cache/fastbio/allmetal3d-fast/",
+        cache_subdir: "allmetal3d-fast",
+        example_cmd: "fastbio allmetal3d predict protein.pdb -o ./out --device auto",
+        benchmarks: &[
+            BenchRow { backend: "RTX 5090 GPU FP32 (246b)", throughput: "30.1 boxes/s (12.1s)", speedup: "13.9x upstream e2e",    parity: "r>=0.99999985 (100% ID)",  vram: "2.41 GiB" },
+            BenchRow { backend: "CPU AVX-512 8t FP32",      throughput: "1.19 boxes/s",         speedup: "56.6x PyTorch CPU",     parity: "r=1.0000000 (2.24e-7)",    vram: "0.00 GiB" },
+        ],
+    },
+    ToolSpec {
+        name: "squidly-fast",
+        alias: "squidly",
+        dir: "tools/squidly-fast",
+        cuda_so: "libsquidly_cuda.so",
+        cuda_cu_file: "esm2_cuda.cu",
+        cuda_libs: &["-std=c++17", "-lcublasLt", "-lcublas"],
+        upstream: "Squidly 3B + ESM2-3B (catalytic residue ensemble)",
+        summary: "Reusable ESM2-3B RoPE engine (--embed-only) + 5x Contrastive/BiLSTM heads",
+        peak_throughput: "20,190 res/s ESM2 | 431 res/s e2e",
+        peak_speedup: "~53x e2e / 4.1x lower VRAM",
+        exact_parity: "r=0.99999985 (fp16) | 4/4 exact",
+        vram: "6.16 GiB",
+        weights_hint: "Export ESM2-3B + Squidly 3B heads via tools/squidly-fast/tools/export_weights.py -> ~/.cache/fastbio/squidly-fast/",
+        cache_subdir: "squidly-fast",
+        example_cmd: "fastbio squidly -i enzymes.fasta -o preds.tsv --device auto",
+        benchmarks: &[
+            BenchRow { backend: "RTX 5090 ESM2-3B FP16",    throughput: "20,190 res/s (52.4/s)",speedup: "sm_120 native",          parity: "r=0.99999985 (4/4 exact)", vram: "6.16 GiB" },
+            BenchRow { backend: "RTX 5090 e2e (1t heads)",  throughput: "431.3 res/s (1.12/s)", speedup: "~53x upstream A40",      parity: "r=0.99999985 (1.22e-3)",   vram: "6.16 GiB" },
+            BenchRow { backend: "RTX 5090 ESM2-3B FP32",    throughput: "strict FP32 path",     speedup: "4.1x lower VRAM",        parity: "r=0.99999992 (8.1e-4)",    vram: "6.16 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
@@ -286,10 +375,14 @@ fn locate_tool_binary(tool: &ToolSpec) -> Option<PathBuf> {
 }
 
 fn locate_cuda_so(tool: &ToolSpec, bin_path: Option<&Path>) -> Option<PathBuf> {
+    if tool.cuda_so.is_empty() {
+        return None;
+    }
+    let cu13 = tool.cuda_so.replace(".so", "_cu13.so");
     let cu12 = tool.cuda_so.replace(".so", "_cu12.so");
     if let Some(bp) = bin_path {
         if let Some(dir) = bp.parent() {
-            for name in [tool.cuda_so, cu12.as_str()] {
+            for name in [tool.cuda_so, cu13.as_str(), cu12.as_str()] {
                 let c = dir.join(name);
                 if c.is_file() {
                     return Some(c);
@@ -298,7 +391,7 @@ fn locate_cuda_so(tool: &ToolSpec, bin_path: Option<&Path>) -> Option<PathBuf> {
         }
     }
     if let Some(root) = find_repo_root() {
-        for name in [tool.cuda_so, cu12.as_str()] {
+        for name in [tool.cuda_so, cu13.as_str(), cu12.as_str()] {
             let c = root.join("dist").join("bin").join(name);
             if c.is_file() {
                 return Some(c);
@@ -497,9 +590,13 @@ fn cmd_info(tool_arg: Option<&str>) -> i32 {
         );
         println!(
             "  CUDA lib:   {}",
-            cuda.as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "not found (CPU fallback active)".into())
+            if t.cuda_so.is_empty() {
+                "n/a (CPU-only SIMD)".to_string()
+            } else {
+                cuda.as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "not found (CPU fallback active)".into())
+            }
         );
         println!("  Throughput: {}", t.peak_throughput);
         println!("  Speedup:    {}", t.peak_speedup);
@@ -707,7 +804,7 @@ fn cmd_build(args: &[String]) -> i32 {
             let _ = fs::copy(&lib_src, dist_bin.join(&lib_name));
         }
 
-        if has_nvcc {
+        if has_nvcc && !t.cuda_cu_file.is_empty() {
             println!("  nvcc -> {}", t.cuda_so);
             let mut cmd = Command::new("nvcc");
             cmd.args(["-O3", "--shared", "-Xcompiler", "-fPIC"]);
@@ -815,7 +912,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 6);
+        assert_eq!(TOOLS.len(), 10);
         for (alias, full) in [
             ("slae", "slae-fast"),
             ("catapro", "catapro-fast"),
@@ -823,6 +920,10 @@ mod tests {
             ("plmc", "plmc-cuda"),
             ("alphasurf", "alphasurf-fast"),
             ("famsa", "famsa-fast"),
+            ("ligandlift", "ligandlift-fast"),
+            ("grasp", "grasp-fast"),
+            ("allmetal3d", "allmetal3d-fast"),
+            ("squidly", "squidly-fast"),
         ] {
             assert_eq!(find_tool(alias).unwrap().name, full);
             assert_eq!(find_tool(full).unwrap().alias, alias);

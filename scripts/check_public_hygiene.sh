@@ -8,7 +8,7 @@ cd "$ROOT"
 PATTERN='(/z/bio|/z/home|/net/ged|nzcorp|novonesis|nextzyme|nanoplm|elnatlas|signalp|dmasif|\bpuma\b|\bkoala\b|\bpika\b|hhb-gpu|green-clustering|\bsej\b|\bulv\b|\brhino|\bjrsx\b|bioinf_students|U:\\git)'
 
 # Disallowed binary, weight, and internal report extensions
-BAD_EXT='\.(so|o|a|dylib|slae|asurf|ezm|sp6|catasub|pt|pth|safetensors|ckpt|pdf|pptx|png)$'
+BAD_EXT='\.(so|o|a|dylib|slae|asurf|ezm|sp6|catasub|llpack|grsp|am3d|esm2|sqdy|pt|pth|safetensors|ckpt|pdf|pptx|png)$'
 MAX_BYTES=512000
 
 fail=0

@@ -1,0 +1,11 @@
+target/
+*.esm2
+*.sqdy
+*.bin
+*.pt
+*.pth
+weights/
+data/
+logs/
+*.out
+*.err

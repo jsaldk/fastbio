@@ -1,0 +1,8 @@
+target/
+*.grsp
+*.bin
+*.gbin
+*.npz
+weights/
+data/
+*.so

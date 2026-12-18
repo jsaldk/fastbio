@@ -12,6 +12,11 @@ dist/
 *.ezm
 *.sp6
 *.catasub
+*.llpack
+*.grsp
+*.am3d
+*.esm2
+*.sqdy
 *.npy
 *.npz
 *.pt

@@ -14,13 +14,17 @@ Every tool lives in its own **self-contained** folder under `tools/<tool>/` with
 | **`plmc-cuda`** | `plmc` | `2.76 MSA/s` (`0.36 s` DHFR `fp32`) | `491.4x` 1t / `102.5x` 16t | `100.0%` top-L, byte-exact `.params` (`fp64`) | `0.5–2.0 GiB` | [tools/plmc-cuda](tools/plmc-cuda/README.md) |
 | **`alphasurf-fast`** | `alphasurf` | `419.3 mono/s` (AMX) / `60.7 cplx/s` (H200) | `36.4x` cplx / `56.7–66.3x` mono | `23,423/23,423` (`100.00%` `fp32`) | `2.86 GiB` | [tools/alphasurf-fast](tools/alphasurf-fast/README.md) |
 | **`famsa-fast`** | `famsa` | `30,421 seq/s` (`3.29 s` 100k LRR, H200) | `348x` tree / `6.89x` GPU / `4.52x` CPU | `100.00%` bit-exact (`16/16` + `0.0` dist) | `0.28–0.35 GiB` | [tools/famsa-fast](tools/famsa-fast/README.md) |
+| **`ligandlift-fast`** | `ligandlift` | `24,211 q/s` / `1,834 xfer/s` | `598.4x` batch / `167.1x` CLI / `46.1x` 3D | `40/40` byte-exact + `6/6` Kabsch/clash | `0.00 GiB` | [tools/ligandlift-fast](tools/ligandlift-fast/README.md) |
+| **`grasp-fast`** | `grasp` | `701.1 graphs/s` / `7.96 pdb/s` (RTX 5090) | `140.3x` e2e / `391.7x` GPU GNN | `r = 1.00000000` (`<=2.3e-6` GNN, `5/5`) | `0.11 GiB` | [tools/grasp-fast](tools/grasp-fast/README.md) |
+| **`allmetal3d-fast`** | `allmetal3d` | `30.1 boxes/s` / `0.41 pdb/s` (RTX 5090) | `13.9x` GPU e2e / `56.6x` CPU | `r = 1.0000000` (`<2.4e-6` vox, `0.000 A`) | `2.41 GiB` | [tools/allmetal3d-fast](tools/allmetal3d-fast/README.md) |
+| **`squidly-fast`** | `squidly` | `20,190 res/s` ESM2 / `431 res/s` e2e (RTX 5090) | `~53x` e2e / `4.1x` lower VRAM | `r = 0.99999985` (`fp16`), `4/4` exact | `6.16 GiB` | [tools/squidly-fast](tools/squidly-fast/README.md) |
 
 ## Unified `fastbio` CLI
 
 `fastbio` includes a zero-dependency pure-Rust launcher (`cli/`) that compiles in `<1 s` and provides hardware detection, benchmark tables, build orchestration, `ldd` checks, and zero-overhead `exec` dispatch to every tool:
 
 ```bash
-# Build the CLI and all 6 tools into dist/bin/
+# Build the CLI and all 10 tools into dist/bin/
 ./scripts/build_all.sh
 
 # Inspect catalog, verified gains (X/s + Xx), local CPU/GPU hardware, and toolchain health
@@ -47,7 +51,7 @@ Every tool lives in its own **self-contained** folder under `tools/<tool>/` with
 ## Verification
 
 ```bash
-# Run unit tests for CLI and all 5 tools
+# Run unit tests for CLI and all 10 tools
 (cd cli && cargo test)
 for dir in tools/*; do
   (cd "$dir" && cargo test)
