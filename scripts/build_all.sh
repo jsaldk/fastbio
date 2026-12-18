@@ -20,7 +20,7 @@ echo "=== Building fastbio unified CLI ==="
 CLI_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/cli/target}"
 cp "$CLI_TARGET_DIR/release/fastbio" "$DIST_BIN/fastbio"
 
-ALL_TOOLS=(slae-fast catapro-fast enzymm-fast plmc-cuda alphasurf-fast famsa-fast ligandlift-fast grasp-fast allmetal3d-fast squidly-fast mafft-fast muscle-fast fieldtools-fast gemme-fast)
+ALL_TOOLS=(muscle-fast mafft-fast famsa-fast plmc-cuda gemme-fast catapro-fast grasp-fast enzymm-fast ligandlift-fast allmetal3d-fast squidly-fast fieldtools-fast)
 if [ "${#SELECTED[@]}" -eq 0 ]; then
   TOOLS=("${ALL_TOOLS[@]}")
 else
@@ -51,17 +51,15 @@ if [ "$CPU_ONLY" -eq 0 ] && command -v nvcc >/dev/null 2>&1; then
   }
   for tool in "${TOOLS[@]}"; do
     case "$tool" in
-      slae-fast)      build_cuda slae-fast      slae_cuda.cu      libslae_cuda.so      "-lcublasLt -lcublas" ;;
-      catapro-fast)   build_cuda catapro-fast   catapro_cuda.cu   libcatapro_cuda.so   "-lcublasLt -lcublas" ;;
-      enzymm-fast)    build_cuda enzymm-fast    enzymm_cuda.cu    libenzymm_cuda.so    "" ;;
-      plmc-cuda)      build_cuda plmc-cuda      plmc_cuda.cu      libplmc_cuda.so      "-lcublasLt -lcublas" ;;
-      alphasurf-fast) build_cuda alphasurf-fast alphasurf_cuda.cu libalphasurf_cuda.so "-lcublasLt -lcublas" ;;
+      muscle-fast)    build_cuda muscle-fast    muscle_cuda.cu    libmuscle_cuda.so    "-std=c++17 --fmad=false" ;;
+      mafft-fast)     build_cuda mafft-fast     mafft_cuda.cu     libmafft_cuda.so     "-std=c++17 -fmad=false" ;;
       famsa-fast)     build_cuda famsa-fast     famsa_cuda.cu     libfamsa_cuda.so     "" ;;
+      plmc-cuda)      build_cuda plmc-cuda      plmc_cuda.cu      libplmc_cuda.so      "-lcublasLt -lcublas" ;;
+      catapro-fast)   build_cuda catapro-fast   catapro_cuda.cu   libcatapro_cuda.so   "-lcublasLt -lcublas" ;;
       grasp-fast)     build_cuda grasp-fast     grasp_cuda.cu     libgrasp_cuda.so     "-std=c++17" ;;
+      enzymm-fast)    build_cuda enzymm-fast    enzymm_cuda.cu    libenzymm_cuda.so    "" ;;
       allmetal3d-fast) build_cuda allmetal3d-fast am3d_cuda.cu    liballmetal3d_cuda.so "-std=c++17" ;;
       squidly-fast)   build_cuda squidly-fast   esm2_cuda.cu      libsquidly_cuda.so   "-std=c++17 -lcublasLt -lcublas" ;;
-      mafft-fast)     build_cuda mafft-fast     mafft_cuda.cu     libmafft_cuda.so     "-std=c++17 -fmad=false" ;;
-      muscle-fast)    build_cuda muscle-fast    muscle_cuda.cu    libmuscle_cuda.so    "-std=c++17 --fmad=false" ;;
       ligandlift-fast|fieldtools-fast|gemme-fast) ;;
     esac
   done

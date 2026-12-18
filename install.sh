@@ -15,8 +15,8 @@ NO_WRAPPER=0
 TOOLS=()
 
 ALL_TOOLS=(
-  slae-fast catapro-fast enzymm-fast plmc-cuda alphasurf-fast famsa-fast
-  ligandlift-fast grasp-fast allmetal3d-fast squidly-fast mafft-fast muscle-fast
+  muscle-fast mafft-fast famsa-fast plmc-cuda gemme-fast catapro-fast
+  grasp-fast enzymm-fast ligandlift-fast allmetal3d-fast squidly-fast fieldtools-fast
 )
 
 usage() {
@@ -26,19 +26,19 @@ fastbio single-tool installer — install one or more tools without cloning all 
 Usage:
   install.sh [OPTIONS] <tool> [<tool> ...]
 
-Tools (short alias or full name):
-  slae | slae-fast             SLAE structure encoder
-  catapro | catapro-fast       ProtT5-XL + MolT5 + CataPro kinetics
-  enzymm | enzymm-fast         EnzyMM 0.3.1 M-CSA 3D catalytic motif matcher
-  plmc | plmc-cuda             PLMC Potts-model coevolution optimizer
-  alphasurf | alphasurf-fast   AlphaSurf surface + spectral + DiffusionNet
+Tools (short alias or full name, ordered by popularity):
+  muscle | muscle-fast         MUSCLE 5.3 PPP SIMD + CUDA MSA
+  mafft | mafft-fast           MAFFT 7.526 SIMD + CUDA MSA
   famsa | famsa-fast           FAMSA 2.5.2 ultra-scale MSA
-  ligandlift | ligandlift-fast LigandLift BioLiP2 mmap + 3D Kabsch transfer
+  plmc | plmc-cuda             PLMC Potts-model coevolution optimizer
+  gemme | gemme-fast           GEMME global epistatic mutational effects
+  catapro | catapro-fast       ProtT5-XL + MolT5 + CataPro kinetics
   grasp | grasp-fast           GrASP GATv2 binding-site predictor
+  enzymm | enzymm-fast         EnzyMM 0.3.1 M-CSA 3D catalytic motif matcher
+  ligandlift | ligandlift-fast BioLiP2 / LigandLift mmap + 3D Kabsch transfer
   allmetal3d | allmetal3d-fast AllMetal3D 0.7.3 + Water3D 3D CNN
   squidly | squidly-fast       Squidly 3B + reusable ESM2-3B core
-  mafft | mafft-fast           MAFFT 7.526 SIMD + CUDA MSA
-  muscle | muscle-fast         MUSCLE 5.3 PPP SIMD + CUDA MSA
+  fieldtools | fieldtools-fast FieldTools MD electric field projection
   all                          Install all 12 tools
 
 Options:
@@ -54,18 +54,18 @@ EOF
 
 resolve_tool() {
   case "$1" in
-    slae|slae-fast)             echo "slae-fast:slae" ;;
-    catapro|catapro-fast)       echo "catapro-fast:catapro" ;;
-    enzymm|enzymm-fast)         echo "enzymm-fast:enzymm" ;;
-    plmc|plmc-cuda|plmc-fast)   echo "plmc-cuda:plmc" ;;
-    alphasurf|alphasurf-fast)   echo "alphasurf-fast:alphasurf" ;;
+    muscle|muscle5|muscle-fast) echo "muscle-fast:muscle" ;;
+    mafft|mafft-fast)           echo "mafft-fast:mafft" ;;
     famsa|famsa2|famsa-fast)    echo "famsa-fast:famsa" ;;
-    ligandlift|ligandlift-fast) echo "ligandlift-fast:ligandlift" ;;
+    plmc|plmc-cuda|plmc-fast)   echo "plmc-cuda:plmc" ;;
+    gemme|gemme-fast)           echo "gemme-fast:gemme" ;;
+    catapro|catapro-fast)       echo "catapro-fast:catapro" ;;
     grasp|grasp-fast)           echo "grasp-fast:grasp" ;;
+    enzymm|enzymm-fast)         echo "enzymm-fast:enzymm" ;;
+    ligandlift|ligandlift-fast) echo "ligandlift-fast:ligandlift" ;;
     allmetal3d|allmetal3d-fast) echo "allmetal3d-fast:allmetal3d" ;;
     squidly|squidly-fast)       echo "squidly-fast:squidly" ;;
-    mafft|mafft-fast)           echo "mafft-fast:mafft" ;;
-    muscle|muscle5|muscle-fast) echo "muscle-fast:muscle" ;;
+    fieldtools|fieldtools-fast) echo "fieldtools-fast:fieldtools" ;;
     *) echo "" ;;
   esac
 }

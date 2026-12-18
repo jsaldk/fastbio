@@ -1,3 +1,0 @@
-#!/usr/bin/env bash
-set -euo pipefail
-exec "${FASTBIO_BIN_DIR:+$FASTBIO_BIN_DIR/}slae-fast" "$@"
