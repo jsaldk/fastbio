@@ -935,7 +935,8 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 10);
+        assert_eq!(TOOLS.len(), 11);
+        assert!(find_tool("mafft").is_some());
         for (alias, full) in [
             ("slae", "slae-fast"),
             ("catapro", "catapro-fast"),
