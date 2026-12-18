@@ -1,0 +1,10 @@
+/target
+*.so
+*.o
+*.a
+*.cubin
+*.fatbin
+*.ptx
+/dist
+*.nwk
+*.log

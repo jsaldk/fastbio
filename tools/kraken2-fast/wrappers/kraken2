@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Drop-in replacement for the Kraken 2 `kraken2` command: same flags, same
+# outputs, executed by the native kraken2-fast binary.
+# Lookup order: $KRAKEN2_FAST_BIN, next to this script, ../bin, then PATH.
+set -euo pipefail
+here=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+for cand in "${KRAKEN2_FAST_BIN:-}" "$here/kraken2-fast" "$here/../bin/kraken2-fast" "$(command -v kraken2-fast || true)"; do
+  if [[ -n $cand && -x $cand ]]; then
+    exec -a kraken2 "$cand" "$@"
+  fi
+done
+echo "kraken2: kraken2-fast binary not found (set KRAKEN2_FAST_BIN or put it on PATH)" >&2
+exit 127

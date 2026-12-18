@@ -16,3 +16,7 @@ These lightweight, portable shims expose the **exact command-line syntax of the 
 | `wrappers/allmetal3d` | `allmetal3d -i prot.pdb -a all -m fast -c "A10" -r 8.0 -t 7.0 -p 0.25 -b 4 -o out/` | `allmetal3d-fast` |
 | `wrappers/squidly` | `squidly run in.fasta esm2_t36_3B_UR50D [out_dir] [run_name]` | `squidly-fast` |
 | `wrappers/fieldtools` | `fieldtools -nc traj.nc -prmtop top.parm7 -bond :40@C7_:40@O71` | `fieldtools-fast` |
+| `wrappers/kraken2`, `wrappers/classify` | `kraken2 --db DB --threads 16 --report r.kreport --output o.kraken [--paired] reads.fq` (also the bare `classify` executable) | `kraken2-fast` |
+| `wrappers/prodigal` | `prodigal -i genome.fna -o genes.gbk -a proteins.faa -d genes.fna [-p meta] [-f gff]` | `prodigal-fast` |
+| `wrappers/FastTree`, `wrappers/FastTreeMP` | `FastTree -lg -gamma aln.fa > tree.nwk` (FastTreeMP: set `OMP_NUM_THREADS`) | `fasttree-fast` |
+| `wrappers/needle`, `wrappers/water` | `needle -asequence a.fa -bsequence db.fa -gapopen 10 -gapextend 0.5 -outfile out.needle` (same for `water`) | `emboss-align-fast` |

@@ -1,0 +1,12 @@
+#!/bin/sh
+# Drop-in replacement for EMBOSS 6.6.0 needle (emboss-align-fast).
+# Put this directory first in PATH, or copy/symlink it next to the binary.
+# Lookup order: $EAF_BIN, ./emboss-align-fast next to this script,
+# ../bin/emboss-align-fast, then emboss-align-fast on PATH.
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+for c in "${EAF_BIN:-}" "$here/emboss-align-fast" "$here/../bin/emboss-align-fast"; do
+  if [ -n "$c" ] && [ -x "$c" ]; then exec "$c" needle "$@"; fi
+done
+if command -v emboss-align-fast >/dev/null 2>&1; then exec emboss-align-fast needle "$@"; fi
+echo "needle: emboss-align-fast not found (set EAF_BIN or place the binary next to this wrapper)" >&2
+exit 127

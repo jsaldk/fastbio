@@ -1,0 +1,29 @@
+[package]
+name = "fasttree-fast"
+version = "0.2.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+description = "Native Rust + C SIMD + CUDA re-implementation of FastTree 2.1.8 (Price, Dehal & Arkin) with drop-in CLI"
+build = "build.rs"
+
+[lib]
+name = "fasttree_fast"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "fasttree-fast"
+path = "src/main.rs"
+
+[dependencies]
+
+[build-dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = 1
+
+[profile.test]
+opt-level = 2

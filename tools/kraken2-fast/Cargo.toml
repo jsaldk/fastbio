@@ -1,0 +1,34 @@
+[package]
+name = "kraken2-fast"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Native Rust + C SIMD + CUDA drop-in reimplementation of the Kraken 2 (2.0.9-beta) classifier"
+build = "build.rs"
+
+[lib]
+name = "kraken2_fast"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "kraken2-fast"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+memchr = "2"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+bzip2 = "0.6"
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+
+[profile.test]
+opt-level = 2

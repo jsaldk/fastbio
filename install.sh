@@ -17,6 +17,7 @@ TOOLS=()
 ALL_TOOLS=(
   muscle-fast mafft-fast famsa-fast plmc-cuda gemme-fast catapro-fast
   grasp-fast enzymm-fast ligandlift-fast allmetal3d-fast squidly-fast fieldtools-fast
+  kraken2-fast prodigal-fast fasttree-fast emboss-align-fast
 )
 
 usage() {
@@ -39,7 +40,11 @@ Tools (short alias or full name, ordered by popularity):
   allmetal3d | allmetal3d-fast AllMetal3D 0.7.3 + Water3D 3D CNN
   squidly | squidly-fast       Squidly 3B + reusable ESM2-3B core
   fieldtools | fieldtools-fast FieldTools MD electric field projection
-  all                          Install all 12 tools
+  kraken2 | kraken2-fast       Kraken 2 k-mer taxonomic read classifier
+  prodigal | prodigal-fast     Prodigal 2.6.3 prokaryotic gene finder
+  fasttree | fasttree-fast     FastTree 2.1.8 / FastTreeMP approximate-ML trees
+  emboss-align | emboss-align-fast  EMBOSS needle / water pairwise alignment
+  all                          Install all 16 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -66,6 +71,10 @@ resolve_tool() {
     allmetal3d|allmetal3d-fast) echo "allmetal3d-fast:allmetal3d" ;;
     squidly|squidly-fast)       echo "squidly-fast:squidly" ;;
     fieldtools|fieldtools-fast) echo "fieldtools-fast:fieldtools" ;;
+    kraken2|kraken2-fast)       echo "kraken2-fast:kraken2" ;;
+    prodigal|prodigal-fast)     echo "prodigal-fast:prodigal" ;;
+    fasttree|fasttree-fast)     echo "fasttree-fast:fasttree" ;;
+    emboss-align|emboss|needle|water|emboss-align-fast) echo "emboss-align-fast:emboss-align" ;;
     *) echo "" ;;
   esac
 }

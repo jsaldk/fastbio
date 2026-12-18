@@ -1,0 +1,50 @@
+# accession	role	label
+NC_000913.3	db	Escherichia coli K-12 MG1655
+NC_002695.2	db	Escherichia coli O157:H7 Sakai
+NC_008253.1	db	Escherichia coli 536
+NC_009800.1	db	Escherichia coli HS
+NC_003197.2	db	Salmonella enterica Typhimurium LT2
+NC_016845.1	db	Klebsiella pneumoniae HS11286
+NC_000964.3	db	Bacillus subtilis 168
+NC_003997.3	db	Bacillus anthracis Ames
+NC_004722.1	db	Bacillus cereus ATCC 14579
+NC_007795.1	db	Staphylococcus aureus NCTC 8325
+NC_002745.2	db	Staphylococcus aureus N315
+NC_002516.2	db	Pseudomonas aeruginosa PAO1
+NC_002947.4	db	Pseudomonas putida KT2440
+NC_000962.3	db	Mycobacterium tuberculosis H37Rv
+NC_008596.1	db	Mycolicibacterium smegmatis MC2 155
+NC_003888.3	db	Streptomyces coelicolor A3(2)
+NC_003210.1	db	Listeria monocytogenes EGD-e
+NC_004668.1	db	Enterococcus faecalis V583
+NC_003028.3	db	Streptococcus pneumoniae TIGR4
+NC_003098.1	db	Streptococcus pneumoniae R6
+NC_002737.2	db	Streptococcus pyogenes M1
+NC_000915.1	db	Helicobacter pylori 26695
+NC_002163.1	db	Campylobacter jejuni NCTC 11168
+NC_002505.1	db	Vibrio cholerae chromosome I
+NC_002506.1	db	Vibrio cholerae chromosome II
+NC_009089.1	db	Clostridioides difficile 630
+NC_003030.1	db	Clostridium acetobutylicum
+NC_000908.2	db	Mycoplasma genitalium G37
+NC_000117.1	db	Chlamydia trachomatis D/UW-3/CX
+NC_002929.2	db	Bordetella pertussis Tohama I
+NC_003112.2	db	Neisseria meningitidis MC58
+NC_002942.5	db	Legionella pneumophila Philadelphia 1
+NC_004567.2	db	Lactiplantibacillus plantarum WCFS1
+NC_000909.1	db	Methanocaldococcus jannaschii
+NC_002607.1	db	Halobacterium salinarum NRC-1
+NC_003413.1	db	Pyrococcus furiosus
+NC_001422.1	db	Escherichia phage phiX174
+NC_001416.1	db	Escherichia phage lambda
+NC_045512.2	db	SARS-CoV-2
+NC_001802.1	db	HIV-1
+NC_001133.9	db	Saccharomyces cerevisiae chrI
+NC_001134.8	db	Saccharomyces cerevisiae chrII
+NC_001135.5	db	Saccharomyces cerevisiae chrIII
+NC_001136.10	db	Saccharomyces cerevisiae chrIV
+NC_004431.1	heldout	Escherichia coli CFT073
+NC_003198.1	heldout	Salmonella enterica Typhi CT18
+NC_006270.3	heldout	Bacillus licheniformis DSM 13
+NC_002951.2	heldout	Staphylococcus aureus COL
+NC_002939.5	heldout	Geobacter sulfurreducens PCA

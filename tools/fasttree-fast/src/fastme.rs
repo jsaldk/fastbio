@@ -1,0 +1,144 @@
+//! Accelerated minimum-evolution profile kernels (ProfileDist, AverageProfile
+//! vectors). Same exactness contract as `fastml`: per-position values in
+//! upstream operation order (SIMD lanes = independent positions), reductions
+//! across positions folded sequentially in position order.
+
+use crate::kernels::{self, AvgArgs, PdArgs};
+use crate::pool;
+use crate::types::*;
+
+/// Positions per parallel chunk.
+const CHUNK: usize = 128;
+/// Profiles shorter than this are handled on the calling thread. Only 20-state
+/// profiles are split: for 4 states the sequential fold dominates and the
+/// prefix scan plus fork-join would cost more than the pieces.
+const MIN_PAR_POS: usize = 1024;
+/// 4-state profiles: the split pays off only for long alignments.
+const MIN_PAR_POS_NT: usize = 4096;
+
+#[derive(Clone, Copy)]
+struct SyncPtr<T>(*mut T);
+unsafe impl<T> Send for SyncPtr<T> {}
+unsafe impl<T> Sync for SyncPtr<T> {}
+impl<T> SyncPtr<T> {
+    #[inline(always)]
+    fn at(&self, i: usize) -> *mut T {
+        unsafe { self.0.add(i) }
+    }
+}
+
+#[inline(always)]
+fn has_vec(w: f64, c: u8) -> bool {
+    (w > 0.0) & (c == NOCODE)
+}
+
+/// Vector index of p1/p2 (and optionally of an output profile) at each chunk start.
+fn prefix(p1: &Profile, p2: &Profile, out: Option<(&[f64], &[u8])>, np: usize) -> Vec<[usize; 3]> {
+    let n_chunks = (np + CHUNK - 1) / CHUNK;
+    let mut offs = Vec::with_capacity(n_chunks + 1);
+    let (mut a, mut b, mut o) = (0usize, 0usize, 0usize);
+    for c in 0..n_chunks {
+        offs.push([a, b, o]);
+        let end = ((c + 1) * CHUNK).min(np);
+        for i in c * CHUNK..end {
+            a += has_vec(p1.weights[i], p1.codes[i]) as usize;
+            b += has_vec(p2.weights[i], p2.codes[i]) as usize;
+            if let Some((wo, co)) = out {
+                o += has_vec(wo[i], co[i]) as usize;
+            }
+        }
+    }
+    offs.push([a, b, o]);
+    offs
+}
+
+fn pd_args(p1: &Profile, p2: &Profile, dmat: Option<&DistanceMatrix>, nc: usize) -> PdArgs {
+    PdArgs {
+        nc: nc as i32,
+        w1: p1.weights.as_ptr(),
+        w2: p2.weights.as_ptr(),
+        c1: p1.codes.as_ptr(),
+        c2: p2.codes.as_ptr(),
+        v1: p1.vectors.as_ptr(),
+        v2: p2.vectors.as_ptr(),
+        cd2: if p2.code_dist.is_empty() { std::ptr::null() } else { p2.code_dist.as_ptr() },
+        dist: dmat.map(|d| d.distances.as_ptr() as *const f64).unwrap_or(std::ptr::null()),
+        code_freq: dmat.map(|d| d.code_freq.as_ptr() as *const f64).unwrap_or(std::ptr::null()),
+        eigenval: dmat.map(|d| d.eigenval.as_ptr()).unwrap_or(std::ptr::null()),
+    }
+}
+
+/// Returns (top, denom) of ProfileDist.
+pub fn profile_dist_sums(p1: &Profile, p2: &Profile, np: usize, dmat: Option<&DistanceMatrix>, nc: usize) -> (f64, f64) {
+    assert!(p1.weights.len() >= np && p2.weights.len() >= np);
+    if !p2.code_dist.is_empty() {
+        assert!(p2.code_dist.len() >= np * nc);
+    }
+    let g = pd_args(p1, p2, dmat, nc);
+    let (mut top, mut denom) = (0.0f64, 0.0f64);
+    if (nc == MAXCODES || np >= MIN_PAR_POS_NT) && np >= MIN_PAR_POS && pool::n_threads() > 1 {
+        let offs = prefix(p1, p2, None, np);
+        let n_chunks = offs.len() - 1;
+        assert!(offs[n_chunks][0] == p1.n_vectors as usize && offs[n_chunks][1] == p2.n_vectors as usize);
+        let mut w = vec![0.0f64; np];
+        let mut pc = vec![0.0f64; np];
+        let (pw, pp) = (SyncPtr(w.as_mut_ptr()), SyncPtr(pc.as_mut_ptr()));
+        let gp = SyncPtr(&g as *const PdArgs as *mut PdArgs);
+        pool::par_blocks(n_chunks, &|c| {
+            let start = c * CHUNK;
+            let end = (start + CHUNK).min(np);
+            let mut h = unsafe { std::ptr::read(gp.at(0)) };
+            h.v1 = unsafe { h.v1.add(offs[c][0] * nc) };
+            h.v2 = unsafe { h.v2.add(offs[c][1] * nc) };
+            let mut used = [0i64; 2];
+            unsafe { kernels::ft_pd_pieces(&h, start as i32, end as i32, pw.at(start), pp.at(start), used.as_mut_ptr()) };
+        });
+        unsafe { kernels::ft_pd_fold(np as i32, w.as_ptr(), pc.as_ptr(), &mut top, &mut denom) };
+    } else {
+        let mut used = [0i64; 2];
+        unsafe { kernels::ft_profile_dist(&g, np as i32, &mut top, &mut denom, used.as_mut_ptr()) };
+        assert!(used[0] == p1.n_vectors as i64 && used[1] == p2.n_vectors as i64);
+    }
+    (top, denom)
+}
+
+/// Fill the vectors of an averaged profile whose weights/codes are already set.
+pub fn average_vectors(p1: &Profile, p2: &Profile, out: &mut Profile, np: usize, dmat: Option<&DistanceMatrix>,
+                       bionj_weight: f64, nc: usize) {
+    let g = AvgArgs {
+        nc: nc as i32,
+        w1: p1.weights.as_ptr(),
+        w2: p2.weights.as_ptr(),
+        c1: p1.codes.as_ptr(),
+        c2: p2.codes.as_ptr(),
+        v1: p1.vectors.as_ptr(),
+        v2: p2.vectors.as_ptr(),
+        wo: out.weights.as_ptr(),
+        co: out.codes.as_ptr(),
+        vo: out.vectors.as_mut_ptr(),
+        bw: bionj_weight,
+        code_freq: dmat.map(|d| d.code_freq.as_ptr() as *const f64).unwrap_or(std::ptr::null()),
+        eigentot: dmat.map(|d| d.eigentot.as_ptr()).unwrap_or(std::ptr::null()),
+        tol: F_POST_TOTAL_TOLERANCE,
+    };
+    if (nc == MAXCODES || np >= MIN_PAR_POS_NT) && np >= MIN_PAR_POS && pool::n_threads() > 1 {
+        let offs = prefix(p1, p2, Some((&out.weights, &out.codes)), np);
+        let n_chunks = offs.len() - 1;
+        assert!(offs[n_chunks] == [p1.n_vectors as usize, p2.n_vectors as usize, out.n_vectors as usize]);
+        let gp = SyncPtr(&g as *const AvgArgs as *mut AvgArgs);
+        pool::par_blocks(n_chunks, &|c| {
+            let start = c * CHUNK;
+            let end = (start + CHUNK).min(np);
+            let mut h = unsafe { std::ptr::read(gp.at(0)) };
+            h.v1 = unsafe { h.v1.add(offs[c][0] * nc) };
+            h.v2 = unsafe { h.v2.add(offs[c][1] * nc) };
+            h.vo = unsafe { h.vo.add(offs[c][2] * nc) };
+            let mut used = [0i64; 3];
+            unsafe { kernels::ft_avg_vectors(&h, start as i32, end as i32, used.as_mut_ptr()) };
+        });
+    } else {
+        let mut used = [0i64; 3];
+        unsafe { kernels::ft_avg_vectors(&g, 0, np as i32, used.as_mut_ptr()) };
+        assert!(used == [p1.n_vectors as i64, p2.n_vectors as i64, out.n_vectors as i64]);
+    }
+}

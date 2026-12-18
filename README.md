@@ -9,7 +9,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 12 Tools
+## Overview of All 16 Tools
 
 <sub>Ordered by upstream popularity and GitHub stars. All figures are head-to-head parity benchmarks against the unmodified upstream reference (`thr` = CPU threads; `n/r` = upstream host RAM not separately recorded). Click any tool name for full multi-hardware tables.</sub>
 
@@ -184,6 +184,66 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>108–193M → <b>18–19M</b> RAM (0 VRAM)</sub></td>
       <td><sub>max_abs 3.06e-12 (FP64)</sub></td>
     </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/kraken2-fast/README.md">kraken2-fast</a></b><br><sub><a href="https://github.com/DerrickWood/kraken2">Code</a> · <a href="https://doi.org/10.1186/s13059-019-1891-0">Paper</a></sub></td>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/3.7--8.8x-F97316?style=flat-square" alt="3.7-8.8x"><br><sub>vs Kraken 2 wall (RTX A5000)</sub></td>
+      <td><sub>35.25s → <b>4.12s</b> (16M reads, 4 thr)</sub></td>
+      <td><sub>8.13G → <b>1.30G</b> RAM + 8.3G VRAM</sub></td>
+      <td><sub>Byte-identical output</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/3.9--11.1x-4ADE80?style=flat-square" alt="3.9-11.1x"><br><sub>vs Kraken 2 wall (1-32 thr)</sub></td>
+      <td><sub>6.89s → <b>0.62s</b> (4M reads, 32 thr)</sub></td>
+      <td><sub>8.70G → <b>8.20G</b> RAM (0 VRAM)</sub></td>
+      <td><sub>Byte-identical output</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/prodigal-fast/README.md">prodigal-fast</a></b><br><sub><a href="https://github.com/hyattpd/Prodigal">Code</a> · <a href="https://doi.org/10.1186/1471-2105-11-119">Paper</a></sub></td>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/146--302x-F97316?style=flat-square" alt="146-302x"><br><sub>meta mode vs Prodigal 2.6.3 (RTX A5000)</sub></td>
+      <td><sub>5853s → <b>19.4s</b> (679 Mbp, 16 thr)</sub></td>
+      <td><sub>65M → <b>4.6G</b> RAM + 2.2G VRAM</sub></td>
+      <td><sub>md5 = upstream</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/6--701x-4ADE80?style=flat-square" alt="6-701x"><br><sub>1 genome 6-46x · meta 25-701x (1-64 thr)</sub></td>
+      <td><sub>4847s → <b>6.91s</b> (679 Mbp meta, 64 thr)</sub></td>
+      <td><sub>58M → <b>1.9G</b> RAM (0 VRAM)</sub></td>
+      <td><sub>Identical gbk/faa/fna</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/fasttree-fast/README.md">fasttree-fast</a></b><br><sub><a href="http://www.microbesonline.org/fasttree/">Code</a> · <a href="https://doi.org/10.1371/journal.pone.0009490">Paper</a></sub></td>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/3.16x-F97316?style=flat-square" alt="3.16x"><br><sub>vs FastTreeMP-16 (RTX A5000)</sub></td>
+      <td><sub>23.9 min → <b>7.6 min</b> (14.6k × 860, 16 thr)</sub></td>
+      <td><sub>622M → <b>762M</b> RAM + 286M VRAM</sub></td>
+      <td><sub>Identical tree</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/1.7--4.1x-4ADE80?style=flat-square" alt="1.7-4.1x"><br><sub>1 thr 1.7-2.1x · 16 thr 2.5-4.1x</sub></td>
+      <td><sub>41.2s → <b>10.2s</b> (380 × 1887, 16 thr)</sub></td>
+      <td><sub>75M → <b>81M</b> RAM (0 VRAM)</sub></td>
+      <td><sub>Identical tree</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/emboss-align-fast/README.md">emboss-align-fast</a></b><br><sub><a href="https://emboss.sourceforge.net/">Code</a> · <a href="https://doi.org/10.1016/S0168-9525(00)02024-2">Paper</a></sub></td>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/37--157x-F97316?style=flat-square" alt="37-157x"><br><sub>needle/water vs EMBOSS 6.6 (RTX A5000)</sub></td>
+      <td><sub>121.1s → <b>0.77s</b> (water 1 × 27,546)</sub></td>
+      <td><sub>19M → <b>203M</b> RAM + 4.0G VRAM</sub></td>
+      <td><sub>Byte-identical reports</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/15--300x-4ADE80?style=flat-square" alt="15-300x"><br><sub>1 thr 15-36x · 16 thr 52-300x</sub></td>
+      <td><sub>129.2s → <b>0.43s</b> (water 1 × 27,546, 16 thr)</sub></td>
+      <td><sub>19M → <b>158M</b> RAM (0 VRAM)</sub></td>
+      <td><sub>Byte-identical reports</sub></td>
+    </tr>
   </tbody>
 </table>
 
@@ -229,6 +289,10 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**AllMetal3D**](https://lcbc-epfl.github.io/allmetal3d/) | Simon L. Dürr & Ursula Rothlisberger (LCBC, EPFL) | [Code](https://lcbc-epfl.github.io/allmetal3d/) · [Paper](https://doi.org/10.1101/2025.02.05.636627) · MIT · [fastbio](tools/allmetal3d-fast/README.md) |
 | [**Squidly**](https://github.com/WRiegs/Squidly) | WRiegs et al. (Squidly) & Zeming Lin et al. (Meta FAIR, ESM-2) | [Code](https://github.com/WRiegs/Squidly) · [Paper](https://www.biorxiv.org/content/10.1101/2025.06.13.659624v1) · [ESM-2](https://www.science.org/doi/10.1126/science.ade2574) · MIT · [fastbio](tools/squidly-fast/README.md) |
 | [**FieldTools**](https://github.com/dali-lab/FieldTools) | Dali Lab (MD electric field projection) | [Code](https://github.com/dali-lab/FieldTools) · [Paper](https://doi.org/10.1021/acs.jcim.4c02116) · MIT · [fastbio](tools/fieldtools-fast/README.md) |
+| [**Kraken 2**](https://github.com/DerrickWood/kraken2) | Derrick E. Wood, Jennifer Lu & Ben Langmead | [Code](https://github.com/DerrickWood/kraken2) · [Paper](https://doi.org/10.1186/s13059-019-1891-0) · MIT · [fastbio](tools/kraken2-fast/README.md) |
+| [**Prodigal**](https://github.com/hyattpd/Prodigal) | Doug Hyatt, Gwo-Liang Chen, Philip F. LoCascio, Miriam L. Land, Frank W. Larimer & Loren J. Hauser (ORNL / UT) | [Code](https://github.com/hyattpd/Prodigal) · [Paper](https://doi.org/10.1186/1471-2105-11-119) · GPL-3.0 · [fastbio](tools/prodigal-fast/README.md) |
+| [**FastTree**](http://www.microbesonline.org/fasttree/) | Morgan N. Price, Paramvir S. Dehal & Adam P. Arkin (LBNL) | [Code](http://www.microbesonline.org/fasttree/) · [Paper](https://doi.org/10.1371/journal.pone.0009490) · GPL-2.0-or-later · [fastbio](tools/fasttree-fast/README.md) |
+| [**EMBOSS needle / water**](https://emboss.sourceforge.net/) | Peter Rice, Ian Longden & Alan Bleasby | [Code](https://emboss.sourceforge.net/) · [Paper](https://doi.org/10.1016/S0168-9525(00)02024-2) · GPL-2.0 / LGPL-2.0 · [fastbio](tools/emboss-align-fast/README.md) |
 
 ---
 
@@ -236,7 +300,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 ```bash
 ./scripts/build_all.sh
-./dist/bin/fastbio list     # List all 12 tools
+./dist/bin/fastbio list     # List all 16 tools
 ./dist/bin/fastbio bench    # Print benchmark table
 ./dist/bin/fastbio info     # Inspect local CPU SIMD ISAs & NVIDIA GPUs
 ./dist/bin/fastbio doctor   # Verify toolchain and shared library health

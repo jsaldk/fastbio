@@ -1,0 +1,10 @@
+/target
+/third_party/*
+!/third_party/README.md
+*.o
+*.so
+*.bin
+*.fatbin
+*.ptx
+*.cubin
+/bench/out

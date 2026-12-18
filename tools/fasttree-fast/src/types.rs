@@ -1,0 +1,272 @@
+//! Core data structures, a 1:1 mapping of the FastTree 2.1.8 C structs
+//! (double-precision build, `-DUSE_DOUBLE`).
+//!
+//! Conventions used throughout the port:
+//! * C `numeric_t` == `f64` (upstream reference binaries are USE_DOUBLE builds).
+//! * Node indices stay `i32` with `-1` meaning "none", exactly like the C code.
+//! * `profile_t *` == [`ProfileRef`] (`Arc<Profile>`), `NULL` == `None`.
+//! * An empty `Vec` stands in for a C `NULL` array pointer inside [`Profile`].
+
+use std::sync::Arc;
+
+pub const MAXCODES: usize = 20;
+pub const NOCODE: u8 = 127;
+/// Sequence lines may be longer, but FASTA header lines must fit (C BUFFER_SIZE).
+pub const BUFFER_SIZE: usize = 5000;
+
+/* Maximum likelihood constants (USE_DOUBLE values) */
+pub const LK_UNDERFLOW: f64 = 1.0e-4;
+pub const LK_UNDERFLOW_INV: f64 = 1.0e4;
+pub const LOG_LK_UNDERFLOW: f64 = 9.21034037197618;
+pub const LOG2: f64 = 0.693147180559945;
+pub const ML_MIN_BRANCH_LENGTH_TOLERANCE: f64 = 1.0e-9;
+pub const ML_FTOL_BRANCH_LENGTH: f64 = 0.001;
+pub const ML_MIN_BRANCH_LENGTH: f64 = 5.0e-9;
+pub const ML_MIN_REL_BRANCH_LENGTH: f64 = 2.5e-9;
+pub const F_POST_TOTAL_TOLERANCE: f64 = 1.0e-20;
+pub const N_DEFAULT_RATE_CATS: i32 = 20;
+
+/// For each position: weight (% non-gapped) and a frequency vector (eigenspace
+/// if a matrix is used). `codes[pos] != NOCODE` means a simple position.
+/// `vectors` holds `n_codes` values for each position with `weight>0 && code==NOCODE`
+/// (empty == C NULL). `code_dist` is `n_pos*n_codes` (empty == NULL).
+/// `n_on`/`n_off` are per-constraint counts (empty if no constraints).
+#[derive(Clone, Debug, Default)]
+pub struct Profile {
+    pub weights: Vec<f64>,
+    pub codes: Vec<u8>,
+    pub vectors: Vec<f64>,
+    pub n_vectors: i32,
+    pub code_dist: Vec<f64>,
+    pub n_on: Vec<i32>,
+    pub n_off: Vec<i32>,
+}
+
+pub type ProfileRef = Arc<Profile>;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BestHit {
+    pub i: i32,
+    pub j: i32,
+    pub weight: f64,
+    pub dist: f64,
+    pub criterion: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Children {
+    pub n_child: i32,
+    pub child: [i32; 3],
+}
+
+#[derive(Clone, Debug)]
+pub struct DistanceMatrix {
+    pub distances: [[f64; MAXCODES]; MAXCODES],
+    pub eigeninv: [[f64; MAXCODES]; MAXCODES],
+    pub eigenval: [f64; MAXCODES],
+    pub eigentot: [f64; MAXCODES],
+    pub code_freq: [[f64; MAXCODES]; MAXCODES],
+    pub gap_freq: [f64; MAXCODES],
+}
+
+impl Default for DistanceMatrix {
+    fn default() -> Self {
+        DistanceMatrix {
+            distances: [[0.0; MAXCODES]; MAXCODES],
+            eigeninv: [[0.0; MAXCODES]; MAXCODES],
+            eigenval: [0.0; MAXCODES],
+            eigentot: [0.0; MAXCODES],
+            code_freq: [[0.0; MAXCODES]; MAXCODES],
+            gap_freq: [0.0; MAXCODES],
+        }
+    }
+}
+
+/// See the long comment above `transition_matrix_t` in FastTree.c.
+#[derive(Clone, Debug)]
+pub struct TransMat {
+    pub stat: [f64; MAXCODES],
+    pub statinv: [f64; MAXCODES],
+    /// `[NOCODE+1][MAXCODES]`; row NOCODE is the gap entry.
+    pub code_freq: [[f64; MAXCODES]; NOCODE as usize + 1],
+    pub eigeninv: [[f64; MAXCODES]; MAXCODES],
+    pub eigeninv_t: [[f64; MAXCODES]; MAXCODES],
+    pub eigenval: [f64; MAXCODES],
+    pub near_p: [[f64; MAXCODES]; MAXCODES],
+    pub near_freq: [[f64; MAXCODES]; MAXCODES],
+}
+
+impl Default for TransMat {
+    fn default() -> Self {
+        TransMat {
+            stat: [0.0; MAXCODES],
+            statinv: [0.0; MAXCODES],
+            code_freq: [[0.0; MAXCODES]; NOCODE as usize + 1],
+            eigeninv: [[0.0; MAXCODES]; MAXCODES],
+            eigeninv_t: [[0.0; MAXCODES]; MAXCODES],
+            eigenval: [0.0; MAXCODES],
+            near_p: [[0.0; MAXCODES]; MAXCODES],
+            near_freq: [[0.0; MAXCODES]; MAXCODES],
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Rates {
+    pub n_rate_categories: i32,
+    pub rates: Vec<f64>,
+    pub ratecat: Vec<u32>,
+}
+
+/// `NJ_t`. (`seqs` is not stored: upstream only reads it inside InitNJ.)
+#[derive(Clone, Debug, Default)]
+pub struct Nj {
+    pub n_seq: i32,
+    pub n_pos: i32,
+    pub distance_matrix: Option<DistanceMatrix>,
+    pub transmat: Option<Box<TransMat>>,
+    pub n_constraints: i32,
+    /// Indexed by unique sequence; `None` == C NULL string. Empty Vec if no constraints.
+    pub constraint_seqs: Vec<Option<Vec<u8>>>,
+
+    pub maxnode: i32,
+    pub maxnodes: i32,
+    pub profiles: Vec<Option<ProfileRef>>,
+    pub diameter: Vec<f64>,
+    pub var_diameter: Vec<f64>,
+    pub selfdist: Vec<f64>,
+    pub selfweight: Vec<f64>,
+
+    pub outprofile: Option<Box<Profile>>,
+    pub totdiam: f64,
+
+    pub out_distances: Vec<f64>,
+    pub n_out_dist_active: Vec<i32>,
+
+    pub root: i32,
+    /// Empty Vec == C `NJ->parent == NULL` (only during InitNJ).
+    pub parent: Vec<i32>,
+    pub child: Vec<Children>,
+    pub branchlength: Vec<f64>,
+    pub support: Vec<f64>,
+
+    pub rates: Rates,
+}
+
+impl Nj {
+    #[inline]
+    pub fn prof(&self, node: i32) -> &Profile {
+        self.profiles[node as usize].as_deref().expect("missing profile")
+    }
+}
+
+/// Upstream `nni_t`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum Nni {
+    ABvsCD = 0,
+    ACvsBD = 1,
+    ADvsBC = 2,
+}
+
+/// `quartet_pair_t`
+pub const Q_AB: usize = 0;
+pub const Q_AC: usize = 1;
+pub const Q_AD: usize = 2;
+pub const Q_BC: usize = 3;
+pub const Q_BD: usize = 4;
+pub const Q_CD: usize = 5;
+
+/// `quartet_length_t`
+pub const LEN_A: usize = 0;
+pub const LEN_B: usize = 1;
+pub const LEN_C: usize = 2;
+pub const LEN_D: usize = 3;
+pub const LEN_I: usize = 4;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SprStep {
+    pub nodes: [i32; 2],
+    pub delta_length: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Hit {
+    pub j: i32,
+    pub dist: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TopHitsList {
+    pub n_hits: i32,
+    /// Empty == C NULL
+    pub hits: Vec<Hit>,
+    pub hit_source: i32,
+    pub age: i32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TopHits {
+    pub m: i32,
+    pub q: i32,
+    pub maxnodes: i32,
+    pub top_hits_lists: Vec<TopHitsList>,
+    pub visible: Vec<Hit>,
+    pub n_top_visible: i32,
+    pub topvisible: Vec<i32>,
+    pub topvisible_age: i32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NniStats {
+    pub age: i32,
+    pub subtree_age: i32,
+    pub delta: f64,
+    pub support: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SplitCount {
+    pub n_bad_splits: i32,
+    pub n_constraint_violations: i32,
+    pub n_bad_both: i32,
+    pub n_splits: i32,
+    pub d_worst_delta_unconstrained: f64,
+    pub d_worst_delta_constrained: f64,
+}
+
+/// `siteratelk_t`
+#[derive(Clone, Debug, Default)]
+pub struct SiteRateLk<'a> {
+    pub mult: f64,
+    pub alpha: f64,
+    pub n_pos: i32,
+    pub n_rate_cats: i32,
+    pub rates: &'a [f64],
+    pub site_loglk: &'a [f64],
+}
+
+/// `alignment_t`; names/seqs are raw bytes (no trailing NUL).
+#[derive(Clone, Debug, Default)]
+pub struct Alignment {
+    pub n_pos: i32,
+    pub n_seq: i32,
+    pub names: Vec<Vec<u8>>,
+    pub seqs: Vec<Vec<u8>>,
+}
+
+/// `uniquify_t`; `unique_seq[iUnique]` is an index into `Alignment::seqs`.
+#[derive(Clone, Debug, Default)]
+pub struct Uniquify {
+    pub n_seq: i32,
+    pub n_unique: i32,
+    pub unique_first: Vec<i32>,
+    pub aln_next: Vec<i32>,
+    pub aln_to_uniq: Vec<i32>,
+    pub unique_seq: Vec<usize>,
+}
+
+/// `upProfiles` array (indexed by node, `None` == NULL)
+pub type UpProfiles = Vec<Option<ProfileRef>>;
+/// `traversal_t`
+pub type Traversal = Vec<bool>;

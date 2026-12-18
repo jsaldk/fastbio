@@ -1,0 +1,6 @@
+/target
+*.so
+*.k2d
+*.fq
+*.fa
+*.gz

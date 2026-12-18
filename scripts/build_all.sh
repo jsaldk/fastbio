@@ -20,7 +20,7 @@ echo "=== Building fastbio unified CLI ==="
 CLI_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/cli/target}"
 cp "$CLI_TARGET_DIR/release/fastbio" "$DIST_BIN/fastbio"
 
-ALL_TOOLS=(muscle-fast mafft-fast famsa-fast plmc-cuda gemme-fast catapro-fast grasp-fast enzymm-fast ligandlift-fast allmetal3d-fast squidly-fast fieldtools-fast)
+ALL_TOOLS=(muscle-fast mafft-fast famsa-fast plmc-cuda gemme-fast catapro-fast grasp-fast enzymm-fast ligandlift-fast allmetal3d-fast squidly-fast fieldtools-fast kraken2-fast prodigal-fast fasttree-fast emboss-align-fast)
 if [ "${#SELECTED[@]}" -eq 0 ]; then
   TOOLS=("${ALL_TOOLS[@]}")
 else
@@ -28,6 +28,10 @@ else
 fi
 
 for tool in "${TOOLS[@]}"; do
+  if [ "$tool" = "prodigal-fast" ] && [ ! -r "$ROOT/tools/prodigal-fast/third_party/prodigal/training.c" ] && [ -z "${PRODIGAL_UPSTREAM_DIR:-}" ]; then
+    echo "=== Fetching upstream Prodigal v2.6.3 sources (metagenomic models are generated at build time) ==="
+    bash "$ROOT/tools/prodigal-fast/scripts/fetch_upstream.sh"
+  fi
   echo "=== Building $tool (Rust + C CPU backends) ==="
   (cd "$ROOT/tools/$tool" && cargo build --release)
   TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/tools/$tool/target}"
@@ -60,6 +64,9 @@ if [ "$CPU_ONLY" -eq 0 ] && command -v nvcc >/dev/null 2>&1; then
       enzymm-fast)    build_cuda enzymm-fast    enzymm_cuda.cu    libenzymm_cuda.so    "" ;;
       allmetal3d-fast) build_cuda allmetal3d-fast am3d_cuda.cu    liballmetal3d_cuda.so "-std=c++17" ;;
       squidly-fast)   build_cuda squidly-fast   esm2_cuda.cu      libsquidly_cuda.so   "-std=c++17 -lcublasLt -lcublas" ;;
+      kraken2-fast|prodigal-fast|fasttree-fast|emboss-align-fast)
+        echo "  tools/$tool/scripts/build_cuda.sh -> $DIST_BIN"
+        bash "$ROOT/tools/$tool/scripts/build_cuda.sh" "$DIST_BIN" ;;
       ligandlift-fast|fieldtools-fast|gemme-fast) ;;
     esac
   done

@@ -1,0 +1,24 @@
+#!/bin/sh
+# Drop-in replacement for FastTreeMP 2.1.8 (OpenMP build): same flags.
+# Thread count: OMP_NUM_THREADS if set (as with OpenMP), else every CPU this
+# process may use (affinity/cgroup aware). Output is bit-identical to the
+# serial FastTree for any thread count.
+# The binary is looked up next to this script, in ../bin, or on PATH; override with FASTTREE_FAST_BIN.
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+bin=${FASTTREE_FAST_BIN:-}
+if [ -z "$bin" ]; then
+  for c in "$here/fasttree-fast" "$here/../bin/fasttree-fast"; do
+    [ -x "$c" ] && bin=$c && break
+  done
+fi
+[ -z "$bin" ] && bin=$(command -v fasttree-fast 2>/dev/null)
+if [ -z "$bin" ]; then
+  echo "FastTreeMP wrapper: fasttree-fast binary not found (set FASTTREE_FAST_BIN)" >&2
+  exit 127
+fi
+n=${OMP_NUM_THREADS:-}
+n=${n%%,*}
+if [ -z "$n" ]; then
+  n=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
+fi
+exec "$bin" -threads "$n" "$@"

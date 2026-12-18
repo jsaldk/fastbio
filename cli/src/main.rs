@@ -311,6 +311,98 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "CPU EPYC AVX2 (KPC 100f)", throughput: "667 frames/s (0.15s)", speedup: "1t==32t bit-exact",  parity: "0.000e+00 (1t==Nt)",    vram: "0.00 GiB" },
         ],
     },
+    ToolSpec {
+        name: "kraken2-fast",
+        alias: "kraken2",
+        dir: "tools/kraken2-fast",
+        cuda_so: "libkraken2fast_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "Kraken 2 (2.0.9-beta classifier; k-mer taxonomic classification of reads)",
+        summary: "AVX2 + CUDA 13/12 minimizer lookup and LCA classification, byte-identical output",
+        peak_throughput: "14.7 M reads/s CPU (32t) | 11.2 M reads/s GPU (16t)",
+        peak_speedup: "3.7-8.8x GPU wall / 3.9-11.1x CPU wall",
+        exact_parity: "byte-identical output files (all measured runs)",
+        vram: "1.1-8.3 GiB (whole hash table on the GPU)",
+        weights_hint: "Needs a Kraken 2 database (for example the public Standard-8 index); none is bundled",
+        cache_subdir: "kraken2-fast",
+        example_cmd: "fastbio kraken2 --db k2db --threads 16 --report s.kreport --output s.kraken reads.fq.gz",
+        benchmarks: &[
+            BenchRow { backend: "RTX A5000 Standard-8 16M reads 4t", throughput: "6.82 M reads/s", speedup: "8.6x wall / 12.8x classify", parity: "byte-identical", vram: "8.3 GiB" },
+            BenchRow { backend: "RTX A5000 Standard-8 4M reads 16t", throughput: "11.24 M reads/s (2.00 s)", speedup: "4.1x wall / 8.6x classify", parity: "byte-identical", vram: "8.3 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 4M reads 1t", throughput: "0.57 M reads/s (7.41 s)", speedup: "3.9x wall", parity: "byte-identical", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 4M reads 32t", throughput: "14.71 M reads/s (0.62 s)", speedup: "11.1x wall", parity: "byte-identical", vram: "0.00 GiB" },
+        ],
+    },
+    ToolSpec {
+        name: "prodigal-fast",
+        alias: "prodigal",
+        dir: "tools/prodigal-fast",
+        cuda_so: "libprodigal_fast_cuda13.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "Prodigal v2.6.3 (prokaryotic gene finding)",
+        summary: "AVX2/AVX-512 dynamic programming, multithreaded contigs, optional CUDA 13/12 metagenome scoring",
+        peak_throughput: "98.3 Mbp/s CPU (64t) | 679 Mbp metagenome in 6.9 s",
+        peak_speedup: "6-46x single / 25-701x meta CPU / 146-302x meta GPU",
+        exact_parity: "identical gbk, faa and fna (cmp, all measured runs)",
+        vram: "1.7-2.2 GiB (meta mode)",
+        weights_hint: "No weights required (training is computed per genome)",
+        cache_subdir: "prodigal-fast",
+        example_cmd: "fastbio prodigal -p meta -i contigs.fna -f gff -o genes.gff -a proteins.faa -q",
+        benchmarks: &[
+            BenchRow { backend: "RTX A5000 meta mfd200 16t", throughput: "679 Mbp in 19.37 s", speedup: "302x", parity: "md5 = upstream", vram: "2.2 GiB" },
+            BenchRow { backend: "RTX A5000 meta mfd20 16t", throughput: "43.8 Mbp in 1.92 s", speedup: "205x", parity: "identical", vram: "1.7 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 single S. violaceusniger 64t", throughput: "5.2 Mbp/s (2.05 s)", speedup: "46x", parity: "identical", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 meta mfd200 64t", throughput: "98.3 Mbp/s (6.91 s)", speedup: "701x", parity: "md5 = upstream", vram: "0.00 GiB" },
+        ],
+    },
+    ToolSpec {
+        name: "fasttree-fast",
+        alias: "fasttree",
+        dir: "tools/fasttree-fast",
+        cuda_so: "libfasttree_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "FastTree 2.1.8 / FastTreeMP (approximately-maximum-likelihood trees)",
+        summary: "AVX2/AVX-512 SIMD, deterministic multithreading and CUDA 13/12 top-hits scan; serial-FastTree trees at every thread count",
+        peak_throughput: "43,934 x 755 protein tree in 12.0 min (16t)",
+        peak_speedup: "1.7-2.1x 1t / 2.5-4.1x 16t CPU / 3.2x GPU",
+        exact_parity: "same trees, support values, likelihoods and logs as double-precision FastTree",
+        vram: "0.28-0.69 GiB",
+        weights_hint: "No weights required",
+        cache_subdir: "fasttree-fast",
+        example_cmd: "fastbio fasttree -lg -gamma alignment.fa > tree.nwk",
+        benchmarks: &[
+            BenchRow { backend: "RTX A5000 14608 x 860 protein 16t", throughput: "455 s", speedup: "3.16x vs FastTreeMP-16", parity: "identical tree", vram: "0.28 GiB" },
+            BenchRow { backend: "CPU 380 x 1887 protein 16t", throughput: "10.2 s", speedup: "4.05x vs FastTreeMP-16", parity: "identical tree", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU 14608 x 860 protein 1t", throughput: "12.5 min", speedup: "1.90x vs FastTree", parity: "identical tree", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU 43934 x 755 protein 16t", throughput: "12.0 min", speedup: "2.46x vs FastTreeMP-16", parity: "identical tree", vram: "0.00 GiB" },
+        ],
+    },
+    ToolSpec {
+        name: "emboss-align-fast",
+        alias: "emboss-align",
+        dir: "tools/emboss-align-fast",
+        cuda_so: "libemboss_align_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "EMBOSS 6.6.0.0 needle (Needleman-Wunsch) and water (Smith-Waterman)",
+        summary: "16-bit AVX2/AVX-512 striped DP, multithreaded and CUDA 13/12 batched alignment with EMBOSS-identical reports",
+        peak_throughput: "113 GCUPS (water, GPU kernel)",
+        peak_speedup: "15-36x 1t / 52-300x 16t CPU / 37-157x GPU",
+        exact_parity: "byte-identical reports (modulo Rundate and output-file name)",
+        vram: "1.6-4.3 GiB",
+        weights_hint: "No weights required (EMBOSS matrices are bundled)",
+        cache_subdir: "emboss-align-fast",
+        example_cmd: "fastbio emboss-align needle -asequence a.fa -bsequence db.fa -gapopen 10 -gapextend 0.5 -outfile out.needle",
+        benchmarks: &[
+            BenchRow { backend: "RTX A5000 water 1 x 27,546", throughput: "0.77 s (111-113 GCUPS)", speedup: "157x", parity: "byte-identical", vram: "4.0 GiB" },
+            BenchRow { backend: "RTX A5000 needle 1 x 27,546", throughput: "1.57 s (74-80 GCUPS)", speedup: "65x", parity: "byte-identical", vram: "4.3 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 water 1 x 27,546 1t", throughput: "3.68 s", speedup: "35x", parity: "byte-identical", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 water 1 x 27,546 16t", throughput: "0.43 s", speedup: "300x", parity: "byte-identical", vram: "0.00 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
@@ -845,6 +937,21 @@ fn cmd_build(args: &[String]) -> i32 {
             let _ = fs::copy(&lib_src, dist_bin.join(&lib_name));
         }
 
+        let cuda_script = tool_dir.join("scripts").join("build_cuda.sh");
+        if has_nvcc && t.cuda_cu_file.is_empty() && !t.cuda_so.is_empty() {
+            if !cuda_script.is_file() {
+                eprintln!("{}: {} is missing", t.name, cuda_script.display());
+                return 1;
+            }
+            println!("  scripts/build_cuda.sh -> {}", dist_bin.display());
+            match Command::new("bash").arg(&cuda_script).arg(&dist_bin).status() {
+                Ok(s) if s.success() => {}
+                _ => {
+                    eprintln!("CUDA build failed for {} (CPU binary is still usable)", t.name);
+                    return 1;
+                }
+            }
+        }
         if has_nvcc && !t.cuda_cu_file.is_empty() {
             println!("  nvcc -> {}", t.cuda_so);
             let mut cmd = Command::new("nvcc");
@@ -953,7 +1060,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 12);
+        assert_eq!(TOOLS.len(), 16);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -967,6 +1074,10 @@ mod tests {
             ("allmetal3d", "allmetal3d-fast"),
             ("squidly", "squidly-fast"),
             ("fieldtools", "fieldtools-fast"),
+            ("kraken2", "kraken2-fast"),
+            ("prodigal", "prodigal-fast"),
+            ("fasttree", "fasttree-fast"),
+            ("emboss-align", "emboss-align-fast"),
         ] {
             assert_eq!(find_tool(alias).unwrap().name, full);
             assert_eq!(find_tool(full).unwrap().alias, alias);
