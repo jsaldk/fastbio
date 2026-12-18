@@ -1,0 +1,17 @@
+[package]
+name = "fieldtools-fast"
+version = "0.1.0"
+edition = "2021"
+description = "Clean-room pure Rust + SIMD native rewrite of FieldTools for MD trajectory electric field analysis"
+license = "MIT"
+
+[[bin]]
+name = "fieldtools-fast"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = false

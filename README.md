@@ -9,7 +9,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 12 Tools (GPU and CPU Modes)
+## Overview of All 14 Tools (GPU and CPU Modes)
 
 <sub>All figures are head-to-head parity benchmarks against the unmodified upstream reference (`thr` = CPU threads; `n/r` = upstream host RAM not separately recorded). Click any tool name for full multi-hardware tables.</sub>
 
@@ -197,6 +197,22 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>61.8s → <b>11.4s</b> (16 thr)</sub></td>
       <td><sub>866M → <b>688M</b> RAM (0 VRAM)</sub></td>
       <td><sub>100% exact (1=32 thr)</sub></td>
+    </tr>
+    <tr>
+      <td><b><a href="tools/fieldtools-fast/README.md">fieldtools-fast</a></b><br><sub><a href="https://github.com/dali-lab/FieldTools">Code</a> · <a href="https://doi.org/10.1021/acs.jcim.4c02116">Paper</a></sub></td>
+      <td><sub><b>CPU</b></sub></td>
+      <td><sub><b>285–365×</b> vs Python</sub></td>
+      <td><sub>14.20s → <b>0.04s</b> (43.6k atoms, 10f)</sub></td>
+      <td><sub>108–193M → <b>18–19M</b> RAM (0 VRAM)</sub></td>
+      <td><sub>max_abs 3.06e-12 (FP64)</sub></td>
+    </tr>
+    <tr>
+      <td><b><a href="tools/gemme-fast/README.md">gemme-fast</a></b><br><sub><a href="http://www.lcqb.upmc.fr/GEMME/">Code</a> · <a href="https://doi.org/10.1093/molbev/msz179">Paper</a></sub></td>
+      <td><sub><b>CPU</b></sub></td>
+      <td><sub><b>186–798×</b> vs R/Python</sub></td>
+      <td><sub>16.77s → <b>0.03–0.09s</b> (14.8k seq)</sub></td>
+      <td><sub>367M → <b>6.0M</b> RAM (61× less)</sub></td>
+      <td><sub>max_abs 5.33e-15 (FP64)</sub></td>
     </tr>
   </tbody>
 </table>
