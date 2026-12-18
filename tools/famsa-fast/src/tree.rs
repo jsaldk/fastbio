@@ -152,7 +152,8 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
     let mut rem_p: Vec<u32> = vec![0u32; n - 1];
     let mut edges: Vec<MstEdge> = Vec::with_capacity(n - 1);
 
-    let n_threads = rayon::current_num_threads().max(1);
+    let avail_cpus = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(1);
+    let n_threads = rayon::current_num_threads().min(avail_cpus).max(1);
 
     // Single-threaded fast path (also used for small N where thread-spawn overhead isn't worth it)
     if n_threads == 1 || n < 2048 {
@@ -229,12 +230,15 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
         return edges;
     }
 
-    // Zero-futex persistent spin-barrier parallel Prim MST:
-    // Each worker thread owns a disjoint contiguous partition of remaining vertices!
-    // ZERO false sharing, ZERO per-step OS futex wakeups, ZERO Rayon overhead!
+    // Hybrid spin-yield persistent parallel Prim MST:
+    // Main thread owns partition 0 and (n_workers - 1) helper threads own partitions 1..n_workers,
+    // so total active threads <= n_workers <= available_parallelism (never oversubscribed).
+    // Hybrid 256-spin + yield_now() backoff keeps zero-futex latency on dedicated CPUs while
+    // preventing livelock under cgroup limits or shared-node contention.
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let n_workers = n_threads.min(n / 128).max(1);
+    let n_helpers = n_workers - 1;
     let mut part_u: Vec<Vec<u32>> = vec![Vec::new(); n_workers];
     let mut part_d: Vec<Vec<f64>> = vec![Vec::new(); n_workers];
     let mut part_k: Vec<Vec<u64>> = vec![Vec::new(); n_workers];
@@ -275,8 +279,13 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
     let lut_ref = pow075_lut.as_slice();
     let lens_ref = lens.as_slice();
 
+    let mut main_u = std::mem::take(&mut part_u[0]);
+    let mut main_d = std::mem::take(&mut part_d[0]);
+    let mut main_k = std::mem::take(&mut part_k[0]);
+    let mut main_p = std::mem::take(&mut part_p[0]);
+
     std::thread::scope(|s| {
-        for wid in 0..n_workers {
+        for wid in 1..n_workers {
             let mut my_u = std::mem::take(&mut part_u[wid]);
             let mut my_d = std::mem::take(&mut part_d[wid]);
             let mut my_k = std::mem::take(&mut part_k[wid]);
@@ -297,11 +306,17 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                 let mut local_epoch = 0usize;
 
                 loop {
+                    let mut spins = 0u32;
                     while shared_epoch.load(Ordering::Acquire) == local_epoch {
                         if shared_stop.load(Ordering::Relaxed) {
                             return;
                         }
-                        std::hint::spin_loop();
+                        spins = spins.wrapping_add(1);
+                        if (spins & 255) == 0 {
+                            std::thread::yield_now();
+                        } else {
+                            std::hint::spin_loop();
+                        }
                     }
                     local_epoch += 1;
 
@@ -384,7 +399,12 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
             });
         }
 
-        // Coordinator loop on main thread
+        // Coordinator + partition 0 on main thread
+        let mut ptrs_buf = Vec::<*const u8>::with_capacity(main_u.len());
+        let mut lens_buf = Vec::<u32>::with_capacity(main_u.len());
+        let mut lcs_buf = Vec::<u32>::with_capacity(main_u.len());
+        let mut idx_buf = Vec::<usize>::with_capacity(main_u.len());
+
         let mut cur: usize = 0;
         for step in 0..(n - 1) {
             let q_seq = seqs[cur].data.as_slice();
@@ -403,8 +423,80 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
             shared_done_cnt.store(0, Ordering::Relaxed);
             shared_epoch.store(step + 1, Ordering::Release);
 
-            while shared_done_cnt.load(Ordering::Acquire) < n_workers {
-                std::hint::spin_loop();
+            // Process partition 0 on the main thread while helpers process 1..n_workers
+            if shared_remove_worker.load(Ordering::Relaxed) == 0 {
+                let rpos = shared_remove_pos.load(Ordering::Relaxed);
+                main_u.swap_remove(rpos);
+                main_d.swap_remove(rpos);
+                main_k.swap_remove(rpos);
+                main_p.swap_remove(rpos);
+            }
+            ptrs_buf.clear();
+            lens_buf.clear();
+            idx_buf.clear();
+            for (pos, (&u32_id, &cur_best)) in main_u.iter().zip(main_d.iter()).enumerate() {
+                let u = u32_id as usize;
+                if min_dist_lut(q_len, lens_ref[u], measure, lut_ref) <= cur_best {
+                    idx_buf.push(pos);
+                    ptrs_buf.push(seqs[u].data.as_ptr());
+                    lens_buf.push(lens_ref[u]);
+                }
+            }
+            if !idx_buf.is_empty() {
+                lcs_buf.resize(idx_buf.len(), 0);
+                unsafe {
+                    crate::lcs::famsa_cpu_lcs_one_vs_many(
+                        u_buf_ptr as *const u64,
+                        w,
+                        ptrs_buf.as_ptr(),
+                        lens_buf.as_ptr(),
+                        idx_buf.len() as u32,
+                        lcs_buf.as_mut_ptr(),
+                    );
+                }
+                for k in 0..idx_buf.len() {
+                    let pos = idx_buf[k];
+                    let u = main_u[pos];
+                    let d = dist_lut(lcs_buf[k], q_len, lens_buf[k], measure, lut_ref);
+                    let key = pack_pair_key(cur as u32, u);
+                    if d < main_d[pos] || (d == main_d[pos] && key < main_k[pos]) {
+                        main_d[pos] = d;
+                        main_k[pos] = key;
+                        main_p[pos] = cur as u32;
+                    }
+                }
+            }
+            let mut m_best_d = f64::MAX;
+            let mut m_best_k = u64::MAX;
+            let mut m_best_pos = 0usize;
+            let mut m_best_u = 0u32;
+            let mut m_best_par = 0u32;
+            for (pos, (&du, &ku)) in main_d.iter().zip(main_k.iter()).enumerate() {
+                if du < m_best_d || (du == m_best_d && ku < m_best_k) {
+                    m_best_d = du;
+                    m_best_k = ku;
+                    m_best_pos = pos;
+                    m_best_u = main_u[pos];
+                    m_best_par = main_p[pos];
+                }
+            }
+            unsafe {
+                let slot = bests_ptr as *mut WorkerBest;
+                (*slot).d = m_best_d;
+                (*slot).k = m_best_k;
+                (*slot).pos = m_best_pos;
+                (*slot).u = m_best_u;
+                (*slot).par = m_best_par;
+            }
+
+            let mut spins = 0u32;
+            while shared_done_cnt.load(Ordering::Acquire) < n_helpers {
+                spins = spins.wrapping_add(1);
+                if (spins & 255) == 0 {
+                    std::thread::yield_now();
+                } else {
+                    std::hint::spin_loop();
+                }
             }
 
             let mut best_w = 0usize;
