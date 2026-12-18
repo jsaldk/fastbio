@@ -1,0 +1,79 @@
+# Rust
+target/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+
+# pymafft bundled binary. The wheel pre-build step (`cargo build --release
+# -p mafft-rs` + copy) is responsible for `mkdir -p`-ing this dir and
+# placing the binary inside; nothing in the source tree owns it.
+crates/pymafft/python/pymafft/_bin/mafft-rs
+crates/pymafft/python/pymafft/_bin/mafft-rs.exe
+
+# pymafft cdylib built by `maturin develop` — Python-version + ABI +
+# platform specific, lives under the source tree only for in-place dev,
+# never source-controlled.
+crates/pymafft/python/pymafft/*.so
+crates/pymafft/python/pymafft/*.pyd
+crates/pymafft/python/pymafft/*.dylib
+
+# mkdocs build output
+site/
+
+# BAliBASE parity-suite output. `scripts/balibase_parity.py` writes
+# per-test byte-diff results here; they're regenerated on every run and
+# nothing depends on a checked-in snapshot.
+balibase_parity*.tsv
+
+# OS
+.DS_Store
+
+# MAFFT upstream build artifacts (from make -C mafft-upstream/core)
+mafft-upstream/binaries/
+mafft-upstream/scripts/
+mafft-upstream/core/*.o
+mafft-upstream/core/*.rb
+mafft-upstream/core/*.pl
+mafft-upstream/core/mafft
+mafft-upstream/core/addsingle
+mafft-upstream/core/contrafoldwrap
+mafft-upstream/core/countlen
+mafft-upstream/core/disttbfast
+mafft-upstream/core/dndblast
+mafft-upstream/core/dndfast7
+mafft-upstream/core/dndpre
+mafft-upstream/core/dvtditr
+mafft-upstream/core/f2cl
+mafft-upstream/core/filter
+mafft-upstream/core/getlag
+mafft-upstream/core/hex2maffttext
+mafft-upstream/core/mafft-distance
+mafft-upstream/core/mafft-profile
+mafft-upstream/core/maffttext2hex
+mafft-upstream/core/makedirectionlist
+mafft-upstream/core/mccaskillwrap
+mafft-upstream/core/multi2hat3s
+mafft-upstream/core/nodepair
+mafft-upstream/core/pairash
+mafft-upstream/core/pairlocalalign
+mafft-upstream/core/regtable2seq
+mafft-upstream/core/replaceu
+mafft-upstream/core/restoreu
+mafft-upstream/core/score
+mafft-upstream/core/seq2regtable
+mafft-upstream/core/setcore
+mafft-upstream/core/setdirection
+mafft-upstream/core/sextet5
+mafft-upstream/core/splittbfast
+mafft-upstream/core/tbfast
+mafft-upstream/core/version
+
+# mafft-fast
+/bench/out/
+*.so
+dist_cuda/
+logs/

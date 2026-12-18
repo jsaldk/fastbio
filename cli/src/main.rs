@@ -270,6 +270,29 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "RTX 5090 ESM2-3B FP32",    throughput: "strict FP32 path",     speedup: "4.1x lower VRAM",        parity: "r=0.99999992 (8.1e-4)",    vram: "6.16 GiB" },
         ],
     },
+    ToolSpec {
+        name: "mafft-fast",
+        alias: "mafft",
+        dir: "tools/mafft-fast",
+        cuda_so: "libmafft_cuda.so",
+        cuda_cu_file: "mafft_cuda.cu",
+        cuda_libs: &["-std=c++17", "-fmad=false"],
+        upstream: "MAFFT 7.526 / rust-MAFFT (multiple sequence alignment)",
+        summary: "AVX-512/AVX2 lane-batched & CUDA 13/12 wavefront L-INS-i/G-INS-i/FFT-NS-2 MSA",
+        peak_throughput: "663k pairs/s GPU DP | 367 seq/s L-INS-i",
+        peak_speedup: "55-189x GPU DP / 2.8-5.3x CPU e2e",
+        exact_parity: "100% bit-exact (25/25 vs C MAFFT 7.526)",
+        vram: "0.51 GiB",
+        weights_hint: "No weights required (pure alignment engine)",
+        cache_subdir: "mafft-fast",
+        example_cmd: "fastbio mafft --localpair --maxiterate 1000 --thread 16 input.fa > aligned.fa",
+        benchmarks: &[
+            BenchRow { backend: "H200 GPU L-INS-i DP",     throughput: "663k pairs/s (0.044s)", speedup: "180x vs C 7.526 1t",   parity: "100% bit-exact",         vram: "0.51 GiB" },
+            BenchRow { backend: "H200 GPU G-INS-i DP",     throughput: "608k pairs/s (0.048s)", speedup: "189x vs C 7.526 1t",   parity: "100% bit-exact",         vram: "0.51 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t L-INS", throughput: "367 seq/s (0.66s)",     speedup: "4.09x vs C 7.526 16t", parity: "100% bit-exact (EQ_1t)", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t FFT2",  throughput: "4,033 seq/s (0.06s)",   speedup: "5.33x vs C 7.526 16t", parity: "100% bit-exact",         vram: "0.00 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {

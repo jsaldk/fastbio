@@ -1,0 +1,34 @@
+[package]
+name = "mafft-fft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "FFT-based homology detection for MAFFT multiple sequence alignment"
+readme = "README.md"
+
+[dependencies]
+mafft-types = { path = "../mafft-types", version = "0.2.0" }
+mafft-scoring = { path = "../mafft-scoring", version = "0.2.0" }
+rustfft = "6"
+num-complex = "0.4"
+
+# Floating-point contraction policy (see `mafft_types::fp`). Mutually
+# exclusive; with neither, the build fuses `a*b+c` on Apple Silicon
+# (mirroring Apple clang) and not elsewhere (mirroring gcc `-std=c99`,
+# including Linux aarch64, and MSVC). Forwarded to every dependency that
+# carries FP arithmetic so `--features fp-contract-none` on any crate
+# switches the whole stack.
+[features]
+fp-contract-fma = [
+    "mafft-types/fp-contract-fma",
+    "mafft-scoring/fp-contract-fma",
+]
+fp-contract-none = [
+    "mafft-types/fp-contract-none",
+    "mafft-scoring/fp-contract-none",
+]

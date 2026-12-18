@@ -1,0 +1,21 @@
+[package]
+name = "mafft-types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Pure Rust types for MAFFT multiple sequence alignment"
+readme = "README.md"
+
+[dependencies]
+num-complex = "0.4"
+
+# Floating-point contraction policy (see `src/fp.rs`). Mutually exclusive;
+# with neither, `CONTRACTS_FMA` is true only on aarch64-apple-darwin.
+[features]
+fp-contract-fma = []
+fp-contract-none = []

@@ -1,0 +1,49 @@
+[package]
+name = "mafft-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Core MAFFT alignment engine: progressive alignment and iterative refinement"
+readme = "README.md"
+
+[dependencies]
+mafft-types = { path = "../mafft-types", version = "0.2.0" }
+mafft-scoring = { path = "../mafft-scoring", version = "0.2.0" }
+mafft-align = { path = "../mafft-align", version = "0.2.0" }
+mafft-tree = { path = "../mafft-tree", version = "0.2.0" }
+mafft-fft = { path = "../mafft-fft", version = "0.2.0" }
+mafft-io = { path = "../mafft-io", version = "0.2.0" }
+rayon = "1"
+
+# Floating-point contraction policy (see `mafft_types::fp`). Mutually
+# exclusive; with neither, the build fuses `a*b+c` on Apple Silicon
+# (mirroring Apple clang) and not elsewhere (mirroring gcc `-std=c99`,
+# including Linux aarch64, and MSVC). Forwarded to every dependency that
+# carries FP arithmetic so `--features fp-contract-none` on any crate
+# switches the whole stack.
+[features]
+fp-contract-fma = [
+    "mafft-types/fp-contract-fma",
+    "mafft-scoring/fp-contract-fma",
+    "mafft-align/fp-contract-fma",
+    "mafft-tree/fp-contract-fma",
+    "mafft-fft/fp-contract-fma",
+    "mafft-io/fp-contract-fma",
+]
+fp-contract-none = [
+    "mafft-types/fp-contract-none",
+    "mafft-scoring/fp-contract-none",
+    "mafft-align/fp-contract-none",
+    "mafft-tree/fp-contract-none",
+    "mafft-fft/fp-contract-none",
+    "mafft-io/fp-contract-none",
+]
+
+[dev-dependencies]
+num-complex = "0.4"
+libc = "0.2"
