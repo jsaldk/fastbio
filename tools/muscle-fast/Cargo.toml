@@ -1,0 +1,27 @@
+[package]
+name = "muscle-fast"
+version = "0.1.0"
+edition = "2021"
+description = "Rust + C SIMD + CUDA reimplementation of MUSCLE 5.3 (PPP -align and -super5) with bit-exact output parity"
+license = "GPL-3.0-only"
+
+[lib]
+name = "muscle_fast"
+path = "src/lib.rs"
+
+[[bin]]
+name = "muscle-fast"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+
+[build-dependencies]
+cc = "1.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+debug = false

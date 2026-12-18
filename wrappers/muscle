@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Portable drop-in wrapper for MUSCLE 5.3 CLI -> muscle-fast.
+# Resolves muscle-fast via MUSCLE_FAST_BIN, sibling bin/, or PATH (zero hardcoded paths).
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -n "${MUSCLE_FAST_BIN:-}" && -x "${MUSCLE_FAST_BIN}" ]]; then
+  exec "${MUSCLE_FAST_BIN}" "$@"
+elif [[ -x "${SCRIPT_DIR}/muscle-fast" ]]; then
+  exec "${SCRIPT_DIR}/muscle-fast" "$@"
+elif [[ -x "${SCRIPT_DIR}/../bin/muscle-fast" ]]; then
+  exec "${SCRIPT_DIR}/../bin/muscle-fast" "$@"
+elif command -v muscle-fast >/dev/null 2>&1; then
+  exec muscle-fast "$@"
+else
+  echo "ERROR: muscle-fast binary not found (set MUSCLE_FAST_BIN or add muscle-fast to PATH)" >&2
+  exit 127
+fi

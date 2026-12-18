@@ -36,6 +36,8 @@ Every runtime, speedup, and memory figure below comes directly from head-to-head
 | [**`squidly-fast`**](tools/squidly-fast/README.md) | | **CPU** (OpenBLAS 8t) | Runs on CPU-only nodes | `7.05 s` ESM2 + `0.059 s` 5-model heads (20-aa smoke) | `0.00 GiB` VRAM | CPU fallback | Exact FP32 path |
 | [**`mafft-fast`**](tools/mafft-fast/README.md) | [Code](https://mafft.cbrc.jp/alignment/software/) [Paper](https://doi.org/10.1093/molbev/mst010) | **GPU** (H200 CU13/CU12) | **55–189x** pairwise DP · **4.6–4.7x** e2e (2c) | `7.88 s -> 0.044 s` (L-INS-i DP) · `9.09 s -> 0.048 s` (G-INS-i DP) · `11.0 s -> 0.142 s` (1k DP) | `0 -> 0.51 GiB` (`518 MiB`) VRAM | `663k pairs/s` DP | `100.00%` bit-exact (`25/25`) |
 | [**`mafft-fast`**](tools/mafft-fast/README.md) | | **CPU** (EPYC AVX2 16t) | **2.8–5.3x** vs C 7.526 (**6.4–18.7x** vs rust-MAFFT) | `2.70 s -> 0.66 s` (adeno L-INS-i) · `3.08 s -> 0.70 s` (G-INS-i) · `0.32 s -> 0.06 s` (FFT-NS-2) | `287 MiB -> 2.0 MiB` (FFT-NS-2) · `56 MiB` (L-INS-i) | `367–4,033 seq/s` | `100.00%` bit-exact (`1t==32t`) |
+| [**`muscle-fast`**](tools/muscle-fast/README.md) | [Code](https://github.com/rcedgar/muscle) [Paper](https://doi.org/10.1038/s41467-022-34630-w) | **GPU** (H200 CU13/CU12) | **150–763x** vs 1t · **17–88x** vs 16t | `61.83 s -> 0.70 s` (hemopexin_500) · `27.86 s -> 0.48 s` (adeno) · `57.10 s -> 4.35 s` (long500_200, 32t) | `866 MiB -> 380 MiB + 0.52 GiB` VRAM · `1.60 -> 0.55 GiB + 0.85 GiB` VRAM | `46–712 seq/s` | `100%` exact seqs (`5/7` MD5, `CU13==CU12==CPU`) |
+| [**`muscle-fast`**](tools/muscle-fast/README.md) | | **CPU** (EPYC AVX2 16t) | **3.5–5.9x** vs MUSCLE 5.3 | `61.83 s -> 11.42 s` (hemopexin_500) · `27.86 s -> 5.38 s` (adeno) · `20.34 s -> 5.71 s` (long500_100) | `866 MiB -> 688 MiB` (hemopexin_500) · `1.60 -> 1.54 GiB` (long500_200) | `44–45 seq/s` | `100%` exact seqs (`1t==8t==16t==32t==GPU`) |
 
 ---
 
@@ -56,6 +58,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**`allmetal3d-fast`**](tools/allmetal3d-fast/README.md) | [AllMetal3D & Water3D](https://lcbc-epfl.github.io/allmetal3d/) | Simon L. Dürr & Ursula Rothlisberger (LCBC, EPFL) | [bioRxiv 2025 (`10.1101/2025.02.05.636627`)](https://doi.org/10.1101/2025.02.05.636627) | MIT |
 | [**`squidly-fast`**](tools/squidly-fast/README.md) | [Squidly 3B](https://github.com/WRiegs/Squidly) + [ESM-2](https://github.com/facebookresearch/esm) | WRiegs et al. (Squidly) & Zeming Lin et al. (Meta FAIR, ESM-2) | [Squidly bioRxiv 2025](https://www.biorxiv.org/content/10.1101/2025.06.13.659624v1) · [ESM-2 *Science* 2023](https://www.science.org/doi/10.1126/science.ade2574) | MIT |
 | [**`mafft-fast`**](tools/mafft-fast/README.md) | [MAFFT 7.526](https://mafft.cbrc.jp/alignment/software/) + [rust-MAFFT](https://github.com/luksgrin/rust-MAFFT) | Kazutaka Katoh, Daron M. Standley et al. (MAFFT); Lucas Goiriz (`luksgrin`, rust-MAFFT) | [*Mol. Biol. Evol.* 2013 (`10.1093/molbev/mst010`)](https://doi.org/10.1093/molbev/mst010) | BSD-3-Clause & MIT |
+| [**`muscle-fast`**](tools/muscle-fast/README.md) | [MUSCLE 5](https://github.com/rcedgar/muscle) (v5.3) | Robert C. Edgar | [*Nature Communications* 2022 (`10.1038/s41467-022-34630-w`)](https://doi.org/10.1038/s41467-022-34630-w) | GPL-3.0 |
 
 ---
 
@@ -88,7 +91,7 @@ Binaries and CUDA shared libraries are placed under `dist/bin/`. Each tool can a
 ./dist/bin/fastbio alphasurf encode --precision fp32 --out ./out structures/
 ```
 
-Drop-in compatibility wrappers matching the **exact upstream command-line flags** of `catapro` (`-inp_fpath`/`-out_fpath`), `allmetal3d` (`-i`/`-a`/`-m`/`-o`), `squidly` (`squidly run <fasta> <model> [out] [name]`), `ligandlift` (`--db`), `enzymm`, `plmc`, `famsa`, and `mafft` live in [`wrappers/`](wrappers/README.md).
+Drop-in compatibility wrappers matching the **exact upstream command-line flags** of `catapro` (`-inp_fpath`/`-out_fpath`), `allmetal3d` (`-i`/`-a`/`-m`/`-o`), `squidly` (`squidly run <fasta> <model> [out] [name]`), `ligandlift` (`--db`), `enzymm`, `plmc`, `famsa`, `mafft`, and `muscle` live in [`wrappers/`](wrappers/README.md).
 
 ---
 

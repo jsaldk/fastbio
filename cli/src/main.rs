@@ -293,6 +293,29 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "CPU EPYC AVX2 16t FFT2",  throughput: "4,033 seq/s (0.06s)",   speedup: "5.33x vs C 7.526 16t", parity: "100% bit-exact",         vram: "0.00 GiB" },
         ],
     },
+    ToolSpec {
+        name: "muscle-fast",
+        alias: "muscle",
+        dir: "tools/muscle-fast",
+        cuda_so: "libmuscle_cuda.so",
+        cuda_cu_file: "muscle_cuda.cu",
+        cuda_libs: &["-std=c++17", "--fmad=false"],
+        upstream: "MUSCLE 5.3 (PPP Pair-HMM multiple sequence alignment)",
+        summary: "AVX-512/AVX2 lane-batched & CUDA 13/12 warp-strip Pair-HMM + sparse ProbCons consistency MSA",
+        peak_throughput: "712 seq/s H200 (hemopexin_500) | 506 seq/s (adeno)",
+        peak_speedup: "150-763x GPU (1t) / 17-88x GPU (16t) / 3.5-5.9x CPU",
+        exact_parity: "100% exact seqs (7/7; 5/7 MD5 bit-exact; CU13==CU12==CPU)",
+        vram: "0.05-0.85 GiB",
+        weights_hint: "No weights required (pure alignment engine)",
+        cache_subdir: "muscle-fast",
+        example_cmd: "fastbio muscle -align input.fa -output aligned.afa -threads 16",
+        benchmarks: &[
+            BenchRow { backend: "H200 GPU hemopexin_500", throughput: "712 seq/s (0.70s)", speedup: "763x 1t / 88.1x 16t", parity: "500/500 exact (GPU==CPU)", vram: "0.52 GiB" },
+            BenchRow { backend: "H200 GPU adeno_fiber",   throughput: "506 seq/s (0.48s)", speedup: "603x 1t / 58.3x 16t", parity: "242/242 exact (GPU==CPU)", vram: "0.42 GiB" },
+            BenchRow { backend: "H200 GPU long500_200",   throughput: "46 seq/s (4.35s)",  speedup: "41.7x 8t / 13.1x 32t", parity: "100% bit-exact (MD5)",    vram: "0.85 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t",      throughput: "44-45 seq/s",       speedup: "5.18-5.41x vs 16t",   parity: "100% exact (1t==32t)",     vram: "0.00 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
@@ -935,8 +958,9 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 11);
+        assert_eq!(TOOLS.len(), 12);
         assert!(find_tool("mafft").is_some());
+        assert!(find_tool("muscle").is_some());
         for (alias, full) in [
             ("slae", "slae-fast"),
             ("catapro", "catapro-fast"),
