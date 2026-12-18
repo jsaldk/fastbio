@@ -25,7 +25,7 @@ use crate::tree::{
 };
 use std::time::Instant;
 
-pub const VERSION: &str = "0.2.0 (FAMSA 2.5.2 parity)";
+pub const VERSION: &str = "0.3.0 (FAMSA 2.5.2 parity)";
 
 pub struct RunStats {
     pub n_sequences: usize,

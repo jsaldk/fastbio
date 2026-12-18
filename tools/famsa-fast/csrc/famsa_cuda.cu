@@ -515,7 +515,7 @@ __global__ void kernel_boruvka_q4(
 }
 
 template <int W>
-__global__ void kernel_boruvka_fixed(
+__global__ __launch_bounds__(128, 4) void kernel_boruvka_fixed(
     const uint32_t* __restrict__ active_queries,
     uint32_t n_active,
     uint32_t n_seqs,
@@ -1243,7 +1243,9 @@ static int launch_boruvka_round(
         case 14: DISPATCH_BORUVKA(14); break;
         case 15: DISPATCH_BORUVKA(15); break;
         case 16: DISPATCH_BORUVKA(16); break;
-        case 17: case 18: case 19: case 20: DISPATCH_BORUVKA(20); break;
+        case 17: DISPATCH_BORUVKA(17); break;
+        case 18: DISPATCH_BORUVKA(18); break;
+        case 19: case 20: DISPATCH_BORUVKA(20); break;
         case 21: case 22: case 23: case 24: DISPATCH_BORUVKA(24); break;
         case 25: case 26: case 27: case 28: DISPATCH_BORUVKA(28); break;
         case 29: case 30: case 31: case 32: DISPATCH_BORUVKA(32); break;
@@ -1447,6 +1449,7 @@ extern "C" int famsa_cuda_boruvka_mst(
             if (wq <= 8u) return 8u;
             if (wq <= 12u) return 12u;
             if (wq <= 16u) return 16u;
+            if (wq <= 18u) return wq;
             if (wq <= 20u) return 20u;
             if (wq <= 24u) return 24u;
             if (wq <= 28u) return 28u;
