@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""Portable drop-in Squidly CLI wrapper backed by squidly-fast."""
+import argparse, os, shutil, sys
+
+BIN = os.path.join(os.environ.get("FASTBIO_BIN_DIR", ""), "squidly-fast") if os.environ.get("FASTBIO_BIN_DIR") else (shutil.which("squidly-fast") or "squidly-fast")
+
+def main() -> None:
+    if len(sys.argv) == 1 or sys.argv[1] in ("-h", "--help"):
+        print("Usage: squidly run [OPTIONS] FASTA_FILE ESM2_MODEL [OUTPUT_FOLDER] [RUN_NAME]\n"
+              "       squidly -i FASTA -o OUT [native squidly-fast flags]")
+        sys.exit(0)
+    if sys.argv[1] != "run":
+        os.execvp(BIN, [BIN] + sys.argv[1:])
+    p = argparse.ArgumentParser(prog="squidly run")
+    p.add_argument("fasta_file")
+    p.add_argument("esm2_model")
+    p.add_argument("output_folder", nargs="?", default=".")
+    p.add_argument("run_name", nargs="?", default="squidly")
+    p.add_argument("--mean-prob", type=float, default=0.6)
+    p.add_argument("--mean-var", type=float, default=0.225)
+    p.add_argument("--chunk", type=int, default=0)
+    p.add_argument("--blast-threshold", type=float, default=0.3)
+    p.add_argument("--filter-blast", dest="filter_blast", action="store_true", default=True)
+    p.add_argument("--no-filter-blast", dest="filter_blast", action="store_false")
+    p.add_argument("--single-model", dest="single_model", action="store_true", default=False)
+    p.add_argument("--no-single-model", dest="single_model", action="store_false")
+    p.add_argument("--as-threshold", type=float, default=0.95)
+    p.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"])
+    p.add_argument("--precision", default="fp16", choices=["fp16", "bf16", "tf32", "fp32"])
+    p.add_argument("--threads", type=int, default=min(8, os.cpu_count() or 1))
+    p.add_argument("--max-tokens", type=int, default=4096)
+    args, extra = p.parse_known_args(sys.argv[2:])
+    if "15b" in args.esm2_model.lower():
+        sys.stderr.write(f"Error: squidly-fast supports esm2_t36_3B_UR50D only; '{args.esm2_model}' is not supported.\n")
+        sys.exit(2)
+    os.makedirs(args.output_folder, exist_ok=True)
+    out_csv = os.path.join(args.output_folder, f"{args.run_name}_input_fasta_squidly_ensemble_predictions_only.csv")
+    cmd = [BIN, "-i", args.fasta_file, "-o", out_csv, "--format", "csv",
+           "--mean-prob", str(args.mean_prob), "--mean-var", str(args.mean_var),
+           "--device", args.device, "--precision", args.precision,
+           "--threads", str(args.threads), "--max-tokens", str(args.max_tokens)] + extra
+    os.execvp(BIN, cmd)
+
+if __name__ == "__main__":
+    main()

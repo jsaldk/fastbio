@@ -1,0 +1,36 @@
+#!/usr/bin/env python3
+"""Portable drop-in AllMetal3D 0.7.3 CLI wrapper backed by allmetal3d-fast."""
+import argparse, os, shutil, sys
+
+BIN = os.path.join(os.environ.get("FASTBIO_BIN_DIR", ""), "allmetal3d-fast") if os.environ.get("FASTBIO_BIN_DIR") else (shutil.which("allmetal3d-fast") or "allmetal3d-fast")
+
+def main() -> None:
+    if len(sys.argv) > 1 and sys.argv[1] == "predict":
+        os.execvp(BIN, [BIN] + sys.argv[1:])
+    p = argparse.ArgumentParser(prog="allmetal3d", description="Drop-in AllMetal3D 0.7.3 CLI backed by allmetal3d-fast")
+    p.add_argument("-i", "--input", required=True)
+    p.add_argument("-a", "--models", choices=["all", "water3d", "allmetal3d"], default="allmetal3d")
+    p.add_argument("-m", "--mode", choices=["fast", "all", "site"], default="fast")
+    p.add_argument("-c", "--central_residue", default=None)
+    p.add_argument("-r", "--radius", type=float, default=None)
+    p.add_argument("-t", "--threshold", type=float, default=None)
+    p.add_argument("-p", "--pthreshold", type=float, default=None)
+    p.add_argument("-b", "--batch_size", type=int, default=None)
+    p.add_argument("-o", "--output_dir", default=".")
+    p.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
+    p.add_argument("--threads", type=int, default=None)
+    p.add_argument("--no-cube", action="store_true")
+    p.add_argument("--weights-dir", default=None)
+    args, extra = p.parse_known_args()
+    cmd = [BIN, "predict", args.input, "-o", args.output_dir, "--device", args.device, "--mode", args.mode]
+    if args.models in ("all", "water3d"):
+        cmd.append("--water")
+    for flag, val in [("--central-residue", args.central_residue), ("--radius", args.radius), ("--threshold", args.threshold), ("--pthreshold", args.pthreshold), ("--batch-size", args.batch_size), ("--threads", args.threads), ("--weights-dir", args.weights_dir)]:
+        if val is not None:
+            cmd += [flag, str(val)]
+    if args.no_cube:
+        cmd.append("--no-cube")
+    os.execvp(BIN, cmd + extra)
+
+if __name__ == "__main__":
+    main()

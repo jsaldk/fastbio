@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+"""Portable drop-in CataPro CLI wrapper backed by catapro-fast."""
+import argparse, os, shutil, sys
+
+BIN = os.path.join(os.environ.get("FASTBIO_BIN_DIR", ""), "catapro-fast") if os.environ.get("FASTBIO_BIN_DIR") else (shutil.which("catapro-fast") or "catapro-fast")
+
+def main() -> None:
+    if not any(a in ("-inp_fpath", "-out_fpath", "-model_dpath", "-batch_size") for a in sys.argv[1:]):
+        os.execvp(BIN, [BIN] + sys.argv[1:])
+    p = argparse.ArgumentParser(prog="catapro", description="Drop-in CataPro CLI backed by catapro-fast")
+    p.add_argument("-inp_fpath", required=True)
+    p.add_argument("-model_dpath", default=os.environ.get("CATAPRO_FAST_WEIGHTS", os.path.expanduser("~/.cache/fastbio/catapro-fast")))
+    p.add_argument("-batch_size", type=int, default=64)
+    p.add_argument("-device", default="auto")
+    p.add_argument("-out_fpath", default="catapro_predict_score.csv")
+    args, extra = p.parse_known_args()
+    dev_raw = args.device.strip().lower()
+    gpu_id = dev_raw.split(":", 1)[1] if dev_raw.startswith("cuda:") else None
+    dev = "cuda" if dev_raw.startswith("cuda") else ("cpu" if dev_raw == "cpu" else "auto")
+    cmd = [BIN, "predict", "-i", args.inp_fpath, "-o", args.out_fpath, "--device", dev]
+    if os.path.isfile(os.path.join(args.model_dpath, "prot_t5_xl_u50.t5enc")):
+        cmd += ["--weights-dir", args.model_dpath]
+    if gpu_id is not None:
+        cmd += ["--gpu-id", gpu_id]
+    os.execvp(BIN, cmd + extra)
+
+if __name__ == "__main__":
+    main()
