@@ -1,5 +1,9 @@
 # grasp-fast
 
+> **Original Tool:** [GrASP](https://github.com/tiwarylab/GrASP) by **Zachary Smith, Pratyush Tiwary et al. (Tiwary Research Group, UMD)**  
+> **Paper:** [*Graph Attention Site Prediction (GrASP)* (*JCIM* 2024)](https://pubs.acs.org/doi/10.1021/acs.jcim.3c01698)  
+> **Credits:** This native implementation is provided purely for convenience and runtime speed — all scientific credit belongs to the original authors 🙏. Thank you for creating and sharing this tool; please cite their paper!
+
 A standalone Rust, C SIMD (`AVX-512F` / `AVX2`), and dual CUDA 13/12 rewrite of **GrASP** (Graph Attention Site Prediction, GATv2 protein binding-site predictor). Eliminates OpenBabel, RDKit, MDAnalysis, MDTraj, PyTorch, and PyG at runtime.
 
 ## Speed and Memory: Before vs After

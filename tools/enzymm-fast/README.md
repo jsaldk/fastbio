@@ -1,5 +1,9 @@
 # enzymm-fast
 
+> **Original Tool:** [EnzyMM 0.3.1](https://github.com/RayHackett/enzymm) by **Raymund E. Hackett (LUMC)** and the [M-CSA](https://www.ebi.ac.uk/thornton-srv/m-csa/) / Jess template authors  
+> **Paper:** [*EnzyMM: The Enzyme Motif Miner* (bioRxiv 2026)](https://doi.org/10.64898/2026.02.10.705182) · **Upstream License:** MIT  
+> **Credits:** This native implementation is provided purely for convenience and runtime speed — all scientific credit belongs to the original authors 🙏. Thank you for creating and sharing this tool; please cite their paper!
+
 A pure Rust, C SIMD, and CUDA rewrite of **EnzyMM 0.3.1** for 3D geometric M-CSA catalytic motif matching (Jess-style subgraph search + exact Jacobi-SVD Kabsch superposition). Accepts the exact same command-line flags as upstream `enzymm`.
 
 ## Speed and Memory: Before vs After

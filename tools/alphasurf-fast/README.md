@@ -1,5 +1,9 @@
 # alphasurf-fast
 
+> **Original Tool:** [AlphaSurf](https://github.com/VictorGtn/AlphaSurf) by **Victor Gertner, Frédéric Cazals, and Vincent Mallet** (building on [AtomSurf](https://github.com/Vincentx15/atomsurf) by Vincent Mallet, Souhaib Attaiki, Yangyang Miao, Bruno Correia, and Maks Ovsjanikov)  
+> **Paper:** [*AlphaSurf: On-the-Fly Surface Computations for Protein Representation Learning* (ICLR / OpenReview)](https://github.com/VictorGtn/AlphaSurf) · **Upstream License:** MIT  
+> **Credits:** This native implementation is provided purely for convenience and runtime speed — all scientific credit belongs to the original authors 🙏. Thank you for creating and sharing this tool; please cite their paper!
+
 A clean-room Rust, C, and CUDA rewrite of **AlphaSurf 0.1.0** — replacing Python, Biotite, SciPy, Qhull, CGAL, and ARPACK with native PDB/mmCIF parsing, exact 3D weighted Delaunay triangulation (Shewchuk predicates + Simulation of Simplicity), cotangent Laplace-Beltrami spectral decomposition, and DiffusionNet encoding.
 
 ## Speed and Memory: Before vs After

@@ -1,5 +1,9 @@
 # allmetal3d-fast
 
+> **Original Tool:** [AllMetal3D & Water3D](https://lcbc-epfl.github.io/allmetal3d/) ([HF Space](https://huggingface.co/spaces/simonduerr/allmetal3d)) by **Simon L. Dürr and Ursula Rothlisberger (LCBC, EPFL)**  
+> **Paper:** [*AllMetal3D: joint prediction of localization, identity and coordination geometry of common metal ions in proteins* (bioRxiv 2025)](https://doi.org/10.1101/2025.02.05.636627) · **Upstream License:** MIT  
+> **Credits:** This native implementation is provided purely for convenience and runtime speed — all scientific credit belongs to the original authors 🙏. Thank you for creating and sharing this tool; please cite their paper!
+
 A standalone Rust, C SIMD, and dual CUDA 13/12 rewrite of **AllMetal3D 0.7.3** (and **Water3D**) for 3D CNN metal-binding site prediction. Includes a native 8-channel `32^3` voxelizer and a custom `64^3` pruned radix-2 3D FFT convolution (zero `libcufft` dependency, `~1,666x` FLOP reduction on `conv5`).
 
 ## Speed and Memory: Before vs After

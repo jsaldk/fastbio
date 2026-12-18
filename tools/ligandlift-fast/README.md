@@ -1,5 +1,9 @@
 # ligandlift-fast
 
+> **Original Tool:** [BioLiP2 / mmCIF2BioLiP](https://github.com/kad-ecoli/mmCIF2BioLiP) by **Chengxin Zhang, Lydia Freddolino, and Yang Zhang (Zhang-Freddolino Lab)** and the LigandLift authors  
+> **Paper:** [*BioLiP2: an updated structure database for biologically relevant ligand–protein interactions* (*Nucleic Acids Research* 2024)](https://doi.org/10.1093/nar/gkad630) · **Upstream License:** BSD-2-Clause  
+> **Credits:** This native implementation is provided purely for convenience and runtime speed — all scientific credit belongs to the original authors 🙏. Thank you for creating and sharing this database and tool; please cite their paper!
+
 A pure Rust, zero-dependency `mmap` rewrite of the **LigandLift** (BioLiP2+) database query engine plus native 3D Kabsch superposition (Horn's quaternion method) and spatial-hash clash detection for holo-template ligand transfer. CPU-only (`0.00 GiB` VRAM).
 
 ## Speed and Memory: Before vs After

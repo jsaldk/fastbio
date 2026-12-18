@@ -1,5 +1,9 @@
 # slae-fast
 
+> **Original Tool:** [SLAE](https://github.com/ProteinDesignLab/SLAE) by **Yilin Chen et al. (ProteinDesignLab)**  
+> **Paper:** [*Strictly Local All-atom Environment for Protein Representation* (bioRxiv 2025)](https://www.biorxiv.org/content/10.1101/2025.10.03.680398v1) · **Upstream License:** Apache-2.0  
+> **Credits:** This native implementation is provided purely for convenience and runtime speed — all scientific credit belongs to the original authors 🙏. Thank you for creating and sharing this tool; please cite their paper!
+
 A pure Rust, C, and CUDA rewrite of **SLAE** (Strictly Local All-atom Environment) for protein structure encoding. It turns PDB or mmCIF structures into continuous embeddings (`atom`, `residue`, `protein` in `fp32`/`bf16`/`fp16`) and/or discrete structure tokens (`code64`, `k512`, or custom `.npy` codebooks) on both NVIDIA GPUs and CPU-only hosts.
 
 ## Speed and Memory: Before vs After

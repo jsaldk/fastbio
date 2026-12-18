@@ -1,5 +1,9 @@
 # squidly-fast
 
+> **Original Tool:** [Squidly 3B](https://github.com/WRiegs/Squidly) by **WRiegs et al.** + [ESM-2](https://github.com/facebookresearch/esm) (`esm2_t36_3B_UR50D`) by **Zeming Lin et al. (Meta FAIR)**  
+> **Papers:** [*Squidly* (bioRxiv 2025)](https://www.biorxiv.org/content/10.1101/2025.06.13.659624v1) · [*ESM-2* (*Science* 2023)](https://www.science.org/doi/10.1126/science.ade2574) · **Upstream License:** MIT  
+> **Credits:** This native implementation is provided purely for convenience and runtime speed — all scientific credit belongs to the original authors 🙏. Thank you for creating and sharing these tools; please cite their papers!
+
 A standalone Rust, C SIMD, and dual CUDA 13/12 inference engine for **ESM2-3B** (`esm2_t36_3B_UR50D`, reusable via `--embed-only`) and the **Squidly 3B** 5-model `ContrastiveModel` + 2-layer BiLSTM catalytic-residue ensemble. Runs natively on Blackwell `sm_120` GPUs in `6.16 GiB` VRAM (vs upstream Squidly's `~25 GiB` VRAM and Blackwell crash).
 
 ## Speed and Memory: Before vs After

@@ -1,5 +1,9 @@
 # plmc-cuda
 
+> **Original Tool:** [PLMC](https://github.com/debbiemarkslab/plmc) by **Thomas A. Hopf, John B. Ingraham, Frank J. Poelwijk, Charlotta P. Schärfe, Michael Springer, Chris Sander, and Debora S. Marks (Marks Lab)** (building on Naoaki Okazaki's `liblbfgs` and Nishimura & Matsumoto's Mersenne Twister)  
+> **Paper:** [*Mutation effects predicted from sequence co-variation* (*Nature Biotechnology* 2017)](https://www.nature.com/articles/nbt.3769) · **Upstream License:** MIT  
+> **Credits:** This native implementation is provided purely for convenience and runtime speed — all scientific credit belongs to the original authors 🙏. Thank you for creating and sharing this tool; please cite their paper!
+
 A pure Rust, C, and CUDA rewrite of **PLMC** (Potts-model L-BFGS direct-coupling analysis / coevolution inference). Drop-in compatible with upstream `plmc` flags, `.ec` coupling tables, and binary `.params` files — no weights required.
 
 ## Speed and Memory: Before vs After

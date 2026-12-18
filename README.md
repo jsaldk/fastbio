@@ -1,5 +1,8 @@
 # fastbio
 
+> **All credit belongs to the original authors 🙏**
+> `fastbio` is provided purely for **convenience and runtime speed**. Every algorithm, model architecture, trained checkpoint, database, and scientific breakthrough accelerated here was created by the amazing original authors and research groups credited below — **thank you** for building and sharing these open-science tools with the community! Please cite the original papers and follow each upstream project's license whenever you use these tools.
+
 **AI-accelerated native Rust, C, and CUDA rewrites of widely used bioinformatics and protein ML tools.**
 
 Every tool in `fastbio` replaces a slow Python, PyTorch, or legacy C++ pipeline with a single zero-dependency native binary (`ldd` links only `libc`, `libm`, and `libgcc_s`). Each tool automatically uses an NVIDIA GPU when available (`--device auto`, dynamically loading CUDA 13 or CUDA 12 via `dlopen`) and falls back seamlessly to multithreaded CPU SIMD (`AMX-BF16`, `AVX-512`, `AVX2`) on CPU-only machines.
@@ -31,6 +34,25 @@ Every runtime, speedup, and memory figure below comes directly from head-to-head
 | [**`allmetal3d-fast`**](tools/allmetal3d-fast/README.md) | **CPU** (AVX-512 8t FP32) | **56.6x** vs PyTorch CPU | Upstream CLI fails on CPU -> `1.19 boxes/s` native CPU | `n/r -> ~1 GB` RAM (`0.00 GiB` VRAM) | `1.19 boxes/s` | `r = 1.0000000` (`2.24e-7`) |
 | [**`squidly-fast`**](tools/squidly-fast/README.md) | **GPU** (RTX 5090 FP16) | **~53x** e2e · **4.1x** less VRAM | `132 s` (2 seqs A40) -> `4.79 s` (4 seqs, 1t heads) · `1.91 s` (100 seq ESM2) | `~25.0 GiB -> 6.16 GiB` VRAM (**-75%**) | `20,190 res/s` ESM2 · `431 res/s` e2e | `r = 0.99999985`, `4/4` exact calls |
 | [**`squidly-fast`**](tools/squidly-fast/README.md) | **CPU** (OpenBLAS 8t) | Runs on CPU-only nodes | `7.05 s` ESM2 + `0.059 s` 5-model heads (20-aa smoke) | `0.00 GiB` VRAM | CPU fallback | Exact FP32 path |
+
+---
+
+## Original Tools, Authors, and Papers
+
+All scientific credit is due to the original authors of these tools 🙏 — please cite their papers and respect their upstream licenses:
+
+| `fastbio` Tool | Original Tool & Repo | Original Authors | Paper / Citation | Upstream License |
+| :--- | :--- | :--- | :--- | :--- |
+| [**`slae-fast`**](tools/slae-fast/README.md) | [SLAE](https://github.com/ProteinDesignLab/SLAE) | Yilin Chen et al. (ProteinDesignLab) | [bioRxiv 2025 (`10.1101/2025.10.03.680398`)](https://www.biorxiv.org/content/10.1101/2025.10.03.680398v1) | Apache-2.0 |
+| [**`catapro-fast`**](tools/catapro-fast/README.md) | [CataPro](https://github.com/zchwang/CataPro) + [ProtT5-XL](https://huggingface.co/Rostlab/prot_t5_xl_half_uniref50-enc) + [MolT5](https://huggingface.co/laituan245/molt5-base-smiles2caption) | Zechen Wang et al. (Shandong Univ.); Elnaggar et al. (Rostlab); Edwards et al. | [*Nature Communications* 2025 (`10.1038/s41467-025-58038-4`)](https://doi.org/10.1038/s41467-025-58038-4) | Upstream |
+| [**`enzymm-fast`**](tools/enzymm-fast/README.md) | [EnzyMM 0.3.1](https://github.com/RayHackett/enzymm) + [M-CSA](https://www.ebi.ac.uk/thornton-srv/m-csa/) | Raymund E. Hackett (LUMC) & M-CSA / Jess authors | [bioRxiv 2026 (`10.64898/2026.02.10.705182`)](https://doi.org/10.64898/2026.02.10.705182) | MIT |
+| [**`plmc-cuda`**](tools/plmc-cuda/README.md) | [PLMC](https://github.com/debbiemarkslab/plmc) | Thomas A. Hopf, John B. Ingraham, Frank J. Poelwijk, Charlotta P. Schärfe, Michael Springer, Chris Sander & Debora S. Marks (Marks Lab) | [*Nature Biotechnology* 2017 (`nbt.3769`)](https://www.nature.com/articles/nbt.3769) | MIT |
+| [**`alphasurf-fast`**](tools/alphasurf-fast/README.md) | [AlphaSurf](https://github.com/VictorGtn/AlphaSurf) (on [AtomSurf](https://github.com/Vincentx15/atomsurf)) | Victor Gertner, Frédéric Cazals & Vincent Mallet (AtomSurf: Mallet, Attaiki, Miao, Correia & Ovsjanikov) | [AlphaSurf (ICLR / OpenReview)](https://github.com/VictorGtn/AlphaSurf) | MIT |
+| [**`famsa-fast`**](tools/famsa-fast/README.md) | [FAMSA 2 (v2.5.2)](https://github.com/refresh-bio/FAMSA) | Adam Gudyś, Andrzej Zieleziński, Cedric Notredame, Agnieszka Debudaj-Grabysz & Sebastian Deorowicz (REFRESH) | [*Nature Biotechnology* 2026](https://doi.org/10.1038/s41587-026-03095-3) · [*Sci. Rep.* 2016](https://www.nature.com/articles/srep33964) | GPL-3.0 |
+| [**`ligandlift-fast`**](tools/ligandlift-fast/README.md) | [BioLiP2 / mmCIF2BioLiP](https://github.com/kad-ecoli/mmCIF2BioLiP) & LigandLift | Chengxin Zhang, Lydia Freddolino & Yang Zhang (Zhang-Freddolino Lab) & LigandLift authors | [*Nucleic Acids Research* 2024 (`gkad630`)](https://doi.org/10.1093/nar/gkad630) | BSD-2-Clause |
+| [**`grasp-fast`**](tools/grasp-fast/README.md) | [GrASP](https://github.com/tiwarylab/GrASP) | Zachary Smith, Pratyush Tiwary et al. (Tiwary Research Group, UMD) | [*JCIM* 2024 (`10.1021/acs.jcim.3c01698`)](https://pubs.acs.org/doi/10.1021/acs.jcim.3c01698) | Upstream |
+| [**`allmetal3d-fast`**](tools/allmetal3d-fast/README.md) | [AllMetal3D & Water3D](https://lcbc-epfl.github.io/allmetal3d/) | Simon L. Dürr & Ursula Rothlisberger (LCBC, EPFL) | [bioRxiv 2025 (`10.1101/2025.02.05.636627`)](https://doi.org/10.1101/2025.02.05.636627) | MIT |
+| [**`squidly-fast`**](tools/squidly-fast/README.md) | [Squidly 3B](https://github.com/WRiegs/Squidly) + [ESM-2](https://github.com/facebookresearch/esm) | WRiegs et al. (Squidly) & Zeming Lin et al. (Meta FAIR, ESM-2) | [Squidly bioRxiv 2025](https://www.biorxiv.org/content/10.1101/2025.06.13.659624v1) · [ESM-2 *Science* 2023](https://www.science.org/doi/10.1126/science.ade2574) | MIT |
 
 ---
 

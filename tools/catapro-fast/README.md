@@ -1,5 +1,9 @@
 # catapro-fast
 
+> **Original Tool:** [CataPro](https://github.com/zchwang/CataPro) by **Zechen Wang et al. (Shandong University)**, built on [ProtT5-XL-UniRef50](https://huggingface.co/Rostlab/prot_t5_xl_half_uniref50-enc) (**Elnaggar et al., Rostlab**) and [MolT5-base](https://huggingface.co/laituan245/molt5-base-smiles2caption) (**Edwards et al.**)  
+> **Paper:** [*Robust enzyme discovery and engineering with deep learning using CataPro* (*Nature Communications* 2025)](https://doi.org/10.1038/s41467-025-58038-4)  
+> **Credits:** This native implementation is provided purely for convenience and runtime speed — all scientific credit belongs to the original authors 🙏. Thank you for creating and sharing these tools; please cite their papers!
+
 A single-binary Rust, C, and CUDA rewrite of **CataPro** that combines **ProtT5-XL-UniRef50**, **MolT5-base**, a pure-Rust **MACCS-167** SMILES fingerprint engine, and the **10-fold CataPro** kinetics ensemble (`log10 kcat`, `log10 Km`, `log10 kcat/Km`). Also exposes standalone ProtT5-XL protein embedding (`catapro-fast embed`).
 
 ## Speed and Memory: Before vs After
