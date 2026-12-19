@@ -12,7 +12,6 @@ These lightweight, portable shims expose the **exact command-line syntax of the 
 | `wrappers/catapro` | `catapro -inp_fpath in.csv -model_dpath dir -batch_size 64 -device cuda:0 -out_fpath out.csv` | `catapro-fast` |
 | `wrappers/grasp` | `grasp predict ...` | `grasp-fast` |
 | `wrappers/enzymm` | Identical natively (`enzymm -i prot.pdb -o out.tsv ...`) | `enzymm-fast` |
-| `wrappers/ligandlift` | `ligandlift [--db path] [--format tsv\|json] <subcmd> ...` | `ligandlift-fast` |
 | `wrappers/allmetal3d` | `allmetal3d -i prot.pdb -a all -m fast -c "A10" -r 8.0 -t 7.0 -p 0.25 -b 4 -o out/` | `allmetal3d-fast` |
 | `wrappers/squidly` | `squidly run in.fasta esm2_t36_3B_UR50D [out_dir] [run_name]` | `squidly-fast` |
 | `wrappers/fieldtools` | `fieldtools -nc traj.nc -prmtop top.parm7 -bond :40@C7_:40@O71` | `fieldtools-fast` |

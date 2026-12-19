@@ -16,7 +16,7 @@ TOOLS=()
 
 ALL_TOOLS=(
   muscle-fast mafft-fast famsa-fast plmc-cuda gemme-fast catapro-fast
-  grasp-fast enzymm-fast ligandlift-fast allmetal3d-fast squidly-fast fieldtools-fast
+  grasp-fast enzymm-fast allmetal3d-fast squidly-fast fieldtools-fast
   kraken2-fast prodigal-fast fasttree-fast emboss-align-fast
 )
 
@@ -36,7 +36,6 @@ Tools (short alias or full name, ordered by popularity):
   catapro | catapro-fast       ProtT5-XL + MolT5 + CataPro kinetics
   grasp | grasp-fast           GrASP GATv2 binding-site predictor
   enzymm | enzymm-fast         EnzyMM 0.3.1 M-CSA 3D catalytic motif matcher
-  ligandlift | ligandlift-fast BioLiP2 / LigandLift mmap + 3D Kabsch transfer
   allmetal3d | allmetal3d-fast AllMetal3D 0.7.3 + Water3D 3D CNN
   squidly | squidly-fast       Squidly 3B + reusable ESM2-3B core
   fieldtools | fieldtools-fast FieldTools MD electric field projection
@@ -44,7 +43,7 @@ Tools (short alias or full name, ordered by popularity):
   prodigal | prodigal-fast     Prodigal 2.6.3 prokaryotic gene finder
   fasttree | fasttree-fast     FastTree 2.1.8 / FastTreeMP approximate-ML trees
   emboss-align | emboss-align-fast  EMBOSS needle / water pairwise alignment
-  all                          Install all 16 tools
+  all                          Install all 15 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -67,7 +66,6 @@ resolve_tool() {
     catapro|catapro-fast)       echo "catapro-fast:catapro" ;;
     grasp|grasp-fast)           echo "grasp-fast:grasp" ;;
     enzymm|enzymm-fast)         echo "enzymm-fast:enzymm" ;;
-    ligandlift|ligandlift-fast) echo "ligandlift-fast:ligandlift" ;;
     allmetal3d|allmetal3d-fast) echo "allmetal3d-fast:allmetal3d" ;;
     squidly|squidly-fast)       echo "squidly-fast:squidly" ;;
     fieldtools|fieldtools-fast) echo "fieldtools-fast:fieldtools" ;;

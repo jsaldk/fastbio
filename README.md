@@ -9,7 +9,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 16 Tools
+## Overview of All 15 Tools
 
 <sub>Ordered by upstream popularity and GitHub stars. All figures are head-to-head parity benchmarks against the unmodified upstream reference (`thr` = CPU threads; `n/r` = upstream host RAM not separately recorded). Click any tool name for full multi-hardware tables.</sub>
 
@@ -137,14 +137,6 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>392s / 26.8s → <b>1.31s</b> (64 thr)</sub></td>
       <td><sub>n/r → <b>~256M</b> RAM (0 VRAM)</sub></td>
       <td><sub>411/411 bit-exact</sub></td>
-    </tr>
-    <tr>
-      <td><b><a href="tools/ligandlift-fast/README.md">ligandlift-fast</a></b><br><sub><a href="https://github.com/kad-ecoli/mmCIF2BioLiP">Code</a> · <a href="https://doi.org/10.1093/nar/gkad630">Paper</a></sub></td>
-      <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/598x-4ADE80?style=flat-square" alt="598x"><br><sub>batch · 167× CLI · 46× 3D</sub></td>
-      <td><sub>2.47s → <b>4.13ms</b> (100 q)</sub></td>
-      <td><sub>DuckDB → <b>1.4G</b> mmap (0 VRAM)</sub></td>
-      <td><sub>40/40 byte-exact</sub></td>
     </tr>
     <tr>
       <td rowspan="2"><b><a href="tools/allmetal3d-fast/README.md">allmetal3d-fast</a></b><br><sub><a href="https://lcbc-epfl.github.io/allmetal3d/">Code</a> · <a href="https://doi.org/10.1101/2025.02.05.636627">Paper</a></sub></td>
@@ -285,7 +277,6 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**CataPro**](https://github.com/zchwang/CataPro) | Zechen Wang et al. (Shandong Univ.); Elnaggar et al. (Rostlab); Edwards et al. | [Code](https://github.com/zchwang/CataPro) · [Paper](https://doi.org/10.1038/s41467-025-58038-4) · [ProtT5](https://huggingface.co/Rostlab/prot_t5_xl_half_uniref50-enc) · [MolT5](https://huggingface.co/laituan245/molt5-base-smiles2caption) · MIT · [fastbio](tools/catapro-fast/README.md) |
 | [**GrASP**](https://github.com/tiwarylab/GrASP) | Zachary Smith, Pratyush Tiwary et al. (Tiwary Research Group, UMD) | [Code](https://github.com/tiwarylab/GrASP) · [Paper](https://pubs.acs.org/doi/10.1021/acs.jcim.3c01698) · MIT · [fastbio](tools/grasp-fast/README.md) |
 | [**EnzyMM**](https://github.com/RayHackett/enzymm) | Raymund E. Hackett (LUMC) & M-CSA / Jess authors | [Code](https://github.com/RayHackett/enzymm) · [Paper](https://doi.org/10.64898/2026.02.10.705182) · [M-CSA](https://www.ebi.ac.uk/thornton-srv/m-csa/) · MIT · [fastbio](tools/enzymm-fast/README.md) |
-| [**BioLiP2 / mmCIF2BioLiP**](https://github.com/kad-ecoli/mmCIF2BioLiP) | Chengxin Zhang, Lydia Freddolino & Yang Zhang (Zhang-Freddolino Lab) & LigandLift authors | [Code](https://github.com/kad-ecoli/mmCIF2BioLiP) · [Paper](https://doi.org/10.1093/nar/gkad630) · BSD-2-Clause · [fastbio](tools/ligandlift-fast/README.md) |
 | [**AllMetal3D**](https://lcbc-epfl.github.io/allmetal3d/) | Simon L. Dürr & Ursula Rothlisberger (LCBC, EPFL) | [Code](https://lcbc-epfl.github.io/allmetal3d/) · [Paper](https://doi.org/10.1101/2025.02.05.636627) · MIT · [fastbio](tools/allmetal3d-fast/README.md) |
 | [**Squidly**](https://github.com/WRiegs/Squidly) | WRiegs et al. (Squidly) & Zeming Lin et al. (Meta FAIR, ESM-2) | [Code](https://github.com/WRiegs/Squidly) · [Paper](https://www.biorxiv.org/content/10.1101/2025.06.13.659624v1) · [ESM-2](https://www.science.org/doi/10.1126/science.ade2574) · MIT · [fastbio](tools/squidly-fast/README.md) |
 | [**FieldTools**](https://github.com/dali-lab/FieldTools) | Dali Lab (MD electric field projection) | [Code](https://github.com/dali-lab/FieldTools) · [Paper](https://doi.org/10.1021/acs.jcim.4c02116) · MIT · [fastbio](tools/fieldtools-fast/README.md) |
@@ -300,7 +291,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 ```bash
 ./scripts/build_all.sh
-./dist/bin/fastbio list     # List all 16 tools
+./dist/bin/fastbio list     # List all 15 tools
 ./dist/bin/fastbio bench    # Print benchmark table
 ./dist/bin/fastbio info     # Inspect local CPU SIMD ISAs & NVIDIA GPUs
 ./dist/bin/fastbio doctor   # Verify toolchain and shared library health

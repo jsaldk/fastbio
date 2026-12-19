@@ -1,9 +1,0 @@
-target/
-*.llpack
-*.bin
-*.duckdb
-data/
-weights/
-*.tmp
-__pycache__/
-*.pyc

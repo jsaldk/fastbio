@@ -224,29 +224,6 @@ const TOOLS: &[ToolSpec] = &[
         ],
     },
     ToolSpec {
-        name: "ligandlift-fast",
-        alias: "ligandlift",
-        dir: "tools/ligandlift-fast",
-        cuda_so: "",
-        cuda_cu_file: "",
-        cuda_libs: &[],
-        upstream: "LigandLift / BioLiP2+ (queries + 3D Kabsch transfer)",
-        summary: "Zero-dep mmap BioLiP2 query engine + SIMD 3D Kabsch/clash ligand transfer",
-        peak_throughput: "24,211 q/s | 1,834 xfer/s",
-        peak_speedup: "598.4x batch / 167.1x CLI / 46.1x 3D",
-        exact_parity: "40/40 byte-exact + 6/6 Kabsch/clash",
-        vram: "0.00 GiB",
-        weights_hint: "Compile local BioLiP2 DuckDB via tools/ligandlift-fast/tools/export_pack.py -> ~/.cache/fastbio/ligandlift-fast/ligandlift.llpack",
-        cache_subdir: "ligandlift-fast",
-        example_cmd: "fastbio ligandlift uniprot P00533",
-        benchmarks: &[
-            BenchRow { backend: "CPU mmap batch (100 q)",   throughput: "24,211 q/s (4.13ms)", speedup: "598.4x Python API",      parity: "40/40 byte-exact",         vram: "0.00 GiB" },
-            BenchRow { backend: "CPU CLI single-q (100 q)", throughput: "485 q/s (2.06ms/q)",  speedup: "167.1x upstream CLI",    parity: "40/40 byte-exact",         vram: "0.00 GiB" },
-            BenchRow { backend: "CPU 8t 3D Kabsch/clash",   throughput: "1,834 xfer/s",        speedup: "46.1x Python ref",       parity: "6/6 (<4.4e-7 A, exact)",   vram: "0.00 GiB" },
-            BenchRow { backend: "CPU 1t 3D Kabsch/clash",   throughput: "365.7 xfer/s",        speedup: "9.2x Python ref",        parity: "6/6 (<4.4e-7 A, exact)",   vram: "0.00 GiB" },
-        ],
-    },
-    ToolSpec {
         name: "allmetal3d-fast",
         alias: "allmetal3d",
         dir: "tools/allmetal3d-fast",
@@ -1060,7 +1037,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 16);
+        assert_eq!(TOOLS.len(), 15);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -1070,7 +1047,6 @@ mod tests {
             ("catapro", "catapro-fast"),
             ("grasp", "grasp-fast"),
             ("enzymm", "enzymm-fast"),
-            ("ligandlift", "ligandlift-fast"),
             ("allmetal3d", "allmetal3d-fast"),
             ("squidly", "squidly-fast"),
             ("fieldtools", "fieldtools-fast"),

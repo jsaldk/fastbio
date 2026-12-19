@@ -20,7 +20,7 @@ echo "=== Building fastbio unified CLI ==="
 CLI_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/cli/target}"
 cp "$CLI_TARGET_DIR/release/fastbio" "$DIST_BIN/fastbio"
 
-ALL_TOOLS=(muscle-fast mafft-fast famsa-fast plmc-cuda gemme-fast catapro-fast grasp-fast enzymm-fast ligandlift-fast allmetal3d-fast squidly-fast fieldtools-fast kraken2-fast prodigal-fast fasttree-fast emboss-align-fast)
+ALL_TOOLS=(muscle-fast mafft-fast famsa-fast plmc-cuda gemme-fast catapro-fast grasp-fast enzymm-fast allmetal3d-fast squidly-fast fieldtools-fast kraken2-fast prodigal-fast fasttree-fast emboss-align-fast)
 if [ "${#SELECTED[@]}" -eq 0 ]; then
   TOOLS=("${ALL_TOOLS[@]}")
 else
@@ -67,7 +67,7 @@ if [ "$CPU_ONLY" -eq 0 ] && command -v nvcc >/dev/null 2>&1; then
       kraken2-fast|prodigal-fast|fasttree-fast|emboss-align-fast)
         echo "  tools/$tool/scripts/build_cuda.sh -> $DIST_BIN"
         bash "$ROOT/tools/$tool/scripts/build_cuda.sh" "$DIST_BIN" ;;
-      ligandlift-fast|fieldtools-fast|gemme-fast) ;;
+      fieldtools-fast|gemme-fast) ;;
     esac
   done
 else
