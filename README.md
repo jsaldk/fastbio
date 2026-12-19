@@ -9,7 +9,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 15 Tools
+## Overview of All 16 Tools
 
 <sub>Ordered by upstream popularity and GitHub stars. All figures are head-to-head parity benchmarks against the unmodified upstream reference (`thr` = CPU threads; `n/r` = upstream host RAM not separately recorded). Click any tool name for full multi-hardware tables.</sub>
 
@@ -236,6 +236,21 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>19M → <b>158M</b> RAM (0 VRAM)</sub></td>
       <td><sub>Byte-identical reports</sub></td>
     </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/hmmer-fast/README.md">hmmer-fast</a></b><br><sub><a href="https://github.com/EddyRivasLab/hmmer">Code</a> · <a href="https://doi.org/10.1371/journal.pcbi.1002195">Paper</a></sub></td>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/8.3--28.4x-F97316?style=flat-square" alt="8.3-28.4x"><br><sub>hmmsearch 8.3x · hmmscan 28.4x (RTX A5000, 16 thr)</sub></td>
+      <td><sub>719.5s → <b>25.3s</b> (hmmscan, 16 thr)</sub></td>
+      <td><sub>740M → <b>501M</b> RAM + 0.21G VRAM</sub></td>
+      <td><sub>GPU == CPU exact</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/6.9--51.2x-4ADE80?style=flat-square" alt="6.9-51.2x"><br><sub>hmmsearch 10.6x · hmmscan 51.2x (16 thr)</sub></td>
+      <td><sub>788.7s → <b>15.4s</b> (hmmscan, 16 thr)</sub></td>
+      <td><sub>601M → <b>374M</b> RAM (0 VRAM)</sub></td>
+      <td><sub>15/15 files identical (5 cohorts)</sub></td>
+    </tr>
   </tbody>
 </table>
 
@@ -284,6 +299,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**Prodigal**](https://github.com/hyattpd/Prodigal) | Doug Hyatt, Gwo-Liang Chen, Philip F. LoCascio, Miriam L. Land, Frank W. Larimer & Loren J. Hauser (ORNL / UT) | [Code](https://github.com/hyattpd/Prodigal) · [Paper](https://doi.org/10.1186/1471-2105-11-119) · GPL-3.0 · [fastbio](tools/prodigal-fast/README.md) |
 | [**FastTree**](http://www.microbesonline.org/fasttree/) | Morgan N. Price, Paramvir S. Dehal & Adam P. Arkin (LBNL) | [Code](http://www.microbesonline.org/fasttree/) · [Paper](https://doi.org/10.1371/journal.pone.0009490) · GPL-2.0-or-later · [fastbio](tools/fasttree-fast/README.md) |
 | [**EMBOSS needle / water**](https://emboss.sourceforge.net/) | Peter Rice, Ian Longden & Alan Bleasby | [Code](https://emboss.sourceforge.net/) · [Paper](https://doi.org/10.1016/S0168-9525(00)02024-2) · GPL-2.0 / LGPL-2.0 · [fastbio](tools/emboss-align-fast/README.md) |
+| [**HMMER**](http://hmmer.org) | Sean R. Eddy and the HMMER development team (Eddy/Rivas Lab, Harvard) | [Code](https://github.com/EddyRivasLab/hmmer) · [Paper](https://doi.org/10.1371/journal.pcbi.1002195) · BSD-3-Clause · [fastbio](tools/hmmer-fast/README.md) |
 
 ---
 
@@ -291,7 +307,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 ```bash
 ./scripts/build_all.sh
-./dist/bin/fastbio list     # List all 15 tools
+./dist/bin/fastbio list     # List all 16 tools
 ./dist/bin/fastbio bench    # Print benchmark table
 ./dist/bin/fastbio info     # Inspect local CPU SIMD ISAs & NVIDIA GPUs
 ./dist/bin/fastbio doctor   # Verify toolchain and shared library health

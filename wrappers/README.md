@@ -19,3 +19,4 @@ These lightweight, portable shims expose the **exact command-line syntax of the 
 | `wrappers/prodigal` | `prodigal -i genome.fna -o genes.gbk -a proteins.faa -d genes.fna [-p meta] [-f gff]` | `prodigal-fast` |
 | `wrappers/FastTree`, `wrappers/FastTreeMP` | `FastTree -lg -gamma aln.fa > tree.nwk` (FastTreeMP: set `OMP_NUM_THREADS`) | `fasttree-fast` |
 | `wrappers/needle`, `wrappers/water` | `needle -asequence a.fa -bsequence db.fa -gapopen 10 -gapextend 0.5 -outfile out.needle` (same for `water`) | `emboss-align-fast` |
+| `wrappers/hmmsearch`, `wrappers/hmmscan`, `wrappers/hmmpress` | `hmmsearch --cpu 16 --tblout hits.tbl -E 1e-5 Pfam-A.hmm seqs.fa` (same for `hmmscan`, `hmmpress -f db.hmm`) | `hmmer-fast` |

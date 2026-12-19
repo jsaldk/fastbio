@@ -17,7 +17,7 @@ TOOLS=()
 ALL_TOOLS=(
   muscle-fast mafft-fast famsa-fast plmc-cuda gemme-fast catapro-fast
   grasp-fast enzymm-fast allmetal3d-fast squidly-fast fieldtools-fast
-  kraken2-fast prodigal-fast fasttree-fast emboss-align-fast
+  kraken2-fast prodigal-fast fasttree-fast emboss-align-fast hmmer-fast
 )
 
 usage() {
@@ -43,7 +43,8 @@ Tools (short alias or full name, ordered by popularity):
   prodigal | prodigal-fast     Prodigal 2.6.3 prokaryotic gene finder
   fasttree | fasttree-fast     FastTree 2.1.8 / FastTreeMP approximate-ML trees
   emboss-align | emboss-align-fast  EMBOSS needle / water pairwise alignment
-  all                          Install all 15 tools
+  hmmer | hmmer-fast           HMMER 3.4 hmmsearch / hmmscan / hmmpress
+  all                          Install all 16 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -73,6 +74,7 @@ resolve_tool() {
     prodigal|prodigal-fast)     echo "prodigal-fast:prodigal" ;;
     fasttree|fasttree-fast)     echo "fasttree-fast:fasttree" ;;
     emboss-align|emboss|needle|water|emboss-align-fast) echo "emboss-align-fast:emboss-align" ;;
+    hmmer|hmmer3|hmmsearch|hmmscan|hmmer-fast) echo "hmmer-fast:hmmer" ;;
     *) echo "" ;;
   esac
 }

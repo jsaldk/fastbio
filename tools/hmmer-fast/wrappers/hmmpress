@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Drop-in wrapper: runs hmmer-fast under this script's name (argv[0] is kept, so the binary
+# dispatches on it and echoes it exactly as HMMER does). The binary is searched next to this
+# script, in ../bin, ../lib and finally on PATH. No hardcoded install paths.
+set -e
+here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+for b in "${HMMER_FAST_BIN:-}" "$here/hmmer-fast" "$here/../bin/hmmer-fast" "$here/../lib/hmmer-fast"; do
+  if [ -n "$b" ] && [ -x "$b" ]; then exec -a "$0" "$b" "$@"; fi
+done
+if b="$(command -v hmmer-fast)"; then exec -a "$0" "$b" "$@"; fi
+echo "$(basename -- "$0"): hmmer-fast binary not found (set HMMER_FAST_BIN or put it on PATH)" >&2
+exit 127

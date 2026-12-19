@@ -380,6 +380,29 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "CPU EPYC AVX2 water 1 x 27,546 16t", throughput: "0.43 s", speedup: "300x", parity: "byte-identical", vram: "0.00 GiB" },
         ],
     },
+    ToolSpec {
+        name: "hmmer-fast",
+        alias: "hmmer",
+        dir: "tools/hmmer-fast",
+        cuda_so: "libhmmer_fast_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "HMMER 3.4 (hmmsearch, hmmscan, hmmpress profile HMM search)",
+        summary: "AVX-512/AVX2 striped MSV/Viterbi filters, SIMD Forward/Backward and CUDA 13/12 SSV kernel; hmmpress writes a binary pack for fast hmmscan",
+        peak_throughput: "1107 Gcells/s GPU SSV kernel",
+        peak_speedup: "6.9-10.6x hmmsearch / 26.6-51.2x hmmscan",
+        exact_parity: "15/15 files identical on 5 cohorts (GPU == CPU == AVX-512 == AVX2); full-size tblout identical after whitespace squeeze",
+        vram: "0.21-0.23 GiB",
+        weights_hint: "No weights required; bring your own HMM database (for example Pfam-A)",
+        cache_subdir: "hmmer-fast",
+        example_cmd: "fastbio hmmer hmmsearch --cpu 16 --tblout hits.tbl -E 1e-5 Pfam-A.hmm proteins.fa > hits.out",
+        benchmarks: &[
+            BenchRow { backend: "RTX A5000 hmmscan 16t", throughput: "25.3 s", speedup: "28.4x", parity: "GPU == CPU exact", vram: "0.21 GiB" },
+            BenchRow { backend: "RTX A5000 hmmsearch 16t", throughput: "152.5 s", speedup: "8.3x", parity: "GPU == CPU exact", vram: "0.23 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 hmmscan 16t", throughput: "15.4 s", speedup: "51.2x", parity: "15/15 identical", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 hmmsearch 16t", throughput: "115.0 s", speedup: "10.6x", parity: "15/15 identical", vram: "0.00 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
@@ -1037,7 +1060,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 15);
+        assert_eq!(TOOLS.len(), 16);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -1054,6 +1077,7 @@ mod tests {
             ("prodigal", "prodigal-fast"),
             ("fasttree", "fasttree-fast"),
             ("emboss-align", "emboss-align-fast"),
+            ("hmmer", "hmmer-fast"),
         ] {
             assert_eq!(find_tool(alias).unwrap().name, full);
             assert_eq!(find_tool(full).unwrap().alias, alias);
