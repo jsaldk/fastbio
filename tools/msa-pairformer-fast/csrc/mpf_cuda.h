@@ -135,9 +135,9 @@ size_t mpf_cuda_estimate_slab_bytes(int precision, int batch, int num_seqs, int 
 int mpf_cuda_upload_tokens(MpfCudaEngine *eng, const int32_t *tokens, int num_seqs, int seq_len);
 
 /* Forward pass for batch of B masked positions (pass mask_pos[b] = -1 for unmasked).
- *   logits_out:   [B, seq_len, 26] f32 (optional if null)
- *   cb_out:       [B, seq_len, seq_len] f32 (optional if null)
- *   confind_out:  [B, seq_len, seq_len] f32 (optional if null)
+ *   logits_out:    [B, seq_len, 26] f32 (optional if null)
+ *   cb_out:        [B, seq_len, seq_len] f32 (optional if null)
+ *   confind_out:   [B, seq_len, seq_len] f32 (optional if null)
  */
 int mpf_cuda_forward_batch(
     MpfCudaEngine *eng,
@@ -147,6 +147,21 @@ int mpf_cuda_forward_batch(
     float *logits_out,
     float *cb_out,
     float *confind_out
+);
+
+/* Extended forward pass that optionally exports the final query MSA representation
+ * (after final_msa_transition, right before LMHead.init_ln):
+ *   query_emb_out: [B, seq_len, 464] f32 (optional if null)
+ */
+int mpf_cuda_forward_batch_ex(
+    MpfCudaEngine *eng,
+    int batch_size,
+    const int32_t *mask_positions,
+    int want_contacts,
+    float *logits_out,
+    float *cb_out,
+    float *confind_out,
+    float *query_emb_out
 );
 
 /* Fast DMS helper: runs B masked positions and returns ONLY the logits at each masked position:

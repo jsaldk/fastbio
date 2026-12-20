@@ -1794,9 +1794,24 @@ static int run_contact_head(MpfCudaEngine *eng, const DevContact &ch, int B, int
 }
 
 template <typename T>
+__global__ void mpf_copy_query_emb_f32_kernel(
+    const T *__restrict__ msa,    /* [B, S, L, 464] */
+    float *__restrict__ dst,      /* [B, L, 464] */
+    int B, int S, int L
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t ld = (int64_t)L * DIM_MSA;
+    int64_t total = (int64_t)B * ld;
+    if (idx >= total) return;
+    int b = (int)(idx / ld);
+    int64_t rem = idx - (int64_t)b * ld;
+    dst[idx] = to_f32(msa[(int64_t)b * S * ld + rem]);
+}
+
+template <typename T>
 static int run_forward_impl(
     MpfCudaEngine *eng, int B, const int32_t *mask_positions, int want_contacts,
-    float *logits_out, float *cb_out, float *confind_out
+    float *logits_out, float *cb_out, float *confind_out, float *query_emb_out
 ) {
     int S = eng->num_seqs;
     int L = eng->seq_len;
@@ -1839,6 +1854,20 @@ static int run_forward_impl(
     if ((rc = run_msa_trans<T>(eng, eng->final_trans, B, S, L, true)) != 0) return rc;
     if ((rc = run_lm_head<T>(eng, B, S, L)) != 0) return rc;
 
+    if (query_emb_out) {
+        /* d_msa[b, 0, :, :] is untouched by run_lm_head and holds final_msa_transition output;
+         * reuse eng->d_ws (guaranteed >= B * L * 464 * sizeof(float) by ws_lm) as f32 staging. */
+        int64_t emb_elems = (int64_t)B * L * DIM_MSA;
+        size_t emb_bytes = (size_t)emb_elems * sizeof(float);
+        if (eng->ws_bytes < emb_bytes) return -84;
+        int threads = 256;
+        mpf_copy_query_emb_f32_kernel<T><<<(unsigned)((emb_elems + threads - 1) / threads), threads, 0, eng->stream>>>(
+            (const T *)eng->d_msa, (float *)eng->d_ws, B, S, L
+        );
+        if (cudaMemcpyAsync(query_emb_out, eng->d_ws, emb_bytes,
+                            cudaMemcpyDeviceToHost, eng->stream) != cudaSuccess) return -85;
+    }
+
     if (logits_out) {
         if (cudaMemcpyAsync(logits_out, eng->d_logits, (size_t)B * L * DIM_LOGITS * sizeof(float),
                             cudaMemcpyDeviceToHost, eng->stream) != cudaSuccess) return -80;
@@ -1846,15 +1875,29 @@ static int run_forward_impl(
     return cudaStreamSynchronize(eng->stream) == cudaSuccess ? 0 : -81;
 }
 
+extern "C" int mpf_cuda_forward_batch_ex(
+    MpfCudaEngine *eng, int batch_size, const int32_t *mask_positions,
+    int want_contacts, float *logits_out, float *cb_out, float *confind_out,
+    float *query_emb_out
+) {
+    if (!eng || !mask_positions || batch_size < 1 || batch_size > eng->max_batch) return -1;
+    if (eng->precision == MPF_PREC_BF16) {
+        return run_forward_impl<__nv_bfloat16>(
+            eng, batch_size, mask_positions, want_contacts, logits_out, cb_out, confind_out, query_emb_out
+        );
+    }
+    return run_forward_impl<float>(
+        eng, batch_size, mask_positions, want_contacts, logits_out, cb_out, confind_out, query_emb_out
+    );
+}
+
 extern "C" int mpf_cuda_forward_batch(
     MpfCudaEngine *eng, int batch_size, const int32_t *mask_positions,
     int want_contacts, float *logits_out, float *cb_out, float *confind_out
 ) {
-    if (!eng || !mask_positions || batch_size < 1 || batch_size > eng->max_batch) return -1;
-    if (eng->precision == MPF_PREC_BF16) {
-        return run_forward_impl<__nv_bfloat16>(eng, batch_size, mask_positions, want_contacts, logits_out, cb_out, confind_out);
-    }
-    return run_forward_impl<float>(eng, batch_size, mask_positions, want_contacts, logits_out, cb_out, confind_out);
+    return mpf_cuda_forward_batch_ex(
+        eng, batch_size, mask_positions, want_contacts, logits_out, cb_out, confind_out, nullptr
+    );
 }
 
 __global__ void mpf_gather_masked_logits_kernel(

@@ -131,7 +131,7 @@ type FnGetInt = unsafe extern "C" fn(*const c_void) -> c_int;
 type FnGetSize = unsafe extern "C" fn(*const c_void) -> usize;
 type FnEstSlab = unsafe extern "C" fn(c_int, c_int, c_int, c_int) -> usize;
 type FnUploadTokens = unsafe extern "C" fn(*mut c_void, *const i32, c_int, c_int) -> c_int;
-type FnForwardBatch = unsafe extern "C" fn(*mut c_void, c_int, *const i32, c_int, *mut f32, *mut f32, *mut f32) -> c_int;
+type FnForwardBatchEx = unsafe extern "C" fn(*mut c_void, c_int, *const i32, c_int, *mut f32, *mut f32, *mut f32, *mut f32) -> c_int;
 type FnScoreBatch = unsafe extern "C" fn(*mut c_void, c_int, *const i32, *mut f32) -> c_int;
 
 fn cuda_lib_candidates() -> Vec<PathBuf> {
@@ -210,7 +210,11 @@ pub fn pick_auto_batch(
     } else {
         448usize * 1024 * 1024
     };
-    let cublas_overhead = 64usize * 1024 * 1024;
+    let cublas_overhead = if budget_bytes > 2usize * 1024 * 1024 * 1024 {
+        256usize * 1024 * 1024
+    } else {
+        64usize * 1024 * 1024
+    };
     let avail = budget_bytes.saturating_sub(w_bytes + cublas_overhead);
 
     let est_fn = cuda_lib_candidates().into_iter().find_map(|p| unsafe {
@@ -242,7 +246,7 @@ pub struct CudaMpfEngine {
     handle: *mut c_void,
     fn_destroy: FnDestroy,
     fn_upload: FnUploadTokens,
-    fn_forward: FnForwardBatch,
+    fn_forward_ex: FnForwardBatchEx,
     fn_score: FnScoreBatch,
     pub lib_path: PathBuf,
     pub device_name: String,
@@ -377,12 +381,12 @@ impl CudaMpfEngine {
                 let Ok(fn_wb) = lib.get::<FnGetSize>(b"mpf_cuda_vram_weights_bytes\0") else { continue };
                 let Ok(fn_sb) = lib.get::<FnGetSize>(b"mpf_cuda_vram_slab_bytes\0") else { continue };
                 let Ok(fn_up) = lib.get::<FnUploadTokens>(b"mpf_cuda_upload_tokens\0") else { continue };
-                let Ok(fn_fw) = lib.get::<FnForwardBatch>(b"mpf_cuda_forward_batch\0") else { continue };
+                let Ok(fn_fw) = lib.get::<FnForwardBatchEx>(b"mpf_cuda_forward_batch_ex\0") else { continue };
                 let Ok(fn_sc) = lib.get::<FnScoreBatch>(b"mpf_cuda_score_batch\0") else { continue };
 
                 let fn_destroy = *fn_destroy_sym;
                 let fn_upload = *fn_up;
-                let fn_forward = *fn_fw;
+                let fn_forward_ex = *fn_fw;
                 let fn_score = *fn_sc;
                 let mut err_buf = [0u8; 512];
                 let handle = fn_create(
@@ -412,7 +416,7 @@ impl CudaMpfEngine {
                     handle,
                     fn_destroy,
                     fn_upload,
-                    fn_forward,
+                    fn_forward_ex,
                     fn_score,
                     lib_path: path,
                     device_name: dev_name,
@@ -441,13 +445,15 @@ impl CudaMpfEngine {
         logits_out: Option<&mut [f32]>,
         cb_out: Option<&mut [f32]>,
         confind_out: Option<&mut [f32]>,
+        query_emb_out: Option<&mut [f32]>,
     ) -> Result<()> {
         let b = mask_positions.len();
         let l_ptr = logits_out.map_or(std::ptr::null_mut(), |s| s.as_mut_ptr());
         let cb_ptr = cb_out.map_or(std::ptr::null_mut(), |s| s.as_mut_ptr());
         let cf_ptr = confind_out.map_or(std::ptr::null_mut(), |s| s.as_mut_ptr());
+        let qe_ptr = query_emb_out.map_or(std::ptr::null_mut(), |s| s.as_mut_ptr());
         let rc = unsafe {
-            (self.fn_forward)(
+            (self.fn_forward_ex)(
                 self.handle,
                 b as c_int,
                 mask_positions.as_ptr(),
@@ -455,10 +461,11 @@ impl CudaMpfEngine {
                 l_ptr,
                 cb_ptr,
                 cf_ptr,
+                qe_ptr,
             )
         };
         if rc != 0 {
-            bail!("mpf_cuda_forward_batch failed with rc={rc}");
+            bail!("mpf_cuda_forward_batch_ex failed with rc={rc}");
         }
         Ok(())
     }

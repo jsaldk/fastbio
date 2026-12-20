@@ -9,6 +9,29 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+const DIM_MSA: usize = 464;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScoreMode {
+    Masked,
+    Unmasked,
+}
+
+fn parse_score_mode(s: &str) -> Result<ScoreMode> {
+    match s.to_ascii_lowercase().as_str() {
+        "masked" => Ok(ScoreMode::Masked),
+        "unmasked" => Ok(ScoreMode::Unmasked),
+        other => bail!("unknown --mode '{other}' (expected masked|unmasked)"),
+    }
+}
+
+fn score_mode_name(m: ScoreMode) -> &'static str {
+    match m {
+        ScoreMode::Masked => "masked",
+        ScoreMode::Unmasked => "unmasked",
+    }
+}
+
 fn default_weights_path() -> PathBuf {
     if let Ok(env_path) = std::env::var("MSA_PAIRFORMER_MPF") {
         let trimmed = env_path.trim();
@@ -62,6 +85,9 @@ struct Cli {
     device: String,
     #[arg(long, default_value = "bf16")]
     precision: String,
+    /// Scoring mode: masked (per-position query masking) or unmasked (single forward WT-marginal)
+    #[arg(long, default_value = "masked")]
+    mode: String,
     #[arg(long, default_value_t = 0)]
     batch_size: usize,
     #[arg(long, default_value_t = 256)]
@@ -94,6 +120,9 @@ enum Commands {
         precision: String,
         #[arg(long)]
         contacts: bool,
+        /// Dump final query MSA representation query_embeddings.npy ([L, 464] float32, before LMHead.init_ln)
+        #[arg(long)]
+        embeddings: bool,
         /// Comma-separated 0-based query positions to mask (e.g. 1,2,3,4). Omit for unmasked.
         #[arg(long)]
         mask_positions: Option<String>,
@@ -116,6 +145,9 @@ enum Commands {
         device: String,
         #[arg(long, default_value = "bf16")]
         precision: String,
+        /// Scoring mode: masked (per-position query masking) or unmasked (single forward WT-marginal)
+        #[arg(long, default_value = "masked")]
+        mode: String,
         /// Batch size (0 = auto inside --vram-budget-mib)
         #[arg(long, default_value_t = 0)]
         batch_size: usize,
@@ -160,6 +192,7 @@ fn run_forward(
     device: &str,
     precision_str: &str,
     contacts: bool,
+    embeddings: bool,
     mask_positions_arg: Option<&str>,
     threads: usize,
     device_id: i32,
@@ -201,8 +234,16 @@ fn run_forward(
             let mut logits = vec![0.0f32; l * DIM_LOGITS];
             let mut cb = if contacts { Some(vec![0.0f32; l * l]) } else { None };
             let mut cf = if contacts { Some(vec![0.0f32; l * l]) } else { None };
+            let mut q_emb = if embeddings { Some(vec![0.0f32; l * DIM_MSA]) } else { None };
             let tf = Instant::now();
-            eng.forward_batch(&[-1], contacts, Some(&mut logits), cb.as_deref_mut(), cf.as_deref_mut())?;
+            eng.forward_batch(
+                &[-1],
+                contacts,
+                Some(&mut logits),
+                cb.as_deref_mut(),
+                cf.as_deref_mut(),
+                q_emb.as_deref_mut(),
+            )?;
             let fwd_s = tf.elapsed().as_secs_f64();
             write_npy_f32(&out_dir.join("logits.npy"), &[1, 1, l, DIM_LOGITS], &logits)?;
             if let Some(c) = &cb {
@@ -211,16 +252,40 @@ fn run_forward(
             if let Some(c) = &cf {
                 write_npy_f32(&out_dir.join("confind_contacts.npy"), &[1, l, l], c)?;
             }
+            if let Some(e) = &q_emb {
+                write_npy_f32(&out_dir.join("query_embeddings.npy"), &[l, DIM_MSA], e)?;
+            }
             eprintln!("[cuda] unmasked forward={:.4}s total={:.4}s", fwd_s, t0.elapsed().as_secs_f64());
         } else {
             let mut masked = vec![0.0f32; mask_list.len() * DIM_LOGITS];
+            let mut masked_emb = if embeddings {
+                Some(vec![0.0f32; mask_list.len() * l * DIM_MSA])
+            } else {
+                None
+            };
             let tf = Instant::now();
             for (i, mp) in mask_list.iter().enumerate() {
                 let p = mp.unwrap() as i32;
-                eng.score_batch(&[p], &mut masked[i * DIM_LOGITS..(i + 1) * DIM_LOGITS])?;
+                if let Some(ref mut emb_all) = masked_emb {
+                    let mut full_logits = vec![0.0f32; l * DIM_LOGITS];
+                    let row_emb = &mut emb_all[i * l * DIM_MSA..(i + 1) * l * DIM_MSA];
+                    eng.forward_batch(&[p], false, Some(&mut full_logits), None, None, Some(row_emb))?;
+                    let pu = p as usize;
+                    masked[i * DIM_LOGITS..(i + 1) * DIM_LOGITS]
+                        .copy_from_slice(&full_logits[pu * DIM_LOGITS..(pu + 1) * DIM_LOGITS]);
+                } else {
+                    eng.score_batch(&[p], &mut masked[i * DIM_LOGITS..(i + 1) * DIM_LOGITS])?;
+                }
             }
             let fwd_s = tf.elapsed().as_secs_f64();
             write_npy_f32(&out_dir.join("masked_logits.npy"), &[mask_list.len(), DIM_LOGITS], &masked)?;
+            if let Some(emb_all) = &masked_emb {
+                write_npy_f32(
+                    &out_dir.join("masked_query_embeddings.npy"),
+                    &[mask_list.len(), l, DIM_MSA],
+                    emb_all,
+                )?;
+            }
             eprintln!(
                 "[cuda] masked {} pos forward={:.4}s total={:.4}s",
                 mask_list.len(),
@@ -243,7 +308,7 @@ fn run_forward(
         );
         if mask_positions_arg.is_none() {
             let tf = Instant::now();
-            let (logits, cb, cf) = eng.forward(&tokens, s, l, None, contacts);
+            let (logits, cb, cf, q_emb) = eng.forward_with_embeddings(&tokens, s, l, None, contacts);
             let fwd_s = tf.elapsed().as_secs_f64();
             write_npy_f32(&out_dir.join("logits.npy"), &[1, 1, l, DIM_LOGITS], &logits)?;
             if let Some(c) = &cb {
@@ -252,18 +317,36 @@ fn run_forward(
             if let Some(c) = &cf {
                 write_npy_f32(&out_dir.join("confind_contacts.npy"), &[1, l, l], c)?;
             }
+            if embeddings {
+                write_npy_f32(&out_dir.join("query_embeddings.npy"), &[l, DIM_MSA], &q_emb)?;
+            }
             eprintln!("[cpu] unmasked forward={:.4}s total={:.4}s", fwd_s, t0.elapsed().as_secs_f64());
         } else {
             let mut masked = vec![0.0f32; mask_list.len() * DIM_LOGITS];
+            let mut masked_emb = if embeddings {
+                Some(vec![0.0f32; mask_list.len() * l * DIM_MSA])
+            } else {
+                None
+            };
             let tf = Instant::now();
             for (i, mp) in mask_list.iter().enumerate() {
                 let pos = mp.unwrap();
-                let (logits, _, _) = eng.forward(&tokens, s, l, Some(pos), false);
+                let (logits, _, _, q_emb) = eng.forward_with_embeddings(&tokens, s, l, Some(pos), false);
                 masked[i * DIM_LOGITS..(i + 1) * DIM_LOGITS]
                     .copy_from_slice(&logits[pos * DIM_LOGITS..(pos + 1) * DIM_LOGITS]);
+                if let Some(ref mut emb_all) = masked_emb {
+                    emb_all[i * l * DIM_MSA..(i + 1) * l * DIM_MSA].copy_from_slice(&q_emb);
+                }
             }
             let fwd_s = tf.elapsed().as_secs_f64();
             write_npy_f32(&out_dir.join("masked_logits.npy"), &[mask_list.len(), DIM_LOGITS], &masked)?;
+            if let Some(emb_all) = &masked_emb {
+                write_npy_f32(
+                    &out_dir.join("masked_query_embeddings.npy"),
+                    &[mask_list.len(), l, DIM_MSA],
+                    emb_all,
+                )?;
+            }
             eprintln!(
                 "[cpu] masked {} pos forward={:.4}s total={:.4}s",
                 mask_list.len(),
@@ -284,6 +367,7 @@ fn run_score_tokens(
     output_csv: &Path,
     device: &str,
     precision_str: &str,
+    mode_str: &str,
     batch_size_arg: usize,
     vram_budget_mib: usize,
     variant_col: Option<&str>,
@@ -293,6 +377,7 @@ fn run_score_tokens(
 ) -> Result<()> {
     configure_threads(threads);
     let t_total = Instant::now();
+    let mode = parse_score_mode(mode_str)?;
     let spec = if mut_path.extension().and_then(|e| e.to_str()) == Some("json") {
         load_mut_positions_json(mut_path)?
     } else {
@@ -305,8 +390,15 @@ fn run_score_tokens(
     let mut token_lookup: HashMap<String, f32> = HashMap::new();
 
     if use_cuda {
-        let budget_bytes = vram_budget_mib.max(512) * 1024 * 1024;
-        let bsize = if batch_size_arg > 0 {
+        let mut budget_bytes = vram_budget_mib.max(512) * 1024 * 1024;
+        if let Some((_, _, _, free_mem, _, _)) = probe_cuda(device_id) {
+            if free_mem > 0 {
+                budget_bytes = budget_bytes.min(free_mem.saturating_mul(9) / 10);
+            }
+        }
+        let bsize = if mode == ScoreMode::Unmasked {
+            1
+        } else if batch_size_arg > 0 {
             batch_size_arg.min(n_pos.max(1))
         } else {
             pick_auto_batch(prec, s, l, n_pos, budget_bytes)
@@ -316,13 +408,12 @@ fn run_score_tokens(
         eng.upload_tokens(tokens, s, l)?;
         let load_s = t_load.elapsed().as_secs_f64();
         let t_score = Instant::now();
-        let mut buf = vec![0.0f32; bsize * DIM_LOGITS];
         let mut n_batches = 0usize;
-        for chunk in spec.positions.chunks(bsize) {
-            let mpos: Vec<i32> = chunk.iter().map(|(p, _)| *p as i32).collect();
-            eng.score_batch(&mpos, &mut buf[..chunk.len() * DIM_LOGITS])?;
-            for (bi, (pos, pairs)) in chunk.iter().enumerate() {
-                let lp = log_softmax_26(&buf[bi * DIM_LOGITS..(bi + 1) * DIM_LOGITS]);
+        if mode == ScoreMode::Unmasked {
+            let mut logits = vec![0.0f32; l * DIM_LOGITS];
+            eng.forward_batch(&[-1], false, Some(&mut logits), None, None, None)?;
+            for (pos, pairs) in &spec.positions {
+                let lp = log_softmax_26(&logits[pos * DIM_LOGITS..(pos + 1) * DIM_LOGITS]);
                 for pr in pairs {
                     if pr.wt_idx < DIM_LOGITS && pr.mt_idx < DIM_LOGITS {
                         let key = format!("{}{}{}", pr.wt_aa, pos + 1, pr.mt_aa);
@@ -330,15 +421,32 @@ fn run_score_tokens(
                     }
                 }
             }
-            n_batches += 1;
+            n_batches = 1;
+        } else {
+            let mut buf = vec![0.0f32; bsize * DIM_LOGITS];
+            for chunk in spec.positions.chunks(bsize) {
+                let mpos: Vec<i32> = chunk.iter().map(|(p, _)| *p as i32).collect();
+                eng.score_batch(&mpos, &mut buf[..chunk.len() * DIM_LOGITS])?;
+                for (bi, (pos, pairs)) in chunk.iter().enumerate() {
+                    let lp = log_softmax_26(&buf[bi * DIM_LOGITS..(bi + 1) * DIM_LOGITS]);
+                    for pr in pairs {
+                        if pr.wt_idx < DIM_LOGITS && pr.mt_idx < DIM_LOGITS {
+                            let key = format!("{}{}{}", pr.wt_aa, pos + 1, pr.mt_aa);
+                            token_lookup.insert(key, lp[pr.mt_idx] - lp[pr.wt_idx]);
+                        }
+                    }
+                }
+                n_batches += 1;
+            }
         }
         let score_s = t_score.elapsed().as_secs_f64();
         write_scores_csv(output_csv, &spec, &token_lookup)?;
         let total_s = t_total.elapsed().as_secs_f64();
         eprintln!(
-            "[cuda] dev={} prec={} lib={} shape=[{s},{l}] batch={bsize} n_pos={n_pos} n_batches={n_batches} weights={:.1}MiB slab={:.1}MiB load={load_s:.3}s scoring={score_s:.4}s total={total_s:.4}s out={}",
+            "[cuda] dev={} prec={} mode={} lib={} shape=[{s},{l}] batch={bsize} n_pos={n_pos} n_batches={n_batches} weights={:.1}MiB slab={:.1}MiB load={load_s:.3}s scoring={score_s:.4}s total={total_s:.4}s out={}",
             eng.device_name,
             prec_name(eng.precision),
+            score_mode_name(mode),
             eng.lib_path.display(),
             eng.vram_weights_bytes as f64 / 1048576.0,
             eng.vram_slab_bytes as f64 / 1048576.0,
@@ -347,21 +455,35 @@ fn run_score_tokens(
     } else {
         let eng = CpuMpfEngine::from_weights(&weights);
         let t_score = Instant::now();
-        for (pos, pairs) in &spec.positions {
-            let (logits, _, _) = eng.forward(tokens, s, l, Some(*pos), false);
-            let lp = log_softmax_26(&logits[pos * DIM_LOGITS..(pos + 1) * DIM_LOGITS]);
-            for pr in pairs {
-                if pr.wt_idx < DIM_LOGITS && pr.mt_idx < DIM_LOGITS {
-                    let key = format!("{}{}{}", pr.wt_aa, pos + 1, pr.mt_aa);
-                    token_lookup.insert(key, lp[pr.mt_idx] - lp[pr.wt_idx]);
+        if mode == ScoreMode::Unmasked {
+            let (logits, _, _) = eng.forward(tokens, s, l, None, false);
+            for (pos, pairs) in &spec.positions {
+                let lp = log_softmax_26(&logits[pos * DIM_LOGITS..(pos + 1) * DIM_LOGITS]);
+                for pr in pairs {
+                    if pr.wt_idx < DIM_LOGITS && pr.mt_idx < DIM_LOGITS {
+                        let key = format!("{}{}{}", pr.wt_aa, pos + 1, pr.mt_aa);
+                        token_lookup.insert(key, lp[pr.mt_idx] - lp[pr.wt_idx]);
+                    }
+                }
+            }
+        } else {
+            for (pos, pairs) in &spec.positions {
+                let (logits, _, _) = eng.forward(tokens, s, l, Some(*pos), false);
+                let lp = log_softmax_26(&logits[pos * DIM_LOGITS..(pos + 1) * DIM_LOGITS]);
+                for pr in pairs {
+                    if pr.wt_idx < DIM_LOGITS && pr.mt_idx < DIM_LOGITS {
+                        let key = format!("{}{}{}", pr.wt_aa, pos + 1, pr.mt_aa);
+                        token_lookup.insert(key, lp[pr.mt_idx] - lp[pr.wt_idx]);
+                    }
                 }
             }
         }
         let score_s = t_score.elapsed().as_secs_f64();
         write_scores_csv(output_csv, &spec, &token_lookup)?;
         eprintln!(
-            "[cpu] backend={} shape=[{s},{l}] n_pos={n_pos} scoring={score_s:.4}s total={:.4}s out={}",
+            "[cpu] backend={} mode={} shape=[{s},{l}] n_pos={n_pos} scoring={score_s:.4}s total={:.4}s out={}",
             CpuMpfEngine::backend_desc(),
+            score_mode_name(mode),
             t_total.elapsed().as_secs_f64(),
             output_csv.display()
         );
@@ -380,6 +502,7 @@ fn main() -> Result<()> {
             device,
             precision,
             contacts,
+            embeddings,
             mask_positions,
             threads,
             device_id,
@@ -392,6 +515,7 @@ fn main() -> Result<()> {
                 &device,
                 &precision,
                 contacts,
+                embeddings,
                 mask_positions.as_deref(),
                 threads,
                 device_id,
@@ -404,6 +528,7 @@ fn main() -> Result<()> {
             output,
             device,
             precision,
+            mode,
             batch_size,
             vram_budget_mib,
             variant_column,
@@ -422,6 +547,7 @@ fn main() -> Result<()> {
                 &output,
                 &device,
                 &precision,
+                &mode,
                 batch_size,
                 vram_budget_mib,
                 variant_column.as_deref(),
@@ -445,6 +571,7 @@ fn main() -> Result<()> {
                 &out,
                 &cli.device,
                 &cli.precision,
+                &cli.mode,
                 cli.batch_size,
                 cli.vram_budget_mib,
                 cli.variant_column.as_deref(),
@@ -453,5 +580,19 @@ fn main() -> Result<()> {
                 cli.device_id,
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_score_mode() {
+        assert_eq!(parse_score_mode("masked").unwrap(), ScoreMode::Masked);
+        assert_eq!(parse_score_mode("MASKED").unwrap(), ScoreMode::Masked);
+        assert_eq!(parse_score_mode("unmasked").unwrap(), ScoreMode::Unmasked);
+        assert_eq!(parse_score_mode("Unmasked").unwrap(), ScoreMode::Unmasked);
+        assert!(parse_score_mode("invalid").is_err());
     }
 }

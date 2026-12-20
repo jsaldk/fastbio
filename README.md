@@ -266,12 +266,12 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>15/15 files identical (5 cohorts)</sub></td>
     </tr>
     <tr>
-      <td rowspan="2"><b><a href="tools/msa-pairformer-fast/README.md">msa-pairformer-fast</a></b><br><sub><a href="https://github.com/yoakiyama/MSA-Pairformer">Code</a></sub></td>
+      <td rowspan="2"><b><a href="tools/msa-pairformer-fast/README.md">msa-pairformer-fast</a></b><br><sub><a href="https://github.com/yoakiyama/MSA-Pairformer">Code</a> · v0.2.0</sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/1.8--3.9x-F97316?style=flat-square" alt="1.8-3.9x"><br><sub>vs PyTorch (NVIDIA L4) · unblocks OOM</sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/1.8--3.9x-F97316?style=flat-square" alt="1.8-3.9x"><br><sub><code>--mode unmasked</code> <b>0.27–0.92s</b> · <code>--embeddings</code></sub></td>
       <td><sub>1.40s → <b>0.36s</b> (fp32) · 42.0s → <b>22.4s</b> (DMS)</sub></td>
       <td><sub>11.7G → <b>1.84G</b> VRAM (−84%) · CASP3 <b>738M</b></sub></td>
-      <td><sub>fp32 r=1.000000 · bf16 r=0.99994</sub></td>
+      <td><sub>fp32 r=1.000000 · emb r=1.000000</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>

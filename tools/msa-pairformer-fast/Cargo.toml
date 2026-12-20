@@ -1,6 +1,6 @@
 [package]
 name = "msa-pairformer-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Standalone native Rust + C SIMD + dual CUDA 13/12 MSA-Pairformer inference and DMS scoring engine"
 license = "MIT"

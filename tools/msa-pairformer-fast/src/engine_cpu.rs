@@ -325,6 +325,20 @@ impl CpuMpfEngine {
         mask_pos: Option<usize>,
         want_contacts: bool,
     ) -> (Vec<f32>, Option<Vec<f32>>, Option<Vec<f32>>) {
+        let (logits, cb, cf, _) = self.forward_with_embeddings(base_tokens, s, l, mask_pos, want_contacts);
+        (logits, cb, cf)
+    }
+
+    /// Run forward pass and also return the final query MSA representation
+    /// `[L, 464]` float32 after `final_msa_transition`, right before `LMHead.init_ln`.
+    pub fn forward_with_embeddings(
+        &self,
+        base_tokens: &[i32],
+        s: usize,
+        l: usize,
+        mask_pos: Option<usize>,
+        want_contacts: bool,
+    ) -> (Vec<f32>, Option<Vec<f32>>, Option<Vec<f32>>, Vec<f32>) {
         let ll = l * l;
         // Build masks
         let mut full_mask = vec![false; s * l];
@@ -407,7 +421,7 @@ impl CpuMpfEngine {
         self.run_trans(&self.final_trans, &mut msa_q, l, DIM_MSA, MSA_TRANS_INNER);
         let logits = self.run_lm_head(&msa_q, l);
 
-        (logits, cb_out, confind_out)
+        (logits, cb_out, confind_out, msa_q)
     }
 
     fn run_pwa(&self, pw: &CpuPwa, msa: &mut [f32], pair: &[f32], col_mask: &[bool], s: usize, l: usize, _qonly: bool) {
