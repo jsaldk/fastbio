@@ -70,13 +70,25 @@ resolve_tool() {
     allmetal3d|allmetal3d-fast) echo "allmetal3d-fast:allmetal3d" ;;
     squidly|squidly-fast)       echo "squidly-fast:squidly" ;;
     fieldtools|fieldtools-fast) echo "fieldtools-fast:fieldtools" ;;
-    kraken2|kraken2-fast)       echo "kraken2-fast:kraken2" ;;
+    kraken2|kraken2-fast)       echo "kraken2-fast:kraken2,classify" ;;
     prodigal|prodigal-fast)     echo "prodigal-fast:prodigal" ;;
-    fasttree|fasttree-fast)     echo "fasttree-fast:fasttree" ;;
-    emboss-align|emboss|needle|water|emboss-align-fast) echo "emboss-align-fast:emboss-align" ;;
-    hmmer|hmmer3|hmmsearch|hmmscan|hmmer-fast) echo "hmmer-fast:hmmer" ;;
+    fasttree|FastTree|FastTreeMP|fasttree-fast) echo "fasttree-fast:FastTree,FastTreeMP" ;;
+    emboss-align|emboss|needle|water|emboss-align-fast) echo "emboss-align-fast:needle,water" ;;
+    hmmer|hmmer3|hmmsearch|hmmscan|hmmpress|hmmer-fast) echo "hmmer-fast:hmmsearch,hmmscan,hmmpress" ;;
     *) echo "" ;;
   esac
+}
+
+# Install every upstream-name wrapper listed (comma-separated) from <wrapper_dir>.
+install_wrappers() {
+  local wrapper_dir="$1" aliases="$2" a
+  [[ "$NO_WRAPPER" -eq 0 ]] || return 0
+  IFS=',' read -r -a _aliases <<< "$aliases"
+  for a in "${_aliases[@]}"; do
+    if [[ -f "$wrapper_dir/$a" ]]; then
+      install -m 0755 "$wrapper_dir/$a" "$BIN_DIR/$a"
+    fi
+  done
 }
 
 while [[ $# -gt 0 ]]; do
@@ -163,9 +175,7 @@ install_from_tarball() {
     install -m 0755 "$so" "$BIN_DIR/$base"
     ln -sfn "$BIN_DIR/$base" "$LIB_DIR/$base"
   done
-  if [[ "$NO_WRAPPER" -eq 0 && -f "$stage/wrappers/$alias_name" ]]; then
-    install -m 0755 "$stage/wrappers/$alias_name" "$BIN_DIR/$alias_name"
-  fi
+  install_wrappers "$stage/wrappers" "$alias_name"
   # For mafft-fast, also expose standard mafft-* mode aliases if wrapper installed
   if [[ "$NO_WRAPPER" -eq 0 && "$tool" == "mafft-fast" && -f "$BIN_DIR/mafft" ]]; then
     for m in mafft-linsi mafft-ginsi mafft-einsi mafft-fftns mafft-fftnsi mafft-nwns mafft-nwnsi; do
@@ -213,9 +223,7 @@ install_from_source() {
     ln -sfn "$BIN_DIR/$base" "$LIB_DIR/$base"
   done
 
-  if [[ "$NO_WRAPPER" -eq 0 && -f "$src/wrappers/$alias_name" ]]; then
-    install -m 0755 "$src/wrappers/$alias_name" "$BIN_DIR/$alias_name"
-  fi
+  install_wrappers "$src/wrappers" "$alias_name"
   echo "  -> built & installed $tool into $BIN_DIR"
 }
 
