@@ -9,7 +9,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 17 Tools
+## Overview of All 18 Tools
 
 <sub>Ordered by upstream popularity and GitHub stars. All figures are head-to-head parity benchmarks against the unmodified upstream reference (`thr` = CPU threads; `n/r` = upstream host RAM not separately recorded). Click any tool name for full multi-hardware tables.</sub>
 
@@ -99,6 +99,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>10.7s / 91.6s → <b>0.029s / 0.226s</b></sub></td>
       <td><sub>373M / 3.8G → <b>5.5M / 63M</b> RAM</sub></td>
       <td><sub>max_abs 5.0e-14 vs R (FP64)</sub></td>
+    </tr>
+    <tr>
+      <td><b><a href="tools/jet2-fast/README.md">jet2-fast</a></b><br><sub><a href="http://www.lcqb.upmc.fr/JET2/">Code</a> · <a href="https://doi.org/10.1371/journal.pcbi.1004580">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/2738--5166x-4ADE80?style=flat-square" alt="2738-5166x"><br><sub>vs Java JET2+MUSCLE v3 (8 thr)</sub></td>
+      <td><sub>124–155s → <b>0.03–0.05s</b></sub></td>
+      <td><sub>858–963M → <b>8–11M</b> RAM</sub></td>
+      <td><sub>GEMME Sp 0.995–0.998 (OXDA 0.958, DMS+)</sub></td>
     </tr>
     <tr>
       <td rowspan="2"><b><a href="tools/catapro-fast/README.md">catapro-fast</a></b><br><sub><a href="https://github.com/zchwang/CataPro">Code</a> · <a href="https://doi.org/10.1038/s41467-025-58038-4">Paper</a></sub></td>
@@ -330,6 +338,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**EMBOSS needle / water**](https://emboss.sourceforge.net/) | Peter Rice, Ian Longden & Alan Bleasby | [Code](https://emboss.sourceforge.net/) · [Paper](https://doi.org/10.1016/S0168-9525(00)02024-2) · GPL-2.0 / LGPL-2.0 · [fastbio](tools/emboss-align-fast/README.md) |
 | [**HMMER**](http://hmmer.org) | Sean R. Eddy and the HMMER development team (Eddy/Rivas Lab, Harvard) | [Code](https://github.com/EddyRivasLab/hmmer) · [Paper](https://doi.org/10.1371/journal.pcbi.1002195) · BSD-3-Clause · [fastbio](tools/hmmer-fast/README.md) |
 | [**MSA-Pairformer**](https://github.com/yoakiyama/MSA-Pairformer) | Yo Akiyama et al. | [Code](https://github.com/yoakiyama/MSA-Pairformer) · Modified MIT · [fastbio](tools/msa-pairformer-fast/README.md) |
+| [**JET2**](http://www.lcqb.upmc.fr/JET2/) | Elodie Laine, Alessandra Carbone (JET2); Stefan Engelen, Ladislas A. Trojan, Sophie Sacquin-Mora, Richard Lavery & Alessandra Carbone (JET) | [Code](http://www.lcqb.upmc.fr/JET2/) · [JET2](https://doi.org/10.1371/journal.pcbi.1004580) · [JET](https://doi.org/10.1371/journal.pcbi.1000267) · GPL · [fastbio](tools/jet2-fast/README.md) |
 
 ---
 

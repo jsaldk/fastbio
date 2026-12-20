@@ -1,0 +1,23 @@
+[package]
+name = "jet2-fast"
+version = "0.1.0"
+edition = "2021"
+description = "Pure Rust + SIMD deterministic clean-room reimplementation of JET2 evolutionary trace scoring"
+license = "MIT"
+
+[lib]
+name = "jet2_fast"
+path = "src/lib.rs"
+
+[[bin]]
+name = "jet2-fast"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+debug = false
