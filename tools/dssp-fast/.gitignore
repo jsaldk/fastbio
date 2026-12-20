@@ -1,0 +1,4 @@
+/target
+/.stage
+*.dssp
+!tests/data/*.dssp

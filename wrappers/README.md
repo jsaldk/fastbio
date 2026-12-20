@@ -20,3 +20,4 @@ These lightweight, portable shims expose the **exact command-line syntax of the 
 | `wrappers/FastTree`, `wrappers/FastTreeMP` | `FastTree -lg -gamma aln.fa > tree.nwk` (FastTreeMP: set `OMP_NUM_THREADS`) | `fasttree-fast` |
 | `wrappers/needle`, `wrappers/water` | `needle -asequence a.fa -bsequence db.fa -gapopen 10 -gapextend 0.5 -outfile out.needle` (same for `water`) | `emboss-align-fast` |
 | `wrappers/hmmsearch`, `wrappers/hmmscan`, `wrappers/hmmpress` | `hmmsearch --cpu 16 --tblout hits.tbl -E 1e-5 Pfam-A.hmm seqs.fa` (same for `hmmscan`, `hmmpress -f db.hmm`) | `hmmer-fast` |
+| `wrappers/mkdssp` | `mkdssp -i 1crn.pdb -o 1crn.dssp` (identical to DSSP 2.0.4; also `-i <dir\|list> -o <dir> [--threads N] [--device auto\|cuda\|cpu]`) | `dssp-fast` (`mkdssp-fast`) |

@@ -1,0 +1,9 @@
+#!/bin/sh
+# Drop-in replacement for DSSP 2.0.4's `mkdssp`: same options, same output
+# (byte-identical apart from the run date). Extra options: --device,
+# --threads, --output-format, --info, and batch mode (-i <dir|list> -o <dir>).
+here=$(dirname "$(readlink -f "$0")")
+for b in "$here/../bin/mkdssp-fast" "$here/mkdssp-fast"; do
+  [ -x "$b" ] && exec "$b" "$@"
+done
+exec mkdssp-fast "$@"

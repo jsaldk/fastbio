@@ -19,6 +19,8 @@ struct BenchRow {
 
 struct ToolSpec {
     name: &'static str,
+    /// Executable name in target/release and dist/bin (differs from `name` for dssp-fast).
+    bin: &'static str,
     alias: &'static str,
     dir: &'static str,
     cuda_so: &'static str,
@@ -39,6 +41,7 @@ struct ToolSpec {
 const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "muscle-fast",
+        bin: "muscle-fast",
         alias: "muscle",
         dir: "tools/muscle-fast",
         cuda_so: "libmuscle_cuda.so",
@@ -62,6 +65,7 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "mafft-fast",
+        bin: "mafft-fast",
         alias: "mafft",
         dir: "tools/mafft-fast",
         cuda_so: "libmafft_cuda.so",
@@ -85,6 +89,7 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "famsa-fast",
+        bin: "famsa-fast",
         alias: "famsa",
         dir: "tools/famsa-fast",
         cuda_so: "libfamsa_cuda.so",
@@ -109,6 +114,7 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "plmc-cuda",
+        bin: "plmc-cuda",
         alias: "plmc",
         dir: "tools/plmc-cuda",
         cuda_so: "libplmc_cuda.so",
@@ -133,6 +139,7 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "gemme-fast",
+        bin: "gemme-fast",
         alias: "gemme",
         dir: "tools/gemme-fast",
         cuda_so: "libgemme_cuda.so",
@@ -156,6 +163,7 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "catapro-fast",
+        bin: "catapro-fast",
         alias: "catapro",
         dir: "tools/catapro-fast",
         cuda_so: "libcatapro_cuda.so",
@@ -180,6 +188,7 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "grasp-fast",
+        bin: "grasp-fast",
         alias: "grasp",
         dir: "tools/grasp-fast",
         cuda_so: "libgrasp_cuda.so",
@@ -203,6 +212,7 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "enzymm-fast",
+        bin: "enzymm-fast",
         alias: "enzymm",
         dir: "tools/enzymm-fast",
         cuda_so: "libenzymm_cuda.so",
@@ -227,6 +237,7 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "allmetal3d-fast",
+        bin: "allmetal3d-fast",
         alias: "allmetal3d",
         dir: "tools/allmetal3d-fast",
         cuda_so: "liballmetal3d_cuda.so",
@@ -248,6 +259,7 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "squidly-fast",
+        bin: "squidly-fast",
         alias: "squidly",
         dir: "tools/squidly-fast",
         cuda_so: "libsquidly_cuda.so",
@@ -270,6 +282,7 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "fieldtools-fast",
+        bin: "fieldtools-fast",
         alias: "fieldtools",
         dir: "tools/fieldtools-fast",
         cuda_so: "libfieldtools_cuda.so",
@@ -293,6 +306,7 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "kraken2-fast",
+        bin: "kraken2-fast",
         alias: "kraken2",
         dir: "tools/kraken2-fast",
         cuda_so: "libkraken2fast_cuda.so",
@@ -316,6 +330,7 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "prodigal-fast",
+        bin: "prodigal-fast",
         alias: "prodigal",
         dir: "tools/prodigal-fast",
         cuda_so: "libprodigal_fast_cuda13.so",
@@ -339,6 +354,7 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "fasttree-fast",
+        bin: "fasttree-fast",
         alias: "fasttree",
         dir: "tools/fasttree-fast",
         cuda_so: "libfasttree_cuda.so",
@@ -362,6 +378,7 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "emboss-align-fast",
+        bin: "emboss-align-fast",
         alias: "emboss-align",
         dir: "tools/emboss-align-fast",
         cuda_so: "libemboss_align_cuda.so",
@@ -385,6 +402,7 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "hmmer-fast",
+        bin: "hmmer-fast",
         alias: "hmmer",
         dir: "tools/hmmer-fast",
         cuda_so: "libhmmer_fast_cuda.so",
@@ -404,6 +422,31 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "RTX A5000 hmmsearch 16t", throughput: "152.5 s", speedup: "8.3x", parity: "GPU == CPU exact", vram: "0.23 GiB" },
             BenchRow { backend: "CPU EPYC AVX2 hmmscan 16t", throughput: "15.4 s", speedup: "51.2x", parity: "15/15 identical", vram: "0.00 GiB" },
             BenchRow { backend: "CPU EPYC AVX2 hmmsearch 16t", throughput: "115.0 s", speedup: "10.6x", parity: "15/15 identical", vram: "0.00 GiB" },
+        ],
+    },
+    ToolSpec {
+        name: "dssp-fast",
+        bin: "mkdssp-fast",
+        alias: "dssp",
+        dir: "tools/dssp-fast",
+        cuda_so: "libdssp_fast_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "DSSP 2.0.4 (mkdssp protein secondary structure assignment)",
+        summary: "Byte-identical mkdssp 2.0.4: batch mode, AVX-512/AVX2 accessibility and CUDA 13/12 H-bond energies + accessibility",
+        peak_throughput: "849 structures/s (RTX A5000, 16 thr)",
+        peak_speedup: "40-49x GPU / 16-27x CPU (vs one mkdssp per file)",
+        exact_parity: "1,346/1,346 DSSP files byte-identical (ss8, H-bonds, ACC)",
+        vram: "0.27-0.52 GiB",
+        weights_hint: "No weights required (pure geometry)",
+        cache_subdir: "dssp-fast",
+        example_cmd: "fastbio dssp -i structures/ -o dssp_out/ --threads 16",
+        benchmarks: &[
+            BenchRow { backend: "RTX A5000 1,393 PDB 16t", throughput: "849 files/s (1.64s)", speedup: "48.8x", parity: "byte-identical", vram: "0.29 GiB" },
+            BenchRow { backend: "L40 1,393 PDB 16t", throughput: "722 files/s (1.93s)", speedup: "43.7x", parity: "byte-identical", vram: "0.52 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (1,393)", throughput: "435 files/s (3.20s)", speedup: "26.3x", parity: "byte-identical", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU Xeon AVX2 16t (1,393)", throughput: "284 files/s (4.90s)", speedup: "16.3x", parity: "byte-identical", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 1t (1,393)", throughput: "37 files/s (38.05s)", speedup: "2.2x", parity: "byte-identical", vram: "0.00 GiB" },
         ],
     },
 ];
@@ -487,14 +530,14 @@ fn find_in_path(bin: &str) -> Option<PathBuf> {
 fn locate_tool_binary(tool: &ToolSpec) -> Option<PathBuf> {
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let sibling = dir.join(tool.name);
+            let sibling = dir.join(tool.bin);
             if sibling.is_file() {
                 return Some(sibling);
             }
         }
     }
     if let Some(root) = find_repo_root() {
-        let dist = root.join("dist").join("bin").join(tool.name);
+        let dist = root.join("dist").join("bin").join(tool.bin);
         if dist.is_file() {
             return Some(dist);
         }
@@ -502,12 +545,12 @@ fn locate_tool_binary(tool: &ToolSpec) -> Option<PathBuf> {
             .join(tool.dir)
             .join("target")
             .join("release")
-            .join(tool.name);
+            .join(tool.bin);
         if target.is_file() {
             return Some(target);
         }
     }
-    find_in_path(tool.name)
+    find_in_path(tool.bin)
 }
 
 fn locate_cuda_so(tool: &ToolSpec, bin_path: Option<&Path>) -> Option<PathBuf> {
@@ -928,8 +971,8 @@ fn cmd_build(args: &[String]) -> i32 {
         let target_dir = env::var("CARGO_TARGET_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| tool_dir.join("target"));
-        let bin_src = target_dir.join("release").join(t.name);
-        let bin_dst = dist_bin.join(t.name);
+        let bin_src = target_dir.join("release").join(t.bin);
+        let bin_dst = dist_bin.join(t.bin);
         if let Err(e) = fs::copy(&bin_src, &bin_dst) {
             eprintln!("Failed to copy {} -> {}: {e}", bin_src.display(), bin_dst.display());
             return 1;
@@ -995,7 +1038,7 @@ fn cmd_exec_tool(tool_name: &str, passthrough: &[String]) -> i32 {
         return 2;
     };
     let Some(bin) = locate_tool_binary(t) else {
-        eprintln!("Binary `{}` is not built or on PATH.", t.name);
+        eprintln!("Binary `{}` is not built or on PATH.", t.bin);
         eprintln!("Build it with: fastbio build {}", t.alias);
         return 127;
     };
@@ -1063,7 +1106,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 16);
+        assert_eq!(TOOLS.len(), 17);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -1081,6 +1124,7 @@ mod tests {
             ("fasttree", "fasttree-fast"),
             ("emboss-align", "emboss-align-fast"),
             ("hmmer", "hmmer-fast"),
+            ("dssp", "dssp-fast"),
         ] {
             assert_eq!(find_tool(alias).unwrap().name, full);
             assert_eq!(find_tool(full).unwrap().alias, alias);
@@ -1089,6 +1133,10 @@ mod tests {
         assert!(find_tool("slae").is_none());
         assert!(find_tool("alphasurf").is_none());
         assert!(find_tool("nonexistent").is_none());
+        assert_eq!(find_tool("dssp").unwrap().bin, "mkdssp-fast");
+        for t in TOOLS.iter().filter(|t| t.name != "dssp-fast") {
+            assert_eq!(t.bin, t.name);
+        }
     }
 
     #[test]

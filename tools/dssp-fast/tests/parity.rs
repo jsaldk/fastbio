@@ -1,0 +1,127 @@
+//! Byte-for-byte parity with the reference DSSP 2.0.4 on small PDB entries,
+//! for every SIMD level, thread count, input format and the CLI.
+
+use dssp_fast::driver::{self, Format};
+use dssp_fast::simd::Kernel;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const ENTRIES: [&str; 3] = ["1fkj", "2ins", "1m20"];
+
+fn data(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name)
+}
+
+/// equal except for the DATE= field of line 1
+fn assert_same_output(got: &[u8], want: &[u8], what: &str) {
+    let g: Vec<&[u8]> = got.split(|&c| c == b'\n').collect();
+    let w: Vec<&[u8]> = want.split(|&c| c == b'\n').collect();
+    let cut = |l: &[u8]| -> Vec<u8> {
+        let s = String::from_utf8_lossy(l).to_string();
+        match s.find("DATE=") {
+            Some(k) => s[..k].as_bytes().to_vec(),
+            None => s.into_bytes(),
+        }
+    };
+    assert_eq!(cut(g[0]), cut(w[0]), "{what}: line 1");
+    assert_eq!(g.len(), w.len(), "{what}: line count");
+    for (k, (a, b)) in g.iter().zip(w.iter()).enumerate().skip(1) {
+        assert_eq!(String::from_utf8_lossy(a), String::from_utf8_lossy(b), "{what}: line {}", k + 1);
+    }
+}
+
+fn run(path: &Path, threads: usize, kern: Kernel) -> dssp_fast::util::Result<Vec<u8>> {
+    let bytes = driver::load(path)?;
+    let p = driver::parse(&bytes, path)?;
+    let a = driver::compute_cpu(&p, threads, kern)?;
+    driver::render(&p, &a, Format::Dssp, "2000-01-01", &driver::entry_name(path))
+}
+
+#[test]
+fn pdb_matches_reference_for_every_kernel_and_thread_count() {
+    for e in ENTRIES {
+        let want = std::fs::read(data(&format!("{e}.ref.dssp"))).unwrap();
+        for k in Kernel::available() {
+            for t in [1, 3] {
+                let got = run(&data(&format!("{e}.pdb")), t, k).unwrap();
+                assert_same_output(&got, &want, &format!("{e} {k:?} threads={t}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn mmcif_matches_reference() {
+    let want = std::fs::read(data("1fkj.ref.dssp")).unwrap();
+    let got = run(&data("1fkj.cif"), 2, Kernel::detect()).unwrap();
+    assert_same_output(&got, &want, "1fkj.cif");
+}
+
+#[test]
+fn gzip_input_matches_reference() {
+    let dir = scratch("gz");
+    let raw = std::fs::read(data("2ins.pdb")).unwrap();
+    let gz = dir.join("2ins.pdb.gz");
+    std::fs::write(&gz, dssp_fast::gz::gzip_stored(&raw)).unwrap();
+    let want = std::fs::read(data("2ins.ref.dssp")).unwrap();
+    assert_same_output(&run(&gz, 1, Kernel::detect()).unwrap(), &want, "2ins.pdb.gz");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn empty_protein_error_matches_reference() {
+    let e = run(&data("1agl.pdb"), 1, Kernel::detect()).unwrap_err();
+    assert_eq!(e.0, "empty protein, or no valid complete residues");
+}
+
+fn scratch(tag: &str) -> PathBuf {
+    let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("dssp-fast-test-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+#[test]
+fn cli_single_file_and_batch() {
+    let bin = env!("CARGO_BIN_EXE_mkdssp-fast");
+    let dir = scratch("cli");
+    // single file, upstream syntax
+    let out = dir.join("1fkj.dssp");
+    let st = Command::new(bin)
+        .args(["-i", data("1fkj.pdb").to_str().unwrap(), "-o", out.to_str().unwrap(), "--device", "cpu"])
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert_same_output(&std::fs::read(&out).unwrap(), &std::fs::read(data("1fkj.ref.dssp")).unwrap(), "cli single");
+
+    // failing input: upstream message and exit status 1
+    let o = Command::new(bin).args(["-i", data("1agl.pdb").to_str().unwrap()]).env("CUDA_VISIBLE_DEVICES", "").output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr).trim_end(),
+        "DSSP could not be created due to an error:\nempty protein, or no valid complete residues"
+    );
+
+    // batch through a list file; oversubscribed threads; one failure -> exit 2
+    let list = dir.join("in.list");
+    let mut text = String::new();
+    for e in ENTRIES.iter().chain(["1agl"].iter()) {
+        text.push_str(data(&format!("{e}.pdb")).to_str().unwrap());
+        text.push('\n');
+    }
+    std::fs::write(&list, text).unwrap();
+    let outdir = dir.join("out");
+    let o = Command::new(bin)
+        .args(["-i", list.to_str().unwrap(), "-o", outdir.to_str().unwrap(), "--threads", "8"])
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2), "{}", String::from_utf8_lossy(&o.stderr));
+    for e in ENTRIES {
+        let got = std::fs::read(outdir.join(format!("{e}.dssp"))).unwrap();
+        assert_same_output(&got, &std::fs::read(data(&format!("{e}.ref.dssp"))).unwrap(), &format!("cli batch {e}"));
+    }
+    assert!(!outdir.join("1agl.dssp").exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
