@@ -1,6 +1,6 @@
 # gemme-fast
 
-> **Original Tool:** [GEMME](http://www.lcqb.upmc.fr/GEMME/) (Global Epistasis Model for predicting Mutational Effects)  
+> **Original Tool:** [GEMME](http://www.lcqb.upmc.fr/GEMME/) (Global Epistatic Model for predicting Mutational Effects)  
 > **Original Authors:** Elodie Laine, Yasaman Karami, Alessandra Carbone (LCQB, UMR 7238 CNRS, Sorbonne Université)  
 > **Paper:** Laine E, Karami Y, Carbone A. *GEMME: A Simple and Fast Global Epistatic Model Predicting Mutational Effects*. *Molecular Biology and Evolution*, 2019;36(11):2604–2619. <https://doi.org/10.1093/molbev/msz179>  
 > **Upstream License:** MIT License  
@@ -9,43 +9,92 @@
 
 ---
 
-`gemme-fast` is a clean-room, zero-dependency pure Rust + runtime-dispatched AVX2 SIMD reimplementation of the GEMME prediction engine (`computePred.R` + `pred.R`), with a drop-in `gemme.py` wrapper preserving upstream CLI syntax.
+`gemme-fast` is a clean-room Rust reimplementation of the GEMME prediction stage
+(`computePred.R` + `pred.R`) with a drop-in `gemme.py` wrapper that keeps the upstream command
+line. It runs on the CPU (AVX-512 / AVX2 / scalar, picked at run time) or on an NVIDIA GPU
+(CUDA 13 or CUDA 12, loaded with `dlopen`). The GPU and CPU give **byte-identical output files**.
 
-## Performance & Parity (CPU)
+## Speed (Before → After)
 
-Benchmarked head-to-head against unmodified upstream GEMME (`computePred.R` + `pred.R`) on identical FASTA MSAs and JET2 trace files (`*_jet.res`):
+Before = unmodified upstream `Rscript computePred.R` (the stage `gemme-fast` replaces), full
+single-mutant scan, wall time of the whole command, peak resident memory. Inputs: `aliBLAT.fasta`
+from the GEMME distribution (14,783 sequences × 263 columns) with its JET trace, and a stress
+alignment made from it (236,513 sequences × 263 columns: 16 copies of every homolog with 3 %
+random substitutions, fixed seed). Median of 3–5 runs.
 
-| Benchmark | Mode | Speedup | Wall Time (Before -> After) | Peak RAM (Before -> After) | Max Abs Error (Combi / Epi / Ind) |
-| --- | --- | --- | --- | --- | --- |
-| `aliBLAT.fasta` (14,783 seqs × 263 aa, full scan) | CPU (8t) | **~186x–419x** | `16.77s -> 0.04s–0.09s` | `366.5 MiB -> 6.0 MiB` (61x) | `5.33e-15 / 5.00e-16 / 5.33e-15` |
-| `aliBLAT.fasta` (14,783 seqs × 263 aa, `-m` muts) | CPU (8t) | **~397x** | `11.92s -> 0.03s` | `360.0 MiB -> 6.0 MiB` (60x) | `3.55e-15 / 0.00e+00 / 4.00e-15` |
-| `DYR_ECOLI` (5,000 seqs × 154 aa, full scan) | CPU (8t) | **~798x** | `7.98s -> 0.01s` | `129.5 MiB -> 3.0 MiB` (43x) | `5.33e-15 / 5.01e-16 / 5.33e-15` |
+```text
+GPU  (NVIDIA RTX PRO 6000 Blackwell, 1 host core; --device cuda)
+Input             Upstream R          gemme-fast        Speedup   Throughput       RAM (R -> fast)      GPU memory
+aliBLAT  14.8k    10.74 s             0.68 s            15.8x     21.7k seq/s      373 MB -> 107 MB     7.7 MiB buffers
+stress   236.5k   91.55 s             0.72 s            127x      328k seq/s       3775 MB -> 164 MB    121 MiB buffers
 
-- `1t == 8t == taskset -c 0 -t 8`: **`0.000e+00`** (bit-exact across thread counts and CPU oversubscription).
-- All 9 output tables (`normPred_evolCombi.txt`, `normPred_evolEpi.txt`, `normPred_evolInd.txt`, `pred_evolInd.txt`, `pred_evolEpi.txt`, `pssm.txt`, `pssm60.txt`, `pssm80.txt`, `conservation.txt`) match upstream `write.table` format and values to `<= 5e-14`.
-- Note: When invoked without `--jet-res`, `gemme.py` delegates evolutionary-trace generation (`*_jet.res`) to upstream Java JET2 and runs the prediction stage natively through `gemme-fast`.
+CPU  (Intel Xeon Platinum 8480C, AVX-512, 32 threads; --device cpu, same machine as the R runs)
+aliBLAT  14.8k    10.74 s             0.029 s           370x      510k seq/s       373 MB -> 5.5 MB     -
+stress   236.5k   91.55 s             0.226 s           405x      1.05M seq/s      3775 MB -> 63 MB     -
+```
+
+* **Why the GPU row is slower than the CPU row.** The GPU kernels take 0.3–0.8 ms (aliBLAT) and
+  1.0–3.0 ms (stress). Creating the CUDA context takes 0.4–0.6 s per process, which is longer
+  than the whole CPU run. So `--device auto` (the default) uses the GPU only when a cost model
+  predicts the CPU pass to take over 1 s (about 250 M alignment cells per CPU core). On these
+  inputs `auto` runs on the CPU.
+* GPU timings were taken on a GPU node that gave the job a single CPU core; the R baseline ran on
+  the Xeon machine. The GPU end-to-end time is dominated by context creation either way.
+* Single runs on shared nodes show the order of magnitude, not a tight confidence interval.
+
+## Parity
+
+* **GPU == CPU, byte for byte.** All 9 output tables are identical (`cmp`) between the CPU path,
+  the CUDA 13 library and the CUDA 12 library, for the full scan, the stress alignment and `-m`
+  mutation mode, on NVIDIA RTX PRO 6000 Blackwell (sm_120), NVIDIA L40 (sm_89) and NVIDIA RTX
+  A5000 (sm_86). The unit test `test_cuda_column_stats_equal_cpu_when_available` checks the
+  GPU statistics against the CPU bit for bit (random alignments with duplicate rows).
+* **CPU == CPU.** AVX-512, AVX2 and scalar code, and 1 to N threads, give bit-identical results
+  (unit-tested).
+* **vs upstream R.** All 9 tables match `computePred.R` within **max_abs 5.0e-14** on aliBLAT
+  (`pssm80`; the prediction tables within 5.3e-15) and 7.1e-15 on the stress alignment, with
+  identical `NA` positions. This is the precision R writes with `write.table` (15 digits).
+
+How the GPU stays exact: the only expensive part of GEMME is a per-column pass over the
+alignment (symbol counts in the full / >60 % / >80 % identity subsets, and the two smallest
+evolutionary distances per column and amino acid). Each sequence's distance is summed by one
+GPU thread over its mismatching columns in column order, which is the CPU's summation order
+(built with `--fmad=false` and explicit round-to-nearest intrinsics). Counts are integers and
+the two smallest distances are order-independent, so every later step sees the same numbers.
 
 ## Drop-In Usage
 
 ```bash
-# Direct native CLI (with precomputed JET trace file)
-gemme-fast --ali aliBLAT.fasta --jet-res BLAT_jet.res --prot BLAT -t 8
-
-# Drop-in gemme.py wrapper (identical upstream CLI syntax)
+# Upstream syntax (gemme.py wrapper; runs JET via $JET_PATH when no trace file is given)
 python3 gemme.py aliBLAT.fasta -r input -f aliBLAT.fasta
 
-# Drop-in gemme.py wrapper skipping Java JET when trace file is already computed
-python3 gemme.py aliBLAT.fasta --jet-res BLAT_jet.res -t 8
+# Skip Java JET when the trace file already exists
+python3 gemme.py aliBLAT.fasta --jet-res BLAT_jet.res -t 8 [--device auto|cuda|cpu]
 
-# Selected single/multi-mutations mode
-gemme-fast --ali aliBLAT.fasta --jet-res BLAT_jet.res -m mutations.txt -t 8
+# Native CLI
+gemme-fast --ali aliBLAT.fasta --jet-res BLAT_jet.res --prot BLAT -t 8
+gemme-fast --ali aliBLAT.fasta --jet-res BLAT_jet.res -m mutations.txt --device cuda --verbose
+
+# Same arguments as Rscript computePred.R <prot> <ali> <TRUE|FALSE> <mutFile|none>
+gemme-fast --compute-pred BLAT aliBLAT.fasta TRUE none
 ```
+
+Device options: `--device auto|cuda|cpu` (default `auto`), `--gpu <index>`, `--verbose` (backend,
+CUDA library, init / kernel time and device memory on stderr). `--device cuda` fails with a clear
+message when no GPU is usable; `auto` falls back to the CPU (for example with
+`CUDA_VISIBLE_DEVICES=""`).
+
+The CUDA libraries are looked up in `$GEMME_FAST_CUDA_DIR`, next to the binary, and in `../lib`;
+`libgemme_cuda.so` (CUDA 13) is tried first, then `libgemme_cuda_cu12.so` (CUDA 12).
 
 ## Requirements & Build
 
-Zero external crates; links only `libc`, `libm`, and `libgcc_s`.
+The binary has no crate dependencies and links only `libc`, `libm` and `libgcc_s`. The CUDA
+libraries link the CUDA runtime statically and need only the NVIDIA driver at run time.
 
 ```bash
 cargo build --release
 cargo test --release
+# optional GPU backends: CUDA 13 (sm_75..sm_120 + compute_120 PTX), CUDA 12 (sm_75..sm_90 + compute_90 PTX)
+scripts/build_cuda.sh target/release [cuda13_root] [cuda12_root]
 ```

@@ -1,5 +1,72 @@
-use std::fs;
+use std::fs::File;
+use std::os::unix::io::AsRawFd;
 use std::path::Path;
+
+extern "C" {
+    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+    fn munmap(addr: *mut u8, len: usize) -> i32;
+}
+const PROT_READ: i32 = 1;
+const MAP_PRIVATE: i32 = 2;
+
+/// Read-only memory map of a whole file (no copy of multi-GB trajectories into the heap).
+struct Mapped {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl Mapped {
+    fn open(path: &Path) -> std::io::Result<Mapped> {
+        let f = File::open(path)?;
+        let len = f.metadata()?.len() as usize;
+        if len == 0 {
+            return Ok(Mapped { ptr: std::ptr::null_mut(), len: 0 });
+        }
+        let ptr = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, f.as_raw_fd(), 0) };
+        if ptr as isize == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Mapped { ptr, len })
+    }
+}
+
+impl std::ops::Deref for Mapped {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        if self.len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        if self.len > 0 {
+            unsafe { munmap(self.ptr, self.len) };
+        }
+    }
+}
+
+/// Decode frames `0..n` with `decode` on up to `threads` scoped threads (contiguous blocks; the
+/// threads simply exit when done, so oversubscription such as `taskset -c 0` cannot livelock).
+fn parallel_frames(n: usize, threads: usize, decode: &(dyn Fn(usize) -> Frame + Sync)) -> Vec<Frame> {
+    let threads = threads.max(1).min(n.max(1));
+    if threads <= 1 || n < 4 {
+        return (0..n).map(decode).collect();
+    }
+    let chunk = (n + threads - 1) / threads;
+    let mut parts: Vec<Vec<Frame>> = Vec::new();
+    std::thread::scope(|s| {
+        let hs: Vec<_> = (0..n)
+            .step_by(chunk)
+            .map(|lo| s.spawn(move || (lo..(lo + chunk).min(n)).map(decode).collect::<Vec<Frame>>()))
+            .collect();
+        parts = hs.into_iter().map(|h| h.join().unwrap()).collect();
+    });
+    parts.into_iter().flatten().collect()
+}
 
 #[derive(Debug, Clone)]
 pub struct Frame {
@@ -15,11 +82,13 @@ pub struct Trajectory {
 }
 
 impl Trajectory {
-    pub fn load(path: &Path, keep_mask: Option<&[bool]>) -> Result<Self, String> {
-        let bytes = fs::read(path)
+    /// Load a trajectory; binary frames are decoded on up to `threads` threads.
+    pub fn load(path: &Path, keep_mask: Option<&[bool]>, threads: usize) -> Result<Self, String> {
+        let map = Mapped::open(path)
             .map_err(|e| format!("Failed to read trajectory {}: {}", path.display(), e))?;
+        let bytes: &[u8] = &map;
         if bytes.len() >= 4 && (&bytes[0..4] == b"CDF\x01" || &bytes[0..4] == b"CDF\x02") {
-            return Self::parse_netcdf3(&bytes, keep_mask);
+            return Self::parse_netcdf3(bytes, keep_mask, threads);
         }
         let ext = path
             .extension()
@@ -27,9 +96,9 @@ impl Trajectory {
             .unwrap_or("")
             .to_ascii_lowercase();
         if ext == "dcd" || (bytes.len() >= 8 && &bytes[4..8] == b"CORD") {
-            return Self::parse_dcd(&bytes, keep_mask);
+            return Self::parse_dcd(bytes, keep_mask);
         }
-        let text = String::from_utf8(bytes)
+        let text = String::from_utf8(bytes.to_vec())
             .map_err(|_| format!("Unrecognized binary trajectory format: {}", path.display()))?;
         if ext == "pqr" {
             Self::parse_pqr(&text, keep_mask)
@@ -39,7 +108,7 @@ impl Trajectory {
     }
 
     /// Pure-Rust NetCDF3 Classic (CDF\x01) and 64-bit Offset (CDF\x02) reader for Amber trajectories.
-    fn parse_netcdf3(data: &[u8], keep_mask: Option<&[bool]>) -> Result<Self, String> {
+    fn parse_netcdf3(data: &[u8], keep_mask: Option<&[bool]>, threads: usize) -> Result<Self, String> {
         if data.len() < 8 {
             return Err("NetCDF3 file too short".to_string());
         }
@@ -250,11 +319,10 @@ impl Trajectory {
             None => orig_n_atoms,
         };
 
-        let mut frames = Vec::with_capacity(n_frames);
+        let elem_sz = if coord_var.nc_type == 5 { 4 } else { 8 };
+        let frame_bytes = orig_n_atoms * 3 * elem_sz;
         for f in 0..n_frames {
             let base = coord_var.begin + f * stride;
-            let elem_sz = if coord_var.nc_type == 5 { 4 } else { 8 };
-            let frame_bytes = orig_n_atoms * 3 * elem_sz;
             if base + frame_bytes > data.len() {
                 return Err(format!(
                     "NetCDF3 truncated at frame {} (need {}, file len {})",
@@ -263,46 +331,38 @@ impl Trajectory {
                     data.len()
                 ));
             }
+        }
+        let is_f32 = coord_var.nc_type == 5;
+        let begin = coord_var.begin;
+        let decode = |f: usize| -> Frame {
+            let base = begin + f * stride;
             let slice = &data[base..base + frame_bytes];
             let mut xs = Vec::with_capacity(kept_atoms);
             let mut ys = Vec::with_capacity(kept_atoms);
             let mut zs = Vec::with_capacity(kept_atoms);
-
-            if coord_var.nc_type == 5 {
-                // Big-endian f32
-                for a in 0..orig_n_atoms {
-                    if let Some(m) = keep_mask {
-                        if !m[a] {
-                            continue;
-                        }
+            for a in 0..orig_n_atoms {
+                if let Some(m) = keep_mask {
+                    if !m[a] {
+                        continue;
                     }
-                    let off = a * 12;
-                    let x = f32::from_be_bytes([slice[off], slice[off + 1], slice[off + 2], slice[off + 3]]);
-                    let y = f32::from_be_bytes([slice[off + 4], slice[off + 5], slice[off + 6], slice[off + 7]]);
-                    let z = f32::from_be_bytes([slice[off + 8], slice[off + 9], slice[off + 10], slice[off + 11]]);
-                    xs.push(x);
-                    ys.push(y);
-                    zs.push(z);
                 }
-            } else {
-                // Big-endian f64 -> f32
-                for a in 0..orig_n_atoms {
-                    if let Some(m) = keep_mask {
-                        if !m[a] {
-                            continue;
-                        }
-                    }
+                if is_f32 {
+                    // Big-endian f32
+                    let c: &[u8; 12] = slice[a * 12..a * 12 + 12].try_into().unwrap();
+                    xs.push(f32::from_be_bytes([c[0], c[1], c[2], c[3]]));
+                    ys.push(f32::from_be_bytes([c[4], c[5], c[6], c[7]]));
+                    zs.push(f32::from_be_bytes([c[8], c[9], c[10], c[11]]));
+                } else {
+                    // Big-endian f64 -> f32
                     let off = a * 24;
-                    let x = f64::from_be_bytes(slice[off..off + 8].try_into().unwrap()) as f32;
-                    let y = f64::from_be_bytes(slice[off + 8..off + 16].try_into().unwrap()) as f32;
-                    let z = f64::from_be_bytes(slice[off + 16..off + 24].try_into().unwrap()) as f32;
-                    xs.push(x);
-                    ys.push(y);
-                    zs.push(z);
+                    xs.push(f64::from_be_bytes(slice[off..off + 8].try_into().unwrap()) as f32);
+                    ys.push(f64::from_be_bytes(slice[off + 8..off + 16].try_into().unwrap()) as f32);
+                    zs.push(f64::from_be_bytes(slice[off + 16..off + 24].try_into().unwrap()) as f32);
                 }
             }
-            frames.push(Frame { xs, ys, zs });
-        }
+            Frame { xs, ys, zs }
+        };
+        let frames = parallel_frames(n_frames, threads, &decode);
 
         let _ = coord_var.vsize;
         Ok(Trajectory {

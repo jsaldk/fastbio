@@ -86,12 +86,19 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>159/159, exact FP64</sub></td>
     </tr>
     <tr>
-      <td><b><a href="tools/gemme-fast/README.md">gemme-fast</a></b><br><sub><a href="http://www.lcqb.upmc.fr/GEMME/">Code</a> · <a href="https://doi.org/10.1093/molbev/msz179">Paper</a></sub></td>
+      <td rowspan="2"><b><a href="tools/gemme-fast/README.md">gemme-fast</a></b><br><sub><a href="http://www.lcqb.upmc.fr/GEMME/">Code</a> · <a href="https://doi.org/10.1093/molbev/msz179">Paper</a></sub></td>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/15.8--127x%20GPU-F97316?style=flat-square" alt="15.8-127x GPU"><br><sub>vs R · CUDA init bound</sub></td>
+      <td><sub>10.7s / 91.6s → <b>0.68s / 0.72s</b> (14.8k / 236k seq)</sub></td>
+      <td><sub>373M / 3.8G → <b>107M / 164M</b> RAM · 8–121 MiB VRAM</sub></td>
+      <td><sub>GPU == CPU byte-identical</sub></td>
+    </tr>
+    <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/186--798x-4ADE80?style=flat-square" alt="186-798x"><br><sub>vs R/Python</sub></td>
-      <td><sub>16.77s → <b>0.03–0.09s</b> (14.8k seq)</sub></td>
-      <td><sub>367M → <b>6.0M</b> RAM (61× less)</sub></td>
-      <td><sub>max_abs 5.33e-15 (FP64)</sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/370--405x-4ADE80?style=flat-square" alt="370-405x"><br><sub>vs R (32 thr)</sub></td>
+      <td><sub>10.7s / 91.6s → <b>0.029s / 0.226s</b></sub></td>
+      <td><sub>373M / 3.8G → <b>5.5M / 63M</b> RAM</sub></td>
+      <td><sub>max_abs 5.0e-14 vs R (FP64)</sub></td>
     </tr>
     <tr>
       <td rowspan="2"><b><a href="tools/catapro-fast/README.md">catapro-fast</a></b><br><sub><a href="https://github.com/zchwang/CataPro">Code</a> · <a href="https://doi.org/10.1038/s41467-025-58038-4">Paper</a></sub></td>
@@ -169,12 +176,19 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>Exact FP32 path</sub></td>
     </tr>
     <tr>
-      <td><b><a href="tools/fieldtools-fast/README.md">fieldtools-fast</a></b><br><sub><a href="https://github.com/dali-lab/FieldTools">Code</a> · <a href="https://doi.org/10.1021/acs.jcim.4c02116">Paper</a></sub></td>
+      <td rowspan="2"><b><a href="tools/fieldtools-fast/README.md">fieldtools-fast</a></b><br><sub><a href="https://github.com/bunzela/FieldTools">Code</a> · <a href="https://doi.org/10.1021/acscatal.3c05302">Paper</a></sub></td>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/5.8--360x%20GPU-F97316?style=flat-square" alt="5.8-360x GPU"><br><sub>vs Python · CUDA init bound</sub></td>
+      <td><sub>5.14s / 425s → <b>0.88s / 1.18s</b> (10 / 1000 frames)</sub></td>
+      <td><sub>105M / 1.2G → <b>119M / 1.0G</b> RAM · 37–512 MiB VRAM</sub></td>
+      <td><sub>GPU == CPU byte-identical</sub></td>
+    </tr>
+    <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/285--365x-4ADE80?style=flat-square" alt="285-365x"><br><sub>vs Python</sub></td>
-      <td><sub>14.20s → <b>0.04s</b> (43.6k atoms, 10f)</sub></td>
-      <td><sub>108–193M → <b>18–19M</b> RAM (0 VRAM)</sub></td>
-      <td><sub>max_abs 3.06e-12 (FP64)</sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/198--3033x-4ADE80?style=flat-square" alt="198-3033x"><br><sub>vs Python (32 thr)</sub></td>
+      <td><sub>5.14s / 425s → <b>0.026s / 0.140s</b></sub></td>
+      <td><sub>105M / 1.2G → <b>18M / 1.0G</b> RAM</sub></td>
+      <td><sub>max_abs 3.2e-12 (TIP4P FP64)</sub></td>
     </tr>
     <tr>
       <td rowspan="2"><b><a href="tools/kraken2-fast/README.md">kraken2-fast</a></b><br><sub><a href="https://github.com/DerrickWood/kraken2">Code</a> · <a href="https://doi.org/10.1186/s13059-019-1891-0">Paper</a></sub></td>
@@ -294,7 +308,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**EnzyMM**](https://github.com/RayHackett/enzymm) | Raymund E. Hackett (LUMC) & M-CSA / Jess authors | [Code](https://github.com/RayHackett/enzymm) · [Paper](https://doi.org/10.64898/2026.02.10.705182) · [M-CSA](https://www.ebi.ac.uk/thornton-srv/m-csa/) · MIT · [fastbio](tools/enzymm-fast/README.md) |
 | [**AllMetal3D**](https://lcbc-epfl.github.io/allmetal3d/) | Simon L. Dürr & Ursula Rothlisberger (LCBC, EPFL) | [Code](https://lcbc-epfl.github.io/allmetal3d/) · [Paper](https://doi.org/10.1101/2025.02.05.636627) · MIT · [fastbio](tools/allmetal3d-fast/README.md) |
 | [**Squidly**](https://github.com/WRiegs/Squidly) | WRiegs et al. (Squidly) & Zeming Lin et al. (Meta FAIR, ESM-2) | [Code](https://github.com/WRiegs/Squidly) · [Paper](https://www.biorxiv.org/content/10.1101/2025.06.13.659624v1) · [ESM-2](https://www.science.org/doi/10.1126/science.ade2574) · MIT · [fastbio](tools/squidly-fast/README.md) |
-| [**FieldTools**](https://github.com/dali-lab/FieldTools) | Dali Lab (MD electric field projection) | [Code](https://github.com/dali-lab/FieldTools) · [Paper](https://doi.org/10.1021/acs.jcim.4c02116) · MIT · [fastbio](tools/fieldtools-fast/README.md) |
+| [**FieldTools**](https://github.com/bunzela/FieldTools) | Hira Jabeen, Michael Beer, James Spencer, Marc W. van der Kamp, H. Adrian Bunzel & Adrian J. Mulholland | [Code](https://github.com/bunzela/FieldTools) · [Paper](https://doi.org/10.1021/acscatal.3c05302) · MIT · [fastbio](tools/fieldtools-fast/README.md) |
 | [**Kraken 2**](https://github.com/DerrickWood/kraken2) | Derrick E. Wood, Jennifer Lu & Ben Langmead | [Code](https://github.com/DerrickWood/kraken2) · [Paper](https://doi.org/10.1186/s13059-019-1891-0) · MIT · [fastbio](tools/kraken2-fast/README.md) |
 | [**Prodigal**](https://github.com/hyattpd/Prodigal) | Doug Hyatt, Gwo-Liang Chen, Philip F. LoCascio, Miriam L. Land, Frank W. Larimer & Loren J. Hauser (ORNL / UT) | [Code](https://github.com/hyattpd/Prodigal) · [Paper](https://doi.org/10.1186/1471-2105-11-119) · GPL-3.0 · [fastbio](tools/prodigal-fast/README.md) |
 | [**FastTree**](http://www.microbesonline.org/fasttree/) | Morgan N. Price, Paramvir S. Dehal & Adam P. Arkin (LBNL) | [Code](http://www.microbesonline.org/fasttree/) · [Paper](https://doi.org/10.1371/journal.pone.0009490) · GPL-2.0-or-later · [fastbio](tools/fasttree-fast/README.md) |

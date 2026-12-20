@@ -1,4 +1,5 @@
-//! Core GEMME prediction engine: AVX2 SIMD + multi-threaded (`std::thread::scope`) with scalar fallback.
+//! Core GEMME prediction engine: AVX-512 / AVX2 SIMD + multi-threaded (`std::thread::scope`) with
+//! scalar fallback, split into column statistics (CPU or CUDA) and a shared `O(20 * npos)` finish.
 //! Implements exact mathematical parity with `computePred.R` and `pred.R`.
 
 use std::thread;
@@ -94,15 +95,83 @@ unsafe fn seq_diff_avx2(seq: &[u8], query: &[u8], t2: &[f64]) -> (u32, f64) {
     (mis, dist)
 }
 
-#[inline]
-fn has_avx2() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        std::arch::is_x86_feature_detected!("avx2")
+/// AVX-512BW version: 64 bytes per compare. Mismatch positions are visited in increasing `j`,
+/// so `dist` is summed in exactly the same order as the scalar and AVX2 paths.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn seq_diff_avx512(seq: &[u8], query: &[u8], t2: &[f64]) -> (u32, f64) {
+    use std::arch::x86_64::*;
+
+    let n = seq.len();
+    let mut j = 0usize;
+    let mut mis = 0u32;
+    let mut dist = 0.0f64;
+    let s_ptr = seq.as_ptr();
+    let q_ptr = query.as_ptr();
+
+    while j + 64 <= n {
+        let vs = _mm512_loadu_si512(s_ptr.add(j) as *const _);
+        let vq = _mm512_loadu_si512(q_ptr.add(j) as *const _);
+        let mut mask = _mm512_cmpneq_epi8_mask(vs, vq);
+        if mask != 0 {
+            mis += mask.count_ones();
+            while mask != 0 {
+                let tz = mask.trailing_zeros() as usize;
+                dist += *t2.get_unchecked(j + tz);
+                mask &= mask - 1;
+            }
+        }
+        j += 64;
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
+    while j < n {
+        if *s_ptr.add(j) != *q_ptr.add(j) {
+            mis += 1;
+            dist += *t2.get_unchecked(j);
+        }
+        j += 1;
+    }
+    (mis, dist)
+}
+
+/// CPU SIMD level picked once at run time (CPUID); never compiled with `-march=native`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpuSimd {
+    Avx512,
+    Avx2,
+    Scalar,
+}
+
+impl CpuSimd {
+    pub fn detect() -> CpuSimd {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx512bw") {
+                return CpuSimd::Avx512;
+            }
+            if std::arch::is_x86_feature_detected!("avx2") {
+                return CpuSimd::Avx2;
+            }
+        }
+        CpuSimd::Scalar
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            CpuSimd::Avx512 => "avx512",
+            CpuSimd::Avx2 => "avx2",
+            CpuSimd::Scalar => "scalar",
+        }
+    }
+
+    #[inline]
+    fn seq_diff(self, seq: &[u8], query: &[u8], t2: &[f64]) -> (u32, f64) {
+        match self {
+            #[cfg(target_arch = "x86_64")]
+            CpuSimd::Avx512 => unsafe { seq_diff_avx512(seq, query, t2) },
+            #[cfg(target_arch = "x86_64")]
+            CpuSimd::Avx2 => unsafe { seq_diff_avx2(seq, query, t2) },
+            _ => seq_diff_scalar(seq, query, t2),
+        }
     }
 }
 
@@ -111,12 +180,12 @@ fn compute_pid_and_dist_trace(
     ali: &Alignment,
     t2: &[f64],
     num_threads: usize,
+    simd: CpuSimd,
 ) -> (Vec<f64>, Vec<f64>) {
     let n_seqs = ali.n_seqs;
     let npos = ali.npos;
     let inv_npos = 1.0 / (npos as f64);
     let query = &ali.data[..npos];
-    let use_avx2 = has_avx2();
 
     let mut pid = vec![0.0f64; n_seqs];
     pid[0] = 1.0;
@@ -133,18 +202,7 @@ fn compute_pid_and_dist_trace(
         for idx in 0..n_other {
             let s = idx + 1;
             let row = &ali.data[s * npos..(s + 1) * npos];
-            let (mis, dist) = if use_avx2 {
-                #[cfg(target_arch = "x86_64")]
-                unsafe {
-                    seq_diff_avx2(row, query, t2)
-                }
-                #[cfg(not(target_arch = "x86_64"))]
-                {
-                    seq_diff_scalar(row, query, t2)
-                }
-            } else {
-                seq_diff_scalar(row, query, t2)
-            };
+            let (mis, dist) = simd.seq_diff(row, query, t2);
             pid[s] = 1.0 - (mis as f64) * inv_npos;
             dist_trace[idx] = dist;
         }
@@ -163,18 +221,7 @@ fn compute_pid_and_dist_trace(
                     for local in 0..p_chunk.len() {
                         let s = start_idx + local + 1;
                         let row = &ali_data[s * npos..(s + 1) * npos];
-                        let (mis, dist) = if use_avx2 {
-                            #[cfg(target_arch = "x86_64")]
-                            unsafe {
-                                seq_diff_avx2(row, query, t2)
-                            }
-                            #[cfg(not(target_arch = "x86_64"))]
-                            {
-                                seq_diff_scalar(row, query, t2)
-                            }
-                        } else {
-                            seq_diff_scalar(row, query, t2)
-                        };
+                        let (mis, dist) = simd.seq_diff(row, query, t2);
                         p_chunk[local] = 1.0 - (mis as f64) * inv_npos;
                         d_chunk[local] = dist;
                     }
@@ -184,6 +231,139 @@ fn compute_pid_and_dist_trace(
     }
 
     (pid, dist_trace)
+}
+
+/// Per-column sufficient statistics of the alignment: everything the rest of GEMME needs from
+/// the `n_seqs x npos` matrix. The CPU and the CUDA backend both produce this struct; all later
+/// steps are shared, so equal statistics give bit-identical outputs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColumnStats {
+    /// Sequences with `pId > 0.6` / `pId > 0.8` (query included).
+    pub n_cons: usize,
+    pub n_very_cons: usize,
+    /// Symbol counts (20 amino acids + gap) over all / >60% / >80% identity sequences.
+    pub occ_all: Vec<[u32; 21]>,
+    pub occ_cons: Vec<[u32; 21]>,
+    pub occ_very_cons: Vec<[u32; 21]>,
+    /// Over sequences `1..n_seqs` (query excluded): count, smallest and second smallest
+    /// `distTrace` of the sequences carrying amino acid `a` at the column (`+inf` if absent).
+    pub cnt: Vec<[u32; 20]>,
+    pub min1: Vec<[f64; 20]>,
+    pub min2: Vec<[f64; 20]>,
+}
+
+impl ColumnStats {
+    pub fn zeroed(npos: usize) -> ColumnStats {
+        ColumnStats {
+            n_cons: 0,
+            n_very_cons: 0,
+            occ_all: vec![[0u32; 21]; npos],
+            occ_cons: vec![[0u32; 21]; npos],
+            occ_very_cons: vec![[0u32; 21]; npos],
+            cnt: vec![[0u32; 20]; npos],
+            min1: vec![[f64::INFINITY; 20]; npos],
+            min2: vec![[f64::INFINITY; 20]; npos],
+        }
+    }
+}
+
+/// CPU (SIMD + threads) column statistics.
+pub fn column_stats_cpu(ali: &Alignment, t2: &[f64], num_threads: usize, simd: CpuSimd) -> ColumnStats {
+    let n_seqs = ali.n_seqs;
+    let npos = ali.npos;
+    let (pid, dist_trace) = compute_pid_and_dist_trace(ali, t2, num_threads, simd);
+
+    // Subset masks matching R: `pId > 0.6` and `pId > 0.8`
+    let mut is_cons = vec![0u8; n_seqs];
+    let mut st = ColumnStats::zeroed(npos);
+    for s in 0..n_seqs {
+        let mut m = 0u8;
+        if pid[s] > 0.6 {
+            m |= 1;
+            st.n_cons += 1;
+        }
+        if pid[s] > 0.8 {
+            m |= 2;
+            st.n_very_cons += 1;
+        }
+        is_cons[s] = m;
+    }
+
+    let ali_data = &ali.data;
+    let is_cons_ref = &is_cons;
+    let dist_ref = &dist_trace;
+
+    let process_col_chunk = |j_start: usize,
+                             oa: &mut [[u32; 21]],
+                             oc: &mut [[u32; 21]],
+                             ov: &mut [[u32; 21]],
+                             cnt: &mut [[u32; 20]],
+                             min1: &mut [[f64; 20]],
+                             min2: &mut [[f64; 20]]| {
+        let cols = oa.len();
+        for s in 0..n_seqs {
+            let row = &ali_data[s * npos + j_start..s * npos + j_start + cols];
+            let m = is_cons_ref[s];
+            for c in 0..cols {
+                let sym = row[c] as usize;
+                oa[c][sym] += 1;
+                if (m & 1) != 0 {
+                    oc[c][sym] += 1;
+                }
+                if (m & 2) != 0 {
+                    ov[c][sym] += 1;
+                }
+            }
+            if s == 0 {
+                continue;
+            }
+            let d = dist_ref[s - 1];
+            for c in 0..cols {
+                let sym = row[c] as usize;
+                if sym < 20 {
+                    cnt[c][sym] += 1;
+                    let m1 = min1[c][sym];
+                    if d < m1 {
+                        min2[c][sym] = m1;
+                        min1[c][sym] = d;
+                    } else if d < min2[c][sym] {
+                        min2[c][sym] = d;
+                    }
+                }
+            }
+        }
+    };
+
+    let threads = num_threads.max(1).min(npos.max(1));
+    if threads == 1 || npos < 32 {
+        process_col_chunk(
+            0,
+            &mut st.occ_all,
+            &mut st.occ_cons,
+            &mut st.occ_very_cons,
+            &mut st.cnt,
+            &mut st.min1,
+            &mut st.min2,
+        );
+    } else {
+        let chunk = (npos + threads - 1) / threads;
+        thread::scope(|sc| {
+            for (tid, (((((oa, oc), ov), cn), m1), m2)) in st
+                .occ_all
+                .chunks_mut(chunk)
+                .zip(st.occ_cons.chunks_mut(chunk))
+                .zip(st.occ_very_cons.chunks_mut(chunk))
+                .zip(st.cnt.chunks_mut(chunk))
+                .zip(st.min1.chunks_mut(chunk))
+                .zip(st.min2.chunks_mut(chunk))
+                .enumerate()
+            {
+                let j_start = tid * chunk;
+                sc.spawn(move || process_col_chunk(j_start, oa, oc, ov, cn, m1, m2));
+            }
+        });
+    }
+    st
 }
 
 /// Exact algebraic equivalent of `computeSeqWeights` + `computePSSM` in `pred.R`.
@@ -278,7 +458,19 @@ fn compute_pssm_from_occ(
     }
 }
 
-/// Run the full GEMME prediction pipeline (exact parity with `computePred.R` + `pred.R`).
+/// Check inputs and return `trace^2` (the per-column distance weights).
+pub fn trace_squared(ali: &Alignment, trace: &[f64]) -> Result<Vec<f64>, String> {
+    if trace.len() != ali.npos {
+        return Err(format!(
+            "trace length ({}) does not match alignment width ({})",
+            trace.len(),
+            ali.npos
+        ));
+    }
+    Ok(trace.iter().map(|&t| t * t).collect())
+}
+
+/// Run the full GEMME prediction pipeline on the CPU (exact parity with `computePred.R` + `pred.R`).
 pub fn run_gemme(
     ali: &Alignment,
     trace: &[f64],
@@ -288,159 +480,59 @@ pub fn run_gemme(
     thresh: f64,
     num_threads: usize,
 ) -> Result<GemmeResult, String> {
+    let t2 = trace_squared(ali, trace)?;
+    let stats = column_stats_cpu(ali, &t2, num_threads, CpuSimd::detect());
+    finish_gemme(ali, trace, &stats, mutations, alpha, alphabet, thresh)
+}
+
+/// Everything after the column statistics: PSSMs, independent, epistatic and combined models.
+/// Cost is `O(20 * npos)`, independent of the number of sequences.
+pub fn finish_gemme(
+    ali: &Alignment,
+    trace: &[f64],
+    stats: &ColumnStats,
+    mutations: Option<&[MutationSpec]>,
+    alpha: f64,
+    alphabet: &ReducedAlphabet,
+    thresh: f64,
+) -> Result<GemmeResult, String> {
     let n_seqs = ali.n_seqs;
     let npos = ali.npos;
-    if trace.len() != npos {
-        return Err(format!(
-            "trace length ({}) does not match alignment width ({})",
-            trace.len(),
-            npos
-        ));
-    }
-
-    let (bgp, bg) = blosum62_sorted();
-    let t2: Vec<f64> = trace.iter().map(|&t| t * t).collect();
+    let t2 = trace_squared(ali, trace)?;
     let sum_t2: f64 = t2.iter().sum();
-
-    // Step 1: pId and distTrace (SIMD + parallel over sequences)
-    let (pid, dist_trace) = compute_pid_and_dist_trace(ali, &t2, num_threads);
-
-    // Subset masks matching R: `pId > 0.6` and `pId > 0.8`
-    let mut is_cons = vec![0u8; n_seqs];
-    let mut n_cons = 0usize;
-    let mut n_very_cons = 0usize;
-    for s in 0..n_seqs {
-        let mut m = 0u8;
-        if pid[s] > 0.6 {
-            m |= 1;
-            n_cons += 1;
-        }
-        if pid[s] > 0.8 {
-            m |= 2;
-            n_very_cons += 1;
-        }
-        is_cons[s] = m;
-    }
-
-    // Step 2: Transpose alignment to column-major (for cache-local per-column passes)
-    // and compute occ_all, occ_cons, occ_verycons, plus global epistatic min2 distances in ONE pass per column!
-    let mut occ_all = vec![[0u32; 21]; npos];
-    let mut occ_cons = vec![[0u32; 21]; npos];
-    let mut occ_very_cons = vec![[0u32; 21]; npos];
-    // pred_epi_raw[j][a] = f64::NAN if NA, else min-dist
-    let mut pred_epi_cols = vec![[f64::NAN; 20]; npos];
-
-    let threads = num_threads.max(1).min(npos.max(1));
-    let ali_data = &ali.data;
+    let (bgp, bg) = blosum62_sorted();
     let wt = &ali.wt;
-    let is_cons_ref = &is_cons;
-    let dist_ref = &dist_trace;
+    let occ_all = &stats.occ_all;
+    let n_cons = stats.n_cons;
+    let n_very_cons = stats.n_very_cons;
 
-    let process_col_chunk = |j_start: usize,
-                             oa: &mut [[u32; 21]],
-                             oc: &mut [[u32; 21]],
-                             ov: &mut [[u32; 21]],
-                             pe: &mut [[f64; 20]]| {
-        let cols = oa.len();
-        // Process in strips of up to 32 columns for L1 cache locality while reading ali row-by-row
-        let mut cnt = vec![[0u32; 20]; cols];
-        let mut min1 = vec![[f64::INFINITY; 20]; cols];
-        let mut min2 = vec![[f64::INFINITY; 20]; cols];
-
-        // Sequence 0 (query)
-        let row0 = &ali_data[0..npos];
-        let m0 = is_cons_ref[0];
-        for c in 0..cols {
-            let sym = row0[j_start + c] as usize;
-            oa[c][sym] += 1;
-            if (m0 & 1) != 0 {
-                oc[c][sym] += 1;
-            }
-            if (m0 & 2) != 0 {
-                ov[c][sym] += 1;
-            }
-        }
-
-        // Sequences 1..n_seqs
-        for s in 1..n_seqs {
-            let row = &ali_data[s * npos..(s + 1) * npos];
-            let m = is_cons_ref[s];
-            let d = dist_ref[s - 1];
-            for c in 0..cols {
-                let sym = row[j_start + c] as usize;
-                oa[c][sym] += 1;
-                if (m & 1) != 0 {
-                    oc[c][sym] += 1;
-                }
-                if (m & 2) != 0 {
-                    ov[c][sym] += 1;
-                }
-                if sym < 20 {
-                    cnt[c][sym] += 1;
-                    let m1 = min1[c][sym];
-                    if d < m1 {
-                        min2[c][sym] = m1;
-                        min1[c][sym] = d;
-                    } else if d < min2[c][sym] {
-                        min2[c][sym] = d;
-                    }
-                }
-            }
-        }
-
-        // Finalize findMinDist(sortedDist, thresh) per column
-        for c in 0..cols {
-            let wt_aa = wt[j_start + c] as usize;
-            for a in 0..20 {
-                if a == wt_aa {
-                    pe[c][a] = 0.0;
-                } else if cnt[c][a] < 2 {
-                    pe[c][a] = f64::NAN;
+    // findMinDist(sortedDist, thresh) per column; NaN = NA
+    let mut pred_epi_cols = vec![[f64::NAN; 20]; npos];
+    for j in 0..npos {
+        let wt_aa = wt[j] as usize;
+        for a in 0..20 {
+            pred_epi_cols[j][a] = if a == wt_aa {
+                0.0
+            } else if stats.cnt[j][a] < 2 {
+                f64::NAN
+            } else {
+                let m1 = stats.min1[j][a];
+                let m2 = stats.min2[j][a];
+                if m1 == 0.0 {
+                    0.0
+                } else if (m2 - m1) <= thresh {
+                    m1
                 } else {
-                    let m1 = min1[c][a];
-                    let m2 = min2[c][a];
-                    if m1 == 0.0 {
-                        pe[c][a] = 0.0;
-                    } else if (m2 - m1) <= thresh {
-                        pe[c][a] = m1;
-                    } else {
-                        pe[c][a] = m2;
-                    }
+                    m2
                 }
-            }
+            };
         }
-    };
-
-    if threads == 1 || npos < 32 {
-        process_col_chunk(
-            0,
-            &mut occ_all,
-            &mut occ_cons,
-            &mut occ_very_cons,
-            &mut pred_epi_cols,
-        );
-    } else {
-        let chunk = (npos + threads - 1) / threads;
-        thread::scope(|sc| {
-            for (tid, (((oa, oc), ov), pe)) in occ_all
-                .chunks_mut(chunk)
-                .zip(occ_cons.chunks_mut(chunk))
-                .zip(occ_very_cons.chunks_mut(chunk))
-                .zip(pred_epi_cols.chunks_mut(chunk))
-                .enumerate()
-            {
-                let j_start = tid * chunk;
-                sc.spawn(move || {
-                    process_col_chunk(j_start, oa, oc, ov, pe);
-                });
-            }
-        });
     }
 
     // Step 3: PSSMs (all, 60%, 80%) and gap fractions
-    let pssm_all = compute_pssm_from_occ(&occ_all, n_seqs, npos, &bgp, &bg);
-    let pssm_60 = compute_pssm_from_occ(&occ_cons, n_cons, npos, &bgp, &bg);
-    let pssm_80 = compute_pssm_from_occ(&occ_very_cons, n_very_cons, npos, &bgp, &bg);
+    let pssm_all = compute_pssm_from_occ(occ_all, n_seqs, npos, &bgp, &bg);
+    let pssm_60 = compute_pssm_from_occ(&stats.occ_cons, n_cons, npos, &bgp, &bg);
+    let pssm_80 = compute_pssm_from_occ(&stats.occ_very_cons, n_very_cons, npos, &bgp, &bg);
 
     let mut gap_frac = vec![0.0f64; npos];
     for j in 0..npos {

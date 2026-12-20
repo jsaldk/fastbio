@@ -1,3 +1,4 @@
+pub mod cuda;
 pub mod engine;
 pub mod io;
 pub mod tables;
@@ -75,4 +76,75 @@ mod tests {
         assert!((v_combi[1] - (m1[g * npos + 0] + m1[g * npos + 4])).abs() < 1e-12);
         assert_eq!(aa_to_idx(b'-'), GAP_IDX);
     }
+
+    /// Deterministic random alignment with duplicated rows (exercises min1 == min2 ties).
+    fn random_alignment(n_seqs: usize, npos: usize, seed: u64) -> (Alignment, Vec<f64>) {
+        let mut s = seed;
+        let mut next = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 33) as u32
+        };
+        let mut data = Vec::with_capacity(n_seqs * npos);
+        let query: Vec<u8> = (0..npos).map(|_| (next() % 20) as u8).collect();
+        data.extend_from_slice(&query);
+        for k in 1..n_seqs {
+            if k % 7 == 0 {
+                let prev = data[(k - 1) * npos..k * npos].to_vec();
+                data.extend_from_slice(&prev);
+                continue;
+            }
+            for j in 0..npos {
+                let r = next() % 100;
+                data.push(if r < 60 { query[j] } else if r < 70 { GAP_IDX } else { (next() % 20) as u8 });
+            }
+        }
+        let trace: Vec<f64> = (0..npos).map(|_| (next() % 1000) as f64 / 97.0).collect();
+        let ali = Alignment { prot: "RND".into(), n_seqs, npos, data, wt: query };
+        (ali, trace)
+    }
+
+    #[test]
+    fn test_column_stats_identical_across_simd_levels_and_threads() {
+        use super::engine::{column_stats_cpu, trace_squared, CpuSimd};
+        for &(n, l) in &[(1usize, 5usize), (2, 70), (300, 129), (5000, 263)] {
+            let (ali, trace) = random_alignment(n, l, n as u64 * 31 + l as u64);
+            let t2 = trace_squared(&ali, &trace).unwrap();
+            let reference = column_stats_cpu(&ali, &t2, 1, CpuSimd::Scalar);
+            for simd in [CpuSimd::detect(), CpuSimd::Avx2, CpuSimd::Scalar] {
+                if simd != CpuSimd::Scalar && CpuSimd::detect() == CpuSimd::Scalar {
+                    continue;
+                }
+                if simd == CpuSimd::Avx2 && !std::arch::is_x86_feature_detected!("avx2") {
+                    continue;
+                }
+                for threads in [1, 3, 8] {
+                    let st = column_stats_cpu(&ali, &t2, threads, simd);
+                    assert!(st == reference, "n={n} l={l} {simd:?} t={threads}");
+                }
+            }
+        }
+    }
+
+    /// GPU == CPU bit for bit when a CUDA backend is available (`GEMME_FAST_CUDA_DIR` or next to
+    /// the test binary); silently skipped otherwise.
+    #[test]
+    fn test_cuda_column_stats_equal_cpu_when_available() {
+        use super::cuda::Gpu;
+        use super::engine::{column_stats_cpu, trace_squared, CpuSimd};
+        let gpu = match Gpu::load(0) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping CUDA parity test: {e}");
+                return;
+            }
+        };
+        for &(n, l) in &[(1usize, 5usize), (2, 70), (300, 129), (20000, 263)] {
+            let (ali, trace) = random_alignment(n, l, n as u64 + 3);
+            let t2 = trace_squared(&ali, &trace).unwrap();
+            let cpu = column_stats_cpu(&ali, &t2, 4, CpuSimd::detect());
+            let (g, _) = gpu.column_stats(&ali, &t2).unwrap();
+            assert!(g == cpu, "GPU != CPU for n={n} l={l}");
+        }
+    }
 }
+

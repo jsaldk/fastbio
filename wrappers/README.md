@@ -8,13 +8,13 @@ These lightweight, portable shims expose the **exact command-line syntax of the 
 | `wrappers/mafft` | `mafft [--localpair --maxiterate 1000] [--thread N] in.fa > out.fa` | `mafft-fast` |
 | `wrappers/famsa` | Identical natively (`famsa -v input.fasta output.aln`) | `famsa-fast` |
 | `wrappers/plmc` | Identical natively (`plmc -le 16.0 -lh 0.01 -m 100 -g -c out.ec msa.a3m`) | `plmc-cuda` |
-| `wrappers/gemme` | `gemme <msa.fasta> [--jet-res <trace.res>] [-t N]` | `gemme-fast` |
+| `wrappers/gemme` | `gemme <msa.fasta> [-r input -f <msa.fasta>] [-m muts.txt] [--jet-res <trace.res>] [-t N] [--device auto\|cuda\|cpu]` | `gemme-fast` |
 | `wrappers/catapro` | `catapro -inp_fpath in.csv -model_dpath dir -batch_size 64 -device cuda:0 -out_fpath out.csv` | `catapro-fast` |
 | `wrappers/grasp` | `grasp predict ...` | `grasp-fast` |
 | `wrappers/enzymm` | Identical natively (`enzymm -i prot.pdb -o out.tsv ...`) | `enzymm-fast` |
 | `wrappers/allmetal3d` | `allmetal3d -i prot.pdb -a all -m fast -c "A10" -r 8.0 -t 7.0 -p 0.25 -b 4 -o out/` | `allmetal3d-fast` |
 | `wrappers/squidly` | `squidly run in.fasta esm2_t36_3B_UR50D [out_dir] [run_name]` | `squidly-fast` |
-| `wrappers/fieldtools` | `fieldtools -nc traj.nc -prmtop top.parm7 -bond :40@C7_:40@O71` | `fieldtools-fast` |
+| `wrappers/fieldtools` | `fieldtools -nc traj.nc -parm top.parm7 -target targets.dat [-exclude_atoms ex.dat] -out f.pkl [-energy_out e.pkl] [--device auto\|cuda\|cpu]` | `fieldtools-fast` |
 | `wrappers/kraken2`, `wrappers/classify` | `kraken2 --db DB --threads 16 --report r.kreport --output o.kraken [--paired] reads.fq` (also the bare `classify` executable) | `kraken2-fast` |
 | `wrappers/prodigal` | `prodigal -i genome.fna -o genes.gbk -a proteins.faa -d genes.fna [-p meta] [-f gff]` | `prodigal-fast` |
 | `wrappers/FastTree`, `wrappers/FastTreeMP` | `FastTree -lg -gamma aln.fa > tree.nwk` (FastTreeMP: set `OMP_NUM_THREADS`) | `fasttree-fast` |

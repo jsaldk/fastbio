@@ -164,6 +164,8 @@ def parse_args():
     parser.add_argument("-f", "--fastaFile", default="", help="fasta file")
     parser.add_argument("--jet-res", default="", help="precomputed <prot>_jet.res (skips Java JET)")
     parser.add_argument("-t", "--threads", type=int, default=0, help="worker threads for gemme-fast")
+    parser.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"],
+                        help="gemme-fast compute device (results are identical on all devices)")
     args = parser.parse_args()
     if not args.jet_res:
         check_argument_groups(parser, vars(args), "--retrievingMethod", ["--blastFile", "--fastaFile"])
@@ -192,6 +194,8 @@ def main():
         cmd += ["-m", args.mutations]
     if args.threads > 0:
         cmd += ["-t", str(args.threads)]
+    if args.device != "auto":
+        cmd += ["--device", args.device]
     subprocess.check_call(cmd)
 
     if not args.jet_res:

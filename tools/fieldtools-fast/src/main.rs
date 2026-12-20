@@ -1,9 +1,12 @@
+mod cuda;
 mod kernel;
 mod output;
+mod simd;
 mod topology;
 mod trajectory;
 
-use kernel::{compute_fields, Precision};
+use cuda::FieldGpu;
+use kernel::{compute_fields, Backend, Precision};
 use output::{write_results, OutputFormat};
 use std::env;
 use std::path::PathBuf;
@@ -32,6 +35,8 @@ fn print_usage() {
     println!("|-t / --threads  : Optional: Number of CPU worker threads                              [default auto        ]|");
     println!("|--precision     : Optional: fp64 (exact reference, default) or fp32                   [default fp64        ]|");
     println!("|--format        : Optional: auto|pkl|json|tsv|csv                                     [default auto        ]|");
+    println!("|--device        : Optional: auto|cuda|cpu (auto = CUDA for large jobs if available)   [default auto        ]|");
+    println!("|--gpu           : Optional: CUDA device index                                         [default 0           ]|");
     println!("|------------------------------------------------------------------------------------------------------------|");
 }
 
@@ -63,6 +68,29 @@ struct CliArgs {
     threads: usize,
     precision: Precision,
     format: OutputFormat,
+    device: Device,
+    gpu_id: i32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Device {
+    Auto,
+    Cuda,
+    Cpu,
+}
+
+/// `--device auto` cost model. Creating a CUDA context costs ~0.5 s per process and the CPU
+/// SIMD kernels are fast, so the GPU is only picked when the CPU field pass is predicted to take
+/// longer than this many seconds.
+const AUTO_GPU_MIN_CPU_SECONDS: f64 = 1.0;
+/// Measured single-core CPU cost per (frame, target, atom) term, field + energy (AVX2 / AVX-512).
+const CPU_SECONDS_PER_PAIR: f64 = 2.5e-9;
+
+/// Predicted CPU seconds of the field pass on `threads` threads (capped by the CPUs this process
+/// may actually run on, e.g. under `taskset` or a cgroup quota).
+fn predicted_cpu_seconds(pairs: usize, threads: usize) -> f64 {
+    let usable = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    pairs as f64 * CPU_SECONDS_PER_PAIR / threads.min(usable).max(1) as f64
 }
 
 fn parse_args() -> CliArgs {
@@ -88,6 +116,8 @@ fn parse_args() -> CliArgs {
     let mut threads: Option<usize> = None;
     let mut precision = Precision::Fp64;
     let mut format = OutputFormat::Auto;
+    let mut device = Device::Auto;
+    let mut gpu_id = 0i32;
 
     let mut i = 1;
     while i < args.len() {
@@ -168,6 +198,23 @@ fn parse_args() -> CliArgs {
                     }
                 };
             }
+            "--device" => {
+                device = match val.to_ascii_lowercase().as_str() {
+                    "auto" => Device::Auto,
+                    "cuda" | "gpu" => Device::Cuda,
+                    "cpu" => Device::Cpu,
+                    _ => {
+                        eprintln!("Error! Invalid --device '{}': expected auto, cuda or cpu", val);
+                        process::exit(1);
+                    }
+                };
+            }
+            "--gpu" => {
+                gpu_id = val.parse::<i32>().unwrap_or_else(|_| {
+                    eprintln!("Error! Invalid --gpu index: {}", val);
+                    process::exit(1);
+                });
+            }
             _ => {
                 eprintln!("Error! {} not a valid option.", flag);
                 print_usage();
@@ -231,12 +278,37 @@ fn parse_args() -> CliArgs {
         threads: threads.unwrap_or(default_threads).max(1),
         precision,
         format,
+        device,
+        gpu_id,
     }
 }
 
 fn main() {
     let t0 = Instant::now();
     let cli = parse_args();
+
+    // Create the CUDA context on a helper thread while the inputs are parsed. In auto mode only
+    // when the cost model predicts a long CPU pass (trajectory size ~ 12 bytes per frame-atom).
+    let traj_bytes = std::fs::metadata(&cli.nc).map(|m| m.len() as usize).unwrap_or(0);
+    let n_target_lines = std::fs::read_to_string(&cli.target)
+        .map(|t| t.lines().filter(|l| !l.trim().is_empty()).count())
+        .unwrap_or(1);
+    let early_gpu = match cli.device {
+        Device::Cpu => false,
+        Device::Cuda => true,
+        Device::Auto => {
+            predicted_cpu_seconds(traj_bytes / 12 * n_target_lines.max(1), cli.threads) >= AUTO_GPU_MIN_CPU_SECONDS
+        }
+    };
+    let gpu_id = cli.gpu_id;
+    let gpu_init = if early_gpu {
+        Some(std::thread::spawn(move || {
+            let t = Instant::now();
+            FieldGpu::load(gpu_id).map(|g| (g, t.elapsed().as_secs_f64()))
+        }))
+    } else {
+        None
+    };
 
     let mut topo = Topology::load(&cli.parm).unwrap_or_else(|e| {
         eprintln!("Topology error: {}", e);
@@ -249,7 +321,7 @@ fn main() {
         None
     };
 
-    let traj = Trajectory::load(&cli.nc, keep_mask.as_deref()).unwrap_or_else(|e| {
+    let traj = Trajectory::load(&cli.nc, keep_mask.as_deref(), cli.threads).unwrap_or_else(|e| {
         eprintln!("Trajectory error: {}", e);
         process::exit(1);
     });
@@ -286,17 +358,93 @@ fn main() {
         None
     };
 
-    let results = compute_fields(
-        &topo,
-        &traj,
-        &targets,
-        &cli.solvent,
-        qm_data.as_ref(),
-        cli.energy_out.is_some(),
-        cli.precision,
-        cli.threads,
-    );
+    // auto: the context was only created when the cost model predicted a long CPU pass; once it
+    // exists, using it is the faster choice.
+    let want_gpu = cli.device != Device::Cpu;
+    let gpu = match gpu_init {
+        Some(h) => match h.join().unwrap_or_else(|_| Err("CUDA init thread panicked".into())) {
+            Ok(g) => Some(g),
+            Err(e) if cli.device == Device::Cuda => {
+                eprintln!("Error! --device cuda: no usable CUDA backend: {}", e);
+                process::exit(1);
+            }
+            Err(e) => {
+                if cli.verbose {
+                    eprintln!("fieldtools-fast: CUDA unavailable, using CPU ({})", e);
+                }
+                None
+            }
+        },
+        None => None,
+    };
 
+    let t_compute = Instant::now();
+    let mut results = None;
+    if let (true, Some((g, init_s))) = (want_gpu, gpu.as_ref()) {
+        match compute_fields(
+            &topo,
+            &traj,
+            &targets,
+            &cli.solvent,
+            qm_data.as_ref(),
+            cli.energy_out.is_some(),
+            cli.precision,
+            Backend::Cuda(g),
+        ) {
+            Ok(r) => {
+                if cli.verbose {
+                    eprintln!(
+                        "fieldtools-fast: device cuda ({}, {} SMs, {:.0} GiB, {}) init {:.3}s, GPU {:.3} ms, device buffers {:.1} MiB",
+                        g.name,
+                        g.sm_count,
+                        g.total_mem as f64 / (1u64 << 30) as f64,
+                        g.lib,
+                        init_s,
+                        g.last_ms.get(),
+                        g.last_device_bytes() as f64 / 1048576.0
+                    );
+                }
+                results = Some(r);
+            }
+            Err(e) if cli.device == Device::Cuda => {
+                eprintln!("Error! CUDA field computation failed: {}", e);
+                process::exit(1);
+            }
+            Err(e) => {
+                if cli.verbose {
+                    eprintln!("fieldtools-fast: CUDA failed ({}), falling back to CPU", e);
+                }
+            }
+        }
+    }
+    let results = match results {
+        Some(r) => r,
+        None => {
+            if cli.verbose {
+                eprintln!(
+                    "fieldtools-fast: device cpu ({}, {} threads)",
+                    simd::SimdBackend::detect().name(),
+                    cli.threads
+                );
+            }
+            compute_fields(
+                &topo,
+                &traj,
+                &targets,
+                &cli.solvent,
+                qm_data.as_ref(),
+                cli.energy_out.is_some(),
+                cli.precision,
+                Backend::Cpu { threads: cli.threads },
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("Error! {}", e);
+                process::exit(1);
+            })
+        }
+    };
+    let compute_s = t_compute.elapsed().as_secs_f64();
+    drop(gpu);
     write_results(
         &cli.out,
         &results.target_names,
@@ -325,12 +473,12 @@ fn main() {
 
     if cli.verbose {
         eprintln!(
-            "fieldtools-fast: {} frames, {} atoms, {} targets, {} components, {} threads, done in {:.3} ms",
+            "fieldtools-fast: {} frames, {} atoms, {} targets, {} components; fields {:.3} ms, done in {:.3} ms",
             traj.frames.len(),
             topo.n_atoms(),
             targets.len(),
             results.component_names.len(),
-            cli.threads,
+            compute_s * 1000.0,
             t0.elapsed().as_secs_f64() * 1000.0
         );
     }
@@ -379,7 +527,7 @@ mod tests {
             },
         ];
         let solvent = vec!["WAT".to_string()];
-        let res = compute_fields(&topo, &traj, &targets, &solvent, None, true, Precision::Fp64, 2);
+        let res = compute_fields(&topo, &traj, &targets, &solvent, None, true, Precision::Fp64, Backend::Cpu { threads: 2 }).unwrap();
 
         // Vector field at Center: exact f64 distance from stored f32 coordinate
         let dx_v = ((1.0_f32 + bohr) as f64) - 1.0;

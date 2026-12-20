@@ -64,10 +64,9 @@ if [ "$CPU_ONLY" -eq 0 ] && command -v nvcc >/dev/null 2>&1; then
       enzymm-fast)    build_cuda enzymm-fast    enzymm_cuda.cu    libenzymm_cuda.so    "" ;;
       allmetal3d-fast) build_cuda allmetal3d-fast am3d_cuda.cu    liballmetal3d_cuda.so "-std=c++17" ;;
       squidly-fast)   build_cuda squidly-fast   esm2_cuda.cu      libsquidly_cuda.so   "-std=c++17 -lcublasLt -lcublas" ;;
-      kraken2-fast|prodigal-fast|fasttree-fast|emboss-align-fast|hmmer-fast)
+      kraken2-fast|prodigal-fast|fasttree-fast|emboss-align-fast|hmmer-fast|gemme-fast|fieldtools-fast)
         echo "  tools/$tool/scripts/build_cuda.sh -> $DIST_BIN"
         bash "$ROOT/tools/$tool/scripts/build_cuda.sh" "$DIST_BIN" ;;
-      fieldtools-fast|gemme-fast) ;;
     esac
   done
 else

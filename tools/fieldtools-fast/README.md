@@ -1,49 +1,109 @@
 # fieldtools-fast
 
-> **Original Tool:** [FieldTools](https://github.com/bunzela/FieldTools)
-> **Original Authors:** H. Jabeen, A. Bunzel, et al. (`bunzela`)
-> **Paper:** H. Jabeen et al., *bioRxiv* (2023)
-> **Upstream License:** MIT License
+> **Original Tool:** [FieldTools](https://github.com/bunzela/FieldTools) (`FieldTools.py`, electric fields from MD trajectories)  
+> **Original Authors:** H. Adrian Bunzel (`bunzela`) and co-authors  
+> **Paper:** Jabeen H, Beer M, Spencer J, van der Kamp MW, Bunzel HA, Mulholland AJ. *Electric Fields Are a Key Determinant of Carbapenemase Activity in Class A β-Lactamases*. *ACS Catalysis*, 2024. <https://doi.org/10.1021/acscatal.3c05302> (preprint: *bioRxiv* 2023, <https://doi.org/10.1101/2023.11.04.565607>)  
+> **Upstream License:** MIT License  
 >
 > *This native implementation is provided purely for convenience and runtime speed — all scientific credit belongs to the original authors 🙏. Please cite their paper!*
 
-Clean-room pure Rust + runtime-dispatched AVX2+FMA / scalar SIMD rewrite of `FieldTools.py` for electric field and electrostatic potential energy analysis along MD trajectories, with **zero Python and zero external crate dependencies**.
+---
 
-## Performance & Memory (CPU — AMD EPYC 7452)
+`fieldtools-fast` is a clean-room Rust rewrite of `FieldTools.py`: electric fields (and, with
+`-energy_out`, electrostatic potential energies) at atoms or along bonds, per residue, solvent
+group, protein and total, for every frame of an MD trajectory. It runs on the CPU (AVX-512 /
+AVX2+FMA / scalar, picked at run time) or on an NVIDIA GPU (CUDA 13 or CUDA 12, loaded with
+`dlopen`). The GPU and CPU give **byte-identical output files**.
 
-| Workload | Mode | Speedup | Wall Time (Before -> After) | Peak RAM (Before -> After) | Numerical Parity |
-|---|---|---:|---|---|---|
-| KPC (`10 frames`, `43,647 atoms`, `2 targets`, `-energy_out`) | CPU (`fp64`) | **365x** | `14.20s -> 0.039s` | `108.5 MB -> 19.3 MB` | `r = 0.999999999990`, `max_abs = 2.19e-3` (upstream `TIP4P=False` accumulates in `f32`; Rust `fp64` eliminates `2.6e-3` MV/cm `f32` cancellation) |
-| KPC (`10 frames`, `-TIP4P True`, `33,719 atoms`) | CPU (`fp64`) | **292x** | `12.26s -> 0.042s` | `193.4 MB -> 18.4 MB` | `r = 1.000000000000000`, `max_abs = 3.06e-12` (12-digit exact parity) |
-| KPC (`10 frames`, custom `-exclude_atoms`) | CPU (`fp64`) | **271x** | `11.39s -> 0.042s` | `108.2 MB -> 19.3 MB` | `r = 0.999999999994`, `max_abs = 2.21e-3` |
-| KPC stress (`100 frames`, `52.4 MB` NetCDF3) | CPU (`fp64`) | — | `0.150s` (`32t`) / `0.153s` (`1t`) | `111.5 MB` | `1t == Nt == oversub == 0.000e+00`; `DCD == NC == 0.000e+00` |
+## Speed (Before → After)
 
-*Parity verified on the tested `KPC.nc`/`KPC.parm7` cases (default, `-energy_out`, `-TIP4P True`, custom `-exclude_atoms`, and DCD). `-use_qm_charges` is implemented with matching file parsing but was not benchmarked against an upstream QM-charge fixture.*
+Before = unmodified upstream `FieldTools.py` in its own Python environment (MDAnalysis, NumPy).
+Input: the upstream KPC example (`KPC.nc` + `KPC.parm7`, 43,647 atoms, 10 frames, 2 targets:
+one bond and one atom, with `-energy_out`), and a 1,000-frame stress trajectory made from it
+(the 10 frames cycled with 0.05 Å Gaussian jitter, fixed seed; 524 MB NetCDF). Wall time of the
+whole command, peak resident memory, median of 3–5 runs.
 
-## Features
+```text
+GPU  (NVIDIA RTX PRO 6000 Blackwell, 1 host core; --device cuda, FP64)
+Input          Upstream Python     fieldtools-fast    Speedup   Throughput        RAM (Py -> fast)      GPU memory
+KPC 10 fr      5.14 s              0.88 s             5.8x      11 frames/s       105 MB -> 119 MB      37 MiB buffers
+KPC 1000 fr    424.6 s             1.18 s             360x      847 frames/s      1236 MB -> 1038 MB    512 MiB buffers
 
-- **Zero external dependencies:** `ldd` links only `libc` and `libgcc_s`.
-- **Native formats:** Amber NetCDF3 (`CDF\x01` / `CDF\x02`), CHARMM/NAMD/OpenMM DCD, PDB, PQR, and Amber `.parm7`/`.prmtop` (with early-exit section parsing).
-- **Drop-in Pickle output:** writes standard Python Pickle v2 `.pkl` files (`dict[str, dict[str, list[float]]]`) directly from Rust with zero Python/NumPy dependency, plus optional `.json`, `.tsv`, `.csv`.
-- **Portable SIMD & cgroup-safe threading:** runtime CPUID-dispatched AVX2+FMA with scalar fallback and lock-free `std::thread::scope` work queue (zero spin-barrier livelock under `taskset -c 0 -t 8`).
+CPU  (Intel Xeon Platinum 8480C, AVX-512, 32 threads; --device cpu, same machine as the Python runs)
+KPC 10 fr      5.14 s              0.026 s            198x      385 frames/s      105 MB -> 18 MB       -
+KPC 1000 fr    424.6 s             0.140 s            3033x     7,140 frames/s    1236 MB -> 1020 MB    -
+KPC 1000 fr    424.6 s             0.508 s (1 thr)    836x      1,970 frames/s    1236 MB -> 1031 MB    -
+```
+
+* **Why the GPU row is slower than the CPU row.** The field arithmetic is small: 1,000 frames ×
+  43,647 atoms × 2 targets take 22–28 ms on 32 CPU threads and 95–145 ms on the GPU (mostly
+  copying 524 MB of coordinates). Creating the CUDA context takes 0.4–1.4 s per process. So
+  `--device auto` (the default) uses the GPU only when a cost model predicts the CPU field pass
+  to take over 1 s (about 400 M atom-frame-target terms per CPU core). On these inputs `auto`
+  runs on the CPU.
+* The trajectory is memory-mapped and decoded on all threads, so most of the remaining CPU time
+  is reading the file; the resident memory of the 1,000-frame runs is mostly that mapped file.
+* Upstream Python used several cores through NumPy (425 % CPU on the 10-frame run).
+* GPU timings were taken on a GPU node that gave the job a single CPU core; the Python baseline
+  ran on the Xeon machine. Single runs on shared nodes show the order of magnitude, not a tight
+  confidence interval.
+
+## Parity
+
+* **GPU == CPU, byte for byte.** Field and energy pickles are identical (`cmp`) between the CPU
+  path, the CUDA 13 library and the CUDA 12 library, for FP64 and `--precision fp32`, 10 and
+  1,000 frames, and `-TIP4P True`, on NVIDIA RTX PRO 6000 Blackwell (sm_120), NVIDIA L40 (sm_89)
+  and NVIDIA RTX A5000 (sm_86).
+* **CPU == CPU.** AVX-512, AVX2+FMA and scalar code give bit-identical sums (unit-tested on
+  random runs of 0 to 4,099 atoms), and 1, 7 and 32 threads give identical files. The outputs are
+  byte-identical to the previous CPU-only release.
+* **vs upstream Python.**
+  * `-TIP4P True` (upstream computes in FP64): max_abs **3.2e-12** MV/cm (fields) and 5.3e-12
+    kJ/mol (energies), Pearson r = 1.000000000000000.
+  * Default path: max_abs 2.2e-3 MV/cm (fields up to 203 MV/cm), r = 0.99999999999; on 1,000
+    frames max_abs 2.7e-3, r = 0.999999999993. Upstream keeps the coordinates in `float32` on
+    this path and accumulates there; `fieldtools-fast` uses FP64 throughout.
+
+How the GPU stays exact: the CPU sums each contiguous run of source atoms in a fixed order (4
+FP64 lanes, `(l0 + l1) + (l2 + l3)`, then the remaining atoms one by one; fused multiply-adds
+in the lanes, plain arithmetic in the tail). The GPU computes every atom's term in parallel
+with the same rounding steps (explicit round-to-nearest intrinsics, `--fmad=false`), then one
+thread per run adds the terms in exactly that order. Per-residue, protein, solvent and total
+aggregation runs on the host with the CPU code.
 
 ## Drop-In Usage
 
 ```bash
-fieldtools-fast \
-  -nc KPC.nc \
-  -parm KPC.parm7 \
-  -target field_target.dat \
-  -exclude_atoms exclude_mask.dat \
-  -out KPC_field.pkl \
-  -energy_out KPC_energy.pkl
+# Upstream syntax
+fieldtools-fast -nc KPC.nc -parm KPC.parm7 -target field_target.dat \
+  -exclude_atoms exclude_mask.dat -out KPC_field.pkl -energy_out KPC_energy.pkl
+
+# Device and threads
+fieldtools-fast ... --device cuda --gpu 0 -verbose True
+CUDA_VISIBLE_DEVICES="" fieldtools-fast ... --device auto -t 8
 ```
 
-Optional flags: `-TIP4P True`, `-solvent WAT,Na+,Cl-`, `-t <threads>`, `--precision fp64|fp32`, `--format auto|pkl|json|tsv|csv`, `-verbose True`.
+Optional flags: `-TIP4P True`, `-solvent WAT,Na+,Cl-`, `-t <threads>`, `--precision fp64|fp32`,
+`--format auto|pkl|json|tsv|csv`, `--device auto|cuda|cpu`, `--gpu <index>`, `-verbose True`
+(backend, CUDA library, init / GPU time and device memory on stderr). `--device cuda` fails with
+a clear message when no GPU is usable; `auto` falls back to the CPU.
 
-## Build
+Formats: Amber NetCDF3 (`CDF\x01` / `CDF\x02`), CHARMM/NAMD/OpenMM DCD, PDB, PQR, and Amber
+`.parm7`/`.prmtop`. Output pickles are standard Python pickle v2 (`dict[str, dict[str,
+list[float]]]`), written without Python. `-use_qm_charges` is implemented with matching file
+parsing but was not benchmarked against an upstream QM-charge fixture.
+
+The CUDA libraries are looked up in `$FIELDTOOLS_FAST_CUDA_DIR`, next to the binary, and in
+`../lib`; `libfieldtools_cuda.so` (CUDA 13) is tried first, then `libfieldtools_cuda_cu12.so`.
+
+## Requirements & Build
+
+The binary has no crate dependencies and links only `libc`, `libm` and `libgcc_s`. The CUDA
+libraries link the CUDA runtime statically and need only the NVIDIA driver at run time.
 
 ```bash
 cargo build --release
 cargo test --release
+# optional GPU backends: CUDA 13 (sm_75..sm_120 + compute_120 PTX), CUDA 12 (sm_75..sm_90 + compute_90 PTX)
+scripts/build_cuda.sh target/release [cuda13_root] [cuda12_root]
 ```

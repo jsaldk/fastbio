@@ -2,7 +2,10 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process;
 
-use gemme_fast::engine::run_gemme;
+use std::time::Instant;
+
+use gemme_fast::cuda::Gpu;
+use gemme_fast::engine::{column_stats_cpu, finish_gemme, trace_squared, CpuSimd};
 use gemme_fast::io::{
     read_fasta_alignment, read_jet_trace, read_mutations, write_conservation_table,
     write_matrix_20x_npos, write_named_vector,
@@ -26,6 +29,10 @@ fn print_usage() {
          \x20 --thresh <FLOAT>        Epistatic min-distance gap threshold (default: 5.0)\n\
          \x20 -t, --threads <N>       Number of worker threads (default: available CPUs)\n\
          \x20 --no-aux                Skip writing PSSM and conservation auxiliary tables\n\
+         \x20 --device <auto|cuda|cpu> Compute device (default: auto = CUDA for large alignments\n\
+         \x20                         when a GPU backend loads, else CPU; results are identical)\n\
+         \x20 --gpu <ID>              CUDA device index (default: 0)\n\
+         \x20 --verbose               Print backend and stage timings to stderr\n\
          \x20 -h, --help              Print help\n\
          \x20 -v, --version           Print version"
     );
@@ -42,6 +49,27 @@ fn default_threads() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
+}
+
+/// `--device auto` cost model. The CUDA backend's kernels take ~1 ms per 60 M alignment cells,
+/// but creating a CUDA context costs ~0.5 s per process, so the GPU only pays off when the CPU
+/// column pass is predicted to take longer than this many seconds.
+const AUTO_GPU_MIN_CPU_SECONDS: f64 = 1.0;
+/// Measured single-core CPU cost of the column pass per alignment cell (AVX2 / AVX-512 nodes).
+const CPU_SECONDS_PER_CELL: f64 = 4e-9;
+
+/// Predicted CPU seconds of the column pass on `threads` threads (capped by the CPUs this
+/// process may actually run on, e.g. under `taskset` or a cgroup quota).
+fn predicted_cpu_seconds(cells: usize, threads: usize) -> f64 {
+    let usable = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    cells as f64 * CPU_SECONDS_PER_CELL / threads.min(usable).max(1) as f64
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Device {
+    Auto,
+    Cuda,
+    Cpu,
 }
 
 fn main() {
@@ -68,6 +96,9 @@ fn run() -> Result<(), String> {
     let mut alphabet_spec = String::from("lz-bl.7");
     let mut num_threads = default_threads();
     let mut write_aux = true;
+    let mut device = Device::Auto;
+    let mut gpu_id = 0i32;
+    let mut verbose = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -158,6 +189,29 @@ fn run() -> Result<(), String> {
                 }
                 i += 1;
             }
+            "--device" => {
+                i += 1;
+                device = match args.get(i).map(|s| s.as_str()) {
+                    Some("auto") => Device::Auto,
+                    Some("cuda") | Some("gpu") => Device::Cuda,
+                    Some("cpu") => Device::Cpu,
+                    other => return Err(format!("invalid --device {:?}: expected auto, cuda or cpu", other)),
+                };
+                i += 1;
+            }
+            "--gpu" => {
+                i += 1;
+                gpu_id = args
+                    .get(i)
+                    .ok_or("--gpu requires a device index")?
+                    .parse::<i32>()
+                    .map_err(|e| format!("invalid --gpu: {}", e))?;
+                i += 1;
+            }
+            "--verbose" => {
+                verbose = true;
+                i += 1;
+            }
             "--no-aux" => {
                 write_aux = false;
                 i += 1;
@@ -168,8 +222,22 @@ fn run() -> Result<(), String> {
         }
     }
 
+    let t_start = Instant::now();
     let ali_p = ali_path.ok_or("missing required --ali <file>")?;
+    // Create the CUDA context on a helper thread while the alignment is parsed.
+    // In auto mode the FASTA size (about one byte per cell) predicts whether the GPU will be used.
+    let fasta_bytes = std::fs::metadata(&ali_p).map(|m| m.len() as usize).unwrap_or(0);
+    let big_input = predicted_cpu_seconds(fasta_bytes, num_threads) >= AUTO_GPU_MIN_CPU_SECONDS;
+    let gpu_init = if device == Device::Cpu || (device == Device::Auto && !big_input) {
+        None
+    } else {
+        Some(std::thread::spawn(move || {
+            let t = Instant::now();
+            Gpu::load(gpu_id).map(|g| (g, t.elapsed().as_secs_f64()))
+        }))
+    };
     let ali = read_fasta_alignment(&ali_p)?;
+    let t_read = t_start.elapsed().as_secs_f64();
     let prot = prot_override.unwrap_or_else(|| ali.prot.clone());
 
     let jet_p = jet_res_path.unwrap_or_else(|| out_dir.join(format!("{}_jet.res", prot)));
@@ -196,15 +264,62 @@ fn run() -> Result<(), String> {
         None => None,
     };
 
-    let res = run_gemme(
-        &ali,
-        &trace,
-        muts.as_deref(),
-        alpha,
-        &alphabet,
-        thresh,
-        num_threads,
-    )?;
+    let t2 = trace_squared(&ali, &trace)?;
+    // auto: the context was only created when the cost model predicted a long CPU pass; once it
+    // exists, using it is the faster choice.
+    let want_gpu = device != Device::Cpu;
+    let gpu = match gpu_init {
+        Some(h) => match h.join().map_err(|_| "CUDA init thread panicked".to_string())? {
+            Ok(g) => Some(g),
+            Err(e) if device == Device::Cuda => return Err(format!("--device cuda: no usable CUDA backend: {}", e)),
+            Err(e) => {
+                if verbose {
+                    eprintln!("gemme-fast: CUDA unavailable, using CPU ({})", e);
+                }
+                None
+            }
+        },
+        None => None,
+    };
+    let t_stats = Instant::now();
+    let mut stats = None;
+    if let (true, Some((g, init_s))) = (want_gpu, gpu.as_ref()) {
+        match g.column_stats(&ali, &t2) {
+            Ok((st, kernel_ms)) => {
+                if verbose {
+                    eprintln!(
+                        "gemme-fast: device cuda ({}, {} SMs, {}) init {:.3}s kernels {:.3}ms, device buffers {:.1} MiB",
+                        g.name,
+                        g.sm_count,
+                        g.lib,
+                        init_s,
+                        kernel_ms,
+                        g.last_device_bytes() as f64 / 1048576.0
+                    );
+                }
+                stats = Some(st);
+            }
+            Err(e) if device == Device::Cuda => return Err(format!("CUDA column statistics failed: {}", e)),
+            Err(e) => {
+                if verbose {
+                    eprintln!("gemme-fast: CUDA failed ({}), falling back to CPU", e);
+                }
+            }
+        }
+    }
+    let stats = match stats {
+        Some(st) => st,
+        None => {
+            let simd = CpuSimd::detect();
+            if verbose {
+                eprintln!("gemme-fast: device cpu ({}, {} threads)", simd.name(), num_threads);
+            }
+            column_stats_cpu(&ali, &t2, num_threads, simd)
+        }
+    };
+    let stats_s = t_stats.elapsed().as_secs_f64();
+    drop(gpu);
+    let res = finish_gemme(&ali, &trace, &stats, muts.as_deref(), alpha, &alphabet, thresh)?;
 
     std::fs::create_dir_all(&out_dir)
         .map_err(|e| format!("failed to create output dir {}: {}", out_dir.display(), e))?;
@@ -292,5 +407,15 @@ fn run() -> Result<(), String> {
         )?;
     }
 
+    if verbose {
+        eprintln!(
+            "gemme-fast: {} seqs x {} cols; read {:.3}s, column stats {:.3}s, total {:.3}s",
+            ali.n_seqs,
+            ali.npos,
+            t_read,
+            stats_s,
+            t_start.elapsed().as_secs_f64()
+        );
+    }
     Ok(())
 }

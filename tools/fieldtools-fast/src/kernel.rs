@@ -1,3 +1,5 @@
+use crate::cuda::FieldGpu;
+use crate::simd::{self, RunSums, SimdBackend, TargetGeom};
 use crate::topology::{QmChargesData, Target, Topology};
 use crate::trajectory::{Frame, Trajectory};
 use std::collections::HashMap;
@@ -31,10 +33,10 @@ pub struct ComponentSchema {
 
 /// Contiguous non-excluded slice of atoms belonging to the same component.
 #[derive(Debug, Clone, Copy)]
-struct AtomRun {
-    comp_idx: usize,
-    start: usize,
-    end: usize,
+pub struct AtomRun {
+    pub comp_idx: usize,
+    pub start: usize,
+    pub end: usize,
 }
 
 pub struct FieldResults {
@@ -119,647 +121,116 @@ fn build_target_runs(schema: &ComponentSchema, excluded: &[bool]) -> Vec<AtomRun
     runs
 }
 
-// ============================================================================
-// Runtime-dispatched SIMD inner kernels (AVX-512 / AVX2+FMA / Scalar)
-// ============================================================================
-
-#[inline(always)]
-fn point_run_scalar_fp64(
-    xs: &[f32],
-    ys: &[f32],
-    zs: &[f32],
-    qs: &[f64],
-    tx: f64,
-    ty: f64,
-    tz: f64,
-    calc_energy: bool,
-    target_q: f64,
-) -> (f64, f64) {
-    let mut sum_f = 0.0f64;
-    let mut sum_e = 0.0f64;
-    let n = xs.len();
-    if !calc_energy {
-        for i in 0..n {
-            let dx = (xs[i] as f64) - tx;
-            let dy = (ys[i] as f64) - ty;
-            let dz = (zs[i] as f64) - tz;
-            let r2 = dx * dx + dy * dy + dz * dz;
-            sum_f += qs[i] / r2;
-        }
-        (-K_FIELD * sum_f, 0.0)
-    } else {
-        for i in 0..n {
-            let dx = (xs[i] as f64) - tx;
-            let dy = (ys[i] as f64) - ty;
-            let dz = (zs[i] as f64) - tz;
-            let r2 = dx * dx + dy * dy + dz * dz;
-            let r = r2.sqrt();
-            let q = qs[i];
-            sum_f += q / r2;
-            sum_e += q / r;
-        }
-        (-K_FIELD * sum_f, K_ENERGY * target_q * sum_e)
-    }
-}
-
-#[inline(always)]
-fn vector_run_scalar_fp64(
-    xs: &[f32],
-    ys: &[f32],
-    zs: &[f32],
-    qs: &[f64],
-    tx: f64,
-    ty: f64,
-    tz: f64,
-    vx: f64,
-    vy: f64,
-    vz: f64,
-) -> f64 {
-    let mut sum_f = 0.0f64;
-    let n = xs.len();
-    for i in 0..n {
-        let dx = (xs[i] as f64) - tx;
-        let dy = (ys[i] as f64) - ty;
-        let dz = (zs[i] as f64) - tz;
-        let r2 = dx * dx + dy * dy + dz * dz;
-        let r = r2.sqrt();
-        let dot = dx * vx + dy * vy + dz * vz;
-        sum_f += qs[i] * dot / (r2 * r);
-    }
-    -K_FIELD * sum_f
-}
-
-#[inline(always)]
-fn point_run_scalar_fp32(
-    xs: &[f32],
-    ys: &[f32],
-    zs: &[f32],
-    qs: &[f32],
-    tx: f32,
-    ty: f32,
-    tz: f32,
-    calc_energy: bool,
-    target_q: f64,
-) -> (f64, f64) {
-    let mut sum_f = 0.0f64;
-    let mut sum_e = 0.0f64;
-    let n = xs.len();
-    if !calc_energy {
-        for i in 0..n {
-            let dx = xs[i] - tx;
-            let dy = ys[i] - ty;
-            let dz = zs[i] - tz;
-            let r2 = dx * dx + dy * dy + dz * dz;
-            sum_f += (qs[i] / r2) as f64;
-        }
-        (-K_FIELD * sum_f, 0.0)
-    } else {
-        for i in 0..n {
-            let dx = xs[i] - tx;
-            let dy = ys[i] - ty;
-            let dz = zs[i] - tz;
-            let r2 = dx * dx + dy * dy + dz * dz;
-            let r = r2.sqrt();
-            let q = qs[i];
-            sum_f += (q / r2) as f64;
-            sum_e += (q / r) as f64;
-        }
-        (-K_FIELD * sum_f, K_ENERGY * target_q * sum_e)
-    }
-}
-
-#[inline(always)]
-fn vector_run_scalar_fp32(
-    xs: &[f32],
-    ys: &[f32],
-    zs: &[f32],
-    qs: &[f32],
-    tx: f32,
-    ty: f32,
-    tz: f32,
-    vx: f32,
-    vy: f32,
-    vz: f32,
-) -> f64 {
-    let mut sum_f = 0.0f64;
-    let n = xs.len();
-    for i in 0..n {
-        let dx = xs[i] - tx;
-        let dy = ys[i] - ty;
-        let dz = zs[i] - tz;
-        let r2 = dx * dx + dy * dy + dz * dz;
-        let r = r2.sqrt();
-        let dot = dx * vx + dy * vy + dz * vz;
-        sum_f += (qs[i] * dot / (r2 * r)) as f64;
-    }
-    -K_FIELD * sum_f
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn point_run_avx2_fp64(
-    xs: &[f32],
-    ys: &[f32],
-    zs: &[f32],
-    qs: &[f64],
-    tx: f64,
-    ty: f64,
-    tz: f64,
-    calc_energy: bool,
-    target_q: f64,
-) -> (f64, f64) {
-    use std::arch::x86_64::*;
-    let n = xs.len();
-    let vtx = _mm256_set1_pd(tx);
-    let vty = _mm256_set1_pd(ty);
-    let vtz = _mm256_set1_pd(tz);
-    let mut acc_f = _mm256_setzero_pd();
-    let mut acc_e = _mm256_setzero_pd();
-
-    let mut i = 0usize;
-    let xp = xs.as_ptr();
-    let yp = ys.as_ptr();
-    let zp = zs.as_ptr();
-    let qp = qs.as_ptr();
-
-    if !calc_energy {
-        while i + 4 <= n {
-            let x4 = _mm256_cvtps_pd(_mm_loadu_ps(xp.add(i)));
-            let y4 = _mm256_cvtps_pd(_mm_loadu_ps(yp.add(i)));
-            let z4 = _mm256_cvtps_pd(_mm_loadu_ps(zp.add(i)));
-            let q4 = _mm256_loadu_pd(qp.add(i));
-
-            let dx = _mm256_sub_pd(x4, vtx);
-            let dy = _mm256_sub_pd(y4, vty);
-            let dz = _mm256_sub_pd(z4, vtz);
-            let r2 = _mm256_fmadd_pd(dz, dz, _mm256_fmadd_pd(dy, dy, _mm256_mul_pd(dx, dx)));
-            acc_f = _mm256_add_pd(acc_f, _mm256_div_pd(q4, r2));
-            i += 4;
-        }
-    } else {
-        while i + 4 <= n {
-            let x4 = _mm256_cvtps_pd(_mm_loadu_ps(xp.add(i)));
-            let y4 = _mm256_cvtps_pd(_mm_loadu_ps(yp.add(i)));
-            let z4 = _mm256_cvtps_pd(_mm_loadu_ps(zp.add(i)));
-            let q4 = _mm256_loadu_pd(qp.add(i));
-
-            let dx = _mm256_sub_pd(x4, vtx);
-            let dy = _mm256_sub_pd(y4, vty);
-            let dz = _mm256_sub_pd(z4, vtz);
-            let r2 = _mm256_fmadd_pd(dz, dz, _mm256_fmadd_pd(dy, dy, _mm256_mul_pd(dx, dx)));
-            let r = _mm256_sqrt_pd(r2);
-            acc_f = _mm256_add_pd(acc_f, _mm256_div_pd(q4, r2));
-            acc_e = _mm256_add_pd(acc_e, _mm256_div_pd(q4, r));
-            i += 4;
-        }
-    }
-
-    let mut tmp_f = [0.0f64; 4];
-    _mm256_storeu_pd(tmp_f.as_mut_ptr(), acc_f);
-    let mut sum_f = (tmp_f[0] + tmp_f[1]) + (tmp_f[2] + tmp_f[3]);
-
-    let mut sum_e = 0.0f64;
-    if calc_energy {
-        let mut tmp_e = [0.0f64; 4];
-        _mm256_storeu_pd(tmp_e.as_mut_ptr(), acc_e);
-        sum_e = (tmp_e[0] + tmp_e[1]) + (tmp_e[2] + tmp_e[3]);
-    }
-
-    while i < n {
-        let dx = (*xp.add(i) as f64) - tx;
-        let dy = (*yp.add(i) as f64) - ty;
-        let dz = (*zp.add(i) as f64) - tz;
-        let r2 = dx * dx + dy * dy + dz * dz;
-        let q = *qp.add(i);
-        sum_f += q / r2;
-        if calc_energy {
-            sum_e += q / r2.sqrt();
-        }
-        i += 1;
-    }
-
-    (
-        -K_FIELD * sum_f,
-        if calc_energy { K_ENERGY * target_q * sum_e } else { 0.0 },
-    )
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn vector_run_avx2_fp64(
-    xs: &[f32],
-    ys: &[f32],
-    zs: &[f32],
-    qs: &[f64],
-    tx: f64,
-    ty: f64,
-    tz: f64,
-    vx: f64,
-    vy: f64,
-    vz: f64,
-) -> f64 {
-    use std::arch::x86_64::*;
-    let n = xs.len();
-    let vtx = _mm256_set1_pd(tx);
-    let vty = _mm256_set1_pd(ty);
-    let vtz = _mm256_set1_pd(tz);
-    let vvx = _mm256_set1_pd(vx);
-    let vvy = _mm256_set1_pd(vy);
-    let vvz = _mm256_set1_pd(vz);
-    let mut acc_f = _mm256_setzero_pd();
-
-    let mut i = 0usize;
-    let xp = xs.as_ptr();
-    let yp = ys.as_ptr();
-    let zp = zs.as_ptr();
-    let qp = qs.as_ptr();
-
-    while i + 4 <= n {
-        let x4 = _mm256_cvtps_pd(_mm_loadu_ps(xp.add(i)));
-        let y4 = _mm256_cvtps_pd(_mm_loadu_ps(yp.add(i)));
-        let z4 = _mm256_cvtps_pd(_mm_loadu_ps(zp.add(i)));
-        let q4 = _mm256_loadu_pd(qp.add(i));
-
-        let dx = _mm256_sub_pd(x4, vtx);
-        let dy = _mm256_sub_pd(y4, vty);
-        let dz = _mm256_sub_pd(z4, vtz);
-        let r2 = _mm256_fmadd_pd(dz, dz, _mm256_fmadd_pd(dy, dy, _mm256_mul_pd(dx, dx)));
-        let r = _mm256_sqrt_pd(r2);
-        let r3 = _mm256_mul_pd(r2, r);
-        let dot = _mm256_fmadd_pd(dz, vvz, _mm256_fmadd_pd(dy, vvy, _mm256_mul_pd(dx, vvx)));
-        let num = _mm256_mul_pd(q4, dot);
-        acc_f = _mm256_add_pd(acc_f, _mm256_div_pd(num, r3));
-        i += 4;
-    }
-
-    let mut tmp_f = [0.0f64; 4];
-    _mm256_storeu_pd(tmp_f.as_mut_ptr(), acc_f);
-    let mut sum_f = (tmp_f[0] + tmp_f[1]) + (tmp_f[2] + tmp_f[3]);
-
-    while i < n {
-        let dx = (*xp.add(i) as f64) - tx;
-        let dy = (*yp.add(i) as f64) - ty;
-        let dz = (*zp.add(i) as f64) - tz;
-        let r2 = dx * dx + dy * dy + dz * dz;
-        let r = r2.sqrt();
-        let dot = dx * vx + dy * vy + dz * vz;
-        sum_f += (*qp.add(i)) * dot / (r2 * r);
-        i += 1;
-    }
-
-    -K_FIELD * sum_f
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn vector_run_avx2_fp32(
-    xs: &[f32],
-    ys: &[f32],
-    zs: &[f32],
-    qs: &[f32],
-    tx: f32,
-    ty: f32,
-    tz: f32,
-    vx: f32,
-    vy: f32,
-    vz: f32,
-) -> f64 {
-    use std::arch::x86_64::*;
-    let n = xs.len();
-    let vtx = _mm256_set1_ps(tx);
-    let vty = _mm256_set1_ps(ty);
-    let vtz = _mm256_set1_ps(tz);
-    let vvx = _mm256_set1_ps(vx);
-    let vvy = _mm256_set1_ps(vy);
-    let vvz = _mm256_set1_ps(vz);
-    let mut acc_lo = _mm256_setzero_pd();
-    let mut acc_hi = _mm256_setzero_pd();
-
-    let mut i = 0usize;
-    let xp = xs.as_ptr();
-    let yp = ys.as_ptr();
-    let zp = zs.as_ptr();
-    let qp = qs.as_ptr();
-
-    while i + 8 <= n {
-        let x8 = _mm256_loadu_ps(xp.add(i));
-        let y8 = _mm256_loadu_ps(yp.add(i));
-        let z8 = _mm256_loadu_ps(zp.add(i));
-        let q8 = _mm256_loadu_ps(qp.add(i));
-
-        let dx = _mm256_sub_ps(x8, vtx);
-        let dy = _mm256_sub_ps(y8, vty);
-        let dz = _mm256_sub_ps(z8, vtz);
-        let r2 = _mm256_fmadd_ps(dz, dz, _mm256_fmadd_ps(dy, dy, _mm256_mul_ps(dx, dx)));
-        let r = _mm256_sqrt_ps(r2);
-        let r3 = _mm256_mul_ps(r2, r);
-        let dot = _mm256_fmadd_ps(dz, vvz, _mm256_fmadd_ps(dy, vvy, _mm256_mul_ps(dx, vvx)));
-        let term = _mm256_div_ps(_mm256_mul_ps(q8, dot), r3);
-        acc_lo = _mm256_add_pd(acc_lo, _mm256_cvtps_pd(_mm256_castps256_ps128(term)));
-        acc_hi = _mm256_add_pd(acc_hi, _mm256_cvtps_pd(_mm256_extractf128_ps(term, 1)));
-        i += 8;
-    }
-
-    let acc = _mm256_add_pd(acc_lo, acc_hi);
-    let mut tmp = [0.0f64; 4];
-    _mm256_storeu_pd(tmp.as_mut_ptr(), acc);
-    let mut sum_f = (tmp[0] + tmp[1]) + (tmp[2] + tmp[3]);
-
-    while i < n {
-        let dx = *xp.add(i) - tx;
-        let dy = *yp.add(i) - ty;
-        let dz = *zp.add(i) - tz;
-        let r2 = dx * dx + dy * dy + dz * dz;
-        let r = r2.sqrt();
-        let dot = dx * vx + dy * vy + dz * vz;
-        sum_f += (*qp.add(i) * dot / (r2 * r)) as f64;
-        i += 1;
-    }
-
-    -K_FIELD * sum_f
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn point_run_avx2_fp32(
-    xs: &[f32],
-    ys: &[f32],
-    zs: &[f32],
-    qs: &[f32],
-    tx: f32,
-    ty: f32,
-    tz: f32,
-    calc_energy: bool,
-    target_q: f64,
-) -> (f64, f64) {
-    use std::arch::x86_64::*;
-    let n = xs.len();
-    let vtx = _mm256_set1_ps(tx);
-    let vty = _mm256_set1_ps(ty);
-    let vtz = _mm256_set1_ps(tz);
-    let mut acc_f_lo = _mm256_setzero_pd();
-    let mut acc_f_hi = _mm256_setzero_pd();
-    let mut acc_e_lo = _mm256_setzero_pd();
-    let mut acc_e_hi = _mm256_setzero_pd();
-
-    let mut i = 0usize;
-    let xp = xs.as_ptr();
-    let yp = ys.as_ptr();
-    let zp = zs.as_ptr();
-    let qp = qs.as_ptr();
-
-    while i + 8 <= n {
-        let x8 = _mm256_loadu_ps(xp.add(i));
-        let y8 = _mm256_loadu_ps(yp.add(i));
-        let z8 = _mm256_loadu_ps(zp.add(i));
-        let q8 = _mm256_loadu_ps(qp.add(i));
-
-        let dx = _mm256_sub_ps(x8, vtx);
-        let dy = _mm256_sub_ps(y8, vty);
-        let dz = _mm256_sub_ps(z8, vtz);
-        let r2 = _mm256_fmadd_ps(dz, dz, _mm256_fmadd_ps(dy, dy, _mm256_mul_ps(dx, dx)));
-        let tf = _mm256_div_ps(q8, r2);
-        acc_f_lo = _mm256_add_pd(acc_f_lo, _mm256_cvtps_pd(_mm256_castps256_ps128(tf)));
-        acc_f_hi = _mm256_add_pd(acc_f_hi, _mm256_cvtps_pd(_mm256_extractf128_ps(tf, 1)));
-        if calc_energy {
-            let te = _mm256_div_ps(q8, _mm256_sqrt_ps(r2));
-            acc_e_lo = _mm256_add_pd(acc_e_lo, _mm256_cvtps_pd(_mm256_castps256_ps128(te)));
-            acc_e_hi = _mm256_add_pd(acc_e_hi, _mm256_cvtps_pd(_mm256_extractf128_ps(te, 1)));
-        }
-        i += 8;
-    }
-
-    let mut tmp_f = [0.0f64; 4];
-    _mm256_storeu_pd(tmp_f.as_mut_ptr(), _mm256_add_pd(acc_f_lo, acc_f_hi));
-    let mut sum_f = (tmp_f[0] + tmp_f[1]) + (tmp_f[2] + tmp_f[3]);
-
-    let mut sum_e = 0.0f64;
-    if calc_energy {
-        let mut tmp_e = [0.0f64; 4];
-        _mm256_storeu_pd(tmp_e.as_mut_ptr(), _mm256_add_pd(acc_e_lo, acc_e_hi));
-        sum_e = (tmp_e[0] + tmp_e[1]) + (tmp_e[2] + tmp_e[3]);
-    }
-
-    while i < n {
-        let dx = *xp.add(i) - tx;
-        let dy = *yp.add(i) - ty;
-        let dz = *zp.add(i) - tz;
-        let r2 = dx * dx + dy * dy + dz * dz;
-        let q = *qp.add(i);
-        sum_f += (q / r2) as f64;
-        if calc_energy {
-            sum_e += (q / r2.sqrt()) as f64;
-        }
-        i += 1;
-    }
-
-    (
-        -K_FIELD * sum_f,
-        if calc_energy { K_ENERGY * target_q * sum_e } else { 0.0 },
-    )
-}
-
-#[derive(Clone, Copy)]
-enum SimdBackend {
-    Avx2Fma,
-    Scalar,
-}
-
-fn detect_simd_backend() -> SimdBackend {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-            return SimdBackend::Avx2Fma;
-        }
-    }
-    SimdBackend::Scalar
-}
-
-fn compute_frame_target(
-    frame: &Frame,
-    charges_f64: &[f64],
-    charges_f32: &[f32],
-    target: &Target,
-    runs: &[AtomRun],
-    schema: &ComponentSchema,
-    calc_energy: bool,
-    precision: Precision,
-    backend: SimdBackend,
-) -> (Vec<f64>, Option<Vec<f64>>) {
-    let n_comp = schema.names.len();
-    let mut comp_f = vec![0.0f64; n_comp];
-    let mut comp_e = if calc_energy {
-        Some(vec![0.0f64; n_comp])
-    } else {
-        None
-    };
-
-    let is_vector = target.atoms.len() == 2;
-    let target_q = charges_f64[target.atoms[0]];
-
-    if is_vector {
-        let a0 = target.atoms[0];
-        let a1 = target.atoms[1];
+/// Geometry of target `target` in `frame`, computed exactly as FieldTools does (vector targets:
+/// bond midpoint and unit bond vector).
+pub fn target_geom(frame: &Frame, target: &Target) -> TargetGeom {
+    if target.atoms.len() == 2 {
+        let (a0, a1) = (target.atoms[0], target.atoms[1]);
         let x0 = frame.xs[a0] as f64;
         let y0 = frame.ys[a0] as f64;
         let z0 = frame.zs[a0] as f64;
         let x1 = frame.xs[a1] as f64;
         let y1 = frame.ys[a1] as f64;
         let z1 = frame.zs[a1] as f64;
-        let tx = 0.5 * (x0 + x1);
-        let ty = 0.5 * (y0 + y1);
-        let tz = 0.5 * (z0 + z1);
         let dvx = x1 - x0;
         let dvy = y1 - y0;
         let dvz = z1 - z0;
         let norm = (dvx * dvx + dvy * dvy + dvz * dvz).sqrt();
-        let vx = dvx / norm;
-        let vy = dvy / norm;
-        let vz = dvz / norm;
-
-        for run in runs {
-            let xs = &frame.xs[run.start..run.end];
-            let ys = &frame.ys[run.start..run.end];
-            let zs = &frame.zs[run.start..run.end];
-            let fval = match (precision, backend) {
-                (Precision::Fp64, SimdBackend::Avx2Fma) => {
-                    #[cfg(target_arch = "x86_64")]
-                    unsafe {
-                        vector_run_avx2_fp64(
-                            xs,
-                            ys,
-                            zs,
-                            &charges_f64[run.start..run.end],
-                            tx,
-                            ty,
-                            tz,
-                            vx,
-                            vy,
-                            vz,
-                        )
-                    }
-                    #[cfg(not(target_arch = "x86_64"))]
-                    vector_run_scalar_fp64(xs, ys, zs, &charges_f64[run.start..run.end], tx, ty, tz, vx, vy, vz)
-                }
-                (Precision::Fp64, SimdBackend::Scalar) => {
-                    vector_run_scalar_fp64(xs, ys, zs, &charges_f64[run.start..run.end], tx, ty, tz, vx, vy, vz)
-                }
-                (Precision::Fp32, SimdBackend::Avx2Fma) => {
-                    #[cfg(target_arch = "x86_64")]
-                    unsafe {
-                        vector_run_avx2_fp32(
-                            xs,
-                            ys,
-                            zs,
-                            &charges_f32[run.start..run.end],
-                            tx as f32,
-                            ty as f32,
-                            tz as f32,
-                            vx as f32,
-                            vy as f32,
-                            vz as f32,
-                        )
-                    }
-                    #[cfg(not(target_arch = "x86_64"))]
-                    vector_run_scalar_fp32(xs, ys, zs, &charges_f32[run.start..run.end], tx as f32, ty as f32, tz as f32, vx as f32, vy as f32, vz as f32)
-                }
-                (Precision::Fp32, SimdBackend::Scalar) => {
-                    vector_run_scalar_fp32(xs, ys, zs, &charges_f32[run.start..run.end], tx as f32, ty as f32, tz as f32, vx as f32, vy as f32, vz as f32)
-                }
-            };
-            comp_f[run.comp_idx] += fval;
+        TargetGeom {
+            tx: 0.5 * (x0 + x1),
+            ty: 0.5 * (y0 + y1),
+            tz: 0.5 * (z0 + z1),
+            vx: dvx / norm,
+            vy: dvy / norm,
+            vz: dvz / norm,
         }
     } else {
         let a0 = target.atoms[0];
-        let tx = frame.xs[a0] as f64;
-        let ty = frame.ys[a0] as f64;
-        let tz = frame.zs[a0] as f64;
+        TargetGeom {
+            tx: frame.xs[a0] as f64,
+            ty: frame.ys[a0] as f64,
+            tz: frame.zs[a0] as f64,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+        }
+    }
+}
 
-        for run in runs {
-            let xs = &frame.xs[run.start..run.end];
-            let ys = &frame.ys[run.start..run.end];
-            let zs = &frame.zs[run.start..run.end];
-            let (fval, eval) = match (precision, backend) {
-                (Precision::Fp64, SimdBackend::Avx2Fma) => {
-                    #[cfg(target_arch = "x86_64")]
-                    unsafe {
-                        point_run_avx2_fp64(
-                            xs,
-                            ys,
-                            zs,
-                            &charges_f64[run.start..run.end],
-                            tx,
-                            ty,
-                            tz,
-                            calc_energy,
-                            target_q,
-                        )
-                    }
-                    #[cfg(not(target_arch = "x86_64"))]
-                    point_run_scalar_fp64(xs, ys, zs, &charges_f64[run.start..run.end], tx, ty, tz, calc_energy, target_q)
-                }
-                (Precision::Fp64, SimdBackend::Scalar) => {
-                    point_run_scalar_fp64(xs, ys, zs, &charges_f64[run.start..run.end], tx, ty, tz, calc_energy, target_q)
-                }
-                (Precision::Fp32, SimdBackend::Avx2Fma) => {
-                    #[cfg(target_arch = "x86_64")]
-                    unsafe {
-                        point_run_avx2_fp32(
-                            xs,
-                            ys,
-                            zs,
-                            &charges_f32[run.start..run.end],
-                            tx as f32,
-                            ty as f32,
-                            tz as f32,
-                            calc_energy,
-                            target_q,
-                        )
-                    }
-                    #[cfg(not(target_arch = "x86_64"))]
-                    point_run_scalar_fp32(xs, ys, zs, &charges_f32[run.start..run.end], tx as f32, ty as f32, tz as f32, calc_energy, target_q)
-                }
-                (Precision::Fp32, SimdBackend::Scalar) => {
-                    point_run_scalar_fp32(xs, ys, zs, &charges_f32[run.start..run.end], tx as f32, ty as f32, tz as f32, calc_energy, target_q)
-                }
-            };
-            comp_f[run.comp_idx] += fval;
+/// Raw per-run sums of one (frame, target) on the CPU.
+fn run_sums_cpu(
+    frame: &Frame,
+    charges_f64: &[f64],
+    charges_f32: &[f32],
+    target: &Target,
+    runs: &[AtomRun],
+    calc_energy: bool,
+    precision: Precision,
+    backend: SimdBackend,
+    out: &mut Vec<RunSums>,
+) {
+    out.clear();
+    let g = target_geom(frame, target);
+    let is_vector = target.atoms.len() == 2;
+    for run in runs {
+        let (lo, hi) = (run.start, run.end);
+        let (xs, ys, zs) = (&frame.xs[lo..hi], &frame.ys[lo..hi], &frame.zs[lo..hi]);
+        out.push(match (precision, is_vector) {
+            (Precision::Fp64, true) => simd::vector_fp64(backend, xs, ys, zs, &charges_f64[lo..hi], &g),
+            (Precision::Fp64, false) => simd::point_fp64(backend, xs, ys, zs, &charges_f64[lo..hi], &g, calc_energy),
+            (Precision::Fp32, true) => simd::vector_fp32(backend, xs, ys, zs, &charges_f32[lo..hi], &g),
+            (Precision::Fp32, false) => simd::point_fp32(backend, xs, ys, zs, &charges_f32[lo..hi], &g, calc_energy),
+        });
+    }
+}
+
+/// Turn raw run sums into per-component fields (and energies) for one (frame, target), with the
+/// Protein / Solvent / Total aggregates. Shared by the CPU and CUDA backends.
+fn aggregate_components(
+    sums: &[RunSums],
+    runs: &[AtomRun],
+    schema: &ComponentSchema,
+    is_vector: bool,
+    calc_energy: bool,
+    target_q: f64,
+) -> (Vec<f64>, Option<Vec<f64>>) {
+    let n_comp = schema.names.len();
+    let mut comp_f = vec![0.0f64; n_comp];
+    let mut comp_e = if calc_energy { Some(vec![0.0f64; n_comp]) } else { None };
+    for (run, &(sum_f, sum_e)) in runs.iter().zip(sums) {
+        comp_f[run.comp_idx] += -K_FIELD * sum_f;
+        if !is_vector {
             if let Some(ref mut ce) = comp_e {
-                ce[run.comp_idx] += eval;
+                ce[run.comp_idx] += K_ENERGY * target_q * sum_e;
             }
         }
     }
 
-    // Aggregate Protein (idx 1), Solvent (idx 2), and Total (idx 0)
-    let mut protein_f = 0.0f64;
-    let mut solvent_f = 0.0f64;
-    for c in 3..n_comp {
-        if schema.is_solvent_comp[c] {
-            solvent_f += comp_f[c];
-        } else {
-            protein_f += comp_f[c];
-        }
-    }
-    comp_f[0] = protein_f + solvent_f;
-    comp_f[1] = protein_f;
-    comp_f[2] = solvent_f;
-
-    if let Some(ref mut ce) = comp_e {
-        let mut protein_e = 0.0f64;
-        let mut solvent_e = 0.0f64;
+    let fold = |v: &mut Vec<f64>| {
+        let mut protein = 0.0f64;
+        let mut solvent = 0.0f64;
         for c in 3..n_comp {
             if schema.is_solvent_comp[c] {
-                solvent_e += ce[c];
+                solvent += v[c];
             } else {
-                protein_e += ce[c];
+                protein += v[c];
             }
         }
-        ce[0] = protein_e + solvent_e;
-        ce[1] = protein_e;
-        ce[2] = solvent_e;
+        v[0] = protein + solvent;
+        v[1] = protein;
+        v[2] = solvent;
+    };
+    fold(&mut comp_f);
+    if let Some(ref mut ce) = comp_e {
+        fold(ce);
     }
-
     (comp_f, comp_e)
+}
+
+/// Compute device for [`compute_fields`].
+pub enum Backend<'a> {
+    Cpu { threads: usize },
+    Cuda(&'a FieldGpu),
 }
 
 pub fn compute_fields(
@@ -770,14 +241,13 @@ pub fn compute_fields(
     qm_charges: Option<&QmChargesData>,
     calc_energy: bool,
     precision: Precision,
-    n_threads: usize,
-) -> FieldResults {
+    backend: Backend,
+) -> Result<FieldResults, String> {
     let schema = build_component_schema(topo, solvent_list);
     let target_runs: Vec<Vec<AtomRun>> = targets
         .iter()
         .map(|t| build_target_runs(&schema, &t.excluded_atoms))
         .collect();
-    let backend = detect_simd_backend();
 
     let n_frames = traj.frames.len();
     let n_targets = targets.len();
@@ -802,78 +272,84 @@ pub fn compute_fields(
         }
         out
     });
-
-    // Lock-free dynamic work-queue across (frame, target) pairs using std::thread::scope.
-    // Zero spin-barriers: threads exit immediately when queue is empty -> safe under taskset -c 0 -t 8.
-    let workers = n_threads.max(1).min(n_tasks.max(1));
-    let next_task = AtomicUsize::new(0);
+    let charges_of = |f: usize| -> (&[f64], &[f32]) {
+        match &frame_charges_opt {
+            Some(fc) => (fc[f].0.as_slice(), fc[f].1.as_slice()),
+            None => (base_charges_f64.as_slice(), base_charges_f32.as_slice()),
+        }
+    };
+    let finish_task = |task_idx: usize, sums: &[RunSums]| {
+        let f = task_idx / n_targets;
+        let t = task_idx % n_targets;
+        let target_q = charges_of(f).0[targets[t].atoms[0]];
+        aggregate_components(sums, &target_runs[t], &schema, targets[t].atoms.len() == 2, calc_energy, target_q)
+    };
 
     // Output slots: task_idx = frame_idx * n_targets + target_idx
     let mut raw_results: Vec<Option<(Vec<f64>, Option<Vec<f64>>)>> = vec![None; n_tasks];
 
-    if workers <= 1 {
-        for task_idx in 0..n_tasks {
-            let f = task_idx / n_targets;
-            let t = task_idx % n_targets;
-            let (qf64, qf32) = match &frame_charges_opt {
-                Some(fc) => (fc[f].0.as_slice(), fc[f].1.as_slice()),
-                None => (base_charges_f64.as_slice(), base_charges_f32.as_slice()),
-            };
-            raw_results[task_idx] = Some(compute_frame_target(
-                &traj.frames[f],
-                qf64,
-                qf32,
-                &targets[t],
-                &target_runs[t],
-                &schema,
-                calc_energy,
-                precision,
-                backend,
-            ));
+    match backend {
+        Backend::Cuda(gpu) => {
+            let runs_flat: Vec<(usize, AtomRun)> = target_runs
+                .iter()
+                .enumerate()
+                .flat_map(|(t, rs)| rs.iter().map(move |r| (t, *r)))
+                .collect();
+            let geoms: Vec<TargetGeom> = (0..n_tasks)
+                .map(|i| target_geom(&traj.frames[i / n_targets], &targets[i % n_targets]))
+                .collect();
+            let frame_q: Vec<(&[f64], &[f32])> = (0..n_frames).map(charges_of).collect();
+            let sums = gpu.run_sums(traj, &frame_q, targets, &runs_flat, &geoms, calc_energy, precision)?;
+            let n_runs = runs_flat.len();
+            let mut off = 0;
+            let mut run_off = vec![0usize; n_targets];
+            for t in 0..n_targets {
+                run_off[t] = off;
+                off += target_runs[t].len();
+            }
+            for task_idx in 0..n_tasks {
+                let f = task_idx / n_targets;
+                let t = task_idx % n_targets;
+                let base = f * n_runs + run_off[t];
+                raw_results[task_idx] = Some(finish_task(task_idx, &sums[base..base + target_runs[t].len()]));
+            }
         }
-    } else {
-        let mut thread_outputs: Vec<Vec<(usize, Vec<f64>, Option<Vec<f64>>)>> =
-            vec![Vec::new(); workers];
-        std::thread::scope(|s| {
-            for out_slot in thread_outputs.iter_mut() {
-                let next_task_ref = &next_task;
-                let frames_ref = &traj.frames;
-                let targets_ref = targets;
-                let runs_ref = &target_runs;
-                let schema_ref = &schema;
-                let base_f64_ref = base_charges_f64.as_slice();
-                let base_f32_ref = base_charges_f32.as_slice();
-                let frame_q_ref = frame_charges_opt.as_ref();
-
-                s.spawn(move || loop {
-                    let task_idx = next_task_ref.fetch_add(1, Ordering::Relaxed);
+        Backend::Cpu { threads } => {
+            let simd = SimdBackend::detect();
+            // Lock-free dynamic work-queue across (frame, target) pairs using std::thread::scope.
+            // Zero spin-barriers: threads exit when the queue is empty -> safe under taskset -c 0 -t 8.
+            let workers = threads.max(1).min(n_tasks.max(1));
+            let next_task = AtomicUsize::new(0);
+            let work = |out: &mut Vec<(usize, Vec<f64>, Option<Vec<f64>>)>| {
+                let mut sums = Vec::new();
+                loop {
+                    let task_idx = next_task.fetch_add(1, Ordering::Relaxed);
                     if task_idx >= n_tasks {
                         break;
                     }
                     let f = task_idx / n_targets;
                     let t = task_idx % n_targets;
-                    let (qf64, qf32) = match frame_q_ref {
-                        Some(fc) => (fc[f].0.as_slice(), fc[f].1.as_slice()),
-                        None => (base_f64_ref, base_f32_ref),
-                    };
-                    let (cf, ce) = compute_frame_target(
-                        &frames_ref[f],
-                        qf64,
-                        qf32,
-                        &targets_ref[t],
-                        &runs_ref[t],
-                        schema_ref,
-                        calc_energy,
-                        precision,
-                        backend,
-                    );
-                    out_slot.push((task_idx, cf, ce));
+                    let (qf64, qf32) = charges_of(f);
+                    run_sums_cpu(&traj.frames[f], qf64, qf32, &targets[t], &target_runs[t], calc_energy, precision, simd, &mut sums);
+                    let (cf, ce) = finish_task(task_idx, &sums);
+                    out.push((task_idx, cf, ce));
+                }
+            };
+            let mut thread_outputs: Vec<Vec<(usize, Vec<f64>, Option<Vec<f64>>)>> = vec![Vec::new(); workers];
+            if workers <= 1 {
+                work(&mut thread_outputs[0]);
+            } else {
+                std::thread::scope(|s| {
+                    for out_slot in thread_outputs.iter_mut() {
+                        let work = &work;
+                        s.spawn(move || work(out_slot));
+                    }
                 });
             }
-        });
-        for chunk in thread_outputs {
-            for (task_idx, cf, ce) in chunk {
-                raw_results[task_idx] = Some((cf, ce));
+            for chunk in thread_outputs {
+                for (task_idx, cf, ce) in chunk {
+                    raw_results[task_idx] = Some((cf, ce));
+                }
             }
         }
     }
@@ -901,10 +377,10 @@ pub fn compute_fields(
         }
     }
 
-    FieldResults {
+    Ok(FieldResults {
         target_names: targets.iter().map(|t| t.name.clone()).collect(),
         component_names: schema.names,
         fields,
         energies,
-    }
+    })
 }
