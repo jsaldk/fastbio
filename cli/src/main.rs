@@ -475,6 +475,32 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "CPU EPYC AVX2 1t ava 4,950", throughput: "8.5 pairs/s (580.5s)", speedup: "2.4x", parity: "byte-identical", vram: "0.00 GiB" },
         ],
     },
+    ToolSpec {
+        name: "lolalign-fast",
+        bin: "lolalign-fast",
+        alias: "lolalign",
+        dir: "tools/lolalign-fast",
+        cuda_so: "liblolalign_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "LoL-align (Foldseek --alignment-type 3, probabilistic local structure alignment)",
+        summary: "Row-identical Foldseek LoL-align: easy-search CLI and 12-column m8, exhaustive all-vs-all on AVX-512/AVX2 or one warp per pair on CUDA 13/12",
+        peak_throughput: "1,502 pairs/s GPU (A5000) / 736 pairs/s CPU (EPYC, 16 thr)",
+        peak_speedup: "1.2-2.6x CPU (16 thr) / 1.7-2.7x GPU vs Foldseek 16 thr",
+        exact_parity: "250,000/250,000 + 40,000/40,000 + 900/900 rows identical to Foldseek (CPU, CUDA 13, CUDA 12)",
+        vram: "1.3-14.0 GiB (adapts to free memory, max 60%)",
+        weights_hint: "No weights required (model parameters compiled in)",
+        cache_subdir: "lolalign-fast",
+        example_cmd: "fastbio lolalign easy-search q.pdb targets/ res.m8 tmp --alignment-type 3 --exhaustive-search 1 -e inf",
+        benchmarks: &[
+            BenchRow { backend: "RTX A5000 CUDA 13 afdb500 250,000", throughput: "1,502 pairs/s (166.46s)", speedup: "2.70x", parity: "row-identical", vram: "14.01 GiB" },
+            BenchRow { backend: "RTX A5000 CUDA 13 afdb200 40,000", throughput: "1,184 pairs/s (33.79s)", speedup: "2.19x", parity: "row-identical", vram: "13.98 GiB" },
+            BenchRow { backend: "L4 CUDA 13 afdb200 40,000", throughput: "940 pairs/s (42.56s)", speedup: "1.74x", parity: "row-identical", vram: "13.14 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t afdb500 250,000", throughput: "689 pairs/s (363.12s)", speedup: "1.24x", parity: "row-identical", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t afdb200 40,000", throughput: "736 pairs/s (54.32s)", speedup: "1.36x", parity: "row-identical", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 1t 3x200", throughput: "37.2 pairs/s (16.15s)", speedup: "1.17x", parity: "row-identical", vram: "0.00 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
@@ -1134,7 +1160,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 18);
+        assert_eq!(TOOLS.len(), 19);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -1154,6 +1180,7 @@ mod tests {
             ("hmmer", "hmmer-fast"),
             ("dssp", "dssp-fast"),
             ("tmalign", "tmalign-fast"),
+            ("lolalign", "lolalign-fast"),
         ] {
             assert_eq!(find_tool(alias).unwrap().name, full);
             assert_eq!(find_tool(full).unwrap().alias, alias);

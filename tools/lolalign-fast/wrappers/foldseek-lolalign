@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Drop-in front end for `foldseek easy-search ... --alignment-type 3` (LoL-align).
+#
+#   foldseek-lolalign easy-search QUERY TARGET OUT.m8 TMPDIR --alignment-type 3 [foldseek options]
+#
+# LoL-align searches (--alignment-type 3) run on lolalign-fast; any other command or alignment type
+# is passed unchanged to the Foldseek binary named by $FOLDSEEK_BIN (default: `foldseek` on PATH).
+# lolalign-fast is looked up as $LOLALIGN_FAST_BIN, next to this script, in ../bin, then on PATH.
+set -euo pipefail
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+lf=${LOLALIGN_FAST_BIN:-}
+if [[ -z "$lf" ]]; then
+  for c in "$here/lolalign-fast" "$here/../bin/lolalign-fast"; do
+    [[ -x "$c" ]] && { lf=$c; break; }
+  done
+fi
+[[ -z "$lf" ]] && lf=$(command -v lolalign-fast || true)
+
+lol=0
+if [[ "${1:-}" == easy-search ]]; then
+  prev=
+  for a in "$@"; do
+    [[ "$prev" == --alignment-type && "$a" == 3 ]] && lol=1
+    [[ "$a" == --alignment-type=3 ]] && lol=1
+    prev=$a
+  done
+fi
+
+if [[ $lol == 1 ]]; then
+  [[ -n "$lf" ]] || { echo "foldseek-lolalign: lolalign-fast not found (set LOLALIGN_FAST_BIN)" >&2; exit 127; }
+  args=()
+  for a in "$@"; do [[ "$a" == --alignment-type=3 ]] && args+=(--alignment-type 3) || args+=("$a"); done
+  exec "$lf" "${args[@]}"
+fi
+exec "${FOLDSEEK_BIN:-foldseek}" "$@"
