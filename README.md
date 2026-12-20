@@ -9,7 +9,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 16 Tools
+## Overview of All 17 Tools
 
 <sub>Ordered by upstream popularity and GitHub stars. All figures are head-to-head parity benchmarks against the unmodified upstream reference (`thr` = CPU threads; `n/r` = upstream host RAM not separately recorded). Click any tool name for full multi-hardware tables.</sub>
 
@@ -265,6 +265,21 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>601M → <b>374M</b> RAM (0 VRAM)</sub></td>
       <td><sub>15/15 files identical (5 cohorts)</sub></td>
     </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/msa-pairformer-fast/README.md">msa-pairformer-fast</a></b><br><sub><a href="https://github.com/yoakiyama/MSA-Pairformer">Code</a></sub></td>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/1.8--3.9x-F97316?style=flat-square" alt="1.8-3.9x"><br><sub>vs PyTorch (NVIDIA L4) · unblocks OOM</sub></td>
+      <td><sub>1.40s → <b>0.36s</b> (fp32) · 42.0s → <b>22.4s</b> (DMS)</sub></td>
+      <td><sub>11.7G → <b>1.84G</b> VRAM (−84%) · CASP3 <b>738M</b></sub></td>
+      <td><sub>fp32 r=1.000000 · bf16 r=0.99994</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/0.94--0.97x-4ADE80?style=flat-square" alt="0.94-0.97x"><br><sub>vs PyTorch CPU (8 thr, fp32)</sub></td>
+      <td><sub>8.51s → <b>9.06s</b> (S=64) · 34.1s → <b>35.2s</b> (4 pos)</sub></td>
+      <td><sub>1.55G → <b>0.81G</b> RAM (−48%, 0 VRAM)</sub></td>
+      <td><sub>fp32 r=1.000000 (max 1.2e-5)</sub></td>
+    </tr>
   </tbody>
 </table>
 
@@ -314,6 +329,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**FastTree**](http://www.microbesonline.org/fasttree/) | Morgan N. Price, Paramvir S. Dehal & Adam P. Arkin (LBNL) | [Code](http://www.microbesonline.org/fasttree/) · [Paper](https://doi.org/10.1371/journal.pone.0009490) · GPL-2.0-or-later · [fastbio](tools/fasttree-fast/README.md) |
 | [**EMBOSS needle / water**](https://emboss.sourceforge.net/) | Peter Rice, Ian Longden & Alan Bleasby | [Code](https://emboss.sourceforge.net/) · [Paper](https://doi.org/10.1016/S0168-9525(00)02024-2) · GPL-2.0 / LGPL-2.0 · [fastbio](tools/emboss-align-fast/README.md) |
 | [**HMMER**](http://hmmer.org) | Sean R. Eddy and the HMMER development team (Eddy/Rivas Lab, Harvard) | [Code](https://github.com/EddyRivasLab/hmmer) · [Paper](https://doi.org/10.1371/journal.pcbi.1002195) · BSD-3-Clause · [fastbio](tools/hmmer-fast/README.md) |
+| [**MSA-Pairformer**](https://github.com/yoakiyama/MSA-Pairformer) | Yo Akiyama et al. | [Code](https://github.com/yoakiyama/MSA-Pairformer) · Modified MIT · [fastbio](tools/msa-pairformer-fast/README.md) |
 
 ---
 
@@ -321,7 +337,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 ```bash
 ./scripts/build_all.sh
-./dist/bin/fastbio list     # List all 16 tools
+./dist/bin/fastbio list     # List all 16 registered tools
 ./dist/bin/fastbio bench    # Print benchmark table
 ./dist/bin/fastbio info     # Inspect local CPU SIMD ISAs & NVIDIA GPUs
 ./dist/bin/fastbio doctor   # Verify toolchain and shared library health
