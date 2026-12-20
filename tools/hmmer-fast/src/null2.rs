@@ -19,7 +19,11 @@ fn favg_sc_vec(sc: &mut [f32; KP]) {
 }
 
 /// Shared tail: normalise row-0 counts by Ld, then null2[x] = sum_k f(k) e_k(x) + f(NCJ).
-fn null2_from_row0(om: &FbProfile, w: &mut Omx, ld: usize, null2: &mut [f32; KP]) {
+///
+/// `by_trace`: the I slots are all zero and most M slots are zero (one domain's states), so only
+/// the q with a nonzero M lane are summed: the skipped terms are +0.0 products and +0.0 I values,
+/// and adding +0.0 to a non-negative running sum (never -0.0) leaves it bit-identical.
+fn null2_from_row0(om: &FbProfile, w: &mut Omx, ld: usize, null2: &mut [f32; KP], by_trace: bool) {
     let qn = om.q;
     let norm = (1.0f64 / (ld as f32) as f64) as f32;
     let sv = F4::splat(norm);
@@ -31,14 +35,42 @@ fn null2_from_row0(om: &FbProfile, w: &mut Omx, ld: usize, null2: &mut [f32; KP]
     w.xmx[XC_] = fmul(w.xmx[XC_], norm);
     w.xmx[XJ_] = fmul(w.xmx[XJ_], norm);
     let xfactor = (w.xmx[XN_] + w.xmx[XC_]) + w.xmx[XJ_];
-    for x in 0..K {
-        let mut sv = F4::ZERO;
-        let rp = &om.rfv[x * qn..x * qn + qn];
+    // Four residues at a time: each residue's sum is the same sequence of operations as one
+    // at a time; interleaving independent chains only hides the add latency.
+    const _: () = assert!(K % 4 == 0);
+    if by_trace {
+        let mut sv = [F4::ZERO; K];
         for q in 0..qn {
-            sv = sv.add(w.dpf[q * 3 + SM].mul(rp[q]));
-            sv = sv.add(w.dpf[q * 3 + SI]);
+            let m = w.dpf[q * 3 + SM];
+            if m.0 == [0.0; 4] {
+                continue;
+            }
+            for (x, acc) in sv.iter_mut().enumerate() {
+                *acc = acc.add(m.mul(om.rfv[x * qn + q]));
+            }
         }
-        null2[x] = sv.hsum() + xfactor;
+        for (x, acc) in sv.iter().enumerate() {
+            null2[x] = acc.hsum() + xfactor;
+        }
+        favg_sc_vec(null2);
+        null2[K] = 1.0;
+        null2[KP - 2] = 1.0;
+        null2[KP - 1] = 1.0;
+        return;
+    }
+    for x0 in (0..K).step_by(4) {
+        let mut sv = [F4::ZERO; 4];
+        for q in 0..qn {
+            let m = w.dpf[q * 3 + SM];
+            let i = w.dpf[q * 3 + SI];
+            for (u, acc) in sv.iter_mut().enumerate() {
+                *acc = acc.add(m.mul(om.rfv[(x0 + u) * qn + q]));
+                *acc = acc.add(i);
+            }
+        }
+        for (u, acc) in sv.iter().enumerate() {
+            null2[x0 + u] = acc.hsum() + xfactor;
+        }
     }
     favg_sc_vec(null2);
     null2[K] = 1.0;
@@ -68,7 +100,7 @@ pub fn null2_by_expectation(om: &FbProfile, pp: &mut Omx, null2: &mut [f32; KP])
         pp.xmx[XC_] += pp.xmx[i * NXCELLS + XC_];
         pp.xmx[XJ_] += pp.xmx[i * NXCELLS + XJ_];
     }
-    null2_from_row0(om, pp, ld, null2);
+    null2_from_row0(om, pp, ld, null2, false);
 }
 
 /// p7_Null2_ByTrace(): state usage counted from trace elements zstart..=zend; uses row 0 of `wrk`.
@@ -103,5 +135,5 @@ pub fn null2_by_trace(om: &FbProfile, tr: &Trace, zstart: usize, zend: usize, wr
             }
         }
     }
-    null2_from_row0(om, wrk, ld, null2);
+    null2_from_row0(om, wrk, ld, null2, true);
 }

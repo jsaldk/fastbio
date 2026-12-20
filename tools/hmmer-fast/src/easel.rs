@@ -44,6 +44,10 @@ impl Randomness {
             self.x = 42;
         }
     }
+    /// Generator state (the next random() advances it).
+    pub fn state(&self) -> u32 {
+        self.x
+    }
     pub fn reseed(&mut self) {
         let s = self.seed;
         self.init(s);
@@ -55,9 +59,13 @@ impl Randomness {
     }
     /// esl_rnd_FChoose(): sample an index from a float probability vector (double accumulation).
     pub fn fchoose(&mut self, p: &[f32]) -> usize {
+        let roll = self.random();
+        Self::fchoose_roll(p, roll)
+    }
+    /// esl_rnd_FChoose() with the roll already drawn.
+    pub fn fchoose_roll(p: &[f32], roll: f64) -> usize {
         let mut norm = 0.0f64;
         let mut sum = 0.0f64;
-        let roll = self.random();
         for &pi in p {
             norm += pi as f64;
         }

@@ -26,6 +26,8 @@ pub mod tophits;
 pub mod output;
 pub mod pack;
 pub mod engine;
+pub mod gpupipe;
 pub mod driver;
 pub mod cli;
 pub mod capi;
+pub mod prof;

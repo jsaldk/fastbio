@@ -22,7 +22,7 @@ pub struct PostWorkspace {
 
 /// Full (envelope) DP matrices larger than this are freed after each call to keep RSS bounded;
 /// results are unaffected (matrices are fully rewritten before every use).
-const MAX_RETAINED_DP_BYTES: usize = 64 << 20;
+const MAX_RETAINED_DP_BYTES: usize = 4 << 20;
 
 impl PostWorkspace {
     pub fn new(seed: u32) -> Self {
@@ -64,6 +64,21 @@ fn bits(nats: f32) -> f32 {
 /// filtersc = bias-filter score (or nullsc if !cfg.do_biasfilter).
 /// dsq is 1-indexed with sentinels (dsq[0], dsq[L+1] = 255), len L+2.
 /// Search mode: hit name/acc/desc = sequence's; Scan mode: = model's (gm.name/acc/desc).
+/// Forward-parser F3 test of p7_Pipeline(): true if the comparison passes.
+#[inline]
+pub fn f3_pass(gm: &Profile, cfg: &PliConfig, fwdsc: f32, filtersc: f32) -> bool {
+    let seq_score = bits(fwdsc - filtersc);
+    !(exp_surv(seq_score as f64, gm.evparam[FTAU] as f64, gm.evparam[FLAMBDA] as f64) > cfg.f3)
+}
+
+/// Where the post-Viterbi tail gets its Forward/Backward results from.
+pub enum Decoded<'a> {
+    /// compute Forward + F3 + Backward + domain decoding on the CPU
+    Cpu,
+    /// precomputed on the GPU: Forward score (F3 already passed) and btot/etot/mocc
+    Gpu { fwdsc: f32, dd: &'a [f32], ens: &'a [crate::domaindef::Ensemble<'a>] },
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn post_viterbi(
     ws: &mut PostWorkspace,
@@ -80,23 +95,58 @@ pub fn post_viterbi(
     filtersc: f32,
     seqidx: i64,
 ) -> PostResult {
+    post_tail(ws, om, gm, bg, cfg, sq_name, sq_acc, sq_desc, dsq, l, nullsc, filtersc, seqidx, Decoded::Cpu)
+}
+
+/// Runs p7_Pipeline from p7_ForwardParser() onward (or from domain definition onward, when the
+/// GPU already did Forward/Backward/decoding). Same preconditions as `post_viterbi`.
+#[allow(clippy::too_many_arguments)]
+pub fn post_tail(
+    ws: &mut PostWorkspace,
+    om: &mut FbProfile,
+    gm: &Profile,
+    bg: &Bg,
+    cfg: &PliConfig,
+    sq_name: &str,
+    sq_acc: Option<&str>,
+    sq_desc: Option<&str>,
+    dsq: &[u8],
+    l: usize,
+    nullsc: f32,
+    filtersc: f32,
+    seqidx: i64,
+    src: Decoded,
+) -> PostResult {
     assert!(l > 0, "post_viterbi on an empty sequence");
     assert!(l <= 100_000, "Target sequence length > 100K, over comparison pipeline limit");
     assert_eq!(dsq.len(), l + 2, "dsq must be 1-indexed with both sentinels");
     assert_eq!(om.l, l, "FbProfile not length-configured for this sequence");
     let tau = gm.evparam[FTAU] as f64;
     let lambda = gm.evparam[FLAMBDA] as f64;
-
-    let fwdsc = forward(false, dsq, l, om, &mut ws.oxf);
-    let seq_score = bits(fwdsc - filtersc);
-    let p = exp_surv(seq_score as f64, tau, lambda);
-    if p > cfg.f3 {
-        return PostResult { fwdsc, outcome: PostOutcome::FailF3 };
-    }
-
-    backward(false, dsq, l, om, &ws.oxf, &mut ws.oxb);
     let sq = SeqInfo { name: sq_name, acc: sq_acc, desc: sq_desc, dsq, l };
-    ws.ddef.by_posterior_heuristics(&sq, om, gm, &ws.oxf, &ws.oxb);
+
+    let mut _tp = PostTimer(None);
+    let fwdsc = match src {
+        Decoded::Cpu => {
+            let tf = crate::prof::start();
+            let fwdsc = forward(false, dsq, l, om, &mut ws.oxf);
+            crate::prof::add(crate::prof::FWD, tf, 1);
+            if !f3_pass(gm, cfg, fwdsc, filtersc) {
+                return PostResult { fwdsc, outcome: PostOutcome::FailF3 };
+            }
+            _tp = PostTimer(crate::prof::start());
+            let tb = crate::prof::start();
+            backward(false, dsq, l, om, &ws.oxf, &mut ws.oxb);
+            crate::prof::add(crate::prof::BCK, tb, 1);
+            ws.ddef.by_posterior_heuristics(&sq, om, gm, &ws.oxf, &ws.oxb);
+            fwdsc
+        }
+        Decoded::Gpu { fwdsc, dd, ens } => {
+            _tp = PostTimer(crate::prof::start());
+            ws.ddef.by_posterior_heuristics_decoded(&sq, om, gm, dd, ens);
+            fwdsc
+        }
+    };
     ws.trim();
     let ddef = &mut ws.ddef;
     if ddef.nregions == 0 || ddef.nenvelopes == 0 || ddef.dcl.is_empty() {
@@ -175,7 +225,11 @@ pub fn post_viterbi(
         sortkey: if cfg.inc_by_e { -lnp } else { seq_score as f64 },
         sum_score,
         sum_lnp: exp_logsurv(sum_score as f64, tau, lambda),
-        dcl: std::mem::take(&mut ddef.dcl),
+        dcl: {
+            let mut d = std::mem::take(&mut ddef.dcl);
+            d.shrink_to_fit();
+            d
+        },
         best_domain: 0,
         seqidx,
         ..Default::default()
@@ -211,4 +265,11 @@ pub fn post_viterbi(
     }
 
     PostResult { fwdsc, outcome: PostOutcome::Hit(Box::new(hit)) }
+}
+
+struct PostTimer(Option<std::time::Instant>);
+impl Drop for PostTimer {
+    fn drop(&mut self) {
+        crate::prof::add(crate::prof::POST, self.0, 1);
+    }
 }

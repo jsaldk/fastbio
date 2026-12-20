@@ -105,7 +105,11 @@ pub fn alidisplay_create(tr: &Trace, om: &FbProfile, gm: &Profile, sq: &SeqInfo)
             s => panic!("invalid state {s} in trace: not M,D,I"),
         }
     }
-    let tos = |v: Vec<u8>| String::from_utf8(v).expect("non-UTF8 alignment line");
+    // shrink: the lines grew by push (capacity up to 2x), and hits are held until output
+    let tos = |mut v: Vec<u8>| {
+        v.shrink_to_fit();
+        String::from_utf8(v).expect("non-UTF8 alignment line")
+    };
     AliDisplay {
         rfline,
         mmline: None,
@@ -117,13 +121,11 @@ pub fn alidisplay_create(tr: &Trace, om: &FbProfile, gm: &Profile, sq: &SeqInfo)
         n: len,
         hmmname: gm.name.clone(),
         hmmacc: gm.acc.clone().unwrap_or_default(),
-        hmmdesc: gm.desc.clone().unwrap_or_default(),
         hmmfrom: tr.k[z1],
         hmmto: tr.k[z2],
         m: gm.m as i32,
         sqname: sq.name.to_string(),
         sqacc: sq.acc.unwrap_or("").to_string(),
-        sqdesc: sq.desc.unwrap_or("").to_string(),
         sqfrom: tr.i[z1] as i64,
         sqto: tr.i[z2] as i64,
         l: sq.l as i64,

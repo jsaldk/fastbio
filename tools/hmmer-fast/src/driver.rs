@@ -10,6 +10,7 @@
 //! to the number of models, exactly as in C.
 
 use crate::engine::Engine;
+use crate::gpupipe;
 use crate::hmm::Hmm;
 use crate::model::ModelCtx;
 use crate::output::{self, DisplayOpts, OptEcho, Stopwatch, Timing};
@@ -22,7 +23,7 @@ use crate::types::PipelineStats;
 use std::io::Write;
 use std::sync::mpsc::sync_channel;
 use std::sync::Arc;
-use crate::msv::Xe;
+use std::time::Instant;
 
 pub struct RunOpts {
     pub opts: OptEcho,
@@ -51,7 +52,7 @@ fn hit_bytes(h: &crate::types::Hit) -> usize {
         b += 160;
         if let Some(a) = &d.ad {
             b += 400 + a.model.len() + a.mline.len() + a.aseq.len() + s(&a.ppline) + s(&a.rfline) + s(&a.mmline) + s(&a.csline);
-            b += a.hmmname.len() + a.hmmacc.len() + a.hmmdesc.len() + a.sqname.len() + a.sqacc.len() + a.sqdesc.len();
+            b += a.hmmname.len() + a.hmmacc.len() + a.sqname.len() + a.sqacc.len();
         }
     }
     b
@@ -128,7 +129,7 @@ impl SeqDb {
         }
         let path = self.path.clone();
         let batch_res = self.batch_res;
-        let (tx, rx) = sync_channel::<SeqBatch>(2);
+        let (tx, rx) = sync_channel::<SeqBatch>(1);
         let mut cache: Option<Vec<Arc<SeqBatch>>> = Some(Vec::new());
         let mut cached_res = 0usize;
         std::thread::scope(|sc| {
@@ -186,7 +187,9 @@ pub fn hmmsearch(eng: &Engine, mut ro: RunOpts) {
         }
         let sw = Stopwatch::start();
         let g_n = hmms.len();
+        let tb = crate::prof::start();
         let models = build_models(&hmms, model_idx, eng.isa, eng.threads);
+        crate::prof::add(crate::prof::BUILD, tb, g_n as u64);
         model_idx += g_n;
         let cfgs: Vec<PliConfig> = hmms
             .iter()
@@ -203,10 +206,7 @@ pub fn hmmsearch(eng: &Engine, mut ro: RunOpts) {
             .collect();
         let (mut nseqs, mut nres) = (0u64, 0u64);
         let mut held = 0usize;
-        // GPU SSV of batch k+1 runs on a helper thread while the CPU threads process batch k.
-        let mut prev: Option<(Arc<SeqBatch>, Option<Vec<Option<Xe>>>)> = None;
-        let mut process = |b: &SeqBatch, xe: Option<Vec<Option<Xe>>>| {
-            let r = eng.run_with(&models, &cfgs, b, b.first_index, xe.as_deref());
+        let mut absorb = |r: crate::engine::PairResults| {
             for (g, _s, h) in r.hits {
                 held += hit_bytes(&h);
                 ths[g].push(h);
@@ -215,28 +215,60 @@ pub fn hmmsearch(eng: &Engine, mut ro: RunOpts) {
                 st.merge(pm);
             }
         };
-        db.for_each(|batch| {
-            nseqs += batch.n() as u64;
-            nres += batch.residues() as u64;
-            std::thread::scope(|sc| {
-                let gpu_job = eng.gpu.as_ref().map(|_| {
-                    let (models, b) = (&models, batch.clone());
-                    sc.spawn(move || eng.gpu_xe(models, &b))
+        if let Some(gpu) = eng.gpu.as_ref() {
+            // GPU cascade of batch k+1 runs on a helper thread while the CPU threads do the
+            // post stage (domain definition, alignments) of batch k.
+            let grp = gpupipe::upload_group(gpu, &models);
+            let mut prev: Option<(Arc<SeqBatch>, gpupipe::CascadeOut)> = None;
+            db.for_each(|batch| {
+                nseqs += batch.n() as u64;
+                nres += batch.residues() as u64;
+                std::thread::scope(|sc| {
+                    let (models, cfgs, grp, b) = (&models, &cfgs, &grp, batch.clone());
+                    let job = sc.spawn(move || {
+                        let t = Instant::now();
+                        let co = gpupipe::cascade(gpu, grp, eng.isa, eng.threads, models, cfgs, &b);
+                        (co, t.elapsed().as_secs_f64())
+                    });
+                    let tp = Instant::now();
+                    if let Some((pb, co)) = prev.take() {
+                        absorb(eng.post(models, cfgs, &pb, pb.first_index, &co));
+                    }
+                    let t_post = tp.elapsed().as_secs_f64();
+                    let tw = crate::prof::start();
+                    let (co, t_casc) = job.join().unwrap_or_else(|_| die("GPU worker thread panicked"));
+                    crate::prof::add(crate::prof::GPU_WAIT, tw, 1);
+                    gpupipe::balance(t_casc, t_post);
+                    if crate::prof::enabled() {
+                        let mx = crate::engine::ITEM_MAX.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9;
+                        let sm = crate::engine::ITEM_SUM.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9;
+                        eprintln!("# batch: cascade {t_casc:.3} s, post {t_post:.3} s (items {sm:.2} thread-s, longest {mx:.3} s)");
+                    }
+                    prev = Some((batch, co));
                 });
-                if let Some((pb, pxe)) = prev.take() {
-                    process(&pb, pxe);
-                }
-                let xe = gpu_job.map(|j| j.join().unwrap_or_else(|_| die("GPU worker thread panicked")));
-                prev = Some((batch, xe.flatten()));
             });
-        });
-        if let Some((pb, pxe)) = prev.take() {
-            process(&pb, pxe);
+            if let Some((pb, co)) = prev.take() {
+                absorb(eng.post(&models, &cfgs, &pb, pb.first_index, &co));
+            }
+        } else {
+            db.for_each(|batch| {
+                nseqs += batch.n() as u64;
+                nres += batch.residues() as u64;
+                absorb(eng.run(&models, &cfgs, &batch, batch.first_index));
+            });
         }
         drop(models);
         let per_model = held / g_n + 1;
-        group_cap = (ro.hit_budget / (2 * per_model)).clamp(4, 4096);
+        if crate::prof::enabled() {
+            let st = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+            let kb = |k: &str| st.lines().find(|l| l.starts_with(k)).map(|l| l.split_whitespace().nth(1).unwrap_or("0").to_string()).unwrap_or_default();
+            eprintln!("# group: {g_n} models, held hits {:.1} MB (estimate), VmRSS {} kB, VmHWM {} kB", held as f64 / 1048576.0, kb("VmRSS"), kb("VmHWM"));
+        }
+        // at most double per group (a first group with few hits must not license one huge group),
+        // at most 32 models (one group of hit-heavy models sets the peak RSS)
+        group_cap = (ro.hit_budget / (2 * per_model)).clamp(4, 32).min(group_cap * 2);
         let timing = group_timing(sw.stop(), g_n);
+        let to = crate::prof::start();
         for (g, h) in hmms.iter().enumerate() {
             nquery += 1;
             let st = &mut stats[g];
@@ -256,6 +288,7 @@ pub fn hmmsearch(eng: &Engine, mut ro: RunOpts) {
             }
             *th = TopHits::new();
         }
+        crate::prof::add(crate::prof::OUTPUT, to, g_n as u64);
     }
     if nquery == 0 {
         die(format!("Failed to read any HMMs from {}", ro.hmmfile));
@@ -288,6 +321,21 @@ pub fn hmmscan(eng: &Engine, mut ro: RunOpts) {
         let mut pending = None;
         let mut model_idx = 0usize;
         let (mut nmodels, mut nnodes) = (0u64, 0u64);
+        let mut absorb = |r: crate::engine::PairResults, base: usize| {
+            for (g, s, mut h) in r.hits {
+                h.seqidx = (base + g) as i64;
+                ths[s].push(h);
+            }
+            for (st, ps) in stats.iter_mut().zip(&r.per_seq) {
+                st.n_past_msv += ps[0] as u64;
+                st.n_past_bias += ps[1] as u64;
+                st.n_past_vit += ps[2] as u64;
+                st.n_past_fwd += ps[3] as u64;
+            }
+        };
+        // GPU: the cascade of model group k+1 runs on a helper thread while the CPU threads do
+        // the post stage of group k.
+        let mut prev: Option<(Vec<ModelCtx>, Vec<PliConfig>, usize, gpupipe::CascadeOut)> = None;
         loop {
             let hmms = next_group(&mut src, &mut pending, ro.model_budget, 4096);
             if hmms.is_empty() {
@@ -301,21 +349,41 @@ pub fn hmmscan(eng: &Engine, mut ro: RunOpts) {
                     c
                 })
                 .collect();
+            let tb = crate::prof::start();
             let models = build_models(&hmms, model_idx, eng.isa, eng.threads);
+            crate::prof::add(crate::prof::BUILD, tb, hmms.len() as u64);
             nmodels += hmms.len() as u64;
             nnodes += hmms.iter().map(|h| h.m as u64).sum::<u64>();
-            let r = eng.run(&models, &cfgs, &q, q.first_index);
-            for (g, s, mut h) in r.hits {
-                h.seqidx = (model_idx + g) as i64;
-                ths[s].push(h);
+            drop(hmms);
+            match eng.gpu.as_ref() {
+                Some(gpu) => {
+                    let co = std::thread::scope(|sc| {
+                        let (m, c, qb) = (&models, &cfgs, &q);
+                        let job = sc.spawn(move || {
+                            let t = Instant::now();
+                            let grp = gpupipe::upload_group(gpu, m);
+                            let co = gpupipe::cascade(gpu, &grp, eng.isa, eng.threads, m, c, qb);
+                            (co, t.elapsed().as_secs_f64())
+                        });
+                        let tp = Instant::now();
+                        if let Some((pm, pc, base, pco)) = prev.take() {
+                            absorb(eng.post(&pm, &pc, &q, q.first_index, &pco), base);
+                        }
+                        let t_post = tp.elapsed().as_secs_f64();
+                        let tw = crate::prof::start();
+                        let (co, t_casc) = job.join().unwrap_or_else(|_| die("GPU worker thread panicked"));
+                        crate::prof::add(crate::prof::GPU_WAIT, tw, 1);
+                        gpupipe::balance(t_casc, t_post);
+                        co
+                    });
+                    prev = Some((models, cfgs, model_idx, co));
+                }
+                None => absorb(eng.run(&models, &cfgs, &q, q.first_index), model_idx),
             }
-            for (st, ps) in stats.iter_mut().zip(&r.per_seq) {
-                st.n_past_msv += ps[0] as u64;
-                st.n_past_bias += ps[1] as u64;
-                st.n_past_vit += ps[2] as u64;
-                st.n_past_fwd += ps[3] as u64;
-            }
-            model_idx += hmms.len();
+            model_idx = nmodels as usize;
+        }
+        if let Some((pm, pc, base, pco)) = prev.take() {
+            absorb(eng.post(&pm, &pc, &q, q.first_index, &pco), base);
         }
         if nmodels == 0 {
             die(format!("Failed to read any HMMs from {}", ro.hmmfile));

@@ -29,7 +29,7 @@ pub struct FilterWorkspace {
 }
 
 #[inline]
-fn bits(sc: f32, null: f32) -> f32 {
+pub fn bits(sc: f32, null: f32) -> f32 {
     // C: seq_score (float) = (sc - null) / eslCONST_LOG2 (double)
     ((sc - null) as f64 / std::f64::consts::LN_2) as f32
 }
@@ -58,6 +58,8 @@ pub fn run_filters<'a>(
     vt.clear();
     ws.level.clear();
     ws.level.resize(targets.len(), 0);
+    let t_loop = crate::prof::start();
+    let mut bias_ns = 0u64;
     for (t, tg) in targets.iter().enumerate() {
         let l = tg.l;
         stats.nseqs += 1;
@@ -81,7 +83,11 @@ pub fn run_filters<'a>(
         stats.n_past_msv += 1;
         ws.level[t] = 1;
         let filtersc = if cfg.do_biasfilter {
+            let tb = crate::prof::start();
             let fs = bg.filter_score(tg.dsq, l);
+            if let Some(tb) = tb {
+                bias_ns += tb.elapsed().as_nanos() as u64;
+            }
             p = gumbel_surv(bits(usc, fs) as f64, mmu, mlambda);
             if p > cfg.f1 {
                 continue;
@@ -101,10 +107,17 @@ pub fn run_filters<'a>(
             out.push(Survivor { t, nullsc, filtersc });
         }
     }
+    if let Some(t) = t_loop {
+        let tot = t.elapsed().as_nanos() as u64;
+        crate::prof::add_ns(crate::prof::SSV, tot.saturating_sub(bias_ns), targets.len() as u64);
+        crate::prof::add_ns(crate::prof::BIAS, bias_ns, 0);
+    }
     if !vt.is_empty() {
+        let tv = crate::prof::start();
         ws.vout.clear();
         ws.vout.resize(vt.len(), 0.0);
         vit_batch(&ctx.vit, isa, vt, &mut ws.vout, &mut ws.vit);
+        crate::prof::add(crate::prof::VIT, tv, vt.len() as u64);
         for (j, &(t, nullsc, filtersc)) in ws.vidx.iter().enumerate() {
             let p = gumbel_surv(bits(ws.vout[j], filtersc) as f64, vmu, vlambda);
             if p > cfg.f2 {

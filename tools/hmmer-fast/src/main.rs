@@ -113,7 +113,21 @@ fn gpustats(args: &[String]) {
     eprintln!("xe mismatches: {nmis} of {nchk} checked pairs (every 7th sequence, all GPU models)");
 }
 
+fn gpucheck(args: &[String]) {
+    let isa = simd::detect();
+    let gpu = cuda::Gpu::load(0).unwrap_or_else(|e| panic!("GPU load failed: {e}"));
+    eprintln!("gpu: {} ({} SMs) via {}", gpu.name, gpu.sm_count, gpu.lib);
+    let hmms = hmm::read_all_hmms(&args[0]).unwrap_or_else(|e| panic!("{e}"));
+    let batch = seqio::read_all(&args[1]).unwrap_or_else(|e| panic!("{e}"));
+    let max_pairs = args.get(2).map(|v| v.parse().unwrap()).unwrap_or(50_000);
+    let ctxs: Vec<model::ModelCtx> = hmms.iter().enumerate().map(|(i, h)| model::ModelCtx::new(i, h, isa)).collect();
+    let bad = gpupipe::selfcheck(&gpu, &ctxs, &batch, isa, max_pairs);
+    eprintln!("GPUCHECK {}", if bad == 0 { "PASS" } else { "FAIL" });
+    std::process::exit(if bad == 0 { 0 } else { 1 });
+}
+
 fn main() {
+    hmmer_fast::simd::malloc_tune();
     let args: Vec<String> = std::env::args().collect();
     let argv0 = args.first().cloned().unwrap_or_else(|| "hmmer-fast".into());
     let base = std::path::Path::new(&argv0).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -121,7 +135,7 @@ fn main() {
     let (prog, rest, a0) = match base.as_str() {
         "hmmsearch" | "hmmscan" | "hmmpress" => (base.clone(), &args[1..], argv0.clone()),
         _ => match args.get(1).map(|s| s.as_str()) {
-            Some(p @ ("hmmsearch" | "hmmscan" | "hmmpress" | "filterstats" | "prof" | "gpustats" | "info")) => {
+            Some(p @ ("hmmsearch" | "hmmscan" | "hmmpress" | "filterstats" | "prof" | "gpustats" | "gpucheck" | "info")) => {
                 (p.to_string(), &args[2..], p.to_string())
             }
             Some("--info") => ("info".to_string(), &args[2..], argv0.clone()),
@@ -144,6 +158,7 @@ fn main() {
         "filterstats" => filterstats(rest),
         "prof" => prof(rest),
         "gpustats" => gpustats(rest),
+        "gpucheck" => gpucheck(rest),
         _ => unreachable!(),
     }
 }

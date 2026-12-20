@@ -1,6 +1,14 @@
-// hmmer-fast CUDA backend: SSV filter for every (model, sequence) pair of a model block x
-// sequence batch.
+// hmmer-fast CUDA backend: the whole HMMER 3.4 filter cascade on the GPU.
+//   SSV (warp per comparison, below), then per surviving pair (thread per comparison, file
+//   hmmer_fast_cuda_pipe.cuh): bias filter, Viterbi filter, Forward parser, and a fused
+//   Forward + Backward parser + domain decoding that returns only btot/etot/mocc per residue.
 //
+// Exactness: the float kernels repeat the CPU code operation by operation (the striped 4-lane
+// order of C HMMER, mul/add/div with flush-to-zero, never fused multiply-add). Where C converts
+// a double logarithm to float, the GPU checks that the rounding is certain despite libm
+// differences and otherwise flags the pair so the host recomputes it on the CPU.
+//
+// SSV:
 // Clean-room position-striped warp design: one warp runs one (model, sequence) comparison;
 // lane l owns the contiguous model positions k = l*TC .. l*TC+TC-1 in registers. Each DP row
 // needs one shuffle (the k-1 neighbour across lanes) and one broadcast residue. The model's
@@ -13,15 +21,16 @@
 //
 // Exported C ABI (dlopen'ed by the Rust binary; no link-time CUDA dependency):
 //   hf_cuda_abi_version, hf_cuda_last_error, hf_cuda_open, hf_cuda_close,
-//   hf_cuda_upload_models, hf_cuda_ssv_cross
+//   hf_cuda_upload_models, hf_cuda_set_seqs, hf_cuda_ssv, and the pipeline calls in hmmer_fast_cuda_pipe.cuh
 
 #include <cuda_runtime.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <vector>
 
-#define HF_ABI_VERSION 2
+#define HF_ABI_VERSION 4
 #define KP 29
 #define MAX_TC 48                 // cells per lane => P <= 32*48 = 1536
 #define FULL 0xffffffffu
@@ -38,12 +47,29 @@ struct HfCtx {
   int32_t *d_slen = nullptr; size_t slen_cap = 0;
   int16_t *d_out = nullptr;  size_t out_cap = 0;
   int nmodels = 0;
+  int nseq = 0;
+  std::vector<int32_t> h_slen;  // host copy of the current batch's lengths
+  // pipeline state (hmmer_fast_cuda_pipe.cuh)
+  uint8_t *d_prof = nullptr; size_t prof_cap = 0;     // model profile blob
+  void *d_desc = nullptr;    size_t desc_cap = 0;     // ModelDesc[]
+  std::vector<int32_t> h_M, h_Q, h_tw, h_tv;          // per model (host)
+  void *d_jobs = nullptr;    size_t jobs_cap = 0;
+  int32_t *d_perm = nullptr; size_t perm_cap = 0;
+  int64_t *d_aux = nullptr;  size_t aux_cap = 0;      // per-warp row offsets / per-job output offsets
+  int64_t *d_aux2 = nullptr; size_t aux2_cap = 0;
+  uint8_t *d_rows = nullptr; size_t rows_cap = 0;     // DP row scratch (bytes)
+  float *d_xmx = nullptr;    size_t xmx_cap = 0;      // fwd/bck special-state scratch (floats)
+  float *d_fout = nullptr;   size_t fout_cap = 0;     // float outputs
+  int32_t *d_iout = nullptr; size_t iout_cap = 0;     // int outputs/flags
   std::vector<int32_t> P;    // host copy of model widths
   cudaStream_t stream = nullptr;
+  cudaStream_t ws[8] = {};  // warp-kernel buckets run concurrently on these
+  cudaEvent_t ev = nullptr;
   char err[256] = {0};
 };
 
 static HfCtx g;
+static void rg_free();  // hmmer_fast_cuda_region.cuh
 
 static int fail(const char *what, cudaError_t e) {
   snprintf(g.err, sizeof g.err, "%s: %s", what, cudaGetErrorString(e));
@@ -179,6 +205,8 @@ HF_API int hf_cuda_open(int device, char *name, int namelen, int *sm_count, size
   g.device = device;
   g.sm_count = p.multiProcessorCount;
   CK(cudaStreamCreateWithFlags(&g.stream, cudaStreamNonBlocking), "cudaStreamCreate");
+  for (auto &s : g.ws) CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "cudaStreamCreate");
+  CK(cudaEventCreateWithFlags(&g.ev, cudaEventDisableTiming), "cudaEventCreate");
   // touch the context with a tiny kernel-free op so failures surface here
   CK(cudaFree(0), "cudaFree(0)");
   return 0;
@@ -187,7 +215,13 @@ HF_API int hf_cuda_open(int device, char *name, int namelen, int *sm_count, size
 HF_API void hf_cuda_close(void) {
   cudaFree(g.d_tab); cudaFree(g.d_moff); cudaFree(g.d_mP); cudaFree(g.d_mids); cudaFree(g.d_seq);
   cudaFree(g.d_soff); cudaFree(g.d_slen); cudaFree(g.d_out);
+  cudaFree(g.d_prof); cudaFree(g.d_desc); cudaFree(g.d_jobs); cudaFree(g.d_perm); cudaFree(g.d_aux);
+  cudaFree(g.d_aux2); cudaFree(g.d_rows); cudaFree(g.d_xmx); cudaFree(g.d_fout); cudaFree(g.d_iout);
   if (g.stream) cudaStreamDestroy(g.stream);
+  for (auto s : g.ws)
+    if (s) cudaStreamDestroy(s);
+  if (g.ev) cudaEventDestroy(g.ev);
+  rg_free();
   g = HfCtx();
 }
 
@@ -221,20 +255,28 @@ HF_API int hf_cuda_upload_models(const uint8_t *tables, size_t nbytes, const int
   return 0;
 }
 
-// SSV for every uploaded model x every sequence. seq holds digital sequences with sentinels;
-// sequence s is seq[soff[s] .. soff[s]+slen[s]+1] (residues at 1..L). out[m*nseq + s] receives
-// the signed max cell value (int16-clamped) for model m, sequence s.
-HF_API int hf_cuda_ssv_cross(const uint8_t *seq, size_t seq_bytes, const int64_t *soff, const int32_t *slen, int nseq,
-                             int16_t *out) {
-  if (nseq == 0 || g.nmodels == 0) return 0;
-  if (grow(&g.d_seq, &g.seq_cap, seq_bytes, "alloc seq")) return -1;
-  if (grow(&g.d_soff, &g.soff_cap, (size_t)nseq, "alloc soff")) return -1;
-  if (grow(&g.d_slen, &g.slen_cap, (size_t)nseq, "alloc slen")) return -1;
-  const size_t nout = (size_t)g.nmodels * nseq;
-  if (grow(&g.d_out, &g.out_cap, nout, "alloc out")) return -1;
+// Upload the sequence batch used by every following kernel call. seq holds digital sequences
+// with sentinels; sequence s is seq[soff[s] .. soff[s]+slen[s]+1] (residues at 1..L).
+HF_API int hf_cuda_set_seqs(const uint8_t *seq, size_t seq_bytes, const int64_t *soff, const int32_t *slen, int nseq) {
+  if (grow(&g.d_seq, &g.seq_cap, seq_bytes + 64, "alloc seq")) return -1;
+  if (grow(&g.d_soff, &g.soff_cap, (size_t)nseq + 1, "alloc soff")) return -1;
+  if (grow(&g.d_slen, &g.slen_cap, (size_t)nseq + 1, "alloc slen")) return -1;
   CK(cudaMemcpyAsync(g.d_seq, seq, seq_bytes, cudaMemcpyHostToDevice, g.stream), "copy seq");
   CK(cudaMemcpyAsync(g.d_soff, soff, nseq * sizeof(int64_t), cudaMemcpyHostToDevice, g.stream), "copy soff");
   CK(cudaMemcpyAsync(g.d_slen, slen, nseq * sizeof(int32_t), cudaMemcpyHostToDevice, g.stream), "copy slen");
+  g.h_slen.assign(slen, slen + nseq);
+  g.nseq = nseq;
+  CK(cudaStreamSynchronize(g.stream), "sync seqs");
+  return 0;
+}
+
+// SSV for every uploaded SSV model x every sequence of the current batch. out[m*nseq + s]
+// receives the signed max cell value (int16-clamped) for model m, sequence s.
+HF_API int hf_cuda_ssv(int16_t *out) {
+  const int nseq = g.nseq;
+  if (nseq == 0 || g.nmodels == 0) return 0;
+  const size_t nout = (size_t)g.nmodels * nseq;
+  if (grow(&g.d_out, &g.out_cap, nout, "alloc out")) return -1;
   int cnt[NTCS] = {0};
   for (int m = 0; m < g.nmodels; m++) cnt[bucket_of(g.P[m])]++;
   // Sequences per block: enough blocks to fill the GPU, enough sequences to amortize staging.
@@ -270,3 +312,5 @@ HF_API int hf_cuda_ssv_cross(const uint8_t *seq, size_t seq_bytes, const int64_t
 }
 
 }  // extern "C"
+
+#include "hmmer_fast_cuda_pipe.cuh"

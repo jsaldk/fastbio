@@ -11,13 +11,51 @@ use crate::filter::{run_filters, FilterWorkspace, Survivor};
 use crate::model::ModelCtx;
 use crate::msv::Xe;
 use crate::pipeline::{Mode, PliConfig};
-use crate::post::{post_viterbi, PostOutcome, PostWorkspace};
+use crate::domaindef::Ensemble;
+use crate::gpupipe::CascadeOut;
+use crate::post::{post_tail, post_viterbi, Decoded, PostOutcome, PostWorkspace};
 use crate::seqio::SeqBatch;
 use crate::simd::Isa;
 use crate::types::{Hit, PipelineStats};
 use crate::vit::Target;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
+
+/// Bounds the full DP matrices (region Forward, envelope rescoring) that post threads hold at
+/// once: survivors whose matrices could exceed DP_GATE_MIN wait while other such survivors hold
+/// more than dp_gate_cap() in total (one is always admitted). A waiting thread blocks on a condvar;
+/// it never holds a pass while waiting, so there is no deadlock and no spinning.
+static DP_USED: Mutex<usize> = Mutex::new(0);
+static DP_CV: Condvar = Condvar::new();
+const DP_GATE_MIN: usize = 4 << 20;
+
+/// DP_GATE_CAP: 96 MB; HMMER_FAST_DP_MB overrides.
+fn dp_gate_cap() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("HMMER_FAST_DP_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(96) << 20)
+}
+
+struct DpPass(usize);
+
+fn dp_admit(l: usize, q: usize) -> Option<DpPass> {
+    let bytes = 2 * (l + 1) * 3 * q * 16;
+    if bytes < DP_GATE_MIN {
+        return None;
+    }
+    let mut u = DP_USED.lock().unwrap();
+    while *u > 0 && *u + bytes > dp_gate_cap() {
+        u = DP_CV.wait(u).unwrap();
+    }
+    *u += bytes;
+    Some(DpPass(bytes))
+}
+
+impl Drop for DpPass {
+    fn drop(&mut self) {
+        *DP_USED.lock().unwrap() -= self.0;
+        DP_CV.notify_all();
+    }
+}
 
 use crate::cuda::GPU_MAX_P;
 
@@ -54,7 +92,12 @@ impl Engine {
     /// GPU SSV stage for a model block x batch (None without a GPU). Safe to run on a helper
     /// thread while CPU threads work on another batch.
     pub fn gpu_xe(&self, models: &[ModelCtx], batch: &SeqBatch) -> Option<Vec<Option<Xe>>> {
-        self.gpu.as_ref().map(|gpu| gpu_ssv(gpu, models, batch))
+        self.gpu.as_ref().map(|gpu| {
+            let t = crate::prof::start();
+            let r = gpu_ssv(gpu, models, batch);
+            crate::prof::add(crate::prof::GPU, t, 1);
+            r
+        })
     }
 
     /// CPU pipeline for every pair, using precomputed GPU SSV results when given.
@@ -71,9 +114,10 @@ impl Engine {
         let s_n = batch.n();
         let targets: Vec<Target> = (0..s_n).map(|i| Target { dsq: batch.dsq(i), l: batch.len[i] }).collect();
 
-        // Work items: (model, sequence range), ~8 per thread, ranges of similar residue counts.
+        // Work items: (model, sequence range), ~32 per thread (small items keep the end-of-batch
+        // straggler short when a group has few models), ranges of similar residue counts.
         let total_res: usize = batch.len.iter().sum();
-        let want_ranges = (self.threads * 8).div_ceil(g_n.max(1)).max(1);
+        let want_ranges = (self.threads * 32).div_ceil(g_n.max(1)).max(1);
         let per_range = (total_res / want_ranges).max(1);
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         let (mut st, mut acc) = (0usize, 0usize);
@@ -89,12 +133,14 @@ impl Engine {
             ranges.push((st, s_n));
         }
         let n_items = g_n * ranges.len();
+        let _tw = crate::prof::start();
         let next = AtomicUsize::new(0);
         let outs: Mutex<Vec<ThreadOut>> = Mutex::new(Vec::new());
         let nthreads = self.threads.min(n_items).max(1);
         std::thread::scope(|sc| {
             for _ in 0..nthreads {
                 sc.spawn(|| {
+                    crate::simd::hmmer_fp_init();
                     let mut to = ThreadOut {
                         hits: Vec::new(),
                         per_model: vec![PipelineStats::default(); g_n],
@@ -166,6 +212,7 @@ impl Engine {
                                 };
                                 &zcfg
                             };
+                            let _pass = dp_admit(l, fb.q);
                             let r = post_viterbi(
                                 &mut pws,
                                 fb,
@@ -195,6 +242,7 @@ impl Engine {
                 });
             }
         });
+        crate::prof::add(crate::prof::ENGINE, _tw, 1);
         let mut res = PairResults {
             hits: Vec::new(),
             per_model: vec![PipelineStats::default(); g_n],
@@ -213,6 +261,133 @@ impl Engine {
         }
         res
     }
+}
+
+/// Post-stage item timing for the stage profile (HMMER_FAST_PROFILE=1): longest item, sum.
+pub static ITEM_MAX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static ITEM_SUM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl Engine {
+    /// CPU post stage of the GPU path: domain definition onward for the cascade's survivors
+    /// (or the whole post-Viterbi tail for comparisons the GPU handed back).
+    pub fn post(&self, models: &[ModelCtx], cfgs: &[PliConfig], batch: &SeqBatch, seq_index_base: usize, co: &CascadeOut) -> PairResults {
+        let g_n = models.len();
+        let s_n = batch.n();
+        let n_items = co.surv.len();
+        let next = AtomicUsize::new(0);
+        let outs: Mutex<Vec<ThreadOut>> = Mutex::new(Vec::new());
+        let nthreads = self.threads.min(n_items).max(1);
+        let _tw = crate::prof::start();
+        std::thread::scope(|sc| {
+            for _ in 0..nthreads {
+                sc.spawn(|| {
+                    crate::simd::hmmer_fp_init();
+                    let mut to = ThreadOut { hits: Vec::new(), per_model: vec![PipelineStats::default(); g_n], per_seq: vec![[0u32; 4]; s_n] };
+                    let mut pws = PostWorkspace::new(cfgs[0].seed);
+                    let mut cur_g = usize::MAX;
+                    let mut bg = Bg::new();
+                    let mut fb = None;
+                    loop {
+                        let it = next.fetch_add(1, Ordering::Relaxed);
+                        if it >= n_items {
+                            break;
+                        }
+                        let sv = &co.surv[it];
+                        let (g, s) = (sv.g as usize, sv.s as usize);
+                        let ctx = &models[g];
+                        let cfg = &cfgs[g];
+                        if g != cur_g {
+                            bg = Bg::new();
+                            bg.set_filter(ctx.m, &ctx.gm.compo);
+                            fb = Some(ctx.fb.clone());
+                            cur_g = g;
+                        }
+                        let fb = fb.as_mut().unwrap();
+                        let l = batch.len[s];
+                        bg.set_length(l);
+                        fb.reconfig_length(l);
+                        let desc = &batch.descs[s];
+                        let zcfg;
+                        let pcfg = if cfg.z_set_by_option { cfg } else { zcfg = running_z(cfg, ctx, seq_index_base + s); &zcfg };
+                        let ens: Vec<Ensemble> = co.ens[sv.ens.0 as usize..(sv.ens.0 + sv.ens.1) as usize]
+                            .iter()
+                            .map(|e| Ensemble {
+                                ireg: e.ireg as usize,
+                                jreg: e.jreg as usize,
+                                n2: &co.n2[e.n2..e.n2 + (e.jreg - e.ireg + 1) as usize],
+                                sp: &co.sp[e.sp..e.sp + e.nsp as usize],
+                            })
+                            .collect();
+                        let src = match sv.dd {
+                            Some(o) => Decoded::Gpu { fwdsc: sv.fwdsc, dd: &co.dd[o..o + 3 * (l + 1)], ens: &ens },
+                            None => Decoded::Cpu,
+                        };
+                        let ti = std::time::Instant::now();
+                        let _pass = dp_admit(l, fb.q);
+                        let r = post_tail(
+                            &mut pws,
+                            fb,
+                            &ctx.gm,
+                            &bg,
+                            pcfg,
+                            &batch.names[s],
+                            None,
+                            if desc.is_empty() { None } else { Some(desc.as_str()) },
+                            batch.dsq(s),
+                            l,
+                            sv.nullsc,
+                            sv.filtersc,
+                            (seq_index_base + s) as i64,
+                            src,
+                        );
+                        drop(_pass);
+                        if crate::prof::enabled() {
+                            let ns = ti.elapsed().as_nanos() as u64;
+                            ITEM_MAX.fetch_max(ns, Ordering::Relaxed);
+                            ITEM_SUM.fetch_add(ns, Ordering::Relaxed);
+                        }
+                        if matches!(r.outcome, PostOutcome::FailF3) {
+                            continue;
+                        }
+                        if sv.dd.is_none() {
+                            to.per_seq[s][3] += 1;
+                            to.per_model[g].n_past_fwd += 1;
+                        }
+                        if let PostOutcome::Hit(h) = r.outcome {
+                            to.hits.push((g, s, *h));
+                        }
+                    }
+                    outs.lock().unwrap().push(to);
+                });
+            }
+        });
+        crate::prof::add(crate::prof::ENGINE, _tw, 1);
+        let mut res = PairResults { hits: Vec::new(), per_model: co.per_model.clone(), per_seq: co.per_seq.clone() };
+        for to in outs.into_inner().unwrap() {
+            res.hits.extend(to.hits);
+            for (d, s) in res.per_model.iter_mut().zip(&to.per_model) {
+                d.merge(s);
+            }
+            for (d, s) in res.per_seq.iter_mut().zip(&to.per_seq) {
+                for k in 0..4 {
+                    d[k] += s[k];
+                }
+            }
+        }
+        res
+    }
+}
+
+/// C keeps a hit only if it is reportable under the running Z (targets compared so far:
+/// p7_pli_NewSeq / p7_pli_NewModel). This shapes only the non-reported tail of the hit list
+/// (column widths). Serial semantics: deterministic for any thread count.
+fn running_z(cfg: &PliConfig, ctx: &ModelCtx, seq_global_idx: usize) -> PliConfig {
+    let mut z = cfg.clone();
+    z.z = match cfg.mode {
+        Mode::Search => (seq_global_idx + 1) as f64,
+        Mode::Scan => (ctx.idx + 1) as f64,
+    };
+    z
 }
 
 /// GPU SSV for every (model, sequence) pair whose model fits the kernel; returns xe per pair

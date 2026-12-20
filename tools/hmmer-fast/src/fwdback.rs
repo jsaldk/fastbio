@@ -120,17 +120,13 @@ impl F4 {
         use std::arch::x86_64::*;
         unsafe { F4::from_v(_mm_add_ps(self.v(), b.v())) }
     }
+    /// _mm_mul_ps. Flush-to-zero comes from MXCSR FTZ|DAZ, exactly as in C HMMER: every thread
+    /// that runs the float stages calls `simd::hmmer_fp_init()` first (checked in debug builds).
     #[cfg(all(target_arch = "x86_64", not(hmmer_fast_portable)))]
     #[inline(always)]
     pub fn mul(self, b: F4) -> F4 {
         use std::arch::x86_64::*;
-        unsafe {
-            let p = _mm_castps_si128(_mm_mul_ps(self.v(), b.v()));
-            let expo = _mm_and_si128(p, _mm_set1_epi32(0x7f80_0000));
-            let tiny = _mm_cmpeq_epi32(expo, _mm_setzero_si128());
-            let clear = _mm_and_si128(tiny, _mm_set1_epi32(0x7fff_ffff));
-            F4::from_v(_mm_castsi128_ps(_mm_andnot_si128(clear, p)))
-        }
+        unsafe { F4::from_v(_mm_mul_ps(self.v(), b.v())) }
     }
     #[cfg(all(target_arch = "x86_64", not(hmmer_fast_portable)))]
     #[inline(always)]
@@ -209,6 +205,12 @@ pub const OJ: usize = 2;
 pub const OC: usize = 3;
 pub const OMOVE: usize = 0;
 pub const OLOOP: usize = 1;
+
+/// N/J/C move and loop probabilities for target length l (p7_oprofile_ReconfigLength()).
+pub fn length_moves(nj: f32, l: usize) -> (f32, f32) {
+    let pmove = (2.0f32 + nj) / (l as f32 + 2.0f32 + nj);
+    (pmove, 1.0f32 - pmove)
+}
 
 /// The Forward/Backward part of P7_OPROFILE: striped odds ratios.
 #[derive(Clone, Debug)]
@@ -290,8 +292,7 @@ impl FbProfile {
 
     /// p7_oprofile_ReconfigRestLength(): float N/C/J transitions for target length L.
     pub fn reconfig_length(&mut self, l: usize) {
-        let pmove = (2.0f32 + self.nj) / (l as f32 + 2.0f32 + self.nj);
-        let ploop = 1.0f32 - pmove;
+        let (pmove, ploop) = length_moves(self.nj, l);
         for s in [ON, OC, OJ] {
             self.xf[s][OLOOP] = ploop;
             self.xf[s][OMOVE] = pmove;
@@ -413,6 +414,7 @@ fn range_fail(what: &str) -> ! {
 /// forward_engine(): sparse-rescaled probability-space Forward. `dsq` is 1-indexed (dsq[1..=L]).
 /// Returns the Forward score in nats.
 pub fn forward(do_full: bool, dsq: &[u8], l: usize, om: &FbProfile, ox: &mut Omx) -> f32 {
+    debug_assert!(crate::simd::fp_flush_on(), "MXCSR FTZ|DAZ not set: call simd::hmmer_fp_init()");
     let qn = om.q;
     ox.grow_to(om.m, if do_full { l + 1 } else { 1 }, l);
     ox.m = om.m;
@@ -569,6 +571,7 @@ pub fn forward(do_full: bool, dsq: &[u8], l: usize, om: &FbProfile, ox: &mut Omx
 
 /// backward_engine(): uses the forward matrix's scale factors. Returns the Backward score (nats).
 pub fn backward(do_full: bool, dsq: &[u8], l: usize, om: &FbProfile, fwd: &Omx, bck: &mut Omx) -> f32 {
+    debug_assert!(crate::simd::fp_flush_on(), "MXCSR FTZ|DAZ not set: call simd::hmmer_fp_init()");
     let qn = om.q;
     assert_eq!(fwd.l, l, "fwd matrix size doesn't agree with length L");
     bck.grow_to(om.m, if do_full { l + 1 } else { 1 }, l);

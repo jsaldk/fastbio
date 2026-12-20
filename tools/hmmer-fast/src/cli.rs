@@ -386,7 +386,8 @@ pub fn run_search_or_scan(prog: &str, argv0: &str, args: &[String]) {
     let out = open_out(p.opts.o.as_deref().unwrap_or("-"));
     let tbl = p.opts.tblout.as_deref().map(open_out);
     let dom = p.opts.domtblout.as_deref().map(open_out);
-    let batch_res = if eng.gpu.is_some() { 8 << 20 } else { 4 << 20 };
+    // residues per sequence batch (a batch costs ~1.4 bytes per residue); HMMER_FAST_BATCH_MRES overrides
+    let batch_res = std::env::var("HMMER_FAST_BATCH_MRES").ok().and_then(|v| v.parse::<usize>().ok()).map(|m| m << 20).unwrap_or(16 << 20);
     let ro = RunOpts {
         opts: p.opts,
         pli: p.pli,
@@ -398,11 +399,16 @@ pub fn run_search_or_scan(prog: &str, argv0: &str, args: &[String]) {
         model_budget: 48 << 20,
         batch_res,
         db_cache_res: 64 << 20,
-        hit_budget: 96 << 20,
+        // held hits of one hmmsearch model group (bytes); HMMER_FAST_HIT_MB overrides
+        hit_budget: std::env::var("HMMER_FAST_HIT_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(48) << 20,
     };
     match mode {
         Mode::Search => driver::hmmsearch(&eng, ro),
         Mode::Scan => driver::hmmscan(&eng, ro),
+    }
+    crate::prof::report();
+    if crate::prof::enabled() {
+        eprintln!("# gpu cascade: final CPU share of the Forward stage {:.3}", crate::gpupipe::cpu_share_now());
     }
 }
 

@@ -202,6 +202,29 @@ pub mod x86 {
     }
 }
 
+/// Keep large heap blocks (full DP matrices of long envelopes) out of glibc's arenas: with the
+/// default dynamic mmap threshold, freeing one large block raises the threshold, and later
+/// blocks of that size are served from per-thread arenas that never shrink, so RSS creeps up
+/// with the thread count. A fixed threshold returns them to the OS on free. At most 4 arenas:
+/// with one per thread, each holds its own free pages (2026-12 full-size hmmscan on GPU: peak
+/// RSS 537 MB -> 397 MB, same wall time).
+pub fn malloc_tune() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        extern "C" {
+            fn mallopt(param: i32, value: i32) -> i32;
+        }
+        const M_TRIM_THRESHOLD: i32 = -1;
+        const M_MMAP_THRESHOLD: i32 = -3;
+        mallopt(M_MMAP_THRESHOLD, 1 << 20);
+        mallopt(M_TRIM_THRESHOLD, 8 << 20);
+        if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+            const M_ARENA_MAX: i32 = -8;
+            mallopt(M_ARENA_MAX, 4);
+        }
+    }
+}
+
 /// HMMER's impl_Init(): set MXCSR flush-to-zero and denormals-are-zero, so every SSE float and
 /// double operation (including scalar math and libm results fed into it) flushes subnormals
 /// exactly as C hmmsearch/hmmscan do. Threads created afterwards inherit MXCSR.
@@ -213,4 +236,17 @@ pub fn hmmer_fp_init() {
         csr |= 0x8040; // FTZ (bit 15) | DAZ (bit 6)
         std::arch::asm!("ldmxcsr [{}]", in(reg) &csr, options(nostack, readonly));
     }
+}
+
+/// True when MXCSR has FTZ and DAZ set (always true on non-x86 targets, which use the
+/// portable per-lane flush).
+pub fn fp_flush_on() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let mut csr: u32 = 0;
+        std::arch::asm!("stmxcsr [{}]", in(reg) &mut csr, options(nostack));
+        csr & 0x8040 == 0x8040
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    true
 }

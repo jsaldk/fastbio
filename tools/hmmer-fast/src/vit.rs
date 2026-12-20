@@ -126,7 +126,7 @@ impl VitProfile {
     }
 
     #[inline]
-    fn finish(&self, xc: i16, cmove: i16) -> f32 {
+    pub fn finish(&self, xc: i16, cmove: i16) -> f32 {
         if xc > NEG {
             let mut sc = xc as f32 + cmove as f32 - BASE_W as f32;
             sc /= self.scale_w;

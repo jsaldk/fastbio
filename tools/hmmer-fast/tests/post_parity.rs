@@ -115,6 +115,7 @@ struct QueryHits {
 }
 
 fn run_fixture(fx: &Fixture, nthreads: usize) -> (usize, usize, usize, usize) {
+    hmmer_fast::simd::hmmer_fp_init();
     let hmms = read_all_hmms(&format!("{}/{}", data(), fx.hmm)).expect("hmm read");
     let seqs = read_all(&format!("{}/{}", data(), fx.seq)).expect("seq read");
     let nseq = seqs.n();
@@ -143,6 +144,7 @@ fn run_fixture(fx: &Fixture, nthreads: usize) -> (usize, usize, usize, usize) {
                 for _ in 0..nthreads {
                     let (models, seqs, cfg, next) = (&models, &seqs, &cfg, &next);
                     hs.push(s.spawn(move || {
+                    hmmer_fast::simd::hmmer_fp_init();
                         let mut ws = PostWorkspace::new(cfg.seed);
                         let mut out = Vec::new();
                         let mut npass = 0;
@@ -207,6 +209,7 @@ fn run_fixture(fx: &Fixture, nthreads: usize) -> (usize, usize, usize, usize) {
                 let mut om = om0.clone();
                 let mut bg = bg.clone();
                 hs.push(s.spawn(move || {
+                    hmmer_fast::simd::hmmer_fp_init();
                     let mut ws = PostWorkspace::new(cfg.seed);
                     let mut out = Vec::new();
                     let mut npass = 0usize;
@@ -548,6 +551,7 @@ fn bench_forward_parser() {
         return;
     }
     use hmmer_fast::fwdback::{backward, forward, Omx};
+    hmmer_fast::simd::hmmer_fp_init();
     let hmms = read_all_hmms(&format!("{}/pfam200.hmm", data())).unwrap();
     let seqs = read_all(&format!("{}/sprot20k.fa", data())).unwrap();
     let (mut ox, mut ob) = (Omx::default(), Omx::default());

@@ -18,48 +18,62 @@ reproduces the hit sets, scores, E-values, biases, domain coordinates and alignm
 ## Speed (Before → After vs C HMMER 3.4, same node, same `--cpu 16`)
 
 Cohorts: **hmmsearch**: 200 Pfam-A 33.1 models against all of Swiss-Prot (575,748 sequences,
-209 M residues). **hmmscan**: 2,007 Swiss-Prot sequences against all of Pfam-A 33.1 (18,259
-models). Wall time of the whole command, one run each; RAM is peak resident set; `n/r` = not
-recorded.
+209 M residues; 115.1 M comparisons). **hmmscan**: 2,007 Swiss-Prot sequences against all of
+Pfam-A 33.1 (18,259 models; 36.6 M comparisons). Wall time of the whole command; RAM is peak
+resident set. *Before* is hmmer-fast 0.1.0 (fastbio v0.3.1; the GPU ran only the SSV filter), *After* is
+0.2.0 (this version). Every output below is identical to serial C HMMER 3.4 (0 differing lines; see *Parity*).
 
 ```text
 GPU  (Intel Xeon E5-2680 v4, AVX2, 16 threads + NVIDIA RTX A5000)
-Command    C HMMER 3.4    hmmer-fast      Speedup   RAM (C -> fast)      GPU memory
-hmmsearch  1271.8 s       152.5 s         8.3x      680 MB -> 1130 MB    228 MiB
-hmmscan     719.5 s        25.3 s         28.4x     740 MB ->  501 MB    210 MiB
+Command    C HMMER 3.4   Before            After             Speedup vs C     RAM Before -> After   GPU memory
+hmmsearch  1271.8 s      154.1 s ( 8.3x)   67.8 s (18.8x)    8.3x -> 18.8x    1159 MB -> 608 MB     228 -> 488 MiB
+hmmscan     719.5 s       25.6 s (28.2x)   12.6 s (57.1x)   28.2x -> 57.1x     494 MB -> 391 MB     210 -> 280 MiB
+
+  throughput (After): hmmsearch 1.70 M comparisons/s, hmmscan 2.91 M comparisons/s
+  CUDA 12 backend on the same GPU: hmmsearch 68.7 s, hmmscan 13.0 s (same output bytes)
 
 CPU  (same node, --device cpu)
-hmmsearch  1271.8 s       183.0 s         6.9x      680 MB -> 1021 MB    -
-hmmscan     719.5 s        27.0 s         26.6x     740 MB ->  392 MB    -
+hmmsearch  1271.8 s      183.0 s ( 6.9x)  141.7 s ( 9.0x)                     1021 MB -> 387 MB     -
+hmmscan     719.5 s       27.0 s (26.6x)   21.6 s (33.3x)                      392 MB -> 207 MB     -
 
-CPU  (AMD EPYC 7452, AVX2, 16 threads)
-hmmsearch  1215.3 s       115.0 s         10.6x     626 MB -> 1046 MB    -
-hmmscan     788.7 s        15.4 s         51.2x     601 MB ->  374 MB    -
+CPU  (AMD EPYC 7452, AVX2, 16 threads; mean of 2 runs)
+hmmsearch  1215.3 s      113.3 s (10.7x)   81.5 s (14.9x)                      978 MB -> 393 MB     -
+hmmscan     788.7 s       15.1 s (52.2x)   10.8 s (73.0x)                      370 MB -> 215 MB     -
 ```
 
-* The GPU runs the SSV (first) filter; the remaining stages run on the CPU threads at the same
-  time. So the GPU helps most when the SSV stage dominates (`hmmsearch`: 183 s → 152 s) and
-  little when it does not (`hmmscan`: 27.0 s → 25.3 s). The SSV kernel on its own ran at
-  **1107 Gcells/s** (warm; 1075 cold) on the RTX A5000, with 0 mismatches against the CPU
-  kernel on 571,600 checked (model, sequence) pairs (`hmmer-fast gpustats`).
+* **The GPU now runs the whole filter cascade** (SSV, bias, Viterbi, Forward, and Forward +
+  Backward + posterior decoding for the Forward survivors), not just SSV. On `hmmsearch` the
+  filter stages that took 367 + 53 + 257 + 220 CPU-thread-seconds in CPU mode take 6 + 4 + 4 +
+  76 on the GPU path. What remains is domain definition on the CPU threads (stochastic trace
+  ensembles and envelope rescoring, about 590 thread-seconds of the 68 s run). That stage is
+  now the limit on `hmmsearch`, and it is why the GPU gain is larger on `hmmscan`, where
+  domain definition is a smaller share.
+* Host RAM went down in every mode. `hmmsearch` on the GPU peaks at about 610 MB, from short
+  bursts while a group of hit-heavy models is open. The CPU mode stays under 400 MB.
+* On the EPYC node the CPU mode on its own beats C HMMER by 14.9x (`hmmsearch`) and 73x
+  (`hmmscan`). On the 2016-era Xeon GPU node, the GPU path is 2.1x (`hmmsearch`) and 1.7x
+  (`hmmscan`) faster than that node's own CPU mode.
 * C HMMER's `hmmsearch` used only about one core on average at `--cpu 16` in these runs (`ps`
   showed 91 % CPU on the EPYC node), so `--cpu 16` is its realistic speed on this input, not an
-  under-provisioned baseline.
-* These are single runs on shared nodes. They show the order of magnitude, not a tight
-  confidence interval.
+  under-provisioned baseline. C HMMER times are single runs from the same nodes.
+* GPU numbers: Before and After measured in the same job on an otherwise idle RTX A5000 (After
+  is the mean of 2 runs: 68.0/67.6 s and 12.8/12.5 s). These are shared nodes: the numbers show
+  the size of the gain, not a tight confidence interval.
 
 ## Parity with C HMMER 3.4
 
 Compared against unmodified C HMMER 3.4 output (`-o`, `--tblout`, `--domtblout`), ignoring only
 the run-specific header lines (date, working directory, timings, command echo, file names):
 
-* **5 cohorts × 3 files, identical in all 9 configurations**: AVX-512, AVX2 and portable SIMD;
-  1 thread and 8/16 threads; GPU with CUDA 13 and with CUDA 12; GPU and CPU on a GPU node.
+* **5 cohorts × 3 files, identical in every configuration tested**: AVX-512, AVX2 and portable
+  SIMD; 1 thread and 8/16 threads; GPU with CUDA 13 and with CUDA 12; GPU and CPU on a GPU
+  node. The CUDA 13, CUDA 12 and CPU outputs are also byte-identical to each other.
   The cohorts are 4 globin models × 45 sequences, 300 models × 300 sequences, 200 Pfam-A models
   × 20,000 Swiss-Prot sequences (default thresholds and `--noali --cut_ga`) and `hmmscan` of 500
   sequences against 2,000 Pfam-A models.
-* **Full-size runs** (the speed cohorts above): the GPU output equals the CPU output
-  byte for byte on all six files. Against C HMMER, `--tblout`, `--domtblout` and `-o` are
+* **Full-size runs** (the speed cohorts above): GPU (CUDA 13 and CUDA 12) and CPU output are
+  byte-identical on all six files, and identical to single-threaded (`--cpu 1`) C HMMER 3.4
+  (0 differing lines). Against 16-thread C HMMER, `--tblout`, `--domtblout` and `-o` are
   identical in every score, E-value, bias, coordinate and alignment. The only differences are
   column padding in a few queries (in `-o`, also where a long description is cut). Cause: C
   HMMER decides whether to keep a hit while the search runs, using the number of sequences seen
@@ -135,16 +149,29 @@ to standard output); the exit status is the same.
   alignment matches bit for bit.
 * **Threads that cannot livelock.** Work items (model × sequence range) are handed out from an
   atomic counter, and threads only ever block in `join`. `hmmsearch --cpu 8` pinned to one core
-  with `taskset` completes at about single-core speed (37 s for 200 models × 20,000
-  sequences).
+  with `taskset -c 0` completes at about single-core speed (29 s for 200 models × 20,000
+  sequences). GPU and CPU stages hand work over through bounded channels and condition
+  variables; nothing spins.
 * **Streaming in bounded memory.** Models are processed in groups sized by a memory budget, the
   target database is streamed through a read-ahead thread, and hit lists are bounded per group.
-* **GPU SSV.** On a GPU, the SSV stage runs as a position-striped warp kernel (one warp per
-  comparison, model table in shared memory, one shuffle per DP row) at about 1.1 Tcells/s on an
-  RTX A5000. It runs concurrently with the CPU threads that handle the remaining stages. CUDA 13
-  (`sm_75`–`sm_120` + PTX) and CUDA 12 (`sm_75`–`sm_90` + PTX) backends are both shipped and
-  loaded with `dlopen`. The CUDA 13 backend is tried first and the CUDA 12 one is the fallback
-  for older drivers.
+* **GPU filter cascade.** On a GPU, every filter stage up to domain decoding runs on the
+  device: SSV for all (model, sequence) pairs, then the bias filter, the Viterbi filter, the
+  Forward parser, and a fused Forward + Backward + posterior-decoding kernel for the Forward
+  survivors. The kernels are warp-per-comparison: one warp owns one (model, sequence) pair and
+  keeps the DP row in registers; the Viterbi D→D chain is an exact max-plus warp scan, and the
+  Forward/Backward serial chains are passed lane to lane in C HMMER's order, so every float
+  result has the same bits as the CPU path. A kernel that cannot certify a result bit-exact (or
+  a model too wide for a warp, or a target longer than 4,000 residues) flags the comparison and
+  the CPU code finishes it. Between stages the host applies the P-value gates with the CPU's own
+  functions, so every pass/fail decision is the CPU's.
+* **GPU and CPU overlap.** While the GPU filters sequence batch *k+1*, the CPU threads run
+  domain definition, null2, alignment and hit construction on the survivors of batch *k*. A
+  feedback loop moves a share of the Forward/Backward work between GPU and CPU so that neither
+  side waits for the other.
+* **Two CUDA backends.** CUDA 13 (`sm_75`–`sm_120` + PTX) and CUDA 12 (`sm_75`–`sm_90` + PTX)
+  backends are both shipped and loaded with `dlopen`. The CUDA 13 backend is tried first and
+  the CUDA 12 one is the fallback for older drivers. Without a usable GPU, `--device auto`
+  runs the CPU SIMD path.
 
 On patents: HMMER's SSE filters use Farrar's striped layout. hmmer-fast's filter kernels do
 not; they use the diagonal and lane-batched layouts described above. The float post-processing
@@ -173,8 +200,8 @@ HMMER_FAST_TEST_OUT=<scratch dir> cargo test --release -- --ignored
 ```
 
 Never build with `-C target-cpu=native`: ISA selection happens at run time, and
-`HMMER_FAST_ISA=avx512|avx2|portable` overrides it for testing. Put the CUDA `.so` files next to
-the binary, or point `HMMER_FAST_CUDA_DIR` at their directory.
+`HMMER_FAST_ISA=avx512|avx2|portable` overrides it for testing. The CUDA `.so` files are looked up
+in `HMMER_FAST_CUDA_DIR`, next to the binary, and in `../lib` relative to it (the dist layout).
 
 `libhmmer_fast.so` exports a small C ABI: `hmmer_fast_main(argc, argv)` (where `argv[0]` is
 `hmmsearch`, `hmmscan` or `hmmpress`) and `hmmer_fast_version()`.

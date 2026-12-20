@@ -259,19 +259,19 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>Byte-identical reports</sub></td>
     </tr>
     <tr>
-      <td rowspan="2"><b><a href="tools/hmmer-fast/README.md">hmmer-fast</a></b><br><sub><a href="https://github.com/EddyRivasLab/hmmer">Code</a> · <a href="https://doi.org/10.1371/journal.pcbi.1002195">Paper</a></sub></td>
+      <td rowspan="2"><b><a href="tools/hmmer-fast/README.md">hmmer-fast</a></b><br><sub><a href="https://github.com/EddyRivasLab/hmmer">Code</a> · <a href="https://doi.org/10.1371/journal.pcbi.1002195">Paper</a> · v0.2.0</sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/8.3--28.4x-F97316?style=flat-square" alt="8.3-28.4x"><br><sub>hmmsearch 8.3x · hmmscan 28.4x (RTX A5000, 16 thr)</sub></td>
-      <td><sub>719.5s → <b>25.3s</b> (hmmscan, 16 thr)</sub></td>
-      <td><sub>740M → <b>501M</b> RAM + 0.21G VRAM</sub></td>
-      <td><sub>GPU == CPU exact</sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/18.8--57.1x-F97316?style=flat-square" alt="18.8-57.1x"><br><sub>hmmsearch 18.8x · hmmscan 57.1x (RTX A5000, 16 thr)</sub></td>
+      <td><sub>719.5s → <b>12.6s</b> (hmmscan, 16 thr)</sub></td>
+      <td><sub>1159M → <b>608M</b> RAM + 0.49G VRAM (hmmsearch)</sub></td>
+      <td><sub>CUDA 13 == CUDA 12 == CPU exact</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/6.9--51.2x-4ADE80?style=flat-square" alt="6.9-51.2x"><br><sub>hmmsearch 10.6x · hmmscan 51.2x (16 thr)</sub></td>
-      <td><sub>788.7s → <b>15.4s</b> (hmmscan, 16 thr)</sub></td>
-      <td><sub>601M → <b>374M</b> RAM (0 VRAM)</sub></td>
-      <td><sub>15/15 files identical (5 cohorts)</sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/14.9--73.0x-4ADE80?style=flat-square" alt="14.9-73.0x"><br><sub>hmmsearch 14.9x · hmmscan 73.0x (EPYC AVX2, 16 thr)</sub></td>
+      <td><sub>788.7s → <b>10.8s</b> (hmmscan, 16 thr)</sub></td>
+      <td><sub>978M → <b>393M</b> RAM (0 VRAM)</sub></td>
+      <td><sub>15/15 files identical · 0 diff lines full-size</sub></td>
     </tr>
     <tr>
       <td rowspan="2"><b><a href="tools/dssp-fast/README.md">dssp-fast</a></b><br><sub><a href="https://github.com/PDB-REDO/dssp">Code</a> · <a href="https://doi.org/10.1002/bip.360221211">Paper</a></sub></td>

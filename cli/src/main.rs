@@ -409,19 +409,19 @@ const TOOLS: &[ToolSpec] = &[
         cuda_cu_file: "",
         cuda_libs: &[],
         upstream: "HMMER 3.4 (hmmsearch, hmmscan, hmmpress profile HMM search)",
-        summary: "AVX-512/AVX2 striped MSV/Viterbi filters, SIMD Forward/Backward and CUDA 13/12 SSV kernel; hmmpress writes a binary pack for fast hmmscan",
-        peak_throughput: "1107 Gcells/s GPU SSV kernel",
-        peak_speedup: "6.9-10.6x hmmsearch / 26.6-51.2x hmmscan",
-        exact_parity: "15/15 files identical on 5 cohorts (GPU == CPU == AVX-512 == AVX2); full-size tblout identical after whitespace squeeze",
-        vram: "0.21-0.23 GiB",
+        summary: "AVX-512/AVX2 striped MSV/Viterbi filters, SIMD Forward/Backward and a CUDA 13/12 cascade (SSV, bias, Viterbi, Forward, Fwd+Bck decoding); hmmpress writes a binary pack for fast hmmscan",
+        peak_throughput: "2.91 M comparisons/s GPU hmmscan (1.70 M/s hmmsearch)",
+        peak_speedup: "14.9-18.8x hmmsearch / 57.1-73.0x hmmscan",
+        exact_parity: "15/15 files identical on 5 cohorts (CUDA 13 == CUDA 12 == CPU); full-size outputs 0 differing lines vs serial C HMMER 3.4",
+        vram: "0.28-0.49 GiB",
         weights_hint: "No weights required; bring your own HMM database (for example Pfam-A)",
         cache_subdir: "hmmer-fast",
         example_cmd: "fastbio hmmer hmmsearch --cpu 16 --tblout hits.tbl -E 1e-5 Pfam-A.hmm proteins.fa > hits.out",
         benchmarks: &[
-            BenchRow { backend: "RTX A5000 hmmscan 16t", throughput: "25.3 s", speedup: "28.4x", parity: "GPU == CPU exact", vram: "0.21 GiB" },
-            BenchRow { backend: "RTX A5000 hmmsearch 16t", throughput: "152.5 s", speedup: "8.3x", parity: "GPU == CPU exact", vram: "0.23 GiB" },
-            BenchRow { backend: "CPU EPYC AVX2 hmmscan 16t", throughput: "15.4 s", speedup: "51.2x", parity: "15/15 identical", vram: "0.00 GiB" },
-            BenchRow { backend: "CPU EPYC AVX2 hmmsearch 16t", throughput: "115.0 s", speedup: "10.6x", parity: "15/15 identical", vram: "0.00 GiB" },
+            BenchRow { backend: "RTX A5000 hmmscan 16t", throughput: "12.6 s", speedup: "57.1x", parity: "CU13 == CU12 == CPU exact", vram: "0.28 GiB" },
+            BenchRow { backend: "RTX A5000 hmmsearch 16t", throughput: "67.8 s", speedup: "18.8x", parity: "CU13 == CU12 == CPU exact", vram: "0.49 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 hmmscan 16t", throughput: "10.8 s", speedup: "73.0x", parity: "15/15 identical", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 hmmsearch 16t", throughput: "81.5 s", speedup: "14.9x", parity: "15/15 identical", vram: "0.00 GiB" },
         ],
     },
     ToolSpec {
@@ -561,10 +561,12 @@ fn locate_cuda_so(tool: &ToolSpec, bin_path: Option<&Path>) -> Option<PathBuf> {
     let cu12 = tool.cuda_so.replace(".so", "_cu12.so");
     if let Some(bp) = bin_path {
         if let Some(dir) = bp.parent() {
-            for name in [tool.cuda_so, cu13.as_str(), cu12.as_str()] {
-                let c = dir.join(name);
-                if c.is_file() {
-                    return Some(c);
+            for d in [dir.to_path_buf(), dir.join("../lib")] {
+                for name in [tool.cuda_so, cu13.as_str(), cu12.as_str()] {
+                    let c = d.join(name);
+                    if c.is_file() {
+                        return Some(c);
+                    }
                 }
             }
         }
