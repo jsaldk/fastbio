@@ -1,0 +1,156 @@
+
+ **************************************************************************
+ *                        TM-align (Version 20190822)                     *
+ * An algorithm for protein structure alignment and comparison            *
+ * Based on statistics:                                                   *
+ *       0.0 < TM-score < 0.30, random structural similarity              *
+ *       0.5 < TM-score < 1.00, in about the same fold                    *
+ * Reference: Y Zhang and J Skolnick, Nucl Acids Res 33, 2302-9 (2005)    *
+ * Please email your comments and suggestions to: zhng@umich.edu          *
+ **************************************************************************
+
+Name of Chain_1: AF-A1W893.pdb                                     
+Name of Chain_2: AF-A1WVA4.pdb                                     
+Length of Chain_1:   60 residues
+Length of Chain_2:   62 residues
+
+Aligned length=   30, RMSD=   4.08, Seq_ID=n_identical/n_aligned= 0.133
+TM-score= 0.25318 (if normalized by length of Chain_1)
+TM-score= 0.24887 (if normalized by length of Chain_2)
+(You should use TM-score normalized by length of the reference protein)
+
+(":" denotes aligned residue pairs of d < 5.0 A, "." denotes other aligned residues)
+M---DPKLLELLVCPVTKGPLTYDRER------------QELISRSARLAYP--------VRDGI--P-VLLENEARPLSDEELEQ------
+    :.::  ::::::.                      .:::::::             ..:::  : :::..                  
+-MANQKKL--QVTLRRS----------VHGRLQKHRQCVRGLGLRRM-----HQTVLVDDTPENRGMIRKVSYM------------LEVQEA
+
+
+ **************************************************************************
+ *                        TM-align (Version 20190822)                     *
+ * An algorithm for protein structure alignment and comparison            *
+ * Based on statistics:                                                   *
+ *       0.0 < TM-score < 0.30, random structural similarity              *
+ *       0.5 < TM-score < 1.00, in about the same fold                    *
+ * Reference: Y Zhang and J Skolnick, Nucl Acids Res 33, 2302-9 (2005)    *
+ * Please email your comments and suggestions to: zhng@umich.edu          *
+ **************************************************************************
+
+Name of Chain_1: AF-A1W893.pdb                                     
+Name of Chain_2: AF-A1WXD7.pdb                                     
+Length of Chain_1:   60 residues
+Length of Chain_2:  149 residues
+
+Aligned length=   40, RMSD=   4.03, Seq_ID=n_identical/n_aligned= 0.050
+TM-score= 0.29194 (if normalized by length of Chain_1)
+TM-score= 0.17402 (if normalized by length of Chain_2)
+(You should use TM-score normalized by length of the reference protein)
+
+(":" denotes aligned residue pairs of d < 5.0 A, "." denotes other aligned residues)
+-------------MDPK----LLELLVCP-------VTKGPL--------TYDRERQE-LI--SRSAR-----L-AYPV--------------------------------------------------RDGI----PVLLENEARPLSDEELEQ--------------
+             .:::    ..: ::::       :::::.        :::      ::  :::::     . ::::                                                  ::::    .:..                            
+MTEQRGVVEAFTDGACRGNPGPGG-WGVLLRYGEHERELYGGEPETTNNRMEL-----TAAIRALEALDRPCRVVLTTDSQYVRRGITEWLEGWKRRGWRTASRKPVLNQDLWQRLDELAAYHQVDWHWVRGHAGHAENER--------------ADALANQGIDELVA
+
+
+ **************************************************************************
+ *                        TM-align (Version 20190822)                     *
+ * An algorithm for protein structure alignment and comparison            *
+ * Based on statistics:                                                   *
+ *       0.0 < TM-score < 0.30, random structural similarity              *
+ *       0.5 < TM-score < 1.00, in about the same fold                    *
+ * Reference: Y Zhang and J Skolnick, Nucl Acids Res 33, 2302-9 (2005)    *
+ * Please email your comments and suggestions to: zhng@umich.edu          *
+ **************************************************************************
+
+Name of Chain_1: AF-A1W893.pdb                                     
+Name of Chain_2: AF-A1WVS9.pdb                                     
+Length of Chain_1:   60 residues
+Length of Chain_2:  217 residues
+
+Aligned length=   48, RMSD=   3.57, Seq_ID=n_identical/n_aligned= 0.063
+TM-score= 0.48015 (if normalized by length of Chain_1)
+TM-score= 0.17520 (if normalized by length of Chain_2)
+(You should use TM-score normalized by length of the reference protein)
+
+(":" denotes aligned residue pairs of d < 5.0 A, "." denotes other aligned residues)
+--------------------------------------------------------------------------------------------------------MDPKLL--ELLVCPV-TKGPLTYDRERQELISRSARLA-YPVRD--------GIPVLLE---N--E----A-----RPLSDEELEQ---------------------------------------
+                                                                                                        ::. .:  ::::.   ..:::::::::::::::  ::: :::::        .:::::.   :  .    .     ::.                                              
+MPCALEHIHTRYLGEQPYEPTWTAMRTFTEERSSETRDELWLLQHPPVYTLGQAGRPEHILDTGETPVVHTDRGGQVTWHGPGQLVAYPLLDLRRWGLGVRTLVHAL-EQSVVSLLA--AYGVPSHRREDAPGVYVD--GAKVAALGIRVRRGCSYHGLSLNVCNDPAPFERIHPCGYAGLTT-------TRVHDLGITTPLDRLEVELGIYLLQAIDAASRASRHDRA
+
+
+ **************************************************************************
+ *                        TM-align (Version 20190822)                     *
+ * An algorithm for protein structure alignment and comparison            *
+ * Based on statistics:                                                   *
+ *       0.0 < TM-score < 0.30, random structural similarity              *
+ *       0.5 < TM-score < 1.00, in about the same fold                    *
+ * Reference: Y Zhang and J Skolnick, Nucl Acids Res 33, 2302-9 (2005)    *
+ * Please email your comments and suggestions to: zhng@umich.edu          *
+ **************************************************************************
+
+Name of Chain_1: AF-A1WVA4.pdb                                     
+Name of Chain_2: AF-A1WXD7.pdb                                     
+Length of Chain_1:   62 residues
+Length of Chain_2:  149 residues
+
+Aligned length=   40, RMSD=   3.45, Seq_ID=n_identical/n_aligned= 0.125
+TM-score= 0.34552 (if normalized by length of Chain_1)
+TM-score= 0.19063 (if normalized by length of Chain_2)
+(You should use TM-score normalized by length of the reference protein)
+
+(":" denotes aligned residue pairs of d < 5.0 A, "." denotes other aligned residues)
+------------------MANQKKLQVTLRRSVHGRLQKHRQCVRGLGLRR-MHQTVLVD--------DTPENRGM-IR--------KVSYML------------------------------------------------------------EV--QE---A--------
+                  .::::::::::::.                    ::::::::        :.: :::: :.        ..:.                                                              ::  ::   :        
+MTEQRGVVEAFTDGACRGNPGPGGWGVLLRYG-------------------EHERELYGGEPETTNNRMEL-TAAIRALEALDRPCRVVLT--TDSQYVRRGITEWLEGWKRRGWRTASRKPVLNQDLWQRLDELAAYHQVDWHWVRGHAGHAENERADALANQGIDELVA
+
+
+ **************************************************************************
+ *                        TM-align (Version 20190822)                     *
+ * An algorithm for protein structure alignment and comparison            *
+ * Based on statistics:                                                   *
+ *       0.0 < TM-score < 0.30, random structural similarity              *
+ *       0.5 < TM-score < 1.00, in about the same fold                    *
+ * Reference: Y Zhang and J Skolnick, Nucl Acids Res 33, 2302-9 (2005)    *
+ * Please email your comments and suggestions to: zhng@umich.edu          *
+ **************************************************************************
+
+Name of Chain_1: AF-A1WVA4.pdb                                     
+Name of Chain_2: AF-A1WVS9.pdb                                     
+Length of Chain_1:   62 residues
+Length of Chain_2:  217 residues
+
+Aligned length=   42, RMSD=   3.51, Seq_ID=n_identical/n_aligned= 0.095
+TM-score= 0.35555 (if normalized by length of Chain_1)
+TM-score= 0.14825 (if normalized by length of Chain_2)
+(You should use TM-score normalized by length of the reference protein)
+
+(":" denotes aligned residue pairs of d < 5.0 A, "." denotes other aligned residues)
+---M--AN-----------------------------QKKLQVTLRRSV-----------------HGRLQKHRQCVRGLG--LRRMH-QTVLVDDT---------------------------------------------------------PENRGMIRKVSYMLEVQE---------------------------------------------A-------------------
+   :  ::                             :::::::: :::                 :::: :: .: ..    .:::: ::::::::                                                         .::.                                                           .                   
+MPCALEHIHTRYLGEQPYEPTWTAMRTFTEERSSETRDELWLLQH-PPVYTLGQAGRPEHILDTGETPVV-HT-DR-GG--QVTWHGPGQLVAYPLLDLRRWGLGVRTLVHALEQSVVSLLAAYGVPSHRREDAPGVYVDGAKVAALGIRVRRGCSYH--------------GLSLNVCNDPAPFERIHPCGYAGLTTTRVHDLGITTPLDRLEVELGIYLLQAIDAASRASRHDRA
+
+
+ **************************************************************************
+ *                        TM-align (Version 20190822)                     *
+ * An algorithm for protein structure alignment and comparison            *
+ * Based on statistics:                                                   *
+ *       0.0 < TM-score < 0.30, random structural similarity              *
+ *       0.5 < TM-score < 1.00, in about the same fold                    *
+ * Reference: Y Zhang and J Skolnick, Nucl Acids Res 33, 2302-9 (2005)    *
+ * Please email your comments and suggestions to: zhng@umich.edu          *
+ **************************************************************************
+
+Name of Chain_1: AF-A1WXD7.pdb                                     
+Name of Chain_2: AF-A1WVS9.pdb                                     
+Length of Chain_1:  149 residues
+Length of Chain_2:  217 residues
+
+Aligned length=   86, RMSD=   4.62, Seq_ID=n_identical/n_aligned= 0.070
+TM-score= 0.34515 (if normalized by length of Chain_1)
+TM-score= 0.26436 (if normalized by length of Chain_2)
+(You should use TM-score normalized by length of the reference protein)
+
+(":" denotes aligned residue pairs of d < 5.0 A, "." denotes other aligned residues)
+MTEQRGVVEAFT--------------------------------------------------------------------------------------DGA-C-R----GNPGPGGWGVLLRYGEHERELYGGEPETTNNRMELTAAIRALEALDRPCRVVLTTD--------------------------------SQYVRRGITEWLEGWKRRGWRTASRKPVLNQD--LWQRLDELAAYHQVDWHWVR-GHAGHAENERADALANQGIDELV-A---
+                                                                                                  ..: . :    ..::::.                 :  .    : .:::::::::::.                                         ..::  :::::::::  :  ::    :::..   ..: .: .::::::::::.  .   . ...:::::::::::::: :   
+------------MPCALEHIHTRYLGEQPYEPTWTAMRTFTEERSSETRDELWLLQHPPVYTLGQAGRPEHILDTGETPVVHTDRGGQVTWHGPGQLVAYPLLDLRRWGLGVRTLV-----------------H--A----L-EQSVVSLLAAYGV---------PSHRREDAPGVYVDGAKVAALGIRVRRGCSYHGLSL--NVCNDPAPF--E--RI----HPCGY-AGLTT-TR-VHDLGITTPLDR-LE---V-ELGIYLLQAIDAASRASRHDRA
+

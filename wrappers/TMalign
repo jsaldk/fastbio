@@ -1,0 +1,10 @@
+#!/bin/sh
+# Drop-in replacement for the TMalign executable: same command line, same output.
+# Resolves the tmalign-fast binary relative to this wrapper (bin/ next to wrappers/
+# or in the same directory), falling back to PATH.
+self=$(readlink -f "$0" 2>/dev/null || echo "$0")
+here=$(dirname "$self")
+for b in "$here/../bin/tmalign-fast" "$here/tmalign-fast"; do
+    [ -x "$b" ] && exec "$b" "$@"
+done
+exec tmalign-fast "$@"

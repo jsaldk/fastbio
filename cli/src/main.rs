@@ -449,6 +449,32 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "CPU EPYC AVX2 1t (1,393)", throughput: "37 files/s (38.05s)", speedup: "2.2x", parity: "byte-identical", vram: "0.00 GiB" },
         ],
     },
+    ToolSpec {
+        name: "tmalign-fast",
+        bin: "tmalign-fast",
+        alias: "tmalign",
+        dir: "tools/tmalign-fast",
+        cuda_so: "libtmalign_fast_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "TM-align 20190822 (TM-score protein structure alignment)",
+        summary: "Byte-identical TMalign: same CLI and report, -dir/-dir2 batch modes on all cores (AVX-512/AVX2) or one warp per pair on CUDA 13/12",
+        peak_throughput: "638 pairs/s 1v1000 / 478 pairs/s all-vs-all (EPYC, 128 thr)",
+        peak_speedup: "134-137x CPU (128 thr) / 24-31x GPU (FP64-bound A5000) vs serial TMalign",
+        exact_parity: "4,950/4,950 all-vs-all + 1,000/1,000 one-vs-many reports byte-identical (CPU, CUDA 13, CUDA 12)",
+        vram: "0.40-0.46 GiB",
+        weights_hint: "No weights required (pure geometry)",
+        cache_subdir: "tmalign-fast",
+        example_cmd: "fastbio tmalign -dir structures/ list.txt --threads 64 > tmalign.out",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC AVX2 128t ava 4,950", throughput: "478 pairs/s (10.37s)", speedup: "136.6x", parity: "byte-identical", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 128t 1v1000", throughput: "638 pairs/s (1.57s)", speedup: "134.4x", parity: "byte-identical", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t ava 4,950", throughput: "132 pairs/s (37.59s)", speedup: "37.7x", parity: "byte-identical", vram: "0.00 GiB" },
+            BenchRow { backend: "RTX A5000 CUDA 13 ava 4,950", throughput: "109 pairs/s (45.29s)", speedup: "31.3x", parity: "byte-identical", vram: "0.40 GiB" },
+            BenchRow { backend: "RTX A5000 CUDA 13 1v1000", throughput: "114 pairs/s (8.74s)", speedup: "24.1x", parity: "byte-identical", vram: "0.46 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 1t ava 4,950", throughput: "8.5 pairs/s (580.5s)", speedup: "2.4x", parity: "byte-identical", vram: "0.00 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
@@ -1108,7 +1134,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 17);
+        assert_eq!(TOOLS.len(), 18);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -1127,6 +1153,7 @@ mod tests {
             ("emboss-align", "emboss-align-fast"),
             ("hmmer", "hmmer-fast"),
             ("dssp", "dssp-fast"),
+            ("tmalign", "tmalign-fast"),
         ] {
             assert_eq!(find_tool(alias).unwrap().name, full);
             assert_eq!(find_tool(full).unwrap().alias, alias);

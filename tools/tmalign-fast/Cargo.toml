@@ -1,0 +1,21 @@
+[package]
+name = "tmalign-fast"
+version = "0.1.0"
+edition = "2021"
+description = "Native drop-in reimplementation of the TM-align protein structure alignment program"
+license = "MIT"
+build = "build.rs"
+
+[[bin]]
+name = "tmalign-fast"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false

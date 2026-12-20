@@ -9,7 +9,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 19 Tools
+## Overview of All 20 Tools
 
 <sub>Ordered by upstream popularity and GitHub stars. All figures are head-to-head parity benchmarks against the unmodified upstream reference (`thr` = CPU threads; `n/r` = upstream host RAM not separately recorded). Click any tool name for full multi-hardware tables.</sub>
 
@@ -289,6 +289,21 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>100% byte-identical (SS, H-bond, ACC)</sub></td>
     </tr>
     <tr>
+      <td rowspan="2"><b><a href="tools/tmalign-fast/README.md">tmalign-fast</a></b><br><sub><a href="https://zhanggroup.org/TM-align/">Code</a> · <a href="https://doi.org/10.1093/nar/gki524">Paper</a></sub></td>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/24--31x-F97316?style=flat-square" alt="24-31x"><br><sub>vs serial TMalign · FP64-bound (A5000)</sub></td>
+      <td><sub>1415.7s → <b>45.3s</b> (4,950 pairs, A5000)</sub></td>
+      <td><sub>26M → <b>155M</b> RAM + 0.40G VRAM</sub></td>
+      <td><sub>4,950/4,950 byte-identical</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/134--137x-4ADE80?style=flat-square" alt="134-137x"><br><sub>128 thr · 2.2× vs 128 parallel TMalign · 1 thr 2.3–2.4×</sub></td>
+      <td><sub>1415.7s → <b>10.4s</b> (4,950 pairs, 128 thr)</sub></td>
+      <td><sub>26M → <b>917M</b> RAM (0 VRAM)</sub></td>
+      <td><sub>100% byte-identical (TM, RMSD, alignment)</sub></td>
+    </tr>
+    <tr>
       <td rowspan="2"><b><a href="tools/msa-pairformer-fast/README.md">msa-pairformer-fast</a></b><br><sub><a href="https://github.com/yoakiyama/MSA-Pairformer">Code</a> · v0.2.0</sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
       <td><img height="18" src="https://img.shields.io/badge/1.8--3.9x-F97316?style=flat-square" alt="1.8-3.9x"><br><sub><code>--mode unmasked</code> <b>0.27–0.92s</b> · <code>--embeddings</code></sub></td>
@@ -353,6 +368,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**EMBOSS needle / water**](https://emboss.sourceforge.net/) | Peter Rice, Ian Longden & Alan Bleasby | [Code](https://emboss.sourceforge.net/) · [Paper](https://doi.org/10.1016/S0168-9525(00)02024-2) · GPL-2.0 / LGPL-2.0 · [fastbio](tools/emboss-align-fast/README.md) |
 | [**HMMER**](http://hmmer.org) | Sean R. Eddy and the HMMER development team (Eddy/Rivas Lab, Harvard) | [Code](https://github.com/EddyRivasLab/hmmer) · [Paper](https://doi.org/10.1371/journal.pcbi.1002195) · BSD-3-Clause · [fastbio](tools/hmmer-fast/README.md) |
 | [**DSSP**](https://github.com/PDB-REDO/dssp) | Wolfgang Kabsch & Christian Sander (algorithm); Maarten L. Hekkelman (DSSP 2.x); Wouter G. Touw, Robbie P. Joosten, Gert Vriend et al. (PDB-REDO) | [Code](https://github.com/PDB-REDO/dssp) · [Paper](https://doi.org/10.1002/bip.360221211) · [Databanks](https://doi.org/10.1093/nar/gku1028) · BSL-1.0 · [fastbio](tools/dssp-fast/README.md) |
+| [**TM-align**](https://zhanggroup.org/TM-align/) | Yang Zhang & Jeffrey Skolnick | [Code](https://zhanggroup.org/TM-align/) · [Paper](https://doi.org/10.1093/nar/gki524) · TM-align permissive notice · [fastbio](tools/tmalign-fast/README.md) |
 | [**MSA-Pairformer**](https://github.com/yoakiyama/MSA-Pairformer) | Yo Akiyama et al. | [Code](https://github.com/yoakiyama/MSA-Pairformer) · Modified MIT · [fastbio](tools/msa-pairformer-fast/README.md) |
 | [**JET2**](http://www.lcqb.upmc.fr/JET2/) | Elodie Laine, Alessandra Carbone (JET2); Stefan Engelen, Ladislas A. Trojan, Sophie Sacquin-Mora, Richard Lavery & Alessandra Carbone (JET) | [Code](http://www.lcqb.upmc.fr/JET2/) · [JET2](https://doi.org/10.1371/journal.pcbi.1004580) · [JET](https://doi.org/10.1371/journal.pcbi.1000267) · GPL · [fastbio](tools/jet2-fast/README.md) |
 
@@ -362,7 +378,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 ```bash
 ./scripts/build_all.sh
-./dist/bin/fastbio list     # List all 17 registered tools
+./dist/bin/fastbio list     # List all 18 registered tools
 ./dist/bin/fastbio bench    # Print benchmark table
 ./dist/bin/fastbio info     # Inspect local CPU SIMD ISAs & NVIDIA GPUs
 ./dist/bin/fastbio doctor   # Verify toolchain and shared library health

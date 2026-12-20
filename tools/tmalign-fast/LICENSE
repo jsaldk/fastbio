@@ -1,0 +1,51 @@
+tmalign-fast is a native reimplementation of the TM-align program by
+Yang Zhang and Jeffrey Skolnick. Its numerical behaviour follows the TM-align
+Fortran reference (version 20190822), which is distributed under the notice
+reproduced in part 2 below.
+
+==============================================================================
+Part 1. tmalign-fast (Rust, C and CUDA sources in this repository) - MIT License
+==============================================================================
+
+Copyright (c) 2026 tmalign-fast contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+==============================================================================
+Part 2. Upstream TM-align notice (reproduced verbatim from TMalign.f)
+==============================================================================
+
+**************************************************************************
+*     This program is to identify the best alignment of two protein
+*     structures that gives the highest TM-score. Input structures must
+*     be in the PDB format. By default, TM-score is normalized by the
+*     second protein. Users can obtain a brief instruction by simply
+*     running the program without arguments. For comments/suggestions,
+*     please contact email: zhng@umich.edu.
+*
+*     Reference to cite:
+*     Yang Zhang, Jeffrey Skolnick, Nucl. Acid Res. 2005 33: 2302-9
+*
+*     Permission to use, copy, modify, and distribute this program for
+*     any purpose, with or without fee, is hereby granted, provided that
+*     the notices on the head, the reference information, and this
+*     copyright notice appear in all copies or substantial portions of
+*     the Software. It is provided "as is" without express or implied
+*     warranty.
+**************************************************************************

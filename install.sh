@@ -18,7 +18,7 @@ ALL_TOOLS=(
   muscle-fast mafft-fast famsa-fast plmc-cuda gemme-fast catapro-fast
   grasp-fast enzymm-fast allmetal3d-fast squidly-fast fieldtools-fast
   kraken2-fast prodigal-fast fasttree-fast emboss-align-fast hmmer-fast
-  dssp-fast
+  dssp-fast tmalign-fast
 )
 
 usage() {
@@ -46,7 +46,8 @@ Tools (short alias or full name, ordered by popularity):
   emboss-align | emboss-align-fast  EMBOSS needle / water pairwise alignment
   hmmer | hmmer-fast           HMMER 3.4 hmmsearch / hmmscan / hmmpress
   dssp | mkdssp | dssp-fast    DSSP 2.0.4 secondary structure (mkdssp)
-  all                          Install all 17 tools
+  tmalign | TMalign | tmalign-fast  TM-align 20190822 structure alignment
+  all                          Install all 18 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -78,6 +79,7 @@ resolve_tool() {
     emboss-align|emboss|needle|water|emboss-align-fast) echo "emboss-align-fast:needle,water" ;;
     hmmer|hmmer3|hmmsearch|hmmscan|hmmpress|hmmer-fast) echo "hmmer-fast:hmmsearch,hmmscan,hmmpress" ;;
     dssp|mkdssp|dssp-fast|mkdssp-fast) echo "dssp-fast:mkdssp" ;;
+    tmalign|TMalign|tm-align|tmalign-fast) echo "tmalign-fast:TMalign" ;;
     *) echo "" ;;
   esac
 }

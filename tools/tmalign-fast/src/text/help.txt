@@ -1,0 +1,42 @@
+
+ Brief instruction for running TM-align program:
+ (For detail: Zhang & Skolnick, Nucl. Acid. Res. 33: 2302-9, 2005)
+
+ 1. Align 'chain_1.pdb' and 'chain_2.pdb':
+    >TMalign chain_1.pdb chain_2.pdb
+
+ 2. Ask TM-align to start with an alignment specified in fasta file 'align.txt':
+    >TMalign chain_1.pdb chain_2.pdb -i align.txt
+    or to stick the alignment to 'align.txt':
+    >TMalign chain_1.pdb chain_2.pdb -I align.txt
+
+ 3. Output the superposition to 'TM.sup', 'TM.sup_all' and 'TM.sup_atm':
+    >TMalign chain_1.pdb chain_2.pdb -o TM.sup
+       To view superimposed C-alpha traces of aligned regions by rasmol or pymol:
+         >rasmol -script TM.sup
+         >pymol -d @TM.sup.pml
+       To view superimposed C-alpha traces of all regions:
+         >rasmol -script TM.sup_all
+         >pymol -d @TM.sup_all.pml
+       To view superimposed full-atom structures of aligned regions:
+         >rasmol -script TM.sup_atm
+         >pymol -d @TM.sup_atm.pml
+       To view superimposed full-atom structures of all regions:
+         >rasmol -script TM.sup_all_atm
+         >pymol -d @TM.sup_all_atm.pml
+       To view superimposed full-atom structures of all regions with ligands:
+         >rasmol -script TM.sup_all_atm_lig
+         >pymol -d @TM.sup_all_atm_lig.pml
+
+ 4. There are two TM-scores reported. You should use the one normalized by
+    the length of the protein you are interested in.
+    If you want TM-score normalized by the average length of two proteins:
+       >TMalign chain_1.pdb chain_2.pdb -a
+    or TM-score normalized by an assigned length (>L_min), e.g. 100 AA:
+       >TMalign chain_1.pdb chain_2.pdb -L 100
+    If you want TM-score scaled by an assigned d0, e.g. 5 A:
+       >TMalign chain_1.pdb chain_2.pdb -d 5
+
+ 5. Output TM-align rotation matrix:
+    >TMalign chain_1.pdb chain_2.pdb -m matrix.txt
+
