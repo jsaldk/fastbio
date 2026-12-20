@@ -501,6 +501,31 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "CPU EPYC AVX2 1t 3x200", throughput: "37.2 pairs/s (16.15s)", speedup: "1.17x", parity: "row-identical", vram: "0.00 GiB" },
         ],
     },
+    ToolSpec {
+        name: "bwamem-fast",
+        bin: "bwamem-fast",
+        alias: "bwamem",
+        dir: "tools/bwamem-fast",
+        cuda_so: "libbwamemfast_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "BWA-MEM 0.7.17 (bwa mem / bwa index short-read mapper)",
+        summary: "Byte-identical BWA-MEM: same SAM records and index files as bwa 0.7.17, coroutine-interleaved FM-index seeding with AVX2/AVX-512BW extension and optional CUDA 13/12 seeding",
+        peak_throughput: "82.4k reads/s CPU (EPYC, 24 thr) / 50.6k reads/s GPU (A5000 + 16 thr)",
+        peak_speedup: "2.5-2.7x CPU (24 thr) / 2.2-2.3x GPU vs bwa mem same threads",
+        exact_parity: "499,979/499,979 SE + 999,958/999,958 PE SAM records identical to bwa mem (CPU, CUDA 13, CUDA 12)",
+        vram: "8.0 GiB (GRCh38)",
+        weights_hint: "No weights required (uses standard BWA index files)",
+        cache_subdir: "bwamem-fast",
+        example_cmd: "fastbio bwamem mem -t 16 ref.fa r1.fq.gz r2.fq.gz > out.sam",
+        benchmarks: &[
+            BenchRow { backend: "RTX A5000 CUDA 13 GRCh38 500k SE 16t", throughput: "51.9k reads/s (9.63s)", speedup: "2.19x", parity: "byte-identical", vram: "8.01 GiB" },
+            BenchRow { backend: "RTX A5000 CUDA 13 GRCh38 500k PE 16t", throughput: "50.6k reads/s (19.78s)", speedup: "2.26x", parity: "byte-identical", vram: "8.04 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 24t GRCh38 500k SE", throughput: "81.0k reads/s (6.17s)", speedup: "2.70x", parity: "byte-identical", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 24t GRCh38 500k PE", throughput: "82.4k reads/s (12.13s)", speedup: "2.47x", parity: "byte-identical", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU Xeon AVX2 16t GRCh38 500k PE", throughput: "32.8k reads/s (30.51s)", speedup: "1.46x", parity: "byte-identical", vram: "0.00 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
@@ -1160,7 +1185,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 19);
+        assert_eq!(TOOLS.len(), 20);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -1181,6 +1206,7 @@ mod tests {
             ("dssp", "dssp-fast"),
             ("tmalign", "tmalign-fast"),
             ("lolalign", "lolalign-fast"),
+            ("bwamem", "bwamem-fast"),
         ] {
             assert_eq!(find_tool(alias).unwrap().name, full);
             assert_eq!(find_tool(full).unwrap().alias, alias);

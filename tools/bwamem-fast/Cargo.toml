@@ -1,0 +1,24 @@
+[package]
+name = "bwamem-fast"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Native Rust + SIMD + CUDA drop-in reimplementation of BWA-MEM 0.7.17 (index + mem)"
+
+[[bin]]
+name = "bwamem-fast"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+
+[profile.test]
+opt-level = 2

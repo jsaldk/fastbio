@@ -9,7 +9,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 21 Tools
+## Overview of All 22 Tools
 
 <sub>Ordered by upstream popularity and GitHub stars. All figures are head-to-head parity benchmarks against the unmodified upstream reference (`thr` = CPU threads; `n/r` = upstream host RAM not separately recorded). Click any tool name for full multi-hardware tables.</sub>
 
@@ -319,6 +319,21 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>100% row-identical (LoLscore, prob, alignment)</sub></td>
     </tr>
     <tr>
+      <td rowspan="2"><b><a href="tools/bwamem-fast/README.md">bwamem-fast</a></b><br><sub><a href="https://github.com/lh3/bwa">Code</a> · <a href="https://arxiv.org/abs/1303.3997">Paper</a></sub></td>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/2.2--2.3x-F97316?style=flat-square" alt="2.2-2.3x"><br><sub>vs <code>bwa mem</code> 16 thr · GPU seeding (A5000)</sub></td>
+      <td><sub>44.7s → <b>19.8s</b> (500k PE pairs, GRCh38, A5000)</sub></td>
+      <td><sub>6.30G → <b>6.99G</b> RAM + 8.0G VRAM</sub></td>
+      <td><sub>999,958/999,958 SAM records identical</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/2.5--2.7x-4ADE80?style=flat-square" alt="2.5-2.7x"><br><sub>24 thr vs <code>bwa mem</code> 0.7.17 · AVX2 / AVX-512BW</sub></td>
+      <td><sub>30.0s → <b>12.1s</b> (500k PE pairs, GRCh38, 24 thr)</sub></td>
+      <td><sub>6.26G → <b>6.59G</b> RAM (0 VRAM)</sub></td>
+      <td><sub>100% byte-identical SAM (SE + PE)</sub></td>
+    </tr>
+    <tr>
       <td rowspan="2"><b><a href="tools/msa-pairformer-fast/README.md">msa-pairformer-fast</a></b><br><sub><a href="https://github.com/yoakiyama/MSA-Pairformer">Code</a> · v0.2.0</sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
       <td><img height="18" src="https://img.shields.io/badge/1.8--3.9x-F97316?style=flat-square" alt="1.8-3.9x"><br><sub><code>--mode unmasked</code> <b>0.27–0.92s</b> · <code>--embeddings</code></sub></td>
@@ -385,6 +400,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**DSSP**](https://github.com/PDB-REDO/dssp) | Wolfgang Kabsch & Christian Sander (algorithm); Maarten L. Hekkelman (DSSP 2.x); Wouter G. Touw, Robbie P. Joosten, Gert Vriend et al. (PDB-REDO) | [Code](https://github.com/PDB-REDO/dssp) · [Paper](https://doi.org/10.1002/bip.360221211) · [Databanks](https://doi.org/10.1093/nar/gku1028) · BSL-1.0 · [fastbio](tools/dssp-fast/README.md) |
 | [**TM-align**](https://zhanggroup.org/TM-align/) | Yang Zhang & Jeffrey Skolnick | [Code](https://zhanggroup.org/TM-align/) · [Paper](https://doi.org/10.1093/nar/gki524) · TM-align permissive notice · [fastbio](tools/tmalign-fast/README.md) |
 | [**LoL-align**](https://github.com/steineggerlab/foldseek) (Foldseek `--alignment-type 3`) | Lasse Reifenrath, Michel van Kempen, Gyuri Kim, Sukhwan Kim, Milad Radnezhad, Milot Mirdita, Martin Steinegger & Johannes Söding | [Code](https://github.com/steineggerlab/foldseek) · [Paper](https://doi.org/10.1038/s41592-026-03249-w) · GPL-3.0 · [fastbio](tools/lolalign-fast/README.md) |
+| [**BWA-MEM**](https://github.com/lh3/bwa) (`bwa mem` / `bwa index` 0.7.17) | Heng Li | [Code](https://github.com/lh3/bwa) · [Paper](https://arxiv.org/abs/1303.3997) · GPL-3.0 · [fastbio](tools/bwamem-fast/README.md) |
 | [**MSA-Pairformer**](https://github.com/yoakiyama/MSA-Pairformer) | Yo Akiyama et al. | [Code](https://github.com/yoakiyama/MSA-Pairformer) · Modified MIT · [fastbio](tools/msa-pairformer-fast/README.md) |
 | [**JET2**](http://www.lcqb.upmc.fr/JET2/) | Elodie Laine, Alessandra Carbone (JET2); Stefan Engelen, Ladislas A. Trojan, Sophie Sacquin-Mora, Richard Lavery & Alessandra Carbone (JET) | [Code](http://www.lcqb.upmc.fr/JET2/) · [JET2](https://doi.org/10.1371/journal.pcbi.1004580) · [JET](https://doi.org/10.1371/journal.pcbi.1000267) · GPL · [fastbio](tools/jet2-fast/README.md) |
 
@@ -394,7 +410,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 ```bash
 ./scripts/build_all.sh
-./dist/bin/fastbio list     # List all 19 registered tools
+./dist/bin/fastbio list     # List all 20 registered tools
 ./dist/bin/fastbio bench    # Print benchmark table
 ./dist/bin/fastbio info     # Inspect local CPU SIMD ISAs & NVIDIA GPUs
 ./dist/bin/fastbio doctor   # Verify toolchain and shared library health
@@ -417,4 +433,4 @@ for dir in tools/*; do (cd "$dir" && cargo test); done
 ./scripts/check_public_hygiene.sh
 ```
 
-Rewrite code is licensed under the [MIT License](LICENSE) unless noted otherwise inside a tool directory (e.g., GPL-3.0 for `famsa-fast`/`muscle-fast`, MIT & BSD-3-Clause for `mafft-fast`, BSL-1.0 for `dssp-fast`). Upstream models, algorithms, and weights remain subject to their original licenses; see [NOTICE.md](NOTICE.md).
+Rewrite code is licensed under the [MIT License](LICENSE) unless noted otherwise inside a tool directory (e.g., GPL-3.0 for `famsa-fast`/`muscle-fast`, MIT & BSD-3-Clause for `mafft-fast`, BSL-1.0 for `dssp-fast`, GPL-3.0 for `bwamem-fast`). Upstream models, algorithms, and weights remain subject to their original licenses; see [NOTICE.md](NOTICE.md).

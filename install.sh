@@ -18,7 +18,7 @@ ALL_TOOLS=(
   muscle-fast mafft-fast famsa-fast plmc-cuda gemme-fast catapro-fast
   grasp-fast enzymm-fast allmetal3d-fast squidly-fast fieldtools-fast
   kraken2-fast prodigal-fast fasttree-fast emboss-align-fast hmmer-fast
-  dssp-fast tmalign-fast lolalign-fast
+  dssp-fast tmalign-fast lolalign-fast bwamem-fast
 )
 
 usage() {
@@ -48,7 +48,8 @@ Tools (short alias or full name, ordered by popularity):
   dssp | mkdssp | dssp-fast    DSSP 2.0.4 secondary structure (mkdssp)
   tmalign | TMalign | tmalign-fast  TM-align 20190822 structure alignment
   lolalign | foldseek-lolalign | lolalign-fast  LoL-align (foldseek --alignment-type 3)
-  all                          Install all 19 tools
+  bwa | bwamem | bwamem-fast   BWA-MEM 0.7.17 short-read mapper (bwa mem / bwa index)
+  all                          Install all 20 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -82,6 +83,7 @@ resolve_tool() {
     dssp|mkdssp|dssp-fast|mkdssp-fast) echo "dssp-fast:mkdssp" ;;
     tmalign|TMalign|tm-align|tmalign-fast) echo "tmalign-fast:TMalign" ;;
     lolalign|lol-align|foldseek-lolalign|lolalign-fast) echo "lolalign-fast:foldseek-lolalign" ;;
+    bwa|bwamem|bwa-mem|bwamem-fast) echo "bwamem-fast:bwa" ;;
     *) echo "" ;;
   esac
 }

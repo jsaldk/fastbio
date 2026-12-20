@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Drop-in `bwa` replacement: same command line as BWA 0.7.17 (`bwa index`,
+# `bwa mem`, `bwa version`), plus --device auto|cuda|cpu and --info.
+# Resolves bwamem-fast next to this script (../bin) or on PATH.
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+for b in "$here/../bin/bwamem-fast" "$here/bwamem-fast"; do
+  [[ -x $b ]] && exec "$b" "$@"
+done
+exec bwamem-fast "$@"
