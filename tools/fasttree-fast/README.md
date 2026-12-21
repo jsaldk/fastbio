@@ -134,3 +134,58 @@ REF=FastTree NEW=target/release/fasttree-fast DATA=<dir> OUT=<dir> EXTRA="-threa
 
 Environment knobs: `FASTTREE_CUDA_LIB`, `FT_REFERENCE=1` (runs the plain port with no fast
 paths), `FT_PROF=<file>` (built-in sampling profiler, report with `scripts/prof_report.sh`).
+
+## Optional native tree comparison
+
+For checking **two completed trees**, `scripts/compare_trees.c` computes the
+same unrooted Robinson–Foulds distance and maximum branch length and support
+differences as the Python comparator. This is a separate CLI. The tree
+inference engine and the existing Python script are unchanged.
+
+```sh
+cc -std=c11 -O3 scripts/compare_trees.c -lm -o /tmp/compare-trees
+/tmp/compare-trees a.nwk b.nwk
+python3 scripts/test_compare_trees.py
+python3 scripts/bench_compare_trees.py /tmp/compare-trees --leaves 16384 --near
+python3 scripts/bench_compare_trees.py /tmp/compare-trees --leaves 65536
+python3 scripts/bench_compare_trees.py /tmp/compare-trees --pair a.nwk b.nwk
+```
+
+Supply one compact FastTree Newick tree per file, with matching unique leaf
+names. Simple single-quoted labels, finite decimal branch lengths, optional
+numeric supports, multifurcations and unary nodes are supported. Do not use
+embedded quotes, comments, wrapped trees, or whitespace around delimiters.
+As in the Python oracle, identical text after newline conversion takes an
+unparsed shortcut. For different files, parse errors and duplicate or
+mismatched leaf names give status 2. A successful comparison exits 0 even
+if the trees differ. The least leaf is the anchor. Its terminal branch
+is excluded from the length comparison for trees of three or more leaves.
+If the root induces the same split twice, the last postorder annotation wins.
+
+The iterative parser records DFS intervals. Rotating both leaf orders to
+begin with the anchor lets every unrooted split use its contiguous side
+away from the anchor. A range-min/max index checks contiguity in the other
+order exactly, then binary search checks whether that interval is an edge.
+This takes O(n log n) time for bounded label lengths and O(n) auxiliary space.
+
+### Local comparison timings
+
+One CPU process at a time on AMD EPYC 9V74, GCC 14.2.0 `-O3` and Python 3.12.16.
+Median of nine measured runs per arm after warm-up, alternating order, including
+process start and file I/O. Each run checked stdout against `compare_trees.py`.
+Small files are dominated by startup. These figures apply only to comparison.
+
+| Input | Python → C (ms) | Speedup |
+|---|---:|---:|
+| 1KP, 87 leaves | 18.633 → 1.130 | 16.49× |
+| Synthetic, 1,024 shuffled | 31.704 → 1.945 | 16.30× |
+| Synthetic, 16,384 shuffled | 451.387 → 16.885 | 26.73× |
+| Synthetic, 16,384 two labels exchanged | 499.798 → 14.088 | 35.48× |
+| Synthetic, 65,536 shuffled | 3,183.468 → 76.348 | 41.70× |
+
+The first 25 paired trees in the [ASTRAL test data](https://github.com/smirarab/ASTRAL/tree/068a4b2497f61c866c4727bfbfd78b4361ba27c8/main/test_data)
+(`1KP-genetrees.tre` and `1KP-genetrees-BS10.tre`) matched the Python output
+25/25, including 23 distinct pairs and two identical pairs. For the timing, use
+`sed -n '25p'` on each source to make the two single-tree files for `--pair`.
+That pair has RF 12/156, maximum length difference 0.0474 and no support
+difference. The benchmark script emits the input digests, raw timings and result.
