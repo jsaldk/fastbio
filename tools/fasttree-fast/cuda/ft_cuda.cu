@@ -294,3 +294,83 @@ __attribute__((visibility("default"))) void ftc_shutdown(void) {
 }
 
 } /* extern "C" */
+
+// Optional ABI-2 extension for ML split support. The Rust session holds the
+// loader mutex from begin to end. Only a single alignment uses this workspace.
+#include "ft_sh.cuh"
+namespace {
+int *sh_cols, *sh_counts;
+double *sh_input;
+int sh_np, sh_boot, sh_capacity;
+constexpr int SH_THREADS = 128;
+
+__global__ void k_sh_votes(const int *__restrict__ col,
+                           const double *__restrict__ input,
+                           int *__restrict__ counts, int np, int nboot) {
+    const size_t node = blockIdx.y;
+    const size_t rep = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const double *ll = input + node * 3 * (size_t(np) + 1);
+    const double *sites = ll + 3;
+    // At most 24 KiB/CTA. Long alignments fall back to the read-only cache.
+    extern __shared__ double tile[];
+    if (np <= 1024) {
+        for (int i = threadIdx.x; i < 3 * np; i += blockDim.x) tile[i] = sites[i];
+        __syncthreads();
+        sites = tile;
+    }
+    // Every thread participates in the barrier, including a partial final CTA.
+    const int vote = rep < size_t(nboot) && ft_sh_vote(np, nboot, col + rep, ll, sites);
+    const int sum = __syncthreads_count(vote);
+    if (!threadIdx.x && sum) atomicAdd(counts + node, sum);
+}
+}
+
+extern "C" __attribute__((visibility("default")))
+int ftc_sh_begin(const int *cols, int np, int nboot, int capacity) {
+    if (g_dev < 0 || sh_cols || !cols || np <= 0 || nboot <= 0 ||
+        capacity <= 0 || capacity > 65535) {
+        snprintf(g_err, sizeof g_err, "invalid SH workspace or dimensions");
+        return -1;
+    }
+    CK(cudaSetDevice(g_dev));
+    const size_t nbytes = sizeof(int) * size_t(np) * nboot;
+    CK(cudaMalloc(&sh_cols, nbytes));
+    CK(cudaMalloc(&sh_input, sizeof(double) * 3 * (size_t(np) + 1) * capacity));
+    CK(cudaMalloc(&sh_counts, sizeof(int) * capacity));
+    CK(cudaMemcpyAsync(sh_cols, cols, nbytes, cudaMemcpyHostToDevice, g_stream));
+    CK(cudaStreamSynchronize(g_stream));
+    sh_np = np;
+    sh_boot = nboot;
+    sh_capacity = capacity;
+    return 0;
+}
+
+extern "C" __attribute__((visibility("default")))
+int ftc_sh_run(const double *input, int n, int *counts) {
+    if (!input || !counts || n <= 0 || n > sh_capacity) {
+        snprintf(g_err, sizeof g_err, "invalid SH batch");
+        return -1;
+    }
+    const size_t bytes = sizeof(double) * 3 * (size_t(sh_np) + 1) * n;
+    CK(cudaMemcpyAsync(sh_input, input, bytes, cudaMemcpyHostToDevice, g_stream));
+    CK(cudaMemsetAsync(sh_counts, 0, sizeof(int) * n, g_stream));
+    const dim3 grid((unsigned(sh_boot) + SH_THREADS - 1) / SH_THREADS, n);
+    const size_t smem = sh_np <= 1024 ? sizeof(double) * 3 * sh_np : 0;
+    k_sh_votes<<<grid, SH_THREADS, smem, g_stream>>>(sh_cols, sh_input, sh_counts, sh_np, sh_boot);
+    CK(cudaGetLastError());
+    CK(cudaMemcpyAsync(counts, sh_counts, sizeof(int) * n, cudaMemcpyDeviceToHost, g_stream));
+    CK(cudaStreamSynchronize(g_stream));
+    return 0;
+}
+
+extern "C" __attribute__((visibility("default")))
+int ftc_sh_end(void) {
+    CK(cudaFree(sh_counts));
+    CK(cudaFree(sh_input));
+    CK(cudaFree(sh_cols));
+    sh_counts = nullptr;
+    sh_input = nullptr;
+    sh_cols = nullptr;
+    sh_capacity = 0;
+    return 0;
+}

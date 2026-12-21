@@ -43,7 +43,14 @@ type FnRows = unsafe extern "C" fn(*const c_int, c_int, *mut f64, *mut f64) -> c
 type FnBlock = unsafe extern "C" fn(*const c_int, c_int, *const c_int, c_int, *mut f64, *mut f64) -> c_int;
 type FnErr = unsafe extern "C" fn() -> *const c_char;
 
+type FnShBegin = unsafe extern "C" fn(*const i32, i32, i32, i32) -> c_int;
+type FnShRun = unsafe extern "C" fn(*const f64, i32, *mut i32) -> c_int;
+type FnShEnd = unsafe extern "C" fn() -> c_int;
+
 struct Lib {
+    sh_begin: Option<FnShBegin>,
+    sh_run: Option<FnShRun>,
+    sh_end: Option<FnShEnd>,
     path: String,
     device_name: String,
     upload: FnUpload,
@@ -122,6 +129,9 @@ fn try_load(path: &PathBuf) -> Result<Lib, String> {
             return Err(format!("ftc_init failed ({}): {}", rc, CStr::from_ptr(last_error()).to_string_lossy()));
         }
         Ok(Lib {
+            sh_begin: sym(h, "ftc_sh_begin").ok(),
+            sh_run: sym(h, "ftc_sh_run").ok(),
+            sh_end: sym(h, "ftc_sh_end").ok(),
             path: path.display().to_string(),
             device_name: CStr::from_ptr(name.as_ptr()).to_string_lossy().into_owned(),
             upload,
@@ -484,4 +494,66 @@ pub fn selftest(nj: &Nj, k: usize) -> usize {
             gpu-selftest: max|diff| {:e}, non-identical {} (incl. {}x{} gathered block), gpu {:.3}s (incl. upload), cpu {:.3}s (1 thread)\n",
            n, n_pos, n * n, dmat.is_some(), info_string().trim_end(), max_diff, n_bad, nb, nb, t_gpu, t_cpu);
     n_bad
+}
+
+/// Optional CUDA SH support, scoped to one alignment and one calling thread.
+/// Older ABI-2 libraries still work unless the caller requests this extension.
+pub(crate) struct ShBootstrap {
+    state: std::sync::MutexGuard<'static, State>,
+    np: usize,
+    nboot: i32,
+    capacity: usize,
+    pub check: bool,
+    nodes: usize,
+}
+
+impl ShBootstrap {
+    pub fn new(np: usize, nboot: i32, col: &[i32], capacity: usize) -> Option<Self> {
+        if nboot <= 0 || np == 0 || !crate::accel::fast_paths() || !forced() {
+            return None;
+        }
+        let check = match std::env::var("FASTTREE_CUDA_SH").as_deref() {
+            Ok("1") => false,
+            Ok("check") => true,
+            _ => return None,
+        };
+        let state = STATE.lock().unwrap();
+        let State::Ready(l) = &*state else { unreachable!() };
+        let (Some(begin), Some(_), Some(_)) = (l.sh_begin, l.sh_run, l.sh_end) else {
+            eprintln!("FASTTREE_CUDA_SH requires a CUDA library rebuilt with ftc_sh_begin/run/end");
+            std::process::exit(1);
+        };
+        assert_eq!(col.len(), np * nboot as usize);
+        // Keep FastTree's original RNG stream. Adjacent CUDA lanes now read
+        // adjacent replicates for each draw. Upload once for the entire tree.
+        let mut transposed = vec![0i32; col.len()];
+        for (r, draws) in col.chunks_exact(np).enumerate() {
+            for (j, &pos) in draws.iter().enumerate() {
+                assert!((pos as usize) < np);
+                transposed[j * nboot as usize + r] = pos;
+            }
+        }
+        let rc = unsafe { begin(transposed.as_ptr(), np.try_into().unwrap(), nboot, capacity.try_into().unwrap()) };
+        if rc != 0 { die_gpu(l, "ftc_sh_begin", rc); }
+        Some(Self { state, np, nboot, capacity, check, nodes: 0 })
+    }
+
+    pub fn run(&mut self, input: &[f64], counts: &mut [i32]) {
+        assert!(!counts.is_empty() && counts.len() <= self.capacity);
+        assert_eq!(input.len(), counts.len() * 3 * (self.np + 1));
+        let State::Ready(l) = &*self.state else { unreachable!() };
+        let rc = unsafe { (l.sh_run.unwrap())(input.as_ptr(), counts.len() as i32, counts.as_mut_ptr()) };
+        if rc != 0 { die_gpu(l, "ftc_sh_run", rc); }
+        assert!(counts.iter().all(|&n| (0..=self.nboot).contains(&n)));
+        self.nodes += counts.len();
+    }
+}
+
+impl Drop for ShBootstrap {
+    fn drop(&mut self) {
+        let State::Ready(l) = &*self.state else { unreachable!() };
+        let rc = unsafe { (l.sh_end.unwrap())() };
+        if rc != 0 { die_gpu(l, "ftc_sh_end", rc); }
+        eprintln!("CUDA SH nodes={} boot={} check={}", self.nodes, self.nboot, self.check);
+    }
 }
