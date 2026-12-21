@@ -24,6 +24,7 @@ fn print_usage() {
          \x20 --max-coverage <FLOAT>  Maximum trace coverage fraction (default: 0.99999)\n\
          \x20 --freq-cutoff <FLOAT>   Minimum frequency cutoff (default: 0.0)\n\
          \x20 --chain <ID>            Chain identifier column value (default: A)\n\
+         \x20 --cuda-pairs            Offload batched BLOSUM62 pairs (CUDA build)\n\
          \x20 --verbose               Print stage timings and pool stats to stderr\n\
          \x20 -h, --help              Print help\n\
          \x20 -v, --version           Print version"
@@ -57,6 +58,7 @@ fn run() -> Result<(), String> {
         return Err("missing arguments".to_string());
     }
 
+    let mut cuda_pairs = false;
     let mut ali_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut cfg = JetConfig {
@@ -160,6 +162,7 @@ fn run() -> Result<(), String> {
                 i += 1;
                 cfg.chain = args.get(i).ok_or("--chain requires a string")?.clone();
             }
+            "--cuda-pairs" => cuda_pairs = true,
             "--verbose" => {
                 cfg.verbose = true;
             }
@@ -182,7 +185,11 @@ fn run() -> Result<(), String> {
     let t_filter = t1.elapsed().as_secs_f64();
 
     let t2 = Instant::now();
-    let res = run_jet(&msa, bins, &cfg)?;
+    let res = if cuda_pairs {
+        jet2_fast::jet::run_jet_cuda(&msa, bins, &cfg)?
+    } else {
+        run_jet(&msa, bins, &cfg)?
+    };
     let t_jet = t2.elapsed().as_secs_f64();
 
     write_jet_res(&out_p, &res, &cfg.chain)?;

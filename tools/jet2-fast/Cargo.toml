@@ -13,6 +13,9 @@ path = "src/lib.rs"
 name = "jet2-fast"
 path = "src/main.rs"
 
+[features]
+cuda = []
+
 [dependencies]
 
 [profile.release]

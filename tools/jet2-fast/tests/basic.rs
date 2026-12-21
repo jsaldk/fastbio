@@ -124,3 +124,34 @@ fn conserved_positions_highest_and_thread_determinism() {
     let hdr: Vec<&str> = s1.lines().next().unwrap().split_whitespace().collect();
     assert_eq!(hdr, vec!["AA", "pos", "chain", "pc", "tr", "freq", "trace0", "trace1", "traceMax"]);
 }
+
+#[test]
+fn explicit_cuda_pairs() {
+    let path = make_temp_fasta("cuda-synth.fasta", &synthetic_msa());
+    let msa = read_msa(&path, 1000).unwrap();
+    let bins = filter_and_bin(&msa, 20, 98);
+    for seed in [0, 123, u64::MAX] {
+        let cfg = JetConfig {
+            threads: 3,
+            seed,
+            n_iter: 3,
+            ..JetConfig::default()
+        };
+        let res = jet2_fast::jet::run_jet_cuda(&msa, bins.clone(), &cfg);
+        #[cfg(not(feature = "cuda"))]
+        assert!(matches!(res, Err(e) if e.contains("CUDA pairs unavailable")));
+        #[cfg(feature = "cuda")]
+        {
+            let gpu = res.unwrap();
+            let cpu = run_jet(&msa, bins.clone(), &cfg).unwrap();
+            let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&gpu.tr), bits(&cpu.tr));
+            assert_eq!(bits(&gpu.freq), bits(&cpu.freq));
+            assert_eq!(bits(&gpu.trace_max), bits(&cpu.trace_max));
+            assert_eq!(gpu.traces.len(), cpu.traces.len());
+            for (a, b) in gpu.traces.iter().zip(&cpu.traces) {
+                assert_eq!(bits(a), bits(b));
+            }
+        }
+    }
+}

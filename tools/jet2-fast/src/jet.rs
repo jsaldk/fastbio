@@ -188,9 +188,52 @@ fn select_partition(pool_sizes: [usize; 4], num_ali: usize) -> [usize; 4] {
     chosen
 }
 
+fn sample<'a>(
+    msa: &'a Msa,
+    bins: &[Vec<usize>; 4],
+    local: &mut [Vec<usize>; 4],
+    part: [usize; 4],
+    mut rng: Rng,
+    rows: &mut Vec<&'a [u8]>,
+) {
+    rows.clear();
+    rows.push(&msa.query);
+    for b in 0..4 {
+        if part[b] == 0 {
+            continue;
+        }
+        // Restore the original order before each independent draw.
+        local[b].copy_from_slice(&bins[b]);
+        rng.partial_shuffle(&mut local[b], part[b]);
+        for &idx in &local[b][..part[b]] {
+            rows.push(msa.homolog(idx));
+        }
+    }
+}
+
 /// Run the full deterministic JET2 evolutionary trace analysis.
 pub fn run_jet(msa: &Msa, bins_in: [Vec<usize>; 4], cfg: &JetConfig) -> Result<JetResult, String> {
-    let mut bins = bins_in;
+    run_jet_impl::<false>(msa, bins_in, cfg)
+}
+
+/// Request CUDA explicitly. A missing backend or failed batch is an error.
+pub fn run_jet_cuda(msa: &Msa, bins: [Vec<usize>; 4], cfg: &JetConfig) -> Result<JetResult, String> {
+    #[cfg(feature = "cuda")]
+    {
+        run_jet_impl::<true>(msa, bins, cfg)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (msa, bins, cfg);
+        Err("CUDA pairs unavailable, build with bash cuda/build.sh".into())
+    }
+}
+
+fn run_jet_impl<const CUDA: bool>(
+    msa: &Msa,
+    mut bins: [Vec<usize>; 4],
+    cfg: &JetConfig,
+) -> Result<JetResult, String> {
     limit_load(&mut bins, msa.aln_len, cfg.max_load, cfg.seed);
     let bins_after_load = [bins[0].len(), bins[1].len(), bins[2].len(), bins[3].len()];
     let total_filtered: usize = bins_after_load.iter().sum();
@@ -224,7 +267,7 @@ pub fn run_jet(msa: &Msa, bins_in: [Vec<usize>; 4], cfg: &JetConfig) -> Result<J
     let l_q = msa.query_ungapped.len();
     let max_sample_seqs = 1 + selected_partition.iter().sum::<usize>();
     let n_iter = cfg.n_iter.max(1);
-    let n_tasks = n_iter * num_multi;
+    let n_tasks = n_iter.checked_mul(num_multi).ok_or("too many trees")?;
     let n_threads = cfg.threads.max(1).min(n_tasks.max(1));
 
     if cfg.verbose {
@@ -234,6 +277,30 @@ pub fn run_jet(msa: &Msa, bins_in: [Vec<usize>; 4], cfg: &JetConfig) -> Result<J
             selected_partition, n_threads
         );
     }
+
+    #[cfg(feature = "cuda")]
+    let batch = if CUDA {
+        let mut packed = crate::cuda::Batch::new(n_tasks, max_sample_seqs, msa.aln_len)?;
+        let mut local = bins.clone();
+        let mut rows = Vec::with_capacity(max_sample_seqs);
+        for id in 0..n_tasks {
+            let rng = Rng::for_tree(cfg.seed, id / num_multi, id % num_multi);
+            sample(msa, &bins, &mut local, selected_partition, rng, &mut rows);
+            for row in &rows {
+                packed.rows.extend_from_slice(row);
+            }
+        }
+        packed.score()?;
+        if cfg.verbose {
+            eprintln!("jet2-fast: cuda_pairs={} trees={}", packed.scores.len(), n_tasks);
+        }
+        Some(packed)
+    } else {
+        None
+    };
+    #[cfg(not(feature = "cuda"))]
+    let batch: Option<crate::cuda::Batch> = None;
+    let batch = batch.as_ref();
 
     // Score every (iter, tree) task independently with its own RNG for strict determinism.
     // Store result per task index `iter * num_multi + tree` so reduction order is fixed.
@@ -259,37 +326,27 @@ pub fn run_jet(msa: &Msa, bins_in: [Vec<usize>; 4], cfg: &JetConfig) -> Result<J
 
                 for (local_i, slot) in out_chunk.iter_mut().enumerate() {
                     let task_id = start_task + local_i;
-                    let iter = task_id / num_multi;
-                    let tree = task_id % num_multi;
-                    let mut rng = Rng::for_tree(cfg_ref.seed, iter, tree);
-
-                    // Copy unshuffled indices and draw `part[b]` without replacement per bin.
-                    // Restore exact bin contents before shuffling to remain independent of task order.
-                    sample_refs.clear();
-                    sample_refs.push(msa.query.as_slice());
-                    for b in 0..4 {
-                        let k = part[b];
-                        if k == 0 {
-                            continue;
-                        }
-                        let src_bin = &bins_ref[b];
-                        let buf = &mut local_bins[b];
-                        buf.copy_from_slice(src_bin);
-                        rng.partial_shuffle(buf, k);
-                        for &seq_idx in &buf[..k] {
-                            sample_refs.push(msa.homolog(seq_idx));
-                        }
-                    }
+                    let first_pairs = if let Some(batch) = batch {
+                        sample_refs.clear();
+                        let (rows, scores) = batch.tree(task_id);
+                        sample_refs.extend(rows.chunks_exact(msa.aln_len));
+                        Some(scores)
+                    } else {
+                        let rng = Rng::for_tree(cfg_ref.seed, task_id / num_multi, task_id % num_multi);
+                        sample(msa, bins_ref, &mut local_bins, part, rng, &mut sample_refs);
+                        None
+                    };
 
                     let mut depth = vec![0.0f64; l_q];
                     let mut ok = false;
-                    for sm in &MATRICES {
-                        if scratch.run_tree(
+                    for (index, sm) in MATRICES.iter().enumerate() {
+                        if scratch.run_tree_with_pairs(
                             &sample_refs,
                             sm,
                             cfg_ref.max_coverage,
                             &msa.query_cols,
                             &mut depth,
+                            if index == 0 { first_pairs } else { None },
                         ) {
                             ok = true;
                             break;
