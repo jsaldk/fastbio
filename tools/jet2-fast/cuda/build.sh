@@ -12,4 +12,5 @@ export RUSTFLAGS="${RUSTFLAGS:-} -Lnative=$lib -Clink-arg=-Wl,-rpath,\$ORIGIN"
 cargo build --offline --locked --release --features cuda --target-dir target/cuda
 LD_LIBRARY_PATH="$lib:${LD_LIBRARY_PATH:-}" \
   cargo test --offline --locked --release --features cuda --target-dir target/cuda
+python3 cuda/test_benchmark.py
 python3 cuda/check_pairs.py "$lib/libjet2_pairs.so"

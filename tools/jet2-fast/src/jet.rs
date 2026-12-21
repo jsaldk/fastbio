@@ -281,7 +281,9 @@ fn run_jet_impl<const CUDA: bool>(
     #[cfg(feature = "cuda")]
     let batch = if CUDA {
         let mut packed = crate::cuda::Batch::new(n_tasks, max_sample_seqs, msa.aln_len)?;
-        let mut local = bins.clone();
+        let mut local = std::array::from_fn(|b| {
+            if selected_partition[b] > 0 { vec![0; bins[b].len()] } else { Vec::new() }
+        });
         let mut rows = Vec::with_capacity(max_sample_seqs);
         for id in 0..n_tasks {
             let rng = Rng::for_tree(cfg.seed, id / num_multi, id % num_multi);
@@ -316,12 +318,15 @@ fn run_jet_impl<const CUDA: bool>(
             let cfg_ref = cfg;
             handles.push(scope.spawn(move || {
                 let mut scratch = TreeScratch::new(max_sample_seqs, msa.aln_len, &msa.query_cols);
-                let mut local_bins: [Vec<usize>; 4] = [
-                    bins_ref[0].clone(),
-                    bins_ref[1].clone(),
-                    bins_ref[2].clone(),
-                    bins_ref[3].clone(),
-                ];
+                // Packed CUDA rows have already been sampled. Only CPU workers
+                // need scratch space for the nonempty partitions they draw.
+                let mut local_bins: [Vec<usize>; 4] = std::array::from_fn(|b| {
+                    if batch.is_none() && part[b] > 0 {
+                        vec![0; bins_ref[b].len()]
+                    } else {
+                        Vec::new()
+                    }
+                });
                 let mut sample_refs: Vec<&[u8]> = Vec::with_capacity(max_sample_seqs);
 
                 for (local_i, slot) in out_chunk.iter_mut().enumerate() {

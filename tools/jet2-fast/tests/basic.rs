@@ -155,3 +155,31 @@ fn explicit_cuda_pairs() {
         }
     }
 }
+
+#[test]
+fn cli_parity_file_and_warm_repeat() {
+    let path = make_temp_fasta("warm-synth.fasta", &synthetic_msa());
+    let out = path.with_extension("res");
+    let bits = path.with_extension(format!("{}.bits", std::process::id()));
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jet2-fast"))
+        .arg("--ali").arg(&path).arg("-o").arg(&out)
+        .arg("--trace-bits").arg(&bits)
+        .args(["--benchmark-warm", "3", "-t", "1"])
+        .output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{}", stderr);
+    assert_eq!(stderr.matches("jet2-fast: warm_scoring_ns=").count(), 3);
+    let bytes = std::fs::read(&bits).unwrap();
+    std::fs::remove_file(bits).unwrap();
+    assert_eq!(&bytes[..8], b"JET2BIT1");
+    assert_eq!(&bytes[8..16], &25_u64.to_le_bytes());
+    assert_eq!(&bytes[16..24], &2_u64.to_le_bytes());
+    assert_eq!(bytes.len(), 24 + 25 * 6 * 8);
+    let msa = read_msa(&path, 20_000).unwrap();
+    let expected = run_jet(&msa, filter_and_bin(&msa, 20, 98), &JetConfig::default()).unwrap();
+    let values = [&expected.pc, &expected.tr, &expected.freq, &expected.trace_max]
+        .into_iter().chain(expected.traces.iter()).flatten();
+    for (actual, value) in bytes[24..].chunks_exact(8).zip(values) {
+        assert_eq!(actual, &value.to_bits().to_le_bytes());
+    }
+}
