@@ -418,6 +418,12 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 Drop-in compatibility wrappers matching the exact upstream flags live in [`wrappers/`](wrappers/README.md).
 
+## External integrations
+
+[OpenMM-opt CUDA probe](integrations/openmm-opt/README.md) runs a paired, opt-in
+comparison with stock OpenMM in isolated environments. It is separate from the
+native tools above and excluded from the default build and installer.
+
 ## Core Design Principles
 
 1. **Zero-Python, Zero-External-Link Binaries:** Every CLI links only `libc`, `libm`, and `libgcc_s`.
