@@ -30,8 +30,10 @@ Check mode evaluates the existing Rust support function on each eligible split
 and compares every **unrounded** support value bitwise before accepting the GPU
 result. The benchmark requires positive coverage and identical Newick bytes.
 It performs one check run, warms up each mode, then reverses mode order on
-alternate trials. It reports raw wall times, medians and two speedups against
-the all-CPU and existing seed-only CUDA runs. Each process includes CUDA
+alternate trials. It reports raw wall times, medians and speedups against
+the all-CPU and existing CUDA modes. The latter is labelled `cuda_seed` in
+the timing arrays. The script checks seed rows used across CUDA runs and
+leaves `speedup_vs_seed_only` null when none were consumed. Each process includes CUDA
 startup where applicable, transposition, packing, transfers, computation and I/O.
 
 ## Isolate the bootstrap cost
@@ -47,7 +49,8 @@ OMP_NUM_THREADS=16 /tmp/sh-native
 The host suite compares each vote against a separate, row-major scalar oracle.
 It covers ties, zero and tiny likelihoods, partial blocks, and 1024/1025 sites.
 Native mode checks device counts, including reuse of the workspace for a
-shorter second batch. The two large cases use nine alternating measurements.
+shorter second batch with a fresh sentinel and a check for writes past its end.
+The two large cases use nine alternating measurements.
 Both timed paths include host logs. Device timing includes column transposition,
 packing, device allocation, upload, kernel, synchronized download and release.
 It excludes one-time context startup. The CPU baseline here is an OpenMP C++

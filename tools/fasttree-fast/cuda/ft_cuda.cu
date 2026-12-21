@@ -44,6 +44,29 @@ static double *h_pin = 0;        /* pinned staging */
 static size_t h_pin_cap = 0;
 static cudaStream_t g_stream = 0;
 
+namespace {
+int *sh_cols, *sh_counts;
+double *sh_input;
+int sh_np, sh_boot, sh_capacity;
+
+// Always release every allocation, even if an earlier cudaFree failed.
+// The caller reports the original error when unwinding a partial begin.
+cudaError_t free_sh() {
+    cudaError_t first = cudaSuccess;
+    auto release = [&first](auto *&p) {
+        if (!p) return;
+        const cudaError_t rc = cudaFree(p);
+        p = nullptr;
+        if (first == cudaSuccess) first = rc;
+    };
+    release(sh_counts);
+    release(sh_input);
+    release(sh_cols);
+    sh_np = sh_boot = sh_capacity = 0;
+    return first;
+}
+}
+
 static int fail(const char *what, cudaError_t e) {
     snprintf(g_err, sizeof g_err, "%s: %s (%s)", what, cudaGetErrorString(e), cudaGetErrorName(e));
     return -2;
@@ -284,6 +307,7 @@ __attribute__((visibility("default"))) int ftc_seq_dist_block(const int *rows, i
 }
 
 __attribute__((visibility("default"))) void ftc_shutdown(void) {
+    free_sh();
     free_seqs();
     if (d_seeds) cudaFree(d_seeds);
     if (d_out) cudaFree(d_out);
@@ -299,9 +323,6 @@ __attribute__((visibility("default"))) void ftc_shutdown(void) {
 // loader mutex from begin to end. Only a single alignment uses this workspace.
 #include "ft_sh.cuh"
 namespace {
-int *sh_cols, *sh_counts;
-double *sh_input;
-int sh_np, sh_boot, sh_capacity;
 constexpr int SH_THREADS = 128;
 
 __global__ void k_sh_votes(const int *__restrict__ col,
@@ -334,11 +355,15 @@ int ftc_sh_begin(const int *cols, int np, int nboot, int capacity) {
     }
     CK(cudaSetDevice(g_dev));
     const size_t nbytes = sizeof(int) * size_t(np) * nboot;
-    CK(cudaMalloc(&sh_cols, nbytes));
-    CK(cudaMalloc(&sh_input, sizeof(double) * 3 * (size_t(np) + 1) * capacity));
-    CK(cudaMalloc(&sh_counts, sizeof(int) * capacity));
-    CK(cudaMemcpyAsync(sh_cols, cols, nbytes, cudaMemcpyHostToDevice, g_stream));
-    CK(cudaStreamSynchronize(g_stream));
+    cudaError_t rc;
+    if ((rc = cudaMalloc(&sh_cols, nbytes)) != cudaSuccess ||
+        (rc = cudaMalloc(&sh_input, sizeof(double) * 3 * (size_t(np) + 1) * capacity)) != cudaSuccess ||
+        (rc = cudaMalloc(&sh_counts, sizeof(int) * capacity)) != cudaSuccess ||
+        (rc = cudaMemcpyAsync(sh_cols, cols, nbytes, cudaMemcpyHostToDevice, g_stream)) != cudaSuccess ||
+        (rc = cudaStreamSynchronize(g_stream)) != cudaSuccess) {
+        free_sh();
+        return fail("initializing SH workspace", rc);
+    }
     sh_np = np;
     sh_boot = nboot;
     sh_capacity = capacity;
@@ -365,12 +390,6 @@ int ftc_sh_run(const double *input, int n, int *counts) {
 
 extern "C" __attribute__((visibility("default")))
 int ftc_sh_end(void) {
-    CK(cudaFree(sh_counts));
-    CK(cudaFree(sh_input));
-    CK(cudaFree(sh_cols));
-    sh_counts = nullptr;
-    sh_input = nullptr;
-    sh_cols = nullptr;
-    sh_capacity = 0;
+    CK(free_sh());
     return 0;
 }

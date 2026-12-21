@@ -24,7 +24,7 @@ def run(args, mode):
     if args.nt:
         cmd.append("-nt")
     cmd.append(str(args.alignment.resolve()))
-    env = dict(os.environ, FASTTREE_CUDA_SH=sh, FT_REFERENCE="0")
+    env = dict(os.environ, FASTTREE_CUDA_SH=sh, FASTTREE_GPU_STATS="1", FT_REFERENCE="0")
     start = time.perf_counter()
     result = subprocess.run(cmd, env=env, capture_output=True)
     elapsed = time.perf_counter() - start
@@ -41,25 +41,34 @@ def run(args, mode):
                     if int(b) == args.boot and check == str(mode == "check").lower())
         if not nodes:
             raise RuntimeError(f"{mode} did not exercise SH on CUDA\n{stderr[-2400:]}")
-    return elapsed, hashlib.sha256(result.stdout).hexdigest(), nodes
+    # A CUDA context can initialise without the alignment taking the seed path.
+    # Count rows actually consumed, excluding speculative work.
+    scans = re.findall(r"gpu seed scan: \d+ batches, \d+ seed rows computed, (\d+) used,", stderr)
+    if device == "cpu" and scans:
+        raise RuntimeError("CPU baseline unexpectedly offloaded the seed scan")
+    return elapsed, hashlib.sha256(result.stdout).hexdigest(), nodes, sum(map(int, scans))
 
 
 def benchmark(args):
     # Warm every path and verify the unrounded CPU/GPU comparison first.
-    _, digest, expected = run(args, "check")
+    _, digest, expected, seed_rows = run(args, "check")
     trials = {key: [] for key in ("cpu", "cuda_seed", "cuda_sh")}
     for iteration in range(-1, args.repeat):
         for key in (reversed(trials) if iteration % 2 else trials):
-            seconds, tree, nodes = run(args, key)
+            seconds, tree, nodes, used = run(args, key)
             if tree != digest or (key == "cuda_sh" and nodes != expected):
                 raise RuntimeError(f"parity failure in {key}, iteration {iteration}")
+            if key != "cpu" and used != seed_rows:
+                raise RuntimeError(f"seed coverage changed in {key}, iteration {iteration}")
             if iteration >= 0:
                 trials[key].append(seconds)
     medians = {k: statistics.median(v) for k, v in trials.items()}
     return dict(alignment=str(args.alignment), threads_requested=args.threads, boot=args.boot,
-                checked_nodes=expected, tree_sha256=digest, seconds=trials, median_s=medians,
+                checked_nodes=expected, cuda_seed_rows_used=seed_rows,
+                tree_sha256=digest, seconds=trials, median_s=medians,
                 speedup_vs_cpu=medians["cpu"] / medians["cuda_sh"],
-                speedup_vs_seed_only=medians["cuda_seed"] / medians["cuda_sh"])
+                speedup_vs_existing_cuda_mode=medians["cuda_seed"] / medians["cuda_sh"],
+                speedup_vs_seed_only=medians["cuda_seed"] / medians["cuda_sh"] if seed_rows else None)
 
 
 if __name__ == "__main__":

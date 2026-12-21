@@ -112,8 +112,13 @@ static void trial(int np, int nb, int n, int repeats, bool edges = false) {
     check(ftc_sh_begin(transposed.data(), np, nb, n));
     check(ftc_sh_run(pack.data(), n, actual.data()));
     if (cpu != actual) std::exit(4);
-    check(ftc_sh_run(pack.data(), 1, actual.data()));
-    if (cpu != actual) std::exit(5);
+    // Poison the whole destination. A stale result, a no-op, or writing the
+    // previous batch size must fail even when the expected count is zero.
+    std::fill(actual.begin(), actual.end(), -1);
+    check(ftc_sh_run(pack.data() + (n - 1) * stride, 1, actual.data()));
+    if (actual.front() != cpu.back() ||
+        !std::all_of(actual.begin() + 1, actual.end(), [](int c) { return c == -1; }))
+        std::exit(5);
     check(ftc_sh_end());
 #endif
     vector<double> times, device_times;
