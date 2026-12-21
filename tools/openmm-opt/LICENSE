@@ -1,0 +1,29 @@
+----------------------------------------------------------------------------
+"THE COFFEE-WARE LICENSE" (Revision 1):
+
+Gina El Nesr <https://github.com/gelnesr> wrote this. As long as you
+retain this notice you can do whatever you want with this stuff. If we meet
+some day, and you think this stuff is worth it, you can buy me a coffee in
+return.
+
+This code is provided as is, without warranty of any kind.
+
+----------------------------------------------------------------------------
+Third-party notices
+
+- omm, the engine (src/), the plugin (plugin/) and its tests (tests/), started
+  as code from colabfold-cuda by Sergey Ovchinnikov. Its notice is kept here,
+  as that licence requires:
+
+  "THE BEER-WARE LICENSE" (Revision 42):
+  Sergey Ovchinnikov <https://github.com/sokrypton> wrote this. As long as you
+  retain this notice you can do whatever you want with this stuff. If we meet
+  some day, and you think this stuff is worth it, you can buy me a beer in
+  return.
+
+- OpenMM, which this package is built against and links to, is under its own
+  licences. patches/openmm-step-hook.patch changes OpenMM files, which stay
+  under those files' licences. tests/data/5dfr_*.pdb are OpenMM's DHFR
+  benchmark structures (examples/benchmarks), under OpenMM's MIT licence.
+
+Thanks Sergey Ovchinnikov for inspiring this license.

@@ -418,6 +418,10 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 Drop-in compatibility wrappers matching the exact upstream flags live in [`wrappers/`](wrappers/README.md).
 
+## Opt-In Experimental Consumers
+
+- **`openmm-opt`** ([`tools/openmm-opt/README.md`](tools/openmm-opt/README.md), wrapper [`wrappers/openmm-opt-verify`](wrappers/openmm-opt-verify)) — strictly **opt-in experimental** verification consumer for isolated [`gelnesr/openmm-opt`](https://github.com/gelnesr/openmm-opt) (`v0.1.0@09db3b44`, Coffee-Ware Rev 1). No global install, no autoload hook in stock environments, and no production switch. Verified on `NVIDIA L4` (`mixed` precision, DHFR cubic/triclinic): `pme` `1.08–1.13x` (`3.0e-6` force rel L2) and `prolate` `1.45–1.57x` (`6.1–6.4e-4` force rel L2), preserving Kermix and PocketAtlas scope limits (including the two `dhfr_cubic` occupancy misses; triclinic `double`, tethered `CustomExternalForce`, and out-of-scope workflows remain stock-only).
+
 ## Core Design Principles
 
 1. **Zero-Python, Zero-External-Link Binaries:** Every CLI links only `libc`, `libm`, and `libgcc_s`.
