@@ -1,0 +1,27 @@
+[package]
+name = "fpocket-fast"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Native drop-in reimplementation of fpocket 4.0 pocket detection"
+
+[lib]
+name = "fpocket_fast"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fpocket-fast"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = true
+
+[profile.test]
+opt-level = 3
