@@ -1,0 +1,340 @@
+//! Guide-tree construction: full k-tuple distance matrix + UPGMA for small inputs, mBed
+//! (seed embedding + bisecting k-means + per-cluster UPGMA) above the cluster size
+//! (`mbed.c`, `AlignmentOrder` in `clustal-omega.c`).
+
+use crate::kmeans::run_kmeans_pp;
+use crate::ktuple::{ktuple_dist, max_aln_length, KSeq, KWork, KtupleParam};
+use crate::rng::GlibcRand;
+use crate::tree::{upgma, TNode, Tree};
+use rayon::prelude::*;
+use std::collections::VecDeque;
+
+pub const RESTARTS_PER_SPLIT: usize = 10;
+
+pub struct DistCtx<'a> {
+    pub seqs: &'a [KSeq],
+    pub param: KtupleParam,
+    pub gpu: Option<&'a crate::gpu::GpuCtx>,
+}
+
+impl<'a> DistCtx<'a> {
+    /// Distances for row sequences `rows` against `cols`: out[r*cols.len()+c] = d(rows[r], cols[c])
+    /// computed with rows[r] as sequence 1. `mal` = max_aln_length for this call.
+    pub fn block(&self, pairs: &[(u32, u32)], mal: usize) -> Vec<f64> {
+        if let Some(g) = self.gpu {
+            let mals = vec![mal as u32; pairs.len()];
+            if let Some(v) = g.ktuple_pairs(self.seqs, &self.param, pairs, &mals) {
+                return v;
+            }
+        }
+        self.block_cpu(pairs, |_| mal)
+    }
+
+    /// Like `block` with a per-pair max_aln_length.
+    pub fn block_multi(&self, pairs: &[(u32, u32)], mals: &[u32]) -> Vec<f64> {
+        if let Some(g) = self.gpu {
+            if let Some(v) = g.ktuple_pairs(self.seqs, &self.param, pairs, mals) {
+                return v;
+            }
+        }
+        self.block_cpu(pairs, |k| mals[k] as usize)
+    }
+
+    fn block_cpu(&self, pairs: &[(u32, u32)], mal: impl Fn(usize) -> usize + Sync) -> Vec<f64> {
+        let chunk = 256;
+        let mut out = vec![0.0f64; pairs.len()];
+        out.par_chunks_mut(chunk)
+            .enumerate()
+            .for_each_init(KWork::new, |w, (ci, o)| {
+                let base = ci * chunk;
+                for (k, slot) in o.iter_mut().enumerate() {
+                    let (a, b) = pairs[base + k];
+                    *slot = ktuple_dist(
+                        &self.seqs[a as usize],
+                        &self.seqs[b as usize],
+                        &self.param,
+                        mal(base + k),
+                        w,
+                    );
+                }
+            });
+        out
+    }
+
+    fn mal_of(&self, idx: &[usize]) -> usize {
+        let m = idx
+            .iter()
+            .map(|&i| self.seqs[i].len as usize)
+            .max()
+            .unwrap_or(0);
+        max_aln_length(m, &self.param)
+    }
+
+    /// Full pairwise matrix over `idx` (lower index plays sequence 1), UPGMA, leaf ids = positions in idx.
+    pub fn full_upgma(&self, idx: &[usize]) -> Tree {
+        let n = idx.len();
+        if n == 1 {
+            return Tree::leaf();
+        }
+        let mal = self.mal_of(idx);
+        let mut pairs = Vec::with_capacity(n * (n - 1) / 2);
+        for i in 0..n {
+            for j in i + 1..n {
+                pairs.push((idx[i] as u32, idx[j] as u32));
+            }
+        }
+        let d = self.block(&pairs, mal);
+        upgma_from(n, &d)
+    }
+
+    fn pairs_of(&self, idx: &[usize]) -> Vec<(u32, u32)> {
+        let n = idx.len();
+        let mut pairs = Vec::with_capacity(n * (n - 1) / 2);
+        for i in 0..n {
+            for j in i + 1..n {
+                pairs.push((idx[i] as u32, idx[j] as u32));
+            }
+        }
+        pairs
+    }
+}
+
+/// UPGMA over the condensed upper-triangle distances of n items.
+fn upgma_from(n: usize, d: &[f64]) -> Tree {
+    if n == 1 {
+        return Tree::leaf();
+    }
+    {
+        // pair (i,j), i<j at offset rowstart(i) + (j-i-1)
+        let rowstart: Vec<usize> = (0..n).map(|i| i * (2 * n - i - 1) / 2).collect();
+        upgma(n, |i, j| {
+            // called with j < i
+            d[rowstart[j] + (i - j - 1)]
+        })
+    }
+}
+
+/// Number of mBed seeds: (int) pow(log2(n), 2) with log2(x) = 1.442695041*log(x).
+fn num_seeds(n: usize) -> usize {
+    let l = 1.442695041f64 * (n as f64).ln();
+    let s = l.powf(2.0) as usize;
+    if s >= n {
+        n - 1
+    } else {
+        s
+    }
+}
+
+pub fn build_guide_tree(ctx: &DistCtx, n: usize, cluster_size: usize, use_mbed: bool) -> Tree {
+    if n == 2 {
+        return Tree {
+            nodes: vec![TNode::Leaf(0), TNode::Leaf(1), TNode::Inner(0, 1)],
+            root: 2,
+            len: vec![0.0; 3],
+        };
+    }
+    let all: Vec<usize> = (0..n).collect();
+    if !use_mbed {
+        return ctx.full_upgma(&all);
+    }
+    mbed(ctx, n, cluster_size)
+}
+
+fn mbed(ctx: &DistCtx, n: usize, cluster_size: usize) -> Tree {
+    let nseeds = num_seeds(n);
+    // seeds: constant stride from length-sorted (descending, stable) sequences
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| ctx.seqs[b].len.cmp(&ctx.seqs[a].len));
+    let step = n / nseeds;
+    let mut seeds = Vec::with_capacity(nseeds);
+    let mut si = 0;
+    while seeds.len() < nseeds {
+        seeds.push(order[si]);
+        si += step;
+    }
+    // SeqToVec: swap seeds to the front, compute rows < nseeds
+    let mut sorted_seeds = seeds.clone();
+    sorted_seeds.sort();
+    let mut perm: Vec<usize> = (0..n).collect(); // perm[pos] = original index
+    for (k, &s) in sorted_seeds.iter().enumerate() {
+        if s != k {
+            perm.swap(s, k);
+        }
+    }
+    let mal = ctx.mal_of(&all_idx(n));
+    let mut pairs = Vec::with_capacity(nseeds * n);
+    for r in 0..nseeds {
+        for c in (r + 1)..n {
+            pairs.push((perm[r] as u32, perm[c] as u32));
+        }
+    }
+    let tp = std::time::Instant::now();
+    let d = ctx.block(&pairs, mal);
+    crate::prof("mbed seed distances", tp);
+    let mut rowstart = vec![0usize; nseeds];
+    let mut acc = 0;
+    for r in 0..nseeds {
+        rowstart[r] = acc;
+        acc += n - r - 1;
+    }
+    let get = |a: usize, b: usize| -> f64 {
+        // symmetric value at positions (a, b) with min(a,b) < nseeds
+        if a == b {
+            0.0
+        } else {
+            let (r, c) = if a < b { (a, b) } else { (b, a) };
+            d[rowstart[r] + (c - r - 1)]
+        }
+    };
+    let dim = nseeds;
+    let mut vecs = vec![0.0f64; n * dim];
+    for pos in 0..n {
+        let orig = perm[pos];
+        for s in 0..dim {
+            vecs[orig * dim + s] = get(pos, s);
+        }
+    }
+
+    // bisecting k-means
+    let tp = std::time::Instant::now();
+    let mut rng = GlibcRand::new(1);
+    let mut centers: Vec<Vec<f64>> = vec![vec![0.0; dim]];
+    let mut members: Vec<Vec<usize>> = vec![(0..n).collect()];
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    if n > cluster_size {
+        queue.push_back(0);
+    }
+    // FIFO bisection processed in waves: every split currently queued is independent of the
+    // others except through the shared rand() stream, and a k=2 split with RESTARTS_PER_SPLIT
+    // seedings consumes exactly DRAWS_PER_SPLIT draws (GetRandom = 2 draws, one cutoff draw; the
+    // retry loop cannot trigger because the cutoff never exceeds the in-order total). Each split
+    // therefore gets the stream advanced to its queue position, and the results are applied in
+    // queue order: identical to the sequential reference.
+    const DRAWS_PER_SPLIT: usize = RESTARTS_PER_SPLIT * 3;
+    while !queue.is_empty() {
+        let wave: Vec<usize> = queue.drain(..).collect();
+        let mut starts = Vec::with_capacity(wave.len());
+        for _ in 0..wave.len() {
+            starts.push(rng.clone());
+            rng.skip(DRAWS_PER_SPLIT);
+        }
+        let results: Vec<(Vec<f64>, Vec<i32>)> = wave
+            .par_iter()
+            .zip(starts.into_par_iter())
+            .map(|(&cl, mut r)| {
+                let mem = &members[cl];
+                let m = mem.len();
+                let mut pts = vec![0.0f64; m * dim];
+                for (k, &o) in mem.iter().enumerate() {
+                    pts[k * dim..k * dim + dim].copy_from_slice(&vecs[o * dim..o * dim + dim]);
+                }
+                let mut asg = vec![0i32; m];
+                let mut kc = vec![0.0f64; 2 * dim];
+                let mut expect = r.clone();
+                expect.skip(DRAWS_PER_SPLIT);
+                run_kmeans_pp(
+                    &mut r,
+                    m,
+                    2,
+                    dim,
+                    &pts,
+                    RESTARTS_PER_SPLIT,
+                    &mut kc,
+                    &mut asg,
+                );
+                assert!(
+                    r == expect,
+                    "k-means split consumed an unexpected number of rand() draws"
+                );
+                (kc, asg)
+            })
+            .collect();
+        for (&cl, (kc, asg)) in wave.iter().zip(results) {
+            if kc[0].is_nan() || kc[dim + 1].is_nan() {
+                continue;
+            }
+            let newc = centers.len();
+            centers[cl].copy_from_slice(&kc[0..dim]);
+            centers.push(kc[dim..2 * dim].to_vec());
+            let old = std::mem::take(&mut members[cl]);
+            let mut a = Vec::new();
+            let mut b = Vec::new();
+            for (k, &o) in old.iter().enumerate() {
+                if asg[k] == 0 {
+                    a.push(o);
+                } else {
+                    b.push(o);
+                }
+            }
+            members[cl] = a;
+            members.push(b);
+            if members[cl].len() > cluster_size {
+                queue.push_back(cl);
+            }
+            if members[newc].len() > cluster_size {
+                queue.push_back(newc);
+            }
+        }
+    }
+    crate::prof("mbed bisecting k-means", tp);
+    let tp = std::time::Instant::now();
+    let nc = centers.len();
+    // UPGMA on Euclidean distances between cluster centres
+    let mut tree = upgma(nc, |i, j| {
+        let mut s = 0.0f64;
+        for k in 0..dim {
+            let x = centers[j][k] - centers[i][k];
+            s += x * x;
+        }
+        s.sqrt()
+    });
+    let leafnode: Vec<usize> = {
+        let mut v = vec![0usize; nc];
+        for (id, nd) in tree.leaf_nodes() {
+            v[id] = nd;
+        }
+        v
+    };
+    // within-cluster full distances (clusters in parallel; inner block also parallel)
+    let subtrees: Vec<Tree> = if ctx.gpu.is_some() {
+        // one batched distance call over all clusters (per-cluster max_aln_length)
+        let mut pairs = Vec::new();
+        let mut mals = Vec::new();
+        let mut spans = Vec::with_capacity(members.len());
+        for mem in &members {
+            let st = pairs.len();
+            let mal = ctx.mal_of(mem) as u32;
+            pairs.extend(ctx.pairs_of(mem));
+            mals.resize(pairs.len(), mal);
+            spans.push(st..pairs.len());
+        }
+        let d = ctx.block_multi(&pairs, &mals);
+        members
+            .par_iter()
+            .zip(spans.into_par_iter())
+            .map(|(mem, sp)| {
+                let mut t = upgma_from(mem.len(), &d[sp]);
+                t.relabel(mem);
+                t
+            })
+            .collect()
+    } else {
+        members
+            .par_iter()
+            .map(|mem| {
+                let mut t = ctx.full_upgma(mem);
+                t.relabel(mem);
+                t
+            })
+            .collect()
+    };
+    crate::prof("mbed cluster subtrees", tp);
+    for (ci, st) in subtrees.iter().enumerate() {
+        tree.graft(leafnode[ci], st);
+    }
+    tree
+}
+
+fn all_idx(n: usize) -> Vec<usize> {
+    (0..n).collect()
+}
