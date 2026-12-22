@@ -24,3 +24,20 @@ These lightweight, portable shims expose the **exact command-line syntax of the 
 | `wrappers/TMalign` | `TMalign a.pdb b.pdb [-a T] [-L N] [-d D] [-m matrix.txt]` (identical to TM-align 20190822; also `-dir <dir> list`, `-dir2 <dir> list` batch, `--threads N`, `--device auto\|cuda\|cpu`) | `tmalign-fast` |
 | `wrappers/foldseek-lolalign` | `foldseek-lolalign easy-search query.pdb targets/ res.m8 tmp --alignment-type 3 [--exhaustive-search 1 -e inf] [--lolalign-multidomain 0\|1] [--threads N] [--device auto\|cuda\|cpu]` (identical rows to Foldseek LoL-align; other commands / alignment types go to `$FOLDSEEK_BIN`, default `foldseek`) | `lolalign-fast` |
 | `wrappers/bwa` | `bwa index ref.fa` and `bwa mem -t 16 [-R RG] ref.fa r1.fq.gz [r2.fq.gz] > out.sam` (identical SAM and index files to BWA 0.7.17; also `--device auto\|cuda\|cpu`, `--info`) | `bwamem-fast` |
+
+## Accelerated Python / PyTorch Drop-In Runners
+
+Portable launchers for the Python/PyTorch drop-in runners under `tools/` (override interpreter with `FASTBIO_PYTHON`):
+
+| Wrapper | Direct CLI Syntax | Underlying Runner |
+| :--- | :--- | :--- |
+| `wrappers/catpred` | `catpred --fasta in.faa --substrate sub.smi --checkpoints DIR --catpred DIR --out out.tsv` | `tools/catpred-fast/catpred_fast.py` |
+| `wrappers/ephod` | `ephod --fasta in.faa --out out.csv [--precision fp16]` | `tools/ephod-fast/ephod_fast.py` |
+| `wrappers/netsolp` | `netsolp --fasta in.faa --out out.tsv --models-dir DIR` | `tools/netsolp-fast/netsolp_fast.py` |
+| `wrappers/proteinfertorch` | `proteinfertorch --input in.faa --weights-dir DIR --out-tsv out.tsv` | `tools/proteinfertorch-fast/proteinfertorch_ec_fast.py` |
+| `wrappers/monoyield` | `monoyield --fasta in.faa --tool DIR --out out.tsv --dtype bfloat16` | `tools/monoyield-fast/monoyield_fast.py` |
+| `wrappers/tmbed` | `tmbed --fasta in.faa --model-dir DIR --work ./work --out out.tsv` | `tools/tmbed-fast/tmbed_run.py` |
+| `wrappers/light-attention` | `light-attention --fasta in.faa --model-dir DIR --checkpoint ckpt.pt --out out.tsv` | `tools/light-attention-fast/localisation_run.py` |
+| `wrappers/unizyme` | `unizyme --fasta in.faa --unizyme DIR --structures ./pdbs --work ./work --out out.tsv` | `tools/unizyme-fast/unizyme_run.py` |
+| `wrappers/seq2topt` | `seq2topt --fasta in.faa --code DIR --weights w.pth --esm esm.pt --out out.tsv` | `tools/seq2topt-fast/seq2topt_run.py` |
+| `wrappers/canya` | `canya --fasta in.faa --out out.tsv` | `tools/canya-fast/canya_run.py` |

@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PY="${FASTBIO_PYTHON:-python3}"
+RUNNER="${FASTBIO_SEQ2TOPT_PY:-${SCRIPT_DIR}/../tools/seq2topt-fast/seq2topt_run.py}"
+exec "${PY}" "${RUNNER}" "$@"

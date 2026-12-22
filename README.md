@@ -418,6 +418,175 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 Drop-in compatibility wrappers matching the exact upstream flags live in [`wrappers/`](wrappers/README.md).
 
+## Accelerated Python / PyTorch Drop-In Runners (10 Tools)
+
+<sub>Pure-Python/PyTorch drop-in accelerators that reuse existing upstream model checkpoints and environments without modifying upstream installs. Benchmarks below are measured on representative enzyme panels (100–300 sequences, mean ~441–444 aa).</sub>
+
+<table>
+  <thead>
+    <tr>
+      <th><sub>Tool</sub></th>
+      <th><sub>Mode</sub></th>
+      <th><sub>Speedup</sub></th>
+      <th><sub>Time (Old → New)</sub></th>
+      <th><sub>Memory / VRAM</sub></th>
+      <th><sub>Parity</sub></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td rowspan="2"><b><a href="tools/netsolp-fast/README.md">netsolp-fast</a></b><br><sub><a href="https://github.com/tvinet/NetSolP-1.0">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btab801">Paper</a></sub></td>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/%3E300x-F97316?style=flat-square" alt=">300x"><br><sub>vs ONNX CPU-fallback</sub></td>
+      <td><sub><b>10.55s</b> warm · 18.9s cold (300p)</sub></td>
+      <td><sub><b>2.4G</b> VRAM</sub></td>
+      <td><sub>Exact distilled ESM-1b</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><sub>auto fallback</sub></td>
+      <td><sub>n/r</sub></td>
+      <td><sub>0 VRAM</sub></td>
+      <td><sub>Exact FP32</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/catpred-fast/README.md">catpred-fast</a></b><br><sub><a href="https://github.com/maranasgroup/CatPred">Code</a> · <a href="https://www.nature.com/articles/s41467-025-57215-9">Paper</a></sub></td>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/1.6--7.2x-F97316?style=flat-square" alt="1.6-7.2x"></td>
+      <td><sub><b>18.96s</b> warm (L4, 250–300p)</sub></td>
+      <td><sub><b>1.82G</b> VRAM (100p)</sub></td>
+      <td><sub>Exact length-grouped</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><sub><code>--cpu</code> fallback</sub></td>
+      <td><sub>n/r</sub></td>
+      <td><sub>0 VRAM</sub></td>
+      <td><sub>Exact FP32</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/proteinfertorch-fast/README.md">proteinfertorch-fast</a></b><br><sub><a href="https://github.com/samirchar/proteinfertorch">Code</a> · <a href="https://doi.org/10.7554/eLife.80942">Paper</a></sub></td>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/3--5x-F97316?style=flat-square" alt="3-5x"><br><sub>16× startup (24.3→1.5s)</sub></td>
+      <td><sub><b>5.13s</b> warm (L4) · 5.30s (L40)</sub></td>
+      <td><sub><b>0.76G</b> VRAM</sub></td>
+      <td><sub>Bit-exact (0.00e+00)</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><sub><code>--cpu</code> fallback</sub></td>
+      <td><sub>n/r</sub></td>
+      <td><sub>0 VRAM</sub></td>
+      <td><sub>Bit-exact FP32</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/ephod-fast/README.md">ephod-fast</a></b><br><sub><a href="https://github.com/beckham-lab/EpHod">Code</a> · <a href="https://doi.org/10.1038/s42256-025-01026-6">Paper</a></sub></td>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/2.5--3.5x-F97316?style=flat-square" alt="2.5-3.5x"><br><sub>5.1–10× mmap load</sub></td>
+      <td><sub><b>12.75s</b> (L4, 300p) · 10.8s (L40)</sub></td>
+      <td><sub><b>3.89G</b> VRAM</sub></td>
+      <td><sub>Exact ESM-1v + RLAT</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><sub><code>--cpu</code> fallback</sub></td>
+      <td><sub>n/r</sub></td>
+      <td><sub>0 VRAM</sub></td>
+      <td><sub>Exact FP32</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/monoyield-fast/README.md">monoyield-fast</a></b><br><sub><a href="https://github.com/tsubo-lab/monoyield-predictor">Code</a> · <a href="https://www.biorxiv.org/content/10.64898/2026.11.02.763507v1">Paper</a></sub></td>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/2.72x-F97316?style=flat-square" alt="2.72x"><br><sub>RTX 5090 · 1.22× L4</sub></td>
+      <td><sub>101.85s → <b>37.41s</b> (5 folds)</sub></td>
+      <td><sub>13.64G → <b>13.63G</b> VRAM</sub></td>
+      <td><sub>Exact 0.000000 (2,400 rows)</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><sub>auto fallback</sub></td>
+      <td><sub>n/r</sub></td>
+      <td><sub>0 VRAM</sub></td>
+      <td><sub>Exact FP32</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/tmbed-fast/README.md">tmbed-fast</a></b><br><sub><a href="https://github.com/BernhoferM/TMbed">Code</a> · <a href="https://doi.org/10.1186/s12859-022-04873-x">Paper</a></sub></td>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/3.0x-F97316?style=flat-square" alt="3.0x"><br><sub>native ProtT5 · 1.49× Flex</sub></td>
+      <td><sub>74.21s → <b>~24.5s</b> (13.4s cached)</sub></td>
+      <td><sub>9.24G → <b>3.67G</b> VRAM</sub></td>
+      <td><sub>250/250 exact</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><sub>auto fallback</sub></td>
+      <td><sub>n/r</sub></td>
+      <td><sub>0 VRAM</sub></td>
+      <td><sub>Exact</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/light-attention-fast/README.md">light-attention-fast</a></b><br><sub><a href="https://github.com/HannesStark/protein-localization">Code</a> · <a href="https://doi.org/10.1093/bioadv/vbab035">Paper</a></sub></td>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/2.9x-F97316?style=flat-square" alt="2.9x"><br><sub>9× cached · 1.55× Flex</sub></td>
+      <td><sub>48.58s → <b>~16.5s</b> (5.37s cached)</sub></td>
+      <td><sub>11.12G → <b>3.67G</b> VRAM</sub></td>
+      <td><sub>250/250 class · r=0.99999995</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><sub>auto fallback</sub></td>
+      <td><sub>n/r</sub></td>
+      <td><sub>0 VRAM</sub></td>
+      <td><sub>Exact</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/unizyme-fast/README.md">unizyme-fast</a></b><br><sub><a href="https://github.com/ZouJoelin/UniZyme">Code</a></sub></td>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/2.13x-F97316?style=flat-square" alt="2.13x"><br><sub>vs Flex · GPU DSSP 2.0.4</sub></td>
+      <td><sub>32.39s → <b>15.18s</b> (12.4s cached)</sub></td>
+      <td><sub>4.24G → <b>3.16G</b> head VRAM</sub></td>
+      <td><sub>r ≥ 0.99999977 · tm 0.013°C</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><sub>auto fallback</sub></td>
+      <td><sub>n/r</sub></td>
+      <td><sub>0 VRAM</sub></td>
+      <td><sub>Exact</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/seq2topt-fast/README.md">seq2topt-fast</a></b><br><sub><a href="https://github.com/SizheQiu/Seq2Topt">Code</a> · <a href="https://doi.org/10.1093/bib/bbaf114">Paper</a></sub></td>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/1.5--2.6x-F97316?style=flat-square" alt="1.5-2.6x"></td>
+      <td><sub><b>5.5–6.0s</b> (300p, 2.0s inf)</sub></td>
+      <td><sub><b>0.43G</b> VRAM</sub></td>
+      <td><sub>Exact masked parity</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><sub>auto fallback</sub></td>
+      <td><sub>n/r</sub></td>
+      <td><sub>0 VRAM</sub></td>
+      <td><sub>Exact FP32</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/canya-fast/README.md">canya-fast</a></b><br><sub><a href="https://github.com/lehner-lab/canya">Code</a> · <a href="https://www.biorxiv.org/content/10.1101/2024.07.13.603366v2">Paper</a></sub></td>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><sub>N/A (CPU TF)</sub></td>
+      <td><sub>—</sub></td>
+      <td><sub>—</sub></td>
+      <td><sub>—</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/3.1x-4ADE80?style=flat-square" alt="3.1x"><br><sub>4 cores</sub></td>
+      <td><sub>28s → <b>9s</b> (104,623 windows)</sub></td>
+      <td><sub><b>449M</b> RSS (0 VRAM)</sub></td>
+      <td><sub>Exact float64 windows</sub></td>
+    </tr>
+  </tbody>
+</table>
+
 ## Opt-In Experimental Consumers
 
 - **`openmm-opt`** ([`tools/openmm-opt/README.md`](tools/openmm-opt/README.md), wrapper [`wrappers/openmm-opt-verify`](wrappers/openmm-opt-verify)) — strictly **opt-in experimental** verification consumer for isolated [`gelnesr/openmm-opt`](https://github.com/gelnesr/openmm-opt) (`v0.1.0@09db3b44`, Coffee-Ware Rev 1). No global install, no autoload hook in stock environments, and no production switch. Verified on `NVIDIA L4` (`mixed` precision, DHFR cubic/triclinic): `pme` `1.08–1.13x` (`3.0e-6` force rel L2) and `prolate` `1.45–1.57x` (`6.1–6.4e-4` force rel L2), preserving Kermix and PocketAtlas scope limits (including the two `dhfr_cubic` occupancy misses; triclinic `double`, tethered `CustomExternalForce`, and out-of-scope workflows remain stock-only).
