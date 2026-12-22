@@ -111,7 +111,99 @@ pub struct SingleModResult {
 /// 6. --poly-a
 /// 7. -z / --zero-cap
 #[inline]
+fn append_info_unmatched(
+    info: &mut Vec<u8>,
+    header: &[u8],
+    seq: &[u8],
+    qual: Option<&[u8]>,
+) {
+    info.extend_from_slice(header);
+    info.extend_from_slice(b"\t-1\t");
+    info.extend_from_slice(seq);
+    info.push(b'\t');
+    if let Some(q) = qual {
+        info.extend_from_slice(q);
+    }
+    info.push(b'\n');
+}
+
+#[inline]
+fn append_info_single_match(
+    info: &mut Vec<u8>,
+    header: &[u8],
+    seq: &[u8],
+    qual: Option<&[u8]>,
+    sm: MatchResult,
+    adapter_name: &str,
+    suffix: Option<&str>,
+) {
+    let mut num_buf = [0u8; 24];
+    info.extend_from_slice(header);
+    info.push(b'\t');
+    info.extend_from_slice(format_usize(sm.errors, &mut num_buf));
+    info.push(b'\t');
+    info.extend_from_slice(format_usize(sm.r_start, &mut num_buf));
+    info.push(b'\t');
+    info.extend_from_slice(format_usize(sm.r_stop, &mut num_buf));
+    info.push(b'\t');
+    info.extend_from_slice(&seq[..sm.r_start]);
+    info.push(b'\t');
+    info.extend_from_slice(&seq[sm.r_start..sm.r_stop]);
+    info.push(b'\t');
+    info.extend_from_slice(&seq[sm.r_stop..]);
+    info.push(b'\t');
+    info.extend_from_slice(adapter_name.as_bytes());
+    if let Some(suf) = suffix {
+        info.extend_from_slice(suf.as_bytes());
+    }
+    info.push(b'\t');
+    if let Some(q) = qual {
+        info.extend_from_slice(&q[..sm.r_start]);
+    }
+    info.push(b'\t');
+    if let Some(q) = qual {
+        info.extend_from_slice(&q[sm.r_start..sm.r_stop]);
+    }
+    info.push(b'\t');
+    if let Some(q) = qual {
+        info.extend_from_slice(&q[sm.r_stop..]);
+    }
+    info.push(b'\n');
+}
+
+#[inline]
+fn append_info_adapter_match(
+    info: &mut Vec<u8>,
+    header: &[u8],
+    seq: &[u8],
+    qual: Option<&[u8]>,
+    m: AdapterMatch,
+    adapter_name: &str,
+) {
+    match m {
+        AdapterMatch::Single(sm) => {
+            append_info_single_match(info, header, seq, qual, sm, adapter_name, None);
+        }
+        AdapterMatch::Linked(lm) => {
+            let mut front_stop = 0usize;
+            if let Some(fm) = lm.front {
+                append_info_single_match(info, header, seq, qual, fm, adapter_name, Some(";1"));
+                front_stop = fm.r_stop;
+            }
+            if let Some(mut bm) = lm.back {
+                let rem_seq = &seq[front_stop..];
+                let rem_qual = qual.map(|q| &q[front_stop..]);
+                bm.r_start = bm.r_start.saturating_sub(front_stop);
+                bm.r_stop = bm.r_stop.saturating_sub(front_stop);
+                append_info_single_match(info, header, rem_seq, rem_qual, bm, adapter_name, Some(";2"));
+            }
+        }
+    }
+}
+
+#[inline]
 pub fn modify_single_read<'a>(
+    header: &'a [u8],
     seq_in: &'a [u8],
     qual_in: Option<&'a [u8]>,
     adapters: &[Adapter],
@@ -119,6 +211,7 @@ pub fn modify_single_read<'a>(
     cfg: &Config,
     work: &mut ReadWork,
     adapter_counts: &mut [u64],
+    mut info_out: Option<&mut Vec<u8>>,
 ) -> SingleModResult {
     let mut start = 0usize;
     let mut end = seq_in.len();
@@ -176,6 +269,10 @@ pub fn modify_single_read<'a>(
                 if ad_idx < adapter_counts.len() {
                     adapter_counts[ad_idx] += 1;
                 }
+                if let Some(ref mut info) = info_out {
+                    let cur_q = qual_in.map(|q| &q[start..end]);
+                    append_info_adapter_match(info, header, cur, cur_q, m, adapters[ad_idx].name());
+                }
                 let (ns, ne) = apply_slice_action(start, end, m, cfg.action);
                 start = ns;
                 end = ne;
@@ -192,6 +289,17 @@ pub fn modify_single_read<'a>(
                     last_adapter_idx = Some(ad_idx);
                     if ad_idx < adapter_counts.len() {
                         adapter_counts[ad_idx] += 1;
+                    }
+                    if let Some(ref mut info) = info_out {
+                        let cur_q = qual_in.map(|q| &q[start..end]);
+                        append_info_adapter_match(
+                            info,
+                            header,
+                            cur,
+                            cur_q,
+                            m,
+                            adapters[ad_idx].name(),
+                        );
                     }
                     let (ns, ne) = apply_slice_action(start, end, m, cfg.action);
                     start = ns;
@@ -247,6 +355,21 @@ pub fn modify_single_read<'a>(
                         if ad_idx < adapter_counts.len() {
                             adapter_counts[ad_idx] += 1;
                         }
+                        if let Some(ref mut info) = info_out {
+                            let cur_q = if qual_in.is_some() {
+                                Some(&work.qual[start..end])
+                            } else {
+                                None
+                            };
+                            append_info_adapter_match(
+                                info,
+                                header,
+                                &work.seq[start..end],
+                                cur_q,
+                                m,
+                                adapters[ad_idx].name(),
+                            );
+                        }
                         let (ns, ne) = apply_mut_action(&mut work.seq, start, end, m, cfg.action);
                         start = ns;
                         end = ne;
@@ -256,6 +379,21 @@ pub fn modify_single_read<'a>(
                     last_adapter_idx = Some(ad_idx);
                     if ad_idx < adapter_counts.len() {
                         adapter_counts[ad_idx] += 1;
+                    }
+                    if let Some(ref mut info) = info_out {
+                        let cur_q = if qual_in.is_some() {
+                            Some(&work.qual[start..end])
+                        } else {
+                            None
+                        };
+                        append_info_adapter_match(
+                            info,
+                            header,
+                            &work.seq[start..end],
+                            cur_q,
+                            m,
+                            adapters[ad_idx].name(),
+                        );
                     }
                     let (ns, ne) = apply_mut_action(&mut work.seq, start, end, m, cfg.action);
                     start = ns;
@@ -274,6 +412,21 @@ pub fn modify_single_read<'a>(
                             last_adapter_idx = Some(ad_idx);
                             if ad_idx < adapter_counts.len() {
                                 adapter_counts[ad_idx] += 1;
+                            }
+                            if let Some(ref mut info) = info_out {
+                                let cur_q = if qual_in.is_some() {
+                                    Some(&work.qual[start..end])
+                                } else {
+                                    None
+                                };
+                                append_info_adapter_match(
+                                    info,
+                                    header,
+                                    &work.seq[start..end],
+                                    cur_q,
+                                    m,
+                                    adapters[ad_idx].name(),
+                                );
                             }
                             let (ns, ne) =
                                 apply_mut_action(&mut work.seq, start, end, m, cfg.action);
@@ -297,6 +450,21 @@ pub fn modify_single_read<'a>(
                         if ad_idx < adapter_counts.len() {
                             adapter_counts[ad_idx] += 1;
                         }
+                        if let Some(ref mut info) = info_out {
+                            let cur_q = if qual_in.is_some() {
+                                Some(&work.qual[start..end])
+                            } else {
+                                None
+                            };
+                            append_info_adapter_match(
+                                info,
+                                header,
+                                &work.seq[start..end],
+                                cur_q,
+                                m,
+                                adapters[ad_idx].name(),
+                            );
+                        }
                         let (ns, ne) = apply_mut_action(&mut work.seq, start, end, m, cfg.action);
                         start = ns;
                         end = ne;
@@ -308,6 +476,24 @@ pub fn modify_single_read<'a>(
                     }
                 }
             }
+        }
+    }
+
+    if !has_adapter {
+        if let Some(ref mut info) = info_out {
+            let cur_s: &[u8] = if used_mut_buf {
+                &work.seq[start..end]
+            } else {
+                &seq_in[start..end]
+            };
+            let cur_q: Option<&[u8]> = qual_in.map(|q| {
+                if used_mut_buf {
+                    &work.qual[start..end]
+                } else {
+                    &q[start..end]
+                }
+            });
+            append_info_unmatched(info, header, cur_s, cur_q);
         }
     }
 

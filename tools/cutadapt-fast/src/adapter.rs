@@ -134,6 +134,7 @@ pub struct SingleAdapter {
     pub kind: SingleKind,
     pub seq: Vec<u8>,
     pub seq_masks: Vec<u8>,
+    pub n_prefix: Vec<usize>,
     pub flags: u32,
     pub min_overlap: usize,
     pub max_err_by_len: Vec<u32>,
@@ -186,8 +187,17 @@ impl SingleAdapter {
             return Err("empty adapter sequence".into());
         }
 
+        let mut n_prefix = vec![0usize; m + 1];
+        for i in 0..m {
+            n_prefix[i + 1] = n_prefix[i] + usize::from(match_adapter_wildcards && seq[i] == b'N');
+        }
+        if match_adapter_wildcards && n_prefix[m] == m {
+            return Err("Cannot have only N wildcards in the sequence".into());
+        }
+
+        let eff_full_len = m - n_prefix[m];
         let eff_error_rate = if error_rate >= 1.0 {
-            (error_rate / (m as f64)).min(1.0)
+            (error_rate / (eff_full_len as f64)).min(1.0)
         } else {
             error_rate
         };
@@ -356,6 +366,7 @@ impl SingleAdapter {
             kind,
             seq,
             seq_masks,
+            n_prefix,
             flags,
             min_overlap: eff_min_overlap,
             max_err_by_len,
@@ -1037,7 +1048,8 @@ impl SingleAdapter {
                 continue;
             }
 
-            let max_e = self.max_err_by_len[len] as usize;
+            let eff_len = len - (self.n_prefix[a_stop] - self.n_prefix[a_start]);
+            let max_e = self.max_err_by_len[eff_len] as usize;
             let mut errors = 0usize;
             for k in 0..len {
                 if !self.base_matches(a_start + k, read[r_start + k]) {
@@ -1087,7 +1099,7 @@ impl SingleAdapter {
     ) -> Option<MatchResult> {
         let m = self.seq.len();
         let n = read.len();
-        let k_max = self.max_err_by_len[m] as i32;
+        let k_max = self.max_err_by_len[m - self.n_prefix[m]] as i32;
 
         let start_in_s1 = (flags & START_WITHIN_SEQ1) != 0;
         let start_in_s2 = (flags & START_WITHIN_SEQ2) != 0;
@@ -1139,7 +1151,8 @@ impl SingleAdapter {
             if length < self.min_overlap {
                 return;
             }
-            if e.cost < 0 || (e.cost as u32) > self.max_err_by_len[length] {
+            let eff_len = length.saturating_sub(self.n_prefix[a_stop] - self.n_prefix[a_start]);
+            if e.cost < 0 || (e.cost as u32) > self.max_err_by_len[eff_len] {
                 return;
             }
             let matches = e.matches as usize;
@@ -1434,13 +1447,13 @@ impl Adapter {
             }
         }
 
-        let name = explicit_name.unwrap_or_else(|| {
-            let n = idx.to_string();
-            *idx += 1;
-            n
-        });
-
         if let Some((left_raw, right_raw)) = main_spec.split_once("...") {
+            let name = explicit_name.unwrap_or_else(|| {
+                // Match Cutadapt 3.1 auto-numbering: front (k), back (k+1), linked (k+2)
+                let n = (*idx + 2).to_string();
+                *idx += 3;
+                n
+            });
             let left_trimmed = left_raw.trim();
             let right_trimmed = right_raw.trim();
             let (front_kind, front_seq, front_anchored) = parse_front_spec(left_trimmed);
@@ -1489,6 +1502,12 @@ impl Adapter {
                 back_required,
             });
         }
+
+        let name = explicit_name.unwrap_or_else(|| {
+            let n = idx.to_string();
+            *idx += 1;
+            n
+        });
 
         let eff_kind = if anywhere_override {
             AdapterSpecKind::Anywhere
@@ -1636,4 +1655,134 @@ pub fn find_best_adapter(
         }
     }
     best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_5p_n_wildcard_effective_length() {
+        let mut scratch = AlignerScratch::new();
+        let mut read = b"GGGGCAGGAG".to_vec();
+        read.extend_from_slice(&[b'A'; 40]);
+
+        // 10-bp suffix GNGGCAGCAG has 1 N + 1 mismatch => eff_len = 9 => floor(9*0.1) = 0 allowed
+        let ad_n = SingleAdapter::new(
+            "1".into(),
+            SingleKind::Front,
+            "CCTACGGGNGGCAGCAG",
+            0.1,
+            3,
+            true,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(ad_n.find_match(&read, &mut scratch).is_none());
+
+        // Control: replacing N with G gives eff_len = 10 => floor(10*0.1) = 1 error allowed => trims 10
+        let ad_g = SingleAdapter::new(
+            "1".into(),
+            SingleKind::Front,
+            "CCTACGGGGGGCAGCAG",
+            0.1,
+            3,
+            true,
+            false,
+            true,
+        )
+        .unwrap();
+        let m = ad_g.find_match(&read, &mut scratch).expect("expected 10bp control match");
+        assert_eq!(m.r_start, 0);
+        assert_eq!(m.r_stop, 10);
+        assert_eq!(m.errors, 1);
+    }
+
+    #[test]
+    fn test_3p_n_wildcard_effective_length_indels_and_noindels() {
+        let mut scratch = AlignerScratch::new();
+        let mut read = vec![b'A'; 40];
+        read.extend_from_slice(b"GGGGCAGGAG");
+
+        for indels in [true, false] {
+            // 10-bp prefix GNGGCAGCAG has 1 N + 1 mismatch => eff_len = 9 => 0 err allowed => falls back to 3-bp GAG
+            let ad_n = SingleAdapter::new(
+                "1".into(),
+                SingleKind::Back,
+                "GNGGCAGCAGTTTTT",
+                0.1,
+                3,
+                indels,
+                false,
+                true,
+            )
+            .unwrap();
+            let m = ad_n.find_match(&read, &mut scratch).expect("expected 3bp fallback match");
+            assert_eq!(m.r_start, 47);
+            assert_eq!(m.r_stop, 50);
+            assert_eq!(m.errors, 0);
+
+            // Control: 11-bp CGNGGCAGCAG has 1 N => eff_len = 10 => 1 err allowed => trims 11? Wait: read ends with GGGGCAGGAG,
+            // so prepend C before GGGGCAGGAG
+            let mut read_ctrl = vec![b'A'; 40];
+            read_ctrl.extend_from_slice(b"CGGGGCAGGAG");
+            let ad_ctrl = SingleAdapter::new(
+                "1".into(),
+                SingleKind::Back,
+                "CGNGGCAGCAGTTTTT",
+                0.1,
+                3,
+                indels,
+                false,
+                true,
+            )
+            .unwrap();
+            let mc = ad_ctrl
+                .find_match(&read_ctrl, &mut scratch)
+                .expect("expected 11bp control match");
+            assert_eq!(mc.r_start, 40);
+            assert_eq!(mc.r_stop, 51);
+            assert_eq!(mc.errors, 1);
+        }
+    }
+
+    #[test]
+    fn test_non_n_iupac_wildcards_keep_effective_length() {
+        let mut scratch = AlignerScratch::new();
+        let mut read = vec![b'A'; 40];
+        read.extend_from_slice(b"GAGGCAGGAG");
+
+        // W matches A and IS counted toward effective_length (10 bp => 1 err allowed)
+        let ad_w = SingleAdapter::new(
+            "1".into(),
+            SingleKind::Back,
+            "GWGGCAGCAGTTTTT",
+            0.1,
+            3,
+            true,
+            false,
+            true,
+        )
+        .unwrap();
+        let mw = ad_w.find_match(&read, &mut scratch).expect("expected 10bp W match");
+        assert_eq!(mw.r_start, 40);
+        assert_eq!(mw.r_stop, 50);
+        assert_eq!(mw.errors, 1);
+    }
+
+    #[test]
+    fn test_all_n_adapter_rejected_with_wildcards() {
+        let err = SingleAdapter::new(
+            "1".into(),
+            SingleKind::Front,
+            "NNNN",
+            0.1,
+            3,
+            true,
+            false,
+            true,
+        );
+        assert!(err.is_err());
+    }
 }

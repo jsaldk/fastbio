@@ -23,6 +23,7 @@ struct ProcessedChunk {
     too_long2: Vec<u8>,
     untrimmed1: Vec<u8>,
     untrimmed2: Vec<u8>,
+    info_out: Vec<u8>,
     stats: RunStats,
 }
 
@@ -35,6 +36,7 @@ struct OutputSet {
     too_long2: Option<OutputSink>,
     untrimmed1: Option<OutputSink>,
     untrimmed2: Option<OutputSink>,
+    info_file: Option<OutputSink>,
 }
 
 impl OutputSet {
@@ -76,6 +78,11 @@ impl OutputSet {
             .as_deref()
             .map(|p| OutputSink::open(Some(p), lvl))
             .transpose()?;
+        let info_file = cfg
+            .info_file
+            .as_deref()
+            .map(|p| OutputSink::open(Some(p), lvl))
+            .transpose()?;
         Ok(Self {
             main1,
             main2,
@@ -85,6 +92,7 @@ impl OutputSet {
             too_long2,
             untrimmed1,
             untrimmed2,
+            info_file,
         })
     }
 
@@ -110,6 +118,9 @@ impl OutputSet {
         }
         if let Some(ref mut s) = self.untrimmed2 {
             s.write_prepared(&c.untrimmed2)?;
+        }
+        if let Some(ref mut s) = self.info_file {
+            s.write_prepared(&c.info_out)?;
         }
         Ok(())
     }
@@ -137,6 +148,9 @@ impl OutputSet {
         if let Some(ref mut s) = self.untrimmed2 {
             s.finish()?;
         }
+        if let Some(ref mut s) = self.info_file {
+            s.finish()?;
+        }
         Ok(())
     }
 }
@@ -151,6 +165,7 @@ struct GzipFlags {
     too_long2: bool,
     untrimmed1: bool,
     untrimmed2: bool,
+    info_file: bool,
     level: u32,
 }
 
@@ -165,6 +180,7 @@ impl GzipFlags {
             too_long2: o.too_long2.as_ref().map(|s| s.is_gzip).unwrap_or(false),
             untrimmed1: o.untrimmed1.as_ref().map(|s| s.is_gzip).unwrap_or(false),
             untrimmed2: o.untrimmed2.as_ref().map(|s| s.is_gzip).unwrap_or(false),
+            info_file: o.info_file.as_ref().map(|s| s.is_gzip).unwrap_or(false),
             level,
         }
     }
@@ -181,11 +197,13 @@ fn process_se_chunk(
     let mut too_short1 = Vec::new();
     let mut too_long1 = Vec::new();
     let mut untrimmed1 = Vec::new();
+    let mut info_out = Vec::new();
     let mut stats = RunStats::new(cfg.adapters_r1.len(), 0);
 
     let has_ts = cfg.too_short_output.is_some();
     let has_tl = cfg.too_long_output.is_some();
     let has_ut = cfg.untrimmed_output.is_some();
+    let has_info = cfg.info_file.is_some();
 
     for rec in &chunk.records {
         let header = chunk.header(rec);
@@ -196,6 +214,7 @@ fn process_se_chunk(
         stats.r1_bp_in += seq_in.len() as u64;
 
         let res = modify_single_read(
+            header,
             seq_in,
             qual_in,
             &cfg.adapters_r1,
@@ -203,6 +222,7 @@ fn process_se_chunk(
             cfg,
             work,
             &mut stats.r1_adapter_counts,
+            if has_info { Some(&mut info_out) } else { None },
         );
         stats.r1_bp_qual_trimmed += res.qual_trimmed as u64;
         if res.has_adapter {
@@ -315,6 +335,9 @@ fn process_se_chunk(
     if gz.untrimmed1 && !untrimmed1.is_empty() {
         untrimmed1 = compress_gzip_member(&untrimmed1, gz.level)?;
     }
+    if gz.info_file && !info_out.is_empty() {
+        info_out = compress_gzip_member(&info_out, gz.level)?;
+    }
 
     Ok(ProcessedChunk {
         id,
@@ -326,6 +349,7 @@ fn process_se_chunk(
         too_long2: Vec::new(),
         untrimmed1,
         untrimmed2: Vec::new(),
+        info_out,
         stats,
     })
 }
@@ -347,11 +371,13 @@ fn process_pe_chunk(
     let mut too_long2 = Vec::new();
     let mut untrimmed1 = Vec::new();
     let mut untrimmed2 = Vec::new();
+    let mut info_out = Vec::new();
     let mut stats = RunStats::new(cfg.adapters_r1.len(), cfg.adapters_r2.len());
 
     let has_ts = cfg.too_short_output.is_some();
     let has_tl = cfg.too_long_output.is_some();
     let has_ut = cfg.untrimmed_output.is_some();
+    let has_info = cfg.info_file.is_some();
 
     let n = c1.records.len().min(c2.records.len());
     for k in 0..n {
@@ -369,6 +395,7 @@ fn process_pe_chunk(
         stats.r2_bp_in += s2.len() as u64;
 
         let res1 = modify_single_read(
+            h1,
             s1,
             q1,
             &cfg.adapters_r1,
@@ -376,8 +403,10 @@ fn process_pe_chunk(
             cfg,
             work1,
             &mut stats.r1_adapter_counts,
+            if has_info { Some(&mut info_out) } else { None },
         );
         let res2 = modify_single_read(
+            h2,
             s2,
             q2,
             &cfg.adapters_r2,
@@ -385,6 +414,7 @@ fn process_pe_chunk(
             cfg,
             work2,
             &mut stats.r2_adapter_counts,
+            None,
         );
 
         stats.r1_bp_qual_trimmed += res1.qual_trimmed as u64;
@@ -606,6 +636,9 @@ fn process_pe_chunk(
     if gz.untrimmed2 && !untrimmed2.is_empty() {
         untrimmed2 = compress_gzip_member(&untrimmed2, gz.level)?;
     }
+    if gz.info_file && !info_out.is_empty() {
+        info_out = compress_gzip_member(&info_out, gz.level)?;
+    }
 
     Ok(ProcessedChunk {
         id,
@@ -617,6 +650,7 @@ fn process_pe_chunk(
         too_long2,
         untrimmed1,
         untrimmed2,
+        info_out,
         stats,
     })
 }
@@ -701,9 +735,11 @@ fn run_single_thread(
             let mut too_short1 = Vec::new();
             let mut too_long1 = Vec::new();
             let mut untrimmed1 = Vec::new();
+            let mut info_out = Vec::new();
             let has_ts = cfg.too_short_output.is_some();
             let has_tl = cfg.too_long_output.is_some();
             let has_ut = cfg.untrimmed_output.is_some();
+            let has_info = cfg.info_file.is_some();
 
             while reader.next_fastq_inplace(
                 CHUNK_TARGET_BYTES,
@@ -714,6 +750,7 @@ fn run_single_thread(
                     too_short1.clear();
                     too_long1.clear();
                     untrimmed1.clear();
+                    info_out.clear();
                     process_se_slice(
                         data,
                         spans,
@@ -725,9 +762,11 @@ fn run_single_thread(
                         &mut too_short1,
                         &mut too_long1,
                         &mut untrimmed1,
+                        &mut info_out,
                         has_ts,
                         has_tl,
                         has_ut,
+                        has_info,
                     );
                     if gz.main1 {
                         if !out1.is_empty() {
@@ -759,6 +798,14 @@ fn run_single_thread(
                             s.write_prepared(&c)?;
                         } else {
                             s.write_prepared(&untrimmed1)?;
+                        }
+                    }
+                    if let Some(ref mut s) = outputs.info_file {
+                        if gz.info_file && !info_out.is_empty() {
+                            let c = compress_gzip_member(&info_out, gz.level)?;
+                            s.write_prepared(&c)?;
+                        } else {
+                            s.write_prepared(&info_out)?;
                         }
                     }
                     Ok(())
@@ -840,9 +887,11 @@ fn process_se_slice(
     too_short1: &mut Vec<u8>,
     too_long1: &mut Vec<u8>,
     untrimmed1: &mut Vec<u8>,
+    info_out: &mut Vec<u8>,
     has_ts: bool,
     has_tl: bool,
     has_ut: bool,
+    has_info: bool,
 ) {
     for rec in records {
         let header = &data[rec.h_start as usize..rec.h_end as usize];
@@ -857,6 +906,7 @@ fn process_se_slice(
         stats.r1_bp_in += seq_in.len() as u64;
 
         let res = modify_single_read(
+            header,
             seq_in,
             qual_in,
             &cfg.adapters_r1,
@@ -864,6 +914,7 @@ fn process_se_slice(
             cfg,
             work,
             &mut stats.r1_adapter_counts,
+            if has_info { Some(info_out) } else { None },
         );
         stats.r1_bp_qual_trimmed += res.qual_trimmed as u64;
         if res.has_adapter {
