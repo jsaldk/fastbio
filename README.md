@@ -9,7 +9,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 26 Native Tools
+## Overview of All 27 Native Tools
 
 <sub>Ordered by upstream popularity and GitHub stars. Each row names the exact upstream tool version sped up. All figures are head-to-head parity benchmarks against the unmodified upstream reference (`thr` = CPU threads; `n/r` = upstream host RAM not separately recorded). Click any tool name for full multi-hardware tables.</sub>
 
@@ -401,6 +401,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>138M → <b>67M</b> RAM (0 VRAM)</sub></td>
       <td><sub>100% MD5 byte-identical (12 fmts, 1t=16t)</sub></td>
     </tr>
+    <tr>
+      <td><b><a href="tools/propka-fast/README.md">propka-fast</a></b><br><sub>PROPKA 3.5.1 · <a href="https://github.com/jensengroup/propka">Code</a> · <a href="https://doi.org/10.1021/ct100578z">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/29.5--956x-4ADE80?style=flat-square" alt="29.5-956x"><br><sub>30–101× 1t cold · 214× 8t (10p) · 956× 16t (100p)</sub></td>
+      <td><sub>2.78s → <b>0.027s</b> (1brs) · 6.65s → <b>0.031s</b> (10p, 8t)</sub></td>
+      <td><sub>32M → <b>6.8M</b> RAM (0 VRAM)</sub></td>
+      <td><sub>10/10 byte-exact <code>.pka</code> (0.000 max |ΔpKa|)</sub></td>
+    </tr>
   </tbody>
 </table>
 
@@ -654,7 +662,6 @@ Drop-in compatibility wrappers matching the exact upstream flags live in [`wrapp
 
 ## Opt-In Experimental Consumers
 
-- **[`propka-fast`](tools/propka-fast/README.md)** (upstream **PROPKA `@8098bd9b`**, LGPL-2.1) — opt-in C geometry accelerator with pinned upstream PROPKA. Warm CPU speedups: `2.21–3.22×` on 4 full PDBs (`0.92–0.99×` on 3 tiny/limited cases); 7/7 exact parity. Requires Python and upstream PROPKA.
 - **[`openmm-opt`](tools/openmm-opt/README.md)** (upstream **`gelnesr/openmm-opt` `v0.1.0@09db3b44`** on **OpenMM 8.4**, Coffee-Ware Rev 1; wrapper [`wrappers/openmm-opt-verify`](wrappers/openmm-opt-verify)) — strictly **opt-in experimental** verification consumer. No global install, no autoload hook in stock environments, and no production switch. Verified on `NVIDIA L4` (`mixed` precision, DHFR cubic/triclinic): `pme` `1.08–1.13×` (`3.0e-6` force rel L2) and `prolate` `1.45–1.57×` (`6.1–6.4e-4` force rel L2), preserving orthorhombic box and NVT occupancy scope limits (including the two `dhfr_cubic` occupancy misses at seeds 71/197; triclinic `double`, tethered `CustomExternalForce`, and out-of-scope workflows remain stock-only).
 
 ## Core Design Principles

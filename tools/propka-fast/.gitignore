@@ -1,3 +1,4 @@
-geometry.so
-__pycache__/
+/target
 *.pka
+*.swp
+.DS_Store
