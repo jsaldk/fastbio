@@ -244,5 +244,64 @@ class TestOpenMMOptConsumer(unittest.TestCase):
         self.assertIn("tethered_custom_external_force", mod.SCOPE_LIMITS["stock_only_workflows"])
 
 
+class NativeNVTTests(unittest.TestCase):
+    def test_native_scope(self):
+        for args in ([], ["--cases", "dhfr_cubic", "--precision", "double"],
+                     ["--cases", "dhfr_cubic", "--warmup-steps", "0"]):
+            with redirect_stderr(io.StringIO()), mock.patch.object(mod, "_run_subprocess") as worker:
+                rc = mod.main(["--allow-experimental-openmm-opt", "--compare-native-nvt",
+                               "--opt-python", "x", "--stock-python", "y", "--fixture-dir", "."] + args)
+                self.assertEqual(rc, 2)
+                worker.assert_not_called()
+
+    def test_missing_loop_evidence_invalidates_pair_even_with_nve(self):
+        stock = dict(openmm_version="8.4", n_particles=10, finite=True, loaded=False,
+                     step_time_s=2, nve={"finite": True}, native_loop_verified=False,
+                     nvt_integrator="openmm.LangevinMiddleIntegrator")
+        trial = dict(stock, loaded=True, dso_sha256="pin", electrostatics="prolate",
+                     native_loop_verified=True, native_loop_warm=True,
+                     nvt_integrator="openmm_opt.LangevinMiddleIntegrator",
+                     nve={"finite": True, "native_loop_verified": True})
+        self.assertTrue(mod.valid_pair(stock, trial, "prolate_native", "pin"))
+        for bad in [dict(native_loop_verified=False), dict(native_loop_warm=False),
+                    dict(nvt_integrator=stock["nvt_integrator"]), dict(fallback=True),
+                    dict(electrostatics="pme")]:
+            self.assertFalse(mod.valid_pair(stock, {**trial, **bad}, "prolate_native", "pin"))
+
+    def test_worker_timing_and_dispatch(self):
+        self.assertEqual(mod.arm_names(False), ("stock", "pme", "prolate"))
+        self.assertEqual(mod.arm_names(True)[3:], ("pme_native", "prolate_native"))
+        worker = mod._worker_code()
+        code = worker[worker.index('native = arm.endswith'):worker.index('end_pot =')]
+        events = []
+        class Context:
+            def __init__(self, *args): pass
+            def getState(self, **kw):
+                events.append("sync")
+                return mock.MagicMock()
+            def setPositions(self, *args): pass
+            def setVelocitiesToTemperature(self, *args): pass
+        for arm in mod.arm_names(True):
+            native = arm.endswith("_native")
+            for ok in ([True, False] if native else [True]):
+                events.clear()
+                mm, opt = mock.MagicMock(), mock.MagicMock()
+                mm.Context = Context
+                opt.native_loop.side_effect = [(True, ""), (ok, "")]
+                for engine in (mm, opt):
+                    engine.LangevinMiddleIntegrator.return_value.step.side_effect = events.append
+                env = dict(mm=mm, opt_mod=opt, arm=arm, steps=20, warmup_steps=2,
+                           time=mock.MagicMock(), u=mock.MagicMock(), np=mock.MagicMock(),
+                           positions=None, props={}, cuda=None, system=None, case="x", out_dir=pathlib.Path("."))
+                if not ok:
+                    with self.assertRaises(RuntimeError):
+                        exec(code, env)
+                    continue
+                exec(code, env)
+                self.assertEqual(events, ["sync", 2, "sync", 20, "sync"])
+                self.assertEqual(opt.LangevinMiddleIntegrator.called, native)
+                self.assertEqual(opt.native_loop.call_count, 2 if native else 0)
+
+
 if __name__ == "__main__":
     unittest.main()

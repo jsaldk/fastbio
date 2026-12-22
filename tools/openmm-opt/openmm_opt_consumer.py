@@ -185,8 +185,25 @@ def classify_backend_state(
     }
 
 
+def arm_names(native: bool) -> tuple[str, ...]:
+    base = ("stock", "pme", "prolate")
+    return base + ("pme_native", "prolate_native") if native else base
+
+
 def valid_pair(stock: dict, data: dict, arm: str, pin: str) -> bool:
     """Check comparable runs and verify the separate NVE path when requested."""
+    native = arm.endswith("_native")
+    if arm not in arm_names(True)[1:] or stock.get("fallback") or data.get("fallback"):
+        return False
+    if native:
+        if (data.get("nvt_integrator") != "openmm_opt.LangevinMiddleIntegrator"
+                or data.get("native_loop_warm") is not True
+                or data.get("native_loop_verified") is not True
+                or stock.get("nvt_integrator") != "openmm.LangevinMiddleIntegrator"
+                or stock.get("native_loop_verified") is not False):
+            return False
+    elif data.get("native_loop_verified"):
+        return False
     for row in (stock, data):
         seconds = row.get("step_time_s", 0)
         if not row.get("finite") or not math.isfinite(seconds) or seconds <= 0:
@@ -196,7 +213,7 @@ def valid_pair(stock: dict, data: dict, arm: str, pin: str) -> bool:
     return bool(
         stock.get("loaded") is False
         and data.get("loaded") is True
-        and data.get("electrostatics") == arm
+        and data.get("electrostatics") == arm.removesuffix("_native")
         and data.get("dso_sha256") == pin
         and data.get("openmm_version") == stock["openmm_version"]
         and data.get("n_particles") == stock["n_particles"]
@@ -270,7 +287,7 @@ import openmm as mm
 loaded_flag = bool(getattr(mm, "_openmm_opt_loaded", False))
 opt_mod = None
 elec = dso_path = dso_sha256 = None
-active = not cfg.get("expect_disabled") if mode == "probe" else cfg["arm"] in ("pme", "prolate")
+active = not cfg.get("expect_disabled") if mode == "probe" else cfg["arm"] != "stock"
 if active:
     if loaded_flag:
         raise RuntimeError("unexpected plugin autoload before pin verification")
@@ -284,7 +301,7 @@ if active:
     opt_mod.load()
     loaded_flag = bool(opt_mod.loaded())
     elec = opt_mod.get_electrostatics()
-    if not loaded_flag or elec != cfg.get("arm", "pme"):
+    if not loaded_flag or elec != cfg.get("arm", "pme").removesuffix("_native"):
         raise RuntimeError("plugin load or electrostatics mismatch")
 
 if mode == "probe":
@@ -380,8 +397,9 @@ is_triclinic = any(
     for i in range(3) for j in range(3) if i != j
 )
 
-# NVT times the force drop-in with the same stock integrator in all arms.
-integ = mm.LangevinMiddleIntegrator(300.0 * u.kelvin, 1.0 / u.picosecond, 4.0 * u.femtoseconds)
+native = arm.endswith("_native")
+engine = opt_mod if native else mm
+integ = engine.LangevinMiddleIntegrator(300.0 * u.kelvin, 1.0 / u.picosecond, 4.0 * u.femtoseconds)
 integ.setRandomNumberSeed(42)
 
 t_ctx0 = time.perf_counter()
@@ -395,10 +413,15 @@ np.save(out_dir / f"{case}_{arm}_forces.npy", forces)
 
 ctx.setVelocitiesToTemperature(300.0 * u.kelvin, 42)
 integ.step(warmup_steps)
+ctx.getState(getEnergy=True)  # Drain queued warmup work on every arm.
+native_warm = bool(native and opt_mod.native_loop(ctx)[0])
 t_step0 = time.perf_counter()
 integ.step(steps)
+st_end = ctx.getState(getEnergy=True)  # Include one blocking read in every arm.
 step_time_s = time.perf_counter() - t_step0
-st_end = ctx.getState(getEnergy=True)
+native_end = bool(native and opt_mod.native_loop(ctx)[0])
+if native and not (native_warm and native_end):
+    raise RuntimeError("unverified native NVT loop")
 end_pot = float(st_end.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole))
 finite = bool(np.isfinite(pot_kj) and np.isfinite(end_pot) and np.all(np.isfinite(forces)))
 vram = gpu_vram_mib()
@@ -411,7 +434,7 @@ if case == "dhfr_cubic" and nve_steps > 0:
     for idx in reversed(range(s_nve.getNumForces())):
         if isinstance(s_nve.getForce(idx), mm.CMMotionRemover):
             s_nve.removeForce(idx)
-    if arm in ("pme", "prolate"):
+    if active:
         ig_nve = opt_mod.VerletIntegrator(1.0 * u.femtoseconds, tune_list=False)
     else:
         ig_nve = mm.VerletIntegrator(1.0 * u.femtoseconds)
@@ -452,9 +475,13 @@ result = {
     "openmm_version": mm.version.full_version,
     "loaded": loaded_flag,
     "electrostatics": elec,
-    "native_loop_verified": False,
-    "nvt_integrator": "openmm.LangevinMiddleIntegrator",
-    "drop_in_configured": bool(active and loaded_flag and elec == arm),
+    "native_loop_warm": native_warm,
+    "native_loop_verified": native_warm and native_end,
+    "nvt_integrator": engine.__name__ + ".LangevinMiddleIntegrator",
+    "timing": "synchronized_steps_plus_one_energy_read",
+    "steps": steps,
+    "warmup_steps": warmup_steps,
+    "drop_in_configured": bool(active and loaded_flag and elec == arm.removesuffix("_native")),
     "dso_path": dso_path,
     "dso_sha256": dso_sha256,
     "potential_kj_mol": pot_kj,
@@ -544,6 +571,8 @@ def build_parser() -> argparse.ArgumentParser:
         description="FastBio opt-in experimental verification consumer for isolated openmm-opt."
     )
     ap.add_argument("--allow-experimental-openmm-opt", action="store_true", help="Explicit opt-in required to run active openmm-opt arms.")
+    ap.add_argument("--compare-native-nvt", action="store_true",
+                    help="Add native Langevin arms for mixed-precision cubic DHFR only.")
     ap.add_argument("--opt-python", required=True, help="Path to isolated openmm-opt venv python executable.")
     ap.add_argument("--stock-python", required=True, help="Path to untouched stock OpenMM python executable.")
     ap.add_argument("--fixture-dir", required=True, help="Directory containing 5dfr_solv-cube_equil.pdb and 5dfr_minimized.pdb.")
@@ -580,6 +609,9 @@ def main(argv: list[str] | None = None) -> int:
         nonbonded_method=args.nonbonded_method,
         kermix_box_guard=args.kermix_box_guard,
     )
+    if args.compare_native_nvt and (cases != ["dhfr_cubic"] or args.precision != "mixed"
+                                    or args.warmup_steps < 1 or args.steps < 1):
+        ok_scope, scope_reason = False, "native NVT requires mixed cubic DHFR and positive warmup and steps"
     if not ok_scope:
         print(json.dumps({"status": "REFUSED", "code": "scope_limit", "reason": scope_reason}), file=sys.stderr)
         return 2
@@ -646,11 +678,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         for case in cases:
             case_arms: dict[str, Any] = {}
-            for arm, py, extra_env in (
-                ("stock", args.stock_python, {}),
-                ("pme", args.opt_python, {"OPENMM_OPT_ELECTROSTATICS": "pme"}),
-                ("prolate", args.opt_python, {"OPENMM_OPT_ELECTROSTATICS": "prolate"}),
-            ):
+            for arm in arm_names(args.compare_native_nvt):
+                method = arm.removesuffix("_native")
+                py = args.stock_python if arm == "stock" else args.opt_python
+                extra_env = {} if arm == "stock" else {"OPENMM_OPT_ELECTROSTATICS": method}
                 cfg = {
                     "mode": "arm",
                     "expected_dso_sha256": args.expected_dso_sha256,
@@ -664,7 +695,7 @@ def main(argv: list[str] | None = None) -> int:
                     "nve_steps": args.nve_steps,
                 }
                 rc, stdout, stderr = _run_subprocess(py, cfg, extra_env)
-                ok_err, unexpected, fallback = validate_arm_stderr(arm, stderr)
+                ok_err, unexpected, fallback = validate_arm_stderr(method, stderr)
                 if rc != 0:
                     overall_ok = False
                     case_arms[arm] = {
@@ -686,7 +717,7 @@ def main(argv: list[str] | None = None) -> int:
 
             # Compute diffs and classify loaded vs active
             stock = case_arms.get("stock", {})
-            for arm in ("stock", "pme", "prolate"):
+            for arm in arm_names(args.compare_native_nvt):
                 d = case_arms.get(arm, {})
                 if arm == "stock":
                     d["bitwise_equal_to_stock"] = True if "forces_file" in d else None
@@ -727,6 +758,14 @@ def main(argv: list[str] | None = None) -> int:
                             or not math.isfinite(cmp["energy_abs_diff_kj_mol"])):
                         overall_ok = False
                         d["speedup_vs_stock"] = None
+                    elif arm.endswith("_native"):
+                        prior = case_arms[arm.removesuffix("_native")]
+                        d["speedup_vs_drop_in"] = (
+                            round(prior["step_time_s"] / d["step_time_s"], 3)
+                            if prior.get("speedup_vs_stock") is not None else None
+                        )
+                else:
+                    overall_ok = False
             receipt_cases[case] = case_arms
     finally:
         if tmp_ctx is not None:

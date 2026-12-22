@@ -27,7 +27,7 @@ wrappers/openmm-opt-verify \
 1. **Explicit opt-in:** Refuses (`rc=2`) unless `--allow-experimental-openmm-opt` or `FASTBIO_EXPERIMENTAL_OPENMM_OPT=1` is passed.
 2. **Stock isolation:** Verifies `find_spec("openmm_opt") is None` on `--stock-python` and `loaded == False` with `OPENMM_OPT_DISABLE=1`.
 3. **DSO pin check.** Every child disables the Python startup hook. The active probe and each optimized arm verify the library digest before explicitly loading the plugin. A probe mismatch returns `rc=3`. A changed library in a later arm fails the paired run.
-4. **Activation evidence.** The timed NVT arms use stock `openmm.LangevinMiddleIntegrator`. For optimized arms, `active` indicates a configured force drop-in with different forces from stock and no fallback signal. The NVT field `native_loop_verified` is always false. Only the separate cubic NVE test uses the plugin Verlet integrator and queries `openmm_opt.native_loop` after stepping. A failed NVE check invalidates the pair.
+4. **Activation evidence.** The default timed NVT arms use stock `openmm.LangevinMiddleIntegrator`. For optimized arms, `active` indicates a configured force drop-in with different forces from stock and no fallback signal. Their NVT field `native_loop_verified` is false. The separate cubic NVE test uses the plugin Verlet integrator and queries `openmm_opt.native_loop` after stepping. A failed NVE check invalidates the pair.
 5. **Stderr checks.** Stock and prolate require empty stderr. PME requires at least one upstream PME banner. Warnings and unexpected lines fail the run.
 6. **Stock-only workflows (fail closed):**
    - Triclinic `double`-precision workflows (2 upstream `parity_dodec` subtests flagged)
@@ -36,6 +36,24 @@ wrappers/openmm-opt-verify \
 7. **Preserved consumer limits:**
    - **Kermix (`enzyme-radar#68#issuecomment-7836267177`):** orthorhombic rectangular `62–109 Å` AMBER/TIP3P mixed-precision opt-in trials only (`eligible_for_attachment=false`, no charge against Kermix C1).
    - **PocketAtlas (`enzyme-radar#68#issuecomment-7838644470`):** narrow opt-in mixed-precision NVT probe only (`automatic_release=false`, `promotion=false`), preserving the **two `dhfr_cubic` occupancy misses** (seeds `71` and `197`: `max_occupancy_delta 0.267–0.367` on a 60-frame / 3.0 ps window vs stock-vs-stock `0.217` median / `0.250` max; force and energy gates pass).
+
+## Matched native NVT comparison
+
+With the same isolated environments and fixtures as above, substitute
+`--cases dhfr_cubic --precision mixed --compare-native-nvt --warmup-steps 200 --steps 2000 --nve-steps 2000`
+for the case and precision arguments. This adds two fresh processes, `pme_native`
+and `prolate_native`, to the three controls. Each keeps the same seed, 4 fs step,
+force field, constraints, masses and solver as its drop-in counterpart.
+Both must report the plugin's native loop after warmup and at completion.
+The loop check alone cannot prove which kernels or graphs ran. Confirm graph
+replay separately in a profiler before attributing a speedup to capture.
+
+Each arm now drains warmup work and includes one blocking final energy read
+in step time. Compare only within the new run. Report speedup against both
+stock and the matching drop-in, with at least three independent repetitions,
+and include the separate setup and total wall times. Check drift, force errors,
+and the existing occupancy exceptions independently before any consumer use.
+This option tests execution, not scientific equivalence.
 
 ## Native Verification Receipt
 
