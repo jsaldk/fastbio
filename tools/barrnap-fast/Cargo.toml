@@ -1,0 +1,20 @@
+[package]
+name = "barrnap-fast"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Clean-room, zero-dependency, SIMD-accelerated drop-in replacement for Barrnap 0.9"
+build = "build.rs"
+
+[dependencies]
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+
+[build-dependencies]
+cc = "1.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

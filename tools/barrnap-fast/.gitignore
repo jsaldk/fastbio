@@ -1,0 +1,7 @@
+/target
+Cargo.lock
+*.gff
+*.fa
+*.fna
+*.hmm
+db/

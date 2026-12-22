@@ -924,6 +924,28 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "CPU EPYC AVX2 16t (63Mbp metagenome)", throughput: "0.55s (vs 22.18s 1t)", speedup: "40.3x (5.9x @ 1t)", parity: "0B diff", vram: "0.00 GiB" },
         ],
     },
+    ToolSpec {
+        name: "barrnap-fast",
+        bin: "barrnap-fast",
+        alias: "barrnap",
+        dir: "tools/barrnap-fast",
+        cuda_so: "",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "Barrnap 0.9 (rapid ribosomal RNA 5S/16S/23S/18S/28S/5.8S/12S prediction)",
+        summary: "Clean-room Rust + C11 AVX-512/AVX2 DNA profile HMM rRNA predictor (zero Perl/nhmmer/bedtools)",
+        peak_throughput: "63.3 Mbp/s cohort (0.88s/55.7Mbp) / 46.9 Mbp/s fungus (0.26s/12.2Mbp, 16t)",
+        peak_speedup: "9.6x bac / 8.8x euk (16t) / 58.1x 56Mbp cohort vs 1t",
+        exact_parity: "100% hits across bac/arc/euk/mito (264/264 0bp diff on 56Mbp, 1t == 16t)",
+        vram: "0.00 GiB (CPU-only)",
+        weights_hint: "Pass --db /path/to/barrnap/db or BARRNAP_DB (upstream .hmm files not redistributed)",
+        cache_subdir: "barrnap-fast",
+        example_cmd: "fastbio barrnap --kingdom bac --threads 16 genome.fna > rrna.gff",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC AVX2 16t (E. coli 4.6Mbp bac)", throughput: "0.15s (vs 1.39s 16t / 4.50s 1t)", speedup: "9.6x (30.0x vs 1t)", parity: "22/22 0bp diff", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (55.7Mbp cohort)", throughput: "0.88s (vs 5.06s 16t / 51.1s 1t)", speedup: "5.7x (58.1x vs 1t)", parity: "264/264 0bp", vram: "0.00 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {

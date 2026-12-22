@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 38 Native Tools
+## Overview of All 39 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 38 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 39 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -496,6 +496,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>22.2s → <b>0.55s</b> (63M meta) · 5.59s → <b>0.08s</b> (archaea <code>-i</code>)</sub></td>
       <td><sub>2M → <b>7–73M</b> RAM (0 VRAM)</sub></td>
       <td><sub>36/36 exact 0B diff (Prokka <code>-w</code>, <code>-q</code>, <code>-mt</code>, 1t=16t)</sub></td>
+    </tr>
+    <tr>
+      <td><b><a href="tools/barrnap-fast/README.md">barrnap-fast</a></b><br><sub>Barrnap 0.9 · <a href="https://github.com/tseemann/barrnap">Code</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-5-7-58-1x.svg" alt="5.7-58.1x"><br><sub>9.6× <code>bac</code> · 8.8× <code>euk</code> (16t) · 58.1× 56M cohort vs 1t</sub></td>
+      <td><sub>1.39s → <b>0.15s</b> (E. coli, 16t) · 51.1s → <b>0.88s</b> (56M)</sub></td>
+      <td><sub>3.16G → <b>251M</b> RAM (−12.6×, 0 VRAM)</sub></td>
+      <td><sub>100% hits across 4 kingdoms (264/264 0bp diff, 1t=16t)</sub></td>
     </tr>
   </tbody>
 </table>

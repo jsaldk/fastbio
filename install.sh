@@ -22,6 +22,7 @@ ALL_TOOLS=(
   jet2-fast fpocket-fast cdhit-fast clustalo-fast trimal-fast propka-fast
   freesasa-fast bedtools-fast infernal-fast bowtie2-fast mcl-fast cutadapt-fast
   trimmomatic-fast fastqc-fast mash-fast fastani-fast seqtk-fast aragorn-fast
+  barrnap-fast
 )
 
 usage() {
@@ -70,7 +71,8 @@ Tools (short alias or full name, ordered by popularity):
   fastani | fastANI | fastani-fast  FastANI 1.33 SIMD winnowed-MinHash whole-genome ANI (zero GSL)
   seqtk | seqtk-fast           seqtk 1.1 SIMD FASTA/FASTQ toolkit (17 subcommands, .gz)
   aragorn | aragorn-fast       ARAGORN 1.2.36 SIMD multi-threaded tRNA/tmRNA/mtRNA finder
-  all                          Install all 38 tools
+  barrnap | barrnap-fast       Barrnap 0.9 zero-Perl/zero-nhmmer SIMD rRNA predictor
+  all                          Install all 39 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -123,6 +125,7 @@ resolve_tool() {
     fastani|fastANI|FastANI|fastani-fast) echo "fastani-fast:fastANI" ;;
     seqtk|seqtk-fast)           echo "seqtk-fast:seqtk" ;;
     aragorn|aragorn-fast)       echo "aragorn-fast:aragorn" ;;
+    barrnap|barrnap-fast)       echo "barrnap-fast:barrnap" ;;
     *) echo "" ;;
   esac
 }
