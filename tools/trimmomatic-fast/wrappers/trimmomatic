@@ -1,0 +1,19 @@
+#!/bin/sh
+# Drop-in replacement wrapper for Trimmomatic v0.32.
+# Resolves symlinks cleanly so it works from any symlinked bin directory.
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+d=$(dirname "$self")
+
+bin=""
+for candidate in "$d/../bin/trimmomatic-fast" "$d/../trimmomatic-fast" "$d/trimmomatic-fast" "$d/../target/release/trimmomatic-fast"; do
+  if [ -x "$candidate" ]; then
+    bin="$candidate"
+    break
+  fi
+done
+
+if [ -z "$bin" ]; then
+  bin="trimmomatic-fast"
+fi
+
+exec "$bin" "$@"

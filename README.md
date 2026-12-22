@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 32 Native Tools
+## Overview of All 33 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 32 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 33 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -448,6 +448,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>13.0s → <b>0.16s</b> (1M PE, 16t) · 4.66s → <b>0.98s</b> (PE <code>.gz</code>)</sub></td>
       <td><sub>61M → <b>49M</b> RAM (0 VRAM)</sub></td>
       <td><sub>40/40 + 6/6 500k–1M exact MD5 (1t=16t)</sub></td>
+    </tr>
+    <tr>
+      <td><b><a href="tools/trimmomatic-fast/README.md">trimmomatic-fast</a></b><br><sub>Trimmomatic v0.32 · <a href="https://github.com/usadellab/Trimmomatic">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btu170">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-11-0-86-9x.svg" alt="11.0-86.9x"><br><sub>14–15× <code>.gz</code> (16t) · 21.7× PE compute (86.9× vs 1t)</sub></td>
+      <td><sub>11.1s → <b>0.79s</b> (1M PE <code>.gz</code>) · 2.91s → <b>0.13s</b> (PE)</sub></td>
+      <td><sub>5.15G → <b>70M</b> RAM (−74×, 0 VRAM)</sub></td>
+      <td><sub>23/23 + 4/4 500k–1M exact MD5 (1t=16t)</sub></td>
     </tr>
   </tbody>
 </table>

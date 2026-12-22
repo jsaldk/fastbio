@@ -792,6 +792,28 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "CPU EPYC AVX2 16t (500k PE .fastq.gz -> .gz)", throughput: "0.978s (vs 4.662s 16t / 39.71s 1t)", speedup: "4.8x (40.6x vs 1t)", parity: "exact MD5", vram: "0.00 GiB" },
         ],
     },
+    ToolSpec {
+        name: "trimmomatic-fast",
+        bin: "trimmomatic-fast",
+        alias: "trimmomatic",
+        dir: "tools/trimmomatic-fast",
+        cuda_so: "",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "Trimmomatic v0.32 (Illumina SE/PE adapter & quality trimming)",
+        summary: "Clean-room Rust + C11 AVX-512/AVX2 SIMD Illumina trimmer with parallel zlib-rs gzip",
+        peak_throughput: "7.46M reads/s PE compute (0.134s) / 0.794s PE .fastq.gz (1M reads, 16t)",
+        peak_speedup: "11-21.7x compute (86.9x vs 1t) / 13.9-15.3x .fastq.gz (16t)",
+        exact_parity: "23/23 + 4/4 500k-1M reads 100% byte-identical MD5 (1t == 16t)",
+        vram: "0.00 GiB (CPU-only)",
+        weights_hint: "No weights required",
+        cache_subdir: "trimmomatic-fast",
+        example_cmd: "fastbio trimmomatic PE -threads 16 in1.fq.gz in2.fq.gz out1P.fq.gz out1U.fq.gz out2P.fq.gz out2U.fq.gz ILLUMINACLIP:TruSeq3-PE.fa:2:30:10 LEADING:3 TRAILING:3 SLIDINGWINDOW:4:15 MINLEN:36",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC AVX2 16t (500k PE pairs = 1M reads)", throughput: "0.134s (vs 2.906s 16t / 11.65s 1t)", speedup: "21.7x (86.9x vs 1t)", parity: "exact MD5", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (500k PE .fastq.gz -> .gz)", throughput: "0.794s (vs 11.07s 16t / 33.60s 1t)", speedup: "13.9x (42.3x vs 1t)", parity: "exact MD5", vram: "0.00 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {

@@ -21,6 +21,7 @@ ALL_TOOLS=(
   dssp-fast tmalign-fast lolalign-fast bwamem-fast
   jet2-fast fpocket-fast cdhit-fast clustalo-fast trimal-fast propka-fast
   freesasa-fast bedtools-fast infernal-fast bowtie2-fast mcl-fast cutadapt-fast
+  trimmomatic-fast
 )
 
 usage() {
@@ -63,7 +64,8 @@ Tools (short alias or full name, ordered by popularity):
   bowtie2 | bowtie2-build | bowtie2-fast  Bowtie 2 v2.4.2 gapped read aligner & .bt2 builder
   mcl | mcl-fast               MCL 14-137 Markov Cluster Algorithm for protein graphs
   cutadapt | cutadapt-fast     Cutadapt 3.1 SIMD adapter & quality trimmer (SE/PE/.gz)
-  all                          Install all 32 tools
+  trimmomatic | trimmomatic-fast  Trimmomatic 0.32 SIMD Illumina read trimmer (SE/PE/.gz)
+  all                          Install all 33 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -110,6 +112,7 @@ resolve_tool() {
     bowtie2|bowtie2-build|bowtie2-fast) echo "bowtie2-fast:bowtie2,bowtie2-build" ;;
     mcl|mcl-fast)               echo "mcl-fast:mcl" ;;
     cutadapt|cutadapt-fast)     echo "cutadapt-fast:cutadapt" ;;
+    trimmomatic|trimmomatic-fast) echo "trimmomatic-fast:trimmomatic" ;;
     *) echo "" ;;
   esac
 }
