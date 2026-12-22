@@ -1,0 +1,29 @@
+[package]
+name = "freesasa-fast"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Clean-room, zero-dependency Rust + C SIMD native drop-in replacement for FreeSASA 2.2.1"
+build = "build.rs"
+
+[lib]
+name = "freesasa_fast"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+doctest = false
+
+[[bin]]
+name = "freesasa-fast"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+debug = false
+
+[profile.test]
+opt-level = 3

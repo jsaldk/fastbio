@@ -9,7 +9,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 27 Native Tools
+## Overview of All 28 Native Tools
 
 <sub>Ordered by upstream popularity and GitHub stars. Each row names the exact upstream tool version sped up. All figures are head-to-head parity benchmarks against the unmodified upstream reference (`thr` = CPU threads; `n/r` = upstream host RAM not separately recorded). Click any tool name for full multi-hardware tables.</sub>
 
@@ -408,6 +408,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>2.78s → <b>0.027s</b> (1brs) · 6.65s → <b>0.031s</b> (10p, 8t)</sub></td>
       <td><sub>32M → <b>6.8M</b> RAM (0 VRAM)</sub></td>
       <td><sub>10/10 byte-exact <code>.pka</code> (0.000 max |ΔpKa|)</sub></td>
+    </tr>
+    <tr>
+      <td><b><a href="tools/freesasa-fast/README.md">freesasa-fast</a></b><br><sub>FreeSASA 2.2.1 · <a href="https://github.com/mittinatten/freesasa">Code</a> · <a href="https://doi.org/10.12688/f1000research.7931.1">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/5.1--64.2x-4ADE80?style=flat-square" alt="5.1-64.2x"><br><sub>6.0–6.4× matched (1–16t) · 64.2× LR / 44.1× SR vs 1t</sub></td>
+      <td><sub>6.59s → <b>0.103s</b> (100p LR, 16t) · 171ms → <b>2.68ms</b> (1brs)</sub></td>
+      <td><sub>28M → <b>2.0M</b> RAM (0 VRAM)</sub></td>
+      <td><sub>10/10 exact (LR ≤4.7e-8 rel · SR ≤8.8e-11, 0 flips)</sub></td>
     </tr>
   </tbody>
 </table>

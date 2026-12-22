@@ -1,0 +1,8 @@
+#!/bin/sh
+# Drop-in replacement wrapper for FreeSASA 2.2.1 (`freesasa`).
+# Supports identical CLI options plus `-F <list>` batch mode and `--info`.
+here=$(dirname "$(readlink -f "$0")")
+for b in "$here/../bin/freesasa-fast" "$here/freesasa-fast"; do
+  [ -x "$b" ] && exec "$b" "$@"
+done
+exec freesasa-fast "$@"

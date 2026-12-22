@@ -678,6 +678,28 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "CPU 16t batch (100 PDBs, 7,440 groups)", throughput: "0.070s (vs 66.51s)", speedup: "956.3x", parity: "byte-exact", vram: "0.00 GiB" },
         ],
     },
+    ToolSpec {
+        name: "freesasa-fast",
+        bin: "freesasa-fast",
+        alias: "freesasa",
+        dir: "tools/freesasa-fast",
+        cuda_so: "",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "FreeSASA 2.2.1 (Lee-Richards & Shrake-Rupley SASA)",
+        summary: "Zero-dependency Rust + C11 AVX-512/AVX2 SASA engine with ProtOr/NACCESS/OONS classifiers, C ABI, and batch mode",
+        peak_throughput: "2.68ms (1brs LR, 16t) / 0.103s (100 PDBs LR, 16t)",
+        peak_speedup: "6.0-6.4x matched (1-16t) / 64.2x LR & 44.1x SR vs 1t",
+        exact_parity: "10/10 wwPDB exact (LR <=4.7e-8 rel, SR <=8.8e-11 rel, 0/1.75M flips)",
+        vram: "0.00 GiB (CPU-only)",
+        weights_hint: "No weights required",
+        cache_subdir: "freesasa-fast",
+        example_cmd: "fastbio freesasa -L -t 16 protein.pdb",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC AVX2 16t (100 PDBs LR n=20)", throughput: "0.103s (vs 0.658s 16w / 6.594s 1t)", speedup: "6.4x (64.2x vs 1t)", parity: "rel <= 4.7e-8", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (100 PDBs SR n=100)", throughput: "0.036s (vs 0.204s 16w / 1.572s 1t)", speedup: "5.7x (44.1x vs 1t)", parity: "rel <= 8.8e-11", vram: "0.00 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
@@ -1337,7 +1359,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 27);
+        assert_eq!(TOOLS.len(), 28);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -1366,6 +1388,7 @@ mod tests {
             ("clustalo", "clustalo-fast"),
             ("trimal", "trimal-fast"),
             ("propka", "propka-fast"),
+            ("freesasa", "freesasa-fast"),
         ] {
             assert_eq!(find_tool(alias).unwrap().name, full);
             assert_eq!(find_tool(full).unwrap().alias, alias);
