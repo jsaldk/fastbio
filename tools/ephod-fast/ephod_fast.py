@@ -122,13 +122,35 @@ def deduplicate_sorted(seqs, lens, pad_slot):
     return u_seqs, np.asarray(u_lens, dtype=np.int64), np.asarray(u_pad, dtype=bool), inv
 
 
+def _find_esm1v_checkpoint() -> Path | None:
+    """Locate local ESM-1v checkpoint in TORCH_HOME or EPHOD_TORCH_HOME_FALLBACKS."""
+    import torch
+
+    fname = f"{ESM1V_NAME}.pt"
+    candidates = [Path(torch.hub.get_dir()) / "checkpoints" / fname]
+    for raw in os.environ.get("EPHOD_TORCH_HOME_FALLBACKS", "").split(os.pathsep):
+        raw = raw.strip()
+        if not raw:
+            continue
+        root = Path(raw)
+        candidates.extend([
+            root / "hub" / "checkpoints" / fname,
+            root / "checkpoints" / fname,
+            root / fname,
+        ])
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
 def _load_esm1v_fast(dtype, device):
     """Load ESM-1v via mmap + meta device, skipping 5.22 GB of dead Adam optimizer states."""
     import esm
     import torch
 
-    ckpt = Path(torch.hub.get_dir()) / "checkpoints" / f"{ESM1V_NAME}.pt"
-    if ckpt.is_file():
+    ckpt = _find_esm1v_checkpoint()
+    if ckpt is not None:
         try:
             model_data = torch.load(str(ckpt), map_location="cpu", mmap=True, weights_only=False)
             args_ns = model_data["args"]

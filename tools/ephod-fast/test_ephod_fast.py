@@ -55,6 +55,34 @@ class EphodFastTest(unittest.TestCase):
             self.assertEqual(keys, ["p1", "p2"])
             self.assertEqual(seqs, ["ACDEF", "A"])
 
+    def test_esm1v_fallback_checkpoint_lookup(self):
+        import os
+        self.mod = self._import_mod()
+        with tempfile.TemporaryDirectory() as td:
+            empty_home = Path(td) / "empty_torch"
+            fb_home = Path(td) / "shared_cache"
+            ckpt = fb_home / "hub" / "checkpoints" / f"{self.mod.ESM1V_NAME}.pt"
+            ckpt.parent.mkdir(parents=True)
+            ckpt.write_bytes(b"stub")
+            old_th = os.environ.get("TORCH_HOME")
+            old_fb = os.environ.get("EPHOD_TORCH_HOME_FALLBACKS")
+            try:
+                os.environ["TORCH_HOME"] = str(empty_home)
+                os.environ["EPHOD_TORCH_HOME_FALLBACKS"] = str(fb_home)
+                import torch
+                torch.hub.set_dir(str(empty_home / "hub"))
+                found = self.mod._find_esm1v_checkpoint()
+                self.assertEqual(found, ckpt)
+            finally:
+                if old_th is None:
+                    os.environ.pop("TORCH_HOME", None)
+                else:
+                    os.environ["TORCH_HOME"] = old_th
+                if old_fb is None:
+                    os.environ.pop("EPHOD_TORCH_HOME_FALLBACKS", None)
+                else:
+                    os.environ["EPHOD_TORCH_HOME_FALLBACKS"] = old_fb
+
 
 if __name__ == "__main__":
     unittest.main()
