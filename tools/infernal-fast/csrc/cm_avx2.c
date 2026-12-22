@@ -1,0 +1,156 @@
+#include "simd_kernels.h"
+#include <immintrin.h>
+#include <math.h>
+
+/* Fast vectorized 2^(-x) for x in [0, 24], accurate to ~1e-5 relative error */
+static inline __m256 fast_exp2_neg_avx2(__m256 x) {
+    /* Clamp x to [0, 24] */
+    x = _mm256_min_ps(_mm256_max_ps(x, _mm256_setzero_ps()), _mm256_set1_ps(24.0f));
+    /* Split -x = k + f, where k = floor(-x) in [-24, 0], f in [0, 1) */
+    __m256 nx = _mm256_sub_ps(_mm256_setzero_ps(), x);
+    __m256 kf = _mm256_floor_ps(nx);
+    __m256 f = _mm256_sub_ps(nx, kf);
+    /* Minimax polynomial for 2^f on [0, 1] */
+    __m256 p = _mm256_set1_ps(0.0018775767f);
+    p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(0.0089893397f));
+    p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(0.055826318f));
+    p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(0.24015362f));
+    p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(0.69315308f));
+    p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(1.0f));
+    /* Multiply by 2^k via IEEE-754 exponent bits */
+    __m256i ki = _mm256_add_epi32(_mm256_cvtps_epi32(kf), _mm256_set1_epi32(127));
+    __m256 pow2k = _mm256_castsi256_ps(_mm256_slli_epi32(ki, 23));
+    return _mm256_mul_ps(p, pow2k);
+}
+
+/* Fast vectorized log2(1 + t) for t in [0, 1], accurate to < 2e-5 bits via atanh series:
+ * z = t / (2 + t) in [0, 1/3], log2(1 + t) = (2/ln2) * z * (1 + z^2/3 + z^4/5 + z^6/7) */
+static inline __m256 fast_log2_1p_avx2(__m256 t) {
+    __m256 z = _mm256_div_ps(t, _mm256_add_ps(_mm256_set1_ps(2.0f), t));
+    __m256 z2 = _mm256_mul_ps(z, z);
+    __m256 p = _mm256_set1_ps(1.0f / 7.0f);
+    p = _mm256_fmadd_ps(p, z2, _mm256_set1_ps(1.0f / 5.0f));
+    p = _mm256_fmadd_ps(p, z2, _mm256_set1_ps(1.0f / 3.0f));
+    p = _mm256_fmadd_ps(p, z2, _mm256_set1_ps(1.0f));
+    return _mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(2.8853900817779268f), z), p);
+}
+
+void ifast_cm_cyk_relax_avx2(float* dst, const float* src, float add_val, size_t n) {
+    __m256 v_add = _mm256_set1_ps(add_val);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 d = _mm256_loadu_ps(dst + i);
+        __m256 s = _mm256_add_ps(_mm256_loadu_ps(src + i), v_add);
+        _mm256_storeu_ps(dst + i, _mm256_max_ps(d, s));
+    }
+    for (; i < n; ++i) {
+        float cand = src[i] + add_val;
+        if (cand > dst[i]) dst[i] = cand;
+    }
+}
+
+void ifast_cm_inside_relax_avx2(float* dst, const float* src, float add_val, size_t n) {
+    const __m256 v_add = _mm256_set1_ps(add_val);
+    const __m256 v_cut = _mm256_set1_ps(24.0f);
+    const __m256 v_zero = _mm256_setzero_ps();
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 a = _mm256_loadu_ps(dst + i);
+        __m256 b = _mm256_add_ps(_mm256_loadu_ps(src + i), v_add);
+        __m256 hi = _mm256_max_ps(a, b);
+        __m256 lo = _mm256_min_ps(a, b);
+        __m256 diff = _mm256_sub_ps(hi, lo);
+        __m256 active = _mm256_cmp_ps(diff, v_cut, _CMP_LT_OQ);
+        if (_mm256_movemask_ps(active) == 0) {
+            _mm256_storeu_ps(dst + i, hi);
+        } else {
+            __m256 t = fast_exp2_neg_avx2(diff);
+            __m256 corr = _mm256_and_ps(active, fast_log2_1p_avx2(t));
+            _mm256_storeu_ps(dst + i, _mm256_add_ps(hi, _mm256_max_ps(corr, v_zero)));
+        }
+    }
+    for (; i < n; ++i) {
+        float a = dst[i];
+        float b = src[i] + add_val;
+        float hi = (a >= b) ? a : b;
+        float diff = fabsf(a - b);
+        dst[i] = (diff >= 24.0f) ? hi : (hi + log2f(1.0f + exp2f(-diff)));
+    }
+}
+
+void ifast_cm_add_emit_vec_avx2(float* dst, const float* emit_vec, size_t n) {
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 d = _mm256_loadu_ps(dst + i);
+        __m256 e = _mm256_loadu_ps(emit_vec + i);
+        _mm256_storeu_ps(dst + i, _mm256_add_ps(d, e));
+    }
+    for (; i < n; ++i) {
+        dst[i] += emit_vec[i];
+    }
+}
+
+static inline void cm_cyk_relax_inline_avx2(float* dst, const float* src, float add_val, size_t n) {
+    __m256 v_add = _mm256_set1_ps(add_val);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 d = _mm256_loadu_ps(dst + i);
+        __m256 s = _mm256_add_ps(_mm256_loadu_ps(src + i), v_add);
+        _mm256_storeu_ps(dst + i, _mm256_max_ps(d, s));
+    }
+    if (i + 4 <= n) {
+        __m128 v4 = _mm256_castps256_ps128(v_add);
+        __m128 d4 = _mm_loadu_ps(dst + i);
+        __m128 s4 = _mm_add_ps(_mm_loadu_ps(src + i), v4);
+        _mm_storeu_ps(dst + i, _mm_max_ps(d4, s4));
+        i += 4;
+    }
+    for (; i < n; ++i) {
+        float cand = src[i] + add_val;
+        if (cand > dst[i]) dst[i] = cand;
+    }
+}
+
+static inline void cm_inside_relax_inline_avx2(float* dst, const float* src, float add_val, size_t n) {
+    const __m256 v_add = _mm256_set1_ps(add_val);
+    const __m256 v_cut = _mm256_set1_ps(24.0f);
+    const __m256 v_zero = _mm256_setzero_ps();
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 a = _mm256_loadu_ps(dst + i);
+        __m256 b = _mm256_add_ps(_mm256_loadu_ps(src + i), v_add);
+        __m256 hi = _mm256_max_ps(a, b);
+        __m256 lo = _mm256_min_ps(a, b);
+        __m256 diff = _mm256_sub_ps(hi, lo);
+        __m256 active = _mm256_cmp_ps(diff, v_cut, _CMP_LT_OQ);
+        if (_mm256_movemask_ps(active) == 0) {
+            _mm256_storeu_ps(dst + i, hi);
+        } else {
+            __m256 t = fast_exp2_neg_avx2(diff);
+            __m256 corr = _mm256_and_ps(active, fast_log2_1p_avx2(t));
+            _mm256_storeu_ps(dst + i, _mm256_add_ps(hi, _mm256_max_ps(corr, v_zero)));
+        }
+    }
+    for (; i < n; ++i) {
+        float a = dst[i];
+        float b = src[i] + add_val;
+        float hi = (a >= b) ? a : b;
+        float diff = fabsf(a - b);
+        dst[i] = (diff >= 24.0f) ? hi : (hi + log2f(1.0f + exp2f(-diff)));
+    }
+}
+
+static inline void cm_add_const_inline_avx2(float* dst, float val, size_t n) {
+    __m256 v = _mm256_set1_ps(val);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        _mm256_storeu_ps(dst + i, _mm256_add_ps(_mm256_loadu_ps(dst + i), v));
+    }
+    for (; i < n; ++i) dst[i] += val;
+}
+
+#define CM_RELAX_CYK(dst, src, add_val, n)    cm_cyk_relax_inline_avx2((dst), (src), (add_val), (n))
+#define CM_RELAX_INSIDE(dst, src, add_val, n) cm_inside_relax_inline_avx2((dst), (src), (add_val), (n))
+#define CM_ADD_CONST(dst, add_val, n)         cm_add_const_inline_avx2((dst), (add_val), (n))
+#define CM_DP_FN                              ifast_cm_dp_avx2
+#include "cm_dp_body.inc"

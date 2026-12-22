@@ -20,7 +20,7 @@ ALL_TOOLS=(
   kraken2-fast prodigal-fast fasttree-fast emboss-align-fast hmmer-fast
   dssp-fast tmalign-fast lolalign-fast bwamem-fast
   jet2-fast fpocket-fast cdhit-fast clustalo-fast trimal-fast propka-fast
-  freesasa-fast bedtools-fast
+  freesasa-fast bedtools-fast infernal-fast bowtie2-fast
 )
 
 usage() {
@@ -59,7 +59,9 @@ Tools (short alias or full name, ordered by popularity):
   propka | propka3 | propka-fast  PROPKA 3.5.1 empirical protein pKa prediction
   freesasa | freesasa-fast     FreeSASA 2.2.1 Lee-Richards & Shrake-Rupley SASA
   bedtools | bedtools-fast     BEDTools 2.31.1 genomic interval arithmetic (13 subcmds)
-  all                          Install all 28 tools
+  infernal | cmsearch | cmscan | infernal-fast  Infernal 1.1.2 RNA covariance model search
+  bowtie2 | bowtie2-build | bowtie2-fast  Bowtie 2 v2.4.2 gapped read aligner & .bt2 builder
+  all                          Install all 30 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -102,6 +104,8 @@ resolve_tool() {
     propka|propka3|propka-fast) echo "propka-fast:propka3" ;;
     freesasa|freesasa-fast)     echo "freesasa-fast:freesasa" ;;
     bedtools|bedtools-fast)     echo "bedtools-fast:bedtools" ;;
+    infernal|cmsearch|cmscan|infernal-fast) echo "infernal-fast:cmsearch,cmscan" ;;
+    bowtie2|bowtie2-build|bowtie2-fast) echo "bowtie2-fast:bowtie2,bowtie2-build" ;;
     *) echo "" ;;
   esac
 }

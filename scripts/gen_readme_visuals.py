@@ -36,52 +36,30 @@ def display_label(label: str) -> str:
 
 
 def make_badge_svg(label: str, kind: str) -> str:
-    """Create a 32px-tall high-contrast SVG pill (jet-black text on bright amber/mint)."""
+    """Create a discreet 22px-tall soft-tinted SVG chip (high contrast, zero glare)."""
     text = display_label(label)
-    peak = parse_peak_x(label)
-    # Estimate width cleanly (heavy 16px bold proportional sans)
-    char_w = 10.2
-    pad_x = 24
-    width = max(116, int(round(len(text) * char_w + pad_x)))
-    height = 32
+    char_w = 7.6
+    pad_x = 14
+    width = max(68, int(round(len(text) * char_w + pad_x)))
+    height = 22
 
     if kind == "gpu":
-        bg = "#FDBA74"  # vivid warm amber-orange (WCAG AAA 11.4:1 with #090D16)
-        border = "#F97316"
-        fg = "#090D16"
-        bar_bg = "#C2410C"
-        bar_fg = "#9A3412"
+        bg = "#FFF7ED"      # soft warm tint
+        border = "#FDBA74"  # subtle orange border
+        fg = "#9A3412"      # deep burnt orange (8.2:1 contrast)
     elif kind == "cpu":
-        bg = "#86EFAC"  # crisp bright green (WCAG AAA 13.1:1 with #090D16)
-        border = "#22C55E"
-        fg = "#090D16"
-        bar_bg = "#15803D"
-        bar_fg = "#14532D"
+        bg = "#F0FDF4"      # soft mint tint
+        border = "#86EFAC"  # subtle green border
+        fg = "#166534"      # deep forest green (7.4:1 contrast)
     else:  # neutral / slower-vs-GPU fallback
-        bg = "#1E293B"
-        border = "#475569"
-        fg = "#CBD5E1"
-        bar_bg = "#334155"
-        bar_fg = "#64748B"
+        bg = "#F1F5F9"
+        border = "#CBD5E1"
+        fg = "#475569"
 
-    # Log10 speed meter along bottom edge (1x -> 5000x)
-    if peak >= 1.0:
-        frac = min(1.0, max(0.08, math.log10(max(peak, 1.05)) / math.log10(5200.0)))
-    else:
-        frac = 0.0
-    bar_w = int(round((width - 12) * frac))
     esc = html.escape(text)
-
-    bar_svg = ""
-    if bar_w > 0:
-        bar_svg = (
-            f'  <rect x="6" y="{height - 6}" width="{width - 12}" height="3" rx="1.5" fill="{bar_bg}" opacity="0.22"/>\n'
-            f'  <rect x="6" y="{height - 6}" width="{bar_w}" height="3" rx="1.5" fill="{bar_fg}" opacity="0.85"/>\n'
-        )
-
     return f'''<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" role="img" aria-label="{esc}">
-  <rect x="0.75" y="0.75" width="{width - 1.5}" height="{height - 1.5}" rx="7" fill="{bg}" stroke="{border}" stroke-width="1.5"/>
-{bar_svg}  <text x="{width / 2:.1f}" y="{(height - 3) / 2 + 5.5:.1f}" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="16" font-weight="800" fill="{fg}" letter-spacing="-0.2">{esc}</text>
+  <rect x="0.5" y="0.5" width="{width - 1}" height="{height - 1}" rx="4.5" fill="{bg}" stroke="{border}" stroke-width="1"/>
+  <text x="{width / 2:.1f}" y="15.2" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="{fg}">{esc}</text>
 </svg>
 '''
 
@@ -116,7 +94,7 @@ def make_hero_svg(tools_data: list[dict]) -> str:
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" role="img" aria-label="FastBio Peak Speedups Overview">',
         f'  <rect x="0.5" y="0.5" width="{width - 1}" height="{height - 1}" rx="12" fill="#0D1117" stroke="#30363D" stroke-width="1.2"/>',
         '  <text x="24" y="31" font-family="Inter, -apple-system, BlinkMacSystemFont, \'Segoe UI\', Helvetica, Arial, sans-serif" font-size="18" font-weight="800" fill="#F8FAFC">FastBio Peak Speedups vs Upstream Tools (Log Scale)</text>',
-        '  <text x="24" y="50" font-family="Inter, -apple-system, BlinkMacSystemFont, \'Segoe UI\', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#94A3B8">Head-to-head parity benchmarks across all 28 native Rust / C SIMD / CUDA drop-in tools</text>',
+        f'  <text x="24" y="50" font-family="Inter, -apple-system, BlinkMacSystemFont, \'Segoe UI\', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#94A3B8">Head-to-head parity benchmarks across all {len(items)} native Rust / C SIMD / CUDA drop-in tools</text>',
         # Legend top-right
         f'  <rect x="{width - 235}" y="18" width="12" height="12" rx="3" fill="#FB923C"/>',
         f'  <text x="{width - 218}" y="28.5" font-family="Inter, -apple-system, BlinkMacSystemFont, \'Segoe UI\', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#FDBA74">GPU (CUDA)</text>',
@@ -253,24 +231,33 @@ def main() -> None:
             svg_path = BADGE_DIR / f"{slug}.svg"
             svg_path.write_text(make_badge_svg(alt, kind), encoding="utf-8")
             generated += 1
-            return f'<img height="30" src="assets/badges/{slug}.svg" alt="{html.escape(alt)}">'
+            return f'<img height="22" src="assets/badges/{slug}.svg" alt="{html.escape(alt)}">'
 
         out_lines.append(badge_re.sub(repl, line))
 
     new_txt = "".join(out_lines)
 
-    # 3. Embed hero SVG chart right under "## Overview of All 28 Native Tools" if not already present
+    # 3. Put hero SVG chart inside a clean collapsible <details> block (discreet by default)
     hero_block = (
+        '<details>\n'
+        f'<summary>Peak speedup chart across all {len(tools_map)} native tools (log scale)</summary>\n'
         '<p align="center">\n'
         '  <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">\n'
-        '</p>\n\n'
+        '</p>\n'
+        '</details>\n\n'
     )
-    if "assets/speedup_overview.svg" not in new_txt:
-        new_txt = new_txt.replace(
-            "## Overview of All 28 Native Tools\n\n",
-            f"## Overview of All 28 Native Tools\n\n{hero_block}",
-            1,
-        )
+    new_txt = re.sub(
+        r'(?:<details>.*?</details>\s*|<p align="center">\s*<img src="assets/speedup_overview\.svg"[^>]*>\s*</p>\s*)',
+        "",
+        new_txt,
+        flags=re.S,
+    )
+    new_txt = re.sub(
+        r"(## Overview of All \d+ Native Tools\n\n)",
+        rf"\1{hero_block}",
+        new_txt,
+        count=1,
+    )
 
     README.write_text(new_txt, encoding="utf-8")
     print(f"Generated {generated} badge references ({len(list(BADGE_DIR.glob('*.svg')))} unique SVGs)")

@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+self=$(readlink -f -- "$0" 2>/dev/null || realpath -- "$0" 2>/dev/null || printf '%s' "$0")
+dir=$(cd -- "$(dirname -- "$self")/.." && pwd -P)
+if [ -x "$dir/bin/cmscan" ]; then
+    exec "$dir/bin/cmscan" "$@"
+elif [ -x "$dir/cmscan" ]; then
+    exec "$dir/cmscan" "$@"
+elif [ -x "$dir/target/release/cmscan" ]; then
+    exec "$dir/target/release/cmscan" "$@"
+else
+    exec "$dir/infernal-fast" cmscan "$@"
+fi

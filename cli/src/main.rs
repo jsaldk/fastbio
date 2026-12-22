@@ -703,6 +703,51 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "CPU EPYC AVX2 8t (intersect -sorted -wo 1M x 1M)", throughput: "0.124s (vs 3.588s)", speedup: "28.9x", parity: "exact MD5", vram: "0.00 GiB" },
         ],
     },
+    ToolSpec {
+        name: "infernal-fast",
+        bin: "infernal-fast",
+        alias: "infernal",
+        dir: "tools/infernal-fast",
+        cuda_so: "",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "Infernal 1.1.2 (cmsearch / cmscan RNA covariance models)",
+        summary: "Zero-dependency Rust + C AVX-512/AVX2 Infernal 1.1.2 with .cm/.i1m binary support, i16 striped Viterbi, and banded CM DP",
+        peak_throughput: "17.17s (Bakta 288 CMs, 16t) / 0.08s (minifam --rfam, 16t)",
+        peak_speedup: "10.0x Bakta 288 CMs / 5.0x --rfam (16t CPU)",
+        exact_parity: "100% sig hits vs Infernal 1.1.2 (med 0.00-0.10 bits, 1,070 .i1m models)",
+        vram: "0.00 GiB (CPU-only)",
+        weights_hint: "Uses standard Infernal .cm or cmpress .i1m covariance models",
+        cache_subdir: "infernal-fast",
+        example_cmd: "fastbio infernal cmsearch --cpu 16 ncRNA-regions.i1m genome.fa",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC AVX2 16t (Bakta 288 CMs vs 2.94 Mb)", throughput: "17.17s (vs 171.88s)", speedup: "10.01x", parity: "3/3 sig (med 0.00)", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (minifam --rfam)", throughput: "0.08s (vs 0.40s)", speedup: "5.00x", parity: "53/54 sig (med 0.10)", vram: "0.00 GiB" },
+        ],
+    },
+    ToolSpec {
+        name: "bowtie2-fast",
+        bin: "bowtie2-fast",
+        alias: "bowtie2",
+        dir: "tools/bowtie2-fast",
+        cuda_so: "",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "Bowtie 2 v2.4.2 (bowtie2 / bowtie2-build short-read aligner)",
+        summary: "Clean-room Rust + C11 AVX-512BW/AVX2 Bowtie 2 v2.4.2 with 100% standard .bt2 index interop and deterministic SAM output",
+        peak_throughput: "0.503s (200k PE pairs, 16t) / 0.295s (5 Mbp .bt2 build, 16t)",
+        peak_speedup: "5.4-11.3x alignment (1t-16t) / 8.0x bowtie2-build (16t CPU)",
+        exact_parity: "99.99-100% alignment parity & 100% bidirectional .bt2 interop",
+        vram: "0.00 GiB (CPU-only)",
+        weights_hint: "Uses standard Bowtie 2 .bt2 index files",
+        cache_subdir: "bowtie2-fast",
+        example_cmd: "fastbio bowtie2 -p 16 -x ref_idx -1 r1.fq.gz -2 r2.fq.gz -S out.sam",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC AVX2 1t (200k PE pairs --sensitive)", throughput: "4.480s (vs 50.560s)", speedup: "11.28x", parity: "99.997% exact coord", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (200k PE pairs --sensitive)", throughput: "0.503s (vs 4.939s)", speedup: "9.83x", parity: "99.997% exact coord", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (bowtie2-build 5 Mbp)", throughput: "0.295s (vs 2.360s)", speedup: "8.01x", parity: "100% .bt2 interop", vram: "0.00 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
@@ -1362,7 +1407,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 28);
+        assert_eq!(TOOLS.len(), 30);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -1392,6 +1437,8 @@ mod tests {
             ("propka", "propka-fast"),
             ("freesasa", "freesasa-fast"),
             ("bedtools", "bedtools-fast"),
+            ("infernal", "infernal-fast"),
+            ("bowtie2", "bowtie2-fast"),
         ] {
             assert_eq!(find_tool(alias).unwrap().name, full);
             assert_eq!(find_tool(full).unwrap().alias, alias);

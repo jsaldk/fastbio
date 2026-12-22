@@ -1,0 +1,28 @@
+[package]
+name = "infernal-fast"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-3-Clause"
+description = "Clean-room Rust + C SIMD (AVX-512 / AVX2 + scalar) native accelerator for Infernal 1.1.2 cmsearch and cmscan"
+
+[lib]
+name = "infernal_fast"
+path = "src/lib.rs"
+
+[[bin]]
+name = "infernal-fast"
+path = "src/main.rs"
+
+[[bin]]
+name = "cmsearch"
+path = "src/bin/cmsearch.rs"
+
+[[bin]]
+name = "cmscan"
+path = "src/bin/cmscan.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
