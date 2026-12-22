@@ -1,0 +1,9 @@
+#!/bin/sh
+# Drop-in `mcl` command: same MCL 14-137 command-line syntax, runs mcl-fast.
+# Looks for the binary next to this script (bin/, parent, or flat), then on PATH.
+self=$(readlink -f "$0" 2>/dev/null || echo "$0")
+here=$(cd "$(dirname "$self")" && pwd)
+for b in "$here/../bin/mcl-fast" "$here/../mcl-fast" "$here/mcl-fast"; do
+  [ -x "$b" ] && exec "$b" "$@"
+done
+exec mcl-fast "$@"

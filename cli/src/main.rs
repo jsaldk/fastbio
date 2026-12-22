@@ -739,13 +739,35 @@ const TOOLS: &[ToolSpec] = &[
         peak_speedup: "5.4-11.3x alignment (1t-16t) / 8.0x bowtie2-build (16t CPU)",
         exact_parity: "99.99-100% alignment parity & 100% bidirectional .bt2 interop",
         vram: "0.00 GiB (CPU-only)",
-        weights_hint: "Uses standard Bowtie 2 .bt2 index files",
+        weights_hint: "No weights required (uses standard Bowtie 2 .bt2 index files)",
         cache_subdir: "bowtie2-fast",
         example_cmd: "fastbio bowtie2 -p 16 -x ref_idx -1 r1.fq.gz -2 r2.fq.gz -S out.sam",
         benchmarks: &[
             BenchRow { backend: "CPU EPYC AVX2 1t (200k PE pairs --sensitive)", throughput: "4.480s (vs 50.560s)", speedup: "11.28x", parity: "99.997% exact coord", vram: "0.00 GiB" },
             BenchRow { backend: "CPU EPYC AVX2 16t (200k PE pairs --sensitive)", throughput: "0.503s (vs 4.939s)", speedup: "9.83x", parity: "99.997% exact coord", vram: "0.00 GiB" },
             BenchRow { backend: "CPU EPYC AVX2 16t (bowtie2-build 5 Mbp)", throughput: "0.295s (vs 2.360s)", speedup: "8.01x", parity: "100% .bt2 interop", vram: "0.00 GiB" },
+        ],
+    },
+    ToolSpec {
+        name: "mcl-fast",
+        bin: "mcl-fast",
+        alias: "mcl",
+        dir: "tools/mcl-fast",
+        cuda_so: "",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "MCL 14-137 (Markov Cluster Algorithm)",
+        summary: "Clean-room Rust + C11 AVX-512/AVX2 community-grouped SpGEMM drop-in for MCL (--abc & .mci)",
+        peak_throughput: "1.254s (100k nodes / 3M edges, 16t) / 0.811s (50k / 1.5M)",
+        peak_speedup: "8.7-16.3x matched CPU on 20k-100k protein graphs",
+        exact_parity: "16/16 + 50k exact (ARI=1.000), 100k ARI=0.99996 (12,755 clusters)",
+        vram: "0.00 GiB (CPU-only)",
+        weights_hint: "No weights required",
+        cache_subdir: "mcl-fast",
+        example_cmd: "fastbio mcl edges.abc --abc -I 2.0 -te 16 -o clusters.mcl",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC AVX2 16t (100k nodes / 3M edges, I=2.0)", throughput: "1.254s (vs 20.418s)", speedup: "16.3x", parity: "ARI 0.99996 (12,755)", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (50k nodes / 1.5M edges, I=2.0)", throughput: "0.811s (vs 11.219s)", speedup: "13.8x", parity: "exact (6,395)", vram: "0.00 GiB" },
         ],
     },
 ];
@@ -1407,7 +1429,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 30);
+        assert_eq!(TOOLS.len(), 31);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -1439,6 +1461,7 @@ mod tests {
             ("bedtools", "bedtools-fast"),
             ("infernal", "infernal-fast"),
             ("bowtie2", "bowtie2-fast"),
+            ("mcl", "mcl-fast"),
         ] {
             assert_eq!(find_tool(alias).unwrap().name, full);
             assert_eq!(find_tool(full).unwrap().alias, alias);
