@@ -1,0 +1,29 @@
+#!/bin/sh
+# Drop-in replacement wrapper for BEDTools v2.31.1.
+# Resolves symlinks cleanly so it works from any symlinked bin directory.
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+d=$(dirname "$self")
+
+bin=""
+for candidate in "$d/../bin/bedtools-fast" "$d/../bedtools-fast" "$d/bedtools-fast" "$d/../target/release/bedtools-fast"; do
+  if [ -x "$candidate" ]; then
+    bin="$candidate"
+    break
+  fi
+done
+
+if [ -z "$bin" ]; then
+  bin="bedtools-fast"
+fi
+
+case "${1:-}" in
+  ""|-h|--help|-version|--version|--info|intersect|merge|sort|subtract|closest|coverage|genomecov|slop|flank|complement|window|getfasta|jaccard)
+    exec "$bin" "$@"
+    ;;
+  *)
+    if [ -n "${BEDTOOLS_ORIG:-}" ] && [ -x "$BEDTOOLS_ORIG" ]; then
+      exec "$BEDTOOLS_ORIG" "$@"
+    fi
+    exec "$bin" "$@"
+    ;;
+esac

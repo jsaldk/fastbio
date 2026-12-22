@@ -700,6 +700,30 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "CPU EPYC AVX2 16t (100 PDBs SR n=100)", throughput: "0.036s (vs 0.204s 16w / 1.572s 1t)", speedup: "5.7x (44.1x vs 1t)", parity: "rel <= 8.8e-11", vram: "0.00 GiB" },
         ],
     },
+    ToolSpec {
+        name: "bedtools-fast",
+        bin: "bedtools-fast",
+        alias: "bedtools",
+        dir: "tools/bedtools-fast",
+        cuda_so: "",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "BEDTools v2.31.1 (genomic interval arithmetic)",
+        summary: "Zero-copy Rust + C SIMD (AVX-512/AVX2) BEDTools v2.31.1 drop-in across 13 subcommands with .gz & stdin support",
+        peak_throughput: "0.039s (getfasta 200k) / 0.080s (genomecov 1M) / 0.124s (intersect 1M x 1M)",
+        peak_speedup: "7.4-97.8x CPU across 16 1M-interval benchmarks (0 subcommands <7x)",
+        exact_parity: "69/69 + 16/16 1M-interval exact MD5 parity vs BEDTools v2.31.1",
+        vram: "0.00 GiB (CPU-only)",
+        weights_hint: "No weights required",
+        cache_subdir: "bedtools-fast",
+        example_cmd: "fastbio bedtools intersect -sorted -wo -a a.bed -b b.bed",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC AVX2 16t (getfasta -s 200k/50Mbp)", throughput: "0.039s (vs 3.812s)", speedup: "97.8x", parity: "exact MD5", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (genomecov -bg 1M)", throughput: "0.080s (vs 6.551s)", speedup: "81.8x", parity: "exact MD5", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (coverage 1M x 1M)", throughput: "0.135s (vs 5.378s)", speedup: "39.9x", parity: "exact MD5", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 8t (intersect -sorted -wo 1M x 1M)", throughput: "0.124s (vs 3.588s)", speedup: "28.9x", parity: "exact MD5", vram: "0.00 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
@@ -1359,7 +1383,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 28);
+        assert_eq!(TOOLS.len(), 29);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -1389,6 +1413,7 @@ mod tests {
             ("trimal", "trimal-fast"),
             ("propka", "propka-fast"),
             ("freesasa", "freesasa-fast"),
+            ("bedtools", "bedtools-fast"),
         ] {
             assert_eq!(find_tool(alias).unwrap().name, full);
             assert_eq!(find_tool(full).unwrap().alias, alias);

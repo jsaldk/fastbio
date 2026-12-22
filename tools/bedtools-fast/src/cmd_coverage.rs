@@ -1,0 +1,351 @@
+use crate::bed::{ChromTable, OverlapOpts, ParsedFile};
+use crate::index::ChromIndex;
+use crate::io::{push_u64, FastWriter};
+use crate::simd;
+use rayon::prelude::*;
+use rustc_hash::FxHashMap;
+use std::io;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CovMode {
+    Default,
+    Hist,
+    PerBase,
+    Counts,
+    Mean,
+}
+
+pub struct CoverageArgs {
+    pub file_a: String,
+    pub file_b: String,
+    pub mode: CovMode,
+    pub sorted: bool,
+    pub header: bool,
+    pub opts: OverlapOpts,
+}
+
+pub fn parse_coverage_args(args: &[String]) -> io::Result<CoverageArgs> {
+    let mut cfg = CoverageArgs {
+        file_a: String::new(),
+        file_b: String::new(),
+        mode: CovMode::Default,
+        sorted: false,
+        header: false,
+        opts: OverlapOpts::default(),
+    };
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-a" => {
+                i += 1;
+                cfg.file_a = args
+                    .get(i)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing -a"))?
+                    .clone();
+            }
+            "-b" => {
+                i += 1;
+                cfg.file_b = args
+                    .get(i)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing -b"))?
+                    .clone();
+            }
+            "-hist" => cfg.mode = CovMode::Hist,
+            "-d" => cfg.mode = CovMode::PerBase,
+            "-counts" => cfg.mode = CovMode::Counts,
+            "-mean" => cfg.mode = CovMode::Mean,
+            "-s" => cfg.opts.same_strand = true,
+            "-S" => cfg.opts.diff_strand = true,
+            "-f" => {
+                i += 1;
+                cfg.opts.min_f = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid -f"))?;
+                cfg.opts.has_f = true;
+            }
+            "-F" => {
+                i += 1;
+                cfg.opts.min_cap_f = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid -F"))?;
+                cfg.opts.has_cap_f = true;
+            }
+            "-r" => cfg.opts.reciprocal = true,
+            "-e" => cfg.opts.either = true,
+            "-sorted" => cfg.sorted = true,
+            "-header" => cfg.header = true,
+            "-g" | "-iobuf" => {
+                i += 1;
+            }
+            "-nonamecheck" | "-bed" | "-nobuf" | "-split" => {}
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Unknown coverage option: {}", other),
+                ));
+            }
+        }
+        i += 1;
+    }
+    if cfg.file_a.is_empty() || cfg.file_b.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "coverage requires -a <file> and -b <file>",
+        ));
+    }
+    Ok(cfg)
+}
+
+pub fn run(cfg: &CoverageArgs) -> io::Result<()> {
+    let mut chroms = ChromTable::new();
+    let file_a = ParsedFile::load(&cfg.file_a, &mut chroms)?;
+    let file_b = ParsedFile::load(&cfg.file_b, &mut chroms)?;
+
+    let stdout = io::stdout();
+    let mut writer = FastWriter::new(stdout.lock());
+
+    if cfg.header && !file_a.headers.is_empty() {
+        let mut hbuf = Vec::new();
+        file_a.write_headers(&mut hbuf);
+        writer.write_all(&hbuf)?;
+    }
+
+    if file_a.records.is_empty() {
+        return writer.flush();
+    }
+
+    let indices = ChromIndex::build(&file_b.records, chroms.len());
+    let a_bytes = file_a.buf.as_bytes();
+    let simple = cfg.opts.is_simple();
+
+    let mut global_hist: FxHashMap<u64, u64> = FxHashMap::default();
+    let mut global_bases = 0u64;
+    let chunk_size = 4096usize;
+    let wave_recs = chunk_size * rayon::current_num_threads().max(1);
+
+    for wave_slice in file_a.records.chunks(wave_recs) {
+        let results: Vec<(Vec<u8>, FxHashMap<u64, u64>, u64)> = wave_slice
+            .par_chunks(chunk_size)
+            .map(|chunk| {
+            let mut out = Vec::with_capacity(chunk.len() * 48);
+            let mut all_hist: FxHashMap<u64, u64> = FxHashMap::default();
+            let mut total_bases = 0u64;
+            let mut events: Vec<(u64, i32)> = Vec::with_capacity(64);
+            let mut local_hist: FxHashMap<u64, u64> = FxHashMap::default();
+
+            for a in chunk {
+                let a_line = a.line_bytes(a_bytes);
+                let (as0, ae0) = a.eff_bounds();
+                let a_len = ae0 - as0;
+                let idx = &indices[a.chrom as usize];
+
+                if cfg.mode == CovMode::Counts {
+                    let cnt = if simple {
+                        idx.count_overlaps_simple(as0, ae0)
+                    } else {
+                        let (lo, hi) = idx.candidate_range(as0, ae0);
+                        let mut c = 0u64;
+                        for k in lo..hi {
+                            if idx.ends[k] > as0
+                                && cfg.opts.matches(a, &file_b.records[idx.rec_idx[k] as usize]).is_some()
+                            {
+                                c += 1;
+                            }
+                        }
+                        c
+                    };
+                    out.extend_from_slice(a_line);
+                    out.push(b'\t');
+                    push_u64(&mut out, cnt);
+                    out.push(b'\n');
+                    continue;
+                }
+
+                let (lo, hi) = idx.candidate_range(as0, ae0);
+                events.clear();
+                let mut n_ov = 0u64;
+                for k in lo..hi {
+                    if idx.ends[k] > as0 {
+                        let b = &file_b.records[idx.rec_idx[k] as usize];
+                        let ok = if simple {
+                            true
+                        } else {
+                            cfg.opts.matches(a, b).is_some()
+                        };
+                        if ok {
+                            n_ov += 1;
+                            let (bs0, be0) = b.eff_bounds();
+                            let cs = as0.max(bs0);
+                            let ce = ae0.min(be0);
+                            if ce > cs {
+                                events.push((cs, 1));
+                                events.push((ce, -1));
+                            }
+                        }
+                    }
+                }
+
+                match cfg.mode {
+                    CovMode::Default => {
+                        let mut cov_bases = 0u64;
+                        if !events.is_empty() {
+                            events.sort_unstable_by_key(|&(p, _)| p);
+                            let mut depth = 0i64;
+                            let mut prev = as0;
+                            let mut ei = 0;
+                            while ei < events.len() {
+                                let pos = events[ei].0;
+                                if depth > 0 && pos > prev {
+                                    cov_bases += pos - prev;
+                                }
+                                while ei < events.len() && events[ei].0 == pos {
+                                    depth += events[ei].1 as i64;
+                                    ei += 1;
+                                }
+                                prev = pos;
+                            }
+                        }
+                        let frac_f32 = if a_len > 0 { cov_bases as f32 / a_len as f32 } else { 0.0 };
+                        out.extend_from_slice(a_line);
+                        out.push(b'\t');
+                        push_u64(&mut out, n_ov);
+                        out.push(b'\t');
+                        push_u64(&mut out, cov_bases);
+                        out.push(b'\t');
+                        push_u64(&mut out, a_len);
+                        out.push(b'\t');
+                        simd::push_fmt_f7_f32(&mut out, frac_f32);
+                        out.push(b'\n');
+                    }
+                    CovMode::Mean => {
+                        let mut depth_sum = 0u128;
+                        if !events.is_empty() {
+                            events.sort_unstable_by_key(|&(p, _)| p);
+                            let mut depth = 0i64;
+                            let mut prev = as0;
+                            let mut ei = 0;
+                            while ei < events.len() {
+                                let pos = events[ei].0;
+                                if depth > 0 && pos > prev {
+                                    depth_sum += (depth as u128) * ((pos - prev) as u128);
+                                }
+                                while ei < events.len() && events[ei].0 == pos {
+                                    depth += events[ei].1 as i64;
+                                    ei += 1;
+                                }
+                                prev = pos;
+                            }
+                        }
+                        let mean_f32 = if a_len > 0 { depth_sum as f32 / a_len as f32 } else { 0.0 };
+                        out.extend_from_slice(a_line);
+                        out.push(b'\t');
+                        simd::push_fmt_f7_f32(&mut out, mean_f32);
+                        out.push(b'\n');
+                    }
+                    CovMode::Hist => {
+                        total_bases += a_len;
+                        local_hist.clear();
+                        if events.is_empty() {
+                            if a_len > 0 {
+                                local_hist.insert(0, a_len);
+                            }
+                        } else {
+                            events.sort_unstable_by_key(|&(p, _)| p);
+                            let mut depth = 0i64;
+                            let mut prev = as0;
+                            let mut ei = 0;
+                            while ei < events.len() {
+                                let pos = events[ei].0;
+                                if pos > prev {
+                                    *local_hist.entry(depth as u64).or_insert(0) += pos - prev;
+                                }
+                                while ei < events.len() && events[ei].0 == pos {
+                                    depth += events[ei].1 as i64;
+                                    ei += 1;
+                                }
+                                prev = pos;
+                            }
+                            if ae0 > prev {
+                                *local_hist.entry(depth as u64).or_insert(0) += ae0 - prev;
+                            }
+                        }
+                        let mut keys: Vec<(u64, u64)> = local_hist.iter().map(|(&d, &c)| (d, c)).collect();
+                        keys.sort_unstable_by_key(|&(d, _)| d);
+                        for (d, c) in keys {
+                            *all_hist.entry(d).or_insert(0) += c;
+                            let frac_f32 = if a_len > 0 { c as f32 / a_len as f32 } else { 0.0 };
+                            out.extend_from_slice(a_line);
+                            out.push(b'\t');
+                            push_u64(&mut out, d);
+                            out.push(b'\t');
+                            push_u64(&mut out, c);
+                            out.push(b'\t');
+                            push_u64(&mut out, a_len);
+                            out.push(b'\t');
+                            simd::push_fmt_f7_f32(&mut out, frac_f32);
+                            out.push(b'\n');
+                        }
+                    }
+                    CovMode::PerBase => {
+                        if !events.is_empty() {
+                            events.sort_unstable_by_key(|&(p, _)| p);
+                        }
+                        let mut depth = 0i64;
+                        let mut ei = 0;
+                        for offset in 0..a_len {
+                            let pos = as0 + offset;
+                            while ei < events.len() && events[ei].0 == pos {
+                                depth += events[ei].1 as i64;
+                                ei += 1;
+                            }
+                            out.extend_from_slice(a_line);
+                            out.push(b'\t');
+                            push_u64(&mut out, offset + 1);
+                            out.push(b'\t');
+                            push_u64(&mut out, depth.max(0) as u64);
+                            out.push(b'\n');
+                        }
+                    }
+                    CovMode::Counts => unreachable!(),
+                }
+            }
+            (out, all_hist, total_bases)
+        })
+        .collect();
+
+        for (ch, h, tb) in results {
+            if !ch.is_empty() {
+                writer.write_all(&ch)?;
+            }
+            if cfg.mode == CovMode::Hist {
+                global_bases += tb;
+                for (d, c) in h {
+                    *global_hist.entry(d).or_insert(0) += c;
+                }
+            }
+        }
+    }
+
+    if cfg.mode == CovMode::Hist && global_bases > 0 {
+        let mut keys: Vec<(u64, u64)> = global_hist.into_iter().collect();
+        keys.sort_unstable_by_key(|&(d, _)| d);
+        let mut tail = Vec::new();
+        for (d, c) in keys {
+            let frac_f32 = c as f32 / global_bases as f32;
+            tail.extend_from_slice(b"all\t");
+            push_u64(&mut tail, d);
+            tail.push(b'\t');
+            push_u64(&mut tail, c);
+            tail.push(b'\t');
+            push_u64(&mut tail, global_bases);
+            tail.push(b'\t');
+            simd::push_fmt_f7_f32(&mut tail, frac_f32);
+            tail.push(b'\n');
+        }
+        writer.write_all(&tail)?;
+    }
+
+    writer.flush()
+}

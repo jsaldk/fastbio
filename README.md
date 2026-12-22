@@ -9,7 +9,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 28 Native Tools
+## Overview of All 29 Native Tools
 
 <sub>Ordered by upstream popularity and GitHub stars. Each row names the exact upstream tool version sped up. All figures are head-to-head parity benchmarks against the unmodified upstream reference (`thr` = CPU threads; `n/r` = upstream host RAM not separately recorded). Click any tool name for full multi-hardware tables.</sub>
 
@@ -416,6 +416,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>6.59s → <b>0.103s</b> (100p LR, 16t) · 171ms → <b>2.68ms</b> (1brs)</sub></td>
       <td><sub>28M → <b>2.0M</b> RAM (0 VRAM)</sub></td>
       <td><sub>10/10 exact (LR ≤4.7e-8 rel · SR ≤8.8e-11, 0 flips)</sub></td>
+    </tr>
+    <tr>
+      <td><b><a href="tools/bedtools-fast/README.md">bedtools-fast</a></b><br><sub>BEDTools v2.31.1 · <a href="https://github.com/arq5x/bedtools2">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btq033">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/7.4--97.8x-4ADE80?style=flat-square" alt="7.4-97.8x"><br><sub>13 subcmds · 97.8× getfasta · 81.8× genomecov · 28.9× intersect</sub></td>
+      <td><sub>6.55s → <b>0.080s</b> (genomecov 1M) · 5.38s → <b>0.135s</b> (coverage)</sub></td>
+      <td><sub>570M → <b>192M</b> jaccard (0 VRAM)</sub></td>
+      <td><sub>69/69 + 16/16 1M exact MD5 (1t=16t)</sub></td>
     </tr>
   </tbody>
 </table>
