@@ -288,3 +288,95 @@ fn test_malformed_fastq_and_corrupt_gz_no_deadlock_multithreaded() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_internal_repeat_contig_exit_se_quant_and_pseudo() {
+    let dir = temp_test_dir("repeat_exit");
+    // Construct A(120) + R(60) + B(120) + R(60) + C(160) = 520 bp with internal repeat R (|R| >= k=31)
+    let a = gen_seq(101, 120);
+    let r = gen_seq(202, 60);
+    let b = gen_seq(303, 120);
+    let c = gen_seq(404, 160);
+    let tx = format!("{}{}{}{}{}", a, r, b, r, c);
+    assert_eq!(tx.len(), 520);
+
+    let fa = dir.join("tx_repeat.fa");
+    fs::write(&fa, format!(">tx_repeat\n{}\n", tx)).unwrap();
+    let idx = dir.join("tx_repeat.idx");
+    assert!(Command::new(bin_path())
+        .args(["index", "-i"])
+        .arg(&idx)
+        .arg(&fa)
+        .status()
+        .unwrap()
+        .success());
+
+    // Entering R (A->R, B->R) and exiting R (R->B, R->C) must ALL align at --single -l 200 -s 20,
+    // while C_end (pos=400, 400+200>=520) must be filtered out, matching stock kallisto v0.43.0.
+    // Also verify RC boundary: end_pos == fl_bound (200) must align while end_pos == 199 must not.
+    let rc_eq_200 = revcomp(&tx[100..200]);
+    let rc_199 = revcomp(&tx[99..199]);
+    let cases = [
+        ("A_to_R", &tx[80..180], true),
+        ("R_to_B", &tx[140..240], true),
+        ("B_to_R", &tx[260..360], true),
+        ("R_to_C", &tx[320..420], true),
+        ("R_only", &tx[125..175], true),
+        ("C_end", &tx[400..500], false),
+        ("RC_end_200", rc_eq_200.as_str(), true),
+        ("RC_end_199", rc_199.as_str(), false),
+    ];
+
+    for (name, seq, expect_aligned) in cases {
+        let fq = dir.join(format!("{}.fq", name));
+        fs::write(&fq, format!("@{}\n{}\n+\n{}\n", name, seq, "I".repeat(seq.len()))).unwrap();
+
+        let q_out = dir.join(format!("quant_{}", name));
+        assert!(Command::new(bin_path())
+            .args(["quant", "-i"])
+            .arg(&idx)
+            .args(["-o"])
+            .arg(&q_out)
+            .args(["--single", "-l", "200", "-s", "20", "-t", "1"])
+            .arg(&fq)
+            .status()
+            .unwrap()
+            .success());
+        let ri = fs::read_to_string(q_out.join("run_info.json")).unwrap();
+        let expected_str = if expect_aligned {
+            "\"n_pseudoaligned\": 1"
+        } else {
+            "\"n_pseudoaligned\": 0"
+        };
+        assert!(
+            ri.contains(expected_str),
+            "quant {} expected {}, got: {}",
+            name,
+            expected_str,
+            ri
+        );
+
+        let p_out = dir.join(format!("pseudo_{}", name));
+        assert!(Command::new(bin_path())
+            .args(["pseudo", "-i"])
+            .arg(&idx)
+            .args(["-o"])
+            .arg(&p_out)
+            .args(["--single", "-l", "200", "-s", "20", "-t", "1"])
+            .arg(&fq)
+            .status()
+            .unwrap()
+            .success());
+        let p_tsv = fs::read_to_string(p_out.join("pseudoalignments.tsv")).unwrap();
+        let expected_p = if expect_aligned { "0\t1" } else { "0\t0" };
+        assert_eq!(
+            p_tsv.trim(),
+            expected_p,
+            "pseudo {} mismatch: got {:?}",
+            name,
+            p_tsv
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

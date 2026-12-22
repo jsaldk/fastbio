@@ -236,25 +236,41 @@ fn align_single_read(
         let jump = rem_contig.min(rem_read);
 
         if jump > 0 {
-            let end_rpos = pos + jump;
-            let end_cpos = if read_on_contig_fwd {
-                cpos + jump as u32
-            } else {
-                cpos - jump as u32
-            };
-            if kmer_matches_contig(
-                index,
-                enc,
-                end_rpos,
-                meta.seq_base_offset,
-                end_cpos,
-                k,
-                read_on_contig_fwd,
-            ) {
-                pos = end_rpos + 1;
+            // Verify every k-spaced checkpoint up to `jump` in-contig (zero extra hash lookups)
+            // so no interior mutation gap > 0 bp can slip past the k-jump.
+            let mut all_match = true;
+            let mut verified = 0usize;
+            let mut chk = k_usize.min(jump);
+            loop {
+                let chk_rpos = pos + chk;
+                let chk_cpos = if read_on_contig_fwd {
+                    cpos + chk as u32
+                } else {
+                    cpos - chk as u32
+                };
+                if !kmer_matches_contig(
+                    index,
+                    enc,
+                    chk_rpos,
+                    meta.seq_base_offset,
+                    chk_cpos,
+                    k,
+                    read_on_contig_fwd,
+                ) {
+                    all_match = false;
+                    break;
+                }
+                verified = chk;
+                if chk == jump {
+                    break;
+                }
+                chk = (chk + k_usize).min(jump);
+            }
+            if all_match {
+                pos = pos + jump + 1;
                 continue;
             }
-            let mut step = 1usize;
+            let mut step = verified + 1;
             while step < jump {
                 let r_base = unsafe { *enc.get_unchecked(pos + k_usize - 1 + step) };
                 if r_base >= 4 {
@@ -384,7 +400,7 @@ fn se_tx_in_bounds(index: &KallistoIndex, hit: HitInfo, tx_id: u32, fl_bound: i6
     if fwd {
         coord >= 0 && coord + fl_bound < tx_len
     } else {
-        coord > fl_bound && coord <= tx_len
+        coord >= fl_bound && coord <= tx_len
     }
 }
 

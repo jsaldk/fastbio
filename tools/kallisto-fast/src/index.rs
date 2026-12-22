@@ -342,9 +342,11 @@ impl KallistoIndex {
     #[inline]
     pub fn find_contig_tx_occ(&self, contig_id: u32, tx_id: u32) -> Option<ContigTxOcc> {
         let slice = self.contig_occ_slice(contig_id);
-        match slice.binary_search_by_key(&tx_id, |o| o.tx_id) {
-            Ok(idx) => Some(slice[idx]),
-            Err(_) => None,
+        let idx = slice.partition_point(|o| o.tx_id < tx_id);
+        if idx < slice.len() && slice[idx].tx_id == tx_id {
+            Some(slice[idx])
+        } else {
+            None
         }
     }
 
