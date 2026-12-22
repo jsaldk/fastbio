@@ -45,6 +45,10 @@ class Seq2toptFastTest(unittest.TestCase):
 
     def _check_contract(self):
         self.assertTrue(callable(self.mod.main))
+        src = (HERE / "seq2topt_run.py").read_text(encoding="utf-8")
+        self.assertIn("--cpu", src)
+        self.assertIn("--threads", src)
+        self.assertEqual(self.mod.make_batches([10, 20, 30], 64, 8), [(0, 2), (2, 3)])
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@ name = "famsa-fast"
 version = "0.3.0"
 edition = "2021"
 description = "Clean-room Rust + C + CUDA high-performance rewrite of FAMSA 2 (v2.5.2) multiple sequence alignment"
-license = "MIT"
+license = "GPL-3.0-only"
 
 [lib]
 name = "famsa_fast"

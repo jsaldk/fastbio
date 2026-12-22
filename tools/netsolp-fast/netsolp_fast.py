@@ -517,8 +517,10 @@ def main() -> int:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--models-dir", type=Path, default=Path(os.environ.get("NETSOLP_MODELS", "./models")))
     ap.add_argument("--precision", choices=("fp16", "bf16", "fp32", "auto"), default="fp16")
-    ap.add_argument("--token-budget", type=int, default=32768, help="max B*(Lmax+1) tokens per batch")
+    ap.add_argument("--token-budget", type=int, default=0, help="max B*(Lmax+1) tokens per batch (0 = 32768 GPU / 4096 CPU)")
     ap.add_argument("--max-batch", type=int, default=256)
+    ap.add_argument("--cpu", action="store_true", help="force CPU execution")
+    ap.add_argument("--threads", type=int, default=0, help="CPU threads for torch (0 = PyTorch/OMP default)")
     ap.add_argument("--require-gpu", action="store_true")
     args = ap.parse_args()
 
@@ -532,24 +534,29 @@ def main() -> int:
         tmp.replace(args.out)
         return 0
 
-    if args.require_gpu and not torch.cuda.is_available():
+    if args.require_gpu and (args.cpu or not torch.cuda.is_available()):
         raise SystemExit("CUDA unavailable; refusing CPU fallback for NetSolP")
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_cuda = (not args.cpu) and torch.cuda.is_available()
+    device = torch.device("cuda" if use_cuda else "cpu")
     if device.type == "cuda":
         if args.precision == "auto":
             dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
         else:
             dtype = {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32}[args.precision]
     else:
-        dtype = torch.float32
+        if args.threads > 0:
+            torch.set_num_threads(args.threads)
+        cpu_bf16 = hasattr(torch.ops.mkldnn, "_is_mkldnn_bf16_supported") and torch.ops.mkldnn._is_mkldnn_bf16_supported()
+        dtype = torch.bfloat16 if (args.precision == "bf16" and cpu_bf16) else torch.float32
 
     n = len(sids)
     raw_lens = np.fromiter((len(s) for s in seqs), dtype=np.int64, count=n)
     order = np.argsort(raw_lens, kind="stable")
     sorted_seqs = [seqs[i] for i in order]
     sorted_lens = raw_lens[order]
-    batches = make_batches(sorted_lens, args.token_budget, args.max_batch)
+    token_budget = args.token_budget if args.token_budget > 0 else (32768 if device.type == "cuda" else 4096)
+    batches = make_batches(sorted_lens, token_budget, args.max_batch)
     lut = build_lut()
 
     sol_onnx = args.models_dir / "Solubility_ESM1b_distilled_quantized.onnx"

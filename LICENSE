@@ -1,3 +1,17 @@
+fastbio Multi-License Notice
+
+Unless otherwise specified inside an individual tool directory, the top-level
+`fastbio` CLI harness, build scripts, and wrapper utilities are licensed under
+the MIT License below.
+
+Each tool under `tools/<tool>/` is governed by its own `tools/<tool>/LICENSE`
+file (matching or compatible with its upstream open-source project, including
+GPL-3.0, GPL-2.0-or-later, LGPL-2.1, BSL-1.0, BSD-3-Clause, Apache-2.0, MIT,
+and Coffee-Ware/Beer-Ware notices). See `NOTICE.md` for full per-tool upstream
+attributions and licenses.
+
+---
+
 MIT License
 
 Copyright (c) 2026 fastbio contributors

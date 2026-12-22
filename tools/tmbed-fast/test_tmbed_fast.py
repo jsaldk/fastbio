@@ -45,6 +45,20 @@ class TmbedFastTest(unittest.TestCase):
 
     def _check_contract(self):
         self.assertEqual(self.mod.encoder_input("ACBJOUZ"), "ACXXXXX")
+        src = (HERE / "tmbed_run.py").read_text(encoding="utf-8")
+        self.assertIn("--cpu", src)
+        self.assertIn("--threads", src)
+        import inspect
+        import torch
+        self.assertIn("use_gpu", inspect.signature(self.mod.embed_all).parameters)
+        self.assertIn("threads", inspect.signature(self.mod.embed_all).parameters)
+        self.assertIn("use_gpu", inspect.signature(self.mod.predict).parameters)
+        self.assertIn("threads", inspect.signature(self.mod.predict).parameters)
+        enc = self.mod.TableEncoder({"ACDE": torch.ones((4, self.mod.EMBEDDING_DIM), dtype=torch.float16)}, use_gpu=False)
+        self.assertEqual(enc.device().type, "cpu")
+        out = enc.embed(["ACDE"])
+        self.assertEqual(tuple(out.shape), (1, 5, self.mod.EMBEDDING_DIM))
+        self.assertEqual(out.dtype, torch.float32)
 
 
 if __name__ == "__main__":

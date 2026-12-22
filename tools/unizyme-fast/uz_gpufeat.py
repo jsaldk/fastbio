@@ -13,7 +13,7 @@ without Biopython or the mkdssp subprocess:
   src/structure.cpp + src/dssp.cpp. DSSP >= 2.1 (pi-helix priority) and 4.x (PPII) assign differently by design.
 O(L^2) energies, bridge masks and the ACC dot test run batched in float64 on the GPU; the ladder/bulge merge and the
 helix/turn windows run per protein on the host (sparse, sub-ms).
-Inputs: atom records from parse_pdb_text (PDB files) or from_atlas_blob (folds_1B structure blobs; coordinates are
+Inputs: atom records from parse_pdb_text (PDB files) or from_atlas_blob (atom37 structure dicts; coordinates are
 quantised to the 3 decimals the PDB writer would print, so both routes give identical features).
 """
 import hashlib, math
@@ -76,7 +76,7 @@ class Prot:
 
 
 def from_atlas_blob(key, d):
-    """folds_1B decoded blob (atlas_to_pdb.decode) -> Prot, exactly what atlas_to_pdb.to_pdb + a PDB parser would see."""
+    """Decoded atom37 structure dict -> Prot, matching PDB coordinate quantisation."""
     seq = d['sequence']
     mask = np.asarray(d['atom37_mask'], bool)
     pos = np.asarray(d['atom37_positions'], np.float32)

@@ -6,7 +6,7 @@
 > consume them. The residual R-A (section 5) is still open — see `TODO.md`.
 
 Branch `issue1/input-hunks` (base `origin/main` = 3e54a54). Reference: arm64 C
-MAFFT `v7.526 (2024/Apr/26)` at `/Users/apophis/.local/bin/mafft` when the
+MAFFT `v7.526 (2024/Apr/26)` at `~/.local/bin/mafft` when the
 notes were written; the `.expected` files were re-checked byte-for-byte
 against the in-tree reference build (`make -C mafft-upstream/core`, arm64 /
 clang, 2026-09-06 — see the end of this file). Source citations are into the

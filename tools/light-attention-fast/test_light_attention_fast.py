@@ -45,6 +45,17 @@ class LightAttentionFastTest(unittest.TestCase):
 
     def _check_contract(self):
         self.assertTrue(callable(self.mod.main))
+        src = (HERE / "localisation_run.py").read_text(encoding="utf-8")
+        self.assertIn("--cpu", src)
+        self.assertIn("--threads", src)
+        import torch
+        m = self.mod.LightAttention(embeddings_dim=16, output_dim=10, kernel_size=3).eval()
+        x = torch.zeros((2, 16, 8), dtype=torch.float32)
+        mask = torch.ones((2, 8), dtype=torch.bool)
+        with torch.inference_mode():
+            out = m(x, mask)
+        self.assertEqual(tuple(out.shape), (2, 10))
+        self.assertTrue(torch.isfinite(out).all())
 
 
 if __name__ == "__main__":

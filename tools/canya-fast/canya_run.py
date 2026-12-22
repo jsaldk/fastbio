@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import csv
 from itertools import islice
+import os
 import re
 import statistics
 import sys
@@ -37,7 +38,12 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--fasta", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--cpu", action="store_true", help="force CPU execution (default; CANYA is CPU TensorFlow)")
+    parser.add_argument("--threads", type=int, default=0, help="CPU intra-op threads for TensorFlow (0 = TF default)")
     args = parser.parse_args()
+
+    if args.cpu:
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
     segments: list[tuple[str, int, str]] = []
     for key, seq in read_fasta(args.fasta):
@@ -50,6 +56,10 @@ def main() -> int:
     windows: dict[str, list[tuple[float, int]]] = {}
     if segments:
         import numpy as np
+        if args.threads > 0:
+            import tensorflow as tf
+            tf.config.threading.set_intra_op_parallelism_threads(args.threads)
+            tf.config.threading.set_inter_op_parallelism_threads(min(2, args.threads))
         from canya import modeling
 
         model = modeling.get_canya("models/model_weights1.h5")

@@ -132,14 +132,14 @@ class TestOpenMMOptConsumer(unittest.TestCase):
         )
         self.assertFalse(ok_lj)
 
-    def test_kermix_box_guard(self) -> None:
+    def test_orthorhombic_box_guard(self) -> None:
         ok_in, _ = mod.validate_scope(
             cases=["dhfr_cubic"],
             precision="mixed",
             tethered=False,
             out_of_scope=False,
             nonbonded_method="PME",
-            kermix_box_guard=True,
+            orthorhombic_box_guard=True,
             box_lengths_angstrom=(66.89, 66.89, 66.89),
         )
         self.assertTrue(ok_in)
@@ -150,12 +150,12 @@ class TestOpenMMOptConsumer(unittest.TestCase):
             tethered=False,
             out_of_scope=False,
             nonbonded_method="PME",
-            kermix_box_guard=True,
+            orthorhombic_box_guard=True,
             box_lengths_angstrom=(55.0, 55.0, 55.0),
         )
         self.assertFalse(ok_out)
 
-    def test_stderr_allowlist_matches_pocketatlas_contract(self) -> None:
+    def test_stderr_allowlist_contract(self) -> None:
         banner = "openmm-opt: PME, alpha 2.92029 /nm, mesh 56x56x56, float precision\n"
         ok, bad, fb = mod.validate_arm_stderr("pme", banner)
         self.assertTrue(ok)
@@ -237,7 +237,7 @@ class TestOpenMMOptConsumer(unittest.TestCase):
         self.assertEqual(json.loads(buf2.getvalue())["code"], "dso_sha256_mismatch")
 
     def test_scope_limits_preserve_cubic_occupancy_misses(self) -> None:
-        misses = mod.SCOPE_LIMITS["pocketatlas_scope"]["cubic_occupancy_misses"]
+        misses = mod.SCOPE_LIMITS["nvt_occupancy_scope"]["cubic_occupancy_misses"]
         seeds = {m["seed"] for m in misses}
         self.assertEqual(seeds, {71, 197})
         self.assertIn("triclinic_double_precision", mod.SCOPE_LIMITS["stock_only_workflows"])

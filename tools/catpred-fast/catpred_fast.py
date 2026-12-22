@@ -157,7 +157,12 @@ def compute_esm2_embeddings(
     import esm
 
     dtype_map = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
-    esm_dtype = dtype_map[precision] if device.type == "cuda" else torch.float32
+    if device.type == "cuda":
+        esm_dtype = dtype_map[precision]
+    else:
+        cpu_bf16 = hasattr(torch.ops.mkldnn, "_is_mkldnn_bf16_supported") and torch.ops.mkldnn._is_mkldnn_bf16_supported()
+        esm_dtype = torch.bfloat16 if (precision == "bf16" and cpu_bf16) else torch.float32
+    actual_precision = {torch.bfloat16: "bf16", torch.float16: "fp16", torch.float32: "fp32"}[esm_dtype]
 
     t0 = time.perf_counter()
     ckpt = Path(torch.hub.get_dir()) / "checkpoints" / f"{ESM_MODEL_NAME}.pt"
@@ -221,7 +226,7 @@ def compute_esm2_embeddings(
             _, _, toks = batch_converter([(f"p{i}", s) for i, s in enumerate(batch_seqs)])
             if toks.shape[1] > ESM_MAX_LENGTH:
                 toks = toks[:, :ESM_MAX_LENGTH]
-            toks = toks.to(device, non_blocking=True)
+            toks = toks.to(device, non_blocking=(device.type == "cuda"))
             reps = _esm2_trunk(model, toks)
             for bi, (orig_idx, seq) in enumerate(zip(order[start:end], batch_seqs)):
                 rlen = min(len(seq), MAX_RESIDUE_TOKENS)
@@ -234,7 +239,7 @@ def compute_esm2_embeddings(
         torch.cuda.synchronize(device)
         torch.cuda.empty_cache()
     print(
-        f"[catpred_fast] esm2 unique={len(unique_seqs)} batches={len(batches)} precision={precision} "
+        f"[catpred_fast] esm2 unique={len(unique_seqs)} batches={len(batches)} device={device} precision={actual_precision} "
         f"load={t_load:.2f}s infer={time.perf_counter() - t_inf0:.2f}s",
         file=sys.stderr,
     )
@@ -335,7 +340,7 @@ def run_parameter_ensemble(
 
                 for chunk_idxs, seq_batch in groups:
                     bsz = len(chunk_idxs)
-                    seq_arr = seq_batch.to(device, non_blocking=True)
+                    seq_arr = seq_batch.to(device, non_blocking=(device.type == "cuda"))
                     seq_outs = model.seq_embedder(seq_arr)
                     q = model.rotary_embedder.rotate_queries_or_keys(seq_outs, seq_dim=1)
                     k = model.rotary_embedder.rotate_queries_or_keys(seq_outs, seq_dim=1)
@@ -344,7 +349,7 @@ def run_parameter_ensemble(
                     if model.args.add_esm_feats:
                         esm_batch = torch.stack(
                             [embeddings[i][: seq_arr.shape[1]] for i in chunk_idxs], dim=0
-                        ).to(device=device, dtype=torch.float32, non_blocking=True)
+                        ).to(device=device, dtype=torch.float32, non_blocking=(device.type == "cuda"))
                         seq_outs = torch.cat([esm_batch, seq_outs], dim=-1)
 
                     if not model.args.skip_attentive_pooling:
@@ -397,9 +402,10 @@ def main() -> int:
     parser.add_argument("--catpred", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--precision", choices=["bf16", "fp16", "fp32"], default="fp16")
-    parser.add_argument("--token-budget", type=int, default=12288)
+    parser.add_argument("--token-budget", type=int, default=0, help="max B*(Lmax+2) tokens per batch (0 = 12288 GPU / 4096 CPU)")
     parser.add_argument("--max-batch", type=int, default=32)
     parser.add_argument("--cpu", action="store_true")
+    parser.add_argument("--threads", type=int, default=0, help="CPU threads for torch (0 = PyTorch/OMP default)")
     args = parser.parse_args()
 
     t_total0 = time.perf_counter()
@@ -427,6 +433,8 @@ def main() -> int:
             torch.cuda.set_device(device)
             torch.empty(0, device=device)
             torch.cuda.reset_peak_memory_stats(device)
+        elif args.threads > 0:
+            torch.set_num_threads(args.threads)
 
         smiles_kcat = canonicalize_smiles(raw_smiles, "kcat")
         smiles_km = canonicalize_smiles(raw_smiles, "km")
@@ -434,11 +442,12 @@ def main() -> int:
         unique_seqs = list(dict.fromkeys(seq for _k, seq in usable))
         seq_to_idx = {s: i for i, s in enumerate(unique_seqs)}
 
+        token_budget = args.token_budget if args.token_budget > 0 else (12288 if device.type == "cuda" else 4096)
         embeddings = compute_esm2_embeddings(
             unique_seqs=unique_seqs,
             device=device,
             precision=args.precision,
-            token_budget=args.token_budget,
+            token_budget=token_budget,
             max_batch=args.max_batch,
         )
 

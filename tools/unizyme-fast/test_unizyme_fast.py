@@ -45,6 +45,15 @@ class UnizymeFastTest(unittest.TestCase):
 
     def _check_contract(self):
         self.assertTrue(callable(self.mod.main))
+        src = (HERE / "unizyme_run.py").read_text(encoding="utf-8")
+        self.assertIn("--cpu", src)
+        self.assertIn("--threads", src)
+        import inspect
+        self.assertIn("use_gpu", inspect.signature(self.mod.run_unizyme).parameters)
+        self.assertIn("threads", inspect.signature(self.mod.run_unizyme).parameters)
+        keep, skipped = self.mod.usable([("a", "A" * 40), ("b", "A" * 10), ("c", "A" * 35 + "X")], 800)
+        self.assertEqual([k for k, _ in keep], ["a"])
+        self.assertEqual(len(skipped), 2)
 
 
 if __name__ == "__main__":

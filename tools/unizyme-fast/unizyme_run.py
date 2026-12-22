@@ -161,7 +161,14 @@ def _prep_pdb_file(path: Path, uz_gpufeat):
         return None
 
 
-def run_unizyme(unizyme: Path, pdb_dir: Path, work: Path, cpus: int) -> dict[str, tuple[float, float, float, float]]:
+def run_unizyme(
+    unizyme: Path,
+    pdb_dir: Path,
+    work: Path,
+    cpus: int,
+    use_gpu: bool | None = None,
+    threads: int | None = None,
+) -> dict[str, tuple[float, float, float, float]]:
     """Run UniZyme in-process: uz_gpufeat -> shared ProtT5 cache/encoder -> batched fp32 GraphOptima.
     Returns {key: (ph_opt, t_opt, tm, solubility)}."""
     t_total0 = time.perf_counter()
@@ -173,9 +180,9 @@ def run_unizyme(unizyme: Path, pdb_dir: Path, work: Path, cpus: int) -> dict[str
     local_dir = str(Path(__file__).resolve().parent)
     if local_dir not in sys.path:
         sys.path.insert(0, local_dir)
-    nvs_dir = str(unizyme / "nvs")
-    if nvs_dir not in sys.path:
-        sys.path.insert(0, nvs_dir)
+    extra_dir = os.environ.get("UNIZYME_EXTRA_DIR", "").strip()
+    if extra_dir and extra_dir not in sys.path:
+        sys.path.insert(0, extra_dir)
 
     import torch
     import uz_gpufeat as G
@@ -185,11 +192,15 @@ def run_unizyme(unizyme: Path, pdb_dir: Path, work: Path, cpus: int) -> dict[str
     if not pdbs:
         return {}
 
-    dev = torch.device("cuda", 0) if torch.cuda.is_available() else torch.device("cpu")
+    gpu = torch.cuda.is_available() if use_gpu is None else (bool(use_gpu) and torch.cuda.is_available())
+    dev = torch.device("cuda", 0) if gpu else torch.device("cpu")
+    n_threads = threads if (threads and threads > 0) else max(1, int(cpus))
     if dev.type == "cuda":
         torch.cuda.set_device(dev)
         torch.empty(0, device=dev)
         torch.cuda.reset_peak_memory_stats(dev)
+    else:
+        torch.set_num_threads(n_threads)
 
     # Parse PDBs on host (threaded for larger chunks, inline for small chunks to avoid pool overhead).
     # Load the UniZyme GNN weights after embed_all so native catapro-fast runs with zero competing GNN VRAM.
@@ -217,7 +228,13 @@ def run_unizyme(unizyme: Path, pdb_dir: Path, work: Path, cpus: int) -> dict[str
 
     t_t50 = time.perf_counter()
     prott5_dir = os.environ.get("UZ_PROTT5", str(unizyme / "checkpoints" / "prot_t5_xl_half_uniref50-enc"))
-    emb_table = embed_all([f["seq"] for f in feats.values()], prott5_dir, cache_from_env(prott5_dir))
+    emb_table = embed_all(
+        [f["seq"] for f in feats.values()],
+        prott5_dir,
+        cache_from_env(prott5_dir),
+        use_gpu=(dev.type == "cuda"),
+        threads=n_threads,
+    )
     if dev.type == "cuda":
         torch.cuda.synchronize(dev)
     t_t5 = time.perf_counter() - t_t50
@@ -272,6 +289,8 @@ def main() -> int:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--max-len", type=int, default=800)
     parser.add_argument("--cpus", type=int, default=4)
+    parser.add_argument("--cpu", action="store_true", help="force CPU execution")
+    parser.add_argument("--threads", type=int, default=0, help="CPU threads for torch/ProtT5 (0 = use --cpus)")
     args = parser.parse_args()
 
     records, skipped = usable(read_fasta(args.fasta), args.max_len)
@@ -284,7 +303,14 @@ def main() -> int:
         for line in missing:
             print(line, file=sys.stderr)
         if confidence:
-            result = run_unizyme(args.unizyme, args.work / "pdb", args.work, args.cpus)
+            result = run_unizyme(
+                args.unizyme,
+                args.work / "pdb",
+                args.work,
+                args.cpus,
+                use_gpu=not args.cpu,
+                threads=(args.threads or args.cpus),
+            )
             if isinstance(result, (Path, str)):
                 import pandas as pd
 

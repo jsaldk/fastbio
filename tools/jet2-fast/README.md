@@ -4,7 +4,7 @@
 > **Original Authors:** Elodie Laine, Alessandra Carbone (LCQB, UMR 7238 CNRS, Sorbonne Université); original JET by Stefan Engelen, Ladislas A. Trojan, Sophie Sacquin-Mora, Richard Lavery, Alessandra Carbone  
 > **Papers:** Laine E, Carbone A. *Local Geometry and Evolutionary Conservation of Protein Surfaces Reveal the Multiple Recognition Patches in Protein–Protein Interactions*. *PLoS Computational Biology*, 2015;11(12):e1004580. <https://doi.org/10.1371/journal.pcbi.1004580>  
 > Engelen S, Trojan LA, Sacquin-Mora S, Lavery R, Carbone A. *Joint Evolutionary Trees: A Large-Scale Method to Predict Protein Interfaces Based on Sequence Sampling*. *PLoS Computational Biology*, 2009;5(1):e1000267. <https://doi.org/10.1371/journal.pcbi.1000267>  
-> **Upstream License:** GPL (JET2 Java distribution)  
+> **Upstream License:** LCQB Sorbonne JET2 Java distribution (no bundled OSI license file; academic/research distribution). `jet2-fast` is an independent clean-room Rust reimplementation from the published 2009/2015 *PLoS Comput. Biol.* papers.  
 >
 > *This native implementation is provided purely for convenience and runtime speed — all scientific credit belongs to the original authors. Please cite their papers!*
 

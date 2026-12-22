@@ -14,7 +14,7 @@ Measured on representative enzyme panels (100–300 sequences, mean ~441–444 a
 | Mode | Speedup | Time (Before → After) | Memory / VRAM (Before → After) | Parity |
 | :--- | :--- | :--- | :--- | :--- |
 | **GPU** (NVIDIA L4, 300 enzymes) | **1.5–2.6×** | `5.5–6.0 s` total (`2.0 s` inference) | `0.43 GiB` peak VRAM | Exact zero-leakage masked parity |
-| **CPU** (auto FP32 fallback, budget 2048) | Fallback verified | `n/r` | `0.00 GiB` VRAM | Exact FP32 |
+| **CPU** (`--cpu --threads 16`, EPYC 7452, 100 enzymes, mean 457 aa) | Auto FP32 fallback (budget `2048`, `17.5 seq/s` e2e) | `5.71 s` total (`2.28 s` load + `2.79 s` inf, `57.1 ms/seq`; `3.0×` slower than L4 e2e) | `0.76 GiB` RSS (`0.00 GiB` VRAM) | Exact FP32 (`bs=1` vs batched `≤1.4e-5`) |
 
 ## Drop-In Usage
 

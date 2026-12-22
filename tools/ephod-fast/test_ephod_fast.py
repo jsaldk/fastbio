@@ -45,6 +45,15 @@ class EphodFastTest(unittest.TestCase):
 
     def _check_contract(self):
         self.assertTrue(callable(self.mod.main))
+        src = (HERE / "ephod_fast.py").read_text(encoding="utf-8")
+        self.assertIn("--cpu", src)
+        self.assertIn("--threads", src)
+        with tempfile.TemporaryDirectory() as td:
+            fa = Path(td) / "s.fasta"
+            fa.write_text(">p1 desc\nacXdef\n>p2\n---\n")
+            keys, seqs = self.mod.read_sanitised(fa)
+            self.assertEqual(keys, ["p1", "p2"])
+            self.assertEqual(seqs, ["ACDEF", "A"])
 
 
 if __name__ == "__main__":

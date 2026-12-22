@@ -4,11 +4,18 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-# Forbidden internal paths, hostnames, proprietary names, and excluded tools
-PATTERN='(/z/bio|/z/home|/net/ged|nzcorp|novonesis|nextzyme|nanoplm|elnatlas|signalp|dmasif|\bpuma\b|\bkoala\b|\bpika\b|hhb-gpu|green-clustering|\bsej\b|\bulv\b|\brhino|\bjrsx\b|bioinf_students|U:\\git)'
+# Generic leak patterns safe to keep in a public repository.
+# Maintainers may supply an additional local regex file via
+# FASTBIO_HYGIENE_EXTRA_PATTERN_FILE or ~/.config/fastbio/hygiene_extra.regex.
+PATTERN='(BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|/home/[a-zA-Z0-9._-]+/|/Users/[a-zA-Z0-9._-]+/)'
+EXTRA_FILE="${FASTBIO_HYGIENE_EXTRA_PATTERN_FILE:-$HOME/.config/fastbio/hygiene_extra.regex}"
+EXTRA_PATTERN=""
+if [ -f "$EXTRA_FILE" ]; then
+  EXTRA_PATTERN="$(tr -d '\r\n' < "$EXTRA_FILE")"
+fi
 
-# Disallowed binary, weight, and internal report extensions
-BAD_EXT='\.(so|o|a|dylib|slae|asurf|ezm|sp6|catasub|llpack|grsp|am3d|esm2|sqdy|pt|pth|safetensors|ckpt|pdf|pptx|png)$'
+# Disallowed binary, weight, and report extensions
+BAD_EXT='\.(so|o|a|dylib|ezm|sp6|catasub|grsp|am3d|esm2|sqdy|pt|pth|safetensors|ckpt|pdf|pptx|png)$'
 MAX_BYTES=512000
 
 fail=0
@@ -21,10 +28,13 @@ fi
 
 for f in "${FILES[@]}"; do
   [ -f "$f" ] || continue
-  # Skip this script itself when scanning for the forbidden regex literal
   if [ "$f" != "scripts/check_public_hygiene.sh" ]; then
     if grep -niE "$PATTERN" "$f"; then
       echo "LEAK_MATCH in $f" >&2
+      fail=1
+    fi
+    if [ -n "$EXTRA_PATTERN" ] && grep -niE "$EXTRA_PATTERN" "$f"; then
+      echo "EXTRA_LEAK_MATCH in $f" >&2
       fail=1
     fi
   fi

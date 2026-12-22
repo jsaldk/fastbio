@@ -34,10 +34,10 @@ class NetsolpFastTest(unittest.TestCase):
         self.mod = self._import_mod()
         with tempfile.TemporaryDirectory() as td:
             fa = Path(td) / "test.fasta"
-            fa.write_text(">seq1 desc\nmkvl\nwa\n>seq2\nACDEFG\n")
-            if hasattr(self.mod, "read_fasta"):
-                recs = self.mod.read_fasta(fa)
-                self.assertEqual(recs, [("seq1", "MKVLWA"), ("seq2", "ACDEFG")])
+            fa.write_text(">seq1 desc\nMKVL\nWA\n>seq2\nACDEFG\n")
+            sids, seqs = self.mod.read_fasta(fa)
+            self.assertEqual(sids, ["seq1 desc", "seq2"])
+            self.assertEqual(seqs, ["MKVLWA", "ACDEFG"])
 
     def test_contract(self):
         self.mod = self._import_mod()
@@ -45,6 +45,12 @@ class NetsolpFastTest(unittest.TestCase):
 
     def _check_contract(self):
         self.assertTrue(callable(self.mod.main))
+        src = (HERE / "netsolp_fast.py").read_text(encoding="utf-8")
+        self.assertIn("--cpu", src)
+        self.assertIn("--threads", src)
+        lut = self.mod.build_lut()
+        self.assertEqual(int(lut[ord("L")]), 4)
+        self.assertEqual(self.mod.make_batches(self.mod.np.array([10, 20, 30]), 64, 8), [(0, 2), (2, 3)])
 
 
 if __name__ == "__main__":

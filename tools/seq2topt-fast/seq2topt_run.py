@@ -10,6 +10,7 @@ Needs torch and fair-esm (the Seq2Topt environment) and the authors' code direct
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import sys
 import time
@@ -129,6 +130,8 @@ def main() -> int:
     parser.add_argument("--token-budget", type=int, default=0, help="max B*(Lmax+2) tokens per batch (0 = 16384 GPU / 2048 CPU)")
     parser.add_argument("--max-batch", type=int, default=256, help="max sequences per batch")
     parser.add_argument("--precision", choices=("fp32", "fp16", "bf16"), default="fp32")
+    parser.add_argument("--cpu", action="store_true", help="force CPU execution")
+    parser.add_argument("--threads", type=int, default=0, help="CPU threads for torch (0 = PyTorch/OMP default)")
     args = parser.parse_args()
 
     t0 = time.time()
@@ -140,7 +143,8 @@ def main() -> int:
         sys.path.insert(0, str(args.code))
         from model import MultiAttModel
 
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        use_cuda = (not args.cpu) and torch.cuda.is_available()
+        device = torch.device("cuda" if use_cuda else "cpu")
         if device.type == "cuda":
             amp_dtype = (
                 torch.float16 if args.precision == "fp16"
@@ -149,7 +153,10 @@ def main() -> int:
             )
             token_budget = args.token_budget or 16384
         else:
-            amp_dtype = None
+            if args.threads > 0:
+                torch.set_num_threads(args.threads)
+            cpu_bf16 = hasattr(torch.ops.mkldnn, "_is_mkldnn_bf16_supported") and torch.ops.mkldnn._is_mkldnn_bf16_supported()
+            amp_dtype = torch.bfloat16 if (args.precision == "bf16" and cpu_bf16) else None
             token_budget = args.token_budget or 2048
 
         head = MultiAttModel(EMB_DIM, WINDOW, N_HEAD, N_RD).to(device)
@@ -183,13 +190,19 @@ def main() -> int:
                 [len(seq) + 2 for _, seq in batch], dtype=torch.int64, device=device
             )
             try:
-                with torch.autocast("cuda", dtype=amp_dtype or torch.float32, enabled=amp_dtype is not None):
+                amp_ctx = (
+                    torch.autocast(device.type, dtype=amp_dtype)
+                    if amp_dtype is not None
+                    else contextlib.nullcontext()
+                )
+                with amp_ctx:
                     layer6 = encode_esm2_sdpa(encoder, tokens)
                 values = forward_head_masked(head, layer6.float().transpose(1, 2), valid_lens)
             except torch.cuda.OutOfMemoryError:
                 if j - i == 1:
                     raise
-                torch.cuda.empty_cache()
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
                 mid = (i + j) // 2
                 run_slice(i, mid)
                 run_slice(mid, j)

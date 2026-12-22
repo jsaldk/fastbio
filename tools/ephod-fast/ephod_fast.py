@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # ruff: noqa: E402, E741  (env vars must be set before importing torch)
-"""Fast EpHod pHopt inference, drop-in for the run_ephod_tasklist.slurm pipeline
+"""Fast EpHod pHopt inference, drop-in for upstream EpHod
 (sanitise -> length sort -> ephod/predict.py --batch_size 32).
 
 Same ESM-1v + RLAT weights and head code; differences are plumbing only:
@@ -205,7 +205,8 @@ def _load_rlat_fast(device):
 
     stub = models.EpHodModel.__new__(models.EpHodModel)
     stub.device = str(device)
-    return stub.load_RLAT_model().module.eval()
+    rlat = stub.load_RLAT_model()
+    return (rlat.module if hasattr(rlat, "module") else rlat).eval()
 
 
 def prepare_fused_esm1v(esm_model):
@@ -245,9 +246,11 @@ def cast_fused_esm1v(esm_model, fused_layers, dtype):
 def load_model(precision, device):
     import torch
 
-    dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}.get(precision, torch.float32)
-    if device.type != "cuda":
-        dtype = torch.float32
+    if device.type == "cuda":
+        dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}.get(precision, torch.float32)
+    else:
+        cpu_bf16 = hasattr(torch.ops.mkldnn, "_is_mkldnn_bf16_supported") and torch.ops.mkldnn._is_mkldnn_bf16_supported()
+        dtype = torch.bfloat16 if (precision == "bf16" and cpu_bf16) else torch.float32
     esm_model, alphabet = _load_esm1v_fast(dtype, device)
     fused_layers = prepare_fused_esm1v(esm_model)
     rlat = _load_rlat_fast(device)
@@ -321,17 +324,20 @@ def main():
     ap.add_argument("--fasta", required=True, help="raw chunk FASTA (sanitised in-process like the runner)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--precision", choices=("fp16", "bf16", "tf32", "fp32"), default="fp16")
-    ap.add_argument("--token-budget", type=int, default=65536, help="max B*(Lmax+3) tokens per batch")
+    ap.add_argument("--token-budget", type=int, default=0, help="max B*(Lmax+3) tokens per batch (0 = 65536 GPU / 4096 CPU)")
     ap.add_argument("--max-batch", type=int, default=512)
     ap.add_argument("--compile", type=int, default=0, help="torch.compile the ESM trunk (static bucketed shapes)")
     ap.add_argument("--ref-batch-size", type=int, default=32, help="vendor batch size to emulate (0 = off)")
     ap.add_argument("--cpu", action="store_true", help="force CPU execution (for parity tests)")
+    ap.add_argument("--threads", type=int, default=0, help="CPU threads for torch (0 = PyTorch/OMP default)")
     args = ap.parse_args()
 
     t0 = time.time()
     device = torch.device("cpu" if args.cpu or not torch.cuda.is_available() else "cuda")
     if device.type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = args.precision == "tf32"
+    elif args.threads > 0:
+        torch.set_num_threads(args.threads)
     keys, seqs = read_sanitised(args.fasta)
     n = len(keys)
     full = np.fromiter((len(s) for s in seqs), np.int64, n)
@@ -366,9 +372,11 @@ def main():
         torch.cuda.synchronize()
     t_load = time.time() - t1
 
-    batches = make_batches(u_lens, args.token_budget, args.max_batch, bucket)
+    token_budget = args.token_budget if args.token_budget > 0 else (65536 if device.type == "cuda" else 4096)
+    actual_prec = {torch.float16: "fp16", torch.bfloat16: "bf16", torch.float32: "fp32"}[dtype]
+    batches = make_batches(u_lens, token_budget, args.max_batch, bucket)
     print(f"parsed {n} seqs ({u_n} unique) in {t_parse:.2f}s; model load {t_load:.2f}s; {len(batches)} batches "
-          f"(budget={args.token_budget}, precision={args.precision}, compile={args.compile}, "
+          f"(budget={token_budget}, device={device}, precision={actual_prec}, compile={args.compile}, "
           f"ref_bs={args.ref_batch_size})", flush=True)
 
     # Double-buffered pinned host pool with H2D events: avoids per-batch cudaHostAlloc syncs
@@ -399,7 +407,7 @@ def main():
         # bos + L + eos + 1 pad slot, capped at ESM's 1024 positions (len-1022 rows never get a slot)
         W = width(u_lens[j - 1], bucket)
         # compile: pad the row count to the bucket's full batch so each width compiles once
-        R = max(j - i, min(args.max_batch, args.token_budget // W)) if fixed_rows else j - i
+        R = max(j - i, min(args.max_batch, token_budget // W)) if fixed_rows else j - i
         tok_np, tok_pin, slot = get_tok_host(R, W)
         tok_np[:, 0] = alphabet.cls_idx
         for r, k in enumerate(range(i, j)):
@@ -412,8 +420,8 @@ def main():
             pin_events[slot].record()
         else:
             tok = torch.from_numpy(tok_np).to(device)
-        ln = torch.from_numpy(u_lens[i:j]).to(device, non_blocking=True)
-        ps = torch.from_numpy(u_pad[i:j]).to(device, non_blocking=True)
+        ln = torch.from_numpy(u_lens[i:j]).to(device, non_blocking=(device.type == "cuda"))
+        ps = torch.from_numpy(u_pad[i:j]).to(device, non_blocking=(device.type == "cuda"))
         try:
             emb = trunk[0](tok)[: j - i]
         except torch.cuda.OutOfMemoryError:

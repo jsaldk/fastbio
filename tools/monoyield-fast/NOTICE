@@ -1,0 +1,7 @@
+monoyield-fast (derived from tsubo-lab/monoyield-predictor)
+Copyright 2026 Kotaro Tsuboyama and Selena Setsu
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+No pretrained weights are distributed in this repository.
+Note: User-supplied ESMC-6B weights obtained from EvolutionaryScale are subject
+to the EvolutionaryScale Cambrian Open License (non-commercial).

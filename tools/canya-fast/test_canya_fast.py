@@ -45,6 +45,9 @@ class CanyaFastTest(unittest.TestCase):
 
     def _check_contract(self):
         self.assertEqual(self.mod.WINDOW, 20)
+        src = (HERE / "canya_run.py").read_text(encoding="utf-8")
+        self.assertIn("--cpu", src)
+        self.assertIn("--threads", src)
 
 
 if __name__ == "__main__":

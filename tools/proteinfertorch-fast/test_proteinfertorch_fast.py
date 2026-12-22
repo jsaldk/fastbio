@@ -45,6 +45,18 @@ class ProteinfertorchFastTest(unittest.TestCase):
 
     def _check_contract(self):
         self.assertTrue(callable(self.mod.main))
+        src = (HERE / "proteinfertorch_ec_fast.py").read_text(encoding="utf-8")
+        self.assertIn("--cpu", src)
+        self.assertIn("--threads", src)
+        import torch
+        m = self.mod.FastProteInfer(num_labels=8, input_channels=20, output_channels=16, num_resnet_blocks=1).eval()
+        x = torch.zeros((2, 20, 12), dtype=torch.float32)
+        lens = torch.tensor([10, 6], dtype=torch.int64)
+        pad = torch.arange(12)[None, :] >= lens[:, None]
+        with torch.inference_mode():
+            out = m(x, lens, pad.unsqueeze(1))
+        self.assertEqual(tuple(out.shape), (2, 8))
+        self.assertTrue(torch.isfinite(out).all())
 
 
 if __name__ == "__main__":

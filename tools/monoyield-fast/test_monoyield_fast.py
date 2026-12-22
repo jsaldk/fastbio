@@ -45,6 +45,17 @@ class MonoyieldFastTest(unittest.TestCase):
 
     def _check_contract(self):
         self.assertTrue(callable(self.mod.main))
+        src = (HERE / "monoyield_fast.py").read_text(encoding="utf-8")
+        self.assertIn("--cpu", src)
+        self.assertIn("--threads", src)
+        import torch
+        self.assertFalse(self.mod._can_use_flash_attn(torch.device("cpu"), torch.float32))
+        ids, pad_id, special = self.mod._tokenize_esmc_fast(["ACDE"], 16, "biohub/ESMC-6B", None)
+        self.assertEqual(len(ids), 1)
+        self.assertEqual(int(ids[0][0]), 0)
+        self.assertEqual(int(ids[0][-1]), 2)
+        self.assertEqual(pad_id, 1)
+        self.assertIn(0, special)
 
 
 if __name__ == "__main__":

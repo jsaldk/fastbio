@@ -2,7 +2,7 @@
 
 > **Original Tool Credit:** This integration is an **opt-in experimental** verification consumer for [`gelnesr/openmm-opt`](https://github.com/gelnesr/openmm-opt) (Gina El Nesr, Coffee-Ware License Rev 1; derived in part from `colabfold-cuda` by Sergey Ovchinnikov, Beer-Ware License Rev 42) running against OpenMM 8.4 and MIT-licensed DHFR (`5dfr`) fixtures. All scientific and kernel credit belongs to the original authors.
 
-**Status: Opt-In Experimental Only** — no global install, no autoload hook in stock environments, no production switch, and no charge against Kermix C1.
+**Status: Opt-In Experimental Only** — no global install, no autoload hook in stock environments, and no production switch.
 
 ## Entry Point
 
@@ -34,8 +34,8 @@ wrappers/openmm-opt-verify \
    - Tethered `CustomExternalForce` workflows
    - Non-PME / `LJPME` and out-of-scope custom-force workflows
 7. **Preserved consumer limits:**
-   - **Kermix (`enzyme-radar#68#issuecomment-7836267177`):** orthorhombic rectangular `62–109 Å` AMBER/TIP3P mixed-precision opt-in trials only (`eligible_for_attachment=false`, no charge against Kermix C1).
-   - **PocketAtlas (`enzyme-radar#68#issuecomment-7838644470`):** narrow opt-in mixed-precision NVT probe only (`automatic_release=false`, `promotion=false`), preserving the **two `dhfr_cubic` occupancy misses** (seeds `71` and `197`: `max_occupancy_delta 0.267–0.367` on a 60-frame / 3.0 ps window vs stock-vs-stock `0.217` median / `0.250` max; force and energy gates pass).
+   - **Orthorhombic box guard (`--orthorhombic-box-guard`):** orthorhombic rectangular `62–109 Å` AMBER/TIP3P mixed-precision opt-in trials only (`eligible_for_attachment=false`).
+   - **NVT occupancy probe limits:** narrow opt-in mixed-precision NVT probe only (`automatic_release=false`, `promotion=false`), preserving the **two `dhfr_cubic` occupancy misses** (seeds `71` and `197`: `max_occupancy_delta 0.267–0.367` on a 60-frame / 3.0 ps window vs stock-vs-stock `0.217` median / `0.250` max; force and energy gates pass).
 
 ## Matched native NVT comparison
 

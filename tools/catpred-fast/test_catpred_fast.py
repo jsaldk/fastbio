@@ -45,6 +45,10 @@ class CatpredFastTest(unittest.TestCase):
 
     def _check_contract(self):
         self.assertTrue(callable(self.mod.main))
+        src = (HERE / "catpred_fast.py").read_text(encoding="utf-8")
+        self.assertIn("--cpu", src)
+        self.assertIn("--threads", src)
+        self.assertEqual(self.mod.make_batches_desc([100, 90, 50], 256, 32), [(0, 2), (2, 3)])
 
 
 if __name__ == "__main__":

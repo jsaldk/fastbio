@@ -14,7 +14,7 @@ Measured on representative enzyme panels (100–300 sequences, mean ~441–444 a
 | Mode | Speedup | Time (Before → After) | Memory / VRAM (Before → After) | Parity |
 | :--- | :--- | :--- | :--- | :--- |
 | **GPU** (NVIDIA L4, 300 enzymes) | **>300×** vs ONNX CPU-fallback | `10.55 s` warm / `18.9 s` cold (`13.5 s` inf, `1.8 s` load) | `2.4 GiB` peak VRAM | Exact distilled ESM-1b parity |
-| **CPU** (auto FP32 fallback) | Fallback verified | `n/r` | `0.00 GiB` VRAM | Exact FP32 |
+| **CPU** (`--cpu --threads 16`, EPYC 7452, 20 enzymes, mean 411 aa) | Auto FP32 fallback (budget `4096`, `2.14×` faster than 32k budget) | `47.76 s` total (`40.08 s` inf, `2.39 s/seq`; `67.9×` slower than L4 warm) | `4.21 GiB` RSS (`0.00 GiB` VRAM) | Exact FP32 (`6.3e-3` sol / `1.6e-2` usa vs ORT INT8) |
 
 ## Drop-In Usage
 

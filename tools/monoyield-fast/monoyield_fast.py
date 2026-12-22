@@ -939,6 +939,8 @@ def main() -> int:
     parser.add_argument("--max-length", type=int, default=512)
     parser.add_argument("--token-budget", type=int, default=16384)
     parser.add_argument("--max-batch", type=int, default=32)
+    parser.add_argument("--cpu", action="store_true", help="force CPU execution")
+    parser.add_argument("--threads", type=int, default=0, help="CPU threads for torch (0 = PyTorch/OMP default)")
     args = parser.parse_args()
 
     t_total0 = time.perf_counter()
@@ -949,12 +951,18 @@ def main() -> int:
         t_imp0 = time.perf_counter()
         import torch
 
-        device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-        dtype = torch.bfloat16 if (args.dtype == "bfloat16" and device.type == "cuda") else torch.float32
+        use_cuda = (not args.cpu) and torch.cuda.is_available()
+        device = torch.device("cuda:0" if use_cuda else "cpu")
         if device.type == "cuda":
+            dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float32
             torch.cuda.set_device(device)
             torch.empty(0, device=device)
             torch.cuda.reset_peak_memory_stats(device)
+        else:
+            if args.threads > 0:
+                torch.set_num_threads(args.threads)
+            cpu_bf16 = hasattr(torch.ops.mkldnn, "_is_mkldnn_bf16_supported") and torch.ops.mkldnn._is_mkldnn_bf16_supported()
+            dtype = torch.bfloat16 if (args.dtype == "bfloat16" and cpu_bf16) else torch.float32
         t_imp = time.perf_counter() - t_imp0
 
         model_dir = str(args.tool / "weights" / "esmc_monoyield")
@@ -1061,8 +1069,8 @@ def main() -> int:
             rows.append([key, mean_v, sd_v, 10.0 ** mean_v])
 
         print(
-            f"[monoyield_fast] unique={len(unique_seqs)} batches={len(batch_ranges)} attn={'flash2' if use_flash else 'sdpa'} "
-            f"rope={_rope_mode() if use_flash else 'sdpa'} lockstep_k={k_folds} dtype={args.dtype} "
+            f"[monoyield_fast] unique={len(unique_seqs)} batches={len(batch_ranges)} device={device} attn={'flash2' if use_flash else 'sdpa'} "
+            f"rope={_rope_mode() if use_flash else 'sdpa'} lockstep_k={k_folds} dtype={str(dtype).split('.')[-1]} "
             f"import={t_imp:.2f}s load={t_load:.2f}s infer={t_inf:.2f}s "
             f"total={time.perf_counter() - t_total0:.2f}s peak_vram={peak_gib:.2f}GiB",
             file=sys.stderr,

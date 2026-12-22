@@ -14,7 +14,7 @@ pub struct Pocket {
 }
 
 /// Exact UPGMA (`AgglomerativeClustering(n_clusters=None, distance_threshold=15.0, linkage='average')`)
-/// matching upstream GrASP `site_metrics.py` & PocketAtlas `cluster_grasp_surface_atoms`.
+/// matching upstream GrASP `site_metrics.py`.
 pub fn cluster_agglomerative(
     coords: &[[f32; 3]],
     probs: &[f32],

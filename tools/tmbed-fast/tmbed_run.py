@@ -547,7 +547,8 @@ def _embed_native(encoder, sequences: list[str], device, on_cpu: set[str] | None
     try:
         hidden = encoder.embed(sequences).float().to(device)
     finally:
-        encoder.to_cuda()
+        if device.type == "cuda":
+            encoder.to_cuda()
     if on_cpu is not None:
         on_cpu.update(sequences)
     return hidden
@@ -560,7 +561,13 @@ def embed(encoder, sequences: list[str], device, on_cpu: set[str] | None = None)
     return _embed_native(encoder, sequences, device, on_cpu).float()
 
 
-def _embed_missing_native(missing: list[str], binary: str, use_gpu: bool, cache: EmbeddingCache | None) -> dict:
+def _embed_missing_native(
+    missing: list[str],
+    binary: str,
+    use_gpu: bool,
+    cache: EmbeddingCache | None,
+    threads: int | None = None,
+) -> dict:
     """Embed missing sequences with native Rust+C+CUDA catapro-fast (`--per-residue --out-dtype fp16`).
 
     Uses safe numeric FASTA IDs (`>s0`..`>sN-1`) in a private temp directory and verifies exact shape,
@@ -592,7 +599,8 @@ def _embed_missing_native(missing: list[str], binary: str, use_gpu: bool, cache:
             "--max-tokens", max_tokens,
         ]
         if not use_gpu:
-            cmd.extend(["--threads", str(max(1, min(os.cpu_count() or 4, 16)))])
+            n_thr = threads if (threads and threads > 0) else max(1, min(os.cpu_count() or 4, 16))
+            cmd.extend(["--threads", str(n_thr)])
         t_inf0 = time.perf_counter()
         proc = subprocess.run(cmd, capture_output=True, text=True)
         t_inf = time.perf_counter() - t_inf0
@@ -624,7 +632,13 @@ def _embed_missing_native(missing: list[str], binary: str, use_gpu: bool, cache:
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
-def embed_all(sequences: list[str], model_dir: str, cache: EmbeddingCache | None) -> dict:
+def embed_all(
+    sequences: list[str],
+    model_dir: str,
+    cache: EmbeddingCache | None,
+    use_gpu: bool | None = None,
+    threads: int | None = None,
+) -> dict:
     """{encoder_input(s): (len(s), 1024) CPU tensor} for every sequence, float16 unless it had to be embedded on the
     CPU. Cache hits are read in parallel; misses use native catapro-fast when enabled and available, else fall back
     to FastProtT5Encoder without polluting the native cache recipe."""
@@ -651,14 +665,16 @@ def embed_all(sequences: list[str], model_dir: str, cache: EmbeddingCache | None
     if not missing:
         return table
 
-    gpu = torch.cuda.is_available()
+    gpu = torch.cuda.is_available() if use_gpu is None else (bool(use_gpu) and torch.cuda.is_available())
+    if not gpu and threads and threads > 0:
+        torch.set_num_threads(threads)
     native_bin = _native_prott5_bin()
     native_failed = False
     if native_bin is not None:
         if gpu and torch.cuda.is_initialized():
             torch.cuda.empty_cache()
         try:
-            native_table = _embed_missing_native(missing, native_bin, gpu, cache)
+            native_table = _embed_missing_native(missing, native_bin, gpu, cache, threads=threads)
             table.update(native_table)
             return table
         except (OSError, subprocess.CalledProcessError, ValueError, FileNotFoundError) as exc:
@@ -674,8 +690,9 @@ def embed_all(sequences: list[str], model_dir: str, cache: EmbeddingCache | None
     t_load = time.perf_counter() - t_load0
 
     on_cpu: set[str] = set()
-    tf32 = torch.backends.cuda.matmul.allow_tf32
-    torch.backends.cuda.matmul.allow_tf32 = ENCODER_TF32
+    tf32 = torch.backends.cuda.matmul.allow_tf32 if gpu else False
+    if gpu:
+        torch.backends.cuda.matmul.allow_tf32 = ENCODER_TF32
     # Never write PyTorch fallback tensors into a fp16_catapro_native cache entry.
     allow_cache_write = cache is not None and gpu and not native_failed
     writer_pool = ThreadPoolExecutor(max_workers=4) if allow_cache_write else None
@@ -699,7 +716,8 @@ def embed_all(sequences: list[str], model_dir: str, cache: EmbeddingCache | None
     finally:
         if writer_pool is not None:
             writer_pool.shutdown(wait=True)
-        torch.backends.cuda.matmul.allow_tf32 = tf32
+        if gpu:
+            torch.backends.cuda.matmul.allow_tf32 = tf32
     t_inf = time.perf_counter() - t_inf0
     del encoder
     if gpu:
@@ -707,6 +725,8 @@ def embed_all(sequences: list[str], model_dir: str, cache: EmbeddingCache | None
              f"peak GPU memory {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB allocated, "
              f"{torch.cuda.max_memory_reserved() / 2**30:.2f} GiB reserved")
         torch.cuda.empty_cache()
+    else:
+        warn(f"fast prott5 (cpu) load={t_load:.2f}s infer={t_inf:.2f}s total={time.perf_counter() - t0:.2f}s")
     return table
 
 
@@ -715,11 +735,12 @@ class TableEncoder:
     shape T5Encoder.embed returns, padded with zeros to the longest sequence plus the </s> position. Transfers in
     fp16 when available (TMbed casts to float32 on GPU straight away)."""
 
-    def __init__(self, table: dict):
+    def __init__(self, table: dict, use_gpu: bool | None = None):
         import torch
 
         self.table = table
-        self.device_ = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        gpu = torch.cuda.is_available() if use_gpu is None else (bool(use_gpu) and torch.cuda.is_available())
+        self.device_ = torch.device("cuda" if gpu else "cpu")
 
     def device(self):
         return self.device_
@@ -744,20 +765,31 @@ class TableEncoder:
         pass
 
 
-def predict(query: Path, predicted: Path, model_dir: str, cache: EmbeddingCache | None) -> None:
+def predict(
+    query: Path,
+    predicted: Path,
+    model_dir: str,
+    cache: EmbeddingCache | None,
+    use_gpu: bool | None = None,
+    threads: int | None = None,
+) -> None:
     """`tmbed predict -f QUERY -p PREDICTED --out-format 0`, run in this process with ProtT5 embeddings from
     embed_all. Everything after the encoder is TMbed's own code."""
     import torch
     from tmbed import tmbed as upstream
     from tmbed.utils import OutFmt
 
-    table = embed_all([seq for _, seq in read_fasta(query)], model_dir, cache)
-    upstream.load_encoder = lambda use_gpu, model_path: TableEncoder(table)
+    gpu = torch.cuda.is_available() if use_gpu is None else (bool(use_gpu) and torch.cuda.is_available())
+    n_threads = threads if (threads and threads > 0) else min(os.cpu_count() or 4, 16)
+    if not gpu:
+        torch.set_num_threads(n_threads)
+    table = embed_all([seq for _, seq in read_fasta(query)], model_dir, cache, use_gpu=gpu, threads=n_threads)
+    upstream.load_encoder = lambda _use_gpu, _model_path: TableEncoder(table, use_gpu=gpu)
     with torch.inference_mode():
         upstream.predict(fasta_file=query, embeddings_file=None, output_file=predicted, out_format=OutFmt.F0,
-                         batch_size=BATCH_SIZE, use_gpu=True, cpu_fallback=True, num_threads=os.cpu_count(),
+                         batch_size=BATCH_SIZE, use_gpu=gpu, cpu_fallback=True, num_threads=n_threads,
                          model_path=None)
-    if torch.cuda.is_available():
+    if gpu:
         warn(f"peak GPU memory after TMbed {torch.cuda.max_memory_reserved() / 2**30:.2f} GiB reserved")
 
 
@@ -768,6 +800,8 @@ def main() -> int:
     parser.add_argument("--model-dir", required=True, help="directory holding the ProtT5 half-precision encoder")
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--cpu", action="store_true", help="force CPU execution")
+    parser.add_argument("--threads", type=int, default=0, help="CPU threads for ProtT5/TMbed (0 = auto capped <=16)")
     args = parser.parse_args()
 
     records = [(key, seq) for key, seq in read_fasta(args.fasta) if seq]
@@ -777,10 +811,20 @@ def main() -> int:
         query, predicted = args.work / "query.fasta", args.work / "predictions.3line"
         query.write_text("".join(f">{key}\n{seq}\n" for key, seq in records))
         if args.tmbed:
-            subprocess.run([*args.tmbed.split(), "predict", "-f", str(query), "-p", str(predicted), "--out-format",
-                            "0", "--model-dir", args.model_dir], check=True)
+            cmd = [*args.tmbed.split(), "predict", "-f", str(query), "-p", str(predicted), "--out-format",
+                   "0", "--model-dir", args.model_dir]
+            if args.cpu:
+                cmd.append("--no-use-gpu")
+            subprocess.run(cmd, check=True)
         else:
-            predict(query, predicted, args.model_dir, cache_from_env(args.model_dir))
+            predict(
+                query,
+                predicted,
+                args.model_dir,
+                cache_from_env(args.model_dir),
+                use_gpu=not args.cpu,
+                threads=(args.threads or None),
+            )
         lines = predicted.read_text().splitlines()
         for header, _, prediction in zip(lines[0::3], lines[1::3], lines[2::3]):
             labels[header[1:].split()[0]] = prediction

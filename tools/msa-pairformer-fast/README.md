@@ -2,7 +2,7 @@
 
 > **Original Authors & License**
 >
-> Based on **MSA-Pairformer** by Yo Akiyama et al. (<https://github.com/yoakiyama/MSA-Pairformer>), licensed under the **Modified MIT License**.
+> Based on **MSA-Pairformer** by Yo Akiyama et al. (<https://github.com/yoakiyama/MSA_Pairformer>), licensed under the **Modified MIT License**.
 >
 > *This native implementation is provided purely for convenience and runtime speed — all scientific credit belongs to the original authors 🙏. Please cite their paper!*
 

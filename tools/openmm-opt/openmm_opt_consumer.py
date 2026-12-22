@@ -5,8 +5,7 @@ Zero third-party dependencies beyond the Python standard library. Spawns fresh
 isolated subprocesses against caller-supplied --stock-python and --opt-python
 interpreters without modifying stock environments or installing autoload hooks.
 
-Enforces Kermix (#68#issuecomment-7836267177) and PocketAtlas
-(#68#issuecomment-7838644470) scope limits:
+Enforces strict experimental opt-in scope limits:
   - Explicit opt-in required (--allow-experimental-openmm-opt or
     FASTBIO_EXPERIMENTAL_OPENMM_OPT=1).
   - Triclinic double-precision workflows refused (keep on stock).
@@ -46,7 +45,6 @@ SCOPE_LIMITS: dict[str, Any] = {
     "production_switch": False,
     "autoload_in_stock": False,
     "global_install": False,
-    "charge_against_kermix_c1": False,
     "upstream_pin": UPSTREAM_PIN,
     "stock_only_workflows": [
         "triclinic_double_precision",
@@ -54,15 +52,12 @@ SCOPE_LIMITS: dict[str, Any] = {
         "non_pme_or_ljpme",
         "out_of_scope_custom_forces",
     ],
-    "kermix_scope": {
-        "ref": "enzyme-radar#68#issuecomment-7836267177",
+    "orthorhombic_box_scope": {
         "qualified_box": "orthorhombic_rectangular_62_to_109_angstrom",
         "forcefield_precision": "AMBER/TIP3P mixed precision opt-in trials only",
         "eligible_for_attachment": False,
-        "charge_against_c1": False,
     },
-    "pocketatlas_scope": {
-        "ref": "enzyme-radar#68#issuecomment-7838644470",
+    "nvt_occupancy_scope": {
         "qualified_probe": "narrow opt-in mixed-precision NVT probe only",
         "automatic_release": False,
         "promotion": False,
@@ -110,7 +105,7 @@ def validate_scope(
     tethered: bool,
     out_of_scope: bool,
     nonbonded_method: str,
-    kermix_box_guard: bool = False,
+    orthorhombic_box_guard: bool = False,
     box_lengths_angstrom: tuple[float, float, float] | None = None,
 ) -> tuple[bool, str | None]:
     if not cases or not set(cases) <= {"dhfr_cubic", "dhfr_triclinic"}:
@@ -125,7 +120,7 @@ def validate_scope(
     if tethered:
         return (
             False,
-            "tethered CustomExternalForce workflows are stock-only per PocketAtlas/Kermix scope limits",
+            "tethered CustomExternalForce workflows are stock-only per opt-in scope limits",
         )
     if out_of_scope:
         return (
@@ -138,11 +133,11 @@ def validate_scope(
             False,
             "triclinic double-precision workflows are stock-only (2 upstream parity_dodec subtests flagged)",
         )
-    if kermix_box_guard and box_lengths_angstrom is not None:
+    if orthorhombic_box_guard and box_lengths_angstrom is not None:
         if any(not (62.0 <= L <= 109.0) for L in box_lengths_angstrom):
             return (
                 False,
-                f"box lengths {box_lengths_angstrom} Å outside Kermix orthorhombic 62-109 Å guard",
+                f"box lengths {box_lengths_angstrom} Å outside orthorhombic 62-109 Å guard",
             )
     return True, None
 
@@ -150,7 +145,7 @@ def validate_scope(
 def validate_arm_stderr(arm: str, stderr_text: str) -> tuple[bool, list[str], bool]:
     """Return (ok, unexpected_lines, fallback_detected).
 
-    Per PocketAtlas #7838644470:
+    Stderr contract:
       - stock / disabled / prolate require empty stderr.
       - pme allows ONLY lines matching PME_BANNER_RE.
     """
@@ -582,7 +577,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--nonbonded-method", default="PME")
     ap.add_argument("--tethered", action="store_true", help="Flag tethered CustomExternalForce workflow (fails closed).")
     ap.add_argument("--out-of-scope", action="store_true", help="Flag out-of-scope workflow (fails closed).")
-    ap.add_argument("--kermix-box-guard", action="store_true", help="Enforce Kermix 62-109 A orthorhombic box guard.")
+    ap.add_argument("--orthorhombic-box-guard", action="store_true", help="Enforce 62-109 A orthorhombic box guard.")
     ap.add_argument("--warmup-steps", type=int, default=200)
     ap.add_argument("--steps", type=int, default=2000)
     ap.add_argument("--nve-steps", type=int, default=2000)
@@ -607,7 +602,7 @@ def main(argv: list[str] | None = None) -> int:
         tethered=args.tethered,
         out_of_scope=args.out_of_scope,
         nonbonded_method=args.nonbonded_method,
-        kermix_box_guard=args.kermix_box_guard,
+        orthorhombic_box_guard=args.orthorhombic_box_guard,
     )
     if args.compare_native_nvt and (cases != ["dhfr_cubic"] or args.precision != "mixed"
                                     or args.warmup_steps < 1 or args.steps < 1):

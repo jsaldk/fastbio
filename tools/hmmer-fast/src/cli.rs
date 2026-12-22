@@ -111,7 +111,7 @@ pub fn parse(prog: &str, argv0: &str, args: &[String]) -> Parsed {
             "--info" => info = true,
             "-o" => o.o = Some(val(&mut i)),
             "--tblout" => o.tblout = Some(val(&mut i)),
-            "--domtblout" => o.domtblout = Some(val(&mut i)),
+            "--domtblout" | "--domtbl" => o.domtblout = Some(val(&mut i)),
             "--acc" => o.acc = true,
             "--noali" => o.noali = true,
             "--notextw" => o.notextw = true,

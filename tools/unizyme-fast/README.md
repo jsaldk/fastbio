@@ -15,7 +15,7 @@ Measured on representative enzyme panels (100–300 sequences, mean ~441–444 a
 | :--- | :--- | :--- | :--- | :--- |
 | **GPU** (NVIDIA L4, native `catapro-fast` ProtT5-XL, 25 PDBs) | **2.13×** vs Flex (`12.41 s` cached) | `32.39 s → 15.18 s` | `4.24 → 3.16 GiB` head (`3.67 GiB` embed) | `r ≥ 0.99999977`, `tm_max=0.013 °C` |
 | **GPU** (NVIDIA L4, PyTorch FlexAttention, 30 PDBs) | **1.40×** vs SDPA | `27.17 s → 19.36 s` | `6.48 → 4.00 GiB` VRAM | `tm_max=0.0138 °C`, `pH/sol=0.0012` |
-| **CPU** (auto fallback) | Fallback verified | `n/r` | `0.00 GiB` VRAM | Exact |
+| **CPU** (`--cpu --threads 16`, EPYC 7452, 9 PDBs, mean 177 aa) | CPU DSSP/coord + native `catapro-fast` ProtT5 + GraphOptima GNN | `21.79 s` total (`7.06 s` feat + `7.29 s` ProtT5 + `1.03 s` GNN, `2.42 s/PDB`; `~4.0×` vs L4 on shorter PDBs) | `7.35 GiB` RSS (`0.00 GiB` VRAM) | `9/9` finite; native vs PyTorch CPU `pH≤6.8e-5`, `Tm≤1.3e-4` |
 
 ## Drop-In Usage
 

@@ -21,6 +21,7 @@ description) sorted stably by sequence_id, and optional EC FASTA (input order) w
 """
 import argparse
 import collections
+import contextlib
 import csv
 import json
 import os
@@ -276,6 +277,7 @@ def main():
     ap.add_argument("--cudnn-benchmark", type=int, default=0)
     ap.add_argument("--limit", type=int, default=0, help="debug: only first N records")
     ap.add_argument("--cpu", action="store_true", help="force CPU execution (for parity tests)")
+    ap.add_argument("--threads", type=int, default=0, help="CPU threads for torch (0 = PyTorch/OMP default)")
     args = ap.parse_args()
 
     t0 = time.time()
@@ -284,6 +286,8 @@ def main():
     model_dtype = torch.float16 if use_cuda else torch.float32
     if use_cuda:
         torch.backends.cudnn.benchmark = bool(args.cudnn_benchmark)
+    elif args.threads > 0:
+        torch.set_num_threads(args.threads)
 
     with open(args.vocabulary_path, "r") as fh:
         vocab = json.load(fh)
@@ -344,7 +348,8 @@ def main():
 
     best_i, best_p = [], []
     t1 = time.time()
-    with torch.inference_mode(), torch.amp.autocast(device_type="cuda", dtype=torch.float16, enabled=use_cuda):
+    amp_ctx = torch.amp.autocast(device_type="cuda", dtype=torch.float16) if use_cuda else contextlib.nullcontext()
+    with torch.inference_mode(), amp_ctx:
         for i, j, L in batches:
             s, ln = starts_d[i:j], lens_d[i:j]
             ar = torch.arange(L, device=dev)

@@ -76,15 +76,26 @@ def main() -> int:
     parser.add_argument("--model-dir", required=True, help="directory holding the ProtT5 half-precision encoder")
     parser.add_argument("--checkpoint", type=Path, required=True, help="Light Attention checkpoint.pt")
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--cpu", action="store_true", help="force CPU execution")
+    parser.add_argument("--threads", type=int, default=0, help="CPU threads for ProtT5/torch (0 = auto)")
     args = parser.parse_args()
 
     all_records = read_fasta(args.fasta)
     records = [(k, s) for k, s in all_records if s]
     probabilities: dict[str, list[float]] = {}
     if records:
-        table = embed_all([s for _, s in records], args.model_dir, cache_from_env(args.model_dir))
+        use_cuda = (not args.cpu) and torch.cuda.is_available()
+        device = torch.device("cuda" if use_cuda else "cpu")
+        if device.type == "cpu" and args.threads > 0:
+            torch.set_num_threads(args.threads)
+        table = embed_all(
+            [s for _, s in records],
+            args.model_dir,
+            cache_from_env(args.model_dir),
+            use_gpu=use_cuda,
+            threads=(args.threads or None),
+        )
 
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         model = LightAttention()
         state = torch.load(args.checkpoint, map_location="cpu", weights_only=False)["model_state_dict"]
         model.load_state_dict(state)
