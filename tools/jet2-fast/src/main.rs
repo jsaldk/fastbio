@@ -1,9 +1,10 @@
 use std::env;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process;
 use std::time::Instant;
 
-use jet2_fast::jet::{run_jet, write_jet_res, JetConfig};
+use jet2_fast::jet::{run_jet, write_jet_res, JetConfig, JetResult};
 use jet2_fast::msa::{filter_and_bin, read_msa};
 
 fn print_usage() {
@@ -24,6 +25,9 @@ fn print_usage() {
          \x20 --max-coverage <FLOAT>  Maximum trace coverage fraction (default: 0.99999)\n\
          \x20 --freq-cutoff <FLOAT>   Minimum frequency cutoff (default: 0.0)\n\
          \x20 --chain <ID>            Chain identifier column value (default: A)\n\
+         \x20 --cuda-pairs            Offload batched BLOSUM62 pairs (CUDA build)\n\
+         \x20 --trace-bits <FILE>     Save exact traces to a new file for parity testing\n\
+         \x20 --benchmark-warm <N>    Repeat scoring N times after parity run (requires --trace-bits)\n\
          \x20 --verbose               Print stage timings and pool stats to stderr\n\
          \x20 -h, --help              Print help\n\
          \x20 -v, --version           Print version"
@@ -43,6 +47,21 @@ fn default_threads() -> usize {
         .unwrap_or(1)
 }
 
+// An explicit parity run also captures differences hidden by .res truncation.
+fn trace_bits(res: &JetResult) -> Vec<u8> {
+    let mut bits = b"JET2BIT1".to_vec();
+    bits.extend_from_slice(&(res.query_ungapped.len() as u64).to_le_bytes());
+    bits.extend_from_slice(&(res.traces.len() as u64).to_le_bytes());
+    for xs in [&res.pc, &res.tr, &res.freq, &res.trace_max]
+        .into_iter().chain(res.traces.iter())
+    {
+        for x in xs {
+            bits.extend_from_slice(&x.to_bits().to_le_bytes());
+        }
+    }
+    bits
+}
+
 fn main() {
     if let Err(e) = run() {
         eprintln!("jet2-fast error: {}", e);
@@ -57,6 +76,9 @@ fn run() -> Result<(), String> {
         return Err("missing arguments".to_string());
     }
 
+    let mut cuda_pairs = false;
+    let mut bits_path: Option<PathBuf> = None;
+    let mut warm = 0usize;
     let mut ali_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut cfg = JetConfig {
@@ -160,6 +182,16 @@ fn run() -> Result<(), String> {
                 i += 1;
                 cfg.chain = args.get(i).ok_or("--chain requires a string")?.clone();
             }
+            "--trace-bits" => {
+                i += 1;
+                bits_path = Some(PathBuf::from(args.get(i).ok_or("--trace-bits requires a file")?));
+            }
+            "--benchmark-warm" => {
+                i += 1;
+                warm = args.get(i).ok_or("--benchmark-warm requires a count")?
+                    .parse::<usize>().map_err(|e| format!("invalid --benchmark-warm: {}", e))?;
+            }
+            "--cuda-pairs" => cuda_pairs = true,
             "--verbose" => {
                 cfg.verbose = true;
             }
@@ -173,6 +205,9 @@ fn run() -> Result<(), String> {
     let ali_p = ali_path.ok_or("missing required --ali <file>")?;
     let out_p = out_path.ok_or("missing required -o <output_jet.res>")?;
 
+    if warm > 0 && bits_path.is_none() {
+        return Err("--benchmark-warm requires --trace-bits".into());
+    }
     let t0 = Instant::now();
     let msa = read_msa(&ali_p, cfg.n_seqs)?;
     let t_read = t0.elapsed().as_secs_f64();
@@ -181,11 +216,41 @@ fn run() -> Result<(), String> {
     let bins = filter_and_bin(&msa, cfg.min_identity, cfg.max_identity);
     let t_filter = t1.elapsed().as_secs_f64();
 
+    let repeat_bins = (warm > 0).then(|| bins.clone());
     let t2 = Instant::now();
-    let res = run_jet(&msa, bins, &cfg)?;
+    let res = if cuda_pairs {
+        jet2_fast::jet::run_jet_cuda(&msa, bins, &cfg)?
+    } else {
+        run_jet(&msa, bins, &cfg)?
+    };
     let t_jet = t2.elapsed().as_secs_f64();
 
     write_jet_res(&out_p, &res, &cfg.chain)?;
+    if let Some(path) = bits_path {
+        let expected = trace_bits(&res);
+        std::fs::OpenOptions::new().write(true).create_new(true).open(&path)
+            .and_then(|mut file| file.write_all(&expected))
+            .map_err(|e| format!("failed to save parity output {}: {}", path.display(), e))?;
+        if let Some(all_bins) = repeat_bins {
+            // Reuse loaded data and the CUDA context. Time the scoring API only.
+            let mut quiet = cfg.clone();
+            quiet.verbose = false;
+            for _ in 0..warm {
+                let fresh = all_bins.clone();
+                let start = Instant::now();
+                let next = if cuda_pairs {
+                    jet2_fast::jet::run_jet_cuda(&msa, fresh, &quiet)?
+                } else {
+                    run_jet(&msa, fresh, &quiet)?
+                };
+                let elapsed = start.elapsed().as_nanos();
+                if trace_bits(&next) != expected {
+                    return Err("unrounded trace mismatch on warm repeat".into());
+                }
+                eprintln!("jet2-fast: warm_scoring_ns={}", elapsed);
+            }
+        }
+    }
     if cfg.verbose {
         eprintln!(
             "jet2-fast: read {:.3}s, filter {:.3}s, trees {:.3}s, total {:.3}s -> {}",
