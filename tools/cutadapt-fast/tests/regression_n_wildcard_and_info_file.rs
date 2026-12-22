@@ -92,3 +92,92 @@ fn test_info_file_created_and_matches_cutadapt_tsv() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_pe_multithread_errors_exit_nonzero_without_deadlock() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let bin = env!("CARGO_BIN_EXE_cutadapt-fast");
+    let dir = std::env::temp_dir().join(format!(
+        "cutadapt_fast_pe_err_test_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // Large valid R2 (>20 chunks so q_r2 fills to cap 16 and would deadlock without q_r2.close()!)
+    let big_r2 = dir.join("big_r2.fq");
+    let mut big = String::with_capacity(20_000 * 32);
+    for i in 0..20_000 {
+        big.push_str(&format!("@r{}\nACGTACGT\n+\nIIIIIIII\n", i));
+    }
+    fs::write(&big_r2, &big).unwrap();
+
+    // Corrupt gzip R1 (valid gzip header + garbage payload -> triggers next_chunk Err!)
+    let bad_gz = dir.join("bad_r1.fq.gz");
+    fs::write(&bad_gz, b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\xde\xad\xbe\xef").unwrap();
+
+    // Short R1 (1 read vs 20,000 in R2 -> triggers mismatched read count under full q_r2!)
+    let short_r1 = dir.join("short_r1.fq");
+    fs::write(&short_r1, "@r0\nACGTACGT\n+\nIIIIIIII\n").unwrap();
+
+    let run_checked = |args: &[&str]| {
+        let mut child = Command::new(bin)
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                assert!(!st.success(), "expected failure for {:?}", args);
+                return;
+            }
+            if start.elapsed() > Duration::from_secs(5) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("DEADLOCK on {:?}", args);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    for cores in ["2", "4"] {
+        let o1 = dir.join(format!("o1_{}.fq", cores));
+        let o2 = dir.join(format!("o2_{}.fq", cores));
+        // Corrupt gz R1 + large valid R2
+        run_checked(&[
+            "-j",
+            cores,
+            "-a",
+            "ACGT",
+            "-A",
+            "ACGT",
+            "-o",
+            o1.to_str().unwrap(),
+            "-p",
+            o2.to_str().unwrap(),
+            bad_gz.to_str().unwrap(),
+            big_r2.to_str().unwrap(),
+        ]);
+        // Mismatched read count R1 (1 read) vs large valid R2 (20k reads)
+        run_checked(&[
+            "-j",
+            cores,
+            "-a",
+            "ACGT",
+            "-A",
+            "ACGT",
+            "-o",
+            o1.to_str().unwrap(),
+            "-p",
+            o2.to_str().unwrap(),
+            short_r1.to_str().unwrap(),
+            big_r2.to_str().unwrap(),
+        ]);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

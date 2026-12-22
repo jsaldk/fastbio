@@ -677,13 +677,17 @@ impl<T> BoundedQueue<T> {
         }
     }
 
-    fn push(&self, item: T) {
+    fn push(&self, item: T) -> bool {
         let mut g = self.items.lock().unwrap();
         while g.0.len() >= self.cap && !g.1 {
             g = self.not_full.wait(g).unwrap();
         }
+        if g.1 {
+            return false;
+        }
         g.0.push_back(item);
         self.not_empty.notify_one();
+        true
     }
 
     fn close(&self) {
@@ -1045,148 +1049,190 @@ fn run_parallel(
                             process_pe_chunk(id, &c1, &c2, cfg, gz, &mut w1, &mut w2)
                         }
                     };
-                    oq.push(res);
+                    if !oq.push(res) {
+                        break;
+                    }
                 }
             }));
         }
 
         // Spawn ordered writer thread
+        let iq_writer = Arc::clone(&in_q);
         let oq_rx = Arc::clone(&out_q);
         let writer_handle = scope.spawn(move || -> io::Result<RunStats> {
-            let mut pending: BTreeMap<usize, ProcessedChunk> = BTreeMap::new();
-            let mut next_id = 0usize;
-            let mut stats = RunStats::new(cfg.adapters_r1.len(), cfg.adapters_r2.len());
-            while let Some(item) = oq_rx.pop() {
-                let chunk = item?;
-                pending.insert(chunk.id, chunk);
-                while let Some(c) = pending.remove(&next_id) {
+            let res = (|| -> io::Result<RunStats> {
+                let mut pending: BTreeMap<usize, ProcessedChunk> = BTreeMap::new();
+                let mut next_id = 0usize;
+                let mut stats = RunStats::new(cfg.adapters_r1.len(), cfg.adapters_r2.len());
+                while let Some(item) = oq_rx.pop() {
+                    let chunk = item?;
+                    pending.insert(chunk.id, chunk);
+                    while let Some(c) = pending.remove(&next_id) {
+                        stats.merge(&c.stats);
+                        outputs.write_chunk(&c)?;
+                        next_id += 1;
+                    }
+                }
+                for (_, c) in pending {
                     stats.merge(&c.stats);
                     outputs.write_chunk(&c)?;
-                    next_id += 1;
                 }
+                outputs.finish()?;
+                Ok(stats)
+            })();
+            if res.is_err() {
+                iq_writer.close();
+                oq_rx.close();
             }
-            for (_, c) in pending {
-                stats.merge(&c.stats);
-                outputs.write_chunk(&c)?;
-            }
-            outputs.finish()?;
-            Ok(stats)
+            res
         });
 
         // Spawn reader thread(s)
         let iq_reader = Arc::clone(&in_q);
         let reader_handle = scope.spawn(move || -> io::Result<()> {
-            let mut id = 0usize;
-            if !cfg.is_paired {
-                let mut reader = SeqReader::open(&cfg.input1)?;
-                while let Some(chunk) =
-                    reader.next_chunk(CHUNK_TARGET_BYTES, CHUNK_MAX_RECORDS_SE, false)?
-                {
-                    iq_reader.push(WorkItem::Se(id, chunk));
-                    id += 1;
-                }
-            } else if cfg.interleaved && cfg.input2.is_none() {
-                let mut reader = SeqReader::open(&cfg.input1)?;
-                while let Some(chunk) =
-                    reader.next_chunk(CHUNK_TARGET_BYTES, CHUNK_MAX_RECORDS_PE * 2, false)?
-                {
-                    let (c1, c2) = split_interleaved_chunk(chunk);
-                    iq_reader.push(WorkItem::Pe(id, c1, c2));
-                    id += 1;
-                }
-            } else {
-                // Concurrent R1 + R2 readers reading exact lockstep chunks of CHUNK_MAX_RECORDS_PE
-                let p1 = cfg.input1.clone();
-                let p2 = cfg.input2.clone().unwrap();
-                let q_r1 = Arc::new(BoundedQueue::<io::Result<RecordChunk>>::new(16));
-                let q_r2 = Arc::new(BoundedQueue::<io::Result<RecordChunk>>::new(16));
+            let res = (|| -> io::Result<()> {
+                let mut id = 0usize;
+                if !cfg.is_paired {
+                    let mut reader = SeqReader::open(&cfg.input1)?;
+                    while let Some(chunk) =
+                        reader.next_chunk(CHUNK_TARGET_BYTES, CHUNK_MAX_RECORDS_SE, false)?
+                    {
+                        if !iq_reader.push(WorkItem::Se(id, chunk)) {
+                            break;
+                        }
+                        id += 1;
+                    }
+                } else if cfg.interleaved && cfg.input2.is_none() {
+                    let mut reader = SeqReader::open(&cfg.input1)?;
+                    while let Some(chunk) =
+                        reader.next_chunk(CHUNK_TARGET_BYTES, CHUNK_MAX_RECORDS_PE * 2, false)?
+                    {
+                        let (c1, c2) = split_interleaved_chunk(chunk);
+                        if !iq_reader.push(WorkItem::Pe(id, c1, c2)) {
+                            break;
+                        }
+                        id += 1;
+                    }
+                } else {
+                    // Concurrent R1 + R2 readers reading exact lockstep chunks of CHUNK_MAX_RECORDS_PE
+                    let p1 = cfg.input1.clone();
+                    let p2 = cfg.input2.clone().unwrap();
+                    let q_r1 = Arc::new(BoundedQueue::<io::Result<RecordChunk>>::new(16));
+                    let q_r2 = Arc::new(BoundedQueue::<io::Result<RecordChunk>>::new(16));
 
-                let q1_tx = Arc::clone(&q_r1);
-                let q2_tx = Arc::clone(&q_r2);
+                    let q1_tx = Arc::clone(&q_r1);
+                    let q2_tx = Arc::clone(&q_r2);
 
-                let h1 = thread::spawn(move || {
-                    match SeqReader::open(&p1) {
-                        Ok(mut r) => {
-                            while let Ok(Some(ch)) =
-                                r.next_chunk(CHUNK_TARGET_BYTES, CHUNK_MAX_RECORDS_PE, true)
-                            {
-                                q1_tx.push(Ok(ch));
+                    let h1 = thread::spawn(move || {
+                        match SeqReader::open(&p1) {
+                            Ok(mut r) => loop {
+                                match r.next_chunk(CHUNK_TARGET_BYTES, CHUNK_MAX_RECORDS_PE, true) {
+                                    Ok(Some(ch)) => {
+                                        if !q1_tx.push(Ok(ch)) {
+                                            break;
+                                        }
+                                    }
+                                    Ok(None) => break,
+                                    Err(e) => {
+                                        let _ = q1_tx.push(Err(e));
+                                        break;
+                                    }
+                                }
+                            },
+                            Err(e) => {
+                                let _ = q1_tx.push(Err(e));
                             }
                         }
-                        Err(e) => q1_tx.push(Err(e)),
-                    }
-                    q1_tx.close();
-                });
+                        q1_tx.close();
+                    });
 
-                let h2 = thread::spawn(move || {
-                    match SeqReader::open(&p2) {
-                        Ok(mut r) => {
-                            while let Ok(Some(ch)) =
-                                r.next_chunk(CHUNK_TARGET_BYTES, CHUNK_MAX_RECORDS_PE, true)
-                            {
-                                q2_tx.push(Ok(ch));
+                    let h2 = thread::spawn(move || {
+                        match SeqReader::open(&p2) {
+                            Ok(mut r) => loop {
+                                match r.next_chunk(CHUNK_TARGET_BYTES, CHUNK_MAX_RECORDS_PE, true) {
+                                    Ok(Some(ch)) => {
+                                        if !q2_tx.push(Ok(ch)) {
+                                            break;
+                                        }
+                                    }
+                                    Ok(None) => break,
+                                    Err(e) => {
+                                        let _ = q2_tx.push(Err(e));
+                                        break;
+                                    }
+                                }
+                            },
+                            Err(e) => {
+                                let _ = q2_tx.push(Err(e));
                             }
                         }
-                        Err(e) => q2_tx.push(Err(e)),
-                    }
-                    q2_tx.close();
-                });
+                        q2_tx.close();
+                    });
 
-                let mut carry1: Option<RecordChunk> = None;
-                let mut carry2: Option<RecordChunk> = None;
+                    let mut carry1: Option<RecordChunk> = None;
+                    let mut carry2: Option<RecordChunk> = None;
 
-                let res: io::Result<()> = loop {
-                    let c1 = match carry1.take() {
-                        Some(c) => Some(c),
-                        None => match q_r1.pop() {
-                            Some(Ok(c)) => Some(c),
-                            Some(Err(e)) => break Err(e),
-                            None => None,
-                        },
+                    let pe_res: io::Result<()> = loop {
+                        let c1 = match carry1.take() {
+                            Some(c) => Some(c),
+                            None => match q_r1.pop() {
+                                Some(Ok(c)) => Some(c),
+                                Some(Err(e)) => break Err(e),
+                                None => None,
+                            },
+                        };
+                        let c2 = match carry2.take() {
+                            Some(c) => Some(c),
+                            None => match q_r2.pop() {
+                                Some(Ok(c)) => Some(c),
+                                Some(Err(e)) => break Err(e),
+                                None => None,
+                            },
+                        };
+                        match (c1, c2) {
+                            (Some(ch1), Some(ch2)) => {
+                                let n1 = ch1.records.len();
+                                let n2 = ch2.records.len();
+                                if n1 == n2 {
+                                    if !iq_reader.push(WorkItem::Pe(id, ch1, ch2)) {
+                                        break Ok(());
+                                    }
+                                    id += 1;
+                                } else if n1 < n2 {
+                                    let (head2, tail2) = split_chunk_at(ch2, n1);
+                                    carry2 = Some(tail2);
+                                    if !iq_reader.push(WorkItem::Pe(id, ch1, head2)) {
+                                        break Ok(());
+                                    }
+                                    id += 1;
+                                } else {
+                                    let (head1, tail1) = split_chunk_at(ch1, n2);
+                                    carry1 = Some(tail1);
+                                    if !iq_reader.push(WorkItem::Pe(id, head1, ch2)) {
+                                        break Ok(());
+                                    }
+                                    id += 1;
+                                }
+                            }
+                            (None, None) => break Ok(()),
+                            _ => {
+                                break Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "paired-end files have different numbers of reads",
+                                ));
+                            }
+                        }
                     };
-                    let c2 = match carry2.take() {
-                        Some(c) => Some(c),
-                        None => match q_r2.pop() {
-                            Some(Ok(c)) => Some(c),
-                            Some(Err(e)) => break Err(e),
-                            None => None,
-                        },
-                    };
-                    match (c1, c2) {
-                        (Some(ch1), Some(ch2)) => {
-                            let n1 = ch1.records.len();
-                            let n2 = ch2.records.len();
-                            if n1 == n2 {
-                                iq_reader.push(WorkItem::Pe(id, ch1, ch2));
-                                id += 1;
-                            } else if n1 < n2 {
-                                let (head2, tail2) = split_chunk_at(ch2, n1);
-                                carry2 = Some(tail2);
-                                iq_reader.push(WorkItem::Pe(id, ch1, head2));
-                                id += 1;
-                            } else {
-                                let (head1, tail1) = split_chunk_at(ch1, n2);
-                                carry1 = Some(tail1);
-                                iq_reader.push(WorkItem::Pe(id, head1, ch2));
-                                id += 1;
-                            }
-                        }
-                        (None, None) => break Ok(()),
-                        _ => {
-                            break Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "paired-end files have different numbers of reads",
-                            ));
-                        }
-                    }
-                };
-                let _ = h1.join();
-                let _ = h2.join();
-                iq_reader.close();
-                return res;
-            }
+                    q_r1.close();
+                    q_r2.close();
+                    let _ = h1.join();
+                    let _ = h2.join();
+                    return pe_res;
+                }
+                Ok(())
+            })();
             iq_reader.close();
-            Ok(())
+            res
         });
 
         match reader_handle.join() {
