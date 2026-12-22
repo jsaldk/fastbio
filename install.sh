@@ -21,7 +21,7 @@ ALL_TOOLS=(
   dssp-fast tmalign-fast lolalign-fast bwamem-fast
   jet2-fast fpocket-fast cdhit-fast clustalo-fast trimal-fast propka-fast
   freesasa-fast bedtools-fast infernal-fast bowtie2-fast mcl-fast cutadapt-fast
-  trimmomatic-fast fastqc-fast mash-fast fastani-fast
+  trimmomatic-fast fastqc-fast mash-fast fastani-fast seqtk-fast
 )
 
 usage() {
@@ -68,7 +68,8 @@ Tools (short alias or full name, ordered by popularity):
   fastqc | fastqc-fast         FastQC 0.11.2 SIMD quality control (all 12 modules, .gz)
   mash | mash-fast             Mash 2.1 SIMD MinHash sketch/dist/triangle/screen/paste/info
   fastani | fastANI | fastani-fast  FastANI 1.33 SIMD winnowed-MinHash whole-genome ANI (zero GSL)
-  all                          Install all 36 tools
+  seqtk | seqtk-fast           seqtk 1.1 SIMD FASTA/FASTQ toolkit (17 subcommands, .gz)
+  all                          Install all 37 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -119,6 +120,7 @@ resolve_tool() {
     fastqc|fastqc-fast)         echo "fastqc-fast:fastqc" ;;
     mash|mash-fast)             echo "mash-fast:mash" ;;
     fastani|fastANI|FastANI|fastani-fast) echo "fastani-fast:fastANI" ;;
+    seqtk|seqtk-fast)           echo "seqtk-fast:seqtk" ;;
     *) echo "" ;;
   esac
 }

@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 36 Native Tools
+## Overview of All 37 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 36 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 37 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -480,6 +480,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>7.40s → <b>0.59s</b> (16×16, 16t) · 48.0s → <b>6.44s</b> (1t)</sub></td>
       <td><sub>548M → <b>247M</b> RAM (−55%, 0 VRAM)</sub></td>
       <td><sub>156/156 exact pairs (mean |ΔANI| 0.020%, 1t=16t)</sub></td>
+    </tr>
+    <tr>
+      <td><b><a href="tools/seqtk-fast/README.md">seqtk-fast</a></b><br><sub>seqtk 1.1 · <a href="https://github.com/lh3/seqtk">Code</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-10-3-63-0x.svg" alt="10.3-63.0x"><br><sub>63× <code>comp</code> · 17.7× <code>fqchk</code> · 15.3× <code>seq -r</code> · 13.6× <code>cutN</code> (16t)</sub></td>
+      <td><sub>3.03s → <b>0.048s</b> (1M <code>comp</code>) · 0.78s → <b>0.051s</b> (<code>seq -r</code>)</sub></td>
+      <td><sub>2M → <b>5–34M</b> RAM (0 VRAM)</sub></td>
+      <td><sub>48/48 exact MD5 across all 17 subcommands (1t=16t)</sub></td>
     </tr>
   </tbody>
 </table>

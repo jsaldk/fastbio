@@ -880,6 +880,28 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "CPU EPYC AVX2 1t (16x16 all-vs-all)", throughput: "6.44s (vs 47.96s 1t)", speedup: "7.45x matched 1t", parity: "156/156 pairs", vram: "0.00 GiB" },
         ],
     },
+    ToolSpec {
+        name: "seqtk-fast",
+        bin: "seqtk-fast",
+        alias: "seqtk",
+        dir: "tools/seqtk-fast",
+        cuda_so: "",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "seqtk 1.1 (FASTA/FASTQ processing toolkit, 17 subcommands)",
+        summary: "Clean-room Rust + C11 AVX-512/AVX2 SIMD seqtk with parallel ordered chunks & zlib-rs",
+        peak_throughput: "6.85 GB/s comp (0.048s/1M) / 9.14 GB/s fqchk (0.036s/1M, 16t)",
+        peak_speedup: "63.0x comp / 17.7x fqchk / 15.3x seq -r / 13.6x cutN (16t)",
+        exact_parity: "48/48 100% byte-identical MD5 across all 17 subcommands (1t == 16t)",
+        vram: "0.00 GiB (CPU-only)",
+        weights_hint: "No weights required",
+        cache_subdir: "seqtk-fast",
+        example_cmd: "fastbio seqtk -@ 16 seq -r reads.fastq.gz > revcomp.fastq",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC AVX2 16t (1M FASTQ comp)", throughput: "0.048s (vs 3.028s 1t)", speedup: "63.0x (6.6x @ 1t)", parity: "exact MD5", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (1M FASTQ seq -r)", throughput: "0.051s (vs 0.783s 1t)", speedup: "15.3x (3.5x @ 1t)", parity: "exact MD5", vram: "0.00 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {

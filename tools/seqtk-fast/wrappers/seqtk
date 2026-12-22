@@ -1,0 +1,19 @@
+#!/bin/sh
+# Drop-in replacement wrapper for seqtk 1.1.
+# Resolves symlinks cleanly so it works from any symlinked bin directory.
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+d=$(dirname "$self")
+
+bin=""
+for candidate in "$d/../bin/seqtk-fast" "$d/../seqtk-fast" "$d/seqtk-fast" "$d/../target/release/seqtk-fast"; do
+  if [ -x "$candidate" ]; then
+    bin="$candidate"
+    break
+  fi
+done
+
+if [ -z "$bin" ]; then
+  bin="seqtk-fast"
+fi
+
+exec "$bin" "$@"
