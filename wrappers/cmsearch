@@ -1,13 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 self=$(readlink -f -- "$0" 2>/dev/null || realpath -- "$0" 2>/dev/null || printf '%s' "$0")
-dir=$(cd -- "$(dirname -- "$self")/.." && pwd -P)
-if [ -x "$dir/bin/cmsearch" ]; then
-    exec "$dir/bin/cmsearch" "$@"
-elif [ -x "$dir/cmsearch" ]; then
-    exec "$dir/cmsearch" "$@"
-elif [ -x "$dir/target/release/cmsearch" ]; then
-    exec "$dir/target/release/cmsearch" "$@"
-else
-    exec "$dir/infernal-fast" cmsearch "$@"
-fi
+here=$(cd -- "$(dirname -- "$self")" && pwd -P)
+for b in "$here/infernal-fast" "$here/../bin/infernal-fast" "$here/../infernal-fast" "$here/../target/release/infernal-fast"; do
+    if [ -x "$b" ]; then
+        exec "$b" cmsearch "$@"
+    fi
+done
+exec infernal-fast cmsearch "$@"

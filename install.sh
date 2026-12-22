@@ -248,15 +248,10 @@ install_from_source() {
   fi
 
   echo "  -> building $tool with cargo --release..."
-  if [[ "$tool" == "mafft-fast" ]]; then
-    (cd "$tdir" && cargo build --release --bin mafft-rs)
-    install -m 0755 "$tdir/target/release/mafft-rs" "$BIN_DIR/$tool"
-  else
-    local bin
-    bin="$(tool_bin "$tool")"
-    (cd "$tdir" && cargo build --release)
-    install -m 0755 "$tdir/target/release/$bin" "$BIN_DIR/$bin"
-  fi
+  local bin
+  bin="$(tool_bin "$tool")"
+  (cd "$tdir" && cargo build --release)
+  install -m 0755 "$tdir/target/release/$bin" "$BIN_DIR/$bin"
 
   for so in "$tdir"/target/release/*.so; do
     [[ -f "$so" ]] || continue
