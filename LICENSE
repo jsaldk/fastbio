@@ -1,20 +1,27 @@
-fastbio Multi-License Notice
+fastbio Multi-License & Upstream Pass-Through Notice
 
-Unless otherwise specified inside an individual tool directory, the top-level
-`fastbio` CLI harness, build scripts, and wrapper utilities are licensed under
-the MIT License below.
+1. Repository harness: Unless otherwise specified inside an individual tool
+   directory, the top-level `fastbio` CLI harness, build scripts, installer,
+   and wrapper utilities are licensed under the MIT License below.
 
-Each tool under `tools/<tool>/` is governed by its own `tools/<tool>/LICENSE`
-file (matching or compatible with its upstream open-source project, including
-GPL-3.0, GPL-2.0-or-later, LGPL-2.1, BSL-1.0, BSD-3-Clause, Apache-2.0, MIT,
-and Coffee-Ware/Beer-Ware notices). See `NOTICE.md` for full per-tool upstream
-attributions and licenses.
+2. Per-tool code licenses: Each tool under `tools/<tool>/` is governed by its
+   own `tools/<tool>/LICENSE` file (matching or compatible with its upstream
+   open-source project, including GPL-3.0, GPL-2.0-or-later, LGPL-2.1, BSL-1.0,
+   BSD-3-Clause, Apache-2.0, MIT, and Coffee-Ware/Beer-Ware notices).
+
+3. No model weights or databases distributed (license pass-through): This
+   repository does NOT distribute pretrained model weights, checkpoints, or
+   third-party reference databases. Users obtain weights and databases directly
+   from the original authors' repositories (e.g., GitHub, Hugging Face, Zenodo)
+   and are bound by those upstream code, model, weight, and database licenses
+   (including any non-commercial or academic terms). See `NOTICE.md` for full
+   per-tool attributions, upstream repository links, and upstream license links.
 
 ---
 
 MIT License
 
-Copyright (c) 2026 fastbio contributors
+Copyright (c) 2026 jsaldk
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

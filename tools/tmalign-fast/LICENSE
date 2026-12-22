@@ -7,7 +7,7 @@ reproduced in part 2 below.
 Part 1. tmalign-fast (Rust, C and CUDA sources in this repository) - MIT License
 ==============================================================================
 
-Copyright (c) 2026 tmalign-fast contributors
+Copyright (c) 2026 jsaldk
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

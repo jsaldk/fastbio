@@ -1,11 +1,11 @@
 GNU LESSER GENERAL PUBLIC LICENSE
 Version 2.1, February 1999
 
-propka-fast is an experimental opt-in CPU adapter for PROPKA
+propka-fast is a native Rust implementation of the PROPKA 3.5.1 algorithm
 (https://github.com/jensengroup/propka, LGPL-2.1) by Jan H. Jensen and
-contributors. Upstream PROPKA is installed separately and is not bundled here.
+contributors.
 
-Copyright (c) 2026 fastbio contributors
+Copyright (c) 2026 jsaldk
 
 This library is free software; you can redistribute it and/or modify it under
 the terms of the GNU Lesser General Public License as published by the Free

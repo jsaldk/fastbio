@@ -707,4 +707,4 @@ for dir in tools/*; do (cd "$dir" && cargo test); done
 ./scripts/check_public_hygiene.sh
 ```
 
-Rewrite code is licensed under the [MIT License](LICENSE) unless noted otherwise inside a tool directory (e.g., GPL-3.0 for `famsa-fast`/`muscle-fast`, MIT & BSD-3-Clause for `mafft-fast`, BSL-1.0 for `dssp-fast`, GPL-3.0 for `bwamem-fast`). Upstream models, algorithms, and weights remain subject to their original licenses; see [NOTICE.md](NOTICE.md).
+Each tool directory carries its own `tools/<tool>/LICENSE` matching or compatible with its upstream license; the top-level `fastbio` harness (`cli/`, `install.sh`, `scripts/`, `wrappers/`) is MIT-licensed ([LICENSE](LICENSE)). **No pretrained weights or reference databases are distributed** — users fetch checkpoints directly from upstream sources under the original authors' code and weight licenses; see [NOTICE.md](NOTICE.md) for all upstream repo, model, and license links.
