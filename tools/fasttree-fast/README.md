@@ -29,14 +29,14 @@ Where the time goes:
   `-march=native`, so the binary runs on AVX2-only machines.
 * **GPU.** The top-hits seed scan is the all-against-all leaf distance part of NJ. It can run on
   a CUDA GPU, with the CUDA 13 or CUDA 12 library loaded at runtime via `dlopen`. The results are
-  identical to the CPU, and the binary falls back to the CPU when no GPU is usable. Everything
-  else (NJ joins, ME/ML NNI, SPR, branch lengths, supports) runs on the CPU, because those steps
-  are sequential chains of small profile operations.
+  identical to the CPU. Auto mode falls back to the CPU when no GPU is usable.
+  Experimental [CUDA SH support](SH_CUDA.md) also batches bootstrap replicates during
+  ML split testing when explicitly enabled. NJ joins, ME/ML NNI, SPR, branch lengths
+  and quartet likelihoods still run on the CPU.
 
-**About the "100x":** you cannot get 100x without changing the answer. Upstream FastTree is a
-chain of data-dependent greedy steps: each join, NNI and SPR move depends on the one before.
-`fasttree-fast` keeps that chain exactly, so its speedups come from vectorising and threading
-the work inside each step.
+**Speed targets.** Each greedy join, NNI and SPR move depends on earlier moves. Measure
+the independent bootstrap workload and whole inference separately before attributing
+any speedup to the new offload.
 
 ## Speed and memory (Before → After)
 
@@ -54,7 +54,7 @@ output on the same input.
 | DNA 20000 x 10925, -nt -gtr -gamma | **GPU** (A5000 + 16 thr) vs our CPU-only, same node | 1.01x (top hits 51.0 s → 12.5 s) | 55.4 min → 54.7 min | 5.17 GiB → 5.33 GiB | 0 → 706 MiB | identical (= `--device cpu`) |
 | DNA 20000 x 10925, -nt -gtr -gamma | FastTreeMP-16, same GPU node | n/r | n/r: the run was preempted twice after ~2 h; on the AVX2 EPYC 7702 node below, FastTreeMP-16 took 74.2 min vs our 33.6 min | — | — | — |
 
-The GPU runs only the top-hits seed scan. Everything after it (NJ joins, NNI, SPR, branch
+In these historical runs the GPU ran only the top-hits seed scan. Everything after it (NJ joins, NNI, SPR, branch
 lengths, SH tests) is CPU work, so on a 16-core node the GPU build is about as fast as the CPU
 build overall. Its gain is in the top-hits phase of large inputs: on nt20000 the scan drops
 from 51 s on 16 CPU threads to 12.5 s on the GPU.

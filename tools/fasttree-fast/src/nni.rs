@@ -876,6 +876,9 @@ pub fn test_splits_ml(nj: &mut Nj, splitcount: &mut SplitCount, n_bootstrap: i32
        the ML quartet tests of the batch in parallel, then account for the
        results in traversal order. */
     let batch = if crate::accel::fast_paths() && crate::pool::n_threads() > 1 { 4 * crate::pool::n_threads() } else { 1 };
+    let mut gpu_sh = crate::gpu::ShBootstrap::new(n_pos, n_bootstrap, &col, batch);
+    let offload = gpu_sh.is_some();
+    let check = gpu_sh.as_ref().map_or(false, |sh| sh.check);
     let mut finished = false;
     while !finished {
         let mut tasks: Vec<(i32, [Option<ProfileRef>; 4], [f64; 5])> = Vec::with_capacity(batch);
@@ -913,6 +916,10 @@ pub fn test_splits_ml(nj: &mut Nj, splitcount: &mut SplitCount, n_bootstrap: i32
         let njr: &Nj = nj;
         let results: Vec<std::sync::Mutex<Option<([f64; 3], f64)>>> =
             (0..tasks.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        // Keep only eligible site logs until the batch runs. The CPU path
+        // does not retain site arrays or allocate a device staging buffer.
+        let site_logs: Vec<std::sync::Mutex<Option<[Vec<f64>; 3]>>> =
+            (0..if offload { tasks.len() } else { 0 }).map(|_| std::sync::Mutex::new(None)).collect();
         let run_one = |k: usize| {
             let (_, profs, len) = &tasks[k];
             let profiles = refs4(profs);
@@ -949,14 +956,45 @@ pub fn test_splits_ml(nj: &mut Nj, splitcount: &mut SplitCount, n_bootstrap: i32
             }
             let choice = best_choice(&loglk);
             let bad_split = loglk[choice] > loglk[ABVSCD] + o.tree_log_lk_delta;
-            let support = if n_bootstrap > 0 && !bad_split {
+            let support = if n_bootstrap > 0 && !bad_split && (!offload || check) {
                 sh_support(npos, n_bootstrap, &col, &loglk, [&sl[0][..], &sl[1][..], &sl[2][..]])
             } else {
                 0.0
             };
+            if offload && !bad_split {
+                for sites in &mut sl {
+                    for x in sites { *x = x.ln(); }
+                }
+                *site_logs[k].lock().unwrap() = Some(sl);
+            }
             *results[k].lock().unwrap() = Some((loglk, support));
         };
         crate::pool::par_chunks(tasks.len(), &run_one);
+        if let Some(sh) = &mut gpu_sh {
+            let mut input = Vec::with_capacity(tasks.len() * 3 * (n_pos + 1));
+            let mut eligible = Vec::with_capacity(tasks.len());
+            for (k, logs) in site_logs.iter().enumerate() {
+                if let Some(sites) = logs.lock().unwrap().take() {
+                    let (ll, _) = results[k].lock().unwrap().unwrap();
+                    input.extend_from_slice(&ll);
+                    for row in sites { input.extend_from_slice(&row); }
+                    eligible.push(k);
+                }
+            }
+            if !eligible.is_empty() {
+                let mut counts = vec![0i32; eligible.len()];
+                sh.run(&input, &mut counts);
+                for (k, count) in eligible.into_iter().zip(counts) {
+                    let mut result = results[k].lock().unwrap();
+                    let (_, support) = result.as_mut().unwrap();
+                    let gpu = count as f64 / n_bootstrap as f64;
+                    if check {
+                        assert_eq!(gpu.to_bits(), support.to_bits(), "CUDA SH mismatch at node {}", tasks[k].0);
+                    }
+                    *support = gpu;
+                }
+            }
+        }
 
         for (k, (node, profs, _)) in tasks.iter().enumerate() {
             let node = *node;
