@@ -22,7 +22,7 @@ ALL_TOOLS=(
   jet2-fast fpocket-fast cdhit-fast clustalo-fast trimal-fast propka-fast
   freesasa-fast bedtools-fast infernal-fast bowtie2-fast mcl-fast cutadapt-fast
   trimmomatic-fast fastqc-fast mash-fast fastani-fast seqtk-fast aragorn-fast
-  barrnap-fast fastp-fast kallisto-fast
+  barrnap-fast fastp-fast kallisto-fast clustalw-fast
 )
 
 usage() {
@@ -74,7 +74,8 @@ Tools (short alias or full name, ordered by popularity):
   barrnap | barrnap-fast       Barrnap 0.9 zero-Perl/zero-nhmmer SIMD rRNA predictor
   fastp | fastp-fast           fastp 0.23.1 SIMD all-in-one FASTQ QC/trim/merge + zlib-rs
   kallisto | kallisto-fast     kallisto 0.43.0 SIMD RNA-seq pseudoalignment & EM (zero HDF5)
-  all                          Install all 41 tools
+  clustalw | clustalw2 | clustalw-fast  ClustalW 2.1 SIMD + MT progressive MSA (7 formats)
+  all                          Install all 42 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -130,6 +131,7 @@ resolve_tool() {
     barrnap|barrnap-fast)       echo "barrnap-fast:barrnap" ;;
     fastp|fastp-fast)           echo "fastp-fast:fastp" ;;
     kallisto|kallisto-fast)     echo "kallisto-fast:kallisto" ;;
+    clustalw|clustalw2|clustalw-fast|clustalw2-fast) echo "clustalw-fast:clustalw2" ;;
     *) echo "" ;;
   esac
 }

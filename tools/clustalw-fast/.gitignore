@@ -1,0 +1,15 @@
+/target
+*.aln
+*.dnd
+*.ph
+*.phb
+*.nj
+*.njb
+*.dst
+*.tre
+*.pim
+*.phy
+*.nxs
+*.msf
+*.pir
+*.gde

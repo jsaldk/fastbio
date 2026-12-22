@@ -990,6 +990,28 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "CPU EPYC AVX2 16t (15k tx index)", throughput: "3.89s (vs 25.73s 1t)", speedup: "6.61x (6.07x @ 1t)", parity: "exact contigs", vram: "0.00 GiB" },
         ],
     },
+    ToolSpec {
+        name: "clustalw-fast",
+        bin: "clustalw-fast",
+        alias: "clustalw2",
+        dir: "tools/clustalw-fast",
+        cuda_so: "",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "ClustalW 2.1 (progressive multiple sequence alignment & NJ/UPGMA trees)",
+        summary: "Clean-room Rust + C11 AVX-512/AVX2 lane-batched Myers-Miller MSA & NJ/UPGMA",
+        peak_throughput: "362 seq/s (0.829s for 300x300 prot, 16t)",
+        peak_speedup: "68.3x 300x300 / 60.6x 200x300 / 32x DNA & prot (16t; 4.1-5.5x 1t)",
+        exact_parity: "20/20 + 7/7 100% byte-identical (.aln & .dnd across all 7 formats, 1t == 16t)",
+        vram: "0.00 GiB (CPU-only)",
+        weights_hint: "No weights required",
+        cache_subdir: "clustalw-fast",
+        example_cmd: "fastbio clustalw2 -INFILE=seqs.fa -ALIGN -THREADS=16",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC AVX2 16t (prot 300x300)", throughput: "0.829s (vs 56.63s 1t)", speedup: "68.3x (5.5x @ 1t)", parity: "100% exact", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (dna 100x400)", throughput: "0.236s (vs 7.584s 1t)", speedup: "32.2x (4.1x @ 1t)", parity: "100% exact", vram: "0.00 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {

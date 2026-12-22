@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 41 Native Tools
+## Overview of All 42 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 41 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 42 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -520,6 +520,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>1.73s → <b>0.26s</b> (500k PE) · 25.7s → <b>3.89s</b> (<code>index</code>)</sub></td>
       <td><sub>548M → <b>269M</b> RAM (−51%, 0 VRAM)</sub></td>
       <td><sub>100% pseudoaligned (r=0.9999998, 1t=16t)</sub></td>
+    </tr>
+    <tr>
+      <td><b><a href="tools/clustalw-fast/README.md">clustalw-fast</a></b><br><sub>ClustalW 2.1 · <a href="http://www.clustal.org/clustal2/">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btm404">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-15-6-68-3x.svg" alt="15.6-68.3x"><br><sub>68.3× 300×300 · 60.6× 200×300 · 32× DNA/prot (16t; 4–5.5× 1t)</sub></td>
+      <td><sub>56.6s → <b>0.83s</b> (300×300) · 24.6s → <b>0.41s</b> (200×300)</sub></td>
+      <td><sub>4M → <b>6–9M</b> RAM (0 VRAM)</sub></td>
+      <td><sub>20/20 + 7/7 100% byte-identical (<code>.aln</code> &amp; <code>.dnd</code>, 1t=16t)</sub></td>
     </tr>
   </tbody>
 </table>

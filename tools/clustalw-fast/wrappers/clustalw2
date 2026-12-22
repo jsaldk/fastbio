@@ -1,0 +1,21 @@
+#!/bin/sh
+# Drop-in `clustalw2` (ClustalW 2.1 CLI) backed by clustalw-fast.
+# Safe to symlink; resolves its own physical directory via readlink -f.
+# CLUSTALW_FAST_BIN overrides binary lookup. All ClustalW 2.1 flags are
+# passed through unchanged; --threads N / -THREADS=N / CLUSTALW_THREADS
+# are also accepted.
+self=$(readlink -f "$0" 2>/dev/null || echo "$0")
+here=$(cd -- "$(dirname -- "$self")" && pwd)
+if [ -n "${CLUSTALW_FAST_BIN:-}" ]; then
+  exe=$CLUSTALW_FAST_BIN
+else
+  exe=
+  for c in "$here/../bin/clustalw-fast" "$here/clustalw-fast" "$here/../libexec/clustalw-fast"; do
+    if [ -x "$c" ]; then exe=$c; break; fi
+  done
+  [ -n "$exe" ] || exe=$(command -v clustalw-fast) || {
+    echo "clustalw2 wrapper: clustalw-fast not found (set CLUSTALW_FAST_BIN)" >&2
+    exit 127
+  }
+fi
+exec "$exe" "$@"
