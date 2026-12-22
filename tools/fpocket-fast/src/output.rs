@@ -130,8 +130,11 @@ fn mmcif_atom_line(
         res_id_buf(res_id)
     );
     fmt_f(o, x as f64, 8, 3);
+    o.push(' ');
     fmt_f(o, y as f64, 8, 3);
+    o.push(' ');
     fmt_f(o, z as f64, 8, 3);
+    o.push(' ');
     fmt_f(o, occ as f64, 6, 2);
     let _ = writeln!(o, " {:>2}  {:>2}", cb, chain);
 }
@@ -783,4 +786,22 @@ pub fn write_db(
         );
     }
     let _ = Path::new(&outdir);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mmcif_atom_line_separates_wide_coordinates() {
+        let mut o = String::new();
+        mmcif_atom_line(
+            &mut o, "ATOM", 1, "CA", "ALA", "A", 1, 1000.0, -100.0, 1000.0, 1.0, "C", 0,
+        );
+        let toks: Vec<&str> = o.split_whitespace().collect();
+        assert_eq!(toks[10], "1000.000");
+        assert_eq!(toks[11], "-100.000");
+        assert_eq!(toks[12], "1000.000");
+        assert_eq!(toks[13], "1.00");
+    }
 }

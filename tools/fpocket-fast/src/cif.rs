@@ -224,23 +224,21 @@ pub fn read_cif(data: &[u8], keep_lig: bool, p: &Params) -> Option<Structure> {
             a
         };
         if mdl == model && is_atom && !lig_chain {
+            let hit = (ch == p.xlig_chain && resid == p.xlig_resnumber && xres(comp))
+                || (auth_ch == p.xlig_chain && auth_seq == p.xlig_resnumber && xres(comp));
             let ok_count = alt == b' ' || alt == b'A';
-            if ok_count && p.xlig_resnumber > -1 {
-                if (ch == p.xlig_chain && resid == p.xlig_resnumber && xres(comp))
-                    || (auth_ch == p.xlig_chain && auth_seq == p.xlig_resnumber && xres(comp))
-                {
-                    n_xlig += 1;
-                }
+            if ok_count && p.xlig_resnumber > -1 && hit {
+                n_xlig += 1;
             }
             if alt == b' ' || alt == b'A' || alt == b'1' {
-                if n_xlig > 0 && ch == p.xlig_chain && resid == p.xlig_resnumber && xres(comp) {
+                if n_xlig > 0 && hit {
                     xlig_filled.push(xyz);
                 }
                 if chain_kept(p, ch) {
                     s.atoms.push(make(group));
                 }
             }
-        } else if (mdl == model && is_het) || (is_atom && lig_chain) {
+        } else if mdl == model && (is_het || (is_atom && lig_chain)) {
             if alt == b' ' || alt == b'A' || alt == b'1' {
                 let hit = (ch == p.xlig_chain && resid == p.xlig_resnumber && xres(comp))
                     || (auth_ch == p.xlig_chain && auth_seq == p.xlig_resnumber && xres(comp));
@@ -273,4 +271,64 @@ pub fn read_cif(data: &[u8], keep_lig: bool, p: &Params) -> Option<Structure> {
     }
     finalize(&mut s, n_xlig, xlig_filled);
     Some(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEST_CIF: &str = "\
+data_TEST
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.occupancy
+_atom_site.B_iso_or_equiv
+_atom_site.pdbx_formal_charge
+_atom_site.auth_seq_id
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 C CA . ALA A 1 ? 10.0 20.0 30.0 1.0 10.0 ? 101 X 1
+ATOM 2 C CA . ALA A 1 ? 40.0 50.0 60.0 1.0 10.0 ? 101 X 2
+ATOM 3 C CA . ALA B 1 ? 70.0 80.0 90.0 1.0 10.0 ? 1 Y 1
+ATOM 4 C CA . ALA B 1 ? 100.0 110.0 120.0 1.0 10.0 ? 1 Y 2
+";
+
+    fn parse_str(s: &str, p: &Params) -> Structure {
+        read_cif(s.as_bytes(), true, p).unwrap()
+    }
+
+    #[test]
+    fn multimodel_chain_as_ligand_filters_to_selected_model() {
+        let mut p = Params::default();
+        p.model_number = 1;
+        p.chain_as_ligand = [b'B', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        p.xlig_resnumber = 0;
+        let st = parse_str(TEST_CIF, &p);
+        assert_eq!(st.xlig.len(), 1, "expected only model 1 ligand-chain atom");
+        assert_eq!(st.xlig[0], [70.0, 80.0, 90.0]);
+        assert_eq!(st.atoms.len(), 2, "expected only model 1 atoms");
+    }
+
+    #[test]
+    fn explicit_atom_ligand_uses_auth_ids_for_coordinates() {
+        let mut p = Params::default();
+        p.model_number = 1;
+        p.xlig_resnumber = 101;
+        p.xlig_resname = [b'A', b'L', b'A'];
+        p.xlig_chain = b'X';
+        let st = parse_str(TEST_CIF, &p);
+        assert_eq!(st.xlig.len(), 1);
+        assert_eq!(st.xlig[0], [10.0, 20.0, 30.0]);
+    }
 }
