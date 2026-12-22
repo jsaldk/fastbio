@@ -722,7 +722,7 @@ const TOOLS: &[ToolSpec] = &[
         example_cmd: "fastbio infernal cmsearch --cpu 16 ncRNA-regions.i1m genome.fa",
         benchmarks: &[
             BenchRow { backend: "CPU EPYC AVX2 16t (Bakta 288 CMs vs 2.94 Mb)", throughput: "17.17s (vs 171.88s)", speedup: "10.01x", parity: "3/3 sig (med 0.00)", vram: "0.00 GiB" },
-            BenchRow { backend: "CPU EPYC AVX2 16t (minifam --rfam)", throughput: "0.08s (vs 0.40s)", speedup: "5.00x", parity: "53/54 sig (med 0.10)", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (minifam --rfam)", throughput: "0.08s (vs 0.40s)", speedup: "5.00x", parity: "54/54 sig (med 0.10)", vram: "0.00 GiB" },
         ],
     },
     ToolSpec {

@@ -7,6 +7,7 @@ use infernal_fast::ffi::{
     ifast_p7_viterbi, ifast_p7_viterbi_i16, ifast_ssv_scan, ComputeDevice, SsvHitRaw, ISA_AVX2,
     ISA_SCALAR,
 };
+use infernal_fast::hmm_filter::{gumbel_inv_pvalue, FilterThresholds};
 use infernal_fast::hmm_profile::{P7F32Profile, P7I16Profile, SsvProfile};
 
 fn make_synthetic_hmm(m: usize) -> Plan7Hmm {
@@ -320,4 +321,45 @@ fn test_cm_relax_simd_vs_scalar() {
 #[test]
 fn test_parse_empty_ascii() {
     assert!(parse_cm_ascii("").unwrap().is_empty());
+}
+
+#[test]
+fn test_rfam_and_z_tier_filter_thresholds_match_infernal_112() {
+    // Regression: stock Infernal 1.1.2 uses F1=0.06 (not 0.02) in --rfam and Z>=20000,
+    // and F1=0.15 / F2=0.15 for 2000 <= Z < 20000. Using F1=0.02 dropped authentic
+    // 40-bit tRNA hits whose SSV score fell between P=0.06 and P=0.02.
+    let rfam = FilterThresholds::for_search_space(5.87, true, false, false, 0.02);
+    assert!((rfam.f1_ssv - 0.06).abs() < 1e-12, "rfam f1_ssv={}", rfam.f1_ssv);
+    assert!((rfam.f2_vit - 0.02).abs() < 1e-12, "rfam f2_vit={}", rfam.f2_vit);
+    assert!((rfam.f3_lfwd - 0.0002).abs() < 1e-12, "rfam f3_lfwd={}", rfam.f3_lfwd);
+
+    let z1 = FilterThresholds::for_search_space(1.0, false, false, false, 0.02);
+    assert!((z1.f1_ssv - 0.35).abs() < 1e-12 && z1.f2_vit >= 1.0 && (z1.f3_lfwd - 0.02).abs() < 1e-12);
+
+    let z5 = FilterThresholds::for_search_space(5.0, false, false, false, 0.02);
+    assert!((z5.f1_ssv - 0.35).abs() < 1e-12 && z5.f2_vit >= 1.0 && (z5.f3_lfwd - 0.005).abs() < 1e-12);
+
+    let z50 = FilterThresholds::for_search_space(50.0, false, false, false, 0.02);
+    assert!((z50.f1_ssv - 0.35).abs() < 1e-12 && (z50.f2_vit - 0.15).abs() < 1e-12 && (z50.f3_lfwd - 0.003).abs() < 1e-12);
+
+    let z500 = FilterThresholds::for_search_space(500.0, false, false, false, 0.02);
+    assert!((z500.f1_ssv - 0.15).abs() < 1e-12 && (z500.f2_vit - 0.15).abs() < 1e-12 && (z500.f3_lfwd - 0.0008).abs() < 1e-12);
+
+    let z5000 = FilterThresholds::for_search_space(5000.0, false, false, false, 0.02);
+    assert!((z5000.f1_ssv - 0.15).abs() < 1e-12 && (z5000.f2_vit - 0.15).abs() < 1e-12 && (z5000.f3_lfwd - 0.0002).abs() < 1e-12);
+
+    let z20000 = FilterThresholds::for_search_space(20000.0, false, false, false, 0.02);
+    assert!((z20000.f1_ssv - 0.06).abs() < 1e-12 && (z20000.f2_vit - 0.02).abs() < 1e-12 && (z20000.f3_lfwd - 0.0002).abs() < 1e-12);
+
+    // Confirm --rfam SSV u8 cutoff stays strictly below the P=0.02 cutoff on a 72-state model.
+    let hmm = make_synthetic_hmm(72);
+    let ssv = SsvProfile::build(&hmm, [0.25; 4], ComputeDevice::detect_cpu());
+    let thr_rfam = ssv.threshold_u8(gumbel_inv_pvalue(-8.3361, 0.72958, rfam.f1_ssv), 89);
+    let thr_002 = ssv.threshold_u8(gumbel_inv_pvalue(-8.3361, 0.72958, 0.02), 89);
+    assert!(
+        thr_rfam < thr_002,
+        "expected rfam SSV u8 cutoff ({}) < P=0.02 cutoff ({})",
+        thr_rfam,
+        thr_002
+    );
 }

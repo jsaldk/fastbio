@@ -57,7 +57,7 @@ impl FilterThresholds {
         }
         if rfam {
             return Self {
-                f1_ssv: 0.02,
+                f1_ssv: 0.06,
                 f2_vit: 0.02,
                 f3_lfwd: 0.0002,
                 f4_gfwd: 0.0002,
@@ -118,9 +118,21 @@ impl FilterThresholds {
                 skip_ssv_vit: false,
                 skip_all_hmm: false,
             }
+        } else if z_mb < 20000.0 {
+            Self {
+                f1_ssv: 0.15,
+                f2_vit: 0.15,
+                f3_lfwd: 0.0002,
+                f4_gfwd: 0.0002,
+                f5_env: 0.0002,
+                f6_cyk: 0.0001,
+                do_bias: true,
+                skip_ssv_vit: false,
+                skip_all_hmm: false,
+            }
         } else {
             Self {
-                f1_ssv: 0.02,
+                f1_ssv: 0.06,
                 f2_vit: 0.02,
                 f3_lfwd: 0.0002,
                 f4_gfwd: 0.0002,
