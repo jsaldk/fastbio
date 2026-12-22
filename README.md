@@ -3,7 +3,7 @@
 > **All credit belongs to the original authors 🙏**
 > `fastbio` is provided purely for **convenience and runtime speed**. Every algorithm, model architecture, trained checkpoint, database, and scientific breakthrough accelerated here was created by the amazing original authors and research groups credited below — **thank you** for building and sharing these open-science tools with the community! Please cite the original papers and follow each upstream project's license whenever you use these tools.
 
-**AI-accelerated native Rust, C, and CUDA rewrites of widely used bioinformatics and protein ML tools.**
+**AI-accelerated native Rust, C, and CUDA rewrites of widely used bioinformatics and protein ML tools** — inspired by [**colabfold-cuda**](https://github.com/sokrypton/colabfold-cuda) by [Sergey Ovchinnikov](https://github.com/sokrypton), which sparked this effort by showing how far standalone, zero-bloat native ports can push scientific bioinformatics software.
 
 Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd` links only `libc`, `libm`, and `libgcc_s`). Each tool automatically uses an NVIDIA GPU when available (`--device auto`, dynamically loading CUDA 13 or CUDA 12 via `dlopen`) and falls back seamlessly to multithreaded CPU SIMD (`AMX-BF16`, `AVX-512`, `AVX2`) on CPU-only machines.
 

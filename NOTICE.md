@@ -1,6 +1,6 @@
 # Upstream Notices, Attribution & License Pass-Through
 
-`fastbio` is provided purely for **convenience and runtime speed**. All scientific credit belongs to the original authors of the remarkable open-science algorithms, models, checkpoints, and databases listed below 🙏.
+`fastbio` is provided purely for **convenience and runtime speed**, inspired by [**colabfold-cuda**](https://github.com/sokrypton/colabfold-cuda) by **Sergey Ovchinnikov** (`@sokrypton`). All scientific credit belongs to the original authors of the remarkable open-science algorithms, models, checkpoints, and databases listed below 🙏.
 
 > **No model weights or reference databases are distributed in this repository.**
 > Users obtain pretrained checkpoints and databases directly from the original authors' repositories (GitHub, Hugging Face, Zenodo, EBI, etc.) and remain bound by those upstream code, model, weight, and database licenses (including any non-commercial or academic terms). Every tool under `tools/<tool>/` also includes its full `tools/<tool>/LICENSE` file.
