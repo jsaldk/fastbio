@@ -150,16 +150,17 @@ impl<T> BoundedQueue<T> {
         }
     }
 
-    fn push(&self, item: T) {
+    fn push(&self, item: T) -> bool {
         let mut g = self.inner.lock().unwrap();
         while g.buf.len() >= self.cap && !g.closed {
             g = self.not_full.wait(g).unwrap();
         }
         if g.closed {
-            return;
+            return false;
         }
         g.buf.push_back(item);
         self.not_empty.notify_one();
+        true
     }
 
     fn pop(&self) -> Option<T> {
@@ -406,20 +407,30 @@ fn run_se(cfg: &Config, input_path: &str, output_path: &str) -> io::Result<()> {
 
         let iq_prod = Arc::clone(&in_q);
         let prod_handle = thread::spawn(move || -> io::Result<()> {
-            let mut id = 0usize;
-            while let Some(chunk) = reader.next_chunk(CHUNK_RECORDS_SE)? {
-                iq_prod.push((id, chunk));
-                id += 1;
-            }
+            let res = (|| -> io::Result<()> {
+                let mut id = 0usize;
+                while let Some(chunk) = reader.next_chunk(CHUNK_RECORDS_SE)? {
+                    if !iq_prod.push((id, chunk)) {
+                        break;
+                    }
+                    id += 1;
+                }
+                Ok(())
+            })();
             iq_prod.close();
-            Ok(())
+            res
         });
 
+        let iq_join = Arc::clone(&in_q);
         let oq_close = Arc::clone(&out_q);
         let join_handle = thread::spawn(move || -> io::Result<()> {
-            let prod_res = prod_handle.join().unwrap();
+            let prod_res = match prod_handle.join() {
+                Ok(r) => r,
+                Err(_) => Err(io::Error::new(io::ErrorKind::Other, "reader thread panicked")),
+            };
+            iq_join.close();
             for w in workers {
-                w.join().unwrap();
+                let _ = w.join();
             }
             oq_close.close();
             prod_res
@@ -434,6 +445,9 @@ fn run_se(cfg: &Config, input_path: &str, output_path: &str) -> io::Result<()> {
                         if first_err.is_none() {
                             first_err = Some(e);
                         }
+                        in_q.close();
+                        out_q.close();
+                        break;
                     }
                     if let Some(ref mut lw) = trimlog_writer {
                         if !proc.log.is_empty() {
@@ -441,6 +455,9 @@ fn run_se(cfg: &Config, input_path: &str, output_path: &str) -> io::Result<()> {
                                 if first_err.is_none() {
                                     first_err = Some(e);
                                 }
+                                in_q.close();
+                                out_q.close();
+                                break;
                             }
                         }
                     }
@@ -449,11 +466,17 @@ fn run_se(cfg: &Config, input_path: &str, output_path: &str) -> io::Result<()> {
                     if first_err.is_none() {
                         first_err = Some(e);
                     }
+                    in_q.close();
+                    out_q.close();
+                    break;
                 }
             }
         }
 
-        let join_res = join_handle.join().unwrap();
+        let join_res = match join_handle.join() {
+            Ok(r) => r,
+            Err(_) => Err(io::Error::new(io::ErrorKind::Other, "pipeline coordinator panicked")),
+        };
         if let Some(e) = first_err {
             return Err(e);
         }
@@ -658,10 +681,14 @@ fn run_pe(
         let h_r1 = thread::spawn(move || {
             loop {
                 match reader1.next_chunk(CHUNK_RECORDS_PE) {
-                    Ok(Some(c)) => r1_q_prod.push(Ok(c)),
+                    Ok(Some(c)) => {
+                        if !r1_q_prod.push(Ok(c)) {
+                            break;
+                        }
+                    }
                     Ok(None) => break,
                     Err(e) => {
-                        r1_q_prod.push(Err(e));
+                        let _ = r1_q_prod.push(Err(e));
                         break;
                     }
                 }
@@ -673,10 +700,14 @@ fn run_pe(
         let h_r2 = thread::spawn(move || {
             loop {
                 match reader2.next_chunk(CHUNK_RECORDS_PE) {
-                    Ok(Some(c)) => r2_q_prod.push(Ok(c)),
+                    Ok(Some(c)) => {
+                        if !r2_q_prod.push(Ok(c)) {
+                            break;
+                        }
+                    }
                     Ok(None) => break,
                     Err(e) => {
-                        r2_q_prod.push(Err(e));
+                        let _ = r2_q_prod.push(Err(e));
                         break;
                     }
                 }
@@ -737,26 +768,46 @@ fn run_pe(
             }));
         }
 
+        let r1_q_pair = Arc::clone(&r1_q);
+        let r2_q_pair = Arc::clone(&r2_q);
         let wq_pair = Arc::clone(&work_q);
         let pair_handle = thread::spawn(move || -> io::Result<()> {
-            let mut id = 0usize;
-            while let (Some(c1_res), Some(c2_res)) = (r1_q.pop(), r2_q.pop()) {
-                let c1 = c1_res?;
-                let c2 = c2_res?;
-                wq_pair.push((id, c1, c2));
-                id += 1;
-            }
+            let res = (|| -> io::Result<()> {
+                let mut id = 0usize;
+                loop {
+                    match (r1_q_pair.pop(), r2_q_pair.pop()) {
+                        (Some(c1_res), Some(c2_res)) => {
+                            let c1 = c1_res?;
+                            let c2 = c2_res?;
+                            if !wq_pair.push((id, c1, c2)) {
+                                break;
+                            }
+                            id += 1;
+                        }
+                        (Some(Err(e)), None) | (None, Some(Err(e))) => return Err(e),
+                        (None, None) | (Some(Ok(_)), None) | (None, Some(Ok(_))) => break,
+                    }
+                }
+                Ok(())
+            })();
+            r1_q_pair.close();
+            r2_q_pair.close();
             wq_pair.close();
-            h_r1.join().unwrap();
-            h_r2.join().unwrap();
-            Ok(())
+            let _ = h_r1.join();
+            let _ = h_r2.join();
+            res
         });
 
+        let wq_join = Arc::clone(&work_q);
         let oq_close = Arc::clone(&out_q);
         let join_handle = thread::spawn(move || -> io::Result<()> {
-            let pair_res = pair_handle.join().unwrap();
+            let pair_res = match pair_handle.join() {
+                Ok(r) => r,
+                Err(_) => Err(io::Error::new(io::ErrorKind::Other, "pair coordinator panicked")),
+            };
+            wq_join.close();
             for w in workers {
-                w.join().unwrap();
+                let _ = w.join();
             }
             oq_close.close();
             pair_res
@@ -777,27 +828,43 @@ fn run_pe(
                             if first_err.is_none() {
                                 first_err = Some(e);
                             }
+                            break;
                         }
                     }
-                    if let Some(ref mut lw) = trimlog_writer {
-                        if !proc.log.is_empty() {
-                            if let Err(e) = lw.write_all(&proc.log) {
-                                if first_err.is_none() {
+                    if first_err.is_none() {
+                        if let Some(ref mut lw) = trimlog_writer {
+                            if !proc.log.is_empty() {
+                                if let Err(e) = lw.write_all(&proc.log) {
                                     first_err = Some(e);
                                 }
                             }
                         }
+                    }
+                    if first_err.is_some() {
+                        r1_q.close();
+                        r2_q.close();
+                        work_q.close();
+                        out_q.close();
+                        break;
                     }
                 }
                 Err(e) => {
                     if first_err.is_none() {
                         first_err = Some(e);
                     }
+                    r1_q.close();
+                    r2_q.close();
+                    work_q.close();
+                    out_q.close();
+                    break;
                 }
             }
         }
 
-        let join_res = join_handle.join().unwrap();
+        let join_res = match join_handle.join() {
+            Ok(r) => r,
+            Err(_) => Err(io::Error::new(io::ErrorKind::Other, "pipeline coordinator panicked")),
+        };
         if let Some(e) = first_err {
             return Err(e);
         }
