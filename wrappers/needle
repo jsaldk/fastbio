@@ -3,7 +3,8 @@
 # Put this directory first in PATH, or copy/symlink it next to the binary.
 # Lookup order: $EAF_BIN, ./emboss-align-fast next to this script,
 # ../bin/emboss-align-fast, then emboss-align-fast on PATH.
-here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+self=$(readlink -f -- "$0" 2>/dev/null || printf '%s\n' "$0")
+here=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd)
 for c in "${EAF_BIN:-}" "$here/emboss-align-fast" "$here/../bin/emboss-align-fast"; do
   if [ -n "$c" ] && [ -x "$c" ]; then exec "$c" needle "$@"; fi
 done

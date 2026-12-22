@@ -4,7 +4,8 @@
 # process may use (affinity/cgroup aware). Output is bit-identical to the
 # serial FastTree for any thread count.
 # The binary is looked up next to this script, in ../bin, or on PATH; override with FASTTREE_FAST_BIN.
-here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+self=$(readlink -f -- "$0" 2>/dev/null || printf '%s\n' "$0")
+here=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd)
 bin=${FASTTREE_FAST_BIN:-}
 if [ -z "$bin" ]; then
   for c in "$here/fasttree-fast" "$here/../bin/fasttree-fast"; do

@@ -1,0 +1,9 @@
+#!/bin/sh
+# Drop-in `clustalo` command: same Clustal Omega 1.2.4 command-line syntax, runs clustalo-fast.
+# Looks for the binary next to this script (bin/ layout or flat), then on PATH.
+self=$(readlink -f "$0" 2>/dev/null || echo "$0")
+here=$(cd "$(dirname "$self")" && pwd)
+for b in "$here/../bin/clustalo-fast" "$here/clustalo-fast"; do
+  [ -x "$b" ] && exec "$b" "$@"
+done
+exec clustalo-fast "$@"

@@ -18,7 +18,8 @@ ALL_TOOLS=(
   muscle-fast mafft-fast famsa-fast plmc-cuda gemme-fast catapro-fast
   grasp-fast enzymm-fast allmetal3d-fast squidly-fast fieldtools-fast
   kraken2-fast prodigal-fast fasttree-fast emboss-align-fast hmmer-fast
-  dssp-fast tmalign-fast lolalign-fast bwamem-fast
+  msa-pairformer-fast dssp-fast tmalign-fast lolalign-fast bwamem-fast
+  jet2-fast fpocket-fast cdhit-fast clustalo-fast trimal-fast propka-fast
 )
 
 usage() {
@@ -45,11 +46,18 @@ Tools (short alias or full name, ordered by popularity):
   fasttree | fasttree-fast     FastTree 2.1.8 / FastTreeMP approximate-ML trees
   emboss-align | emboss-align-fast  EMBOSS needle / water pairwise alignment
   hmmer | hmmer-fast           HMMER 3.4 hmmsearch / hmmscan / hmmpress
+  msa-pairformer | msa-pairformer-fast  MSA-Pairformer Rust + CUDA inference
   dssp | mkdssp | dssp-fast    DSSP 2.0.4 secondary structure (mkdssp)
   tmalign | TMalign | tmalign-fast  TM-align 20190822 structure alignment
   lolalign | foldseek-lolalign | lolalign-fast  LoL-align (foldseek --alignment-type 3)
   bwa | bwamem | bwamem-fast   BWA-MEM 0.7.17 short-read mapper (bwa mem / bwa index)
-  all                          Install all 20 tools
+  jet2 | jet2-fast             JET2 protein interface & evolutionary trace
+  fpocket | fpocket-fast       fpocket 4.0 protein pocket detection
+  cdhit | cd-hit | cdhit-fast  CD-HIT 4.8.1 sequence clustering (cd-hit / cd-hit-est / 2d)
+  clustalo | clustalo-fast     Clustal Omega 1.2.4 multiple sequence alignment
+  trimal | trimal-fast         trimAl 1.4.rev15 automated alignment trimming
+  propka | propka3 | propka-fast  PROPKA 3.5.1 empirical protein pKa prediction
+  all                          Install all 27 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -80,10 +88,17 @@ resolve_tool() {
     fasttree|FastTree|FastTreeMP|fasttree-fast) echo "fasttree-fast:FastTree,FastTreeMP" ;;
     emboss-align|emboss|needle|water|emboss-align-fast) echo "emboss-align-fast:needle,water" ;;
     hmmer|hmmer3|hmmsearch|hmmscan|hmmpress|hmmer-fast) echo "hmmer-fast:hmmsearch,hmmscan,hmmpress" ;;
+    msa-pairformer|msa_pairformer|msa-pairformer-fast) echo "msa-pairformer-fast:msa-pairformer-fast" ;;
     dssp|mkdssp|dssp-fast|mkdssp-fast) echo "dssp-fast:mkdssp" ;;
     tmalign|TMalign|tm-align|tmalign-fast) echo "tmalign-fast:TMalign" ;;
     lolalign|lol-align|foldseek-lolalign|lolalign-fast) echo "lolalign-fast:foldseek-lolalign" ;;
     bwa|bwamem|bwa-mem|bwamem-fast) echo "bwamem-fast:bwa" ;;
+    jet2|jet2-fast)             echo "jet2-fast:jet2-fast" ;;
+    fpocket|fpocket-fast)       echo "fpocket-fast:fpocket" ;;
+    cdhit|cd-hit|cd-hit-est|cd-hit-2d|cd-hit-est-2d|cdhit-fast) echo "cdhit-fast:cd-hit,cd-hit-est,cd-hit-2d,cd-hit-est-2d" ;;
+    clustalo|clustal-omega|clustalo-fast) echo "clustalo-fast:clustalo" ;;
+    trimal|trimAl|trimal-fast)  echo "trimal-fast:trimal" ;;
+    propka|propka3|propka-fast) echo "propka-fast:propka3" ;;
     *) echo "" ;;
   esac
 }
@@ -244,7 +259,11 @@ install_from_source() {
     ln -sfn "$BIN_DIR/$base" "$LIB_DIR/$base"
   done
 
-  install_wrappers "$src/wrappers" "$alias_name"
+  if [[ -d "$tdir/wrappers" ]]; then
+    install_wrappers "$tdir/wrappers" "$alias_name"
+  else
+    install_wrappers "$src/wrappers" "$alias_name"
+  fi
   echo "  -> built & installed $tool into $BIN_DIR"
 }
 

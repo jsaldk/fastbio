@@ -8,7 +8,8 @@
 # lolalign-fast is looked up as $LOLALIGN_FAST_BIN, next to this script, in ../bin, then on PATH.
 set -euo pipefail
 
-here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+self=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s\n' "${BASH_SOURCE[0]}")
+here=$(cd "$(dirname "$self")" && pwd)
 lf=${LOLALIGN_FAST_BIN:-}
 if [[ -z "$lf" ]]; then
   for c in "$here/lolalign-fast" "$here/../bin/lolalign-fast"; do

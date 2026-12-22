@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+SELF="$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s\n' "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${SELF}")" && pwd)"
+for candidate in \
+    "${SCRIPT_DIR}/propka-fast" \
+    "${SCRIPT_DIR}/../bin/propka-fast" \
+    "${SCRIPT_DIR}/../propka-fast" \
+    "${SCRIPT_DIR}/../target/release/propka-fast"; do
+    if [[ -x "${candidate}" ]]; then
+        exec "${candidate}" "$@"
+    fi
+done
+echo "error: propka-fast binary not found next to ${SELF}" >&2
+exit 127
