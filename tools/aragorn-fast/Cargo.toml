@@ -1,0 +1,30 @@
+[package]
+name = "aragorn-fast"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only"
+description = "Clean-room, multithreaded Rust + C11 SIMD reimplementation of ARAGORN v1.2.36 for tRNA, mtRNA, and tmRNA detection"
+build = "build.rs"
+
+[[bin]]
+name = "aragorn-fast"
+path = "src/main.rs"
+
+[lib]
+name = "aragorn_fast"
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+libc = "0.2"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = false
+strip = "symbols"

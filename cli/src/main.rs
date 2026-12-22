@@ -902,6 +902,28 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "CPU EPYC AVX2 16t (1M FASTQ seq -r)", throughput: "0.051s (vs 0.783s 1t)", speedup: "15.3x (3.5x @ 1t)", parity: "exact MD5", vram: "0.00 GiB" },
         ],
     },
+    ToolSpec {
+        name: "aragorn-fast",
+        bin: "aragorn-fast",
+        alias: "aragorn",
+        dir: "tools/aragorn-fast",
+        cuda_so: "",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "ARAGORN v1.2.36 (tRNA, tmRNA, and metazoan mt-tRNA gene finder)",
+        summary: "Clean-room Rust + C11 AVX-512/AVX2 SIMD & multi-threaded ARAGORN/ARWEN with zlib-rs",
+        peak_throughput: "115 Mbp/s metagenome (0.55s/63Mbp) / 118 Mbp/s E. coli (0.04s, 16t)",
+        peak_speedup: "69.9x archaea -i / 43.8x E. coli / 40.3x 63Mbp meta (16t; 5.3-6.2x 1t)",
+        exact_parity: "36/36 0B diff across Prokka -w, -q cloverleaf, -i introns, -mt (1t == 16t)",
+        vram: "0.00 GiB (CPU-only)",
+        weights_hint: "No weights required",
+        cache_subdir: "aragorn-fast",
+        example_cmd: "fastbio aragorn -l -gc11 -w --threads 16 genome.fna",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC AVX2 16t (Archaea 2.3Mbp -i)", throughput: "0.08s (vs 5.59s 1t)", speedup: "69.9x (5.3x @ 1t)", parity: "0B diff", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (63Mbp metagenome)", throughput: "0.55s (vs 22.18s 1t)", speedup: "40.3x (5.9x @ 1t)", parity: "0B diff", vram: "0.00 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
