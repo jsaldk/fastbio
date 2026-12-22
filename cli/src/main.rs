@@ -946,6 +946,28 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "CPU EPYC AVX2 16t (55.7Mbp cohort)", throughput: "0.88s (vs 5.06s 16t / 51.1s 1t)", speedup: "5.7x (58.1x vs 1t)", parity: "264/264 0bp", vram: "0.00 GiB" },
         ],
     },
+    ToolSpec {
+        name: "fastp-fast",
+        bin: "fastp-fast",
+        alias: "fastp",
+        dir: "tools/fastp-fast",
+        cuda_so: "",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "fastp v0.23.1 (all-in-one FASTQ QC, adapter/poly-G trimming, overlap merge)",
+        summary: "Clean-room Rust + C11 AVX-512/AVX2 SIMD fastp with parallel zlib-rs gzip",
+        peak_throughput: "2.78M reads/s PE compute (0.36s/1M) / 1.09s PE .fastq.gz (1M, 16t)",
+        peak_speedup: "8.0x SE / 5.4x PE compute (18.4x vs 1t) / 3.84x PE .gz (16t)",
+        exact_parity: "17/17 100% byte-exact FASTQ, JSON summary/filtering & 1024 5-mers (1t == 16t)",
+        vram: "0.00 GiB (CPU-only)",
+        weights_hint: "No weights required",
+        cache_subdir: "fastp-fast",
+        example_cmd: "fastbio fastp -w 16 -c -i r1.fq.gz -I r2.fq.gz -o out1.fq.gz -O out2.fq.gz",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC AVX2 16t (1M PE compute -c)", throughput: "0.360s (vs 1.955s 16t / 6.61s 1t)", speedup: "5.42x (18.4x vs 1t)", parity: "exact MD5", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (1M PE .fq.gz -c)", throughput: "1.085s (vs 4.170s 16t / 8.19s 1t)", speedup: "3.84x (7.55x vs 1t)", parity: "exact MD5", vram: "0.00 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {

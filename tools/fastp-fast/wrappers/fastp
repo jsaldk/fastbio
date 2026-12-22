@@ -1,0 +1,19 @@
+#!/bin/sh
+# Drop-in replacement wrapper for fastp 0.23.1.
+# Resolves symlinks cleanly so it works from any symlinked bin directory.
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+d=$(dirname "$self")
+
+bin=""
+for candidate in "$d/../bin/fastp-fast" "$d/../fastp-fast" "$d/fastp-fast" "$d/../target/release/fastp-fast"; do
+  if [ -x "$candidate" ]; then
+    bin="$candidate"
+    break
+  fi
+done
+
+if [ -z "$bin" ]; then
+  bin="fastp-fast"
+fi
+
+exec "$bin" "$@"

@@ -1,0 +1,6 @@
+/target
+Cargo.lock
+*.profraw
+*.profdata
+fastp.json
+fastp.html

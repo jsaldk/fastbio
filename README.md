@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 39 Native Tools
+## Overview of All 40 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 39 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 40 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -504,6 +504,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>1.39s → <b>0.15s</b> (E. coli, 16t) · 51.1s → <b>0.88s</b> (56M)</sub></td>
       <td><sub>3.16G → <b>251M</b> RAM (−12.6×, 0 VRAM)</sub></td>
       <td><sub>100% hits across 4 kingdoms (264/264 0bp diff, 1t=16t)</sub></td>
+    </tr>
+    <tr>
+      <td><b><a href="tools/fastp-fast/README.md">fastp-fast</a></b><br><sub>fastp v0.23.1 · <a href="https://github.com/OpenGene/fastp">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/bty560">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-3-8-18-4x.svg" alt="3.8-18.4x"><br><sub>8.0× SE · 5.4× PE (16t; 18.4× vs 1t) · 3.8× PE <code>.gz</code></sub></td>
+      <td><sub>1.96s → <b>0.36s</b> (1M PE) · 4.17s → <b>1.09s</b> (PE <code>.gz</code>, 16t)</sub></td>
+      <td><sub>1.55G → <b>243M</b> (PE <code>.gz</code>) · 1.30G → <b>6M</b> (1t)</sub></td>
+      <td><sub>17/17 exact FASTQ, JSON stats &amp; 5-mers (1t=16t)</sub></td>
     </tr>
   </tbody>
 </table>
