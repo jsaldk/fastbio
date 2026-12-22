@@ -858,6 +858,28 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "CPU EPYC AVX2 16t (50x5Mbp .fna sketch)", throughput: "0.235s (vs 1.323s 16t / 12.28s 1t)", speedup: "5.64x (52.3x vs 1t)", parity: "exact .msh", vram: "0.00 GiB" },
         ],
     },
+    ToolSpec {
+        name: "fastani-fast",
+        bin: "fastani-fast",
+        alias: "fastani",
+        dir: "tools/fastani-fast",
+        cuda_so: "",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "FastANI v1.33 (whole-genome Average Nucleotide Identity)",
+        summary: "Clean-room Rust + C11 AVX-512/AVX2 SIMD winnowed MinHash + CSR index (zero libgsl)",
+        peak_throughput: "434 pairs/s all-vs-all (0.59s for 16x16 3.5Mbp genomes, 16t)",
+        peak_speedup: "12.54x matched 16t / 81.29x vs 1t / 7.45x matched 1t",
+        exact_parity: "156/156 exact pairs (mean |dANI| 0.020%, 0 total_frags diff, 1t == 16t)",
+        vram: "0.00 GiB (CPU-only)",
+        weights_hint: "No weights required",
+        cache_subdir: "fastani-fast",
+        example_cmd: "fastbio fastani --ql genomes.list --rl genomes.list -t 16 --matrix -o ani.out",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC AVX2 16t (16x16 all-vs-all)", throughput: "0.59s (vs 7.40s 16t / 47.96s 1t)", speedup: "12.54x (81.29x vs 1t)", parity: "156/156 pairs", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 1t (16x16 all-vs-all)", throughput: "6.44s (vs 47.96s 1t)", speedup: "7.45x matched 1t", parity: "156/156 pairs", vram: "0.00 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {

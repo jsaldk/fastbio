@@ -21,7 +21,7 @@ ALL_TOOLS=(
   dssp-fast tmalign-fast lolalign-fast bwamem-fast
   jet2-fast fpocket-fast cdhit-fast clustalo-fast trimal-fast propka-fast
   freesasa-fast bedtools-fast infernal-fast bowtie2-fast mcl-fast cutadapt-fast
-  trimmomatic-fast fastqc-fast mash-fast
+  trimmomatic-fast fastqc-fast mash-fast fastani-fast
 )
 
 usage() {
@@ -67,7 +67,8 @@ Tools (short alias or full name, ordered by popularity):
   trimmomatic | trimmomatic-fast  Trimmomatic 0.32 SIMD Illumina read trimmer (SE/PE/.gz)
   fastqc | fastqc-fast         FastQC 0.11.2 SIMD quality control (all 12 modules, .gz)
   mash | mash-fast             Mash 2.1 SIMD MinHash sketch/dist/triangle/screen/paste/info
-  all                          Install all 35 tools
+  fastani | fastANI | fastani-fast  FastANI 1.33 SIMD winnowed-MinHash whole-genome ANI (zero GSL)
+  all                          Install all 36 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -117,6 +118,7 @@ resolve_tool() {
     trimmomatic|trimmomatic-fast) echo "trimmomatic-fast:trimmomatic" ;;
     fastqc|fastqc-fast)         echo "fastqc-fast:fastqc" ;;
     mash|mash-fast)             echo "mash-fast:mash" ;;
+    fastani|fastANI|FastANI|fastani-fast) echo "fastani-fast:fastANI" ;;
     *) echo "" ;;
   esac
 }

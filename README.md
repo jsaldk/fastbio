@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 35 Native Tools
+## Overview of All 36 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 35 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 36 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -472,6 +472,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>3.33s → <b>0.24s</b> (1M <code>dist</code>, 16t) · 12.3s → <b>0.24s</b> (250M <code>sketch</code>)</sub></td>
       <td><sub>24.5M → <b>6.0M</b> <code>screen</code> (0 VRAM)</sub></td>
       <td><sub>100% byte-exact · bidirectional <code>.msh</code> interop</sub></td>
+    </tr>
+    <tr>
+      <td><b><a href="tools/fastani-fast/README.md">fastani-fast</a></b><br><sub>FastANI v1.33 · <a href="https://github.com/ParBLiSS/FastANI">Code</a> · <a href="https://doi.org/10.1038/s41467-018-07641-9">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-7-5-81-3x.svg" alt="7.5-81.3x"><br><sub>12.5× 16×16 (16t) · 81.3× vs 1t · 7.5× matched 1t</sub></td>
+      <td><sub>7.40s → <b>0.59s</b> (16×16, 16t) · 48.0s → <b>6.44s</b> (1t)</sub></td>
+      <td><sub>548M → <b>247M</b> RAM (−55%, 0 VRAM)</sub></td>
+      <td><sub>156/156 exact pairs (mean |ΔANI| 0.020%, 1t=16t)</sub></td>
     </tr>
   </tbody>
 </table>
