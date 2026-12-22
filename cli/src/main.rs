@@ -527,27 +527,6 @@ const TOOLS: &[ToolSpec] = &[
         ],
     },
     ToolSpec {
-        name: "msa-pairformer-fast",
-        bin: "msa-pairformer-fast",
-        alias: "msa-pairformer",
-        dir: "tools/msa-pairformer-fast",
-        cuda_so: "libmsa_pairformer_cuda.so",
-        cuda_cu_file: "",
-        cuda_libs: &[],
-        upstream: "MSA-Pairformer (contact & representation transformer)",
-        summary: "Zero-Python Rust + CUDA 13/12 MSA-Pairformer with FlashAttention, FP16/BF16 Tensor Cores, and AVX-512/AVX2 CPU fallback",
-        peak_throughput: "1.02s/MSA on H200 (L=344)",
-        peak_speedup: "3.2-10.7x GPU vs PyTorch",
-        exact_parity: "r = 0.9999+ contact map parity",
-        vram: "1.9 GiB (vs 5.3 GiB PyTorch)",
-        weights_hint: "Export msa_pairformer.mpf via tools/msa-pairformer-fast/tools/export_weights.py",
-        cache_subdir: "msa-pairformer-fast",
-        example_cmd: "fastbio msa-pairformer --weights msa_pairformer.mpf --msa family.a3m -o out/",
-        benchmarks: &[
-            BenchRow { backend: "H200 CUDA 13 FP16 (L=344)", throughput: "1.02s/MSA", speedup: "3.2-10.7x", parity: "r = 0.9999+", vram: "1.90 GiB" },
-        ],
-    },
-    ToolSpec {
         name: "jet2-fast",
         bin: "jet2-fast",
         alias: "jet2",
@@ -1383,7 +1362,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 29);
+        assert_eq!(TOOLS.len(), 28);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -1405,7 +1384,6 @@ mod tests {
             ("tmalign", "tmalign-fast"),
             ("lolalign", "lolalign-fast"),
             ("bwamem", "bwamem-fast"),
-            ("msa-pairformer", "msa-pairformer-fast"),
             ("jet2", "jet2-fast"),
             ("fpocket", "fpocket-fast"),
             ("cdhit", "cdhit-fast"),
@@ -1421,6 +1399,7 @@ mod tests {
         }
         assert!(find_tool("slae").is_none());
         assert!(find_tool("alphasurf").is_none());
+        assert!(find_tool("msa-pairformer").is_none());
         assert!(find_tool("nonexistent").is_none());
         assert_eq!(find_tool("dssp").unwrap().bin, "mkdssp-fast");
         for t in TOOLS.iter().filter(|t| t.name != "dssp-fast") {

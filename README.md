@@ -9,7 +9,11 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 29 Native Tools
+## Overview of All 28 Native Tools
+
+<p align="center">
+  <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
+</p>
 
 <sub>Ordered by upstream popularity and GitHub stars. Each row names the exact upstream tool version sped up. All figures are head-to-head parity benchmarks against the unmodified upstream reference (`thr` = CPU threads; `n/r` = upstream host RAM not separately recorded). Click any tool name for full multi-hardware tables.</sub>
 
@@ -28,14 +32,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/muscle-fast/README.md">muscle-fast</a></b><br><sub>MUSCLE v5.3 · <a href="https://github.com/rcedgar/muscle">Code</a> · <a href="https://doi.org/10.1038/s41467-022-34630-w">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/150--763x-F97316?style=flat-square" alt="150-763x"><br><sub>1 thr · 17–88× (16 thr)</sub></td>
+      <td><img height="30" src="assets/badges/gpu-150-763x.svg" alt="150-763x"><br><sub>1 thr · 17–88× (16 thr)</sub></td>
       <td><sub>61.8s → <b>0.70s</b> (hemo 500)</sub></td>
       <td><sub>866M → <b>380M</b> + 0.52G VRAM</sub></td>
       <td><sub>100% exact (5/7 MD5)</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/3.5--5.9x-4ADE80?style=flat-square" alt="3.5-5.9x"><br><sub>vs MUSCLE 5.3</sub></td>
+      <td><img height="30" src="assets/badges/cpu-3-5-5-9x.svg" alt="3.5-5.9x"><br><sub>vs MUSCLE 5.3</sub></td>
       <td><sub>61.8s → <b>11.4s</b> (16 thr)</sub></td>
       <td><sub>866M → <b>688M</b> RAM (0 VRAM)</sub></td>
       <td><sub>100% exact (1=32 thr)</sub></td>
@@ -43,14 +47,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/mafft-fast/README.md">mafft-fast</a></b><br><sub>MAFFT v7.526 · <a href="https://mafft.cbrc.jp/alignment/software/">Code</a> · <a href="https://doi.org/10.1093/molbev/mst010">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/77--189x-F97316?style=flat-square" alt="77-189x"><br><sub>DP · 4.6× e2e</sub></td>
+      <td><img height="30" src="assets/badges/gpu-77-189x.svg" alt="77-189x"><br><sub>DP · 4.6× e2e</sub></td>
       <td><sub>7.88s → <b>0.044s</b> (L-INS-i DP)</sub></td>
       <td><sub>0 → <b>0.51G</b> VRAM (518M)</sub></td>
       <td><sub>25/25 bit-exact</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/2.8--5.3x-4ADE80?style=flat-square" alt="2.8-5.3x"><br><sub>vs C MAFFT (16 thr)</sub></td>
+      <td><img height="30" src="assets/badges/cpu-2-8-5-3x.svg" alt="2.8-5.3x"><br><sub>vs C MAFFT (16 thr)</sub></td>
       <td><sub>2.70s → <b>0.66s</b> (adeno L)</sub></td>
       <td><sub>287M → <b>2.0M</b> (FFT-NS-2)</sub></td>
       <td><sub>25/25 bit-exact</sub></td>
@@ -58,14 +62,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/famsa-fast/README.md">famsa-fast</a></b><br><sub>FAMSA 2 v2.5.2 · <a href="https://github.com/refresh-bio/FAMSA">Code</a> · <a href="https://doi.org/10.1038/s41587-026-03095-3">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/6.89x%20e2e-F97316?style=flat-square" alt="6.89x e2e"><br><sub>42–348× tree</sub></td>
+      <td><img height="30" src="assets/badges/gpu-6-89x-e2e.svg" alt="6.89x e2e"><br><sub>42–348× tree</sub></td>
       <td><sub>22.7s → <b>3.29s</b> (100k LRR)</sub></td>
       <td><sub>0 → <b>0.34G</b> VRAM (O(N))</sub></td>
       <td><sub>16/16 bit-exact</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/2.4--4.6x-4ADE80?style=flat-square" alt="2.4-4.6x"><br><sub>e2e (32 thr)</sub></td>
+      <td><img height="30" src="assets/badges/cpu-2-4-4-6x.svg" alt="2.4-4.6x"><br><sub>e2e (32 thr)</sub></td>
       <td><sub>22.7s → <b>9.54s</b> (100k) · 2.29→<b>0.50s</b></sub></td>
       <td><sub>O(N·L) RAM (0 VRAM)</sub></td>
       <td><sub>16/16 bit-exact</sub></td>
@@ -73,14 +77,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/plmc-cuda/README.md">plmc-cuda</a></b><br><sub>PLMC <code>1a9a1e9</code> · <a href="https://github.com/debbiemarkslab/plmc">Code</a> · <a href="https://www.nature.com/articles/nbt.3769">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/321--491x-F97316?style=flat-square" alt="321-491x"><br><sub>1 thr · 67–102× (16 thr)</sub></td>
+      <td><img height="30" src="assets/badges/gpu-321-491x.svg" alt="321-491x"><br><sub>1 thr · 67–102× (16 thr)</sub></td>
       <td><sub>178s / 37.1s → <b>0.55s</b> (FP64)</sub></td>
       <td><sub>0 → <b>0.5–2.0G</b> VRAM</sub></td>
       <td><sub>159/159, byte-exact</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/29--49x-4ADE80?style=flat-square" alt="29-49x"><br><sub>1 thr · 6.1–10.3× (16 thr)</sub></td>
+      <td><img height="30" src="assets/badges/cpu-29-49x.svg" alt="29-49x"><br><sub>1 thr · 6.1–10.3× (16 thr)</sub></td>
       <td><sub>178s / 37.1s → <b>6.08s</b> (64 thr)</sub></td>
       <td><sub>n/r → <b>0.25–2G</b> RAM (0 VRAM)</sub></td>
       <td><sub>159/159, exact FP64</sub></td>
@@ -88,14 +92,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/gemme-fast/README.md">gemme-fast</a></b><br><sub>GEMME (2019) · <a href="http://www.lcqb.upmc.fr/GEMME/">Code</a> · <a href="https://doi.org/10.1093/molbev/msz179">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/15.8--127x%20GPU-F97316?style=flat-square" alt="15.8-127x GPU"><br><sub>vs R · CUDA init bound</sub></td>
+      <td><img height="30" src="assets/badges/gpu-15-8-127x-gpu.svg" alt="15.8-127x GPU"><br><sub>vs R · CUDA init bound</sub></td>
       <td><sub>10.7s / 91.6s → <b>0.68s / 0.72s</b> (14.8k / 236k seq)</sub></td>
       <td><sub>373M / 3.8G → <b>107M / 164M</b> RAM · 8–121 MiB VRAM</sub></td>
       <td><sub>GPU == CPU byte-identical</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/370--405x-4ADE80?style=flat-square" alt="370-405x"><br><sub>vs R (32 thr)</sub></td>
+      <td><img height="30" src="assets/badges/cpu-370-405x.svg" alt="370-405x"><br><sub>vs R (32 thr)</sub></td>
       <td><sub>10.7s / 91.6s → <b>0.029s / 0.226s</b></sub></td>
       <td><sub>373M / 3.8G → <b>5.5M / 63M</b> RAM</sub></td>
       <td><sub>max_abs 5.0e-14 vs R (FP64)</sub></td>
@@ -103,7 +107,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><b><a href="tools/jet2-fast/README.md">jet2-fast</a></b><br><sub>JET2 (2015) · <a href="http://www.lcqb.upmc.fr/JET2/">Code</a> · <a href="https://doi.org/10.1371/journal.pcbi.1004580">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/2738--5166x-4ADE80?style=flat-square" alt="2738-5166x"><br><sub>vs Java JET2+MUSCLE v3 (8 thr)</sub></td>
+      <td><img height="30" src="assets/badges/cpu-2738-5166x.svg" alt="2738-5166x"><br><sub>vs Java JET2+MUSCLE v3 (8 thr)</sub></td>
       <td><sub>124–155s → <b>0.03–0.05s</b></sub></td>
       <td><sub>858–963M → <b>8–11M</b> RAM</sub></td>
       <td><sub>GEMME Sp 0.995–0.998 (OXDA 0.958, DMS+)</sub></td>
@@ -111,14 +115,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/catapro-fast/README.md">catapro-fast</a></b><br><sub>CataPro <code>680aae1</code> · <a href="https://github.com/zchwang/CataPro">Code</a> · <a href="https://doi.org/10.1038/s41467-025-58038-4">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/88.4x%20GPU-F97316?style=flat-square" alt="88.4x GPU"><br><sub>461–3,537× vs CPU</sub></td>
+      <td><img height="30" src="assets/badges/gpu-88-4x-gpu.svg" alt="88.4x GPU"><br><sub>461–3,537× vs CPU</sub></td>
       <td><sub>58.7s → <b>0.84s</b> (256 pairs)</sub></td>
       <td><sub>5.10G → <b>3.55G</b> VRAM (−30%)</sub></td>
       <td><sub>r = 0.99999996</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/7.3--56x-4ADE80?style=flat-square" alt="7.3-56x"><br><sub>CPU · 1.8× Ref GPU</sub></td>
+      <td><img height="30" src="assets/badges/cpu-7-3-56x.svg" alt="7.3-56x"><br><sub>CPU · 1.8× Ref GPU</sub></td>
       <td><sub>5.97s (5) → <b>10.5s</b> (64 pairs)</sub></td>
       <td><sub>n/r → <b>~4G</b> RAM (0 VRAM)</sub></td>
       <td><sub>r = 1.000000 (FP32)</sub></td>
@@ -126,14 +130,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/grasp-fast/README.md">grasp-fast</a></b><br><sub>GrASP <code>0a01251</code> · <a href="https://github.com/tiwarylab/GrASP">Code</a> · <a href="https://pubs.acs.org/doi/10.1021/acs.jcim.3c01698">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/140x%20e2e-F97316?style=flat-square" alt="140x e2e"><br><sub>392× GNN</sub></td>
+      <td><img height="30" src="assets/badges/gpu-140x-e2e.svg" alt="140x e2e"><br><sub>392× GNN</sub></td>
       <td><sub>88.1s → <b>0.63s</b> (5 PDB)</sub></td>
       <td><sub>n/r → <b>0.11G</b> VRAM (108M)</sub></td>
       <td><sub>r = 1.0000, 5/5</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/80.7x-4ADE80?style=flat-square" alt="80.7x"><br><sub>4 thr · 72.3× (1 thr)</sub></td>
+      <td><img height="30" src="assets/badges/cpu-80-7x.svg" alt="80.7x"><br><sub>4 thr · 72.3× (1 thr)</sub></td>
       <td><sub>88.1s → <b>1.09s</b> (4 thr)</sub></td>
       <td><sub>n/r → <b>&lt;256M</b> RAM (0 VRAM)</sub></td>
       <td><sub>r = 1.0000, 5/5</sub></td>
@@ -141,14 +145,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/enzymm-fast/README.md">enzymm-fast</a></b><br><sub>EnzyMM v0.3.1 · <a href="https://github.com/RayHackett/enzymm">Code</a> · <a href="https://doi.org/10.64898/2026.02.10.705182">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/656x-F97316?style=flat-square" alt="656x"><br><sub>1 thr · 44.9× (64 thr)</sub></td>
+      <td><img height="30" src="assets/badges/gpu-656x.svg" alt="656x"><br><sub>1 thr · 44.9× (64 thr)</sub></td>
       <td><sub>392s / 26.8s → <b>0.66s</b> (165 PDB)</sub></td>
       <td><sub>0 → <b>1.56G</b> VRAM</sub></td>
       <td><sub>411/411 bit-exact</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/300x-4ADE80?style=flat-square" alt="300x"><br><sub>1 thr · 20.5× (64 thr)</sub></td>
+      <td><img height="30" src="assets/badges/cpu-300x.svg" alt="300x"><br><sub>1 thr · 20.5× (64 thr)</sub></td>
       <td><sub>392s / 26.8s → <b>1.31s</b> (64 thr)</sub></td>
       <td><sub>n/r → <b>~256M</b> RAM (0 VRAM)</sub></td>
       <td><sub>411/411 bit-exact</sub></td>
@@ -156,14 +160,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/allmetal3d-fast/README.md">allmetal3d-fast</a></b><br><sub>AllMetal3D v0.7.3 · <a href="https://lcbc-epfl.github.io/allmetal3d/">Code</a> · <a href="https://doi.org/10.1101/2025.02.05.636627">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/13.9x-F97316?style=flat-square" alt="13.9x"><br><sub>e2e (RTX 5090)</sub></td>
+      <td><img height="30" src="assets/badges/gpu-13-9x.svg" alt="13.9x"><br><sub>e2e (RTX 5090)</sub></td>
       <td><sub>169s → <b>12.1s</b> (5 PDB, 246 box)</sub></td>
       <td><sub>n/r → <b>2.41G</b> VRAM (no cuFFT)</sub></td>
       <td><sub>r = 1.0000 (&lt;2.4e-6)</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/56.6x-4ADE80?style=flat-square" alt="56.6x"><br><sub>vs PyTorch CPU</sub></td>
+      <td><img height="30" src="assets/badges/cpu-56-6x.svg" alt="56.6x"><br><sub>vs PyTorch CPU</sub></td>
       <td><sub>Upstream fails → <b>1.19 box/s</b></sub></td>
       <td><sub>n/r → <b>~1G</b> RAM (0 VRAM)</sub></td>
       <td><sub>r = 1.0000 (2.2e-7)</sub></td>
@@ -171,14 +175,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/squidly-fast/README.md">squidly-fast</a></b><br><sub>Squidly <code>d4b102c</code> + ESM-2 3B · <a href="https://github.com/WRiegs/Squidly">Code</a> · <a href="https://www.biorxiv.org/content/10.1101/2025.06.13.659624v1">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/~53x-F97316?style=flat-square" alt="~53x"><br><sub>e2e · 4.1× less VRAM</sub></td>
+      <td><img height="30" src="assets/badges/gpu-53x.svg" alt="~53x"><br><sub>e2e · 4.1× less VRAM</sub></td>
       <td><sub>132s (2) → <b>4.79s</b> (4 seq)</sub></td>
       <td><sub>~25G → <b>6.16G</b> VRAM (−75%)</sub></td>
       <td><sub>r = 0.99999985, 4/4</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/CPU%20fallback-4ADE80?style=flat-square" alt="CPU fallback"><br><sub>8 thr (OpenBLAS)</sub></td>
+      <td><img height="30" src="assets/badges/neutral-cpu-fallback.svg" alt="CPU fallback"><br><sub>8 thr (OpenBLAS)</sub></td>
       <td><sub><b>7.05s</b> ESM2 + 0.06s heads</sub></td>
       <td><sub>0 VRAM (OpenBLAS)</sub></td>
       <td><sub>Exact FP32 path</sub></td>
@@ -186,14 +190,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/fieldtools-fast/README.md">fieldtools-fast</a></b><br><sub>FieldTools (2024) · <a href="https://github.com/bunzela/FieldTools">Code</a> · <a href="https://doi.org/10.1021/acscatal.3c05302">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/5.8--360x%20GPU-F97316?style=flat-square" alt="5.8-360x GPU"><br><sub>vs Python · CUDA init bound</sub></td>
+      <td><img height="30" src="assets/badges/gpu-5-8-360x-gpu.svg" alt="5.8-360x GPU"><br><sub>vs Python · CUDA init bound</sub></td>
       <td><sub>5.14s / 425s → <b>0.88s / 1.18s</b> (10 / 1000 frames)</sub></td>
       <td><sub>105M / 1.2G → <b>119M / 1.0G</b> RAM · 37–512 MiB VRAM</sub></td>
       <td><sub>GPU == CPU byte-identical</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/198--3033x-4ADE80?style=flat-square" alt="198-3033x"><br><sub>vs Python (32 thr)</sub></td>
+      <td><img height="30" src="assets/badges/cpu-198-3033x.svg" alt="198-3033x"><br><sub>vs Python (32 thr)</sub></td>
       <td><sub>5.14s / 425s → <b>0.026s / 0.140s</b></sub></td>
       <td><sub>105M / 1.2G → <b>18M / 1.0G</b> RAM</sub></td>
       <td><sub>max_abs 3.2e-12 (TIP4P FP64)</sub></td>
@@ -201,14 +205,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/kraken2-fast/README.md">kraken2-fast</a></b><br><sub>Kraken 2 v2.0.9-beta · <a href="https://github.com/DerrickWood/kraken2">Code</a> · <a href="https://doi.org/10.1186/s13059-019-1891-0">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/3.7--8.8x-F97316?style=flat-square" alt="3.7-8.8x"><br><sub>vs Kraken 2 wall (RTX A5000)</sub></td>
+      <td><img height="30" src="assets/badges/gpu-3-7-8-8x.svg" alt="3.7-8.8x"><br><sub>vs Kraken 2 wall (RTX A5000)</sub></td>
       <td><sub>35.25s → <b>4.12s</b> (16M reads, 4 thr)</sub></td>
       <td><sub>8.13G → <b>1.30G</b> RAM + 8.3G VRAM</sub></td>
       <td><sub>Byte-identical output</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/3.9--11.1x-4ADE80?style=flat-square" alt="3.9-11.1x"><br><sub>vs Kraken 2 wall (1-32 thr)</sub></td>
+      <td><img height="30" src="assets/badges/cpu-3-9-11-1x.svg" alt="3.9-11.1x"><br><sub>vs Kraken 2 wall (1-32 thr)</sub></td>
       <td><sub>6.89s → <b>0.62s</b> (4M reads, 32 thr)</sub></td>
       <td><sub>8.70G → <b>8.20G</b> RAM (0 VRAM)</sub></td>
       <td><sub>Byte-identical output</sub></td>
@@ -216,14 +220,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/prodigal-fast/README.md">prodigal-fast</a></b><br><sub>Prodigal v2.6.3 · <a href="https://github.com/hyattpd/Prodigal">Code</a> · <a href="https://doi.org/10.1186/1471-2105-11-119">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/146--302x-F97316?style=flat-square" alt="146-302x"><br><sub>meta mode vs Prodigal 2.6.3 (RTX A5000)</sub></td>
+      <td><img height="30" src="assets/badges/gpu-146-302x.svg" alt="146-302x"><br><sub>meta mode vs Prodigal 2.6.3 (RTX A5000)</sub></td>
       <td><sub>5853s → <b>19.4s</b> (679 Mbp, 16 thr)</sub></td>
       <td><sub>65M → <b>4.6G</b> RAM + 2.2G VRAM</sub></td>
       <td><sub>md5 = upstream</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/6--701x-4ADE80?style=flat-square" alt="6-701x"><br><sub>1 genome 6-46x · meta 25-701x (1-64 thr)</sub></td>
+      <td><img height="30" src="assets/badges/cpu-6-701x.svg" alt="6-701x"><br><sub>1 genome 6-46x · meta 25-701x (1-64 thr)</sub></td>
       <td><sub>4847s → <b>6.91s</b> (679 Mbp meta, 64 thr)</sub></td>
       <td><sub>58M → <b>1.9G</b> RAM (0 VRAM)</sub></td>
       <td><sub>Identical gbk/faa/fna</sub></td>
@@ -231,14 +235,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/fasttree-fast/README.md">fasttree-fast</a></b><br><sub>FastTree v2.1.8 · <a href="http://www.microbesonline.org/fasttree/">Code</a> · <a href="https://doi.org/10.1371/journal.pone.0009490">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/3.16x-F97316?style=flat-square" alt="3.16x"><br><sub>vs FastTreeMP-16 (RTX A5000)</sub></td>
+      <td><img height="30" src="assets/badges/gpu-3-16x.svg" alt="3.16x"><br><sub>vs FastTreeMP-16 (RTX A5000)</sub></td>
       <td><sub>23.9 min → <b>7.6 min</b> (14.6k × 860, 16 thr)</sub></td>
       <td><sub>622M → <b>762M</b> RAM + 286M VRAM</sub></td>
       <td><sub>Identical tree</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/1.7--4.1x-4ADE80?style=flat-square" alt="1.7-4.1x"><br><sub>1 thr 1.7-2.1x · 16 thr 2.5-4.1x</sub></td>
+      <td><img height="30" src="assets/badges/cpu-1-7-4-1x.svg" alt="1.7-4.1x"><br><sub>1 thr 1.7-2.1x · 16 thr 2.5-4.1x</sub></td>
       <td><sub>41.2s → <b>10.2s</b> (380 × 1887, 16 thr)</sub></td>
       <td><sub>75M → <b>81M</b> RAM (0 VRAM)</sub></td>
       <td><sub>Identical tree</sub></td>
@@ -246,14 +250,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/emboss-align-fast/README.md">emboss-align-fast</a></b><br><sub>EMBOSS 6.6.0.0 · <a href="https://emboss.sourceforge.net/">Code</a> · <a href="https://doi.org/10.1016/S0168-9525(00)02024-2">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/37--157x-F97316?style=flat-square" alt="37-157x"><br><sub>needle/water vs EMBOSS 6.6 (RTX A5000)</sub></td>
+      <td><img height="30" src="assets/badges/gpu-37-157x.svg" alt="37-157x"><br><sub>needle/water vs EMBOSS 6.6 (RTX A5000)</sub></td>
       <td><sub>121.1s → <b>0.77s</b> (water 1 × 27,546)</sub></td>
       <td><sub>19M → <b>203M</b> RAM + 4.0G VRAM</sub></td>
       <td><sub>Byte-identical reports</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/15--300x-4ADE80?style=flat-square" alt="15-300x"><br><sub>1 thr 15-36x · 16 thr 52-300x</sub></td>
+      <td><img height="30" src="assets/badges/cpu-15-300x.svg" alt="15-300x"><br><sub>1 thr 15-36x · 16 thr 52-300x</sub></td>
       <td><sub>129.2s → <b>0.43s</b> (water 1 × 27,546, 16 thr)</sub></td>
       <td><sub>19M → <b>158M</b> RAM (0 VRAM)</sub></td>
       <td><sub>Byte-identical reports</sub></td>
@@ -261,14 +265,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/hmmer-fast/README.md">hmmer-fast</a></b><br><sub>HMMER 3.4 · <a href="https://github.com/EddyRivasLab/hmmer">Code</a> · <a href="https://doi.org/10.1371/journal.pcbi.1002195">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/18.8--57.1x-F97316?style=flat-square" alt="18.8-57.1x"><br><sub>hmmsearch 18.8x · hmmscan 57.1x (RTX A5000, 16 thr)</sub></td>
+      <td><img height="30" src="assets/badges/gpu-18-8-57-1x.svg" alt="18.8-57.1x"><br><sub>hmmsearch 18.8x · hmmscan 57.1x (RTX A5000, 16 thr)</sub></td>
       <td><sub>719.5s → <b>12.6s</b> (hmmscan, 16 thr)</sub></td>
       <td><sub>1159M → <b>608M</b> RAM + 0.49G VRAM (hmmsearch)</sub></td>
       <td><sub>CUDA 13 == CUDA 12 == CPU exact</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/14.9--73.0x-4ADE80?style=flat-square" alt="14.9-73.0x"><br><sub>hmmsearch 14.9x · hmmscan 73.0x (EPYC AVX2, 16 thr)</sub></td>
+      <td><img height="30" src="assets/badges/cpu-14-9-73-0x.svg" alt="14.9-73.0x"><br><sub>hmmsearch 14.9x · hmmscan 73.0x (EPYC AVX2, 16 thr)</sub></td>
       <td><sub>788.7s → <b>10.8s</b> (hmmscan, 16 thr)</sub></td>
       <td><sub>978M → <b>393M</b> RAM (0 VRAM)</sub></td>
       <td><sub>15/15 files identical · 0 diff lines full-size</sub></td>
@@ -276,14 +280,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/dssp-fast/README.md">dssp-fast</a></b><br><sub>DSSP 2.0.4 · <a href="https://github.com/PDB-REDO/dssp">Code</a> · <a href="https://doi.org/10.1002/bip.360221211">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/40--49x-F97316?style=flat-square" alt="40-49x"><br><sub>1,393 PDB · 16 thr (10–13× vs 16 parallel mkdssp)</sub></td>
+      <td><img height="30" src="assets/badges/gpu-40-49x.svg" alt="40-49x"><br><sub>1,393 PDB · 16 thr (10–13× vs 16 parallel mkdssp)</sub></td>
       <td><sub>80.0s → <b>1.64s</b> (1,393 PDB, A5000)</sub></td>
       <td><sub>15M/proc → <b>571M</b> RAM + 0.29G VRAM</sub></td>
       <td><sub>1,346/1,346 byte-identical</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/16--27x-4ADE80?style=flat-square" alt="16-27x"><br><sub>vs mkdssp 2.0.4 (16 thr) · 1 thr 1.7–2.2×</sub></td>
+      <td><img height="30" src="assets/badges/cpu-16-27x.svg" alt="16-27x"><br><sub>vs mkdssp 2.0.4 (16 thr) · 1 thr 1.7–2.2×</sub></td>
       <td><sub>84.3s → <b>3.20s</b> (1,393 PDB, 16 thr)</sub></td>
       <td><sub>14M/proc → <b>453M</b> RAM (0 VRAM)</sub></td>
       <td><sub>100% byte-identical (SS, H-bond, ACC)</sub></td>
@@ -291,14 +295,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/tmalign-fast/README.md">tmalign-fast</a></b><br><sub>TM-align 20190822 · <a href="https://zhanggroup.org/TM-align/">Code</a> · <a href="https://doi.org/10.1093/nar/gki524">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/24--31x-F97316?style=flat-square" alt="24-31x"><br><sub>vs serial TMalign · FP64-bound (A5000)</sub></td>
+      <td><img height="30" src="assets/badges/gpu-24-31x.svg" alt="24-31x"><br><sub>vs serial TMalign · FP64-bound (A5000)</sub></td>
       <td><sub>1415.7s → <b>45.3s</b> (4,950 pairs, A5000)</sub></td>
       <td><sub>26M → <b>155M</b> RAM + 0.40G VRAM</sub></td>
       <td><sub>4,950/4,950 byte-identical</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/134--137x-4ADE80?style=flat-square" alt="134-137x"><br><sub>128 thr · 2.2× vs 128 parallel TMalign · 1 thr 2.3–2.4×</sub></td>
+      <td><img height="30" src="assets/badges/cpu-134-137x.svg" alt="134-137x"><br><sub>128 thr · 2.2× vs 128 parallel TMalign · 1 thr 2.3–2.4×</sub></td>
       <td><sub>1415.7s → <b>10.4s</b> (4,950 pairs, 128 thr)</sub></td>
       <td><sub>26M → <b>917M</b> RAM (0 VRAM)</sub></td>
       <td><sub>100% byte-identical (TM, RMSD, alignment)</sub></td>
@@ -306,14 +310,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/lolalign-fast/README.md">lolalign-fast</a></b><br><sub>Foldseek <code>463739e</code> · <a href="https://github.com/steineggerlab/foldseek">Code</a> · <a href="https://doi.org/10.1038/s41592-026-03249-w">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/1.7--2.7x-F97316?style=flat-square" alt="1.7-2.7x"><br><sub>vs Foldseek 16 thr (no upstream GPU) · A5000 / L4</sub></td>
+      <td><img height="30" src="assets/badges/gpu-1-7-2-7x.svg" alt="1.7-2.7x"><br><sub>vs Foldseek 16 thr (no upstream GPU) · A5000 / L4</sub></td>
       <td><sub>449.4s → <b>166.5s</b> (250,000 pairs, A5000)</sub></td>
       <td><sub>612M → <b>905M</b> RAM + 14.0G VRAM</sub></td>
       <td><sub>250,000/250,000 rows identical</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/1.2--2.6x-4ADE80?style=flat-square" alt="1.2-2.6x"><br><sub>16 thr vs Foldseek <code>--alignment-type 3</code> · 1 thr 1.17×</sub></td>
+      <td><img height="30" src="assets/badges/cpu-1-2-2-6x.svg" alt="1.2-2.6x"><br><sub>16 thr vs Foldseek <code>--alignment-type 3</code> · 1 thr 1.17×</sub></td>
       <td><sub>449.4s → <b>363.1s</b> (250,000 pairs, 16 thr)</sub></td>
       <td><sub>612M → <b>704M</b> RAM (0 VRAM)</sub></td>
       <td><sub>100% row-identical (LoLscore, prob, alignment)</sub></td>
@@ -321,44 +325,29 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/bwamem-fast/README.md">bwamem-fast</a></b><br><sub>BWA 0.7.17-r1188 · <a href="https://github.com/lh3/bwa">Code</a> · <a href="https://arxiv.org/abs/1303.3997">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/2.2--2.3x-F97316?style=flat-square" alt="2.2-2.3x"><br><sub>vs <code>bwa mem</code> 16 thr · GPU seeding (A5000)</sub></td>
+      <td><img height="30" src="assets/badges/gpu-2-2-2-3x.svg" alt="2.2-2.3x"><br><sub>vs <code>bwa mem</code> 16 thr · GPU seeding (A5000)</sub></td>
       <td><sub>44.7s → <b>19.8s</b> (500k PE pairs, GRCh38, A5000)</sub></td>
       <td><sub>6.30G → <b>6.99G</b> RAM + 8.0G VRAM</sub></td>
       <td><sub>999,958/999,958 SAM records identical</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/2.5--2.7x-4ADE80?style=flat-square" alt="2.5-2.7x"><br><sub>24 thr vs <code>bwa mem</code> 0.7.17 · AVX2 / AVX-512BW</sub></td>
+      <td><img height="30" src="assets/badges/cpu-2-5-2-7x.svg" alt="2.5-2.7x"><br><sub>24 thr vs <code>bwa mem</code> 0.7.17 · AVX2 / AVX-512BW</sub></td>
       <td><sub>30.0s → <b>12.1s</b> (500k PE pairs, GRCh38, 24 thr)</sub></td>
       <td><sub>6.26G → <b>6.59G</b> RAM (0 VRAM)</sub></td>
       <td><sub>100% byte-identical SAM (SE + PE)</sub></td>
     </tr>
     <tr>
-      <td rowspan="2"><b><a href="tools/msa-pairformer-fast/README.md">msa-pairformer-fast</a></b><br><sub>MSA_Pairformer v1.0.1+33 · <a href="https://github.com/yoakiyama/MSA_Pairformer">Code</a></sub></td>
-      <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/1.8--3.9x-F97316?style=flat-square" alt="1.8-3.9x"><br><sub><code>--mode unmasked</code> <b>0.27–0.92s</b> · <code>--embeddings</code></sub></td>
-      <td><sub>1.40s → <b>0.36s</b> (fp32) · 42.0s → <b>22.4s</b> (DMS)</sub></td>
-      <td><sub>11.7G → <b>1.84G</b> VRAM (−84%) · CASP3 <b>738M</b></sub></td>
-      <td><sub>fp32 r=1.000000 · emb r=1.000000</sub></td>
-    </tr>
-    <tr>
-      <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/0.94--0.97x-4ADE80?style=flat-square" alt="0.94-0.97x"><br><sub>vs PyTorch CPU (8 thr, fp32)</sub></td>
-      <td><sub>8.51s → <b>9.06s</b> (S=64) · 34.1s → <b>35.2s</b> (4 pos)</sub></td>
-      <td><sub>1.55G → <b>0.81G</b> RAM (−48%, 0 VRAM)</sub></td>
-      <td><sub>fp32 r=1.000000 (max 1.2e-5)</sub></td>
-    </tr>
-    <tr>
       <td rowspan="2"><b><a href="tools/fpocket-fast/README.md">fpocket-fast</a></b><br><sub>fpocket 4.0 · <a href="https://github.com/Discngine/fpocket">Code</a> · <a href="https://doi.org/10.1186/1471-2105-10-168">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/132x-F97316?style=flat-square" alt="132x"><br><sub>150-PDB cohort (H200)</sub></td>
+      <td><img height="30" src="assets/badges/gpu-132x.svg" alt="132x"><br><sub>150-PDB cohort (H200)</sub></td>
       <td><sub>425.1s → <b>3.23s</b> (150 PDB)</sub></td>
       <td><sub><b>592M</b> VRAM</sub></td>
       <td><sub>150/150 top pockets · 4,828/4,828 scores</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/14.4--395x-4ADE80?style=flat-square" alt="14.4-395x"><br><sub>1 thr 14.4× · 16 thr 62× (20p) / 395× (150p)</sub></td>
+      <td><img height="30" src="assets/badges/cpu-14-4-395x.svg" alt="14.4-395x"><br><sub>1 thr 14.4× · 16 thr 62× (20p) / 395× (150p)</sub></td>
       <td><sub>5.60s → <b>0.09s</b> (20p, 16t) · 525.7s → <b>1.33s</b> (150p)</sub></td>
       <td><sub>0 VRAM (zero-Qhull)</sub></td>
       <td><sub>Exact score &amp; druggability vs fpocket 4.0</sub></td>
@@ -366,14 +355,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/cdhit-fast/README.md">cdhit-fast</a></b><br><sub>CD-HIT 4.8.1 · <a href="https://github.com/weizhongli/cdhit">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btl158">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/7.6x%20geomean-F97316?style=flat-square" alt="7.6x geomean"><br><sub>1.8–15.9× matched (12t, L40) · up to 100.8× vs 1t</sub></td>
+      <td><img height="30" src="assets/badges/gpu-7-6x-geomean.svg" alt="7.6x geomean"><br><sub>1.8–15.9× matched (12t, L40) · up to 100.8× vs 1t</sub></td>
       <td><sub>16.6s → <b>2.72s</b> (sp100k c90 g1) · 9–16× at c50–70</sub></td>
       <td><sub><b>4.5G</b> VRAM (sp100k)</sub></td>
       <td><sub>12/12 + 18/18 byte-identical (incl. 10k aa reps)</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/4.2x%20geomean-4ADE80?style=flat-square" alt="4.2x geomean"><br><sub>5–19.1× at c90/95 (32t) · 12.4× geomean vs 1t</sub></td>
+      <td><img height="30" src="assets/badges/cpu-4-2x-geomean.svg" alt="4.2x geomean"><br><sub>5–19.1× at c90/95 (32t) · 12.4× geomean vs 1t</sub></td>
       <td><sub>26.3s → <b>1.82s</b> (sp100k c90, 32t)</sub></td>
       <td><sub>0 VRAM (AVX-512 / AVX2)</sub></td>
       <td><sub>Byte-identical .fa &amp; .clstr (all 4 tools)</sub></td>
@@ -381,14 +370,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/clustalo-fast/README.md">clustalo-fast</a></b><br><sub>Clustal Omega v1.2.4 · <a href="http://www.clustal.org/omega/">Code</a> · <a href="https://doi.org/10.1038/msb.2011.75">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/4.6--15.2x-F97316?style=flat-square" alt="4.6-15.2x"><br><sub>matched 16t (RTX 3070 Ti)</sub></td>
+      <td><img height="30" src="assets/badges/gpu-4-6-15-2x.svg" alt="4.6-15.2x"><br><sub>matched 16t (RTX 3070 Ti)</sub></td>
       <td><sub>85.3s → <b>5.60s</b> (long1000) · 11.4s → <b>1.56s</b> (hemo4188)</sub></td>
       <td><sub><b>9–20M</b> VRAM</sub></td>
       <td><sub>CU13 == CU12 == CPU == upstream MD5</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/10.2--28.3x-4ADE80?style=flat-square" alt="10.2-28.3x"><br><sub>matched 16t vs Clustal Omega 1.2.4 (EPYC AVX2)</sub></td>
+      <td><img height="30" src="assets/badges/cpu-10-2-28-3x.svg" alt="10.2-28.3x"><br><sub>matched 16t vs Clustal Omega 1.2.4 (EPYC AVX2)</sub></td>
       <td><sub>439.5s → <b>15.5s</b> (long5000) · 88.5s → <b>3.25s</b> (long1000)</sub></td>
       <td><sub>350M → <b>302M</b> RAM (0 VRAM)</sub></td>
       <td><sub>7/7 MD5 bit-exact &amp; deterministic (1t=16t)</sub></td>
@@ -396,7 +385,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><b><a href="tools/trimal-fast/README.md">trimal-fast</a></b><br><sub>trimAl v1.4.rev15 · <a href="https://github.com/inab/trimal">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btp348">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/17--411x-4ADE80?style=flat-square" alt="17-411x"><br><sub>105–170× <code>-automated1</code> · 363–411× <code>-resoverlap</code></sub></td>
+      <td><img height="30" src="assets/badges/cpu-17-411x.svg" alt="17-411x"><br><sub>105–170× <code>-automated1</code> · 363–411× <code>-resoverlap</code></sub></td>
       <td><sub>16.1s → <b>0.11s</b> (hemo4188) · 6.52s → <b>0.038s</b> (long1000)</sub></td>
       <td><sub>138M → <b>67M</b> RAM (0 VRAM)</sub></td>
       <td><sub>100% MD5 byte-identical (12 fmts, 1t=16t)</sub></td>
@@ -404,7 +393,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><b><a href="tools/propka-fast/README.md">propka-fast</a></b><br><sub>PROPKA 3.5.1 · <a href="https://github.com/jensengroup/propka">Code</a> · <a href="https://doi.org/10.1021/ct100578z">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/29.5--956x-4ADE80?style=flat-square" alt="29.5-956x"><br><sub>30–101× 1t cold · 214× 8t (10p) · 956× 16t (100p)</sub></td>
+      <td><img height="30" src="assets/badges/cpu-29-5-956x.svg" alt="29.5-956x"><br><sub>30–101× 1t cold · 214× 8t (10p) · 956× 16t (100p)</sub></td>
       <td><sub>2.78s → <b>0.027s</b> (1brs) · 6.65s → <b>0.031s</b> (10p, 8t)</sub></td>
       <td><sub>32M → <b>6.8M</b> RAM (0 VRAM)</sub></td>
       <td><sub>10/10 byte-exact <code>.pka</code> (0.000 max |ΔpKa|)</sub></td>
@@ -412,7 +401,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><b><a href="tools/freesasa-fast/README.md">freesasa-fast</a></b><br><sub>FreeSASA 2.2.1 · <a href="https://github.com/mittinatten/freesasa">Code</a> · <a href="https://doi.org/10.12688/f1000research.7931.1">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/5.1--64.2x-4ADE80?style=flat-square" alt="5.1-64.2x"><br><sub>6.0–6.4× matched (1–16t) · 64.2× LR / 44.1× SR vs 1t</sub></td>
+      <td><img height="30" src="assets/badges/cpu-5-1-64-2x.svg" alt="5.1-64.2x"><br><sub>6.0–6.4× matched (1–16t) · 64.2× LR / 44.1× SR vs 1t</sub></td>
       <td><sub>6.59s → <b>0.103s</b> (100p LR, 16t) · 171ms → <b>2.68ms</b> (1brs)</sub></td>
       <td><sub>28M → <b>2.0M</b> RAM (0 VRAM)</sub></td>
       <td><sub>10/10 exact (LR ≤4.7e-8 rel · SR ≤8.8e-11, 0 flips)</sub></td>
@@ -420,7 +409,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><b><a href="tools/bedtools-fast/README.md">bedtools-fast</a></b><br><sub>BEDTools v2.31.1 · <a href="https://github.com/arq5x/bedtools2">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btq033">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/7.4--97.8x-4ADE80?style=flat-square" alt="7.4-97.8x"><br><sub>13 subcmds · 97.8× getfasta · 81.8× genomecov · 28.9× intersect</sub></td>
+      <td><img height="30" src="assets/badges/cpu-7-4-97-8x.svg" alt="7.4-97.8x"><br><sub>13 subcmds · 97.8× getfasta · 81.8× genomecov · 28.9× intersect</sub></td>
       <td><sub>6.55s → <b>0.080s</b> (genomecov 1M) · 5.38s → <b>0.135s</b> (coverage)</sub></td>
       <td><sub>570M → <b>192M</b> jaccard (0 VRAM)</sub></td>
       <td><sub>69/69 + 16/16 1M exact MD5 (1t=16t)</sub></td>
@@ -478,11 +467,13 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**TM-align**](https://zhanggroup.org/TM-align/) | Yang Zhang & Jeffrey Skolnick | [Code](https://zhanggroup.org/TM-align/) · [Paper](https://doi.org/10.1093/nar/gki524) · TM-align permissive notice · [fastbio](tools/tmalign-fast/README.md) |
 | [**LoL-align**](https://github.com/steineggerlab/foldseek) (Foldseek `--alignment-type 3`) | Lasse Reifenrath, Michel van Kempen, Gyuri Kim, Sukhwan Kim, Milad Radnezhad, Milot Mirdita, Martin Steinegger & Johannes Söding | [Code](https://github.com/steineggerlab/foldseek) · [Paper](https://doi.org/10.1038/s41592-026-03249-w) · GPL-3.0 · [fastbio](tools/lolalign-fast/README.md) |
 | [**BWA-MEM**](https://github.com/lh3/bwa) (`bwa mem` / `bwa index` 0.7.17) | Heng Li | [Code](https://github.com/lh3/bwa) · [Paper](https://arxiv.org/abs/1303.3997) · GPL-3.0 · [fastbio](tools/bwamem-fast/README.md) |
-| [**MSA_Pairformer**](https://github.com/yoakiyama/MSA_Pairformer) (v1.0.1+33) | Yo Akiyama et al. | [Code](https://github.com/yoakiyama/MSA_Pairformer) · Modified MIT · [fastbio](tools/msa-pairformer-fast/README.md) |
 | [**fpocket**](https://github.com/Discngine/fpocket) (4.0) | Vincent Le Guilloux, Peter Schmidtke & Pierre Tufféry | [Code](https://github.com/Discngine/fpocket) · [Paper](https://doi.org/10.1186/1471-2105-10-168) · MIT · [fastbio](tools/fpocket-fast/README.md) |
 | [**CD-HIT**](https://github.com/weizhongli/cdhit) (4.8.1) | Weizhong Li, Adam Godzik, Limin Fu, Beifang Niu, Zhengwei Zhu & Sitao Wu | [Code](https://github.com/weizhongli/cdhit) · [Paper 2006](https://doi.org/10.1093/bioinformatics/btl158) · [Paper 2012](https://doi.org/10.1093/bioinformatics/bts565) · GPL-2.0 · [fastbio](tools/cdhit-fast/README.md) |
 | [**Clustal Omega**](http://www.clustal.org/omega/) (v1.2.4) | Fabian Sievers, Andreas Wilm, David Dineen, Toby J. Gibson, Kevin Karplus, Weizhong Li, Rodrigo Lopez, Hamish McWilliam, Michael Remmert, Johannes Söding, Julie D. Thompson & Desmond G. Higgins | [Code](http://www.clustal.org/omega/) · [Paper](https://doi.org/10.1038/msb.2011.75) · GPL-2.0 · [fastbio](tools/clustalo-fast/README.md) |
 | [**trimAl**](https://github.com/inab/trimal) (v1.4.rev15) | Salvador Capella-Gutierrez, Jose M. Silla-Martinez & Toni Gabaldón | [Code](https://github.com/inab/trimal) · [Paper](https://doi.org/10.1093/bioinformatics/btp348) · GPL-3.0 · [fastbio](tools/trimal-fast/README.md) |
+| [**PROPKA**](https://github.com/jensengroup/propka) (3.5.1) | Jan H. Jensen, Mats H. M. Olsson, Chresten R. Søndergaard, Michal Rostkowski, Hui Li, Andrew D. Robertson & Delphine C. Bas | [Code](https://github.com/jensengroup/propka) · [Paper](https://doi.org/10.1021/ct100578z) · LGPL-2.1 · [fastbio](tools/propka-fast/README.md) |
+| [**FreeSASA**](https://github.com/mittinatten/freesasa) (2.2.1) | Simon Mitternacht | [Code](https://github.com/mittinatten/freesasa) · [Paper](https://doi.org/10.12688/f1000research.7931.1) · MIT · [fastbio](tools/freesasa-fast/README.md) |
+| [**BEDTools**](https://github.com/arq5x/bedtools2) (v2.31.1) | Aaron R. Quinlan & Ira M. Hall | [Code](https://github.com/arq5x/bedtools2) · [Paper](https://doi.org/10.1093/bioinformatics/btq033) · MIT · [fastbio](tools/bedtools-fast/README.md) |
 | [**JET2**](http://www.lcqb.upmc.fr/JET2/) (2015) | Elodie Laine, Alessandra Carbone (JET2); Stefan Engelen, Ladislas A. Trojan, Sophie Sacquin-Mora, Richard Lavery & Alessandra Carbone (JET) | [Code](http://www.lcqb.upmc.fr/JET2/) · [JET2](https://doi.org/10.1371/journal.pcbi.1004580) · [JET](https://doi.org/10.1371/journal.pcbi.1000267) · Clean-room from papers (upstream: academic Java dist) · [fastbio](tools/jet2-fast/README.md) |
 
 ---
@@ -491,7 +482,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 ```bash
 ./scripts/build_all.sh
-./dist/bin/fastbio list     # List all 20 registered tools
+./dist/bin/fastbio list     # List all 28 registered tools
 ./dist/bin/fastbio bench    # Print benchmark table
 ./dist/bin/fastbio info     # Inspect local CPU SIMD ISAs & NVIDIA GPUs
 ./dist/bin/fastbio doctor   # Verify toolchain and shared library health
@@ -524,14 +515,14 @@ Drop-in compatibility wrappers matching the exact upstream flags live in [`wrapp
     <tr>
       <td rowspan="2"><b><a href="tools/netsolp-fast/README.md">netsolp-fast</a></b><br><sub>NetSolP-1.0 <code>805f48d</code> · BSD-3 · <a href="https://github.com/tvinet/NetSolP-1.0">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btab801">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/%3E300x-F97316?style=flat-square" alt=">300x"><br><sub>vs ONNX CPU-fallback (L4)</sub></td>
+      <td><img height="30" src="assets/badges/gpu-gt-300x.svg" alt="&amp;gt;300x"><br><sub>vs ONNX CPU-fallback (L4)</sub></td>
       <td><sub><b>10.55s</b> warm · 18.9s cold (300p, L4)</sub></td>
       <td><sub><b>2.4G</b> VRAM</sub></td>
       <td><sub>Exact distilled ESM-1b</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/67.9x%20slower%20vs%20L4-4ADE80?style=flat-square" alt="67.9x slower vs L4"><br><sub>37.9× vs L4 cold · 16t AVX2 (no L40 receipt)</sub></td>
+      <td><img height="30" src="assets/badges/neutral-67-9x-slower-vs-l4.svg" alt="67.9x slower vs L4"><br><sub>37.9× vs L4 cold · 16t AVX2 (no L40 receipt)</sub></td>
       <td><sub><b>47.76s</b> (20p, 2.39s/seq · 2.14× faster than prior CPU)</sub></td>
       <td><sub><b>4.2G</b> RAM (0 VRAM)</sub></td>
       <td><sub>6.3e-3 sol vs ORT INT8</sub></td>
@@ -539,14 +530,14 @@ Drop-in compatibility wrappers matching the exact upstream flags live in [`wrapp
     <tr>
       <td rowspan="2"><b><a href="tools/catpred-fast/README.md">catpred-fast</a></b><br><sub>CatPred v1.0.0+71 <code>b314a28</code> · MIT · <a href="https://github.com/maranasgroup/CatPred">Code</a> · <a href="https://www.nature.com/articles/s41467-025-57215-9">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/1.6--7.2x-F97316?style=flat-square" alt="1.6-7.2x"><br><sub>L4</sub></td>
+      <td><img height="30" src="assets/badges/gpu-1-6-7-2x.svg" alt="1.6-7.2x"><br><sub>L4</sub></td>
       <td><sub><b>18.96s</b> warm (L4, 250–300p)</sub></td>
       <td><sub><b>1.82G</b> VRAM (100p)</sub></td>
       <td><sub>Exact length-grouped</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/~31x%20slower%20vs%20L4-4ADE80?style=flat-square" alt="~31x slower vs L4"><br><sub>28–34× vs L4 warm · 16t AVX2 (no L40 receipt)</sub></td>
+      <td><img height="30" src="assets/badges/neutral-31x-slower-vs-l4.svg" alt="~31x slower vs L4"><br><sub>28–34× vs L4 warm · 16t AVX2 (no L40 receipt)</sub></td>
       <td><sub><b>42.89s</b> (20p, 2.14s/seq · 1.56× faster than prior CPU)</sub></td>
       <td><sub><b>3.7G</b> RAM (0 VRAM)</sub></td>
       <td><sub>Exact FP32 (≤2.4e-6)</sub></td>
@@ -554,14 +545,14 @@ Drop-in compatibility wrappers matching the exact upstream flags live in [`wrapp
     <tr>
       <td rowspan="2"><b><a href="tools/proteinfertorch-fast/README.md">proteinfertorch-fast</a></b><br><sub>ProteInferTorch v1.0.0+19 <code>e0fcf83</code> · Apache-2.0 · <a href="https://github.com/samirchar/proteinfertorch">Code</a> · <a href="https://doi.org/10.7554/eLife.80942">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/3--5x-F97316?style=flat-square" alt="3-5x"><br><sub>16× startup (24.3→1.5s) · L40 / L4</sub></td>
+      <td><img height="30" src="assets/badges/gpu-3-5x.svg" alt="3-5x"><br><sub>16× startup (24.3→1.5s) · L40 / L4</sub></td>
       <td><sub><b>5.30s</b> (L40, 250p) · <b>5.13s</b> (L4)</sub></td>
       <td><sub><b>0.76G</b> VRAM</sub></td>
       <td><sub>Bit-exact (0.00e+00)</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/5.0x%20slower%20vs%20L40-4ADE80?style=flat-square" alt="5.0x slower vs L40"><br><sub>8.3× inf vs L40 · 16t AVX2 (9.42 seq/s)</sub></td>
+      <td><img height="30" src="assets/badges/neutral-5-0x-slower-vs-l40.svg" alt="5.0x slower vs L40"><br><sub>8.3× inf vs L40 · 16t AVX2 (9.42 seq/s)</sub></td>
       <td><sub><b>10.62s</b> (100p, 106ms/seq)</sub></td>
       <td><sub><b>2.0G</b> RAM (0 VRAM)</sub></td>
       <td><sub>Exact FP32 (≤3.3e-6, 100% EC)</sub></td>
@@ -569,14 +560,14 @@ Drop-in compatibility wrappers matching the exact upstream flags live in [`wrapp
     <tr>
       <td rowspan="2"><b><a href="tools/ephod-fast/README.md">ephod-fast</a></b><br><sub>EpHod v1.0 <code>3afd4bc</code> · MIT · <a href="https://github.com/beckham-lab/EpHod">Code</a> · <a href="https://doi.org/10.1038/s42256-025-01026-6">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/2.5--3.5x-F97316?style=flat-square" alt="2.5-3.5x"><br><sub>5.1–10× mmap load · L40 / L4</sub></td>
+      <td><img height="30" src="assets/badges/gpu-2-5-3-5x.svg" alt="2.5-3.5x"><br><sub>5.1–10× mmap load · L40 / L4</sub></td>
       <td><sub><b>10.8s</b> (L40, 250p) · <b>12.75s</b> (L4, 300p)</sub></td>
       <td><sub><b>3.89G</b> VRAM</sub></td>
       <td><sub>Exact ESM-1v + RLAT</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/34.6x%20slower%20vs%20L40-4ADE80?style=flat-square" alt="34.6x slower vs L40"><br><sub>57× inf vs L40 · 16t AVX2 (0.67 seq/s)</sub></td>
+      <td><img height="30" src="assets/badges/neutral-34-6x-slower-vs-l40.svg" alt="34.6x slower vs L40"><br><sub>57× inf vs L40 · 16t AVX2 (0.67 seq/s)</sub></td>
       <td><sub><b>29.88s</b> (20p, 1.49s/seq · 1.87× faster than prior CPU)</sub></td>
       <td><sub><b>4.3G</b> RAM (0 VRAM)</sub></td>
       <td><sub>Exact FP32 (max 2.2e-4 vs GPU)</sub></td>
@@ -584,14 +575,14 @@ Drop-in compatibility wrappers matching the exact upstream flags live in [`wrapp
     <tr>
       <td rowspan="2"><b><a href="tools/monoyield-fast/README.md">monoyield-fast</a></b><br><sub>monoyield-predictor v0.1.0 <code>35d0c15</code> · Apache-2.0* · <a href="https://github.com/tsubo-lab/monoyield-predictor">Code</a> · <a href="https://www.biorxiv.org/content/10.64898/2026.11.02.763507v1">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/2.72x-F97316?style=flat-square" alt="2.72x"><br><sub>RTX 5090 · 1.22× L4</sub></td>
+      <td><img height="30" src="assets/badges/gpu-2-72x.svg" alt="2.72x"><br><sub>RTX 5090 · 1.22× L4</sub></td>
       <td><sub>101.85s → <b>37.41s</b> (5090) · <b>65.16s</b> (L4, 100p)</sub></td>
       <td><sub>13.64G → <b>13.63G</b> VRAM</sub></td>
       <td><sub>Exact 0.000000 (2,400 rows)</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/103x%20slower%20vs%20L4-4ADE80?style=flat-square" alt="103x slower vs L4"><br><sub>179× vs 5090 · 16t AVX2 (6B×5f BW-bound)</sub></td>
+      <td><img height="30" src="assets/badges/neutral-103x-slower-vs-l4.svg" alt="103x slower vs L4"><br><sub>179× vs 5090 · 16t AVX2 (6B×5f BW-bound)</sub></td>
       <td><sub><b>267.6s</b> (4p, 66.9s/seq)</sub></td>
       <td><sub><b>27.3G</b> RAM (0 VRAM)</sub></td>
       <td><sub>Exact FP32 (4/4 finite)</sub></td>
@@ -599,14 +590,14 @@ Drop-in compatibility wrappers matching the exact upstream flags live in [`wrapp
     <tr>
       <td rowspan="2"><b><a href="tools/tmbed-fast/README.md">tmbed-fast</a></b><br><sub>TMbed v1.0.2 <code>8cee893</code> · Apache-2.0 · <a href="https://github.com/BernhoferM/TMbed">Code</a> · <a href="https://doi.org/10.1186/s12859-022-04873-x">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/3.0x-F97316?style=flat-square" alt="3.0x"><br><sub>native ProtT5 · 1.49× Flex (L4)</sub></td>
+      <td><img height="30" src="assets/badges/gpu-3-0x.svg" alt="3.0x"><br><sub>native ProtT5 · 1.49× Flex (L4)</sub></td>
       <td><sub>74.21s → <b>~24.5s</b> (13.4s cached, 250p, L4)</sub></td>
       <td><sub>9.24G → <b>3.67G</b> VRAM</sub></td>
       <td><sub>250/250 exact</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/19.8x%20slower%20vs%20L4-4ADE80?style=flat-square" alt="19.8x slower vs L4"><br><sub>3.0× faster than PyTorch CPU · 16t AVX2</sub></td>
+      <td><img height="30" src="assets/badges/neutral-19-8x-slower-vs-l4.svg" alt="19.8x slower vs L4"><br><sub>3.0× faster than PyTorch CPU · 16t AVX2</sub></td>
       <td><sub><b>38.85s</b> (20p via native ProtT5; head 0.16s)</sub></td>
       <td><sub><b>8.3G</b> RAM (0 VRAM)</sub></td>
       <td><sub>4/4 class &amp; seg exact vs GPU</sub></td>
@@ -614,14 +605,14 @@ Drop-in compatibility wrappers matching the exact upstream flags live in [`wrapp
     <tr>
       <td rowspan="2"><b><a href="tools/light-attention-fast/README.md">light-attention-fast</a></b><br><sub>Light Attention <code>ab4079f7</code> · MIT+Apache-2 · <a href="https://github.com/HannesStark/protein-localization">Code</a> · <a href="https://doi.org/10.1093/bioadv/vbab035">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/2.9x-F97316?style=flat-square" alt="2.9x"><br><sub>9× cached · 1.55× Flex (L4)</sub></td>
+      <td><img height="30" src="assets/badges/gpu-2-9x.svg" alt="2.9x"><br><sub>9× cached · 1.55× Flex (L4)</sub></td>
       <td><sub>48.58s → <b>~16.5s</b> (5.37s cached, 250p, L4)</sub></td>
       <td><sub>11.12G → <b>3.67G</b> VRAM</sub></td>
       <td><sub>250/250 class · r=0.99999995</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/27.9x%20slower%20vs%20L4-4ADE80?style=flat-square" alt="27.9x slower vs L4"><br><sub>uncached native ProtT5 · 16t AVX2</sub></td>
+      <td><img height="30" src="assets/badges/neutral-27-9x-slower-vs-l4.svg" alt="27.9x slower vs L4"><br><sub>uncached native ProtT5 · 16t AVX2</sub></td>
       <td><sub><b>36.89s</b> (20p, 1.84s/seq)</sub></td>
       <td><sub><b>8.3G</b> RAM (0 VRAM)</sub></td>
       <td><sub>4/4 class exact (≤6.0e-5 vs GPU)</sub></td>
@@ -629,14 +620,14 @@ Drop-in compatibility wrappers matching the exact upstream flags live in [`wrapp
     <tr>
       <td rowspan="2"><b><a href="tools/unizyme-fast/README.md">unizyme-fast</a></b><br><sub>UniZyme <code>fd21477</code> + DSSP 2.0.4 · MIT+BSL+Apache · <a href="https://github.com/ZouJoelin/UniZyme">Code</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/2.13x-F97316?style=flat-square" alt="2.13x"><br><sub>vs Flex · GPU DSSP 2.0.4 (L4)</sub></td>
+      <td><img height="30" src="assets/badges/gpu-2-13x.svg" alt="2.13x"><br><sub>vs Flex · GPU DSSP 2.0.4 (L4)</sub></td>
       <td><sub>32.39s → <b>15.18s</b> (12.4s cached, 25 PDB, L4)</sub></td>
       <td><sub>4.24G → <b>3.16G</b> head VRAM</sub></td>
       <td><sub>r ≥ 0.99999977 · tm 0.013°C</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/~4--12x%20slower%20vs%20L4-4ADE80?style=flat-square" alt="~4-12x slower vs L4"><br><sub>4.0× on 177aa PDBs (~8–12× at 440aa) · 16t</sub></td>
+      <td><img height="30" src="assets/badges/neutral-4-12x-slower-vs-l4.svg" alt="~4-12x slower vs L4"><br><sub>4.0× on 177aa PDBs (~8–12× at 440aa) · 16t</sub></td>
       <td><sub><b>21.79s</b> (9 PDB, 177aa mean)</sub></td>
       <td><sub><b>~8G</b> RAM (0 VRAM)</sub></td>
       <td><sub>pH ≤6.8e-5, Tm ≤1.3e-4</sub></td>
@@ -644,14 +635,14 @@ Drop-in compatibility wrappers matching the exact upstream flags live in [`wrapp
     <tr>
       <td rowspan="2"><b><a href="tools/seq2topt-fast/README.md">seq2topt-fast</a></b><br><sub>Seq2Topt v1.0.0+11 <code>4753678</code> · GPL-3.0 · <a href="https://github.com/SizheQiu/Seq2Topt">Code</a> · <a href="https://doi.org/10.1093/bib/bbaf114">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/1.5--2.6x-F97316?style=flat-square" alt="1.5-2.6x"><br><sub>L4</sub></td>
+      <td><img height="30" src="assets/badges/gpu-1-5-2-6x.svg" alt="1.5-2.6x"><br><sub>L4</sub></td>
       <td><sub><b>5.5–6.0s</b> (300p, 2.0s inf, L4)</sub></td>
       <td><sub><b>0.43G</b> VRAM</sub></td>
       <td><sub>Exact masked parity</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/3.0x%20slower%20vs%20L4-4ADE80?style=flat-square" alt="3.0x slower vs L4"><br><sub>4.2× inf vs L4 · 16t AVX2 (17.5 seq/s)</sub></td>
+      <td><img height="30" src="assets/badges/neutral-3-0x-slower-vs-l4.svg" alt="3.0x slower vs L4"><br><sub>4.2× inf vs L4 · 16t AVX2 (17.5 seq/s)</sub></td>
       <td><sub><b>5.71s</b> (100p, 57.1ms/seq)</sub></td>
       <td><sub><b>0.76G</b> RAM (0 VRAM)</sub></td>
       <td><sub>Exact FP32 (≤1.4e-5)</sub></td>
@@ -666,7 +657,7 @@ Drop-in compatibility wrappers matching the exact upstream flags live in [`wrapp
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="18" src="https://img.shields.io/badge/3.1x-4ADE80?style=flat-square" alt="3.1x"><br><sub>vs upstream CPU (4c) · 19.4 seq/s (16t)</sub></td>
+      <td><img height="30" src="assets/badges/cpu-3-1x.svg" alt="3.1x"><br><sub>vs upstream CPU (4c) · 19.4 seq/s (16t)</sub></td>
       <td><sub>28s → <b>9s</b> (250p, 4c) · <b>5.15s</b> (100p, 16t)</sub></td>
       <td><sub><b>436–449M</b> RSS (0 VRAM)</sub></td>
       <td><sub>Bit-exact (0.00e+00)</sub></td>

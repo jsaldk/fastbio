@@ -1,7 +1,0 @@
-/target
-*.mpf
-*.so
-*.npy
-*.csv
-*.json
-!Cargo.lock

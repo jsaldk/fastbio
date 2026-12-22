@@ -18,7 +18,7 @@ ALL_TOOLS=(
   muscle-fast mafft-fast famsa-fast plmc-cuda gemme-fast catapro-fast
   grasp-fast enzymm-fast allmetal3d-fast squidly-fast fieldtools-fast
   kraken2-fast prodigal-fast fasttree-fast emboss-align-fast hmmer-fast
-  msa-pairformer-fast dssp-fast tmalign-fast lolalign-fast bwamem-fast
+  dssp-fast tmalign-fast lolalign-fast bwamem-fast
   jet2-fast fpocket-fast cdhit-fast clustalo-fast trimal-fast propka-fast
   freesasa-fast bedtools-fast
 )
@@ -47,7 +47,6 @@ Tools (short alias or full name, ordered by popularity):
   fasttree | fasttree-fast     FastTree 2.1.8 / FastTreeMP approximate-ML trees
   emboss-align | emboss-align-fast  EMBOSS needle / water pairwise alignment
   hmmer | hmmer-fast           HMMER 3.4 hmmsearch / hmmscan / hmmpress
-  msa-pairformer | msa-pairformer-fast  MSA-Pairformer Rust + CUDA inference
   dssp | mkdssp | dssp-fast    DSSP 2.0.4 secondary structure (mkdssp)
   tmalign | TMalign | tmalign-fast  TM-align 20190822 structure alignment
   lolalign | foldseek-lolalign | lolalign-fast  LoL-align (foldseek --alignment-type 3)
@@ -60,7 +59,7 @@ Tools (short alias or full name, ordered by popularity):
   propka | propka3 | propka-fast  PROPKA 3.5.1 empirical protein pKa prediction
   freesasa | freesasa-fast     FreeSASA 2.2.1 Lee-Richards & Shrake-Rupley SASA
   bedtools | bedtools-fast     BEDTools 2.31.1 genomic interval arithmetic (13 subcmds)
-  all                          Install all 29 tools
+  all                          Install all 28 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -91,7 +90,6 @@ resolve_tool() {
     fasttree|FastTree|FastTreeMP|fasttree-fast) echo "fasttree-fast:FastTree,FastTreeMP" ;;
     emboss-align|emboss|needle|water|emboss-align-fast) echo "emboss-align-fast:needle,water" ;;
     hmmer|hmmer3|hmmsearch|hmmscan|hmmpress|hmmer-fast) echo "hmmer-fast:hmmsearch,hmmscan,hmmpress" ;;
-    msa-pairformer|msa_pairformer|msa-pairformer-fast) echo "msa-pairformer-fast:msa-pairformer-fast" ;;
     dssp|mkdssp|dssp-fast|mkdssp-fast) echo "dssp-fast:mkdssp" ;;
     tmalign|TMalign|tm-align|tmalign-fast) echo "tmalign-fast:TMalign" ;;
     lolalign|lol-align|foldseek-lolalign|lolalign-fast) echo "lolalign-fast:foldseek-lolalign" ;;
