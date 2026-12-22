@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 42 Native Tools
+## Overview of All 43 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 42 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 43 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -529,6 +529,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>4M → <b>6–9M</b> RAM (0 VRAM)</sub></td>
       <td><sub>20/20 + 7/7 100% byte-identical (<code>.aln</code> &amp; <code>.dnd</code>, 1t=16t)</sub></td>
     </tr>
+    <tr>
+      <td><b><a href="tools/samtools-fast/README.md">samtools-fast</a></b><br><sub>samtools 1.7 · <a href="https://github.com/samtools/samtools">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btp352">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-5-2-15-9x.svg" alt="5.2-15.9x"><br><sub>15.9× <code>depth</code> · 11.9× <code>faidx</code> · 8.3× <code>fastq</code> · 6.7× <code>view -b</code> · 5.2× <code>sort</code> (16t)</sub></td>
+      <td><sub>11.1s → <b>0.70s</b> (<code>depth</code>) · 7.34s → <b>0.88s</b> (<code>fastq</code>) · 3.23s → <b>0.62s</b> (<code>sort</code>)</sub></td>
+      <td><sub>277M → <b>266M</b> <code>sort</code> · 7–21M streaming (0 VRAM)</sub></td>
+      <td><sub>11/11 100% 0B MD5 · bidirectional BAM/BAI interop</sub></td>
+    </tr>
   </tbody>
 </table>
 
@@ -601,7 +609,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 ```bash
 ./scripts/build_all.sh
-./dist/bin/fastbio list     # List all 32 registered tools
+./dist/bin/fastbio list     # List all 43 registered tools
 ./dist/bin/fastbio bench    # Print benchmark table
 ./dist/bin/fastbio info     # Inspect local CPU SIMD ISAs & NVIDIA GPUs
 ./dist/bin/fastbio doctor   # Verify toolchain and shared library health

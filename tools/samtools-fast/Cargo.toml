@@ -1,0 +1,28 @@
+[package]
+name = "samtools-fast"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Clean-room Rust + C11 SIMD drop-in replacement for samtools 1.7 with exact parity and bidirectional BAM/BAI interop"
+build = "build.rs"
+
+[[bin]]
+name = "samtools-fast"
+path = "src/main.rs"
+
+[dependencies]
+crc32fast = "1.5"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+itoa = "1.0"
+memchr = "2.7"
+memmap2 = "0.9"
+rayon = "1.11"
+rustc-hash = "2.1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = true

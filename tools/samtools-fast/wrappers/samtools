@@ -1,0 +1,29 @@
+#!/bin/sh
+# Drop-in replacement wrapper for samtools 1.7.
+# Resolves symlinks cleanly so it works from any symlinked bin directory.
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+d=$(dirname "$self")
+
+bin=""
+for candidate in "$d/../bin/samtools-fast" "$d/../samtools-fast" "$d/samtools-fast" "$d/../target/release/samtools-fast"; do
+  if [ -x "$candidate" ]; then
+    bin="$candidate"
+    break
+  fi
+done
+
+if [ -z "$bin" ]; then
+  bin="samtools-fast"
+fi
+
+case "${1:-}" in
+  ""|-h|--help|--version|--version-only|--info|flagstat|idxstats|view|sort|index|depth|fastq|bam2fq|fasta|faidx|quickcheck|merge)
+    exec "$bin" "$@"
+    ;;
+  *)
+    if [ -n "${SAMTOOLS_ORIG:-}" ] && [ -x "$SAMTOOLS_ORIG" ]; then
+      exec "$SAMTOOLS_ORIG" "$@"
+    fi
+    exec "$bin" "$@"
+    ;;
+esac

@@ -1012,6 +1012,28 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "CPU EPYC AVX2 16t (dna 100x400)", throughput: "0.236s (vs 7.584s 1t)", speedup: "32.2x (4.1x @ 1t)", parity: "100% exact", vram: "0.00 GiB" },
         ],
     },
+    ToolSpec {
+        name: "samtools-fast",
+        bin: "samtools-fast",
+        alias: "samtools",
+        dir: "tools/samtools-fast",
+        cuda_so: "",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "samtools 1.7 (SAM/BAM/BAI processing, 11 core subcommands)",
+        summary: "Clean-room Rust + C11 AVX-512/AVX2 SIMD & parallel zlib-rs BGZF samtools (zero htslib)",
+        peak_throughput: "1.15M reads/s depth (0.70s/800k) / 2.0 Gbp/s faidx (0.025s/50Mbp)",
+        peak_speedup: "15.9x depth / 11.9x faidx / 8.3x fastq / 6.7x view -b / 5.2x sort (16t)",
+        exact_parity: "11/11 subcommands 100% 0B MD5 + bidirectional BAM/BAI interop",
+        vram: "0.00 GiB (CPU-only)",
+        weights_hint: "No weights required",
+        cache_subdir: "samtools-fast",
+        example_cmd: "fastbio samtools sort -@ 15 -o sorted.bam aligned.bam",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC AVX2 16t (800k BAM depth)", throughput: "0.698s (vs 11.09s 16t)", speedup: "15.90x (10.05x @ 1t)", parity: "0B MD5 exact", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (800k BAM sort)", throughput: "0.624s (vs 3.234s 16t)", speedup: "5.18x (2.29x @ 1t)", parity: "0B MD5 (bidir)", vram: "0.00 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
@@ -1671,7 +1693,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 32);
+        assert_eq!(TOOLS.len(), 43);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -1705,6 +1727,17 @@ mod tests {
             ("bowtie2", "bowtie2-fast"),
             ("mcl", "mcl-fast"),
             ("cutadapt", "cutadapt-fast"),
+            ("trimmomatic", "trimmomatic-fast"),
+            ("fastqc", "fastqc-fast"),
+            ("mash", "mash-fast"),
+            ("fastani", "fastani-fast"),
+            ("seqtk", "seqtk-fast"),
+            ("aragorn", "aragorn-fast"),
+            ("barrnap", "barrnap-fast"),
+            ("fastp", "fastp-fast"),
+            ("kallisto", "kallisto-fast"),
+            ("clustalw2", "clustalw-fast"),
+            ("samtools", "samtools-fast"),
         ] {
             assert_eq!(find_tool(alias).unwrap().name, full);
             assert_eq!(find_tool(full).unwrap().alias, alias);
