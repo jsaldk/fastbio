@@ -37,6 +37,51 @@ Aliases: `-f` (`--ali`), `-n` (`--n-iter`), `-N` (`--n-seqs`), `--output` (`-o`)
 
 Additional options: `--min-identity 20`, `--max-identity 98`, `--max-load 500000`, `--max-coverage 0.99999`, `--freq-cutoff 0.0`, `--chain A`, `--verbose`.
 
+## Experimental CUDA pair scoring
+
+The CPU remains the default. The optional Linux build batches the first BLOSUM62
+pass across all sampled trees. One warp per pair returns exact integer substitution
+sums and aligned counts. Rust retains random sampling, self scores, floating-point
+distances, GONNET/HSDM retries, neighbor joining, rooting and trace aggregation.
+A missing CUDA backend or failed request exits with an error. The packed inputs
+and pair outputs together must fit within 128 MiB.
+
+```bash
+# Portable lane replay with g++ and Python 3.8+
+python3 cuda/check_pairs.py
+python3 cuda/test_benchmark.py
+
+# On the CUDA host with Cargo and nvcc. Override CUDA_ARCH for cross-building.
+bash cuda/build.sh
+target/cuda/release/jet2-fast --cuda-pairs --ali test.fasta -o test_jet.res -t 8
+python3 cuda/benchmark.py test.fasta more.a2m
+python3 cuda/benchmark.py --iterations 32 --warm-repeats 7 test.fasta more.a2m
+```
+
+The build runs CPU tests, CUDA-vs-CPU bitwise trace checks and direct device checks
+against an independent scalar reference. The host replay tests shared indexing
+and lane arithmetic only. Keep the shared library beside the CUDA executable.
+
+The benchmark first checks unrounded values in separate, untimed CPU and GPU
+processes. Only this verification pass requests temporary files with
+`--trace-bits <FILE>`. These store the eight-byte JET2BIT1 marker, two little-endian
+u64 dimensions (residue count and iteration count), then little-endian f64 bits
+for pc, tr, freq, trace_max and every trace in iteration order.
+
+Optional `--warm-repeats` reuses loaded data and the CUDA context in those
+processes. Each timed scoring call includes sampling, transfers, allocation and
+tree analysis. Input parsing, copying the initial bins, verifying all trace bits
+after each repeat and file output are outside this timer. These samples appear
+under `warm_scoring` and do not determine the speedup target.
+
+The main benchmark alternates full processes against the optimized Rust CPU using the
+same MSA, seed, iterations and thread count. Each time includes startup, transfer,
+CPU work and file I/O. It requires identical output SHA-256 values across all runs
+and a positive device pair count. JSON lines include raw times, medians and the
+5× and 100× targets. Exit code 2 signals a missed 5× target on any input.
+No hardware speedup has been established. Short runs may be dominated by CUDA
+initialization and the remaining CPU phases.
+
 ## Benchmarks (CPU, 8 threads, `--n-iter 2 --n-seqs 20000`)
 
 Measured against upstream Java `JET2` + `MUSCLE v3.7`, both feeding `gemme-fast` (`--device cpu -t 8`):

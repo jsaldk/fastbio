@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PY="${FASTBIO_PYTHON:-python3}"
+RUNNER="${FASTBIO_CANYA_PY:-${SCRIPT_DIR}/../tools/canya-fast/canya_run.py}"
+exec "${PY}" "${RUNNER}" "$@"
