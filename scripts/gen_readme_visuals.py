@@ -37,30 +37,25 @@ def display_label(label: str) -> str:
 
 
 def make_badge_svg(label: str, kind: str) -> str:
-    """Create a discreet 22px-tall soft-tinted SVG chip (high contrast, zero glare)."""
+    """Create bare, boxless scientific typography SVG (no box, no border, transparent bg)."""
     text = display_label(label)
-    char_w = 7.6
-    pad_x = 14
-    width = max(68, int(round(len(text) * char_w + pad_x)))
-    height = 22
+    # Tight left-aligned bold sans numeral; renders cleanly on both light & dark themes
+    char_w = 9.5
+    width = max(60, int(round(len(text) * char_w + 8)))
+    height = 20
 
     if kind == "gpu":
-        bg = "#FFF7ED"      # soft warm tint
-        border = "#FDBA74"  # subtle orange border
-        fg = "#9A3412"      # deep burnt orange (8.2:1 contrast)
+        # ColorBrewer-inspired scientific warm burnt orange (high contrast on #FFF & #0D1117)
+        fg = "#E06515"
     elif kind == "cpu":
-        bg = "#F0FDF4"      # soft mint tint
-        border = "#86EFAC"  # subtle green border
-        fg = "#166534"      # deep forest green (7.4:1 contrast)
+        # Scientific emerald green (high contrast on #FFF & #0D1117)
+        fg = "#22A055"
     else:  # neutral / slower-vs-GPU fallback
-        bg = "#F1F5F9"
-        border = "#CBD5E1"
-        fg = "#475569"
+        fg = "#7A869A"
 
     esc = html.escape(text)
     return f'''<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" role="img" aria-label="{esc}">
-  <rect x="0.5" y="0.5" width="{width - 1}" height="{height - 1}" rx="4.5" fill="{bg}" stroke="{border}" stroke-width="1"/>
-  <text x="{width / 2:.1f}" y="15.2" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="{fg}">{esc}</text>
+  <text x="0" y="15.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="{fg}">{esc}</text>
 </svg>
 '''
 
@@ -237,7 +232,7 @@ def main() -> None:
             svg_path = BADGE_DIR / f"{slug}.svg"
             svg_path.write_text(make_badge_svg(alt, kind), encoding="utf-8")
             generated += 1
-            return f'<img height="22" src="assets/badges/{slug}.svg" alt="{html.escape(alt)}">'
+            return f'<img height="20" src="assets/badges/{slug}.svg" alt="{html.escape(alt)}">'
 
         out_lines.append(badge_re.sub(repl, line))
 

@@ -1,4 +1,3 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="151" height="22" viewBox="0 0 151 22" role="img" aria-label="27.9× slower vs L4">
-  <rect x="0.5" y="0.5" width="150" height="21" rx="4.5" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1"/>
-  <text x="75.5" y="15.2" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#475569">27.9× slower vs L4</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="179" height="20" viewBox="0 0 179 20" role="img" aria-label="27.9× slower vs L4">
+  <text x="0" y="15.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#7A869A">27.9× slower vs L4</text>
 </svg>
