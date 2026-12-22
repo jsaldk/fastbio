@@ -418,6 +418,10 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 Drop-in compatibility wrappers matching the exact upstream flags live in [`wrappers/`](wrappers/README.md).
 
+### Additional Native Tools
+
+- **`fpocket-fast`** ([`tools/fpocket-fast/README.md`](tools/fpocket-fast/README.md)) — zero-Qhull Rust + C SIMD + dual CUDA 13/12 drop-in for `fpocket 4.0` (MIT). Fresh matched end-to-end CPU (20-PDB `1ROB`/`1UBQ` batch): **`14.4x` (1t, `5.60 s -> 0.39 s`) / `62.2x` (16t, `5.60 s -> 0.09 s`)**; cached 150-PDB cohort receipt: **`395x` CPU (`525.70 s -> 1.33 s`, 16t) / `132x` GPU (`425.10 s -> 3.23 s`, H200, 592 MiB VRAM)**. 150/150 top pockets + 4,828/4,828 exact score/druggability parity vs `fflush`-fixed upstream (149/150 unmodified); short `-A` ignored like upstream (`--number_apol_asph_pocket` works); `-r` ligand float tie (4/47 metal-porphyrin runs) and `-d` chain swap order (23/234 rows) documented.
+
 ## Accelerated Python / PyTorch Drop-In Runners (10 Tools)
 
 <sub>Pure-Python/PyTorch drop-in accelerators that reuse existing upstream model checkpoints and environments without modifying upstream installs. Benchmarks below are measured on representative enzyme panels (100–300 sequences, mean ~441–444 aa).</sub>
