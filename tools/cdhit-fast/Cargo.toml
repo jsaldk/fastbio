@@ -1,0 +1,21 @@
+[package]
+name = "cdhit-fast"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only"
+description = "Drop-in native CD-HIT (cd-hit, cd-hit-est, cd-hit-2d, cd-hit-est-2d) with exact cluster parity"
+build = "build.rs"
+
+[[bin]]
+name = "cdhit-fast"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = true

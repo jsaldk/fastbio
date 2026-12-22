@@ -9,7 +9,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 23 Native Tools
+## Overview of All 24 Native Tools
 
 <sub>Ordered by upstream popularity and GitHub stars. Each row names the exact upstream tool version sped up. All figures are head-to-head parity benchmarks against the unmodified upstream reference (`thr` = CPU threads; `n/r` = upstream host RAM not separately recorded). Click any tool name for full multi-hardware tables.</sub>
 
@@ -363,6 +363,21 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>0 VRAM (zero-Qhull)</sub></td>
       <td><sub>Exact score &amp; druggability vs fpocket 4.0</sub></td>
     </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/cdhit-fast/README.md">cdhit-fast</a></b><br><sub>CD-HIT 4.8.1 · <a href="https://github.com/weizhongli/cdhit">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btl158">Paper</a></sub></td>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/7.6x%20geomean-F97316?style=flat-square" alt="7.6x geomean"><br><sub>1.8–15.9× matched (12t, L40) · up to 100.8× vs 1t</sub></td>
+      <td><sub>16.6s → <b>2.72s</b> (sp100k c90 g1) · 9–16× at c50–70</sub></td>
+      <td><sub><b>4.5G</b> VRAM (sp100k)</sub></td>
+      <td><sub>12/12 + 18/18 byte-identical (incl. 10k aa reps)</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/4.2x%20geomean-4ADE80?style=flat-square" alt="4.2x geomean"><br><sub>5–19.1× at c90/95 (32t) · 12.4× geomean vs 1t</sub></td>
+      <td><sub>26.3s → <b>1.82s</b> (sp100k c90, 32t)</sub></td>
+      <td><sub>0 VRAM (AVX-512 / AVX2)</sub></td>
+      <td><sub>Byte-identical .fa &amp; .clstr (all 4 tools)</sub></td>
+    </tr>
   </tbody>
 </table>
 
@@ -418,6 +433,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**BWA-MEM**](https://github.com/lh3/bwa) (`bwa mem` / `bwa index` 0.7.17) | Heng Li | [Code](https://github.com/lh3/bwa) · [Paper](https://arxiv.org/abs/1303.3997) · GPL-3.0 · [fastbio](tools/bwamem-fast/README.md) |
 | [**MSA_Pairformer**](https://github.com/yoakiyama/MSA_Pairformer) (v1.0.1+33) | Yo Akiyama et al. | [Code](https://github.com/yoakiyama/MSA_Pairformer) · Modified MIT · [fastbio](tools/msa-pairformer-fast/README.md) |
 | [**fpocket**](https://github.com/Discngine/fpocket) (4.0) | Vincent Le Guilloux, Peter Schmidtke & Pierre Tufféry | [Code](https://github.com/Discngine/fpocket) · [Paper](https://doi.org/10.1186/1471-2105-10-168) · MIT · [fastbio](tools/fpocket-fast/README.md) |
+| [**CD-HIT**](https://github.com/weizhongli/cdhit) (4.8.1) | Weizhong Li, Adam Godzik, Limin Fu, Beifang Niu, Zhengwei Zhu & Sitao Wu | [Code](https://github.com/weizhongli/cdhit) · [Paper 2006](https://doi.org/10.1093/bioinformatics/btl158) · [Paper 2012](https://doi.org/10.1093/bioinformatics/bts565) · GPL-2.0 · [fastbio](tools/cdhit-fast/README.md) |
 | [**JET2**](http://www.lcqb.upmc.fr/JET2/) (2015) | Elodie Laine, Alessandra Carbone (JET2); Stefan Engelen, Ladislas A. Trojan, Sophie Sacquin-Mora, Richard Lavery & Alessandra Carbone (JET) | [Code](http://www.lcqb.upmc.fr/JET2/) · [JET2](https://doi.org/10.1371/journal.pcbi.1004580) · [JET](https://doi.org/10.1371/journal.pcbi.1000267) · Clean-room from papers (upstream: academic Java dist) · [fastbio](tools/jet2-fast/README.md) |
 
 ---

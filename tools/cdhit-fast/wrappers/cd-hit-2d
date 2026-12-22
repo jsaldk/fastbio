@@ -1,0 +1,7 @@
+#!/bin/sh
+# Drop-in replacement for upstream `cd-hit-2d`: same flags, same output files.
+d=$(dirname "$(readlink -f "$0")")
+for b in "$d/../bin/cdhit-fast" "$d/cdhit-fast"; do
+  [ -x "$b" ] && exec "$b" cd-hit-2d "$@"
+done
+exec cdhit-fast cd-hit-2d "$@"

@@ -1,0 +1,1060 @@
+>Cluster 0
+0	10287aa, >sp|C6KTB7|ALTH1_PLAF7... *
+>Cluster 1
+0	2314aa, >sp|Q9WVC7|AKAP6_RAT... *
+>Cluster 2
+0	1708aa, >sp|F4IIU4|AIR9_ARATH... *
+>Cluster 3
+0	1704aa, >sp|Q99758|ABCA3_HUMAN... *
+1	1704aa, >sp|A0A0G2K1Q8|ABCA3_RAT... at 88.09%
+>Cluster 4
+0	1653aa, >sp|P76578|A2MG_ECOLI... *
+>Cluster 5
+0	1622aa, >sp|Q9C8G9|AB1C_ARATH... *
+>Cluster 6
+0	1539aa, >sp|Q9LZJ5|AB14C_ARATH... *
+>Cluster 7
+0	1534aa, >sp|Q54TV1|ABCG6_DICDI... *
+>Cluster 8
+0	1529aa, >sp|P9WEU3|AFR2_CRYD2... *
+>Cluster 9
+0	1505aa, >sp|Q10RX7|AB13C_ORYSJ... *
+>Cluster 10
+0	1474aa, >sp|Q5R4N8|A2MG_PONAB... *
+1	1472aa, >sp|P06238|A2MG_RAT... at 73.71%
+>Cluster 11
+0	1361aa, >sp|Q8QZQ8|261R_IIV6... *
+>Cluster 12
+0	1286aa, >sp|Q9ZR72|AB1B_ARATH... *
+>Cluster 13
+0	1273aa, >sp|Q9FWX8|AB12B_ARATH... *
+>Cluster 14
+0	1260aa, >sp|B2G531|ADDB_LIMRJ... *
+>Cluster 15
+0	1254aa, >sp|P51827|AFF3_MOUSE... *
+>Cluster 16
+0	1244aa, >sp|Q96QP1|ALPK1_HUMAN... *
+>Cluster 17
+0	1243aa, >sp|B2THC8|ADDA_CLOBB... *
+>Cluster 18
+0	1241aa, >sp|A0RAX7|ADDA_BACAH... *
+>Cluster 19
+0	1234aa, >sp|A8FBR1|ADDA_BACP2... *
+>Cluster 20
+0	1220aa, >sp|B9DRV0|ADDA_STRU0... *
+>Cluster 21
+0	1182aa, >sp|P42684|ABL2_HUMAN... *
+>Cluster 22
+0	1171aa, >sp|A9VJ01|ADDB_BACMK... *
+>Cluster 23
+0	1165aa, >sp|Q6GZT5|041R_FRG3G... *
+>Cluster 24
+0	1160aa, >sp|Q5FJW9|ADDB_LACAC... *
+>Cluster 25
+0	1158aa, >sp|Q043G5|ADDB_LACGA... *
+>Cluster 26
+0	1158aa, >sp|A8Z072|ADDB_STAAT... *
+>Cluster 27
+0	1101aa, >sp|D4AYW0|ABCG1_ARTBC... *
+>Cluster 28
+0	1090aa, >sp|Q80TL1|ADCY2_MOUSE... *
+>Cluster 29
+0	1069aa, >sp|Q0CRQ4|5MOAR_ASPTN... *
+>Cluster 30
+0	1060aa, >sp|Q1L8G6|AKIB1_DANRE... *
+>Cluster 31
+0	1048aa, >sp|Q75HC2|AGO7_ORYSJ... *
+>Cluster 32
+0	1012aa, >sp|Q9VLL0|ACSF4_DROME... *
+>Cluster 33
+0	994aa, >sp|F4IYH6|AIPP2_ARATH... *
+>Cluster 34
+0	968aa, >sp|F1SPM8|AAK1_PIG... *
+>Cluster 35
+0	903aa, >sp|Q61824|ADA12_MOUSE... *
+>Cluster 36
+0	885aa, >sp|E9EMI7|ABAA_METRA... *
+>Cluster 37
+0	878aa, >sp|O48771|AGO6_ARATH... *
+>Cluster 38
+0	863aa, >sp|P0DO06|9DC2_SOLPI... *
+>Cluster 39
+0	863aa, >sp|Q13444|ADA15_HUMAN... *
+>Cluster 40
+0	842aa, >sp|Q9DC29|ABCB6_MOUSE... at 62.71%
+1	849aa, >sp|Q08D64|ABCB6_XENTR... *
+>Cluster 41
+0	845aa, >sp|Q54DT1|ABCA9_DICDI... *
+>Cluster 42
+0	841aa, >sp|A2R3X3|AGUA_ASPNC... *
+>Cluster 43
+0	834aa, >sp|P28285|5HT2A_DROME... *
+>Cluster 44
+0	819aa, >sp|Q13443|ADAM9_HUMAN... *
+>Cluster 45
+0	809aa, >sp|Q5AU81|AFCA_EMENI... *
+>Cluster 46
+0	806aa, >sp|Q46G04|ACDA1_METBF... *
+>Cluster 47
+0	797aa, >sp|P14195|AAC1_DICDI... *
+>Cluster 48
+0	778aa, >sp|P19414|ACON_YEAST... *
+>Cluster 49
+0	776aa, >sp|P0CS66|AKR1_CRYD1... *
+>Cluster 50
+0	773aa, >sp|Q9R1V4|ADA11_MOUSE... *
+>Cluster 51
+0	767aa, >sp|A7YSY2|AFG2B_BOVIN... *
+1	753aa, >sp|Q9BVQ7|AFG2B_HUMAN... at 84.86%
+2	747aa, >sp|A0A7N9VSG0|AFG2B_MOUSE... at 79.65%
+>Cluster 52
+0	763aa, >sp|Q5ZKR7|ACBG2_CHICK... *
+>Cluster 53
+0	760aa, >sp|Q2R712|ACBSY_ORYSJ... *
+>Cluster 54
+0	746aa, >sp|Q92457|AGAL2_TRIRF... *
+>Cluster 55
+0	738aa, >sp|Q9ESC1|AGRL4_RAT... *
+>Cluster 56
+0	738aa, >sp|Q9Z213|ALEX_RAT... *
+>Cluster 57
+0	737aa, >sp|Q5RA10|ADDA_PONAB... *
+>Cluster 58
+0	737aa, >sp|Q875S9|AKR1_LACK1... *
+>Cluster 59
+0	735aa, >sp|Q99965|ADAM2_HUMAN... *
+>Cluster 60
+0	732aa, >sp|Q9U9K0|ADD1_CAEEL... *
+>Cluster 61
+0	730aa, >sp|Q876L4|AKR2_SACU7... *
+>Cluster 62
+0	727aa, >sp|Q8W471|AAE15_ARATH... *
+>Cluster 63
+0	725aa, >sp|Q9QYB8|ADDB_MOUSE... *
+>Cluster 64
+0	722aa, >sp|Q9HND8|AATI_HALSA... *
+>Cluster 65
+0	721aa, >sp|F4KBF3|AAE17_ARATH... *
+>Cluster 66
+0	719aa, >sp|B7NVY2|AAS_ECO7I... *
+1	718aa, >sp|Q1CAS8|AAS_YERPA... at 70.47%
+>Cluster 67
+0	708aa, >sp|Q9M2V5|AB18G_ARATH... *
+>Cluster 68
+0	701aa, >sp|Q3U1U7|AHRR_MOUSE... *
+>Cluster 69
+0	678aa, >sp|Q54RU1|ABCB6_DICDI... *
+>Cluster 70
+0	667aa, >sp|Q5ZLG0|AACS_CHICK... *
+>Cluster 71
+0	661aa, >sp|O81360|ABA2_PRUAR... *
+>Cluster 72
+0	661aa, >sp|A8PDE3|ACSA_COPC7... *
+>Cluster 73
+0	660aa, >sp|B2JD61|ACSA_PARP8... *
+>Cluster 74
+0	660aa, >sp|Q2GSA4|ACUK_CHAGB... *
+>Cluster 75
+0	655aa, >sp|B5YSW6|AAEB_ECO5E... *
+1	655aa, >sp|A1AGD3|AAEB_ECOK1... at 99.54%
+2	655aa, >sp|Q1R699|AAEB_ECOUT... at 99.54%
+3	655aa, >sp|A9N862|AAEB_SALPB... at 92.21%
+>Cluster 76
+0	652aa, >sp|Q6G1W0|ACSA_BARHE... *
+1	651aa, >sp|A9WWT6|ACSA_BRUSI... at 75.12%
+2	651aa, >sp|B9JV43|ACSA_GILA4... at 73.12%
+3	652aa, >sp|Q9KWA3|ACSA_RHIRH... at 74.23%
+>Cluster 77
+0	650aa, >sp|D2C1Z6|AAEB_DICZ5... *
+>Cluster 78
+0	650aa, >sp|Q99P81|ABCG3_MOUSE... *
+>Cluster 79
+0	648aa, >sp|Q72J95|ACSA_THET2... *
+>Cluster 80
+0	644aa, >sp|Q0WML0|AB27B_ARATH... *
+>Cluster 81
+0	644aa, >sp|Q88DW6|ACSA2_PSEPK... *
+>Cluster 82
+0	643aa, >sp|P9WN03|AFTA_MYCTU... *
+>Cluster 83
+0	627aa, >sp|P40053|AIM9_YEAST... *
+>Cluster 84
+0	615aa, >sp|Q8VCW8|ACSF2_MOUSE... *
+>Cluster 85
+0	603aa, >sp|A1V827|ACEK_BURMS... at 83.08%
+1	612aa, >sp|Q146J2|ACEK_PARXL... *
+>Cluster 86
+0	607aa, >sp|P14872|ALBUB_XENLA... *
+>Cluster 87
+0	596aa, >sp|Q84LA1|1FEH2_WHEAT... at 87.25%
+1	602aa, >sp|D2IGW7|1FEH_BROPI... *
+>Cluster 88
+0	602aa, >sp|P38887|5NTD_YEAST... *
+>Cluster 89
+0	600aa, >sp|P96890|ACCA3_MYCTU... *
+>Cluster 90
+0	600aa, >sp|A4YXM5|ADEC2_BRASO... *
+>Cluster 91
+0	599aa, >sp|Q8TX47|ADEC_METKA... *
+>Cluster 92
+0	596aa, >sp|A7MPD7|ACEK_CROS8... *
+1	577aa, >sp|B7LKA4|ACEK_ESCF3... at 84.23%
+>Cluster 93
+0	592aa, >sp|P15891|ABP1_YEAST... *
+>Cluster 94
+0	591aa, >sp|Q17045|AGP1_ASCSU... *
+>Cluster 95
+0	588aa, >sp|Q2FQE9|AATA3_METHJ... *
+>Cluster 96
+0	588aa, >sp|A7ZTM0|ADEC_ECO24... *
+>Cluster 97
+0	585aa, >sp|B0R755|AATA_HALS3... *
+>Cluster 98
+0	584aa, >sp|Q29499|ACES_RABIT... *
+>Cluster 99
+0	577aa, >sp|B7UVK3|ACEK_PSEA8... *
+1	571aa, >sp|Q88EA1|ACEK_PSEPK... at 76.53%
+>Cluster 100
+0	577aa, >sp|Q9P7Q9|ALG9_SCHPO... *
+>Cluster 101
+0	569aa, >sp|A0A2H5AIY4|4CL2_NARPS... *
+>Cluster 102
+0	569aa, >sp|A2AM29|AF9_MOUSE... *
+>Cluster 103
+0	568aa, >sp|Q8K592|AMHR2_MOUSE... *
+>Cluster 104
+0	566aa, >sp|A8M4V8|ACCDA_SALAI... *
+>Cluster 105
+0	561aa, >sp|P78314|3BP2_HUMAN... *
+>Cluster 106
+0	561aa, >sp|G9NNY7|ACEB_TRIA2... *
+>Cluster 107
+0	553aa, >sp|B3RFJ6|86A22_PETHY... *
+>Cluster 108
+0	549aa, >sp|A8A7G7|ACTP_ECOHS... *
+>Cluster 109
+0	549aa, >sp|Q6NYL5|ALAT2_DANRE... *
+1	522aa, >sp|Q8BGT5|ALAT2_MOUSE... at 66.28%
+>Cluster 110
+0	548aa, >sp|Q84LF1|5EAS1_NICAT... *
+>Cluster 111
+0	548aa, >sp|Q6FJW4|AEP2_CANGA... *
+>Cluster 112
+0	545aa, >sp|A6LG60|ADEC_PARD8... *
+>Cluster 113
+0	541aa, >sp|B8N8R3|AFVE_ASPFN... *
+>Cluster 114
+0	539aa, >sp|P49419|AL7A1_HUMAN... *
+>Cluster 115
+0	536aa, >sp|Q0H8Y1|AI5_MYCMD... *
+>Cluster 116
+0	533aa, >sp|O14258|ACE2_SCHPO... *
+>Cluster 117
+0	532aa, >sp|P56490|ACM5_MACMU... *
+>Cluster 118
+0	530aa, >sp|P63116|AAA1_RAT... *
+>Cluster 119
+0	528aa, >sp|P0C9U4|5057R_ASFP4... *
+>Cluster 120
+0	528aa, >sp|O13345|AFLQ_ASPPU... *
+>Cluster 121
+0	526aa, >sp|Q0P5D9|ALG8_BOVIN... *
+>Cluster 122
+0	525aa, >sp|P15287|AGSA_APLCA... *
+>Cluster 123
+0	522aa, >sp|V5XZS6|AKT7_ALTAL... *
+>Cluster 124
+0	522aa, >sp|Q86SJ2|AMGO2_HUMAN... *
+>Cluster 125
+0	521aa, >sp|U5NE19|7DLH_CATRO... *
+>Cluster 126
+0	418aa, >sp|L7HT17|ABA2_PYRO3... at 91.15%
+1	521aa, >sp|G4N2X2|ABA2_PYRO7... *
+>Cluster 127
+0	521aa, >sp|Q9I3F6|AER_PSEAE... *
+>Cluster 128
+0	520aa, >sp|Q9FKM3|AATPK_ARATH... *
+>Cluster 129
+0	517aa, >sp|G5EDN0|ACC3_CAEEL... *
+>Cluster 130
+0	513aa, >sp|Q8T664|ABCH2_DICDI... *
+>Cluster 131
+0	513aa, >sp|Q5UQP4|ADPRL_MIMIV... *
+>Cluster 132
+0	510aa, >sp|P21147|ACO1_YEAST... *
+>Cluster 133
+0	509aa, >sp|Q8L638|ALG10_ARATH... *
+>Cluster 134
+0	507aa, >sp|Q04616|3O1D_RHOOP... *
+>Cluster 135
+0	507aa, >sp|P9WNY1|ALDH_MYCTU... *
+>Cluster 136
+0	506aa, >sp|P54114|ALDH3_YEAST... *
+>Cluster 137
+0	504aa, >sp|Q86WK7|AMGO3_HUMAN... *
+>Cluster 138
+0	502aa, >sp|Q9N587|ACH6_CAEEL... *
+>Cluster 139
+0	502aa, >sp|P49582|ACHA7_MOUSE... *
+>Cluster 140
+0	501aa, >sp|Q502L1|ACB5A_DANRE... *
+>Cluster 141
+0	499aa, >sp|O04376|2A5B_ARATH... *
+>Cluster 142
+0	498aa, >sp|Q25417|ALDH2_LEITA... *
+>Cluster 143
+0	497aa, >sp|B6HV38|ADRJ_PENRW... *
+>Cluster 144
+0	495aa, >sp|Q8GW96|AATP3_ARATH... *
+>Cluster 145
+0	495aa, >sp|O34660|ALDH4_BACSU... *
+>Cluster 146
+0	493aa, >sp|Q8JL96|A18_ECTVM... *
+>Cluster 147
+0	492aa, >sp|Q2TAA5|ALG11_HUMAN... *
+>Cluster 148
+0	489aa, >sp|P23979|5HT3A_MOUSE... *
+>Cluster 149
+0	487aa, >sp|Q93149|ACR3_CAEEL... *
+>Cluster 150
+0	486aa, >sp|Q7ZX15|AKT2A_XENLA... *
+1	481aa, >sp|P47197|AKT2_RAT... at 88.36%
+>Cluster 151
+0	485aa, >sp|Q88ND5|ALGA_PSEPK... *
+>Cluster 152
+0	483aa, >sp|P52209|6PGD_HUMAN... *
+>Cluster 153
+0	481aa, >sp|P76052|ABGB_ECOLI... *
+>Cluster 154
+0	480aa, >sp|Q9LI00|6PGD1_ORYSJ... *
+>Cluster 155
+0	480aa, >sp|H2IFE7|AHGD_VIBSJ... *
+>Cluster 156
+0	479aa, >sp|Q80WC7|AGFG2_MOUSE... *
+>Cluster 157
+0	475aa, >sp|Q4L803|ALD1_STAHJ... *
+1	475aa, >sp|Q7A4D8|ALDH_STAAN... at 86.74%
+2	475aa, >sp|Q6GEV3|ALDH_STAAR... at 86.95%
+>Cluster 158
+0	474aa, >sp|Q0THX6|ABDH_ECOL5... *
+1	474aa, >sp|B6IAI9|ABDH_ECOSE... at 98.95%
+2	474aa, >sp|C6DD82|ABDH_PECCP... at 72.78%
+3	474aa, >sp|Q83R90|ABDH_SHIFL... at 98.52%
+>Cluster 159
+0	472aa, >sp|P96789|6PGD_LACLM... *
+1	445aa, >sp|P41578|6PGD_SHIBO... at 69.21%
+>Cluster 160
+0	468aa, >sp|Q48333|AATB_HALVD... *
+1	462aa, >sp|A9AAQ3|AATB_METM6... at 62.99%
+2	463aa, >sp|O27035|AATB_METTH... at 68.03%
+>Cluster 161
+0	461aa, >sp|Q9PK22|AAXA_CHLMU... *
+>Cluster 162
+0	457aa, >sp|P25108|ACHA_RAT... at 77.90%
+1	461aa, >sp|P02710|ACHA_TETCF... *
+>Cluster 163
+0	458aa, >sp|Q5IS75|ACHB3_PANTR... *
+>Cluster 164
+0	456aa, >sp|O80925|AGD7_ARATH... *
+>Cluster 165
+0	456aa, >sp|Q9ZQI7|ALD1_ARATH... *
+>Cluster 166
+0	453aa, >sp|Q6LX42|AGCS_METMP... *
+>Cluster 167
+0	453aa, >sp|B7M4L5|ALLB_ECO8A... *
+>Cluster 168
+0	449aa, >sp|Q1J391|ALLB_DEIGD... *
+>Cluster 169
+0	447aa, >sp|P63150|2ABA_RABIT... *
+1	447aa, >sp|P36876|2ABA_RAT... at 99.78%
+>Cluster 170
+0	445aa, >sp|P30145|ALCP_BACP3... *
+>Cluster 171
+0	442aa, >sp|Q8NLB6|3HBH_CORGL... *
+>Cluster 172
+0	440aa, >sp|Q9AGA6|AGLB_KLEPN... *
+>Cluster 173
+0	439aa, >sp|Q8R0P8|ABHD8_MOUSE... *
+>Cluster 174
+0	439aa, >sp|Q32MW3|ACO10_MOUSE... *
+>Cluster 175
+0	434aa, >sp|Q3SZK1|AAMP_BOVIN... *
+1	434aa, >sp|Q5RCG7|AAMP_PONAB... at 98.85%
+>Cluster 176
+0	430aa, >sp|Q4R559|AATM_MACFA... *
+>Cluster 177
+0	428aa, >sp|P0A5H4|ACEA1_MYCBO... *
+>Cluster 178
+0	424aa, >sp|O13933|ALG1_SCHPO... *
+>Cluster 179
+0	422aa, >sp|Q7ZW00|AGK_DANRE... *
+>Cluster 180
+0	421aa, >sp|Q749N5|ACKA_GEOSL... *
+>Cluster 181
+0	421aa, >sp|Q8BWN8|ACOT4_MOUSE... *
+>Cluster 182
+0	418aa, >sp|Q12120|AFLP_ASPPU... *
+>Cluster 183
+0	414aa, >sp|G3KLH4|ADAC_ASPNG... *
+>Cluster 184
+0	413aa, >sp|Q9D7B6|ACAD8_MOUSE... *
+>Cluster 185
+0	412aa, >sp|P26595|A1AT_MUSCR... at 62.14%
+1	413aa, >sp|O54758|ALMS_TAMSI... *
+>Cluster 186
+0	412aa, >sp|Q6TLI7|AA2AR_HORSE... *
+1	410aa, >sp|Q60613|AA2AR_MOUSE... at 80.24%
+>Cluster 187
+0	412aa, >sp|Q7ZYJ9|AASDB_XENLA... *
+>Cluster 188
+0	411aa, >sp|P56293|ACCD_CHLVU... *
+>Cluster 189
+0	410aa, >sp|B2GKK6|ACKA_KOCRD... *
+>Cluster 190
+0	410aa, >sp|B8N8R1|AFVC_ASPFN... *
+>Cluster 191
+0	410aa, >sp|Q9FT97|AGAL1_ARATH... *
+>Cluster 192
+0	410aa, >sp|Q1RGU4|ALR_RICBR... *
+>Cluster 193
+0	405aa, >sp|Q82JD1|ACKA_STRAW... *
+>Cluster 194
+0	405aa, >sp|A0A125SUR4|ACTS1_ALTAL... *
+>Cluster 195
+0	404aa, >sp|Q3T0A0|ABHD1_BOVIN... *
+>Cluster 196
+0	404aa, >sp|O15218|ACKR5_HUMAN... *
+>Cluster 197
+0	404aa, >sp|Q0VKZ3|ALKB1_ALCBS... *
+>Cluster 198
+0	401aa, >sp|Q92JE7|AAPAT_RICCN... *
+>Cluster 199
+0	401aa, >sp|Q92GF9|AK_RICCN... *
+>Cluster 200
+0	400aa, >sp|Q52813|AAPQ_RHIJ3... *
+>Cluster 201
+0	400aa, >sp|Q59331|ACKA_THETC... *
+>Cluster 202
+0	399aa, >sp|Q7M370|AAAD_RABIT... *
+>Cluster 203
+0	395aa, >sp|A7Z7M2|ACKA_BACVZ... at 71.65%
+1	398aa, >sp|B9E7B7|ACKA_MACCJ... *
+>Cluster 204
+0	397aa, >sp|Q3K3K1|ACKA_STRA1... *
+1	397aa, >sp|Q8E231|ACKA_STRA5... at 100.00%
+2	396aa, >sp|Q04IC8|ACKA_STRP2... at 70.45%
+>Cluster 205
+0	396aa, >sp|E2CYT2|AHBM2_STRPT... *
+>Cluster 206
+0	395aa, >sp|A8FLB9|ACKA_CAMJ8... *
+>Cluster 207
+0	394aa, >sp|D4B0N9|6PGL_ARTBC... *
+>Cluster 208
+0	394aa, >sp|Q9RBG5|ABSAA_ALCSP... *
+>Cluster 209
+0	394aa, >sp|A4XYH6|ACKA_ECTM1... *
+>Cluster 210
+0	393aa, >sp|Q5R9X9|3BP5L_PONAB... *
+>Cluster 211
+0	393aa, >sp|A9NFI4|ACKA_ACHLI... *
+>Cluster 212
+0	392aa, >sp|P31030|AGT1_RABIT... *
+>Cluster 213
+0	391aa, >sp|B3QZW9|ACKA_PHYMT... *
+>Cluster 214
+0	389aa, >sp|P79250|5HT1B_CANLF... *
+>Cluster 215
+0	389aa, >sp|A9X6P9|ACOCT_ACEAC... *
+>Cluster 216
+0	389aa, >sp|P10725|ALR1_BACSU... *
+>Cluster 217
+0	389aa, >sp|Q8EX97|ALR_LEPIN... *
+>Cluster 218
+0	388aa, >sp|Q88NC6|ALG44_PSEPK... *
+>Cluster 219
+0	331aa, >sp|Q41629|ADT1_WHEAT... at 92.15%
+1	387aa, >sp|P12857|ADT2_MAIZE... *
+>Cluster 220
+0	383aa, >sp|Q06319|ACDS_MEGEL... *
+>Cluster 221
+0	377aa, >sp|Q7YR25|ABC3G_CHLAE... at 62.07%
+1	381aa, >sp|Q694B8|ABC3G_LAGLA... *
+>Cluster 222
+0	379aa, >sp|Q2R8Z5|ADH1_ORYSJ... *
+1	379aa, >sp|P04707|ADH2_MAIZE... at 87.60%
+>Cluster 223
+0	376aa, >sp|P10987|ACT1_DROME... at 87.50%
+1	376aa, >sp|P69002|ACT1_HELER... at 87.77%
+2	377aa, >sp|Q96292|ACT2_ARATH... *
+3	375aa, >sp|P22132|ACT2_PHYIN... at 78.67%
+4	376aa, >sp|P14883|ACT2_PLAFO... at 73.94%
+5	375aa, >sp|Q9Y707|ACT2_SUIBO... at 83.73%
+6	376aa, >sp|P12433|ACT2_TRYBB... at 69.41%
+7	376aa, >sp|P02574|ACT4_DROME... at 85.64%
+8	377aa, >sp|P30169|ACT7_SOLTU... at 83.29%
+9	375aa, >sp|Q9BYX7|ACTBM_HUMAN... at 81.07%
+10	375aa, >sp|Q0PGG4|ACTB_BOSGR... at 86.40%
+11	375aa, >sp|Q4R561|ACTB_MACFA... at 87.20%
+12	377aa, >sp|Q6P640|ACTC_XENTR... at 85.68%
+13	375aa, >sp|P63257|ACTG_TRIVU... at 86.67%
+14	376aa, >sp|Q39758|ACT_FUCVE... at 84.04%
+15	375aa, >sp|Q6TCF2|ACT_GAEAV... at 81.87%
+>Cluster 224
+0	376aa, >sp|P45889|ACTZ_DROME... *
+>Cluster 225
+0	376aa, >sp|Q5FMB2|ALR_LACAC... *
+>Cluster 226
+0	375aa, >sp|P81601|ADHL_GADMO... *
+>Cluster 227
+0	375aa, >sp|O08445|ALR_LACPL... *
+>Cluster 228
+0	374aa, >sp|B2UAX2|ALR_RALPJ... *
+>Cluster 229
+0	373aa, >sp|P26149|3BHS2_MOUSE... *
+>Cluster 230
+0	190aa, >sp|Q9NRW3|ABC3C_HUMAN... at 77.37%
+1	373aa, >sp|Q8IUX4|ABC3F_HUMAN... *
+>Cluster 231
+0	373aa, >sp|C3KDZ3|ALGL_PSEFS... *
+>Cluster 232
+0	372aa, >sp|P11218|AGI_URTDI... *
+>Cluster 233
+0	371aa, >sp|A1WQY3|ALR_VEREI... *
+>Cluster 234
+0	366aa, >sp|P30940|5HT1F_RAT... *
+>Cluster 235
+0	366aa, >sp|B4U178|ALR_STREM... *
+>Cluster 236
+0	363aa, >sp|P50052|AGTR2_HUMAN... *
+>Cluster 237
+0	363aa, >sp|Q8I8I2|ALF1_TOXGO... *
+1	101aa, >sp|P91759|ALF_LYMST... at 61.39%
+>Cluster 238
+0	362aa, >sp|A4TEW1|ADD_MYCGI... *
+>Cluster 239
+0	361aa, >sp|Q9LVZ3|ADS32_ARATH... *
+>Cluster 240
+0	360aa, >sp|P0C9L8|3601L_ASFWA... *
+>Cluster 241
+0	359aa, >sp|O54873|AIMP1_CRIGR... *
+1	312aa, >sp|Q12904|AIMP1_HUMAN... at 86.86%
+>Cluster 242
+0	358aa, >sp|A0A5Q0QU70|AGR3_CYCAE... *
+>Cluster 243
+0	357aa, >sp|A1U388|ALR_MARN8... *
+>Cluster 244
+0	355aa, >sp|A5G460|ADE_GEOUR... *
+>Cluster 245
+0	353aa, >sp|Q9NPC4|A4GAT_HUMAN... *
+>Cluster 246
+0	353aa, >sp|Q6JP77|AKA7G_RAT... *
+>Cluster 247
+0	352aa, >sp|O24529|7OMT8_MEDSA... *
+1	15aa, >sp|P86920|AFP1_ARAHY... at 60.00%
+>Cluster 248
+0	352aa, >sp|P14941|ADH_THEBR... *
+>Cluster 249
+0	350aa, >sp|P43067|ADH1_CANAX... *
+1	348aa, >sp|P00330|ADH1_YEAST... at 73.85%
+>Cluster 250
+0	348aa, >sp|A6QQD2|ACTMP_BOVIN... *
+>Cluster 251
+0	346aa, >sp|P26670|3BHS_VACCW... *
+>Cluster 252
+0	345aa, >sp|Q59100|ALF1_CUPNH... *
+>Cluster 253
+0	344aa, >sp|O93919|ADK_SCHCO... *
+>Cluster 254
+0	343aa, >sp|Q9UUN9|ALD2_SPOSA... *
+>Cluster 255
+0	340aa, >sp|Q5HRD6|ADH_STAEQ... *
+>Cluster 256
+0	338aa, >sp|Q9ZHW3|1A1D_ENTCL... *
+>Cluster 257
+0	336aa, >sp|B6HV33|ADRE_PENRW... *
+>Cluster 258
+0	335aa, >sp|A4SGK0|ACCA_CHLPM... *
+1	318aa, >sp|Q39WC1|ACCA_GEOMG... at 60.38%
+>Cluster 259
+0	335aa, >sp|Q8ISS3|ACO11_CHORO... *
+>Cluster 260
+0	335aa, >sp|Q91574|ALX1_XENLA... *
+>Cluster 261
+0	334aa, >sp|B8D985|6PGL_BUCA5... *
+>Cluster 262
+0	333aa, >sp|B5FIE1|ADD_SALDC... at 69.37%
+1	333aa, >sp|B4TVC7|ADD_SALSV... at 69.37%
+2	333aa, >sp|Q32FF0|ADD_SHIDS... at 69.07%
+3	334aa, >sp|Q9KNI7|ADD_VIBCH... *
+>Cluster 263
+0	331aa, >sp|A7ZY23|6PGL_ECOHS... *
+1	331aa, >sp|Q0TJT3|6PGL_ECOL5... at 99.70%
+2	331aa, >sp|Q83LP7|6PGL_SHIFL... at 99.40%
+>Cluster 264
+0	331aa, >sp|Q8RYD6|AI5L1_ARATH... *
+>Cluster 265
+0	327aa, >sp|Q7CWR3|AACL_AGRFC... *
+>Cluster 266
+0	325aa, >sp|B8HSZ5|ACCA_CYAP4... at 69.85%
+1	327aa, >sp|Q54766|ACCA_SYNE7... *
+>Cluster 267
+0	327aa, >sp|P31238|ACCO1_DORSP... *
+1	314aa, >sp|Q00985|ACCO1_MALDO... at 69.11%
+2	320aa, >sp|Q41931|ACCO2_ARATH... at 65.00%
+>Cluster 268
+0	314aa, >sp|A1SH78|ACDH1_NOCSJ... at 74.52%
+1	327aa, >sp|Q0S005|ACDH5_RHOJR... *
+2	313aa, >sp|Q46NW7|ACDH_CUPPJ... at 68.37%
+3	315aa, >sp|A7IDU5|ACDH_XANVE... at 64.44%
+>Cluster 269
+0	326aa, >sp|Q3J6K9|ACUI_CERS4... *
+>Cluster 270
+0	325aa, >sp|Q07UG9|ACCD_RHOP5... *
+>Cluster 271
+0	324aa, >sp|Q81KY9|ACCA_BACAN... *
+1	314aa, >sp|Q6GG07|ACCA_STAAR... at 62.42%
+>Cluster 272
+0	324aa, >sp|P26646|ACUI_ECOLI... *
+>Cluster 273
+0	322aa, >sp|Q5BA96|ABNA_EMENI... *
+>Cluster 274
+0	322aa, >sp|Q5P2J0|ACCA_AROAE... *
+1	321aa, >sp|A1K3X7|ACCA_AZOSB... at 87.23%
+2	319aa, >sp|Q1LSU5|ACCA_BAUCH... at 63.01%
+3	319aa, >sp|B1IQF6|ACCA_ECOLC... at 64.26%
+4	319aa, >sp|B5Y1I6|ACCA_KLEV3... at 64.26%
+5	321aa, >sp|Q65UI5|ACCA_MANSM... at 63.55%
+6	319aa, >sp|Q3Z5H3|ACCA_SHISS... at 63.95%
+>Cluster 275
+0	321aa, >sp|C7GRM0|AIM18_YEAS2... *
+>Cluster 276
+0	320aa, >sp|C5ZMD2|4HYPE_BURPB... *
+>Cluster 277
+0	317aa, >sp|Q2VZG7|ACCA_PARM1... at 60.57%
+1	317aa, >sp|B5ZSI8|ACCA_RHILW... at 60.25%
+2	320aa, >sp|Q16BI0|ACCA_ROSDO... *
+>Cluster 278
+0	320aa, >sp|Q3V132|ADT4_MOUSE... *
+>Cluster 279
+0	320aa, >sp|Q7XJK5|AGL90_ARATH... *
+>Cluster 280
+0	320aa, >sp|Q32PX2|AIMP2_RAT... *
+>Cluster 281
+0	320aa, >sp|Q96JD6|AKCL2_HUMAN... *
+>Cluster 282
+0	316aa, >sp|Q8R2R3|AAGAB_MOUSE... *
+>Cluster 283
+0	314aa, >sp|B1VN93|AFSA_STRGG... *
+>Cluster 284
+0	313aa, >sp|Q5LKW3|4HYPE_RUEPO... *
+>Cluster 285
+0	313aa, >sp|P45381|ACY2_HUMAN... *
+>Cluster 286
+0	310aa, >sp|A9MNW9|AAEA_SALAR... *
+1	310aa, >sp|Q57JA3|AAEA_SALCH... at 99.35%
+>Cluster 287
+0	308aa, >sp|B2HI26|ACDH2_MYCMM... at 87.66%
+1	310aa, >sp|A3Q6N0|ACDH2_MYCSJ... *
+>Cluster 288
+0	307aa, >sp|B4RCL2|ACCD_PHEZH... *
+>Cluster 289
+0	307aa, >sp|Q0WPW4|ACCO5_ARATH... *
+>Cluster 290
+0	294aa, >sp|B5FFN5|ACCD_ALIFM... at 74.49%
+1	295aa, >sp|Q1LTA5|ACCD_BAUCH... at 78.98%
+2	290aa, >sp|B3R112|ACCD_CUPTR... at 63.45%
+3	295aa, >sp|B2SVN4|ACCD_XANOP... at 63.05%
+4	304aa, >sp|Q1C680|ACCD_YERPA... *
+>Cluster 291
+0	304aa, >sp|C7F8K6|ADET1_ACIBA... *
+>Cluster 292
+0	304aa, >sp|G2JHL6|AIDA_ACIBM... *
+>Cluster 293
+0	303aa, >sp|P65638|34KD_MYCBO... *
+>Cluster 294
+0	297aa, >sp|Q5I0K5|ABHDA_RAT... *
+>Cluster 295
+0	297aa, >sp|P0DUU5|ACER_ACIBT... *
+>Cluster 296
+0	294aa, >sp|Q8ELI2|ALF1_OCEIH... at 69.73%
+1	296aa, >sp|A7X6Y6|ALF1_STAA1... *
+>Cluster 297
+0	295aa, >sp|Q5XIC8|ALKB3_RAT... *
+>Cluster 298
+0	289aa, >sp|Q6HCT1|ACCD_BACHK... at 67.47%
+1	294aa, >sp|Q71Z94|ACCD_LISMF... *
+>Cluster 299
+0	293aa, >sp|A2CAG3|ACCD_PROM3... *
+>Cluster 300
+0	293aa, >sp|P68906|ALF_STRP8... *
+1	293aa, >sp|P0A4S2|ALF_STRR6... at 88.40%
+>Cluster 301
+0	289aa, >sp|P36548|AMIA_ECOLI... *
+>Cluster 302
+0	288aa, >sp|P30180|AACC7_STREY... *
+>Cluster 303
+0	285aa, >sp|A6U2G7|ACCD_STAA2... at 90.18%
+1	288aa, >sp|Q49YD0|ACCD_STAS1... *
+>Cluster 304
+0	288aa, >sp|C6GN01|ACCD_STRSX... *
+>Cluster 305
+0	285aa, >sp|Q12437|AFLI_ASPPU... *
+>Cluster 306
+0	284aa, >sp|A5FJY2|ACCD_FLAJ1... *
+>Cluster 307
+0	282aa, >sp|Q9BR61|ACBD6_HUMAN... *
+>Cluster 308
+0	280aa, >sp|Q196Z6|064L_IIV3... *
+>Cluster 309
+0	279aa, >sp|Q2U8Y3|AA13_ASPOR... *
+>Cluster 310
+0	279aa, >sp|B4S459|ACCD_PROA2... *
+>Cluster 311
+0	279aa, >sp|Q6BWY8|AIM36_DEBHA... *
+>Cluster 312
+0	278aa, >sp|Q58DM4|ALKB2_BOVIN... *
+>Cluster 313
+0	276aa, >sp|C0JB27|A423_LOXLA... *
+1	275aa, >sp|C0JB17|A42_LOXHI... at 63.64%
+>Cluster 314
+0	33aa, >sp|P0C2K0|A1KB_LOXBO... at 66.67%
+1	274aa, >sp|C0JAU4|A1LB2_LOXAR... at 60.58%
+2	275aa, >sp|C0JB32|A612_LOXHI... *
+>Cluster 315
+0	273aa, >sp|Q8R4X1|ACER1_MOUSE... *
+>Cluster 316
+0	272aa, >sp|Q59087|3DHQ_ACIAD... *
+>Cluster 317
+0	272aa, >sp|Q5R9Y3|ABT1_PONAB... *
+>Cluster 318
+0	272aa, >sp|Q7F2Z1|ALFL6_ORYSJ... *
+>Cluster 319
+0	270aa, >sp|P0DC28|ADPRH_STRP3... *
+>Cluster 320
+0	261aa, >sp|P49106|14331_MAIZE... at 81.99%
+1	268aa, >sp|P42645|14335_ARATH... *
+2	261aa, >sp|P93214|14339_SOLLC... at 66.67%
+3	248aa, >sp|E2RU97|1433_GIAIC... at 60.89%
+>Cluster 321
+0	267aa, >sp|Q9NUN7|ACER3_HUMAN... *
+>Cluster 322
+0	263aa, >sp|P13492|A103_SCHMA... *
+>Cluster 323
+0	263aa, >sp|Q5JI79|AGOG_THEKO... *
+>Cluster 324
+0	262aa, >sp|Q830B5|ACCA_ENTFA... *
+1	256aa, >sp|A8AYV4|ACCA_STRGC... at 66.02%
+2	256aa, >sp|C0ME08|ACCA_STRS7... at 66.02%
+>Cluster 325
+0	254aa, >sp|P19871|3BHD_COMTE... *
+>Cluster 326
+0	254aa, >sp|P07161|ADH1_DROMU... *
+1	254aa, >sp|P07160|ADH2_DROMU... at 96.06%
+>Cluster 327
+0	252aa, >sp|Q141C9|ADC_PARXL... *
+>Cluster 328
+0	252aa, >sp|A0A3Q7EKL1|AGL6_SOLLC... *
+>Cluster 329
+0	251aa, >sp|Q1XDP6|ABCX_PYRYE... *
+>Cluster 330
+0	250aa, >sp|Q08GP4|AHLL_BACCE... *
+>Cluster 331
+0	247aa, >sp|P68252|1433G_BOVIN... *
+1	245aa, >sp|P63104|1433Z_HUMAN... at 75.10%
+2	245aa, >sp|P63102|1433Z_RAT... at 75.10%
+>Cluster 332
+0	245aa, >sp|A0A1Y0BRF5|ADRI_PENRO... at 90.61%
+1	247aa, >sp|B6HV37|ADRI_PENRW... *
+>Cluster 333
+0	246aa, >sp|P13475|3F_DICDI... *
+>Cluster 334
+0	245aa, >sp|B4KMF8|AKTP1_DROMO... *
+>Cluster 335
+0	243aa, >sp|Q91FF1|373L_IIV6... *
+>Cluster 336
+0	242aa, >sp|Q8TXW8|AGOG_METKA... *
+>Cluster 337
+0	242aa, >sp|Q6FV75|ALG14_CANGA... *
+>Cluster 338
+0	241aa, >sp|Q03489|AGL9_PETHY... *
+>Cluster 339
+0	239aa, >sp|Q01980|AADR_RHOPA... *
+>Cluster 340
+0	234aa, >sp|P0A2U6|ADCC_STRPN... *
+>Cluster 341
+0	229aa, >sp|P51908|ABEC1_MOUSE... *
+>Cluster 342
+0	225aa, >sp|Q04942|AFSQ1_STRCO... *
+>Cluster 343
+0	213aa, >sp|B6HUQ5|ADRB_PENRW... *
+>Cluster 344
+0	210aa, >sp|Q8VCR7|ABHEB_MOUSE... *
+>Cluster 345
+0	209aa, >sp|O04012|AB19B_PRUPE... *
+>Cluster 346
+0	209aa, >sp|P83844|ADPP_SHIFL... *
+>Cluster 347
+0	208aa, >sp|B4S4K5|3MGH_PROA2... *
+>Cluster 348
+0	207aa, >sp|P0DN67|ACTP1_TERSU... *
+>Cluster 349
+0	205aa, >sp|Q81UJ9|3MGH_BACAN... *
+1	205aa, >sp|Q63FD4|3MGH_BACCZ... at 99.02%
+>Cluster 350
+0	203aa, >sp|B1IJE7|3MGH_CLOBK... at 63.55%
+1	205aa, >sp|Q0TM75|3MGH_CLOP1... *
+>Cluster 351
+0	204aa, >sp|Q6GZX0|005R_FRG3G... *
+>Cluster 352
+0	202aa, >sp|P65414|3MGH_STAAM... at 74.75%
+1	203aa, >sp|Q49ZR8|3MGH_STAS1... *
+>Cluster 353
+0	203aa, >sp|A4FXD7|AATE_METM5... *
+>Cluster 354
+0	200aa, >sp|A1ADA4|AIS_ECOK1... *
+1	200aa, >sp|Q1R9G3|AIS_ECOUT... at 100.00%
+>Cluster 355
+0	195aa, >sp|Q49157|AAC2_MYCFO... *
+>Cluster 356
+0	194aa, >sp|A7HIL2|3MGH_ANADF... *
+>Cluster 357
+0	191aa, >sp|Q971B8|AATE_SULTO... *
+>Cluster 358
+0	191aa, >sp|Q7Z6V5|ADAT2_HUMAN... *
+>Cluster 359
+0	190aa, >sp|A3MXY6|AATE_PYRCJ... *
+>Cluster 360
+0	189aa, >sp|A6QIN3|AGRB_STAAE... *
+>Cluster 361
+0	189aa, >sp|Q2FJN4|AHPC_STAA3... *
+>Cluster 362
+0	186aa, >sp|A0A8B7DY61|ACTL6_HYDVU... *
+>Cluster 363
+0	185aa, >sp|Q0RH96|AHPD_FRAAA... *
+>Cluster 364
+0	185aa, >sp|B5VS96|AIM41_YEAS6... *
+>Cluster 365
+0	182aa, >sp|P84887|AAUA_ALCFA... *
+>Cluster 366
+0	181aa, >sp|A8HQP5|AHPD_AZOC5... *
+>Cluster 367
+0	179aa, >sp|A0A515MEN7|ACTPB_ACTFR... *
+1	20aa, >sp|P0DUW9|ACTPD_ACTFR... at 65.00%
+>Cluster 368
+0	178aa, >sp|Q52424|AAC2_PROST... *
+>Cluster 369
+0	177aa, >sp|Q4UM12|3MGH_RICFE... *
+>Cluster 370
+0	175aa, >sp|Q7SIF3|AIOB_ALCFA... *
+>Cluster 371
+0	174aa, >sp|C4LJ26|AHPD_CORK4... *
+>Cluster 372
+0	173aa, >sp|D9ICP2|ACB1_BPRB1... *
+>Cluster 373
+0	173aa, >sp|A5VCB6|AHPD_RHIWR... *
+>Cluster 374
+0	169aa, >sp|Q8YFU0|ALLA_BRUME... *
+>Cluster 375
+0	164aa, >sp|Q28ID5|AGR2_XENTR... *
+>Cluster 376
+0	160aa, >sp|P0C9K8|3002R_ASFWA... *
+>Cluster 377
+0	160aa, >sp|Q6CN59|ALB1_KLULA... *
+>Cluster 378
+0	160aa, >sp|A7ZIR2|ALLA_ECO24... *
+1	160aa, >sp|B4T9K8|ALLA_SALHS... at 85.62%
+>Cluster 379
+0	158aa, >sp|Q7X7E6|AI171_ORYSJ... *
+>Cluster 380
+0	157aa, >sp|P40502|AIM19_YEAST... *
+>Cluster 381
+0	155aa, >sp|Q4LEZ3|AARD_HUMAN... *
+>Cluster 382
+0	153aa, >sp|C7Z622|3DHQ2_FUSV7... *
+>Cluster 383
+0	153aa, >sp|P30357|AL5AP_RABIT... *
+>Cluster 384
+0	152aa, >sp|Q94519|ACPM_DROME... *
+>Cluster 385
+0	147aa, >sp|Q5TM25|AIF1_MACMU... *
+>Cluster 386
+0	146aa, >sp|B1JYB7|ACPS_BURO0... *
+>Cluster 387
+0	145aa, >sp|Q5Z0D8|ACPS_NOCFA... *
+>Cluster 388
+0	145aa, >sp|Q9TZZ2|ALL2_EURMA... *
+>Cluster 389
+0	139aa, >sp|P41457|AC53_NPVAC... *
+>Cluster 390
+0	138aa, >sp|Q6GZS9|047L_FRG3G... *
+>Cluster 391
+0	137aa, >sp|Q9SW21|ACP4_ARATH... *
+>Cluster 392
+0	137aa, >sp|B6JGF9|ACPS_AFIC5... *
+1	134aa, >sp|Q2YN04|ACPS_BRUA2... at 69.40%
+>Cluster 393
+0	136aa, >sp|Q91FQ0|273R_IIV6... *
+>Cluster 394
+0	136aa, >sp|B2GM84|ALL21_DERFA... *
+>Cluster 395
+0	134aa, >sp|P32887|ACP3_BRANA... *
+>Cluster 396
+0	131aa, >sp|Q2W515|ACPS_PARM1... *
+>Cluster 397
+0	130aa, >sp|B2HPL7|ACPS_MYCMM... *
+1	130aa, >sp|Q1B5T0|ACPS_MYCSS... at 86.15%
+>Cluster 398
+0	129aa, >sp|A7IZE9|ALL21_BLOTA... *
+>Cluster 399
+0	128aa, >sp|Q8SV19|ADRX_ENCCU... *
+>Cluster 400
+0	126aa, >sp|B6I5D7|ACPS_ECOSE... *
+1	126aa, >sp|Q31XS4|ACPS_SHIBS... at 100.00%
+2	126aa, >sp|Q83K24|ACPS_SHIFL... at 100.00%
+>Cluster 401
+0	125aa, >sp|A4J8G9|ACPS_DESRM... *
+>Cluster 402
+0	122aa, >sp|P0C9F0|1001R_ASFK5... *
+>Cluster 403
+0	121aa, >sp|O97647|AMEL_TACAC... *
+>Cluster 404
+0	120aa, >sp|Q54E22|ACPM_DICDI... *
+>Cluster 405
+0	119aa, >sp|P63468|ACPS_STAAM... *
+>Cluster 406
+0	114aa, >sp|A5F7V7|AC4CH_VIBC3... *
+>Cluster 407
+0	110aa, >sp|P24565|2SSI_BRANA... *
+>Cluster 408
+0	103aa, >sp|Q8U4A7|AATF_PYRFU... *
+>Cluster 409
+0	103aa, >sp|B7NHW2|AC4CH_ECO7I... *
+1	103aa, >sp|C5A0H2|AC4CH_ECOBW... at 99.03%
+2	102aa, >sp|A4TKC4|AC4CH_YERPP... at 62.75%
+>Cluster 410
+0	101aa, >sp|B4UN83|AIM4_KLULA... *
+>Cluster 411
+0	99aa, >sp|Q12WL2|AATF_METBU... *
+>Cluster 412
+0	98aa, >sp|Q3JJ17|ACYP_BURP1... *
+>Cluster 413
+0	97aa, >sp|P61156|ACPM_MYCAU... *
+>Cluster 414
+0	95aa, >sp|Q72ML5|ACYP_LEPIC... *
+>Cluster 415
+0	93aa, >sp|Q18K02|ACYP_HALWD... *
+>Cluster 416
+0	93aa, >sp|Q2RJ59|ACYP_MOOTA... *
+>Cluster 417
+0	90aa, >sp|A8S6A8|3L21_AUSSU... at 66.67%
+1	87aa, >sp|Q7T2I3|3L2L_LATLA... at 72.41%
+2	92aa, >sp|A7X4Q3|3L2O1_OXYMI... *
+>Cluster 418
+0	92aa, >sp|P0C6K8|A92_SSV1... *
+>Cluster 419
+0	91aa, >sp|Q0BUL9|ACYP_GRABC... *
+>Cluster 420
+0	90aa, >sp|O04066|ACBP_RICCO... *
+>Cluster 421
+0	90aa, >sp|A8FAY5|ACYP_BACP2... *
+>Cluster 422
+0	90aa, >sp|Q8EEW0|ACYP_SHEON... *
+>Cluster 423
+0	89aa, >sp|Q0ABB1|ACYP_ALKEH... *
+>Cluster 424
+0	89aa, >sp|P74762|ALBA2_SACSH... *
+>Cluster 425
+0	88aa, >sp|C6JUP2|3NO22_MICCO... *
+>Cluster 426
+0	87aa, >sp|P15818|3NO4H_BUNMU... *
+>Cluster 427
+0	87aa, >sp|P07108|ACBP_HUMAN... *
+>Cluster 428
+0	87aa, >sp|Q9RVU3|ACYP_DEIRA... *
+>Cluster 429
+0	86aa, >sp|O42255|3NO25_NAJSP... *
+1	65aa, >sp|P29180|3NO26_NAJNA... at 63.08%
+>Cluster 430
+0	86aa, >sp|Q9DEQ3|3SO8_NAJAT... *
+1	65aa, >sp|P82464|3SO8_NAJKA... at 95.38%
+>Cluster 431
+0	85aa, >sp|B6YR21|ACP_AZOPC... *
+>Cluster 432
+0	81aa, >sp|Q9PST3|3SA2B_NAJSP... at 62.96%
+1	81aa, >sp|O73856|3SA4B_NAJSP... at 64.20%
+2	84aa, >sp|Q2VBN7|3SDC4_OPHHA... *
+>Cluster 433
+0	84aa, >sp|B3R0P8|ACP_PHYMT... *
+>Cluster 434
+0	83aa, >sp|Q3C255|ACR2A_ACTEQ... *
+>Cluster 435
+0	82aa, >sp|A7NP13|ACP_ROSCS... *
+>Cluster 436
+0	81aa, >sp|B2GFZ6|ACP_KOCRD... *
+>Cluster 437
+0	79aa, >sp|B9MDQ6|ACP_ACIET... *
+1	79aa, >sp|A1WAX5|ACP_ACISJ... at 100.00%
+2	25aa, >sp|P80917|ACP_ALCFA... at 68.00%
+3	77aa, >sp|Q2W5G4|ACP_PARM1... at 62.34%
+4	77aa, >sp|A7MZU3|ACP_VIBC1... at 76.62%
+5	78aa, >sp|A9R3P5|ACP_YERPG... at 73.08%
+>Cluster 438
+0	79aa, >sp|C4L5Z4|ACP_EXISA... *
+>Cluster 439
+0	79aa, >sp|A2BTJ0|ACP_PROMS... *
+>Cluster 440
+0	78aa, >sp|B3EED1|ACP_CHLL2... *
+>Cluster 441
+0	77aa, >sp|Q81WI7|ACP_BACAN... *
+1	77aa, >sp|Q49X16|ACP_STAS1... at 61.04%
+>Cluster 442
+0	77aa, >sp|A7H4T8|ACP_CAMJD... *
+>Cluster 443
+0	76aa, >sp|Q1J195|ACP_DEIGD... *
+>Cluster 444
+0	76aa, >sp|A8ZTV4|ACP_DESOH... *
+>Cluster 445
+0	74aa, >sp|Q9M373|AGP20_ARATH... *
+>Cluster 446
+0	72aa, >sp|C0HJD7|3L24_DENPO... *
+>Cluster 447
+0	70aa, >sp|P33997|ALPA_ECOLI... *
+>Cluster 448
+0	67aa, >sp|B7MC03|AAEX_ECO45... *
+1	67aa, >sp|B7NLG0|AAEX_ECO7I... at 100.00%
+>Cluster 449
+0	66aa, >sp|Q6GZM7|098R_FRG3G... *
+>Cluster 450
+0	62aa, >sp|P83610|ALP_FUSCU... *
+>Cluster 451
+0	61aa, >sp|Q6GZT2|086L_FRG3G... *
+>Cluster 452
+0	60aa, >sp|P32879|3S11_AIPLA... at 66.67%
+1	60aa, >sp|P01417|3S11_DENJA... at 60.00%
+2	61aa, >sp|P01433|3S12_HEMHA... *
+>Cluster 453
+0	60aa, >sp|P01416|3S11_DENPO... *
+>Cluster 454
+0	60aa, >sp|P01441|3SA2_NAJOX... *
+1	60aa, >sp|P24779|3SA5_NAJKA... at 86.67%
+2	60aa, >sp|P60311|3SAC3_NAJSP... at 83.33%
+>Cluster 455
+0	49aa, >sp|P0AAX1|ACRZ_ECO57... *
+>Cluster 456
+0	46aa, >sp|P86830|AAE_RAUVE... *
+>Cluster 457
+0	45aa, >sp|P20198|A45_SSV1... *
+>Cluster 458
+0	41aa, >sp|O64095|AIMP_BPSPB... *
+>Cluster 459
+0	32aa, >sp|A0A6I8WFP9|ACTX1_ANTCS... *
+>Cluster 460
+0	32aa, >sp|P82257|ALL1_ASPFL... *
+>Cluster 461
+0	31aa, >sp|B3EWF0|AFP1_PASAL... *
+>Cluster 462
+0	30aa, >sp|P38026|A1AT_CHILA... *
+>Cluster 463
+0	28aa, >sp|Q9PRQ3|3SX3_MICNI... *
+>Cluster 464
+0	19aa, >sp|P81217|ALL22_HORSE... *

@@ -1,0 +1,15 @@
+#name	tool	args
+sp100k_c90	cd-hit	-i {D}/sp100k.fa -c 0.9 -n 5 -d 0
+sp100k_c90_g1	cd-hit	-i {D}/sp100k.fa -c 0.9 -n 5 -g 1 -d 0
+sp100k_c70	cd-hit	-i {D}/sp100k.fa -c 0.7 -n 4 -d 0
+sp100k_c50	cd-hit	-i {D}/sp100k.fa -c 0.5 -n 3 -d 0
+ur50_100k_c90	cd-hit	-i {D}/ur50_100k.fa -c 0.9 -n 5 -d 0
+ur50_100k_c70	cd-hit	-i {D}/ur50_100k.fa -c 0.7 -n 4 -d 0
+ur50_100k_c50	cd-hit	-i {D}/ur50_100k.fa -c 0.5 -n 3 -d 0
+sp20k_c50_n2_g1	cd-hit	-i {D}/sp20k.fa -c 0.5 -n 2 -g 1 -d 0
+sp20k_c90_local	cd-hit	-i {D}/sp20k.fa -c 0.9 -n 5 -G 0 -aS 0.8 -aL 0.8 -p 1
+sp20k_c95_s_sc	cd-hit	-i {D}/sp20k.fa -c 0.95 -n 5 -s 0.9 -g 1 -sc 1 -b 15 -l 30
+sp20k_c90_M50	cd-hit	-i {D}/sp20k.fa -c 0.9 -n 5 -M 50 -d 0
+pg3_50k_c95	cd-hit-est	-i {D}/pg3_genes50k.fa -c 0.95 -n 10 -d 0
+pg3_50k_c90_g1	cd-hit-est	-i {D}/pg3_genes50k.fa -c 0.9 -n 8 -g 1 -d 0
+sp2d_20k_100k	cd-hit-2d	-i {D}/sp20k.fa -i2 {D}/sp100k.fa -c 0.9 -n 5 -d 0
