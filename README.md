@@ -9,7 +9,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 25 Native Tools
+## Overview of All 26 Native Tools
 
 <sub>Ordered by upstream popularity and GitHub stars. Each row names the exact upstream tool version sped up. All figures are head-to-head parity benchmarks against the unmodified upstream reference (`thr` = CPU threads; `n/r` = upstream host RAM not separately recorded). Click any tool name for full multi-hardware tables.</sub>
 
@@ -393,6 +393,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>350M → <b>302M</b> RAM (0 VRAM)</sub></td>
       <td><sub>7/7 MD5 bit-exact &amp; deterministic (1t=16t)</sub></td>
     </tr>
+    <tr>
+      <td><b><a href="tools/trimal-fast/README.md">trimal-fast</a></b><br><sub>trimAl v1.4.rev15 · <a href="https://github.com/inab/trimal">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btp348">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="18" src="https://img.shields.io/badge/17--411x-4ADE80?style=flat-square" alt="17-411x"><br><sub>105–170× <code>-automated1</code> · 363–411× <code>-resoverlap</code></sub></td>
+      <td><sub>16.1s → <b>0.11s</b> (hemo4188) · 6.52s → <b>0.038s</b> (long1000)</sub></td>
+      <td><sub>138M → <b>67M</b> RAM (0 VRAM)</sub></td>
+      <td><sub>100% MD5 byte-identical (12 fmts, 1t=16t)</sub></td>
+    </tr>
   </tbody>
 </table>
 
@@ -450,6 +458,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**fpocket**](https://github.com/Discngine/fpocket) (4.0) | Vincent Le Guilloux, Peter Schmidtke & Pierre Tufféry | [Code](https://github.com/Discngine/fpocket) · [Paper](https://doi.org/10.1186/1471-2105-10-168) · MIT · [fastbio](tools/fpocket-fast/README.md) |
 | [**CD-HIT**](https://github.com/weizhongli/cdhit) (4.8.1) | Weizhong Li, Adam Godzik, Limin Fu, Beifang Niu, Zhengwei Zhu & Sitao Wu | [Code](https://github.com/weizhongli/cdhit) · [Paper 2006](https://doi.org/10.1093/bioinformatics/btl158) · [Paper 2012](https://doi.org/10.1093/bioinformatics/bts565) · GPL-2.0 · [fastbio](tools/cdhit-fast/README.md) |
 | [**Clustal Omega**](http://www.clustal.org/omega/) (v1.2.4) | Fabian Sievers, Andreas Wilm, David Dineen, Toby J. Gibson, Kevin Karplus, Weizhong Li, Rodrigo Lopez, Hamish McWilliam, Michael Remmert, Johannes Söding, Julie D. Thompson & Desmond G. Higgins | [Code](http://www.clustal.org/omega/) · [Paper](https://doi.org/10.1038/msb.2011.75) · GPL-2.0 · [fastbio](tools/clustalo-fast/README.md) |
+| [**trimAl**](https://github.com/inab/trimal) (v1.4.rev15) | Salvador Capella-Gutierrez, Jose M. Silla-Martinez & Toni Gabaldón | [Code](https://github.com/inab/trimal) · [Paper](https://doi.org/10.1093/bioinformatics/btp348) · GPL-3.0 · [fastbio](tools/trimal-fast/README.md) |
 | [**JET2**](http://www.lcqb.upmc.fr/JET2/) (2015) | Elodie Laine, Alessandra Carbone (JET2); Stefan Engelen, Ladislas A. Trojan, Sophie Sacquin-Mora, Richard Lavery & Alessandra Carbone (JET) | [Code](http://www.lcqb.upmc.fr/JET2/) · [JET2](https://doi.org/10.1371/journal.pcbi.1004580) · [JET](https://doi.org/10.1371/journal.pcbi.1000267) · Clean-room from papers (upstream: academic Java dist) · [fastbio](tools/jet2-fast/README.md) |
 
 ---
