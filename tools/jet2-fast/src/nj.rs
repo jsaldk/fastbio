@@ -90,6 +90,18 @@ impl TreeScratch {
         query_cols: &[usize],
         out_depth: &mut [f64],
     ) -> bool {
+        self.run_tree_with_pairs(sample_seqs, sm, max_coverage, query_cols, out_depth, None)
+    }
+
+    pub(crate) fn run_tree_with_pairs(
+        &mut self,
+        sample_seqs: &[&[u8]],
+        sm: &SubMatrix,
+        max_coverage: f64,
+        query_cols: &[usize],
+        out_depth: &mut [f64],
+        pairs: Option<&[[i32; 2]]>,
+    ) -> bool {
         let m_init = sample_seqs.len();
         let l = self.aln_len;
         if m_init < 2 {
@@ -154,12 +166,17 @@ impl TreeScratch {
         self.dist.clear();
         self.dist.resize(m_init * m_init, 0.0);
         let expected = sm.expected;
+        let mut pair = 0;
         for i in 0..m_init {
             let si = &self.seqs[i * l..(i + 1) * l];
             let self_i = self.self_scores[i];
             for j in (i + 1)..m_init {
                 let sj = &self.seqs[j * l..(j + 1) * l];
-                let (score, aligned_len) = if sm.is_int {
+                let (score, aligned_len) = if let Some(scores) = pairs {
+                    let [sum, n] = scores[pair];
+                    pair += 1;
+                    (f64::from(sum), n as usize)
+                } else if sm.is_int {
                     pair_score_i32(si, sj, &sm.scores_i32)
                 } else {
                     pair_score_f64(si, sj, &sm.scores)

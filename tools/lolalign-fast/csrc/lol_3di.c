@@ -70,6 +70,80 @@ static void dense(const float *in, int nin, const float *wgt, const float *bias,
     for (int j = 0; j < nout; j++) out[j] = tmp[j];
 }
 
+#if defined(LOL_3DI_FMA) && defined(LOL_3DI_BOUNDS)
+#include <immintrin.h>
+#include <float.h>
+#include <limits.h>
+/* Four consecutive blocks of residues. Spatial bounds are conservative
+ * across chain breaks, missing atoms and subsequently invalidated masks. */
+enum { BLOCK = 8, TILE = 4 * BLOCK };
+typedef struct { double lo[3][4], hi[3][4]; } bounds4;
+
+static int bounded_partners(int len, const d3 *p, uint8_t *mask, int *partner) {
+    if (len < 128 || len > INT_MAX - TILE) return 0;
+    int tiles = (len - 3) / TILE + 1;
+    bounds4 *boxes = malloc((size_t)tiles * sizeof(*boxes));
+    if (!boxes) return 0;
+    for (int t = 0; t < tiles; ++t) {
+        for (int k = 0; k < 4; ++k) {
+            double lo[3] = {INFINITY, INFINITY, INFINITY};
+            double hi[3] = {-INFINITY, -INFINITY, -INFINITY};
+            int start = 1 + t*TILE + k*BLOCK;
+            for (int j = start; j < start + BLOCK && j < len-1; ++j) {
+                if (!mask[j]) continue;
+                double v[3] = {p[j].x, p[j].y, p[j].z};
+                for (int axis = 0; axis < 3; ++axis) {
+                    if (v[axis] < lo[axis]) lo[axis] = v[axis];
+                    if (v[axis] > hi[axis]) hi[axis] = v[axis];
+                }
+            }
+            for (int axis = 0; axis < 3; ++axis) {
+                boxes[t].lo[axis][k] = lo[axis];
+                boxes[t].hi[axis][k] = hi[axis];
+            }
+        }
+    }
+    for (int i = 1; i < len-1; ++i) {
+        /* Adjacent centers are only an upper bound. Always replay surviving
+         * candidates in ascending index order, preserving ties after sqrt. */
+        double best = INFINITY;
+        if (i > 1 && mask[i-1]) best = d3dist(p[i], p[i-1]);
+        if (i < len-2 && mask[i+1]) {
+            double d = d3dist(p[i], p[i+1]);
+            if (d < best) best = d;
+        }
+        if (!(best < INFINITY)) best = INFINITY;
+        double minD = INFINITY;
+        __m256d query[3] = {_mm256_set1_pd(p[i].x), _mm256_set1_pd(p[i].y), _mm256_set1_pd(p[i].z)};
+        /* Allow roundoff from both squared distances, sqrt and FMA. */
+        __m256d bound = _mm256_set1_pd(best * best * (1.0 + 1e-12) + DBL_MIN);
+        for (int t = 0; t < tiles; ++t) {
+            __m256d sq = _mm256_setzero_pd();
+            for (int a = 0; a < 3; ++a) {
+                __m256d x = query[a];
+                __m256d nearest = _mm256_min_pd(_mm256_loadu_pd(boxes[t].hi[a]),
+                                                _mm256_max_pd(_mm256_loadu_pd(boxes[t].lo[a]), x));
+                __m256d d = _mm256_sub_pd(nearest, x);
+                sq = _mm256_fmadd_pd(d, d, sq);
+            }
+            unsigned live = _mm256_movemask_pd(_mm256_cmp_pd(sq, bound, _CMP_LE_OQ));
+            while (live) {
+                int start = 1 + t*TILE + __builtin_ctz(live)*BLOCK;
+                live &= live-1;
+                for (int j = start; j < start + BLOCK && j < len-1; ++j) {
+                    if (i == j || !mask[j]) continue;
+                    double d = d3dist(p[i], p[j]);
+                    if (d < minD) { minD = d; partner[i] = j; }
+                }
+            }
+        }
+        if (partner[i] == -1) mask[i] = 0;
+    }
+    free(boxes);
+    return 1;
+}
+#endif
+
 void TDI_FN(lol_threedi)(int len, const double *ca_, const double *n_, const double *c_, double *cb_, uint8_t *states) {
     const d3 *ca = (const d3 *)ca_, *n = (const d3 *)n_, *c = (const d3 *)c_;
     d3 *cb = (d3 *)cb_;
@@ -82,6 +156,9 @@ void TDI_FN(lol_threedi)(int len, const double *ca_, const double *n_, const dou
         cb[i] = virtual_center(ca[i], cb[i], n[i], 270, 0, 2);
     }
     for (int i = 0; i < len; i++) mask[i] = !(isnan(ca[i].x) || isnan(c[i].x) || isnan(n[i].x));
+#if defined(LOL_3DI_FMA) && defined(LOL_3DI_BOUNDS)
+    if (!bounded_partners(len, cb, mask, partner))
+#endif
     for (int i = 1; i < len - 1; i++) {
         double minD = INFINITY;
         for (int j = 1; j < len - 1; j++) {

@@ -26,9 +26,9 @@ wrappers/openmm-opt-verify \
 
 1. **Explicit opt-in:** Refuses (`rc=2`) unless `--allow-experimental-openmm-opt` or `FASTBIO_EXPERIMENTAL_OPENMM_OPT=1` is passed.
 2. **Stock isolation:** Verifies `find_spec("openmm_opt") is None` on `--stock-python` and `loaded == False` with `OPENMM_OPT_DISABLE=1`.
-3. **DSO pin check:** Fails closed (`rc=3`) if `libOpenMMOpt.so` SHA-256 does not match `--expected-dso-sha256`.
-4. **Separate `loaded` vs `active` tracking:** Marks an arm `active` only when the plugin is loaded, the native loop matches the requested electrostatics mode (`pme` / `prolate`), output is not bitwise-equal to stock, and zero unexpected stderr/fallback lines occur.
-5. **Stderr allowlist:** `stock` and `prolate` require empty stderr; `pme` allowlists only `^openmm-opt: PME, alpha [0-9.eE+-]+ /nm, mesh \d+x\d+x\d+, (float|double) precision$`.
+3. **DSO pin check.** Every child disables the Python startup hook. The active probe and each optimized arm verify the library digest before explicitly loading the plugin. A probe mismatch returns `rc=3`. A changed library in a later arm fails the paired run.
+4. **Activation evidence.** The default timed NVT arms use stock `openmm.LangevinMiddleIntegrator`. For optimized arms, `active` indicates a configured force drop-in with different forces from stock and no fallback signal. Their NVT field `native_loop_verified` is false. The separate cubic NVE test uses the plugin Verlet integrator and queries `openmm_opt.native_loop` after stepping. A failed NVE check invalidates the pair.
+5. **Stderr checks.** Stock and prolate require empty stderr. PME requires at least one upstream PME banner. Warnings and unexpected lines fail the run.
 6. **Stock-only workflows (fail closed):**
    - Triclinic `double`-precision workflows (2 upstream `parity_dodec` subtests flagged)
    - Tethered `CustomExternalForce` workflows
@@ -37,7 +37,30 @@ wrappers/openmm-opt-verify \
    - **Kermix (`enzyme-radar#68#issuecomment-7836267177`):** orthorhombic rectangular `62–109 Å` AMBER/TIP3P mixed-precision opt-in trials only (`eligible_for_attachment=false`, no charge against Kermix C1).
    - **PocketAtlas (`enzyme-radar#68#issuecomment-7838644470`):** narrow opt-in mixed-precision NVT probe only (`automatic_release=false`, `promotion=false`), preserving the **two `dhfr_cubic` occupancy misses** (seeds `71` and `197`: `max_occupancy_delta 0.267–0.367` on a 60-frame / 3.0 ps window vs stock-vs-stock `0.217` median / `0.250` max; force and energy gates pass).
 
+## Matched native NVT comparison
+
+With the same isolated environments and fixtures as above, substitute
+`--cases dhfr_cubic --precision mixed --compare-native-nvt --warmup-steps 200 --steps 2000 --nve-steps 2000`
+for the case and precision arguments. This adds two fresh processes, `pme_native`
+and `prolate_native`, to the three controls. Each keeps the same seed, 4 fs step,
+force field, constraints, masses and solver as its drop-in counterpart.
+Both must report the plugin's native loop after warmup and at completion.
+The loop check alone cannot prove which kernels or graphs ran. Confirm graph
+replay separately in a profiler before attributing a speedup to capture.
+
+Each arm now drains warmup work and includes one blocking final energy read
+in step time. Compare only within the new run. Report speedup against both
+stock and the matching drop-in, with at least three independent repetitions,
+and include the separate setup and total wall times. Check drift, force errors,
+and the existing occupancy exceptions independently before any consumer use.
+This option tests execution, not scientific equivalence.
+
 ## Native Verification Receipt
+
+These historical measurements at `c3edba4` cover drop-in NVT stepping.
+The original receipt inferred native loop use from the requested electrostatics.
+The revised checks need their own CUDA replay. A passing run records activation
+and comparable measurements. It does not establish ensemble equivalence.
 
 - **Hardware:** `NVIDIA L4` (`23034 MiB`, driver `620.73.04`, `sm_89`) — `COMPLETED 0:0` (`57 s` elapsed)
 - **Pinned build:** `gelnesr/openmm-opt@09db3b44bb7ab9a73e038a75a24c43d6c93ca57f` (`v0.1.0`), `libOpenMMOpt.so` SHA-256 `90da82e507eaa1ca9a43fb69a102afc38026aaa71cc029b2f3a9ae6ca7e43ca4`, OpenMM `8.4.0.dev-4768436`, Python `3.12.16`

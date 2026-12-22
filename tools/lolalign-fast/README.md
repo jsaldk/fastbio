@@ -109,3 +109,51 @@ scripts/compare_m8.py reference.m8 candidate.m8   # row, score and ranking compa
 ```
 
 The build never uses `-march=native`; instruction sets are selected at run time.
+
+## Optional CPU 3Di bounds
+
+To try the AVX2/FMA preprocessing path, build with
+`LOLALIGN_EXTRA_CFLAGS=-DLOL_3DI_BOUNDS cargo build --release`.
+The default, non-FMA kernels and chains below 128 residues keep the original
+search. The option computes boxes around groups of eight virtual centers.
+A valid adjacent residue provides an upper bound on the nearest distance.
+Four boxes are tested together against that bound, with a roundoff margin.
+Surviving candidates are visited in their original order with the original
+distance and tie rule. The search remains quadratic in the worst case.
+The additional scratch space is 192 bytes per 32 interior residues, rounded
+up. If allocation fails the original search runs.
+
+On Linux with AVX2, FMA, Python 3 and GCC, run the focused CPU check from
+`tools/lolalign-fast`. Optional PDB arguments extend the four built-in fixtures.
+
+```sh
+python3 scripts/check_3di_bounds.py ../tmalign-fast/tests/data/*.pdb
+# Include locally available BioPython fixtures for the two longer chains
+python3 scripts/check_3di_bounds.py ../tmalign-fast/tests/data/*.pdb \
+  "$PDB_DIR/2XHE.pdb" "$PDB_DIR/7DDO.pdb"
+```
+
+[Biopython PDB fixtures](https://github.com/biopython/biopython/tree/9692b81eb38688ac3f2ec6bbe02f39e090d95132/Tests/PDB)
+use the first ATOM chain in the first model. The driver accepts blank/A
+alternate locations and residues with CA. It compares all state and virtual
+center bytes with the original native encoder. A local run matched 171/171
+synthetic inputs and 10/10 structure fixtures, including two short chains
+using the fallback. The stress cases include missing atoms, duplicate
+centers, tile tails and degenerate coordinates.
+
+One CPU thread, AMD EPYC 9V74, GCC 14.2.0, median of nine alternating
+repeats after a warm-up. Microseconds include the input CB copy, ctypes call
+and full C encoder. Parsing, alignment, ranking and output are excluded.
+
+| Chain | Residues | Original → bounded (µs) | Speedup |
+|---|---:|---:|---:|
+| AF-A1W893, AF-A1WVA4 | 60–62 | fallback | 0.98–0.99× |
+| Four built-in domains | 147–154 | 72.58–79.91 → 30.54–32.42 | 2.33–2.47× |
+| AF-A1WXD7 | 149 | 75.324 → 33.563 | 2.24× |
+| AF-A1WVS9 | 217 | 150.898 → 51.333 | 2.94× |
+| 2XHE A | 566 | 983.305 → 143.714 | 6.84× |
+| 7DDO A | 597 | 1,139.491 → 159.441 | 7.15× |
+
+This result covers preprocessing only. A complete CPU CLI and GPU search
+replay with row parity and wall times is still pending. Large all-pairs
+searches may spend very little of their time on this once-per-chain work.

@@ -1,3 +1,4 @@
+mod cuda;
 pub mod jet;
 pub mod matrices;
 pub mod msa;
