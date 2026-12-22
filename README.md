@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 40 Native Tools
+## Overview of All 41 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 40 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 41 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -512,6 +512,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>1.96s → <b>0.36s</b> (1M PE) · 4.17s → <b>1.09s</b> (PE <code>.gz</code>, 16t)</sub></td>
       <td><sub>1.55G → <b>243M</b> (PE <code>.gz</code>) · 1.30G → <b>6M</b> (1t)</sub></td>
       <td><sub>17/17 exact FASTQ, JSON stats &amp; 5-mers (1t=16t)</sub></td>
+    </tr>
+    <tr>
+      <td><b><a href="tools/kallisto-fast/README.md">kallisto-fast</a></b><br><sub>kallisto v0.43.0 · <a href="https://github.com/pachterlab/kallisto">Code</a> · <a href="https://doi.org/10.1038/nbt.3519">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-5-5-9-9x.svg" alt="5.5-9.9x"><br><sub>9.9× SE · 6.7× PE · 6.3× PE <code>.gz</code> · 6.6× <code>index</code> (16t)</sub></td>
+      <td><sub>1.73s → <b>0.26s</b> (500k PE) · 25.7s → <b>3.89s</b> (<code>index</code>)</sub></td>
+      <td><sub>548M → <b>269M</b> RAM (−51%, 0 VRAM)</sub></td>
+      <td><sub>100% pseudoaligned (r=0.9999998, 1t=16t)</sub></td>
     </tr>
   </tbody>
 </table>

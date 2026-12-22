@@ -1,0 +1,24 @@
+[package]
+name = "kallisto-fast"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-2-Clause"
+description = "Clean-room SIMD-accelerated RNA-seq pseudoalignment and quantification"
+
+[[bin]]
+name = "kallisto-fast"
+path = "src/main.rs"
+
+[dependencies]
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+memchr = "2.8"
+
+[build-dependencies]
+cc = "1.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

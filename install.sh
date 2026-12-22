@@ -22,7 +22,7 @@ ALL_TOOLS=(
   jet2-fast fpocket-fast cdhit-fast clustalo-fast trimal-fast propka-fast
   freesasa-fast bedtools-fast infernal-fast bowtie2-fast mcl-fast cutadapt-fast
   trimmomatic-fast fastqc-fast mash-fast fastani-fast seqtk-fast aragorn-fast
-  barrnap-fast fastp-fast
+  barrnap-fast fastp-fast kallisto-fast
 )
 
 usage() {
@@ -73,7 +73,8 @@ Tools (short alias or full name, ordered by popularity):
   aragorn | aragorn-fast       ARAGORN 1.2.36 SIMD multi-threaded tRNA/tmRNA/mtRNA finder
   barrnap | barrnap-fast       Barrnap 0.9 zero-Perl/zero-nhmmer SIMD rRNA predictor
   fastp | fastp-fast           fastp 0.23.1 SIMD all-in-one FASTQ QC/trim/merge + zlib-rs
-  all                          Install all 40 tools
+  kallisto | kallisto-fast     kallisto 0.43.0 SIMD RNA-seq pseudoalignment & EM (zero HDF5)
+  all                          Install all 41 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -128,6 +129,7 @@ resolve_tool() {
     aragorn|aragorn-fast)       echo "aragorn-fast:aragorn" ;;
     barrnap|barrnap-fast)       echo "barrnap-fast:barrnap" ;;
     fastp|fastp-fast)           echo "fastp-fast:fastp" ;;
+    kallisto|kallisto-fast)     echo "kallisto-fast:kallisto" ;;
     *) echo "" ;;
   esac
 }

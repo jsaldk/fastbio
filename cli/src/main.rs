@@ -968,6 +968,28 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "CPU EPYC AVX2 16t (1M PE .fq.gz -c)", throughput: "1.085s (vs 4.170s 16t / 8.19s 1t)", speedup: "3.84x (7.55x vs 1t)", parity: "exact MD5", vram: "0.00 GiB" },
         ],
     },
+    ToolSpec {
+        name: "kallisto-fast",
+        bin: "kallisto-fast",
+        alias: "kallisto",
+        dir: "tools/kallisto-fast",
+        cuda_so: "",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "kallisto v0.43.0 (RNA-seq pseudoalignment & EM transcript quantification)",
+        summary: "Clean-room Rust + C11 AVX-512/AVX2 SIMD T-DBG index, k-jump quant & EM (zero HDF5)",
+        peak_throughput: "2.78M reads/s SE (0.18s/500k) / 1.92M pairs/s PE (0.26s/500k, 16t)",
+        peak_speedup: "9.94x SE / 6.65x PE / 6.28x PE .gz / 6.61x index (16t)",
+        exact_parity: "100.0% pseudoaligned & unique reads (r=0.9999998 est_counts/TPM, 1t == 16t)",
+        vram: "0.00 GiB (CPU-only)",
+        weights_hint: "No weights required",
+        cache_subdir: "kallisto-fast",
+        example_cmd: "fastbio kallisto quant -i transcripts.idx -o out_dir -t 16 r1.fastq.gz r2.fastq.gz",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC AVX2 16t (500k PE .fq.gz)", throughput: "0.36s (vs 2.26s 16t / 4.70s 1t)", speedup: "6.28x (13.1x vs 1t)", parity: "r=0.9999998", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (15k tx index)", throughput: "3.89s (vs 25.73s 1t)", speedup: "6.61x (6.07x @ 1t)", parity: "exact contigs", vram: "0.00 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
