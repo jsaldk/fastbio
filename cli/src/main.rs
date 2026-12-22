@@ -770,6 +770,28 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "CPU EPYC AVX2 16t (50k nodes / 1.5M edges, I=2.0)", throughput: "0.811s (vs 11.219s)", speedup: "13.8x", parity: "exact (6,395)", vram: "0.00 GiB" },
         ],
     },
+    ToolSpec {
+        name: "cutadapt-fast",
+        bin: "cutadapt-fast",
+        alias: "cutadapt",
+        dir: "tools/cutadapt-fast",
+        cuda_so: "",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "Cutadapt 3.1 (adapter & quality trimming)",
+        summary: "Clean-room Rust + C11 AVX-512/AVX2 SIMD prefix/Myers/Ukkonen trimmer with parallel zlib-rs gzip",
+        peak_throughput: "6.1M reads/s PE plain (0.164s) / 0.978s PE .fastq.gz (1M reads, 16t)",
+        peak_speedup: "14.6-19.1x 1t / 7.0-10.9x 16t (46-90x vs 1t) / 4.8x PE .gz",
+        exact_parity: "40/40 + 6/6 500k-1M reads 100% byte-identical MD5 (1t == 16t)",
+        vram: "0.00 GiB (CPU-only)",
+        weights_hint: "No weights required",
+        cache_subdir: "cutadapt-fast",
+        example_cmd: "fastbio cutadapt -j 16 -a AGATCGGAAGAGC -A AGATCGGAAGAGC -q 20 -m 30 -o r1.fq.gz -p r2.fq.gz in1.fq.gz in2.fq.gz",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC AVX2 16t (500k PE pairs = 1M reads)", throughput: "0.164s (vs 1.781s 16t / 13.04s 1t)", speedup: "10.9x (79.5x vs 1t)", parity: "exact MD5", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (500k PE .fastq.gz -> .gz)", throughput: "0.978s (vs 4.662s 16t / 39.71s 1t)", speedup: "4.8x (40.6x vs 1t)", parity: "exact MD5", vram: "0.00 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
@@ -1429,7 +1451,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 31);
+        assert_eq!(TOOLS.len(), 32);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -1462,6 +1484,7 @@ mod tests {
             ("infernal", "infernal-fast"),
             ("bowtie2", "bowtie2-fast"),
             ("mcl", "mcl-fast"),
+            ("cutadapt", "cutadapt-fast"),
         ] {
             assert_eq!(find_tool(alias).unwrap().name, full);
             assert_eq!(find_tool(full).unwrap().alias, alias);

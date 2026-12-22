@@ -20,7 +20,7 @@ ALL_TOOLS=(
   kraken2-fast prodigal-fast fasttree-fast emboss-align-fast hmmer-fast
   dssp-fast tmalign-fast lolalign-fast bwamem-fast
   jet2-fast fpocket-fast cdhit-fast clustalo-fast trimal-fast propka-fast
-  freesasa-fast bedtools-fast infernal-fast bowtie2-fast mcl-fast
+  freesasa-fast bedtools-fast infernal-fast bowtie2-fast mcl-fast cutadapt-fast
 )
 
 usage() {
@@ -62,7 +62,8 @@ Tools (short alias or full name, ordered by popularity):
   infernal | cmsearch | cmscan | infernal-fast  Infernal 1.1.2 RNA covariance model search
   bowtie2 | bowtie2-build | bowtie2-fast  Bowtie 2 v2.4.2 gapped read aligner & .bt2 builder
   mcl | mcl-fast               MCL 14-137 Markov Cluster Algorithm for protein graphs
-  all                          Install all 31 tools
+  cutadapt | cutadapt-fast     Cutadapt 3.1 SIMD adapter & quality trimmer (SE/PE/.gz)
+  all                          Install all 32 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -108,6 +109,7 @@ resolve_tool() {
     infernal|cmsearch|cmscan|infernal-fast) echo "infernal-fast:cmsearch,cmscan" ;;
     bowtie2|bowtie2-build|bowtie2-fast) echo "bowtie2-fast:bowtie2,bowtie2-build" ;;
     mcl|mcl-fast)               echo "mcl-fast:mcl" ;;
+    cutadapt|cutadapt-fast)     echo "cutadapt-fast:cutadapt" ;;
     *) echo "" ;;
   esac
 }

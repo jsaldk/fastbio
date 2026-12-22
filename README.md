@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 31 Native Tools
+## Overview of All 32 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 31 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 32 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -441,6 +441,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>466M → <b>573M</b> RAM (0 VRAM)</sub></td>
       <td><sub>16/16 + 50k exact (ARI 1.000) · 100k ARI 0.99996</sub></td>
     </tr>
+    <tr>
+      <td><b><a href="tools/cutadapt-fast/README.md">cutadapt-fast</a></b><br><sub>Cutadapt 3.1 · <a href="https://github.com/marcelm/cutadapt">Code</a> · <a href="https://doi.org/10.14806/ej.17.1.200">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-7-0-90-2x.svg" alt="7.0-90.2x"><br><sub>15–19× 1t · 7–11× 16t (6.1M rd/s) · 4.8× PE <code>.gz</code></sub></td>
+      <td><sub>13.0s → <b>0.16s</b> (1M PE, 16t) · 4.66s → <b>0.98s</b> (PE <code>.gz</code>)</sub></td>
+      <td><sub>61M → <b>49M</b> RAM (0 VRAM)</sub></td>
+      <td><sub>40/40 + 6/6 500k–1M exact MD5 (1t=16t)</sub></td>
+    </tr>
   </tbody>
 </table>
 
@@ -504,6 +512,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**Infernal**](https://github.com/EddyRivasLab/infernal) (`cmsearch` / `cmscan` 1.1.2) | Eric P. Nawrocki & Sean R. Eddy (Eddy/Rivas Lab) | [Code](https://github.com/EddyRivasLab/infernal) · [Paper](https://doi.org/10.1093/bioinformatics/btt509) · BSD-3-Clause · [fastbio](tools/infernal-fast/README.md) |
 | [**Bowtie 2**](https://github.com/BenLangmead/bowtie2) (`bowtie2` / `bowtie2-build` v2.4.2) | Ben Langmead & Steven L. Salzberg (Johns Hopkins) | [Code](https://github.com/BenLangmead/bowtie2) · [Paper](https://doi.org/10.1038/nmeth.1923) · GPL-3.0 · [fastbio](tools/bowtie2-fast/README.md) |
 | [**MCL**](https://micans.org/mcl/) (14-137, Markov Cluster Algorithm) | Stijn van Dongen (EBI) | [Code](https://micans.org/mcl/) · [Paper](https://doi.org/10.1137/040608635) · GPL-3.0 · [fastbio](tools/mcl-fast/README.md) |
+| [**Cutadapt**](https://github.com/marcelm/cutadapt) (3.1) | Marcel Martin (NBIS / SciLifeLab) | [Code](https://github.com/marcelm/cutadapt) · [Paper](https://doi.org/10.14806/ej.17.1.200) · MIT · [fastbio](tools/cutadapt-fast/README.md) |
 | [**JET2**](http://www.lcqb.upmc.fr/JET2/) (2015) | Elodie Laine, Alessandra Carbone (JET2); Stefan Engelen, Ladislas A. Trojan, Sophie Sacquin-Mora, Richard Lavery & Alessandra Carbone (JET) | [Code](http://www.lcqb.upmc.fr/JET2/) · [JET2](https://doi.org/10.1371/journal.pcbi.1004580) · [JET](https://doi.org/10.1371/journal.pcbi.1000267) · Clean-room from papers (upstream: academic Java dist) · [fastbio](tools/jet2-fast/README.md) |
 
 ---
@@ -512,7 +521,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 ```bash
 ./scripts/build_all.sh
-./dist/bin/fastbio list     # List all 31 registered tools
+./dist/bin/fastbio list     # List all 32 registered tools
 ./dist/bin/fastbio bench    # Print benchmark table
 ./dist/bin/fastbio info     # Inspect local CPU SIMD ISAs & NVIDIA GPUs
 ./dist/bin/fastbio doctor   # Verify toolchain and shared library health
