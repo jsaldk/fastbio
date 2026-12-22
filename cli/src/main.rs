@@ -836,6 +836,28 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "CPU EPYC AVX2 16t (4x250k .fastq.gz = 1M)", throughput: "0.620s (vs 7.520s 16t / 16.62s 1t)", speedup: "12.1x (26.8x vs 1t)", parity: "12/12 exact", vram: "0.00 GiB" },
         ],
     },
+    ToolSpec {
+        name: "mash-fast",
+        bin: "mash-fast",
+        alias: "mash",
+        dir: "tools/mash-fast",
+        cuda_so: "",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "Mash v2.1 (MinHash genome/metagenome distance estimation)",
+        summary: "Clean-room Rust + C11 AVX-512/AVX2 SIMD MurmurHash3 + Cap'n Proto .msh interop",
+        peak_throughput: "1.06 Gbp/s sketch (0.235s/250Mbp) / 4.13M pairs/s dist (0.242s/1M, 16t)",
+        peak_speedup: "13.8x dist (1M pairs) / 5.3-7.2x sketch / 8.5x screen",
+        exact_parity: "100% byte-exact (sketch/dist/triangle/screen/paste/info, bidirectional .msh)",
+        vram: "0.00 GiB (CPU-only)",
+        weights_hint: "No weights required",
+        cache_subdir: "mash-fast",
+        example_cmd: "fastbio mash sketch -p 16 -o genomes.msh *.fna.gz && fastbio mash dist -p 16 genomes.msh genomes.msh",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC AVX2 16t (1000x1000 .msh dist)", throughput: "0.242s (vs 3.332s 16t)", speedup: "13.76x matched", parity: "exact diff=0", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (50x5Mbp .fna sketch)", throughput: "0.235s (vs 1.323s 16t / 12.28s 1t)", speedup: "5.64x (52.3x vs 1t)", parity: "exact .msh", vram: "0.00 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {

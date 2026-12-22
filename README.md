@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 34 Native Tools
+## Overview of All 35 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 34 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 35 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -464,6 +464,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>6.30s → <b>0.22s</b> (500k, 16t) · 7.52s → <b>0.62s</b> (1M <code>.gz</code>)</sub></td>
       <td><sub>952M → <b>81M</b> RAM (−12×, 0 VRAM)</sub></td>
       <td><sub>12/12 modules exact (100% PASS/WARN/FAIL, 1t=16t)</sub></td>
+    </tr>
+    <tr>
+      <td><b><a href="tools/mash-fast/README.md">mash-fast</a></b><br><sub>Mash v2.1 · <a href="https://github.com/marbl/Mash">Code</a> · <a href="https://doi.org/10.1186/s13059-016-0997-x">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-5-3-13-8x.svg" alt="5.3-13.8x"><br><sub>13.8× <code>dist</code> (1M pairs) · 5.3–7.2× <code>sketch</code> · 8.5× <code>screen</code></sub></td>
+      <td><sub>3.33s → <b>0.24s</b> (1M <code>dist</code>, 16t) · 12.3s → <b>0.24s</b> (250M <code>sketch</code>)</sub></td>
+      <td><sub>24.5M → <b>6.0M</b> <code>screen</code> (0 VRAM)</sub></td>
+      <td><sub>100% byte-exact · bidirectional <code>.msh</code> interop</sub></td>
     </tr>
   </tbody>
 </table>

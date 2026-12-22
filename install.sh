@@ -21,7 +21,7 @@ ALL_TOOLS=(
   dssp-fast tmalign-fast lolalign-fast bwamem-fast
   jet2-fast fpocket-fast cdhit-fast clustalo-fast trimal-fast propka-fast
   freesasa-fast bedtools-fast infernal-fast bowtie2-fast mcl-fast cutadapt-fast
-  trimmomatic-fast fastqc-fast
+  trimmomatic-fast fastqc-fast mash-fast
 )
 
 usage() {
@@ -66,7 +66,8 @@ Tools (short alias or full name, ordered by popularity):
   cutadapt | cutadapt-fast     Cutadapt 3.1 SIMD adapter & quality trimmer (SE/PE/.gz)
   trimmomatic | trimmomatic-fast  Trimmomatic 0.32 SIMD Illumina read trimmer (SE/PE/.gz)
   fastqc | fastqc-fast         FastQC 0.11.2 SIMD quality control (all 12 modules, .gz)
-  all                          Install all 34 tools
+  mash | mash-fast             Mash 2.1 SIMD MinHash sketch/dist/triangle/screen/paste/info
+  all                          Install all 35 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -115,6 +116,7 @@ resolve_tool() {
     cutadapt|cutadapt-fast)     echo "cutadapt-fast:cutadapt" ;;
     trimmomatic|trimmomatic-fast) echo "trimmomatic-fast:trimmomatic" ;;
     fastqc|fastqc-fast)         echo "fastqc-fast:fastqc" ;;
+    mash|mash-fast)             echo "mash-fast:mash" ;;
     *) echo "" ;;
   esac
 }

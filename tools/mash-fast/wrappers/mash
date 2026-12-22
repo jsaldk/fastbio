@@ -1,0 +1,19 @@
+#!/bin/sh
+# Drop-in replacement wrapper for Mash v2.1.
+# Resolves symlinks cleanly so it works from any symlinked bin directory.
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+d=$(dirname "$self")
+
+bin=""
+for candidate in "$d/../bin/mash-fast" "$d/../mash-fast" "$d/mash-fast" "$d/../target/release/mash-fast"; do
+  if [ -x "$candidate" ]; then
+    bin="$candidate"
+    break
+  fi
+done
+
+if [ -z "$bin" ]; then
+  bin="mash-fast"
+fi
+
+exec "$bin" "$@"

@@ -1,0 +1,7 @@
+/target
+*.msh
+*.fa
+*.fna
+*.fq
+*.fastq
+*.gz

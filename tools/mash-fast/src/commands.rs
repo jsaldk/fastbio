@@ -1,0 +1,1408 @@
+//! Subcommand implementations: `dist`, `triangle`, `screen`, `paste`, `info`.
+//!
+//! Includes:
+//! - Multi-threaded SIMD sorted-array set intersection (`dist`, `triangle`)
+//! - Ultra-fast flat open-addressed hash table + max-hash SIMD pre-filter for `screen`
+//! - Exact winner-takes-all (`-w`) reallocation and coverage median computation
+//! - Exact Mash v2.1 output formatting (tabular, relaxed Phylip, JSON dump, count histograms)
+
+use crate::capnp::{read_msh, write_msh, SketchEntry, SketchFile};
+use crate::math::{
+    fmt_cpp_g6, mash_distance, mash_screen_identity, p_value_dist, p_value_screen,
+};
+use crate::seqio::{is_msh_path, SeqReader, SeqRecord};
+use crate::simd;
+use crate::sketch::{
+    is_protein_alphabet, sketch_files, translate_6frames, MinHashAcc, SketchParams, SketchWorkspace,
+};
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+
+/// Expand `-l` list-of-files arguments into flat file paths.
+pub fn expand_input_files(inputs: &[String], is_list: bool) -> io::Result<Vec<String>> {
+    if !is_list {
+        return Ok(inputs.to_vec());
+    }
+    let mut out = Vec::new();
+    for list_path in inputs {
+        let f = File::open(list_path)?;
+        let r = BufReader::new(f);
+        for line in r.lines() {
+            let l = line?;
+            let t = l.trim();
+            if !t.is_empty() {
+                out.push(t.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Load a reference/query input as a `SketchFile` (reads `.msh` directly, or sketches FASTA/FASTQ).
+pub fn load_or_sketch(
+    paths: &[String],
+    params: &SketchParams,
+    announce_sketch: bool,
+) -> io::Result<SketchFile> {
+    if paths.len() == 1 && is_msh_path(&paths[0]) {
+        return read_msh(&paths[0]);
+    }
+    // Check if all inputs are .msh files -> merge them
+    if paths.iter().all(|p| is_msh_path(p)) {
+        return merge_msh_files(paths);
+    }
+    if announce_sketch && paths.len() == 1 {
+        eprint!(
+            "Sketching {} (provide sketch file made with \"mash sketch\" to skip)...",
+            paths[0]
+        );
+        let _ = io::stderr().flush();
+    }
+    let sf = sketch_files(paths, params)?;
+    if announce_sketch && paths.len() == 1 {
+        eprintln!("done.");
+    }
+    Ok(sf)
+}
+
+pub fn merge_msh_files(paths: &[String]) -> io::Result<SketchFile> {
+    if paths.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no sketch files provided",
+        ));
+    }
+    let mut merged = read_msh(&paths[0])?;
+    for p in &paths[1..] {
+        let next = read_msh(p)?;
+        if next.kmer_size != merged.kmer_size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "sketch file {} has k-mer size {} (expected {})",
+                    p, next.kmer_size, merged.kmer_size
+                ),
+            ));
+        }
+        if next.alphabet != merged.alphabet {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "sketch file {} has different alphabet {} (expected {})",
+                    p, next.alphabet, merged.alphabet
+                ),
+            ));
+        }
+        if next.hash_seed != merged.hash_seed {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "sketch file {} has hash seed {} (expected {})",
+                    p, next.hash_seed, merged.hash_seed
+                ),
+            ));
+        }
+        merged.sketches.extend(next.sketches);
+    }
+    Ok(merged)
+}
+
+/* =========================================================================
+ * `mash info`
+ * ========================================================================= */
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InfoMode {
+    Default,
+    HeaderOnly,
+    Tabular,
+    Counts,
+    DumpJson,
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn run_info(path: &str, mode: InfoMode) -> io::Result<()> {
+    let sf = read_msh(path)?;
+    let stdout = io::stdout();
+    let mut w = BufWriter::with_capacity(256 * 1024, stdout.lock());
+
+    match mode {
+        InfoMode::HeaderOnly | InfoMode::Default => {
+            writeln!(w, "Header:")?;
+            writeln!(
+                w,
+                "  Hash function (seed):          MurmurHash3_x64_128 ({})",
+                sf.hash_seed
+            )?;
+            writeln!(
+                w,
+                "  K-mer size:                    {} ({}-bit hashes)",
+                sf.kmer_size,
+                if sf.use64 { 64 } else { 32 }
+            )?;
+            if !sf.noncanonical && sf.alphabet == "ACGT" {
+                writeln!(w, "  Alphabet:                      {} (canonical)", sf.alphabet)?;
+            } else {
+                writeln!(w, "  Alphabet:                      {}", sf.alphabet)?;
+            }
+            writeln!(
+                w,
+                "  Target min-hashes per sketch:  {}",
+                sf.min_hashes_per_window
+            )?;
+            writeln!(w, "  Sketches:                      {}", sf.sketches.len())?;
+
+            if mode == InfoMode::Default {
+                writeln!(w)?;
+                writeln!(w, "Sketches:")?;
+                let mut w_hash = "[Hashes]".len();
+                let mut w_len = "[Length]".len();
+                let mut w_id = "[ID]".len();
+                for sk in &sf.sketches {
+                    w_hash = w_hash.max(sk.hashes.len().to_string().len());
+                    w_len = w_len.max(sk.length.to_string().len());
+                    w_id = w_id.max(sk.name.len());
+                }
+                writeln!(
+                    w,
+                    "  {:<wh$}  {:<wl$}  {:<wi$}  [Comment]",
+                    "[Hashes]",
+                    "[Length]",
+                    "[ID]",
+                    wh = w_hash,
+                    wl = w_len,
+                    wi = w_id
+                )?;
+                writeln!(w)?;
+                for sk in &sf.sketches {
+                    writeln!(
+                        w,
+                        "  {:<wh$}  {:<wl$}  {:<wi$}  {}",
+                        sk.hashes.len(),
+                        sk.length,
+                        sk.name,
+                        sk.comment,
+                        wh = w_hash,
+                        wl = w_len,
+                        wi = w_id
+                    )?;
+                }
+                writeln!(w)?;
+            }
+        }
+        InfoMode::Tabular => {
+            writeln!(w, "#Hashes\tLength\tID\tComment")?;
+            for sk in &sf.sketches {
+                writeln!(
+                    w,
+                    "{}\t{}\t{}\t{}",
+                    sk.hashes.len(),
+                    sk.length,
+                    sk.name,
+                    sk.comment
+                )?;
+            }
+        }
+        InfoMode::Counts => {
+            if !sf.has_counts() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Sketch file does not have hash counts. Re-sketch with counting enabled to use this feature.",
+                ));
+            }
+            writeln!(w, "#Sketch\tBin\tFrequency")?;
+            for sk in &sf.sketches {
+                if let Some(ref cnts) = sk.counts {
+                    let mut hist: BTreeMap<u32, u64> = BTreeMap::new();
+                    for &c in cnts {
+                        *hist.entry(c).or_insert(0) += 1;
+                    }
+                    for (bin, freq) in hist {
+                        writeln!(w, "{}\t{}\t{}", sk.name, bin, freq)?;
+                    }
+                }
+            }
+        }
+        InfoMode::DumpJson => {
+            writeln!(w, "{{")?;
+            writeln!(w, "\t\"kmer\" : {},", sf.kmer_size)?;
+            writeln!(w, "\t\"alphabet\" : \"{}\",", json_escape(&sf.alphabet))?;
+            writeln!(w, "\t\"preserveCase\" : {},", sf.preserve_case)?;
+            writeln!(w, "\t\"canonical\" : {},", !sf.noncanonical)?;
+            writeln!(w, "\t\"sketchSize\" : {},", sf.min_hashes_per_window)?;
+            writeln!(w, "\t\"hashType\" : \"MurmurHash3_x64_128\",")?;
+            writeln!(w, "\t\"hashBits\" : {},", if sf.use64 { 64 } else { 32 })?;
+            writeln!(w, "\t\"hashSeed\" : {},", sf.hash_seed)?;
+            writeln!(w, " \t\"sketches\" :")?;
+            writeln!(w, "\t[")?;
+            for (si, sk) in sf.sketches.iter().enumerate() {
+                writeln!(w, "\t\t{{")?;
+                writeln!(w, "\t\t\t\"name\" : \"{}\",", json_escape(&sk.name))?;
+                writeln!(w, "\t\t\t\"length\" : {},", sk.length)?;
+                writeln!(w, "\t\t\t\"comment\" : \"{}\",", json_escape(&sk.comment))?;
+                writeln!(w, "\t\t\t\"hashes\" :")?;
+                writeln!(w, "\t\t\t[")?;
+                for (hi, &h) in sk.hashes.iter().enumerate() {
+                    if hi + 1 < sk.hashes.len() {
+                        writeln!(w, "\t\t\t\t{},", h)?;
+                    } else {
+                        writeln!(w, "\t\t\t\t{}", h)?;
+                    }
+                }
+                writeln!(w, "\t\t\t]")?;
+                if si + 1 < sf.sketches.len() {
+                    writeln!(w, "\t\t}},")?;
+                } else {
+                    writeln!(w, "\t\t}}")?;
+                }
+            }
+            writeln!(w, "\t]")?;
+            writeln!(w, "}}")?;
+        }
+    }
+    w.flush()
+}
+
+/* =========================================================================
+ * `mash paste`
+ * ========================================================================= */
+
+pub fn run_paste(out_prefix: &str, inputs: &[String], is_list: bool) -> io::Result<()> {
+    let files = expand_input_files(inputs, is_list)?;
+    let merged = merge_msh_files(&files)?;
+    let out_path = if out_prefix.ends_with(".msh") {
+        out_prefix.to_string()
+    } else {
+        format!("{}.msh", out_prefix)
+    };
+    eprintln!("Writing {}...", out_path);
+    write_msh(&out_path, &merged)
+}
+
+/* =========================================================================
+ * `mash dist`
+ * ========================================================================= */
+
+pub struct DistOptions {
+    pub threads: usize,
+    pub max_pvalue: f64,
+    pub max_distance: f64,
+    pub tabular: bool,
+    pub list_input: bool,
+    pub sketch_params: SketchParams,
+}
+
+#[derive(Clone, Copy)]
+struct PairResult {
+    dist: f64,
+    pval: f64,
+    common: u32,
+    denom: u32,
+}
+
+#[inline]
+fn compare_sketches(
+    a: &SketchEntry,
+    b: &SketchEntry,
+    max_size: usize,
+    k: u32,
+    kmer_space: f64,
+) -> PairResult {
+    let (common, denom) = simd::intersect_sorted_u64(&a.hashes, &b.hashes, max_size);
+    let dist = mash_distance(common, denom, k);
+    let pval = p_value_dist(common, a.length, b.length, kmer_space, denom);
+    PairResult {
+        dist,
+        pval,
+        common,
+        denom,
+    }
+}
+
+pub fn run_dist(
+    ref_path: &str,
+    query_paths: &[String],
+    opts: &DistOptions,
+) -> io::Result<()> {
+    // Load reference first; if it's .msh, inherit its sketching parameters for sequence queries!
+    let mut q_params = opts.sketch_params.clone();
+    let ref_sf = if is_msh_path(ref_path) {
+        let sf = read_msh(ref_path)?;
+        q_params.kmer_size = sf.kmer_size;
+        q_params.sketch_size = sf.min_hashes_per_window;
+        q_params.seed = sf.hash_seed;
+        q_params.noncanonical = sf.noncanonical;
+        q_params.preserve_case = sf.preserve_case;
+        q_params.alphabet = sf.alphabet.clone();
+        q_params.use64 = sf.use64;
+        sf
+    } else {
+        load_or_sketch(&[ref_path.to_string()], &q_params, true)?
+    };
+
+    let expanded_queries = expand_input_files(query_paths, opts.list_input)?;
+    let mut qry_sketches: Vec<SketchEntry> = Vec::new();
+
+    // Load or sketch query files (preserving Mash v2.1 sketch-size compatibility check)
+    let mut seq_batch: Vec<String> = Vec::new();
+    for qp in &expanded_queries {
+        if is_msh_path(qp) {
+            if !seq_batch.is_empty() {
+                let sf = sketch_files(&seq_batch, &q_params)?;
+                qry_sketches.extend(sf.sketches);
+                seq_batch.clear();
+            }
+            let sf = read_msh(qp)?;
+            if sf.kmer_size != ref_sf.kmer_size {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "The sketch file {} has a k-mer size ({}) that does not match the reference ({}).",
+                        qp, sf.kmer_size, ref_sf.kmer_size
+                    ),
+                ));
+            }
+            if sf.min_hashes_per_window < ref_sf.min_hashes_per_window {
+                eprintln!(
+                    "\nWARNING: The sketch file {} has a target sketch size ({}) that is smaller than the current sketch size ({}). This file will be skipped.\n",
+                    qp, sf.min_hashes_per_window, ref_sf.min_hashes_per_window
+                );
+                continue;
+            }
+            qry_sketches.extend(sf.sketches);
+        } else {
+            seq_batch.push(qp.clone());
+        }
+    }
+    if !seq_batch.is_empty() {
+        let sf = sketch_files(&seq_batch, &q_params)?;
+        qry_sketches.extend(sf.sketches);
+    }
+
+    let n_ref = ref_sf.sketches.len();
+    let n_qry = qry_sketches.len();
+    let max_size = ref_sf.min_hashes_per_window as usize;
+    let k = ref_sf.kmer_size;
+    let kmer_space = ref_sf.kmer_space();
+
+    let stdout = io::stdout();
+    let mut w = BufWriter::with_capacity(1 << 20, stdout.lock());
+
+    if opts.tabular {
+        write!(w, "#query")?;
+        for r in &ref_sf.sketches {
+            write!(w, "\t{}", r.name)?;
+        }
+        writeln!(w)?;
+    }
+
+    if n_ref == 0 || n_qry == 0 {
+        return w.flush();
+    }
+
+    let threads = opts.threads.max(1).min(n_qry);
+    if threads <= 1 || (n_ref * n_qry) < 256 {
+        // Direct single-thread path with zero-overhead formatting for common/zero cases
+        for q in &qry_sketches {
+            if opts.tabular {
+                w.write_all(q.name.as_bytes())?;
+                for r in &ref_sf.sketches {
+                    let pr = compare_sketches(r, q, max_size, k, kmer_space);
+                    w.write_all(b"\t")?;
+                    if pr.pval <= opts.max_pvalue && pr.dist <= opts.max_distance {
+                        if pr.common == 0 {
+                            w.write_all(b"1")?;
+                        } else if pr.common == pr.denom {
+                            w.write_all(b"0")?;
+                        } else {
+                            w.write_all(fmt_cpp_g6(pr.dist).as_bytes())?;
+                        }
+                    }
+                }
+                w.write_all(b"\n")?;
+            } else {
+                for r in &ref_sf.sketches {
+                    let pr = compare_sketches(r, q, max_size, k, kmer_space);
+                    if pr.pval <= opts.max_pvalue && pr.dist <= opts.max_distance {
+                        w.write_all(r.name.as_bytes())?;
+                        w.write_all(b"\t")?;
+                        w.write_all(q.name.as_bytes())?;
+                        w.write_all(b"\t")?;
+                        if pr.common == 0 {
+                            writeln!(w, "1\t1\t0/{}", pr.denom)?;
+                        } else if pr.common == pr.denom {
+                            if pr.pval == 0.0 {
+                                writeln!(w, "0\t0\t{}/{}", pr.common, pr.denom)?;
+                            } else {
+                                writeln!(
+                                    w,
+                                    "0\t{}\t{}/{}",
+                                    fmt_cpp_g6(pr.pval),
+                                    pr.common,
+                                    pr.denom
+                                )?;
+                            }
+                        } else if pr.pval == 0.0 {
+                            writeln!(
+                                w,
+                                "{}\t0\t{}/{}",
+                                fmt_cpp_g6(pr.dist),
+                                pr.common,
+                                pr.denom
+                            )?;
+                        } else {
+                            writeln!(
+                                w,
+                                "{}\t{}\t{}/{}",
+                                fmt_cpp_g6(pr.dist),
+                                fmt_cpp_g6(pr.pval),
+                                pr.common,
+                                pr.denom
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        return w.flush();
+    }
+
+    // Multi-threaded parallel distance computation: format query rows in parallel and emit in exact order!
+    // Pre-cache Ref/Query common/denom for fast formatting; use a thread-local raw byte buffer to avoid fmt overhead!
+    let refs_arc = Arc::new(ref_sf.sketches);
+    let qrys_arc = Arc::new(qry_sketches);
+    let next_q = Arc::new(AtomicUsize::new(0));
+    let row_bufs: Arc<Mutex<Vec<Option<Vec<u8>>>>> =
+        Arc::new(Mutex::new((0..n_qry).map(|_| None).collect()));
+
+    let tabular = opts.tabular;
+    let max_p = opts.max_pvalue;
+    let max_d = opts.max_distance;
+    let batch_sz = (n_qry / (threads * 4)).clamp(1, 16);
+
+    let mut handles = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        let refs = Arc::clone(&refs_arc);
+        let qrys = Arc::clone(&qrys_arc);
+        let nq = Arc::clone(&next_q);
+        let rows = Arc::clone(&row_bufs);
+        handles.push(std::thread::spawn(move || {
+            use std::io::Write as IoWrite;
+            loop {
+                let start = nq.fetch_add(batch_sz, Ordering::Relaxed);
+                if start >= qrys.len() {
+                    break;
+                }
+                let end = (start + batch_sz).min(qrys.len());
+                let mut local = Vec::with_capacity(end - start);
+                for qi in start..end {
+                    let q = &qrys[qi];
+                    let mut buf: Vec<u8> = Vec::with_capacity(refs.len() * 40);
+                    if tabular {
+                        buf.extend_from_slice(q.name.as_bytes());
+                        for r in refs.iter() {
+                            let pr = compare_sketches(r, q, max_size, k, kmer_space);
+                            buf.push(b'\t');
+                            if pr.pval <= max_p && pr.dist <= max_d {
+                                buf.extend_from_slice(fmt_cpp_g6(pr.dist).as_bytes());
+                            }
+                        }
+                        buf.push(b'\n');
+                    } else {
+                        for r in refs.iter() {
+                            let pr = compare_sketches(r, q, max_size, k, kmer_space);
+                            if pr.pval <= max_p && pr.dist <= max_d {
+                                buf.extend_from_slice(r.name.as_bytes());
+                                buf.push(b'\t');
+                                buf.extend_from_slice(q.name.as_bytes());
+                                buf.push(b'\t');
+                                if pr.common == 0 {
+                                    buf.extend_from_slice(b"1\t1\t0/");
+                                    let _ = write!(buf, "{}\n", pr.denom);
+                                } else if pr.common == pr.denom {
+                                    buf.extend_from_slice(b"0\t");
+                                    if pr.pval == 0.0 {
+                                        buf.extend_from_slice(b"0\t");
+                                    } else {
+                                        buf.extend_from_slice(fmt_cpp_g6(pr.pval).as_bytes());
+                                        buf.push(b'\t');
+                                    }
+                                    let _ = write!(buf, "{}/{}\n", pr.common, pr.denom);
+                                } else {
+                                    buf.extend_from_slice(fmt_cpp_g6(pr.dist).as_bytes());
+                                    buf.push(b'\t');
+                                    if pr.pval == 0.0 {
+                                        buf.push(b'0');
+                                    } else {
+                                        buf.extend_from_slice(fmt_cpp_g6(pr.pval).as_bytes());
+                                    }
+                                    let _ = write!(buf, "\t{}/{}\n", pr.common, pr.denom);
+                                }
+                            }
+                        }
+                    }
+                    local.push((qi, buf));
+                }
+                let mut g = rows.lock().unwrap();
+                for (qi, b) in local {
+                    g[qi] = Some(b);
+                }
+            }
+        }));
+    }
+
+    for h in handles {
+        let _ = h.join();
+    }
+
+    let mut guard = row_bufs.lock().unwrap();
+    for slot in guard.iter_mut() {
+        if let Some(ref b) = slot {
+            w.write_all(b)?;
+        }
+    }
+    w.flush()
+}
+
+/* =========================================================================
+ * `mash triangle`
+ * ========================================================================= */
+
+pub struct TriangleOptions {
+    pub threads: usize,
+    pub use_comment: bool,
+    pub edge_list: bool,
+    pub list_input: bool,
+    pub sketch_params: SketchParams,
+}
+
+pub fn run_triangle(inputs: &[String], opts: &TriangleOptions) -> io::Result<()> {
+    let files = expand_input_files(inputs, opts.list_input)?;
+    let sf = load_or_sketch(&files, &opts.sketch_params, false)?;
+
+    let n = sf.sketches.len();
+    let max_size = sf.min_hashes_per_window as usize;
+    let k = sf.kmer_size;
+    let kmer_space = sf.kmer_space();
+
+    let stdout = io::stdout();
+    let mut w = BufWriter::with_capacity(1 << 20, stdout.lock());
+
+    if !opts.edge_list {
+        writeln!(w, "\t{}", n)?;
+    }
+    if n == 0 {
+        if !opts.edge_list {
+            eprintln!("Max p-value: 0");
+        }
+        return w.flush();
+    }
+
+    let threads = opts.threads.max(1).min(n);
+    let use_comment = opts.use_comment;
+    let edge_list = opts.edge_list;
+
+    let mut max_pval = 0.0f64;
+
+    if threads <= 1 || n < 32 {
+        for i in 0..n {
+            let si = &sf.sketches[i];
+            let label_i = if use_comment { &si.comment } else { &si.name };
+            if !edge_list {
+                write!(w, "{}", label_i)?;
+            }
+            for j in 0..i {
+                let sj = &sf.sketches[j];
+                let pr = compare_sketches(si, sj, max_size, k, kmer_space);
+                if pr.pval > max_pval {
+                    max_pval = pr.pval;
+                }
+                if edge_list {
+                    let label_j = if use_comment { &sj.comment } else { &sj.name };
+                    writeln!(
+                        w,
+                        "{}\t{}\t{}\t{}\t{}/{}",
+                        label_i,
+                        label_j,
+                        fmt_cpp_g6(pr.dist),
+                        fmt_cpp_g6(pr.pval),
+                        pr.common,
+                        pr.denom
+                    )?;
+                } else {
+                    write!(w, "\t{}", fmt_cpp_g6(pr.dist))?;
+                }
+            }
+            if !edge_list {
+                writeln!(w)?;
+            }
+        }
+    } else {
+        // Compute rows 0..n in parallel using dynamic work stealing (heavier rows have larger i)
+        let sketches = Arc::new(sf.sketches);
+        let next_row = Arc::new(AtomicUsize::new(0));
+        let rows: Arc<Mutex<Vec<Option<String>>>> =
+            Arc::new(Mutex::new((0..n).map(|_| None).collect()));
+        let worker_max_p: Arc<Mutex<f64>> = Arc::new(Mutex::new(0.0));
+
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let sk = Arc::clone(&sketches);
+            let nr = Arc::clone(&next_row);
+            let out_rows = Arc::clone(&rows);
+            let wmp = Arc::clone(&worker_max_p);
+            handles.push(std::thread::spawn(move || {
+                use std::fmt::Write as FmtWrite;
+                let mut local_max_p = 0.0f64;
+                loop {
+                    // Take from high i downward so large rows start first (LPT load balancing!)
+                    let rev_i = nr.fetch_add(1, Ordering::Relaxed);
+                    if rev_i >= sk.len() {
+                        break;
+                    }
+                    let i = sk.len() - 1 - rev_i;
+                    let si = &sk[i];
+                    let label_i = if use_comment { &si.comment } else { &si.name };
+                    let mut s = String::with_capacity(i * 12 + label_i.len() + 2);
+                    if !edge_list {
+                        s.push_str(label_i);
+                    }
+                    for j in 0..i {
+                        let sj = &sk[j];
+                        let pr = compare_sketches(si, sj, max_size, k, kmer_space);
+                        if pr.pval > local_max_p {
+                            local_max_p = pr.pval;
+                        }
+                        if edge_list {
+                            let label_j = if use_comment { &sj.comment } else { &sj.name };
+                            let _ = writeln!(
+                                s,
+                                "{}\t{}\t{}\t{}\t{}/{}",
+                                label_i,
+                                label_j,
+                                fmt_cpp_g6(pr.dist),
+                                fmt_cpp_g6(pr.pval),
+                                pr.common,
+                                pr.denom
+                            );
+                        } else {
+                            let _ = write!(s, "\t{}", fmt_cpp_g6(pr.dist));
+                        }
+                    }
+                    if !edge_list {
+                        s.push('\n');
+                    }
+                    let mut g = out_rows.lock().unwrap();
+                    g[i] = Some(s);
+                }
+                let mut mp = wmp.lock().unwrap();
+                if local_max_p > *mp {
+                    *mp = local_max_p;
+                }
+            }));
+        }
+
+        for h in handles {
+            let _ = h.join();
+        }
+        max_pval = *worker_max_p.lock().unwrap();
+        let guard = rows.lock().unwrap();
+        for slot in guard.iter() {
+            if let Some(ref s) = slot {
+                w.write_all(s.as_bytes())?;
+            }
+        }
+    }
+
+    w.flush()?;
+    if !edge_list {
+        eprintln!("Max p-value: {}", fmt_cpp_g6(max_pval));
+    }
+    Ok(())
+}
+
+/* =========================================================================
+ * `mash screen`
+ * ========================================================================= */
+
+pub struct ScreenOptions {
+    pub threads: usize,
+    pub winner_takes_all: bool,
+    pub min_identity: f64,
+    pub max_pvalue: f64,
+}
+
+/// Flat open-addressed hash table mapping `hash -> dense_id (0..n_unique)` for ultra-fast
+/// cache-friendly `mash screen` lookup (~2 ns per hit, and >99% rejected by `max_query_hash` in SIMD!).
+struct ScreenHashIndex {
+    keys: Vec<u64>,
+    vals: Vec<u32>,
+    mask: usize,
+    max_hash: u64,
+    num_unique: usize,
+    /// Mapping from `dense_id -> list of query sketch indices` (CSR layout)
+    offsets: Vec<u32>,
+    sketch_ids: Vec<u32>,
+}
+
+const EMPTY_VAL: u32 = u32::MAX;
+
+impl ScreenHashIndex {
+    fn build(sf: &SketchFile) -> Self {
+        let total_entries: usize = sf.sketches.iter().map(|s| s.hashes.len()).sum();
+        let mut map: HashMap<u64, u32> = HashMap::with_capacity(total_entries);
+        let mut max_hash = 0u64;
+        let mut per_id_sketches: Vec<Vec<u32>> = Vec::with_capacity(total_entries);
+
+        for (si, sk) in sf.sketches.iter().enumerate() {
+            for &h in &sk.hashes {
+                if h > max_hash {
+                    max_hash = h;
+                }
+                let id = *map.entry(h).or_insert_with(|| {
+                    let nid = per_id_sketches.len() as u32;
+                    per_id_sketches.push(Vec::new());
+                    nid
+                });
+                per_id_sketches[id as usize].push(si as u32);
+            }
+        }
+
+        let num_unique = per_id_sketches.len();
+        let cap = (num_unique.saturating_mul(2).max(16)).next_power_of_two();
+        let mask = cap - 1;
+        let mut keys = vec![0u64; cap];
+        let mut vals = vec![EMPTY_VAL; cap];
+
+        for (&h, &id) in &map {
+            let mut slot = (Self::mix(h) as usize) & mask;
+            while vals[slot] != EMPTY_VAL {
+                slot = (slot + 1) & mask;
+            }
+            keys[slot] = h;
+            vals[slot] = id;
+        }
+
+        let mut offsets = Vec::with_capacity(num_unique + 1);
+        let mut sketch_ids = Vec::with_capacity(total_entries);
+        offsets.push(0u32);
+        for v in per_id_sketches {
+            sketch_ids.extend_from_slice(&v);
+            offsets.push(sketch_ids.len() as u32);
+        }
+
+        Self {
+            keys,
+            vals,
+            mask,
+            max_hash,
+            num_unique,
+            offsets,
+            sketch_ids,
+        }
+    }
+
+    #[inline(always)]
+    fn mix(h: u64) -> u64 {
+        let x = h ^ (h >> 33);
+        x.wrapping_mul(0xff51afd7ed558ccd)
+    }
+
+    #[inline(always)]
+    fn lookup(&self, h: u64) -> Option<usize> {
+        let mut slot = (Self::mix(h) as usize) & self.mask;
+        loop {
+            let v = self.vals[slot];
+            if v == EMPTY_VAL {
+                return None;
+            }
+            if self.keys[slot] == h {
+                return Some(v as usize);
+            }
+            slot = (slot + 1) & self.mask;
+        }
+    }
+}
+
+/// Bounded producer-consumer queue with unconditional close on error/EOF (zero deadlock guarantee!).
+struct BoundedQueue<T> {
+    state: Mutex<(std::collections::VecDeque<T>, bool)>,
+    not_empty: Condvar,
+    not_full: Condvar,
+    cap: usize,
+}
+
+impl<T> BoundedQueue<T> {
+    fn new(cap: usize) -> Self {
+        Self {
+            state: Mutex::new((std::collections::VecDeque::with_capacity(cap), false)),
+            not_empty: Condvar::new(),
+            not_full: Condvar::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    fn push(&self, item: T) -> bool {
+        let mut g = self.state.lock().unwrap();
+        while g.0.len() >= self.cap && !g.1 {
+            g = self.not_full.wait(g).unwrap();
+        }
+        if g.1 {
+            return false;
+        }
+        g.0.push_back(item);
+        self.not_empty.notify_one();
+        true
+    }
+
+    fn pop(&self) -> Option<T> {
+        let mut g = self.state.lock().unwrap();
+        while g.0.is_empty() && !g.1 {
+            g = self.not_empty.wait(g).unwrap();
+        }
+        let item = g.0.pop_front();
+        if item.is_some() {
+            self.not_full.notify_one();
+        }
+        item
+    }
+
+    fn close(&self) {
+        let mut g = self.state.lock().unwrap();
+        g.1 = true;
+        self.not_empty.notify_all();
+        self.not_full.notify_all();
+    }
+}
+
+fn screen_process_seq(
+    seq: &[u8],
+    params: &SketchParams,
+    lut: &[u8; 256],
+    index: &ScreenHashIndex,
+    ws: &mut SketchWorkspace,
+    pool_acc: &mut MinHashAcc,
+    local_counts: &mut [u64],
+    frames: &mut [Vec<u8>; 6],
+    is_aa: bool,
+) {
+    if is_aa {
+        translate_6frames(seq, frames);
+        for f in frames.iter() {
+            screen_process_single_seq(f, params, lut, index, ws, pool_acc, local_counts);
+        }
+    } else {
+        screen_process_single_seq(seq, params, lut, index, ws, pool_acc, local_counts);
+    }
+}
+
+fn screen_process_single_seq(
+    seq: &[u8],
+    params: &SketchParams,
+    lut: &[u8; 256],
+    index: &ScreenHashIndex,
+    ws: &mut SketchWorkspace,
+    pool_acc: &mut MinHashAcc,
+    local_counts: &mut [u64],
+) {
+    let k = params.kmer_size as usize;
+    if seq.len() < k {
+        return;
+    }
+    // Single combined threshold: max(index.max_hash, pool_acc.threshold())!
+    // Once pool_acc fills (after the first ~1000 unique k-mers), both thresholds are tiny (~0.01% of 2^64),
+    // so SIMD rejects >99.9% of all k-mers in a single vector instruction!
+    let thresh = index.max_hash.max(pool_acc.threshold());
+
+    if params.is_canonical_dna() {
+        const TILE_KMERS: usize = 16384;
+        let total_kmers = seq.len() - k + 1;
+        let mut off = 0usize;
+        while off < total_kmers {
+            let cur_thresh = index.max_hash.max(pool_acc.threshold());
+            let tile_kmers = if cur_thresh == u64::MAX {
+                4096usize.min(total_kmers - off)
+            } else {
+                TILE_KMERS.min(total_kmers - off)
+            };
+            let slice_len = tile_kmers + k - 1;
+            let src = &seq[off..off + slice_len];
+            ws.fwd.resize(slice_len, 0);
+            ws.rev.resize(slice_len, 0);
+            let all_valid = simd::dna_prep_fwd_rev(src, &mut ws.fwd, &mut ws.rev);
+            if all_valid {
+                if ws.out_hashes.len() < tile_kmers {
+                    ws.out_hashes.resize(tile_kmers, 0);
+                }
+                let m = simd::hash_dna_canon_run(
+                    &ws.fwd,
+                    &ws.rev,
+                    params.kmer_size,
+                    params.seed,
+                    params.use64,
+                    cur_thresh,
+                    &mut ws.out_hashes,
+                );
+                for &h in &ws.out_hashes[..m] {
+                    if h <= pool_acc.threshold() {
+                        pool_acc.insert(h);
+                    }
+                    if h <= index.max_hash {
+                        if let Some(id) = index.lookup(h) {
+                            local_counts[id] += 1;
+                        }
+                    }
+                }
+            } else {
+                let n = slice_len;
+                let mut pos = 0usize;
+                while pos < n {
+                    while pos < n && ws.fwd[pos] == 0 {
+                        pos += 1;
+                    }
+                    let start = pos;
+                    while pos < n && ws.fwd[pos] != 0 {
+                        pos += 1;
+                    }
+                    if pos - start >= k {
+                        let t = index.max_hash.max(pool_acc.threshold());
+                        let run_kmers = (pos - start) - k + 1;
+                        if ws.out_hashes.len() < run_kmers {
+                            ws.out_hashes.resize(run_kmers, 0);
+                        }
+                        let m = simd::hash_dna_canon_run(
+                            &ws.fwd[start..pos],
+                            &ws.rev[n - pos..n - start],
+                            params.kmer_size,
+                            params.seed,
+                            params.use64,
+                            t,
+                            &mut ws.out_hashes,
+                        );
+                        for &h in &ws.out_hashes[..m] {
+                            if h <= pool_acc.threshold() {
+                                pool_acc.insert(h);
+                            }
+                            if h <= index.max_hash {
+                                if let Some(id) = index.lookup(h) {
+                                    local_counts[id] += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            off += tile_kmers;
+        }
+    } else {
+        ws.fwd.resize(seq.len(), 0);
+        let mut all_valid = true;
+        for (dst, &b) in ws.fwd.iter_mut().zip(seq.iter()) {
+            let m = lut[b as usize];
+            *dst = m;
+            if m == 0 {
+                all_valid = false;
+            }
+        }
+        if all_valid {
+            screen_noncanon_run(
+                &ws.fwd,
+                params,
+                thresh,
+                index,
+                &mut ws.out_hashes,
+                pool_acc,
+                local_counts,
+            );
+        } else {
+            let n = ws.fwd.len();
+            let mut pos = 0usize;
+            while pos < n {
+                while pos < n && ws.fwd[pos] == 0 {
+                    pos += 1;
+                }
+                let start = pos;
+                while pos < n && ws.fwd[pos] != 0 {
+                    pos += 1;
+                }
+                if pos - start >= k {
+                    let cur_thresh = index.max_hash.max(pool_acc.threshold());
+                    screen_noncanon_run(
+                        &ws.fwd[start..pos],
+                        params,
+                        cur_thresh,
+                        index,
+                        &mut ws.out_hashes,
+                        pool_acc,
+                        local_counts,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn screen_noncanon_run(
+    buf: &[u8],
+    params: &SketchParams,
+    initial_thresh: u64,
+    index: &ScreenHashIndex,
+    out_buf: &mut Vec<u64>,
+    pool_acc: &mut MinHashAcc,
+    local_counts: &mut [u64],
+) {
+    let k = params.kmer_size;
+    let ku = k as usize;
+    let total_len = buf.len();
+    let total_kmers = total_len - ku + 1;
+    let mut kmer_off = 0usize;
+    let mut thresh = initial_thresh;
+
+    while kmer_off < total_kmers {
+        let chunk = if thresh == u64::MAX {
+            4096usize.min(total_kmers - kmer_off)
+        } else {
+            65536usize.min(total_kmers - kmer_off)
+        };
+        if out_buf.len() < 65536 {
+            out_buf.resize(65536, 0);
+        }
+        let s = kmer_off;
+        let e = s + chunk + ku - 1;
+        let m = simd::hash_noncanon_run(
+            &buf[s..e],
+            k,
+            params.seed,
+            params.use64,
+            thresh,
+            out_buf,
+        );
+        for &h in &out_buf[..m] {
+            if h <= pool_acc.threshold() {
+                pool_acc.insert(h);
+            }
+            if h <= index.max_hash {
+                if let Some(id) = index.lookup(h) {
+                    local_counts[id] += 1;
+                }
+            }
+        }
+        thresh = index.max_hash.max(pool_acc.threshold());
+        kmer_off += chunk;
+    }
+}
+
+pub fn run_screen(
+    query_msh: &str,
+    pool_paths: &[String],
+    opts: &ScreenOptions,
+) -> io::Result<()> {
+    eprintln!("Loading {}...", query_msh);
+    let sf = read_msh(query_msh)?;
+    let index = Arc::new(ScreenHashIndex::build(&sf));
+    eprintln!("   {} distinct hashes.", index.num_unique);
+
+    let mut params = SketchParams::default();
+    params.kmer_size = sf.kmer_size;
+    params.sketch_size = sf.min_hashes_per_window;
+    params.seed = sf.hash_seed;
+    params.noncanonical = sf.noncanonical;
+    params.preserve_case = sf.preserve_case;
+    params.alphabet = sf.alphabet.clone();
+    params.use64 = sf.use64;
+
+    let is_aa = is_protein_alphabet(&sf.alphabet);
+    let lut = Arc::new(params.build_alphabet_lut());
+    let pool_sketch_sz = sf.min_hashes_per_window.max(1) as usize;
+
+    let mut total_counts = vec![0u64; index.num_unique];
+    let mut total_pool_acc = MinHashAcc::new(pool_sketch_sz);
+
+    let threads = opts.threads.max(1);
+
+    for pool_path in pool_paths {
+        eprintln!("Streaming from {}...", pool_path);
+        if threads <= 1 {
+            let mut reader = SeqReader::open(pool_path)?;
+            let mut rec = SeqRecord::default();
+            let mut ws = SketchWorkspace::new();
+            let mut frames: [Vec<u8>; 6] = Default::default();
+            while reader.next_record(&mut rec)? {
+                screen_process_seq(
+                    &rec.seq,
+                    &params,
+                    &lut,
+                    &index,
+                    &mut ws,
+                    &mut total_pool_acc,
+                    &mut total_counts,
+                    &mut frames,
+                    is_aa,
+                );
+            }
+        } else {
+            // Producer packs raw sequences into flat contiguous byte buffers (zero per-read heap alloc!)
+            // Queue is closed unconditionally on error or EOF so workers NEVER hang.
+            struct SeqBatch {
+                data: Vec<u8>,
+                offsets: Vec<u32>,
+            }
+            let queue: Arc<BoundedQueue<SeqBatch>> = Arc::new(BoundedQueue::new(threads * 2));
+            let abort = Arc::new(AtomicBool::new(false));
+            let params_arc = Arc::new(params.clone());
+
+            let mut handles = Vec::with_capacity(threads);
+            for _ in 0..threads {
+                let q = Arc::clone(&queue);
+                let idx = Arc::clone(&index);
+                let p = Arc::clone(&params_arc);
+                let l = Arc::clone(&lut);
+                let ab = Arc::clone(&abort);
+                handles.push(std::thread::spawn(move || {
+                    let mut ws = SketchWorkspace::new();
+                    let mut frames: [Vec<u8>; 6] = Default::default();
+                    let mut local_counts = vec![0u64; idx.num_unique];
+                    let mut local_pool = MinHashAcc::new(pool_sketch_sz);
+                    while let Some(batch) = q.pop() {
+                        if ab.load(Ordering::Acquire) {
+                            break;
+                        }
+                        for win in batch.offsets.windows(2) {
+                            let s = win[0] as usize;
+                            let e = win[1] as usize;
+                            screen_process_seq(
+                                &batch.data[s..e],
+                                &p,
+                                &l,
+                                &idx,
+                                &mut ws,
+                                &mut local_pool,
+                                &mut local_counts,
+                                &mut frames,
+                                is_aa,
+                            );
+                        }
+                    }
+                    (local_counts, local_pool)
+                }));
+            }
+
+            let read_res: io::Result<()> = (|| {
+                let mut reader = SeqReader::open(pool_path)?;
+                let mut rec = SeqRecord::default();
+                let mut data = Vec::with_capacity(512 * 1024);
+                let mut offsets = Vec::with_capacity(4096);
+                offsets.push(0u32);
+                while reader.next_record(&mut rec)? {
+                    data.extend_from_slice(&rec.seq);
+                    offsets.push(data.len() as u32);
+                    if data.len() >= 512 * 1024 {
+                        let send = SeqBatch {
+                            data: std::mem::replace(&mut data, Vec::with_capacity(512 * 1024)),
+                            offsets: std::mem::replace(&mut offsets, {
+                                let mut v = Vec::with_capacity(4096);
+                                v.push(0u32);
+                                v
+                            }),
+                        };
+                        if !queue.push(send) {
+                            break;
+                        }
+                    }
+                }
+                if offsets.len() > 1 {
+                    let _ = queue.push(SeqBatch { data, offsets });
+                }
+                Ok(())
+            })();
+
+            if read_res.is_err() {
+                abort.store(true, Ordering::Release);
+            }
+            // Unconditionally close queue before joining all workers!
+            queue.close();
+
+            for h in handles {
+                let (lc, lp) = h.join().unwrap();
+                for (dst, src) in total_counts.iter_mut().zip(lc.iter()) {
+                    *dst += *src;
+                }
+                total_pool_acc.merge_from(&lp);
+            }
+            read_res?;
+        }
+    }
+
+    // Estimate distinct k-mers in pool (matches Mash v2.1 exact formula)
+    let pool_hashes = total_pool_acc.into_sorted();
+    let pool_est: u64 = if pool_hashes.is_empty() {
+        0
+    } else if pool_hashes.len() < pool_sketch_sz {
+        pool_hashes.len() as u64
+    } else {
+        let max_h = *pool_hashes.last().unwrap() as f64;
+        let max_space = if sf.use64 {
+            18446744073709551616.0f64
+        } else {
+            4294967296.0f64
+        };
+        if max_h > 0.0 {
+            ((pool_hashes.len() as f64) * max_space / max_h) as u64
+        } else {
+            pool_hashes.len() as u64
+        }
+    };
+    eprintln!("   Estimated distinct k-mers in pool: {}", pool_est);
+
+    eprintln!("Summing shared...");
+    let n_sk = sf.sketches.len();
+    let mut shared = vec![0u32; n_sk];
+    let mut hash_lists: Vec<Vec<usize>> = (0..n_sk).map(|_| Vec::new()).collect();
+
+    for hid in 0..index.num_unique {
+        if total_counts[hid] > 0 {
+            let s = index.offsets[hid] as usize;
+            let e = index.offsets[hid + 1] as usize;
+            for &si in &index.sketch_ids[s..e] {
+                shared[si as usize] += 1;
+                if opts.winner_takes_all {
+                    hash_lists[si as usize].push(hid);
+                }
+            }
+        }
+    }
+
+    // Winner-takes-all reallocation (exact Mash v2.1 greedy algorithm)
+    let mut winner_owned: Vec<u32> = vec![u32::MAX; index.num_unique];
+    if opts.winner_takes_all {
+        eprintln!("Reallocating to winners...");
+        // Track active shared counts; iteratively pick sketch with max (identity, length)
+        let mut active = vec![true; n_sk];
+        let mut cur_shared = shared.clone();
+        let mut claimed = vec![false; index.num_unique];
+
+        loop {
+            // Find best remaining sketch with cur_shared > 0
+            let mut best_idx: Option<usize> = None;
+            let mut best_id = -1.0f64;
+            let mut best_len = 0u64;
+            for si in 0..n_sk {
+                if !active[si] || cur_shared[si] == 0 {
+                    continue;
+                }
+                let tot = sf.sketches[si].hashes.len() as u32;
+                let id = mash_screen_identity(cur_shared[si], tot, sf.kmer_size);
+                let len = sf.sketches[si].length;
+                if id > best_id || (id == best_id && len > best_len) {
+                    best_id = id;
+                    best_len = len;
+                    best_idx = Some(si);
+                }
+            }
+            let Some(winner) = best_idx else {
+                break;
+            };
+            active[winner] = false;
+            // Claim all unclaimed hashes of `winner` and decrement other active sketches sharing them
+            for &hid in &hash_lists[winner] {
+                if !claimed[hid] {
+                    claimed[hid] = true;
+                    winner_owned[hid] = winner as u32;
+                    let s = index.offsets[hid] as usize;
+                    let e = index.offsets[hid + 1] as usize;
+                    for &other_si in &index.sketch_ids[s..e] {
+                        let osi = other_si as usize;
+                        if active[osi] {
+                            cur_shared[osi] = cur_shared[osi].saturating_sub(1);
+                        }
+                    }
+                }
+            }
+        }
+        shared = cur_shared;
+    }
+
+    eprintln!("Computing coverage medians...");
+    let mut medians = vec![0u64; n_sk];
+    let mut mult_scratch: Vec<u64> = Vec::new();
+    for si in 0..n_sk {
+        if shared[si] == 0 {
+            continue;
+        }
+        mult_scratch.clear();
+        for &h in &sf.sketches[si].hashes {
+            if let Some(hid) = index.lookup(h) {
+                let c = total_counts[hid];
+                if c > 0 && (!opts.winner_takes_all || winner_owned[hid] == si as u32) {
+                    mult_scratch.push(c);
+                }
+            }
+        }
+        if !mult_scratch.is_empty() {
+            mult_scratch.sort_unstable();
+            // Mash v2.1 median index: `mult_scratch[len / 2]`
+            medians[si] = mult_scratch[mult_scratch.len() / 2];
+        }
+    }
+
+    eprintln!("Writing output...");
+    let kmer_space = sf.kmer_space();
+    let stdout = io::stdout();
+    let mut w = BufWriter::with_capacity(256 * 1024, stdout.lock());
+
+    for si in 0..n_sk {
+        let sk = &sf.sketches[si];
+        let tot = sk.hashes.len() as u32;
+        let sh = shared[si];
+        let identity = mash_screen_identity(sh, tot, sf.kmer_size);
+
+        // Mash v2.1 threshold rule:
+        // If min_identity == 0.0, report only identity > 0.0 (sh > 0).
+        // If min_identity == -1.0 (or < 0), report everything.
+        // Otherwise report identity >= min_identity.
+        let pass_id = if opts.min_identity == 0.0 {
+            sh > 0
+        } else {
+            identity >= opts.min_identity
+        };
+        if !pass_id {
+            continue;
+        }
+
+        let pval = p_value_screen(sh, pool_est, kmer_space, tot);
+        if pval > opts.max_pvalue {
+            continue;
+        }
+
+        writeln!(
+            w,
+            "{}\t{}/{}\t{}\t{}\t{}\t{}",
+            fmt_cpp_g6(identity),
+            sh,
+            tot,
+            medians[si],
+            fmt_cpp_g6(pval),
+            sk.name,
+            sk.comment
+        )?;
+    }
+
+    w.flush()
+}
