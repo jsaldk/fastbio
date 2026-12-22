@@ -22,7 +22,8 @@ def parse_peak_x(label: str) -> float:
 
 
 def slugify(kind: str, label: str) -> str:
-    s = re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-")
+    s = label.lower().replace(">", "gt-").replace("<", "lt-").replace("~", "approx-")
+    s = re.sub(r"[^a-z0-9]+", "-", s).strip("-")
     return f"{kind}-{s}"
 
 
@@ -220,6 +221,11 @@ def main() -> None:
         def repl(m: re.Match) -> str:
             nonlocal generated
             alt = m.group(1)
+            while True:
+                unescaped = html.unescape(alt)
+                if unescaped == alt:
+                    break
+                alt = unescaped
             low = alt.lower()
             if "slower" in low or "fallback" in low:
                 kind = "neutral"

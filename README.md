@@ -178,7 +178,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/squidly-fast/README.md">squidly-fast</a></b><br><sub>Squidly <code>d4b102c</code> + ESM-2 3B · <a href="https://github.com/WRiegs/Squidly">Code</a> · <a href="https://www.biorxiv.org/content/10.1101/2025.06.13.659624v1">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="22" src="assets/badges/gpu-53x.svg" alt="~53x"><br><sub>e2e · 4.1× less VRAM</sub></td>
+      <td><img height="22" src="assets/badges/gpu-approx-53x.svg" alt="~53x"><br><sub>e2e · 4.1× less VRAM</sub></td>
       <td><sub>132s (2) → <b>4.79s</b> (4 seq)</sub></td>
       <td><sub>~25G → <b>6.16G</b> VRAM (−75%)</sub></td>
       <td><sub>r = 0.99999985, 4/4</sub></td>
@@ -536,7 +536,7 @@ Drop-in compatibility wrappers matching the exact upstream flags live in [`wrapp
     <tr>
       <td rowspan="2"><b><a href="tools/netsolp-fast/README.md">netsolp-fast</a></b><br><sub>NetSolP-1.0 <code>805f48d</code> · BSD-3 · <a href="https://github.com/tvinet/NetSolP-1.0">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btab801">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="22" src="assets/badges/gpu-amp-gt-300x.svg" alt="&amp;amp;gt;300x"><br><sub>vs ONNX CPU-fallback (L4)</sub></td>
+      <td><img height="22" src="assets/badges/gpu-gt-300x.svg" alt="&gt;300x"><br><sub>vs ONNX CPU-fallback (L4)</sub></td>
       <td><sub><b>10.55s</b> warm · 18.9s cold (300p, L4)</sub></td>
       <td><sub><b>2.4G</b> VRAM</sub></td>
       <td><sub>Exact distilled ESM-1b</sub></td>
@@ -558,7 +558,7 @@ Drop-in compatibility wrappers matching the exact upstream flags live in [`wrapp
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="22" src="assets/badges/neutral-31x-slower-vs-l4.svg" alt="~31x slower vs L4"><br><sub>28–34× vs L4 warm · 16t AVX2 (no L40 receipt)</sub></td>
+      <td><img height="22" src="assets/badges/neutral-approx-31x-slower-vs-l4.svg" alt="~31x slower vs L4"><br><sub>28–34× vs L4 warm · 16t AVX2 (no L40 receipt)</sub></td>
       <td><sub><b>42.89s</b> (20p, 2.14s/seq · 1.56× faster than prior CPU)</sub></td>
       <td><sub><b>3.7G</b> RAM (0 VRAM)</sub></td>
       <td><sub>Exact FP32 (≤2.4e-6)</sub></td>
@@ -648,7 +648,7 @@ Drop-in compatibility wrappers matching the exact upstream flags live in [`wrapp
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="22" src="assets/badges/neutral-4-12x-slower-vs-l4.svg" alt="~4-12x slower vs L4"><br><sub>4.0× on 177aa PDBs (~8–12× at 440aa) · 16t</sub></td>
+      <td><img height="22" src="assets/badges/neutral-approx-4-12x-slower-vs-l4.svg" alt="~4-12x slower vs L4"><br><sub>4.0× on 177aa PDBs (~8–12× at 440aa) · 16t</sub></td>
       <td><sub><b>21.79s</b> (9 PDB, 177aa mean)</sub></td>
       <td><sub><b>~8G</b> RAM (0 VRAM)</sub></td>
       <td><sub>pH ≤6.8e-5, Tm ≤1.3e-4</sub></td>
