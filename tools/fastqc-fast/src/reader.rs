@@ -155,7 +155,7 @@ fn process_fastq_inplace(
     let mut pos = 0usize;
     let len = data.len();
     let mut idx = start_idx_1based;
-    let mut prev_len = *last_seq_len;
+    let _ = last_seq_len;
 
     while pos < len {
         // Skip empty lines (matching FastQFile.java)
@@ -184,23 +184,18 @@ fn process_fastq_inplace(
         }
         let p2 = nl1 + 1;
 
-        // Line 2: sequence (speculative O(1) check)
-        let nl2 = if prev_len > 0 && p2 + prev_len < len && data[p2 + prev_len] == b'\n' {
-            p2 + prev_len
-        } else {
-            match memchr(b'\n', &data[p2..]) {
-                Some(off) => p2 + off,
-                None => {
-                    if eof {
-                        return Err("Ran out of data in the middle of a fastq entry".to_string());
-                    }
-                    pos = rec_start;
-                    break;
+        // Line 2: sequence (always scan with SIMD memchr; never skip bytes speculatively)
+        let nl2 = match memchr(b'\n', &data[p2..]) {
+            Some(off) => p2 + off,
+            None => {
+                if eof {
+                    return Err("Ran out of data in the middle of a fastq entry".to_string());
                 }
+                pos = rec_start;
+                break;
             }
         };
         let seq = trim_cr(&data[p2..nl2]);
-        prev_len = nl2 - p2;
         let p3 = nl2 + 1;
 
         // Line 3: '+' line
@@ -223,22 +218,18 @@ fn process_fastq_inplace(
         }
         let p4 = nl3 + 1;
 
-        // Line 4: quality (speculative O(1) check)
-        let nl4 = if prev_len > 0 && p4 + prev_len < len && data[p4 + prev_len] == b'\n' {
-            p4 + prev_len
-        } else {
-            match memchr(b'\n', &data[p4..]) {
-                Some(off) => p4 + off,
-                None => {
-                    if eof {
-                        if p4 >= len {
-                            return Err("Ran out of data in the middle of a fastq entry".to_string());
-                        }
-                        len
-                    } else {
-                        pos = rec_start;
-                        break;
+        // Line 4: quality (always scan with SIMD memchr; never skip bytes speculatively)
+        let nl4 = match memchr(b'\n', &data[p4..]) {
+            Some(off) => p4 + off,
+            None => {
+                if eof {
+                    if p4 >= len {
+                        return Err("Ran out of data in the middle of a fastq entry".to_string());
                     }
+                    len
+                } else {
+                    pos = rec_start;
+                    break;
                 }
             }
         };
@@ -260,7 +251,6 @@ fn process_fastq_inplace(
         );
         idx += 1;
     }
-    *last_seq_len = prev_len;
     Ok((pos, idx))
 }
 
@@ -683,37 +673,29 @@ impl<R: Read> FastqChunkReader<R> {
             };
             let p2 = nl1 + 1;
 
-            let nl2 = if self.last_seq_len > 0
-                && p2 + self.last_seq_len < self.valid
-                && self.buf[p2 + self.last_seq_len] == b'\n'
-            {
-                p2 + self.last_seq_len
-            } else {
-                match memchr(b'\n', &self.buf[p2..self.valid]) {
-                    Some(off) => p2 + off,
-                    None => {
-                        if self.eof {
-                            pos = rec_start;
-                            break;
-                        }
-                        if records == 0 {
-                            let old_len = self.buf.len();
-                            self.buf.resize(old_len * 2, 0);
-                            let n = self.reader.read(&mut self.buf[self.valid..])?;
-                            if n == 0 {
-                                self.eof = true;
-                            } else {
-                                self.valid += n;
-                            }
-                            continue;
-                        }
+            let nl2 = match memchr(b'\n', &self.buf[p2..self.valid]) {
+                Some(off) => p2 + off,
+                None => {
+                    if self.eof {
                         pos = rec_start;
                         break;
                     }
+                    if records == 0 {
+                        let old_len = self.buf.len();
+                        self.buf.resize(old_len * 2, 0);
+                        let n = self.reader.read(&mut self.buf[self.valid..])?;
+                        if n == 0 {
+                            self.eof = true;
+                        } else {
+                            self.valid += n;
+                        }
+                        continue;
+                    }
+                    pos = rec_start;
+                    break;
                 }
             };
-            let seq_len = nl2 - p2;
-            self.last_seq_len = seq_len;
+            let _ = self.last_seq_len;
             let p3 = nl2 + 1;
 
             let nl3 = if p3 + 1 < self.valid && self.buf[p3] == b'+' && self.buf[p3 + 1] == b'\n' {
@@ -744,34 +726,27 @@ impl<R: Read> FastqChunkReader<R> {
             };
             let p4 = nl3 + 1;
 
-            let nl4 = if seq_len > 0
-                && p4 + seq_len < self.valid
-                && self.buf[p4 + seq_len] == b'\n'
-            {
-                p4 + seq_len
-            } else {
-                match memchr(b'\n', &self.buf[p4..self.valid]) {
-                    Some(off) => p4 + off,
-                    None => {
-                        if self.eof {
-                            pos = self.valid;
-                            records += 1;
-                            break;
-                        }
-                        if records == 0 {
-                            let old_len = self.buf.len();
-                            self.buf.resize(old_len * 2, 0);
-                            let n = self.reader.read(&mut self.buf[self.valid..])?;
-                            if n == 0 {
-                                self.eof = true;
-                            } else {
-                                self.valid += n;
-                            }
-                            continue;
-                        }
-                        pos = rec_start;
+            let nl4 = match memchr(b'\n', &self.buf[p4..self.valid]) {
+                Some(off) => p4 + off,
+                None => {
+                    if self.eof {
+                        pos = self.valid;
+                        records += 1;
                         break;
                     }
+                    if records == 0 {
+                        let old_len = self.buf.len();
+                        self.buf.resize(old_len * 2, 0);
+                        let n = self.reader.read(&mut self.buf[self.valid..])?;
+                        if n == 0 {
+                            self.eof = true;
+                        } else {
+                            self.valid += n;
+                        }
+                        continue;
+                    }
+                    pos = rec_start;
+                    break;
                 }
             };
 
