@@ -93,7 +93,7 @@ pub fn substr(s: &[u8], pos: usize, n: usize) -> Result<&[u8]> {
     if pos > s.len() {
         return err("basic_string::substr: __pos > this->size()");
     }
-    let end = (pos + n).min(s.len());
+    let end = pos.saturating_add(n).min(s.len());
     Ok(&s[pos..end])
 }
 
@@ -374,6 +374,12 @@ mod tests {
         assert_eq!(trim(b" \tab \r"), b"ab");
         assert_eq!(substr(b"abc", 3, 2).unwrap(), b"");
         assert!(substr(b"abc", 4, 2).is_err());
+        // std::string::npos (usize::MAX) must not overflow/wrap pos + n
+        assert_eq!(substr(b"COMPND    MOL_ID: 1;", 10, usize::MAX).unwrap(), b"MOL_ID: 1;");
+        assert_eq!(substr(b"AUTHOR    A.B.TEST", 10, usize::MAX).unwrap(), b"A.B.TEST");
+        assert_eq!(substr(b"SOURCE    MOL_ID: 1;", 10, usize::MAX).unwrap(), b"MOL_ID: 1;");
+        assert_eq!(substr(b"0123456789", 10, usize::MAX).unwrap(), b"");
+        assert!(substr(b"SHORT", 10, usize::MAX).is_err());
         assert_eq!(at(b"abc", 5), 0);
     }
 }

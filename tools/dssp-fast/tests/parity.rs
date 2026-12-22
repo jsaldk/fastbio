@@ -125,3 +125,27 @@ fn cli_single_file_and_batch() {
     assert!(!outdir.join("1agl.dssp").exists());
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn wwpdb_header_author_compnd_source_no_panic() {
+    // Regression test for BT-HEALTH-261222-DSSP-PANIC: 80-col deposited wwPDB
+    // HEADER/COMPND/SOURCE/AUTHOR records invoked util::substr(r, 10, usize::MAX)
+    // and previously wrapped 10 + usize::MAX -> 9 in release builds.
+    let base = std::fs::read_to_string(data("1fkj.pdb")).unwrap();
+    let headers = concat!(
+        "HEADER    HYDROLASE                               01-JAN-26   1TST              \n",
+        "COMPND    MOL_ID: 1;                                                            \n",
+        "COMPND   2 MOLECULE: TEST ENZYME;                                               \n",
+        "SOURCE    MOL_ID: 1;                                                            \n",
+        "SOURCE   2 ORGANISM_SCIENTIFIC: ESCHERICHIA COLI;                               \n",
+        "AUTHOR    J.DOE,A.SMITH                                                         \n",
+    );
+    let combined = format!("{headers}{base}");
+    let p = driver::parse(combined.as_bytes(), Path::new("1tst.pdb")).unwrap();
+    let a = driver::compute_cpu(&p, 1, Kernel::Scalar).unwrap();
+    let out = driver::render(&p, &a, Format::Dssp, "2026-12-22", "1tst").unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("COMPND   2 MOLECULE: TEST ENZYME;"), "{text}");
+    assert!(text.contains("SOURCE   2 ORGANISM_SCIENTIFIC: ESCHERICHIA COLI;"), "{text}");
+    assert!(text.contains("AUTHOR    J.DOE,A.SMITH"), "{text}");
+}
