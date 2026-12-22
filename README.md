@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 33 Native Tools
+## Overview of All 34 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 33 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 34 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -456,6 +456,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>11.1s → <b>0.79s</b> (1M PE <code>.gz</code>) · 2.91s → <b>0.13s</b> (PE)</sub></td>
       <td><sub>5.15G → <b>70M</b> RAM (−74×, 0 VRAM)</sub></td>
       <td><sub>23/23 + 4/4 500k–1M exact MD5 (1t=16t)</sub></td>
+    </tr>
+    <tr>
+      <td><b><a href="tools/fastqc-fast/README.md">fastqc-fast</a></b><br><sub>FastQC v0.11.2 · <a href="https://github.com/s-andrews/FastQC">Code</a> · <a href="https://www.bioinformatics.babraham.ac.uk/projects/fastqc/">Site</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-6-8-33-4x.svg" alt="6.8-33.4x"><br><sub>28.6× plain (33.4× vs 1t) · 12.1× 4×<code>.gz</code> (26.8× vs 1t)</sub></td>
+      <td><sub>6.30s → <b>0.22s</b> (500k, 16t) · 7.52s → <b>0.62s</b> (1M <code>.gz</code>)</sub></td>
+      <td><sub>952M → <b>81M</b> RAM (−12×, 0 VRAM)</sub></td>
+      <td><sub>12/12 modules exact (100% PASS/WARN/FAIL, 1t=16t)</sub></td>
     </tr>
   </tbody>
 </table>

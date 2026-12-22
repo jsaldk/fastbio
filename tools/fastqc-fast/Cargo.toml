@@ -1,0 +1,23 @@
+[package]
+name = "fastqc-fast"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Clean-room Rust + C11 SIMD drop-in replacement for FastQC v0.11.2 with exact module parity"
+build = "build.rs"
+
+[[bin]]
+name = "fastqc-fast"
+path = "src/main.rs"
+
+[dependencies]
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+memchr = "2.7"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = true

@@ -814,6 +814,28 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "CPU EPYC AVX2 16t (500k PE .fastq.gz -> .gz)", throughput: "0.794s (vs 11.07s 16t / 33.60s 1t)", speedup: "13.9x (42.3x vs 1t)", parity: "exact MD5", vram: "0.00 GiB" },
         ],
     },
+    ToolSpec {
+        name: "fastqc-fast",
+        bin: "fastqc-fast",
+        alias: "fastqc",
+        dir: "tools/fastqc-fast",
+        cuda_so: "",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "FastQC v0.11.2 (high-throughput sequence QC, all 12 modules)",
+        summary: "Clean-room Rust + C11 AVX-512/AVX2 SIMD FastQC with parallel zlib-rs decompression",
+        peak_throughput: "2.27M reads/s plain (0.22s/500k) / 1.61M reads/s 4x .fastq.gz (0.62s/1M, 16t)",
+        peak_speedup: "28.6x plain (33.4x vs 1t) / 12.1x 4x .fastq.gz (26.8x vs 1t)",
+        exact_parity: "12/12 modules exact (100% PASS/WARN/FAIL, <=1e-11 float, -t 1 == -t 16)",
+        vram: "0.00 GiB (CPU-only)",
+        weights_hint: "No weights required (adapter & contaminant tables embedded)",
+        cache_subdir: "fastqc-fast",
+        example_cmd: "fastbio fastqc -t 16 -o qc_out/ reads_R1.fastq.gz reads_R2.fastq.gz",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC AVX2 16t (500k plain FASTQ)", throughput: "0.220s (vs 6.300s 16t / 7.340s 1t)", speedup: "28.6x (33.4x vs 1t)", parity: "12/12 exact", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (4x250k .fastq.gz = 1M)", throughput: "0.620s (vs 7.520s 16t / 16.62s 1t)", speedup: "12.1x (26.8x vs 1t)", parity: "12/12 exact", vram: "0.00 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
