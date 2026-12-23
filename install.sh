@@ -24,7 +24,7 @@ ALL_TOOLS=(
   trimmomatic-fast fastqc-fast mash-fast fastani-fast seqtk-fast aragorn-fast
   barrnap-fast fastp-fast kallisto-fast clustalw-fast samtools-fast mmseqs-fast
   blastp-fast bbduk-fast kaiju-fast picard-fast bbmerge-fast bedops-fast
-  seqkit-fast mummer-fast newick-utils-fast
+  seqkit-fast mummer-fast newick-utils-fast phylip-fast
 )
 
 usage() {
@@ -88,7 +88,8 @@ Tools (short alias or full name, ordered by popularity):
   seqkit | seqkit-fast         SeqKit v2.8.0 SIMD FASTA/FASTQ toolkit (16 subcommands, zlib-rs)
   mummer | nucmer | mummer-fast  MUMmer 3.22 / NUCmer 3.07 whole-genome aligner (5 tools, zero Perl)
   newick-utils | nw_stats | newick-utils-fast  Newick Utilities 1.6 phylogenetic tree toolkit (12 tools)
-  all                          Install all 53 tools
+  phylip | neighbor | dnadist | protdist | seqboot | consense | phylip-fast  PHYLIP 3.697 phylogenetics suite (5 tools)
+  all                          Install all 54 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -156,6 +157,7 @@ resolve_tool() {
     seqkit|seqkit-fast)         echo "seqkit-fast:seqkit" ;;
     mummer|nucmer|delta-filter|show-coords|show-snps|mummer-fast) echo "mummer-fast:mummer,nucmer,delta-filter,show-coords,show-snps" ;;
     newick-utils|newick_utils|nw_stats|nw_labels|nw_distance|nw_reroot|nw_prune|nw_clade|nw_topology|nw_order|nw_condense|nw_rename|nw_trim|nw_indent|newick-utils-fast) echo "newick-utils-fast:nw_stats,nw_labels,nw_distance,nw_reroot,nw_prune,nw_clade,nw_topology,nw_order,nw_condense,nw_rename,nw_trim,nw_indent" ;;
+    phylip|neighbor|dnadist|protdist|seqboot|consense|phylip-fast) echo "phylip-fast:neighbor,dnadist,protdist,seqboot,consense" ;;
     *) echo "" ;;
   esac
 }

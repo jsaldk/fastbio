@@ -1265,6 +1265,29 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "CPU EPYC AVX2 16t (100k-leaf single tree)",   throughput: "0.018-0.044s",       speedup: "6.7-10.9x (-6-11x RAM)", parity: "100% byte-exact", vram: "0.00 GiB" },
         ],
     },
+    ToolSpec {
+        name: "phylip-fast",
+        bin: "phylip-fast",
+        alias: "phylip",
+        dir: "tools/phylip-fast",
+        cuda_so: "",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "PHYLIP 3.697 (neighbor, dnadist, protdist, seqboot, consense)",
+        summary: "Clean-room Rust + AVX-512/AVX2 SIMD + Rayon PHYLIP 3.697 multi-call drop-in (interactive stdin + CLI)",
+        peak_throughput: "100x80x200 protdist JTT in 0.265s | 500x1000 dnadist F84 in 0.072s (16t)",
+        peak_speedup: "1,590x protdist JTT / 725x dnadist F84 / 52.8x neighbor NJ / 17.4x consense (16t)",
+        exact_parity: "67/67 verified (neighbor RF=0 max_bl=0.0, dnadist/protdist <=2e-6, consense RF=0, 1t==16t)",
+        vram: "0.00 GiB (CPU SIMD)",
+        weights_hint: "No weights required",
+        cache_subdir: "phylip-fast",
+        example_cmd: "fastbio phylip dnadist -i alignment.phy -o dists.txt --model f84 -t 16",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC AVX2 16t (protdist JTT 100x80x200)", throughput: "0.265s (vs 421.46s)", speedup: "1,590.0x (123.8x 1t)", parity: "max_diff <= 2e-6", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (dnadist F84 500x1000)",    throughput: "0.072s (vs 46.79s)",  speedup: "646.5x (-4.3x RAM)",   parity: "max_diff <= 1e-6", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (neighbor NJ 2,000 taxa)",  throughput: "1.841s (vs 97.15s)",  speedup: "52.8x (25.7x 1t)",     parity: "RF=0 max_bl=0.0",  vram: "0.00 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
@@ -1924,7 +1947,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 53);
+        assert_eq!(TOOLS.len(), 54);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -1979,6 +2002,7 @@ mod tests {
             ("seqkit", "seqkit-fast"),
             ("mummer", "mummer-fast"),
             ("newick-utils", "newick-utils-fast"),
+            ("phylip", "phylip-fast"),
         ] {
             assert_eq!(find_tool(alias).unwrap().name, full);
             assert_eq!(find_tool(full).unwrap().alias, alias);

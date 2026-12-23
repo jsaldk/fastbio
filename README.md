@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 53 Native Tools
+## Overview of All 54 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 53 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 54 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -631,6 +631,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>94M → <b>15M</b> (100k, −6.2×) · 39M → <b>4M</b> (<code>stats</code>, 0 VRAM)</sub></td>
       <td><sub>60/60 100% byte-exact <code>cmp</code> (1t=16t)</sub></td>
     </tr>
+    <tr>
+      <td><b><a href="tools/phylip-fast/README.md">phylip-fast</a></b><br><sub>PHYLIP 3.697 (5 tools) · <a href="https://phylipweb.github.io/phylip/">Code</a> · <a href="https://doi.org/10.1111/j.1096-0031.1989.tb00562.x">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-13-2-1590x.svg" alt="13.2-1590x"><br><sub>1,590× <code>protdist</code> JTT · 725× <code>dnadist</code> · 52.8× <code>neighbor</code> · 17.4× <code>consense</code> (16t)</sub></td>
+      <td><sub>421.5s → <b>0.265s</b> (<code>protdist</code>) · 46.8s → <b>0.072s</b> (<code>dnadist</code>)</sub></td>
+      <td><sub>30M → <b>7M</b> (<code>dnadist</code>, −4.3×) · 4–158M (0 VRAM)</sub></td>
+      <td><sub>67/67 verified (RF=0 · ≤2e-6 · 1t=16t)</sub></td>
+    </tr>
   </tbody>
 </table>
 
@@ -704,6 +712,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**SeqKit**](https://github.com/shenwei356/seqkit) (v2.8.0, 16 FASTA/FASTQ subcommands) | Wei Shen, Botond Sipos & Liuyang Zhao | [Code](https://github.com/shenwei356/seqkit) · [Paper](https://doi.org/10.1002/imt2.191) · MIT · [fastbio](tools/seqkit-fast/README.md) |
 | [**MUMmer**](https://github.com/mummer4/mummer) (3.22 / NUCmer 3.07, `mummer`/`nucmer`/`delta-filter`/`show-coords`/`show-snps`) | Stefan Kurtz, Adam Phillippy, Arthur L. Delcher, Michael Smoot, Martin Shumway, Corina Antonescu & Steven L. Salzberg | [Code](https://github.com/mummer4/mummer) · [Paper](https://doi.org/10.1186/gb-2004-5-2-r12) · Artistic / MIT clean-room · [fastbio](tools/mummer-fast/README.md) |
 | [**Newick Utilities**](https://github.com/tjunier/newick_utils) (1.6, 12 `nw_*` phylogenetic tree tools) | Thomas Junier & Evgeny M. Zdobnov (Univ. of Geneva / SIB) | [Code](https://github.com/tjunier/newick_utils) · [Paper](https://doi.org/10.1093/bioinformatics/btq243) · BSD-3-Clause · [fastbio](tools/newick-utils-fast/README.md) |
+| [**PHYLIP**](https://phylipweb.github.io/phylip/) (3.697, `neighbor`/`dnadist`/`protdist`/`seqboot`/`consense`) | Joseph Felsenstein (Univ. of Washington) | [Code](https://phylipweb.github.io/phylip/) · [Paper](https://doi.org/10.1111/j.1096-0031.1989.tb00562.x) · BSD-2-Clause / BSD-3-Clause · [fastbio](tools/phylip-fast/README.md) |
 
 ---
 
@@ -711,7 +720,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 ```bash
 ./scripts/build_all.sh
-./dist/bin/fastbio list     # List all 53 registered tools
+./dist/bin/fastbio list     # List all 54 registered tools
 ./dist/bin/fastbio bench    # Print benchmark table
 ./dist/bin/fastbio info     # Inspect local CPU SIMD ISAs & NVIDIA GPUs
 ./dist/bin/fastbio doctor   # Verify toolchain and shared library health
