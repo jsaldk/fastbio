@@ -163,6 +163,10 @@ pub fn run_prefilter(q: &SeqDb, t: &SeqDb, p: &Params, same_db: bool, log: &Log)
 }
 
 pub fn run_search(q: &SeqDb, t: &SeqDb, p: &Params, same_db: bool, log: &Log) -> Vec<Vec<align::AlnHit>> {
+    if p.prefilter_mode == 2 && std::env::var("FASTBIO_SEARCH_SHARED").as_deref() == Ok("1") {
+        log.info(&format!("shared exhaustive roster: {} queries x {} targets", q.n(), t.n()));
+        return align::exhaustive(q, t, p, same_db);
+    }
     let pref = run_prefilter(q, t, p, same_db, log);
     let t0 = Instant::now();
     let res = align::align_all(q, t, &pref, p, same_db);
