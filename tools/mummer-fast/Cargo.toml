@@ -1,0 +1,25 @@
+[package]
+name = "mummer-fast"
+version = "0.1.0"
+edition = "2021"
+description = "Accelerated drop-in replacement for MUMmer 3 (mummer, nucmer, delta-filter, show-coords, show-snps)"
+license = "MIT"
+
+[[bin]]
+name = "mummer-fast"
+path = "src/main.rs"
+
+[dependencies]
+memchr = "2.8"
+rayon = "1.11"
+rustc-hash = "2.1"
+
+[build-dependencies]
+cc = "1.2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

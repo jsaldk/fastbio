@@ -24,6 +24,7 @@ ALL_TOOLS=(
   trimmomatic-fast fastqc-fast mash-fast fastani-fast seqtk-fast aragorn-fast
   barrnap-fast fastp-fast kallisto-fast clustalw-fast samtools-fast mmseqs-fast
   blastp-fast bbduk-fast kaiju-fast picard-fast bbmerge-fast bedops-fast
+  seqkit-fast mummer-fast
 )
 
 usage() {
@@ -84,7 +85,9 @@ Tools (short alias or full name, ordered by popularity):
   picard | picard-fast         Broad Picard 2.23.4 MarkDuplicates/SortSam/metrics (zero JVM/htslib)
   bbmerge | bbmerge.sh | bbmerge-fast  BBTools 38.94 BBMerge SIMD paired-end read merger (.fq/.gz)
   bedops | sort-bed | bedmap | bedops-fast  BEDOPS 2.4.1 parallel genomic interval suite (5 tools)
-  all                          Install all 50 tools
+  seqkit | seqkit-fast         SeqKit v2.8.0 SIMD FASTA/FASTQ toolkit (16 subcommands, zlib-rs)
+  mummer | nucmer | mummer-fast  MUMmer 3.22 / NUCmer 3.07 whole-genome aligner (5 tools, zero Perl)
+  all                          Install all 52 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -149,6 +152,8 @@ resolve_tool() {
     picard|picard-fast)         echo "picard-fast:picard" ;;
     bbmerge|bbmerge.sh|bbmerge-fast) echo "bbmerge-fast:bbmerge.sh" ;;
     bedops|sort-bed|bedmap|closest-features|bedextract|bedops-fast) echo "bedops-fast:bedops,sort-bed,bedmap,closest-features,bedextract" ;;
+    seqkit|seqkit-fast)         echo "seqkit-fast:seqkit" ;;
+    mummer|nucmer|delta-filter|show-coords|show-snps|mummer-fast) echo "mummer-fast:mummer,nucmer,delta-filter,show-coords,show-snps" ;;
     *) echo "" ;;
   esac
 }

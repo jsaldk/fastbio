@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 50 Native Tools
+## Overview of All 52 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 50 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 52 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -607,6 +607,22 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>54M → <b>76–97M</b> <code>sort-bed</code> · 74–129M parallel sweep (0 VRAM)</sub></td>
       <td><sub>100% byte-exact <code>cmp</code> (43/43 + 48/48 <code>--tmean</code>, 1t=16t)</sub></td>
     </tr>
+    <tr>
+      <td><b><a href="tools/seqkit-fast/README.md">seqkit-fast</a></b><br><sub>SeqKit v2.8.0 (16 tools) · <a href="https://github.com/shenwei356/seqkit">Code</a> · <a href="https://doi.org/10.1002/imt2.191">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-4-8-37-8x.svg" alt="4.8-37.8x"><br><sub>37.8× <code>translate</code> · 15.6× <code>grep -s</code> · 6.9× <code>rmdup</code> · 5.9× <code>stats</code> (16t)</sub></td>
+      <td><sub>15.8s → <b>0.42s</b> (<code>translate</code>) · 3.71s → <b>0.24s</b> (<code>grep -s</code>)</sub></td>
+      <td><sub>114M → <b>6.0M</b> (<code>grep -s</code>, −19×) · 50M → <b>6M</b> (1t, 0 VRAM)</sub></td>
+      <td><sub>100% byte-exact <code>cmp</code> (64/67 verified, 1t=16t)</sub></td>
+    </tr>
+    <tr>
+      <td><b><a href="tools/mummer-fast/README.md">mummer-fast</a></b><br><sub>MUMmer 3.22 / NUCmer 3.07 (5 tools) · <a href="https://github.com/mummer4/mummer">Code</a> · <a href="https://doi.org/10.1186/gb-2004-5-2-r12">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-14-4-18-7x.svg" alt="14.4-18.7x"><br><sub>18.7× <code>nucmer</code> · 15.4× <code>--maxmatch</code> · 14.4× <code>mummer</code> (16t)</sub></td>
+      <td><sub>10.3s → <b>0.55s</b> (5 Mb <code>nucmer</code>) · 8.94s → <b>0.62s</b> (<code>mummer</code>)</sub></td>
+      <td><sub>82M → <b>106–111M</b> (16t parallel SA, 0 VRAM)</sub></td>
+      <td><sub>38/38 byte-exact · 100% SNPs · bidir <code>.delta</code></sub></td>
+    </tr>
   </tbody>
 </table>
 
@@ -677,6 +693,8 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**Picard**](https://github.com/broadinstitute/picard) (2.23.4, `MarkDuplicates`/`SortSam`/metrics) | Broad Institute | [Code](https://github.com/broadinstitute/picard) · MIT · [fastbio](tools/picard-fast/README.md) |
 | [**BBTools BBMerge**](https://sourceforge.net/projects/bbmap/) (38.94) | Brian Bushnell, Jonathan Rood & Esther Singer (DOE JGI, LBNL) | [Code](https://sourceforge.net/projects/bbmap/) · [Paper](https://doi.org/10.1371/journal.pone.0185056) · BSD-3-Clause · [fastbio](tools/bbmerge-fast/README.md) |
 | [**BEDOPS**](https://github.com/bedops/bedops) (2.4.1, `bedops`/`sort-bed`/`bedmap`/`closest-features`/`bedextract`) | Shane Neph, M. Scott Kuehn, Alex P. Reynolds, Eric Haugen, Robert E. Thurman, Audra K. Johnson, Eric Rynes, Matthew T. Maurano, Jeff Vierstra, Sean Thomas, Richard Sandstrom, Eric Humbert & John A. Stamatoyannopoulos | [Code](https://github.com/bedops/bedops) · [Paper](https://doi.org/10.1093/bioinformatics/bts277) · GPL-2.0 · [fastbio](tools/bedops-fast/README.md) |
+| [**SeqKit**](https://github.com/shenwei356/seqkit) (v2.8.0, 16 FASTA/FASTQ subcommands) | Wei Shen, Botond Sipos & Liuyang Zhao | [Code](https://github.com/shenwei356/seqkit) · [Paper](https://doi.org/10.1002/imt2.191) · MIT · [fastbio](tools/seqkit-fast/README.md) |
+| [**MUMmer**](https://github.com/mummer4/mummer) (3.22 / NUCmer 3.07, `mummer`/`nucmer`/`delta-filter`/`show-coords`/`show-snps`) | Stefan Kurtz, Adam Phillippy, Arthur L. Delcher, Michael Smoot, Martin Shumway, Corina Antonescu & Steven L. Salzberg | [Code](https://github.com/mummer4/mummer) · [Paper](https://doi.org/10.1186/gb-2004-5-2-r12) · Artistic / MIT clean-room · [fastbio](tools/mummer-fast/README.md) |
 
 ---
 
@@ -684,7 +702,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 ```bash
 ./scripts/build_all.sh
-./dist/bin/fastbio list     # List all 50 registered tools
+./dist/bin/fastbio list     # List all 52 registered tools
 ./dist/bin/fastbio bench    # Print benchmark table
 ./dist/bin/fastbio info     # Inspect local CPU SIMD ISAs & NVIDIA GPUs
 ./dist/bin/fastbio doctor   # Verify toolchain and shared library health

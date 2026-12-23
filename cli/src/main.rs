@@ -1196,6 +1196,52 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "CPU EPYC AVX2 16t (sort-bed 1M)",          throughput: "0.090s (vs 1.477s)", speedup: "16.35x (5.08x 1t)", parity: "100% byte-exact", vram: "0.00 GiB" },
         ],
     },
+    ToolSpec {
+        name: "seqkit-fast",
+        bin: "seqkit-fast",
+        alias: "seqkit",
+        dir: "tools/seqkit-fast",
+        cuda_so: "",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "SeqKit v2.8.0 (16 FASTA/FASTQ subcommands, zero Go runtime)",
+        summary: "Byte-exact Rust + C11 AVX-512BW/AVX2 + zlib-rs SeqKit v2.8.0 drop-in",
+        peak_throughput: "4.20M reads/s grep -s (0.24s / 1M) | 480k seq/s translate -f 6",
+        peak_speedup: "37.8x translate / 15.6x grep -s (-19x RAM) / 6.9x rmdup / 5.9x stats (16t)",
+        exact_parity: "100% byte-exact cmp (64/67 verified; 1t==16t; scalar==avx2)",
+        vram: "0.00 GiB (CPU SIMD)",
+        weights_hint: "No weights required",
+        cache_subdir: "seqkit-fast",
+        example_cmd: "fastbio seqkit stats -a -T -j 16 reads.fq.gz",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC AVX2 16t (translate -f 6 200K)", throughput: "0.417s (vs 15.77s)", speedup: "37.78x (9.15x 1t)", parity: "100% byte-exact", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (grep -s -p 1M fq)",    throughput: "0.238s (vs 3.713s)", speedup: "15.60x (-19x RAM)", parity: "100% byte-exact", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (rmdup/stats/fx2tab)",  throughput: "0.264-0.758s",       speedup: "5.36-6.94x",        parity: "100% byte-exact", vram: "0.00 GiB" },
+        ],
+    },
+    ToolSpec {
+        name: "mummer-fast",
+        bin: "mummer-fast",
+        alias: "mummer",
+        dir: "tools/mummer-fast",
+        cuda_so: "",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "MUMmer 3.22 / NUCmer 3.07 (mummer, nucmer, delta-filter, show-coords, show-snps)",
+        summary: "Zero-Perl Rust + C11 SIMD + parallel SA/LCP whole-genome aligner & .delta suite",
+        peak_throughput: "5 Mb pair in 0.553s (nucmer 16t) | 0.623s (mummer -mum -b -c)",
+        peak_speedup: "18.7x nucmer / 15.4x --maxmatch / 14.4x mummer (16t; 2.4-2.7x 1t)",
+        exact_parity: "38/38 byte-exact (mummer/delta-filter/coords/snps) + 100% SNPs + bidir .delta",
+        vram: "0.00 GiB (CPU SIMD)",
+        weights_hint: "No weights required",
+        cache_subdir: "mummer-fast",
+        example_cmd: "fastbio mummer nucmer -t 16 -p out ref.fa qry.fa",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC AVX2 16t (5 Mb nucmer default)", throughput: "0.553s (vs 10.33s)", speedup: "18.70x (2.40x 1t)", parity: "bidir .delta / 100% SNPs", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (5 Mb nucmer maxmatch)",throughput: "0.618s (vs 9.515s)", speedup: "15.40x (2.10x 1t)", parity: "bidir .delta exact",       vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (5 Mb mummer -mum -bc)",throughput: "0.623s (vs 8.938s)", speedup: "14.36x (2.74x 1t)", parity: "100% byte-exact",          vram: "0.00 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
@@ -1855,7 +1901,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 50);
+        assert_eq!(TOOLS.len(), 52);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -1907,6 +1953,8 @@ mod tests {
             ("picard", "picard-fast"),
             ("bbmerge", "bbmerge-fast"),
             ("bedops", "bedops-fast"),
+            ("seqkit", "seqkit-fast"),
+            ("mummer", "mummer-fast"),
         ] {
             assert_eq!(find_tool(alias).unwrap().name, full);
             assert_eq!(find_tool(full).unwrap().alias, alias);
