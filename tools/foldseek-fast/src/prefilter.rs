@@ -1,0 +1,818 @@
+//! Structure prefilters on the 3Di alphabet:
+//! - Mode 0: Spaced 3Di k-mer prefilter (similar k-mers + double-hit diagonal + ungapped diag score).
+//! - Mode 1: Exhaustive striped 8-bit 3Di ungapped diagonal prefilter (AVX-512 / AVX2 / CUDA 13/12).
+//! - Mode 2: Exhaustive all-vs-all (subject only to length-coverage feasibility).
+
+use crate::fsdb::StructDb;
+use crate::matrix::{SubMatrix, ALPH};
+use crate::util::{detect_isa, effective_threads, par_for, par_map, Isa, SendPtr};
+use std::cmp::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering as AOrd};
+use std::sync::Mutex;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrefHit {
+    pub target: u32,
+    pub score: i32,
+    pub diag: i32,
+}
+
+#[derive(Clone, Debug)]
+pub struct PrefParams {
+    pub mode: u8, // 0 = kmer, 1 = ungapped, 2 = exhaustive
+    pub sensitivity: f32,
+    pub kmer_size: usize,
+    pub spaced_kmer: bool,
+    pub exact_kmer: bool,
+    pub diag_score: bool,
+    pub comp_bias_corr: bool,
+    pub comp_bias_corr_scale: f32,
+    pub min_ungapped_score: i32,
+    pub max_seqs: usize,
+    pub cov: f32,
+    pub cov_mode: u8,
+    pub threads: usize,
+    pub device: String, // "auto" | "cpu" | "gpu"
+    pub same_db: bool,
+}
+
+#[inline]
+pub fn can_be_covered(cov_thr: f32, cov_mode: u8, ql: f32, tl: f32) -> bool {
+    if cov_thr <= 0.0 {
+        return true;
+    }
+    match cov_mode {
+        0 => ql / tl >= cov_thr && tl / ql >= cov_thr,
+        1 => tl / ql >= cov_thr,
+        2 => ql / tl >= cov_thr,
+        3 => tl / ql >= cov_thr && tl / ql <= 1.0,
+        4 => ql / tl >= cov_thr && ql / tl <= 1.0,
+        5 => tl.min(ql) / tl.max(ql) >= cov_thr,
+        _ => true,
+    }
+}
+
+#[inline]
+pub fn cmp_pref_hits(a: &PrefHit, b: &PrefHit) -> Ordering {
+    b.score.abs().cmp(&a.score.abs()).then(a.target.cmp(&b.target))
+}
+
+pub fn finish_hits(mut v: Vec<PrefHit>, max_seqs: usize) -> Vec<PrefHit> {
+    if v.len() > max_seqs {
+        if max_seqs == 0 {
+            v.clear();
+            return v;
+        }
+        v.select_nth_unstable_by(max_seqs - 1, cmp_pref_hits);
+        v.truncate(max_seqs);
+    }
+    v.sort_unstable_by(cmp_pref_hits);
+    v
+}
+
+// ==================== Ungapped 3Di Prefilter (AVX-512 / AVX2 / Scalar) ====================
+
+extern "C" {
+    fn fs_ungapped_profile_avx2(lin: *const u8, len: i32, bias: u8, out: *mut u8);
+    fn fs_ungapped_score_avx2(prof: *const u8, len: i32, bias: u8, t: *const u8, tlen: i32, work: *mut u8) -> i32;
+    fn fs_ungapped_profile_avx512(lin: *const u8, len: i32, bias: u8, out: *mut u8);
+    fn fs_ungapped_score_avx512(prof: *const u8, len: i32, bias: u8, t: *const u8, tlen: i32, work: *mut u8) -> i32;
+}
+
+pub struct UngappedProfile {
+    pub len: usize,
+    pub bias: u8,
+    pub cap: u8,
+    pub lin: Vec<u8>,
+}
+
+impl UngappedProfile {
+    pub fn new(q_ss: &[u8], m: &SubMatrix, comp_bias_corr: bool, comp_bias_scale: f32) -> UngappedProfile {
+        let len = q_ss.len();
+        let mut cb = vec![0i8; len];
+        let mut comp_min = 0i32;
+        if comp_bias_corr && len > 0 {
+            let mut tmp = Vec::with_capacity(len);
+            // Scale 3Di composition bias mildly (0.15) so all-alpha V-rich helices remain positively scored.
+            m.local_bias_correction(q_ss, &mut tmp, comp_bias_scale * 0.15);
+            for i in 0..len {
+                let v = tmp[i].round().clamp(-16.0, 16.0) as i8;
+                cb[i] = v;
+                comp_min = comp_min.min(v as i32);
+            }
+        }
+        let mut mat_min = 0i32;
+        for a in 0..ALPH {
+            for b in 0..ALPH {
+                mat_min = mat_min.min(m.sub[a][b] as i32);
+            }
+        }
+        let bias = (mat_min.abs() + comp_min.abs()).min(127);
+        let mut lin = vec![0u8; ALPH * len];
+        for r in 0..ALPH {
+            let row = &m.sub[r];
+            for i in 0..len {
+                let v = (row[q_ss[i] as usize] as i32 + cb[i] as i32 + bias).clamp(0, 255);
+                lin[r * len + i] = v as u8;
+            }
+        }
+        UngappedProfile {
+            len,
+            bias: bias as u8,
+            cap: (255 - bias) as u8,
+            lin,
+        }
+    }
+}
+
+pub fn ungapped_score_scalar(p: &UngappedProfile, t: &[u8], h: &mut Vec<u8>) -> i32 {
+    let l = p.len;
+    h.clear();
+    h.resize(l, 0);
+    let bias = p.bias as i32;
+    let mut smax = 0i32;
+    for &r in t {
+        let row = &p.lin[r as usize * l..(r as usize + 1) * l];
+        for i in (0..l).rev() {
+            let prev = if i == 0 { 0 } else { h[i - 1] as i32 };
+            let s = ((prev + row[i] as i32).min(255) - bias).max(0);
+            h[i] = s as u8;
+            smax = smax.max(s);
+        }
+    }
+    smax
+}
+
+pub struct UngappedScorer<'a> {
+    isa: Isa,
+    p: &'a UngappedProfile,
+    striped: Vec<u8>,
+    work: Vec<u8>,
+}
+
+impl<'a> UngappedScorer<'a> {
+    pub fn new(p: &'a UngappedProfile, isa: Isa) -> UngappedScorer<'a> {
+        let lanes = match isa {
+            Isa::Avx512 => 64,
+            Isa::Avx2 => 32,
+            Isa::Scalar => 0,
+        };
+        let mut striped = Vec::new();
+        let mut work = Vec::new();
+        if lanes > 0 && p.len > 0 {
+            let w = p.len.div_ceil(lanes).max(1);
+            striped = vec![0u8; ALPH * w * lanes + 64];
+            work = vec![0u8; 2 * w * lanes + 64];
+            unsafe {
+                match isa {
+                    Isa::Avx512 => fs_ungapped_profile_avx512(p.lin.as_ptr(), p.len as i32, p.bias, striped.as_mut_ptr()),
+                    Isa::Avx2 => fs_ungapped_profile_avx2(p.lin.as_ptr(), p.len as i32, p.bias, striped.as_mut_ptr()),
+                    Isa::Scalar => unreachable!(),
+                }
+            }
+        }
+        UngappedScorer { isa, p, striped, work }
+    }
+
+    #[inline]
+    pub fn score(&mut self, t: &[u8]) -> i32 {
+        if self.p.len == 0 || t.is_empty() {
+            return 0;
+        }
+        unsafe {
+            match self.isa {
+                Isa::Avx512 => fs_ungapped_score_avx512(
+                    self.striped.as_ptr(),
+                    self.p.len as i32,
+                    self.p.bias,
+                    t.as_ptr(),
+                    t.len() as i32,
+                    self.work.as_mut_ptr(),
+                ),
+                Isa::Avx2 => fs_ungapped_score_avx2(
+                    self.striped.as_ptr(),
+                    self.p.len as i32,
+                    self.p.bias,
+                    t.as_ptr(),
+                    t.len() as i32,
+                    self.work.as_mut_ptr(),
+                ),
+                Isa::Scalar => ungapped_score_scalar(self.p, t, &mut self.work),
+            }
+        }
+    }
+}
+
+pub fn ungapped_prefilter_cpu(q: &StructDb, t: &StructDb, p: &PrefParams) -> Vec<Vec<PrefHit>> {
+    let m = SubMatrix::mat3di(2.0);
+    let isa = detect_isa();
+    let nq = q.n();
+    let nt = t.n();
+    let threads = effective_threads(p.threads);
+    let want = threads * 4;
+    let nblocks = if nq >= want || nt == 0 {
+        1
+    } else {
+        want.div_ceil(nq.max(1)).min(nt.div_ceil(256)).max(1)
+    };
+    let bsize = nt.div_ceil(nblocks).max(1);
+    let tasks = nq * nblocks;
+    let part: Vec<Vec<PrefHit>> = par_map(tasks, threads, 1, |_, task| {
+        let qi = task / nblocks;
+        let b = task % nblocks;
+        let qss = q.ss(qi);
+        let prof = UngappedProfile::new(qss, &m, p.comp_bias_corr, p.comp_bias_corr_scale);
+        let mut sc = UngappedScorer::new(&prof, isa);
+        let ql = qss.len() as f32;
+        let mut hits = Vec::new();
+        let tend = ((b + 1) * bsize).min(nt);
+        for ti in b * bsize..tend {
+            let tl = t.len[ti];
+            if !can_be_covered(p.cov, p.cov_mode, ql, tl as f32) {
+                continue;
+            }
+            let score = sc.score(t.ss(ti));
+            let ident = p.same_db && qi == ti;
+            if ident || score > p.min_ungapped_score {
+                hits.push(PrefHit {
+                    target: ti as u32,
+                    score: if ident { score.max(255) } else { score },
+                    diag: 0,
+                });
+                if hits.len() >= 4 * p.max_seqs.max(64) {
+                    hits = finish_hits(hits, p.max_seqs);
+                }
+            }
+        }
+        finish_hits(hits, p.max_seqs)
+    });
+    let mut out = Vec::with_capacity(nq);
+    let mut it = part.into_iter();
+    for _ in 0..nq {
+        let mut v = Vec::new();
+        for _ in 0..nblocks {
+            v.extend(it.next().unwrap());
+        }
+        out.push(finish_hits(v, p.max_seqs));
+    }
+    out
+}
+
+// ==================== Spaced 3Di K-mer Prefilter (Mode 0) ====================
+
+const SEED_ALPH: usize = 20;
+
+fn kmer_pattern(k: usize, spaced: bool) -> (Vec<usize>, usize) {
+    let pat: &[u8] = match (k, spaced) {
+        (5, true) => &[1, 1, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1],
+        (6, true) => &[1, 1, 0, 1, 0, 1, 0, 0, 1, 1],
+        (7, true) => &[1, 1, 0, 1, 0, 1, 1, 0, 0, 1, 1],
+        (5..=7, false) => &[1, 1, 1, 1, 1, 1, 1][..k],
+        _ => &[1, 1, 0, 1, 0, 1, 0, 0, 1, 1],
+    };
+    let pos: Vec<usize> = pat.iter().enumerate().filter(|(_, &b)| b == 1).map(|(i, _)| i).collect();
+    (pos, pat.len())
+}
+
+#[inline]
+fn pow20(e: usize) -> usize {
+    SEED_ALPH.pow(e as u32)
+}
+
+#[inline]
+fn kmer_index(kmer: &[u8]) -> usize {
+    let mut idx = 0usize;
+    let mut p = 1usize;
+    for &c in kmer {
+        idx += c as usize * p;
+        p *= SEED_ALPH;
+    }
+    idx
+}
+
+/// Compact extended m-mer matrix keeping only entries scoring >= min_score (cuts RAM/build ~6x).
+struct ExtMatrix {
+    off: Vec<u32>,
+    score: Vec<i16>,
+    index: Vec<u16>,
+}
+
+impl ExtMatrix {
+    fn new(m: &SubMatrix, mlen: usize, min_score: i16, threads: usize) -> ExtMatrix {
+        let n = pow20(mlen);
+        let mut perm_letters = Vec::with_capacity(n);
+        let mut perm_idx = Vec::with_capacity(n);
+        for p in 0..n {
+            let mut letters = [0u8; 3];
+            let mut r = p;
+            for d in (0..mlen).rev() {
+                letters[d] = (r % SEED_ALPH) as u8;
+                r /= SEED_ALPH;
+            }
+            perm_idx.push(kmer_index(&letters[..mlen]) as u16);
+            perm_letters.push(letters);
+        }
+        let rows: Vec<(Vec<i16>, Vec<u16>)> = par_map(n, threads, 64, |_, row| {
+            let mut a = [0u8; 3];
+            let mut r = row;
+            for d in a.iter_mut().take(mlen) {
+                *d = (r % SEED_ALPH) as u8;
+                r /= SEED_ALPH;
+            }
+            let mut pairs: Vec<(i16, u16)> = Vec::with_capacity(512);
+            for (p, b) in perm_letters.iter().enumerate() {
+                let mut s: i16 = 0;
+                for d in 0..mlen {
+                    s += m.sub[a[d] as usize][b[d] as usize];
+                }
+                if s >= min_score {
+                    pairs.push((s, perm_idx[p]));
+                }
+            }
+            pairs.sort_unstable_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)));
+            let mut sc = Vec::with_capacity(pairs.len());
+            let mut ix = Vec::with_capacity(pairs.len());
+            for (s, i) in pairs {
+                sc.push(s);
+                ix.push(i);
+            }
+            (sc, ix)
+        });
+        let total: usize = rows.iter().map(|r| r.0.len()).sum();
+        let mut off = Vec::with_capacity(n + 1);
+        let mut score = Vec::with_capacity(total);
+        let mut index = Vec::with_capacity(total);
+        off.push(0u32);
+        for (sc, ix) in rows {
+            score.extend_from_slice(&sc);
+            index.extend_from_slice(&ix);
+            off.push(score.len() as u32);
+        }
+        ExtMatrix { off, score, index }
+    }
+
+    #[inline]
+    fn row(&self, idx: usize) -> (&[i16], &[u16]) {
+        let a = self.off[idx] as usize;
+        let b = self.off[idx + 1] as usize;
+        (&self.score[a..b], &self.index[a..b])
+    }
+
+    #[inline]
+    fn max_score(&self, idx: usize) -> i16 {
+        let a = self.off[idx] as usize;
+        let b = self.off[idx + 1] as usize;
+        if a < b { self.score[a] } else { i16::MIN / 4 }
+    }
+}
+
+struct KmerGen<'a> {
+    steps: Vec<(usize, &'a ExtMatrix)>,
+    a: Vec<(i16, usize)>,
+    b: Vec<(i16, usize)>,
+    out: Vec<usize>,
+}
+
+impl<'a> KmerGen<'a> {
+    fn new(k: usize, three: &'a ExtMatrix, two: &'a ExtMatrix) -> KmerGen<'a> {
+        let t = k / 3;
+        let mut steps: Vec<(usize, &ExtMatrix)> = match k % 3 {
+            0 => (0..t).map(|_| (3, three)).collect(),
+            1 => {
+                let mut v: Vec<(usize, &ExtMatrix)> = (0..t - 1).map(|_| (3, three)).collect();
+                v.push((2, two));
+                v.push((2, two));
+                v
+            }
+            _ => {
+                let mut v: Vec<(usize, &ExtMatrix)> = (0..t).map(|_| (3, three)).collect();
+                v.push((2, two));
+                v
+            }
+        };
+        steps.reverse();
+        KmerGen {
+            steps,
+            a: Vec::new(),
+            b: Vec::new(),
+            out: Vec::new(),
+        }
+    }
+
+    fn generate(&mut self, kmer: &[u8], threshold: i16, max_list: usize) {
+        let ns = self.steps.len();
+        let mut kidx = [0usize; 8];
+        let mut mult = [0usize; 8];
+        let mut highest = [0i16; 8];
+        let mut rest = [0i16; 8];
+        let mut before = 0;
+        for (s, &(d, m)) in self.steps.iter().enumerate() {
+            kidx[s] = kmer_index(&kmer[before..before + d]);
+            mult[s] = pow20(before);
+            highest[s] = m.max_score(kidx[s]);
+            before += d;
+        }
+        rest[ns - 1] = 0;
+        for s in (1..ns).rev() {
+            rest[s - 1] = highest[s].wrapping_add(rest[s]);
+        }
+        let mut cutoff1 = threshold.wrapping_sub(rest[0]);
+        let (s0, i0) = self.steps[0].1.row(kidx[0]);
+        self.a.clear();
+        for p in 0..s0.len() {
+            if s0[p] < cutoff1 {
+                break;
+            }
+            self.a.push((s0[p], i0[p] as usize));
+        }
+        for s in 0..ns - 1 {
+            let (ns_, ni) = self.steps[s + 1].1.row(kidx[s + 1]);
+            self.b.clear();
+            let pr = rest[s + 1];
+            let pw = mult[s + 1];
+            'outer: for &(si, ki) in &self.a {
+                if si < cutoff1 {
+                    break;
+                }
+                let cutoff2 = (threshold as i32 - si as i32 - pr as i32) as i16;
+                for j in 0..ns_.len() {
+                    if self.b.len() >= max_list || ns_[j] < cutoff2 {
+                        break;
+                    }
+                    self.b.push((si.wrapping_add(ns_[j]), ki + ni[j] as usize * pw));
+                }
+                if self.b.len() >= max_list {
+                    break 'outer;
+                }
+            }
+            std::mem::swap(&mut self.a, &mut self.b);
+            cutoff1 = -1000;
+        }
+        self.out.clear();
+        self.out.extend(self.a.iter().map(|&(_, k)| k));
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+#[repr(C, packed)]
+struct KmerEntry {
+    seq: u32,
+    pos: u16,
+}
+
+/// Relative-to-self 3Di k-mer score threshold so low-diagonal states (e.g. alpha-helix 'V')
+/// still generate sensitive similar k-mers without exploding high-diagonal states ('D'/'L').
+#[inline]
+fn kmer_threshold_3di(sensitivity: f32, k: usize, self_score: i32) -> i32 {
+    let s = sensitivity.clamp(1.0, 12.0) as f64;
+    let abs_cap = match k {
+        5 => (84.0 - 3.8 * s).round().max(24.0) as i32,
+        6 => (96.0 - 4.2 * s).round().max(38.0) as i32,
+        7 => (114.0 - 4.8 * s).round().max(48.0) as i32,
+        _ => (96.0 - 4.2 * s).round().max(38.0) as i32,
+    };
+    // Fractional retention of self-score: at s=9.5 keep ~55%, at s=4.0 keep ~78%, at s=1.0 keep ~92%
+    let frac = (0.96 - 0.043 * s).clamp(0.50, 0.95);
+    let rel_thr = ((self_score as f64) * frac).round() as i32;
+    abs_cap.min(rel_thr).max(8)
+}
+
+fn target_kmers(seq: &[u8], raw: &[u8], pat: &[usize], span: usize, out: &mut Vec<(u32, u16)>) {
+    out.clear();
+    if seq.len() < span {
+        return;
+    }
+    let mut kmer = [0u8; 8];
+    for start in 0..=seq.len() - span {
+        let mut skip = false;
+        for (d, &p) in pat.iter().enumerate() {
+            let c = seq[start + p];
+            let r = raw[start + p];
+            // exclude X and lower-case masked positions from k-mer seeds
+            if c >= SEED_ALPH as u8 || r.is_ascii_lowercase() {
+                skip = true;
+                break;
+            }
+            kmer[d] = c;
+        }
+        if !skip {
+            out.push((kmer_index(&kmer[..pat.len()]) as u32, start as u16));
+        }
+    }
+    out.sort_unstable();
+    out.dedup_by_key(|e| e.0);
+}
+
+#[inline]
+fn diag_ungapped_score(prof: &[i8], qlen: usize, t: &[u8], diag: i32) -> i32 {
+    let tlen = t.len() as i32;
+    let (qs, ts, len) = if diag >= 0 {
+        let qs = diag as usize;
+        if qs >= qlen {
+            return 0;
+        }
+        (qs, 0usize, (qlen - qs).min(tlen as usize))
+    } else {
+        let ts = (-diag) as usize;
+        if ts >= tlen as usize {
+            return 0;
+        }
+        (0usize, ts, qlen.min(tlen as usize - ts))
+    };
+    let mut cur = 0i32;
+    let mut best = 0i32;
+    for k in 0..len {
+        cur += prof[(qs + k) * ALPH + t[ts + k] as usize] as i32;
+        if cur < 0 {
+            cur = 0;
+        }
+        if cur > best {
+            best = cur;
+        }
+    }
+    best
+}
+
+pub fn kmer_prefilter_cpu(q: &StructDb, t: &StructDb, p: &PrefParams) -> Vec<Vec<PrefHit>> {
+    let nq = q.n();
+    let nt = t.n();
+    if nq == 0 || nt == 0 {
+        return vec![Vec::new(); nq];
+    }
+    let threads = effective_threads(p.threads);
+    let k = if p.kmer_size == 0 {
+        if t.total_residues() < 2_000_000_000 { 6 } else { 7 }
+    } else {
+        p.kmer_size.clamp(5, 7)
+    };
+    let (pat, span) = kmer_pattern(k, p.spaced_kmer);
+    let tsize = pow20(k);
+
+    // Build target inverted index in parallel
+    let counts: Vec<AtomicU32> = (0..tsize + 1).map(|_| AtomicU32::new(0)).collect();
+    let bufs: Vec<Mutex<Vec<(u32, u16)>>> = (0..threads).map(|_| Mutex::new(Vec::new())).collect();
+    par_for(nt, threads, 64, |th, i| {
+        let mut b = bufs[th].lock().unwrap();
+        target_kmers(t.ss(i), t.ss_ascii(i), &pat, span, &mut b);
+        for &(km, _) in b.iter() {
+            counts[km as usize].fetch_add(1, AOrd::Relaxed);
+        }
+    });
+    let mut total = 0usize;
+    for c in &counts {
+        let v = c.load(AOrd::Relaxed) as usize;
+        c.store(total as u32, AOrd::Relaxed);
+        total += v;
+    }
+    let mut entries = vec![KmerEntry::default(); total];
+    let ep = SendPtr(entries.as_mut_ptr());
+    par_for(nt, threads, 64, |th, i| {
+        let ep = &ep;
+        let mut b = bufs[th].lock().unwrap();
+        target_kmers(t.ss(i), t.ss_ascii(i), &pat, span, &mut b);
+        for &(km, pos) in b.iter() {
+            let slot = counts[km as usize].fetch_add(1, AOrd::Relaxed) as usize;
+            unsafe { *ep.0.add(slot) = KmerEntry { seq: i as u32, pos } };
+        }
+    });
+    // Convert counts in-place into offsets (saves 256 MiB RAM for k=6)
+    let mut offsets: Vec<u32> = counts.into_iter().map(|c| c.into_inner()).collect();
+    offsets.rotate_right(1);
+    offsets[0] = 0;
+
+    let kmer_mat = SubMatrix::mat3di(2.0);
+    let diag_mat = SubMatrix::mat3di(2.0);
+    let three = ExtMatrix::new(&kmer_mat, 3, -6, threads);
+    let two = ExtMatrix::new(&kmer_mat, 2, -6, threads);
+    let max_kmer_list = if p.sensitivity >= 8.5 { 2048 } else { 1024 };
+
+    // Per-thread query workspace
+    struct QWs<'a> {
+        gen: KmerGen<'a>,
+        bias: Vec<f32>,
+        prof: Vec<i8>,
+        seen_gen: Vec<u32>,
+        last_diag: Vec<u16>,
+        scored_diag: Vec<u16>,
+        best_score: Vec<i32>,
+        best_diag: Vec<i32>,
+        cand_ids: Vec<u32>,
+        gen_id: u32,
+    }
+    let wss: Vec<Mutex<Option<QWs>>> = (0..threads).map(|_| Mutex::new(None)).collect();
+
+    par_map(nq, threads, 4, |th, qi| {
+        let mut guard = wss[th].lock().unwrap();
+        let ws = guard.get_or_insert_with(|| QWs {
+            gen: KmerGen::new(k, &three, &two),
+            bias: Vec::new(),
+            prof: Vec::new(),
+            seen_gen: vec![0u32; nt],
+            last_diag: vec![0u16; nt],
+            scored_diag: vec![u16::MAX; nt],
+            best_score: vec![0i32; nt],
+            best_diag: vec![0i32; nt],
+            cand_ids: Vec::with_capacity(1024),
+            gen_id: 0,
+        });
+        ws.gen_id = ws.gen_id.wrapping_add(1);
+        if ws.gen_id == 0 {
+            ws.seen_gen.fill(0);
+            ws.gen_id = 1;
+        }
+        let gid = ws.gen_id;
+        ws.cand_ids.clear();
+
+        let qss = q.ss(qi);
+        let qraw = q.ss_ascii(qi);
+        let qlen = qss.len();
+        if p.comp_bias_corr {
+            diag_mat.local_bias_correction(qss, &mut ws.bias, p.comp_bias_corr_scale * 0.15);
+        } else {
+            ws.bias.clear();
+            ws.bias.resize(qlen, 0.0);
+        }
+        ws.prof.resize(qlen * ALPH, 0);
+        for pos in 0..qlen {
+            let corr = ws.bias[pos].round().clamp(-32.0, 32.0) as i32;
+            let row = &diag_mat.sub[qss[pos] as usize];
+            for a in 0..ALPH {
+                ws.prof[pos * ALPH + a] = (row[a] as i32 + corr).clamp(-128, 127) as i8;
+            }
+        }
+
+        let mut kmer = [0u8; 8];
+        let mut single_hit_fallback = false;
+        if qlen >= span {
+            for i in 0..=qlen - span {
+                let mut skip = false;
+                let mut bc = 0.0f32;
+                let mut self_sc = 0i32;
+                for (d, &po) in pat.iter().enumerate() {
+                    let c = qss[i + po];
+                    if c >= SEED_ALPH as u8 || qraw[i + po].is_ascii_lowercase() {
+                        skip = true;
+                        break;
+                    }
+                    kmer[d] = c;
+                    self_sc += kmer_mat.sub[c as usize][c as usize] as i32;
+                    bc += ws.bias[i + po];
+                }
+                if skip {
+                    continue;
+                }
+                let base_thr = kmer_threshold_3di(p.sensitivity, k, self_sc);
+                let thr = (base_thr - (bc * 1.5).round() as i32).max(4) as i16;
+                let exact_idx;
+                let klist: &[usize] = if p.exact_kmer {
+                    exact_idx = [kmer_index(&kmer[..k])];
+                    &exact_idx
+                } else {
+                    ws.gen.generate(&kmer[..k], thr, max_kmer_list);
+                    if ws.gen.out.is_empty() {
+                        exact_idx = [kmer_index(&kmer[..k])];
+                        &exact_idx
+                    } else {
+                        &ws.gen.out
+                    }
+                };
+                for &km in klist {
+                    let a = offsets[km] as usize;
+                    let b = offsets[km + 1] as usize;
+                    for e in &entries[a..b] {
+                        let tid = e.seq as usize;
+                        let diag_u16 = (i as u16).wrapping_sub(e.pos);
+                        if ws.seen_gen[tid] != gid {
+                            ws.seen_gen[tid] = gid;
+                            ws.last_diag[tid] = diag_u16;
+                            ws.best_score[tid] = -1; // -1 = single hit seen, not yet double-hit scored
+                            ws.best_diag[tid] = diag_u16 as i16 as i32;
+                        } else if ws.last_diag[tid] == diag_u16 || (ws.last_diag[tid].wrapping_sub(diag_u16) as i16).abs() <= 1 {
+                            // Double hit on same (or ±1) diagonal!
+                            let d = diag_u16 as i16 as i32;
+                            if ws.best_score[tid] < 0 {
+                                ws.cand_ids.push(tid as u32);
+                                ws.best_score[tid] = 0;
+                                ws.scored_diag[tid] = u16::MAX;
+                            }
+                            if p.diag_score {
+                                if ws.scored_diag[tid] != diag_u16 {
+                                    ws.scored_diag[tid] = diag_u16;
+                                    let sc = diag_ungapped_score(&ws.prof, qlen, t.ss(tid), d);
+                                    if sc > ws.best_score[tid] {
+                                        ws.best_score[tid] = sc;
+                                        ws.best_diag[tid] = d;
+                                    }
+                                }
+                            } else {
+                                ws.best_score[tid] += 1;
+                                ws.best_diag[tid] = d;
+                            }
+                        } else {
+                            ws.last_diag[tid] = diag_u16;
+                        }
+                    }
+                }
+            }
+        } else {
+            single_hit_fallback = true;
+        }
+
+        let ql = qlen as f32;
+        let mut hits = Vec::with_capacity(ws.cand_ids.len() + 1);
+        if p.same_db && qi < nt {
+            hits.push(PrefHit { target: qi as u32, score: 65535, diag: 0 });
+        }
+        for &tid in &ws.cand_ids {
+            let ti = tid as usize;
+            if p.same_db && ti == qi {
+                continue;
+            }
+            if !can_be_covered(p.cov, p.cov_mode, ql, t.len[ti] as f32) {
+                continue;
+            }
+            let sc = ws.best_score[ti];
+            if !p.diag_score || sc >= p.min_ungapped_score {
+                hits.push(PrefHit {
+                    target: tid,
+                    score: sc,
+                    diag: ws.best_diag[ti],
+                });
+            }
+        }
+        // Very short query fallback (< span): score all coverage-feasible targets
+        if single_hit_fallback {
+            for ti in 0..nt {
+                if p.same_db && ti == qi {
+                    continue;
+                }
+                if !can_be_covered(p.cov, p.cov_mode, ql, t.len[ti] as f32) {
+                    continue;
+                }
+                let sc = diag_ungapped_score(&ws.prof, qlen, t.ss(ti), 0);
+                if sc >= p.min_ungapped_score {
+                    hits.push(PrefHit { target: ti as u32, score: sc, diag: 0 });
+                }
+            }
+        }
+        finish_hits(hits, p.max_seqs)
+    })
+}
+
+/// Exhaustive prefilter (Mode 2): all coverage-feasible target indices.
+pub fn exhaustive_prefilter(q: &StructDb, t: &StructDb, p: &PrefParams) -> Vec<Vec<PrefHit>> {
+    let nq = q.n();
+    let nt = t.n();
+    let threads = effective_threads(p.threads);
+    par_map(nq, threads, 4, |_, qi| {
+        let ql = q.len[qi] as f32;
+        let mut hits = Vec::with_capacity(nt);
+        for ti in 0..nt {
+            if can_be_covered(p.cov, p.cov_mode, ql, t.len[ti] as f32) {
+                let sc = if p.same_db && qi == ti { 65535 } else { 1 };
+                hits.push(PrefHit { target: ti as u32, score: sc, diag: 0 });
+            }
+        }
+        hits
+    })
+}
+
+/// Dispatch prefilter according to `--prefilter-mode` and `--device`/`--gpu`.
+pub fn run_prefilter(q: &StructDb, t: &StructDb, p: &PrefParams) -> Result<Vec<Vec<PrefHit>>, String> {
+    match p.mode {
+        2 => Ok(exhaustive_prefilter(q, t, p)),
+        1 => match p.device.as_str() {
+            "cpu" => Ok(ungapped_prefilter_cpu(q, t, p)),
+            "gpu" => {
+                if crate::gpu::gpu_available().is_none() {
+                    return Err("--gpu / --device gpu requested but no usable CUDA GPU was found".into());
+                }
+                crate::gpu::gpu_ungapped_prefilter(q, t, p)
+            }
+            "auto" => {
+                if crate::gpu::gpu_available().is_some() {
+                    crate::gpu::gpu_ungapped_prefilter(q, t, p)
+                } else {
+                    Ok(ungapped_prefilter_cpu(q, t, p))
+                }
+            }
+            d => Err(format!("unknown --device '{d}' (expected auto, cpu, or gpu)")),
+        },
+        0 => {
+            // When user explicitly requests GPU (--gpu 1 / --device gpu), run the ultra-fast GPU ungapped 3Di prefilter!
+            if p.device == "gpu" {
+                if crate::gpu::gpu_available().is_none() {
+                    return Err("--gpu / --device gpu requested but no usable CUDA GPU was found".into());
+                }
+                return crate::gpu::gpu_ungapped_prefilter(q, t, p);
+            }
+            // For small target DBs (<= 512) on CPU, ungapped 3Di AVX-512/AVX2 is faster than k-mer index build AND 100% recall!
+            if t.n() <= 512 && !p.exact_kmer {
+                Ok(ungapped_prefilter_cpu(q, t, p))
+            } else {
+                Ok(kmer_prefilter_cpu(q, t, p))
+            }
+        }
+        m => Err(format!("unsupported --prefilter-mode {m} (expected 0, 1, or 2)")),
+    }
+}

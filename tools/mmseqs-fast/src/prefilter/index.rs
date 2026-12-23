@@ -1,14 +1,16 @@
 //! Target k-mer index (`IndexBuilder::fillDatabase` + `IndexTable` + `SequenceLookup`).
 //!
-//! For every k-mer: the list of (target id, first position of that k-mer in the target),
-//! sorted by target id. Targets are tantan-masked first; the masked sequences are kept
-//! for ungapped diagonal scoring.
+//! Single-pass 256-MSD-bucketed L2-resident counting sort: extracts unique k-mers per target
+//! ONCE in contiguous per-thread sequence ranges, then counts & scatters each MSD bucket in
+//! thread order -> entries are strictly sorted by ascending `seq` with ZERO atomics and ZERO
+//! per-kmer sorting.
 
 use super::kmer::{kmer_index, pow20};
 use super::tantan;
 use crate::matrix::{ALPH, X};
 use crate::seqdb::SeqDb;
-use std::sync::atomic::{AtomicU32, Ordering};
+use crate::util::{par_for, SendPtr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Clone, Copy, Default)]
 #[repr(C, packed)]
@@ -35,6 +37,34 @@ impl Lookup {
     pub fn get(&self, i: usize) -> &[u8] {
         &self.data[self.off[i]..self.off[i + 1]]
     }
+
+    /// Build a sub-lookup by gathering keys `keys` from an already-masked `Lookup`.
+    pub fn gather(&self, keys: &[u32], threads: usize) -> Lookup {
+        let m = keys.len();
+        let mut off = Vec::with_capacity(m + 1);
+        off.push(0usize);
+        let mut tot = 0usize;
+        for &k in keys {
+            let k = k as usize;
+            tot += self.off[k + 1] - self.off[k];
+            off.push(tot);
+        }
+        let mut data: Vec<u8> = Vec::with_capacity(tot);
+        // SAFETY: every byte in 0..tot is initialized below.
+        unsafe { data.set_len(tot) };
+        let dp = SendPtr(data.as_mut_ptr());
+        let off_ref = &off;
+        par_for(m, threads, 512, |_, i| {
+            let k = keys[i] as usize;
+            let s0 = self.off[k];
+            let l = self.off[k + 1] - s0;
+            let dp = &dp;
+            unsafe {
+                std::ptr::copy_nonoverlapping(self.data.as_ptr().add(s0), dp.0.add(off_ref[i]), l);
+            }
+        });
+        Lookup { data, off }
+    }
 }
 
 pub struct MaskOpts<'a> {
@@ -52,105 +82,310 @@ pub fn build_lookup(t: &SeqDb, m: &MaskOpts, threads: usize) -> (Lookup, usize) 
     for i in 0..n {
         off.push(off[i] + t.len[i] as usize);
     }
-    let mut data = vec![0u8; off[n]];
-    let dp = crate::util::SendPtr(data.as_mut_ptr());
-    let masked = std::sync::atomic::AtomicUsize::new(0);
-    let bufs: Vec<std::sync::Mutex<Vec<f32>>> = (0..threads.max(1)).map(|_| std::sync::Mutex::new(Vec::new())).collect();
-    crate::util::par_for(n, threads, 64, |th, i| {
-        let dp = &dp;
-        // SAFETY: target ranges are disjoint.
-        let dst = unsafe { std::slice::from_raw_parts_mut(dp.0.add(off[i]), off[i + 1] - off[i]) };
-        dst.copy_from_slice(t.seq(i));
-        let mut cnt = 0;
-        if m.tantan {
-            let mut buf = bufs[th].lock().unwrap();
-            cnt += tantan::mask(dst, m.lr, m.min_prob, &mut buf);
-        }
-        if m.lower_case {
-            for (c, &r) in dst.iter_mut().zip(t.raw_seq(i)) {
-                if r.is_ascii_lowercase() {
-                    *c = X;
-                    cnt += 1;
+    let tot = off[n];
+    let mut data: Vec<u8> = Vec::with_capacity(tot);
+    // SAFETY: every byte in 0..tot is copied from `t.seq(i)` below.
+    unsafe { data.set_len(tot) };
+    let dp = SendPtr(data.as_mut_ptr());
+    let masked = AtomicUsize::new(0);
+    let threads = threads.max(1).min(n.max(1));
+    let next = AtomicUsize::new(0);
+    let off_ref = &off;
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            let dp = &dp;
+            let masked = &masked;
+            let next = &next;
+            s.spawn(move || {
+                let mut buf = Vec::new();
+                let mut scale = Vec::new();
+                let mut local_masked = 0usize;
+                loop {
+                    let start = next.fetch_add(64, Ordering::Relaxed);
+                    if start >= n {
+                        break;
+                    }
+                    let end = (start + 64).min(n);
+                    for i in start..end {
+                        // SAFETY: target ranges are disjoint.
+                        let dst = unsafe { std::slice::from_raw_parts_mut(dp.0.add(off_ref[i]), off_ref[i + 1] - off_ref[i]) };
+                        dst.copy_from_slice(t.seq(i));
+                        if m.tantan {
+                            local_masked += tantan::mask_ws(dst, m.lr, m.min_prob, &mut buf, &mut scale);
+                        }
+                        if m.lower_case {
+                            for (c, &r) in dst.iter_mut().zip(t.raw_seq(i)) {
+                                if r.is_ascii_lowercase() {
+                                    *c = X;
+                                    local_masked += 1;
+                                }
+                            }
+                        }
+                    }
                 }
-            }
+                masked.fetch_add(local_masked, Ordering::Relaxed);
+            });
         }
-        masked.fetch_add(cnt, Ordering::Relaxed);
     });
     (Lookup { data, off }, masked.into_inner())
 }
 
-/// Unique k-mers of one (masked) target: (k-mer index, first position), sorted by k-mer.
-fn target_kmers(seq: &[u8], pat: &[usize], span: usize, thr: i32, id_score: &[i8; ALPH], out: &mut Vec<(u32, u16)>) {
+/// Extract unique `(kmer << 16 | first_pos)` for one (masked) target, sorted by k-mer.
+#[inline]
+fn target_kmers_packed(seq: &[u8], pat: &[usize], span: usize, thr: i32, id_score: &[i8; ALPH], out: &mut Vec<u64>) {
     out.clear();
-    if seq.len() < span {
+    let slen = seq.len();
+    if slen < span {
         return;
     }
-    let mut kmer = [0u8; 8];
-    for start in 0..=seq.len() - span {
-        let mut has_x = false;
-        let mut score = 0i32;
-        for (d, &p) in pat.iter().enumerate() {
-            let c = seq[start + p];
-            has_x |= c == X;
-            kmer[d] = c;
-            score += id_score[c as usize] as i32;
+    let last = slen - span;
+    if pat.len() == 6 {
+        let (p0, p1, p2, p3, p4, p5) = (pat[0], pat[1], pat[2], pat[3], pat[4], pat[5]);
+        for start in 0..=last {
+            // SAFETY: start + p_i < start + span <= slen.
+            unsafe {
+                let c0 = *seq.get_unchecked(start + p0);
+                let c1 = *seq.get_unchecked(start + p1);
+                let c2 = *seq.get_unchecked(start + p2);
+                let c3 = *seq.get_unchecked(start + p3);
+                let c4 = *seq.get_unchecked(start + p4);
+                let c5 = *seq.get_unchecked(start + p5);
+                if c0 == X || c1 == X || c2 == X || c3 == X || c4 == X || c5 == X {
+                    continue;
+                }
+                if thr > 0 {
+                    let sc = *id_score.get_unchecked(c0 as usize) as i32
+                        + *id_score.get_unchecked(c1 as usize) as i32
+                        + *id_score.get_unchecked(c2 as usize) as i32
+                        + *id_score.get_unchecked(c3 as usize) as i32
+                        + *id_score.get_unchecked(c4 as usize) as i32
+                        + *id_score.get_unchecked(c5 as usize) as i32;
+                    if sc < thr {
+                        continue;
+                    }
+                }
+                let km = (c0 as u64)
+                    + 20 * ((c1 as u64)
+                        + 20 * ((c2 as u64)
+                            + 20 * ((c3 as u64) + 20 * ((c4 as u64) + 20 * (c5 as u64)))));
+                out.push((km << 16) | (start as u16 as u64));
+            }
         }
-        if has_x || (thr > 0 && score < thr) {
-            continue;
+    } else {
+        let mut kmer = [0u8; 8];
+        for start in 0..=last {
+            let mut has_x = false;
+            let mut score = 0i32;
+            for (d, &p) in pat.iter().enumerate() {
+                let c = seq[start + p];
+                has_x |= c == X;
+                kmer[d] = c;
+                score += id_score[c as usize] as i32;
+            }
+            if has_x || (thr > 0 && score < thr) {
+                continue;
+            }
+            let km = kmer_index(&kmer[..pat.len()]) as u64;
+            out.push((km << 16) | (start as u16 as u64));
         }
-        out.push((kmer_index(&kmer[..pat.len()]) as u32, start as u16));
     }
     out.sort_unstable();
-    out.dedup_by_key(|e| e.0);
+    out.dedup_by_key(|x| *x >> 16);
+}
+
+/// Compact 8-byte record when `n < (1 << 30)` and `bshift <= 18`:
+/// `(seq << 34) | (pos << 18) | km_lo`.
+#[inline]
+fn pack_rec(seq: u32, pos: u16, km_lo: u32) -> u64 {
+    ((seq as u64) << 34) | ((pos as u64) << 18) | (km_lo as u64)
 }
 
 pub fn build_table(lookup: &Lookup, n: usize, k: usize, pat: &[usize], span: usize, thr: i32, diag: &[i8; ALPH], threads: usize) -> KmerTable {
     let tsize = pow20(k);
-    let counts: Vec<AtomicU32> = (0..tsize + 1).map(|_| AtomicU32::new(0)).collect();
-    let bufs: Vec<std::sync::Mutex<Vec<(u32, u16)>>> = (0..threads.max(1)).map(|_| std::sync::Mutex::new(Vec::new())).collect();
-    crate::util::par_for(n, threads, 64, |th, i| {
-        let mut b = bufs[th].lock().unwrap();
-        target_kmers(lookup.get(i), pat, span, thr, diag, &mut b);
-        for &(km, _) in b.iter() {
-            counts[km as usize].fetch_add(1, Ordering::Relaxed);
+    let threads = threads.max(1).min(n.max(1));
+
+    // Choose MSD shift so bucket count <= 256 and `bshift <= 18` for k <= 6 (L2/L3-resident counts).
+    // For k=5 (3.2M): bshift=14 -> 196 buckets of 16,384 (64 KB counts).
+    // For k=6 (64M):  bshift=18 -> 245 buckets of 262,144 (1 MB counts).
+    // For k=7 (1.28B): bshift=23 -> 153 buckets of 8.39M (fallback path).
+    if k <= 6 && n < (1 << 30) {
+        let bshift: u32 = if k == 5 { 14 } else { 18 };
+        let bmask: u32 = (1u32 << bshift) - 1;
+        let blen: usize = 1usize << bshift;
+        let nb: usize = tsize.div_ceil(blen);
+
+        // Phase 1: Parallel single-pass extraction over contiguous sequence ranges per thread!
+        // Because thread `t` processes `lo..hi` in ascending `seq` order, each thread's bucket
+        // vectors are ALREADY sorted by ascending `seq`.
+        let per = n.div_ceil(threads);
+        let mut t_buckets: Vec<Vec<Vec<u64>>> = (0..threads)
+            .map(|_| (0..nb).map(|_| Vec::new()).collect())
+            .collect();
+
+        std::thread::scope(|s| {
+            for (t, buckets) in t_buckets.iter_mut().enumerate() {
+                let lo = (t * per).min(n);
+                let hi = ((t + 1) * per).min(n);
+                s.spawn(move || {
+                    let mut tmp: Vec<u64> = Vec::with_capacity(1024);
+                    for seq in lo..hi {
+                        target_kmers_packed(lookup.get(seq), pat, span, thr, diag, &mut tmp);
+                        let seq32 = seq as u32;
+                        for &kv in &tmp {
+                            let km = (kv >> 16) as u32;
+                            let pos = kv as u16;
+                            let b = (km >> bshift) as usize;
+                            buckets[b].push(pack_rec(seq32, pos, km & bmask));
+                        }
+                    }
+                });
+            }
+        });
+
+        // Compute prefix sums of bucket totals -> exact entry slice [b_off[b]..b_off[b+1]] per bucket.
+        let mut b_off = vec![0usize; nb + 1];
+        let mut total = 0usize;
+        for b in 0..nb {
+            b_off[b] = total;
+            for t in 0..threads {
+                total += t_buckets[t][b].len();
+            }
+        }
+        b_off[nb] = total;
+        assert!(total < u32::MAX as usize, "prefilter index exceeds 2^32 entries; target splitting is not supported");
+
+        let mut offsets: Vec<u32> = Vec::with_capacity(tsize + 1);
+        // SAFETY: every offset 0..=tsize is written once below.
+        unsafe { offsets.set_len(tsize + 1) };
+        offsets[tsize] = total as u32;
+
+        let mut entries: Vec<Entry> = Vec::with_capacity(total);
+        // SAFETY: every entry 0..total is written once below.
+        unsafe { entries.set_len(total) };
+
+        let op = SendPtr(offsets.as_mut_ptr());
+        let ep = SendPtr(entries.as_mut_ptr());
+        let tb_ref = &t_buckets;
+        let bo_ref = &b_off;
+
+        // Phase 2: Parallel per-bucket L2-resident counting sort in thread order 0..threads.
+        // ZERO atomics, ZERO Phase-3 sort!
+        let next_b = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                let op = &op;
+                let ep = &ep;
+                let next_b = &next_b;
+                s.spawn(move || {
+                    let mut cnt = vec![0u32; blen];
+                    loop {
+                        let b = next_b.fetch_add(1, Ordering::Relaxed);
+                        if b >= nb {
+                            break;
+                        }
+                        let km_base = b * blen;
+                        let km_cnt = (tsize - km_base).min(blen);
+                        let base_entry = bo_ref[b] as u32;
+                        let end_entry = bo_ref[b + 1] as u32;
+                        if base_entry == end_entry {
+                            // Empty bucket: fill offsets directly.
+                            let dst = unsafe { std::slice::from_raw_parts_mut(op.0.add(km_base), km_cnt) };
+                            dst.fill(base_entry);
+                            continue;
+                        }
+                        cnt[..km_cnt].fill(0);
+                        for t in 0..threads {
+                            for &r in &tb_ref[t][b] {
+                                cnt[(r & bmask as u64) as usize] += 1;
+                            }
+                        }
+                        let mut sum = base_entry;
+                        let off_slice = unsafe { std::slice::from_raw_parts_mut(op.0.add(km_base), km_cnt) };
+                        for i in 0..km_cnt {
+                            let c = cnt[i];
+                            off_slice[i] = sum;
+                            cnt[i] = sum;
+                            sum += c;
+                        }
+                        for t in 0..threads {
+                            for &r in &tb_ref[t][b] {
+                                let lo = (r & bmask as u64) as usize;
+                                let slot = cnt[lo] as usize;
+                                cnt[lo] = (slot + 1) as u32;
+                                let seq = (r >> 34) as u32;
+                                let pos = ((r >> 18) & 0xFFFF) as u16;
+                                // SAFETY: disjoint slots across buckets and within bucket by prefix sum.
+                                unsafe { *ep.0.add(slot) = Entry { seq, pos } };
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        drop(t_buckets);
+        return KmerTable { offsets, entries, masked_residues: 0 };
+    }
+
+    // Fallback for k == 7 or n >= 2^30 (rare): single-pass flat collection + atomic scatter.
+    let counts: Vec<std::sync::atomic::AtomicU32> = (0..tsize + 1).map(|_| std::sync::atomic::AtomicU32::new(0)).collect();
+    let per = n.div_ceil(threads);
+    let mut t_vecs: Vec<Vec<(u32, u32, u16)>> = (0..threads).map(|_| Vec::new()).collect();
+    std::thread::scope(|s| {
+        for (t, tv) in t_vecs.iter_mut().enumerate() {
+            let lo = (t * per).min(n);
+            let hi = ((t + 1) * per).min(n);
+            let counts = &counts;
+            s.spawn(move || {
+                let mut tmp: Vec<u64> = Vec::with_capacity(1024);
+                for seq in lo..hi {
+                    target_kmers_packed(lookup.get(seq), pat, span, thr, diag, &mut tmp);
+                    let seq32 = seq as u32;
+                    for &kv in &tmp {
+                        let km = (kv >> 16) as u32;
+                        let pos = kv as u16;
+                        counts[km as usize].fetch_add(1, Ordering::Relaxed);
+                        tv.push((km, seq32, pos));
+                    }
+                }
+            });
         }
     });
     let mut total: u64 = 0;
     for c in counts.iter() {
         let v = c.load(Ordering::Relaxed) as u64;
-        c.store(total.try_into().expect("prefilter index exceeds 2^32 entries; target splitting is not supported"), Ordering::Relaxed);
+        c.store(total.try_into().expect("prefilter index exceeds 2^32 entries"), Ordering::Relaxed);
         total += v;
     }
     let total: usize = total.try_into().unwrap();
-    assert!(total < u32::MAX as usize, "prefilter index exceeds 2^32 entries; target splitting is not supported");
     let mut entries = vec![Entry::default(); total];
-    let ep = crate::util::SendPtr(entries.as_mut_ptr());
-    crate::util::par_for(n, threads, 64, |th, i| {
-        let ep = &ep;
-        let mut b = bufs[th].lock().unwrap();
-        target_kmers(lookup.get(i), pat, span, thr, diag, &mut b);
-        for &(km, pos) in b.iter() {
-            let slot = counts[km as usize].fetch_add(1, Ordering::Relaxed) as usize;
-            // SAFETY: each slot is handed out exactly once by the atomic cursor.
-            unsafe { *ep.0.add(slot) = Entry { seq: i as u32, pos } };
+    let ep = SendPtr(entries.as_mut_ptr());
+    std::thread::scope(|s| {
+        for tv in &t_vecs {
+            let ep = &ep;
+            let counts = &counts;
+            s.spawn(move || {
+                for &(km, seq, pos) in tv {
+                    let slot = counts[km as usize].fetch_add(1, Ordering::Relaxed) as usize;
+                    unsafe { *ep.0.add(slot) = Entry { seq, pos } };
+                }
+            });
         }
     });
-    // cursors now hold list ends; shift to starts
     let mut offsets: Vec<u32> = Vec::with_capacity(tsize + 1);
     offsets.push(0);
     for c in counts.iter().take(tsize) {
         offsets.push(c.load(Ordering::Relaxed));
     }
     drop(counts);
+    drop(t_vecs);
     let chunk = 1 << 14;
     let nchunks = tsize.div_ceil(chunk);
-    let ep = crate::util::SendPtr(entries.as_mut_ptr());
-    crate::util::par_for(nchunks, threads, 1, |_, c| {
+    let ep = SendPtr(entries.as_mut_ptr());
+    par_for(nchunks, threads, 1, |_, c| {
         let ep = &ep;
         for km in c * chunk..((c + 1) * chunk).min(tsize) {
             let (a, b) = (offsets[km] as usize, offsets[km + 1] as usize);
             if b - a > 1 {
-                // SAFETY: k-mer lists are disjoint.
                 let list = unsafe { std::slice::from_raw_parts_mut(ep.0.add(a), b - a) };
                 list.sort_unstable_by_key(|e| e.seq);
             }

@@ -644,6 +644,9 @@ pub fn align_subset_for_clust(
     }
     active.sort_unstable_by(|a, b| b.0.cmp(&a.0));
     let prof = crate::util::prof_enabled();
+    if prof {
+        sw::prof_reset();
+    }
     let out_ptr = SendPtr(out.as_mut_ptr());
     let next = AtomicUsize::new(0);
     let na = active.len();
@@ -692,14 +695,20 @@ pub fn align_subset_for_clust(
             sum += v;
         }
         let total_cells: u64 = active.iter().map(|x| x.0).sum();
+        let fb = sw::PROF_FWD_BYTE_NS.load(Ordering::Relaxed) as f64 / 1e9;
+        let fw = sw::PROF_FWD_WORD_NS.load(Ordering::Relaxed) as f64 / 1e9;
+        let rv = sw::PROF_REV_NS.load(Ordering::Relaxed) as f64 / 1e9;
+        let ba = sw::PROF_BANDED_NS.load(Ordering::Relaxed) as f64 / 1e9;
+        let cb = sw::PROF_CNT_BYTE.load(Ordering::Relaxed);
+        let cw = sw::PROF_CNT_WORD.load(Ordering::Relaxed);
+        let cr = sw::PROF_CNT_REV.load(Ordering::Relaxed);
+        let cba = sw::PROF_CNT_BANDED.load(Ordering::Relaxed);
         eprintln!(
-            "  [prof align] active={} total_cells={:.2}G top_q_cells={:.2}M | thread min={:.3}s avg={:.3}s max={:.3}s",
+            "  [prof align] active={} total_cells={:.2}G | thr_avg={:.3}s | cpu_s: fbyte={:.2}({cb}) fword={:.2}({cw}) rev={:.2}({cr}) band={:.2}({cba})",
             na,
             total_cells as f64 / 1e9,
-            active[0].0 as f64 / 1e6,
-            mn,
             sum / threads as f64,
-            mx
+            fb, fw, rv, ba
         );
     }
     out

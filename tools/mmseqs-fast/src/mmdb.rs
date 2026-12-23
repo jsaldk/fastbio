@@ -204,7 +204,7 @@ mod tests {
     fn roundtrip_seq_db() {
         let m = SubMatrix::blosum62(2.0, 0.0);
         let db = SeqDb::parse_fasta(b">sp|P1|A one\nACDE\n>q2\nWWY\n", &m).unwrap();
-        let base = std::env::var("TMPDIR").unwrap_or_else(|_| "/var/tmp".into());
+        let base = std::env::temp_dir().to_string_lossy().into_owned();
         let dir = std::path::Path::new(&base).join(format!("mmsf_mmdb_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("db").to_string_lossy().to_string();

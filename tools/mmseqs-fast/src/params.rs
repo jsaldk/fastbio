@@ -48,6 +48,9 @@ pub struct Params {
     pub rescore_mode: u8,
     pub filter_hits: bool,
     pub hash_shift: u32,
+    // linsearch
+    pub pick_n_sim_kmer: usize,
+    pub result_direction: u8,
     // output
     pub format_mode: u8,
     pub format_output: Option<String>,
@@ -96,6 +99,8 @@ impl Default for Params {
             rescore_mode: 0,
             filter_hits: false,
             hash_shift: 67,
+            pick_n_sim_kmer: 1,
+            result_direction: 1,
             format_mode: 0,
             format_output: None,
         }
@@ -106,5 +111,27 @@ impl Params {
     /// Defaults applied by `mmseqs easy-search` on top of the global defaults.
     pub fn easy_search() -> Self {
         Params { sensitivity: 5.7, alignment_mode: 3, ..Default::default() }
+    }
+
+    /// Defaults applied by `mmseqs easy-linsearch` (contiguous reduced-alphabet k-mers,
+    /// BLOSUM62 reduced alphabet 13, alignment_mode 3).
+    pub fn easy_linsearch() -> Self {
+        Params {
+            alignment_mode: 3,
+            spaced_kmer: false,
+            mask: false,
+            kmer_size: 0,
+            kmer_per_seq: 21,
+            kmer_per_seq_scale: 0.0,
+            hash_shift: 67,
+            pick_n_sim_kmer: 1,
+            result_direction: 1,
+            ..Default::default()
+        }
+    }
+
+    /// Defaults applied by `mmseqs linsearch` (matches `easy-linsearch`: exact seq_id & parity).
+    pub fn linsearch() -> Self {
+        Self::easy_linsearch()
     }
 }

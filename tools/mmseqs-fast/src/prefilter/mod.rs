@@ -13,7 +13,9 @@ pub mod tantan;
 use crate::matrix::{SubMatrix, ALPH, BLOSUM62_OUT, VTML80_OUT};
 use crate::params::Params;
 use crate::seqdb::SeqDb;
-use std::sync::Mutex;
+use crate::util::SendPtr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 /// One prefilter result line as written by `mmseqs prefilter`: target key, score, diagonal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,35 +114,74 @@ pub struct PrefilterIndex {
     pub masked_residues: usize,
     pub kmer_mat: SubMatrix,
     pub ungapped_mat: SubMatrix,
-    pub three: kmer::ExtMatrix,
-    pub two: kmer::ExtMatrix,
+    pub three: Arc<kmer::ExtMatrix>,
+    pub two: Arc<kmer::ExtMatrix>,
     pub table: index::KmerTable,
     pub lookup: index::Lookup,
 }
 
 impl PrefilterIndex {
     pub fn build(t: &SeqDb, p: &Params, o: &PrefOpts) -> PrefilterIndex {
-        assert!(p.prefilter_mode == 0, "only the k-mer prefilter (--prefilter-mode 0) is implemented");
+        let prof = crate::util::prof_enabled();
+        let t0 = std::time::Instant::now();
         let threads = p.threads.max(1);
-        let n = t.n();
-        assert!(n > 0, "prefilter: empty target database");
-        assert!(n < u32::MAX as usize, "prefilter: too many target sequences");
-        let k = if p.kmer_size == 0 { auto_kmer_size(t.total_residues()) } else { p.kmer_size };
-        let (pat, span) = kmer::pattern(k, p.spaced_kmer);
-        let kmer_thr = kmer_threshold(p.sensitivity, k);
         let kmer_mat = SubMatrix::vtml80(8.0, -0.2);
-        let ungapped_mat = SubMatrix::blosum62(2.0, -0.2);
         let lr = tantan::likelihood_ratios(&kmer_mat, VTML80_OUT);
         let mopts = index::MaskOpts { tantan: p.mask, lower_case: p.mask_lower_case, min_prob: p.mask_prob, lr: &lr };
         let (lookup, masked_residues) = index::build_lookup(t, &mopts, threads);
+        let t_mask = t0.elapsed().as_secs_f64();
+        Self::build_from_lookup(lookup, masked_residues, t.n(), t.total_residues(), p, o, kmer_mat, prof, t0, t_mask)
+    }
+
+    /// Build a prefilter index reusing an already-masked `Lookup` (avoids redundant tantan passes
+    /// across cascaded clustering steps).
+    pub fn build_with_lookup(lookup: index::Lookup, n: usize, total_residues: usize, p: &Params, o: &PrefOpts) -> PrefilterIndex {
+        let prof = crate::util::prof_enabled();
+        let t0 = std::time::Instant::now();
+        let kmer_mat = SubMatrix::vtml80(8.0, -0.2);
+        Self::build_from_lookup(lookup, 0, n, total_residues, p, o, kmer_mat, prof, t0, 0.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_from_lookup(
+        lookup: index::Lookup,
+        masked_residues: usize,
+        n: usize,
+        total_residues: usize,
+        p: &Params,
+        o: &PrefOpts,
+        kmer_mat: SubMatrix,
+        prof: bool,
+        t0: std::time::Instant,
+        t_mask: f64,
+    ) -> PrefilterIndex {
+        assert!(p.prefilter_mode == 0, "only the k-mer prefilter (--prefilter-mode 0) is implemented");
+        let threads = p.threads.max(1);
+        assert!(n > 0, "prefilter: empty target database");
+        assert!(n < u32::MAX as usize, "prefilter: too many target sequences");
+        let k = if p.kmer_size == 0 { auto_kmer_size(total_residues) } else { p.kmer_size };
+        let (pat, span) = kmer::pattern(k, p.spaced_kmer);
+        let kmer_thr = kmer_threshold(p.sensitivity, k);
+        let ungapped_mat = SubMatrix::blosum62(2.0, -0.2);
         let mut diag = [0i8; ALPH];
         for (a, d) in diag.iter_mut().enumerate() {
             *d = kmer_mat.sub[a][a] as i8;
         }
         let local_thr = if p.exact_kmer_matching { 0 } else { kmer_thr };
         let table = index::build_table(&lookup, n, k, &pat, span, local_thr, &diag, threads);
-        let three = kmer::ExtMatrix::new(&kmer_mat, 3, threads);
-        let two = kmer::ExtMatrix::new(&kmer_mat, 2, threads);
+        let t_tab = t0.elapsed().as_secs_f64();
+        let (three, two) = kmer::cached_vtml80_ext(&kmer_mat, threads);
+        let t_ext = t0.elapsed().as_secs_f64();
+        if prof {
+            eprintln!(
+                "  [prof pref_build] n={n} k={k} mask={:.3}s table={:.3}s (entries={}) ext={:.3}s total={:.3}s",
+                t_mask,
+                t_tab - t_mask,
+                table.entries.len(),
+                t_ext - t_tab,
+                t_ext
+            );
+        }
         let bc = bin_count(n);
         let _ = BLOSUM62_OUT;
         PrefilterIndex {
@@ -185,22 +226,50 @@ impl PrefilterIndex {
     /// Search queries `range` of `q`. With `identity`, query i is reported against target i
     /// first (upstream `sameQTDB` / `--add-self-matches`).
     pub fn search(&self, q: &SeqDb, range: std::ops::Range<usize>, identity: bool) -> Vec<Vec<PrefHit>> {
+        let prof = crate::util::prof_enabled();
+        let ts0 = std::time::Instant::now();
         let nq = range.len();
-        let ws: Vec<Mutex<Option<matcher::Workspace>>> = (0..self.threads).map(|_| Mutex::new(None)).collect();
         let cov_filter = self.cov > 0.0 && matches!(self.cov_mode, 0 | 2 | 5);
-        crate::util::par_map(nq, self.threads, 4, |th, j| {
-            let qi = range.start + j;
-            let mut guard = ws[th].lock().unwrap();
-            let w = guard.get_or_insert_with(|| matcher::Workspace::new(self));
-            let id = if identity && qi < self.n_targets { Some(qi as u32) } else { None };
-            w.match_query(q.seq(qi), id);
-            let qlen = q.len[qi] as f32;
-            w.out
-                .iter()
-                .filter(|h| !cov_filter || self.can_be_covered(qlen, self.lookup.get(h.id as usize).len() as f32))
-                .map(|h| PrefHit { target: h.id, score: h.score, diag: h.diag as i16 as i32 })
-                .collect()
-        })
+        let mut res: Vec<Vec<PrefHit>> = vec![Vec::new(); nq];
+        let threads = self.threads.max(1).min(nq.max(1));
+        let res_ptr = SendPtr(res.as_mut_ptr());
+        let next = AtomicUsize::new(0);
+        let chunk = if nq >= 4096 { 16 } else { 4 };
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                let res_ptr = &res_ptr;
+                let next = &next;
+                s.spawn(move || {
+                    let mut w = matcher::Workspace::new(self);
+                    loop {
+                        let start = next.fetch_add(chunk, Ordering::Relaxed);
+                        if start >= nq {
+                            break;
+                        }
+                        let end = (start + chunk).min(nq);
+                        for j in start..end {
+                            let qi = range.start + j;
+                            let id = if identity && qi < self.n_targets { Some(qi as u32) } else { None };
+                            w.match_query(q.seq(qi), id);
+                            let qlen = q.len[qi] as f32;
+                            let hits: Vec<PrefHit> = w
+                                .out
+                                .iter()
+                                .filter(|h| !cov_filter || self.can_be_covered(qlen, self.lookup.get(h.id as usize).len() as f32))
+                                .map(|h| PrefHit { target: h.id, score: h.score, diag: h.diag as i16 as i32 })
+                                .collect();
+                            // SAFETY: disjoint indices written once.
+                            unsafe { *res_ptr.0.add(j) = hits };
+                        }
+                    }
+                });
+            }
+        });
+        if prof {
+            let nh: usize = res.iter().map(|v| v.len()).sum();
+            eprintln!("  [prof pref_search] nq={nq} diag={} hits={nh} time={:.3}s", self.diag_score, ts0.elapsed().as_secs_f64());
+        }
+        res
     }
 }
 

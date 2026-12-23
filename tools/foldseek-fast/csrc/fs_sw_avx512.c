@@ -1,0 +1,286 @@
+/* AVX-512BW/VL kernels for foldseek-fast:
+ * 1. Striped 64 x u8 ungapped diagonal prefilter scorer (3Di alphabet).
+ * 2. Striped 32 x i16 Gotoh Smith-Waterman supporting both 3Di-only and dual-alphabet (3Di + AA). */
+#include <immintrin.h>
+#include <stdint.h>
+#include <string.h>
+
+#define ALPH 21
+#define VL_U8 64
+#define VL_I16 32
+
+typedef struct {
+    int32_t score;
+    int32_t db_end;
+    int32_t q_end;
+} fs_sw_end;
+
+static inline uint8_t *align64(uint8_t *p) {
+    return (uint8_t *)(((uintptr_t)p + 63) & ~(uintptr_t)63);
+}
+
+static inline __m512i shl_b1_512(__m512i a) {
+    __m512i up16 = _mm512_alignr_epi64(a, _mm512_setzero_si512(), 6);
+    return _mm512_alignr_epi8(a, up16, 15);
+}
+
+static inline int hmax_u8_512(__m512i v) {
+    __m256i y = _mm256_max_epu8(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64(v, 1));
+    __m128i m = _mm_max_epu8(_mm256_castsi256_si128(y), _mm256_extracti128_si256(y, 1));
+    m = _mm_max_epu8(m, _mm_srli_si128(m, 8));
+    m = _mm_max_epu8(m, _mm_srli_si128(m, 4));
+    m = _mm_max_epu8(m, _mm_srli_si128(m, 2));
+    m = _mm_max_epu8(m, _mm_srli_si128(m, 1));
+    return _mm_cvtsi128_si32(m) & 0xff;
+}
+
+static inline int hmax_i16_512(__m512i v) {
+    __m256i y = _mm256_max_epi16(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64(v, 1));
+    __m128i m = _mm_max_epi16(_mm256_castsi256_si128(y), _mm256_extracti128_si256(y, 1));
+    m = _mm_max_epi16(m, _mm_srli_si128(m, 8));
+    m = _mm_max_epi16(m, _mm_srli_si128(m, 4));
+    m = _mm_max_epi16(m, _mm_srli_si128(m, 2));
+    return (int16_t)(_mm_cvtsi128_si32(m) & 0xffff);
+}
+
+/* ==================== Ungapped 3Di Prefilter (AVX-512 64 x u8) ==================== */
+
+void fs_ungapped_profile_avx512(const uint8_t *lin, int len, uint8_t bias, uint8_t *out) {
+    int W = (len + VL_U8 - 1) / VL_U8;
+    if (W < 1) W = 1;
+    uint8_t *o = align64(out);
+    for (int r = 0; r < ALPH; r++)
+        for (int i = 0; i < W; i++)
+            for (int k = 0; k < VL_U8; k++) {
+                int pos = k * W + i;
+                *o++ = pos < len ? lin[(size_t)r * len + pos] : bias;
+            }
+}
+
+#define DEF_UNGAPPED_512(WW)                                                               \
+    static int u512_w##WW(const __m512i *prof, __m512i vb, const uint8_t *t, int n) {      \
+        __m512i H[WW];                                                                     \
+        for (int i = 0; i < WW; i++) H[i] = _mm512_setzero_si512();                        \
+        __m512i M = _mm512_setzero_si512();                                                \
+        for (int j = 0; j < n; j++) {                                                      \
+            const __m512i *p = prof + (size_t)t[j] * WW;                                   \
+            __m512i S = shl_b1_512(H[WW - 1]);                                             \
+            for (int i = WW - 1; i > 0; i--) {                                             \
+                __m512i x = _mm512_subs_epu8(_mm512_adds_epu8(H[i - 1], _mm512_load_si512(p + i)), vb); \
+                H[i] = x;                                                                  \
+                M = _mm512_max_epu8(M, x);                                                 \
+            }                                                                              \
+            __m512i x = _mm512_subs_epu8(_mm512_adds_epu8(S, _mm512_load_si512(p)), vb);   \
+            H[0] = x;                                                                      \
+            M = _mm512_max_epu8(M, x);                                                     \
+        }                                                                                  \
+        return hmax_u8_512(M);                                                             \
+    }
+DEF_UNGAPPED_512(1)
+DEF_UNGAPPED_512(2)
+DEF_UNGAPPED_512(3)
+DEF_UNGAPPED_512(4)
+DEF_UNGAPPED_512(5)
+DEF_UNGAPPED_512(6)
+DEF_UNGAPPED_512(7)
+DEF_UNGAPPED_512(8)
+DEF_UNGAPPED_512(9)
+DEF_UNGAPPED_512(10)
+DEF_UNGAPPED_512(11)
+DEF_UNGAPPED_512(12)
+DEF_UNGAPPED_512(13)
+DEF_UNGAPPED_512(14)
+DEF_UNGAPPED_512(15)
+DEF_UNGAPPED_512(16)
+
+static int u512_generic(const __m512i *prof, int W, __m512i vb, const uint8_t *t, int n, __m512i *a, __m512i *b) {
+    __m512i M = _mm512_setzero_si512();
+    __m512i *cur = a, *prev = b;
+    memset(cur, 0, (size_t)W * sizeof(__m512i));
+    memset(prev, 0, (size_t)W * sizeof(__m512i));
+    for (int j = 0; j < n; j++) {
+        const __m512i *p = prof + (size_t)t[j] * W;
+        __m512i S = shl_b1_512(_mm512_load_si512(cur + W - 1));
+        __m512i *tmp = prev; prev = cur; cur = tmp;
+        for (int i = 0; i < W; i++) {
+            S = _mm512_subs_epu8(_mm512_adds_epu8(S, _mm512_load_si512(p + i)), vb);
+            _mm512_store_si512(cur + i, S);
+            M = _mm512_max_epu8(M, S);
+            S = _mm512_load_si512(prev + i);
+        }
+    }
+    return hmax_u8_512(M);
+}
+
+int fs_ungapped_score_avx512(const uint8_t *prof_raw, int len, uint8_t bias, const uint8_t *t, int n, uint8_t *work) {
+    int W = (len + VL_U8 - 1) / VL_U8;
+    if (W < 1) W = 1;
+    const __m512i *prof = (const __m512i *)align64((uint8_t *)prof_raw);
+    __m512i vb = _mm512_set1_epi8((char)bias);
+    switch (W) {
+    case 1: return u512_w1(prof, vb, t, n);
+    case 2: return u512_w2(prof, vb, t, n);
+    case 3: return u512_w3(prof, vb, t, n);
+    case 4: return u512_w4(prof, vb, t, n);
+    case 5: return u512_w5(prof, vb, t, n);
+    case 6: return u512_w6(prof, vb, t, n);
+    case 7: return u512_w7(prof, vb, t, n);
+    case 8: return u512_w8(prof, vb, t, n);
+    case 9: return u512_w9(prof, vb, t, n);
+    case 10: return u512_w10(prof, vb, t, n);
+    case 11: return u512_w11(prof, vb, t, n);
+    case 12: return u512_w12(prof, vb, t, n);
+    case 13: return u512_w13(prof, vb, t, n);
+    case 14: return u512_w14(prof, vb, t, n);
+    case 15: return u512_w15(prof, vb, t, n);
+    case 16: return u512_w16(prof, vb, t, n);
+    default: {
+        __m512i *a = (__m512i *)align64(work);
+        return u512_generic(prof, W, vb, t, n, a, a + W);
+    }
+    }
+}
+
+/* ==================== Dual-Alphabet 3Di+AA Gotoh SW (AVX-512 32 x i16) ==================== */
+
+static inline __m512i shl_i16_512(__m512i x, __m512i idx, __m512i zero) {
+    return _mm512_permutex2var_epi16(x, idx, zero);
+}
+
+static inline int32_t find_end_q_i16_512(const __m512i *pv, int32_t seg, int max, int32_t qlen) {
+    const __m512i vMax = _mm512_set1_epi16((short)max);
+    int32_t end_q = qlen - 1;
+    for (int32_t j = 0; j < seg; ++j) {
+        uint32_t mask = (uint32_t)_mm512_cmpeq_epi16_mask(_mm512_load_si512(pv + j), vMax);
+        while (mask) {
+            int lane = __builtin_ctz(mask);
+            int32_t cand = j + lane * seg;
+            if (cand < qlen && cand < end_q) end_q = cand;
+            mask &= mask - 1;
+        }
+    }
+    return end_q;
+}
+
+fs_sw_end fs_sw_word_avx512(
+    const uint8_t *db_ss,
+    const uint8_t *db_aa,
+    int32_t db_len,
+    int32_t rev,
+    const int16_t *prof_ss,
+    const int16_t *prof_aa,
+    int32_t qlen,
+    int32_t gap_open,
+    int32_t gap_extend,
+    int32_t terminate,
+    uint8_t *ws_raw
+) {
+    const int32_t seg = (qlen + VL_I16 - 1) / VL_I16;
+    __m512i *B0 = (__m512i *)align64(ws_raw);
+    __m512i *B1 = B0 + seg;
+    __m512i *B2 = B1 + seg;
+    __m512i *pvE = B2 + seg;
+    memset(B0, 0, (size_t)seg * 64);
+    memset(pvE, 0, (size_t)seg * 64);
+    __m512i *pvHLoad = B0;
+    __m512i *pvHBest = B0;
+    __m512i *pvHStore = B1;
+
+    static const int16_t IDX1[32]  = {32,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30};
+    static const int16_t IDX2[32]  = {32,32,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29};
+    static const int16_t IDX4[32]  = {32,32,32,32,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27};
+    static const int16_t IDX8[32]  = {32,32,32,32,32,32,32,32,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23};
+    static const int16_t IDX16[32] = {32,32,32,32,32,32,32,32,32,32,32,32,32,32,32,32,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
+
+    const __m512i vIdx1  = _mm512_loadu_si512((const void *)IDX1);
+    const __m512i vIdx2  = _mm512_loadu_si512((const void *)IDX2);
+    const __m512i vIdx4  = _mm512_loadu_si512((const void *)IDX4);
+    const __m512i vIdx8  = _mm512_loadu_si512((const void *)IDX8);
+    const __m512i vIdx16 = _mm512_loadu_si512((const void *)IDX16);
+
+    const __m512i vZero = _mm512_setzero_si512();
+    const __m512i vGapO = _mm512_set1_epi16((short)gap_open);
+    const __m512i vGapE = _mm512_set1_epi16((short)gap_extend);
+    int32_t w1 = seg * gap_extend; if (w1 > 32767) w1 = 32767;
+    int32_t w2 = w1 * 2; if (w2 > 32767) w2 = 32767;
+    int32_t w4 = w2 * 2; if (w4 > 32767) w4 = 32767;
+    int32_t w8 = w4 * 2; if (w8 > 32767) w8 = 32767;
+    int32_t w16 = w8 * 2; if (w16 > 32767) w16 = 32767;
+    const __m512i vWD1  = _mm512_set1_epi16((short)w1);
+    const __m512i vWD2  = _mm512_set1_epi16((short)w2);
+    const __m512i vWD4  = _mm512_set1_epi16((short)w4);
+    const __m512i vWD8  = _mm512_set1_epi16((short)w8);
+    const __m512i vWD16 = _mm512_set1_epi16((short)w16);
+
+    __m512i vMaxScore = vZero, vMaxMark = vZero;
+    int max = 0;
+    int32_t end_ref = -1;
+    const int dual = (prof_aa != NULL && db_aa != NULL);
+
+    for (int32_t kk = 0; kk < db_len; kk++) {
+        const int32_t i = rev ? db_len - 1 - kk : kk;
+        __m512i vF = vZero, vMaxColumn = vZero;
+        __m512i vH = shl_i16_512(_mm512_load_si512(pvHLoad + seg - 1), vIdx1, vZero);
+        const __m512i *vPs = (const __m512i *)(prof_ss + (size_t)db_ss[i] * seg * VL_I16);
+        const __m512i *vPa = dual ? (const __m512i *)(prof_aa + (size_t)db_aa[i] * seg * VL_I16) : NULL;
+
+        for (int32_t j = 0; j < seg; j++) {
+            __m512i sc = _mm512_loadu_si512((const void *)(vPs + j));
+            if (dual) sc = _mm512_adds_epi16(sc, _mm512_loadu_si512((const void *)(vPa + j)));
+            vH = _mm512_adds_epi16(vH, sc);
+            __m512i e = _mm512_load_si512(pvE + j);
+            vH = _mm512_max_epi16(vH, e);
+            vH = _mm512_max_epi16(vH, vF);
+            vH = _mm512_max_epi16(vH, vZero);
+            vMaxColumn = _mm512_max_epi16(vMaxColumn, vH);
+            _mm512_store_si512(pvHStore + j, vH);
+            vH = _mm512_subs_epu16(vH, vGapO);
+            e = _mm512_subs_epu16(e, vGapE);
+            e = _mm512_max_epi16(e, vH);
+            _mm512_store_si512(pvE + j, e);
+            vF = _mm512_subs_epu16(vF, vGapE);
+            vF = _mm512_max_epi16(vF, vH);
+            vH = _mm512_load_si512(pvHLoad + j);
+        }
+
+        vF = shl_i16_512(vF, vIdx1, vZero);
+        if (_mm512_cmpneq_epi16_mask(vF, vZero)) {
+            vF = _mm512_max_epi16(vF, _mm512_subs_epu16(shl_i16_512(vF, vIdx1, vZero), vWD1));
+            vF = _mm512_max_epi16(vF, _mm512_subs_epu16(shl_i16_512(vF, vIdx2, vZero), vWD2));
+            vF = _mm512_max_epi16(vF, _mm512_subs_epu16(shl_i16_512(vF, vIdx4, vZero), vWD4));
+            vF = _mm512_max_epi16(vF, _mm512_subs_epu16(shl_i16_512(vF, vIdx8, vZero), vWD8));
+            vF = _mm512_max_epi16(vF, _mm512_subs_epu16(shl_i16_512(vF, vIdx16, vZero), vWD16));
+            for (int32_t j = 0; j < seg; ++j) {
+                vH = _mm512_load_si512(pvHStore + j);
+                vH = _mm512_max_epi16(vH, vF);
+                _mm512_store_si512(pvHStore + j, vH);
+                vMaxColumn = _mm512_max_epi16(vMaxColumn, vH);
+                vH = _mm512_subs_epu16(vH, vGapO);
+                vF = _mm512_subs_epu16(vF, vGapE);
+                if (!_mm512_cmpgt_epi16_mask(vF, vH)) break;
+            }
+        }
+
+        vMaxScore = _mm512_max_epi16(vMaxScore, vMaxColumn);
+        if (_mm512_cmpneq_epi16_mask(vMaxMark, vMaxScore)) {
+            vMaxMark = vMaxScore;
+            int temp = hmax_i16_512(vMaxScore);
+            if (temp > max) {
+                max = temp;
+                if (max >= 30000) {
+                    fs_sw_end ov = {-1, -1, -1};
+                    return ov;
+                }
+                end_ref = i;
+                pvHBest = pvHStore;
+            }
+        }
+        if (terminate >= 0 && max >= terminate) break;
+        pvHLoad = pvHStore;
+        pvHStore = (B0 != pvHLoad && B0 != pvHBest) ? B0 : ((B1 != pvHLoad && B1 != pvHBest) ? B1 : B2);
+    }
+
+    int32_t end_q = (max <= 0) ? (qlen - 1) : find_end_q_i16_512(pvHBest, seg, max, qlen);
+    fs_sw_end r = {max, end_ref, end_q};
+    return r;
+}

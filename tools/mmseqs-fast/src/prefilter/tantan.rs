@@ -161,23 +161,77 @@ unsafe fn probabilities_fma(seq: &[u8], lr: &[[f64; ALPH]; ALPH], out: &mut Vec<
     probabilities_impl(seq, lr, out)
 }
 
-pub fn probabilities(seq: &[u8], lr: &[[f64; ALPH]; ALPH], out: &mut Vec<f32>) {
+extern "C" {
+    fn mmsf_tantan_probs_avx2(
+        seq: *const u8,
+        n: i32,
+        lr: *const f64,
+        b2f: *const f64,
+        b2b: f64,
+        f2b: f64,
+        f2f0: f64,
+        scale: *mut f64,
+        out: *mut f32,
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+fn has_avx2_fma() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma"))
+}
+
+pub fn probabilities_ws(seq: &[u8], lr: &[[f64; ALPH]; ALPH], out: &mut Vec<f32>, scale: &mut Vec<f64>) {
+    let n = seq.len();
+    out.resize(n, 0.0);
     #[cfg(target_arch = "x86_64")]
     {
+        if has_avx2_fma() && n <= i32::MAX as usize {
+            let need_scale = n / SCALE_STEP + 1;
+            if scale.len() < need_scale {
+                scale.resize(need_scale, 0.0);
+            }
+            let c = consts();
+            unsafe {
+                mmsf_tantan_probs_avx2(
+                    seq.as_ptr(),
+                    n as i32,
+                    lr.as_ptr() as *const f64,
+                    c.b2f.as_ptr(),
+                    c.b2b,
+                    c.f2b,
+                    c.f2f0,
+                    scale.as_mut_ptr(),
+                    out.as_mut_ptr(),
+                );
+            }
+            return;
+        }
         if std::arch::is_x86_feature_detected!("fma") {
             // SAFETY: FMA support checked at runtime.
             return unsafe { probabilities_fma(seq, lr, out) };
         }
     }
+    let _ = scale;
     probabilities_impl(seq, lr, out)
+}
+
+pub fn probabilities(seq: &[u8], lr: &[[f64; ALPH]; ALPH], out: &mut Vec<f32>) {
+    let mut scale = Vec::new();
+    probabilities_ws(seq, lr, out, &mut scale);
 }
 
 /// Mask (set to X) every letter with repeat probability >= `min_prob`; returns masked count.
 pub fn mask(seq: &mut [u8], lr: &[[f64; ALPH]; ALPH], min_prob: f64, buf: &mut Vec<f32>) -> usize {
+    let mut scale = Vec::new();
+    mask_ws(seq, lr, min_prob, buf, &mut scale)
+}
+
+pub fn mask_ws(seq: &mut [u8], lr: &[[f64; ALPH]; ALPH], min_prob: f64, buf: &mut Vec<f32>, scale: &mut Vec<f64>) -> usize {
     if seq.is_empty() {
         return 0;
     }
-    probabilities(seq, lr, buf);
+    probabilities_ws(seq, lr, buf, scale);
     let mut masked = 0;
     for (c, &p) in seq.iter_mut().zip(buf.iter()) {
         if p as f64 >= min_prob {

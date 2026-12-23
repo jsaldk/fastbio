@@ -47,6 +47,9 @@ fn unsupported_options_exit_1() {
         &["easy-cluster", &fa, &out, &tmp, "--gap-open", "aa:9,nucl:5"],
         &["easy-linclust", &fa, &out, &tmp, "--gap-extend", "2"],
         &["easy-search", &fa, &fa, &out, &tmp, "--format-output", "query,taxid"],
+        &["easy-linsearch", &fa, &fa, &out, &tmp, "--pick-n-sim-kmer", "2"],
+        &["easy-linsearch", &fa, &fa, &out, &tmp, "--result-direction", "2"],
+        &["easy-linsearch", &fa, &fa, &out, &tmp, "--mask", "1"],
     ];
     for args in cases {
         let o = run(args);

@@ -74,13 +74,14 @@ pub fn read_inputs_threads(paths: &[String], m: &SubMatrix, shuffle: bool, threa
         order.extend((s..n).step_by(32));
     }
     let file_of = order.iter().map(|&i| file_of[i]).collect();
-    Ok((db.permuted(&order), file_of))
+    Ok((db.permuted_threads(&order, threads), file_of))
 }
 
 /// Which workflow a parameter set is checked for.
 #[derive(Clone, Copy, PartialEq)]
 enum Module {
     Search,
+    Linsearch,
     Linclust,
     Cluster,
 }
@@ -112,6 +113,20 @@ fn check_supported(p: &Params, m: Module) -> Result<(), String> {
                 kmer_prefilter(p)?;
             } else if p.prefilter_mode > 2 {
                 return Err(format!("--prefilter-mode {} is not supported (0, 1 or 2)", p.prefilter_mode));
+            }
+        }
+        Module::Linsearch => {
+            if p.pick_n_sim_kmer != 1 {
+                return Err(format!("--pick-n-sim-kmer {} is not supported (only 1)", p.pick_n_sim_kmer));
+            }
+            if p.result_direction > 1 {
+                return Err(format!("--result-direction {} is not supported (only 0 or 1)", p.result_direction));
+            }
+            if p.kmer_size > 30 {
+                return Err(format!("-k {} is not supported for linsearch (0 = auto, or <= 30)", p.kmer_size));
+            }
+            if p.mask {
+                return Err("--mask 1 is not supported for linsearch (use --mask 0)".into());
             }
         }
         Module::Linclust => {
@@ -165,10 +180,81 @@ pub fn run_prefilter(q: &SeqDb, t: &SeqDb, p: &Params, same_db: bool, log: &Log)
 pub fn run_search(q: &SeqDb, t: &SeqDb, p: &Params, same_db: bool, log: &Log) -> Vec<Vec<align::AlnHit>> {
     let pref = run_prefilter(q, t, p, same_db, log);
     let t0 = Instant::now();
-    let res = align::align_all(q, t, &pref, p, same_db);
+    let res = crate::linsearch::align_with_device(q, t, &pref, p, same_db, &align::AlignOpts::default());
     let hits: usize = res.iter().map(|v| v.len()).sum();
     log.info(&format!("align: {} hits in {:.3}s", hits, t0.elapsed().as_secs_f64()));
     res
+}
+
+pub fn easy_linsearch(args: &[String]) {
+    let parsed = cli::parse(args, Params::easy_linsearch()).unwrap_or_else(|e| die(e));
+    let pos = &parsed.positional;
+    if pos.len() < 4 {
+        die("usage: easy-linsearch <query.fasta[.gz]> [...] <target.fasta[.gz]|targetDB> <alignmentFile> <tmpDir> [options]".into());
+    }
+    let mut p = parsed.params;
+    p.threads = crate::util::effective_threads(p.threads);
+    check_supported(&p, Module::Linsearch).unwrap_or_else(|e| die(e));
+    if p.device == "gpu" && crate::gpu::gpu_available().is_none() {
+        die(format!(
+            "--device gpu requested but no usable CUDA GPU was found ({})",
+            crate::gpu::gpu_unavailable_reason().unwrap_or_default()
+        ));
+    }
+    let log = Log::new(p.verbosity);
+    if align::check_format(&p).unwrap_or_else(|e| die(e)) {
+        log.info("Alignment backtraces will be computed, since they were requested by output format.");
+        p.add_backtrace = true;
+    }
+    let tmp = &pos[pos.len() - 1];
+    let out = &pos[pos.len() - 2];
+    let target = &pos[pos.len() - 3];
+    let queries = &pos[..pos.len() - 3];
+    ensure_tmp(tmp);
+    let m = SubMatrix::blosum62(2.0, 0.0);
+    let (q, _) = read_inputs_threads(queries, &m, false, p.threads).unwrap_or_else(|e| die(e));
+    let (t, _) = read_inputs_threads(std::slice::from_ref(target), &m, false, p.threads).unwrap_or_else(|e| die(e));
+    log.info(&format!("read {} queries, {} targets ({} residues)", q.n(), t.n(), t.total_residues()));
+    let res = crate::linsearch::run_linsearch(&q, &t, &p, false, &log);
+    let t0 = Instant::now();
+    let f = std::fs::File::create(out).unwrap_or_else(|e| die(format!("cannot create {out}: {e}")));
+    let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
+    align::write_m8(&mut w, &q, &t, &res, &p).and_then(|_| w.flush()).unwrap_or_else(|e| die(format!("write {out}: {e}")));
+    log.info(&format!("convertalis: wrote {out} in {:.3}s", t0.elapsed().as_secs_f64()));
+}
+
+pub fn linsearch(args: &[String]) {
+    let parsed = cli::parse(args, Params::linsearch()).unwrap_or_else(|e| die(e));
+    let pos = &parsed.positional;
+    if pos.len() != 4 {
+        die("usage: linsearch <i:queryDB> <i:targetDB> <o:alignmentDB> <tmpDir> [options]".into());
+    }
+    let mut p = parsed.params;
+    p.threads = crate::util::effective_threads(p.threads);
+    check_supported(&p, Module::Linsearch).unwrap_or_else(|e| die(e));
+    if p.device == "gpu" && crate::gpu::gpu_available().is_none() {
+        die(format!(
+            "--device gpu requested but no usable CUDA GPU was found ({})",
+            crate::gpu::gpu_unavailable_reason().unwrap_or_default()
+        ));
+    }
+    let log = Log::new(p.verbosity);
+    ensure_tmp(&pos[3]);
+    let m = SubMatrix::blosum62(2.0, 0.0);
+    let (q, qkeys) = mmdb::read_seq_db(&pos[0], &m).unwrap_or_else(|e| die(e));
+    let (t, tkeys) = mmdb::read_seq_db(&pos[1], &m).unwrap_or_else(|e| die(e));
+    let same = pos[0] == pos[1];
+    let res = crate::linsearch::run_linsearch(&q, &t, &p, same, &log);
+    let mut w = mmdb::DbWriter::create(&pos[2], mmdb::DBTYPE_ALIGNMENT_RES).unwrap_or_else(|e| die(e));
+    let mut buf = Vec::new();
+    for (qi, hits) in res.iter().enumerate() {
+        buf.clear();
+        for h in hits {
+            align::write_result_line(&mut buf, h, tkeys[h.target as usize]);
+        }
+        w.write(qkeys[qi], &buf).unwrap_or_else(|e| die(e));
+    }
+    w.close().unwrap_or_else(|e| die(e));
 }
 
 pub fn easy_search(args: &[String]) {

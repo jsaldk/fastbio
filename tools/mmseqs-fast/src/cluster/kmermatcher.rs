@@ -70,7 +70,7 @@ pub(crate) fn build_lut27(aa2num: &[u8; 256], x_code: u8) -> [u8; 27] {
 }
 
 /// Spaced seed patterns (`spaced_seed_k` in upstream `Sequence.h`); positions of the 1s plus span.
-fn spaced_pattern(k: usize, spaced: bool) -> Vec<usize> {
+pub(crate) fn spaced_pattern(k: usize, spaced: bool) -> Vec<usize> {
     let ones = vec![1u8; k];
     let pat: &[u8] = if !spaced || k > 30 {
         &ones
@@ -175,7 +175,7 @@ impl KmerParams {
     }
 }
 
-struct ExtractScratch {
+pub(crate) struct ExtractScratch {
     num: Vec<u8>,
     /// Valid k-mers collected for current sequence: `(idx, pos, hash16)`.
     /// Stored in descending `pos` order for contiguous k-mers (iterated `.rev()`),
@@ -185,7 +185,7 @@ struct ExtractScratch {
 }
 
 impl ExtractScratch {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { num: Vec::with_capacity(1024), kmers: Vec::with_capacity(1024), heap: Vec::with_capacity(64) }
     }
 }
@@ -238,7 +238,7 @@ fn sift_down_max(h: &mut [u16], mut i: usize, n: usize) {
 
 /// Extract selected k-mers for one sequence into `emit(kmer, pos)`.
 #[inline]
-fn sequence_kmers_fast<F: FnMut(u64, u32)>(
+pub(crate) fn sequence_kmers_fast<F: FnMut(u64, u32)>(
     raw: &[u8],
     red: &ReducedAlphabet,
     lut27: &[u8; 27],

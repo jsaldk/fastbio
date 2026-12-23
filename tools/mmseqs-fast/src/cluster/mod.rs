@@ -207,7 +207,103 @@ pub fn linclust(db: &SeqDb, p: &Params) -> Clustering {
 }
 
 pub fn cascaded_cluster(db: &SeqDb, p: &Params) -> Clustering {
-    cascaded_cluster_with(db, p, &default_engines())
+    cascaded_cluster_fast(db, p)
+}
+
+fn cascaded_cluster_fast(db: &SeqDb, p: &Params) -> Clustering {
+    assert!(!p.cluster_reassign, "cluster: --cluster-reassign is not supported");
+    assert!(!p.single_step_clustering, "cluster: --single-step-clustering is not supported");
+    assert!(p.cluster_steps >= 1, "cluster: --cluster-steps must be >= 1");
+    let n = db.n();
+    let threads = effective_threads(p.threads);
+    let prof = crate::util::prof_enabled();
+    let t0 = std::time::Instant::now();
+    let lp = Params { kmer_size: 0, mask: false, ..p.clone() };
+    let lin = linclust(db, &lp);
+    let mut steps: Vec<Vec<Cluster>> = vec![lin.clusters];
+    let mut input = reps(&steps[0]);
+    let target = p.sensitivity;
+    let nsteps = p.cluster_steps;
+    let step_size = (target - 1.0) / (nsteps as f32 - 1.0);
+
+    // Mask step-0 representatives ONCE and gather subsets for steps 1..nsteps (tantan depends
+    // only on sequence content & mask params, which are identical across all cascaded steps).
+    let mut masked_sub: Option<(Vec<u32>, crate::prefilter::index::Lookup)> = None;
+    let mut key_to_m0: Vec<u32> = Vec::new();
+    if nsteps > 1 && !input.is_empty() {
+        let sub0 = sub_db_threads(db, &input, threads);
+        let kmer_mat = crate::matrix::SubMatrix::vtml80(8.0, -0.2);
+        let lr = crate::prefilter::tantan::likelihood_ratios(&kmer_mat, crate::matrix::VTML80_OUT);
+        let mopts = crate::prefilter::index::MaskOpts {
+            tantan: p.mask,
+            lower_case: p.mask_lower_case,
+            min_prob: p.mask_prob,
+            lr: &lr,
+        };
+        let (lk0, _) = crate::prefilter::index::build_lookup(&sub0, &mopts, threads);
+        key_to_m0 = vec![u32::MAX; n];
+        for (i, &k) in input.iter().enumerate() {
+            key_to_m0[k as usize] = i as u32;
+        }
+        masked_sub = Some((input.clone(), lk0));
+    }
+
+    let eng = default_engines();
+    for step in 0..nsteps {
+        let ts0 = std::time::Instant::now();
+        let sub = sub_db_threads(db, &input, threads);
+        let ts1 = ts0.elapsed().as_secs_f64();
+        let mut sp = p.clone();
+        let opts;
+        if step == 0 {
+            sp.sensitivity = if nsteps - 1 == 0 { target } else { 1.0 };
+            sp.min_ungapped_score = 0;
+            sp.comp_bias_corr = false;
+            opts = PrefStep { diag_score: false };
+        } else {
+            sp.sensitivity = (1.0f64 + (step_size * step as f32) as f64) as f32;
+            sp.comp_bias_corr = true;
+            opts = PrefStep { diag_score: true };
+        }
+        let pref = if let Some((_, ref lk0)) = masked_sub {
+            let lk = if step == 0 {
+                // Gather identity indices so lk0 remains reusable for steps 1..nsteps.
+                let idxs: Vec<u32> = (0..input.len() as u32).collect();
+                lk0.gather(&idxs, threads)
+            } else {
+                let idxs: Vec<u32> = input.iter().map(|&k| key_to_m0[k as usize]).collect();
+                lk0.gather(&idxs, threads)
+            };
+            let po = crate::prefilter::PrefOpts { diag_score: opts.diag_score, add_self_matches: false, same_db: true };
+            let idx = crate::prefilter::PrefilterIndex::build_with_lookup(lk, sub.n(), sub.total_residues(), &sp, &po);
+            idx.search(&sub, 0..sub.n(), true)
+        } else {
+            (eng.prefilter)(&sub, &sp, opts)
+        };
+        let ts2 = ts0.elapsed().as_secs_f64();
+        let aln = (eng.align)(&sub, &pref, &sp);
+        let ts3 = ts0.elapsed().as_secs_f64();
+        let lens: Vec<u32> = input.iter().map(|&k| db.len[k as usize]).collect();
+        let c = clust(&input, &lens, &aln_sets(&aln, &input, p.similarity_type), aln_empty_score(p.similarity_type), p.cluster_mode, MAX_ITERATIONS);
+        let ts4 = ts0.elapsed().as_secs_f64();
+        if prof {
+            let phits: usize = pref.iter().map(|v| v.len()).sum();
+            let ahits: usize = aln.iter().map(|v| v.len()).sum();
+            eprintln!(
+                "  [prof clu step {step}] sub={:.3}s pref={:.3}s (hits={phits}) aln={:.3}s (hits={ahits}) clust={:.3}s",
+                ts1, ts2 - ts1, ts3 - ts2, ts4 - ts3
+            );
+        }
+        log(p, &format!("cluster: step {step} -s {} {} -> {} clusters {:.2}s", sp.sensitivity, input.len(), c.len(), t0.elapsed().as_secs_f64()));
+        input = reps(&c);
+        steps.push(c);
+    }
+    merge_clusters(n, &steps)
+}
+
+fn sub_db_threads(db: &SeqDb, keys: &[u32], threads: usize) -> SeqDb {
+    let order: Vec<usize> = keys.iter().map(|&k| k as usize).collect();
+    db.permuted_threads(&order, threads)
 }
 
 fn aln_sets_global(res: &[Vec<AlnRec>], sim_type: u8) -> Vec<Vec<(u32, u16)>> {
@@ -476,8 +572,11 @@ pub fn cascaded_cluster_with(db: &SeqDb, p: &Params, eng: &Engines) -> Clusterin
     let target = p.sensitivity;
     let nsteps = p.cluster_steps;
     let step_size = (target - 1.0) / (nsteps as f32 - 1.0);
+    let prof = crate::util::prof_enabled();
     for step in 0..nsteps {
+        let ts0 = std::time::Instant::now();
         let sub = sub_db(db, &input);
+        let ts1 = ts0.elapsed().as_secs_f64();
         let mut sp = p.clone();
         let opts;
         if step == 0 {
@@ -491,9 +590,20 @@ pub fn cascaded_cluster_with(db: &SeqDb, p: &Params, eng: &Engines) -> Clusterin
             opts = PrefStep { diag_score: true };
         }
         let pref = (eng.prefilter)(&sub, &sp, opts);
+        let ts2 = ts0.elapsed().as_secs_f64();
         let aln = (eng.align)(&sub, &pref, &sp);
+        let ts3 = ts0.elapsed().as_secs_f64();
         let lens: Vec<u32> = input.iter().map(|&k| db.len[k as usize]).collect();
         let c = clust(&input, &lens, &aln_sets(&aln, &input, p.similarity_type), aln_empty_score(p.similarity_type), p.cluster_mode, MAX_ITERATIONS);
+        let ts4 = ts0.elapsed().as_secs_f64();
+        if prof {
+            let phits: usize = pref.iter().map(|v| v.len()).sum();
+            let ahits: usize = aln.iter().map(|v| v.len()).sum();
+            eprintln!(
+                "  [prof clu step {step}] sub={:.3}s pref={:.3}s (hits={phits}) aln={:.3}s (hits={ahits}) clust={:.3}s",
+                ts1, ts2 - ts1, ts3 - ts2, ts4 - ts3
+            );
+        }
         log(p, &format!("cluster: step {step} -s {} {} -> {} clusters {:.2}s", sp.sensitivity, input.len(), c.len(), t0.elapsed().as_secs_f64()));
         input = reps(&c);
         steps.push(c);

@@ -62,6 +62,10 @@ const NO_EFFECT: &[(&str, Kind)] = &[
     ("--max-seq-len", Kind::Int),
     ("--split-aa", Kind::Bool),
     ("--prefilter-split-memory", Kind::Str),
+    ("--adjust-kmer-len", Kind::Bool),
+    ("--ignore-multi-kmer", Kind::Bool),
+    ("--check-compatible", Kind::Int),
+    ("--search-type", Kind::Int),
 ];
 
 pub fn parse(args: &[String], mut params: Params) -> Result<Parsed, String> {
@@ -147,6 +151,14 @@ pub fn parse(args: &[String], mut params: Params) -> Result<Parsed, String> {
             "--rescore-mode" => p.rescore_mode = int(&v)? as u8,
             "--filter-hits" => p.filter_hits = b(p.filter_hits, &v)?,
             "--hash-shift" => p.hash_shift = int(&v)? as u32,
+            "--pick-n-sim-kmer" => p.pick_n_sim_kmer = int(&v)? as usize,
+            "--result-direction" => p.result_direction = int(&v)? as u8,
+            "--mask-n-repeat" => {
+                let n = int(&v)?;
+                if n != 0 {
+                    return Err(format!("--mask-n-repeat {n} is not supported (only 0)"));
+                }
+            }
             "--format-mode" => p.format_mode = int(&v)? as u8,
             "--format-output" => p.format_output = Some(v.clone()),
             "--remove-tmp-files" => remove_tmp = b(remove_tmp, &v)?,
@@ -158,8 +170,8 @@ pub fn parse(args: &[String], mut params: Params) -> Result<Parsed, String> {
             }
             "--seed-sub-mat" => {
                 let m = twin_aa(&v)?;
-                if m != "VTML80.out" {
-                    return Err(format!("--seed-sub-mat: only VTML80.out is supported (got '{m}')"));
+                if m != "VTML80.out" && m != "blosum62.out" {
+                    return Err(format!("--seed-sub-mat: only VTML80.out or blosum62.out is supported (got '{m}')"));
                 }
             }
             "--alph-size" => {
@@ -183,7 +195,7 @@ fn option_kind(a: &str) -> Option<Kind> {
         | "--mask-lower-case" | "--spaced-kmer-mode" | "--exact-kmer-matching" | "--prefilter-mode" | "--cov-mode"
         | "--seq-id-mode" | "--alignment-mode" | "--alignment-output-mode" | "--max-accept" | "--max-rejected"
         | "--min-aln-len" | "--alt-ali" | "--cluster-mode" | "--cluster-steps" | "--kmer-per-seq" | "--similarity-type"
-        | "--rescore-mode" | "--hash-shift" | "--format-mode" => Int,
+        | "--rescore-mode" | "--hash-shift" | "--pick-n-sim-kmer" | "--result-direction" | "--mask-n-repeat" | "--format-mode" => Int,
         "--gap-open" | "--gap-extend" | "--alph-size" => Str,
         "-s" | "--comp-bias-corr-scale" | "--mask-prob" | "-e" | "-c" | "--min-seq-id" | "--score-bias" | "--kmer-per-seq-scale" => Float,
         "-a" | "--single-step-clustering" | "--cluster-reassign" | "--filter-hits" | "--remove-tmp-files" => Bool,

@@ -12,7 +12,7 @@ NVCC13=${NVCC13:-/usr/local/cuda-13.2/bin/nvcc}
 NVCC12=${NVCC12:-/usr/local/cuda-12.8/bin/nvcc}
 CC=${CC:-gcc}
 JOBS=${JOBS:-8}
-TMP=$(mktemp -d "${TMPDIR:-/var/tmp}/mmsf_cuda.XXXXXX")
+TMP=$(mktemp -d "${TMPDIR:-$OUT}/.mmsf_cuda.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT
 
 KERNELS=("$SRC"/cuda/*.cu)

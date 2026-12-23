@@ -1,8 +1,8 @@
 [package]
 name = "mmseqs-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Clean-room Rust + C SIMD + CUDA protein search and clustering engine compatible with MMseqs2 easy-search / easy-cluster / easy-linclust"
+description = "Clean-room Rust + C SIMD + CUDA protein search and clustering engine compatible with MMseqs2 easy-search / easy-linsearch / easy-cluster / easy-linclust"
 license = "MIT"
 
 [lib]

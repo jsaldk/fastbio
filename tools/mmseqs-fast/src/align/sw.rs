@@ -386,6 +386,65 @@ impl PassKernel for ScalarKernel {
     }
 }
 
+extern "C" {
+    fn mmsf_banded_fill_avx2(
+        db: *const u8,
+        db_len: i32,
+        q: *const u8,
+        cb: *const i8,
+        q_len: i32,
+        mat: *const i8,
+        go: i32,
+        ge: i32,
+        w: i32,
+        h_b: *mut i16,
+        e_b: *mut i16,
+        h_c: *mut i16,
+        dir: *mut u8,
+    ) -> i32;
+    fn mmsf_banded_fill_avx512(
+        db: *const u8,
+        db_len: i32,
+        q: *const u8,
+        cb: *const i8,
+        q_len: i32,
+        mat: *const i8,
+        go: i32,
+        ge: i32,
+        w: i32,
+        h_b: *mut i16,
+        e_b: *mut i16,
+        h_c: *mut i16,
+        dir: *mut u8,
+    ) -> i32;
+}
+
+#[derive(Clone, Copy)]
+enum BandedIsa {
+    Scalar,
+    Avx2,
+    Avx512,
+}
+
+fn banded_isa() -> BandedIsa {
+    static ISA: std::sync::OnceLock<BandedIsa> = std::sync::OnceLock::new();
+    *ISA.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx512f")
+                && is_x86_feature_detected!("avx512bw")
+                && is_x86_feature_detected!("avx512vl")
+            {
+                return BandedIsa::Avx512;
+            }
+            if is_x86_feature_detected!("avx2") {
+                return BandedIsa::Avx2;
+            }
+        }
+        BandedIsa::Scalar
+    })
+}
+
 /// Reusable workspace for `banded_sw` to eliminate per-pair heap allocations.
 #[derive(Default)]
 pub struct BandedWs {
@@ -393,6 +452,10 @@ pub struct BandedWs {
     e_b: Vec<i32>,
     h_c: Vec<i32>,
     direction: Vec<i8>,
+    h_b16: Vec<i16>,
+    e_b16: Vec<i16>,
+    h_c16: Vec<i16>,
+    dir1: Vec<u8>,
     runs: Vec<(u32, u8)>,
 }
 
@@ -402,6 +465,27 @@ pub(crate) fn banded_ws_runs(ws: &BandedWs) -> &[(u32, u8)] {
 
 /// `SmithWaterman::ssw_align` for sequence-sequence alignment. `mode`: 0 score only,
 /// 1 score + start/end (coverage), 2 + backtrace. `bt` receives the uncompressed backtrace.
+use std::sync::atomic::{AtomicU64, Ordering as AOrd};
+pub static PROF_FWD_BYTE_NS: AtomicU64 = AtomicU64::new(0);
+pub static PROF_FWD_WORD_NS: AtomicU64 = AtomicU64::new(0);
+pub static PROF_REV_NS: AtomicU64 = AtomicU64::new(0);
+pub static PROF_BANDED_NS: AtomicU64 = AtomicU64::new(0);
+pub static PROF_CNT_BYTE: AtomicU64 = AtomicU64::new(0);
+pub static PROF_CNT_WORD: AtomicU64 = AtomicU64::new(0);
+pub static PROF_CNT_REV: AtomicU64 = AtomicU64::new(0);
+pub static PROF_CNT_BANDED: AtomicU64 = AtomicU64::new(0);
+
+pub fn prof_reset() {
+    PROF_FWD_BYTE_NS.store(0, AOrd::Relaxed);
+    PROF_FWD_WORD_NS.store(0, AOrd::Relaxed);
+    PROF_REV_NS.store(0, AOrd::Relaxed);
+    PROF_BANDED_NS.store(0, AOrd::Relaxed);
+    PROF_CNT_BYTE.store(0, AOrd::Relaxed);
+    PROF_CNT_WORD.store(0, AOrd::Relaxed);
+    PROF_CNT_REV.store(0, AOrd::Relaxed);
+    PROF_CNT_BANDED.store(0, AOrd::Relaxed);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn ssw_align<K: PassKernel>(
     k: &mut K,
@@ -417,11 +501,26 @@ pub fn ssw_align<K: PassKernel>(
     bt: &mut Vec<u8>,
     bws: &mut BandedWs,
 ) -> SAlign {
+    let prof = crate::util::prof_enabled();
     let qlen = qp.qlen as i32;
     let dlen = db.len() as i32;
-    let (best, word) = match k.fwd_byte(qp, db, go, ge) {
+    let tb0 = if prof { Some(std::time::Instant::now()) } else { None };
+    let fb = k.fwd_byte(qp, db, go, ge);
+    if let Some(t) = tb0 {
+        PROF_FWD_BYTE_NS.fetch_add(t.elapsed().as_nanos() as u64, AOrd::Relaxed);
+        PROF_CNT_BYTE.fetch_add(1, AOrd::Relaxed);
+    }
+    let (best, word) = match fb {
         Some(b) => (b, false),
-        None => (k.fwd_word(qp, db, go, ge), true),
+        None => {
+            let tw0 = if prof { Some(std::time::Instant::now()) } else { None };
+            let r = k.fwd_word(qp, db, go, ge);
+            if let Some(t) = tw0 {
+                PROF_FWD_WORD_NS.fetch_add(t.elapsed().as_nanos() as u64, AOrd::Relaxed);
+                PROF_CNT_WORD.fetch_add(1, AOrd::Relaxed);
+            }
+            (r, true)
+        }
     };
     let mut r = SAlign {
         score1: best.score as u32,
@@ -445,7 +544,12 @@ pub fn ssw_align<K: PassKernel>(
     if mode == 0 || ((mode == 2 || mode == 1) && (has_lower_evalue || has_lower_cov)) {
         return r;
     }
+    let tr0 = if prof { Some(std::time::Instant::now()) } else { None };
     let rb = k.rev(qp, db, r.q_end as usize, r.db_end as usize, word, go, ge, best.score);
+    if let Some(t) = tr0 {
+        PROF_REV_NS.fetch_add(t.elapsed().as_nanos() as u64, AOrd::Relaxed);
+        PROF_CNT_REV.fetch_add(1, AOrd::Relaxed);
+    }
     if rb.score != best.score {
         panic!(
             "Score of forward/backward SW differ: {} {} (query len {}, target len {})",
@@ -461,6 +565,7 @@ pub fn ssw_align<K: PassKernel>(
     if mode == 1 || has_lower_cov {
         return r;
     }
+    let tba0 = if prof { Some(std::time::Instant::now()) } else { None };
     let dl = (r.db_end - r.db_start + 1) as usize;
     let ql = (r.q_end - r.q_start + 1) as usize;
     let band = (dl as i32 - ql as i32).abs() + 1;
@@ -485,6 +590,10 @@ pub fn ssw_align<K: PassKernel>(
             }
         }
         r.identical = ids;
+    }
+    if let Some(t) = tba0 {
+        PROF_BANDED_NS.fetch_add(t.elapsed().as_nanos() as u64, AOrd::Relaxed);
+        PROF_CNT_BANDED.fetch_add(1, AOrd::Relaxed);
     }
     r
 }
@@ -561,8 +670,171 @@ pub fn score_identical_raw(
 }
 
 /// `SmithWaterman::banded_sw` (SEQ_SEQ) using reusable `BandedWs`.
+/// Uses exact 16-lane AVX2 / 32-lane AVX-512 row-SIMD with packed 1-byte directions when
+/// `score < 30000`, falling back to scalar `i32` for extreme scores or non-x86 hosts.
 #[allow(clippy::too_many_arguments)]
 pub fn banded_sw_ws(
+    ws: &mut BandedWs,
+    db: &[u8],
+    q: &[u8],
+    cb: &[i8],
+    mat: &[i8; ALPH * ALPH],
+    score: i32,
+    go: i32,
+    ge: i32,
+    band_width: i32,
+) -> bool {
+    let isa = banded_isa();
+    if !matches!(isa, BandedIsa::Scalar) && score < 30_000 && go >= ge && go <= 1024 && ge <= 1024 {
+        return banded_sw_simd_ws(ws, db, q, cb, mat, score, go, ge, band_width, isa);
+    }
+    banded_sw_scalar_ws(ws, db, q, cb, mat, score, go, ge, band_width)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn banded_sw_simd_ws(
+    ws: &mut BandedWs,
+    db: &[u8],
+    q: &[u8],
+    cb: &[i8],
+    mat: &[i8; ALPH * ALPH],
+    score: i32,
+    go: i32,
+    ge: i32,
+    mut band_width: i32,
+    isa: BandedIsa,
+) -> bool {
+    let db_length = db.len() as i32;
+    let query_length = q.len() as i32;
+    loop {
+        let width = band_width * 2 + 3;
+        let width_d = (band_width * 2 + 1) as i64;
+        let need_row = (width + 64) as usize;
+        if ws.h_b16.len() < need_row {
+            ws.h_b16.resize(need_row, 0);
+            ws.e_b16.resize(need_row, 0);
+            ws.h_c16.resize(need_row, 0);
+        }
+        let target_size = (width_d * query_length as i64) as usize;
+        if ws.dir1.len() < target_size {
+            ws.dir1.resize(target_size, 0);
+        }
+        let max = match isa {
+            BandedIsa::Avx512 => unsafe {
+                mmsf_banded_fill_avx512(
+                    db.as_ptr(),
+                    db_length,
+                    q.as_ptr(),
+                    cb.as_ptr(),
+                    query_length,
+                    mat.as_ptr(),
+                    go,
+                    ge,
+                    band_width,
+                    ws.h_b16.as_mut_ptr(),
+                    ws.e_b16.as_mut_ptr(),
+                    ws.h_c16.as_mut_ptr(),
+                    ws.dir1.as_mut_ptr(),
+                )
+            },
+            BandedIsa::Avx2 => unsafe {
+                mmsf_banded_fill_avx2(
+                    db.as_ptr(),
+                    db_length,
+                    q.as_ptr(),
+                    cb.as_ptr(),
+                    query_length,
+                    mat.as_ptr(),
+                    go,
+                    ge,
+                    band_width,
+                    ws.h_b16.as_mut_ptr(),
+                    ws.e_b16.as_mut_ptr(),
+                    ws.h_c16.as_mut_ptr(),
+                    ws.dir1.as_mut_ptr(),
+                )
+            },
+            BandedIsa::Scalar => unreachable!(),
+        };
+        band_width *= 2;
+        if max >= score {
+            break;
+        }
+    }
+    band_width /= 2;
+    let width_d = (band_width * 2 + 1) as i64;
+    let mut i = query_length - 1;
+    let mut j = db_length - 1;
+    let mut line = width_d * i as i64;
+    let mut e = 0u32;
+    let mut op = b'M';
+    let mut prev_op = b'M';
+    let mut state = 2i32;
+    ws.runs.clear();
+    while i > 0 || j > 0 {
+        let x = (i - band_width).max(0);
+        let end = (db_length - 1).min(i + band_width);
+        if j < x || j > end {
+            return false;
+        }
+        let byte = unsafe { *ws.dir1.get_unchecked((line + (j - x) as i64) as usize) };
+        let d = match state {
+            2 => byte & 7,
+            0 => 2 + ((byte >> 3) & 1),
+            _ => 4 + ((byte >> 4) & 1),
+        };
+        match d {
+            1 => {
+                i -= 1;
+                j -= 1;
+                state = 2;
+                line -= width_d;
+                op = b'M';
+            }
+            2 => {
+                i -= 1;
+                state = 0;
+                line -= width_d;
+                op = b'I';
+            }
+            3 => {
+                i -= 1;
+                state = 2;
+                line -= width_d;
+                op = b'I';
+            }
+            4 => {
+                j -= 1;
+                state = 1;
+                op = b'D';
+            }
+            5 => {
+                j -= 1;
+                state = 2;
+                op = b'D';
+            }
+            _ => return false,
+        }
+        if op == prev_op {
+            e += 1;
+        } else {
+            ws.runs.push((e, prev_op));
+            prev_op = op;
+            e = 1;
+        }
+    }
+    if op == b'M' {
+        ws.runs.push((e + 1, op));
+    } else {
+        ws.runs.push((e, op));
+        ws.runs.push((1, b'M'));
+    }
+    ws.runs.reverse();
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn banded_sw_scalar_ws(
     ws: &mut BandedWs,
     db: &[u8],
     q: &[u8],
@@ -728,5 +1000,86 @@ pub fn banded_sw(db: &[u8], q: &[u8], cb: &[i8], mat: &[i8; ALPH * ALPH], score:
         Some(ws.runs)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::matrix::SubMatrix;
+
+    #[test]
+    fn banded_simd_matches_scalar_exact() {
+        let m = SubMatrix::blosum62(2.0, 0.0);
+        let mut mat = [0i8; ALPH * ALPH];
+        for a in 0..ALPH {
+            for b in 0..ALPH {
+                mat[a * ALPH + b] = m.sub[a][b] as i8;
+            }
+        }
+        let mut rng: u64 = 0x9e3779b97f4a7c15;
+        let mut next = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut ws_simd = BandedWs::default();
+        let mut ws_scal = BandedWs::default();
+        let ev = Evaluer::new("blosum62.out", 11, 1, 100_000);
+        let mut bias_buf = Vec::new();
+        let mut sk = ScalarKernel::default();
+        for case in 0..200 {
+            let ql = 20 + (next() as usize % 240);
+            let mut q = vec![0u8; ql];
+            for c in &mut q {
+                *c = (next() % 20) as u8;
+            }
+            let mut db = Vec::with_capacity(ql + 40);
+            // Generate homolog with substitutions, insertions, and deletions
+            let mut p = 0;
+            while p < ql {
+                let r = next() % 100;
+                if r < 65 {
+                    db.push(q[p]);
+                    p += 1;
+                } else if r < 85 {
+                    db.push((next() % 20) as u8);
+                    p += 1;
+                } else if r < 93 {
+                    // insertion in db
+                    let ilen = 1 + (next() as usize % 6);
+                    for _ in 0..ilen {
+                        db.push((next() % 20) as u8);
+                    }
+                } else {
+                    // deletion in db
+                    let dlen = 1 + (next() as usize % 5);
+                    p = (p + dlen).min(ql);
+                }
+            }
+            if db.len() < 10 {
+                continue;
+            }
+            let mut qp = QueryProfile::new(&q, &m, case % 2 == 0, 1.0, &mut bias_buf, false);
+            let best = match sk.fwd_byte(&mut qp, &db, 11, 1) {
+                Some(b) => (b, false),
+                None => (sk.fwd_word(&mut qp, &db, 11, 1), true),
+            };
+            if best.0.db_end < 0 || best.0.score <= 0 {
+                continue;
+            }
+            let rb = sk.rev(&mut qp, &db, best.0.q_end as usize, best.0.db_end as usize, best.1, 11, 1, best.0.score);
+            let qs = (best.0.q_end - rb.q_end) as usize;
+            let ds = rb.db_end as usize;
+            let ql_sub = (best.0.q_end as usize) - qs + 1;
+            let dl_sub = (best.0.db_end as usize) - ds + 1;
+            let band = (dl_sub as i32 - ql_sub as i32).abs() + 1;
+            let ok_simd = banded_sw_ws(&mut ws_simd, &db[ds..ds + dl_sub], &qp.seq[qs..qs + ql_sub], &qp.cb[qs..qs + ql_sub], &mat, best.0.score, 11, 1, band);
+            let ok_scal = banded_sw_scalar_ws(&mut ws_scal, &db[ds..ds + dl_sub], &qp.seq[qs..qs + ql_sub], &qp.cb[qs..qs + ql_sub], &mat, best.0.score, 11, 1, band);
+            assert_eq!(ok_simd, ok_scal, "case {case} ok mismatch");
+            assert_eq!(ws_simd.runs, ws_scal.runs, "case {case} runs mismatch (ql={ql_sub} dl={dl_sub} band={band} score={})", best.0.score);
+            let _ = &ev;
+        }
     }
 }

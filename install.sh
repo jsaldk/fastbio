@@ -25,6 +25,7 @@ ALL_TOOLS=(
   barrnap-fast fastp-fast kallisto-fast clustalw-fast samtools-fast mmseqs-fast
   blastp-fast bbduk-fast kaiju-fast picard-fast bbmerge-fast bedops-fast
   seqkit-fast mummer-fast newick-utils-fast phylip-fast bcftools-fast fastme-fast
+  vsearch-fast glimmer3-fast foldmason-fast foldseek-fast
 )
 
 usage() {
@@ -90,8 +91,12 @@ Tools (short alias or full name, ordered by popularity):
   newick-utils | nw_stats | newick-utils-fast  Newick Utilities 1.6 phylogenetic tree toolkit (12 tools)
   phylip | neighbor | dnadist | protdist | seqboot | consense | phylip-fast  PHYLIP 3.697 phylogenetics suite (5 tools)
   bcftools | bcftools-fast     BCFtools 1.13 zero-htslib VCF/BCF/CSI/TBI toolkit (10 subcommands)
-  fastme | fastme-fast         FastME 2.1.5 BioNJ/NJ/UNJ/NNI/SPR phylogeny & DNA/protein distances
-  all                          Install all 56 tools
+  fastme|fastme-fast           FastME 2.1.5 BioNJ/NJ/UNJ/NNI/SPR phylogeny & DNA/protein distances
+  vsearch | vsearch-fast       VSEARCH 2.21.1 SIMD derep/sort/FASTQ/search_exact/usearch_global/cluster
+  glimmer3 | glimmer3-fast     Glimmer 3.02 gene finder (glimmer3/build-icm/long-orfs/extract/multi-extract)
+  foldmason | foldmason-fast   FoldMason 3Di+AA multiple protein structure aligner (easy-msa/structuremsa)
+  foldseek | foldseek-fast     Foldseek 3Di+AA structure search/cluster + CUDA 13/12 (createdb/search/cluster)
+  all                          Install all 60 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -162,6 +167,10 @@ resolve_tool() {
     phylip|neighbor|dnadist|protdist|seqboot|consense|phylip-fast) echo "phylip-fast:neighbor,dnadist,protdist,seqboot,consense" ;;
     bcftools|bcftools-fast)     echo "bcftools-fast:bcftools" ;;
     fastme|fastme-fast)         echo "fastme-fast:fastme" ;;
+    vsearch|vsearch-fast)       echo "vsearch-fast:vsearch" ;;
+    glimmer3|build-icm|long-orfs|extract|multi-extract|glimmer3-fast) echo "glimmer3-fast:glimmer3,build-icm,long-orfs,extract,multi-extract" ;;
+    foldmason|foldmason-fast)   echo "foldmason-fast:foldmason" ;;
+    foldseek|foldseek-fast)     echo "foldseek-fast:foldseek" ;;
     *) echo "" ;;
   esac
 }

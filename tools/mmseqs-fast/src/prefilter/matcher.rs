@@ -1,10 +1,34 @@
 //! Per-query matching: port of `QueryMatcher`, `CacheFriendlyOperations` and
 //! `UngappedAlignment` (MMseqs2 18-8cc5c), including their tie-breaking and quirks.
+//!
+//! Optimized with:
+//! - Direct `KmerGen -> bins` scatter (eliminates `self.hits` copy and `k == 6` Vec churn)
+//! - `touched_diags` sparse flush (eliminates 65,536-entry scan per query)
+//! - AVX2 8-way simultaneous diagonal scoring (`csrc/diag_avx2.c`)
 
-use super::index::Entry;
 use super::kmer::{kmer_index, KmerGen};
 use super::PrefilterIndex;
 use crate::matrix::{ALPH, X};
+use std::sync::OnceLock;
+
+extern "C" {
+    fn mmsf_diag_single_avx2(prof: *const i8, t: *const u8, len: i32) -> i32;
+    fn mmsf_diag_batch8_avx2(prof: *const i8, ptrs: *const *const u8, lens: *const i32, out: *mut u8);
+}
+
+fn has_avx2() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            is_x86_feature_detected!("avx2")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    })
+}
 
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Cr {
@@ -23,15 +47,15 @@ pub struct Hit {
 
 const LONG: usize = 32768;
 const DIAG_BIN: usize = 8;
+const MAX_KMER_RESULT_SIZE: usize = 262144 * 32;
 
 pub struct Workspace<'a> {
     idx: &'a PrefilterIndex,
     gen: KmerGen<'a>,
+    avx2: bool,
     bias: Vec<f32>,
     profile: Vec<i8>,
     qlen: usize,
-    hits: Vec<Entry>,
-    ptr: Vec<usize>,
     found: Vec<Cr>,
     tmp: Vec<Cr>,
     bins: Vec<Vec<Cr>>,
@@ -40,6 +64,7 @@ pub struct Workspace<'a> {
     score_sizes: [u32; 256],
     diag_cnt: Vec<u8>,
     diag_match: Vec<u32>,
+    touched_diags: Vec<u16>,
     pub out: Vec<Hit>,
 }
 
@@ -49,11 +74,10 @@ impl<'a> Workspace<'a> {
         Workspace {
             idx,
             gen: KmerGen::new(idx.k, &idx.three, &idx.two),
+            avx2: has_avx2(),
             bias: Vec::new(),
             profile: Vec::new(),
             qlen: 0,
-            hits: Vec::new(),
-            ptr: Vec::new(),
             found: Vec::new(),
             tmp: Vec::new(),
             bins: (0..nb).map(|_| Vec::new()).collect(),
@@ -62,6 +86,7 @@ impl<'a> Workspace<'a> {
             score_sizes: [0; 256],
             diag_cnt: if idx.diag_score { vec![0u8; 65536] } else { Vec::new() },
             diag_match: if idx.diag_score { vec![0u32; 65536 * DIAG_BIN] } else { Vec::new() },
+            touched_diags: Vec::with_capacity(256),
             out: Vec::new(),
         }
     }
@@ -83,72 +108,66 @@ impl<'a> Workspace<'a> {
         }
     }
 
-    /// `findDuplicates` over query positions `from..=to`; appends to `self.found`.
-    fn find_duplicates(&mut self, from: usize, to: usize, output_size: usize, total_score: bool) -> usize {
-        let mask = self.idx.bin_count as u32 - 1;
-        for b in self.bins.iter_mut() {
-            b.clear();
-        }
-        for i in from..=to {
-            for e in &self.hits[self.ptr[i]..self.ptr[i + 1]] {
-                let seq = e.seq;
-                let pos = e.pos;
-                self.bins[(seq & mask) as usize].push(Cr { id: seq, diag: (i as u16).wrapping_sub(pos), count: 0 });
-            }
-        }
-        self.dup.iter_mut().for_each(|d| *d = 0);
+    /// `findDuplicates` directly on already-populated `self.bins`; appends to `self.found`.
+    fn find_duplicates_from_bins(&mut self, output_size: usize, total_score: bool) -> usize {
+        self.dup.fill(0);
         let mut produced = 0usize;
         let bins = std::mem::take(&mut self.bins);
+        let bin_bits = self.idx.bin_bits;
         for bin in bins.iter() {
+            if bin.is_empty() {
+                continue;
+            }
             self.bin_tmp.clear();
             for e in bin {
-                let h = self.h(e.id);
+                let h = (e.id >> bin_bits) as usize;
                 let cur = e.diag as u8;
-                if cur == self.dup[h] {
+                // SAFETY: h <= (n_targets >> bin_bits) < dup.len().
+                let slot = unsafe { self.dup.get_unchecked_mut(h) };
+                if cur == *slot {
                     self.bin_tmp.push((e.id, e.diag));
                 }
-                self.dup[h] = cur;
+                *slot = cur;
             }
             if produced + self.bin_tmp.len().min(bin.len() / 2) >= output_size {
                 self.bins = bins;
                 return produced;
             }
-            if total_score {
-                for &(id, _) in &self.bin_tmp {
-                    let h = self.h(id);
-                    self.dup[h] = 0;
-                }
-                for &(id, _) in &self.bin_tmp {
-                    let h = self.h(id);
-                    if self.dup[h] < 255 {
-                        self.dup[h] += 1;
+            if !self.bin_tmp.is_empty() {
+                if total_score {
+                    for &(id, _) in &self.bin_tmp {
+                        unsafe { *self.dup.get_unchecked_mut((id >> bin_bits) as usize) = 0 };
                     }
-                }
-                for &(id, diag) in &self.bin_tmp {
-                    let h = self.h(id);
-                    if self.dup[h] != 0 {
-                        self.found.push(Cr { id, diag, count: self.dup[h] });
-                        produced += 1;
+                    for &(id, _) in &self.bin_tmp {
+                        let slot = unsafe { self.dup.get_unchecked_mut((id >> bin_bits) as usize) };
+                        if *slot < 255 {
+                            *slot += 1;
+                        }
                     }
-                    self.dup[h] = 0;
-                }
-            } else {
-                for &(id, diag) in self.bin_tmp.iter().rev() {
-                    let h = self.h(id);
-                    self.dup[h] = (diag as u8).wrapping_add(1);
-                }
-                for &(id, diag) in &self.bin_tmp {
-                    let h = self.h(id);
-                    if self.dup[h] != diag as u8 {
-                        self.found.push(Cr { id, diag, count: 0 });
-                        produced += 1;
+                    for &(id, diag) in &self.bin_tmp {
+                        let slot = unsafe { self.dup.get_unchecked_mut((id >> bin_bits) as usize) };
+                        if *slot != 0 {
+                            self.found.push(Cr { id, diag, count: *slot });
+                            produced += 1;
+                        }
+                        *slot = 0;
                     }
-                    self.dup[h] = diag as u8;
+                } else {
+                    for &(id, diag) in self.bin_tmp.iter().rev() {
+                        unsafe { *self.dup.get_unchecked_mut((id >> bin_bits) as usize) = (diag as u8).wrapping_add(1) };
+                    }
+                    for &(id, diag) in &self.bin_tmp {
+                        let slot = unsafe { self.dup.get_unchecked_mut((id >> bin_bits) as usize) };
+                        if *slot != diag as u8 {
+                            self.found.push(Cr { id, diag, count: 0 });
+                            produced += 1;
+                        }
+                        *slot = diag as u8;
+                    }
                 }
             }
             for e in bin {
-                let h = self.h(e.id);
-                self.dup[h] = 0;
+                unsafe { *self.dup.get_unchecked_mut((e.id >> bin_bits) as usize) = 0 };
             }
         }
         self.bins = bins;
@@ -224,7 +243,7 @@ impl<'a> Workspace<'a> {
         self.hash_elements(&input);
         let mut out = input;
         out.clear();
-        self.dup.iter_mut().for_each(|d| *d = 0);
+        self.dup.fill(0);
         let bins = std::mem::take(&mut self.bins);
         for bin in bins.iter() {
             for e in bin {
@@ -257,14 +276,18 @@ impl<'a> Workspace<'a> {
             let v = if b < 0.0 { (b / 4.0) as f64 - 0.5 } else { (b / 4.0) as f64 + 0.5 };
             let corr = (v as f32) as i8;
             let row = &m.sub[q[pos] as usize];
+            let dst = &mut self.profile[pos * ALPH..(pos + 1) * ALPH];
             for i in 0..ALPH {
-                self.profile[pos * ALPH + i] = (row[i] as i32 + corr as i32) as i8;
+                dst[i] = (row[i] as i32 + corr as i32) as i8;
             }
         }
     }
 
     #[inline]
     fn scalar(&self, prof_off: usize, len: usize, t: &[u8]) -> i32 {
+        if self.avx2 && len > 0 {
+            return unsafe { mmsf_diag_single_avx2(self.profile.as_ptr().add(prof_off * ALPH), t.as_ptr(), len as i32) };
+        }
         let prof = &self.profile[prof_off * ALPH..];
         let mut max = 0i32;
         let mut score = 0i32;
@@ -341,14 +364,60 @@ impl<'a> Workspace<'a> {
                 let len = lookup.get(self.found[fi].id as usize).len();
                 lanes[k] = (if len >= LONG { 0 } else { len }, k);
             }
-            lanes.sort_by_key(|l| l.0); // stable, as libstdc++ insertion sort on 8 elements
+            lanes.sort_by_key(|l| l.0);
+            if self.avx2 {
+                let qlen = self.qlen as u32;
+                let mut ptrs = [std::ptr::null::<u8>(); DIAG_BIN];
+                let mut lens = [0i32; DIAG_BIN];
+                let prof_off = if sdiag >= 0 { min_dist as usize } else { 0 };
+                let valid_diag = (sdiag >= 0 && min_dist < qlen) || sdiag < 0;
+                if valid_diag {
+                    for slot in 0..DIAG_BIN {
+                        let (tlen_z, k) = lanes[slot];
+                        if tlen_z == 0 {
+                            continue;
+                        }
+                        let fk = self.diag_match[base + k] as usize;
+                        let t = lookup.get(self.found[fk].id as usize);
+                        let tlen = t.len() as u32;
+                        if sdiag >= 0 {
+                            ptrs[slot] = t.as_ptr();
+                            lens[slot] = tlen.min(qlen - min_dist) as i32;
+                        } else if min_dist < tlen {
+                            ptrs[slot] = unsafe { t.as_ptr().add(min_dist as usize) };
+                            lens[slot] = (tlen - min_dist).min(qlen) as i32;
+                        }
+                    }
+                    let mut out = [0u8; DIAG_BIN];
+                    unsafe {
+                        mmsf_diag_batch8_avx2(
+                            self.profile.as_ptr().add(prof_off * ALPH),
+                            ptrs.as_ptr(),
+                            lens.as_ptr(),
+                            out.as_mut_ptr(),
+                        );
+                    }
+                    for slot in 0..DIAG_BIN {
+                        let (len, k) = lanes[slot];
+                        let fk = self.diag_match[base + k] as usize;
+                        self.found[fk].count = out[slot];
+                        if len == 0 {
+                            let fs = self.diag_match[base + slot] as usize;
+                            let t = lookup.get(self.found[fs].id as usize);
+                            if t.len() >= LONG {
+                                self.found[fk].count = self.long_score(t, diag).min(255) as u8;
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
             for slot in 0..DIAG_BIN {
                 let (len, k) = lanes[slot];
                 let fk = self.diag_match[base + k] as usize;
                 let score = if len == 0 { 0 } else { self.single(lookup.get(self.found[fk].id as usize), sdiag, min_dist) };
                 self.found[fk].count = score.min(255) as u8;
                 if len == 0 {
-                    // upstream reads hits[slot] (unsorted) here
                     let fs = self.diag_match[base + slot] as usize;
                     let t = lookup.get(self.found[fs].id as usize);
                     if t.len() >= LONG {
@@ -366,50 +435,174 @@ impl<'a> Workspace<'a> {
         }
     }
 
-    /// `UngappedAlignment::align` over all of `self.found`.
+    /// `UngappedAlignment::align` over all of `self.found` using sparse `touched_diags`.
     fn align(&mut self) {
+        self.touched_diags.clear();
         for i in 0..self.found.len() {
             if self.found[i].count != 0 {
                 continue;
             }
             let d = self.found[i].diag as usize;
             let c = self.diag_cnt[d] as usize;
+            if c == 0 {
+                self.touched_diags.push(d as u16);
+            }
             self.diag_match[d * DIAG_BIN + c] = i as u32;
-            self.diag_cnt[d] += 1;
+            self.diag_cnt[d] = (c + 1) as u8;
             if c + 1 == DIAG_BIN {
                 self.score_group(d as u16, DIAG_BIN);
                 self.diag_cnt[d] = 0;
             }
         }
-        for d in 0..65536usize {
+        let n_touched = self.touched_diags.len();
+        for ti in 0..n_touched {
+            let d = self.touched_diags[ti] as usize;
             let c = self.diag_cnt[d] as usize;
             if c > 0 {
                 self.score_group(d as u16, c);
+                self.diag_cnt[d] = 0;
             }
-            self.diag_cnt[d] = 0;
         }
     }
 
     // ---------------- QueryMatcher ----------------
+
+    /// Flush `self.bins` on buffer overflow (`num_matches + s >= max_db_matches`).
+    fn flush_overflow(&mut self, overflow_hit_count: &mut usize) {
+        let diag_scoring = self.idx.diag_score;
+        let found_size = self.idx.found_size;
+        self.found.truncate(*overflow_hit_count);
+        let hit_count = self.find_duplicates_from_bins(found_size - *overflow_hit_count, !diag_scoring);
+        self.found.truncate(*overflow_hit_count + hit_count);
+        if *overflow_hit_count != 0 {
+            if diag_scoring {
+                self.merge_by_diagonal(true);
+                self.align();
+                self.keep_max();
+            } else {
+                self.merge_by_score();
+            }
+            *overflow_hit_count = self.found.len();
+        } else {
+            *overflow_hit_count = hit_count;
+        }
+        for b in self.bins.iter_mut() {
+            b.clear();
+        }
+    }
+
+    #[inline]
+    fn scatter_kmer(&mut self, km: usize, i_u16: u16, num_matches: &mut usize, overflow_hit_count: &mut usize) -> bool {
+        let entries = self.idx.table.list(km);
+        let s = entries.len();
+        if s == 0 {
+            return true;
+        }
+        let max_db_matches = self.idx.max_db_matches;
+        if *num_matches + s >= max_db_matches {
+            self.flush_overflow(overflow_hit_count);
+            *num_matches = 0;
+            if s >= max_db_matches {
+                return false;
+            }
+        }
+        let mask = self.idx.bin_count as u32 - 1;
+        for e in entries {
+            let seq = e.seq;
+            let pos = e.pos;
+            unsafe {
+                self.bins.get_unchecked_mut((seq & mask) as usize).push(Cr {
+                    id: seq,
+                    diag: i_u16.wrapping_sub(pos),
+                    count: 0,
+                });
+            }
+        }
+        *num_matches += s;
+        true
+    }
+
+    #[inline]
+    fn scatter_kmer_batch(&mut self, kms: &[u32], i_u16: u16, num_matches: &mut usize, overflow_hit_count: &mut usize) -> bool {
+        let offsets = &self.idx.table.offsets;
+        let entries_all = &self.idx.table.entries;
+        let n = kms.len();
+        // Software-prefetch offsets 8 ahead to overlap DRAM misses (MLP on 256 MB offsets table).
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let p_lim = n.min(8);
+            for m in 0..p_lim {
+                std::arch::x86_64::_mm_prefetch(offsets.as_ptr().add(*kms.get_unchecked(m) as usize) as *const i8, std::arch::x86_64::_MM_HINT_T0);
+            }
+        }
+        let mut spans: [(u32, u32); 32] = [(0, 0); 32];
+        let mut n_nonempty = 0usize;
+        for m in 0..n {
+            #[cfg(target_arch = "x86_64")]
+            if m + 8 < n {
+                unsafe {
+                    std::arch::x86_64::_mm_prefetch(offsets.as_ptr().add(*kms.get_unchecked(m + 8) as usize) as *const i8, std::arch::x86_64::_MM_HINT_T0);
+                }
+            }
+            let km = unsafe { *kms.get_unchecked(m) } as usize;
+            let a = unsafe { *offsets.get_unchecked(km) };
+            let b = unsafe { *offsets.get_unchecked(km + 1) };
+            if b > a {
+                spans[n_nonempty] = (a, b);
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    std::arch::x86_64::_mm_prefetch(entries_all.as_ptr().add(a as usize) as *const i8, std::arch::x86_64::_MM_HINT_T0);
+                }
+                n_nonempty += 1;
+            }
+        }
+        let max_db_matches = self.idx.max_db_matches;
+        let mask = self.idx.bin_count as u32 - 1;
+        for idx_s in 0..n_nonempty {
+            let (a, b) = spans[idx_s];
+            let s = (b - a) as usize;
+            if *num_matches + s >= max_db_matches {
+                self.flush_overflow(overflow_hit_count);
+                *num_matches = 0;
+                if s >= max_db_matches {
+                    return false;
+                }
+            }
+            let entries = unsafe { entries_all.get_unchecked(a as usize..b as usize) };
+            for e in entries {
+                let seq = e.seq;
+                let pos = e.pos;
+                unsafe {
+                    self.bins.get_unchecked_mut((seq & mask) as usize).push(Cr {
+                        id: seq,
+                        diag: i_u16.wrapping_sub(pos),
+                        count: 0,
+                    });
+                }
+            }
+            *num_matches += s;
+        }
+        true
+    }
 
     /// `QueryMatcher::match`; leaves candidates in `self.found` and returns their count.
     fn do_match(&mut self, q: &[u8]) -> usize {
         let idx = self.idx;
         let span = idx.span;
         let diag_scoring = idx.diag_score;
-        let max_db_matches = idx.max_db_matches;
         let found_size = idx.found_size;
-        self.hits.clear();
         self.found.clear();
-        self.ptr.clear();
-        self.ptr.resize(q.len() + 2, 0);
+        for b in self.bins.iter_mut() {
+            b.clear();
+        }
         let mut num_matches = 0usize;
         let mut overflow_hit_count = 0usize;
-        let mut index_start = 0usize;
-        let mut index_to = 0usize;
         let mut kmer = [0u8; 8];
         let nk = idx.pat.len();
+        let fast_k6 = !idx.exact && nk == 6;
+
         if q.len() >= span {
+            let mut kbatch = [0u32; 32];
             'outer: for i in 0..=q.len() - span {
                 let mut bc = 0f32;
                 let mut has_x = false;
@@ -419,62 +612,69 @@ impl<'a> Workspace<'a> {
                     has_x |= kmer[d] == X;
                 }
                 if has_x {
-                    index_to = i;
-                    self.ptr[i] = self.hits.len();
                     continue;
                 }
                 let bias = (if bc < 0.0 { bc as f64 - 0.5 } else { bc as f64 + 0.5 }) as i16;
                 let thr = (idx.kmer_thr - bias as i32).max(0) as i16;
-                let exact;
-                let list: &[usize] = if idx.exact {
-                    exact = [kmer_index(&kmer[..nk])];
-                    &exact
+                let i_u16 = i as u16;
+                if idx.exact {
+                    let km = kmer_index(&kmer[..nk]);
+                    if !self.scatter_kmer(km, i_u16, &mut num_matches, &mut overflow_hit_count) {
+                        break 'outer;
+                    }
+                } else if fast_k6 {
+                    // Direct 3+3 similar-kmer generation -> 32-way prefetched bin scatter.
+                    let k0 = kmer[0] as usize + 20 * (kmer[1] as usize + 20 * kmer[2] as usize);
+                    let k1 = kmer[3] as usize + 20 * (kmer[4] as usize + 20 * kmer[5] as usize);
+                    let (s0, i0) = idx.three.row(k0);
+                    let (s1, i1) = idx.three.row(k1);
+                    let cutoff1 = thr.wrapping_sub(s1[0]);
+                    let mut gen_cnt = 0usize;
+                    let mut nb = 0usize;
+                    for p in 0..s0.len() {
+                        let sp = s0[p];
+                        if sp < cutoff1 {
+                            break;
+                        }
+                        let cutoff2 = (thr as i32 - sp as i32) as i16;
+                        let ki = i0[p] as u32;
+                        for j in 0..s1.len() {
+                            if gen_cnt + 1 >= MAX_KMER_RESULT_SIZE || s1[j] < cutoff2 {
+                                break;
+                            }
+                            gen_cnt += 1;
+                            kbatch[nb] = ki + (i1[j] as u32) * 8000;
+                            nb += 1;
+                            if nb == 32 {
+                                if !self.scatter_kmer_batch(&kbatch[..32], i_u16, &mut num_matches, &mut overflow_hit_count) {
+                                    break 'outer;
+                                }
+                                nb = 0;
+                            }
+                        }
+                        if gen_cnt + 1 >= MAX_KMER_RESULT_SIZE {
+                            break;
+                        }
+                    }
+                    if nb > 0 && !self.scatter_kmer_batch(&kbatch[..nb], i_u16, &mut num_matches, &mut overflow_hit_count) {
+                        break 'outer;
+                    }
                 } else {
                     self.gen.generate(&kmer[..nk], thr);
-                    &[]
-                };
-                let nlist = if idx.exact { 1 } else { self.gen.out.len() };
-                self.ptr[i] = self.hits.len();
-                for kp in 0..nlist {
-                    let km = if idx.exact { list[0] } else { self.gen.out[kp] };
-                    let entries = idx.table.list(km);
-                    let s = entries.len();
-                    if self.hits.len() + s >= max_db_matches {
-                        self.ptr[i + 1] = self.hits.len();
-                        self.found.truncate(overflow_hit_count);
-                        let hit_count = self.find_duplicates(index_start, i, found_size - overflow_hit_count, !diag_scoring);
-                        self.found.truncate(overflow_hit_count + hit_count);
-                        if overflow_hit_count != 0 {
-                            if diag_scoring {
-                                self.merge_by_diagonal(true);
-                                self.align();
-                                self.keep_max();
-                            } else {
-                                self.merge_by_score();
-                            }
-                            overflow_hit_count = self.found.len();
-                        } else {
-                            overflow_hit_count = hit_count;
-                        }
-                        self.hits.clear();
-                        self.ptr[i] = 0;
-                        index_start = i;
-                        num_matches = 0;
-                        if s >= max_db_matches {
+                    let nlist = self.gen.out.len();
+                    for kp in 0..nlist {
+                        let km = self.gen.out[kp];
+                        if !self.scatter_kmer(km, i_u16, &mut num_matches, &mut overflow_hit_count) {
                             break 'outer;
                         }
                     }
-                    self.hits.extend_from_slice(entries);
-                    num_matches += s;
                 }
-                index_to = i;
             }
         }
-        self.ptr[index_to + 1] = num_matches;
         self.found.truncate(overflow_hit_count);
         let mut hit_count = 0;
         if num_matches > 0 {
-            hit_count = self.find_duplicates(index_start, index_to, found_size - overflow_hit_count, !diag_scoring);
+            hit_count = self.find_duplicates_from_bins(found_size - overflow_hit_count, !diag_scoring);
             self.found.truncate(overflow_hit_count + hit_count);
             if overflow_hit_count != 0 {
                 if diag_scoring {

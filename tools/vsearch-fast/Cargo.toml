@@ -1,0 +1,27 @@
+[package]
+name = "vsearch-fast"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Clean-room pure-Rust SIMD-accelerated drop-in replacement for VSEARCH"
+
+[[bin]]
+name = "vsearch-fast"
+path = "src/main.rs"
+
+[dependencies]
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+itoa = "1.0"
+md-5 = "0.10.6"
+memchr = "2.7"
+rayon = "1.11"
+rustc-hash = "2.1"
+ryu = "1.0"
+sha1 = "0.10.6"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

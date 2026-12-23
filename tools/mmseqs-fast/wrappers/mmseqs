@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Drop-in wrapper: `mmseqs <module> ...` runs mmseqs-fast with the same arguments
-# (easy-search, easy-cluster, easy-linclust, createdb, search, convertalis, version).
+# (easy-search, easy-linsearch, easy-cluster, easy-linclust, createdb, search, linsearch, convertalis, version).
 # Resolves symlinks cleanly so it works from any symlinked bin directory.
 set -e
 self="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s\n' "${BASH_SOURCE[0]}")"

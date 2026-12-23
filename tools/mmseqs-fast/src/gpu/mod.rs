@@ -14,6 +14,7 @@ use loader::{Probe, Shim};
 use std::ffi::{c_void, CString};
 use std::sync::{Mutex, OnceLock};
 
+use crate::align::{AlignOpts, AlnHit};
 use crate::cluster::kmermatcher::{KmerParams, KmerPos16};
 use crate::cluster::reduced::ReducedAlphabet;
 use crate::cluster::AlnRec;
@@ -77,6 +78,21 @@ pub(crate) fn gpu_align_subset_for_clust(
     let g = gpu().as_ref().map_err(|e| format!("no GPU: {e}"))?;
     let _guard = g.lock.lock().unwrap_or_else(|e| e.into_inner());
     linclust::run_align_subset(g, db, qkeys, pref, p, db_res, sim_type)
+}
+
+/// GPU exact striped Smith-Waterman alignment for `easy-search` / `search` / `easy-linsearch` / `linsearch`;
+/// bit-identical to CPU `align::align_all_opts`.
+pub fn gpu_align_all(
+    q: &SeqDb,
+    t: &SeqDb,
+    pref: &[Vec<PrefHit>],
+    p: &Params,
+    same_db: bool,
+    o: &AlignOpts,
+) -> Result<Vec<Vec<AlnHit>>, String> {
+    let g = gpu().as_ref().map_err(|e| format!("no GPU: {e}"))?;
+    let _guard = g.lock.lock().unwrap_or_else(|e| e.into_inner());
+    linclust::run_align_all(g, q, t, pref, p, same_db, o)
 }
 
 /// Device buffer freed on drop.

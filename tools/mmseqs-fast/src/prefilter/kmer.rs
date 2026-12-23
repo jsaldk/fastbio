@@ -2,6 +2,16 @@
 //! (ports of `Sequence` seeds, `ExtendedSubstitutionMatrix` and `KmerGenerator`).
 
 use crate::matrix::SubMatrix;
+use std::sync::{Arc, OnceLock};
+
+/// Cached `(ExtMatrix(3), ExtMatrix(2))` for the fixed VTML80 (8.0, -0.2) k-mer matrix.
+pub fn cached_vtml80_ext(m: &SubMatrix, threads: usize) -> (Arc<ExtMatrix>, Arc<ExtMatrix>) {
+    static CACHE: OnceLock<(Arc<ExtMatrix>, Arc<ExtMatrix>)> = OnceLock::new();
+    let (a, b) = CACHE.get_or_init(|| {
+        (Arc::new(ExtMatrix::new(m, 3, threads)), Arc::new(ExtMatrix::new(m, 2, threads)))
+    });
+    (Arc::clone(a), Arc::clone(b))
+}
 
 /// Seeding alphabet: 20 amino acids (X excluded).
 pub const SEED_ALPH: usize = 20;
@@ -66,6 +76,7 @@ impl ExtMatrix {
         let mut index = vec![0u16; n * n];
         let sp = crate::util::SendPtr(score.as_mut_ptr());
         let ip = crate::util::SendPtr(index.as_mut_ptr());
+        let perm_idx_u16: Vec<u16> = perm_idx.iter().map(|&v| v as u16).collect();
         crate::util::par_for(n, threads, 64, |_, row| {
             let (sp, ip) = (&sp, &ip);
             let mut a = [0u8; 3];
@@ -74,33 +85,76 @@ impl ExtMatrix {
                 *d = (r % SEED_ALPH) as u8;
                 r /= SEED_ALPH;
             }
-            let mut sc: Vec<i16> = Vec::with_capacity(n);
-            for b in &perm_letters {
-                let mut s: i16 = 0;
-                for d in 0..mlen {
-                    s += m.sub[a[d] as usize][b[d] as usize];
+            let mut sc = [0i16; 8000];
+            let mut lo = i32::MAX;
+            let mut hi = i32::MIN;
+            if mlen == 3 {
+                let r0 = &m.sub[a[0] as usize];
+                let r1 = &m.sub[a[1] as usize];
+                let r2 = &m.sub[a[2] as usize];
+                let mut p = 0usize;
+                for b0 in 0..SEED_ALPH {
+                    let s0 = r0[b0];
+                    for b1 in 0..SEED_ALPH {
+                        let s01 = s0 + r1[b1];
+                        for b2 in 0..SEED_ALPH {
+                            let s = s01 + r2[b2];
+                            sc[p] = s;
+                            let si = s as i32;
+                            if si < lo { lo = si; }
+                            if si > hi { hi = si; }
+                            p += 1;
+                        }
+                    }
                 }
-                sc.push(s);
+            } else {
+                for (p, b) in perm_letters.iter().enumerate() {
+                    let mut s: i16 = 0;
+                    for d in 0..mlen {
+                        s += m.sub[a[d] as usize][b[d] as usize];
+                    }
+                    sc[p] = s;
+                    let si = s as i32;
+                    if si < lo { lo = si; }
+                    if si > hi { hi = si; }
+                }
             }
-            // stable descending counting sort by score
-            let lo = *sc.iter().min().unwrap() as i32;
-            let hi = *sc.iter().max().unwrap() as i32;
-            let mut start = vec![0usize; (hi - lo + 2) as usize];
-            for &s in &sc {
-                start[(hi - s as i32) as usize + 1] += 1;
-            }
-            for k in 1..start.len() {
-                start[k] += start[k - 1];
-            }
-            // SAFETY: each row is written by exactly one worker.
+            let span = (hi - lo + 2) as usize;
+            let mut start_stack = [0u16; 1024];
+            let mut start_heap: Vec<usize> = Vec::new();
             let srow = unsafe { std::slice::from_raw_parts_mut(sp.0.add(row * n), n) };
             let irow = unsafe { std::slice::from_raw_parts_mut(ip.0.add(row * n), n) };
-            for (p, &s) in sc.iter().enumerate() {
-                let b = (hi - s as i32) as usize;
-                let o = start[b];
-                start[b] += 1;
-                srow[o] = s;
-                irow[o] = perm_idx[p] as u16;
+            if span <= 1024 {
+                for p in 0..n {
+                    start_stack[(hi - sc[p] as i32) as usize + 1] += 1;
+                }
+                for k in 1..span {
+                    start_stack[k] += start_stack[k - 1];
+                }
+                for p in 0..n {
+                    let s = sc[p];
+                    let b = (hi - s as i32) as usize;
+                    let o = start_stack[b] as usize;
+                    start_stack[b] = (o + 1) as u16;
+                    srow[o] = s;
+                    irow[o] = perm_idx_u16[p];
+                }
+            } else {
+                start_heap.resize(span, 0);
+                for p in 0..n {
+                    start_heap[(hi - sc[p] as i32) as usize + 1] += 1;
+                }
+                for k in 1..span {
+                    start_heap[k] += start_heap[k - 1];
+                }
+                for p in 0..n {
+                    let s = sc[p];
+                    let b = (hi - s as i32) as usize;
+                    let o = start_heap[b];
+                    start_heap[b] = o + 1;
+                    srow[o] = s;
+                    irow[o] = perm_idx_u16[p];
+                }
             }
         });
         ExtMatrix { n, score, index }

@@ -229,37 +229,105 @@ impl SeqDb {
 
     /// New database whose entry k is entry `order[k]` of `self`.
     pub fn permuted(&self, order: &[usize]) -> SeqDb {
+        self.permuted_threads(order, 1)
+    }
+
+    /// Parallel permutation of `self` by `order`.
+    pub fn permuted_threads(&self, order: &[usize], threads: usize) -> SeqDb {
+        let m = order.len();
+        let threads = effective_threads(threads);
+        if threads <= 1 || m < 4096 {
+            let mut raw_tot = 0usize;
+            let mut hdr_tot = 0usize;
+            let mut id_tot = 0usize;
+            for &i in order {
+                raw_tot += self.len[i] as usize;
+                hdr_tot += self.hdr_off[i + 1] - self.hdr_off[i];
+                id_tot += self.id_off[i + 1] - self.id_off[i];
+            }
+            let mut db = SeqDb {
+                hdr_buf: Vec::with_capacity(hdr_tot),
+                hdr_off: Vec::with_capacity(m + 1),
+                id_buf: Vec::with_capacity(id_tot),
+                id_off: Vec::with_capacity(m + 1),
+                raw: Vec::with_capacity(raw_tot),
+                enc: Vec::with_capacity(raw_tot),
+                off: Vec::with_capacity(m),
+                len: Vec::with_capacity(m),
+            };
+            db.hdr_off.push(0);
+            db.id_off.push(0);
+            for &i in order {
+                db.off.push(db.raw.len());
+                db.len.push(self.len[i]);
+                db.raw.extend_from_slice(self.raw_seq(i));
+                db.enc.extend_from_slice(self.seq(i));
+                db.hdr_buf.extend_from_slice(self.header_bytes(i));
+                db.hdr_off.push(db.hdr_buf.len());
+                db.id_buf.extend_from_slice(self.id_bytes(i));
+                db.id_off.push(db.id_buf.len());
+            }
+            return db;
+        }
+
+        let mut off = Vec::with_capacity(m);
+        let mut len = Vec::with_capacity(m);
+        let mut hdr_off = Vec::with_capacity(m + 1);
+        let mut id_off = Vec::with_capacity(m + 1);
+        hdr_off.push(0usize);
+        id_off.push(0usize);
         let mut raw_tot = 0usize;
         let mut hdr_tot = 0usize;
         let mut id_tot = 0usize;
         for &i in order {
-            raw_tot += self.len[i] as usize;
+            let l = self.len[i];
+            off.push(raw_tot);
+            len.push(l);
+            raw_tot += l as usize;
             hdr_tot += self.hdr_off[i + 1] - self.hdr_off[i];
+            hdr_off.push(hdr_tot);
             id_tot += self.id_off[i + 1] - self.id_off[i];
+            id_off.push(id_tot);
         }
-        let mut db = SeqDb {
-            hdr_buf: Vec::with_capacity(hdr_tot),
-            hdr_off: Vec::with_capacity(order.len() + 1),
-            id_buf: Vec::with_capacity(id_tot),
-            id_off: Vec::with_capacity(order.len() + 1),
-            raw: Vec::with_capacity(raw_tot),
-            enc: Vec::with_capacity(raw_tot),
-            off: Vec::with_capacity(order.len()),
-            len: Vec::with_capacity(order.len()),
-        };
-        db.hdr_off.push(0);
-        db.id_off.push(0);
-        for &i in order {
-            db.off.push(db.raw.len());
-            db.len.push(self.len[i]);
-            db.raw.extend_from_slice(self.raw_seq(i));
-            db.enc.extend_from_slice(self.seq(i));
-            db.hdr_buf.extend_from_slice(self.header_bytes(i));
-            db.hdr_off.push(db.hdr_buf.len());
-            db.id_buf.extend_from_slice(self.id_bytes(i));
-            db.id_off.push(db.id_buf.len());
+        let mut raw: Vec<u8> = Vec::with_capacity(raw_tot);
+        let mut enc: Vec<u8> = Vec::with_capacity(raw_tot);
+        let mut hdr_buf: Vec<u8> = Vec::with_capacity(hdr_tot);
+        let mut id_buf: Vec<u8> = Vec::with_capacity(id_tot);
+        // SAFETY: every byte in 0..*_tot is initialized in the disjoint par_for below.
+        unsafe {
+            raw.set_len(raw_tot);
+            enc.set_len(raw_tot);
+            hdr_buf.set_len(hdr_tot);
+            id_buf.set_len(id_tot);
         }
-        db
+        let raw_p = SendPtr(raw.as_mut_ptr());
+        let enc_p = SendPtr(enc.as_mut_ptr());
+        let hdr_p = SendPtr(hdr_buf.as_mut_ptr());
+        let id_p = SendPtr(id_buf.as_mut_ptr());
+        let off_ref = &off;
+        let hdr_off_ref = &hdr_off;
+        let id_off_ref = &id_off;
+        par_for(m, threads, 2048, |_, k| {
+            let i = order[k];
+            let l = self.len[i] as usize;
+            let dst_r = off_ref[k];
+            let src_r = self.off[i];
+            let rp = &raw_p;
+            let ep = &enc_p;
+            let hp = &hdr_p;
+            let ip = &id_p;
+            unsafe {
+                std::ptr::copy_nonoverlapping(self.raw.as_ptr().add(src_r), rp.0.add(dst_r), l);
+                std::ptr::copy_nonoverlapping(self.enc.as_ptr().add(src_r), ep.0.add(dst_r), l);
+                let h0 = self.hdr_off[i];
+                let hl = self.hdr_off[i + 1] - h0;
+                std::ptr::copy_nonoverlapping(self.hdr_buf.as_ptr().add(h0), hp.0.add(hdr_off_ref[k]), hl);
+                let i0 = self.id_off[i];
+                let il = self.id_off[i + 1] - i0;
+                std::ptr::copy_nonoverlapping(self.id_buf.as_ptr().add(i0), ip.0.add(id_off_ref[k]), il);
+            }
+        });
+        SeqDb { hdr_buf, hdr_off, id_buf, id_off, raw, enc, off, len }
     }
 
     pub fn read_fasta(path: &str, m: &SubMatrix) -> Result<SeqDb, String> {
