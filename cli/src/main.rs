@@ -1081,6 +1081,29 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "CPU EPYC AVX2 16t (500q vs 575k)", throughput: "350.0s (vs 840.1s 16t)", speedup: "2.40x (1.25x 100q)", parity: "cmp byte-identical", vram: "0.00 GiB" },
         ],
     },
+    ToolSpec {
+        name: "bbduk-fast",
+        bin: "bbduk-fast",
+        alias: "bbduk",
+        dir: "tools/bbduk-fast",
+        cuda_so: "",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "BBTools 38.94 BBDuk (adapter/quality trimming & PhiX k-mer filtering)",
+        summary: "Byte-exact Rust + C11 AVX-512/AVX2 + zlib-rs BBDuk drop-in (zero JVM)",
+        peak_throughput: "1.52M PE reads/s (0.66s / 1M PE, 16t)",
+        peak_speedup: "5.20x 1M PE adapt+qtrim (16t; 8-22x 30k) / 4.68x PhiX (1t) / 6-73x less RAM",
+        exact_parity: "100% byte-identical cmp (23/23 verified; 1t==16t; scalar==avx2)",
+        vram: "0.00 GiB (CPU SIMD)",
+        weights_hint: "No weights required (accepts standard FASTA adapter/contaminant refs)",
+        cache_subdir: "bbduk-fast",
+        example_cmd: "fastbio bbduk in1=R1.fq in2=R2.fq out1=c1.fq out2=c2.fq ref=adapters.fa ktrim=r k=23 mink=11 hdist=1 qtrim=rl trimq=10 tpe tbo t=16",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC AVX2 16t (1M PE adapt+qtrim)", throughput: "0.66s (vs 3.43s 16t)", speedup: "5.20x wall / 5.47x CPU", parity: "cmp byte-identical", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 1t (1M SE PhiX k=31)",   throughput: "2.39s (vs 11.18s 1t)", speedup: "4.68x wall / 17.2x RAM", parity: "cmp byte-identical", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (1M SE qtrim)",      throughput: "0.63s (vs 2.63s 16t)", speedup: "4.17x wall / 15.4x CPU", parity: "cmp byte-identical", vram: "0.00 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
@@ -1740,7 +1763,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 45);
+        assert_eq!(TOOLS.len(), 46);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -1787,6 +1810,7 @@ mod tests {
             ("samtools", "samtools-fast"),
             ("mmseqs", "mmseqs-fast"),
             ("blastp", "blastp-fast"),
+            ("bbduk", "bbduk-fast"),
         ] {
             assert_eq!(find_tool(alias).unwrap().name, full);
             assert_eq!(find_tool(full).unwrap().alias, alias);

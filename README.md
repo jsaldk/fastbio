@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 45 Native Tools
+## Overview of All 46 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 45 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 46 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -567,6 +567,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>0.28G → <b>0.35G</b> (100q) · 0.95G → <b>1.48G</b> (0 VRAM)</sub></td>
       <td><sub>100% byte-identical <code>cmp</code> (1t=16t=GPU)</sub></td>
     </tr>
+    <tr>
+      <td><b><a href="tools/bbduk-fast/README.md">bbduk-fast</a></b><br><sub>BBTools BBDuk 38.94 · <a href="https://sourceforge.net/projects/bbmap/">Code</a> · <a href="https://doi.org/10.1371/journal.pone.0185056">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-3-6-5-2x.svg" alt="3.6-5.2x"><br><sub>5.2× 1M PE adapt+qtrim (16t; 8–22× on 30k) · 4.7× PhiX</sub></td>
+      <td><sub>3.43s → <b>0.66s</b> (1M PE, 16t) · 11.2s → <b>2.39s</b> (PhiX, 1t)</sub></td>
+      <td><sub>711M → <b>115M</b> (−6.2×) · 367M → <b>5M</b> (1t, −73×)</sub></td>
+      <td><sub>100% byte-exact <code>cmp</code> (23/23 verified, 1t=16t)</sub></td>
+    </tr>
   </tbody>
 </table>
 
@@ -632,6 +640,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**MCL**](https://micans.org/mcl/) (14-137, Markov Cluster Algorithm) | Stijn van Dongen (EBI) | [Code](https://micans.org/mcl/) · [Paper](https://doi.org/10.1137/040608635) · GPL-3.0 · [fastbio](tools/mcl-fast/README.md) |
 | [**Cutadapt**](https://github.com/marcelm/cutadapt) (3.1) | Marcel Martin (NBIS / SciLifeLab) | [Code](https://github.com/marcelm/cutadapt) · [Paper](https://doi.org/10.14806/ej.17.1.200) · MIT · [fastbio](tools/cutadapt-fast/README.md) |
 | [**JET2**](http://www.lcqb.upmc.fr/JET2/) (2015) | Elodie Laine, Alessandra Carbone (JET2); Stefan Engelen, Ladislas A. Trojan, Sophie Sacquin-Mora, Richard Lavery & Alessandra Carbone (JET) | [Code](http://www.lcqb.upmc.fr/JET2/) · [JET2](https://doi.org/10.1371/journal.pcbi.1004580) · [JET](https://doi.org/10.1371/journal.pcbi.1000267) · Clean-room from papers (upstream: academic Java dist) · [fastbio](tools/jet2-fast/README.md) |
+| [**BBTools BBDuk**](https://sourceforge.net/projects/bbmap/) (38.94) | Brian Bushnell (DOE Joint Genome Institute, LBNL) | [Code](https://sourceforge.net/projects/bbmap/) · [Paper](https://doi.org/10.1371/journal.pone.0185056) · BSD-3-Clause · [fastbio](tools/bbduk-fast/README.md) |
 
 ---
 
@@ -639,7 +648,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 ```bash
 ./scripts/build_all.sh
-./dist/bin/fastbio list     # List all 45 registered tools
+./dist/bin/fastbio list     # List all 46 registered tools
 ./dist/bin/fastbio bench    # Print benchmark table
 ./dist/bin/fastbio info     # Inspect local CPU SIMD ISAs & NVIDIA GPUs
 ./dist/bin/fastbio doctor   # Verify toolchain and shared library health
