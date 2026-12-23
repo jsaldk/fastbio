@@ -95,3 +95,8 @@ where
 pub struct SendPtr<T>(pub *mut T);
 unsafe impl<T> Send for SendPtr<T> {}
 unsafe impl<T> Sync for SendPtr<T> {}
+
+pub fn prof_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("FOLDSEEK_FAST_PROFILE").is_some_and(|v| !v.is_empty() && v != "0"))
+}

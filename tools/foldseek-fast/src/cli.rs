@@ -64,7 +64,7 @@ pub struct ClusterCfg {
 }
 
 pub fn usage_main() -> &'static str {
-    "foldseek-fast v0.1.0 - Native Rust + AVX-512/AVX2 + Dual CUDA 13/12 drop-in replacement for Foldseek\n\
+    "foldseek-fast v0.2.0 - Native Rust + AVX-512/AVX2 + Dual CUDA 13/12 drop-in replacement for Foldseek\n\
      \n\
      usage: foldseek-fast <command> [<args>]\n\
      \n\

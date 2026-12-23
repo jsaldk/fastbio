@@ -5,14 +5,14 @@
 
 **AI-accelerated native Rust, C, and CUDA rewrites of widely used bioinformatics and protein ML tools** — inspired by [**colabfold-cuda**](https://github.com/sokrypton/colabfold-cuda) by [Sergey Ovchinnikov](https://github.com/sokrypton), which sparked this effort by showing how far standalone, zero-bloat native ports can push scientific bioinformatics software.
 
-Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd` links only `libc`, `libm`, and `libgcc_s`). Each tool automatically uses an NVIDIA GPU when available (`--device auto`, dynamically loading CUDA 13 or CUDA 12 via `dlopen`) and falls back seamlessly to multithreaded CPU SIMD (`AMX-BF16`, `AVX-512`, `AVX2`) on CPU-only machines.
+Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd` links only `libc`, `libm`, and `libgcc_s`), preserves unmodified upstream CLI flags and default settings, and runs **pure CPU by default** (`--device cpu`, multithreaded `AMX-BF16` / `AVX-512` / `AVX2` SIMD, `0` VRAM) while optionally accelerating on NVIDIA GPUs (`--device gpu` / `--gpu 1` / `--device auto`, dynamically loading CUDA 13 or CUDA 12 via `dlopen`).
 
 ---
 
-## Overview of All 60 Native Tools
+## Overview of All 64 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 60 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 64 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -32,6 +32,66 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     </tr>
   </thead>
   <tbody>
+    <tr>
+      <td rowspan="2"><b><a href="tools/mmseqs-fast/README.md">mmseqs-fast</a></b><br><sub>MMseqs2 18-8cc5c (v0.2.1) · <a href="https://github.com/soedinglab/MMseqs2">Code</a> · <a href="https://doi.org/10.1038/s41467-018-04964-5">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-2-9-9-8x.svg" alt="2.9-9.8x"><br><sub>9.4–9.8× <code>linclust</code> · 3.9× <code>linsearch</code> · 3.5× <code>cluster</code> · 2.9–3.0× <code>search</code> (default CPU)</sub></td>
+      <td><sub>7.31s → <b>0.75s</b> (344k <code>linclust</code>) · <code>sp100k</code> <code>linsearch</code> 3.9×</sub></td>
+      <td><sub>386M → <b>447M</b> (344k, 0 VRAM)</sub></td>
+      <td><sub>32/32 CPU + 8/8 GPU · 2,301/2,301 exact</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-5-9-20-9x.svg" alt="5.9-20.9x"><br><sub>20.9× <code>search</code> pref1 (L4/L40; 11.8× A5000) · 5.9–6.4× <code>linclust</code> · 3.1–3.9× <code>cluster</code></sub></td>
+      <td><sub>15.4s → <b>0.74s</b> (L4 pref1) · 15.4s → <b>2.62s</b> (<code>linclust</code>)</sub></td>
+      <td><sub><b>1.56G</b> VRAM (<code>--gpu 1</code> CUDA 13/12 <code>dlopen</code>)</sub></td>
+      <td><sub>CPU=CU13=CU12 exact · ARI=1.0</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/foldseek-fast/README.md">foldseek-fast</a></b><br><sub>Foldseek (v0.2.0) · <a href="https://github.com/steineggerlab/foldseek">Code</a> · <a href="https://doi.org/10.1038/s41587-023-01773-0">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-2-3-12-5x.svg" alt="2.3-12.5x"><br><sub>12.5× <code>createdb</code> · 8.38× <code>cluster</code> 1k · 2.27× <code>easy-search</code> 195k (16t, default CPU)</sub></td>
+      <td><sub>4.02s → <b>0.48s</b> (1k <code>cluster</code>) · 6.02s → <b>2.65s</b> (195k)</sub></td>
+      <td><sub>863M → <b>191M</b> (−4.5×, 0 VRAM)</sub></td>
+      <td><sub>4,776/4,776 3Di · 474/474 recall · ARI=1.0</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-8-0-23-9x.svg" alt="8.0-23.9x"><br><sub>23.9× vs stock / 9.7× vs v0.1 (195k CATH50) · 11.1× <code>cluster -tm 0.5</code></sub></td>
+      <td><sub>48.5s → <b>1.82–2.03s</b> (L4/L40/A5000 ungapped)</sub></td>
+      <td><sub><b>0.52–0.76G</b> VRAM (−8.3×, <code>--gpu 1</code>)</sub></td>
+      <td><sub>CPU=CU13=CU12 exact (incl. TM+LDDT+CIGAR)</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/foldmason-fast/README.md">foldmason-fast</a></b><br><sub>FoldMason (v0.2.0) · <a href="https://github.com/steineggerlab/foldmason">Code</a> · <a href="https://doi.org/10.1038/s41587-026-03030-6">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-3-0-58-0x.svg" alt="3.0-58.0x"><br><sub>58× globins · 11.7× <code>cath_100</code> · 4.2× <code>cath_200</code> · 3.0× <code>cath_500</code> (16t, default CPU)</sub></td>
+      <td><sub>0.58s → <b>0.01s</b> (26 globins) · 0.82s → <b>0.07s</b> (100)</sub></td>
+      <td><sub>695 KB bin · 2–8M RAM (0 VRAM)</sub></td>
+      <td><sub>+0.004 to +0.070 LDDT · 1t=16t exact</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-7-6-14-3x.svg" alt="7.6-14.3x"><br><sub>13.7× L4 / 11.8× L40 (<code>cath_800</code>, 337 GCUPS) · 14.3× <code>--refine-iters 5</code></sub></td>
+      <td><sub>24.0s → <b>1.75s</b> (L4) · 17.9s → <b>1.51s</b> (L40)</sub></td>
+      <td><sub>643–1206M → <b>182M</b> + <b>0.20–0.43G</b> VRAM</sub></td>
+      <td><sub>CPU=CU13=CU12 exact (IEEE-754 LDDT)</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/hhsuite-fast/README.md">hhsuite-fast</a></b><br><sub>HH-suite 3.3.0 (<code>hhblits</code>/<code>hhsearch</code>) · <a href="https://github.com/soedinglab/hh-suite">Code</a> · <a href="https://doi.org/10.1186/s12859-019-3019-7">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-2-5-6-4x.svg" alt="2.5-6.4x"><br><sub>5.5–6.4× <code>hhblits -n 2</code> · 4.1–5.0× <code>hhsearch</code> (400p; 2.5–3.3× 6k DB, default CPU)</sub></td>
+      <td><sub>3.18s → <b>0.50s</b> (<code>hhblits</code>) · 27.8s → <b>8.3s</b> (6k DB)</sub></td>
+      <td><sub>868M → <b>28M</b> (−31×, 0 VRAM)</sub></td>
+      <td><sub>100% byte-exact <code>.hhr</code> + <code>-oa3m</code></sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-2-4-4-1x.svg" alt="2.4-4.1x"><br><sub>4.1× RTX 5090 <code>hhblits</code> · 2.4–3.3× A5000 6k DB (<code>--device cuda</code>)</sub></td>
+      <td><sub>26.9s → <b>11.2s</b> (6k <code>hhsearch</code>) · 33.4s → <b>10.1s</b></sub></td>
+      <td><sub>1127M → <b>264M</b> + <b>0.21–0.65G</b> VRAM</sub></td>
+      <td><sub>CPU=CU13=CU12=stock 3.3.0 exact</sub></td>
+    </tr>
     <tr>
       <td rowspan="2"><b><a href="tools/muscle-fast/README.md">muscle-fast</a></b><br><sub>MUSCLE v5.3 · <a href="https://github.com/rcedgar/muscle">Code</a> · <a href="https://doi.org/10.1038/s41467-022-34630-w">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
@@ -538,21 +598,6 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>11/11 100% 0B MD5 · bidirectional BAM/BAI interop</sub></td>
     </tr>
     <tr>
-      <td rowspan="2"><b><a href="tools/mmseqs-fast/README.md">mmseqs-fast</a></b><br><sub>MMseqs2 18-8cc5c (v0.2.0) · <a href="https://github.com/soedinglab/MMseqs2">Code</a> · <a href="https://doi.org/10.1038/s41467-018-04964-5">Paper</a></sub></td>
-      <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="20" src="assets/badges/gpu-5-9-20-9x.svg" alt="5.9-20.9x"><br><sub>20.9× <code>search</code> pref1 (L40; 10.1–10.4× L4) · 5.9–6.4× <code>linclust</code> · 3.1–3.9× <code>cluster</code></sub></td>
-      <td><sub>15.4s → <b>2.62s</b> (<code>linclust</code>) · <b>1.56G</b> VRAM (<code>search</code> pref1)</sub></td>
-      <td><sub>CUDA 13/12 <code>dlopen</code> · auto CPU fallback</sub></td>
-      <td><sub>CPU=CU13=CU12 · ARI=1.0 · <code>linsearch</code> MD5 exact</sub></td>
-    </tr>
-    <tr>
-      <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-2-9-9-8x.svg" alt="2.9-9.8x"><br><sub>9.4–9.8× <code>linclust</code> · 3.9× <code>linsearch</code> · 3.5× <code>cluster</code> · 2.9–3.0× <code>search</code></sub></td>
-      <td><sub>7.31s → <b>0.75s</b> (344k <code>linclust</code>) · <code>sp100k</code> <code>linsearch</code> 3.9×</sub></td>
-      <td><sub>386M → <b>447M</b> (344k, 0 VRAM)</sub></td>
-      <td><sub>32/32 CPU + 8/8 GPU · 2,301/2,301 exact</sub></td>
-    </tr>
-    <tr>
       <td rowspan="2"><b><a href="tools/blastp-fast/README.md">blastp-fast</a></b><br><sub>NCBI BLAST+ 2.9.0 · <a href="https://blast.ncbi.nlm.nih.gov/">Code</a> · <a href="https://doi.org/10.1186/1471-2105-10-421">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
       <td><img height="20" src="assets/badges/gpu-4-7-52-4x.svg" alt="4.7-52.4x"><br><sub>4.7–4.9× 100q · 6.6× 500q (8.3× 44k-aa) · 52.4× RTX 5090</sub></td>
@@ -672,27 +717,49 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>bidir <code>.icm</code> · 98.8–99.5% stop · 1t=16t</sub></td>
     </tr>
     <tr>
-      <td><b><a href="tools/foldmason-fast/README.md">foldmason-fast</a></b><br><sub>FoldMason · <a href="https://github.com/steineggerlab/foldmason">Code</a> · <a href="https://doi.org/10.1038/s41587-026-03030-6">Paper</a></sub></td>
+      <td rowspan="2"><b><a href="tools/diamond-fast/README.md">diamond-fast</a></b><br><sub>DIAMOND 2.1.24 · <a href="https://github.com/bbuchfink/diamond">Code</a> · <a href="https://doi.org/10.1038/s41592-021-01101-x">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-5-4-16-3x.svg" alt="5.4-16.3x"><br><sub>6.9× <code>easy-msa</code> (8t; 16.3× 16t) · 5.4–7.6× <code>structuremsa</code></sub></td>
-      <td><sub>0.482s → <b>0.070s</b> (26 globins, 8t)</sub></td>
-      <td><sub>642 KB bin (std-only, 0 VRAM)</sub></td>
-      <td><sub>+0.070 avg MSA LDDT · 1t=16t exact</sub></td>
+      <td><img height="20" src="assets/badges/cpu-1-7-4-0x.svg" alt="1.7-4.0x"><br><sub>4.00× <code>--sensitive</code> · 1.66× default (500q × 575k Swiss-Prot 16t, default CPU)</sub></td>
+      <td><sub>35.2s → <b>8.79s</b> (<code>--sensitive</code>) · 6.65s → <b>4.01s</b></sub></td>
+      <td><sub>1023M → <b>318–432M</b> (−2.5×, 0 VRAM)</sub></td>
+      <td><sub>100% recall (495/495) · r=0.9948 · 1t=16t</sub></td>
     </tr>
     <tr>
-      <td rowspan="2"><b><a href="tools/foldseek-fast/README.md">foldseek-fast</a></b><br><sub>Foldseek · <a href="https://github.com/steineggerlab/foldseek">Code</a> · <a href="https://doi.org/10.1038/s41587-023-01773-0">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="20" src="assets/badges/gpu-5-5x.svg" alt="5.5x"><br><sub>5.49× CU13 / 5.53× CU12 (100q × 195k CATH50 ungapped)</sub></td>
-      <td><sub>48.54s → <b>8.77s</b> (A5000 ungapped)</sub></td>
-      <td><sub><b>4.3G</b> VRAM (CUDA 13/12 <code>dlopen</code>)</sub></td>
-      <td><sub>CPU=CU13=CU12 exact · 100% recall</sub></td>
+      <td><img height="20" src="assets/badges/gpu-5-7-15-4x.svg" alt="5.7-15.4x"><br><sub>15.36× <code>--sensitive</code> · 5.73× default vs 16t (49× vs 1t, L40; 11.7× L4; 9.9× A5000)</sub></td>
+      <td><sub>35.2s → <b>2.29s</b> (L40 <code>--sens</code>) · 6.65s → <b>1.16s</b></sub></td>
+      <td><sub>966–1023M → <b>496–632M</b> + <b>0.57–0.68G</b> VRAM</sub></td>
+      <td><sub>CPU=CU13=CU12 exact (L40/L4/A5000)</sub></td>
     </tr>
     <tr>
+      <td rowspan="2"><b><a href="tools/iqtree-fast/README.md">iqtree-fast</a></b><br><sub>IQ-TREE 1.6.2 · <a href="https://github.com/iqtree/iqtree2">Code</a> · <a href="https://doi.org/10.1093/molbev/msaa015">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-12-5x.svg" alt="12.5x"><br><sub>12.5× <code>createdb</code> (3Di exact) · <code>easy-search</code> &amp; <code>easy-cluster</code></sub></td>
-      <td><sub>4,776/4,776 3Di exact · bidir DB interop</sub></td>
-      <td><sub>948 KB bin (0 VRAM)</sub></td>
-      <td><sub>100% recall (474/474) · ARI=1.0</sub></td>
+      <td><img height="20" src="assets/badges/cpu-6-5-23-2x.svg" alt="6.5-23.2x"><br><sub>23.2× vs 1t / 6.5× vs 16t (<code>50×2000 LG+G4</code> ML, default CPU)</sub></td>
+      <td><sub>198.4s → <b>8.55s</b> (1t) · 42.5s → <b>6.56s</b> (16t)</sub></td>
+      <td><sub>54M → <b>50M</b> (0 VRAM)</sub></td>
+      <td><sub>11/11 DNA+AA exact <code>lnL</code> · RF=0</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-13-7-112-8x.svg" alt="13.7-112.8x"><br><sub>112.8× vs 1t / 24.1× vs 16t A5000 (64×/13.7× L40) · 16.2× <code>200×5000 -te</code></sub></td>
+      <td><sub>198.4s → <b>1.76s</b> (A5000 ML) · 21.7s → <b>1.34s</b> (L40)</sub></td>
+      <td><sub>539M → <b>182M</b> + <b>0.23–0.70G</b> VRAM</sub></td>
+      <td><sub>CU13=CU12=L40=A5000 (0.00e+00 ΔlnL)</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/minimap2-fast/README.md">minimap2-fast</a></b><br><sub>minimap2 2.17 · <a href="https://github.com/lh3/minimap2">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/bty191">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-1-1-2-0x.svg" alt="1.1-2.0x"><br><sub>1.95× <code>asm5</code> · 1.86× <code>map-hifi</code> · 1.46× <code>map-ont</code> · beats stock all 7 presets (16t, default CPU)</sub></td>
+      <td><sub>1.10s → <b>0.59s</b> (HiFi) · 1.84s → <b>1.26s</b> (ONT)</sub></td>
+      <td><sub>99–596M RAM (674 KB bin, 0 VRAM)</sub></td>
+      <td><sub>100.00% map+strand · 1t=16t exact</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-4-8-8-8x.svg" alt="4.8-8.8x"><br><sub>8.79× <code>map-hifi</code> · 6.43× <code>map-ont</code> (A5000; 7.98×/6.15× L4) · 2.17× <code>sr</code> PE SAM</sub></td>
+      <td><sub>9.67s → <b>1.10s</b> (HiFi) · 10.7s → <b>1.66s</b> (ONT)</sub></td>
+      <td><sub><b>0.40–1.01G</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>CPU=CU13=CU12 exact across L4/A5000/L40</sub></td>
     </tr>
   </tbody>
 </table>
@@ -774,6 +841,10 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**Glimmer**](https://ccb.jhu.edu/software/glimmer/) (3.02, `glimmer3`/`build-icm`/`long-orfs`/`extract`/`multi-extract`) | Arthur L. Delcher, Kirsten A. Bratke, Edwin C. Powers & Steven L. Salzberg (JHU) | [Code](https://ccb.jhu.edu/software/glimmer/) · [Paper](https://doi.org/10.1093/bioinformatics/btm009) · Artistic / MIT clean-room · [fastbio](tools/glimmer3-fast/README.md) |
 | [**FoldMason**](https://github.com/steineggerlab/foldmason) (`easy-msa`, `structuremsa`, `createdb`) | Cameron L. M. Gilchrist, Milot Mirdita & Martin Steinegger (Seoul National Univ.) | [Code](https://github.com/steineggerlab/foldmason) · [Paper](https://doi.org/10.1038/s41587-026-03030-6) · GPL-3.0 · [fastbio](tools/foldmason-fast/README.md) |
 | [**Foldseek**](https://github.com/steineggerlab/foldseek) (`createdb`, `easy-search`, `search`, `convertalis`, `easy-cluster`, `cluster`) | Michel van Kempen, Stephanie S. Kim, Charlotte Tumescheit, Milot Mirdita, Jeongjae Lee, Cameron L. M. Gilchrist, Johannes Söding & Martin Steinegger | [Code](https://github.com/steineggerlab/foldseek) · [Paper](https://doi.org/10.1038/s41587-023-01773-0) · GPL-3.0 · [fastbio](tools/foldseek-fast/README.md) |
+| [**HH-suite 3**](https://github.com/soedinglab/hh-suite) (3.3.0, `hhblits`/`hhsearch`) | Martin Steinegger, Markus Meier, Milot Mirdita, Harald Vöhringer, Stephan J. Haunsberger & Johannes Söding | [Code](https://github.com/soedinglab/hh-suite) · [Paper](https://doi.org/10.1186/s12859-019-3019-7) · GPL-3.0 · [fastbio](tools/hhsuite-fast/README.md) |
+| [**DIAMOND**](https://github.com/bbuchfink/diamond) (2.1.24, `makedb`/`blastp`) | Benjamin Buchfink, Klaus Reuter & Hajk-Georg Drost | [Code](https://github.com/bbuchfink/diamond) · [Paper](https://doi.org/10.1038/s41592-021-01101-x) · GPL-3.0 · [fastbio](tools/diamond-fast/README.md) |
+| [**IQ-TREE**](https://github.com/iqtree/iqtree2) (1.6.2, ML phylogenetics, `MFP`, `SH-aLRT`, `UFBoot`) | Bui Quang Minh, Heiko A. Schmidt, Olga Chernomor, Dominik Schrempf, Michael D. Woodhams, Arndt von Haeseler & Robert Lanfear | [Code](https://github.com/iqtree/iqtree2) · [Paper](https://doi.org/10.1093/molbev/msaa015) · GPL-2.0 · [fastbio](tools/iqtree-fast/README.md) |
+| [**minimap2**](https://github.com/lh3/minimap2) (2.17, `map-ont`/`map-pb`/`map-hifi`/`sr`/`asm5`/`asm10`/`asm20`) | Heng Li | [Code](https://github.com/lh3/minimap2) · [Paper](https://doi.org/10.1093/bioinformatics/bty191) · MIT · [fastbio](tools/minimap2-fast/README.md) |
 
 ---
 
@@ -781,7 +852,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 ```bash
 ./scripts/build_all.sh
-./dist/bin/fastbio list     # List all 60 registered tools
+./dist/bin/fastbio list     # List all 64 registered tools
 ./dist/bin/fastbio bench    # Print benchmark table
 ./dist/bin/fastbio info     # Inspect local CPU SIMD ISAs & NVIDIA GPUs
 ./dist/bin/fastbio doctor   # Verify toolchain and shared library health

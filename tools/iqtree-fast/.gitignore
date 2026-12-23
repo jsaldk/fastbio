@@ -1,0 +1,9 @@
+/target
+/logs
+*.log
+*.treefile
+*.iqtree
+*.bionj
+*.mldist
+*.ckp.gz
+libiqtree_fast_cuda*.so

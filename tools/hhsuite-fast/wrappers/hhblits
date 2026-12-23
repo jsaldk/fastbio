@@ -1,0 +1,9 @@
+#!/bin/sh
+# Drop-in HH-suite 3.3.0 `hhblits`: same options, same output files.
+# Install layout: <prefix>/bin/hhsuite-fast, <prefix>/lib/libhhsuite_fast_cuda*.so, <prefix>/wrappers/hhblits
+here=$(dirname "$(readlink -f "$0")")
+for b in "$here/../bin/hhsuite-fast" "$here/hhsuite-fast"; do
+  [ -x "$b" ] && exec "$b" hhblits "$@"
+done
+echo "hhblits: hhsuite-fast binary not found next to $0 or in ../bin" >&2
+exit 127

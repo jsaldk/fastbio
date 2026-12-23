@@ -455,8 +455,12 @@ pub fn read_aln_db(path: &str, q: &StructDb, t: &StructDb, need_struct_metrics: 
             }
 
             let (alntm, qtm, ttm, rmsd, lddt) = if need_struct_metrics && q.has_ca && t.has_ca && pairs.len() >= 3 {
-                let tm = compute_tm_metrics(q.ca_coords(qi), t.ca_coords(ti), &pairs);
-                let ld = compute_lddt(q.ca_coords(qi), t.ca_coords(ti), &pairs);
+                let mut qca_buf = Vec::new();
+                let mut tca_buf = Vec::new();
+                q.decode_ca_into(qi, &mut qca_buf);
+                t.decode_ca_into(ti, &mut tca_buf);
+                let tm = compute_tm_metrics(&qca_buf, &tca_buf, &pairs);
+                let ld = compute_lddt(&qca_buf, &tca_buf, &pairs);
                 (tm.alntmscore, tm.qtmscore, tm.ttmscore, tm.rmsd, ld)
             } else {
                 (0.0, 0.0, 0.0, 0.0, 0.0)

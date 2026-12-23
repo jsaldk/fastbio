@@ -236,6 +236,52 @@ fn sift_down_max(h: &mut [u16], mut i: usize, n: usize) {
     h[i] = val;
 }
 
+/// Exact one-based order statistic and inclusive population via 2-pass byte histogram.
+/// Only the two byte buckets containing the cutoff are scanned; does not reorder `kmers`.
+fn byte_cutoff(kmers: &[(u64, u32, u16)], rank: usize) -> (u16, usize) {
+    debug_assert!((1..=kmers.len()).contains(&rank));
+    let mut hi = [0usize; 256];
+    for &(_, _, h) in kmers {
+        hi[(h >> 8) as usize] += 1;
+    }
+    let mut skipped = 0usize;
+    let mut prefix = 0usize;
+    while skipped + hi[prefix] < rank {
+        skipped += hi[prefix];
+        prefix += 1;
+    }
+    let mut lo = [0usize; 256];
+    for &(_, _, h) in kmers {
+        if (h >> 8) as usize == prefix {
+            lo[(h & 255) as usize] += 1;
+        }
+    }
+    let mut suffix = 0usize;
+    while skipped + lo[suffix] < rank {
+        skipped += lo[suffix];
+        suffix += 1;
+    }
+    (((prefix << 8) | suffix) as u16, skipped + lo[suffix])
+}
+
+#[cfg(test)]
+#[test]
+fn byte_cutoff_keeps_threshold_ties() {
+    let mut seed = 42u32;
+    for mask in [0u16, 7, 0xff00, u16::MAX] {
+        let v: Vec<_> = (0..4096u32)
+            .map(|pos| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (1u64, pos, (seed >> 16) as u16 & mask)
+            })
+            .collect();
+        for m in [1, 2, 19, 63, 512, v.len()] {
+            let t = nth_smallest_u16(&v, m, &mut Vec::new());
+            assert_eq!(byte_cutoff(&v, m), (t, v.iter().filter(|x| x.2 <= t).count()));
+        }
+    }
+}
+
 /// Extract selected k-mers for one sequence into `emit(kmer, pos)`.
 #[inline]
 pub(crate) fn sequence_kmers_fast<F: FnMut(u64, u32)>(
@@ -346,11 +392,16 @@ pub(crate) fn sequence_kmers_fast<F: FnMut(u64, u32)>(
         return;
     }
 
-    let t = nth_smallest_u16(kmers, kmer_considered, &mut scratch.heap);
-    let mut in_bins = 0usize;
-    for &(_, _, h) in kmers.iter() {
-        in_bins += (h <= t) as usize;
-    }
+    let (t, in_bins) = if seq_kmer_count >= 256 && kmer_considered >= 16 {
+        byte_cutoff(kmers, kmer_considered)
+    } else {
+        let t = nth_smallest_u16(kmers, kmer_considered, &mut scratch.heap);
+        let mut cnt = 0usize;
+        for &(_, _, h) in kmers.iter() {
+            cnt += (h <= t) as usize;
+        }
+        (t, cnt)
+    };
     let mut threshold = t as u32 + 1;
     let mut too_much = in_bins.wrapping_sub(kmer_considered) as i32;
     let mut selected = 0usize;

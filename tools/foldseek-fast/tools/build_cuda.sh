@@ -17,7 +17,7 @@ build() {
     local flavor=$1 nvcc=$2 lib=$3; shift 3
     local fb="$TMP/$flavor.fatbin"
     "$nvcc" -fatbin -O3 -std=c++17 --threads "$JOBS" "$@" -o "$fb" "$SRC/cuda/foldseek_kernels.cu"
-    (cd "$TMP" && "$CC" -O2 -fPIC -shared -fvisibility=default -fno-ident \
+    (cd "$TMP" && "$CC" -O2 -fPIC -shared -fvisibility=hidden -fno-ident \
         -ffile-prefix-map="$SRC"=. -ffile-prefix-map="$TMP"=. \
         -DSHIM_FLAVOR="\"$flavor\"" -DFATBIN_PATH="\"$flavor.fatbin\"" \
         -Wl,--as-needed -Wl,-z,noexecstack \

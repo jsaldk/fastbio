@@ -377,7 +377,20 @@ pub fn align_all(q: &SeqDb, t: &SeqDb, pref: &[Vec<PrefHit>], p: &Params, same_d
 }
 
 pub fn align_all_opts(q: &SeqDb, t: &SeqDb, pref: &[Vec<PrefHit>], p: &Params, same_db: bool, o: &AlignOpts) -> Vec<Vec<AlnHit>> {
-    assert_eq!(pref.len(), q.n(), "prefilter result count != query count");
+    align_rows(q, t, pref, p, same_db, o, false)
+}
+
+/// Exhaustive mode has a single read-only target roster; share it across all queries instead of
+/// allocating `q.n() * t.n()` duplicate `PrefHit` entries.
+pub(crate) fn exhaustive(q: &SeqDb, t: &SeqDb, p: &Params, same_db: bool) -> Vec<Vec<AlnHit>> {
+    let row = (0..t.n() as u32)
+        .map(|target| PrefHit { target, score: 0, diag: 0 })
+        .collect();
+    align_rows(q, t, &[row], p, same_db, &AlignOpts::default(), true)
+}
+
+fn align_rows(q: &SeqDb, t: &SeqDb, pref: &[Vec<PrefHit>], p: &Params, same_db: bool, o: &AlignOpts, shared: bool) -> Vec<Vec<AlnHit>> {
+    assert_eq!(pref.len(), if shared { 1 } else { q.n() }, "prefilter result count != query count");
     if p.score_bias != 0.0 {
         panic!("--score-bias {} is not supported (only 0)", p.score_bias);
     }
@@ -413,13 +426,14 @@ pub fn align_all_opts(q: &SeqDb, t: &SeqDb, pref: &[Vec<PrefHit>], p: &Params, s
     if threads <= 1 {
         let mut mt = Matcher::new(&m, &ev, p, use_simd);
         for qi in 0..n {
-            out[qi] = align_query(&mut mt, q, t, qi, &pref[qi], p, &sp, same_db, o, add_backtrace, x_index);
+            out[qi] = align_query(&mut mt, q, t, qi, &pref[if shared { 0 } else { qi }], p, &sp, same_db, o, add_backtrace, x_index);
         }
         return out;
     }
     let out_ptr = SendPtr(out.as_mut_ptr());
     let next = AtomicUsize::new(0);
-    let chunk = 16usize;
+    // Keep output addresses and target order fixed while exposing up to four waves on small batches.
+    let chunk = n.div_ceil(threads.saturating_mul(4)).clamp(1, 16);
     std::thread::scope(|s| {
         for _ in 0..threads {
             let next = &next;
@@ -436,7 +450,7 @@ pub fn align_all_opts(q: &SeqDb, t: &SeqDb, pref: &[Vec<PrefHit>], p: &Params, s
                     }
                     let end = (start + chunk).min(n);
                     for qi in start..end {
-                        let v = align_query(&mut mt, q, t, qi, &pref[qi], p, sp, same_db, o, add_backtrace, x_index);
+                        let v = align_query(&mut mt, q, t, qi, &pref[if shared { 0 } else { qi }], p, sp, same_db, o, add_backtrace, x_index);
                         // SAFETY: disjoint indices written once.
                         unsafe { *out_ptr.0.add(qi) = v };
                     }

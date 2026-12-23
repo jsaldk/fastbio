@@ -16,6 +16,8 @@ const DBTYPE_MASK: u32 = 0x0000_FFFF;
 const COMPRESSED_BIT: u32 = 1 << 31;
 
 /// In-memory structure database with flat cache-friendly arrays.
+/// For Foldseek DBs read from disk, C-alpha coordinates stay in raw compressed form (`ca_raw` + `ca_slice`)
+/// and are decoded lazily only for structures that need 3D metrics, avoiding unnecessary I/O and RAM.
 pub struct StructDb {
     pub keys: Vec<u32>,
     pub names: Vec<String>,
@@ -25,6 +27,8 @@ pub struct StructDb {
     pub ss_raw: Vec<u8>,
     pub ss_enc: Vec<u8>,
     pub ca: Vec<[f32; 3]>,
+    pub ca_raw: Vec<u8>,
+    pub ca_slice: Vec<(usize, usize)>,
     pub has_ca: bool,
     pub off: Vec<usize>,
     pub len: Vec<u32>,
@@ -43,6 +47,8 @@ impl StructDb {
             ss_raw: Vec::new(),
             ss_enc: Vec::new(),
             ca: Vec::new(),
+            ca_raw: Vec::new(),
+            ca_slice: Vec::new(),
             has_ca: true,
             off: Vec::new(),
             len: Vec::new(),
@@ -91,6 +97,27 @@ impl StructDb {
         &self.ca[o..o + self.len[i] as usize]
     }
 
+    #[inline]
+    pub fn has_eager_ca(&self) -> bool {
+        !self.ca.is_empty()
+    }
+
+    /// Decode C-alpha coordinates for entry `i` into `out` (works for both eager and lazy DBs).
+    pub fn decode_ca_into(&self, i: usize, out: &mut Vec<[f32; 3]>) {
+        let l = self.len[i] as usize;
+        if !self.ca.is_empty() {
+            let o = self.off[i];
+            out.clear();
+            out.extend_from_slice(&self.ca[o..o + l]);
+        } else if i < self.ca_slice.len() && self.ca_slice[i].1 > 0 {
+            let (co, cl) = self.ca_slice[i];
+            decode_ca_to_buf(&self.ca_raw[co..co + cl], l, out);
+        } else {
+            out.clear();
+            out.resize(l, [f32::NAN; 3]);
+        }
+    }
+
     pub fn push_chain(&mut self, key: u32, ch: EncodedChain, file_id: u32, aa2num: &[u8; 256]) {
         let l = ch.aa.len();
         debug_assert_eq!(l, ch.ss.len());
@@ -117,6 +144,11 @@ impl StructDb {
         let mut out = StructDb::empty();
         out.has_ca = self.has_ca;
         out.sources = self.sources.clone();
+        let eager_ca = !self.ca.is_empty();
+        let lazy_ca = !eager_ca && !self.ca_slice.is_empty();
+        if lazy_ca {
+            out.ca_slice.reserve(indices.len());
+        }
         for &i in indices {
             let l = self.len[i] as usize;
             let o = self.off[i];
@@ -130,7 +162,14 @@ impl StructDb {
             out.aa_enc.extend_from_slice(&self.aa_enc[o..o + l]);
             out.ss_raw.extend_from_slice(&self.ss_raw[o..o + l]);
             out.ss_enc.extend_from_slice(&self.ss_enc[o..o + l]);
-            out.ca.extend_from_slice(&self.ca[o..o + l]);
+            if eager_ca {
+                out.ca.extend_from_slice(&self.ca[o..o + l]);
+            } else if lazy_ca {
+                let (co, cl) = self.ca_slice[i];
+                let dst = out.ca_raw.len();
+                out.ca_raw.extend_from_slice(&self.ca_raw[co..co + cl]);
+                out.ca_slice.push((dst, cl));
+            }
         }
         out
     }
@@ -193,40 +232,97 @@ fn read_data_files(path: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+#[inline]
+fn parse_u64_bytes(b: &[u8]) -> Option<usize> {
+    let mut start = 0;
+    let mut end = b.len();
+    while start < end && b[start] <= b' ' {
+        start += 1;
+    }
+    while end > start && b[end - 1] <= b' ' {
+        end -= 1;
+    }
+    if start >= end {
+        return None;
+    }
+    let mut v = 0usize;
+    for &c in &b[start..end] {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        v = v.wrapping_mul(10).wrapping_add((c - b'0') as usize);
+    }
+    Some(v)
+}
+
 pub fn read_raw(path: &str) -> Result<RawDb, String> {
     let data = read_data_files(path)?;
-    let idx = std::fs::read_to_string(format!("{path}.index"))
+    let idx_bytes = std::fs::read(format!("{path}.index"))
         .map_err(|e| format!("cannot read {path}.index: {e}"))?;
-    let mut index = Vec::new();
-    for (ln, line) in idx.lines().enumerate() {
-        if line.trim().is_empty() {
+    let mut index = Vec::with_capacity(idx_bytes.len() / 16 + 16);
+    let mut sorted = true;
+    let mut prev_key = 0u32;
+    let mut pos = 0usize;
+    let nbytes = idx_bytes.len();
+    let mut ln = 0usize;
+    while pos < nbytes {
+        let line_start = pos;
+        while pos < nbytes && idx_bytes[pos] != b'\n' {
+            pos += 1;
+        }
+        let mut line_end = pos;
+        if pos < nbytes {
+            pos += 1;
+        }
+        ln += 1;
+        while line_end > line_start && (idx_bytes[line_end - 1] == b'\r' || idx_bytes[line_end - 1] == b' ') {
+            line_end -= 1;
+        }
+        let line = &idx_bytes[line_start..line_end];
+        if line.is_empty() {
             continue;
         }
-        let mut it = line.split('\t');
-        let parse = |s: Option<&str>| -> Result<usize, String> {
-            s.and_then(|v| v.trim().parse().ok())
-                .ok_or_else(|| format!("{path}.index line {}: malformed", ln + 1))
-        };
-        let key = parse(it.next())? as u32;
-        let off = parse(it.next())?;
-        let len = parse(it.next())?;
-        if off + len > data.len() {
-            return Err(format!("{path}.index line {}: entry exceeds data size", ln + 1));
+        let mut t1 = 0;
+        while t1 < line.len() && line[t1] != b'\t' {
+            t1 += 1;
         }
+        let mut t2 = (t1 + 1).min(line.len());
+        while t2 < line.len() && line[t2] != b'\t' {
+            t2 += 1;
+        }
+        if t1 >= line.len() || t2 >= line.len() {
+            return Err(format!("{path}.index line {ln}: malformed"));
+        }
+        let key = parse_u64_bytes(&line[..t1])
+            .ok_or_else(|| format!("{path}.index line {ln}: malformed"))? as u32;
+        let off = parse_u64_bytes(&line[t1 + 1..t2])
+            .ok_or_else(|| format!("{path}.index line {ln}: malformed"))?;
+        let len = parse_u64_bytes(&line[t2 + 1..])
+            .ok_or_else(|| format!("{path}.index line {ln}: malformed"))?;
+        if off + len > data.len() {
+            return Err(format!("{path}.index line {ln}: entry exceeds data size"));
+        }
+        if !index.is_empty() && key < prev_key {
+            sorted = false;
+        }
+        prev_key = key;
         index.push((key, off, len));
     }
-    index.sort_by_key(|e| e.0);
+    if !sorted {
+        index.sort_by_key(|e| e.0);
+    }
     Ok(RawDb { data, index })
 }
 
-/// Decode Foldseek `_ca` entry (either diff-encoded i32+i16*1000 or plain f32x3).
-pub fn decode_ca(bytes: &[u8], l: usize) -> Vec<[f32; 3]> {
+/// Decode Foldseek `_ca` entry into a reusable buffer (diff-encoded i32+i16*1000 or plain f32x3).
+pub fn decode_ca_to_buf(bytes: &[u8], l: usize, out: &mut Vec<[f32; 3]>) {
+    out.clear();
     if l == 0 {
-        return Vec::new();
+        return;
     }
     let diff_bytes = 3 * (4 + 2 * (l - 1));
     if bytes.len() == diff_bytes || bytes.len() == diff_bytes + 1 {
-        let mut out = vec![[0.0f32; 3]; l];
+        out.resize(l, [0.0f32; 3]);
         let stride = 4 + 2 * (l - 1);
         for axis in 0..3 {
             let base = axis * stride;
@@ -239,10 +335,10 @@ pub fn decode_ca(bytes: &[u8], l: usize) -> Vec<[f32; 3]> {
                 out[k][axis] = cur as f32 * 0.001;
             }
         }
-        return out;
+        return;
     }
     if bytes.len() >= 12 * l {
-        let mut out = vec![[0.0f32; 3]; l];
+        out.resize(l, [0.0f32; 3]);
         for axis in 0..3 {
             let base = axis * l * 4;
             for k in 0..l {
@@ -250,9 +346,16 @@ pub fn decode_ca(bytes: &[u8], l: usize) -> Vec<[f32; 3]> {
                 out[k][axis] = f32::from_le_bytes([bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3]]);
             }
         }
-        return out;
+        return;
     }
-    vec![[f32::NAN; 3]; l]
+    out.resize(l, [f32::NAN; 3]);
+}
+
+/// Decode Foldseek `_ca` entry (either diff-encoded i32+i16*1000 or plain f32x3).
+pub fn decode_ca(bytes: &[u8], l: usize) -> Vec<[f32; 3]> {
+    let mut out = Vec::with_capacity(l);
+    decode_ca_to_buf(bytes, l, &mut out);
+    out
 }
 
 /// Encode C-alpha coordinates in Foldseek `_ca` format (mode 2: diff i32+i16 with automatic float fallback; mode 1: float).
@@ -312,7 +415,19 @@ pub fn encode_ca(ca: &[[f32; 3]], coord_store_mode: u8, buf: &mut Vec<u8>) {
     }
 }
 
-pub fn read_foldseek_db(path: &str) -> Result<StructDb, String> {
+#[inline]
+fn trim_seq_bytes(mut s: &[u8]) -> &[u8] {
+    while let Some((&last, rest)) = s.split_last() {
+        if last <= b' ' {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+pub fn read_foldseek_db_opts(path: &str, need_ca: bool, threads: usize) -> Result<StructDb, String> {
     let t = read_dbtype(path)?;
     if t != DBTYPE_AMINO_ACIDS {
         return Err(format!("{path}: expected amino-acid structure DB (dbtype 0), got {t}"));
@@ -320,50 +435,162 @@ pub fn read_foldseek_db(path: &str) -> Result<StructDb, String> {
     let aa_db = read_raw(path)?;
     let ss_db = read_raw(&format!("{path}_ss"))?;
     let h_db = read_raw(&format!("{path}_h"))?;
-    if aa_db.index.len() != ss_db.index.len() || aa_db.index.len() != h_db.index.len() {
+    let n = aa_db.index.len();
+    if n != ss_db.index.len() || n != h_db.index.len() {
         return Err(format!("{path}: mismatched entry counts between db, _ss, and _h"));
     }
-    let ca_db = if Path::new(&format!("{path}_ca.index")).exists() {
+    let ca_db = if need_ca && Path::new(&format!("{path}_ca.index")).exists() {
         Some(read_raw(&format!("{path}_ca"))?)
     } else {
         None
     };
-    let aa2num = build_aa2num();
-    let mut db = StructDb::empty();
-    db.has_ca = ca_db.is_some();
-    for i in 0..aa_db.index.len() {
+
+    let mut keys = Vec::with_capacity(n);
+    let mut names = Vec::with_capacity(n);
+    let mut headers = Vec::with_capacity(n);
+    let mut off = Vec::with_capacity(n);
+    let mut len = Vec::with_capacity(n);
+    let mut ca_slice = if ca_db.is_some() { Vec::with_capacity(n) } else { Vec::new() };
+    let mut total_res = 0usize;
+
+    for i in 0..n {
         let key = aa_db.index[i].0;
         if ss_db.index[i].0 != key || h_db.index[i].0 != key {
             return Err(format!("{path}: key mismatch at entry {i}"));
         }
-        let aa: Vec<u8> = aa_db.entry(i).iter().copied().filter(|&c| c > b' ').collect();
-        let ss: Vec<u8> = ss_db.entry(i).iter().copied().filter(|&c| c > b' ').collect();
-        if aa.len() != ss.len() {
-            return Err(format!("{path}: AA/3Di length mismatch at key {key} ({} vs {})", aa.len(), ss.len()));
-        }
-        let hdr = String::from_utf8_lossy(h_db.entry(i)).trim_end_matches(['\n', '\r']).to_string();
-        let name = hdr.split_whitespace().next().unwrap_or("").to_string();
-        let ca = if let Some(ref cdb) = ca_db {
-            if i < cdb.index.len() && cdb.index[i].0 == key {
-                decode_ca(cdb.entry(i), aa.len())
-            } else {
-                vec![[f32::NAN; 3]; aa.len()]
-            }
+        let aa_s = trim_seq_bytes(aa_db.entry(i));
+        let ss_s = trim_seq_bytes(ss_db.entry(i));
+        let al = if aa_s.iter().all(|&c| c > b' ') {
+            aa_s.len()
         } else {
-            vec![[f32::NAN; 3]; aa.len()]
+            aa_s.iter().filter(|&&c| c > b' ').count()
         };
-        db.push_chain(key, EncodedChain { name, header: hdr, aa, ss, ca }, 0, &aa2num);
+        let sl = if ss_s.iter().all(|&c| c > b' ') {
+            ss_s.len()
+        } else {
+            ss_s.iter().filter(|&&c| c > b' ').count()
+        };
+        if al != sl {
+            return Err(format!("{path}: AA/3Di length mismatch at key {key} ({al} vs {sl})"));
+        }
+        let h_bytes = h_db.entry(i);
+        let mut he = h_bytes.len();
+        while he > 0 && (h_bytes[he - 1] == b'\n' || h_bytes[he - 1] == b'\r') {
+            he -= 1;
+        }
+        let hdr_b = &h_bytes[..he];
+        let hdr = match std::str::from_utf8(hdr_b) {
+            Ok(s) => s.to_string(),
+            Err(_) => String::from_utf8_lossy(hdr_b).into_owned(),
+        };
+        let name = hdr.split_whitespace().next().unwrap_or("").to_string();
+        keys.push(key);
+        names.push(name);
+        headers.push(hdr);
+        off.push(total_res);
+        len.push(al as u32);
+        total_res += al;
+
+        if let Some(ref cdb) = ca_db {
+            if i < cdb.index.len() && cdb.index[i].0 == key {
+                let (_, co, mut cl) = cdb.index[i];
+                if cl > 0 && cdb.data[co + cl - 1] == 0 {
+                    cl -= 1;
+                }
+                ca_slice.push((co, cl));
+            } else {
+                ca_slice.push((0, 0));
+            }
+        }
     }
-    Ok(db)
+
+    let aa2num = build_aa2num();
+    let mut aa_raw = vec![0u8; total_res];
+    let mut aa_enc = vec![0u8; total_res];
+    let mut ss_raw = vec![0u8; total_res];
+    let mut ss_enc = vec![0u8; total_res];
+
+    let p_aar = crate::util::SendPtr(aa_raw.as_mut_ptr());
+    let p_aae = crate::util::SendPtr(aa_enc.as_mut_ptr());
+    let p_ssr = crate::util::SendPtr(ss_raw.as_mut_ptr());
+    let p_sse = crate::util::SendPtr(ss_enc.as_mut_ptr());
+    let threads = crate::util::effective_threads(threads);
+    crate::util::par_for(n, threads, 512, |_, i| {
+        let p_aar = &p_aar;
+        let p_aae = &p_aae;
+        let p_ssr = &p_ssr;
+        let p_sse = &p_sse;
+        let dst = off[i];
+        let l = len[i] as usize;
+        let a_s = trim_seq_bytes(aa_db.entry(i));
+        let s_s = trim_seq_bytes(ss_db.entry(i));
+        unsafe {
+            if a_s.len() == l {
+                std::ptr::copy_nonoverlapping(a_s.as_ptr(), p_aar.0.add(dst), l);
+                for k in 0..l {
+                    *p_aae.0.add(dst + k) = aa2num[a_s[k] as usize];
+                }
+            } else {
+                let mut k = 0;
+                for &c in a_s {
+                    if c > b' ' {
+                        *p_aar.0.add(dst + k) = c;
+                        *p_aae.0.add(dst + k) = aa2num[c as usize];
+                        k += 1;
+                    }
+                }
+            }
+            if s_s.len() == l {
+                std::ptr::copy_nonoverlapping(s_s.as_ptr(), p_ssr.0.add(dst), l);
+                for k in 0..l {
+                    *p_sse.0.add(dst + k) = aa2num[s_s[k] as usize];
+                }
+            } else {
+                let mut k = 0;
+                for &c in s_s {
+                    if c > b' ' {
+                        *p_ssr.0.add(dst + k) = c;
+                        *p_sse.0.add(dst + k) = aa2num[c as usize];
+                        k += 1;
+                    }
+                }
+            }
+        }
+    });
+
+    let has_ca = ca_db.is_some();
+    let ca_raw = ca_db.map(|c| c.data).unwrap_or_default();
+
+    Ok(StructDb {
+        keys,
+        names,
+        headers,
+        aa_raw,
+        aa_enc,
+        ss_raw,
+        ss_enc,
+        ca: Vec::new(),
+        ca_raw,
+        ca_slice,
+        has_ca,
+        off,
+        len,
+        file_idx: vec![0u32; n],
+        sources: Vec::new(),
+    })
+}
+
+pub fn read_foldseek_db(path: &str) -> Result<StructDb, String> {
+    read_foldseek_db_opts(path, true, 0)
 }
 
 /// Load either an existing Foldseek DB or parse PDB/mmCIF/.gz/.tar files/directories in parallel.
-pub fn load_structures(paths: &[String], opts: ParseOpts, threads: usize) -> Result<StructDb, String> {
+pub fn load_structures_opts(paths: &[String], opts: ParseOpts, need_ca: bool, threads: usize) -> Result<StructDb, String> {
     if paths.is_empty() {
         return Err("no input structures provided".into());
     }
     if paths.len() == 1 && is_foldseek_db(&paths[0]) {
-        return read_foldseek_db(&paths[0]);
+        return read_foldseek_db_opts(&paths[0], need_ca, threads);
     }
     let files = collect_input_files(paths)?;
     if files.is_empty() {
@@ -385,6 +612,10 @@ pub fn load_structures(paths: &[String], opts: ParseOpts, threads: usize) -> Res
         return Err("no valid protein chains (>3 residues with C-alpha) found in input".into());
     }
     Ok(db)
+}
+
+pub fn load_structures(paths: &[String], opts: ParseOpts, threads: usize) -> Result<StructDb, String> {
+    load_structures_opts(paths, opts, true, threads)
 }
 
 pub struct DbWriter {
@@ -443,6 +674,7 @@ pub fn write_foldseek_db(path: &str, db: &StructDb, coord_store_mode: u8, write_
     let mut w_h = DbWriter::create(&format!("{path}_h"), DBTYPE_GENERIC_DB)?;
     let mut w_ca = DbWriter::create(&format!("{path}_ca"), DBTYPE_CA_ALPHA)?;
     let mut buf = Vec::new();
+    let mut ca_tmp = Vec::new();
     let mut lookup = String::new();
     use std::fmt::Write as _;
     for i in 0..db.n() {
@@ -462,7 +694,8 @@ pub fn write_foldseek_db(path: &str, db: &StructDb, coord_store_mode: u8, write_
         buf.push(b'\n');
         w_h.write(key, &buf)?;
 
-        encode_ca(db.ca_coords(i), coord_store_mode, &mut buf);
+        db.decode_ca_into(i, &mut ca_tmp);
+        encode_ca(&ca_tmp, coord_store_mode, &mut buf);
         w_ca.write(key, &buf)?;
 
         let _ = writeln!(lookup, "{}\t{}\t{}", key, db.names[i], db.file_idx[i]);

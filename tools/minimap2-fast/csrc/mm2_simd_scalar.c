@@ -1,0 +1,310 @@
+#include "mm2_simd.h"
+#include <stdlib.h>
+
+void mm2_chain_dp_scalar(
+    const uint64_t* rid_rev,
+    const int32_t* x,
+    const int32_t* y,
+    const int32_t* w,
+    int32_t n,
+    const Mm2ChainParams* p,
+    int32_t* out_f,
+    int32_t* out_p
+) {
+    const int32_t max_dx = p->max_dist_x;
+    const int32_t max_dy = p->max_dist_y;
+    const int32_t bw = p->bw;
+    const int32_t max_iter = p->max_iter;
+    const int32_t avg_span = p->avg_span_num;
+
+    int32_t j_start = 0;
+    for (int32_t i = 0; i < n; ++i) {
+        const uint64_t rr_i = rid_rev[i];
+        const int32_t xi = x[i];
+        const int32_t yi = y[i];
+        const int32_t wi = w[i];
+
+        while (j_start < i && (rid_rev[j_start] != rr_i || xi - x[j_start] > max_dx)) {
+            ++j_start;
+        }
+        int32_t lo = i - max_iter;
+        if (lo < j_start) lo = j_start;
+
+        int32_t best_sc = MM2_NEG_INF;
+        int32_t best_j = -1;
+
+        for (int32_t j = lo; j < i; ++j) {
+            int32_t dx = xi - x[j];
+            int32_t dy = yi - y[j];
+            if (dx <= 0 || dy <= 0 || dy > max_dy) continue;
+            int32_t dd = (dx >= dy) ? (dx - dy) : (dy - dx);
+            if (dd > bw) continue;
+            int32_t min_d = (dx < dy) ? dx : dy;
+            int32_t alpha = (min_d < wi) ? min_d : wi;
+            int32_t beta = mm2_chain_beta(dd, avg_span);
+            int32_t sc = out_f[j] + alpha - beta;
+            if (sc > best_sc || (sc == best_sc && j > best_j)) {
+                best_sc = sc;
+                best_j = j;
+            }
+        }
+        if (best_sc > wi) {
+            out_f[i] = best_sc;
+            out_p[i] = best_j;
+        } else {
+            out_f[i] = wi;
+            out_p[i] = -1;
+        }
+    }
+}
+
+void mm2_ksw2_extd2_scalar(
+    const uint8_t* q, int32_t qlen,
+    const uint8_t* t, int32_t tlen,
+    const Mm2AlignParams* p,
+    int32_t* dp_buf,
+    uint8_t* t_rev,
+    uint8_t* tb_buf,
+    uint32_t* cigar_out,
+    Mm2AlignResult* res
+) {
+    res->score = 0;
+    res->max_q = 0;
+    res->max_t = 0;
+    res->n_cigar = 0;
+    res->zdropped = 0;
+
+    const int32_t match_a = p->match_a;
+    const int32_t mismatch_b = p->mismatch_b;
+    const int32_t ambig = p->ambig;
+    const int32_t o1 = p->o1;
+    const int32_t e1 = p->e1;
+    const int32_t o2 = p->o2;
+    const int32_t e2 = p->e2;
+    const int32_t q_open1 = o1 + e1;
+    const int32_t q_open2 = o2 + e2;
+    const int32_t zdrop = p->zdrop;
+    const int32_t end_bonus = p->end_bonus;
+    const int32_t mode = p->mode;
+
+    if (qlen == 0 && tlen == 0) return;
+    if (mode == 0) {
+        if (qlen == 0) {
+            int32_t c1 = o1 + tlen * e1;
+            int32_t c2 = o2 + tlen * e2;
+            res->score = -(c1 < c2 ? c1 : c2);
+            res->max_q = 0;
+            res->max_t = tlen;
+            cigar_out[0] = ((uint32_t)tlen << 4) | 2u;
+            res->n_cigar = 1;
+            return;
+        }
+        if (tlen == 0) {
+            int32_t c1 = o1 + qlen * e1;
+            int32_t c2 = o2 + qlen * e2;
+            res->score = -(c1 < c2 ? c1 : c2);
+            res->max_q = qlen;
+            res->max_t = 0;
+            cigar_out[0] = ((uint32_t)qlen << 4) | 1u;
+            res->n_cigar = 1;
+            return;
+        }
+    } else {
+        if (qlen == 0 || tlen == 0) return;
+    }
+
+    int32_t k_min, k_max, diag_stride;
+    mm2_compute_band(qlen, tlen, p->band, mode, &k_min, &k_max, &diag_stride);
+
+    for (int32_t j = 0; j < tlen; ++j) {
+        t_rev[j] = t[tlen - 1 - j];
+    }
+
+    const int32_t stride = qlen + 4;
+    /* 3 rolling sets of 5 arrays (15 * stride): H, E1, F1, E2, F2 */
+    int32_t* H_b[3];
+    int32_t* E1_b[3];
+    int32_t* F1_b[3];
+    int32_t* E2_b[3];
+    int32_t* F2_b[3];
+    for (int r = 0; r < 3; ++r) {
+        H_b[r]  = dp_buf + (size_t)(r * 5 + 0) * (size_t)stride + 1;
+        E1_b[r] = dp_buf + (size_t)(r * 5 + 1) * (size_t)stride + 1;
+        F1_b[r] = dp_buf + (size_t)(r * 5 + 2) * (size_t)stride + 1;
+        E2_b[r] = dp_buf + (size_t)(r * 5 + 3) * (size_t)stride + 1;
+        F2_b[r] = dp_buf + (size_t)(r * 5 + 4) * (size_t)stride + 1;
+    }
+    const int32_t total_dp = 15 * stride;
+    for (int32_t k = 0; k < total_dp; ++k) dp_buf[k] = MM2_NEG_INF;
+
+    /* d = 0 goes in slot 1 */
+    H_b[1][0] = 0;
+
+    int32_t max_h = 0, max_i = 0, max_j = 0;
+    int32_t max_qe = MM2_NEG_INF, max_qe_j = 0;
+    int32_t final_score = MM2_NEG_INF;
+
+    int r_prev2 = 0, r_prev1 = 1, r_cur = 2;
+    const int32_t max_d = qlen + tlen;
+
+    for (int32_t d = 1; d <= max_d; ++d) {
+        int32_t i_lo_band = mm2_ceil_div2(d - k_max);
+        int32_t i_hi_band = mm2_floor_div2(d - k_min);
+
+        int32_t i_min = 1;
+        if (d - tlen > i_min) i_min = d - tlen;
+        if (i_lo_band > i_min) i_min = i_lo_band;
+
+        int32_t i_max = qlen;
+        if (d - 1 < i_max) i_max = d - 1;
+        if (i_hi_band < i_max) i_max = i_hi_band;
+
+        int32_t* H_p2  = H_b[r_prev2];
+        int32_t* H_p1  = H_b[r_prev1];
+        int32_t* E1_p1 = E1_b[r_prev1];
+        int32_t* F1_p1 = F1_b[r_prev1];
+        int32_t* E2_p1 = E2_b[r_prev1];
+        int32_t* F2_p1 = F2_b[r_prev1];
+
+        int32_t* H_c  = H_b[r_cur];
+        int32_t* E1_c = E1_b[r_cur];
+        int32_t* F1_c = F1_b[r_cur];
+        int32_t* E2_c = E2_b[r_cur];
+        int32_t* F2_c = F2_b[r_cur];
+
+        /* Clear guard cells around [i_min, i_max] to prevent stale slot reuse */
+        for (int32_t g = i_min - 3; g < i_min; ++g) {
+            if (g >= 0 && g <= qlen) {
+                H_c[g] = E1_c[g] = F1_c[g] = E2_c[g] = F2_c[g] = MM2_NEG_INF;
+            }
+        }
+        for (int32_t g = i_max + 1; g <= i_max + 3; ++g) {
+            if (g >= 0 && g <= qlen) {
+                H_c[g] = E1_c[g] = F1_c[g] = E2_c[g] = F2_c[g] = MM2_NEG_INF;
+            }
+        }
+
+        /* Boundary cell (0, d) */
+        if (d <= tlen && d <= k_max) {
+            int32_t c1 = -(o1 + d * e1);
+            int32_t c2 = -(o2 + d * e2);
+            H_c[0] = (c1 > c2) ? c1 : c2;
+            E1_c[0] = c1;
+            E2_c[0] = c2;
+            F1_c[0] = MM2_NEG_INF;
+            F2_c[0] = MM2_NEG_INF;
+        }
+        /* Boundary cell (d, 0) */
+        if (d <= qlen && -d >= k_min) {
+            int32_t c1 = -(o1 + d * e1);
+            int32_t c2 = -(o2 + d * e2);
+            H_c[d] = (c1 > c2) ? c1 : c2;
+            F1_c[d] = c1;
+            F2_c[d] = c2;
+            E1_c[d] = MM2_NEG_INF;
+            E2_c[d] = MM2_NEG_INF;
+        }
+
+        uint8_t* tb_row = tb_buf + (size_t)d * (size_t)diag_stride;
+        const int32_t t_base = tlen - d;
+
+        int32_t d_max_h = MM2_NEG_INF;
+        int32_t d_max_i = -1;
+
+        for (int32_t i = i_min; i <= i_max; ++i) {
+            int32_t e1_open = H_p1[i] - q_open1;
+            int32_t e1_ext  = E1_p1[i] - e1;
+            int32_t e1_v    = (e1_ext > e1_open) ? e1_ext : e1_open;
+            uint8_t tb_e1   = (e1_ext > e1_open) ? 8u : 0u;
+
+            int32_t f1_open = H_p1[i - 1] - q_open1;
+            int32_t f1_ext  = F1_p1[i - 1] - e1;
+            int32_t f1_v    = (f1_ext > f1_open) ? f1_ext : f1_open;
+            uint8_t tb_f1   = (f1_ext > f1_open) ? 16u : 0u;
+
+            int32_t e2_open = H_p1[i] - q_open2;
+            int32_t e2_ext  = E2_p1[i] - e2;
+            int32_t e2_v    = (e2_ext > e2_open) ? e2_ext : e2_open;
+            uint8_t tb_e2   = (e2_ext > e2_open) ? 32u : 0u;
+
+            int32_t f2_open = H_p1[i - 1] - q_open2;
+            int32_t f2_ext  = F2_p1[i - 1] - e2;
+            int32_t f2_v    = (f2_ext > f2_open) ? f2_ext : f2_open;
+            uint8_t tb_f2   = (f2_ext > f2_open) ? 64u : 0u;
+
+            int32_t sub = mm2_sub_score(q[i - 1], t_rev[t_base + i], match_a, mismatch_b, ambig);
+            int32_t h = H_p2[i - 1] + sub;
+            uint8_t st = 0u;
+            if (e1_v > h) { h = e1_v; st = 1u; }
+            if (f1_v > h) { h = f1_v; st = 2u; }
+            if (e2_v > h) { h = e2_v; st = 3u; }
+            if (f2_v > h) { h = f2_v; st = 4u; }
+
+            H_c[i]  = h;
+            E1_c[i] = e1_v;
+            F1_c[i] = f1_v;
+            E2_c[i] = e2_v;
+            F2_c[i] = f2_v;
+            tb_row[i - i_lo_band] = (uint8_t)(st | tb_e1 | tb_f1 | tb_e2 | tb_f2);
+
+            if (h > d_max_h) {
+                d_max_h = h;
+                d_max_i = i;
+            }
+        }
+
+        if (mode == 1) {
+            if (i_min <= i_max) {
+                if (i_max == qlen) {
+                    int32_t qe_h = H_c[qlen];
+                    if (qe_h > max_qe) {
+                        max_qe = qe_h;
+                        max_qe_j = d - qlen;
+                    }
+                }
+                if (d_max_h > max_h) {
+                    max_h = d_max_h;
+                    max_i = d_max_i;
+                    max_j = d - d_max_i;
+                } else if (zdrop > 0 && d_max_i >= 0) {
+                    int32_t dj = (d - d_max_i) - max_j;
+                    int32_t di = d_max_i - max_i;
+                    if (di >= 0 && dj >= 0) {
+                        int32_t diff = (di >= dj) ? (di - dj) : (dj - di);
+                        if (max_h - d_max_h > zdrop + e2 * diff) {
+                            res->zdropped = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        } else if (d == max_d) {
+            final_score = H_c[qlen];
+        }
+
+        int tmp = r_prev2;
+        r_prev2 = r_prev1;
+        r_prev1 = r_cur;
+        r_cur = tmp;
+    }
+
+    if (mode == 0) {
+        res->score = final_score;
+        res->max_q = qlen;
+        res->max_t = tlen;
+        res->n_cigar = mm2_traceback_cigar(tb_buf, diag_stride, k_max, qlen, tlen, cigar_out);
+    } else {
+        int32_t end_i = max_i, end_j = max_j, sc = max_h;
+        if (end_bonus > 0 && max_qe != MM2_NEG_INF && max_qe + end_bonus >= max_h) {
+            end_i = qlen;
+            end_j = max_qe_j;
+            sc = max_qe;
+        }
+        if (sc > 0 && (end_i > 0 || end_j > 0)) {
+            res->score = sc;
+            res->max_q = end_i;
+            res->max_t = end_j;
+            res->n_cigar = mm2_traceback_cigar(tb_buf, diag_stride, k_max, end_i, end_j, cigar_out);
+        }
+    }
+}

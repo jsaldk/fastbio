@@ -1,0 +1,27 @@
+[package]
+name = "diamond-fast"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Clean-room Rust + C11 SIMD + dual CUDA 13/12 acceleration of DIAMOND protein alignment"
+
+[lib]
+name = "diamond_fast"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "diamond-fast"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = "symbols"
+
+[profile.test]
+opt-level = 3

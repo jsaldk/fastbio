@@ -375,7 +375,7 @@ pub fn banded_traceback(
     }
     let mut bw = (ql as i32 - tl as i32).abs().max(8) + 8;
     let max_bw = (ql.max(tl) as i32) + 2;
-    const NEG_INF: i32 = -1_000_000_000;
+    const NEG_INF: i32 = -500_000_000;
 
     loop {
         let stride = (2 * bw + 1) as usize;
@@ -390,54 +390,58 @@ pub fn banded_traceback(
         ws.e_cur.clear();
         ws.e_cur.resize(stride + 2, NEG_INF);
 
-        // dir encoding per cell (i, j):
-        // bits 0..2: H source (0=diag, 1=E[up], 2=F[left])
-        // bit 2: E source (0=open from H, 1=extend from E)
-        // bit 3: F source (0=open from H, 1=extend from F)
         let mut end_score = NEG_INF;
         for i in 0..ql {
             let j_lo = (i as i32 - bw).max(0) as usize;
             let j_hi = (i as i32 + bw).min(tl as i32 - 1) as usize;
-            ws.h_cur.fill(NEG_INF);
+            ws.h_cur[..stride].fill(NEG_INF);
             let mut f_val = NEG_INF;
             let qs = q_ss[i] as usize;
             let qa = q_aa[i] as usize;
             let cb = q_cb[i] as i32;
+            let rss = &mat_ss[qs];
+            let raa = &mat_aa[qa];
             let row_off = i * stride;
+            let hp = ws.h_prev.as_ptr();
+            let hc = ws.h_cur.as_mut_ptr();
+            let ec = ws.e_cur.as_mut_ptr();
+            let dp = ws.dir.as_mut_ptr();
+            let tss_p = t_ss.as_ptr();
+            let taa_p = t_aa.as_ptr();
+            let mut u = (j_lo as i32 - i as i32 + bw) as usize;
             for j in j_lo..=j_hi {
-                let u = (j as i32 - i as i32 + bw) as usize;
-                let mut sub = mat_ss[t_ss[j] as usize][qs] as i32 + cb;
+                let mut sub = unsafe { rss[*tss_p.add(j) as usize] as i32 + cb };
                 if dual {
-                    sub += mat_aa[t_aa[j] as usize][qa] as i32;
+                    sub += unsafe { raa[*taa_p.add(j) as usize] as i32 };
                 }
                 let diag = if i == 0 && j == 0 {
                     sub
                 } else if i == 0 || j == 0 {
                     NEG_INF
                 } else {
-                    let prev_u = u; // (j-1)-(i-1)+bw == j-i+bw
-                    ws.h_prev[prev_u].saturating_add(sub)
+                    unsafe { *hp.add(u) + sub }
                 };
 
-                // E: vertical gap (i-1, j) -> advance i ('I')
                 let (e_val, e_ext) = if i == 0 {
                     (NEG_INF, 0u8)
                 } else {
-                    let up_u = u + 1; // j - (i-1) + bw = u + 1
-                    let h_up = if up_u < stride { ws.h_prev[up_u] } else { NEG_INF };
-                    let e_up = if up_u < stride { ws.e_cur[up_u] } else { NEG_INF };
-                    let open = h_up.saturating_sub(go);
-                    let ext = e_up.saturating_sub(ge);
+                    let up_u = u + 1;
+                    let (h_up, e_up) = if up_u < stride {
+                        unsafe { (*hp.add(up_u), *ec.add(up_u)) }
+                    } else {
+                        (NEG_INF, NEG_INF)
+                    };
+                    let open = h_up - go;
+                    let ext = e_up - ge;
                     if ext >= open { (ext, 1u8) } else { (open, 0u8) }
                 };
 
-                // F: horizontal gap (i, j-1) -> advance j ('D')
                 let (f_next, f_ext) = if j == 0 || j == j_lo {
                     (NEG_INF, 0u8)
                 } else {
-                    let h_left = ws.h_cur[u - 1];
-                    let open = h_left.saturating_sub(go);
-                    let ext = f_val.saturating_sub(ge);
+                    let h_left = unsafe { *hc.add(u - 1) };
+                    let open = h_left - go;
+                    let ext = f_val - ge;
                     if ext >= open { (ext, 1u8) } else { (open, 0u8) }
                 };
                 f_val = f_next;
@@ -449,10 +453,12 @@ pub fn banded_traceback(
                 } else {
                     (f_val, 2u8)
                 };
-                ws.h_cur[u] = h_val;
-                // Store new e_val into e_cur after reading up_u (up_u = u+1 > u, safe in forward j order!)
-                ws.e_cur[u] = e_val;
-                ws.dir[row_off + u] = h_src | (e_ext << 2) | (f_ext << 3);
+                unsafe {
+                    *hc.add(u) = h_val;
+                    *ec.add(u) = e_val;
+                    *dp.add(row_off + u) = h_src | (e_ext << 2) | (f_ext << 3);
+                }
+                u += 1;
             }
             if i + 1 == ql {
                 let u_end = (tl as i32 - 1 - i as i32 + bw) as usize;
@@ -536,6 +542,22 @@ pub fn format_cigar(runs: &[(u32, u8)]) -> String {
     s
 }
 
+pub fn format_cigar_from_ops(ops: &[u8]) -> String {
+    let mut s = String::with_capacity(32);
+    use std::fmt::Write as _;
+    let mut i = 0;
+    while i < ops.len() {
+        let op = ops[i];
+        let mut j = i + 1;
+        while j < ops.len() && ops[j] == op {
+            j += 1;
+        }
+        let _ = write!(s, "{}{}", j - i, op as char);
+        i = j;
+    }
+    s
+}
+
 /// Compute per-query combined composition bias vector.
 pub fn compute_query_cb(
     q_ss: &[u8],
@@ -593,7 +615,14 @@ pub fn align_hits(q: &StructDb, t: &StructDb, pref: &[Vec<PrefHit>], p: &AlignPa
         compute_query_cb(q.ss(qi), q.aa(qi), &mat_ss, &mat_aa, dual, p.comp_bias_corr, p.comp_bias_corr_scale)
     });
 
-    // Optional GPU forward SW batch pass when --gpu / --device gpu (or large batch on auto)
+    let need_metrics = p.need_struct_metrics
+        || p.sort_by_structure_bits
+        || p.tmscore_thr > 0.0
+        || p.lddt_thr > 0.0
+        || p.alignment_type == 1;
+    let need_trace = p.need_trace || p.need_cigar || need_metrics || p.min_seq_id > 0.0 || p.min_aln_len > 0;
+
+    // Optional full GPU Stage 2 (Fwd SW + Rev SW + Banded Traceback + LDDT + Kabsch TM)
     let total_pairs: usize = pref.iter().map(|v| v.len()).sum();
     let use_gpu_sw = match p.device.as_str() {
         "gpu" => {
@@ -602,25 +631,33 @@ pub fn align_hits(q: &StructDb, t: &StructDb, pref: &[Vec<PrefHit>], p: &AlignPa
             }
             total_pairs > 0
         }
-        "auto" => total_pairs >= 50_000 && crate::gpu::gpu_available().is_some(),
+        "auto" => total_pairs >= 4_000 && crate::gpu::gpu_available().is_some(),
         _ => false,
     };
 
-    let gpu_fwd: Option<Vec<SwEnd>> = if use_gpu_sw {
-        let mut pair_q = Vec::with_capacity(total_pairs);
-        let mut pair_t = Vec::with_capacity(total_pairs);
-        for (qi, hits) in pref.iter().enumerate() {
-            for h in hits {
-                pair_q.push(qi as u32);
-                pair_t.push(h.target);
-            }
-        }
-        Some(crate::gpu::gpu_sw_batch(q, t, &q_cbs, &mat_ss, &mat_aa, dual, go, ge, &pair_q, &pair_t)?)
+    let t_aln0 = std::time::Instant::now();
+    let gpu_batch = if use_gpu_sw {
+        Some(crate::gpu::gpu_align_stage2(
+            q,
+            t,
+            pref,
+            &q_cbs,
+            &mat_ss,
+            &mat_aa,
+            dual,
+            go,
+            ge,
+            p,
+            need_trace,
+            need_metrics,
+        )?)
     } else {
         None
     };
+    let t_gpufwd = t_aln0.elapsed();
 
-    // Prefix offsets into gpu_fwd per query
+    // Prefix offsets into gpu_batch.res per query
+    let t0 = std::time::Instant::now();
     let mut q_pair_off = Vec::with_capacity(nq + 1);
     q_pair_off.push(0usize);
     for hits in pref {
@@ -640,6 +677,8 @@ pub fn align_hits(q: &StructDb, t: &StructDb, pref: &[Vec<PrefHit>], p: &AlignPa
         rev_prof: StripedProfile,
         sm_ws: StructMetricWs,
         aligned_pairs: Vec<(usize, usize)>,
+        q_ca_buf: Vec<[f32; 3]>,
+        t_ca_buf: Vec<[f32; 3]>,
     }
     let workers: Vec<Mutex<WorkerWs>> = (0..threads)
         .map(|_| {
@@ -649,16 +688,18 @@ pub fn align_hits(q: &StructDb, t: &StructDb, pref: &[Vec<PrefHit>], p: &AlignPa
                 rev_prof: StripedProfile::empty(lanes.max(16)),
                 sm_ws: StructMetricWs::default(),
                 aligned_pairs: Vec::with_capacity(512),
+                q_ca_buf: Vec::with_capacity(512),
+                t_ca_buf: Vec::with_capacity(512),
             })
         })
         .collect();
 
-    let need_metrics = p.need_struct_metrics
-        || p.sort_by_structure_bits
-        || p.tmscore_thr > 0.0
-        || p.lddt_thr > 0.0
-        || p.alignment_type == 1;
-    let need_trace = p.need_trace || p.need_cigar || need_metrics || p.min_seq_id > 0.0 || p.min_aln_len > 0;
+    let ns_fwd = std::sync::atomic::AtomicU64::new(0);
+    let ns_rev = std::sync::atomic::AtomicU64::new(0);
+    let ns_trace = std::sync::atomic::AtomicU64::new(0);
+    let ns_tm = std::sync::atomic::AtomicU64::new(0);
+    let ns_lddt = std::sync::atomic::AtomicU64::new(0);
+    let prof_on = crate::util::prof_enabled();
 
     let res: Vec<Vec<AlnHit>> = par_map(nq, threads, 2, |th, qi| {
         let hits = &pref[qi];
@@ -671,13 +712,11 @@ pub fn align_hits(q: &StructDb, t: &StructDb, pref: &[Vec<PrefHit>], p: &AlignPa
         let q_cb = &q_cbs[qi];
         let qlen = q_ss.len();
 
-        let q_lddt_idx = if need_metrics && q.has_ca && t.has_ca {
-            Some(QueryLddtIndex::build(q.ca_coords(qi)))
-        } else {
-            None
-        };
+        // Build QueryLddtIndex lazily only if CPU metrics are actually needed for this query
+        let mut q_lddt_idx: Option<QueryLddtIndex> = None;
+        let mut q_ca_loaded = false;
 
-        let fwd_prof = if gpu_fwd.is_none() && lanes > 0 {
+        let fwd_prof = if gpu_batch.is_none() && lanes > 0 {
             Some(StripedProfile::build(q_ss, q_aa, q_cb, &mat_ss.sub, &mat_aa.sub, dual, false, lanes))
         } else {
             None
@@ -738,56 +777,106 @@ pub fn align_hits(q: &StructDb, t: &StructDb, pref: &[Vec<PrefHit>], p: &AlignPa
                 continue;
             }
 
-            // Forward pass (GPU result, SIMD, or exact i32 scalar fallback)
-            let fwd = if let Some(ref gf) = gpu_fwd {
-                gf[base_off + hi]
-            } else if let Some(ref prof) = fwd_prof {
-                let r = prof.run(t_ss, t_aa, false, go, ge, -1, &mut w.sw_ws);
-                if r.score < 0 {
-                    sw_exact_i32(q_ss, q_aa, q_cb, t_ss, t_aa, &mat_ss.sub, &mat_aa.sub, dual, false, go, ge, None)
-                } else {
-                    r
+            // Forward pass (GPU Stage 2 result, SIMD, or exact i32 scalar fallback)
+            let pair_slot = base_off + hi;
+            let gpu_extra = if let Some(ref gb) = gpu_batch {
+                let ei = gb.extra_idx[pair_slot];
+                if ei == u32::MAX {
+                    if p.max_rejected == usize::MAX {
+                        continue;
+                    }
+                    rejected += 1;
+                    if rejected >= p.max_rejected {
+                        break;
+                    }
+                    continue;
                 }
+                Some(&gb.extra[ei as usize])
             } else {
-                sw_exact_i32(q_ss, q_aa, q_cb, t_ss, t_aa, &mat_ss.sub, &mat_aa.sub, dual, false, go, ge, None)
+                None
+            };
+            let fwd = if let Some(ref gb) = gpu_batch {
+                gb.fwd[pair_slot]
+            } else {
+                let tf0 = if prof_on { Some(std::time::Instant::now()) } else { None };
+                let r = if let Some(ref prof) = fwd_prof {
+                    let rr = prof.run(t_ss, t_aa, false, go, ge, -1, &mut w.sw_ws);
+                    if rr.score < 0 {
+                        sw_exact_i32(q_ss, q_aa, q_cb, t_ss, t_aa, &mat_ss.sub, &mat_aa.sub, dual, false, go, ge, None)
+                    } else {
+                        rr
+                    }
+                } else {
+                    sw_exact_i32(q_ss, q_aa, q_cb, t_ss, t_aa, &mat_ss.sub, &mat_aa.sub, dual, false, go, ge, None)
+                };
+                if let Some(t_) = tf0 {
+                    ns_fwd.fetch_add(t_.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+                r
             };
 
-            if fwd.score <= 0 || fwd.db_end < 0 {
-                rejected += 1;
-                if rejected >= p.max_rejected {
-                    break;
+            let (bits, evalue, prob) = if let Some(ge_r) = gpu_extra {
+                (ge_r.bits, ge_r.evalue, ge_r.prob)
+            } else {
+                if fwd.score <= 0 || fwd.db_end < 0 {
+                    rejected += 1;
+                    if rejected >= p.max_rejected {
+                        break;
+                    }
+                    continue;
                 }
-                continue;
-            }
-
-            let (bits, evalue, prob) = score_to_stats(fwd.score, p.alignment_type, qlen, tlen, nt);
-            if p.alignment_type != 1 && evalue > p.evalue_thr {
-                rejected += 1;
-                if rejected >= p.max_rejected {
-                    break;
+                let st = score_to_stats(fwd.score, p.alignment_type, qlen, tlen, nt);
+                if p.alignment_type != 1 && st.1 > p.evalue_thr {
+                    rejected += 1;
+                    if rejected >= p.max_rejected {
+                        break;
+                    }
+                    continue;
                 }
-                continue;
-            }
+                st
+            };
 
-            // Reverse pass to locate exact (qstart, tstart), reusing worker StripedProfile buffer
+            // Reverse pass to locate exact (qstart, tstart): use GPU result if available
             let q_end = (fwd.q_end as usize).min(qlen - 1);
             let t_end = (fwd.db_end as usize).min(tlen - 1);
-            let rev = if lanes > 0 && fwd.score < 30000 {
-                if last_rev_qend != q_end {
-                    w.rev_prof.rebuild(
-                        &q_ss[..=q_end],
-                        &q_aa[..=q_end],
-                        &q_cb[..=q_end],
-                        &mat_ss.sub,
-                        &mat_aa.sub,
-                        dual,
-                        true,
-                    );
-                    last_rev_qend = q_end;
-                }
-                let WorkerWs { ref rev_prof, ref mut sw_ws, .. } = *w;
-                let rr = rev_prof.run(&t_ss[..=t_end], &t_aa[..=t_end], true, go, ge, fwd.score, sw_ws);
-                if rr.score != fwd.score || rr.db_end < 0 {
+            let (q_start, t_start) = if let Some(gr) = gpu_extra.filter(|g| g.has_rev) {
+                (gr.q_start as usize, gr.t_start as usize)
+            } else {
+                let tr0 = if prof_on { Some(std::time::Instant::now()) } else { None };
+                let rev = if lanes > 0 && fwd.score < 30000 {
+                    if last_rev_qend != q_end {
+                        w.rev_prof.rebuild(
+                            &q_ss[..=q_end],
+                            &q_aa[..=q_end],
+                            &q_cb[..=q_end],
+                            &mat_ss.sub,
+                            &mat_aa.sub,
+                            dual,
+                            true,
+                        );
+                        last_rev_qend = q_end;
+                    }
+                    let WorkerWs { ref rev_prof, ref mut sw_ws, .. } = *w;
+                    let rr = rev_prof.run(&t_ss[..=t_end], &t_aa[..=t_end], true, go, ge, fwd.score, sw_ws);
+                    if rr.score != fwd.score || rr.db_end < 0 {
+                        sw_exact_i32(
+                            &q_ss[..=q_end],
+                            &q_aa[..=q_end],
+                            &q_cb[..=q_end],
+                            &t_ss[..=t_end],
+                            &t_aa[..=t_end],
+                            &mat_ss.sub,
+                            &mat_aa.sub,
+                            dual,
+                            true,
+                            go,
+                            ge,
+                            Some(fwd.score),
+                        )
+                    } else {
+                        rr
+                    }
+                } else {
                     sw_exact_i32(
                         &q_ss[..=q_end],
                         &q_aa[..=q_end],
@@ -802,28 +891,14 @@ pub fn align_hits(q: &StructDb, t: &StructDb, pref: &[Vec<PrefHit>], p: &AlignPa
                         ge,
                         Some(fwd.score),
                     )
-                } else {
-                    rr
+                };
+                if let Some(t_) = tr0 {
+                    ns_rev.fetch_add(t_.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
-            } else {
-                sw_exact_i32(
-                    &q_ss[..=q_end],
-                    &q_aa[..=q_end],
-                    &q_cb[..=q_end],
-                    &t_ss[..=t_end],
-                    &t_aa[..=t_end],
-                    &mat_ss.sub,
-                    &mat_aa.sub,
-                    dual,
-                    true,
-                    go,
-                    ge,
-                    Some(fwd.score),
-                )
+                let ts = if rev.db_end >= 0 { (rev.db_end as usize).min(t_end) } else { 0 };
+                let qs = q_end.saturating_sub(rev.q_end.max(0) as usize);
+                (qs, ts)
             };
-
-            let t_start = if rev.db_end >= 0 { (rev.db_end as usize).min(t_end) } else { 0 };
-            let q_start = q_end.saturating_sub(rev.q_end.max(0) as usize);
 
             let qcov = compute_cov(q_start as u32, q_end as u32, qlen as u32);
             let tcov = compute_cov(t_start as u32, t_end as u32, tlen as u32);
@@ -835,7 +910,145 @@ pub fn align_hits(q: &StructDb, t: &StructDb, pref: &[Vec<PrefHit>], p: &AlignPa
                 continue;
             }
 
-            // Traceback or TM-align refinement
+            // Fast zero-alloc path when neither traceback nor TM-align is needed (e.g. default clustering)
+            if !need_trace && p.alignment_type != 1 {
+                let alnlen = (q_end - q_start + 1) as u32;
+                let span = (q_end - q_start + 1).min(tlen.saturating_sub(t_start));
+                let mut nident = 0u32;
+                let mut mismatch = 0u32;
+                for k in 0..span {
+                    let qa = q_aa[q_start + k];
+                    if qa == t_aa[t_start + k] && qa < 20 {
+                        nident += 1;
+                    } else {
+                        mismatch += 1;
+                    }
+                }
+                let denom = match p.seq_id_mode {
+                    1 => qlen.min(tlen).max(1) as f32,
+                    2 => qlen.max(tlen).max(1) as f32,
+                    _ => alnlen.max(1) as f32,
+                };
+                let fident = nident as f32 / denom;
+                out.push(AlnHit {
+                    q_idx: qi as u32,
+                    t_idx: ti as u32,
+                    raw_score: fwd.score,
+                    bits,
+                    evalue,
+                    prob,
+                    fident,
+                    nident,
+                    alnlen,
+                    mismatch,
+                    gapopen: 0,
+                    qstart: q_start as u32,
+                    qend: q_end as u32,
+                    tstart: t_start as u32,
+                    tend: t_end as u32,
+                    qcov,
+                    tcov,
+                    alntmscore: 0.0,
+                    qtmscore: 0.0,
+                    ttmscore: 0.0,
+                    lddt: 0.0,
+                    rmsd: 0.0,
+                    cigar: String::new(),
+                });
+                if out.len() >= p.max_accept {
+                    break;
+                }
+                continue;
+            }
+
+            // Fast GPU-complete path: traceback + metrics already computed bit-exact on GPU!
+            if let Some(gr) = gpu_extra.filter(|g| {
+                g.has_tb
+                    && p.alignment_type != 1
+                    && (!need_metrics
+                        || !q.has_ca
+                        || !t.has_ca
+                        || (!(p.need_struct_metrics || p.tmscore_thr > 0.0 || p.lddt_thr > 0.0 || bits > 0))
+                        || (g.has_tm && g.has_lddt))
+            }) {
+                let alnlen = gr.alnlen;
+                if (alnlen as usize) < p.min_aln_len {
+                    rejected += 1;
+                    if rejected >= p.max_rejected {
+                        break;
+                    }
+                    continue;
+                }
+                let denom = match p.seq_id_mode {
+                    1 => qlen.min(tlen).max(1) as f32,
+                    2 => qlen.max(tlen).max(1) as f32,
+                    _ => alnlen.max(1) as f32,
+                };
+                let fident = gr.nident as f32 / denom;
+                if fident < p.min_seq_id {
+                    rejected += 1;
+                    if rejected >= p.max_rejected {
+                        break;
+                    }
+                    continue;
+                }
+                let (alntm, qtm, ttm, rmsd, lddt) = if gr.has_tm && gr.has_lddt {
+                    (gr.alntm, gr.qtm, gr.ttm, gr.rmsd, gr.lddt)
+                } else {
+                    (0.0, 0.0, 0.0, 0.0, 0.0)
+                };
+                let tm_check = match p.tmscore_thr_mode {
+                    1 => qtm,
+                    2 => ttm,
+                    _ => alntm,
+                };
+                if tm_check < p.tmscore_thr || lddt < p.lddt_thr {
+                    rejected += 1;
+                    if rejected >= p.max_rejected {
+                        break;
+                    }
+                    continue;
+                }
+                let cigar = if p.need_cigar {
+                    let gb = gpu_batch.as_ref().unwrap();
+                    let s = gr.ops_off as usize;
+                    format_cigar_from_ops(&gb.ops_buf[s..s + alnlen as usize])
+                } else {
+                    String::new()
+                };
+                out.push(AlnHit {
+                    q_idx: qi as u32,
+                    t_idx: ti as u32,
+                    raw_score: fwd.score,
+                    bits,
+                    evalue,
+                    prob,
+                    fident,
+                    nident: gr.nident,
+                    alnlen,
+                    mismatch: gr.mismatch,
+                    gapopen: gr.gapopen,
+                    qstart: q_start as u32,
+                    qend: q_end as u32,
+                    tstart: t_start as u32,
+                    tend: t_end as u32,
+                    qcov,
+                    tcov,
+                    alntmscore: alntm,
+                    qtmscore: qtm,
+                    ttmscore: ttm,
+                    lddt,
+                    rmsd,
+                    cigar,
+                });
+                if out.len() >= p.max_accept {
+                    break;
+                }
+                continue;
+            }
+
+            // CPU traceback / TM-align / fallback path
+            let tt0 = if prof_on { Some(std::time::Instant::now()) } else { None };
             let (final_qs, final_qe, final_ts, final_te, runs) = if p.alignment_type == 1 && q.has_ca && t.has_ca {
                 let seed_runs = banded_traceback(
                     &mut w.tr_ws,
@@ -851,7 +1064,12 @@ pub fn align_hits(q: &StructDb, t: &StructDb, pref: &[Vec<PrefHit>], p: &AlignPa
                     go,
                     ge,
                 );
-                tm_align_pair(q.ca_coords(qi), t.ca_coords(ti), q_start, t_start, &seed_runs)
+                if !q_ca_loaded {
+                    q.decode_ca_into(qi, &mut w.q_ca_buf);
+                    q_ca_loaded = true;
+                }
+                t.decode_ca_into(ti, &mut w.t_ca_buf);
+                tm_align_pair(&w.q_ca_buf, &w.t_ca_buf, q_start, t_start, &seed_runs)
             } else if need_trace {
                 let runs = banded_traceback(
                     &mut w.tr_ws,
@@ -871,6 +1089,9 @@ pub fn align_hits(q: &StructDb, t: &StructDb, pref: &[Vec<PrefHit>], p: &AlignPa
             } else {
                 (q_start, q_end, t_start, t_end, vec![((q_end - q_start + 1) as u32, b'M')])
             };
+            if let Some(t_) = tt0 {
+                ns_trace.fetch_add(t_.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
 
             let qcov = compute_cov(final_qs as u32, final_qe as u32, qlen as u32);
             let tcov = compute_cov(final_ts as u32, final_te as u32, tlen as u32);
@@ -940,16 +1161,32 @@ pub fn align_hits(q: &StructDb, t: &StructDb, pref: &[Vec<PrefHit>], p: &AlignPa
                 continue;
             }
 
-            let compute_metrics_here = q_lddt_idx.is_some()
+            let compute_metrics_here = need_metrics
+                && q.has_ca
+                && t.has_ca
                 && w.aligned_pairs.len() >= 3
                 && (p.need_struct_metrics || p.tmscore_thr > 0.0 || p.lddt_thr > 0.0 || p.alignment_type == 1 || bits > 0);
             let (alntm, qtm, ttm, rmsd, lddt) = if compute_metrics_here {
+                if !q_ca_loaded {
+                    q.decode_ca_into(qi, &mut w.q_ca_buf);
+                    q_ca_loaded = true;
+                }
+                if q_lddt_idx.is_none() {
+                    q_lddt_idx = Some(QueryLddtIndex::build(&w.q_ca_buf));
+                }
                 let qli = q_lddt_idx.as_ref().unwrap();
-                let qca = q.ca_coords(qi);
-                let tca = t.ca_coords(ti);
-                let WorkerWs { ref mut sm_ws, ref aligned_pairs, .. } = *w;
-                let tm = compute_tm_metrics_ws(sm_ws, qca, tca, aligned_pairs);
-                let ld = compute_lddt_indexed(sm_ws, qli, tca, aligned_pairs);
+                t.decode_ca_into(ti, &mut w.t_ca_buf);
+                let WorkerWs { ref mut sm_ws, ref aligned_pairs, ref q_ca_buf, ref t_ca_buf, .. } = *w;
+                let tm0 = if prof_on { Some(std::time::Instant::now()) } else { None };
+                let tm = compute_tm_metrics_ws(sm_ws, q_ca_buf, t_ca_buf, aligned_pairs);
+                if let Some(t_) = tm0 {
+                    ns_tm.fetch_add(t_.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+                let ld0 = if prof_on { Some(std::time::Instant::now()) } else { None };
+                let ld = compute_lddt_indexed(sm_ws, qli, t_ca_buf, aligned_pairs);
+                if let Some(t_) = ld0 {
+                    ns_lddt.fetch_add(t_.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
                 (tm.alntmscore, tm.qtmscore, tm.ttmscore, tm.rmsd, ld)
             } else {
                 (0.0, 0.0, 0.0, 0.0, 0.0)
@@ -1033,6 +1270,23 @@ pub fn align_hits(q: &StructDb, t: &StructDb, pref: &[Vec<PrefHit>], p: &AlignPa
         }
         out
     });
+
+    if prof_on {
+        let passed: usize = res.iter().map(|v| v.len()).sum();
+        eprintln!(
+            "[PROF]   align_hits pairs={} passed={} use_gpu={} gpu_fwd={:.3}s cpu_stage={:.3}s (sum-thread: fwd={:.3}s rev={:.3}s trace={:.3}s tm={:.3}s lddt={:.3}s)",
+            total_pairs,
+            passed,
+            use_gpu_sw,
+            t_gpufwd.as_secs_f64(),
+            t0.elapsed().as_secs_f64(),
+            ns_fwd.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9,
+            ns_rev.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9,
+            ns_trace.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9,
+            ns_tm.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9,
+            ns_lddt.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9,
+        );
+    }
 
     Ok(res)
 }

@@ -1,0 +1,9 @@
+/target/
+*.dmnd
+*.tsv
+*.faa
+*.fa
+*.so
+*.o
+*.a
+.stage/

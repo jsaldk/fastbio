@@ -15,9 +15,11 @@ Licensed under **GPL-3.0** (see `LICENSE`).
   - `--prefilter-mode 2` / `--exhaustive-search 1`: Exhaustive all-vs-all alignment.
   - `--alignment-type 2` (default 3Di+AA Gotoh SW), `0` (3Di-only), and `1` (iterative Kabsch TM-align), plus exact Kabsch TM-score (`alntmscore`, `qtmscore`, `ttmscore`), precomputed 15 A C-alpha LDDT, composition bias correction, E-value, bitscore, and homology probability.
   - Supports `--format-mode 0|4` and standard `--format-output` columns (`query`, `target`, `fident`, `pident`, `alnlen`, `mismatch`, `gapopen`, `qstart`, `qend`, `tstart`, `tend`, `evalue`, `bits`, `alntmscore`, `qtmscore`, `ttmscore`, `lddt`, `qcov`, `tcov`, `qlen`, `tlen`, `cigar`, `qaln`, `taln`, `prob`, etc.).
-- **Structure clustering (`easy-cluster`, `cluster`)**: Greedy set-cover (`--cluster-mode 0`), connected component (`1`), and greedy length-sorted (`2`) clustering with `--tmscore-threshold`, `--lddt-threshold`, `-c`, `--cov-mode`, and `--min-seq-id`, producing standard `<prefix>_cluster.tsv`, `<prefix>_rep_seq.fasta`, and `<prefix>_all_seqs.fasta`.
-- **Portable Dual CUDA 13 / CUDA 12 GPU acceleration**: Runtime `dlopen` of `libfoldseek_fast_cuda.so` (CUDA 13, `sm_75`..`sm_120`) or `libfoldseek_fast_cuda_cu12.so` (CUDA 12, `sm_75`..`sm_90`) via the NVIDIA driver API (`libcuda.so.1`) with automatic CPU fallback. Selectable via `--gpu 0|1` or `--device auto|cpu|gpu`.
-- **Byte-exact determinism & fail-closed behavior**: Identical output across `1` to `N` CPU threads and across CPU, CUDA 13, and CUDA 12 backends. Unsupported Foldseek subcommands (e.g. `easy-multimersearch`, `multimersearch`, `easy-rbh`) and invalid flags exit immediately with `rc=1` and a clear error message.
+- **Full GPU Stage 2 structural alignment & rescoring (v0.2.0)**: Warp-cooperative 4-rows/lane (128-row strip) exact `int32` dual-alphabet 3Di+AA Forward and Reverse Gotoh Smith-Waterman, 1-warp/pair anti-diagonal banded affine-gap Gotoh traceback (up to bandwidth 254), and exact IEEE-754 GPU C-alpha LDDT and Kabsch TM-score batch kernels on both CUDA 13 and CUDA 12.
+- **Structure clustering (`easy-cluster`, `cluster`)**: Greedy set-cover (`--cluster-mode 0`), connected component (`1`), and greedy length-sorted (`2`) clustering with `--tmscore-threshold`, `--lddt-threshold`, `-c`, `--cov-mode`, and `--min-seq-id`, accelerated on GPU (`--gpu 1` / `--device auto`) and CPU (compact hashed k-mer CSR + cached extended 3Di matrices), producing standard `<prefix>_cluster.tsv`, `<prefix>_rep_seq.fasta`, and `<prefix>_all_seqs.fasta`.
+- **Lazy C-alpha loading & low memory footprint**: Parallel `.index` and sequence ingestion with on-demand C-alpha coordinate decoding cuts host RAM by `2x`–`4x` and clamps GPU prefilter buffers to `<= 0.8 GiB` VRAM.
+- **Portable Dual CUDA 13 / CUDA 12 GPU acceleration**: Runtime `dlopen` of `libfoldseek_fast_cuda.so` (CUDA 13, `sm_75`..`sm_120` + `compute_120` PTX) or `libfoldseek_fast_cuda_cu12.so` (CUDA 12, `sm_75`..`sm_90` + `compute_90` PTX) via the NVIDIA driver API (`libcuda.so.1`) with automatic CPU fallback. Selectable via `--gpu 0|1` or `--device auto|cpu|gpu`.
+- **Byte-exact determinism & fail-closed behavior**: Identical output across `1` to `N` CPU threads and across CPU, CUDA 13, CUDA 12, `auto`, and fallback backends. Unsupported Foldseek subcommands (e.g. `easy-multimersearch`, `multimersearch`, `easy-rbh`) and invalid flags exit immediately with `rc=1` and a clear error message.
 
 ---
 
@@ -44,39 +46,46 @@ foldseek-fast easy-cluster structures_dir/ clu_out tmp_dir -c 0.8 --tmscore-thre
 
 ---
 
-## Benchmarks
+## Benchmarks (v0.2.0)
 
-All timings are **median of 3 runs** against stock Foldseek (`24020d257933c362dd1c22fd64cf478f89d5efc6`) on public PDB / CATH50 domain datasets.
+All timings are **median of 3 runs** against stock Foldseek (`24020d257933c362dd1c22fd64cf478f89d5efc6`) and `foldseek-fast v0.1.0` on public CATH50 (`195,223` domains) and SCOPe datasets.
 
-### CPU Benchmarks (AMD EPYC 7452, AVX2)
-
-```text
-Workload                                       Threads   Stock Time   Fast Time   Speedup   Stock RAM   Fast RAM
-----------------------------------------------------------------------------------------------------------------
-createdb (180 PDB/PDB.gz chains)               1t        0.260s       0.213s      1.22x     4 MiB       4 MiB
-createdb (180 PDB/PDB.gz chains)               16t       0.087s       0.061s      1.43x     18 MiB      15 MiB
-easy-search k-mer (100q x 20k CATH50)          1t        32.752s      12.987s     2.52x     894 MiB     526 MiB
-easy-search k-mer (100q x 20k CATH50)          16t       4.772s       1.872s      2.55x     1036 MiB    519 MiB
-easy-search ungapped (50q x 20k CATH50)        16t       3.238s       0.969s      3.34x     220 MiB     87 MiB
-cluster (1,000 CATH50 domains, default)        1t        16.676s      8.972s      1.86x     860 MiB     456 MiB
-cluster (1,000 CATH50 domains, default)        16t       4.018s       1.721s      2.33x     859 MiB     429 MiB
-```
-
-### GPU Benchmarks (NVIDIA RTX A5000 24 GiB, 8 host threads, `--prefilter-mode 1`)
+### CPU Benchmarks (x86-64 AVX2)
 
 ```text
-Workload                                       Backend           Stock CPU 8t   Fast Time   Speedup   Host RAM (S->F)   Peak VRAM
----------------------------------------------------------------------------------------------------------------------------------
-easy-search ungapped (100q x 20k CATH50)       CPU 8t (AVX2)     13.260s        8.546s      1.55x     137 -> 88 MiB     -
-easy-search ungapped (100q x 20k CATH50)       GPU CUDA 13       13.260s        6.672s      1.99x     137 -> 248 MiB    ~0.5 GiB
-easy-search ungapped (100q x 20k CATH50)       GPU CUDA 12       13.260s        6.636s      2.00x     137 -> 249 MiB    ~0.5 GiB
-easy-search ungapped (500q x 20k CATH50)       GPU CUDA 13       67.265s        35.277s     1.91x     159 -> 289 MiB    ~0.5 GiB
-easy-search ungapped (100q x 195,223 CATH50)   CPU 8t (AVX2)     48.54s         22.32s      2.17x     359 -> 782 MiB    -
-easy-search ungapped (100q x 195,223 CATH50)   GPU CUDA 13       48.54s         8.84s       5.49x     359 -> 782 MiB    4.24 GiB
-easy-search ungapped (100q x 195,223 CATH50)   GPU CUDA 12       48.54s         8.77s       5.53x     359 -> 782 MiB    4.24 GiB
+Workload                                       Threads   Stock Time   v0.1.0 Time   v0.2.0 Time   vs Stock   vs v0.1.0   RAM (Stock -> v0.2.0)
+-----------------------------------------------------------------------------------------------------------------------------------------------
+easy-search ungapped (100q x 195k CATH50)      16t       6.020s       3.960s        2.650s        2.27x      1.49x       477 -> 412 MiB
+easy-search k-mer (100q x 195k CATH50)         16t       4.310s       8.050s        5.790s        0.74x      1.39x       1494 -> 1000 MiB
+cluster (1,000 CATH50 domains, default)        1t        15.510s      5.570s        3.260s        4.76x      1.71x       861 -> 213 MiB
+cluster (1,000 CATH50 domains, default)        16t       4.020s       1.520s        0.480s        8.38x      3.17x       863 -> 191 MiB
+cluster (5,000 CATH50 domains, default)        16t       6.050s       4.720s        2.660s        2.27x      1.77x       871 -> 223 MiB
+cluster (5,000 CATH50, --tmscore-threshold .5) 16t       5.780s       8.530s        6.480s        0.89x      1.32x       885 -> 227 MiB
 ```
 
-Note: On the RTX A5000 test system, the upstream CUDA 13.1 `foldseek-gpu` binary failed with `CUDA error: named symbol not found (libmarv/src/blosum.cu:114)`, so GPU comparisons above are reported against stock Foldseek CPU (8 threads) on the identical machine. Both `foldseek-fast` CUDA 13 and CUDA 12 shims ran cleanly with byte-exact CPU parity.
+### GPU Benchmarks (v0.1.0 -> v0.2.0 across Ada L40, Ada L4, and Ampere RTX A5000)
+
+```text
+Workload                                       GPU             Backend   v0.1.0 Time   v0.2.0 Time   Speedup   Host RAM (v0.1 -> v0.2)   Peak VRAM (v0.1 -> v0.2)
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------
+easy-search ungapped (100q x 195k CATH50)      NVIDIA L4       CU13      15.160s       1.820s        8.33x     782 -> 627 MiB            4320 -> 520 MiB
+easy-search ungapped (100q x 195k CATH50)      NVIDIA L4       CU12      15.160s       1.830s        8.28x     782 -> 627 MiB            4320 -> 520 MiB
+easy-search ungapped (100q x 195k CATH50)      NVIDIA L40      CU13      14.930s       1.870s        7.98x     781 -> 607 MiB            4560 -> 760 MiB
+easy-search ungapped (100q x 195k CATH50)      RTX A5000       CU13      19.730s       2.030s        9.72x     782 -> 628 MiB            4338 -> 538 MiB
+easy-search fmt4 TM+LDDT+CIGAR (100q x 195k)   NVIDIA L4       CU13      15.530s       2.160s        7.19x     782 -> 627 MiB            4320 -> 536 MiB
+easy-search fmt4 TM+LDDT+CIGAR (100q x 195k)   NVIDIA L40      CU13      15.020s       2.270s        6.62x     781 -> 607 MiB            4560 -> 776 MiB
+easy-search fmt4 TM+LDDT+CIGAR (100q x 195k)   RTX A5000       CU13      19.990s       2.560s        7.81x     782 -> 628 MiB            4338 -> 554 MiB
+cluster (1,000 CATH50 domains, --gpu 1)        NVIDIA L4       CU13      0.880s        0.550s        1.60x     197 -> 198 MiB            366 -> 222 MiB
+cluster (1,000 CATH50 domains, --gpu 1)        RTX A5000       CU13      0.960s        0.660s        1.45x     197 -> 199 MiB            384 -> 244 MiB
+cluster (5,000 CATH50 domains, --gpu 1)        NVIDIA L40      CU12      7.780s        2.940s        2.65x     352 -> 367 MiB            1064 -> 574 MiB
+cluster (5,000 CATH50 domains, --gpu 1)        NVIDIA L4       CU13      9.940s        3.530s        2.82x     373 -> 387 MiB            824 -> 278 MiB
+cluster (5,000 CATH50 domains, --gpu 1)        RTX A5000       CU13      10.290s       3.790s        2.72x     372 -> 388 MiB            842 -> 300 MiB
+cluster (5,000 CATH50, --tmscore-threshold .5) NVIDIA L4       CU13      65.370s       6.740s        9.70x     373 -> 912 MiB            824 -> 724 MiB
+cluster (5,000 CATH50, --tmscore-threshold .5) NVIDIA L40      CU13      64.560s       7.420s        8.70x     352 -> 891 MiB            1064 -> 960 MiB
+cluster (5,000 CATH50, --tmscore-threshold .5) RTX A5000       CU13      84.810s       7.660s        11.07x    373 -> 913 MiB            842 -> 742 MiB
+```
+
+All CUDA 13, CUDA 12, `--device auto`, and CPU fallback runs produce **100% byte-identical** outputs across all three GPU architectures (including full `--format-mode 4` Kabsch TM-score, C-alpha LDDT, and CIGAR alignment strings).
 
 ---
 

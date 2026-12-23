@@ -16,7 +16,7 @@ modules:
   version
 
 Options use MMseqs2 syntax (e.g. --threads 8 -s 5.7 -e 1e-3 --min-seq-id 0.5 -c 0.8).
-GPU: --device auto|gpu|cpu (default auto; --gpu 1 = gpu).";
+GPU: --device cpu|gpu|auto (default cpu; --gpu 1 = gpu).";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

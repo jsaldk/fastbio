@@ -72,9 +72,11 @@ static int load_sym(void **dst, const char *name, char *err, int errlen) {
     return 0;
 }
 
-const char *fsf_cuda_flavor(void) { return SHIM_FLAVOR; }
+#define FSF_API __attribute__((visibility("default")))
 
-int fsf_cuda_open(char *err, int errlen) {
+FSF_API const char *fsf_cuda_flavor(void) { return SHIM_FLAVOR; }
+
+FSF_API int fsf_cuda_open(char *err, int errlen) {
     if (g.lib) return 0;
     void *lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!lib) {
@@ -119,16 +121,16 @@ int fsf_cuda_open(char *err, int errlen) {
     return r;
 }
 
-const char *fsf_cuda_error_string(int code) {
+FSF_API const char *fsf_cuda_error_string(int code) {
     const char *s = NULL;
     if (g.GetErrorString && g.GetErrorString(code, &s) == 0 && s) return s;
     return "unknown CUDA error";
 }
 
-int fsf_cuda_driver_version(int *v) { return g.DriverGetVersion(v); }
-int fsf_cuda_device_count(int *n) { return g.DeviceGetCount(n); }
+FSF_API int fsf_cuda_driver_version(int *v) { return g.DriverGetVersion(v); }
+FSF_API int fsf_cuda_device_count(int *n) { return g.DeviceGetCount(n); }
 
-int fsf_cuda_device_info(int ordinal, char *name, int namelen, size_t *mem, int *major, int *minor, int *sms,
+FSF_API int fsf_cuda_device_info(int ordinal, char *name, int namelen, size_t *mem, int *major, int *minor, int *sms,
                          int *clock_khz, int *pci_bus) {
     CUdevice d;
     CUresult r = g.DeviceGet(&d, ordinal);
@@ -142,7 +144,7 @@ int fsf_cuda_device_info(int ordinal, char *name, int namelen, size_t *mem, int 
     return g.DeviceGetAttribute(pci_bus, CU_DEVICE_ATTRIBUTE_PCI_BUS_ID, d);
 }
 
-int fsf_cuda_init_device(int ordinal) {
+FSF_API int fsf_cuda_init_device(int ordinal) {
     CUdevice d;
     CUresult r = g.DeviceGet(&d, ordinal);
     if (r) return r;
@@ -153,14 +155,14 @@ int fsf_cuda_init_device(int ordinal) {
 
 #define CUR() do { CUresult rr = g.CtxSetCurrent(g.ctx); if (rr) return rr; } while (0)
 
-int fsf_cuda_function(const char *name, void **f) { CUR(); return g.ModuleGetFunction((CUfunction *)f, g.mod, name); }
-int fsf_cuda_alloc(uint64_t *p, size_t n) { CUR(); return g.MemAlloc((CUdeviceptr *)p, n ? n : 1); }
-int fsf_cuda_free(uint64_t p) { CUR(); return g.MemFree((CUdeviceptr)p); }
-int fsf_cuda_htod(uint64_t dst, const void *src, size_t n) { CUR(); return n ? g.MemcpyHtoD((CUdeviceptr)dst, src, n) : 0; }
-int fsf_cuda_dtoh(void *dst, uint64_t src, size_t n) { CUR(); return n ? g.MemcpyDtoH(dst, (CUdeviceptr)src, n) : 0; }
-int fsf_cuda_mem_info(size_t *free_b, size_t *total_b) { CUR(); return g.MemGetInfo(free_b, total_b); }
-int fsf_cuda_sync(void) { CUR(); return g.CtxSynchronize(); }
-int fsf_cuda_launch(void *f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned smem,
+FSF_API int fsf_cuda_function(const char *name, void **f) { CUR(); return g.ModuleGetFunction((CUfunction *)f, g.mod, name); }
+FSF_API int fsf_cuda_alloc(uint64_t *p, size_t n) { CUR(); return g.MemAlloc((CUdeviceptr *)p, n ? n : 1); }
+FSF_API int fsf_cuda_free(uint64_t p) { CUR(); return g.MemFree((CUdeviceptr)p); }
+FSF_API int fsf_cuda_htod(uint64_t dst, const void *src, size_t n) { CUR(); return n ? g.MemcpyHtoD((CUdeviceptr)dst, src, n) : 0; }
+FSF_API int fsf_cuda_dtoh(void *dst, uint64_t src, size_t n) { CUR(); return n ? g.MemcpyDtoH(dst, (CUdeviceptr)src, n) : 0; }
+FSF_API int fsf_cuda_mem_info(size_t *free_b, size_t *total_b) { CUR(); return g.MemGetInfo(free_b, total_b); }
+FSF_API int fsf_cuda_sync(void) { CUR(); return g.CtxSynchronize(); }
+FSF_API int fsf_cuda_launch(void *f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned smem,
                     void **args) {
     CUR();
     return g.LaunchKernel(f, gx, gy, gz, bx, by, bz, smem, NULL, args, NULL);

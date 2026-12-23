@@ -1,13 +1,13 @@
 //! Command-line parser and dispatch for foldmason-fast.
 
 use crate::fsdb::{load_structures, read_foldseek_db, write_foldseek_db};
-use crate::msa::{run_structuremsa, write_msa_outputs, MsaOpts};
+use crate::msa::{run_structuremsa, write_msa_outputs, DeviceMode, MsaOpts};
 use crate::structure::ParseOpts;
 use crate::util::effective_threads;
 use std::collections::HashMap;
 use std::time::Instant;
 
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = "0.2.0";
 
 fn print_help() {
     println!(
@@ -38,8 +38,8 @@ common options:
   --refine-seed INT             RNG seed for refinement [0]
   --fast BOOL                   Fast mode [0]
   --report-mode INT             0: AA/3Di FASTA + Newick [0]
-  --device STR                  Execution device: auto|cpu|gpu [auto]
-  --gpu INT                     Use GPU if available (0|1) [0]
+  --device STR                  Execution device: cpu|gpu|auto [cpu]
+  --gpu INT                     Force GPU (1) or CPU (0) [auto]
   --threads INT                 CPU threads (0 = auto) [0]
   -v INT                        Verbosity (0=quiet .. 3=info) [3]"
     );
@@ -182,16 +182,17 @@ fn build_msa_opts(flags: &HashMap<String, String>) -> Result<MsaOpts, String> {
             ));
         }
     }
+    if let Some(v) = flags.get("--gpu") {
+        let g = parse_bool_flag(v, "--gpu")?;
+        o.device = if g { DeviceMode::Gpu } else { DeviceMode::Cpu };
+    }
     if let Some(v) = flags.get("--device") {
-        match v.as_str() {
-            "auto" | "cpu" => {}
-            "gpu" => {
-                if o.verbosity >= 2 {
-                    eprintln!("foldmason-fast: GPU backend not compiled in this build; using CPU SIMD");
-                }
-            }
+        o.device = match v.as_str() {
+            "auto" => DeviceMode::Auto,
+            "cpu" => DeviceMode::Cpu,
+            "gpu" => DeviceMode::Gpu,
             _ => return Err(format!("invalid --device '{}' (expected auto|cpu|gpu)", v)),
-        }
+        };
     }
     let req_threads = if let Some(v) = flags.get("--threads") {
         v.parse::<usize>()
@@ -204,9 +205,6 @@ fn build_msa_opts(flags: &HashMap<String, String>) -> Result<MsaOpts, String> {
         o.verbosity = v
             .parse::<i32>()
             .map_err(|_| format!("invalid integer '{}' for -v", v))?;
-    }
-    if o.verbosity >= 2 && flags.get("--gpu").map(String::as_str) == Some("1") {
-        eprintln!("foldmason-fast: GPU backend not compiled in this build; using CPU SIMD");
     }
     Ok(o)
 }
@@ -369,5 +367,53 @@ pub fn dispatch(args: &[String]) -> i32 {
             eprintln!("error: {}", msg);
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn svec(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn device_and_gpu_flag_parsing() {
+        let p = parse_flags(&svec(&[])).unwrap();
+        assert_eq!(build_msa_opts(&p.flags).unwrap().device, DeviceMode::Cpu);
+
+        let p = parse_flags(&svec(&["--device", "cpu"])).unwrap();
+        assert_eq!(build_msa_opts(&p.flags).unwrap().device, DeviceMode::Cpu);
+
+        let p = parse_flags(&svec(&["--device", "gpu"])).unwrap();
+        assert_eq!(build_msa_opts(&p.flags).unwrap().device, DeviceMode::Gpu);
+
+        let p = parse_flags(&svec(&["--gpu", "1"])).unwrap();
+        assert_eq!(build_msa_opts(&p.flags).unwrap().device, DeviceMode::Gpu);
+
+        let p = parse_flags(&svec(&["--gpu", "0"])).unwrap();
+        assert_eq!(build_msa_opts(&p.flags).unwrap().device, DeviceMode::Cpu);
+
+        // Explicit --device overrides --gpu
+        let p = parse_flags(&svec(&["--gpu", "1", "--device", "cpu"])).unwrap();
+        assert_eq!(build_msa_opts(&p.flags).unwrap().device, DeviceMode::Cpu);
+
+        // Malformed flags fail closed
+        let p = parse_flags(&svec(&["--device", "tpu"])).unwrap();
+        assert!(build_msa_opts(&p.flags).is_err());
+
+        let p = parse_flags(&svec(&["--gpu", "maybe"])).unwrap();
+        assert!(build_msa_opts(&p.flags).is_err());
+
+        let p = parse_flags(&svec(&["--report-mode", "2"])).unwrap();
+        assert!(build_msa_opts(&p.flags).is_err());
+    }
+
+    #[test]
+    fn dispatch_fail_closed_cases() {
+        assert_eq!(dispatch(&svec(&["unsupported-cmd"])), 1);
+        assert_eq!(dispatch(&svec(&["structuremsa"])), 1);
+        assert_eq!(dispatch(&svec(&["easy-msa", "only_one"])), 1);
     }
 }

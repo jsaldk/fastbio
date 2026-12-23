@@ -1,6 +1,6 @@
 [package]
 name = "foldseek-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Clean-room Rust + C SIMD (AVX-512/AVX2) + Dual CUDA 13/12 protein structure search and clustering engine compatible with Foldseek"
 license = "GPL-3.0-only"

@@ -149,8 +149,12 @@ impl DbWriter {
     }
     /// Write one entry; a terminating '\0' is appended.
     pub fn write(&mut self, key: u32, payload: &[u8]) -> Result<(), String> {
-        self.data.write_all(payload).and_then(|_| self.data.write_all(&[0])).map_err(|e| format!("write {}: {e}", self.path))?;
-        let len = payload.len() + 1;
+        self.write_terminated(key, payload, &[0])
+    }
+    /// Write one entry followed directly by `suffix` without copying into a scratch buffer.
+    fn write_terminated(&mut self, key: u32, payload: &[u8], suffix: &[u8]) -> Result<(), String> {
+        self.data.write_all(payload).and_then(|_| self.data.write_all(suffix)).map_err(|e| format!("write {}: {e}", self.path))?;
+        let len = payload.len() + suffix.len();
         self.index.push((key, self.off, len));
         self.off += len;
         Ok(())
@@ -172,18 +176,11 @@ impl DbWriter {
 pub fn write_seq_db(path: &str, db: &SeqDb, file_of_entry: &[u32], sources: &[String]) -> Result<(), String> {
     let mut w = DbWriter::create(path, DBTYPE_AMINO_ACIDS)?;
     let mut hw = DbWriter::create(&format!("{path}_h"), DBTYPE_GENERIC_DB)?;
-    let mut buf = Vec::new();
     let mut lookup = String::new();
     use std::fmt::Write as _;
     for i in 0..db.n() {
-        buf.clear();
-        buf.extend_from_slice(db.raw_seq(i));
-        buf.push(b'\n');
-        w.write(i as u32, &buf)?;
-        buf.clear();
-        buf.extend_from_slice(db.header_bytes(i));
-        buf.push(b'\n');
-        hw.write(i as u32, &buf)?;
+        w.write_terminated(i as u32, db.raw_seq(i), b"\n\0")?;
+        hw.write_terminated(i as u32, db.header_bytes(i), b"\n\0")?;
         let _ = writeln!(lookup, "{}\t{}\t{}", i, db.id(i), file_of_entry[i]);
     }
     w.close()?;

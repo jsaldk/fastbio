@@ -26,6 +26,7 @@ ALL_TOOLS=(
   blastp-fast bbduk-fast kaiju-fast picard-fast bbmerge-fast bedops-fast
   seqkit-fast mummer-fast newick-utils-fast phylip-fast bcftools-fast fastme-fast
   vsearch-fast glimmer3-fast foldmason-fast foldseek-fast
+  hhsuite-fast diamond-fast iqtree-fast minimap2-fast
 )
 
 usage() {
@@ -96,7 +97,11 @@ Tools (short alias or full name, ordered by popularity):
   glimmer3 | glimmer3-fast     Glimmer 3.02 gene finder (glimmer3/build-icm/long-orfs/extract/multi-extract)
   foldmason | foldmason-fast   FoldMason 3Di+AA multiple protein structure aligner (easy-msa/structuremsa)
   foldseek | foldseek-fast     Foldseek 3Di+AA structure search/cluster + CUDA 13/12 (createdb/search/cluster)
-  all                          Install all 60 tools
+  hhsuite | hhblits | hhsearch | hhsuite-fast  HH-suite 3.3.0 byte-exact hhblits/hhsearch (SIMD + CUDA 13/12)
+  diamond | diamond-fast       DIAMOND 2.1.24 protein search & indexing (makedb/blastp, SIMD + CUDA 13/12)
+  iqtree | iqtree-fast         IQ-TREE 1.6.2 ML phylogenetics & ModelFinder (SIMD + CUDA 13/12)
+  minimap2 | minimap2-fast     minimap2 2.17 long/short-read & genome aligner (SIMD + CUDA 13/12)
+  all                          Install all 64 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -171,6 +176,10 @@ resolve_tool() {
     glimmer3|build-icm|long-orfs|extract|multi-extract|glimmer3-fast) echo "glimmer3-fast:glimmer3,build-icm,long-orfs,extract,multi-extract" ;;
     foldmason|foldmason-fast)   echo "foldmason-fast:foldmason" ;;
     foldseek|foldseek-fast)     echo "foldseek-fast:foldseek" ;;
+    hhsuite|hhblits|hhsearch|hhsuite-fast) echo "hhsuite-fast:hhblits,hhsearch" ;;
+    diamond|diamond-fast)       echo "diamond-fast:diamond" ;;
+    iqtree|iqtree2|iqtree-fast) echo "iqtree-fast:iqtree" ;;
+    minimap2|minimap2-fast)     echo "minimap2-fast:minimap2" ;;
     *) echo "" ;;
   esac
 }

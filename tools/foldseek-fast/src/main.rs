@@ -1,7 +1,7 @@
 use foldseek_fast::align::align_hits;
 use foldseek_fast::cli::{parse_args, usage_main, Command, VERSION};
 use foldseek_fast::cluster::{run_clustering, write_cluster_db, write_easy_cluster_outputs};
-use foldseek_fast::fsdb::{is_foldseek_db, load_structures, read_foldseek_db, write_foldseek_db};
+use foldseek_fast::fsdb::{is_foldseek_db, load_structures, load_structures_opts, read_foldseek_db_opts, write_foldseek_db};
 use foldseek_fast::output::{read_aln_db, write_aln_db, write_m8};
 use foldseek_fast::prefilter::run_prefilter;
 use foldseek_fast::util::effective_threads;
@@ -28,8 +28,15 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         Command::EasySearch(mut cfg) => {
+            let t0 = std::time::Instant::now();
             let threads = effective_threads(cfg.pref.threads);
-            let qdb = load_structures(&cfg.query_inputs, cfg.parse_opts, threads)?;
+            let need_ca = cfg.align.need_struct_metrics
+                || cfg.align.sort_by_structure_bits
+                || cfg.align.tmscore_thr > 0.0
+                || cfg.align.lddt_thr > 0.0
+                || cfg.align.alignment_type == 1;
+            let qdb = load_structures_opts(&cfg.query_inputs, cfg.parse_opts, need_ca, threads)?;
+            let t_q = t0.elapsed();
             let same_path = cfg.query_inputs.len() == 1 && cfg.query_inputs[0] == cfg.target_input;
             let tdb_owned;
             let tdb = if same_path {
@@ -37,12 +44,31 @@ fn run() -> Result<(), String> {
                 cfg.align.same_db = true;
                 &qdb
             } else {
-                tdb_owned = load_structures(&[cfg.target_input.clone()], cfg.parse_opts, threads)?;
+                tdb_owned = load_structures_opts(&[cfg.target_input.clone()], cfg.parse_opts, need_ca, threads)?;
                 &tdb_owned
             };
+            let t_load = t0.elapsed();
             let pref = run_prefilter(&qdb, tdb, &cfg.pref)?;
+            let t_pref = t0.elapsed();
             let alns = align_hits(&qdb, tdb, &pref, &cfg.align)?;
+            let t_aln = t0.elapsed();
             write_m8(&cfg.out_path, &qdb, tdb, &alns, cfg.format_mode, &cfg.format_cols)?;
+            let t_end = t0.elapsed();
+            if foldseek_fast::util::prof_enabled() {
+                let npref: usize = pref.iter().map(|v| v.len()).sum();
+                let naln: usize = alns.iter().map(|v| v.len()).sum();
+                eprintln!(
+                    "[PROF] easy-search total={:.3}s qload={:.3}s tload={:.3}s pref={:.3}s(hits={}) aln={:.3}s(hits={}) write={:.3}s",
+                    t_end.as_secs_f64(),
+                    t_q.as_secs_f64(),
+                    (t_load - t_q).as_secs_f64(),
+                    (t_pref - t_load).as_secs_f64(),
+                    npref,
+                    (t_aln - t_pref).as_secs_f64(),
+                    naln,
+                    (t_end - t_aln).as_secs_f64()
+                );
+            }
             if cfg.verbosity >= 3 {
                 let nh: usize = alns.iter().map(|v| v.len()).sum();
                 eprintln!(
@@ -67,7 +93,13 @@ fn run() -> Result<(), String> {
                     cfg.target_input
                 ));
             }
-            let qdb = read_foldseek_db(&qpath)?;
+            let threads = effective_threads(cfg.pref.threads);
+            let need_ca = cfg.align.need_struct_metrics
+                || cfg.align.sort_by_structure_bits
+                || cfg.align.tmscore_thr > 0.0
+                || cfg.align.lddt_thr > 0.0
+                || cfg.align.alignment_type == 1;
+            let qdb = read_foldseek_db_opts(&qpath, need_ca, threads)?;
             let same_path = qpath == cfg.target_input;
             let tdb_owned;
             let tdb = if same_path {
@@ -75,7 +107,7 @@ fn run() -> Result<(), String> {
                 cfg.align.same_db = true;
                 &qdb
             } else {
-                tdb_owned = read_foldseek_db(&cfg.target_input)?;
+                tdb_owned = read_foldseek_db_opts(&cfg.target_input, need_ca, threads)?;
                 &tdb_owned
             };
             let pref = run_prefilter(&qdb, tdb, &cfg.pref)?;
@@ -89,15 +121,16 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         Command::ConvertAlis(cfg) => {
-            let qdb = read_foldseek_db(&cfg.query_db)?;
+            let need_metrics = cfg.format_cols.iter().any(|c| c.needs_struct_metrics());
+            let threads = effective_threads(cfg.threads);
+            let qdb = read_foldseek_db_opts(&cfg.query_db, need_metrics, threads)?;
             let tdb_owned;
             let tdb = if cfg.query_db == cfg.target_db {
                 &qdb
             } else {
-                tdb_owned = read_foldseek_db(&cfg.target_db)?;
+                tdb_owned = read_foldseek_db_opts(&cfg.target_db, need_metrics, threads)?;
                 &tdb_owned
             };
-            let need_metrics = cfg.format_cols.iter().any(|c| c.needs_struct_metrics());
             let alns = read_aln_db(&cfg.aln_db, &qdb, tdb, need_metrics)?;
             write_m8(&cfg.out_path, &qdb, tdb, &alns, cfg.format_mode, &cfg.format_cols)?;
             let _ = cfg.threads;
@@ -109,7 +142,10 @@ fn run() -> Result<(), String> {
         }
         Command::EasyCluster(cfg) => {
             let threads = effective_threads(cfg.params.pref.threads);
-            let db = load_structures(&cfg.inputs, cfg.parse_opts, threads)?;
+            let need_ca = cfg.params.align.tmscore_thr > 0.0
+                || cfg.params.align.lddt_thr > 0.0
+                || cfg.params.align.alignment_type == 1;
+            let db = load_structures_opts(&cfg.inputs, cfg.parse_opts, need_ca, threads)?;
             let clusters = run_clustering(&db, &cfg.params)?;
             write_easy_cluster_outputs(&cfg.out_prefix, &db, &clusters)?;
             if cfg.verbosity >= 3 {
@@ -124,13 +160,32 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         Command::Cluster(cfg) => {
+            let t0 = std::time::Instant::now();
             let in_db = cfg.inputs.first().ok_or("missing input DB")?;
             if !is_foldseek_db(in_db) {
                 return Err(format!("input '{in_db}' is not a valid Foldseek structure DB"));
             }
-            let db = read_foldseek_db(in_db)?;
+            let threads = effective_threads(cfg.params.pref.threads);
+            let need_ca = cfg.params.align.tmscore_thr > 0.0
+                || cfg.params.align.lddt_thr > 0.0
+                || cfg.params.align.alignment_type == 1;
+            let db = read_foldseek_db_opts(in_db, need_ca, threads)?;
+            let t_load = t0.elapsed();
             let clusters = run_clustering(&db, &cfg.params)?;
+            let t_clu = t0.elapsed();
             write_cluster_db(&cfg.out_prefix, &db, &clusters)?;
+            let t_end = t0.elapsed();
+            if foldseek_fast::util::prof_enabled() {
+                eprintln!(
+                    "[PROF] cluster total={:.3}s load={:.3}s clu={:.3}s write={:.3}s n={} nclu={}",
+                    t_end.as_secs_f64(),
+                    t_load.as_secs_f64(),
+                    (t_clu - t_load).as_secs_f64(),
+                    (t_end - t_clu).as_secs_f64(),
+                    db.n(),
+                    clusters.len()
+                );
+            }
             if cfg.verbosity >= 3 {
                 eprintln!("cluster: {} structures -> {} clusters written to {}", db.n(), clusters.len(), cfg.out_prefix);
             }

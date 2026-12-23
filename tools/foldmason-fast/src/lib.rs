@@ -1,6 +1,7 @@
 pub mod cli;
 pub mod ffi;
 pub mod fsdb;
+pub mod gpu;
 pub mod inflate;
 pub mod matrix;
 pub mod msa;

@@ -5,7 +5,7 @@ pub struct Params {
     // general
     pub threads: usize,
     pub verbosity: u8,
-    /// "auto" (GPU if available), "gpu", "cpu"
+    /// "cpu" (default, pure CPU), "gpu" (require CUDA), "auto" (GPU when beneficial)
     pub device: String,
     // prefilter
     pub sensitivity: f32,
@@ -61,7 +61,7 @@ impl Default for Params {
         Params {
             threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
             verbosity: 3,
-            device: "auto".into(),
+            device: "cpu".into(),
             sensitivity: 4.0,
             kmer_size: 0,
             max_seqs: 300,

@@ -9,6 +9,7 @@
 
 use crate::ffi::{profile_score_row, sw_batch_scores};
 use crate::fsdb::StructDb;
+use crate::gpu::{self, gpu_compute_msa_lddt, gpu_sw_allpairs};
 use crate::matrix::{SubMatrix, ALPH, NUM2AA};
 use crate::util::par_map;
 use std::collections::HashMap;
@@ -19,6 +20,17 @@ use std::path::Path;
 pub const GAP: u8 = 255;
 const PAD: usize = 24;
 const NEG_INF: f32 = -1.0e30;
+/// Minimum pairwise DP cells before `--device auto` activates GPU (~115 structures of ~250 aa).
+const AUTO_GPU_SW_CELLS: u64 = 400_000_000;
+/// Minimum LDDT work units (`aln_len * min(pairs, 4096)`) before `--device auto` activates GPU.
+const AUTO_GPU_LDDT_WORK: u64 = 64_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceMode {
+    Auto,
+    Cpu,
+    Gpu,
+}
 
 #[derive(Clone, Debug)]
 pub struct MsaOpts {
@@ -35,6 +47,7 @@ pub struct MsaOpts {
     pub refine_iters: usize,
     pub refine_seed: u64,
     pub guide_tree: Option<String>,
+    pub device: DeviceMode,
     pub threads: usize,
     pub fast: bool,
     pub verbosity: i32,
@@ -56,6 +69,7 @@ impl Default for MsaOpts {
             refine_iters: 0,
             refine_seed: 0,
             guide_tree: None,
+            device: DeviceMode::Cpu,
             threads: 1,
             fast: false,
             verbosity: 3,
@@ -445,58 +459,176 @@ fn align_profiles(a: &Profile, b: &Profile, opts: &MsaOpts, sub: &SubF32) -> Pro
     build_profile(seq_ids, aa_rows, s3di_rows, sub, opts.wg)
 }
 
-fn pairwise_distance_matrix(db: &StructDb, opts: &MsaOpts) -> Vec<f64> {
+fn compute_flat_comp_bias(
+    db: &StructDb,
+    sub_aa_m: &SubMatrix,
+    sub_3di_m: &SubMatrix,
+    threads: usize,
+) -> Vec<i16> {
+    let n = db.n();
+    let per_seq: Vec<Vec<i16>> = par_map(n, threads, 4, |_tid, i| {
+        let q_aa = db.aa(i);
+        let q_3di = db.ss(i);
+        let mut b3 = Vec::new();
+        let mut ba = Vec::new();
+        sub_3di_m.local_bias_correction(q_3di, &mut b3, 1.0);
+        sub_aa_m.local_bias_correction(q_aa, &mut ba, 1.0);
+        b3.iter()
+            .zip(ba.iter())
+            .map(|(&x, &y)| (x + y).round() as i16)
+            .collect()
+    });
+    let mut flat = vec![0i16; db.total_residues()];
+    for (i, cb) in per_seq.into_iter().enumerate() {
+        let o = db.off[i];
+        flat[o..o + cb.len()].copy_from_slice(&cb);
+    }
+    flat
+}
+
+pub fn pairwise_sw_scores_cpu(
+    db: &StructDb,
+    flat_bias: Option<&[i16]>,
+    sub_aa: &[i16; ALPH * ALPH],
+    sub_3di: &[i16; ALPH * ALPH],
+    gap_open: i32,
+    gap_extend: i32,
+    threads: usize,
+) -> Vec<Vec<i32>> {
+    let n = db.n();
+    let all_ptrs_aa: Vec<usize> = (0..n).map(|i| db.aa(i).as_ptr() as usize).collect();
+    let all_ptrs_3di: Vec<usize> = (0..n).map(|i| db.ss(i).as_ptr() as usize).collect();
+    let all_lens: Vec<i32> = (0..n).map(|i| db.aa(i).len() as i32).collect();
+
+    par_map(n, threads, 1, |_tid, i| {
+        let q_aa = db.aa(i);
+        let q_3di = db.ss(i);
+        let q_bias = flat_bias.map(|fb| {
+            let o = db.off[i];
+            &fb[o..o + q_aa.len()]
+        });
+        let t_cnt = n - i;
+        let t_aa: Vec<*const u8> = all_ptrs_aa[i..n].iter().map(|&a| a as *const u8).collect();
+        let t_3di: Vec<*const u8> = all_ptrs_3di[i..n].iter().map(|&a| a as *const u8).collect();
+        let t_lens = &all_lens[i..n];
+        let mut scores = vec![0i32; t_cnt];
+        sw_batch_scores(
+            q_aa,
+            q_3di,
+            q_bias,
+            &t_aa,
+            &t_3di,
+            t_lens,
+            sub_aa,
+            sub_3di,
+            gap_open,
+            gap_extend,
+            &mut scores,
+        );
+        scores
+    })
+}
+
+fn total_upper_dp_cells(db: &StructDb) -> u64 {
+    let n = db.n();
+    let mut sum_l = 0u64;
+    let mut sum_l2 = 0u64;
+    for i in 0..n {
+        let l = db.len[i] as u64;
+        sum_l += l;
+        sum_l2 += l * l;
+    }
+    (sum_l * sum_l + sum_l2) / 2
+}
+
+fn pairwise_distance_matrix(db: &StructDb, opts: &MsaOpts) -> Result<Vec<f64>, String> {
     let n = db.n();
     let sub_aa_m = SubMatrix::blosum62(opts.bitfactor_aa);
     let sub_3di_m = SubMatrix::mat3di(opts.bitfactor_3di);
     let sub_aa = sub_aa_m.flat_i16();
     let sub_3di = sub_3di_m.flat_i16();
 
-    let all_ptrs_aa: Vec<*const u8> = (0..n).map(|i| db.aa(i).as_ptr()).collect();
-    let all_ptrs_3di: Vec<*const u8> = (0..n).map(|i| db.ss(i).as_ptr()).collect();
-    let all_lens: Vec<i32> = (0..n).map(|i| db.aa(i).len() as i32).collect();
+    let flat_bias = if opts.comp_bias_corr {
+        Some(compute_flat_comp_bias(db, &sub_aa_m, &sub_3di_m, opts.threads))
+    } else {
+        None
+    };
 
-    // Compute upper-triangular rows (i, i..n) in parallel; collect deterministically by row index.
-    let ptrs_aa_addr: Vec<usize> = all_ptrs_aa.iter().map(|&p| p as usize).collect();
-    let ptrs_3di_addr: Vec<usize> = all_ptrs_3di.iter().map(|&p| p as usize).collect();
-
-    let rows: Vec<Vec<i32>> = par_map(n, opts.threads, 1, |_tid, i| {
-        let q_aa = db.aa(i);
-        let q_3di = db.ss(i);
-        let q_bias: Option<Vec<i16>> = if opts.comp_bias_corr {
-            let mut b3 = Vec::new();
-            let mut ba = Vec::new();
-            sub_3di_m.local_bias_correction(q_3di, &mut b3, 1.0);
-            sub_aa_m.local_bias_correction(q_aa, &mut ba, 1.0);
-            Some(
-                b3.iter()
-                    .zip(ba.iter())
-                    .map(|(&x, &y)| (x + y).round() as i16)
-                    .collect(),
-            )
-        } else {
-            None
-        };
-        let t_cnt = n - i;
-        let t_aa: Vec<*const u8> = ptrs_aa_addr[i..n].iter().map(|&a| a as *const u8).collect();
-        let t_3di: Vec<*const u8> = ptrs_3di_addr[i..n].iter().map(|&a| a as *const u8).collect();
-        let t_lens = &all_lens[i..n];
-        let mut scores = vec![0i32; t_cnt];
-        sw_batch_scores(
-            q_aa,
-            q_3di,
-            q_bias.as_deref(),
-            &t_aa,
-            &t_3di,
-            t_lens,
+    let rows: Vec<Vec<i32>> = match opts.device {
+        DeviceMode::Cpu => pairwise_sw_scores_cpu(
+            db,
+            flat_bias.as_deref(),
             &sub_aa,
             &sub_3di,
             opts.sw_gap_open,
             opts.sw_gap_extend,
-            &mut scores,
-        );
-        scores
-    });
+            opts.threads,
+        ),
+        DeviceMode::Gpu => {
+            let (r, info) = gpu_sw_allpairs(
+                db,
+                flat_bias.as_deref(),
+                &sub_aa,
+                &sub_3di,
+                opts.sw_gap_open,
+                opts.sw_gap_extend,
+            )?;
+            if opts.verbosity >= 3 {
+                eprintln!(
+                    "foldmason-fast: GPU pairwise SW on {} ({}, sm_{}{})",
+                    info.name, info.flavor, info.cc_major, info.cc_minor
+                );
+            }
+            r
+        }
+        DeviceMode::Auto => {
+            let cells = total_upper_dp_cells(db);
+            if cells >= AUTO_GPU_SW_CELLS && gpu::gpu_available().is_some() {
+                match gpu_sw_allpairs(
+                    db,
+                    flat_bias.as_deref(),
+                    &sub_aa,
+                    &sub_3di,
+                    opts.sw_gap_open,
+                    opts.sw_gap_extend,
+                ) {
+                    Ok((r, info)) => {
+                        if opts.verbosity >= 3 {
+                            eprintln!(
+                                "foldmason-fast: GPU pairwise SW on {} ({}, sm_{}{})",
+                                info.name, info.flavor, info.cc_major, info.cc_minor
+                            );
+                        }
+                        r
+                    }
+                    Err(e) => {
+                        if opts.verbosity >= 2 {
+                            eprintln!("foldmason-fast: GPU SW fallback to CPU ({})", e);
+                        }
+                        pairwise_sw_scores_cpu(
+                            db,
+                            flat_bias.as_deref(),
+                            &sub_aa,
+                            &sub_3di,
+                            opts.sw_gap_open,
+                            opts.sw_gap_extend,
+                            opts.threads,
+                        )
+                    }
+                }
+            } else {
+                pairwise_sw_scores_cpu(
+                    db,
+                    flat_bias.as_deref(),
+                    &sub_aa,
+                    &sub_3di,
+                    opts.sw_gap_open,
+                    opts.sw_gap_extend,
+                    opts.threads,
+                )
+            }
+        }
+    };
 
     let mut self_scores = vec![1.0f64; n];
     for i in 0..n {
@@ -514,7 +646,7 @@ fn pairwise_distance_matrix(db: &StructDb, opts: &MsaOpts) -> Vec<f64> {
             dist[j * n + i] = d;
         }
     }
-    dist
+    Ok(dist)
 }
 
 fn build_upgma_tree(n: usize, dist_in: &[f64]) -> GuideTree {
@@ -526,24 +658,36 @@ fn build_upgma_tree(n: usize, dist_in: &[f64]) -> GuideTree {
     let mut sizes = vec![1usize; n];
     let mut nodes: Vec<Option<GuideTree>> = (0..n).map(|i| Some(GuideTree::Leaf(i))).collect();
 
+    // Per-row cached minimum over active j > i, preserving exact (d asc, i asc, j asc) tie-breaking.
+    let mut row_min_d = vec![f64::INFINITY; n];
+    let mut row_min_j = vec![0usize; n];
+    let recompute_row = |i: usize, dist: &[f64], active: &[bool]| -> (f64, usize) {
+        let mut bd = f64::INFINITY;
+        let mut bj = 0usize;
+        let row = &dist[i * n..(i + 1) * n];
+        for j in (i + 1)..n {
+            if active[j] && row[j] < bd {
+                bd = row[j];
+                bj = j;
+            }
+        }
+        (bd, bj)
+    };
+    for i in 0..n {
+        let (bd, bj) = recompute_row(i, &dist, &active);
+        row_min_d[i] = bd;
+        row_min_j[i] = bj;
+    }
+
     for _step in 0..(n - 1) {
         let mut best_i = 0usize;
         let mut best_j = 1usize;
         let mut best_d = f64::INFINITY;
         for i in 0..n {
-            if !active[i] {
-                continue;
-            }
-            for j in (i + 1)..n {
-                if !active[j] {
-                    continue;
-                }
-                let d = dist[i * n + j];
-                if d < best_d {
-                    best_d = d;
-                    best_i = i;
-                    best_j = j;
-                }
+            if active[i] && row_min_d[i] < best_d {
+                best_d = row_min_d[i];
+                best_i = i;
+                best_j = row_min_j[i];
             }
         }
         let li = nodes[best_i].take().unwrap();
@@ -551,8 +695,10 @@ fn build_upgma_tree(n: usize, dist_in: &[f64]) -> GuideTree {
         let si = sizes[best_i] as f64;
         let sj = sizes[best_j] as f64;
         let ssum = si + sj;
+        active[best_j] = false;
+
         for k in 0..n {
-            if !active[k] || k == best_i || k == best_j {
+            if !active[k] || k == best_i {
                 continue;
             }
             let dk = (si * dist[best_i * n + k] + sj * dist[best_j * n + k]) / ssum;
@@ -561,7 +707,29 @@ fn build_upgma_tree(n: usize, dist_in: &[f64]) -> GuideTree {
         }
         nodes[best_i] = Some(GuideTree::Node(Box::new(li), Box::new(lj)));
         sizes[best_i] += sizes[best_j];
-        active[best_j] = false;
+
+        // Refresh row_min for best_i and any active row k < best_j that pointed to best_i/best_j
+        // or improved at column best_i.
+        let (bd, bj) = recompute_row(best_i, &dist, &active);
+        row_min_d[best_i] = bd;
+        row_min_j[best_i] = bj;
+
+        for k in 0..best_j {
+            if !active[k] || k == best_i {
+                continue;
+            }
+            if row_min_j[k] == best_i || row_min_j[k] == best_j {
+                let (kd, kj) = recompute_row(k, &dist, &active);
+                row_min_d[k] = kd;
+                row_min_j[k] = kj;
+            } else if k < best_i {
+                let dk = dist[k * n + best_i];
+                if dk < row_min_d[k] || (dk == row_min_d[k] && best_i < row_min_j[k]) {
+                    row_min_d[k] = dk;
+                    row_min_j[k] = best_i;
+                }
+            }
+        }
     }
 
     for node in nodes.into_iter().flatten() {
@@ -645,20 +813,66 @@ fn parse_newick(s: &str, names: &[String]) -> Result<GuideTree, String> {
     parse_node(bytes, &mut pos, &name_to_idx)
 }
 
-fn progressive_align(tree: &GuideTree, db: &StructDb, opts: &MsaOpts, sub: &SubF32) -> Profile {
+fn tree_leaves(tree: &GuideTree) -> usize {
+    match tree {
+        GuideTree::Leaf(_) => 1,
+        GuideTree::Node(l, r) => tree_leaves(l) + tree_leaves(r),
+    }
+}
+
+fn progressive_align_par(
+    tree: &GuideTree,
+    db: &StructDb,
+    opts: &MsaOpts,
+    sub: &SubF32,
+    threads: usize,
+) -> Profile {
     match tree {
         GuideTree::Leaf(idx) => single_profile(db, *idx, sub),
         GuideTree::Node(left, right) => {
-            let pa = progressive_align(left, db, opts, sub);
-            let pb = progressive_align(right, db, opts, sub);
+            let (pa, pb) = if threads > 1 {
+                let nl = tree_leaves(left);
+                let nr = tree_leaves(right);
+                if nl >= 2 && nr >= 2 {
+                    let tl = ((threads * nl) / (nl + nr)).clamp(1, threads - 1);
+                    let tr = threads - tl;
+                    std::thread::scope(|s| {
+                        let h = s.spawn(|| progressive_align_par(left, db, opts, sub, tl));
+                        let pb = progressive_align_par(right, db, opts, sub, tr);
+                        let pa = h.join().expect("progressive_align worker panicked");
+                        (pa, pb)
+                    })
+                } else {
+                    let pa = progressive_align_par(left, db, opts, sub, threads);
+                    let pb = progressive_align_par(right, db, opts, sub, threads);
+                    (pa, pb)
+                }
+            } else {
+                let pa = progressive_align_par(left, db, opts, sub, 1);
+                let pb = progressive_align_par(right, db, opts, sub, 1);
+                (pa, pb)
+            };
             align_profiles(&pa, &pb, opts, sub)
         }
     }
 }
 
+fn progressive_align(tree: &GuideTree, db: &StructDb, opts: &MsaOpts, sub: &SubF32) -> Profile {
+    progressive_align_par(tree, db, opts, sub, opts.threads)
+}
+
 /// Fast average pairwise C-alpha LDDT (thresholds 0.5, 1.0, 2.0, 4.0 Å; radius 15 Å)
 /// across all aligned columns.
 pub fn compute_msa_lddt(db: &StructDb, seq_ids: &[usize], aa_rows: &[Vec<u8>]) -> f64 {
+    compute_msa_lddt_cpu(db, seq_ids, aa_rows, 1)
+}
+
+fn compute_msa_lddt_cpu(
+    db: &StructDb,
+    seq_ids: &[usize],
+    aa_rows: &[Vec<u8>],
+    threads: usize,
+) -> f64 {
     let k = seq_ids.len();
     if k < 2 || aa_rows.is_empty() {
         return 0.0;
@@ -680,19 +894,15 @@ pub fn compute_msa_lddt(db: &StructDb, seq_ids: &[usize], aa_rows: &[Vec<u8>]) -
     }
 
     const R_CUT2: f32 = 15.0 * 15.0;
-    let mut col_sum = 0.0f64;
-    let mut cols_used = 0usize;
-
-    // Sample pairs uniformly if k is very large for fast refinement scoring.
     let max_pairs = 4096usize;
     let total_pairs = k * (k - 1) / 2;
     let stride = if total_pairs > max_pairs {
-        (total_pairs + max_pairs - 1) / max_pairs
+        total_pairs.div_ceil(max_pairs)
     } else {
         1
     };
 
-    for c in 0..aln_len {
+    let per_col: Vec<(u64, u64, bool)> = par_map(aln_len, threads, 4, |_tid, c| {
         let mut occupied: Vec<(usize, usize)> = Vec::with_capacity(k);
         for r in 0..k {
             let ri = col_res[r][c];
@@ -701,9 +911,8 @@ pub fn compute_msa_lddt(db: &StructDb, seq_ids: &[usize], aa_rows: &[Vec<u8>]) -
             }
         }
         if occupied.len() < 2 {
-            continue;
+            return (0, 0, false);
         }
-        cols_used += 1;
         let mut preserved = 0u64;
         let mut total = 0u64;
         let mut pair_idx = 0usize;
@@ -766,14 +975,49 @@ pub fn compute_msa_lddt(db: &StructDb, seq_ids: &[usize], aa_rows: &[Vec<u8>]) -
                 }
             }
         }
-        if total > 0 {
-            col_sum += preserved as f64 / total as f64;
+        (preserved, total, true)
+    });
+
+    let mut col_sum = 0.0f64;
+    let mut cols_used = 0usize;
+    for (preserved, total, used) in per_col {
+        if used {
+            cols_used += 1;
+            if total > 0 {
+                col_sum += preserved as f64 / total as f64;
+            }
         }
     }
     if cols_used == 0 {
         0.0
     } else {
         col_sum / cols_used as f64
+    }
+}
+
+fn compute_msa_lddt_opts(
+    db: &StructDb,
+    seq_ids: &[usize],
+    aa_rows: &[Vec<u8>],
+    opts: &MsaOpts,
+) -> Result<f64, String> {
+    let k = seq_ids.len();
+    let aln_len = aa_rows.first().map_or(0, Vec::len);
+    match opts.device {
+        DeviceMode::Cpu => Ok(compute_msa_lddt_cpu(db, seq_ids, aa_rows, opts.threads)),
+        DeviceMode::Gpu => gpu_compute_msa_lddt(db, seq_ids, aa_rows, GAP),
+        DeviceMode::Auto => {
+            let pairs = (k * k.saturating_sub(1) / 2).min(4096) as u64;
+            let work = (aln_len as u64).saturating_mul(pairs);
+            if work >= AUTO_GPU_LDDT_WORK && gpu::gpu_available().is_some() {
+                match gpu_compute_msa_lddt(db, seq_ids, aa_rows, GAP) {
+                    Ok(v) => Ok(v),
+                    Err(_) => Ok(compute_msa_lddt_cpu(db, seq_ids, aa_rows, opts.threads)),
+                }
+            } else {
+                Ok(compute_msa_lddt_cpu(db, seq_ids, aa_rows, opts.threads))
+            }
+        }
     }
 }
 
@@ -813,11 +1057,16 @@ fn strip_all_gap_cols(aa_rows: &mut [Vec<u8>], s3di_rows: &mut [Vec<u8>]) {
     }
 }
 
-fn refine_profile(db: &StructDb, mut prof: Profile, opts: &MsaOpts, sub: &SubF32) -> (Profile, f64) {
+fn refine_profile(
+    db: &StructDb,
+    mut prof: Profile,
+    opts: &MsaOpts,
+    sub: &SubF32,
+) -> Result<(Profile, f64), String> {
     let k = prof.seq_ids.len();
-    let mut best_lddt = compute_msa_lddt(db, &prof.seq_ids, &prof.aa_rows);
+    let mut best_lddt = compute_msa_lddt_opts(db, &prof.seq_ids, &prof.aa_rows, opts)?;
     if k < 3 || opts.refine_iters == 0 {
-        return (prof, best_lddt);
+        return Ok((prof, best_lddt));
     }
     let mut rng = if opts.refine_seed == 0 {
         0x9e37_79b9_7f4a_7c15u64
@@ -866,19 +1115,25 @@ fn refine_profile(db: &StructDb, mut prof: Profile, opts: &MsaOpts, sub: &SubF32
         let pa = build_profile(a_ids, a_aa, a_3di, sub, opts.wg);
         let pb = build_profile(b_ids, b_aa, b_3di, sub, opts.wg);
         let cand = align_profiles(&pa, &pb, opts, sub);
-        let lddt = compute_msa_lddt(db, &cand.seq_ids, &cand.aa_rows);
+        let lddt = compute_msa_lddt_opts(db, &cand.seq_ids, &cand.aa_rows, opts)?;
         if lddt > best_lddt + 1e-6 {
             best_lddt = lddt;
             prof = cand;
         }
     }
-    (prof, best_lddt)
+    Ok((prof, best_lddt))
 }
 
 pub fn run_structuremsa(db: &StructDb, opts: &MsaOpts) -> Result<MsaResult, String> {
     let n = db.n();
     if n == 0 {
         return Err("no valid protein structures provided".to_string());
+    }
+    if opts.device == DeviceMode::Gpu && gpu::gpu_available().is_none() {
+        return Err(format!(
+            "--device gpu requested but no usable CUDA GPU/shim is available: {}",
+            gpu::gpu_probe_error()
+        ));
     }
     let names: Vec<String> = (0..n).map(|i| db.names[i].clone()).collect();
     let sub = SubF32::from_opts(opts);
@@ -904,7 +1159,7 @@ pub fn run_structuremsa(db: &StructDb, opts: &MsaOpts) -> Result<MsaResult, Stri
         if opts.verbosity >= 3 {
             eprintln!("Performing initial all vs all alignments");
         }
-        let dist = pairwise_distance_matrix(db, opts);
+        let dist = pairwise_distance_matrix(db, opts)?;
         if opts.verbosity >= 3 {
             eprintln!("Generating guide tree");
         }
@@ -917,7 +1172,7 @@ pub fn run_structuremsa(db: &StructDb, opts: &MsaOpts) -> Result<MsaResult, Stri
     }
     let prof = progressive_align(&tree, db, opts, &sub);
     let (prof, avg_lddt) = if opts.refine_iters > 0 {
-        let (p, score) = refine_profile(db, prof, opts, &sub);
+        let (p, score) = refine_profile(db, prof, opts, &sub)?;
         (p, Some(score))
     } else {
         (prof, None)
@@ -992,6 +1247,85 @@ pub fn write_msa_outputs(out_prefix: &str, db: &StructDb, res: &MsaResult) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::matrix::build_aa2num;
+    use crate::structure::EncodedChain;
+
+    fn make_synthetic_db(lens: &[usize]) -> StructDb {
+        let aa2num = build_aa2num();
+        let mut db = StructDb::empty();
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for (idx, &l) in lens.iter().enumerate() {
+            let mut aa = Vec::with_capacity(l);
+            let mut ss = Vec::with_capacity(l);
+            let mut ca = Vec::with_capacity(l);
+            for p in 0..l {
+                aa.push(NUM2AA[(next() % 20) as usize]);
+                ss.push(NUM2AA[(next() % 20) as usize]);
+                let t = p as f32 * 0.5 + idx as f32 * 0.13;
+                ca.push([t.cos() * 8.0 + (idx as f32) * 0.2, t.sin() * 8.0, p as f32 * 1.5]);
+            }
+            db.push_chain(
+                idx as u32,
+                EncodedChain {
+                    name: format!("s{}", idx),
+                    header: format!("s{}", idx),
+                    aa,
+                    ss,
+                    ca,
+                },
+                idx as u32,
+                &aa2num,
+            );
+        }
+        db
+    }
+
+    fn naive_upgma(n: usize, dist_in: &[f64]) -> GuideTree {
+        if n == 1 {
+            return GuideTree::Leaf(0);
+        }
+        let mut dist = dist_in.to_vec();
+        let mut active = vec![true; n];
+        let mut sizes = vec![1usize; n];
+        let mut nodes: Vec<Option<GuideTree>> = (0..n).map(|i| Some(GuideTree::Leaf(i))).collect();
+        for _ in 0..(n - 1) {
+            let (mut bi, mut bj, mut bd) = (0, 1, f64::INFINITY);
+            for i in 0..n {
+                if !active[i] {
+                    continue;
+                }
+                for j in (i + 1)..n {
+                    if active[j] && dist[i * n + j] < bd {
+                        bd = dist[i * n + j];
+                        bi = i;
+                        bj = j;
+                    }
+                }
+            }
+            let li = nodes[bi].take().unwrap();
+            let lj = nodes[bj].take().unwrap();
+            let si = sizes[bi] as f64;
+            let sj = sizes[bj] as f64;
+            for k in 0..n {
+                if !active[k] || k == bi || k == bj {
+                    continue;
+                }
+                let dk = (si * dist[bi * n + k] + sj * dist[bj * n + k]) / (si + sj);
+                dist[bi * n + k] = dk;
+                dist[k * n + bi] = dk;
+            }
+            nodes[bi] = Some(GuideTree::Node(Box::new(li), Box::new(lj)));
+            sizes[bi] += sizes[bj];
+            active[bj] = false;
+        }
+        nodes.into_iter().flatten().next().unwrap()
+    }
 
     #[test]
     fn newick_round_trip() {
@@ -1007,5 +1341,97 @@ mod tests {
         assert_eq!(nw, "((a,b),(c,d));");
         let parsed = parse_newick(&nw, &names).expect("parse newick");
         assert_eq!(parsed.to_newick(&names), nw);
+    }
+
+    #[test]
+    fn newick_malformed_fails_closed() {
+        let names = vec!["a".to_string(), "b".to_string()];
+        assert!(parse_newick("((a,b)", &names).is_err());
+        assert!(parse_newick("(a,unknown);", &names).is_err());
+        assert!(parse_newick("", &names).is_err());
+    }
+
+    #[test]
+    fn upgma_fast_matches_naive_with_ties() {
+        let n = 40usize;
+        let names: Vec<String> = (0..n).map(|i| format!("n{}", i)).collect();
+        let mut rng = 0xfeed_face_cafe_beefu64;
+        let mut dist = vec![0.0f64; n * n];
+        for i in 0..n {
+            for j in (i + 1)..n {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                // Quantize into 16 buckets to force heavy tie-breaking.
+                let d = (rng % 16) as f64 * 0.05;
+                dist[i * n + j] = d;
+                dist[j * n + i] = d;
+            }
+        }
+        let fast = build_upgma_tree(n, &dist).to_newick(&names);
+        let naive = naive_upgma(n, &dist).to_newick(&names);
+        assert_eq!(fast, naive);
+    }
+
+    #[test]
+    fn msa_cpu_1t_matches_4t_and_lddt_par() {
+        let db = make_synthetic_db(&[18, 25, 33, 41, 29, 37, 22, 31]);
+        let mut o1 = MsaOpts::default();
+        o1.device = DeviceMode::Cpu;
+        o1.threads = 1;
+        o1.refine_iters = 3;
+        o1.verbosity = 0;
+
+        let mut o4 = o1.clone();
+        o4.threads = 4;
+
+        let r1 = run_structuremsa(&db, &o1).expect("1t msa");
+        let r4 = run_structuremsa(&db, &o4).expect("4t msa");
+        assert_eq!(r1.newick, r4.newick);
+        assert_eq!(r1.aa_rows, r4.aa_rows);
+        assert_eq!(r1.s3di_rows, r4.s3di_rows);
+        assert_eq!(r1.avg_lddt.map(f64::to_bits), r4.avg_lddt.map(f64::to_bits));
+
+        let l1 = compute_msa_lddt_cpu(&db, &r1.seq_ids, &r1.aa_rows, 1);
+        let l4 = compute_msa_lddt_cpu(&db, &r1.seq_ids, &r1.aa_rows, 4);
+        assert_eq!(l1.to_bits(), l4.to_bits());
+    }
+
+    #[test]
+    fn gpu_sw_and_lddt_match_cpu_exact_when_available() {
+        if gpu::gpu_available().is_none() {
+            return;
+        }
+        // Cover strip boundaries (1, 31, 32, 33, 127, 128, 129, 260) and variable lengths.
+        let db = make_synthetic_db(&[1, 17, 31, 32, 33, 64, 127, 128, 129, 260]);
+        let sub_aa_m = SubMatrix::blosum62(1.1);
+        let sub_3di_m = SubMatrix::mat3di(2.1);
+        let sub_aa = sub_aa_m.flat_i16();
+        let sub_3di = sub_3di_m.flat_i16();
+        let flat_bias = compute_flat_comp_bias(&db, &sub_aa_m, &sub_3di_m, 2);
+
+        for (use_bias, go, ge) in [(true, 9, 8), (false, 9, 8), (true, 11, 1)] {
+            let b = if use_bias { Some(flat_bias.as_slice()) } else { None };
+            let cpu = pairwise_sw_scores_cpu(&db, b, &sub_aa, &sub_3di, go, ge, 2);
+            let (gpu_res, _) = gpu_sw_allpairs(&db, b, &sub_aa, &sub_3di, go, ge)
+                .expect("gpu_sw_allpairs");
+            assert_eq!(cpu, gpu_res, "SW mismatch for use_bias={use_bias} go={go} ge={ge}");
+        }
+
+        let mut o_cpu = MsaOpts::default();
+        o_cpu.device = DeviceMode::Cpu;
+        o_cpu.threads = 2;
+        o_cpu.refine_iters = 3;
+        o_cpu.verbosity = 0;
+
+        let mut o_gpu = o_cpu.clone();
+        o_gpu.device = DeviceMode::Gpu;
+
+        let rc = run_structuremsa(&db, &o_cpu).expect("cpu msa");
+        let rg = run_structuremsa(&db, &o_gpu).expect("gpu msa");
+        assert_eq!(rc.newick, rg.newick);
+        assert_eq!(rc.aa_rows, rg.aa_rows);
+        assert_eq!(rc.s3di_rows, rg.s3di_rows);
+        assert_eq!(rc.avg_lddt.map(f64::to_bits), rg.avg_lddt.map(f64::to_bits));
     }
 }

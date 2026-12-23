@@ -178,6 +178,14 @@ pub fn run_prefilter(q: &SeqDb, t: &SeqDb, p: &Params, same_db: bool, log: &Log)
 }
 
 pub fn run_search(q: &SeqDb, t: &SeqDb, p: &Params, same_db: bool, log: &Log) -> Vec<Vec<align::AlnHit>> {
+    if p.prefilter_mode == 2 && !crate::linsearch::will_use_gpu(q.n().saturating_mul(t.n()), p) {
+        let t0 = Instant::now();
+        log.info(&format!("shared exhaustive roster: {} queries x {} targets", q.n(), t.n()));
+        let res = align::exhaustive(q, t, p, same_db);
+        let hits: usize = res.iter().map(|v| v.len()).sum();
+        log.info(&format!("align: {} hits in {:.3}s", hits, t0.elapsed().as_secs_f64()));
+        return res;
+    }
     let pref = run_prefilter(q, t, p, same_db, log);
     let t0 = Instant::now();
     let res = crate::linsearch::align_with_device(q, t, &pref, p, same_db, &align::AlignOpts::default());
@@ -397,9 +405,17 @@ pub fn convertalis(args: &[String]) {
     align::check_format(&p).unwrap_or_else(|e| die(e));
     let m = SubMatrix::blosum62(2.0, 0.0);
     let (q, qkeys) = mmdb::read_seq_db(&pos[0], &m).unwrap_or_else(|e| die(e));
-    let (t, tkeys) = mmdb::read_seq_db(&pos[1], &m).unwrap_or_else(|e| die(e));
-    let res = align::read_result_db(&pos[2], &qkeys, &tkeys).unwrap_or_else(|e| die(e));
+    let other = if pos[0] == pos[1] {
+        None
+    } else {
+        Some(mmdb::read_seq_db(&pos[1], &m).unwrap_or_else(|e| die(e)))
+    };
+    let (t, tkeys) = match &other {
+        Some((db, keys)) => (db, keys),
+        None => (&q, &qkeys),
+    };
+    let res = align::read_result_db(&pos[2], &qkeys, tkeys).unwrap_or_else(|e| die(e));
     let f = std::fs::File::create(&pos[3]).unwrap_or_else(|e| die(format!("cannot create {}: {e}", pos[3])));
     let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
-    align::write_m8(&mut w, &q, &t, &res, &p).and_then(|_| w.flush()).unwrap_or_else(|e| die(format!("write: {e}")));
+    align::write_m8(&mut w, &q, t, &res, &p).and_then(|_| w.flush()).unwrap_or_else(|e| die(format!("write: {e}")));
 }

@@ -23,10 +23,10 @@ pub struct StructMetricWs {
 
 /// Precomputed 15 A C-alpha neighbor list for one query structure (built once per query, reused across all hits).
 pub struct QueryLddtIndex {
-    qlen: usize,
-    off: Vec<u32>,
-    nbr_j: Vec<u32>,
-    nbr_d: Vec<f32>,
+    pub qlen: usize,
+    pub off: Vec<u32>,
+    pub nbr_j: Vec<u32>,
+    pub nbr_d: Vec<f32>,
 }
 
 impl QueryLddtIndex {

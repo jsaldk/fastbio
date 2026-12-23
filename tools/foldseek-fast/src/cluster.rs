@@ -336,6 +336,7 @@ pub fn run_clustering(db: &StructDb, cp: &ClusterParams) -> Result<Vec<Cluster>,
     let mut members_of: Vec<Vec<u32>> = (0..n).map(|i| vec![i as u32]).collect();
 
     for (step_idx, &sens) in sens_schedule.iter().enumerate() {
+        let ts0 = std::time::Instant::now();
         let sub_db_storage;
         let cur_db: &StructDb = if step_idx == 0 {
             db
@@ -347,11 +348,13 @@ pub fn run_clustering(db: &StructDb, cp: &ClusterParams) -> Result<Vec<Cluster>,
         pref_p.sensitivity = sens;
         pref_p.same_db = true;
         let pref = run_prefilter(cur_db, cur_db, &pref_p)?;
+        let ts_pref = ts0.elapsed();
         let mut aln_p = cp.align.clone();
         aln_p.same_db = true;
         aln_p.need_cigar = false;
         aln_p.sort_by_structure_bits = false;
         let alns = align_hits(cur_db, cur_db, &pref, &aln_p)?;
+        let ts_aln = ts0.elapsed();
 
         let sets: Vec<Vec<(u32, u16)>> = alns
             .iter()
@@ -374,6 +377,22 @@ pub fn run_clustering(db: &StructDb, cp: &ClusterParams) -> Result<Vec<Cluster>,
             .collect();
 
         let clus = clust_indices(&cur_db.len, &sets, cp.cluster_mode, cp.max_iterations);
+        if crate::util::prof_enabled() {
+            let npref: usize = pref.iter().map(|v| v.len()).sum();
+            let naln: usize = alns.iter().map(|v| v.len()).sum();
+            eprintln!(
+                "[PROF]   clu_step {} n={} sens={:.2} pref={:.3}s({}) aln={:.3}s({}) graph={:.3}s -> {} clus",
+                step_idx,
+                cur_db.n(),
+                sens,
+                ts_pref.as_secs_f64(),
+                npref,
+                (ts_aln - ts_pref).as_secs_f64(),
+                naln,
+                (ts0.elapsed() - ts_aln).as_secs_f64(),
+                clus.len()
+            );
+        }
         if clus.len() == active_reps.len() && step_idx + 1 < steps {
             continue;
         }

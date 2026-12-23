@@ -1,6 +1,6 @@
-use foldseek_fast::align::{align_hits, compute_query_cb, sw_exact_i32, AlignParams};
+use foldseek_fast::align::{align_hits, compute_query_cb, format_cigar_from_ops, sw_exact_i32, AlignParams};
 use foldseek_fast::cluster::clust_indices;
-use foldseek_fast::fsdb::{decode_ca, encode_ca, read_foldseek_db, write_foldseek_db, StructDb};
+use foldseek_fast::fsdb::{decode_ca, encode_ca, read_foldseek_db, read_foldseek_db_opts, write_foldseek_db, StructDb};
 use foldseek_fast::matrix::{build_aa2num, SubMatrix};
 use foldseek_fast::prefilter::{ungapped_score_scalar, PrefHit, UngappedProfile, UngappedScorer};
 use foldseek_fast::structure::{parse_structure_bytes, EncodedChain, ParseOpts};
@@ -265,5 +265,63 @@ fn cli_end_to_end_determinism_and_fail_closed() {
     }
 
     let _ = (write_foldseek_db, clust_indices, EncodedChain { name: String::new(), header: String::new(), aa: vec![], ss: vec![], ca: vec![] }, Isa::Scalar);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lazy_ca_decode_and_cigar_ops_and_gpu_fail_closed() {
+    assert_eq!(format_cigar_from_ops(b"MMMIIDDMM"), "3M2I2D2M");
+    assert_eq!(format_cigar_from_ops(b"M"), "1M");
+
+    let dir = temp_dir("lazy_ca");
+    let pdbs = dir.join("pdbs");
+    std::fs::create_dir_all(&pdbs).unwrap();
+    let p1 = make_helix_pdb(0.0, 0);
+    std::fs::write(pdbs.join("h1.pdb"), &p1).unwrap();
+    let c1 = parse_structure_bytes("h1.pdb", p1.as_bytes(), ParseOpts::default()).unwrap().remove(0);
+
+    let bin = bin_path();
+    let db_path = dir.join("db");
+    assert!(Command::new(&bin)
+        .args(["createdb", pdbs.to_str().unwrap(), db_path.to_str().unwrap(), "--threads", "2", "-v", "0"])
+        .status()
+        .unwrap()
+        .success());
+
+    let lazy = read_foldseek_db_opts(db_path.to_str().unwrap(), true, 2).unwrap();
+    assert!(lazy.has_ca);
+    assert!(!lazy.has_eager_ca());
+    let mut decoded = Vec::new();
+    lazy.decode_ca_into(0, &mut decoded);
+    assert_eq!(decoded.len(), c1.ca.len());
+    for (a, b) in c1.ca.iter().zip(decoded.iter()) {
+        for k in 0..3 {
+            assert!((a[k] - b[k]).abs() < 0.002);
+        }
+    }
+
+    let no_ca = read_foldseek_db_opts(db_path.to_str().unwrap(), false, 2).unwrap();
+    assert!(!no_ca.has_ca);
+    assert!(no_ca.ca_raw.is_empty());
+
+    // Forced GPU with CUDA_VISIBLE_DEVICES="" must fail closed immediately
+    let out = Command::new(&bin)
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .args([
+            "easy-search",
+            db_path.to_str().unwrap(),
+            db_path.to_str().unwrap(),
+            dir.join("out.m8").to_str().unwrap(),
+            dir.join("tmp").to_str().unwrap(),
+            "--gpu",
+            "1",
+            "-v",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "--gpu 1 with no visible GPU must fail closed");
+    assert!(!out.stderr.is_empty());
+
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -463,15 +463,19 @@ pub fn run_linsearch(q: &SeqDb, t: &SeqDb, p: &Params, same_db: bool, log: &crat
     res
 }
 
-/// Dispatch `align_all` to GPU (when requested or auto-threshold met) or CPU SIMD.
-pub fn align_with_device(q: &SeqDb, t: &SeqDb, pref: &[Vec<PrefHit>], p: &Params, same_db: bool, o: &AlignOpts) -> Vec<Vec<AlnHit>> {
-    let total_pairs: usize = pref.iter().map(|v| v.len()).sum();
-    let use_gpu = match p.device.as_str() {
+/// Return true when `align_with_device` will dispatch to CUDA GPU for `total_pairs`.
+pub fn will_use_gpu(total_pairs: usize, p: &Params) -> bool {
+    match p.device.as_str() {
         "gpu" => total_pairs > 0 && p.alt_alignment == 0 && p.score_bias == 0.0 && crate::gpu::gpu_available().is_some(),
         "auto" => total_pairs >= 150_000 && p.alt_alignment == 0 && p.score_bias == 0.0 && crate::gpu::gpu_available().is_some(),
         _ => false,
-    };
-    if use_gpu {
+    }
+}
+
+/// Dispatch `align_all` to GPU (when requested or auto-threshold met) or CPU SIMD.
+pub fn align_with_device(q: &SeqDb, t: &SeqDb, pref: &[Vec<PrefHit>], p: &Params, same_db: bool, o: &AlignOpts) -> Vec<Vec<AlnHit>> {
+    let total_pairs: usize = pref.iter().map(|v| v.len()).sum();
+    if will_use_gpu(total_pairs, p) {
         match crate::gpu::gpu_align_all(q, t, pref, p, same_db, o) {
             Ok(v) => return v,
             Err(e) => {
