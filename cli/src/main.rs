@@ -1311,6 +1311,29 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "CPU EPYC AVX2 16t (200k sort / 500k norm)",  throughput: "0.210s / 0.330s",    speedup: "9.95x / 8.97x",      parity: "0B exact MD5", vram: "0.00 GiB" },
         ],
     },
+    ToolSpec {
+        name: "fastme-fast",
+        bin: "fastme-fast",
+        alias: "fastme",
+        dir: "tools/fastme-fast",
+        cuda_so: "",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "FastME 2.1.5 (BioNJ/NJ/UNJ/TaxAdd, BalME/OLSME NNI & SPR, 9 DNA & 14 Protein models, bootstrap)",
+        summary: "Clean-room Rust + AVX-512/AVX2 SIMD + Rayon FastME 2.1.5 phylogeny & distance inference drop-in",
+        peak_throughput: "dna500 F84 Boot100 in 0.55s | 2k BioNJ in 0.61s | prot300 JTT+G+SPR in 0.32s (16t)",
+        peak_speedup: ">652x DNA boot / 52.9x 2k BioNJ / 41.2x prot+G+SPR / 15.4x 1k SPR (16t)",
+        exact_parity: "15/15 tree RF=0 max_bl=0.0, 13/13 DNA 0.00e+00, 16/16 protein verified (1t==16t)",
+        vram: "0.00 GiB (CPU SIMD)",
+        weights_hint: "No weights required",
+        cache_subdir: "fastme-fast",
+        example_cmd: "fastbio fastme -i alignment.phy -d4 -mI -s -T 16 -o tree.nwk",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC AVX2 16t (dna500 F84 Boot100)",   throughput: "0.552s (vs >360s)",  speedup: ">652x (>85x 1t)",       parity: "1t==16t MD5",    vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (mat2000 BioNJ)",        throughput: "0.612s (vs 32.34s)", speedup: "52.9x (-3.0x RAM)",     parity: "RF=0 3.2e-12",   vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (prot300 JTT+G+SPR)",    throughput: "0.319s (vs 13.14s)", speedup: "41.2x (-10.4x RAM)",    parity: "RF=0 exact",     vram: "0.00 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
@@ -1970,7 +1993,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 55);
+        assert_eq!(TOOLS.len(), 56);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -2027,6 +2050,7 @@ mod tests {
             ("newick-utils", "newick-utils-fast"),
             ("phylip", "phylip-fast"),
             ("bcftools", "bcftools-fast"),
+            ("fastme", "fastme-fast"),
         ] {
             assert_eq!(find_tool(alias).unwrap().name, full);
             assert_eq!(find_tool(full).unwrap().alias, alias);

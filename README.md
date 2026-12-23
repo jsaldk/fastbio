@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 55 Native Tools
+## Overview of All 56 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 55 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 56 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -647,6 +647,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>22–99M RAM (zero <code>htslib</code>/<code>libz</code>, 0 VRAM)</sub></td>
       <td><sub>100% byte-exact · bidir BCF v2.2/CSI/TBI</sub></td>
     </tr>
+    <tr>
+      <td><b><a href="tools/fastme-fast/README.md">fastme-fast</a></b><br><sub>FastME 2.1.5 · <a href="https://gite.lirmm.fr/atgc/FastME">Code</a> · <a href="https://doi.org/10.1093/molbev/msv150">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-15-4-gt-652x.svg" alt="15.4-&gt;652x"><br><sub>&gt;652× DNA boot · 52.9× <code>BioNJ</code> (2k) · 41.2× prot+G+SPR · 15.4× <code>SPR</code> (16t)</sub></td>
+      <td><sub>&gt;360s → <b>0.55s</b> (100× boot) · 32.3s → <b>0.61s</b> (2k <code>BioNJ</code>)</sub></td>
+      <td><sub>49M → <b>4.7M</b> (−10.4× prot) · 373M → <b>126M</b> (2k, 0 VRAM)</sub></td>
+      <td><sub>RF=0 · 13/13 DNA 0.00e+00 · 1t=16t</sub></td>
+    </tr>
   </tbody>
 </table>
 
@@ -722,6 +730,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**Newick Utilities**](https://github.com/tjunier/newick_utils) (1.6, 12 `nw_*` phylogenetic tree tools) | Thomas Junier & Evgeny M. Zdobnov (Univ. of Geneva / SIB) | [Code](https://github.com/tjunier/newick_utils) · [Paper](https://doi.org/10.1093/bioinformatics/btq243) · BSD-3-Clause · [fastbio](tools/newick-utils-fast/README.md) |
 | [**PHYLIP**](https://phylipweb.github.io/phylip/) (3.697, `neighbor`/`dnadist`/`protdist`/`seqboot`/`consense`) | Joseph Felsenstein (Univ. of Washington) | [Code](https://phylipweb.github.io/phylip/) · [Paper](https://doi.org/10.1111/j.1096-0031.1989.tb00562.x) · BSD-2-Clause / BSD-3-Clause · [fastbio](tools/phylip-fast/README.md) |
 | [**BCFtools**](https://github.com/samtools/bcftools) (1.13, `view`/`stats`/`query`/`filter`/`sort`/`norm`/`concat`/`index`/`isec`/`reheader`) | Petr Danecek, James K. Bonfield, Jennifer Liddle, John Marshall, Valeriu Ohan, Martin O. Pollard, Andrew Whitwham, Thomas Keane, Shane A. McCarthy, Robert M. Davies & Heng Li | [Code](https://github.com/samtools/bcftools) · [Paper](https://doi.org/10.1093/gigascience/giab008) · MIT/Expat · [fastbio](tools/bcftools-fast/README.md) |
+| [**FastME**](https://gite.lirmm.fr/atgc/FastME) (2.1.5, BioNJ/NJ/UNJ/TaxAdd, BalME/OLSME NNI & SPR, DNA/Protein distances & bootstrap) | Vincent Lefort, Richard Desper & Olivier Gascuel (LIRMM / CNRS) | [Code](https://gite.lirmm.fr/atgc/FastME) · [Paper](https://doi.org/10.1093/molbev/msv150) · GPL-3.0 · [fastbio](tools/fastme-fast/README.md) |
 
 ---
 
@@ -729,7 +738,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 ```bash
 ./scripts/build_all.sh
-./dist/bin/fastbio list     # List all 55 registered tools
+./dist/bin/fastbio list     # List all 56 registered tools
 ./dist/bin/fastbio bench    # Print benchmark table
 ./dist/bin/fastbio info     # Inspect local CPU SIMD ISAs & NVIDIA GPUs
 ./dist/bin/fastbio doctor   # Verify toolchain and shared library health

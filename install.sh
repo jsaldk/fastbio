@@ -24,7 +24,7 @@ ALL_TOOLS=(
   trimmomatic-fast fastqc-fast mash-fast fastani-fast seqtk-fast aragorn-fast
   barrnap-fast fastp-fast kallisto-fast clustalw-fast samtools-fast mmseqs-fast
   blastp-fast bbduk-fast kaiju-fast picard-fast bbmerge-fast bedops-fast
-  seqkit-fast mummer-fast newick-utils-fast phylip-fast bcftools-fast
+  seqkit-fast mummer-fast newick-utils-fast phylip-fast bcftools-fast fastme-fast
 )
 
 usage() {
@@ -90,7 +90,8 @@ Tools (short alias or full name, ordered by popularity):
   newick-utils | nw_stats | newick-utils-fast  Newick Utilities 1.6 phylogenetic tree toolkit (12 tools)
   phylip | neighbor | dnadist | protdist | seqboot | consense | phylip-fast  PHYLIP 3.697 phylogenetics suite (5 tools)
   bcftools | bcftools-fast     BCFtools 1.13 zero-htslib VCF/BCF/CSI/TBI toolkit (10 subcommands)
-  all                          Install all 55 tools
+  fastme | fastme-fast         FastME 2.1.5 BioNJ/NJ/UNJ/NNI/SPR phylogeny & DNA/protein distances
+  all                          Install all 56 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -160,6 +161,7 @@ resolve_tool() {
     newick-utils|newick_utils|nw_stats|nw_labels|nw_distance|nw_reroot|nw_prune|nw_clade|nw_topology|nw_order|nw_condense|nw_rename|nw_trim|nw_indent|newick-utils-fast) echo "newick-utils-fast:nw_stats,nw_labels,nw_distance,nw_reroot,nw_prune,nw_clade,nw_topology,nw_order,nw_condense,nw_rename,nw_trim,nw_indent" ;;
     phylip|neighbor|dnadist|protdist|seqboot|consense|phylip-fast) echo "phylip-fast:neighbor,dnadist,protdist,seqboot,consense" ;;
     bcftools|bcftools-fast)     echo "bcftools-fast:bcftools" ;;
+    fastme|fastme-fast)         echo "fastme-fast:fastme" ;;
     *) echo "" ;;
   esac
 }

@@ -1,0 +1,299 @@
+//! Exact O(N^2) Balanced Minimum Evolution SPR topology search (Hordijk & Gascuel 2005 /
+//! Lefort, Desper & Gascuel 2015), using:
+//! - Zero-allocation pre-order contiguous AVX2/AVX-512 `AvgWorkspace`
+//! - Precomputed L2-resident directed internal-node table (`DirStep`, eliminates all
+//!   non-local `A[er, ep]` / `A[el, er]` L3 cache misses during the O(N^2) SPR scan!)
+//! - Rayon parallel search across all directed subtrees with exact deterministic tie-breaking.
+
+use rayon::prelude::*;
+
+use crate::io::DistanceMatrix;
+use crate::nni::SearchReport;
+use crate::tree::{AvgWorkspace, Tree};
+
+#[derive(Clone, Copy, Debug)]
+struct SprCandidate {
+    delta: f64,
+    e_prune: usize,
+    prune_child: usize,
+    e_target: usize,
+}
+
+impl SprCandidate {
+    #[inline]
+    fn better_than(&self, other: &Self) -> bool {
+        let eps = 1e-12;
+        if self.delta < other.delta - eps {
+            true
+        } else if (self.delta - other.delta).abs() <= eps {
+            (self.e_prune, self.prune_child, self.e_target)
+                < (other.e_prune, other.prune_child, other.e_target)
+        } else {
+            false
+        }
+    }
+}
+
+/// Precomputed per-directed-edge step record (for directed edge `de = 2*p + dir`,
+/// entering node `w` along pre-order edge position `p`).
+/// Fits completely in L2 cache (~96 KB for N=1000) and removes ALL random L3 lookups
+/// of `A[el, er]`, `A[er, ep]`, `A[el, ep]` from the inner SPR DFS loop!
+#[derive(Clone, Copy, Default)]
+struct DirStep {
+    /// Whether destination node `w` is an internal node (deg == 3).
+    is_internal: bool,
+    /// Pre-order positions of the two outgoing child edges `(pl, pr)`.
+    pl: u32,
+    pr: u32,
+    /// Directed-edge indices (`2*p + dir`) for recursing into left and right children.
+    next_l: u32,
+    next_r: u32,
+    /// Precomputed `A[pl, pr]`, `A[pr, p]`, `A[pl, p]`.
+    d_lr: f64,
+    d_rp: f64,
+    d_lp: f64,
+}
+
+/// Build the `2 * E` `DirStep` table indexed by `de = (pos << 1) | dir`, where:
+/// - `dir = 0`: traversing edge `eid = pos_to_edge[pos]` toward `edges[eid].u`
+/// - `dir = 1`: traversing edge `eid = pos_to_edge[pos]` toward `edges[eid].v`
+fn build_dir_steps(tree: &Tree, ws: &AvgWorkspace, steps: &mut Vec<DirStep>) {
+    let e_cnt = ws.n_edges;
+    steps.clear();
+    steps.resize(2 * e_cnt, DirStep::default());
+
+    for p in 0..e_cnt {
+        let eid = ws.pos_to_edge[p];
+        let edge = tree.edges[eid];
+        for dir in 0..2usize {
+            let dest = if dir == 0 { edge.u } else { edge.v };
+            if tree.deg[dest] != 3 {
+                continue;
+            }
+            let (c1, c2) = tree.other_two(dest, eid);
+            let pl = ws.edge_to_pos[c1.edge];
+            let pr = ws.edge_to_pos[c2.edge];
+            let dir_l = if tree.edges[c1.edge].u == c1.to { 0 } else { 1 };
+            let dir_r = if tree.edges[c2.edge].u == c2.to { 0 } else { 1 };
+            steps[(p << 1) | dir] = DirStep {
+                is_internal: true,
+                pl: pl as u32,
+                pr: pr as u32,
+                next_l: ((pl << 1) | dir_l) as u32,
+                next_r: ((pr << 1) | dir_r) as u32,
+                d_lr: ws.get_by_pos(pl, pr),
+                d_rp: ws.get_by_pos(pr, p),
+                d_lp: ws.get_by_pos(pl, p),
+            };
+        }
+    }
+}
+
+/// Evaluate all valid regraft edges for directed pruned subtree `task_idx = (p_prune << 1) | dir`,
+/// where `dir = 0` means pruning the `u`-side (attachment node is `v`), `dir = 1` means pruning
+/// the `v`-side (attachment node is `u`).
+///
+/// Inner loop ONLY touches L1-resident `row_x`, `row_q` and L2-resident `steps`!
+#[inline]
+fn eval_pruned_subtree(
+    tree: &Tree,
+    ws: &AvgWorkspace,
+    steps: &[DirStep],
+    p_prune: usize,
+    dir: usize,
+    stack: &mut Vec<(u32, f64, f64, f64)>,
+) -> Option<SprCandidate> {
+    let e_prune = ws.pos_to_edge[p_prune];
+    let edge = tree.edges[e_prune];
+    let (prune_child, attach_node) = if dir == 0 {
+        (edge.u, edge.v)
+    } else {
+        (edge.v, edge.u)
+    };
+    if tree.deg[attach_node] != 3 {
+        return None;
+    }
+
+    // Incoming directed edge to `attach_node` along `e_prune` is `(p_prune << 1) | (1 - dir)`.
+    let attach_step = steps[(p_prune << 1) | (1 - dir)];
+    let pa = attach_step.pl as usize;
+    let pb = attach_step.pr as usize;
+    let start_a = attach_step.next_l;
+    let start_b = attach_step.next_r;
+
+    let e_cnt = ws.n_edges;
+    let row_x = &ws.data[p_prune * e_cnt..(p_prune + 1) * e_cnt];
+
+    let mut best_delta = -1e-12f64;
+    let mut best_target_pos = usize::MAX;
+
+    for &(start_de, pq) in &[(start_b, pa), (start_a, pb)] {
+        if !steps[start_de as usize].is_internal {
+            continue;
+        }
+        let row_q = &ws.data[pq * e_cnt..(pq + 1) * e_cnt];
+        let d_x_q = row_x[pq];
+
+        stack.clear();
+        stack.push((start_de, 0.0, d_x_q, 0.5));
+
+        while let Some((de, cur_delta, d_x_p, inv_pow2)) = stack.pop() {
+            // SAFETY: de < steps.len() by construction.
+            let st = unsafe { *steps.get_unchecked(de as usize) };
+            let pl = st.pl as usize;
+            let pr = st.pr as usize;
+
+            let d_xl = unsafe { *row_x.get_unchecked(pl) };
+            let d_xr = unsafe { *row_x.get_unchecked(pr) };
+            let d_rq = unsafe { *row_q.get_unchecked(pr) };
+            let d_lq = unsafe { *row_q.get_unchecked(pl) };
+
+            let base_minus = d_x_p + st.d_lr;
+
+            // Slide X onto pl
+            let d_r_pprime = st.d_rp + inv_pow2 * (d_rq - d_xr);
+            let delta_l = cur_delta + 0.25 * ((d_xl + d_r_pprime) - base_minus);
+            if delta_l < best_delta + 1e-12 {
+                let target_e = ws.pos_to_edge[pl];
+                if delta_l < best_delta - 1e-12
+                    || (best_target_pos == usize::MAX
+                        || target_e < ws.pos_to_edge[best_target_pos])
+                {
+                    if delta_l < -1e-12 {
+                        best_delta = delta_l;
+                        best_target_pos = pl;
+                    }
+                }
+            }
+            if unsafe { steps.get_unchecked(st.next_l as usize).is_internal } {
+                stack.push((st.next_l, delta_l, 0.5 * (d_x_p + d_xr), 0.5 * inv_pow2));
+            }
+
+            // Slide X onto pr
+            let d_l_pprime = st.d_lp + inv_pow2 * (d_lq - d_xl);
+            let delta_r = cur_delta + 0.25 * ((d_xr + d_l_pprime) - base_minus);
+            if delta_r < best_delta + 1e-12 {
+                let target_e = ws.pos_to_edge[pr];
+                if delta_r < best_delta - 1e-12
+                    || (best_target_pos == usize::MAX
+                        || target_e < ws.pos_to_edge[best_target_pos])
+                {
+                    if delta_r < -1e-12 {
+                        best_delta = delta_r;
+                        best_target_pos = pr;
+                    }
+                }
+            }
+            if unsafe { steps.get_unchecked(st.next_r as usize).is_internal } {
+                stack.push((st.next_r, delta_r, 0.5 * (d_x_p + d_xl), 0.5 * inv_pow2));
+            }
+        }
+    }
+
+    if best_target_pos != usize::MAX {
+        Some(SprCandidate {
+            delta: best_delta,
+            e_prune,
+            prune_child,
+            e_target: ws.pos_to_edge[best_target_pos],
+        })
+    } else {
+        None
+    }
+}
+
+fn find_best_spr(tree: &Tree, ws: &AvgWorkspace, steps: &[DirStep]) -> Option<SprCandidate> {
+    let n_tasks = 2 * ws.n_edges;
+
+    let reduce_opt = |a: Option<SprCandidate>, b: Option<SprCandidate>| match (a, b) {
+        (None, x) | (x, None) => x,
+        (Some(x), Some(y)) => {
+            if x.better_than(&y) {
+                Some(x)
+            } else {
+                Some(y)
+            }
+        }
+    };
+
+    if n_tasks >= 128 {
+        (0..n_tasks)
+            .into_par_iter()
+            .fold(
+                || (None::<SprCandidate>, Vec::with_capacity(64)),
+                |(mut best, mut stack), idx| {
+                    let p = idx >> 1;
+                    let dir = idx & 1;
+                    if let Some(c) = eval_pruned_subtree(tree, ws, steps, p, dir, &mut stack) {
+                        best = reduce_opt(best, Some(c));
+                    }
+                    (best, stack)
+                },
+            )
+            .map(|(best, _)| best)
+            .reduce(|| None, reduce_opt)
+    } else {
+        let mut stack = Vec::with_capacity(64);
+        let mut best = None;
+        for idx in 0..n_tasks {
+            let p = idx >> 1;
+            let dir = idx & 1;
+            if let Some(c) = eval_pruned_subtree(tree, ws, steps, p, dir, &mut stack) {
+                best = reduce_opt(best, Some(c));
+            }
+        }
+        best
+    }
+}
+
+/// Run steepest-descent exact BME SPR search until a local optimum is reached,
+/// reusing a single pre-allocated `AvgWorkspace` and `DirStep` table.
+pub fn run_spr_balme(tree: &mut Tree, dm: &DistanceMatrix) -> SearchReport {
+    if tree.n_leaves <= 3 {
+        let len = tree.assign_balls_lengths(dm);
+        return SearchReport {
+            initial_length: len,
+            final_length: len,
+            moves: 0,
+            step_lengths: Vec::new(),
+        };
+    }
+
+    let mut ws = AvgWorkspace::new(tree.n_leaves);
+    ws.recompute(tree, dm, true);
+    let mut steps = Vec::with_capacity(2 * ws.n_edges);
+    let initial_length = tree.bme_length_from_ws(&ws);
+    let mut cur_len = initial_length;
+    let mut moves = 0usize;
+    let mut step_lengths = Vec::new();
+    let max_iters = (tree.n_leaves * 4).max(64);
+    let eps = 1e-10;
+
+    for _ in 0..max_iters {
+        build_dir_steps(tree, &ws, &mut steps);
+        let best = find_best_spr(tree, &ws, &steps);
+        match best {
+            Some(cand) if cand.delta < -eps => {
+                tree.apply_spr(cand.e_prune, cand.prune_child, cand.e_target);
+                ws.recompute(tree, dm, true);
+                let new_len = cur_len + cand.delta;
+                if new_len >= cur_len - 1e-12 {
+                    break;
+                }
+                cur_len = new_len;
+                moves += 1;
+                step_lengths.push(cur_len);
+            }
+            _ => break,
+        }
+    }
+
+    let final_length = tree.assign_balls_from_ws(&ws);
+
+    SearchReport {
+        initial_length,
+        final_length,
+        moves,
+        step_lengths,
+    }
+}
