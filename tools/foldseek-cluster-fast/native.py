@@ -37,7 +37,7 @@ def replay(a):
                     if len(inputs)!=2:
                         raise ValueError("provide query and target directories")
                     args=["easy-search",*inputs,out,tmp,"-c","0.8"]
-                executable=[a.base,a.pilot][arm]
+                executable=[a.base,a.pilot][arm].resolve(strict=True)
                 start=time.monotonic()
                 subprocess.run([executable,*args,"--threads",str(a.threads),*a.extra],
                                check=True,stdout=subprocess.DEVNULL)
