@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 48 Native Tools
+## Overview of All 49 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 48 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 49 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -591,6 +591,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>3.82G → <b>32–74M</b> (−51–118×, 0 VRAM)</sub></td>
       <td><sub>100% exact (20/20 verified · bidir <code>.bai</code>)</sub></td>
     </tr>
+    <tr>
+      <td><b><a href="tools/bbmerge-fast/README.md">bbmerge-fast</a></b><br><sub>BBTools BBMerge 38.94 · <a href="https://sourceforge.net/projects/bbmap/">Code</a> · <a href="https://doi.org/10.1371/journal.pone.0185056">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-3-2-13-1x.svg" alt="3.2-13.1x"><br><sub>3.6× 500k <code>.fq.gz</code> (10–13× CPU; 23–41× on 10k)</sub></td>
+      <td><sub>3.22s → <b>0.89s</b> (500k <code>.fq.gz</code>, 16t) · 15.2s → <b>4.74s</b> (1t)</sub></td>
+      <td><sub>515M → <b>5.0M</b> (−103× 1t) · 311M → <b>70M</b> (16t, 0 VRAM)</sub></td>
+      <td><sub>100% seq/qual exact (18/18 verified, 99% agree, 1t=16t)</sub></td>
+    </tr>
   </tbody>
 </table>
 
@@ -659,6 +667,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**BBTools BBDuk**](https://sourceforge.net/projects/bbmap/) (38.94) | Brian Bushnell (DOE Joint Genome Institute, LBNL) | [Code](https://sourceforge.net/projects/bbmap/) · [Paper](https://doi.org/10.1371/journal.pone.0185056) · BSD-3-Clause · [fastbio](tools/bbduk-fast/README.md) |
 | [**Kaiju**](https://github.com/bioinformatics-centre/kaiju) (`kaiju`/`mkbwt`/`mkfmi`/`kaijuReport`) | Peter Menzel, Kim Lee Ng & Anders Krogh (Univ. of Copenhagen) | [Code](https://github.com/bioinformatics-centre/kaiju) · [Paper](https://doi.org/10.1038/ncomms11257) · GPL-3.0 · [fastbio](tools/kaiju-fast/README.md) |
 | [**Picard**](https://github.com/broadinstitute/picard) (2.23.4, `MarkDuplicates`/`SortSam`/metrics) | Broad Institute | [Code](https://github.com/broadinstitute/picard) · MIT · [fastbio](tools/picard-fast/README.md) |
+| [**BBTools BBMerge**](https://sourceforge.net/projects/bbmap/) (38.94) | Brian Bushnell, Jonathan Rood & Esther Singer (DOE JGI, LBNL) | [Code](https://sourceforge.net/projects/bbmap/) · [Paper](https://doi.org/10.1371/journal.pone.0185056) · BSD-3-Clause · [fastbio](tools/bbmerge-fast/README.md) |
 
 ---
 
@@ -666,7 +675,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 ```bash
 ./scripts/build_all.sh
-./dist/bin/fastbio list     # List all 48 registered tools
+./dist/bin/fastbio list     # List all 49 registered tools
 ./dist/bin/fastbio bench    # Print benchmark table
 ./dist/bin/fastbio info     # Inspect local CPU SIMD ISAs & NVIDIA GPUs
 ./dist/bin/fastbio doctor   # Verify toolchain and shared library health

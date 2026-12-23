@@ -1150,6 +1150,29 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "CPU EPYC AVX2 16t (Insert/Align Metrics)",throughput: "0.095s / 0.118s",   speedup: "32.6x / 33.3x",     parity: "100% exact TSV",     vram: "0.00 GiB" },
         ],
     },
+    ToolSpec {
+        name: "bbmerge-fast",
+        bin: "bbmerge-fast",
+        alias: "bbmerge",
+        dir: "tools/bbmerge-fast",
+        cuda_so: "",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "BBTools 38.94 BBMerge (paired-end Illumina read merging & adapter detection)",
+        summary: "Zero-JVM Rust + C11 AVX-512/AVX2 + parallel zlib-rs BBMerge drop-in",
+        peak_throughput: "562k PE pairs/s (0.89s / 500k .fq.gz, 16t)",
+        peak_speedup: "3.62x 500k .fq.gz (10-13x CPU; 23-41x 10k) / 45-103x less RAM (1t)",
+        exact_parity: "100% exact seq/qual (18/18 verified; 98.9-99.2% agree; 1t==16t)",
+        vram: "0.00 GiB (CPU SIMD)",
+        weights_hint: "No weights required",
+        cache_subdir: "bbmerge-fast",
+        example_cmd: "fastbio bbmerge in1=R1.fq.gz in2=R2.fq.gz out=merged.fq.gz ihist=ihist.txt t=16",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC AVX2 16t (500k PE .fq.gz E2E)", throughput: "0.89s (vs 3.22s 16t)",  speedup: "3.62x wall / 10.1x CPU", parity: "100% seq/qual exact", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 1t (500k PE plain .fq)",   throughput: "4.74s (vs 15.19s 1t)",  speedup: "3.20x wall / 103x RAM",  parity: "100% seq/qual exact", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (500k PE plain .fq)",  throughput: "4.43s (vs 6.33s disk)", speedup: "1.43x wall / 13.1x CPU", parity: "100% seq/qual exact", vram: "0.00 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
@@ -1809,7 +1832,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 48);
+        assert_eq!(TOOLS.len(), 49);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -1859,6 +1882,7 @@ mod tests {
             ("bbduk", "bbduk-fast"),
             ("kaiju", "kaiju-fast"),
             ("picard", "picard-fast"),
+            ("bbmerge", "bbmerge-fast"),
         ] {
             assert_eq!(find_tool(alias).unwrap().name, full);
             assert_eq!(find_tool(full).unwrap().alias, alias);
