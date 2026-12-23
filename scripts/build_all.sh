@@ -20,7 +20,7 @@ echo "=== Building fastbio unified CLI ==="
 CLI_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/cli/target}"
 cp "$CLI_TARGET_DIR/release/fastbio" "$DIST_BIN/fastbio"
 
-ALL_TOOLS=(muscle-fast mafft-fast famsa-fast plmc-cuda gemme-fast catapro-fast grasp-fast enzymm-fast allmetal3d-fast squidly-fast fieldtools-fast kraken2-fast prodigal-fast fasttree-fast emboss-align-fast hmmer-fast dssp-fast tmalign-fast lolalign-fast bwamem-fast jet2-fast fpocket-fast cdhit-fast clustalo-fast trimal-fast propka-fast freesasa-fast bedtools-fast infernal-fast bowtie2-fast mcl-fast cutadapt-fast trimmomatic-fast fastqc-fast mash-fast fastani-fast seqtk-fast aragorn-fast barrnap-fast fastp-fast kallisto-fast clustalw-fast samtools-fast mmseqs-fast blastp-fast bbduk-fast kaiju-fast picard-fast bbmerge-fast bedops-fast seqkit-fast mummer-fast newick-utils-fast phylip-fast)
+ALL_TOOLS=(muscle-fast mafft-fast famsa-fast plmc-cuda gemme-fast catapro-fast grasp-fast enzymm-fast allmetal3d-fast squidly-fast fieldtools-fast kraken2-fast prodigal-fast fasttree-fast emboss-align-fast hmmer-fast dssp-fast tmalign-fast lolalign-fast bwamem-fast jet2-fast fpocket-fast cdhit-fast clustalo-fast trimal-fast propka-fast freesasa-fast bedtools-fast infernal-fast bowtie2-fast mcl-fast cutadapt-fast trimmomatic-fast fastqc-fast mash-fast fastani-fast seqtk-fast aragorn-fast barrnap-fast fastp-fast kallisto-fast clustalw-fast samtools-fast mmseqs-fast blastp-fast bbduk-fast kaiju-fast picard-fast bbmerge-fast bedops-fast seqkit-fast mummer-fast newick-utils-fast phylip-fast bcftools-fast)
 if [ "${#SELECTED[@]}" -eq 0 ]; then
   TOOLS=("${ALL_TOOLS[@]}")
 else

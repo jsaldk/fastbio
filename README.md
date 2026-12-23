@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 54 Native Tools
+## Overview of All 55 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 54 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 55 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -639,6 +639,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>30M → <b>7M</b> (<code>dnadist</code>, −4.3×) · 4–158M (0 VRAM)</sub></td>
       <td><sub>67/67 verified (RF=0 · ≤2e-6 · 1t=16t)</sub></td>
     </tr>
+    <tr>
+      <td><b><a href="tools/bcftools-fast/README.md">bcftools-fast</a></b><br><sub>bcftools 1.13 (10 subcmds) · <a href="https://github.com/samtools/bcftools">Code</a> · <a href="https://doi.org/10.1093/gigascience/giab008">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-6-7-18-3x.svg" alt="6.7-18.3x"><br><sub>18.3× <code>view</code> · 11.1× <code>isec</code> · 10.4× <code>stats -s -</code> · 10.0× <code>sort</code> · 9.0× <code>norm</code> (16t)</sub></td>
+      <td><sub>2.20s → <b>0.12s</b> (500k <code>view</code>) · 2.96s → <b>0.33s</b> (<code>norm</code>)</sub></td>
+      <td><sub>22–99M RAM (zero <code>htslib</code>/<code>libz</code>, 0 VRAM)</sub></td>
+      <td><sub>100% byte-exact · bidir BCF v2.2/CSI/TBI</sub></td>
+    </tr>
   </tbody>
 </table>
 
@@ -713,6 +721,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**MUMmer**](https://github.com/mummer4/mummer) (3.22 / NUCmer 3.07, `mummer`/`nucmer`/`delta-filter`/`show-coords`/`show-snps`) | Stefan Kurtz, Adam Phillippy, Arthur L. Delcher, Michael Smoot, Martin Shumway, Corina Antonescu & Steven L. Salzberg | [Code](https://github.com/mummer4/mummer) · [Paper](https://doi.org/10.1186/gb-2004-5-2-r12) · Artistic / MIT clean-room · [fastbio](tools/mummer-fast/README.md) |
 | [**Newick Utilities**](https://github.com/tjunier/newick_utils) (1.6, 12 `nw_*` phylogenetic tree tools) | Thomas Junier & Evgeny M. Zdobnov (Univ. of Geneva / SIB) | [Code](https://github.com/tjunier/newick_utils) · [Paper](https://doi.org/10.1093/bioinformatics/btq243) · BSD-3-Clause · [fastbio](tools/newick-utils-fast/README.md) |
 | [**PHYLIP**](https://phylipweb.github.io/phylip/) (3.697, `neighbor`/`dnadist`/`protdist`/`seqboot`/`consense`) | Joseph Felsenstein (Univ. of Washington) | [Code](https://phylipweb.github.io/phylip/) · [Paper](https://doi.org/10.1111/j.1096-0031.1989.tb00562.x) · BSD-2-Clause / BSD-3-Clause · [fastbio](tools/phylip-fast/README.md) |
+| [**BCFtools**](https://github.com/samtools/bcftools) (1.13, `view`/`stats`/`query`/`filter`/`sort`/`norm`/`concat`/`index`/`isec`/`reheader`) | Petr Danecek, James K. Bonfield, Jennifer Liddle, John Marshall, Valeriu Ohan, Martin O. Pollard, Andrew Whitwham, Thomas Keane, Shane A. McCarthy, Robert M. Davies & Heng Li | [Code](https://github.com/samtools/bcftools) · [Paper](https://doi.org/10.1093/gigascience/giab008) · MIT/Expat · [fastbio](tools/bcftools-fast/README.md) |
 
 ---
 
@@ -720,7 +729,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 ```bash
 ./scripts/build_all.sh
-./dist/bin/fastbio list     # List all 54 registered tools
+./dist/bin/fastbio list     # List all 55 registered tools
 ./dist/bin/fastbio bench    # Print benchmark table
 ./dist/bin/fastbio info     # Inspect local CPU SIMD ISAs & NVIDIA GPUs
 ./dist/bin/fastbio doctor   # Verify toolchain and shared library health

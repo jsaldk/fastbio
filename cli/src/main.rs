@@ -1288,6 +1288,29 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "CPU EPYC AVX2 16t (neighbor NJ 2,000 taxa)",  throughput: "1.841s (vs 97.15s)",  speedup: "52.8x (25.7x 1t)",     parity: "RF=0 max_bl=0.0",  vram: "0.00 GiB" },
         ],
     },
+    ToolSpec {
+        name: "bcftools-fast",
+        bin: "bcftools-fast",
+        alias: "bcftools",
+        dir: "tools/bcftools-fast",
+        cuda_so: "",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "BCFtools 1.13 (view, stats, query, filter, sort, norm, concat, index, isec, reheader)",
+        summary: "Zero-htslib pure-Rust + SIMD + parallel zlib-rs BGZF BCFtools 1.13 drop-in with BCF v2.2 & CSI/TBI interop",
+        peak_throughput: "500k x 20-sample VCF.GZ->VCF in 0.12s | stats -s - in 0.17s | norm in 0.33s (16t)",
+        peak_speedup: "18.3x view / 11.1x isec / 10.4x stats -s - / 10.0x sort / 9.0x norm (16t)",
+        exact_parity: "100% byte-exact on 500k x 20-sample suite + 9/9 bidir VCF.GZ/BCF/CSI/TBI interop (1t==16t)",
+        vram: "0.00 GiB (CPU SIMD)",
+        weights_hint: "No weights required",
+        cache_subdir: "bcftools-fast",
+        example_cmd: "fastbio bcftools stats --threads 16 -s - variants.vcf.gz > stats.txt",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC AVX2 16t (500k view VCF.GZ->VCF)", throughput: "0.120s (vs 2.200s)", speedup: "18.33x (12.50x 1t)", parity: "0B exact MD5", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (625k isec / 500k stats)", throughput: "0.200s / 0.170s",    speedup: "11.05x / 10.41x",    parity: "0B exact MD5", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (200k sort / 500k norm)",  throughput: "0.210s / 0.330s",    speedup: "9.95x / 8.97x",      parity: "0B exact MD5", vram: "0.00 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
@@ -1947,7 +1970,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 54);
+        assert_eq!(TOOLS.len(), 55);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -2003,6 +2026,7 @@ mod tests {
             ("mummer", "mummer-fast"),
             ("newick-utils", "newick-utils-fast"),
             ("phylip", "phylip-fast"),
+            ("bcftools", "bcftools-fast"),
         ] {
             assert_eq!(find_tool(alias).unwrap().name, full);
             assert_eq!(find_tool(full).unwrap().alias, alias);
