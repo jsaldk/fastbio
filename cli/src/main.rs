@@ -1034,6 +1034,28 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "CPU EPYC AVX2 16t (800k BAM sort)", throughput: "0.624s (vs 3.234s 16t)", speedup: "5.18x (2.29x @ 1t)", parity: "0B MD5 (bidir)", vram: "0.00 GiB" },
         ],
     },
+    ToolSpec {
+        name: "mmseqs-fast",
+        bin: "mmseqs-fast",
+        alias: "mmseqs",
+        dir: "tools/mmseqs-fast",
+        cuda_so: "libmmseqs_fast_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "MMseqs2 18-8cc5c (easy-linclust, easy-cluster, easy-search)",
+        summary: "Clean-room Rust + C11 AVX-512/AVX2 + CUDA 13/12 easy-linclust/cluster/search",
+        peak_throughput: "414k seq/s ur50_344k linclust (0.83s, 16t) / 193k seq/s sprot GPU (2.98s)",
+        peak_speedup: "8.8-10.8x CPU linclust (344k) / 5.0-5.7x GPU linclust (575k) / 10.9x GPU pm1",
+        exact_parity: "100.0% exact clusters (ARI=1.0, 40/40 verified, CPU==CU13==CU12==1t==16t)",
+        vram: "0.00 GiB CPU / CUDA 13 & 12 dlopen",
+        weights_hint: "No weights required",
+        cache_subdir: "mmseqs-fast",
+        example_cmd: "fastbio mmseqs easy-linclust seqs.fasta clu tmp --threads 16",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC AVX2 16t (ur50_344k linclust)", throughput: "0.83s (vs 7.31s 16t)", speedup: "8.8x (10.8x @ 1t)", parity: "100% exact ARI=1.0", vram: "0.00 GiB" },
+            BenchRow { backend: "GPU A5000 / L40 16t (sprot 575k linclust)", throughput: "2.98s / 3.09s (vs 17.1/15.4s)", speedup: "5.7x / 5.0x", parity: "CPU==CU13==CU12", vram: "CUDA 13/12" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
@@ -1693,7 +1715,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 43);
+        assert_eq!(TOOLS.len(), 44);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -1738,6 +1760,7 @@ mod tests {
             ("kallisto", "kallisto-fast"),
             ("clustalw2", "clustalw-fast"),
             ("samtools", "samtools-fast"),
+            ("mmseqs", "mmseqs-fast"),
         ] {
             assert_eq!(find_tool(alias).unwrap().name, full);
             assert_eq!(find_tool(full).unwrap().alias, alias);

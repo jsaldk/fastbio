@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Drop-in wrapper: `mmseqs <module> ...` runs mmseqs-fast with the same arguments
+# (easy-search, easy-cluster, easy-linclust, createdb, search, convertalis, version).
+# Resolves symlinks cleanly so it works from any symlinked bin directory.
+set -e
+self="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s\n' "${BASH_SOURCE[0]}")"
+here="$(cd -- "$(dirname -- "$self")" && pwd)"
+for b in "${MMSEQS_FAST_BIN:-}" "$here/../bin/mmseqs-fast" "$here/mmseqs-fast" "$here/../target/release/mmseqs-fast"; do
+  if [ -n "$b" ] && [ -x "$b" ]; then exec "$b" "$@"; fi
+done
+if b="$(command -v mmseqs-fast)"; then exec "$b" "$@"; fi
+echo "mmseqs: mmseqs-fast binary not found (set MMSEQS_FAST_BIN or put it on PATH)" >&2
+exit 127

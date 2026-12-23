@@ -22,7 +22,7 @@ ALL_TOOLS=(
   jet2-fast fpocket-fast cdhit-fast clustalo-fast trimal-fast propka-fast
   freesasa-fast bedtools-fast infernal-fast bowtie2-fast mcl-fast cutadapt-fast
   trimmomatic-fast fastqc-fast mash-fast fastani-fast seqtk-fast aragorn-fast
-  barrnap-fast fastp-fast kallisto-fast clustalw-fast samtools-fast
+  barrnap-fast fastp-fast kallisto-fast clustalw-fast samtools-fast mmseqs-fast
 )
 
 usage() {
@@ -76,7 +76,8 @@ Tools (short alias or full name, ordered by popularity):
   kallisto | kallisto-fast     kallisto 0.43.0 SIMD RNA-seq pseudoalignment & EM (zero HDF5)
   clustalw | clustalw2 | clustalw-fast  ClustalW 2.1 SIMD + MT progressive MSA (7 formats)
   samtools | samtools-fast     samtools 1.7 SIMD + parallel zlib-rs BGZF SAM/BAM/BAI (11 subcmds)
-  all                          Install all 43 tools
+  mmseqs | mmseqs-fast         MMseqs2 18-8cc5c SIMD + CUDA easy-linclust/cluster/search
+  all                          Install all 44 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -134,6 +135,7 @@ resolve_tool() {
     kallisto|kallisto-fast)     echo "kallisto-fast:kallisto" ;;
     clustalw|clustalw2|clustalw-fast|clustalw2-fast) echo "clustalw-fast:clustalw2" ;;
     samtools|samtools-fast)     echo "samtools-fast:samtools" ;;
+    mmseqs|mmseqs2|mmseqs-fast) echo "mmseqs-fast:mmseqs" ;;
     *) echo "" ;;
   esac
 }

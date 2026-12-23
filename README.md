@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 43 Native Tools
+## Overview of All 44 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 43 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 44 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -537,6 +537,21 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>277M → <b>266M</b> <code>sort</code> · 7–21M streaming (0 VRAM)</sub></td>
       <td><sub>11/11 100% 0B MD5 · bidirectional BAM/BAI interop</sub></td>
     </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/mmseqs-fast/README.md">mmseqs-fast</a></b><br><sub>MMseqs2 18-8cc5c · <a href="https://github.com/soedinglab/MMseqs2">Code</a> · <a href="https://doi.org/10.1038/s41467-018-04964-5">Paper</a></sub></td>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-4-4-10-9x.svg" alt="4.4-10.9x"><br><sub>5.0–5.7× <code>easy-linclust</code> 575k · 10.9× <code>search</code> pm1</sub></td>
+      <td><sub>17.1s → <b>2.98s</b> (A5000) · 15.4s → <b>3.09s</b> (L40, 16t)</sub></td>
+      <td><sub>686M → <b>1.0G</b> RAM + CUDA 13/12 <code>dlopen</code></sub></td>
+      <td><sub>100% exact (ARI=1.0, CPU=CU13=CU12)</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-3-4-10-8x.svg" alt="3.4-10.8x"><br><sub>8.8–10.8× <code>ur50_344k</code> · 4.3–4.6× Swiss-Prot <code>linclust</code></sub></td>
+      <td><sub>7.31s → <b>0.83s</b> (344k, 16t) · 15.4s → <b>3.61s</b> (575k)</sub></td>
+      <td><sub>386M → <b>447M</b> (344k) · 686M → <b>863M</b> (575k, 0 VRAM)</sub></td>
+      <td><sub>100% exact (40/40 verified, 1t=16t)</sub></td>
+    </tr>
   </tbody>
 </table>
 
@@ -609,7 +624,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 ```bash
 ./scripts/build_all.sh
-./dist/bin/fastbio list     # List all 43 registered tools
+./dist/bin/fastbio list     # List all 44 registered tools
 ./dist/bin/fastbio bench    # Print benchmark table
 ./dist/bin/fastbio info     # Inspect local CPU SIMD ISAs & NVIDIA GPUs
 ./dist/bin/fastbio doctor   # Verify toolchain and shared library health

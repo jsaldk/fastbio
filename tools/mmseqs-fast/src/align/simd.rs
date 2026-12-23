@@ -1,0 +1,157 @@
+//! Runtime-dispatched striped SW kernels (`csrc/sw_avx512.c` and `csrc/sw_avx2.c`).
+//! Upstream semantics fix lane counts at 32 (u8) / 16 (i16). Reuses reversed striped
+//! profiles across hits sharing the same `(query_gen, q_end, word)`.
+
+use super::sw::{fill_striped_byte, fill_striped_word, PassKernel, QueryProfile, SwEnd, LANES_BYTE, LANES_WORD};
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CEnd {
+    score: i32,
+    db_end: i32,
+    q_end: i32,
+}
+
+extern "C" {
+    fn mmsf_sw_byte_avx2(db: *const u8, db_len: i32, rev: i32, prof: *const u8, qlen: i32, go: i32, ge: i32, bias: i32, terminate: i32, ws: *mut u8) -> CEnd;
+    fn mmsf_sw_word_avx2(db: *const u8, db_len: i32, rev: i32, prof: *const i16, qlen: i32, go: i32, ge: i32, terminate: i32, ws: *mut u8) -> CEnd;
+    fn mmsf_sw_byte_avx512(db: *const u8, db_len: i32, rev: i32, prof: *const u8, qlen: i32, go: i32, ge: i32, bias: i32, terminate: i32, ws: *mut u8) -> CEnd;
+    fn mmsf_sw_word_avx512(db: *const u8, db_len: i32, rev: i32, prof: *const i16, qlen: i32, go: i32, ge: i32, terminate: i32, ws: *mut u8) -> CEnd;
+}
+
+pub fn available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+fn has_avx512() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512bw")
+            && is_x86_feature_detected!("avx512vl")
+            && is_x86_feature_detected!("avx512dq")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct A64([u8; 64]);
+
+pub struct SimdKernel {
+    avx512: bool,
+    ws: Vec<A64>,
+    rev_byte: Vec<u8>,
+    rev_word: Vec<i16>,
+    rev_byte_key: (u64, usize),
+    rev_word_key: (u64, usize),
+}
+
+impl SimdKernel {
+    pub fn new() -> SimdKernel {
+        assert!(available(), "AVX2 is required for the SIMD alignment kernel");
+        SimdKernel {
+            avx512: has_avx512(),
+            ws: Vec::new(),
+            rev_byte: Vec::new(),
+            rev_word: Vec::new(),
+            rev_byte_key: (0, usize::MAX),
+            rev_word_key: (0, usize::MAX),
+        }
+    }
+
+    fn ws(&mut self, qlen: usize, lanes: usize) -> *mut u8 {
+        let bytes = 4 * qlen.div_ceil(lanes).max(1) * 32;
+        let n = bytes.div_ceil(64);
+        if self.ws.len() < n {
+            self.ws.resize(n, A64([0; 64]));
+        }
+        self.ws.as_mut_ptr() as *mut u8
+    }
+
+    #[inline]
+    fn check_gaps(go: i32, ge: i32) {
+        assert!((0..=255).contains(&go) && (0..=255).contains(&ge) && go >= ge, "unsupported gap costs {go}/{ge}");
+    }
+
+    #[inline]
+    unsafe fn run_byte(&self, db: *const u8, db_len: i32, rev: i32, prof: *const u8, qlen: i32, go: i32, ge: i32, bias: i32, terminate: i32, ws: *mut u8) -> CEnd {
+        if self.avx512 {
+            mmsf_sw_byte_avx512(db, db_len, rev, prof, qlen, go, ge, bias, terminate, ws)
+        } else {
+            mmsf_sw_byte_avx2(db, db_len, rev, prof, qlen, go, ge, bias, terminate, ws)
+        }
+    }
+
+    #[inline]
+    unsafe fn run_word(&self, db: *const u8, db_len: i32, rev: i32, prof: *const i16, qlen: i32, go: i32, ge: i32, terminate: i32, ws: *mut u8) -> CEnd {
+        if self.avx512 {
+            mmsf_sw_word_avx512(db, db_len, rev, prof, qlen, go, ge, terminate, ws)
+        } else {
+            mmsf_sw_word_avx2(db, db_len, rev, prof, qlen, go, ge, terminate, ws)
+        }
+    }
+}
+
+impl Default for SimdKernel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn end(c: CEnd) -> SwEnd {
+    SwEnd { score: c.score, db_end: c.db_end, q_end: c.q_end }
+}
+
+impl PassKernel for SimdKernel {
+    fn fwd_byte(&mut self, qp: &mut QueryProfile, db: &[u8], go: i32, ge: i32) -> Option<SwEnd> {
+        Self::check_gaps(go, ge);
+        let ws = self.ws(qp.qlen, LANES_BYTE);
+        let r = unsafe { self.run_byte(db.as_ptr(), db.len() as i32, 0, qp.prof_byte.as_ptr(), qp.qlen as i32, go, ge, qp.bias as i32, -1, ws) };
+        if r.score < 0 {
+            None
+        } else {
+            Some(end(r))
+        }
+    }
+
+    fn fwd_word(&mut self, qp: &mut QueryProfile, db: &[u8], go: i32, ge: i32) -> SwEnd {
+        Self::check_gaps(go, ge);
+        qp.ensure_prof_word();
+        let ws = self.ws(qp.qlen, LANES_WORD);
+        end(unsafe { self.run_word(db.as_ptr(), db.len() as i32, 0, qp.prof_word.as_ptr(), qp.qlen as i32, go, ge, -1, ws) })
+    }
+
+    fn rev(&mut self, qp: &mut QueryProfile, db: &[u8], q_end: usize, db_end: usize, word: bool, go: i32, ge: i32, terminate: i32) -> SwEnd {
+        Self::check_gaps(go, ge);
+        let ql = q_end + 1;
+        let key = (qp.gen, q_end);
+        if word {
+            if self.rev_word_key != key {
+                fill_striped_word(&qp.seq[..ql], &qp.cb[..ql], &qp.mat, true, &mut self.rev_word);
+                self.rev_word_key = key;
+            }
+            let ws = self.ws(ql, LANES_WORD);
+            end(unsafe { self.run_word(db.as_ptr(), db_end as i32 + 1, 1, self.rev_word.as_ptr(), ql as i32, go, ge, terminate, ws) })
+        } else {
+            if self.rev_byte_key != key {
+                fill_striped_byte(&qp.seq[..ql], &qp.cb[..ql], &qp.mat, qp.bias, true, &mut self.rev_byte);
+                self.rev_byte_key = key;
+            }
+            let ws = self.ws(ql, LANES_BYTE);
+            let r = unsafe { self.run_byte(db.as_ptr(), db_end as i32 + 1, 1, self.rev_byte.as_ptr(), ql as i32, go, ge, qp.bias as i32, terminate, ws) };
+            assert!(r.score >= 0, "byte overflow in reverse pass");
+            end(r)
+        }
+    }
+}
