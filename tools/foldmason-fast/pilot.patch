@@ -1,0 +1,23 @@
+--- a/src/strucclustutils/structuremsa.cpp
++++ b/src/strucclustutils/structuremsa.cpp
+@@ -233,6 +233,8 @@
+    
+     return result;
+ }
++
++#include "fastbio_mst.h"
+ 
+ void sortHitsByScore(std::vector<AlnSimple> &hits) {
+     SORT_PARALLEL(hits.begin(), hits.end(), [](const AlnSimple & a, const AlnSimple & b) {
+@@ -1834,10 +1836,9 @@
+             hits.insert(hits.end(), externalHits.begin(), externalHits.end());
+             // maybe a bit dangerous because memory of hits might be doubled
+         }
+-        sortHitsByScore(hits);
+ 
+         Debug(Debug::INFO) << "Generating guide tree\n";
+-        mst(hits, sequenceCnt);
++        fastbio_mst<AlnSimple, UnionFind>(hits, sequenceCnt);
+ 
+         Debug(Debug::INFO) << "Optimising merge order\n";
+         balanceTree(hits, merges, sequenceCnt);
