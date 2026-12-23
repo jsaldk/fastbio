@@ -311,9 +311,17 @@ pub fn convertalis(args: &[String]) {
     align::check_format(&p).unwrap_or_else(|e| die(e));
     let m = SubMatrix::blosum62(2.0, 0.0);
     let (q, qkeys) = mmdb::read_seq_db(&pos[0], &m).unwrap_or_else(|e| die(e));
-    let (t, tkeys) = mmdb::read_seq_db(&pos[1], &m).unwrap_or_else(|e| die(e));
-    let res = align::read_result_db(&pos[2], &qkeys, &tkeys).unwrap_or_else(|e| die(e));
+    let other = if pos[0] == pos[1] && std::env::var("FASTBIO_CONVERT_REUSE").as_deref() == Ok("1") {
+        None
+    } else {
+        Some(mmdb::read_seq_db(&pos[1], &m).unwrap_or_else(|e| die(e)))
+    };
+    let (t, tkeys) = match &other {
+        Some((db, keys)) => (db, keys),
+        None => (&q, &qkeys),
+    };
+    let res = align::read_result_db(&pos[2], &qkeys, tkeys).unwrap_or_else(|e| die(e));
     let f = std::fs::File::create(&pos[3]).unwrap_or_else(|e| die(format!("cannot create {}: {e}", pos[3])));
     let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
-    align::write_m8(&mut w, &q, &t, &res, &p).and_then(|_| w.flush()).unwrap_or_else(|e| die(format!("write: {e}")));
+    align::write_m8(&mut w, &q, t, &res, &p).and_then(|_| w.flush()).unwrap_or_else(|e| die(format!("write: {e}")));
 }
