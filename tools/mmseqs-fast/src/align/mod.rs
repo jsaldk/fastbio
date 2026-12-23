@@ -419,7 +419,13 @@ pub fn align_all_opts(q: &SeqDb, t: &SeqDb, pref: &[Vec<PrefHit>], p: &Params, s
     }
     let out_ptr = SendPtr(out.as_mut_ptr());
     let next = AtomicUsize::new(0);
-    let chunk = 16usize;
+    // A block size of 16 serializes an entire small batch. Keep output
+    // addresses and target order fixed while exposing up to four waves.
+    let chunk = if std::env::var("FASTBIO_EASY_SEARCH_WAVES").as_deref() == Ok("1") {
+        n.div_ceil(threads.saturating_mul(4)).clamp(1, 16)
+    } else {
+        16
+    };
     std::thread::scope(|s| {
         for _ in 0..threads {
             let next = &next;
