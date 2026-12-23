@@ -15,8 +15,11 @@ use crate::types::{Hit, IS_INCLUDED, IS_REPORTED};
 
 /// Reusable per-thread working memory (parser matrices, domain definition state, RNG).
 pub struct PostWorkspace {
-    oxf: Omx,
-    oxb: Omx,
+    pub oxf: Omx,
+    pub oxf2: Omx,
+    pub oxb: Omx,
+    pub oxb2: Omx,
+    pub dpf2: Vec<[f32; 8]>,
     ddef: DomainDef,
 }
 
@@ -26,7 +29,14 @@ const MAX_RETAINED_DP_BYTES: usize = 4 << 20;
 
 impl PostWorkspace {
     pub fn new(seed: u32) -> Self {
-        PostWorkspace { oxf: Omx::default(), oxb: Omx::default(), ddef: DomainDef::new(seed) }
+        PostWorkspace {
+            oxf: Omx::default(),
+            oxf2: Omx::default(),
+            oxb: Omx::default(),
+            oxb2: Omx::default(),
+            dpf2: Vec::new(),
+            ddef: DomainDef::new(seed),
+        }
     }
 
     fn trim(&mut self) {
@@ -75,6 +85,10 @@ pub fn f3_pass(gm: &Profile, cfg: &PliConfig, fwdsc: f32, filtersc: f32) -> bool
 pub enum Decoded<'a> {
     /// compute Forward + F3 + Backward + domain decoding on the CPU
     Cpu,
+    /// Forward parser already computed on the CPU into `ws.oxf` (and F3 already passed)
+    CpuPreFwd { fwdsc: f32 },
+    /// Forward and Backward parsers already computed on the CPU into `ws.oxf` and `ws.oxb`
+    CpuPreFwdBck { fwdsc: f32 },
     /// precomputed on the GPU: Forward score (F3 already passed) and btot/etot/mocc
     Gpu { fwdsc: f32, dd: &'a [f32], ens: &'a [crate::domaindef::Ensemble<'a>] },
 }
@@ -138,6 +152,19 @@ pub fn post_tail(
             let tb = crate::prof::start();
             backward(false, dsq, l, om, &ws.oxf, &mut ws.oxb);
             crate::prof::add(crate::prof::BCK, tb, 1);
+            ws.ddef.by_posterior_heuristics(&sq, om, gm, &ws.oxf, &ws.oxb);
+            fwdsc
+        }
+        Decoded::CpuPreFwd { fwdsc } => {
+            _tp = PostTimer(crate::prof::start());
+            let tb = crate::prof::start();
+            backward(false, dsq, l, om, &ws.oxf, &mut ws.oxb);
+            crate::prof::add(crate::prof::BCK, tb, 1);
+            ws.ddef.by_posterior_heuristics(&sq, om, gm, &ws.oxf, &ws.oxb);
+            fwdsc
+        }
+        Decoded::CpuPreFwdBck { fwdsc } => {
+            _tp = PostTimer(crate::prof::start());
             ws.ddef.by_posterior_heuristics(&sq, om, gm, &ws.oxf, &ws.oxb);
             fwdsc
         }

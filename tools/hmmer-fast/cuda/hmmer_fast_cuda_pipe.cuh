@@ -51,8 +51,9 @@ struct HfModelDesc {
   int64_t wfb;  // float offset: wfb[(r*tw + c)*32 + lane], r = 0..6 transitions, 7 = DD, 8+x = emissions
   int64_t wvt;  // byte offset: int4 [c][lane] Viterbi transitions of node lane*tv + c + 1
   int64_t wve;  // byte offset: int16 [x][c][lane] Viterbi emissions
+  int64_t rft;  // float offset: coalesced canonical emissions rft[(q*4 + z)*20 + x] for k_sto_w (0 if absent)
 };
-static_assert(sizeof(HfModelDesc) == 344, "HfModelDesc layout");
+static_assert(sizeof(HfModelDesc) == 352, "HfModelDesc layout");
 
 struct HfJob {
   int32_t model, seq;

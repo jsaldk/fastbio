@@ -15,50 +15,60 @@ reproduces the hit sets, scores, E-values, biases, domain coordinates and alignm
 3.4 exactly (details and one caveat under *Parity*). It is a single binary that links only
 `libc`, `libm` and `libgcc_s`. CUDA support is loaded at run time with `dlopen`.
 
-## Speed (Before → After vs C HMMER 3.4, same node, same `--cpu 16`)
+## Speed vs C HMMER 3.4
 
 Cohorts: **hmmsearch**: 200 Pfam-A 33.1 models against all of Swiss-Prot (575,748 sequences,
 209 M residues; 115.1 M comparisons). **hmmscan**: 2,007 Swiss-Prot sequences against all of
-Pfam-A 33.1 (18,259 models; 36.6 M comparisons). Wall time of the whole command; RAM is peak
-resident set. *Before* is hmmer-fast 0.1.0 (fastbio v0.3.1; the GPU ran only the SSV filter), *After* is
-0.2.0 (this version). Every output below is identical to serial C HMMER 3.4 (0 differing lines; see *Parity*).
+Pfam-A 33.1 (18,259 models; 36.6 M comparisons). Wall time of the whole command at `--cpu 16`;
+RAM is peak resident set (`VmHWM`). *Before* is hmmer-fast 0.2.0, *After* is 0.3.0 (this
+version), measured interleaved in the same job on each node. Every output below is identical
+to serial C HMMER 3.4 (0 differing lines; see *Parity*).
 
 ```text
-GPU  (Intel Xeon E5-2680 v4, AVX2, 16 threads + NVIDIA RTX A5000)
-Command    C HMMER 3.4   Before            After             Speedup vs C     RAM Before -> After   GPU memory
-hmmsearch  1271.8 s      154.1 s ( 8.3x)   67.8 s (18.8x)    8.3x -> 18.8x    1159 MB -> 608 MB     228 -> 488 MiB
-hmmscan     719.5 s       25.6 s (28.2x)   12.6 s (57.1x)   28.2x -> 57.1x     494 MB -> 391 MB     210 -> 280 MiB
+GPU  (NVIDIA L40, 142 SMs + 16 CPU threads, --device cuda; median of 3 interleaved runs)
+Command    v0.2.0            v0.3.0            v0.2.0 -> v0.3.0   RAM v0.2.0 -> v0.3.0   VRAM v0.2.0 -> v0.3.0
+hmmsearch   52.8 s            31.1 s           1.70x faster       645 MB -> 754 MB       670 -> 900 MiB
+hmmscan      8.0 s             5.5 s           1.45x faster       397 MB -> 395 MB       482 -> 470 MiB
 
-  throughput (After): hmmsearch 1.70 M comparisons/s, hmmscan 2.91 M comparisons/s
-  CUDA 12 backend on the same GPU: hmmsearch 68.7 s, hmmscan 13.0 s (same output bytes)
+  CUDA 12 backend on the same L40: hmmsearch 31.8 s, hmmscan 4.3 s (same output bytes)
 
-CPU  (same node, --device cpu)
-hmmsearch  1271.8 s      183.0 s ( 6.9x)  141.7 s ( 9.0x)                     1021 MB -> 387 MB     -
-hmmscan     719.5 s       27.0 s (26.6x)   21.6 s (33.3x)                      392 MB -> 207 MB     -
+GPU  (Intel Xeon E5-2680 v4, AVX2, 16 threads + NVIDIA RTX A5000; mean of 2 interleaved runs)
+Command    C HMMER 3.4   v0.2.0            v0.3.0            Speedup vs C     RAM v0.2.0 -> v0.3.0   VRAM v0.2.0 -> v0.3.0
+hmmsearch  1271.8 s       80.0 s (15.9x)    53.4 s (23.8x)   15.9x -> 23.8x   658 MB -> 748 MB       454 -> 520 MiB
+hmmscan     719.5 s       12.9 s (55.7x)     8.2 s (88.1x)   55.7x -> 88.1x   400 MB -> 402 MB       260 -> 248 MiB
 
-CPU  (AMD EPYC 7452, AVX2, 16 threads; mean of 2 runs)
-hmmsearch  1215.3 s      113.3 s (10.7x)   81.5 s (14.9x)                      978 MB -> 393 MB     -
-hmmscan     788.7 s       15.1 s (52.2x)   10.8 s (73.0x)                      370 MB -> 215 MB     -
+  throughput (v0.3.0 on A5000): hmmsearch 2.16 M comparisons/s, hmmscan 4.48 M comparisons/s
+  CUDA 12 backend on the same A5000: hmmsearch 53.9 s, hmmscan 8.2 s (same output bytes)
+
+CPU  (AMD EPYC 7452, AVX2, 16 threads, --device cpu; median of 3 interleaved runs)
+Command    C HMMER 3.4   v0.2.0            v0.3.0            Speedup vs C     RAM v0.2.0 -> v0.3.0   VRAM
+hmmsearch  1215.3 s       83.4 s (14.6x)    47.3 s (25.7x)   14.6x -> 25.7x   370 MB -> 380 MB       -
+hmmscan     788.7 s        6.6 s (120x)      4.9 s (162x)    120x  -> 162x    125 MB -> 120 MB       -
+
+  throughput (v0.3.0 on EPYC CPU): hmmsearch 2.43 M comparisons/s, hmmscan 7.52 M comparisons/s
 ```
 
-* **The GPU now runs the whole filter cascade** (SSV, bias, Viterbi, Forward, and Forward +
-  Backward + posterior decoding for the Forward survivors), not just SSV. On `hmmsearch` the
-  filter stages that took 367 + 53 + 257 + 220 CPU-thread-seconds in CPU mode take 6 + 4 + 4 +
-  76 on the GPU path. What remains is domain definition on the CPU threads (stochastic trace
-  ensembles and envelope rescoring, about 590 thread-seconds of the 68 s run). That stage is
-  now the limit on `hmmsearch`, and it is why the GPU gain is larger on `hmmscan`, where
-  domain definition is a smaller share.
-* Host RAM went down in every mode. `hmmsearch` on the GPU peaks at about 610 MB, from short
-  bursts while a group of hit-heavy models is open. The CPU mode stays under 400 MB.
-* On the EPYC node the CPU mode on its own beats C HMMER by 14.9x (`hmmsearch`) and 73x
-  (`hmmscan`). On the 2016-era Xeon GPU node, the GPU path is 2.1x (`hmmsearch`) and 1.7x
-  (`hmmscan`) faster than that node's own CPU mode.
-* C HMMER's `hmmsearch` used only about one core on average at `--cpu 16` in these runs (`ps`
-  showed 91 % CPU on the EPYC node), so `--cpu 16` is its realistic speed on this input, not an
-  under-provisioned baseline. C HMMER times are single runs from the same nodes.
-* GPU numbers: Before and After measured in the same job on an otherwise idle RTX A5000 (After
-  is the mean of 2 runs: 68.0/67.6 s and 12.8/12.5 s). These are shared nodes: the numbers show
-  the size of the gain, not a tight confidence interval.
+* **What changed in v0.3.0 (CPU + GPU):**
+  * **Domain definition (`domaindef` / `stotrace` / `null2`):** hardware MXCSR FTZ|DAZ, zero-trace
+    on-the-fly backward stochastic traceback with fast exact `choose2`/`choose4`, 32-slot exact
+    domain null2 cache + sparse AVX2/AVX-512 20-residue `null2_by_domain_counts`, fast
+    deduplicated single-linkage clustering, and LPT work scheduling — cutting CPU `bck+domains`
+    from 500.3 to 160.1 thread-seconds (`3.12x` faster).
+  * **AVX2 SIMD float & filter engines:** native VEX AVX2 Forward/Backward/Decoding/OptAcc,
+    2-way AVX2 batched `forward_parser_pair` and `backward_parser_pair` (used on both CPU and
+    GPU-offloaded CPU survivors), 4-way wrap-free unrolled `ssv_pair_kernel`, compact interleaved
+    `VitNode2`, exact-bounded delayed-rescale `Bg::filter_score_fast`, lazy `FbProfile` post
+    tables (skipping unused tables on ~90% of models in `hmmscan`), and parallel output formatting.
+  * **GPU warp-cooperative kernels & streaming pipeline:** 32-lane warp-cooperative `k_sto_w`
+    with shared-memory domain buffers and coalesced `rft` emissions (`27x` faster per region than
+    v0.2.0's 1-thread kernel), 32x fewer FP64 `log`/`div` ops plus `ddv` hoisting and `bck_dd`
+    early-exit in `fwd_warp`/`bck_warp`, persistent streaming `Engine::post_stream` with
+    closed-loop GPU/CPU load balancing, single sequence-chunk upload and 3-stage overlapped group
+    preparation in `hmmscan`.
+* **C HMMER baseline:** C HMMER's `hmmsearch` used only about one core on average at `--cpu 16`
+  in these runs (`ps` showed 91% CPU on the EPYC node), so `--cpu 16` is its realistic speed on
+  this input, not an under-provisioned baseline. C HMMER times are single runs from the same
+  nodes; v0.2.0 and v0.3.0 were measured interleaved back-to-back on the same shared nodes.
 
 ## Parity with C HMMER 3.4
 

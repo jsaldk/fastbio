@@ -101,6 +101,50 @@ impl Bg {
         nullsc + (l as f32) * self.p1.ln() + ((1.0f64 - self.p1 as f64) as f32).ln()
     }
 
+    /// Fast f64 delayed-rescaling approximation of `filter_score()` (~16x fewer `ln()` calls).
+    /// Callers must fall back to exact `filter_score()` whenever the resulting bitscore is within
+    /// a safe margin of any P-value threshold or when the sequence survives to Forward.
+    pub fn filter_score_fast(&self, dsq: &[u8], l: usize) -> f32 {
+        assert!(l > 0, "filter_score_fast on empty sequence");
+        let t00 = self.ft[0][0] as f64;
+        let t01 = self.ft[0][1] as f64;
+        let t02 = self.ft[0][2] as f64;
+        let t10 = self.ft[1][0] as f64;
+        let t11 = self.ft[1][1] as f64;
+        let t12 = self.ft[1][2] as f64;
+        let x1 = unsafe { *dsq.get_unchecked(1) as usize };
+        let mut dp0 = self.eo[x1][0] as f64 * self.fpi[0] as f64;
+        let mut dp1 = self.eo[x1][1] as f64 * self.fpi[1] as f64;
+        let mut logsc = 0.0f64;
+        let mut cnt = 1u32;
+        for i in 2..=l {
+            let x = unsafe { *dsq.get_unchecked(i) as usize };
+            let e = unsafe { self.eo.get_unchecked(x) };
+            let n0 = (dp0 * t00 + dp1 * t10) * (e[0] as f64);
+            let n1 = (dp0 * t01 + dp1 * t11) * (e[1] as f64);
+            dp0 = n0;
+            dp1 = n1;
+            cnt += 1;
+            if cnt == 16 || dp0 > 1e100 || dp1 > 1e100 || (dp0 < 1e-100 && dp1 < 1e-100) {
+                let mx = if dp0 > dp1 { dp0 } else { dp1 };
+                if !(mx > 0.0 && mx.is_finite()) {
+                    return f32::NAN;
+                }
+                let inv = 1.0 / mx;
+                dp0 *= inv;
+                dp1 *= inv;
+                logsc += mx.ln();
+                cnt = 0;
+            }
+        }
+        let s = dp0 * t02 + dp1 * t12;
+        if !(s > 0.0 && s.is_finite()) {
+            return f32::NAN;
+        }
+        logsc += s.ln();
+        (logsc as f32) + (l as f32) * self.p1.ln() + ((1.0f64 - self.p1 as f64) as f32).ln()
+    }
+
     fn hmm_forward(&self, dsq: &[u8], l: usize) -> f32 {
         assert!(l > 0, "filter_score on empty sequence");
         let t = &self.ft;

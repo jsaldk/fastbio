@@ -10,7 +10,7 @@ cu13="${2:-${CUDA13_HOME:-/usr/local/cuda-13}}"
 cu12="${3:-${CUDA12_HOME:-/usr/local/cuda-12}}"
 mkdir -p "$out"
 src="$here/cuda/hmmer_fast_cuda.cu"
-common=(-O3 -std=c++17 -cudart static -Xcompiler -fPIC,-fvisibility=hidden -shared
+common=(-O3 -std=c++17 --fmad=false --threads 0 -cudart static -Xcompiler -fPIC,-fvisibility=hidden -shared
         -Xlinker --exclude-libs,ALL -Xcompiler -static-libstdc++,-static-libgcc --default-stream per-thread)
 "$cu13/bin/nvcc" "${common[@]}" \
   -gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 \

@@ -13,7 +13,7 @@
 use crate::bg::Bg;
 use crate::cuda::{gpu_table, Gpu, Job, ModelDesc, RegJob, FLAG_RANGE, FLAG_UNCERTAIN, GPU_MAX_P, VIT_OVERFLOW};
 use crate::easel::gumbel_surv;
-use crate::filter::{bits, MAX_TARGET_LEN};
+use crate::filter::{bits, gumbel_inv_bits, MAX_TARGET_LEN};
 use crate::domaindef::{region_list, NSAMPLES};
 use crate::fwdback::{length_moves, F4, OE, OLOOP, OMOVE};
 use crate::hmm::{MLAMBDA, MMU, VLAMBDA, VMU};
@@ -85,17 +85,15 @@ fn die(msg: String) -> ! {
 fn push_f4(blob: &mut Vec<u8>, v: &[F4]) -> i64 {
     let off = blob.len();
     debug_assert!(off % 16 == 0);
-    for f in v {
-        for x in f.0 {
-            blob.extend_from_slice(&x.to_le_bytes());
-        }
-    }
+    let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 16) };
+    blob.extend_from_slice(bytes);
     (off / 16) as i64
 }
 
 fn align16(blob: &mut Vec<u8>) {
-    while blob.len() % 16 != 0 {
-        blob.push(0);
+    let rem = blob.len() & 15;
+    if rem != 0 {
+        blob.resize(blob.len() + (16 - rem), 0);
     }
 }
 
@@ -118,21 +116,40 @@ fn push_warp_fb(blob: &mut Vec<u8>, q: usize, rfv: &[F4], tfv: &[F4]) -> (i32, i
     }
     let nx = rfv.len() / q;
     let off = blob.len();
-    for r in 0..8 + nx {
+    let nfloats = (8 + nx) * tw * 32;
+    let old = blob.len();
+    blob.resize(old + nfloats * 4, 0);
+    let dst = unsafe { std::slice::from_raw_parts_mut(blob.as_mut_ptr().add(old) as *mut f32, nfloats) };
+    let mut idx = 0usize;
+    for r in 0..7 {
         for c in 0..tw {
-            for lane in 0..32 {
-                let (z, b) = (lane / 8, lane % 8);
+            for z in 0..4 {
+                for b in 0..8 {
+                    let qq = b * tw + c;
+                    dst[idx] = if qq < q { unsafe { tfv.get_unchecked(7 * qq + r).0[z] } } else { 0.0 };
+                    idx += 1;
+                }
+            }
+        }
+    }
+    for c in 0..tw {
+        for z in 0..4 {
+            for b in 0..8 {
                 let qq = b * tw + c;
-                let v = if qq >= q {
-                    0.0
-                } else if r < 7 {
-                    tfv[7 * qq + r].0[z]
-                } else if r == 7 {
-                    tfv[7 * q + qq].0[z]
-                } else {
-                    rfv[(r - 8) * q + qq].0[z]
-                };
-                blob.extend_from_slice(&v.to_le_bytes());
+                dst[idx] = if qq < q { unsafe { tfv.get_unchecked(7 * q + qq).0[z] } } else { 0.0 };
+                idx += 1;
+            }
+        }
+    }
+    for x in 0..nx {
+        let base = x * q;
+        for c in 0..tw {
+            for z in 0..4 {
+                for b in 0..8 {
+                    let qq = b * tw + c;
+                    dst[idx] = if qq < q { unsafe { rfv.get_unchecked(base + qq).0[z] } } else { 0.0 };
+                    idx += 1;
+                }
             }
         }
     }
@@ -147,25 +164,31 @@ fn push_warp_vit(blob: &mut Vec<u8>, m: usize, trans: &[VitTrans], em: &[[i16; 3
     if tv > WARP_MAX_CELLS {
         return (0, 0, 0);
     }
-    let node = |c: usize, lane: usize| lane * tv + c + 1;
     let wvt = blob.len();
+    let nt_words = tv * 32 * 8;
+    blob.resize(wvt + nt_words * 2, 0);
+    let tdst = unsafe { std::slice::from_raw_parts_mut(blob.as_mut_ptr().add(wvt) as *mut i16, nt_words) };
+    let mut idx = 0usize;
     for c in 0..tv {
         for lane in 0..32 {
-            let k = node(c, lane);
+            let k = lane * tv + c + 1;
             let t = if k <= m { trans[k] } else { trans[0] };
-            let VitTrans { bm, mm, im, dm, md, mi, ii, dd } = t;
-            for w in [bm, mm, im, dm, md, mi, ii, dd] {
-                blob.extend_from_slice(&w.to_le_bytes());
-            }
+            tdst[idx] = t.bm; tdst[idx + 1] = t.mm; tdst[idx + 2] = t.im; tdst[idx + 3] = t.dm;
+            tdst[idx + 4] = t.md; tdst[idx + 5] = t.mi; tdst[idx + 6] = t.ii; tdst[idx + 7] = t.dd;
+            idx += 8;
         }
     }
     let wve = blob.len();
+    let ne_words = 32 * tv * 32;
+    blob.resize(wve + ne_words * 2, 0);
+    let edst = unsafe { std::slice::from_raw_parts_mut(blob.as_mut_ptr().add(wve) as *mut i16, ne_words) };
+    let mut eidx = 0usize;
     for x in 0..32 {
         for c in 0..tv {
             for lane in 0..32 {
-                let k = node(c, lane);
-                let v = if k <= m { em[k][x] } else { 0 };
-                blob.extend_from_slice(&v.to_le_bytes());
+                let k = lane * tv + c + 1;
+                edst[eidx] = if k <= m { unsafe { em.get_unchecked(k)[x] } } else { 0 };
+                eidx += 1;
             }
         }
     }
@@ -173,51 +196,101 @@ fn push_warp_vit(blob: &mut Vec<u8>, m: usize, trans: &[VitTrans], em: &[[i16; 3
     (tv as i32, wvt as i64, wve as i64)
 }
 
+/// Pre-packed host buffers for a model group (built in parallel on CPU threads, uploaded via DMA).
+pub struct PackedGroup {
+    tabs: Vec<u8>,
+    moff: Vec<i64>,
+    ps: Vec<i32>,
+    ssv_slot: Vec<Option<usize>>,
+    blob: Vec<u8>,
+    desc: Vec<ModelDesc>,
+    vit_gpu: Vec<bool>,
+    fb_gpu: Vec<bool>,
+}
+
 /// Build and upload the SSV tables and the bias/Viterbi/Forward profiles of a model group.
 pub fn upload_group(gpu: &Gpu, models: &[ModelCtx]) -> GpuGroup {
-    let mut tabs = Vec::new();
-    let mut moff = Vec::new();
-    let mut ps = Vec::new();
-    let mut ssv_slot = vec![None; models.len()];
-    for (g, c) in models.iter().enumerate() {
+    upload_group_par(gpu, models, 1, true)
+}
+
+pub fn upload_group_par(gpu: &Gpu, models: &[ModelCtx], threads: usize, need_regions: bool) -> GpuGroup {
+    let packed = pack_group(models, threads, need_regions);
+    upload_packed(gpu, &packed)
+}
+
+pub fn upload_packed(gpu: &Gpu, packed: &PackedGroup) -> GpuGroup {
+    if !packed.ps.is_empty() {
+        gpu.upload_models(&packed.tabs, &packed.moff, &packed.ps).unwrap_or_else(|e| die(format!("GPU model upload failed: {e}")));
+    }
+    gpu.upload_profiles(&packed.blob, &packed.desc).unwrap_or_else(|e| die(format!("GPU profile upload failed: {e}")));
+    GpuGroup {
+        n_ssv: packed.ps.len(),
+        ssv_slot: packed.ssv_slot.clone(),
+        vit_gpu: packed.vit_gpu.clone(),
+        fb_gpu: packed.fb_gpu.clone(),
+    }
+}
+
+/// Pack per-model GPU buffers in parallel across `threads` (pure CPU, safe to overlap with GPU work).
+pub fn pack_group(models: &[ModelCtx], threads: usize, need_regions: bool) -> PackedGroup {
+    let n = models.len();
+    struct PerModel {
+        ssv: Option<(Vec<u8>, i32)>,
+        blob: Vec<u8>,
+        desc: ModelDesc,
+        vit_gpu: bool,
+        fb_gpu: bool,
+        has_rft: bool,
+    }
+    let build_one = |c: &ModelCtx| -> PerModel {
         let (t, p) = gpu_table(&c.msv);
-        if p > GPU_MAX_P {
-            continue;
-        }
-        ssv_slot[g] = Some(ps.len());
-        moff.push(tabs.len() as i64);
-        tabs.extend_from_slice(&t);
-        ps.push(p);
-    }
-    if !ps.is_empty() {
-        gpu.upload_models(&tabs, &moff, &ps).unwrap_or_else(|e| die(format!("GPU model upload failed: {e}")));
-    }
-    let mut blob: Vec<u8> = Vec::new();
-    let mut desc = Vec::with_capacity(models.len());
-    let (mut vit_gpu, mut fb_gpu) = (Vec::with_capacity(models.len()), Vec::with_capacity(models.len()));
-    for c in models {
+        let ssv = if p <= GPU_MAX_P { Some((t, p)) } else { None };
         let fb = &c.fb;
         let vp = &c.vit;
-        let rfv = push_f4(&mut blob, &fb.rfv);
-        let tfv = push_f4(&mut blob, &fb.tfv);
-        let vtr = blob.len() as i64;
-        for t in &vp.trans {
-            let VitTrans { bm, mm, im, dm, md, mi, ii, dd } = *t;
-            for w in [bm, mm, im, dm, md, mi, ii, dd] {
-                blob.extend_from_slice(&w.to_le_bytes());
-            }
-        }
-        let vem = blob.len() as i64;
-        for row in &vp.em {
-            for w in row {
-                blob.extend_from_slice(&w.to_le_bytes());
-            }
-        }
-        align16(&mut blob);
+        let mut blob: Vec<u8> = Vec::with_capacity(fb.q * 32 * 40);
+        let fits_fb = fb.q.div_ceil(8) <= WARP_MAX_CELLS;
+        let fits_vit = c.m.div_ceil(32) <= WARP_MAX_CELLS;
+        let (rfv, tfv) = if !fits_fb || need_regions {
+            (push_f4(&mut blob, &fb.rfv), push_f4(&mut blob, &fb.tfv))
+        } else {
+            (0, 0)
+        };
+        let (vtr, vem) = if !fits_vit {
+            let vtr = blob.len() as i64;
+            let tbytes = unsafe { std::slice::from_raw_parts(vp.trans.as_ptr() as *const u8, vp.trans.len() * std::mem::size_of::<VitTrans>()) };
+            blob.extend_from_slice(tbytes);
+            let vem = blob.len() as i64;
+            let ebytes = unsafe { std::slice::from_raw_parts(vp.em.as_ptr() as *const u8, vp.em.len() * 64) };
+            blob.extend_from_slice(ebytes);
+            align16(&mut blob);
+            (vtr, vem)
+        } else {
+            (0, 0)
+        };
         let (tw, wfb) = push_warp_fb(&mut blob, fb.q, &fb.rfv, &fb.tfv);
         let (tv, wvt, wve) = push_warp_vit(&mut blob, c.m, &vp.trans, &vp.em);
-        vit_gpu.push(tv > 0);
-        fb_gpu.push(tw > 0);
+        let (rft, has_rft) = if need_regions && tw > 0 {
+            let off = blob.len();
+            let q = fb.q;
+            let nf = q * 4 * 20;
+            blob.resize(off + nf * 4, 0);
+            let dst = unsafe { std::slice::from_raw_parts_mut(blob.as_mut_ptr().add(off) as *mut f32, nf) };
+            let mut idx = 0usize;
+            let rfv_t = &fb.post().rfv_t;
+            for qq in 0..q {
+                let row = &rfv_t[qq * 20..qq * 20 + 20];
+                for z in 0..4 {
+                    for x in 0..20 {
+                        dst[idx] = row[x].0[z];
+                        idx += 1;
+                    }
+                }
+            }
+            align16(&mut blob);
+            ((off / 4) as i64, true)
+        } else {
+            (0, false)
+        };
         let mut bg = Bg::new();
         bg.set_filter(c.m, &c.gm.compo);
         let mut eo = [0f32; 58];
@@ -225,7 +298,7 @@ pub fn upload_group(gpu: &Gpu, models: &[ModelCtx]) -> GpuGroup {
             eo[2 * x] = bg.eo[x][0];
             eo[2 * x + 1] = bg.eo[x][1];
         }
-        desc.push(ModelDesc {
+        let desc = ModelDesc {
             m: c.m as i32,
             q: fb.q as i32,
             rfv,
@@ -245,10 +318,67 @@ pub fn upload_group(gpu: &Gpu, models: &[ModelCtx]) -> GpuGroup {
             wfb,
             wvt,
             wve,
+            rft,
+        };
+        PerModel { ssv, blob, desc, vit_gpu: tv > 0, fb_gpu: tw > 0, has_rft }
+    };
+
+    let items: Vec<PerModel> = if threads <= 1 || n < 8 {
+        models.iter().map(build_one).collect()
+    } else {
+        let next = AtomicUsize::new(0);
+        let slots: Vec<Mutex<Option<PerModel>>> = (0..n).map(|_| Mutex::new(None)).collect();
+        std::thread::scope(|sc| {
+            for _ in 0..threads.min(n) {
+                sc.spawn(|| loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    *slots[i].lock().unwrap() = Some(build_one(&models[i]));
+                });
+            }
         });
+        slots.into_iter().map(|s| s.into_inner().unwrap().unwrap()).collect()
+    };
+
+    let tab_tot: usize = items.iter().filter_map(|x| x.ssv.as_ref().map(|v| v.0.len())).sum();
+    let blob_tot: usize = items.iter().map(|x| x.blob.len()).sum();
+    let mut tabs = Vec::with_capacity(tab_tot);
+    let mut moff = Vec::with_capacity(n);
+    let mut ps = Vec::with_capacity(n);
+    let mut ssv_slot = vec![None; n];
+    let mut blob = Vec::with_capacity(blob_tot);
+    let mut desc = Vec::with_capacity(n);
+    let mut vit_gpu = Vec::with_capacity(n);
+    let mut fb_gpu = Vec::with_capacity(n);
+
+    for (g, mut pm) in items.into_iter().enumerate() {
+        if let Some((t, p)) = pm.ssv {
+            ssv_slot[g] = Some(ps.len());
+            moff.push(tabs.len() as i64);
+            tabs.extend_from_slice(&t);
+            ps.push(p);
+        }
+        let base = blob.len() as i64;
+        debug_assert!(base % 16 == 0);
+        pm.desc.rfv += base / 16;
+        pm.desc.tfv += base / 16;
+        pm.desc.vtr += base;
+        pm.desc.vem += base;
+        pm.desc.wfb += base / 4;
+        pm.desc.wvt += base;
+        pm.desc.wve += base;
+        if pm.has_rft {
+            pm.desc.rft += base / 4;
+        }
+        blob.extend_from_slice(&pm.blob);
+        desc.push(pm.desc);
+        vit_gpu.push(pm.vit_gpu);
+        fb_gpu.push(pm.fb_gpu);
     }
-    gpu.upload_profiles(&blob, &desc).unwrap_or_else(|e| die(format!("GPU profile upload failed: {e}")));
-    GpuGroup { n_ssv: ps.len(), ssv_slot, vit_gpu, fb_gpu }
+
+    PackedGroup { tabs, moff, ps, ssv_slot, blob, desc, vit_gpu, fb_gpu }
 }
 
 /// Per-sequence, length-only quantities (all computed with the CPU's own functions).
@@ -279,9 +409,31 @@ struct Cand {
     filtersc: f32,
 }
 
+/// Upload a sequence batch to the GPU once (used by hmmscan across all model groups).
+pub fn upload_seqs(gpu: &Gpu, batch: &SeqBatch) {
+    let soff: Vec<i64> = batch.off.iter().map(|&o| o as i64).collect();
+    let slen: Vec<i32> = batch.len.iter().map(|&l| l as i32).collect();
+    gpu.set_seqs(&batch.dsq, &soff, &slen).unwrap_or_else(|e| die(format!("GPU sequence upload failed: {e}")));
+}
+
 /// Run the cascade for every (model, sequence) pair of the group x batch.
 #[allow(clippy::too_many_arguments)]
 pub fn cascade(gpu: &Gpu, grp: &GpuGroup, isa: Isa, threads: usize, models: &[ModelCtx], cfgs: &[PliConfig], batch: &SeqBatch) -> CascadeOut {
+    cascade_opts(gpu, grp, isa, threads, models, cfgs, batch, true, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cascade_opts(
+    gpu: &Gpu,
+    grp: &GpuGroup,
+    isa: Isa,
+    threads: usize,
+    models: &[ModelCtx],
+    cfgs: &[PliConfig],
+    batch: &SeqBatch,
+    do_upload_seqs: bool,
+    allow_regions: bool,
+) -> CascadeOut {
     let g_n = models.len();
     let s_n = batch.n();
     let fail = |what: &str, e: String| -> ! { die(format!("GPU {what} failed: {e}")) };
@@ -304,9 +456,9 @@ pub fn cascade(gpu: &Gpu, grp: &GpuGroup, isa: Isa, threads: usize, models: &[Mo
         }
     }
     let sc: Vec<SeqConst> = batch.len.iter().map(|&l| seq_const(l)).collect();
-    let soff: Vec<i64> = batch.off.iter().map(|&o| o as i64).collect();
-    let slen: Vec<i32> = batch.len.iter().map(|&l| l as i32).collect();
-    gpu.set_seqs(&batch.dsq, &soff, &slen).unwrap_or_else(|e| fail("sequence upload", e));
+    if do_upload_seqs {
+        upload_seqs(gpu, batch);
+    }
 
     // 1. SSV on the GPU
     let mut xe = vec![0i16; grp.n_ssv * s_n];
@@ -331,6 +483,14 @@ pub fn cascade(gpu: &Gpu, grp: &GpuGroup, isa: Isa, threads: usize, models: &[Mo
                 let cfg = &cfgs[g];
                 let mmu = c.gm.evparam[MMU] as f64;
                 let mlambda = c.gm.evparam[MLAMBDA] as f64;
+                let mf1_bits = gumbel_inv_bits(cfg.f1, mmu, mlambda);
+                let mf1_nats_lo: f32 = if mf1_bits.is_finite() {
+                    (mf1_bits * std::f64::consts::LN_2 - 0.01) as f32
+                } else if mf1_bits.is_sign_negative() {
+                    f32::NEG_INFINITY
+                } else {
+                    f32::INFINITY
+                };
                 let (mut bias, mut vit, mut surv, mut npass) = (Vec::new(), Vec::new(), Vec::new(), 0u64);
                 for s in 0..s_n {
                     let l = batch.len[s];
@@ -343,6 +503,9 @@ pub fn cascade(gpu: &Gpu, grp: &GpuGroup, isa: Isa, threads: usize, models: &[Mo
                         None => c.msv.score(isa, dsq, l),
                     };
                     let nullsc = sc[s].nullsc;
+                    if usc - nullsc < mf1_nats_lo {
+                        continue;
+                    }
                     let p = gumbel_surv(bits(usc, nullsc) as f64, mmu, mlambda);
                     if p > cfg.f1 {
                         continue;
@@ -554,40 +717,94 @@ pub fn cascade(gpu: &Gpu, grp: &GpuGroup, isa: Isa, threads: usize, models: &[Mo
         crate::prof::add(crate::prof::BCK, t, jobs.len() as u64);
     }
     // 7. trace ensembles of the multidomain regions (domain definition's sampling step)
-    if gpu_regions_enabled() {
+    if allow_regions && gpu_regions_share() > 0.0 {
         let t = crate::prof::start();
-        region_ensembles(gpu, grp, models, cfgs, batch, &mut out);
+        region_ensembles(gpu, grp, models, cfgs, batch, &mut out, gpu_regions_share());
         crate::prof::add(crate::prof::GPU_REG, t, out.ens.len() as u64);
     }
     out.surv.sort_by_key(|v| (v.g, v.s));
     out
 }
 
-/// Share of the Forward-stage work (permille) the cascade hands to the CPU post stage. The
-/// driver adapts it with `balance()` so that the cascade of batch k+1 (GPU) and the post stage
-/// of batch k (CPU threads) take about as long: when the GPU stages are latency-bound (few
-/// comparisons per launch, e.g. hmmscan's small model groups) the CPU threads would otherwise
-/// sit idle. The split changes only where a comparison is computed: both paths give the same
-/// bits, so the output does not depend on it. HMMER_FAST_GPU_CPU_SHARE=<0..1> fixes it.
+/// Share of the Forward-stage work (permille) the cascade hands to the CPU post stage,
+/// and share of multidomain regions (permille) offloaded to the GPU warp-cooperative kernel.
 static CPU_SHARE: AtomicU32 = AtomicU32::new(0);
+static REG_SHARE: AtomicU32 = AtomicU32::new(500);
 
 fn fixed_share() -> Option<f64> {
     static V: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("HMMER_FAST_GPU_CPU_SHARE").ok().and_then(|v| v.parse::<f64>().ok()).map(|x| x.clamp(0.0, 1.0)))
 }
 
+fn fixed_reg_share() -> Option<f64> {
+    static V: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("HMMER_FAST_GPU_REGIONS").ok().map(|v| {
+            if v == "0" {
+                0.0
+            } else if v == "1" {
+                1.0
+            } else {
+                v.parse::<f64>().unwrap_or(1.0).clamp(0.0, 1.0)
+            }
+        })
+    })
+}
+
 fn cpu_share() -> f64 {
     fixed_share().unwrap_or_else(|| CPU_SHARE.load(Ordering::Relaxed) as f64 / 1000.0)
 }
 
-/// Feed back one pipeline step: wall seconds of the cascade and of the overlapping post stage.
-pub fn balance(t_cascade: f64, t_post: f64) {
-    if fixed_share().is_some() || t_cascade < 0.01 || t_post < 0.01 {
-        return; // pipeline fill / drain: nothing overlapped
+fn gpu_regions_share() -> f64 {
+    fixed_reg_share().unwrap_or_else(|| REG_SHARE.load(Ordering::Relaxed) as f64 / 1000.0)
+}
+
+/// Smooth transition between model groups in hmmsearch: keep learned GPU/CPU balance
+/// instead of hard-resetting REG_SHARE to 1.0 (which forced every group to re-learn from scratch).
+pub fn reset_balance_for_group() {
+    // Only clamp extreme CPU_SHARE softly so a hit-heavy group never starts starved on CPU.
+    let cs = CPU_SHARE.load(Ordering::Relaxed);
+    if cs > 600 {
+        CPU_SHARE.store(600, Ordering::Relaxed);
     }
-    let s = CPU_SHARE.load(Ordering::Relaxed) as f64 / 1000.0;
-    let s = (s + 0.5 * (t_cascade - t_post) / (t_cascade + t_post)).clamp(0.0, 1.0);
-    CPU_SHARE.store((s * 1000.0).round() as u32, Ordering::Relaxed);
+}
+
+/// Feed back one pipeline step: wall seconds of the cascade and of the overlapping post stage.
+/// Two-knob damped balance:
+///   - when CPU post is slower (`diff < 0`): pull Forward back to GPU (`CPU_SHARE -> 0`),
+///     then push multidomain regions to GPU (`REG_SHARE -> 1`);
+///   - when GPU cascade is slower (`diff > 0`): pull regions back to CPU (`REG_SHARE -> 0`),
+///     then push Forward to CPU (`CPU_SHARE -> 1`).
+pub fn balance(t_cascade: f64, t_post: f64) {
+    if t_cascade < 0.005 || t_post < 0.005 {
+        return;
+    }
+    let diff = (t_cascade - t_post) / (t_cascade + t_post);
+    if diff < 0.0 {
+        let mut cs = CPU_SHARE.load(Ordering::Relaxed) as f64 / 1000.0;
+        let mut rs = REG_SHARE.load(Ordering::Relaxed) as f64 / 1000.0;
+        let step = -diff;
+        if fixed_share().is_none() && cs > 0.0 {
+            cs = (cs - 0.85 * step).clamp(0.0, 1.0);
+            CPU_SHARE.store((cs * 1000.0).round() as u32, Ordering::Relaxed);
+        }
+        if fixed_reg_share().is_none() && cs < 0.10 {
+            rs = (rs + 0.65 * step).clamp(0.0, 1.0);
+            REG_SHARE.store((rs * 1000.0).round() as u32, Ordering::Relaxed);
+        }
+    } else {
+        let mut cs = CPU_SHARE.load(Ordering::Relaxed) as f64 / 1000.0;
+        let mut rs = REG_SHARE.load(Ordering::Relaxed) as f64 / 1000.0;
+        let step = diff;
+        if fixed_reg_share().is_none() && rs > 0.0 {
+            rs = (rs - 0.70 * step).clamp(0.0, 1.0);
+            REG_SHARE.store((rs * 1000.0).round() as u32, Ordering::Relaxed);
+        }
+        if fixed_share().is_none() && rs < 0.25 {
+            cs = (cs + 0.65 * step).clamp(0.0, 1.0);
+            CPU_SHARE.store((cs * 1000.0).round() as u32, Ordering::Relaxed);
+        }
+    }
 }
 
 /// The current CPU share (for the stage profile).
@@ -618,19 +835,28 @@ fn cpu_pick(cands: &[Cand], frac: f64, models: &[ModelCtx], batch: &SeqBatch) ->
     pick
 }
 
-/// HMMER_FAST_GPU_REGIONS=1 samples the region trace ensembles on the GPU (off by default: the
-/// traceback is one serial, memory-latency-bound chain per region, which the CPU threads run faster).
-fn gpu_regions_enabled() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("HMMER_FAST_GPU_REGIONS").map_or(false, |v| v != "0"))
+/// Max multidomain region length offloaded to GPU warp-cooperative traceback (keeps long
+/// serial stragglers on the fast CPU cores). HMMER_FAST_GPU_REG_MAXL overrides.
+fn gpu_reg_max_len() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("HMMER_FAST_GPU_REG_MAXL").ok().and_then(|v| v.parse().ok()).unwrap_or(1024))
 }
 
-/// Sample the trace ensembles of the GPU-decoded survivors' multidomain regions on the GPU.
-/// Regions the GPU cannot take (or flags) stay with the CPU post stage.
-fn region_ensembles(gpu: &Gpu, grp: &GpuGroup, models: &[ModelCtx], cfgs: &[PliConfig], batch: &SeqBatch, out: &mut CascadeOut) {
+/// Sample the trace ensembles of up to `share` of the GPU-decoded survivors' multidomain regions
+/// on the GPU (shortest regions first, capped at `gpu_reg_max_len()`). Remaining regions stay
+/// with the CPU post stage; both paths produce bit-identical results.
+fn region_ensembles(
+    gpu: &Gpu,
+    grp: &GpuGroup,
+    models: &[ModelCtx],
+    cfgs: &[PliConfig],
+    batch: &SeqBatch,
+    out: &mut CascadeOut,
+    share: f64,
+) {
     let x0 = crate::easel::Randomness::new_fast(cfgs[0].seed).state();
-    let mut jobs: Vec<RegJob> = Vec::new();
-    let mut owner: Vec<usize> = Vec::new();
+    let max_lr = gpu_reg_max_len();
+    let mut cands: Vec<(RegJob, usize)> = Vec::new();
     for (si, sv) in out.surv.iter().enumerate() {
         let Some(o) = sv.dd else { continue };
         let g = sv.g as usize;
@@ -644,16 +870,37 @@ fn region_ensembles(gpu: &Gpu, grp: &GpuGroup, models: &[ModelCtx], cfgs: &[PliC
         let (pmove, ploop) = length_moves(1.0, l);
         for (i, j, multi) in region_list(&dd[..n], &dd[n..2 * n], &dd[2 * n..], l) {
             let lr = j - i + 1;
-            if !multi || lr >= u16::MAX as usize {
+            if !multi || lr > max_lr || lr >= u16::MAX as usize {
                 continue;
             }
             let cap = (NSAMPLES * (4 + lr / 40)).min(NSAMPLES * 64) as i32;
-            jobs.push(RegJob { model: g as i32, seq: sv.s as i32, ireg: i as i32, lr: lr as i32, f: [pmove, ploop, 0.5, 0.5], x0, cap });
-            owner.push(si);
+            cands.push((RegJob { model: g as i32, seq: sv.s as i32, ireg: i as i32, lr: lr as i32, f: [pmove, ploop, 0.5, 0.5], x0, cap }, si));
         }
     }
-    if jobs.is_empty() {
+    if cands.is_empty() {
         return;
+    }
+    // Select shortest regions first up to `share` of candidate work (preserves per-survivor region order).
+    let take_n = ((cands.len() as f64) * share).round() as usize;
+    if take_n == 0 {
+        return;
+    }
+    let mut keep = vec![true; cands.len()];
+    if take_n < cands.len() {
+        let mut ord: Vec<usize> = (0..cands.len()).collect();
+        ord.sort_unstable_by_key(|&k| cands[k].0.lr);
+        keep.fill(false);
+        for &k in &ord[..take_n] {
+            keep[k] = true;
+        }
+    }
+    let mut jobs: Vec<RegJob> = Vec::with_capacity(take_n);
+    let mut owner: Vec<usize> = Vec::with_capacity(take_n);
+    for (k, (jb, si)) in cands.into_iter().enumerate() {
+        if keep[k] {
+            jobs.push(jb);
+            owner.push(si);
+        }
     }
     let total: usize = jobs.iter().map(|j| j.lr as usize).sum();
     let mut n2 = vec![0f32; total];

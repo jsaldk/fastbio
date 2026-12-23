@@ -18,6 +18,7 @@ pub extern "C" fn hmmer_fast_version() -> *const c_char {
 /// `argv` must point to `argc` valid NUL-terminated strings.
 #[no_mangle]
 pub unsafe extern "C" fn hmmer_fast_main(argc: c_int, argv: *const *const c_char) -> c_int {
+    crate::simd::hmmer_fp_init();
     if argc < 1 || argv.is_null() {
         return 1;
     }

@@ -57,8 +57,10 @@ pub struct ModelDesc {
     /// byte offsets of the warp Viterbi transitions (int4 [c][lane]) and emissions (i16 [x][c][lane])
     pub wvt: i64,
     pub wve: i64,
+    /// float offset of coalesced canonical emissions rft[(q*4 + z)*20 + x] for k_sto_w (0 if absent)
+    pub rft: i64,
 }
-const _: () = assert!(std::mem::size_of::<ModelDesc>() == 344);
+const _: () = assert!(std::mem::size_of::<ModelDesc>() == 352);
 
 /// One (model, sequence) comparison for a GPU pipeline kernel (layout shared with HfJob).
 #[repr(C)]
@@ -95,7 +97,7 @@ pub const FLAG_RANGE: i32 = 2;
 pub const VIT_OVERFLOW: i32 = 0x7fff_ffff;
 
 /// C ABI version this binary expects from the backend.
-const ABI: c_int = 4;
+const ABI: c_int = 5;
 /// Largest model table width (P) the GPU kernel supports (32 lanes x 48 cells).
 pub const GPU_MAX_P: i32 = 1536;
 

@@ -144,7 +144,167 @@ fn simd_kernels_match_scalar_references() {
             for j in 0..seqs.len() {
                 assert_eq!(out[j].to_bits(), ref_vit[j].to_bits(), "Viterbi: {} M={m} seq {j}", isa.name());
             }
+            if msv::ssv_pair_supported(&ctx.msv, isa) {
+                for j in (0..seqs.len()).step_by(2) {
+                    let (d0, d1) = (&seqs[j], &seqs[j + 1]);
+                    let (x0, x1) = msv::ssv_xe_pair(&ctx.msv, isa, d0, d0.len() - 2, d1, d1.len() - 2);
+                    assert_eq!(x0, ref_xe[j], "SSV pair[0]: {} M={m} seq {j}", isa.name());
+                    assert_eq!(x1, ref_xe[j + 1], "SSV pair[1]: {} M={m} seq {}", isa.name(), j + 1);
+                }
+            }
         }
     }
     assert!(ncmp > 0);
+}
+
+#[test]
+fn v03_fwd_bck_pair_bias_and_stotrace_bit_identical() {
+    use hmmer_fast::alphabet::KP;
+    use hmmer_fast::bg::Bg;
+    use hmmer_fast::easel::Randomness;
+    use hmmer_fast::fwdback::{backward, backward_parser_pair, forward, forward_parser_pair, Omx, F4};
+    use hmmer_fast::null2::{null2_by_domain_counts, null2_by_trace};
+    use hmmer_fast::stotrace::{stochastic_trace, stochastic_trace_onthefly, ECache};
+    use hmmer_fast::trace::{Trace, T_B, T_E};
+
+    hmmer_fast::simd::hmmer_fp_init();
+    let mut r = Rng(0x243f6a8885a308d3);
+    for &m in &[17usize, 64, 129, 250] {
+        let text = random_hmm(&mut r, m);
+        let mut rdr = HmmReader::new(std::io::Cursor::new(text.into_bytes()), "rand.hmm");
+        let hmm = rdr.read().unwrap().unwrap();
+        let ctx = ModelCtx::new(0, &hmm, Isa::Avx2);
+
+        // 1. Bg::filter_score_fast error bound vs exact filter_score
+        let mut bg = Bg::new();
+        bg.set_filter(ctx.m, &ctx.gm.compo);
+        for &(len, lowc) in &[(12, false), (180, false), (450, true), (900, false)] {
+            let dsq = random_seq(&mut r, len, lowc);
+            bg.set_length(len);
+            let exact = bg.filter_score(&dsq, len);
+            let approx = bg.filter_score_fast(&dsq, len);
+            let err = (len as f32) * 1e-4 + 1e-3;
+            assert!(
+                approx.is_finite() && (exact - approx).abs() <= err,
+                "filter_score_fast bound violated M={m} L={len}: exact={exact} approx={approx} err={err}"
+            );
+        }
+
+        // 2. 2-way AVX2 forward_parser_pair & backward_parser_pair bit-identical to 1-way
+        let mut fb = ctx.fb.clone();
+        let mut dpf2 = Vec::new();
+        for &(l0, l1) in &[(300usize, 300usize), (410, 175), (95, 17)] {
+            let d0 = random_seq(&mut r, l0, false);
+            let d1 = random_seq(&mut r, l1, false);
+            let (mut f0_ref, mut f1_ref) = (Omx::default(), Omx::default());
+            let (mut b0_ref, mut b1_ref) = (Omx::default(), Omx::default());
+            fb.reconfig_length(l0);
+            let sc0_ref = forward(false, &d0, l0, &fb, &mut f0_ref);
+            let bsc0_ref = backward(false, &d0, l0, &fb, &f0_ref, &mut b0_ref);
+            fb.reconfig_length(l1);
+            let sc1_ref = forward(false, &d1, l1, &fb, &mut f1_ref);
+            let bsc1_ref = backward(false, &d1, l1, &fb, &f1_ref, &mut b1_ref);
+
+            let (mut f0_2, mut f1_2) = (Omx::default(), Omx::default());
+            let (mut b0_2, mut b1_2) = (Omx::default(), Omx::default());
+            let (sc0_2, sc1_2) = forward_parser_pair(&d0, l0, &d1, l1, &mut fb, &mut f0_2, &mut f1_2, &mut dpf2);
+            assert_eq!(sc0_2.to_bits(), sc0_ref.to_bits(), "fwd_pair sc0 M={m} L=({l0},{l1})");
+            assert_eq!(sc1_2.to_bits(), sc1_ref.to_bits(), "fwd_pair sc1 M={m} L=({l0},{l1})");
+            assert_eq!(
+                f0_2.xmx[..(l0 + 1) * 6].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                f0_ref.xmx[..(l0 + 1) * 6].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "fwd_pair xmx0 M={m}"
+            );
+            assert_eq!(
+                f1_2.xmx[..(l1 + 1) * 6].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                f1_ref.xmx[..(l1 + 1) * 6].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "fwd_pair xmx1 M={m}"
+            );
+
+            let (bsc0_2, bsc1_2) = backward_parser_pair(&d0, l0, &d1, l1, &mut fb, &f0_2, &f1_2, &mut b0_2, &mut b1_2, &mut dpf2);
+            assert_eq!(bsc0_2.to_bits(), bsc0_ref.to_bits(), "bck_pair sc0 M={m} L=({l0},{l1})");
+            assert_eq!(bsc1_2.to_bits(), bsc1_ref.to_bits(), "bck_pair sc1 M={m} L=({l0},{l1})");
+            assert_eq!(
+                b0_2.xmx[..(l0 + 1) * 6].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                b0_ref.xmx[..(l0 + 1) * 6].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "bck_pair xmx0 M={m}"
+            );
+            assert_eq!(
+                b1_2.xmx[..(l1 + 1) * 6].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                b1_ref.xmx[..(l1 + 1) * 6].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "bck_pair xmx1 M={m}"
+            );
+        }
+
+        // 3. stochastic_trace_onthefly + null2_by_domain_counts bit-identical to stochastic_trace + null2_by_trace
+        let l = 180usize;
+        let dsq = random_seq(&mut r, l, false);
+        fb.reconfig_multihit(l);
+        let mut oxf = Omx::default();
+        forward(true, &dsq, l, &fb, &mut oxf);
+        let mut rng_ref = Randomness::new_fast(42);
+        let mut rng_otf = Randomness::new_fast(42);
+        let mut ec_ref = ECache::default();
+        let mut ec_otf = ECache::default();
+        ec_ref.reset(l);
+        ec_otf.reset(l);
+        let mut tr = Trace::default();
+        let mut wrk = Omx::default();
+        let mut doms = Vec::new();
+        let mut pairs = Vec::new();
+        let mut m_slots = vec![F4::ZERO; fb.q];
+        let mut bits = vec![0u64; fb.q.div_ceil(64)];
+        for sample in 0..25 {
+            tr.reuse();
+            stochastic_trace(&mut rng_ref, l, &fb, &oxf, &mut tr, &mut ec_ref);
+            tr.index();
+            let mut ref_n2s: Vec<[f32; KP]> = Vec::new();
+            let mut zb = 0usize;
+            for d in 0..tr.ndom {
+                while tr.st[zb] != T_B {
+                    zb += 1;
+                }
+                let mut ze = zb + 1;
+                while tr.st[ze] != T_E {
+                    ze += 1;
+                }
+                let mut n2 = [0f32; KP];
+                null2_by_trace(&fb, &tr, zb, ze, &mut wrk, &mut n2);
+                ref_n2s.push(n2);
+                zb = ze + 1;
+                let _ = d;
+            }
+            let mut otf_n2s: Vec<[f32; KP]> = Vec::new();
+            stochastic_trace_onthefly(&mut rng_otf, l, &fb, &oxf, &mut ec_otf, &mut doms, &mut pairs, |_dom, ps, ld, _h| {
+                let mut n2 = [0f32; KP];
+                null2_by_domain_counts(&fb, ps, ld, true, &mut m_slots, &mut bits, &mut n2);
+                otf_n2s.push(n2);
+            });
+            // onthefly walks backward, so reverse domain lists to compare against forward Trace order
+            otf_n2s.reverse();
+            assert_eq!(doms.len(), tr.ndom, "domain count mismatch M={m} sample={sample}");
+            for (d, (dom, (rn, on))) in doms.iter().rev().zip(ref_n2s.iter().zip(&otf_n2s)).enumerate() {
+                assert_eq!(dom.sqfrom, tr.sqfrom[d]);
+                assert_eq!(dom.sqto, tr.sqto[d]);
+                assert_eq!(dom.hmmfrom, tr.hmmfrom[d]);
+                assert_eq!(dom.hmmto, tr.hmmto[d]);
+                for x in 0..KP {
+                    assert_eq!(on[x].to_bits(), rn[x].to_bits(), "null2 M={m} sample={sample} dom={d} x={x}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn malformed_inputs_fail_fast() {
+    // Malformed HMM header must return Err without panicking.
+    let bad_hmm = b"NOT_A_HMMER_FILE\nNAME broken\n//\n";
+    let mut rdr = HmmReader::new(std::io::Cursor::new(&bad_hmm[..]), "bad.hmm");
+    assert!(rdr.read().is_err(), "expected Err on malformed HMM header");
+
+    // Truncated HMM model must return Err.
+    let trunc_hmm = b"HMMER3/f [3.4 | Aug 2023]\nNAME trunc\nLENG 5\nALPH amino\nHMM A C D\n";
+    let mut rdr2 = HmmReader::new(std::io::Cursor::new(&trunc_hmm[..]), "trunc.hmm");
+    assert!(rdr2.read().is_err(), "expected Err on truncated HMM");
 }

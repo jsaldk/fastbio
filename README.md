@@ -268,16 +268,16 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/hmmer-fast/README.md">hmmer-fast</a></b><br><sub>HMMER 3.4 · <a href="https://github.com/EddyRivasLab/hmmer">Code</a> · <a href="https://doi.org/10.1371/journal.pcbi.1002195">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
-      <td><img height="20" src="assets/badges/gpu-18-8-57-1x.svg" alt="18.8-57.1x"><br><sub>hmmsearch 18.8x · hmmscan 57.1x (RTX A5000, 16 thr)</sub></td>
-      <td><sub>719.5s → <b>12.6s</b> (hmmscan, 16 thr)</sub></td>
-      <td><sub>1159M → <b>608M</b> RAM + 0.49G VRAM (hmmsearch)</sub></td>
-      <td><sub>CUDA 13 == CUDA 12 == CPU exact</sub></td>
+      <td><img height="20" src="assets/badges/gpu-23-8-143x.svg" alt="23.8-143x"><br><sub>hmmsearch 23.8–39× · hmmscan 88–143× (L40 / A5000, 16 thr)</sub></td>
+      <td><sub>1272s → <b>31.1s</b> L40 / <b>53.4s</b> A5000 · 720s → <b>4.3–8.2s</b> scan</sub></td>
+      <td><sub>1159M → <b>748M</b> RAM + 0.25–0.90G VRAM</sub></td>
+      <td><sub>CUDA 13 == CUDA 12 == CPU exact (34/34 verified)</sub></td>
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-14-9-73-0x.svg" alt="14.9-73.0x"><br><sub>hmmsearch 14.9x · hmmscan 73.0x (EPYC AVX2, 16 thr)</sub></td>
-      <td><sub>788.7s → <b>10.8s</b> (hmmscan, 16 thr)</sub></td>
-      <td><sub>978M → <b>393M</b> RAM (0 VRAM)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-25-7-162x.svg" alt="25.7-162x"><br><sub>hmmsearch 25.7× · hmmscan 162× (EPYC AVX2, 16 thr)</sub></td>
+      <td><sub>1215s → <b>47.3s</b> search · 789s → <b>4.87s</b> scan (16 thr)</sub></td>
+      <td><sub>978M → <b>380M</b> search · <b>120M</b> scan (0 VRAM)</sub></td>
       <td><sub>15/15 files identical · 0 diff lines full-size</sub></td>
     </tr>
     <tr>

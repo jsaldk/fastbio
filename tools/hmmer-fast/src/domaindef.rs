@@ -2,14 +2,14 @@
 //! P7_SPENSEMBLE segment-pair clustering of p7_spensemble.c and esl_cluster single linkage).
 
 use crate::alidisplay::{alidisplay_create, SeqInfo};
-use crate::alphabet::KP;
+use crate::alphabet::{K, KP};
 use crate::decoding::{decoding, domain_decoding};
 use crate::easel::Randomness;
-use crate::fwdback::{backward, forward, FbProfile, Omx};
-use crate::null2::{null2_by_expectation, null2_by_trace};
+use crate::fwdback::{backward, forward, FbProfile, Omx, F4};
+use crate::null2::{null2_by_domain_counts, null2_by_expectation};
 use crate::optacc::{oa_trace, optimal_accuracy};
 use crate::profile::Profile;
-use crate::stotrace::{stochastic_trace, ECache};
+use crate::stotrace::{stochastic_trace_onthefly, ECache, SampledDom};
 use crate::trace::Trace;
 use crate::types::Domain;
 
@@ -25,15 +25,33 @@ pub struct SpCoord {
     pub prob: f32,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct SpFast {
+    i: i32,
+    j: i32,
+    k: i32,
+    m: i32,
+    lsq: i32,
+    lhmm: i32,
+    d1: i32,
+    d2: i32,
+    uid: u32,
+}
+
 #[derive(Debug, Default)]
 pub struct SpEnsemble {
     pub nsamples: i32,
     pub sp: Vec<SpCoord>,
+    fast: Vec<SpFast>,
     workspace: Vec<usize>,
     pub assignment: Vec<i32>,
     pub nc: usize,
     epc: Vec<i32>,
     pub sigc: Vec<SpCoord>,
+    uid_map: Vec<(u64, u32)>,
+    seen_uid: Vec<bool>,
+    cl_off: Vec<usize>,
+    cl_mem: Vec<usize>,
 }
 
 const MIN_OVERLAP: f32 = 0.8;
@@ -42,28 +60,28 @@ const MAX_DIAGDIFF: i32 = 4;
 const MIN_POSTERIOR: f32 = 0.25;
 const MIN_ENDPOINTP: f32 = 0.02;
 
-fn link_spsamples(h1: &SpCoord, h2: &SpCoord) -> bool {
+#[inline(always)]
+fn link_fast(h1: &SpFast, h2: &SpFast) -> bool {
+    if (h1.d1 - h2.d1).abs() > MAX_DIAGDIFF && (h1.d2 - h2.d2).abs() > MAX_DIAGDIFF {
+        return false;
+    }
     let nov = h1.j.min(h2.j) - h1.i.max(h2.i) + 1;
-    let n = if OF_SMALLER { (h1.j - h1.i + 1).min(h2.j - h2.i + 1) } else { (h1.j - h1.i + 1).max(h2.j - h2.i + 1) };
-    if (nov as f32) / (n as f32) < MIN_OVERLAP {
+    if nov <= 0 {
         return false;
     }
-    let nov = h1.m.min(h2.m) - h1.k.max(h2.k);
-    let n = if OF_SMALLER { (h1.m - h1.k + 1).min(h2.m - h2.k + 1) } else { (h1.m - h1.k + 1).max(h2.m - h2.k + 1) };
-    if (nov as f32) / (n as f32) < MIN_OVERLAP {
+    let n = if OF_SMALLER { h1.lsq.min(h2.lsq) } else { h1.lsq.max(h2.lsq) };
+    if nov * 5 < n * 4 || (nov as f32) / (n as f32) < MIN_OVERLAP {
         return false;
     }
-    let d1 = h1.i - h1.k;
-    let d2 = h2.i - h2.k;
-    if (d1 - d2).abs() <= MAX_DIAGDIFF {
-        return true;
+    let nov2 = h1.m.min(h2.m) - h1.k.max(h2.k);
+    if nov2 <= 0 {
+        return false;
     }
-    let d1 = h1.j - h1.m;
-    let d2 = h2.j - h2.m;
-    if (d1 - d2).abs() <= MAX_DIAGDIFF {
-        return true;
+    let n2 = if OF_SMALLER { h1.lhmm.min(h2.lhmm) } else { h1.lhmm.max(h2.lhmm) };
+    if nov2 * 5 < n2 * 4 || (nov2 as f32) / (n2 as f32) < MIN_OVERLAP {
+        return false;
     }
-    false
+    true
 }
 
 /// esl_vec_IArgMax()
@@ -96,8 +114,60 @@ impl SpEnsemble {
     }
 
     /// esl_cluster_SingleLinkage() over the sampled segment pairs.
+    /// Exact duplicate `(i,j,k,m)` skipping preserves `assignment[]` and `nc` bit-for-bit:
+    /// once any node with a given coord scans `a`, every remaining neighbor of that coord has
+    /// already been moved out of `a`, so subsequent copies of the same coord have zero links in `a`.
     fn single_linkage(&mut self) {
         let n = self.sp.len();
+        self.fast.clear();
+        self.fast.reserve(n);
+        let cap = (n.next_power_of_two() * 2).max(64);
+        let mask = cap - 1;
+        self.uid_map.clear();
+        self.uid_map.resize(cap, (u64::MAX, 0));
+        let mut n_uid = 0u32;
+        for s in &self.sp {
+            let key = ((s.i as u64 & 0xffff) << 48)
+                | ((s.j as u64 & 0xffff) << 32)
+                | ((s.k as u64 & 0xffff) << 16)
+                | (s.m as u64 & 0xffff);
+            // Only deduplicate when coordinates fit in 16 bits (always true for L <= 65535, M <= 65535)
+            let fits = (s.i | s.j | s.k | s.m) >= 0 && (s.i | s.j | s.k | s.m) <= 0xffff;
+            let uid = if fits {
+                let mut h = (key.wrapping_mul(0x9e3779b97f4a7c15) >> 32) as usize & mask;
+                loop {
+                    let entry = unsafe { *self.uid_map.get_unchecked(h) };
+                    if entry.0 == key {
+                        break entry.1;
+                    }
+                    if entry.0 == u64::MAX {
+                        let id = n_uid;
+                        n_uid += 1;
+                        unsafe { *self.uid_map.get_unchecked_mut(h) = (key, id) };
+                        break id;
+                    }
+                    h = (h + 1) & mask;
+                }
+            } else {
+                let id = n_uid;
+                n_uid += 1;
+                id
+            };
+            self.fast.push(SpFast {
+                i: s.i,
+                j: s.j,
+                k: s.k,
+                m: s.m,
+                lsq: s.j - s.i + 1,
+                lhmm: s.m - s.k + 1,
+                d1: s.i - s.k,
+                d2: s.j - s.m,
+                uid,
+            });
+        }
+        self.seen_uid.clear();
+        self.seen_uid.resize(n_uid as usize, false);
+
         self.workspace.clear();
         self.workspace.resize(2 * n, 0);
         self.assignment.clear();
@@ -109,6 +179,7 @@ impl SpEnsemble {
         let mut na = n;
         let mut nb = 0usize;
         let mut nc = 0i32;
+        let fast = &self.fast;
         while na > 0 {
             let v = a[na - 1];
             na -= 1;
@@ -118,14 +189,20 @@ impl SpEnsemble {
                 let v = b[nb - 1];
                 nb -= 1;
                 self.assignment[v] = nc;
+                let hv = unsafe { *fast.get_unchecked(v) };
+                let u = hv.uid as usize;
+                if unsafe { *self.seen_uid.get_unchecked(u) } {
+                    continue;
+                }
+                unsafe { *self.seen_uid.get_unchecked_mut(u) = true };
                 let mut ii = na;
                 while ii > 0 {
                     let i = ii - 1;
-                    if link_spsamples(&self.sp[v], &self.sp[a[i]]) {
-                        let w = a[i];
-                        a[i] = a[na - 1];
+                    let w = unsafe { *a.get_unchecked(i) };
+                    if link_fast(&hv, unsafe { fast.get_unchecked(w) }) {
+                        unsafe { *a.get_unchecked_mut(i) = *a.get_unchecked(na - 1) };
                         na -= 1;
-                        b[nb] = w;
+                        unsafe { *b.get_unchecked_mut(nb) = w };
                         nb += 1;
                     }
                     ii -= 1;
@@ -141,59 +218,66 @@ impl SpEnsemble {
         self.single_linkage();
         self.sigc.clear();
         let n = self.sp.len();
-        for c in 0..self.nc as i32 {
+        let nc = self.nc;
+        if nc == 0 {
+            return 0;
+        }
+        // Group indices by cluster in one O(n) pass (preserving ascending h order per cluster).
+        self.cl_off.clear();
+        self.cl_off.resize(nc + 1, 0);
+        for &c in &self.assignment[..n] {
+            self.cl_off[c as usize + 1] += 1;
+        }
+        for c in 0..nc {
+            self.cl_off[c + 1] += self.cl_off[c];
+        }
+        self.cl_mem.clear();
+        self.cl_mem.resize(n, 0);
+        let mut cur = self.cl_off[..nc].to_vec();
+        for h in 0..n {
+            let c = self.assignment[h] as usize;
+            let pos = cur[c];
+            self.cl_mem[pos] = h;
+            cur[c] = pos + 1;
+        }
+        let mut epc = std::mem::take(&mut self.epc);
+        for c in 0..nc {
+            let mem = &self.cl_mem[self.cl_off[c]..self.cl_off[c + 1]];
             let mut idx_of_last = -1;
             let mut ninc = 0i32;
-            for h in 0..n {
-                if self.assignment[h] == c {
-                    if self.sp[h].idx != idx_of_last {
-                        ninc += 1;
-                    }
-                    idx_of_last = self.sp[h].idx;
+            for &h in mem {
+                let s = &self.sp[h];
+                if s.idx != idx_of_last {
+                    ninc += 1;
                 }
+                idx_of_last = s.idx;
             }
             if (ninc as f32) / (self.nsamples as f32) < MIN_POSTERIOR {
                 continue;
             }
-            let (mut imin, mut imax, mut jmin, mut jmax, mut kmin, mut kmax, mut mmin, mut mmax) = (0, 0, 0, 0, 0, 0, 0, 0);
-            for h in 0..n {
-                if self.assignment[h] == c {
-                    let s = self.sp[h];
-                    if imin == 0 {
-                        imin = s.i;
-                        imax = s.i;
-                        jmin = s.j;
-                        jmax = s.j;
-                        kmin = s.k;
-                        kmax = s.k;
-                        mmin = s.m;
-                        mmax = s.m;
-                    } else {
-                        imin = imin.min(s.i);
-                        imax = imax.max(s.i);
-                        jmin = jmin.min(s.j);
-                        jmax = jmax.max(s.j);
-                        kmin = kmin.min(s.k);
-                        kmax = kmax.max(s.k);
-                        mmin = mmin.min(s.m);
-                        mmax = mmax.max(s.m);
-                    }
-                }
+            let s0 = self.sp[mem[0]];
+            let (mut imin, mut imax) = (s0.i, s0.i);
+            let (mut jmin, mut jmax) = (s0.j, s0.j);
+            let (mut kmin, mut kmax) = (s0.k, s0.k);
+            let (mut mmin, mut mmax) = (s0.m, s0.m);
+            for &h in &mem[1..] {
+                let s = self.sp[h];
+                imin = imin.min(s.i);
+                imax = imax.max(s.i);
+                jmin = jmin.min(s.j);
+                jmax = jmax.max(s.j);
+                kmin = kmin.min(s.k);
+                kmax = kmax.max(s.k);
+                mmin = mmin.min(s.m);
+                mmax = mmax.max(s.m);
             }
             let epc_threshold = ((ninc as f32) * MIN_ENDPOINTP).ceil() as i32;
 
-            let count = |epc: &mut Vec<i32>, lo: i32, hi: i32, f: &dyn Fn(&SpCoord) -> i32| {
-                epc.clear();
-                epc.resize((hi - lo + 1) as usize, 0);
-                for h in 0..n {
-                    if self.assignment[h] == c {
-                        epc[(f(&self.sp[h]) - lo) as usize] += 1;
-                    }
-                }
-            };
-            let mut epc = std::mem::take(&mut self.epc);
-
-            count(&mut epc, imin, imax, &|s| s.i);
+            epc.clear();
+            epc.resize((imax - imin + 1) as usize, 0);
+            for &h in mem {
+                epc[(self.sp[h].i - imin) as usize] += 1;
+            }
             let mut best_i = imin;
             while best_i <= imax && epc[(best_i - imin) as usize] < epc_threshold {
                 best_i += 1;
@@ -202,7 +286,11 @@ impl SpEnsemble {
                 best_i = imin + iargmax(&epc) as i32;
             }
 
-            count(&mut epc, kmin, kmax, &|s| s.k);
+            epc.clear();
+            epc.resize((kmax - kmin + 1) as usize, 0);
+            for &h in mem {
+                epc[(self.sp[h].k - kmin) as usize] += 1;
+            }
             let mut best_k = kmin;
             while best_k <= kmax && epc[(best_k - kmin) as usize] < epc_threshold {
                 best_k += 1;
@@ -211,7 +299,11 @@ impl SpEnsemble {
                 best_k = kmin + iargmax(&epc) as i32;
             }
 
-            count(&mut epc, jmin, jmax, &|s| s.j);
+            epc.clear();
+            epc.resize((jmax - jmin + 1) as usize, 0);
+            for &h in mem {
+                epc[(self.sp[h].j - jmin) as usize] += 1;
+            }
             let mut best_j = jmax;
             while best_j >= jmin && epc[(best_j - jmin) as usize] < epc_threshold {
                 best_j -= 1;
@@ -220,7 +312,11 @@ impl SpEnsemble {
                 best_j = jmin + iargmax(&epc) as i32;
             }
 
-            count(&mut epc, mmin, mmax, &|s| s.m);
+            epc.clear();
+            epc.resize((mmax - mmin + 1) as usize, 0);
+            for &h in mem {
+                epc[(self.sp[h].m - mmin) as usize] += 1;
+            }
             let mut best_m = mmax;
             while best_m >= mmin && epc[(best_m - mmin) as usize] < epc_threshold {
                 best_m -= 1;
@@ -228,13 +324,12 @@ impl SpEnsemble {
             if best_m < mmin {
                 best_m = mmin + iargmax(&epc) as i32;
             }
-            self.epc = epc;
 
             if best_i > best_j || best_k > best_m {
                 continue;
             }
             self.sigc.push(SpCoord {
-                idx: c,
+                idx: c as i32,
                 i: best_i,
                 j: best_j,
                 k: best_k,
@@ -242,6 +337,7 @@ impl SpEnsemble {
                 prob: (ninc as f32) / (self.nsamples as f32),
             });
         }
+        self.epc = epc;
         // glibc qsort (mergesort for small arrays) is stable; so is sort_by_key.
         self.sigc.sort_by_key(|s| s.i);
         self.sigc.len()
@@ -304,6 +400,17 @@ pub struct Ensemble<'a> {
     pub sp: &'a [[u16; 5]],
 }
 
+const N2_CACHE_SLOTS: usize = 32;
+
+#[derive(Debug, Default)]
+struct N2CacheEntry {
+    gen: u32,
+    hash: u64,
+    ld: usize,
+    pairs: Vec<(u16, u16)>,
+    null2: [f32; KP],
+}
+
 /// P7_DOMAINDEF: reusable working memory and per-sequence results.
 #[derive(Debug)]
 pub struct DomainDef {
@@ -325,6 +432,12 @@ pub struct DomainDef {
     pub noverlaps: i32,
     pub nenvelopes: i32,
     ecache: ECache,
+    sto_doms: Vec<SampledDom>,
+    sto_pairs: Vec<(u16, u16)>,
+    n2_slots: Vec<F4>,
+    n2_bits: Vec<u64>,
+    n2_cache: Vec<N2CacheEntry>,
+    n2_gen: u32,
 }
 
 impl DomainDef {
@@ -348,6 +461,12 @@ impl DomainDef {
             noverlaps: 0,
             nenvelopes: 0,
             ecache: ECache::default(),
+            sto_doms: Vec::new(),
+            sto_pairs: Vec::new(),
+            n2_slots: Vec::new(),
+            n2_bits: Vec::new(),
+            n2_cache: (0..N2_CACHE_SLOTS).map(|_| N2CacheEntry::default()).collect(),
+            n2_gen: 0,
         }
     }
 
@@ -399,6 +518,8 @@ impl DomainDef {
     /// traces, self.sp the sampled domains.
     fn sample_traces(&mut self, om: &FbProfile, dsq: &[u8], ireg: usize, jreg: usize) {
         let lr = jreg - ireg + 1;
+        let reg_dsq = &dsq[ireg..=jreg];
+        let has_degen = reg_dsq.iter().any(|&x| (x as usize) >= K);
         for v in &mut self.n2sc[ireg..ireg + lr] {
             *v = 0.0;
         }
@@ -406,38 +527,95 @@ impl DomainDef {
             self.rng.reseed();
         }
         self.ecache.reset(lr);
+        if self.n2_slots.len() < om.q {
+            self.n2_slots.resize(om.q, F4::ZERO);
+        }
+        let nwords = om.q.div_ceil(64);
+        if self.n2_bits.len() < nwords {
+            self.n2_bits.resize(nwords, 0);
+        }
+        self.n2_gen = self.n2_gen.wrapping_add(1);
+        if self.n2_gen == 0 {
+            for e in &mut self.n2_cache {
+                e.gen = 0;
+            }
+            self.n2_gen = 1;
+        }
+        let gen = self.n2_gen;
+        let ireg_m1 = ireg as i32 - 1;
+        let n2sc = &mut self.n2sc;
+        let n2_slots = &mut self.n2_slots;
+        let n2_bits = &mut self.n2_bits;
+        let n2_cache = &mut self.n2_cache;
+        let prof_on = crate::prof::enabled();
         for t in 0..NSAMPLES {
-            let tt = crate::prof::start();
-            stochastic_trace(&mut self.rng, lr, om, &self.fwd, &mut self.tr, &mut self.ecache);
-            self.tr.index();
-            crate::prof::add(crate::prof::STO_TR, tt, 1);
+            let tt = if prof_on { Some(std::time::Instant::now()) } else { None };
+            let mut n2_ns = 0u64;
+            let mut n2_cnt = 0u64;
+            stochastic_trace_onthefly(
+                &mut self.rng,
+                lr,
+                om,
+                &self.fwd,
+                &mut self.ecache,
+                &mut self.sto_doms,
+                &mut self.sto_pairs,
+                |dom, pairs, ld, hash| {
+                    let tn = if prof_on { Some(std::time::Instant::now()) } else { None };
+                    let slot = (hash as usize) & (N2_CACHE_SLOTS - 1);
+                    let entry = unsafe { n2_cache.get_unchecked_mut(slot) };
+                    let n2_vec = if entry.gen == gen && entry.hash == hash && entry.ld == ld && entry.pairs.as_slice() == pairs {
+                        &entry.null2
+                    } else {
+                        null2_by_domain_counts(om, pairs, ld, has_degen, n2_slots, n2_bits, &mut entry.null2);
+                        entry.gen = gen;
+                        entry.hash = hash;
+                        entry.ld = ld;
+                        entry.pairs.clear();
+                        entry.pairs.extend_from_slice(pairs);
+                        &entry.null2
+                    };
+                    if let Some(tn) = tn {
+                        n2_ns += tn.elapsed().as_nanos() as u64;
+                        n2_cnt += 1;
+                    }
+                    let p0 = (dom.sqfrom + 1).max(1) as usize;
+                    let p1 = dom.sqto as usize;
+                    for p in p0..=p1 {
+                        let idx = ireg + p - 1;
+                        unsafe {
+                            let x = *dsq.get_unchecked(idx) as usize;
+                            *n2sc.get_unchecked_mut(idx) += *n2_vec.get_unchecked(x);
+                        }
+                    }
+                },
+            );
+            if let Some(tt) = tt {
+                let tot = tt.elapsed().as_nanos() as u64;
+                crate::prof::add_ns(crate::prof::STO_TR, tot.saturating_sub(n2_ns), 1);
+                crate::prof::add_ns(crate::prof::STO_N2, n2_ns, n2_cnt);
+            }
             let mut pos = 1usize;
-            for d in 0..self.tr.ndom {
-                let tr = &self.tr;
+            for dom in self.sto_doms.iter().rev() {
                 self.sp.add(
                     t as i32,
-                    tr.sqfrom[d] + ireg as i32 - 1,
-                    tr.sqto[d] + ireg as i32 - 1,
-                    tr.hmmfrom[d],
-                    tr.hmmto[d],
+                    dom.sqfrom + ireg_m1,
+                    dom.sqto + ireg_m1,
+                    dom.hmmfrom,
+                    dom.hmmto,
                 );
-                let tn = crate::prof::start();
-                null2_by_trace(om, tr, tr.tfrom[d], tr.tto[d], &mut self.bck, &mut self.null2);
-                crate::prof::add(crate::prof::STO_N2, tn, 1);
-                while pos as i32 <= tr.sqfrom[d] {
-                    self.n2sc[ireg + pos - 1] += 1.0;
+                while pos as i32 <= dom.sqfrom {
+                    unsafe { *n2sc.get_unchecked_mut(ireg + pos - 1) += 1.0 };
                     pos += 1;
                 }
-                while pos as i32 <= tr.sqto[d] {
-                    self.n2sc[ireg + pos - 1] += self.null2[dsq[ireg + pos - 1] as usize];
-                    pos += 1;
+                if (pos as i32) <= dom.sqto {
+                    pos = dom.sqto as usize + 1;
                 }
             }
             while pos <= lr {
-                self.n2sc[ireg + pos - 1] += 1.0;
+                unsafe { *n2sc.get_unchecked_mut(ireg + pos - 1) += 1.0 };
                 pos += 1;
             }
-            self.tr.reuse();
         }
     }
 
@@ -504,6 +682,7 @@ impl DomainDef {
         null2_is_done: bool,
     ) -> bool {
         let ld = j - i + 1;
+        let _pass = crate::engine::dp_admit(ld, om.q);
         let _tr = crate::prof::Timer::new(crate::prof::RESC);
         let sub = &sq.dsq[i - 1..];
         let t = crate::prof::start();
@@ -607,6 +786,7 @@ impl DomainDef {
                         self.load_ensemble(&e, iu, j)
                     }
                     _ => {
+                        let _pass = crate::engine::dp_admit(j - iu + 1, om.q);
                         om.reconfig_multihit(save_l);
                         forward(true, &sq.dsq[iu - 1..], j - iu + 1, om, &mut self.fwd);
                         crate::prof::add(crate::prof::STO_FWD, ts, 1);

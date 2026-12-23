@@ -216,39 +216,26 @@ pub fn hmmsearch(eng: &Engine, mut ro: RunOpts) {
             }
         };
         if let Some(gpu) = eng.gpu.as_ref() {
-            // GPU cascade of batch k+1 runs on a helper thread while the CPU threads do the
-            // post stage (domain definition, alignments) of batch k.
-            let grp = gpupipe::upload_group(gpu, &models);
-            let mut prev: Option<(Arc<SeqBatch>, gpupipe::CascadeOut)> = None;
-            db.for_each(|batch| {
-                nseqs += batch.n() as u64;
-                nres += batch.residues() as u64;
-                std::thread::scope(|sc| {
-                    let (models, cfgs, grp, b) = (&models, &cfgs, &grp, batch.clone());
-                    let job = sc.spawn(move || {
-                        let t = Instant::now();
-                        let co = gpupipe::cascade(gpu, grp, eng.isa, eng.threads, models, cfgs, &b);
-                        (co, t.elapsed().as_secs_f64())
-                    });
-                    let tp = Instant::now();
-                    if let Some((pb, co)) = prev.take() {
-                        absorb(eng.post(models, cfgs, &pb, pb.first_index, &co));
-                    }
-                    let t_post = tp.elapsed().as_secs_f64();
-                    let tw = crate::prof::start();
-                    let (co, t_casc) = job.join().unwrap_or_else(|_| die("GPU worker thread panicked"));
-                    crate::prof::add(crate::prof::GPU_WAIT, tw, 1);
-                    gpupipe::balance(t_casc, t_post);
-                    if crate::prof::enabled() {
-                        let mx = crate::engine::ITEM_MAX.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9;
-                        let sm = crate::engine::ITEM_SUM.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9;
-                        eprintln!("# batch: cascade {t_casc:.3} s, post {t_post:.3} s (items {sm:.2} thread-s, longest {mx:.3} s)");
-                    }
-                    prev = Some((batch, co));
+            // Persistent CPU post worker pool continuously fed by the GPU cascade across all
+            // batches of this model group (bounded 2-batch backlog, zero per-batch join barriers).
+            gpupipe::reset_balance_for_group();
+            let grp = gpupipe::upload_group_par(gpu, &models, eng.threads, true);
+            let (ghits, gstats) = eng.post_stream(&models, &cfgs, |push| {
+                db.for_each(|batch| {
+                    nseqs += batch.n() as u64;
+                    nres += batch.residues() as u64;
+                    let t = Instant::now();
+                    let co = gpupipe::cascade(gpu, &grp, eng.isa, eng.threads, &models, &cfgs, &batch);
+                    let t_casc = t.elapsed().as_secs_f64();
+                    push(batch, co, t_casc);
                 });
             });
-            if let Some((pb, co)) = prev.take() {
-                absorb(eng.post(&models, &cfgs, &pb, pb.first_index, &co));
+            for (g, h) in ghits {
+                held += hit_bytes(&h);
+                ths[g].push(h);
+            }
+            for (st, pm) in stats.iter_mut().zip(&gstats) {
+                st.merge(pm);
             }
         } else {
             db.for_each(|batch| {
@@ -269,24 +256,61 @@ pub fn hmmsearch(eng: &Engine, mut ro: RunOpts) {
         group_cap = (ro.hit_budget / (2 * per_model)).clamp(4, 32).min(group_cap * 2);
         let timing = group_timing(sw.stop(), g_n);
         let to = crate::prof::start();
-        for (g, h) in hmms.iter().enumerate() {
-            nquery += 1;
-            let st = &mut stats[g];
-            st.nseqs = nseqs;
-            st.nres = nres;
-            let mut pli = cfgs[g].clone();
-            let th = &mut ths[g];
-            io(output::write_query_header(&mut *ro.out, Mode::Search, &h.name, h.acc.as_deref(), h.desc.as_deref(), h.m as i64));
-            th.sort_by_sortkey();
-            th.threshold(&mut pli, st);
-            io(output::write_query_results(&mut *ro.out, th, &pli, st, &disp, Some(&timing)));
-            if let Some(w) = ro.tbl.as_mut() {
-                io(output::write_tabular_targets(&mut **w, &h.name, h.acc.as_deref(), th, &pli, nquery == 1));
+        let has_tbl = ro.tbl.is_some();
+        let has_dom = ro.dom.is_some();
+        let first_q_base = nquery;
+        nquery += g_n;
+        // Format each model's outputs into in-memory buffers in parallel, then write sequentially.
+        type FmtBuf = (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
+        let fmt_slots: Vec<std::sync::Mutex<Option<FmtBuf>>> = (0..g_n).map(|_| std::sync::Mutex::new(None)).collect();
+        let th_slots: Vec<std::sync::Mutex<TopHits>> = ths.into_iter().map(std::sync::Mutex::new).collect();
+        let next_f = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|sc| {
+            for _ in 0..eng.threads.min(g_n).max(1) {
+                sc.spawn(|| loop {
+                    let g = next_f.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if g >= g_n {
+                        break;
+                    }
+                    let h = &hmms[g];
+                    let mut st = stats[g].clone();
+                    st.nseqs = nseqs;
+                    st.nres = nres;
+                    let mut pli = cfgs[g].clone();
+                    let mut th = std::mem::replace(&mut *th_slots[g].lock().unwrap(), TopHits::new());
+                    let mut obuf = Vec::with_capacity(8192);
+                    output::write_query_header(&mut obuf, Mode::Search, &h.name, h.acc.as_deref(), h.desc.as_deref(), h.m as i64).unwrap();
+                    th.sort_by_sortkey();
+                    th.threshold(&mut pli, &mut st);
+                    output::write_query_results(&mut obuf, &th, &pli, &st, &disp, Some(&timing)).unwrap();
+                    let first_overall = first_q_base + g == 0;
+                    let tbuf = if has_tbl {
+                        let mut b = Vec::new();
+                        output::write_tabular_targets(&mut b, &h.name, h.acc.as_deref(), &th, &pli, first_overall).unwrap();
+                        Some(b)
+                    } else {
+                        None
+                    };
+                    let dbuf = if has_dom {
+                        let mut b = Vec::new();
+                        output::write_tabular_domains(&mut b, &h.name, h.acc.as_deref(), &th, &pli, first_overall).unwrap();
+                        Some(b)
+                    } else {
+                        None
+                    };
+                    *fmt_slots[g].lock().unwrap() = Some((obuf, tbuf, dbuf));
+                });
             }
-            if let Some(w) = ro.dom.as_mut() {
-                io(output::write_tabular_domains(&mut **w, &h.name, h.acc.as_deref(), th, &pli, nquery == 1));
+        });
+        for sl in fmt_slots {
+            let (obuf, tbuf, dbuf) = sl.into_inner().unwrap().unwrap();
+            io(ro.out.write_all(&obuf));
+            if let (Some(w), Some(b)) = (ro.tbl.as_mut(), tbuf) {
+                io(w.write_all(&b));
             }
-            *th = TopHits::new();
+            if let (Some(w), Some(b)) = (ro.dom.as_mut(), dbuf) {
+                io(w.write_all(&b));
+            }
         }
         crate::prof::add(crate::prof::OUTPUT, to, g_n as u64);
     }
@@ -333,82 +357,147 @@ pub fn hmmscan(eng: &Engine, mut ro: RunOpts) {
                 st.n_past_fwd += ps[3] as u64;
             }
         };
-        // GPU: the cascade of model group k+1 runs on a helper thread while the CPU threads do
-        // the post stage of group k.
-        let mut prev: Option<(Vec<ModelCtx>, Vec<PliConfig>, usize, gpupipe::CascadeOut)> = None;
-        loop {
-            let hmms = next_group(&mut src, &mut pending, ro.model_budget, 4096);
-            if hmms.is_empty() {
-                break;
-            }
-            let cfgs: Vec<PliConfig> = hmms
-                .iter()
-                .map(|h| {
-                    let mut c = ro.pli.clone();
-                    c.new_model_thresholds(&h.cutoff, &h.name).unwrap_or_else(|e| die(e.trim_end()));
-                    c
-                })
-                .collect();
-            let tb = crate::prof::start();
-            let models = build_models(&hmms, model_idx, eng.isa, eng.threads);
-            crate::prof::add(crate::prof::BUILD, tb, hmms.len() as u64);
-            nmodels += hmms.len() as u64;
-            nnodes += hmms.iter().map(|h| h.m as u64).sum::<u64>();
-            drop(hmms);
-            match eng.gpu.as_ref() {
-                Some(gpu) => {
-                    let co = std::thread::scope(|sc| {
-                        let (m, c, qb) = (&models, &cfgs, &q);
-                        let job = sc.spawn(move || {
-                            let t = Instant::now();
-                            let grp = gpupipe::upload_group(gpu, m);
-                            let co = gpupipe::cascade(gpu, &grp, eng.isa, eng.threads, m, c, qb);
-                            (co, t.elapsed().as_secs_f64())
-                        });
-                        let tp = Instant::now();
-                        if let Some((pm, pc, base, pco)) = prev.take() {
-                            absorb(eng.post(&pm, &pc, &q, q.first_index, &pco), base);
-                        }
-                        let t_post = tp.elapsed().as_secs_f64();
-                        let tw = crate::prof::start();
-                        let (co, t_casc) = job.join().unwrap_or_else(|_| die("GPU worker thread panicked"));
-                        crate::prof::add(crate::prof::GPU_WAIT, tw, 1);
-                        gpupipe::balance(t_casc, t_post);
-                        co
-                    });
-                    prev = Some((models, cfgs, model_idx, co));
+        // GPU: upload query sequences once for this chunk; overlap next-group read+build+pack
+        // and prev-group CPU post with current-group GPU upload+cascade.
+        if let Some(gpu) = eng.gpu.as_ref() {
+            gpupipe::upload_seqs(gpu, &q);
+            let prep_next = |src: &mut ModelSource, pending: &mut Option<Hmm>, model_idx: &mut usize, nmodels: &mut u64, nnodes: &mut u64| {
+                let hmms = next_group(src, pending, ro.model_budget, 4096);
+                if hmms.is_empty() {
+                    return None;
                 }
-                None => absorb(eng.run(&models, &cfgs, &q, q.first_index), model_idx),
+                let cfgs: Vec<PliConfig> = hmms
+                    .iter()
+                    .map(|h| {
+                        let mut c = ro.pli.clone();
+                        c.new_model_thresholds(&h.cutoff, &h.name).unwrap_or_else(|e| die(e.trim_end()));
+                        c
+                    })
+                    .collect();
+                let base = *model_idx;
+                let tb = crate::prof::start();
+                let models = build_models(&hmms, base, eng.isa, eng.threads);
+                let packed = gpupipe::pack_group(&models, eng.threads, false);
+                crate::prof::add(crate::prof::BUILD, tb, hmms.len() as u64);
+                *nmodels += hmms.len() as u64;
+                *nnodes += hmms.iter().map(|h| h.m as u64).sum::<u64>();
+                *model_idx = *nmodels as usize;
+                Some((models, cfgs, packed, base))
+            };
+            let mut cur_prep = prep_next(&mut src, &mut pending, &mut model_idx, &mut nmodels, &mut nnodes);
+            let mut prev: Option<(Vec<ModelCtx>, Vec<PliConfig>, usize, gpupipe::CascadeOut)> = None;
+            while let Some((models, cfgs, packed, base)) = cur_prep.take() {
+                let (co, next_prep) = std::thread::scope(|sc| {
+                    let (m, c, p, qb) = (&models, &cfgs, &packed, &q);
+                    let job = sc.spawn(move || {
+                        let t = Instant::now();
+                        let grp = gpupipe::upload_packed(gpu, p);
+                        let co = gpupipe::cascade_opts(gpu, &grp, eng.isa, eng.threads, m, c, qb, false, false);
+                        (co, t.elapsed().as_secs_f64())
+                    });
+                    let tp = Instant::now();
+                    if let Some((pm, pc, pbase, pco)) = prev.take() {
+                        absorb(eng.post(&pm, &pc, &q, q.first_index, &pco), pbase);
+                    }
+                    let next_prep = prep_next(&mut src, &mut pending, &mut model_idx, &mut nmodels, &mut nnodes);
+                    let t_post = tp.elapsed().as_secs_f64();
+                    let tw = crate::prof::start();
+                    let (co, t_casc) = job.join().unwrap_or_else(|_| die("GPU worker thread panicked"));
+                    crate::prof::add(crate::prof::GPU_WAIT, tw, 1);
+                    gpupipe::balance(t_casc, t_post);
+                    (co, next_prep)
+                });
+                prev = Some((models, cfgs, base, co));
+                cur_prep = next_prep;
             }
-            model_idx = nmodels as usize;
-        }
-        if let Some((pm, pc, base, pco)) = prev.take() {
-            absorb(eng.post(&pm, &pc, &q, q.first_index, &pco), base);
+            if let Some((pm, pc, base, pco)) = prev.take() {
+                absorb(eng.post(&pm, &pc, &q, q.first_index, &pco), base);
+            }
+        } else {
+            loop {
+                let hmms = next_group(&mut src, &mut pending, ro.model_budget, 4096);
+                if hmms.is_empty() {
+                    break;
+                }
+                let cfgs: Vec<PliConfig> = hmms
+                    .iter()
+                    .map(|h| {
+                        let mut c = ro.pli.clone();
+                        c.new_model_thresholds(&h.cutoff, &h.name).unwrap_or_else(|e| die(e.trim_end()));
+                        c
+                    })
+                    .collect();
+                let tb = crate::prof::start();
+                let models = build_models(&hmms, model_idx, eng.isa, eng.threads);
+                crate::prof::add(crate::prof::BUILD, tb, hmms.len() as u64);
+                nmodels += hmms.len() as u64;
+                nnodes += hmms.iter().map(|h| h.m as u64).sum::<u64>();
+                drop(hmms);
+                absorb(eng.run(&models, &cfgs, &q, q.first_index), model_idx);
+                model_idx = nmodels as usize;
+            }
         }
         if nmodels == 0 {
             die(format!("Failed to read any HMMs from {}", ro.hmmfile));
         }
         let timing = group_timing(sw.stop(), nq);
-        for s in 0..nq {
-            nquery += 1;
-            let st = &mut stats[s];
-            st.nmodels = nmodels;
-            st.nnodes = nnodes;
-            let mut pli = ro.pli.clone();
-            let th = &mut ths[s];
-            let desc = if q.descs[s].is_empty() { None } else { Some(q.descs[s].as_str()) };
-            io(output::write_query_header(&mut *ro.out, Mode::Scan, &q.names[s], None, desc, q.len[s] as i64));
-            th.sort_by_sortkey();
-            th.threshold(&mut pli, st);
-            io(output::write_query_results(&mut *ro.out, th, &pli, st, &disp, Some(&timing)));
-            if let Some(w) = ro.tbl.as_mut() {
-                io(output::write_tabular_targets(&mut **w, &q.names[s], None, th, &pli, nquery == 1));
+        let to = crate::prof::start();
+        let has_tbl = ro.tbl.is_some();
+        let has_dom = ro.dom.is_some();
+        let first_q_base = nquery;
+        nquery += nq;
+        type FmtBuf = (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
+        let fmt_slots: Vec<std::sync::Mutex<Option<FmtBuf>>> = (0..nq).map(|_| std::sync::Mutex::new(None)).collect();
+        let th_slots: Vec<std::sync::Mutex<TopHits>> = ths.into_iter().map(std::sync::Mutex::new).collect();
+        let next_f = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|sc| {
+            for _ in 0..eng.threads.min(nq).max(1) {
+                sc.spawn(|| loop {
+                    let s = next_f.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if s >= nq {
+                        break;
+                    }
+                    let mut st = stats[s].clone();
+                    st.nmodels = nmodels;
+                    st.nnodes = nnodes;
+                    let mut pli = ro.pli.clone();
+                    let mut th = std::mem::replace(&mut *th_slots[s].lock().unwrap(), TopHits::new());
+                    let desc = if q.descs[s].is_empty() { None } else { Some(q.descs[s].as_str()) };
+                    let mut obuf = Vec::with_capacity(4096);
+                    output::write_query_header(&mut obuf, Mode::Scan, &q.names[s], None, desc, q.len[s] as i64).unwrap();
+                    th.sort_by_sortkey();
+                    th.threshold(&mut pli, &mut st);
+                    output::write_query_results(&mut obuf, &th, &pli, &st, &disp, Some(&timing)).unwrap();
+                    let first_overall = first_q_base + s == 0;
+                    let tbuf = if has_tbl {
+                        let mut b = Vec::new();
+                        output::write_tabular_targets(&mut b, &q.names[s], None, &th, &pli, first_overall).unwrap();
+                        Some(b)
+                    } else {
+                        None
+                    };
+                    let dbuf = if has_dom {
+                        let mut b = Vec::new();
+                        output::write_tabular_domains(&mut b, &q.names[s], None, &th, &pli, first_overall).unwrap();
+                        Some(b)
+                    } else {
+                        None
+                    };
+                    *fmt_slots[s].lock().unwrap() = Some((obuf, tbuf, dbuf));
+                });
             }
-            if let Some(w) = ro.dom.as_mut() {
-                io(output::write_tabular_domains(&mut **w, &q.names[s], None, th, &pli, nquery == 1));
+        });
+        for sl in fmt_slots {
+            let (obuf, tbuf, dbuf) = sl.into_inner().unwrap().unwrap();
+            io(ro.out.write_all(&obuf));
+            if let (Some(w), Some(b)) = (ro.tbl.as_mut(), tbuf) {
+                io(w.write_all(&b));
             }
-            *th = TopHits::new();
+            if let (Some(w), Some(b)) = (ro.dom.as_mut(), dbuf) {
+                io(w.write_all(&b));
+            }
         }
+        crate::prof::add(crate::prof::OUTPUT, to, nq as u64);
     }
     finish(&mut ro, Mode::Scan);
 }

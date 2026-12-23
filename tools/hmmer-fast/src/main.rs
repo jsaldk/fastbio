@@ -128,6 +128,7 @@ fn gpucheck(args: &[String]) {
 
 fn main() {
     hmmer_fast::simd::malloc_tune();
+    hmmer_fast::simd::hmmer_fp_init();
     let args: Vec<String> = std::env::args().collect();
     let argv0 = args.first().cloned().unwrap_or_else(|| "hmmer-fast".into());
     let base = std::path::Path::new(&argv0).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();

@@ -46,6 +46,14 @@ pub struct VitTrans {
     pub dd: i16, // D_k->D_{k+1}
 }
 
+/// Compact per-node AVX2 table: transitions (32 B) + 16-byte split emission halves (64 B) = 96 B.
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C, align(32))]
+pub struct VitNode2 {
+    pub trans2: [u32; 8],
+    pub em16: [[u8; 16]; 4],
+}
+
 #[derive(Clone, Debug)]
 pub struct VitProfile {
     pub m: usize,
@@ -56,8 +64,8 @@ pub struct VitProfile {
     pub trans2: Vec<[u32; 8]>,
     /// emissions em[k][x] (32 slots, x < KP used), k = 0..=M
     pub em: Vec<[i16; 32]>,
-    /// AVX2 byte-split lookup tables per k: [lo0|lo0, lo1|lo1, hi0|hi0, hi1|hi1] (4 x 32 bytes)
-    pub em_split: Vec<[[u8; 32]; 4]>,
+    /// Compact interleaved AVX2 node table (trans2 + 4x16-byte split emissions)
+    pub node2: Vec<VitNode2>,
     pub e_loop: i16,
     pub e_move: i16,
     pub vmu: f32,
@@ -88,20 +96,19 @@ impl VitProfile {
         let dup = |v: i16| -> u32 { (v as u16 as u32) | ((v as u16 as u32) << 16) };
         let trans2: Vec<[u32; 8]> = trans.iter().map(|t| [dup(t.bm), dup(t.mm), dup(t.im), dup(t.dm), dup(t.md), dup(t.mi), dup(t.ii), dup(t.dd)]).collect();
         let mut em = vec![[NEG; 32]; m + 1];
-        let mut em_split = vec![[[0u8; 32]; 4]; m + 1];
+        let mut node2 = vec![VitNode2::default(); m + 1];
         for k in 1..=m {
+            node2[k].trans2 = trans2[k];
             for x in 0..KP {
                 em[k][x] = wordify(sw, gm.msc[k][x]);
             }
             for j in 0..16 {
                 let a = em[k][j] as u16;
                 let b = em[k][16 + j] as u16;
-                for h in 0..2 {
-                    em_split[k][0][h * 16 + j] = (a & 0xff) as u8;
-                    em_split[k][1][h * 16 + j] = (b & 0xff) as u8;
-                    em_split[k][2][h * 16 + j] = (a >> 8) as u8;
-                    em_split[k][3][h * 16 + j] = (b >> 8) as u8;
-                }
+                node2[k].em16[0][j] = (a & 0xff) as u8;
+                node2[k].em16[1][j] = (b & 0xff) as u8;
+                node2[k].em16[2][j] = (a >> 8) as u8;
+                node2[k].em16[3][j] = (b >> 8) as u8;
             }
         }
         VitProfile {
@@ -110,7 +117,7 @@ impl VitProfile {
             trans,
             trans2,
             em,
-            em_split,
+            node2,
             e_loop: wordify(sw, gm.xsc[XE][LOOP]),
             e_move: wordify(sw, gm.xsc[XE][MOVE]),
             vmu: gm.evparam[crate::hmm::VMU],
@@ -196,8 +203,10 @@ pub trait VI16: Copy {
     type Idx: Copy;
     unsafe fn make_idx(res: &[u8]) -> Self::Idx;
     unsafe fn lookup(vp: &VitProfile, k: usize, idx: Self::Idx) -> Self;
+    type ResetMask: Copy;
+    unsafe fn make_reset_mask(mask: u64) -> Self::ResetMask;
     /// Replace lanes set in `mask` (bit per lane) with -32768.
-    unsafe fn reset_lanes(a: Self, mask: u64) -> Self;
+    unsafe fn reset_lanes(a: Self, mask: Self::ResetMask) -> Self;
 }
 
 #[derive(Clone, Copy)]
@@ -255,6 +264,11 @@ impl VI16 for PI16 {
             r[i] = e[idx[i] as usize];
         }
         PI16(r)
+    }
+    type ResetMask = u64;
+    #[inline(always)]
+    unsafe fn make_reset_mask(mask: u64) -> u64 {
+        mask
     }
     #[inline(always)]
     unsafe fn reset_lanes(a: Self, mask: u64) -> Self {
@@ -331,23 +345,27 @@ pub mod x86 {
         }
         #[inline(always)]
         unsafe fn lookup(vp: &VitProfile, k: usize, idx: [__m256i; 4]) -> Self {
-            let t = vp.em_split.get_unchecked(k);
-            let a = _mm256_shuffle_epi8(_mm256_loadu_si256(t[0].as_ptr() as *const __m256i), idx[0]);
-            let b = _mm256_shuffle_epi8(_mm256_loadu_si256(t[1].as_ptr() as *const __m256i), idx[1]);
-            let c = _mm256_shuffle_epi8(_mm256_loadu_si256(t[2].as_ptr() as *const __m256i), idx[2]);
-            let d = _mm256_shuffle_epi8(_mm256_loadu_si256(t[3].as_ptr() as *const __m256i), idx[3]);
+            let t = &vp.node2.get_unchecked(k).em16;
+            let a = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_loadu_si128(t[0].as_ptr() as *const __m128i)), idx[0]);
+            let b = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_loadu_si128(t[1].as_ptr() as *const __m128i)), idx[1]);
+            let c = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_loadu_si128(t[2].as_ptr() as *const __m128i)), idx[2]);
+            let d = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_loadu_si128(t[3].as_ptr() as *const __m128i)), idx[3]);
             W2(_mm256_or_si256(_mm256_or_si256(a, b), _mm256_or_si256(c, d)))
         }
+        type ResetMask = __m256i;
         #[inline(always)]
-        unsafe fn reset_lanes(a: Self, mask: u64) -> Self {
-            let mut arr = [0i16; 16];
-            Self::to_arr(a, &mut arr);
+        unsafe fn make_reset_mask(mask: u64) -> __m256i {
+            let mut m = [0i16; 16];
             for i in 0..16 {
-                if mask >> i & 1 == 1 {
-                    arr[i] = NEG;
+                if (mask >> i) & 1 == 1 {
+                    m[i] = -1;
                 }
             }
-            Self::from_arr(&arr)
+            _mm256_loadu_si256(m.as_ptr() as *const __m256i)
+        }
+        #[inline(always)]
+        unsafe fn reset_lanes(a: Self, mask: __m256i) -> Self {
+            W2(_mm256_blendv_epi8(a.0, _mm256_set1_epi16(NEG), mask))
         }
     }
 
@@ -391,9 +409,14 @@ pub mod x86 {
             let t = _mm512_loadu_si512(vp.em.get_unchecked(k).as_ptr() as *const _);
             W5(_mm512_permutexvar_epi16(idx, t))
         }
+        type ResetMask = u32;
         #[inline(always)]
-        unsafe fn reset_lanes(a: Self, mask: u64) -> Self {
-            W5(_mm512_mask_mov_epi16(a.0, mask as u32, _mm512_set1_epi16(NEG)))
+        unsafe fn make_reset_mask(mask: u64) -> u32 {
+            mask as u32
+        }
+        #[inline(always)]
+        unsafe fn reset_lanes(a: Self, mask: u32) -> Self {
+            W5(_mm512_mask_mov_epi16(a.0, mask, _mm512_set1_epi16(NEG)))
         }
     }
 }
@@ -408,18 +431,23 @@ pub struct Target<'a> {
 const MAXW: usize = 32;
 
 #[inline(always)]
-unsafe fn vit_batch_kernel<V: VI16>(vp: &VitProfile, targets: &[Target], out: &mut [f32], rows: &mut Vec<V>) {
+unsafe fn vit_batch_kernel<V: VI16>(vp: &VitProfile, targets: &[Target], out: &mut [f32], rows: &mut Vec<[V; 3]>, ord: &mut Vec<usize>) {
     let w = V::W;
     let m = vp.m;
     let n = targets.len();
     let neg = V::splat(NEG);
-    // rows layout: [M(0..=m), I(0..=m), D(0..=m)]
+    // Interleaved [M, I, D] per k: 1 cache stream instead of 3.
     rows.clear();
-    rows.resize(3 * (m + 1), neg);
-    let (mrow, rest) = rows.split_at_mut(m + 1);
-    let (irow, drow) = rest.split_at_mut(m + 1);
+    rows.resize(m + 1, [neg; 3]);
 
-    let mut lane_t = [usize::MAX; MAXW]; // target index per lane
+    // Sort targets by length descending so lanes in each wave finish together (fewer resets & bubbles).
+    ord.clear();
+    ord.extend(0..n);
+    if n > w {
+        ord.sort_unstable_by(|&a, &b| targets[b].l.cmp(&targets[a].l));
+    }
+
+    let mut lane_t = [usize::MAX; MAXW]; // original target index per lane
     let mut lane_i = [0usize; MAXW]; // next row (1-based) per lane
     let mut xb = [0i16; MAXW];
     let mut xj = [NEG; MAXW];
@@ -429,10 +457,12 @@ unsafe fn vit_batch_kernel<V: VI16>(vp: &VitProfile, targets: &[Target], out: &m
     let mut next = 0usize;
     let mut active = 0usize;
     let mut reset_mask: u64 = 0;
+    let all_mask: u64 = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
     for l in 0..w {
         if next < n {
-            let t = &targets[next];
-            lane_t[l] = next;
+            let ti = ord[next];
+            let t = &targets[ti];
+            lane_t[l] = ti;
             lane_i[l] = 1;
             mv[l] = vp.move_w(t.l);
             xb[l] = (BASE_W as i32 + mv[l] as i32) as i16;
@@ -447,10 +477,18 @@ unsafe fn vit_batch_kernel<V: VI16>(vp: &VitProfile, targets: &[Target], out: &m
     let mut xe_arr = [0i16; MAXW];
     while active > 0 {
         if reset_mask != 0 {
-            for k in 0..=m {
-                mrow[k] = V::reset_lanes(mrow[k], reset_mask);
-                irow[k] = V::reset_lanes(irow[k], reset_mask);
-                drow[k] = V::reset_lanes(drow[k], reset_mask);
+            if reset_mask == all_mask {
+                for r in rows.iter_mut() {
+                    *r = [neg; 3];
+                }
+            } else {
+                let rm = V::make_reset_mask(reset_mask);
+                for k in 0..=m {
+                    let r = rows.get_unchecked_mut(k);
+                    r[0] = V::reset_lanes(r[0], rm);
+                    r[1] = V::reset_lanes(r[1], rm);
+                    r[2] = V::reset_lanes(r[2], rm);
+                }
             }
             reset_mask = 0;
         }
@@ -465,19 +503,20 @@ unsafe fn vit_batch_kernel<V: VI16>(vp: &VitProfile, targets: &[Target], out: &m
         let mut dp = neg;
         let mut dcur = neg;
         for k in 1..=m {
-            let t = vp.trans2.get_unchecked(k).as_ptr();
+            let t = if V::W == 16 { vp.node2.get_unchecked(k).trans2.as_ptr() } else { vp.trans2.get_unchecked(k).as_ptr() };
             let mut sv = V::adds(xbv, V::splat2(t));
             sv = V::max(sv, V::adds(mp, V::splat2(t.add(1))));
             sv = V::max(sv, V::adds(ip, V::splat2(t.add(2))));
             sv = V::max(sv, V::adds(dp, V::splat2(t.add(3))));
             sv = V::adds(sv, V::lookup(vp, k, idx));
             xev = V::max(xev, sv);
-            mp = *mrow.get_unchecked(k);
-            ip = *irow.get_unchecked(k);
-            dp = *drow.get_unchecked(k);
-            *irow.get_unchecked_mut(k) = V::max(V::adds(mp, V::splat2(t.add(5))), V::adds(ip, V::splat2(t.add(6))));
-            *mrow.get_unchecked_mut(k) = sv;
-            *drow.get_unchecked_mut(k) = dcur;
+            let cell = rows.get_unchecked_mut(k);
+            mp = cell[0];
+            ip = cell[1];
+            dp = cell[2];
+            cell[1] = V::max(V::adds(mp, V::splat2(t.add(5))), V::adds(ip, V::splat2(t.add(6))));
+            cell[0] = sv;
+            cell[2] = dcur;
             dcur = V::max(V::adds(sv, V::splat2(t.add(4))), V::adds(dcur, V::splat2(t.add(7))));
         }
         V::to_arr(xev, &mut xe_arr[..w]);
@@ -498,11 +537,12 @@ unsafe fn vit_batch_kernel<V: VI16>(vp: &VitProfile, targets: &[Target], out: &m
                 active -= 1;
                 lane_t[l] = usize::MAX;
                 if next < n {
-                    let t = &targets[next];
+                    let nti = ord[next];
+                    let t = &targets[nti];
                     if t.l == 0 {
                         panic!("vit_batch: zero-length target must be filtered by caller");
                     }
-                    lane_t[l] = next;
+                    lane_t[l] = nti;
                     lane_i[l] = 1;
                     mv[l] = vp.move_w(t.l);
                     xb[l] = (BASE_W as i32 + mv[l] as i32) as i16;
@@ -523,21 +563,22 @@ unsafe fn vit_batch_kernel<V: VI16>(vp: &VitProfile, targets: &[Target], out: &m
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512bw,avx512f,avx2")]
 unsafe fn vit_avx512(vp: &VitProfile, targets: &[Target], out: &mut [f32], ws: &mut VitWorkspace) {
-    vit_batch_kernel::<x86::W5>(vp, targets, out, &mut ws.r5)
+    vit_batch_kernel::<x86::W5>(vp, targets, out, &mut ws.r5, &mut ws.ord)
 }
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn vit_avx2(vp: &VitProfile, targets: &[Target], out: &mut [f32], ws: &mut VitWorkspace) {
-    vit_batch_kernel::<x86::W2>(vp, targets, out, &mut ws.r2)
+    vit_batch_kernel::<x86::W2>(vp, targets, out, &mut ws.r2, &mut ws.ord)
 }
 
 #[derive(Default)]
 pub struct VitWorkspace {
     #[cfg(target_arch = "x86_64")]
-    r5: Vec<x86::W5>,
+    r5: Vec<[x86::W5; 3]>,
     #[cfg(target_arch = "x86_64")]
-    r2: Vec<x86::W2>,
-    rp: Vec<PI16>,
+    r2: Vec<[x86::W2; 3]>,
+    rp: Vec<[PI16; 3]>,
+    ord: Vec<usize>,
 }
 
 /// Score a batch of targets with the Viterbi filter; out[i] = score (nats) for targets[i].
@@ -552,7 +593,7 @@ pub fn vit_batch(vp: &VitProfile, isa: Isa, targets: &[Target], out: &mut [f32],
             Isa::Avx512 => vit_avx512(vp, targets, out, ws),
             #[cfg(target_arch = "x86_64")]
             Isa::Avx2 => vit_avx2(vp, targets, out, ws),
-            _ => vit_batch_kernel::<PI16>(vp, targets, out, &mut ws.rp),
+            _ => vit_batch_kernel::<PI16>(vp, targets, out, &mut ws.rp, &mut ws.ord),
         }
     }
 }

@@ -172,12 +172,13 @@ __device__ __forceinline__ float whsum(float acc) {
 // MAT[((i*3Q + 3q + s) * 4) + z] for s = M, D, I (forward(do_full = true)).
 template <int T, bool STORE, bool FMAT = false>
 __device__ float fwd_warp(const WCtx &w, const uint8_t *dsq, int L, float *X, int &flag, float *MAT = nullptr) {
-  float Mv[T], Dv[T], Iv[T];
+  float Mv[T], Dv[T], Iv[T], ddv[T];
   bool val[T];
 #pragma unroll
   for (int c = 0; c < T; c++) {
     val[c] = c < w.tw && w.b * w.tw + c < w.Q;
     Mv[c] = 0.f; Dv[c] = 0.f; Iv[c] = 0.f;
+    ddv[c] = val[c] ? WT(WR_DD, c) : 0.f;
   }
   float xe = 0.f, xn = 1.f, xj = 0.f, xb = w.pmove, xc = 0.f;
   if (FMAT) {
@@ -202,9 +203,6 @@ __device__ float fwd_warp(const WCtx &w, const uint8_t *dsq, int L, float *X, in
     float mpv = __shfl_sync(FULLM, lm, src), dpv = __shfl_sync(FULLM, ld, src), ipv = __shfl_sync(FULLM, li, src);
     if (w.lane == 0) { mpv = 0.f; dpv = 0.f; ipv = 0.f; }
     float dcv = 0.f;
-    float ddv[T];  // DD of this lane's cells: the serial D->D chains below must not wait on memory
-#pragma unroll
-    for (int c = 0; c < T; c++) ddv[c] = val[c] ? WT(WR_DD, c) : 0.f;
 #pragma unroll
     for (int c = 0; c < T; c++) {
       if (val[c]) {
@@ -247,6 +245,7 @@ __device__ float fwd_warp(const WCtx &w, const uint8_t *dsq, int L, float *X, in
     for (int jj = 1; jj < 4; jj++) {
       const float in = __shfl_sync(FULLM, dc, w.z > 0 ? w.zb - 8 : 0);
       dc = w.z > 0 ? in : 0.f;
+      if (!__any_sync(FULLM, dc > 0.f)) break;
       bool ch = false;
 #pragma unroll
       for (int s = 0; s < 8; s++) {
@@ -281,17 +280,23 @@ __device__ float fwd_warp(const WCtx &w, const uint8_t *dsq, int L, float *X, in
     xj = fa(fm(xj, w.ploop), fm(xe, w.eloop));
     xb = fa(fm(xj, w.pmove), fm(xn, w.pmove));
     float *xr = X + (size_t)i * NXC;
-    if ((double)xe > 1.0e4) {
+    if (xe > 1.0e4f) {
       xn = fdv(xn, xe);
       xc = fdv(xc, xe);
       xj = fdv(xj, xe);
       xb = fdv(xb, xe);
-      const float sc = narrow(1.0 / (double)xe);
+      float sc = 0.f;
+      if (w.lane == 0) {
+        sc = narrow(1.0 / (double)xe);
+        if (STORE) xr[X_SCALE] = xe;
+        if (!STORE) {
+          const double tt = (double)totscale, y = log((double)xe);
+          totscale = cert_f32(tt + y, fmax(fabs(tt), fabs(y)), flag);
+        }
+      }
+      sc = __shfl_sync(FULLM, sc, 0);
 #pragma unroll
       for (int c = 0; c < T; c++) { Mv[c] = fm(Mv[c], sc); Dv[c] = fm(Dv[c], sc); Iv[c] = fm(Iv[c], sc); }
-      if (STORE && w.lane == 0) xr[X_SCALE] = xe;
-      const double tt = (double)totscale, y = log((double)xe);
-      totscale = cert_f32(tt + y, fmax(fabs(tt), fabs(y)), flag);
       xe = 1.0f;
     } else if (STORE && w.lane == 0) {
       xr[X_SCALE] = 1.0f;
@@ -308,8 +313,11 @@ __device__ float fwd_warp(const WCtx &w, const uint8_t *dsq, int L, float *X, in
     }
   }
   if (isnan(xc) || (L > 0 && xc == 0.0f) || isinf(xc)) { flag |= HF_RANGE; return 0.f; }
-  const double tt = (double)totscale, y = log((double)fm(xc, w.pmove));
-  return cert_f32(tt + y, fmax(fabs(tt), fabs(y)), flag);
+  if (!STORE && w.lane == 0) {
+    const double tt = (double)totscale, y = log((double)fm(xc, w.pmove));
+    return cert_f32(tt + y, fmax(fabs(tt), fabs(y)), flag);
+  }
+  return 0.f;
 }
 
 // The three D->D passes of backward rows (reverse q order), carry in from z+1.
@@ -318,6 +326,7 @@ __device__ __forceinline__ void bck_dd_passes(const WCtx &w, const bool *val, co
   for (int jj = 1; jj < 4; jj++) {
     const float in = __shfl_sync(FULLM, dcv, w.z < 3 ? w.zb + 8 : 0);
     dcv = w.z < 3 ? in : 0.f;
+    if (!__any_sync(FULLM, dcv > 0.f)) break;
 #pragma unroll
     for (int s = 7; s >= 0; s--) {
       if (w.b == s) {
@@ -374,13 +383,15 @@ __device__ bool bck_warp(const WCtx &w, const uint8_t *dsq, int L, const float *
     bck_dd_passes<T>(w, val, ddv, Dv, dcv);
     bck_md_fix<T>(w, val, Mv, Dv);
     const float scl = FX[(size_t)L * NXC + X_SCALE];
-    if ((double)scl > 1.0) {
+    if (scl > 1.0f) {
       xe = fdv(xe, scl);
       xn = fdv(xn, scl);
       xc = fdv(xc, scl);
       xj = fdv(xj, scl);
       xb = fdv(xb, scl);
-      const float sv = narrow(1.0 / (double)scl);
+      float sv = 0.f;
+      if (w.lane == 0) sv = narrow(1.0 / (double)scl);
+      sv = __shfl_sync(FULLM, sv, 0);
 #pragma unroll
       for (int c = 0; c < T; c++) { Mv[c] = fm(Mv[c], sv); Dv[c] = fm(Dv[c], sv); Iv[c] = fm(Iv[c], sv); }
     }
@@ -451,14 +462,16 @@ __device__ bool bck_warp(const WCtx &w, const uint8_t *dsq, int L, const float *
     }
     bck_md_fix<T>(w, val, Mv, Dv);
     if ((double)xb > 1.0e16) has_own = true;
-    const float s = has_own ? ((double)xb > 1.0e4 ? xb : 1.0f) : FX[(size_t)i * NXC + X_SCALE];
-    if ((double)s > 1.0) {
+    const float s = has_own ? (xb > 1.0e4f ? xb : 1.0f) : FX[(size_t)i * NXC + X_SCALE];
+    if (s > 1.0f) {
       xe = fdv(xe, s);
       xn = fdv(xn, s);
       xj = fdv(xj, s);
       xb = fdv(xb, s);
       xc = fdv(xc, s);
-      const float sv = narrow(1.0 / (double)s);
+      float sv = 0.f;
+      if (w.lane == 0) sv = narrow(1.0 / (double)s);
+      sv = __shfl_sync(FULLM, sv, 0);
 #pragma unroll
       for (int c = 0; c < T; c++) { Mv[c] = fm(Mv[c], sv); Dv[c] = fm(Dv[c], sv); Iv[c] = fm(Iv[c], sv); }
     }

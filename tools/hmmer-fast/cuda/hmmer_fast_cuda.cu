@@ -30,7 +30,7 @@
 #include <string.h>
 #include <vector>
 
-#define HF_ABI_VERSION 4
+#define HF_ABI_VERSION 5
 #define KP 29
 #define MAX_TC 48                 // cells per lane => P <= 32*48 = 1536
 #define FULL 0xffffffffu
