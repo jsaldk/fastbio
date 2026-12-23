@@ -23,7 +23,7 @@ ALL_TOOLS=(
   freesasa-fast bedtools-fast infernal-fast bowtie2-fast mcl-fast cutadapt-fast
   trimmomatic-fast fastqc-fast mash-fast fastani-fast seqtk-fast aragorn-fast
   barrnap-fast fastp-fast kallisto-fast clustalw-fast samtools-fast mmseqs-fast
-  blastp-fast bbduk-fast
+  blastp-fast bbduk-fast kaiju-fast picard-fast
 )
 
 usage() {
@@ -80,7 +80,9 @@ Tools (short alias or full name, ordered by popularity):
   mmseqs | mmseqs-fast         MMseqs2 18-8cc5c SIMD + CUDA easy-linclust/cluster/search
   blastp | blastp-fast         NCBI BLAST+ 2.9.0 byte-exact protein search (SIMD + CUDA 13/12)
   bbduk | bbduk.sh | bbduk-fast  BBTools 38.94 BBDuk SIMD adapter/quality/PhiX trimmer (.fq/.gz)
-  all                          Install all 46 tools
+  kaiju | mkbwt | mkfmi | kaiju-fast  Kaiju SIMD taxonomic read classifier & 8-tool FM-index suite
+  picard | picard-fast         Broad Picard 2.23.4 MarkDuplicates/SortSam/metrics (zero JVM/htslib)
+  all                          Install all 48 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -141,6 +143,8 @@ resolve_tool() {
     mmseqs|mmseqs2|mmseqs-fast) echo "mmseqs-fast:mmseqs" ;;
     blastp|blastp-fast)         echo "blastp-fast:blastp" ;;
     bbduk|bbduk.sh|bbduk-fast)  echo "bbduk-fast:bbduk.sh" ;;
+    kaiju|kaijup|kaijux|mkbwt|mkfmi|kaijuReport|addTaxonNames|mergeOutputs|kaiju-fast) echo "kaiju-fast:kaiju" ;;
+    picard|picard-fast)         echo "picard-fast:picard" ;;
     *) echo "" ;;
   esac
 }

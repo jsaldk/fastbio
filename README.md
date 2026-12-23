@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 46 Native Tools
+## Overview of All 48 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 46 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 48 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -575,6 +575,22 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>711M → <b>115M</b> (−6.2×) · 367M → <b>5M</b> (1t, −73×)</sub></td>
       <td><sub>100% byte-exact <code>cmp</code> (23/23 verified, 1t=16t)</sub></td>
     </tr>
+    <tr>
+      <td><b><a href="tools/kaiju-fast/README.md">kaiju-fast</a></b><br><sub>Kaiju (8 tools) · <a href="https://github.com/bioinformatics-centre/kaiju">Code</a> · <a href="https://doi.org/10.1038/ncomms11257">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-6-2-24-9x.svg" alt="6.2-24.9x"><br><sub>6.5–7.0× SE/PE (16t; 19–25× vs 1t) · 7.9× <code>kaijuReport</code></sub></td>
+      <td><sub>4.39s → <b>0.63s</b> (PE Greedy, 16t) · 3.02s → <b>0.38s</b> (report)</sub></td>
+      <td><sub>412M → <b>17.2M</b> (−24× report, 0 VRAM)</sub></td>
+      <td><sub>100% byte-exact (23/23 verified · bidir <code>.fmi</code>)</sub></td>
+    </tr>
+    <tr>
+      <td><b><a href="tools/picard-fast/README.md">picard-fast</a></b><br><sub>Picard 2.23.4 (9 tools) · <a href="https://github.com/broadinstitute/picard">Code</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-8-9-33-3x.svg" alt="8.9-33.3x"><br><sub>10.3× <code>MarkDuplicates</code> · 9.5× <code>SortSam</code> · 33.3× metrics (16t)</sub></td>
+      <td><sub>11.9s → <b>1.16s</b> (MarkDup) · 3.93s → <b>0.118s</b> (AlignMetrics)</sub></td>
+      <td><sub>3.82G → <b>32–74M</b> (−51–118×, 0 VRAM)</sub></td>
+      <td><sub>100% exact (20/20 verified · bidir <code>.bai</code>)</sub></td>
+    </tr>
   </tbody>
 </table>
 
@@ -641,6 +657,8 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**Cutadapt**](https://github.com/marcelm/cutadapt) (3.1) | Marcel Martin (NBIS / SciLifeLab) | [Code](https://github.com/marcelm/cutadapt) · [Paper](https://doi.org/10.14806/ej.17.1.200) · MIT · [fastbio](tools/cutadapt-fast/README.md) |
 | [**JET2**](http://www.lcqb.upmc.fr/JET2/) (2015) | Elodie Laine, Alessandra Carbone (JET2); Stefan Engelen, Ladislas A. Trojan, Sophie Sacquin-Mora, Richard Lavery & Alessandra Carbone (JET) | [Code](http://www.lcqb.upmc.fr/JET2/) · [JET2](https://doi.org/10.1371/journal.pcbi.1004580) · [JET](https://doi.org/10.1371/journal.pcbi.1000267) · Clean-room from papers (upstream: academic Java dist) · [fastbio](tools/jet2-fast/README.md) |
 | [**BBTools BBDuk**](https://sourceforge.net/projects/bbmap/) (38.94) | Brian Bushnell (DOE Joint Genome Institute, LBNL) | [Code](https://sourceforge.net/projects/bbmap/) · [Paper](https://doi.org/10.1371/journal.pone.0185056) · BSD-3-Clause · [fastbio](tools/bbduk-fast/README.md) |
+| [**Kaiju**](https://github.com/bioinformatics-centre/kaiju) (`kaiju`/`mkbwt`/`mkfmi`/`kaijuReport`) | Peter Menzel, Kim Lee Ng & Anders Krogh (Univ. of Copenhagen) | [Code](https://github.com/bioinformatics-centre/kaiju) · [Paper](https://doi.org/10.1038/ncomms11257) · GPL-3.0 · [fastbio](tools/kaiju-fast/README.md) |
+| [**Picard**](https://github.com/broadinstitute/picard) (2.23.4, `MarkDuplicates`/`SortSam`/metrics) | Broad Institute | [Code](https://github.com/broadinstitute/picard) · MIT · [fastbio](tools/picard-fast/README.md) |
 
 ---
 
@@ -648,7 +666,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 ```bash
 ./scripts/build_all.sh
-./dist/bin/fastbio list     # List all 46 registered tools
+./dist/bin/fastbio list     # List all 48 registered tools
 ./dist/bin/fastbio bench    # Print benchmark table
 ./dist/bin/fastbio info     # Inspect local CPU SIMD ISAs & NVIDIA GPUs
 ./dist/bin/fastbio doctor   # Verify toolchain and shared library health

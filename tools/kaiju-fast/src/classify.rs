@@ -1,0 +1,1953 @@
+// Copyright (c) 2026 jsaldk
+// Licensed under GPL-3.0-or-later
+
+use crate::fastx::FastxReader;
+use crate::fmi::{kaiju_dna_to_2bit_pair, KaijuIndex, KaijuMatch};
+use crate::seg::SegScratch;
+use crate::taxonomy::Taxonomy;
+use crossbeam_channel::{bounded, Receiver, Sender};
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeMap, BinaryHeap};
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::Mutex;
+
+const CHUNK_READS: usize = 512;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SearchMode {
+    Mem,
+    GreedyBlosum,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ClassifyKind {
+    Kaiju,
+    KaijuX,
+    KaijuP,
+}
+
+pub struct ClassifyConfig {
+    pub kind: ClassifyKind,
+    pub mode: SearchMode,
+    pub min_score: u32,
+    pub min_fragment_length: usize,
+    pub seed_length: usize,
+    pub mismatches: u32,
+    pub seg: bool,
+    pub input_is_protein: bool,
+    pub verbose: bool,
+    pub num_threads: usize,
+}
+
+// ============================================================================
+// BLOSUM62 & Genetic Code Tables (exact match to stock Kaiju ConsumerThread.cpp)
+// ============================================================================
+
+const AA_TO_IDX: [u8; 256] = {
+    let mut t = [0xFFu8; 256];
+    t[b'A' as usize] = 0;
+    t[b'R' as usize] = 1;
+    t[b'N' as usize] = 2;
+    t[b'D' as usize] = 3;
+    t[b'C' as usize] = 4;
+    t[b'Q' as usize] = 5;
+    t[b'E' as usize] = 6;
+    t[b'G' as usize] = 7;
+    t[b'H' as usize] = 8;
+    t[b'I' as usize] = 9;
+    t[b'L' as usize] = 10;
+    t[b'K' as usize] = 11;
+    t[b'M' as usize] = 12;
+    t[b'F' as usize] = 13;
+    t[b'P' as usize] = 14;
+    t[b'S' as usize] = 15;
+    t[b'T' as usize] = 16;
+    t[b'W' as usize] = 17;
+    t[b'Y' as usize] = 18;
+    t[b'V' as usize] = 19;
+    t
+};
+
+const BLOSUM62_DIAG: [i8; 20] = [
+    4, 5, 6, 6, 9, 5, 5, 6, 8, 4, 4, 5, 5, 6, 7, 4, 5, 11, 7, 4,
+];
+
+const B62: [[i8; 20]; 20] = [
+    // A   R   N   D   C   Q   E   G   H   I   L   K   M   F   P   S   T   W   Y   V
+    [  4, -1, -2, -2,  0, -1, -1,  0, -2, -1, -1, -1, -1, -2, -1,  1,  0, -3, -2,  0], // A
+    [ -1,  5,  0, -2, -3,  1,  0, -2,  0, -3, -2,  2, -1, -3, -2, -1, -1, -3, -2, -3], // R
+    [ -2,  0,  6,  1, -3,  0,  0,  0,  1, -3, -3,  0, -2, -3, -2,  1,  0, -4, -2, -3], // N
+    [ -2, -2,  1,  6, -3,  0,  2, -1, -1, -3, -4, -1, -3, -3, -1,  0, -1, -4, -3, -3], // D
+    [  0, -3, -3, -3,  9, -3, -4, -3, -3, -1, -1, -3, -1, -2, -3, -1, -1, -2, -2, -1], // C
+    [ -1,  1,  0,  0, -3,  5,  2, -2,  0, -3, -2,  1,  0, -3, -1,  0, -1, -2, -1, -2], // Q
+    [ -1,  0,  0,  2, -4,  2,  5, -2,  0, -3, -3,  1, -2, -3, -1,  0, -1, -3, -2, -2], // E
+    [  0, -2,  0, -1, -3, -2, -2,  6, -2, -4, -4, -2, -3, -3, -2,  0, -2, -2, -3, -3], // G
+    [ -2,  0,  1, -1, -3,  0,  0, -2,  8, -3, -3, -1, -2, -1, -2, -1, -2, -2,  2, -3], // H
+    [ -1, -3, -3, -3, -1, -3, -3, -4, -3,  4,  2, -3,  1,  0, -3, -2, -1, -3, -1,  3], // I
+    [ -1, -2, -3, -4, -1, -2, -3, -4, -3,  2,  4, -2,  2,  0, -3, -2, -1, -2, -1,  1], // L
+    [ -1,  2,  0, -1, -3,  1,  1, -2, -1, -3, -2,  5, -1, -3, -1,  0, -1, -3, -2, -2], // K
+    [ -1, -1, -2, -3, -1,  0, -2, -3, -2,  1,  2, -1,  5,  0, -2, -1, -1, -1, -1,  1], // M
+    [ -2, -3, -3, -3, -2, -3, -3, -3, -1,  0,  0, -3,  0,  6, -4, -2, -2,  1,  3, -1], // F
+    [ -1, -2, -2, -1, -3, -1, -1, -2, -2, -3, -3, -1, -2, -4,  7, -1, -1, -4, -3, -2], // P
+    [  1, -1,  1,  0, -1,  0,  0,  0, -1, -2, -2,  0, -1, -2, -1,  4,  1, -3, -2, -2], // S
+    [  0, -1,  0, -1, -1, -1, -1, -2, -2, -1, -1, -1, -1, -2, -1,  1,  5, -2, -2,  0], // T
+    [ -3, -3, -4, -4, -2, -2, -3, -2, -2, -3, -2, -3, -1,  1, -4, -3, -2, 11,  2, -3], // W
+    [ -2, -2, -2, -3, -2, -1, -2, -3,  2, -1, -1, -2, -1,  3, -3, -2, -2,  2,  7, -1], // Y
+    [  0, -3, -3, -3, -1, -2, -2, -3, -3,  3,  1, -2,  1, -1, -2, -2,  0, -3, -1,  4], // V
+];
+
+const BLOSUM_SUBST: [[u8; 19]; 20] = [
+    *b"SVTGCPMKLIEQRYFHDNW", // A
+    *b"KQHENTSMAYPLGDVWFIC", // R
+    *b"SHDTKGEQRYPMAVFLICW", // N
+    *b"ENSQTPKHGRAVYFMICWL", // D
+    *b"AVTSMLIYWFPKHGQDNRE", // C
+    *b"EKRSMHDNYTPAVWLGFIC", // Q
+    *b"QDKSHNRTPAVYMGWFLIC", // E
+    *b"SNADWTPKHEQRVYFMCLI", // G
+    *b"YNEQRSFKDWTPMGAVLIC", // H
+    *b"VLMFYTCASWPKHEDQNRG", // I
+    *b"MIVFYTCAWSKQRPHENGD", // L
+    *b"REQSNTPMHDAVYLGWFIC", // K
+    *b"LVIFQYWTSKCRAPHENGD", // M
+    *b"YWMLIVHTSCAKGEQDNRP", // F
+    *b"TSKEQDAVMHGNRYLICWF", // P
+    *b"TNAKGEQDPMHCRVYFLIW", // S
+    *b"SVNAPMKLIEQCDRYWFHG", // T
+    *b"YFMTLHGQCVSKIERAPDN", // W
+    *b"FWHVMLIQTSKECNRAPGD", // Y
+    *b"IMLTAYFCSPKEQWHGDNR", // V
+];
+
+/// Standard genetic code indexed by (b0 << 4) | (b1 << 2) | b2 with A=0, C=1, G=2, T/U=3.
+/// Indices >= 64 (resulting from any 0xFF non-ACGTU base) map to b'*'.
+const CODON_TO_AA: [u8; 256] = {
+    let mut t = [b'*'; 256];
+    // A = 0, C = 1, G = 2, T = 3
+    // AA*
+    t[(0 << 4) | (0 << 2) | 0] = b'K'; // AAA
+    t[(0 << 4) | (0 << 2) | 1] = b'N'; // AAC
+    t[(0 << 4) | (0 << 2) | 2] = b'K'; // AAG
+    t[(0 << 4) | (0 << 2) | 3] = b'N'; // AAT
+    // AC*
+    t[(0 << 4) | (1 << 2) | 0] = b'T'; // ACA
+    t[(0 << 4) | (1 << 2) | 1] = b'T'; // ACC
+    t[(0 << 4) | (1 << 2) | 2] = b'T'; // ACG
+    t[(0 << 4) | (1 << 2) | 3] = b'T'; // ACT
+    // AG*
+    t[(0 << 4) | (2 << 2) | 0] = b'R'; // AGA
+    t[(0 << 4) | (2 << 2) | 1] = b'S'; // AGC
+    t[(0 << 4) | (2 << 2) | 2] = b'R'; // AGG
+    t[(0 << 4) | (2 << 2) | 3] = b'S'; // AGT
+    // AT*
+    t[(0 << 4) | (3 << 2) | 0] = b'I'; // ATA
+    t[(0 << 4) | (3 << 2) | 1] = b'I'; // ATC
+    t[(0 << 4) | (3 << 2) | 2] = b'M'; // ATG
+    t[(0 << 4) | (3 << 2) | 3] = b'I'; // ATT
+    // CA*
+    t[(1 << 4) | (0 << 2) | 0] = b'Q'; // CAA
+    t[(1 << 4) | (0 << 2) | 1] = b'H'; // CAC
+    t[(1 << 4) | (0 << 2) | 2] = b'Q'; // CAG
+    t[(1 << 4) | (0 << 2) | 3] = b'H'; // CAT
+    // CC*
+    t[(1 << 4) | (1 << 2) | 0] = b'P'; // CCA
+    t[(1 << 4) | (1 << 2) | 1] = b'P'; // CCC
+    t[(1 << 4) | (1 << 2) | 2] = b'P'; // CCG
+    t[(1 << 4) | (1 << 2) | 3] = b'P'; // CCT
+    // CG*
+    t[(1 << 4) | (2 << 2) | 0] = b'R'; // CGA
+    t[(1 << 4) | (2 << 2) | 1] = b'R'; // CGC
+    t[(1 << 4) | (2 << 2) | 2] = b'R'; // CGG
+    t[(1 << 4) | (2 << 2) | 3] = b'R'; // CGT
+    // CT*
+    t[(1 << 4) | (3 << 2) | 0] = b'L'; // CTA
+    t[(1 << 4) | (3 << 2) | 1] = b'L'; // CTC
+    t[(1 << 4) | (3 << 2) | 2] = b'L'; // CTG
+    t[(1 << 4) | (3 << 2) | 3] = b'L'; // CTT
+    // GA*
+    t[(2 << 4) | (0 << 2) | 0] = b'E'; // GAA
+    t[(2 << 4) | (0 << 2) | 1] = b'D'; // GAC
+    t[(2 << 4) | (0 << 2) | 2] = b'E'; // GAG
+    t[(2 << 4) | (0 << 2) | 3] = b'D'; // GAT
+    // GC*
+    t[(2 << 4) | (1 << 2) | 0] = b'A'; // GCA
+    t[(2 << 4) | (1 << 2) | 1] = b'A'; // GCC
+    t[(2 << 4) | (1 << 2) | 2] = b'A'; // GCG
+    t[(2 << 4) | (1 << 2) | 3] = b'A'; // GCT
+    // GG*
+    t[(2 << 4) | (2 << 2) | 0] = b'G'; // GGA
+    t[(2 << 4) | (2 << 2) | 1] = b'G'; // GGC
+    t[(2 << 4) | (2 << 2) | 2] = b'G'; // GGG
+    t[(2 << 4) | (2 << 2) | 3] = b'G'; // GGT
+    // GT*
+    t[(2 << 4) | (3 << 2) | 0] = b'V'; // GTA
+    t[(2 << 4) | (3 << 2) | 1] = b'V'; // GTC
+    t[(2 << 4) | (3 << 2) | 2] = b'V'; // GTG
+    t[(2 << 4) | (3 << 2) | 3] = b'V'; // GTT
+    // TA*
+    t[(3 << 4) | (0 << 2) | 0] = b'*'; // TAA
+    t[(3 << 4) | (0 << 2) | 1] = b'Y'; // TAC
+    t[(3 << 4) | (0 << 2) | 2] = b'*'; // TAG
+    t[(3 << 4) | (0 << 2) | 3] = b'Y'; // TAT
+    // TC*
+    t[(3 << 4) | (1 << 2) | 0] = b'S'; // TCA
+    t[(3 << 4) | (1 << 2) | 1] = b'S'; // TCC
+    t[(3 << 4) | (1 << 2) | 2] = b'S'; // TCG
+    t[(3 << 4) | (1 << 2) | 3] = b'S'; // TCT
+    // TG*
+    t[(3 << 4) | (2 << 2) | 0] = b'*'; // TGA
+    t[(3 << 4) | (2 << 2) | 1] = b'C'; // TGC
+    t[(3 << 4) | (2 << 2) | 2] = b'W'; // TGG
+    t[(3 << 4) | (2 << 2) | 3] = b'C'; // TGT
+    // TT*
+    t[(3 << 4) | (3 << 2) | 0] = b'L'; // TTA
+    t[(3 << 4) | (3 << 2) | 1] = b'F'; // TTC
+    t[(3 << 4) | (3 << 2) | 2] = b'L'; // TTG
+    t[(3 << 4) | (3 << 2) | 3] = b'F'; // TTT
+    t
+};
+
+#[inline]
+fn calc_score(seq: &[u8], diff: i32) -> u32 {
+    let mut s: i32 = 0;
+    for &b in seq {
+        let idx = AA_TO_IDX[b as usize];
+        if idx < 20 {
+            s += BLOSUM62_DIAG[idx as usize] as i32;
+        }
+    }
+    s += diff;
+    if s > 0 { s as u32 } else { 0 }
+}
+
+// ============================================================================
+// Fragment Priority Queue (Arena-backed, Zero Heap Alloc per Read)
+// ============================================================================
+
+#[derive(Clone, Copy)]
+struct FragEntry {
+    key: u32,
+    order: Reverse<u32>,
+    pool_off: u32,
+    pool_len: u32,
+    num_mm: u16,
+    seg_checked: bool,
+    diff: i32,
+    si0: u64,
+    si1: u64,
+    matchlen: i32,
+}
+
+impl PartialEq for FragEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key && self.order == other.order
+    }
+}
+impl Eq for FragEntry {}
+
+impl PartialOrd for FragEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for FragEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.key
+            .cmp(&other.key)
+            .then_with(|| self.order.cmp(&other.order))
+    }
+}
+
+// ============================================================================
+// Packed Read Chunk for Lock-Free Parallel Pipeline
+// ============================================================================
+
+struct ReadChunk {
+    chunk_id: u64,
+    paired: bool,
+    names: Vec<u8>,
+    name_offs: Vec<u32>,
+    seqs1: Vec<u8>,
+    seq1_offs: Vec<u32>,
+    seqs2: Vec<u8>,
+    seq2_offs: Vec<u32>,
+}
+
+impl ReadChunk {
+    fn new(chunk_id: u64, paired: bool) -> Self {
+        let mut c = Self {
+            chunk_id,
+            paired,
+            names: Vec::with_capacity(CHUNK_READS * 32),
+            name_offs: Vec::with_capacity(CHUNK_READS + 1),
+            seqs1: Vec::with_capacity(CHUNK_READS * 160),
+            seq1_offs: Vec::with_capacity(CHUNK_READS + 1),
+            seqs2: Vec::with_capacity(if paired { CHUNK_READS * 160 } else { 0 }),
+            seq2_offs: Vec::with_capacity(if paired { CHUNK_READS + 1 } else { 0 }),
+        };
+        c.name_offs.push(0);
+        c.seq1_offs.push(0);
+        if paired {
+            c.seq2_offs.push(0);
+        }
+        c
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.name_offs.len() - 1
+    }
+
+    #[inline]
+    fn push_se(&mut self, name: &[u8], seq1: &[u8]) {
+        self.names.extend_from_slice(name);
+        self.name_offs.push(self.names.len() as u32);
+        self.seqs1.extend_from_slice(seq1);
+        self.seq1_offs.push(self.seqs1.len() as u32);
+    }
+
+    #[inline]
+    fn push_pe(&mut self, name: &[u8], seq1: &[u8], seq2: &[u8]) {
+        self.names.extend_from_slice(name);
+        self.name_offs.push(self.names.len() as u32);
+        self.seqs1.extend_from_slice(seq1);
+        self.seq1_offs.push(self.seqs1.len() as u32);
+        self.seqs2.extend_from_slice(seq2);
+        self.seq2_offs.push(self.seqs2.len() as u32);
+    }
+}
+
+// ============================================================================
+// Per-Thread Classification Scratch State
+// ============================================================================
+
+const SUFFIX_CACHE_BITS: usize = 12; // 4096 entries = 64 KB per worker (L2 resident)
+const SUFFIX_CACHE_SIZE: usize = 1 << SUFFIX_CACHE_BITS;
+const SUFFIX_CACHE_MASK: usize = SUFFIX_CACHE_SIZE - 1;
+
+const LCA_CACHE_BITS: usize = 11; // 2048 entries = 32 KB per worker (L1/L2 resident)
+const LCA_CACHE_SIZE: usize = 1 << LCA_CACHE_BITS;
+const LCA_CACHE_MASK: usize = LCA_CACHE_SIZE - 1;
+
+/// Lookup BLOSUM62 diagonal score directly by ASCII byte (0 for non-AA).
+const BLOSUM62_DIAG_ASCII: [u32; 256] = {
+    let mut t = [0u32; 256];
+    t[b'A' as usize] = 4;
+    t[b'R' as usize] = 5;
+    t[b'N' as usize] = 6;
+    t[b'D' as usize] = 6;
+    t[b'C' as usize] = 9;
+    t[b'Q' as usize] = 5;
+    t[b'E' as usize] = 5;
+    t[b'G' as usize] = 6;
+    t[b'H' as usize] = 8;
+    t[b'I' as usize] = 4;
+    t[b'L' as usize] = 4;
+    t[b'K' as usize] = 5;
+    t[b'M' as usize] = 5;
+    t[b'F' as usize] = 6;
+    t[b'P' as usize] = 7;
+    t[b'S' as usize] = 4;
+    t[b'T' as usize] = 5;
+    t[b'W' as usize] = 11;
+    t[b'Y' as usize] = 7;
+    t[b'V' as usize] = 4;
+    t
+};
+
+#[derive(Clone, Copy)]
+enum ChunkReadOutcome {
+    Unclassified,
+    CachedLca(u64),
+    Pending {
+        tid_start: u32,
+        tid_len: u32,
+        lca_key: u64, // u64::MAX if not cacheable
+    },
+}
+
+struct WorkerState {
+    fwd_2bit: Vec<u8>,
+    rc_2bit: Vec<u8>,
+    frames: [Vec<u8>; 3],
+    frag_pool: Vec<u8>,
+    frag_heap: BinaryHeap<FragEntry>,
+    next_seq_no: u32,
+    seq_num_buf: Vec<u8>,
+    match_buf: Vec<KaijuMatch>,
+    next_idx: Vec<usize>,
+    samelen_idx: Vec<usize>,
+    best_matches_si: Vec<KaijuMatch>,
+    best_matches_verbose: Vec<(u32, u32)>,
+    match_ids_u64: Vec<u64>,
+    match_ids_iseq: Vec<usize>,
+    lca_scratch: Vec<u64>,
+    seg_scratch: SegScratch,
+    seg_locs: Vec<(usize, usize)>,
+    best_match_score: u32,
+    // Fast batched suffix resolution + per-thread memoization caches
+    pending_ks: Vec<u64>,
+    pending_fixups: Vec<u32>,
+    batch_iseqs: Vec<u32>,
+    chunk_outcomes: Vec<ChunkReadOutcome>,
+    chunk_tids: Vec<u64>,
+    suffix_cache_k: Vec<u64>,   // u64::MAX = empty
+    suffix_cache_v: Vec<u32>,   // iseq
+    lca_cache_k: Vec<u64>,      // packed (start << 20) | len, u64::MAX = empty
+    lca_cache_v: Vec<u64>,      // lca
+}
+
+impl WorkerState {
+    fn new() -> Self {
+        Self {
+            fwd_2bit: Vec::with_capacity(1024),
+            rc_2bit: Vec::with_capacity(1024),
+            frames: [
+                Vec::with_capacity(512),
+                Vec::with_capacity(512),
+                Vec::with_capacity(512),
+            ],
+            frag_pool: Vec::with_capacity(8192),
+            frag_heap: BinaryHeap::with_capacity(128),
+            next_seq_no: 0,
+            seq_num_buf: Vec::with_capacity(512),
+            match_buf: Vec::with_capacity(256),
+            next_idx: Vec::with_capacity(64),
+            samelen_idx: Vec::with_capacity(64),
+            best_matches_si: Vec::with_capacity(32),
+            best_matches_verbose: Vec::with_capacity(32),
+            match_ids_u64: Vec::with_capacity(64),
+            match_ids_iseq: Vec::with_capacity(64),
+            lca_scratch: Vec::with_capacity(64),
+            seg_scratch: SegScratch::new(),
+            seg_locs: Vec::with_capacity(16),
+            best_match_score: 0,
+            pending_ks: Vec::with_capacity(1024),
+            pending_fixups: Vec::with_capacity(1024),
+            batch_iseqs: Vec::with_capacity(1024),
+            chunk_outcomes: Vec::with_capacity(CHUNK_READS),
+            chunk_tids: Vec::with_capacity(1024),
+            suffix_cache_k: vec![u64::MAX; SUFFIX_CACHE_SIZE],
+            suffix_cache_v: vec![0u32; SUFFIX_CACHE_SIZE],
+            lca_cache_k: vec![u64::MAX; LCA_CACHE_SIZE],
+            lca_cache_v: vec![0u64; LCA_CACHE_SIZE],
+        }
+    }
+
+    #[inline]
+    fn reset_read(&mut self) {
+        self.frag_pool.clear();
+        self.frag_heap.clear();
+        self.next_seq_no = 0;
+        self.best_matches_si.clear();
+        self.best_matches_verbose.clear();
+        self.best_match_score = 0;
+    }
+
+    #[inline]
+    fn push_fragment(
+        &mut self,
+        seq: &[u8],
+        key: u32,
+        num_mm: u16,
+        seg_checked: bool,
+        diff: i32,
+        si0: u64,
+        si1: u64,
+        matchlen: i32,
+    ) {
+        let off = self.frag_pool.len() as u32;
+        self.frag_pool.extend_from_slice(seq);
+        let order = Reverse(self.next_seq_no);
+        self.next_seq_no += 1;
+        self.frag_heap.push(FragEntry {
+            key,
+            order,
+            pool_off: off,
+            pool_len: seq.len() as u32,
+            num_mm,
+            seg_checked,
+            diff,
+            si0,
+            si1,
+            matchlen,
+        });
+    }
+
+    #[inline]
+    fn maybe_add_initial_frag(&mut self, seq: &[u8], cfg: &ClassifyConfig) {
+        if seq.len() >= cfg.min_fragment_length {
+            match cfg.mode {
+                SearchMode::GreedyBlosum => {
+                    let score = calc_score(seq, 0);
+                    if score >= cfg.min_score {
+                        self.push_fragment(seq, score, 0, false, 0, 0, 0, 0);
+                    }
+                }
+                SearchMode::Mem => {
+                    self.push_fragment(seq, seq.len() as u32, 0, false, 0, 0, 0, 0);
+                }
+            }
+        }
+    }
+
+    /// Fast 3x-unrolled 6-frame translation with incremental BLOSUM62 score (zero modulo, zero second pass).
+    fn extract_dna_fragments(&mut self, dna: &[u8], cfg: &ClassifyConfig) {
+        let n = dna.len();
+        if n < 3 {
+            return;
+        }
+        self.fwd_2bit.resize(n, 0);
+        self.rc_2bit.resize(n, 0);
+        unsafe {
+            kaiju_dna_to_2bit_pair(
+                dna.as_ptr(),
+                n,
+                self.fwd_2bit.as_mut_ptr(),
+                self.rc_2bit.as_mut_ptr(),
+            );
+        }
+
+        let is_greedy = cfg.mode == SearchMode::GreedyBlosum;
+        let min_len = cfg.min_fragment_length;
+        let min_score = cfg.min_score;
+
+        // Forward 3 frames
+        for f in &mut self.frames {
+            f.clear();
+        }
+        let mut fscores = [0u32; 3];
+        let n_codons = n - 2;
+        let fwd = self.fwd_2bit.as_ptr();
+        let mut pos = 0usize;
+        while pos + 3 <= n_codons {
+            for fidx in 0..3usize {
+                let p = pos + fidx;
+                let code = unsafe {
+                    ((*fwd.add(p) as usize) << 4)
+                        | ((*fwd.add(p + 1) as usize) << 2)
+                        | (*fwd.add(p + 2) as usize)
+                } & 0xFF;
+                let aa = CODON_TO_AA[code];
+                if aa == b'*' {
+                    let flen = self.frames[fidx].len();
+                    if flen >= min_len {
+                        let key = if is_greedy { fscores[fidx] } else { flen as u32 };
+                        if !is_greedy || key >= min_score {
+                            let off = self.frag_pool.len() as u32;
+                            self.frag_pool.extend_from_slice(&self.frames[fidx]);
+                            let order = Reverse(self.next_seq_no);
+                            self.next_seq_no += 1;
+                            self.frag_heap.push(FragEntry {
+                                key,
+                                order,
+                                pool_off: off,
+                                pool_len: flen as u32,
+                                num_mm: 0,
+                                seg_checked: false,
+                                diff: 0,
+                                si0: 0,
+                                si1: 0,
+                                matchlen: 0,
+                            });
+                        }
+                    }
+                    self.frames[fidx].clear();
+                    fscores[fidx] = 0;
+                } else {
+                    self.frames[fidx].push(aa);
+                    if is_greedy {
+                        fscores[fidx] += BLOSUM62_DIAG_ASCII[aa as usize];
+                    }
+                }
+            }
+            pos += 3;
+        }
+        let mut fidx = 0usize;
+        while pos < n_codons {
+            let code = unsafe {
+                ((*fwd.add(pos) as usize) << 4)
+                    | ((*fwd.add(pos + 1) as usize) << 2)
+                    | (*fwd.add(pos + 2) as usize)
+            } & 0xFF;
+            let aa = CODON_TO_AA[code];
+            if aa == b'*' {
+                let flen = self.frames[fidx].len();
+                if flen >= min_len {
+                    let key = if is_greedy { fscores[fidx] } else { flen as u32 };
+                    if !is_greedy || key >= min_score {
+                        let off = self.frag_pool.len() as u32;
+                        self.frag_pool.extend_from_slice(&self.frames[fidx]);
+                        let order = Reverse(self.next_seq_no);
+                        self.next_seq_no += 1;
+                        self.frag_heap.push(FragEntry {
+                            key,
+                            order,
+                            pool_off: off,
+                            pool_len: flen as u32,
+                            num_mm: 0,
+                            seg_checked: false,
+                            diff: 0,
+                            si0: 0,
+                            si1: 0,
+                            matchlen: 0,
+                        });
+                    }
+                }
+                self.frames[fidx].clear();
+                fscores[fidx] = 0;
+            } else {
+                self.frames[fidx].push(aa);
+                if is_greedy {
+                    fscores[fidx] += BLOSUM62_DIAG_ASCII[aa as usize];
+                }
+            }
+            pos += 1;
+            fidx += 1;
+        }
+        for i in 0..3 {
+            let flen = self.frames[i].len();
+            if flen >= min_len {
+                let key = if is_greedy { fscores[i] } else { flen as u32 };
+                if !is_greedy || key >= min_score {
+                    let off = self.frag_pool.len() as u32;
+                    self.frag_pool.extend_from_slice(&self.frames[i]);
+                    let order = Reverse(self.next_seq_no);
+                    self.next_seq_no += 1;
+                    self.frag_heap.push(FragEntry {
+                        key,
+                        order,
+                        pool_off: off,
+                        pool_len: flen as u32,
+                        num_mm: 0,
+                        seg_checked: false,
+                        diff: 0,
+                        si0: 0,
+                        si1: 0,
+                        matchlen: 0,
+                    });
+                }
+            }
+            self.frames[i].clear();
+            fscores[i] = 0;
+        }
+
+        // Reverse complement 3 frames (descending pos = n_codons-1 down to 0, zero modulo!)
+        let rc = self.rc_2bit.as_ptr();
+        let mut rpos = n_codons;
+        let mut rfidx = (n_codons - 1) % 3;
+        while rpos > 0 {
+            rpos -= 1;
+            let code = unsafe {
+                ((*rc.add(rpos + 2) as usize) << 4)
+                    | ((*rc.add(rpos + 1) as usize) << 2)
+                    | (*rc.add(rpos) as usize)
+            } & 0xFF;
+            let aa = CODON_TO_AA[code];
+            if aa == b'*' {
+                let flen = self.frames[rfidx].len();
+                if flen >= min_len {
+                    let key = if is_greedy { fscores[rfidx] } else { flen as u32 };
+                    if !is_greedy || key >= min_score {
+                        let off = self.frag_pool.len() as u32;
+                        self.frag_pool.extend_from_slice(&self.frames[rfidx]);
+                        let order = Reverse(self.next_seq_no);
+                        self.next_seq_no += 1;
+                        self.frag_heap.push(FragEntry {
+                            key,
+                            order,
+                            pool_off: off,
+                            pool_len: flen as u32,
+                            num_mm: 0,
+                            seg_checked: false,
+                            diff: 0,
+                            si0: 0,
+                            si1: 0,
+                            matchlen: 0,
+                        });
+                    }
+                }
+                self.frames[rfidx].clear();
+                fscores[rfidx] = 0;
+            } else {
+                self.frames[rfidx].push(aa);
+                if is_greedy {
+                    fscores[rfidx] += BLOSUM62_DIAG_ASCII[aa as usize];
+                }
+            }
+            rfidx = if rfidx == 0 { 2 } else { rfidx - 1 };
+        }
+        for i in 0..3 {
+            let flen = self.frames[i].len();
+            if flen >= min_len {
+                let key = if is_greedy { fscores[i] } else { flen as u32 };
+                if !is_greedy || key >= min_score {
+                    let off = self.frag_pool.len() as u32;
+                    self.frag_pool.extend_from_slice(&self.frames[i]);
+                    let order = Reverse(self.next_seq_no);
+                    self.next_seq_no += 1;
+                    self.frag_heap.push(FragEntry {
+                        key,
+                        order,
+                        pool_off: off,
+                        pool_len: flen as u32,
+                        num_mm: 0,
+                        seg_checked: false,
+                        diff: 0,
+                        si0: 0,
+                        si1: 0,
+                        matchlen: 0,
+                    });
+                }
+            }
+        }
+    }
+
+    fn extract_protein_fragments(&mut self, prot: &[u8], cfg: &ClassifyConfig) {
+        self.frames[0].clear();
+        for &b in prot {
+            let up = b.to_ascii_uppercase();
+            if AA_TO_IDX[up as usize] < 20 {
+                self.frames[0].push(up);
+            } else {
+                if self.frames[0].len() >= cfg.min_fragment_length {
+                    let tmp = self.frames[0].clone();
+                    self.maybe_add_initial_frag(&tmp, cfg);
+                }
+                self.frames[0].clear();
+            }
+        }
+        if self.frames[0].len() >= cfg.min_fragment_length {
+            let tmp = self.frames[0].clone();
+            self.maybe_add_initial_frag(&tmp, cfg);
+        }
+    }
+
+    fn get_next_fragment(&mut self, min_key: u32, cfg: &ClassifyConfig) -> Option<FragEntry> {
+        let mut f = loop {
+            let top = self.frag_heap.peek()?;
+            if top.key < min_key {
+                return None;
+            }
+            break self.frag_heap.pop()?;
+        };
+
+        while cfg.seg && !f.seg_checked {
+            let off = f.pool_off as usize;
+            let len = f.pool_len as usize;
+            let has_seg = self
+                .seg_scratch
+                .seg_filter(&self.frag_pool[off..off + len], &mut self.seg_locs);
+            if has_seg {
+                // Exact match to stock ConsumerThread.cpp lines 337 & 353: strict `>` min_fragment_length!
+                let mut start = 0usize;
+                for i in 0..self.seg_locs.len() {
+                    let (left, right) = self.seg_locs[i];
+                    let piece_len = left.saturating_sub(start);
+                    if piece_len > cfg.min_fragment_length {
+                        let p_off = off + start;
+                        match cfg.mode {
+                            SearchMode::GreedyBlosum => {
+                                let score = calc_score(&self.frag_pool[p_off..p_off + piece_len], 0);
+                                if score >= cfg.min_score {
+                                    let order = Reverse(self.next_seq_no);
+                                    self.next_seq_no += 1;
+                                    self.frag_heap.push(FragEntry {
+                                        key: score,
+                                        order,
+                                        pool_off: p_off as u32,
+                                        pool_len: piece_len as u32,
+                                        num_mm: 0,
+                                        seg_checked: true,
+                                        diff: 0,
+                                        si0: 0,
+                                        si1: 0,
+                                        matchlen: 0,
+                                    });
+                                }
+                            }
+                            SearchMode::Mem => {
+                                let order = Reverse(self.next_seq_no);
+                                self.next_seq_no += 1;
+                                self.frag_heap.push(FragEntry {
+                                    key: piece_len as u32,
+                                    order,
+                                    pool_off: p_off as u32,
+                                    pool_len: piece_len as u32,
+                                    num_mm: 0,
+                                    seg_checked: true,
+                                    diff: 0,
+                                    si0: 0,
+                                    si1: 0,
+                                    matchlen: 0,
+                                });
+                            }
+                        }
+                    }
+                    start = right + 1;
+                }
+                let len_last = len.saturating_sub(start);
+                if len_last > cfg.min_fragment_length {
+                    let p_off = off + start;
+                    match cfg.mode {
+                        SearchMode::GreedyBlosum => {
+                            let score = calc_score(&self.frag_pool[p_off..p_off + len_last], 0);
+                            if score >= cfg.min_score {
+                                let order = Reverse(self.next_seq_no);
+                                self.next_seq_no += 1;
+                                self.frag_heap.push(FragEntry {
+                                    key: score,
+                                    order,
+                                    pool_off: p_off as u32,
+                                    pool_len: len_last as u32,
+                                    num_mm: 0,
+                                    seg_checked: true,
+                                    diff: 0,
+                                    si0: 0,
+                                    si1: 0,
+                                    matchlen: 0,
+                                });
+                            }
+                        }
+                        SearchMode::Mem => {
+                            let order = Reverse(self.next_seq_no);
+                            self.next_seq_no += 1;
+                            self.frag_heap.push(FragEntry {
+                                key: len_last as u32,
+                                order,
+                                pool_off: p_off as u32,
+                                pool_len: len_last as u32,
+                                num_mm: 0,
+                                seg_checked: true,
+                                diff: 0,
+                                si0: 0,
+                                si1: 0,
+                                matchlen: 0,
+                            });
+                        }
+                    }
+                }
+                match self.frag_heap.peek() {
+                    Some(top) if top.key >= min_key => {
+                        f = self.frag_heap.pop().unwrap();
+                    }
+                    _ => return None,
+                }
+            } else {
+                return Some(f);
+            }
+        }
+        Some(f)
+    }
+
+    #[inline]
+    fn translate_to_nums(&mut self, pool_off: usize, pool_len: usize, index: &KaijuIndex) {
+        self.seq_num_buf.clear();
+        self.seq_num_buf.reserve(pool_len);
+        let trans = &index.trans;
+        for &b in &self.frag_pool[pool_off..pool_off + pool_len] {
+            self.seq_num_buf.push(trans[(b & 0x7F) as usize]);
+        }
+    }
+
+    fn add_mismatch_variants(
+        &mut self,
+        f: &FragEntry,
+        pos: usize,
+        erase_pos: Option<usize>,
+        si: KaijuMatch,
+        index: &KaijuIndex,
+        cfg: &ClassifyConfig,
+    ) {
+        let orig_off = f.pool_off as usize;
+        let orig_len = f.pool_len as usize;
+        let new_len = match erase_pos {
+            Some(ep) if ep < orig_len => ep,
+            _ => orig_len,
+        };
+        let orig_char = self.frag_pool[orig_off + pos];
+        let orig_aa = AA_TO_IDX[orig_char as usize] as usize;
+        if orig_aa >= 20 {
+            return;
+        }
+        let base_score = calc_score(&self.frag_pool[orig_off..orig_off + new_len], f.diff) as i32
+            - (BLOSUM62_DIAG[orig_aa] as i32);
+        let min_thresh = (self.best_match_score.max(cfg.min_score)) as i32;
+
+        let si0 = si.start;
+        let si1 = si.start + (si.len as u64);
+
+        // Ultra-fast singleton interval path: read the single BWT byte directly -> 0 or 1 occ call!
+        if si.len == 1 && index.is_fast() {
+            let sym = index.bwt_at(si0);
+            if (sym as usize) < 32 {
+                let itv = index.sym_to_aa[sym as usize];
+                if itv != orig_char {
+                    let itv_aa = AA_TO_IDX[itv as usize] as usize;
+                    if itv_aa < 20 {
+                        let score_after = base_score + (B62[orig_aa][itv_aa] as i32);
+                        if score_after >= min_thresh {
+                            let n0 = index.occ_single(sym, si0);
+                            let new_off = self.frag_pool.len();
+                            self.frag_pool
+                                .extend_from_within(orig_off..orig_off + new_len);
+                            self.frag_pool[new_off + pos] = itv;
+                            let d = (B62[orig_aa][itv_aa] as i32) - (BLOSUM62_DIAG[itv_aa] as i32);
+                            let order = Reverse(self.next_seq_no);
+                            self.next_seq_no += 1;
+                            self.frag_heap.push(FragEntry {
+                                key: score_after as u32,
+                                order,
+                                pool_off: new_off as u32,
+                                pool_len: new_len as u32,
+                                num_mm: f.num_mm + 1,
+                                seg_checked: true,
+                                diff: f.diff + d,
+                                si0: n0,
+                                si1: n0 + 1,
+                                matchlen: si.ql + 1,
+                            });
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // Fast bitmask pre-filter for small intervals (avoids up to 19 wasted UpdateSI calls!)
+        let present_mask = if si.len <= 32 && index.is_fast() {
+            index.bwt_mask_small(si0, si1)
+        } else {
+            u32::MAX
+        };
+
+        let subst_row = &BLOSUM_SUBST[orig_aa];
+        for &itv in subst_row {
+            let itv_aa = AA_TO_IDX[itv as usize] as usize;
+            let score_after = base_score + (B62[orig_aa][itv_aa] as i32);
+            if score_after < min_thresh {
+                break;
+            }
+            let sym = index.trans[itv as usize];
+            if (sym as usize) < 24 && (present_mask & (1u32 << sym)) == 0 {
+                continue;
+            }
+            if let Some((n0, n1)) = index.update_si(sym, si0, si1) {
+                let new_off = self.frag_pool.len();
+                self.frag_pool
+                    .extend_from_within(orig_off..orig_off + new_len);
+                self.frag_pool[new_off + pos] = itv;
+                let d = (B62[orig_aa][itv_aa] as i32) - (BLOSUM62_DIAG[itv_aa] as i32);
+                let order = Reverse(self.next_seq_no);
+                self.next_seq_no += 1;
+                self.frag_heap.push(FragEntry {
+                    key: score_after as u32,
+                    order,
+                    pool_off: new_off as u32,
+                    pool_len: new_len as u32,
+                    num_mm: f.num_mm + 1,
+                    seg_checked: true,
+                    diff: f.diff + d,
+                    si0: n0,
+                    si1: n1,
+                    matchlen: si.ql + 1,
+                });
+            }
+        }
+    }
+
+    /// Reconstruct exact stock insert_SI_sorted linked-list structure (head, next_idx, samelen_idx)
+    /// over `self.match_buf[0..n]`.
+    fn build_stock_si_list(&mut self, n: usize) -> usize {
+        self.next_idx.clear();
+        self.samelen_idx.clear();
+        self.next_idx.resize(n, usize::MAX);
+        self.samelen_idx.resize(n, usize::MAX);
+
+        let mut head = 0usize;
+        for idx in 1..n {
+            let new_ql = self.match_buf[idx].ql;
+            if self.match_buf[head].ql < new_ql {
+                self.next_idx[idx] = head;
+                head = idx;
+                continue;
+            }
+            let mut tmp = head;
+            while self.next_idx[tmp] != usize::MAX
+                && self.match_buf[self.next_idx[tmp]].ql >= new_ql
+            {
+                tmp = self.next_idx[tmp];
+            }
+            if self.match_buf[tmp].ql == new_ql {
+                self.samelen_idx[idx] = self.samelen_idx[tmp];
+                self.samelen_idx[tmp] = idx;
+            } else {
+                self.next_idx[idx] = self.next_idx[tmp];
+                self.next_idx[tmp] = idx;
+            }
+        }
+        head
+    }
+
+    fn eval_match_scores_rec(
+        &mut self,
+        idx: usize,
+        f: &FragEntry,
+        cfg: &ClassifyConfig,
+    ) {
+        if idx == usize::MAX {
+            return;
+        }
+        let sl = self.samelen_idx[idx];
+        let nx = self.next_idx[idx];
+        if sl != usize::MAX {
+            self.eval_match_scores_rec(sl, f, cfg);
+        }
+        if nx != usize::MAX && (self.match_buf[nx].ql as usize) >= cfg.min_fragment_length {
+            self.eval_match_scores_rec(nx, f, cfg);
+        }
+
+        let m = self.match_buf[idx];
+        let off = f.pool_off as usize + m.qi as usize;
+        let ql = m.ql as usize;
+        let score = calc_score(&self.frag_pool[off..off + ql], f.diff);
+        if score < cfg.min_score {
+            return;
+        }
+        if score > self.best_match_score {
+            self.best_matches_si.clear();
+            self.best_matches_si.push(m);
+            self.best_match_score = score;
+            if cfg.verbose {
+                self.best_matches_verbose.clear();
+                self.best_matches_verbose.push((off as u32, ql as u32));
+            }
+        } else if score == self.best_match_score {
+            self.best_matches_si.push(m);
+            if cfg.verbose {
+                self.best_matches_verbose.push((off as u32, ql as u32));
+            }
+        }
+    }
+
+    /// MEM classification (exact match to stock classify_length).
+    /// Returns `(best_len, has_hits)`.
+    fn classify_mem(&mut self, index: &KaijuIndex, cfg: &ClassifyConfig) -> (u32, bool) {
+        let mut longest_len: u32 = 0;
+        self.best_matches_si.clear();
+        self.best_matches_verbose.clear();
+
+        while let Some(f) = self.get_next_fragment(longest_len, cfg) {
+            let off = f.pool_off as usize;
+            let len = f.pool_len as usize;
+            self.translate_to_nums(off, len, index);
+            let min_l = (cfg.min_fragment_length as u32).max(longest_len) as i32;
+            let n = index.greedy_exact(&self.seq_num_buf, min_l, &mut self.match_buf);
+            if n == 0 {
+                continue;
+            }
+            let ql = self.match_buf[0].ql as u32;
+            // In stock greedyExact, nodes are prepended to `first`, so `first` is the LAST discovered
+            // match (`match_buf[n - 1]`). Keep `match_buf[n - 1]` for verbose substring parity.
+            let head_match = self.match_buf[n - 1];
+            if ql > longest_len {
+                self.best_matches_si.clear();
+                for k in 0..n {
+                    self.best_matches_si.push(self.match_buf[k]);
+                }
+                longest_len = ql;
+                if cfg.verbose {
+                    self.best_matches_verbose.clear();
+                    self.best_matches_verbose
+                        .push((f.pool_off + head_match.qi as u32, head_match.ql as u32));
+                }
+            } else if ql == longest_len {
+                for k in 0..n {
+                    self.best_matches_si.push(self.match_buf[k]);
+                }
+                if cfg.verbose {
+                    self.best_matches_verbose
+                        .push((f.pool_off + head_match.qi as u32, head_match.ql as u32));
+                }
+            }
+        }
+
+        (longest_len, !self.best_matches_si.is_empty())
+    }
+
+    /// GreedyBLOSUM classification (exact match to stock classify_greedyblosum).
+    /// Returns `(best_score, has_hits)`.
+    fn classify_greedy(&mut self, index: &KaijuIndex, cfg: &ClassifyConfig) -> (u32, bool) {
+        self.best_matches_si.clear();
+        self.best_matches_verbose.clear();
+        self.best_match_score = 0;
+
+        while let Some(f) = self.get_next_fragment(self.best_match_score, cfg) {
+            let off = f.pool_off as usize;
+            let len = f.pool_len as usize;
+            let num_mm = f.num_mm as u32;
+            self.translate_to_nums(off, len, index);
+
+            if num_mm > 0 {
+                let min_l = if num_mm == cfg.mismatches {
+                    cfg.min_fragment_length as i32
+                } else {
+                    f.matchlen
+                };
+                let Some(m) = index.extend_with_start(
+                    &self.seq_num_buf,
+                    min_l,
+                    f.si0,
+                    f.si1,
+                    f.matchlen,
+                ) else {
+                    continue;
+                };
+                if cfg.mismatches > 0 && num_mm < cfg.mismatches {
+                    let right_end = (m.qi + m.ql - 1) as usize;
+                    if m.qi > 0 && right_end + 1 >= cfg.min_fragment_length {
+                        let erase_pos = if right_end < len - 1 {
+                            Some(right_end + 1)
+                        } else {
+                            None
+                        };
+                        self.add_mismatch_variants(&f, (m.qi - 1) as usize, erase_pos, m, index, cfg);
+                    }
+                }
+                if (m.ql as usize) < cfg.min_fragment_length {
+                    continue;
+                }
+                let m_off = off + m.qi as usize;
+                let ql = m.ql as usize;
+                let score = calc_score(&self.frag_pool[m_off..m_off + ql], f.diff);
+                if score >= cfg.min_score {
+                    if score > self.best_match_score {
+                        self.best_matches_si.clear();
+                        self.best_matches_si.push(m);
+                        self.best_match_score = score;
+                        if cfg.verbose {
+                            self.best_matches_verbose.clear();
+                            self.best_matches_verbose.push((m_off as u32, ql as u32));
+                        }
+                    } else if score == self.best_match_score {
+                        self.best_matches_si.push(m);
+                        if cfg.verbose {
+                            self.best_matches_verbose.push((m_off as u32, ql as u32));
+                        }
+                    }
+                }
+            } else {
+                // Compute exact score-bound j_min: smallest j where prefix_score[0..=j] >= max(best_match_score, min_score).
+                let thresh = self.best_match_score.max(cfg.min_score);
+                let mut acc = 0u32;
+                let mut j_min = len as i32;
+                for (pos, &aa) in self.frag_pool[off..off + len].iter().enumerate() {
+                    acc += BLOSUM62_DIAG_ASCII[aa as usize];
+                    if acc >= thresh {
+                        j_min = pos as i32;
+                        break;
+                    }
+                }
+                let n = index.max_matches(
+                    &self.seq_num_buf,
+                    cfg.seed_length as i32,
+                    0,
+                    j_min,
+                    &mut self.match_buf,
+                );
+                if n == 0 {
+                    continue;
+                }
+                let head = self.build_stock_si_list(n);
+                let longest_ql = self.match_buf[head].ql as usize;
+
+                if cfg.mismatches > 0 && num_mm < cfg.mismatches {
+                    // Exact match to stock line 485: si_it = si_it->samelen ? si_it->samelen : si_it->next;
+                    let mut cur = head;
+                    while cur != usize::MAX {
+                        let m = self.match_buf[cur];
+                        let right_end = (m.qi + m.ql - 1) as usize;
+                        if m.qi > 0 && right_end + 1 >= cfg.min_fragment_length {
+                            let erase_pos = if right_end < len - 1 {
+                                Some(right_end + 1)
+                            } else {
+                                None
+                            };
+                            self.add_mismatch_variants(
+                                &f,
+                                (m.qi - 1) as usize,
+                                erase_pos,
+                                m,
+                                index,
+                                cfg,
+                            );
+                        }
+                        let sl = self.samelen_idx[cur];
+                        cur = if sl != usize::MAX {
+                            sl
+                        } else {
+                            self.next_idx[cur]
+                        };
+                    }
+                }
+
+                if longest_ql < cfg.min_fragment_length {
+                    continue;
+                }
+                self.eval_match_scores_rec(head, &f, cfg);
+            }
+        }
+
+        (self.best_match_score, !self.best_matches_si.is_empty())
+    }
+
+    fn classify_read_into(
+        &mut self,
+        name: &[u8],
+        seq1: &[u8],
+        seq2: Option<&[u8]>,
+        index: &KaijuIndex,
+        taxonomy: Option<&Taxonomy>,
+        cfg: &ClassifyConfig,
+        out: &mut Vec<u8>,
+    ) {
+        self.reset_read();
+
+        // Short-read early exit matching stock Kaiju/KaijuX/KaijuP
+        if cfg.input_is_protein || cfg.kind == ClassifyKind::KaijuP {
+            if seq1.len() < cfg.min_fragment_length {
+                out.extend_from_slice(b"U\t");
+                out.extend_from_slice(name);
+                out.extend_from_slice(b"\t0\n");
+                return;
+            }
+            self.extract_protein_fragments(seq1, cfg);
+            if cfg.kind == ClassifyKind::KaijuP && self.frag_heap.is_empty() {
+                out.extend_from_slice(b"U\t");
+                out.extend_from_slice(name);
+                out.extend_from_slice(b"\t0\n");
+                return;
+            }
+        } else {
+            let min_nt = cfg.min_fragment_length * 3;
+            let too_short = match seq2 {
+                Some(s2) => seq1.len() < min_nt && s2.len() < min_nt,
+                None => seq1.len() < min_nt,
+            };
+            if too_short {
+                out.extend_from_slice(b"U\t");
+                out.extend_from_slice(name);
+                out.extend_from_slice(b"\t0\n");
+                return;
+            }
+            self.extract_dna_fragments(seq1, cfg);
+            if let Some(s2) = seq2 {
+                self.extract_dna_fragments(s2, cfg);
+            }
+        }
+
+        let (best_val, has_hits) = match cfg.mode {
+            SearchMode::Mem => self.classify_mem(index, cfg),
+            SearchMode::GreedyBlosum => self.classify_greedy(index, cfg),
+        };
+
+        if !has_hits {
+            out.extend_from_slice(b"U\t");
+            out.extend_from_slice(name);
+            if cfg.kind == ClassifyKind::Kaiju {
+                out.extend_from_slice(b"\t0\n");
+            } else {
+                out.push(b'\n');
+            }
+            return;
+        }
+
+        match cfg.kind {
+            ClassifyKind::Kaiju => {
+                // Ultra-fast single-interval LCA cache (non-verbose mode)
+                let mut lca_cached: Option<u64> = None;
+                if !cfg.verbose && self.best_matches_si.len() == 1 {
+                    let m = self.best_matches_si[0];
+                    if m.start < (1u64 << 44) && m.len < (1u32 << 20) {
+                        let key = (m.start << 20) | (m.len as u64);
+                        let slot =
+                            ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> (64 - LCA_CACHE_BITS))
+                                as usize
+                                & LCA_CACHE_MASK;
+                        if self.lca_cache_k[slot] == key {
+                            lca_cached = Some(self.lca_cache_v[slot]);
+                        }
+                    }
+                }
+
+                let lca = if let Some(cached) = lca_cached {
+                    cached
+                } else {
+                    self.match_ids_u64.clear();
+                    self.pending_ks.clear();
+                    for &m in &self.best_matches_si {
+                        for k in m.start..m.start + (m.len as u64) {
+                            let slot = ((k.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                                >> (64 - SUFFIX_CACHE_BITS))
+                                as usize
+                                & SUFFIX_CACHE_MASK;
+                            if self.suffix_cache_k[slot] == k {
+                                let iseq = self.suffix_cache_v[slot] as usize;
+                                let tid = index.seq_taxon_ids[iseq];
+                                if tid != u64::MAX {
+                                    self.match_ids_u64.push(tid);
+                                }
+                            } else {
+                                self.pending_ks.push(k);
+                            }
+                        }
+                    }
+                    if !self.pending_ks.is_empty() {
+                        if self.pending_ks.len() >= 3 && index.is_fast() {
+                            index.get_suffix_iseq_batch(&self.pending_ks, &mut self.batch_iseqs);
+                            for (&k, &iseq_u32) in
+                                self.pending_ks.iter().zip(self.batch_iseqs.iter())
+                            {
+                                let slot = ((k.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                                    >> (64 - SUFFIX_CACHE_BITS))
+                                    as usize
+                                    & SUFFIX_CACHE_MASK;
+                                self.suffix_cache_k[slot] = k;
+                                self.suffix_cache_v[slot] = iseq_u32;
+                                let tid = index.seq_taxon_ids[iseq_u32 as usize];
+                                if tid != u64::MAX {
+                                    self.match_ids_u64.push(tid);
+                                }
+                            }
+                        } else {
+                            for &k in &self.pending_ks {
+                                let iseq = index.get_suffix_iseq(k);
+                                let slot = ((k.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                                    >> (64 - SUFFIX_CACHE_BITS))
+                                    as usize
+                                    & SUFFIX_CACHE_MASK;
+                                self.suffix_cache_k[slot] = k;
+                                self.suffix_cache_v[slot] = iseq as u32;
+                                let tid = index.seq_taxon_ids[iseq];
+                                if tid != u64::MAX {
+                                    self.match_ids_u64.push(tid);
+                                }
+                            }
+                        }
+                    }
+                    self.match_ids_u64.sort_unstable();
+                    self.match_ids_u64.dedup();
+                    let tax = taxonomy.expect("taxonomy required in kaiju mode");
+                    let computed =
+                        tax.lca_from_ids(&self.match_ids_u64, cfg.verbose, &mut self.lca_scratch);
+                    if !cfg.verbose && self.best_matches_si.len() == 1 {
+                        let m = self.best_matches_si[0];
+                        if m.start < (1u64 << 44) && m.len < (1u32 << 20) {
+                            let key = (m.start << 20) | (m.len as u64);
+                            let slot = ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                                >> (64 - LCA_CACHE_BITS))
+                                as usize
+                                & LCA_CACHE_MASK;
+                            self.lca_cache_k[slot] = key;
+                            self.lca_cache_v[slot] = computed;
+                        }
+                    }
+                    computed
+                };
+                if lca > 0 {
+                    out.extend_from_slice(b"C\t");
+                    out.extend_from_slice(name);
+                    out.push(b'\t');
+                    write_u64_ascii(lca, out);
+                    if cfg.verbose {
+                        out.push(b'\t');
+                        write_u64_ascii(best_val as u64, out);
+                        out.push(b'\t');
+                        for &tid in &self.match_ids_u64 {
+                            write_u64_ascii(tid, out);
+                            out.push(b',');
+                        }
+                        out.push(b'\t');
+                        for &(moff, mlen) in &self.best_matches_verbose {
+                            out.extend_from_slice(
+                                &self.frag_pool[moff as usize..(moff + mlen) as usize],
+                            );
+                            out.push(b',');
+                        }
+                    }
+                    out.push(b'\n');
+                } else {
+                    out.extend_from_slice(b"U\t");
+                    out.extend_from_slice(name);
+                    out.extend_from_slice(b"\t0\n");
+                }
+            }
+            ClassifyKind::KaijuX | ClassifyKind::KaijuP => {
+                self.match_ids_iseq.clear();
+                for &m in &self.best_matches_si {
+                    for k in m.start..m.start + (m.len as u64) {
+                        let iseq = index.get_suffix_iseq(k);
+                        self.match_ids_iseq.push(iseq);
+                    }
+                }
+                self.match_ids_iseq.sort_unstable();
+                self.match_ids_iseq.dedup();
+
+                out.extend_from_slice(b"C\t");
+                out.extend_from_slice(name);
+                out.push(b'\t');
+                write_u64_ascii(best_val as u64, out);
+                out.push(b'\t');
+                for &iseq in &self.match_ids_iseq {
+                    out.extend_from_slice(index.ids[iseq].as_bytes());
+                    out.push(b',');
+                }
+                out.push(b'\t');
+                for &(moff, mlen) in &self.best_matches_verbose {
+                    out.extend_from_slice(&self.frag_pool[moff as usize..(moff + mlen) as usize]);
+                    out.push(b',');
+                }
+                out.push(b'\n');
+            }
+        }
+    }
+
+    /// Two-pass chunk processor for non-verbose `kaiju` mode:
+    /// Pass 1 collects all uncached suffix-array positions across the entire 512-read chunk,
+    /// then resolves them in ONE 8-way software-pipelined batch (8x MLP even for single-hit reads!),
+    /// then Pass 2 computes LCAs and formats exact TSV output in original read order.
+    fn process_chunk_into(
+        &mut self,
+        chunk: &ReadChunk,
+        index: &KaijuIndex,
+        taxonomy: Option<&Taxonomy>,
+        cfg: &ClassifyConfig,
+        out: &mut Vec<u8>,
+    ) {
+        let n = chunk.len();
+        if cfg.kind != ClassifyKind::Kaiju || cfg.verbose || !index.is_fast() {
+            for i in 0..n {
+                let name =
+                    &chunk.names[chunk.name_offs[i] as usize..chunk.name_offs[i + 1] as usize];
+                let s1 =
+                    &chunk.seqs1[chunk.seq1_offs[i] as usize..chunk.seq1_offs[i + 1] as usize];
+                let s2 = if chunk.paired {
+                    Some(&chunk.seqs2[chunk.seq2_offs[i] as usize..chunk.seq2_offs[i + 1] as usize])
+                } else {
+                    None
+                };
+                self.classify_read_into(name, s1, s2, index, taxonomy, cfg, out);
+            }
+            return;
+        }
+
+        self.chunk_outcomes.clear();
+        self.chunk_tids.clear();
+        self.pending_ks.clear();
+        self.pending_fixups.clear();
+
+        // Pass 1: classify reads & enqueue all uncached suffix positions across the chunk
+        for i in 0..n {
+            let s1 = &chunk.seqs1[chunk.seq1_offs[i] as usize..chunk.seq1_offs[i + 1] as usize];
+            let s2 = if chunk.paired {
+                Some(&chunk.seqs2[chunk.seq2_offs[i] as usize..chunk.seq2_offs[i + 1] as usize])
+            } else {
+                None
+            };
+
+            self.reset_read();
+            let short = if cfg.input_is_protein {
+                if s1.len() < cfg.min_fragment_length {
+                    true
+                } else {
+                    self.extract_protein_fragments(s1, cfg);
+                    false
+                }
+            } else {
+                let min_nt = cfg.min_fragment_length * 3;
+                let too_short = match s2 {
+                    Some(b2) => s1.len() < min_nt && b2.len() < min_nt,
+                    None => s1.len() < min_nt,
+                };
+                if too_short {
+                    true
+                } else {
+                    self.extract_dna_fragments(s1, cfg);
+                    if let Some(b2) = s2 {
+                        self.extract_dna_fragments(b2, cfg);
+                    }
+                    false
+                }
+            };
+
+            if short {
+                self.chunk_outcomes.push(ChunkReadOutcome::Unclassified);
+                continue;
+            }
+
+            let (_best_val, has_hits) = match cfg.mode {
+                SearchMode::Mem => self.classify_mem(index, cfg),
+                SearchMode::GreedyBlosum => self.classify_greedy(index, cfg),
+            };
+            if !has_hits {
+                self.chunk_outcomes.push(ChunkReadOutcome::Unclassified);
+                continue;
+            }
+
+            let mut lca_key = u64::MAX;
+            if self.best_matches_si.len() == 1 {
+                let m = self.best_matches_si[0];
+                if m.start < (1u64 << 44) && m.len < (1u32 << 20) {
+                    let key = (m.start << 20) | (m.len as u64);
+                    let slot = ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> (64 - LCA_CACHE_BITS))
+                        as usize
+                        & LCA_CACHE_MASK;
+                    if self.lca_cache_k[slot] == key {
+                        self.chunk_outcomes
+                            .push(ChunkReadOutcome::CachedLca(self.lca_cache_v[slot]));
+                        continue;
+                    }
+                    lca_key = key;
+                }
+            }
+
+            let tid_start = self.chunk_tids.len() as u32;
+            for &m in &self.best_matches_si {
+                for k in m.start..m.start + (m.len as u64) {
+                    let slot = ((k.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> (64 - SUFFIX_CACHE_BITS))
+                        as usize
+                        & SUFFIX_CACHE_MASK;
+                    if self.suffix_cache_k[slot] == k {
+                        let iseq = self.suffix_cache_v[slot] as usize;
+                        self.chunk_tids.push(index.seq_taxon_ids[iseq]);
+                    } else {
+                        let dst_idx = self.chunk_tids.len() as u32;
+                        self.chunk_tids.push(u64::MAX);
+                        self.pending_ks.push(k);
+                        self.pending_fixups.push(dst_idx);
+                    }
+                }
+            }
+            let tid_len = (self.chunk_tids.len() as u32) - tid_start;
+            self.chunk_outcomes.push(ChunkReadOutcome::Pending {
+                tid_start,
+                tid_len,
+                lca_key,
+            });
+        }
+
+        // Batch 8-way software-pipelined SA checkpoint walk across the entire chunk!
+        if !self.pending_ks.is_empty() {
+            index.get_suffix_iseq_batch(&self.pending_ks, &mut self.batch_iseqs);
+            for ((&k, &iseq_u32), &dst_idx) in self
+                .pending_ks
+                .iter()
+                .zip(self.batch_iseqs.iter())
+                .zip(self.pending_fixups.iter())
+            {
+                let slot = ((k.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> (64 - SUFFIX_CACHE_BITS))
+                    as usize
+                    & SUFFIX_CACHE_MASK;
+                self.suffix_cache_k[slot] = k;
+                self.suffix_cache_v[slot] = iseq_u32;
+                self.chunk_tids[dst_idx as usize] = index.seq_taxon_ids[iseq_u32 as usize];
+            }
+        }
+
+        // Pass 2: compute LCA and format output lines in exact read order
+        let tax = taxonomy.expect("taxonomy required in kaiju mode");
+        for i in 0..n {
+            let name = &chunk.names[chunk.name_offs[i] as usize..chunk.name_offs[i + 1] as usize];
+            match self.chunk_outcomes[i] {
+                ChunkReadOutcome::Unclassified => {
+                    out.extend_from_slice(b"U\t");
+                    out.extend_from_slice(name);
+                    out.extend_from_slice(b"\t0\n");
+                }
+                ChunkReadOutcome::CachedLca(lca) => {
+                    if lca > 0 {
+                        out.extend_from_slice(b"C\t");
+                        out.extend_from_slice(name);
+                        out.push(b'\t');
+                        write_u64_ascii(lca, out);
+                        out.push(b'\n');
+                    } else {
+                        out.extend_from_slice(b"U\t");
+                        out.extend_from_slice(name);
+                        out.extend_from_slice(b"\t0\n");
+                    }
+                }
+                ChunkReadOutcome::Pending {
+                    tid_start,
+                    tid_len,
+                    lca_key,
+                } => {
+                    self.match_ids_u64.clear();
+                    let s = tid_start as usize;
+                    let e = s + tid_len as usize;
+                    for &tid in &self.chunk_tids[s..e] {
+                        if tid != u64::MAX {
+                            self.match_ids_u64.push(tid);
+                        }
+                    }
+                    let lca = if self.match_ids_u64.len() == 1 {
+                        self.match_ids_u64[0]
+                    } else {
+                        self.match_ids_u64.sort_unstable();
+                        self.match_ids_u64.dedup();
+                        tax.lca_from_ids(&self.match_ids_u64, false, &mut self.lca_scratch)
+                    };
+                    if lca_key != u64::MAX {
+                        let slot =
+                            ((lca_key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> (64 - LCA_CACHE_BITS))
+                                as usize
+                                & LCA_CACHE_MASK;
+                        self.lca_cache_k[slot] = lca_key;
+                        self.lca_cache_v[slot] = lca;
+                    }
+                    if lca > 0 {
+                        out.extend_from_slice(b"C\t");
+                        out.extend_from_slice(name);
+                        out.push(b'\t');
+                        write_u64_ascii(lca, out);
+                        out.push(b'\n');
+                    } else {
+                        out.extend_from_slice(b"U\t");
+                        out.extend_from_slice(name);
+                        out.extend_from_slice(b"\t0\n");
+                    }
+                }
+            }
+        }
+    }
+
+    fn process_chunk(
+        &mut self,
+        chunk: &ReadChunk,
+        index: &KaijuIndex,
+        taxonomy: Option<&Taxonomy>,
+        cfg: &ClassifyConfig,
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(chunk.len() * 40);
+        self.process_chunk_into(chunk, index, taxonomy, cfg, &mut out);
+        out
+    }
+}
+
+#[inline]
+fn write_u64_ascii(mut v: u64, out: &mut Vec<u8>) {
+    if v == 0 {
+        out.push(b'0');
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut i = 20usize;
+    while v > 0 {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    out.extend_from_slice(&buf[i..]);
+}
+
+// ============================================================================
+// Public Entrypoint: Single-Threaded Fast Path & Deadlock-Free Multi-Threaded Pipeline
+// ============================================================================
+
+pub fn run_classify(
+    in1_path: &Path,
+    in2_path: Option<&Path>,
+    out_path: Option<&Path>,
+    index: &KaijuIndex,
+    taxonomy: Option<&Taxonomy>,
+    cfg: &ClassifyConfig,
+) -> Result<(), String> {
+    let paired = in2_path.is_some();
+    let mut reader1 = FastxReader::open(in1_path, paired)?;
+    let mut reader2 = match in2_path {
+        Some(p2) => Some(FastxReader::open(p2, true)?),
+        None => None,
+    };
+
+    let writer: Box<dyn Write + Send> = match out_path {
+        Some(p) => {
+            let f = File::create(p)
+                .map_err(|e| format!("Could not open file {} for writing: {}", p.display(), e))?;
+            Box::new(BufWriter::with_capacity(1 << 20, f))
+        }
+        None => Box::new(BufWriter::with_capacity(1 << 20, io::stdout())),
+    };
+
+    if cfg.num_threads <= 1 {
+        return run_single_threaded(
+            &mut reader1,
+            reader2.as_mut(),
+            writer,
+            in1_path,
+            in2_path,
+            index,
+            taxonomy,
+            cfg,
+        );
+    }
+
+    run_multi_threaded(
+        reader1,
+        reader2,
+        writer,
+        in1_path,
+        in2_path,
+        index,
+        taxonomy,
+        cfg,
+    )
+}
+
+fn read_next_chunk(
+    reader1: &mut FastxReader,
+    reader2: Option<&mut FastxReader>,
+    chunk_id: u64,
+    in1_path: &Path,
+    in2_path: Option<&Path>,
+    name1: &mut Vec<u8>,
+    seq1: &mut Vec<u8>,
+    name2: &mut Vec<u8>,
+    seq2: &mut Vec<u8>,
+    line_scratch: &mut Vec<u8>,
+) -> Result<Option<ReadChunk>, String> {
+    let paired = reader2.is_some();
+    let mut chunk = ReadChunk::new(chunk_id, paired);
+    let mut r2_opt = reader2;
+
+    for _ in 0..CHUNK_READS {
+        let got1 = reader1.next_record(name1, seq1, line_scratch)?;
+        if !got1 {
+            // Check if file2 has extra reads (matches stock Kaiju warning)
+            if let Some(ref mut r2) = r2_opt {
+                if r2.next_record(name2, seq2, line_scratch)? {
+                    if let Some(p2) = in2_path {
+                        eprintln!(
+                            "Warning: File {} has more reads then file {}",
+                            p2.display(),
+                            in1_path.display()
+                        );
+                    }
+                }
+            }
+            break;
+        }
+        if let Some(ref mut r2) = r2_opt {
+            let got2 = r2.next_record(name2, seq2, line_scratch)?;
+            if !got2 {
+                return Err(format!(
+                    "Error: File {} contains more reads then file {}",
+                    in1_path.display(),
+                    in2_path.unwrap().display()
+                ));
+            }
+            if name1 != name2 {
+                return Err(
+                    "Error: Read names are not identical between the two input files. Probably reads are not in the same order in both files.".to_string()
+                );
+            }
+            chunk.push_pe(name1, seq1, seq2);
+        } else {
+            chunk.push_se(name1, seq1);
+        }
+    }
+
+    if chunk.len() == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(chunk))
+    }
+}
+
+fn run_single_threaded(
+    reader1: &mut FastxReader,
+    mut reader2: Option<&mut FastxReader>,
+    mut writer: Box<dyn Write + Send>,
+    in1_path: &Path,
+    in2_path: Option<&Path>,
+    index: &KaijuIndex,
+    taxonomy: Option<&Taxonomy>,
+    cfg: &ClassifyConfig,
+) -> Result<(), String> {
+    let mut state = WorkerState::new();
+    let mut name1 = Vec::with_capacity(128);
+    let mut seq1 = Vec::with_capacity(512);
+    let mut name2 = Vec::with_capacity(128);
+    let mut seq2 = Vec::with_capacity(512);
+    let mut line_scratch = Vec::with_capacity(512);
+    let mut out_buf = Vec::with_capacity(1 << 18);
+    let mut chunk_id: u64 = 0;
+
+    while let Some(chunk) = read_next_chunk(
+        reader1,
+        reader2.as_deref_mut(),
+        chunk_id,
+        in1_path,
+        in2_path,
+        &mut name1,
+        &mut seq1,
+        &mut name2,
+        &mut seq2,
+        &mut line_scratch,
+    )? {
+        chunk_id += 1;
+        state.process_chunk_into(&chunk, index, taxonomy, cfg, &mut out_buf);
+        if out_buf.len() >= (1 << 18) {
+            writer
+                .write_all(&out_buf)
+                .map_err(|e| format!("Write error: {}", e))?;
+            out_buf.clear();
+        }
+    }
+
+    if !out_buf.is_empty() {
+        writer
+            .write_all(&out_buf)
+            .map_err(|e| format!("Write error: {}", e))?;
+    }
+    writer.flush().map_err(|e| format!("Flush error: {}", e))?;
+    Ok(())
+}
+
+fn record_error(abort: &AtomicBool, err_slot: &Mutex<Option<String>>, msg: String) {
+    abort.store(true, AtomicOrdering::Release);
+    if let Ok(mut guard) = err_slot.lock() {
+        if guard.is_none() {
+            *guard = Some(msg);
+        }
+    }
+}
+
+fn run_multi_threaded(
+    mut reader1: FastxReader,
+    mut reader2: Option<FastxReader>,
+    mut writer: Box<dyn Write + Send>,
+    in1_path: &Path,
+    in2_path: Option<&Path>,
+    index: &KaijuIndex,
+    taxonomy: Option<&Taxonomy>,
+    cfg: &ClassifyConfig,
+) -> Result<(), String> {
+    let cap = (cfg.num_threads * 4).clamp(8, 64);
+    let (work_tx, work_rx): (Sender<ReadChunk>, Receiver<ReadChunk>) = bounded(cap);
+    let (out_tx, out_rx): (Sender<(u64, Vec<u8>)>, Receiver<(u64, Vec<u8>)>) = bounded(cap);
+
+    let abort = AtomicBool::new(false);
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+
+    std::thread::scope(|scope| {
+        // 1. Writer thread: owns out_rx exclusively. On write error, drops out_rx + sets abort.
+        let abort_ref = &abort;
+        let err_ref = &first_err;
+        scope.spawn(move || {
+            let rx = out_rx;
+            let mut pending: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+            let mut next_id: u64 = 0;
+
+            while let Ok((cid, buf)) = rx.recv() {
+                if abort_ref.load(AtomicOrdering::Acquire) {
+                    break;
+                }
+                pending.insert(cid, buf);
+                while let Some(data) = pending.remove(&next_id) {
+                    if let Err(e) = writer.write_all(&data) {
+                        record_error(abort_ref, err_ref, format!("Write error: {}", e));
+                        drop(rx);
+                        return;
+                    }
+                    next_id += 1;
+                }
+            }
+            if !abort_ref.load(AtomicOrdering::Acquire) {
+                while let Some(data) = pending.remove(&next_id) {
+                    if let Err(e) = writer.write_all(&data) {
+                        record_error(abort_ref, err_ref, format!("Write error: {}", e));
+                        break;
+                    }
+                    next_id += 1;
+                }
+                if let Err(e) = writer.flush() {
+                    record_error(abort_ref, err_ref, format!("Flush error: {}", e));
+                }
+            }
+            // rx is dropped unconditionally here
+        });
+
+        // 2. Worker threads: each owns a clone of work_rx and out_tx; dropped unconditionally on exit.
+        for _ in 0..cfg.num_threads {
+            let rx = work_rx.clone();
+            let tx = out_tx.clone();
+            let abort_w = &abort;
+            scope.spawn(move || {
+                let mut state = WorkerState::new();
+                while let Ok(chunk) = rx.recv() {
+                    if abort_w.load(AtomicOrdering::Acquire) {
+                        break;
+                    }
+                    let cid = chunk.chunk_id;
+                    let buf = state.process_chunk(&chunk, index, taxonomy, cfg);
+                    if tx.send((cid, buf)).is_err() {
+                        break;
+                    }
+                }
+                // rx and tx dropped unconditionally here
+            });
+        }
+        // Drop parent copies so channels close immediately when reader/workers finish!
+        drop(work_rx);
+        drop(out_tx);
+
+        // 3. Reader runs on main thread inside scope, owning work_tx exclusively.
+        // Any error drops work_tx immediately, unblocking all workers cleanly!
+        let mut name1 = Vec::with_capacity(128);
+        let mut seq1 = Vec::with_capacity(512);
+        let mut name2 = Vec::with_capacity(128);
+        let mut seq2 = Vec::with_capacity(512);
+        let mut line_scratch = Vec::with_capacity(512);
+        let mut chunk_id: u64 = 0;
+
+        loop {
+            if abort.load(AtomicOrdering::Acquire) {
+                break;
+            }
+            match read_next_chunk(
+                &mut reader1,
+                reader2.as_mut(),
+                chunk_id,
+                in1_path,
+                in2_path,
+                &mut name1,
+                &mut seq1,
+                &mut name2,
+                &mut seq2,
+                &mut line_scratch,
+            ) {
+                Ok(Some(chunk)) => {
+                    chunk_id += 1;
+                    if work_tx.send(chunk).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(msg) => {
+                    record_error(&abort, &first_err, msg);
+                    break;
+                }
+            }
+        }
+        // Unconditionally close work_tx BEFORE scope joins workers & writer!
+        drop(work_tx);
+    });
+
+    if let Some(err) = first_err.into_inner().unwrap_or(None) {
+        return Err(err);
+    }
+    Ok(())
+}

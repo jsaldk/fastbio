@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Drop-in `kaiju` replacement: identical CLI to Kaiju (Menzel et al. 2016).
+# Resolves kaiju-fast next to this script (../bin) or on PATH.
+set -euo pipefail
+SELF="$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || realpath "${BASH_SOURCE[0]}")"
+HERE="$(dirname "$SELF")"
+for b in "$HERE/../bin/kaiju-fast" "$HERE/kaiju-fast" "$HERE/../kaiju-fast"; do
+  if [[ -x "$b" ]]; then
+    exec "$b" kaiju "$@"
+  fi
+done
+exec kaiju-fast kaiju "$@"

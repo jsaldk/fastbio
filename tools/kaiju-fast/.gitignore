@@ -1,0 +1,12 @@
+/target
+Cargo.lock
+*.fmi
+*.bwt
+*.sa
+*.out
+*.tsv
+*.fq
+*.fastq
+*.fa
+*.faa
+*.gz

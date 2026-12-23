@@ -1,0 +1,28 @@
+[package]
+name = "picard-fast"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Clean-room Rust + C11 SIMD multi-threaded drop-in accelerated replacement for Picard 2.23.4"
+build = "build.rs"
+
+[[bin]]
+name = "picard-fast"
+path = "src/main.rs"
+
+[dependencies]
+crc32fast = "1.5"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+itoa = "1.0"
+memchr = "2.7"
+memmap2 = "0.9"
+rayon = "1.11"
+rustc-hash = "2.1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = true

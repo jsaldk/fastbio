@@ -1104,6 +1104,52 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "CPU EPYC AVX2 16t (1M SE qtrim)",      throughput: "0.63s (vs 2.63s 16t)", speedup: "4.17x wall / 15.4x CPU", parity: "cmp byte-identical", vram: "0.00 GiB" },
         ],
     },
+    ToolSpec {
+        name: "kaiju-fast",
+        bin: "kaiju-fast",
+        alias: "kaiju",
+        dir: "tools/kaiju-fast",
+        cuda_so: "",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "Kaiju (protein-level metagenomic taxonomic classifier, 8-tool suite)",
+        summary: "Byte-exact Rust + C11 AVX-512/AVX2 8-way MLP FM-index Kaiju + mkbwt/mkfmi/report",
+        peak_throughput: "397k PE reads/s (0.63s / 250k PE Greedy+SEG, 16t)",
+        peak_speedup: "6.5-7.0x SE/PE (16t; 19-25x vs 1t) / 7.9x kaijuReport (-24x RAM)",
+        exact_parity: "100% byte-exact (23/23 verified; bidirectional .fmi interop; 1t==16t)",
+        vram: "0.00 GiB (CPU SIMD)",
+        weights_hint: "No weights required (reads standard Kaiju .fmi & NCBI nodes.dmp/names.dmp)",
+        cache_subdir: "kaiju-fast",
+        example_cmd: "fastbio kaiju -t nodes.dmp -f kaiju_db.fmi -i R1.fq -j R2.fq -a greedy -e 3 -x -z 16",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC AVX2 16t (250k PE Greedy+SEG)", throughput: "0.63s (vs 4.39s 16t)", speedup: "6.95x (24.9x vs 1t)", parity: "100% byte-exact", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (250k SE MEM/Greedy)", throughput: "0.32s / 0.33s",        speedup: "6.49x / 6.76x",       parity: "100% byte-exact", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 1t (kaijuReport/Names)",   throughput: "0.38s / 0.36s",        speedup: "7.89x / 7.81x (-24x RAM)", parity: "100% byte-exact", vram: "0.00 GiB" },
+        ],
+    },
+    ToolSpec {
+        name: "picard-fast",
+        bin: "picard-fast",
+        alias: "picard",
+        dir: "tools/picard-fast",
+        cuda_so: "",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "Broad Picard 2.23.4 (MarkDuplicates, SortSam, metrics, 9 core SAM/BAM tools)",
+        summary: "Zero-JVM / zero-htslib Rust + AVX-512/AVX2 + parallel zlib-rs BGZF Picard drop-in",
+        peak_throughput: "514k PE reads/s MarkDuplicates (1.16s / 597k PE, 16t)",
+        peak_speedup: "10.3x MarkDuplicates (-51-118x RAM) / 9.5x SortSam / 33.3x metrics (16t)",
+        exact_parity: "100% exact (20/20 verified; bidirectional samtools .bai; 1t==16t)",
+        vram: "0.00 GiB (CPU SIMD)",
+        weights_hint: "No weights required",
+        cache_subdir: "picard-fast",
+        example_cmd: "fastbio picard MarkDuplicates I=in.bam O=marked.bam M=metrics.txt CREATE_INDEX=true --THREADS 16",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC AVX2 16t (MarkDuplicates 597k)", throughput: "1.16s (vs 11.92s)", speedup: "10.3x (-51x RAM)",  parity: "100% exact metrics", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (SortSam / AddRG)",     throughput: "0.83s / 0.74s",     speedup: "9.5x / 8.9x",       parity: "100% exact BAM",     vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (Insert/Align Metrics)",throughput: "0.095s / 0.118s",   speedup: "32.6x / 33.3x",     parity: "100% exact TSV",     vram: "0.00 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
@@ -1763,7 +1809,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 46);
+        assert_eq!(TOOLS.len(), 48);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -1811,6 +1857,8 @@ mod tests {
             ("mmseqs", "mmseqs-fast"),
             ("blastp", "blastp-fast"),
             ("bbduk", "bbduk-fast"),
+            ("kaiju", "kaiju-fast"),
+            ("picard", "picard-fast"),
         ] {
             assert_eq!(find_tool(alias).unwrap().name, full);
             assert_eq!(find_tool(full).unwrap().alias, alias);

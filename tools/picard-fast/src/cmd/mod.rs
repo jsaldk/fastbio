@@ -1,0 +1,9 @@
+pub mod add_or_replace_read_groups;
+pub mod build_bam_index;
+pub mod collect_alignment_summary_metrics;
+pub mod collect_insert_size_metrics;
+pub mod fix_mate_information;
+pub mod mark_duplicates;
+pub mod merge_sam_files;
+pub mod sam_to_fastq;
+pub mod sort_sam;
