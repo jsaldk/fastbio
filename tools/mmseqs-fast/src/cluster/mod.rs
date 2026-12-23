@@ -361,7 +361,34 @@ fn merge_clusters(n: usize, steps: &[Vec<Cluster>]) -> Clustering {
     for c in &steps[0] {
         lists[c[0] as usize] = c.clone();
     }
-    for step in &steps[1..] {
+    merge_rest(lists, &steps[1..])
+}
+
+// The first step is the only one with a member allocation per initial
+// cluster. Move its vectors instead of cloning before appending later steps.
+fn merge_owned(n: usize, mut steps: Vec<Vec<Cluster>>) -> Clustering {
+    let mut lists = vec![Vec::new(); n];
+    for c in std::mem::take(&mut steps[0]) {
+        let rep = c[0] as usize;
+        lists[rep] = c;
+    }
+    merge_rest(lists, &steps[1..])
+}
+
+#[cfg(test)]
+#[test]
+fn owned_cascade_keeps_member_order() {
+    for steps in [
+        vec![vec![vec![3,0],vec![2,1]]],
+        vec![vec![vec![3,0],vec![2,1],vec![4]], vec![vec![4,2],vec![3]], vec![vec![3,4]]],
+    ] {
+        let n = steps[0].iter().map(Vec::len).sum();
+        assert_eq!(merge_clusters(n, &steps), merge_owned(n, steps));
+    }
+}
+
+fn merge_rest(mut lists: Vec<Vec<u32>>, steps: &[Vec<Cluster>]) -> Clustering {
+    for step in steps {
         for c in step {
             let rep = c[0] as usize;
             for &m in c {
@@ -498,7 +525,11 @@ pub fn cascaded_cluster_with(db: &SeqDb, p: &Params, eng: &Engines) -> Clusterin
         input = reps(&c);
         steps.push(c);
     }
-    merge_clusters(n, &steps)
+    if std::env::var("FASTBIO_CLUSTER_MOVE").as_deref() == Ok("1") {
+        merge_owned(n, steps)
+    } else {
+        merge_clusters(n, &steps)
+    }
 }
 
 /// Write `<prefix>_cluster.tsv`, `<prefix>_rep_seq.fasta`, `<prefix>_all_seqs.fasta` as
