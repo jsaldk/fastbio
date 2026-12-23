@@ -1,0 +1,25 @@
+[package]
+name = "newick-utils-fast"
+version = "0.1.0"
+edition = "2024"
+description = "High-performance SIMD and Rayon-parallel drop-in replacement for Newick Utilities 1.6"
+license = "BSD-3-Clause"
+
+[[bin]]
+name = "newick-utils-fast"
+path = "src/main.rs"
+
+[dependencies]
+itoa = "1.0"
+memchr = "2.8"
+rayon = "1.12"
+regex = "1.12"
+rustc-hash = "2.1"
+ryu = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

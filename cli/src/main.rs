@@ -1242,6 +1242,29 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "CPU EPYC AVX2 16t (5 Mb mummer -mum -bc)",throughput: "0.623s (vs 8.938s)", speedup: "14.36x (2.74x 1t)", parity: "100% byte-exact",          vram: "0.00 GiB" },
         ],
     },
+    ToolSpec {
+        name: "newick-utils-fast",
+        bin: "newick-utils-fast",
+        alias: "newick-utils",
+        dir: "tools/newick-utils-fast",
+        cuda_so: "",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "Newick Utilities 1.6 (12 nw_* phylogenetic tree commands)",
+        summary: "Flat-arena Rust + Euler-RMQ O(1) LCA + Rayon parallel Newick Utilities drop-in",
+        peak_throughput: "1M pairwise LCA distances in 0.035s (1k-leaf -mm) | 5.6M leaves/s nw_stats",
+        peak_speedup: "2,156x nw_distance -mm (1k; >4,700x 2k) / 22-28x bootstrap / 7-11x 100k tree",
+        exact_parity: "60/60 100% byte-exact cmp across all 12 tools (1t==16t)",
+        vram: "0.00 GiB (CPU SIMD)",
+        weights_hint: "No weights required",
+        cache_subdir: "newick-utils-fast",
+        example_cmd: "fastbio newick-utils nw_distance -m m -s l tree.nwk",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC AVX2 16t (1k-leaf nw_distance -mm)", throughput: "0.035s (vs 75.08s)", speedup: "2,156.2x (407x 1t)", parity: "100% byte-exact", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (1000x2k bootstrap trees)", throughput: "0.076-0.212s",       speedup: "21.6-27.7x",        parity: "100% byte-exact", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (100k-leaf single tree)",   throughput: "0.018-0.044s",       speedup: "6.7-10.9x (-6-11x RAM)", parity: "100% byte-exact", vram: "0.00 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
@@ -1901,7 +1924,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 52);
+        assert_eq!(TOOLS.len(), 53);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -1955,6 +1978,7 @@ mod tests {
             ("bedops", "bedops-fast"),
             ("seqkit", "seqkit-fast"),
             ("mummer", "mummer-fast"),
+            ("newick-utils", "newick-utils-fast"),
         ] {
             assert_eq!(find_tool(alias).unwrap().name, full);
             assert_eq!(find_tool(full).unwrap().alias, alias);
