@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 44 Native Tools
+## Overview of All 45 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 44 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 45 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -552,6 +552,21 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>386M → <b>447M</b> (344k) · 686M → <b>863M</b> (575k, 0 VRAM)</sub></td>
       <td><sub>100% exact (40/40 verified, 1t=16t)</sub></td>
     </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/blastp-fast/README.md">blastp-fast</a></b><br><sub>NCBI BLAST+ 2.9.0 · <a href="https://blast.ncbi.nlm.nih.gov/">Code</a> · <a href="https://doi.org/10.1186/1471-2105-10-421">Paper</a></sub></td>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-4-7-52-4x.svg" alt="4.7-52.4x"><br><sub>4.7–4.9× 100q · 6.6× 500q (8.3× 44k-aa) · 52.4× RTX 5090</sub></td>
+      <td><sub>36.3s → <b>7.38s</b> (100q L40) · 1710s → <b>258s</b> (500q)</sub></td>
+      <td><sub>0.35G → <b>0.84G</b> RAM + <b>0.52G</b> VRAM (−5.6×)</sub></td>
+      <td><sub>100% byte-identical <code>cmp</code> (34/34 verified)</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-1-1-2-4x.svg" alt="1.1-2.4x"><br><sub>2.4× 500q (16t) · 1.25× 100q (16t, AVX2/AVX-512)</sub></td>
+      <td><sub>840s → <b>350s</b> (500q, 16t) · 21.0s → <b>16.7s</b> (100q)</sub></td>
+      <td><sub>0.28G → <b>0.35G</b> (100q) · 0.95G → <b>1.48G</b> (0 VRAM)</sub></td>
+      <td><sub>100% byte-identical <code>cmp</code> (1t=16t=GPU)</sub></td>
+    </tr>
   </tbody>
 </table>
 
@@ -624,7 +639,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 ```bash
 ./scripts/build_all.sh
-./dist/bin/fastbio list     # List all 44 registered tools
+./dist/bin/fastbio list     # List all 45 registered tools
 ./dist/bin/fastbio bench    # Print benchmark table
 ./dist/bin/fastbio info     # Inspect local CPU SIMD ISAs & NVIDIA GPUs
 ./dist/bin/fastbio doctor   # Verify toolchain and shared library health

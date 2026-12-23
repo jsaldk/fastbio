@@ -20,7 +20,7 @@ echo "=== Building fastbio unified CLI ==="
 CLI_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/cli/target}"
 cp "$CLI_TARGET_DIR/release/fastbio" "$DIST_BIN/fastbio"
 
-ALL_TOOLS=(muscle-fast mafft-fast famsa-fast plmc-cuda gemme-fast catapro-fast grasp-fast enzymm-fast allmetal3d-fast squidly-fast fieldtools-fast kraken2-fast prodigal-fast fasttree-fast emboss-align-fast hmmer-fast dssp-fast tmalign-fast lolalign-fast bwamem-fast jet2-fast fpocket-fast cdhit-fast clustalo-fast trimal-fast propka-fast freesasa-fast bedtools-fast infernal-fast bowtie2-fast mcl-fast cutadapt-fast trimmomatic-fast fastqc-fast mash-fast fastani-fast seqtk-fast aragorn-fast barrnap-fast fastp-fast kallisto-fast clustalw-fast samtools-fast mmseqs-fast)
+ALL_TOOLS=(muscle-fast mafft-fast famsa-fast plmc-cuda gemme-fast catapro-fast grasp-fast enzymm-fast allmetal3d-fast squidly-fast fieldtools-fast kraken2-fast prodigal-fast fasttree-fast emboss-align-fast hmmer-fast dssp-fast tmalign-fast lolalign-fast bwamem-fast jet2-fast fpocket-fast cdhit-fast clustalo-fast trimal-fast propka-fast freesasa-fast bedtools-fast infernal-fast bowtie2-fast mcl-fast cutadapt-fast trimmomatic-fast fastqc-fast mash-fast fastani-fast seqtk-fast aragorn-fast barrnap-fast fastp-fast kallisto-fast clustalw-fast samtools-fast mmseqs-fast blastp-fast)
 if [ "${#SELECTED[@]}" -eq 0 ]; then
   TOOLS=("${ALL_TOOLS[@]}")
 else
@@ -78,7 +78,7 @@ if [ "$CPU_ONLY" -eq 0 ] && command -v nvcc >/dev/null 2>&1; then
           echo "  tools/mmseqs-fast/tools/build_cuda.sh -> $DIST_BIN"
           bash "$ROOT/tools/mmseqs-fast/tools/build_cuda.sh" "$DIST_BIN"
         fi ;;
-      kraken2-fast|prodigal-fast|fasttree-fast|emboss-align-fast|hmmer-fast|gemme-fast|fieldtools-fast|dssp-fast|tmalign-fast|lolalign-fast|bwamem-fast|fpocket-fast|cdhit-fast|clustalo-fast)
+      kraken2-fast|prodigal-fast|fasttree-fast|emboss-align-fast|hmmer-fast|gemme-fast|fieldtools-fast|dssp-fast|tmalign-fast|lolalign-fast|bwamem-fast|fpocket-fast|cdhit-fast|clustalo-fast|blastp-fast)
         if [ -f "$ROOT/tools/$tool/scripts/build_cuda.sh" ]; then
           echo "  tools/$tool/scripts/build_cuda.sh -> $DIST_BIN"
           bash "$ROOT/tools/$tool/scripts/build_cuda.sh" "$DIST_BIN"

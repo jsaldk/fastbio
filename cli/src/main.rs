@@ -1056,6 +1056,29 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "GPU A5000 / L40 16t (sprot 575k linclust)", throughput: "2.98s / 3.09s (vs 17.1/15.4s)", speedup: "5.7x / 5.0x", parity: "CPU==CU13==CU12", vram: "CUDA 13/12" },
         ],
     },
+    ToolSpec {
+        name: "blastp-fast",
+        bin: "blastp-fast",
+        alias: "blastp",
+        dir: "tools/blastp-fast",
+        cuda_so: "libblastp_fast_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "NCBI BLAST+ 2.9.0 (blastp protein search, .pin/.phr/.psq & -subject)",
+        summary: "Byte-exact Rust + C11 AVX-512/AVX2 + dual CUDA 13/12 blastp drop-in",
+        peak_throughput: "13.6 q/s L40 GPU (bench100 vs 575k Swiss-Prot) / 52.4x RTX 5090",
+        peak_speedup: "4.7-4.9x L40 (100q) / 6.6x (500q) / 52.4x RTX 5090 / 2.4x CPU (500q)",
+        exact_parity: "100% byte-identical cmp (34/34 verified; NCBI==CPU==CU13==CU12)",
+        vram: "0.52-1.52 GiB (CUDA 13/12 dlopen)",
+        weights_hint: "No weights required (reads standard NCBI makeblastdb .pin/.phr/.psq or -subject)",
+        cache_subdir: "blastp-fast",
+        example_cmd: "fastbio blastp -query q.fa -db swissprot -outfmt 6 -num_threads 8",
+        benchmarks: &[
+            BenchRow { backend: "GPU L40 CU12/13 (100q vs 575k sprot)", throughput: "7.38s / 7.72s (vs 36.27s 8t)", speedup: "4.91x / 4.70x", parity: "cmp byte-identical", vram: "0.52 GiB" },
+            BenchRow { backend: "GPU L40 CU13 (500q incl. 44k-aa)", throughput: "258.2s (vs 1709.8s Xeon 8t)", speedup: "6.62x (4.73x vs v0.1)", parity: "cmp byte-identical", vram: "1.46 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (500q vs 575k)", throughput: "350.0s (vs 840.1s 16t)", speedup: "2.40x (1.25x 100q)", parity: "cmp byte-identical", vram: "0.00 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
@@ -1715,7 +1738,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 44);
+        assert_eq!(TOOLS.len(), 45);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -1761,6 +1784,7 @@ mod tests {
             ("clustalw2", "clustalw-fast"),
             ("samtools", "samtools-fast"),
             ("mmseqs", "mmseqs-fast"),
+            ("blastp", "blastp-fast"),
         ] {
             assert_eq!(find_tool(alias).unwrap().name, full);
             assert_eq!(find_tool(full).unwrap().alias, alias);

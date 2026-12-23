@@ -23,6 +23,7 @@ ALL_TOOLS=(
   freesasa-fast bedtools-fast infernal-fast bowtie2-fast mcl-fast cutadapt-fast
   trimmomatic-fast fastqc-fast mash-fast fastani-fast seqtk-fast aragorn-fast
   barrnap-fast fastp-fast kallisto-fast clustalw-fast samtools-fast mmseqs-fast
+  blastp-fast
 )
 
 usage() {
@@ -77,7 +78,8 @@ Tools (short alias or full name, ordered by popularity):
   clustalw | clustalw2 | clustalw-fast  ClustalW 2.1 SIMD + MT progressive MSA (7 formats)
   samtools | samtools-fast     samtools 1.7 SIMD + parallel zlib-rs BGZF SAM/BAM/BAI (11 subcmds)
   mmseqs | mmseqs-fast         MMseqs2 18-8cc5c SIMD + CUDA easy-linclust/cluster/search
-  all                          Install all 44 tools
+  blastp | blastp-fast         NCBI BLAST+ 2.9.0 byte-exact protein search (SIMD + CUDA 13/12)
+  all                          Install all 45 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -136,6 +138,7 @@ resolve_tool() {
     clustalw|clustalw2|clustalw-fast|clustalw2-fast) echo "clustalw-fast:clustalw2" ;;
     samtools|samtools-fast)     echo "samtools-fast:samtools" ;;
     mmseqs|mmseqs2|mmseqs-fast) echo "mmseqs-fast:mmseqs" ;;
+    blastp|blastp-fast)         echo "blastp-fast:blastp" ;;
     *) echo "" ;;
   esac
 }

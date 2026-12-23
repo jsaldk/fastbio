@@ -1,0 +1,27 @@
+[package]
+name = "blastp-fast"
+version = "0.1.0"
+edition = "2021"
+license = "CC0-1.0"
+description = "Native Rust + SIMD + CUDA drop-in reimplementation of NCBI BLAST+ blastp"
+
+[lib]
+name = "blastp_fast"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "blastp-fast"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = "symbols"
+
+[profile.test]
+opt-level = 3
