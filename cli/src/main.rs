@@ -1173,6 +1173,29 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "CPU EPYC AVX2 16t (500k PE plain .fq)",  throughput: "4.43s (vs 6.33s disk)", speedup: "1.43x wall / 13.1x CPU", parity: "100% seq/qual exact", vram: "0.00 GiB" },
         ],
     },
+    ToolSpec {
+        name: "bedops-fast",
+        bin: "bedops-fast",
+        alias: "bedops",
+        dir: "tools/bedops-fast",
+        cuda_so: "",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "BEDOPS 2.4.1 (bedops, sort-bed, bedmap, closest-features, bedextract)",
+        summary: "Multi-call Rust + SIMD + per-chrom parallel sweep-line BEDOPS 2.4.1 drop-in",
+        peak_throughput: "13.2M intervals/s bedmap (0.076s / 1M x 1M, 16t)",
+        peak_speedup: "36.7x bedmap / 23-27x bedops & closest / 16.4x sort-bed (16t; 5.1x 1t)",
+        exact_parity: "100% byte-exact cmp (43/43 + 48/48 --tmean; 1t==16t)",
+        vram: "0.00 GiB (CPU SIMD)",
+        weights_hint: "No weights required",
+        cache_subdir: "bedops-fast",
+        example_cmd: "fastbio bedops -m a.bed b.bed",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC AVX2 16t (bedmap 4-ops 1M x 1M)", throughput: "0.076s (vs 2.798s)", speedup: "36.69x", parity: "100% byte-exact", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (bedops -m/-i/-d/-e/-p)", throughput: "0.043-0.096s",       speedup: "23.2-27.3x", parity: "100% byte-exact", vram: "0.00 GiB" },
+            BenchRow { backend: "CPU EPYC AVX2 16t (sort-bed 1M)",          throughput: "0.090s (vs 1.477s)", speedup: "16.35x (5.08x 1t)", parity: "100% byte-exact", vram: "0.00 GiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
@@ -1832,7 +1855,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 49);
+        assert_eq!(TOOLS.len(), 50);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -1883,6 +1906,7 @@ mod tests {
             ("kaiju", "kaiju-fast"),
             ("picard", "picard-fast"),
             ("bbmerge", "bbmerge-fast"),
+            ("bedops", "bedops-fast"),
         ] {
             assert_eq!(find_tool(alias).unwrap().name, full);
             assert_eq!(find_tool(full).unwrap().alias, alias);

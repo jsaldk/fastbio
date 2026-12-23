@@ -1,0 +1,25 @@
+[package]
+name = "bedops-fast"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only"
+description = "Clean-room Rust + SIMD accelerated drop-in replacement for BEDOPS core utilities"
+
+[[bin]]
+name = "bedops-fast"
+path = "src/main.rs"
+
+[dependencies]
+fast-float2 = "0.2"
+itoa = "1"
+memchr = "2"
+memmap2 = "0.9"
+rayon = "1"
+rustc-hash = "2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

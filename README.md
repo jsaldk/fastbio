@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 49 Native Tools
+## Overview of All 50 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 49 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 50 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -599,6 +599,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>515M → <b>5.0M</b> (−103× 1t) · 311M → <b>70M</b> (16t, 0 VRAM)</sub></td>
       <td><sub>100% seq/qual exact (18/18 verified, 99% agree, 1t=16t)</sub></td>
     </tr>
+    <tr>
+      <td><b><a href="tools/bedops-fast/README.md">bedops-fast</a></b><br><sub>BEDOPS 2.4.1 (5 tools) · <a href="https://github.com/bedops/bedops">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/bts277">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-16-4-36-7x.svg" alt="16.4-36.7x"><br><sub>36.7× <code>bedmap</code> · 23–27× <code>bedops</code>/<code>closest</code> · 16.4× <code>sort-bed</code> (16t)</sub></td>
+      <td><sub>2.80s → <b>0.076s</b> (<code>bedmap</code> 1M×1M) · 1.48s → <b>0.090s</b> (<code>sort-bed</code>)</sub></td>
+      <td><sub>54M → <b>76–97M</b> <code>sort-bed</code> · 74–129M parallel sweep (0 VRAM)</sub></td>
+      <td><sub>100% byte-exact <code>cmp</code> (43/43 + 48/48 <code>--tmean</code>, 1t=16t)</sub></td>
+    </tr>
   </tbody>
 </table>
 
@@ -668,6 +676,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**Kaiju**](https://github.com/bioinformatics-centre/kaiju) (`kaiju`/`mkbwt`/`mkfmi`/`kaijuReport`) | Peter Menzel, Kim Lee Ng & Anders Krogh (Univ. of Copenhagen) | [Code](https://github.com/bioinformatics-centre/kaiju) · [Paper](https://doi.org/10.1038/ncomms11257) · GPL-3.0 · [fastbio](tools/kaiju-fast/README.md) |
 | [**Picard**](https://github.com/broadinstitute/picard) (2.23.4, `MarkDuplicates`/`SortSam`/metrics) | Broad Institute | [Code](https://github.com/broadinstitute/picard) · MIT · [fastbio](tools/picard-fast/README.md) |
 | [**BBTools BBMerge**](https://sourceforge.net/projects/bbmap/) (38.94) | Brian Bushnell, Jonathan Rood & Esther Singer (DOE JGI, LBNL) | [Code](https://sourceforge.net/projects/bbmap/) · [Paper](https://doi.org/10.1371/journal.pone.0185056) · BSD-3-Clause · [fastbio](tools/bbmerge-fast/README.md) |
+| [**BEDOPS**](https://github.com/bedops/bedops) (2.4.1, `bedops`/`sort-bed`/`bedmap`/`closest-features`/`bedextract`) | Shane Neph, M. Scott Kuehn, Alex P. Reynolds, Eric Haugen, Robert E. Thurman, Audra K. Johnson, Eric Rynes, Matthew T. Maurano, Jeff Vierstra, Sean Thomas, Richard Sandstrom, Eric Humbert & John A. Stamatoyannopoulos | [Code](https://github.com/bedops/bedops) · [Paper](https://doi.org/10.1093/bioinformatics/bts277) · GPL-2.0 · [fastbio](tools/bedops-fast/README.md) |
 
 ---
 
@@ -675,7 +684,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 ```bash
 ./scripts/build_all.sh
-./dist/bin/fastbio list     # List all 49 registered tools
+./dist/bin/fastbio list     # List all 50 registered tools
 ./dist/bin/fastbio bench    # Print benchmark table
 ./dist/bin/fastbio info     # Inspect local CPU SIMD ISAs & NVIDIA GPUs
 ./dist/bin/fastbio doctor   # Verify toolchain and shared library health

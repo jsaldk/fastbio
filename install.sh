@@ -23,7 +23,7 @@ ALL_TOOLS=(
   freesasa-fast bedtools-fast infernal-fast bowtie2-fast mcl-fast cutadapt-fast
   trimmomatic-fast fastqc-fast mash-fast fastani-fast seqtk-fast aragorn-fast
   barrnap-fast fastp-fast kallisto-fast clustalw-fast samtools-fast mmseqs-fast
-  blastp-fast bbduk-fast kaiju-fast picard-fast bbmerge-fast
+  blastp-fast bbduk-fast kaiju-fast picard-fast bbmerge-fast bedops-fast
 )
 
 usage() {
@@ -83,7 +83,8 @@ Tools (short alias or full name, ordered by popularity):
   kaiju | mkbwt | mkfmi | kaiju-fast  Kaiju SIMD taxonomic read classifier & 8-tool FM-index suite
   picard | picard-fast         Broad Picard 2.23.4 MarkDuplicates/SortSam/metrics (zero JVM/htslib)
   bbmerge | bbmerge.sh | bbmerge-fast  BBTools 38.94 BBMerge SIMD paired-end read merger (.fq/.gz)
-  all                          Install all 49 tools
+  bedops | sort-bed | bedmap | bedops-fast  BEDOPS 2.4.1 parallel genomic interval suite (5 tools)
+  all                          Install all 50 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -147,6 +148,7 @@ resolve_tool() {
     kaiju|kaijup|kaijux|mkbwt|mkfmi|kaijuReport|addTaxonNames|mergeOutputs|kaiju-fast) echo "kaiju-fast:kaiju" ;;
     picard|picard-fast)         echo "picard-fast:picard" ;;
     bbmerge|bbmerge.sh|bbmerge-fast) echo "bbmerge-fast:bbmerge.sh" ;;
+    bedops|sort-bed|bedmap|closest-features|bedextract|bedops-fast) echo "bedops-fast:bedops,sort-bed,bedmap,closest-features,bedextract" ;;
     *) echo "" ;;
   esac
 }
