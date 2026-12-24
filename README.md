@@ -1409,9 +1409,9 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/bamtools-fast/README.md">bamtools-fast</a></b><br><sub>BamTools v2.3.0 · <a href="https://github.com/pezmaster31/bamtools">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btr174">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-2-4-35-3x.svg" alt="2.4-35.3x"><br><sub>35.25× <code>cov</code> · 20.78× <code>sort</code> · 11.16× <code>filter</code> · 7.97× <code>fastq</code></sub></td>
-      <td><sub>15.51s → <b>0.44s</b> · 16.42s → <b>0.79s</b></sub></td>
-      <td><sub>302M → <b>288M</b> (sort, 0 VRAM)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-1-3-67-3x.svg" alt="1.3-67.3x"><br><sub>67.3× <code>cov</code> · 17.7× <code>sort</code> · 16.9× <code>filter</code> · 6.6× <code>stats</code> (1.3× 1t)</sub></td>
+      <td><sub>11.44s → <b>0.17s</b> · 0.66s → <b>0.10s</b></sub></td>
+      <td><sub>4M → <b>2M</b> (1t) / <b>8M</b> (16t, 0 VRAM)</sub></td>
       <td><sub>100% BYTE-EXACT (stats/count/fa/fq/sam/filter)</sub></td>
     </tr>
     <tr>
@@ -1439,8 +1439,8 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/hmmbuild-fast/README.md">hmmbuild-fast</a></b><br><sub>HMMER 3.4 (<code>hmmbuild</code> / <code>hmmalign</code> / <code>hmmemit</code>) · <a href="http://hmmer.org/">Code</a> · <a href="https://doi.org/10.1371/journal.pcbi.1002195">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-2-8-29-7x.svg" alt="2.8-29.7x"><br><sub>19.0× build · 29.7× <code>multi_50</code> · 10.4× <code>hmmalign</code> 16t · 2.9× <code>hmmemit</code></sub></td>
-      <td><sub>0.19s → <b>0.01s</b> · 2.49s → <b>0.24s</b> (align)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-5-2-29-9x.svg" alt="5.2-29.9x"><br><sub>29.9× <code>hmmalign</code> 16t (5.17× 1t) · 11.4× build · 8.17× <code>multi_50</code></sub></td>
+      <td><sub>2.38s → <b>0.08s</b> (16t) · <b>0.46s</b> (1t)</sub></td>
       <td><sub>8M → <b>3M</b> RAM (0 VRAM)</sub></td>
       <td><sub><code>hmmsearch</code> r=0.999487 (199/199, 20/20)</sub></td>
     </tr>

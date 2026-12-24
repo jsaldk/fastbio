@@ -5,6 +5,7 @@ use hmmbuild_fast::fasta::read_fasta;
 use hmmbuild_fast::ffi::{self, Device};
 use hmmbuild_fast::hmm::HmmProfile;
 use hmmbuild_fast::msa::read_msas;
+use hmmbuild_fast::pool;
 use hmmbuild_fast::profile_build::{build_profile, BuildOpts, EffnMode, PriorMode, WeightMode};
 use std::env;
 use std::fs;
@@ -36,7 +37,7 @@ fn main() {
                 return;
             }
             "-V" | "--version" => {
-                println!("hmmbuild-fast 0.1.0 (HMMER 3.4 compatible clean-room CLI)");
+                println!("hmmbuild-fast 0.2.0 (HMMER 3.4 compatible clean-room CLI)");
                 return;
             }
             _ => ("hmmbuild", &args[1..]),
@@ -61,7 +62,7 @@ fn main() {
 
 fn print_root_help() {
     println!(
-        "hmmbuild-fast 0.1.0 :: clean-room HMMER 3.4 profile suite\n\
+        "hmmbuild-fast 0.2.0 :: clean-room HMMER 3.4 profile suite\n\
          Usage:\n\
          \thmmbuild-fast hmmbuild [options] <hmmfile_out> <msafile>\n\
          \thmmbuild-fast hmmalign [options] <hmmfile> <seqfile>\n\
@@ -82,7 +83,7 @@ fn run_hmmbuild(args: &[String]) -> Result<(), String> {
         match a {
             "-h" | "--help" => {
                 println!(
-                    "# hmmbuild :: profile HMM construction (hmmbuild-fast 0.1.0)\n\
+                    "# hmmbuild :: profile HMM construction (hmmbuild-fast 0.2.0)\n\
                      Usage: hmmbuild [-options] <hmmfile_out> <msafile>\n\
                      Options: -n <s>, -o <f>, -O <f>, --amino, --dna, --rna, --fast, --hand,\n\
                        --symfrac <x>, --wpb, --wnone, --wgiven, --eent, --enone, --eset <x>,\n\
@@ -174,28 +175,69 @@ fn run_hmmbuild(args: &[String]) -> Result<(), String> {
     let msa_path = Path::new(&pos[1]);
     let msas = read_msas(msa_path, informat.as_deref())?;
 
-    let mut out_text = String::new();
+    let mut out_text = String::with_capacity(msas.len() * 16_384);
     let mut summary = String::new();
-    summary.push_str("# hmmbuild :: profile HMM construction (hmmbuild-fast 0.1.0)\n");
-    summary.push_str(&format!(
-        "# idx  name                 nseq  alen  mlen     eff_n\n"
-    ));
+    summary.push_str("# hmmbuild :: profile HMM construction (hmmbuild-fast 0.2.0)\n");
+    summary.push_str("# idx  name                 nseq  alen  mlen     eff_n\n");
 
-    for (idx, msa) in msas.iter().enumerate() {
-        let mut local_opts = opts.clone();
-        if msas.len() > 1 && idx > 0 {
-            local_opts.name = None;
-        }
-        let prof = build_profile(msa, &local_opts)?;
-        out_text.push_str(&prof.to_hmmer3_string());
+    let built: Vec<Result<(String, String, usize, usize, usize, f64), String>> =
+        if msas.len() > 1 && opts.cpu > 1 {
+            let indexed: Vec<(usize, &hmmbuild_fast::msa::Msa)> = msas.iter().enumerate().collect();
+            pool::parallel_map_with_state(
+                &indexed,
+                opts.cpu,
+                || (),
+                |_, &(idx, msa)| {
+                    let mut local_opts = opts.clone();
+                    local_opts.cpu = 1;
+                    if idx > 0 {
+                        local_opts.name = None;
+                    }
+                    build_profile(msa, &local_opts).map(|prof| {
+                        (
+                            prof.to_hmmer3_string(),
+                            prof.name,
+                            prof.nseq,
+                            msa.alen(),
+                            prof.length,
+                            prof.effn,
+                        )
+                    })
+                },
+            )
+        } else {
+            msas.iter()
+                .enumerate()
+                .map(|(idx, msa)| {
+                    let mut local_opts = opts.clone();
+                    if msas.len() > 1 && idx > 0 {
+                        local_opts.name = None;
+                    }
+                    build_profile(msa, &local_opts).map(|prof| {
+                        (
+                            prof.to_hmmer3_string(),
+                            prof.name,
+                            prof.nseq,
+                            msa.alen(),
+                            prof.length,
+                            prof.effn,
+                        )
+                    })
+                })
+                .collect()
+        };
+
+    for (idx, res) in built.into_iter().enumerate() {
+        let (hmm_str, name, nseq, alen, mlen, effn) = res?;
+        out_text.push_str(&hmm_str);
         summary.push_str(&format!(
             "{:<5} {:<20} {:>5} {:>5} {:>5} {:>9.2}\n",
             idx + 1,
-            prof.name,
-            prof.nseq,
-            msa.alen(),
-            prof.length,
-            prof.effn
+            name,
+            nseq,
+            alen,
+            mlen,
+            effn
         ));
     }
 
@@ -222,7 +264,7 @@ fn run_hmmalign(args: &[String]) -> Result<(), String> {
         match a {
             "-h" | "--help" => {
                 println!(
-                    "# hmmalign :: align sequences to a profile HMM (hmmbuild-fast 0.1.0)\n\
+                    "# hmmalign :: align sequences to a profile HMM (hmmbuild-fast 0.2.0)\n\
                      Usage: hmmalign [-options] <hmmfile> <seqfile>\n\
                      Options: -o <f>, --trim, --amino, --dna, --rna, --mapali <f>,\n\
                        --informat <s>, --outformat {{stockholm,pfam,afa,a2m}}, --cpu <n>,\n\
@@ -299,7 +341,7 @@ fn run_hmmemit(args: &[String]) -> Result<(), String> {
         match a {
             "-h" | "--help" => {
                 println!(
-                    "# hmmemit :: sample sequences from a profile HMM (hmmbuild-fast 0.1.0)\n\
+                    "# hmmemit :: sample sequences from a profile HMM (hmmbuild-fast 0.2.0)\n\
                      Usage: hmmemit [-options] <hmmfile>\n\
                      Options: -o <f>, -N <n>, -a, -c, -C, -p, -L <n>, --minl <x>, --minu <x>, --seed <n>"
                 );

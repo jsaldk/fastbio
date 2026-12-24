@@ -57,9 +57,34 @@ pub struct AlignedSeq {
     pub name: String,
     /// Per-node match char (or `-` if deleted) for nodes `1..=M`.
     pub match_ch: Vec<u8>,
-    /// Inserts BEFORE node `k` (index `0` = N-terminal tail, `k` = after node `k`, `M` = C-terminal tail).
-    pub inserts: Vec<Vec<u8>>,
+    /// Flat insert residue bytes referenced by `ins_runs`.
+    pub ins_data: Vec<u8>,
+    /// Sorted `(slot, start, len)` runs where slot `0` = N-tail, `1..M` = after node `k`, `M` = C-tail.
+    pub ins_runs: Vec<(u32, u32, u32)>,
     pub score: f32,
+}
+
+struct AlignScratch {
+    encoded: Vec<u8>,
+    dp_buf: Vec<f32>,
+    tb: Vec<u8>,
+}
+
+impl AlignScratch {
+    fn new(m_len: usize) -> Self {
+        Self {
+            encoded: Vec::with_capacity(512),
+            dp_buf: vec![0.0f32; 6 * (m_len + 1)],
+            tb: Vec::with_capacity(512 * (m_len + 1)),
+        }
+    }
+
+    #[inline]
+    fn ensure_tb(&mut self, needed: usize) {
+        if self.tb.len() < needed {
+            self.tb.resize(needed, 0u8);
+        }
+    }
 }
 
 struct ModelTables {
@@ -76,6 +101,11 @@ struct ModelTables {
     emit_m: Vec<f32>,
     /// Insert log-odds scores stored by symbol `a * (m_len + 1) + k` (zero for neutral).
     emit_i: Vec<f32>,
+    /// Node-major match log-odds `[k][a]` with stride `em_stride = k_alpha + 1` for batch8 L1 hits.
+    emit_m_ka: Vec<f32>,
+    /// Node-major insert log-odds `[k][a]` with stride `em_stride = k_alpha + 1`.
+    emit_i_ka: Vec<f32>,
+    em_stride: usize,
     entry_bias: f32,
 }
 
@@ -136,6 +166,18 @@ impl ModelTables {
             }
         }
 
+        let em_stride = k_alpha + 1;
+        let mut emit_m_ka = vec![0.0f32; (m + 1) * em_stride];
+        let mut emit_i_ka = vec![0.0f32; (m + 1) * em_stride];
+        for a in 0..k_alpha {
+            let row_m = &emit_m[a * (m + 1)..(a + 1) * (m + 1)];
+            let row_i = &emit_i[a * (m + 1)..(a + 1) * (m + 1)];
+            for k in 1..=m {
+                emit_m_ka[k * em_stride + a] = row_m[k];
+                emit_i_ka[k * em_stride + a] = row_i[k];
+            }
+        }
+
         // Local entry penalty (~ ln(2 / (M*(M+1))))
         let entry_bias = -(2.0 / ((m * (m + 1)).max(2) as f64)).ln().abs() as f32;
 
@@ -151,133 +193,85 @@ impl ModelTables {
             t_dd,
             emit_m,
             emit_i,
+            emit_m_ka,
+            emit_i_ka,
+            em_stride,
             entry_bias,
         }
     }
 }
 
-fn align_one_cpu(
+struct BatchScratch {
+    enc: Vec<u8>,
+    dp_buf: Vec<f32>,
+    tb: Vec<u8>,
+    single: AlignScratch,
+}
+
+impl BatchScratch {
+    fn new(m_len: usize) -> Self {
+        Self {
+            enc: Vec::with_capacity(512 * 8),
+            dp_buf: vec![0.0f32; 6 * (m_len + 1) * 8],
+            tb: Vec::with_capacity(512 * (m_len + 1) * 8),
+            single: AlignScratch::new(m_len),
+        }
+    }
+
+    #[inline]
+    fn ensure_tb(&mut self, needed: usize) {
+        if self.tb.len() < needed {
+            self.tb.resize(needed, 0u8);
+        }
+    }
+}
+
+#[inline]
+fn traceback_from_tb(
     rec: &SeqRecord,
-    alph: Alphabet,
-    tbl: &ModelTables,
+    m: usize,
+    tb: &[u8],
+    tb_step: usize,
+    tb_lane: usize,
+    best_score: f32,
+    best_i: usize,
+    best_k: usize,
     trim: bool,
-    simd: i32,
 ) -> AlignedSeq {
-    let m = tbl.m_len;
     let l = rec.seq.len();
+    let stride = m + 1;
     let neg_inf = -1.0e20f32;
 
-    if l == 0 || m == 0 {
-        return AlignedSeq {
-            name: rec.name.clone(),
-            match_ch: vec![b'-'; m],
-            inserts: vec![Vec::new(); m + 1],
-            score: 0.0,
-        };
-    }
-
-    let encoded: Vec<u8> = rec.seq.iter().map(|&b| alph.encode(b)).collect();
-    let stride = m + 1;
-
-    let mut m_prev = vec![neg_inf; stride];
-    let mut i_prev = vec![neg_inf; stride];
-    let mut d_prev = vec![neg_inf; stride];
-    let mut m_curr = vec![neg_inf; stride];
-    let mut i_curr = vec![neg_inf; stride];
-    let mut d_curr = vec![neg_inf; stride];
-
-    // Traceback matrices: compact u8 per cell (bits 0..1 = M src, 2 = I src, 3 = D src)
-    let mut tb = vec![0u8; (l + 1) * stride];
-    let mut tb_m_row = vec![0u8; stride];
-    let mut tb_i_row = vec![0u8; stride];
-
-    let mut best_score = neg_inf;
-    let mut best_i = 0usize;
-    let mut best_k = 1usize;
-
-    for i in 1..=l {
-        let a = (encoded[i - 1] as usize).min(tbl.k_alpha);
-        let em = &tbl.emit_m[a * stride..(a + 1) * stride];
-        let ei = &tbl.emit_i[a * stride..(a + 1) * stride];
-
-        m_curr[0] = neg_inf;
-        i_curr[0] = neg_inf;
-        d_curr[0] = neg_inf;
-
-        ffi::viterbi_mi_row(
-            m,
-            &m_prev,
-            &i_prev,
-            &d_prev,
-            &tbl.t_mm,
-            &tbl.t_im,
-            &tbl.t_dm,
-            &tbl.t_mi,
-            &tbl.t_ii,
-            em,
-            ei,
-            tbl.entry_bias,
-            &mut m_curr,
-            &mut i_curr,
-            &mut tb_m_row,
-            &mut tb_i_row,
-            simd,
-        );
-
-        let tb_row = &mut tb[i * stride..(i + 1) * stride];
-        d_curr[1] = neg_inf;
-        tb_row[1] = (tb_m_row[1] & 3) | ((tb_i_row[1] & 1) << 2);
-        if m_curr[1] > best_score {
-            best_score = m_curr[1];
-            best_i = i;
-            best_k = 1;
-        }
-        for k in 2..=m {
-            let dm = m_curr[k - 1] + tbl.t_md[k - 1];
-            let dd = d_curr[k - 1] + tbl.t_dd[k - 1];
-            let d_src: u8;
-            if dd > dm {
-                d_curr[k] = dd;
-                d_src = 1;
-            } else {
-                d_curr[k] = dm;
-                d_src = 0;
-            }
-            tb_row[k] = (tb_m_row[k] & 3) | ((tb_i_row[k] & 1) << 2) | (d_src << 3);
-            if m_curr[k] > best_score {
-                best_score = m_curr[k];
-                best_i = i;
-                best_k = k;
-            }
-        }
-
-        std::mem::swap(&mut m_prev, &mut m_curr);
-        std::mem::swap(&mut i_prev, &mut i_curr);
-        std::mem::swap(&mut d_prev, &mut d_curr);
-    }
-
-    // Backtrace from (best_i, best_k) in state M
     let mut match_ch = vec![b'-'; m];
-    let mut inserts: Vec<Vec<u8>> = vec![Vec::new(); m + 1];
+    let mut ins_data = Vec::new();
+    let mut ins_runs: Vec<(u32, u32, u32)> = Vec::new();
 
     if best_score <= neg_inf * 0.5 || best_i == 0 {
-        if !trim {
+        if !trim && l > 0 {
+            ins_data.reserve(l);
             for &b in &rec.seq {
-                inserts[0].push(b.to_ascii_lowercase());
+                ins_data.push(b.to_ascii_lowercase());
             }
+            ins_runs.push((0, 0, l as u32));
         }
         return AlignedSeq {
             name: rec.name.clone(),
             match_ch,
-            inserts,
+            ins_data,
+            ins_runs,
             score: 0.0,
         };
     }
 
-    // C-terminal unaligned tail
-    if !trim {
+    // C-terminal unaligned tail (slot m)
+    if !trim && best_i < l {
+        let start = ins_data.len() as u32;
         for j in best_i..l {
-            inserts[m].push(rec.seq[j].to_ascii_lowercase());
+            ins_data.push(rec.seq[j].to_ascii_lowercase());
+        }
+        let len = (ins_data.len() as u32) - start;
+        if len > 0 {
+            ins_runs.push((m as u32, start, len));
         }
     }
 
@@ -287,7 +281,7 @@ fn align_one_cpu(
     let mut state = 0u8;
 
     while i > 0 && k >= 1 {
-        let code = tb[i * stride + k];
+        let code = tb[(i * stride + k) * tb_step + tb_lane];
         match state {
             0 => {
                 match_ch[k - 1] = rec.seq[i - 1].to_ascii_uppercase();
@@ -295,13 +289,27 @@ fn align_one_cpu(
                 i -= 1;
                 k -= 1;
                 if src == 3 {
-                    // Local entry hit: remaining prefix is N-terminal tail
                     break;
                 }
                 state = src;
             }
             1 => {
-                inserts[k].push(rec.seq[i - 1].to_ascii_lowercase());
+                let slot = k as u32;
+                let ch = rec.seq[i - 1].to_ascii_lowercase();
+                if let Some(last) = ins_runs.last_mut() {
+                    if last.0 == slot {
+                        ins_data.push(ch);
+                        last.2 += 1;
+                    } else {
+                        let start = ins_data.len() as u32;
+                        ins_data.push(ch);
+                        ins_runs.push((slot, start, 1));
+                    }
+                } else {
+                    let start = ins_data.len() as u32;
+                    ins_data.push(ch);
+                    ins_runs.push((slot, start, 1));
+                }
                 let src = (code >> 2) & 1;
                 i -= 1;
                 state = src;
@@ -315,24 +323,195 @@ fn align_one_cpu(
         }
     }
 
-    // Reverse internal inserts (pushed backwards during traceback)
-    for ins in &mut inserts[1..m] {
-        ins.reverse();
+    // Reverse internal inserts (slots 1..m) pushed backwards during traceback
+    let m_u32 = m as u32;
+    for &(slot, start, len) in &ins_runs {
+        if slot >= 1 && slot < m_u32 && len > 1 {
+            let s = start as usize;
+            ins_data[s..s + len as usize].reverse();
+        }
     }
 
-    // N-terminal unaligned tail
+    // N-terminal unaligned tail (slot 0)
     if !trim && i > 0 {
+        let start = ins_data.len() as u32;
         for j in 0..i {
-            inserts[0].push(rec.seq[j].to_ascii_lowercase());
+            ins_data.push(rec.seq[j].to_ascii_lowercase());
         }
+        ins_runs.push((0, start, i as u32));
+    }
+
+    if ins_runs.len() > 1 {
+        ins_runs.sort_unstable_by_key(|r| r.0);
     }
 
     AlignedSeq {
         name: rec.name.clone(),
         match_ch,
-        inserts,
+        ins_data,
+        ins_runs,
         score: best_score,
     }
+}
+
+fn align_one_cpu(
+    scratch: &mut AlignScratch,
+    rec: &SeqRecord,
+    alph: Alphabet,
+    tbl: &ModelTables,
+    trim: bool,
+    simd: i32,
+) -> AlignedSeq {
+    let m = tbl.m_len;
+    let l = rec.seq.len();
+
+    if l == 0 || m == 0 {
+        return AlignedSeq {
+            name: rec.name.clone(),
+            match_ch: vec![b'-'; m],
+            ins_data: Vec::new(),
+            ins_runs: Vec::new(),
+            score: 0.0,
+        };
+    }
+
+    scratch.encoded.clear();
+    scratch.encoded.reserve(l);
+    for &b in &rec.seq {
+        scratch.encoded.push(alph.encode(b));
+    }
+
+    let stride = m + 1;
+    let tb_needed = (l + 1) * stride;
+    scratch.ensure_tb(tb_needed);
+
+    let res = ffi::viterbi_dp(
+        m,
+        &scratch.encoded,
+        tbl.k_alpha,
+        &tbl.t_mm,
+        &tbl.t_im,
+        &tbl.t_dm,
+        &tbl.t_mi,
+        &tbl.t_ii,
+        &tbl.t_md,
+        &tbl.t_dd,
+        &tbl.emit_m,
+        &tbl.emit_i,
+        tbl.entry_bias,
+        &mut scratch.dp_buf,
+        &mut scratch.tb[..tb_needed],
+        simd,
+    );
+
+    traceback_from_tb(
+        rec,
+        m,
+        &scratch.tb[..tb_needed],
+        1,
+        0,
+        res.score,
+        res.best_i as usize,
+        res.best_k as usize,
+        trim,
+    )
+}
+
+fn align_batch8_cpu(
+    scratch: &mut BatchScratch,
+    chunk: &[SeqRecord],
+    alph: Alphabet,
+    tbl: &ModelTables,
+    trim: bool,
+    simd: i32,
+) -> Vec<AlignedSeq> {
+    let m = tbl.m_len;
+    if chunk.len() < 8 || m == 0 {
+        return chunk
+            .iter()
+            .map(|rec| align_one_cpu(&mut scratch.single, rec, alph, tbl, trim, simd))
+            .collect();
+    }
+
+    let mut seq_lens = [0i32; 8];
+    let mut max_len = 0usize;
+    for (s, rec) in chunk.iter().enumerate() {
+        let len = rec.seq.len();
+        seq_lens[s] = len as i32;
+        if len > max_len {
+            max_len = len;
+        }
+    }
+    if max_len == 0 {
+        return chunk
+            .iter()
+            .map(|rec| AlignedSeq {
+                name: rec.name.clone(),
+                match_ch: vec![b'-'; m],
+                ins_data: Vec::new(),
+                ins_runs: Vec::new(),
+                score: 0.0,
+            })
+            .collect();
+    }
+
+    let enc_needed = max_len * 8;
+    scratch.enc.clear();
+    scratch.enc.resize(enc_needed, tbl.k_alpha as u8);
+    let k_max = tbl.k_alpha as u8;
+    for (s, rec) in chunk.iter().enumerate() {
+        for (i, &b) in rec.seq.iter().enumerate() {
+            scratch.enc[i * 8 + s] = alph.encode(b).min(k_max);
+        }
+    }
+
+    let tb_needed = (max_len + 1) * (m + 1) * 8;
+    scratch.ensure_tb(tb_needed);
+
+    let mut out_scores = [0.0f32; 8];
+    let mut out_best_i = [0i32; 8];
+    let mut out_best_k = [1i32; 8];
+
+    ffi::viterbi_dp_batch8(
+        m,
+        max_len,
+        &seq_lens,
+        &scratch.enc[..enc_needed],
+        tbl.em_stride,
+        &tbl.t_mm,
+        &tbl.t_im,
+        &tbl.t_dm,
+        &tbl.t_mi,
+        &tbl.t_ii,
+        &tbl.t_md,
+        &tbl.t_dd,
+        &tbl.emit_m_ka,
+        &tbl.emit_i_ka,
+        tbl.entry_bias,
+        &mut scratch.dp_buf,
+        &mut scratch.tb[..tb_needed],
+        &mut out_scores,
+        &mut out_best_i,
+        &mut out_best_k,
+        simd,
+    );
+
+    let tb = &scratch.tb[..tb_needed];
+    let mut out = Vec::with_capacity(8);
+    for (s, rec) in chunk.iter().enumerate() {
+        out.push(traceback_from_tb(
+            rec,
+            m,
+            tb,
+            8,
+            s,
+            out_scores[s],
+            out_best_i[s] as usize,
+            out_best_k[s] as usize,
+            trim,
+        ));
+    }
+    out
 }
 
 pub fn align_sequences(
@@ -381,19 +560,39 @@ pub fn align_sequences(
             &mut end_i,
             &mut end_k,
         )?;
-        // Run CPU traceback to produce full Stockholm alignment and attach verified GPU score
-        let mut aligned = pool::parallel_map(seqs, opts.cpu, |rec| {
-            align_one_cpu(rec, alph, &tbl, opts.trim, opts.simd)
-        });
+        let mut aligned = pool::parallel_map_with_state(
+            seqs,
+            opts.cpu,
+            || AlignScratch::new(tbl.m_len),
+            |scratch, rec| align_one_cpu(scratch, rec, alph, &tbl, opts.trim, opts.simd),
+        );
         for (idx, al) in aligned.iter_mut().enumerate() {
             al.score = scores[idx];
         }
         return Ok(aligned);
     }
 
-    Ok(pool::parallel_map(seqs, opts.cpu, |rec| {
-        align_one_cpu(rec, alph, &tbl, opts.trim, opts.simd)
-    }))
+    if ffi::resolve_simd(opts.simd) >= ffi::SIMD_AVX2 && seqs.len() >= 8 {
+        let chunks: Vec<&[SeqRecord]> = seqs.chunks(8).collect();
+        let nested = pool::parallel_map_with_state(
+            &chunks,
+            opts.cpu,
+            || BatchScratch::new(tbl.m_len),
+            |scratch, chunk| align_batch8_cpu(scratch, chunk, alph, &tbl, opts.trim, opts.simd),
+        );
+        let mut flat = Vec::with_capacity(seqs.len());
+        for group in nested {
+            flat.extend(group);
+        }
+        return Ok(flat);
+    }
+
+    Ok(pool::parallel_map_with_state(
+        seqs,
+        opts.cpu,
+        || AlignScratch::new(tbl.m_len),
+        |scratch, rec| align_one_cpu(scratch, rec, alph, &tbl, opts.trim, opts.simd),
+    ))
 }
 
 pub fn format_alignment(hmm: &HmmProfile, aligned: &[AlignedSeq], fmt: OutFormat) -> String {
@@ -401,94 +600,115 @@ pub fn format_alignment(hmm: &HmmProfile, aligned: &[AlignedSeq], fmt: OutFormat
     // Compute max insert width at each slot 0..=M for column-aligned Stockholm/Pfam/AFA
     let mut max_ins = vec![0usize; m + 1];
     for a in aligned {
-        for slot in 0..=m {
-            if a.inserts[slot].len() > max_ins[slot] {
-                max_ins[slot] = a.inserts[slot].len();
+        for &(slot, _, len) in &a.ins_runs {
+            let s = slot as usize;
+            let l = len as usize;
+            if s <= m && l > max_ins[s] {
+                max_ins[s] = l;
             }
         }
     }
 
-    let mut out = String::with_capacity(aligned.len() * (m + 32) + 256);
+    let total_ins: usize = max_ins.iter().sum();
+    let row_len = m + total_ins;
+    let name_w = aligned.iter().map(|a| a.name.len()).max().unwrap_or(8).max(8);
+    let est = aligned.len() * (row_len + name_w + 4) + row_len + 256;
+    let mut out = Vec::with_capacity(est);
+
     match fmt {
         OutFormat::Stockholm | OutFormat::Pfam => {
-            writeln_str(&mut out, "# STOCKHOLM 1.0");
-            writeln_str(&mut out, &format!("#=GF ID {}", hmm.name));
-            let name_w = aligned.iter().map(|a| a.name.len()).max().unwrap_or(8).max(8);
-
-            let mut rf = Vec::with_capacity(m + max_ins.iter().sum::<usize>());
-            for _ in 0..max_ins[0] {
-                rf.push(b'.');
-            }
-            for k in 0..m {
-                rf.push(b'x');
-                for _ in 0..max_ins[k + 1] {
-                    rf.push(b'.');
-                }
-            }
+            out.extend_from_slice(b"# STOCKHOLM 1.0\n#=GF ID ");
+            out.extend_from_slice(hmm.name.as_bytes());
+            out.push(b'\n');
 
             for a in aligned {
-                let row = render_row(a, m, &max_ins, b'.');
-                out.push_str(&a.name);
-                for _ in a.name.len()..name_w + 2 {
-                    out.push(' ');
-                }
-                out.push_str(std::str::from_utf8(&row).unwrap_or(""));
-                out.push('\n');
+                out.extend_from_slice(a.name.as_bytes());
+                push_repeat(&mut out, b' ', (name_w + 2).saturating_sub(a.name.len()));
+                write_aligned_row(&mut out, a, m, &max_ins, b'.');
+                out.push(b'\n');
             }
-            let rf_label = "#=GC RF";
-            out.push_str(rf_label);
-            for _ in rf_label.len()..name_w + 2 {
-                out.push(' ');
+
+            let rf_label = b"#=GC RF";
+            out.extend_from_slice(rf_label);
+            push_repeat(&mut out, b' ', (name_w + 2).saturating_sub(rf_label.len()));
+            push_repeat(&mut out, b'.', max_ins[0]);
+            for k in 0..m {
+                out.push(b'x');
+                push_repeat(&mut out, b'.', max_ins[k + 1]);
             }
-            out.push_str(std::str::from_utf8(&rf).unwrap_or(""));
-            out.push('\n');
-            writeln_str(&mut out, "//");
+            out.push(b'\n');
+            out.extend_from_slice(b"//\n");
         }
         OutFormat::Afa => {
             for a in aligned {
-                let row = render_row(a, m, &max_ins, b'-');
-                out.push('>');
-                out.push_str(&a.name);
-                out.push('\n');
-                out.push_str(std::str::from_utf8(&row).unwrap_or(""));
-                out.push('\n');
+                out.push(b'>');
+                out.extend_from_slice(a.name.as_bytes());
+                out.push(b'\n');
+                write_aligned_row(&mut out, a, m, &max_ins, b'-');
+                out.push(b'\n');
             }
         }
         OutFormat::A2m => {
             for a in aligned {
-                out.push('>');
-                out.push_str(&a.name);
-                out.push('\n');
-                out.push_str(std::str::from_utf8(&a.inserts[0]).unwrap_or(""));
-                for k in 0..m {
-                    out.push(a.match_ch[k] as char);
-                    out.push_str(std::str::from_utf8(&a.inserts[k + 1]).unwrap_or(""));
+                out.push(b'>');
+                out.extend_from_slice(a.name.as_bytes());
+                out.push(b'\n');
+                let mut r_idx = 0usize;
+                let runs = &a.ins_runs;
+                if r_idx < runs.len() && runs[r_idx].0 == 0 {
+                    let (_, start, len) = runs[r_idx];
+                    out.extend_from_slice(&a.ins_data[start as usize..(start + len) as usize]);
+                    r_idx += 1;
                 }
-                out.push('\n');
+                for k in 0..m {
+                    out.push(a.match_ch[k]);
+                    let slot = (k + 1) as u32;
+                    if r_idx < runs.len() && runs[r_idx].0 == slot {
+                        let (_, start, len) = runs[r_idx];
+                        out.extend_from_slice(&a.ins_data[start as usize..(start + len) as usize]);
+                        r_idx += 1;
+                    }
+                }
+                out.push(b'\n');
             }
         }
     }
-    out
-}
-
-fn render_row(a: &AlignedSeq, m: usize, max_ins: &[usize], ins_gap: u8) -> Vec<u8> {
-    let mut row = Vec::with_capacity(m + max_ins.iter().sum::<usize>());
-    row.extend_from_slice(&a.inserts[0]);
-    for _ in a.inserts[0].len()..max_ins[0] {
-        row.push(ins_gap);
-    }
-    for k in 0..m {
-        row.push(a.match_ch[k]);
-        row.extend_from_slice(&a.inserts[k + 1]);
-        for _ in a.inserts[k + 1].len()..max_ins[k + 1] {
-            row.push(ins_gap);
-        }
-    }
-    row
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(&e.into_bytes()).into_owned())
 }
 
 #[inline]
-fn writeln_str(out: &mut String, s: &str) {
-    out.push_str(s);
-    out.push('\n');
+fn push_repeat(out: &mut Vec<u8>, byte: u8, count: usize) {
+    if count > 0 {
+        out.resize(out.len() + count, byte);
+    }
+}
+
+#[inline]
+fn write_aligned_row(out: &mut Vec<u8>, a: &AlignedSeq, m: usize, max_ins: &[usize], ins_gap: u8) {
+    let mut r_idx = 0usize;
+    let runs = &a.ins_runs;
+
+    let ins0_len = if r_idx < runs.len() && runs[r_idx].0 == 0 {
+        let (_, start, len) = runs[r_idx];
+        out.extend_from_slice(&a.ins_data[start as usize..(start + len) as usize]);
+        r_idx += 1;
+        len as usize
+    } else {
+        0
+    };
+    push_repeat(out, ins_gap, max_ins[0] - ins0_len);
+
+    for k in 0..m {
+        out.push(a.match_ch[k]);
+        let slot = (k + 1) as u32;
+        let ilen = if r_idx < runs.len() && runs[r_idx].0 == slot {
+            let (_, start, len) = runs[r_idx];
+            out.extend_from_slice(&a.ins_data[start as usize..(start + len) as usize]);
+            r_idx += 1;
+            len as usize
+        } else {
+            0
+        };
+        push_repeat(out, ins_gap, max_ins[k + 1] - ilen);
+    }
 }

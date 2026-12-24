@@ -1,4 +1,4 @@
-use crate::bam::{load_bam_inputs, BamHeader, BamRecordIter};
+use crate::bam::{stream_bam_inputs, BamHeader, BamRecordIter};
 use crate::commands::GlobalOpts;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -22,10 +22,6 @@ pub fn run(args: &[String], g: &GlobalOpts) -> Result<(), String> {
         }
         i += 1;
     }
-
-    let bams = load_bam_inputs(&in_file, None, g.threads)?;
-    let raw = &bams[0];
-    let hdr = BamHeader::parse(raw)?;
 
     let mut writer: Box<dyn Write> = match out_file {
         Some(p) => Box::new(BufWriter::with_capacity(256 * 1024, File::create(p).map_err(|e| e.to_string())?)),
@@ -63,29 +59,54 @@ pub fn run(args: &[String], g: &GlobalOpts) -> Result<(), String> {
         Ok(())
     };
 
-    for rec in BamRecordIter::new(raw, hdr.raw_bytes_end) {
-        if !rec.is_mapped() || rec.ref_id < 0 || (rec.ref_id as usize) >= hdr.refs.len() {
-            continue;
-        }
-        if rec.ref_id != cur_ref {
-            if cur_ref >= 0 {
-                flush_ref(cur_ref, &ref_cov, &hdr, &mut *writer, &mut buf)?;
+    let mut last_hdr: Option<BamHeader> = None;
+    let mut seen_first = false;
+    let in_slice: Vec<String> = in_file.into_iter().take(1).collect();
+
+    stream_bam_inputs(
+        &in_slice,
+        None,
+        g.threads,
+        |bi, hdr| {
+            if bi == 0 {
+                seen_first = true;
+                last_hdr = Some(hdr.clone());
             }
-            cur_ref = rec.ref_id;
-            let rlen = hdr.refs[cur_ref as usize].len.max(0) as usize;
-            ref_cov.clear();
-            ref_cov.resize(rlen, 0);
+            Ok(())
+        },
+        |bi, hdr, data| {
+            if bi != 0 {
+                return Ok(());
+            }
+            for rec in BamRecordIter::new(data, 0) {
+                if !rec.is_mapped() || rec.ref_id < 0 || (rec.ref_id as usize) >= hdr.refs.len() {
+                    continue;
+                }
+                if rec.ref_id != cur_ref {
+                    if cur_ref >= 0 {
+                        flush_ref(cur_ref, &ref_cov, hdr, &mut *writer, &mut buf)?;
+                    }
+                    cur_ref = rec.ref_id;
+                    let rlen = hdr.refs[cur_ref as usize].len.max(0) as usize;
+                    ref_cov.clear();
+                    ref_cov.resize(rlen, 0);
+                }
+                let rlen = ref_cov.len();
+                let start = rec.pos.max(0) as usize;
+                let end = rec.aligned_end().max(0) as usize;
+                let stop = end.min(rlen);
+                for p in start..stop {
+                    ref_cov[p] = ref_cov[p].saturating_add(1);
+                }
+            }
+            Ok(())
+        },
+    )?;
+
+    if seen_first && cur_ref >= 0 {
+        if let Some(ref hdr) = last_hdr {
+            flush_ref(cur_ref, &ref_cov, hdr, &mut *writer, &mut buf)?;
         }
-        let rlen = ref_cov.len();
-        let start = rec.pos.max(0) as usize;
-        let end = rec.aligned_end().max(0) as usize;
-        let stop = end.min(rlen);
-        for p in start..stop {
-            ref_cov[p] = ref_cov[p].saturating_add(1);
-        }
-    }
-    if cur_ref >= 0 {
-        flush_ref(cur_ref, &ref_cov, &hdr, &mut *writer, &mut buf)?;
     }
     writer.flush().map_err(|e| e.to_string())?;
     Ok(())

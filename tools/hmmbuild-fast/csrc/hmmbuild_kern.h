@@ -82,6 +82,71 @@ void hmm_viterbi_mi_row(
     int32_t simd_level
 );
 
+typedef struct {
+    float score;
+    int32_t best_i;
+    int32_t best_k;
+} HmmViterbiResult;
+
+/* Full-sequence Plan 7 local Viterbi DP using caller-owned reusable scratch
+ * buffers: dp_buf has length >= 6 * (m_len + 1) floats, tb has length >=
+ * (seq_len + 1) * (m_len + 1) bytes. Packs M(bits 0..1), I(bit 2), D(bit 3)
+ * directly into tb without intermediate row arrays or per-row FFI calls.
+ * Bit-exact across scalar, AVX2, and AVX-512 (unaligned loads/stores only).
+ */
+HmmViterbiResult hmm_viterbi_dp(
+    int32_t m_len,
+    int32_t seq_len,
+    const uint8_t *encoded_seq,
+    int32_t k_alpha,
+    const float *t_mm,
+    const float *t_im,
+    const float *t_dm,
+    const float *t_mi,
+    const float *t_ii,
+    const float *t_md,
+    const float *t_dd,
+    const float *emit_m,
+    const float *emit_i,
+    float entry_bias,
+    float *dp_buf,
+    uint8_t *tb,
+    int32_t simd_level
+);
+
+/* 8-sequence lockstep Plan 7 local Viterbi DP using AVX2 (1 sequence per lane).
+ * Vectorizes M, I, and D states simultaneously in one pass with zero serial
+ * D-state bottleneck and zero branch mispredicts.
+ * - encoded_batch: [max_len][8] row-major residue codes (padded with k_alpha)
+ * - emit_m_ka / emit_i_ka: [m_len+1][em_stride] node-major emission log-odds
+ * - dp_buf: length >= 6 * (m_len + 1) * 8 floats
+ * - tb_batch: length >= (max_len + 1) * (m_len + 1) * 8 bytes
+ * - out_scores / out_best_i / out_best_k: arrays of length 8
+ */
+void hmm_viterbi_dp_batch8(
+    int32_t m_len,
+    int32_t max_len,
+    const int32_t seq_lens[8],
+    const uint8_t *encoded_batch,
+    int32_t em_stride,
+    const float *t_mm,
+    const float *t_im,
+    const float *t_dm,
+    const float *t_mi,
+    const float *t_ii,
+    const float *t_md,
+    const float *t_dd,
+    const float *emit_m_ka,
+    const float *emit_i_ka,
+    float entry_bias,
+    float *dp_buf,
+    uint8_t *tb_batch,
+    float out_scores[8],
+    int32_t out_best_i[8],
+    int32_t out_best_k[8],
+    int32_t simd_level
+);
+
 #ifdef __cplusplus
 }
 #endif

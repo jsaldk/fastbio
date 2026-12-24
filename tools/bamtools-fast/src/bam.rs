@@ -641,3 +641,166 @@ pub fn load_bam_inputs(in_files: &[String], list_file: Option<&str>, threads: us
     }
     Ok(out)
 }
+
+fn bam_header_end(data: &[u8]) -> Result<Option<usize>, String> {
+    if data.len() < 8 {
+        return Ok(None);
+    }
+    if &data[..4] != b"BAM\x01" {
+        return Err("invalid BAM magic header".to_string());
+    }
+    let l_text = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
+    let text_end = 8usize.checked_add(l_text).ok_or("BAM header overflow")?;
+    if text_end.checked_add(4).map_or(true, |e| e > data.len()) {
+        return Ok(None);
+    }
+    let n_ref = u32::from_le_bytes([
+        data[text_end],
+        data[text_end + 1],
+        data[text_end + 2],
+        data[text_end + 3],
+    ]) as usize;
+    let mut pos = text_end + 4;
+    for _ in 0..n_ref {
+        if pos + 4 > data.len() {
+            return Ok(None);
+        }
+        let l_name = u32::from_le_bytes([
+            data[pos],
+            data[pos + 1],
+            data[pos + 2],
+            data[pos + 3],
+        ]) as usize;
+        pos = match pos.checked_add(4 + l_name + 4) {
+            Some(next) if next <= data.len() => next,
+            Some(_) => return Ok(None),
+            None => return Err("BAM header overflow".to_string()),
+        };
+    }
+    Ok(Some(pos))
+}
+
+/// Find the byte offset immediately after the last complete BAM record in `data`.
+#[inline]
+pub fn complete_records_end(data: &[u8]) -> usize {
+    let mut pos = 0usize;
+    while pos + 4 <= data.len() {
+        let bsize = u32::from_le_bytes([
+            data[pos],
+            data[pos + 1],
+            data[pos + 2],
+            data[pos + 3],
+        ]) as usize;
+        let end = pos + 4 + bsize;
+        if bsize < 32 || end > data.len() {
+            break;
+        }
+        pos = end;
+    }
+    pos
+}
+
+/// Fast record count over a buffer containing complete BAM records.
+#[inline]
+pub fn count_complete_records(data: &[u8]) -> u64 {
+    let mut pos = 0usize;
+    let mut count = 0u64;
+    while pos + 4 <= data.len() {
+        let bsize = u32::from_le_bytes([
+            data[pos],
+            data[pos + 1],
+            data[pos + 2],
+            data[pos + 3],
+        ]) as usize;
+        let end = pos + 4 + bsize;
+        if bsize < 32 || end > data.len() {
+            break;
+        }
+        count += 1;
+        pos = end;
+    }
+    count
+}
+
+/// Stream BAM inputs with bounded memory, invoking `on_header` once per input and
+/// `on_records` with slices guaranteed to contain complete BAM records.
+pub fn stream_bam_inputs<FH, FR>(
+    in_files: &[String],
+    list_file: Option<&str>,
+    threads: usize,
+    mut on_header: FH,
+    mut on_records: FR,
+) -> Result<(), String>
+where
+    FH: FnMut(usize, &BamHeader) -> Result<(), String>,
+    FR: FnMut(usize, &BamHeader, &[u8]) -> Result<(), String>,
+{
+    let mut paths = in_files.to_vec();
+    if let Some(lf) = list_file {
+        paths.extend(read_list_file(lf)?);
+    }
+    if paths.is_empty() {
+        paths.push("-".to_string());
+    }
+
+    for (bi, p) in paths.iter().enumerate() {
+        let mut hdr: Option<BamHeader> = None;
+        let mut hdr_buf: Vec<u8> = Vec::new();
+        let mut carry: Vec<u8> = Vec::new();
+
+        let mut handle_chunk = |chunk: &[u8]| -> Result<(), String> {
+            let rec_slice = if hdr.is_none() {
+                hdr_buf.extend_from_slice(chunk);
+                if let Some(end) = bam_header_end(&hdr_buf)? {
+                    let parsed = BamHeader::parse(&hdr_buf[..end])?;
+                    on_header(bi, &parsed)?;
+                    hdr = Some(parsed);
+                    let tail = &hdr_buf[end..];
+                    if !tail.is_empty() {
+                        carry.extend_from_slice(tail);
+                    }
+                    hdr_buf.clear();
+                    &[][..]
+                } else {
+                    return Ok(());
+                }
+            } else {
+                chunk
+            };
+
+            let h = hdr.as_ref().unwrap();
+            if carry.is_empty() {
+                let done = complete_records_end(rec_slice);
+                if done > 0 {
+                    on_records(bi, h, &rec_slice[..done])?;
+                }
+                if done < rec_slice.len() {
+                    carry.extend_from_slice(&rec_slice[done..]);
+                }
+            } else {
+                carry.extend_from_slice(rec_slice);
+                let done = complete_records_end(&carry);
+                if done > 0 {
+                    on_records(bi, h, &carry[..done])?;
+                    let rem = carry.len() - done;
+                    if rem > 0 {
+                        carry.copy_within(done.., 0);
+                    }
+                    carry.truncate(rem);
+                }
+            }
+            Ok(())
+        };
+
+        if p == "-" {
+            crate::bgzf::stream_bam_stdin(threads, &mut handle_chunk)?;
+        } else {
+            crate::bgzf::stream_bam_file(std::path::Path::new(p), threads, &mut handle_chunk)?;
+        }
+
+        if hdr.is_none() {
+            return Err("truncated or invalid BAM header".to_string());
+        }
+    }
+    Ok(())
+}

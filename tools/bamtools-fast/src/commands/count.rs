@@ -1,4 +1,4 @@
-use crate::bam::{load_bam_inputs, BamHeader, BamRecordIter, Region};
+use crate::bam::{count_complete_records, stream_bam_inputs, BamRecordIter, Region};
 use crate::commands::GlobalOpts;
 
 pub fn run(args: &[String], g: &GlobalOpts) -> Result<(), String> {
@@ -26,19 +26,25 @@ pub fn run(args: &[String], g: &GlobalOpts) -> Result<(), String> {
         i += 1;
     }
 
-    let bams = load_bam_inputs(&in_files, list_file, g.threads)?;
     let mut count = 0u64;
-    for raw in &bams {
-        let hdr = BamHeader::parse(raw)?;
-        for rec in BamRecordIter::new(raw, hdr.raw_bytes_end) {
+    stream_bam_inputs(
+        &in_files,
+        list_file,
+        g.threads,
+        |_bi, _hdr| Ok(()),
+        |_bi, hdr, data| {
             if let Some(ref reg) = region {
-                if !reg.matches(&hdr, &rec) {
-                    continue;
+                for rec in BamRecordIter::new(data, 0) {
+                    if reg.matches(hdr, &rec) {
+                        count += 1;
+                    }
                 }
+            } else {
+                count += count_complete_records(data);
             }
-            count += 1;
-        }
-    }
+            Ok(())
+        },
+    )?;
     println!("{}", count);
     Ok(())
 }

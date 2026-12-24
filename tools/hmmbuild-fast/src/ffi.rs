@@ -76,6 +76,56 @@ extern "C" {
         tb_i: *mut u8,
         simd_level: i32,
     );
+    fn hmm_viterbi_dp(
+        m_len: i32,
+        seq_len: i32,
+        encoded_seq: *const u8,
+        k_alpha: i32,
+        t_mm: *const f32,
+        t_im: *const f32,
+        t_dm: *const f32,
+        t_mi: *const f32,
+        t_ii: *const f32,
+        t_md: *const f32,
+        t_dd: *const f32,
+        emit_m: *const f32,
+        emit_i: *const f32,
+        entry_bias: f32,
+        dp_buf: *mut f32,
+        tb: *mut u8,
+        simd_level: i32,
+    ) -> HmmViterbiResult;
+    fn hmm_viterbi_dp_batch8(
+        m_len: i32,
+        max_len: i32,
+        seq_lens: *const i32,
+        encoded_batch: *const u8,
+        em_stride: i32,
+        t_mm: *const f32,
+        t_im: *const f32,
+        t_dm: *const f32,
+        t_mi: *const f32,
+        t_ii: *const f32,
+        t_md: *const f32,
+        t_dd: *const f32,
+        emit_m_ka: *const f32,
+        emit_i_ka: *const f32,
+        entry_bias: f32,
+        dp_buf: *mut f32,
+        tb_batch: *mut u8,
+        out_scores: *mut f32,
+        out_best_i: *mut i32,
+        out_best_k: *mut i32,
+        simd_level: i32,
+    );
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HmmViterbiResult {
+    pub score: f32,
+    pub best_i: i32,
+    pub best_k: i32,
 }
 
 #[inline]
@@ -170,6 +220,105 @@ pub fn viterbi_mi_row(
             i_curr.as_mut_ptr(),
             tb_m.as_mut_ptr(),
             tb_i.as_mut_ptr(),
+            simd,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn viterbi_dp(
+    m_len: usize,
+    encoded_seq: &[u8],
+    k_alpha: usize,
+    t_mm: &[f32],
+    t_im: &[f32],
+    t_dm: &[f32],
+    t_mi: &[f32],
+    t_ii: &[f32],
+    t_md: &[f32],
+    t_dd: &[f32],
+    emit_m: &[f32],
+    emit_i: &[f32],
+    entry_bias: f32,
+    dp_buf: &mut [f32],
+    tb: &mut [u8],
+    simd: i32,
+) -> HmmViterbiResult {
+    debug_assert!(dp_buf.len() >= 6 * (m_len + 1));
+    debug_assert!(tb.len() >= (encoded_seq.len() + 1) * (m_len + 1));
+    unsafe {
+        hmm_viterbi_dp(
+            m_len as i32,
+            encoded_seq.len() as i32,
+            encoded_seq.as_ptr(),
+            k_alpha as i32,
+            t_mm.as_ptr(),
+            t_im.as_ptr(),
+            t_dm.as_ptr(),
+            t_mi.as_ptr(),
+            t_ii.as_ptr(),
+            t_md.as_ptr(),
+            t_dd.as_ptr(),
+            emit_m.as_ptr(),
+            emit_i.as_ptr(),
+            entry_bias,
+            dp_buf.as_mut_ptr(),
+            tb.as_mut_ptr(),
+            simd,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn viterbi_dp_batch8(
+    m_len: usize,
+    max_len: usize,
+    seq_lens: &[i32; 8],
+    encoded_batch: &[u8],
+    em_stride: usize,
+    t_mm: &[f32],
+    t_im: &[f32],
+    t_dm: &[f32],
+    t_mi: &[f32],
+    t_ii: &[f32],
+    t_md: &[f32],
+    t_dd: &[f32],
+    emit_m_ka: &[f32],
+    emit_i_ka: &[f32],
+    entry_bias: f32,
+    dp_buf: &mut [f32],
+    tb_batch: &mut [u8],
+    out_scores: &mut [f32; 8],
+    out_best_i: &mut [i32; 8],
+    out_best_k: &mut [i32; 8],
+    simd: i32,
+) {
+    debug_assert!(dp_buf.len() >= 6 * (m_len + 1) * 8);
+    debug_assert!(tb_batch.len() >= (max_len + 1) * (m_len + 1) * 8);
+    unsafe {
+        hmm_viterbi_dp_batch8(
+            m_len as i32,
+            max_len as i32,
+            seq_lens.as_ptr(),
+            encoded_batch.as_ptr(),
+            em_stride as i32,
+            t_mm.as_ptr(),
+            t_im.as_ptr(),
+            t_dm.as_ptr(),
+            t_mi.as_ptr(),
+            t_ii.as_ptr(),
+            t_md.as_ptr(),
+            t_dd.as_ptr(),
+            emit_m_ka.as_ptr(),
+            emit_i_ka.as_ptr(),
+            entry_bias,
+            dp_buf.as_mut_ptr(),
+            tb_batch.as_mut_ptr(),
+            out_scores.as_mut_ptr(),
+            out_best_i.as_mut_ptr(),
+            out_best_k.as_mut_ptr(),
             simd,
         );
     }

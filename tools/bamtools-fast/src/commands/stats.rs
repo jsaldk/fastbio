@@ -1,4 +1,4 @@
-use crate::bam::{load_bam_inputs, BamHeader, BamRecordIter};
+use crate::bam::{stream_bam_inputs, BamRecordIter};
 use crate::commands::{Device, GlobalOpts};
 use crate::cuda::CudaCtx;
 use crate::simd;
@@ -26,7 +26,6 @@ pub fn run(args: &[String], g: &GlobalOpts) -> Result<(), String> {
         i += 1;
     }
 
-    let bams = load_bam_inputs(&in_files, list_file, g.threads)?;
     let cuda_ctx = if g.device == Device::Gpu {
         match CudaCtx::try_load() {
             Ok(c) => Some(c),
@@ -44,21 +43,34 @@ pub fn run(args: &[String], g: &GlobalOpts) -> Result<(), String> {
     let mut counts = [0u64; 16];
     let mut inserts: Vec<i32> = Vec::new();
 
-    for raw in &bams {
-        let hdr = BamHeader::parse(raw)?;
-        for rec in BamRecordIter::new(raw, hdr.raw_bytes_end) {
-            flags.push(rec.flag);
-            mapqs.push(rec.mapq);
-            if show_insert && rec.is_paired() && rec.tlen > 0 && rec.is_mapped() && rec.is_mate_mapped() && rec.ref_id == rec.next_ref_id {
-                inserts.push(rec.tlen);
+    stream_bam_inputs(
+        &in_files,
+        list_file,
+        g.threads,
+        |_bi, _hdr| Ok(()),
+        |_bi, _hdr, data| {
+            for rec in BamRecordIter::new(data, 0) {
+                flags.push(rec.flag);
+                mapqs.push(rec.mapq);
+                if show_insert
+                    && rec.is_paired()
+                    && rec.tlen > 0
+                    && rec.is_mapped()
+                    && rec.is_mate_mapped()
+                    && rec.ref_id == rec.next_ref_id
+                {
+                    inserts.push(rec.tlen);
+                }
+                if flags.len() >= 131072 {
+                    flush_stats(&flags, &mapqs, &mut counts, g.simd, cuda_ctx.as_ref());
+                    flags.clear();
+                    mapqs.clear();
+                }
             }
-            if flags.len() >= 131072 {
-                flush_stats(&flags, &mapqs, &mut counts, g.simd, cuda_ctx.as_ref());
-                flags.clear();
-                mapqs.clear();
-            }
-        }
-    }
+            Ok(())
+        },
+    )?;
+
     if !flags.is_empty() {
         flush_stats(&flags, &mapqs, &mut counts, g.simd, cuda_ctx.as_ref());
     }

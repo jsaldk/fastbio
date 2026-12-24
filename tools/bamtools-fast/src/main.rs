@@ -9,7 +9,7 @@ use simd::SimdLevel;
 use std::env;
 use std::process;
 
-const VERSION_STR: &str = "bamtools 2.3.0 (bamtools-fast 0.1.0)\nPart of BamTools-compatible clean-room native toolkit (MIT License)\n";
+const VERSION_STR: &str = "bamtools 2.3.0 (bamtools-fast 0.2.0)\nPart of BamTools-compatible clean-room native toolkit (MIT License)\n";
 
 const HELP_STR: &str = "\
 usage: bamtools [--help] [--version] [--device cpu|gpu|cuda] [--simd auto|avx512|avx2|scalar] [--threads N] COMMAND [ARGS]

@@ -1,10 +1,10 @@
-use crate::bam::{load_bam_inputs, BamHeader, BamRecord, BamRecordIter, Region};
-use crate::bgzf::{write_bam_bytes, write_bam_file};
+use crate::bam::{stream_bam_inputs, BamHeader, BamRecord, BamRecordIter, Region};
+use crate::bgzf::BgzfStreamWriter;
 use crate::commands::{Device, GlobalOpts};
 use crate::cuda::CudaCtx;
 use crate::simd;
-use std::io;
-use std::path::Path;
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
 
 #[derive(Clone, Debug)]
 enum IntCmp {
@@ -199,14 +199,13 @@ pub fn run(args: &[String], g: &GlobalOpts) -> Result<(), String> {
                 }
             }
             "-script" => {
-                return Err("-script JSON filter files are not yet supported in v0.1.0".to_string());
+                return Err("-script JSON filter files are not yet supported in v0.2.0".to_string());
             }
             other => return Err(format!("unknown filter option: {}", other)),
         }
         i += 1;
     }
 
-    let bams = load_bam_inputs(&in_files, list_file, g.threads)?;
     let cuda_ctx = if g.device == Device::Gpu {
         match CudaCtx::try_load() {
             Ok(c) => Some(c),
@@ -219,22 +218,41 @@ pub fn run(args: &[String], g: &GlobalOpts) -> Result<(), String> {
         None
     };
 
-    let first_hdr = BamHeader::parse(&bams[0])?;
-    let mut out_raw = first_hdr.serialize();
+    let mut sw: BgzfStreamWriter<Box<dyn Write>> = match out_file {
+        Some(p) => {
+            let f = File::create(p).map_err(|e| format!("failed to create {}: {}", p, e))?;
+            BgzfStreamWriter::new(Box::new(BufWriter::with_capacity(256 * 1024, f)), true, g.threads)
+        }
+        None => BgzfStreamWriter::new(Box::new(io::stdout().lock()), force_compression, g.threads),
+    };
 
-    const BATCH: usize = 131072;
-    let mut recs: Vec<BamRecord<'_>> = Vec::with_capacity(BATCH);
+    const BATCH: usize = 65536;
     let mut flags: Vec<u16> = Vec::with_capacity(BATCH);
     let mut mapqs: Vec<u8> = Vec::with_capacity(BATCH);
     let mut mask: Vec<u8> = Vec::with_capacity(BATCH);
+    let mut out_chunk: Vec<u8> = Vec::with_capacity(256 * 1024);
 
-    let flush_batch = |recs: &[BamRecord<'_>],
-                       flags: &[u16],
-                       mapqs: &[u8],
-                       mask: &mut Vec<u8>,
-                       hdr: &BamHeader,
-                       out_raw: &mut Vec<u8>| {
+    let process_chunk = |data: &[u8],
+                         hdr: &BamHeader,
+                         flags: &mut Vec<u16>,
+                         mapqs: &mut Vec<u8>,
+                         mask: &mut Vec<u8>,
+                         out_chunk: &mut Vec<u8>,
+                         sw: &mut BgzfStreamWriter<Box<dyn Write>>|
+     -> Result<(), String> {
+        let recs: Vec<BamRecord<'_>> = BamRecordIter::new(data, 0).collect();
         let n = recs.len();
+        if n == 0 {
+            return Ok(());
+        }
+        flags.clear();
+        mapqs.clear();
+        flags.reserve(n);
+        mapqs.reserve(n);
+        for rec in &recs {
+            flags.push(rec.flag);
+            mapqs.push(rec.mapq);
+        }
         mask.resize(n, 0);
         let used_gpu = if let Some(ref ctx) = cuda_ctx {
             ctx.filter_batch(flags, mapqs, req_bits, exc_bits, min_mapq, max_mapq, exact_flag, mask)
@@ -246,6 +264,7 @@ pub fn run(args: &[String], g: &GlobalOpts) -> Result<(), String> {
             simd::filter_batch(flags, mapqs, req_bits, exc_bits, min_mapq, max_mapq, exact_flag, mask, g.simd);
         }
 
+        out_chunk.clear();
         for (idx, rec) in recs.iter().enumerate() {
             if mask[idx] == 0 {
                 continue;
@@ -302,36 +321,28 @@ pub fn run(args: &[String], g: &GlobalOpts) -> Result<(), String> {
                     continue;
                 }
             }
-            out_raw.extend_from_slice(rec.raw);
+            out_chunk.extend_from_slice(rec.raw);
         }
+        if !out_chunk.is_empty() {
+            sw.write_all(out_chunk)?;
+        }
+        Ok(())
     };
 
-    for raw in &bams {
-        let hdr = BamHeader::parse(raw)?;
-        for rec in BamRecordIter::new(raw, hdr.raw_bytes_end) {
-            flags.push(rec.flag);
-            mapqs.push(rec.mapq);
-            recs.push(rec);
-            if recs.len() >= BATCH {
-                flush_batch(&recs, &flags, &mapqs, &mut mask, &hdr, &mut out_raw);
-                recs.clear();
-                flags.clear();
-                mapqs.clear();
+    let mut wrote_header = false;
+    stream_bam_inputs(
+        &in_files,
+        list_file,
+        g.threads,
+        |_bi, _hdr| Ok(()),
+        |bi, hdr, data| {
+            if bi == 0 && !wrote_header {
+                wrote_header = true;
+                sw.write_all(&hdr.serialize())?;
             }
-        }
-        if !recs.is_empty() {
-            flush_batch(&recs, &flags, &mapqs, &mut mask, &hdr, &mut out_raw);
-            recs.clear();
-            flags.clear();
-            mapqs.clear();
-        }
-    }
+            process_chunk(data, hdr, &mut flags, &mut mapqs, &mut mask, &mut out_chunk, &mut sw)
+        },
+    )?;
 
-    match out_file {
-        Some(p) => write_bam_file(Path::new(p), &out_raw, g.threads),
-        None => {
-            let mut stdout = io::stdout().lock();
-            write_bam_bytes(&mut stdout, &out_raw, force_compression, g.threads)
-        }
-    }
+    sw.finish()
 }
