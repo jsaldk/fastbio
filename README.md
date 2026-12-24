@@ -858,6 +858,8 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ## Install a Single Tool
 
+**[Release malware scans](https://github.com/jsaldk/fastbio/actions/workflows/release-scan.yml)** · Find your release tag and compare `sha256sum <archive>` with the run summary. A green check means the archives matched `SHA256SUMS` and ClamAV detected no malware at scan time. It cannot guarantee safety.
+
 Install **any single tool** directly from the command line without cloning or building all of `fastbio`:
 
 ```bash

@@ -1,0 +1,89 @@
+name: Release malware scan
+run-name: Scan ${{ github.event.release.tag_name || inputs.tag || 'latest release' }} with ClamAV
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (leave blank for the latest stable release)
+        type: string
+  # Exercise this check on the current release when the workflow itself changes.
+  pull_request:
+    paths: [.github/workflows/release-scan.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Download the published assets without executing them
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$TAG" ]]; then
+            TAG=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          fi
+          [[ "$TAG" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]]
+          echo "## [FastBio $TAG]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG)" >> "$GITHUB_STEP_SUMMARY"
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" --dir downloads
+
+      - name: Verify the complete archive set against SHA256SUMS
+        working-directory: downloads
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          shopt -s nullglob dotglob
+          assets=(*)
+          archives=(*.tar.gz)
+          if [[ ! -s SHA256SUMS ]] || (( ${#archives[@]} == 0 || ${#assets[@]} != ${#archives[@]} + 1 )); then
+            echo "::error::Expected release tarballs and one SHA256SUMS file"
+            exit 1
+          fi
+          for file in "${archives[@]}"; do
+            [[ "$file" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*\.tar\.gz$ && -s "$file" ]]
+            tar -tzf "$file" > /dev/null
+          done
+          # Never interpret paths supplied by the release manifest.
+          sha256sum -- "${archives[@]}" | sort > ../actual
+          sort SHA256SUMS > ../expected
+          cmp ../actual ../expected || { echo "::error::Release checksums differ"; exit 1; }
+          {
+            echo "<details><summary>${#archives[@]} matching SHA-256 checksums</summary>"
+            echo
+            echo '```'
+            sort -k2 ../actual
+            echo '```'
+            echo '</details>'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install ClamAV and update signatures
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -y --no-install-recommends install clamav clamav-freshclam
+          sudo systemctl stop clamav-freshclam
+          sudo freshclam --stdout
+          clamscan --version | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Scan release archives and their contents
+        working-directory: downloads
+        run: |
+          set -euo pipefail
+          archives=(*.tar.gz)
+          clamscan --stdout --scan-archive=yes --alert-encrypted=yes --alert-exceeds-max=yes \
+            --fail-if-cvd-older-than=3 --max-filesize=256M --max-scansize=768M \
+            "${archives[@]}" | tee ../scan.log
+          [[ $(grep -c ': OK$' ../scan.log) -eq ${#archives[@]} ]] || {
+            echo "::error::ClamAV did not report OK for every archive"
+            exit 1
+          }
+          echo "No malware detected by ClamAV in ${#archives[@]} archives at scan time." >> "$GITHUB_STEP_SUMMARY"
