@@ -7,6 +7,7 @@ use crate::fasta::{encode_dna, read_fasta, revcomp_dna_encoded, FlatSeqDb};
 use crate::ffi::{load_cuda_plugin, resolve_simd, viterbi_i32, Device, StripedMsvProfile, SIMD_AUTO};
 use crate::hmm::read_hmm_file;
 use crate::matrix::{evalue_from_bits, msv_threshold_u8, SCORE_SCALE};
+use crate::null2::{compute_null2_bias, Null2Work};
 use crate::pool::parallel_map;
 
 #[derive(Clone, Debug)]
@@ -16,16 +17,92 @@ struct Nhit {
     bits: f64,
     score_i32: i32,
     evalue: f64,
+    bias: f64,
+    from_m: i32,
+    from_t: i32,
     end_m: i32,
     end_t: i32,
-    m_len: usize,
     q_len: usize,
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn build_nhit(
+    model_idx: usize,
+    strand: char,
+    q_len: usize,
+    tseq: &[u8],
+    prof: &crate::matrix::SearchProfile,
+    raw_sc_i32: i32,
+    end_m: i32,
+    end_t: i32,
+    total_bp: u64,
+    n_models: usize,
+    eval_thresh: f64,
+    score_thresh: Option<f64>,
+    use_null2: bool,
+    n2_work: &mut Null2Work,
+) -> Option<Nhit> {
+    let raw_bits = raw_sc_i32 as f64 / SCORE_SCALE;
+    if raw_bits <= 0.0 {
+        return None;
+    }
+    let raw_eval = evalue_from_bits(raw_bits, prof.m_len, total_bp, n_models, prof.mu, prof.lambda);
+    let raw_pass = match score_thresh {
+        Some(t) => raw_bits >= t,
+        None => raw_eval <= eval_thresh,
+    };
+    if !raw_pass {
+        return None;
+    }
+    let (bias, from_m, from_t) = if use_null2 {
+        let r = compute_null2_bias(
+            tseq,
+            &prof.emit_i32,
+            prof.m_len,
+            prof.k_alpha,
+            prof.gap_open,
+            prof.gap_ext,
+            end_m,
+            end_t,
+            n2_work,
+        );
+        (r.bias_bits, r.from_m, r.from_t)
+    } else {
+        let fm = (end_m - prof.m_len.min(end_m.max(0) as usize) as i32 + 1).max(1);
+        let ft = (end_t - prof.m_len.min(end_t.max(0) as usize) as i32 + 1).max(1);
+        (0.0, fm, ft)
+    };
+    let bits = (raw_bits - bias).max(0.0);
+    let adj_score_i32 = (bits * SCORE_SCALE).round() as i32;
+    let evalue = evalue_from_bits(bits, prof.m_len, total_bp, n_models, prof.mu, prof.lambda);
+    let pass = match score_thresh {
+        Some(t) => bits >= t,
+        None => evalue <= eval_thresh,
+    };
+    if pass && bits > 0.0 {
+        Some(Nhit {
+            model_idx,
+            strand,
+            bits,
+            score_i32: adj_score_i32,
+            evalue,
+            bias,
+            from_m,
+            from_t,
+            end_m,
+            end_t,
+            q_len,
+        })
+    } else {
+        None
+    }
 }
 
 pub fn print_help() {
     println!(
         "# nhmmscan :: search DNA sequence(s) against a DNA profile database\n\
-         # phmmer-fast 0.2.0 (clean-room HMMER 3.4 compatible)\n\
+         # phmmer-fast 0.3.0 (clean-room HMMER 3.4 compatible)\n\
          Usage: nhmmscan [-options] <hmmdb> <seqfile>\n\n\
          Basic options:\n\
          \x20 -h               : show brief help on version and usage\n\
@@ -40,6 +117,7 @@ pub fn print_help() {
          \x20 -E <x>           : report models <= E-value  [10.0]\n\
          \x20 -T <x>           : report models >= bit score\n\
          \x20 --max            : disable MSV heuristic filter\n\
+         \x20 --nobias         : turn off null2 composition bias correction\n\
          \x20 --F1 <x>         : MSV P-value threshold  [0.02]"
     );
 }
@@ -52,6 +130,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut tblout_path: Option<String> = None;
     let mut _noali = false;
     let mut max_mode = false;
+    let mut use_null2 = true;
     let mut eval_thresh: f64 = 10.0;
     let mut score_thresh: Option<f64> = None;
     let mut f1: f64 = 0.02;
@@ -62,7 +141,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let a = &args[i];
         match a.as_str() {
             "-h" | "--help" => { print_help(); return Ok(()); }
-            "--noali" | "--acc" | "--notextw" | "--nobias" | "--nonull2" | "--cut_ga" | "--cut_nc" | "--cut_tc" | "--dna" | "--rna" => _noali = true,
+            "--noali" | "--acc" | "--notextw" | "--cut_ga" | "--cut_nc" | "--cut_tc" | "--dna" | "--rna" => _noali = true,
+            "--nobias" | "--nonull2" => use_null2 = false,
             "--max" => max_mode = true,
             "--cpu" => {
                 i += 1;
@@ -165,29 +245,28 @@ pub fn run(args: &[String]) -> Result<(), String> {
             let mut v_em = vec![0i32; cands.len()];
             let mut v_et = vec![0i32; cands.len()];
             gpu.viterbi_batch(&cands, &prof.emit_i32, prof.m_len, prof.k_alpha, prof.gap_open, prof.gap_ext, &mut v_sc, &mut v_em, &mut v_et)?;
+            let mut n2_work = Null2Work::default();
             for (ci, &si_i32) in cands.iter().enumerate() {
                 let si = si_i32 as usize;
                 let qi = if si < n_q { si } else { si - n_q };
                 let strand = if si < n_q { '+' } else { '-' };
-                let sc_i32 = v_sc[ci];
-                let bits = sc_i32 as f64 / SCORE_SCALE;
-                let evalue = evalue_from_bits(bits, prof.m_len, total_bp, n_m.max(1), prof.mu, prof.lambda);
-                let pass = match score_thresh {
-                    Some(t) => bits >= t,
-                    None => evalue <= eval_thresh,
-                };
-                if pass && bits > 0.0 {
-                    per_query_hits[qi].push(Nhit {
-                        model_idx: mi,
-                        strand,
-                        bits,
-                        score_i32: sc_i32,
-                        evalue,
-                        end_m: v_em[ci],
-                        end_t: v_et[ci],
-                        m_len: prof.m_len,
-                        q_len: queries[qi].seq.len(),
-                    });
+                if let Some(h) = build_nhit(
+                    mi,
+                    strand,
+                    queries[qi].seq.len(),
+                    strand_db.seq(si),
+                    prof,
+                    v_sc[ci],
+                    v_em[ci],
+                    v_et[ci],
+                    total_bp,
+                    n_m.max(1),
+                    eval_thresh,
+                    score_thresh,
+                    use_null2,
+                    &mut n2_work,
+                ) {
+                    per_query_hits[qi].push(h);
                 }
             }
         }
@@ -211,32 +290,32 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 );
             }
             let mut local = Vec::new();
+            let mut n2_work = Null2Work::default();
             for si in 0..n_strands {
                 if !max_mode && batch_scores[si] < msv_cut {
                     continue;
                 }
                 let tseq = strand_db.seq(si);
                 let (sc_i32, end_m, end_t) = viterbi_i32(tseq, &prof.emit_i32, prof.m_len, prof.k_alpha, prof.gap_open, prof.gap_ext, &mut work_i32, simd);
-                let bits = sc_i32 as f64 / SCORE_SCALE;
-                let evalue = evalue_from_bits(bits, prof.m_len, total_bp, n_m.max(1), prof.mu, prof.lambda);
-                let pass = match score_thresh {
-                    Some(t) => bits >= t,
-                    None => evalue <= eval_thresh,
-                };
-                if pass && bits > 0.0 {
-                    let qi = if si < n_q { si } else { si - n_q };
-                    let strand = if si < n_q { '+' } else { '-' };
-                    local.push((qi, Nhit {
-                        model_idx: mi,
-                        strand,
-                        bits,
-                        score_i32: sc_i32,
-                        evalue,
-                        end_m,
-                        end_t,
-                        m_len: prof.m_len,
-                        q_len: queries[qi].seq.len(),
-                    }));
+                let qi = if si < n_q { si } else { si - n_q };
+                let strand = if si < n_q { '+' } else { '-' };
+                if let Some(h) = build_nhit(
+                    mi,
+                    strand,
+                    queries[qi].seq.len(),
+                    tseq,
+                    prof,
+                    sc_i32,
+                    end_m,
+                    end_t,
+                    total_bp,
+                    n_m.max(1),
+                    eval_thresh,
+                    score_thresh,
+                    use_null2,
+                    &mut n2_work,
+                ) {
+                    local.push((qi, h));
                 }
             }
             local
@@ -259,7 +338,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     };
 
     writeln!(out_w, "# nhmmscan :: search DNA sequence(s) against a DNA profile database").map_err(|e| e.to_string())?;
-    writeln!(out_w, "# phmmer-fast 0.2.0 (clean-room HMMER 3.4 compatible)").map_err(|e| e.to_string())?;
+    writeln!(out_w, "# phmmer-fast 0.3.0 (clean-room HMMER 3.4 compatible)").map_err(|e| e.to_string())?;
     writeln!(out_w, "# query sequence file:             {seq_path}").map_err(|e| e.to_string())?;
     writeln!(out_w, "# target HMM database:             {hmm_path}").map_err(|e| e.to_string())?;
     writeln!(out_w, "# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -").map_err(|e| e.to_string())?;
@@ -290,18 +369,16 @@ pub fn run(args: &[String]) -> Result<(), String> {
             writeln!(
                 out_w,
                 "  {:>9.2e} {:>6.1} {:>5.1}  {:<20} {:^6}  {}",
-                h.evalue, h.bits, 0.0, prof.name, h.strand, prof.desc
+                h.evalue, h.bits, h.bias, prof.name, h.strand, prof.desc
             )
             .map_err(|e| e.to_string())?;
 
             if let Some(ref mut tw) = tbl_w {
-                let hmm_from = (h.end_m - h.m_len.min(h.end_m as usize) as i32 + 1).max(1);
-                let ali_from = (h.end_t - h.m_len.min(h.end_t as usize) as i32 + 1).max(1);
                 writeln!(
                     tw,
                     "{:<20} {:<10} {:<20} {:<10} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:^6} {:>9.2e} {:>6.1} {:>5.1} {}",
-                    prof.name, acc, q.name, "-", hmm_from, h.end_m, ali_from, h.end_t, ali_from, h.end_t,
-                    h.q_len, h.strand, h.evalue, h.bits, 0.0, prof.desc
+                    prof.name, acc, q.name, "-", h.from_m, h.end_m, h.from_t, h.end_t, h.from_t, h.end_t,
+                    h.q_len, h.strand, h.evalue, h.bits, h.bias, prof.desc
                 )
                 .map_err(|e| e.to_string())?;
             }

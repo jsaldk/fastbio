@@ -1,0 +1,17 @@
+[package]
+name = "ufasta-fast"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Clean-room pure-std Rust + C11 runtime-dispatched AVX-512/AVX2/scalar drop-in replacement for ufasta 0.0.3"
+
+[[bin]]
+name = "ufasta-fast"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

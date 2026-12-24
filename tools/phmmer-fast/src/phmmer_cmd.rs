@@ -7,6 +7,7 @@ use std::io::{self, BufWriter, Write};
 use crate::fasta::{encode_aa, read_fasta, read_fasta_flat_aa};
 use crate::ffi::{load_cuda_plugin, resolve_simd, viterbi_i32, Device, StripedMsvProfile, SIMD_AUTO};
 use crate::matrix::{build_single_seq_profile, evalue_from_bits, msv_threshold_u8, SCORE_SCALE};
+use crate::null2::{compute_null2_bias, Null2Work};
 use crate::pool::parallel_map;
 
 #[derive(Clone, Debug)]
@@ -16,16 +17,93 @@ struct Hit {
     score_i32: i32,
     evalue: f64,
     bias: f64,
+    from_m: i32,
+    from_t: i32,
     end_m: i32,
     end_t: i32,
     m_len: usize,
     t_len: usize,
 }
 
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn build_hit(
+    target_idx: usize,
+    tseq: &[u8],
+    prof: &crate::matrix::SearchProfile,
+    raw_sc_i32: i32,
+    end_m: i32,
+    end_t: i32,
+    db_len: u64,
+    n_targets: usize,
+    eval_thresh: f64,
+    score_thresh: Option<f64>,
+    use_null2: bool,
+    n2_work: &mut Null2Work,
+) -> Option<Hit> {
+    let raw_bits = raw_sc_i32 as f64 / SCORE_SCALE;
+    if raw_bits <= 0.0 {
+        return None;
+    }
+    // Pre-filter on raw score since null2 bias is non-negative.
+    let raw_eval = evalue_from_bits(raw_bits, prof.m_len, db_len, n_targets, prof.mu, prof.lambda);
+    let raw_pass = match score_thresh {
+        Some(t) => raw_bits >= t,
+        None => raw_eval <= eval_thresh,
+    };
+    if !raw_pass {
+        return None;
+    }
+
+    let (bias, from_m, from_t) = if use_null2 {
+        let r = compute_null2_bias(
+            tseq,
+            &prof.emit_i32,
+            prof.m_len,
+            prof.k_alpha,
+            prof.gap_open,
+            prof.gap_ext,
+            end_m,
+            end_t,
+            n2_work,
+        );
+        (r.bias_bits, r.from_m, r.from_t)
+    } else {
+        let fm = (end_m - prof.m_len.min(end_m.max(0) as usize) as i32 + 1).max(1);
+        let ft = (end_t - prof.m_len.min(end_t.max(0) as usize) as i32 + 1).max(1);
+        (0.0, fm, ft)
+    };
+
+    let bits = (raw_bits - bias).max(0.0);
+    let adj_score_i32 = (bits * SCORE_SCALE).round() as i32;
+    let evalue = evalue_from_bits(bits, prof.m_len, db_len, n_targets, prof.mu, prof.lambda);
+    let pass = match score_thresh {
+        Some(t) => bits >= t,
+        None => evalue <= eval_thresh,
+    };
+    if pass && bits > 0.0 {
+        Some(Hit {
+            target_idx,
+            bits,
+            score_i32: adj_score_i32,
+            evalue,
+            bias,
+            from_m,
+            from_t,
+            end_m,
+            end_t,
+            m_len: prof.m_len,
+            t_len: tseq.len(),
+        })
+    } else {
+        None
+    }
+}
+
 pub fn print_help() {
     println!(
         "# phmmer :: search a protein sequence against a protein database\n\
-         # phmmer-fast 0.2.0 (clean-room HMMER 3.4 compatible)\n\
+         # phmmer-fast 0.3.0 (clean-room HMMER 3.4 compatible)\n\
          Usage: phmmer [-options] <seqfile> <seqdb>\n\n\
          Basic options:\n\
          \x20 -h               : show brief help on version and usage\n\
@@ -45,6 +123,7 @@ pub fn print_help() {
          \x20 -T <x>           : report sequences >= bit score\n\
          \x20 --domE <x>       : report domains <= E-value  [10.0]\n\
          \x20 --max            : disable MSV heuristic filter\n\
+         \x20 --nobias         : turn off null2 composition bias correction\n\
          \x20 --F1 <x>         : MSV P-value threshold  [0.02]"
     );
 }
@@ -58,6 +137,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut domtblout_path: Option<String> = None;
     let mut _noali = false;
     let mut max_mode = false;
+    let mut use_null2 = true;
     let mut popen: f64 = 0.02;
     let mut pextend: f64 = 0.4;
     let mut mx = "BLOSUM62".to_string();
@@ -72,7 +152,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let a = &args[i];
         match a.as_str() {
             "-h" | "--help" => { print_help(); return Ok(()); }
-            "--noali" | "--acc" | "--notextw" | "--nobias" | "--nonull2" | "--amino" => _noali = true,
+            "--noali" | "--acc" | "--notextw" | "--amino" => _noali = true,
+            "--nobias" | "--nonull2" => use_null2 = false,
             "--max" => max_mode = true,
             "--cpu" => {
                 i += 1;
@@ -146,7 +227,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     };
 
     writeln!(out_w, "# phmmer :: search a protein sequence against a protein database").map_err(|e| e.to_string())?;
-    writeln!(out_w, "# phmmer-fast 0.2.0 (clean-room HMMER 3.4 compatible)").map_err(|e| e.to_string())?;
+    writeln!(out_w, "# phmmer-fast 0.3.0 (clean-room HMMER 3.4 compatible)").map_err(|e| e.to_string())?;
     writeln!(out_w, "# query sequence file:             {query_path}").map_err(|e| e.to_string())?;
     writeln!(out_w, "# target sequence database:        {db_path}").map_err(|e| e.to_string())?;
     writeln!(out_w, "# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -").map_err(|e| e.to_string())?;
@@ -203,27 +284,24 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     &mut v_et,
                 )?;
                 let mut out = Vec::new();
+                let mut n2_work = Null2Work::default();
                 for (ci, &tidx_i32) in cands.iter().enumerate() {
                     let tidx = tidx_i32 as usize;
-                    let sc_i32 = v_sc[ci];
-                    let bits = sc_i32 as f64 / SCORE_SCALE;
-                    let evalue = evalue_from_bits(bits, prof.m_len, db_len, n_targets, prof.mu, prof.lambda);
-                    let pass = match score_thresh {
-                        Some(t) => bits >= t,
-                        None => evalue <= eval_thresh,
-                    };
-                    if pass && bits > 0.0 {
-                        out.push(Hit {
-                            target_idx: tidx,
-                            bits,
-                            score_i32: sc_i32,
-                            evalue,
-                            bias: 0.0,
-                            end_m: v_em[ci],
-                            end_t: v_et[ci],
-                            m_len: prof.m_len,
-                            t_len: db.seq(tidx).len(),
-                        });
+                    if let Some(h) = build_hit(
+                        tidx,
+                        db.seq(tidx),
+                        &prof,
+                        v_sc[ci],
+                        v_em[ci],
+                        v_et[ci],
+                        db_len,
+                        n_targets,
+                        eval_thresh,
+                        score_thresh,
+                        use_null2,
+                        &mut n2_work,
+                    ) {
+                        out.push(h);
                     }
                 }
                 out
@@ -237,6 +315,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 let end = (start + chunk_size).min(n_targets);
                 let mut work_u8 = vec![0u8; striped.work_bytes()];
                 let mut work_i32 = vec![0i32; 4 * (prof.m_len + 1)];
+                let mut n2_work = Null2Work::default();
                 let mut local = Vec::new();
                 if max_mode {
                     for tidx in start..end {
@@ -251,24 +330,21 @@ pub fn run(args: &[String]) -> Result<(), String> {
                             &mut work_i32,
                             simd,
                         );
-                        let bits = sc_i32 as f64 / SCORE_SCALE;
-                        let evalue = evalue_from_bits(bits, prof.m_len, db_len, n_targets, prof.mu, prof.lambda);
-                        let pass = match score_thresh {
-                            Some(t) => bits >= t,
-                            None => evalue <= eval_thresh,
-                        };
-                        if pass && bits > 0.0 {
-                            local.push(Hit {
-                                target_idx: tidx,
-                                bits,
-                                score_i32: sc_i32,
-                                evalue,
-                                bias: 0.0,
-                                end_m,
-                                end_t,
-                                m_len: prof.m_len,
-                                t_len: tseq.len(),
-                            });
+                        if let Some(h) = build_hit(
+                            tidx,
+                            tseq,
+                            &prof,
+                            sc_i32,
+                            end_m,
+                            end_t,
+                            db_len,
+                            n_targets,
+                            eval_thresh,
+                            score_thresh,
+                            use_null2,
+                            &mut n2_work,
+                        ) {
+                            local.push(h);
                         }
                     }
                 } else {
@@ -298,24 +374,21 @@ pub fn run(args: &[String]) -> Result<(), String> {
                             &mut work_i32,
                             simd,
                         );
-                        let bits = sc_i32 as f64 / SCORE_SCALE;
-                        let evalue = evalue_from_bits(bits, prof.m_len, db_len, n_targets, prof.mu, prof.lambda);
-                        let pass = match score_thresh {
-                            Some(t) => bits >= t,
-                            None => evalue <= eval_thresh,
-                        };
-                        if pass && bits > 0.0 {
-                            local.push(Hit {
-                                target_idx: tidx,
-                                bits,
-                                score_i32: sc_i32,
-                                evalue,
-                                bias: 0.0,
-                                end_m,
-                                end_t,
-                                m_len: prof.m_len,
-                                t_len: tseq.len(),
-                            });
+                        if let Some(h) = build_hit(
+                            tidx,
+                            tseq,
+                            &prof,
+                            sc_i32,
+                            end_m,
+                            end_t,
+                            db_len,
+                            n_targets,
+                            eval_thresh,
+                            score_thresh,
+                            use_null2,
+                            &mut n2_work,
+                        ) {
+                            local.push(h);
                         }
                     }
                 }
@@ -356,14 +429,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             if let Some(ref mut dw) = dom_w {
                 if h.evalue <= dom_eval_thresh {
-                    let from_m = (h.end_m - h.m_len.min(h.end_m as usize) as i32 + 1).max(1);
-                    let from_t = (h.end_t - h.m_len.min(h.end_t as usize) as i32 + 1).max(1);
                     writeln!(
                         dw,
                         "{:<20} {:<10} {:>5} {:<20} {:<10} {:>5} {:>9.2e} {:>6.1} {:>5.1} {:>3} {:>3} {:>9.2e} {:>9.2e} {:>6.1} {:>5.1} {:>5} {:>5} {:>5} {:>5} {}",
                         tname, "-", h.t_len, prof.name, "-", h.m_len,
                         h.evalue, h.bits, h.bias, 1, 1, h.evalue, h.evalue, h.bits, h.bias,
-                        from_m, h.end_m, from_t, h.end_t, tdesc
+                        h.from_m, h.end_m, h.from_t, h.end_t, tdesc
                     )
                     .map_err(|e| e.to_string())?;
                 }

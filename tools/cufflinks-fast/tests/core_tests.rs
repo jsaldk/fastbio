@@ -20,6 +20,7 @@ fn cli_help_and_version_work() {
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("cufflinks v2.2.1"));
+    assert!(stdout.contains("cufflinks-fast 0.2.0"));
 
     let out_h = Command::new(bin_path()).arg("-h").output().unwrap();
     assert!(out_h.status.success());
@@ -119,6 +120,92 @@ chr1\ttest\texon\t901\t1100\t.\t+\t.\tgene_id \"G1\"; transcript_id \"TX2\";
     let gtf_dn = fs::read_to_string(out_dn.join("transcripts.gtf")).unwrap();
     assert!(gtf_dn.contains("CUFF.1.1"));
     assert!(gtf_dn.contains("CUFF.1.2"));
+
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn multi_read_correct_and_frag_bias_flags() {
+    let d = temp_dir("flags");
+    let sam = d.join("reads.sam");
+    let gtf = d.join("ref.gtf");
+    let fa = d.join("genome.fa");
+
+    let gtf_text = "\
+chr1\ttest\texon\t101\t600\t.\t+\t.\tgene_id \"G1\"; transcript_id \"TX1\";
+chr1\ttest\texon\t5001\t5500\t.\t+\t.\tgene_id \"G2\"; transcript_id \"TX2\";
+";
+    fs::write(&gtf, gtf_text).unwrap();
+    fs::write(&fa, ">chr1\nACGTACGTACGT\n").unwrap();
+
+    let seq50 = "A".repeat(50);
+    let q50 = "I".repeat(50);
+    let mut sam_text = String::from("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:10000\n");
+    // 10 unique reads in TX1, 1 unique read in TX2
+    for i in 0..10 {
+        sam_text.push_str(&format!(
+            "u1_{i}\t0\tchr1\t201\t60\t50M\t*\t0\t0\t{seq50}\t{q50}\tXS:A:+\tNH:i:1\n"
+        ));
+    }
+    sam_text.push_str(&format!(
+        "u2_0\t0\tchr1\t5101\t60\t50M\t*\t0\t0\t{seq50}\t{q50}\tXS:A:+\tNH:i:1\n"
+    ));
+    // 4 multi-mapped reads shared between TX1 and TX2 (NH:i:2)
+    for i in 0..4 {
+        sam_text.push_str(&format!(
+            "m_{i}\t0\tchr1\t301\t3\t50M\t*\t0\t0\t{seq50}\t{q50}\tXS:A:+\tNH:i:2\n"
+        ));
+        sam_text.push_str(&format!(
+            "m_{i}\t0\tchr1\t5201\t3\t50M\t*\t0\t0\t{seq50}\t{q50}\tXS:A:+\tNH:i:2\n"
+        ));
+    }
+    fs::write(&sam, sam_text).unwrap();
+
+    // Without -u (uniform 1/NH)
+    let out_no_u = d.join("out_no_u");
+    let st1 = Command::new(bin_path())
+        .args(["-q", "-G", gtf.to_str().unwrap(), "-o", out_no_u.to_str().unwrap(), sam.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(st1.success());
+
+    // With -u (2-pass rescue)
+    let out_u = d.join("out_u");
+    let st2 = Command::new(bin_path())
+        .args(["-q", "-u", "-G", gtf.to_str().unwrap(), "-o", out_u.to_str().unwrap(), sam.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(st2.success());
+
+    let parse_fpkm = |p: PathBuf, tid: &str| -> f64 {
+        let txt = fs::read_to_string(p).unwrap();
+        for line in txt.lines().skip(1) {
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols[0] == tid {
+                return cols[9].parse().unwrap();
+            }
+        }
+        panic!("missing {tid}");
+    };
+    let tx1_no_u = parse_fpkm(out_no_u.join("isoforms.fpkm_tracking"), "TX1");
+    let tx1_u = parse_fpkm(out_u.join("isoforms.fpkm_tracking"), "TX1");
+    assert!(tx1_u > tx1_no_u, "expected -u rescue to shift mass to higher-expressed TX1: {tx1_u} vs {tx1_no_u}");
+
+    // -b with missing FASTA must fail loudly
+    let st_b_missing = Command::new(bin_path())
+        .args(["-q", "-b", "/var/tmp/no_such_genome_bias.fa", "-G", gtf.to_str().unwrap(), "-o", d.join("out_bm").to_str().unwrap(), sam.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(!st_b_missing.success());
+
+    // -b with existing FASTA succeeds and emits explicit warning
+    let out_b = Command::new(bin_path())
+        .args(["-b", fa.to_str().unwrap(), "-G", gtf.to_str().unwrap(), "-o", d.join("out_b").to_str().unwrap(), sam.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out_b.status.success());
+    let stderr = String::from_utf8_lossy(&out_b.stderr);
+    assert!(stderr.contains("frag-bias-correct") && stderr.contains("warning"), "expected explicit -b warning, got: {stderr}");
 
     let _ = fs::remove_dir_all(&d);
 }

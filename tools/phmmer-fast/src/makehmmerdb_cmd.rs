@@ -9,7 +9,7 @@ pub const HDB_MAGIC: &[u8; 8] = b"PFHDB001";
 pub fn print_help() {
     println!(
         "# makehmmerdb :: build a binary-formatted DNA database from a sequence file\n\
-         # phmmer-fast 0.2.0 (clean-room HMMER 3.4 compatible)\n\
+         # phmmer-fast 0.3.0 (clean-room HMMER 3.4 compatible)\n\
          Usage: makehmmerdb [options] <seqfile> <binaryfile>\n\n\
          Options:\n\
          \x20 -h               : show brief help on version and usage\n\

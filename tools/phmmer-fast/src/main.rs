@@ -6,7 +6,7 @@ use phmmer_fast::{hmmfetch_cmd, hmmstat_cmd, makehmmerdb_cmd, nhmmscan_cmd, phmm
 
 fn print_usage() {
     println!(
-        "phmmer-fast 0.2.0 :: clean-room drop-in for phmmer, nhmmscan, hmmfetch, hmmstat, makehmmerdb\n\
+        "phmmer-fast 0.3.0 :: clean-room drop-in for phmmer, nhmmscan, hmmfetch, hmmstat, makehmmerdb\n\
          Usage: phmmer-fast <subcommand> [options] ...\n\
          Subcommands: phmmer | nhmmscan | hmmfetch | hmmstat | makehmmerdb"
     );
@@ -19,6 +19,10 @@ fn dispatch(cmd: &str, args: &[String]) -> Result<(), String> {
         "hmmfetch" | "hmmfetch-fast" => hmmfetch_cmd::run(args),
         "hmmstat" | "hmmstat-fast" => hmmstat_cmd::run(args),
         "makehmmerdb" | "makehmmerdb-fast" => makehmmerdb_cmd::run(args),
+        "-V" | "--version" => {
+            println!("phmmer-fast 0.3.0");
+            Ok(())
+        }
         "-h" | "--help" => {
             print_usage();
             Ok(())

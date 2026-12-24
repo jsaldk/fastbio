@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 112 Native Tools
+## Overview of All 113 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 112 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 113 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -1334,10 +1334,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/cufflinks-fast/README.md">cufflinks-fast</a></b><br><sub>Cufflinks v2.2.1 · <a href="https://github.com/cole-trapnell-lab/cufflinks">Code</a> · <a href="https://doi.org/10.1038/nbt.1621">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-5-4-15-3x.svg" alt="5.4-15.3x"><br><sub>15.3× BAM / 8.8× SAM (<code>-G</code>) · 9.9× BAM / 5.4× SAM (de novo)</sub></td>
-      <td><sub>1.84s → <b>0.12s</b> (BAM) · <b>0.21s</b> (SAM)</sub></td>
-      <td><sub>0 VRAM (CPU default)</sub></td>
-      <td><sub>r=0.999905 · log1p_r=0.998371 · 11/11 SHA-256</sub></td>
+      <td><img height="20" src="assets/badges/cpu-12-1-19-8x.svg" alt="12.1-19.8x"><br><sub>19.8× SAM / 17.7× BAM (<code>-G</code>) · 12.8× SAM / 12.1× BAM (de novo) · v0.2.0</sub></td>
+      <td><sub>3.36s → <b>0.17s</b> (SAM) · 2.55s → <b>0.20s</b> (de novo)</sub></td>
+      <td><sub>39.4M → <b>19.0M</b> RAM (0 VRAM)</sub></td>
+      <td><sub>r=0.999107 · <code>-u</code> rescue EM · bit-exact vs v0.1.0</sub></td>
     </tr>
     <tr>
       <td><sub>🟠 <b>GPU</b></sub></td>
@@ -1379,10 +1379,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/cuffdiff-fast/README.md">cuffdiff-fast</a></b><br><sub>Cufflinks v2.2.1 (<code>cuffdiff</code> / <code>cuffquant</code> / <code>cuffnorm</code>) · <a href="https://github.com/cole-trapnell-lab/cufflinks">Code</a> · <a href="https://doi.org/10.1038/nbt.2450">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-174-2182x.svg" alt="174-2182x"><br><sub>519.6× SAM · 545.6× BAM · 2182× <code>.cxb</code> (174.3× 1t)</sub></td>
-      <td><sub>109.11s → <b>0.20s</b> (BAM) · <b>0.05s</b> (<code>.cxb</code>)</sub></td>
-      <td><sub>326M → <b>45M</b> RAM (0 VRAM)</sub></td>
-      <td><sub>Gene AUC=0.9999 · Iso 0.9447&gt;0.9056 · SHA-256</sub></td>
+      <td><img height="20" src="assets/badges/cpu-174-2182x.svg" alt="174-2182x"><br><sub>295.8× 16t / 58.3× 1t (2M PE) · 124.9× <code>-b</code> · 2182× <code>.cxb</code> · v0.2.0</sub></td>
+      <td><sub>117.43s → <b>0.40s</b> (16t) · 141.96s → <b>1.14s</b> (<code>-b</code>)</sub></td>
+      <td><sub>227.5M → <b>211.4M</b> RAM (0 VRAM)</sub></td>
+      <td><sub>Gene AUC=1.0000 · Iso 0.9716&gt;0.9669 · bit-exact</sub></td>
     </tr>
     <tr>
       <td><sub>🟠 <b>GPU</b></sub></td>
@@ -1469,10 +1469,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/phmmer-fast/README.md">phmmer-fast</a></b><br><sub>HMMER 3.4 (<code>phmmer</code> / <code>nhmmscan</code> / <code>hmmfetch</code> / <code>hmmstat</code> / <code>makehmmerdb</code>) · <a href="http://hmmer.org/">Code</a> · <a href="https://doi.org/10.1371/journal.pcbi.1002195">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-2-2-17-1x.svg" alt="2.2-17.1x"><br><sub>10.77× <code>phmmer</code> · 17.11× <code>nhmmscan</code> · 13.64× <code>hmmfetch</code> · 17.14× <code>makehmmerdb</code></sub></td>
-      <td><sub>0.77s → <b>0.07s</b> · 0.32s → <b>0.02s</b></sub></td>
-      <td><sub>0 VRAM (CPU default)</sub></td>
-      <td><sub>rec=1.0000 r=0.998 · <code>hmmfetch</code> BYTE-EXACT</sub></td>
+      <td><img height="20" src="assets/badges/cpu-4-0-46-7x.svg" alt="4.0-46.7x"><br><sub>46.7× <code>phmmer</code> (16t, <code>null2</code>) · 17.4× 1t · 4.0× <code>nhmmscan</code> · v0.3.0</sub></td>
+      <td><sub>11.20s → <b>0.24s</b> (<code>phmmer</code>) · 0.20s → <b>0.05s</b></sub></td>
+      <td><sub>28.7M → <b>6.0M</b> RAM (0 VRAM)</sub></td>
+      <td><sub>FP -99.3% (19 vs 29 stk) · r=0.99970 · rec=100%</sub></td>
     </tr>
     <tr>
       <td><sub>🟠 <b>GPU</b></sub></td>
@@ -1480,6 +1480,14 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>0.35s → <b>1.03s</b> (A5000)</sub></td>
       <td><sub>CUDA 13/12 (<code>--device gpu</code>)</sub></td>
       <td><sub>100% SHA-256==CPU</sub></td>
+    </tr>
+    <tr>
+      <td><b><a href="tools/ufasta-fast/README.md">ufasta-fast</a></b><br><sub>ufasta 0.0.3 (14 cmds) · <a href="https://github.com/gmarcais/ufasta">Code</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-1-5-6-2x.svg" alt="1.5-6.2x"><br><sub>6.22× <code>rc</code> · 5.41× <code>n50 -a</code> (16t) · 2.06× <code>sort</code> · 1.67× <code>hsort</code></sub></td>
+      <td><sub>0.25s → <b>0.04s</b> (<code>rc</code>) · 0.09s → <b>0.02s</b> (<code>n50</code>)</sub></td>
+      <td><sub>102M → <b>102M</b> RAM (0 VRAM)</sub></td>
+      <td><sub>107/107 + 7/7 98 MiB byte-exact SHA-256</sub></td>
     </tr>
   </tbody>
 </table>
@@ -1613,6 +1621,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**HMMER (`hmmbuild`/`hmmalign`/`hmmemit`)**](http://hmmer.org/) (3.4, profile builder, aligner & emitter) | Sean R. Eddy (HHMI / Harvard) | [Code](http://hmmer.org/) · [Paper](https://doi.org/10.1371/journal.pcbi.1002195) · BSD-3-Clause / Clean-room MIT · [fastbio](tools/hmmbuild-fast/README.md) |
 | [**GCTA**](https://yanglab.westlake.edu.cn/software/gcta/) (v1.93.2 beta, GRM / PCA / MLMA) | Jian Yang, S. Hong Lee, Michael E. Goddard & Peter M. Visscher | [Code](https://yanglab.westlake.edu.cn/software/gcta/) · [Paper](https://doi.org/10.1016/j.ajhg.2010.11.011) · GPL-3.0 / Clean-room MIT · [fastbio](tools/gcta-fast/README.md) |
 | [**HMMER (`phmmer`/`nhmmscan`/`hmmfetch`/`hmmstat`/`makehmmerdb`)**](http://hmmer.org/) (3.4) | Sean R. Eddy (HHMI / Harvard) | [Code](http://hmmer.org/) · [Paper](https://doi.org/10.1371/journal.pcbi.1002195) · BSD-3-Clause / Clean-room MIT · [fastbio](tools/phmmer-fast/README.md) |
+| [**ufasta**](https://github.com/gmarcais/ufasta) (0.0.3, FASTA manipulation utilities) | Guillaume Marçais (CMU / UMD) | [Code](https://github.com/gmarcais/ufasta) · GPL-3.0 / Clean-room MIT · [fastbio](tools/ufasta-fast/README.md) |
 
 ---
 
@@ -1620,7 +1629,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 ```bash
 ./scripts/build_all.sh
-./dist/bin/fastbio list     # List all 112 registered tools
+./dist/bin/fastbio list     # List all 113 registered tools
 ./dist/bin/fastbio bench    # Print benchmark table
 ./dist/bin/fastbio info     # Inspect local CPU SIMD ISAs & NVIDIA GPUs
 ./dist/bin/fastbio doctor   # Verify toolchain and shared library health

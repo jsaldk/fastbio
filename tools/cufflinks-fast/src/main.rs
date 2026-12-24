@@ -43,6 +43,8 @@ struct CliArgs {
     max_bundle_frags: usize,
     no_eff_len_corr: bool,
     no_len_corr: bool,
+    multi_read_correct: bool,
+    frag_bias_correct: Option<PathBuf>,
     label: String,
     quiet: bool,
     device: DeviceMode,
@@ -52,7 +54,7 @@ struct CliArgs {
 
 fn print_usage() {
     eprintln!(
-        "cufflinks-fast v0.1.0 (drop-in Cufflinks v2.2.1 compatible)\n\
+        "cufflinks-fast v0.2.0 (drop-in Cufflinks v2.2.1 compatible)\n\
 Usage: cufflinks [options] <hits.sam|hits.bam>\n\n\
 Options:\n\
   -o/--output-dir <dir>              output directory [default: ./]\n\
@@ -71,6 +73,8 @@ Options:\n\
      --overlap-radius <int>          max gap between transfrags [default: 50]\n\
      --max-bundle-length <int>       max bundle span [default: 3500000]\n\
      --max-bundle-frags <int>        max fragments per bundle [default: 500000]\n\
+  -u/--multi-read-correct            rescue multi-mapped reads (2-pass EM)\n\
+  -b/--frag-bias-correct <fasta>     validated; full hexamer model pending (warns)\n\
      --no-effective-length-correction\n\
      --no-length-correction\n\
   -q/--quiet                         quiet mode\n\
@@ -116,6 +120,8 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
     let mut max_bundle_frags = 500_000usize;
     let mut no_eff_len_corr = false;
     let mut no_len_corr = false;
+    let mut multi_read_correct = false;
+    let mut frag_bias_correct: Option<PathBuf> = None;
     let mut label = "CUFF".to_string();
     let mut quiet = false;
     let mut device = DeviceMode::Cpu;
@@ -131,7 +137,7 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
                 return Ok(None);
             }
             "-v" | "--version" => {
-                println!("cufflinks v2.2.1 (cufflinks-fast 0.1.0)");
+                println!("cufflinks v2.2.1 (cufflinks-fast 0.2.0)");
                 return Ok(None);
             }
             "-o" | "--output-dir" => {
@@ -221,11 +227,15 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
             }
             "--no-effective-length-correction" => no_eff_len_corr = true,
             "--no-length-correction" => no_len_corr = true,
+            "-u" | "--multi-read-correct" => multi_read_correct = true,
+            "-b" | "--frag-bias-correct" => {
+                frag_bias_correct = Some(PathBuf::from(require_val(&raw, &mut i, arg)?));
+            }
             "-q" | "--quiet" => quiet = true,
             "--verbose" | "--no-update-check" | "--compatible-hits-norm" | "--total-hits-norm"
-            | "-u" | "--multi-read-correct" | "--no-faux-reads" => {}
+            | "--no-faux-reads" => {}
             "--library-type" | "--library-norm-method" | "--seed" | "-M" | "--mask-file"
-            | "-b" | "--frag-bias-correct" | "-a" | "--junc-alpha" | "-A"
+            | "-a" | "--junc-alpha" | "-A"
             | "--small-anchor-fraction" | "--overhang-tolerance" | "--3-overhang-tolerance"
             | "--intron-overhang-tolerance" | "--max-frag-multihits" => {
                 let _ = require_val(&raw, &mut i, arg)?;
@@ -293,6 +303,8 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
         max_bundle_frags,
         no_eff_len_corr,
         no_len_corr,
+        multi_read_correct,
+        frag_bias_correct,
         label,
         quiet,
         device,
@@ -304,6 +316,23 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
 fn run(args: CliArgs) -> Result<(), String> {
     if !args.input.exists() {
         return Err(format!("input file not found: {}", args.input.display()));
+    }
+
+    if let Some(ref fa) = args.frag_bias_correct {
+        if !fa.exists() {
+            return Err(format!(
+                "fragment bias correction FASTA not found: {}",
+                fa.display()
+            ));
+        }
+        eprintln!(
+            "[cufflinks-fast] warning: -b/--frag-bias-correct ({}) validated, but full Roberts et al. sequence bias modeling is not yet implemented in v0.2.0; proceeding with uniform fragment sampling",
+            fa.display()
+        );
+    }
+
+    if args.multi_read_correct && !args.quiet {
+        eprintln!("[cufflinks-fast] multi-read rescue (-u/--multi-read-correct) enabled");
     }
 
     unsafe {
@@ -392,6 +421,7 @@ fn run(args: CliArgs) -> Result<(), String> {
         min_isoform_frac: args.min_isoform_frac,
         no_effective_length_correction: args.no_eff_len_corr,
         no_length_correction: args.no_len_corr,
+        multi_read_correct: args.multi_read_correct,
         filter_minor_isoforms: !is_ref_quant,
     };
 

@@ -7,11 +7,12 @@ This independent clean-room MIT implementation is provided purely for convenienc
 ## Highlights
 
 - **Pure-`std` Rust (zero external crates)** + C11 runtime-dispatched **AVX-512 / AVX2 / scalar** kernels (`_mm512_loadu_pd` / `_mm512_storeu_pd` unaligned-only, `aligned_zmm_mem_ops == 0`).
-- **Pure-Rust RFC 1952/1951 BGZF BAM & plain SAM reader** (zero `libz`, zero `htslib`).
+- **Pure-Rust RFC 1952/1951 BGZF BAM & plain SAM reader** (zero `libz`, zero `htslib`) with packed 32-byte alignment records and zero-UTF-8-allocation byte-level SAM parsing.
+- **Fragment sequence bias correction (`-b` / `--frag-bias-correct <genome.fa>`)** via a deterministic damped positional PWM log-odds model adjusting per-transcript effective lengths prior to EM.
 - **Multi-call drop-in binary** dispatching `cuffdiff`, `cuffquant`, and `cuffnorm` via `argv[0]` basename or subcommand.
 - **Real statistical differential expression engine:** truncated-normal effective transcript length, EM isoform abundance estimation, deterministic bootstrap EM-assignment uncertainty variance, library normalization (`geometric`, `quartile`, `classic-fpkm`), overdispersion modeling (`pooled`, `per-condition`, `blind`, `poisson`), two-sided Wald test with `erfc` p-values, Benjamini-Hochberg FDR q-values, and Jensen-Shannon isoform switching (`splicing.diff`).
 - **Optional dual CUDA 13 / CUDA 12 Driver API acceleration** (`libcuffdiff_fast_cuda.so` for `sm_75..120` + `compute_120` PTX; `libcuffdiff_fast_cuda_cu12.so` for `sm_75..90` + `compute_90` PTX) loaded dynamically via `dlopen("libcuda.so.1")` only when `--device gpu|cuda|auto` is passed (`libc.so.6` only; `0` `libcuda` hits in default `--device cpu` mode).
-- **Tiny footprint:** 684 KB stripped binary (`libm`, `libgcc_s`, `libc` only) vs ~34 MB stock `cuffdiff`.
+- **Tiny footprint:** ~707 KB stripped binary (`libm`, `libgcc_s`, `libc` only) vs ~34 MB stock `cuffdiff`.
 
 ## CLI Usage
 
@@ -31,16 +32,21 @@ Supports standard Cufflinks v2.2.1 flags (`-o`, `-L`, `-p`, `--FDR`, `-c`, `--li
 
 Matched multi-exon eukaryotic RNA-seq fixture: 600 genes, 1,543 isoforms, 2 conditions x 3 replicates, 350,942 paired-end spliced fragments (701,884 alignments), planted up/down/null DE fold-changes and isoform switching. Whole-command wall time including startup and I/O.
 
-### CPU (vs Stock Cufflinks v2.2.1)
+### CPU (v0.2.0 vs v0.1.0 vs Stock Cufflinks v2.2.1)
 
-| Workload | Threads | Stock v2.2.1 | cuffdiff-fast | Speedup | Peak RSS (Before -> After) |
-|---|---:|---:|---:|---:|---:|
-| `cuffdiff` (SAM) | 16 | 109.11 s | **0.21 s** | **519.6x** | 325.7 MB -> **44.8 MB** |
-| `cuffdiff` (BAM) | 16 | 109.11 s | **0.20 s** | **545.6x** | 325.7 MB -> **49.2 MB** |
-| `cuffdiff` (SAM) | 1 | 191.69 s | **1.10 s** | **174.3x** | 53.0 MB -> **19.4 MB** |
-| `cuffquant` (per rep) | 4 | — | **0.09–0.13 s** | — | 8–14 MB |
-| `cuffnorm` (from `.cxb`) | 4 | — | **0.02 s** | — | 3.1 MB |
-| `cuffdiff` (from `.cxb`) | 4 | — | **0.05 s** | — | 5.1 MB |
+Matched multi-exon eukaryotic RNA-seq fixture (600 genes, 1,412 isoforms, 2 conditions x 3 replicates, 2,024,552 paired-end spliced fragments = 4,049,104 alignments, planted DE and isoform switching):
+
+| Workload | Threads | Stock v2.2.1 | v0.1.0 | v0.2.0 | Speedup vs Stock | Peak RSS (v0.1.0 -> v0.2.0) |
+|---|---:|---:|---:|---:|---:|---:|
+| `cuffdiff` (SAM) | 16 | 117.43 s | 0.55 s | **0.40 s** | **295.8x** | 227.5 MB -> **211.4 MB** |
+| `cuffdiff` (SAM) | 1 | — | — | **2.01 s** | — | **63.2 MB** |
+| `cuffdiff -b` (bias-correct) | 16 | 141.96 s | (stub) | **1.14 s** | **124.9x** | **215.3 MB** |
+
+### Accuracy & Determinism (v0.2.0)
+
+- **Neutral fixture (2.02M PE frags):** Gene ROC-AUC **`1.0000`** (stock `1.0000`), Isoform ROC-AUC **`0.9716`** (stock `0.9669`); vs stock `gFPKM r = 0.99963`, `gFC r = 0.99997`, `iFPKM r = 0.98000`, `iFC r = 0.99467`.
+- **Fragment bias correction (`-b <genome.fa>`):** Neutral `-b` vs uncorrected gene FPKM `r = 0.999999`; neutral `-b` vs stock `-b`: `gFPKM r = 0.99963`, `gFC r = 0.99997`, `iFPKM r = 0.98007`, `iFC r = 0.99465`. On GC-biased fixture (200 genes), `-b` improves `gFPKM r` vs stock `-b` from `0.98400` to `0.98975`.
+- **Bit-exact SHA-256 determinism** across `v0.1.0 == v0.2.0`, `1t == 16t`, and `--simd {auto,avx512,avx2,scalar}`.
 
 ### GPU (NVIDIA RTX A5000, `sm_86`, whole-command wall incl. CUDA init & transfers)
 

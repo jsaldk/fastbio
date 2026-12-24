@@ -1,0 +1,11 @@
+#!/bin/sh
+# Drop-in wrapper for ufasta (ufasta-fast)
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+d=$(dirname "$self")
+if [ -x "$d/../bin/ufasta-fast" ]; then
+    exec "$d/../bin/ufasta-fast" "$@"
+elif [ -x "$d/ufasta-fast" ]; then
+    exec "$d/ufasta-fast" "$@"
+else
+    exec ufasta-fast "$@"
+fi

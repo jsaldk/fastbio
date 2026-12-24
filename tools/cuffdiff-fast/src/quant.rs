@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::thread;
 
+use crate::bias::{FragBiasModel, GenomeFasta};
 use crate::cuda_shim::CudaBackend;
 use crate::cxb::SampleAbundance;
 use crate::gtf::{RefTranscript, Reference};
@@ -319,6 +320,7 @@ pub fn build_sample_loci(
     reference: &Reference,
     store: &AlignmentStore,
     cfg: &QuantConfig,
+    bias_fasta: Option<&GenomeFasta>,
 ) -> (Vec<LocusEC>, f64, f64, f64) {
     // Use configured transcriptomic fragment length distribution rather than raw SAM TLEN,
     // because TLEN includes introns on spliced RNA-seq alignments.
@@ -373,12 +375,27 @@ pub fn build_sample_loci(
         .collect();
 
     let mut compatible_fragments = 0.0_f64;
+    let mut bias_model = bias_fasta.map(|_| FragBiasModel::new());
+    let mut tx_compat_mass = if bias_fasta.is_some() {
+        vec![0.0_f64; reference.transcripts.len()]
+    } else {
+        Vec::new()
+    };
+
+    // Reusable scratch maps across all loci on all chromosomes to cut heap churn.
+    let mut frag_compat: HashMap<u64, (u64, f64, bool)> = HashMap::new();
+    let mut frag_compat_big: HashMap<u64, (Vec<u32>, f64)> = HashMap::new();
+    let mut ec_map: HashMap<u64, f64> = HashMap::new();
+    let mut ec_map_big: HashMap<Vec<u32>, f64> = HashMap::new();
+    let mut sorted_bm: Vec<(u64, f64)> = Vec::new();
+    let mut sorted_big: Vec<(Vec<u32>, f64)> = Vec::new();
 
     for (&cid, g_indices) in &genes_by_chrom {
         let alns = &by_chrom[cid as usize];
         if alns.is_empty() {
             continue;
         }
+        let chrom_seq = bias_fasta.and_then(|fa| fa.chrom_seq(&store.chrom_names[cid as usize]));
         let mut cursor = 0usize;
         for &gi in g_indices {
             let g = &reference.genes[gi];
@@ -389,9 +406,8 @@ pub fn build_sample_loci(
             while cursor < alns.len() && store.alignments[alns[cursor]].end <= g.start {
                 cursor += 1;
             }
-            // Collect per-fragment compatible bitmask/vec within this locus.
-            let mut frag_compat: HashMap<u64, (u64, f64, bool)> = HashMap::new();
-            let mut frag_compat_big: HashMap<u64, (Vec<u32>, f64)> = HashMap::new();
+            frag_compat.clear();
+            frag_compat_big.clear();
             let use_bitmask = n_tx <= 64;
 
             let mut idx = cursor;
@@ -424,6 +440,13 @@ pub fn build_sample_loci(
                     if mask == 0 {
                         continue;
                     }
+                    if let (Some(ref mut bm), Some(seq)) = (&mut bias_model, chrom_seq) {
+                        let is_minus = (aln.flags & 0x10) != 0;
+                        let is_pe = (aln.flags & 0x1) != 0;
+                        let anchor = if is_minus { aln.end } else { aln.start };
+                        let bw = if is_pe { 0.5 * w } else { w };
+                        bm.add_observed_genomic(seq, anchor, is_minus, bw);
+                    }
                     let is_pe = (aln.flags & 0x1) != 0;
                     if is_pe {
                         let e = frag_compat.entry(aln.qname_hash).or_insert((mask, w, false));
@@ -437,7 +460,6 @@ pub fn build_sample_loci(
                             }
                         }
                     } else {
-                        // Single-end read: accumulate directly via synthetic key.
                         let key = aln.qname_hash ^ (ai as u64).wrapping_mul(0x9e3779b97f4a7c15);
                         frag_compat.insert(key, (mask, w, true));
                     }
@@ -457,29 +479,39 @@ pub fn build_sample_loci(
                     if hits.is_empty() {
                         continue;
                     }
+                    if let (Some(ref mut bm), Some(seq)) = (&mut bias_model, chrom_seq) {
+                        let is_minus = (aln.flags & 0x10) != 0;
+                        let is_pe = (aln.flags & 0x1) != 0;
+                        let anchor = if is_minus { aln.end } else { aln.start };
+                        let bw = if is_pe { 0.5 * w } else { w };
+                        bm.add_observed_genomic(seq, anchor, is_minus, bw);
+                    }
                     let is_pe = (aln.flags & 0x1) != 0;
                     let key = if is_pe {
                         aln.qname_hash
                     } else {
                         aln.qname_hash ^ (ai as u64).wrapping_mul(0x9e3779b97f4a7c15)
                     };
-                    let e = frag_compat_big.entry(key).or_insert((hits.clone(), w));
-                    if is_pe {
-                        let mut inter = Vec::new();
-                        for &t in &e.0 {
-                            if hits.binary_search(&t).is_ok() {
-                                inter.push(t);
+                    if let Some(e) = frag_compat_big.get_mut(&key) {
+                        if is_pe {
+                            let mut inter = Vec::new();
+                            for &t in &e.0 {
+                                if hits.binary_search(&t).is_ok() {
+                                    inter.push(t);
+                                }
+                            }
+                            if !inter.is_empty() {
+                                e.0 = inter;
                             }
                         }
-                        if !inter.is_empty() {
-                            e.0 = inter;
-                        }
+                    } else {
+                        frag_compat_big.insert(key, (hits, w));
                     }
                 }
             }
 
-            let mut ec_map: HashMap<u64, f64> = HashMap::new();
-            let mut ec_map_big: HashMap<Vec<u32>, f64> = HashMap::new();
+            ec_map.clear();
+            ec_map_big.clear();
 
             if use_bitmask {
                 for (_qh, &(mask, w, _)) in &frag_compat {
@@ -488,15 +520,22 @@ pub fn build_sample_loci(
                         compatible_fragments += w;
                     }
                 }
-                let mut sorted: Vec<(u64, f64)> = ec_map.into_iter().collect();
-                sorted.sort_unstable_by_key(|&(m, _)| m);
+                sorted_bm.clear();
+                sorted_bm.extend(ec_map.iter().map(|(&m, &c)| (m, c)));
+                sorted_bm.sort_unstable_by_key(|&(m, _)| m);
                 let loc = &mut loci[gi];
-                for (mask, c) in sorted {
+                let has_bias = bias_fasta.is_some();
+                for &(mask, c) in &sorted_bm {
                     loc.ec_counts.push(c);
                     let mut m = mask;
+                    let k = m.count_ones() as f64;
+                    let share = if has_bias && k > 0.0 { c / k } else { 0.0 };
                     while m != 0 {
                         let tz = m.trailing_zeros();
                         loc.ec_tx_idx.push(tz);
+                        if has_bias {
+                            tx_compat_mass[g.tx_indices[tz as usize]] += share;
+                        }
                         m &= m - 1;
                     }
                     loc.ec_offsets.push(loc.ec_tx_idx.len() as u32);
@@ -508,13 +547,51 @@ pub fn build_sample_loci(
                         compatible_fragments += *w;
                     }
                 }
-                let mut sorted: Vec<(Vec<u32>, f64)> = ec_map_big.into_iter().collect();
-                sorted.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                sorted_big.clear();
+                sorted_big.extend(ec_map_big.iter().map(|(h, &c)| (h.clone(), c)));
+                sorted_big.sort_unstable_by(|a, b| a.0.cmp(&b.0));
                 let loc = &mut loci[gi];
-                for (hits, c) in sorted {
+                let has_bias = bias_fasta.is_some();
+                for (hits, c) in sorted_big.drain(..) {
                     loc.ec_counts.push(c);
+                    if has_bias && !hits.is_empty() {
+                        let share = c / (hits.len() as f64);
+                        for &tz in &hits {
+                            tx_compat_mass[g.tx_indices[tz as usize]] += share;
+                        }
+                    }
                     loc.ec_tx_idx.extend_from_slice(&hits);
                     loc.ec_offsets.push(loc.ec_tx_idx.len() as u32);
+                }
+            }
+        }
+    }
+
+    // Apply fragment sequence bias correction (-b / --frag-bias-correct) to effective lengths.
+    if let (Some(fa), Some(mut bm)) = (bias_fasta, bias_model) {
+        let mut tx_seqs: Vec<Option<Vec<u8>>> = vec![None; reference.transcripts.len()];
+        for (ti, tx) in reference.transcripts.iter().enumerate() {
+            let m = tx_compat_mass[ti];
+            if m > 0.0 {
+                if let Some(seq) = fa.transcript_seq(tx) {
+                    bm.add_expected_transcript(&seq, m);
+                    tx_seqs[ti] = Some(seq);
+                }
+            }
+        }
+        bm.finalize();
+        if bm.active {
+            for (gi, g) in reference.genes.iter().enumerate() {
+                let loc = &mut loci[gi];
+                for (lt, &ti) in g.tx_indices.iter().enumerate() {
+                    let seq_opt = match tx_seqs[ti].take() {
+                        Some(s) => Some(s),
+                        None => fa.transcript_seq(&reference.transcripts[ti]),
+                    };
+                    if let Some(seq) = seq_opt {
+                        let bf = bm.transcript_bias_factor(&seq);
+                        loc.eff_len[lt] = (loc.eff_len[lt] * bf).max(1.0);
+                    }
                 }
             }
         }
@@ -742,6 +819,7 @@ pub fn load_or_build_sample(
     path: &Path,
     reference: &Reference,
     cfg: &QuantConfig,
+    bias_fasta: Option<&GenomeFasta>,
 ) -> Result<(Option<(Vec<LocusEC>, f64, f64, f64, f64)>, Option<SampleAbundance>), String> {
     if SampleAbundance::is_cxb_file(path) {
         let ab = SampleAbundance::read_cxb(path)
@@ -759,6 +837,6 @@ pub fn load_or_build_sample(
     let store = load_alignments(path, cfg.min_intron, cfg.max_intron)
         .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let total_mapped = store.total_mapped_fragments;
-    let (loci, compat, fmean, fstd) = build_sample_loci(reference, &store, cfg);
+    let (loci, compat, fmean, fstd) = build_sample_loci(reference, &store, cfg, bias_fasta);
     Ok((Some((loci, total_mapped, compat, fmean, fstd)), None))
 }

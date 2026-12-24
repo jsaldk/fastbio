@@ -6,5 +6,6 @@ pub mod hmmstat_cmd;
 pub mod makehmmerdb_cmd;
 pub mod matrix;
 pub mod nhmmscan_cmd;
+pub mod null2;
 pub mod phmmer_cmd;
 pub mod pool;

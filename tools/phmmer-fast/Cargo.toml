@@ -1,6 +1,6 @@
 [package]
 name = "phmmer-fast"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Clean-room pure-std Rust + C11 SIMD + opt-in dual CUDA 13/12 drop-in replacement for phmmer, nhmmscan, hmmfetch, hmmstat, and makehmmerdb"
 license = "MIT"

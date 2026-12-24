@@ -160,7 +160,7 @@ fn load_index_map(hmm_path: &str) -> io::Result<HashMap<String, IndexEntry>> {
 pub fn print_help() {
     println!(
         "# hmmfetch :: retrieve profile HMM(s) from a file\n\
-         # phmmer-fast 0.2.0 (clean-room HMMER 3.4 compatible)\n\
+         # phmmer-fast 0.3.0 (clean-room HMMER 3.4 compatible)\n\
          Usage: hmmfetch [options] <hmmfile> <key>\n\
          Usage: hmmfetch [options] -f <hmmfile> <keyfile>\n\
          Usage: hmmfetch [options] --index <hmmfile>\n\n\

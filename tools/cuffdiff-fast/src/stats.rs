@@ -231,7 +231,6 @@ pub fn normalize_samples(
 /// Fitted empirical overdispersion model: Var(mu) = max(mu, mu + alpha(mu) * mu^2).
 #[derive(Clone, Debug)]
 pub struct DispersionModel {
-    pub pooled_alpha: f64,
     pub log_mu: Vec<f64>,
     pub log_alpha: Vec<f64>,
 }
@@ -239,28 +238,24 @@ pub struct DispersionModel {
 impl DispersionModel {
     pub fn poisson() -> Self {
         Self {
-            pooled_alpha: 0.0,
             log_mu: Vec::new(),
             log_alpha: Vec::new(),
         }
     }
 
     pub fn fit_from_pairs(pairs: &[(f64, f64)]) -> Self {
-        let mut alphas = Vec::new();
         let mut pts: Vec<(f64, f64)> = Vec::new();
         for &(mu, var) in pairs {
             if mu < 2.0 {
                 continue;
             }
             let a = ((var - mu) / (mu * mu)).max(1e-4).min(10.0);
-            alphas.push(a);
             pts.push((mu.ln(), a.ln()));
         }
         if pts.is_empty() {
             return Self::poisson();
         }
         pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        let pooled_alpha = median(&mut alphas);
 
         // Build smooth binned dispersion curve (up to 16 quantile bins).
         let n_bins = (pts.len() / 20).clamp(1, 16);
@@ -282,7 +277,6 @@ impl DispersionModel {
         }
 
         Self {
-            pooled_alpha,
             log_mu,
             log_alpha,
         }

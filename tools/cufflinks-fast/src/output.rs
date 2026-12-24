@@ -76,12 +76,13 @@ pub fn write_outputs(out_dir: &Path, results: &[TranscriptResult]) -> io::Result
             tx.chrom, t_start, t_end, tx.strand, tx.gene_id, tx.transcript_id,
             fpkm_s, frac_s, lo_s, hi_s, cov_s
         )?;
-        let iter: Box<dyn Iterator<Item = (usize, &(u32, u32))>> = if tx.strand == '-' {
-            Box::new(tx.exons.iter().rev().enumerate())
-        } else {
-            Box::new(tx.exons.iter().enumerate())
-        };
-        for (i, (es, ee)) in iter {
+        let n_ex = tx.exons.len();
+        for i in 0..n_ex {
+            let (es, ee) = if tx.strand == '-' {
+                tx.exons[n_ex - 1 - i]
+            } else {
+                tx.exons[i]
+            };
             writeln!(
                 gtf,
                 "{}\tCufflinks\texon\t{}\t{}\t1000\t{}\t.\tgene_id \"{}\"; transcript_id \"{}\"; exon_number \"{}\"; FPKM \"{}\"; frac \"{}\"; conf_lo \"{}\"; conf_hi \"{}\"; cov \"{}\";",

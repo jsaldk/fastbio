@@ -37,7 +37,7 @@ ALL_TOOLS=(
   varscan-fast velvet-fast idba-fast blastfmt-fast soapdenovo2-fast gffread-fast
   abyss-fast cufflinks-fast gmap-fast canu-fast
   cuffdiff-fast sga-fast bamtools-fast snap-fast
-  hmmbuild-fast gcta-fast phmmer-fast
+  hmmbuild-fast gcta-fast phmmer-fast ufasta-fast
 )
 
 usage() {
@@ -160,7 +160,8 @@ Tools (short alias or full name, ordered by popularity):
   hmmbuild | hmmalign | hmmemit | hmmbuild-fast  HMMER 3.4 profile builder, aligner & emitter (SIMD + CUDA 13/12)
   gcta | gcta64 | gcta-fast    GCTA v1.93.2 beta GRM, PCA & MLMA (SIMD + CUDA 13/12)
   phmmer | nhmmscan | hmmfetch | hmmstat | makehmmerdb | phmmer-fast  HMMER 3.4 search & profile utils (SIMD + CUDA 13/12)
-  all                          Install all 112 tools
+  ufasta | ufasta-fast         ufasta 0.0.3 FASTA utilities (SIMD + mmap/writev, pure CPU)
+  all                          Install all 113 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -287,6 +288,7 @@ resolve_tool() {
     hmmbuild|hmmalign|hmmemit|hmmbuild-fast) echo "hmmbuild-fast:hmmbuild,hmmalign,hmmemit" ;;
     gcta|gcta64|gcta-fast)      echo "gcta-fast:gcta64" ;;
     phmmer|nhmmscan|hmmfetch|hmmstat|makehmmerdb|phmmer-fast) echo "phmmer-fast:phmmer,nhmmscan,hmmfetch,hmmstat,makehmmerdb" ;;
+    ufasta|ufasta-fast)         echo "ufasta-fast:ufasta" ;;
     *) echo "" ;;
   esac
 }

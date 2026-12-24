@@ -56,7 +56,6 @@ impl GeneLocus {
 pub struct Reference {
     pub transcripts: Vec<RefTranscript>,
     pub genes: Vec<GeneLocus>,
-    pub tx_to_gene: Vec<usize>,
     pub gtf_hash: u64,
 }
 
@@ -202,11 +201,10 @@ pub fn load_reference(path: &Path) -> io::Result<Reference> {
     // Group transcripts by gene_id (preserving canonical genomic order).
     let mut gene_map: HashMap<String, usize> = HashMap::new();
     let mut genes: Vec<GeneLocus> = Vec::new();
-    let mut tx_to_gene: Vec<usize> = Vec::with_capacity(transcripts.len());
 
     for (ti, tx) in transcripts.iter().enumerate() {
         let (s, e) = tx.span();
-        let gi = if let Some(&idx) = gene_map.get(&tx.gene_id) {
+        if let Some(&idx) = gene_map.get(&tx.gene_id) {
             let g = &mut genes[idx];
             if s < g.start {
                 g.start = s;
@@ -215,7 +213,6 @@ pub fn load_reference(path: &Path) -> io::Result<Reference> {
                 g.end = e;
             }
             g.tx_indices.push(ti);
-            idx
         } else {
             let idx = genes.len();
             gene_map.insert(tx.gene_id.clone(), idx);
@@ -227,9 +224,7 @@ pub fn load_reference(path: &Path) -> io::Result<Reference> {
                 end: e,
                 tx_indices: vec![ti],
             });
-            idx
-        };
-        tx_to_gene.push(gi);
+        }
     }
 
     genes.sort_by(|a, b| {
@@ -240,19 +235,9 @@ pub fn load_reference(path: &Path) -> io::Result<Reference> {
             .then_with(|| a.gene_id.cmp(&b.gene_id))
     });
 
-    // Rebuild tx_to_gene after sorting genes.
-    let mut gene_idx_map: HashMap<String, usize> = HashMap::with_capacity(genes.len());
-    for (gi, g) in genes.iter().enumerate() {
-        gene_idx_map.insert(g.gene_id.clone(), gi);
-    }
-    for (ti, tx) in transcripts.iter().enumerate() {
-        tx_to_gene[ti] = gene_idx_map[&tx.gene_id];
-    }
-
     Ok(Reference {
         transcripts,
         genes,
-        tx_to_gene,
         gtf_hash: hash,
     })
 }

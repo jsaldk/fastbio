@@ -1,6 +1,6 @@
 [package]
 name = "cufflinks-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Clean-room high-performance native drop-in replacement for Cufflinks v2.2.1 with pure-Rust BGZF BAM reader, C11 AVX-512/AVX2 SIMD EM, and optional dual CUDA 13/12 Driver API acceleration"

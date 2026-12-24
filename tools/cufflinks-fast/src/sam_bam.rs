@@ -10,17 +10,15 @@ use crate::bgzf::BgzfReader;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Alignment {
+    pub qname_hash: u64,
     pub chrom_id: u32,
     pub start: u32,     // 0-based inclusive
     pub end: u32,       // 0-based exclusive
-    pub strand: u8,     // 0 = '.', 1 = '+', 2 = '-'
-    pub flags: u16,
-    pub qname_hash: u64,
     pub exon_off: u32,
     pub exon_len: u16,
-    #[allow(dead_code)]
-    pub read_len: u16,
+    pub flags: u16,
     pub nh: u16,        // NH tag (multi-hit count, default 1)
+    pub strand: u8,     // 0 = '.', 1 = '+', 2 = '-'
 }
 
 pub struct AlignmentStore {
@@ -101,13 +99,14 @@ pub fn load_alignments(
         read_sam(BufReader::with_capacity(256 * 1024, f), min_intron, max_intron)?
     };
 
-    store.alignments.sort_by(|a, b| {
+    store.alignments.sort_unstable_by(|a, b| {
         a.chrom_id
             .cmp(&b.chrom_id)
             .then_with(|| a.start.cmp(&b.start))
             .then_with(|| a.end.cmp(&b.end))
             .then_with(|| a.strand.cmp(&b.strand))
             .then_with(|| a.qname_hash.cmp(&b.qname_hash))
+            .then_with(|| a.exon_off.cmp(&b.exon_off))
     });
 
     Ok(store)
@@ -153,14 +152,60 @@ fn finalize_stats(
     }
 }
 
+fn parse_u32_ascii(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut v = 0u32;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add((b - b'0') as u32)?;
+    }
+    Some(v)
+}
+
+fn parse_u16_ascii(bytes: &[u8]) -> Option<u16> {
+    let v = parse_u32_ascii(bytes)?;
+    if v <= u16::MAX as u32 {
+        Some(v as u16)
+    } else {
+        None
+    }
+}
+
+fn parse_i32_ascii(bytes: &[u8]) -> i32 {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let (neg, rest) = if bytes[0] == b'-' {
+        (true, &bytes[1..])
+    } else if bytes[0] == b'+' {
+        (false, &bytes[1..])
+    } else {
+        (false, bytes)
+    };
+    let mut v = 0i32;
+    for &b in rest {
+        if !b.is_ascii_digit() {
+            return 0;
+        }
+        v = v.saturating_mul(10).saturating_add((b - b'0') as i32);
+    }
+    if neg { v.saturating_neg() } else { v }
+}
+
 fn read_sam<R: BufRead>(
     mut reader: R,
     min_intron: u32,
     max_intron: u32,
 ) -> io::Result<AlignmentStore> {
     let mut store = AlignmentStore::new();
-    let mut line = String::with_capacity(512);
+    let mut line = Vec::with_capacity(512);
     let mut blocks: Vec<(u32, u32)> = Vec::with_capacity(16);
+    let mut last_chrom: Vec<u8> = Vec::with_capacity(32);
+    let mut last_chrom_id: u32 = 0;
 
     let mut read_len_sum = 0u64;
     let mut read_len_cnt = 0u64;
@@ -171,30 +216,37 @@ fn read_sam<R: BufRead>(
 
     loop {
         line.clear();
-        if reader.read_line(&mut line)? == 0 {
+        if reader.read_until(b'\n', &mut line)? == 0 {
             break;
         }
-        let s = line.trim_end_matches(&['\n', '\r'][..]);
-        if s.is_empty() {
+        while let Some(&b) = line.last() {
+            if b == b'\n' || b == b'\r' {
+                line.pop();
+            } else {
+                break;
+            }
+        }
+        if line.is_empty() {
             continue;
         }
-        if s.starts_with('@') {
-            if let Some(rest) = s.strip_prefix("@SQ\t") {
-                for tok in rest.split('\t') {
-                    if let Some(sn) = tok.strip_prefix("SN:") {
-                        store.get_or_add_chrom(sn);
+        if line[0] == b'@' {
+            if line.starts_with(b"@SQ\t") {
+                for tok in line[4..].split(|&b| b == b'\t') {
+                    if let Some(sn) = tok.strip_prefix(b"SN:") {
+                        let s = String::from_utf8_lossy(sn);
+                        store.get_or_add_chrom(&s);
                         break;
                     }
                 }
             }
             continue;
         }
-        let mut fields = s.split('\t');
+        let mut fields = line.split(|&b| b == b'\t');
         let qname = match fields.next() {
             Some(v) => v,
             None => continue,
         };
-        let flag: u16 = match fields.next().and_then(|v| v.parse().ok()) {
+        let flag: u16 = match fields.next().and_then(parse_u16_ascii) {
             Some(v) => v,
             None => continue,
         };
@@ -203,22 +255,22 @@ fn read_sam<R: BufRead>(
             continue;
         }
         let rname = match fields.next() {
-            Some(v) if v != "*" => v,
+            Some(v) if v != b"*" => v,
             _ => continue,
         };
-        let pos_1b: u32 = match fields.next().and_then(|v| v.parse().ok()) {
+        let pos_1b: u32 = match fields.next().and_then(parse_u32_ascii) {
             Some(v) if v >= 1 => v,
             _ => continue,
         };
         let _mapq = fields.next();
         let cigar = match fields.next() {
-            Some(v) if v != "*" => v,
+            Some(v) if v != b"*" => v,
             _ => continue,
         };
         let _rnext = fields.next();
         let _pnext = fields.next();
-        let tlen: i32 = fields.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-        let seq = fields.next().unwrap_or("*");
+        let tlen: i32 = fields.next().map(parse_i32_ascii).unwrap_or(0);
+        let seq = fields.next().unwrap_or(b"*");
         let _qual = fields.next();
 
         blocks.clear();
@@ -226,7 +278,7 @@ fn read_sam<R: BufRead>(
         let mut num = 0u32;
         let mut bad_intron = false;
         let mut aligned_read_len = 0u32;
-        for b in cigar.bytes() {
+        for &b in cigar {
             if b.is_ascii_digit() {
                 num = num.saturating_mul(10).saturating_add((b - b'0') as u32);
             } else {
@@ -262,14 +314,14 @@ fn read_sam<R: BufRead>(
         let mut strand: u8 = 0;
         let mut nh: u16 = 1;
         for tag in fields {
-            if let Some(xs) = tag.strip_prefix("XS:A:") {
-                if xs == "+" {
+            if tag.len() == 6 && tag.starts_with(b"XS:A:") {
+                if tag[5] == b'+' {
                     strand = 1;
-                } else if xs == "-" {
+                } else if tag[5] == b'-' {
                     strand = 2;
                 }
-            } else if let Some(nh_s) = tag.strip_prefix("NH:i:") {
-                if let Ok(v) = nh_s.parse::<u16>() {
+            } else if let Some(nh_b) = tag.strip_prefix(b"NH:i:") {
+                if let Some(v) = parse_u16_ascii(nh_b) {
                     if v >= 1 {
                         nh = v;
                     }
@@ -277,10 +329,19 @@ fn read_sam<R: BufRead>(
             }
         }
 
-        let chrom_id = store.get_or_add_chrom(rname);
+        let chrom_id = if !last_chrom.is_empty() && last_chrom.as_slice() == rname {
+            last_chrom_id
+        } else {
+            let s = String::from_utf8_lossy(rname);
+            let id = store.get_or_add_chrom(&s);
+            last_chrom.clear();
+            last_chrom.extend_from_slice(rname);
+            last_chrom_id = id;
+            id
+        };
         let start = blocks[0].0;
         let end = blocks[blocks.len() - 1].1;
-        let rlen = if seq != "*" {
+        let rlen = if seq != b"*" {
             seq.len() as u16
         } else {
             aligned_read_len.min(u16::MAX as u32) as u16
@@ -290,16 +351,15 @@ fn read_sam<R: BufRead>(
         store.exons.extend_from_slice(&blocks);
 
         store.alignments.push(Alignment {
+            qname_hash: fnv1a_64(qname),
             chrom_id,
             start,
             end,
-            strand,
-            flags: flag,
-            qname_hash: fnv1a_64(qname.as_bytes()),
             exon_off,
             exon_len: blocks.len().min(u16::MAX as usize) as u16,
-            read_len: rlen,
+            flags: flag,
             nh,
+            strand,
         });
 
         let w = 1.0 / (nh as f64);
@@ -336,13 +396,6 @@ fn read_u32_le<R: Read>(r: &mut R) -> io::Result<u32> {
     let mut b = [0u8; 4];
     r.read_exact(&mut b)?;
     Ok(u32::from_le_bytes(b))
-}
-
-#[inline]
-fn read_i32_le<R: Read>(r: &mut R) -> io::Result<i32> {
-    let mut b = [0u8; 4];
-    r.read_exact(&mut b)?;
-    Ok(i32::from_le_bytes(b))
 }
 
 fn read_bam<R: Read>(
@@ -561,16 +614,15 @@ fn read_bam<R: Read>(
         store.exons.extend_from_slice(&blocks);
 
         store.alignments.push(Alignment {
+            qname_hash: fnv1a_64(qname_bytes),
             chrom_id: ref_id as u32,
             start,
             end,
-            strand,
-            flags: flag,
-            qname_hash: fnv1a_64(qname_bytes),
             exon_off,
             exon_len: blocks.len().min(u16::MAX as usize) as u16,
-            read_len: rlen,
+            flags: flag,
             nh,
+            strand,
         });
 
         let w = 1.0 / (nh as f64);
@@ -604,16 +656,16 @@ fn read_bam<R: Read>(
 
 pub fn read_introns(exons: &[(u32, u32)]) -> Vec<(u32, u32)> {
     let mut out = Vec::with_capacity(exons.len().saturating_sub(1));
+    read_introns_into(exons, &mut out);
+    out
+}
+
+#[inline]
+pub fn read_introns_into(exons: &[(u32, u32)], out: &mut Vec<(u32, u32)>) {
+    out.clear();
     for w in exons.windows(2) {
         if w[1].0 > w[0].1 {
             out.push((w[0].1, w[1].0));
         }
     }
-    out
-}
-
-// Unused helper suppression guard for read_i32_le when needed by extensions.
-#[allow(dead_code)]
-fn _keep_read_i32<R: Read>(r: &mut R) -> io::Result<i32> {
-    read_i32_le(r)
 }

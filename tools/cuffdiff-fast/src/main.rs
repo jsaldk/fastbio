@@ -1,4 +1,5 @@
 mod bgzf;
+mod bias;
 mod cuda_shim;
 mod cxb;
 mod gtf;
@@ -13,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::thread;
 
+use bias::GenomeFasta;
 use cuda_shim::CudaBackend;
 use cxb::SampleAbundance;
 use gtf::load_reference;
@@ -58,6 +60,7 @@ struct CliArgs {
     no_length_correction: bool,
     seed: u64,
     quiet: bool,
+    frag_bias_fasta: Option<PathBuf>,
     device: String,
     simd: String,
     positionals: Vec<String>,
@@ -87,6 +90,7 @@ impl CliArgs {
             no_length_correction: false,
             seed: 0,
             quiet: false,
+            frag_bias_fasta: None,
             device: "cpu".to_string(),
             simd: "auto".to_string(),
             positionals: Vec::new(),
@@ -100,7 +104,7 @@ fn print_version(mode: ToolMode) {
         ToolMode::Cuffquant => "cuffquant",
         ToolMode::Cuffnorm => "cuffnorm",
     };
-    println!("{name} v2.2.1 (cuffdiff-fast 0.1.0)");
+    println!("{name} v2.2.1 (cuffdiff-fast 0.2.0)");
 }
 
 fn print_usage(mode: ToolMode) {
@@ -109,7 +113,7 @@ fn print_usage(mode: ToolMode) {
         ToolMode::Cuffquant => "cuffquant",
         ToolMode::Cuffnorm => "cuffnorm",
     };
-    eprintln!("{name} v2.2.1 (cuffdiff-fast 0.1.0)");
+    eprintln!("{name} v2.2.1 (cuffdiff-fast 0.2.0)");
     eprintln!("Usage:");
     match mode {
         ToolMode::Cuffdiff => {
@@ -141,6 +145,7 @@ fn print_usage(mode: ToolMode) {
     eprintln!("  --seed <int>                  RNG seed [default: 0]");
     eprintln!("  --no-effective-length-correction");
     eprintln!("  --no-length-correction");
+    eprintln!("  -b/--frag-bias-correct <fa>   Fragment sequence bias correction");
     eprintln!("  -q/--quiet                    Suppress progress logs");
     eprintln!("  --no-update-check             Accepted no-op");
     eprintln!("  --device <cpu|gpu|cuda|auto>  Compute backend [default: cpu]");
@@ -277,7 +282,10 @@ fn parse_cli() -> CliArgs {
             }
             "--no-update-check" | "-u" | "--multi-read-correct" | "--no-scv-correction"
             | "--emit-count-tables" | "--no-read-pairs" => {}
-            "-b" | "--frag-bias-correct" | "-M" | "--mask-file" | "-C" | "--contrast-file"
+            "-b" | "--frag-bias-correct" => {
+                cli.frag_bias_fasta = Some(PathBuf::from(get_v(&mut i)));
+            }
+            "-M" | "--mask-file" | "-C" | "--contrast-file"
             | "--max-bundle-frags" | "--max-frag-multihits" | "--min-outlier-p"
             | "--min-reps-for-js-test" | "--read-skip-fraction" | "--trim-read-length"
             | "--norm-standards-file" | "--output-format" => {
@@ -307,6 +315,7 @@ fn load_and_solve_samples(
     reference: &gtf::Reference,
     sample_paths: &[String],
     cfg: &QuantConfig,
+    bias_fasta: Option<&GenomeFasta>,
     use_gpu: bool,
     quiet: bool,
 ) -> Result<(Vec<SampleAbundance>, String), String> {
@@ -318,7 +327,7 @@ fn load_and_solve_samples(
 
     if load_threads <= 1 || n_s <= 1 {
         for (si, p) in sample_paths.iter().enumerate() {
-            loaded[si] = Some(load_or_build_sample(Path::new(p), reference, cfg)?);
+            loaded[si] = Some(load_or_build_sample(Path::new(p), reference, cfg, bias_fasta)?);
         }
     } else {
         let mut results: Vec<Result<(usize, _), String>> = Vec::with_capacity(n_s);
@@ -334,7 +343,12 @@ fn load_and_solve_samples(
                 handles.push(scope.spawn(move || {
                     let mut local = Vec::with_capacity(end - beg);
                     for si in beg..end {
-                        match load_or_build_sample(Path::new(&sample_paths[si]), reference, cfg) {
+                        match load_or_build_sample(
+                            Path::new(&sample_paths[si]),
+                            reference,
+                            cfg,
+                            bias_fasta,
+                        ) {
                             Ok(v) => local.push(Ok((si, v))),
                             Err(e) => local.push(Err(e)),
                         }
@@ -455,6 +469,14 @@ fn run() -> Result<(), String> {
     let reference =
         load_reference(gtf_path).map_err(|e| format!("failed to read GTF {}: {e}", gtf_path.display()))?;
 
+    let bias_fasta = match &cli.frag_bias_fasta {
+        Some(p) => Some(
+            GenomeFasta::load(p)
+                .map_err(|e| format!("failed to read bias FASTA {}: {e}", p.display()))?,
+        ),
+        None => None,
+    };
+
     fs::create_dir_all(&cli.output_dir)
         .map_err(|e| format!("failed to create {}: {e}", cli.output_dir.display()))?;
 
@@ -485,8 +507,14 @@ fn run() -> Result<(), String> {
     match cli.mode {
         ToolMode::Cuffquant => {
             let sample_paths = vec![cli.positionals[1].clone()];
-            let (samples, backend) =
-                load_and_solve_samples(&reference, &sample_paths, &qcfg, use_gpu, cli.quiet)?;
+            let (samples, backend) = load_and_solve_samples(
+                &reference,
+                &sample_paths,
+                &qcfg,
+                bias_fasta.as_ref(),
+                use_gpu,
+                cli.quiet,
+            )?;
             let out_cxb = cli.output_dir.join("abundances.cxb");
             samples[0]
                 .write_cxb(&out_cxb)
@@ -526,8 +554,14 @@ fn run() -> Result<(), String> {
         cond_samples.push(reps);
     }
 
-    let (samples, backend) =
-        load_and_solve_samples(&reference, &flat_paths, &qcfg, use_gpu, cli.quiet)?;
+    let (samples, backend) = load_and_solve_samples(
+        &reference,
+        &flat_paths,
+        &qcfg,
+        bias_fasta.as_ref(),
+        use_gpu,
+        cli.quiet,
+    )?;
 
     let norm = normalize_samples(&reference, &samples, &cli.norm_method, cli.use_total_hits);
 
@@ -752,11 +786,12 @@ fn run() -> Result<(), String> {
     let cmd_line = env::args().collect::<Vec<_>>().join(" ");
     let params = vec![
         ("cmd_line", cmd_line),
-        ("version", "2.2.1 (cuffdiff-fast 0.1.0)".to_string()),
+        ("version", "2.2.1 (cuffdiff-fast 0.2.0)".to_string()),
         ("SVN_revision", "4237".to_string()),
         ("boost_version", "clean-room-std".to_string()),
         ("simd_backend", simd_name),
         ("compute_backend", backend.clone()),
+        ("frag_bias_correct", if bias_fasta.is_some() { "on" } else { "off" }.to_string()),
         ("dispersion_method", cli.dispersion_method.clone()),
         ("library_norm_method", cli.norm_method.clone()),
         ("library_type", cli.library_type.clone()),

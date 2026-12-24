@@ -7,7 +7,7 @@ use std::os::raw::c_char;
 use crate::assemble::Locus;
 use crate::cuda_shim::CudaBackend;
 use crate::output::TranscriptResult;
-use crate::sam_bam::{read_introns, AlignmentStore};
+use crate::sam_bam::{read_introns, read_introns_into, AlignmentStore};
 
 pub const SIMD_AUTO: i32 = 0;
 pub const SIMD_SCALAR: i32 = 1;
@@ -52,6 +52,7 @@ pub struct QuantConfig {
     pub min_isoform_frac: f64,
     pub no_effective_length_correction: bool,
     pub no_length_correction: bool,
+    pub multi_read_correct: bool,
     pub filter_minor_isoforms: bool,
 }
 
@@ -140,10 +141,29 @@ fn is_compatible_read(
     true
 }
 
+#[inline]
+fn add_ec(ec_map: &mut HashMap<Vec<u32>, f64>, key: &[u32], w: f64) {
+    if let Some(v) = ec_map.get_mut(key) {
+        *v += w;
+    } else {
+        ec_map.insert(key.to_vec(), w);
+    }
+}
+
+#[inline]
+fn add_ec_owned(ec_map: &mut HashMap<Vec<u32>, f64>, key: Vec<u32>, w: f64) {
+    if let Some(v) = ec_map.get_mut(key.as_slice()) {
+        *v += w;
+    } else {
+        ec_map.insert(key, w);
+    }
+}
+
 fn build_locus_problem(
     store: &AlignmentStore,
     locus: &Locus,
     cfg: &QuantConfig,
+    multi_rescue: Option<(f64, &HashMap<u64, f64>)>,
 ) -> LocusProblem {
     let n_tx = locus.transcripts.len();
     let mut tx_len = Vec::with_capacity(n_tx);
@@ -170,16 +190,19 @@ fn build_locus_problem(
     let mut ec_map: HashMap<Vec<u32>, f64> = HashMap::new();
     let mut pair_compat: HashMap<u64, (u32, u32, u32, Vec<u32>, f64)> = HashMap::new();
     let mut compat: Vec<u32> = Vec::with_capacity(n_tx);
+    let mut r_intr: Vec<(u32, u32)> = Vec::with_capacity(8);
+    let mut scores: Vec<(u32, f64)> = Vec::with_capacity(n_tx);
+    let mut filtered: Vec<u32> = Vec::with_capacity(n_tx);
     let flen_mean = cfg.frag_len_mean.max(1.0);
     let flen_std = cfg.frag_len_std.max(1.0);
 
     for a in slice {
         let ex = store.aln_exons(a);
-        let r_intr = if ex.len() >= 2 {
-            read_introns(ex)
+        if ex.len() >= 2 {
+            read_introns_into(ex, &mut r_intr);
         } else {
-            Vec::new()
-        };
+            r_intr.clear();
+        }
 
         compat.clear();
         for (ti, tx) in locus.transcripts.iter().enumerate() {
@@ -190,10 +213,21 @@ fn build_locus_problem(
         if compat.is_empty() {
             continue;
         }
-        let w = 1.0 / (a.nh.max(1) as f64);
+        let w = if a.nh > 1 {
+            if let Some((lmass, qsum_map)) = multi_rescue {
+                match qsum_map.get(&a.qname_hash) {
+                    Some(&denom) if denom > 0.0 => lmass / denom,
+                    _ => 1.0 / (a.nh as f64),
+                }
+            } else {
+                1.0 / (a.nh as f64)
+            }
+        } else {
+            1.0
+        };
 
         if a.flags & 0x1 != 0 && a.flags & 0x2 != 0 {
-            if let Some((cnt, s1, e1, prev, pw)) = pair_compat.get_mut(&a.qname_hash) {
+            if let Some((cnt, s1, e1, prev, _pw)) = pair_compat.get_mut(&a.qname_hash) {
                 if *cnt == 1 {
                     // Intersect compatible transcripts from mate 1 and mate 2.
                     prev.retain(|t| compat.contains(t));
@@ -201,7 +235,7 @@ fn build_locus_problem(
                     if prev.len() > 1 {
                         // Compute Gaussian fragment-length plausibility on each compatible isoform.
                         let mut best_l = f64::NEG_INFINITY;
-                        let mut scores: Vec<(u32, f64)> = Vec::with_capacity(prev.len());
+                        scores.clear();
                         for &ti in prev.iter() {
                             if let Some(fl) = paired_tx_frag_len(
                                 *s1,
@@ -221,32 +255,35 @@ fn build_locus_problem(
                         if scores.len() == prev.len() && best_l.is_finite() {
                             // Drop transcripts whose implied spliced fragment length is far less likely
                             // than the best-fitting isoform (delta log-likelihood < -2.0).
-                            let filtered: Vec<u32> = scores
-                                .into_iter()
-                                .filter(|(_, ll)| *ll >= best_l - 2.0)
-                                .map(|(ti, _)| ti)
-                                .collect();
+                            filtered.clear();
+                            for &(ti, ll) in &scores {
+                                if ll >= best_l - 2.0 {
+                                    filtered.push(ti);
+                                }
+                            }
                             if !filtered.is_empty() {
-                                *prev = filtered;
+                                prev.clear();
+                                prev.extend_from_slice(&filtered);
                             }
                         }
                     }
-                    if !prev.is_empty() {
-                        *ec_map.entry(prev.clone()).or_insert(0.0) += *pw;
+                    if let Some((_, _, _, owned_prev, owned_pw)) = pair_compat.remove(&a.qname_hash) {
+                        if !owned_prev.is_empty() {
+                            add_ec_owned(&mut ec_map, owned_prev, owned_pw);
+                        }
                     }
-                    pair_compat.remove(&a.qname_hash);
                     continue;
                 }
             }
             pair_compat.insert(a.qname_hash, (1, a.start, a.end, compat.clone(), w));
         } else {
-            *ec_map.entry(compat.clone()).or_insert(0.0) += w;
+            add_ec(&mut ec_map, &compat, w);
         }
     }
     // Flush orphan single-mate paired reads.
     for (_, (_, _, _, c, w)) in pair_compat {
         if !c.is_empty() {
-            *ec_map.entry(c).or_insert(0.0) += w;
+            add_ec_owned(&mut ec_map, c, w);
         }
     }
 
@@ -313,7 +350,7 @@ pub fn quantify_loci(
     let mut problems: Vec<Option<LocusProblem>> = (0..n_loci).map(|_| None).collect();
     if n_threads <= 1 {
         for (i, locus) in loci.iter().enumerate() {
-            problems[i] = Some(build_locus_problem(store, locus, cfg));
+            problems[i] = Some(build_locus_problem(store, locus, cfg, None));
         }
     } else {
         let chunk_sz = (n_loci + n_threads - 1) / n_threads;
@@ -324,13 +361,13 @@ pub fn quantify_loci(
                 offset += slot_chunk.len();
                 s.spawn(move || {
                     for (slot, locus) in slot_chunk.iter_mut().zip(loci_slice.iter()) {
-                        *slot = Some(build_locus_problem(store, locus, cfg));
+                        *slot = Some(build_locus_problem(store, locus, cfg, None));
                     }
                 });
             }
         });
     }
-    let problems: Vec<LocusProblem> = problems.into_iter().map(|p| p.unwrap()).collect();
+    let mut problems: Vec<LocusProblem> = problems.into_iter().map(|p| p.unwrap()).collect();
 
     // Step 2: Run EM across all loci (GPU batch if enabled, else CPU SIMD threads).
     let mut solutions: Vec<Option<(Vec<f64>, Vec<f64>)>> = (0..n_loci).map(|_| None).collect();
@@ -419,6 +456,56 @@ pub fn quantify_loci(
                     });
                 }
             });
+        }
+    }
+
+    // Step 2b: Optional 2-pass multi-read rescue (-u/--multi-read-correct).
+    if cfg.multi_read_correct {
+        let mut locus_mass = vec![0.0f64; n_loci];
+        let mut has_multi = vec![false; n_loci];
+        for i in 0..n_loci {
+            let prob = &problems[i];
+            let (_, counts) = solutions[i].as_ref().unwrap();
+            let mut m = 0.0f64;
+            for (t, &c) in counts.iter().enumerate() {
+                m += c / prob.eff_len[t].max(1.0);
+            }
+            locus_mass[i] = m;
+            let slice = &store.alignments[loci[i].aln_range.0..loci[i].aln_range.1];
+            if slice.iter().any(|a| a.nh > 1) {
+                has_multi[i] = true;
+            }
+        }
+
+        let mut qname_mass_sum: HashMap<u64, f64> = HashMap::new();
+        for i in 0..n_loci {
+            if !has_multi[i] {
+                continue;
+            }
+            let lm = locus_mass[i];
+            let slice = &store.alignments[loci[i].aln_range.0..loci[i].aln_range.1];
+            let mut seen_in_locus: HashMap<u64, ()> = HashMap::new();
+            for a in slice {
+                if a.nh > 1 && seen_in_locus.insert(a.qname_hash, ()).is_none() {
+                    *qname_mass_sum.entry(a.qname_hash).or_insert(0.0) += lm;
+                }
+            }
+        }
+
+        if !qname_mass_sum.is_empty() {
+            for i in 0..n_loci {
+                if !has_multi[i] {
+                    continue;
+                }
+                let p2 = build_locus_problem(
+                    store,
+                    &loci[i],
+                    cfg,
+                    Some((locus_mass[i], &qname_mass_sum)),
+                );
+                solutions[i] = Some(solve_cpu_problem(&p2, cfg));
+                problems[i] = p2;
+            }
         }
     }
 

@@ -6,7 +6,7 @@ use crate::hmm::read_hmm_file;
 pub fn print_help() {
     println!(
         "# hmmstat :: display summary statistics for a profile file\n\
-         # phmmer-fast 0.2.0 (clean-room HMMER 3.4 compatible)\n\
+         # phmmer-fast 0.3.0 (clean-room HMMER 3.4 compatible)\n\
          Usage: hmmstat [-options] <hmmfile>\n\n\
          Options:\n\
          \x20 -h : show brief help on version and usage"
@@ -45,7 +45,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
     writeln!(out, "# hmmstat :: display summary statistics for a profile file")
         .map_err(|e| e.to_string())?;
-    writeln!(out, "# phmmer-fast 0.2.0 (clean-room HMMER 3.4 compatible)")
+    writeln!(out, "# phmmer-fast 0.3.0 (clean-room HMMER 3.4 compatible)")
         .map_err(|e| e.to_string())?;
     writeln!(out, "#")
         .map_err(|e| e.to_string())?;
