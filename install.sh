@@ -241,7 +241,7 @@ resolve_tool() {
     tblastn|blastx|tblastn-fast|blastx-fast) echo "tblastn-fast:tblastn,blastx" ;;
     blastn|megablast|blastn-fast) echo "blastn-fast:blastn" ;;
     jackhmmer|phmmer|jackhmmer-fast|phmmer-fast) echo "jackhmmer-fast:phmmer,jackhmmer" ;;
-    nhmmer|hmmbuild|hmmalign|nhmmer-fast) echo "nhmmer-fast:nhmmer,hmmbuild,hmmalign" ;;
+    nhmmer|nhmmer-fast)         echo "nhmmer-fast:nhmmer" ;;
     fimo|mast|fimo-fast|mast-fast) echo "fimo-fast:fimo,mast" ;;
     viennarna|RNAfold|RNAeval|rnafold|rnaeval|viennarna-fast) echo "viennarna-fast:RNAfold,RNAeval" ;;
     psiblast|psiblast-fast)     echo "psiblast-fast:psiblast" ;;
