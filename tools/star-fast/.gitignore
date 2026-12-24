@@ -1,0 +1,10 @@
+/target
+/dist
+*.so
+*.o
+*.a
+*.idx
+*.sam
+*.bam
+*.tab
+*.out

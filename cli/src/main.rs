@@ -1642,6 +1642,72 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "GPU L40 (500 / 2,000 RNAs MFE)", throughput: "0.59s / 1.43s", speedup: "40.6x 1t / 4.34x 16t", parity: "CPU==5-GPU exact", vram: "<=0.75 GiB" },
         ],
     },
+    ToolSpec {
+        name: "psiblast-fast",
+        bin: "psiblast-fast",
+        alias: "psiblast",
+        dir: "tools/psiblast-fast",
+        cuda_so: "libpsiblast_fast_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "NCBI BLAST+ 2.9.0 (psiblast; completes full 5-tool NCBI BLAST+ suite)",
+        summary: "Clean-room std-only Rust + C11 AVX-512/AVX2 + dual CUDA 13/12 PSI-BLAST drop-in (CPU default)",
+        peak_throughput: "100q x 575k Swiss-Prot R3 in 55.4s CPU 16t / 65.3s L40 | 20q x 50k R1 in 3.8s CPU",
+        peak_speedup: "3.61x R1 / 3.06x R3 575k CPU 16t | 2.60x R3 L40 GPU",
+        exact_parity: "98.6-99.7% R1 (r=0.998+), 91.4% R3, valid -out_ascii_pssm round-trip, CPU==CU13==CU12",
+        vram: "0.00 GiB CPU default / ~0.40 GiB VRAM (--device gpu)",
+        weights_hint: "No weights required",
+        cache_subdir: "psiblast-fast",
+        example_cmd: "fastbio psiblast -query proteins.faa -db swissprot -num_iterations 3 -num_threads 16 -outfmt 6",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC 16t (100q x 575k SProt R3)", throughput: "55.40s (vs 169.79s)", speedup: "3.06x (3.61x 50k R1)", parity: "98.6-99.7% R1", vram: "0.00 GiB" },
+            BenchRow { backend: "GPU L40 (100q x 575k SProt R3)", throughput: "65.29s (1-core shard)", speedup: "2.60x", parity: "CPU==CU13==CU12", vram: "~0.40 GiB" },
+        ],
+    },
+    ToolSpec {
+        name: "usalign-fast",
+        bin: "usalign-fast",
+        alias: "usalign",
+        dir: "tools/usalign-fast",
+        cuda_so: "libusalign_fast_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "US-align 20220511 (monomer -mm 0, multimer -mm 1 Hungarian, RNA -mol RNA, batch -dir)",
+        summary: "Clean-room std-only Rust + C11 AVX-512/AVX2 + dual CUDA 13/12 US-align drop-in (CPU default)",
+        peak_throughput: "100x100 (4,950 pairs) in 1.93s CPU 16t / 2.61s L40 | SCOPe 26x26 in 0.13s CPU",
+        peak_speedup: "75.7x 100x100 / 74.5x SCOPe / 46x RNA / 25.3x multimer CPU | 56.0x L40 GPU",
+        exact_parity: "r=0.9994 (|dTM|=0.00056), exact Hungarian 4-chain map (|dTM|=0.0000), 4 GPU archs exact",
+        vram: "0.00 GiB CPU default / 180 MB RSS (--device gpu)",
+        weights_hint: "No weights required",
+        cache_subdir: "usalign-fast",
+        example_cmd: "fastbio usalign query.pdb target.pdb -mm 1 -ter 0 -outfmt 2",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC 16t (100x100 / SCOPe 26x26)", throughput: "1.93s / 0.13s", speedup: "75.7x / 74.5x", parity: "r=0.9994 exact", vram: "0.00 GiB" },
+            BenchRow { backend: "GPU L40 / A5000 (100x100, 4,950p)", throughput: "2.61s / 3.54s", speedup: "56.0x / 41.3x", parity: "CPU==CU13==CU12", vram: "180 MB RSS" },
+        ],
+    },
+    ToolSpec {
+        name: "star-fast",
+        bin: "star-fast",
+        alias: "star",
+        dir: "tools/star-fast",
+        cuda_so: "libstar_fast_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "STAR 2.7.1a (genomeGenerate, alignReads SE/PE, native BGZF BAM, GeneCounts, 2-pass)",
+        summary: "Clean-room std-only Rust + C11 AVX-512/AVX2 + dual CUDA 13/12 STAR RNA-seq aligner (CPU default)",
+        peak_throughput: "PE 100k pairs in 1.01s CPU 16t / 1.74s H100 | SE 200k in 1.16s | genomeGenerate 1.23s",
+        peak_speedup: "34.2x PE / 13.9x SE / 13.4x idx CPU (-7.4x RAM) | 19.9x H100 / 16.4x A5000 / 16.1x L40",
+        exact_parity: "99.85% locus, 99.94% SJ, GeneCounts r=0.99999, valid BGZF BAM, 3 GPU archs byte-exact",
+        vram: "0.00 GiB CPU default / 474-501 MB RAM (--device gpu)",
+        weights_hint: "No weights required",
+        cache_subdir: "star-fast",
+        example_cmd: "fastbio star --runMode alignReads --genomeDir idx --readFilesIn r1.fq.gz r2.fq.gz --runThreadN 16",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC 16t (37.9M+GTF PE/SE/idx)", throughput: "1.01s PE / 1.16s SE", speedup: "34.2x PE / 13.9x SE", parity: "99.85% locus/SJ", vram: "0.00 GiB" },
+            BenchRow { backend: "GPU H100 / A5000 / L40 (PE 100k)", throughput: "1.74s / 2.11s / 2.15s", speedup: "19.9x / 16.4x / 16.1x", parity: "CPU==CU13==CU12", vram: "474-501M RSS" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
@@ -2301,7 +2367,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 70);
+        assert_eq!(TOOLS.len(), 73);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -2373,6 +2439,9 @@ mod tests {
             ("nhmmer", "nhmmer-fast"),
             ("fimo", "fimo-fast"),
             ("viennarna", "viennarna-fast"),
+            ("psiblast", "psiblast-fast"),
+            ("usalign", "usalign-fast"),
+            ("star", "star-fast"),
         ] {
             assert_eq!(find_tool(alias).unwrap().name, full);
             assert_eq!(find_tool(full).unwrap().alias, alias);

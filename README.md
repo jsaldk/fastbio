@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 70 Native Tools
+## Overview of All 73 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 70 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 73 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -851,6 +851,51 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub><b>≤0.75G</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
       <td><sub>CPU=CU13=CU12 exact across 5 GPU archs</sub></td>
     </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/psiblast-fast/README.md">psiblast-fast</a></b><br><sub>NCBI BLAST+ 2.9.0 (<code>psiblast</code>) · <a href="https://blast.ncbi.nlm.nih.gov/">Code</a> · <a href="https://doi.org/10.1093/nar/25.17.3389">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-2-5-3-6x.svg" alt="2.5-3.6x"><br><sub>3.61× R1 / 2.93× R3 (50k) · 3.06× R3 (100q × 575k Swiss-Prot 16t, default CPU)</sub></td>
+      <td><sub>169.8s → <b>55.4s</b> (100q R3) · 13.7s → <b>3.8s</b> (50k R1)</sub></td>
+      <td><sub>747 KB bin (valid <code>-out_ascii_pssm</code>, 0 VRAM)</sub></td>
+      <td><sub>98.6–99.7% R1 (r=0.998+) · 91.4% R3 · 1t=16t</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-2-6x.svg" alt="2.6x"><br><sub>2.60× R3 L40 (100q × 575k Swiss-Prot; L4/L40/RTX PRO 6000 verified)</sub></td>
+      <td><sub>169.8s → <b>65.3s</b> (100q R3 L40)</sub></td>
+      <td><sub><b>~0.40G</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>CPU=CU13=CU12 exact (v4/v5 DB &amp; PSSM)</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/usalign-fast/README.md">usalign-fast</a></b><br><sub>US-align 20220511 (monomer/multimer/RNA) · <a href="https://zhanggroup.org/US-align/">Code</a> · <a href="https://doi.org/10.1038/s41592-022-01585-1">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-25-3-75-7x.svg" alt="25.3-75.7x"><br><sub>75.7× 100×100 · 74.5× SCOPe · 46.0× RNA · 25.3× multimer <code>-mm 1</code> (16t, default CPU)</sub></td>
+      <td><sub>146.1s → <b>1.93s</b> (4,950 pairs) · 9.68s → <b>0.13s</b> (SCOPe)</sub></td>
+      <td><sub><b>2–9M</b> RAM (651 KB bin, 0 VRAM)</sub></td>
+      <td><sub>r=0.9994 (|ΔTM|=0.00056) · exact Hungarian chains</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-19-7-56-0x.svg" alt="19.7-56.0x"><br><sub>56.0× L40 · 41.3× A5000 · 31.8× A40 · 19.7× L4 (4,950 pairs, CUDA 13/12)</sub></td>
+      <td><sub>146.1s → <b>2.61s</b> (L40) · <b>3.54s</b> (A5000)</sub></td>
+      <td><sub>180M RSS (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>CPU=CU13=CU12 exact (L40/A5000/A40/L4)</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/star-fast/README.md">star-fast</a></b><br><sub>STAR 2.7.1a (<code>STAR</code> spliced RNA-seq) · <a href="https://github.com/alexdobin/STAR">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/bts635">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-13-4-34-2x.svg" alt="13.4-34.2x"><br><sub>34.2× PE 100k · 13.9× SE 200k · 13.4× <code>genomeGenerate</code> (37.9M+GTF 16t, default CPU)</sub></td>
+      <td><sub>34.6s → <b>1.01s</b> (PE) · 16.1s → <b>1.16s</b> (SE) · 16.5s → <b>1.23s</b> (idx)</sub></td>
+      <td><sub>2.91G → <b>394M</b> RAM (−7.4×, native BGZF BAM, 0 VRAM)</sub></td>
+      <td><sub>99.85% locus · 99.94% SJ · GeneCounts r=0.99999</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-16-1-19-9x.svg" alt="16.1-19.9x"><br><sub>19.9× H100 · 16.4× A5000 · 16.1× L40 (PE 100k pairs; 1.37× over 1t CPU on L40)</sub></td>
+      <td><sub>34.6s → <b>1.74s</b> (H100) · <b>2.11s</b> (A5000) · <b>2.15s</b> (L40)</sub></td>
+      <td><sub>2.91G → <b>474–501M</b> RAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>CPU=CU13=CU12 exact (L40/A5000/H100)</sub></td>
+    </tr>
   </tbody>
 </table>
 
@@ -941,6 +986,9 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**HMMER 3.4 (`nhmmer`/`hmmbuild`/`hmmalign`)**](http://hmmer.org) (3.4) | Travis J. Wheeler, Sean R. Eddy & HMMER development team (Eddy/Rivas Lab, Harvard) | [Code](https://github.com/EddyRivasLab/hmmer) · [Paper](https://doi.org/10.1093/bioinformatics/btt403) · BSD-3-Clause · [fastbio](tools/nhmmer-fast/README.md) |
 | [**MEME Suite (`fimo`/`mast`)**](https://meme-suite.org/) (4.11.x) | Charles E. Grant, Timothy L. Bailey, William Stafford Noble & Michael Gribskov | [Code](https://meme-suite.org/) · [FIMO](https://doi.org/10.1093/bioinformatics/btr064) · [MAST](https://doi.org/10.1093/bioinformatics/14.1.48) · Clean-room MIT · [fastbio](tools/fimo-fast/README.md) |
 | [**ViennaRNA (`RNAfold`/`RNAeval`)**](https://www.tbi.univie.ac.at/RNA/) (2.5.1) | Ronny Lorenz, Stephan H. Bernhart, Christian Höner zu Siederdissen, Hakim Tafer, Christoph Flamm, Peter F. Stadler & Ivo L. Hofacker (Univ. of Vienna) | [Code](https://github.com/ViennaRNA/ViennaRNA) · [Paper](https://doi.org/10.1186/1748-7188-6-26) · Clean-room MIT · [fastbio](tools/viennarna-fast/README.md) |
+| [**NCBI BLAST+ (`psiblast`)**](https://blast.ncbi.nlm.nih.gov/) (2.9.0) | Stephen F. Altschul, Thomas L. Madden, Alejandro A. Schäffer, Jinghui Zhang, Zheng Zhang, Webb Miller & David J. Lipman (NCBI) | [Code](https://blast.ncbi.nlm.nih.gov/) · [Paper](https://doi.org/10.1093/nar/25.17.3389) · Public Domain / MIT · [fastbio](tools/psiblast-fast/README.md) |
+| [**US-align**](https://zhanggroup.org/US-align/) (20220511, monomer/multimer/RNA) | Chengxin Zhang, Morgan Shine, Anna Marie Pyle & Yang Zhang | [Code](https://zhanggroup.org/US-align/) · [Paper](https://doi.org/10.1038/s41592-022-01585-1) · Clean-room MIT · [fastbio](tools/usalign-fast/README.md) |
+| [**STAR**](https://github.com/alexdobin/STAR) (2.7.1a, spliced RNA-seq aligner) | Alexander Dobin, Carrie A. Davis, Felix Schlesinger, Jorg Drenkow, Chris Zaleski, Sonali Jha, Philippe Batut, Mark Chaisson & Thomas R. Gingeras | [Code](https://github.com/alexdobin/STAR) · [Paper](https://doi.org/10.1093/bioinformatics/bts635) · MIT · [fastbio](tools/star-fast/README.md) |
 
 ---
 
@@ -948,7 +996,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 ```bash
 ./scripts/build_all.sh
-./dist/bin/fastbio list     # List all 70 registered tools
+./dist/bin/fastbio list     # List all 73 registered tools
 ./dist/bin/fastbio bench    # Print benchmark table
 ./dist/bin/fastbio info     # Inspect local CPU SIMD ISAs & NVIDIA GPUs
 ./dist/bin/fastbio doctor   # Verify toolchain and shared library health

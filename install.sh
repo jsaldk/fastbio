@@ -28,6 +28,7 @@ ALL_TOOLS=(
   vsearch-fast glimmer3-fast foldmason-fast foldseek-fast
   hhsuite-fast diamond-fast iqtree-fast minimap2-fast
   tblastn-fast blastn-fast jackhmmer-fast nhmmer-fast fimo-fast viennarna-fast
+  psiblast-fast usalign-fast star-fast
 )
 
 usage() {
@@ -108,7 +109,10 @@ Tools (short alias or full name, ordered by popularity):
   nhmmer | hmmbuild | hmmalign | nhmmer-fast  HMMER 3.4 DNA search, build & align (SIMD + CUDA 13/12)
   fimo | mast | fimo-fast      MEME 4.11 fimo & mast DNA/protein motif scanning (SIMD + CUDA 13/12)
   viennarna | RNAfold | RNAeval | viennarna-fast  ViennaRNA 2.5.1 RNAfold & RNAeval (SIMD + CUDA 13/12)
-  all                          Install all 70 tools
+  psiblast | psiblast-fast     NCBI BLAST+ 2.9.0 PSI-BLAST iterative PSSM search (SIMD + CUDA 13/12)
+  usalign | USalign | usalign-fast  US-align 20220511 monomer/multimer/RNA alignment (SIMD + CUDA 13/12)
+  star | STAR | star-fast      STAR 2.7.1a spliced RNA-seq aligner & genomeGenerate (SIMD + CUDA 13/12)
+  all                          Install all 73 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -193,6 +197,9 @@ resolve_tool() {
     nhmmer|hmmbuild|hmmalign|nhmmer-fast) echo "nhmmer-fast:nhmmer,hmmbuild,hmmalign" ;;
     fimo|mast|fimo-fast|mast-fast) echo "fimo-fast:fimo,mast" ;;
     viennarna|RNAfold|RNAeval|rnafold|rnaeval|viennarna-fast) echo "viennarna-fast:RNAfold,RNAeval" ;;
+    psiblast|psiblast-fast)     echo "psiblast-fast:psiblast" ;;
+    usalign|USalign|usalign-fast|USalign-fast) echo "usalign-fast:USalign" ;;
+    star|STAR|star-fast|STAR-fast) echo "star-fast:STAR" ;;
     *) echo "" ;;
   esac
 }

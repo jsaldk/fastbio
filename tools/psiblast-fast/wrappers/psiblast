@@ -1,0 +1,7 @@
+#!/bin/sh
+# Drop-in wrapper for NCBI BLAST+ 2.9.0 psiblast (psiblast-fast)
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+d=$(dirname "$self")
+if [ -x "$d/../bin/psiblast-fast" ]; then exec "$d/../bin/psiblast-fast" "$@"; fi
+if [ -x "$d/psiblast-fast" ]; then exec "$d/psiblast-fast" "$@"; fi
+exec psiblast-fast "$@"
