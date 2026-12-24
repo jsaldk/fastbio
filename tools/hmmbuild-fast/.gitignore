@@ -1,0 +1,10 @@
+/target/
+*.o
+*.a
+*.so
+*.fatbin
+*.ptx
+*_fatbin.h
+logs/
+dist/
+fixtures/

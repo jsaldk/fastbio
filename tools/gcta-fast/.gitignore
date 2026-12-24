@@ -1,0 +1,6 @@
+/target/
+*.o
+*.a
+*.so
+*.fatbin
+gcta_cuda_fatbin.h

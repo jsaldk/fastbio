@@ -2500,6 +2500,50 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "GPU A5000 (SE 100k)", throughput: "1.67s", speedup: "1.05x vs CPU 16t", parity: "100% SHA-256==CPU", vram: "CUDA 13/12" },
         ],
     },
+    ToolSpec {
+        name: "hmmbuild-fast",
+        bin: "hmmbuild-fast",
+        alias: "hmmbuild",
+        dir: "tools/hmmbuild-fast",
+        cuda_so: "libhmmbuild_fast_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "HMMER 3.4 (hmmbuild / hmmalign / hmmemit)",
+        summary: "Clean-room std-only Rust + C11 AVX-512/AVX2 + dual CUDA 13/12 HMMER build/align/emit (CPU default)",
+        peak_throughput: "hmmbuild 1000x350 in 0.01s / multi_50 in 0.15s | hmmalign 5k in 0.24s",
+        peak_speedup: "19.0x build / 29.7x multi_50 / 10.4x hmmalign 16t / 2.9x hmmemit",
+        exact_parity: "Stock hmmsearch interop 199/199 hits, Pearson r=0.999487, top-20 20/20",
+        vram: "0.00 GiB CPU default / --device gpu CUDA 13/12",
+        weights_hint: "No weights required",
+        cache_subdir: "hmmbuild-fast",
+        example_cmd: "fastbio hmmbuild out.hmm family.sto",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC (1000x350 / align 5k)", throughput: "0.01s / 0.24s", speedup: "19.0x / 10.4x", parity: "r=0.999487", vram: "0.00 GiB" },
+            BenchRow { backend: "GPU A5000 (multi_50)", throughput: "0.94s", speedup: "4.7x vs 1t", parity: "100% SHA-256==CPU", vram: "CUDA 13/12" },
+        ],
+    },
+    ToolSpec {
+        name: "gcta-fast",
+        bin: "gcta-fast",
+        alias: "gcta",
+        dir: "tools/gcta-fast",
+        cuda_so: "libgcta_fast_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "GCTA v1.93.2 beta (GRM / PCA / MLMA)",
+        summary: "Clean-room std-only Rust + C11 AVX-512/AVX2 + dual CUDA 13/12 GCTA (CPU default)",
+        peak_throughput: "--make-grm c1k in 0.65s / c2k (2kx50k) in 3.89s CPU 16t",
+        peak_speedup: "28.9x 16t / 24.9x 1t GRM CPU | 23.1x A5000 CU12",
+        exact_parity: "GRM max_abs=0.0 (c1k), PCA interop diff=0.0, MLMA r=1.00000000",
+        vram: "0.00 GiB CPU default / --device gpu CUDA 13/12",
+        weights_hint: "No weights required",
+        cache_subdir: "gcta-fast",
+        example_cmd: "fastbio gcta --bfile cohort --make-grm --thread-num 16 --out out",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC (GRM c1k / c2k 16t)", throughput: "0.65s / 3.89s", speedup: "16.7x / 28.9x", parity: "max_abs=0.0/1.8e-12", vram: "0.00 GiB" },
+            BenchRow { backend: "GPU A5000 (GRM c2k CU12 / CU13)", throughput: "4.88s / 5.79s", speedup: "23.1x / 19.4x", parity: "100% SHA-256==CPU", vram: "CUDA 13/12" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
@@ -3159,7 +3203,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 109);
+        assert_eq!(TOOLS.len(), 111);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -3270,6 +3314,8 @@ mod tests {
             ("sga", "sga-fast"),
             ("bamtools", "bamtools-fast"),
             ("snap", "snap-fast"),
+            ("hmmbuild", "hmmbuild-fast"),
+            ("gcta", "gcta-fast"),
         ] {
             assert_eq!(find_tool(alias).unwrap().name, full);
             assert_eq!(find_tool(full).unwrap().alias, alias);

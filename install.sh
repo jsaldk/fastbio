@@ -37,6 +37,7 @@ ALL_TOOLS=(
   varscan-fast velvet-fast idba-fast blastfmt-fast soapdenovo2-fast gffread-fast
   abyss-fast cufflinks-fast gmap-fast canu-fast
   cuffdiff-fast sga-fast bamtools-fast snap-fast
+  hmmbuild-fast gcta-fast
 )
 
 usage() {
@@ -156,7 +157,9 @@ Tools (short alias or full name, ordered by popularity):
   sga | sga-fast               SGA v0.10.13 string graph assembler (SIMD + CUDA 13/12)
   bamtools | bamtools-fast     BamTools v2.3.0 BAM toolkit (SIMD + CUDA 13/12)
   snap | snap-fast             SNAP v1.0beta.17 hash-table short-read aligner (SIMD + CUDA 13/12)
-  all                          Install all 109 tools
+  hmmbuild | hmmalign | hmmemit | hmmbuild-fast  HMMER 3.4 profile builder, aligner & emitter (SIMD + CUDA 13/12)
+  gcta | gcta64 | gcta-fast    GCTA v1.93.2 beta GRM, PCA & MLMA (SIMD + CUDA 13/12)
+  all                          Install all 111 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -280,6 +283,8 @@ resolve_tool() {
     sga|sga-fast)               echo "sga-fast:sga" ;;
     bamtools|bamtools-fast)     echo "bamtools-fast:bamtools" ;;
     snap|snap-fast)             echo "snap-fast:snap" ;;
+    hmmbuild|hmmalign|hmmemit|hmmbuild-fast) echo "hmmbuild-fast:hmmbuild,hmmalign,hmmemit" ;;
+    gcta|gcta64|gcta-fast)      echo "gcta-fast:gcta64" ;;
     *) echo "" ;;
   esac
 }

@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BIN="$SELF_DIR/../bin/hmmbuild-fast"
+exec "$BIN" hmmalign "$@"

@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 109 Native Tools
+## Overview of All 111 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 109 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 111 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -1436,6 +1436,36 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>CUDA 13/12 (<code>--device gpu</code>)</sub></td>
       <td><sub>100% SHA-256==CPU</sub></td>
     </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/hmmbuild-fast/README.md">hmmbuild-fast</a></b><br><sub>HMMER 3.4 (<code>hmmbuild</code> / <code>hmmalign</code> / <code>hmmemit</code>) · <a href="http://hmmer.org/">Code</a> · <a href="https://doi.org/10.1371/journal.pcbi.1002195">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-2-8-29-7x.svg" alt="2.8-29.7x"><br><sub>19.0× build · 29.7× <code>multi_50</code> · 10.4× <code>hmmalign</code> 16t · 2.9× <code>hmmemit</code></sub></td>
+      <td><sub>0.19s → <b>0.01s</b> · 2.49s → <b>0.24s</b> (align)</sub></td>
+      <td><sub>8M → <b>3M</b> RAM (0 VRAM)</sub></td>
+      <td><sub><code>hmmsearch</code> r=0.999487 (199/199, 20/20)</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-0-4-4-7x.svg" alt="0.4-4.7x"><br><sub>4.7× <code>multi_50</code> vs 1t (A5000, ctx-init bound)</sub></td>
+      <td><sub>4.46s → <b>0.94s</b> (A5000)</sub></td>
+      <td><sub>CUDA 13/12 (<code>--device gpu</code>)</sub></td>
+      <td><sub>100% SHA-256==CPU</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/gcta-fast/README.md">gcta-fast</a></b><br><sub>GCTA v1.93.2 beta (<code>--make-grm</code> / <code>--pca</code> / <code>--mlma</code>) · <a href="https://yanglab.westlake.edu.cn/software/gcta/">Code</a> · <a href="https://doi.org/10.1016/j.ajhg.2010.11.011">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-8-6-28-9x.svg" alt="8.6-28.9x"><br><sub>28.9× 16t / 24.9× 1t <code>c2k</code> · 16.7× <code>c1k</code> GRM</sub></td>
+      <td><sub>112.51s → <b>3.89s</b> (<code>c2k</code>) · 10.84s → <b>0.65s</b></sub></td>
+      <td><sub><b>101M</b> RAM (0 VRAM)</sub></td>
+      <td><sub>GRM diff=0.0 · PCA diff=0.0 · MLMA r=1.0000</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-16-7-23-1x.svg" alt="16.7-23.1x"><br><sub>23.1× CU12 · 19.4× CU13 (A5000 FP64 <code>c2k</code>)</sub></td>
+      <td><sub>112.51s → <b>4.88s</b> (CU12) · <b>5.79s</b> (CU13)</sub></td>
+      <td><sub>CUDA 13/12 (<code>--device gpu</code>)</sub></td>
+      <td><sub>100% SHA-256==CPU</sub></td>
+    </tr>
   </tbody>
 </table>
 
@@ -1565,6 +1595,8 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**SGA**](https://github.com/jts/sga) (v0.10.13, string graph assembler) | Jared T. Simpson & Richard Durbin (Wellcome Sanger Institute) | [Code](https://github.com/jts/sga) · [Paper](https://doi.org/10.1101/gr.126953.111) · GPL-3.0 / Clean-room MIT · [fastbio](tools/sga-fast/README.md) |
 | [**BamTools**](https://github.com/pezmaster31/bamtools) (v2.3.0, BAM stats/filter/convert/sort/coverage) | Derek W. Barnett, Erik K. Garrison, Aaron R. Quinlan, Michael P. Strömberg & Gabor T. Marth | [Code](https://github.com/pezmaster31/bamtools) · [Paper](https://doi.org/10.1093/bioinformatics/btr174) · MIT · [fastbio](tools/bamtools-fast/README.md) |
 | [**SNAP**](https://github.com/amplab/snap) (v1.0beta.17, hash-table short-read aligner) | Matei Zaharia, William J. Bolosky, Kristal Curtis, Armando Fox, David Patterson et al. (UC Berkeley / Microsoft Research) | [Code](https://github.com/amplab/snap) · [Paper](https://arxiv.org/abs/1111.5572) · Apache-2.0 / Clean-room MIT · [fastbio](tools/snap-fast/README.md) |
+| [**HMMER (`hmmbuild`/`hmmalign`/`hmmemit`)**](http://hmmer.org/) (3.4, profile builder, aligner & emitter) | Sean R. Eddy (HHMI / Harvard) | [Code](http://hmmer.org/) · [Paper](https://doi.org/10.1371/journal.pcbi.1002195) · BSD-3-Clause / Clean-room MIT · [fastbio](tools/hmmbuild-fast/README.md) |
+| [**GCTA**](https://yanglab.westlake.edu.cn/software/gcta/) (v1.93.2 beta, GRM / PCA / MLMA) | Jian Yang, S. Hong Lee, Michael E. Goddard & Peter M. Visscher | [Code](https://yanglab.westlake.edu.cn/software/gcta/) · [Paper](https://doi.org/10.1016/j.ajhg.2010.11.011) · GPL-3.0 / Clean-room MIT · [fastbio](tools/gcta-fast/README.md) |
 
 ---
 
@@ -1572,7 +1604,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 ```bash
 ./scripts/build_all.sh
-./dist/bin/fastbio list     # List all 109 registered tools
+./dist/bin/fastbio list     # List all 111 registered tools
 ./dist/bin/fastbio bench    # Print benchmark table
 ./dist/bin/fastbio info     # Inspect local CPU SIMD ISAs & NVIDIA GPUs
 ./dist/bin/fastbio doctor   # Verify toolchain and shared library health
