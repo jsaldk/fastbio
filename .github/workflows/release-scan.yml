@@ -72,8 +72,8 @@ jobs:
           sudo apt-get -y --no-install-recommends install clamav clamav-freshclam
           sudo systemctl stop clamav-freshclam
           # This job runs clamscan directly. There is no clamd service to notify.
-          sudo sed '/^NotifyClamd[[:space:]]/d' /etc/clamav/freshclam.conf > "$RUNNER_TEMP/scan.conf"
-          sudo freshclam --config-file="$RUNNER_TEMP/scan.conf" --stdout
+          sudo sed -i '/^NotifyClamd[[:space:]]/d' /etc/clamav/freshclam.conf
+          sudo freshclam --stdout
           clamscan --version | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Scan release archives and their contents
