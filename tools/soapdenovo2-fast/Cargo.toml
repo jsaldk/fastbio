@@ -1,0 +1,28 @@
+[package]
+name = "soapdenovo2-fast"
+version = "0.1.0"
+edition = "2021"
+description = "Clean-room pure-Rust + C11 AVX-512/AVX2 SIMD + optional dual CUDA 13/12 drop-in acceleration for SOAPdenovo2 (SOAPdenovo-63mer)"
+license = "MIT"
+build = "build.rs"
+
+[lib]
+name = "soapdenovo2_fast"
+path = "src/lib.rs"
+
+[[bin]]
+name = "soapdenovo2-fast"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false
+
+[profile.test]
+opt-level = 3

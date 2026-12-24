@@ -1,0 +1,11 @@
+#!/bin/sh
+# Drop-in wrapper for varscan (varscan-fast)
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+d=$(dirname "$self")
+if [ -x "$d/../bin/varscan-fast" ]; then
+    exec "$d/../bin/varscan-fast" "$@"
+elif [ -x "$d/varscan-fast" ]; then
+    exec "$d/varscan-fast" "$@"
+else
+    exec varscan-fast "$@"
+fi

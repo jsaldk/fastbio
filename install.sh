@@ -34,6 +34,7 @@ ALL_TOOLS=(
   msms-fast kmc-fast dialignt-fast blastmask-fast tblastx-fast
   windowmasker-fast rpsblast-fast cdbfasta-fast makeblastdb-fast
   psipred-fast bowtie1-fast deltablast-fast
+  varscan-fast velvet-fast idba-fast blastfmt-fast soapdenovo2-fast gffread-fast
 )
 
 usage() {
@@ -139,7 +140,13 @@ Tools (short alias or full name, ordered by popularity):
   psipred | psipass2 | seq2mtx | chkparse | psipred-fast  PSIPRED v4.0 secondary structure predictor (zero weights, SIMD + CUDA 13/12)
   bowtie | bowtie-build | bowtie1-fast  Bowtie 1 v0.12.7 ungapped short-read aligner & .ebwt builder (SIMD + CUDA 13/12)
   deltablast | deltablast-fast  NCBI BLAST+ 2.9.0 domain-enhanced protein search (SIMD + CUDA 13/12)
-  all                          Install all 95 tools
+  varscan | varscan-fast       VarScan 2 v2.3.7 zero-JVM variant/somatic caller (SIMD + CUDA 13/12)
+  velvet | velveth | velvetg | velvet-fast  Velvet v1.2.10 de Bruijn graph assembler (SIMD + CUDA 13/12)
+  idba | idba_ud | fq2fa | idba-fast  IDBA-UD v1.1.1 iterative metagenomic assembler (SIMD + CUDA 13/12)
+  blastfmt | convert2blastmask | blast_formatter | blastfmt-fast  BLAST+ 2.9.0 mask/archive formatter (SIMD + CUDA 13/12)
+  soapdenovo2 | SOAPdenovo-63mer | soapdenovo2-fast  SOAPdenovo2 v2.04 genome assembler (SIMD + CUDA 13/12)
+  gffread | cuffcompare | gffread-fast  Cufflinks v2.2.1 GFF/GTF extraction & comparison (SIMD + CUDA 13/12)
+  all                          Install all 101 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -249,6 +256,12 @@ resolve_tool() {
     psipred|psipass2|seq2mtx|chkparse|psipred-fast) echo "psipred-fast:psipred,psipass2,seq2mtx,chkparse" ;;
     bowtie|bowtie1|bowtie-build|bowtie1-fast) echo "bowtie1-fast:bowtie,bowtie-build" ;;
     deltablast|deltablast-fast) echo "deltablast-fast:deltablast" ;;
+    varscan|varscan-fast)       echo "varscan-fast:varscan" ;;
+    velvet|velveth|velvetg|velvet-fast) echo "velvet-fast:velveth,velvetg" ;;
+    idba|idba_ud|fq2fa|idba-fast) echo "idba-fast:idba_ud,fq2fa" ;;
+    blastfmt|convert2blastmask|blast_formatter|blastfmt-fast) echo "blastfmt-fast:convert2blastmask,blast_formatter" ;;
+    soapdenovo2|SOAPdenovo-63mer|soapdenovo2-fast) echo "soapdenovo2-fast:SOAPdenovo-63mer,soapdenovo2" ;;
+    gffread|cuffcompare|gffread-fast) echo "gffread-fast:gffread,cuffcompare" ;;
     *) echo "" ;;
   esac
 }

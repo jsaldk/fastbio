@@ -1,0 +1,11 @@
+#!/bin/sh
+# Drop-in wrapper for NCBI BLAST+ blast_formatter (blastfmt-fast)
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+d=$(dirname "$self")
+if [ -x "$d/../bin/blastfmt-fast" ]; then
+    exec "$d/../bin/blastfmt-fast" --program blast_formatter "$@"
+elif [ -x "$d/blastfmt-fast" ]; then
+    exec "$d/blastfmt-fast" --program blast_formatter "$@"
+else
+    exec blastfmt-fast --program blast_formatter "$@"
+fi

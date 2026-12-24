@@ -1,0 +1,315 @@
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+use std::path::Path;
+
+use crate::gzip;
+use crate::simd;
+
+#[derive(Clone)]
+pub struct ReadLib {
+    /// Concatenated 2-bit encoded bases (0=A, 1=C, 2=G, 3=T, 4=other/N).
+    pub data: Vec<u8>,
+    /// Start offset of each read in `data` (length = num_reads + 1).
+    pub offsets: Vec<usize>,
+}
+
+impl ReadLib {
+    pub fn new() -> Self {
+        Self {
+            data: Vec::new(),
+            offsets: vec![0],
+        }
+    }
+
+    pub fn num_reads(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    pub fn total_bases(&self) -> usize {
+        self.data.len()
+    }
+
+    #[inline]
+    pub fn read_slice(&self, idx: usize) -> &[u8] {
+        let s = self.offsets[idx];
+        let e = self.offsets[idx + 1];
+        &self.data[s..e]
+    }
+
+    pub fn push_ascii(&mut self, seq: &[u8]) {
+        let start = self.data.len();
+        self.data.resize(start + seq.len(), 0);
+        if !seq.is_empty() {
+            let mut tmp = Vec::new();
+            simd::encode_2bit_into(seq, &mut tmp);
+            self.data[start..start + seq.len()].copy_from_slice(&tmp);
+        }
+        self.offsets.push(self.data.len());
+    }
+
+    pub fn append_encoded_batch(&mut self, ascii_seqs: &[&[u8]]) {
+        let mut total_add = 0usize;
+        for s in ascii_seqs {
+            total_add += s.len();
+        }
+        let mut flat = Vec::with_capacity(total_add);
+        for s in ascii_seqs {
+            flat.extend_from_slice(s);
+        }
+        let enc = simd::encode_2bit(&flat);
+        let mut cursor = 0usize;
+        self.data.reserve(enc.len());
+        self.offsets.reserve(ascii_seqs.len());
+        for s in ascii_seqs {
+            let n = s.len();
+            self.data.extend_from_slice(&enc[cursor..cursor + n]);
+            cursor += n;
+            self.offsets.push(self.data.len());
+        }
+    }
+}
+
+impl Default for ReadLib {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub fn load_reads_fastx(path: &Path) -> Result<ReadLib, String> {
+    let raw = gzip::read_file_maybe_gzip(path)
+        .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
+    let mut lib = ReadLib::new();
+    let mut ascii_buf: Vec<u8> = Vec::with_capacity(raw.len() / 2 + 16);
+    let mut lens: Vec<usize> = Vec::with_capacity(1024);
+
+    let first = raw.iter().copied().find(|b| !b.is_ascii_whitespace());
+    match first {
+        None => return Ok(lib),
+        Some(b'>') => parse_fasta_into(&raw, &mut ascii_buf, &mut lens)?,
+        Some(b'@') => parse_fastq_into(&raw, &mut ascii_buf, &mut lens)?,
+        Some(other) => {
+            return Err(format!(
+                "unrecognized FASTA/FASTQ header byte 0x{:02x} in {}",
+                other,
+                path.display()
+            ));
+        }
+    }
+
+    // Single bulk SIMD encode over all bases concatenated.
+    lib.data = simd::encode_2bit(&ascii_buf);
+    lib.offsets.reserve(lens.len());
+    let mut off = 0usize;
+    for l in lens {
+        off += l;
+        lib.offsets.push(off);
+    }
+    Ok(lib)
+}
+
+fn parse_fasta_into(raw: &[u8], ascii_buf: &mut Vec<u8>, lens: &mut Vec<usize>) -> Result<(), String> {
+    let mut in_seq = false;
+    let mut cur_len = 0usize;
+    for line in raw.split(|&b| b == b'\n') {
+        let line = trim_cr(line);
+        if line.is_empty() {
+            continue;
+        }
+        if line[0] == b'>' {
+            if in_seq {
+                lens.push(cur_len);
+                cur_len = 0;
+            }
+            in_seq = true;
+        } else if in_seq {
+            ascii_buf.extend_from_slice(line);
+            cur_len += line.len();
+        }
+    }
+    if in_seq {
+        lens.push(cur_len);
+    }
+    Ok(())
+}
+
+fn parse_fastq_into(raw: &[u8], ascii_buf: &mut Vec<u8>, lens: &mut Vec<usize>) -> Result<(), String> {
+    let mut pos = 0usize;
+    let n = raw.len();
+    while pos < n {
+        // skip blank lines
+        while pos < n && (raw[pos] == b'\n' || raw[pos] == b'\r') {
+            pos += 1;
+        }
+        if pos >= n {
+            break;
+        }
+        if raw[pos] != b'@' {
+            return Err("malformed FASTQ: expected '@' header line".to_string());
+        }
+        let h_end = memchr_nl(raw, pos);
+        pos = h_end + 1;
+        if pos > n {
+            return Err("malformed FASTQ: truncated after header".to_string());
+        }
+        let s_end = memchr_nl(raw, pos);
+        let seq = trim_cr(&raw[pos..s_end]);
+        ascii_buf.extend_from_slice(seq);
+        lens.push(seq.len());
+        pos = s_end + 1;
+        if pos > n {
+            return Err("malformed FASTQ: truncated before '+' line".to_string());
+        }
+        let p_end = memchr_nl(raw, pos);
+        pos = p_end + 1;
+        if pos > n {
+            return Err("malformed FASTQ: truncated before quality line".to_string());
+        }
+        let q_end = memchr_nl(raw, pos);
+        pos = q_end + 1;
+    }
+    Ok(())
+}
+
+#[inline]
+fn memchr_nl(buf: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < buf.len() && buf[i] != b'\n' {
+        i += 1;
+    }
+    i
+}
+
+#[inline]
+fn trim_cr(line: &[u8]) -> &[u8] {
+    if let Some(&b'\r') = line.last() {
+        &line[..line.len() - 1]
+    } else {
+        line
+    }
+}
+
+#[inline]
+fn contains_n(seq: &[u8]) -> bool {
+    seq.iter().any(|&b| b == b'N' || b == b'n')
+}
+
+struct FqRec<'a> {
+    header: &'a [u8],
+    seq: &'a [u8],
+}
+
+fn parse_fastq_records(raw: &[u8]) -> Result<Vec<FqRec<'_>>, String> {
+    let mut recs = Vec::new();
+    let mut pos = 0usize;
+    let n = raw.len();
+    while pos < n {
+        while pos < n && (raw[pos] == b'\n' || raw[pos] == b'\r') {
+            pos += 1;
+        }
+        if pos >= n {
+            break;
+        }
+        if raw[pos] != b'@' {
+            return Err("malformed FASTQ record: missing '@'".to_string());
+        }
+        let h_end = memchr_nl(raw, pos);
+        let header = trim_cr(&raw[pos + 1..h_end]);
+        pos = h_end + 1;
+        if pos > n {
+            return Err("malformed FASTQ record: truncated sequence".to_string());
+        }
+        let s_end = memchr_nl(raw, pos);
+        let seq = trim_cr(&raw[pos..s_end]);
+        pos = s_end + 1;
+        if pos > n {
+            return Err("malformed FASTQ record: truncated '+' line".to_string());
+        }
+        let p_end = memchr_nl(raw, pos);
+        pos = p_end + 1;
+        if pos > n {
+            return Err("malformed FASTQ record: truncated quality".to_string());
+        }
+        let q_end = memchr_nl(raw, pos);
+        pos = q_end + 1;
+        recs.push(FqRec { header, seq });
+    }
+    Ok(recs)
+}
+
+pub fn run_fq2fa(
+    merge: bool,
+    paired: bool,
+    filter: bool,
+    inputs: &[String],
+    out_path: &str,
+) -> Result<(), String> {
+    let out_file = File::create(out_path)
+        .map_err(|e| format!("failed to create {}: {}", out_path, e))?;
+    let mut w = BufWriter::with_capacity(1 << 20, out_file);
+
+    if merge {
+        if inputs.len() != 2 {
+            return Err("fq2fa --merge requires exactly 2 input FASTQ files".to_string());
+        }
+        let r1 = gzip::read_file_maybe_gzip(Path::new(&inputs[0]))
+            .map_err(|e| format!("failed to read {}: {}", inputs[0], e))?;
+        let r2 = gzip::read_file_maybe_gzip(Path::new(&inputs[1]))
+            .map_err(|e| format!("failed to read {}: {}", inputs[1], e))?;
+        let recs1 = parse_fastq_records(&r1)?;
+        let recs2 = parse_fastq_records(&r2)?;
+        let count = recs1.len().min(recs2.len());
+        for i in 0..count {
+            let a = &recs1[i];
+            let b = &recs2[i];
+            if filter && (contains_n(a.seq) || contains_n(b.seq)) {
+                continue;
+            }
+            write_fa_record(&mut w, a.header, a.seq)?;
+            write_fa_record(&mut w, b.header, b.seq)?;
+        }
+    } else if paired {
+        if inputs.len() != 1 {
+            return Err("fq2fa --paired requires exactly 1 input FASTQ file".to_string());
+        }
+        let r = gzip::read_file_maybe_gzip(Path::new(&inputs[0]))
+            .map_err(|e| format!("failed to read {}: {}", inputs[0], e))?;
+        let recs = parse_fastq_records(&r)?;
+        let mut i = 0usize;
+        while i + 1 < recs.len() {
+            let a = &recs[i];
+            let b = &recs[i + 1];
+            i += 2;
+            if filter && (contains_n(a.seq) || contains_n(b.seq)) {
+                continue;
+            }
+            write_fa_record(&mut w, a.header, a.seq)?;
+            write_fa_record(&mut w, b.header, b.seq)?;
+        }
+    } else {
+        for inp in inputs {
+            let r = gzip::read_file_maybe_gzip(Path::new(inp))
+                .map_err(|e| format!("failed to read {}: {}", inp, e))?;
+            let recs = parse_fastq_records(&r)?;
+            for a in &recs {
+                if filter && contains_n(a.seq) {
+                    continue;
+                }
+                write_fa_record(&mut w, a.header, a.seq)?;
+            }
+        }
+    }
+
+    w.flush().map_err(|e| format!("write error: {}", e))?;
+    Ok(())
+}
+
+#[inline]
+fn write_fa_record(w: &mut BufWriter<File>, header: &[u8], seq: &[u8]) -> Result<(), String> {
+    let mut err = |e: io::Error| format!("write error: {}", e);
+    w.write_all(b">").map_err(&mut err)?;
+    w.write_all(header).map_err(&mut err)?;
+    w.write_all(b"\n").map_err(&mut err)?;
+    w.write_all(seq).map_err(&mut err)?;
+    w.write_all(b"\n").map_err(&mut err)?;
+    Ok(())
+}

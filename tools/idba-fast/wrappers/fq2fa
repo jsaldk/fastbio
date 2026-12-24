@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+d="$(dirname "$(readlink -f "$0")")"
+if [ -x "$d/../bin/idba-fast" ]; then
+    exec "$d/../bin/idba-fast" --program fq2fa "$@"
+elif [ -x "$d/idba-fast" ]; then
+    exec "$d/idba-fast" --program fq2fa "$@"
+else
+    echo "fq2fa wrapper: idba-fast binary not found next to $d" >&2
+    exit 127
+fi

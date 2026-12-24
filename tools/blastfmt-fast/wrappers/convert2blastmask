@@ -1,0 +1,11 @@
+#!/bin/sh
+# Drop-in wrapper for NCBI BLAST+ convert2blastmask (blastfmt-fast)
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+d=$(dirname "$self")
+if [ -x "$d/../bin/blastfmt-fast" ]; then
+    exec "$d/../bin/blastfmt-fast" --program convert2blastmask "$@"
+elif [ -x "$d/blastfmt-fast" ]; then
+    exec "$d/blastfmt-fast" --program convert2blastmask "$@"
+else
+    exec blastfmt-fast --program convert2blastmask "$@"
+fi

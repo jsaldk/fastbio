@@ -1,0 +1,10 @@
+#!/bin/sh
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+d=$(dirname "$self")
+if [ -x "$d/../bin/velvet-fast" ]; then
+    exec "$d/../bin/velvet-fast" --program velveth "$@"
+elif [ -x "$d/velvet-fast" ]; then
+    exec "$d/velvet-fast" --program velveth "$@"
+else
+    exec velvet-fast --program velveth "$@"
+fi

@@ -1,0 +1,10 @@
+#!/bin/sh
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+d=$(dirname "$self")
+if [ -x "$d/../bin/gffread-fast" ]; then
+    exec "$d/../bin/gffread-fast" --program cuffcompare "$@"
+elif [ -x "$d/gffread-fast" ]; then
+    exec "$d/gffread-fast" --program cuffcompare "$@"
+else
+    exec gffread-fast --program cuffcompare "$@"
+fi

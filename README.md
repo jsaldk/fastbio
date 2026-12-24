@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 95 Native Tools
+## Overview of All 101 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 95 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 101 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -1226,6 +1226,96 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub><b>0.41–0.60G</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
       <td><sub>100% SHA-256 CPU=L40=A5000 CU13=CU12</sub></td>
     </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/varscan-fast/README.md">varscan-fast</a></b><br><sub>VarScan 2 v2.3.7 (zero-JVM) · <a href="https://dkoboldt.github.io/varscan/">Code</a> · <a href="https://doi.org/10.1101/gr.129684.111">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-192-259x.svg" alt="192-259x"><br><sub>259.1× 4-sample · 213.9× <code>somatic</code> · 213.8× indel · 197.8× 2M (16t, default CPU)</sub></td>
+      <td><sub>34.72s → <b>0.13s</b> (4s) · 42.76s → <b>0.22s</b> (2M)</sub></td>
+      <td><sub>1.58G → <b>178M</b> RAM (−8.9×, 0 VRAM)</sub></td>
+      <td><sub>31/31 exact · 100% SHA-256 == Java 2.3.7</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-14-2-32-9x.svg" alt="14.2-32.9x"><br><sub>32.9× A5000 / 25.9× L40 (500k×4s) · 28.0× A5000 (2M)</sub></td>
+      <td><sub>34.72s → <b>1.06s</b> (A5000) · 42.76s → <b>1.53s</b> (A5000)</sub></td>
+      <td><sub><b>0.28–0.51G</b> RAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>100% SHA-256 Stock=CPU=L40=A5000</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/velvet-fast/README.md">velvet-fast</a></b><br><sub>Velvet v1.2.10 (<code>velveth</code> &amp; <code>velvetg</code>) · <a href="https://github.com/dzerbino/velvet">Code</a> · <a href="https://doi.org/10.1101/gr.074492.107">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-2-2-2-8x.svg" alt="2.2-2.8x"><br><sub>2.78× <code>shovill</code> · 2.62× <i>E. coli</i> PE 500k · 2.24× SE 1M (16t, default CPU)</sub></td>
+      <td><sub>36.57s → <b>13.96s</b> (PE) · 22.53s → <b>8.11s</b> (<code>shovill</code>)</sub></td>
+      <td><sub>0 VRAM (AVX-512 / AVX2)</sub></td>
+      <td><sub>N50 11.8k vs 13.4k · max 44.3k · rec 99.1%</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-2-1-2-4x.svg" alt="2.1-2.4x"><br><sub>2.43× A5000 CU12 · 2.12× L40 CU13 (<i>E. coli</i> PE 500k)</sub></td>
+      <td><sub>36.57s → <b>15.03s</b> (A5000) · <b>17.26s</b> (L40)</sub></td>
+      <td><sub><b>0.89G</b> RAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>7/7 SHA-256 CPU=L40 CU13=A5000 CU12</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/idba-fast/README.md">idba-fast</a></b><br><sub>IDBA-UD v1.1.1 (<code>idba_ud</code> &amp; <code>fq2fa</code>) · <a href="https://github.com/loneknightpy/idba">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/bts174">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-2-7-6-4x.svg" alt="2.7-6.4x"><br><sub>6.4× <code>fq2fa</code> <code>meta_200k</code> · 5.4× <code>shovill</code> · 2.74× <code>idba_ud</code> (16t)</sub></td>
+      <td><sub>1.79s → <b>0.28s</b> (<code>fq2fa</code>) · 27.5s → <b>10.04s</b> (<code>idba_ud</code>)</sub></td>
+      <td><sub>0 VRAM (AVX-512 / AVX2)</sub></td>
+      <td><sub><code>shovill</code> 99.1% Jacc · <code>meta_200k</code> 99.6% truth</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-3-0-3-4x.svg" alt="3.0-3.4x"><br><sub>3.40× L40 CU12 · 3.09× A5000 CU12 (<code>shovill</code> <code>idba_ud</code>)</sub></td>
+      <td><sub>27.5s → <b>8.09s</b> (L40) · <b>8.91s</b> (A5000)</sub></td>
+      <td><sub><b>0.64G</b> RAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>100% SHA-256 CPU=L40=A5000 CU13=CU12</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/blastfmt-fast/README.md">blastfmt-fast</a></b><br><sub>NCBI BLAST+ 2.9.0 (<code>convert2blastmask</code> &amp; <code>blast_formatter</code>) · <a href="https://blast.ncbi.nlm.nih.gov/">Code</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-3-3-29-5x.svg" alt="3.3-29.5x"><br><sub>29.5× 111M interval · 17.6× ASN.1 bin · 15.5× 100k · 5.0× <code>blast_formatter</code></sub></td>
+      <td><sub>1.18s → <b>0.04s</b> (111M) · 0.30s → <b>0.05s</b> (<code>bp200</code>)</sub></td>
+      <td><sub>0 VRAM (AVX-512 / AVX2)</sub></td>
+      <td><sub>100.00% BYTE-EXACT (incl. auto interval)</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-0-3-0-6x-init-bound.svg" alt="0.3-0.6x init-bound"><br><sub>bit-exact opt-in (CUDA init bound on 0.13s 111M)</sub></td>
+      <td><sub>1.41s → <b>2.19s</b> (A5000)</sub></td>
+      <td><sub>CUDA 13/12 (CPU default faster)</sub></td>
+      <td><sub>100% SHA-256 CPU=L40=A5000 CU13=CU12</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/soapdenovo2-fast/README.md">soapdenovo2-fast</a></b><br><sub>SOAPdenovo2 v2.04 (<code>SOAPdenovo-63mer</code>) · <a href="https://github.com/aquaskyline/SOAPdenovo2">Code</a> · <a href="https://doi.org/10.1186/2047-217X-1-18">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-4-4-10-4x.svg" alt="4.4-10.4x"><br><sub>10.38× 1t / 5.01× 16t (<code>shovill</code>) · 4.37× <i>E. coli</i> 500k (16t)</sub></td>
+      <td><sub>31.13s → <b>3.00s</b> (1t) · 110.60s → <b>25.29s</b> (16t)</sub></td>
+      <td><sub>994M → <b>502M</b> RAM (0 VRAM)</sub></td>
+      <td><sub>N50 331 vs 333 · max 1,473==1,473 · rec 96%</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-3-2-4-2x.svg" alt="3.2-4.2x"><br><sub>4.15× L40 CU13 (<i>E. coli</i> 500k) · 3.67× A5000 · 3.23× <code>shovill</code></sub></td>
+      <td><sub>110.60s → <b>26.65s</b> (L40) · 12.53s → <b>3.88s</b> (L40)</sub></td>
+      <td><sub>CUDA 13/12 (<code>--device gpu</code>)</sub></td>
+      <td><sub>100% SHA-256 CPU=L40=A5000 CU13=CU12</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/gffread-fast/README.md">gffread-fast</a></b><br><sub>Cufflinks v2.2.1 (<code>gffread</code> &amp; <code>cuffcompare</code>) · <a href="https://github.com/gpertea/gffread">Code</a> · <a href="https://doi.org/10.12688/f1000research.23297.2">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-1-4-2-7x.svg" alt="1.4-2.7x"><br><sub>2.65× 100k <code>-w/-x/-y</code> · 2.42× <code>-C/-J/-V</code> · 1.38× <code>cuffcompare</code></sub></td>
+      <td><sub>3.03s → <b>1.14s</b> (100k) · 2.51s → <b>1.82s</b> (50k)</sub></td>
+      <td><sub>163M → <b>128M</b> RAM (0 VRAM)</sub></td>
+      <td><sub>100.00% BYTE-EXACT · 50k/50k class codes</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-1-9-2-0x.svg" alt="1.9-2.0x"><br><sub>2.01× A5000 CU12 · 1.89× L40 CU13 (100k <code>-w/-x/-y</code>)</sub></td>
+      <td><sub>3.03s → <b>1.51s</b> (A5000) · <b>1.60s</b> (L40)</sub></td>
+      <td><sub>CUDA 13/12 (<code>--device gpu</code>)</sub></td>
+      <td><sub>100% SHA-256 CPU=L40 CU13=A5000 CU12</sub></td>
+    </tr>
   </tbody>
 </table>
 
@@ -1341,6 +1431,12 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**PSIPRED**](https://github.com/psipred/psipred) (v4.0, `psipred`/`psipass2`/`seq2mtx`/`chkparse`) | David T. Jones (UCL) | [Code](https://github.com/psipred/psipred) · [Paper](https://doi.org/10.1006/jmbi.1999.3091) · Clean-room MIT (zero weights bundled) · [fastbio](tools/psipred-fast/README.md) |
 | [**Bowtie 1**](https://github.com/BenLangmead/bowtie) (v0.12.7, `bowtie`/`bowtie-build` ungapped short-read aligner) | Ben Langmead, Cole Trapnell, Mihai Pop & Steven L. Salzberg | [Code](https://github.com/BenLangmead/bowtie) · [Paper](https://doi.org/10.1186/gb-2009-10-3-r25) · Artistic / Clean-room MIT · [fastbio](tools/bowtie1-fast/README.md) |
 | [**NCBI BLAST+ (`deltablast`)**](https://blast.ncbi.nlm.nih.gov/) (2.9.0, domain-enhanced protein search) | Grzegorz M. Boratyn, Alejandro A. Schäffer, Richa Agarwala, Stephen F. Altschul, David J. Lipman & Thomas L. Madden (NCBI) | [Code](https://blast.ncbi.nlm.nih.gov/) · [Paper](https://doi.org/10.1186/1745-6150-7-12) · Public Domain / MIT · [fastbio](tools/deltablast-fast/README.md) |
+| [**VarScan 2**](https://dkoboldt.github.io/varscan/) (v2.3.7, zero-JVM germline & somatic variant caller) | Daniel C. Koboldt, Qunyuan Zhang, David E. Larson, Dong Shen, Michael D. McLellan, Ling Lin, Christopher A. Miller, Elaine R. Mardis, Li Ding & Richard K. Wilson | [Code](https://dkoboldt.github.io/varscan/) · [Paper](https://doi.org/10.1101/gr.129684.111) · Clean-room MIT · [fastbio](tools/varscan-fast/README.md) |
+| [**Velvet**](https://github.com/dzerbino/velvet) (v1.2.10, `velveth` & `velvetg` de Bruijn graph assembler) | Daniel R. Zerbino & Ewan Birney (EMBL-EBI) | [Code](https://github.com/dzerbino/velvet) · [Paper](https://doi.org/10.1101/gr.074492.107) · GPL-2.0 / Clean-room MIT · [fastbio](tools/velvet-fast/README.md) |
+| [**IDBA-UD**](https://github.com/loneknightpy/idba) (v1.1.1, `idba_ud` & `fq2fa` iterative metagenomic assembler) | Yu Peng, Henry C. M. Leung, S. M. Yiu & Francis Y. L. Chin (HKU) | [Code](https://github.com/loneknightpy/idba) · [Paper](https://doi.org/10.1093/bioinformatics/bts174) · GPL-2.0 / Clean-room MIT · [fastbio](tools/idba-fast/README.md) |
+| [**NCBI BLAST+ (`convert2blastmask` / `blast_formatter`)**](https://blast.ncbi.nlm.nih.gov/) (2.9.0) | Christiam Camacho, Thomas L. Madden et al. (NCBI) | [Code](https://blast.ncbi.nlm.nih.gov/) · [Paper](https://doi.org/10.1186/1471-2105-10-421) · Public Domain / MIT · [fastbio](tools/blastfmt-fast/README.md) |
+| [**SOAPdenovo2**](https://github.com/aquaskyline/SOAPdenovo2) (v2.04, `SOAPdenovo-63mer` genome assembler) | Ruibang Luo, Binghang Liu, Yinlong Xie, Zhenyu Li, Weihua Huang, Jianying Yuan et al. (BGI) | [Code](https://github.com/aquaskyline/SOAPdenovo2) · [Paper](https://doi.org/10.1186/2047-217X-1-18) · GPL-3.0 / Clean-room MIT · [fastbio](tools/soapdenovo2-fast/README.md) |
+| [**gffread / cuffcompare**](https://github.com/gpertea/gffread) (Cufflinks v2.2.1, GFF/GTF extraction & comparison) | Geo Pertea, Mihaela Pertea, Cole Trapnell et al. (JHU / Univ. of Washington) | [Code](https://github.com/gpertea/gffread) · [Paper](https://doi.org/10.12688/f1000research.23297.2) · MIT · [fastbio](tools/gffread-fast/README.md) |
 
 ---
 
@@ -1348,7 +1444,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 ```bash
 ./scripts/build_all.sh
-./dist/bin/fastbio list     # List all 95 registered tools
+./dist/bin/fastbio list     # List all 101 registered tools
 ./dist/bin/fastbio bench    # Print benchmark table
 ./dist/bin/fastbio info     # Inspect local CPU SIMD ISAs & NVIDIA GPUs
 ./dist/bin/fastbio doctor   # Verify toolchain and shared library health
