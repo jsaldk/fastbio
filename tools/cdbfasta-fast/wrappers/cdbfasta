@@ -1,0 +1,11 @@
+#!/bin/sh
+# Drop-in wrapper for cdbfasta (cdbfasta-fast)
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+d=$(dirname "$self")
+if [ -x "$d/../bin/cdbfasta-fast" ]; then
+    exec "$d/../bin/cdbfasta-fast" --program cdbfasta "$@"
+elif [ -x "$d/cdbfasta-fast" ]; then
+    exec "$d/cdbfasta-fast" --program cdbfasta "$@"
+else
+    exec cdbfasta-fast --program cdbfasta "$@"
+fi

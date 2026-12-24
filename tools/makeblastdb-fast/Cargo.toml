@@ -1,0 +1,17 @@
+[package]
+name = "makeblastdb-fast"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Clean-room Rust + C11 SIMD + dual CUDA 13/12 drop-in acceleration of NCBI BLAST+ makeblastdb and blastdbcmd"
+
+[[bin]]
+name = "makeblastdb-fast"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

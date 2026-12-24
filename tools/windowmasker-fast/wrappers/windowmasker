@@ -1,0 +1,11 @@
+#!/bin/sh
+# Drop-in wrapper for NCBI BLAST+ windowmasker (windowmasker-fast)
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+d=$(dirname "$self")
+if [ -x "$d/../bin/windowmasker-fast" ]; then
+    exec "$d/../bin/windowmasker-fast" "$@"
+elif [ -x "$d/windowmasker-fast" ]; then
+    exec "$d/windowmasker-fast" "$@"
+else
+    exec windowmasker-fast "$@"
+fi

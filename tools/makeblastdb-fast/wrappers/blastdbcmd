@@ -1,0 +1,11 @@
+#!/bin/sh
+# Drop-in wrapper for blastdbcmd (makeblastdb-fast)
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+d=$(dirname "$self")
+if [ -x "$d/../bin/makeblastdb-fast" ]; then
+    exec "$d/../bin/makeblastdb-fast" --program blastdbcmd "$@"
+elif [ -x "$d/makeblastdb-fast" ]; then
+    exec "$d/makeblastdb-fast" --program blastdbcmd "$@"
+else
+    exec makeblastdb-fast --program blastdbcmd "$@"
+fi

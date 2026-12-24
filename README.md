@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 88 Native Tools
+## Overview of All 92 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 88 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 92 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -1121,6 +1121,66 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub><b>0.23–0.45G</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
       <td><sub>12-way CPU=L40=A5000 CU13=CU12 exact</sub></td>
     </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/windowmasker-fast/README.md">windowmasker-fast</a></b><br><sub>NCBI BLAST+ 2.9.0 (<code>windowmasker</code>) · <a href="https://blast.ncbi.nlm.nih.gov/">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/bti774">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-34-1-74-8x.svg" alt="34.1-74.8x"><br><sub>74.8× Pass 2 · 52.4× Pass 1 · 49.6× <code>-dust</code> (111M, 16t, default CPU)</sub></td>
+      <td><sub>41.90s → <b>0.56s</b> (Pass 2) · 41.89s → <b>0.80s</b> (Pass 1)</sub></td>
+      <td><sub>0 VRAM (AVX-512 / AVX2)</sub></td>
+      <td><sub>100.00% BYTE-EXACT (<code>diff=0</code>) · 5 genomes + bidir</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-35-8-54-4x.svg" alt="35.8-54.4x"><br><sub>54.4× A5000 Pass 1 (beats 16t CPU!) · 39.1× L40 Pass 1 · 36.1× L40 Pass 2</sub></td>
+      <td><sub>41.89s → <b>0.77s</b> (A5000) · 41.90s → <b>1.16s</b> (L40)</sub></td>
+      <td><sub><b>0.58G</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>100.00% BYTE-EXACT Stock=CPU=CU13=CU12</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/rpsblast-fast/README.md">rpsblast-fast</a></b><br><sub>NCBI BLAST+ 2.9.0 (<code>rpsblast</code> / <code>rpstblastn</code> / <code>makeprofiledb</code>) · <a href="https://blast.ncbi.nlm.nih.gov/">Code</a> · <a href="https://doi.org/10.1186/1471-2105-10-421">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-12-3-15-8x.svg" alt="12.3-15.8x"><br><sub>15.8× <code>rpsblast</code> 2k · 15.6× 10k · 12.3× <code>rpstblastn</code> 6-frame (16t, default CPU)</sub></td>
+      <td><sub>55.30s → <b>3.54s</b> (10k) · 11.08s → <b>0.90s</b> (<code>rpstblastn</code>)</sub></td>
+      <td><sub>56M → <b>82M</b> RAM (0 VRAM)</sub></td>
+      <td><sub>97.5–99.2% rec (r=0.996–1.0) · <code>makeprofiledb</code> 100% exact</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-7-7-9-5x.svg" alt="7.7-9.5x"><br><sub>9.53× L40 10k · 9.47× L40 <code>rpstblastn</code> · 8.6–9.3× A5000</sub></td>
+      <td><sub>55.30s → <b>5.80s</b> (L40) · 11.08s → <b>1.17s</b> (L40)</sub></td>
+      <td><sub><b>0.33–0.58G</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>100% SHA-256 CPU=L40=A5000 CU13=CU12</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/cdbfasta-fast/README.md">cdbfasta-fast</a></b><br><sub>CDBFASTA v0.99 &amp; CDBYANK v0.981 · <a href="https://github.com/gpertea/cdbfasta">Code</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-6-7-40-6x.svg" alt="6.7-40.6x"><br><sub>40.6× SwissProt <code>-m</code> (3M keys) · 12.0× 575k · 6.7× 2M FASTQ · 3.5× <code>cdbyank</code> (16t)</sub></td>
+      <td><sub>21.13s → <b>0.52s</b> (<code>-m</code>) · 1.68s → <b>0.14s</b> (575k)</sub></td>
+      <td><sub>0 VRAM (AVX-512 / AVX2)</sub></td>
+      <td><sub>100.00% BIT-EXACT <code>.cidx</code> &amp; <code>cdbyank</code> + bidir stock</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-3-0-3-6x.svg" alt="3.0-3.6x"><br><sub>3.6× L40 / 3.3× A5000 2M FASTQ · 3.0× A5000 575k</sub></td>
+      <td><sub>3.36s → <b>0.94s</b> (L40) · 1.68s → <b>0.56s</b> (A5000)</sub></td>
+      <td><sub><b>0.34G</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>100.00% BIT-EXACT Stock=CPU=CU13=CU12</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/makeblastdb-fast/README.md">makeblastdb-fast</a></b><br><sub>NCBI BLAST+ 2.9.0 (<code>makeblastdb</code> &amp; <code>blastdbcmd</code>) · <a href="https://blast.ncbi.nlm.nih.gov/">Code</a> · <a href="https://doi.org/10.1186/1471-2105-10-421">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-11-3-31-4x.svg" alt="11.3-31.4x"><br><sub>31.4× <code>blastdbcmd</code> 200k · 24.2× <code>-entry all</code> · 17.5× <code>makeblastdb</code> 575k (16t)</sub></td>
+      <td><sub>11.04s → <b>0.63s</b> (575k) · 5.34s → <b>0.17s</b> (200k)</sub></td>
+      <td><sub>0 VRAM (AVX-512 / AVX2)</sub></td>
+      <td><sub>100.00% BIT-EXACT <code>.phr/.psq</code>/ISAM · stock <code>blastp/n</code> <code>diff=0</code></sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-8-3-10-9x.svg" alt="8.3-10.9x"><br><sub>10.9× A5000 / 8.5× L40 575k · 9.7× <code>-parse_seqids</code> · 8.3× <code>blastdbcmd</code></sub></td>
+      <td><sub>11.04s → <b>1.01s</b> (A5000) · 9.93s → <b>1.20s</b> (A5000)</sub></td>
+      <td><sub><b>0.67–0.89G</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>100.00% BIT-EXACT CPU=L40=A5000 CU13=CU12</sub></td>
+    </tr>
   </tbody>
 </table>
 
@@ -1229,6 +1289,10 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**DIALIGN-T**](https://dialign-tx.gobics.de/) (v0.2.2, segment-based multiple sequence alignment) | Amarendran R. Subramanian, Michael Kaufmann & Burkhard Morgenstern | [Code](https://dialign-tx.gobics.de/) · [Paper](https://doi.org/10.1186/1748-7188-3-6) · LGPL-2.1 / Clean-room MIT · [fastbio](tools/dialignt-fast/README.md) |
 | [**NCBI BLAST+ (`segmasker`/`dustmasker`)**](https://blast.ncbi.nlm.nih.gov/) (2.9.0, SEG & SDUST low-complexity masking) | John C. Wootton, Scott Federhen, Aleksandr Morgulis, E. Michael Gertz, Alejandro A. Schäffer & Richa Agarwala (NCBI) | [Code](https://blast.ncbi.nlm.nih.gov/) · [SEG](https://doi.org/10.1016/0097-8485(93)85006-X) · [SDUST](https://doi.org/10.1089/cmb.2006.13.1028) · Public Domain / MIT · [fastbio](tools/blastmask-fast/README.md) |
 | [**NCBI BLAST+ (`tblastx`)**](https://blast.ncbi.nlm.nih.gov/) (2.9.0, 6-frame translated DNA search) | Stephen F. Altschul, Christiam Camacho, Thomas L. Madden, Alejandro A. Schäffer et al. (NCBI) | [Code](https://blast.ncbi.nlm.nih.gov/) · [Paper](https://doi.org/10.1186/1471-2105-10-421) · Public Domain / MIT · [fastbio](tools/tblastx-fast/README.md) |
+| [**NCBI BLAST+ (`windowmasker`)**](https://blast.ncbi.nlm.nih.gov/) (2.9.0, genome repeat masking) | Aleksandr Morgulis, E. Michael Gertz, Alejandro A. Schäffer & Richa Agarwala (NCBI) | [Code](https://blast.ncbi.nlm.nih.gov/) · [Paper](https://doi.org/10.1093/bioinformatics/bti774) · Public Domain / MIT · [fastbio](tools/windowmasker-fast/README.md) |
+| [**NCBI BLAST+ (`rpsblast`/`rpstblastn`/`makeprofiledb`)**](https://blast.ncbi.nlm.nih.gov/) (2.9.0, conserved domain PSSM search) | Aron Marchler-Bauer, Stephen F. Altschul, Christiam Camacho, Thomas L. Madden, Alejandro A. Schäffer et al. (NCBI) | [Code](https://blast.ncbi.nlm.nih.gov/) · [Paper](https://doi.org/10.1186/1471-2105-10-421) · Public Domain / MIT · [fastbio](tools/rpsblast-fast/README.md) |
+| [**CDBFASTA / CDBYANK**](https://github.com/gpertea/cdbfasta) (v0.99 / v0.981, FASTA/FASTQ random-access indexing) | Geo Pertea (JHU / TIGR) | [Code](https://github.com/gpertea/cdbfasta) · Artistic / Clean-room MIT · [fastbio](tools/cdbfasta-fast/README.md) |
+| [**NCBI BLAST+ (`makeblastdb`/`blastdbcmd`)**](https://blast.ncbi.nlm.nih.gov/) (2.9.0, BLAST database builder & extractor) | Christiam Camacho, George Coulouris, Vahram Avagyan, Ning Ma, Jason Papadopoulos, Kevin Bealer & Thomas L. Madden (NCBI) | [Code](https://blast.ncbi.nlm.nih.gov/) · [Paper](https://doi.org/10.1186/1471-2105-10-421) · Public Domain / MIT · [fastbio](tools/makeblastdb-fast/README.md) |
 
 ---
 
@@ -1236,7 +1300,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 ```bash
 ./scripts/build_all.sh
-./dist/bin/fastbio list     # List all 88 registered tools
+./dist/bin/fastbio list     # List all 92 registered tools
 ./dist/bin/fastbio bench    # Print benchmark table
 ./dist/bin/fastbio info     # Inspect local CPU SIMD ISAs & NVIDIA GPUs
 ./dist/bin/fastbio doctor   # Verify toolchain and shared library health

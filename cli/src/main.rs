@@ -2038,6 +2038,94 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "GPU L40 / A5000 (q20 x 38Mb genome)", throughput: "2.29s / 2.53s", speedup: "9.37x / 8.48x vs 1t", parity: "12-way byte-exact", vram: "226-448 MiB" },
         ],
     },
+    ToolSpec {
+        name: "windowmasker-fast",
+        bin: "windowmasker-fast",
+        alias: "windowmasker",
+        dir: "tools/windowmasker-fast",
+        cuda_so: "libwindowmasker_fast_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "NCBI BLAST+ 2.9.0 (windowmasker -mk_counts / -ustat / -dust / -convert)",
+        summary: "Clean-room std-only Rust + C11 AVX-512/AVX2 + dual CUDA 13/12 genome repeat masker (CPU default)",
+        peak_throughput: "111M metagenome Pass 2 in 0.56s CPU / Pass 1 in 0.80s CPU / 0.77s A5000",
+        peak_speedup: "74.8x Pass 2 / 52.4x Pass 1 CPU 16t | 54.4x A5000 Pass 1 (beats 16t CPU!)",
+        exact_parity: "100.00% BYTE-EXACT (diff=0) vs BLAST+ 2.9.0 across 5 genomes + bidir interop + CPU==GPU",
+        vram: "0.00 GiB CPU default / 0.58 GiB VRAM (--device gpu)",
+        weights_hint: "No weights required",
+        cache_subdir: "windowmasker-fast",
+        example_cmd: "fastbio windowmasker -mk_counts -in genome.fna -out counts.obinary -sformat obinary",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC 16t (111M Pass 2 / Pass 1)", throughput: "0.56s / 0.80s", speedup: "74.8x / 52.4x", parity: "100.00% byte-exact", vram: "0.00 GiB" },
+            BenchRow { backend: "GPU A5000 / L40 (111M Pass 1 / Pass 2)", throughput: "0.77s / 1.16s", speedup: "54.4x / 36.1x", parity: "Stock==CPU==GPU", vram: "584 MiB" },
+        ],
+    },
+    ToolSpec {
+        name: "rpsblast-fast",
+        bin: "rpsblast-fast",
+        alias: "rpsblast",
+        dir: "tools/rpsblast-fast",
+        cuda_so: "librpsblast_fast_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "NCBI BLAST+ 2.9.0 (rpsblast, rpstblastn 6-frame, and makeprofiledb)",
+        summary: "Clean-room std-only Rust + C11 AVX-512/AVX2 + dual CUDA 13/12 CDD/PSSM search & DB builder (CPU default)",
+        peak_throughput: "rpsblast 10k x 200 prof in 3.54s CPU / 5.80s L40 | rpstblastn 500 DNA in 0.90s CPU / 1.17s L40",
+        peak_speedup: "15.8x rpsblast / 12.3x rpstblastn CPU 16t | 9.53x L40 / 9.31x A5000 GPU",
+        exact_parity: "97.5-99.2% recall (r=0.996-1.0), makeprofiledb->stock 100% byte-exact, CPU==CU13==CU12",
+        vram: "0.00 GiB CPU default / 0.33-0.58 GiB VRAM (--device gpu)",
+        weights_hint: "No weights required (reads stock NCBI RPS DBs directly)",
+        cache_subdir: "rpsblast-fast",
+        example_cmd: "fastbio rpsblast -query proteins.faa -db Cdd -evalue 1e-5 -outfmt 6 -num_threads 16",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC 16t (10k rpsblast / rpstblastn)", throughput: "3.54s / 0.90s", speedup: "15.6x / 12.3x", parity: "97.5-99.2% rec", vram: "0.00 GiB" },
+            BenchRow { backend: "GPU L40 / A5000 (10k / rpstblastn)", throughput: "5.80s / 1.17s", speedup: "9.53x / 9.47x", parity: "100% SHA-256==CPU", vram: "326-576 MiB" },
+        ],
+    },
+    ToolSpec {
+        name: "cdbfasta-fast",
+        bin: "cdbfasta-fast",
+        alias: "cdbfasta",
+        dir: "tools/cdbfasta-fast",
+        cuda_so: "libcdbfasta_fast_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "CDBFASTA v0.99 & CDBYANK v0.981 (FASTA/FASTQ random-access .cidx indexing)",
+        summary: "Clean-room std-only Rust + C11 AVX-512/AVX2 + dual CUDA 13/12 cdbfasta/cdbyank drop-in (CPU default)",
+        peak_throughput: "SwissProt 3M keys (-m) in 0.52s CPU | 575k in 0.14s | 2M FASTQ in 0.50s CPU / 0.94s L40",
+        peak_speedup: "40.6x SwissProt -m / 12.0x 575k / 6.7x 2M FASTQ CPU 16t | 3.6x L40 / 3.3x A5000 GPU",
+        exact_parity: "100.00% BIT-EXACT .cidx & cdbyank (diff=0) + bidir stock interop + Stock==CPU==GPU",
+        vram: "0.00 GiB CPU default / 0.34 GiB VRAM (--device gpu)",
+        weights_hint: "No weights required",
+        cache_subdir: "cdbfasta-fast",
+        example_cmd: "fastbio cdbfasta -m swissprot.faa",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC 16t (3M -m / 575k / 2M FQ)", throughput: "0.52s / 0.14s / 0.50s", speedup: "40.6x / 12.0x / 6.7x", parity: "100.00% bit-exact", vram: "0.00 GiB" },
+            BenchRow { backend: "GPU L40 / A5000 (2M FQ / 575k)", throughput: "0.94s / 0.56s", speedup: "3.6x / 3.0x", parity: "Stock==CPU==GPU", vram: "340 MiB" },
+        ],
+    },
+    ToolSpec {
+        name: "makeblastdb-fast",
+        bin: "makeblastdb-fast",
+        alias: "makeblastdb",
+        dir: "tools/makeblastdb-fast",
+        cuda_so: "libmakeblastdb_fast_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "NCBI BLAST+ 2.9.0 (makeblastdb & blastdbcmd v4/v5 binary database toolkit)",
+        summary: "Clean-room std-only Rust + C11 AVX-512/AVX2 + dual CUDA 13/12 BLAST DB builder & extractor (CPU default)",
+        peak_throughput: "makeblastdb 575k SwissProt in 0.63s CPU / 1.01s A5000 | blastdbcmd 200k batch in 0.17s CPU",
+        peak_speedup: "17.5x makeblastdb / 31.4x blastdbcmd 200k CPU 16t | 10.9x A5000 / 8.5x L40 GPU",
+        exact_parity: "100.00% BIT-EXACT .phr/.psq & ISAM, stock blastp/blastn diff=0, 100% CPU==CU13==CU12",
+        vram: "0.00 GiB CPU default / 0.67-0.89 GiB VRAM (--device gpu)",
+        weights_hint: "No weights required",
+        cache_subdir: "makeblastdb-fast",
+        example_cmd: "fastbio makeblastdb -in swissprot.faa -dbtype prot -parse_seqids -out swissprot_db",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC 16t (575k mkdb / 200k dbcmd)", throughput: "0.63s / 0.17s", speedup: "17.5x / 31.4x", parity: "100.00% bit-exact", vram: "0.00 GiB" },
+            BenchRow { backend: "GPU A5000 / L40 (575k mkdb / dbcmd)", throughput: "1.01s / 1.20s", speedup: "10.9x / 8.3x", parity: "Stock==CPU==GPU", vram: "670-892 MiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
@@ -2697,7 +2785,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 88);
+        assert_eq!(TOOLS.len(), 92);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -2787,6 +2875,10 @@ mod tests {
             ("dialignt", "dialignt-fast"),
             ("blastmask", "blastmask-fast"),
             ("tblastx", "tblastx-fast"),
+            ("windowmasker", "windowmasker-fast"),
+            ("rpsblast", "rpsblast-fast"),
+            ("cdbfasta", "cdbfasta-fast"),
+            ("makeblastdb", "makeblastdb-fast"),
         ] {
             assert_eq!(find_tool(alias).unwrap().name, full);
             assert_eq!(find_tool(full).unwrap().alias, alias);

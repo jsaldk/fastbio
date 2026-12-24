@@ -32,6 +32,7 @@ ALL_TOOLS=(
   raxml-fast metabat2-fast minced-fast pilercr-fast pear-fast fasta3-fast
   jellyfish-fast ccmpred-fast trnascan-fast hbplus-fast
   msms-fast kmc-fast dialignt-fast blastmask-fast tblastx-fast
+  windowmasker-fast rpsblast-fast cdbfasta-fast makeblastdb-fast
 )
 
 usage() {
@@ -130,7 +131,11 @@ Tools (short alias or full name, ordered by popularity):
   dialignt | dialign-t | dialignt-fast  DIALIGN-T v0.2.2 segment-based protein & DNA MSA (SIMD + CUDA 13/12)
   blastmask | segmasker | dustmasker | blastmask-fast  BLAST+ 2.9.0 exact segmasker & dustmasker (SIMD + CUDA 13/12)
   tblastx | tblastx-fast       NCBI BLAST+ 2.9.0 6-frame translated DNA tblastx search (SIMD + CUDA 13/12)
-  all                          Install all 88 tools
+  windowmasker | windowmasker-fast  NCBI BLAST+ 2.9.0 exact genome repeat windowmasker (SIMD + CUDA 13/12)
+  rpsblast | rpstblastn | makeprofiledb | rpsblast-fast  NCBI BLAST+ 2.9.0 CDD/PSSM search & DB builder (SIMD + CUDA 13/12)
+  cdbfasta | cdbyank | cdbfasta-fast  CDBFASTA 0.99 & CDBYANK 0.981 bit-exact .cidx indexing (SIMD + CUDA 13/12)
+  makeblastdb | blastdbcmd | makeblastdb-fast  NCBI BLAST+ 2.9.0 exact DB builder & extractor (SIMD + CUDA 13/12)
+  all                          Install all 92 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -233,6 +238,10 @@ resolve_tool() {
     dialignt|dialign-t|dialignt-fast|dialign-t-fast) echo "dialignt-fast:dialign-t" ;;
     blastmask|segmasker|dustmasker|blastmask-fast|segmasker-fast|dustmasker-fast) echo "blastmask-fast:segmasker,dustmasker" ;;
     tblastx|tblastx-fast)       echo "tblastx-fast:tblastx" ;;
+    windowmasker|windowmasker-fast) echo "windowmasker-fast:windowmasker" ;;
+    rpsblast|rpstblastn|makeprofiledb|rpsblast-fast|rpstblastn-fast|makeprofiledb-fast) echo "rpsblast-fast:rpsblast,rpstblastn,makeprofiledb" ;;
+    cdbfasta|cdbyank|cdbfasta-fast|cdbyank-fast) echo "cdbfasta-fast:cdbfasta,cdbyank" ;;
+    makeblastdb|blastdbcmd|makeblastdb-fast|blastdbcmd-fast) echo "makeblastdb-fast:makeblastdb,blastdbcmd" ;;
     *) echo "" ;;
   esac
 }

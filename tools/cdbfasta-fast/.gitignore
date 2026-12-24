@@ -1,0 +1,5 @@
+/target
+*.cidx
+*.so
+*.o
+*.a
