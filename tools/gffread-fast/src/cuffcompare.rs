@@ -1,13 +1,16 @@
 //! Clean-room Cuffcompare v2.2.1 compatible transcript/intron-chain comparison.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use crate::cli::CuffcompareArgs;
+use crate::fast_hash::{FxHashMap, FxHashSet};
 use crate::gff::{parse_gff, GffOptions, Segment, Strand, Transcript};
 use crate::mmap::MappedBytes;
+
+const IO_BUF_CAP: usize = 1 << 20;
 
 #[derive(Clone, Debug)]
 struct MatchInfo {
@@ -34,13 +37,32 @@ fn exons_overlap(a: &[Segment], b: &[Segment]) -> bool {
     false
 }
 
-#[inline]
-fn intron_coords(tx: &Transcript) -> Vec<(u32, u32)> {
-    let mut v = Vec::with_capacity(tx.exons.len().saturating_sub(1));
-    for w in tx.exons.windows(2) {
-        v.push((w[0].end, w[1].start));
+/// Flat CSR storage for all transcript introns (replaces N tiny heap Vecs).
+struct FlatIntrons {
+    data: Vec<(u32, u32)>,
+    ranges: Vec<(u32, u32)>,
+}
+
+impl FlatIntrons {
+    fn from_txs(txs: &[Transcript]) -> Self {
+        let mut data = Vec::with_capacity(txs.len() * 3);
+        let mut ranges = Vec::with_capacity(txs.len());
+        for tx in txs {
+            let start = data.len() as u32;
+            for w in tx.exons.windows(2) {
+                data.push((w[0].end, w[1].start));
+            }
+            let end = data.len() as u32;
+            ranges.push((start, end));
+        }
+        Self { data, ranges }
     }
-    v
+
+    #[inline]
+    fn get(&self, idx: usize) -> &[(u32, u32)] {
+        let (s, e) = self.ranges[idx];
+        &self.data[s as usize..e as usize]
+    }
 }
 
 #[inline]
@@ -94,14 +116,12 @@ fn classify_pair(q: &Transcript, q_introns: &[(u32, u32)], r: &Transcript, r_int
         || (q.strand == Strand::Minus && r.strand == Strand::Plus);
 
     if same_strand {
-        // Exact intron chain match (or single-exon match within terminal tolerance)
         if !q_introns.is_empty() && q_introns == r_introns {
             return '=';
         }
         if q_introns.is_empty() && r_introns.is_empty() && single_exon_match(q, r, e_tol) {
             return '=';
         }
-        // Contained transcript (all query exons inside reference bounds & subchain)
         if q.start >= r.start.saturating_sub(e_tol) && q.end <= r.end.saturating_add(e_tol) {
             if !q_introns.is_empty() && is_subchain(q_introns, r_introns) {
                 return 'c';
@@ -110,19 +130,15 @@ fn classify_pair(q: &Transcript, q_introns: &[(u32, u32)], r: &Transcript, r_int
                 return 'c';
             }
         }
-        // Multi-exon novel isoform sharing at least one splice junction
         if !q_introns.is_empty() && !r_introns.is_empty() && has_intron_overlap(q_introns, r_introns) {
             return 'j';
         }
-        // Single-exon overlapping reference intron/exon boundary
         if q_introns.is_empty() && !r_introns.is_empty() && exons_overlap(&q.exons, &r.exons) {
             return 'e';
         }
-        // Generic exonic overlap
         if exons_overlap(&q.exons, &r.exons) {
             return 'o';
         }
-        // Fully contained within a reference intron
         if !r_introns.is_empty() && r_introns.iter().any(|&(s, e)| q.start > s && q.end < e) {
             return 'i';
         }
@@ -137,6 +153,7 @@ fn classify_pair(q: &Transcript, q_introns: &[(u32, u32)], r: &Transcript, r_int
     'u'
 }
 
+#[inline]
 fn class_priority(c: char) -> u8 {
     match c {
         '=' => 10,
@@ -155,14 +172,14 @@ fn class_priority(c: char) -> u8 {
 fn cluster_loci(txs: &[Transcript]) -> (Vec<usize>, usize) {
     let mut loci = vec![0usize; txs.len()];
     let mut next_locus = 0usize;
-    let mut by_chr_strand: HashMap<(String, u8), (u32, usize)> = HashMap::new();
+    let mut by_chr_strand: FxHashMap<(usize, u8), (u32, usize)> = FxHashMap::default();
     for (i, tx) in txs.iter().enumerate() {
         let sk = match tx.strand {
             Strand::Plus => 0,
             Strand::Minus => 1,
             Strand::Unstranded => 2,
         };
-        let key = (tx.seqid.clone(), sk);
+        let key = (tx.seqid_idx, sk);
         if let Some((cur_end, cur_loc)) = by_chr_strand.get_mut(&key) {
             if tx.start <= *cur_end {
                 if tx.end > *cur_end {
@@ -179,25 +196,32 @@ fn cluster_loci(txs: &[Transcript]) -> (Vec<usize>, usize) {
     (loci, next_locus)
 }
 
-fn merged_bases(segs: &mut [(u32, u32)]) -> u64 {
-    if segs.is_empty() {
+fn merge_intervals_in_place(v: &mut Vec<(u32, u32)>) -> u64 {
+    if v.is_empty() {
         return 0;
     }
-    segs.sort_unstable();
+    v.sort_unstable();
+    let mut write = 0usize;
+    let (mut cs, mut ce) = v[0];
     let mut total = 0u64;
-    let (mut cs, mut ce) = segs[0];
-    for &(s, e) in &segs[1..] {
+    for i in 1..v.len() {
+        let (s, e) = v[i];
         if s <= ce + 1 {
             if e > ce {
                 ce = e;
             }
         } else {
             total += (ce - cs + 1) as u64;
+            v[write] = (cs, ce);
+            write += 1;
             cs = s;
             ce = e;
         }
     }
     total += (ce - cs + 1) as u64;
+    v[write] = (cs, ce);
+    write += 1;
+    v.truncate(write);
     total
 }
 
@@ -218,28 +242,6 @@ fn overlap_bases(a: &[(u32, u32)], b: &[(u32, u32)]) -> u64 {
         }
     }
     total
-}
-
-fn merge_intervals(mut v: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
-    if v.is_empty() {
-        return v;
-    }
-    v.sort_unstable();
-    let mut out = Vec::with_capacity(v.len());
-    let (mut cs, mut ce) = v[0];
-    for (s, e) in v.into_iter().skip(1) {
-        if s <= ce + 1 {
-            if e > ce {
-                ce = e;
-            }
-        } else {
-            out.push((cs, ce));
-            cs = s;
-            ce = e;
-        }
-    }
-    out.push((cs, ce));
-    out
 }
 
 pub fn run_cuffcompare(args: &CuffcompareArgs, raw_cmdline: &str) -> Result<(), String> {
@@ -287,9 +289,8 @@ pub fn run_cuffcompare(args: &CuffcompareArgs, raw_cmdline: &str) -> Result<(), 
         Vec::new()
     };
 
-    // Index reference transcripts by seqid for fast matching
-    let ref_introns: Vec<Vec<(u32, u32)>> = ref_txs.iter().map(intron_coords).collect();
-    let mut ref_by_chr: HashMap<&str, Vec<usize>> = HashMap::new();
+    let ref_introns = FlatIntrons::from_txs(&ref_txs);
+    let mut ref_by_chr: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
     for (ri, r) in ref_txs.iter().enumerate() {
         ref_by_chr.entry(r.seqid.as_str()).or_default().push(ri);
     }
@@ -304,11 +305,30 @@ pub fn run_cuffcompare(args: &CuffcompareArgs, raw_cmdline: &str) -> Result<(), 
         q_txs.retain(|t| t.exons.len() > 1);
     }
 
-    let q_introns: Vec<Vec<(u32, u32)>> = q_txs.iter().map(intron_coords).collect();
+    let q_introns = FlatIntrons::from_txs(&q_txs);
     let mut matches: Vec<MatchInfo> = Vec::with_capacity(q_txs.len());
     let mut ref_hit_map: BTreeMap<usize, Vec<(char, String, String)>> = BTreeMap::new();
     let mut matched_intron_chains = 0usize;
 
+    // Per-chromosome O(N_q + N_r) active sweep window (both q_txs and ref_txs are sorted by start).
+    struct SweepState<'a> {
+        cands: &'a [usize],
+        cursor: usize,
+        active: Vec<usize>,
+    }
+    let mut sweeps: FxHashMap<&str, SweepState<'_>> = FxHashMap::default();
+    for (&chr, cands) in &ref_by_chr {
+        sweeps.insert(
+            chr,
+            SweepState {
+                cands: cands.as_slice(),
+                cursor: 0,
+                active: Vec::with_capacity(32),
+            },
+        );
+    }
+
+    let e_tol = args.exon_tol;
     for (qi, q) in q_txs.iter().enumerate() {
         let mut best_prio = 0u8;
         let mut best = MatchInfo {
@@ -318,16 +338,25 @@ pub fn run_cuffcompare(args: &CuffcompareArgs, raw_cmdline: &str) -> Result<(), 
             ref_id: "-".into(),
             ref_match_len: 0,
         };
-        if let Some(cands) = ref_by_chr.get(q.seqid.as_str()) {
-            for &ri in cands {
-                let r = &ref_txs[ri];
-                if r.end + args.exon_tol < q.start {
-                    continue;
-                }
-                if r.start > q.end + args.exon_tol {
+        let qi_slice = q_introns.get(qi);
+        if let Some(st) = sweeps.get_mut(q.seqid.as_str()) {
+            let q_hi = q.end.saturating_add(e_tol);
+            while st.cursor < st.cands.len() {
+                let ri = st.cands[st.cursor];
+                if ref_txs[ri].start <= q_hi {
+                    if ref_txs[ri].end.saturating_add(e_tol) >= q.start {
+                        st.active.push(ri);
+                    }
+                    st.cursor += 1;
+                } else {
                     break;
                 }
-                let cc = classify_pair(q, &q_introns[qi], r, &ref_introns[ri], args.exon_tol);
+            }
+            st.active.retain(|&ri| ref_txs[ri].end.saturating_add(e_tol) >= q.start);
+
+            for &ri in &st.active {
+                let r = &ref_txs[ri];
+                let cc = classify_pair(q, qi_slice, r, ref_introns.get(ri), e_tol);
                 let pr = class_priority(cc);
                 if pr > best_prio {
                     best_prio = pr;
@@ -344,7 +373,7 @@ pub fn run_cuffcompare(args: &CuffcompareArgs, raw_cmdline: &str) -> Result<(), 
                 }
             }
         }
-        if best.class_code == '=' && !q_introns[qi].is_empty() {
+        if best.class_code == '=' && !qi_slice.is_empty() {
             matched_intron_chains += 1;
         }
         if let Some(ri) = best.ref_idx {
@@ -371,14 +400,17 @@ pub fn run_cuffcompare(args: &CuffcompareArgs, raw_cmdline: &str) -> Result<(), 
         .unwrap_or_else(|| prefix.clone());
     let input_dir = Path::new(first_input).parent();
 
-    // .tmap and .refmap (unless -T): stock cuffcompare writes <input_dir>/<prefix_base>.<input_base>.{tmap,refmap}
+    // .tmap and .refmap (unless -T)
     if !args.no_tmap_refmap {
         let sidecar_prefix = match input_dir {
             Some(d) if !d.as_os_str().is_empty() => format!("{}/{}.{}", d.display(), prefix_base, base_name),
             _ => format!("{prefix_base}.{base_name}"),
         };
         let tmap_path = format!("{sidecar_prefix}.tmap");
-        let mut tw = BufWriter::new(File::create(&tmap_path).map_err(|e| format!("create {tmap_path}: {e}"))?);
+        let mut tw = BufWriter::with_capacity(
+            IO_BUF_CAP,
+            File::create(&tmap_path).map_err(|e| format!("create {tmap_path}: {e}"))?,
+        );
         writeln!(
             tw,
             "ref_gene_id\tref_id\tclass_code\tcuff_gene_id\tcuff_id\tFMI\tFPKM\tFPKM_conf_lo\tFPKM_conf_hi\tcov\tlen\tmajor_iso_id\tref_match_len"
@@ -408,7 +440,10 @@ pub fn run_cuffcompare(args: &CuffcompareArgs, raw_cmdline: &str) -> Result<(), 
         }
 
         let refmap_path = format!("{sidecar_prefix}.refmap");
-        let mut rw = BufWriter::new(File::create(&refmap_path).map_err(|e| format!("create {refmap_path}: {e}"))?);
+        let mut rw = BufWriter::with_capacity(
+            IO_BUF_CAP,
+            File::create(&refmap_path).map_err(|e| format!("create {refmap_path}: {e}"))?,
+        );
         writeln!(rw, "ref_gene_id\tref_id\tclass_code\tcuff_id_list").map_err(|e| e.to_string())?;
         for (ri, hits) in &ref_hit_map {
             let r = &ref_txs[*ri];
@@ -421,7 +456,10 @@ pub fn run_cuffcompare(args: &CuffcompareArgs, raw_cmdline: &str) -> Result<(), 
 
     // .tracking
     let tracking_path = format!("{prefix}.tracking");
-    let mut trw = BufWriter::new(File::create(&tracking_path).map_err(|e| format!("create {tracking_path}: {e}"))?);
+    let mut trw = BufWriter::with_capacity(
+        IO_BUF_CAP,
+        File::create(&tracking_path).map_err(|e| format!("create {tracking_path}: {e}"))?,
+    );
     for (qi, q) in q_txs.iter().enumerate() {
         let m = &matches[qi];
         let qg = q.display_gene().unwrap_or(&q.id);
@@ -449,14 +487,25 @@ pub fn run_cuffcompare(args: &CuffcompareArgs, raw_cmdline: &str) -> Result<(), 
         .map_err(|e| e.to_string())?;
     }
 
-    // .loci
+    // .loci (direct Vec indexed by locus id instead of BTreeMap)
     let loci_path = format!("{prefix}.loci");
-    let mut lw = BufWriter::new(File::create(&loci_path).map_err(|e| format!("create {loci_path}: {e}"))?);
-    let mut locus_members: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut lw = BufWriter::with_capacity(
+        IO_BUF_CAP,
+        File::create(&loci_path).map_err(|e| format!("create {loci_path}: {e}"))?,
+    );
+    let mut locus_members: Vec<Vec<usize>> = vec![Vec::new(); n_q_loci + 1];
     for (qi, &lid) in q_loci.iter().enumerate() {
-        locus_members.entry(lid).or_default().push(qi);
+        locus_members[lid].push(qi);
     }
-    for (lid, idxs) in &locus_members {
+    let mut multi_loci = 0usize;
+    for lid in 1..=n_q_loci {
+        let idxs = &locus_members[lid];
+        if idxs.is_empty() {
+            continue;
+        }
+        if idxs.len() > 1 {
+            multi_loci += 1;
+        }
         let q0 = &q_txs[idxs[0]];
         let l_start = idxs.iter().map(|&i| q_txs[i].start).min().unwrap_or(q0.start);
         let l_end = idxs.iter().map(|&i| q_txs[i].end).max().unwrap_or(q0.end);
@@ -488,7 +537,10 @@ pub fn run_cuffcompare(args: &CuffcompareArgs, raw_cmdline: &str) -> Result<(), 
 
     // .combined.gtf
     let comb_path = format!("{prefix}.combined.gtf");
-    let mut cw = BufWriter::new(File::create(&comb_path).map_err(|e| format!("create {comb_path}: {e}"))?);
+    let mut cw = BufWriter::with_capacity(
+        IO_BUF_CAP,
+        File::create(&comb_path).map_err(|e| format!("create {comb_path}: {e}"))?,
+    );
     for (qi, q) in q_txs.iter().enumerate() {
         let m = &matches[qi];
         if !args.include_contained && m.class_code == 'c' {
@@ -512,33 +564,39 @@ pub fn run_cuffcompare(args: &CuffcompareArgs, raw_cmdline: &str) -> Result<(), 
         }
     }
 
-    // Compute exact Sn / Sp summary statistics
-    let mut r_exons_set: HashSet<(&str, u32, u32)> = HashSet::new();
-    let mut q_exons_set: HashSet<(&str, u32, u32)> = HashSet::new();
-    let mut r_introns_set: HashSet<(&str, u32, u32)> = HashSet::new();
-    let mut q_introns_set: HashSet<(&str, u32, u32)> = HashSet::new();
-    let mut r_bases_chr: HashMap<&str, Vec<(u32, u32)>> = HashMap::new();
-    let mut q_bases_chr: HashMap<&str, Vec<(u32, u32)>> = HashMap::new();
+    // Compute exact Sn / Sp summary statistics with FxHashSet<(seqid_str, u32, u32)> and single-pass interval merge.
+    let mut r_exons_set: FxHashSet<(&str, u32, u32)> = FxHashSet::default();
+    let mut q_exons_set: FxHashSet<(&str, u32, u32)> = FxHashSet::default();
+    let mut r_introns_set: FxHashSet<(&str, u32, u32)> = FxHashSet::default();
+    let mut q_introns_set: FxHashSet<(&str, u32, u32)> = FxHashSet::default();
+    let mut r_bases_chr: FxHashMap<&str, Vec<(u32, u32)>> = FxHashMap::default();
+    let mut q_bases_chr: FxHashMap<&str, Vec<(u32, u32)>> = FxHashMap::default();
     let mut r_multi = 0usize;
     let mut q_multi = 0usize;
 
     for (ri, r) in ref_txs.iter().enumerate() {
-        if r.exons.len() > 1 { r_multi += 1; }
+        if r.exons.len() > 1 {
+            r_multi += 1;
+        }
+        let bvec = r_bases_chr.entry(r.seqid.as_str()).or_default();
         for e in &r.exons {
             r_exons_set.insert((r.seqid.as_str(), e.start, e.end));
-            r_bases_chr.entry(r.seqid.as_str()).or_default().push((e.start, e.end));
+            bvec.push((e.start, e.end));
         }
-        for &iv in &ref_introns[ri] {
+        for &iv in ref_introns.get(ri) {
             r_introns_set.insert((r.seqid.as_str(), iv.0, iv.1));
         }
     }
     for (qi, q) in q_txs.iter().enumerate() {
-        if q.exons.len() > 1 { q_multi += 1; }
+        if q.exons.len() > 1 {
+            q_multi += 1;
+        }
+        let bvec = q_bases_chr.entry(q.seqid.as_str()).or_default();
         for e in &q.exons {
             q_exons_set.insert((q.seqid.as_str(), e.start, e.end));
-            q_bases_chr.entry(q.seqid.as_str()).or_default().push((e.start, e.end));
+            bvec.push((e.start, e.end));
         }
-        for &iv in &q_introns[qi] {
+        for &iv in q_introns.get(qi) {
             q_introns_set.insert((q.seqid.as_str(), iv.0, iv.1));
         }
     }
@@ -550,18 +608,14 @@ pub fn run_cuffcompare(args: &CuffcompareArgs, raw_cmdline: &str) -> Result<(), 
     let mut r_base_total = 0u64;
     let mut q_base_total = 0u64;
     let mut base_ov = 0u64;
-    for (chr, segs) in &r_bases_chr {
-        let mut copy = segs.clone();
-        r_base_total += merged_bases(&mut copy);
-        if let Some(qs) = q_bases_chr.get(chr) {
-            let rm = merge_intervals(segs.clone());
-            let qm = merge_intervals(qs.clone());
-            base_ov += overlap_bases(&rm, &qm);
-        }
+    for segs in q_bases_chr.values_mut() {
+        q_base_total += merge_intervals_in_place(segs);
     }
-    for segs in q_bases_chr.values() {
-        let mut copy = segs.clone();
-        q_base_total += merged_bases(&mut copy);
+    for (chr, segs) in r_bases_chr.iter_mut() {
+        r_base_total += merge_intervals_in_place(segs);
+        if let Some(qs) = q_bases_chr.get(chr) {
+            base_ov += overlap_bases(segs, qs);
+        }
     }
 
     let pct = |num: f64, den: f64| if den > 0.0 { 100.0 * num / den } else { 0.0 };
@@ -585,7 +639,6 @@ pub fn run_cuffcompare(args: &CuffcompareArgs, raw_cmdline: &str) -> Result<(), 
     let loc_sn = pct(matching_loci as f64, n_r_loci as f64);
     let loc_sp = pct(matching_loci as f64, n_q_loci as f64);
 
-    let multi_loci = locus_members.values().filter(|v| v.len() > 1).count();
     let tpl = if n_q_loci > 0 { q_txs.len() as f64 / n_q_loci as f64 } else { 0.0 };
 
     let stats_path = format!("{prefix}.stats");

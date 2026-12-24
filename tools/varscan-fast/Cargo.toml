@@ -1,6 +1,6 @@
 [package]
 name = "varscan-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Clean-room high-performance native drop-in replacement for VarScan 2 (v2.3.7) with C11 AVX-512/AVX2 SIMD and optional dual CUDA 13/12 Driver API acceleration"

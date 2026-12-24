@@ -62,6 +62,7 @@ impl ReadStore {
             raw
         };
         let before = self.n_reads();
+        self.bytes.reserve(data.len() / 2);
         parse_fastx_into(&data, max_rd_len, self)?;
         Ok(self.n_reads() - before)
     }

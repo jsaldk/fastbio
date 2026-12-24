@@ -6,6 +6,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::mmap::MappedBytes;
+use crate::simd;
 
 #[derive(Clone, Debug)]
 pub struct FaRecord {
@@ -116,16 +117,17 @@ fn parse_fasta_into(
     name_to_id: &mut HashMap<String, usize>,
     seqs: &mut Vec<Vec<u8>>,
 ) {
+    let simd_level = simd::SimdLevel::Auto.resolve();
     let mut cur_seq: Vec<u8> = Vec::new();
     let mut in_rec = false;
     let mut pos = 0usize;
     while pos < data.len() {
-        let nl = data[pos..].iter().position(|&b| b == b'\n').unwrap_or(data.len() - pos);
+        let nl = simd::find_newline(&data[pos..], simd_level);
         let mut line = &data[pos..pos + nl];
         if line.ends_with(b"\r") {
             line = &line[..line.len() - 1];
         }
-        pos += nl + 1;
+        pos += if pos + nl < data.len() { nl + 1 } else { nl };
         if line.is_empty() {
             continue;
         }

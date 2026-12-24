@@ -65,42 +65,46 @@ pub fn compact_unitigs(edges: &[(u64, u32)], k: usize) -> Vec<Contig> {
     if edges.is_empty() {
         return Vec::new();
     }
-    let map = FlatEdgeMap::from_sorted_slice(edges);
+    let mut map = FlatEdgeMap::from_sorted_slice(edges);
+    compact_unitigs_with_map(edges, &mut map, k)
+}
+
+fn compact_unitigs_with_map(edges: &[(u64, u32)], map: &mut FlatEdgeMap, k: usize) -> Vec<Contig> {
+    if edges.is_empty() {
+        return Vec::new();
+    }
     let mask_k = kmer_mask(k);
     let mask_e = kmer_mask(k + 1);
-    let mut visited = FlatEdgeMap::with_capacity(edges.len());
 
     let mut unitigs: Vec<Contig> = Vec::new();
 
     for &(ce, _) in edges {
-        if visited.get(ce).is_some() {
+        let Some(ce_cov) = map.mark_visited(ce) else {
             continue;
-        }
+        };
         // Check if this canonical edge starts inside a non-branching path;
         // walk backward in the directed orientation `de = ce` first.
         let mut back_edges: Vec<u64> = Vec::new();
         let cur_e = ce;
-        visited.insert(ce, 1);
-        let mut sum_cov: u64 = map.get(ce).unwrap_or(0) as u64;
+        let mut sum_cov: u64 = ce_cov as u64;
         let mut n_edges: u64 = 1;
 
         let mut start_v = cur_e >> 2;
         loop {
-            let (_out_n, out_d) = out_neighbors(start_v, k, &map, mask_e);
+            let (_out_n, out_d) = out_neighbors(start_v, k, map, mask_e);
             if out_d != 1 {
                 break;
             }
-            let (in_n, in_d) = in_neighbors(start_v, k, &map);
+            let (in_n, in_d) = in_neighbors(start_v, k, map);
             if in_d != 1 {
                 break;
             }
             let pe = in_n[0];
             let pce = canonical_u64(pe, k + 1);
-            if visited.get(pce).is_some() {
+            let Some(pcov) = map.mark_visited(pce) else {
                 break;
-            }
-            visited.insert(pce, 1);
-            sum_cov += map.get(pce).unwrap_or(0) as u64;
+            };
+            sum_cov += pcov as u64;
             n_edges += 1;
             back_edges.push(pe);
             start_v = pe >> 2;
@@ -110,22 +114,20 @@ pub fn compact_unitigs(edges: &[(u64, u32)], k: usize) -> Vec<Contig> {
         let mut fwd_edges: Vec<u64> = Vec::new();
         let mut end_v = ce & mask_k;
         loop {
-            let (in_n, in_d) = in_neighbors(end_v, k, &map);
-            let _ = in_n;
+            let (_in_n, in_d) = in_neighbors(end_v, k, map);
             if in_d != 1 {
                 break;
             }
-            let (out_n, out_d) = out_neighbors(end_v, k, &map, mask_e);
+            let (out_n, out_d) = out_neighbors(end_v, k, map, mask_e);
             if out_d != 1 {
                 break;
             }
             let ne = out_n[0];
             let nce = canonical_u64(ne, k + 1);
-            if visited.get(nce).is_some() {
+            let Some(ncov) = map.mark_visited(nce) else {
                 break;
-            }
-            visited.insert(nce, 1);
-            sum_cov += map.get(nce).unwrap_or(0) as u64;
+            };
+            sum_cov += ncov as u64;
             n_edges += 1;
             fwd_edges.push(ne);
             end_v = ne & mask_k;
@@ -153,6 +155,7 @@ pub fn compact_unitigs(edges: &[(u64, u32)], k: usize) -> Vec<Contig> {
         });
     }
 
+    map.clear_visited_all();
     unitigs.sort_unstable_by(|a, b| b.seq.len().cmp(&a.seq.len()).then_with(|| a.seq.cmp(&b.seq)));
     for (i, c) in unitigs.iter_mut().enumerate() {
         c.id = i + 1;
@@ -229,15 +232,16 @@ pub fn simplify_and_assemble(
     if raw_edges.is_empty() {
         return Vec::new();
     }
-    let orig_map = FlatEdgeMap::from_sorted_slice(raw_edges);
     // On short reads (<= 75 bp), k-mer coverage drops rapidly (e.g. 50 bp at k=31),
     // so cov==1 edges are retained for topology-aware tip/bubble cleaning.
     // On longer reads (>= 100 bp), default -D 1 filters singleton error edges directly.
-    let hard_min_cov = if edge_cov_cutoff == 0 || (edge_cov_cutoff == 1 && avg_read_len > 0 && avg_read_len <= 75) {
-        1
-    } else {
-        edge_cov_cutoff.saturating_add(1).max(1)
-    };
+    let hard_min_cov =
+        if edge_cov_cutoff == 0 || (edge_cov_cutoff == 1 && avg_read_len > 0 && avg_read_len <= 75)
+        {
+            1
+        } else {
+            edge_cov_cutoff.saturating_add(1).max(1)
+        };
 
     let mut cur_edges: Vec<(u64, u32)> = raw_edges
         .iter()
@@ -247,17 +251,20 @@ pub fn simplify_and_assemble(
     if cur_edges.is_empty() {
         cur_edges = raw_edges.to_vec();
     }
+    // Build orig_map from filtered cur_edges (not raw_edges) to avoid storing
+    // millions of discarded singleton error edges.
+    let orig_map = FlatEdgeMap::from_sorted_slice(&cur_edges);
 
     let max_tip_len = 2 * k + 15;
     let max_bubble_len = 2 * k + 35;
 
-    let mut unitigs = compact_unitigs(&cur_edges, k);
+    let mut edge_map = FlatEdgeMap::from_sorted_slice(&cur_edges);
+    let mut unitigs = compact_unitigs_with_map(&cur_edges, &mut edge_map, k);
 
     for _round in 0..4 {
         if unitigs.is_empty() {
             break;
         }
-        let edge_map = FlatEdgeMap::from_sorted_slice(&cur_edges);
         let mask_e = kmer_mask(k + 1);
         let mut keep = vec![true; unitigs.len()];
         let mut removed = 0usize;
@@ -276,24 +283,17 @@ pub fn simplify_and_assemble(
                     let end_dead = e_out == 0 && e_in == 1;
                     let isolated = start_dead && end_dead;
 
-                    if isolated
+                    let drop_iso = isolated
                         && u.seq.len() <= max_iso_len
-                        && u.cov <= (edge_cov_cutoff as f64).max(1.25)
-                    {
-                        keep[i] = false;
-                        removed += 1;
-                    } else if u.seq.len() <= max_tip_len
+                        && u.cov <= (edge_cov_cutoff as f64).max(1.25);
+                    let drop_tip = u.seq.len() <= max_tip_len
                         && ((start_dead && (e_out >= 1 || e_in >= 2))
                             || (end_dead && (s_in >= 1 || s_out >= 2)))
-                    {
-                        // True dead-end tip attached to a branch junction
-                        if u.seq.len() <= 2 * k + 5 && u.cov <= 2.5 {
-                            keep[i] = false;
-                            removed += 1;
-                        } else if u.seq.len() <= k + 20 && u.cov <= 4.0 {
-                            keep[i] = false;
-                            removed += 1;
-                        }
+                        && ((u.seq.len() <= 2 * k + 5 && u.cov <= 2.5)
+                            || (u.seq.len() <= k + 20 && u.cov <= 4.0));
+                    if drop_iso || drop_tip {
+                        keep[i] = false;
+                        removed += 1;
                     }
                 }
             }
@@ -356,7 +356,8 @@ pub fn simplify_and_assemble(
             .filter_map(|(i, u)| if keep[i] { Some(u) } else { None })
             .collect();
         cur_edges = collect_edges_from_unitigs(&surviving, k, &orig_map);
-        unitigs = compact_unitigs(&cur_edges, k);
+        edge_map = FlatEdgeMap::from_sorted_slice(&cur_edges);
+        unitigs = compact_unitigs_with_map(&cur_edges, &mut edge_map, k);
     }
 
     unitigs

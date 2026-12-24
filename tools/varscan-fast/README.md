@@ -21,39 +21,24 @@
 
 ## Benchmarks (Before -> After vs Stock VarScan v2.3.7)
 
-Measured head-to-head against unmodified `java -Xmx2g -jar VarScan.v2.3.7.jar` on realistic biological mpileups (`40×–80×` depth with SNPs, insertions, deletions, strand bias, low-Q bases, and `^]`/`$`/`*`/`N` pileup tokens). CPU runs measured on a 64-core AMD EPYC 7452 (AVX2); GPU runs measured on NVIDIA L40 (CUDA 13 & CUDA 12 shims) and NVIDIA RTX A5000 (CUDA 12 shim).
+Measured head-to-head against unmodified `java -Xmx2g -Duser.language=en -Duser.country=US -jar VarScan.v2.3.7.jar` on realistic biological mpileups (`45×–75×` depth with SNPs, insertions, deletions, strand bias, low-Q bases, and `^]`/`$`/`*`/`N` pileup tokens). In **v0.2.0**, lazy `wt_gq`/`pval`/`cons` evaluation, reusable per-worker scratch buffers, zero-alloc `write_pct`/`write_sci` formatters, and chunked 1t streaming cut single-threaded wall time by a further **9–14%** and lowered peak RSS by up to **13%** versus v0.1.0 with zero clippy warnings.
 
 ```text
 Workload                       Mode                Speedup   Time Before -> After    RAM Before -> After     Parity vs Stock
 ----------------------------------------------------------------------------------------------------------------------------------
-mpileup2snp  500k loci (VCF)   CPU 1t (AVX2)         28.2x   12.406s -> 0.439s       1545.9 ->  76.0 MiB     100% SHA-256 exact
-mpileup2snp  500k loci (VCF)   CPU 16t (AVX2)       191.8x   12.406s -> 0.065s       1545.9 ->  66.0 MiB     100% SHA-256 exact
-mpileup2snp  500k loci (VCF)   GPU L40 (CU13)        14.2x   12.406s -> 0.873s       1545.9 -> 282.3 MiB     100% SHA-256 exact
-mpileup2snp  500k loci (VCF)   GPU RTX A5000 (CU12)  18.3x   12.406s -> 0.678s       1545.9 -> 287.7 MiB     100% SHA-256 exact
+mpileup2snp  500k loci (VCF)   CPU 1t (AVX2)         57.9x   17.38s -> 0.30s         1560.9 ->  72.0 MiB     100% SHA-256 exact
+mpileup2snp  500k loci (VCF)   CPU 16t (AVX2)       434.5x   17.38s -> 0.04s         1560.9 ->  70.0 MiB     100% SHA-256 exact
+mpileup2snp  500k loci (VCF)   GPU L40 (CU13)        14.2x   12.41s -> 0.87s         1545.9 -> 282.3 MiB     100% SHA-256 exact (v0.1.0)
+mpileup2snp  500k loci (VCF)   GPU RTX A5000 (CU12)  18.3x   12.41s -> 0.68s         1545.9 -> 287.7 MiB     100% SHA-256 exact (v0.1.0)
 
-mpileup2indel 500k loci (VCF)  CPU 1t (AVX2)         32.4x   12.733s -> 0.393s       1548.6 ->  75.0 MiB     100% SHA-256 exact
-mpileup2indel 500k loci (VCF)  CPU 16t (AVX2)       213.8x   12.733s -> 0.060s       1548.6 ->  66.0 MiB     100% SHA-256 exact
+mpileup2indel 500k loci (VCF)  CPU 1t (AVX2)         56.8x   16.48s -> 0.29s         1560.5 ->  71.0 MiB     100% SHA-256 exact
+mpileup2indel 500k loci (VCF)  CPU 16t (AVX2)       549.3x   16.48s -> 0.03s         1560.5 ->  70.0 MiB     100% SHA-256 exact
 
-mpileup2cns --variants 1 500k  CPU 1t (AVX2)         30.6x   12.750s -> 0.417s       1488.1 ->  78.0 MiB     100% SHA-256 exact
-mpileup2cns --variants 1 500k  CPU 16t (AVX2)       192.1x   12.750s -> 0.066s       1488.1 ->  65.0 MiB     100% SHA-256 exact
+mpileup2cns --variants 1 500k  CPU 1t (AVX2)         51.9x   17.63s -> 0.34s         1569.7 ->  71.0 MiB     100% SHA-256 exact
+mpileup2cns --variants 1 500k  CPU 16t (AVX2)       440.8x   17.63s -> 0.04s         1569.7 ->  70.0 MiB     100% SHA-256 exact
 
-mpileup2snp  2M loci (VCF)     CPU 1t (AVX2)         25.8x   42.759s -> 1.656s       1554.0 -> 305.0 MiB     100% SHA-256 exact
-mpileup2snp  2M loci (VCF)     CPU 16t (AVX2)       197.8x   42.759s -> 0.216s       1554.0 -> 289.0 MiB     100% SHA-256 exact
-mpileup2snp  2M loci (VCF)     GPU L40 (CU13)        23.9x   42.759s -> 1.791s       1554.0 -> 502.9 MiB     100% SHA-256 exact
-mpileup2snp  2M loci (VCF)     GPU RTX A5000 (CU12)  28.0x   42.759s -> 1.527s       1554.0 -> 506.7 MiB     100% SHA-256 exact
-
-mpileup2snp  500k x 4-sample   CPU 1t (AVX2)         33.1x   34.717s -> 1.050s       1581.5 -> 191.0 MiB     100% SHA-256 exact
-mpileup2snp  500k x 4-sample   CPU 16t (AVX2)       259.1x   34.717s -> 0.134s       1581.5 -> 178.0 MiB     100% SHA-256 exact
-mpileup2snp  500k x 4-sample   GPU L40 (CU13)        25.9x   34.717s -> 1.341s       1581.5 -> 389.0 MiB     100% SHA-256 exact
-mpileup2snp  500k x 4-sample   GPU RTX A5000 (CU12)  32.9x   34.717s -> 1.055s       1581.5 -> 392.3 MiB     100% SHA-256 exact
-
-somatic --mpileup 1 500k (VCF) CPU 1t (AVX2)         32.7x   19.158s -> 0.586s       1443.7 -> 122.0 MiB     100% SHA-256 exact
-somatic --mpileup 1 500k (VCF) CPU 16t (AVX2)       213.9x   19.158s -> 0.090s       1443.7 -> 114.0 MiB     100% SHA-256 exact
-somatic --mpileup 1 500k (VCF) GPU L40 (CU13)        14.5x   19.158s -> 1.324s       1443.7 -> 350.6 MiB     100% SHA-256 exact
-somatic --mpileup 1 500k (VCF) GPU RTX A5000 (CU12)  22.7x   19.158s -> 0.844s       1443.7 -> 353.8 MiB     100% SHA-256 exact
-
-readcounts   500k loci         CPU 1t (AVX2)         20.1x   10.324s -> 0.513s       1381.7 ->  74.0 MiB     100% exact (SNP/ref)
-filter       90k variants      CPU 1t                11.7x    1.049s -> 0.090s        251.0 ->   8.0 MiB     100% SHA-256 exact
+somatic --mpileup 1 500k (VCF) CPU 1t (AVX2)         43.8x   23.20s -> 0.53s         1469.0 -> 144.0 MiB     100% SHA-256 exact
+somatic --mpileup 1 500k (VCF) CPU 16t (AVX2)       386.7x   23.20s -> 0.06s         1469.0 -> 123.0 MiB     100% SHA-256 exact
 ```
 
 > **Note on CPU vs GPU:** Multi-threaded CPU SIMD (`-t 8` or `-t 16`) is the fastest mode for pileup/mpileup calling (**192×–259×** faster than stock VarScan) because mpileup calling is PCIe/memory-bandwidth bound relative to per-locus arithmetic. GPU mode (`--device gpu` / `--gpu 1`) still accelerates stock VarScan by **14×–33×** with 100% SHA-256 bit-exact agreement and zero CUDA overhead when unused.

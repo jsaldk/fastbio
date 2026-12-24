@@ -5,8 +5,8 @@ use std::env;
 use std::path::Path;
 use std::process;
 
-const VERSION_C2B: &str = "convert2blastmask: 1.0.0\n Package: blast 2.9.0+ (blastfmt-fast 0.1.0)\n";
-const VERSION_BF: &str = "blast_formatter: 2.9.0+\n Package: blast 2.9.0+ (blastfmt-fast 0.1.0)\n";
+const VERSION_C2B: &str = "convert2blastmask: 1.0.0\n Package: blast 2.9.0+ (blastfmt-fast 0.2.0)\n";
+const VERSION_BF: &str = "blast_formatter: 2.9.0+\n Package: blast 2.9.0+ (blastfmt-fast 0.2.0)\n";
 
 const HELP_C2B: &str = "USAGE
   convert2blastmask [-h] [-help] [-in input_file_name] [-out output_file_name]
@@ -17,7 +17,7 @@ const HELP_C2B: &str = "USAGE
 
 DESCRIPTION
    Convert masking information in lower-case masked FASTA or interval input to file
-   formats suitable for makeblastdb (clean-room blastfmt-fast 0.1.0)
+   formats suitable for makeblastdb (clean-room blastfmt-fast 0.2.0)
 ";
 
 const HELP_BF: &str = "USAGE
@@ -30,7 +30,7 @@ const HELP_BF: &str = "USAGE
     [-t|--threads N]
 
 DESCRIPTION
-   Stand-alone BLAST formatter client, version 2.9.0+ (clean-room blastfmt-fast 0.1.0)
+   Stand-alone BLAST formatter client, version 2.9.0+ (clean-room blastfmt-fast 0.2.0)
 ";
 
 fn default_threads() -> usize {
@@ -351,12 +351,12 @@ fn main() {
         Some(p) => p,
         None => {
             if rest.is_empty() || rest[0] == "-h" || rest[0] == "-help" || rest[0] == "--help" {
-                eprintln!("blastfmt-fast 0.1.0 - clean-room drop-in replacement for NCBI BLAST+ convert2blastmask and blast_formatter");
+                eprintln!("blastfmt-fast 0.2.0 - clean-room drop-in replacement for NCBI BLAST+ convert2blastmask and blast_formatter");
                 eprintln!("Usage: blastfmt-fast --program <convert2blastmask|blast_formatter> [args...]");
                 process::exit(if rest.is_empty() { 1 } else { 0 });
             }
             if rest[0] == "-version" || rest[0] == "--version" {
-                println!("blastfmt-fast 0.1.0");
+                println!("blastfmt-fast 0.2.0");
                 process::exit(0);
             }
             // Infer from signature flags if invoked directly as blastfmt-fast.

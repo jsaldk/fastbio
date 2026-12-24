@@ -16,21 +16,23 @@ struct LinkKey {
     b_start: bool, // true = 5' end of b, false = 3' end of b
 }
 
+const AMBIG_CONTIG: u32 = u32::MAX;
+
 pub fn build_scaffolds(
     contigs: &[Vec<u8>],
     reads: &ReadLib,
+    n_pe_reads: usize,
     seed_kmer: usize,
     min_pairs: usize,
     min_contig: usize,
 ) -> Vec<Vec<u8>> {
-    if contigs.len() < 2 || reads.num_reads() < 2 || (reads.num_reads() % 2 != 0) {
+    if contigs.len() < 2 || n_pe_reads < 2 || !n_pe_reads.is_multiple_of(2) {
         return contigs.to_vec();
     }
     let sk = seed_kmer.clamp(15, 31);
 
-    // Index unique seed k-mers across contigs.
+    // Index unique seed k-mers across contigs (sentinel AMBIG_CONTIG marks repeats).
     let mut index: FastMap<Kmer, Hit> = FastMap::default();
-    let mut ambig: FastMap<Kmer, ()> = FastMap::default();
     for (ci, seq) in contigs.iter().enumerate() {
         if seq.len() < sk {
             continue;
@@ -41,27 +43,23 @@ pub fn build_scaffolds(
             };
             let rc = fwd.revcomp(sk);
             let (can, is_rev) = fwd.canonical_with_rc(&rc);
-            if ambig.contains_key(&can) {
-                continue;
-            }
-            if index.contains_key(&can) {
-                index.remove(&can);
-                ambig.insert(can, ());
-            } else {
-                index.insert(
-                    can,
-                    Hit {
+            match index.entry(can) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(Hit {
                         contig: ci as u32,
                         pos: pos as u32,
                         rev: is_rev,
-                    },
-                );
+                    });
+                }
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    e.get_mut().contig = AMBIG_CONTIG;
+                }
             }
         }
     }
 
     // Collect concordant insert sizes and cross-contig links.
-    let n_pairs = reads.num_reads() / 2;
+    let n_pairs = n_pe_reads / 2;
     let mut same_inserts: Vec<i64> = Vec::new();
     let mut links: std::collections::BTreeMap<LinkKey, (usize, i64)> =
         std::collections::BTreeMap::new();
@@ -188,11 +186,13 @@ fn map_read(seq: &[u8], sk: usize, index: &FastMap<Kmer, Hit>) -> Option<Hit> {
         let rc = fwd.revcomp(sk);
         let (can, is_rev) = fwd.canonical_with_rc(&rc);
         if let Some(h) = index.get(&can) {
-            return Some(Hit {
-                contig: h.contig,
-                pos: h.pos,
-                rev: h.rev ^ is_rev,
-            });
+            if h.contig != AMBIG_CONTIG {
+                return Some(Hit {
+                    contig: h.contig,
+                    pos: h.pos,
+                    rev: h.rev ^ is_rev,
+                });
+            }
         }
     }
     None

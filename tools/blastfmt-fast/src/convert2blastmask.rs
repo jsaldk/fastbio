@@ -142,70 +142,69 @@ pub fn parse_seq_id(seq_index_1based: u32, header: &[u8], parse_seqids: bool) ->
     if token.is_empty() {
         return ParsedSeqId::LocalId(seq_index_1based);
     }
-    let parts: Vec<&str> = token.split('|').collect();
-    if parts.len() >= 2 {
-        match parts[0].to_ascii_lowercase().as_str() {
-            "lcl" => return ParsedSeqId::LocalStr(parts[1].to_string()),
-            "gi" => {
-                if let Ok(g) = parts[1].parse::<u64>() {
-                    return ParsedSeqId::Gi(g);
-                }
+    let mut parts = [""; 4];
+    let mut nparts = 0usize;
+    for part in token.split('|') {
+        if nparts < parts.len() {
+            parts[nparts] = part;
+        }
+        nparts += 1;
+    }
+    if nparts >= 2 {
+        let tag = parts[0];
+        if tag.eq_ignore_ascii_case("lcl") {
+            return ParsedSeqId::LocalStr(parts[1].to_string());
+        } else if tag.eq_ignore_ascii_case("gi") {
+            if let Ok(g) = parts[1].parse::<u64>() {
+                return ParsedSeqId::Gi(g);
             }
-            "sp" => {
-                let (acc, ver) = split_acc_ver(parts[1]);
-                let name = parts.get(2).filter(|x| !x.is_empty()).map(|x| x.to_string());
-                return ParsedSeqId::SwissProt {
-                    name,
-                    accession: acc,
-                    release: Some("reviewed".to_string()),
-                    version: ver,
-                };
-            }
-            "tr" => {
-                let (acc, ver) = split_acc_ver(parts[1]);
-                let name = parts.get(2).filter(|x| !x.is_empty()).map(|x| x.to_string());
-                return ParsedSeqId::SwissProt {
-                    name,
-                    accession: acc,
-                    release: Some("unreviewed".to_string()),
-                    version: ver,
-                };
-            }
-            "gnl" if parts.len() >= 3 => {
-                return ParsedSeqId::General {
-                    db: parts[1].to_string(),
-                    tag_str: parts[2].to_string(),
-                };
-            }
-            "gb" => {
-                let (acc, ver) = split_acc_ver(parts[1]);
-                return ParsedSeqId::GenBank {
-                    accession: acc,
-                    version: ver,
-                };
-            }
-            "emb" => {
-                let (acc, ver) = split_acc_ver(parts[1]);
-                return ParsedSeqId::Embl {
-                    accession: acc,
-                    version: ver,
-                };
-            }
-            "dbj" => {
-                let (acc, ver) = split_acc_ver(parts[1]);
-                return ParsedSeqId::Ddbj {
-                    accession: acc,
-                    version: ver,
-                };
-            }
-            "ref" => {
-                let (acc, ver) = split_acc_ver(parts[1]);
-                return ParsedSeqId::OtherRef {
-                    accession: acc,
-                    version: ver,
-                };
-            }
-            _ => {}
+        } else if tag.eq_ignore_ascii_case("sp") {
+            let (acc, ver) = split_acc_ver(parts[1]);
+            let name = (nparts >= 3 && !parts[2].is_empty()).then(|| parts[2].to_string());
+            return ParsedSeqId::SwissProt {
+                name,
+                accession: acc,
+                release: Some("reviewed".to_string()),
+                version: ver,
+            };
+        } else if tag.eq_ignore_ascii_case("tr") {
+            let (acc, ver) = split_acc_ver(parts[1]);
+            let name = (nparts >= 3 && !parts[2].is_empty()).then(|| parts[2].to_string());
+            return ParsedSeqId::SwissProt {
+                name,
+                accession: acc,
+                release: Some("unreviewed".to_string()),
+                version: ver,
+            };
+        } else if tag.eq_ignore_ascii_case("gnl") && nparts >= 3 {
+            return ParsedSeqId::General {
+                db: parts[1].to_string(),
+                tag_str: parts[2].to_string(),
+            };
+        } else if tag.eq_ignore_ascii_case("gb") {
+            let (acc, ver) = split_acc_ver(parts[1]);
+            return ParsedSeqId::GenBank {
+                accession: acc,
+                version: ver,
+            };
+        } else if tag.eq_ignore_ascii_case("emb") {
+            let (acc, ver) = split_acc_ver(parts[1]);
+            return ParsedSeqId::Embl {
+                accession: acc,
+                version: ver,
+            };
+        } else if tag.eq_ignore_ascii_case("dbj") {
+            let (acc, ver) = split_acc_ver(parts[1]);
+            return ParsedSeqId::Ddbj {
+                accession: acc,
+                version: ver,
+            };
+        } else if tag.eq_ignore_ascii_case("ref") {
+            let (acc, ver) = split_acc_ver(parts[1]);
+            return ParsedSeqId::OtherRef {
+                accession: acc,
+                version: ver,
+            };
         }
     }
     ParsedSeqId::LocalStr(token.to_string())
@@ -237,13 +236,11 @@ struct SeqSpan {
 fn index_fasta_records(data: &[u8], simd: SimdMode) -> Vec<SeqSpan> {
     let mut spans = Vec::new();
     let len = data.len();
-    let mut i = 0usize;
-    while i < len {
-        let rel = match find_byte(simd, &data[i..], b'>') {
-            Some(r) => r,
-            None => break,
-        };
-        let gt = i + rel;
+    let mut gt = match find_byte(simd, data, b'>') {
+        Some(r) => r,
+        None => return spans,
+    };
+    while gt < len {
         let hdr_start = gt + 1;
         let hdr_nl = find_byte(simd, &data[hdr_start..], b'\n')
             .map(|r| hdr_start + r)
@@ -253,16 +250,16 @@ fn index_fasta_records(data: &[u8], simd: SimdMode) -> Vec<SeqSpan> {
             hdr_end -= 1;
         }
         let body_start = if hdr_nl < len { hdr_nl + 1 } else { len };
-        let body_end = find_byte(simd, &data[body_start..], b'>')
+        let next_gt = find_byte(simd, &data[body_start..], b'>')
             .map(|r| body_start + r)
             .unwrap_or(len);
         spans.push(SeqSpan {
             hdr_start,
             hdr_end,
             body_start,
-            body_end,
+            body_end: next_gt,
         });
-        i = body_end;
+        gt = next_gt;
     }
     spans
 }
@@ -346,18 +343,32 @@ fn parse_interval_file(data: &[u8], parse_seqids: bool) -> Result<Vec<(ParsedSeq
     Ok(seqs)
 }
 
+const DEC_DIGITS_LUT: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
 #[inline]
 fn write_u32_fast(buf: &mut Vec<u8>, mut n: u32) {
     let mut tmp = [0u8; 10];
     let mut pos = 10usize;
-    if n == 0 {
-        buf.push(b'0');
-        return;
+    while n >= 100 {
+        let r = ((n % 100) * 2) as usize;
+        n /= 100;
+        pos -= 2;
+        tmp[pos] = DEC_DIGITS_LUT[r];
+        tmp[pos + 1] = DEC_DIGITS_LUT[r + 1];
     }
-    while n > 0 {
+    if n >= 10 {
+        let r = (n * 2) as usize;
+        pos -= 2;
+        tmp[pos] = DEC_DIGITS_LUT[r];
+        tmp[pos + 1] = DEC_DIGITS_LUT[r + 1];
+    } else {
         pos -= 1;
-        tmp[pos] = b'0' + (n % 10) as u8;
-        n /= 10;
+        tmp[pos] = b'0' + n as u8;
     }
     buf.extend_from_slice(&tmp[pos..]);
 }
@@ -366,32 +377,54 @@ fn write_u32_fast(buf: &mut Vec<u8>, mut n: u32) {
 fn write_u64_fast(buf: &mut Vec<u8>, mut n: u64) {
     let mut tmp = [0u8; 20];
     let mut pos = 20usize;
-    if n == 0 {
-        buf.push(b'0');
-        return;
+    while n >= 100 {
+        let r = ((n % 100) * 2) as usize;
+        n /= 100;
+        pos -= 2;
+        tmp[pos] = DEC_DIGITS_LUT[r];
+        tmp[pos + 1] = DEC_DIGITS_LUT[r + 1];
     }
-    while n > 0 {
+    if n >= 10 {
+        let r = (n * 2) as usize;
+        pos -= 2;
+        tmp[pos] = DEC_DIGITS_LUT[r];
+        tmp[pos + 1] = DEC_DIGITS_LUT[r + 1];
+    } else {
         pos -= 1;
-        tmp[pos] = b'0' + (n % 10) as u8;
-        n /= 10;
+        tmp[pos] = b'0' + n as u8;
     }
     buf.extend_from_slice(&tmp[pos..]);
 }
 
+#[inline]
 fn write_asn1_quoted(buf: &mut Vec<u8>, s: &str) {
     buf.push(b'"');
-    for b in s.bytes() {
-        if b == b'"' {
-            buf.extend_from_slice(b"\"\"");
-        } else {
-            buf.push(b);
+    let bytes = s.as_bytes();
+    if !bytes.contains(&b'"') {
+        buf.extend_from_slice(bytes);
+    } else {
+        for &b in bytes {
+            if b == b'"' {
+                buf.extend_from_slice(b"\"\"");
+            } else {
+                buf.push(b);
+            }
         }
     }
     buf.push(b'"');
 }
 
+#[inline]
 fn write_xml_escaped(buf: &mut Vec<u8>, s: &str) {
-    for b in s.bytes() {
+    let bytes = s.as_bytes();
+    if !bytes
+        .iter()
+        .any(|&b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\''))
+    {
+        buf.extend_from_slice(bytes);
+        return;
+    }
+    for &b in bytes {
         match b {
             b'&' => buf.extend_from_slice(b"&amp;"),
             b'<' => buf.extend_from_slice(b"&lt;"),
@@ -403,7 +436,7 @@ fn write_xml_escaped(buf: &mut Vec<u8>, s: &str) {
     }
 }
 
-fn write_asn1_text_seq_id(buf: &mut Vec<u8>, id: &ParsedSeqId) {
+fn write_asn1_text_seq_id(buf: &mut Vec<u8>, id: &ParsedSeqId, extra: &[u8]) {
     match id {
         ParsedSeqId::LocalId(n) => {
             buf.extend_from_slice(b"local id ");
@@ -424,82 +457,85 @@ fn write_asn1_text_seq_id(buf: &mut Vec<u8>, id: &ParsedSeqId) {
             version,
         } => {
             buf.extend_from_slice(b"swissprot {\n");
-            let mut fields = Vec::new();
+            let mut wrote = false;
             if let Some(n) = name {
-                fields.push(("name", n.as_str(), None));
+                buf.extend_from_slice(extra);
+                buf.extend_from_slice(b"          name ");
+                write_asn1_quoted(buf, n);
+                wrote = true;
             }
-            fields.push(("accession", accession.as_str(), None));
+            if wrote {
+                buf.extend_from_slice(b",\n");
+            }
+            buf.extend_from_slice(extra);
+            buf.extend_from_slice(b"          accession ");
+            write_asn1_quoted(buf, accession);
             if let Some(r) = release {
-                fields.push(("release", r.as_str(), None));
+                buf.extend_from_slice(b",\n");
+                buf.extend_from_slice(extra);
+                buf.extend_from_slice(b"          release ");
+                write_asn1_quoted(buf, r);
             }
             if let Some(v) = version {
-                fields.push(("version", "", Some(*v)));
+                buf.extend_from_slice(b",\n");
+                buf.extend_from_slice(extra);
+                buf.extend_from_slice(b"          version ");
+                write_u32_fast(buf, *v);
             }
-            for (i, (k, sv, nv)) in fields.iter().enumerate() {
-                buf.extend_from_slice(b"          ");
-                buf.extend_from_slice(k.as_bytes());
-                buf.push(b' ');
-                if let Some(v) = nv {
-                    write_u32_fast(buf, *v);
-                } else {
-                    write_asn1_quoted(buf, sv);
-                }
-                if i + 1 < fields.len() {
-                    buf.push(b',');
-                }
-                buf.push(b'\n');
-            }
+            buf.push(b'\n');
+            buf.extend_from_slice(extra);
             buf.extend_from_slice(b"        }");
         }
         ParsedSeqId::GenBank { accession, version } => {
-            write_textseq_id(buf, b"genbank", accession, *version);
+            write_textseq_id(buf, b"genbank", accession, *version, extra);
         }
         ParsedSeqId::Embl { accession, version } => {
-            write_textseq_id(buf, b"embl", accession, *version);
+            write_textseq_id(buf, b"embl", accession, *version, extra);
         }
         ParsedSeqId::Ddbj { accession, version } => {
-            write_textseq_id(buf, b"ddbj", accession, *version);
+            write_textseq_id(buf, b"ddbj", accession, *version, extra);
         }
         ParsedSeqId::OtherRef { accession, version } => {
-            write_textseq_id(buf, b"other", accession, *version);
+            write_textseq_id(buf, b"other", accession, *version, extra);
         }
         ParsedSeqId::General { db, tag_str } => {
-            buf.extend_from_slice(b"general {\n          db ");
+            buf.extend_from_slice(b"general {\n");
+            buf.extend_from_slice(extra);
+            buf.extend_from_slice(b"          db ");
             write_asn1_quoted(buf, db);
-            buf.extend_from_slice(b",\n          tag str ");
+            buf.extend_from_slice(b",\n");
+            buf.extend_from_slice(extra);
+            buf.extend_from_slice(b"          tag str ");
             write_asn1_quoted(buf, tag_str);
-            buf.extend_from_slice(b"\n        }");
+            buf.push(b'\n');
+            buf.extend_from_slice(extra);
+            buf.extend_from_slice(b"        }");
         }
     }
 }
 
-fn write_textseq_id(buf: &mut Vec<u8>, choice: &[u8], accession: &str, version: Option<u32>) {
+fn write_textseq_id(buf: &mut Vec<u8>, choice: &[u8], accession: &str, version: Option<u32>, extra: &[u8]) {
     buf.extend_from_slice(choice);
-    buf.extend_from_slice(b" {\n          accession ");
+    buf.extend_from_slice(b" {\n");
+    buf.extend_from_slice(extra);
+    buf.extend_from_slice(b"          accession ");
     write_asn1_quoted(buf, accession);
     if let Some(v) = version {
-        buf.extend_from_slice(b",\n          version ");
+        buf.extend_from_slice(b",\n");
+        buf.extend_from_slice(extra);
+        buf.extend_from_slice(b"          version ");
         write_u32_fast(buf, v);
     }
-    buf.extend_from_slice(b"\n        }");
+    buf.push(b'\n');
+    buf.extend_from_slice(extra);
+    buf.extend_from_slice(b"        }");
 }
 
+#[inline]
 fn write_asn1_text_seq_id_indented(buf: &mut Vec<u8>, id: &ParsedSeqId, base_indent: &[u8]) {
     // Packed-int items are indented 2 extra spaces relative to single int items.
-    if base_indent.len() == 6 {
-        write_asn1_text_seq_id(buf, id);
-        return;
-    }
-    let mut tmp = Vec::with_capacity(64);
-    write_asn1_text_seq_id(&mut tmp, id);
-    let s = std::str::from_utf8(&tmp).unwrap_or("");
-    for (li, line) in s.split('\n').enumerate() {
-        if li > 0 {
-            buf.push(b'\n');
-            buf.extend_from_slice(b"  ");
-        }
-        buf.extend_from_slice(line.as_bytes());
-    }
+    let extra: &[u8] = if base_indent.len() == 6 { b"" } else { b"  " };
+    write_asn1_text_seq_id(buf, id, extra);
 }
 
 #[inline]
@@ -710,7 +746,7 @@ fn ber_object_id(buf: &mut Vec<u8>, id: &ParsedSeqId) {
             release,
             version,
         } => {
-            ber_ctx_open(buf, 9);
+            ber_ctx_open(buf, 7);
             ber_seq_open(buf);
             if let Some(n) = name {
                 ber_ctx_open(buf, 0);
@@ -736,7 +772,7 @@ fn ber_object_id(buf: &mut Vec<u8>, id: &ParsedSeqId) {
         ParsedSeqId::GenBank { accession, version } => ber_textseq_id(buf, 4, accession, *version),
         ParsedSeqId::Embl { accession, version } => ber_textseq_id(buf, 5, accession, *version),
         ParsedSeqId::Ddbj { accession, version } => ber_textseq_id(buf, 12, accession, *version),
-        ParsedSeqId::OtherRef { accession, version } => ber_textseq_id(buf, 10, accession, *version),
+        ParsedSeqId::OtherRef { accession, version } => ber_textseq_id(buf, 9, accession, *version),
         ParsedSeqId::General { db, tag_str } => {
             ber_ctx_open(buf, 10);
             ber_seq_open(buf);
@@ -838,37 +874,40 @@ fn format_seq_mask_entry(
             buf.extend_from_slice(b"        <Seq-loc>\n");
             if intervals.len() == 1 {
                 let iv = intervals[0];
-                buf.extend_from_slice(b"          <Seq-loc_int>\n");
-                buf.extend_from_slice(b"            <Seq-interval>\n");
-                buf.extend_from_slice(b"              <Seq-interval_from>");
+                buf.extend_from_slice(
+                    b"          <Seq-loc_int>\n            <Seq-interval>\n              <Seq-interval_from>",
+                );
                 write_u32_fast(buf, iv.from);
-                buf.extend_from_slice(b"</Seq-interval_from>\n");
-                buf.extend_from_slice(b"              <Seq-interval_to>");
+                buf.extend_from_slice(b"</Seq-interval_from>\n              <Seq-interval_to>");
                 write_u32_fast(buf, iv.to);
-                buf.extend_from_slice(b"</Seq-interval_to>\n");
-                buf.extend_from_slice(b"              <Seq-interval_id>\n");
+                buf.extend_from_slice(b"</Seq-interval_to>\n              <Seq-interval_id>\n");
                 write_xml_seq_id(buf, id, b"                ");
-                buf.extend_from_slice(b"              </Seq-interval_id>\n");
-                buf.extend_from_slice(b"            </Seq-interval>\n");
-                buf.extend_from_slice(b"          </Seq-loc_int>\n");
+                buf.extend_from_slice(
+                    b"              </Seq-interval_id>\n            </Seq-interval>\n          </Seq-loc_int>\n",
+                );
             } else {
-                buf.extend_from_slice(b"          <Seq-loc_packed-int>\n");
-                buf.extend_from_slice(b"            <Packed-seqint>\n");
+                buf.reserve(intervals.len() * 256);
+                buf.extend_from_slice(b"          <Seq-loc_packed-int>\n            <Packed-seqint>\n");
                 for iv in intervals {
-                    buf.extend_from_slice(b"              <Seq-interval>\n");
-                    buf.extend_from_slice(b"                <Seq-interval_from>");
+                    buf.extend_from_slice(
+                        b"              <Seq-interval>\n                <Seq-interval_from>",
+                    );
                     write_u32_fast(buf, iv.from);
-                    buf.extend_from_slice(b"</Seq-interval_from>\n");
-                    buf.extend_from_slice(b"                <Seq-interval_to>");
+                    buf.extend_from_slice(
+                        b"</Seq-interval_from>\n                <Seq-interval_to>",
+                    );
                     write_u32_fast(buf, iv.to);
-                    buf.extend_from_slice(b"</Seq-interval_to>\n");
-                    buf.extend_from_slice(b"                <Seq-interval_id>\n");
+                    buf.extend_from_slice(
+                        b"</Seq-interval_to>\n                <Seq-interval_id>\n",
+                    );
                     write_xml_seq_id(buf, id, b"                  ");
-                    buf.extend_from_slice(b"                </Seq-interval_id>\n");
-                    buf.extend_from_slice(b"              </Seq-interval>\n");
+                    buf.extend_from_slice(
+                        b"                </Seq-interval_id>\n              </Seq-interval>\n",
+                    );
                 }
-                buf.extend_from_slice(b"            </Packed-seqint>\n");
-                buf.extend_from_slice(b"          </Seq-loc_packed-int>\n");
+                buf.extend_from_slice(
+                    b"            </Packed-seqint>\n          </Seq-loc_packed-int>\n",
+                );
             }
             buf.extend_from_slice(b"        </Seq-loc>\n");
         }
@@ -967,11 +1006,11 @@ pub fn run(opts: &ConvertOpts) -> Result<(), String> {
     let eff_in_format = opts.in_format.unwrap_or_else(|| detect_in_format(data));
 
     let mut out_writer: Box<dyn Write> = if opts.output == "-" {
-        Box::new(BufWriter::with_capacity(1 << 20, io::stdout()))
+        Box::new(BufWriter::with_capacity(4 << 20, io::stdout()))
     } else {
         let f = File::create(&opts.output)
             .map_err(|e| format!("cannot create output '{}': {e}", opts.output))?;
-        Box::new(BufWriter::with_capacity(1 << 20, f))
+        Box::new(BufWriter::with_capacity(4 << 20, f))
     };
 
     if opts.outfmt == MaskOutFmt::Fasta && eff_in_format == MaskInFmt::Fasta {
@@ -1084,80 +1123,76 @@ pub fn run(opts: &ConvertOpts) -> Result<(), String> {
                     out_writer.write_all(&buf).map_err(|e| e.to_string())?;
                 }
             } else {
-                // Parallel scan + pre-format preserving 100% exact input order.
-                let total_bytes = data.len().max(1);
-                let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(n_threads);
-                let mut cur = 0usize;
-                for t in 0..n_threads {
-                    if cur >= n_seqs {
-                        break;
-                    }
-                    let target_end = ((t + 1) * total_bytes) / n_threads;
-                    let mut end = cur + 1;
-                    while end < n_seqs && spans[end].body_end < target_end {
-                        end += 1;
-                    }
-                    if t + 1 == n_threads {
-                        end = n_seqs;
-                    }
-                    ranges.push((cur, end));
-                    cur = end;
-                }
-
+                // Parallel scan + pre-format in bounded waves preserving 100% exact input order.
                 let simd = opts.simd;
                 let outfmt = opts.outfmt;
                 let parse_seqids = opts.parse_seqids;
                 let spans_ref = &spans;
 
-                let results: Vec<(Vec<u8>, bool)> = thread::scope(|scope| {
-                    let handles: Vec<_> = ranges
-                        .iter()
-                        .map(|&(lo, hi)| {
-                            scope.spawn(move || {
-                                let mut ivs = Vec::with_capacity(256);
-                                let mut buf = Vec::with_capacity(64 * 1024);
-                                let mut chunk_first = true;
-                                for i in lo..hi {
-                                    let sp = &spans_ref[i];
-                                    ivs.clear();
-                                    let _ = scan_lower_runs(
-                                        simd,
-                                        &data[sp.body_start..sp.body_end],
-                                        &mut ivs,
-                                    );
-                                    if ivs.is_empty() {
-                                        continue;
-                                    }
-                                    let pid = parse_seq_id(
-                                        (i + 1) as u32,
-                                        &data[sp.hdr_start..sp.hdr_end],
-                                        parse_seqids,
-                                    );
-                                    format_seq_mask_entry(
-                                        &mut buf,
-                                        outfmt,
-                                        &pid,
-                                        &ivs,
-                                        &mut chunk_first,
-                                    );
-                                }
-                                let has_any = !buf.is_empty();
-                                (buf, has_any)
-                            })
-                        })
-                        .collect();
-                    handles.into_iter().map(|h| h.join().unwrap()).collect()
-                });
+                // Process in bounded waves so peak RSS stays low on huge XML outputs.
+                let seqs_per_wave = if outfmt == MaskOutFmt::Xml {
+                    (n_threads * 2048).max(4096)
+                } else {
+                    (n_threads * 8192).max(16384)
+                };
+                let mut wave_start = 0usize;
+                while wave_start < n_seqs {
+                    let wave_end = (wave_start + seqs_per_wave).min(n_seqs);
+                    let wave_len = wave_end - wave_start;
+                    let w_threads = n_threads.min(wave_len);
+                    let chunk_sz = wave_len.div_ceil(w_threads);
 
-                for (buf, has_any) in results {
-                    if !has_any {
-                        continue;
+                    let results: Vec<(Vec<u8>, bool)> = thread::scope(|scope| {
+                        let handles: Vec<_> = (0..w_threads)
+                            .map(|t| {
+                                let lo = wave_start + t * chunk_sz;
+                                let hi = (lo + chunk_sz).min(wave_end);
+                                scope.spawn(move || {
+                                    let mut ivs = Vec::with_capacity(256);
+                                    let mut buf = Vec::with_capacity(64 * 1024);
+                                    let mut chunk_first = true;
+                                    for (i, sp) in spans_ref.iter().enumerate().take(hi).skip(lo) {
+                                        ivs.clear();
+                                        let _ = scan_lower_runs(
+                                            simd,
+                                            &data[sp.body_start..sp.body_end],
+                                            &mut ivs,
+                                        );
+                                        if ivs.is_empty() {
+                                            continue;
+                                        }
+                                        let pid = parse_seq_id(
+                                            (i + 1) as u32,
+                                            &data[sp.hdr_start..sp.hdr_end],
+                                            parse_seqids,
+                                        );
+                                        format_seq_mask_entry(
+                                            &mut buf,
+                                            outfmt,
+                                            &pid,
+                                            &ivs,
+                                            &mut chunk_first,
+                                        );
+                                    }
+                                    let has_any = !buf.is_empty();
+                                    (buf, has_any)
+                                })
+                            })
+                            .collect();
+                        handles.into_iter().map(|h| h.join().unwrap()).collect()
+                    });
+
+                    for (buf, has_any) in results {
+                        if !has_any {
+                            continue;
+                        }
+                        if any_written && opts.outfmt == MaskOutFmt::Asn1Text {
+                            out_writer.write_all(b",\n").map_err(|e| e.to_string())?;
+                        }
+                        out_writer.write_all(&buf).map_err(|e| e.to_string())?;
+                        any_written = true;
                     }
-                    if any_written && opts.outfmt == MaskOutFmt::Asn1Text {
-                        out_writer.write_all(b",\n").map_err(|e| e.to_string())?;
-                    }
-                    out_writer.write_all(&buf).map_err(|e| e.to_string())?;
-                    any_written = true;
+                    wave_start = wave_end;
                 }
             }
         }

@@ -1,7 +1,7 @@
-use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::Mutex;
 
 use crate::cli::DeviceMode;
 use crate::gpu::GpuCtx;
@@ -10,7 +10,7 @@ use crate::scaffold;
 use crate::seqio::{self, ReadLib};
 use crate::simd;
 
-const NUM_SHARDS: usize = 16;
+const NUM_SHARDS: usize = 32;
 
 #[derive(Clone, Debug)]
 pub struct IdbaConfig {
@@ -153,7 +153,7 @@ pub fn run_idba_ud(cfg: &IdbaConfig) -> Result<(), String> {
 
         prev_contigs = unitigs
             .iter()
-            .filter(|u| u.seq.len() >= cur_k + 1)
+            .filter(|u| u.seq.len() > cur_k)
             .map(|u| u.seq.clone())
             .collect();
 
@@ -179,11 +179,7 @@ pub fn run_idba_ud(cfg: &IdbaConfig) -> Result<(), String> {
         cfg.min_contig,
     )?;
 
-    // Build scaffolds using the original short-read library slice.
-    let pe_lib = ReadLib {
-        data: reads.data[..reads.offsets[pe_count]].to_vec(),
-        offsets: reads.offsets[..=pe_count].to_vec(),
-    };
+    // Build scaffolds directly from the original short-read library slice (no copy).
     let final_seqs: Vec<Vec<u8>> = final_unitigs
         .iter()
         .filter(|u| u.seq.len() >= cfg.min_contig)
@@ -191,7 +187,8 @@ pub fn run_idba_ud(cfg: &IdbaConfig) -> Result<(), String> {
         .collect();
     let scaffolds = scaffold::build_scaffolds(
         &final_seqs,
-        &pe_lib,
+        &reads,
+        pe_count,
         cfg.seed_kmer,
         cfg.min_pairs,
         cfg.min_contig,
@@ -216,179 +213,324 @@ pub fn count_edges_cpu(
 ) -> Vec<(Kmer, u32)> {
     let ek = k + 1;
     let n_reads = reads.num_reads();
-    let n_threads = num_threads.max(1).min(64);
+    let n_threads = num_threads.clamp(1, 64);
 
     if ek <= 32 {
-        let mut shards: Vec<FastMap<u64, u32>> = (0..NUM_SHARDS)
-            .map(|_| FastMap::default())
+        let shards: Vec<Mutex<FastMap<u64, u32>>> = (0..NUM_SHARDS)
+            .map(|_| Mutex::new(FastMap::default()))
             .collect();
         if n_threads <= 1 || n_reads < 4096 {
+            let mut local: Vec<FastMap<u64, u32>> =
+                (0..NUM_SHARDS).map(|_| FastMap::default()).collect();
             for ri in 0..n_reads {
-                insert_read_edges_u64(reads.read_slice(ri), ek, &mut shards);
+                insert_read_edges_u64(reads.read_slice(ri), ek, &mut local);
             }
             for s in extra {
-                insert_read_edges_u64(s, ek, &mut shards);
+                insert_read_edges_u64(s, ek, &mut local);
             }
-        } else {
-            let chunk = (n_reads + n_threads - 1) / n_threads;
-            let partials: Vec<Vec<FastMap<u64, u32>>> = std::thread::scope(|sc| {
-                let mut handles = Vec::new();
-                for t in 0..n_threads {
-                    let start = t * chunk;
-                    let end = (start + chunk).min(n_reads);
-                    if start >= end {
-                        continue;
+            return finalize_shards_u64(local, min_count);
+        }
+        let chunk = n_reads.div_ceil(n_threads);
+        std::thread::scope(|sc| {
+            for t in 0..n_threads {
+                let start = t * chunk;
+                let end = (start + chunk).min(n_reads);
+                if start >= end {
+                    continue;
+                }
+                let shards_ref = &shards;
+                sc.spawn(move || {
+                    let mut bufs: Vec<Vec<u64>> =
+                        (0..NUM_SHARDS).map(|_| Vec::with_capacity(1024)).collect();
+                    for ri in start..end {
+                        push_read_edges_u64(reads.read_slice(ri), ek, &mut bufs, shards_ref);
                     }
-                    handles.push(sc.spawn(move || {
-                        let mut local: Vec<FastMap<u64, u32>> =
-                            (0..NUM_SHARDS).map(|_| FastMap::default()).collect();
-                        for ri in start..end {
-                            insert_read_edges_u64(reads.read_slice(ri), ek, &mut local);
+                    for (si, buf) in bufs.iter_mut().enumerate() {
+                        if !buf.is_empty() {
+                            flush_buf_u64(&shards_ref[si], buf);
                         }
-                        local
-                    }));
-                }
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            });
-            for p in partials {
-                for (si, m) in p.into_iter().enumerate() {
-                    let dst = &mut shards[si];
-                    for (key, c) in m {
-                        *dst.entry(key).or_insert(0) += c;
                     }
-                }
+                });
             }
-            for s in extra {
-                insert_read_edges_u64(s, ek, &mut shards);
-            }
+        });
+        let mut owned: Vec<FastMap<u64, u32>> =
+            shards.into_iter().map(|m| m.into_inner().unwrap()).collect();
+        for s in extra {
+            insert_read_edges_u64(s, ek, &mut owned);
         }
-
-        let mut out = Vec::new();
-        for m in shards {
-            for (key, cnt) in m {
-                if cnt >= min_count {
-                    out.push((Kmer { w: [key, 0, 0, 0] }, cnt));
-                }
-            }
-        }
-        out.sort_unstable_by(|a, b| a.0.cmp_words(&b.0));
-        out
+        finalize_shards_u64(owned, min_count)
     } else if ek <= 64 {
-        let mut shards: Vec<FastMap<u128, u32>> = (0..NUM_SHARDS)
-            .map(|_| FastMap::default())
+        let shards: Vec<Mutex<FastMap<u128, u32>>> = (0..NUM_SHARDS)
+            .map(|_| Mutex::new(FastMap::default()))
             .collect();
         if n_threads <= 1 || n_reads < 4096 {
+            let mut local: Vec<FastMap<u128, u32>> =
+                (0..NUM_SHARDS).map(|_| FastMap::default()).collect();
             for ri in 0..n_reads {
-                insert_read_edges_u128(reads.read_slice(ri), ek, &mut shards);
+                insert_read_edges_u128(reads.read_slice(ri), ek, &mut local);
             }
             for s in extra {
-                insert_read_edges_u128(s, ek, &mut shards);
+                insert_read_edges_u128(s, ek, &mut local);
             }
-        } else {
-            let chunk = (n_reads + n_threads - 1) / n_threads;
-            let partials: Vec<Vec<FastMap<u128, u32>>> = std::thread::scope(|sc| {
-                let mut handles = Vec::new();
-                for t in 0..n_threads {
-                    let start = t * chunk;
-                    let end = (start + chunk).min(n_reads);
-                    if start >= end {
-                        continue;
+            return finalize_shards_u128(local, min_count);
+        }
+        let chunk = n_reads.div_ceil(n_threads);
+        std::thread::scope(|sc| {
+            for t in 0..n_threads {
+                let start = t * chunk;
+                let end = (start + chunk).min(n_reads);
+                if start >= end {
+                    continue;
+                }
+                let shards_ref = &shards;
+                sc.spawn(move || {
+                    let mut bufs: Vec<Vec<u128>> =
+                        (0..NUM_SHARDS).map(|_| Vec::with_capacity(512)).collect();
+                    for ri in start..end {
+                        push_read_edges_u128(reads.read_slice(ri), ek, &mut bufs, shards_ref);
                     }
-                    handles.push(sc.spawn(move || {
-                        let mut local: Vec<FastMap<u128, u32>> =
-                            (0..NUM_SHARDS).map(|_| FastMap::default()).collect();
-                        for ri in start..end {
-                            insert_read_edges_u128(reads.read_slice(ri), ek, &mut local);
+                    for (si, buf) in bufs.iter_mut().enumerate() {
+                        if !buf.is_empty() {
+                            flush_buf_u128(&shards_ref[si], buf);
                         }
-                        local
-                    }));
-                }
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            });
-            for p in partials {
-                for (si, m) in p.into_iter().enumerate() {
-                    let dst = &mut shards[si];
-                    for (key, c) in m {
-                        *dst.entry(key).or_insert(0) += c;
                     }
-                }
+                });
             }
-            for s in extra {
-                insert_read_edges_u128(s, ek, &mut shards);
-            }
+        });
+        let mut owned: Vec<FastMap<u128, u32>> =
+            shards.into_iter().map(|m| m.into_inner().unwrap()).collect();
+        for s in extra {
+            insert_read_edges_u128(s, ek, &mut owned);
         }
-
-        let mut out = Vec::new();
-        for m in shards {
-            for (key, cnt) in m {
-                if cnt >= min_count {
-                    out.push((
-                        Kmer {
-                            w: [key as u64, (key >> 64) as u64, 0, 0],
-                        },
-                        cnt,
-                    ));
-                }
-            }
-        }
-        out.sort_unstable_by(|a, b| a.0.cmp_words(&b.0));
-        out
+        finalize_shards_u128(owned, min_count)
     } else {
-        let mut shards: Vec<FastMap<Kmer, u32>> = (0..NUM_SHARDS)
-            .map(|_| FastMap::default())
+        let shards: Vec<Mutex<FastMap<Kmer, u32>>> = (0..NUM_SHARDS)
+            .map(|_| Mutex::new(FastMap::default()))
             .collect();
         if n_threads <= 1 || n_reads < 4096 {
+            let mut local: Vec<FastMap<Kmer, u32>> =
+                (0..NUM_SHARDS).map(|_| FastMap::default()).collect();
             for ri in 0..n_reads {
-                insert_read_edges_kmer(reads.read_slice(ri), ek, &mut shards);
+                insert_read_edges_kmer(reads.read_slice(ri), ek, &mut local);
             }
             for s in extra {
-                insert_read_edges_kmer(s, ek, &mut shards);
+                insert_read_edges_kmer(s, ek, &mut local);
             }
-        } else {
-            let chunk = (n_reads + n_threads - 1) / n_threads;
-            let partials: Vec<Vec<FastMap<Kmer, u32>>> = std::thread::scope(|sc| {
-                let mut handles = Vec::new();
-                for t in 0..n_threads {
-                    let start = t * chunk;
-                    let end = (start + chunk).min(n_reads);
-                    if start >= end {
-                        continue;
+            return finalize_shards_kmer(local, min_count);
+        }
+        let chunk = n_reads.div_ceil(n_threads);
+        std::thread::scope(|sc| {
+            for t in 0..n_threads {
+                let start = t * chunk;
+                let end = (start + chunk).min(n_reads);
+                if start >= end {
+                    continue;
+                }
+                let shards_ref = &shards;
+                sc.spawn(move || {
+                    let mut bufs: Vec<Vec<Kmer>> =
+                        (0..NUM_SHARDS).map(|_| Vec::with_capacity(256)).collect();
+                    for ri in start..end {
+                        push_read_edges_kmer(reads.read_slice(ri), ek, &mut bufs, shards_ref);
                     }
-                    handles.push(sc.spawn(move || {
-                        let mut local: Vec<FastMap<Kmer, u32>> =
-                            (0..NUM_SHARDS).map(|_| FastMap::default()).collect();
-                        for ri in start..end {
-                            insert_read_edges_kmer(reads.read_slice(ri), ek, &mut local);
+                    for (si, buf) in bufs.iter_mut().enumerate() {
+                        if !buf.is_empty() {
+                            flush_buf_kmer(&shards_ref[si], buf);
                         }
-                        local
-                    }));
-                }
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            });
-            for p in partials {
-                for (si, m) in p.into_iter().enumerate() {
-                    let dst = &mut shards[si];
-                    for (key, c) in m {
-                        *dst.entry(key).or_insert(0) += c;
                     }
-                }
+                });
             }
-            for s in extra {
-                insert_read_edges_kmer(s, ek, &mut shards);
-            }
+        });
+        let mut owned: Vec<FastMap<Kmer, u32>> =
+            shards.into_iter().map(|m| m.into_inner().unwrap()).collect();
+        for s in extra {
+            insert_read_edges_kmer(s, ek, &mut owned);
         }
-
-        let mut out = Vec::new();
-        for m in shards {
-            for (key, cnt) in m {
-                if cnt >= min_count {
-                    out.push((key, cnt));
-                }
-            }
-        }
-        out.sort_unstable_by(|a, b| a.0.cmp_words(&b.0));
-        out
+        finalize_shards_kmer(owned, min_count)
     }
+}
+
+#[inline]
+fn flush_buf_u64(shard: &Mutex<FastMap<u64, u32>>, buf: &mut Vec<u64>) {
+    let mut m = shard.lock().unwrap();
+    for key in buf.drain(..) {
+        let e = m.entry(key).or_insert(0);
+        *e = e.saturating_add(1);
+    }
+}
+
+#[inline]
+fn push_read_edges_u64(
+    seq: &[u8],
+    ek: usize,
+    bufs: &mut [Vec<u64>],
+    shards: &[Mutex<FastMap<u64, u32>>],
+) {
+    if seq.len() < ek {
+        return;
+    }
+    let mask = if ek == 32 { u64::MAX } else { (1u64 << (ek * 2)) - 1 };
+    let rc_shift = (ek - 1) * 2;
+    let mut fwd = 0u64;
+    let mut rc = 0u64;
+    let mut valid = 0usize;
+    for &b in seq {
+        if b >= 4 {
+            fwd = 0;
+            rc = 0;
+            valid = 0;
+            continue;
+        }
+        fwd = ((fwd << 2) | b as u64) & mask;
+        rc = (rc >> 2) | ((3u64 - b as u64) << rc_shift);
+        valid += 1;
+        if valid >= ek {
+            let can = fwd.min(rc);
+            let si = ((can >> 5) as usize) & (NUM_SHARDS - 1);
+            let buf = &mut bufs[si];
+            buf.push(can);
+            if buf.len() == buf.capacity() {
+                flush_buf_u64(&shards[si], buf);
+            }
+        }
+    }
+}
+
+fn finalize_shards_u64(shards: Vec<FastMap<u64, u32>>, min_count: u32) -> Vec<(Kmer, u32)> {
+    let total: usize = shards.iter().map(|m| m.len()).sum();
+    let mut out = Vec::with_capacity(total / 2 + 16);
+    for m in shards {
+        for (key, cnt) in m {
+            if cnt >= min_count {
+                out.push((Kmer { w: [key, 0, 0, 0] }, cnt));
+            }
+        }
+    }
+    out.sort_unstable_by(|a, b| a.0.cmp_words(&b.0));
+    out
+}
+
+#[inline]
+fn flush_buf_u128(shard: &Mutex<FastMap<u128, u32>>, buf: &mut Vec<u128>) {
+    let mut m = shard.lock().unwrap();
+    for key in buf.drain(..) {
+        let e = m.entry(key).or_insert(0);
+        *e = e.saturating_add(1);
+    }
+}
+
+#[inline]
+fn push_read_edges_u128(
+    seq: &[u8],
+    ek: usize,
+    bufs: &mut [Vec<u128>],
+    shards: &[Mutex<FastMap<u128, u32>>],
+) {
+    if seq.len() < ek {
+        return;
+    }
+    let mask = if ek == 64 { u128::MAX } else { (1u128 << (ek * 2)) - 1 };
+    let rc_shift = (ek - 1) * 2;
+    let mut fwd = 0u128;
+    let mut rc = 0u128;
+    let mut valid = 0usize;
+    for &b in seq {
+        if b >= 4 {
+            fwd = 0;
+            rc = 0;
+            valid = 0;
+            continue;
+        }
+        fwd = ((fwd << 2) | b as u128) & mask;
+        rc = (rc >> 2) | ((3u128 - b as u128) << rc_shift);
+        valid += 1;
+        if valid >= ek {
+            let can = fwd.min(rc);
+            let si = (((can as u64) >> 5) as usize) & (NUM_SHARDS - 1);
+            let buf = &mut bufs[si];
+            buf.push(can);
+            if buf.len() == buf.capacity() {
+                flush_buf_u128(&shards[si], buf);
+            }
+        }
+    }
+}
+
+fn finalize_shards_u128(shards: Vec<FastMap<u128, u32>>, min_count: u32) -> Vec<(Kmer, u32)> {
+    let total: usize = shards.iter().map(|m| m.len()).sum();
+    let mut out = Vec::with_capacity(total / 2 + 16);
+    for m in shards {
+        for (key, cnt) in m {
+            if cnt >= min_count {
+                out.push((
+                    Kmer {
+                        w: [key as u64, (key >> 64) as u64, 0, 0],
+                    },
+                    cnt,
+                ));
+            }
+        }
+    }
+    out.sort_unstable_by(|a, b| a.0.cmp_words(&b.0));
+    out
+}
+
+#[inline]
+fn flush_buf_kmer(shard: &Mutex<FastMap<Kmer, u32>>, buf: &mut Vec<Kmer>) {
+    let mut m = shard.lock().unwrap();
+    for key in buf.drain(..) {
+        let e = m.entry(key).or_insert(0);
+        *e = e.saturating_add(1);
+    }
+}
+
+#[inline]
+fn push_read_edges_kmer(
+    seq: &[u8],
+    ek: usize,
+    bufs: &mut [Vec<Kmer>],
+    shards: &[Mutex<FastMap<Kmer, u32>>],
+) {
+    if seq.len() < ek {
+        return;
+    }
+    let mut fwd = Kmer::zero();
+    let mut rc = Kmer::zero();
+    let mut valid = 0usize;
+    for &b in seq {
+        if b >= 4 {
+            fwd = Kmer::zero();
+            rc = Kmer::zero();
+            valid = 0;
+            continue;
+        }
+        fwd = fwd.push_right_masked(b, ek);
+        rc = rc.push_left_masked(3u8 - b, ek);
+        valid += 1;
+        if valid >= ek {
+            let (can, _) = fwd.canonical_with_rc(&rc);
+            let si = ((can.w[0] >> 5) as usize) & (NUM_SHARDS - 1);
+            let buf = &mut bufs[si];
+            buf.push(can);
+            if buf.len() == buf.capacity() {
+                flush_buf_kmer(&shards[si], buf);
+            }
+        }
+    }
+}
+
+fn finalize_shards_kmer(shards: Vec<FastMap<Kmer, u32>>, min_count: u32) -> Vec<(Kmer, u32)> {
+    let total: usize = shards.iter().map(|m| m.len()).sum();
+    let mut out = Vec::with_capacity(total / 2 + 16);
+    for m in shards {
+        for (key, cnt) in m {
+            if cnt >= min_count {
+                out.push((key, cnt));
+            }
+        }
+    }
+    out.sort_unstable_by(|a, b| a.0.cmp_words(&b.0));
+    out
 }
 
 #[inline]
@@ -634,17 +776,16 @@ fn prune_relative_coverage(
     min_count: u32,
 ) -> bool {
     let mut to_remove: Vec<(u32, usize)> = Vec::new();
-    for u in 0..nodes.len() {
-        if nodes[u].out_deg() < 2 {
+    for (u, node) in nodes.iter().enumerate() {
+        if node.out_deg() < 2 {
             continue;
         }
-        let max_c = *nodes[u].out_cnt.iter().max().unwrap_or(&0);
+        let max_c = *node.out_cnt.iter().max().unwrap_or(&0);
         if max_c < 8 {
             continue;
         }
         let thresh = (max_c / 8).max(min_count);
-        for b in 0..4 {
-            let c = nodes[u].out_cnt[b];
+        for (b, &c) in node.out_cnt.iter().enumerate() {
             if c > 0 && c < thresh && c <= 16 {
                 to_remove.push((u as u32, b));
             }
@@ -816,20 +957,20 @@ fn extract_canonical_unitigs(k: usize, nodes: &[DbgNode]) -> Vec<AssembledUnitig
         }
     }
 
-    // Canonical deduplication (keep min(seq, rc(seq))).
-    let mut seen: BTreeSet<Vec<u8>> = BTreeSet::new();
-    let mut out: Vec<AssembledUnitig> = Vec::new();
-    for u in raw {
-        let rc = simd::revcomp_2bit(&u.seq);
-        let can = if u.seq <= rc { u.seq } else { rc };
-        if seen.insert(can.clone()) {
-            out.push(AssembledUnitig {
+    // Canonical deduplication via sort + dedup (avoids BTreeSet heap clones).
+    let mut out: Vec<AssembledUnitig> = raw
+        .into_iter()
+        .map(|u| {
+            let rc = simd::revcomp_2bit(&u.seq);
+            let can = if u.seq <= rc { u.seq } else { rc };
+            AssembledUnitig {
                 seq: can,
                 cov_sum: u.cov_sum,
-            });
-        }
-    }
-    out.sort_by(|a, b| b.seq.len().cmp(&a.seq.len()).then_with(|| a.seq.cmp(&b.seq)));
+            }
+        })
+        .collect();
+    out.sort_unstable_by(|a, b| b.seq.len().cmp(&a.seq.len()).then_with(|| a.seq.cmp(&b.seq)));
+    out.dedup_by(|a, b| a.seq == b.seq);
     out
 }
 

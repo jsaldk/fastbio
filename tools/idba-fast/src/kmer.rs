@@ -1,8 +1,15 @@
 /// Fixed 256-bit packed k-mer supporting k up to 128 (4 x u64 little-endian words).
 /// Base 0 lives at bit offset 0..2 of w[0]; the newest pushed base is at bit offset 2*(len-1).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Kmer {
     pub w: [u64; 4],
+}
+
+impl std::hash::Hash for Kmer {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.fast_hash());
+    }
 }
 
 impl Kmer {
@@ -78,14 +85,47 @@ impl Kmer {
 
     #[inline]
     pub fn revcomp(&self, len: usize) -> Self {
-        let mut rc = [0u64; 4];
-        for i in 0..len {
-            let b = (self.w[i >> 5] >> ((i & 31) << 1)) & 3;
-            let cb = 3u64 - b;
-            let dst = len - 1 - i;
-            rc[dst >> 5] |= cb << ((dst & 31) << 1);
+        // Fast word-parallel 2-bit reverse complement across 64-bit words.
+        let full = revcomp_word(self.w[0]);
+        if len <= 32 {
+            let shift = 64 - (len << 1);
+            return Self {
+                w: [full >> shift, 0, 0, 0],
+            };
         }
-        Self { w: rc }
+        let r0 = full;
+        let r1 = revcomp_word(self.w[1]);
+        if len <= 64 {
+            let shift = 128 - (len << 1);
+            let lo = if shift == 0 {
+                r1
+            } else {
+                (r1 >> shift) | (r0 << (64 - shift))
+            };
+            let hi = if shift == 0 { r0 } else { r0 >> shift };
+            return Self {
+                w: [lo, hi, 0, 0],
+            };
+        }
+        let r2 = revcomp_word(self.w[2]);
+        let r3 = revcomp_word(self.w[3]);
+        // Reversed 256-bit value is [r3, r2, r1, r0] (LSB..MSB); shift right by (256 - 2*len).
+        let bit_shift = 256 - (len << 1);
+        let ws = bit_shift >> 6;
+        let bs = bit_shift & 63;
+        let src = [r3, r2, r1, r0];
+        let mut out = [0u64; 4];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let idx = i + ws;
+            if idx < 4 {
+                let mut v = src[idx] >> bs;
+                if bs > 0 && idx + 1 < 4 {
+                    v |= src[idx + 1] << (64 - bs);
+                }
+                *slot = v;
+            }
+        }
+        Self { w: out }
     }
 
     #[inline]
@@ -187,10 +227,19 @@ pub fn mask_in_place(w: &mut [u64; 4], len: usize) {
         } else {
             w[full] &= (1u64 << (rem << 1)) - 1;
         }
-        for i in (full + 1)..4 {
-            w[i] = 0;
+        for slot in w.iter_mut().skip(full + 1) {
+            *slot = 0;
         }
     }
+}
+
+/// Reverse-complement all 32 packed 2-bit bases in a single 64-bit word.
+#[inline]
+pub fn revcomp_word(mut x: u64) -> u64 {
+    x = !x;
+    x = ((x & 0x3333_3333_3333_3333) << 2) | ((x >> 2) & 0x3333_3333_3333_3333);
+    x = ((x & 0x0F0F_0F0F_0F0F_0F0F) << 4) | ((x >> 4) & 0x0F0F_0F0F_0F0F_0F0F);
+    x.swap_bytes()
 }
 
 #[inline]

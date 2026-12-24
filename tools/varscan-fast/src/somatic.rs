@@ -126,16 +126,17 @@ impl SomaticStatus {
 
 fn classify_sample_gt(
     tally: &SampleTally,
-    ref_up: u8,
     min_reads2: u32,
     eff_min_var_freq: f64,
     min_freq_for_hom: f64,
     p_value: f64,
-) -> (GtClass, BestVariant, String) {
+) -> (GtClass, BestVariant) {
     let bv = tally.best_variant();
-    let pval = if bv.reads2 == 0 {
-        1.0
-    } else if tally.indels.is_empty() {
+    if bv.allele == AlleleKind::None || bv.reads2 < min_reads2 || bv.freq < eff_min_var_freq {
+        return (GtClass::Ref, bv);
+    }
+
+    let pval = if tally.indels.is_empty() {
         tally
             .gpu_best_var_pval
             .unwrap_or_else(|| simd::fisher_var_pval(bv.reads1, bv.reads2))
@@ -143,24 +144,20 @@ fn classify_sample_gt(
         simd::fisher_var_pval(bv.reads1, bv.reads2)
     };
 
-    if bv.allele != AlleleKind::None
-        && bv.reads2 >= min_reads2
-        && bv.freq >= eff_min_var_freq
-        && pval <= p_value
-    {
+    if pval <= p_value {
         let is_hom = bv.freq >= min_freq_for_hom;
-        let gt_str = format_gt_string(ref_up, &bv.allele, is_hom);
-        (
-            if is_hom { GtClass::Hom } else { GtClass::Het },
-            bv,
-            gt_str,
-        )
+        (if is_hom { GtClass::Hom } else { GtClass::Het }, bv)
     } else {
-        (GtClass::Ref, bv, (ref_up as char).to_string())
+        (GtClass::Ref, bv)
     }
 }
 
-fn format_gt_string(ref_up: u8, allele: &AlleleKind, is_hom: bool) -> String {
+#[inline]
+fn format_gt_string(gt: GtClass, ref_up: u8, allele: &AlleleKind) -> String {
+    if gt == GtClass::Ref {
+        return (ref_up as char).to_string();
+    }
+    let is_hom = gt == GtClass::Hom;
     match allele {
         AlleleKind::None => (ref_up as char).to_string(),
         AlleleKind::Snp(alt) => {
@@ -214,6 +211,7 @@ fn format_vcf_ref_alt_somatic(ref_up: u8, allele: &AlleleKind, unknown_alt: Opti
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_somatic_pair(
     chrom: &str,
     pos: u32,
@@ -236,17 +234,15 @@ fn evaluate_somatic_pair(
     let eff_norm_vf = cfg.min_var_freq * cfg.normal_purity;
     let eff_tum_vf = cfg.min_var_freq * cfg.tumor_purity;
 
-    let (n_gt_cls, n_best, n_gt_str) = classify_sample_gt(
+    let (n_gt_cls, n_best) = classify_sample_gt(
         norm,
-        ref_up,
         cfg.min_reads2,
         eff_norm_vf,
         cfg.min_freq_for_hom,
         cfg.p_value,
     );
-    let (t_gt_cls, t_best, t_gt_str) = classify_sample_gt(
+    let (t_gt_cls, t_best) = classify_sample_gt(
         tum,
-        ref_up,
         cfg.min_reads2,
         eff_tum_vf,
         cfg.min_freq_for_hom,
@@ -269,8 +265,8 @@ fn evaluate_somatic_pair(
                 &t_ref_only,
                 n_gt_cls,
                 t_gt_cls,
-                &(ref_up as char).to_string(),
-                &(ref_up as char).to_string(),
+                &AlleleKind::None,
+                &AlleleKind::None,
                 SomaticStatus::Reference,
                 1.0,
                 1.0,
@@ -323,8 +319,8 @@ fn evaluate_somatic_pair(
             &t_best,
             n_gt_cls,
             t_gt_cls,
-            &n_gt_str,
-            &t_gt_str,
+            &n_best.allele,
+            &t_best.allele,
             SomaticStatus::Unknown,
             1.0,
             p_right,
@@ -436,8 +432,8 @@ fn evaluate_somatic_pair(
         &t_st,
         n_gt_cls,
         t_gt_cls,
-        &n_gt_str,
-        &t_gt_str,
+        &n_best.allele,
+        &t_best.allele,
         status,
         var_p,
         som_p,
@@ -459,8 +455,8 @@ fn emit_somatic_record(
     t_st: &BestVariant,
     n_gt_cls: GtClass,
     t_gt_cls: GtClass,
-    n_gt_str: &str,
-    t_gt_str: &str,
+    n_allele: &AlleleKind,
+    t_allele: &AlleleKind,
     status: SomaticStatus,
     var_p: f64,
     som_p: f64,
@@ -483,15 +479,24 @@ fn emit_somatic_record(
         } else {
             ""
         };
-        let _ = writeln!(
+        let _ = write!(
             out,
-            "{chrom}\t{pos}\t.\t{vref}\t{valt}\t.\tPASS\tDP={dp}{som_flag};SS={ss};SSC={ssc};GPV={};SPV={}\tGT:GQ:DP:RD:AD:FREQ:DP4\t{}:.:{n_dp}:{}:{}:{}:{},{},{},{}\t{}:.:{t_dp}:{}:{}:{}:{},{},{},{}",
-            stats::format_sci(var_p),
-            stats::format_sci(som_p),
+            "{chrom}\t{pos}\t.\t{vref}\t{valt}\t.\tPASS\tDP={dp}{som_flag};SS={ss};SSC={ssc};GPV=",
+        );
+        stats::write_sci(out, var_p);
+        out.push_str(";SPV=");
+        stats::write_sci(out, som_p);
+        let _ = write!(
+            out,
+            "\tGT:GQ:DP:RD:AD:FREQ:DP4\t{}:.:{n_dp}:{}:{}:",
             vcf_gt(n_gt_cls),
             n_st.reads1,
             n_st.reads2,
-            stats::format_pct(n_st.freq),
+        );
+        stats::write_pct(out, n_st.freq);
+        let _ = write!(
+            out,
+            ":{},{},{},{}\t{}:.:{t_dp}:{}:{}:",
             n_st.reads1_plus,
             n_st.reads1_minus,
             n_st.reads2_plus,
@@ -499,13 +504,19 @@ fn emit_somatic_record(
             vcf_gt(t_gt_cls),
             t_st.reads1,
             t_st.reads2,
-            stats::format_pct(t_st.freq),
+        );
+        stats::write_pct(out, t_st.freq);
+        let _ = writeln!(
+            out,
+            ":{},{},{},{}",
             t_st.reads1_plus,
             t_st.reads1_minus,
             t_st.reads2_plus,
             t_st.reads2_minus,
         );
     } else {
+        let n_gt_str = format_gt_string(n_gt_cls, ref_up, n_allele);
+        let t_gt_str = format_gt_string(t_gt_cls, ref_up, t_allele);
         let var_col = if let Some(u) = unknown_alt {
             u.to_string()
         } else if *allele == AlleleKind::None {
@@ -513,16 +524,21 @@ fn emit_somatic_record(
         } else {
             allele.format_var()
         };
+        let _ = write!(
+            out,
+            "{chrom}\t{pos}\t{}\t{var_col}\t{}\t{}\t",
+            ref_up as char, n_st.reads1, n_st.reads2,
+        );
+        stats::write_pct(out, n_st.freq);
+        let _ = write!(
+            out,
+            "\t{n_gt_str}\t{}\t{}\t",
+            t_st.reads1, t_st.reads2,
+        );
+        stats::write_pct(out, t_st.freq);
         let _ = writeln!(
             out,
-            "{chrom}\t{pos}\t{}\t{var_col}\t{}\t{}\t{}\t{n_gt_str}\t{}\t{}\t{}\t{t_gt_str}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            ref_up as char,
-            n_st.reads1,
-            n_st.reads2,
-            stats::format_pct(n_st.freq),
-            t_st.reads1,
-            t_st.reads2,
-            stats::format_pct(t_st.freq),
+            "\t{t_gt_str}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             status.name(),
             stats::format_java_double(var_p),
             stats::format_java_double(som_p),
@@ -886,6 +902,8 @@ fn run_somatic_mpileup_gpu(
     Ok(summary)
 }
 
+type ChunkSomaticResult = Result<(String, String, SomaticSummary), String>;
+
 pub fn run_somatic_mpileup(
     data: &[u8],
     cfg: &SomaticConfig,
@@ -930,7 +948,7 @@ pub fn run_somatic_mpileup(
     }
 
     let n_chunks = chunks.len();
-    let results: Vec<std::sync::Mutex<Option<Result<(String, String, SomaticSummary), String>>>> =
+    let results: Vec<std::sync::Mutex<Option<ChunkSomaticResult>>> =
         (0..n_chunks).map(|_| std::sync::Mutex::new(None)).collect();
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
     let results_ref = &results;

@@ -47,7 +47,7 @@ fn simd_scan_lower_exact_across_modes() {
 #[test]
 fn simd_find_byte_exact() {
     let data = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\n>header1\n>header2";
-    for &needle in &[b'>', b'\n', b'0', b'Z', b'~'] {
+    for &needle in b">\n0Z~" {
         let ref_pos = find_byte(SimdMode::Scalar, data, needle);
         for mode in [SimdMode::Avx2, SimdMode::Avx512, SimdMode::Auto] {
             assert_eq!(find_byte(mode, data, needle), ref_pos);
@@ -162,5 +162,41 @@ fn convert_interval_autodetect_and_explicit() {
         cuda_lib: None,
     });
     assert!(res.is_err(), "unparseable interval line must fail closed");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn swissprot_asn1_bin_uses_tag_a7() {
+    let dir = std::env::temp_dir().join(format!("blastfmt_sp_ber_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let fa = dir.join("sp.fa");
+    fs::write(&fa, ">sp|P12345.1|TEST_ECOLI desc\nACDEFgHiKLMN\n").unwrap();
+    let out = dir.join("sp.asnb");
+    convert2blastmask::run(&ConvertOpts {
+        input: fa.to_string_lossy().into_owned(),
+        output: out.to_string_lossy().into_owned(),
+        in_format: Some(MaskInFmt::Fasta),
+        outfmt: MaskOutFmt::Asn1Bin,
+        algo: MaskAlgo::Seg,
+        options: "window=12".to_string(),
+        parse_seqids: true,
+        threads: 1,
+        simd: SimdMode::Auto,
+        use_gpu: false,
+        auto_gpu: false,
+        gpu_id: 0,
+        cuda_lib: None,
+    })
+    .unwrap();
+    let bytes = fs::read(&out).unwrap();
+    assert!(
+        bytes.windows(4).any(|w| w == [0xA7, 0x80, 0x30, 0x80]),
+        "SwissProt BER tag must be [7] (0xA7 0x80 0x30 0x80), matching NCBI BLAST+"
+    );
+    assert!(
+        !bytes.windows(4).any(|w| w == [0xA9, 0x80, 0x30, 0x80]),
+        "SwissProt must not be encoded as [9] other (0xA9)"
+    );
     let _ = fs::remove_dir_all(&dir);
 }

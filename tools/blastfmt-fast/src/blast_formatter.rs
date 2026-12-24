@@ -240,16 +240,25 @@ const BLOSUM62: [[i8; 24]; 24] = [
     [-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4, 1],
 ];
 
-fn blosum62_positive(a: u8, b: u8) -> bool {
-    let au = a.to_ascii_uppercase();
-    let bu = b.to_ascii_uppercase();
-    let ia = BLOSUM62_ORDER.iter().position(|&c| c == au);
-    let ib = BLOSUM62_ORDER.iter().position(|&c| c == bu);
-    if let (Some(i), Some(j)) = (ia, ib) {
-        BLOSUM62[i][j] > 0
-    } else {
-        false
+const BLOSUM62_LUT: [u8; 256] = {
+    let mut lut = [255u8; 256];
+    let mut i = 0usize;
+    while i < BLOSUM62_ORDER.len() {
+        let c = BLOSUM62_ORDER[i];
+        lut[c as usize] = i as u8;
+        if c >= b'A' && c <= b'Z' {
+            lut[(c + 32) as usize] = i as u8;
+        }
+        i += 1;
     }
+    lut
+};
+
+#[inline]
+fn blosum62_positive(a: u8, b: u8) -> bool {
+    let i = BLOSUM62_LUT[a as usize] as usize;
+    let j = BLOSUM62_LUT[b as usize] as usize;
+    i < 24 && j < 24 && BLOSUM62[i][j] > 0
 }
 
 fn revcomp_byte(b: u8) -> u8 {
@@ -282,6 +291,7 @@ fn build_hsp_sliced(
     sseq_slice: &[u8],
     s_slice_base: usize,
     is_prot: bool,
+    need_seq: bool,
 ) -> ComputedHsp {
     let nseg = al.lens.len();
     let mut align_len = 0usize;
@@ -311,44 +321,48 @@ fn build_hsp_sliced(
         if qs < 0 {
             gapopen += 1;
             gaps += len;
-            for _ in 0..len {
-                qseq.push(b'-');
+            if need_seq {
+                qseq.resize(qseq.len() + len, b'-');
             }
         } else {
             let q0 = qs as usize;
             let q1 = q0 + len;
             q_min = q_min.min(q0);
             q_max = q_max.max(q1);
-            if q0 < q.seq.len() {
-                qseq.extend_from_slice(&q.seq[q0..q1.min(q.seq.len())]);
-            }
-            while qseq.len() < align_len {
-                qseq.push(b'X');
+            if need_seq {
+                if q0 < q.seq.len() {
+                    qseq.extend_from_slice(&q.seq[q0..q1.min(q.seq.len())]);
+                }
+                if qseq.len() < align_len {
+                    qseq.resize(align_len, b'X');
+                }
             }
         }
 
         if ss < 0 {
             gapopen += 1;
             gaps += len;
-            for _ in 0..len {
-                sseq.push(b'-');
+            if need_seq {
+                sseq.resize(sseq.len() + len, b'-');
             }
         } else {
             let s0 = ss as usize;
             let s1 = s0 + len;
             s_min = s_min.min(s0);
             s_max = s_max.max(s1);
-            let rel0 = s0.saturating_sub(s_slice_base);
-            let rel1 = s1.saturating_sub(s_slice_base).min(sseq_slice.len());
-            if s_minus && rel1 > rel0 {
-                for pos in (rel0..rel1).rev() {
-                    sseq.push(revcomp_byte(sseq_slice[pos]));
+            if need_seq {
+                let rel0 = s0.saturating_sub(s_slice_base);
+                let rel1 = s1.saturating_sub(s_slice_base).min(sseq_slice.len());
+                if s_minus && rel1 > rel0 {
+                    for pos in (rel0..rel1).rev() {
+                        sseq.push(revcomp_byte(sseq_slice[pos]));
+                    }
+                } else if rel1 > rel0 {
+                    sseq.extend_from_slice(&sseq_slice[rel0..rel1]);
                 }
-            } else if rel1 > rel0 {
-                sseq.extend_from_slice(&sseq_slice[rel0..rel1]);
-            }
-            while sseq.len() < align_len {
-                sseq.push(b'X');
+                if sseq.len() < align_len {
+                    sseq.resize(align_len, b'X');
+                }
             }
         }
     }
@@ -372,34 +386,36 @@ fn build_hsp_sliced(
         (0, 0)
     };
 
-    let mut midline = Vec::with_capacity(align_len);
+    let mut midline = Vec::new();
     let mut calc_ident = 0usize;
     let mut btop = String::new();
-    let mut run_match = 0usize;
-
-    for i in 0..align_len {
-        let qc = qseq.get(i).copied().unwrap_or(b' ');
-        let sc = sseq.get(i).copied().unwrap_or(b' ');
-        if qc == sc && qc != b'-' {
-            calc_ident += 1;
-            midline.push(if is_prot { qc } else { b'|' });
-            run_match += 1;
-        } else {
-            if run_match > 0 {
-                btop.push_str(&run_match.to_string());
-                run_match = 0;
-            }
-            btop.push(qc as char);
-            btop.push(sc as char);
-            midline.push(if is_prot && qc != b'-' && sc != b'-' && blosum62_positive(qc, sc) {
-                b'+'
+    if need_seq {
+        midline.reserve(align_len);
+        let mut run_match = 0usize;
+        for i in 0..align_len {
+            let qc = qseq.get(i).copied().unwrap_or(b' ');
+            let sc = sseq.get(i).copied().unwrap_or(b' ');
+            if qc == sc && qc != b'-' {
+                calc_ident += 1;
+                midline.push(if is_prot { qc } else { b'|' });
+                run_match += 1;
             } else {
-                b' '
-            });
+                if run_match > 0 {
+                    btop.push_str(&run_match.to_string());
+                    run_match = 0;
+                }
+                btop.push(qc as char);
+                btop.push(sc as char);
+                midline.push(if is_prot && qc != b'-' && sc != b'-' && blosum62_positive(qc, sc) {
+                    b'+'
+                } else {
+                    b' '
+                });
+            }
         }
-    }
-    if run_match > 0 {
-        btop.push_str(&run_match.to_string());
+        if run_match > 0 {
+            btop.push_str(&run_match.to_string());
+        }
     }
 
     let nident = if al.num_ident > 0 {
@@ -423,7 +439,7 @@ fn build_hsp_sliced(
     } else {
         0.0
     };
-    let q_aligned = if q_min <= q_max { q_max - q_min } else { 0 };
+    let q_aligned = q_max.saturating_sub(q_min);
     let qcovhsp = if q.length > 0 {
         (q_aligned as f64) * 100.0 / (q.length as f64)
     } else {
@@ -470,54 +486,96 @@ fn build_hsp_sliced(
     }
 }
 
-fn format_col(
+fn write_col(
+    out: &mut String,
     col: &str,
     q: &ArchiveQuery,
     al: &ArchiveAlign,
     dbi: &DbSeqInfo,
     hsp: &ComputedHsp,
-) -> String {
+) {
+    use std::fmt::Write as _;
     match col {
-        "qseqid" => q.seqid.clone(),
-        "qgi" => q.gi.to_string(),
-        "qacc" => q.acc.clone(),
-        "qaccver" => q.accver.clone(),
-        "qlen" => q.length.to_string(),
-        "sseqid" => dbi.seqid.clone(),
-        "sallseqid" => dbi.all_seqids.clone(),
-        "sgi" => dbi.gi.to_string(),
-        "sallgi" => dbi.gi.to_string(),
-        "sacc" => dbi.acc.clone(),
-        "saccver" => dbi.accver.clone(),
-        "sallacc" => dbi.all_accs.clone(),
-        "slen" => dbi.length.to_string(),
-        "qstart" => hsp.qstart.to_string(),
-        "qend" => hsp.qend.to_string(),
-        "sstart" => hsp.sstart.to_string(),
-        "send" => hsp.send.to_string(),
-        "qseq" => String::from_utf8_lossy(&hsp.qseq).into_owned(),
-        "sseq" => String::from_utf8_lossy(&hsp.sseq).into_owned(),
-        "evalue" => format_evalue(al.evalue),
-        "bitscore" => format_bitscore(al.bit_score),
-        "score" => al.score.to_string(),
-        "length" => hsp.align_len.to_string(),
-        "pident" => format!("{:.3}", hsp.pident),
-        "nident" => hsp.nident.to_string(),
-        "mismatch" => hsp.mismatch.to_string(),
-        "positive" => hsp.positive.to_string(),
-        "gapopen" => hsp.gapopen.to_string(),
-        "gaps" => hsp.gaps.to_string(),
-        "ppos" => format!("{:.2}", hsp.ppos),
-        "qframe" => hsp.qframe.to_string(),
-        "sframe" => hsp.sframe.to_string(),
-        "frames" => format!("{}/{}", hsp.qframe, hsp.sframe),
-        "btop" => hsp.btop.clone(),
-        "stitle" => dbi.title.clone(),
-        "salltitles" => dbi.all_titles.clone(),
-        "sstrand" => hsp.sstrand.to_string(),
-        "qcovhsp" => format!("{:.0}", hsp.qcovhsp),
-        "qcovs" => format!("{:.0}", hsp.qcovhsp),
-        _ => "N/A".to_string(),
+        "qseqid" => out.push_str(&q.seqid),
+        "qgi" => {
+            let _ = write!(out, "{}", q.gi);
+        }
+        "qacc" => out.push_str(&q.acc),
+        "qaccver" => out.push_str(&q.accver),
+        "qlen" => {
+            let _ = write!(out, "{}", q.length);
+        }
+        "sseqid" => out.push_str(&dbi.seqid),
+        "sallseqid" => out.push_str(&dbi.all_seqids),
+        "sgi" | "sallgi" => {
+            let _ = write!(out, "{}", dbi.gi);
+        }
+        "sacc" => out.push_str(&dbi.acc),
+        "saccver" => out.push_str(&dbi.accver),
+        "sallacc" => out.push_str(&dbi.all_accs),
+        "slen" => {
+            let _ = write!(out, "{}", dbi.length);
+        }
+        "qstart" => {
+            let _ = write!(out, "{}", hsp.qstart);
+        }
+        "qend" => {
+            let _ = write!(out, "{}", hsp.qend);
+        }
+        "sstart" => {
+            let _ = write!(out, "{}", hsp.sstart);
+        }
+        "send" => {
+            let _ = write!(out, "{}", hsp.send);
+        }
+        "qseq" => out.push_str(&String::from_utf8_lossy(&hsp.qseq)),
+        "sseq" => out.push_str(&String::from_utf8_lossy(&hsp.sseq)),
+        "evalue" => out.push_str(&format_evalue(al.evalue)),
+        "bitscore" => out.push_str(&format_bitscore(al.bit_score)),
+        "score" => {
+            let _ = write!(out, "{}", al.score);
+        }
+        "length" => {
+            let _ = write!(out, "{}", hsp.align_len);
+        }
+        "pident" => {
+            let _ = write!(out, "{:.3}", hsp.pident);
+        }
+        "nident" => {
+            let _ = write!(out, "{}", hsp.nident);
+        }
+        "mismatch" => {
+            let _ = write!(out, "{}", hsp.mismatch);
+        }
+        "positive" => {
+            let _ = write!(out, "{}", hsp.positive);
+        }
+        "gapopen" => {
+            let _ = write!(out, "{}", hsp.gapopen);
+        }
+        "gaps" => {
+            let _ = write!(out, "{}", hsp.gaps);
+        }
+        "ppos" => {
+            let _ = write!(out, "{:.2}", hsp.ppos);
+        }
+        "qframe" => {
+            let _ = write!(out, "{}", hsp.qframe);
+        }
+        "sframe" => {
+            let _ = write!(out, "{}", hsp.sframe);
+        }
+        "frames" => {
+            let _ = write!(out, "{}/{}", hsp.qframe, hsp.sframe);
+        }
+        "btop" => out.push_str(&hsp.btop),
+        "stitle" => out.push_str(&dbi.title),
+        "salltitles" => out.push_str(&dbi.all_titles),
+        "sstrand" => out.push_str(hsp.sstrand),
+        "qcovhsp" | "qcovs" => {
+            let _ = write!(out, "{:.0}", hsp.qcovhsp);
+        }
+        _ => out.push_str("N/A"),
     }
 }
 
@@ -533,7 +591,7 @@ fn format_tabular_row(
         if ci > 0 {
             out.push_str(&spec.delim);
         }
-        out.push_str(&format_col(col, q, al, dbi, hsp));
+        write_col(out, col, q, al, dbi, hsp);
     }
     out.push('\n');
 }
@@ -651,7 +709,7 @@ fn format_pairwise_query(
     for (i, al) in hits.iter().enumerate().take(max_aln) {
         let (info, sseq) = &resolved[i];
         let (s_base, _) = subject_span(al);
-        let hsp = build_hsp_sliced(al, q, sseq, s_base, is_prot);
+        let hsp = build_hsp_sliced(al, q, sseq, s_base, is_prot, true);
         let title_str = if info.title.is_empty() {
             info.seqid.clone()
         } else {
@@ -903,7 +961,7 @@ pub fn run(opts: &FormatOpts) -> Result<(), String> {
                 } else {
                     Vec::new()
                 };
-                let hsp = build_hsp_sliced(al, q, &sseq, s_base, is_prot);
+                let hsp = build_hsp_sliced(al, q, &sseq, s_base, is_prot, need_seq);
                 format_tabular_row(spec_ref, q, al, &dbi, &hsp, &mut buf);
             }
             buf
@@ -912,7 +970,7 @@ pub fn run(opts: &FormatOpts) -> Result<(), String> {
         let chunks: Vec<String> = if n_threads == 1 || n_q < 4 {
             queries.iter().map(format_one_query).collect()
         } else {
-            let chunk_sz = (n_q + n_threads - 1) / n_threads;
+            let chunk_sz = n_q.div_ceil(n_threads);
             thread::scope(|scope| {
                 let handles: Vec<_> = queries
                     .chunks(chunk_sz)

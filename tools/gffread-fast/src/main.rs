@@ -59,9 +59,9 @@ fn main() {
         }
         CliAction::PrintVersion(which) => {
             if which == "cuffcompare" {
-                println!("cuffcompare v2.2.1 (gffread-fast 0.1.0)");
+                println!("cuffcompare v2.2.1 (gffread-fast 0.2.0)");
             } else {
-                println!("gffread-fast 0.1.0 (Cufflinks v2.2.1 compatible)");
+                println!("gffread-fast 0.2.0 (Cufflinks v2.2.1 compatible)");
             }
         }
         CliAction::Gffread(a) => {

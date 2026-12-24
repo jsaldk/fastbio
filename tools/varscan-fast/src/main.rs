@@ -1,4 +1,4 @@
-//! `varscan-fast` v0.1.0 — Clean-room native drop-in replacement for VarScan 2 (v2.3.7).
+//! `varscan-fast` v0.2.0 — Clean-room native drop-in replacement for VarScan 2 (v2.3.7).
 
 mod caller;
 mod gpu;
@@ -22,7 +22,7 @@ use mmap::InputBytes;
 use post::{FilterConfig, ProcessSomaticConfig, ReadcountsConfig};
 use somatic::SomaticConfig;
 
-const VERSION: &str = "0.1.0";
+const VERSION: &str = "0.2.0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeviceMode {
@@ -270,8 +270,10 @@ fn run_caller_cmd(mode: CallMode, args: &[String]) -> Result<(), String> {
 }
 
 fn run_somatic_cmd(args: &[String]) -> Result<(), String> {
-    let mut cfg = SomaticConfig::default();
-    cfg.threads = default_threads();
+    let mut cfg = SomaticConfig {
+        threads: default_threads(),
+        ..Default::default()
+    };
     let mut device = DeviceMode::Cpu;
     let mut simd_req = simd::VS_SIMD_AUTO;
     let mut strand_explicit = false;
@@ -415,9 +417,7 @@ fn run_somatic_cmd(args: &[String]) -> Result<(), String> {
             0 => (None, "output".to_string()),
             1 => {
                 // VarScan `somatic output.base --mpileup 1 < stdin` OR `somatic file.mpileup --mpileup 1`
-                if Path::new(&pos_args[0]).exists() && !output_snp_explicit {
-                    (Some(pos_args[0].as_str()), "output".to_string())
-                } else if Path::new(&pos_args[0]).exists() {
+                if Path::new(&pos_args[0]).exists() {
                     (Some(pos_args[0].as_str()), "output".to_string())
                 } else {
                     (None, pos_args[0].clone())
@@ -838,9 +838,14 @@ mod tests {
         assert_eq!(stats::format_pct(0.0), "0%");
         assert_eq!(stats::format_pct(1.0 / 3.0), "33.33%");
         assert_eq!(stats::format_pct(8.0 / 21.0), "38.1%");
-        assert_eq!(stats::format_sci(1.0), "1E0");
-        assert_eq!(stats::format_sci(2.17959895e-4), "2.1796E-4");
-        assert_eq!(stats::format_sci(9.9950025e-5), "9.995E-5");
+        let fmt_sci = |p: f64| {
+            let mut s = String::new();
+            stats::write_sci(&mut s, p);
+            s
+        };
+        assert_eq!(fmt_sci(1.0), "1E0");
+        assert_eq!(fmt_sci(2.17959895e-4), "2.1796E-4");
+        assert_eq!(fmt_sci(9.9950025e-5), "9.995E-5");
         assert_eq!(stats::iupac_code(b'A', b'G'), b'R');
         assert_eq!(stats::iupac_code(b'C', b'T'), b'Y');
         assert_eq!(stats::iupac_code(b'G', b'T'), b'K');

@@ -98,31 +98,71 @@ impl<'a> Lex<'a> {
         }
     }
 
-    fn next_string(&mut self) -> Option<String> {
+    fn next_string_into(&mut self, out: &mut String) -> bool {
         self.skip_ws();
         if self.b.get(self.i) != Some(&b'"') {
-            return None;
+            return false;
         }
         self.i += 1;
-        let mut out = String::new();
+        out.clear();
+        let mut span = self.i;
         while self.i < self.b.len() {
             let c = self.b[self.i];
-            self.i += 1;
             if c == b'"' {
+                if span < self.i {
+                    out.push_str(&String::from_utf8_lossy(&self.b[span..self.i]));
+                }
+                self.i += 1;
                 if self.b.get(self.i) == Some(&b'"') {
                     out.push('"');
+                    self.i += 1;
+                    span = self.i;
+                } else {
+                    return true;
+                }
+            } else if c == b'\n' || c == b'\r' {
+                if span < self.i {
+                    out.push_str(&String::from_utf8_lossy(&self.b[span..self.i]));
+                }
+                self.i += 1;
+                span = self.i;
+            } else {
+                self.i += 1;
+            }
+        }
+        if span < self.i {
+            out.push_str(&String::from_utf8_lossy(&self.b[span..self.i]));
+        }
+        true
+    }
+
+    fn next_string(&mut self) -> Option<String> {
+        let mut out = String::new();
+        if self.next_string_into(&mut out) {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    fn skip_string(&mut self) {
+        self.skip_ws();
+        if self.b.get(self.i) != Some(&b'"') {
+            return;
+        }
+        self.i += 1;
+        while self.i < self.b.len() {
+            if self.b[self.i] == b'"' {
+                self.i += 1;
+                if self.b.get(self.i) == Some(&b'"') {
                     self.i += 1;
                 } else {
                     break;
                 }
-            } else if c == b'\n' || c == b'\r' {
-                // NCBI ASN.1 text wraps long strings across lines; strip line breaks.
-                continue;
             } else {
-                out.push(c as char);
+                self.i += 1;
             }
         }
-        Some(out)
     }
 
     fn next_i64(&mut self) -> Option<i64> {
@@ -161,7 +201,7 @@ impl<'a> Lex<'a> {
                 while self.i < self.b.len() && depth > 0 {
                     match self.b[self.i] {
                         b'"' => {
-                            let _ = self.next_string();
+                            self.skip_string();
                         }
                         b'{' => {
                             depth += 1;
@@ -176,7 +216,7 @@ impl<'a> Lex<'a> {
                 }
             }
             Some(b'"') => {
-                let _ = self.next_string();
+                self.skip_string();
             }
             Some(b'\'') => {
                 self.i += 1;
@@ -657,13 +697,14 @@ fn parse_seq_align(lex: &mut Lex) -> Option<ArchiveAlign> {
         match field {
             "score" => {
                 if lex.expect_char(b'{') {
+                    let mut sname = String::with_capacity(32);
                     while let Some(sc) = lex.peek() {
                         if sc == b'}' {
                             lex.i += 1;
                             break;
                         }
                         if lex.expect_char(b'{') {
-                            let mut sname = String::new();
+                            sname.clear();
                             let mut ival: Option<i64> = None;
                             let mut rval: Option<f64> = None;
                             while let Some(kc) = lex.peek() {
@@ -676,7 +717,7 @@ fn parse_seq_align(lex: &mut Lex) -> Option<ArchiveAlign> {
                                     "id" => {
                                         let kind = lex.next_ident().unwrap_or("");
                                         if kind == "str" {
-                                            sname = lex.next_string().unwrap_or_default();
+                                            lex.next_string_into(&mut sname);
                                         } else {
                                             lex.skip_value();
                                         }

@@ -76,3 +76,54 @@ fn test_unitig_assembly_linear_genome() {
     let expected = if rc < genome { rc } else { genome };
     assert_eq!(contigs[0].seq, expected);
 }
+
+#[test]
+fn test_map_reverse_strand_insert_size_exact() {
+    use soapdenovo2_fast::graph::Contig;
+    use soapdenovo2_fast::reads::LibReads;
+    use soapdenovo2_fast::scaffold::map_reads_to_contigs;
+
+    let mut contig_seq = Vec::with_capacity(600);
+    let bases = [b'A', b'C', b'G', b'T'];
+    let mut rng: u64 = 0xdead_beef_cafe_babe;
+    for _ in 0..600 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        contig_seq.push(bases[((rng >> 32) & 3) as usize]);
+    }
+    let contig = Contig {
+        id: 1,
+        seq: contig_seq.clone(),
+        cov: 30.0,
+    };
+
+    // Build a PE pair spanning [100..450] (insert = 350 bp), with an N at the start of R2
+    // so its first anchor k-mer is offset deep inside the read, catching any rev-strand offset bug.
+    let r1 = contig_seq[100..200].to_vec();
+    let mut r2 = revcomp_seq(&contig_seq[350..450]);
+    for b in &mut r2[..35] {
+        *b = b'N';
+    }
+
+    let mut store = ReadStore::new();
+    let s1 = store.n_reads();
+    store.bytes.extend_from_slice(&r1);
+    store.offsets.push(store.bytes.len() as u64);
+    let s2 = store.n_reads();
+    store.bytes.extend_from_slice(&r2);
+    store.offsets.push(store.bytes.len() as u64);
+    store.libs.push(LibReads {
+        avg_ins: 350,
+        reverse_seq: false,
+        asm_flags: 3,
+        rank: 1,
+        paired_r1_start: s1,
+        paired_r2_start: s2,
+        paired_count: 1,
+        single_start: 0,
+        single_count: 0,
+    });
+
+    let mr = map_reads_to_contigs(&[contig], &store, 21, 100);
+    assert_eq!(mr.mapped_pairs, 1);
+    assert_eq!(mr.est_avg_ins, 350, "expected exact 350bp insert, got {}", mr.est_avg_ins);
+}

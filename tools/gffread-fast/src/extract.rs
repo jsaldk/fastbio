@@ -15,6 +15,39 @@ use crate::mmap::MappedBytes;
 use crate::simd;
 
 const FASTA_WRAP: usize = 70;
+const IO_BUF_CAP: usize = 1 << 20;
+
+#[inline]
+fn push_u32(buf: &mut Vec<u8>, mut v: u32) {
+    if v == 0 {
+        buf.push(b'0');
+        return;
+    }
+    let mut tmp = [0u8; 10];
+    let mut n = 0usize;
+    while v > 0 {
+        tmp[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        buf.push(tmp[n]);
+    }
+}
+
+#[inline]
+fn push_fasta_wrapped(buf: &mut Vec<u8>, seq: &[u8], width: usize) {
+    let n_lines = (seq.len() + width - 1) / width;
+    buf.reserve(seq.len() + n_lines);
+    let mut i = 0usize;
+    while i < seq.len() {
+        let end = (i + width).min(seq.len());
+        buf.extend_from_slice(&seq[i..end]);
+        buf.push(b'\n');
+        i = end;
+    }
+}
 
 pub fn write_fasta_wrapped(out: &mut impl Write, seq: &[u8], width: usize) -> io::Result<()> {
     let mut i = 0usize;
@@ -75,12 +108,11 @@ fn is_canonical_splice(genome: &[u8], intron_start_1: u32, intron_end_1: u32, st
     let a0 = genome[e - 1].to_ascii_uppercase();
     let a1 = genome[e].to_ascii_uppercase();
     if strand == Strand::Minus {
-        // Reverse complement of donor/acceptor
         matches!(
             (a1, a0, d1, d0),
-            (b'C', b'A', b'C', b'T') /* GT-AG rc */
-                | (b'C', b'A', b'G', b'C') /* GC-AG rc */
-                | (b'T', b'A', b'G', b'T') /* AT-AC rc */
+            (b'C', b'A', b'C', b'T')
+                | (b'C', b'A', b'G', b'C')
+                | (b'T', b'A', b'G', b'T')
         )
     } else {
         matches!(
@@ -127,6 +159,7 @@ fn extract_segments_cpu(
     }
 }
 
+#[inline]
 fn cds_phase_trim(tx: &Transcript, dna: &[u8]) -> usize {
     if tx.cds.is_empty() {
         return 0;
@@ -169,25 +202,83 @@ fn projected_cds_coords(tx: &Transcript) -> Option<(u32, u32)> {
     }
 }
 
-fn projected_exon_coords_str(tx: &Transcript) -> String {
-    let mut parts = Vec::with_capacity(tx.exons.len());
+fn push_exon_coords(buf: &mut Vec<u8>, tx: &Transcript) {
+    buf.extend_from_slice(b" segs:");
     let mut pos = 1u32;
     if tx.strand == Strand::Minus {
-        for e in tx.exons.iter().rev() {
+        for (i, e) in tx.exons.iter().rev().enumerate() {
+            if i > 0 {
+                buf.push(b',');
+            }
             let len = e.len();
-            parts.push(format!("{pos}-{}", pos + len - 1));
+            push_u32(buf, pos);
+            buf.push(b'-');
+            push_u32(buf, pos + len - 1);
             pos += len;
         }
     } else {
-        for e in &tx.exons {
+        for (i, e) in tx.exons.iter().enumerate() {
+            if i > 0 {
+                buf.push(b',');
+            }
             let len = e.len();
-            parts.push(format!("{pos}-{}", pos + len - 1));
+            push_u32(buf, pos);
+            buf.push(b'-');
+            push_u32(buf, pos + len - 1);
             pos += len;
         }
     }
-    format!("segs:{}", parts.join(","))
 }
 
+#[inline]
+fn format_w_record(buf: &mut Vec<u8>, tx: &Transcript, seq: &[u8], write_exon_coords: bool) {
+    buf.push(b'>');
+    buf.extend_from_slice(tx.id.as_bytes());
+    if let Some(g) = tx.display_gene() {
+        buf.extend_from_slice(b" gene=");
+        buf.extend_from_slice(g.as_bytes());
+    }
+    if let Some((cs, ce)) = projected_cds_coords(tx) {
+        buf.extend_from_slice(b" CDS=");
+        push_u32(buf, cs);
+        buf.push(b'-');
+        push_u32(buf, ce);
+    }
+    if write_exon_coords {
+        push_exon_coords(buf, tx);
+    }
+    buf.push(b'\n');
+    push_fasta_wrapped(buf, seq, FASTA_WRAP);
+}
+
+#[inline]
+fn format_x_record(buf: &mut Vec<u8>, tx: &Transcript, seq: &[u8], write_exon_coords: bool) {
+    buf.push(b'>');
+    buf.extend_from_slice(tx.id.as_bytes());
+    if let Some(g) = tx.display_gene() {
+        buf.extend_from_slice(b" gene=");
+        buf.extend_from_slice(g.as_bytes());
+    }
+    if write_exon_coords {
+        push_exon_coords(buf, tx);
+    }
+    buf.push(b'\n');
+    push_fasta_wrapped(buf, seq, FASTA_WRAP);
+}
+
+#[inline]
+fn format_y_record(buf: &mut Vec<u8>, tx: &Transcript, seq: &[u8]) {
+    buf.push(b'>');
+    buf.extend_from_slice(tx.id.as_bytes());
+    if let Some(g) = tx.display_gene() {
+        buf.extend_from_slice(b" gene=");
+        buf.extend_from_slice(g.as_bytes());
+    }
+    buf.push(b'\n');
+    push_fasta_wrapped(buf, seq, FASTA_WRAP);
+}
+
+#[inline]
 fn has_internal_stop(prot: &[u8], simd_level: i32) -> bool {
     if prot.len() <= 1 {
         return false;
@@ -210,7 +301,12 @@ fn intron_chain_eq(a: &Transcript, b: &Transcript) -> bool {
     true
 }
 
-fn merge_duplicates(txs: Vec<Transcript>, collapse_contained: bool, ignore_contain: bool, dup_out: Option<&Path>) -> io::Result<Vec<Transcript>> {
+fn merge_duplicates(
+    txs: Vec<Transcript>,
+    collapse_contained: bool,
+    ignore_contain: bool,
+    dup_out: Option<&Path>,
+) -> io::Result<Vec<Transcript>> {
     let mut kept: Vec<Transcript> = Vec::with_capacity(txs.len());
     let mut dup_lines: Vec<String> = Vec::new();
     let mut active_by_chr: HashMap<String, Vec<usize>> = HashMap::new();
@@ -266,128 +362,226 @@ fn merge_duplicates(txs: Vec<Transcript>, collapse_contained: bool, ignore_conta
     Ok(kept)
 }
 
-fn write_gff3(w: &mut impl Write, txs: &[Transcript], non_tx: &[String], cmdline: &str, keep_attrs: bool) -> io::Result<()> {
-    writeln!(w, "# {cmdline}")?;
+fn write_gff3(
+    w: &mut impl Write,
+    txs: &[Transcript],
+    non_tx: &[String],
+    cmdline: &str,
+    keep_attrs: bool,
+) -> io::Result<()> {
+    let mut buf = Vec::with_capacity(64 * 1024);
+    buf.extend_from_slice(b"# ");
+    buf.extend_from_slice(cmdline.as_bytes());
+    buf.push(b'\n');
     if !txs.is_empty() || !non_tx.is_empty() {
-        writeln!(w, "##gff-version 3")?;
+        buf.extend_from_slice(b"##gff-version 3\n");
     }
     for tx in txs {
-        write!(
-            w,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t.\tID={}",
-            tx.seqid,
-            tx.source,
-            tx.ftype,
-            tx.start,
-            tx.end,
-            tx.score,
-            tx.strand.as_char(),
-            tx.id
-        )?;
+        let ch = tx.strand.as_char() as u8;
+        buf.extend_from_slice(tx.seqid.as_bytes());
+        buf.push(b'\t');
+        buf.extend_from_slice(tx.source.as_bytes());
+        buf.push(b'\t');
+        buf.extend_from_slice(tx.ftype.as_bytes());
+        buf.push(b'\t');
+        push_u32(&mut buf, tx.start);
+        buf.push(b'\t');
+        push_u32(&mut buf, tx.end);
+        buf.push(b'\t');
+        buf.extend_from_slice(tx.score.as_bytes());
+        buf.push(b'\t');
+        buf.push(ch);
+        buf.extend_from_slice(b"\t.\tID=");
+        buf.extend_from_slice(tx.id.as_bytes());
         if let Some(ref gid) = tx.gene_id {
-            write!(w, ";geneID={gid}")?;
+            buf.extend_from_slice(b";geneID=");
+            buf.extend_from_slice(gid.as_bytes());
         }
         if let Some(ref gn) = tx.gene_name {
-            write!(w, ";gene_name={gn}")?;
+            buf.extend_from_slice(b";gene_name=");
+            buf.extend_from_slice(gn.as_bytes());
         }
         if keep_attrs {
             for (k, v) in &tx.attrs {
                 if !matches!(k.as_str(), "ID" | "Parent" | "geneID" | "gene_name" | "gene_id" | "transcript_id") {
-                    write!(w, ";{k}={v}")?;
+                    buf.push(b';');
+                    buf.extend_from_slice(k.as_bytes());
+                    buf.push(b'=');
+                    buf.extend_from_slice(v.as_bytes());
                 }
             }
         }
-        writeln!(w)?;
+        buf.push(b'\n');
         for e in &tx.exons {
-            writeln!(
-                w,
-                "{}\t{}\texon\t{}\t{}\t.\t{}\t.\tParent={}",
-                tx.seqid, tx.source, e.start, e.end, tx.strand.as_char(), tx.id
-            )?;
+            buf.extend_from_slice(tx.seqid.as_bytes());
+            buf.push(b'\t');
+            buf.extend_from_slice(tx.source.as_bytes());
+            buf.extend_from_slice(b"\texon\t");
+            push_u32(&mut buf, e.start);
+            buf.push(b'\t');
+            push_u32(&mut buf, e.end);
+            buf.extend_from_slice(b"\t.\t");
+            buf.push(ch);
+            buf.extend_from_slice(b"\t.\tParent=");
+            buf.extend_from_slice(tx.id.as_bytes());
+            buf.push(b'\n');
         }
         for c in &tx.cds {
-            let ph = if c.phase == 255 { '.' } else { (b'0' + c.phase) as char };
-            writeln!(
-                w,
-                "{}\t{}\tCDS\t{}\t{}\t.\t{}\t{}\tParent={}",
-                tx.seqid, tx.source, c.start, c.end, tx.strand.as_char(), ph, tx.id
-            )?;
+            let ph = if c.phase == 255 { b'.' } else { b'0' + c.phase };
+            buf.extend_from_slice(tx.seqid.as_bytes());
+            buf.push(b'\t');
+            buf.extend_from_slice(tx.source.as_bytes());
+            buf.extend_from_slice(b"\tCDS\t");
+            push_u32(&mut buf, c.start);
+            buf.push(b'\t');
+            push_u32(&mut buf, c.end);
+            buf.extend_from_slice(b"\t.\t");
+            buf.push(ch);
+            buf.push(b'\t');
+            buf.push(ph);
+            buf.extend_from_slice(b"\tParent=");
+            buf.extend_from_slice(tx.id.as_bytes());
+            buf.push(b'\n');
+        }
+        if buf.len() >= 64 * 1024 {
+            w.write_all(&buf)?;
+            buf.clear();
         }
     }
     for l in non_tx {
-        writeln!(w, "{l}")?;
+        buf.extend_from_slice(l.as_bytes());
+        buf.push(b'\n');
+        if buf.len() >= 64 * 1024 {
+            w.write_all(&buf)?;
+            buf.clear();
+        }
+    }
+    if !buf.is_empty() {
+        w.write_all(&buf)?;
     }
     Ok(())
 }
 
 fn write_gtf(w: &mut impl Write, txs: &[Transcript], keep_attrs: bool) -> io::Result<()> {
+    let mut buf = Vec::with_capacity(64 * 1024);
     for tx in txs {
         let gid = tx.gene_id.as_deref().unwrap_or(&tx.id);
+        let ch = tx.strand.as_char() as u8;
         for e in &tx.exons {
-            write!(
-                w,
-                "{}\t{}\texon\t{}\t{}\t.\t{}\t.\ttranscript_id \"{}\"; gene_id \"{}\";",
-                tx.seqid, tx.source, e.start, e.end, tx.strand.as_char(), tx.id, gid
-            )?;
+            buf.extend_from_slice(tx.seqid.as_bytes());
+            buf.push(b'\t');
+            buf.extend_from_slice(tx.source.as_bytes());
+            buf.extend_from_slice(b"\texon\t");
+            push_u32(&mut buf, e.start);
+            buf.push(b'\t');
+            push_u32(&mut buf, e.end);
+            buf.extend_from_slice(b"\t.\t");
+            buf.push(ch);
+            buf.extend_from_slice(b"\t.\ttranscript_id \"");
+            buf.extend_from_slice(tx.id.as_bytes());
+            buf.extend_from_slice(b"\"; gene_id \"");
+            buf.extend_from_slice(gid.as_bytes());
+            buf.extend_from_slice(b"\";");
             if let Some(ref gn) = tx.gene_name {
-                write!(w, " gene_name \"{gn}\";")?;
+                buf.extend_from_slice(b" gene_name \"");
+                buf.extend_from_slice(gn.as_bytes());
+                buf.extend_from_slice(b"\";");
             }
             if keep_attrs {
                 for (k, v) in &tx.attrs {
                     if !matches!(k.as_str(), "transcript_id" | "gene_id" | "gene_name" | "ID" | "Parent") {
-                        write!(w, " {k} \"{v}\";")?;
+                        buf.push(b' ');
+                        buf.extend_from_slice(k.as_bytes());
+                        buf.extend_from_slice(b" \"");
+                        buf.extend_from_slice(v.as_bytes());
+                        buf.extend_from_slice(b"\";");
                     }
                 }
             }
-            writeln!(w)?;
+            buf.push(b'\n');
         }
         for c in &tx.cds {
-            let ph = if c.phase == 255 { '.' } else { (b'0' + c.phase) as char };
-            write!(
-                w,
-                "{}\t{}\tCDS\t{}\t{}\t.\t{}\t{}\ttranscript_id \"{}\"; gene_id \"{}\";",
-                tx.seqid, tx.source, c.start, c.end, tx.strand.as_char(), ph, tx.id, gid
-            )?;
+            let ph = if c.phase == 255 { b'.' } else { b'0' + c.phase };
+            buf.extend_from_slice(tx.seqid.as_bytes());
+            buf.push(b'\t');
+            buf.extend_from_slice(tx.source.as_bytes());
+            buf.extend_from_slice(b"\tCDS\t");
+            push_u32(&mut buf, c.start);
+            buf.push(b'\t');
+            push_u32(&mut buf, c.end);
+            buf.extend_from_slice(b"\t.\t");
+            buf.push(ch);
+            buf.push(b'\t');
+            buf.push(ph);
+            buf.extend_from_slice(b"\ttranscript_id \"");
+            buf.extend_from_slice(tx.id.as_bytes());
+            buf.extend_from_slice(b"\"; gene_id \"");
+            buf.extend_from_slice(gid.as_bytes());
+            buf.extend_from_slice(b"\";");
             if let Some(ref gn) = tx.gene_name {
-                write!(w, " gene_name \"{gn}\";")?;
+                buf.extend_from_slice(b" gene_name \"");
+                buf.extend_from_slice(gn.as_bytes());
+                buf.extend_from_slice(b"\";");
             }
-            writeln!(w)?;
+            buf.push(b'\n');
         }
+        if buf.len() >= 64 * 1024 {
+            w.write_all(&buf)?;
+            buf.clear();
+        }
+    }
+    if !buf.is_empty() {
+        w.write_all(&buf)?;
     }
     Ok(())
 }
 
 fn write_bed12(w: &mut impl Write, txs: &[Transcript]) -> io::Result<()> {
+    let mut buf = Vec::with_capacity(64 * 1024);
     for tx in txs {
         let start0 = tx.start.saturating_sub(1);
         let end0 = tx.end;
         let thick_s = tx.cds.first().map(|c| c.start.saturating_sub(1)).unwrap_or(start0);
         let thick_e = tx.cds.last().map(|c| c.end).unwrap_or(start0);
-        let mut sizes = String::new();
-        let mut starts = String::new();
+        buf.extend_from_slice(tx.seqid.as_bytes());
+        buf.push(b'\t');
+        push_u32(&mut buf, start0);
+        buf.push(b'\t');
+        push_u32(&mut buf, end0);
+        buf.push(b'\t');
+        buf.extend_from_slice(tx.id.as_bytes());
+        buf.extend_from_slice(b"\t0\t");
+        buf.push(tx.strand.as_char() as u8);
+        buf.push(b'\t');
+        push_u32(&mut buf, thick_s);
+        buf.push(b'\t');
+        push_u32(&mut buf, thick_e);
+        buf.extend_from_slice(b"\t0,0,0\t");
+        push_u32(&mut buf, tx.exons.len() as u32);
+        buf.push(b'\t');
         for (i, e) in tx.exons.iter().enumerate() {
             if i > 0 {
-                sizes.push(',');
-                starts.push(',');
+                buf.push(b',');
             }
-            sizes.push_str(&e.len().to_string());
-            starts.push_str(&e.start.saturating_sub(1).saturating_sub(start0).to_string());
+            push_u32(&mut buf, e.len());
         }
-        writeln!(
-            w,
-            "{}\t{}\t{}\t{}\t0\t{}\t{}\t{}\t0,0,0\t{}\t{}\t{}",
-            tx.seqid, start0, end0, tx.id, tx.strand.as_char(), thick_s, thick_e, tx.exons.len(), sizes, starts
-        )?;
+        buf.push(b'\t');
+        for (i, e) in tx.exons.iter().enumerate() {
+            if i > 0 {
+                buf.push(b',');
+            }
+            push_u32(&mut buf, e.start.saturating_sub(1).saturating_sub(start0));
+        }
+        buf.push(b'\n');
+        if buf.len() >= 64 * 1024 {
+            w.write_all(&buf)?;
+            buf.clear();
+        }
+    }
+    if !buf.is_empty() {
+        w.write_all(&buf)?;
     }
     Ok(())
-}
-
-struct TxExtracted {
-    tx_idx: usize,
-    exon_seq: Vec<u8>,
-    cds_seq: Vec<u8>,
-    prot_seq: Vec<u8>,
-    keep: bool,
 }
 
 fn extract_all_gpu(
@@ -538,6 +732,13 @@ fn extract_all_gpu(
     Ok(Some((exon_seqs, cds_seqs, prot_seqs, tx_flags)))
 }
 
+struct ChunkFormatted {
+    w_buf: Vec<u8>,
+    x_buf: Vec<u8>,
+    y_buf: Vec<u8>,
+    keeps: Vec<bool>,
+}
+
 pub fn run_gffread(args: &GffreadArgs, raw_cmdline: &str) -> Result<(), String> {
     let input_bytes = if args.input == "-" {
         use std::io::Read;
@@ -577,6 +778,7 @@ pub fn run_gffread(args: &GffreadArgs, raw_cmdline: &str) -> Result<(), String> 
 
     let ds = parse_gff(input_bytes.as_slice(), &opts)
         .map_err(|e| format!("failed to parse GFF/GTF: {e}"))?;
+    let seq_names = ds.seq_names;
 
     // Fast structural filtering before genome loading
     let mut txs: Vec<Transcript> = ds
@@ -665,9 +867,28 @@ pub fn run_gffread(args: &GffreadArgs, raw_cmdline: &str) -> Result<(), String> 
         None
     };
 
-    let mut extracted_w: Vec<Vec<u8>> = Vec::new();
-    let mut extracted_x: Vec<Vec<u8>> = Vec::new();
-    let mut extracted_y: Vec<Vec<u8>> = Vec::new();
+    let mut w_writer = match args.out_exons_fa {
+        Some(ref p) => Some(BufWriter::with_capacity(
+            IO_BUF_CAP,
+            File::create(p).map_err(|e| format!("create {}: {e}", p.display()))?,
+        )),
+        None => None,
+    };
+    let mut x_writer = match args.out_cds_fa {
+        Some(ref p) => Some(BufWriter::with_capacity(
+            IO_BUF_CAP,
+            File::create(p).map_err(|e| format!("create {}: {e}", p.display()))?,
+        )),
+        None => None,
+    };
+    let mut y_writer = match args.out_prot_fa {
+        Some(ref p) => Some(BufWriter::with_capacity(
+            IO_BUF_CAP,
+            File::create(p).map_err(|e| format!("create {}: {e}", p.display()))?,
+        )),
+        None => None,
+    };
+
     let mut keep_mask = vec![true; txs.len()];
 
     if let Some(ref mut gs) = genome {
@@ -680,9 +901,34 @@ pub fn run_gffread(args: &GffreadArgs, raw_cmdline: &str) -> Result<(), String> 
                     Ok(backend) => {
                         match extract_all_gpu(&backend, args.gpu_id, gs, &txs, need_w, need_x, need_y) {
                             Ok(Some((ws, xs, ys, _flags))) => {
-                                extracted_w = ws;
-                                extracted_x = xs;
-                                extracted_y = ys;
+                                let mut buf = Vec::with_capacity(4096);
+                                if let Some(ref mut ww) = w_writer {
+                                    for (i, tx) in txs.iter().enumerate() {
+                                        if !ws[i].is_empty() {
+                                            buf.clear();
+                                            format_w_record(&mut buf, tx, &ws[i], args.write_exon_coords);
+                                            ww.write_all(&buf).map_err(|e| e.to_string())?;
+                                        }
+                                    }
+                                }
+                                if let Some(ref mut xw) = x_writer {
+                                    for (i, tx) in txs.iter().enumerate() {
+                                        if !tx.cds.is_empty() && !xs[i].is_empty() {
+                                            buf.clear();
+                                            format_x_record(&mut buf, tx, &xs[i], args.write_exon_coords);
+                                            xw.write_all(&buf).map_err(|e| e.to_string())?;
+                                        }
+                                    }
+                                }
+                                if let Some(ref mut yw) = y_writer {
+                                    for (i, tx) in txs.iter().enumerate() {
+                                        if !tx.cds.is_empty() && !ys[i].is_empty() {
+                                            buf.clear();
+                                            format_y_record(&mut buf, tx, &ys[i]);
+                                            yw.write_all(&buf).map_err(|e| e.to_string())?;
+                                        }
+                                    }
+                                }
                                 used_gpu = true;
                             }
                             Ok(None) => {}
@@ -699,15 +945,17 @@ pub fn run_gffread(args: &GffreadArgs, raw_cmdline: &str) -> Result<(), String> 
                         }
                     }
                 }
-            } else if args.device == "gpu" && txs.len() > 0 {
-                // Validate GPU availability even if fallback to CPU is needed for sequence filtering
+            } else if args.device == "gpu" && !txs.is_empty() {
                 if let Ok(backend) = CudaBackend::try_load(args.gpu_id) {
-                    if let Ok(Some((ws, xs, ys, flags))) =
-                        extract_all_gpu(&backend, args.gpu_id, gs, &txs, need_w, need_x || need_seq_filter, need_y || need_seq_filter)
-                    {
-                        extracted_w = ws;
-                        extracted_x = xs;
-                        extracted_y = ys;
+                    if let Ok(Some((ws, xs, ys, flags))) = extract_all_gpu(
+                        &backend,
+                        args.gpu_id,
+                        gs,
+                        &txs,
+                        need_w,
+                        need_x || need_seq_filter,
+                        need_y || need_seq_filter,
+                    ) {
                         if need_seq_filter {
                             for (i, tx) in txs.iter().enumerate() {
                                 if !tx.cds.is_empty() {
@@ -731,6 +979,34 @@ pub fn run_gffread(args: &GffreadArgs, raw_cmdline: &str) -> Result<(), String> 
                                 }
                             }
                         }
+                        let mut buf = Vec::with_capacity(4096);
+                        if let Some(ref mut ww) = w_writer {
+                            for (i, tx) in txs.iter().enumerate() {
+                                if keep_mask[i] && !ws[i].is_empty() {
+                                    buf.clear();
+                                    format_w_record(&mut buf, tx, &ws[i], args.write_exon_coords);
+                                    ww.write_all(&buf).map_err(|e| e.to_string())?;
+                                }
+                            }
+                        }
+                        if let Some(ref mut xw) = x_writer {
+                            for (i, tx) in txs.iter().enumerate() {
+                                if keep_mask[i] && !tx.cds.is_empty() && !xs[i].is_empty() {
+                                    buf.clear();
+                                    format_x_record(&mut buf, tx, &xs[i], args.write_exon_coords);
+                                    xw.write_all(&buf).map_err(|e| e.to_string())?;
+                                }
+                            }
+                        }
+                        if let Some(ref mut yw) = y_writer {
+                            for (i, tx) in txs.iter().enumerate() {
+                                if keep_mask[i] && !tx.cds.is_empty() && !ys[i].is_empty() {
+                                    buf.clear();
+                                    format_y_record(&mut buf, tx, &ys[i]);
+                                    yw.write_all(&buf).map_err(|e| e.to_string())?;
+                                }
+                            }
+                        }
                         used_gpu = true;
                     }
                 }
@@ -738,19 +1014,26 @@ pub fn run_gffread(args: &GffreadArgs, raw_cmdline: &str) -> Result<(), String> 
         }
 
         if !used_gpu {
+            // O(1) seqid_idx -> genome contig id table (avoids HashMap lookups per transcript).
+            let seq_to_genome: Vec<Option<usize>> =
+                seq_names.iter().map(|n| gs.get_id(n)).collect();
+
             let n_threads = args.threads.max(1).min(txs.len().max(1));
-            extracted_w = vec![Vec::new(); txs.len()];
-            extracted_x = vec![Vec::new(); txs.len()];
-            extracted_y = vec![Vec::new(); txs.len()];
 
             if n_threads == 1 || txs.len() < 256 {
-                let mut tmp_dna = Vec::new();
-                let mut tmp_cds = Vec::new();
-                let mut tmp_prot = Vec::new();
+                // Zero-retention streaming path: reuses 3 scratch buffers across all transcripts.
+                let mut tmp_dna = Vec::with_capacity(4096);
+                let mut tmp_cds = Vec::with_capacity(4096);
+                let mut tmp_prot = Vec::with_capacity(2048);
+                let mut w_buf = Vec::with_capacity(64 * 1024);
+                let mut x_buf = Vec::with_capacity(64 * 1024);
+                let mut y_buf = Vec::with_capacity(32 * 1024);
+
                 for (i, tx) in txs.iter().enumerate() {
-                    let Some(chr) = gs.get(&tx.seqid) else {
+                    let Some(gid) = seq_to_genome.get(tx.seqid_idx).copied().flatten() else {
                         continue;
                     };
+                    let chr = gs.seqs[gid].as_slice();
                     if args.canonical_splice && tx.exons.len() > 1 {
                         let ok = tx.exons.windows(2).all(|w| {
                             is_canonical_splice(chr, w[0].end + 1, w[1].start.saturating_sub(1), tx.strand)
@@ -760,70 +1043,138 @@ pub fn run_gffread(args: &GffreadArgs, raw_cmdline: &str) -> Result<(), String> 
                             continue;
                         }
                     }
+                    let mut keep = true;
+                    let mut have_w = false;
+                    let mut have_x = false;
+                    let mut have_y = false;
+
                     if need_w {
                         extract_segments_cpu(chr, &tx.exons, tx.strand, &mut tmp_dna, simd_level);
-                        extracted_w[i] = tmp_dna.clone();
+                        have_w = !tmp_dna.is_empty();
                     }
                     if (need_x || need_y || args.discard_inframe_stop || args.complete_cds) && !tx.cds.is_empty() {
                         extract_segments_cpu(chr, &tx.cds, tx.strand, &mut tmp_cds, simd_level);
+                        have_x = need_x && !tmp_cds.is_empty();
                         if need_y || args.discard_inframe_stop || args.complete_cds {
                             let trim = cds_phase_trim(tx, &tmp_cds);
                             tmp_prot.clear();
                             simd::translate_codons(&tmp_cds[trim..], &mut tmp_prot, simd_level);
                             let int_stop = has_internal_stop(&tmp_prot, simd_level);
                             if args.discard_inframe_stop && int_stop {
-                                keep_mask[i] = false;
+                                keep = false;
                             }
                             if args.complete_cds {
                                 let has_start = tmp_prot.first() == Some(&b'M');
                                 let has_end = tmp_prot.last() == Some(&b'.');
                                 if int_stop || !has_start || !has_end {
-                                    keep_mask[i] = false;
+                                    keep = false;
                                 }
                             }
-                            if need_y {
-                                extracted_y[i] = tmp_prot.clone();
-                            }
+                            have_y = need_y && !tmp_prot.is_empty();
                         }
-                        if need_x {
-                            extracted_x[i] = tmp_cds.clone();
+                    }
+                    keep_mask[i] = keep;
+                    if !keep {
+                        continue;
+                    }
+                    if have_w {
+                        format_w_record(&mut w_buf, tx, &tmp_dna, args.write_exon_coords);
+                        if w_buf.len() >= 64 * 1024 {
+                            if let Some(ref mut ww) = w_writer {
+                                ww.write_all(&w_buf).map_err(|e| e.to_string())?;
+                            }
+                            w_buf.clear();
+                        }
+                    }
+                    if have_x {
+                        format_x_record(&mut x_buf, tx, &tmp_cds, args.write_exon_coords);
+                        if x_buf.len() >= 64 * 1024 {
+                            if let Some(ref mut xw) = x_writer {
+                                xw.write_all(&x_buf).map_err(|e| e.to_string())?;
+                            }
+                            x_buf.clear();
+                        }
+                    }
+                    if have_y {
+                        format_y_record(&mut y_buf, tx, &tmp_prot);
+                        if y_buf.len() >= 32 * 1024 {
+                            if let Some(ref mut yw) = y_writer {
+                                yw.write_all(&y_buf).map_err(|e| e.to_string())?;
+                            }
+                            y_buf.clear();
                         }
                     }
                 }
+                if !w_buf.is_empty() {
+                    if let Some(ref mut ww) = w_writer {
+                        ww.write_all(&w_buf).map_err(|e| e.to_string())?;
+                    }
+                }
+                if !x_buf.is_empty() {
+                    if let Some(ref mut xw) = x_writer {
+                        xw.write_all(&x_buf).map_err(|e| e.to_string())?;
+                    }
+                }
+                if !y_buf.is_empty() {
+                    if let Some(ref mut yw) = y_writer {
+                        yw.write_all(&y_buf).map_err(|e| e.to_string())?;
+                    }
+                }
             } else {
-                let chunk_size = (txs.len() + n_threads - 1) / n_threads;
+                // Bounded batch-parallel streaming: each worker formats into flat byte buffers,
+                // guaranteeing 100% deterministic SHA-256 bit-exact output with 1t and low RSS.
                 let gs_ref: &GenomeStore = gs;
                 let txs_ref: &[Transcript] = &txs;
-                let results: Vec<Vec<TxExtracted>> = thread::scope(|s| {
-                    let mut handles = Vec::new();
-                    for c_start in (0..txs_ref.len()).step_by(chunk_size) {
-                        let c_end = (c_start + chunk_size).min(txs_ref.len());
-                        handles.push(s.spawn(move || {
-                            let mut out = Vec::with_capacity(c_end - c_start);
-                            let mut tmp_dna = Vec::new();
-                            let mut tmp_cds = Vec::new();
-                            let mut tmp_prot = Vec::new();
-                            for i in c_start..c_end {
-                                let tx = &txs_ref[i];
-                                let mut keep = true;
-                                let mut exon_seq = Vec::new();
-                                let mut cds_seq = Vec::new();
-                                let mut prot_seq = Vec::new();
-                                if let Some(chr) = gs_ref.get(&tx.seqid) {
+                let s2g_ref: &[Option<usize>] = &seq_to_genome;
+                let batch_size = (n_threads * 1024).min(txs_ref.len());
+                let mut batch_start = 0usize;
+                while batch_start < txs_ref.len() {
+                    let batch_end = (batch_start + batch_size).min(txs_ref.len());
+                    let b_len = batch_end - batch_start;
+                    let chunk_size = (b_len + n_threads - 1) / n_threads;
+
+                    let chunks: Vec<ChunkFormatted> = thread::scope(|s| {
+                        let mut handles = Vec::new();
+                        let mut c_start = batch_start;
+                        while c_start < batch_end {
+                            let c_end = (c_start + chunk_size).min(batch_end);
+                            handles.push(s.spawn(move || {
+                                let n = c_end - c_start;
+                                let mut tmp_dna = Vec::with_capacity(4096);
+                                let mut tmp_cds = Vec::with_capacity(4096);
+                                let mut tmp_prot = Vec::with_capacity(2048);
+                                let mut w_buf = if need_w { Vec::with_capacity(n * 512) } else { Vec::new() };
+                                let mut x_buf = if need_x { Vec::with_capacity(n * 512) } else { Vec::new() };
+                                let mut y_buf = if need_y { Vec::with_capacity(n * 192) } else { Vec::new() };
+                                let mut keeps = vec![true; n];
+
+                                for (local_i, i) in (c_start..c_end).enumerate() {
+                                    let tx = &txs_ref[i];
+                                    let Some(gid) = s2g_ref.get(tx.seqid_idx).copied().flatten() else {
+                                        continue;
+                                    };
+                                    let chr = gs_ref.seqs[gid].as_slice();
                                     if args.canonical_splice && tx.exons.len() > 1 {
                                         let ok = tx.exons.windows(2).all(|w| {
                                             is_canonical_splice(chr, w[0].end + 1, w[1].start.saturating_sub(1), tx.strand)
                                         });
                                         if !ok {
-                                            keep = false;
+                                            keeps[local_i] = false;
+                                            continue;
                                         }
                                     }
-                                    if keep && need_w {
+                                    let mut keep = true;
+                                    let mut have_w = false;
+                                    let mut have_x = false;
+                                    let mut have_y = false;
+
+                                    if need_w {
                                         extract_segments_cpu(chr, &tx.exons, tx.strand, &mut tmp_dna, simd_level);
-                                        exon_seq = tmp_dna.clone();
+                                        have_w = !tmp_dna.is_empty();
                                     }
-                                    if keep && (need_x || need_y || args.discard_inframe_stop || args.complete_cds) && !tx.cds.is_empty() {
+                                    if (need_x || need_y || args.discard_inframe_stop || args.complete_cds) && !tx.cds.is_empty() {
                                         extract_segments_cpu(chr, &tx.cds, tx.strand, &mut tmp_cds, simd_level);
+                                        have_x = need_x && !tmp_cds.is_empty();
                                         if need_y || args.discard_inframe_stop || args.complete_cds {
                                             let trim = cds_phase_trim(tx, &tmp_cds);
                                             tmp_prot.clear();
@@ -839,94 +1190,63 @@ pub fn run_gffread(args: &GffreadArgs, raw_cmdline: &str) -> Result<(), String> 
                                                     keep = false;
                                                 }
                                             }
-                                            if need_y {
-                                                prot_seq = tmp_prot.clone();
-                                            }
-                                        }
-                                        if need_x {
-                                            cds_seq = tmp_cds.clone();
+                                            have_y = need_y && !tmp_prot.is_empty();
                                         }
                                     }
+                                    keeps[local_i] = keep;
+                                    if !keep {
+                                        continue;
+                                    }
+                                    if have_w {
+                                        format_w_record(&mut w_buf, tx, &tmp_dna, args.write_exon_coords);
+                                    }
+                                    if have_x {
+                                        format_x_record(&mut x_buf, tx, &tmp_cds, args.write_exon_coords);
+                                    }
+                                    if have_y {
+                                        format_y_record(&mut y_buf, tx, &tmp_prot);
+                                    }
                                 }
-                                out.push(TxExtracted { tx_idx: i, exon_seq, cds_seq, prot_seq, keep });
+                                ChunkFormatted { w_buf, x_buf, y_buf, keeps }
+                            }));
+                            c_start = c_end;
+                        }
+                        handles.into_iter().map(|h| h.join().unwrap()).collect()
+                    });
+
+                    let mut offset = batch_start;
+                    for ch in chunks {
+                        let klen = ch.keeps.len();
+                        keep_mask[offset..offset + klen].copy_from_slice(&ch.keeps);
+                        offset += klen;
+                        if let Some(ref mut ww) = w_writer {
+                            if !ch.w_buf.is_empty() {
+                                ww.write_all(&ch.w_buf).map_err(|e| e.to_string())?;
                             }
-                            out
-                        }));
+                        }
+                        if let Some(ref mut xw) = x_writer {
+                            if !ch.x_buf.is_empty() {
+                                xw.write_all(&ch.x_buf).map_err(|e| e.to_string())?;
+                            }
+                        }
+                        if let Some(ref mut yw) = y_writer {
+                            if !ch.y_buf.is_empty() {
+                                yw.write_all(&ch.y_buf).map_err(|e| e.to_string())?;
+                            }
+                        }
                     }
-                    handles.into_iter().map(|h| h.join().unwrap()).collect()
-                });
-                for chunk in results {
-                    for item in chunk {
-                        keep_mask[item.tx_idx] = item.keep;
-                        if need_w { extracted_w[item.tx_idx] = item.exon_seq; }
-                        if need_x { extracted_x[item.tx_idx] = item.cds_seq; }
-                        if need_y { extracted_y[item.tx_idx] = item.prot_seq; }
-                    }
+                    batch_start = batch_end;
                 }
             }
         }
     }
 
-    // Write -w (spliced exons FASTA)
-    if let Some(ref p) = args.out_exons_fa {
-        let mut w = BufWriter::with_capacity(1 << 20, File::create(p).map_err(|e| format!("create {}: {e}", p.display()))?);
-        for (i, tx) in txs.iter().enumerate() {
-            if !keep_mask[i] || extracted_w[i].is_empty() {
-                continue;
-            }
-            write!(w, ">{}", tx.id).map_err(|e| e.to_string())?;
-            if let Some(g) = tx.display_gene() {
-                write!(w, " gene={g}").map_err(|e| e.to_string())?;
-            }
-            if let Some((cs, ce)) = projected_cds_coords(tx) {
-                write!(w, " CDS={cs}-{ce}").map_err(|e| e.to_string())?;
-            }
-            if args.write_exon_coords {
-                write!(w, " {}", projected_exon_coords_str(tx)).map_err(|e| e.to_string())?;
-            }
-            writeln!(w).map_err(|e| e.to_string())?;
-            write_fasta_wrapped(&mut w, &extracted_w[i], FASTA_WRAP).map_err(|e| e.to_string())?;
-        }
-    }
-
-    // Write -x (spliced CDS FASTA)
-    if let Some(ref p) = args.out_cds_fa {
-        let mut w = BufWriter::with_capacity(1 << 20, File::create(p).map_err(|e| format!("create {}: {e}", p.display()))?);
-        for (i, tx) in txs.iter().enumerate() {
-            if !keep_mask[i] || tx.cds.is_empty() || extracted_x[i].is_empty() {
-                continue;
-            }
-            write!(w, ">{}", tx.id).map_err(|e| e.to_string())?;
-            if let Some(g) = tx.display_gene() {
-                write!(w, " gene={g}").map_err(|e| e.to_string())?;
-            }
-            if args.write_exon_coords {
-                write!(w, " {}", projected_exon_coords_str(tx)).map_err(|e| e.to_string())?;
-            }
-            writeln!(w).map_err(|e| e.to_string())?;
-            write_fasta_wrapped(&mut w, &extracted_x[i], FASTA_WRAP).map_err(|e| e.to_string())?;
-        }
-    }
-
-    // Write -y (protein FASTA)
-    if let Some(ref p) = args.out_prot_fa {
-        let mut w = BufWriter::with_capacity(1 << 20, File::create(p).map_err(|e| format!("create {}: {e}", p.display()))?);
-        for (i, tx) in txs.iter().enumerate() {
-            if !keep_mask[i] || tx.cds.is_empty() || extracted_y[i].is_empty() {
-                continue;
-            }
-            write!(w, ">{}", tx.id).map_err(|e| e.to_string())?;
-            if let Some(g) = tx.display_gene() {
-                write!(w, " gene={g}").map_err(|e| e.to_string())?;
-            }
-            writeln!(w).map_err(|e| e.to_string())?;
-            write_fasta_wrapped(&mut w, &extracted_y[i], FASTA_WRAP).map_err(|e| e.to_string())?;
-        }
-    }
+    drop(w_writer);
+    drop(x_writer);
+    drop(y_writer);
 
     // Write -o / default stdout GFF3/GTF/BED
-    let should_write_records = args.out_gff.is_some()
-        || (!need_w && !need_x && !need_y);
+    let should_write_records = args.out_gff.is_some() || (!need_w && !need_x && !need_y);
     if should_write_records {
         let filtered: Vec<Transcript> = txs
             .into_iter()
@@ -936,7 +1256,7 @@ pub fn run_gffread(args: &GffreadArgs, raw_cmdline: &str) -> Result<(), String> 
         let target = args.out_gff.as_deref().unwrap_or("-");
         if target == "-" {
             let stdout = io::stdout();
-            let mut w = BufWriter::with_capacity(1 << 20, stdout.lock());
+            let mut w = BufWriter::with_capacity(IO_BUF_CAP, stdout.lock());
             if args.output_bed {
                 write_bed12(&mut w, &filtered).map_err(|e| e.to_string())?;
             } else if args.output_gtf {
@@ -947,7 +1267,7 @@ pub fn run_gffread(args: &GffreadArgs, raw_cmdline: &str) -> Result<(), String> 
             }
         } else {
             let mut w = BufWriter::with_capacity(
-                1 << 20,
+                IO_BUF_CAP,
                 File::create(target).map_err(|e| format!("create {target}: {e}"))?,
             );
             if args.output_bed {

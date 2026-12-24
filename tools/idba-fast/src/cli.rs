@@ -121,7 +121,7 @@ fn run_fq2fa_cli(args: &[String]) -> Result<i32, String> {
                 return Ok(0);
             }
             "--version" => {
-                println!("idba-fast fq2fa 0.1.0");
+                println!("idba-fast fq2fa 0.2.0");
                 return Ok(0);
             }
             "--simd" => {
@@ -168,7 +168,7 @@ fn run_idba_ud_cli(args: &[String]) -> Result<i32, String> {
                 return Ok(0);
             }
             "--version" => {
-                println!("idba-fast 0.1.0 (IDBA-UD v1.1.1 drop-in)");
+                println!("idba-fast 0.2.0 (IDBA-UD v1.1.1 drop-in)");
                 return Ok(0);
             }
             "-r" | "--read" => {
@@ -302,7 +302,7 @@ fn parse_f64(s: &str, flag: &str) -> Result<f64, String> {
 
 fn print_idba_help() {
     println!(
-        "idba-fast 0.1.0 - IDBA-UD iterative multi-k de Bruijn graph assembler\n\
+        "idba-fast 0.2.0 - IDBA-UD iterative multi-k de Bruijn graph assembler\n\
          Usage: idba_ud -r read.fa -o output_dir\n\
          Options:\n\
          \x20 -o, --out <dir>         output directory (default: out)\n\
@@ -328,7 +328,7 @@ fn print_idba_help() {
 
 fn print_fq2fa_help() {
     println!(
-        "idba-fast fq2fa 0.1.0 - Convert FASTQ sequences to FASTA\n\
+        "idba-fast fq2fa 0.2.0 - Convert FASTQ sequences to FASTA\n\
          Usage: fq2fa [--filter] in.fq out.fa\n\
          \x20      fq2fa --paired [--filter] in.fq out.fa\n\
          \x20      fq2fa --merge [--filter] r1.fq r2.fq out.fa"

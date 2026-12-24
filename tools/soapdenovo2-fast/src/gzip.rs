@@ -133,8 +133,7 @@ impl HuffmanTable {
         let mut fast = vec![0u32; fast_size];
         let mut code = 0u32;
         let mut sym_idx = 0usize;
-        for bits in 1..=max_len {
-            let cnt = counts[bits];
+        for (bits, &cnt) in counts.iter().enumerate().take(max_len + 1).skip(1) {
             for _ in 0..cnt {
                 let sym = symbols[sym_idx];
                 sym_idx += 1;

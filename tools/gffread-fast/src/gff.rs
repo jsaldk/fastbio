@@ -1,9 +1,11 @@
 //! Fast SIMD-accelerated GFF3 / GTF2 parser producing exact transcript models.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
 use std::os::raw::c_int;
 
+use crate::fast_hash::FxHashMap;
 use crate::simd;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -110,7 +112,7 @@ pub struct GffDataset {
     pub non_transcript_lines: Vec<String>,
 }
 
-fn url_decode(bytes: &[u8]) -> String {
+fn url_decode_owned(bytes: &[u8]) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -137,28 +139,32 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn decode_val(raw: &[u8], decode_url: bool) -> String {
+#[inline]
+fn decode_cow<'a>(raw: &'a [u8], decode_url: bool) -> Cow<'a, str> {
     if decode_url && raw.contains(&b'%') {
-        url_decode(raw)
+        Cow::Owned(url_decode_owned(raw))
     } else {
-        String::from_utf8_lossy(raw).into_owned()
+        String::from_utf8_lossy(raw)
     }
 }
 
+#[inline]
 fn parse_u32_fast(bytes: &[u8]) -> Option<u32> {
     if bytes.is_empty() {
         return None;
     }
     let mut v: u32 = 0;
     for &b in bytes {
-        if !b.is_ascii_digit() {
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
             return None;
         }
-        v = v.checked_mul(10)?.checked_add((b - b'0') as u32)?;
+        v = v.checked_mul(10)?.checked_add(d as u32)?;
     }
     Some(v)
 }
 
+#[inline]
 fn parse_phase(bytes: &[u8]) -> u8 {
     match bytes {
         b"0" => 0,
@@ -168,8 +174,29 @@ fn parse_phase(bytes: &[u8]) -> u8 {
     }
 }
 
-fn parse_attrs(raw: &[u8], decode_url: bool) -> (Vec<(String, String)>, bool) {
-    let mut attrs = Vec::new();
+#[inline]
+fn trim_ws(mut b: &[u8]) -> &[u8] {
+    while let Some(&f) = b.first() {
+        if f == b' ' || f == b'\t' || f == b'\r' {
+            b = &b[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&l) = b.last() {
+        if l == b' ' || l == b'\t' || l == b'\r' {
+            b = &b[..b.len() - 1];
+        } else {
+            break;
+        }
+    }
+    b
+}
+
+/// Zero-copy attribute tokenizer: pushes `(key, val, is_gff3)` byte slices into `out`.
+#[inline]
+fn scan_attrs_into<'a>(raw: &'a [u8], out: &mut Vec<(&'a [u8], &'a [u8])>) -> bool {
+    out.clear();
     let mut is_gff3 = false;
     let mut i = 0usize;
     let n = raw.len();
@@ -180,12 +207,11 @@ fn parse_attrs(raw: &[u8], decode_url: bool) -> (Vec<(String, String)>, bool) {
         if i >= n {
             break;
         }
-        // find key end ('=', ' ', or ';')
         let kstart = i;
         while i < n && raw[i] != b'=' && raw[i] != b' ' && raw[i] != b'\t' && raw[i] != b';' {
             i += 1;
         }
-        let key = String::from_utf8_lossy(&raw[kstart..i]).into_owned();
+        let key = &raw[kstart..i];
         if i >= n || raw[i] == b';' {
             i += 1;
             continue;
@@ -197,13 +223,11 @@ fn parse_attrs(raw: &[u8], decode_url: bool) -> (Vec<(String, String)>, bool) {
             while i < n && raw[i] != b';' {
                 i += 1;
             }
-            let val = decode_val(trim_ws(&raw[vstart..i]), decode_url);
-            attrs.push((key, val));
+            out.push((key, trim_ws(&raw[vstart..i])));
             if i < n && raw[i] == b';' {
                 i += 1;
             }
         } else {
-            // GTF: key "value" or key value
             while i < n && (raw[i] == b' ' || raw[i] == b'\t') {
                 i += 1;
             }
@@ -213,7 +237,7 @@ fn parse_attrs(raw: &[u8], decode_url: bool) -> (Vec<(String, String)>, bool) {
                 while i < n && raw[i] != b'"' {
                     i += 1;
                 }
-                let v = decode_val(&raw[vstart..i], decode_url);
+                let v = &raw[vstart..i];
                 if i < n && raw[i] == b'"' {
                     i += 1;
                 }
@@ -226,26 +250,15 @@ fn parse_attrs(raw: &[u8], decode_url: bool) -> (Vec<(String, String)>, bool) {
                 while i < n && raw[i] != b';' && raw[i] != b' ' && raw[i] != b'\t' {
                     i += 1;
                 }
-                decode_val(&raw[vstart..i], decode_url)
+                &raw[vstart..i]
             };
-            attrs.push((key, val));
+            out.push((key, val));
             if i < n && raw[i] == b';' {
                 i += 1;
             }
         }
     }
-    (attrs, is_gff3)
-}
-
-#[inline]
-fn trim_ws(mut b: &[u8]) -> &[u8] {
-    while let Some(&f) = b.first() {
-        if f == b' ' || f == b'\t' || f == b'\r' { b = &b[1..]; } else { break; }
-    }
-    while let Some(&l) = b.last() {
-        if l == b' ' || l == b'\t' || l == b'\r' { b = &b[..b.len() - 1]; } else { break; }
-    }
-    b
+    is_gff3
 }
 
 #[inline]
@@ -276,31 +289,68 @@ fn is_cds_type(ft: &[u8]) -> bool {
 
 #[inline]
 fn is_pseudo_bytes(b: &[u8]) -> bool {
-    b.windows(6).any(|w| w.eq_ignore_ascii_case(b"pseudo"))
+    if b.len() < 6 {
+        return false;
+    }
+    let end = b.len() - 5;
+    let mut i = 0;
+    while i < end {
+        let c = b[i];
+        if (c == b'p' || c == b'P') && b[i..i + 6].eq_ignore_ascii_case(b"pseudo") {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+fn parse_f64_bytes(b: &[u8]) -> f64 {
+    std::str::from_utf8(b).ok().and_then(|s| s.parse().ok()).unwrap_or(0.0)
+}
+
+#[inline]
+fn parse_i64_bytes(b: &[u8]) -> i64 {
+    std::str::from_utf8(b).ok().and_then(|s| s.parse().ok()).unwrap_or(0)
+}
+
+#[inline]
+fn first_csv_token(b: &[u8]) -> &[u8] {
+    match b.iter().position(|&c| c == b',') {
+        Some(idx) => &b[..idx],
+        None => b,
+    }
 }
 
 pub fn parse_gff(data: &[u8], opts: &GffOptions) -> io::Result<GffDataset> {
+    let est_txs = (data.len() / 600).max(64);
     let mut seq_names: Vec<String> = Vec::new();
-    let mut seq_map: HashMap<String, usize> = HashMap::new();
-    let mut gene_names: HashMap<String, String> = HashMap::new();
-    let mut tx_by_id: HashMap<String, usize> = HashMap::new();
-    let mut transcripts: Vec<Transcript> = Vec::new();
+    let mut seq_map: FxHashMap<String, usize> = FxHashMap::default();
+    let mut gene_names: FxHashMap<String, String> = FxHashMap::default();
+    let mut tx_by_id: FxHashMap<String, usize> =
+        FxHashMap::with_capacity_and_hasher(est_txs, Default::default());
+    let mut transcripts: Vec<Transcript> = Vec::with_capacity(est_txs);
     let mut non_tx_lines: Vec<String> = Vec::new();
+
+    // Reusable per-line scratch buffers (zero heap churn across lines).
+    let mut attr_buf: Vec<(&[u8], &[u8])> = Vec::with_capacity(12);
+    let mut parent_buf: Vec<&[u8]> = Vec::with_capacity(4);
+
+    // Single-entry caches for highly repetitive fields (seqid, source, score).
+    let mut last_seq_raw: &[u8] = &[];
+    let mut last_seq_idx: usize = usize::MAX;
+    let mut last_src_raw: &[u8] = &[];
+    let mut last_src_str: String = String::new();
+    let mut last_score_raw: &[u8] = &[];
+    let mut last_score_str: String = String::new();
+
+    let track_override = opts.track_override.as_deref();
+    let decode_url = opts.decode_url;
+    let keep_full = opts.keep_full_attrs;
 
     let mut pos = 0usize;
     let mut starts = [0usize; 10];
     let mut lens = [0usize; 10];
-
-    let get_seq_idx = |name: &str, seq_names: &mut Vec<String>, seq_map: &mut HashMap<String, usize>| -> usize {
-        if let Some(&id) = seq_map.get(name) {
-            id
-        } else {
-            let id = seq_names.len();
-            seq_map.insert(name.to_string(), id);
-            seq_names.push(name.to_string());
-            id
-        }
-    };
 
     while pos < data.len() {
         let rel_nl = simd::find_newline(&data[pos..], opts.simd_level);
@@ -321,47 +371,69 @@ pub fn parse_gff(data: &[u8], opts: &GffOptions) -> io::Result<GffDataset> {
             continue;
         }
 
-        let raw_seqid = &line[starts[0]..starts[0] + lens[0]];
-        let seqid_s = String::from_utf8_lossy(raw_seqid).into_owned();
-        let seqid = if let Some(ref cmap) = opts.chr_map {
-            match cmap.get(&seqid_s) {
-                Some(mapped) => mapped.clone(),
-                None => continue,
-            }
-        } else {
-            seqid_s
-        };
-
-        let raw_src = &line[starts[1]..starts[1] + lens[1]];
         let raw_ft = &line[starts[2]..starts[2] + lens[2]];
-        let Some(fstart) = parse_u32_fast(&line[starts[3]..starts[3] + lens[3]]) else {
+        let is_exon = is_exon_type(raw_ft);
+        let is_cds = !is_exon && is_cds_type(raw_ft);
+        let is_tx = !is_exon && !is_cds && is_tx_parent_type(raw_ft);
+        let is_gene = !is_exon && !is_cds && !is_tx && is_gene_type(raw_ft);
+
+        if !(is_exon || is_cds || is_tx || is_gene) {
+            if opts.keep_non_transcript {
+                non_tx_lines.push(String::from_utf8_lossy(line).into_owned());
+            }
             continue;
+        }
+
+        let raw_seqid = &line[starts[0]..starts[0] + lens[0]];
+        let seqid_idx = if !is_gene && raw_seqid == last_seq_raw && last_seq_idx != usize::MAX {
+            last_seq_idx
+        } else {
+            let seqid_cow = String::from_utf8_lossy(raw_seqid);
+            let mapped: Cow<'_, str> = if let Some(ref cmap) = opts.chr_map {
+                match cmap.get(seqid_cow.as_ref()) {
+                    Some(m) => Cow::Borrowed(m.as_str()),
+                    None => continue,
+                }
+            } else {
+                seqid_cow
+            };
+            if is_gene {
+                // Still respect chr_map filtering for gene lines; only insert seqid if needed later.
+                usize::MAX
+            } else {
+                let id = if let Some(&id) = seq_map.get(mapped.as_ref()) {
+                    id
+                } else {
+                    let id = seq_names.len();
+                    let owned = mapped.into_owned();
+                    seq_map.insert(owned.clone(), id);
+                    seq_names.push(owned);
+                    id
+                };
+                last_seq_raw = raw_seqid;
+                last_seq_idx = id;
+                id
+            }
         };
-        let Some(fend) = parse_u32_fast(&line[starts[4]..starts[4] + lens[4]]) else {
-            continue;
-        };
-        let (fstart, fend) = if fstart <= fend { (fstart, fend) } else { (fend, fstart) };
-        let raw_score = &line[starts[5]..starts[5] + lens[5]];
-        let raw_strand = &line[starts[6]..starts[6] + lens[6]];
-        let strand = raw_strand.first().map(|&b| Strand::from_byte(b)).unwrap_or(Strand::Unstranded);
-        let phase = parse_phase(&line[starts[7]..starts[7] + lens[7]]);
+
         let raw_attrs = &line[starts[8]..];
-        let pseudo_line = is_pseudo_bytes(raw_ft) || is_pseudo_bytes(raw_attrs);
+        let is_gff3 = scan_attrs_into(raw_attrs, &mut attr_buf);
 
-        let (attrs, is_gff3) = parse_attrs(raw_attrs, opts.decode_url);
-
-        if is_gene_type(raw_ft) {
-            let mut gid = None;
-            let mut gname = None;
-            for (k, v) in &attrs {
-                match k.as_str() {
-                    "ID" | "gene_id" => gid = Some(v.clone()),
-                    "Name" | "gene_name" | "gene" => gname = Some(v.clone()),
+        if is_gene {
+            let mut gid: Option<&[u8]> = None;
+            let mut gname: Option<&[u8]> = None;
+            for &(k, v) in &attr_buf {
+                match k {
+                    b"ID" | b"gene_id" => gid = Some(v),
+                    b"Name" | b"gene_name" | b"gene" => gname = Some(v),
                     _ => {}
                 }
             }
             if let (Some(id), Some(name)) = (gid, gname) {
-                gene_names.insert(id, name);
+                gene_names.insert(
+                    decode_cow(id, decode_url).into_owned(),
+                    decode_cow(name, decode_url).into_owned(),
+                );
             }
             if opts.keep_non_transcript {
                 non_tx_lines.push(String::from_utf8_lossy(line).into_owned());
@@ -369,43 +441,83 @@ pub fn parse_gff(data: &[u8], opts: &GffOptions) -> io::Result<GffDataset> {
             continue;
         }
 
-        let seqid_idx = get_seq_idx(&seqid, &mut seq_names, &mut seq_map);
-        let src = opts
-            .track_override
-            .clone()
-            .unwrap_or_else(|| String::from_utf8_lossy(raw_src).into_owned());
+        let Some(fstart) = parse_u32_fast(&line[starts[3]..starts[3] + lens[3]]) else {
+            continue;
+        };
+        let Some(fend) = parse_u32_fast(&line[starts[4]..starts[4] + lens[4]]) else {
+            continue;
+        };
+        let (fstart, fend) = if fstart <= fend { (fstart, fend) } else { (fend, fstart) };
+        let raw_strand = &line[starts[6]..starts[6] + lens[6]];
+        let strand = raw_strand.first().map(|&b| Strand::from_byte(b)).unwrap_or(Strand::Unstranded);
+        let pseudo_line = is_pseudo_bytes(raw_ft) || is_pseudo_bytes(raw_attrs);
 
-        if is_tx_parent_type(raw_ft) {
-            let mut tid = None;
-            let mut gid = None;
-            let mut gname = None;
+        if is_tx {
+            let mut tid_raw: Option<&[u8]> = None;
+            let mut gid_raw: Option<&[u8]> = None;
+            let mut gname_raw: Option<&[u8]> = None;
+            let mut gname_is_exact = false;
             let mut fpkm = 0.0f64;
             let mut cov = 0.0f64;
             let mut conf_lo = 0.0f64;
             let mut conf_hi = 0.0f64;
             let mut fmi = 0i64;
-            for (k, v) in &attrs {
-                match k.as_str() {
-                    "ID" | "transcript_id" => tid = Some(v.clone()),
-                    "Parent" | "geneID" | "gene_id" => {
-                        if gid.is_none() {
-                            gid = Some(v.split(',').next().unwrap_or(v).to_string());
+            for &(k, v) in &attr_buf {
+                match k {
+                    b"ID" | b"transcript_id" => tid_raw = Some(v),
+                    b"Parent" | b"geneID" | b"gene_id" => {
+                        if gid_raw.is_none() {
+                            gid_raw = Some(first_csv_token(v));
                         }
                     }
-                    "gene_name" | "Name" => {
-                        if k == "gene_name" || gname.is_none() {
-                            gname = Some(v.clone());
+                    b"gene_name" => {
+                        gname_raw = Some(v);
+                        gname_is_exact = true;
+                    }
+                    b"Name" => {
+                        if !gname_is_exact && gname_raw.is_none() {
+                            gname_raw = Some(v);
                         }
                     }
-                    "FPKM" => fpkm = v.parse().unwrap_or(0.0),
-                    "cov" => cov = v.parse().unwrap_or(0.0),
-                    "conf_lo" => conf_lo = v.parse().unwrap_or(0.0),
-                    "conf_hi" => conf_hi = v.parse().unwrap_or(0.0),
-                    "FMI" => fmi = v.parse().unwrap_or(0),
+                    b"FPKM" => fpkm = parse_f64_bytes(v),
+                    b"cov" => cov = parse_f64_bytes(v),
+                    b"conf_lo" => conf_lo = parse_f64_bytes(v),
+                    b"conf_hi" => conf_hi = parse_f64_bytes(v),
+                    b"FMI" => fmi = parse_i64_bytes(v),
                     _ => {}
                 }
             }
-            let Some(tid) = tid else { continue };
+            let Some(tid_raw) = tid_raw else { continue };
+            let tid_cow = decode_cow(tid_raw, decode_url);
+            if let Some(&idx) = tx_by_id.get(tid_cow.as_ref()) {
+                if opts.warn_dups {
+                    eprintln!("Warning: duplicate transcript ID '{tid_cow}'");
+                }
+                let t = &mut transcripts[idx];
+                t.start = t.start.min(fstart);
+                t.end = t.end.max(fend);
+                t.has_parent_tx_line = true;
+                continue;
+            }
+
+            let raw_src = &line[starts[1]..starts[1] + lens[1]];
+            let src = if let Some(ov) = track_override {
+                ov.to_string()
+            } else {
+                if raw_src != last_src_raw {
+                    last_src_raw = raw_src;
+                    last_src_str = String::from_utf8_lossy(raw_src).into_owned();
+                }
+                last_src_str.clone()
+            };
+            let raw_score = &line[starts[5]..starts[5] + lens[5]];
+            if raw_score != last_score_raw {
+                last_score_raw = raw_score;
+                last_score_str = String::from_utf8_lossy(raw_score).into_owned();
+            }
+
+            let gid = gid_raw.map(|b| decode_cow(b, decode_url).into_owned());
+            let mut gname = gname_raw.map(|b| decode_cow(b, decode_url).into_owned());
             if gname.is_none() {
                 if let Some(ref g) = gid {
                     if let Some(gn) = gene_names.get(g) {
@@ -413,37 +525,148 @@ pub fn parse_gff(data: &[u8], opts: &GffOptions) -> io::Result<GffDataset> {
                     }
                 }
             }
-            if let Some(&idx) = tx_by_id.get(&tid) {
-                if opts.warn_dups {
-                    eprintln!("Warning: duplicate transcript ID '{tid}'");
-                }
-                let t = &mut transcripts[idx];
-                t.start = t.start.min(fstart);
-                t.end = t.end.max(fend);
-                t.has_parent_tx_line = true;
+            let mut kept_attrs = if keep_full {
+                attr_buf
+                    .iter()
+                    .map(|&(k, v)| {
+                        (
+                            String::from_utf8_lossy(k).into_owned(),
+                            decode_cow(v, decode_url).into_owned(),
+                        )
+                    })
+                    .collect()
             } else {
-                let idx = transcripts.len();
-                tx_by_id.insert(tid.clone(), idx);
-                let mut kept_attrs = if opts.keep_full_attrs { attrs } else { Vec::new() };
-                if let Some(ref sd) = opts.seq_desc {
-                    if let Some((_, desc)) = sd.get(&seqid) {
-                        kept_attrs.push(("descr".into(), desc.clone()));
+                Vec::new()
+            };
+            if let Some(ref sd) = opts.seq_desc {
+                let sname = &seq_names[seqid_idx];
+                if let Some((_, desc)) = sd.get(sname) {
+                    kept_attrs.push(("descr".into(), desc.clone()));
+                }
+            }
+            let tid_owned = tid_cow.into_owned();
+            let idx = transcripts.len();
+            tx_by_id.insert(tid_owned.clone(), idx);
+            transcripts.push(Transcript {
+                seqid: seq_names[seqid_idx].clone(),
+                seqid_idx,
+                source: src,
+                ftype: String::from_utf8_lossy(raw_ft).into_owned(),
+                start: fstart,
+                end: fend,
+                score: last_score_str.clone(),
+                strand,
+                id: tid_owned,
+                gene_id: gid,
+                gene_name: gname,
+                exons: Vec::with_capacity(4),
+                cds: Vec::with_capacity(4),
+                attrs: kept_attrs,
+                is_pseudo: pseudo_line,
+                fpkm,
+                cov,
+                conf_lo,
+                conf_hi,
+                fmi,
+                has_parent_tx_line: true,
+            });
+            continue;
+        }
+
+        // Exon or CDS line — fast path with zero String allocations on cache hit!
+        let phase = if is_cds {
+            parse_phase(&line[starts[7]..starts[7] + lens[7]])
+        } else {
+            255
+        };
+
+        parent_buf.clear();
+        let mut gid_raw: Option<&[u8]> = None;
+        let mut gname_raw: Option<&[u8]> = None;
+        let mut fpkm = 0.0f64;
+        let mut cov = 0.0f64;
+        let mut conf_lo = 0.0f64;
+        let mut conf_hi = 0.0f64;
+        let mut fmi = 0i64;
+        for &(k, v) in &attr_buf {
+            match k {
+                b"Parent" if is_gff3 => {
+                    for p in v.split(|&b| b == b',') {
+                        let p = trim_ws(p);
+                        if !p.is_empty() {
+                            parent_buf.push(p);
+                        }
                     }
                 }
+                b"transcript_id" => parent_buf.push(v),
+                b"gene_id" | b"geneID" => gid_raw = Some(v),
+                b"gene_name" => gname_raw = Some(v),
+                b"FPKM" => fpkm = parse_f64_bytes(v),
+                b"cov" => cov = parse_f64_bytes(v),
+                b"conf_lo" => conf_lo = parse_f64_bytes(v),
+                b"conf_hi" => conf_hi = parse_f64_bytes(v),
+                b"FMI" => fmi = parse_i64_bytes(v),
+                _ => {}
+            }
+        }
+        if parent_buf.is_empty() {
+            continue;
+        }
+
+        for &pid_raw in &parent_buf {
+            let pid_cow = decode_cow(pid_raw, decode_url);
+            let idx = if let Some(&i) = tx_by_id.get(pid_cow.as_ref()) {
+                i
+            } else {
+                let raw_src = &line[starts[1]..starts[1] + lens[1]];
+                let src = if let Some(ov) = track_override {
+                    ov.to_string()
+                } else {
+                    if raw_src != last_src_raw {
+                        last_src_raw = raw_src;
+                        last_src_str = String::from_utf8_lossy(raw_src).into_owned();
+                    }
+                    last_src_str.clone()
+                };
+                let raw_score = &line[starts[5]..starts[5] + lens[5]];
+                if raw_score != last_score_raw {
+                    last_score_raw = raw_score;
+                    last_score_str = String::from_utf8_lossy(raw_score).into_owned();
+                }
+                let gid = gid_raw.map(|b| decode_cow(b, decode_url).into_owned());
+                let gn = gname_raw
+                    .map(|b| decode_cow(b, decode_url).into_owned())
+                    .or_else(|| gid.as_ref().and_then(|g| gene_names.get(g).cloned()));
+                let kept_attrs = if keep_full {
+                    attr_buf
+                        .iter()
+                        .map(|&(k, v)| {
+                            (
+                                String::from_utf8_lossy(k).into_owned(),
+                                decode_cow(v, decode_url).into_owned(),
+                            )
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let pid_owned = pid_cow.into_owned();
+                let i = transcripts.len();
+                tx_by_id.insert(pid_owned.clone(), i);
                 transcripts.push(Transcript {
-                    seqid,
+                    seqid: seq_names[seqid_idx].clone(),
                     seqid_idx,
                     source: src,
-                    ftype: String::from_utf8_lossy(raw_ft).into_owned(),
+                    ftype: "mRNA".into(),
                     start: fstart,
                     end: fend,
-                    score: String::from_utf8_lossy(raw_score).into_owned(),
+                    score: last_score_str.clone(),
                     strand,
-                    id: tid,
+                    id: pid_owned,
                     gene_id: gid,
-                    gene_name: gname,
-                    exons: Vec::new(),
-                    cds: Vec::new(),
+                    gene_name: gn,
+                    exons: Vec::with_capacity(4),
+                    cds: Vec::with_capacity(4),
                     attrs: kept_attrs,
                     is_pseudo: pseudo_line,
                     fpkm,
@@ -451,117 +674,39 @@ pub fn parse_gff(data: &[u8], opts: &GffOptions) -> io::Result<GffDataset> {
                     conf_lo,
                     conf_hi,
                     fmi,
-                    has_parent_tx_line: true,
+                    has_parent_tx_line: false,
                 });
+                i
+            };
+            let t = &mut transcripts[idx];
+            if pseudo_line {
+                t.is_pseudo = true;
             }
-            continue;
-        }
-
-        let is_exon = is_exon_type(raw_ft);
-        let is_cds = is_cds_type(raw_ft);
-        if is_exon || is_cds {
-            let mut parents: Vec<String> = Vec::new();
-            let mut gid = None;
-            let mut gname = None;
-            let mut fpkm = 0.0f64;
-            let mut cov = 0.0f64;
-            let mut conf_lo = 0.0f64;
-            let mut conf_hi = 0.0f64;
-            let mut fmi = 0i64;
-            for (k, v) in &attrs {
-                match k.as_str() {
-                    "Parent" if is_gff3 => {
-                        for p in v.split(',') {
-                            let p = p.trim();
-                            if !p.is_empty() {
-                                parents.push(p.to_string());
-                            }
-                        }
-                    }
-                    "transcript_id" => parents.push(v.clone()),
-                    "gene_id" | "geneID" => gid = Some(v.clone()),
-                    "gene_name" => gname = Some(v.clone()),
-                    "FPKM" => fpkm = v.parse().unwrap_or(0.0),
-                    "cov" => cov = v.parse().unwrap_or(0.0),
-                    "conf_lo" => conf_lo = v.parse().unwrap_or(0.0),
-                    "conf_hi" => conf_hi = v.parse().unwrap_or(0.0),
-                    "FMI" => fmi = v.parse().unwrap_or(0),
-                    _ => {}
+            if fstart < t.start {
+                t.start = fstart;
+            }
+            if fend > t.end {
+                t.end = fend;
+            }
+            if t.gene_id.is_none() {
+                if let Some(gb) = gid_raw {
+                    t.gene_id = Some(decode_cow(gb, decode_url).into_owned());
                 }
             }
-            if parents.is_empty() {
-                continue;
-            }
-            for pid in parents {
-                let idx = if let Some(&i) = tx_by_id.get(&pid) {
-                    i
-                } else {
-                    let gn = gname.clone().or_else(|| {
-                        gid.as_ref().and_then(|g| gene_names.get(g).cloned())
-                    });
-                    let i = transcripts.len();
-                    tx_by_id.insert(pid.clone(), i);
-                    let kept_attrs = if opts.keep_full_attrs && !opts.first_exon_attrs_only {
-                        attrs.clone()
-                    } else if opts.keep_full_attrs && opts.first_exon_attrs_only {
-                        attrs.clone()
-                    } else {
-                        Vec::new()
-                    };
-                    transcripts.push(Transcript {
-                        seqid: seqid.clone(),
-                        seqid_idx,
-                        source: src.clone(),
-                        ftype: "mRNA".into(),
-                        start: fstart,
-                        end: fend,
-                        score: String::from_utf8_lossy(raw_score).into_owned(),
-                        strand,
-                        id: pid,
-                        gene_id: gid.clone(),
-                        gene_name: gn,
-                        exons: Vec::new(),
-                        cds: Vec::new(),
-                        attrs: kept_attrs,
-                        is_pseudo: pseudo_line,
-                        fpkm,
-                        cov,
-                        conf_lo,
-                        conf_hi,
-                        fmi,
-                        has_parent_tx_line: false,
-                    });
-                    i
-                };
-                let t = &mut transcripts[idx];
-                if pseudo_line {
-                    t.is_pseudo = true;
-                }
-                t.start = t.start.min(fstart);
-                t.end = t.end.max(fend);
-                if t.gene_id.is_none() && gid.is_some() {
-                    t.gene_id = gid.clone();
-                }
-                if t.gene_name.is_none() {
-                    if let Some(ref gn) = gname {
+            if t.gene_name.is_none() {
+                if let Some(gnb) = gname_raw {
+                    t.gene_name = Some(decode_cow(gnb, decode_url).into_owned());
+                } else if let Some(ref g) = t.gene_id {
+                    if let Some(gn) = gene_names.get(g) {
                         t.gene_name = Some(gn.clone());
-                    } else if let Some(ref g) = t.gene_id {
-                        if let Some(gn) = gene_names.get(g) {
-                            t.gene_name = Some(gn.clone());
-                        }
                     }
                 }
-                if is_exon {
-                    t.exons.push(Segment { start: fstart, end: fend, phase: 255 });
-                } else {
-                    t.cds.push(Segment { start: fstart, end: fend, phase });
-                }
             }
-            continue;
-        }
-
-        if opts.keep_non_transcript {
-            non_tx_lines.push(String::from_utf8_lossy(line).into_owned());
+            if is_exon {
+                t.exons.push(Segment { start: fstart, end: fend, phase: 255 });
+            } else {
+                t.cds.push(Segment { start: fstart, end: fend, phase });
+            }
         }
     }
 
@@ -596,23 +741,30 @@ pub fn parse_gff(data: &[u8], opts: &GffOptions) -> io::Result<GffDataset> {
         }
     }
 
-    // Drop completely empty transcripts (no exons and no CDS)
     transcripts.retain(|t| !t.exons.is_empty());
 
-    // Deterministic genomic ordering matching Cufflinks v2.2.1 (alphabetical seqid, start, end, strand, id)
-    transcripts.sort_by(|a, b| {
-        a.seqid
-            .cmp(&b.seqid)
+    // Precompute alphabetical rank per seqid_idx so sort compares integers instead of strings.
+    let mut seq_order: Vec<usize> = (0..seq_names.len()).collect();
+    seq_order.sort_by(|&a, &b| seq_names[a].cmp(&seq_names[b]));
+    let mut seq_rank = vec![0usize; seq_names.len()];
+    for (rank, &idx) in seq_order.iter().enumerate() {
+        seq_rank[idx] = rank;
+    }
+
+    transcripts.sort_unstable_by(|a, b| {
+        seq_rank[a.seqid_idx]
+            .cmp(&seq_rank[b.seqid_idx])
             .then_with(|| a.start.cmp(&b.start))
             .then_with(|| a.end.cmp(&b.end))
             .then_with(|| a.strand.cmp(&b.strand))
             .then_with(|| a.id.cmp(&b.id))
     });
 
+    let std_seq_map: HashMap<String, usize> = seq_map.into_iter().collect();
     Ok(GffDataset {
         transcripts,
         seq_names,
-        seq_map,
+        seq_map: std_seq_map,
         non_transcript_lines: non_tx_lines,
     })
 }

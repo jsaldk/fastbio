@@ -65,13 +65,12 @@ impl AnchorIndex {
                     if run >= k {
                         let rc = revcomp_u64(fwd, k);
                         let (ck, is_rc) = if rc < fwd { (rc, 1u8) } else { (fwd, 0u8) };
-                        if map.get(ck).is_some() {
-                            map.insert(ck, u32::MAX);
-                        } else if hits.len() < (u32::MAX as usize - 1) {
-                            let hidx = hits.len() as u32;
+                        let hidx = hits.len() as u32;
+                        if hidx < u32::MAX - 1 {
                             let kstart = (pos + 1 - k) as u32;
-                            hits.push((ci as u32, kstart, is_rc));
-                            map.insert(ck, hidx);
+                            if map.insert_or_mark_dup(ck, hidx) {
+                                hits.push((ci as u32, kstart, is_rc));
+                            }
                         }
                     }
                 } else {
@@ -103,8 +102,15 @@ impl AnchorIndex {
                         if hidx != u32::MAX {
                             let (ctg, cpos, c_rc) = self.hits[hidx as usize];
                             let rev = (r_rc ^ c_rc) != 0;
-                            let r_off = (pos + 1 - k) as u32;
-                            let start_pos = cpos.saturating_sub(r_off);
+                            let r_off = pos + 1 - k;
+                            let start_pos = if !rev {
+                                cpos.saturating_sub(r_off as u32)
+                            } else {
+                                // On reverse strand, RC(read) aligns forward; k-mer at r_off
+                                // in read is at (seq.len() - r_off - k) in RC(read).
+                                let rc_off = seq.len().saturating_sub(r_off + k);
+                                cpos.saturating_sub(rc_off as u32)
+                            };
                             return Some(ReadHit {
                                 ctg,
                                 pos: start_pos,
@@ -311,7 +317,7 @@ pub struct Scaffold {
     pub seq: Vec<u8>,
 }
 
-fn reverse_chain(chain: &mut Vec<(usize, bool, i64)>) {
+fn reverse_chain(chain: &mut [(usize, bool, i64)]) {
     let len = chain.len();
     if len == 0 {
         return;
@@ -367,9 +373,9 @@ pub fn build_scaffolds(
         // Desired oriented merge: [ ... , (a, l.a_rev) ] --gap--> [ (b, l.b_rev), ... ]
         // A chain can be kept as-is or reversed (which swaps head/tail and flips orientation).
         let a_can_tail_match = (a_is_tail && chains[ca].last().unwrap().1 == l.a_rev)
-            || (a_is_head && !chains[ca].first().unwrap().1 == l.a_rev);
+            || (a_is_head && chains[ca].first().unwrap().1 != l.a_rev);
         let b_can_head_match = (b_is_head && chains[cb].first().unwrap().1 == l.b_rev)
-            || (b_is_tail && !chains[cb].last().unwrap().1 == l.b_rev);
+            || (b_is_tail && chains[cb].last().unwrap().1 != l.b_rev);
 
         // Also check the reverse-complement link: [ ... , (b, !l.b_rev) ] --gap--> [ (a, !l.a_rev), ... ]
         let (left, right, flip_left, flip_right) = if a_can_tail_match && b_can_head_match {
@@ -377,13 +383,13 @@ pub fn build_scaffolds(
             let fr = !(b_is_head && chains[cb].first().unwrap().1 == l.b_rev);
             (ca, cb, fl, fr)
         } else {
-            let b_can_tail = (b_is_tail && chains[cb].last().unwrap().1 == !l.b_rev)
-                || (b_is_head && !chains[cb].first().unwrap().1 == !l.b_rev);
-            let a_can_head = (a_is_head && chains[ca].first().unwrap().1 == !l.a_rev)
-                || (a_is_tail && !chains[ca].last().unwrap().1 == !l.a_rev);
+            let b_can_tail = (b_is_tail && chains[cb].last().unwrap().1 != l.b_rev)
+                || (b_is_head && chains[cb].first().unwrap().1 == l.b_rev);
+            let a_can_head = (a_is_head && chains[ca].first().unwrap().1 != l.a_rev)
+                || (a_is_tail && chains[ca].last().unwrap().1 == l.a_rev);
             if b_can_tail && a_can_head {
-                let fl = !(b_is_tail && chains[cb].last().unwrap().1 == !l.b_rev);
-                let fr = !(a_is_head && chains[ca].first().unwrap().1 == !l.a_rev);
+                let fl = !(b_is_tail && chains[cb].last().unwrap().1 != l.b_rev);
+                let fr = !(a_is_head && chains[ca].first().unwrap().1 != l.a_rev);
                 (cb, ca, fl, fr)
             } else {
                 continue;

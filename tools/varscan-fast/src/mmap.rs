@@ -126,7 +126,7 @@ pub fn split_line_chunks(data: &[u8], n_chunks: usize) -> Vec<(usize, usize)> {
     if chunks == 1 || len < 4096 {
         return vec![(0, len)];
     }
-    let target = (len + chunks - 1) / chunks;
+    let target = len.div_ceil(chunks);
     let mut out = Vec::with_capacity(chunks);
     let mut start = 0usize;
     while start < len {

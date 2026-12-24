@@ -1229,10 +1229,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/varscan-fast/README.md">varscan-fast</a></b><br><sub>VarScan 2 v2.3.7 (zero-JVM) · <a href="https://dkoboldt.github.io/varscan/">Code</a> · <a href="https://doi.org/10.1101/gr.129684.111">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-192-259x.svg" alt="192-259x"><br><sub>259.1× 4-sample · 213.9× <code>somatic</code> · 213.8× indel · 197.8× 2M (16t, default CPU)</sub></td>
-      <td><sub>34.72s → <b>0.13s</b> (4s) · 42.76s → <b>0.22s</b> (2M)</sub></td>
-      <td><sub>1.58G → <b>178M</b> RAM (−8.9×, 0 VRAM)</sub></td>
-      <td><sub>31/31 exact · 100% SHA-256 == Java 2.3.7</sub></td>
+      <td><img height="20" src="assets/badges/cpu-44-549x.svg" alt="44-549x"><br><sub>549.3× indel · 440.8× cns · 434.5× snp · 386.7× <code>somatic</code> (16t, v0.2.0)</sub></td>
+      <td><sub>16.48s → <b>0.03s</b> (indel) · 17.38s → <b>0.04s</b> (snp)</sub></td>
+      <td><sub>1.56G → <b>70M</b> RAM (−22×, 0 VRAM)</sub></td>
+      <td><sub>100% SHA-256 == Java 2.3.7 (US locale)</sub></td>
     </tr>
     <tr>
       <td><sub>🟠 <b>GPU</b></sub></td>
@@ -1259,10 +1259,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/idba-fast/README.md">idba-fast</a></b><br><sub>IDBA-UD v1.1.1 (<code>idba_ud</code> &amp; <code>fq2fa</code>) · <a href="https://github.com/loneknightpy/idba">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/bts174">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-2-7-6-4x.svg" alt="2.7-6.4x"><br><sub>6.4× <code>fq2fa</code> <code>meta_200k</code> · 5.4× <code>shovill</code> · 2.74× <code>idba_ud</code> (16t)</sub></td>
-      <td><sub>1.79s → <b>0.28s</b> (<code>fq2fa</code>) · 27.5s → <b>10.04s</b> (<code>idba_ud</code>)</sub></td>
-      <td><sub>0 VRAM (AVX-512 / AVX2)</sub></td>
-      <td><sub><code>shovill</code> 99.1% Jacc · <code>meta_200k</code> 99.6% truth</sub></td>
+      <td><img height="20" src="assets/badges/cpu-2-9-12-0x.svg" alt="2.9-12.0x"><br><sub>12.0× <code>fq2fa</code> (2M RSS) · 2.85× <code>idba_ud</code> 16t (+34% vs v0.1, v0.2.0)</sub></td>
+      <td><sub>0.24s → <b>0.02s</b> (<code>fq2fa</code>) · 7.97s → <b>2.80s</b> (<code>idba_ud</code>)</sub></td>
+      <td><sub>20M → <b>2M</b> (<code>fq2fa</code>) · 314M RAM (0 VRAM)</sub></td>
+      <td><sub>KMER31 J=99.81% · 100% prec · bit-exact vs v0.1</sub></td>
     </tr>
     <tr>
       <td><sub>🟠 <b>GPU</b></sub></td>
@@ -1274,10 +1274,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/blastfmt-fast/README.md">blastfmt-fast</a></b><br><sub>NCBI BLAST+ 2.9.0 (<code>convert2blastmask</code> &amp; <code>blast_formatter</code>) · <a href="https://blast.ncbi.nlm.nih.gov/">Code</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-3-3-29-5x.svg" alt="3.3-29.5x"><br><sub>29.5× 111M interval · 17.6× ASN.1 bin · 15.5× 100k · 5.0× <code>blast_formatter</code></sub></td>
-      <td><sub>1.18s → <b>0.04s</b> (111M) · 0.30s → <b>0.05s</b> (<code>bp200</code>)</sub></td>
-      <td><sub>0 VRAM (AVX-512 / AVX2)</sub></td>
-      <td><sub>100.00% BYTE-EXACT (incl. auto interval)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-15-5-53-7x.svg" alt="15.5-53.7x"><br><sub>53.7× <code>sp100k</code> ASN.1 · 30.0× DNA 50M · 16.0× <code>blast_formatter</code> (v0.2.0)</sub></td>
+      <td><sub>1.61s → <b>0.03s</b> (<code>sp100k</code>) · 0.32s → <b>0.02s</b> (<code>bf</code>)</sub></td>
+      <td><sub>176M → <b>84M</b> XML (−2.1×, 0 VRAM)</sub></td>
+      <td><sub>100% BYTE-EXACT (fixed <code>0xA7</code> BER tag)</sub></td>
     </tr>
     <tr>
       <td><sub>🟠 <b>GPU</b></sub></td>
@@ -1289,10 +1289,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/soapdenovo2-fast/README.md">soapdenovo2-fast</a></b><br><sub>SOAPdenovo2 v2.04 (<code>SOAPdenovo-63mer</code>) · <a href="https://github.com/aquaskyline/SOAPdenovo2">Code</a> · <a href="https://doi.org/10.1186/2047-217X-1-18">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-4-4-10-4x.svg" alt="4.4-10.4x"><br><sub>10.38× 1t / 5.01× 16t (<code>shovill</code>) · 4.37× <i>E. coli</i> 500k (16t)</sub></td>
-      <td><sub>31.13s → <b>3.00s</b> (1t) · 110.60s → <b>25.29s</b> (16t)</sub></td>
-      <td><sub>994M → <b>502M</b> RAM (0 VRAM)</sub></td>
-      <td><sub>N50 331 vs 333 · max 1,473==1,473 · rec 96%</sub></td>
+      <td><img height="20" src="assets/badges/cpu-4-4-10-4x.svg" alt="4.4-10.4x"><br><sub>10.42× 16t / 10.05× 8t (250k PE100) · 10.38× <code>shovill</code> · v0.2.0</sub></td>
+      <td><sub>4.81s → <b>0.48s</b> (8t) · <b>0.46s</b> (16t)</sub></td>
+      <td><sub>825M → <b>75M</b> RAM (−11×, 0 VRAM)</sub></td>
+      <td><sub>J-31=0.9941 · RC anchor fixed · bit-exact</sub></td>
     </tr>
     <tr>
       <td><sub>🟠 <b>GPU</b></sub></td>
@@ -1304,10 +1304,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/gffread-fast/README.md">gffread-fast</a></b><br><sub>Cufflinks v2.2.1 (<code>gffread</code> &amp; <code>cuffcompare</code>) · <a href="https://github.com/gpertea/gffread">Code</a> · <a href="https://doi.org/10.12688/f1000research.23297.2">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-1-4-2-7x.svg" alt="1.4-2.7x"><br><sub>2.65× 100k <code>-w/-x/-y</code> · 2.42× <code>-C/-J/-V</code> · 1.38× <code>cuffcompare</code></sub></td>
-      <td><sub>3.03s → <b>1.14s</b> (100k) · 2.51s → <b>1.82s</b> (50k)</sub></td>
-      <td><sub>163M → <b>128M</b> RAM (0 VRAM)</sub></td>
-      <td><sub>100.00% BYTE-EXACT · 50k/50k class codes</sub></td>
+      <td><img height="20" src="assets/badges/cpu-5-0-16-4x.svg" alt="5.0-16.4x"><br><sub>16.39× <code>cuffcompare</code> 50k · 5.42× 100k <code>-w/-x/-y</code> · 5.06× 50k (v0.2.0)</sub></td>
+      <td><sub>3.85s → <b>0.71s</b> (100k) · 11.64s → <b>0.71s</b> (<code>cc</code>)</sub></td>
+      <td><sub>304M → <b>154M</b> RAM (−49%, 0 VRAM)</sub></td>
+      <td><sub>50k/50k exact · bit-exact vs v0.1.0</sub></td>
     </tr>
     <tr>
       <td><sub>🟠 <b>GPU</b></sub></td>

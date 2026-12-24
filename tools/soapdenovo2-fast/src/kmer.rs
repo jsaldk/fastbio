@@ -1,12 +1,14 @@
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::Mutex;
 use std::thread;
 
 use crate::reads::ReadStore;
 use crate::simd;
 
 const EMPTY_KEY: u64 = u64::MAX;
+pub(crate) const VISITED_BIT: u32 = 1u32 << 31;
 
 #[inline]
 pub fn mix64(mut x: u64) -> u64 {
@@ -47,7 +49,7 @@ pub fn revcomp_u64(mut x: u64, len: usize) -> u64 {
     x = ((x & 0x0f0f_0f0f_0f0f_0f0f) << 4) | ((x >> 4) & 0x0f0f_0f0f_0f0f_0f0f);
     x = ((x & 0x00ff_00ff_00ff_00ff) << 8) | ((x >> 8) & 0x00ff_00ff_00ff_00ff);
     x = ((x & 0x0000_ffff_0000_ffff) << 16) | ((x >> 16) & 0x0000_ffff_0000_ffff);
-    x = (x << 32) | (x >> 32);
+    x = x.rotate_right(32);
     x >> (64 - 2 * len)
 }
 
@@ -81,20 +83,33 @@ pub fn revcomp_seq(seq: &[u8]) -> Vec<u8> {
     out
 }
 
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct EdgeSlot {
+    key: u64,
+    val: u32,
+}
+
 /// Flat open-addressing hash map from canonical u64 key -> u32 value.
+/// Uses AoS slots so key and value share a single cache line on every probe.
 pub struct FlatEdgeMap {
-    keys: Vec<u64>,
-    vals: Vec<u32>,
+    slots: Vec<EdgeSlot>,
     mask: usize,
     len: usize,
 }
 
 impl FlatEdgeMap {
     pub fn with_capacity(expected: usize) -> Self {
-        let cap = (expected.saturating_mul(2)).max(64).next_power_of_two();
+        let needed = (expected.saturating_mul(10) / 7).saturating_add(16);
+        let cap = needed.max(64).next_power_of_two();
         Self {
-            keys: vec![EMPTY_KEY; cap],
-            vals: vec![0u32; cap],
+            slots: vec![
+                EdgeSlot {
+                    key: EMPTY_KEY,
+                    val: 0,
+                };
+                cap
+            ],
             mask: cap - 1,
             len: 0,
         }
@@ -111,41 +126,43 @@ impl FlatEdgeMap {
     }
 
     fn grow(&mut self) {
-        let new_cap = self.keys.len() * 2;
-        let mut new_keys = vec![EMPTY_KEY; new_cap];
-        let mut new_vals = vec![0u32; new_cap];
+        let new_cap = self.slots.len() * 2;
+        let mut new_slots = vec![
+            EdgeSlot {
+                key: EMPTY_KEY,
+                val: 0,
+            };
+            new_cap
+        ];
         let new_mask = new_cap - 1;
-        for i in 0..self.keys.len() {
-            let k = self.keys[i];
+        for slot in &self.slots {
+            let k = slot.key;
             if k != EMPTY_KEY {
                 let mut idx = (mix64(k) as usize) & new_mask;
-                while new_keys[idx] != EMPTY_KEY {
+                while new_slots[idx].key != EMPTY_KEY {
                     idx = (idx + 1) & new_mask;
                 }
-                new_keys[idx] = k;
-                new_vals[idx] = self.vals[i];
+                new_slots[idx] = *slot;
             }
         }
-        self.keys = new_keys;
-        self.vals = new_vals;
+        self.slots = new_slots;
         self.mask = new_mask;
     }
 
     #[inline]
     pub fn add_count(&mut self, key: u64, delta: u32) {
-        if self.len * 10 >= self.keys.len() * 7 {
+        if self.len * 10 >= self.slots.len() * 7 {
             self.grow();
         }
         let mut idx = (mix64(key) as usize) & self.mask;
         loop {
-            let cur = self.keys[idx];
+            let cur = self.slots[idx].key;
             if cur == key {
-                self.vals[idx] = self.vals[idx].saturating_add(delta);
+                self.slots[idx].val = self.slots[idx].val.saturating_add(delta);
                 return;
             }
             if cur == EMPTY_KEY {
-                self.keys[idx] = key;
-                self.vals[idx] = delta;
+                self.slots[idx] = EdgeSlot { key, val: delta };
                 self.len += 1;
                 return;
             }
@@ -155,19 +172,18 @@ impl FlatEdgeMap {
 
     #[inline]
     pub fn insert(&mut self, key: u64, val: u32) {
-        if self.len * 10 >= self.keys.len() * 7 {
+        if self.len * 10 >= self.slots.len() * 7 {
             self.grow();
         }
         let mut idx = (mix64(key) as usize) & self.mask;
         loop {
-            let cur = self.keys[idx];
+            let cur = self.slots[idx].key;
             if cur == key {
-                self.vals[idx] = val;
+                self.slots[idx].val = val;
                 return;
             }
             if cur == EMPTY_KEY {
-                self.keys[idx] = key;
-                self.vals[idx] = val;
+                self.slots[idx] = EdgeSlot { key, val };
                 self.len += 1;
                 return;
             }
@@ -175,13 +191,66 @@ impl FlatEdgeMap {
         }
     }
 
+    /// Single-probe unique insert: returns true if newly inserted, false if key
+    /// already existed (in which case its value is overwritten with `u32::MAX`).
+    #[inline]
+    pub fn insert_or_mark_dup(&mut self, key: u64, val: u32) -> bool {
+        if self.len * 10 >= self.slots.len() * 7 {
+            self.grow();
+        }
+        let mut idx = (mix64(key) as usize) & self.mask;
+        loop {
+            let cur = self.slots[idx].key;
+            if cur == key {
+                self.slots[idx].val = u32::MAX;
+                return false;
+            }
+            if cur == EMPTY_KEY {
+                self.slots[idx] = EdgeSlot { key, val };
+                self.len += 1;
+                return true;
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+
+    /// Marks `key` as visited via `VISITED_BIT`. Returns `Some(cov)` if it was
+    /// present and not previously visited, otherwise `None`.
+    #[inline]
+    pub(crate) fn mark_visited(&mut self, key: u64) -> Option<u32> {
+        let mut idx = (mix64(key) as usize) & self.mask;
+        loop {
+            let cur = self.slots[idx].key;
+            if cur == key {
+                let v = self.slots[idx].val;
+                if (v & VISITED_BIT) != 0 {
+                    return None;
+                }
+                self.slots[idx].val = v | VISITED_BIT;
+                return Some(v);
+            }
+            if cur == EMPTY_KEY {
+                return None;
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+
+    pub(crate) fn clear_visited_all(&mut self) {
+        for slot in &mut self.slots {
+            if slot.key != EMPTY_KEY {
+                slot.val &= !VISITED_BIT;
+            }
+        }
+    }
+
     #[inline]
     pub fn get(&self, key: u64) -> Option<u32> {
         let mut idx = (mix64(key) as usize) & self.mask;
         loop {
-            let cur = self.keys[idx];
+            let cur = self.slots[idx].key;
             if cur == key {
-                return Some(self.vals[idx]);
+                return Some(self.slots[idx].val);
             }
             if cur == EMPTY_KEY {
                 return None;
@@ -192,11 +261,9 @@ impl FlatEdgeMap {
 
     pub fn into_sorted_vec(self, min_count: u32) -> Vec<(u64, u32)> {
         let mut out = Vec::with_capacity(self.len);
-        for i in 0..self.keys.len() {
-            let k = self.keys[i];
-            let v = self.vals[i];
-            if k != EMPTY_KEY && v >= min_count {
-                out.push((k, v));
+        for slot in self.slots {
+            if slot.key != EMPTY_KEY && slot.val >= min_count {
+                out.push((slot.key, slot.val));
             }
         }
         out.sort_unstable_by_key(|e| e.0);
@@ -213,8 +280,9 @@ impl FlatEdgeMap {
 }
 
 /// Deterministic parallel CPU SIMD counting of canonical (k+1)-mers (k in 13..=31).
-/// Uses partitioned sharded flat open-addressing hash tables -> zero lock contention
-/// and 100% deterministic sorted (canon_edge, count) output across any thread count.
+/// Uses bounded thread-local batch buffers flushing into partitioned sharded flat
+/// open-addressing hash tables -> low peak RSS, near-zero contention, and 100%
+/// deterministic sorted (canon_edge, count) output across any thread count.
 pub fn count_edges_cpu_k31(
     reads: &ReadStore,
     k: usize,
@@ -222,17 +290,17 @@ pub fn count_edges_cpu_k31(
     min_count: u32,
 ) -> Vec<(u64, u32)> {
     const NUM_SHARDS: usize = 64;
+    const FLUSH_CAP: usize = 256;
+
     let n_reads = reads.n_reads();
     if n_reads == 0 {
         return Vec::new();
     }
     let nt = n_threads.max(1).min(n_reads);
-    let chunk = (n_reads + nt - 1) / nt;
+    let chunk = n_reads.div_ceil(nt);
 
-    // Phase 1: parallel SIMD extraction into thread-local shard buckets.
-    // Note: if nt == 1, count directly in a single FlatEdgeMap without bucket copy.
     if nt == 1 {
-        let est = (reads.bytes.len() / 2).max(1024);
+        let est = (reads.bytes.len() / 8).max(1024);
         let mut map = FlatEdgeMap::with_capacity(est);
         let mut scratch = Vec::with_capacity(256);
         let mut edges = Vec::with_capacity(256);
@@ -246,14 +314,20 @@ pub fn count_edges_cpu_k31(
         return map.into_sorted_vec(min_count);
     }
 
-    let thread_shards: Vec<Vec<Vec<u64>>> = thread::scope(|s| {
-        let mut handles = Vec::with_capacity(nt);
+    let per_shard_est = (reads.bytes.len() / (8 * NUM_SHARDS)).max(256);
+    let shards: Vec<Mutex<FlatEdgeMap>> = (0..NUM_SHARDS)
+        .map(|_| Mutex::new(FlatEdgeMap::with_capacity(per_shard_est)))
+        .collect();
+
+    // Phase 1: parallel SIMD extraction with small local shard batch buffers.
+    thread::scope(|s| {
+        let shards_ref = &shards;
         for t in 0..nt {
             let start = t * chunk;
             let end = (start + chunk).min(n_reads);
-            handles.push(s.spawn(move || {
-                let mut shards: Vec<Vec<u64>> = (0..NUM_SHARDS)
-                    .map(|_| Vec::new())
+            s.spawn(move || {
+                let mut local: Vec<Vec<u64>> = (0..NUM_SHARDS)
+                    .map(|_| Vec::with_capacity(FLUSH_CAP))
                     .collect();
                 let mut scratch = Vec::with_capacity(256);
                 let mut edges = Vec::with_capacity(256);
@@ -261,43 +335,45 @@ pub fn count_edges_cpu_k31(
                     edges.clear();
                     simd::extract_canon_edges_u64(reads.seq(i), k, &mut scratch, &mut edges);
                     for &e in &edges {
-                        let sh = ((mix64(e)) >> 58) as usize;
-                        shards[sh].push(e);
+                        let sh = (mix64(e) >> 58) as usize;
+                        let buf = &mut local[sh];
+                        buf.push(e);
+                        if buf.len() == FLUSH_CAP {
+                            let mut g = shards_ref[sh].lock().unwrap();
+                            for &x in buf.iter() {
+                                g.add_count(x, 1);
+                            }
+                            buf.clear();
+                        }
                     }
                 }
-                shards
-            }));
+                for (sh, buf) in local.iter_mut().enumerate() {
+                    if !buf.is_empty() {
+                        let mut g = shards_ref[sh].lock().unwrap();
+                        for &x in buf.iter() {
+                            g.add_count(x, 1);
+                        }
+                        buf.clear();
+                    }
+                }
+            });
         }
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
 
-    // Phase 2: parallel shard reduction into sorted (edge, count) slices.
+    // Phase 2: parallel shard drain + sort.
     let shard_results: Vec<Vec<(u64, u32)>> = thread::scope(|s| {
         let mut handles = Vec::with_capacity(nt);
-        let sh_per_t = (NUM_SHARDS + nt - 1) / nt;
-        let ts_ref = &thread_shards;
-        for t in 0..nt {
-            let sh_start = t * sh_per_t;
-            let sh_end = (sh_start + sh_per_t).min(NUM_SHARDS);
-            if sh_start >= sh_end {
-                continue;
+        let sh_per_t = NUM_SHARDS.div_ceil(nt);
+        let mut iter = shards.into_iter();
+        for _t in 0..nt {
+            let batch: Vec<Mutex<FlatEdgeMap>> = iter.by_ref().take(sh_per_t).collect();
+            if batch.is_empty() {
+                break;
             }
             handles.push(s.spawn(move || {
                 let mut out = Vec::new();
-                for sh in sh_start..sh_end {
-                    let mut total = 0usize;
-                    for ts in ts_ref {
-                        total += ts[sh].len();
-                    }
-                    if total == 0 {
-                        continue;
-                    }
-                    let mut map = FlatEdgeMap::with_capacity((total / 3).max(64));
-                    for ts in ts_ref {
-                        for &e in &ts[sh] {
-                            map.add_count(e, 1);
-                        }
-                    }
+                for m in batch {
+                    let map = m.into_inner().unwrap();
                     let part = map.into_sorted_vec(min_count);
                     out.extend_from_slice(&part);
                 }

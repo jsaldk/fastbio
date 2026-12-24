@@ -59,12 +59,18 @@ const char *bf_simd_name(int mode) {
     }
 }
 
+static int g_cached_cap = -1;
+
 static int resolve_mode(int mode) {
+    int cap = __atomic_load_n(&g_cached_cap, __ATOMIC_RELAXED);
+    if (cap < 0) {
+        cap = bf_simd_detect();
+        __atomic_store_n(&g_cached_cap, cap, __ATOMIC_RELAXED);
+    }
     if (mode == BF_SIMD_AUTO) {
-        return bf_simd_detect();
+        return cap;
     }
 #if defined(__x86_64__) || defined(_M_X64)
-    int cap = bf_simd_detect();
     if (mode == BF_SIMD_AVX512 && cap < BF_SIMD_AVX512) return cap;
     if (mode == BF_SIMD_AVX2 && cap < BF_SIMD_AVX2) return cap;
     return mode;

@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 use crate::gzip;
@@ -236,6 +236,83 @@ fn parse_fastq_records(raw: &[u8]) -> Result<Vec<FqRec<'_>>, String> {
     Ok(recs)
 }
 
+fn is_gzip_file(path: &Path) -> io::Result<bool> {
+    let mut f = File::open(path)?;
+    let mut magic = [0u8; 2];
+    let n = f.read(&mut magic)?;
+    Ok(n == 2 && magic[0] == 0x1f && magic[1] == 0x8b)
+}
+
+struct StreamFqRecord {
+    header: Vec<u8>,
+    seq: Vec<u8>,
+    plus: Vec<u8>,
+    qual: Vec<u8>,
+}
+
+impl StreamFqRecord {
+    fn new() -> Self {
+        Self {
+            header: Vec::with_capacity(128),
+            seq: Vec::with_capacity(256),
+            plus: Vec::with_capacity(64),
+            qual: Vec::with_capacity(256),
+        }
+    }
+
+    fn next_from(&mut self, r: &mut BufReader<File>) -> Result<bool, String> {
+        loop {
+            self.header.clear();
+            let n = r
+                .read_until(b'\n', &mut self.header)
+                .map_err(|e| format!("read error: {}", e))?;
+            if n == 0 {
+                return Ok(false);
+            }
+            trim_line_end(&mut self.header);
+            if !self.header.is_empty() {
+                break;
+            }
+        }
+        if self.header[0] != b'@' {
+            return Err("malformed FASTQ record: missing '@'".to_string());
+        }
+        self.seq.clear();
+        if r.read_until(b'\n', &mut self.seq)
+            .map_err(|e| format!("read error: {}", e))?
+            == 0
+        {
+            return Err("malformed FASTQ record: truncated sequence".to_string());
+        }
+        trim_line_end(&mut self.seq);
+        self.plus.clear();
+        if r.read_until(b'\n', &mut self.plus)
+            .map_err(|e| format!("read error: {}", e))?
+            == 0
+        {
+            return Err("malformed FASTQ record: truncated '+' line".to_string());
+        }
+        self.qual.clear();
+        if r.read_until(b'\n', &mut self.qual)
+            .map_err(|e| format!("read error: {}", e))?
+            == 0
+        {
+            return Err("malformed FASTQ record: truncated quality".to_string());
+        }
+        Ok(true)
+    }
+}
+
+#[inline]
+fn trim_line_end(buf: &mut Vec<u8>) {
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+}
+
 pub fn run_fq2fa(
     merge: bool,
     paired: bool,
@@ -245,56 +322,110 @@ pub fn run_fq2fa(
 ) -> Result<(), String> {
     let out_file = File::create(out_path)
         .map_err(|e| format!("failed to create {}: {}", out_path, e))?;
-    let mut w = BufWriter::with_capacity(1 << 20, out_file);
+    let mut w = BufWriter::with_capacity(1 << 18, out_file);
 
     if merge {
         if inputs.len() != 2 {
             return Err("fq2fa --merge requires exactly 2 input FASTQ files".to_string());
         }
-        let r1 = gzip::read_file_maybe_gzip(Path::new(&inputs[0]))
-            .map_err(|e| format!("failed to read {}: {}", inputs[0], e))?;
-        let r2 = gzip::read_file_maybe_gzip(Path::new(&inputs[1]))
-            .map_err(|e| format!("failed to read {}: {}", inputs[1], e))?;
-        let recs1 = parse_fastq_records(&r1)?;
-        let recs2 = parse_fastq_records(&r2)?;
-        let count = recs1.len().min(recs2.len());
-        for i in 0..count {
-            let a = &recs1[i];
-            let b = &recs2[i];
-            if filter && (contains_n(a.seq) || contains_n(b.seq)) {
-                continue;
+        let gz1 = is_gzip_file(Path::new(&inputs[0]))
+            .map_err(|e| format!("failed to open {}: {}", inputs[0], e))?;
+        let gz2 = is_gzip_file(Path::new(&inputs[1]))
+            .map_err(|e| format!("failed to open {}: {}", inputs[1], e))?;
+        if !gz1 && !gz2 {
+            let f1 = File::open(&inputs[0])
+                .map_err(|e| format!("failed to open {}: {}", inputs[0], e))?;
+            let f2 = File::open(&inputs[1])
+                .map_err(|e| format!("failed to open {}: {}", inputs[1], e))?;
+            let mut br1 = BufReader::with_capacity(1 << 18, f1);
+            let mut br2 = BufReader::with_capacity(1 << 18, f2);
+            let mut a = StreamFqRecord::new();
+            let mut b = StreamFqRecord::new();
+            while a.next_from(&mut br1)? && b.next_from(&mut br2)? {
+                if filter && (contains_n(&a.seq) || contains_n(&b.seq)) {
+                    continue;
+                }
+                write_fa_record(&mut w, &a.header[1..], &a.seq)?;
+                write_fa_record(&mut w, &b.header[1..], &b.seq)?;
             }
-            write_fa_record(&mut w, a.header, a.seq)?;
-            write_fa_record(&mut w, b.header, b.seq)?;
+        } else {
+            let r1 = gzip::read_file_maybe_gzip(Path::new(&inputs[0]))
+                .map_err(|e| format!("failed to read {}: {}", inputs[0], e))?;
+            let r2 = gzip::read_file_maybe_gzip(Path::new(&inputs[1]))
+                .map_err(|e| format!("failed to read {}: {}", inputs[1], e))?;
+            let recs1 = parse_fastq_records(&r1)?;
+            let recs2 = parse_fastq_records(&r2)?;
+            let count = recs1.len().min(recs2.len());
+            for i in 0..count {
+                let a = &recs1[i];
+                let b = &recs2[i];
+                if filter && (contains_n(a.seq) || contains_n(b.seq)) {
+                    continue;
+                }
+                write_fa_record(&mut w, a.header, a.seq)?;
+                write_fa_record(&mut w, b.header, b.seq)?;
+            }
         }
     } else if paired {
         if inputs.len() != 1 {
             return Err("fq2fa --paired requires exactly 1 input FASTQ file".to_string());
         }
-        let r = gzip::read_file_maybe_gzip(Path::new(&inputs[0]))
-            .map_err(|e| format!("failed to read {}: {}", inputs[0], e))?;
-        let recs = parse_fastq_records(&r)?;
-        let mut i = 0usize;
-        while i + 1 < recs.len() {
-            let a = &recs[i];
-            let b = &recs[i + 1];
-            i += 2;
-            if filter && (contains_n(a.seq) || contains_n(b.seq)) {
-                continue;
+        let gz = is_gzip_file(Path::new(&inputs[0]))
+            .map_err(|e| format!("failed to open {}: {}", inputs[0], e))?;
+        if !gz {
+            let f = File::open(&inputs[0])
+                .map_err(|e| format!("failed to open {}: {}", inputs[0], e))?;
+            let mut br = BufReader::with_capacity(1 << 18, f);
+            let mut a = StreamFqRecord::new();
+            let mut b = StreamFqRecord::new();
+            while a.next_from(&mut br)? && b.next_from(&mut br)? {
+                if filter && (contains_n(&a.seq) || contains_n(&b.seq)) {
+                    continue;
+                }
+                write_fa_record(&mut w, &a.header[1..], &a.seq)?;
+                write_fa_record(&mut w, &b.header[1..], &b.seq)?;
             }
-            write_fa_record(&mut w, a.header, a.seq)?;
-            write_fa_record(&mut w, b.header, b.seq)?;
-        }
-    } else {
-        for inp in inputs {
-            let r = gzip::read_file_maybe_gzip(Path::new(inp))
-                .map_err(|e| format!("failed to read {}: {}", inp, e))?;
+        } else {
+            let r = gzip::read_file_maybe_gzip(Path::new(&inputs[0]))
+                .map_err(|e| format!("failed to read {}: {}", inputs[0], e))?;
             let recs = parse_fastq_records(&r)?;
-            for a in &recs {
-                if filter && contains_n(a.seq) {
+            let mut i = 0usize;
+            while i + 1 < recs.len() {
+                let a = &recs[i];
+                let b = &recs[i + 1];
+                i += 2;
+                if filter && (contains_n(a.seq) || contains_n(b.seq)) {
                     continue;
                 }
                 write_fa_record(&mut w, a.header, a.seq)?;
+                write_fa_record(&mut w, b.header, b.seq)?;
+            }
+        }
+    } else {
+        for inp in inputs {
+            let gz = is_gzip_file(Path::new(inp))
+                .map_err(|e| format!("failed to open {}: {}", inp, e))?;
+            if !gz {
+                let f = File::open(inp)
+                    .map_err(|e| format!("failed to open {}: {}", inp, e))?;
+                let mut br = BufReader::with_capacity(1 << 18, f);
+                let mut a = StreamFqRecord::new();
+                while a.next_from(&mut br)? {
+                    if filter && contains_n(&a.seq) {
+                        continue;
+                    }
+                    write_fa_record(&mut w, &a.header[1..], &a.seq)?;
+                }
+            } else {
+                let r = gzip::read_file_maybe_gzip(Path::new(inp))
+                    .map_err(|e| format!("failed to read {}: {}", inp, e))?;
+                let recs = parse_fastq_records(&r)?;
+                for a in &recs {
+                    if filter && contains_n(a.seq) {
+                        continue;
+                    }
+                    write_fa_record(&mut w, a.header, a.seq)?;
+                }
             }
         }
     }

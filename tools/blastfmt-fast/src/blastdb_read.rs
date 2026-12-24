@@ -572,7 +572,7 @@ fn try_read_seqid_list(raw: &[u8], pos: &mut usize) -> Option<(String, String, S
                         continue;
                     }
                 }
-            } else if depth == 1 && tag == 0xA9 {
+            } else if depth == 1 && tag == 0xA7 {
                 // swissprot ::= Textseq-id
                 let mut lp = *pos;
                 if let Some((acc, ver, name)) = try_read_textseq(raw, &mut lp) {
@@ -589,7 +589,7 @@ fn try_read_seqid_list(raw: &[u8], pos: &mut usize) -> Option<(String, String, S
                     *pos = lp;
                     continue;
                 }
-            } else if depth == 1 && (tag == 0xA4 || tag == 0xA5 || tag == 0xAC || tag == 0xAA) {
+            } else if depth == 1 && (tag == 0xA4 || tag == 0xA5 || tag == 0xAC || tag == 0xA9) {
                 let mut lp = *pos;
                 if let Some((acc, ver, _name)) = try_read_textseq(raw, &mut lp) {
                     let av = match ver {

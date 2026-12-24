@@ -12,7 +12,9 @@ use soapdenovo2_fast::scaffold::{
 };
 use soapdenovo2_fast::simd::{set_simd_mode, SimdMode};
 
-const VERSION: &str = "0.1.0";
+const VERSION: &str = "0.2.0";
+
+type EdgeList = Vec<(u64, u32)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeviceMode {
@@ -113,8 +115,10 @@ fn parse_args(args: &[String]) -> Result<Option<CliOpts>, String> {
         return Ok(None);
     }
 
-    let mut opts = CliOpts::default();
-    opts.cmd = args[0].clone();
+    let mut opts = CliOpts {
+        cmd: args[0].clone(),
+        ..Default::default()
+    };
     match opts.cmd.as_str() {
         "all" | "pregraph" | "sparse_pregraph" | "contig" | "map" | "scaff" => {}
         other => return Err(format!("unknown subcommand '{other}'")),
@@ -206,7 +210,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliOpts>, String> {
         i += 1;
     }
 
-    if opts.k < 13 || opts.k > 63 || opts.k % 2 == 0 {
+    if opts.k < 13 || opts.k > 63 || opts.k.is_multiple_of(2) {
         return Err(format!("-K must be an odd integer in 13..=63 (got {})", opts.k));
     }
     if opts.k > 31 {
@@ -221,7 +225,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliOpts>, String> {
     Ok(Some(opts))
 }
 
-fn count_edges(opts: &CliOpts, reads: &ReadStore) -> Result<(Vec<(u64, u32)>, &'static str), String> {
+fn count_edges(opts: &CliOpts, reads: &ReadStore) -> Result<(EdgeList, &'static str), String> {
     let min_count = opts.kmer_freq_cutoff.saturating_add(1).max(1);
     match opts.device {
         DeviceMode::Cpu => Ok((count_edges_cpu_k31(reads, opts.k, opts.threads, min_count), "cpu")),

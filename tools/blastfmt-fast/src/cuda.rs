@@ -104,10 +104,10 @@ impl CudaShim {
             if h.is_null() {
                 continue;
             }
-            let p_count = unsafe { dlsym(h, b"bf_cuda_device_count\0".as_ptr() as *const c_char) };
-            let p_info = unsafe { dlsym(h, b"bf_cuda_device_info\0".as_ptr() as *const c_char) };
-            let p_scan = unsafe { dlsym(h, b"bf_cuda_scan_lower_runs\0".as_ptr() as *const c_char) };
-            let p_batch = unsafe { dlsym(h, b"bf_cuda_scan_fasta_batch\0".as_ptr() as *const c_char) };
+            let p_count = unsafe { dlsym(h, c"bf_cuda_device_count".as_ptr()) };
+            let p_info = unsafe { dlsym(h, c"bf_cuda_device_info".as_ptr()) };
+            let p_scan = unsafe { dlsym(h, c"bf_cuda_scan_lower_runs".as_ptr()) };
+            let p_batch = unsafe { dlsym(h, c"bf_cuda_scan_fasta_batch".as_ptr()) };
             if p_count.is_null() || p_info.is_null() || p_scan.is_null() || p_batch.is_null() {
                 unsafe { dlclose(h) };
                 continue;

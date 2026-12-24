@@ -165,30 +165,80 @@ enum SampleCallState {
 
 struct EvaluatedSample {
     state: SampleCallState,
-    cons: String,
     raw_depth: u32,
     qual_depth: u32,
     bv: BestVariant,
-    pval: f64,
-    gq: u32,
+    /// `None` when skipped during evaluation (guaranteed non-variant); computed lazily only if emitted.
+    pval: Option<f64>,
+}
+
+struct CallerScratch {
+    called_alleles: Vec<AlleleKind>,
+    evals: Vec<EvaluatedSample>,
+}
+
+impl CallerScratch {
+    fn with_capacity(n_samples: usize) -> Self {
+        Self {
+            called_alleles: Vec::with_capacity(4),
+            evals: Vec::with_capacity(n_samples),
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.called_alleles.clear();
+        self.evals.clear();
+    }
+}
+
+#[inline]
+fn write_sample_cons(out: &mut String, state: SampleCallState, ref_up: u8, allele: &AlleleKind) {
+    match state {
+        SampleCallState::NotCalled => out.push('N'),
+        SampleCallState::Ref => out.push(ref_up as char),
+        SampleCallState::Het => match allele {
+            AlleleKind::Snp(alt) => out.push(stats::iupac_code(ref_up, *alt) as char),
+            AlleleKind::Indel(is_del, seq) => {
+                out.push_str("*/");
+                out.push(if *is_del { '-' } else { '+' });
+                for &c in seq {
+                    out.push(c as char);
+                }
+            }
+            AlleleKind::None => out.push(ref_up as char),
+        },
+        SampleCallState::Hom => match allele {
+            AlleleKind::Snp(alt) => out.push(*alt as char),
+            AlleleKind::Indel(is_del, seq) => {
+                let sign = if *is_del { '-' } else { '+' };
+                out.push(sign);
+                for &c in seq {
+                    out.push(c as char);
+                }
+                out.push('/');
+                out.push(sign);
+                for &c in seq {
+                    out.push(c as char);
+                }
+            }
+            AlleleKind::None => out.push(ref_up as char),
+        },
+    }
 }
 
 fn evaluate_sample_against_allele(
     tally: &SampleTally,
-    ref_base: u8,
     target_allele: &AlleleKind,
     cfg: &CallConfig,
 ) -> EvaluatedSample {
-    let ref_up = ref_base.to_ascii_uppercase();
     if tally.qual_depth < cfg.min_coverage {
         return EvaluatedSample {
             state: SampleCallState::NotCalled,
-            cons: "N".to_string(),
             raw_depth: tally.raw_depth,
             qual_depth: tally.qual_depth,
             bv: tally.stats_for_allele(&AlleleKind::None),
-            pval: 1.0,
-            gq: 0,
+            pval: Some(1.0),
         };
     }
 
@@ -198,9 +248,17 @@ fn evaluate_sample_against_allele(
         tally.stats_for_allele(target_allele)
     };
 
-    let pval = if bv.reads2 == 0 {
-        1.0
-    } else if tally.indels.is_empty() && *target_allele == AlleleKind::None {
+    if bv.allele == AlleleKind::None || bv.reads2 < cfg.min_reads2 || bv.freq < cfg.min_var_freq {
+        return EvaluatedSample {
+            state: SampleCallState::Ref,
+            raw_depth: tally.raw_depth,
+            qual_depth: tally.qual_depth,
+            pval: if bv.reads2 == 0 { Some(1.0) } else { None },
+            bv,
+        };
+    }
+
+    let pval = if tally.indels.is_empty() && *target_allele == AlleleKind::None {
         if let Some(gp) = tally.gpu_best_var_pval {
             gp
         } else {
@@ -210,56 +268,27 @@ fn evaluate_sample_against_allele(
         simd::fisher_var_pval(bv.reads1, bv.reads2)
     };
 
-    let is_var = bv.allele != AlleleKind::None
-        && bv.reads2 >= cfg.min_reads2
-        && bv.freq >= cfg.min_var_freq
-        && pval <= cfg.p_value;
-
-    if !is_var {
-        let gq = stats::wt_gq(bv.reads1, bv.reads2);
+    if pval > cfg.p_value {
         return EvaluatedSample {
             state: SampleCallState::Ref,
-            cons: (ref_up as char).to_string(),
             raw_depth: tally.raw_depth,
             qual_depth: tally.qual_depth,
             bv,
-            pval,
-            gq,
+            pval: Some(pval),
         };
     }
 
     let is_hom = bv.freq >= cfg.min_freq_for_hom;
-    let cons = match &bv.allele {
-        AlleleKind::Snp(alt) => {
-            if is_hom {
-                (*alt as char).to_string()
-            } else {
-                (stats::iupac_code(ref_up, *alt) as char).to_string()
-            }
-        }
-        AlleleKind::Indel(is_del, seq) => {
-            let vstr = AlleleKind::Indel(*is_del, seq.clone()).format_var();
-            if is_hom {
-                format!("{vstr}/{vstr}")
-            } else {
-                format!("*/{vstr}")
-            }
-        }
-        AlleleKind::None => (ref_up as char).to_string(),
-    };
-    let gq = stats::phred_from_pval(pval);
     EvaluatedSample {
         state: if is_hom {
             SampleCallState::Hom
         } else {
             SampleCallState::Het
         },
-        cons,
         raw_depth: tally.raw_depth,
         qual_depth: tally.qual_depth,
         bv,
-        pval,
-        gq,
+        pval: Some(pval),
     }
 }
 
@@ -286,12 +315,14 @@ fn format_vcf_ref_alt(ref_base: u8, allele: &AlleleKind) -> (String, String) {
 }
 
 /// Process a single mpileup locus given already-parsed sample tallies.
+#[allow(clippy::too_many_arguments)]
 fn call_mpileup_locus(
     chrom: &str,
     pos: u32,
     ref_base: u8,
     tallies: &[SampleTally],
     cfg: &CallConfig,
+    scratch: &mut CallerScratch,
     out: &mut String,
     summary: &mut CallSummary,
 ) {
@@ -299,25 +330,26 @@ fn call_mpileup_locus(
     let ref_up = ref_base.to_ascii_uppercase();
     let n_samples = tallies.len();
 
-    // Evaluate each sample independently against its own best variant allele
+    scratch.clear();
     let mut site_allele = AlleleKind::None;
     let mut best_site_var_reads = 0u32;
-    let mut called_alleles: Vec<AlleleKind> = Vec::new();
-    let mut evals: Vec<EvaluatedSample> = Vec::with_capacity(n_samples);
 
     for t in tallies {
-        let ev = evaluate_sample_against_allele(t, ref_up, &AlleleKind::None, cfg);
+        let ev = evaluate_sample_against_allele(t, &AlleleKind::None, cfg);
         if matches!(ev.state, SampleCallState::Het | SampleCallState::Hom) {
-            if !called_alleles.contains(&ev.bv.allele) {
-                called_alleles.push(ev.bv.allele.clone());
+            if !scratch.called_alleles.contains(&ev.bv.allele) {
+                scratch.called_alleles.push(ev.bv.allele.clone());
             }
             if ev.bv.reads2 > best_site_var_reads {
                 best_site_var_reads = ev.bv.reads2;
                 site_allele = ev.bv.allele.clone();
             }
         }
-        evals.push(ev);
+        scratch.evals.push(ev);
     }
+
+    let called_alleles = &scratch.called_alleles;
+    let evals = &scratch.evals;
 
     let mut samples_ref = 0u32;
     let mut samples_het = 0u32;
@@ -384,6 +416,11 @@ fn call_mpileup_locus(
         }
     }
 
+    // Fast early exit before strand filter for non-variant sites
+    if !is_variant_pos && (cfg.mode != CallMode::Mpileup2Cns || cfg.variants_only) {
+        return;
+    }
+
     let sf = if is_variant_pos {
         stats::evaluate_mpileup_strand_filter(
             sf_r1_plus,
@@ -437,9 +474,9 @@ fn call_mpileup_locus(
         } else {
             // Multi-allelic site: format common ref and comma-separated alt list
             let mut max_del_seq: Option<&[u8]> = None;
-            for al in &called_alleles {
+            for al in called_alleles {
                 if let AlleleKind::Indel(true, seq) = al {
-                    if max_del_seq.map_or(true, |m| seq.len() > m.len()) {
+                    if max_del_seq.is_none_or(|m| seq.len() > m.len()) {
                         max_del_seq = Some(seq.as_slice());
                     }
                 }
@@ -465,33 +502,50 @@ fn call_mpileup_locus(
             out,
             "{chrom}\t{pos}\t.\t{vref}\t{valt}\t.\t{filter_str}\tADP={adp};WT={samples_ref};HET={samples_het};HOM={samples_hom};NC={samples_nc}\tGT:GQ:SDP:DP:RD:AD:FREQ:PVAL:RBQ:ABQ:RDF:RDR:ADF:ADR"
         );
-        for ev in &evals {
+        for ev in evals {
             match ev.state {
                 SampleCallState::NotCalled => {
                     let _ = write!(out, "\t./.:.:{}", ev.qual_depth);
                 }
                 _ => {
+                    let pval = ev.pval.unwrap_or_else(|| {
+                        if ev.bv.reads2 == 0 {
+                            1.0
+                        } else {
+                            simd::fisher_var_pval(ev.bv.reads1, ev.bv.reads2)
+                        }
+                    });
+                    let gq = if ev.state == SampleCallState::Ref {
+                        stats::wt_gq(ev.bv.reads1, ev.bv.reads2)
+                    } else {
+                        stats::phred_from_pval(pval)
+                    };
                     let alt_idx = called_alleles
                         .iter()
                         .position(|a| a == &ev.bv.allele)
                         .map(|p| p + 1)
                         .unwrap_or(1);
-                    let gt = match ev.state {
-                        SampleCallState::Ref => "0/0".to_string(),
-                        SampleCallState::Het => format!("0/{alt_idx}"),
-                        SampleCallState::Hom => format!("{alt_idx}/{alt_idx}"),
-                        SampleCallState::NotCalled => "./.".to_string(),
-                    };
-                    let freq_s = stats::format_pct(ev.bv.freq);
-                    let pval_s = stats::format_sci(ev.pval);
+                    match ev.state {
+                        SampleCallState::Ref => out.push_str("\t0/0:"),
+                        SampleCallState::Het => {
+                            let _ = write!(out, "\t0/{alt_idx}:");
+                        }
+                        SampleCallState::Hom => {
+                            let _ = write!(out, "\t{alt_idx}/{alt_idx}:");
+                        }
+                        SampleCallState::NotCalled => out.push_str("\t./.:"),
+                    }
                     let _ = write!(
                         out,
-                        "\t{gt}:{}:{}:{}:{}:{}:{freq_s}:{pval_s}:{}:{}:{}:{}:{}:{}",
-                        ev.gq,
-                        ev.raw_depth,
-                        ev.qual_depth,
-                        ev.bv.reads1,
-                        ev.bv.reads2,
+                        "{gq}:{}:{}:{}:{}:",
+                        ev.raw_depth, ev.qual_depth, ev.bv.reads1, ev.bv.reads2,
+                    );
+                    stats::write_pct(out, ev.bv.freq);
+                    out.push(':');
+                    stats::write_sci(out, pval);
+                    let _ = write!(
+                        out,
+                        ":{}:{}:{}:{}:{}:{}",
                         ev.bv.avg_qual1,
                         ev.bv.avg_qual2,
                         ev.bv.reads1_plus,
@@ -505,14 +559,25 @@ fn call_mpileup_locus(
         out.push('\n');
     } else {
         // Tabular VarScan mpileup2* format
-        let var_str = if is_variant_pos {
-            site_allele.format_var()
+        let _ = write!(out, "{chrom}\t{pos}\t{}\t", ref_up as char);
+        if is_variant_pos {
+            match &site_allele {
+                AlleleKind::None => out.push('.'),
+                AlleleKind::Snp(b) => out.push(*b as char),
+                AlleleKind::Indel(is_del, seq) => {
+                    out.push(if *is_del { '-' } else { '+' });
+                    for &c in seq {
+                        out.push(c as char);
+                    }
+                }
+            }
         } else {
-            ".".to_string()
-        };
+            out.push('.');
+        }
+        out.push('\t');
 
-        let pool_cons_field = if samples_nc == n_samples as u32 {
-            format!("N:{pool_cov}:-:-:-:-")
+        if samples_nc == n_samples as u32 {
+            let _ = write!(out, "N:{pool_cov}:-:-:-:-");
         } else {
             let denom = if n_samples > 1 {
                 pool_r1 + pool_r2
@@ -533,58 +598,45 @@ fn call_mpileup_locus(
                 && pool_r2 >= cfg.min_reads2
                 && pool_freq >= cfg.min_var_freq
                 && pool_pval <= cfg.p_value;
-            let pool_cons = if !pool_is_var {
-                (ref_up as char).to_string()
+            let pool_state = if !pool_is_var {
+                SampleCallState::Ref
+            } else if pool_freq >= cfg.min_freq_for_hom {
+                SampleCallState::Hom
             } else {
-                let is_hom = pool_freq >= cfg.min_freq_for_hom;
-                match &site_allele {
-                    AlleleKind::Snp(alt) => {
-                        if is_hom {
-                            (*alt as char).to_string()
-                        } else {
-                            (stats::iupac_code(ref_up, *alt) as char).to_string()
-                        }
-                    }
-                    AlleleKind::Indel(is_del, seq) => {
-                        let vs = AlleleKind::Indel(*is_del, seq.clone()).format_var();
-                        if is_hom {
-                            format!("{vs}/{vs}")
-                        } else {
-                            format!("*/{vs}")
-                        }
-                    }
-                    AlleleKind::None => (ref_up as char).to_string(),
-                }
+                SampleCallState::Het
             };
-            format!(
-                "{pool_cons}:{pool_cov}:{pool_r1}:{pool_r2}:{}:{}",
-                stats::format_pct(pool_freq),
-                stats::format_sci(pool_pval)
-            )
-        };
+            write_sample_cons(out, pool_state, ref_up, &site_allele);
+            let _ = write!(out, ":{pool_cov}:{pool_r1}:{pool_r2}:");
+            stats::write_pct(out, pool_freq);
+            out.push(':');
+            stats::write_sci(out, pool_pval);
+        }
+        out.push('\t');
 
-        let sf_field = if !sf.passed {
-            format!(
-                "Fail:{sf_r1_plus}:{sf_r1_minus}:{sf_r2_plus}:{sf_r2_minus}:{}",
-                stats::format_sci(sf.strand_pval)
-            )
+        if !sf.passed {
+            let _ = write!(
+                out,
+                "Fail:{sf_r1_plus}:{sf_r1_minus}:{sf_r2_plus}:{sf_r2_minus}:"
+            );
+            stats::write_sci(out, sf.strand_pval);
         } else if let Some(frac) = sf.biased_frac {
-            format!(
-                "Pass:{}:{sf_r1_plus}:{sf_r1_minus}:{sf_r2_plus}:{sf_r2_minus}:{}",
+            let _ = write!(
+                out,
+                "Pass:{}:{sf_r1_plus}:{sf_r1_minus}:{sf_r2_plus}:{sf_r2_minus}:",
                 stats::format_java_double(frac),
-                stats::format_sci(sf.strand_pval)
-            )
+            );
+            stats::write_sci(out, sf.strand_pval);
         } else {
-            format!(
-                "Pass:{sf_r1_plus}:{sf_r1_minus}:{sf_r2_plus}:{sf_r2_minus}:{}",
-                stats::format_sci(sf.strand_pval)
-            )
-        };
+            let _ = write!(
+                out,
+                "Pass:{sf_r1_plus}:{sf_r1_minus}:{sf_r2_plus}:{sf_r2_minus}:"
+            );
+            stats::write_sci(out, sf.strand_pval);
+        }
 
         let _ = write!(
             out,
-            "{chrom}\t{pos}\t{}\t{var_str}\t{pool_cons_field}\t{sf_field}\t{samples_ref}\t{samples_het}\t{samples_hom}\t{samples_nc}\t",
-            ref_up as char
+            "\t{samples_ref}\t{samples_het}\t{samples_hom}\t{samples_nc}\t"
         );
 
         for (i, ev) in evals.iter().enumerate() {
@@ -594,16 +646,22 @@ fn call_mpileup_locus(
             if ev.state == SampleCallState::NotCalled {
                 let _ = write!(out, "N:{}:-:-:-:-", ev.qual_depth);
             } else {
+                let pval = ev.pval.unwrap_or_else(|| {
+                    if ev.bv.reads2 == 0 {
+                        1.0
+                    } else {
+                        simd::fisher_var_pval(ev.bv.reads1, ev.bv.reads2)
+                    }
+                });
+                write_sample_cons(out, ev.state, ref_up, &ev.bv.allele);
                 let _ = write!(
                     out,
-                    "{}:{}:{}:{}:{}:{}",
-                    ev.cons,
-                    ev.qual_depth,
-                    ev.bv.reads1,
-                    ev.bv.reads2,
-                    stats::format_pct(ev.bv.freq),
-                    stats::format_sci(ev.pval)
+                    ":{}:{}:{}:",
+                    ev.qual_depth, ev.bv.reads1, ev.bv.reads2,
                 );
+                stats::write_pct(out, ev.bv.freq);
+                out.push(':');
+                stats::write_sci(out, pval);
             }
         }
         out.push('\n');
@@ -904,6 +962,7 @@ fn process_chunk_cpu(chunk: &[u8], cfg: &CallConfig) -> Result<(String, CallSumm
     let mut summary = CallSummary::default();
     let mut cols: Vec<&[u8]> = Vec::with_capacity(32);
     let mut tallies: Vec<SampleTally> = Vec::with_capacity(8);
+    let mut scratch = CallerScratch::with_capacity(8);
 
     for raw_line in chunk.split(|&b| b == b'\n') {
         let line = pileup::trim_line(raw_line);
@@ -924,7 +983,7 @@ fn process_chunk_cpu(chunk: &[u8], cfg: &CallConfig) -> Result<(String, CallSumm
         let ref_base = if cols[2].is_empty() { b'N' } else { cols[2][0] };
 
         if cfg.mode.is_mpileup() {
-            if (cols.len() - 3) % 3 != 0 {
+            if !(cols.len() - 3).is_multiple_of(3) {
                 return Err(format!(
                     "corrupt mpileup line at {chrom}:{pos}: {} columns",
                     cols.len()
@@ -950,7 +1009,16 @@ fn process_chunk_cpu(chunk: &[u8], cfg: &CallConfig) -> Result<(String, CallSumm
                     cfg.min_avg_qual,
                 ));
             }
-            call_mpileup_locus(chrom, pos, ref_base, &tallies, cfg, &mut out, &mut summary);
+            call_mpileup_locus(
+                chrom,
+                pos,
+                ref_base,
+                &tallies,
+                cfg,
+                &mut scratch,
+                &mut out,
+                &mut summary,
+            );
         } else {
             // pileup2* supports 6-col (depth=3, bases=4, quals=5) and 10-col legacy (depth=7, bases=8, quals=9)
             let (d_idx, b_idx, q_idx) = if cols.len() == 10 {
@@ -1029,6 +1097,7 @@ fn process_gpu_batched<W: Write>(
 
         let mut out_buf = String::with_capacity(line_metas.len() * 64);
         let mut tallies = Vec::with_capacity(8);
+        let mut scratch = CallerScratch::with_capacity(8);
         for lm in line_metas.iter() {
             let ref_code = stats::base_to_code(lm.ref_base);
             if cfg.mode.is_mpileup() {
@@ -1056,6 +1125,7 @@ fn process_gpu_batched<W: Write>(
                     lm.ref_base,
                     &tallies,
                     cfg,
+                    &mut scratch,
                     &mut out_buf,
                     summary,
                 );
@@ -1120,7 +1190,7 @@ fn process_gpu_batched<W: Write>(
 
         let first_sample = descs.len();
         if cfg.mode.is_mpileup() {
-            if (cols.len() - 3) % 3 != 0 {
+            if !(cols.len() - 3).is_multiple_of(3) {
                 return Err(format!(
                     "corrupt mpileup line at {chrom}:{pos}: {} columns",
                     cols.len()
@@ -1233,6 +1303,8 @@ fn process_gpu_batched<W: Write>(
     Ok(summary)
 }
 
+type ChunkCallResult = Result<(String, CallSummary), String>;
+
 pub fn run_caller<W: Write>(
     data: &[u8],
     cfg: &CallConfig,
@@ -1251,8 +1323,21 @@ pub fn run_caller<W: Write>(
     }
 
     let n_threads = cfg.threads.max(1);
-    let chunks = mmap::split_line_chunks(data, if n_threads == 1 { 1 } else { n_threads * 4 });
-    if n_threads == 1 || chunks.len() <= 1 {
+    if n_threads == 1 {
+        let stream_chunks = (data.len() / (2 * 1024 * 1024)).max(1);
+        let chunks = mmap::split_line_chunks(data, stream_chunks);
+        let mut total = CallSummary::default();
+        for (st, en) in chunks {
+            let (out, sub) = process_chunk_cpu(&data[st..en], cfg)?;
+            w.write_all(out.as_bytes())
+                .map_err(|e| format!("write error: {e}"))?;
+            total.merge(&sub);
+        }
+        return Ok(total);
+    }
+
+    let chunks = mmap::split_line_chunks(data, n_threads * 4);
+    if chunks.len() <= 1 {
         let (out, summary) = process_chunk_cpu(data, cfg)?;
         w.write_all(out.as_bytes())
             .map_err(|e| format!("write error: {e}"))?;
@@ -1260,7 +1345,7 @@ pub fn run_caller<W: Write>(
     }
 
     let n_chunks = chunks.len();
-    let results: Vec<std::sync::Mutex<Option<Result<(String, CallSummary), String>>>> = (0..n_chunks)
+    let results: Vec<std::sync::Mutex<Option<ChunkCallResult>>> = (0..n_chunks)
         .map(|_| std::sync::Mutex::new(None))
         .collect();
     let next_idx = std::sync::atomic::AtomicUsize::new(0);

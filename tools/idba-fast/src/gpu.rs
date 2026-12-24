@@ -115,10 +115,10 @@ impl GpuCtx {
                 }
                 return Ok(Self {
                     handle,
-                    fn_upload: std::mem::transmute(p_up),
-                    fn_count: std::mem::transmute(p_cnt),
-                    fn_free_edges: std::mem::transmute(p_free),
-                    fn_shutdown: std::mem::transmute(p_shut),
+                    fn_upload: std::mem::transmute::<*mut c_void, FnUploadReads>(p_up),
+                    fn_count: std::mem::transmute::<*mut c_void, FnCountEdges>(p_cnt),
+                    fn_free_edges: std::mem::transmute::<*mut c_void, FnFreeEdges>(p_free),
+                    fn_shutdown: std::mem::transmute::<*mut c_void, FnShutdown>(p_shut),
                     shim_name: path
                         .file_name()
                         .and_then(|s| s.to_str())
@@ -156,13 +156,13 @@ impl GpuCtx {
             unsafe {
                 let keys = std::slice::from_raw_parts(keys_ptr, out_n * 4);
                 let counts = std::slice::from_raw_parts(counts_ptr, out_n);
-                for i in 0..out_n {
+                for (i, &cnt) in counts.iter().enumerate().take(out_n) {
                     let base = i * 4;
                     res.push((
                         Kmer {
                             w: [keys[base], keys[base + 1], keys[base + 2], keys[base + 3]],
                         },
-                        counts[i],
+                        cnt,
                     ));
                 }
                 (self.fn_free_edges)(keys_ptr, counts_ptr);

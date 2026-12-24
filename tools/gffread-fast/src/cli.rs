@@ -348,7 +348,7 @@ gffread <input_gff> [-g <genomic_seqs_fasta> | <dir>] [-s <seq_info.fsize>]
 ";
 
 pub const CUFFCOMPARE_HELP: &str = "\
-cuffcompare v2.2.1 (gffread-fast 0.1.0)
+cuffcompare v2.2.1 (gffread-fast 0.2.0)
 Usage:
 cuffcompare [-r <reference_mrna.gtf>] [-R] [-Q] [-T] [-V] [-C] [-M] [-N]
  [-o <outprefix>] [-p <cprefix>] [-e <exon_tol>] [-d <tss_tol>]

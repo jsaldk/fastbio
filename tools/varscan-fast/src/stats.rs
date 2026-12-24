@@ -45,26 +45,39 @@ pub fn code_to_base(c: u8) -> u8 {
     }
 }
 
-/// Format allele frequency fraction (0.0..=1.0) matching Java `DecimalFormat("0.##%")`
-/// using IEEE round-half-to-even (e.g., 0.28125 -> "28.12%", 0.5 -> "50%", 0.33333 -> "33.33%").
-pub fn format_pct(frac: f64) -> String {
+/// Write allele frequency fraction (0.0..=1.0) matching Java `DecimalFormat("0.##%")`
+/// using IEEE round-half-to-even directly into `out` without allocating.
+#[inline]
+pub fn write_pct(out: &mut String, frac: f64) {
+    use std::fmt::Write as _;
     let hundredths = (frac * 10000.0).round_ties_even() as i64;
     let whole = hundredths / 100;
     let rem = (hundredths % 100).abs();
     if rem == 0 {
-        format!("{whole}%")
+        let _ = write!(out, "{whole}%");
     } else if rem % 10 == 0 {
-        format!("{whole}.{}%", rem / 10)
+        let _ = write!(out, "{whole}.{}%", rem / 10);
     } else {
-        format!("{whole}.{rem:02}%")
+        let _ = write!(out, "{whole}.{rem:02}%");
     }
 }
 
-/// Format p-value matching Java `DecimalFormat("0.####E0")` (round-half-to-even)
-/// (e.g., 1.0 -> "1E0", 2.179599e-4 -> "2.1796E-4", 9.995e-5 -> "9.995E-5").
-pub fn format_sci(p: f64) -> String {
+/// Format allele frequency fraction (0.0..=1.0) matching Java `DecimalFormat("0.##%")`
+/// using IEEE round-half-to-even (e.g., 0.28125 -> "28.12%", 0.5 -> "50%", 0.33333 -> "33.33%").
+pub fn format_pct(frac: f64) -> String {
+    let mut s = String::with_capacity(8);
+    write_pct(&mut s, frac);
+    s
+}
+
+/// Write p-value matching Java `DecimalFormat("0.####E0")` (round-half-to-even)
+/// directly into `out` without allocating.
+#[inline]
+pub fn write_sci(out: &mut String, p: f64) {
+    use std::fmt::Write as _;
     if !p.is_finite() || p <= 0.0 {
-        return "0E0".to_string();
+        out.push_str("0E0");
+        return;
     }
     let mut exp = p.log10().floor() as i32;
     let mut mant = p / 10.0f64.powi(exp);
@@ -78,15 +91,21 @@ pub fn format_sci(p: f64) -> String {
         scaled = (mant * 10000.0).round_ties_even() as i64;
     }
     let whole = scaled / 10000;
-    let frac = scaled % 10000;
+    let mut frac = scaled % 10000;
     if frac == 0 {
-        format!("{whole}E{exp}")
+        let _ = write!(out, "{whole}E{exp}");
     } else {
-        let mut s = format!("{frac:04}");
-        while s.ends_with('0') {
-            s.pop();
+        let mut digits = [b'0'; 4];
+        for i in (0..4).rev() {
+            digits[i] = b'0' + (frac % 10) as u8;
+            frac /= 10;
         }
-        format!("{whole}.{s}E{exp}")
+        let mut len = 4;
+        while len > 1 && digits[len - 1] == b'0' {
+            len -= 1;
+        }
+        let frac_str = std::str::from_utf8(&digits[..len]).unwrap();
+        let _ = write!(out, "{whole}.{frac_str}E{exp}");
     }
 }
 
@@ -139,7 +158,7 @@ pub fn wt_gq(rd: u32, ad: u32) -> u32 {
     if tot < 2 {
         return 0;
     }
-    let var_half = (tot + 1) / 2;
+    let var_half = tot.div_ceil(2);
     let ref_half = tot - var_half;
     let p = simd::fisher_right_tail(rd, ad, ref_half, var_half);
     phred_from_pval(p)
@@ -205,13 +224,7 @@ pub fn evaluate_mpileup_strand_filter(
                 biased_frac: None,
             };
         }
-        let report_p = if r2_minus == 0 {
-            p_left
-        } else if r2_plus == 0 {
-            p_right
-        } else {
-            p_right
-        };
+        let report_p = if r2_minus == 0 { p_left } else { p_right };
         return StrandFilterResult {
             passed: true,
             strand_pval: report_p,
