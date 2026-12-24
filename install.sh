@@ -114,7 +114,7 @@ Tools (short alias or full name, ordered by popularity):
   minimap2 | minimap2-fast     minimap2 2.17 long/short-read & genome aligner (SIMD + CUDA 13/12)
   tblastn | blastx | tblastn-fast  NCBI BLAST+ 2.9.0 tblastn & blastx (SIMD + CUDA 13/12)
   blastn | megablast | blastn-fast  NCBI BLAST+ 2.9.0 blastn/megablast/dc-megablast (SIMD + CUDA 13/12)
-  jackhmmer | phmmer | jackhmmer-fast  HMMER 3.4 phmmer & jackhmmer iterative search (SIMD + CUDA 13/12)
+  jackhmmer | jackhmmer-fast   HMMER 3.4 iterative protein search (SIMD + CUDA 13/12)
   nhmmer | hmmbuild | hmmalign | nhmmer-fast  HMMER 3.4 DNA search, build & align (SIMD + CUDA 13/12)
   fimo | mast | fimo-fast      MEME 4.11 fimo & mast DNA/protein motif scanning (SIMD + CUDA 13/12)
   viennarna | RNAfold | RNAeval | viennarna-fast  ViennaRNA 2.5.1 RNAfold & RNAeval (SIMD + CUDA 13/12)
@@ -241,7 +241,7 @@ resolve_tool() {
     minimap2|minimap2-fast)     echo "minimap2-fast:minimap2" ;;
     tblastn|blastx|tblastn-fast|blastx-fast) echo "tblastn-fast:tblastn,blastx" ;;
     blastn|megablast|blastn-fast) echo "blastn-fast:blastn" ;;
-    jackhmmer|phmmer|jackhmmer-fast|phmmer-fast) echo "jackhmmer-fast:phmmer,jackhmmer" ;;
+    jackhmmer|jackhmmer-fast) echo "jackhmmer-fast:jackhmmer" ;;
     nhmmer|nhmmer-fast)         echo "nhmmer-fast:nhmmer" ;;
     fimo|mast|fimo-fast|mast-fast) echo "fimo-fast:fimo,mast" ;;
     viennarna|RNAfold|RNAeval|rnafold|rnaeval|viennarna-fast) echo "viennarna-fast:RNAfold,RNAeval" ;;
