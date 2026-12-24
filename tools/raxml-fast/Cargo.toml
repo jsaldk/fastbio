@@ -1,0 +1,28 @@
+[package]
+name = "raxml-fast"
+version = "0.1.0"
+edition = "2021"
+description = "Clean-room pure-Rust + C11 AVX-512/AVX2 SIMD + dual CUDA 13/12 GPU maximum-likelihood phylogenetic inference engine drop-in compatible with RAxML 8.2.12"
+license = "MIT"
+build = "build.rs"
+
+[lib]
+name = "raxml_fast"
+path = "src/lib.rs"
+
+[[bin]]
+name = "raxml-fast"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false
+
+[profile.test]
+opt-level = 3

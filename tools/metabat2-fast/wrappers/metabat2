@@ -1,0 +1,10 @@
+#!/bin/sh
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+d=$(dirname "$self")
+if [ -x "$d/../bin/metabat2-fast" ]; then
+    exec "$d/../bin/metabat2-fast" "$@"
+elif [ -x "$d/metabat2-fast" ]; then
+    exec "$d/metabat2-fast" "$@"
+else
+    exec metabat2-fast "$@"
+fi

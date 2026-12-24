@@ -1,0 +1,7 @@
+#!/bin/sh
+# Drop-in wrapper for FASTA3 fasta34 (fasta3-fast)
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+d=$(dirname "$self")
+if [ -x "$d/../bin/fasta3-fast" ]; then exec "$d/../bin/fasta3-fast" --program fasta "$@"; fi
+if [ -x "$d/fasta3-fast" ]; then exec "$d/fasta3-fast" --program fasta "$@"; fi
+exec fasta3-fast --program fasta "$@"

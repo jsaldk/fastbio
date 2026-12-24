@@ -1,0 +1,6 @@
+/target/
+*.so
+*.o
+*.a
+RAxML_*
+.DS_Store

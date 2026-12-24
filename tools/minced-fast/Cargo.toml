@@ -1,0 +1,28 @@
+[package]
+name = "minced-fast"
+version = "0.1.0"
+edition = "2021"
+description = "Clean-room pure-Rust + C11 AVX-512/AVX2 SIMD + optional dual CUDA 13/12 CRISPR array detector drop-in compatible with MinCED 0.4.2"
+license = "MIT"
+build = "build.rs"
+
+[lib]
+name = "minced_fast"
+path = "src/lib.rs"
+
+[[bin]]
+name = "minced-fast"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false
+
+[profile.test]
+opt-level = 3

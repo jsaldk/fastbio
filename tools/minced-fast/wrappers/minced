@@ -1,0 +1,10 @@
+#!/bin/sh
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+d=$(dirname "$self")
+if [ -x "$d/../bin/minced-fast" ]; then
+    exec "$d/../bin/minced-fast" "$@"
+elif [ -x "$d/minced-fast" ]; then
+    exec "$d/minced-fast" "$@"
+else
+    exec minced-fast "$@"
+fi

@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 73 Native Tools
+## Overview of All 79 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 73 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 79 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -896,6 +896,96 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>2.91G → <b>474–501M</b> RAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
       <td><sub>CPU=CU13=CU12 exact (L40/A5000/H100)</sub></td>
     </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/raxml-fast/README.md">raxml-fast</a></b><br><sub>RAxML 8.2.12 (<code>raxmlHPC</code> ML + rapid bootstrap) · <a href="https://github.com/stamatak/standard-RAxML">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btu033">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-14-8-27-1x.svg" alt="14.8-27.1x"><br><sub>25.5–27.1× <code>-f a</code> AA N=100 · 23.4× DNA · 14.8× <code>-f d</code> AA (16t, default CPU)</sub></td>
+      <td><sub>242.0s → <b>9.50s</b> (AA <code>-f a</code>) · 86.4s → <b>5.84s</b> (<code>-f d</code>)</sub></td>
+      <td><sub>Pure CPU (0 VRAM)</sub></td>
+      <td><sub>8/8 <code>-f e</code> models |ΔlnL|≤0.0014 · RF=0 · r≥0.99995</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-39-6-64-0x.svg" alt="39.6-64.0x"><br><sub>64.0× H100 <code>-f a</code> AA N=100 · 39.6× H100 <code>-f d</code> AA (L40/A5000/A40/RTX 5090 verified)</sub></td>
+      <td><sub>242.0s → <b>3.78s</b> (H100 <code>-f a</code>) · 86.4s → <b>2.18s</b> (<code>-f d</code>)</sub></td>
+      <td><sub><b>0.28–1.54G</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>12-way CPU=CU13=CU12 byte-exact</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/metabat2-fast/README.md">metabat2-fast</a></b><br><sub>MetaBAT 2 v2.11.2 (metagenomic contig binning) · <a href="https://bitbucket.org/berkeleylab/metabat">Code</a> · <a href="https://doi.org/10.7717/peerj.7359">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-43-0-65-8x.svg" alt="43.0-65.8x"><br><sub>43.7× 25k contigs (16t) · 43.0× 10k (16t) · 65.8× (1t, default CPU)</sub></td>
+      <td><sub>130.5s → <b>2.83s</b> (25k 16t) · 32.9s → <b>0.77s</b> (10k 16t)</sub></td>
+      <td><sub>589 KB bin (0 VRAM)</sub></td>
+      <td><sub>100% purity &amp; completeness (ARI=1.000)</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-56-2-63-4x.svg" alt="56.2-63.4x"><br><sub>63.4× L40 · 58.0× A5000 (25k contigs / 626M pairs; k-NN 0.49s)</sub></td>
+      <td><sub>130.5s → <b>2.06s</b> (L40) · <b>2.25s</b> (A5000)</sub></td>
+      <td><sub><b>~0.11G</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>10-way CPU=CU13=CU12 byte-exact</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/minced-fast/README.md">minced-fast</a></b><br><sub>MinCED 0.4.2 (CRISPR array finder, zero JVM) · <a href="https://github.com/ctSkennerton/minced">Code</a> · <a href="https://doi.org/10.1186/1471-2105-8-209">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-19-9-38-5x.svg" alt="19.9-38.5x"><br><sub>38.5× 111.3 Mbp metagenome (16t) · 22.1× 2.9 Mbp genome (zero JVM, default CPU)</sub></td>
+      <td><sub>7.02s → <b>0.18s</b> (111M 16t) · 0.62s → <b>0.028s</b> (2.9M)</sub></td>
+      <td><sub>1.41G → <b>108M</b> RAM (−13×, 0 VRAM)</sub></td>
+      <td><sub>100% byte-exact vs Java MinCED (7 genomes + 111M)</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-9-7-10-8x.svg" alt="9.7-10.8x"><br><sub>10.8× A5000 · 9.7× L40 (111.3 Mbp metagenome incl. CUDA init)</sub></td>
+      <td><sub>7.02s → <b>0.65s</b> (A5000) · <b>0.72s</b> (L40)</sub></td>
+      <td><sub><b>0.32–0.54G</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>10-way CPU=CU13=CU12 byte-exact</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/pilercr-fast/README.md">pilercr-fast</a></b><br><sub>PILER-CR v1.06 (CRISPR repeat finder) · <a href="https://www.drive5.com/pilercr/">Code</a> · <a href="https://doi.org/10.1186/1471-2105-8-18">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-21-2-64-4x.svg" alt="21.2-64.4x"><br><sub>64.4× 99.5 Mbp metagenome · 25.4× cohort · 21.2× genome (16t, default CPU)</sub></td>
+      <td><sub>18.68s → <b>0.29s</b> (99.5M 16t) · 1.04s → <b>0.049s</b> (2.9M)</sub></td>
+      <td><sub>142M → <b>99M</b> RAM (0 VRAM)</sub></td>
+      <td><sub>49/49 (100%) recall &amp; exact consensus · 0/80 FPs</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-13-8-16-7x.svg" alt="13.8-16.7x"><br><sub>16.7× L40 · 15.1× A5000 · 13.8× A40 (99.5 Mbp metagenome)</sub></td>
+      <td><sub>18.68s → <b>1.12s</b> (L40) · <b>1.24s</b> (A5000)</sub></td>
+      <td><sub>257–278M RSS (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>CPU=CU13=CU12 byte-exact (L40/A5000/A40)</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/pear-fast/README.md">pear-fast</a></b><br><sub>PEAR v0.9.2 (paired-end read merger) · <a href="https://cme.h-its.org/exelixis/web/software/pear/">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btt593">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-9-2-30-3x.svg" alt="9.2-30.3x"><br><sub>30.3× 1t / 14.6× 16t (100k PE 250bp) · 22.4× 1t / 9.2× 16t (200k PE 150bp, default CPU)</sub></td>
+      <td><sub>5.42s → <b>0.37s</b> (100k 16t) · 77.0s → <b>2.54s</b> (1t)</sub></td>
+      <td><sub>114M → <b>19M</b> RAM 1t (0 VRAM)</sub></td>
+      <td><sub>100.00% byte-exact SHA256 vs PEAR 0.9.2 (100k PE250)</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-33-3-51-0x.svg" alt="33.3-51.0x"><br><sub>51.0× A5000 · 50.3× L40 vs 1t (100k PE 250bp) · 33.5× A5000 (200k PE 150bp)</sub></td>
+      <td><sub>77.0s → <b>1.51s</b> (A5000) · <b>1.53s</b> (L40)</sub></td>
+      <td><sub><b>0.26–0.48G</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>10-way CPU=CU13=CU12 byte-exact</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/fasta3-fast/README.md">fasta3-fast</a></b><br><sub>FASTA3 v3.4t23 (<code>ssearch</code> / <code>fasta3</code>) · <a href="https://github.com/wrpearson/fasta36">Code</a> · <a href="https://doi.org/10.1073/pnas.85.8.2444">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-14-8-330-5x.svg" alt="14.8-330.5x"><br><sub>330.5× vs 1t / 169.0× vs 16t <code>ssearch</code> (20×10k BL50) · 96.0× DNA <code>-n</code> · 14.8× <code>fasta</code></sub></td>
+      <td><sub>241.0s → <b>0.73s</b> (16t) · 48.8s → <b>0.51s</b> (DNA <code>-n</code>)</sub></td>
+      <td><sub><b>18.5M</b> RAM (0 VRAM)</sub></td>
+      <td><sub>100.00% exact raw SW (BL50/BL62/PAM250/DNA)</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-76-1-83-4x.svg" alt="76.1-83.4x"><br><sub>83.4× A5000 · 82.9× A40 · 76.1× L40 vs 1t (exact SW 20×10k BL50)</sub></td>
+      <td><sub>241.0s → <b>2.89s</b> (A5000) · <b>2.91s</b> (A40) · <b>3.17s</b> (L40)</sub></td>
+      <td><sub><b>0.26–0.53G</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>11-way CPU=CU13=CU12 byte-exact</sub></td>
+    </tr>
   </tbody>
 </table>
 
@@ -989,6 +1079,12 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**NCBI BLAST+ (`psiblast`)**](https://blast.ncbi.nlm.nih.gov/) (2.9.0) | Stephen F. Altschul, Thomas L. Madden, Alejandro A. Schäffer, Jinghui Zhang, Zheng Zhang, Webb Miller & David J. Lipman (NCBI) | [Code](https://blast.ncbi.nlm.nih.gov/) · [Paper](https://doi.org/10.1093/nar/25.17.3389) · Public Domain / MIT · [fastbio](tools/psiblast-fast/README.md) |
 | [**US-align**](https://zhanggroup.org/US-align/) (20220511, monomer/multimer/RNA) | Chengxin Zhang, Morgan Shine, Anna Marie Pyle & Yang Zhang | [Code](https://zhanggroup.org/US-align/) · [Paper](https://doi.org/10.1038/s41592-022-01585-1) · Clean-room MIT · [fastbio](tools/usalign-fast/README.md) |
 | [**STAR**](https://github.com/alexdobin/STAR) (2.7.1a, spliced RNA-seq aligner) | Alexander Dobin, Carrie A. Davis, Felix Schlesinger, Jorg Drenkow, Chris Zaleski, Sonali Jha, Philippe Batut, Mark Chaisson & Thomas R. Gingeras | [Code](https://github.com/alexdobin/STAR) · [Paper](https://doi.org/10.1093/bioinformatics/bts635) · MIT · [fastbio](tools/star-fast/README.md) |
+| [**RAxML**](https://github.com/stamatak/standard-RAxML) (8.2.12, ML phylogenetics & rapid bootstrap) | Alexandros Stamatakis | [Code](https://github.com/stamatak/standard-RAxML) · [Paper](https://doi.org/10.1093/bioinformatics/btu033) · GPL-3.0 / Clean-room MIT · [fastbio](tools/raxml-fast/README.md) |
+| [**MetaBAT 2**](https://bitbucket.org/berkeleylab/metabat) (v2.11.2, metagenomic binning) | Dongwan D. Kang, Feng Li, Edward Kirton, Ashleigh Thomas, Rob Egan, Hong An & Zhong Wang (DOE JGI) | [Code](https://bitbucket.org/berkeleylab/metabat) · [Paper](https://doi.org/10.7717/peerj.7359) · Modified BSD / Clean-room MIT · [fastbio](tools/metabat2-fast/README.md) |
+| [**MinCED**](https://github.com/ctSkennerton/minced) (0.4.2, CRISPR array detection) | Connor T. Skennerton (MinCED); Charles Bland, Teresa L. Ramsey, Fareedah Sabree, Micheal Lowe, Kyndall Brown, Nikos C. Kyrpides & Philip Hugenholtz (CRT) | [Code](https://github.com/ctSkennerton/minced) · [Paper](https://doi.org/10.1186/1471-2105-8-209) · GPL-3.0 / Clean-room MIT · [fastbio](tools/minced-fast/README.md) |
+| [**PILER-CR**](https://www.drive5.com/pilercr/) (v1.06, CRISPR repeat finder) | Robert C. Edgar | [Code](https://www.drive5.com/pilercr/) · [Paper](https://doi.org/10.1186/1471-2105-8-18) · Public Domain / Clean-room MIT · [fastbio](tools/pilercr-fast/README.md) |
+| [**PEAR**](https://cme.h-its.org/exelixis/web/software/pear/) (v0.9.2, paired-end read merger) | Jiajie Zhang, Kassian Kobert, Tomáš Flouri & Alexandros Stamatakis (HITS) | [Code](https://cme.h-its.org/exelixis/web/software/pear/) · [Paper](https://doi.org/10.1093/bioinformatics/btt593) · CC BY-NC-SA / Clean-room MIT · [fastbio](tools/pear-fast/README.md) |
+| [**FASTA3 (`ssearch` / `fasta3`)**](https://github.com/wrpearson/fasta36) (v3.4t23, exact Smith-Waterman & FASTA search) | Temple F. Smith, Michael S. Waterman, William R. Pearson & David J. Lipman | [Code](https://github.com/wrpearson/fasta36) · [SW](https://doi.org/10.1016/0022-2836(81)90087-5) · [FASTA](https://doi.org/10.1073/pnas.85.8.2444) · Apache-2.0 / Clean-room MIT · [fastbio](tools/fasta3-fast/README.md) |
 
 ---
 
@@ -996,7 +1092,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 ```bash
 ./scripts/build_all.sh
-./dist/bin/fastbio list     # List all 73 registered tools
+./dist/bin/fastbio list     # List all 79 registered tools
 ./dist/bin/fastbio bench    # Print benchmark table
 ./dist/bin/fastbio info     # Inspect local CPU SIMD ISAs & NVIDIA GPUs
 ./dist/bin/fastbio doctor   # Verify toolchain and shared library health

@@ -1,0 +1,7 @@
+#!/bin/sh
+# Drop-in wrapper for PILER-CR v1.06 (pilercr-fast)
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+d=$(dirname "$self")
+if [ -x "$d/../bin/pilercr-fast" ]; then exec "$d/../bin/pilercr-fast" "$@"; fi
+if [ -x "$d/pilercr-fast" ]; then exec "$d/pilercr-fast" "$@"; fi
+exec pilercr-fast "$@"
