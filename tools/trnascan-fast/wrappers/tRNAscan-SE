@@ -1,0 +1,7 @@
+#!/bin/sh
+# Drop-in wrapper for tRNAscan-SE (trnascan-fast)
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+d=$(dirname "$self")
+if [ -x "$d/../bin/trnascan-fast" ]; then exec "$d/../bin/trnascan-fast" "$@"; fi
+if [ -x "$d/trnascan-fast" ]; then exec "$d/trnascan-fast" "$@"; fi
+exec trnascan-fast "$@"

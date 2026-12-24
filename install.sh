@@ -30,6 +30,7 @@ ALL_TOOLS=(
   tblastn-fast blastn-fast jackhmmer-fast nhmmer-fast fimo-fast viennarna-fast
   psiblast-fast usalign-fast star-fast
   raxml-fast metabat2-fast minced-fast pilercr-fast pear-fast fasta3-fast
+  jellyfish-fast ccmpred-fast trnascan-fast hbplus-fast
 )
 
 usage() {
@@ -119,7 +120,11 @@ Tools (short alias or full name, ordered by popularity):
   pilercr | pilercr-fast       PILER-CR v1.06 CRISPR repeat finder (SIMD + CUDA 13/12)
   pear | pear-fast             PEAR v0.9.2 Illumina paired-end read merger (SIMD + CUDA 13/12)
   fasta3 | ssearch | fasta3-fast  FASTA3 v3.4t23 exact Smith-Waterman ssearch & fasta3 (SIMD + CUDA 13/12)
-  all                          Install all 79 tools
+  jellyfish | jellyfish-fast   Jellyfish 2.3.0 exact k-mer count/dump/histo/stats/query/merge (SIMD + CUDA 13/12)
+  ccmpred | ccmpred-fast       CCMpred PLM protein coevolutionary contacts (SIMD + CUDA 13/12)
+  trnascan | tRNAscan-SE | trnascan-fast  tRNAscan-SE zero-Perl tRNA gene finder (SIMD + CUDA 13/12)
+  hbplus | hbplus-fast         HBPLUS v3.2 protein H-bond (.hb2) & contact (.nb2) calculator (SIMD + CUDA 13/12)
+  all                          Install all 83 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -213,6 +218,10 @@ resolve_tool() {
     pilercr|pilercr-fast)       echo "pilercr-fast:pilercr" ;;
     pear|pear-fast)             echo "pear-fast:pear" ;;
     fasta3|fasta34|ssearch|ssearch34|fasta3-fast|ssearch-fast) echo "fasta3-fast:ssearch,ssearch34,fasta3,fasta34" ;;
+    jellyfish|jellyfish-fast)   echo "jellyfish-fast:jellyfish" ;;
+    ccmpred|ccmpred-fast)       echo "ccmpred-fast:ccmpred" ;;
+    trnascan|tRNAscan-SE|trnascan-fast|tRNAscan-SE-fast) echo "trnascan-fast:tRNAscan-SE" ;;
+    hbplus|hbplus-fast)         echo "hbplus-fast:hbplus" ;;
     *) echo "" ;;
   esac
 }

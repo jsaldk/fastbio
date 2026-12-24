@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 79 Native Tools
+## Overview of All 83 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 79 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 83 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -986,6 +986,66 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub><b>0.26–0.53G</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
       <td><sub>11-way CPU=CU13=CU12 byte-exact</sub></td>
     </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/jellyfish-fast/README.md">jellyfish-fast</a></b><br><sub>Jellyfish 2.3.0 (<code>count</code>/<code>dump</code>/<code>histo</code>/<code>stats</code>/<code>query</code>/<code>merge</code>) · <a href="https://github.com/gmarcais/Jellyfish">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btr011">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-6-5-10-9x.svg" alt="6.5-10.9x"><br><sub>10.9× 1t / 6.5× 16t FASTQ 450Mbp <code>k=21 -C</code> · &gt;100× <code>stats</code> · 48× <code>histo</code> (default CPU)</sub></td>
+      <td><sub>83.9s → <b>8.28s</b> (1t) · 8.94s → <b>1.37s</b> (16t)</sub></td>
+      <td><sub>681 KB bin (0 VRAM)</sub></td>
+      <td><sub>100.00% exact vs Jellyfish 2.3.0 (<code>diff=0</code>)</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-18-4-22-7x.svg" alt="18.4-22.7x"><br><sub>22.7× A5000 · 20.4× L40 vs 1t (450 Mbp FASTQ <code>k=21 -C</code>)</sub></td>
+      <td><sub>83.9s → <b>3.69s</b> (A5000) · <b>3.98s</b> (L40)</sub></td>
+      <td><sub><b>1.8–2.0G</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>100% bit-exact <code>.jf</code> SHA256 (CPU=CU13=CU12)</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/ccmpred-fast/README.md">ccmpred-fast</a></b><br><sub>CCMpred (PLM protein coevolutionary contacts) · <a href="https://github.com/soedinglab/CCMpred">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btu500">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-13-9-19-2x.svg" alt="13.9-19.2x"><br><sub>19.2× <code>1atzA</code> · 17.4× <code>1b70</code> · 15.0× <code>2onk</code> · 13.9× <code>dhfr</code> (16t, default CPU)</sub></td>
+      <td><sub>40.4s → <b>2.32s</b> (<code>1b70</code>) · 9.22s → <b>0.48s</b> (<code>1atzA</code>)</sub></td>
+      <td><sub>1.1G → <b>908M</b> RAM (0 VRAM, zero <code>libncurses5</code>)</sub></td>
+      <td><sub>r=0.996–0.99995 · L/5=100% (<code>1atzA</code>/<code>dhfr</code>)</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-21-0-30-3x.svg" alt="21.0-30.3x"><br><sub>30.3× vs CPU · <b>2.2–3.4× vs stock GPU</b> (A5000/L40/A40)</sub></td>
+      <td><sub>36.7s CPU / 2.63s GPU → <b>1.21s</b> (A5000) · 6.28s → <b>1.87s</b> (L40)</sub></td>
+      <td><sub><b>0.07–0.86G</b> VRAM (<code>-d 0</code> / <code>--device gpu</code>)</sub></td>
+      <td><sub>GPU vs CPU r=1.000000 · A5000=L40=A40 exact</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/trnascan-fast/README.md">trnascan-fast</a></b><br><sub>tRNAscan-SE (zero-Perl bacterial/archaeal/euk tRNA finder) · <a href="http://lowelab.ucsc.edu/tRNAscan-SE/">Code</a> · <a href="https://doi.org/10.1093/nar/25.5.955">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-121-3-528-0x.svg" alt="121.3-528.0x"><br><sub>528.0× <i>E. coli</i> <code>-B</code> · 518.5× <i>Aquifex</i> · 332.5× <i>M. rum</i> <code>-A</code> · 121.3× yeast <code>-G</code> (16t)</sub></td>
+      <td><sub>26.4s → <b>0.05s</b> (<i>E. coli</i>) · 10.4s → <b>0.02s</b> (<i>Aquifex</i>)</sub></td>
+      <td><sub>9M → <b>5M</b> RAM (zero Perl, 0 VRAM)</sub></td>
+      <td><sub>99.61% recall (100% non-Undet) · 61/61 introns · 0 bp med</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-18-5-24-1x.svg" alt="18.5-24.1x"><br><sub>24.1× L40 · 18.5× A5000 (94.1 Mbp metagenome; 21.9 ms Stage-1 GPU scan)</sub></td>
+      <td><sub>~237s → <b>9.85s</b> (L40) · <b>12.8s</b> (A5000)</sub></td>
+      <td><sub>254–256M RSS (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>100% byte-exact CPU=L40=A5000 CU13=CU12</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/hbplus-fast/README.md">hbplus-fast</a></b><br><sub>HBPLUS v3.2 (H-bonds <code>.hb2</code> &amp; <code>-N</code> contacts <code>.nb2</code>) · <a href="https://www.ebi.ac.uk/thornton-srv/software/HBPLUS/">Code</a> · <a href="https://doi.org/10.1006/jmbi.1994.1334">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-29-9-62-0x.svg" alt="29.9-62.0x"><br><sub>62.0× 200-PDB batch <code>.hb2</code> · 32.7× 35.6k-atom <code>7ua3A</code> · 29.9× <code>-N</code> batch (16t)</sub></td>
+      <td><sub>3.10s → <b>0.05s</b> (200 PDB) · 0.98s → <b>0.03s</b> (<code>7ua3A</code>)</sub></td>
+      <td><sub>18M → <b>11.2M</b> RAM (0 VRAM, no static atom cap)</sub></td>
+      <td><sub>98.6–100% HB F1 (0.000 Å MAE) · 99.97–100% <code>-N</code> F1</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-2-6-5-7x.svg" alt="2.6-5.7x"><br><sub>5.7× A5000 <code>7ua3A -N</code> · 2.6× 200-PDB batch (handles 2.09M contacts where stock crashes)</sub></td>
+      <td><sub>3.18s → <b>0.56s</b> (<code>7ua3A -N</code> A5000)</sub></td>
+      <td><sub><b>6–377M</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>100% bit-exact CPU=L40=A5000 CU13=CU12</sub></td>
+    </tr>
   </tbody>
 </table>
 
@@ -1085,6 +1145,10 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**PILER-CR**](https://www.drive5.com/pilercr/) (v1.06, CRISPR repeat finder) | Robert C. Edgar | [Code](https://www.drive5.com/pilercr/) · [Paper](https://doi.org/10.1186/1471-2105-8-18) · Public Domain / Clean-room MIT · [fastbio](tools/pilercr-fast/README.md) |
 | [**PEAR**](https://cme.h-its.org/exelixis/web/software/pear/) (v0.9.2, paired-end read merger) | Jiajie Zhang, Kassian Kobert, Tomáš Flouri & Alexandros Stamatakis (HITS) | [Code](https://cme.h-its.org/exelixis/web/software/pear/) · [Paper](https://doi.org/10.1093/bioinformatics/btt593) · CC BY-NC-SA / Clean-room MIT · [fastbio](tools/pear-fast/README.md) |
 | [**FASTA3 (`ssearch` / `fasta3`)**](https://github.com/wrpearson/fasta36) (v3.4t23, exact Smith-Waterman & FASTA search) | Temple F. Smith, Michael S. Waterman, William R. Pearson & David J. Lipman | [Code](https://github.com/wrpearson/fasta36) · [SW](https://doi.org/10.1016/0022-2836(81)90087-5) · [FASTA](https://doi.org/10.1073/pnas.85.8.2444) · Apache-2.0 / Clean-room MIT · [fastbio](tools/fasta3-fast/README.md) |
+| [**Jellyfish**](https://github.com/gmarcais/Jellyfish) (2.3.0, multi-threaded k-mer counter) | Guillaume Marçais & Carl Kingsford | [Code](https://github.com/gmarcais/Jellyfish) · [Paper](https://doi.org/10.1093/bioinformatics/btr011) · GPL-3.0 / Clean-room MIT · [fastbio](tools/jellyfish-fast/README.md) |
+| [**CCMpred**](https://github.com/soedinglab/CCMpred) (PLM coevolutionary contact prediction) | Stefan Seemayer, Markus Gruber & Johannes Söding | [Code](https://github.com/soedinglab/CCMpred) · [Paper](https://doi.org/10.1093/bioinformatics/btu500) · AGPL-3.0 / Clean-room MIT · [fastbio](tools/ccmpred-fast/README.md) |
+| [**tRNAscan-SE**](http://lowelab.ucsc.edu/tRNAscan-SE/) (tRNA gene detection in genomes & metagenomes) | Todd M. Lowe & Sean R. Eddy | [Code](http://lowelab.ucsc.edu/tRNAscan-SE/) · [Paper](https://doi.org/10.1093/nar/25.5.955) · GPL-2.0 / Clean-room MIT · [fastbio](tools/trnascan-fast/README.md) |
+| [**HBPLUS**](https://www.ebi.ac.uk/thornton-srv/software/HBPLUS/) (v3.2, hydrogen-bond & non-bonded contact calculator) | Ian K. McDonald & Janet M. Thornton | [Code](https://www.ebi.ac.uk/thornton-srv/software/HBPLUS/) · [Paper](https://doi.org/10.1006/jmbi.1994.1334) · Academic / Clean-room MIT · [fastbio](tools/hbplus-fast/README.md) |
 
 ---
 
@@ -1092,7 +1156,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 ```bash
 ./scripts/build_all.sh
-./dist/bin/fastbio list     # List all 79 registered tools
+./dist/bin/fastbio list     # List all 83 registered tools
 ./dist/bin/fastbio bench    # Print benchmark table
 ./dist/bin/fastbio info     # Inspect local CPU SIMD ISAs & NVIDIA GPUs
 ./dist/bin/fastbio doctor   # Verify toolchain and shared library health

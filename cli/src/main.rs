@@ -1840,6 +1840,94 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "GPU A5000 / A40 / L40 (20x10k)", throughput: "2.89s / 2.91s / 3.17s", speedup: "83.4x / 82.9x / 76.1x", parity: "11-way byte-exact", vram: "0.26-0.53 GiB" },
         ],
     },
+    ToolSpec {
+        name: "jellyfish-fast",
+        bin: "jellyfish-fast",
+        alias: "jellyfish",
+        dir: "tools/jellyfish-fast",
+        cuda_so: "libjellyfish_fast_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "Jellyfish 2.3.0 (count, dump, histo, stats, query, merge, info; canonical & FASTQ -Q)",
+        summary: "Clean-room std-only Rust + C11 AVX-512/AVX2 + dual CUDA 13/12 k-mer counter (CPU default)",
+        peak_throughput: "450 Mbp FASTQ k=21 -C in 1.37s CPU 16t / 3.69s A5000 | stats 0.00s | histo 0.02s",
+        peak_speedup: "10.9x 1t / 6.5x 16t FASTQ CPU | >100x stats / 48x histo | 22.7x A5000 / 20.4x L40 GPU",
+        exact_parity: "100.00% mathematically exact (diff=0) vs Jellyfish 2.3.0, bit-exact .jf CPU==CU13==CU12",
+        vram: "0.00 GiB CPU default / 1.8-2.0 GiB VRAM (--device gpu)",
+        weights_hint: "No weights required",
+        cache_subdir: "jellyfish-fast",
+        example_cmd: "fastbio jellyfish count -m 21 -s 100M -t 16 -C reads.fq.gz -o mer_counts.jf",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC 16t / 1t (450Mbp FASTQ)", throughput: "1.37s / 8.28s", speedup: "6.5x / 10.1x (10.9x 1M)", parity: "100.00% exact", vram: "0.00 GiB" },
+            BenchRow { backend: "GPU A5000 / L40 (450Mbp FASTQ)", throughput: "3.69s / 3.98s", speedup: "22.7x / 20.4x vs 1t", parity: "CPU==CU13==CU12", vram: "1.8-2.0 GiB" },
+        ],
+    },
+    ToolSpec {
+        name: "ccmpred-fast",
+        bin: "ccmpred-fast",
+        alias: "ccmpred",
+        dir: "tools/ccmpred-fast",
+        cuda_so: "libccmpred_fast_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "CCMpred (pseudolikelihood maximization / Potts model coevolutionary contact prediction)",
+        summary: "Clean-room std-only Rust + C11 AVX-512/AVX2 + dual CUDA 13/12 CCMpred drop-in (CPU default)",
+        peak_throughput: "1atzA in 0.48s CPU 16t / 0.50s A5000 | 2onk_chainA in 2.45s CPU / 1.21s A5000",
+        peak_speedup: "13.9-19.2x CPU 16t | 21.0-30.3x vs CPU & 2.2-3.4x vs stock CUDA GPU (A5000/L40/A40)",
+        exact_parity: "r=0.996-0.99995 vs stock (L/5=100% on 1atzA/dhfr), GPU vs CPU r=1.000000, A5000==L40==A40",
+        vram: "0.00 GiB CPU default / 0.07-0.86 GiB VRAM (-d 0 / --device gpu)",
+        weights_hint: "No weights required",
+        cache_subdir: "ccmpred-fast",
+        example_cmd: "fastbio ccmpred -t 16 alignment.aln contacts.mat",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC 16t (1atzA / 1b70_dom)", throughput: "0.48s / 2.32s", speedup: "19.2x / 17.4x", parity: "r=0.9997 L/5=100%", vram: "0.00 GiB" },
+            BenchRow { backend: "GPU A5000 / L40 (2onk / dhfr)", throughput: "1.21s / 1.87s", speedup: "30.3x CPU / 3.4x GPU", parity: "r=1.000000 CPU", vram: "0.30-0.51 GiB" },
+        ],
+    },
+    ToolSpec {
+        name: "trnascan-fast",
+        bin: "trnascan-fast",
+        alias: "trnascan",
+        dir: "tools/trnascan-fast",
+        cuda_so: "libtrnascan_fast_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "tRNAscan-SE (zero-Perl bacterial -B / archaeal -A / euk -E / general -G tRNA finder)",
+        summary: "Clean-room std-only Rust + C11 AVX-512/AVX2 + dual CUDA 13/12 tRNAscan-SE drop-in (CPU default)",
+        peak_throughput: "E. coli 4.6M in 0.05s / Aquifex in 0.02s / 94.1M metagenome in 1.57s CPU 16t",
+        peak_speedup: "528.0x E. coli / 518.5x Aquifex / 332.5x M. rum / 121.3x yeast CPU | 24.1x L40 GPU (21.9ms scan)",
+        exact_parity: "99.61% recall across 5 genomes (100% non-Undet), 61/61 introns, 0 bp median diff, CPU==GPU",
+        vram: "0.00 GiB CPU default / 254 MB RSS (--device gpu)",
+        weights_hint: "No weights required",
+        cache_subdir: "trnascan-fast",
+        example_cmd: "fastbio trnascan -B -q -o trnas.tab genome.fna",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC 16t (E. coli / Aquifex / yeast)", throughput: "0.05s / 0.02s / 0.27s", speedup: "528x / 518x / 121x", parity: "99.61% rec / 61/61 int", vram: "0.00 GiB" },
+            BenchRow { backend: "GPU L40 / A5000 (94.1M metagenome)", throughput: "9.85s / 12.8s (21.9ms S1)", speedup: "24.1x / 18.5x", parity: "CPU==CU13==CU12", vram: "254M RSS" },
+        ],
+    },
+    ToolSpec {
+        name: "hbplus-fast",
+        bin: "hbplus-fast",
+        alias: "hbplus",
+        dir: "tools/hbplus-fast",
+        cuda_so: "libhbplus_fast_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "HBPLUS v3.2 (protein H-bond .hb2 & -N non-bonded contact .nb2 calculator, PDB/mmCIF)",
+        summary: "Clean-room std-only Rust + C11 AVX-512/AVX2 + dual CUDA 13/12 HBPLUS drop-in (CPU default)",
+        peak_throughput: "200-PDB batch (649k atoms) in 0.05s CPU 16t | 7ua3A (35.6k atoms) in 0.03s CPU",
+        peak_speedup: "62.0x 200-PDB / 32.7x 7ua3A / 29.9x -N batch CPU | 5.7x A5000 7ua3A -N GPU (no static cap)",
+        exact_parity: "98.6-100.0% HB F1 (0.0000 A DA MAE), 99.97-100.0% -N F1, 100% bit-exact CPU==CU13==CU12",
+        vram: "0.00 GiB CPU default / 6-377 MiB VRAM (--device gpu)",
+        weights_hint: "No weights required",
+        cache_subdir: "hbplus-fast",
+        example_cmd: "fastbio hbplus -t 16 structure.pdb",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC 16t (200-PDB / 7ua3A 35.6k)", throughput: "0.05s / 0.03s", speedup: "62.0x / 32.7x", parity: "99.5-100% F1", vram: "0.00 GiB" },
+            BenchRow { backend: "GPU A5000 / L40 (7ua3A -N / 200-PDB)", throughput: "0.56s / 1.18s", speedup: "5.7x / 2.6x", parity: "100% bit-exact", vram: "21-113 MiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
@@ -2499,7 +2587,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 79);
+        assert_eq!(TOOLS.len(), 83);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -2580,6 +2668,10 @@ mod tests {
             ("pilercr", "pilercr-fast"),
             ("pear", "pear-fast"),
             ("fasta3", "fasta3-fast"),
+            ("jellyfish", "jellyfish-fast"),
+            ("ccmpred", "ccmpred-fast"),
+            ("trnascan", "trnascan-fast"),
+            ("hbplus", "hbplus-fast"),
         ] {
             assert_eq!(find_tool(alias).unwrap().name, full);
             assert_eq!(find_tool(full).unwrap().alias, alias);

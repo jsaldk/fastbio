@@ -1,0 +1,6 @@
+/target/
+/dist/
+*.jf
+*.o
+*.a
+*.so

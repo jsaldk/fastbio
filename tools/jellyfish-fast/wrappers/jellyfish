@@ -1,0 +1,7 @@
+#!/bin/sh
+# Drop-in wrapper for Jellyfish 2.3.0 (jellyfish-fast)
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+d=$(dirname "$self")
+if [ -x "$d/../bin/jellyfish-fast" ]; then exec "$d/../bin/jellyfish-fast" "$@"; fi
+if [ -x "$d/jellyfish-fast" ]; then exec "$d/jellyfish-fast" "$@"; fi
+exec jellyfish-fast "$@"

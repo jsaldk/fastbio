@@ -1,0 +1,41 @@
+MIT License
+
+Copyright (c) 2026 ccmpred-fast contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+
+Scientific Attribution (Clean-Room Reimplementation)
+
+ccmpred-fast is an independent, clean-room native reimplementation of the
+pseudolikelihood maximization (PLM) coevolutionary contact prediction algorithm
+described in the published CCMpred and plmDCA papers:
+
+- S. Seemayer, M. Gruber, J. Söding. "CCMpred — fast and precise prediction of
+  protein residue-residue contacts from correlated mutations."
+  Bioinformatics 30(21), 3128-3130 (2014).
+  https://doi.org/10.1093/bioinformatics/btu500
+- M. Ekeberg, C. Lövkvist, Y. Lan, M. Weigt, E. Aurell. "Improved contact
+  prediction in proteins: using pseudolikelihoods to infer Potts models."
+  Physical Review E 87(1), 012707 (2013).
+  https://doi.org/10.1103/PhysRevE.87.012707
+
+All scientific credit belongs to the original authors. Please cite CCMpred
+when using results produced by this tool.
