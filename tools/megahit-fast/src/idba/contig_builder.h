@@ -33,13 +33,10 @@ class ContigBuilder {
       contig_info_.out_edges_ = x.out_edges();
       contig_info_.kmer_size_ = x.kmer().size();
       contig_info_.kmer_count_ = x.count();
-      contig_info_.counts_.resize(1);
-      contig_info_.counts_[0] = x.count();
     } else {
       contig_ += x.kmer()[x.kmer().size() - 1];
       contig_info_.out_edges_ = x.out_edges();
       contig_info_.kmer_count_ += x.count();
-      contig_info_.counts_ += x.count();
     }
   }
 
@@ -50,22 +47,24 @@ class ContigBuilder {
       contig_info_.out_edges_ = x.out_edges();
       contig_info_.kmer_size_ = x.kmer_size();
       contig_info_.kmer_count_ = x.kmer_count();
-      contig_info_.counts_ = x.counts();
     } else {
       if (d <= 0) {
-        contig_.Append(x.contig(), std::min(-d, (int)x.contig_size()));
+        int off = std::min(-d, (int)x.contig_size());
+        if (!x.is_reverse()) {
+          contig_.Append(x.raw_contig(), off);
+        } else {
+          uint32_t n = x.contig_size();
+          for (uint32_t i = static_cast<uint32_t>(off); i < n; ++i) {
+            contig_ += static_cast<uint8_t>(3u - x.raw_contig()[n - 1 - i]);
+          }
+        }
         contig_info_.out_edges_ = x.out_edges();
         contig_info_.kmer_count_ += x.kmer_count();
-        SequenceCount counts = x.counts();
-        contig_info_.counts_ += counts.substr(
-            std::min(-d - contig_info_.kmer_size_ + 1, (int)counts.size()));
       } else {
         contig_.Append(d, 4);
         contig_.Append(x.contig());
         contig_info_.out_edges_ = x.out_edges();
         contig_info_.kmer_count_ += x.kmer_count();
-        contig_info_.counts_.append(d, 0);
-        contig_info_.counts_ += x.counts();
       }
     }
   }

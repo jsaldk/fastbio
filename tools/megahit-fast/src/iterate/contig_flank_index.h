@@ -216,7 +216,8 @@ class ContigFlankIndex {
   size_t FindNextKmersFromReads(const SeqPackage &seq_pkg, CollectorType *out,
                                 const megahit_cuda::CudaApi *cuda = nullptr,
                                 megahit_cuda::DeviceMode dev_mode =
-                                    megahit_cuda::DeviceMode::kCpu) const {
+                                    megahit_cuda::DeviceMode::kCpu,
+                                bool gpu_reads_resident = false) const {
     if (hash_index_.empty() || seq_pkg.seq_count() == 0) {
       return 0;
     }
@@ -227,32 +228,40 @@ class ContigFlankIndex {
     if (cuda != nullptr && seq_pkg.seq_count() >= 65536) {
       const uint64_t num_reads = seq_pkg.seq_count();
       gpu_hits.resize(num_reads, 0);
-      const uint32_t fixed_len =
-          seq_pkg.is_fixed_length() ? seq_pkg.fixed_length() : 0;
-      std::vector<uint64_t> starts;
-      std::vector<uint32_t> lens;
-      const uint64_t *starts_ptr = nullptr;
-      const uint32_t *lens_ptr = nullptr;
-      if (fixed_len == 0) {
-        starts.resize(num_reads);
-        lens.resize(num_reads);
-        for (uint64_t i = 0; i < num_reads; ++i) {
-          starts[i] = seq_pkg.seq_start_pos(i);
-          lens[i] = seq_pkg.seq_length(i);
-        }
-        starts_ptr = starts.data();
-        lens_ptr = lens.data();
-      }
       char err_buf[512] = {0};
       MegahitGpuStats st = {0, 0, 0, 0, 0};
-      int rc = cuda->iterate_filter(
-          prefix_slots_.data(), prefix_slots_.size(), prefix_len_, k_ + 1,
-          k_ + step_ + 1, seq_pkg.raw_words(), seq_pkg.word_count(), 0,
-          fixed_len, starts_ptr, lens_ptr, num_reads, gpu_hits.data(), &st,
-          err_buf, sizeof(err_buf));
+      int rc = -1;
+      if (gpu_reads_resident && cuda->iterate_filter_resident != nullptr) {
+        rc = cuda->iterate_filter_resident(
+            prefix_slots_.data(), prefix_slots_.size(), prefix_len_, k_ + 1,
+            k_ + step_ + 1, gpu_hits.data(), &st, err_buf, sizeof(err_buf));
+      } else {
+        const uint32_t fixed_len =
+            seq_pkg.is_fixed_length() ? seq_pkg.fixed_length() : 0;
+        std::vector<uint64_t> starts;
+        std::vector<uint32_t> lens;
+        const uint64_t *starts_ptr = nullptr;
+        const uint32_t *lens_ptr = nullptr;
+        if (fixed_len == 0) {
+          starts.resize(num_reads);
+          lens.resize(num_reads);
+          for (uint64_t i = 0; i < num_reads; ++i) {
+            starts[i] = seq_pkg.seq_start_pos(i);
+            lens[i] = seq_pkg.seq_length(i);
+          }
+          starts_ptr = starts.data();
+          lens_ptr = lens.data();
+        }
+        rc = cuda->iterate_filter(
+            prefix_slots_.data(), prefix_slots_.size(), prefix_len_, k_ + 1,
+            k_ + step_ + 1, seq_pkg.raw_words(), seq_pkg.word_count(), 0,
+            fixed_len, starts_ptr, lens_ptr, num_reads, gpu_hits.data(), &st,
+            err_buf, sizeof(err_buf));
+      }
       if (rc == 0) {
         use_gpu_hits = true;
-        megahit_cuda::LogGpuStats("iterate:filter", st);
+        megahit_cuda::LogGpuStats(
+            gpu_reads_resident ? "iterate:filter_res" : "iterate:filter", st);
       } else if (dev_mode == megahit_cuda::DeviceMode::kGpu) {
         xfatal("GPU iterate filter failed in --device gpu mode: {s}\n",
                err_buf[0] ? err_buf : "iterate_filter error");
@@ -274,13 +283,17 @@ class ContigFlankIndex {
       return (bloom_ptr[(bh >> 12) & kBloomWordMask] & bm) == bm;
     };
 
-    std::vector<uint8_t> kmer_exist;
-    std::vector<float> kmer_mul;
     size_t num_aligned_reads = 0;
 
-#pragma omp parallel for reduction(+ : num_aligned_reads) \
-    private(kmer_exist, kmer_mul) schedule(dynamic, 1024)
-    for (unsigned seq_id = 0; seq_id < seq_pkg.seq_count(); ++seq_id) {
+#pragma omp parallel reduction(+ : num_aligned_reads)
+    {
+      std::vector<uint8_t> kmer_exist;
+      std::vector<float> kmer_mul;
+      phmap::flat_hash_set<typename CollectorType::kmer_plus, KmerHash>
+          local_set;
+
+#pragma omp for schedule(dynamic, 1024)
+      for (unsigned seq_id = 0; seq_id < seq_pkg.seq_count(); ++seq_id) {
       if (use_gpu_hits && gpu_hits[seq_id] == 0) {
         continue;
       }
@@ -439,13 +452,19 @@ class ContigFlankIndex {
               (kmer_mul[j] - (j >= step_ + 1 ? kmer_mul[j - (step_ + 1)] : 0)) /
               (step_ + 1);
           assert(mul <= kMaxMul + 1);
-          out->Insert(new_kmer < new_rkmer ? new_kmer : new_rkmer,
-                      static_cast<mul_t>(
-                          std::min(kMaxMul, static_cast<int>(mul + 0.5))));
+          local_set.emplace(
+              new_kmer < new_rkmer ? new_kmer : new_rkmer,
+              static_cast<mul_t>(
+                  std::min(kMaxMul, static_cast<int>(mul + 0.5))));
           success = true;
         }
       }
       num_aligned_reads += success;
+      }
+
+      for (const auto &item : local_set) {
+        out->Insert(item.kmer, item.aux);
+      }
     }
     return num_aligned_reads;
   }

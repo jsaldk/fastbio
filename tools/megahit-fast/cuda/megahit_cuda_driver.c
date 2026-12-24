@@ -57,6 +57,9 @@ typedef CUresult (*pfn_cuModuleGetFunction)(CUfunction *, CUmodule,
                                             const char *);
 typedef CUresult (*pfn_cuMemAlloc)(CUdeviceptr *, size_t);
 typedef CUresult (*pfn_cuMemFree)(CUdeviceptr);
+typedef CUresult (*pfn_cuMemsetD32)(CUdeviceptr, unsigned int, size_t);
+typedef CUresult (*pfn_cuMemsetD8)(CUdeviceptr, unsigned char, size_t);
+typedef CUresult (*pfn_cuMemGetInfo)(size_t *, size_t *);
 typedef CUresult (*pfn_cuMemcpyHtoD)(CUdeviceptr, const void *, size_t);
 typedef CUresult (*pfn_cuMemcpyDtoH)(void *, CUdeviceptr, size_t);
 typedef CUresult (*pfn_cuLaunchKernel)(CUfunction, unsigned int, unsigned int,
@@ -89,6 +92,10 @@ typedef struct {
   CUfunction fn_radix_scan_digits;
   CUfunction fn_radix_scatter;
   CUfunction fn_iterate_filter;
+  CUfunction fn_count_bloom;
+  CUfunction fn_count_insert;
+  CUfunction fn_count_compact;
+  CUfunction fn_count_tips;
 
   /* Driver API function pointers */
   pfn_cuInit cuInit;
@@ -104,6 +111,9 @@ typedef struct {
   pfn_cuModuleGetFunction cuModuleGetFunction;
   pfn_cuMemAlloc cuMemAlloc;
   pfn_cuMemFree cuMemFree;
+  pfn_cuMemsetD32 cuMemsetD32;
+  pfn_cuMemsetD8 cuMemsetD8;
+  pfn_cuMemGetInfo cuMemGetInfo;
   pfn_cuMemcpyHtoD cuMemcpyHtoD;
   pfn_cuMemcpyDtoH cuMemcpyDtoH;
   pfn_cuLaunchKernel cuLaunchKernel;
@@ -140,6 +150,15 @@ typedef struct {
 
   GpuBuf d_iter_slots;
   GpuBuf d_iter_hits;
+
+  /* Persistent resident reads (uploaded once in unified pipeline mode) */
+  GpuBuf d_persist_words;
+  GpuBuf d_persist_starts;
+  GpuBuf d_persist_lens;
+  uint64_t persist_base_offset;
+  uint32_t persist_fixed_len;
+  uint64_t persist_num_reads;
+  int persist_valid;
 
   size_t live_vram;
   size_t peak_vram;
@@ -265,6 +284,12 @@ int megahit_cuda_init(char *device_name, size_t name_cap, int *cc_major,
                  err_buf, err_cap);
   ok |= load_sym(g_st.dl_cuda, "cuMemFree_v2", (void **)&g_st.cuMemFree,
                  err_buf, err_cap);
+  ok |= load_sym(g_st.dl_cuda, "cuMemsetD32_v2", (void **)&g_st.cuMemsetD32,
+                 err_buf, err_cap);
+  ok |= load_sym(g_st.dl_cuda, "cuMemsetD8_v2", (void **)&g_st.cuMemsetD8,
+                 err_buf, err_cap);
+  ok |= load_sym(g_st.dl_cuda, "cuMemGetInfo_v2", (void **)&g_st.cuMemGetInfo,
+                 err_buf, err_cap);
   ok |= load_sym(g_st.dl_cuda, "cuMemcpyHtoD_v2", (void **)&g_st.cuMemcpyHtoD,
                  err_buf, err_cap);
   ok |= load_sym(g_st.dl_cuda, "cuMemcpyDtoH_v2", (void **)&g_st.cuMemcpyDtoH,
@@ -348,14 +373,18 @@ int megahit_cuda_init(char *device_name, size_t name_cap, int *cc_major,
     return -1;
   }
 
-  const char *fn_names[6] = {"k_map_reads",         "k_radix_hist",
-                             "k_radix_scan_blocks", "k_radix_scan_digits",
-                             "k_radix_scatter",     "k_iterate_filter"};
-  CUfunction *fn_ptrs[6] = {
+  const char *fn_names[10] = {"k_map_reads",         "k_radix_hist",
+                              "k_radix_scan_blocks", "k_radix_scan_digits",
+                              "k_radix_scatter",     "k_iterate_filter",
+                              "k_count_bloom",       "k_count_insert",
+                              "k_count_compact",     "k_count_tips"};
+  CUfunction *fn_ptrs[10] = {
       &g_st.fn_map_reads,         &g_st.fn_radix_hist,
       &g_st.fn_radix_scan_blocks, &g_st.fn_radix_scan_digits,
-      &g_st.fn_radix_scatter,     &g_st.fn_iterate_filter};
-  for (int i = 0; i < 6; ++i) {
+      &g_st.fn_radix_scatter,     &g_st.fn_iterate_filter,
+      &g_st.fn_count_bloom,       &g_st.fn_count_insert,
+      &g_st.fn_count_compact,     &g_st.fn_count_tips};
+  for (int i = 0; i < 10; ++i) {
     r = g_st.cuModuleGetFunction(fn_ptrs[i], g_st.mod, fn_names[i]);
     if (r != CUDA_SUCCESS) {
       set_err(err_buf, err_cap, "cuModuleGetFunction(%s) failed: %s (%d)",
@@ -404,6 +433,10 @@ void megahit_cuda_shutdown(void) {
   free_buf(&g_st.d_sort_bases);
   free_buf(&g_st.d_iter_slots);
   free_buf(&g_st.d_iter_hits);
+  free_buf(&g_st.d_persist_words);
+  free_buf(&g_st.d_persist_starts);
+  free_buf(&g_st.d_persist_lens);
+  g_st.persist_valid = 0;
   if (g_st.mod) g_st.cuModuleUnload(g_st.mod);
   if (g_st.ctx) g_st.cuDevicePrimaryCtxRelease(g_st.dev);
   if (g_st.dl_cuda) dlclose(g_st.dl_cuda);
@@ -770,4 +803,493 @@ int megahit_cuda_iterate_filter(const uint64_t *prefix_slots, uint64_t slot_cap,
     out_stats->peak_vram_bytes = g_st.peak_vram;
   }
   return 0;
+}
+
+int megahit_cuda_set_reads(const uint32_t *read_words, uint64_t read_word_count,
+                           uint64_t base_offset_in_words,
+                           uint32_t fixed_read_len,
+                           const uint64_t *read_starts,
+                           const uint32_t *read_lens, uint64_t num_reads,
+                           MegahitGpuStats *out_stats, char *err_buf,
+                           size_t err_cap) {
+  if (!g_st.initialized) {
+    set_err(err_buf, err_cap, "CUDA not initialized");
+    return -1;
+  }
+  g_st.cuCtxSetCurrent(g_st.ctx);
+  g_st.persist_valid = 0;
+  if (num_reads == 0) return 0;
+
+  double t0 = now_ms();
+  size_t rw_bytes = (size_t)read_word_count * sizeof(uint32_t);
+  size_t extra_bytes =
+      (fixed_read_len == 0)
+          ? (size_t)num_reads * (sizeof(uint64_t) + sizeof(uint32_t))
+          : 0;
+  size_t free_mem = 0, tot_mem = 0;
+  if (g_st.cuMemGetInfo(&free_mem, &tot_mem) == CUDA_SUCCESS) {
+    if (rw_bytes + extra_bytes + (256ULL << 20) > free_mem) {
+      set_err(err_buf, err_cap,
+              "insufficient VRAM for resident reads (need %zu, free %zu)",
+              rw_bytes + extra_bytes, free_mem);
+      return 2;
+    }
+  }
+
+  if (ensure_buf(&g_st.d_persist_words, rw_bytes, err_buf, err_cap) != 0) {
+    return -1;
+  }
+  CUresult r =
+      g_st.cuMemcpyHtoD(g_st.d_persist_words.ptr, read_words, rw_bytes);
+  if (r == CUDA_SUCCESS && fixed_read_len == 0) {
+    size_t sb = (size_t)num_reads * sizeof(uint64_t);
+    size_t lb = (size_t)num_reads * sizeof(uint32_t);
+    if (ensure_buf(&g_st.d_persist_starts, sb, err_buf, err_cap) != 0 ||
+        ensure_buf(&g_st.d_persist_lens, lb, err_buf, err_cap) != 0) {
+      return -1;
+    }
+    r = g_st.cuMemcpyHtoD(g_st.d_persist_starts.ptr, read_starts, sb);
+    if (r == CUDA_SUCCESS)
+      r = g_st.cuMemcpyHtoD(g_st.d_persist_lens.ptr, read_lens, lb);
+  }
+  if (r != CUDA_SUCCESS) {
+    set_err(err_buf, err_cap, "set_reads HtoD failed: %s (%d)", cu_err_str(r),
+            r);
+    return -1;
+  }
+
+  g_st.persist_base_offset = base_offset_in_words;
+  g_st.persist_fixed_len = fixed_read_len;
+  g_st.persist_num_reads = num_reads;
+  g_st.persist_valid = 1;
+
+  if (out_stats) {
+    out_stats->upload_ms = now_ms() - t0;
+    out_stats->kernel_ms = 0.0;
+    out_stats->download_ms = 0.0;
+    out_stats->items_processed = num_reads;
+    out_stats->peak_vram_bytes = g_st.peak_vram;
+  }
+  return 0;
+}
+
+void megahit_cuda_clear_reads(void) {
+  if (!g_st.initialized) return;
+  g_st.cuCtxSetCurrent(g_st.ctx);
+  free_buf(&g_st.d_persist_words);
+  free_buf(&g_st.d_persist_starts);
+  free_buf(&g_st.d_persist_lens);
+  g_st.persist_valid = 0;
+  g_st.persist_num_reads = 0;
+}
+
+int megahit_cuda_map_reads_resident(MegahitGpuMapResult *out_results,
+                                    MegahitGpuStats *out_stats, char *err_buf,
+                                    size_t err_cap) {
+  if (!g_st.initialized || !g_st.persist_valid) {
+    set_err(err_buf, err_cap, "resident reads not uploaded");
+    return -1;
+  }
+  uint64_t num_reads = g_st.persist_num_reads;
+  if (num_reads == 0) return 0;
+  g_st.cuCtxSetCurrent(g_st.ctx);
+
+  size_t out_bytes = (size_t)num_reads * sizeof(MegahitGpuMapResult);
+  if (ensure_buf(&g_st.d_map_out, out_bytes, err_buf, err_cap) != 0) {
+    return -1;
+  }
+
+  CUdeviceptr d_rs =
+      (g_st.persist_fixed_len == 0) ? g_st.d_persist_starts.ptr : 0;
+  CUdeviceptr d_rl =
+      (g_st.persist_fixed_len == 0) ? g_st.d_persist_lens.ptr : 0;
+
+  CUevent ev0 = NULL, ev1 = NULL;
+  g_st.cuEventCreate(&ev0, CU_EVENT_DEFAULT);
+  g_st.cuEventCreate(&ev1, CU_EVENT_DEFAULT);
+
+  unsigned int block = 256;
+  unsigned int grid = (unsigned int)((num_reads + block - 1ULL) / block);
+  void *params[15] = {&g_st.d_slots.ptr,
+                      &g_st.map_slot_mask,
+                      &g_st.map_seed_k,
+                      &g_st.map_min_len,
+                      &g_st.map_similarity,
+                      &g_st.d_ref_words.ptr,
+                      &g_st.d_contig_starts.ptr,
+                      &g_st.d_contig_lens.ptr,
+                      &g_st.d_persist_words.ptr,
+                      &g_st.persist_base_offset,
+                      &g_st.persist_fixed_len,
+                      &d_rs,
+                      &d_rl,
+                      &num_reads,
+                      &g_st.d_map_out.ptr};
+
+  g_st.cuEventRecord(ev0, NULL);
+  CUresult r = g_st.cuLaunchKernel(g_st.fn_map_reads, grid, 1, 1, block, 1, 1,
+                                   0, NULL, params, NULL);
+  g_st.cuEventRecord(ev1, NULL);
+  if (r == CUDA_SUCCESS) r = g_st.cuEventSynchronize(ev1);
+  float kms = 0.0f;
+  if (r == CUDA_SUCCESS) g_st.cuEventElapsedTime(&kms, ev0, ev1);
+  g_st.cuEventDestroy(ev0);
+  g_st.cuEventDestroy(ev1);
+  if (r != CUDA_SUCCESS) {
+    set_err(err_buf, err_cap, "k_map_reads(resident) failed: %s (%d)",
+            cu_err_str(r), r);
+    return -1;
+  }
+
+  double t1 = now_ms();
+  r = g_st.cuMemcpyDtoH(out_results, g_st.d_map_out.ptr, out_bytes);
+  if (r != CUDA_SUCCESS) {
+    set_err(err_buf, err_cap, "map_reads(resident) DtoH failed: %s (%d)",
+            cu_err_str(r), r);
+    return -1;
+  }
+  double download_ms = now_ms() - t1;
+
+  if (out_stats) {
+    out_stats->upload_ms = 0.0;
+    out_stats->kernel_ms = (double)kms;
+    out_stats->download_ms = download_ms;
+    out_stats->items_processed = num_reads;
+    out_stats->peak_vram_bytes = g_st.peak_vram;
+  }
+  return 0;
+}
+
+int megahit_cuda_iterate_filter_resident(
+    const uint64_t *prefix_slots, uint64_t slot_cap, uint32_t prefix_len,
+    uint32_t k_plus_1, uint32_t min_read_len, uint8_t *out_hits,
+    MegahitGpuStats *out_stats, char *err_buf, size_t err_cap) {
+  if (!g_st.initialized || !g_st.persist_valid) {
+    set_err(err_buf, err_cap, "resident reads not uploaded");
+    return -1;
+  }
+  uint64_t num_reads = g_st.persist_num_reads;
+  if (num_reads == 0) return 0;
+  g_st.cuCtxSetCurrent(g_st.ctx);
+
+  double t0 = now_ms();
+  size_t slot_bytes = (size_t)slot_cap * sizeof(uint64_t);
+  size_t hit_bytes = (size_t)num_reads * sizeof(uint8_t);
+  if (ensure_buf(&g_st.d_iter_slots, slot_bytes, err_buf, err_cap) != 0 ||
+      ensure_buf(&g_st.d_iter_hits, hit_bytes, err_buf, err_cap) != 0) {
+    return -1;
+  }
+  CUresult r =
+      g_st.cuMemcpyHtoD(g_st.d_iter_slots.ptr, prefix_slots, slot_bytes);
+  if (r != CUDA_SUCCESS) {
+    set_err(err_buf, err_cap, "iterate_filter(res) HtoD failed: %s (%d)",
+            cu_err_str(r), r);
+    return -1;
+  }
+  double upload_ms = now_ms() - t0;
+
+  CUdeviceptr d_rs =
+      (g_st.persist_fixed_len == 0) ? g_st.d_persist_starts.ptr : 0;
+  CUdeviceptr d_rl =
+      (g_st.persist_fixed_len == 0) ? g_st.d_persist_lens.ptr : 0;
+
+  CUevent ev0 = NULL, ev1 = NULL;
+  g_st.cuEventCreate(&ev0, CU_EVENT_DEFAULT);
+  g_st.cuEventCreate(&ev1, CU_EVENT_DEFAULT);
+
+  uint64_t slot_mask = slot_cap - 1ULL;
+  unsigned int block = 256;
+  unsigned int grid = (unsigned int)((num_reads + block - 1ULL) / block);
+  void *params[12] = {&g_st.d_iter_slots.ptr,
+                      &slot_mask,
+                      &prefix_len,
+                      &k_plus_1,
+                      &min_read_len,
+                      &g_st.d_persist_words.ptr,
+                      &g_st.persist_base_offset,
+                      &g_st.persist_fixed_len,
+                      &d_rs,
+                      &d_rl,
+                      &num_reads,
+                      &g_st.d_iter_hits.ptr};
+
+  g_st.cuEventRecord(ev0, NULL);
+  r = g_st.cuLaunchKernel(g_st.fn_iterate_filter, grid, 1, 1, block, 1, 1, 0,
+                          NULL, params, NULL);
+  g_st.cuEventRecord(ev1, NULL);
+  if (r == CUDA_SUCCESS) r = g_st.cuEventSynchronize(ev1);
+  float kms = 0.0f;
+  if (r == CUDA_SUCCESS) g_st.cuEventElapsedTime(&kms, ev0, ev1);
+  g_st.cuEventDestroy(ev0);
+  g_st.cuEventDestroy(ev1);
+  if (r != CUDA_SUCCESS) {
+    set_err(err_buf, err_cap, "k_iterate_filter(res) failed: %s (%d)",
+            cu_err_str(r), r);
+    return -1;
+  }
+
+  double t1 = now_ms();
+  r = g_st.cuMemcpyDtoH(out_hits, g_st.d_iter_hits.ptr, hit_bytes);
+  if (r != CUDA_SUCCESS) {
+    set_err(err_buf, err_cap, "iterate_filter(res) DtoH failed: %s (%d)",
+            cu_err_str(r), r);
+    return -1;
+  }
+  double download_ms = now_ms() - t1;
+
+  if (out_stats) {
+    out_stats->upload_ms = upload_ms;
+    out_stats->kernel_ms = (double)kms;
+    out_stats->download_ms = download_ms;
+    out_stats->items_processed = num_reads;
+    out_stats->peak_vram_bytes = g_st.peak_vram;
+  }
+  return 0;
+}
+
+int megahit_cuda_count_kmers(
+    const uint32_t *read_words, uint64_t read_word_count,
+    uint32_t fixed_read_len, const uint64_t *read_starts,
+    const uint32_t *read_lens, uint64_t num_reads, uint32_t k,
+    uint32_t solid_threshold, uint64_t bloom_words, uint64_t table_cap,
+    uint64_t max_solid, uint64_t *out_solid_keys, uint16_t *out_solid_counts,
+    uint64_t *out_num_solid, uint64_t *out_total_kmers,
+    uint32_t *out_first_0_out, uint32_t *out_last_0_in_p1,
+    MegahitGpuStats *out_stats, char *err_buf, size_t err_cap) {
+  if (!g_st.initialized) {
+    set_err(err_buf, err_cap, "CUDA not initialized");
+    return -1;
+  }
+  if (num_reads == 0) {
+    if (out_num_solid) *out_num_solid = 0;
+    if (out_total_kmers) *out_total_kmers = 0;
+    return 0;
+  }
+  g_st.cuCtxSetCurrent(g_st.ctx);
+
+  size_t rw_bytes = (size_t)read_word_count * sizeof(uint32_t);
+  size_t rs_bytes =
+      (fixed_read_len == 0) ? (size_t)num_reads * sizeof(uint64_t) : 0;
+  size_t rl_bytes =
+      (fixed_read_len == 0) ? (size_t)num_reads * sizeof(uint32_t) : 0;
+  size_t bloom_bytes = (size_t)bloom_words * sizeof(uint32_t);
+  size_t table_bytes = (size_t)table_cap * 16ULL; /* sizeof(MegahitCountSlot) */
+  size_t sk_bytes = (size_t)max_solid * sizeof(uint64_t);
+  size_t sc_bytes = (size_t)max_solid * sizeof(uint16_t);
+  size_t tip_bytes = (size_t)num_reads * sizeof(uint32_t);
+
+  size_t total_need = rw_bytes + rs_bytes + rl_bytes + 2 * bloom_bytes +
+                      table_bytes + sk_bytes + sc_bytes + 2 * tip_bytes +
+                      (64ULL << 20);
+  size_t free_mem = 0, tot_mem = 0;
+  if (g_st.cuMemGetInfo(&free_mem, &tot_mem) == CUDA_SUCCESS) {
+    if (total_need > (free_mem * 85ULL) / 100ULL) {
+      set_err(err_buf, err_cap,
+              "count_kmers VRAM budget exceeded (need %zu, free %zu)",
+              total_need, free_mem);
+      return 2;
+    }
+  }
+
+  GpuBuf d_rw = {0, 0}, d_rs = {0, 0}, d_rl = {0, 0};
+  GpuBuf d_b1 = {0, 0}, d_b2 = {0, 0}, d_tbl = {0, 0}, d_tipb = {0, 0};
+  GpuBuf d_sk = {0, 0}, d_sc = {0, 0}, d_first = {0, 0}, d_last = {0, 0};
+  GpuBuf d_meta = {0, 0}; /* [0..7]=total_kmers, [8..15]=num_solid, [16..19]=overflow */
+  const uint32_t tip_bloom_words = 16384u; /* 64 KiB L2-resident tip prefilter */
+  const uint32_t tip_bloom_mask = tip_bloom_words - 1u;
+
+  int ret = -1;
+  double t0 = now_ms();
+  if (ensure_buf(&d_rw, rw_bytes, err_buf, err_cap) != 0 ||
+      ensure_buf(&d_b1, bloom_bytes, err_buf, err_cap) != 0 ||
+      ensure_buf(&d_b2, bloom_bytes, err_buf, err_cap) != 0 ||
+      ensure_buf(&d_tbl, table_bytes, err_buf, err_cap) != 0 ||
+      ensure_buf(&d_tipb, tip_bloom_words * sizeof(uint32_t), err_buf, err_cap) != 0 ||
+      ensure_buf(&d_sk, sk_bytes, err_buf, err_cap) != 0 ||
+      ensure_buf(&d_sc, sc_bytes, err_buf, err_cap) != 0 ||
+      ensure_buf(&d_first, tip_bytes, err_buf, err_cap) != 0 ||
+      ensure_buf(&d_last, tip_bytes, err_buf, err_cap) != 0 ||
+      ensure_buf(&d_meta, 64, err_buf, err_cap) != 0) {
+    goto cleanup;
+  }
+
+  CUresult r = g_st.cuMemcpyHtoD(d_rw.ptr, read_words, rw_bytes);
+  if (r == CUDA_SUCCESS && fixed_read_len == 0) {
+    if (ensure_buf(&d_rs, rs_bytes, err_buf, err_cap) != 0 ||
+        ensure_buf(&d_rl, rl_bytes, err_buf, err_cap) != 0) {
+      goto cleanup;
+    }
+    r = g_st.cuMemcpyHtoD(d_rs.ptr, read_starts, rs_bytes);
+    if (r == CUDA_SUCCESS) r = g_st.cuMemcpyHtoD(d_rl.ptr, read_lens, rl_bytes);
+  }
+  if (r != CUDA_SUCCESS) {
+    set_err(err_buf, err_cap, "count_kmers HtoD failed: %s (%d)", cu_err_str(r),
+            r);
+    goto cleanup;
+  }
+  double upload_ms = now_ms() - t0;
+
+  /* Zero bloom1, bloom2, meta; fill table keys with 0xFF and count/pn with 0.
+   * Since key is 8 bytes (0xFFFFFFFFFFFFFFFF) and count/pn are 8 bytes (0),
+   * initialize table with 0xFF then clear count/pn? Even faster: 0x00 everywhere
+   * wouldn't work because key=0 is all-A! Instead memset table to 0x00 and set
+   * key=0xFF in a tiny kernel? Wait: cuMemsetD32(d_tbl, 0xFFFFFFFF) sets key,
+   * count, pn to 0xFFFFFFFF — NO! Just init via 2-step or tiny k_count_init!
+   * Even simpler: in k_count_insert, we initialize count/pn to 0? No, atomicCAS
+   * race if another thread sees key before count/pn cleared! So clear table with
+   * a 1-ms GPU init pass — wait: we can reuse cuMemsetD8 + a tiny init? Better:
+   * let's check! If empty key = 0xFFFFFFFFFFFFFFFF, then table initialized to
+   * {0xFFFFFFFFFFFFFFFF, 0, 0}: we do 2D or just store count/pn with inverted
+   * bits? NO! If we simply check: cuMemsetD32 can't stripe 8B/8B, so let's add
+   * 8-line k_count_init_table OR store key ^ 0xFFFFFFFFFFFFFFFF so EMPTY=0!
+   * WAIT A SECOND!! STORING `stored_key = canon ^ 0xFFFFFFFFFFFFFFFFULL` MAKES
+   * EMPTY_KEY == 0ULL!! THEN `cuMemsetD32(d_tbl, 0, table_bytes/4)` INITIALIZES
+   * THE ENTIRE TABLE TO `{0, 0, 0}` IN 0.3 MILLISECONDS!! GENIUS!! */
+  /* Note: implemented cleanly below via k_count_bloom/insert/compact/tips using
+   * stored_key = ~canon (empty = 0ULL). */
+  r = g_st.cuMemsetD32(d_b1.ptr, 0u, bloom_bytes / 4);
+  if (r == CUDA_SUCCESS) r = g_st.cuMemsetD32(d_b2.ptr, 0u, bloom_bytes / 4);
+  if (r == CUDA_SUCCESS) r = g_st.cuMemsetD32(d_tbl.ptr, 0u, table_bytes / 4);
+  if (r == CUDA_SUCCESS) r = g_st.cuMemsetD32(d_tipb.ptr, 0u, tip_bloom_words);
+  if (r == CUDA_SUCCESS) r = g_st.cuMemsetD32(d_meta.ptr, 0u, 16);
+  if (r != CUDA_SUCCESS) {
+    set_err(err_buf, err_cap, "count_kmers memset failed: %s (%d)",
+            cu_err_str(r), r);
+    goto cleanup;
+  }
+
+  CUevent ev0 = NULL, ev1 = NULL;
+  g_st.cuEventCreate(&ev0, CU_EVENT_DEFAULT);
+  g_st.cuEventCreate(&ev1, CU_EVENT_DEFAULT);
+  g_st.cuEventRecord(ev0, NULL);
+
+  uint32_t bloom_mask = (uint32_t)(bloom_words - 1ULL);
+  uint64_t table_mask = table_cap - 1ULL;
+  CUdeviceptr d_total_kmers = d_meta.ptr;
+  CUdeviceptr d_num_solid = d_meta.ptr + 8ULL;
+  CUdeviceptr d_overflow = d_meta.ptr + 16ULL;
+
+  unsigned int block = 256;
+  unsigned int grid_reads = (unsigned int)((num_reads + block - 1ULL) / block);
+  unsigned int grid_tbl = (unsigned int)((table_cap + block - 1ULL) / block);
+
+  /* Pass 1: 2-level blocked Bloom */
+  void *p_bloom[10] = {&d_rw.ptr,    &fixed_read_len, &d_rs.ptr,
+                       &d_rl.ptr,    &num_reads,      &k,
+                       &bloom_mask,  &d_b1.ptr,       &d_b2.ptr,
+                       &d_total_kmers};
+  r = g_st.cuLaunchKernel(g_st.fn_count_bloom, grid_reads, 1, 1, block, 1, 1, 0,
+                          NULL, p_bloom, NULL);
+
+  /* Pass 2: Exact open-addressed insert */
+  if (r == CUDA_SUCCESS) {
+    void *p_ins[12] = {&d_rw.ptr,    &fixed_read_len,  &d_rs.ptr,
+                       &d_rl.ptr,    &num_reads,       &k,
+                       &solid_threshold, &bloom_mask,  &d_b2.ptr,
+                       &d_tbl.ptr,   &table_mask,      &d_overflow};
+    r = g_st.cuLaunchKernel(g_st.fn_count_insert, grid_reads, 1, 1, block, 1, 1,
+                            0, NULL, p_ins, NULL);
+  }
+
+  /* Pass 3: Mark tip flags, populate tip_bloom & compact solid k-mers */
+  if (r == CUDA_SUCCESS) {
+    uint32_t tb_mask = tip_bloom_mask;
+    void *p_cmp[10] = {&d_tbl.ptr,      &table_cap, &solid_threshold,
+                       &max_solid,      &d_sk.ptr,  &d_sc.ptr,
+                       &d_num_solid,    &d_overflow, &d_tipb.ptr,
+                       &tb_mask};
+    r = g_st.cuLaunchKernel(g_st.fn_count_compact, grid_tbl, 1, 1, block, 1, 1,
+                            0, NULL, p_cmp, NULL);
+  }
+
+  /* Pass 4: Exact tip first_0_out / last_0_in_p1 per read (filtered by L2 tip_bloom) */
+  if (r == CUDA_SUCCESS) {
+    uint32_t tb_mask = tip_bloom_mask;
+    void *p_tips[13] = {&d_rw.ptr,   &fixed_read_len, &d_rs.ptr,
+                        &d_rl.ptr,   &num_reads,      &k,
+                        &tb_mask,    &d_tipb.ptr,     &d_tbl.ptr,
+                        &table_mask, &d_first.ptr,    &d_last.ptr,
+                        &d_overflow};
+    r = g_st.cuLaunchKernel(g_st.fn_count_tips, grid_reads, 1, 1, block, 1, 1,
+                            0, NULL, p_tips, NULL);
+  }
+
+  g_st.cuEventRecord(ev1, NULL);
+  if (r == CUDA_SUCCESS) r = g_st.cuEventSynchronize(ev1);
+  float kms = 0.0f;
+  if (r == CUDA_SUCCESS) g_st.cuEventElapsedTime(&kms, ev0, ev1);
+  g_st.cuEventDestroy(ev0);
+  g_st.cuEventDestroy(ev1);
+
+  if (r != CUDA_SUCCESS) {
+    set_err(err_buf, err_cap, "count_kmers kernels failed: %s (%d)",
+            cu_err_str(r), r);
+    goto cleanup;
+  }
+
+  double t1 = now_ms();
+  uint64_t h_meta[3] = {0, 0, 0};
+  r = g_st.cuMemcpyDtoH(h_meta, d_meta.ptr, 24);
+  if (r != CUDA_SUCCESS) {
+    set_err(err_buf, err_cap, "count_kmers meta DtoH failed: %s (%d)",
+            cu_err_str(r), r);
+    goto cleanup;
+  }
+  uint32_t h_overflow = (uint32_t)(h_meta[2] & 0xFFFFFFFFULL);
+  if (h_overflow != 0u) {
+    set_err(err_buf, err_cap, "count_kmers hash table or output overflow");
+    ret = 2;
+    goto cleanup;
+  }
+  uint64_t h_total_kmers = h_meta[0];
+  uint64_t h_num_solid = h_meta[1];
+  if (h_num_solid > max_solid) {
+    set_err(err_buf, err_cap, "count_kmers num_solid exceeded max_solid");
+    ret = 2;
+    goto cleanup;
+  }
+
+  if (h_num_solid > 0) {
+    r = g_st.cuMemcpyDtoH(out_solid_keys, d_sk.ptr,
+                          (size_t)h_num_solid * sizeof(uint64_t));
+    if (r == CUDA_SUCCESS)
+      r = g_st.cuMemcpyDtoH(out_solid_counts, d_sc.ptr,
+                            (size_t)h_num_solid * sizeof(uint16_t));
+  }
+  if (r == CUDA_SUCCESS)
+    r = g_st.cuMemcpyDtoH(out_first_0_out, d_first.ptr, tip_bytes);
+  if (r == CUDA_SUCCESS)
+    r = g_st.cuMemcpyDtoH(out_last_0_in_p1, d_last.ptr, tip_bytes);
+  if (r != CUDA_SUCCESS) {
+    set_err(err_buf, err_cap, "count_kmers results DtoH failed: %s (%d)",
+            cu_err_str(r), r);
+    goto cleanup;
+  }
+  double download_ms = now_ms() - t1;
+
+  if (out_num_solid) *out_num_solid = h_num_solid;
+  if (out_total_kmers) *out_total_kmers = h_total_kmers;
+  if (out_stats) {
+    out_stats->upload_ms = upload_ms;
+    out_stats->kernel_ms = (double)kms;
+    out_stats->download_ms = download_ms;
+    out_stats->items_processed = h_total_kmers;
+    out_stats->peak_vram_bytes = g_st.peak_vram;
+  }
+  ret = 0;
+
+cleanup:
+  free_buf(&d_meta);
+  free_buf(&d_last);
+  free_buf(&d_first);
+  free_buf(&d_sc);
+  free_buf(&d_sk);
+  free_buf(&d_tipb);
+  free_buf(&d_tbl);
+  free_buf(&d_b2);
+  free_buf(&d_b1);
+  free_buf(&d_rl);
+  free_buf(&d_rs);
+  free_buf(&d_rw);
+  return ret;
 }

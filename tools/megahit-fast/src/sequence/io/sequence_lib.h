@@ -82,6 +82,10 @@ class SequenceLibCollection {
 
   static void Build(const std::string &lib_file, const std::string &out_prefix);
 
+  void LoadFromConfig(const std::string &lib_file, SeqPackage *pkg,
+                      bool write_bin_file, const std::string &out_prefix,
+                      int n_threads);
+
   void SetPath(const std::string &path) { path_ = path; }
   std::pair<int64_t, int64_t> GetSize() const;
   void Read(SeqPackage *pkg, bool reverse_seq = false);

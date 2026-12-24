@@ -80,6 +80,8 @@ double InferMinDepth(SDBG &dbg) {
 int64_t Trim(SDBG &dbg, int len, AtomicBitVector &ignored) {
   int64_t number_tips = 0;
   AtomicBitVector to_remove(dbg.size());
+  AtomicBitVector dirty_next(dbg.HasAdjCache() ? dbg.size() : 0);
+  AtomicBitVector dirty_prev(dbg.HasAdjCache() ? dbg.size() : 0);
   std::vector<uint64_t> path;
 
 #pragma omp parallel for reduction(+ : number_tips) private(path)
@@ -113,6 +115,7 @@ int64_t Trim(SDBG &dbg, int len, AtomicBitVector &ignored) {
         ignored.set(path.back());
         if (prev != SDBG::kNullID) {
           ignored.unset(prev);
+          if (dbg.HasAdjCache()) dirty_next.set(prev);
         }
       }
     }
@@ -149,6 +152,7 @@ int64_t Trim(SDBG &dbg, int len, AtomicBitVector &ignored) {
         ignored.set(path.back());
         if (next != SDBG::kNullID) {
           ignored.unset(next);
+          if (dbg.HasAdjCache()) dirty_prev.set(next);
         }
       }
     }
@@ -158,6 +162,15 @@ int64_t Trim(SDBG &dbg, int len, AtomicBitVector &ignored) {
   for (uint64_t id = 0; id < dbg.size(); ++id) {
     if (to_remove.at(id)) {
       dbg.SetInvalidEdge(id);
+      dbg.ClearAdjEdge(id);
+    }
+  }
+
+  if (dbg.HasAdjCache()) {
+#pragma omp parallel for
+    for (uint64_t id = 0; id < dbg.size(); ++id) {
+      if (dirty_next.at(id)) dbg.RefreshAdjNext(id);
+      if (dirty_prev.at(id)) dbg.RefreshAdjPrev(id);
     }
   }
   return number_tips;

@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "hash_mapper.h"
+#include "idba/compact_hash_graph.h"
 #include "idba/contig_graph.h"
 #include "idba/hash_graph.h"
 #include "idba/sequence.h"
@@ -26,52 +27,164 @@ namespace {
 static const int kMaxLocalRange = 650;
 using TInsertSize = std::pair<double, double>;
 
-void LaunchIDBA(const std::deque<Sequence> &reads, const Sequence &contig_end,
-                std::deque<Sequence> &out_contigs,
-                std::deque<ContigInfo> &out_contig_infos, uint32_t mink,
-                uint32_t maxk, uint32_t step, HashGraph &hash_graph,
-                ContigGraph &contig_graph) {
-  int local_range = contig_end.size();
-  out_contigs.clear();
-  out_contig_infos.clear();
+struct LocalIdbaWorkspace {
+  CompactHashGraph<1> g1;
+  CompactHashGraph<2> g2;
+  CompactHashGraph<3> g3;
+  CompactHashGraph<4> g4;
+  CompactHashGraph<5> g5;
+  HashGraph g_big;
+  ContigGraph contig_graph;
+  std::vector<uint8_t> flat_reads;
+  std::vector<uint32_t> read_offsets;
+  std::vector<uint32_t> read_lens;
+  std::vector<uint8_t> contig_end;
+  std::deque<Sequence> out_contigs;
+  std::deque<ContigInfo> out_contig_infos;
+};
 
-  uint32_t max_read_len = 0;
-  for (auto &read : reads) {
-    max_read_len = std::max(max_read_len, read.size());
+template <int W>
+inline void RunCompactIdbaRound(CompactHashGraph<W> &hg, uint32_t kmer_size,
+                                const std::vector<uint8_t> &flat_reads,
+                                const std::vector<uint32_t> &read_offsets,
+                                const std::vector<uint32_t> &read_lens,
+                                const std::vector<uint8_t> &contig_end,
+                                std::deque<Sequence> &out_contigs,
+                                std::deque<ContigInfo> &out_contig_infos,
+                                ContigGraph &contig_graph) {
+  hg.clear();
+  hg.set_kmer_size(kmer_size);
+
+  const uint8_t *base_ptr = flat_reads.data();
+  const size_t n_reads = read_lens.size();
+  for (size_t i = 0; i < n_reads; ++i) {
+    uint32_t rlen = read_lens[i];
+    if (rlen < kmer_size) continue;
+    hg.template InsertBases2Bit<true>(base_ptr + read_offsets[i], rlen);
   }
 
-  for (uint32_t kmer_size = mink; kmer_size <= std::min(maxk, max_read_len);
-       kmer_size += step) {
-    hash_graph.clear();
-    hash_graph.set_kmer_size(kmer_size);
+  double mean = hg.coverage_percentile(
+      1.0 - 1.0 * contig_end.size() / hg.num_vertices());
+  double threshold = mean;
 
-    for (const auto &read : reads) {
-      if (read.size() < kmer_size) continue;
-      hash_graph.InsertKmers(read);
+  hg.template InsertBases2Bit<true>(contig_end.data(),
+                                    static_cast<uint32_t>(contig_end.size()));
+
+  for (const auto &out_contig : out_contigs) {
+    hg.template InsertBases<false>(out_contig.raw_bytes(), out_contig.size());
+  }
+
+  hg.Assemble(out_contigs, out_contig_infos);
+
+  contig_graph.clear();
+  contig_graph.set_kmer_size(kmer_size);
+  contig_graph.Initialize(out_contigs, out_contig_infos);
+  contig_graph.RemoveDeadEnd(kmer_size * 2);
+
+  contig_graph.RemoveBubble();
+  contig_graph.IterateCoverage(kmer_size * 2, 1, threshold);
+
+  contig_graph.Assemble(out_contigs, out_contig_infos);
+}
+
+inline void Unpack2BitToBytes(const uint32_t *words, uint32_t base_off,
+                              uint32_t len, uint8_t *dst) {
+  uint32_t i = 0;
+  uint32_t pos = base_off;
+  while (i < len && (pos & 15u) != 0) {
+    dst[i++] = static_cast<uint8_t>(
+        (words[pos >> 4] >> ((15u - (pos & 15u)) * 2u)) & 3u);
+    ++pos;
+  }
+  const uint32_t *wp = words + (pos >> 4);
+  while (i + 16u <= len) {
+    uint32_t w = *wp++;
+    dst[i + 0] = static_cast<uint8_t>((w >> 30) & 3u);
+    dst[i + 1] = static_cast<uint8_t>((w >> 28) & 3u);
+    dst[i + 2] = static_cast<uint8_t>((w >> 26) & 3u);
+    dst[i + 3] = static_cast<uint8_t>((w >> 24) & 3u);
+    dst[i + 4] = static_cast<uint8_t>((w >> 22) & 3u);
+    dst[i + 5] = static_cast<uint8_t>((w >> 20) & 3u);
+    dst[i + 6] = static_cast<uint8_t>((w >> 18) & 3u);
+    dst[i + 7] = static_cast<uint8_t>((w >> 16) & 3u);
+    dst[i + 8] = static_cast<uint8_t>((w >> 14) & 3u);
+    dst[i + 9] = static_cast<uint8_t>((w >> 12) & 3u);
+    dst[i + 10] = static_cast<uint8_t>((w >> 10) & 3u);
+    dst[i + 11] = static_cast<uint8_t>((w >> 8) & 3u);
+    dst[i + 12] = static_cast<uint8_t>((w >> 6) & 3u);
+    dst[i + 13] = static_cast<uint8_t>((w >> 4) & 3u);
+    dst[i + 14] = static_cast<uint8_t>((w >> 2) & 3u);
+    dst[i + 15] = static_cast<uint8_t>(w & 3u);
+    i += 16u;
+  }
+  if (i < len) {
+    uint32_t w = *wp;
+    uint32_t shift = 30u;
+    while (i < len) {
+      dst[i++] = static_cast<uint8_t>((w >> shift) & 3u);
+      shift -= 2u;
+    }
+  }
+}
+
+void LaunchIDBAFast(LocalIdbaWorkspace &ws, uint32_t max_read_len,
+                    uint32_t mink, uint32_t maxk, uint32_t step) {
+  ws.out_contigs.clear();
+  ws.out_contig_infos.clear();
+  const uint32_t limit_k = std::min(maxk, max_read_len);
+
+  for (uint32_t kmer_size = mink; kmer_size <= limit_k; kmer_size += step) {
+    if (kmer_size <= 31) {
+      RunCompactIdbaRound(ws.g1, kmer_size, ws.flat_reads, ws.read_offsets,
+                          ws.read_lens, ws.contig_end, ws.out_contigs,
+                          ws.out_contig_infos, ws.contig_graph);
+    } else if (kmer_size <= 63) {
+      RunCompactIdbaRound(ws.g2, kmer_size, ws.flat_reads, ws.read_offsets,
+                          ws.read_lens, ws.contig_end, ws.out_contigs,
+                          ws.out_contig_infos, ws.contig_graph);
+    } else if (kmer_size <= 95) {
+      RunCompactIdbaRound(ws.g3, kmer_size, ws.flat_reads, ws.read_offsets,
+                          ws.read_lens, ws.contig_end, ws.out_contigs,
+                          ws.out_contig_infos, ws.contig_graph);
+    } else if (kmer_size <= 127) {
+      RunCompactIdbaRound(ws.g4, kmer_size, ws.flat_reads, ws.read_offsets,
+                          ws.read_lens, ws.contig_end, ws.out_contigs,
+                          ws.out_contig_infos, ws.contig_graph);
+    } else if (kmer_size <= 159) {
+      RunCompactIdbaRound(ws.g5, kmer_size, ws.flat_reads, ws.read_offsets,
+                          ws.read_lens, ws.contig_end, ws.out_contigs,
+                          ws.out_contig_infos, ws.contig_graph);
+    } else {
+      ws.g_big.clear();
+      ws.g_big.set_kmer_size(kmer_size);
+      Sequence tmp;
+      for (size_t i = 0; i < ws.read_lens.size(); ++i) {
+        if (ws.read_lens[i] < kmer_size) continue;
+        tmp.resize(ws.read_lens[i]);
+        std::memcpy(&tmp[0], ws.flat_reads.data() + ws.read_offsets[i],
+                    ws.read_lens[i]);
+        ws.g_big.InsertKmers(tmp);
+      }
+      double mean = ws.g_big.coverage_percentile(
+          1.0 - 1.0 * ws.contig_end.size() / ws.g_big.num_vertices());
+      double threshold = mean;
+      tmp.resize(ws.contig_end.size());
+      std::memcpy(&tmp[0], ws.contig_end.data(), ws.contig_end.size());
+      ws.g_big.InsertKmers(tmp);
+      for (const auto &out_contig : ws.out_contigs) {
+        ws.g_big.InsertUncountKmers(out_contig);
+      }
+      ws.g_big.Assemble(ws.out_contigs, ws.out_contig_infos);
+      ws.contig_graph.clear();
+      ws.contig_graph.set_kmer_size(kmer_size);
+      ws.contig_graph.Initialize(ws.out_contigs, ws.out_contig_infos);
+      ws.contig_graph.RemoveDeadEnd(kmer_size * 2);
+      ws.contig_graph.RemoveBubble();
+      ws.contig_graph.IterateCoverage(kmer_size * 2, 1, threshold);
+      ws.contig_graph.Assemble(ws.out_contigs, ws.out_contig_infos);
     }
 
-    double mean = hash_graph.coverage_percentile(
-        1.0 - 1.0 * local_range / hash_graph.num_vertices());
-    double threshold = mean;
-
-    hash_graph.InsertKmers(contig_end);
-
-    for (const auto &out_contig : out_contigs)
-      hash_graph.InsertUncountKmers(out_contig);
-
-    hash_graph.Assemble(out_contigs, out_contig_infos);
-
-    contig_graph.clear();
-    contig_graph.set_kmer_size(kmer_size);
-    contig_graph.Initialize(out_contigs, out_contig_infos);
-    contig_graph.RemoveDeadEnd(kmer_size * 2);
-
-    contig_graph.RemoveBubble();
-    contig_graph.IterateCoverage(kmer_size * 2, 1, threshold);
-
-    contig_graph.Assemble(out_contigs, out_contig_infos);
-
-    if (out_contigs.size() == 1) {
+    if (ws.out_contigs.size() == 1) {
       break;
     }
   }
@@ -93,7 +206,7 @@ inline MappingRecord FromGpuMapResult(const MegahitGpuMapResult &r,
 }
 
 bool MapAllReadsGpu(const megahit_cuda::CudaApi *cuda, const HashMapper &mapper,
-                    const SeqPackage &read_pkg,
+                    const SeqPackage &read_pkg, bool gpu_reads_resident,
                     std::vector<MegahitGpuMapResult> *all_results,
                     std::string *err_out) {
   if (!cuda || !mapper.has_flat_index()) {
@@ -125,6 +238,19 @@ bool MapAllReadsGpu(const megahit_cuda::CudaApi *cuda, const HashMapper &mapper,
   const uint64_t total_reads = read_pkg.seq_count();
   all_results->resize(total_reads);
   if (total_reads == 0) return true;
+
+  if (gpu_reads_resident && cuda->map_reads_resident != nullptr) {
+    MegahitGpuStats res_st = {0, 0, 0, 0, 0};
+    rc = cuda->map_reads_resident(all_results->data(), &res_st, err_buf,
+                                  sizeof(err_buf));
+    if (rc != 0) {
+      if (err_out)
+        *err_out = err_buf[0] ? err_buf : "map_reads_resident failed";
+      return false;
+    }
+    megahit_cuda::LogGpuStats("local:map_reads_res", res_st);
+    return true;
+  }
 
   const uint32_t fixed_len =
       read_pkg.is_fixed_length() ? read_pkg.fixed_length() : 0;
@@ -392,85 +518,103 @@ void AssembleAndOutput(const HashMapper &mapper, const SeqPackage &read_pkg,
 
   ContigWriter local_contig_writer(output_file);
 
+  // Build LPT (largest-first) task list over (cid, strand) to eliminate tail stragglers.
+  struct LocalTask {
+    uint64_t cid;
+    uint32_t n_reads;
+    uint8_t strand;
+  };
+  const uint64_t n_contigs = mapper.refseq().seq_count();
+  std::vector<LocalTask> tasks;
+  tasks.reserve(n_contigs * 2);
+  for (uint64_t cid = 0; cid < n_contigs; ++cid) {
+    for (uint8_t strand = 0; strand < 2; ++strand) {
+      size_t sz = result_collector.GetMappingCount(cid, strand);
+      if (sz > min_num_reads) {
+        tasks.push_back(LocalTask{cid, static_cast<uint32_t>(sz), strand});
+      }
+    }
+  }
+  std::sort(tasks.begin(), tasks.end(),
+            [](const LocalTask &a, const LocalTask &b) {
+              return a.n_reads > b.n_reads;
+            });
+
 #pragma omp parallel
   {
-    Sequence seq, contig_end;
-    HashGraph hash_graph;
-    ContigGraph contig_graph;
-    std::deque<Sequence> reads;
-    std::deque<Sequence> out_contigs;
-    std::deque<ContigInfo> out_contig_infos;
+    LocalIdbaWorkspace ws;
+    ws.flat_reads.reserve(65536);
+    ws.read_offsets.reserve(512);
+    ws.read_lens.reserve(512);
+    ws.contig_end.reserve(kMaxLocalRange);
 
-#pragma omp for schedule(dynamic)
-    for (uint64_t cid = 0; cid < mapper.refseq().seq_count(); ++cid) {
+#pragma omp for schedule(dynamic, 1)
+    for (size_t tidx = 0; tidx < tasks.size(); ++tidx) {
+      const uint64_t cid = tasks[tidx].cid;
+      const uint8_t strand = tasks[tidx].strand;
       auto contig_view = mapper.refseq().GetSeqView(cid);
       int cl = contig_view.length();
+      auto c_addr = contig_view.raw_address();
 
-      for (uint8_t strand = 0; strand < 2; ++strand) {
-        auto &mapping_rslts = result_collector.GetMappingResults(cid, strand);
-        if (mapping_rslts.size() <= min_num_reads) {
-          continue;
+      auto &mapping_rslts = result_collector.GetMappingResults(cid, strand);
+      ws.flat_reads.clear();
+      ws.read_offsets.clear();
+      ws.read_lens.clear();
+      uint32_t max_read_len = 0;
+      uint64_t last_mapping_pos = -1;
+      int pos_count = 0;
+
+      for (const auto &encoded_rslt : mapping_rslts) {
+        uint64_t pos = MappingResultCollector::GetContigAbsPos(encoded_rslt);
+        pos_count = pos == last_mapping_pos ? pos_count + 1 : 1;
+        last_mapping_pos = pos;
+
+        if (pos_count <= 3) {
+          auto read_view = read_pkg.GetSeqView(
+              MappingResultCollector::GetReadId(encoded_rslt));
+          uint32_t rsz = read_view.length();
+          if (rsz > max_read_len) max_read_len = rsz;
+          uint32_t off = static_cast<uint32_t>(ws.flat_reads.size());
+          ws.flat_reads.resize(off + rsz);
+          ws.read_offsets.push_back(off);
+          ws.read_lens.push_back(rsz);
+          auto r_addr = read_view.raw_address();
+          Unpack2BitToBytes(r_addr.first, r_addr.second, rsz,
+                            ws.flat_reads.data() + off);
         }
+      }
 
-        reads.clear();
-        uint64_t last_mapping_pos = -1;
-        int pos_count = 0;
+      if (strand == 0) {
+        uint32_t e = static_cast<uint32_t>(std::min(local_range, cl));
+        ws.contig_end.resize(e);
+        Unpack2BitToBytes(c_addr.first, c_addr.second, e,
+                          ws.contig_end.data());
+      } else {
+        int b = std::max(0, cl - local_range);
+        uint32_t elen = static_cast<uint32_t>(cl - b);
+        ws.contig_end.resize(elen);
+        Unpack2BitToBytes(c_addr.first, c_addr.second + static_cast<uint32_t>(b),
+                          elen, ws.contig_end.data());
+      }
 
-        for (const auto &encoded_rslt : mapping_rslts) {
-          uint64_t pos = MappingResultCollector::GetContigAbsPos(encoded_rslt);
-          pos_count = pos == last_mapping_pos ? pos_count + 1 : 1;
-          last_mapping_pos = pos;
+      LaunchIDBAFast(ws, max_read_len, opt.kmin, opt.kmax, opt.step);
 
-          if (pos_count <= 3) {
-            auto read_view = read_pkg.GetSeqView(
-                MappingResultCollector::GetReadId(encoded_rslt));
-            unsigned rsz = read_view.length();
-            seq.resize(rsz);
-            for (unsigned ri = 0; ri < rsz; ++ri) {
-              seq[ri] = static_cast<uint8_t>(read_view.base_at(ri));
-            }
-            reads.push_back(seq);
-          }
-        }
-
-        contig_end.clear();
-        if (strand == 0) {
-          int e = std::min(local_range, cl);
-          contig_end.resize(e);
-          for (int j = 0; j < e; ++j) {
-            contig_end[j] = static_cast<uint8_t>(contig_view.base_at(j));
-          }
-        } else {
-          int b = std::max(0, cl - local_range);
-          contig_end.resize(cl - b);
-          for (int j = b; j < cl; ++j) {
-            contig_end[j - b] = static_cast<uint8_t>(contig_view.base_at(j));
-          }
-        }
-
-        out_contigs.clear();
-        LaunchIDBA(reads, contig_end, out_contigs, out_contig_infos, opt.kmin,
-                   opt.kmax, opt.step, hash_graph, contig_graph);
-
-        for (uint64_t j = 0; j < out_contigs.size(); ++j) {
-          if (out_contigs[j].size() > opt.min_contig_len &&
-              out_contigs[j].size() > opt.kmax) {
-            auto str = out_contigs[j].str();
-            local_contig_writer.WriteLocalContig(str, cid, strand, j);
-          }
+      for (uint64_t j = 0; j < ws.out_contigs.size(); ++j) {
+        if (ws.out_contigs[j].size() > opt.min_contig_len &&
+            ws.out_contigs[j].size() > opt.kmax) {
+          auto str = ws.out_contigs[j].str();
+          local_contig_writer.WriteLocalContig(str, cid, strand, j);
         }
       }
     }
   }
 }
 
-}  // namespace
-
-void RunLocalAssembly(const LocalAsmOption &opt) {
-  megahit_cuda::DeviceMode dev_mode = megahit_cuda::ParseDeviceMode(opt.device);
-  const megahit_cuda::CudaApi *cuda =
-      megahit_cuda::AcquireCuda(dev_mode, "local");
-
+void RunLocalAssemblyCore(const LocalAsmOption &opt, const SeqPackage &read_pkg,
+                          const SequenceLibCollection &lib_collection,
+                          const megahit_cuda::CudaApi *cuda,
+                          megahit_cuda::DeviceMode dev_mode,
+                          bool gpu_reads_resident) {
   SimpleTimer timer;
   timer.reset();
   timer.start();
@@ -481,15 +625,6 @@ void RunLocalAssembly(const LocalAsmOption &opt) {
   timer.stop();
   xinfo("Hash mapper construction time elapsed: {}\n", timer.elapsed());
 
-  timer.reset();
-  timer.start();
-  SequenceLibCollection lib_collection;
-  SeqPackage read_pkg;
-  lib_collection.SetPath(opt.lib_file_prefix);
-  lib_collection.Read(&read_pkg);
-  timer.stop();
-  xinfo("Read lib time elapsed: {}\n", timer.elapsed());
-
   std::vector<MegahitGpuMapResult> gpu_results;
   const std::vector<MegahitGpuMapResult> *gpu_results_ptr = nullptr;
   if (cuda && mapper.has_flat_index() && mapper.refseq().seq_count() > 0 &&
@@ -497,7 +632,8 @@ void RunLocalAssembly(const LocalAsmOption &opt) {
     timer.reset();
     timer.start();
     std::string gpu_err;
-    if (MapAllReadsGpu(cuda, mapper, read_pkg, &gpu_results, &gpu_err)) {
+    if (MapAllReadsGpu(cuda, mapper, read_pkg, gpu_reads_resident, &gpu_results,
+                       &gpu_err)) {
       gpu_results_ptr = &gpu_results;
       timer.stop();
       xinfo("GPU read mapping time elapsed: {}\n", timer.elapsed());
@@ -525,7 +661,6 @@ void RunLocalAssembly(const LocalAsmOption &opt) {
   timer.stop();
   xinfo("Mapping time elapsed: {}\n", timer.elapsed());
 
-  // Release cached / GPU mapping buffers before local assembly.
   cached_maps.clear();
   cached_maps.shrink_to_fit();
   gpu_results.clear();
@@ -538,4 +673,35 @@ void RunLocalAssembly(const LocalAsmOption &opt) {
                     max_local_range, opt);
   timer.stop();
   xinfo("Local assembly time elapsed: {}\n", timer.elapsed());
+}
+
+}  // namespace
+
+void RunLocalAssemblyInMemory(const LocalAsmOption &opt,
+                              const SeqPackage &read_pkg,
+                              const SequenceLibCollection &lib_collection,
+                              const megahit_cuda::CudaApi *cuda,
+                              bool gpu_reads_resident) {
+  if (opt.num_threads > 0) omp_set_num_threads(opt.num_threads);
+  megahit_cuda::DeviceMode dev_mode = megahit_cuda::ParseDeviceMode(opt.device);
+  RunLocalAssemblyCore(opt, read_pkg, lib_collection, cuda, dev_mode,
+                       gpu_reads_resident);
+}
+
+void RunLocalAssembly(const LocalAsmOption &opt) {
+  megahit_cuda::DeviceMode dev_mode = megahit_cuda::ParseDeviceMode(opt.device);
+  const megahit_cuda::CudaApi *cuda =
+      megahit_cuda::AcquireCuda(dev_mode, "local");
+
+  SimpleTimer timer;
+  timer.reset();
+  timer.start();
+  SequenceLibCollection lib_collection;
+  SeqPackage read_pkg;
+  lib_collection.SetPath(opt.lib_file_prefix);
+  lib_collection.Read(&read_pkg);
+  timer.stop();
+  xinfo("Read lib time elapsed: {}\n", timer.elapsed());
+
+  RunLocalAssemblyCore(opt, read_pkg, lib_collection, cuda, dev_mode, false);
 }

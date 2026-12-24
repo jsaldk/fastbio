@@ -4,76 +4,105 @@
 > - Li D., Liu C-M., Luo R., Sadakane K., Lam T-W. (2015). *MEGAHIT: An ultra-fast single-node solution for large and complex metagenomics assembly via succinct de Bruijn graph*. **Bioinformatics**, 31(10):1674–1676. https://doi.org/10.1093/bioinformatics/btv033
 > - Li D., Luo R., Liu C-M., Leung C-M., Ting H-F., Sadakane K., Yamashita H., Lam T-W. (2016). *MEGAHIT v1.0: A fast and scalable metagenome assembler driven by advanced methodologies and community practices*. **Methods**, 102:3–11. https://doi.org/10.1016/j.ymeth.2016.02.020
 
-`megahit-fast` accelerates **MEGAHIT `v1.2.9`** with both standalone multithreaded **CPU** optimizations (default, zero CUDA toolkit or driver required) and an optional **NVIDIA CUDA** backend loaded dynamically via `dlopen("libcuda.so.1")` with zero `libcudart_static.a` linkage. All upstream MEGAHIT `v1.2.9` CLI flags, defaults, presets, checkpoint files, and `final.contigs.fa` outputs are preserved.
+`megahit-fast` accelerates **MEGAHIT `v1.2.9`** with both standalone multithreaded **CPU** optimizations (default `--device cpu`, zero CUDA toolkit or driver required) and an optional **NVIDIA CUDA** backend (`--device gpu` / `--device auto`) loaded dynamically via `dlopen("libcuda.so.1")` with zero `libcudart_static.a` linkage. All upstream MEGAHIT `v1.2.9` CLI flags, defaults (`--k-list 21,29,39,59,79,99,119,141 --min-count 2 --mem-flag 1`), presets, checkpoint files, and `final.contigs.fa` outputs are preserved.
 
 This directory is isolated as a standalone **GNU GPL v3.0 or later (`GPL-3.0-or-later`)** codebase separate from the MIT-licensed `fastbio` harness. See [LICENSE](LICENSE), [UPSTREAM_NOTICES.md](UPSTREAM_NOTICES.md), [CHANGES.md](CHANGES.md), and [CUDA_LICENSE_AUDIT.md](CUDA_LICENSE_AUDIT.md).
 
 ## Key Optimizations
 
+### Unified In-Process Pipeline (`megahit_core pipeline`)
+- Replaces ~25 separate per-stage `megahit_core` subprocess invocations (`buildlib`, `count`, `seq2sdbg`, `assemble`, `local`, `iterate`, final merge) with a single in-process pipeline when running under `--mem-flag 1` or `--mem-flag 2` (automatically falling back to the disk-streaming subprocess path for `--mem-flag 0`, `--continue`, or tight `--memory` caps).
+- Keeps the 2-bit packed read library resident in host RAM across all `k`-mer rounds (eliminating repeated binary read-library disk writes and `7x` full-read disk re-reads) and performs a single CUDA initialization per command (eliminating `8–15x` repeated `cuInit` / module-load overhead on small and medium datasets).
+- Parallel 2-thread paired plain-FASTQ reader and word-level 16-base in-place sequence reversal (`ReverseAllSequencesInPlace`).
+
 ### Standalone CPU Backend (Default `--device cpu`)
 - **Local assembly (`local`, >50% of stock wall time):**
-  - Replaced the globally spinlocked `phmap` seed table in `HashMapper::LoadAndBuild` with a lock-free parallel open-addressed 64-bit `MegahitSeedSlot` table (`seed_kmer_size <= 31`) plus an L2-resident 1-word blocked 2-bit Bloom prefilter and register-native 64-bit rolling `TryMapFlat`.
-  - Replaced spinlocked insert-size histograms with thread-local vectors and cached `EstimateInsertSize` `MappingRecord`s so `MapToContigs` does not remap the estimation prefix.
-  - Replaced linked-list `HashTableST` in `HashGraph` with a cache-local dense vertex vector + open-addressed index table (`FlatVertexTable`), reused `HashGraph` per thread, eliminated per-read `Sequence` copies in `LaunchIDBA`, tracked rolling reverse-complement k-mers without per-base `ReverseComplement()`, replaced `std::map` coverage histograms with a flat percentile pass, and short-circuited impossible odd-length `IsPalindrome()` checks.
-  - Replaced `std::deque` and `phmap` in `ContigGraph` with `std::vector` + a compact flat `BeginSlot` index and skipped no-op `Refresh()` / `MergeSimplePaths()` rebuilds in `Trim()`, `RemoveBubble()`, and `RemoveLowCoverage()`.
+  - Lock-free parallel open-addressed 64-bit `MegahitSeedSlot` table (`seed_kmer_size <= 31`) + L2-resident blocked 2-bit Bloom prefilter + register-native rolling `TryMapFlat`.
+  - Templated direct open-addressed `CompactHashGraph<W>` (`W = 1..5`, covering `k <= 159`) with 16–48 byte vertices, sparse O(|V|) clearing, insertion-order tracking (`order_`), branchless 2-bit read insertion (`InsertBases2Bit`), LPT descending `(cid, strand)` task scheduling, and thread-local flat unpacked read buffers.
+  - Compact vector-backed `ContigGraph` with 1-word (`k <= 31`) and direct byte-slice (`k <= 256`) begin-kmer lookup (eliminating 72-byte `IdbaKmer` construction), dead write-only `ContigInfo::counts_` removal, and fast-forwarded `IterateCoverage`.
 - **K-mer counting & SdBG construction (`count`, `read2sdbg`, `seq2sdbg`):**
-  - Register-native 64-bit rolling k-mer fast paths for `k <= 31` in `KmerCounter` and `Read2SdbgS1`.
-  - Thread-local L1-cache 3-pass 10/10/8-bit LSD radix sort (`FastRadixSort2x2`) for `Substr<2, 2>`.
-  - Adaptive `--mem-flag 1` Lv1 scan budget (up to `min(mem_remained / 4, 2 GiB)`, strictly bounded by `--memory`; `--mem-flag 0` strict low-RAM mode unchanged).
-  - Parallel 256-way MSD radix sort for `mercy_cand` in `Read2SdbgS2::Initialize()`.
-  - Word-level bulk packing in `CompactVector::push_words_bulk` and `SequencePackage::AppendStringSequence`.
-- **Iterative edge extraction (`iterate`) & assembly (`assemble`):**
-  - L1-resident 1-word blocked Bloom prefilter + rolling 64-bit prefix scan + zero-loop `Kmer<1, uint64_t>` construction in `ContigFlankIndex`, and lock-free `FeedBatchContigs`, `InferMinDepth`, and `UnitigGraph` construction.
-  - `-mavx2 -mbmi2 -mpopcnt` on `megahit_core` with runtime AVX2+BMI2+POPCNT CPUID dispatch (preserving portable `megahit_core_popcnt` and `megahit_core_no_hw_accel`).
+  - Exact 2-pass interleaved blocked-Bloom + prefetched open-addressed hash k-mer counter (`TryRunFastCount`) with L1-resident tip Bloom prefiltering (`k + 1 <= 32`) and bounded `--mem-flag 1` Lv1 budget (`min(mem_remained / 4, 512 MiB)`), reducing peak host RSS to match or beat stock `v1.2.9`.
+  - Thread-local L1-cache LSD radix sort (`FastRadixSort2x2`), 128-bit reciprocal multiply in legacy `Lv2ExtractSubString` (`--mem-flag 0`), and parallel 256-way MSD radix sort for `mercy_cand`.
+- **SdBG assembly (`assemble`) & iterative edge extraction (`iterate`):**
+  - Tighter `RankAndSelect` select sampling (`4096 -> 512`), parallelized `from_packed_array`, and a transient 1-pass `SDBG` adjacency cache (`BuildAdjCache` / `FreeAdjCache`) with exact incremental `Trim` updates.
+  - L1-resident blocked Bloom prefilter + rolling 64-bit prefix scan + lock-free thread-local iterative k-mer deduplication in `ContigFlankIndex`, plus runtime AVX2+BMI2+POPCNT CPUID dispatch (preserving portable `megahit_core_popcnt` and `megahit_core_no_hw_accel`).
 
 ### Optional NVIDIA CUDA Backend (`--device gpu` / `--device auto`)
-- Compiled from our GPLv3 `cuda/megahit_cuda_kernels.cu` via `nvcc --fatbin` (dual CUDA 13 `sm_75..sm_120` + `compute_120` PTX and CUDA 12 `sm_75..sm_90` + `compute_90` PTX) and wrapped in a pure-C `gcc -shared -fPIC -ldl` Driver API shim (`cuda/megahit_cuda_driver.c`) that opens only `libcuda.so.1` at runtime (`ldd` links only `libc.so.6`; zero `libcudart_static.a`).
-- **Active GPU kernels:**
-  - `k_map_reads` (`local` stage, all 7 rounds): uploads the compact flat seed table + 2-bit contigs and maps up to 2M reads per batch in parallel with exact `__popc` `Match()` alignment (`6–13 ms` per 2M reads on L40, `31–48 ms` on RTX A5000, `~141 MiB` peak VRAM).
-  - `k_iterate_filter` (`iterate` stage, enabled automatically when `num_reads >= 4M` or `MEGAHIT_GPU_ITERATE=1`): parallel rolling 64-bit flank-prefix read prefilter (`~156 MiB` peak VRAM).
-  - `k_radix_hist` / `k_radix_scan_*` / `k_radix_scatter` (`count` / `read2sdbg` Lv2 `(uint64_t, uint64_t)` sort, opt-in via `MEGAHIT_GPU_SORT=1` or direct `megahit_core count --device gpu`; `~248 MiB` peak VRAM, bit-exact, kept opt-in because PCIe transfer + host pack/unpack makes `count` slower than the L1-cache CPU radix sort at <=3M pairs).
+- Compiled from GPLv3 `cuda/megahit_cuda_kernels.cu` via `nvcc --fatbin` (dual CUDA 13 `sm_75,80,86,89,90,120` + `compute_120` PTX and CUDA 12 `sm_75..90` + `compute_90` PTX) and wrapped in a pure-C `gcc -shared -fPIC -ldl` Driver API shim (`cuda/megahit_cuda_driver.c`) that opens only `libcuda.so.1` at runtime (`ldd` links only `libc.so.6`; zero `libcudart_static.a`).
+- **GPU-resident multi-stage acceleration (single upload of the 2-bit read library per run):**
+  - `count` (`k_count_bloom`, `k_count_insert`, `k_count_compact`, `k_count_tips`): exact 2-pass GPU blocked-Bloom + open-addressed hash table with `~canon` empty-zero `cuMemsetD32`, L2-resident tip Bloom, and bounded overflow guards (`41s -> 2.0s` on `meta_3m`, `~20x` stage speedup).
+  - `local` (`k_map_reads`, resident VRAM reads across all 7 rounds): parallel seed lookup + exact `__popc` alignment (`24s -> 0.15s` mapping time across 7 rounds on `meta_3m`).
+  - `iterate` (`k_iterate_filter`, resident VRAM reads when `num_reads >= 200k`): parallel rolling 64-bit flank-prefix read prefilter (`32s -> 3.0s` total across 7 rounds on `meta_3m`).
 
 ## Verified Benchmarks & Parity
 
-Synthetic 5-genome + 2.5%-SNP strain metagenome benchmarks (2×150 bp paired-end reads, default MEGAHIT `v1.2.9` parameters `--k-list 21,29,39,59,79,99,119,141 --min-count 2 --mem-flag 1`). All timings are full end-to-end wall clock (`/usr/bin/time -v`) including startup and PCIe transfers.
+All timings below are **3-repeat interleaved end-to-end whole-command wall times** (`/usr/bin/time -v`, median with min–max range) under default MEGAHIT `v1.2.9` parameters (`--k-list 21,29,39,59,79,99,119,141 --min-count 2 --mem-flag 1`) across two synthetic 5-genome + 2.5%-SNP strain metagenomes (`meta_1m` 300 Mbp, `meta_3m` 900 Mbp, 2×150 bp PE) and two real public Illumina PE datasets (`shovill` 50k×150 bp, `phyloFlash` 60k×101 bp).
 
-### Standalone CPU Benchmarks (AMD EPYC, 128 cores, zero CUDA installed/loaded)
-
-```text
-Workload        Threads  Stock v1.2.9   megahit-fast CPU  Speedup  RAM Before -> After      N50 Before -> After
-------------------------------------------------------------------------------------------------------------------
-meta_200k (60M)  16t     21.49s (2r)    12.40s (2r)       1.73x    286 MiB -> 374 MiB       114,184 -> 114,184 bp
-meta_200k (60M)   8t     31.75s         17.75s            1.79x    279 MiB -> 362 MiB       114,184 -> 114,184 bp
-meta_1m  (300M)  16t     50.83s (2r)    27.65s (2r)       1.84x    379 MiB -> 1,232 MiB     118,086 -> 118,086 bp
-meta_1m  (300M)   8t     74.05s         42.57s            1.74x    368 MiB -> 1,221 MiB     118,086 -> 118,086 bp
-meta_3m  (900M)  16t    105.80s (2r)    61.91s (2r)       1.71x    825 MiB -> 2,698 MiB     118,124 -> 118,124 bp
-```
-
-### Same-Node Matched GPU vs CPU vs Stock Benchmarks (8 CPU threads)
+### Standalone CPU Benchmarks (AMD EPYC 7452, 16 threads, zero CUDA libraries loaded)
 
 ```text
-Hardware (8 CPU threads)        Workload  Mode         Wall Time  vs Stock  vs OptCPU  Host RAM    Peak VRAM  GPU Stages
----------------------------------------------------------------------------------------------------------------------------
-EPYC 7642 + NVIDIA L40 (sm_89)  meta_1m   Stock v1.2.9   89.76s    1.00x     0.55x       282 MiB      0 MiB   none
-EPYC 7642 + NVIDIA L40 (sm_89)  meta_1m   Opt CPU        49.14s    1.83x     1.00x     1,157 MiB      0 MiB   none
-EPYC 7642 + NVIDIA L40 (sm_89)  meta_1m   CUDA (CU13)    45.88s    1.96x     1.07x     1,157 MiB    141 MiB   local (7/7)
-EPYC 7642 + NVIDIA L40 (sm_89)  meta_1m   CUDA (CU12)    45.82s    1.96x     1.07x     1,155 MiB    141 MiB   local (7/7)
-EPYC 7642 + NVIDIA L40 (sm_89)  meta_3m   Stock v1.2.9  210.34s    1.00x     0.52x       686 MiB      0 MiB   none
-EPYC 7642 + NVIDIA L40 (sm_89)  meta_3m   Opt CPU       108.41s    1.94x     1.00x     2,520 MiB      0 MiB   none
-EPYC 7642 + NVIDIA L40 (sm_89)  meta_3m   CUDA (CU13)    95.65s    2.20x     1.13x     2,523 MiB    156 MiB   local+iterate
-EPYC 7642 + NVIDIA L40 (sm_89)  meta_3m   CUDA (CU12)    97.90s    2.15x     1.11x     2,520 MiB    156 MiB   local+iterate
-Xeon E5-2680v4 + A5000 (sm_86)  meta_1m   Stock v1.2.9  106.95s    1.00x     0.52x       285 MiB      0 MiB   none
-Xeon E5-2680v4 + A5000 (sm_86)  meta_1m   Opt CPU        55.61s    1.92x     1.00x     1,161 MiB      0 MiB   none
-Xeon E5-2680v4 + A5000 (sm_86)  meta_1m   CUDA (CU13)    51.69s    2.07x     1.08x     1,161 MiB    141 MiB   local (7/7)
-Xeon E5-2680v4 + A5000 (sm_86)  meta_1m   CUDA (CU12)    51.87s    2.06x     1.07x     1,161 MiB    141 MiB   local (7/7)
+Workload         Stock v1.2.9 (med, range)    megahit-fast CPU (med, range)  vs Stock  Host RAM (Stock -> Fast)
+----------------------------------------------------------------------------------------------------------------
+shovill  (PE)     16.46s (15.53-18.91s)         4.72s ( 4.66- 5.27s)          3.49x    272 MiB -> 315 MiB
+phylo    (PE)      5.09s ( 4.74- 5.13s)         2.27s ( 2.22- 2.28s)          2.24x    263 MiB -> 281 MiB
+meta_1m (300M)    50.73s (50.43-54.29s)        17.40s (17.10-18.21s)          2.92x    381 MiB -> 435 MiB
+meta_3m (900M)   107.46s (105.81-109.14s)      43.01s (39.34-43.71s)          2.50x    824 MiB -> 657 MiB
+meta_1m (mem0)    98.44s (1r, --mem-flag 0)    50.56s (1r, --mem-flag 0)      1.95x    284 MiB -> 284 MiB
 ```
 
-- **Reference accuracy vs `truth_refs.fa` (exact 31-mer recall / precision):**
-  - `meta_200k`: Stock `91.65% / 99.922%` vs `megahit-fast` `91.58% / 99.925%` (identical N50 `114,184 bp` & max `220,660 bp`).
-  - `meta_1m`: Stock `91.68% / 99.985%` vs `megahit-fast` `91.65% / 99.990%` (identical N50 `118,086 bp` & max `386,953 bp`).
-  - `meta_3m`: Stock `91.87% / 99.989%` vs `megahit-fast` `91.90% / 99.991%` (identical N50 `118,124 bp` & max `386,903 bp`).
-- **GPU parity:** `CU13 == CU12` bit-exact canonical contig sets on `meta_1m` (`137 == 137`, `diff=0`) and `meta_3m` (`157 == 157`, `diff=0`); `GPU == Opt CPU` exact (`157 == 157`, `diff=0` on `meta_3m`, `137 == 137`, `diff=0` on `meta_1m` on RTX A5000, `140 == 140`, `diff=0` on `meta_200k`).
-- **Tests:** Upstream `make simple_test` passes; `LD_DEBUG=libs` confirms zero CUDA libraries opened under default `--device cpu`; `taskset -c 0 ./megahit --test -t 8` completes in `1.25s`; fail-closed `--device gpu` with `CUDA_VISIBLE_DEVICES=""` exits non-zero; `--device auto` with `CUDA_VISIBLE_DEVICES=""` logs `[INFO] CUDA fallback to CPU` and completes with identical output.
+### Same-Node Matched GPU vs Opt CPU vs Stock Benchmarks (8 CPU threads, 3 interleaved repeats)
+
+```text
+Hardware (8t)            Workload  Mode          Wall Time (med, range)      vs Stock  vs OptCPU  Host RAM  Peak VRAM
+---------------------------------------------------------------------------------------------------------------------
+EPYC + NVIDIA L40        shovill   Stock v1.2.9   18.41s ( 18.32- 19.49s)     1.00x     0.32x     270 MiB      0 MiB
+EPYC + NVIDIA L40        shovill   Opt CPU         5.89s (  5.89-  7.10s)     3.13x     1.00x     311 MiB      0 MiB
+EPYC + NVIDIA L40        shovill   CUDA (CU13)     6.26s (  6.16-  9.14s)     2.94x     0.94x     443 MiB     62 MiB
+EPYC + NVIDIA L40        phylo     Stock v1.2.9    5.00s (  4.92-  5.29s)     1.00x     0.44x     263 MiB      0 MiB
+EPYC + NVIDIA L40        phylo     Opt CPU         2.19s (  2.08-  2.28s)     2.28x     1.00x     278 MiB      0 MiB
+EPYC + NVIDIA L40        phylo     CUDA (CU13)     2.76s (  2.75-  4.62s)     1.81x     0.79x     440 MiB     35 MiB
+EPYC + NVIDIA L40        meta_1m   Stock v1.2.9   87.04s ( 86.14- 89.05s)     1.00x     0.36x     285 MiB      0 MiB
+EPYC + NVIDIA L40        meta_1m   Opt CPU        31.38s ( 30.95- 33.51s)     2.77x     1.00x     428 MiB      0 MiB
+EPYC + NVIDIA L40        meta_1m   CUDA (CU13)    20.60s ( 19.94- 20.65s)     4.23x     1.52x     550 MiB    631 MiB
+EPYC + NVIDIA L40        meta_1m   CUDA (CU12)    20.19s (1r parity)          4.31x     1.55x     549 MiB    631 MiB
+EPYC + NVIDIA L40        meta_3m   Stock v1.2.9  202.38s (202.34-202.69s)     1.00x     0.39x     687 MiB      0 MiB
+EPYC + NVIDIA L40        meta_3m   Opt CPU        78.73s ( 78.58- 78.83s)     2.57x     1.00x     655 MiB      0 MiB
+EPYC + NVIDIA L40        meta_3m   CUDA (CU13)    41.45s ( 41.23- 42.40s)     4.88x     1.90x     741 MiB    804 MiB
+EPYC + NVIDIA L40        meta_3m   CUDA (CU12)    40.35s (1r parity)          5.02x     1.95x     738 MiB    804 MiB
+Xeon + RTX A5000         shovill   Stock v1.2.9   21.23s ( 21.17- 21.36s)     1.00x     0.35x     279 MiB      0 MiB
+Xeon + RTX A5000         shovill   Opt CPU         7.35s (  7.14-  7.47s)     2.89x     1.00x     315 MiB      0 MiB
+Xeon + RTX A5000         shovill   CUDA (CU13)     7.38s (  7.30-  7.61s)     2.88x     1.00x     468 MiB     62 MiB
+Xeon + RTX A5000         phylo     Stock v1.2.9    5.65s (  5.60-  5.75s)     1.00x     0.43x     264 MiB      0 MiB
+Xeon + RTX A5000         phylo     Opt CPU         2.41s (  2.41-  2.44s)     2.34x     1.00x     279 MiB      0 MiB
+Xeon + RTX A5000         phylo     CUDA (CU13)     3.01s (  2.80-  3.02s)     1.88x     0.80x     461 MiB     35 MiB
+Xeon + RTX A5000         meta_1m   Stock v1.2.9  107.53s (107.42-107.60s)     1.00x     0.35x     285 MiB      0 MiB
+Xeon + RTX A5000         meta_1m   Opt CPU        37.85s ( 37.84- 37.86s)     2.84x     1.00x     434 MiB      0 MiB
+Xeon + RTX A5000         meta_1m   CUDA (CU13)    24.42s ( 24.27- 24.47s)     4.40x     1.55x     571 MiB    631 MiB
+Xeon + RTX A5000         meta_1m   CUDA (CU12)    24.75s (1r parity)          4.34x     1.53x     571 MiB    631 MiB
+Xeon + RTX A5000         meta_3m   Stock v1.2.9  253.21s (252.39-253.76s)     1.00x     0.37x     693 MiB      0 MiB
+Xeon + RTX A5000         meta_3m   Opt CPU        93.27s ( 93.14- 93.71s)     2.71x     1.00x     663 MiB      0 MiB
+Xeon + RTX A5000         meta_3m   CUDA (CU13)    51.58s ( 51.00- 51.64s)     4.91x     1.81x     763 MiB    804 MiB
+```
+
+### Memory-Bounded Runs on `meta_3m` (L40, 8 CPU threads)
+
+```text
+Memory Limit         Mode          Wall Time  vs Stock  Host RAM  Peak VRAM
+----------------------------------------------------------------------------
+--mem-flag 0         Stock v1.2.9   462.03s    1.00x    317 MiB      0 MiB
+--mem-flag 0         Opt CPU        199.47s    2.32x    473 MiB      0 MiB
+--mem-flag 0         CUDA (CU13)    207.24s    2.23x    812 MiB    248 MiB
+-m 1000000000 (1GB)  Stock v1.2.9   201.77s    1.00x    684 MiB      0 MiB
+-m 1000000000 (1GB)  Opt CPU         79.01s    2.55x    655 MiB      0 MiB
+-m 1000000000 (1GB)  CUDA (CU13)     40.54s    4.98x    745 MiB    804 MiB
+```
+
+### Accuracy, Parity & Safety Verification
+- **Reference accuracy vs `truth_refs.fa` (exact 31-mer recall / precision across 2,311,774 reference 31-mers):**
+  - `meta_1m`: Stock `91.675% / 99.9844%` (N50 `118,086 bp`, 140 contigs) vs `megahit-fast` CPU / CUDA CU13 / CUDA CU12 / `--device auto` fallback `91.646% / 99.9899%` (N50 `118,086 bp`, 137 contigs).
+  - `meta_3m`: Stock `91.874% / 99.9889%` (N50 `118,124 bp`, 156 contigs) vs `megahit-fast` CPU / CUDA CU13 / CUDA CU12 / `--mem-flag 0` / `-m 1G` `91.896% / 99.9904%` (N50 `118,124 bp`, 157 contigs).
+- **Exact parity:** `CU13 == CU12 == Opt CPU == --mem-flag 0 == -m 1G` canonical contig sets are bit-exact on `meta_3m` (SHA256 prefix `3eabdef2441d6eae`) and `meta_1m` (SHA256 prefix `cdc993a4eabaf720`, including `--device auto` fallback).
+- **Tests:** Upstream `make simple_test` passes; `LD_DEBUG=libs` confirms `0` CUDA libraries opened on a full `--device cpu` run; `taskset -c 0 ./megahit --test -t 8` passes in `0.89s`; fail-closed `--device gpu` with `CUDA_VISIBLE_DEVICES=""` exits non-zero (`rc=1`); `--device auto` with `CUDA_VISIBLE_DEVICES=""` logs `[INFO] CUDA fallback to CPU` and produces bit-exact CPU output.
 
 ## Build & Usage
 

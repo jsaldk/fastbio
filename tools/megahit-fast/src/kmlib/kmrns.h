@@ -91,7 +91,7 @@ template <unsigned BaseSize, unsigned AlphabetSize,
           typename TInterval = uint32_t,
           unsigned BasePerL2Interval = 65536 / BaseSize,
           unsigned BasePerL1Interval = 1024 / BaseSize,
-          unsigned SelectSampleSize = 4096>
+          unsigned SelectSampleSize = 512>
 class RankAndSelect {
  public:
   static const unsigned kBitsPerByte = 8;
@@ -123,7 +123,9 @@ class RankAndSelect {
     size_type num_l1 = DivCeiling(size, kBasesPerL1) + 1;
     size_type num_l2 = DivCeiling(size, kBasesPerL2) + 1;
 
-    for (unsigned c = BaseSize == 1 ? 1 : 0; c < kAlphabetSize; ++c) {
+    const unsigned c_begin = (BaseSize == 1) ? 1u : 0u;
+#pragma omp parallel for schedule(static) if (kAlphabetSize - c_begin > 1)
+    for (unsigned c = c_begin; c < kAlphabetSize; ++c) {
       const word_type *cur_word = packed_array;
       size_type count = 0;
       l2_occ_[c] = std::vector<size_type>(num_l2);

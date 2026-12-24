@@ -118,10 +118,18 @@ void ParseAsmOption(int argc, char *argv[]) {
 
 int main_assemble(int argc, char **argv) {
   AutoMaxRssRecorder recorder;
+  opt = LocalAsmOption{};
   ParseAsmOption(argc, argv);
 
   SDBG dbg;
   SimpleTimer timer;
+
+  // set cpu threads before SDBG loading so RankAndSelect build runs parallel
+  if (opt.num_cpu_threads == 0) {
+    opt.num_cpu_threads = omp_get_max_threads();
+  }
+  omp_set_num_threads(opt.num_cpu_threads);
+  xinfo("Number of CPU threads: {}\n", opt.num_cpu_threads);
 
   // graph loading
   timer.reset();
@@ -132,13 +140,6 @@ int main_assemble(int argc, char **argv) {
   xinfoc("Done. Time elapsed: {}\n", timer.elapsed());
   xinfo("Number of Edges: {}; K value: {}\n", dbg.size(), dbg.k());
 
-  // set cpu threads
-  if (opt.num_cpu_threads == 0) {
-    opt.num_cpu_threads = omp_get_max_threads();
-  }
-  omp_set_num_threads(opt.num_cpu_threads);
-  xinfo("Number of CPU threads: {}\n", opt.num_cpu_threads);
-
   // set tip len
   if (opt.max_tip_len == -1) {
     opt.max_tip_len = dbg.k() * 2;
@@ -148,6 +149,9 @@ int main_assemble(int argc, char **argv) {
     opt.min_depth = sdbg_pruning::InferMinDepth(dbg);
     xinfo("min depth set to {.3}\n", opt.min_depth);
   }
+
+  // Build transient 1-pass adjacency cache for RemoveTips + UnitigGraph.
+  dbg.BuildAdjCache();
 
   // tips removal before building unitig graph
   if (opt.max_tip_len > 0) {
@@ -162,6 +166,7 @@ int main_assemble(int argc, char **argv) {
   timer.reset();
   timer.start();
   UnitigGraph graph(&dbg);
+  dbg.FreeAdjCache();
   timer.stop();
   xinfo("unitig graph size: {}, time for building: {.3}\n", graph.size(),
         timer.elapsed());

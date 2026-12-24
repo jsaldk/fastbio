@@ -59,6 +59,20 @@ struct CudaApi {
                         uint32_t, const uint32_t *, uint64_t, uint64_t,
                         uint32_t, const uint64_t *, const uint32_t *, uint64_t,
                         uint8_t *, MegahitGpuStats *, char *, size_t){nullptr};
+  int (*set_reads)(const uint32_t *, uint64_t, uint64_t, uint32_t,
+                   const uint64_t *, const uint32_t *, uint64_t,
+                   MegahitGpuStats *, char *, size_t){nullptr};
+  void (*clear_reads)(void){nullptr};
+  int (*map_reads_resident)(MegahitGpuMapResult *, MegahitGpuStats *, char *,
+                            size_t){nullptr};
+  int (*iterate_filter_resident)(const uint64_t *, uint64_t, uint32_t, uint32_t,
+                                 uint32_t, uint8_t *, MegahitGpuStats *, char *,
+                                 size_t){nullptr};
+  int (*count_kmers)(const uint32_t *, uint64_t, uint32_t, const uint64_t *,
+                     const uint32_t *, uint64_t, uint32_t, uint32_t, uint64_t,
+                     uint64_t, uint64_t, uint64_t *, uint16_t *, uint64_t *,
+                     uint64_t *, uint32_t *, uint32_t *, MegahitGpuStats *,
+                     char *, size_t){nullptr};
 };
 
 // Returns nullptr if CPU mode or (in auto mode) if CUDA unavailable.

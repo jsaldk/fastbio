@@ -28,6 +28,7 @@ LIST(APPEND OTHER_SOURCE
         src/main_buildlib.cpp
         src/main_iterate.cpp
         src/main_local_assemble.cpp
+        src/main_pipeline.cpp
         src/main_sdbg_build.cpp
         src/utils/cuda_loader.cpp
         src/utils/options_description.cpp

@@ -26,7 +26,7 @@
 extern "C" {
 #endif
 
-#define MEGAHIT_CUDA_ABI_VERSION 1
+#define MEGAHIT_CUDA_ABI_VERSION 2
 #define MEGAHIT_SEED_EMPTY_KEY 0xFFFFFFFFFFFFFFFFULL
 
 typedef struct {
@@ -96,6 +96,38 @@ int megahit_cuda_iterate_filter(const uint64_t *prefix_slots, uint64_t slot_cap,
                                 const uint32_t *read_lens, uint64_t num_reads,
                                 uint8_t *out_hits, MegahitGpuStats *out_stats,
                                 char *err_buf, size_t err_cap);
+
+int megahit_cuda_set_reads(const uint32_t *read_words, uint64_t read_word_count,
+                           uint64_t base_offset_in_words,
+                           uint32_t fixed_read_len,
+                           const uint64_t *read_starts,
+                           const uint32_t *read_lens, uint64_t num_reads,
+                           MegahitGpuStats *out_stats, char *err_buf,
+                           size_t err_cap);
+
+void megahit_cuda_clear_reads(void);
+
+int megahit_cuda_map_reads_resident(MegahitGpuMapResult *out_results,
+                                    MegahitGpuStats *out_stats, char *err_buf,
+                                    size_t err_cap);
+
+int megahit_cuda_iterate_filter_resident(
+    const uint64_t *prefix_slots, uint64_t slot_cap, uint32_t prefix_len,
+    uint32_t k_plus_1, uint32_t min_read_len, uint8_t *out_hits,
+    MegahitGpuStats *out_stats, char *err_buf, size_t err_cap);
+
+/* Exact 2-pass blocked-Bloom + open-addressed hash solid (k+1)-mer counter
+ * (k+1 <= 32, 2 <= solid_threshold <= 15). Returns 0 on success, 2 on table/VRAM
+ * overflow (caller should resize or fall back to CPU), -1 on CUDA error. */
+int megahit_cuda_count_kmers(
+    const uint32_t *read_words, uint64_t read_word_count,
+    uint32_t fixed_read_len, const uint64_t *read_starts,
+    const uint32_t *read_lens, uint64_t num_reads, uint32_t k,
+    uint32_t solid_threshold, uint64_t bloom_words, uint64_t table_cap,
+    uint64_t max_solid, uint64_t *out_solid_keys, uint16_t *out_solid_counts,
+    uint64_t *out_num_solid, uint64_t *out_total_kmers,
+    uint32_t *out_first_0_out, uint32_t *out_last_0_in_p1,
+    MegahitGpuStats *out_stats, char *err_buf, size_t err_cap);
 
 #ifdef __cplusplus
 }

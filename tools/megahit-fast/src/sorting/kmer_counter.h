@@ -59,6 +59,9 @@ class KmerCounter : public BaseSequenceSortingEngine {
   }
   ~KmerCounter() final = default;
 
+  void RunSmart();
+  void SetExternalSeqPackage(const SeqPackage *pkg) { ext_seq_pkg_ = pkg; }
+
  public:
   MemoryStat Initialize() override;
 
@@ -76,6 +79,7 @@ class KmerCounter : public BaseSequenceSortingEngine {
 
  private:
   void PackEdge(uint32_t *dest, uint32_t *item, int64_t counting);
+  bool TryRunFastCount();
 
  private:
   KmerCounterOption opt_;
@@ -83,7 +87,11 @@ class KmerCounter : public BaseSequenceSortingEngine {
   int words_per_edge_{};  // number of (32-bit) words needed to represent a
                           // (k+1)-mer
   int64_t words_per_substr_{};  // substrings to be sorted by GPU
+  const SeqPackage *ext_seq_pkg_{nullptr};
   SeqPackage seq_pkg_;
+  const SeqPackage &active_pkg() const {
+    return ext_seq_pkg_ ? *ext_seq_pkg_ : seq_pkg_;
+  }
   std::vector<AtomicWrapper<uint32_t>> first_0_out_;
   std::vector<AtomicWrapper<uint32_t>> last_0_in_;
   // stat

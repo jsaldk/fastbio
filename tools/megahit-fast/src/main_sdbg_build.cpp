@@ -82,7 +82,7 @@ int main_kmer_count(int argc, char **argv) {
   }
 
   KmerCounter runner(opt);
-  runner.Run();
+  runner.RunSmart();
 
   return 0;
 }

@@ -60,13 +60,36 @@ void ContigGraph::RefreshEdges() {
     for (int strand = 0; strand < 2; ++strand) {
       ContigGraphVertexAdaptor current(&vertices_[i], strand);
       if (!current.out_edges().empty()) {
-        IdbaKmer base_end = current.end_kmer(kmer_size_);
-        for (int x = 0; x < 4; ++x) {
-          if (current.out_edges()[x]) {
-            IdbaKmer kmer = base_end;
-            kmer.ShiftAppend(x);
-            if (FindVertexAdaptorByBeginIdbaKmer(kmer).is_null())
-              current.out_edges().Remove(x);
+        if (kmer_size_ <= 31) {
+          uint64_t base_end = ExtractEnd64(current);
+          uint64_t shift_top = (kmer_size_ - 1u) << 1;
+          for (int x = 0; x < 4; ++x) {
+            if (current.out_edges()[x]) {
+              uint64_t k64 =
+                  (base_end >> 2) | (static_cast<uint64_t>(x) << shift_top);
+              if (FindVertexByBegin64(k64).is_null())
+                current.out_edges().Remove(x);
+            }
+          }
+        } else if (kmer_size_ <= 256) {
+          uint8_t q[256];
+          ExtractEndShiftedBytes(current, 0u, q);
+          for (int x = 0; x < 4; ++x) {
+            if (current.out_edges()[x]) {
+              q[kmer_size_ - 1u] = static_cast<uint8_t>(x);
+              if (FindVertexByBeginBytes(q).is_null())
+                current.out_edges().Remove(x);
+            }
+          }
+        } else {
+          IdbaKmer base_end = current.end_kmer(kmer_size_);
+          for (int x = 0; x < 4; ++x) {
+            if (current.out_edges()[x]) {
+              IdbaKmer kmer = base_end;
+              kmer.ShiftAppend(x);
+              if (FindVertexAdaptorByBeginIdbaKmer(kmer).is_null())
+                current.out_edges().Remove(x);
+            }
           }
         }
       }
@@ -130,7 +153,7 @@ int64_t ContigGraph::RemoveDeadEnd(int min_length) {
 }
 
 int64_t ContigGraph::RemoveBubble() {
-  deque<ContigGraphVertexAdaptor> candidates;
+  vector<ContigGraphVertexAdaptor> candidates;
 
   for (int64_t i = 0; i < (int64_t)vertices_.size(); ++i) {
     for (int strand = 0; strand < 2; ++strand) {
@@ -197,7 +220,29 @@ double ContigGraph::IterateCoverage(int min_length, double min_cover,
   min_cover = min(min_cover, max_cover);
   while (true) {
     if (vertices_.size() <= 1) break;
-    RemoveLowCoverage(min_cover, min_length);
+    if (!RemoveLowCoverage(min_cover, min_length)) {
+      // Fast-forward min_cover to next threshold that can delete a candidate.
+      double next_min = max_cover + 1.0;
+      uint32_t len_lim = static_cast<uint32_t>(min_length) + kmer_size_ - 1u;
+      for (int64_t i = 0; i < (int64_t)vertices_.size(); ++i) {
+        const auto &v = vertices_[i];
+        if (v.contig_size() < len_lim &&
+            ((v.in_edges().size() <= 1 && v.out_edges().size() <= 1) ||
+             v.in_edges().size() == 0 || v.out_edges().size() == 0)) {
+          double c = v.coverage();
+          if (c < next_min) next_min = c;
+        }
+      }
+      if (next_min >= max_cover) {
+        while (min_cover < max_cover) min_cover *= factor;
+        break;
+      }
+      while (min_cover <= next_min && min_cover < max_cover) {
+        min_cover *= factor;
+      }
+      if (min_cover >= max_cover) break;
+      continue;
+    }
     min_cover *= factor;
     if (min_cover >= max_cover) break;
   }
@@ -314,6 +359,55 @@ void ContigGraph::BuildBeginIdbaKmerMap() {
   while (cap < need) cap <<= 1;
   begin_slots_.assign(cap, BeginSlot{0ULL, -1});
   uint32_t mask = static_cast<uint32_t>(cap - 1);
+
+  if (kmer_size_ <= 31) {
+    for (int32_t i = 0, n = static_cast<int32_t>(vertices_.size()); i < n; ++i) {
+      for (int strand = 0; strand < 2; ++strand) {
+        uint64_t k64 = ExtractBegin64(vertices_[i], strand != 0);
+        uint64_t rc = RevComp64(k64);
+        uint64_t canon = k64 < rc ? k64 : rc;
+        uint64_t h = HashU64Fast(canon);
+        uint32_t pos = static_cast<uint32_t>(h) & mask;
+        while (begin_slots_[pos].vid >= 0) {
+          if (begin_slots_[pos].hash == h &&
+              (MatchesVertexBegin64(vertices_[begin_slots_[pos].vid], false, k64) ||
+               MatchesVertexBegin64(vertices_[begin_slots_[pos].vid], true, k64))) {
+            begin_slots_[pos].vid = i;
+            goto inserted64;
+          }
+          pos = (pos + 1) & mask;
+        }
+        begin_slots_[pos].hash = h;
+        begin_slots_[pos].vid = i;
+      inserted64:;
+      }
+    }
+    return;
+  }
+
+  if (kmer_size_ <= 256) {
+    uint8_t q[256];
+    for (int32_t i = 0, n = static_cast<int32_t>(vertices_.size()); i < n; ++i) {
+      for (int strand = 0; strand < 2; ++strand) {
+        ExtractBeginBytes(vertices_[i], strand != 0, q);
+        uint64_t h = HashBytesCanon(q, kmer_size_);
+        uint32_t pos = static_cast<uint32_t>(h) & mask;
+        while (begin_slots_[pos].vid >= 0) {
+          if (begin_slots_[pos].hash == h &&
+              (MatchesVertexBeginBytes(vertices_[begin_slots_[pos].vid], false, q) ||
+               MatchesVertexBeginBytes(vertices_[begin_slots_[pos].vid], true, q))) {
+            begin_slots_[pos].vid = i;
+            goto insertedB;
+          }
+          pos = (pos + 1) & mask;
+        }
+        begin_slots_[pos].hash = h;
+        begin_slots_[pos].vid = i;
+      insertedB:;
+      }
+    }
+    return;
+  }
 
   for (int32_t i = 0, n = static_cast<int32_t>(vertices_.size()); i < n; ++i) {
     for (int strand = 0; strand < 2; ++strand) {

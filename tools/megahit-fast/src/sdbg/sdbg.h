@@ -360,6 +360,9 @@ class SDBG {
    * @return true if the edge's in-degree is 0
    */
   bool EdgeIndegreeZero(uint64_t edge_id) const {
+    if (adj_ready_) {
+      return IsValidEdge(edge_id) && adj_prev_[edge_id] == kAdjNone;
+    }
     return ComputeIncomings<kFlagMustEq0>(edge_id, nullptr) == 0;
   }
   /**
@@ -368,6 +371,9 @@ class SDBG {
    * @return true if the edge's out-degree is 0
    */
   bool EdgeOutdegreeZero(uint64_t edge_id) const {
+    if (adj_ready_) {
+      return IsValidEdge(edge_id) && adj_next_[edge_id] == kAdjNone;
+    }
     return ComputeOutgoings<kFlagMustEq0>(edge_id, nullptr) == 0;
   }
   /**
@@ -376,6 +382,11 @@ class SDBG {
    * -1
    */
   uint64_t UniqueNextEdge(uint64_t edge_id) const {
+    if (adj_ready_) {
+      if (!IsValidEdge(edge_id)) return kNullID;
+      uint32_t nx = adj_next_[edge_id];
+      return nx < kAdjMulti ? static_cast<uint64_t>(nx) : kNullID;
+    }
     uint64_t ret = 0;
     if (ComputeOutgoings<kFlagWriteOut | kFlagMustEq1>(edge_id, &ret) == 1) {
       return ret;
@@ -389,6 +400,11 @@ class SDBG {
    * -1
    */
   uint64_t UniquePrevEdge(uint64_t edge_id) const {
+    if (adj_ready_) {
+      if (!IsValidEdge(edge_id)) return kNullID;
+      uint32_t pv = adj_prev_[edge_id];
+      return pv < kAdjMulti ? static_cast<uint64_t>(pv) : kNullID;
+    }
     uint64_t ret = 0;
     if (ComputeIncomings<kFlagWriteOut | kFlagMustEq1>(edge_id, &ret) == 1) {
       return ret;
@@ -403,6 +419,13 @@ class SDBG {
    * otherwise -1
    */
   uint64_t PrevSimplePathEdge(uint64_t edge_id) const {
+    if (adj_ready_) {
+      if (!IsValidEdge(edge_id)) return kNullID;
+      uint32_t pv = adj_prev_[edge_id];
+      return (pv < kAdjMulti && adj_next_[pv] == static_cast<uint32_t>(edge_id))
+                 ? static_cast<uint64_t>(pv)
+                 : kNullID;
+    }
     uint64_t prev_edge = UniquePrevEdge(edge_id);
     if (prev_edge != kNullID && UniqueNextEdge(prev_edge) != kNullID) {
       return prev_edge;
@@ -417,6 +440,13 @@ class SDBG {
    * otherwise -1
    */
   uint64_t NextSimplePathEdge(uint64_t edge_id) const {
+    if (adj_ready_) {
+      if (!IsValidEdge(edge_id)) return kNullID;
+      uint32_t nx = adj_next_[edge_id];
+      return (nx < kAdjMulti && adj_prev_[nx] == static_cast<uint32_t>(edge_id))
+                 ? static_cast<uint64_t>(nx)
+                 : kNullID;
+    }
     uint64_t next_edge = UniqueNextEdge(edge_id);
     if (next_edge != kNullID && UniquePrevEdge(next_edge) != kNullID) {
       assert(next_edge < size());
@@ -424,6 +454,83 @@ class SDBG {
     } else {
       return kNullID;
     }
+  }
+
+  void BuildAdjCache() {
+    uint64_t n = size();
+    if (n >= static_cast<uint64_t>(kAdjMulti)) {
+      adj_ready_ = false;
+      return;
+    }
+    adj_next_.assign(n, kAdjNone);
+    adj_prev_.assign(n, kAdjNone);
+#pragma omp parallel for schedule(static)
+    for (uint64_t x = 0; x < n; ++x) {
+      if (!IsValidEdge(x)) continue;
+      uint64_t next_edge = Forward(x);
+      uint32_t u_next = kAdjNone;
+      do {
+        if (IsValidEdge(next_edge)) {
+          u_next = (u_next == kAdjNone) ? static_cast<uint32_t>(next_edge)
+                                        : kAdjMulti;
+          uint32_t cur =
+              __atomic_load_n(&adj_prev_[next_edge], __ATOMIC_RELAXED);
+          while (cur != kAdjMulti) {
+            uint32_t want =
+                (cur == kAdjNone) ? static_cast<uint32_t>(x) : kAdjMulti;
+            if (__atomic_compare_exchange_n(&adj_prev_[next_edge], &cur, want,
+                                            false, __ATOMIC_RELAXED,
+                                            __ATOMIC_RELAXED)) {
+              break;
+            }
+          }
+        }
+        --next_edge;
+      } while (next_edge != kNullID && !IsLastOrTip(next_edge));
+      adj_next_[x] = u_next;
+    }
+    adj_ready_ = true;
+  }
+
+  bool HasAdjCache() const { return adj_ready_; }
+
+  void ClearAdjEdge(uint64_t edge_id) {
+    if (adj_ready_) {
+      adj_next_[edge_id] = kAdjNone;
+      adj_prev_[edge_id] = kAdjNone;
+    }
+  }
+
+  void RefreshAdjNext(uint64_t edge_id) {
+    if (!adj_ready_) return;
+    if (!IsValidEdge(edge_id)) {
+      adj_next_[edge_id] = kAdjNone;
+      return;
+    }
+    uint64_t outs[kAlphabetSize + 1];
+    int deg = ComputeOutgoings<kFlagWriteOut>(edge_id, outs);
+    adj_next_[edge_id] = (deg <= 0) ? kAdjNone
+                                    : (deg == 1 ? static_cast<uint32_t>(outs[0])
+                                                : kAdjMulti);
+  }
+
+  void RefreshAdjPrev(uint64_t edge_id) {
+    if (!adj_ready_) return;
+    if (!IsValidEdge(edge_id)) {
+      adj_prev_[edge_id] = kAdjNone;
+      return;
+    }
+    uint64_t ins[kAlphabetSize + 1];
+    int deg = ComputeIncomings<kFlagWriteOut>(edge_id, ins);
+    adj_prev_[edge_id] = (deg <= 0) ? kAdjNone
+                                    : (deg == 1 ? static_cast<uint32_t>(ins[0])
+                                                : kAdjMulti);
+  }
+
+  void FreeAdjCache() {
+    adj_ready_ = false;
+    std::vector<uint32_t>().swap(adj_next_);
+    std::vector<uint32_t>().swap(adj_prev_);
   }
   /**
    * @param edge_id
@@ -484,6 +591,11 @@ class SDBG {
   kmlib::RankAndSelect<kAlphabetSize, kWAlphabetSize> rs_w_;
   kmlib::RankAndSelect<1, 2> rs_last_;
   kmlib::RankAndSelect<1, 2, kmlib::rnsmode::kRankOnly> rs_is_tip_;
+
+  enum : uint32_t { kAdjNone = 0xFFFFFFFFu, kAdjMulti = 0xFFFFFFFEu };
+  bool adj_ready_{false};
+  std::vector<uint32_t> adj_next_;
+  std::vector<uint32_t> adj_prev_;
 };
 
 #endif  // MEGAHIT_SDBG_H

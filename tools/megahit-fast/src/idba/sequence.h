@@ -122,6 +122,9 @@ class Sequence {
   }
 
   uint32_t size() const { return bases_.size(); }
+  const uint8_t *raw_bytes() const {
+    return reinterpret_cast<const uint8_t *>(bases_.data());
+  }
   void resize(int new_size) { bases_.resize(new_size); }
   bool empty() const { return bases_.size() == 0; }
 

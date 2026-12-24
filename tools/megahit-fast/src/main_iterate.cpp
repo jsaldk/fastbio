@@ -188,8 +188,69 @@ static void ReadContigsAndBuildIndex(const LocalAsmOption &opt,
 struct BaseRunner {
   virtual ~BaseRunner() = default;
   virtual void Run(const LocalAsmOption &opt) = 0;
+  virtual void RunInMemory(const LocalAsmOption &opt,
+                           const SeqPackage &read_pkg,
+                           const megahit_cuda::CudaApi *cuda,
+                           megahit_cuda::DeviceMode dev_mode,
+                           bool gpu_reads_resident) = 0;
   virtual uint32_t max_k() const = 0;
 };
+
+template <class KmerType, class IndexType>
+static bool ProcessInMemoryKernel(const LocalAsmOption &opt,
+                                  const IndexType &index,
+                                  const SeqPackage &read_pkg,
+                                  const megahit_cuda::CudaApi *cuda,
+                                  megahit_cuda::DeviceMode dev_mode,
+                                  bool gpu_reads_resident) {
+  if (KmerType::max_size() < static_cast<unsigned>(opt.kmer_k + opt.step + 1)) {
+    return false;
+  }
+  xinfo("Selected kmer type size for next k: {}\n", sizeof(KmerType));
+  KmerCollector<KmerType> collector(opt.kmer_k + opt.step + 1,
+                                    opt.output_prefix);
+  const megahit_cuda::CudaApi *use_cuda =
+      (cuda != nullptr && read_pkg.seq_count() >= 200000) ? cuda : nullptr;
+  size_t num_aligned = index.FindNextKmersFromReads(
+      read_pkg, &collector, use_cuda, dev_mode, gpu_reads_resident);
+  collector.FlushToFile();
+  xinfo("Total: {}, aligned: {}. Iterative edges: {}\n", read_pkg.seq_count(),
+        num_aligned, collector.collection().size());
+  return true;
+}
+
+template <class IndexType>
+static void ProcessInMemory(const LocalAsmOption &opt, const IndexType &index,
+                            const SeqPackage &read_pkg,
+                            const megahit_cuda::CudaApi *cuda,
+                            megahit_cuda::DeviceMode dev_mode,
+                            bool gpu_reads_resident) {
+  if (ProcessInMemoryKernel<Kmer<1, uint64_t>>(opt, index, read_pkg, cuda,
+                                               dev_mode, gpu_reads_resident))
+    return;
+  if (ProcessInMemoryKernel<Kmer<3, uint32_t>>(opt, index, read_pkg, cuda,
+                                               dev_mode, gpu_reads_resident))
+    return;
+  if (ProcessInMemoryKernel<Kmer<2, uint64_t>>(opt, index, read_pkg, cuda,
+                                               dev_mode, gpu_reads_resident))
+    return;
+  if (ProcessInMemoryKernel<Kmer<5, uint32_t>>(opt, index, read_pkg, cuda,
+                                               dev_mode, gpu_reads_resident))
+    return;
+  if (ProcessInMemoryKernel<Kmer<3, uint64_t>>(opt, index, read_pkg, cuda,
+                                               dev_mode, gpu_reads_resident))
+    return;
+  if (ProcessInMemoryKernel<Kmer<7, uint32_t>>(opt, index, read_pkg, cuda,
+                                               dev_mode, gpu_reads_resident))
+    return;
+  if (ProcessInMemoryKernel<Kmer<4, uint64_t>>(opt, index, read_pkg, cuda,
+                                               dev_mode, gpu_reads_resident))
+    return;
+  if (ProcessInMemoryKernel<Kmer<kUint32PerKmerMaxK, uint32_t>>(
+          opt, index, read_pkg, cuda, dev_mode, gpu_reads_resident))
+    return;
+  xfatal("k is too large!\n");
+}
 
 template <class KmerType>
 struct Runner : public BaseRunner {
@@ -202,11 +263,59 @@ struct Runner : public BaseRunner {
     index.FinalizePrefixIndex();
     ReadReadsAndProcess(opt, index);
   }
+  void RunInMemory(const LocalAsmOption &opt, const SeqPackage &read_pkg,
+                   const megahit_cuda::CudaApi *cuda,
+                   megahit_cuda::DeviceMode dev_mode,
+                   bool gpu_reads_resident) override {
+    xinfo("Selected kmer type size for k: {}\n", sizeof(KmerType));
+    ContigFlankIndex<KmerType> index(opt.kmer_k, opt.step);
+    ReadContigsAndBuildIndex(opt, opt.contig_file, &index);
+    ReadContigsAndBuildIndex(opt, opt.bubble_file, &index);
+    index.FinalizePrefixIndex();
+    ProcessInMemory(opt, index, read_pkg, cuda, dev_mode, gpu_reads_resident);
+  }
   uint32_t max_k() const override { return KmerType::max_size(); }
 };
 
+int RunIterateInMemory(const std::string &contig_file,
+                       const std::string &bubble_file,
+                       const SeqPackage &read_pkg, int num_cpu_threads,
+                       int kmer_k, int step, const std::string &output_prefix,
+                       const megahit_cuda::CudaApi *cuda,
+                       megahit_cuda::DeviceMode dev_mode,
+                       bool gpu_reads_resident) {
+  LocalAsmOption loc;
+  loc.contig_file = contig_file;
+  loc.bubble_file = bubble_file;
+  loc.num_cpu_threads = num_cpu_threads > 0 ? num_cpu_threads : omp_get_max_threads();
+  loc.kmer_k = kmer_k;
+  loc.step = step;
+  loc.output_prefix = output_prefix;
+  omp_set_num_threads(loc.num_cpu_threads);
+
+  std::list<std::unique_ptr<BaseRunner>> runners;
+  runners.emplace_back(new Runner<Kmer<1, uint64_t>>());
+  runners.emplace_back(new Runner<Kmer<3, uint32_t>>());
+  runners.emplace_back(new Runner<Kmer<2, uint64_t>>());
+  runners.emplace_back(new Runner<Kmer<5, uint32_t>>());
+  runners.emplace_back(new Runner<Kmer<3, uint64_t>>());
+  runners.emplace_back(new Runner<Kmer<7, uint32_t>>());
+  runners.emplace_back(new Runner<Kmer<4, uint64_t>>());
+  runners.emplace_back(new Runner<Kmer<kUint32PerKmerMaxK, uint32_t>>());
+
+  for (auto &runner : runners) {
+    if (runner->max_k() >= static_cast<uint32_t>(loc.kmer_k + 1)) {
+      runner->RunInMemory(loc, read_pkg, cuda, dev_mode, gpu_reads_resident);
+      return 0;
+    }
+  }
+  xfatal("k is too large!\n");
+  return 1;
+}
+
 int main_iterate(int argc, char *argv[]) {
   AutoMaxRssRecorder recorder;
+  opt = LocalAsmOption{};
   ParseIterOptions(argc, argv);
 
   std::list<std::unique_ptr<BaseRunner>> runners;

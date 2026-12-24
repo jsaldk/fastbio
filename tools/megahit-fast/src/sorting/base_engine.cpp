@@ -88,11 +88,11 @@ void BaseSequenceSortingEngine::AdjustMemory() {
   }
 
   if (mem_flag_ == 1) {
-    // auto set memory: allow adaptive reduction of Lv1 scan passes up to 2 GiB
+    // auto set memory: allow adaptive reduction of Lv1 scan passes up to 512 MiB
     // when ample RAM is available, while strictly staying within host_mem_.
     int64_t default_lv1 = total_bucket_size / (kDefaultLv1ScanTime - 0.5);
     int64_t cap_bytes =
-        std::min(mem_remained / 4, static_cast<int64_t>(2048LL * 1024 * 1024));
+        std::min(mem_remained / 4, static_cast<int64_t>(512LL * 1024 * 1024));
     int64_t adaptive_lv1 =
         std::max(default_lv1, cap_bytes / static_cast<int64_t>(kLv1BytePerItem));
     int64_t est_lv1_items = std::min(total_bucket_size, adaptive_lv1);

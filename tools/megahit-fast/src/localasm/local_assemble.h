@@ -24,6 +24,13 @@
 
 #include <string>
 
+class SequenceLibCollection;
+template <class WordType>
+class SequencePackage;
+namespace megahit_cuda {
+struct CudaApi;
+}
+
 struct LocalAsmOption {
   std::string contig_file;
   std::string lib_file_prefix;
@@ -44,5 +51,11 @@ struct LocalAsmOption {
 };
 
 void RunLocalAssembly(const LocalAsmOption &opt);
+
+void RunLocalAssemblyInMemory(const LocalAsmOption &opt,
+                              const SequencePackage<uint32_t> &read_pkg,
+                              const SequenceLibCollection &lib_collection,
+                              const megahit_cuda::CudaApi *cuda,
+                              bool gpu_reads_resident);
 
 #endif

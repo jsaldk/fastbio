@@ -110,6 +110,136 @@ class SequencePackage {
 
   const TWord *raw_words() const { return sequences_.data(); }
 
+  void ReverseAllSequencesInPlace(int n_threads) {
+    const size_t n = seq_count();
+    if (n == 0) return;
+    TWord *data = const_cast<TWord *>(sequences_.data());
+    auto rev_one = [&](size_t sid) {
+      uint64_t sp = StartPos(sid);
+      unsigned len = GetSeqLength(sid);
+      if (len <= 1) return;
+      // Fast word-level reversal via 16-base chunks (fits on stack for reads <= 4096 bp)
+      if (len <= 4096u) {
+        TWord tmp[257];
+        unsigned nw = (len + 15u) >> 4;
+        unsigned sh = static_cast<unsigned>(sp & 15u) * 2u;
+        const TWord *src = data + (sp >> 4);
+        if (sh == 0u) {
+          for (unsigned i = 0; i < nw; ++i) tmp[i] = src[i];
+        } else {
+          unsigned rsh = 32u - sh;
+          for (unsigned i = 0; i < nw; ++i) {
+            tmp[i] = (src[i] << sh) | (src[i + 1] >> rsh);
+          }
+        }
+        // Reverse bases inside tmp[0..nw-1] into rev_w[0..nw-1] (MSB-aligned)
+        TWord rev_w[257];
+        unsigned rem = len & 15u;
+        if (rem == 0u) {
+          for (unsigned i = 0; i < nw; ++i) {
+            rev_w[i] = kmlib::bit::Reverse<2>(tmp[nw - 1u - i]);
+          }
+        } else {
+          unsigned rem_bits = rem * 2u;
+          unsigned pad_bits = 32u - rem_bits;
+          TWord prev = kmlib::bit::Reverse<2>(tmp[nw - 1u]) << pad_bits;
+          for (unsigned i = 0; i + 1u < nw; ++i) {
+            TWord cur = kmlib::bit::Reverse<2>(tmp[nw - 2u - i]);
+            rev_w[i] = prev | (cur >> rem_bits);
+            prev = cur << pad_bits;
+          }
+          rev_w[nw - 1u] = prev;
+        }
+        // Write rev_w[0..nw-1] (len bases) back to data at bit offset sp
+        TWord *dst = data + (sp >> 4);
+        unsigned rem_bits = (len & 15u) * 2u;
+        if (sh == 0u) {
+          unsigned full_w = len >> 4;
+          for (unsigned i = 0; i < full_w; ++i) dst[i] = rev_w[i];
+          if (rem_bits > 0u) {
+            TWord mask = ~0u << (32u - rem_bits);
+            dst[full_w] = (dst[full_w] & ~mask) | (rev_w[full_w] & mask);
+          }
+        } else {
+          unsigned rsh = 32u - sh;
+          TWord first_mask = ~0u >> sh;
+          unsigned total_bits = sh + len * 2u;
+          if (total_bits <= 32u) {
+            TWord mask = ((~0u << (32u - len * 2u)) >> sh);
+            dst[0] = (dst[0] & ~mask) | ((rev_w[0] >> sh) & mask);
+          } else {
+            dst[0] = (dst[0] & ~first_mask) | (rev_w[0] >> sh);
+            unsigned full_mid = (total_bits >> 5) - 1u;
+            for (unsigned i = 0; i < full_mid; ++i) {
+              dst[i + 1u] = (rev_w[i] << rsh) | (rev_w[i + 1u] >> sh);
+            }
+            unsigned tail_bits = total_bits & 31u;
+            if (tail_bits > 0u) {
+              TWord tail_val = rev_w[full_mid] << rsh;
+              if (full_mid + 1u < nw) tail_val |= (rev_w[full_mid + 1u] >> sh);
+              TWord tail_mask = ~0u << (32u - tail_bits);
+              dst[full_mid + 1u] =
+                  (dst[full_mid + 1u] & ~tail_mask) | (tail_val & tail_mask);
+            }
+          }
+        }
+        return;
+      }
+      unsigned half = len >> 1;
+      for (unsigned i = 0; i < half; ++i) {
+        uint64_t p1 = sp + i;
+        uint64_t p2 = sp + (len - 1u - i);
+        unsigned w1 = static_cast<unsigned>(p1 >> 4);
+        unsigned s1 = static_cast<unsigned>(15u - (p1 & 15u)) * 2u;
+        unsigned w2 = static_cast<unsigned>(p2 >> 4);
+        unsigned s2 = static_cast<unsigned>(15u - (p2 & 15u)) * 2u;
+        TWord b1 = (data[w1] >> s1) & static_cast<TWord>(3u);
+        TWord b2 = (data[w2] >> s2) & static_cast<TWord>(3u);
+        if (w1 == w2) {
+          TWord mask = ~((static_cast<TWord>(3u) << s1) | (static_cast<TWord>(3u) << s2));
+          data[w1] = (data[w1] & mask) | (b2 << s1) | (b1 << s2);
+        } else {
+          data[w1] = (data[w1] & ~(static_cast<TWord>(3u) << s1)) | (b2 << s1);
+          data[w2] = (data[w2] & ~(static_cast<TWord>(3u) << s2)) | (b1 << s2);
+        }
+      }
+    };
+
+    if (n_threads <= 1 || n < 4096) {
+      for (size_t i = 0; i < n; ++i) rev_one(i);
+      return;
+    }
+
+    int nt = n_threads;
+    std::vector<size_t> c_beg(nt), c_end(nt);
+    std::vector<size_t> boundary;
+    boundary.reserve(static_cast<size_t>(nt) * 32);
+    for (int t = 0; t < nt; ++t) {
+      size_t b = (n * static_cast<size_t>(t)) / static_cast<size_t>(nt);
+      size_t e = (n * static_cast<size_t>(t + 1)) / static_cast<size_t>(nt);
+      size_t sb = b;
+      if (t > 0 && sb > 0 && sb < e) {
+        uint64_t prev_end_w = (StartPos(sb - 1) + GetSeqLength(sb - 1) - 1) >> 4;
+        while (sb < e && (StartPos(sb) >> 4) == prev_end_w) {
+          boundary.push_back(sb);
+          ++sb;
+        }
+      }
+      c_beg[t] = sb;
+      c_end[t] = e;
+    }
+
+#pragma omp parallel for num_threads(nt) schedule(static)
+    for (int t = 0; t < nt; ++t) {
+      for (size_t i = c_beg[t]; i < c_end[t]; ++i) {
+        rev_one(i);
+      }
+    }
+    for (size_t sid : boundary) {
+      rev_one(sid);
+    }
+  }
+
   bool is_fixed_length() const { return start_pos_.size() == 1; }
 
   unsigned fixed_length() const { return fixed_len_; }

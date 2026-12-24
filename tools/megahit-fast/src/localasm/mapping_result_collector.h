@@ -64,6 +64,11 @@ class MappingResultCollector {
     return ret;
   }
 
+  size_t GetMappingCount(int64_t contig_id, uint8_t strand) const {
+    const auto &results = strand == 0 ? fwd_mappings_ : bwd_mappings_;
+    return results[contig_id].size();
+  }
+
   const std::vector<uint64_t> &GetMappingResults(int64_t contig_id,
                                                  uint8_t strand) {
     auto &results = strand == 0 ? fwd_mappings_ : bwd_mappings_;

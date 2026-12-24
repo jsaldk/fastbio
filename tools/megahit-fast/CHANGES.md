@@ -2,7 +2,28 @@
 
 All modifications below are derived from **MEGAHIT `v1.2.9`** (`https://github.com/voutcn/megahit`, commit `d729cca1e201ca16749b67f750b0bc5465c9a990`) and are released under **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**.
 
-## 2026-12-24 — Standalone CPU + Opt-In CUDA Driver API Acceleration
+## 2026-12-24 (Round 2) — Unified In-Process Pipeline, Exact 2-Pass Count (CPU & GPU), Direct Local Assembly & Bounded `--mem-flag 1`
+
+### Added Files
+
+- `src/main_pipeline.cpp`: Unified in-process `megahit_core pipeline` subcommand keeping the 2-bit packed read library in RAM (and optionally resident in GPU VRAM under `--device gpu`/`--device auto`) across `count`, `seq2sdbg`, `assemble`, `local`, `iterate`, and final contig merging—eliminating repeated subprocess spawns, repeated read disk re-scans, and repeated CUDA context initializations while automatically falling back to the disk-streaming path under `--mem-flag 0` or tight `--memory` limits.
+- `src/idba/compact_hash_graph.h`: Templated direct open-addressed `CompactHashGraph<W>` (`W = 1..5`, covering `k <= 159`) with 16–48 byte vertices, insertion-order tracking (`order_`), sparse O(|V|) clearing, and branchless 2-bit read insertion (`InsertBases2Bit`) for local assembly.
+
+### Modified Files (Round 2)
+
+- `CMakeLists.txt`, `src/main.cpp`, `src/megahit`: Wired `megahit_core pipeline` into all three CPU binaries (`megahit_core`, `megahit_core_popcnt`, `megahit_core_no_hw_accel`) and routed eligible `--mem-flag 1` / `--mem-flag 2` runs through the unified pipeline while preserving full CLI compatibility, `--continue`, `--mem-flag 0`, and checkpoint semantics.
+- `cuda/megahit_cuda.h`, `cuda/megahit_cuda_kernels.cu`, `cuda/megahit_cuda_driver.c`, `src/utils/cuda_loader.h`, `src/utils/cuda_loader.cpp`: Bumped Driver API ABI to v2 and added persistent GPU read-library residency (`megahit_cuda_set_reads`, `megahit_cuda_clear_reads`), resident read mapping (`megahit_cuda_map_reads_resident`), resident flank filtering (`megahit_cuda_iterate_filter_resident`), and exact 2-pass GPU k-mer counting (`k_count_bloom`, `k_count_insert`, `k_count_compact`, `k_count_tips`, `megahit_cuda_count_kmers`) with L2-resident tip Bloom prefiltering and bounded overflow guards—still pure `dlopen("libcuda.so.1")` with zero `libcudart_static.a`.
+- `src/sorting/kmer_counter.h`, `src/sorting/kmer_counter.cpp`: Added `KmerCounter::RunSmart()` / `TryRunFastCount()` implementing exact 2-pass blocked-Bloom + open-addressed hash counting with tip detection on both GPU and standalone CPU (plus 128-bit reciprocal multiply in legacy `Lv2ExtractSubString` for `--mem-flag 0`).
+- `src/sorting/base_engine.cpp`: Capped `--mem-flag 1` Lv1 scan buffer at `min(mem_remained / 4, 512 MiB)` (down from `2 GiB`), reducing peak host RSS to match or beat stock `v1.2.9`.
+- `src/localasm/local_assemble.h`, `src/localasm/local_assemble.cpp`, `src/localasm/mapping_result_collector.h`: Added in-memory `RunLocalAssemblyInMemory`, LPT descending `(cid, strand)` work scheduling, flat 2-bit unpacked read buffers, `LaunchIDBAFast` backed by `CompactHashGraph<1..5>`, and resident GPU read-mapping support.
+- `src/idba/contig_graph.h`, `src/idba/contig_graph.cpp`, `src/idba/contig_graph_path.h`, `src/idba/contig_graph_vertex.h`, `src/idba/contig_info.h`, `src/idba/contig_builder.h`, `src/idba/sequence.h`: Removed write-only `ContigInfo::counts_`, replaced `std::deque` path storage with `std::vector`, added 1-word (`k <= 31`) and direct byte-slice (`k <= 256`) begin-kmer lookup paths eliminating `IdbaKmer` construction, and fast-forwarded no-op `IterateCoverage` rounds.
+- `src/kmlib/kmrns.h`, `src/sdbg/sdbg.h`, `src/assembly/sdbg_pruning.cpp`, `src/main_assemble.cpp`: Tightened `RankAndSelect` select sampling (`4096 -> 512`), parallelized `from_packed_array`, and added a transient 1-pass `SDBG` adjacency cache (`BuildAdjCache`/`FreeAdjCache`) with exact incremental `Trim` updates.
+- `src/main_iterate.cpp`, `src/iterate/contig_flank_index.h`: Added `RunIterateInMemory`, resident GPU flank filtering (`>= 200k` reads), and lock-free thread-local iterative k-mer deduplication before merging into `KmerCollector`.
+- `src/sequence/io/sequence_lib.h`, `src/sequence/io/sequence_lib.cpp`, `src/sequence/sequence_package.h`: Added parallel 2-thread paired plain-FASTQ in-memory loading (`LoadFromConfig`) and word-level 16-base `ReverseAllSequencesInPlace`.
+- `src/main_sdbg_build.cpp`, `src/utils/options_description.cpp`: Added in-memory `RunCountInMemory` / `RunSeq2SdbgInMemory` entrypoints and reset `optind = 1` in `OptionsDescription::Parse()` for re-entrant in-process execution.
+- `README.md`: Updated with Round-2 architecture, verified 3-repeat paired benchmarks across L40, RTX A5000, and EPYC, memory-cap receipts, and parity tables.
+
+## 2026-12-24 (Round 1) — Standalone CPU + Opt-In CUDA Driver API Acceleration
 
 ### Added Files
 

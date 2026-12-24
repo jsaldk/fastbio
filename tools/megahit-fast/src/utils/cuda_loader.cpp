@@ -135,7 +135,14 @@ bool TryLoadOnce(std::string *err_out) {
         LoadSym(h, "megahit_cuda_radix_sort_u64_kv", &tmp.radix_sort_u64_kv,
                 &sym_err) &&
         LoadSym(h, "megahit_cuda_iterate_filter", &tmp.iterate_filter,
-                &sym_err);
+                &sym_err) &&
+        LoadSym(h, "megahit_cuda_set_reads", &tmp.set_reads, &sym_err) &&
+        LoadSym(h, "megahit_cuda_clear_reads", &tmp.clear_reads, &sym_err) &&
+        LoadSym(h, "megahit_cuda_map_reads_resident", &tmp.map_reads_resident,
+                &sym_err) &&
+        LoadSym(h, "megahit_cuda_iterate_filter_resident",
+                &tmp.iterate_filter_resident, &sym_err) &&
+        LoadSym(h, "megahit_cuda_count_kmers", &tmp.count_kmers, &sym_err);
     if (!ok) {
       dlclose(h);
       if (!errors.empty()) errors += "; ";

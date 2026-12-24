@@ -36,6 +36,7 @@ int main_build_lib(int argc, char **argv);
 int main_kmer_count(int argc, char **argv);
 int main_read2sdbg(int argc, char **argv);
 int main_seq2sdbg(int argc, char **argv);
+int main_pipeline(int argc, char **argv);
 
 int main_contig2fastg(int argc, char **argv);
 int main_read_stat(int argc, char **argv);
@@ -87,6 +88,8 @@ int main(int argc, char **argv) {
     return main_read2sdbg(argc - 1, argv + 1);
   } else if (strcmp(argv[1], "seq2sdbg") == 0) {
     return main_seq2sdbg(argc - 1, argv + 1);
+  } else if (strcmp(argv[1], "pipeline") == 0) {
+    return main_pipeline(argc - 1, argv + 1);
   } else if (strcmp(argv[1], "contig2fastg") == 0) {
     return main_contig2fastg(argc - 1, argv + 1);
   } else if (strcmp(argv[1], "readstat") == 0) {

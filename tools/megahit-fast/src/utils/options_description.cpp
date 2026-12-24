@@ -31,6 +31,7 @@ ostream &operator<<(ostream &os, const OptionsDescription::Option &option) {
 }
 
 void OptionsDescription::Parse(int &argc, char *argv[]) {
+  optind = 1;
   struct option long_options[options.size() + 1];
   string short_options;
 

@@ -821,7 +821,7 @@ def build_first_graph_1pass(option):
 @check_point
 def count_mink(option):
     cmd = [opt.megahit_core, 'count'] + option
-    if opt.device != 'cpu' and os.environ.get('MEGAHIT_GPU_SORT', '') not in ('', '0'):
+    if opt.device != 'cpu':
         cmd += ['--device', opt.device]
     run_sub_command(cmd, 'Extract solid (k+1)-mers for k = %d ' % opt.k_min)
 
@@ -1004,7 +1004,7 @@ def run_sub_command(cmd, msg, verbose=False):
             line = p.stderr.readline().rstrip()
             if not line:
                 break
-            if verbose or (verbose_gpu and (b'[GPU]' in line or b'CUDA' in line)):
+            if verbose or (verbose_gpu and (b'[GPU]' in line or b'CUDA' in line)) or b'[PIPE]' in line or b'CUDA fallback' in line:
                 logger.info(line)
             else:
                 logger.debug(line)
@@ -1019,6 +1019,80 @@ def run_sub_command(cmd, msg, verbose=False):
         p.terminate()
         p.wait()
         exit(signal.SIGINT)
+
+
+def run_unified_pipeline():
+    final_contig_name = os.path.join(opt.out_dir, 'final.contigs.fa')
+    if opt.out_prefix != '':
+        final_contig_name = os.path.join(opt.out_dir, opt.out_prefix + '.contigs.fa')
+
+    cmd = [opt.megahit_core, 'pipeline',
+           '--read_lib_file', opt.read_lib_path,
+           '--tmp_dir', opt.temp_dir,
+           '--contig_dir', opt.contig_dir,
+           '--final_contigs', final_contig_name,
+           '--k_list', ','.join(map(str, opt.k_list)),
+           '--min_count', str(opt.min_count),
+           '--host_mem', str(opt.host_mem),
+           '--mem_flag', str(opt.mem_flag),
+           '--num_cpu_threads', str(opt.num_cpu_threads),
+           '--min_contig_len', str(opt.min_contig_len),
+           '--max_tip_len', str(opt.max_tip_len),
+           '--prune_level', str(opt.prune_level),
+           '--prune_depth', str(opt.prune_depth),
+           '--bubble_level', str(opt.bubble_level),
+           '--merge_len', str(int(opt.merge_len)),
+           '--merge_similar', str(opt.merge_similar),
+           '--disconnect_ratio', str(opt.disconnect_ratio),
+           '--low_local_ratio', str(opt.low_local_ratio),
+           '--cleaning_rounds', str(opt.cleaning_rounds),
+           '--device', opt.device]
+    if opt.auto_k:
+        cmd.append('--auto_k')
+    if opt.no_mercy:
+        cmd.append('--no_mercy')
+    if opt.no_local:
+        cmd.append('--no_local')
+    if opt.keep_tmp_files:
+        cmd.append('--keep_tmp_files')
+
+    fifos = list()
+    pipes = list()
+
+    def create_fifo(read_type, num, command):
+        fifo_path = os.path.join(opt.temp_dir, 'inpipe.{0}.{1}'.format(read_type, num))
+        remove_if_exists(fifo_path)
+        os.mkfifo(fifo_path)
+        fifos.append(fifo_path)
+        p = subprocess.Popen('{0} > {1}'.format(command, fifo_path), shell=True, preexec_fn=os.setsid)
+        pipes.append(p)
+
+    try:
+        for i in range(len(opt.pe12)):
+            if inpipe_cmd(opt.pe12[i]) != '':
+                create_fifo('pe12', i, inpipe_cmd(opt.pe12[i]))
+        for i in range(len(opt.pe1)):
+            if inpipe_cmd(opt.pe1[i]) != '':
+                create_fifo('pe1', i, inpipe_cmd(opt.pe1[i]))
+            if inpipe_cmd(opt.pe2[i]) != '':
+                create_fifo('pe2', i, inpipe_cmd(opt.pe2[i]))
+        for i in range(len(opt.se)):
+            if inpipe_cmd(opt.se[i]) != '':
+                create_fifo('se', i, inpipe_cmd(opt.se[i]))
+
+        run_sub_command(cmd, 'Running unified in-process assembly pipeline')
+
+        for p in pipes:
+            pipe_ret = p.wait()
+            if pipe_ret != 0:
+                logger.error('Error occurs when reading inputs')
+                exit(pipe_ret)
+    finally:
+        for p in pipes:
+            if p.poll() is None:
+                os.killpg(p.pid, signal.SIGTERM)
+        for f in fifos:
+            remove_if_exists(f)
 
 
 def main(argv=None):
@@ -1036,43 +1110,56 @@ def main(argv=None):
 
         check_reads()
         cpu_dispatch()
-        check_gpu_device()
-        opt.dump()
 
-        create_library_file()
-        build_library()
+        use_unified = (not opt.continue_mode and not opt.kmin_1pass and
+                       opt.mem_flag != 0 and
+                       os.environ.get('MEGAHIT_NO_PIPELINE', '') in ('', '0'))
 
-        if set_max_k_by_lib():
-            logger.info('k-max reset to: %d ' % opt.k_max)
+        if use_unified:
+            opt.dump()
+            create_library_file()
+            logger.info('Start assembly. Number of CPU threads %d ' % opt.num_cpu_threads)
+            logger.info('k list: %s ' % ','.join(map(str, opt.k_list)))
+            logger.info('Memory used: %d' % opt.host_mem)
+            run_unified_pipeline()
+        else:
+            check_gpu_device()
+            opt.dump()
 
-        logger.info('Start assembly. Number of CPU threads %d ' % opt.num_cpu_threads)
-        logger.info('k list: %s ' % ','.join(map(str, opt.k_list)))
-        logger.info('Memory used: %d' % opt.host_mem)
+            create_library_file()
+            build_library()
 
-        build_first_graph()
-        assemble(opt.k_min)
+            if set_max_k_by_lib():
+                logger.info('k-max reset to: %d ' % opt.k_max)
 
-        cur_k = opt.k_min
-        next_k_idx = 0
+            logger.info('Start assembly. Number of CPU threads %d ' % opt.num_cpu_threads)
+            logger.info('k list: %s ' % ','.join(map(str, opt.k_list)))
+            logger.info('Memory used: %d' % opt.host_mem)
 
-        try:
-            while cur_k < opt.k_max:
-                next_k_idx += 1
-                next_k = opt.k_list[next_k_idx]
-                k_step = next_k - cur_k
+            build_first_graph()
+            assemble(opt.k_min)
 
-                if not opt.no_local:
-                    local_assemble(cur_k, next_k)
+            cur_k = opt.k_min
+            next_k_idx = 0
 
-                iterate(cur_k, k_step)
-                build_graph(next_k, cur_k)
+            try:
+                while cur_k < opt.k_max:
+                    next_k_idx += 1
+                    next_k = opt.k_list[next_k_idx]
+                    k_step = next_k - cur_k
 
-                assemble(next_k)
-                cur_k = next_k
-            merge_final(opt.k_max)
+                    if not opt.no_local:
+                        local_assemble(cur_k, next_k)
 
-        except EarlyTerminate as et:
-            merge_final(et.kmer_size)
+                    iterate(cur_k, k_step)
+                    build_graph(next_k, cur_k)
+
+                    assemble(next_k)
+                    cur_k = next_k
+                merge_final(opt.k_max)
+
+            except EarlyTerminate as et:
+                merge_final(et.kmer_size)
 
         if not opt.keep_tmp_files and os.path.exists(opt.temp_dir):
             shutil.rmtree(opt.temp_dir)
