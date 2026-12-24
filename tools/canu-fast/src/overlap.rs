@@ -259,6 +259,106 @@ fn find_overlaps_cpu(
             .cmp(&(y.a, y.b))
             .then_with(|| y.num_anchors.cmp(&x.num_anchors))
             .then_with(|| y.overlap_len().cmp(&x.overlap_len()))
+            .then_with(|| x.same_strand.cmp(&y.same_strand))
+    });
+    all.dedup_by(|x, y| x.a == y.a && x.b == y.b);
+    all
+}
+
+/// Find overlaps from `queries` (b) onto `targets` (a) for read-to-contig polishing.
+pub fn find_cross_overlaps(
+    targets: &[Read],
+    queries: &[Read],
+    params: OverlapParams,
+    threads: usize,
+) -> Vec<Overlap> {
+    let nt = targets.len();
+    let nq = queries.len();
+    if nt == 0 || nq == 0 {
+        return Vec::new();
+    }
+    let t_mins: Vec<Vec<Minimizer>> = parallel_map(nt, threads, |i| {
+        extract_minimizers(&targets[i].seq, params.k, params.w)
+    });
+    let q_mins: Vec<Vec<Minimizer>> = parallel_map(nq, threads, |i| {
+        extract_minimizers(&queries[i].seq, params.k, params.w)
+    });
+
+    let mut index: HashMap<u64, Vec<IndexEntry>> = HashMap::with_capacity(nt * 64);
+    for (tid, mins) in t_mins.iter().enumerate() {
+        for m in mins {
+            index.entry(m.hash).or_default().push(IndexEntry {
+                read_id: tid as u32,
+                pos: m.pos,
+                strand: m.strand,
+            });
+        }
+    }
+    index.retain(|_, v| !v.is_empty() && v.len() <= params.max_occ);
+
+    let index_arc = Arc::new(index);
+    let q_arc = Arc::new(q_mins);
+
+    let per_q: Vec<Vec<Overlap>> = parallel_map(nq, threads, |q| {
+        let q_len = queries[q].len() as u32;
+        let qm = &q_arc[q];
+        let mut hits: Vec<(u32, bool, u32, u32)> = Vec::new(); // (target, same, target_pos, q_pos_ori)
+        for m in qm {
+            if let Some(entries) = index_arc.get(&m.hash) {
+                for e in entries {
+                    let same = e.strand == m.strand;
+                    let q_pos_ori = if same {
+                        m.pos
+                    } else {
+                        q_len.saturating_sub(params.k as u32 + m.pos)
+                    };
+                    hits.push((e.read_id, same, e.pos, q_pos_ori));
+                }
+            }
+        }
+        if hits.is_empty() {
+            return Vec::new();
+        }
+        hits.sort_unstable_by_key(|h| (h.0, !h.1, h.2, h.3));
+
+        let mut out: Vec<Overlap> = Vec::new();
+        let mut i = 0;
+        while i < hits.len() {
+            let t = hits[i].0;
+            let same = hits[i].1;
+            let start = i;
+            while i < hits.len() && hits[i].0 == t && hits[i].1 == same {
+                i += 1;
+            }
+            let slice = &hits[start..i];
+            if slice.len() < params.min_anchors as usize {
+                continue;
+            }
+            let t_len = targets[t as usize].len() as u32;
+            if let Some(ovl) = chain_hits(t, q as u32, t_len, q_len, same, slice, params) {
+                out.push(ovl);
+            }
+        }
+        out.sort_unstable_by(|x, y| {
+            y.num_anchors
+                .cmp(&x.num_anchors)
+                .then_with(|| y.overlap_len().cmp(&x.overlap_len()))
+                .then_with(|| x.a.cmp(&y.a))
+        });
+        out.truncate(2);
+        out
+    });
+
+    let mut all = Vec::new();
+    for v in per_q {
+        all.extend(v);
+    }
+    all.sort_unstable_by(|x, y| {
+        (x.a, x.b)
+            .cmp(&(y.a, y.b))
+            .then_with(|| y.num_anchors.cmp(&x.num_anchors))
+            .then_with(|| y.overlap_len().cmp(&x.overlap_len()))
+            .then_with(|| x.same_strand.cmp(&y.same_strand))
     });
     all.dedup_by(|x, y| x.a == y.a && x.b == y.b);
     all
@@ -435,7 +535,7 @@ fn chain_hits(
         let s = bins.get(&(bin - 1)).copied().unwrap_or(0)
             + bins.get(&bin).copied().unwrap_or(0)
             + bins.get(&(bin + 1)).copied().unwrap_or(0);
-        if s > best_score {
+        if s > best_score || (s == best_score && bin < best_bin) {
             best_score = s;
             best_bin = bin;
         }
@@ -597,7 +697,7 @@ pub fn pairwise_anchors_from_minimizers(
         let s = bins.get(&(bin - 1)).copied().unwrap_or(0)
             + bins.get(&bin).copied().unwrap_or(0)
             + bins.get(&(bin + 1)).copied().unwrap_or(0);
-        if s > best_s {
+        if s > best_s || (s == best_s && bin < best_bin) {
             best_s = s;
             best_bin = bin;
         }

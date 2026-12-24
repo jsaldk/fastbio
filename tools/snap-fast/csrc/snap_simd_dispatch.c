@@ -275,3 +275,9 @@ void snap_munmap(const uint8_t *ptr, size_t len) {
         munmap((void *)ptr, len);
     }
 }
+
+size_t snap_find_byte(const uint8_t *ptr, size_t len, uint8_t needle) {
+    if (len == 0) return len;
+    const void *p = memchr(ptr, (int)needle, len);
+    return p ? (size_t)((const uint8_t *)p - ptr) : len;
+}

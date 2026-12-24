@@ -1,7 +1,7 @@
 use crate::cli::AlignArgs;
-use crate::index::{GenomeIndex, SeedHits};
+use crate::index::{fastrange, hash_seed, GenomeIndex, SeedHits};
 use crate::sam::{build_cigar_into, write_sam_line_bytes};
-use crate::seqio::{base_to_code, revcomp_code};
+use crate::seqio::BASE_TO_CODE;
 use crate::simd;
 use std::cell::RefCell;
 
@@ -62,30 +62,59 @@ impl WorkerScratch {
 #[inline]
 pub fn encode_read(seq: &[u8], enc: &mut Vec<u8>, enc_rc: &mut Vec<u8>) {
     let n = seq.len();
-    enc.resize(n, 0);
-    enc_rc.resize(n, 0);
-    for (i, &b) in seq.iter().enumerate() {
-        let c = base_to_code(b);
-        unsafe {
-            *enc.get_unchecked_mut(i) = c;
-            *enc_rc.get_unchecked_mut(n - 1 - i) = revcomp_code(c);
+    enc.clear();
+    enc.reserve(n);
+    enc_rc.clear();
+    enc_rc.reserve(n);
+    unsafe {
+        enc.set_len(n);
+        enc_rc.set_len(n);
+        let ep = enc.as_mut_ptr();
+        let rp = enc_rc.as_mut_ptr();
+        let sp = seq.as_ptr();
+        let lut = BASE_TO_CODE.as_ptr();
+        for i in 0..n {
+            let c = *lut.add(*sp.add(i) as usize);
+            *ep.add(i) = c;
+            *rp.add(n - 1 - i) = if c < 4 { 3 - c } else { 4 };
         }
     }
 }
 
-#[inline]
-fn extract_seed(enc: &[u8], start: usize, seed_size: usize) -> Option<u64> {
-    if start + seed_size > enc.len() {
-        return None;
+#[inline(always)]
+fn extract_seed_pair(enc: &[u8], start: usize, seed_size: usize) -> Option<(u64, u64)> {
+    let mut key_f = 0u64;
+    let mut key_r = 0u64;
+    let mut or_bits = 0u8;
+    let p = unsafe { enc.as_ptr().add(start) };
+    let mut j = 0usize;
+    while j < seed_size {
+        let b = unsafe { *p.add(j) };
+        or_bits |= b;
+        key_f = (key_f << 2) | (b as u64);
+        key_r |= ((3u8.wrapping_sub(b)) as u64) << (j << 1);
+        j += 1;
     }
-    let mut key = 0u64;
-    for &b in &enc[start..start + seed_size] {
-        if b >= 4 {
-            return None;
-        }
-        key = (key << 2) | (b as u64);
+    if or_bits >= 4 {
+        None
+    } else {
+        Some((key_f, key_r))
     }
-    Some(key)
+}
+
+#[inline(always)]
+fn prefetch_slot(slots: &[u64], idx: usize) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::x86_64::_mm_prefetch(
+            slots.as_ptr().add(idx) as *const i8,
+            std::arch::x86_64::_MM_HINT_T0,
+        );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (slots, idx);
+    }
 }
 
 #[inline]
@@ -99,7 +128,7 @@ fn seed_count_for(read_len: usize, seed_size: usize, args: &AlignArgs) -> usize 
     }
 }
 
-#[inline]
+#[inline(always)]
 fn add_vote(counts: &mut Vec<(u64, bool, u32)>, pos: u64, is_rc: bool) {
     for e in counts.iter_mut() {
         if e.0 == pos && e.1 == is_rc {
@@ -113,7 +142,7 @@ fn add_vote(counts: &mut Vec<(u64, bool, u32)>, pos: u64, is_rc: bool) {
 pub fn collect_candidates_into(
     idx: &GenomeIndex,
     enc: &[u8],
-    enc_rc: &[u8],
+    _enc_rc: &[u8],
     args: &AlignArgs,
     counts: &mut Vec<(u64, bool, u32)>,
     out_cands: &mut Vec<(u64, bool, u32)>,
@@ -129,6 +158,38 @@ pub fn collect_candidates_into(
     let max_off = rlen - k;
     let max_hits = args.max_hits;
 
+    let slots = idx.slots();
+    let overflow = idx.overflow();
+    let table_len = slots.len();
+
+    // Batch seed queries so all DRAM fetches overlap in memory-level parallelism.
+    let mut queries = [(0usize, 0u32, 0usize, false); 32];
+    let mut nq = 0usize;
+
+    let mut flush_queries = |nq: &mut usize, queries: &[(usize, u32, usize, bool); 32], counts: &mut Vec<(u64, bool, u32)>| {
+        for q in &queries[..*nq] {
+            let (slot_idx, tag, q_off, is_rc) = *q;
+            match GenomeIndex::lookup_raw(slots, overflow, slot_idx, tag) {
+                SeedHits::Empty => {}
+                SeedHits::Single(gpos) => {
+                    if gpos >= q_off as u64 {
+                        add_vote(counts, gpos - q_off as u64, is_rc);
+                    }
+                }
+                SeedHits::Multi(list) if list.len() <= max_hits => {
+                    for &gpos in list {
+                        let gp = gpos as u64;
+                        if gp >= q_off as u64 {
+                            add_vote(counts, gp - q_off as u64, is_rc);
+                        }
+                    }
+                }
+                SeedHits::Multi(_) => {}
+            }
+        }
+        *nq = 0;
+    };
+
     let mut prev_off = usize::MAX;
     for i in 0..n_seeds {
         let off = if n_seeds == 1 || max_off == 0 {
@@ -141,45 +202,26 @@ pub fn collect_candidates_into(
         }
         prev_off = off;
 
-        if let Some(key) = extract_seed(enc, off, k) {
-            match idx.lookup(key) {
-                SeedHits::Empty => {}
-                SeedHits::Single(gpos) => {
-                    if gpos >= off as u64 {
-                        add_vote(counts, gpos - off as u64, false);
-                    }
-                }
-                SeedHits::Multi(list) if list.len() <= max_hits => {
-                    for &gpos in list {
-                        let gp = gpos as u64;
-                        if gp >= off as u64 {
-                            add_vote(counts, gp - off as u64, false);
-                        }
-                    }
-                }
-                SeedHits::Multi(_) => {}
+        if let Some((kf, kr)) = extract_seed_pair(enc, off, k) {
+            let hf = hash_seed(kf);
+            let sf = fastrange(hf, table_len);
+            prefetch_slot(slots, sf);
+            queries[nq] = (sf, (hf >> 32) as u32, off, false);
+            nq += 1;
+
+            let hr = hash_seed(kr);
+            let sr = fastrange(hr, table_len);
+            prefetch_slot(slots, sr);
+            queries[nq] = (sr, (hr >> 32) as u32, rlen - off - k, true);
+            nq += 1;
+
+            if nq >= 30 {
+                flush_queries(&mut nq, &queries, counts);
             }
         }
-        let rc_off = rlen - off - k;
-        if let Some(key) = extract_seed(enc_rc, rc_off, k) {
-            match idx.lookup(key) {
-                SeedHits::Empty => {}
-                SeedHits::Single(gpos) => {
-                    if gpos >= rc_off as u64 {
-                        add_vote(counts, gpos - rc_off as u64, true);
-                    }
-                }
-                SeedHits::Multi(list) if list.len() <= max_hits => {
-                    for &gpos in list {
-                        let gp = gpos as u64;
-                        if gp >= rc_off as u64 {
-                            add_vote(counts, gp - rc_off as u64, true);
-                        }
-                    }
-                }
-                SeedHits::Multi(_) => {}
-            }
-        }
+    }
+    if nq > 0 {
+        flush_queries(&mut nq, &queries, counts);
     }
 
     let min_v = args.min_seed_matches as u32;

@@ -19,6 +19,77 @@ uint32_t snap_hamming_scalar(const uint8_t *ref, const uint8_t *read,
 }
 
 /*
+ * Exact single-word (uint64_t) banded semi-global Myers / Hyyro (2003)
+ * edit distance for band radius k <= 30 (width W = 2*k + 1 <= 61).
+ * Requires ref_len >= read_len + 2*k.
+ * Returns exact min edit distance (clamped to k+1 on miss) and sets
+ * *out_end_pos to the exact tie-broken exclusive end offset in ref.
+ */
+static uint32_t snap_myers_banded_u64(const uint8_t *ref, size_t read_len,
+                                      const uint8_t *read, uint32_t k,
+                                      uint32_t *out_end_pos) {
+    const uint32_t W = 2u * k + 1u;
+    const uint64_t mask = (1ULL << W) - 1ULL;
+    const uint64_t msb = 1ULL << (W - 1u);
+
+    uint64_t peq[5] = {0, 0, 0, 0, 0};
+    for (uint32_t u = 0; u < W; u++) {
+        uint8_t b = ref[u];
+        if (b < 4) peq[b] |= (1ULL << u);
+    }
+
+    uint64_t VP = 0;
+    uint64_t VN = 0;
+    int32_t score0 = 0;
+
+    for (size_t i = 0; i < read_len; i++) {
+        uint8_t r = read[i];
+        uint64_t P = peq[r < 4 ? r : 4];
+        uint64_t VP_s = ((VP >> 1) | msb) & mask;
+        uint64_t VN_s = VN >> 1;
+        uint64_t X = P | VN_s;
+        uint64_t D0 = ((((X & VP_s) + VP_s) ^ VP_s) | X) & mask;
+        uint64_t HP = (VN_s | ~(D0 | VP_s)) & mask;
+        uint64_t HN = D0 & VP_s;
+        score0 += (int32_t)(1u - (uint32_t)(D0 & 1ULL));
+        uint64_t X_h = (HP << 1) & mask;
+        VP = ((HN << 1) | ~(D0 | X_h)) & mask;
+        VN = D0 & X_h;
+
+        if (i + 1 < read_len) {
+            peq[0] >>= 1;
+            peq[1] >>= 1;
+            peq[2] >>= 1;
+            peq[3] >>= 1;
+            uint8_t nb = ref[i + W];
+            peq[nb < 4 ? nb : 4] |= msb;
+            peq[4] = 0;
+        }
+    }
+
+    int32_t d = score0;
+    int32_t best = d;
+    uint32_t best_u = 0;
+    int32_t best_off = (int32_t)k;
+    for (uint32_t u = 1; u < W; u++) {
+        d += (int32_t)((VP >> u) & 1ULL) - (int32_t)((VN >> u) & 1ULL);
+        int32_t off = (int32_t)u - (int32_t)k;
+        if (off < 0) off = -off;
+        if (d < best || (d == best && off < best_off)) {
+            best = d;
+            best_u = u;
+            best_off = off;
+        }
+    }
+    if (best < 0 || (uint32_t)best > k) {
+        if (out_end_pos) *out_end_pos = (uint32_t)read_len;
+        return k + 1u;
+    }
+    if (out_end_pos) *out_end_pos = (uint32_t)read_len + best_u;
+    return (uint32_t)best;
+}
+
+/*
  * Exact semi-global banded Levenshtein distance.
  * Aligns read[0..read_len] to a substring of ref[0..ref_len].
  * Free starting offset is allowed in ref[0..min(ref_len, 2*max_dist)].
@@ -119,6 +190,22 @@ uint32_t snap_banded_scalar_with_hd(const uint8_t *ref, size_t ref_len,
     const uint8_t *bref = use_centered ? (ref + center_off) : ref;
     uint32_t bwidth = use_centered ? (uint32_t)(read_len + 2u * eff_max) : width;
     if (bwidth > width - center_off) bwidth = width - center_off;
+
+    if (eff_max <= 30u && bwidth >= (uint32_t)(read_len + 2u * eff_max)) {
+        uint32_t myers_end = 0;
+        uint32_t md = snap_myers_banded_u64(bref, read_len, read, eff_max, &myers_end);
+        if (md > eff_max) {
+            if (use_centered) {
+                if (out_end_pos) *out_end_pos = (uint32_t)(read_len + max_dist);
+                return eff_max;
+            }
+            if (out_end_pos) *out_end_pos = (uint32_t)read_len;
+            return inf;
+        }
+        if (out_end_pos) *out_end_pos = myers_end + center_off;
+        return md;
+    }
+
     const uint32_t binf = (eff_max + 1u <= 254u) ? (eff_max + 1u) : 254u;
 
     uint32_t free_start = 2u * eff_max;

@@ -1,11 +1,11 @@
 use std::fs;
 use std::time::Instant;
 
-use crate::assemble::{assemble_reads, compute_contiguity, write_gfa};
+use crate::assemble::{assemble_reads, compute_contiguity, prune_redundant_contigs, write_gfa};
 use crate::cli::{Config, StageMode};
-use crate::correct::correct_reads;
+use crate::correct::{correct_reads, polish_contigs, refine_reads};
 use crate::io::{read_reads, write_fasta, write_fasta_gz};
-use crate::overlap::{find_overlaps, OverlapParams};
+use crate::overlap::{find_cross_overlaps, find_overlaps, OverlapParams};
 use crate::seq::Read;
 use crate::simd;
 use crate::trim::trim_reads;
@@ -17,7 +17,7 @@ pub fn run_pipeline(cfg: &Config) -> Result<(), String> {
 
     let active_simd = simd::backend_name(cfg.simd);
     eprintln!(
-        "[canu-fast] v0.1.0 prefix={} out={} genomeSize={} threads={} simd={} device={:?}",
+        "[canu-fast] v0.2.0 prefix={} out={} genomeSize={} threads={} simd={} device={:?}",
         cfg.prefix,
         cfg.out_dir.display(),
         cfg.genome_size,
@@ -80,19 +80,32 @@ pub fn run_pipeline(cfg: &Config) -> Result<(), String> {
             ost.cuda_vram_total_mib,
             t_ovl
         );
-        let max_partners = cfg.cor_out_coverage.min(32).max(16);
+        let max_partners = cfg.cor_out_coverage.min(24).max(16);
         let t_con = Instant::now();
-        let (cor, cst) = correct_reads(&reads, &ovls, is_nanopore, max_partners, cfg.threads, cfg.simd);
+        let (cor1, cst1) = correct_reads(&reads, &ovls, is_nanopore, max_partners, cfg.threads, cfg.simd);
         eprintln!(
-            "[canu-fast] correct-consensus: {} reads ({} -> {} bp, avg_partners={:.1}) in {:.3}s",
-            cst.corrected_reads,
-            cst.total_input_bp,
-            cst.total_output_bp,
-            cst.avg_partners,
+            "[canu-fast] correct-pass1: {} reads ({} -> {} bp, avg_partners={:.1}) in {:.3}s",
+            cst1.corrected_reads,
+            cst1.total_input_bp,
+            cst1.total_output_bp,
+            cst1.avg_partners,
             t_con.elapsed().as_secs_f64()
         );
-        write_reads(&cor_path, &cor, cfg.gzip_outputs)?;
-        cor
+        let t_p2 = Instant::now();
+        let p2_params = OverlapParams::for_trimming(cfg.min_overlap_length);
+        let (ovls2, ost2) = find_overlaps(&cor1, p2_params, cfg.threads, cfg.simd, cfg.device);
+        let (cor2, cst2) = refine_reads(&cor1, &ovls2, max_partners, cfg.threads, cfg.simd);
+        eprintln!(
+            "[canu-fast] correct-pass2: {} overlaps, {} reads ({} -> {} bp, avg_partners={:.1}) in {:.3}s",
+            ost2.num_overlaps,
+            cst2.corrected_reads,
+            cst2.total_input_bp,
+            cst2.total_output_bp,
+            cst2.avg_partners,
+            t_p2.elapsed().as_secs_f64()
+        );
+        write_reads(&cor_path, &cor2, cfg.gzip_outputs)?;
+        cor2
     } else {
         reads
     };
@@ -135,6 +148,23 @@ pub fn run_pipeline(cfg: &Config) -> Result<(), String> {
         let (ovls, ost) = find_overlaps(&trimmed_reads, params, cfg.threads, cfg.simd, cfg.device);
         let res = assemble_reads(&trimmed_reads, &ovls, params.max_overhang, cfg.simd);
 
+        let tp = Instant::now();
+        let pol_params = OverlapParams::for_trimming(cfg.min_overlap_length);
+        let pol_ovls = find_cross_overlaps(&res.contigs, &trimmed_reads, pol_params, cfg.threads);
+        let (polished_raw, pst) = polish_contigs(&res.contigs, &trimmed_reads, &pol_ovls, cfg.threads, cfg.simd);
+        let n_before_prune = polished_raw.len();
+        let polished_contigs = prune_redundant_contigs(polished_raw, 0.90);
+        eprintln!(
+            "[canu-fast] polish: {} overlaps, {} -> {} contigs ({} -> {} bp, avg_cov={:.1}) in {:.3}s",
+            pol_ovls.len(),
+            n_before_prune,
+            polished_contigs.len(),
+            pst.total_input_bp,
+            polished_contigs.iter().map(|r| r.len() as u64).sum::<u64>(),
+            pst.avg_partners,
+            tp.elapsed().as_secs_f64()
+        );
+
         let utg_reads: Vec<Read> = res
             .unitigs
             .iter()
@@ -144,10 +174,10 @@ pub fn run_pipeline(cfg: &Config) -> Result<(), String> {
             })
             .collect();
         write_fasta(&utg_path, &utg_reads, 80)?;
-        write_fasta(&ctg_path, &res.contigs, 80)?;
+        write_fasta(&ctg_path, &polished_contigs, 80)?;
         write_gfa(&gfa_path, &res)?;
 
-        let (nc, total_bp, largest, n50) = compute_contiguity(&res.contigs);
+        let (nc, total_bp, largest, n50) = compute_contiguity(&polished_contigs);
         eprintln!(
             "[canu-fast] assemble: {} overlaps, contained={}, edges={}->{}, unitigs={}, contigs={}, total={} bp, largest={} bp, N50={} bp, links={} in {:.3}s",
             ost.num_overlaps,

@@ -496,3 +496,61 @@ pub fn compute_contiguity(seqs: &[Read]) -> (usize, u64, usize, usize) {
     }
     (lens.len(), total, largest, n50)
 }
+
+/// Remove short contigs whose canonical 21-mers are >= `dup_thresh` (e.g. 0.90)
+/// already represented in longer kept contigs. Deterministic by (len desc, id asc).
+pub fn prune_redundant_contigs(contigs: Vec<Read>, dup_thresh: f64) -> Vec<Read> {
+    if contigs.len() <= 1 {
+        return contigs;
+    }
+    const K: usize = 21;
+    let mask: u64 = (1u64 << (2 * K)) - 1;
+    let shift: u32 = (2 * (K - 1)) as u32;
+
+    let mut order: Vec<Read> = contigs;
+    order.sort_unstable_by(|a, b| b.seq.len().cmp(&a.seq.len()).then_with(|| a.id.cmp(&b.id)));
+
+    let mut seen: HashSet<u64> = HashSet::new();
+    let mut kept: Vec<Read> = Vec::with_capacity(order.len());
+    let mut kmers: Vec<u64> = Vec::new();
+
+    for c in order {
+        kmers.clear();
+        let mut fwd: u64 = 0;
+        let mut rev: u64 = 0;
+        let mut run = 0usize;
+        for &b in &c.seq {
+            if b >= 4 {
+                run = 0;
+                fwd = 0;
+                rev = 0;
+                continue;
+            }
+            fwd = ((fwd << 2) | (b as u64)) & mask;
+            rev = (rev >> 2) | (((3 - b) as u64) << shift);
+            run += 1;
+            if run >= K {
+                kmers.push(if fwd <= rev { fwd } else { rev });
+            }
+        }
+        if kmers.is_empty() {
+            kept.push(c);
+            continue;
+        }
+        kmers.sort_unstable();
+        kmers.dedup();
+        let hit = kmers.iter().filter(|h| seen.contains(h)).count();
+        let frac = hit as f64 / kmers.len() as f64;
+        if kept.is_empty() || frac < dup_thresh {
+            for &h in &kmers {
+                seen.insert(h);
+            }
+            kept.push(c);
+        }
+    }
+
+    for (i, c) in kept.iter_mut().enumerate() {
+        c.id = format!("tig{:08}", i + 1);
+    }
+    kept
+}

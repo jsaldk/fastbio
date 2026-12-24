@@ -47,16 +47,39 @@ impl<'a> BitReader<'a> {
         Self { data, pos: start, bit_buf: 0, bit_cnt: 0 }
     }
 
-    #[inline]
+    #[inline(always)]
     fn fill(&mut self) {
         while self.bit_cnt <= 56 && self.pos < self.data.len() {
-            self.bit_buf |= (self.data[self.pos] as u64) << self.bit_cnt;
+            self.bit_buf |= (unsafe { *self.data.get_unchecked(self.pos) } as u64) << self.bit_cnt;
             self.pos += 1;
             self.bit_cnt += 8;
         }
     }
 
-    #[inline]
+    #[inline(always)]
+    fn ensure(&mut self, n: u32) {
+        if self.bit_cnt < n {
+            self.fill();
+        }
+    }
+
+    #[inline(always)]
+    fn peek_bits(&mut self, n: u32) -> u32 {
+        self.ensure(n);
+        (self.bit_buf & ((1u64 << n) - 1)) as u32
+    }
+
+    #[inline(always)]
+    fn consume(&mut self, n: u32) -> io::Result<()> {
+        if self.bit_cnt < n {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "deflate bitstream truncated"));
+        }
+        self.bit_buf >>= n;
+        self.bit_cnt -= n;
+        Ok(())
+    }
+
+    #[inline(always)]
     fn read_bits(&mut self, n: u32) -> io::Result<u32> {
         if n == 0 { return Ok(0); }
         if self.bit_cnt < n { self.fill(); }
@@ -99,18 +122,36 @@ impl<'a> BitReader<'a> {
     }
 }
 
+const PRIMARY_BITS: u32 = 10;
+const PRIMARY_SIZE: usize = 1 << PRIMARY_BITS;
+const PRIMARY_MASK: usize = PRIMARY_SIZE - 1;
+const SUB_FLAG: u32 = 0x8000_0000;
+
+/// Two-level 10-bit canonical Huffman LUT (RFC 1951 LSB-first bit order).
+/// Entry format:
+///   - 0 => invalid code
+///   - (sym << 8) | len  (when bit 31 == 0)
+///   - SUB_FLAG | (sub_offset << 4) | sub_bits  (when bit 31 == 1)
 struct HuffTable {
-    counts: [u16; 16],
-    symbols: Vec<u16>,
-    min_len: u32,
+    primary: [u32; PRIMARY_SIZE],
+    secondary: Vec<u32>,
     max_len: u32,
+}
+
+#[inline]
+fn reverse_bits(mut code: u32, len: u32) -> u32 {
+    let mut rev = 0u32;
+    for _ in 0..len {
+        rev = (rev << 1) | (code & 1);
+        code >>= 1;
+    }
+    rev
 }
 
 impl HuffTable {
     fn build(lengths: &[u8]) -> io::Result<Self> {
-        let mut counts = [0u16; 16];
+        let mut counts = [0u32; 16];
         let mut max_len = 0u32;
-        let mut min_len = 16u32;
         for &l in lengths {
             if l > 15 {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "huffman code length > 15"));
@@ -118,45 +159,97 @@ impl HuffTable {
             if l > 0 {
                 counts[l as usize] += 1;
                 if (l as u32) > max_len { max_len = l as u32; }
-                if (l as u32) < min_len { min_len = l as u32; }
             }
         }
-        let mut offsets = [0usize; 16];
-        let mut total = 0usize;
-        for l in 1..=15 {
-            offsets[l] = total;
-            total += counts[l] as usize;
+        let mut next_code = [0u32; 16];
+        let mut code = 0u32;
+        for bits in 1..=15 {
+            code = (code + counts[bits - 1]) << 1;
+            next_code[bits] = code;
         }
-        let mut symbols = vec![0u16; total];
+
+        let mut primary = [0u32; PRIMARY_SIZE];
+        let mut secondary = Vec::new();
+        let mut sub_max = [0u8; PRIMARY_SIZE];
+
+        // First pass: assign canonical codes and find max length per primary prefix for long codes.
+        let mut codes: Vec<(u16, u8, u32)> = Vec::with_capacity(lengths.len());
         for (sym, &l) in lengths.iter().enumerate() {
-            if l > 0 {
-                let idx = offsets[l as usize];
-                symbols[idx] = sym as u16;
-                offsets[l as usize] += 1;
+            if l == 0 { continue; }
+            let c = next_code[l as usize];
+            next_code[l as usize] += 1;
+            let rev = reverse_bits(c, l as u32);
+            if (l as u32) <= PRIMARY_BITS {
+                let entry = ((sym as u32) << 8) | (l as u32);
+                let step = 1usize << l;
+                let mut idx = rev as usize;
+                while idx < PRIMARY_SIZE {
+                    primary[idx] = entry;
+                    idx += step;
+                }
+            } else {
+                let p = (rev as usize) & PRIMARY_MASK;
+                if l > sub_max[p] {
+                    sub_max[p] = l;
+                }
+                codes.push((sym as u16, l, rev));
             }
         }
-        if min_len > max_len { min_len = 1; }
-        Ok(Self { counts, symbols, min_len, max_len })
+
+        // Allocate secondary sub-tables for prefixes that have codes > PRIMARY_BITS.
+        for p in 0..PRIMARY_SIZE {
+            if sub_max[p] > 0 {
+                let sub_bits = (sub_max[p] as u32) - PRIMARY_BITS;
+                let sub_size = 1usize << sub_bits;
+                let off = secondary.len();
+                secondary.resize(off + sub_size, 0);
+                primary[p] = SUB_FLAG | ((off as u32) << 4) | sub_bits;
+            }
+        }
+
+        // Fill secondary sub-tables.
+        for (sym, l, rev) in codes {
+            let p = (rev as usize) & PRIMARY_MASK;
+            let meta = primary[p];
+            let off = ((meta & !SUB_FLAG) >> 4) as usize;
+            let sub_bits = meta & 0xF;
+            let sub_size = 1usize << sub_bits;
+            let rel_len = (l as u32) - PRIMARY_BITS;
+            let entry = ((sym as u32) << 8) | (l as u32);
+            let step = 1usize << rel_len;
+            let mut idx = (rev >> PRIMARY_BITS) as usize;
+            while idx < sub_size {
+                secondary[off + idx] = entry;
+                idx += step;
+            }
+        }
+
+        Ok(Self { primary, secondary, max_len })
     }
 
-    #[inline]
+    #[inline(always)]
     fn decode(&self, br: &mut BitReader<'_>) -> io::Result<u16> {
-        let mut code = 0i32;
-        let mut first = 0i32;
-        let mut index = 0i32;
-        for len in 1..=self.max_len as usize {
-            code |= br.read_bits(1)? as i32;
-            let count = self.counts[len] as i32;
-            if code - count < first {
-                return Ok(self.symbols[(index + (code - first)) as usize]);
-            }
-            index += count;
-            first += count;
-            first <<= 1;
-            code <<= 1;
+        let bits = br.peek_bits(self.max_len.min(15)) as usize;
+        let entry = self.primary[bits & PRIMARY_MASK];
+        if entry == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid huffman symbol"));
         }
-        let _ = self.min_len;
-        Err(io::Error::new(io::ErrorKind::InvalidData, "invalid huffman symbol"))
+        if entry & SUB_FLAG == 0 {
+            let len = entry & 0xFF;
+            br.consume(len)?;
+            Ok((entry >> 8) as u16)
+        } else {
+            let off = ((entry & !SUB_FLAG) >> 4) as usize;
+            let sub_bits = entry & 0xF;
+            let sub_idx = (bits >> PRIMARY_BITS) & ((1usize << sub_bits) - 1);
+            let sub = self.secondary[off + sub_idx];
+            if sub == 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid huffman symbol"));
+            }
+            let len = sub & 0xFF;
+            br.consume(len)?;
+            Ok((sub >> 8) as u16)
+        }
     }
 }
 
@@ -236,9 +329,20 @@ fn inflate_stream(br: &mut BitReader<'_>, out: &mut Vec<u8>) -> io::Result<()> {
                             return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid back-reference distance"));
                         }
                         let start = out.len() - dist;
-                        for k in 0..length {
-                            let b = out[start + (k % dist)];
-                            out.push(b);
+                        if dist >= length {
+                            let new_len = out.len() + length;
+                            out.reserve(length);
+                            unsafe {
+                                let p = out.as_mut_ptr();
+                                std::ptr::copy_nonoverlapping(p.add(start), p.add(out.len()), length);
+                                out.set_len(new_len);
+                            }
+                        } else {
+                            out.reserve(length);
+                            for k in 0..length {
+                                let b = out[start + k];
+                                out.push(b);
+                            }
                         }
                     } else {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid literal/length symbol"));

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::cli::SimdMode;
 use crate::overlap::{pairwise_anchors_from_minimizers, parallel_map, Overlap};
@@ -22,28 +22,83 @@ pub fn correct_reads(
     threads: usize,
     simd_mode: SimdMode,
 ) -> (Vec<Read>, CorrectionStats) {
-    let n = reads.len();
     let k = if is_nanopore { 12 } else { 13 };
     let w = 4;
-    let total_input_bp: u64 = reads.iter().map(|r| r.len() as u64).sum();
-    let max_partners = max_partners.min(20);
+    let max_partners = max_partners.clamp(8, 32);
+    polish_with_params(reads, reads, overlaps, k, w, 7, max_partners, 280, true, threads, simd_mode)
+}
 
-    // Precompute minimizers once per read in parallel (avoids O(partners) recomputation).
-    let all_mins: Vec<Vec<Minimizer>> = parallel_map(n, threads, |i| {
-        extract_minimizers(&reads[i].seq, k, w)
+/// Second-pass refinement over already-corrected reads using tighter anchors.
+pub fn refine_reads(
+    reads: &[Read],
+    overlaps: &[Overlap],
+    max_partners: usize,
+    threads: usize,
+    simd_mode: SimdMode,
+) -> (Vec<Read>, CorrectionStats) {
+    let max_partners = max_partners.clamp(8, 32);
+    polish_with_params(reads, reads, overlaps, 15, 5, 6, max_partners, 220, true, threads, simd_mode)
+}
+
+/// Polish assembled contigs by aligning reads (`ovl.b`) onto targets (`ovl.a`).
+pub fn polish_contigs(
+    contigs: &[Read],
+    reads: &[Read],
+    overlaps: &[Overlap],
+    threads: usize,
+    simd_mode: SimdMode,
+) -> (Vec<Read>, CorrectionStats) {
+    polish_with_params(contigs, reads, overlaps, 15, 5, 6, 400, 220, false, threads, simd_mode)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn polish_with_params(
+    targets: &[Read],
+    partners_pool: &[Read],
+    overlaps: &[Overlap],
+    k: usize,
+    w: usize,
+    diag_bin_shift: i32,
+    max_partners: usize,
+    max_gap: usize,
+    symmetric: bool,
+    threads: usize,
+    simd_mode: SimdMode,
+) -> (Vec<Read>, CorrectionStats) {
+    let nt = targets.len();
+    let np = partners_pool.len();
+    let total_input_bp: u64 = targets.iter().map(|r| r.len() as u64).sum();
+
+    let t_mins: Vec<Vec<Minimizer>> = parallel_map(nt, threads, |i| {
+        extract_minimizers(&targets[i].seq, k, w)
     });
+    let p_mins: Vec<Vec<Minimizer>> = if symmetric {
+        Vec::new()
+    } else {
+        parallel_map(np, threads, |i| {
+            extract_minimizers(&partners_pool[i].seq, k, w)
+        })
+    };
+    let p_mins_ref = if symmetric { &t_mins } else { &p_mins };
 
-    // Build symmetric adjacency lists of best partner overlaps per read.
-    let mut adj: Vec<Vec<Overlap>> = vec![Vec::new(); n];
+    let mut adj: Vec<Vec<Overlap>> = vec![Vec::new(); nt];
     for ovl in overlaps {
-        adj[ovl.a as usize].push(*ovl);
-        adj[ovl.b as usize].push(ovl.flipped());
+        let a = ovl.a as usize;
+        let b = ovl.b as usize;
+        if a < nt && b < np {
+            adj[a].push(*ovl);
+        }
+        if symmetric && b < nt && a < np {
+            adj[b].push(ovl.flipped());
+        }
     }
     for list in &mut adj {
         list.sort_unstable_by(|x, y| {
             y.num_anchors
                 .cmp(&x.num_anchors)
                 .then_with(|| y.overlap_len().cmp(&x.overlap_len()))
+                .then_with(|| x.b.cmp(&y.b))
+                .then_with(|| x.same_strand.cmp(&y.same_strand))
         });
         if list.len() > max_partners {
             list.truncate(max_partners);
@@ -52,33 +107,50 @@ pub fn correct_reads(
 
     let total_partners: usize = adj.iter().map(|v| v.len()).sum();
 
-    let corrected: Vec<Read> = parallel_map(n, threads, |i| {
-        let a = &reads[i];
+    let corrected: Vec<Read> = parallel_map(nt, threads, |i| {
+        let a = &targets[i];
         let partners = &adj[i];
         if partners.is_empty() {
             return a.clone();
         }
-        correct_single_read(a, &all_mins[i], reads, &all_mins, partners, k, simd_mode)
+        polish_single_target(
+            a,
+            &t_mins[i],
+            partners_pool,
+            p_mins_ref,
+            partners,
+            k,
+            diag_bin_shift,
+            max_gap,
+            simd_mode,
+        )
     });
 
     let total_output_bp: u64 = corrected.iter().map(|r| r.len() as u64).sum();
     let stats = CorrectionStats {
-        input_reads: n,
+        input_reads: nt,
         corrected_reads: corrected.len(),
         total_input_bp,
         total_output_bp,
-        avg_partners: if n > 0 { total_partners as f64 / n as f64 } else { 0.0 },
+        avg_partners: if nt > 0 {
+            total_partners as f64 / nt as f64
+        } else {
+            0.0
+        },
     };
     (corrected, stats)
 }
 
-fn correct_single_read(
+#[allow(clippy::too_many_arguments)]
+fn polish_single_target(
     a: &Read,
     a_mins: &[Minimizer],
     reads: &[Read],
     all_mins: &[Vec<Minimizer>],
     partners: &[Overlap],
     k: usize,
+    diag_bin_shift: i32,
+    max_gap: usize,
     simd_mode: SimdMode,
 ) -> Read {
     let alen = a.seq.len();
@@ -92,8 +164,10 @@ fn correct_single_read(
     }
 
     let mut ins_map: HashMap<usize, Vec<Vec<u8>>> = HashMap::new();
-    let mut dp_buf: Vec<i16> = Vec::with_capacity(225 * 225);
-    let mut bt_buf: Vec<u8> = Vec::with_capacity(225 * 225);
+    let cap = (max_gap + 5) * (max_gap + 5);
+    let mut dp_buf: Vec<i16> = Vec::with_capacity(cap.min(285 * 285));
+    let mut bt_buf: Vec<u8> = Vec::with_capacity(cap.min(285 * 285));
+    let mut ops_buf: Vec<(u8, usize, u8)> = Vec::with_capacity(max_gap * 2 + 32);
     let mut rc_buf: Vec<u8>;
 
     for ovl in partners {
@@ -105,7 +179,7 @@ fn correct_single_read(
             b.seq.len(),
             ovl.same_strand,
             k,
-            7,
+            diag_bin_shift,
         );
         if anchors.len() < 3 {
             continue;
@@ -116,6 +190,27 @@ fn correct_single_read(
             rc_buf = revcomp(simd_mode, &b.seq);
             &rc_buf
         };
+
+        // Left end extension before first anchor (helps read starts).
+        let (first_pa, first_pb) = anchors[0];
+        if first_pa > 0 && first_pb > 0 {
+            let ext = first_pa.min(first_pb).min(max_gap);
+            if ext > 0 {
+                let a_start = first_pa - ext;
+                let b_start = first_pb - ext;
+                align_gap_and_vote(
+                    a_start,
+                    &a.seq[a_start..first_pa],
+                    &b_ori[b_start..first_pb],
+                    &mut votes,
+                    &mut cov,
+                    &mut ins_map,
+                    &mut dp_buf,
+                    &mut bt_buf,
+                    &mut ops_buf,
+                );
+            }
+        }
 
         for idx in 0..anchors.len() {
             let (pa, pb) = anchors[idx];
@@ -144,7 +239,7 @@ fn correct_single_read(
             }
             if a_gap.len() == b_gap.len() {
                 let m = simd::count_matches_u8(simd_mode, a_gap, b_gap);
-                if m * 10 >= a_gap.len() * 7 || a_gap.len() > 260 {
+                if m * 10 >= a_gap.len() * 9 || a_gap.len() > max_gap {
                     for (o, &cb) in b_gap.iter().enumerate() {
                         if cb < 4 {
                             votes[a_gap_start + o][cb as usize] =
@@ -155,7 +250,7 @@ fn correct_single_read(
                     continue;
                 }
             }
-            if a_gap.len() > 220 || b_gap.len() > 220 {
+            if a_gap.len() > max_gap || b_gap.len() > max_gap {
                 continue;
             }
             align_gap_and_vote(
@@ -167,7 +262,29 @@ fn correct_single_read(
                 &mut ins_map,
                 &mut dp_buf,
                 &mut bt_buf,
+                &mut ops_buf,
             );
+        }
+
+        // Right end extension after last anchor (helps read ends).
+        let (last_pa, last_pb) = *anchors.last().unwrap();
+        let a_tail = last_pa + k;
+        let b_tail = last_pb + k;
+        if a_tail < alen && b_tail < b_ori.len() {
+            let ext = (alen - a_tail).min(b_ori.len() - b_tail).min(max_gap);
+            if ext > 0 {
+                align_gap_and_vote(
+                    a_tail,
+                    &a.seq[a_tail..a_tail + ext],
+                    &b_ori[b_tail..b_tail + ext],
+                    &mut votes,
+                    &mut cov,
+                    &mut ins_map,
+                    &mut dp_buf,
+                    &mut bt_buf,
+                    &mut ops_buf,
+                );
+            }
         }
     }
 
@@ -182,12 +299,13 @@ fn correct_single_read(
                 best_base = b;
             }
         }
-        if best_base == 4 && cov[j] >= 3 && best_cnt * 2 > cov[j] {
-            // drop base
-        } else if best_base < 4 {
-            out.push(best_base as u8);
-        } else {
-            out.push(a.seq[j]);
+        let drop_base = best_base == 4 && cov[j] >= 3 && best_cnt * 2 > cov[j];
+        if !drop_base {
+            if best_base < 4 {
+                out.push(best_base as u8);
+            } else {
+                out.push(a.seq[j]);
+            }
         }
 
         if let Some(ins_list) = ins_map.get(&j) {
@@ -206,7 +324,8 @@ fn correct_single_read(
     }
 }
 
-/// Small exact Needleman-Wunsch alignment for inter-anchor gaps (<= 220 bp) using reused buffers.
+/// Banded Needleman-Wunsch alignment for inter-anchor gaps with exact
+/// left-alignment normalization so homopolymer indels vote on the same column.
 #[allow(clippy::too_many_arguments)]
 fn align_gap_and_vote(
     a_offset: usize,
@@ -217,6 +336,7 @@ fn align_gap_and_vote(
     ins_map: &mut HashMap<usize, Vec<Vec<u8>>>,
     dp: &mut Vec<i16>,
     bt: &mut Vec<u8>,
+    ops: &mut Vec<(u8, usize, u8)>,
 ) {
     let n = a_gap.len();
     let m = b_gap.len();
@@ -236,7 +356,7 @@ fn align_gap_and_vote(
 
     let stride = m + 1;
     let total = (n + 1) * stride;
-    let band = ((n as isize - m as isize).unsigned_abs() + 14).min(n.max(m) + 1);
+    let band = ((n as isize - m as isize).unsigned_abs() + 16).min(n.max(m) + 1);
     dp.resize(total, -10000);
     bt.resize(total, 0);
     dp[0] = 0;
@@ -308,70 +428,154 @@ fn align_gap_and_vote(
         }
     }
 
-    // Traceback
+    // Traceback into ops: (kind: 0=match/sub, 1=del, 2=ins, a_idx, b_base).
+    ops.clear();
     let mut i = n;
     let mut j = m;
-    let mut cur_ins: Vec<u8> = Vec::new();
     while i > 0 || j > 0 {
         let dir = bt[i * stride + j];
         match dir {
             0 => {
-                if !cur_ins.is_empty() && i > 0 {
-                    cur_ins.reverse();
-                    if cur_ins.len() <= 20 {
-                        ins_map
-                            .entry(a_offset + i - 1)
-                            .or_default()
-                            .push(std::mem::take(&mut cur_ins));
-                    } else {
-                        cur_ins.clear();
-                    }
-                }
-                let cb = b_gap[j - 1];
-                if cb < 4 {
-                    votes[a_offset + i - 1][cb as usize] =
-                        votes[a_offset + i - 1][cb as usize].saturating_add(1);
-                    cov[a_offset + i - 1] = cov[a_offset + i - 1].saturating_add(1);
-                }
+                ops.push((0, i - 1, b_gap[j - 1]));
                 i -= 1;
                 j -= 1;
             }
             1 => {
-                if !cur_ins.is_empty() && i > 0 {
-                    cur_ins.reverse();
-                    if cur_ins.len() <= 20 {
-                        ins_map
-                            .entry(a_offset + i - 1)
-                            .or_default()
-                            .push(std::mem::take(&mut cur_ins));
-                    } else {
-                        cur_ins.clear();
-                    }
-                }
-                votes[a_offset + i - 1][4] = votes[a_offset + i - 1][4].saturating_add(1);
-                cov[a_offset + i - 1] = cov[a_offset + i - 1].saturating_add(1);
+                ops.push((1, i - 1, 4));
                 i -= 1;
             }
             _ => {
-                cur_ins.push(b_gap[j - 1]);
+                ops.push((2, i, b_gap[j - 1]));
                 j -= 1;
             }
         }
     }
-    if !cur_ins.is_empty() && a_offset > 0 && cur_ins.len() <= 20 {
-        cur_ins.reverse();
-        ins_map.entry(a_offset - 1).or_default().push(cur_ins);
+    ops.reverse();
+
+    // Left-normalize single-base and homopolymer indel runs so every partner
+    // read votes on the exact leftmost column of each homopolymer/repeat.
+    let len = ops.len();
+    let mut p = 0;
+    while p < len {
+        let kind = ops[p].0;
+        if kind == 0 {
+            p += 1;
+            continue;
+        }
+        let mut q = p + 1;
+        while q < len && ops[q].0 == kind {
+            q += 1;
+        }
+        if kind == 2 {
+            // Shift insertion run left while preceding match equals last inserted base.
+            let mut s = p;
+            let mut e = q;
+            while s > 0 && ops[s - 1].0 == 0 {
+                let prev_a = ops[s - 1].1;
+                let prev_b = ops[s - 1].2;
+                let last_ins_b = ops[e - 1].2;
+                if prev_b == a_gap[prev_a] && prev_b == last_ins_b {
+                    // Rotate: [M(prev_a, b), I(..., b)] -> [I(b, ...), M(prev_a, b)]
+                    let new_a_pos = prev_a;
+                    for t in (s..e).rev() {
+                        ops[t].2 = ops[t - 1].2;
+                        ops[t].1 = new_a_pos;
+                    }
+                    ops[s - 1] = (2, new_a_pos, last_ins_b);
+                    ops[e - 1] = (0, new_a_pos, last_ins_b);
+                    s -= 1;
+                    e -= 1;
+                } else {
+                    break;
+                }
+            }
+            p = q;
+        } else {
+            // Shift deletion run left while preceding match equals last deleted ref base.
+            let mut s = p;
+            let mut e = q;
+            while s > 0 && ops[s - 1].0 == 0 {
+                let prev_a = ops[s - 1].1;
+                let prev_b = ops[s - 1].2;
+                let last_del_a = ops[e - 1].1;
+                let del_base = a_gap[last_del_a];
+                if prev_b == a_gap[prev_a] && prev_b == del_base {
+                    ops[s - 1] = (1, prev_a, 4);
+                    ops[e - 1] = (0, last_del_a, del_base);
+                    s -= 1;
+                    e -= 1;
+                } else {
+                    break;
+                }
+            }
+            p = q;
+        }
     }
+
+    // Emit votes from left-normalized ops.
+    let mut cur_ins: Vec<u8> = Vec::new();
+    let mut ins_anchor: Option<usize> = None;
+    let flush_ins = |cur: &mut Vec<u8>, anchor: &mut Option<usize>, imap: &mut HashMap<usize, Vec<Vec<u8>>>| {
+        if !cur.is_empty() {
+            if cur.len() <= 20 {
+                if let Some(pos) = *anchor {
+                    imap.entry(pos).or_default().push(std::mem::take(cur));
+                } else {
+                    cur.clear();
+                }
+            } else {
+                cur.clear();
+            }
+        }
+        *anchor = None;
+    };
+
+    for &(kind, ai, bb) in ops.iter() {
+        match kind {
+            0 => {
+                flush_ins(&mut cur_ins, &mut ins_anchor, ins_map);
+                if bb < 4 {
+                    votes[a_offset + ai][bb as usize] =
+                        votes[a_offset + ai][bb as usize].saturating_add(1);
+                    cov[a_offset + ai] = cov[a_offset + ai].saturating_add(1);
+                }
+            }
+            1 => {
+                flush_ins(&mut cur_ins, &mut ins_anchor, ins_map);
+                votes[a_offset + ai][4] = votes[a_offset + ai][4].saturating_add(1);
+                cov[a_offset + ai] = cov[a_offset + ai].saturating_add(1);
+            }
+            _ => {
+                if cur_ins.is_empty() {
+                    let abs_pos = a_offset + ai;
+                    ins_anchor = if abs_pos > 0 { Some(abs_pos - 1) } else { None };
+                }
+                cur_ins.push(bb);
+            }
+        }
+    }
+    flush_ins(&mut cur_ins, &mut ins_anchor, ins_map);
 }
 
+/// Deterministic majority insertion vote using BTreeMap and canonical tie-break:
+/// higher count wins; ties break by shorter length then A < C < G < T lexicographically.
 fn majority_insertion(ins_list: &[Vec<u8>], min_support: usize) -> Option<Vec<u8>> {
-    let mut counts: HashMap<&[u8], usize> = HashMap::new();
-    let mut best: Option<(&[u8], usize)> = None;
+    let mut counts: BTreeMap<&[u8], usize> = BTreeMap::new();
     for ins in ins_list {
-        let c = counts.entry(ins.as_slice()).or_insert(0);
-        *c += 1;
-        if best.map_or(true, |(_, bc)| *c > bc) {
-            best = Some((ins.as_slice(), *c));
+        *counts.entry(ins.as_slice()).or_insert(0) += 1;
+    }
+    let mut best: Option<(&[u8], usize)> = None;
+    for (seq, cnt) in counts {
+        let better = match best {
+            None => true,
+            Some((bseq, bcnt)) => {
+                cnt > bcnt
+                    || (cnt == bcnt
+                        && (seq.len() < bseq.len() || (seq.len() == bseq.len() && seq < bseq)))
+            }
+        };
+        if better {
+            best = Some((seq, cnt));
         }
     }
     best.and_then(|(s, c)| {

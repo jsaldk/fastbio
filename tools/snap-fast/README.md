@@ -36,14 +36,23 @@ Measured on a 4.5 Mb synthetic bacterial genome with 100,000 150 bp reads (0.8% 
 
 ### CPU (AMD EPYC 7452, AVX2)
 
-| Workload | Stock SNAP 1.0beta.17 | `snap-fast` v0.2.0 | Speedup | Peak RSS (stock -> fast) |
-| --- | ---: | ---: | ---: | ---: |
-| `index` (16t) | 1.502 s | 0.763 s | **1.97x** | 150.6 MiB -> 241.0 MiB |
-| `single` (1t) | 1.395 s | 1.620 s | 0.86x | 129.0 MiB -> 112.0 MiB |
-| `single` (16t) | 0.326 s | 0.243 s | **1.34x** | 193.0 MiB -> 94.0 MiB |
-| `single` `.gz` (16t) | — | 0.513 s | — | 108.1 MiB |
-| `paired` (1t) | 3.261 s | 2.569 s | **1.27x** | 178.0 MiB -> 178.0 MiB |
-| `paired` (16t) | 0.557 s | 0.413 s | **1.35x** | 148.0 MiB -> 156.0 MiB |
+5x alternating median wall time (parentheses show min-max range):
+
+| Workload | Stock SNAP 1.0beta.17 | `snap-fast` v0.2.0 | `snap-fast` v0.3.0 | Speedup vs stock | Peak RSS (stock -> v0.3.0) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `index` (16t) | 1.502 s | 0.763 s | 0.763 s | **1.97x** | 150.6 MiB -> 241.0 MiB |
+| `single` (1t) | 0.897 s (0.700-1.016) | 1.100 s | 0.453 s (0.401-0.470) | **1.98x** | 128.0 MiB -> 80.0 MiB |
+| `single` (16t) | 0.276 s (0.260-0.298) | 0.160 s | 0.104 s (0.096-0.114) | **2.65x** | 192.0 MiB -> 87.9 MiB |
+| `single` `.gz` (16t) | — | 0.410 s | 0.171 s (0.165-0.175) | — | 104.1 MiB (2.40x vs v0.2.0) |
+| `paired` (1t) | 2.039 s (1.750-2.386) | 2.569 s | 0.844 s (0.764-1.242) | **2.41x** | 178.0 MiB -> 143.3 MiB |
+| `paired` (16t) | 0.382 s (0.351-0.405) | 0.290 s | 0.165 s (0.142-0.370) | **2.31x** | 147.0 MiB -> 136.8 MiB |
+
+Key v0.3.0 optimizations (all bit-exact against v0.2.0):
+- Exact single-word (`uint64_t`) banded semi-global Myers / Hyyrö (2003) edit-distance kernel with incremental sliding `peq[4]` bitmasks.
+- 256-byte LUT sequence encoding, single-pass dual-strand seed extraction, hoisted index slice probing, and `_mm_prefetch` MLP batching.
+- Pipelined ordered chunk writes via `Mutex` + `Condvar` overlapping disk I/O with alignment, direct `File` output (skipping redundant `BufWriter` copies), and libc AVX2 `memchr` newline scanning.
+- SIMD Hamming check and LUT reverse-complement formatting in SAM emission.
+- Two-level 10-bit canonical Huffman lookup table and `copy_nonoverlapping` back-reference copies in the pure-`std` gzip decoder.
 
 ### GPU (NVIDIA RTX A5000, opt-in `--device gpu`)
 
@@ -55,13 +64,12 @@ Measured on a 4.5 Mb synthetic bacterial genome with 100,000 150 bp reads (0.8% 
 
 - Single-end mapping rate: **100.00%** (stock: 100.00%), coordinate accuracy within 5 bp: **100.00%** (stock: 100.00%).
 - Paired-end mapping rate: **100.00%** (stock: 100.00%), proper-pair rate: **100.00%** (stock: 100.00%).
-- Bit-exact SAM SHA-256 (`1t == 16t`, `auto == scalar == avx2`, `plain == .gz`, `CPU == GPU`): `2f0f94878c8eaf83845707f566ef04c9dfb280ba655ee3e2b98032baa7828250`.
+- Bit-exact SAM SHA-256 (`1t == 16t`, `auto == scalar == avx2`, `plain == .gz`, `v0.2.0 == v0.3.0`): `2f0f94878c8eaf83845707f566ef04c9dfb280ba655ee3e2b98032baa7828250`.
 
 ## Known Limitations
 
 - The `index` format (`SNAPFAST` v2) is self-contained and not binary-compatible with stock SNAP index files.
-- On small 100k-read bacterial datasets, OS `mmap` page faults and file output flushing account for a large share of 16-thread wall time (~0.10–0.15 s).
-- Single-threaded `single` (`1.620 s` vs `1.395 s`) is slightly slower than stock SNAP on this fixture; `index` (1.97x), `single` 16t (1.34x), `paired` 1t (1.27x), and `paired` 16t (1.35x) are all faster than stock.
+- On small 100k-read bacterial datasets, OS `mmap` page faults and file output flushing account for a large share of 16-thread wall time (~0.04-0.06 s).
 
 ## Building
 

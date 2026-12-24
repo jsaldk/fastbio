@@ -65,6 +65,13 @@ extern "C" {
     fn snap_cuda_free();
     fn snap_mmap_ro(path: *const c_char, out_len: *mut usize) -> *const u8;
     fn snap_munmap(ptr: *const u8, len: usize);
+    fn snap_find_byte(ptr: *const u8, len: usize, needle: u8) -> usize;
+}
+
+#[inline(always)]
+pub fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
+    let idx = unsafe { snap_find_byte(haystack.as_ptr(), haystack.len(), needle) };
+    if idx < haystack.len() { Some(idx) } else { None }
 }
 
 pub struct MmapFile {

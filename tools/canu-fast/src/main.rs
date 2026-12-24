@@ -14,7 +14,7 @@ fn main() {
 
     if cfg.show_version {
         println!(
-            "canu-fast v0.1.0 (Canu v1.4 compatible clean-room Rust + C11 SIMD + CUDA drop-in)"
+            "canu-fast v0.2.0 (Canu v1.4 compatible clean-room Rust + C11 SIMD + CUDA drop-in)"
         );
         return;
     }

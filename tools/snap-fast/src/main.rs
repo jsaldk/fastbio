@@ -52,17 +52,17 @@ impl InputBytes {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn read_line_slice<'a>(data: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
     if *pos >= data.len() {
         return None;
     }
     let start = *pos;
-    let rel = data[start..].iter().position(|&b| b == b'\n');
+    let rel = simd::find_byte(&data[start..], b'\n');
     let end = match rel {
         Some(r) => {
             *pos = start + r + 1;
-            if r > 0 && data[start + r - 1] == b'\r' {
+            if r > 0 && unsafe { *data.get_unchecked(start + r - 1) } == b'\r' {
                 start + r - 1
             } else {
                 start + r
@@ -77,7 +77,7 @@ fn read_line_slice<'a>(data: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
             }
         }
     };
-    Some(&data[start..end])
+    Some(unsafe { data.get_unchecked(start..end) })
 }
 
 #[inline]
@@ -224,9 +224,9 @@ fn extract_rg_id(rg: Option<&str>) -> Option<String> {
     }
 }
 
-fn open_output(path: Option<&Path>) -> io::Result<Box<dyn Write>> {
+fn open_output(path: Option<&Path>) -> io::Result<Box<dyn Write + Send>> {
     match path {
-        Some(p) => Ok(Box::new(BufWriter::with_capacity(8 << 20, File::create(p)?))),
+        Some(p) => Ok(Box::new(File::create(p)?)),
         None => Ok(Box::new(BufWriter::with_capacity(2 << 20, io::stdout()))),
     }
 }
@@ -337,64 +337,104 @@ fn run_single(args: AlignArgs, cmd_line: &str) -> Result<(), String> {
                 }
                 out.write_all(&sam_buf).map_err(|e| format!("write error: {e}"))?;
             }
-        } else {
-            let n_workers = args.threads.min(chunks.len()).max(1);
-            let next_idx = AtomicUsize::new(0);
-            let results: Vec<(Vec<u8>, u64, u64)> = {
-                let mut slots: Vec<Option<(Vec<u8>, u64, u64)>> = (0..chunks.len()).map(|_| None).collect();
-                let chunk_refs: Vec<std::sync::Mutex<Option<(Vec<u8>, u64, u64)>>> =
-                    (0..chunks.len()).map(|_| std::sync::Mutex::new(None)).collect();
-                thread::scope(|scope| {
-                    let handles: Vec<_> = (0..n_workers)
-                        .map(|_| {
-                            let idx_ref = &idx;
-                            let args_ref = &args;
-                            let chunks_ref = &chunks;
-                            let next_ref = &next_idx;
-                            let out_slots = &chunk_refs;
-                            scope.spawn(move || {
-                                let mut ws = WorkerScratch::new();
-                                loop {
-                                    let ci = next_ref.fetch_add(1, Ordering::Relaxed);
-                                    if ci >= chunks_ref.len() {
-                                        break;
-                                    }
-                                    let (s, e) = chunks_ref[ci];
-                                    let mut pos = s;
-                                    let mut sam_buf = Vec::with_capacity((e - s).saturating_mul(2));
-                                    let mut nr = 0u64;
-                                    let mut nm = 0u64;
-                                    while pos < e {
-                                        let Some(rec) = next_fastq_slice(data, &mut pos) else { break; };
-                                        nr += 1;
-                                        encode_read(rec.seq, &mut ws.enc, &mut ws.enc_rc);
-                                        let res = align_encoded_cpu(
-                                            idx_ref, &ws.enc, &ws.enc_rc, args_ref,
-                                            &mut ws.counts, &mut ws.cands, &mut ws.dists,
-                                        );
-                                        if res.best.is_some() { nm += 1; }
-                                        emit_single_bytes(
-                                            &mut sam_buf, idx_ref, &rec, &ws.enc, &ws.enc_rc,
-                                            &res, args_ref, rg_bytes, &mut ws.cigar1,
-                                        );
-                                    }
-                                    *out_slots[ci].lock().unwrap() = Some((sam_buf, nr, nm));
-                                }
-                            })
-                        })
-                        .collect();
-                    for h in handles { h.join().unwrap(); }
-                });
-                for (i, m) in chunk_refs.into_iter().enumerate() {
-                    slots[i] = m.into_inner().unwrap();
+        } else if args.threads <= 1 || chunks.len() == 1 {
+            let mut ws = WorkerScratch::new();
+            let mut sam_buf = Vec::with_capacity(512 << 10);
+            for &(s, e) in &chunks {
+                let mut pos = s;
+                while pos < e {
+                    let Some(rec) = next_fastq_slice(data, &mut pos) else { break; };
+                    total_reads += 1;
+                    encode_read(rec.seq, &mut ws.enc, &mut ws.enc_rc);
+                    let res = align_encoded_cpu(&idx, &ws.enc, &ws.enc_rc, &args, &mut ws.counts, &mut ws.cands, &mut ws.dists);
+                    if res.best.is_some() { total_mapped += 1; }
+                    emit_single_bytes(&mut sam_buf, &idx, &rec, &ws.enc, &ws.enc_rc, &res, &args, rg_bytes, &mut ws.cigar1);
+                    if sam_buf.len() >= (256 << 10) {
+                        out.write_all(&sam_buf).map_err(|e| format!("write error: {e}"))?;
+                        sam_buf.clear();
+                    }
                 }
-                slots.into_iter().flatten().collect()
-            };
+            }
+            if !sam_buf.is_empty() {
+                out.write_all(&sam_buf).map_err(|e| format!("write error: {e}"))?;
+            }
+        } else {
+            let n_chunks = chunks.len();
+            let n_workers = args.threads.min(n_chunks).max(1);
+            let next_idx = AtomicUsize::new(0);
+            let ready_state: (std::sync::Mutex<Vec<Option<(Vec<u8>, u64, u64)>>>, std::sync::Condvar) = (
+                std::sync::Mutex::new((0..n_chunks).map(|_| None).collect()),
+                std::sync::Condvar::new(),
+            );
+            let mut wr_err: Option<String> = None;
 
-            for (buf, nr, nm) in results {
-                total_reads += nr;
-                total_mapped += nm;
-                out.write_all(&buf).map_err(|e| format!("write error: {e}"))?;
+            thread::scope(|scope| {
+                let handles: Vec<_> = (0..n_workers)
+                    .map(|_| {
+                        let idx_ref = &idx;
+                        let args_ref = &args;
+                        let chunks_ref = &chunks;
+                        let next_ref = &next_idx;
+                        let ready_ref = &ready_state;
+                        scope.spawn(move || {
+                            let mut ws = WorkerScratch::new();
+                            loop {
+                                let ci = next_ref.fetch_add(1, Ordering::Relaxed);
+                                if ci >= chunks_ref.len() {
+                                    break;
+                                }
+                                let (s, e) = chunks_ref[ci];
+                                let mut pos = s;
+                                let mut sam_buf = Vec::with_capacity((e - s).saturating_mul(2));
+                                let mut nr = 0u64;
+                                let mut nm = 0u64;
+                                while pos < e {
+                                    let Some(rec) = next_fastq_slice(data, &mut pos) else { break; };
+                                    nr += 1;
+                                    encode_read(rec.seq, &mut ws.enc, &mut ws.enc_rc);
+                                    let res = align_encoded_cpu(
+                                        idx_ref, &ws.enc, &ws.enc_rc, args_ref,
+                                        &mut ws.counts, &mut ws.cands, &mut ws.dists,
+                                    );
+                                    if res.best.is_some() { nm += 1; }
+                                    emit_single_bytes(
+                                        &mut sam_buf, idx_ref, &rec, &ws.enc, &ws.enc_rc,
+                                        &res, args_ref, rg_bytes, &mut ws.cigar1,
+                                    );
+                                }
+                                let (lock, cvar) = ready_ref;
+                                {
+                                    let mut guard = lock.lock().unwrap();
+                                    guard[ci] = Some((sam_buf, nr, nm));
+                                }
+                                cvar.notify_one();
+                            }
+                        })
+                    })
+                    .collect();
+
+                // Pipeline ordered chunk writes while workers are still running.
+                let (lock, cvar) = &ready_state;
+                for ci in 0..n_chunks {
+                    let (buf, nr, nm) = {
+                        let mut guard = lock.lock().unwrap();
+                        while guard[ci].is_none() {
+                            guard = cvar.wait(guard).unwrap();
+                        }
+                        guard[ci].take().unwrap()
+                    };
+                    total_reads += nr;
+                    total_mapped += nm;
+                    if wr_err.is_none() {
+                        if let Err(e) = out.write_all(&buf) {
+                            wr_err = Some(format!("write error: {e}"));
+                        }
+                    }
+                }
+                for h in handles { h.join().unwrap(); }
+            });
+            if let Some(e) = wr_err {
+                return Err(e);
             }
         }
     }
@@ -450,8 +490,6 @@ fn run_paired(args: AlignArgs, cmd_line: &str) -> Result<(), String> {
     if n_chunks > 0 {
         let n_workers = if use_gpu { 1 } else { args.threads.min(n_chunks).max(1) };
         let next_idx = AtomicUsize::new(0);
-        let chunk_slots: Vec<std::sync::Mutex<Option<(Vec<u8>, u64, u64)>>> =
-            (0..n_chunks).map(|_| std::sync::Mutex::new(None)).collect();
 
         if use_gpu {
             let mut ws = WorkerScratch::new();
@@ -489,6 +527,11 @@ fn run_paired(args: AlignArgs, cmd_line: &str) -> Result<(), String> {
                 out.write_all(&sam_buf).map_err(|e| format!("write error: {e}"))?;
             }
         } else {
+            let ready_state: (std::sync::Mutex<Vec<Option<(Vec<u8>, u64, u64)>>>, std::sync::Condvar) = (
+                std::sync::Mutex::new((0..n_chunks).map(|_| None).collect()),
+                std::sync::Condvar::new(),
+            );
+            let mut wr_err: Option<String> = None;
             thread::scope(|scope| {
                 let handles: Vec<_> = (0..n_workers)
                     .map(|_| {
@@ -497,7 +540,7 @@ fn run_paired(args: AlignArgs, cmd_line: &str) -> Result<(), String> {
                         let c1_ref = &c1;
                         let c2_ref = &c2;
                         let next_ref = &next_idx;
-                        let out_slots = &chunk_slots;
+                        let ready_ref = &ready_state;
                         scope.spawn(move || {
                             let mut ws = WorkerScratch::new();
                             loop {
@@ -532,19 +575,38 @@ fn run_paired(args: AlignArgs, cmd_line: &str) -> Result<(), String> {
                                         &mut ws.cigar1, &mut ws.cigar2,
                                     );
                                 }
-                                *out_slots[ci].lock().unwrap() = Some((sam_buf, np, nm));
+                                let (lock, cvar) = ready_ref;
+                                {
+                                    let mut guard = lock.lock().unwrap();
+                                    guard[ci] = Some((sam_buf, np, nm));
+                                }
+                                cvar.notify_one();
                             }
                         })
                     })
                     .collect();
-                for h in handles { h.join().unwrap(); }
-            });
-            for slot in chunk_slots {
-                if let Some((buf, np, nm)) = slot.into_inner().unwrap() {
+
+                let (lock, cvar) = &ready_state;
+                for ci in 0..n_chunks {
+                    let (buf, np, nm) = {
+                        let mut guard = lock.lock().unwrap();
+                        while guard[ci].is_none() {
+                            guard = cvar.wait(guard).unwrap();
+                        }
+                        guard[ci].take().unwrap()
+                    };
                     total_pairs += np;
                     mapped_reads += nm;
-                    out.write_all(&buf).map_err(|e| format!("write error: {e}"))?;
+                    if wr_err.is_none() {
+                        if let Err(e) = out.write_all(&buf) {
+                            wr_err = Some(format!("write error: {e}"));
+                        }
+                    }
                 }
+                for h in handles { h.join().unwrap(); }
+            });
+            if let Some(e) = wr_err {
+                return Err(e);
             }
         }
     }

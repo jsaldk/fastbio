@@ -1364,10 +1364,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/canu-fast/README.md">canu-fast</a></b><br><sub>Canu v1.4 · <a href="https://github.com/marbl/canu">Code</a> · <a href="https://doi.org/10.1101/gr.215087.116">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-19-5-28-5x.svg" alt="19.5-28.5x"><br><sub>28.5× 16t / 19.5× 8t (<code>pb500k</code> 25×)</sub></td>
-      <td><sub>283.17s → <b>9.94s</b> (16t) · <b>14.50s</b> (8t)</sub></td>
-      <td><sub>2.01G → <b>459M</b> RAM (0 VRAM)</sub></td>
-      <td><sub>12 contigs · N50 159,607 · 4/4 SIMD exact</sub></td>
+      <td><img height="20" src="assets/badges/cpu-15-1-23-2x.svg" alt="15.1-23.2x"><br><sub>23.2× 16t / 15.1× 8t (<code>pb500k</code>, 0.001% est. err)</sub></td>
+      <td><sub>283.17s → <b>12.22s</b> (16t) · <b>18.79s</b> (8t)</sub></td>
+      <td><sub>2.01G → <b>457M</b> RAM (0 VRAM)</sub></td>
+      <td><sub>5 ctgs 510k · k21 J=0.9975 · corr 0.943</sub></td>
     </tr>
     <tr>
       <td><sub>🟠 <b>GPU</b></sub></td>
@@ -1424,9 +1424,9 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/snap-fast/README.md">snap-fast</a></b><br><sub>SNAP v1.0beta.17 · <a href="https://github.com/amplab/snap">Code</a> · <a href="https://arxiv.org/abs/1111.5572">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-1-3-2-0x.svg" alt="1.3-2.0x"><br><sub>1.97× <code>index</code> · 1.34× SE · 1.35× PE (16t, <code>mmap</code>)</sub></td>
-      <td><sub>1.50s → <b>0.76s</b> · 0.33s → <b>0.24s</b> (SE)</sub></td>
-      <td><sub>193M → <b>94M</b> RAM (0 VRAM)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-2-0-2-7x.svg" alt="2.0-2.7x"><br><sub>2.65× SE 16t (1.98× 1t) · 2.41× PE 1t · 2.31× PE 16t</sub></td>
+      <td><sub>0.28s → <b>0.10s</b> (SE) · 0.38s → <b>0.17s</b> (PE)</sub></td>
+      <td><sub>192M → <b>88M</b> RAM (0 VRAM)</sub></td>
       <td><sub>100.00% SE/PE mapped · acc@5bp=100.00%</sub></td>
     </tr>
     <tr>

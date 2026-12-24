@@ -138,7 +138,7 @@ pub fn parse_genome_size(raw: &str) -> Result<u64, String> {
 }
 
 pub fn usage() -> &'static str {
-    "canu-fast v0.1.0 (Canu v1.4 clean-room compatible drop-in)
+    "canu-fast v0.2.0 (Canu v1.4 clean-room compatible drop-in)
 
 usage: canu-fast [-correct | -trim | -assemble | -trim-assemble] \\
                  -p <assembly-prefix> \\

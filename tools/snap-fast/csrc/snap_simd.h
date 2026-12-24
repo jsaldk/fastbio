@@ -91,6 +91,9 @@ void snap_cuda_free(void);
 const uint8_t *snap_mmap_ro(const char *path, size_t *out_len);
 void snap_munmap(const uint8_t *ptr, size_t len);
 
+/* Fast libc AVX2-dispatched memchr wrapper for newline scanning. */
+size_t snap_find_byte(const uint8_t *ptr, size_t len, uint8_t needle);
+
 /* Internal shared helper taking precomputed centered Hamming distance. */
 uint32_t snap_banded_scalar_with_hd(const uint8_t *ref, size_t ref_len,
                                     const uint8_t *read, size_t read_len,

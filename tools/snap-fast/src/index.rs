@@ -98,13 +98,9 @@ impl GenomeIndex {
         }
     }
 
-    #[inline]
-    pub fn lookup(&self, key: u64) -> SeedHits<'_> {
-        let slots = self.slots();
+    #[inline(always)]
+    pub fn lookup_raw<'a>(slots: &'a [u64], overflow: &'a [u32], mut idx: usize, tag: u32) -> SeedHits<'a> {
         let n = slots.len();
-        let h = hash_seed(key);
-        let tag = (h >> 32) as u32;
-        let mut idx = fastrange(h, n);
         loop {
             let s = unsafe { *slots.get_unchecked(idx) };
             if s == EMPTY_SLOT {
@@ -115,10 +111,9 @@ impl GenomeIndex {
                 if low & OVERFLOW_BIT == 0 {
                     return SeedHits::Single(low as u64);
                 } else {
-                    let ov = self.overflow();
                     let off = (low & VAL_MASK) as usize;
-                    let cnt = ov[off] as usize;
-                    return SeedHits::Multi(&ov[off + 1..off + 1 + cnt]);
+                    let cnt = unsafe { *overflow.get_unchecked(off) } as usize;
+                    return SeedHits::Multi(unsafe { overflow.get_unchecked(off + 1..off + 1 + cnt) });
                 }
             }
             idx += 1;
@@ -126,6 +121,15 @@ impl GenomeIndex {
                 idx = 0;
             }
         }
+    }
+
+    #[inline]
+    pub fn lookup(&self, key: u64) -> SeedHits<'_> {
+        let slots = self.slots();
+        let h = hash_seed(key);
+        let tag = (h >> 32) as u32;
+        let idx = fastrange(h, slots.len());
+        Self::lookup_raw(slots, self.overflow(), idx, tag)
     }
 
     #[inline]

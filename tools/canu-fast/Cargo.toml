@@ -1,6 +1,6 @@
 [package]
 name = "canu-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Clean-room MIT pure-std Rust + C11 AVX-512/AVX2/scalar + optional dual CUDA 13/12 native drop-in replacement for the core Canu v1.4 long-read assembly pipeline"
 license = "MIT"

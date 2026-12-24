@@ -1,5 +1,7 @@
 use crate::cli::VERSION;
 use crate::index::GenomeIndex;
+use crate::seqio::COMP_ASCII;
+use crate::simd;
 use std::cell::RefCell;
 
 thread_local! {
@@ -74,16 +76,8 @@ pub fn build_cigar_into(
         let off = max_dist as usize;
         let sub = &ref_win[off..off + rlen];
         let limit = known_dist.unwrap_or(1);
-        let mut nm = 0u32;
-        for i in 0..rlen {
-            if sub[i] != read[i] || sub[i] >= 4 || read[i] >= 4 {
-                nm += 1;
-                if nm > limit {
-                    break;
-                }
-            }
-        }
-        if nm <= 1 || (known_dist.is_some() && nm == known_dist.unwrap()) {
+        let nm = simd::hamming_capped(sub, read, limit);
+        if nm <= 1 {
             if !use_eq_x {
                 push_u64(cigar_out, rlen as u64);
                 cigar_out.push(b'M');
@@ -94,6 +88,17 @@ pub fn build_cigar_into(
                 write_eq_x_hamming(cigar_out, sub, read);
             }
             return (off, nm);
+        }
+        if let Some(kd) = known_dist {
+            if nm == kd {
+                if !use_eq_x {
+                    push_u64(cigar_out, rlen as u64);
+                    cigar_out.push(b'M');
+                } else {
+                    write_eq_x_hamming(cigar_out, sub, read);
+                }
+                return (off, nm);
+            }
         }
     }
 
@@ -121,40 +126,46 @@ pub fn build_cigar_into(
             dp.resize(needed, inf);
             bt.resize(needed, 0);
         }
-        let dp = &mut dp[..needed];
-        let bt = &mut bt[..needed];
+        unsafe {
+            let dpp = dp.as_mut_ptr();
+            let btp = bt.as_mut_ptr();
+            let rp = read.as_ptr();
+            let gp = bref.as_ptr();
 
-        for j in 0..=bw {
-            dp[j] = if j <= free_start { 0 } else { inf };
-        }
+            for j in 0..=bw {
+                *dpp.add(j) = if j <= free_start { 0 } else { inf };
+            }
 
-        for i in 1..=rlen {
-            let r = read[i - 1];
-            let row_off = i * cols;
-            let prev_off = (i - 1) * cols;
-            dp[row_off] = (i as u16).min(inf);
-            bt[row_off] = 2;
-            let j_lo = i;
-            let j_hi = (i + 2 * eff_max).min(bw);
-            if j_lo > 1 {
-                dp[row_off + j_lo - 1] = inf;
-            }
-            dp[prev_off + j_hi] = if i == 1 && j_hi <= free_start { 0 } else { inf };
-            if j_hi < bw {
-                dp[prev_off + j_hi + 1] = inf;
-            }
-            for j in j_lo..=j_hi {
-                let g = bref[j - 1];
-                let cost = if r != g || r >= 4 || g >= 4 { 1u16 } else { 0u16 };
-                let sub = dp[prev_off + j - 1].saturating_add(cost);
-                let up = dp[prev_off + j].saturating_add(1);
-                let left = dp[row_off + j - 1].saturating_add(1);
-                let mut best = sub;
-                let mut op = 1u8;
-                if up < best { best = up; op = 2; }
-                if left < best { best = left; op = 3; }
-                dp[row_off + j] = best.min(inf);
-                bt[row_off + j] = op;
+            let two_eff = 2 * eff_max;
+            for i in 1..=rlen {
+                let r = *rp.add(i - 1);
+                let row_off = i * cols;
+                let prev_off = (i - 1) * cols;
+                *dpp.add(row_off) = (i as u16).min(inf);
+                *btp.add(row_off) = 2;
+                let j_lo = i;
+                let j_hi = (i + two_eff).min(bw);
+                if j_lo > 1 {
+                    *dpp.add(row_off + j_lo - 1) = inf;
+                }
+                *dpp.add(prev_off + j_hi) = if i == 1 && j_hi <= free_start { 0 } else { inf };
+                if j_hi < bw {
+                    *dpp.add(prev_off + j_hi + 1) = inf;
+                }
+                let r_bad = r >= 4;
+                for j in j_lo..=j_hi {
+                    let g = *gp.add(j - 1);
+                    let cost = if r != g || r_bad || g >= 4 { 1u16 } else { 0u16 };
+                    let sub = *dpp.add(prev_off + j - 1) + cost;
+                    let up = *dpp.add(prev_off + j) + 1;
+                    let left = *dpp.add(row_off + j - 1) + 1;
+                    let mut best = sub;
+                    let mut op = 1u8;
+                    if up < best { best = up; op = 2; }
+                    if left < best { best = left; op = 3; }
+                    *dpp.add(row_off + j) = best.min(inf);
+                    *btp.add(row_off + j) = op;
+                }
             }
         }
 
@@ -269,15 +280,29 @@ pub fn write_sam_line_bytes(
         out.extend_from_slice(seq);
         out.push(b'\t');
         out.extend_from_slice(qual);
+    } else if seq.len() <= 256 && qual.len() == seq.len() {
+        let n = seq.len();
+        let mut sbuf = [0u8; 256];
+        let mut qbuf = [0u8; 256];
+        unsafe {
+            let lut = COMP_ASCII.as_ptr();
+            let sp = seq.as_ptr();
+            let qp = qual.as_ptr();
+            let sb = sbuf.as_mut_ptr();
+            let qb = qbuf.as_mut_ptr();
+            for i in 0..n {
+                let j = n - 1 - i;
+                *sb.add(j) = *lut.add(*sp.add(i) as usize);
+                *qb.add(j) = *qp.add(i);
+            }
+        }
+        out.extend_from_slice(&sbuf[..n]);
+        out.push(b'\t');
+        out.extend_from_slice(&qbuf[..n]);
     } else {
+        out.reserve(seq.len() + qual.len() + 1);
         for &b in seq.iter().rev() {
-            out.push(match b {
-                b'A' | b'a' => b'T',
-                b'C' | b'c' => b'G',
-                b'G' | b'g' => b'C',
-                b'T' | b't' => b'A',
-                _ => b'N',
-            });
+            out.push(COMP_ASCII[b as usize]);
         }
         out.push(b'\t');
         for &q in qual.iter().rev() {

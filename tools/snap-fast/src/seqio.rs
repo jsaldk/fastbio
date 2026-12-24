@@ -3,15 +3,27 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Cursor, Read};
 use std::path::Path;
 
-#[inline]
+pub const BASE_TO_CODE: [u8; 256] = {
+    let mut t = [4u8; 256];
+    t[b'A' as usize] = 0; t[b'a' as usize] = 0;
+    t[b'C' as usize] = 1; t[b'c' as usize] = 1;
+    t[b'G' as usize] = 2; t[b'g' as usize] = 2;
+    t[b'T' as usize] = 3; t[b't' as usize] = 3;
+    t
+};
+
+pub const COMP_ASCII: [u8; 256] = {
+    let mut t = [b'N'; 256];
+    t[b'A' as usize] = b'T'; t[b'a' as usize] = b'T';
+    t[b'C' as usize] = b'G'; t[b'c' as usize] = b'G';
+    t[b'G' as usize] = b'C'; t[b'g' as usize] = b'C';
+    t[b'T' as usize] = b'A'; t[b't' as usize] = b'A';
+    t
+};
+
+#[inline(always)]
 pub fn base_to_code(b: u8) -> u8 {
-    match b {
-        b'A' | b'a' => 0,
-        b'C' | b'c' => 1,
-        b'G' | b'g' => 2,
-        b'T' | b't' => 3,
-        _ => 4,
-    }
+    BASE_TO_CODE[b as usize]
 }
 
 #[inline]

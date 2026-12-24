@@ -1,7 +1,7 @@
 use crate::simd::{DeviceMode, SimdMode};
 use std::path::PathBuf;
 
-pub const VERSION: &str = "0.2.0";
+pub const VERSION: &str = "0.3.0";
 
 pub enum Command {
     Index(IndexArgs),
