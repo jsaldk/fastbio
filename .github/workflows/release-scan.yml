@@ -34,7 +34,7 @@ jobs:
             TAG=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
           fi
           [[ "$TAG" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]]
-          echo "## [FastBio $TAG]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG)" >> "$GITHUB_STEP_SUMMARY"
+          echo "## [FastBio $TAG]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG)" | tee -a "$GITHUB_STEP_SUMMARY"
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" --dir downloads
 
       - name: Verify the complete archive set against SHA256SUMS
@@ -71,7 +71,9 @@ jobs:
           sudo apt-get -qq update
           sudo apt-get -y --no-install-recommends install clamav clamav-freshclam
           sudo systemctl stop clamav-freshclam
-          sudo freshclam --stdout
+          # This job runs clamscan directly. There is no clamd service to notify.
+          sudo sed '/^NotifyClamd[[:space:]]/d' /etc/clamav/freshclam.conf > "$RUNNER_TEMP/scan.conf"
+          sudo freshclam --config-file="$RUNNER_TEMP/scan.conf" --stdout
           clamscan --version | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Scan release archives and their contents
