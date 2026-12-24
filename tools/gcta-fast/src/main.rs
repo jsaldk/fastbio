@@ -16,7 +16,7 @@ use std::env;
 use std::process;
 use std::time::Instant;
 
-const VERSION: &str = "0.1.0";
+const VERSION: &str = "0.2.0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeviceMode {
@@ -346,7 +346,7 @@ fn run(cli: &Cli) -> Result<(), String> {
             .as_ref()
             .ok_or_else(|| "missing --grm (or --make-grm) for --pca".to_string())?;
         let t_pca = Instant::now();
-        run_pca(g, k, out_prefix)?;
+        run_pca(g, k, out_prefix, cli.thread_num, active_simd)?;
         eprintln!(
             "PCA ({} PCs) completed in {:.3} sec -> [{}.eigenval], [{}.eigenvec].",
             k.min(g.n),

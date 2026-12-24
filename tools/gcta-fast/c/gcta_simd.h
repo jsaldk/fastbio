@@ -61,6 +61,55 @@ void gcta_gemm_nt_f64(
     int simd_level
 );
 
+/* Compute y[i] = dot_8lane(A[i*lda .. i*lda + k], x[0..k]) for i in [0, m_rows).
+ * k MUST be a multiple of 8 (zero-padded by caller).
+ */
+void gcta_gemv_f64(
+    const double *a,
+    size_t lda,
+    const double *x,
+    size_t m_rows,
+    size_t k,
+    double *y,
+    int simd_level
+);
+
+/* Exact 8-lane-style IEEE-754 dot product for arbitrary length n (no FMA contraction). */
+double gcta_dot_f64_len(const double *a, const double *b, size_t n, int simd_level);
+
+/* Compute y[k] += alpha * x[k] for k in [0, n) (no FMA contraction). */
+void gcta_axpy_f64(double alpha, const double *x, double *y, size_t n, int simd_level);
+
+/* Symmetric rank-2 row update for rows i in [r0, r1), columns k in [0, len):
+ *   z[i*ldz + k] -= u[i] * e[k] + e[i] * u[k]
+ * (no FMA contraction).
+ */
+void gcta_syr2_sym_rows_f64(
+    double *z,
+    size_t ldz,
+    const double *u,
+    const double *e,
+    size_t r0,
+    size_t r1,
+    size_t len,
+    int simd_level
+);
+
+/* In-place contiguous Givens rotation of two vectors of length n:
+ *   f = r0[k]; t = r1[k];
+ *   r0[k] = c * f - s * t;
+ *   r1[k] = s * f + c * t;
+ * (no FMA contraction).
+ */
+void gcta_givens_pair_f64(
+    double *r0,
+    double *r1,
+    size_t n,
+    double c,
+    double s,
+    int simd_level
+);
+
 #ifdef __cplusplus
 }
 #endif

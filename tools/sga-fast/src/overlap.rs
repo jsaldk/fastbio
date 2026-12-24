@@ -2,7 +2,7 @@ use crate::gpu::{GpuCtx, GpuOverlapEdge};
 use crate::gzip;
 use crate::seqio;
 use crate::simd;
-use std::fmt::Write as FmtWrite;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub struct OverlapOpts {
     pub reads_file: String,
@@ -31,6 +31,7 @@ impl Default for OverlapOpts {
 }
 
 pub const ROLL_BASE: u64 = 131u64;
+const EDGE_CHUNK_SIZE: usize = 32_768;
 
 #[inline]
 pub fn roll_pow(m: usize) -> u64 {
@@ -183,7 +184,6 @@ fn find_exact_overlaps_cpu(
                     if q_fwd.len() < m {
                         continue;
                     }
-                    // Pass 1: fwd(q) suffix -> fwd(t) prefix (ori=0) and fwd(q) suffix -> rc(t) prefix (ori=1, 3'-3')
                     let q_len = q_fwd.len();
                     let mut h = hash_prefix(q_fwd, m);
                     let mut bad_n = 0usize;
@@ -247,7 +247,6 @@ fn find_exact_overlaps_cpu(
                         }
                     }
 
-                    // Pass 2: rc(q) suffix -> fwd(t) prefix (5'-5' overlap, ori=2 internally)
                     let q_rc = flat.slice(q_idx + n);
                     let mut h = hash_prefix(q_rc, m);
                     let mut bad_n = 0usize;
@@ -279,7 +278,7 @@ fn find_exact_overlaps_cpu(
                                         q_idx: q_idx as u32,
                                         t_idx: t_raw as u32,
                                         s1: s1 as u32,
-                                        ori: 2, // 5'-5' inverted overlap
+                                        ori: 2,
                                         len: ov_len as u32,
                                         _pad: 0,
                                     });
@@ -302,6 +301,9 @@ fn find_exact_overlaps_cpu(
                         }
                     }
                 }
+                edges.sort_unstable_by_key(|e| {
+                    (e.q_idx, e.t_idx, e.ori, e.s1, std::cmp::Reverse(e.len))
+                });
                 edges
             }));
         }
@@ -316,6 +318,88 @@ fn find_exact_overlaps_cpu(
         out.append(&mut v);
     }
     out
+}
+
+#[inline(always)]
+fn push_usize(buf: &mut Vec<u8>, mut val: usize) {
+    let mut tmp = [0u8; 20];
+    let mut i = 20usize;
+    if val == 0 {
+        buf.push(b'0');
+        return;
+    }
+    while val > 0 {
+        i -= 1;
+        tmp[i] = b'0' + (val % 10) as u8;
+        val /= 10;
+    }
+    buf.extend_from_slice(&tmp[i..]);
+}
+
+#[inline]
+fn format_header_and_vt(
+    records: &[seqio::SeqRecord],
+    error_rate: f64,
+    min_ov: usize,
+    reads_file: &str,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(records.len() * 128 + 128);
+    let hdr = format!(
+        "HT\tVN:i:1\tER:f:{:.6}\tOL:i:{}\tIN:Z:{}\tCN:i:0\tTE:i:0\n",
+        error_rate, min_ov, reads_file
+    );
+    buf.extend_from_slice(hdr.as_bytes());
+    for rec in records {
+        buf.extend_from_slice(b"VT\t");
+        buf.extend_from_slice(&rec.id);
+        buf.push(b'\t');
+        buf.extend_from_slice(&rec.seq);
+        buf.push(b'\n');
+    }
+    buf
+}
+
+#[inline]
+fn format_edge_chunk(records: &[seqio::SeqRecord], edges: &[GpuOverlapEdge], buf: &mut Vec<u8>) {
+    buf.clear();
+    let est = edges.len() * 44;
+    if buf.capacity() < est {
+        buf.reserve(est - buf.capacity());
+    }
+    for e in edges {
+        let q = e.q_idx as usize;
+        let t = e.t_idx as usize;
+        let l1 = records[q].seq.len();
+        let l2 = records[t].seq.len();
+        let ov = e.len as usize;
+        let id1 = &records[q].id;
+        let id2 = &records[t].id;
+        let (s1, e1, s2, e2, ori_ch) = match e.ori {
+            0 => (e.s1 as usize, l1 - 1, 0usize, ov - 1, b'0'),
+            1 => (e.s1 as usize, l1 - 1, l2 - ov, l2 - 1, b'1'),
+            2 => (0usize, ov - 1, 0usize, ov - 1, b'1'),
+            _ => continue,
+        };
+        buf.extend_from_slice(b"ED\t");
+        buf.extend_from_slice(id1);
+        buf.push(b' ');
+        buf.extend_from_slice(id2);
+        buf.push(b' ');
+        push_usize(buf, s1);
+        buf.push(b' ');
+        push_usize(buf, e1);
+        buf.push(b' ');
+        push_usize(buf, l1);
+        buf.push(b' ');
+        push_usize(buf, s2);
+        buf.push(b' ');
+        push_usize(buf, e2);
+        buf.push(b' ');
+        push_usize(buf, l2);
+        buf.push(b' ');
+        buf.push(ori_ch);
+        buf.extend_from_slice(b" 0\n");
+    }
 }
 
 pub fn run(opts: &OverlapOpts) -> Result<(), String> {
@@ -369,72 +453,64 @@ pub fn run(opts: &OverlapOpts) -> Result<(), String> {
         find_exact_overlaps_cpu(&flat, &csr, m, opts.threads)
     };
 
-    // Deterministic ordering for bit-exact CPU == GPU == SIMD parity
-    edges.sort_unstable_by_key(|e| (e.q_idx, e.t_idx, e.ori, e.s1, std::cmp::Reverse(e.len)));
-
-    // Write ASQG v1.0
-    let mut asqg = String::with_capacity(n * 140 + edges.len() * 48 + 128);
-    let _ = writeln!(
-        asqg,
-        "HT\tVN:i:1\tER:f:{:.6}\tOL:i:{}\tIN:Z:{}\tCN:i:0\tTE:i:0",
-        opts.error_rate, m, opts.reads_file
-    );
-    for rec in &records {
-        let id = String::from_utf8_lossy(&rec.id);
-        let seq = String::from_utf8_lossy(&rec.seq);
-        let _ = writeln!(asqg, "VT\t{}\t{}", id, seq);
+    if used_backend != "cpu" {
+        edges.sort_unstable_by_key(|e| (e.q_idx, e.t_idx, e.ori, e.s1, std::cmp::Reverse(e.len)));
     }
 
-    for e in &edges {
-        let q = e.q_idx as usize;
-        let t = e.t_idx as usize;
-        let l1 = records[q].seq.len();
-        let l2 = records[t].seq.len();
-        let ov = e.len as usize;
-        let id1 = String::from_utf8_lossy(&records[q].id);
-        let id2 = String::from_utf8_lossy(&records[t].id);
-        match e.ori {
-            0 => {
-                // fwd(q) suffix == fwd(t) prefix
-                let s1 = e.s1 as usize;
-                let e1 = l1 - 1;
-                let s2 = 0usize;
-                let e2 = ov - 1;
-                let _ = writeln!(
-                    asqg,
-                    "ED\t{} {} {} {} {} {} {} {} 0 0",
-                    id1, id2, s1, e1, l1, s2, e2, l2
-                );
-            }
-            1 => {
-                // fwd(q) suffix == rc(t) prefix (3'-3')
-                let s1 = e.s1 as usize;
-                let e1 = l1 - 1;
-                let s2 = l2 - ov;
-                let e2 = l2 - 1;
-                let _ = writeln!(
-                    asqg,
-                    "ED\t{} {} {} {} {} {} {} {} 1 0",
-                    id1, id2, s1, e1, l1, s2, e2, l2
-                );
-            }
-            2 => {
-                // rc(q) suffix == fwd(t) prefix (5'-5')
-                let s1 = 0usize;
-                let e1 = ov - 1;
-                let s2 = 0usize;
-                let e2 = ov - 1;
-                let _ = writeln!(
-                    asqg,
-                    "ED\t{} {} {} {} {} {} {} {} 1 0",
-                    id1, id2, s1, e1, l1, s2, e2, l2
-                );
-            }
-            _ => {}
+    let do_gz = out_path.ends_with(".gz");
+    let num_edge_chunks = (edges.len() + EDGE_CHUNK_SIZE - 1) / EDGE_CHUNK_SIZE;
+    let total_chunks = 1 + num_edge_chunks;
+    let n_threads = opts.threads.max(1).min(total_chunks);
+    let next_chunk = AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Vec<u8>>> = (0..total_chunks)
+        .map(|_| std::sync::Mutex::new(Vec::new()))
+        .collect();
+
+    std::thread::scope(|s| {
+        let records_ref = &records;
+        let edges_ref = &edges;
+        let next_ref = &next_chunk;
+        let slots_ref = &slots;
+        let reads_file_ref = opts.reads_file.as_str();
+        let error_rate = opts.error_rate;
+
+        for _ in 0..n_threads {
+            s.spawn(move || {
+                let mut scratch = Vec::new();
+                loop {
+                    let cid = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if cid >= total_chunks {
+                        break;
+                    }
+                    let out_buf = if cid == 0 {
+                        let raw = format_header_and_vt(records_ref, error_rate, m, reads_file_ref);
+                        if do_gz {
+                            gzip::compress_gzip_member(&raw)
+                        } else {
+                            raw
+                        }
+                    } else {
+                        let ec = cid - 1;
+                        let start = ec * EDGE_CHUNK_SIZE;
+                        let end = (start + EDGE_CHUNK_SIZE).min(edges_ref.len());
+                        format_edge_chunk(records_ref, &edges_ref[start..end], &mut scratch);
+                        if do_gz {
+                            gzip::compress_gzip_member(&scratch)
+                        } else {
+                            scratch.clone()
+                        }
+                    };
+                    *slots_ref[cid].lock().unwrap() = out_buf;
+                }
+            });
         }
-    }
+    });
 
-    gzip::write_maybe_gzip(&out_path, asqg.as_bytes())
+    let ordered_chunks: Vec<Vec<u8>> = slots
+        .into_iter()
+        .map(|m| m.into_inner().unwrap())
+        .collect();
+    gzip::write_chunks(&out_path, &ordered_chunks)
         .map_err(|e| format!("overlap: failed writing {}: {}", out_path, e))?;
 
     if opts.verbose {

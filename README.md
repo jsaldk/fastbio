@@ -1394,9 +1394,9 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/sga-fast/README.md">sga-fast</a></b><br><sub>SGA v0.10.13 · <a href="https://github.com/jts/sga">Code</a> · <a href="https://doi.org/10.1101/gr.126953.111">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-2-3-11-1x.svg" alt="2.3-11.1x"><br><sub>2.75× 1t / 2.31× 16t e2e · 11.11× <code>index</code> · 6.27× <code>filter</code></sub></td>
-      <td><sub>35.89s → <b>13.07s</b> (1t) · 10.44s → <b>4.52s</b> (16t)</sub></td>
-      <td><sub>22M → <b>220M</b> RAM (0 VRAM)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-1-3-13-4x.svg" alt="1.3-13.4x"><br><sub>13.36× <code>overlap</code> · 2.40× <code>assemble -t 16</code> · 5.19× e2e 16t (3.51× 1t)</sub></td>
+      <td><sub>10.42s → <b>2.01s</b> (16t) · 32.94s → <b>9.37s</b> (1t)</sub></td>
+      <td><sub>220M → <b>94M</b> RAM (0 VRAM)</sub></td>
       <td><sub>1 contig 199.8k vs 199.9k · k31 J=0.9993</sub></td>
     </tr>
     <tr>
@@ -1454,8 +1454,8 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/gcta-fast/README.md">gcta-fast</a></b><br><sub>GCTA v1.93.2 beta (<code>--make-grm</code> / <code>--pca</code> / <code>--mlma</code>) · <a href="https://yanglab.westlake.edu.cn/software/gcta/">Code</a> · <a href="https://doi.org/10.1016/j.ajhg.2010.11.011">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-8-6-28-9x.svg" alt="8.6-28.9x"><br><sub>28.9× 16t / 24.9× 1t <code>c2k</code> · 16.7× <code>c1k</code> GRM</sub></td>
-      <td><sub>112.51s → <b>3.89s</b> (<code>c2k</code>) · 10.84s → <b>0.65s</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-1-2-35-0x.svg" alt="1.2-35.0x"><br><sub>35.0× GRM <code>c2k</code> · 18.7× <code>c1k</code> · 9.2×/5.3× <code>--pca</code> · 2.56× <code>--mlma</code></sub></td>
+      <td><sub>112.51s → <b>3.21s</b> (<code>c2k</code>) · 0.48s → <b>0.09s</b> (PCA)</sub></td>
       <td><sub><b>101M</b> RAM (0 VRAM)</sub></td>
       <td><sub>GRM diff=0.0 · PCA diff=0.0 · MLMA r=1.0000</sub></td>
     </tr>

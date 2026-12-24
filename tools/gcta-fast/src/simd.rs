@@ -81,6 +81,35 @@ extern "C" {
         ldc: usize,
         simd_level: c_int,
     );
+    fn gcta_gemv_f64(
+        a: *const f64,
+        lda: usize,
+        x: *const f64,
+        m_rows: usize,
+        k: usize,
+        y: *mut f64,
+        simd_level: c_int,
+    );
+    fn gcta_dot_f64_len(a: *const f64, b: *const f64, n: usize, simd_level: c_int) -> f64;
+    fn gcta_axpy_f64(alpha: f64, x: *const f64, y: *mut f64, n: usize, simd_level: c_int);
+    fn gcta_syr2_sym_rows_f64(
+        z: *mut f64,
+        ldz: usize,
+        u: *const f64,
+        e: *const f64,
+        r0: usize,
+        r1: usize,
+        len: usize,
+        simd_level: c_int,
+    );
+    fn gcta_givens_pair_f64(
+        r0: *mut f64,
+        r1: *mut f64,
+        n: usize,
+        c: f64,
+        s: f64,
+        simd_level: c_int,
+    );
 }
 
 #[inline]
@@ -135,4 +164,60 @@ pub fn gemm_nt_f64(
             simd_level,
         )
     }
+}
+
+pub fn gemv_f64(
+    a: &[f64],
+    lda: usize,
+    x: &[f64],
+    m_rows: usize,
+    k: usize,
+    y: &mut [f64],
+    simd_level: c_int,
+) {
+    debug_assert_eq!(k % 8, 0);
+    unsafe { gcta_gemv_f64(a.as_ptr(), lda, x.as_ptr(), m_rows, k, y.as_mut_ptr(), simd_level) }
+}
+
+#[inline]
+pub fn dot_f64_len(a: &[f64], b: &[f64], simd_level: c_int) -> f64 {
+    debug_assert_eq!(a.len(), b.len());
+    unsafe { gcta_dot_f64_len(a.as_ptr(), b.as_ptr(), a.len(), simd_level) }
+}
+
+#[inline]
+pub fn axpy_f64(alpha: f64, x: &[f64], y: &mut [f64], simd_level: c_int) {
+    debug_assert_eq!(x.len(), y.len());
+    unsafe { gcta_axpy_f64(alpha, x.as_ptr(), y.as_mut_ptr(), x.len(), simd_level) }
+}
+
+#[inline]
+pub fn syr2_sym_rows_f64(
+    z: &mut [f64],
+    ldz: usize,
+    u: &[f64],
+    e: &[f64],
+    r0: usize,
+    r1: usize,
+    len: usize,
+    simd_level: c_int,
+) {
+    unsafe {
+        gcta_syr2_sym_rows_f64(
+            z.as_mut_ptr(),
+            ldz,
+            u.as_ptr(),
+            e.as_ptr(),
+            r0,
+            r1,
+            len,
+            simd_level,
+        )
+    }
+}
+
+#[inline]
+pub fn givens_pair_f64(r0: &mut [f64], r1: &mut [f64], c: f64, s: f64, simd_level: c_int) {
+    debug_assert_eq!(r0.len(), r1.len());
+    unsafe { gcta_givens_pair_f64(r0.as_mut_ptr(), r1.as_mut_ptr(), r0.len(), c, s, simd_level) }
 }

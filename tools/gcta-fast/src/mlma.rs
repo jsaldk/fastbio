@@ -1,5 +1,5 @@
 use crate::grm::{tri_idx, GrmData};
-use crate::linalg::{pval_chi2_1df, syev_desc};
+use crate::linalg::{pval_chi2_1df, syev_desc_par};
 use crate::plink::{decode_a1_dosage, read_pheno, PlinkData};
 use crate::simd::{dot_f64_8lane, gemm_nt_f64};
 use std::collections::HashMap;
@@ -183,7 +183,7 @@ pub fn run_mlma(
     }
 
     // Eigendecomposition of sub-GRM: A = Q diag(d) Q^T
-    let (evals, q_col) = syev_desc(&a_sub, n);
+    let (evals, q_col) = syev_desc_par(&a_sub, n, n_threads, simd_level);
 
     // Compute Q^T y and Q^T 1
     let mut y_t = vec![0.0f64; n];
@@ -242,10 +242,13 @@ pub fn run_mlma(
         .map_err(|e| format!("write error [{}]: {}", mlma_path, e))?;
 
     let bps = plink.bed_bytes_per_snp;
-    const BS: usize = 128; // SNPs per block
+    const BS: usize = 256; // SNPs per block
     let mut x_block = vec![0.0f64; BS * n_pad];
     let mut xt_block = vec![0.0f64; n * BS];
     let mut freqs = vec![0.0f64; BS];
+    let mut o_dot_x_buf = vec![0.0f64; BS];
+    let mut x_dot_x_buf = vec![0.0f64; BS];
+    let mut x_dot_ry_buf = vec![0.0f64; BS];
     let mut snp_indices = Vec::with_capacity(BS);
     let mut n_snps_written = 0usize;
 
@@ -353,17 +356,27 @@ pub fn run_mlma(
             });
         }
 
+        // Accumulate GLS sufficient stats in cache-friendly row-major order over xt_block
+        o_dot_x_buf[..b_cnt].fill(0.0);
+        x_dot_x_buf[..b_cnt].fill(0.0);
+        x_dot_ry_buf[..b_cnt].fill(0.0);
+        for c in 0..n {
+            let row = &xt_block[c * b_cnt..(c + 1) * b_cnt];
+            let oc = one_tilde[c];
+            let ryc = r_y[c];
+            for s in 0..b_cnt {
+                let xc = row[s];
+                o_dot_x_buf[s] += oc * xc;
+                x_dot_x_buf[s] += xc * xc;
+                x_dot_ry_buf[s] += xc * ryc;
+            }
+        }
+
         // Exact GLS association stats for each SNP in the block
         for (slot, &snp_idx) in snp_indices.iter().enumerate() {
-            let mut o_dot_x = 0.0f64;
-            let mut x_dot_x = 0.0f64;
-            let mut x_dot_ry = 0.0f64;
-            for c in 0..n {
-                let xc = xt_block[c * b_cnt + slot];
-                o_dot_x += one_tilde[c] * xc;
-                x_dot_x += xc * xc;
-                x_dot_ry += xc * r_y[c];
-            }
+            let o_dot_x = o_dot_x_buf[slot];
+            let x_dot_x = x_dot_x_buf[slot];
+            let x_dot_ry = x_dot_ry_buf[slot];
             let xvx = x_dot_x - (o_dot_x * o_dot_x) / o_dot_o;
             let bim = &plink.bim[snp_idx];
             if xvx <= 1e-18 || !xvx.is_finite() {

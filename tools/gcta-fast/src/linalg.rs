@@ -1,13 +1,65 @@
-/// Exact symmetric linear algebra in pure Rust (f64):
-/// - Householder tridiagonalization + implicit QL shift eigendecomposition
-/// - Complementary error function (erfc) for 1-df chi-square p-values
+/// Exact symmetric linear algebra in pure Rust + C11 SIMD kernels (f64):
+/// - Parallel Householder tridiagonalization + contiguous Q accumulation + SIMD implicit QL (`syev_desc_par`)
+/// - Deterministic thick-restart Lanczos with full reorthogonalization (`syev_top_k_desc`) for `--pca <k>`
+/// - Complementary error function (`erfc_pos`) for 1-df chi-square p-values
+use crate::simd::{
+    axpy_f64, dot_f64_8lane, dot_f64_len, gemv_f64, givens_pair_f64, syr2_sym_rows_f64, SIMD_AUTO,
+};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// Symmetric eigendecomposition of an `n x n` dense row-major matrix `a`.
-/// Only the lower/full symmetric entries are read; returns `(eigenvalues, eigenvectors_col_major)`
-/// sorted in DESCENDING order of eigenvalue:
+/// Minimal reusable spin-yield barrier for low-latency parallel phases (pure std).
+struct SpinBarrier {
+    n_threads: usize,
+    count: AtomicUsize,
+    gen: AtomicUsize,
+}
+
+impl SpinBarrier {
+    fn new(n_threads: usize) -> Self {
+        Self {
+            n_threads,
+            count: AtomicUsize::new(0),
+            gen: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn wait(&self, local_gen: &mut usize) {
+        let g = *local_gen;
+        if self.count.fetch_add(1, Ordering::AcqRel) + 1 == self.n_threads {
+            self.count.store(0, Ordering::Release);
+            self.gen.store(g.wrapping_add(1), Ordering::Release);
+        } else {
+            let mut spins = 0u32;
+            while self.gen.load(Ordering::Acquire) == g {
+                spins = spins.wrapping_add(1);
+                if spins < 256 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        }
+        *local_gen = g.wrapping_add(1);
+    }
+}
+
+/// Wrapper preserving the v0.1.0 signature.
+#[allow(dead_code)]
+pub fn syev_desc(a_in: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
+    syev_desc_par(a_in, n, 1, SIMD_AUTO)
+}
+
+/// Exact symmetric eigendecomposition of an `n x n` dense row-major matrix `a_in`.
+/// Returns `(eigenvalues, eigenvectors_col_major)` sorted in DESCENDING order:
 /// - `eigenvalues[j]` is the j-th largest eigenvalue.
 /// - `eigenvectors[j * n + i]` is component `i` of the j-th unit eigenvector (column-major).
-pub fn syev_desc(a_in: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
+pub fn syev_desc_par(
+    a_in: &[f64],
+    n: usize,
+    n_threads: usize,
+    simd_level: i32,
+) -> (Vec<f64>, Vec<f64>) {
     if n == 0 {
         return (Vec::new(), Vec::new());
     }
@@ -15,91 +67,272 @@ pub fn syev_desc(a_in: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
         return (vec![a_in[0]], vec![1.0]);
     }
 
-    // Working copy stored row-major `z[i * n + j]` (becomes eigenvectors in columns)
-    let mut z = vec![0.0f64; n * n];
+    let n_pad = (n + 7) & !7;
+    // Working symmetric matrix `z` stored full row-major with row stride `n_pad`
+    let mut z = vec![0.0f64; n * n_pad];
     for i in 0..n {
         for j in 0..=i {
             let v = a_in[i * n + j];
-            z[i * n + j] = v;
-            z[j * n + i] = v;
+            z[i * n_pad + j] = v;
+            z[j * n_pad + i] = v;
         }
     }
 
     let mut d = vec![0.0f64; n];
     let mut e = vec![0.0f64; n];
+    // Saved Householder vectors `u_store[i * n .. i * n + i]` and `h_store[i]` for Phase 2
+    let mut h_store = vec![0.0f64; n];
+    // Scratch buffers shared across tred2 iterations
+    let mut u_buf = vec![0.0f64; n_pad];
+    let mut p_buf = vec![0.0f64; n_pad];
 
-    // Householder reduction to symmetric tridiagonal form (tred2)
-    for i in (1..n).rev() {
-        let l = i - 1;
-        let mut h = 0.0f64;
-        let mut scale = 0.0f64;
-        if l > 0 {
-            for k in 0..=l {
-                scale += z[i * n + k].abs();
-            }
-            if scale == 0.0 {
-                e[i] = z[i * n + l];
-            } else {
+    let threads = if n >= 128 { n_threads.max(1).min(n).min(if n <= 1024 { 8 } else { 16 }) } else { 1 };
+
+    // Phase 1: Householder tridiagonalization (tred2) with contiguous SIMD symv + syr2
+    if threads == 1 {
+        for i in (1..n).rev() {
+            let l = i - 1;
+            let mut h = 0.0f64;
+            let mut scale = 0.0f64;
+            if l > 0 {
+                let row_i = &z[i * n_pad..i * n_pad + l + 1];
                 for k in 0..=l {
-                    z[i * n + k] /= scale;
-                    h += z[i * n + k] * z[i * n + k];
+                    scale += row_i[k].abs();
                 }
-                let f = z[i * n + l];
-                let g = if f >= 0.0 { -h.sqrt() } else { h.sqrt() };
-                e[i] = scale * g;
-                h -= f * g;
-                z[i * n + l] = f - g;
-                let mut f_acc = 0.0f64;
-                for j in 0..=l {
-                    z[j * n + i] = z[i * n + j] / h;
-                    let mut g_acc = 0.0f64;
-                    for k in 0..=j {
-                        g_acc += z[j * n + k] * z[i * n + k];
+                if scale == 0.0 {
+                    e[i] = z[i * n_pad + l];
+                } else {
+                    let u_slice = &mut u_buf[..l + 1];
+                    for k in 0..=l {
+                        let v = z[i * n_pad + k] / scale;
+                        u_slice[k] = v;
+                        h += v * v;
                     }
-                    for k in (j + 1)..=l {
-                        g_acc += z[k * n + j] * z[i * n + k];
+                    let f = u_slice[l];
+                    let g = if f >= 0.0 { -h.sqrt() } else { h.sqrt() };
+                    e[i] = scale * g;
+                    h -= f * g;
+                    u_slice[l] = f - g;
+                    // Save scaled Householder vector u into z[i, 0..=l] (never touched again by 0..=l updates)
+                    z[i * n_pad..i * n_pad + l + 1].copy_from_slice(u_slice);
+                    let len = l + 1;
+                    let len_pad = (len + 7) & !7;
+                    u_buf[len..len_pad].fill(0.0);
+
+                    // p = (Z[0..=l, 0..=l] * u) / h
+                    gemv_f64(&z, n_pad, &u_buf[..len_pad], len, len_pad, &mut p_buf[..len], simd_level);
+                    let inv_h = 1.0 / h;
+                    let mut f_acc = 0.0f64;
+                    for j in 0..len {
+                        let pj = p_buf[j] * inv_h;
+                        p_buf[j] = pj;
+                        f_acc += pj * u_buf[j];
                     }
-                    e[j] = g_acc / h;
-                    f_acc += e[j] * z[i * n + j];
+                    let hh = 0.5 * f_acc * inv_h;
+                    for j in 0..len {
+                        p_buf[j] -= hh * u_buf[j];
+                    }
+                    // Symmetric rank-2 update on full 0..=l submatrix: Z -= u*p^T + p*u^T
+                    syr2_sym_rows_f64(&mut z, n_pad, &u_buf, &p_buf, 0, len, len, simd_level);
                 }
-                let hh = f_acc / (h + h);
-                for j in 0..=l {
-                    let f = z[i * n + j];
-                    let g = e[j] - hh * f;
-                    e[j] = g;
-                    for k in 0..=j {
-                        z[j * n + k] -= f * e[k] + g * z[i * n + k];
-                    }
-                }
+            } else {
+                e[i] = z[i * n_pad + l];
             }
-        } else {
-            e[i] = z[i * n + l];
+            d[i] = z[i * n_pad + i];
+            h_store[i] = h;
         }
-        d[i] = h;
+        d[0] = z[0];
+        e[0] = 0.0;
+    } else {
+        let barrier = SpinBarrier::new(threads);
+        let z_ptr = z.as_mut_ptr() as usize;
+        let u_ptr = u_buf.as_mut_ptr() as usize;
+        let p_ptr = p_buf.as_mut_ptr() as usize;
+        let d_ptr = d.as_mut_ptr() as usize;
+        let e_ptr = e.as_mut_ptr() as usize;
+        let h_ptr = h_store.as_mut_ptr() as usize;
+        let active_flag = AtomicBool::new(false);
+        let len_atomic = AtomicUsize::new(0);
+        let inv_h_bits = std::sync::atomic::AtomicU64::new(0);
+
+        std::thread::scope(|sc| {
+            for tid in 0..threads {
+                let b_ref = &barrier;
+                let a_ref = &active_flag;
+                let l_ref = &len_atomic;
+                let ih_ref = &inv_h_bits;
+                sc.spawn(move || {
+                    let mut local_gen = 0usize;
+                    let zp = z_ptr as *mut f64;
+                    let up = u_ptr as *mut f64;
+                    let pp = p_ptr as *mut f64;
+                    for i in (1..n).rev() {
+                        let l = i - 1;
+                        if tid == 0 {
+                            let mut h = 0.0f64;
+                            let mut scale = 0.0f64;
+                            let mut active = false;
+                            if l > 0 {
+                                let row_i = unsafe { std::slice::from_raw_parts(zp.add(i * n_pad), l + 1) };
+                                for k in 0..=l {
+                                    scale += row_i[k].abs();
+                                }
+                                if scale == 0.0 {
+                                    unsafe { * (e_ptr as *mut f64).add(i) = row_i[l]; }
+                                } else {
+                                    let u_slice = unsafe { std::slice::from_raw_parts_mut(up, l + 1) };
+                                    for k in 0..=l {
+                                        let v = row_i[k] / scale;
+                                        u_slice[k] = v;
+                                        h += v * v;
+                                    }
+                                    let f = u_slice[l];
+                                    let g = if f >= 0.0 { -h.sqrt() } else { h.sqrt() };
+                                    unsafe { * (e_ptr as *mut f64).add(i) = scale * g; }
+                                    h -= f * g;
+                                    u_slice[l] = f - g;
+                                    let row_i_mut = unsafe { std::slice::from_raw_parts_mut(zp.add(i * n_pad), l + 1) };
+                                    row_i_mut.copy_from_slice(u_slice);
+                                    let len = l + 1;
+                                    let len_pad = (len + 7) & !7;
+                                    unsafe {
+                                        std::slice::from_raw_parts_mut(up.add(len), len_pad - len).fill(0.0);
+                                    }
+                                    l_ref.store(len, Ordering::Relaxed);
+                                    ih_ref.store((1.0 / h).to_bits(), Ordering::Relaxed);
+                                    active = true;
+                                }
+                            } else {
+                                unsafe {
+                                    *(e_ptr as *mut f64).add(i) = *zp.add(i * n_pad + l);
+                                }
+                            }
+                            unsafe {
+                                *(d_ptr as *mut f64).add(i) = *zp.add(i * n_pad + i);
+                                *(h_ptr as *mut f64).add(i) = h;
+                            }
+                            a_ref.store(active, Ordering::Relaxed);
+                        }
+                        b_ref.wait(&mut local_gen);
+                        if !a_ref.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        let len = l_ref.load(Ordering::Relaxed);
+                        let len_pad = (len + 7) & !7;
+                        let chunk = (len + threads - 1) / threads;
+                        let r0 = tid * chunk;
+                        let r1 = (r0 + chunk).min(len);
+                        if r0 < r1 {
+                            let z_slice = unsafe {
+                                std::slice::from_raw_parts(zp.add(r0 * n_pad), (r1 - r0) * n_pad)
+                            };
+                            let u_slice = unsafe { std::slice::from_raw_parts(up, len_pad) };
+                            let p_slice = unsafe { std::slice::from_raw_parts_mut(pp.add(r0), r1 - r0) };
+                            gemv_f64(z_slice, n_pad, u_slice, r1 - r0, len_pad, p_slice, simd_level);
+                        }
+                        b_ref.wait(&mut local_gen);
+                        if tid == 0 {
+                            let inv_h = f64::from_bits(ih_ref.load(Ordering::Relaxed));
+                            let u_slice = unsafe { std::slice::from_raw_parts(up, len) };
+                            let p_slice = unsafe { std::slice::from_raw_parts_mut(pp, len) };
+                            let mut f_acc = 0.0f64;
+                            for j in 0..len {
+                                let pj = p_slice[j] * inv_h;
+                                p_slice[j] = pj;
+                                f_acc += pj * u_slice[j];
+                            }
+                            let hh = 0.5 * f_acc * inv_h;
+                            for j in 0..len {
+                                p_slice[j] -= hh * u_slice[j];
+                            }
+                        }
+                        b_ref.wait(&mut local_gen);
+                        if r0 < r1 {
+                            let z_full = unsafe { std::slice::from_raw_parts_mut(zp, n * n_pad) };
+                            let u_slice = unsafe { std::slice::from_raw_parts(up, len) };
+                            let p_slice = unsafe { std::slice::from_raw_parts(pp, len) };
+                            syr2_sym_rows_f64(z_full, n_pad, u_slice, p_slice, r0, r1, len, simd_level);
+                        }
+                        b_ref.wait(&mut local_gen);
+                    }
+                    if tid == 0 {
+                        unsafe {
+                            *(d_ptr as *mut f64) = *zp;
+                            *(e_ptr as *mut f64) = 0.0;
+                        }
+                    }
+                });
+            }
+        });
     }
 
-    d[0] = 0.0;
-    e[0] = 0.0;
-
-    // Accumulate orthogonal transformations Q
+    // Phase 2: Accumulate orthogonal matrix Q directly in column-major layout `q_t[col * n + row]`
+    // Every column `j in 0..i` is contiguous and completely independent across threads!
+    let mut q_t = vec![0.0f64; n * n];
     for i in 0..n {
-        if d[i] != 0.0 {
-            for j in 0..i {
-                let mut g = 0.0f64;
+        q_t[i * n + i] = 1.0;
+    }
+
+    if threads == 1 {
+        let mut v_buf = vec![0.0f64; n];
+        for i in 1..n {
+            let h = h_store[i];
+            if h != 0.0 {
+                let u_row = &z[i * n_pad..i * n_pad + i];
+                let inv_h = 1.0 / h;
                 for k in 0..i {
-                    g += z[i * n + k] * z[k * n + j];
+                    v_buf[k] = u_row[k] * inv_h;
                 }
-                for k in 0..i {
-                    z[k * n + j] -= g * z[k * n + i];
+                for j in 0..i {
+                    let col = &mut q_t[j * n..j * n + i];
+                    let g = dot_f64_len(u_row, col, simd_level);
+                    axpy_f64(-g, &v_buf[..i], col, simd_level);
                 }
             }
         }
-        d[i] = z[i * n + i];
-        z[i * n + i] = 1.0;
-        for j in 0..i {
-            z[j * n + i] = 0.0;
-            z[i * n + j] = 0.0;
-        }
+    } else {
+        let barrier = SpinBarrier::new(threads);
+        let q_ptr = q_t.as_mut_ptr() as usize;
+        let z_ref = &z;
+        let h_ref = &h_store;
+        let mut v_buf = vec![0.0f64; n];
+        let v_ptr = v_buf.as_mut_ptr() as usize;
+        std::thread::scope(|sc| {
+            for tid in 0..threads {
+                let b_ref = &barrier;
+                sc.spawn(move || {
+                    let mut local_gen = 0usize;
+                    let qp = q_ptr as *mut f64;
+                    let vp = v_ptr as *mut f64;
+                    for i in 1..n {
+                        let h = h_ref[i];
+                        if h == 0.0 {
+                            continue;
+                        }
+                        if tid == 0 {
+                            let u_row = &z_ref[i * n_pad..i * n_pad + i];
+                            let v_slice = unsafe { std::slice::from_raw_parts_mut(vp, i) };
+                            let inv_h = 1.0 / h;
+                            for k in 0..i {
+                                v_slice[k] = u_row[k] * inv_h;
+                            }
+                        }
+                        b_ref.wait(&mut local_gen);
+                        let u_row = &z_ref[i * n_pad..i * n_pad + i];
+                        let v_slice = unsafe { std::slice::from_raw_parts(vp, i) };
+                        let chunk = (i + threads - 1) / threads;
+                        let j0 = tid * chunk;
+                        let j1 = (j0 + chunk).min(i);
+                        for j in j0..j1 {
+                            let col = unsafe { std::slice::from_raw_parts_mut(qp.add(j * n), i) };
+                            let g = dot_f64_len(u_row, col, simd_level);
+                            axpy_f64(-g, v_slice, col, simd_level);
+                        }
+                        b_ref.wait(&mut local_gen);
+                    }
+                });
+            }
+        });
     }
 
     // Shift e[1..n] down to e[0..n-1]
@@ -108,7 +341,27 @@ pub fn syev_desc(a_in: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     }
     e[n - 1] = 0.0;
 
-    // Implicit QL iteration (tql2)
+    // Phase 3: Implicit QL iteration (tql2) with contiguous SIMD Givens rotations on `q_t`
+    tql2_inplace(&mut d, &mut e, &mut q_t, n, simd_level);
+
+    // Phase 4: Sort eigenvalues descending and gather contiguous eigenvector columns
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| d[b].partial_cmp(&d[a]).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut evals = Vec::with_capacity(n);
+    let mut evecs = vec![0.0f64; n * n];
+    for (col_out, &col_in) in order.iter().enumerate() {
+        evals.push(d[col_in]);
+        evecs[col_out * n..(col_out + 1) * n]
+            .copy_from_slice(&q_t[col_in * n..(col_in + 1) * n]);
+    }
+
+    (evals, evecs)
+}
+
+/// Implicit QL shift tridiagonal eigensolver with contiguous SIMD Givens updates.
+/// `q_t` is column-major (`n` columns of length `n`), updated in-place.
+fn tql2_inplace(d: &mut [f64], e: &mut [f64], q_t: &mut [f64], n: usize, simd_level: i32) {
     for l in 0..n {
         let mut iter = 0usize;
         loop {
@@ -135,7 +388,7 @@ pub fn syev_desc(a_in: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
             let mut p = 0.0f64;
             let mut underflow = false;
             for i in (l..m).rev() {
-                let mut f = s * e[i];
+                let f = s * e[i];
                 let b = c * e[i];
                 r = f.hypot(g);
                 e[i + 1] = r;
@@ -152,12 +405,11 @@ pub fn syev_desc(a_in: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
                 p = s * r;
                 d[i + 1] = g + p;
                 g = c * r - b;
-                for k in 0..n {
-                    let t = z[k * n + i + 1];
-                    f = z[k * n + i];
-                    z[k * n + i + 1] = s * f + c * t;
-                    z[k * n + i] = c * f - s * t;
-                }
+
+                let (lo, hi) = q_t.split_at_mut((i + 1) * n);
+                let r0 = &mut lo[i * n..(i + 1) * n];
+                let r1 = &mut hi[..n];
+                givens_pair_f64(r0, r1, c, s, simd_level);
             }
             if r == 0.0 && underflow {
                 continue;
@@ -167,26 +419,270 @@ pub fn syev_desc(a_in: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
             e[m] = 0.0;
         }
     }
+}
 
-    // Sort eigenvalues descending and transpose eigenvectors to column-major
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| d[b].partial_cmp(&d[a]).unwrap_or(std::cmp::Ordering::Equal));
+/// Row-partitioned exact matvec `y = A * x` (bit-exact across any thread count).
+fn matvec_par(a: &[f64], n: usize, n_pad: usize, x: &[f64], y: &mut [f64], n_threads: usize, simd_level: i32) {
+    let threads = if n >= 128 { n_threads.max(1).min(n).min(if n <= 1024 { 8 } else { 16 }) } else { 1 };
+    if threads == 1 {
+        gemv_f64(a, n_pad, x, n, n_pad, y, simd_level);
+    } else {
+        let chunk = (n + threads - 1) / threads;
+        let y_ptr = y.as_mut_ptr() as usize;
+        std::thread::scope(|sc| {
+            for t in 0..threads {
+                let r0 = t * chunk;
+                if r0 >= n {
+                    break;
+                }
+                let r1 = (r0 + chunk).min(n);
+                let rows = r1 - r0;
+                sc.spawn(move || {
+                    let dst = unsafe { std::slice::from_raw_parts_mut((y_ptr as *mut f64).add(r0), rows) };
+                    gemv_f64(&a[r0 * n_pad..r1 * n_pad], n_pad, x, rows, n_pad, dst, simd_level);
+                });
+            }
+        });
+    }
+}
 
-    let mut evals = Vec::with_capacity(n);
-    let mut evecs = vec![0.0f64; n * n];
-    for (col_out, &col_in) in order.iter().enumerate() {
-        evals.push(d[col_in]);
-        let dst = &mut evecs[col_out * n..(col_out + 1) * n];
-        for row in 0..n {
-            dst[row] = z[row * n + col_in];
+/// Deterministic thick-restart Lanczos with double classical Gram-Schmidt full reorthogonalization.
+/// Returns top `k` `(eigenvalues, eigenvectors_col_major)` sorted DESCENDING.
+/// Falls back to exact `syev_desc_par` when `n <= 128` or `k * 3 >= n`.
+pub fn syev_top_k_desc(
+    a_in: &[f64],
+    n: usize,
+    k_req: usize,
+    n_threads: usize,
+    simd_level: i32,
+) -> (Vec<f64>, Vec<f64>) {
+    if n == 0 || k_req == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let k = k_req.min(n);
+    if n <= 128 || k * 3 >= n {
+        let (mut ev, mut ec) = syev_desc_par(a_in, n, n_threads, simd_level);
+        ev.truncate(k);
+        ec.truncate(k * n);
+        return (ev, ec);
+    }
+
+    let n_pad = (n + 7) & !7;
+    // Pad rows of A to multiple of 8 for exact 8-lane dot products
+    let mut a_pad = vec![0.0f64; n * n_pad];
+    for i in 0..n {
+        let dst = &mut a_pad[i * n_pad..i * n_pad + n];
+        let src = &a_in[i * n..(i + 1) * n];
+        dst.copy_from_slice(src);
+    }
+
+    // Krylov subspace size m: large enough that top k converge in 1-2 restarts
+    let m = n.min((2 * k + 48).max(96));
+    let p_keep = (k + 16).min(m / 2);
+
+    // Orthonormal basis V: m+1 rows of stride n_pad
+    let mut v = vec![0.0f64; (m + 1) * n_pad];
+    let mut w = vec![0.0f64; n_pad];
+    let mut ritz_basis = vec![0.0f64; p_keep * n_pad];
+
+    // Deterministic starting vector (non-orthogonal to leading eigenspace)
+    {
+        let v0 = &mut v[..n_pad];
+        for i in 0..n {
+            let x = (i + 1) as f64;
+            v0[i] = (x * 1.234567890123).sin() + 0.5;
+        }
+        v0[n..n_pad].fill(0.0);
+        let nrm = dot_f64_8lane(v0, v0, simd_level).sqrt();
+        for i in 0..n {
+            v0[i] /= nrm;
         }
     }
 
-    (evals, evecs)
+    // Arrowhead / symmetric Krylov matrix H (m x m row-major)
+    let mut h_mat = vec![0.0f64; m * m];
+    let mut j_start = 0usize;
+    let mv_threads = if n >= 2048 { n_threads.max(1).min(8) } else { 1 };
+    let max_restarts = 25usize;
+
+    for restart in 0..max_restarts {
+        // Build Krylov steps from j_start .. m
+        for j in j_start..m {
+            let vj = &v[j * n_pad..(j + 1) * n_pad];
+            matvec_par(&a_pad, n, n_pad, vj, &mut w[..n], mv_threads, simd_level);
+            w[n..n_pad].fill(0.0);
+
+            // Double classical Gram-Schmidt full reorthogonalization against v[0..=j]
+            // Assign exact projection coefficients on pass 0 (overwrite any prior beta) and accumulate correction on pass 1.
+            for pass in 0..2 {
+                for r in 0..=j {
+                    let vr = &v[r * n_pad..(r + 1) * n_pad];
+                    let h = dot_f64_8lane(vr, &w, simd_level);
+                    axpy_f64(-h, vr, &mut w, simd_level);
+                    if pass == 0 {
+                        h_mat[r * m + j] = h;
+                        h_mat[j * m + r] = h;
+                    } else {
+                        h_mat[r * m + j] += h;
+                        h_mat[j * m + r] = h_mat[r * m + j];
+                    }
+                }
+            }
+            w[n..n_pad].fill(0.0);
+            let beta = dot_f64_8lane(&w, &w, simd_level).sqrt();
+
+            if beta > 1e-13 {
+                let next = &mut v[(j + 1) * n_pad..(j + 2) * n_pad];
+                let inv_b = 1.0 / beta;
+                for i in 0..n {
+                    next[i] = w[i] * inv_b;
+                }
+                next[n..n_pad].fill(0.0);
+                if j + 1 < m {
+                    h_mat[(j + 1) * m + j] = beta;
+                    h_mat[j * m + (j + 1)] = beta;
+                }
+            } else {
+                // Lucky breakdown: fill a deterministic unit vector orthogonal to v[0..=j]
+                let (v_prev, v_rest) = v.split_at_mut((j + 1) * n_pad);
+                let next = &mut v_rest[..n_pad];
+                for i in 0..n {
+                    let x = ((j + 1) * 1009 + i + 1 + restart * 9973) as f64;
+                    next[i] = (x * 0.7548776662).cos() + 0.12345;
+                }
+                next[n..n_pad].fill(0.0);
+                for _ in 0..2 {
+                    for r in 0..=j {
+                        let vr = &v_prev[r * n_pad..(r + 1) * n_pad];
+                        let h = dot_f64_8lane(vr, next, simd_level);
+                        axpy_f64(-h, vr, next, simd_level);
+                    }
+                }
+                next[n..n_pad].fill(0.0);
+                let nrm = dot_f64_8lane(next, next, simd_level).sqrt();
+                if nrm > 1e-14 {
+                    let inv_n = 1.0 / nrm;
+                    for i in 0..n {
+                        next[i] *= inv_n;
+                    }
+                }
+            }
+        }
+
+        // Solve the small m x m projected symmetric eigenproblem
+        let (evals_m, y_col) = syev_desc_par(&h_mat, m, 1, simd_level);
+
+        // Compute residual norm beta_m = ||A v_{m-1} - sum H_{r,m-1} v_r||
+        // Note: v[m] was normalized from w with length beta_m, so compute exact residuals for top k:
+        let scale = evals_m[0].abs().max(1.0);
+        let tol = 1e-11 * scale;
+
+        let mut max_res = 0.0f64;
+        for r in 0..k {
+            // Reconstruct Ritz vector u_r = V[0..m] * y_col[r] into ritz_basis[r]
+            let yr = &y_col[r * m..(r + 1) * m];
+            let ur = &mut ritz_basis[r * n_pad..(r + 1) * n_pad];
+            ur.fill(0.0);
+            for j in 0..m {
+                let coeff = yr[j];
+                if coeff != 0.0 {
+                    axpy_f64(coeff, &v[j * n_pad..(j + 1) * n_pad], ur, simd_level);
+                }
+            }
+            ur[n..n_pad].fill(0.0);
+            matvec_par(&a_pad, n, n_pad, ur, &mut w[..n], mv_threads, simd_level);
+            let lam = evals_m[r];
+            let mut r2 = 0.0f64;
+            for i in 0..n {
+                let diff = w[i] - lam * ur[i];
+                r2 += diff * diff;
+            }
+            let res = r2.sqrt();
+            if res > max_res {
+                max_res = res;
+            }
+        }
+
+        if max_res <= tol || restart + 1 == max_restarts {
+            let mut evals = evals_m;
+            evals.truncate(k);
+            let mut evecs = vec![0.0f64; k * n];
+            for r in 0..k {
+                let ur = &ritz_basis[r * n_pad..r * n_pad + n];
+                let nrm = dot_f64_len(ur, ur, simd_level).sqrt().max(1e-30);
+                let dst = &mut evecs[r * n..(r + 1) * n];
+                for i in 0..n {
+                    dst[i] = ur[i] / nrm;
+                }
+            }
+            return (evals, evecs);
+        }
+
+        // Thick restart: keep top `p_keep` Ritz vectors in v[0..p_keep], keep residual direction in v[p_keep]
+        for r in k..p_keep {
+            let yr = &y_col[r * m..(r + 1) * m];
+            let ur = &mut ritz_basis[r * n_pad..(r + 1) * n_pad];
+            ur.fill(0.0);
+            for j in 0..m {
+                let coeff = yr[j];
+                if coeff != 0.0 {
+                    axpy_f64(coeff, &v[j * n_pad..(j + 1) * n_pad], ur, simd_level);
+                }
+            }
+            ur[n..n_pad].fill(0.0);
+        }
+        // Re-orthonormalize retained Ritz vectors and set H[0..p_keep, 0..p_keep] = diag(evals)
+        h_mat.fill(0.0);
+        for r in 0..p_keep {
+            let dst = &mut v[r * n_pad..(r + 1) * n_pad];
+            dst.copy_from_slice(&ritz_basis[r * n_pad..(r + 1) * n_pad]);
+            let nrm = dot_f64_8lane(dst, dst, simd_level).sqrt().max(1e-30);
+            for i in 0..n {
+                dst[i] /= nrm;
+            }
+            h_mat[r * m + r] = evals_m[r];
+        }
+        // Orthogonalize v[m] against v[0..p_keep] and place in v[p_keep]
+        {
+            let tail_src = &v[m * n_pad..(m + 1) * n_pad];
+            w.copy_from_slice(tail_src);
+            for _ in 0..2 {
+                for r in 0..p_keep {
+                    let vr = &v[r * n_pad..(r + 1) * n_pad];
+                    let h = dot_f64_8lane(vr, &w, simd_level);
+                    axpy_f64(-h, vr, &mut w, simd_level);
+                }
+            }
+            w[n..n_pad].fill(0.0);
+            let nrm = dot_f64_8lane(&w, &w, simd_level).sqrt();
+            let dst = &mut v[p_keep * n_pad..(p_keep + 1) * n_pad];
+            if nrm > 1e-13 {
+                let inv_n = 1.0 / nrm;
+                for i in 0..n {
+                    dst[i] = w[i] * inv_n;
+                }
+                dst[n..n_pad].fill(0.0);
+            } else {
+                for i in 0..n {
+                    let x = ((p_keep + 1) * 1009 + i + 1 + restart * 9973) as f64;
+                    dst[i] = (x * 0.7548776662).cos() + 0.12345;
+                }
+                dst[n..n_pad].fill(0.0);
+            }
+            // h_mat[r, p_keep] will be populated by the first CGS step at j = p_keep
+        }
+        j_start = p_keep;
+    }
+
+    // Should be unreachable due to restart + 1 == max_restarts return above
+    let (mut ev, mut ec) = syev_desc_par(a_in, n, n_threads, simd_level);
+    ev.truncate(k);
+    ec.truncate(k * n);
+    (ev, ec)
 }
 
-/// Complementary error function erfc(x) for x >= 0 (Abramowitz & Stegun / rational approx, ~1e-15 accuracy via Halley/Cody-like).
-/// Uses standard Sun fdlibm / Cephes-style continued fraction for large x and Taylor series for small x.
+/// Complementary error function erfc(x) for x >= 0.
+/// Uses convergent Taylor series for small x and Laplace continued fraction (Lentz) for large x.
 pub fn erfc_pos(x: f64) -> f64 {
     if !x.is_finite() {
         return if x > 0.0 { 0.0 } else { 1.0 };
@@ -197,7 +693,6 @@ pub fn erfc_pos(x: f64) -> f64 {
     if x > 27.0 {
         return 0.0;
     }
-    // For x < 2.2: compute 1 - erf(x) using convergent Taylor series of erf(x)
     if x < 2.2 {
         let x2 = x * x;
         let mut term = x;
@@ -213,9 +708,6 @@ pub fn erfc_pos(x: f64) -> f64 {
         let erf_x = (2.0 / std::f64::consts::PI.sqrt()) * sum;
         return (1.0 - erf_x).max(0.0);
     }
-    // For x >= 2.2: Laplace continued fraction for erfc(x):
-    // erfc(x) = exp(-x^2)/sqrt(pi) * 1/(x + (1/2)/(x + (2/2)/(x + (3/2)/...)))
-    // Evaluated via modified Lentz's algorithm.
     let tiny = 1e-300f64;
     let mut f = x;
     let mut c = f;

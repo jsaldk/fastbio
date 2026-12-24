@@ -207,53 +207,58 @@ static void gemm_nt_avx2(
     size_t m_rows, size_t n_cols, size_t k,
     double *c, size_t ldc
 ) {
-    size_t i = 0;
-    for (; i + 1 < m_rows; i += 2) {
-        const double *ai0 = a + (i + 0) * lda;
-        const double *ai1 = a + (i + 1) * lda;
-        double *ci0 = c + (i + 0) * ldc;
-        double *ci1 = c + (i + 1) * ldc;
-        size_t j = 0;
-        for (; j + 1 < n_cols; j += 2) {
-            const double *bj0 = b + (j + 0) * ldb;
-            const double *bj1 = b + (j + 1) * ldb;
-            __m256d c00_0 = _mm256_setzero_pd(), c00_1 = _mm256_setzero_pd();
-            __m256d c01_0 = _mm256_setzero_pd(), c01_1 = _mm256_setzero_pd();
-            __m256d c10_0 = _mm256_setzero_pd(), c10_1 = _mm256_setzero_pd();
-            __m256d c11_0 = _mm256_setzero_pd(), c11_1 = _mm256_setzero_pd();
-            for (size_t m = 0; m < k; m += 8) {
-                __m256d a0_0 = _mm256_loadu_pd(ai0 + m);
-                __m256d a0_1 = _mm256_loadu_pd(ai0 + m + 4);
-                __m256d a1_0 = _mm256_loadu_pd(ai1 + m);
-                __m256d a1_1 = _mm256_loadu_pd(ai1 + m + 4);
-                __m256d b0_0 = _mm256_loadu_pd(bj0 + m);
-                __m256d b0_1 = _mm256_loadu_pd(bj0 + m + 4);
-                __m256d b1_0 = _mm256_loadu_pd(bj1 + m);
-                __m256d b1_1 = _mm256_loadu_pd(bj1 + m + 4);
-                c00_0 = _mm256_add_pd(c00_0, _mm256_mul_pd(a0_0, b0_0));
-                c00_1 = _mm256_add_pd(c00_1, _mm256_mul_pd(a0_1, b0_1));
-                c01_0 = _mm256_add_pd(c01_0, _mm256_mul_pd(a0_0, b1_0));
-                c01_1 = _mm256_add_pd(c01_1, _mm256_mul_pd(a0_1, b1_1));
-                c10_0 = _mm256_add_pd(c10_0, _mm256_mul_pd(a1_0, b0_0));
-                c10_1 = _mm256_add_pd(c10_1, _mm256_mul_pd(a1_1, b0_1));
-                c11_0 = _mm256_add_pd(c11_0, _mm256_mul_pd(a1_0, b1_0));
-                c11_1 = _mm256_add_pd(c11_1, _mm256_mul_pd(a1_1, b1_1));
+    /* Tile j in blocks of 16 so the active B slab stays hot in L2 cache */
+    const size_t JB = 16;
+    for (size_t j0 = 0; j0 < n_cols; j0 += JB) {
+        size_t j1 = (j0 + JB < n_cols) ? (j0 + JB) : n_cols;
+        size_t i = 0;
+        for (; i + 1 < m_rows; i += 2) {
+            const double *ai0 = a + (i + 0) * lda;
+            const double *ai1 = a + (i + 1) * lda;
+            double *ci0 = c + (i + 0) * ldc;
+            double *ci1 = c + (i + 1) * ldc;
+            size_t j = j0;
+            for (; j + 1 < j1; j += 2) {
+                const double *bj0 = b + (j + 0) * ldb;
+                const double *bj1 = b + (j + 1) * ldb;
+                __m256d c00_0 = _mm256_setzero_pd(), c00_1 = _mm256_setzero_pd();
+                __m256d c01_0 = _mm256_setzero_pd(), c01_1 = _mm256_setzero_pd();
+                __m256d c10_0 = _mm256_setzero_pd(), c10_1 = _mm256_setzero_pd();
+                __m256d c11_0 = _mm256_setzero_pd(), c11_1 = _mm256_setzero_pd();
+                for (size_t m = 0; m < k; m += 8) {
+                    __m256d a0_0 = _mm256_loadu_pd(ai0 + m);
+                    __m256d a0_1 = _mm256_loadu_pd(ai0 + m + 4);
+                    __m256d a1_0 = _mm256_loadu_pd(ai1 + m);
+                    __m256d a1_1 = _mm256_loadu_pd(ai1 + m + 4);
+                    __m256d b0_0 = _mm256_loadu_pd(bj0 + m);
+                    __m256d b0_1 = _mm256_loadu_pd(bj0 + m + 4);
+                    __m256d b1_0 = _mm256_loadu_pd(bj1 + m);
+                    __m256d b1_1 = _mm256_loadu_pd(bj1 + m + 4);
+                    c00_0 = _mm256_add_pd(c00_0, _mm256_mul_pd(a0_0, b0_0));
+                    c00_1 = _mm256_add_pd(c00_1, _mm256_mul_pd(a0_1, b0_1));
+                    c01_0 = _mm256_add_pd(c01_0, _mm256_mul_pd(a0_0, b1_0));
+                    c01_1 = _mm256_add_pd(c01_1, _mm256_mul_pd(a0_1, b1_1));
+                    c10_0 = _mm256_add_pd(c10_0, _mm256_mul_pd(a1_0, b0_0));
+                    c10_1 = _mm256_add_pd(c10_1, _mm256_mul_pd(a1_1, b0_1));
+                    c11_0 = _mm256_add_pd(c11_0, _mm256_mul_pd(a1_0, b1_0));
+                    c11_1 = _mm256_add_pd(c11_1, _mm256_mul_pd(a1_1, b1_1));
+                }
+                ci0[j + 0] = hsum_2x4_avx2(c00_0, c00_1);
+                ci0[j + 1] = hsum_2x4_avx2(c01_0, c01_1);
+                ci1[j + 0] = hsum_2x4_avx2(c10_0, c10_1);
+                ci1[j + 1] = hsum_2x4_avx2(c11_0, c11_1);
             }
-            ci0[j + 0] = hsum_2x4_avx2(c00_0, c00_1);
-            ci0[j + 1] = hsum_2x4_avx2(c01_0, c01_1);
-            ci1[j + 0] = hsum_2x4_avx2(c10_0, c10_1);
-            ci1[j + 1] = hsum_2x4_avx2(c11_0, c11_1);
+            for (; j < j1; ++j) {
+                ci0[j] = dot_8lane_avx2(ai0, b + j * ldb, k);
+                ci1[j] = dot_8lane_avx2(ai1, b + j * ldb, k);
+            }
         }
-        for (; j < n_cols; ++j) {
-            ci0[j] = dot_8lane_avx2(ai0, b + j * ldb, k);
-            ci1[j] = dot_8lane_avx2(ai1, b + j * ldb, k);
-        }
-    }
-    for (; i < m_rows; ++i) {
-        const double *ai = a + i * lda;
-        double *ci = c + i * ldc;
-        for (size_t j = 0; j < n_cols; ++j) {
-            ci[j] = dot_8lane_avx2(ai, b + j * ldb, k);
+        for (; i < m_rows; ++i) {
+            const double *ai = a + i * lda;
+            double *ci = c + i * ldc;
+            for (size_t j = j0; j < j1; ++j) {
+                ci[j] = dot_8lane_avx2(ai, b + j * ldb, k);
+            }
         }
     }
 }
@@ -356,63 +361,317 @@ static void gemm_nt_avx512(
     size_t m_rows, size_t n_cols, size_t k,
     double *c, size_t ldc
 ) {
-    size_t i = 0;
-    for (; i + 3 < m_rows; i += 4) {
-        const double *ai0 = a + (i + 0) * lda;
-        const double *ai1 = a + (i + 1) * lda;
-        const double *ai2 = a + (i + 2) * lda;
-        const double *ai3 = a + (i + 3) * lda;
-        double *ci0 = c + (i + 0) * ldc;
-        double *ci1 = c + (i + 1) * ldc;
-        double *ci2 = c + (i + 2) * ldc;
-        double *ci3 = c + (i + 3) * ldc;
-        size_t j = 0;
-        for (; j + 1 < n_cols; j += 2) {
-            const double *bj0 = b + (j + 0) * ldb;
-            const double *bj1 = b + (j + 1) * ldb;
-            __m512d c00 = _mm512_setzero_pd(), c01 = _mm512_setzero_pd();
-            __m512d c10 = _mm512_setzero_pd(), c11 = _mm512_setzero_pd();
-            __m512d c20 = _mm512_setzero_pd(), c21 = _mm512_setzero_pd();
-            __m512d c30 = _mm512_setzero_pd(), c31 = _mm512_setzero_pd();
-            for (size_t m = 0; m < k; m += 8) {
-                __m512d a0 = _mm512_loadu_pd(ai0 + m);
-                __m512d a1 = _mm512_loadu_pd(ai1 + m);
-                __m512d a2 = _mm512_loadu_pd(ai2 + m);
-                __m512d a3 = _mm512_loadu_pd(ai3 + m);
-                __m512d b0 = _mm512_loadu_pd(bj0 + m);
-                __m512d b1 = _mm512_loadu_pd(bj1 + m);
-                c00 = _mm512_add_pd(c00, _mm512_mul_pd(a0, b0));
-                c01 = _mm512_add_pd(c01, _mm512_mul_pd(a0, b1));
-                c10 = _mm512_add_pd(c10, _mm512_mul_pd(a1, b0));
-                c11 = _mm512_add_pd(c11, _mm512_mul_pd(a1, b1));
-                c20 = _mm512_add_pd(c20, _mm512_mul_pd(a2, b0));
-                c21 = _mm512_add_pd(c21, _mm512_mul_pd(a2, b1));
-                c30 = _mm512_add_pd(c30, _mm512_mul_pd(a3, b0));
-                c31 = _mm512_add_pd(c31, _mm512_mul_pd(a3, b1));
+    const size_t JB = 16;
+    for (size_t j0 = 0; j0 < n_cols; j0 += JB) {
+        size_t j1 = (j0 + JB < n_cols) ? (j0 + JB) : n_cols;
+        size_t i = 0;
+        for (; i + 3 < m_rows; i += 4) {
+            const double *ai0 = a + (i + 0) * lda;
+            const double *ai1 = a + (i + 1) * lda;
+            const double *ai2 = a + (i + 2) * lda;
+            const double *ai3 = a + (i + 3) * lda;
+            double *ci0 = c + (i + 0) * ldc;
+            double *ci1 = c + (i + 1) * ldc;
+            double *ci2 = c + (i + 2) * ldc;
+            double *ci3 = c + (i + 3) * ldc;
+            size_t j = j0;
+            for (; j + 3 < j1; j += 4) {
+                const double *bj0 = b + (j + 0) * ldb;
+                const double *bj1 = b + (j + 1) * ldb;
+                const double *bj2 = b + (j + 2) * ldb;
+                const double *bj3 = b + (j + 3) * ldb;
+                __m512d c00 = _mm512_setzero_pd(), c01 = _mm512_setzero_pd();
+                __m512d c02 = _mm512_setzero_pd(), c03 = _mm512_setzero_pd();
+                __m512d c10 = _mm512_setzero_pd(), c11 = _mm512_setzero_pd();
+                __m512d c12 = _mm512_setzero_pd(), c13 = _mm512_setzero_pd();
+                __m512d c20 = _mm512_setzero_pd(), c21 = _mm512_setzero_pd();
+                __m512d c22 = _mm512_setzero_pd(), c23 = _mm512_setzero_pd();
+                __m512d c30 = _mm512_setzero_pd(), c31 = _mm512_setzero_pd();
+                __m512d c32 = _mm512_setzero_pd(), c33 = _mm512_setzero_pd();
+                for (size_t m = 0; m < k; m += 8) {
+                    __m512d a0 = _mm512_loadu_pd(ai0 + m);
+                    __m512d a1 = _mm512_loadu_pd(ai1 + m);
+                    __m512d a2 = _mm512_loadu_pd(ai2 + m);
+                    __m512d a3 = _mm512_loadu_pd(ai3 + m);
+                    __m512d b0 = _mm512_loadu_pd(bj0 + m);
+                    __m512d b1 = _mm512_loadu_pd(bj1 + m);
+                    __m512d b2 = _mm512_loadu_pd(bj2 + m);
+                    __m512d b3 = _mm512_loadu_pd(bj3 + m);
+                    c00 = _mm512_add_pd(c00, _mm512_mul_pd(a0, b0));
+                    c01 = _mm512_add_pd(c01, _mm512_mul_pd(a0, b1));
+                    c02 = _mm512_add_pd(c02, _mm512_mul_pd(a0, b2));
+                    c03 = _mm512_add_pd(c03, _mm512_mul_pd(a0, b3));
+                    c10 = _mm512_add_pd(c10, _mm512_mul_pd(a1, b0));
+                    c11 = _mm512_add_pd(c11, _mm512_mul_pd(a1, b1));
+                    c12 = _mm512_add_pd(c12, _mm512_mul_pd(a1, b2));
+                    c13 = _mm512_add_pd(c13, _mm512_mul_pd(a1, b3));
+                    c20 = _mm512_add_pd(c20, _mm512_mul_pd(a2, b0));
+                    c21 = _mm512_add_pd(c21, _mm512_mul_pd(a2, b1));
+                    c22 = _mm512_add_pd(c22, _mm512_mul_pd(a2, b2));
+                    c23 = _mm512_add_pd(c23, _mm512_mul_pd(a2, b3));
+                    c30 = _mm512_add_pd(c30, _mm512_mul_pd(a3, b0));
+                    c31 = _mm512_add_pd(c31, _mm512_mul_pd(a3, b1));
+                    c32 = _mm512_add_pd(c32, _mm512_mul_pd(a3, b2));
+                    c33 = _mm512_add_pd(c33, _mm512_mul_pd(a3, b3));
+                }
+                ci0[j + 0] = hsum_8_avx512(c00);
+                ci0[j + 1] = hsum_8_avx512(c01);
+                ci0[j + 2] = hsum_8_avx512(c02);
+                ci0[j + 3] = hsum_8_avx512(c03);
+                ci1[j + 0] = hsum_8_avx512(c10);
+                ci1[j + 1] = hsum_8_avx512(c11);
+                ci1[j + 2] = hsum_8_avx512(c12);
+                ci1[j + 3] = hsum_8_avx512(c13);
+                ci2[j + 0] = hsum_8_avx512(c20);
+                ci2[j + 1] = hsum_8_avx512(c21);
+                ci2[j + 2] = hsum_8_avx512(c22);
+                ci2[j + 3] = hsum_8_avx512(c23);
+                ci3[j + 0] = hsum_8_avx512(c30);
+                ci3[j + 1] = hsum_8_avx512(c31);
+                ci3[j + 2] = hsum_8_avx512(c32);
+                ci3[j + 3] = hsum_8_avx512(c33);
             }
-            ci0[j + 0] = hsum_8_avx512(c00);
-            ci0[j + 1] = hsum_8_avx512(c01);
-            ci1[j + 0] = hsum_8_avx512(c10);
-            ci1[j + 1] = hsum_8_avx512(c11);
-            ci2[j + 0] = hsum_8_avx512(c20);
-            ci2[j + 1] = hsum_8_avx512(c21);
-            ci3[j + 0] = hsum_8_avx512(c30);
-            ci3[j + 1] = hsum_8_avx512(c31);
+            for (; j < j1; ++j) {
+                const double *bj = b + j * ldb;
+                ci0[j] = dot_8lane_avx512(ai0, bj, k);
+                ci1[j] = dot_8lane_avx512(ai1, bj, k);
+                ci2[j] = dot_8lane_avx512(ai2, bj, k);
+                ci3[j] = dot_8lane_avx512(ai3, bj, k);
+            }
         }
-        for (; j < n_cols; ++j) {
-            const double *bj = b + j * ldb;
-            ci0[j] = dot_8lane_avx512(ai0, bj, k);
-            ci1[j] = dot_8lane_avx512(ai1, bj, k);
-            ci2[j] = dot_8lane_avx512(ai2, bj, k);
-            ci3[j] = dot_8lane_avx512(ai3, bj, k);
+        for (; i < m_rows; ++i) {
+            const double *ai = a + i * lda;
+            double *ci = c + i * ldc;
+            for (size_t j = j0; j < j1; ++j) {
+                ci[j] = dot_8lane_avx512(ai, b + j * ldb, k);
+            }
         }
     }
-    for (; i < m_rows; ++i) {
-        const double *ai = a + i * lda;
-        double *ci = c + i * ldc;
-        for (size_t j = 0; j < n_cols; ++j) {
-            ci[j] = dot_8lane_avx512(ai, b + j * ldb, k);
+}
+
+/* ---- New AVX-512 kernels for eigensolver / Lanczos (unaligned ONLY) ---- */
+__attribute__((target("avx512f,avx512dq,avx512bw")))
+static void gemv_avx512(
+    const double *a, size_t lda, const double *x,
+    size_t m_rows, size_t k, double *y
+) {
+    size_t i = 0;
+    for (; i + 3 < m_rows; i += 4) {
+        const double *a0 = a + (i + 0) * lda;
+        const double *a1 = a + (i + 1) * lda;
+        const double *a2 = a + (i + 2) * lda;
+        const double *a3 = a + (i + 3) * lda;
+        __m512d s0 = _mm512_setzero_pd();
+        __m512d s1 = _mm512_setzero_pd();
+        __m512d s2 = _mm512_setzero_pd();
+        __m512d s3 = _mm512_setzero_pd();
+        for (size_t m = 0; m < k; m += 8) {
+            __m512d vx = _mm512_loadu_pd(x + m);
+            s0 = _mm512_add_pd(s0, _mm512_mul_pd(_mm512_loadu_pd(a0 + m), vx));
+            s1 = _mm512_add_pd(s1, _mm512_mul_pd(_mm512_loadu_pd(a1 + m), vx));
+            s2 = _mm512_add_pd(s2, _mm512_mul_pd(_mm512_loadu_pd(a2 + m), vx));
+            s3 = _mm512_add_pd(s3, _mm512_mul_pd(_mm512_loadu_pd(a3 + m), vx));
         }
+        y[i + 0] = hsum_8_avx512(s0);
+        y[i + 1] = hsum_8_avx512(s1);
+        y[i + 2] = hsum_8_avx512(s2);
+        y[i + 3] = hsum_8_avx512(s3);
+    }
+    for (; i < m_rows; ++i) {
+        y[i] = dot_8lane_avx512(a + i * lda, x, k);
+    }
+}
+
+__attribute__((target("avx512f,avx512dq,avx512bw")))
+static double dot_len_avx512(const double *a, const double *b, size_t n) {
+    size_t n8 = n & ~(size_t)7;
+    __m512d s = _mm512_setzero_pd();
+    for (size_t m = 0; m < n8; m += 8) {
+        s = _mm512_add_pd(s, _mm512_mul_pd(_mm512_loadu_pd(a + m), _mm512_loadu_pd(b + m)));
+    }
+    double tmp[8];
+    _mm512_storeu_pd(tmp, s);
+    for (size_t m = n8; m < n; ++m) {
+        tmp[m & 7] += a[m] * b[m];
+    }
+    return ((tmp[0] + tmp[1]) + (tmp[2] + tmp[3])) +
+           ((tmp[4] + tmp[5]) + (tmp[6] + tmp[7]));
+}
+
+__attribute__((target("avx512f,avx512dq,avx512bw")))
+static void axpy_avx512(double alpha, const double *x, double *y, size_t n) {
+    __m512d va = _mm512_set1_pd(alpha);
+    size_t k = 0;
+    for (; k + 8 <= n; k += 8) {
+        __m512d vy = _mm512_loadu_pd(y + k);
+        __m512d vx = _mm512_loadu_pd(x + k);
+        _mm512_storeu_pd(y + k, _mm512_add_pd(vy, _mm512_mul_pd(va, vx)));
+    }
+    for (; k < n; ++k) {
+        y[k] += alpha * x[k];
+    }
+}
+
+__attribute__((target("avx512f,avx512dq,avx512bw")))
+static void syr2_sym_rows_avx512(
+    double *z, size_t ldz, const double *u, const double *e,
+    size_t r0, size_t r1, size_t len
+) {
+    for (size_t i = r0; i < r1; ++i) {
+        double *zi = z + i * ldz;
+        double ui = u[i];
+        double ei = e[i];
+        __m512d vui = _mm512_set1_pd(ui);
+        __m512d vei = _mm512_set1_pd(ei);
+        size_t k = 0;
+        for (; k + 8 <= len; k += 8) {
+            __m512d vz = _mm512_loadu_pd(zi + k);
+            __m512d ve = _mm512_loadu_pd(e + k);
+            __m512d vu = _mm512_loadu_pd(u + k);
+            __m512d t = _mm512_add_pd(_mm512_mul_pd(vui, ve), _mm512_mul_pd(vei, vu));
+            _mm512_storeu_pd(zi + k, _mm512_sub_pd(vz, t));
+        }
+        for (; k < len; ++k) {
+            zi[k] -= ui * e[k] + ei * u[k];
+        }
+    }
+}
+
+__attribute__((target("avx512f,avx512dq,avx512bw")))
+static void givens_pair_avx512(double *r0, double *r1, size_t n, double c, double s) {
+    __m512d vc = _mm512_set1_pd(c);
+    __m512d vs = _mm512_set1_pd(s);
+    size_t k = 0;
+    for (; k + 8 <= n; k += 8) {
+        __m512d vf = _mm512_loadu_pd(r0 + k);
+        __m512d vt = _mm512_loadu_pd(r1 + k);
+        __m512d n0 = _mm512_sub_pd(_mm512_mul_pd(vc, vf), _mm512_mul_pd(vs, vt));
+        __m512d n1 = _mm512_add_pd(_mm512_mul_pd(vs, vf), _mm512_mul_pd(vc, vt));
+        _mm512_storeu_pd(r0 + k, n0);
+        _mm512_storeu_pd(r1 + k, n1);
+    }
+    for (; k < n; ++k) {
+        double f = r0[k];
+        double t = r1[k];
+        r0[k] = c * f - s * t;
+        r1[k] = s * f + c * t;
+    }
+}
+
+/* ---- New AVX2 kernels for eigensolver / Lanczos ---- */
+__attribute__((target("avx2")))
+static void gemv_avx2(
+    const double *a, size_t lda, const double *x,
+    size_t m_rows, size_t k, double *y
+) {
+    size_t i = 0;
+    for (; i + 3 < m_rows; i += 4) {
+        const double *a0 = a + (i + 0) * lda;
+        const double *a1 = a + (i + 1) * lda;
+        const double *a2 = a + (i + 2) * lda;
+        const double *a3 = a + (i + 3) * lda;
+        __m256d s0_0 = _mm256_setzero_pd(), s0_1 = _mm256_setzero_pd();
+        __m256d s1_0 = _mm256_setzero_pd(), s1_1 = _mm256_setzero_pd();
+        __m256d s2_0 = _mm256_setzero_pd(), s2_1 = _mm256_setzero_pd();
+        __m256d s3_0 = _mm256_setzero_pd(), s3_1 = _mm256_setzero_pd();
+        for (size_t m = 0; m < k; m += 8) {
+            __m256d x0 = _mm256_loadu_pd(x + m);
+            __m256d x1 = _mm256_loadu_pd(x + m + 4);
+            s0_0 = _mm256_add_pd(s0_0, _mm256_mul_pd(_mm256_loadu_pd(a0 + m), x0));
+            s0_1 = _mm256_add_pd(s0_1, _mm256_mul_pd(_mm256_loadu_pd(a0 + m + 4), x1));
+            s1_0 = _mm256_add_pd(s1_0, _mm256_mul_pd(_mm256_loadu_pd(a1 + m), x0));
+            s1_1 = _mm256_add_pd(s1_1, _mm256_mul_pd(_mm256_loadu_pd(a1 + m + 4), x1));
+            s2_0 = _mm256_add_pd(s2_0, _mm256_mul_pd(_mm256_loadu_pd(a2 + m), x0));
+            s2_1 = _mm256_add_pd(s2_1, _mm256_mul_pd(_mm256_loadu_pd(a2 + m + 4), x1));
+            s3_0 = _mm256_add_pd(s3_0, _mm256_mul_pd(_mm256_loadu_pd(a3 + m), x0));
+            s3_1 = _mm256_add_pd(s3_1, _mm256_mul_pd(_mm256_loadu_pd(a3 + m + 4), x1));
+        }
+        y[i + 0] = hsum_2x4_avx2(s0_0, s0_1);
+        y[i + 1] = hsum_2x4_avx2(s1_0, s1_1);
+        y[i + 2] = hsum_2x4_avx2(s2_0, s2_1);
+        y[i + 3] = hsum_2x4_avx2(s3_0, s3_1);
+    }
+    for (; i < m_rows; ++i) {
+        y[i] = dot_8lane_avx2(a + i * lda, x, k);
+    }
+}
+
+__attribute__((target("avx2")))
+static double dot_len_avx2(const double *a, const double *b, size_t n) {
+    size_t n8 = n & ~(size_t)7;
+    __m256d s0 = _mm256_setzero_pd();
+    __m256d s1 = _mm256_setzero_pd();
+    for (size_t m = 0; m < n8; m += 8) {
+        s0 = _mm256_add_pd(s0, _mm256_mul_pd(_mm256_loadu_pd(a + m), _mm256_loadu_pd(b + m)));
+        s1 = _mm256_add_pd(s1, _mm256_mul_pd(_mm256_loadu_pd(a + m + 4), _mm256_loadu_pd(b + m + 4)));
+    }
+    double tmp[8];
+    _mm256_storeu_pd(tmp, s0);
+    _mm256_storeu_pd(tmp + 4, s1);
+    for (size_t m = n8; m < n; ++m) {
+        tmp[m & 7] += a[m] * b[m];
+    }
+    return ((tmp[0] + tmp[1]) + (tmp[2] + tmp[3])) +
+           ((tmp[4] + tmp[5]) + (tmp[6] + tmp[7]));
+}
+
+__attribute__((target("avx2")))
+static void axpy_avx2(double alpha, const double *x, double *y, size_t n) {
+    __m256d va = _mm256_set1_pd(alpha);
+    size_t k = 0;
+    for (; k + 4 <= n; k += 4) {
+        __m256d vy = _mm256_loadu_pd(y + k);
+        __m256d vx = _mm256_loadu_pd(x + k);
+        _mm256_storeu_pd(y + k, _mm256_add_pd(vy, _mm256_mul_pd(va, vx)));
+    }
+    for (; k < n; ++k) {
+        y[k] += alpha * x[k];
+    }
+}
+
+__attribute__((target("avx2")))
+static void syr2_sym_rows_avx2(
+    double *z, size_t ldz, const double *u, const double *e,
+    size_t r0, size_t r1, size_t len
+) {
+    for (size_t i = r0; i < r1; ++i) {
+        double *zi = z + i * ldz;
+        double ui = u[i];
+        double ei = e[i];
+        __m256d vui = _mm256_set1_pd(ui);
+        __m256d vei = _mm256_set1_pd(ei);
+        size_t k = 0;
+        for (; k + 4 <= len; k += 4) {
+            __m256d vz = _mm256_loadu_pd(zi + k);
+            __m256d ve = _mm256_loadu_pd(e + k);
+            __m256d vu = _mm256_loadu_pd(u + k);
+            __m256d t = _mm256_add_pd(_mm256_mul_pd(vui, ve), _mm256_mul_pd(vei, vu));
+            _mm256_storeu_pd(zi + k, _mm256_sub_pd(vz, t));
+        }
+        for (; k < len; ++k) {
+            zi[k] -= ui * e[k] + ei * u[k];
+        }
+    }
+}
+
+__attribute__((target("avx2")))
+static void givens_pair_avx2(double *r0, double *r1, size_t n, double c, double s) {
+    __m256d vc = _mm256_set1_pd(c);
+    __m256d vs = _mm256_set1_pd(s);
+    size_t k = 0;
+    for (; k + 4 <= n; k += 4) {
+        __m256d vf = _mm256_loadu_pd(r0 + k);
+        __m256d vt = _mm256_loadu_pd(r1 + k);
+        __m256d n0 = _mm256_sub_pd(_mm256_mul_pd(vc, vf), _mm256_mul_pd(vs, vt));
+        __m256d n1 = _mm256_add_pd(_mm256_mul_pd(vs, vf), _mm256_mul_pd(vc, vt));
+        _mm256_storeu_pd(r0 + k, n0);
+        _mm256_storeu_pd(r1 + k, n1);
+    }
+    for (; k < n; ++k) {
+        double f = r0[k];
+        double t = r1[k];
+        r0[k] = c * f - s * t;
+        r1[k] = s * f + c * t;
     }
 }
 #endif /* GCTA_X86_64 */
@@ -473,4 +732,143 @@ void gcta_gemm_nt_f64(
     (void)level;
 #endif
     gemm_nt_scalar(a, lda, b, ldb, m_rows, n_cols, k, c, ldc);
+}
+
+/* ---- Scalar fallbacks for eigensolver / Lanczos kernels ---- */
+static void gemv_scalar(
+    const double *a, size_t lda, const double *x,
+    size_t m_rows, size_t k, double *y
+) {
+    for (size_t i = 0; i < m_rows; ++i) {
+        y[i] = dot_8lane_scalar(a + i * lda, x, k);
+    }
+}
+
+static double dot_len_scalar(const double *a, const double *b, size_t n) {
+    double s[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    for (size_t m = 0; m < n; ++m) {
+        s[m & 7] += a[m] * b[m];
+    }
+    return ((s[0] + s[1]) + (s[2] + s[3])) +
+           ((s[4] + s[5]) + (s[6] + s[7]));
+}
+
+static void axpy_scalar(double alpha, const double *x, double *y, size_t n) {
+    for (size_t k = 0; k < n; ++k) {
+        y[k] += alpha * x[k];
+    }
+}
+
+static void syr2_sym_rows_scalar(
+    double *z, size_t ldz, const double *u, const double *e,
+    size_t r0, size_t r1, size_t len
+) {
+    for (size_t i = r0; i < r1; ++i) {
+        double *zi = z + i * ldz;
+        double ui = u[i];
+        double ei = e[i];
+        for (size_t k = 0; k < len; ++k) {
+            zi[k] -= ui * e[k] + ei * u[k];
+        }
+    }
+}
+
+static void givens_pair_scalar(double *r0, double *r1, size_t n, double c, double s) {
+    for (size_t k = 0; k < n; ++k) {
+        double f = r0[k];
+        double t = r1[k];
+        r0[k] = c * f - s * t;
+        r1[k] = s * f + c * t;
+    }
+}
+
+void gcta_gemv_f64(
+    const double *a, size_t lda, const double *x,
+    size_t m_rows, size_t k, double *y, int simd_level
+) {
+    int level = gcta_simd_resolve(simd_level);
+#if GCTA_X86_64
+    if (level == GCTA_SIMD_AVX512) {
+        gemv_avx512(a, lda, x, m_rows, k, y);
+        return;
+    }
+    if (level == GCTA_SIMD_AVX2) {
+        gemv_avx2(a, lda, x, m_rows, k, y);
+        return;
+    }
+#else
+    (void)level;
+#endif
+    gemv_scalar(a, lda, x, m_rows, k, y);
+}
+
+double gcta_dot_f64_len(const double *a, const double *b, size_t n, int simd_level) {
+    int level = gcta_simd_resolve(simd_level);
+#if GCTA_X86_64
+    if (level == GCTA_SIMD_AVX512) {
+        return dot_len_avx512(a, b, n);
+    }
+    if (level == GCTA_SIMD_AVX2) {
+        return dot_len_avx2(a, b, n);
+    }
+#else
+    (void)level;
+#endif
+    return dot_len_scalar(a, b, n);
+}
+
+void gcta_axpy_f64(double alpha, const double *x, double *y, size_t n, int simd_level) {
+    int level = gcta_simd_resolve(simd_level);
+#if GCTA_X86_64
+    if (level == GCTA_SIMD_AVX512) {
+        axpy_avx512(alpha, x, y, n);
+        return;
+    }
+    if (level == GCTA_SIMD_AVX2) {
+        axpy_avx2(alpha, x, y, n);
+        return;
+    }
+#else
+    (void)level;
+#endif
+    axpy_scalar(alpha, x, y, n);
+}
+
+void gcta_syr2_sym_rows_f64(
+    double *z, size_t ldz, const double *u, const double *e,
+    size_t r0, size_t r1, size_t len, int simd_level
+) {
+    int level = gcta_simd_resolve(simd_level);
+#if GCTA_X86_64
+    if (level == GCTA_SIMD_AVX512) {
+        syr2_sym_rows_avx512(z, ldz, u, e, r0, r1, len);
+        return;
+    }
+    if (level == GCTA_SIMD_AVX2) {
+        syr2_sym_rows_avx2(z, ldz, u, e, r0, r1, len);
+        return;
+    }
+#else
+    (void)level;
+#endif
+    syr2_sym_rows_scalar(z, ldz, u, e, r0, r1, len);
+}
+
+void gcta_givens_pair_f64(
+    double *r0, double *r1, size_t n, double c, double s, int simd_level
+) {
+    int level = gcta_simd_resolve(simd_level);
+#if GCTA_X86_64
+    if (level == GCTA_SIMD_AVX512) {
+        givens_pair_avx512(r0, r1, n, c, s);
+        return;
+    }
+    if (level == GCTA_SIMD_AVX2) {
+        givens_pair_avx2(r0, r1, n, c, s);
+        return;
+    }
+#else
+    (void)level;
+#endif
+    givens_pair_scalar(r0, r1, n, c, s);
 }

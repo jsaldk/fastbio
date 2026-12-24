@@ -1,15 +1,21 @@
 use crate::grm::{grm_to_dense, GrmData};
-use crate::linalg::syev_desc;
+use crate::linalg::syev_top_k_desc;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 
-pub fn run_pca(grm: &GrmData, k_req: usize, out_prefix: &str) -> Result<(), String> {
+pub fn run_pca(
+    grm: &GrmData,
+    k_req: usize,
+    out_prefix: &str,
+    n_threads: usize,
+    simd_level: i32,
+) -> Result<(), String> {
     if grm.n == 0 {
         return Err("cannot run PCA on empty GRM".to_string());
     }
     let k = k_req.min(grm.n).max(1);
     let dense = grm_to_dense(grm);
-    let (evals, evecs) = syev_desc(&dense, grm.n);
+    let (evals, evecs) = syev_top_k_desc(&dense, grm.n, k, n_threads, simd_level);
 
     let eval_path = format!("{}.eigenval", out_prefix);
     let evec_path = format!("{}.eigenvec", out_prefix);

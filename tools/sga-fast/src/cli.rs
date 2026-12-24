@@ -1,6 +1,6 @@
 use crate::{assemble, correct, filter, index, overlap, preprocess, simd};
 
-const VERSION: &str = "0.1.0";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn print_main_help() {
     println!(
@@ -318,6 +318,8 @@ fn run_assemble(args: &[String]) -> Result<(), String> {
             opts.out_prefix = next_val(args, &mut i, "-o")?;
         } else if a == "-m" || a == "--min-overlap" || a.starts_with("--min-overlap=") {
             opts.min_overlap = Some(next_val(args, &mut i, "-m")?.parse().map_err(|_| "invalid -m")?);
+        } else if a == "-t" || a == "--threads" || a.starts_with("--threads=") {
+            opts.threads = next_val(args, &mut i, "-t")?.parse().map_err(|_| "invalid -t")?;
         } else if a == "--transitive-reduction" {
             opts.transitive_reduction = true;
         } else if a == "--max-edges" || a.starts_with("--max-edges=") {
