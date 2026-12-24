@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 92 Native Tools
+## Overview of All 95 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 92 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 95 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -1181,6 +1181,51 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub><b>0.67–0.89G</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
       <td><sub>100.00% BIT-EXACT CPU=L40=A5000 CU13=CU12</sub></td>
     </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/psipred-fast/README.md">psipred-fast</a></b><br><sub>PSIPRED v4.0 (<code>psipred</code>/<code>psipass2</code>/<code>seq2mtx</code>/<code>chkparse</code>) · <a href="https://github.com/psipred/psipred">Code</a> · <a href="https://doi.org/10.1006/jmbi.1999.3091">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-27-5-526-5x.svg" alt="27.5-526.5x"><br><sub>526.5× 100-prot · 124× single 2,432aa · 27.5–48.5× single (16t, default CPU)</sub></td>
+      <td><sub>68.45s → <b>0.13s</b> (100p) · 3.72s → <b>0.03s</b> (2432aa)</sub></td>
+      <td><sub>15M → <b>22M</b> RAM (0 VRAM, 0 weights bundled)</sub></td>
+      <td><sub>100/100 BYTE-EXACT (<code>Q3=1.0000</code>, <code>0.000</code> diff)</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-85-6-152-1x.svg" alt="85.6-152.1x"><br><sub>152.1× A5000 (100p) · <b>582k aa/s</b> on 5k prot (2.36× faster than 16t CPU!)</sub></td>
+      <td><sub>68.45s → <b>0.45s</b> (100p) · 7.71s → <b>3.26s</b> (5k A5k)</sub></td>
+      <td><sub><b>0.12–0.17G</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>301,583/301,583 Q3=100% · CU13==CU12 exact</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/bowtie1-fast/README.md">bowtie1-fast</a></b><br><sub>Bowtie 1 v0.12.7 (<code>bowtie</code> &amp; <code>bowtie-build</code>) · <a href="https://github.com/BenLangmead/bowtie">Code</a> · <a href="https://doi.org/10.1186/gb-2009-10-3-r25">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-2-3-5-2x.svg" alt="2.3-5.2x"><br><sub>5.19× <code>-v 0</code> 16t / <code>-v 2</code> 1t · 4.96× <code>bowtie-build</code> · 3.53× <code>-n 2</code> 16t</sub></td>
+      <td><sub>3.53s → <b>0.68s</b> (1M <code>-v 0</code>) · 3.37s → <b>0.68s</b> (build)</sub></td>
+      <td><sub>9M → <b>56M</b> RAM (0 VRAM, AVX-512 / AVX2)</sub></td>
+      <td><sub>100.00% mapped · bidir <code>.ebwt</code> <code>diff=0</code></sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-13-3-21-0x.svg" alt="13.3-21.0x"><br><sub>21.0× A5000 / 18.8× L40 (<code>-v 2</code> vs 1t) · 15.2× A5000 (<code>-n 2</code> vs 1t)</sub></td>
+      <td><sub>29.82s → <b>1.42s</b> (A5000) · 22.16s → <b>1.46s</b> (A5000)</sub></td>
+      <td><sub><b>0.25–0.63G</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>100.000% SHA-256 CPU=L40=A5000 CU13=CU12</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/deltablast-fast/README.md">deltablast-fast</a></b><br><sub>NCBI BLAST+ 2.9.0 (<code>deltablast</code>; completes 100% BLAST+!) · <a href="https://blast.ncbi.nlm.nih.gov/">Code</a> · <a href="https://doi.org/10.1186/1745-6150-7-12">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-2-2-14-1x.svg" alt="2.2-14.1x"><br><sub>14.07× vs 1t / 2.84–3.46× vs 16t (100k DB) · 3.16× 2-iter · 2.19× 575k</sub></td>
+      <td><sub>40.23s/8.11s → <b>2.86s</b> (q50) · 69.00s → <b>19.95s</b> (q500)</sub></td>
+      <td><sub>95M → <b>165M</b> RAM (0 VRAM, AVX-512 / AVX2)</sub></td>
+      <td><sub>96.8–97.0% rec (r=0.995) · 98.1% domain rec</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-2-8-2-9x.svg" alt="2.8-2.9x"><br><sub>2.93× L40 / 2.82× A5000 vs 1t (1-CPU Slurm cgroup)</sub></td>
+      <td><sub>40.23s → <b>13.73s</b> (L40) · <b>14.25s</b> (A5000)</sub></td>
+      <td><sub><b>0.41–0.60G</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>100% SHA-256 CPU=L40=A5000 CU13=CU12</sub></td>
+    </tr>
   </tbody>
 </table>
 
@@ -1293,6 +1338,9 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**NCBI BLAST+ (`rpsblast`/`rpstblastn`/`makeprofiledb`)**](https://blast.ncbi.nlm.nih.gov/) (2.9.0, conserved domain PSSM search) | Aron Marchler-Bauer, Stephen F. Altschul, Christiam Camacho, Thomas L. Madden, Alejandro A. Schäffer et al. (NCBI) | [Code](https://blast.ncbi.nlm.nih.gov/) · [Paper](https://doi.org/10.1186/1471-2105-10-421) · Public Domain / MIT · [fastbio](tools/rpsblast-fast/README.md) |
 | [**CDBFASTA / CDBYANK**](https://github.com/gpertea/cdbfasta) (v0.99 / v0.981, FASTA/FASTQ random-access indexing) | Geo Pertea (JHU / TIGR) | [Code](https://github.com/gpertea/cdbfasta) · Artistic / Clean-room MIT · [fastbio](tools/cdbfasta-fast/README.md) |
 | [**NCBI BLAST+ (`makeblastdb`/`blastdbcmd`)**](https://blast.ncbi.nlm.nih.gov/) (2.9.0, BLAST database builder & extractor) | Christiam Camacho, George Coulouris, Vahram Avagyan, Ning Ma, Jason Papadopoulos, Kevin Bealer & Thomas L. Madden (NCBI) | [Code](https://blast.ncbi.nlm.nih.gov/) · [Paper](https://doi.org/10.1186/1471-2105-10-421) · Public Domain / MIT · [fastbio](tools/makeblastdb-fast/README.md) |
+| [**PSIPRED**](https://github.com/psipred/psipred) (v4.0, `psipred`/`psipass2`/`seq2mtx`/`chkparse`) | David T. Jones (UCL) | [Code](https://github.com/psipred/psipred) · [Paper](https://doi.org/10.1006/jmbi.1999.3091) · Clean-room MIT (zero weights bundled) · [fastbio](tools/psipred-fast/README.md) |
+| [**Bowtie 1**](https://github.com/BenLangmead/bowtie) (v0.12.7, `bowtie`/`bowtie-build` ungapped short-read aligner) | Ben Langmead, Cole Trapnell, Mihai Pop & Steven L. Salzberg | [Code](https://github.com/BenLangmead/bowtie) · [Paper](https://doi.org/10.1186/gb-2009-10-3-r25) · Artistic / Clean-room MIT · [fastbio](tools/bowtie1-fast/README.md) |
+| [**NCBI BLAST+ (`deltablast`)**](https://blast.ncbi.nlm.nih.gov/) (2.9.0, domain-enhanced protein search) | Grzegorz M. Boratyn, Alejandro A. Schäffer, Richa Agarwala, Stephen F. Altschul, David J. Lipman & Thomas L. Madden (NCBI) | [Code](https://blast.ncbi.nlm.nih.gov/) · [Paper](https://doi.org/10.1186/1745-6150-7-12) · Public Domain / MIT · [fastbio](tools/deltablast-fast/README.md) |
 
 ---
 
@@ -1300,7 +1348,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 ```bash
 ./scripts/build_all.sh
-./dist/bin/fastbio list     # List all 92 registered tools
+./dist/bin/fastbio list     # List all 95 registered tools
 ./dist/bin/fastbio bench    # Print benchmark table
 ./dist/bin/fastbio info     # Inspect local CPU SIMD ISAs & NVIDIA GPUs
 ./dist/bin/fastbio doctor   # Verify toolchain and shared library health

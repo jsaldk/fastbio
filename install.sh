@@ -33,6 +33,7 @@ ALL_TOOLS=(
   jellyfish-fast ccmpred-fast trnascan-fast hbplus-fast
   msms-fast kmc-fast dialignt-fast blastmask-fast tblastx-fast
   windowmasker-fast rpsblast-fast cdbfasta-fast makeblastdb-fast
+  psipred-fast bowtie1-fast deltablast-fast
 )
 
 usage() {
@@ -135,7 +136,10 @@ Tools (short alias or full name, ordered by popularity):
   rpsblast | rpstblastn | makeprofiledb | rpsblast-fast  NCBI BLAST+ 2.9.0 CDD/PSSM search & DB builder (SIMD + CUDA 13/12)
   cdbfasta | cdbyank | cdbfasta-fast  CDBFASTA 0.99 & CDBYANK 0.981 bit-exact .cidx indexing (SIMD + CUDA 13/12)
   makeblastdb | blastdbcmd | makeblastdb-fast  NCBI BLAST+ 2.9.0 exact DB builder & extractor (SIMD + CUDA 13/12)
-  all                          Install all 92 tools
+  psipred | psipass2 | seq2mtx | chkparse | psipred-fast  PSIPRED v4.0 secondary structure predictor (zero weights, SIMD + CUDA 13/12)
+  bowtie | bowtie-build | bowtie1-fast  Bowtie 1 v0.12.7 ungapped short-read aligner & .ebwt builder (SIMD + CUDA 13/12)
+  deltablast | deltablast-fast  NCBI BLAST+ 2.9.0 domain-enhanced protein search (SIMD + CUDA 13/12)
+  all                          Install all 95 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -242,6 +246,9 @@ resolve_tool() {
     rpsblast|rpstblastn|makeprofiledb|rpsblast-fast|rpstblastn-fast|makeprofiledb-fast) echo "rpsblast-fast:rpsblast,rpstblastn,makeprofiledb" ;;
     cdbfasta|cdbyank|cdbfasta-fast|cdbyank-fast) echo "cdbfasta-fast:cdbfasta,cdbyank" ;;
     makeblastdb|blastdbcmd|makeblastdb-fast|blastdbcmd-fast) echo "makeblastdb-fast:makeblastdb,blastdbcmd" ;;
+    psipred|psipass2|seq2mtx|chkparse|psipred-fast) echo "psipred-fast:psipred,psipass2,seq2mtx,chkparse" ;;
+    bowtie|bowtie1|bowtie-build|bowtie1-fast) echo "bowtie1-fast:bowtie,bowtie-build" ;;
+    deltablast|deltablast-fast) echo "deltablast-fast:deltablast" ;;
     *) echo "" ;;
   esac
 }

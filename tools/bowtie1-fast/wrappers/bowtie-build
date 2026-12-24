@@ -1,0 +1,11 @@
+#!/bin/sh
+# Drop-in wrapper for Bowtie 1 bowtie-build (bowtie1-fast)
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+d=$(dirname "$self")
+if [ -x "$d/../bin/bowtie1-fast" ]; then
+    exec "$d/../bin/bowtie1-fast" build "$@"
+elif [ -x "$d/bowtie1-fast" ]; then
+    exec "$d/bowtie1-fast" build "$@"
+else
+    exec bowtie1-fast build "$@"
+fi

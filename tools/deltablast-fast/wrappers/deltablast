@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+SELF="$(readlink -f "$0")"
+DIR="$(dirname "$SELF")"
+exec "$DIR/../bin/deltablast-fast" "$@"

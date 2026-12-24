@@ -1,0 +1,7 @@
+/target/
+*.ebwt
+*.sam
+*.map
+*.o
+*.a
+*.so

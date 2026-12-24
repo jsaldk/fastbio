@@ -1,0 +1,27 @@
+[package]
+name = "psipred-fast"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Clean-room std-only Rust + C11 SIMD + dual CUDA 13/12 drop-in acceleration for PSIPRED v4.0 (psipred, psipass2, seq2mtx, chkparse, and batch proteome prediction)"
+
+[lib]
+name = "psipred_fast"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "psipred-fast"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = "symbols"
+
+[profile.test]
+opt-level = 3

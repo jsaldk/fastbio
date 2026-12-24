@@ -1,0 +1,7 @@
+#!/bin/sh
+# Drop-in wrapper for PSIPRED v4.0 seq2mtx (psipred-fast)
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+d=$(dirname "$self")
+if [ -x "$d/../bin/psipred-fast" ]; then exec "$d/../bin/psipred-fast" --program seq2mtx "$@"; fi
+if [ -x "$d/psipred-fast" ]; then exec "$d/psipred-fast" --program seq2mtx "$@"; fi
+exec psipred-fast --program seq2mtx "$@"

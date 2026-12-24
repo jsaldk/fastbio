@@ -2126,6 +2126,72 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "GPU A5000 / L40 (575k mkdb / dbcmd)", throughput: "1.01s / 1.20s", speedup: "10.9x / 8.3x", parity: "Stock==CPU==GPU", vram: "670-892 MiB" },
         ],
     },
+    ToolSpec {
+        name: "psipred-fast",
+        bin: "psipred-fast",
+        alias: "psipred",
+        dir: "tools/psipred-fast",
+        cuda_so: "libpsipred_fast_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "PSIPRED v4.0 (psipred, psipass2, seq2mtx, chkparse; zero weights bundled)",
+        summary: "Clean-room std-only Rust + C11 AVX-512/AVX2 + dual CUDA 13/12 secondary structure predictor (CPU default)",
+        peak_throughput: "100 SwissProt proteins in 0.13s CPU / 5,000 proteins in 3.26s A5000 (582k aa/s)",
+        peak_speedup: "526.5x 100-prot / 124.0x 2432aa CPU 16t | 152.1x A5000 (2.36x > 16t CPU at 5k)",
+        exact_parity: "100/100 BYTE-EXACT vs PSIPRED v4.0 (Q3=1.0000, 0.000 diff), CU13==CU12 exact",
+        vram: "0.00 GiB CPU default / 0.12-0.17 GiB VRAM (--device gpu)",
+        weights_hint: "Supply upstream PSIPRED v4.0 weights*.dat via CLI or --weights-dir (none bundled)",
+        cache_subdir: "psipred-fast",
+        example_cmd: "fastbio psipred predict --weights-dir /path/to/psipred/data --single -i proteins.fa -o out_dir",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC 16t (100p / 2432aa)", throughput: "0.13s / 0.03s", speedup: "526.5x / 124.0x", parity: "100/100 byte-exact", vram: "0.00 GiB" },
+            BenchRow { backend: "GPU A5000 / L40 (100p / 5000p)", throughput: "0.45s / 3.26s", speedup: "152.1x (582k aa/s)", parity: "Q3=100% CU13==CU12", vram: "124-166 MiB" },
+        ],
+    },
+    ToolSpec {
+        name: "bowtie1-fast",
+        bin: "bowtie1-fast",
+        alias: "bowtie",
+        dir: "tools/bowtie1-fast",
+        cuda_so: "libbowtie1_fast_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "Bowtie 1 v0.12.7 (bowtie & bowtie-build ungapped FM-index short-read aligner)",
+        summary: "Clean-room std-only Rust + C11 AVX-512/AVX2 + dual CUDA 13/12 Bowtie 1 drop-in (CPU default)",
+        peak_throughput: "E.coli 1M x 50bp -v 0 in 0.68s CPU 16t | -v 2 --best in 0.93s CPU / 1.42s A5000",
+        peak_speedup: "5.19x -v 0 / 4.96x bowtie-build / 3.53x -n 2 CPU | 21.0x A5000 / 18.8x L40 vs 1t",
+        exact_parity: "100.00% mapped parity, bidir .ebwt diff=0, 100.000% SHA-256 CPU==L40==A5000 CU13==CU12",
+        vram: "0.00 GiB CPU default / 0.25-0.63 GiB VRAM (--device gpu)",
+        weights_hint: "No weights required",
+        cache_subdir: "bowtie1-fast",
+        example_cmd: "fastbio bowtie -p 16 -v 2 --best ecoli_idx reads.fq out.bwt",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC 16t (1M -v 0 / build)", throughput: "0.68s / 0.68s", speedup: "5.19x / 4.96x", parity: "100.00% exact", vram: "0.00 GiB" },
+            BenchRow { backend: "GPU A5000 / L40 (1M -v 2 / -n 2)", throughput: "1.42s / 1.46s", speedup: "21.0x / 15.2x vs 1t", parity: "100% SHA-256==CPU", vram: "254-626 MiB" },
+        ],
+    },
+    ToolSpec {
+        name: "deltablast-fast",
+        bin: "deltablast-fast",
+        alias: "deltablast",
+        dir: "tools/deltablast-fast",
+        cuda_so: "libdeltablast_fast_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "NCBI BLAST+ 2.9.0 (deltablast; completes 100% of the NCBI BLAST+ 2.9.0 suite)",
+        summary: "Clean-room std-only Rust + C11 AVX-512/AVX2 + dual CUDA 13/12 DELTA-BLAST drop-in (CPU default)",
+        peak_throughput: "q50 x 100k DB in 2.86s CPU 16t | q500 x 100k in 19.95s CPU",
+        peak_speedup: "14.07x vs 1t / 2.84-3.46x vs 16t CPU | 2.93x L40 / 2.82x A5000 vs 1t (1-CPU cgroup)",
+        exact_parity: "96.8-97.0% recall (r=0.995), 98.1% domain rec, 100% SHA-256 CPU==L40==A5000 CU13==CU12",
+        vram: "0.00 GiB CPU default / 0.41-0.60 GiB VRAM (--device gpu)",
+        weights_hint: "No weights required (reads stock NCBI CDD/RPS & protein BLAST DBs directly)",
+        cache_subdir: "deltablast-fast",
+        example_cmd: "fastbio deltablast -rpsdb Cdd -db sprot -query q.fa -evalue 1e-5 -outfmt 6 -num_threads 16",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC 16t (q50 / q500 x 100k)", throughput: "2.86s / 19.95s", speedup: "14.07x 1t / 3.46x 16t", parity: "96.8% rec r=0.995", vram: "0.00 GiB" },
+            BenchRow { backend: "GPU L40 / A5000 (q50 x 100k, 1c)", throughput: "13.73s / 14.25s", speedup: "2.93x / 2.82x vs 1t", parity: "100% SHA-256==CPU", vram: "406-600 MiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
@@ -2785,7 +2851,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 92);
+        assert_eq!(TOOLS.len(), 95);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -2879,6 +2945,9 @@ mod tests {
             ("rpsblast", "rpsblast-fast"),
             ("cdbfasta", "cdbfasta-fast"),
             ("makeblastdb", "makeblastdb-fast"),
+            ("psipred", "psipred-fast"),
+            ("bowtie", "bowtie1-fast"),
+            ("deltablast", "deltablast-fast"),
         ] {
             assert_eq!(find_tool(alias).unwrap().name, full);
             assert_eq!(find_tool(full).unwrap().alias, alias);
