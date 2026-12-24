@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 64 Native Tools
+## Overview of All 70 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 64 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 70 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -761,6 +761,96 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub><b>0.40–1.01G</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
       <td><sub>CPU=CU13=CU12 exact across L4/A5000/L40</sub></td>
     </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/tblastn-fast/README.md">tblastn-fast</a></b><br><sub>NCBI BLAST+ 2.9.0 (<code>tblastn</code>/<code>blastx</code>) · <a href="https://blast.ncbi.nlm.nih.gov/">Code</a> · <a href="https://doi.org/10.1186/1471-2105-10-421">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-2-4-4-5x.svg" alt="2.4-4.5x"><br><sub>4.53× <code>tblastn</code> (500q × 37.9M) · 3.70× <code>blastx</code> 50k · 2.41× 575k (16t, default CPU)</sub></td>
+      <td><sub>21.3s → <b>4.69s</b> (<code>tblastn</code>) · 27.8s → <b>7.53s</b> (<code>blastx</code>)</sub></td>
+      <td><sub>0.20G → <b>0.28G</b> RAM (0 VRAM)</sub></td>
+      <td><sub>98.5–99.6% recall · r=0.996–0.998 · 100% frame</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-4-2-7-0x.svg" alt="4.2-7.0x"><br><sub>7.0× <code>blastx</code> 575k E2E (27–33× S1+2) · 4.2× <code>tblastn</code> 500q (L40/L4/A5000)</sub></td>
+      <td><sub>210.3s → <b>30.0s</b> (575k L40) · 21.3s → <b>5.04s</b> (L4)</sub></td>
+      <td><sub><b>0.72–1.09G</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>CPU=CU13=CU12 exact (13/13 configs)</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/blastn-fast/README.md">blastn-fast</a></b><br><sub>NCBI BLAST+ 2.9.0 (<code>blastn</code>/<code>megablast</code>) · <a href="https://blast.ncbi.nlm.nih.gov/">Code</a> · <a href="https://doi.org/10.1089/10665270050081478">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-2-1-6-2x.svg" alt="2.1-6.2x"><br><sub>6.16× <code>blastn-short</code> · 4.35× <code>blastn</code> · 3.89× <code>megablast</code> · 2.09× <code>dc-megablast</code> (16t)</sub></td>
+      <td><sub>11.2s → <b>1.81s</b> (short) · 5.22s → <b>1.20s</b> (<code>blastn</code>)</sub></td>
+      <td><sub>40M → <b>30M</b> (short) · 180M <code>blastn</code> (0 VRAM)</sub></td>
+      <td><sub>99.92–100% recall · r=0.999+ · 100% strand</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-6-6-21-4x.svg" alt="6.6-21.4x"><br><sub>21.4× <code>blastn-short</code> E2E (L4; 31–63× S1+2 across all 4 tasks)</sub></td>
+      <td><sub>11.2s → <b>0.52s</b> (L4 short) · 0.02–0.22s S1+2</sub></td>
+      <td><sub><b>0.24–0.54G</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>CPU=CU13=CU12 exact (all 4 tasks)</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/jackhmmer-fast/README.md">jackhmmer-fast</a></b><br><sub>HMMER 3.4 (<code>phmmer</code>/<code>jackhmmer</code>) · <a href="https://github.com/EddyRivasLab/hmmer">Code</a> · <a href="https://doi.org/10.1371/journal.pcbi.1002195">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-4-7-6-9x.svg" alt="4.7-6.9x"><br><sub>6.85× <code>phmmer</code> (5.26–5.63× 16t) · 4.66–5.78× <code>jackhmmer -N 3</code> (575k Swiss-Prot)</sub></td>
+      <td><sub>23.2s → <b>3.39–4.12s</b> (<code>phmmer</code>) · 82.3s → <b>14.2s</b> (<code>-N 3</code>)</sub></td>
+      <td><sub>186–405M → <b>387–509M</b> RAM (0 VRAM)</sub></td>
+      <td><sub>31,307/31,307 exact <code>phmmer</code> · 98.95% <code>-N 3</code></sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-3-4-9-1x.svg" alt="3.4-9.1x"><br><sub>9.09× <code>phmmer</code> L40 vs same-node stock (3.95× vs CPU) · L4/A5000 verified</sub></td>
+      <td><sub>59.1s → <b>6.50s</b> (L40 <code>phmmer</code>) · <b>25.9s</b> (<code>-N 3</code>)</sub></td>
+      <td><sub><b>0.35–0.74G</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>CPU=CU13=CU12 exact (14/14 configs)</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/nhmmer-fast/README.md">nhmmer-fast</a></b><br><sub>HMMER 3.4 (<code>nhmmer</code>/<code>hmmbuild</code>/<code>hmmalign</code>) · <a href="https://github.com/EddyRivasLab/hmmer">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btt403">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-3-3-10-6x.svg" alt="3.3-10.6x"><br><sub>10.55× <code>hmmalign</code> DNA · 5.79× prot · 5.10× <code>hmmbuild</code> 1t · 3.33× <code>nhmmer</code> (16t)</sub></td>
+      <td><sub>1.16s → <b>0.11s</b> (<code>hmmalign</code>) · 6.19s → <b>1.86s</b> (<code>nhmmer</code>)</sub></td>
+      <td><sub>70–190M RAM (bidir <code>.hmm</code>, 0 VRAM)</sub></td>
+      <td><sub>100% recall (r=0.9998) · 2,000/2,000 exact cols</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-5-5-15-6x.svg" alt="5.5-15.6x"><br><sub>15.55× <code>nhmmer</code> L40 vs 1t stock (4.4–6.0× vs same-node CPU on L40/L4/A5000)</sub></td>
+      <td><sub>60.4s → <b>3.88s</b> (40 HMM × 37.9 Mbp L40)</sub></td>
+      <td><sub><b>0.34G</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>CPU=CU13=CU12 exact (exact minus strand)</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/fimo-fast/README.md">fimo-fast</a></b><br><sub>MEME 4.11 (<code>fimo</code>/<code>mast</code>) · <a href="https://meme-suite.org/">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btr064">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-22-4-445x.svg" alt="22.4-445x"><br><sub>445× <code>fimo</code> DNA (280× 1t) · 123× prot · 87× <code>mast</code> DNA · 22.4× prot (16t, default CPU)</sub></td>
+      <td><sub>467s → <b>1.05s</b> (50 motifs × 37.9M) · 38.0s → <b>0.31s</b></sub></td>
+      <td><sub>4–294M → <b>98–142M</b> RAM (0 VRAM)</sub></td>
+      <td><sub>99.1–99.9% recall · r=0.99998 · 1t=16t</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-46-299x.svg" alt="46-299x"><br><sub>299× <code>fimo</code> E2E (3,797× GPU scan) · 49× prot · 46× <code>mast</code> (L40/L4/A5000)</sub></td>
+      <td><sub>467s → <b>1.56s</b> (0.12s scan L40) · 58.9s → <b>1.15s</b></sub></td>
+      <td><sub><b>0.24–0.48G</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>CPU=CU13=CU12 exact (14/14 configs)</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/viennarna-fast/README.md">viennarna-fast</a></b><br><sub>ViennaRNA 2.5.1 (<code>RNAfold</code>/<code>RNAeval</code>) · <a href="https://www.tbi.univie.ac.at/RNA/">Code</a> · <a href="https://doi.org/10.1186/1748-7188-6-26">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-4-0-61-5x.svg" alt="4.0-61.5x"><br><sub>61.5× vs 1t / 4.11× vs 16t MFE · 32.4× <code>-p</code> · 20.3× 2k-nt (default CPU)</sub></td>
+      <td><sub>24.0s → <b>0.39s</b> (500 MFE) · 6.21s → <b>1.51s</b> (2k, 16t)</sub></td>
+      <td><sub>10M → <b>65M</b> RAM (836 KB bin, 0 VRAM)</sub></td>
+      <td><sub>100% 0.00 kcal/mol (2,000 MFE + 1,400 eval)</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-4-3-40-6x.svg" alt="4.3-40.6x"><br><sub>40.6× vs 1t (500 MFE) · 4.34× vs 16t (2k, L40; verified on 5 GPU archs)</sub></td>
+      <td><sub>24.0s → <b>0.59s</b> (L40) · 6.21s → <b>1.43s</b> (2k L40)</sub></td>
+      <td><sub><b>≤0.75G</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>CPU=CU13=CU12 exact across 5 GPU archs</sub></td>
+    </tr>
   </tbody>
 </table>
 
@@ -845,6 +935,12 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**DIAMOND**](https://github.com/bbuchfink/diamond) (2.1.24, `makedb`/`blastp`) | Benjamin Buchfink, Klaus Reuter & Hajk-Georg Drost | [Code](https://github.com/bbuchfink/diamond) · [Paper](https://doi.org/10.1038/s41592-021-01101-x) · GPL-3.0 · [fastbio](tools/diamond-fast/README.md) |
 | [**IQ-TREE**](https://github.com/iqtree/iqtree2) (1.6.2, ML phylogenetics, `MFP`, `SH-aLRT`, `UFBoot`) | Bui Quang Minh, Heiko A. Schmidt, Olga Chernomor, Dominik Schrempf, Michael D. Woodhams, Arndt von Haeseler & Robert Lanfear | [Code](https://github.com/iqtree/iqtree2) · [Paper](https://doi.org/10.1093/molbev/msaa015) · GPL-2.0 · [fastbio](tools/iqtree-fast/README.md) |
 | [**minimap2**](https://github.com/lh3/minimap2) (2.17, `map-ont`/`map-pb`/`map-hifi`/`sr`/`asm5`/`asm10`/`asm20`) | Heng Li | [Code](https://github.com/lh3/minimap2) · [Paper](https://doi.org/10.1093/bioinformatics/bty191) · MIT · [fastbio](tools/minimap2-fast/README.md) |
+| [**NCBI BLAST+ (`tblastn`/`blastx`)**](https://blast.ncbi.nlm.nih.gov/) (2.9.0) | Stephen F. Altschul, Christiam Camacho, Thomas L. Madden, Alejandro A. Schäffer, Yi-Kuo Yu et al. (NCBI) | [Code](https://blast.ncbi.nlm.nih.gov/) · [Paper](https://doi.org/10.1186/1471-2105-10-421) · Public Domain / MIT · [fastbio](tools/tblastn-fast/README.md) |
+| [**NCBI BLAST+ (`blastn`/`megablast`)**](https://blast.ncbi.nlm.nih.gov/) (2.9.0) | Stephen F. Altschul, Zheng Zhang, Aleksandr Morgulis, Christiam Camacho, Thomas L. Madden et al. (NCBI) | [Code](https://blast.ncbi.nlm.nih.gov/) · [Paper](https://doi.org/10.1089/10665270050081478) · Public Domain / MIT · [fastbio](tools/blastn-fast/README.md) |
+| [**HMMER 3.4 (`phmmer`/`jackhmmer`)**](http://hmmer.org) (3.4) | Sean R. Eddy & HMMER development team (Eddy/Rivas Lab, Harvard) | [Code](https://github.com/EddyRivasLab/hmmer) · [Paper](https://doi.org/10.1371/journal.pcbi.1002195) · BSD-3-Clause · [fastbio](tools/jackhmmer-fast/README.md) |
+| [**HMMER 3.4 (`nhmmer`/`hmmbuild`/`hmmalign`)**](http://hmmer.org) (3.4) | Travis J. Wheeler, Sean R. Eddy & HMMER development team (Eddy/Rivas Lab, Harvard) | [Code](https://github.com/EddyRivasLab/hmmer) · [Paper](https://doi.org/10.1093/bioinformatics/btt403) · BSD-3-Clause · [fastbio](tools/nhmmer-fast/README.md) |
+| [**MEME Suite (`fimo`/`mast`)**](https://meme-suite.org/) (4.11.x) | Charles E. Grant, Timothy L. Bailey, William Stafford Noble & Michael Gribskov | [Code](https://meme-suite.org/) · [FIMO](https://doi.org/10.1093/bioinformatics/btr064) · [MAST](https://doi.org/10.1093/bioinformatics/14.1.48) · Clean-room MIT · [fastbio](tools/fimo-fast/README.md) |
+| [**ViennaRNA (`RNAfold`/`RNAeval`)**](https://www.tbi.univie.ac.at/RNA/) (2.5.1) | Ronny Lorenz, Stephan H. Bernhart, Christian Höner zu Siederdissen, Hakim Tafer, Christoph Flamm, Peter F. Stadler & Ivo L. Hofacker (Univ. of Vienna) | [Code](https://github.com/ViennaRNA/ViennaRNA) · [Paper](https://doi.org/10.1186/1748-7188-6-26) · Clean-room MIT · [fastbio](tools/viennarna-fast/README.md) |
 
 ---
 
@@ -852,7 +948,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 ```bash
 ./scripts/build_all.sh
-./dist/bin/fastbio list     # List all 64 registered tools
+./dist/bin/fastbio list     # List all 70 registered tools
 ./dist/bin/fastbio bench    # Print benchmark table
 ./dist/bin/fastbio info     # Inspect local CPU SIMD ISAs & NVIDIA GPUs
 ./dist/bin/fastbio doctor   # Verify toolchain and shared library health

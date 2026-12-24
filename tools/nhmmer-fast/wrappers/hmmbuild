@@ -1,0 +1,7 @@
+#!/bin/sh
+# Drop-in symlink-safe wrapper for HMMER 3.4 hmmbuild (nhmmer-fast)
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+d=$(dirname "$self")
+if [ -x "$d/../bin/nhmmer-fast" ]; then exec "$d/../bin/nhmmer-fast" "hmmbuild" "$@"; fi
+if [ -x "$d/nhmmer-fast" ]; then exec "$d/nhmmer-fast" "hmmbuild" "$@"; fi
+exec nhmmer-fast "hmmbuild" "$@"

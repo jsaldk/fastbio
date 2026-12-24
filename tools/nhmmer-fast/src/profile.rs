@@ -1,0 +1,209 @@
+//! Generic search profile (P7_PROFILE) supporting both MultiLocal and UniLocal modes
+//! across Amino, DNA, and RNA alphabets.
+
+use crate::alphabet::{Alphabet, MAX_K, MAX_KP};
+use crate::bg::Bg;
+use crate::hmm::*;
+
+pub const P_MM: usize = 0;
+pub const P_IM: usize = 1;
+pub const P_DM: usize = 2;
+pub const P_BM: usize = 3;
+pub const P_MD: usize = 4;
+pub const P_DD: usize = 5;
+pub const P_MI: usize = 6;
+pub const P_II: usize = 7;
+pub const P_NTRANS: usize = 8;
+
+pub const XE: usize = 0;
+pub const XN: usize = 1;
+pub const XJ: usize = 2;
+pub const XC: usize = 3;
+pub const LOOP: usize = 0;
+pub const MOVE: usize = 1;
+
+const NEG_INF: f32 = f32::NEG_INFINITY;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    MultiLocal,
+    UniLocal,
+}
+
+#[derive(Clone, Debug)]
+pub struct Profile {
+    pub alph: Alphabet,
+    pub mode: Mode,
+    pub m: usize,
+    pub max_length: i32,
+    pub tsc: Vec<[f32; P_NTRANS]>,
+    pub msc: Vec<[f32; MAX_KP]>,
+    pub isc: Vec<[f32; MAX_KP]>,
+    pub xsc: [[f32; 2]; 4],
+    pub nj: f32,
+    pub l: usize,
+    pub name: String,
+    pub acc: Option<String>,
+    pub desc: Option<String>,
+    pub evparam: [f32; 6],
+    pub cutoff: [f32; 6],
+    pub has_ga: bool,
+    pub has_tc: bool,
+    pub has_nc: bool,
+    pub compo: [f32; MAX_K],
+    pub consensus: Vec<u8>,
+    pub rf: Option<Vec<u8>>,
+    pub mm: Option<Vec<u8>>,
+    pub cs: Option<Vec<u8>>,
+}
+
+impl Profile {
+    #[inline]
+    pub fn tsc(&self, k: usize, s: usize) -> f32 {
+        self.tsc[k][s]
+    }
+    #[inline]
+    pub fn msc(&self, k: usize, x: usize) -> f32 {
+        self.msc[k][x]
+    }
+    #[inline]
+    pub fn isc(&self, k: usize, x: usize) -> f32 {
+        self.isc[k][x]
+    }
+
+    pub fn config(hmm: &Hmm, bg: &Bg, l: usize) -> Profile {
+        Self::config_mode(hmm, bg, l, Mode::MultiLocal)
+    }
+
+    pub fn config_unilocal(hmm: &Hmm, bg: &Bg, l: usize) -> Profile {
+        Self::config_mode(hmm, bg, l, Mode::UniLocal)
+    }
+
+    pub fn config_mode(hmm: &Hmm, bg: &Bg, l: usize, mode: Mode) -> Profile {
+        let alph = hmm.alph;
+        let k_alph = alph.k();
+        let kp = alph.kp();
+        let m = hmm.m;
+        let mut tsc = vec![[NEG_INF; P_NTRANS]; m + 1];
+        let mut msc = vec![[NEG_INF; MAX_KP]; m + 1];
+        let mut isc = vec![[NEG_INF; MAX_KP]; m + 1];
+
+        let occ = calculate_occupancy(hmm);
+        let mut z = 0.0f32;
+        for k in 1..=m {
+            z += occ[k] * ((m - k + 1) as f32);
+        }
+        for k in 1..=m {
+            tsc[k - 1][P_BM] = ((occ[k] / z) as f64).ln() as f32;
+        }
+        let mut xsc = [[0.0f32; 2]; 4];
+        let nj = match mode {
+            Mode::MultiLocal => {
+                xsc[XE][MOVE] = -(std::f64::consts::LN_2 as f32);
+                xsc[XE][LOOP] = -(std::f64::consts::LN_2 as f32);
+                1.0f32
+            }
+            Mode::UniLocal => {
+                xsc[XE][MOVE] = 0.0;
+                xsc[XE][LOOP] = NEG_INF;
+                0.0f32
+            }
+        };
+
+        for k in 1..m {
+            let t = &hmm.t[k];
+            let tp = &mut tsc[k];
+            tp[P_MM] = (t[H_MM] as f64).ln() as f32;
+            tp[P_MI] = (t[H_MI] as f64).ln() as f32;
+            tp[P_MD] = (t[H_MD] as f64).ln() as f32;
+            tp[P_IM] = (t[H_IM] as f64).ln() as f32;
+            tp[P_II] = (t[H_II] as f64).ln() as f32;
+            tp[P_DM] = (t[H_DM] as f64).ln() as f32;
+            tp[P_DD] = (t[H_DD] as f64).ln() as f32;
+        }
+
+        let mut sc = [NEG_INF; MAX_KP];
+        sc[k_alph] = NEG_INF;
+        sc[kp - 2] = NEG_INF;
+        sc[kp - 1] = NEG_INF;
+        for k in 1..=m {
+            for x in 0..k_alph {
+                sc[x] = ((hmm.mat[k][x] as f64) / (bg.f[x] as f64)).ln() as f32;
+            }
+            alph.fexpect_sc_vec(&mut sc[..kp], &bg.f[..k_alph]);
+            msc[k][..kp].copy_from_slice(&sc[..kp]);
+        }
+        for x in 0..kp {
+            for k in 1..m {
+                isc[k][x] = 0.0;
+            }
+            isc[m][x] = NEG_INF;
+        }
+        for k in 1..=m {
+            isc[k][k_alph] = NEG_INF;
+            isc[k][kp - 2] = NEG_INF;
+            isc[k][kp - 1] = NEG_INF;
+        }
+        for k in 0..=m {
+            msc[k][k_alph] = NEG_INF;
+            msc[k][kp - 1] = NEG_INF;
+        }
+
+        let mut gm = Profile {
+            alph,
+            mode,
+            m,
+            max_length: hmm.max_length,
+            tsc,
+            msc,
+            isc,
+            xsc,
+            nj,
+            l: 0,
+            name: hmm.name.clone(),
+            acc: hmm.acc.clone(),
+            desc: hmm.desc.clone(),
+            evparam: hmm.evparam,
+            cutoff: hmm.cutoff,
+            has_ga: hmm.has_ga,
+            has_tc: hmm.has_tc,
+            has_nc: hmm.has_nc,
+            compo: hmm.compo,
+            consensus: hmm.consensus.clone(),
+            rf: hmm.rf.clone(),
+            mm: hmm.mm.clone(),
+            cs: hmm.cs.clone(),
+        };
+        gm.reconfig_length(l);
+        gm
+    }
+
+    pub fn reconfig_length(&mut self, l: usize) {
+        let pmove = (2.0f32 + self.nj) / (l as f32 + 2.0f32 + self.nj);
+        let ploop = 1.0f32 - pmove;
+        let lp = (ploop as f64).ln() as f32;
+        let lm = (pmove as f64).ln() as f32;
+        for s in [XN, XC, XJ] {
+            self.xsc[s][LOOP] = lp;
+            self.xsc[s][MOVE] = lm;
+        }
+        if self.mode == Mode::UniLocal {
+            self.xsc[XJ][LOOP] = NEG_INF;
+            self.xsc[XJ][MOVE] = NEG_INF;
+        }
+        self.l = l;
+    }
+}
+
+pub fn calculate_occupancy(hmm: &Hmm) -> Vec<f32> {
+    let m = hmm.m;
+    let mut mocc = vec![0.0f32; m + 1];
+    mocc[0] = 0.0;
+    mocc[1] = hmm.t[0][H_MI] + hmm.t[0][H_MM];
+    for k in 2..=m {
+        let a = mocc[k - 1] * (hmm.t[k - 1][H_MM] + hmm.t[k - 1][H_MI]);
+        let b = (1.0f64 - mocc[k - 1] as f64) * hmm.t[k - 1][H_DM] as f64;
+        mocc[k] = (a as f64 + b) as f32;
+    }
+    mocc
+}

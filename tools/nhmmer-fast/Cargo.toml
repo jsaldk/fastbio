@@ -1,0 +1,26 @@
+[package]
+name = "nhmmer-fast"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-3-Clause"
+description = "Clean-room pure-Rust AVX-512/AVX2 SIMD + optional dual CUDA 13/12 drop-in acceleration of HMMER 3.4 nhmmer, hmmbuild, and hmmalign"
+
+[lib]
+name = "nhmmer_fast"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "nhmmer-fast"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+
+[profile.test]
+opt-level = 3

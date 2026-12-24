@@ -27,6 +27,7 @@ ALL_TOOLS=(
   seqkit-fast mummer-fast newick-utils-fast phylip-fast bcftools-fast fastme-fast
   vsearch-fast glimmer3-fast foldmason-fast foldseek-fast
   hhsuite-fast diamond-fast iqtree-fast minimap2-fast
+  tblastn-fast blastn-fast jackhmmer-fast nhmmer-fast fimo-fast viennarna-fast
 )
 
 usage() {
@@ -101,7 +102,13 @@ Tools (short alias or full name, ordered by popularity):
   diamond | diamond-fast       DIAMOND 2.1.24 protein search & indexing (makedb/blastp, SIMD + CUDA 13/12)
   iqtree | iqtree-fast         IQ-TREE 1.6.2 ML phylogenetics & ModelFinder (SIMD + CUDA 13/12)
   minimap2 | minimap2-fast     minimap2 2.17 long/short-read & genome aligner (SIMD + CUDA 13/12)
-  all                          Install all 64 tools
+  tblastn | blastx | tblastn-fast  NCBI BLAST+ 2.9.0 tblastn & blastx (SIMD + CUDA 13/12)
+  blastn | megablast | blastn-fast  NCBI BLAST+ 2.9.0 blastn/megablast/dc-megablast (SIMD + CUDA 13/12)
+  jackhmmer | phmmer | jackhmmer-fast  HMMER 3.4 phmmer & jackhmmer iterative search (SIMD + CUDA 13/12)
+  nhmmer | hmmbuild | hmmalign | nhmmer-fast  HMMER 3.4 DNA search, build & align (SIMD + CUDA 13/12)
+  fimo | mast | fimo-fast      MEME 4.11 fimo & mast DNA/protein motif scanning (SIMD + CUDA 13/12)
+  viennarna | RNAfold | RNAeval | viennarna-fast  ViennaRNA 2.5.1 RNAfold & RNAeval (SIMD + CUDA 13/12)
+  all                          Install all 70 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -180,6 +187,12 @@ resolve_tool() {
     diamond|diamond-fast)       echo "diamond-fast:diamond" ;;
     iqtree|iqtree2|iqtree-fast) echo "iqtree-fast:iqtree" ;;
     minimap2|minimap2-fast)     echo "minimap2-fast:minimap2" ;;
+    tblastn|blastx|tblastn-fast|blastx-fast) echo "tblastn-fast:tblastn,blastx" ;;
+    blastn|megablast|blastn-fast) echo "blastn-fast:blastn" ;;
+    jackhmmer|phmmer|jackhmmer-fast|phmmer-fast) echo "jackhmmer-fast:phmmer,jackhmmer" ;;
+    nhmmer|hmmbuild|hmmalign|nhmmer-fast) echo "nhmmer-fast:nhmmer,hmmbuild,hmmalign" ;;
+    fimo|mast|fimo-fast|mast-fast) echo "fimo-fast:fimo,mast" ;;
+    viennarna|RNAfold|RNAeval|rnafold|rnaeval|viennarna-fast) echo "viennarna-fast:RNAfold,RNAeval" ;;
     *) echo "" ;;
   esac
 }

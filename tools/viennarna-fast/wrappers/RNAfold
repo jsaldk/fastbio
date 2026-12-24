@@ -1,0 +1,7 @@
+#!/bin/sh
+# Drop-in wrapper for ViennaRNA 2.5.1 RNAfold (viennarna-fast)
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+d=$(dirname "$self")
+if [ -x "$d/../bin/viennarna-fast" ]; then exec "$d/../bin/viennarna-fast" "RNAfold" "$@"; fi
+if [ -x "$d/viennarna-fast" ]; then exec "$d/viennarna-fast" "RNAfold" "$@"; fi
+exec viennarna-fast "RNAfold" "$@"
