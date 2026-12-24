@@ -31,6 +31,7 @@ ALL_TOOLS=(
   psiblast-fast usalign-fast star-fast
   raxml-fast metabat2-fast minced-fast pilercr-fast pear-fast fasta3-fast
   jellyfish-fast ccmpred-fast trnascan-fast hbplus-fast
+  msms-fast kmc-fast dialignt-fast blastmask-fast tblastx-fast
 )
 
 usage() {
@@ -124,7 +125,12 @@ Tools (short alias or full name, ordered by popularity):
   ccmpred | ccmpred-fast       CCMpred PLM protein coevolutionary contacts (SIMD + CUDA 13/12)
   trnascan | tRNAscan-SE | trnascan-fast  tRNAscan-SE zero-Perl tRNA gene finder (SIMD + CUDA 13/12)
   hbplus | hbplus-fast         HBPLUS v3.2 protein H-bond (.hb2) & contact (.nb2) calculator (SIMD + CUDA 13/12)
-  all                          Install all 83 tools
+  msms | msms-fast             MSMS v2.6.1 rolling-probe SES/SAS molecular surface mesh & area (SIMD + CUDA 13/12)
+  kmc | kmc_dump | kmc_tools | kmc-fast  KMC 3.0.0 exact k-mer counting & set algebra (SIMD + CUDA 13/12)
+  dialignt | dialign-t | dialignt-fast  DIALIGN-T v0.2.2 segment-based protein & DNA MSA (SIMD + CUDA 13/12)
+  blastmask | segmasker | dustmasker | blastmask-fast  BLAST+ 2.9.0 exact segmasker & dustmasker (SIMD + CUDA 13/12)
+  tblastx | tblastx-fast       NCBI BLAST+ 2.9.0 6-frame translated DNA tblastx search (SIMD + CUDA 13/12)
+  all                          Install all 88 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -222,6 +228,11 @@ resolve_tool() {
     ccmpred|ccmpred-fast)       echo "ccmpred-fast:ccmpred" ;;
     trnascan|tRNAscan-SE|trnascan-fast|tRNAscan-SE-fast) echo "trnascan-fast:tRNAscan-SE" ;;
     hbplus|hbplus-fast)         echo "hbplus-fast:hbplus" ;;
+    msms|msms-fast)             echo "msms-fast:msms" ;;
+    kmc|kmc_dump|kmc_tools|kmc-fast) echo "kmc-fast:kmc,kmc_dump,kmc_tools" ;;
+    dialignt|dialign-t|dialignt-fast|dialign-t-fast) echo "dialignt-fast:dialign-t" ;;
+    blastmask|segmasker|dustmasker|blastmask-fast|segmasker-fast|dustmasker-fast) echo "blastmask-fast:segmasker,dustmasker" ;;
+    tblastx|tblastx-fast)       echo "tblastx-fast:tblastx" ;;
     *) echo "" ;;
   esac
 }

@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 83 Native Tools
+## Overview of All 88 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 83 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 88 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -1046,6 +1046,81 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub><b>6–377M</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
       <td><sub>100% bit-exact CPU=L40=A5000 CU13=CU12</sub></td>
     </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/msms-fast/README.md">msms-fast</a></b><br><sub>MSMS v2.6.1 (rolling-probe SES/SAS surface mesh &amp; area) · <a href="https://ccsb.scripps.edu/msms/">Code</a> · <a href="https://doi.org/10.1002/(SICI)1097-0282(199603)38:3%3C305::AID-BIP4%3E3.0.CO;2-Y">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-6-8-8-9x.svg" alt="6.8-8.9x"><br><sub>8.9× <code>7ua3A</code> (35.6k atoms <code>d=1.0</code>) · 6.8× <code>d=3.0</code> · 7.0× <code>ases</code> (16t, default CPU)</sub></td>
+      <td><sub>5.98s → <b>0.67s</b> (<code>d=1.0</code>) · 7.86s → <b>1.16s</b> (<code>d=3.0</code>)</sub></td>
+      <td><sub>157M RAM (0 VRAM; fixes <code>1tim</code> +4πR² bug)</sub></td>
+      <td><sub>SAS 0.000% · SES +0.03% (<code>1crn</code>) · 0.023 Å dist</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-3-4-3-9x.svg" alt="3.4-3.9x"><br><sub>3.9× A5000 · 3.4× L40 (<code>7ua3A</code> 35.6k atoms, CUDA 13/12)</sub></td>
+      <td><sub>5.98s → <b>1.54s</b> (A5000) · <b>1.74s</b> (L40)</sub></td>
+      <td><sub><b>43–74M</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>24/24 CPU=L40=A5000 CU13=CU12 exact</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/kmc-fast/README.md">kmc-fast</a></b><br><sub>KMC 3.0.0 (<code>kmc</code>/<code>kmc_dump</code>/<code>kmc_tools</code> k-mer counting &amp; set ops) · <a href="https://github.com/refresh-bio/KMC">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btx304">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-4-9-42-6x.svg" alt="4.9-42.6x"><br><sub>42.6× <i>Aquifex</i> · 7.9× 150M / 4.9× 450M FASTQ · 26× <code>histogram</code> · 15.3× <code>intersect</code> (16t)</sub></td>
+      <td><sub>2.13s → <b>0.05s</b> (<i>Aquifex</i>) · 4.15s → <b>0.85s</b> (450M)</sub></td>
+      <td><sub>728 KB bin (zero disk spill, 0 VRAM)</sub></td>
+      <td><sub>100.00% exact (<code>diff=0</code>) across 30 cases + 5 subtools</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-7-8-9-1x.svg" alt="7.8-9.1x"><br><sub>9.1× A5000 · 7.8× L40 vs 1t (450 Mbp FASTQ <code>k=25</code>)</sub></td>
+      <td><sub>22.36s → <b>2.47s</b> (A5000) · <b>2.85s</b> (L40)</sub></td>
+      <td><sub><b>1.8–2.3G</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>100% bit-exact <code>.kmc_pre/.kmc_suf</code> CPU=GPU</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/dialignt-fast/README.md">dialignt-fast</a></b><br><sub>DIALIGN-T v0.2.2 (segment-based protein &amp; DNA <code>-D</code> MSA) · <a href="https://dialign-tx.gobics.de/">Code</a> · <a href="https://doi.org/10.1186/1748-7188-3-6">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-71-7-107-5x.svg" alt="71.7-107.5x"><br><sub>107.5× <code>dna_50</code> · 86.9× <code>dna_100</code> · 79.8× <code>dhfr_50</code> · 71.7× <code>dhfr_200</code> (16t, default CPU)</sub></td>
+      <td><sub>11.82s → <b>0.11s</b> (<code>dna_50</code>) · 51.98s → <b>0.73s</b> (<code>dhfr_200</code>)</sub></td>
+      <td><sub>11M → <b>8M</b> RAM (0 VRAM)</sub></td>
+      <td><sub>SP 0.97–1.02× (beats stock 7/9) · 96–98% F1</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-24-9-34-0x.svg" alt="24.9-34.0x"><br><sub>34.0× A5000 · 27.5× L40 (<code>dna_100</code>) · 24.9× A5000 (<code>dhfr_200</code>)</sub></td>
+      <td><sub>33.28s → <b>0.98s</b> (A5000) · 51.98s → <b>2.09s</b> (<code>dhfr_200</code>)</sub></td>
+      <td><sub><b>0.30–0.53G</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>36/36 GPU=CPU 100% bit-exact</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/blastmask-fast/README.md">blastmask-fast</a></b><br><sub>NCBI BLAST+ 2.9.0 (<code>segmasker</code> &amp; <code>dustmasker</code>) · <a href="https://blast.ncbi.nlm.nih.gov/">Code</a> · <a href="https://doi.org/10.1089/cmb.2006.13.1028">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-26-0-50-8x.svg" alt="26.0-50.8x"><br><sub>36.7× <code>segmasker</code> 575k SwissProt (50.8× <code>-w 15</code>) · 26.0× <code>dustmasker</code> 111M (16t)</sub></td>
+      <td><sub>55.35s → <b>1.51s</b> (575k) · 16.64s → <b>0.64s</b> (111M)</sub></td>
+      <td><sub>Pure CPU (0 VRAM)</sub></td>
+      <td><sub>100.00% BYTE-EXACT (<code>diff=0</code>) vs BLAST+ 2.9.0</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-16-6-30-2x.svg" alt="16.6-30.2x"><br><sub>30.2× A5000 <code>segmasker</code> 575k · 18.0× L40 / 16.6× A5000 <code>dustmasker</code> 111M</sub></td>
+      <td><sub>55.35s → <b>1.83s</b> (A5000) · 16.64s → <b>1.00s</b> (A5000)</sub></td>
+      <td><sub><b>0.44–1.31G</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>100.00% BYTE-EXACT Stock=CPU=CU13=CU12</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/tblastx-fast/README.md">tblastx-fast</a></b><br><sub>NCBI BLAST+ 2.9.0 (<code>tblastx</code> 6-frame vs 6-frame) · <a href="https://blast.ncbi.nlm.nih.gov/">Code</a> · <a href="https://doi.org/10.1186/1471-2105-10-421">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-2-5-3-3x.svg" alt="2.5-3.3x"><br><sub>3.32× <code>q50×s2000</code> · 2.85× <code>-seg no</code> · 2.46× 38Mb genome (16t, default CPU)</sub></td>
+      <td><sub>1.03s → <b>0.31s</b> (<code>s2000</code>) · 10.45s → <b>4.24s</b> (38Mb)</sub></td>
+      <td><sub>17.4M → <b>5.1M</b> RAM (−3.4×, 0 VRAM)</sub></td>
+      <td><sub>100.00% pair rec (r=0.9994–1.0) · v4/v5 DB</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-5-4-9-4x.svg" alt="5.4-9.4x"><br><sub>9.37× L40 · 8.48× A5000 vs 1t (<b>1.88× vs 16t</b> on 38Mb genome)</sub></td>
+      <td><sub>21.46s 1t / 4.31s 16t → <b>2.29s</b> (L40) · <b>2.53s</b> (A5000)</sub></td>
+      <td><sub><b>0.23–0.45G</b> VRAM (<code>--device gpu</code> CUDA 13/12)</sub></td>
+      <td><sub>12-way CPU=L40=A5000 CU13=CU12 exact</sub></td>
+    </tr>
   </tbody>
 </table>
 
@@ -1149,6 +1224,11 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**CCMpred**](https://github.com/soedinglab/CCMpred) (PLM coevolutionary contact prediction) | Stefan Seemayer, Markus Gruber & Johannes Söding | [Code](https://github.com/soedinglab/CCMpred) · [Paper](https://doi.org/10.1093/bioinformatics/btu500) · AGPL-3.0 / Clean-room MIT · [fastbio](tools/ccmpred-fast/README.md) |
 | [**tRNAscan-SE**](http://lowelab.ucsc.edu/tRNAscan-SE/) (tRNA gene detection in genomes & metagenomes) | Todd M. Lowe & Sean R. Eddy | [Code](http://lowelab.ucsc.edu/tRNAscan-SE/) · [Paper](https://doi.org/10.1093/nar/25.5.955) · GPL-2.0 / Clean-room MIT · [fastbio](tools/trnascan-fast/README.md) |
 | [**HBPLUS**](https://www.ebi.ac.uk/thornton-srv/software/HBPLUS/) (v3.2, hydrogen-bond & non-bonded contact calculator) | Ian K. McDonald & Janet M. Thornton | [Code](https://www.ebi.ac.uk/thornton-srv/software/HBPLUS/) · [Paper](https://doi.org/10.1006/jmbi.1994.1334) · Academic / Clean-room MIT · [fastbio](tools/hbplus-fast/README.md) |
+| [**MSMS**](https://ccsb.scripps.edu/msms/) (v2.6.1, rolling-probe SES/SAS molecular surface triangulation) | Michel F. Sanner, Arthur J. Olson & Jean-Claude Spehner (Scripps) | [Code](https://ccsb.scripps.edu/msms/) · [Paper](https://doi.org/10.1002/(SICI)1097-0282(199603)38:3%3C305::AID-BIP4%3E3.0.CO;2-Y) · Academic / Clean-room MIT · [fastbio](tools/msms-fast/README.md) |
+| [**KMC**](https://github.com/refresh-bio/KMC) (3.0.0, `kmc`/`kmc_dump`/`kmc_tools` k-mer counting & algebra) | Marek Kokot, Maciej Długosz & Sebastian Deorowicz (REFRESH) | [Code](https://github.com/refresh-bio/KMC) · [Paper](https://doi.org/10.1093/bioinformatics/btx304) · GPL-3.0 / Clean-room MIT · [fastbio](tools/kmc-fast/README.md) |
+| [**DIALIGN-T**](https://dialign-tx.gobics.de/) (v0.2.2, segment-based multiple sequence alignment) | Amarendran R. Subramanian, Michael Kaufmann & Burkhard Morgenstern | [Code](https://dialign-tx.gobics.de/) · [Paper](https://doi.org/10.1186/1748-7188-3-6) · LGPL-2.1 / Clean-room MIT · [fastbio](tools/dialignt-fast/README.md) |
+| [**NCBI BLAST+ (`segmasker`/`dustmasker`)**](https://blast.ncbi.nlm.nih.gov/) (2.9.0, SEG & SDUST low-complexity masking) | John C. Wootton, Scott Federhen, Aleksandr Morgulis, E. Michael Gertz, Alejandro A. Schäffer & Richa Agarwala (NCBI) | [Code](https://blast.ncbi.nlm.nih.gov/) · [SEG](https://doi.org/10.1016/0097-8485(93)85006-X) · [SDUST](https://doi.org/10.1089/cmb.2006.13.1028) · Public Domain / MIT · [fastbio](tools/blastmask-fast/README.md) |
+| [**NCBI BLAST+ (`tblastx`)**](https://blast.ncbi.nlm.nih.gov/) (2.9.0, 6-frame translated DNA search) | Stephen F. Altschul, Christiam Camacho, Thomas L. Madden, Alejandro A. Schäffer et al. (NCBI) | [Code](https://blast.ncbi.nlm.nih.gov/) · [Paper](https://doi.org/10.1186/1471-2105-10-421) · Public Domain / MIT · [fastbio](tools/tblastx-fast/README.md) |
 
 ---
 
@@ -1156,7 +1236,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 ```bash
 ./scripts/build_all.sh
-./dist/bin/fastbio list     # List all 83 registered tools
+./dist/bin/fastbio list     # List all 88 registered tools
 ./dist/bin/fastbio bench    # Print benchmark table
 ./dist/bin/fastbio info     # Inspect local CPU SIMD ISAs & NVIDIA GPUs
 ./dist/bin/fastbio doctor   # Verify toolchain and shared library health

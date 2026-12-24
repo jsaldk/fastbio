@@ -1,0 +1,7 @@
+#!/bin/sh
+# Drop-in wrapper for NCBI BLAST+ 2.9.0 tblastx (tblastx-fast)
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+d=$(dirname "$self")
+if [ -x "$d/../bin/tblastx-fast" ]; then exec "$d/../bin/tblastx-fast" "$@"; fi
+if [ -x "$d/tblastx-fast" ]; then exec "$d/tblastx-fast" "$@"; fi
+exec tblastx-fast "$@"

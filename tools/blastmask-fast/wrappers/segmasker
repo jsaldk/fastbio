@@ -1,0 +1,11 @@
+#!/bin/sh
+# Drop-in wrapper for NCBI BLAST+ segmasker (blastmask-fast)
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+d=$(dirname "$self")
+if [ -x "$d/../bin/blastmask-fast" ]; then
+    exec "$d/../bin/blastmask-fast" --program segmasker "$@"
+elif [ -x "$d/blastmask-fast" ]; then
+    exec "$d/blastmask-fast" --program segmasker "$@"
+else
+    exec blastmask-fast --program segmasker "$@"
+fi

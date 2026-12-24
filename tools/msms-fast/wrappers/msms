@@ -1,0 +1,9 @@
+#!/bin/sh
+# Drop-in replacement wrapper for MSMS v2.6.1.
+# Resolves symlinks cleanly so symlinked installs under bin/ never loop.
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+d=$(dirname "$self")
+for b in "$d/../bin/msms-fast" "$d/msms-fast"; do
+    [ -x "$b" ] && exec "$b" "$@"
+done
+exec msms-fast "$@"

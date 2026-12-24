@@ -1,0 +1,155 @@
+#ifndef MSMS_CORE_H
+#define MSMS_CORE_H
+
+#include "msms_geom.h"
+#include <stdint.h>
+
+#define MSMS_SIMD_AUTO   0
+#define MSMS_SIMD_SCALAR 1
+#define MSMS_SIMD_AVX2   2
+#define MSMS_SIMD_AVX512 3
+
+typedef struct {
+    int32_t n_atoms;
+    const double  *ax;
+    const double  *ay;
+    const double  *az;
+    const double  *ar;
+    const double  *ar_exp;
+    const int32_t *nbr_off;
+    const int32_t *nbr_idx;
+
+    double rp;
+
+    const MsmsProbeGeom *probes;
+    const int32_t *probe_cell_off;
+    const int32_t *probe_cell_idx;
+    double p_ox, p_oy, p_oz, p_inv_cell;
+    int32_t p_nx, p_ny, p_nz;
+
+    const MsmsArcGeom *arcs;
+    const int32_t *arc_cell_off;
+    const int32_t *arc_cell_idx;
+    double a_ox, a_oy, a_oz, a_inv_cell;
+    int32_t a_nx, a_ny, a_nz;
+
+    const int32_t *ea_cell_off;
+    const int32_t *ea_cell_idx;
+    double e_ox, e_oy, e_oz, e_inv_cell;
+    int32_t e_nx, e_ny, e_nz;
+} MsmsSdfContext;
+
+/* Runtime CPUID detection & SIMD mode resolution. */
+int32_t msms_detect_simd(void);
+int32_t msms_resolve_simd(int32_t requested);
+
+/* Vectorized neighbor count / fill for atoms in [atom_lo, atom_hi). */
+void msms_find_neighbors_range(
+    const double  *ax, const double *ay, const double *az, const double *ar_exp,
+    const uint8_t *buried,
+    const int32_t *cell_off, const int32_t *cell_idx,
+    double ox, double oy, double oz, double inv_cell,
+    int32_t nx, int32_t ny, int32_t nz,
+    int32_t atom_lo, int32_t atom_hi,
+    int32_t simd_mode,
+    int32_t *out_counts,     /* len = atom_hi - atom_lo */
+    int32_t *out_nbrs,       /* NULL in count pass; filled in write pass */
+    const int32_t *write_off /* offsets into out_nbrs when out_nbrs != NULL */
+);
+
+/* Compute exposed arcs for candidate overlapping pairs [pair_lo, pair_hi).
+ * Appends exposed arcs tightly into caller-provided buffer (if cap sufficient)
+ * or counts them when out_arcs == NULL. Returns total exposed arcs in range. */
+int32_t msms_eval_pairs_compact(
+    const int32_t *pair_i,
+    const int32_t *pair_j,
+    int32_t        pair_lo,
+    int32_t        pair_hi,
+    const double  *ax,
+    const double  *ay,
+    const double  *az,
+    const double  *ar_exp,
+    const int32_t *nbr_off,
+    const int32_t *nbr_idx,
+    MsmsExposedArc *out_arcs,
+    int32_t         out_cap
+);
+
+/* Compute exposed arcs for candidate overlapping pairs [pair_lo, pair_hi).
+ * out_arcs has capacity (pair_hi - pair_lo) * MSMS_MAX_ARCS_PER_PAIR;
+ * out_counts[k] receives number of exposed arcs for pair pair_lo + k. */
+void msms_eval_pairs_range(
+    const int32_t *pair_i,
+    const int32_t *pair_j,
+    int32_t        pair_lo,
+    int32_t        pair_hi,
+    const double  *ax,
+    const double  *ay,
+    const double  *az,
+    const double  *ar_exp,
+    const int32_t *nbr_off,
+    const int32_t *nbr_idx,
+    int32_t        simd_mode,
+    int32_t       *out_counts,
+    MsmsExposedArc *out_arcs
+);
+
+/* Evaluate exact rolling-probe SDF at narrow-band voxel coordinates [lo, hi). */
+void msms_eval_sdf_range(
+    const MsmsSdfContext *ctx,
+    const double *qx,
+    const double *qy,
+    const double *qz,
+    int32_t       lo,
+    int32_t       hi,
+    int32_t       simd_mode,
+    double       *out_phi
+);
+
+/* Project surface-net vertices onto exact analytical SES (phi = 0) and compute
+ * exact outward unit normals, vertex type, and closest atom index. */
+void msms_project_vertices_range(
+    const MsmsSdfContext *ctx,
+    const double *v0x,
+    const double *v0y,
+    const double *v0z,
+    double        max_disp,
+    int32_t       lo,
+    int32_t       hi,
+    int32_t       simd_mode,
+    double       *out_vx,
+    double       *out_vy,
+    double       *out_vz,
+    double       *out_nx,
+    double       *out_ny,
+    double       *out_nz,
+    int32_t      *out_type,
+    int32_t      *out_atom
+);
+
+/* SIMD-specialized entry points compiled in msms_simd.c */
+void msms_find_neighbors_avx2(
+    const double *ax, const double *ay, const double *az, const double *ar_exp,
+    const uint8_t *buried, const int32_t *cell_off, const int32_t *cell_idx,
+    double ox, double oy, double oz, double inv_cell,
+    int32_t nx, int32_t ny, int32_t nz,
+    int32_t atom_lo, int32_t atom_hi,
+    int32_t *out_counts, int32_t *out_nbrs, const int32_t *write_off);
+
+void msms_find_neighbors_avx512(
+    const double *ax, const double *ay, const double *az, const double *ar_exp,
+    const uint8_t *buried, const int32_t *cell_off, const int32_t *cell_idx,
+    double ox, double oy, double oz, double inv_cell,
+    int32_t nx, int32_t ny, int32_t nz,
+    int32_t atom_lo, int32_t atom_hi,
+    int32_t *out_counts, int32_t *out_nbrs, const int32_t *write_off);
+
+void msms_eval_sdf_avx2(
+    const MsmsSdfContext *ctx, const double *qx, const double *qy, const double *qz,
+    int32_t lo, int32_t hi, double *out_phi);
+
+void msms_eval_sdf_avx512(
+    const MsmsSdfContext *ctx, const double *qx, const double *qy, const double *qz,
+    int32_t lo, int32_t hi, double *out_phi);
+
+#endif /* MSMS_CORE_H */

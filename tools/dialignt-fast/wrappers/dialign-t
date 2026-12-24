@@ -1,0 +1,7 @@
+#!/bin/sh
+# Portable drop-in wrapper for DIALIGN-T (dialignt-fast)
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+d=$(dirname "$self")
+if [ -x "$d/../bin/dialignt-fast" ]; then exec "$d/../bin/dialignt-fast" "$@"; fi
+if [ -x "$d/dialignt-fast" ]; then exec "$d/dialignt-fast" "$@"; fi
+exec dialignt-fast "$@"

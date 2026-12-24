@@ -1,0 +1,9 @@
+/target/
+/dist/
+/lib/
+*.so
+*.o
+*.a
+*.vert
+*.face
+*.area

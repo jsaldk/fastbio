@@ -1,0 +1,7 @@
+/target
+/dist
+*.so
+*.o
+*.a
+*.out
+*.log

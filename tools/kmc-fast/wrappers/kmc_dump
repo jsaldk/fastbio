@@ -1,0 +1,7 @@
+#!/bin/sh
+# Drop-in wrapper for KMC 3.0.0 `kmc_dump` (kmc-fast)
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+d=$(dirname "$self")
+if [ -x "$d/../bin/kmc-fast" ]; then exec "$d/../bin/kmc-fast" --tool kmc_dump "$@"; fi
+if [ -x "$d/kmc-fast" ]; then exec "$d/kmc-fast" --tool kmc_dump "$@"; fi
+exec kmc-fast --tool kmc_dump "$@"

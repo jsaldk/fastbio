@@ -1,0 +1,7 @@
+/target
+/dist
+*.o
+*.a
+*.so
+*.kmc_pre
+*.kmc_suf
