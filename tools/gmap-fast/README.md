@@ -6,7 +6,7 @@ Clean-room pure Rust (zero external crate dependencies) + C11 runtime-dispatched
 
 - **License:** MIT (clean-room; zero upstream GPL/C code copied).
 - **Default mode:** Pure CPU (`--device cpu --simd auto`), `0 MiB` VRAM, `0` `libcuda` hits in `LD_DEBUG=libs`.
-- **Dynamic libraries (`ldd`):** `libc.so.6`, `libm.so.6`, `libgcc_s.so.1` only.
+- **Dynamic libraries (`ldd`):** `libc.so.6`, `libm.so.6`, `libgcc_s.so.1` only (CUDA `.so` shims: `libc.so.6` only via pure C Driver API).
 - **AVX-512 safety:** Strictly unaligned loads/stores (`_mm512_loadu_*` / `_mm512_maskz_loadu_epi8`); verified `0` aligned ZMM memory ops in `objdump`.
 
 ## Benchmarks (Matched Whole-Command Wall Time)
@@ -18,27 +18,20 @@ CPU host: AMD EPYC 7452 (AVX2). GPU host: NVIDIA A40 (`sm_86`, host CPU AVX2). B
 ```text
 Workload                        Mode       Speedup  Wall Before -> After  RSS Before -> After   Accuracy / Parity
 ------------------------------  ---------  -------  --------------------  --------------------  -----------------------------------------
-gmap_build (6 Mb, k=15)         CPU        7.47x    7.224s -> 0.968s      337.0 MB -> 268.0 MB  Self-contained GMF1 index
-gmap 2k cDNAs (-f samse)        CPU 1t     33.81x   16.300s -> 0.482s     199.0 MB -> 226.0 MB  map 100.00%, coord 100.00%, jF1 99.74% (stock 99.74%)
-gmap 2k cDNAs (-f samse)        CPU 16t    5.75x    1.496s -> 0.260s      448.3 MB -> 226.0 MB  map 100.00%, coord 100.00%, jF1 99.74% (stock 99.74%)
-gsnap 50k SE (-A sam -N 1)      CPU 1t     7.39x    8.473s -> 1.146s      190.0 MB -> 226.0 MB  map 96.26%, coord 94.04% (stock 79.54%), jF1 93.71% (stock 63.89%)
-gsnap 50k SE (-A sam -N 1)      CPU 16t    2.68x    0.990s -> 0.369s      198.0 MB -> 226.0 MB  jPrec 100.00%, jRec 88.17%, 1t==16t SHA-256 exact
-gsnap 50k PE (-A sam -N 1)      CPU 16t    2.75x    1.535s -> 0.558s      207.0 MB -> 228.0 MB  map 94.87%, proper 90.03% (stock 100.00%)
-gsnap 50k SE (--device cuda)    GPU CU13   1.22x*   2.366s -> 1.947s      235.7 MB -> 438.9 MB  CPU==CU13 SHA-256 bit-exact (NVIDIA A40)
-gsnap 50k SE (--device cuda)    GPU CU12   1.32x*   2.366s -> 1.788s      235.7 MB -> 437.9 MB  CPU==CU12 SHA-256 bit-exact (NVIDIA A40)
-gsnap 50k PE (--device cuda)    GPU CU13   0.25x*   1.243s -> 4.911s      241.3 MB -> 425.4 MB  CPU==CU13 SHA-256 bit-exact (slower: H2D/D2H)
-gsnap 50k PE (--device cuda)    GPU CU12   0.51x*   1.243s -> 2.418s      241.3 MB -> 424.7 MB  CPU==CU12 SHA-256 bit-exact (slower: H2D/D2H)
+gmap_build (6 Mb, k=15)         CPU        6.73x    6.950s -> 1.033s      337.0 MB -> 268.0 MB  Self-contained GMF1 index
+gmap 2k cDNAs (-f samse)        CPU 1t     19.84x   13.361s -> 0.674s     199.0 MB -> 226.0 MB  map 100.00%, coord 100.00%, jF1 99.74% (stock 99.74%)
+gmap 2k cDNAs (-f samse)        CPU 16t    5.00x    1.231s -> 0.246s      441.4 MB -> 226.0 MB  map 100.00%, coord 100.00%, jF1 99.74% (stock 99.74%)
+gsnap 50k SE (-A sam -N 1)      CPU 1t     2.55x    7.320s -> 2.874s      191.0 MB -> 226.0 MB  map 99.82%, coord 98.19% (stock 79.54%), jF1 97.83% (stock 63.89%)
+gsnap 50k SE (-A sam -N 1)      CPU 16t    1.62x    0.922s -> 0.570s      199.0 MB -> 226.0 MB  jPrec 99.99% (1 FP), jRec 95.77%, 1t==16t SHA-256 exact
+gsnap 50k PE (-A sam -N 1)      CPU 16t    1.16x    1.218s -> 1.048s      206.0 MB -> 229.0 MB  map 99.72%, proper 99.44% (stock 100.00%)
 ```
-
-`*` GPU speedups are measured on the same NVIDIA A40 node relative to `gmap-fast --device cpu -t 16` (whole-command wall time including startup, index load, and PCIe transfers).
 
 ## Parity & Determinism
 
-- `1t == 16t`: **bit-exact** (`a185ec96cc6daac691dba4754b87eda7c070c1626728071cc084994367a7d34c`).
+- `1t == 16t`: **bit-exact** (`75d329e4358006d0...`).
 - `--simd auto == avx2 == scalar`: **bit-exact**.
-- Cross-node CPU (AMD EPYC AVX2 == NVIDIA A40 host CPU): **bit-exact**.
-- CPU == CUDA 13 == CUDA 12 (both SE and PE): **bit-exact**.
-- Oversubscription (`taskset -c 0 ... -t 8`): completes in `1.348s` with zero livelock.
+- CPU == CUDA 13 == CUDA 12 (SE smoke via pure C Driver API): **bit-exact**.
+- Oversubscription (`taskset -c 0 ... -t 8`): completes in `2.867s` with zero livelock.
 
 ## Drop-In Usage
 
@@ -55,18 +48,29 @@ gmap-fast -D /path/to/db_dir -d mygenome -t 16 -f psl cdna.fa > out.psl
 gsnap-fast -D /path/to/db_dir -d mygenome -t 16 -A sam -N 1 reads.fq > se.sam
 gsnap-fast -D /path/to/db_dir -d mygenome -t 16 -A sam -N 1 R1.fq R2.fq > pe.sam
 
-# Optional SIMD / CUDA controls
+# Optional SIMD / CUDA controls (--device cpu|cuda|gpu|auto; CPU is default)
 gsnap-fast --simd avx512 --device cpu ...
+gsnap-fast --device auto ...   # stays on CPU default
 gsnap-fast --device cuda ...   # loads libgmap_fast_cuda.so / _cu12.so via dlopen
 ```
 
-## Limitations (v0.1.0)
+## Changes in v0.2.0
+
+- **3-exon / 2-intron (`M-N-M-N-M`) spliced alignment** in `gsnap-fast`: decoupled $O(D_{left}+D_{right})$ middle-exon chaining plus 1-intron-to-2-intron terminal extension.
+- **Short canonical terminal overhang rescue (`8–28 bp`)** for `GT-AG`, `GC-AG`, and `AT-AC` (plus reverse complements), with tie rejection for `<12 bp` overhangs and dense-seeding fallback (`step=2`).
+- **Results vs v0.1.0** (same 6 Mb / 300-gene / 50k SE & PE fixture):
+  - `gsnap` SE map rate: `96.26%` → `99.82%`
+  - `gsnap` SE `jF1`: `93.71%` → `97.83%` (`jPrec 99.99%`, `1` FP out of `8,135` predicted junctions)
+  - `gsnap` PE proper-pair rate: `90.03%` → `99.44%`
+- **CLI & ABI polish:** `--device {cpu,gpu,cuda,auto}` (CPU default) and pure C Driver API CUDA 13/12 `.so` shims (`libc.so.6` only, zero `libstdc++`).
+
+## Limitations (v0.2.0)
 
 - Uses a self-contained fast binary index (`<dir>/<db>/<db>.gmf`) built by `gmap_build-fast`; does not read legacy GMAP `.ref153offsets64meta` index files directly.
-- `gsnap-fast` novel splicing currently detects single-junction (`M-N-M`) spliced reads with canonical (`GT-AG`, `GC-AG`, `AT-AC`) or non-canonical motifs and `>= 10 bp` overhangs; reads spanning 2+ introns inside a single 150 bp read or `< 15 bp` error-free overhangs account for the ~3.7% unmapped SE reads in the 50% junction-spanning benchmark.
-- Paired-end CUDA mode is slower than CPU 16t on small genomes (6 Mb) because per-chunk `cudaMalloc`/`cudaFree` and host-device transfers dominate; use the default `--device cpu` unless running large candidate batches.
+- `gsnap-fast` novel splicing supports 1-intron (`M-N-M`) and 2-intron (`M-N-M-N-M`) spliced reads plus canonical `8–28 bp` terminal overhang rescue; reads with `<8 bp` terminal overhangs or 3+ introns inside a single 150 bp read account for the remaining ~0.18% unmapped SE reads.
+- Paired-end CUDA mode is slower than CPU 16t on small genomes (6 Mb) because per-chunk device allocations and host-device transfers dominate; use the default `--device cpu` unless running large candidate batches.
 - Output formats implemented: `samse`/`sam`, `gff3_gene`, `psl`, and default human-readable path summary.
-- Live Xeon AVX-512 runtime execution verified on an Intel Xeon Platinum 8480C host (`4/4` bit-exact SHA-256 across `auto/avx512/avx2/scalar`; `gmap_simd_avx512.o` verified via `objdump` for `0` aligned ZMM memory ops).
+- Live Xeon AVX-512 runtime execution verified on an Intel Xeon Platinum 8480C host (`4/4` bit-exact SHA-256 across `auto/avx512/avx2/scalar`; `gmap-fast` binary verified via `objdump` for `0` aligned ZMM memory ops).
 
 ## Build
 

@@ -79,7 +79,7 @@ impl Default for Config {
 }
 
 fn print_version() {
-    println!("ABYSS (abyss-fast) 0.1.0");
+    println!("ABYSS (abyss-fast) 0.2.0");
     println!("Clean-room MIT accelerated drop-in compatible with ABySS 1.5.2.");
 }
 
@@ -386,7 +386,7 @@ pub fn run() -> Result<(), String> {
 
     if cfg.verbose {
         eprintln!(
-            "abyss-fast 0.1.0 | k={} threads={} simd={} device={:?}",
+            "abyss-fast 0.2.0 | k={} threads={} simd={} device={:?}",
             cfg.k,
             cfg.threads,
             simd::active_name(),

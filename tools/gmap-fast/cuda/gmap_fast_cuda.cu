@@ -7,7 +7,7 @@
 static uint8_t *g_dev_genome = NULL;
 static size_t g_genome_len = 0;
 
-__global__ void kernel_batch_mismatch(
+extern "C" __global__ void kernel_batch_mismatch(
     const uint8_t *__restrict__ genome,
     uint64_t genome_len,
     const uint8_t *__restrict__ queries,

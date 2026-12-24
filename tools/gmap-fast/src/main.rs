@@ -41,9 +41,11 @@ fn parse_simd_arg(s: &str) -> Result<i32, String> {
 
 fn parse_device_arg(s: &str) -> Result<Device, String> {
     match s {
-        "cpu" => Ok(Device::Cpu),
+        "cpu" | "auto" => Ok(Device::Cpu),
         "cuda" | "gpu" => Ok(Device::Cuda),
-        _ => Err(format!("invalid --device value '{s}' (expected cpu|cuda)")),
+        _ => Err(format!(
+            "invalid --device value '{s}' (expected cpu|cuda|gpu|auto)"
+        )),
     }
 }
 
@@ -76,7 +78,7 @@ fn print_version(mode: Mode) {
         Mode::Gmap => "gmap-fast",
     };
     println!(
-        "{name} v0.1.0 (clean-room MIT drop-in for GMAP/GSNAP 2019-09-12; simd={})",
+        "{name} v0.2.0 (clean-room MIT drop-in for GMAP/GSNAP 2019-09-12; simd={})",
         simd_active_name()
     );
 }
@@ -159,7 +161,7 @@ fn run_gmap(args: &[String]) -> Result<(), String> {
     while i < args.len() {
         let a = &args[i];
         if a == "--help" || a == "-h" {
-            println!("Usage: gmap-fast -D <dir> -d <db> [-t N] [-f samse|gff3_gene|psl] [-n N] [--simd auto|avx512|avx2|scalar] [--device cpu|cuda] <fasta...>");
+            println!("Usage: gmap-fast -D <dir> -d <db> [-t N] [-f samse|gff3_gene|psl] [-n N] [--simd auto|avx512|avx2|scalar] [--device cpu|cuda|gpu|auto] <fasta...>");
             return Ok(());
         } else if a == "--version" {
             simd_init(simd_req);
@@ -339,7 +341,7 @@ fn run_gsnap(args: &[String]) -> Result<(), String> {
     while i < args.len() {
         let a = &args[i];
         if a == "--help" || a == "-h" {
-            println!("Usage: gsnap-fast -D <dir> -d <db> [-t N] [-A sam] [-N 0|1] [-m M] [--simd auto|avx512|avx2|scalar] [--device cpu|cuda] <reads1> [reads2]");
+            println!("Usage: gsnap-fast -D <dir> -d <db> [-t N] [-A sam] [-N 0|1] [-m M] [--simd auto|avx512|avx2|scalar] [--device cpu|cuda|gpu|auto] <reads1> [reads2]");
             return Ok(());
         } else if a == "--version" {
             simd_init(simd_req);
@@ -647,10 +649,62 @@ mod tests {
         };
         let hits = align_single_read(&idx, &cdna, &gcfg, &mut pref, &mut suff);
         assert!(!hits.is_empty(), "expected gsnap spliced hit");
-        assert_eq!(hits[0].splice_split, Some(exon1.len()));
-        assert_eq!(hits[0].intron_len, intron.len());
+        assert_eq!(hits[0].n_splices, 1);
+        assert_eq!(hits[0].splices[0], (exon1.len(), intron.len()));
         assert_eq!(hits[0].xs_strand, '+');
         assert_eq!(hits[0].mismatches, 0);
+
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn gsnap_find_double_intron_and_short_overhang() {
+        let flank = b"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"; // 50 bp
+        let exon1 = b"ATGCGTACGTACGTTAG"; // 17 bp
+        let int1 = b"GTAAGTTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG"; // 65 bp GT..AG
+        let exon2 = b"GACTGACCTAGTCGATCGTAGCTGACTGACCTAGTCGATCGTAGCTGACTGACCTAGTCGATCGTA"; // 66 bp
+        let int2 = b"GCAAGTCCAGTCCAGTCCAGTCCAGTCCAGTCCAGTCCAGTCCAGTCCAGTCCAGTCCAGTCCAG"; // 65 bp GC..AG
+        let exon3 = b"CTAGCTTCGA"; // 10 bp short overhang!
+
+        let mut genome = Vec::new();
+        genome.extend_from_slice(flank);
+        genome.extend_from_slice(exon1);
+        genome.extend_from_slice(int1);
+        genome.extend_from_slice(exon2);
+        genome.extend_from_slice(int2);
+        genome.extend_from_slice(exon3);
+        genome.extend_from_slice(flank);
+
+        let mut read = Vec::new();
+        read.extend_from_slice(exon1);
+        read.extend_from_slice(exon2);
+        read.extend_from_slice(exon3);
+
+        let work = std::env::temp_dir().join("gmap_fast_unit_test_2intron");
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+        let fa = work.join("ref.fa");
+        std::fs::write(&fa, format!(">chr1\n{}\n", std::str::from_utf8(&genome).unwrap())).unwrap();
+
+        let idx = GenomeIndex::build(&[fa], 12, 1).unwrap();
+        simd_init(SIMD_AUTO);
+        let mut pref = Vec::new();
+        let mut suff = Vec::new();
+        let gcfg = GsnapConfig {
+            novel_splicing: true,
+            ..Default::default()
+        };
+        let hits = align_single_read(&idx, &read, &gcfg, &mut pref, &mut suff);
+        assert!(!hits.is_empty(), "expected 2-intron hit");
+        assert_eq!(hits[0].n_splices, 2, "expected 2 splices, got {:?}", hits[0]);
+        assert_eq!(hits[0].splices[0], (exon1.len(), int1.len()));
+        assert_eq!(hits[0].splices[1], (exon1.len() + exon2.len(), int2.len()));
+        assert_eq!(hits[0].mismatches, 0);
+        assert_eq!(hits[0].xs_strand, '+');
+        assert_eq!(
+            hits[0].cigar(read.len()),
+            format!("{}M{}N{}M{}N{}M", exon1.len(), int1.len(), exon2.len(), int2.len(), exon3.len())
+        );
 
         let _ = std::fs::remove_dir_all(&work);
     }
