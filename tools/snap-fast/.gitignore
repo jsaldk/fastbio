@@ -1,0 +1,15 @@
+target/
+*.o
+*.a
+*.so
+*.fatbin
+dist/
+bench/
+fixtures/
+logs/
+*.sam
+*.bam
+*.fq
+*.fastq
+*.fa
+*.gz

@@ -1,0 +1,13 @@
+/target
+/dist
+*.so
+*.o
+*.a
+*.asqg.gz
+*.fa
+*.fq
+*.bwt
+*.rbwt
+*.sai
+*.rsai
+*.sfidx

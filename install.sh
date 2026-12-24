@@ -36,6 +36,7 @@ ALL_TOOLS=(
   psipred-fast bowtie1-fast deltablast-fast
   varscan-fast velvet-fast idba-fast blastfmt-fast soapdenovo2-fast gffread-fast
   abyss-fast cufflinks-fast gmap-fast canu-fast
+  cuffdiff-fast sga-fast bamtools-fast snap-fast
 )
 
 usage() {
@@ -151,7 +152,11 @@ Tools (short alias or full name, ordered by popularity):
   cufflinks | cufflinks-fast   Cufflinks v2.2.1 transcript assembly & FPKM quant (SIMD + CUDA 13/12)
   gmap | gsnap | gmap_build | gmap-fast  GMAP/GSNAP 2019-09-12 spliced cDNA & RNA-seq aligner (SIMD + CUDA 13/12)
   canu | canu-fast             Canu v1.4 long-read assembly pipeline (SIMD + CUDA 13/12)
-  all                          Install all 105 tools
+  cuffdiff | cuffquant | cuffnorm | cuffdiff-fast  Cufflinks v2.2.1 differential expression suite (SIMD + CUDA 13/12)
+  sga | sga-fast               SGA v0.10.13 string graph assembler (SIMD + CUDA 13/12)
+  bamtools | bamtools-fast     BamTools v2.3.0 BAM toolkit (SIMD + CUDA 13/12)
+  snap | snap-fast             SNAP v1.0beta.17 hash-table short-read aligner (SIMD + CUDA 13/12)
+  all                          Install all 109 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -271,6 +276,10 @@ resolve_tool() {
     cufflinks|cufflinks-fast)   echo "cufflinks-fast:cufflinks" ;;
     gmap|gsnap|gmap_build|gmap-fast|gsnap-fast|gmap_build-fast) echo "gmap-fast:gmap,gsnap,gmap_build" ;;
     canu|canu-fast)             echo "canu-fast:canu" ;;
+    cuffdiff|cuffquant|cuffnorm|cuffdiff-fast) echo "cuffdiff-fast:cuffdiff,cuffquant,cuffnorm" ;;
+    sga|sga-fast)               echo "sga-fast:sga" ;;
+    bamtools|bamtools-fast)     echo "bamtools-fast:bamtools" ;;
+    snap|snap-fast)             echo "snap-fast:snap" ;;
     *) echo "" ;;
   esac
 }

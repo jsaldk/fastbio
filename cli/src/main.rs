@@ -2412,6 +2412,94 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "GPU A5000 (pb500k 8t)", throughput: "56.23s (ovl 2.39s)", speedup: "5.0x (ovl 1.33x)", parity: "metrics==CPU", vram: "207 MiB" },
         ],
     },
+    ToolSpec {
+        name: "cuffdiff-fast",
+        bin: "cuffdiff-fast",
+        alias: "cuffdiff",
+        dir: "tools/cuffdiff-fast",
+        cuda_so: "libcuffdiff_fast_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "Cufflinks v2.2.1 (cuffdiff / cuffquant / cuffnorm)",
+        summary: "Clean-room std-only Rust + C11 AVX-512/AVX2 + dual CUDA 13/12 Cuffdiff suite (CPU default)",
+        peak_throughput: "600g 2x3 reps 351k PE in 0.21s SAM / 0.20s BAM / 0.05s .cxb",
+        peak_speedup: "519.6x SAM / 545.6x BAM / 2182x .cxb CPU | 65.3x A5000 CU13",
+        exact_parity: "Gene DE AUC=0.9999 (==stock), Iso AUC=0.9447 (beats 0.9056), r=0.999934",
+        vram: "0.00 GiB CPU default / --device gpu CUDA 13/12",
+        weights_hint: "No weights required",
+        cache_subdir: "cuffdiff-fast",
+        example_cmd: "fastbio cuffdiff -p 16 -L C1,C2 -o out/ ref.gtf c1r1.bam,c1r2.bam c2r1.bam,c2r2.bam",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC (SAM / BAM / .cxb)", throughput: "0.21s / 0.20s / 0.05s", speedup: "519.6x / 545.6x / 2182x", parity: "r=0.999934", vram: "0.00 GiB" },
+            BenchRow { backend: "GPU A5000 (CU13 / CU12)", throughput: "1.67s / 6.49s", speedup: "65.3x / 16.8x", parity: "100% SHA-256==CPU", vram: "CUDA 13/12" },
+        ],
+    },
+    ToolSpec {
+        name: "sga-fast",
+        bin: "sga-fast",
+        alias: "sga",
+        dir: "tools/sga-fast",
+        cuda_so: "libsga_fast_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "SGA v0.10.13 (String Graph Assembler)",
+        summary: "Clean-room std-only Rust + C11 AVX-512/AVX2 + dual CUDA 13/12 SGA pipeline (CPU default)",
+        peak_throughput: "200kb 35x 100bp PE 6-stage in 13.07s (1t) / 4.52s (16t)",
+        peak_speedup: "2.75x 1t / 2.31x 16t e2e (index 8.95-11.11x, filter 6.27x)",
+        exact_parity: "1 contig 199,808 vs 199,947 bp, k31 J=0.9993 P=1.0000 R=0.9993",
+        vram: "0.00 GiB CPU default / --device gpu CUDA 13/12",
+        weights_hint: "No weights required",
+        cache_subdir: "sga-fast",
+        example_cmd: "fastbio sga overlap -t 16 -m 45 reads.filt.fa",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC (6-stage 1t / 16t)", throughput: "13.07s / 4.52s", speedup: "2.75x / 2.31x", parity: "k31 J=0.9993", vram: "0.00 GiB" },
+            BenchRow { backend: "GPU A5000 (200k overlap)", throughput: "1.84s CU12 / 1.95s CU13", speedup: "0.87x vs 16t", parity: "100% SHA-256==CPU", vram: "CUDA 13/12" },
+        ],
+    },
+    ToolSpec {
+        name: "bamtools-fast",
+        bin: "bamtools-fast",
+        alias: "bamtools",
+        dir: "tools/bamtools-fast",
+        cuda_so: "libbamtools_fast_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "BamTools v2.3.0 (BAM stats/filter/convert/sort/coverage)",
+        summary: "Clean-room std-only Rust + C11 AVX-512/AVX2 + dual CUDA 13/12 BamTools (CPU default)",
+        peak_throughput: "500k PE BGZF: stats 0.35s, filter 0.55s, sort 0.79s, cov 0.44s",
+        peak_speedup: "2.43x stats / 7.97x fastq / 11.16x filter / 20.78x sort / 35.25x cov",
+        exact_parity: "100% BYTE-EXACT vs stock on stats/count/fasta/fastq/sam/filter",
+        vram: "0.00 GiB CPU default / --device gpu CUDA 13/12",
+        weights_hint: "No weights required",
+        cache_subdir: "bamtools-fast",
+        example_cmd: "fastbio bamtools stats -in alignments.bam",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC (filter / sort / cov)", throughput: "0.55s / 0.79s / 0.44s", speedup: "11.16x / 20.78x / 35.25x", parity: "100% byte-exact", vram: "0.00 GiB" },
+            BenchRow { backend: "GPU A5000 (stats / filter)", throughput: "1.70s / 2.20s", speedup: "0.54x / 0.81x vs CPU", parity: "100% byte-exact", vram: "CUDA 13/12" },
+        ],
+    },
+    ToolSpec {
+        name: "snap-fast",
+        bin: "snap-fast",
+        alias: "snap",
+        dir: "tools/snap-fast",
+        cuda_so: "libsnap_fast_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "SNAP v1.0beta.17 (hash-table short-read aligner)",
+        summary: "Clean-room std-only Rust + C11 AVX-512/AVX2 + dual CUDA 13/12 SNAP (CPU default)",
+        peak_throughput: "4.5Mb 100k 150bp: index 0.76s, SE 0.24s, PE 0.41s (16t)",
+        peak_speedup: "1.97x index / 1.34x SE / 1.35x PE CPU 16t | 1.05x A5000 GPU",
+        exact_parity: "100.00% SE/PE mapped, 100.00% acc@5bp, 100.00% proper-pair",
+        vram: "0.00 GiB CPU default / --device gpu CUDA 13/12",
+        weights_hint: "No weights required",
+        cache_subdir: "snap-fast",
+        example_cmd: "fastbio snap paired idx/ r1.fq r2.fq -o out.sam -t 16",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC (index / SE / PE 16t)", throughput: "0.76s / 0.24s / 0.41s", speedup: "1.97x / 1.34x / 1.35x", parity: "100.00% mapped", vram: "0.00 GiB" },
+            BenchRow { backend: "GPU A5000 (SE 100k)", throughput: "1.67s", speedup: "1.05x vs CPU 16t", parity: "100% SHA-256==CPU", vram: "CUDA 13/12" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
@@ -3071,7 +3159,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 105);
+        assert_eq!(TOOLS.len(), 109);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -3178,6 +3266,10 @@ mod tests {
             ("cufflinks", "cufflinks-fast"),
             ("gmap", "gmap-fast"),
             ("canu", "canu-fast"),
+            ("cuffdiff", "cuffdiff-fast"),
+            ("sga", "sga-fast"),
+            ("bamtools", "bamtools-fast"),
+            ("snap", "snap-fast"),
         ] {
             assert_eq!(find_tool(alias).unwrap().name, full);
             assert_eq!(find_tool(full).unwrap().alias, alias);

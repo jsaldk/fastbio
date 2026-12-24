@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+d="$(dirname "$(readlink -f "$0")")"
+if [ -x "$d/../bin/sga-fast" ]; then
+    exec "$d/../bin/sga-fast" "$@"
+elif [ -x "$d/sga-fast" ]; then
+    exec "$d/sga-fast" "$@"
+else
+    echo "sga wrapper: sga-fast binary not found next to $d" >&2
+    exit 127
+fi

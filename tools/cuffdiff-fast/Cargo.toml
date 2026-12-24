@@ -1,0 +1,20 @@
+[package]
+name = "cuffdiff-fast"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Clean-room pure-std Rust + C11 AVX-512/AVX2/scalar + optional dual CUDA 13/12 native drop-in replacement for Cufflinks v2.2.1 cuffdiff, cuffquant, and cuffnorm"
+readme = "README.md"
+
+[[bin]]
+name = "cuffdiff-fast"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

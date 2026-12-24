@@ -1,0 +1,11 @@
+#!/bin/sh
+# Drop-in wrapper for BamTools (bamtools-fast)
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+d=$(dirname "$self")
+if [ -x "$d/../bin/bamtools-fast" ]; then
+    exec "$d/../bin/bamtools-fast" "$@"
+elif [ -x "$d/bamtools-fast" ]; then
+    exec "$d/bamtools-fast" "$@"
+else
+    exec bamtools-fast "$@"
+fi

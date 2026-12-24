@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 105 Native Tools
+## Overview of All 109 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 105 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 109 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -1376,6 +1376,66 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub><b>207M</b> VRAM (<code>--device cuda</code>)</sub></td>
       <td><sub>Identical metrics vs CPU</sub></td>
     </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/cuffdiff-fast/README.md">cuffdiff-fast</a></b><br><sub>Cufflinks v2.2.1 (<code>cuffdiff</code> / <code>cuffquant</code> / <code>cuffnorm</code>) · <a href="https://github.com/cole-trapnell-lab/cufflinks">Code</a> · <a href="https://doi.org/10.1038/nbt.2450">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-174-2182x.svg" alt="174-2182x"><br><sub>519.6× SAM · 545.6× BAM · 2182× <code>.cxb</code> (174.3× 1t)</sub></td>
+      <td><sub>109.11s → <b>0.20s</b> (BAM) · <b>0.05s</b> (<code>.cxb</code>)</sub></td>
+      <td><sub>326M → <b>45M</b> RAM (0 VRAM)</sub></td>
+      <td><sub>Gene AUC=0.9999 · Iso 0.9447&gt;0.9056 · SHA-256</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-16-8-65-3x.svg" alt="16.8-65.3x"><br><sub>65.3× CU13 · 16.8× CU12 (A5000, ctx-init bound)</sub></td>
+      <td><sub>109.11s → <b>1.67s</b> (CU13) · <b>6.49s</b> (CU12)</sub></td>
+      <td><sub>CUDA 13/12 (<code>--device gpu</code>)</sub></td>
+      <td><sub>100% SHA-256==CPU</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/sga-fast/README.md">sga-fast</a></b><br><sub>SGA v0.10.13 · <a href="https://github.com/jts/sga">Code</a> · <a href="https://doi.org/10.1101/gr.126953.111">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-2-3-11-1x.svg" alt="2.3-11.1x"><br><sub>2.75× 1t / 2.31× 16t e2e · 11.11× <code>index</code> · 6.27× <code>filter</code></sub></td>
+      <td><sub>35.89s → <b>13.07s</b> (1t) · 10.44s → <b>4.52s</b> (16t)</sub></td>
+      <td><sub>22M → <b>220M</b> RAM (0 VRAM)</sub></td>
+      <td><sub>1 contig 199.8k vs 199.9k · k31 J=0.9993</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-0-8-1-0x.svg" alt="0.8-1.0x"><br><sub>0.87× vs 16t (200k overlap; IO/gzip bound)</sub></td>
+      <td><sub>1.61s → <b>1.84s</b> (CU12) · <b>1.95s</b> (CU13)</sub></td>
+      <td><sub>CUDA 13/12 (<code>--device gpu</code>)</sub></td>
+      <td><sub>100% SHA-256 edges==CPU</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/bamtools-fast/README.md">bamtools-fast</a></b><br><sub>BamTools v2.3.0 · <a href="https://github.com/pezmaster31/bamtools">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btr174">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-2-4-35-3x.svg" alt="2.4-35.3x"><br><sub>35.25× <code>cov</code> · 20.78× <code>sort</code> · 11.16× <code>filter</code> · 7.97× <code>fastq</code></sub></td>
+      <td><sub>15.51s → <b>0.44s</b> · 16.42s → <b>0.79s</b></sub></td>
+      <td><sub>302M → <b>288M</b> (sort, 0 VRAM)</sub></td>
+      <td><sub>100% BYTE-EXACT (stats/count/fa/fq/sam/filter)</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-0-5-0-8x.svg" alt="0.5-0.8x"><br><sub>0.54× stats · 0.81× filter vs CPU (A5000, CPU default)</sub></td>
+      <td><sub>0.91s → <b>1.70s</b> · 1.78s → <b>2.20s</b></sub></td>
+      <td><sub>CUDA 13/12 (<code>--device gpu</code>)</sub></td>
+      <td><sub>100% BYTE-EXACT==CPU</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/snap-fast/README.md">snap-fast</a></b><br><sub>SNAP v1.0beta.17 · <a href="https://github.com/amplab/snap">Code</a> · <a href="https://arxiv.org/abs/1111.5572">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-1-3-2-0x.svg" alt="1.3-2.0x"><br><sub>1.97× <code>index</code> · 1.34× SE · 1.35× PE (16t, <code>mmap</code>)</sub></td>
+      <td><sub>1.50s → <b>0.76s</b> · 0.33s → <b>0.24s</b> (SE)</sub></td>
+      <td><sub>193M → <b>94M</b> RAM (0 VRAM)</sub></td>
+      <td><sub>100.00% SE/PE mapped · acc@5bp=100.00%</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-1-1x.svg" alt="1.1x"><br><sub>1.05× vs CPU 16t (A5000, 100k SE)</sub></td>
+      <td><sub>1.75s → <b>1.67s</b> (A5000)</sub></td>
+      <td><sub>CUDA 13/12 (<code>--device gpu</code>)</sub></td>
+      <td><sub>100% SHA-256==CPU</sub></td>
+    </tr>
   </tbody>
 </table>
 
@@ -1501,6 +1561,10 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**Cufflinks**](https://github.com/cole-trapnell-lab/cufflinks) (v2.2.1, transcript assembly & FPKM quantification) | Cole Trapnell, Brian A. Williams, Geo Pertea, Ali Mortazavi, Gordon Kwan, Marijke J. van Baren, Steven L. Salzberg, Barbara J. Wold & Lior Pachter | [Code](https://github.com/cole-trapnell-lab/cufflinks) · [Paper](https://doi.org/10.1038/nbt.1621) · Boost / Clean-room MIT · [fastbio](tools/cufflinks-fast/README.md) |
 | [**GMAP / GSNAP**](http://research-pub.gene.com/gmap/) (2019-09-12, spliced cDNA & RNA-seq aligner) | Thomas D. Wu & Colin K. Watanabe (Genentech) | [Code](http://research-pub.gene.com/gmap/) · [Paper](https://doi.org/10.1093/bioinformatics/bti310) · Clean-room MIT · [fastbio](tools/gmap-fast/README.md) |
 | [**Canu**](https://github.com/marbl/canu) (v1.4, long-read assembly pipeline) | Sergey Koren, Brian P. Walenz, Konstantin Berlin, Jason R. Miller, Nicholas H. Bergman & Adam M. Phillippy | [Code](https://github.com/marbl/canu) · [Paper](https://doi.org/10.1101/gr.215087.116) · GPL-2.0 / Apache-2.0 / Clean-room MIT · [fastbio](tools/canu-fast/README.md) |
+| [**Cuffdiff / Cuffquant / Cuffnorm**](https://github.com/cole-trapnell-lab/cufflinks) (v2.2.1, differential expression suite) | Cole Trapnell, David G. Hendrickson, Martin Sauvageau, Loyal Goff, John L. Rinn & Lior Pachter | [Code](https://github.com/cole-trapnell-lab/cufflinks) · [Paper](https://doi.org/10.1038/nbt.2450) · Boost / Clean-room MIT · [fastbio](tools/cuffdiff-fast/README.md) |
+| [**SGA**](https://github.com/jts/sga) (v0.10.13, string graph assembler) | Jared T. Simpson & Richard Durbin (Wellcome Sanger Institute) | [Code](https://github.com/jts/sga) · [Paper](https://doi.org/10.1101/gr.126953.111) · GPL-3.0 / Clean-room MIT · [fastbio](tools/sga-fast/README.md) |
+| [**BamTools**](https://github.com/pezmaster31/bamtools) (v2.3.0, BAM stats/filter/convert/sort/coverage) | Derek W. Barnett, Erik K. Garrison, Aaron R. Quinlan, Michael P. Strömberg & Gabor T. Marth | [Code](https://github.com/pezmaster31/bamtools) · [Paper](https://doi.org/10.1093/bioinformatics/btr174) · MIT · [fastbio](tools/bamtools-fast/README.md) |
+| [**SNAP**](https://github.com/amplab/snap) (v1.0beta.17, hash-table short-read aligner) | Matei Zaharia, William J. Bolosky, Kristal Curtis, Armando Fox, David Patterson et al. (UC Berkeley / Microsoft Research) | [Code](https://github.com/amplab/snap) · [Paper](https://arxiv.org/abs/1111.5572) · Apache-2.0 / Clean-room MIT · [fastbio](tools/snap-fast/README.md) |
 
 ---
 
@@ -1508,7 +1572,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 ```bash
 ./scripts/build_all.sh
-./dist/bin/fastbio list     # List all 105 registered tools
+./dist/bin/fastbio list     # List all 109 registered tools
 ./dist/bin/fastbio bench    # Print benchmark table
 ./dist/bin/fastbio info     # Inspect local CPU SIMD ISAs & NVIDIA GPUs
 ./dist/bin/fastbio doctor   # Verify toolchain and shared library health
