@@ -158,6 +158,7 @@ class ContigFlankIndex {
           for (unsigned j = 0; j < ext_len; ++j) {
             ext_seq |= uint64_t(get_jth_char(k_ + 1 + j)) << (j * 2);
           }
+          // Match upstream voutcn/megahit v1.2.9 (FlankInfo{ext_seq, ext_len} value-initializes mul to 0.0f).
           my_flanks.emplace_back(kmer, FlankInfo{ext_seq, ext_len, 0.0f});
           if (seq_len == k_ + 1) {
             break;

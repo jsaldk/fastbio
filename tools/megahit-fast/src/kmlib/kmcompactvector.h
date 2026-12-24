@@ -149,7 +149,7 @@ class CompactVector {
     }
     unsigned shift_r = pos_in_back * kBaseSize;
     unsigned shift_l = (kBasesPerWord - pos_in_back) * kBaseSize;
-    unsigned new_wc = static_cast<unsigned>(size_to_word_count(size_ + total_bases));
+    size_type new_wc = size_to_word_count(size_ + total_bases);
     size_type old_wc = vec_ptr_->size();
     vec_ptr_->resize(new_wc, 0);
     word_type *dst = vec_ptr_->data() + old_wc - 1;
