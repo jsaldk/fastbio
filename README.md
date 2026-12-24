@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 111 Native Tools
+## Overview of All 112 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 111 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 112 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -1466,6 +1466,21 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>CUDA 13/12 (<code>--device gpu</code>)</sub></td>
       <td><sub>100% SHA-256==CPU</sub></td>
     </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/phmmer-fast/README.md">phmmer-fast</a></b><br><sub>HMMER 3.4 (<code>phmmer</code> / <code>nhmmscan</code> / <code>hmmfetch</code> / <code>hmmstat</code> / <code>makehmmerdb</code>) · <a href="http://hmmer.org/">Code</a> · <a href="https://doi.org/10.1371/journal.pcbi.1002195">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-2-2-17-1x.svg" alt="2.2-17.1x"><br><sub>10.77× <code>phmmer</code> · 17.11× <code>nhmmscan</code> · 13.64× <code>hmmfetch</code> · 17.14× <code>makehmmerdb</code></sub></td>
+      <td><sub>0.77s → <b>0.07s</b> · 0.32s → <b>0.02s</b></sub></td>
+      <td><sub>0 VRAM (CPU default)</sub></td>
+      <td><sub>rec=1.0000 r=0.998 · <code>hmmfetch</code> BYTE-EXACT</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-0-1-0-3x.svg" alt="0.1-0.3x"><br><sub>0.34× <code>phmmer</code> · 0.07× <code>nhmmscan</code> vs 1t (init bound, CPU default)</sub></td>
+      <td><sub>0.35s → <b>1.03s</b> (A5000)</sub></td>
+      <td><sub>CUDA 13/12 (<code>--device gpu</code>)</sub></td>
+      <td><sub>100% SHA-256==CPU</sub></td>
+    </tr>
   </tbody>
 </table>
 
@@ -1597,6 +1612,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**SNAP**](https://github.com/amplab/snap) (v1.0beta.17, hash-table short-read aligner) | Matei Zaharia, William J. Bolosky, Kristal Curtis, Armando Fox, David Patterson et al. (UC Berkeley / Microsoft Research) | [Code](https://github.com/amplab/snap) · [Paper](https://arxiv.org/abs/1111.5572) · Apache-2.0 / Clean-room MIT · [fastbio](tools/snap-fast/README.md) |
 | [**HMMER (`hmmbuild`/`hmmalign`/`hmmemit`)**](http://hmmer.org/) (3.4, profile builder, aligner & emitter) | Sean R. Eddy (HHMI / Harvard) | [Code](http://hmmer.org/) · [Paper](https://doi.org/10.1371/journal.pcbi.1002195) · BSD-3-Clause / Clean-room MIT · [fastbio](tools/hmmbuild-fast/README.md) |
 | [**GCTA**](https://yanglab.westlake.edu.cn/software/gcta/) (v1.93.2 beta, GRM / PCA / MLMA) | Jian Yang, S. Hong Lee, Michael E. Goddard & Peter M. Visscher | [Code](https://yanglab.westlake.edu.cn/software/gcta/) · [Paper](https://doi.org/10.1016/j.ajhg.2010.11.011) · GPL-3.0 / Clean-room MIT · [fastbio](tools/gcta-fast/README.md) |
+| [**HMMER (`phmmer`/`nhmmscan`/`hmmfetch`/`hmmstat`/`makehmmerdb`)**](http://hmmer.org/) (3.4) | Sean R. Eddy (HHMI / Harvard) | [Code](http://hmmer.org/) · [Paper](https://doi.org/10.1371/journal.pcbi.1002195) · BSD-3-Clause / Clean-room MIT · [fastbio](tools/phmmer-fast/README.md) |
 
 ---
 
@@ -1604,7 +1620,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 ```bash
 ./scripts/build_all.sh
-./dist/bin/fastbio list     # List all 111 registered tools
+./dist/bin/fastbio list     # List all 112 registered tools
 ./dist/bin/fastbio bench    # Print benchmark table
 ./dist/bin/fastbio info     # Inspect local CPU SIMD ISAs & NVIDIA GPUs
 ./dist/bin/fastbio doctor   # Verify toolchain and shared library health

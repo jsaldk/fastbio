@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+SELF_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+BIN="$SELF_DIR/../bin/phmmer-fast"
+exec "$BIN" hmmfetch "$@"

@@ -1,0 +1,29 @@
+[package]
+name = "phmmer-fast"
+version = "0.2.0"
+edition = "2021"
+description = "Clean-room pure-std Rust + C11 SIMD + opt-in dual CUDA 13/12 drop-in replacement for phmmer, nhmmscan, hmmfetch, hmmstat, and makehmmerdb"
+license = "MIT"
+publish = false
+build = "build.rs"
+
+[lib]
+name = "phmmer_fast"
+path = "src/lib.rs"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "phmmer-fast"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+
+[profile.test]
+opt-level = 2

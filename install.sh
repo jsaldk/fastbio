@@ -37,7 +37,7 @@ ALL_TOOLS=(
   varscan-fast velvet-fast idba-fast blastfmt-fast soapdenovo2-fast gffread-fast
   abyss-fast cufflinks-fast gmap-fast canu-fast
   cuffdiff-fast sga-fast bamtools-fast snap-fast
-  hmmbuild-fast gcta-fast
+  hmmbuild-fast gcta-fast phmmer-fast
 )
 
 usage() {
@@ -159,7 +159,8 @@ Tools (short alias or full name, ordered by popularity):
   snap | snap-fast             SNAP v1.0beta.17 hash-table short-read aligner (SIMD + CUDA 13/12)
   hmmbuild | hmmalign | hmmemit | hmmbuild-fast  HMMER 3.4 profile builder, aligner & emitter (SIMD + CUDA 13/12)
   gcta | gcta64 | gcta-fast    GCTA v1.93.2 beta GRM, PCA & MLMA (SIMD + CUDA 13/12)
-  all                          Install all 111 tools
+  phmmer | nhmmscan | hmmfetch | hmmstat | makehmmerdb | phmmer-fast  HMMER 3.4 search & profile utils (SIMD + CUDA 13/12)
+  all                          Install all 112 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -285,6 +286,7 @@ resolve_tool() {
     snap|snap-fast)             echo "snap-fast:snap" ;;
     hmmbuild|hmmalign|hmmemit|hmmbuild-fast) echo "hmmbuild-fast:hmmbuild,hmmalign,hmmemit" ;;
     gcta|gcta64|gcta-fast)      echo "gcta-fast:gcta64" ;;
+    phmmer|nhmmscan|hmmfetch|hmmstat|makehmmerdb|phmmer-fast) echo "phmmer-fast:phmmer,nhmmscan,hmmfetch,hmmstat,makehmmerdb" ;;
     *) echo "" ;;
   esac
 }

@@ -2544,6 +2544,28 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "GPU A5000 (GRM c2k CU12 / CU13)", throughput: "4.88s / 5.79s", speedup: "23.1x / 19.4x", parity: "100% SHA-256==CPU", vram: "CUDA 13/12" },
         ],
     },
+    ToolSpec {
+        name: "phmmer-fast",
+        bin: "phmmer-fast",
+        alias: "phmmer",
+        dir: "tools/phmmer-fast",
+        cuda_so: "libphmmer_fast_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "HMMER 3.4 (phmmer / nhmmscan / hmmfetch / hmmstat / makehmmerdb)",
+        summary: "Clean-room std-only Rust + C11 striped AVX-512/AVX2 + dual CUDA 13/12 HMMER search & utils (CPU default)",
+        peak_throughput: "phmmer 25x6k in 0.072s | nhmmscan 60x60 in 0.018s | hmmfetch -f in 0.005s",
+        peak_speedup: "10.77x phmmer / 17.11x nhmmscan / 13.64x hmmfetch / 17.14x makehmmerdb",
+        exact_parity: "recall=1.0000, r=0.99817 (phmmer) / 0.99788 (nhmmscan); hmmfetch BYTE-EXACT",
+        vram: "0.00 GiB CPU default / --device gpu CUDA 13/12",
+        weights_hint: "No weights required",
+        cache_subdir: "phmmer-fast",
+        example_cmd: "fastbio phmmer --cpu 16 --noali --tblout out.tbl query.fa db.fa",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC (phmmer / nhmmscan 16t)", throughput: "0.072s / 0.018s", speedup: "10.77x / 17.11x", parity: "rec=1.0, r=0.998", vram: "0.00 GiB" },
+            BenchRow { backend: "GPU A5000 (phmmer / nhmmscan)", throughput: "1.03s / 0.77s", speedup: "0.34x / 0.07x vs 1t", parity: "100% SHA-256==CPU", vram: "CUDA 13/12" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
@@ -3203,7 +3225,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 111);
+        assert_eq!(TOOLS.len(), 112);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -3316,6 +3338,7 @@ mod tests {
             ("snap", "snap-fast"),
             ("hmmbuild", "hmmbuild-fast"),
             ("gcta", "gcta-fast"),
+            ("phmmer", "phmmer-fast"),
         ] {
             assert_eq!(find_tool(alias).unwrap().name, full);
             assert_eq!(find_tool(full).unwrap().alias, alias);

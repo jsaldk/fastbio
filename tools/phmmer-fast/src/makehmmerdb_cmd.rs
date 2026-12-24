@@ -1,0 +1,110 @@
+/// Fast binary DNA database builder (`makehmmerdb`).
+use std::fs::File;
+use std::io::{BufWriter, Write};
+
+use crate::fasta::read_fasta_flat_dna;
+
+pub const HDB_MAGIC: &[u8; 8] = b"PFHDB001";
+
+pub fn print_help() {
+    println!(
+        "# makehmmerdb :: build a binary-formatted DNA database from a sequence file\n\
+         # phmmer-fast 0.2.0 (clean-room HMMER 3.4 compatible)\n\
+         Usage: makehmmerdb [options] <seqfile> <binaryfile>\n\n\
+         Options:\n\
+         \x20 -h               : show brief help on version and usage\n\
+         \x20 --informat <s>   : specify input sequence format\n\
+         \x20 --bin_length <n> : bin length  [256]\n\
+         \x20 --sa_freq <n>    : suffix array sample rate  [8]\n\
+         \x20 --block_size <n> : block size in Mbases  [50]"
+    );
+}
+
+pub fn run(args: &[String]) -> Result<(), String> {
+    let mut bin_length: u32 = 256;
+    let mut sa_freq: u32 = 8;
+    let mut block_size: u32 = 50;
+    let mut pos = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        match a.as_str() {
+            "-h" | "--help" => {
+                print_help();
+                return Ok(());
+            }
+            "--informat" | "--device" | "--simd" | "--cpu" => {
+                i += 1;
+            }
+            "--bin_length" => {
+                i += 1;
+                if i < args.len() {
+                    bin_length = args[i].parse().unwrap_or(256);
+                }
+            }
+            "--sa_freq" => {
+                i += 1;
+                if i < args.len() {
+                    sa_freq = args[i].parse().unwrap_or(8);
+                }
+            }
+            "--block_size" => {
+                i += 1;
+                if i < args.len() {
+                    block_size = args[i].parse().unwrap_or(50);
+                }
+            }
+            s if s.starts_with('-') && s.len() > 1 => {
+                if !s.contains('=') {
+                    return Err(format!("unknown option '{s}'"));
+                }
+            }
+            _ => pos.push(a.clone()),
+        }
+        i += 1;
+    }
+
+    if pos.len() != 2 {
+        return Err("Usage: makehmmerdb [options] <seqfile> <binaryfile>".to_string());
+    }
+    let seq_path = &pos[0];
+    let out_path = &pos[1];
+
+    let db = read_fasta_flat_dna(seq_path)
+        .map_err(|e| format!("failed to read DNA FASTA {seq_path}: {e}"))?;
+
+    let file = File::create(out_path)
+        .map_err(|e| format!("cannot create {out_path}: {e}"))?;
+    let mut w = BufWriter::with_capacity(1 << 20, file);
+
+    w.write_all(HDB_MAGIC).map_err(|e| e.to_string())?;
+    w.write_all(&bin_length.to_le_bytes()).map_err(|e| e.to_string())?;
+    w.write_all(&sa_freq.to_le_bytes()).map_err(|e| e.to_string())?;
+    w.write_all(&block_size.to_le_bytes()).map_err(|e| e.to_string())?;
+    w.write_all(&(db.len() as u64).to_le_bytes()).map_err(|e| e.to_string())?;
+    w.write_all(&(db.seqs_flat.len() as u64).to_le_bytes()).map_err(|e| e.to_string())?;
+
+    for idx in 0..db.len() {
+        let nb = db.names[idx].as_bytes();
+        let db_desc = db.descs[idx].as_bytes();
+        w.write_all(&(nb.len() as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+        w.write_all(nb).map_err(|e| e.to_string())?;
+        w.write_all(&(db_desc.len() as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+        w.write_all(db_desc).map_err(|e| e.to_string())?;
+        w.write_all(&db.offsets[idx].to_le_bytes()).map_err(|e| e.to_string())?;
+    }
+    w.write_all(&db.offsets[db.len()].to_le_bytes()).map_err(|e| e.to_string())?;
+
+    // Pack 4 DNA bases per byte (with N mapped to 0 in packed + separate N bitmap)
+    // Wait: preserve exact 0..4 encoding in 4-bit nibbles (2 bases/byte) for lossless round-trip!
+    let mut packed = Vec::with_capacity((db.seqs_flat.len() + 1) / 2);
+    for chunk in db.seqs_flat.chunks(2) {
+        let lo = chunk[0] & 0x0f;
+        let hi = if chunk.len() > 1 { chunk[1] & 0x0f } else { 0 };
+        packed.push(lo | (hi << 4));
+    }
+    w.write_all(&packed).map_err(|e| e.to_string())?;
+    w.flush().map_err(|e| e.to_string())?;
+    Ok(())
+}

@@ -1,0 +1,9 @@
+/target
+/dist
+*.o
+*.a
+*.so
+*.fatbin
+__pycache__/
+*.pyc
+build_cuda_tmp/
