@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+d="$(dirname "$(readlink -f "$0")")"
+if [ -x "$d/../bin/abyss-fast" ]; then
+    exec "$d/../bin/abyss-fast" --program ABYSS "$@"
+elif [ -x "$d/abyss-fast" ]; then
+    exec "$d/abyss-fast" --program ABYSS "$@"
+else
+    echo "ABYSS wrapper: abyss-fast binary not found next to $d" >&2
+    exit 127
+fi

@@ -2324,6 +2324,94 @@ const TOOLS: &[ToolSpec] = &[
             BenchRow { backend: "GPU A5000 / L40 (100k gffread)", throughput: "1.51s / 1.60s", speedup: "2.01x / 1.89x", parity: "100% SHA-256==CPU", vram: "CUDA 13/12" },
         ],
     },
+    ToolSpec {
+        name: "abyss-fast",
+        bin: "abyss-fast",
+        alias: "abyss",
+        dir: "tools/abyss-fast",
+        cuda_so: "libabyss_fast_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "ABySS v1.5.2 (ABYSS de Bruijn graph assembler)",
+        summary: "Clean-room std-only Rust + C11 AVX-512/AVX2 + dual CUDA 13/12 ABYSS assembler (CPU default)",
+        peak_throughput: "ecoli_pe500k k=31 in 37.87s CPU 16t / 32.82s L40 CU13",
+        peak_speedup: "2.74x CPU 16t / 3.16x L40 CU13 / 3.11x A5000 CU12",
+        exact_parity: "Jaccard 0.9769 / Prec 0.9974 vs stock; 100% SHA-256 CPU=GPU=threads=SIMD",
+        vram: "0.00 GiB CPU default / --device gpu CUDA 13/12",
+        weights_hint: "No weights required",
+        cache_subdir: "abyss-fast",
+        example_cmd: "fastbio abyss -k 31 -j 16 -o unitigs.fa reads_1.fq.gz reads_2.fq.gz",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC (ecoli_pe500k / shovill)", throughput: "37.87s / 14.41s", speedup: "2.74x / 2.61x", parity: "J=0.9769 / 0.9993", vram: "0.00 GiB" },
+            BenchRow { backend: "GPU L40 CU13 / A5000 CU12", throughput: "32.82s / 33.32s", speedup: "3.16x / 3.11x", parity: "100% SHA-256==CPU", vram: "CUDA 13/12" },
+        ],
+    },
+    ToolSpec {
+        name: "cufflinks-fast",
+        bin: "cufflinks-fast",
+        alias: "cufflinks",
+        dir: "tools/cufflinks-fast",
+        cuda_so: "libcufflinks_fast_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "Cufflinks v2.2.1 (transcript assembly & FPKM quantification)",
+        summary: "Clean-room std-only Rust + C11 AVX-512/AVX2 + dual CUDA 13/12 Cufflinks (CPU default)",
+        peak_throughput: "200k spliced PE -G quant in 0.21s SAM / 0.12s BAM CPU 16t",
+        peak_speedup: "8.8x SAM / 15.3x BAM (-G) / 9.9x BAM (de novo) CPU | 2.1x L40 GPU",
+        exact_parity: "pearson_r=0.999905 log1p_r=0.998371 spearman=0.999585; 100% SHA-256",
+        vram: "0.00 GiB CPU default / --device gpu CUDA 13/12",
+        weights_hint: "No weights required",
+        cache_subdir: "cufflinks-fast",
+        example_cmd: "fastbio cufflinks -p 16 -G ref.gtf -o out/ aligned.bam",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC (200k -G SAM / BAM)", throughput: "0.21s / 0.12s", speedup: "8.8x / 15.3x", parity: "r=0.999905", vram: "0.00 GiB" },
+            BenchRow { backend: "GPU L40 CU13 (200k -G BAM)", throughput: "0.88s", speedup: "2.1x", parity: "100% SHA-256==CPU", vram: "CUDA 13/12" },
+        ],
+    },
+    ToolSpec {
+        name: "gmap-fast",
+        bin: "gmap-fast",
+        alias: "gmap",
+        dir: "tools/gmap-fast",
+        cuda_so: "libgmap_fast_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "GMAP / GSNAP 2019-09-12 (spliced cDNA & RNA-seq aligner)",
+        summary: "Clean-room std-only Rust + C11 AVX-512/AVX2 + dual CUDA 13/12 GMAP/GSNAP (CPU default)",
+        peak_throughput: "gmap 2k cDNAs in 0.26s (16t) | gsnap 50k SE in 0.37s (16t)",
+        peak_speedup: "33.8x 1t / 5.75x 16t gmap | 7.47x gmap_build | 2.68x gsnap SE",
+        exact_parity: "gmap jF1=99.74% (==stock); gsnap jPrec=100% jF1=93.71% vs 63.89%",
+        vram: "0.00 GiB CPU default / --device cuda CUDA 13/12",
+        weights_hint: "No weights required",
+        cache_subdir: "gmap-fast",
+        example_cmd: "fastbio gmap -D db/ -d genome -t 16 -f samse cdna.fa",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC (gmap 1t / 16t)", throughput: "0.48s / 0.26s", speedup: "33.81x / 5.75x", parity: "jF1=99.74%", vram: "0.00 GiB" },
+            BenchRow { backend: "GPU A40 (gsnap SE / PE)", throughput: "1.79s / 2.42s", speedup: "1.32x / 0.51x vs 16t", parity: "100% SHA-256==CPU", vram: "CUDA 13/12" },
+        ],
+    },
+    ToolSpec {
+        name: "canu-fast",
+        bin: "canu-fast",
+        alias: "canu",
+        dir: "tools/canu-fast",
+        cuda_so: "libcanu_fast_cuda.so",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "Canu v1.4 (long-read assembly pipeline)",
+        summary: "Clean-room std-only Rust + C11 AVX-512/AVX2 + dual CUDA 13/12 Canu (CPU default)",
+        peak_throughput: "pb500k 25x in 14.50s (8t) / 9.94s (16t) | ont500k in 13.77s (8t)",
+        peak_speedup: "19.5x (8t) / 28.5x (16t) CPU | 5.0x A5000 CUDA (overlap 1.33x)",
+        exact_parity: "12 contigs, N50=159,607 bp, est_err=1.526%; 4/4 SIMD SHA-256 exact",
+        vram: "0.00 GiB CPU default / --device cuda CUDA 13/12",
+        weights_hint: "No weights required",
+        cache_subdir: "canu-fast",
+        example_cmd: "fastbio canu -p asm -d out/ genomeSize=500k -pacbio-raw reads.fa",
+        benchmarks: &[
+            BenchRow { backend: "CPU EPYC (pb500k 8t / 16t)", throughput: "14.50s / 9.94s", speedup: "19.5x / 28.5x", parity: "N50=159,607 bp", vram: "0.00 GiB" },
+            BenchRow { backend: "GPU A5000 (pb500k 8t)", throughput: "56.23s (ovl 2.39s)", speedup: "5.0x (ovl 1.33x)", parity: "metrics==CPU", vram: "207 MiB" },
+        ],
+    },
 ];
 
 fn use_color() -> bool {
@@ -2983,7 +3071,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 101);
+        assert_eq!(TOOLS.len(), 105);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -3086,6 +3174,10 @@ mod tests {
             ("blastfmt", "blastfmt-fast"),
             ("soapdenovo2", "soapdenovo2-fast"),
             ("gffread", "gffread-fast"),
+            ("abyss", "abyss-fast"),
+            ("cufflinks", "cufflinks-fast"),
+            ("gmap", "gmap-fast"),
+            ("canu", "canu-fast"),
         ] {
             assert_eq!(find_tool(alias).unwrap().name, full);
             assert_eq!(find_tool(full).unwrap().alias, alias);

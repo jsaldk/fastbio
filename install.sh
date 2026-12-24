@@ -35,6 +35,7 @@ ALL_TOOLS=(
   windowmasker-fast rpsblast-fast cdbfasta-fast makeblastdb-fast
   psipred-fast bowtie1-fast deltablast-fast
   varscan-fast velvet-fast idba-fast blastfmt-fast soapdenovo2-fast gffread-fast
+  abyss-fast cufflinks-fast gmap-fast canu-fast
 )
 
 usage() {
@@ -146,7 +147,11 @@ Tools (short alias or full name, ordered by popularity):
   blastfmt | convert2blastmask | blast_formatter | blastfmt-fast  BLAST+ 2.9.0 mask/archive formatter (SIMD + CUDA 13/12)
   soapdenovo2 | SOAPdenovo-63mer | soapdenovo2-fast  SOAPdenovo2 v2.04 genome assembler (SIMD + CUDA 13/12)
   gffread | cuffcompare | gffread-fast  Cufflinks v2.2.1 GFF/GTF extraction & comparison (SIMD + CUDA 13/12)
-  all                          Install all 101 tools
+  abyss | ABYSS | abyss-fast   ABySS v1.5.2 de Bruijn graph assembler (SIMD + CUDA 13/12)
+  cufflinks | cufflinks-fast   Cufflinks v2.2.1 transcript assembly & FPKM quant (SIMD + CUDA 13/12)
+  gmap | gsnap | gmap_build | gmap-fast  GMAP/GSNAP 2019-09-12 spliced cDNA & RNA-seq aligner (SIMD + CUDA 13/12)
+  canu | canu-fast             Canu v1.4 long-read assembly pipeline (SIMD + CUDA 13/12)
+  all                          Install all 105 tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -262,6 +267,10 @@ resolve_tool() {
     blastfmt|convert2blastmask|blast_formatter|blastfmt-fast) echo "blastfmt-fast:convert2blastmask,blast_formatter" ;;
     soapdenovo2|SOAPdenovo-63mer|soapdenovo2-fast) echo "soapdenovo2-fast:SOAPdenovo-63mer,soapdenovo2" ;;
     gffread|cuffcompare|gffread-fast) echo "gffread-fast:gffread,cuffcompare" ;;
+    abyss|ABYSS|abyss-fast)     echo "abyss-fast:ABYSS" ;;
+    cufflinks|cufflinks-fast)   echo "cufflinks-fast:cufflinks" ;;
+    gmap|gsnap|gmap_build|gmap-fast|gsnap-fast|gmap_build-fast) echo "gmap-fast:gmap,gsnap,gmap_build" ;;
+    canu|canu-fast)             echo "canu-fast:canu" ;;
     *) echo "" ;;
   esac
 }

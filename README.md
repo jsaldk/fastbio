@@ -9,10 +9,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
 
 ---
 
-## Overview of All 101 Native Tools
+## Overview of All 105 Native Tools
 
 <details>
-<summary>Peak speedup chart across all 101 native tools (log scale)</summary>
+<summary>Peak speedup chart across all 105 native tools (log scale)</summary>
 <p align="center">
   <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">
 </p>
@@ -1316,6 +1316,66 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>CUDA 13/12 (<code>--device gpu</code>)</sub></td>
       <td><sub>100% SHA-256 CPU=L40 CU13=A5000 CU12</sub></td>
     </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/abyss-fast/README.md">abyss-fast</a></b><br><sub>ABySS v1.5.2 (<code>ABYSS</code>) · <a href="https://github.com/bcgsc/abyss">Code</a> · <a href="https://doi.org/10.1101/gr.089532.108">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-2-6-2-7x.svg" alt="2.6-2.7x"><br><sub>2.74× <code>ecoli_pe500k</code> · 2.63× <code>ecoli_se1m</code> · 2.61× <code>shovill_pe50k</code></sub></td>
+      <td><sub>103.72s → <b>37.87s</b> · 37.59s → <b>14.41s</b></sub></td>
+      <td><sub>636M → <b>1.19G</b> RAM (0 VRAM)</sub></td>
+      <td><sub>J=0.9769 P=0.9974 · N50 19005==stock</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-2-8-3-2x.svg" alt="2.8-3.2x"><br><sub>3.16× L40 CU13 · 3.11× A5000 CU12 (<code>ecoli_pe500k</code>)</sub></td>
+      <td><sub>103.72s → <b>32.82s</b> (L40) · <b>33.32s</b> (A5000)</sub></td>
+      <td><sub>CUDA 13/12 (<code>--device gpu</code>)</sub></td>
+      <td><sub>100% SHA-256 CPU=L40 CU13=A5000 CU12</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/cufflinks-fast/README.md">cufflinks-fast</a></b><br><sub>Cufflinks v2.2.1 · <a href="https://github.com/cole-trapnell-lab/cufflinks">Code</a> · <a href="https://doi.org/10.1038/nbt.1621">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-5-4-15-3x.svg" alt="5.4-15.3x"><br><sub>15.3× BAM / 8.8× SAM (<code>-G</code>) · 9.9× BAM / 5.4× SAM (de novo)</sub></td>
+      <td><sub>1.84s → <b>0.12s</b> (BAM) · <b>0.21s</b> (SAM)</sub></td>
+      <td><sub>0 VRAM (CPU default)</sub></td>
+      <td><sub>r=0.999905 · log1p_r=0.998371 · 11/11 SHA-256</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-2-1x.svg" alt="2.1x"><br><sub>2.1× L40 CU13 (200k spliced PE BAM <code>-G</code>)</sub></td>
+      <td><sub>1.84s → <b>0.88s</b> (L40)</sub></td>
+      <td><sub>CUDA 13/12 (<code>--device gpu</code>)</sub></td>
+      <td><sub>100% SHA-256==CPU</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/gmap-fast/README.md">gmap-fast</a></b><br><sub>GMAP / GSNAP 2019-09-12 · <a href="http://research-pub.gene.com/gmap/">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/bti310">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-2-7-33-8x.svg" alt="2.7-33.8x"><br><sub>33.8× 1t / 5.75× 16t <code>gmap</code> · 7.47× <code>gmap_build</code> · 2.68× <code>gsnap</code> SE</sub></td>
+      <td><sub>16.30s → <b>0.48s</b> (1t) · 1.50s → <b>0.26s</b> (16t)</sub></td>
+      <td><sub>448M → <b>226M</b> RAM (0 VRAM)</sub></td>
+      <td><sub>gmap jF1=99.74% · gsnap jPrec=100% jF1=93.71%</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-0-3-1-3x.svg" alt="0.3-1.3x"><br><sub>1.32× CU12 / 1.22× CU13 SE · 0.51× PE (H2D/D2H, CPU default)</sub></td>
+      <td><sub>2.37s → <b>1.79s</b> (A40 SE)</sub></td>
+      <td><sub>CUDA 13/12 (<code>--device cuda</code>)</sub></td>
+      <td><sub>100% SHA-256 CPU=CU13=CU12</sub></td>
+    </tr>
+    <tr>
+      <td rowspan="2"><b><a href="tools/canu-fast/README.md">canu-fast</a></b><br><sub>Canu v1.4 · <a href="https://github.com/marbl/canu">Code</a> · <a href="https://doi.org/10.1101/gr.215087.116">Paper</a></sub></td>
+      <td><sub>🟢 <b>CPU</b></sub></td>
+      <td><img height="20" src="assets/badges/cpu-19-5-28-5x.svg" alt="19.5-28.5x"><br><sub>28.5× 16t / 19.5× 8t (<code>pb500k</code> 25×)</sub></td>
+      <td><sub>283.17s → <b>9.94s</b> (16t) · <b>14.50s</b> (8t)</sub></td>
+      <td><sub>2.01G → <b>459M</b> RAM (0 VRAM)</sub></td>
+      <td><sub>12 contigs · N50 159,607 · 4/4 SIMD exact</sub></td>
+    </tr>
+    <tr>
+      <td><sub>🟠 <b>GPU</b></sub></td>
+      <td><img height="20" src="assets/badges/gpu-5-0x.svg" alt="5.0x"><br><sub>5.0× vs stock (A5000, overlap 1.33×; slower than EPYC CPU)</sub></td>
+      <td><sub>283.17s → <b>56.23s</b> (ovl <b>2.39s</b>)</sub></td>
+      <td><sub><b>207M</b> VRAM (<code>--device cuda</code>)</sub></td>
+      <td><sub>Identical metrics vs CPU</sub></td>
+    </tr>
   </tbody>
 </table>
 
@@ -1437,6 +1497,10 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 | [**NCBI BLAST+ (`convert2blastmask` / `blast_formatter`)**](https://blast.ncbi.nlm.nih.gov/) (2.9.0) | Christiam Camacho, Thomas L. Madden et al. (NCBI) | [Code](https://blast.ncbi.nlm.nih.gov/) · [Paper](https://doi.org/10.1186/1471-2105-10-421) · Public Domain / MIT · [fastbio](tools/blastfmt-fast/README.md) |
 | [**SOAPdenovo2**](https://github.com/aquaskyline/SOAPdenovo2) (v2.04, `SOAPdenovo-63mer` genome assembler) | Ruibang Luo, Binghang Liu, Yinlong Xie, Zhenyu Li, Weihua Huang, Jianying Yuan et al. (BGI) | [Code](https://github.com/aquaskyline/SOAPdenovo2) · [Paper](https://doi.org/10.1186/2047-217X-1-18) · GPL-3.0 / Clean-room MIT · [fastbio](tools/soapdenovo2-fast/README.md) |
 | [**gffread / cuffcompare**](https://github.com/gpertea/gffread) (Cufflinks v2.2.1, GFF/GTF extraction & comparison) | Geo Pertea, Mihaela Pertea, Cole Trapnell et al. (JHU / Univ. of Washington) | [Code](https://github.com/gpertea/gffread) · [Paper](https://doi.org/10.12688/f1000research.23297.2) · MIT · [fastbio](tools/gffread-fast/README.md) |
+| [**ABySS**](https://github.com/bcgsc/abyss) (v1.5.2, `ABYSS` de Bruijn graph assembler) | Jared T. Simpson, Kim Wong, Shaun D. Jackman, Jacqueline E. Schein, Steven J. M. Jones & İnanç Birol (BCGSC) | [Code](https://github.com/bcgsc/abyss) · [Paper](https://doi.org/10.1101/gr.089532.108) · GPL-3.0 / Clean-room MIT · [fastbio](tools/abyss-fast/README.md) |
+| [**Cufflinks**](https://github.com/cole-trapnell-lab/cufflinks) (v2.2.1, transcript assembly & FPKM quantification) | Cole Trapnell, Brian A. Williams, Geo Pertea, Ali Mortazavi, Gordon Kwan, Marijke J. van Baren, Steven L. Salzberg, Barbara J. Wold & Lior Pachter | [Code](https://github.com/cole-trapnell-lab/cufflinks) · [Paper](https://doi.org/10.1038/nbt.1621) · Boost / Clean-room MIT · [fastbio](tools/cufflinks-fast/README.md) |
+| [**GMAP / GSNAP**](http://research-pub.gene.com/gmap/) (2019-09-12, spliced cDNA & RNA-seq aligner) | Thomas D. Wu & Colin K. Watanabe (Genentech) | [Code](http://research-pub.gene.com/gmap/) · [Paper](https://doi.org/10.1093/bioinformatics/bti310) · Clean-room MIT · [fastbio](tools/gmap-fast/README.md) |
+| [**Canu**](https://github.com/marbl/canu) (v1.4, long-read assembly pipeline) | Sergey Koren, Brian P. Walenz, Konstantin Berlin, Jason R. Miller, Nicholas H. Bergman & Adam M. Phillippy | [Code](https://github.com/marbl/canu) · [Paper](https://doi.org/10.1101/gr.215087.116) · GPL-2.0 / Apache-2.0 / Clean-room MIT · [fastbio](tools/canu-fast/README.md) |
 
 ---
 
@@ -1444,7 +1508,7 @@ All scientific credit is due to the original authors of these tools 🙏 — ple
 
 ```bash
 ./scripts/build_all.sh
-./dist/bin/fastbio list     # List all 101 registered tools
+./dist/bin/fastbio list     # List all 105 registered tools
 ./dist/bin/fastbio bench    # Print benchmark table
 ./dist/bin/fastbio info     # Inspect local CPU SIMD ISAs & NVIDIA GPUs
 ./dist/bin/fastbio doctor   # Verify toolchain and shared library health

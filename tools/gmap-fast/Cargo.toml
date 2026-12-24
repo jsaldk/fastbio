@@ -1,0 +1,21 @@
+[package]
+name = "gmap-fast"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Clean-room pure Rust + C11 SIMD + opt-in dual CUDA 13/12 drop-in replacement for GMAP/GSNAP/gmap_build"
+build = "build.rs"
+
+[[bin]]
+name = "gmap-fast"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+
+[profile.test]
+opt-level = 2

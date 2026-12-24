@@ -1,0 +1,8 @@
+/target/
+*.so
+*.o
+*.a
+*.fatbin
+*.out
+out/
+dist/

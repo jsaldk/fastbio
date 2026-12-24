@@ -1,0 +1,10 @@
+#!/bin/sh
+self=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")
+d=$(dirname "$self")
+if [ -x "$d/../bin/cufflinks-fast" ]; then
+    exec "$d/../bin/cufflinks-fast" "$@"
+elif [ -x "$d/cufflinks-fast" ]; then
+    exec "$d/cufflinks-fast" "$@"
+else
+    exec cufflinks-fast "$@"
+fi

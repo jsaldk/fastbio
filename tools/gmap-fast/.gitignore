@@ -1,0 +1,8 @@
+/target/
+*.o
+*.a
+*.so
+*.gmf
+/logs/
+/bench/
+/dist/

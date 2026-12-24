@@ -1,0 +1,28 @@
+[package]
+name = "canu-fast"
+version = "0.1.0"
+edition = "2021"
+description = "Clean-room MIT pure-std Rust + C11 AVX-512/AVX2/scalar + optional dual CUDA 13/12 native drop-in replacement for the core Canu v1.4 long-read assembly pipeline"
+license = "MIT"
+build = "build.rs"
+
+[lib]
+name = "canu_fast"
+path = "src/lib.rs"
+
+[[bin]]
+name = "canu-fast"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false
+
+[profile.test]
+opt-level = 3

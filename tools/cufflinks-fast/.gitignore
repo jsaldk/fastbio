@@ -1,0 +1,6 @@
+/target
+*.o
+*.a
+*.so
+*.fatbin
+.DS_Store
