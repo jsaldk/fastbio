@@ -31,23 +31,29 @@ static inline uint8_t clamp_q(uint8_t raw_ascii, uint8_t base) {
     return (uint8_t)q;
 }
 
-void bbmerge_sanitize_r1_scalar(const uint8_t *seq_in, const uint8_t *qual_in,
-                                uint8_t *seq_out, uint8_t *qual_out, size_t len) {
+int bbmerge_sanitize_r1_scalar(const uint8_t *seq_in, const uint8_t *qual_in,
+                               uint8_t *seq_out, uint8_t *qual_out, size_t len) {
+    int has_n = 0;
     for (size_t i = 0; i < len; ++i) {
         uint8_t b = norm_base(seq_in[i]);
+        has_n |= (b == 'N');
         seq_out[i] = b;
         qual_out[i] = clamp_q(qual_in[i], b);
     }
+    return has_n;
 }
 
-void bbmerge_revcomp_sanitize_r2_scalar(const uint8_t *seq_in, const uint8_t *qual_in,
-                                        uint8_t *seq_out, uint8_t *qual_out, size_t len) {
+int bbmerge_revcomp_sanitize_r2_scalar(const uint8_t *seq_in, const uint8_t *qual_in,
+                                       uint8_t *seq_out, uint8_t *qual_out, size_t len) {
+    int has_n = 0;
     for (size_t i = 0; i < len; ++i) {
         size_t j = len - 1 - i;
         uint8_t b = comp_base(seq_in[j]);
+        has_n |= (b == 'N');
         seq_out[i] = b;
         qual_out[i] = clamp_q(qual_in[j], b);
     }
+    return has_n;
 }
 
 void bbmerge_scan_overlaps_ratio_scalar(const uint8_t *s1, size_t len1,

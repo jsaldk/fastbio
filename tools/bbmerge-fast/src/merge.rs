@@ -47,6 +47,7 @@ static PROB_ERR: [f64; 64] = {
         0.0002511886431509582,
         0.0001995262314968879,
         0.00015848931924611142,
+        #[allow(clippy::excessive_precision)]
         0.00012589254117941661,
         0.0001,
         0.00007943282347242822,
@@ -177,6 +178,15 @@ fn passes_maq(q: &[u8], maq_err_limit: f64) -> bool {
     (sum / (q.len() as f64)) <= maq_err_limit
 }
 
+const BASE_CODE_LUT: [u8; 256] = {
+    let mut lut = [4u8; 256];
+    lut[b'A' as usize] = 0;
+    lut[b'C' as usize] = 1;
+    lut[b'G' as usize] = 2;
+    lut[b'T' as usize] = 3;
+    lut
+};
+
 /// Fast dinucleotide/trinucleotide complexity score (0..=100) for overlap entropy check.
 /// Rejects homopolymers and 2-bp tandem repeats (e.g. ACACAC...) while passing normal DNA.
 fn overlap_entropy_score(seq: &[u8]) -> i32 {
@@ -184,49 +194,38 @@ fn overlap_entropy_score(seq: &[u8]) -> i32 {
     if n < 4 {
         return 100;
     }
-    let mut seen_di = [false; 16];
-    let mut seen_tri = [false; 64];
-    let mut di_cnt = 0i32;
-    let mut tri_cnt = 0i32;
-
-    let encode = |b: u8| -> usize {
-        match b {
-            b'A' => 0,
-            b'C' => 1,
-            b'G' => 2,
-            b'T' => 3,
-            _ => 4,
-        }
-    };
-
+    let mut di_mask: u16 = 0;
+    let mut tri_mask: u64 = 0;
     let mut valid_di = 0i32;
-    for i in 0..n - 1 {
-        let a = encode(seq[i]);
-        let b = encode(seq[i + 1]);
+
+    let mut a = BASE_CODE_LUT[seq[0] as usize];
+    let mut b = BASE_CODE_LUT[seq[1] as usize];
+    for &raw_c in &seq[2..] {
+        let c = BASE_CODE_LUT[raw_c as usize];
         if a < 4 && b < 4 {
             valid_di += 1;
-            let idx = (a << 2) | b;
-            if !seen_di[idx] {
-                seen_di[idx] = true;
-                di_cnt += 1;
-            }
-            if i + 2 < n {
-                let c = encode(seq[i + 2]);
-                if c < 4 {
-                    let tidx = (idx << 2) | c;
-                    if !seen_tri[tidx] {
-                        seen_tri[tidx] = true;
-                        tri_cnt += 1;
-                    }
-                }
+            let di = ((a << 2) | b) as usize;
+            di_mask |= 1u16 << di;
+            if c < 4 {
+                let tri = (di << 2) | (c as usize);
+                tri_mask |= 1u64 << tri;
             }
         }
+        a = b;
+        b = c;
+    }
+    if a < 4 && b < 4 {
+        valid_di += 1;
+        let di = ((a << 2) | b) as usize;
+        di_mask |= 1u16 << di;
     }
     if valid_di == 0 {
         return 0;
     }
-    let max_di = (valid_di).min(16);
-    let max_tri = (n as i32 - 2).min(64).max(1);
+    let di_cnt = di_mask.count_ones() as i32;
+    let tri_cnt = tri_mask.count_ones() as i32;
+    let max_di = valid_di.min(16);
+    let max_tri = (n as i32 - 2).clamp(1, 64);
     let di_pct = (di_cnt * 100) / max_di;
     let tri_pct = (tri_cnt * 100) / max_tri;
     // Dinucleotide repeat ACACAC has only 2/16 dinucleotides (12%) and 2/64 trinucleotides (3%)
@@ -234,6 +233,7 @@ fn overlap_entropy_score(seq: &[u8]) -> i32 {
 }
 
 /// Evaluate expected mismatch count and log-binomial p-value on candidate overlap.
+#[allow(clippy::too_many_arguments)]
 fn check_efilter_pfilter(
     s1: &[u8],
     q1: &[u8],
@@ -338,6 +338,7 @@ fn decide_merge(
     s2_rc: &[u8],
     q2_rev: &[u8],
     raw_r2_seq: &[u8],
+    know_no_n: bool,
     cfg: &Config,
 ) -> Outcome {
     let l1 = s1.len() as i32;
@@ -365,6 +366,7 @@ fn decide_merge(
             cfg.ratio_margin,
             cfg.ratio_offset,
             bad_weight,
+            know_no_n,
         );
 
         if res.best_insert >= 0 {
@@ -404,17 +406,19 @@ fn decide_merge(
                         return Outcome::Ambiguous;
                     }
                 }
-                if !check_efilter_pfilter(
-                    s1,
-                    q1,
-                    s2_rc,
-                    q2_rev,
-                    res.best_insert,
-                    cfg.efilter,
-                    cfg.efilter_offset,
-                    cfg.pfilter,
-                    true,
-                ) {
+                if res.best_bad > 0
+                    && !check_efilter_pfilter(
+                        s1,
+                        q1,
+                        s2_rc,
+                        q2_rev,
+                        res.best_insert,
+                        cfg.efilter,
+                        cfg.efilter_offset,
+                        cfg.pfilter,
+                        true,
+                    )
+                {
                     return Outcome::Ambiguous;
                 }
                 if !cfg.require_both {
@@ -447,6 +451,7 @@ fn decide_merge(
                 max_ins,
                 cfg.min_overlap0,
                 cfg.max_mismatches,
+                know_no_n,
             )
         } else {
             scan_overlaps_flat_qaware(
@@ -490,17 +495,19 @@ fn decide_merge(
                 return Outcome::Ambiguous;
             }
         }
-        if !check_efilter_pfilter(
-            s1,
-            q1,
-            s2_rc,
-            q2_rev,
-            res.best_insert,
-            cfg.efilter,
-            cfg.efilter_offset,
-            cfg.pfilter,
-            false,
-        ) {
+        if res.best_bad > 0
+            && !check_efilter_pfilter(
+                s1,
+                q1,
+                s2_rc,
+                q2_rev,
+                res.best_insert,
+                cfg.efilter,
+                cfg.efilter_offset,
+                cfg.pfilter,
+                false,
+            )
+        {
             return Outcome::Ambiguous;
         }
         return Outcome::Merged(res.best_insert);
@@ -681,13 +688,14 @@ pub fn process_batch(
             scratch.q2_rev.resize(l2, 0);
         }
 
-        simd::sanitize_r1(raw_s1, raw_q1, &mut scratch.s1[..l1], &mut scratch.q1[..l1]);
-        simd::revcomp_sanitize_r2(
+        let n1 = simd::sanitize_r1(raw_s1, raw_q1, &mut scratch.s1[..l1], &mut scratch.q1[..l1]);
+        let n2 = simd::revcomp_sanitize_r2(
             raw_s2,
             raw_q2,
             &mut scratch.s2_rc[..l2],
             &mut scratch.q2_rev[..l2],
         );
+        let know_no_n = !(n1 || n2);
 
         // Optional Mott quality trimming on working copy (R2 is reversed in s2_rc, so right-trim on R2 = left-trim on s2_rc!)
         let (r1_lo, r1_hi) = mott_trim_bounds(&scratch.q1[..l1], cfg.qtrim, cfg.trimq);
@@ -714,7 +722,7 @@ pub fn process_batch(
             continue;
         }
 
-        let outcome = decide_merge(w_s1, w_q1, w_s2_rc, w_q2_rev, raw_s2, cfg);
+        let outcome = decide_merge(w_s1, w_q1, w_s2_rc, w_q2_rev, raw_s2, know_no_n, cfg);
         match outcome {
             Outcome::Merged(ins) => {
                 let ins_usize = ins as usize;

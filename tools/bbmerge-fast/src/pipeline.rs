@@ -3,7 +3,7 @@ use crate::fastq::{is_gzip_path, FastqBatch, PairReader, DEFAULT_BATCH_RECORDS};
 use crate::merge::{process_batch, BatchOutput, MergeScratch};
 use crate::stats::MergeStats;
 use flate2::write::GzEncoder;
-use flate2::Compression;
+use flate2::{Compress, Compression, Crc, FlushCompress, Status};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -118,15 +118,72 @@ struct DoneItem {
     stats: MergeStats,
 }
 
-fn compress_gzip_member(raw: &[u8], level: u32) -> Result<Vec<u8>, String> {
-    if raw.is_empty() {
-        return Ok(Vec::new());
+struct DoneBuffers {
+    merged: Vec<u8>,
+    unmerged1: Vec<u8>,
+    unmerged2: Vec<u8>,
+}
+
+/// Reusable single-member RFC 1952 gzip compressor that avoids allocating a fresh
+/// ~260 KiB zlib deflate state per batch.
+struct ReusableGzCompressor {
+    compress: Compress,
+    crc: Crc,
+    xfl: u8,
+}
+
+impl ReusableGzCompressor {
+    fn new(level: u32) -> Self {
+        let comp = Compression::new(level);
+        let xfl = if level >= 9 {
+            2
+        } else if level <= 1 {
+            4
+        } else {
+            0
+        };
+        Self {
+            compress: Compress::new(comp, false),
+            crc: Crc::new(),
+            xfl,
+        }
     }
-    let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 2 + 64), Compression::new(level));
-    enc.write_all(raw)
-        .map_err(|e| format!("gzip compress error: {e}"))?;
-    enc.finish()
-        .map_err(|e| format!("gzip finish error: {e}"))
+
+    fn compress_into(&mut self, raw: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+        out.clear();
+        if raw.is_empty() {
+            return Ok(());
+        }
+        out.reserve(raw.len() / 2 + 64);
+        // RFC 1952 header matching flate2::GzEncoder defaults (mtime=0, os=255)
+        out.extend_from_slice(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, self.xfl, 255]);
+
+        self.compress.reset();
+        self.crc.reset();
+        self.crc.update(raw);
+
+        let mut in_pos = 0usize;
+        loop {
+            if out.capacity() - out.len() < 16384 {
+                out.reserve((raw.len() - in_pos).max(16384));
+            }
+            let before_in = self.compress.total_in();
+            let status = self
+                .compress
+                .compress_vec(&raw[in_pos..], out, FlushCompress::Finish)
+                .map_err(|e| format!("gzip compress error: {e}"))?;
+            let consumed = (self.compress.total_in() - before_in) as usize;
+            in_pos += consumed;
+            match status {
+                Status::StreamEnd => break,
+                Status::Ok | Status::BufError => continue,
+            }
+        }
+
+        out.extend_from_slice(&self.crc.sum().to_le_bytes());
+        out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        Ok(())
+    }
 }
 
 fn open_output_writer(path: Option<&Path>) -> Result<Option<(BufWriter<File>, bool)>, String> {
@@ -182,6 +239,10 @@ pub fn run_pipeline(cfg: &Config) -> Result<MergeStats, String> {
         let mut bout = BatchOutput::default();
         let mut total_stats = MergeStats::default();
         let mut remaining = cfg.reads_limit;
+        let mut gz_out = out_gz.then(|| ReusableGzCompressor::new(cfg.ziplevel));
+        let mut gz_u1 = outu1_gz.then(|| ReusableGzCompressor::new(cfg.ziplevel));
+        let mut gz_u2 = outu2_gz.then(|| ReusableGzCompressor::new(cfg.ziplevel));
+        let mut gz_buf = Vec::new();
 
         loop {
             let want = match remaining {
@@ -203,8 +264,8 @@ pub fn run_pipeline(cfg: &Config) -> Result<MergeStats, String> {
             if let Some((w, is_gz)) = out_w.as_mut() {
                 if !bout.merged_buf.is_empty() {
                     if *is_gz {
-                        let gz = compress_gzip_member(&bout.merged_buf, cfg.ziplevel)?;
-                        w.write_all(&gz).map_err(|e| format!("write error: {e}"))?;
+                        gz_out.as_mut().unwrap().compress_into(&bout.merged_buf, &mut gz_buf)?;
+                        w.write_all(&gz_buf).map_err(|e| format!("write error: {e}"))?;
                     } else {
                         w.write_all(&bout.merged_buf)
                             .map_err(|e| format!("write error: {e}"))?;
@@ -215,8 +276,8 @@ pub fn run_pipeline(cfg: &Config) -> Result<MergeStats, String> {
             if let Some((w, is_gz)) = outu1_w.as_mut() {
                 if !bout.unmerged1_buf.is_empty() {
                     if *is_gz {
-                        let gz = compress_gzip_member(&bout.unmerged1_buf, cfg.ziplevel)?;
-                        w.write_all(&gz).map_err(|e| format!("write error: {e}"))?;
+                        gz_u1.as_mut().unwrap().compress_into(&bout.unmerged1_buf, &mut gz_buf)?;
+                        w.write_all(&gz_buf).map_err(|e| format!("write error: {e}"))?;
                     } else {
                         w.write_all(&bout.unmerged1_buf)
                             .map_err(|e| format!("write error: {e}"))?;
@@ -227,8 +288,8 @@ pub fn run_pipeline(cfg: &Config) -> Result<MergeStats, String> {
             if let Some((w, is_gz)) = outu2_w.as_mut() {
                 if !bout.unmerged2_buf.is_empty() {
                     if *is_gz {
-                        let gz = compress_gzip_member(&bout.unmerged2_buf, cfg.ziplevel)?;
-                        w.write_all(&gz).map_err(|e| format!("write error: {e}"))?;
+                        gz_u2.as_mut().unwrap().compress_into(&bout.unmerged2_buf, &mut gz_buf)?;
+                        w.write_all(&gz_buf).map_err(|e| format!("write error: {e}"))?;
                     } else {
                         w.write_all(&bout.unmerged2_buf)
                             .map_err(|e| format!("write error: {e}"))?;
@@ -244,7 +305,7 @@ pub fn run_pipeline(cfg: &Config) -> Result<MergeStats, String> {
         return Ok(total_stats);
     }
 
-    // Multi-threaded pipeline with recycled batch buffers, parallel gzip compression,
+    // Multi-threaded pipeline with recycled batch & output buffers, reusable gzip compressors,
     // ordered chunk assembly, and unconditional abort/close on ANY error.
     let n_workers = cfg.threads;
     let in_cap = (n_workers + 4).max(4);
@@ -252,6 +313,7 @@ pub fn run_pipeline(cfg: &Config) -> Result<MergeStats, String> {
     let in_q = Arc::new(BoundedQueue::<WorkItem>::new(in_cap));
     let out_q = Arc::new(BoundedQueue::<DoneItem>::new(out_cap));
     let recycle_q = Arc::new(BoundedQueue::<FastqBatch>::new(in_cap));
+    let done_recycle_q = Arc::new(BoundedQueue::<DoneBuffers>::new(out_cap));
 
     let abort_flag = Arc::new(AtomicBool::new(false));
     let first_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -262,6 +324,7 @@ pub fn run_pipeline(cfg: &Config) -> Result<MergeStats, String> {
         let in_q = Arc::clone(&in_q);
         let out_q = Arc::clone(&out_q);
         let recycle_q = Arc::clone(&recycle_q);
+        let done_recycle_q = Arc::clone(&done_recycle_q);
         move |err: String| {
             let mut guard = first_error.lock().unwrap();
             if guard.is_none() {
@@ -272,6 +335,7 @@ pub fn run_pipeline(cfg: &Config) -> Result<MergeStats, String> {
             in_q.abort();
             out_q.abort();
             recycle_q.abort();
+            done_recycle_q.abort();
         }
     };
 
@@ -282,6 +346,7 @@ pub fn run_pipeline(cfg: &Config) -> Result<MergeStats, String> {
         let in_q = Arc::clone(&in_q);
         let out_q = Arc::clone(&out_q);
         let recycle_q = Arc::clone(&recycle_q);
+        let done_recycle_q = Arc::clone(&done_recycle_q);
         let cfg_w = Arc::clone(&cfg_arc);
         let abort_flag = Arc::clone(&abort_flag);
         let first_error = Arc::clone(&first_error);
@@ -289,6 +354,10 @@ pub fn run_pipeline(cfg: &Config) -> Result<MergeStats, String> {
         let handle = thread::spawn(move || {
             let mut scratch = MergeScratch::default();
             let mut bout = BatchOutput::default();
+            let mut gz_out = out_gz.then(|| ReusableGzCompressor::new(cfg_w.ziplevel));
+            let mut gz_u1 = outu1_gz.then(|| ReusableGzCompressor::new(cfg_w.ziplevel));
+            let mut gz_u2 = outu2_gz.then(|| ReusableGzCompressor::new(cfg_w.ziplevel));
+
             while !abort_flag.load(Ordering::Acquire) {
                 let item = match in_q.pop() {
                     Some(it) => it,
@@ -302,64 +371,67 @@ pub fn run_pipeline(cfg: &Config) -> Result<MergeStats, String> {
                 process_batch(&batch, &cfg_w, &mut scratch, &mut bout);
                 recycle_q.try_push(batch);
 
-                let merged = if out_gz {
-                    match compress_gzip_member(&bout.merged_buf, cfg_w.ziplevel) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            let mut g = first_error.lock().unwrap();
-                            if g.is_none() {
-                                *g = Some(e);
-                            }
-                            drop(g);
-                            abort_flag.store(true, Ordering::Release);
-                            in_q.abort();
-                            out_q.abort();
-                            recycle_q.abort();
-                            break;
+                let mut bufs = done_recycle_q.try_pop().unwrap_or(DoneBuffers {
+                    merged: Vec::new(),
+                    unmerged1: Vec::new(),
+                    unmerged2: Vec::new(),
+                });
+
+                let merged = if let Some(gz) = gz_out.as_mut() {
+                    if let Err(e) = gz.compress_into(&bout.merged_buf, &mut bufs.merged) {
+                        let mut g = first_error.lock().unwrap();
+                        if g.is_none() {
+                            *g = Some(e);
                         }
+                        drop(g);
+                        abort_flag.store(true, Ordering::Release);
+                        in_q.abort();
+                        out_q.abort();
+                        recycle_q.abort();
+                        done_recycle_q.abort();
+                        break;
                     }
+                    bufs.merged
                 } else {
-                    std::mem::take(&mut bout.merged_buf)
+                    std::mem::replace(&mut bout.merged_buf, bufs.merged)
                 };
 
-                let unmerged1 = if outu1_gz {
-                    match compress_gzip_member(&bout.unmerged1_buf, cfg_w.ziplevel) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            let mut g = first_error.lock().unwrap();
-                            if g.is_none() {
-                                *g = Some(e);
-                            }
-                            drop(g);
-                            abort_flag.store(true, Ordering::Release);
-                            in_q.abort();
-                            out_q.abort();
-                            recycle_q.abort();
-                            break;
+                let unmerged1 = if let Some(gz) = gz_u1.as_mut() {
+                    if let Err(e) = gz.compress_into(&bout.unmerged1_buf, &mut bufs.unmerged1) {
+                        let mut g = first_error.lock().unwrap();
+                        if g.is_none() {
+                            *g = Some(e);
                         }
+                        drop(g);
+                        abort_flag.store(true, Ordering::Release);
+                        in_q.abort();
+                        out_q.abort();
+                        recycle_q.abort();
+                        done_recycle_q.abort();
+                        break;
                     }
+                    bufs.unmerged1
                 } else {
-                    std::mem::take(&mut bout.unmerged1_buf)
+                    std::mem::replace(&mut bout.unmerged1_buf, bufs.unmerged1)
                 };
 
-                let unmerged2 = if outu2_gz {
-                    match compress_gzip_member(&bout.unmerged2_buf, cfg_w.ziplevel) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            let mut g = first_error.lock().unwrap();
-                            if g.is_none() {
-                                *g = Some(e);
-                            }
-                            drop(g);
-                            abort_flag.store(true, Ordering::Release);
-                            in_q.abort();
-                            out_q.abort();
-                            recycle_q.abort();
-                            break;
+                let unmerged2 = if let Some(gz) = gz_u2.as_mut() {
+                    if let Err(e) = gz.compress_into(&bout.unmerged2_buf, &mut bufs.unmerged2) {
+                        let mut g = first_error.lock().unwrap();
+                        if g.is_none() {
+                            *g = Some(e);
                         }
+                        drop(g);
+                        abort_flag.store(true, Ordering::Release);
+                        in_q.abort();
+                        out_q.abort();
+                        recycle_q.abort();
+                        done_recycle_q.abort();
+                        break;
                     }
+                    bufs.unmerged2
                 } else {
-                    std::mem::take(&mut bout.unmerged2_buf)
+                    std::mem::replace(&mut bout.unmerged2_buf, bufs.unmerged2)
                 };
 
                 let done = DoneItem {
@@ -381,6 +453,7 @@ pub fn run_pipeline(cfg: &Config) -> Result<MergeStats, String> {
     let writer_out_q = Arc::clone(&out_q);
     let writer_in_q = Arc::clone(&in_q);
     let writer_recycle_q = Arc::clone(&recycle_q);
+    let writer_done_recycle_q = Arc::clone(&done_recycle_q);
     let writer_abort = Arc::clone(&abort_flag);
     let writer_err = Arc::clone(&first_error);
     let ordered = cfg.ordered;
@@ -413,6 +486,11 @@ pub fn run_pipeline(cfg: &Config) -> Result<MergeStats, String> {
                     wrote_u2 = true;
                 }
             }
+            writer_done_recycle_q.try_push(DoneBuffers {
+                merged: it.merged,
+                unmerged1: it.unmerged1,
+                unmerged2: it.unmerged2,
+            });
             Ok(())
         };
 

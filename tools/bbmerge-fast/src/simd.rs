@@ -22,7 +22,7 @@ extern "C" {
         seq_out: *mut u8,
         qual_out: *mut u8,
         len: usize,
-    );
+    ) -> i32;
 
     fn bbmerge_revcomp_sanitize_r2(
         seq_in: *const u8,
@@ -30,7 +30,7 @@ extern "C" {
         seq_out: *mut u8,
         qual_out: *mut u8,
         len: usize,
-    );
+    ) -> i32;
 
     fn bbmerge_scan_overlaps_ratio(
         s1: *const u8,
@@ -44,6 +44,7 @@ extern "C" {
         ratio_margin: f32,
         ratio_offset: f32,
         bad_weight: f32,
+        know_no_n: i32,
         out: *mut BbmergeOverlapResult,
     );
 
@@ -56,6 +57,7 @@ extern "C" {
         max_insert: i32,
         min_overlap0: i32,
         max_bad_cap: i32,
+        know_no_n: i32,
         out: *mut BbmergeOverlapResult,
     );
 
@@ -89,7 +91,7 @@ pub fn simd_name() -> &'static str {
 }
 
 #[inline]
-pub fn sanitize_r1(seq_in: &[u8], qual_in: &[u8], seq_out: &mut [u8], qual_out: &mut [u8]) {
+pub fn sanitize_r1(seq_in: &[u8], qual_in: &[u8], seq_out: &mut [u8], qual_out: &mut [u8]) -> bool {
     let n = seq_in.len();
     debug_assert_eq!(qual_in.len(), n);
     debug_assert!(seq_out.len() >= n && qual_out.len() >= n);
@@ -100,12 +102,17 @@ pub fn sanitize_r1(seq_in: &[u8], qual_in: &[u8], seq_out: &mut [u8], qual_out: 
             seq_out.as_mut_ptr(),
             qual_out.as_mut_ptr(),
             n,
-        );
+        ) != 0
     }
 }
 
 #[inline]
-pub fn revcomp_sanitize_r2(seq_in: &[u8], qual_in: &[u8], seq_out: &mut [u8], qual_out: &mut [u8]) {
+pub fn revcomp_sanitize_r2(
+    seq_in: &[u8],
+    qual_in: &[u8],
+    seq_out: &mut [u8],
+    qual_out: &mut [u8],
+) -> bool {
     let n = seq_in.len();
     debug_assert_eq!(qual_in.len(), n);
     debug_assert!(seq_out.len() >= n && qual_out.len() >= n);
@@ -116,7 +123,7 @@ pub fn revcomp_sanitize_r2(seq_in: &[u8], qual_in: &[u8], seq_out: &mut [u8], qu
             seq_out.as_mut_ptr(),
             qual_out.as_mut_ptr(),
             n,
-        );
+        ) != 0
     }
 }
 
@@ -132,6 +139,7 @@ pub fn scan_overlaps_ratio(
     ratio_margin: f32,
     ratio_offset: f32,
     bad_weight: f32,
+    know_no_n: bool,
 ) -> BbmergeOverlapResult {
     let mut out = BbmergeOverlapResult::default();
     unsafe {
@@ -147,6 +155,7 @@ pub fn scan_overlaps_ratio(
             ratio_margin,
             ratio_offset,
             bad_weight,
+            i32::from(know_no_n),
             &mut out,
         );
     }
@@ -161,6 +170,7 @@ pub fn scan_overlaps_flat(
     max_insert: i32,
     min_overlap0: i32,
     max_bad_cap: i32,
+    know_no_n: bool,
 ) -> BbmergeOverlapResult {
     let mut out = BbmergeOverlapResult::default();
     unsafe {
@@ -173,6 +183,7 @@ pub fn scan_overlaps_flat(
             max_insert,
             min_overlap0,
             max_bad_cap,
+            i32::from(know_no_n),
             &mut out,
         );
     }

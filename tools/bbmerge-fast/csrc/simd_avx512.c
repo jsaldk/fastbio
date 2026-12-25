@@ -30,8 +30,8 @@ static inline uint8_t clamp_q_tail(uint8_t raw_ascii, uint8_t base) {
     return (uint8_t)q;
 }
 
-void bbmerge_sanitize_r1_avx512(const uint8_t *seq_in, const uint8_t *qual_in,
-                                uint8_t *seq_out, uint8_t *qual_out, size_t len) {
+int bbmerge_sanitize_r1_avx512(const uint8_t *seq_in, const uint8_t *qual_in,
+                               uint8_t *seq_out, uint8_t *qual_out, size_t len) {
     const __m512i v_case = _mm512_set1_epi8((char)0xDF);
     const __m512i v_A = _mm512_set1_epi8('A');
     const __m512i v_C = _mm512_set1_epi8('C');
@@ -43,6 +43,7 @@ void bbmerge_sanitize_r1_avx512(const uint8_t *seq_in, const uint8_t *qual_in,
     const __m512i v_2 = _mm512_set1_epi8(2);
     const __m512i v_41 = _mm512_set1_epi8(41);
 
+    int has_n = 0;
     size_t i = 0;
     for (; i + 64 <= len; i += 64) {
         __m512i s = _mm512_loadu_si512((const void *)(seq_in + i));
@@ -54,6 +55,7 @@ void bbmerge_sanitize_r1_avx512(const uint8_t *seq_in, const uint8_t *qual_in,
                           _mm512_cmpeq_epi8_mask(up, v_C) |
                           _mm512_cmpeq_epi8_mask(up, v_G) |
                           _mm512_cmpeq_epi8_mask(up, v_T);
+        has_n |= (valid != UINT64_MAX);
         __m512i b = _mm512_mask_mov_epi8(v_N, valid, up);
         _mm512_storeu_si512((void *)(seq_out + i), b);
 
@@ -66,15 +68,17 @@ void bbmerge_sanitize_r1_avx512(const uint8_t *seq_in, const uint8_t *qual_in,
     }
     for (; i < len; ++i) {
         uint8_t b = norm_base_tail(seq_in[i]);
+        has_n |= (b == 'N');
         seq_out[i] = b;
         qual_out[i] = clamp_q_tail(qual_in[i], b);
     }
+    return has_n;
 }
 
-void bbmerge_revcomp_sanitize_r2_avx512(const uint8_t *seq_in, const uint8_t *qual_in,
-                                        uint8_t *seq_out, uint8_t *qual_out, size_t len) {
+int bbmerge_revcomp_sanitize_r2_avx512(const uint8_t *seq_in, const uint8_t *qual_in,
+                                       uint8_t *seq_out, uint8_t *qual_out, size_t len) {
     /* Use 32-byte lane reversal via AVX2-compatible path (fast & no VBMI needed) */
-    bbmerge_revcomp_sanitize_r2_avx2(seq_in, qual_in, seq_out, qual_out, len);
+    return bbmerge_revcomp_sanitize_r2_avx2(seq_in, qual_in, seq_out, qual_out, len);
 }
 
 static inline int has_any_n_avx512(const uint8_t *s, size_t len) {
@@ -90,10 +94,9 @@ static inline int has_any_n_avx512(const uint8_t *s, size_t len) {
     return 0;
 }
 
-static inline int32_t count_bad_early_avx512(const uint8_t *a, const uint8_t *b,
-                                             int32_t ov, int32_t max_bad_allow) {
-    int32_t bad = 0;
-    int32_t i = 0;
+static inline int32_t count_bad_tail_avx512(const uint8_t *a, const uint8_t *b,
+                                            int32_t ov, int32_t max_bad_allow,
+                                            int32_t bad, int32_t i) {
     for (; i + 64 <= ov; i += 64) {
         __m512i va = _mm512_loadu_si512((const void *)(a + i));
         __m512i vb = _mm512_loadu_si512((const void *)(b + i));
@@ -112,14 +115,20 @@ static inline int32_t count_bad_early_avx512(const uint8_t *a, const uint8_t *b,
     return bad;
 }
 
+static inline int32_t count_bad_early_avx512(const uint8_t *a, const uint8_t *b,
+                                             int32_t ov, int32_t max_bad_allow) {
+    return count_bad_tail_avx512(a, b, ov, max_bad_allow, 0, 0);
+}
+
 void bbmerge_scan_overlaps_ratio_avx512(const uint8_t *s1, size_t len1,
                                         const uint8_t *s2_rc, size_t len2,
                                         int32_t min_insert, int32_t max_insert,
                                         int32_t min_overlap0,
                                         float max_ratio, float ratio_margin,
                                         float ratio_offset, float bad_weight,
+                                        int know_no_n,
                                         BbmergeOverlapResult *out) {
-    int any_n = has_any_n_avx512(s1, len1) || has_any_n_avx512(s2_rc, len2);
+    int any_n = know_no_n ? 0 : (has_any_n_avx512(s1, len1) || has_any_n_avx512(s2_rc, len2));
     if (any_n) {
         bbmerge_scan_overlaps_ratio_scalar(s1, len1, s2_rc, len2,
                                            min_insert, max_insert, min_overlap0,
@@ -140,40 +149,173 @@ void bbmerge_scan_overlaps_ratio_avx512(const uint8_t *s1, size_t len1,
 
     float inv_bw = 1.0f / bad_weight;
 
-    for (int32_t ins = max_insert; ins >= min_insert; --ins) {
-        int32_t frag_start = (ins > l2) ? (ins - l2) : 0;
-        int32_t frag_end = (ins < l1) ? ins : l1;
-        int32_t ov = frag_end - frag_start;
-        if (ov < min_overlap0) continue;
+    /* Pass 1a: ins > l2 (b == s2_rc is anchored; hoist vb0 across all shifts) */
+    int32_t split = (max_insert > l2) ? ((min_insert > l2 + 1) ? min_insert : (l2 + 1)) : (max_insert + 1);
+    if (max_insert >= split && l2 >= 64) {
+        __m512i vb0 = _mm512_loadu_si512((const void *)s2_rc);
+        for (int32_t ins = max_insert; ins >= split; --ins) {
+            int32_t frag_start = ins - l2;
+            int32_t frag_end = (ins < l1) ? ins : l1;
+            int32_t ov = frag_end - frag_start;
+            if (ov < min_overlap0) continue;
 
-        float cur_cap = (second_ratio < max_ratio) ? second_ratio : max_ratio;
-        float thresh = (cur_cap * (float)ov - ratio_offset) * inv_bw + 1e-4f;
-        int32_t max_bad_allow = (thresh < 0.0f) ? -1 : ((int32_t)thresh);
-        if (max_bad_allow < 0) continue;
+            float cur_cap = (second_ratio < max_ratio) ? second_ratio : max_ratio;
+            float thresh = (cur_cap * (float)ov - ratio_offset) * inv_bw + 1e-4f;
+            int32_t max_bad_allow = (thresh < 0.0f) ? -1 : ((int32_t)thresh);
+            if (max_bad_allow < 0) continue;
 
-        const uint8_t *a = s1 + frag_start;
-        const uint8_t *b = s2_rc + (frag_start + l2 - ins);
-        int32_t bad = count_bad_early_avx512(a, b, ov, max_bad_allow);
-        if (bad < 0) continue;
+            const uint8_t *a = s1 + frag_start;
+            int32_t bad;
+            if (ov >= 64) {
+                __m512i va0 = _mm512_loadu_si512((const void *)a);
+                __mmask64 neq = _mm512_cmpneq_epi8_mask(va0, vb0);
+                int32_t b0 = __builtin_popcountll((unsigned long long)neq);
+                if (b0 > max_bad_allow) continue;
+                bad = count_bad_tail_avx512(a, s2_rc, ov, max_bad_allow, b0, 64);
+            } else {
+                bad = count_bad_early_avx512(a, s2_rc, ov, max_bad_allow);
+            }
+            if (bad < 0) continue;
 
-        float ratio = ((float)bad * bad_weight + ratio_offset) / (float)ov;
-        if (ratio > max_ratio) continue;
-        int32_t good = ov - bad;
-        if (ratio < best_ratio) {
-            second_ratio = best_ratio;
-            second_bad = best_bad;
-            second_good = best_good;
-            second_insert = best_insert;
+            float ratio = ((float)bad * bad_weight + ratio_offset) / (float)ov;
+            if (ratio > max_ratio) continue;
+            int32_t good = ov - bad;
+            if (ratio < best_ratio) {
+                second_ratio = best_ratio;
+                second_bad = best_bad;
+                second_good = best_good;
+                second_insert = best_insert;
 
-            best_ratio = ratio;
-            best_bad = bad;
-            best_good = good;
-            best_insert = ins;
-        } else if (ratio < second_ratio) {
-            second_ratio = ratio;
-            second_bad = bad;
-            second_good = good;
-            second_insert = ins;
+                best_ratio = ratio;
+                best_bad = bad;
+                best_good = good;
+                best_insert = ins;
+            } else if (ratio < second_ratio) {
+                second_ratio = ratio;
+                second_bad = bad;
+                second_good = good;
+                second_insert = ins;
+            }
+        }
+    } else if (max_insert >= split) {
+        for (int32_t ins = max_insert; ins >= split; --ins) {
+            int32_t frag_start = ins - l2;
+            int32_t frag_end = (ins < l1) ? ins : l1;
+            int32_t ov = frag_end - frag_start;
+            if (ov < min_overlap0) continue;
+
+            float cur_cap = (second_ratio < max_ratio) ? second_ratio : max_ratio;
+            float thresh = (cur_cap * (float)ov - ratio_offset) * inv_bw + 1e-4f;
+            int32_t max_bad_allow = (thresh < 0.0f) ? -1 : ((int32_t)thresh);
+            if (max_bad_allow < 0) continue;
+
+            const uint8_t *a = s1 + frag_start;
+            int32_t bad = count_bad_early_avx512(a, s2_rc, ov, max_bad_allow);
+            if (bad < 0) continue;
+
+            float ratio = ((float)bad * bad_weight + ratio_offset) / (float)ov;
+            if (ratio > max_ratio) continue;
+            int32_t good = ov - bad;
+            if (ratio < best_ratio) {
+                second_ratio = best_ratio;
+                second_bad = best_bad;
+                second_good = best_good;
+                second_insert = best_insert;
+
+                best_ratio = ratio;
+                best_bad = bad;
+                best_good = good;
+                best_insert = ins;
+            } else if (ratio < second_ratio) {
+                second_ratio = ratio;
+                second_bad = bad;
+                second_good = good;
+                second_insert = ins;
+            }
+        }
+    }
+
+    /* Pass 1b: ins <= l2 (a == s1 is anchored; hoist va0 across all shifts) */
+    int32_t hi2 = (max_insert < l2) ? max_insert : l2;
+    if (hi2 >= min_insert && l1 >= 64) {
+        __m512i va0 = _mm512_loadu_si512((const void *)s1);
+        for (int32_t ins = hi2; ins >= min_insert; --ins) {
+            int32_t frag_end = (ins < l1) ? ins : l1;
+            int32_t ov = frag_end;
+            if (ov < min_overlap0) continue;
+
+            float cur_cap = (second_ratio < max_ratio) ? second_ratio : max_ratio;
+            float thresh = (cur_cap * (float)ov - ratio_offset) * inv_bw + 1e-4f;
+            int32_t max_bad_allow = (thresh < 0.0f) ? -1 : ((int32_t)thresh);
+            if (max_bad_allow < 0) continue;
+
+            const uint8_t *b = s2_rc + (l2 - ins);
+            int32_t bad;
+            if (ov >= 64) {
+                __m512i vb0 = _mm512_loadu_si512((const void *)b);
+                __mmask64 neq = _mm512_cmpneq_epi8_mask(va0, vb0);
+                int32_t b0 = __builtin_popcountll((unsigned long long)neq);
+                if (b0 > max_bad_allow) continue;
+                bad = count_bad_tail_avx512(s1, b, ov, max_bad_allow, b0, 64);
+            } else {
+                bad = count_bad_early_avx512(s1, b, ov, max_bad_allow);
+            }
+            if (bad < 0) continue;
+
+            float ratio = ((float)bad * bad_weight + ratio_offset) / (float)ov;
+            if (ratio > max_ratio) continue;
+            int32_t good = ov - bad;
+            if (ratio < best_ratio) {
+                second_ratio = best_ratio;
+                second_bad = best_bad;
+                second_good = best_good;
+                second_insert = best_insert;
+
+                best_ratio = ratio;
+                best_bad = bad;
+                best_good = good;
+                best_insert = ins;
+            } else if (ratio < second_ratio) {
+                second_ratio = ratio;
+                second_bad = bad;
+                second_good = good;
+                second_insert = ins;
+            }
+        }
+    } else if (hi2 >= min_insert) {
+        for (int32_t ins = hi2; ins >= min_insert; --ins) {
+            int32_t frag_end = (ins < l1) ? ins : l1;
+            int32_t ov = frag_end;
+            if (ov < min_overlap0) continue;
+
+            float cur_cap = (second_ratio < max_ratio) ? second_ratio : max_ratio;
+            float thresh = (cur_cap * (float)ov - ratio_offset) * inv_bw + 1e-4f;
+            int32_t max_bad_allow = (thresh < 0.0f) ? -1 : ((int32_t)thresh);
+            if (max_bad_allow < 0) continue;
+
+            const uint8_t *b = s2_rc + (l2 - ins);
+            int32_t bad = count_bad_early_avx512(s1, b, ov, max_bad_allow);
+            if (bad < 0) continue;
+
+            float ratio = ((float)bad * bad_weight + ratio_offset) / (float)ov;
+            if (ratio > max_ratio) continue;
+            int32_t good = ov - bad;
+            if (ratio < best_ratio) {
+                second_ratio = best_ratio;
+                second_bad = best_bad;
+                second_good = best_good;
+                second_insert = best_insert;
+
+                best_ratio = ratio;
+                best_bad = bad;
+                best_good = good;
+                best_insert = ins;
+            } else if (ratio < second_ratio) {
+                second_ratio = ratio;
+                second_bad = bad;
+                second_good = good;
+                second_insert = ins;
+            }
         }
     }
 
@@ -225,8 +367,9 @@ void bbmerge_scan_overlaps_flat_avx512(const uint8_t *s1, size_t len1,
                                        int32_t min_insert, int32_t max_insert,
                                        int32_t min_overlap0,
                                        int32_t max_bad_cap,
+                                       int know_no_n,
                                        BbmergeOverlapResult *out) {
-    int any_n = has_any_n_avx512(s1, len1) || has_any_n_avx512(s2_rc, len2);
+    int any_n = know_no_n ? 0 : (has_any_n_avx512(s1, len1) || has_any_n_avx512(s2_rc, len2));
     if (any_n) {
         bbmerge_scan_overlaps_flat_scalar(s1, len1, s2_rc, len2,
                                           min_insert, max_insert, min_overlap0,

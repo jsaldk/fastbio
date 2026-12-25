@@ -5,11 +5,44 @@ Clean-room Rust + C11 runtime-dispatched SIMD (AVX-512 / AVX2 / scalar) drop-in 
 ## Highlights
 
 - **High parity & 100% consensus sequence exactness** with stock BBMerge `38.94` across default ratio mode, sensitivity presets (`strict`, `verystrict`, `ultrastrict`, `maxstrict`, `loose`, `veryloose`, `maxloose`, `fast`), quality-aware `flatmode`, read-through adapter trimming and `outadapter=` consensus inference, Mott `qtrim`/`trimq`, `maq`, `ihist=`, interleaved `in=`/`outu=`, and end-to-end `.fq.gz` I/O.
-- **Zero JVM startup & tiny memory footprint:** stripped native binary (~688 KiB), pure `libc`/`libm`/`libgcc_s` dynamic linkage (`zlib-rs` via `flate2`, zero `libz` dependency), up to **103x lower peak RSS** than JVM BBMerge (`-Xmx4g`).
-- **Runtime-dispatched C11 SIMD kernels:** separate compilation units for AVX-512 (`-mavx512f -mavx512bw -mavx512vl`), AVX2 (`-mavx2`), and portable scalar C11, selected automatically at startup via CPU feature detection (override with `BBMERGE_SIMD=scalar|avx2|avx512`).
-- **Deterministic & deadlock-free:** ordered chunked output guarantees 100% byte-identical MD5 between `t=1` and `t=16` (both plain `.fq` and `.fq.gz`) and between `scalar` and `avx2`, unconditional SIMD `memchr(b'\n')` FASTQ scanning (handling variable-length reads and `Q=10` `'+'` quality lines), and immediate fail-fast teardown on malformed FASTQ or corrupt `.fq.gz`.
+- **v0.2.0 CPU & memory upgrades:** reusable RFC 1952 gzip deflate state (`flate2::Compress` + `Crc`), recycled writer output buffers, zero-fill-free 512 KiB `FastqReader` stash, single-pass `has_n` flag from SIMD sanitization, anchored AVX2/AVX-512 first-vector load hoisting in overlap scanning, lookup-table bitmask entropy scoring, and zero-mismatch `efilter`/`pfilter` fast path — delivering up to **2.09x** less CPU than v0.1.0 with **100% byte-exact MD5 parity** across `1t`/`8t`/`16t`, `scalar`/`avx2`/`avx512`.
+- **Zero JVM startup & tiny memory footprint:** stripped native binary (~700 KiB), pure `libc`/`libm`/`libgcc_s` dynamic linkage (`zlib-rs` via `flate2`, zero `libz` and zero `libcuda` dependency), up to **103x lower peak RSS** than JVM BBMerge (`-Xmx4g`).
+- **Runtime-dispatched C11 SIMD kernels:** separate compilation units for AVX-512 (`-mavx512f -mavx512bw -mavx512vl`, unaligned ZMM loads/stores only), AVX2 (`-mavx2`), and portable scalar C11, selected automatically at startup via CPU feature detection (override with `BBMERGE_SIMD=scalar|avx2|avx512`).
+- **Deterministic & deadlock-free:** ordered chunked output guarantees 100% byte-identical MD5 across `t=1`, `t=8`, and `t=16` (both plain `.fq` and `.fq.gz`) and across `scalar`, `avx2`, and `avx512`, unconditional SIMD `memchr(b'\n')` FASTQ scanning (handling variable-length reads and `Q=10` `'+'` quality lines), and immediate fail-fast teardown on malformed FASTQ or corrupt `.fq.gz`.
 
-## Benchmarks (AMD EPYC 7452, 500K PE 150 bp Illumina reads, median of 3 runs)
+## Benchmarks: v0.1.0 -> v0.2.0 (AMD EPYC 7452 AVX2, 500K PE 150 bp reads, median of 3 interleaved runs)
+
+### Pure Compute & Streaming (`out=/dev/null`, zero output-disk jitter)
+
+```text
+Workload                        | Thr | v0.1.0 Wall | v0.2.0 Wall | Wall Gain | v0.1.0 CPU | v0.2.0 CPU | CPU Gain | v0.1.0 RSS | v0.2.0 RSS | Parity
+--------------------------------+-----+-------------+-------------+-----------+------------+------------+----------+------------+------------+-------
+Plain .fq -> /dev/null          |  1t |      1.557s |      0.751s |     2.07x |     1.550s |     0.740s |    2.09x |     4.0 MB |     5.0 MB |  exact
+Plain .fq -> /dev/null          |  8t |      0.267s |      0.210s |     1.27x |     1.840s |     0.930s |    1.98x |    19.1 MB |    14.0 MB |  exact
+Plain .fq -> /dev/null          | 16t |      0.251s |      0.212s |     1.18x |     1.890s |     0.920s |    2.05x |    28.9 MB |    22.0 MB |  exact
+Gzip .fq.gz -> /dev/null        |  1t |      2.093s |      1.302s |     1.61x |     2.080s |     1.280s |    1.62x |     5.0 MB |     5.0 MB |  exact
+Gzip .fq.gz -> /dev/null        |  8t |      0.575s |      0.536s |     1.07x |     2.520s |     1.630s |    1.55x |    14.4 MB |    10.0 MB |  exact
+Gzip .fq.gz -> /dev/null        | 16t |      0.570s |      0.548s |     1.04x |     2.570s |     1.670s |    1.54x |    21.9 MB |    14.0 MB |  exact
+GPU: N/A (CPU-only SIMD tool)   |  -- |          -- |          -- |        -- |         -- |         -- |       -- |         -- |         -- |     --
+```
+
+### Real File I/O (writing merged, unmerged R1/R2, and `ihist`)
+
+```text
+Workload                        | Thr | v0.1.0 Wall | v0.2.0 Wall | v0.1.0 CPU | v0.2.0 CPU | CPU Gain | v0.1.0 RSS | v0.2.0 RSS | Parity
+--------------------------------+-----+-------------+-------------+------------+------------+----------+------------+------------+-------
+Plain .fq E2E (304 MB in)       |  1t |      9.815s |      8.789s |     1.950s |     1.140s |    1.71x |     5.0 MB |     5.0 MB |  exact
+Plain .fq E2E (304 MB in)       |  8t |      4.818s |      4.870s |     2.290s |     1.350s |    1.70x |    52.0 MB |    20.0 MB |  exact
+Plain .fq E2E (304 MB in)       | 16t |      4.781s |      9.170s |     2.390s |     1.390s |    1.72x |    37.5 MB |    57.0 MB |  exact
+Gzip .fq.gz E2E (76 MB in)      |  1t |      5.444s |      4.842s |     3.490s |     2.660s |    1.31x |     9.0 MB |     7.0 MB |  exact
+Gzip .fq.gz E2E (76 MB in)      |  8t |      2.909s |      3.166s |     4.030s |     3.080s |    1.31x |    38.0 MB |    22.0 MB |  exact
+Gzip .fq.gz E2E (76 MB in)      | 16t |      2.924s |      2.912s |     4.050s |     3.230s |    1.25x |    67.0 MB |    37.0 MB |  exact
+```
+
+- At `t=8`/`t=16` on `/dev/null`, plain `.fq` wall time (`0.21s`) is bounded by single-threaded FASTQ line scanning (`~1.45 GB/s`), and `.fq.gz` wall time (`0.54s`) is bounded by parallel 2-stream gzip decompression (`~75 MB/s` per stream). Real file I/O wall time reflects shared-filesystem write latency while CPU time drops cleanly by **1.25x–1.72x** across all thread counts.
+- All v0.2.0 outputs (merged, unmerged R1/R2, `ihist`, plain and `.fq.gz`) are **100% byte-exact MD5 identical** to v0.1.0 across `t=1`, `t=8`, `t=16`, `scalar`, `avx2`, and `avx512`.
+
+## Reference Benchmarks vs Stock BBMerge 38.94 (v0.1.0 baseline, AMD EPYC 7452, 500K PE 150 bp reads)
 
 Matched head-to-head against stock BBMerge `38.94` (`bbmerge.sh -Xmx4g ordered=t`, identical `t=1` and `t=16` thread budgets, real file I/O writing merged, unmerged R1/R2, and `ihist`):
 

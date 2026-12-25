@@ -65,40 +65,36 @@ const char *bbmerge_simd_name(void) {
     }
 }
 
-void bbmerge_sanitize_r1(const uint8_t *seq_in, const uint8_t *qual_in,
-                         uint8_t *seq_out, uint8_t *qual_out, size_t len) {
+int bbmerge_sanitize_r1(const uint8_t *seq_in, const uint8_t *qual_in,
+                        uint8_t *seq_out, uint8_t *qual_out, size_t len) {
     int lvl = get_level();
 #ifdef BBMERGE_ARCH_X86_64
     if (lvl == 2) {
-        bbmerge_sanitize_r1_avx512(seq_in, qual_in, seq_out, qual_out, len);
-        return;
+        return bbmerge_sanitize_r1_avx512(seq_in, qual_in, seq_out, qual_out, len);
     }
     if (lvl == 1) {
-        bbmerge_sanitize_r1_avx2(seq_in, qual_in, seq_out, qual_out, len);
-        return;
+        return bbmerge_sanitize_r1_avx2(seq_in, qual_in, seq_out, qual_out, len);
     }
 #else
     (void)lvl;
 #endif
-    bbmerge_sanitize_r1_scalar(seq_in, qual_in, seq_out, qual_out, len);
+    return bbmerge_sanitize_r1_scalar(seq_in, qual_in, seq_out, qual_out, len);
 }
 
-void bbmerge_revcomp_sanitize_r2(const uint8_t *seq_in, const uint8_t *qual_in,
-                                 uint8_t *seq_out, uint8_t *qual_out, size_t len) {
+int bbmerge_revcomp_sanitize_r2(const uint8_t *seq_in, const uint8_t *qual_in,
+                                uint8_t *seq_out, uint8_t *qual_out, size_t len) {
     int lvl = get_level();
 #ifdef BBMERGE_ARCH_X86_64
     if (lvl == 2) {
-        bbmerge_revcomp_sanitize_r2_avx512(seq_in, qual_in, seq_out, qual_out, len);
-        return;
+        return bbmerge_revcomp_sanitize_r2_avx512(seq_in, qual_in, seq_out, qual_out, len);
     }
     if (lvl == 1) {
-        bbmerge_revcomp_sanitize_r2_avx2(seq_in, qual_in, seq_out, qual_out, len);
-        return;
+        return bbmerge_revcomp_sanitize_r2_avx2(seq_in, qual_in, seq_out, qual_out, len);
     }
 #else
     (void)lvl;
 #endif
-    bbmerge_revcomp_sanitize_r2_scalar(seq_in, qual_in, seq_out, qual_out, len);
+    return bbmerge_revcomp_sanitize_r2_scalar(seq_in, qual_in, seq_out, qual_out, len);
 }
 
 void bbmerge_scan_overlaps_ratio(const uint8_t *s1, size_t len1,
@@ -107,23 +103,27 @@ void bbmerge_scan_overlaps_ratio(const uint8_t *s1, size_t len1,
                                  int32_t min_overlap0,
                                  float max_ratio, float ratio_margin,
                                  float ratio_offset, float bad_weight,
+                                 int know_no_n,
                                  BbmergeOverlapResult *out) {
     int lvl = get_level();
 #ifdef BBMERGE_ARCH_X86_64
     if (lvl == 2) {
         bbmerge_scan_overlaps_ratio_avx512(s1, len1, s2_rc, len2,
                                            min_insert, max_insert, min_overlap0,
-                                           max_ratio, ratio_margin, ratio_offset, bad_weight, out);
+                                           max_ratio, ratio_margin, ratio_offset, bad_weight,
+                                           know_no_n, out);
         return;
     }
     if (lvl == 1) {
         bbmerge_scan_overlaps_ratio_avx2(s1, len1, s2_rc, len2,
                                          min_insert, max_insert, min_overlap0,
-                                         max_ratio, ratio_margin, ratio_offset, bad_weight, out);
+                                         max_ratio, ratio_margin, ratio_offset, bad_weight,
+                                         know_no_n, out);
         return;
     }
 #else
     (void)lvl;
+    (void)know_no_n;
 #endif
     bbmerge_scan_overlaps_ratio_scalar(s1, len1, s2_rc, len2,
                                        min_insert, max_insert, min_overlap0,
@@ -135,23 +135,25 @@ void bbmerge_scan_overlaps_flat(const uint8_t *s1, size_t len1,
                                 int32_t min_insert, int32_t max_insert,
                                 int32_t min_overlap0,
                                 int32_t max_bad_cap,
+                                int know_no_n,
                                 BbmergeOverlapResult *out) {
     int lvl = get_level();
 #ifdef BBMERGE_ARCH_X86_64
     if (lvl == 2) {
         bbmerge_scan_overlaps_flat_avx512(s1, len1, s2_rc, len2,
                                           min_insert, max_insert, min_overlap0,
-                                          max_bad_cap, out);
+                                          max_bad_cap, know_no_n, out);
         return;
     }
     if (lvl == 1) {
         bbmerge_scan_overlaps_flat_avx2(s1, len1, s2_rc, len2,
                                         min_insert, max_insert, min_overlap0,
-                                        max_bad_cap, out);
+                                        max_bad_cap, know_no_n, out);
         return;
     }
 #else
     (void)lvl;
+    (void)know_no_n;
 #endif
     bbmerge_scan_overlaps_flat_scalar(s1, len1, s2_rc, len2,
                                       min_insert, max_insert, min_overlap0,

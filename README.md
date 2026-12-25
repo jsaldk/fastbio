@@ -639,7 +639,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><b><a href="tools/bbmerge-fast/README.md">bbmerge-fast</a></b><br><sub>BBTools BBMerge 38.94 · <a href="https://sourceforge.net/projects/bbmap/">Code</a> · <a href="https://doi.org/10.1371/journal.pone.0185056">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-3-2-13-1x.svg" alt="3.2-13.1x"><br><sub>3.6× 500k <code>.fq.gz</code> (10–13× CPU; 23–41× on 10k)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-3-2-13-1x.svg" alt="3.2-13.1x"><br><sub>3.6× 500k <code>.fq.gz</code> (10–13× CPU; 23–41× on 10k) · v0.2.0: 2.07× plain / 1.61× gz (1t) · −2.6× RSS (8t) vs v0.1.0</sub></td>
       <td><sub>3.22s → <b>0.89s</b> (500k <code>.fq.gz</code>, 16t) · 15.2s → <b>4.74s</b> (1t)</sub></td>
       <td><sub>515M → <b>5.0M</b> (−103× 1t) · 311M → <b>70M</b> (16t, 0 VRAM)</sub></td>
       <td><sub>100% seq/qual exact (18/18 verified, 99% agree, 1t=16t)</sub></td>

@@ -50,6 +50,7 @@ pub fn is_gzip_path(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+#[allow(clippy::large_enum_variant)]
 enum RawSource {
     Plain(BufReader<File>),
     Gzip(MultiGzDecoder<BufReader<File>>),
@@ -68,6 +69,7 @@ pub struct FastqReader {
     src: RawSource,
     stash: Vec<u8>,
     stash_pos: usize,
+    stash_len: usize,
     eof: bool,
     path_label: String,
     records_read: u64,
@@ -95,8 +97,9 @@ impl FastqReader {
 
         Ok(Self {
             src,
-            stash: Vec::with_capacity(512 * 1024),
+            stash: vec![0u8; 512 * 1024],
             stash_pos: 0,
+            stash_len: 0,
             eof: false,
             path_label: path.display().to_string(),
             records_read: 0,
@@ -109,19 +112,21 @@ impl FastqReader {
 
     fn refill(&mut self) -> Result<usize, String> {
         if self.stash_pos > 0 {
-            let rem = self.stash.len() - self.stash_pos;
+            let rem = self.stash_len - self.stash_pos;
             if rem > 0 {
-                self.stash.copy_within(self.stash_pos.., 0);
+                self.stash.copy_within(self.stash_pos..self.stash_len, 0);
             }
-            self.stash.truncate(rem);
+            self.stash_len = rem;
             self.stash_pos = 0;
         }
-        let old_len = self.stash.len();
-        self.stash.resize(old_len + 256 * 1024, 0);
-        let n = self.src.read(&mut self.stash[old_len..]).map_err(|e| {
+        if self.stash_len == self.stash.len() {
+            let grow = self.stash.len().max(256 * 1024);
+            self.stash.resize(self.stash.len() + grow, 0);
+        }
+        let n = self.src.read(&mut self.stash[self.stash_len..]).map_err(|e| {
             format!("read/decompress error in {}: {e}", self.path_label)
         })?;
-        self.stash.truncate(old_len + n);
+        self.stash_len += n;
         if n == 0 {
             self.eof = true;
         }
@@ -138,7 +143,7 @@ impl FastqReader {
     ) -> Result<usize, String> {
         let mut count = 0usize;
         while count < max_records {
-            if self.stash_pos == self.stash.len() {
+            if self.stash_pos == self.stash_len {
                 if self.eof {
                     break;
                 }
@@ -151,7 +156,7 @@ impl FastqReader {
             // Try to locate 4 complete lines unconditionally via SIMD memchr(b'\n').
             // Loop until we either have 4 lines or hit EOF.
             let (l1_end, l2_end, l3_end, l4_end, rec_end) = loop {
-                let slice = &self.stash[self.stash_pos..];
+                let slice = &self.stash[self.stash_pos..self.stash_len];
                 if let Some(n1) = memchr(b'\n', slice) {
                     let s2 = n1 + 1;
                     if let Some(n2_rel) = memchr(b'\n', &slice[s2..]) {
@@ -274,7 +279,7 @@ impl FastqReader {
     }
 
     pub fn is_at_eof(&mut self) -> Result<bool, String> {
-        if self.stash_pos < self.stash.len() {
+        if self.stash_pos < self.stash_len {
             return Ok(false);
         }
         if self.eof {
@@ -285,9 +290,10 @@ impl FastqReader {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum PairReader {
     Paired(FastqReader, FastqReader),
-    Interleaved(FastqReader),
+    Interleaved(FastqReader, Vec<u8>, Vec<RecordSpan>),
 }
 
 impl PairReader {
@@ -298,7 +304,7 @@ impl PairReader {
                 let r2 = FastqReader::open(p2)?;
                 Ok(PairReader::Paired(r1, r2))
             }
-            None => Ok(PairReader::Interleaved(r1)),
+            None => Ok(PairReader::Interleaved(r1, Vec::new(), Vec::new())),
         }
     }
 
@@ -345,11 +351,11 @@ impl PairReader {
                 }
                 Ok(n1)
             }
-            PairReader::Interleaved(r) => {
+            PairReader::Interleaved(r, tmp_buf, tmp_spans) => {
                 // Read 2 * max_pairs records and split alternating R1/R2
-                let mut tmp_buf = Vec::with_capacity(max_pairs * 2 * 350);
-                let mut tmp_spans = Vec::with_capacity(max_pairs * 2);
-                let n = r.read_records(max_pairs * 2, &mut tmp_buf, &mut tmp_spans)?;
+                tmp_buf.clear();
+                tmp_spans.clear();
+                let n = r.read_records(max_pairs * 2, tmp_buf, tmp_spans)?;
                 if n % 2 != 0 {
                     return Err(format!(
                         "interleaved FASTQ has odd record count ({n} records in batch)"

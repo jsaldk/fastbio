@@ -58,8 +58,8 @@ impl MergeStats {
             self.adapter1_counts.resize(other.adapter1_counts.len(), [0; 4]);
         }
         for (i, row) in other.adapter1_counts.iter().enumerate() {
-            for b in 0..4 {
-                self.adapter1_counts[i][b] += row[b];
+            for (b, &cnt) in row.iter().enumerate() {
+                self.adapter1_counts[i][b] += cnt;
             }
         }
 
@@ -67,8 +67,8 @@ impl MergeStats {
             self.adapter2_counts.resize(other.adapter2_counts.len(), [0; 4]);
         }
         for (i, row) in other.adapter2_counts.iter().enumerate() {
-            for b in 0..4 {
-                self.adapter2_counts[i][b] += row[b];
+            for (b, &cnt) in row.iter().enumerate() {
+                self.adapter2_counts[i][b] += cnt;
             }
         }
     }
@@ -113,7 +113,7 @@ impl MergeStats {
         let stdev = (var_sum / (total as f64)).sqrt();
 
         // Median: first insert size reaching >= half of merged reads (matching BBMerge)
-        let half = (total + 1) / 2;
+        let half = total.div_ceil(2);
         let mut cum = 0u64;
         let mut median = 0usize;
         for (len, &cnt) in self.ihist.iter().enumerate() {

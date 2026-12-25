@@ -129,20 +129,24 @@ pub enum CliAction {
 }
 
 pub fn usage_text() -> &'static str {
-    "bbmerge-fast v0.1.0 - SIMD-accelerated paired-end read merger\n\
-     Usage: bbmerge-fast in1=<r1.fq[.gz]> in2=<r2.fq[.gz]> out=<merged.fq[.gz]> [options]\n\
-       in=<interleaved.fq[.gz]>   Interleaved paired-end input\n\
-       outu=<fq> / outu1= outu2=  Unmerged read outputs\n\
-       ihist=<tsv>                Insert-size histogram output (showhiststats=t|f)\n\
-       outadapter=<fa>            Inferred read-through adapter consensus FASTA\n\
-       t=<N> / threads=<N>        Worker thread count (ordered=t|f, ziplevel=1..9)\n\
-       Presets: strict=t verystrict=t ultrastrict=t maxstrict=t\n\
-                loose=t veryloose=t maxloose=t fast=t flatmode=t ratiomode=t\n\
-       Thresholds: minoverlap= minoverlap0= mininsert= mininsert0= mismatches=\n\
-                   margin= maxratio= ratiomargin= ratiooffset= efilter= pfilter=\n\
-       Quality/Trim: minq= maxq= entropy= qtrim=r|l|rl|f trimq= maq=\n\
-       Adapters: adapter1=<seq> adapter2=<seq>  Limit: reads=<N>  ow=t|f\n\
-       Info: -h/--help  -v/--version  --info\n"
+    concat!(
+        "bbmerge-fast v",
+        env!("CARGO_PKG_VERSION"),
+        " - SIMD-accelerated paired-end read merger\n",
+        "Usage: bbmerge-fast in1=<r1.fq[.gz]> in2=<r2.fq[.gz]> out=<merged.fq[.gz]> [options]\n",
+        "  in=<interleaved.fq[.gz]>   Interleaved paired-end input\n",
+        "  outu=<fq> / outu1= outu2=  Unmerged read outputs\n",
+        "  ihist=<tsv>                Insert-size histogram output (showhiststats=t|f)\n",
+        "  outadapter=<fa>            Inferred read-through adapter consensus FASTA\n",
+        "  t=<N> / threads=<N>        Worker thread count (ordered=t|f, ziplevel=1..9)\n",
+        "  Presets: strict=t verystrict=t ultrastrict=t maxstrict=t\n",
+        "           loose=t veryloose=t maxloose=t fast=t flatmode=t ratiomode=t\n",
+        "  Thresholds: minoverlap= minoverlap0= mininsert= mininsert0= mismatches=\n",
+        "              margin= maxratio= ratiomargin= ratiooffset= efilter= pfilter=\n",
+        "  Quality/Trim: minq= maxq= entropy= qtrim=r|l|rl|f trimq= maq=\n",
+        "  Adapters: adapter1=<seq> adapter2=<seq>  Limit: reads=<N>  ow=t|f\n",
+        "  Info: -h/--help  -v/--version  --info\n"
+    )
 }
 
 fn parse_bool(val: &str, flag: &str) -> Result<bool, String> {
