@@ -89,23 +89,20 @@ fn cmp_f64_idx(w1: f64, i1: usize, w2: f64, i2: usize) -> Ordering {
 
 fn prim_mst(space: &MetricSpace, core: &[f64]) -> (Vec<MstEdge>, f64) {
     let n = space.rows;
-    let mut in_tree = vec![false; n];
+    let mut active: Vec<usize> = (1..n).collect();
     let mut best_weight = vec![f64::INFINITY; n];
     let mut best_parent = vec![0u32; n];
     let mut edges = Vec::with_capacity(n.saturating_sub(1));
     let mut total_weight = 0.0f64;
 
-    in_tree[0] = true;
     let mut current = 0usize;
 
-    for _step in 1..n {
+    while !active.is_empty() {
+        let mut next_pos = 0usize;
         let mut next_node = usize::MAX;
         let mut next_w = f64::INFINITY;
         let core_cur = core[current];
-        for j in 0..n {
-            if in_tree[j] {
-                continue;
-            }
+        for (pos, &j) in active.iter().enumerate() {
             let d = space.distance(current, j) as f64;
             let c = core_cur.max(core[j]);
             let mrd = if d > c { d } else { c };
@@ -119,9 +116,10 @@ fn prim_mst(space: &MetricSpace, core: &[f64]) -> (Vec<MstEdge>, f64) {
             {
                 next_w = cand;
                 next_node = j;
+                next_pos = pos;
             }
         }
-        in_tree[next_node] = true;
+        active.swap_remove(next_pos);
         let u = best_parent[next_node];
         let v = next_node as u32;
         let (lo, hi) = if u < v { (u, v) } else { (v, u) };
@@ -305,6 +303,7 @@ fn extract_eom(
     }
 
     let mut birth_lambda = vec![0.0f64; n_condensed];
+    let mut cluster_size = vec![0usize; n_condensed];
     let mut children_clusters: Vec<Vec<usize>> = vec![Vec::new(); n_condensed];
     let mut children_points: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_condensed];
     let mut stability = vec![0.0f64; n_condensed];
@@ -314,6 +313,7 @@ fn extract_eom(
         if e.child_size > 1 {
             let cid = e.child - n;
             birth_lambda[cid] = e.lambda_val;
+            cluster_size[cid] = e.child_size;
             children_clusters[pid].push(cid);
         } else {
             children_points[pid].push((e.child, e.lambda_val));
@@ -326,11 +326,7 @@ fn extract_eom(
         let mut s = 0.0f64;
         for &cid in &children_clusters[c] {
             let death = birth_lambda[cid];
-            let sz = entries
-                .iter()
-                .find(|e| e.child == n + cid)
-                .map(|e| e.child_size)
-                .unwrap_or(0) as f64;
+            let sz = cluster_size[cid] as f64;
             if death.is_finite() && b.is_finite() {
                 s += (death - b) * sz;
             }

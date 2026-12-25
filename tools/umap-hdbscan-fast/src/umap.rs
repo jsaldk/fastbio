@@ -73,17 +73,12 @@ pub fn smooth_knn_dist(knn: &KnnResult, k: usize, bandwidth: f64) -> (Vec<f32>, 
         let mut hi = f64::INFINITY;
         let mut mid = 1.0f64;
 
-        let non_zero: Vec<f64> = dists
+        let rho = dists
             .iter()
             .copied()
             .map(f64::from)
-            .filter(|&d| d > 0.0)
-            .collect();
-        let rho = if let Some(&first_nz) = non_zero.first() {
-            first_nz
-        } else {
-            0.0
-        };
+            .find(|&d| d > 0.0)
+            .unwrap_or(0.0);
 
         for _ in 0..64 {
             let mut psum = 0.0f64;
@@ -375,8 +370,8 @@ pub fn run_umap(knn: &KnnResult, seed: u64, epochs_opt: Option<usize>) -> UmapRe
             let dy = coords[ui][1] - coords[vi][1];
             let dist_sq = dx * dx + dy * dy;
             if dist_sq > 0.0 {
-                let grad_coeff = (-2.0 * a * b * dist_sq.powf(b - 1.0))
-                    / (a * dist_sq.powf(b) + 1.0);
+                let db = dist_sq.powf(b);
+                let grad_coeff = (-2.0 * a * b * (db / dist_sq)) / (a * db + 1.0);
                 let gx = clip_grad(grad_coeff * dx) * alpha;
                 let gy = clip_grad(grad_coeff * dy) * alpha;
                 coords[ui][0] += gx;

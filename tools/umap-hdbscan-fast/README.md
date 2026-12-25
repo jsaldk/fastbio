@@ -83,3 +83,46 @@ UMAP umap-hdbscan-fast 16t              807.2    801.7-810.5     8.03x
 ```
 
 GPU status: `cuml` / RAPIDS is not installed in the tested Python environments, so this release ships as pure-CPU by default. Exact CUDA kNN/MST backends remain optional future work.
+
+## Scaling Benchmark
+
+Larger-scale CPU benchmark on synthetic 4-cluster Gaussian fixtures with 1% uniform outliers (`D=64`, `k=15`, `min_samples=5`, `min_cluster_size=10`, `x86_64` AVX2+FMA, single run with `/usr/bin/time -f MAXRSS_KB=%M` peak RSS). `scikit-learn 1.8.0` wall times include Python interpreter and library startup; `algo` times exclude startup.
+
+```text
+Workload                          Wall (ms)   Algo (ms)   RSS (MB)   Parity
+---------------------------------------------------------------------------
+N=5,000, D=64 (50 outliers)
+kNN sklearn 1.8.0 brute (ref)        1954.4       276.2      155.0   ref
+kNN umap-hdbscan-fast 1t              461.5       442.0        5.0   75000/75000 (max 7.63e-6)
+kNN umap-hdbscan-fast 8t              153.9        67.0        4.0   75000/75000 (max 7.63e-6)
+kNN umap-hdbscan-fast 16t              56.5        34.1        4.0   75000/75000 (max 7.63e-6)
+
+HDBSCAN sklearn 1.8.0 (ref)          2775.3      1275.8      132.0   4 cl, 50 noise
+HDBSCAN umap-hdbscan-fast 1t          707.0       644.5        5.0   ARI=1.0000 AMI=1.0000 r=0.9871
+HDBSCAN umap-hdbscan-fast 8t          331.3       307.1        5.0   ARI=1.0000 AMI=1.0000 r=0.9871
+HDBSCAN umap-hdbscan-fast 16t         367.4       267.8        5.0   ARI=1.0000 AMI=1.0000 r=0.9871
+
+UMAP umap-hdbscan-fast 1t            2475.7      2429.3        7.0   62527 edges, 500 epochs
+UMAP umap-hdbscan-fast 8t            2139.2      2088.7        6.0   62527 edges, 500 epochs
+UMAP umap-hdbscan-fast 16t           2062.7      2014.6        6.0   62527 edges, 500 epochs
+
+N=10,000, D=64 (100 outliers)
+kNN sklearn 1.8.0 brute (ref)        1736.8       293.5      171.0   ref
+kNN umap-hdbscan-fast 1t             1638.9      1567.7        7.6   149998/150000 (max 7.63e-6)
+kNN umap-hdbscan-fast 8t              236.4       202.7        7.0   149998/150000 (max 7.63e-6)
+kNN umap-hdbscan-fast 16t             137.9       103.5        7.0   149998/150000 (max 7.63e-6)
+
+HDBSCAN sklearn 1.8.0 (ref)          6271.0      4653.8      138.8   4 cl, 100 noise
+HDBSCAN umap-hdbscan-fast 1t         2502.5      2490.2        8.6   ARI=1.0000 AMI=1.0000 r=0.9893
+HDBSCAN umap-hdbscan-fast 8t         1150.4      1137.4        8.6   ARI=1.0000 AMI=1.0000 r=0.9893
+HDBSCAN umap-hdbscan-fast 16t        1162.2      1103.8        8.6   ARI=1.0000 AMI=1.0000 r=0.9893
+
+UMAP umap-hdbscan-fast 1t            5651.2      5596.2       10.6   127358 edges, 500 epochs
+UMAP umap-hdbscan-fast 8t            4269.1      4208.3       10.6   127358 edges, 500 epochs
+UMAP umap-hdbscan-fast 16t           4198.9      4105.3        9.6   127358 edges, 500 epochs
+```
+
+Scaling notes:
+- At `N=10,000, D=64`, `umap-hdbscan-fast` 16t achieves `2.84x` faster algo time (`12.6x` faster wall) and `24.4x` lower peak RSS vs `sklearn 1.8.0` brute kNN, and `4.22x` faster algo time (`5.40x` faster wall) and `16.1x` lower peak RSS vs `sklearn 1.8.0` HDBSCAN with `ARI=1.0000`, `AMI=1.0000`.
+- `umap-learn` was not installed in the scaling benchmark environment, so only `umap-hdbscan-fast` timings are reported above (`knn_ms + umap_ms`).
+- Dominant single-threaded bottlenecks at 16t (`N=10,000`): Prim's MST accounts for ~91% of HDBSCAN runtime (`1000 ms` of `1104 ms`), and the SGD negative-sampling `powf` loop accounts for ~97% of UMAP runtime (`3991 ms` of `4105 ms`).
