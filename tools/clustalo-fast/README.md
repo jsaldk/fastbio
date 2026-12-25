@@ -34,7 +34,7 @@ Matched `--threads 16` speedups span **10.2x to 28.3x** across the 7 cohorts (si
 
 ### `v0.1.0` -> `v0.2.0` optimization pass (AMD EPYC 7452, AVX2, `--device cpu`)
 
-Measured on `green-clustering` with synthetic 4-subfamily protein benchmarks (250–500 sequences, 250–450 aa). Every output is byte-identical to `v0.1.0` (and `1t == 16t` exact).
+Measured on an AMD EPYC 7452 (AVX2) CPU node with synthetic 4-subfamily protein benchmarks (250–500 sequences, 250–450 aa). Every output is byte-identical to `v0.1.0` (and `1t == 16t` exact).
 
 ```text
 Cohort (seqs x avg len)   Threads   Speedup   v0.1.0 -> v0.2.0   RSS v0.1.0 -> v0.2.0   Parity
