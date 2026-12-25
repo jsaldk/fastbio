@@ -251,6 +251,47 @@ fn read_chunk(reader: &mut impl Read, buf: &mut Vec<u8>, target: usize) -> io::R
     Ok(total)
 }
 
+/// Process complete small blocks inline without waiting for a full probe.
+/// Hand the first crossing block to the pool. The CLI normalizes block sizes.
+pub fn compress_pipe<R: Read + Send, W: Write>(
+    mut reader: R,
+    mut writer: W,
+    cfg: CompressConfig,
+    auto: bool,
+) -> io::Result<()> {
+    if !auto || workers(cfg.threads, true) == 1 {
+        return compress_stream(reader, writer, cfg);
+    }
+    let probe = cfg.block_size.min(TINY_INPUT as usize + 1);
+    let mut input = Vec::new();
+    let mut out = Vec::new();
+    let mut compressor = None;
+    let mut seen = 0u64;
+    loop {
+        let n = read_chunk(&mut reader, &mut input, probe)?;
+        if n == 0 {
+            if cfg.bgzf {
+                writer.write_all(&BGZF_EOF_BLOCK)?;
+            } else if seen == 0 {
+                writer.write_all(&EMPTY_GZIP_MEMBER)?;
+            }
+            return writer.flush();
+        }
+        seen += n as u64;
+        if seen > TINY_INPUT {
+            return compress_stream(io::Cursor::new(input).chain(reader), writer, cfg);
+        }
+        let codec = compressor.get_or_insert_with(|| Compress::new(Compression::new(cfg.level), false));
+        out.clear();
+        if cfg.bgzf {
+            compress_bgzf_members(codec, cfg.level, &input, &mut out)?;
+        } else {
+            compress_gzip_member(codec, cfg.level, &input, &mut out)?;
+        }
+        writer.write_all(&out)?;
+    }
+}
+
 pub fn compress_stream<R: Read + Send, W: Write>(
     mut reader: R,
     writer: W,
@@ -466,11 +507,6 @@ fn inflate_member_into(
 
     let mut in_pos = 0usize;
     loop {
-        if let Some(limit) = max_out {
-            if out.len() - out_start > limit {
-                return Err(io::Error::other("member exceeds speculative output cap"));
-            }
-        }
         let before_in = decompress.total_in();
         let before_out = decompress.total_out();
         if out.len() == out.capacity() {
@@ -487,6 +523,12 @@ fn inflate_member_into(
         let status = decompress
             .decompress_vec(&payload[in_pos..], out, FlushDecompress::None)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        // A final inflate can cross the cap and return StreamEnd together (#35).
+        if let Some(limit) = max_out {
+            if out.len() - out_start > limit {
+                return Err(io::Error::other("member exceeds speculative output cap"));
+            }
+        }
         let consumed = (decompress.total_in() - before_in) as usize;
         let produced = (decompress.total_out() - before_out) as usize;
         in_pos += consumed;
@@ -832,22 +874,7 @@ fn decompress_bgzf_parallel<W: Write>(
                         .try_recv()
                         .unwrap_or_else(|_| Vec::with_capacity(BGZF_MAX_BLOCK_SIZE));
                     out_buf.clear();
-                    let res = inflate_member_into(
-                        &mut decompress,
-                        &data[start..end],
-                        &mut out_buf,
-                        Some(BGZF_MAX_MEMBER_SIZE),
-                    )
-                        .and_then(|consumed| {
-                            if consumed != end - start {
-                                Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "BGZF member length mismatch",
-                                ))
-                            } else {
-                                Ok(())
-                            }
-                        });
+                    let res = inflate_bgzf(&mut decompress, &data[start..end], &mut out_buf);
                     match res {
                         Ok(()) => {
                             if res_tx.send(Ok((idx, out_buf))).is_err() {
@@ -1477,6 +1504,23 @@ mod tests {
         assert_eq!(workers(24, true), 22);
         assert_eq!(workers(64, false), 23);
         assert_eq!(workers(4, true), 2);
+    }
+
+    #[test]
+    fn auto_pipe_encodes_each_block_once() {
+        for bgzf in [false, true] {
+            for block_size in [65_000, if bgzf { BGZF_MAX_BLOCK_SIZE } else { DEFAULT_BLOCK_SIZE }] {
+                let cfg = CompressConfig { level: 1, threads: 4, block_size, bgzf };
+                for len in [0, 100, 262_144, 262_145, 600_000] {
+                    let raw = vec![b'Q'; len];
+                    let mut encoded = Vec::new();
+                    let mut expected = Vec::new();
+                    compress_pipe(&raw[..], &mut encoded, cfg, true).unwrap();
+                    compress_stream(&raw[..], &mut expected, CompressConfig { threads: 1, ..cfg }).unwrap();
+                    assert_eq!(encoded, expected);
+                }
+            }
+        }
     }
 
     #[test]
