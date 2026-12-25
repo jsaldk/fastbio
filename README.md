@@ -520,8 +520,8 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><b><a href="tools/fastqc-fast/README.md">fastqc-fast</a></b><br><sub>FastQC v0.11.2 · <a href="https://github.com/s-andrews/FastQC">Code</a> · <a href="https://www.bioinformatics.babraham.ac.uk/projects/fastqc/">Site</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-6-8-33-4x.svg" alt="6.8-33.4x"><br><sub>55.5× varlen · 54.2× 500k FQ · 20.6× SAM (1.14× v0.1) · v0.2.0</sub></td>
-      <td><sub>5.27s → <b>0.097s</b> (500k, 16t) · 4.24s → <b>0.206s</b> (SAM)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-6-8-33-4x.svg" alt="6.8-33.4x"><br><sub>72.3× SAM · 64.8× varlen · 62.9× 500k FQ (v0.3.0: 3.64× SAM, 1.50× SE 1t vs v0.2.0)</sub></td>
+      <td><sub>4.27s → <b>0.059s</b> (SAM, 16t) · 5.35s → <b>0.085s</b> (500k)</sub></td>
       <td><sub>369M → <b>31M</b> (−12×, 0 VRAM)</sub></td>
       <td><sub>9/9 bit-exact · L→L−2 Q=10 varlen OK</sub></td>
     </tr>

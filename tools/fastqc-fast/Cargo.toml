@@ -1,6 +1,6 @@
 [package]
 name = "fastqc-fast"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Clean-room Rust + C11 SIMD drop-in replacement for FastQC v0.11.2 with exact module parity"

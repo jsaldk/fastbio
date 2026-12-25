@@ -6,7 +6,7 @@ typedef uint32_t (*accum_seq_fn)(
     uint8_t *, uint8_t *, uint8_t *, uint8_t *, uint8_t *
 );
 typedef void (*flush_u8_fn)(uint8_t *, uint64_t *, size_t);
-typedef void (*scan_qual_fn)(const uint8_t *, size_t, uint16_t *, uint8_t *, uint8_t *, uint64_t *);
+typedef void (*scan_qual_fn)(const uint8_t *, size_t, uint16_t *, size_t, uint8_t *, uint8_t *, uint64_t *);
 typedef void (*scan_def_adapters_fn)(const uint8_t *, size_t, int32_t[3]);
 typedef int32_t (*find_adapter_fn)(const uint8_t *, size_t, const uint8_t *, size_t);
 
@@ -68,11 +68,11 @@ void fastqc_flush_u8_to_u64(uint8_t *src, uint64_t *dst, size_t len) {
 }
 
 void fastqc_scan_qual(
-    const uint8_t *qual, size_t len, uint16_t *qual_hist_128,
+    const uint8_t *qual, size_t len, uint16_t *qual_hist_qpos, size_t stride,
     uint8_t *out_min, uint8_t *out_max, uint64_t *out_sum
 ) {
     init_dispatch();
-    g_scan_qual(qual, len, qual_hist_128, out_min, out_max, out_sum);
+    g_scan_qual(qual, len, qual_hist_qpos, stride, out_min, out_max, out_sum);
 }
 
 void fastqc_scan_default_adapters(const uint8_t *seq, size_t len, int32_t out_pos[3]) {

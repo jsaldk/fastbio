@@ -17,7 +17,8 @@ extern "C" {
     fn fastqc_scan_qual(
         qual: *const u8,
         len: usize,
-        qual_hist_128: *mut u16,
+        qual_hist_qpos: *mut u16,
+        stride: usize,
         out_min: *mut u8,
         out_max: *mut u8,
         out_sum: *mut u64,
@@ -77,9 +78,9 @@ pub fn flush_u8_to_u64(src: &mut [u8], dst: &mut [u64]) {
 }
 
 #[inline(always)]
-pub fn scan_qual(qual: &[u8], qual_hist_128: &mut [u16]) -> (u8, u8, u64) {
+pub fn scan_qual(qual: &[u8], qual_hist_qpos: &mut [u16], stride: usize) -> (u8, u8, u64) {
     let len = qual.len();
-    debug_assert!(qual_hist_128.len() >= len * 128);
+    debug_assert!(stride >= len && qual_hist_qpos.len() >= stride * 128);
     let mut mn = 255u8;
     let mut mx = 0u8;
     let mut sum = 0u64;
@@ -87,7 +88,8 @@ pub fn scan_qual(qual: &[u8], qual_hist_128: &mut [u16]) -> (u8, u8, u64) {
         fastqc_scan_qual(
             qual.as_ptr(),
             len,
-            qual_hist_128.as_mut_ptr(),
+            qual_hist_qpos.as_mut_ptr(),
+            stride,
             &mut mn,
             &mut mx,
             &mut sum,

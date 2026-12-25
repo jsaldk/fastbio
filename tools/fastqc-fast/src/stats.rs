@@ -19,23 +19,20 @@ const QUAL_FLUSH_INTERVAL: u32 = 60_000;
 #[inline(always)]
 fn hash_seq_upper(seq: &[u8]) -> u64 {
     let n = if seq.len() > 75 { 50 } else { seq.len() };
+    let ptr = seq.as_ptr();
     let mut h: u64 = (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     let mut i = 0usize;
     while i + 8 <= n {
-        let mut bytes = [0u8; 8];
-        bytes.copy_from_slice(&seq[i..i + 8]);
-        let w = u64::from_le_bytes(bytes) & 0xDFDF_DFDF_DFDF_DFDF;
-        h ^= w;
-        h = h.rotate_left(27).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let w = unsafe { (ptr.add(i) as *const u64).read_unaligned() }.to_le() & 0xDFDF_DFDF_DFDF_DFDF;
+        h = (h ^ w).wrapping_mul(0x94D0_49BB_1331_11EB).rotate_left(27);
         i += 8;
     }
     if i < n {
         let mut tail = 0u64;
-        for (j, &b) in seq.iter().enumerate().take(n).skip(i) {
-            tail |= ((b & 0xDF) as u64) << ((j - i) * 8);
+        for j in i..n {
+            tail |= ((unsafe { *ptr.add(j) } & 0xDF) as u64) << ((j - i) * 8);
         }
-        h ^= tail;
-        h = h.rotate_left(27).wrapping_mul(0x94D0_49BB_1331_11EB);
+        h = (h ^ tail).wrapping_mul(0x94D0_49BB_1331_11EB).rotate_left(27);
     }
     h ^= h >> 33;
     h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
@@ -49,12 +46,30 @@ fn eq_upper(key_upper: &[u8], raw_seq: &[u8]) -> bool {
     if key_upper.len() != n {
         return false;
     }
-    for i in 0..n {
-        let b = raw_seq[i];
+    let kp = key_upper.as_ptr();
+    let rp = raw_seq.as_ptr();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let kw = unsafe { (kp.add(i) as *const u64).read_unaligned() };
+        let rw = unsafe { (rp.add(i) as *const u64).read_unaligned() };
+        if kw != rw {
+            for j in i..i + 8 {
+                let b = unsafe { *rp.add(j) };
+                let u = if b.is_ascii_lowercase() { b - 32 } else { b };
+                if unsafe { *kp.add(j) } != u {
+                    return false;
+                }
+            }
+        }
+        i += 8;
+    }
+    while i < n {
+        let b = unsafe { *rp.add(i) };
         let u = if b.is_ascii_lowercase() { b - 32 } else { b };
-        if key_upper[i] != u {
+        if unsafe { *kp.add(i) } != u {
             return false;
         }
+        i += 1;
     }
     true
 }
@@ -243,10 +258,12 @@ pub struct WorkerStats {
     pub pos_t: Vec<u64>,
     pub pos_n: Vec<u64>,
 
-    // L1-resident per-base quality histogram: flat [pos * 128 + ascii_q] in u16, flushed every 60k reads
+    // L1-resident per-base quality histogram: transposed [ascii_q * stride + pos] in u16, flushed every 60k reads
     pub qual_hist_u16: Vec<u16>,
+    pub qual_hist_stride: usize,
     qual_batch: u32,
     pub qual_hist_u64: Vec<u64>,
+    pub qual_hist_u64_stride: usize,
     pub max_qual_len: usize,
 
     // Per-sequence average quality score counts (integer sum / len, ASCII 0..127)
@@ -272,9 +289,10 @@ pub struct WorkerStats {
     pub tile_split_pos: i32, // -2 = unset, -1 = disabled, >=0 = colon field index
     pub tile_max_len: usize,
 
-    // Kmer samples (sampled 1 in 50 unfiltered reads, truncated to 500bp; aggregated once at finalize!)
+    // Kmer samples (sampled 1 in 50 unfiltered reads, truncated to 500bp; flat buffer avoids heap churn)
     pub kmer_size: usize,
-    pub kmer_samples: Vec<(u64, Vec<u8>)>,
+    pub kmer_ranges: Vec<(u64, u32, u32)>,
+    pub kmer_bytes: Vec<u8>,
 
     // OverRep local counts (used when FrozenOverRepSet is active)
     pub overrep_counts: Vec<u64>,
@@ -322,8 +340,10 @@ impl WorkerStats {
             pos_n: Vec::new(),
 
             qual_hist_u16: Vec::new(),
+            qual_hist_stride: 0,
             qual_batch: 0,
             qual_hist_u64: Vec::new(),
+            qual_hist_u64_stride: 0,
             max_qual_len: 0,
 
             seq_qual_counts: [0u64; 128],
@@ -344,7 +364,8 @@ impl WorkerStats {
             tile_max_len: 0,
 
             kmer_size: k,
-            kmer_samples: Vec::new(),
+            kmer_ranges: Vec::new(),
+            kmer_bytes: Vec::new(),
 
             overrep_counts: if has_frozen_overrep && !skip_overrep {
                 vec![0u64; OVERREP_CUTOFF]
@@ -382,7 +403,19 @@ impl WorkerStats {
     fn ensure_qual_len(&mut self, qlen: usize) {
         if qlen > self.max_qual_len {
             self.max_qual_len = qlen;
-            self.qual_hist_u16.resize(qlen * 128, 0);
+            if qlen > self.qual_hist_stride {
+                let new_stride = qlen.next_multiple_of(64).max(256);
+                let mut new_buf = vec![0u16; 128 * new_stride];
+                let old_stride = self.qual_hist_stride;
+                if old_stride > 0 {
+                    for q in 0..128 {
+                        new_buf[q * new_stride..q * new_stride + old_stride]
+                            .copy_from_slice(&self.qual_hist_u16[q * old_stride..(q + 1) * old_stride]);
+                    }
+                }
+                self.qual_hist_u16 = new_buf;
+                self.qual_hist_stride = new_stride;
+            }
         }
     }
 
@@ -403,16 +436,30 @@ impl WorkerStats {
         if self.qual_batch == 0 || self.qual_hist_u16.is_empty() {
             return;
         }
-        if self.qual_hist_u64.len() < self.qual_hist_u16.len() {
-            self.qual_hist_u64.resize(self.qual_hist_u16.len(), 0);
+        let s16 = self.qual_hist_stride;
+        if s16 > self.qual_hist_u64_stride {
+            let mut new_buf = vec![0u64; 128 * s16];
+            let old_s = self.qual_hist_u64_stride;
+            if old_s > 0 {
+                for q in 0..128 {
+                    new_buf[q * s16..q * s16 + old_s]
+                        .copy_from_slice(&self.qual_hist_u64[q * old_s..(q + 1) * old_s]);
+                }
+            }
+            self.qual_hist_u64 = new_buf;
+            self.qual_hist_u64_stride = s16;
         }
-        for (dst, src) in self
-            .qual_hist_u64
-            .iter_mut()
-            .zip(self.qual_hist_u16.iter_mut())
-        {
-            *dst += *src as u64;
-            *src = 0;
+        let s64 = self.qual_hist_u64_stride;
+        let copy_len = self.max_qual_len.min(s16);
+        for q in 0..128 {
+            let src_row = &mut self.qual_hist_u16[q * s16..q * s16 + copy_len];
+            let dst_row = &mut self.qual_hist_u64[q * s64..q * s64 + copy_len];
+            for (d, s) in dst_row.iter_mut().zip(src_row.iter_mut()) {
+                if *s != 0 {
+                    *d += *s as u64;
+                    *s = 0;
+                }
+            }
         }
         self.qual_batch = 0;
     }
@@ -475,11 +522,12 @@ impl WorkerStats {
             }
         }
 
-        // 2. SIMD quality scan (min, max, sum, L1-resident u16 per-base histogram)
+        // 2. SIMD quality scan (min, max, sum, L1-resident transposed [q][pos] u16 histogram)
         let qlen = qual.len();
         if qlen > 0 {
             self.ensure_qual_len(qlen);
-            let (mn, mx, sum) = simd::scan_qual(qual, &mut self.qual_hist_u16);
+            let (mn, mx, sum) =
+                simd::scan_qual(qual, &mut self.qual_hist_u16, self.qual_hist_stride);
             self.qual_batch += 1;
             if self.qual_batch == QUAL_FLUSH_INTERVAL {
                 self.flush_qual_u16_to_u64();
@@ -543,8 +591,9 @@ impl WorkerStats {
         // 6. Kmer content (exact 1-in-50 unfiltered sampling, truncated to 500bp)
         if !self.skip_kmer && global_idx_1based.is_multiple_of(50) {
             let trunc = slen.min(500);
-            self.kmer_samples
-                .push((global_idx_1based, seq[..trunc].to_vec()));
+            let off = self.kmer_bytes.len() as u32;
+            self.kmer_bytes.extend_from_slice(&seq[..trunc]);
+            self.kmer_ranges.push((global_idx_1based, off, trunc as u32));
         }
     }
 
@@ -631,17 +680,34 @@ impl WorkerStats {
             self.pos_n[i] += other.pos_n[i];
         }
 
-        // Per-base quality hist
+        // Per-base quality hist (transposed [q * stride + pos])
         if other.max_qual_len > self.max_qual_len {
             self.max_qual_len = other.max_qual_len;
-            self.qual_hist_u64.resize(self.max_qual_len * 128, 0);
         }
-        for (dst, &src) in self
-            .qual_hist_u64
-            .iter_mut()
-            .zip(other.qual_hist_u64.iter())
-        {
-            *dst += src;
+        let target_s = self.qual_hist_u64_stride.max(other.qual_hist_u64_stride);
+        if target_s > self.qual_hist_u64_stride {
+            let mut new_buf = vec![0u64; 128 * target_s];
+            let old_s = self.qual_hist_u64_stride;
+            if old_s > 0 {
+                for q in 0..128 {
+                    new_buf[q * target_s..q * target_s + old_s]
+                        .copy_from_slice(&self.qual_hist_u64[q * old_s..(q + 1) * old_s]);
+                }
+            }
+            self.qual_hist_u64 = new_buf;
+            self.qual_hist_u64_stride = target_s;
+        }
+        let os = other.qual_hist_u64_stride;
+        if os > 0 {
+            let copy_len = other.max_qual_len.min(os);
+            let ds = self.qual_hist_u64_stride;
+            for q in 0..128 {
+                let srow = &other.qual_hist_u64[q * os..q * os + copy_len];
+                let drow = &mut self.qual_hist_u64[q * ds..q * ds + copy_len];
+                for (d, &s) in drow.iter_mut().zip(srow.iter()) {
+                    *d += s;
+                }
+            }
         }
 
         // Per-seq quality
@@ -721,9 +787,14 @@ impl WorkerStats {
             }
         }
 
-        // Kmer samples (compact list of 1-in-50 reads; zero table bloat!)
-        if !other.kmer_samples.is_empty() {
-            self.kmer_samples.extend(other.kmer_samples);
+        // Kmer samples (flat buffer append with offset shift; zero per-read heap allocs!)
+        if !other.kmer_ranges.is_empty() {
+            let base = self.kmer_bytes.len() as u32;
+            self.kmer_bytes.extend_from_slice(&other.kmer_bytes);
+            self.kmer_ranges.reserve(other.kmer_ranges.len());
+            for (idx, off, len) in other.kmer_ranges {
+                self.kmer_ranges.push((idx, off + base, len));
+            }
         }
 
         // OverRep local counts
@@ -1027,6 +1098,8 @@ pub fn build_final_report(
         let warn_lo = cfg.limits.get("quality_base_lower", "warn");
         let warn_med = cfg.limits.get("quality_base_median", "warn");
 
+        let q_stride = stats.qual_hist_u64_stride;
+        let mut h_tmp = [0u64; 128];
         for g in &groups {
             let mut m_sum = 0.0;
             let mut m_cnt = 0usize;
@@ -1038,18 +1111,20 @@ pub fn build_final_report(
             let mut p_cnt = 0usize;
 
             for pos in (g.lower - 1)..g.upper {
-                let h = &stats.qual_hist_u64[pos * 128..(pos + 1) * 128];
-                let tot = hist_total(h);
+                for (q, slot) in h_tmp.iter_mut().enumerate() {
+                    *slot = stats.qual_hist_u64[q * q_stride + pos];
+                }
+                let tot = hist_total(&h_tmp);
                 if tot > 0 {
-                    m_sum += hist_mean(h, offset);
+                    m_sum += hist_mean(&h_tmp, offset);
                     m_cnt += 1;
                 }
                 if tot > 100 {
-                    p10_sum += hist_percentile(h, offset, 10);
-                    p25_sum += hist_percentile(h, offset, 25);
-                    p50_sum += hist_percentile(h, offset, 50);
-                    p75_sum += hist_percentile(h, offset, 75);
-                    p90_sum += hist_percentile(h, offset, 90);
+                    p10_sum += hist_percentile(&h_tmp, offset, 10);
+                    p25_sum += hist_percentile(&h_tmp, offset, 25);
+                    p50_sum += hist_percentile(&h_tmp, offset, 50);
+                    p75_sum += hist_percentile(&h_tmp, offset, 75);
+                    p90_sum += hist_percentile(&h_tmp, offset, 90);
                     p_cnt += 1;
                 }
             }
@@ -1673,25 +1748,47 @@ pub fn build_final_report(
         let k = stats.kmer_size;
         let kmer_space = 1usize << (2 * k);
         let mask = kmer_space - 1;
-        stats.kmer_samples.sort_unstable_by_key(|(idx, _)| *idx);
+        stats.kmer_ranges.sort_unstable_by_key(|&(idx, _, _)| idx);
 
-        let mut kmer_longest = 0usize;
-        let mut kmer_total_at_pos: Vec<u64> = Vec::new();
+        let kmer_longest = stats
+            .kmer_ranges
+            .iter()
+            .map(|&(_, _, l)| l as usize)
+            .max()
+            .unwrap_or(0);
+        let max_kmer_pos = if kmer_longest >= k {
+            kmer_longest - k + 1
+        } else {
+            0
+        };
+        let mut kmer_total_at_pos = vec![0u64; max_kmer_pos];
         let mut kmer_counts = vec![0u64; kmer_space];
-        let mut kmer_positions: Vec<Vec<u32>> = vec![Vec::new(); kmer_space];
 
-        for (_, seq) in &stats.kmer_samples {
-            let len = seq.len();
-            if len > kmer_longest {
-                kmer_longest = len;
-            }
+        let use_flat = max_kmer_pos > 0 && kmer_space.saturating_mul(max_kmer_pos) <= 4_194_304;
+        let mut kmer_pos_flat: Vec<u32> = if use_flat {
+            vec![0u32; kmer_space * max_kmer_pos]
+        } else {
+            Vec::new()
+        };
+        let mut kmer_pvec_lens: Vec<u16> = if use_flat {
+            vec![0u16; kmer_space]
+        } else {
+            Vec::new()
+        };
+        let mut kmer_positions: Vec<Vec<u32>> = if use_flat {
+            Vec::new()
+        } else {
+            vec![Vec::new(); kmer_space]
+        };
+
+        let kbytes = stats.kmer_bytes.as_slice();
+        for &(_, off, slen) in &stats.kmer_ranges {
+            let len = slen as usize;
             if len < k {
                 continue;
             }
+            let seq = &kbytes[off as usize..off as usize + len];
             let num_pos = len - k + 1;
-            if kmer_total_at_pos.len() < num_pos {
-                kmer_total_at_pos.resize(num_pos, 0);
-            }
             let mut code = 0usize;
             let mut valid_run = 0usize;
             for (i, &b) in seq.iter().enumerate() {
@@ -1712,24 +1809,29 @@ pub fn build_final_report(
                     let pos = i + 1 - k;
                     kmer_total_at_pos[pos] += 1;
                     kmer_counts[code] += 1;
-                    let pvec = &mut kmer_positions[code];
-                    if pvec.is_empty() {
-                        // Exact FastQC v0.11.2: first occurrence initializes to num_pos
-                        pvec.resize(num_pos, 0);
-                    } else if pos >= pvec.len() {
-                        // Exact FastQC v0.11.2: subsequent occurrence expands to pos + 1
-                        pvec.resize(pos + 1, 0);
+                    if use_flat {
+                        let pl = kmer_pvec_lens[code] as usize;
+                        if pl == 0 {
+                            // Exact FastQC v0.11.2: first occurrence initializes to num_pos
+                            kmer_pvec_lens[code] = num_pos as u16;
+                        } else if pos >= pl {
+                            // Exact FastQC v0.11.2: subsequent occurrence expands to pos + 1
+                            kmer_pvec_lens[code] = (pos + 1) as u16;
+                        }
+                        kmer_pos_flat[code * max_kmer_pos + pos] += 1;
+                    } else {
+                        let pvec = &mut kmer_positions[code];
+                        if pvec.is_empty() {
+                            pvec.resize(num_pos, 0);
+                        } else if pos >= pvec.len() {
+                            pvec.resize(pos + 1, 0);
+                        }
+                        pvec[pos] += 1;
                     }
-                    pvec[pos] += 1;
                 }
             }
         }
 
-        let max_kmer_pos = if kmer_longest >= k {
-            kmer_longest - k + 1
-        } else {
-            0
-        };
         let groups: Vec<BaseGroup> = make_base_groups(max_kmer_pos, cfg.nogroup, cfg.expgroup);
         let labels: Vec<String> = groups.iter().map(|g| g.to_string()).collect();
         let total_kmers: u64 = kmer_total_at_pos.iter().sum();
@@ -1755,7 +1857,12 @@ pub fn build_final_report(
                     continue;
                 }
                 let expected_prop = (kcount as f32) / (total_kmers as f32);
-                let pvec = &kmer_positions[code];
+                let pvec: &[u32] = if use_flat {
+                    let pl = kmer_pvec_lens[code] as usize;
+                    &kmer_pos_flat[code * max_kmer_pos..code * max_kmer_pos + pl]
+                } else {
+                    kmer_positions[code].as_slice()
+                };
                 let mut lowest_p = 1.0f32;
                 let mut max_oe = 0.0f32;
                 let mut max_g = 0usize;

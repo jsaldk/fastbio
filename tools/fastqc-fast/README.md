@@ -1,6 +1,6 @@
-# fastqc-fast (v0.2.0)
+# fastqc-fast (v0.3.0)
 
-A clean-room, zero-dependency, drop-in Rust + C11 SIMD (AVX-512 / AVX2 / scalar runtime dispatch) replacement for **FastQC v0.11.2** delivering up to **55.5x matched-thread CPU speedup** and **12–34x lower peak memory** with **exact 12-module numerical & PASS/WARN/FAIL parity**, bit-exact multi-threaded determinism (`-t 1 == -t 16`), and zero external runtime dependencies beyond `libc`, `libm`, and `libgcc_s`.
+A clean-room, zero-dependency, drop-in Rust + C11 SIMD (AVX-512 / AVX2 / scalar runtime dispatch) replacement for **FastQC v0.11.2** delivering up to **72.3x matched-thread CPU speedup** and **11–32x lower peak memory** with **exact 12-module numerical & PASS/WARN/FAIL parity**, bit-exact multi-threaded determinism (`-t 1 == -t 8 == -t 16`), and zero external runtime dependencies beyond `libc`, `libm`, and `libgcc_s`.
 
 ## Original Tool & Attribution
 
@@ -16,18 +16,32 @@ This native implementation is provided purely for convenience and runtime speed 
 Measured head-to-head against unmodified upstream **FastQC v0.11.2** on realistic Illumina datasets (500k 150 bp SE reads plain & `.fastq.gz`, 200k variable-length 50–150 bp reads plain & `.fastq.gz` including `L -> L-2` transitions and `Q=10` `+` quality bytes, and 200k 150 bp SAM records). Timings are medians of 3 runs on a 128-core x86_64 AVX2 host.
 
 ```text
-Mode | Workload              | Thr | FastQC 0.11.2 | v0.1.0 | v0.2.0 | Speedup |  Orig RSS | Fast RSS | Parity
------+-----------------------+-----+---------------+--------+--------+---------+-----------+----------+----------
-CPU  | SE plain 500k         |  1t |        5.211s | 0.367s | 0.362s |   14.4x |  316.0 MB |  17.0 MB | BIT-EXACT
-CPU  | SE plain 500k         | 16t |        5.271s | 0.098s | 0.097s |   54.2x |  368.5 MB |  31.0 MB | BIT-EXACT
-CPU  | SE .fastq.gz 500k     |  1t |        5.228s | 0.613s | 0.608s |    8.6x |  301.8 MB |  17.0 MB | BIT-EXACT
-CPU  | SE .fastq.gz 500k     | 16t |        6.276s | 0.381s | 0.380s |   16.5x |  379.8 MB |  22.0 MB | BIT-EXACT
-CPU  | Varlen plain 200k     |  1t |        3.295s | 0.135s | 0.135s |   24.4x |  313.4 MB |   9.0 MB | BIT-EXACT
-CPU  | Varlen plain 200k     | 16t |        3.330s | 0.059s | 0.060s |   55.5x |  274.3 MB |  23.0 MB | BIT-EXACT
-CPU  | Varlen .fastq.gz 200k |  1t |        3.284s | 0.206s | 0.205s |   16.0x |  301.8 MB |   9.0 MB | BIT-EXACT
-CPU  | Varlen .fastq.gz 200k | 16t |        3.354s | 0.141s | 0.142s |   23.7x |  276.0 MB |  13.0 MB | BIT-EXACT
-CPU  | SAM 200k              |  1t |        4.235s | 0.236s | 0.206s |   20.6x |  313.1 MB |  14.0 MB | BIT-EXACT
+Mode | Workload              | Thr | FastQC 0.11.2 | v0.2.0 | v0.3.0 | vs v0.2.0 | vs Orig |  Orig RSS | Fast RSS | Parity
+-----+-----------------------+-----+---------------+--------+--------+-----------+---------+-----------+----------+----------
+CPU  | SE plain 500k         |  1t |        5.389s | 0.365s | 0.243s |     1.50x |   22.2x |  317.0 MB |  16.0 MB | BIT-EXACT
+CPU  | SE plain 500k         |  8t |        5.341s | 0.113s | 0.092s |     1.23x |   58.1x |  381.9 MB |  24.0 MB | BIT-EXACT
+CPU  | SE plain 500k         | 16t |        5.350s | 0.100s | 0.085s |     1.18x |   62.9x |  375.0 MB |  34.0 MB | BIT-EXACT
+CPU  | SE .fastq.gz 500k     |  1t |        5.347s | 0.569s | 0.432s |     1.32x |   12.4x |  314.0 MB |  16.0 MB | BIT-EXACT
+CPU  | SE .fastq.gz 500k     |  8t |        5.263s | 0.337s | 0.323s |     1.04x |   16.3x |  373.0 MB |  26.0 MB | BIT-EXACT
+CPU  | SE .fastq.gz 500k     | 16t |        6.322s | 0.343s | 0.330s |     1.04x |   19.2x |  378.3 MB |  26.0 MB | BIT-EXACT
+CPU  | Varlen plain 200k     |  1t |        3.248s | 0.142s | 0.095s |     1.49x |   34.2x |  251.0 MB |   8.0 MB | BIT-EXACT
+CPU  | Varlen plain 200k     |  8t |        3.304s | 0.061s | 0.051s |     1.20x |   64.8x |  264.2 MB |  16.0 MB | BIT-EXACT
+CPU  | Varlen plain 200k     | 16t |        3.291s | 0.058s | 0.052s |     1.12x |   63.3x |  287.0 MB |  22.0 MB | BIT-EXACT
+CPU  | Varlen .fastq.gz 200k |  1t |        3.337s | 0.201s | 0.152s |     1.32x |   22.0x |  254.3 MB |   8.0 MB | BIT-EXACT
+CPU  | Varlen .fastq.gz 200k |  8t |        3.322s | 0.133s | 0.126s |     1.06x |   26.4x |  274.3 MB |  17.0 MB | BIT-EXACT
+CPU  | Varlen .fastq.gz 200k | 16t |        3.278s | 0.130s | 0.127s |     1.02x |   25.8x |  276.5 MB |  17.0 MB | BIT-EXACT
+CPU  | SAM 200k              |  1t |        4.349s | 0.204s | 0.144s |     1.42x |   30.2x |  309.8 MB |  13.0 MB | BIT-EXACT
+CPU  | SAM 200k              |  8t |        4.371s | 0.205s | 0.062s |     3.31x |   70.5x |  339.1 MB |  23.0 MB | BIT-EXACT
+CPU  | SAM 200k              | 16t |        4.265s | 0.215s | 0.059s |     3.64x |   72.3x |  333.8 MB |  30.0 MB | BIT-EXACT
 ```
+
+### What changed in v0.3.0
+
+- Eliminated scalar tail bottlenecks in `fastqc_accum_seq_u8` (`78.7 ms -> 6.6 ms`, **11.9x** faster kernel via 16-byte SSE2 / masked AVX-512 tail, branchless remainder, and skipping `acc_n` writes when `eN == 0`) and `fastqc_scan_default_adapters` (spaced `(u0, u4, u8, u11)` single-movemask filter + 16-byte SSE2 tail + `u32` prefix check).
+- Transposed the per-base quality histogram from `[pos * 128 + q]` to `[q * stride + pos]` (`75.9 ms -> 43.1 ms`, **1.76x** faster kernel by keeping hot Illumina quality rows inside L1d cache) with an SSE2/AVX-512 tail.
+- Added two-phase parallel `pread` SAM processing (`-t 16` SAM 200k: **3.64x** faster than v0.2.0, **72.3x** faster than stock FastQC) and zero-copy slice borrowing for forward SAM records (`flag & 16 == 0`).
+- Zero-copy buffer swap in `FastqChunkReader` (eliminates chunk `extend_from_slice` + `copy_within` overhead on `.fastq.gz`), flat `kmer_bytes`/`kmer_ranges` sample storage, flat `kmer_positions` array for `k <= 7` (preserving exact variable-length `pvec.len()` semantics), and unaligned word-at-a-time `hash_seq_upper`/`eq_upper` for `OverRepresentedSeqs`.
+- Version output now reports `FastQC v0.11.2 (fastqc-fast 0.3.0)` while keeping `##FastQC\t0.11.2` in `fastqc_data.txt` for full compatibility.
 
 ### What changed in v0.2.0
 

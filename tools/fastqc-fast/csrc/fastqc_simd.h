@@ -37,13 +37,14 @@ void fastqc_flush_u8_to_u64(
 
 /*
  * Scan quality string of length len:
- * - updates qual_hist[pos * 128 + (q & 0x7F)] += 1 for each pos in 0..len
+ * - updates qual_hist_qpos[(q & 0x7F) * stride + pos] += 1 for each pos in 0..len
  * - writes min byte, max byte, and sum of bytes into out_min, out_max, out_sum
  */
 void fastqc_scan_qual(
     const uint8_t *qual,
     size_t len,
-    uint16_t *qual_hist_128,
+    uint16_t *qual_hist_qpos,
+    size_t stride,
     uint8_t *out_min,
     uint8_t *out_max,
     uint64_t *out_sum
@@ -81,7 +82,7 @@ uint32_t fastqc_accum_seq_u8_scalar(
 );
 void fastqc_flush_u8_to_u64_scalar(uint8_t *src, uint64_t *dst, size_t len);
 void fastqc_scan_qual_scalar(
-    const uint8_t *qual, size_t len, uint16_t *qual_hist_128,
+    const uint8_t *qual, size_t len, uint16_t *qual_hist_qpos, size_t stride,
     uint8_t *out_min, uint8_t *out_max, uint64_t *out_sum
 );
 void fastqc_scan_default_adapters_scalar(const uint8_t *seq, size_t len, int32_t out_pos[3]);
@@ -94,7 +95,7 @@ uint32_t fastqc_accum_seq_u8_avx2(
 );
 void fastqc_flush_u8_to_u64_avx2(uint8_t *src, uint64_t *dst, size_t len);
 void fastqc_scan_qual_avx2(
-    const uint8_t *qual, size_t len, uint16_t *qual_hist_128,
+    const uint8_t *qual, size_t len, uint16_t *qual_hist_qpos, size_t stride,
     uint8_t *out_min, uint8_t *out_max, uint64_t *out_sum
 );
 void fastqc_scan_default_adapters_avx2(const uint8_t *seq, size_t len, int32_t out_pos[3]);
@@ -106,7 +107,7 @@ uint32_t fastqc_accum_seq_u8_avx512(
 );
 void fastqc_flush_u8_to_u64_avx512(uint8_t *src, uint64_t *dst, size_t len);
 void fastqc_scan_qual_avx512(
-    const uint8_t *qual, size_t len, uint16_t *qual_hist_128,
+    const uint8_t *qual, size_t len, uint16_t *qual_hist_qpos, size_t stride,
     uint8_t *out_min, uint8_t *out_max, uint64_t *out_sum
 );
 void fastqc_scan_default_adapters_avx512(const uint8_t *seq, size_t len, int32_t out_pos[3]);

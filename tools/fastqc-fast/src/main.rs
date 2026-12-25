@@ -31,7 +31,7 @@ fn main() {
     }
 
     if cfg.show_version {
-        println!("FastQC v0.11.2 (fastqc-fast 0.2.0)");
+        println!("FastQC v0.11.2 (fastqc-fast 0.3.0)");
         return;
     }
 

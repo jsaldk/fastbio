@@ -752,10 +752,16 @@ impl<R: Read> FastqChunkReader<R> {
             return Ok(None);
         }
 
+        // Zero-copy swap: hand `self.buf[..pos]` directly to the worker and copy only the tiny
+        // trailing partial record (`self.valid - pos` bytes) into the recycled buffer `out`.
+        let tail_len = self.valid - pos;
         out.clear();
-        out.extend_from_slice(&self.buf[..pos]);
-        self.buf.copy_within(pos..self.valid, 0);
-        self.valid -= pos;
+        if tail_len > 0 {
+            out.extend_from_slice(&self.buf[pos..self.valid]);
+        }
+        std::mem::swap(&mut self.buf, out);
+        out.truncate(pos);
+        self.valid = tail_len;
         Ok(Some(records))
     }
 }
@@ -1007,20 +1013,426 @@ fn next_tab_field<'a>(line: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
     }
 }
 
+struct SamScratch {
+    seq_buf: Vec<u8>,
+    qual_buf: Vec<u8>,
+}
+
+impl SamScratch {
+    fn new() -> Self {
+        Self {
+            seq_buf: Vec::new(),
+            qual_buf: Vec::new(),
+        }
+    }
+}
+
+/// Process a single SAM line slice in-place. Zero-copy for forward reads (`flag & 16 == 0`).
+#[inline]
+fn process_sam_line(
+    rec: &[u8],
+    idx: &mut u64,
+    only_mapped: bool,
+    scratch: &mut SamScratch,
+    stats: &mut WorkerStats,
+    mut overrep: OverRepTarget<'_>,
+) {
+    if rec.is_empty() || rec[0] == b'@' || rec.iter().all(|b| b.is_ascii_whitespace()) {
+        return;
+    }
+    let mut p = 0usize;
+    let qname = match next_tab_field(rec, &mut p) {
+        Some(s) => s,
+        None => return,
+    };
+    let flag = match next_tab_field(rec, &mut p) {
+        Some(s) => parse_u16_ascii(s),
+        None => return,
+    };
+    if only_mapped && (flag & 4) != 0 {
+        return;
+    }
+    // Skip fields 2..8 (RNAME, POS, MAPQ, CIGAR, RNEXT, PNEXT, TLEN)
+    for _ in 0..7 {
+        if next_tab_field(rec, &mut p).is_none() {
+            return;
+        }
+    }
+    let seq_bytes = match next_tab_field(rec, &mut p) {
+        Some(s) => s,
+        None => return,
+    };
+    let qual_bytes = match next_tab_field(rec, &mut p) {
+        Some(s) => s,
+        None => return,
+    };
+    let qual_missing = qual_bytes == b"*" && seq_bytes.len() != 1;
+    let (seq_ref, qual_ref): (&[u8], &[u8]) = if (flag & 16) != 0 {
+        scratch.seq_buf.clear();
+        scratch.seq_buf.extend_from_slice(seq_bytes);
+        revcomp_in_place(&mut scratch.seq_buf);
+        scratch.qual_buf.clear();
+        if !qual_missing {
+            scratch.qual_buf.extend_from_slice(qual_bytes);
+            scratch.qual_buf.reverse();
+        }
+        (scratch.seq_buf.as_slice(), scratch.qual_buf.as_slice())
+    } else if qual_missing {
+        (seq_bytes, &[])
+    } else {
+        (seq_bytes, qual_bytes)
+    };
+    match &mut overrep {
+        OverRepTarget::Build(b) => {
+            stats.process_read(qname, seq_ref, qual_ref, *idx, Some(b), None);
+        }
+        OverRepTarget::Frozen(f) => {
+            stats.process_read(qname, seq_ref, qual_ref, *idx, None, Some(f));
+        }
+    }
+    *idx += 1;
+}
+
+/// Process plain SAM byte slice in-place, returning `(bytes_consumed, next_idx_1based)`.
+#[inline]
+fn process_sam_inplace(
+    data: &[u8],
+    eof: bool,
+    start_idx_1based: u64,
+    only_mapped: bool,
+    scratch: &mut SamScratch,
+    stats: &mut WorkerStats,
+    mut overrep: OverRepTarget<'_>,
+) -> (usize, u64) {
+    let mut pos = 0usize;
+    let len = data.len();
+    let mut idx = start_idx_1based;
+    while pos < len {
+        let nl = match memchr(b'\n', &data[pos..]) {
+            Some(off) => pos + off,
+            None => {
+                if eof {
+                    let rec = trim_cr(&data[pos..len]);
+                    let target = match &mut overrep {
+                        OverRepTarget::Build(b) => OverRepTarget::Build(b),
+                        OverRepTarget::Frozen(f) => OverRepTarget::Frozen(f),
+                    };
+                    process_sam_line(rec, &mut idx, only_mapped, scratch, stats, target);
+                    pos = len;
+                }
+                break;
+            }
+        };
+        let rec = trim_cr(&data[pos..nl]);
+        let target = match &mut overrep {
+            OverRepTarget::Build(b) => OverRepTarget::Build(b),
+            OverRepTarget::Frozen(f) => OverRepTarget::Frozen(f),
+        };
+        process_sam_line(rec, &mut idx, only_mapped, scratch, stats, target);
+        pos = nl + 1;
+    }
+    (pos, idx)
+}
+
+fn find_newline_boundary(file: &File, approx_off: u64, file_size: u64) -> io::Result<u64> {
+    if approx_off == 0 || approx_off >= file_size {
+        return Ok(approx_off.min(file_size));
+    }
+    let window = 65536usize.min((file_size - approx_off) as usize);
+    let mut buf = vec![0u8; window];
+    let n = file.read_at(&mut buf, approx_off)?;
+    match memchr(b'\n', &buf[..n]) {
+        Some(off) => Ok(approx_off + off as u64 + 1),
+        None => Ok(file_size),
+    }
+}
+
+fn count_sam_records_in_range(file: &File, start: u64, end: u64) -> io::Result<u64> {
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut carry: Vec<u8> = Vec::new();
+    let mut off = start;
+    let mut count = 0u64;
+
+    let is_valid = |raw: &[u8]| -> bool {
+        let rec = trim_cr(raw);
+        if rec.is_empty() || rec[0] == b'@' || rec.iter().all(|b| b.is_ascii_whitespace()) {
+            return false;
+        }
+        let mut p = 0usize;
+        for _ in 0..11 {
+            if next_tab_field(rec, &mut p).is_none() {
+                return false;
+            }
+        }
+        true
+    };
+
+    while off < end {
+        let to_read = ((end - off) as usize).min(buf.len());
+        let n = file.read_at(&mut buf[..to_read], off)?;
+        if n == 0 {
+            break;
+        }
+        let data = &buf[..n];
+        let mut p = 0usize;
+        while let Some(rel) = memchr(b'\n', &data[p..]) {
+            let nl = p + rel;
+            if carry.is_empty() {
+                if is_valid(&data[p..nl]) {
+                    count += 1;
+                }
+            } else {
+                carry.extend_from_slice(&data[p..nl]);
+                if is_valid(&carry) {
+                    count += 1;
+                }
+                carry.clear();
+            }
+            p = nl + 1;
+        }
+        if p < n {
+            carry.extend_from_slice(&data[p..n]);
+        }
+        off += n as u64;
+    }
+    if !carry.is_empty() && is_valid(&carry) {
+        count += 1;
+    }
+    Ok(count)
+}
+
+fn process_sam_range(
+    file: &File,
+    start: u64,
+    end: u64,
+    start_idx_1based: u64,
+    stats: &mut WorkerStats,
+    frozen_overrep: &FrozenOverRepSet,
+) -> Result<(), String> {
+    const PLAIN_CHUNK: usize = 512 * 1024;
+    let mut buf = vec![0u8; PLAIN_CHUNK * 2];
+    let mut valid = 0usize;
+    let mut off = start;
+    let mut next_idx = start_idx_1based;
+    let mut scratch = SamScratch::new();
+
+    while off < end || valid > 0 {
+        while off < end && valid < PLAIN_CHUNK {
+            if buf.len() < valid + PLAIN_CHUNK {
+                buf.resize(valid + PLAIN_CHUNK, 0);
+            }
+            let to_read = ((end - off) as usize).min(buf.len() - valid);
+            let n = file
+                .read_at(&mut buf[valid..valid + to_read], off)
+                .map_err(|e| format!("SAM pread error: {}", e))?;
+            if n == 0 {
+                off = end;
+                break;
+            }
+            valid += n;
+            off += n as u64;
+        }
+        let eof = off >= end;
+        let (consumed, new_idx) = process_sam_inplace(
+            &buf[..valid],
+            eof,
+            next_idx,
+            false,
+            &mut scratch,
+            stats,
+            OverRepTarget::Frozen(frozen_overrep),
+        );
+        next_idx = new_idx;
+        if consumed == 0 {
+            if eof {
+                break;
+            }
+            let new_len = buf.len() * 2;
+            buf.resize(new_len, 0);
+            let to_read = ((end - off) as usize).min(buf.len() - valid);
+            let n = file
+                .read_at(&mut buf[valid..valid + to_read], off)
+                .map_err(|e| format!("SAM pread error: {}", e))?;
+            valid += n;
+            off += n as u64;
+            continue;
+        }
+        buf.copy_within(consumed..valid, 0);
+        valid -= consumed;
+    }
+    Ok(())
+}
+
+fn analyze_sam_parallel(
+    file: File,
+    file_size: u64,
+    display_name: String,
+    cfg: &Config,
+    worker_threads: usize,
+) -> Result<FinalReport, String> {
+    let mut main_stats = WorkerStats::new(cfg, -2, false);
+    let mut overrep = OverRepBuilder::new();
+    let mut buf = vec![0u8; STREAM_BUF_SIZE];
+    let mut valid = 0usize;
+    let mut file_off = 0u64;
+    let mut next_idx = 1u64;
+    let mut scratch = SamScratch::new();
+
+    while !overrep.frozen || (main_stats.tile_split_pos == -2 && !main_stats.tile_disabled) {
+        if file_off < file_size && valid < STREAM_BUF_SIZE / 2 {
+            let to_read = ((file_size - file_off) as usize).min(buf.len() - valid);
+            let n = file
+                .read_at(&mut buf[valid..valid + to_read], file_off)
+                .map_err(|e| format!("SAM read error: {}", e))?;
+            valid += n;
+            file_off += n as u64;
+        }
+        let eof = file_off >= file_size;
+        if valid == 0 && eof {
+            return Ok(build_final_report(display_name, main_stats, &overrep, cfg));
+        }
+        let (consumed, new_idx) = process_sam_inplace(
+            &buf[..valid],
+            eof,
+            next_idx,
+            false,
+            &mut scratch,
+            &mut main_stats,
+            OverRepTarget::Build(&mut overrep),
+        );
+        next_idx = new_idx;
+        if consumed == 0 {
+            if eof {
+                return Ok(build_final_report(display_name, main_stats, &overrep, cfg));
+            }
+            let new_len = buf.len() * 2;
+            buf.resize(new_len, 0);
+            continue;
+        }
+        buf.copy_within(consumed..valid, 0);
+        valid -= consumed;
+    }
+
+    let phase_b_start = file_off - valid as u64;
+    if phase_b_start >= file_size {
+        return Ok(build_final_report(display_name, main_stats, &overrep, cfg));
+    }
+
+    let rem = file_size - phase_b_start;
+    let n_shards = worker_threads.min(((rem / (256 * 1024)) as usize).max(1));
+    let mut bounds = Vec::with_capacity(n_shards + 1);
+    bounds.push(phase_b_start);
+    for s in 1..n_shards {
+        let approx = phase_b_start + (rem * s as u64) / n_shards as u64;
+        let b = find_newline_boundary(&file, approx, file_size)
+            .map_err(|e| format!("SAM boundary seek error: {}", e))?;
+        if b > *bounds.last().unwrap() && b < file_size {
+            bounds.push(b);
+        }
+    }
+    bounds.push(file_size);
+    let actual_shards = bounds.len() - 1;
+
+    let mut shard_counts = vec![0u64; actual_shards];
+    if actual_shards > 1 {
+        let count_errs: Mutex<Option<String>> = Mutex::new(None);
+        std::thread::scope(|scope| {
+            let file_ref = &file;
+            let bounds_ref = &bounds;
+            let errs_ref = &count_errs;
+            for (s_idx, cnt_slot) in shard_counts.iter_mut().enumerate() {
+                if s_idx + 1 == actual_shards {
+                    continue;
+                }
+                let s0 = bounds_ref[s_idx];
+                let s1 = bounds_ref[s_idx + 1];
+                scope.spawn(move || match count_sam_records_in_range(file_ref, s0, s1) {
+                    Ok(c) => *cnt_slot = c,
+                    Err(e) => *errs_ref.lock().unwrap() = Some(format!("SAM count error: {}", e)),
+                });
+            }
+        });
+        if let Some(e) = count_errs.into_inner().unwrap() {
+            return Err(e);
+        }
+    }
+
+    let mut shard_starts = Vec::with_capacity(actual_shards);
+    let mut cur_idx = next_idx;
+    for &cnt in shard_counts.iter().take(actual_shards) {
+        shard_starts.push(cur_idx);
+        cur_idx += cnt;
+    }
+
+    let frozen = overrep.freeze();
+    let locked_tile_split = main_stats.tile_split_pos;
+    let worker_results: Mutex<Vec<Result<WorkerStats, String>>> = Mutex::new(Vec::new());
+
+    std::thread::scope(|scope| {
+        let file_ref = &file;
+        let bounds_ref = &bounds;
+        let starts_ref = &shard_starts;
+        let fr_ref = &frozen;
+        let res_ref = &worker_results;
+        for s in 0..actual_shards {
+            let s0 = bounds_ref[s];
+            let s1 = bounds_ref[s + 1];
+            let start_idx = starts_ref[s];
+            scope.spawn(move || {
+                let mut local = WorkerStats::new(cfg, locked_tile_split, true);
+                let r = process_sam_range(file_ref, s0, s1, start_idx, &mut local, fr_ref);
+                local.finalize_local();
+                let mut g = res_ref.lock().unwrap();
+                match r {
+                    Ok(()) => g.push(Ok(local)),
+                    Err(e) => g.push(Err(e)),
+                }
+            });
+        }
+    });
+
+    for r in worker_results.into_inner().unwrap() {
+        main_stats.merge_from(r?);
+    }
+
+    Ok(build_final_report(display_name, main_stats, &overrep, cfg))
+}
+
 fn analyze_sam(
     input: &str,
     display_name: String,
     cfg: &Config,
     only_mapped: bool,
+    worker_threads: usize,
 ) -> Result<FinalReport, String> {
+    if worker_threads > 1 && !only_mapped && input != "stdin" && input != "-" {
+        if let Ok(mut f) = File::open(input) {
+            if let Ok(meta) = f.metadata() {
+                if meta.is_file() && meta.len() >= PARALLEL_PREAD_MIN_SIZE {
+                    let mut magic = [0u8; 2];
+                    let n = f.read(&mut magic).unwrap_or(0);
+                    let is_gz = n == 2 && magic[0] == 0x1f && magic[1] == 0x8b;
+                    if !is_gz {
+                        return analyze_sam_parallel(
+                            f,
+                            meta.len(),
+                            display_name,
+                            cfg,
+                            worker_threads,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     let (reader, _) = open_input_reader(input)
         .map_err(|e| format!("Failed to open '{}': {}", input, e))?;
     let mut br = BufReader::with_capacity(1 << 20, reader);
     let mut stats = WorkerStats::new(cfg, -2, false);
     let mut overrep = OverRepBuilder::new();
     let mut line: Vec<u8> = Vec::with_capacity(4096);
-    let mut seq_buf = Vec::new();
-    let mut qual_buf = Vec::new();
+    let mut scratch = SamScratch::new();
     let mut idx = 1u64;
 
     loop {
@@ -1039,59 +1451,14 @@ fn analyze_sam(
                 break;
             }
         }
-        if rec.is_empty() || rec[0] == b'@' || rec.iter().all(|b| b.is_ascii_whitespace()) {
-            continue;
-        }
-        let mut p = 0usize;
-        let qname = match next_tab_field(rec, &mut p) {
-            Some(s) => s,
-            None => continue,
-        };
-        let flag = match next_tab_field(rec, &mut p) {
-            Some(s) => parse_u16_ascii(s),
-            None => continue,
-        };
-        if only_mapped && (flag & 4) != 0 {
-            continue;
-        }
-        // Skip fields 2..8 (RNAME, POS, MAPQ, CIGAR, RNEXT, PNEXT, TLEN)
-        let mut ok = true;
-        for _ in 0..7 {
-            if next_tab_field(rec, &mut p).is_none() {
-                ok = false;
-                break;
-            }
-        }
-        if !ok {
-            continue;
-        }
-        let seq_bytes = match next_tab_field(rec, &mut p) {
-            Some(s) => s,
-            None => continue,
-        };
-        let qual_bytes = match next_tab_field(rec, &mut p) {
-            Some(s) => s,
-            None => continue,
-        };
-        seq_buf.clear();
-        seq_buf.extend_from_slice(seq_bytes);
-        qual_buf.clear();
-        if !(qual_bytes == b"*" && seq_buf.len() != 1) {
-            qual_buf.extend_from_slice(qual_bytes);
-        }
-        if (flag & 16) != 0 {
-            revcomp_in_place(&mut seq_buf);
-            qual_buf.reverse();
-        }
-        stats.process_read(
-            qname,
-            &seq_buf,
-            &qual_buf,
-            idx,
-            Some(&mut overrep),
-            None,
+        process_sam_line(
+            rec,
+            &mut idx,
+            only_mapped,
+            &mut scratch,
+            &mut stats,
+            OverRepTarget::Build(&mut overrep),
         );
-        idx += 1;
     }
 
     Ok(build_final_report(display_name, stats, &overrep, cfg))
@@ -1239,8 +1606,8 @@ pub fn analyze_file(
         SeqFormat::Fastq | SeqFormat::Auto => {
             analyze_fastq(input, display_name, cfg, worker_threads)
         }
-        SeqFormat::Sam => analyze_sam(input, display_name, cfg, false),
-        SeqFormat::SamMapped => analyze_sam(input, display_name, cfg, true),
+        SeqFormat::Sam => analyze_sam(input, display_name, cfg, false, worker_threads),
+        SeqFormat::SamMapped => analyze_sam(input, display_name, cfg, true, worker_threads),
         SeqFormat::Bam => analyze_bam(input, display_name, cfg, false),
         SeqFormat::BamMapped => analyze_bam(input, display_name, cfg, true),
     }
