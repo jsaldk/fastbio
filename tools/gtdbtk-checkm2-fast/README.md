@@ -77,3 +77,23 @@ Note: synthetic ORFs produce only weak random hits at `-E 10` (0 hits at `E <= 1
 ## Hardening verification
 
 Release tests cover atomic checkpoint resume without overwriting valid outputs, rejection of corrupted or truncated manifests and version drift with non-zero exit codes, and clean removal of temporary checkpoint files (`cargo clippy --all-targets --offline -- -D warnings` clean; `cargo test --release --offline`: 9 unit + 3 CLI resilience integration tests passed).
+
+## Tranche 4 scaling benchmark
+
+Measured on a 128-core Linux x86_64 host (3-run median wall time and peak RSS, CPU-only mode, shared-host load) using six deterministic 1 Mbp ORF-structured synthetic bacterial contigs (GC 35%, 42%, 48%, 55%, 62%, 68%; 6,221 total predicted genes: 1,084 / 1,048 / 1,047 / 1,020 / 1,009 / 1,013) and the GTDB-Tk `r214` `tigrfam.hmm` marker set (152 profiles, `-E 10 --domtblout`).
+
+| Component | Threads | Wall Time (s) | Peak RSS (MiB) | Speedup vs Stock (1t) | Parity |
+| --- | --- | ---: | ---: | ---: | --- |
+| Prodigal `V2.6.3` (stock) | 1t | 8.474 | 142.6 | 1.00x | baseline (`6,221` genes) |
+| `prodigal-fast 0.3.0` | 1t | 2.568 | 92.1 | **3.30x** | Byte-exact `.faa` and `.gff` |
+| `prodigal-fast 0.3.0` | 4t | 1.718 | 89.9 | **4.93x** | Byte-exact `.faa` and `.gff` |
+| `prodigal-fast 0.3.0` | 8t | 1.667 | 87.9 | **5.08x** | Byte-exact `.faa` and `.gff` |
+| `prodigal-fast 0.3.0` | 16t | 1.534 | 87.9 | **5.52x** | Byte-exact `.faa` and `.gff` |
+| HMMER `3.3.2` `hmmsearch` (stock) | 1t | 3.951 | 5.0 | 1.00x | baseline (`2/2` non-comment rows) |
+| HMMER `3.3.2` `hmmsearch` (stock) | 8t | 3.083 | 19.0 | 1.28x | Byte-exact non-comment `--domtblout` (`2/2`) |
+| `hmmer-fast 0.3.0` | 1t | 1.782 | 21.0 | **2.22x** | Byte-exact non-comment `--domtblout` (`2/2`) |
+| `hmmer-fast 0.3.0` | 4t | 0.648 | 19.5 | **6.10x** | Byte-exact non-comment `--domtblout` (`2/2`) |
+| `hmmer-fast 0.3.0` | 8t | 0.523 | 15.8 | **7.55x** (5.89x vs 8t) | Byte-exact non-comment `--domtblout` (`2/2`) |
+| `hmmer-fast 0.3.0` | 16t | 0.442 | 12.4 | **8.94x** (6.98x vs 8t) | Byte-exact non-comment `--domtblout` (`2/2`) |
+
+`prodigal-fast 0.3.0` reaches 5.52x at 16t with 38% lower peak RSS than stock Prodigal, and `hmmer-fast 0.3.0` scales from 2.22x (1t) to 8.94x (16t vs stock 1t; 6.98x vs stock 8t) with exact non-comment `--domtblout` parity across all thread counts.
