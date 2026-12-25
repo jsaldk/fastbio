@@ -4,10 +4,11 @@
 //! bipartitions, and Newick I/O.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use rayon::prelude::*;
 
 use crate::io::{build_name_index, DistanceMatrix, NewickNode};
-use crate::simd::{avg_half_f64, weighted_avg_f64};
+use crate::simd::{avg_half_f64_with_level, detect_simd, weighted_avg_f64_with_level};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AdjEntry {
@@ -63,8 +64,10 @@ pub struct AvgWorkspace {
     /// Scratch buffers for `down_vs_leaf` and `up_vs_leaf` (`E x N`).
     down_vs_leaf: Vec<f64>,
     up_vs_leaf: Vec<f64>,
-    /// Reusable stack for DFS
+    /// Reusable scratch buffers for zero-allocation `recompute()` calls.
     dfs_stack: Vec<(usize, usize, bool)>,
+    parent_edge_for_eid: Vec<usize>,
+    leaf_pos_list: Vec<(usize, usize)>,
 }
 
 impl AvgWorkspace {
@@ -84,6 +87,8 @@ impl AvgWorkspace {
             down_vs_leaf: vec![0.0; e_cnt * n_leaves],
             up_vs_leaf: vec![0.0; e_cnt * n_leaves],
             dfs_stack: Vec::with_capacity(e_cnt * 2),
+            parent_edge_for_eid: vec![usize::MAX; e_cnt],
+            leaf_pos_list: Vec::with_capacity(n_leaves),
         }
     }
 
@@ -128,12 +133,10 @@ impl AvgWorkspace {
         self.child_r.fill(usize::MAX);
         self.parent_pos.fill(usize::MAX);
 
-        // Push root edge
+        let simd = detect_simd();
         let mut timer = 0usize;
-        // Stack holds `(eid, bot_node, parent_pos, is_exit)` -> use local stack of 4-tuples?
-        // Reuse dfs_stack by encoding `is_exit` and setting parent_pos via edge_to_pos[parent_eid]!
+        self.parent_edge_for_eid.fill(usize::MAX);
         self.dfs_stack.push((e_root, root_int, false));
-        let mut parent_edge_for_eid = vec![usize::MAX; e_cnt];
 
         while let Some((eid, bnode, visited)) = self.dfs_stack.pop() {
             if visited {
@@ -147,7 +150,7 @@ impl AvgWorkspace {
             self.pos_to_edge[p] = eid;
             self.bot_node[p] = bnode;
 
-            let pe = parent_edge_for_eid[eid];
+            let pe = self.parent_edge_for_eid[eid];
             if pe != usize::MAX {
                 let pp = self.edge_to_pos[pe];
                 self.parent_pos[p] = pp;
@@ -161,8 +164,8 @@ impl AvgWorkspace {
             self.dfs_stack.push((eid, bnode, true));
             if tree.deg[bnode] == 3 {
                 let (c1, c2) = tree.other_two(bnode, eid);
-                parent_edge_for_eid[c1.edge] = eid;
-                parent_edge_for_eid[c2.edge] = eid;
+                self.parent_edge_for_eid[c1.edge] = eid;
+                self.parent_edge_for_eid[c2.edge] = eid;
                 self.dfs_stack.push((c2.edge, c2.to, false));
                 self.dfs_stack.push((c1.edge, c1.to, false));
             }
@@ -186,10 +189,11 @@ impl AvgWorkspace {
                     let sr = std::slice::from_raw_parts(ptr.add(cr * n), n);
                     let dst = std::slice::from_raw_parts_mut(ptr.add(p * n), n);
                     if balanced {
-                        avg_half_f64(sl, sr, dst);
+                        avg_half_f64_with_level(simd, sl, sr, dst);
                     } else {
                         let tot = self.down_size[p] as f64;
-                        weighted_avg_f64(
+                        weighted_avg_f64_with_level(
+                            simd,
                             sl,
                             sr,
                             self.down_size[cl] as f64 / tot,
@@ -220,11 +224,12 @@ impl AvgWorkspace {
                 let dst_l = std::slice::from_raw_parts_mut(up_ptr.add(cl * n), n);
                 let dst_r = std::slice::from_raw_parts_mut(up_ptr.add(cr * n), n);
                 if balanced {
-                    avg_half_f64(up_p, dn_r, dst_l);
-                    avg_half_f64(up_p, dn_l, dst_r);
+                    avg_half_f64_with_level(simd, up_p, dn_r, dst_l);
+                    avg_half_f64_with_level(simd, up_p, dn_l, dst_r);
                 } else {
                     let tot_l = (sz_up_p + self.down_size[cr]) as f64;
-                    weighted_avg_f64(
+                    weighted_avg_f64_with_level(
+                        simd,
                         up_p,
                         dn_r,
                         sz_up_p as f64 / tot_l,
@@ -232,7 +237,8 @@ impl AvgWorkspace {
                         dst_l,
                     );
                     let tot_r = (sz_up_p + self.down_size[cl]) as f64;
-                    weighted_avg_f64(
+                    weighted_avg_f64_with_level(
+                        simd,
                         up_p,
                         dn_l,
                         sz_up_p as f64 / tot_r,
@@ -245,14 +251,10 @@ impl AvgWorkspace {
 
         // 4, 5, 6: Parallel column-banded (128-col = 1KB aligned bands, zero false sharing!)
         // construction of the full E x E AvgMatrix!
-        //
-        // Every column band `c0..c1` is 100% independent across Step 4 (leaf/root init),
-        // Step 5 (bottom-up internal merges), and Step 6 (top-down descendant merges)!
-        // First build a compact list of leaf positions `(p, leaf_id)` and root row 0.
-        let mut leaf_pos_list: Vec<(usize, usize)> = Vec::with_capacity(n);
+        self.leaf_pos_list.clear();
         for p in 1..e_cnt {
             if self.child_l[p] == usize::MAX {
-                leaf_pos_list.push((p, self.bot_node[p]));
+                self.leaf_pos_list.push((p, self.bot_node[p]));
             }
         }
 
@@ -263,6 +265,7 @@ impl AvgWorkspace {
         let parent_ref = &self.parent_pos;
         let dn_ref = &self.down_vs_leaf;
         let up_ref = &self.up_vs_leaf;
+        let leaf_pos_list_ref = &self.leaf_pos_list;
 
         // Raw pointer wrapper safe for disjoint column-band writes across threads.
         #[derive(Clone, Copy)]
@@ -274,7 +277,7 @@ impl AvgWorkspace {
 
         let base_ptr = SendPtr(self.data.as_mut_ptr());
         let band_size = 128usize; // 128 f64s = 1024 bytes (16 cache lines) -> zero false sharing!
-        let n_bands = (e_cnt + band_size - 1) / band_size;
+        let n_bands = e_cnt.div_ceil(band_size);
 
         let process_band = |band_idx: usize| {
             let c0 = band_idx * band_size;
@@ -282,8 +285,6 @@ impl AvgWorkspace {
             let bp = base_ptr;
             let dptr = bp.0;
 
-            // Step 4: Fill root row 0 and all leaf rows in columns [c0..c1).
-            // Iterate `p2` in outer loop of [c0..c1) so `dn_ref[p2 * n ..]` is read SEQUENTIALLY from L1!
             unsafe {
                 let row0 = dptr;
                 for p2 in c0..c1 {
@@ -291,12 +292,11 @@ impl AvgWorkspace {
                 }
                 for p2 in c0..c1 {
                     let dn_p2 = dn_ref.as_ptr().add(p2 * n);
-                    for &(p_leaf, leaf_id) in &leaf_pos_list {
+                    for &(p_leaf, leaf_id) in leaf_pos_list_ref {
                         *dptr.add(p_leaf * e_cnt + p2) = *dn_p2.add(leaf_id);
                     }
                 }
-                // Fix ancestors of leaves that fall inside [c0..c1) and diagonal
-                for &(p_leaf, leaf_id) in &leaf_pos_list {
+                for &(p_leaf, leaf_id) in leaf_pos_list_ref {
                     let mut a = parent_ref[p_leaf];
                     while a != usize::MAX {
                         if a >= c0 && a < c1 {
@@ -330,10 +330,11 @@ impl AvgWorkspace {
                         let sr = std::slice::from_raw_parts(r_cr.add(c0), len);
                         let dst = std::slice::from_raw_parts_mut(r_p.add(c0), len);
                         if balanced {
-                            avg_half_f64(sl, sr, dst);
+                            avg_half_f64_with_level(simd, sl, sr, dst);
                         } else {
                             let tot = down_size_ref[p] as f64;
-                            weighted_avg_f64(
+                            weighted_avg_f64_with_level(
+                                simd,
                                 sl,
                                 sr,
                                 down_size_ref[cl] as f64 / tot,
@@ -351,10 +352,11 @@ impl AvgWorkspace {
                         let sr = std::slice::from_raw_parts(r_cr.add(r_start), len);
                         let dst = std::slice::from_raw_parts_mut(r_p.add(r_start), len);
                         if balanced {
-                            avg_half_f64(sl, sr, dst);
+                            avg_half_f64_with_level(simd, sl, sr, dst);
                         } else {
                             let tot = down_size_ref[p] as f64;
-                            weighted_avg_f64(
+                            weighted_avg_f64_with_level(
+                                simd,
                                 sl,
                                 sr,
                                 down_size_ref[cl] as f64 / tot,
@@ -389,10 +391,11 @@ impl AvgWorkspace {
                         let sr = std::slice::from_raw_parts(r_cr.add(sl_start), len);
                         let dst = std::slice::from_raw_parts_mut(r_cl.add(sl_start), len);
                         if balanced {
-                            avg_half_f64(sp, sr, dst);
+                            avg_half_f64_with_level(simd, sp, sr, dst);
                         } else {
                             let tot_l = (sz_up_p + down_size_ref[cr]) as f64;
-                            weighted_avg_f64(
+                            weighted_avg_f64_with_level(
+                                simd,
                                 sp,
                                 sr,
                                 sz_up_p as f64 / tot_l,
@@ -410,10 +413,11 @@ impl AvgWorkspace {
                         let sl = std::slice::from_raw_parts(r_cl.add(sr_start), len);
                         let dst = std::slice::from_raw_parts_mut(r_cr.add(sr_start), len);
                         if balanced {
-                            avg_half_f64(sp, sl, dst);
+                            avg_half_f64_with_level(simd, sp, sl, dst);
                         } else {
                             let tot_r = (sz_up_p + down_size_ref[cl]) as f64;
-                            weighted_avg_f64(
+                            weighted_avg_f64_with_level(
+                                simd,
                                 sp,
                                 sl,
                                 sz_up_p as f64 / tot_r,
@@ -872,11 +876,12 @@ impl Tree {
         if n <= 3 {
             return Vec::new();
         }
-        let words = (n + 63) / 64;
+        let words = n.div_ceil(64);
         let e_root = self.adj[0][0].edge;
         let root_int = self.adj[0][0].to;
+        let e_cnt = self.edges.len();
 
-        let mut order: Vec<(usize, usize)> = Vec::with_capacity(self.edges.len());
+        let mut order: Vec<(usize, usize)> = Vec::with_capacity(e_cnt);
         let mut stack: Vec<(usize, usize)> = vec![(e_root, root_int)];
         while let Some((e, node)) = stack.pop() {
             order.push((e, node));
@@ -887,19 +892,22 @@ impl Tree {
             }
         }
 
-        let mut bitsets: Vec<Vec<u64>> = vec![vec![0u64; words]; self.edges.len()];
+        let mut bitsets: Vec<u64> = vec![0u64; e_cnt * words];
         let mut res = Vec::with_capacity(n.saturating_sub(3));
 
         for &(e, node) in order.iter().rev() {
+            let e_off = e * words;
             if self.deg[node] == 1 {
-                bitsets[e][node >> 6] |= 1u64 << (node & 63);
+                bitsets[e_off + (node >> 6)] |= 1u64 << (node & 63);
             } else {
                 let (c1, c2) = self.other_two(node, e);
+                let c1_off = c1.edge * words;
+                let c2_off = c2.edge * words;
                 for w in 0..words {
-                    bitsets[e][w] = bitsets[c1.edge][w] | bitsets[c2.edge][w];
+                    bitsets[e_off + w] = bitsets[c1_off + w] | bitsets[c2_off + w];
                 }
                 if e != e_root {
-                    res.push((e, bitsets[e].clone()));
+                    res.push((e, bitsets[e_off..e_off + words].to_vec()));
                 }
             }
         }
@@ -909,8 +917,13 @@ impl Tree {
     pub fn to_newick(&self, precision: usize, abs_bl_for_boot: bool) -> String {
         let mut out = String::with_capacity(self.n_leaves * 24);
         if self.n_leaves == 2 {
-            let bl = fmt_bl(self.edges[0].length, precision, abs_bl_for_boot);
-            out.push_str(&format!("({}:0,{}:{});", self.names[0], self.names[1], bl));
+            out.push('(');
+            out.push_str(&self.names[0]);
+            out.push_str(":0,");
+            out.push_str(&self.names[1]);
+            out.push(':');
+            write_fmt_bl(&mut out, self.edges[0].length, precision, abs_bl_for_boot);
+            out.push_str(");");
             return out;
         }
 
@@ -925,7 +938,7 @@ impl Tree {
         out.push(',');
         out.push_str(&self.names[0]);
         out.push(':');
-        out.push_str(&fmt_bl(self.edges[e0].length, precision, abs_bl_for_boot));
+        write_fmt_bl(&mut out, self.edges[e0].length, precision, abs_bl_for_boot);
         out.push_str(");");
         out
     }
@@ -948,15 +961,11 @@ impl Tree {
             self.write_subtree(c2.to, c2.edge, precision, abs_bl_for_boot, out);
             out.push(')');
             if let Some(sup) = self.edges[in_edge].support {
-                out.push_str(&sup.to_string());
+                let _ = write!(out, "{}", sup);
             }
         }
         out.push(':');
-        out.push_str(&fmt_bl(
-            self.edges[in_edge].length,
-            precision,
-            abs_bl_for_boot,
-        ));
+        write_fmt_bl(out, self.edges[in_edge].length, precision, abs_bl_for_boot);
     }
 
     pub fn from_newick(root: &NewickNode, names: &[String]) -> Result<Self, String> {
@@ -1091,8 +1100,8 @@ impl Tree {
         }
 
         let mut remap = vec![usize::MAX; raw_adj.len()];
-        for i in 0..n {
-            remap[i] = i;
+        for (i, slot) in remap.iter_mut().enumerate().take(n) {
+            *slot = i;
         }
         let mut cur_id = n;
         for i in n..raw_adj.len() {
@@ -1153,10 +1162,10 @@ fn collect_newick_leaves(
 }
 
 #[inline]
-fn fmt_bl(val: f64, precision: usize, abs_val: bool) -> String {
+fn write_fmt_bl(out: &mut String, val: f64, precision: usize, abs_val: bool) {
     let mut v = if abs_val { val.abs() } else { val };
     if v.abs() < 1e-15 {
         v = 0.0;
     }
-    format!("{:.*}", precision, v)
+    let _ = write!(out, "{:.*}", precision, v);
 }

@@ -225,11 +225,15 @@ pub enum CliAction {
 }
 
 pub fn version_string() -> &'static str {
-    "fastme-fast 0.1.0 (FastME 2.1.5 compatible)"
+    concat!("fastme-fast ", env!("CARGO_PKG_VERSION"), " (FastME 2.1.5 compatible)")
 }
 
 pub fn help_string() -> &'static str {
-    r#"fastme-fast 0.1.0 (FastME 2.1.5 compatible)
+    concat!(
+        "fastme-fast ",
+        env!("CARGO_PKG_VERSION"),
+        " (FastME 2.1.5 compatible)",
+        r#"
 
 SYNOPSIS
 	fastme-fast -i input_file [-u user_tree]
@@ -264,7 +268,8 @@ OPTIONS
 	-v, --verbose=LEVEL         Verbose level [0-3] (default: 0)
 	-V, --version               Print version
 	-h, --help                  Print this help
-"#
+"#,
+    )
 }
 
 fn is_dna_model_token(s: &str) -> bool {

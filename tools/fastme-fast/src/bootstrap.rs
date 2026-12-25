@@ -10,10 +10,12 @@ use crate::builders::{
     build_bionj, build_nj, build_taxadd_balme, build_taxadd_olsme, build_unj,
 };
 use crate::cli::{BranchMode, DataType, NniMode, Options, TreeMethod};
-use crate::dna_dist::{compute_dna_from_packed, PackedDna};
+use crate::dna_dist::{compute_dna_from_packed_into, PackedDna, PreEncodedDna};
 use crate::io::{Alignment, DistanceMatrix};
 use crate::nni::run_nni;
-use crate::prot_dist::{compute_protein_from_encoded, EncodedProtein};
+use crate::prot_dist::{
+    compute_protein_from_encoded_into, EncodedProtein, PreEncodedProtein,
+};
 use crate::spr::run_spr_balme;
 use crate::tree::Tree;
 
@@ -175,67 +177,126 @@ pub fn run_bootstrap(
 
     let n_base = base_cols.len().max(1);
     let precision = opts.precision;
+    let sample_len = if base_cols.is_empty() { raw_len } else { n_base };
 
-    // Run each replicate independently in parallel with deterministic seed mixing
-    let rep_results: Vec<(String, Vec<Vec<u64>>)> = (0..n_reps)
-        .into_par_iter()
-        .map(|rep_idx| {
-            let rep_seed = opts
-                .seed
-                .wrapping_mul(0x517cc1b727220a95)
-                .wrapping_add((rep_idx as u64).wrapping_add(1).wrapping_mul(0x9e3779b97f4a7c15));
-            let mut rng = SplitMix64::new(rep_seed);
-            let mut sampled_cols = Vec::with_capacity(n_base);
-            if base_cols.is_empty() {
-                for _ in 0..raw_len {
-                    sampled_cols.push(rng.next_usize(raw_len));
-                }
-            } else {
-                for _ in 0..n_base {
-                    sampled_cols.push(base_cols[rng.next_usize(n_base)]);
-                }
-            }
-
-            // Build distance matrix for this replicate (sequential inside each Rayon worker!)
-            let dm = match opts.data_type {
-                DataType::Dna(model) => {
-                    let packed = PackedDna::from_alignment_cols(aln, &sampled_cols);
-                    compute_dna_from_packed(&aln.names, &packed, model, opts.gamma_alpha, false)
-                }
-                DataType::Protein(model) => {
-                    let enc = EncodedProtein::from_alignment_cols(aln, &sampled_cols);
-                    compute_protein_from_encoded(
-                        &aln.names,
-                        &enc,
-                        model,
-                        opts.gamma_alpha,
-                        opts.empirical_freqs,
-                        false,
-                    )
-                }
-                DataType::Matrix => unreachable!(),
-            };
-
-            let (rep_tree, _) = infer_tree_from_matrix(&dm, opts, user_tree);
-            let nwk = rep_tree.to_newick(precision, false);
-            let bips: Vec<Vec<u64>> = rep_tree
-                .internal_bipartitions()
-                .into_iter()
-                .map(|(_, bs)| bs)
-                .collect();
-            (nwk, bips)
-        })
-        .collect();
-
-    // Count bipartition frequencies across replicates
-    let mut bip_counts: HashMap<Vec<u64>, usize> = HashMap::new();
-    let mut boot_newicks = Vec::with_capacity(n_reps);
-    for (nwk, bips) in rep_results {
-        boot_newicks.push(nwk);
-        for bs in bips {
-            *bip_counts.entry(bs).or_insert(0) += 1;
-        }
+    // Pre-encode alignment once so replicates reuse lookup tables without ASCII re-decoding.
+    enum PreEncoded {
+        Dna(PreEncodedDna, crate::cli::DnaModel),
+        Protein(PreEncodedProtein, crate::cli::ProteinModel),
     }
+    let pre = match opts.data_type {
+        DataType::Dna(model) => PreEncoded::Dna(PreEncodedDna::from_alignment(aln), model),
+        DataType::Protein(model) => {
+            PreEncoded::Protein(PreEncodedProtein::from_alignment(aln), model)
+        }
+        DataType::Matrix => unreachable!(),
+    };
+
+    struct BootScratch {
+        sampled_cols: Vec<usize>,
+        packed_dna: PackedDna,
+        enc_prot: EncodedProtein,
+        dm: DistanceMatrix,
+    }
+
+    // Run each replicate independently in parallel with deterministic seed mixing,
+    // per-thread reusable buffers, and streaming bipartition count folding to keep RSS low.
+    let (mut indexed_newicks, bip_counts): (Vec<(usize, String)>, HashMap<Vec<u64>, usize>) =
+        (0..n_reps)
+            .into_par_iter()
+            .fold(
+                || {
+                    (
+                        BootScratch {
+                            sampled_cols: Vec::with_capacity(sample_len),
+                            packed_dna: match &pre {
+                                PreEncoded::Dna(_, _) => PackedDna::new(n_taxa, sample_len),
+                                PreEncoded::Protein(_, _) => PackedDna::new(0, 0),
+                            },
+                            enc_prot: match &pre {
+                                PreEncoded::Dna(_, _) => EncodedProtein::new(0, 0),
+                                PreEncoded::Protein(_, _) => EncodedProtein::new(n_taxa, sample_len),
+                            },
+                            dm: DistanceMatrix {
+                                names: aln.names.clone(),
+                                data: vec![0.0f64; n_taxa * n_taxa],
+                            },
+                        },
+                        Vec::<(usize, String)>::new(),
+                        HashMap::<Vec<u64>, usize>::new(),
+                    )
+                },
+                |(mut scratch, mut nwks, mut counts), rep_idx| {
+                    let rep_seed = opts
+                        .seed
+                        .wrapping_mul(0x517cc1b727220a95)
+                        .wrapping_add(
+                            (rep_idx as u64)
+                                .wrapping_add(1)
+                                .wrapping_mul(0x9e3779b97f4a7c15),
+                        );
+                    let mut rng = SplitMix64::new(rep_seed);
+                    scratch.sampled_cols.clear();
+                    if base_cols.is_empty() {
+                        for _ in 0..raw_len {
+                            scratch.sampled_cols.push(rng.next_usize(raw_len));
+                        }
+                    } else {
+                        for _ in 0..n_base {
+                            scratch.sampled_cols.push(base_cols[rng.next_usize(n_base)]);
+                        }
+                    }
+
+                    match &pre {
+                        PreEncoded::Dna(pre_dna, model) => {
+                            scratch
+                                .packed_dna
+                                .fill_from_preencoded_cols(pre_dna, &scratch.sampled_cols);
+                            compute_dna_from_packed_into(
+                                &scratch.packed_dna,
+                                *model,
+                                opts.gamma_alpha,
+                                false,
+                                &mut scratch.dm.data,
+                            );
+                        }
+                        PreEncoded::Protein(pre_prot, model) => {
+                            scratch
+                                .enc_prot
+                                .fill_from_preencoded_cols(pre_prot, &scratch.sampled_cols);
+                            compute_protein_from_encoded_into(
+                                &scratch.enc_prot,
+                                *model,
+                                opts.gamma_alpha,
+                                opts.empirical_freqs,
+                                false,
+                                &mut scratch.dm.data,
+                            );
+                        }
+                    }
+
+                    let (rep_tree, _) = infer_tree_from_matrix(&scratch.dm, opts, user_tree);
+                    nwks.push((rep_idx, rep_tree.to_newick(precision, false)));
+                    for (_, bs) in rep_tree.internal_bipartitions() {
+                        *counts.entry(bs).or_insert(0) += 1;
+                    }
+                    (scratch, nwks, counts)
+                },
+            )
+            .map(|(_, nwks, counts)| (nwks, counts))
+            .reduce(
+                || (Vec::new(), HashMap::new()),
+                |(mut n1, mut c1), (mut n2, c2)| {
+                    n1.append(&mut n2);
+                    for (k, v) in c2 {
+                        *c1.entry(k).or_insert(0) += v;
+                    }
+                    (n1, c1)
+                },
+            );
+
+    indexed_newicks.sort_unstable_by_key(|(idx, _)| *idx);
+    let boot_newicks: Vec<String> = indexed_newicks.into_iter().map(|(_, s)| s).collect();
 
     // Map support counts onto internal edges of main_tree
     let main_bips = main_tree.internal_bipartitions();

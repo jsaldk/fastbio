@@ -41,11 +41,9 @@ fn main() {
     match action {
         CliAction::PrintHelp => {
             print!("{}", help_string());
-            return;
         }
         CliAction::PrintVersion => {
             println!("{}", version_string());
-            return;
         }
         CliAction::Run(opts) => {
             if let Err(msg) = run(opts) {
@@ -303,8 +301,7 @@ TaxE  0.5 0.45 0.4 0.3 0.0
                     }
                 }
             }
-            for j in (i + 1)..n {
-                let p_ij = dist[j];
+            for (j, &p_ij) in dist.iter().enumerate().take(n).skip(i + 1) {
                 total += 2.0f64.powi(1 - p_ij) * dm.get(i, j);
             }
         }

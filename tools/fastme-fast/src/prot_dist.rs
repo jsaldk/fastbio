@@ -9,38 +9,58 @@ use rayon::prelude::*;
 use crate::cli::ProteinModel;
 use crate::io::{Alignment, DistanceMatrix};
 use crate::prot_models::{build_protein_eigen_model, ProteinEigenModel, BLOSUM62, PAIR_INDEX};
-use crate::simd::{dot20_single, dot20_triple};
+use crate::simd::{detect_simd, protein_nll_derivs_batch, protein_nll_only_batch, SimdLevel};
 
 const MAX_DIST: f64 = 20.0;
 const ML_MAX_T: f64 = 20.0;
 const SCOREDIST_C: f64 = 1.3370;
 
+const AA_LUT: [u8; 256] = {
+    let mut t = [255u8; 256];
+    let pairs = [
+        (b'A', 0), (b'a', 0), (b'R', 1), (b'r', 1), (b'N', 2), (b'n', 2), (b'D', 3), (b'd', 3),
+        (b'C', 4), (b'c', 4), (b'Q', 5), (b'q', 5), (b'E', 6), (b'e', 6), (b'G', 7), (b'g', 7),
+        (b'H', 8), (b'h', 8), (b'I', 9), (b'i', 9), (b'L', 10), (b'l', 10), (b'K', 11), (b'k', 11),
+        (b'M', 12), (b'm', 12), (b'F', 13), (b'f', 13), (b'P', 14), (b'p', 14), (b'S', 15), (b's', 15),
+        (b'T', 16), (b't', 16), (b'W', 17), (b'w', 17), (b'Y', 18), (b'y', 18), (b'V', 19), (b'v', 19),
+    ];
+    let mut i = 0;
+    while i < pairs.len() {
+        t[pairs[i].0 as usize] = pairs[i].1;
+        i += 1;
+    }
+    t
+};
+
 /// Encode ASCII amino acid to `0..20` in `A R N D C Q E G H I L K M F P S T W Y V` order,
 /// or `255` for gaps / unknown (`-`, `X`, `?`, `*`, `B`, `Z`, `J`, `O`, `U`).
 #[inline]
 pub fn encode_aa_byte(b: u8) -> u8 {
-    match b {
-        b'A' | b'a' => 0,
-        b'R' | b'r' => 1,
-        b'N' | b'n' => 2,
-        b'D' | b'd' => 3,
-        b'C' | b'c' => 4,
-        b'Q' | b'q' => 5,
-        b'E' | b'e' => 6,
-        b'G' | b'g' => 7,
-        b'H' | b'h' => 8,
-        b'I' | b'i' => 9,
-        b'L' | b'l' => 10,
-        b'K' | b'k' => 11,
-        b'M' | b'm' => 12,
-        b'F' | b'f' => 13,
-        b'P' | b'p' => 14,
-        b'S' | b's' => 15,
-        b'T' | b't' => 16,
-        b'W' | b'w' => 17,
-        b'Y' | b'y' => 18,
-        b'V' | b'v' => 19,
-        _ => 255,
+    AA_LUT[b as usize]
+}
+
+/// Pre-encoded protein alignment so bootstrap avoids repeated ASCII decoding.
+pub struct PreEncodedProtein {
+    pub n_taxa: usize,
+    pub n_sites: usize,
+    pub seqs: Vec<u8>,
+}
+
+impl PreEncodedProtein {
+    pub fn from_alignment(aln: &Alignment) -> Self {
+        let n_taxa = aln.n_taxa();
+        let n_sites = aln.seq_len;
+        let mut seqs = Vec::with_capacity(n_taxa * n_sites);
+        for t in 0..n_taxa {
+            for &b in &aln.seqs[t] {
+                seqs.push(AA_LUT[b as usize]);
+            }
+        }
+        PreEncodedProtein {
+            n_taxa,
+            n_sites,
+            seqs,
+        }
     }
 }
 
@@ -59,6 +79,17 @@ pub struct EncodedProtein {
 }
 
 impl EncodedProtein {
+    pub fn new(n_taxa: usize, n_sites: usize) -> Self {
+        EncodedProtein {
+            n_taxa,
+            n_sites,
+            seqs: vec![255u8; n_taxa * n_sites],
+            empirical_pi: [0.05f64; 20],
+            f81_pi: [0.05f64; 20],
+            blosum62_random_expected: 0.0,
+        }
+    }
+
     pub fn from_alignment(aln: &Alignment, remove_gap: bool) -> Self {
         let n_taxa = aln.n_taxa();
         let raw_len = aln.seq_len;
@@ -69,21 +100,32 @@ impl EncodedProtein {
         } else {
             (0..raw_len).collect()
         };
-        Self::from_alignment_cols(aln, &kept_cols)
+        let pre = PreEncodedProtein::from_alignment(aln);
+        let mut out = EncodedProtein::new(n_taxa, kept_cols.len());
+        out.fill_from_preencoded_cols(&pre, &kept_cols);
+        out
     }
 
-    pub fn from_alignment_cols(aln: &Alignment, cols: &[usize]) -> Self {
-        let n_taxa = aln.n_taxa();
+    pub fn fill_from_preencoded_cols(&mut self, pre: &PreEncodedProtein, cols: &[usize]) {
+        let n_taxa = pre.n_taxa;
         let n_sites = cols.len();
-        let mut seqs = vec![255u8; n_taxa * n_sites];
+        let raw_len = pre.n_sites;
+        let needed = n_taxa * n_sites;
+        self.n_taxa = n_taxa;
+        self.n_sites = n_sites;
+        if self.seqs.len() != needed {
+            self.seqs.resize(needed, 255);
+        }
+
         let mut counts = [0u64; 20];
         let mut n_gap = 0u64;
 
         for t in 0..n_taxa {
-            let src = &aln.seqs[t];
-            let dst = &mut seqs[t * n_sites..(t + 1) * n_sites];
+            let src = &pre.seqs[t * raw_len..(t + 1) * raw_len];
+            let dst = &mut self.seqs[t * n_sites..(t + 1) * n_sites];
             for (k, &col) in cols.iter().enumerate() {
-                let c = encode_aa_byte(src[col]);
+                // SAFETY: col < raw_len by caller construction.
+                let c = unsafe { *src.get_unchecked(col) };
                 dst[k] = c;
                 if c < 20 {
                     counts[c as usize] += 1;
@@ -94,38 +136,31 @@ impl EncodedProtein {
         }
 
         let total_cells = (n_taxa * n_sites) as f64;
-        let mut empirical_pi = [0.05f64; 20];
-        let mut f81_pi = [0.05f64; 20];
+        self.empirical_pi = [0.05f64; 20];
+        self.f81_pi = [0.05f64; 20];
         if total_cells > 0.0 {
             let inv = 1.0 / total_cells;
             let gap_share = (n_gap as f64) * 0.05;
             for a in 0..20 {
-                empirical_pi[a] = ((counts[a] as f64) + gap_share) * inv;
-                f81_pi[a] = (counts[a] as f64) * inv;
+                self.empirical_pi[a] = ((counts[a] as f64) + gap_share) * inv;
+                self.f81_pi[a] = (counts[a] as f64) * inv;
             }
         }
 
         let mut s0 = 0.0;
-        for a in 0..20 {
-            for b in 0..20 {
-                s0 += empirical_pi[a] * empirical_pi[b] * (BLOSUM62[a][b] as f64);
+        for (a, row) in BLOSUM62.iter().enumerate() {
+            for (b, &score) in row.iter().enumerate() {
+                s0 += self.empirical_pi[a] * self.empirical_pi[b] * (score as f64);
             }
         }
-
-        EncodedProtein {
-            n_taxa,
-            n_sites,
-            seqs,
-            empirical_pi,
-            f81_pi,
-            blosum62_random_expected: s0,
-        }
+        self.blosum62_random_expected = s0;
     }
 }
 
-/// Evaluate `(nll, d1, d2)` for negative log-likelihood `-L(t)` using AVX2 FMA dot20.
+/// Evaluate `(nll, d1, d2)` for negative log-likelihood `-L(t)` using register-resident AVX2 FMA.
 #[inline]
 fn eval_nll_derivs(
+    simd: SimdLevel,
     t: f64,
     active_pairs: &[(u16, f64)],
     eigen: &ProteinEigenModel,
@@ -164,26 +199,12 @@ fn eval_nll_derivs(
         }
     }
 
-    let mut ll = 0.0;
-    let mut d1 = 0.0;
-    let mut d2 = 0.0;
-    for &(pidx, cnt) in active_pairs {
-        let w = &eigen.weights[pidx as usize];
-        let (p, dp, d2p) = dot20_triple(w, &e, &de, &d2e);
-        if p <= 1e-300 {
-            return (1e300, 0.0, 0.0);
-        }
-        let inv_p = 1.0 / p;
-        let r = dp * inv_p;
-        ll += cnt * p.ln();
-        d1 += cnt * r;
-        d2 += cnt * (d2p * inv_p - r * r);
-    }
-    (-ll, -d1, -d2)
+    protein_nll_derivs_batch(simd, &eigen.weights, active_pairs, &e, &de, &d2e)
 }
 
 #[inline]
 fn eval_nll_only(
+    simd: SimdLevel,
     t: f64,
     active_pairs: &[(u16, f64)],
     eigen: &ProteinEigenModel,
@@ -208,19 +229,12 @@ fn eval_nll_only(
         }
     }
 
-    let mut ll = 0.0;
-    for &(pidx, cnt) in active_pairs {
-        let p = dot20_single(&eigen.weights[pidx as usize], &e);
-        if p <= 1e-300 {
-            return 1e300;
-        }
-        ll += cnt * p.ln();
-    }
-    -ll
+    protein_nll_only_batch(simd, &eigen.weights, active_pairs, &e)
 }
 
 /// Fast analytical Newton-Raphson with bracketed Brent safeguard to `1e-10`.
 fn optimize_ml_distance(
+    simd: SimdLevel,
     active_pairs: &[(u16, f64)],
     p_diff: f64,
     eigen: &ProteinEigenModel,
@@ -238,10 +252,10 @@ fn optimize_ml_distance(
     };
     t = t.clamp(1e-7, ML_MAX_T - 1e-3);
 
-    // Damped Newton-Raphson: typically converges in 3-5 iterations!
+    // Damped Newton-Raphson: typically converges in 3-5 iterations.
     let mut converged = false;
     for _ in 0..16 {
-        let (f, g, h) = eval_nll_derivs(t, active_pairs, eigen, gamma_alpha);
+        let (f, g, h) = eval_nll_derivs(simd, t, active_pairs, eigen, gamma_alpha);
         if !f.is_finite() || !g.is_finite() || !h.is_finite() {
             break;
         }
@@ -251,7 +265,6 @@ fn optimize_ml_distance(
         }
         if h > 1e-14 {
             let mut step = -g / h;
-            // Clamp step to stay in valid domain
             if t + step <= 1e-10 {
                 step = 0.5 * (1e-10 - t);
             } else if t + step >= ML_MAX_T {
@@ -261,7 +274,7 @@ fn optimize_ml_distance(
             let mut accepted = false;
             for _ in 0..8 {
                 let tn = t + alpha_ls * step;
-                let fn_val = eval_nll_only(tn, active_pairs, eigen, gamma_alpha);
+                let fn_val = eval_nll_only(simd, tn, active_pairs, eigen, gamma_alpha);
                 if fn_val <= f + 1e-14 {
                     t = tn;
                     accepted = true;
@@ -273,8 +286,7 @@ fn optimize_ml_distance(
                 break;
             }
             if (alpha_ls * step).abs() < 1e-10 * (1.0 + t) {
-                // Verify gradient is near zero or at boundary
-                let (_, g_chk, _) = eval_nll_derivs(t, active_pairs, eigen, gamma_alpha);
+                let (_, g_chk, _) = eval_nll_derivs(simd, t, active_pairs, eigen, gamma_alpha);
                 if g_chk.abs() < 1e-7 || t <= 1e-9 || t >= ML_MAX_T - 1e-6 {
                     converged = true;
                     break;
@@ -286,15 +298,13 @@ fn optimize_ml_distance(
     }
 
     if converged {
-        // Check if boundary t = 0 is strictly better
-        let f_cur = eval_nll_only(t, active_pairs, eigen, gamma_alpha);
-        let f_zero = eval_nll_only(1e-12, active_pairs, eigen, gamma_alpha);
+        let f_cur = eval_nll_only(simd, t, active_pairs, eigen, gamma_alpha);
+        let f_zero = eval_nll_only(simd, 1e-12, active_pairs, eigen, gamma_alpha);
         return if f_zero < f_cur { 0.0 } else { t };
     }
 
-    // Fallback: guaranteed Brent minimization on [1e-10, ML_MAX_T]
     brent_min(1e-10, ML_MAX_T, 1e-10, |x| {
-        eval_nll_only(x, active_pairs, eigen, gamma_alpha)
+        eval_nll_only(simd, x, active_pairs, eigen, gamma_alpha)
     })
 }
 
@@ -383,7 +393,9 @@ fn brent_min<F: Fn(f64) -> f64>(mut a: f64, mut b: f64, tol: f64, f: F) -> f64 {
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn compute_protein_pair_dist(
+    simd: SimdLevel,
     enc: &EncodedProtein,
     i: usize,
     j: usize,
@@ -490,15 +502,19 @@ fn compute_protein_pair_dist(
             let mut valid = 0u32;
             let mut diff = 0u32;
             for k in 0..l {
-                let a = s1[k];
-                let b = s2[k];
+                // SAFETY: s1 and s2 both have length l.
+                let a = unsafe { *s1.get_unchecked(k) };
+                let b = unsafe { *s2.get_unchecked(k) };
                 if a < 20 && b < 20 {
                     valid += 1;
                     if a != b {
                         diff += 1;
                     }
-                    let pidx = PAIR_INDEX[(a as usize) * 20 + (b as usize)] as usize;
-                    pair_buf[pidx] += 1;
+                    // SAFETY: a < 20 && b < 20 so a*20+b < 400 and pidx < 210.
+                    unsafe {
+                        let pidx = *PAIR_INDEX.get_unchecked((a as usize) * 20 + (b as usize)) as usize;
+                        *pair_buf.get_unchecked_mut(pidx) += 1;
+                    }
                 }
             }
             if valid == 0 {
@@ -514,7 +530,7 @@ fn compute_protein_pair_dist(
                 }
             }
             let p_diff = (diff as f64) / (valid as f64);
-            optimize_ml_distance(active_buf, p_diff, eigen, gamma_alpha)
+            optimize_ml_distance(simd, active_buf, p_diff, eigen, gamma_alpha)
         }
     }
 }
@@ -549,6 +565,32 @@ pub fn compute_protein_from_encoded(
     parallel: bool,
 ) -> DistanceMatrix {
     let n = enc.n_taxa;
+    let mut data = vec![0.0f64; n * n];
+    compute_protein_from_encoded_into(
+        enc,
+        model,
+        gamma_alpha,
+        empirical_freqs,
+        parallel,
+        &mut data,
+    );
+    DistanceMatrix {
+        names: names.to_vec(),
+        data,
+    }
+}
+
+pub fn compute_protein_from_encoded_into(
+    enc: &EncodedProtein,
+    model: ProteinModel,
+    gamma_alpha: Option<f64>,
+    empirical_freqs: bool,
+    parallel: bool,
+    data: &mut [f64],
+) {
+    let n = enc.n_taxa;
+    debug_assert_eq!(data.len(), n * n);
+    let simd = detect_simd();
     let eigen = build_protein_eigen_model(
         model,
         if empirical_freqs {
@@ -560,44 +602,48 @@ pub fn compute_protein_from_encoded(
     let pi_sq: f64 = enc.f81_pi.iter().map(|&x| x * x).sum();
     let f81_b = (1.0 - pi_sq).max(1e-6);
 
-    let mut data = vec![0.0f64; n * n];
-
     if parallel && n >= 16 {
-        let upper_rows: Vec<Vec<f64>> = (0..n)
-            .into_par_iter()
-            .map(|i| {
-                let mut pair_buf = [0u32; 210];
-                let mut active_buf = Vec::with_capacity(64);
-                let mut row = Vec::with_capacity(n - 1 - i);
-                for j in (i + 1)..n {
-                    row.push(compute_protein_pair_dist(
-                        enc,
-                        i,
-                        j,
-                        model,
-                        eigen.as_ref(),
-                        gamma_alpha,
-                        f81_b,
-                        &mut pair_buf,
-                        &mut active_buf,
-                    ));
+        #[derive(Clone, Copy)]
+        struct SendPtr(*mut f64);
+        // SAFETY: Each row `i` only writes to disjoint cells `(i, j)` and `(j, i)` for `j > i`.
+        unsafe impl Send for SendPtr {}
+        unsafe impl Sync for SendPtr {}
+
+        let ptr = SendPtr(data.as_mut_ptr());
+        (0..n).into_par_iter().for_each_init(
+            || ([0u32; 210], Vec::with_capacity(64)),
+            |(pair_buf, active_buf), i| {
+                let p = ptr;
+                let base = p.0;
+                unsafe {
+                    *base.add(i * n + i) = 0.0;
+                    for j in (i + 1)..n {
+                        let d = compute_protein_pair_dist(
+                            simd,
+                            enc,
+                            i,
+                            j,
+                            model,
+                            eigen.as_ref(),
+                            gamma_alpha,
+                            f81_b,
+                            pair_buf,
+                            active_buf,
+                        );
+                        *base.add(i * n + j) = d;
+                        *base.add(j * n + i) = d;
+                    }
                 }
-                row
-            })
-            .collect();
-        for (i, row) in upper_rows.into_iter().enumerate() {
-            for (k, d) in row.into_iter().enumerate() {
-                let j = i + 1 + k;
-                data[i * n + j] = d;
-                data[j * n + i] = d;
-            }
-        }
+            },
+        );
     } else {
         let mut pair_buf = [0u32; 210];
         let mut active_buf = Vec::with_capacity(64);
         for i in 0..n {
+            data[i * n + i] = 0.0;
             for j in (i + 1)..n {
                 let d = compute_protein_pair_dist(
+                    simd,
                     enc,
                     i,
                     j,
@@ -612,10 +658,5 @@ pub fn compute_protein_from_encoded(
                 data[j * n + i] = d;
             }
         }
-    }
-
-    DistanceMatrix {
-        names: names.to_vec(),
-        data,
     }
 }

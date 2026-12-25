@@ -17,6 +17,27 @@ Clean-room pure-Rust + AVX-512/AVX2 SIMD + Rayon drop-in replacement for **FastM
 
 ## Performance (CPU — AMD EPYC 7452, median of 3 runs)
 
+### `v0.2.0` vs `v0.1.0` (exact byte-identical MD5 parity across all 21 workloads)
+
+| Workload | `v0.1.0` | `v0.2.0` | Speedup | Peak RSS (`v0.1.0` -> `v0.2.0`) |
+|---|---:|---:|---:|---:|
+| 500 taxa NJ (1t) | 0.084 s | 0.068 s | **1.24x** | 7.0 -> 7.0 MB |
+| 500 taxa BioNJ + NNI (1t) | 0.403 s | 0.121 s | **3.34x** | 20.4 -> 20.2 MB |
+| 500 taxa BioNJ + SPR (1t) | 1.460 s | 1.391 s | 1.05x | 20.4 -> 20.4 MB |
+| 1,000 taxa BioNJ (16t) | 0.136 s | 0.117 s | **1.16x** | 26.0 -> 26.0 MB |
+| 1,000 taxa BioNJ + SPR (16t) | 4.712 s | 4.226 s | **1.11x** | 71.5 -> 68.2 MB |
+| 2,000 taxa BioNJ (1t) | 1.216 s | 1.137 s | 1.07x | 128.0 -> 128.0 MB |
+| 2,000 taxa BioNJ (16t) | 0.754 s | 0.428 s | **1.76x** | 120.0 -> 121.0 MB |
+| DNA 500 x 1,000 bp F84 + BioNJ + SPR (16t) | 0.890 s | 0.765 s | **1.16x** | 15.4 -> 15.8 MB |
+| DNA 500 x 1,000 bp F84 + Boot 100 (1t) | 3.982 s | 3.056 s | **1.30x** | 18.4 -> 13.7 MB |
+| DNA 500 x 1,000 bp F84 + Boot 100 (8t) | 0.650 s | 0.553 s | **1.18x** | 65.3 -> 67.5 MB |
+| Protein 300 x 300 aa LG+G + BioNJ + SPR (1t) | 2.498 s | 2.204 s | **1.13x** | 9.0 -> 8.0 MB |
+| Protein 300 x 300 aa LG+G + BioNJ + SPR (16t) | 0.501 s | 0.447 s | **1.12x** | 4.7 -> 4.7 MB |
+| Protein 300 x 300 aa WAG + Boot 50 (8t) | 10.705 s | 8.996 s | **1.19x** | 17.9 -> 21.0 MB |
+| Protein 300 x 300 aa WAG + Boot 50 (16t) | 6.228 s | 5.189 s | **1.20x** | 31.6 -> 34.8 MB |
+
+### `fastme-fast` vs Stock FastME 2.1.5 (initial release reference)
+
 | Workload | Stock FastME 2.1.5 | `fastme-fast` (1t) | `fastme-fast` (16t) | Speedup (1t / 16t) | Peak RSS (Stock -> Fast 16t) |
 |---|---:|---:|---:|---:|---:|
 | 500 taxa BioNJ | 0.428 s | 0.103 s | 0.054 s | 4.1x / **7.9x** | 26.0 MB -> 7.0 MB |

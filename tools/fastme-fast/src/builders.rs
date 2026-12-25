@@ -8,7 +8,7 @@
 use rayon::prelude::*;
 
 use crate::io::DistanceMatrix;
-use crate::simd::nj_row_min_f64;
+use crate::simd::{detect_simd, nj_row_min_f64_with_level};
 use crate::tree::{AdjEntry, Tree};
 
 /// Build a BioNJ tree (Gascuel 1997) using flat row-major contiguous active matrices
@@ -59,8 +59,8 @@ fn build_nj_family(dm: &DistanceMatrix, kind: NjKind) -> Tree {
     for i in 0..n {
         let mut s = 0.0;
         let row = &d[i * n..(i + 1) * n];
-        for j in 0..n {
-            s += row[j];
+        for &val in row {
+            s += val;
         }
         r_sum[i] = s;
         if kind == NjKind::BioNj {
@@ -68,6 +68,7 @@ fn build_nj_family(dm: &DistanceMatrix, kind: NjKind) -> Tree {
         }
     }
 
+    let simd = detect_simd();
     let mut r_scaled = vec![0.0f64; n];
     let mut node_id: Vec<usize> = (0..n).collect();
     let mut cluster_size: Vec<usize> = vec![1; n];
@@ -81,15 +82,16 @@ fn build_nj_family(dm: &DistanceMatrix, kind: NjKind) -> Tree {
         }
 
         // Find (best_a, best_b) minimizing d[i,j] - r_scaled[i] - r_scaled[j] = Q[i,j]/(m-2).
-        // Parallelized with Rayon for large m with exact deterministic `(val, a, b)` reduction!
+        // Parallelized with Rayon for large m with exact deterministic `(val, a, b)` reduction.
         let (best_a, best_b) = if m >= 192 {
             let d_ref = &d;
             let rs_ref = &r_scaled[..m];
             let (_, ba, bb) = (0..(m - 1))
                 .into_par_iter()
+                .with_min_len(16)
                 .map(|i| {
                     let row = &d_ref[i * n..i * n + m];
-                    let (row_min, j_min) = nj_row_min_f64(row, rs_ref, i + 1, m);
+                    let (row_min, j_min) = nj_row_min_f64_with_level(simd, row, rs_ref, i + 1, m);
                     (row_min - rs_ref[i], i, j_min)
                 })
                 .reduce(
@@ -107,10 +109,11 @@ fn build_nj_family(dm: &DistanceMatrix, kind: NjKind) -> Tree {
             let mut best_val = f64::INFINITY;
             let mut best_a = 0usize;
             let mut best_b = 1usize;
+            let rs_ref = &r_scaled[..m];
             for i in 0..(m - 1) {
                 let row = &d[i * n..i * n + m];
-                let (row_min, j_min) = nj_row_min_f64(row, &r_scaled[..m], i + 1, m);
-                let cand = row_min - r_scaled[i];
+                let (row_min, j_min) = nj_row_min_f64_with_level(simd, row, rs_ref, i + 1, m);
+                let cand = row_min - rs_ref[i];
                 if cand < best_val {
                     best_val = cand;
                     best_a = i;
@@ -179,37 +182,63 @@ fn build_nj_family(dm: &DistanceMatrix, kind: NjKind) -> Tree {
         };
 
         // Update distances & variances into slot `best_a`, then swap-remove `best_b` with `last = m - 1`
+        let a_off = best_a * n;
+        let b_off = best_b * n;
         let mut new_r_sum = 0.0;
         let mut new_v_sum = 0.0;
-        for k in 0..m {
-            if k == best_a || k == best_b {
-                continue;
-            }
-            let dak = d[best_a * n + k];
-            let dbk = d[best_b * n + k];
-            let duk = match kind {
-                NjKind::Nj => 0.5 * (dak + dbk - dab),
-                NjKind::BioNj | NjKind::Unj => lam * (dak - la) + one_minus_lam * (dbk - lb),
-            };
-            r_sum[k] = r_sum[k] - dak - dbk + duk;
-            new_r_sum += duk;
-            d[best_a * n + k] = duk;
-            d[k * n + best_a] = duk;
+        let lam_prod = lam * one_minus_lam * vab;
+        if kind == NjKind::BioNj {
+            for k in 0..m {
+                if k == best_a || k == best_b {
+                    continue;
+                }
+                let dak = d[a_off + k];
+                let dbk = d[b_off + k];
+                let duk = lam * (dak - la) + one_minus_lam * (dbk - lb);
+                r_sum[k] = r_sum[k] - dak - dbk + duk;
+                new_r_sum += duk;
+                d[a_off + k] = duk;
+                d[k * n + best_a] = duk;
 
-            if kind == NjKind::BioNj {
-                let vak = v[best_a * n + k];
-                let vbk = v[best_b * n + k];
-                let vuk = lam * vak + one_minus_lam * vbk - lam * one_minus_lam * vab;
+                let vak = v[a_off + k];
+                let vbk = v[b_off + k];
+                let vuk = lam * vak + one_minus_lam * vbk - lam_prod;
                 v_sum[k] = v_sum[k] - vak - vbk + vuk;
                 new_v_sum += vuk;
-                v[best_a * n + k] = vuk;
+                v[a_off + k] = vuk;
                 v[k * n + best_a] = vuk;
             }
+        } else if kind == NjKind::Nj {
+            for k in 0..m {
+                if k == best_a || k == best_b {
+                    continue;
+                }
+                let dak = d[a_off + k];
+                let dbk = d[b_off + k];
+                let duk = 0.5 * (dak + dbk - dab);
+                r_sum[k] = r_sum[k] - dak - dbk + duk;
+                new_r_sum += duk;
+                d[a_off + k] = duk;
+                d[k * n + best_a] = duk;
+            }
+        } else {
+            for k in 0..m {
+                if k == best_a || k == best_b {
+                    continue;
+                }
+                let dak = d[a_off + k];
+                let dbk = d[b_off + k];
+                let duk = lam * (dak - la) + one_minus_lam * (dbk - lb);
+                r_sum[k] = r_sum[k] - dak - dbk + duk;
+                new_r_sum += duk;
+                d[a_off + k] = duk;
+                d[k * n + best_a] = duk;
+            }
         }
-        d[best_a * n + best_a] = 0.0;
+        d[a_off + best_a] = 0.0;
         r_sum[best_a] = new_r_sum;
         if kind == NjKind::BioNj {
-            v[best_a * n + best_a] = 0.0;
+            v[a_off + best_a] = 0.0;
             v_sum[best_a] = new_v_sum;
         }
         node_id[best_a] = u_node;
@@ -245,9 +274,9 @@ fn build_nj_family(dm: &DistanceMatrix, kind: NjKind) -> Tree {
     }
 
     // Final 3-star join on active indices 0, 1, 2
-    let d01 = d[0 * n + 1];
-    let d02 = d[0 * n + 2];
-    let d12 = d[1 * n + 2];
+    let d01 = d[1];
+    let d02 = d[2];
+    let d12 = d[n + 2];
     let l0 = 0.5 * (d01 + d02 - d12);
     let l1 = 0.5 * (d01 + d12 - d02);
     let l2 = 0.5 * (d02 + d12 - d01);
@@ -496,8 +525,8 @@ fn build_taxadd(dm: &DistanceMatrix, balanced: bool) -> Tree {
                 || child_l[child_r[best_edge]] != usize::MAX);
         if has_internal_below {
             // Base at e0: up(e0) = {leaf 0}
-            for j in 0..=k {
-                up_best_leaf[j] = dm.get(0, j);
+            for (j, slot) in up_best_leaf.iter_mut().enumerate().take(k + 1) {
+                *slot = dm.get(0, j);
             }
             // Walk from root e0 down to best_edge
             for idx in (1..anc_path.len()).rev() {

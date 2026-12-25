@@ -11,6 +11,48 @@ use crate::io::{Alignment, DistanceMatrix};
 
 const MAX_DIST: f64 = 5.0;
 
+const DNA_LUT: [u8; 256] = {
+    let mut t = [4u8; 256];
+    t[b'A' as usize] = 0;
+    t[b'a' as usize] = 0;
+    t[b'C' as usize] = 1;
+    t[b'c' as usize] = 1;
+    t[b'G' as usize] = 2;
+    t[b'g' as usize] = 2;
+    t[b'T' as usize] = 3;
+    t[b't' as usize] = 3;
+    t[b'U' as usize] = 3;
+    t[b'u' as usize] = 3;
+    t
+};
+
+/// Pre-encoded DNA alignment (`0=A, 1=C, 2=G, 3=T, 4=gap/other`) stored column-major
+/// `[site * n_taxa + taxon]` or row-major `[taxon * n_sites + site]`. Row-major is compact
+/// and matches `from_alignment_cols` with zero repeated ASCII branching during bootstrap.
+pub struct PreEncodedDna {
+    pub n_taxa: usize,
+    pub n_sites: usize,
+    pub seqs: Vec<u8>,
+}
+
+impl PreEncodedDna {
+    pub fn from_alignment(aln: &Alignment) -> Self {
+        let n_taxa = aln.n_taxa();
+        let n_sites = aln.seq_len;
+        let mut seqs = Vec::with_capacity(n_taxa * n_sites);
+        for t in 0..n_taxa {
+            for &b in &aln.seqs[t] {
+                seqs.push(DNA_LUT[b as usize]);
+            }
+        }
+        PreEncodedDna {
+            n_taxa,
+            n_sites,
+            seqs,
+        }
+    }
+}
+
 /// Packed 4-bitplane representation of a DNA alignment for blazing-fast POPCNT
 /// pairwise site-counting (~40 cycles per 1,000 bp).
 pub struct PackedDna {
@@ -28,16 +70,22 @@ pub struct PackedDna {
 
 #[inline]
 fn encode_dna_byte(b: u8) -> u8 {
-    match b {
-        b'A' | b'a' => 0,
-        b'C' | b'c' => 1,
-        b'G' | b'g' => 2,
-        b'T' | b't' | b'U' | b'u' => 3,
-        _ => 4,
-    }
+    DNA_LUT[b as usize]
 }
 
 impl PackedDna {
+    pub fn new(n_taxa: usize, n_sites: usize) -> Self {
+        let words = n_sites.div_ceil(64);
+        PackedDna {
+            n_taxa,
+            n_sites,
+            words_per_seq: words,
+            planes: vec![0u64; n_taxa * 5 * words],
+            pi: [0.25; 4],
+            seq_counts: vec![[0u32; 4]; n_taxa],
+        }
+    }
+
     /// Encode alignment into 5 bitplanes (A, C, G, T, valid) with optional complete gap deletion.
     pub fn from_alignment(aln: &Alignment, remove_gap: bool) -> Self {
         let n_taxa = aln.n_taxa();
@@ -45,48 +93,65 @@ impl PackedDna {
 
         let kept_cols: Vec<usize> = if remove_gap {
             (0..raw_len)
-                .filter(|&col| {
-                    (0..n_taxa).all(|t| encode_dna_byte(aln.seqs[t][col]) < 4)
-                })
+                .filter(|&col| (0..n_taxa).all(|t| encode_dna_byte(aln.seqs[t][col]) < 4))
                 .collect()
         } else {
             (0..raw_len).collect()
         };
 
-        Self::from_alignment_cols(aln, &kept_cols)
+        let pre = PreEncodedDna::from_alignment(aln);
+        let mut out = PackedDna::new(n_taxa, kept_cols.len());
+        out.fill_from_preencoded_cols(&pre, &kept_cols);
+        out
     }
 
-    /// Encode alignment using an explicit list of column indices (used for both standard
-    /// execution and bootstrap column resampling!).
-    pub fn from_alignment_cols(aln: &Alignment, cols: &[usize]) -> Self {
-        let n_taxa = aln.n_taxa();
+    /// Refill this `PackedDna` buffer from a pre-encoded alignment and resampled columns
+    /// with ZERO heap allocations (used in bootstrap inner loops).
+    pub fn fill_from_preencoded_cols(&mut self, pre: &PreEncodedDna, cols: &[usize]) {
+        let n_taxa = pre.n_taxa;
         let n_sites = cols.len();
-        let words = (n_sites + 63) / 64;
+        let words = n_sites.div_ceil(64);
         let stride = 5 * words;
-        let mut planes = vec![0u64; n_taxa * stride];
+        let total_planes = n_taxa * stride;
+
+        self.n_taxa = n_taxa;
+        self.n_sites = n_sites;
+        self.words_per_seq = words;
+        if self.planes.len() != total_planes {
+            self.planes.resize(total_planes, 0);
+        }
+        self.planes.fill(0);
+        if self.seq_counts.len() != n_taxa {
+            self.seq_counts.resize(n_taxa, [0u32; 4]);
+        }
+
         let mut counts = [0u64; 4];
-        let mut seq_counts = vec![[0u32; 4]; n_taxa];
+        let raw_len = pre.n_sites;
 
         for t in 0..n_taxa {
-            let seq = &aln.seqs[t];
+            let seq = &pre.seqs[t * raw_len..(t + 1) * raw_len];
             let base_off = t * stride;
-            let sc = &mut seq_counts[t];
+            let sc = &mut self.seq_counts[t];
+            *sc = [0u32; 4];
             for (out_idx, &col) in cols.iter().enumerate() {
-                let code = encode_dna_byte(seq[col]);
+                // SAFETY: col < raw_len by caller construction.
+                let code = unsafe { *seq.get_unchecked(col) };
                 if code < 4 {
                     counts[code as usize] += 1;
                     sc[code as usize] += 1;
                     let w = out_idx >> 6;
                     let bit = 1u64 << (out_idx & 63);
-                    planes[base_off + (code as usize) * words + w] |= bit;
-                    planes[base_off + 4 * words + w] |= bit;
+                    unsafe {
+                        *self.planes.get_unchecked_mut(base_off + (code as usize) * words + w) |= bit;
+                        *self.planes.get_unchecked_mut(base_off + 4 * words + w) |= bit;
+                    }
                 }
             }
         }
 
         // FastME 2.1.5 divides global nucleotide counts by total alignment cells (n_taxa * n_sites).
         let total_cells = (n_taxa * n_sites) as f64;
-        let pi = if total_cells > 0.0 && (counts[0] + counts[1] + counts[2] + counts[3]) > 0 {
+        self.pi = if total_cells > 0.0 && (counts[0] + counts[1] + counts[2] + counts[3]) > 0 {
             [
                 counts[0] as f64 / total_cells,
                 counts[1] as f64 / total_cells,
@@ -96,49 +161,50 @@ impl PackedDna {
         } else {
             [0.25; 4]
         };
-
-        PackedDna {
-            n_taxa,
-            n_sites,
-            words_per_seq: words,
-            planes,
-            pi,
-            seq_counts,
-        }
     }
 
     /// Bit-parallel POPCNT count of `(n_valid, p1_ag, p2_ct, q_tv)` between taxa `i` and `j`.
-    #[inline]
+    #[inline(always)]
     fn count_pair_fast(&self, i: usize, j: usize) -> (u32, u32, u32, u32) {
         let w = self.words_per_seq;
         let stride = 5 * w;
-        let off_i = i * stride;
-        let off_j = j * stride;
-
-        let a1 = &self.planes[off_i..off_i + w];
-        let c1 = &self.planes[off_i + w..off_i + 2 * w];
-        let g1 = &self.planes[off_i + 2 * w..off_i + 3 * w];
-        let t1 = &self.planes[off_i + 3 * w..off_i + 4 * w];
-        let v1 = &self.planes[off_i + 4 * w..off_i + 5 * w];
-
-        let a2 = &self.planes[off_j..off_j + w];
-        let c2 = &self.planes[off_j + w..off_j + 2 * w];
-        let g2 = &self.planes[off_j + 2 * w..off_j + 3 * w];
-        let t2 = &self.planes[off_j + 3 * w..off_j + 4 * w];
-        let v2 = &self.planes[off_j + 4 * w..off_j + 5 * w];
+        let base = self.planes.as_ptr();
 
         let mut valid = 0u32;
         let mut same = 0u32;
         let mut p1 = 0u32;
         let mut p2 = 0u32;
 
-        for k in 0..w {
-            let va = v1[k] & v2[k];
-            valid += va.count_ones();
-            same += ((a1[k] & a2[k]) | (c1[k] & c2[k]) | (g1[k] & g2[k]) | (t1[k] & t2[k]))
-                .count_ones();
-            p1 += ((a1[k] & g2[k]) | (g1[k] & a2[k])).count_ones();
-            p2 += ((c1[k] & t2[k]) | (t1[k] & c2[k])).count_ones();
+        // SAFETY: i, j < n_taxa and planes has length n_taxa * 5 * w.
+        unsafe {
+            let a1 = base.add(i * stride);
+            let c1 = a1.add(w);
+            let g1 = c1.add(w);
+            let t1 = g1.add(w);
+            let v1 = t1.add(w);
+
+            let a2 = base.add(j * stride);
+            let c2 = a2.add(w);
+            let g2 = c2.add(w);
+            let t2 = g2.add(w);
+            let v2 = t2.add(w);
+
+            for k in 0..w {
+                let va = *v1.add(k) & *v2.add(k);
+                let ak1 = *a1.add(k);
+                let ck1 = *c1.add(k);
+                let gk1 = *g1.add(k);
+                let tk1 = *t1.add(k);
+                let ak2 = *a2.add(k);
+                let ck2 = *c2.add(k);
+                let gk2 = *g2.add(k);
+                let tk2 = *t2.add(k);
+
+                valid += va.count_ones();
+                same += ((ak1 & ak2) | (ck1 & ck2) | (gk1 & gk2) | (tk1 & tk2)).count_ones();
+                p1 += ((ak1 & gk2) | (gk1 & ak2)).count_ones();
+                p2 += ((ck1 & tk2) | (tk1 & ck2)).count_ones();
+            }
         }
         let q = valid.saturating_sub(same + p1 + p2);
         (valid, p1, p2, q)
@@ -385,38 +451,53 @@ pub fn compute_dna_from_packed(
 ) -> DistanceMatrix {
     let n = packed.n_taxa;
     let mut data = vec![0.0f64; n * n];
+    compute_dna_from_packed_into(packed, model, gamma_alpha, parallel, &mut data);
+    DistanceMatrix {
+        names: names.to_vec(),
+        data,
+    }
+}
+
+/// Fill a pre-allocated row-major symmetric `n * n` buffer from pre-packed DNA bitplanes.
+pub fn compute_dna_from_packed_into(
+    packed: &PackedDna,
+    model: DnaModel,
+    gamma_alpha: Option<f64>,
+    parallel: bool,
+    data: &mut [f64],
+) {
+    let n = packed.n_taxa;
+    debug_assert_eq!(data.len(), n * n);
 
     if parallel && n >= 32 {
-        // Compute upper triangle per row in parallel, then mirror
-        let upper_rows: Vec<Vec<f64>> = (0..n)
-            .into_par_iter()
-            .map(|i| {
-                let mut row = Vec::with_capacity(n - 1 - i);
+        #[derive(Clone, Copy)]
+        struct SendPtr(*mut f64);
+        // SAFETY: Each row `i` only writes to disjoint cells `(i, j)` and `(j, i)` for `j > i`,
+        // and diagonal `(i, i)` is zeroed cleanly.
+        unsafe impl Send for SendPtr {}
+        unsafe impl Sync for SendPtr {}
+
+        let ptr = SendPtr(data.as_mut_ptr());
+        (0..n).into_par_iter().for_each(|i| {
+            let p = ptr;
+            let base = p.0;
+            unsafe {
+                *base.add(i * n + i) = 0.0;
                 for j in (i + 1)..n {
-                    row.push(compute_dna_pair_dist(packed, i, j, model, gamma_alpha));
+                    let d = compute_dna_pair_dist(packed, i, j, model, gamma_alpha);
+                    *base.add(i * n + j) = d;
+                    *base.add(j * n + i) = d;
                 }
-                row
-            })
-            .collect();
-        for (i, row) in upper_rows.into_iter().enumerate() {
-            for (k, d) in row.into_iter().enumerate() {
-                let j = i + 1 + k;
-                data[i * n + j] = d;
-                data[j * n + i] = d;
             }
-        }
+        });
     } else {
         for i in 0..n {
+            data[i * n + i] = 0.0;
             for j in (i + 1)..n {
                 let d = compute_dna_pair_dist(packed, i, j, model, gamma_alpha);
                 data[i * n + j] = d;
                 data[j * n + i] = d;
             }
         }
-    }
-
-    DistanceMatrix {
-        names: names.to_vec(),
-        data,
     }
 }

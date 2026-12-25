@@ -693,9 +693,9 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>100% EXACT (AF bin drift fixed) · bidir CSI</sub></td>
     </tr>
     <tr>
-      <td><b><a href="tools/fastme-fast/README.md">fastme-fast</a></b><br><sub>FastME 2.1.5 · <a href="https://gite.lirmm.fr/atgc/FastME">Code</a> · <a href="https://doi.org/10.1093/molbev/msv150">Paper</a></sub></td>
+      <td><b><a href="tools/fastme-fast/README.md">fastme-fast</a></b><br><sub>FastME 2.1.5 (v0.2.0) · <a href="https://gite.lirmm.fr/atgc/FastME">Code</a> · <a href="https://doi.org/10.1093/molbev/msv150">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-15-4-gt-652x.svg" alt="15.4-&gt;652x"><br><sub>&gt;652× DNA boot · 52.9× <code>BioNJ</code> (2k) · 41.2× prot+G+SPR · 15.4× <code>SPR</code> (16t)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-15-4-gt-652x.svg" alt="15.4-&gt;652x"><br><sub>&gt;652× DNA boot · +3.34× NNI · +1.76× 2k BioNJ (v0.2)</sub></td>
       <td><sub>&gt;360s → <b>0.55s</b> (100× boot) · 32.3s → <b>0.61s</b> (2k <code>BioNJ</code>)</sub></td>
       <td><sub>49M → <b>4.7M</b> (−10.4× prot) · 373M → <b>126M</b> (2k, 0 VRAM)</sub></td>
       <td><sub>RF=0 · 13/13 DNA 0.00e+00 · 1t=16t</sub></td>

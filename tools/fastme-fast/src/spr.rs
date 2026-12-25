@@ -153,16 +153,15 @@ fn eval_pruned_subtree(
             // Slide X onto pl
             let d_r_pprime = st.d_rp + inv_pow2 * (d_rq - d_xr);
             let delta_l = cur_delta + 0.25 * ((d_xl + d_r_pprime) - base_minus);
-            if delta_l < best_delta + 1e-12 {
-                let target_e = ws.pos_to_edge[pl];
+            if delta_l < -1e-12 && delta_l <= best_delta + 1e-12 {
+                // SAFETY: pl < ws.pos_to_edge.len() by construction.
+                let target_e = unsafe { *ws.pos_to_edge.get_unchecked(pl) };
                 if delta_l < best_delta - 1e-12
-                    || (best_target_pos == usize::MAX
-                        || target_e < ws.pos_to_edge[best_target_pos])
+                    || best_target_pos == usize::MAX
+                    || target_e < unsafe { *ws.pos_to_edge.get_unchecked(best_target_pos) }
                 {
-                    if delta_l < -1e-12 {
-                        best_delta = delta_l;
-                        best_target_pos = pl;
-                    }
+                    best_delta = delta_l;
+                    best_target_pos = pl;
                 }
             }
             if unsafe { steps.get_unchecked(st.next_l as usize).is_internal } {
@@ -172,16 +171,15 @@ fn eval_pruned_subtree(
             // Slide X onto pr
             let d_l_pprime = st.d_lp + inv_pow2 * (d_lq - d_xl);
             let delta_r = cur_delta + 0.25 * ((d_xr + d_l_pprime) - base_minus);
-            if delta_r < best_delta + 1e-12 {
-                let target_e = ws.pos_to_edge[pr];
+            if delta_r < -1e-12 && delta_r <= best_delta + 1e-12 {
+                // SAFETY: pr < ws.pos_to_edge.len() by construction.
+                let target_e = unsafe { *ws.pos_to_edge.get_unchecked(pr) };
                 if delta_r < best_delta - 1e-12
-                    || (best_target_pos == usize::MAX
-                        || target_e < ws.pos_to_edge[best_target_pos])
+                    || best_target_pos == usize::MAX
+                    || target_e < unsafe { *ws.pos_to_edge.get_unchecked(best_target_pos) }
                 {
-                    if delta_r < -1e-12 {
-                        best_delta = delta_r;
-                        best_target_pos = pr;
-                    }
+                    best_delta = delta_r;
+                    best_target_pos = pr;
                 }
             }
             if unsafe { steps.get_unchecked(st.next_r as usize).is_internal } {
