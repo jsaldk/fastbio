@@ -1,6 +1,6 @@
 [package]
 name = "jackhmmer-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "BSD-3-Clause"
 description = "Clean-room pure-Rust AVX-512/AVX2 SIMD + optional dual CUDA 13/12 drop-in acceleration of HMMER 3.4 phmmer and jackhmmer"

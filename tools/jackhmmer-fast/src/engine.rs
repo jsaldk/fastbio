@@ -7,7 +7,7 @@
 
 use crate::bg::Bg;
 use crate::cuda::Gpu;
-use crate::filter::{run_filters_with_nullsc, FilterWorkspace, Survivor};
+use crate::filter::{run_msv_bias_with_nullsc, run_vit_cands, FilterWorkspace, Survivor, VitCand};
 use crate::model::ModelCtx;
 use crate::msv::Xe;
 use crate::pipeline::{Mode, PliConfig};
@@ -115,24 +115,25 @@ impl Engine {
         let g_n = models.len();
         let s_n = batch.n();
         let targets: Vec<Target> = (0..s_n).map(|i| Target { dsq: batch.dsq(i), l: batch.len[i] }).collect();
-        let pre_nullsc: Vec<f32> = batch
-            .len
-            .iter()
-            .map(|&l| {
-                if l == 0 {
-                    0.0
-                } else {
-                    let mut bg = Bg::new();
-                    bg.set_length(l);
-                    bg.null_one(l)
-                }
-            })
-            .collect();
+        let pre_nullsc: Vec<f32> = {
+            let mut bg = Bg::new();
+            batch
+                .len
+                .iter()
+                .map(|&l| {
+                    if l == 0 {
+                        0.0
+                    } else {
+                        bg.set_length(l);
+                        bg.null_one(l)
+                    }
+                })
+                .collect()
+        };
 
-        // Work items: (model, sequence range), ~32 per thread (small items keep the end-of-batch
-        // straggler short when a group has few models), ranges of similar residue counts.
+        // Work items: (model, sequence range) for Phase 1 (SSV/MSV + bias).
         let total_res: usize = batch.len.iter().sum();
-        let want_ranges = (self.threads * 32).div_ceil(g_n.max(1)).max(1);
+        let want_ranges = (self.threads * 16).div_ceil(g_n.max(1)).max(1);
         let per_range = (total_res / want_ranges).max(1);
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         let (mut st, mut acc) = (0usize, 0usize);
@@ -147,33 +148,41 @@ impl Engine {
         if st < s_n {
             ranges.push((st, s_n));
         }
-        let n_items = g_n * ranges.len();
+
         let _tw = crate::prof::start();
+        let mut res = PairResults {
+            hits: Vec::new(),
+            per_model: vec![PipelineStats::default(); g_n],
+            per_seq: vec![[0u32; 4]; s_n],
+        };
+        let mut all_vit: Vec<Vec<VitCand>> = (0..g_n).map(|_| Vec::new()).collect();
+        let mut all_surv: Vec<Vec<Survivor>> = (0..g_n).map(|_| Vec::new()).collect();
+
+        // Phase 1: SSV + MSV + bias in parallel; emit Viterbi candidates and skip-Viterbi survivors.
+        let n_items = g_n * ranges.len();
         let next = AtomicUsize::new(0);
-        let outs: Mutex<Vec<ThreadOut>> = Mutex::new(Vec::new());
         let nthreads = self.threads.min(n_items).max(1);
+        let p1_outs: Mutex<Vec<(Vec<PipelineStats>, Vec<[u32; 4]>, Vec<Vec<VitCand>>, Vec<Vec<Survivor>>)>> =
+            Mutex::new(Vec::new());
         std::thread::scope(|sc| {
             for _ in 0..nthreads {
                 sc.spawn(|| {
                     crate::simd::hmmer_fp_init();
-                    let mut to = ThreadOut {
-                        hits: Vec::new(),
-                        per_model: vec![PipelineStats::default(); g_n],
-                        per_seq: vec![[0u32; 4]; s_n],
-                    };
+                    let mut per_model = vec![PipelineStats::default(); g_n];
+                    let mut per_seq = vec![[0u32; 4]; s_n];
+                    let mut vit_by_g: Vec<Vec<VitCand>> = (0..g_n).map(|_| Vec::new()).collect();
+                    let mut surv_by_g: Vec<Vec<Survivor>> = (0..g_n).map(|_| Vec::new()).collect();
                     let mut fws = FilterWorkspace::default();
-                    let mut pws = PostWorkspace::new(cfgs[0].seed);
-                    let mut surv: Vec<Survivor> = Vec::new();
+                    let mut vit_local: Vec<VitCand> = Vec::new();
+                    let mut surv_local: Vec<Survivor> = Vec::new();
                     let mut xe_buf: Vec<Xe> = Vec::new();
                     let mut cur_g = usize::MAX;
                     let mut bg = Bg::new();
-                    let mut fb = None;
                     loop {
                         let it = next.fetch_add(1, Ordering::Relaxed);
                         if it >= n_items {
                             break;
                         }
-                        // model-major item order: consecutive items share a model's tables
                         let (g, r) = (it / ranges.len(), it % ranges.len());
                         let (a, b) = ranges[r];
                         let ctx = &models[g];
@@ -181,10 +190,8 @@ impl Engine {
                         if g != cur_g {
                             bg = Bg::new();
                             bg.set_filter(ctx.m, &ctx.gm.compo);
-                            fb = Some(ctx.fb.clone());
                             cur_g = g;
                         }
-                        let fb = fb.as_mut().unwrap();
                         let xe = match gpu_xe {
                             Some(v) if v[g * s_n + a].is_some() => {
                                 xe_buf.clear();
@@ -193,9 +200,10 @@ impl Engine {
                             }
                             _ => None,
                         };
-                        surv.clear();
+                        vit_local.clear();
+                        surv_local.clear();
                         let mut fst = PipelineStats::default();
-                        run_filters_with_nullsc(
+                        run_msv_bias_with_nullsc(
                             ctx,
                             &mut bg,
                             cfg,
@@ -205,20 +213,197 @@ impl Engine {
                             xe,
                             &mut fst,
                             &mut fws,
-                            &mut surv,
+                            &mut vit_local,
+                            &mut surv_local,
                         );
                         for (t, &lv) in fws.level.iter().enumerate() {
-                            let ps = &mut to.per_seq[a + t];
+                            let ps = &mut per_seq[a + t];
                             ps[0] += (lv >= 1) as u32;
                             ps[1] += (lv >= 2) as u32;
                             ps[2] += (lv >= 3) as u32;
                         }
-                        let pm = &mut to.per_model[g];
+                        let pm = &mut per_model[g];
                         pm.n_past_msv += fst.n_past_msv;
                         pm.n_past_bias += fst.n_past_bias;
                         pm.n_past_vit += fst.n_past_vit;
-                        let mut run_post_after_fwd = |sv: &Survivor, src: Decoded<'_>, pws: &mut PostWorkspace, fb: &mut crate::fwdback::FbProfile, bg: &mut Bg| {
-                            let s = a + sv.t;
+                        let vg = &mut vit_by_g[g];
+                        for mut c in vit_local.drain(..) {
+                            c.t += a;
+                            vg.push(c);
+                        }
+                        let sg = &mut surv_by_g[g];
+                        for mut sv in surv_local.drain(..) {
+                            sv.t += a;
+                            sg.push(sv);
+                        }
+                    }
+                    p1_outs.lock().unwrap().push((per_model, per_seq, vit_by_g, surv_by_g));
+                });
+            }
+        });
+        for (pm_v, ps_v, vg_v, sg_v) in p1_outs.into_inner().unwrap() {
+            for (d, s) in res.per_model.iter_mut().zip(&pm_v) {
+                d.merge(s);
+            }
+            for (d, s) in res.per_seq.iter_mut().zip(&ps_v) {
+                for k in 0..4 {
+                    d[k] += s[k];
+                }
+            }
+            for (g, v) in vg_v.into_iter().enumerate() {
+                all_vit[g].extend(v);
+            }
+            for (g, v) in sg_v.into_iter().enumerate() {
+                all_surv[g].extend(v);
+            }
+        }
+
+        // Phase 2: Length-sorted, full-wave SIMD Viterbi across the whole batch per model.
+        let vit_w = match self.isa {
+            Isa::Avx512 => 32,
+            Isa::Avx2 => 16,
+            Isa::Portable => 8,
+        };
+        let vit_chunk = 8 * vit_w;
+        let mut vit_tasks: Vec<(usize, usize, usize)> = Vec::new();
+        for (g, vc) in all_vit.iter_mut().enumerate() {
+            if vc.is_empty() {
+                continue;
+            }
+            vc.sort_unstable_by(|a, b| batch.len[b.t].cmp(&batch.len[a.t]));
+            let mut off = 0usize;
+            while off < vc.len() {
+                let end = (off + vit_chunk).min(vc.len());
+                vit_tasks.push((g, off, end));
+                off = end;
+            }
+        }
+        if !vit_tasks.is_empty() {
+            let n_vt = vit_tasks.len();
+            let next = AtomicUsize::new(0);
+            let nthreads = self.threads.min(n_vt).max(1);
+            let p2_outs: Mutex<Vec<(Vec<PipelineStats>, Vec<[u32; 4]>, Vec<Vec<Survivor>>)>> =
+                Mutex::new(Vec::new());
+            std::thread::scope(|sc| {
+                let all_vit = &all_vit;
+                let vit_tasks = &vit_tasks;
+                for _ in 0..nthreads {
+                    sc.spawn(|| {
+                        crate::simd::hmmer_fp_init();
+                        let mut per_model = vec![PipelineStats::default(); g_n];
+                        let mut per_seq = vec![[0u32; 4]; s_n];
+                        let mut surv_by_g: Vec<Vec<Survivor>> = (0..g_n).map(|_| Vec::new()).collect();
+                        let mut fws = FilterWorkspace::default();
+                        let mut cur_g = usize::MAX;
+                        let mut bg = Bg::new();
+                        loop {
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            if idx >= n_vt {
+                                break;
+                            }
+                            let (g, off, end) = vit_tasks[idx];
+                            let ctx = &models[g];
+                            let cfg = &cfgs[g];
+                            if g != cur_g {
+                                bg = Bg::new();
+                                bg.set_filter(ctx.m, &ctx.gm.compo);
+                                cur_g = g;
+                            }
+                            let mut fst = PipelineStats::default();
+                            let before = surv_by_g[g].len();
+                            run_vit_cands(
+                                ctx,
+                                &mut bg,
+                                cfg,
+                                self.isa,
+                                &targets,
+                                &all_vit[g][off..end],
+                                &mut fst,
+                                &mut fws,
+                                &mut surv_by_g[g],
+                            );
+                            per_model[g].n_past_vit += fst.n_past_vit;
+                            for sv in &surv_by_g[g][before..] {
+                                per_seq[sv.t][2] += 1;
+                            }
+                        }
+                        p2_outs.lock().unwrap().push((per_model, per_seq, surv_by_g));
+                    });
+                }
+            });
+            for (pm_v, ps_v, sg_v) in p2_outs.into_inner().unwrap() {
+                for (d, s) in res.per_model.iter_mut().zip(&pm_v) {
+                    d.merge(s);
+                }
+                for (d, s) in res.per_seq.iter_mut().zip(&ps_v) {
+                    for k in 0..4 {
+                        d[k] += s[k];
+                    }
+                }
+                for (g, v) in sg_v.into_iter().enumerate() {
+                    all_surv[g].extend(v);
+                }
+            }
+        }
+
+        // Phase 3: Length-matched 2-way Forward/Backward + DomainDef + Post, LPT-scheduled across models.
+        let use_avx2 = self.isa >= Isa::Avx2;
+        let mut post_tasks: Vec<(usize, Survivor, Option<Survivor>)> = Vec::new();
+        for (g, svs) in all_surv.iter_mut().enumerate() {
+            if svs.is_empty() {
+                continue;
+            }
+            if use_avx2 && svs.len() >= 2 {
+                svs.sort_unstable_by(|a, b| batch.len[b.t].cmp(&batch.len[a.t]));
+                let mut k = 0usize;
+                while k + 1 < svs.len() {
+                    post_tasks.push((g, svs[k], Some(svs[k + 1])));
+                    k += 2;
+                }
+                if k < svs.len() {
+                    post_tasks.push((g, svs[k], None));
+                }
+            } else {
+                for &sv in svs.iter() {
+                    post_tasks.push((g, sv, None));
+                }
+            }
+        }
+        post_tasks.sort_unstable_by(|a, b| {
+            let wa = batch.len[a.1.t] * models[a.0].fb.q;
+            let wb = batch.len[b.1.t] * models[b.0].fb.q;
+            wb.cmp(&wa)
+        });
+
+        let outs: Mutex<Vec<ThreadOut>> = Mutex::new(Vec::new());
+        if !post_tasks.is_empty() {
+            let n_pt = post_tasks.len();
+            let next = AtomicUsize::new(0);
+            let nthreads = self.threads.min(n_pt).max(1);
+            std::thread::scope(|sc| {
+                let post_tasks = &post_tasks;
+                for _ in 0..nthreads {
+                    sc.spawn(|| {
+                        crate::simd::hmmer_fp_init();
+                        let mut to = ThreadOut {
+                            hits: Vec::new(),
+                            per_model: vec![PipelineStats::default(); g_n],
+                            per_seq: vec![[0u32; 4]; s_n],
+                        };
+                        let mut pws = PostWorkspace::new(cfgs[0].seed);
+                        let mut cur_g = usize::MAX;
+                        let mut bg = Bg::new();
+                        let mut fb = None;
+                        let run_post_after_fwd = |g: usize,
+                                                  sv: &Survivor,
+                                                  src: Decoded<'_>,
+                                                  pws: &mut PostWorkspace,
+                                                  fb: &mut crate::fwdback::FbProfile,
+                                                  bg: &mut Bg,
+                                                  to: &mut ThreadOut| {
+                            let ctx = &models[g];
+                            let cfg = &cfgs[g];
+                            let s = sv.t;
                             let l = batch.len[s];
                             bg.set_length(l);
                             fb.reconfig_length(l);
@@ -256,17 +441,24 @@ impl Engine {
                                 to.hits.push((g, s, *h));
                             }
                         };
-                        if self.isa >= Isa::Avx2 && surv.len() >= 2 {
-                            // Sort survivors by length descending so 2-way AVX2 Forward/Backward pairs have matched lengths.
-                            surv.sort_unstable_by(|x, y| batch.len[a + y.t].cmp(&batch.len[a + x.t]));
-                            let mut idx = 0usize;
-                            while idx + 1 < surv.len() {
-                                let sv0 = surv[idx];
-                                let sv1 = surv[idx + 1];
-                                let s0 = a + sv0.t;
-                                let s1 = a + sv1.t;
-                                let l0 = batch.len[s0];
-                                let l1 = batch.len[s1];
+                        loop {
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            if idx >= n_pt {
+                                break;
+                            }
+                            let (g, sv0, sv1_opt) = post_tasks[idx];
+                            let ctx = &models[g];
+                            let cfg = &cfgs[g];
+                            if g != cur_g {
+                                bg = Bg::new();
+                                bg.set_filter(ctx.m, &ctx.gm.compo);
+                                fb = Some(ctx.fb.clone());
+                                cur_g = g;
+                            }
+                            let fb = fb.as_mut().unwrap();
+                            if let Some(sv1) = sv1_opt {
+                                let (s0, s1) = (sv0.t, sv1.t);
+                                let (l0, l1) = (batch.len[s0], batch.len[s1]);
                                 let tf = crate::prof::start();
                                 let (sc0, sc1) = forward_parser_pair(
                                     batch.dsq(s0),
@@ -296,24 +488,21 @@ impl Engine {
                                         &mut pws.dpf2,
                                     );
                                     crate::prof::add(crate::prof::BCK, tb, 2);
-                                    run_post_after_fwd(&sv0, Decoded::CpuPreFwdBck { fwdsc: sc0 }, &mut pws, fb, &mut bg);
+                                    run_post_after_fwd(g, &sv0, Decoded::CpuPreFwdBck { fwdsc: sc0 }, &mut pws, fb, &mut bg, &mut to);
                                     std::mem::swap(&mut pws.oxf, &mut pws.oxf2);
                                     std::mem::swap(&mut pws.oxb, &mut pws.oxb2);
-                                    run_post_after_fwd(&sv1, Decoded::CpuPreFwdBck { fwdsc: sc1 }, &mut pws, fb, &mut bg);
+                                    run_post_after_fwd(g, &sv1, Decoded::CpuPreFwdBck { fwdsc: sc1 }, &mut pws, fb, &mut bg, &mut to);
                                 } else {
                                     if p0 {
-                                        run_post_after_fwd(&sv0, Decoded::CpuPreFwd { fwdsc: sc0 }, &mut pws, fb, &mut bg);
+                                        run_post_after_fwd(g, &sv0, Decoded::CpuPreFwd { fwdsc: sc0 }, &mut pws, fb, &mut bg, &mut to);
                                     }
                                     if p1 {
                                         std::mem::swap(&mut pws.oxf, &mut pws.oxf2);
-                                        run_post_after_fwd(&sv1, Decoded::CpuPreFwd { fwdsc: sc1 }, &mut pws, fb, &mut bg);
+                                        run_post_after_fwd(g, &sv1, Decoded::CpuPreFwd { fwdsc: sc1 }, &mut pws, fb, &mut bg, &mut to);
                                     }
                                 }
-                                idx += 2;
-                            }
-                            if idx < surv.len() {
-                                let sv = surv[idx];
-                                let s = a + sv.t;
+                            } else {
+                                let s = sv0.t;
                                 let l = batch.len[s];
                                 bg.set_length(l);
                                 fb.reconfig_length(l);
@@ -340,8 +529,8 @@ impl Engine {
                                     if desc.is_empty() { None } else { Some(desc.as_str()) },
                                     batch.dsq(s),
                                     l,
-                                    sv.nullsc,
-                                    sv.filtersc,
+                                    sv0.nullsc,
+                                    sv0.filtersc,
                                     (seq_index_base + s) as i64,
                                 );
                                 if !matches!(r.outcome, PostOutcome::FailF3) {
@@ -352,60 +541,13 @@ impl Engine {
                                     }
                                 }
                             }
-                        } else {
-                            for sv in &surv {
-                                let s = a + sv.t;
-                                let l = batch.len[s];
-                                bg.set_length(l);
-                                fb.reconfig_length(l);
-                                let desc = &batch.descs[s];
-                                let mut zcfg;
-                                let pcfg = if cfg.z_set_by_option {
-                                    cfg
-                                } else {
-                                    zcfg = cfg.clone();
-                                    zcfg.z = match cfg.mode {
-                                        Mode::Search => (seq_index_base + s + 1) as f64,
-                                        Mode::Scan => (ctx.idx + 1) as f64,
-                                    };
-                                    &zcfg
-                                };
-                                let r = post_viterbi(
-                                    &mut pws,
-                                    fb,
-                                    &ctx.gm,
-                                    &bg,
-                                    pcfg,
-                                    &batch.names[s],
-                                    None,
-                                    if desc.is_empty() { None } else { Some(desc.as_str()) },
-                                    batch.dsq(s),
-                                    l,
-                                    sv.nullsc,
-                                    sv.filtersc,
-                                    (seq_index_base + s) as i64,
-                                );
-                                if matches!(r.outcome, PostOutcome::FailF3) {
-                                    continue;
-                                }
-                                to.per_seq[s][3] += 1;
-                                to.per_model[g].n_past_fwd += 1;
-                                if let PostOutcome::Hit(h) = r.outcome {
-                                    to.hits.push((g, s, *h));
-                                }
-                            }
                         }
-                    }
-                    outs.lock().unwrap().push(to);
-                });
-            }
-        });
+                        outs.lock().unwrap().push(to);
+                    });
+                }
+            });
+        }
         crate::prof::add(crate::prof::ENGINE, _tw, 1);
-        let mut res = PairResults {
-            hits: Vec::new(),
-            per_model: vec![PipelineStats::default(); g_n],
-            per_seq: vec![[0u32; 4]; s_n],
-        };
         for to in outs.into_inner().unwrap() {
             res.hits.extend(to.hits);
             for (d, s) in res.per_model.iter_mut().zip(&to.per_model) {

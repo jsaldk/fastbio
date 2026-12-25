@@ -45,9 +45,24 @@ pub fn unbiased_byteify(scale: f32, sc: f32) -> u8 {
     }
 }
 
+const TJB_LUT_LEN: usize = 4096;
+
 #[inline]
 pub fn tjb_b(l: usize) -> u8 {
-    unbiased_byteify(scale_b(), (3.0f32 / (l as f32 + 3.0f32)).ln())
+    static LUT: std::sync::OnceLock<Box<[u8; TJB_LUT_LEN]>> = std::sync::OnceLock::new();
+    let lut = LUT.get_or_init(|| {
+        let mut t = Box::new([0u8; TJB_LUT_LEN]);
+        let s = scale_b();
+        for (i, slot) in t.iter_mut().enumerate() {
+            *slot = unbiased_byteify(s, (3.0f32 / (i as f32 + 3.0f32)).ln());
+        }
+        t
+    });
+    if l < TJB_LUT_LEN {
+        lut[l]
+    } else {
+        unbiased_byteify(scale_b(), (3.0f32 / (l as f32 + 3.0f32)).ln())
+    }
 }
 
 /// MSV/SSV part of an optimized profile.
@@ -309,10 +324,17 @@ unsafe fn ssv_kernel<V: VU8, const NB: usize>(t: &CircTables, dsq: &[u8], l: usi
     V::hmax_u8(V::max_u8(xe0, xe1))
 }
 
-/// 2-sequence lockstep SSV for small models (NB <= 5 on AVX2, NB <= 8 on AVX-512): shares
-/// `p0` and uses 4-way wrap-free unrolling for double ILP without spilling registers.
+/// 2-sequence lockstep SSV chunk starting at block `b0`: shares `p0` and uses 4-way
+/// wrap-free unrolling for double ILP without spilling registers.
 #[inline(always)]
-unsafe fn ssv_pair_kernel<V: VU8, const NB: usize>(t: &CircTables, d0: &[u8], l0: usize, d1: &[u8], l1: usize) -> (u8, u8) {
+unsafe fn ssv_pair_kernel<V: VU8, const NB: usize>(
+    t: &CircTables,
+    d0: &[u8],
+    l0: usize,
+    d1: &[u8],
+    l1: usize,
+    b0: usize,
+) -> (u8, u8) {
     let w = V::W;
     let p = t.p;
     let begin = V::splat(128);
@@ -320,7 +342,7 @@ unsafe fn ssv_pair_kernel<V: VU8, const NB: usize>(t: &CircTables, d0: &[u8], l0
     let mut v1 = [begin; NB];
     let mut xe0 = begin;
     let mut xe1 = begin;
-    let base = t.sb.as_ptr();
+    let base = t.sb.as_ptr().add(b0 * w);
     let stride = t.stride;
     let mut p0 = p - 1;
     let p_d0 = d0.as_ptr();
@@ -489,14 +511,14 @@ unsafe fn ssv_avx2(t: &CircTables, dsq: &[u8], l: usize) -> u8 {
 #[target_feature(enable = "avx512bw,avx512f,avx2")]
 unsafe fn ssv_pair_avx512(t: &CircTables, d0: &[u8], l0: usize, d1: &[u8], l1: usize) -> (u8, u8) {
     match t.nb {
-        1 => ssv_pair_kernel::<crate::simd::x86::A5, 1>(t, d0, l0, d1, l1),
-        2 => ssv_pair_kernel::<crate::simd::x86::A5, 2>(t, d0, l0, d1, l1),
-        3 => ssv_pair_kernel::<crate::simd::x86::A5, 3>(t, d0, l0, d1, l1),
-        4 => ssv_pair_kernel::<crate::simd::x86::A5, 4>(t, d0, l0, d1, l1),
-        5 => ssv_pair_kernel::<crate::simd::x86::A5, 5>(t, d0, l0, d1, l1),
-        6 => ssv_pair_kernel::<crate::simd::x86::A5, 6>(t, d0, l0, d1, l1),
-        7 => ssv_pair_kernel::<crate::simd::x86::A5, 7>(t, d0, l0, d1, l1),
-        8 => ssv_pair_kernel::<crate::simd::x86::A5, 8>(t, d0, l0, d1, l1),
+        1 => ssv_pair_kernel::<crate::simd::x86::A5, 1>(t, d0, l0, d1, l1, 0),
+        2 => ssv_pair_kernel::<crate::simd::x86::A5, 2>(t, d0, l0, d1, l1, 0),
+        3 => ssv_pair_kernel::<crate::simd::x86::A5, 3>(t, d0, l0, d1, l1, 0),
+        4 => ssv_pair_kernel::<crate::simd::x86::A5, 4>(t, d0, l0, d1, l1, 0),
+        5 => ssv_pair_kernel::<crate::simd::x86::A5, 5>(t, d0, l0, d1, l1, 0),
+        6 => ssv_pair_kernel::<crate::simd::x86::A5, 6>(t, d0, l0, d1, l1, 0),
+        7 => ssv_pair_kernel::<crate::simd::x86::A5, 7>(t, d0, l0, d1, l1, 0),
+        8 => ssv_pair_kernel::<crate::simd::x86::A5, 8>(t, d0, l0, d1, l1, 0),
         _ => (ssv_avx512(t, d0, l0), ssv_avx512(t, d1, l1)),
     }
 }
@@ -505,11 +527,11 @@ unsafe fn ssv_pair_avx512(t: &CircTables, d0: &[u8], l0: usize, d1: &[u8], l1: u
 #[target_feature(enable = "avx2")]
 unsafe fn ssv_pair_avx2(t: &CircTables, d0: &[u8], l0: usize, d1: &[u8], l1: usize) -> (u8, u8) {
     match t.nb {
-        1 => ssv_pair_kernel::<crate::simd::x86::A2, 1>(t, d0, l0, d1, l1),
-        2 => ssv_pair_kernel::<crate::simd::x86::A2, 2>(t, d0, l0, d1, l1),
-        3 => ssv_pair_kernel::<crate::simd::x86::A2, 3>(t, d0, l0, d1, l1),
-        4 => ssv_pair_kernel::<crate::simd::x86::A2, 4>(t, d0, l0, d1, l1),
-        5 => ssv_pair_kernel::<crate::simd::x86::A2, 5>(t, d0, l0, d1, l1),
+        1 => ssv_pair_kernel::<crate::simd::x86::A2, 1>(t, d0, l0, d1, l1, 0),
+        2 => ssv_pair_kernel::<crate::simd::x86::A2, 2>(t, d0, l0, d1, l1, 0),
+        3 => ssv_pair_kernel::<crate::simd::x86::A2, 3>(t, d0, l0, d1, l1, 0),
+        4 => ssv_pair_kernel::<crate::simd::x86::A2, 4>(t, d0, l0, d1, l1, 0),
+        5 => ssv_pair_kernel::<crate::simd::x86::A2, 5>(t, d0, l0, d1, l1, 0),
         _ => (ssv_avx2(t, d0, l0), ssv_avx2(t, d1, l1)),
     }
 }

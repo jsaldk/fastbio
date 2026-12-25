@@ -596,7 +596,7 @@ pub fn run(prog: &str, argv0: &str, args: &[String]) {
         pfam,
         msa_out,
         model_budget: 256 << 20,
-        batch_res: 10_000_000,
+        batch_res: 40_000_000,
         // Cache up to 400M residues in RAM (~500 MB) so full 575k Swiss-Prot (209M res) is read once
         db_cache_res: 400_000_000,
     };
@@ -606,4 +606,5 @@ pub fn run(prog: &str, argv0: &str, args: &[String]) {
         "jackhmmer" => driver::jackhmmer(&eng, ro),
         _ => unreachable!(),
     }
+    crate::prof::report();
 }

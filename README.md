@@ -794,7 +794,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/jackhmmer-fast/README.md">jackhmmer-fast</a></b><br><sub>HMMER 3.4 (<code>phmmer</code>/<code>jackhmmer</code>) · <a href="https://github.com/EddyRivasLab/hmmer">Code</a> · <a href="https://doi.org/10.1371/journal.pcbi.1002195">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-4-7-6-9x.svg" alt="4.7-6.9x"><br><sub>6.85× <code>phmmer</code> (5.26–5.63× 16t) · 4.66–5.78× <code>jackhmmer -N 3</code> (575k Swiss-Prot)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-4-7-6-9x.svg" alt="4.7-6.9x"><br><sub>6.85× <code>phmmer</code> (5.26–5.63× 16t) · 4.66–5.78× <code>jackhmmer -N 3</code> (575k Swiss-Prot) · v0.2.0: 2.43× <code>phmmer</code> 575k / 1.90× <code>-N 3</code> (16t) vs v0.1.0</sub></td>
       <td><sub>23.2s → <b>3.39–4.12s</b> (<code>phmmer</code>) · 82.3s → <b>14.2s</b> (<code>-N 3</code>)</sub></td>
       <td><sub>186–405M → <b>387–509M</b> RAM (0 VRAM)</sub></td>
       <td><sub>31,307/31,307 exact <code>phmmer</code> · 98.95% <code>-N 3</code></sub></td>

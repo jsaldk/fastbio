@@ -44,6 +44,30 @@ NVIDIA RTX A5000 (64 SM) CU12      8.60 s              —                  35.3
 
 *Same-node matched comparison on the `NVIDIA L40` Slurm shard (1 physical host core / 2 threads): stock `phmmer-3.4` (`59.06 s`, 53 MB RAM) -> `jackhmmer-fast` default pure-CPU (`26.08 s`, `2.26x`, 328 MB RAM, 0 MiB VRAM) -> `jackhmmer-fast --device gpu` (`6.61 s` CU13 / `6.50 s` CU12, `8.93x–9.09x` vs stock and `3.95x–4.01x` vs same-node CPU).*
 
+## v0.2.0 CPU Release (Before -> After vs v0.1.0)
+
+Key v0.2.0 CPU improvements (pure CPU default, 0 MiB VRAM, zero `libcuda` loads):
+- **3-phase decoupled filter pipeline:** Separates SSV/MSV+bias, length-sorted full-wave SIMD Viterbi (`8*W` chunks across the full batch per model), and length-matched 2-way Forward/Backward + DomainDef post-processing with LPT scheduling. Eliminates the per-range Viterbi wave underfill at high thread counts (e.g., summed Viterbi thread-time dropped `3.0x–3.4x` at 16 threads).
+- **40M-residue database batching:** Cuts per-batch thread-pool barriers `4x` while maximizing SIMD wave width and cross-model LPT balance.
+- **TJB lookup table & FASTA batch reserve:** Replaces repeated `ln()`/`round()` calls in `tjb_b(l)` for `l < 4096` with a 4 KiB table and reserves contiguous `dsq` capacity per read chunk in `FastaReader`.
+
+Median of 3 end-to-end runs on AMD EPYC 7452 (AVX2, `--device cpu`, 0 MiB VRAM, UniProtKB/Swiss-Prot real enzyme queries):
+
+```text
+Workload (Swiss-Prot)           Threads   v0.1.0     v0.2.0     Speedup   Peak RSS (v0.1.0 -> v0.2.0)   Parity
+phmmer (11 enzymes x 100k)      --cpu 1    4.480 s    4.460 s   1.00x      71.6 MiB ->  72.6 MiB       exact
+phmmer (11 enzymes x 100k)      --cpu 8    1.050 s    0.800 s   1.31x     108.3 MiB -> 119.1 MiB       exact
+phmmer (11 enzymes x 100k)      --cpu 16   0.960 s    0.550 s   1.75x     118.6 MiB -> 162.7 MiB       exact
+phmmer (11 enzymes x 575k full) --cpu 8    5.680 s    3.170 s   1.79x     345.9 MiB -> 356.4 MiB       exact
+phmmer (11 enzymes x 575k full) --cpu 16   4.830 s    1.990 s   2.43x     362.5 MiB -> 399.2 MiB       exact
+jackhmmer -N 3 (11 enz x 100k)  --cpu 1   14.070 s   13.690 s   1.03x      91.9 MiB ->  86.7 MiB       exact
+jackhmmer -N 3 (11 enz x 100k)  --cpu 8    3.530 s    2.240 s   1.58x     131.8 MiB -> 135.0 MiB       exact
+jackhmmer -N 3 (11 enz x 100k)  --cpu 16   2.830 s    1.490 s   1.90x     161.3 MiB -> 184.4 MiB       exact
+phmmer (8 short seqs x 100k)    --cpu 1    1.580 s    1.630 s   0.97x      66.0 MiB ->  64.8 MiB       exact
+phmmer (8 short seqs x 100k)    --cpu 8    0.410 s    0.400 s   1.03x      67.0 MiB ->  66.8 MiB       exact
+phmmer (8 short seqs x 100k)    --cpu 16   0.340 s    0.330 s   1.03x      64.0 MiB ->  63.8 MiB       exact
+```
+
 ## Parity with Stock HMMER 3.4
 
 Evaluated head-to-head against untouched stock `phmmer-3.4` and `jackhmmer-3.4`:

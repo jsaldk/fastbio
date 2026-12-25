@@ -19,14 +19,21 @@ pub struct Survivor {
     pub filtersc: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct VitCand {
+    /// index into the caller's target list
+    pub t: usize,
+    pub nullsc: f32,
+    pub filtersc: f32,
+    pub exact_fs: bool,
+}
+
 #[derive(Default)]
 pub struct FilterWorkspace {
     pub vit: VitWorkspace,
     /// per target of the last call: 0 = failed MSV, 1 = passed MSV, 2 = passed bias, 3 = passed Viterbi
     pub level: Vec<u8>,
     vt: Vec<Target<'static>>,
-    /// (t, nullsc, filtersc, is_exact_filtersc)
-    vidx: Vec<(usize, f32, f32, bool)>,
     vout: Vec<f32>,
     uscs: Vec<f32>,
 }
@@ -70,7 +77,7 @@ pub fn run_filters<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn run_filters_with_nullsc<'a>(
+pub fn run_msv_bias_with_nullsc<'a>(
     ctx: &ModelCtx,
     bg: &mut Bg,
     cfg: &PliConfig,
@@ -80,15 +87,13 @@ pub fn run_filters_with_nullsc<'a>(
     gpu_xe: Option<&[Xe]>,
     stats: &mut PipelineStats,
     ws: &mut FilterWorkspace,
-    out: &mut Vec<Survivor>,
+    vit_out: &mut Vec<VitCand>,
+    surv_out: &mut Vec<Survivor>,
 ) {
     let mmu = ctx.gm.evparam[crate::hmm::MMU] as f64;
     let mlambda = ctx.gm.evparam[crate::hmm::MLAMBDA] as f64;
-    let vmu = ctx.gm.evparam[crate::hmm::VMU] as f64;
-    let vlambda = ctx.gm.evparam[crate::hmm::VLAMBDA] as f64;
     let mf1_bits = gumbel_inv_bits(cfg.f1, mmu, mlambda);
     let mf2_bits = gumbel_inv_bits(cfg.f2, mmu, mlambda);
-    let vf2_bits = gumbel_inv_bits(cfg.f2, vmu, vlambda);
     // Conservative nats pre-filter: if usc - nullsc < mf1_nats_lo, gumbel_surv > f1 is guaranteed.
     let mf1_nats_lo: f32 = if mf1_bits.is_finite() {
         (mf1_bits * std::f64::consts::LN_2 - 0.01) as f32
@@ -98,10 +103,6 @@ pub fn run_filters_with_nullsc<'a>(
         f32::INFINITY
     };
 
-    ws.vidx.clear();
-    // SAFETY: the 'static lifetime never escapes this call; vt is cleared before return.
-    let vt: &mut Vec<Target<'a>> = unsafe { std::mem::transmute(&mut ws.vt) };
-    vt.clear();
     ws.level.clear();
     ws.level.resize(targets.len(), 0);
     let t_loop = crate::prof::start();
@@ -214,12 +215,11 @@ pub fn run_filters_with_nullsc<'a>(
         stats.n_past_bias += 1;
         ws.level[t] = 2;
         if !skip_vit {
-            vt.push(*tg);
-            ws.vidx.push((t, nullsc, filtersc, exact_fs));
+            vit_out.push(VitCand { t, nullsc, filtersc, exact_fs });
         } else {
             stats.n_past_vit += 1;
             ws.level[t] = 3;
-            out.push(Survivor { t, nullsc, filtersc });
+            surv_out.push(Survivor { t, nullsc, filtersc });
         }
     }
     if let Some(t) = t_loop {
@@ -227,36 +227,89 @@ pub fn run_filters_with_nullsc<'a>(
         crate::prof::add_ns(crate::prof::SSV, tot.saturating_sub(bias_ns), targets.len() as u64);
         crate::prof::add_ns(crate::prof::BIAS, bias_ns, 0);
     }
-    if !vt.is_empty() {
-        let tv = crate::prof::start();
-        ws.vout.clear();
-        ws.vout.resize(vt.len(), 0.0);
-        vit_batch(&ctx.vit, isa, vt, &mut ws.vout, &mut ws.vit);
-        crate::prof::add(crate::prof::VIT, tv, vt.len() as u64);
-        for (j, &(t, nullsc, mut filtersc, exact_fs)) in ws.vidx.iter().enumerate() {
-            let vsc = ws.vout[j];
-            if !exact_fs {
-                let l = targets[t].l;
-                let margin = 0.05 + (l as f64) * 1e-5;
-                let vb = bits(vsc, filtersc) as f64;
-                if vb < vf2_bits - margin {
-                    continue;
-                }
-                let tb = crate::prof::start();
-                bg.set_length(l);
-                filtersc = bg.filter_score(targets[t].dsq, l);
-                crate::prof::add(crate::prof::BIAS, tb, 0);
-            }
-            let p = gumbel_surv(bits(vsc, filtersc) as f64, vmu, vlambda);
-            if p > cfg.f2 {
+}
+
+/// Run batched Viterbi on `cands` (callers should pass length-sorted chunks of `8 * W` for full SIMD waves).
+#[allow(clippy::too_many_arguments)]
+pub fn run_vit_cands<'a>(
+    ctx: &ModelCtx,
+    bg: &mut Bg,
+    cfg: &PliConfig,
+    isa: Isa,
+    targets: &[Target<'a>],
+    cands: &[VitCand],
+    stats: &mut PipelineStats,
+    ws: &mut FilterWorkspace,
+    out: &mut Vec<Survivor>,
+) {
+    if cands.is_empty() {
+        return;
+    }
+    let vmu = ctx.gm.evparam[crate::hmm::VMU] as f64;
+    let vlambda = ctx.gm.evparam[crate::hmm::VLAMBDA] as f64;
+    let vf2_bits = gumbel_inv_bits(cfg.f2, vmu, vlambda);
+    // SAFETY: the 'static lifetime never escapes this call; vt is cleared before return.
+    let vt: &mut Vec<Target<'a>> = unsafe { std::mem::transmute(&mut ws.vt) };
+    vt.clear();
+    vt.reserve(cands.len());
+    for c in cands {
+        vt.push(targets[c.t]);
+    }
+    let tv = crate::prof::start();
+    ws.vout.clear();
+    ws.vout.resize(vt.len(), 0.0);
+    vit_batch(&ctx.vit, isa, vt, &mut ws.vout, &mut ws.vit);
+    crate::prof::add(crate::prof::VIT, tv, vt.len() as u64);
+    for (j, c) in cands.iter().enumerate() {
+        let vsc = ws.vout[j];
+        let mut filtersc = c.filtersc;
+        if !c.exact_fs {
+            let l = targets[c.t].l;
+            let margin = 0.05 + (l as f64) * 1e-5;
+            let vb = bits(vsc, filtersc) as f64;
+            if vb < vf2_bits - margin {
                 continue;
             }
-            stats.n_past_vit += 1;
-            ws.level[t] = 3;
-            out.push(Survivor { t, nullsc, filtersc });
+            let tb = crate::prof::start();
+            bg.set_length(l);
+            filtersc = bg.filter_score(targets[c.t].dsq, l);
+            crate::prof::add(crate::prof::BIAS, tb, 0);
         }
+        let p = gumbel_surv(bits(vsc, filtersc) as f64, vmu, vlambda);
+        if p > cfg.f2 {
+            continue;
+        }
+        stats.n_past_vit += 1;
+        out.push(Survivor { t: c.t, nullsc: c.nullsc, filtersc });
     }
     vt.clear();
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_filters_with_nullsc<'a>(
+    ctx: &ModelCtx,
+    bg: &mut Bg,
+    cfg: &PliConfig,
+    isa: Isa,
+    targets: &[Target<'a>],
+    pre_nullsc: Option<&[f32]>,
+    gpu_xe: Option<&[Xe]>,
+    stats: &mut PipelineStats,
+    ws: &mut FilterWorkspace,
+    out: &mut Vec<Survivor>,
+) {
+    let mut cands: Vec<VitCand> = Vec::new();
+    run_msv_bias_with_nullsc(ctx, bg, cfg, isa, targets, pre_nullsc, gpu_xe, stats, ws, &mut cands, out);
+    if !cands.is_empty() {
+        let mut vws = std::mem::take(ws);
+        let mut vsurv: Vec<Survivor> = Vec::new();
+        run_vit_cands(ctx, bg, cfg, isa, targets, &cands, stats, &mut vws, &mut vsurv);
+        for sv in vsurv {
+            vws.level[sv.t] = 3;
+            out.push(sv);
+        }
+        *ws = vws;
+    }
     // keep survivors in input order (HMMER processes targets sequentially)
     out.sort_by_key(|s| s.t);
 }

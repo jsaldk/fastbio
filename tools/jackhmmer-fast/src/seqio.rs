@@ -213,9 +213,12 @@ impl FastaReader {
                 }
                 let mut i = self.pos;
                 let e = self.end;
+                let avail = e - i;
+                batch.dsq.reserve(avail);
                 let mut stop = false;
+                let buf = &self.buf[..e];
                 while i < e {
-                    let c = self.buf[i];
+                    let c = buf[i];
                     if c == b'>' && at_line_start {
                         stop = true;
                         break;
