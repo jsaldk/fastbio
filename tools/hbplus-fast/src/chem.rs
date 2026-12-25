@@ -116,7 +116,7 @@ fn place_sp2_2h(d: [f64; 3], p1: [f64; 3], p2: [f64; 3], r: f64) -> Option<([f64
     let vp = vsub(v, vscale(u, vdot(v, u)));
     let w = vnorm(vp)?;
     const COS60: f64 = 0.5;
-    const SIN60: f64 = 0.86602540378443864676;
+    const SIN60: f64 = 0.866_025_403_784_438_6;
     let h1 = vadd(d, vscale(vadd(vscale(u, COS60), vscale(w, SIN60)), r));
     let h2 = vadd(d, vscale(vsub(vscale(u, COS60), vscale(w, SIN60)), r));
     Some((h1, h2))
@@ -128,8 +128,8 @@ fn place_sp3_2h(d: [f64; 3], p1: [f64; 3], p2: [f64; 3], r: f64) -> Option<([f64
     let u = vnorm(vadd(u1, u2))?;
     let w = vnorm(vcross(u1, u2))?;
     // Tetrahedral half-angle 54.7356 deg: cos = 1/sqrt(3), sin = sqrt(2/3)
-    const C: f64 = 0.57735026918962576451;
-    const S: f64 = 0.81649658092772603273;
+    const C: f64 = 0.577_350_269_189_625_7;
+    const S: f64 = 0.816_496_580_927_726;
     let h1 = vadd(d, vscale(vadd(vscale(u, C), vscale(w, S)), r));
     let h2 = vadd(d, vscale(vsub(vscale(u, C), vscale(w, S)), r));
     Some((h1, h2))
@@ -301,9 +301,9 @@ pub fn build_chemistry(st: &Structure, adj: &[Vec<i32>], exchange_flip: bool) ->
         let a_oxt = find_atom_in_res(st, r_idx, b"OXT ");
         let a_cb = find_atom_in_res(st, r_idx, b"CB  ");
 
-        for ai in r.atom_start..r.atom_end {
+        for (ai, cat) in atom_cat.iter_mut().enumerate().take(r.atom_end).skip(r.atom_start) {
             let nm = &st.atoms[ai].name;
-            atom_cat[ai] = if nm == b"N   " || nm == b"CA  " || nm == b"C   " || nm == b"O   " {
+            *cat = if nm == b"N   " || nm == b"CA  " || nm == b"C   " || nm == b"O   " {
                 b'M'
             } else {
                 b'S'

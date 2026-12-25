@@ -223,18 +223,10 @@ fn inflate(data: &[u8], out: &mut Vec<u8>) -> Result<usize, String> {
         } else if btype == 1 || btype == 2 {
             let (lit_tab, dist_tab) = if btype == 1 {
                 let mut lit_len = [0u8; 288];
-                for i in 0..144 {
-                    lit_len[i] = 8;
-                }
-                for i in 144..256 {
-                    lit_len[i] = 9;
-                }
-                for i in 256..280 {
-                    lit_len[i] = 7;
-                }
-                for i in 280..288 {
-                    lit_len[i] = 8;
-                }
+                lit_len[..144].fill(8);
+                lit_len[144..256].fill(9);
+                lit_len[256..280].fill(7);
+                lit_len[280..288].fill(8);
                 let dist_len = [5u8; 32];
                 (HuffTable::build(&lit_len)?, HuffTable::build(&dist_len)?)
             } else {

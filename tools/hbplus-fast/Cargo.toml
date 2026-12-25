@@ -1,6 +1,6 @@
 [package]
 name = "hbplus-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Clean-room MIT std-only Rust + C11 AVX-512/AVX2 SIMD + optional dual CUDA 13/12 acceleration of HBPLUS v3.2 hydrogen-bond and non-bonded contact analysis"
 license = "MIT"

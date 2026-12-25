@@ -179,20 +179,116 @@ fn is_hydrogen_atom(raw_name: &[u8; 4], elem: &[u8; 2]) -> bool {
 
 #[inline]
 fn parse_f64_fast(s: &[u8]) -> Option<f64> {
-    let st = std::str::from_utf8(s).ok()?.trim();
-    if st.is_empty() {
+    let mut i = 0usize;
+    let mut end = s.len();
+    while i < end && s[i] == b' ' {
+        i += 1;
+    }
+    while end > i && s[end - 1] == b' ' {
+        end -= 1;
+    }
+    if i >= end {
         return None;
     }
-    st.parse::<f64>().ok()
+    let bytes = &s[i..end];
+    let mut pos = 0usize;
+    let neg = if bytes[0] == b'-' {
+        pos = 1;
+        true
+    } else if bytes[0] == b'+' {
+        pos = 1;
+        false
+    } else {
+        false
+    };
+    if pos >= bytes.len() {
+        return None;
+    }
+    let mut mant: u64 = 0;
+    let mut digits = 0u32;
+    let mut frac_digits = 0u32;
+    let mut seen_dot = false;
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if b.is_ascii_digit() {
+            if digits >= 15 {
+                let st = std::str::from_utf8(bytes).ok()?;
+                return st.parse::<f64>().ok();
+            }
+            mant = mant * 10 + (b - b'0') as u64;
+            digits += 1;
+            if seen_dot {
+                frac_digits += 1;
+            }
+        } else if b == b'.' && !seen_dot {
+            seen_dot = true;
+        } else {
+            let st = std::str::from_utf8(bytes).ok()?;
+            return st.parse::<f64>().ok();
+        }
+        pos += 1;
+    }
+    if digits == 0 || frac_digits > 9 {
+        let st = std::str::from_utf8(bytes).ok()?;
+        return st.parse::<f64>().ok();
+    }
+    const POW10: [f64; 10] = [
+        1.0,
+        10.0,
+        100.0,
+        1_000.0,
+        10_000.0,
+        100_000.0,
+        1_000_000.0,
+        10_000_000.0,
+        100_000_000.0,
+        1_000_000_000.0,
+    ];
+    let val = (mant as f64) / POW10[frac_digits as usize];
+    Some(if neg { -val } else { val })
 }
 
 #[inline]
 fn parse_i32_fast(s: &[u8]) -> Option<i32> {
-    let st = std::str::from_utf8(s).ok()?.trim();
-    if st.is_empty() {
+    let mut i = 0usize;
+    let mut end = s.len();
+    while i < end && s[i] == b' ' {
+        i += 1;
+    }
+    while end > i && s[end - 1] == b' ' {
+        end -= 1;
+    }
+    if i >= end {
         return None;
     }
-    st.parse::<i32>().ok()
+    let bytes = &s[i..end];
+    let mut pos = 0usize;
+    let neg = if bytes[0] == b'-' {
+        pos = 1;
+        true
+    } else if bytes[0] == b'+' {
+        pos = 1;
+        false
+    } else {
+        false
+    };
+    if pos >= bytes.len() {
+        return None;
+    }
+    let mut acc: i64 = 0;
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc * 10 + (b - b'0') as i64;
+        if acc > (i32::MAX as i64) + 1 {
+            return None;
+        }
+        pos += 1;
+    }
+    let signed = if neg { -acc } else { acc };
+    i32::try_from(signed).ok()
 }
 
 fn infer_elem(raw_name: &[u8; 4], elem_col: &[u8], is_het: bool) -> [u8; 2] {
@@ -312,9 +408,10 @@ fn parse_pdb(raw: &[u8], path: &Path, bfac_max: Option<f32>) -> Result<Structure
     let mut explicit_hs: Vec<ExplicitH> = Vec::new();
     let mut conect: Vec<(i32, i32)> = Vec::new();
 
-    // Track current residue key (chain, resseq, icode, resname, is_het) and per-residue primary altloc
+    // Track current residue key (chain, resseq, icode, resname, is_het) without per-residue HashMap
     let mut cur_res_key: Option<(u8, i32, u8, [u8; 3], bool)> = None;
-    let mut cur_res_alt: HashMap<[u8; 4], (usize, u8, f32)> = HashMap::new();
+    let mut cur_res_start: usize = 0;
+    let mut cur_res_has_alt: bool = false;
     let mut seen_model = false;
 
     for line in raw.split(|&b| b == b'\n') {
@@ -424,7 +521,8 @@ fn parse_pdb(raw: &[u8], path: &Path, bfac_max: Option<f32>) -> Result<Structure
             if let Some(prev) = residues.last_mut() {
                 prev.atom_end = atoms.len();
             }
-            cur_res_alt.clear();
+            cur_res_start = atoms.len();
+            cur_res_has_alt = false;
             cur_res_key = Some(rkey);
             let idx = residues.len();
             residues.push(Residue {
@@ -464,26 +562,37 @@ fn parse_pdb(raw: &[u8], path: &Path, bfac_max: Option<f32>) -> Result<Structure
             }
         }
 
-        // Altloc selection: prefer blank or 'A' or highest occupancy
-        if let Some(&(existing_idx, prev_alt, prev_occ)) = cur_res_alt.get(&name) {
-            let replace = (altloc == b' ' && prev_alt != b' ')
-                || (prev_alt != b' ' && occ > prev_occ + 1e-4);
-            if replace {
-                let a = &mut atoms[existing_idx];
-                a.serial = serial;
-                a.x = x;
-                a.y = y;
-                a.z = z;
-                a.occ = occ;
-                a.bfac = bfac;
-                a.altloc = altloc;
-                cur_res_alt.insert(name, (existing_idx, altloc, occ));
+        // Altloc selection: prefer blank or 'A' or highest occupancy (linear scan only on altloc residues)
+        if altloc != b' ' || cur_res_has_alt {
+            if altloc != b' ' {
+                cur_res_has_alt = true;
             }
-            continue;
+            let mut found_dup: Option<usize> = None;
+            for (offset, existing) in atoms[cur_res_start..].iter().enumerate() {
+                if existing.name == name {
+                    found_dup = Some(cur_res_start + offset);
+                    break;
+                }
+            }
+            if let Some(existing_idx) = found_dup {
+                let prev_alt = atoms[existing_idx].altloc;
+                let prev_occ = atoms[existing_idx].occ;
+                let replace = (occ > prev_occ + 1e-4 || altloc == b' ') && prev_alt != b' ';
+                if replace {
+                    let a = &mut atoms[existing_idx];
+                    a.serial = serial;
+                    a.x = x;
+                    a.y = y;
+                    a.z = z;
+                    a.occ = occ;
+                    a.bfac = bfac;
+                    a.altloc = altloc;
+                }
+                continue;
+            }
         }
 
         let a_idx = atoms.len();
-        cur_res_alt.insert(name, (a_idx, altloc, occ));
         if is_std && name == *b"CA  " {
             residues[res_idx].ca_idx = a_idx as i32;
         }
@@ -760,8 +869,7 @@ fn parse_mmcif(raw: &[u8], path: &Path, bfac_max: Option<f32>) -> Result<Structu
                 }
             }
             if let Some(&(existing_idx, prev_alt, prev_occ)) = cur_res_alt.get(&name) {
-                let replace = (altloc == b' ' && prev_alt != b' ')
-                    || (prev_alt != b' ' && occ > prev_occ + 1e-4);
+                let replace = (occ > prev_occ + 1e-4 || altloc == b' ') && prev_alt != b' ';
                 if replace {
                     let a = &mut atoms[existing_idx];
                     a.serial = serial;
@@ -823,12 +931,7 @@ pub fn dist2_f64(a: &Atom, b: &Atom) -> f64 {
 
 pub fn find_atom_in_res(st: &Structure, res_idx: usize, name: &[u8; 4]) -> Option<usize> {
     let r = &st.residues[res_idx];
-    for idx in r.atom_start..r.atom_end {
-        if &st.atoms[idx].name == name {
-            return Some(idx);
-        }
-    }
-    None
+    (r.atom_start..r.atom_end).find(|&idx| &st.atoms[idx].name == name)
 }
 
 fn finalize_structure(st: &mut Structure, ss_max: f64, omit_disulphides: bool) {
@@ -925,12 +1028,17 @@ pub fn build_covalent_graph(st: &Structure, min_cov_sep: i32) -> (Vec<Vec<i32>>,
     for r_idx in 0..st.residues.len() {
         let r = &st.residues[r_idx];
         if r.is_std_aa {
-            let mut by_name: HashMap<[u8; 4], usize> = HashMap::with_capacity(r.atom_end - r.atom_start);
-            for a_idx in r.atom_start..r.atom_end {
-                by_name.insert(st.atoms[a_idx].name, a_idx);
-            }
+            let r_atoms = &st.atoms[r.atom_start..r.atom_end];
+            let find_local = |nm: &[u8; 4]| -> Option<usize> {
+                for (off, at) in r_atoms.iter().enumerate() {
+                    if &at.name == nm {
+                        return Some(r.atom_start + off);
+                    }
+                }
+                None
+            };
             let mut link = |a: &[u8; 4], b: &[u8; 4]| {
-                if let (Some(&ia), Some(&ib)) = (by_name.get(a), by_name.get(b)) {
+                if let (Some(ia), Some(ib)) = (find_local(a), find_local(b)) {
                     add_edge(&mut adj, ia, ib);
                 }
             };
@@ -1071,8 +1179,8 @@ pub fn build_covalent_graph(st: &Structure, min_cov_sep: i32) -> (Vec<Vec<i32>>,
                     pr -= 1;
                 }
                 if st.residues[pr].is_std_aa && st.residues[pr].chain_seg == r.chain_seg {
-                    if let (Some(prev_c), Some(&cur_n)) =
-                        (find_atom_in_res(st, pr, b"C   "), by_name.get(b"N   "))
+                    if let (Some(prev_c), Some(cur_n)) =
+                        (find_atom_in_res(st, pr, b"C   "), find_local(b"N   "))
                     {
                         add_edge(&mut adj, prev_c, cur_n);
                     }
@@ -1185,6 +1293,15 @@ fn pack_cell_key(ix: i64, iy: i64, iz: i64) -> u64 {
 }
 
 #[inline]
+fn unpack_cell_key(key: u64) -> (i32, i32, i32) {
+    const BIAS: i64 = 1 << 19;
+    let ux = ((key >> 40) & 0xFFFFF) as i64 - BIAS;
+    let uy = ((key >> 20) & 0xFFFFF) as i64 - BIAS;
+    let uz = (key & 0xFFFFF) as i64 - BIAS;
+    (ux as i32, uy as i32, uz as i32)
+}
+
+#[inline]
 fn hash_u64(mut k: u64) -> usize {
     k ^= k >> 33;
     k = k.wrapping_mul(0xff51afd7ed558ccd);
@@ -1204,7 +1321,7 @@ pub fn build_spatial_grid(st: &Structure, cutoff: f64, active_flags: Option<&[u8
     let cs = cutoff.max(4.0) + 0.05;
     let inv_cs = 1.0 / cs;
 
-    let mut pairs: Vec<(u64, i32, i32, i32, i32)> = Vec::with_capacity(if active_flags.is_some() { n / 3 + 16 } else { n });
+    let mut pairs: Vec<(u64, i32)> = Vec::with_capacity(if active_flags.is_some() { n / 3 + 16 } else { n });
     for (i, a) in st.atoms.iter().enumerate() {
         if let Some(fl) = active_flags {
             if (fl[i] & 0x03) == 0 {
@@ -1215,9 +1332,9 @@ pub fn build_spatial_grid(st: &Structure, cutoff: f64, active_flags: Option<&[u8
         let iy = (a.y * inv_cs).floor() as i64;
         let iz = (a.z * inv_cs).floor() as i64;
         let key = pack_cell_key(ix, iy, iz);
-        pairs.push((key, i as i32, ix as i32, iy as i32, iz as i32));
+        pairs.push((key, i as i32));
     }
-    pairs.sort_unstable_by_key(|p| (p.0, p.1));
+    pairs.sort_unstable();
 
     let m = pairs.len();
     let mut sxf = Vec::with_capacity(m);
@@ -1231,9 +1348,7 @@ pub fn build_spatial_grid(st: &Structure, cutoff: f64, active_flags: Option<&[u8
     let mut idx = 0usize;
     while idx < m {
         let key = pairs[idx].0;
-        let cx = pairs[idx].2;
-        let cy = pairs[idx].3;
-        let cz = pairs[idx].4;
+        let (cx, cy, cz) = unpack_cell_key(key);
         let start = idx as i32;
         while idx < m && pairs[idx].0 == key {
             let oi = pairs[idx].1;

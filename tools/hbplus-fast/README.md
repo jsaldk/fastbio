@@ -21,6 +21,32 @@ Key engineering highlights:
 
 ---
 
+## v0.2.0 CPU Engine Optimizations (v0.1.0 -> v0.2.0)
+
+Interleaved A/B benchmarks (median of 5 runs per side, 100% byte-identical `.hb2`/`.nb2` body parity vs `v0.1.0` and `1t == 16t`, pure CPU AVX2 default, 0 MiB VRAM):
+
+```text
+Workload                             Mode              Speedup   v0.1.0 -> v0.2.0       Peak RSS (v0.1.0 -> v0.2.0)   Parity
+--------------------------------------------------------------------------------------------------------------------------------
+LARGE32 (34k lines, .hb2)            CPU 1t (AVX2)      1.75x    53.85 ms -> 30.84 ms   11.3 MiB -> 11.3 MiB          100% exact
+LARGE32 (34k lines, -N .nb2)         CPU 1t (AVX2)      1.51x    275.67 ms -> 182.58 ms 22.3 MiB -> 22.3 MiB          100% exact
+LARGE32 (34k lines, -N .nb2)         CPU 8t (AVX2)      2.08x    519.44 ms -> 250.30 ms 25.3 MiB -> 25.3 MiB          100% exact
+LARGE32 (34k lines, -N .nb2)         CPU 16t (AVX2)     1.86x    259.75 ms -> 139.73 ms 19.3 MiB -> 19.3 MiB          100% exact
+3PTB.cif (.hb2)                      CPU 1t (AVX2)      1.14x    4.78 ms -> 4.19 ms     10.0 MiB -> 10.0 MiB          100% exact
+200-PDB batch (.hb2)                 CPU 1t (AVX2)      1.73x    398.36 ms -> 230.32 ms 10.0 MiB -> 10.0 MiB          100% exact
+200-PDB batch (-N .nb2)              CPU 1t (AVX2)      1.48x    1068.74 ms -> 723.17 ms 10.0 MiB -> 10.0 MiB         100% exact
+200-PDB batch (.hb2)                 CPU 8t (AVX2)      1.15x    366.80 ms -> 320.04 ms 10.0 MiB -> 10.0 MiB          100% exact
+200-PDB batch (-N .nb2)              CPU 8t (AVX2)      1.36x    1074.70 ms -> 789.05 ms 10.0 MiB -> 10.0 MiB         100% exact
+```
+
+Key v0.2.0 changes:
+- Cosine-gated angle rejection (`hb_angle_deg_min`) and squared-distance pre-checks before `sqrt` in H-bond evaluation (skipping the 24-term Taylor series `asin` on failing angles while preserving exact bit-for-bit boundary behavior).
+- Fixed-donor `-N` mode selects the closest H by squared distance before computing `sqrt`, `DHA`, and `H-A-AA` once for the winning hydrogen.
+- Fast sorted exclusion bounds-check and small-slice linear scan in `hb_is_excluded`; hoisted per-atom coordinates/flags in C11 AVX-512/AVX2/scalar loops with strictly unaligned loads.
+- Zero-allocation byte-level PDB coordinate/integer parsing, per-residue `HashMap` removal in PDB parsing and covalent graph construction, compact 16-byte spatial-grid sort keys, lock-free `AtomicBool` error flag in batch workers, and fast exact fixed-point `.hb2`/`.nb2` output formatting.
+
+---
+
 ## Performance Benchmarks (HBPLUS v3.2 vs hbplus-fast v0.1.0)
 
 Matched whole-command wall time (best of 3 runs on local NVMe storage), peak host RSS, and GPU VRAM on real wwPDB structures (CPU: AMD EPYC 7452 AVX2; GPU: NVIDIA L40 `sm_89` and NVIDIA RTX A5000 `sm_86`, 1 host CPU core):

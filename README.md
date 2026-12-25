@@ -1032,9 +1032,9 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>100% byte-exact CPU=L40=A5000 CU13=CU12</sub></td>
     </tr>
     <tr>
-      <td rowspan="2"><b><a href="tools/hbplus-fast/README.md">hbplus-fast</a></b><br><sub>HBPLUS v3.2 (H-bonds <code>.hb2</code> &amp; <code>-N</code> contacts <code>.nb2</code>) · <a href="https://www.ebi.ac.uk/thornton-srv/software/HBPLUS/">Code</a> · <a href="https://doi.org/10.1006/jmbi.1994.1334">Paper</a></sub></td>
+      <td rowspan="2"><b><a href="tools/hbplus-fast/README.md">hbplus-fast</a></b><br><sub>HBPLUS v3.2 (v0.2.0) · <a href="https://www.ebi.ac.uk/thornton-srv/software/HBPLUS/">Code</a> · <a href="https://doi.org/10.1006/jmbi.1994.1334">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-29-9-62-0x.svg" alt="29.9-62.0x"><br><sub>62.0× 200-PDB batch <code>.hb2</code> · 32.7× 35.6k-atom <code>7ua3A</code> · 29.9× <code>-N</code> batch (16t)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-29-9-62-0x.svg" alt="29.9-62.0x"><br><sub>62.0× 200-PDB · +2.08× LARGE32 <code>.nb2</code> · +1.75× <code>.hb2</code> (v0.2)</sub></td>
       <td><sub>3.10s → <b>0.05s</b> (200 PDB) · 0.98s → <b>0.03s</b> (<code>7ua3A</code>)</sub></td>
       <td><sub>18M → <b>11.2M</b> RAM (0 VRAM, no static atom cap)</sub></td>
       <td><sub>98.6–100% HB F1 (0.000 Å MAE) · 99.97–100% <code>-N</code> F1</sub></td>

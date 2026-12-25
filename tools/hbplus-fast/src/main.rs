@@ -1,4 +1,4 @@
-//! hbplus-fast v0.1.0 — Clean-room MIT Rust + C11 AVX-512/AVX2 SIMD + optional
+//! hbplus-fast v0.2.0 — Clean-room MIT Rust + C11 AVX-512/AVX2 SIMD + optional
 //! dual CUDA 13/12 acceleration of HBPLUS v3.2 hydrogen-bond and non-bonded
 //! contact analysis (McDonald & Thornton, J. Mol. Biol. 1994, 238:777-793).
 
@@ -20,9 +20,9 @@ use pdb::{build_covalent_graph, build_spatial_grid, parse_structure, SpatialGrid
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-const VERSION: &str = "0.1.0";
+const VERSION: &str = "0.2.0";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DeviceMode {
@@ -543,15 +543,17 @@ fn run(opts: &CliOpts) -> Result<(), String> {
                 } else {
                     let out_threads = eff_threads.max(1).min(chunk_len);
                     let next_w = AtomicUsize::new(0);
+                    let has_err = AtomicBool::new(false);
                     let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
                     let preps_slice = &preps[start..end];
                     let hits_slice = &batch_hits;
                     std::thread::scope(|s| {
                         for _ in 0..out_threads {
                             let nw = &next_w;
+                            let he = &has_err;
                             let err_ref = &first_err;
                             s.spawn(move || loop {
-                                if err_ref.lock().unwrap().is_some() {
+                                if he.load(Ordering::Relaxed) {
                                     break;
                                 }
                                 let k = nw.fetch_add(1, Ordering::Relaxed);
@@ -559,6 +561,7 @@ fn run(opts: &CliOpts) -> Result<(), String> {
                                     break;
                                 }
                                 if let Err(e) = emit_outputs(&preps_slice[k], &hits_slice[k], opts) {
+                                    he.store(true, Ordering::Relaxed);
                                     let mut g = err_ref.lock().unwrap();
                                     if g.is_none() {
                                         *g = Some(e);
@@ -627,6 +630,7 @@ fn run(opts: &CliOpts) -> Result<(), String> {
     let next = AtomicUsize::new(0);
     let total_atoms = AtomicUsize::new(0);
     let total_hits = AtomicUsize::new(0);
+    let has_err = AtomicBool::new(false);
     let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
     std::thread::scope(|s| {
@@ -634,9 +638,10 @@ fn run(opts: &CliOpts) -> Result<(), String> {
             let next_ref = &next;
             let ta_ref = &total_atoms;
             let th_ref = &total_hits;
+            let he = &has_err;
             let err_ref = &first_err;
             s.spawn(move || loop {
-                if err_ref.lock().unwrap().is_some() {
+                if he.load(Ordering::Relaxed) {
                     break;
                 }
                 let idx = next_ref.fetch_add(1, Ordering::Relaxed);
@@ -663,6 +668,7 @@ fn run(opts: &CliOpts) -> Result<(), String> {
                         th_ref.fetch_add(nh, Ordering::Relaxed);
                     }
                     Err(e) => {
+                        he.store(true, Ordering::Relaxed);
                         let mut g = err_ref.lock().unwrap();
                         if g.is_none() {
                             *g = Some(e);

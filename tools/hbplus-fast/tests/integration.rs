@@ -1,12 +1,12 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_hbplus-fast"))
 }
 
-fn write_test_helix_pdb(dir: &PathBuf) -> PathBuf {
+fn write_test_helix_pdb(dir: &Path) -> PathBuf {
     // Minimal synthetic alpha-helical pentapeptide with classic i -> i+4 backbone H-bond
     // plus a Ser sidechain H-bond and a water molecule.
     let pdb = "\

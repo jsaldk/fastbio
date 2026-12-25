@@ -41,6 +41,40 @@ typedef struct {
     int32_t nb_mode;    /* 0 = H-bond (.hb2), 1 = non-bonded (.nb2) */
 } HbParams;
 
+typedef struct {
+    double  d_max;
+    double  d_max_pad2;
+    double  h_max;
+    double  h_max_pad2;
+    double  dha_min;
+    double  haaa_min;
+    double  daaa_min;
+    double  cos_dha_pad;
+    double  cos_haaa_pad;
+    double  cos_daaa_pad;
+    int32_t nb_mode;
+} HbParamsPre;
+
+HB_HD HbParamsPre hb_precompute_params(const HbParams *p) {
+    const double DEG2RAD = 0.01745329251994329577;
+    const double PAD = 1e-9;
+    HbParamsPre out;
+    out.d_max = p->d_max;
+    double dpad = p->d_max + 1e-12;
+    out.d_max_pad2 = dpad * dpad;
+    out.h_max = p->h_max;
+    double hpad = p->h_max + 1e-12;
+    out.h_max_pad2 = hpad * hpad;
+    out.dha_min = p->dha_min;
+    out.haaa_min = p->haaa_min;
+    out.daaa_min = p->daaa_min;
+    out.cos_dha_pad = (p->dha_min <= 0.0) ? 2.0 : ((p->dha_min == 90.0) ? PAD : (cos(p->dha_min * DEG2RAD) + PAD));
+    out.cos_haaa_pad = (p->haaa_min <= 0.0) ? 2.0 : ((p->haaa_min == 90.0) ? PAD : (cos(p->haaa_min * DEG2RAD) + PAD));
+    out.cos_daaa_pad = (p->daaa_min <= 0.0) ? 2.0 : ((p->daaa_min == 90.0) ? PAD : (cos(p->daaa_min * DEG2RAD) + PAD));
+    out.nb_mode = p->nb_mode;
+    return out;
+}
+
 /* Pure IEEE-754 double-precision asin(z) for 0 <= z <= 0.5 using exact
  * 24-term Taylor series: sum_{k=0}^{24} c_k z^{2k+1}.
  * Uses ONLY +, -, *, / so CPU (-ffp-contract=off) and CUDA (--fmad=false)
@@ -109,8 +143,38 @@ HB_HD double hb_angle_deg(
     return hb_acos_deg(c);
 }
 
-/* Binary search in small sorted covalent exclusion slice [lo, hi). */
+/* Fast cosine-gated angle A-B-C in degrees. Rejects early without hb_acos_deg
+ * when the angle clearly fails min_deg (cos_reject = cos(min_deg) + eps).
+ * Returns -2.0 on fast-reject, -1.0 if degenerate, or exact angle in degrees. */
+HB_HD double hb_angle_deg_min(
+    double ax, double ay, double az,
+    double bx, double by, double bz,
+    double cx, double cy, double cz,
+    double cos_reject
+) {
+    double ux = ax - bx, uy = ay - by, uz = az - bz;
+    double vx = cx - bx, vy = cy - by, vz = cz - bz;
+    double lu2 = ux * ux + uy * uy + uz * uz;
+    double lv2 = vx * vx + vy * vy + vz * vz;
+    if (lu2 <= 1e-24 || lv2 <= 1e-24) return -1.0;
+    double denom = sqrt(lu2 * lv2);
+    if (denom <= 1e-24) return -1.0;
+    double c = (ux * vx + uy * vy + uz * vz) / denom;
+    if (c > cos_reject) return -2.0;
+    return hb_acos_deg(c);
+}
+
+/* Fast exclusion check in sorted covalent exclusion slice [lo, hi). */
 HB_HD int hb_is_excluded(const int32_t *excl_idx, int32_t lo, int32_t hi, int32_t target) {
+    if (lo >= hi || target < excl_idx[lo] || target > excl_idx[hi - 1]) return 0;
+    int32_t len = hi - lo;
+    if (len <= 16) {
+        for (int32_t k = lo; k < hi; ++k) {
+            int32_t v = excl_idx[k];
+            if (v >= target) return (v == target);
+        }
+        return 0;
+    }
     while (lo < hi) {
         int32_t mid = lo + ((hi - lo) >> 1);
         int32_t v = excl_idx[mid];
@@ -157,6 +221,137 @@ HB_HD void hb_cone_h(
     *hx_out = dx + r_cos * ux + r_sin * wx;
     *hy_out = dy + r_cos * uy + r_sin * wy;
     *hz_out = dz + r_cos * uz + r_sin * wz;
+}
+
+/* Fast directed donor -> acceptor hydrogen bond evaluator using precomputed
+ * squared cutoffs and cosine reject thresholds. Bit-exact with hb_eval_hbond_dir. */
+HB_HD int hb_eval_hbond_dir_pre(
+    int32_t d, int32_t a, double da,
+    const double *x, const double *y, const double *z,
+    const uint8_t *flags,
+    const double *hx, const double *hy, const double *hz,
+    const int32_t *aa0, const int32_t *aa1,
+    const HbParamsPre *p,
+    HbHit *out
+) {
+    uint8_t fd = flags[d];
+    uint8_t fa = flags[a];
+    if (!(fd & HB_FLAG_DONOR) || !(fa & HB_FLAG_ACCEPTOR)) return 0;
+
+    double dx = x[d], dy = y[d], dz = z[d];
+    double ax = x[a], ay = y[a], az = z[a];
+    uint32_t n_aa = HB_GET_NAA(fa);
+
+    double daaa_rep = -1.0;
+    if (n_aa > 0) {
+        int32_t k0 = aa0[a];
+        double ang0 = hb_angle_deg_min(dx, dy, dz, ax, ay, az, x[k0], y[k0], z[k0], p->cos_daaa_pad);
+        if (ang0 < p->daaa_min) return 0;
+        daaa_rep = ang0;
+        if (n_aa > 1) {
+            int32_t k1 = aa1[a];
+            double ang1 = hb_angle_deg_min(dx, dy, dz, ax, ay, az, x[k1], y[k1], z[k1], p->cos_daaa_pad);
+            if (ang1 < p->daaa_min) return 0;
+            if (ang1 < daaa_rep) daaa_rep = ang1;
+        }
+    }
+
+    uint32_t dkind = HB_GET_DKIND(fd);
+    if (dkind == HB_DKIND_FREE) {
+        double free_dmax = p->h_max + 1.0;
+        if (p->d_max < free_dmax) free_dmax = p->d_max;
+        if (da > free_dmax) return 0;
+        out->d_idx = d;
+        out->a_idx = a;
+        out->da    = da;
+        out->dha   = -1.0;
+        out->ha    = -1.0;
+        out->haaa  = -1.0;
+        out->daaa  = daaa_rep;
+        return 1;
+    }
+
+    if (dkind == HB_DKIND_CONE) {
+        int32_t b3 = d * 3;
+        double hxp, hyp, hzp;
+        hb_cone_h(dx, dy, dz, ax, ay, az,
+                  hx[b3], hy[b3], hz[b3],
+                  hx[b3 + 1], hy[b3 + 1],
+                  &hxp, &hyp, &hzp);
+        double dxh = hxp - ax, dyh = hyp - ay, dzh = hzp - az;
+        double ha2 = dxh * dxh + dyh * dyh + dzh * dzh;
+        if (ha2 > p->h_max_pad2) return 0;
+        double ha = sqrt(ha2);
+        if (ha > p->h_max) return 0;
+        double dha = hb_angle_deg_min(dx, dy, dz, hxp, hyp, hzp, ax, ay, az, p->cos_dha_pad);
+        if (dha < p->dha_min) return 0;
+        double haaa_rep = -1.0;
+        if (n_aa > 0) {
+            int32_t k0 = aa0[a];
+            double ang0 = hb_angle_deg_min(hxp, hyp, hzp, ax, ay, az, x[k0], y[k0], z[k0], p->cos_haaa_pad);
+            if (ang0 < p->haaa_min) return 0;
+            haaa_rep = ang0;
+            if (n_aa > 1) {
+                int32_t k1 = aa1[a];
+                double ang1 = hb_angle_deg_min(hxp, hyp, hzp, ax, ay, az, x[k1], y[k1], z[k1], p->cos_haaa_pad);
+                if (ang1 < p->haaa_min) return 0;
+            }
+        }
+        out->d_idx = d;
+        out->a_idx = a;
+        out->da    = da;
+        out->dha   = dha;
+        out->ha    = ha;
+        out->haaa  = haaa_rep;
+        out->daaa  = daaa_rep;
+        return 1;
+    }
+
+    uint32_t nh = HB_GET_NH(fd);
+    int found = 0;
+    double best_ha = 1e30;
+    double best_dha = -1.0;
+    double best_haaa = -1.0;
+    int32_t b3 = d * 3;
+    for (uint32_t k = 0; k < nh; ++k) {
+        double hxp = hx[b3 + (int32_t)k];
+        double hyp = hy[b3 + (int32_t)k];
+        double hzp = hz[b3 + (int32_t)k];
+        double dxh = hxp - ax, dyh = hyp - ay, dzh = hzp - az;
+        double ha2 = dxh * dxh + dyh * dyh + dzh * dzh;
+        if (ha2 > p->h_max_pad2) continue;
+        double ha = sqrt(ha2);
+        if (ha > p->h_max) continue;
+        double dha = hb_angle_deg_min(dx, dy, dz, hxp, hyp, hzp, ax, ay, az, p->cos_dha_pad);
+        if (dha < p->dha_min) continue;
+        double haaa_rep = -1.0;
+        if (n_aa > 0) {
+            int32_t k0 = aa0[a];
+            double ang0 = hb_angle_deg_min(hxp, hyp, hzp, ax, ay, az, x[k0], y[k0], z[k0], p->cos_haaa_pad);
+            if (ang0 < p->haaa_min) continue;
+            haaa_rep = ang0;
+            if (n_aa > 1) {
+                int32_t k1 = aa1[a];
+                double ang1 = hb_angle_deg_min(hxp, hyp, hzp, ax, ay, az, x[k1], y[k1], z[k1], p->cos_haaa_pad);
+                if (ang1 < p->haaa_min) continue;
+            }
+        }
+        if (!found || ha < best_ha) {
+            found = 1;
+            best_ha = ha;
+            best_dha = dha;
+            best_haaa = haaa_rep;
+        }
+    }
+    if (!found) return 0;
+    out->d_idx = d;
+    out->a_idx = a;
+    out->da    = da;
+    out->dha   = best_dha;
+    out->ha    = best_ha;
+    out->haaa  = best_haaa;
+    out->daaa  = daaa_rep;
+    return 1;
 }
 
 /* Evaluate directed donor -> acceptor hydrogen bond.
@@ -336,22 +531,29 @@ HB_HD void hb_eval_nb_pair(
         }
     } else if (dkind == HB_DKIND_FIXED) {
         uint32_t nh = HB_GET_NH(fd);
-        double best_ha = 1e30;
+        double best_ha2 = 1e60;
+        int32_t best_k = -1;
         int32_t b3 = d * 3;
         for (uint32_t k = 0; k < nh; ++k) {
             double hxp = hx[b3 + (int32_t)k];
             double hyp = hy[b3 + (int32_t)k];
             double hzp = hz[b3 + (int32_t)k];
             double dxh = hxp - ax, dyh = hyp - ay, dzh = hzp - az;
-            double cand_ha = sqrt(dxh * dxh + dyh * dyh + dzh * dzh);
-            if (cand_ha < best_ha) {
-                best_ha = cand_ha;
-                ha = cand_ha;
-                dha = hb_angle_deg(dx, dy, dz, hxp, hyp, hzp, ax, ay, az);
-                if (n_aa > 0) {
-                    int32_t k0 = aa0[a];
-                    haaa_rep = hb_angle_deg(hxp, hyp, hzp, ax, ay, az, x[k0], y[k0], z[k0]);
-                }
+            double cand_ha2 = dxh * dxh + dyh * dyh + dzh * dzh;
+            if (cand_ha2 < best_ha2) {
+                best_ha2 = cand_ha2;
+                best_k = (int32_t)k;
+            }
+        }
+        if (best_k >= 0) {
+            double hxp = hx[b3 + best_k];
+            double hyp = hy[b3 + best_k];
+            double hzp = hz[b3 + best_k];
+            ha = sqrt(best_ha2);
+            dha = hb_angle_deg(dx, dy, dz, hxp, hyp, hzp, ax, ay, az);
+            if (n_aa > 0) {
+                int32_t k0 = aa0[a];
+                haaa_rep = hb_angle_deg(hxp, hyp, hzp, ax, ay, az, x[k0], y[k0], z[k0]);
             }
         }
     }
@@ -392,10 +594,14 @@ HB_HD int hb_eval_candidate_pair(
     double dx = x[lo] - x[hi];
     double dy = y[lo] - y[hi];
     double dz = z[lo] - z[hi];
-    double da = sqrt(dx * dx + dy * dy + dz * dz);
-    if (da > p->d_max) return 0;
+    double da2 = dx * dx + dy * dy + dz * dz;
+    double dpad = p->d_max + 1e-12;
+    if (da2 > dpad * dpad) return 0;
 
     if (hb_is_excluded(excl_idx, excl_off[lo], excl_off[lo + 1], hi)) return 0;
+
+    double da = sqrt(da2);
+    if (da > p->d_max) return 0;
 
     if (p->nb_mode) {
         hb_eval_nb_pair(lo, hi, da, x, y, z, flags, hx, hy, hz, aa0, aa1, &tmp_hits[0]);

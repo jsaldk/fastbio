@@ -34,9 +34,9 @@ int32_t hb_resolve_simd(int32_t requested) {
     return best;
 }
 
-static int hb_hitvec_push(HbHitVec *v, const HbHit *h) {
-    if (v->len >= v->cap) {
-        int64_t ncap = (v->cap < 256) ? 256 : (v->cap * 2);
+static inline int hb_hitvec_push(HbHitVec *v, const HbHit *h) {
+    if (__builtin_expect(v->len >= v->cap, 0)) {
+        int64_t ncap = (v->cap < 1024) ? 1024 : (v->cap * 2);
         HbHit *nd = (HbHit *)realloc(v->data, (size_t)ncap * sizeof(HbHit));
         if (!nd) return -1;
         v->data = nd;
@@ -55,6 +55,58 @@ void hb_hitvec_free(HbHitVec *v) {
     }
 }
 
+static inline int hb_scalar_eval_pair(
+    const HbGridView *g, const HbParamsPre *pp,
+    int32_t oi, int32_t oj, uint8_t fi,
+    double xi_d, double yi_d, double zi_d,
+    HbHitVec *out_vec
+) {
+    int32_t lo, hi;
+    if (oi < oj) {
+        lo = oi;
+        hi = oj;
+    } else if (oi > oj) {
+        lo = oj;
+        hi = oi;
+    } else {
+        return 0;
+    }
+    if (!pp->nb_mode) {
+        uint8_t fj = g->flags[oj];
+        int can_ij = ((fi & HB_FLAG_DONOR) && (fj & HB_FLAG_ACCEPTOR));
+        int can_ji = ((fj & HB_FLAG_DONOR) && (fi & HB_FLAG_ACCEPTOR));
+        if (!can_ij && !can_ji) return 0;
+    }
+    double dx = xi_d - g->x[oj];
+    double dy = yi_d - g->y[oj];
+    double dz = zi_d - g->z[oj];
+    double da2 = dx * dx + dy * dy + dz * dz;
+    if (da2 > pp->d_max_pad2) return 0;
+    if (hb_is_excluded(g->excl_idx, g->excl_off[lo], g->excl_off[lo + 1], hi)) return 0;
+    double da = sqrt(da2);
+    if (da > pp->d_max) return 0;
+    if (pp->nb_mode) {
+        HbHit h;
+        hb_eval_nb_pair(lo, hi, da, g->x, g->y, g->z, g->flags,
+                        g->hx, g->hy, g->hz, g->aa0, g->aa1, &h);
+        return hb_hitvec_push(out_vec, &h);
+    }
+    HbHit tmp[2];
+    int nh = 0;
+    if (hb_eval_hbond_dir_pre(lo, hi, da, g->x, g->y, g->z, g->flags,
+                              g->hx, g->hy, g->hz, g->aa0, g->aa1, pp, &tmp[nh])) {
+        ++nh;
+    }
+    if (hb_eval_hbond_dir_pre(hi, lo, da, g->x, g->y, g->z, g->flags,
+                              g->hx, g->hy, g->hz, g->aa0, g->aa1, pp, &tmp[nh])) {
+        ++nh;
+    }
+    for (int k = 0; k < nh; ++k) {
+        if (hb_hitvec_push(out_vec, &tmp[k]) != 0) return -1;
+    }
+    return 0;
+}
+
 static int32_t hb_eval_cells_scalar(
     const HbGridView *g,
     const HbParams   *p,
@@ -68,6 +120,7 @@ static int32_t hb_eval_cells_scalar(
     const float *syf = g->syf;
     const float *szf = g->szf;
     const int32_t *orig = g->orig_idx;
+    const HbParamsPre pp = hb_precompute_params(p);
 
     for (int32_t c = cell_lo; c < cell_hi; ++c) {
         int32_t a0 = g->cell_start[c];
@@ -79,21 +132,14 @@ static int32_t hb_eval_cells_scalar(
         for (int32_t si = a0; si < a1; ++si) {
             float xi = sxf[si], yi = syf[si], zi = szf[si];
             int32_t oi = orig[si];
+            uint8_t fi = g->flags[oi];
+            double xi_d = g->x[oi], yi_d = g->y[oi], zi_d = g->z[oi];
             for (int32_t sj = si + 1; sj < a1; ++sj) {
                 float dx = sxf[sj] - xi;
                 float dy = syf[sj] - yi;
                 float dz = szf[sj] - zi;
                 if (dx * dx + dy * dy + dz * dz <= cut2) {
-                    HbHit tmp[2];
-                    int nh = hb_eval_candidate_pair(
-                        oi, orig[sj],
-                        g->x, g->y, g->z, g->flags,
-                        g->hx, g->hy, g->hz,
-                        g->aa0, g->aa1,
-                        g->excl_off, g->excl_idx, p, tmp);
-                    for (int k = 0; k < nh; ++k) {
-                        if (hb_hitvec_push(out_vec, &tmp[k]) != 0) return -1;
-                    }
+                    if (hb_scalar_eval_pair(g, &pp, oi, orig[sj], fi, xi_d, yi_d, zi_d, out_vec) != 0) return -1;
                 }
             }
         }
@@ -106,21 +152,14 @@ static int32_t hb_eval_cells_scalar(
             for (int32_t si = a0; si < a1; ++si) {
                 float xi = sxf[si], yi = syf[si], zi = szf[si];
                 int32_t oi = orig[si];
+                uint8_t fi = g->flags[oi];
+                double xi_d = g->x[oi], yi_d = g->y[oi], zi_d = g->z[oi];
                 for (int32_t sj = b0; sj < b1; ++sj) {
                     float dx = sxf[sj] - xi;
                     float dy = syf[sj] - yi;
                     float dz = szf[sj] - zi;
                     if (dx * dx + dy * dy + dz * dz <= cut2) {
-                        HbHit tmp[2];
-                        int nh = hb_eval_candidate_pair(
-                            oi, orig[sj],
-                            g->x, g->y, g->z, g->flags,
-                            g->hx, g->hy, g->hz,
-                            g->aa0, g->aa1,
-                            g->excl_off, g->excl_idx, p, tmp);
-                        for (int k = 0; k < nh; ++k) {
-                            if (hb_hitvec_push(out_vec, &tmp[k]) != 0) return -1;
-                        }
+                        if (hb_scalar_eval_pair(g, &pp, oi, orig[sj], fi, xi_d, yi_d, zi_d, out_vec) != 0) return -1;
                     }
                 }
             }
