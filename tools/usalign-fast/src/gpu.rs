@@ -123,8 +123,8 @@ impl GpuEngine {
                 errors.push(format!("{}: {}", path.display(), last_dlerror()));
                 continue;
             }
-            let probe = unsafe { dlsym(h, b"usac_probe\0".as_ptr() as *const c_char) };
-            let align = unsafe { dlsym(h, b"usac_align\0".as_ptr() as *const c_char) };
+            let probe = unsafe { dlsym(h, c"usac_probe".as_ptr() as *const c_char) };
+            let align = unsafe { dlsym(h, c"usac_align".as_ptr() as *const c_char) };
             if probe.is_null() || align.is_null() {
                 errors.push(format!("{}: missing symbols", path.display()));
                 unsafe { dlclose(h) };

@@ -867,9 +867,9 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>CPU=CU13=CU12 exact (v4/v5 DB &amp; PSSM)</sub></td>
     </tr>
     <tr>
-      <td rowspan="2"><b><a href="tools/usalign-fast/README.md">usalign-fast</a></b><br><sub>US-align 20220511 (monomer/multimer/RNA) · <a href="https://zhanggroup.org/US-align/">Code</a> · <a href="https://doi.org/10.1038/s41592-022-01585-1">Paper</a></sub></td>
+      <td rowspan="2"><b><a href="tools/usalign-fast/README.md">usalign-fast</a></b><br><sub>US-align 20220511 (v0.2.0) · <a href="https://zhanggroup.org/US-align/">Code</a> · <a href="https://doi.org/10.1038/s41592-022-01585-1">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-25-3-75-7x.svg" alt="25.3-75.7x"><br><sub>75.7× 100×100 · 74.5× SCOPe · 46.0× RNA · 25.3× multimer <code>-mm 1</code> (16t, default CPU)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-25-3-75-7x.svg" alt="25.3-75.7x"><br><sub>75.7× 100×100 (+1.29× v0.2, −45% RSS) · 25.3× multimer</sub></td>
       <td><sub>146.1s → <b>1.93s</b> (4,950 pairs) · 9.68s → <b>0.13s</b> (SCOPe)</sub></td>
       <td><sub><b>2–9M</b> RAM (651 KB bin, 0 VRAM)</sub></td>
       <td><sub>r=0.9994 (|ΔTM|=0.00056) · exact Hungarian chains</sub></td>

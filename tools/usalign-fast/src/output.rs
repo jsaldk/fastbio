@@ -9,7 +9,7 @@ use std::io::{BufWriter, Write};
 
 pub const VERSION_BANNER: &str = "\n\
  ********************************************************************\n\
- * US-align (usalign-fast v0.1.0, compatible with 20220511)         *\n\
+ * US-align (usalign-fast v0.2.0, compatible with 20220511)         *\n\
  * Universal Structure Alignment of Proteins and Nucleic Acids      *\n\
  * Reference: C Zhang, M Shine, AM Pyle, Y Zhang. (2022) Nat Methods*\n\
  ********************************************************************\n";

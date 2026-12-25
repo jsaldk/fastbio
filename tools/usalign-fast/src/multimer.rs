@@ -186,7 +186,8 @@ pub fn format_chain_alignment(
 }
 
 /// Build a PairReport for a single monomer pair result.
-pub fn make_monomer_report(
+#[allow(clippy::too_many_arguments)]
+pub fn make_monomer_report_fmt(
     raw1: &str,
     raw2: &str,
     c1: &Chain,
@@ -195,11 +196,15 @@ pub fn make_monomer_report(
     include_model: bool,
     d_cut: f32,
     is_cp: Option<bool>,
+    need_aln_strings: bool,
 ) -> PairReport {
     let name1 = format!("{}{}", raw1, c1.label_suffix(include_model));
     let name2 = format!("{}{}", raw2, c2.label_suffix(include_model));
-    let (aln1, aln_mid, aln2) =
-        format_chain_alignment(c1, c2, &res.m1, &res.m2, &res.dpair, res.l_ali, d_cut);
+    let (aln1, aln_mid, aln2) = if need_aln_strings {
+        format_chain_alignment(c1, c2, &res.m1, &res.m2, &res.dpair, res.l_ali, d_cut)
+    } else {
+        (String::new(), String::new(), String::new())
+    };
     PairReport {
         name1,
         name2,
@@ -214,6 +219,20 @@ pub fn make_monomer_report(
         raw_name1: raw1.to_string(),
         raw_name2: raw2.to_string(),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn make_monomer_report(
+    raw1: &str,
+    raw2: &str,
+    c1: &Chain,
+    c2: &Chain,
+    res: AlignResult,
+    include_model: bool,
+    d_cut: f32,
+    is_cp: Option<bool>,
+) -> PairReport {
+    make_monomer_report_fmt(raw1, raw2, c1, c2, res, include_model, d_cut, is_cp, true)
 }
 
 /// Align two oligomeric/multimeric complexes (`-mm 1`).
@@ -372,8 +391,7 @@ pub fn align_multimer(
                 let ca = &st1.chains[a];
                 let cb = &st2.chains[b];
                 let inv = &invmaps_grid[a][b];
-                for j in 1..=cb.n {
-                    let i = inv[j];
+                for (j, &i) in inv.iter().enumerate().take(cb.n + 1).skip(1) {
                     if i >= 1 && (i as usize) <= ca.n {
                         let iu = i as usize;
                         let px = ca.x[iu] as f64;
@@ -453,11 +471,11 @@ pub fn align_multimer(
         order1.push(a);
         order2.push(b);
     }
-    for a in 0..k1 {
-        if !used1[a] { order1.push(a); }
+    for (a, &u) in used1.iter().enumerate().take(k1) {
+        if !u { order1.push(a); }
     }
-    for b in 0..k2 {
-        if !used2[b] { order2.push(b); }
+    for (b, &u) in used2.iter().enumerate().take(k2) {
+        if !u { order2.push(b); }
     }
 
     let mut cat1 = Chain::new(String::new(), 1, complex_is_rna);
@@ -491,8 +509,7 @@ pub fn align_multimer(
         let cb = &st2.chains[b];
         let inv = &best_invmaps[idx];
         let start_k = m1_cat.len();
-        for j in 1..=cb.n {
-            let i = inv[j];
+        for (j, &i) in inv.iter().enumerate().take(cb.n + 1).skip(1) {
             if i >= 1 && (i as usize) <= ca.n {
                 let iu = i as usize;
                 let rx = (best_u[0][0] * ca.x[iu] as f64 + best_u[0][1] * ca.y[iu] as f64 + best_t[0] + best_u[0][2] * ca.z[iu] as f64) as f32;
@@ -661,6 +678,7 @@ pub fn align_cp(
 }
 
 /// `-byresi` / `-TMscore` modes (1 = same residue number, 2 = same chain + residue number, 5 = sequence NW).
+#[allow(clippy::too_many_arguments)]
 pub fn align_byresi(
     ws: &mut Workspace,
     raw1: &str,

@@ -168,6 +168,7 @@ impl Workspace {
         unpack_result(&raw, a, b, m1, m2, dpair)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn dp_under_rot(
         &mut self,
         a: &Chain,

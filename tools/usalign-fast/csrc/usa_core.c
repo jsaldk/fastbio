@@ -29,6 +29,7 @@ struct usa_ws {
     int *invmap, *invmap0, *invmap_best, *invmap_tmp;
     int *sec1, *sec2;
     float *xa, *ya, *za, *xb, *yb, *zb, *xt, *yt, *zt;
+    float *dis2_buf, *inv_buf;
     int *i_ali, *k_ali, *k_ali0;
     double *r1, *r2;
     struct usa_memo_ent *memo;
@@ -159,6 +160,7 @@ static void ws_free_arrays(usa_ws *w)
     free(w->xa); free(w->ya); free(w->za);
     free(w->xb); free(w->yb); free(w->zb);
     free(w->xt); free(w->yt); free(w->zt);
+    free(w->dis2_buf); free(w->inv_buf);
     free(w->i_ali); free(w->k_ali); free(w->k_ali0);
     free(w->r1); free(w->r2);
     free(w->memo);
@@ -200,6 +202,7 @@ static void ws_reserve(usa_ws *w, int n1, int n2)
     A(xa, float); A(ya, float); A(za, float);
     A(xb, float); A(yb, float); A(zb, float);
     A(xt, float); A(yt, float); A(zt, float);
+    A(dis2_buf, float); A(inv_buf, float);
     A(i_ali, int); A(k_ali, int); A(k_ali0, int);
 #undef A
     w->r1 = (double *)xcalloc(3 * ((size_t)cn + 2), sizeof(double));
@@ -293,9 +296,32 @@ static inline float dist2f(float ax, float ay, float az, float bx, float by, flo
     return (dx * dx + dy * dy) + dz * dz;
 }
 
-static inline void u3b_from_arrays(const float *ax, const float *ay, const float *az,
-                                   const float *bx, const float *by, const float *bz,
-                                   const int *idx, int offa, int offb, int n, int mode,
+static inline void rot_dist_inv(int n,
+                                const float *ax, const float *ay, const float *az,
+                                const float *bx, const float *by, const float *bz,
+                                const double u[3][3], const double t[3], float rc,
+                                float *dis2_out, float *inv_out)
+{
+    resolve_isa();
+    if (g_isa_level == 3) {
+        usa_rot_dist_inv_avx512(n, ax, ay, az, bx, by, bz, u, t, rc, dis2_out, inv_out);
+    } else if (g_isa_level == 2) {
+        usa_rot_dist_inv_avx2(n, ax, ay, az, bx, by, bz, u, t, rc, dis2_out, inv_out);
+    } else {
+        for (int k = 0; k < n; k++) {
+            float rx = rotx(u, t, 0, ax[k], ay[k], az[k]);
+            float ry = rotx(u, t, 1, ax[k], ay[k], az[k]);
+            float rz = rotx(u, t, 2, ax[k], ay[k], az[k]);
+            float d2 = dist2f(rx, ry, rz, bx[k], by[k], bz[k]);
+            dis2_out[k] = d2;
+            inv_out[k] = 1.0f / (d2 * rc + 1.0f);
+        }
+    }
+}
+
+static inline void u3b_from_arrays(const float *restrict ax, const float *restrict ay, const float *restrict az,
+                                   const float *restrict bx, const float *restrict by, const float *restrict bz,
+                                   const int *restrict idx, int offa, int offb, int n, int mode,
                                    double *rms, double u[3][3], double t[3])
 {
     usa_u3b_sums S;
@@ -304,16 +330,33 @@ static inline void u3b_from_arrays(const float *ax, const float *ay, const float
     if (n >= 1) {
         double s1x = 0, s1y = 0, s1z = 0, s2x = 0, s2y = 0, s2z = 0;
         double sxx = 0, sxy = 0, sxz = 0, syx = 0, syy = 0, syz = 0, szx = 0, szy = 0, szz = 0;
-        for (int m = 0; m < n; m++) {
-            int ia = idx ? idx[m] : (offa + m);
-            int ib = idx ? idx[m] : (offb + m);
-            double c1x = (double)ax[ia], c1y = (double)ay[ia], c1z = (double)az[ia];
-            double c2x = (double)bx[ib], c2y = (double)by[ib], c2z = (double)bz[ib];
-            s1x += c1x; s1y += c1y; s1z += c1z;
-            s2x += c2x; s2y += c2y; s2z += c2z;
-            sxx += c1x * c2x; sxy += c1x * c2y; sxz += c1x * c2z;
-            syx += c1y * c2x; syy += c1y * c2y; syz += c1y * c2z;
-            szx += c1z * c2x; szy += c1z * c2y; szz += c1z * c2z;
+        if (!idx) {
+            const float *restrict pax = ax + offa;
+            const float *restrict pay = ay + offa;
+            const float *restrict paz = az + offa;
+            const float *restrict pbx = bx + offb;
+            const float *restrict pby = by + offb;
+            const float *restrict pbz = bz + offb;
+            for (int m = 0; m < n; m++) {
+                double c1x = (double)pax[m], c1y = (double)pay[m], c1z = (double)paz[m];
+                double c2x = (double)pbx[m], c2y = (double)pby[m], c2z = (double)pbz[m];
+                s1x += c1x; s1y += c1y; s1z += c1z;
+                s2x += c2x; s2y += c2y; s2z += c2z;
+                sxx += c1x * c2x; sxy += c1x * c2y; sxz += c1x * c2z;
+                syx += c1y * c2x; syy += c1y * c2y; syz += c1y * c2z;
+                szx += c1z * c2x; szy += c1z * c2y; szz += c1z * c2z;
+            }
+        } else {
+            for (int m = 0; m < n; m++) {
+                int i = idx[m];
+                double c1x = (double)ax[i], c1y = (double)ay[i], c1z = (double)az[i];
+                double c2x = (double)bx[i], c2y = (double)by[i], c2z = (double)bz[i];
+                s1x += c1x; s1y += c1y; s1z += c1z;
+                s2x += c2x; s2y += c2y; s2z += c2z;
+                sxx += c1x * c2x; sxy += c1x * c2y; sxz += c1x * c2z;
+                syx += c1y * c2x; syy += c1y * c2y; syz += c1y * c2z;
+                szx += c1z * c2x; szy += c1z * c2y; szz += c1z * c2z;
+            }
         }
         S.s1x = s1x; S.s1y = s1y; S.s1z = s1z;
         S.s2x = s2x; S.s2y = s2y; S.s2z = s2z;
@@ -324,14 +367,23 @@ static inline void u3b_from_arrays(const float *ax, const float *ay, const float
             double rn = 1.0 / (double)n;
             double xc0 = s1x * rn, xc1 = s1y * rn, xc2 = s1z * rn;
             double yc0 = s2x * rn, yc1 = s2y * rn, yc2 = s2z * rn;
-            for (int m = 0; m < n; m++) {
-                int ia = idx ? idx[m] : (offa + m);
-                int ib = idx ? idx[m] : (offb + m);
-                double qx = (double)ax[ia] - xc0, qy = (double)ay[ia] - xc1, qz = (double)az[ia] - xc2;
-                double px = (double)bx[ib] - yc0, py = (double)by[ib] - yc1, pz = (double)bz[ib] - yc2;
-                e0 += qz * qz; e0 += pz * pz;
-                e0 += qx * qx; e0 += px * px;
-                e0 += qy * qy; e0 += py * py;
+            if (!idx) {
+                for (int m = 0; m < n; m++) {
+                    double qx = (double)ax[offa + m] - xc0, qy = (double)ay[offa + m] - xc1, qz = (double)az[offa + m] - xc2;
+                    double px = (double)bx[offb + m] - yc0, py = (double)by[offb + m] - yc1, pz = (double)bz[offb + m] - yc2;
+                    e0 += qz * qz; e0 += pz * pz;
+                    e0 += qx * qx; e0 += px * px;
+                    e0 += qy * qy; e0 += py * py;
+                }
+            } else {
+                for (int m = 0; m < n; m++) {
+                    int i = idx[m];
+                    double qx = (double)ax[i] - xc0, qy = (double)ay[i] - xc1, qz = (double)az[i] - xc2;
+                    double px = (double)bx[i] - yc0, py = (double)by[i] - yc1, pz = (double)bz[i] - yc2;
+                    e0 += qz * qz; e0 += pz * pz;
+                    e0 += qx * qx; e0 += px * px;
+                    e0 += qy * qy; e0 += py * py;
+                }
             }
         }
     }
@@ -446,9 +498,11 @@ static int memo_visit(usa_ws *w, const int *k_ali, int ka, int it)
     uint64_t h2 = 0x13198A2E03707344ULL + (uint64_t)ka;
     for (int q = 0; q < ka; q++) {
         uint64_t v = (uint64_t)(uint32_t)k_ali[q];
-        h1 = mix64(h1 ^ (v + 0x9e3779b97f4a7c15ULL));
-        h2 = mix64(h2 + v * 0xbf58476d1ce4e5b9ULL);
+        h1 = (h1 ^ v) * 0x9e3779b97f4a7c15ULL;
+        h2 = (h2 + v) * 0xbf58476d1ce4e5b9ULL;
     }
+    h1 = mix64(h1);
+    h2 = mix64(h2);
     unsigned mask = USA_MEMO_CAP - 1;
     unsigned slot = (unsigned)h1 & mask;
     for (int probe = 0; probe < 8; probe++) {
@@ -469,41 +523,44 @@ static int memo_visit(usa_ws *w, const int *k_ali, int ka, int it)
 /* ------------------------------------------------------------------------ */
 /* Core TM-score superposition search (shared by search & final scoring)    */
 /* ------------------------------------------------------------------------ */
-static float score_fun_eval(usa_ws *w, int n_ali, float d_cut, float d0, float d8,
-                            int use_d8, float norm_len, int *n_cut_out)
+static inline float rot_and_score(usa_ws *w, int n_ali, const double u[3][3], const double t[3],
+                                  float d_cut, float d0, float d8,
+                                  int use_d8, float norm_len, int *n_cut_out)
 {
     float d_tmp = d_cut;
     float d_tmp2 = d_tmp * d_tmp;
     float d82 = d8 * d8;
     float rc = 1.0f / (d0 * d0);
-    for (;;) {
-        int n_cut = 0;
-        float score_sum = 0.0f;
-        for (int k = 1; k <= n_ali; k++) {
-            float dis2 = dist2f(w->xt[k], w->yt[k], w->zt[k], w->xb[k], w->yb[k], w->zb[k]);
-            if (dis2 < d_tmp2) w->i_ali[++n_cut] = k;
-            if (!use_d8 || dis2 <= d82) {
-                score_sum = score_sum + 1.0f / (dis2 * rc + 1.0f);
-            }
+    float *restrict d2p = w->dis2_buf;
+    float *restrict ivp = w->inv_buf;
+    int *restrict ia = w->i_ali;
+    rot_dist_inv(n_ali, w->xa + 1, w->ya + 1, w->za + 1,
+                 w->xb + 1, w->yb + 1, w->zb + 1,
+                 u, t, rc, d2p, ivp);
+    int n_cut = 0;
+    float score_sum = 0.0f;
+    if (!use_d8) {
+        for (int k = 0; k < n_ali; k++) {
+            if (d2p[k] < d_tmp2) ia[++n_cut] = k + 1;
+            score_sum = score_sum + ivp[k];
         }
-        if (n_cut < 3 && n_ali > 3) {
-            d_tmp = d_tmp + 0.5f;
-            d_tmp2 = d_tmp * d_tmp;
-            continue;
+    } else {
+        for (int k = 0; k < n_ali; k++) {
+            float dis2 = d2p[k];
+            if (dis2 < d_tmp2) ia[++n_cut] = k + 1;
+            if (dis2 <= d82) score_sum = score_sum + ivp[k];
         }
-        *n_cut_out = n_cut;
-        return score_sum / norm_len;
     }
-}
-
-static inline void rotate_xa_to_xt(usa_ws *w, int n_ali, const double u[3][3], const double t[3])
-{
-    for (int k = 1; k <= n_ali; k++) {
-        float x = w->xa[k], y = w->ya[k], z = w->za[k];
-        w->xt[k] = rotx(u, t, 0, x, y, z);
-        w->yt[k] = rotx(u, t, 1, x, y, z);
-        w->zt[k] = rotx(u, t, 2, x, y, z);
+    while (n_cut < 3 && n_ali > 3) {
+        d_tmp = d_tmp + 0.5f;
+        d_tmp2 = d_tmp * d_tmp;
+        n_cut = 0;
+        for (int k = 0; k < n_ali; k++) {
+            if (d2p[k] < d_tmp2) ia[++n_cut] = k + 1;
+        }
     }
+    *n_cut_out = n_cut;
+    return score_sum / norm_len;
 }
 
 /* Search optimal (u_best, t_best) for aligned pairs already loaded in w->xa/ya/za, w->xb/yb/zb [1..n_ali].
@@ -521,9 +578,8 @@ static float tmscore_search(usa_ws *w, int n_ali, float d0, float d0_min, float 
     if (n_ali <= 3) {
         double rms = 0.0;
         u3b_from_arrays(w->xa, w->ya, w->za, w->xb, w->yb, w->zb, NULL, 1, 1, n_ali, 1, &rms, u_best, t_best);
-        rotate_xa_to_xt(w, n_ali, u_best, t_best);
         int nc = 0;
-        return score_fun_eval(w, n_ali, d0 + 1.0f, d0, d8, use_d8, norm_len, &nc);
+        return rot_and_score(w, n_ali, u_best, t_best, d0 + 1.0f, d0, d8, use_d8, norm_len, &nc);
     }
 
     int n_init_max = 6;
@@ -559,13 +615,12 @@ static float tmscore_search(usa_ws *w, int n_ali, float d0, float d0_min, float 
         if (jump < 1) jump = 1;
         for (int i_start = 1; i_start <= i_max; i_start += jump) {
             int ka = L;
-            for (int q = 0; q < ka; q++) w->k_ali[q] = i_start + q;
+            int contig = 1;
             u3b_from_arrays(w->xa, w->ya, w->za, w->xb, w->yb, w->zb,
-                            w->k_ali, 0, 0, ka, 1, &rms, u, t);
-            rotate_xa_to_xt(w, n_ali, u, t);
+                            NULL, i_start, i_start, ka, 1, &rms, u, t);
             int n_cut = 0;
-            float sc = score_fun_eval(w, n_ali, d_init,
-                                      d0, d8, use_d8, norm_len, &n_cut);
+            float sc = rot_and_score(w, n_ali, u, t, d_init,
+                                     d0, d8, use_d8, norm_len, &n_cut);
             if (sc > best_score) {
                 best_score = sc;
                 memcpy(u_best, u, sizeof(u));
@@ -576,18 +631,24 @@ static float tmscore_search(usa_ws *w, int n_ali, float d0, float d0_min, float 
                 if (ka_new < 3) break;
                 int same = (ka_new == ka);
                 if (same) {
-                    for (int q = 0; q < ka_new; q++) {
-                        if (w->i_ali[q + 1] != w->k_ali[q]) { same = 0; break; }
+                    if (contig) {
+                        for (int q = 0; q < ka_new; q++) {
+                            if (w->i_ali[q + 1] != i_start + q) { same = 0; break; }
+                        }
+                    } else {
+                        for (int q = 0; q < ka_new; q++) {
+                            if (w->i_ali[q + 1] != w->k_ali[q]) { same = 0; break; }
+                        }
                     }
                 }
                 if (same) break;
                 ka = ka_new;
-                for (int q = 0; q < ka; q++) w->k_ali[q] = w->i_ali[q + 1];
+                contig = 0;
+                memcpy(w->k_ali, w->i_ali + 1, (size_t)ka * sizeof(int));
                 if (memo_visit(w, w->k_ali, ka, it)) break;
                 u3b_from_arrays(w->xa, w->ya, w->za, w->xb, w->yb, w->zb,
                                 w->k_ali, 0, 0, ka, 1, &rms, u, t);
-                rotate_xa_to_xt(w, n_ali, u, t);
-                sc = score_fun_eval(w, n_ali, d_search, d0, d8, use_d8, norm_len, &n_cut);
+                sc = rot_and_score(w, n_ali, u, t, d_search, d0, d8, use_d8, norm_len, &n_cut);
                 if (sc > best_score) {
                     best_score = sc;
                     memcpy(u_best, u, sizeof(u));
@@ -713,14 +774,12 @@ static void get_initial_gapless(usa_ws *w, const usa_chain *a, const usa_chain *
             int woff = (wi == 0) ? 0 : (len / 4);
             u3b_from_arrays(a->x, a->y, a->z, b->x, b->y, b->z,
                             NULL, i_start + woff, j_start + woff, wlen, 1, &rms, u, t);
+            rot_dist_inv(len, a->x + i_start, a->y + i_start, a->z + i_start,
+                         b->x + j_start, b->y + j_start, b->z + j_start,
+                         u, t, rc, w->dis2_buf, w->inv_buf);
             float sc = 0.0f;
             for (int k = 0; k < len; k++) {
-                int ia = i_start + k, ib = j_start + k;
-                float rx = rotx(u, t, 0, a->x[ia], a->y[ia], a->z[ia]);
-                float ry = rotx(u, t, 1, a->x[ia], a->y[ia], a->z[ia]);
-                float rz = rotx(u, t, 2, a->x[ia], a->y[ia], a->z[ia]);
-                float d2 = dist2f(rx, ry, rz, b->x[ib], b->y[ib], b->z[ib]);
-                if (d2 <= d82) sc = sc + 1.0f / (d2 * rc + 1.0f);
+                if (w->dis2_buf[k] <= d82) sc = sc + w->inv_buf[k];
             }
             if (sc > best_sc) {
                 best_sc = sc;
@@ -828,14 +887,13 @@ static void get_initial_fgt(usa_ws *w, const usa_chain *a, const usa_chain *b,
                 /* fast diagonal-band extension score around (i0, j0) */
                 int d_lo = -(i0 < j0 ? i0 - 1 : j0 - 1);
                 int d_hi = (n1 - i0) < (n2 - j0) ? (n1 - i0) : (n2 - j0);
+                int d_len = d_hi - d_lo + 1;
+                rot_dist_inv(d_len, a->x + i0 + d_lo, a->y + i0 + d_lo, a->z + i0 + d_lo,
+                             b->x + j0 + d_lo, b->y + j0 + d_lo, b->z + j0 + d_lo,
+                             u, t, rc, w->dis2_buf, w->inv_buf);
                 float sc = 0.0f;
-                for (int d = d_lo; d <= d_hi; d++) {
-                    int ia = i0 + d, ib = j0 + d;
-                    float rx = rotx(u, t, 0, a->x[ia], a->y[ia], a->z[ia]);
-                    float ry = rotx(u, t, 1, a->x[ia], a->y[ia], a->z[ia]);
-                    float rz = rotx(u, t, 2, a->x[ia], a->y[ia], a->z[ia]);
-                    float d2 = dist2f(rx, ry, rz, b->x[ib], b->y[ib], b->z[ib]);
-                    if (d2 <= d82) sc = sc + 1.0f / (d2 * rc + 1.0f);
+                for (int k = 0; k < d_len; k++) {
+                    if (w->dis2_buf[k] <= d82) sc = sc + w->inv_buf[k];
                 }
                 if (sc > best_sc) {
                     best_sc = sc;

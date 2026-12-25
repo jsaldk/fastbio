@@ -41,6 +41,25 @@ Measured on AMD EPYC 7452 (AVX2):
 | Multimer `-mm 1 -ter 0` (`1tim` vs `8tim`) | CPU 1t (default) | **25.3x** | 1.01 s -> 0.04 s | 4.1 MB -> 2.0 MB | 0 MiB | exact chain map (`:1,A:1,B`), `|dTM| = 0.0000` |
 | 4-chain permuted complex (`-mm 1 -ter 0`) | CPU 1t (default) | — | 0.05 s | 2.0 MB | 0 MiB | exact Hungarian recovery (`:1,C:1,A:1,D:1,B`), `|dTM| = 0.0000` |
 
+### v0.2.0 CPU Optimizations (vs v0.1.0, 100% Byte-Exact)
+
+Measured on AMD EPYC 7452 (AVX2), identical inputs and CLI flags, pure CPU default (`--device cpu`, 0 MiB VRAM):
+
+- **Fused IEEE-754 SIMD rotation + distance + `1/(d^2*rc+1)` kernel (`usa_rot_dist_inv_avx2`/`avx512`)** replacing separate scalar rotate/score loops in `tmscore_search`, `get_initial_gapless`, and `get_initial_fgt` (unaligned loads/stores only, parallel `vdivps`, strict scalar accumulation order for bit-exact parity).
+- **Tighter Kabsch & DP inner loops:** contiguous initial windows bypass `k_ali` indirection, `u3b_from_arrays` splits contiguous vs indexed loops with `restrict`, `G=2` register-resident DP tiling avoids AVX2 YMM spilling while hiding `vdivps` latency on AVX2/AVX-512, branchless gather mask for explicit DP, and faster 128-bit rolling memoization hash.
+- **Lower memory & parse overhead:** skips formatting unused alignment strings on `-outfmt 2` TSV batch runs and avoids per-line chain-ID `String` allocations in the PDB parser.
+
+| Workload | Threads | Speedup (v0.1.0 -> v0.2.0) | Time v0.1.0 -> v0.2.0 | Peak RAM v0.1.0 -> v0.2.0 | Parity vs v0.1.0 |
+|---|---:|---:|---|---:|---|
+| Protein batch 100x100 (4,950 pairs) | 1t | **1.27x** | 16.11 s -> 12.65 s | 15.0 MB -> 11.0 MB | byte-exact |
+| Protein batch 100x100 (4,950 pairs) | 8t | **1.28x** | 2.05 s -> 1.60 s | 12.0 MB -> 8.0 MB | byte-exact |
+| Protein batch 100x100 (4,950 pairs) | 16t | **1.29x** | 1.06 s -> 0.82 s | 11.0 MB -> 6.0 MB | byte-exact |
+| Protein batch 50x50 (1,225 pairs) | 1t | **1.28x** | 3.85 s -> 3.00 s | 5.0 MB -> 4.0 MB | byte-exact |
+| Protein batch 50x50 (1,225 pairs) | 16t | **1.30x** | 0.26 s -> 0.20 s | 2.0 MB -> 2.0 MB | byte-exact |
+| mmCIF batch 16x16 (120 pairs) | 1t | **1.28x** | 0.41 s -> 0.32 s | 2.0 MB -> 2.0 MB | byte-exact |
+| RNA batch 20x20 (190 pairs, `-mol RNA`) | 1t | **1.33x** | 0.20 s -> 0.15 s | 2.0 MB -> 2.0 MB | byte-exact |
+| Multimer 4-chain (`-mm 1 -ter 0`) | 1t | **1.67x** | 0.05 s -> 0.03 s | 2.0 MB -> 2.0 MB | byte-exact |
+
 ### Opt-In GPU (`--device gpu` / `--gpu 1`, Dual CUDA 13 & CUDA 12 `dlopen`)
 
 Measured via Slurm shards (`--gres=shard:X:8`, median of 3 runs; stock US-align has no GPU mode, so "before" is the stock single-core CPU baseline above). Every GPU run produced **100% byte-identical output** (`cmp` / `sha256sum`) to CPU across both `libusalign_fast_cuda.so` (CU13) and `libusalign_fast_cuda_cu12.so` (CU12):

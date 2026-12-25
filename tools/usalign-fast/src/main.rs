@@ -12,7 +12,7 @@ mod output;
 mod structure;
 
 use ffi::{AlignResult, UsaOpts, Workspace};
-use multimer::{align_byresi, align_cp, align_multimer, make_monomer_report, PairReport};
+use multimer::{align_byresi, align_cp, align_multimer, make_monomer_report_fmt, PairReport};
 use output::{write_matrix_file, write_report, write_superposition, VERSION_BANNER};
 use structure::{read_structure, read_user_alignment_invmap, Chain, MolType, ParseOpts, Structure};
 
@@ -202,7 +202,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
             "-outfmt" => {
                 let v = next_val(args, &mut i, a)?;
                 let f = v.parse::<i32>().map_err(|_| format!("Invalid -outfmt value '{}'", v))?;
-                if !matches!(f, -1 | 0 | 1 | 2) {
+                if !matches!(f, -1..=2) {
                     return Err(format!("Invalid -outfmt value '{}' (expected -1|0|1|2)", v));
                 }
                 c.outfmt = f;
@@ -371,7 +371,7 @@ fn run_main() -> Result<(), String> {
         return Ok(());
     }
     if cli.show_info {
-        println!("usalign-fast v0.1.0");
+        println!("usalign-fast v0.2.0");
         println!("cpu_simd: {}", ffi::simd_name());
         println!(
             "cpu_threads: {}",
@@ -584,6 +584,7 @@ fn run_main() -> Result<(), String> {
     };
 
     // Execute alignments
+    let need_aln_strings = cli.outfmt != 2;
     let reports: Vec<PairReport> = if let Some(ref eng) = gpu_engine {
         // Batched GPU monomer execution (100% bit-exact with CPU!)
         let chains: Vec<&Chain> = structs.iter().map(|s| &s.chains[0]).collect();
@@ -591,14 +592,14 @@ fn run_main() -> Result<(), String> {
         let gpu_res: Vec<AlignResult> = eng.align_batch(&chains, &idx_pairs, &base_opts)?;
         pairs
             .iter()
-            .zip(gpu_res.into_iter())
+            .zip(gpu_res)
             .map(|((n1, i1, n2, i2), r)| {
-                make_monomer_report(n1, n2, chains[*i1], chains[*i2], r, false, d_cut, None)
+                make_monomer_report_fmt(n1, n2, chains[*i1], chains[*i2], r, false, d_cut, None, need_aln_strings)
             })
             .collect()
     } else {
         // Read optional user alignment (-i / -I) once for single-pair mode
-        let user_invmap: Option<Vec<i32>> = if let Some(ref p) = cli.user_aln_stick.as_ref().or(cli.user_aln_i.as_ref()) {
+        let user_invmap: Option<Vec<i32>> = if let Some(p) = cli.user_aln_stick.as_ref().or(cli.user_aln_i.as_ref()) {
             let c1 = &structs[pairs[0].1].chains[0];
             let c2 = &structs[pairs[0].3].chains[0];
             Some(read_user_alignment_invmap(p, c1.n, c2.n)?)
@@ -624,7 +625,7 @@ fn run_main() -> Result<(), String> {
                 return align_cp(ws, n1, c1, n2, c2, &o, d_cut);
             }
             let res = ws.align_monomer(c1, c2, &o, user_invmap.as_deref());
-            make_monomer_report(n1, n2, c1, c2, res, false, d_cut, None)
+            make_monomer_report_fmt(n1, n2, c1, c2, res, false, d_cut, None, need_aln_strings)
         };
 
         if pairs.len() == 1 || nthreads == 1 {

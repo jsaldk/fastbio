@@ -81,11 +81,7 @@ static inline vf gather_scores(const float *base, int stride, unsigned valid)
 #endif
 
 #define BYTES_PER_STEP (W / 8)
-#if USA_ISA == 3
-#define G 1
-#else
-#define G 4
-#endif
+#define G 2
 
 static inline void put_bits(uint8_t *p, unsigned v)
 {
@@ -199,11 +195,9 @@ void FN(const usa_dp_args *a)
                     vf dd = VADD(VADD(VMUL(dx, dx), VMUL(dy, dy)), VMUL(dz, dz));
                     S = VDIV(one, VADD(VMUL(dd, vrc), one));
                 } else {
-                    unsigned valid = 0;
-                    for (int k = 0; k < W; k++) {
-                        int i = s - k;
-                        if (i >= 1 && i <= n1) valid |= 1u << k;
-                    }
+                    unsigned lo = (s > n1) ? (unsigned)(s - n1) : 0u;
+                    unsigned hi = (s < W) ? (unsigned)s : (unsigned)W;
+                    unsigned valid = (lo < hi) ? (((1u << (hi - lo)) - 1u) << lo) : 0u;
                     valid &= colvalid[g];
                     S = gather_scores(a->score + (size_t)(1 + b * W) * (size_t)(n1 + 1) + (size_t)s, n1, valid);
                 }
@@ -257,5 +251,111 @@ void FN(const usa_dp_args *a)
         }
     }
 }
+
+#if USA_ISA == 2
+void usa_rot_dist_inv_avx2(int n,
+                           const float *ax, const float *ay, const float *az,
+                           const float *bx, const float *by, const float *bz,
+                           const double u[3][3], const double t[3], float rc,
+                           float *dis2_out, float *inv_out)
+{
+    const __m256d u00 = _mm256_set1_pd(u[0][0]), u01 = _mm256_set1_pd(u[0][1]), u02 = _mm256_set1_pd(u[0][2]), t0 = _mm256_set1_pd(t[0]);
+    const __m256d u10 = _mm256_set1_pd(u[1][0]), u11 = _mm256_set1_pd(u[1][1]), u12 = _mm256_set1_pd(u[1][2]), t1 = _mm256_set1_pd(t[1]);
+    const __m256d u20 = _mm256_set1_pd(u[2][0]), u21 = _mm256_set1_pd(u[2][1]), u22 = _mm256_set1_pd(u[2][2]), t2 = _mm256_set1_pd(t[2]);
+    const __m256 vrc = _mm256_set1_ps(rc);
+    const __m256 vone = _mm256_set1_ps(1.0f);
+    int k = 0;
+    for (; k + 8 <= n; k += 8) {
+        __m256d x0 = _mm256_cvtps_pd(_mm_loadu_ps(ax + k));
+        __m256d y0 = _mm256_cvtps_pd(_mm_loadu_ps(ay + k));
+        __m256d z0 = _mm256_cvtps_pd(_mm_loadu_ps(az + k));
+        __m256d x1 = _mm256_cvtps_pd(_mm_loadu_ps(ax + k + 4));
+        __m256d y1 = _mm256_cvtps_pd(_mm_loadu_ps(ay + k + 4));
+        __m256d z1 = _mm256_cvtps_pd(_mm_loadu_ps(az + k + 4));
+
+        __m256d rx0 = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(u00, x0), _mm256_mul_pd(u01, y0)), t0), _mm256_mul_pd(u02, z0));
+        __m256d ry0 = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(u10, x0), _mm256_mul_pd(u11, y0)), t1), _mm256_mul_pd(u12, z0));
+        __m256d rz0 = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(u20, x0), _mm256_mul_pd(u21, y0)), t2), _mm256_mul_pd(u22, z0));
+
+        __m256d rx1 = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(u00, x1), _mm256_mul_pd(u01, y1)), t0), _mm256_mul_pd(u02, z1));
+        __m256d ry1 = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(u10, x1), _mm256_mul_pd(u11, y1)), t1), _mm256_mul_pd(u12, z1));
+        __m256d rz1 = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(u20, x1), _mm256_mul_pd(u21, y1)), t2), _mm256_mul_pd(u22, z1));
+
+        __m256 rx = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm256_cvtpd_ps(rx0)), _mm256_cvtpd_ps(rx1), 1);
+        __m256 ry = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm256_cvtpd_ps(ry0)), _mm256_cvtpd_ps(ry1), 1);
+        __m256 rz = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm256_cvtpd_ps(rz0)), _mm256_cvtpd_ps(rz1), 1);
+
+        __m256 dx = _mm256_sub_ps(rx, _mm256_loadu_ps(bx + k));
+        __m256 dy = _mm256_sub_ps(ry, _mm256_loadu_ps(by + k));
+        __m256 dz = _mm256_sub_ps(rz, _mm256_loadu_ps(bz + k));
+        __m256 d2 = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy)), _mm256_mul_ps(dz, dz));
+        __m256 iv = _mm256_div_ps(vone, _mm256_add_ps(_mm256_mul_ps(d2, vrc), vone));
+        _mm256_storeu_ps(dis2_out + k, d2);
+        _mm256_storeu_ps(inv_out + k, iv);
+    }
+    for (; k < n; k++) {
+        double x = (double)ax[k], y = (double)ay[k], z = (double)az[k];
+        float rx = (float)(((u[0][0] * x + u[0][1] * y) + t[0]) + u[0][2] * z);
+        float ry = (float)(((u[1][0] * x + u[1][1] * y) + t[1]) + u[1][2] * z);
+        float rz = (float)(((u[2][0] * x + u[2][1] * y) + t[2]) + u[2][2] * z);
+        float dx = rx - bx[k], dy = ry - by[k], dz = rz - bz[k];
+        float d2 = (dx * dx + dy * dy) + dz * dz;
+        dis2_out[k] = d2;
+        inv_out[k] = 1.0f / (d2 * rc + 1.0f);
+    }
+}
+#else
+void usa_rot_dist_inv_avx512(int n,
+                             const float *ax, const float *ay, const float *az,
+                             const float *bx, const float *by, const float *bz,
+                             const double u[3][3], const double t[3], float rc,
+                             float *dis2_out, float *inv_out)
+{
+    const __m512d u00 = _mm512_set1_pd(u[0][0]), u01 = _mm512_set1_pd(u[0][1]), u02 = _mm512_set1_pd(u[0][2]), t0 = _mm512_set1_pd(t[0]);
+    const __m512d u10 = _mm512_set1_pd(u[1][0]), u11 = _mm512_set1_pd(u[1][1]), u12 = _mm512_set1_pd(u[1][2]), t1 = _mm512_set1_pd(t[1]);
+    const __m512d u20 = _mm512_set1_pd(u[2][0]), u21 = _mm512_set1_pd(u[2][1]), u22 = _mm512_set1_pd(u[2][2]), t2 = _mm512_set1_pd(t[2]);
+    const __m512 vrc = _mm512_set1_ps(rc);
+    const __m512 vone = _mm512_set1_ps(1.0f);
+    int k = 0;
+    for (; k + 16 <= n; k += 16) {
+        __m512d x0 = _mm512_cvtps_pd(_mm256_loadu_ps(ax + k));
+        __m512d y0 = _mm512_cvtps_pd(_mm256_loadu_ps(ay + k));
+        __m512d z0 = _mm512_cvtps_pd(_mm256_loadu_ps(az + k));
+        __m512d x1 = _mm512_cvtps_pd(_mm256_loadu_ps(ax + k + 8));
+        __m512d y1 = _mm512_cvtps_pd(_mm256_loadu_ps(ay + k + 8));
+        __m512d z1 = _mm512_cvtps_pd(_mm256_loadu_ps(az + k + 8));
+
+        __m512d rx0 = _mm512_add_pd(_mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(u00, x0), _mm512_mul_pd(u01, y0)), t0), _mm512_mul_pd(u02, z0));
+        __m512d ry0 = _mm512_add_pd(_mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(u10, x0), _mm512_mul_pd(u11, y0)), t1), _mm512_mul_pd(u12, z0));
+        __m512d rz0 = _mm512_add_pd(_mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(u20, x0), _mm512_mul_pd(u21, y0)), t2), _mm512_mul_pd(u22, z0));
+
+        __m512d rx1 = _mm512_add_pd(_mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(u00, x1), _mm512_mul_pd(u01, y1)), t0), _mm512_mul_pd(u02, z1));
+        __m512d ry1 = _mm512_add_pd(_mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(u10, x1), _mm512_mul_pd(u11, y1)), t1), _mm512_mul_pd(u12, z1));
+        __m512d rz1 = _mm512_add_pd(_mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(u20, x1), _mm512_mul_pd(u21, y1)), t2), _mm512_mul_pd(u22, z1));
+
+        __m512 rx = _mm512_insertf32x8(_mm512_castps256_ps512(_mm512_cvtpd_ps(rx0)), _mm512_cvtpd_ps(rx1), 1);
+        __m512 ry = _mm512_insertf32x8(_mm512_castps256_ps512(_mm512_cvtpd_ps(ry0)), _mm512_cvtpd_ps(ry1), 1);
+        __m512 rz = _mm512_insertf32x8(_mm512_castps256_ps512(_mm512_cvtpd_ps(rz0)), _mm512_cvtpd_ps(rz1), 1);
+
+        __m512 dx = _mm512_sub_ps(rx, _mm512_loadu_ps(bx + k));
+        __m512 dy = _mm512_sub_ps(ry, _mm512_loadu_ps(by + k));
+        __m512 dz = _mm512_sub_ps(rz, _mm512_loadu_ps(bz + k));
+        __m512 d2 = _mm512_add_ps(_mm512_add_ps(_mm512_mul_ps(dx, dx), _mm512_mul_ps(dy, dy)), _mm512_mul_ps(dz, dz));
+        __m512 iv = _mm512_div_ps(vone, _mm512_add_ps(_mm512_mul_ps(d2, vrc), vone));
+        _mm512_storeu_ps(dis2_out + k, d2);
+        _mm512_storeu_ps(inv_out + k, iv);
+    }
+    for (; k < n; k++) {
+        double x = (double)ax[k], y = (double)ay[k], z = (double)az[k];
+        float rx = (float)(((u[0][0] * x + u[0][1] * y) + t[0]) + u[0][2] * z);
+        float ry = (float)(((u[1][0] * x + u[1][1] * y) + t[1]) + u[1][2] * z);
+        float rz = (float)(((u[2][0] * x + u[2][1] * y) + t[2]) + u[2][2] * z);
+        float dx = rx - bx[k], dy = ry - by[k], dz = rz - bz[k];
+        float d2 = (dx * dx + dy * dy) + dz * dz;
+        dis2_out[k] = d2;
+        inv_out[k] = 1.0f / (d2 * rc + 1.0f);
+    }
+}
+#endif
 
 #endif

@@ -70,6 +70,7 @@ impl Chain {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn push(&mut self, x: f32, y: f32, z: f32, resi: i32, ins: u8, resn: [u8; 3], seq_ch: u8) {
         self.x.push(x);
         self.y.push(y);
@@ -290,7 +291,7 @@ fn want_atom(atom_trimmed: &str, resn: &str, opts: &ParseOpts) -> Option<(bool, 
 fn parse_pdb(lines: &[&[u8]], opts: &ParseOpts) -> Result<Structure, String> {
     let mut chains: Vec<Chain> = Vec::new();
     let mut cur: Option<Chain> = None;
-    let mut cur_key: Option<(i32, String)> = None;
+    let mut cur_key: Option<(i32, u8)> = None;
     let mut seen: HashSet<(i32, u8)> = HashSet::new();
     let mut model_num: i32 = 1;
     let mut seen_first_model = false;
@@ -366,12 +367,11 @@ fn parse_pdb(lines: &[&[u8]], opts: &ParseOpts) -> Result<Structure, String> {
             // Skip secondary altLocs if primary already present; we also dedup by (resi, icode) below.
         }
         let ch_b = col(line, 21);
-        let ch_str = if ch_b == b' ' { String::new() } else { (ch_b as char).to_string() };
         let resi = parse_i32_slice(&line[22..26]);
         let ins = col(line, 26);
 
-        let key = (model_num, ch_str.clone());
-        if cur_key.as_ref() != Some(&key) {
+        let key = (model_num, ch_b);
+        if cur_key != Some(key) {
             if let Some(c) = cur.take() {
                 if c.n > 0 {
                     chains.push(c);
@@ -381,6 +381,7 @@ fn parse_pdb(lines: &[&[u8]], opts: &ParseOpts) -> Result<Structure, String> {
                 }
             }
             seen.clear();
+            let ch_str = if ch_b == b' ' { String::new() } else { (ch_b as char).to_string() };
             cur = Some(Chain::new(ch_str, model_num, is_rna));
             cur_key = Some(key);
         }
@@ -575,7 +576,7 @@ fn parse_cif(lines: &[&[u8]], opts: &ParseOpts) -> Result<Structure, String> {
     }
 
     if let Some(c) = cur.take() {
-        if c.n > 0 && !(opts.ter >= 2 && !chains.is_empty()) {
+        if c.n > 0 && (opts.ter < 2 || chains.is_empty()) {
             chains.push(c);
         }
     }

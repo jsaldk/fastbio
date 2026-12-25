@@ -19,4 +19,16 @@ typedef struct {
 void usa_dp_avx2(const usa_dp_args *a);
 void usa_dp_avx512(const usa_dp_args *a);
 
+/* Fused IEEE-754 rotation + squared distance + 1/(d2*rc+1) on n contiguous pairs (0-based). */
+void usa_rot_dist_inv_avx2(int n,
+                           const float *ax, const float *ay, const float *az,
+                           const float *bx, const float *by, const float *bz,
+                           const double u[3][3], const double t[3], float rc,
+                           float *dis2_out, float *inv_out);
+void usa_rot_dist_inv_avx512(int n,
+                             const float *ax, const float *ay, const float *az,
+                             const float *bx, const float *by, const float *bz,
+                             const double u[3][3], const double t[3], float rc,
+                             float *dis2_out, float *inv_out);
+
 #endif
