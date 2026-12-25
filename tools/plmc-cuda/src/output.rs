@@ -73,8 +73,8 @@ pub fn write_params_full(
     if ali.target >= 0 {
         let t = ali.target as usize;
         let row = &ali.seq_row_major[t * l..(t + 1) * l];
-        for i in 0..l {
-            w.write_all(&[ali.alphabet[row[i] as usize]])?;
+        for &c in row.iter().take(l) {
+            w.write_all(&[ali.alphabet[c as usize]])?;
         }
     } else {
         let c = ali.alphabet[0];
@@ -127,14 +127,14 @@ pub fn compute_coupling_scores(x: &[f64], ali: &Alignment, zero_apc: bool) -> Ve
     let n_pairs = l * (l - 1) / 2;
     let mut couplings = vec![0.0f64; n_pairs];
 
-    for p in 0..n_pairs {
+    for (p, coupling) in couplings.iter_mut().enumerate().take(n_pairs) {
         let base = l * q + p * q * q;
         let mut norm_sq = 0.0f64;
         for k in 0..(q * q) {
             let v = x[base + k];
             norm_sq += v * v;
         }
-        couplings[p] = norm_sq.sqrt();
+        *coupling = norm_sq.sqrt();
     }
 
     if !zero_apc && l > 1 {

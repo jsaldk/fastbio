@@ -19,6 +19,25 @@ Benchmarked on `E. coli` `DHFR` (`L = 159, N = 3,616, m = 100`) against upstream
 | **CPU** | Xeon AVX-512 `fp32` (64t) | **49.4x** vs 1t · **10.3x** vs 16t | `177.7 s` (1t) / `37.1 s` (16t) -> `3.600 s` | `n/r -> 0.25–2 GB` RAM (`0.00 GiB` VRAM) | `0.28 MSA/s` | `159/159` top-L |
 | **CPU** | Xeon AVX-512 `fp64` (64t) | **29.2x** vs 1t · **6.1x** vs 16t | `177.7 s` (1t) / `37.1 s` (16t) -> `6.080 s` | `n/r -> 0.25–2 GB` RAM (`0.00 GiB` VRAM) | `0.16 MSA/s` | `159/159` top-L, exact FP64 |
 
+## v0.2.0 CPU Upgrade: v0.1.0 -> v0.2.0
+
+Measured on `E. coli` `DHFR` (`L = 159, N = 3,616, m = 100`, `--device cpu`) on an AMD EPYC 7452 (AVX2+FMA, 0 MiB VRAM, 0 `libcuda` loads). `8t` and `16t` report median of 3 alternating runs; `1t` reports 1 run per version.
+
+| Precision | Threads | Speedup | Time (v0.1.0 -> v0.2.0) | Peak RSS (v0.1.0 -> v0.2.0) | Parity |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **FP64** | 1t | **1.14x** | `117.33 s -> 102.76 s` | `878 MiB -> 878 MiB` | `12560/12561` `.ec` exact (`max diff 1e-6`) |
+| **FP64** | 8t | **1.09x** | `18.27 s -> 16.79 s` | `876 MiB -> 875 MiB` | `8t == 16t` byte-exact `.ec` |
+| **FP64** | 16t | **1.08x** | `12.17 s -> 11.25 s` | `873 MiB -> 869 MiB` | `12560/12561` `.ec` exact (`max diff 1e-6`) |
+| **FP32** | 1t | **1.05x** | `76.92 s -> 73.16 s` | `459 MiB -> 459 MiB` | byte-exact vs v0.1.0 |
+| **FP32** | 8t | **1.05x** | `11.84 s -> 11.33 s` | `457 MiB -> 457 MiB` | byte-exact vs v0.1.0 |
+| **FP32** | 16t | **1.03x** | `7.37 s -> 7.14 s` | `452 MiB -> 452 MiB` | byte-exact vs v0.1.0 |
+
+Key v0.2.0 changes:
+- Upgraded `plmc_avx2_site_eval_f64` to `S_BATCH = 256`, `J_BLK = 16` tiling, 2-way YMM register blocking (`q_pad == 24`), and run-length coalesced backward accumulation (matching AVX2 FP32 and AVX-512 FP64).
+- Replaced non-atomic global CPUID flags cache in `plmc_cpu_kernels.c` with `__ATOMIC_ACQUIRE` / `__ATOMIC_RELEASE` loads and stores.
+- Reused `CpuBackendF64` and sampling scratch buffers across iterations in `--fast` Adam SGD instead of reallocating 17 parameter vectors per step.
+- Cleared all `clippy --all-targets -- -D warnings` lints.
+
 ## Drop-In Usage
 
 ```bash

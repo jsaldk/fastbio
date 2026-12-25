@@ -1,6 +1,6 @@
 [package]
 name = "plmc-cuda"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Pure Rust + C + CUDA exact-parity rewrite of PLMC (Potts-model pseudolikelihood L-BFGS direct-coupling coevolution on MSAs)"
 license = "MIT"

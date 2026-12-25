@@ -145,6 +145,7 @@ fn cubic_minimizer(u: f64, fu: f64, du: f64, v: f64, fv: f64, dv: f64) -> f64 {
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn cubic_minimizer2(
     u: f64,
     fu: f64,
@@ -358,11 +359,11 @@ fn line_search_morethuente<B: LbfgsBackend>(
             *stp = param.max_step;
         }
 
-        if (brackt
+        if brackt
             && ((*stp <= stmin || stmax <= *stp)
                 || param.max_linesearch <= count + 1
-                || uinfo.is_some()))
-            || (brackt && (stmax - stmin <= param.xtol * stmax))
+                || uinfo.is_some()
+                || (stmax - stmin <= param.xtol * stmax))
         {
             *stp = stx;
         }
@@ -598,7 +599,7 @@ pub fn compute_zero_apc_priors(
     let qq = (q * q) as f64;
     let n_pairs = l * (l - 1) / 2;
 
-    for p in 0..n_pairs {
+    for (p, lam_slot) in lambda_e.iter_mut().enumerate().take(n_pairs) {
         let base = l * q + p * q * q;
         let mean: f64 = x[base..base + q * q].iter().sum::<f64>() / qq;
         let ssq: f64 = x[base..base + q * q]
@@ -608,7 +609,7 @@ pub fn compute_zero_apc_priors(
                 d * d
             })
             .sum();
-        lambda_e[p] = ssq / qq;
+        *lam_slot = ssq / qq;
     }
 
     let n_pairs_f = n_pairs as f64;
@@ -651,12 +652,7 @@ pub fn compute_zero_apc_priors(
         if *lam < 0.0 || !lam.is_finite() {
             *lam = LAMBDA_J_MAX;
         }
-        if *lam < LAMBDA_J_MIN {
-            *lam = LAMBDA_J_MIN;
-        }
-        if *lam > LAMBDA_J_MAX {
-            *lam = LAMBDA_J_MAX;
-        }
+        *lam = (*lam).clamp(LAMBDA_J_MIN, LAMBDA_J_MAX);
         if *lam > max_l {
             max_l = *lam;
         }

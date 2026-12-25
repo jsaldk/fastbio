@@ -120,7 +120,7 @@ pub fn reweight_counts_cpu(ali: &Alignment, theta: f64) -> Vec<u32> {
         return vec![1u32; n];
     }
     let cutoff = exact_reweight_cutoff(theta, l);
-    let stride = ((l + 63) / 64) * 64;
+    let stride = l.div_ceil(64) * 64;
     let mut seqs_pad = vec![0u8; n * stride];
     for s in 0..n {
         seqs_pad[s * stride..s * stride + l]
@@ -129,7 +129,7 @@ pub fn reweight_counts_cpu(ali: &Alignment, theta: f64) -> Vec<u32> {
 
     // Small 16-row blocks for clean dynamic load-balancing over the upper triangle
     const BLK: usize = 16;
-    let n_blocks = (n + BLK - 1) / BLK;
+    let n_blocks = n.div_ceil(BLK);
     let mut total = (0..n_blocks)
         .into_par_iter()
         .fold(
@@ -225,8 +225,7 @@ pub fn reweight_fast_cpu(ali: &Alignment, theta: f64, n_clusters: usize, rng: &m
 
         if t + 1 < n_iter {
             let mut counts = vec![0u32; n_clusters * l * q];
-            for s in 0..n {
-                let c = assignment[s];
+            for (s, &c) in assignment.iter().enumerate().take(n) {
                 let row = &ali.seq_row_major[s * l..(s + 1) * l];
                 let c_base = c * l * q;
                 for j in 0..l {
@@ -285,8 +284,8 @@ pub fn reweight_fast_cpu(ali: &Alignment, theta: f64, n_clusters: usize, rng: &m
     let mut ali_perm = vec![0u8; n * l];
     ix = 0;
     for c in 0..n_clusters {
-        for s in 0..n {
-            if assignment[s] == c {
+        for (s, &a) in assignment.iter().enumerate().take(n) {
+            if a == c {
                 ali_perm[ix * l..(ix + 1) * l]
                     .copy_from_slice(&ali.seq_row_major[s * l..(s + 1) * l]);
                 permute_map[ix] = s;
@@ -506,9 +505,7 @@ impl LbfgsBackend for CpuBackendF64 {
                                 // pair is (j < i), so aj = b (at j), ai = a (at i) -> xp[b * q + a]
                                 row[a] = xp[b * q + a];
                             }
-                            for a in q..q_pad {
-                                row[a] = 0.0;
-                            }
+                            row[q..q_pad].fill(0.0);
                         }
                     }
                     // j == i zero
@@ -523,9 +520,7 @@ impl LbfgsBackend for CpuBackendF64 {
                                 // pair is (i < j), so ai = a (at i), aj = b (at j) -> xp[a * q + b]
                                 row[a] = xp[a * q + b];
                             }
-                            for a in q..q_pad {
-                                row[a] = 0.0;
-                            }
+                            row[q..q_pad].fill(0.0);
                         }
                     }
                 });
@@ -863,8 +858,8 @@ impl CpuBackendF32 {
     }
 
     pub fn upload_x(&mut self, x: &[f64]) {
-        for i in 0..self.n_params {
-            self.slots[0][i] = x[i] as f32;
+        for (dst, &val) in self.slots[0].iter_mut().zip(x.iter()).take(self.n_params) {
+            *dst = val as f32;
         }
     }
 }
@@ -895,9 +890,7 @@ impl LbfgsBackend for CpuBackendF32 {
                             for a in 0..q {
                                 row[a] = xp[b * q + a];
                             }
-                            for a in q..q_pad {
-                                row[a] = 0.0;
-                            }
+                            row[q..q_pad].fill(0.0);
                         }
                     }
                     w_i[i * j_stride..(i + 1) * j_stride].fill(0.0);
@@ -910,9 +903,7 @@ impl LbfgsBackend for CpuBackendF32 {
                             for a in 0..q {
                                 row[a] = xp[a * q + b];
                             }
-                            for a in q..q_pad {
-                                row[a] = 0.0;
-                            }
+                            row[q..q_pad].fill(0.0);
                         }
                     }
                 });
@@ -1212,8 +1203,21 @@ pub fn run_sgd_fast_cpu(
     let mut mean_g = vec![0.0f64; n];
     let mut sq_g = vec![0.0f64; n];
     let mut g = vec![0.0f64; n];
-    let batch_weights = vec![1.0f64; batch_size];
-    let mut batch_seq_t = vec![0u8; l * batch_size];
+    let mut indices = vec![-1isize; batch_size];
+    let mut u = vec![0.0f64; batch_size];
+    let mut backend = CpuBackendF64::new(
+        l,
+        batch_size,
+        q,
+        gap_reduce,
+        vec![0u8; l * batch_size],
+        vec![1.0f64; batch_size],
+        scaled_lh,
+        scaled_le,
+        scaled_lg,
+        zero_apc_pass,
+        x,
+    );
 
     let start = Instant::now();
     let mut t = 1usize;
@@ -1221,13 +1225,11 @@ pub fn run_sgd_fast_cpu(
 
     loop {
         // Sample batch via CDF (exact PLMC SGDWrapperPLM logic)
-        let mut indices = vec![-1isize; batch_size];
-        let mut u = vec![0.0f64; batch_size];
+        indices.fill(-1);
         for ui in &mut u {
             *ui = rng.genrand_real3();
         }
-        for s in 0..ali.n_seqs {
-            let cs = cdf[s];
+        for (s, &cs) in cdf.iter().enumerate().take(ali.n_seqs) {
             for i in 0..batch_size {
                 if indices[i] < 0 && u[i] <= cs {
                     indices[i] = s as isize;
@@ -1241,25 +1243,12 @@ pub fn run_sgd_fast_cpu(
         }
         for i in 0..l {
             let src = &seq_t[i * ali.n_seqs..(i + 1) * ali.n_seqs];
-            let dst = &mut batch_seq_t[i * batch_size..(i + 1) * batch_size];
+            let dst = &mut backend.seq_t[i * batch_size..(i + 1) * batch_size];
             for b in 0..batch_size {
                 dst[b] = src[indices[b] as usize];
             }
         }
 
-        let mut backend = CpuBackendF64::new(
-            l,
-            batch_size,
-            q,
-            gap_reduce,
-            batch_seq_t.clone(),
-            batch_weights.clone(),
-            scaled_lh.clone(),
-            scaled_le.clone(),
-            scaled_lg,
-            zero_apc_pass,
-            x,
-        );
         let (mut f, _) = backend.eval_external(x, &mut g);
         let inv_scale = weight_sum / (batch_size as f64);
         f *= inv_scale;

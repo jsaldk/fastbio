@@ -7,8 +7,8 @@ static uint32_t g_cpu_caps = 0;
 static int g_cpu_inited = 0;
 
 uint32_t plmc_cpu_init(void) {
-    if (g_cpu_inited) {
-        return g_cpu_caps;
+    if (__atomic_load_n(&g_cpu_inited, __ATOMIC_ACQUIRE)) {
+        return __atomic_load_n(&g_cpu_caps, __ATOMIC_RELAXED);
     }
     uint32_t caps = 0;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
@@ -21,9 +21,16 @@ uint32_t plmc_cpu_init(void) {
         caps |= PLMC_CPU_AVX512;
     }
 #endif
-    g_cpu_caps = caps;
-    g_cpu_inited = 1;
+    __atomic_store_n(&g_cpu_caps, caps, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_cpu_inited, 1, __ATOMIC_RELEASE);
     return caps;
+}
+
+static inline uint32_t get_cpu_caps(void) {
+    if (__builtin_expect(__atomic_load_n(&g_cpu_inited, __ATOMIC_ACQUIRE), 1)) {
+        return __atomic_load_n(&g_cpu_caps, __ATOMIC_RELAXED);
+    }
+    return plmc_cpu_init();
 }
 
 int plmc_cpu_seq_eq_u8(const uint8_t *a, const uint8_t *b, int n_sites) {
@@ -72,12 +79,12 @@ void plmc_cpu_reweight_rows_u8(
     int cutoff_int,
     uint32_t *local_counts
 ) {
-    if (!g_cpu_inited) plmc_cpu_init();
-    if (g_cpu_caps & PLMC_CPU_AVX512) {
+    uint32_t caps = get_cpu_caps();
+    if (caps & PLMC_CPU_AVX512) {
         plmc_avx512_reweight_rows_u8(
             seqs_pad, n_seqs, stride_bytes, n_sites, s_start, s_end, cutoff_int, local_counts
         );
-    } else if (g_cpu_caps & PLMC_CPU_AVX2) {
+    } else if (caps & PLMC_CPU_AVX2) {
         plmc_avx2_reweight_rows_u8(
             seqs_pad, n_seqs, stride_bytes, n_sites, s_start, s_end, cutoff_int, local_counts
         );
@@ -295,13 +302,13 @@ double plmc_cpu_site_eval_f64(
     const uint8_t *seq_t, const double *weights, const double *h_i,
     const double *w_i, double *d_i, double *dh_i, double *scratch_h
 ) {
-    if (!g_cpu_inited) plmc_cpu_init();
-    if (g_cpu_caps & PLMC_CPU_AVX512) {
+    uint32_t caps = get_cpu_caps();
+    if (caps & PLMC_CPU_AVX512) {
         return plmc_avx512_site_eval_f64(
             site_i, n_sites, n_seqs, q, q_pad, gap_reduce,
             seq_t, weights, h_i, w_i, d_i, dh_i, scratch_h
         );
-    } else if (g_cpu_caps & PLMC_CPU_AVX2) {
+    } else if (caps & PLMC_CPU_AVX2) {
         return plmc_avx2_site_eval_f64(
             site_i, n_sites, n_seqs, q, q_pad, gap_reduce,
             seq_t, weights, h_i, w_i, d_i, dh_i, scratch_h
@@ -318,13 +325,13 @@ double plmc_cpu_site_eval_f32(
     const uint8_t *seq_t, const float *weights, const float *h_i,
     const float *w_i, float *d_i, float *dh_i, float *scratch_h
 ) {
-    if (!g_cpu_inited) plmc_cpu_init();
-    if (g_cpu_caps & PLMC_CPU_AVX512) {
+    uint32_t caps = get_cpu_caps();
+    if (caps & PLMC_CPU_AVX512) {
         return plmc_avx512_site_eval_f32(
             site_i, n_sites, n_seqs, q, q_pad, gap_reduce,
             seq_t, weights, h_i, w_i, d_i, dh_i, scratch_h
         );
-    } else if (g_cpu_caps & PLMC_CPU_AVX2) {
+    } else if (caps & PLMC_CPU_AVX2) {
         return plmc_avx2_site_eval_f32(
             site_i, n_sites, n_seqs, q, q_pad, gap_reduce,
             seq_t, weights, h_i, w_i, d_i, dh_i, scratch_h
@@ -337,25 +344,25 @@ double plmc_cpu_site_eval_f32(
 }
 
 double plmc_cpu_dot_f64(const double *a, const double *b, size_t n) {
-    if (!g_cpu_inited) plmc_cpu_init();
-    if (g_cpu_caps & PLMC_CPU_AVX512) return plmc_avx512_dot_f64(a, b, n);
-    if (g_cpu_caps & PLMC_CPU_AVX2) return plmc_avx2_dot_f64(a, b, n);
+    uint32_t caps = get_cpu_caps();
+    if (caps & PLMC_CPU_AVX512) return plmc_avx512_dot_f64(a, b, n);
+    if (caps & PLMC_CPU_AVX2) return plmc_avx2_dot_f64(a, b, n);
     double acc = 0.0;
     for (size_t i = 0; i < n; ++i) acc += a[i] * b[i];
     return acc;
 }
 
 void plmc_cpu_axpy_f64(double *y, const double *x, double alpha, size_t n) {
-    if (!g_cpu_inited) plmc_cpu_init();
-    if (g_cpu_caps & PLMC_CPU_AVX512) { plmc_avx512_axpy_f64(y, x, alpha, n); return; }
-    if (g_cpu_caps & PLMC_CPU_AVX2) { plmc_avx2_axpy_f64(y, x, alpha, n); return; }
+    uint32_t caps = get_cpu_caps();
+    if (caps & PLMC_CPU_AVX512) { plmc_avx512_axpy_f64(y, x, alpha, n); return; }
+    if (caps & PLMC_CPU_AVX2) { plmc_avx2_axpy_f64(y, x, alpha, n); return; }
     for (size_t i = 0; i < n; ++i) y[i] += alpha * x[i];
 }
 
 void plmc_cpu_copy_axpy_f64(double *dst, const double *xp, const double *d, double step, size_t n) {
-    if (!g_cpu_inited) plmc_cpu_init();
-    if (g_cpu_caps & PLMC_CPU_AVX512) { plmc_avx512_copy_axpy_f64(dst, xp, d, step, n); return; }
-    if (g_cpu_caps & PLMC_CPU_AVX2) { plmc_avx2_copy_axpy_f64(dst, xp, d, step, n); return; }
+    uint32_t caps = get_cpu_caps();
+    if (caps & PLMC_CPU_AVX512) { plmc_avx512_copy_axpy_f64(dst, xp, d, step, n); return; }
+    if (caps & PLMC_CPU_AVX2) { plmc_avx2_copy_axpy_f64(dst, xp, d, step, n); return; }
     for (size_t i = 0; i < n; ++i) dst[i] = xp[i] + step * d[i];
 }
 
@@ -364,9 +371,9 @@ void plmc_cpu_diff_dots_f64(
     double *y, const double *g, const double *gp,
     size_t n, double *out_ys, double *out_yy
 ) {
-    if (!g_cpu_inited) plmc_cpu_init();
-    if (g_cpu_caps & PLMC_CPU_AVX512) { plmc_avx512_diff_dots_f64(s, x, xp, y, g, gp, n, out_ys, out_yy); return; }
-    if (g_cpu_caps & PLMC_CPU_AVX2) { plmc_avx2_diff_dots_f64(s, x, xp, y, g, gp, n, out_ys, out_yy); return; }
+    uint32_t caps = get_cpu_caps();
+    if (caps & PLMC_CPU_AVX512) { plmc_avx512_diff_dots_f64(s, x, xp, y, g, gp, n, out_ys, out_yy); return; }
+    if (caps & PLMC_CPU_AVX2) { plmc_avx2_diff_dots_f64(s, x, xp, y, g, gp, n, out_ys, out_yy); return; }
     double ys = 0.0, yy = 0.0;
     for (size_t i = 0; i < n; ++i) {
         double si = x[i] - xp[i];
@@ -381,25 +388,25 @@ void plmc_cpu_diff_dots_f64(
 }
 
 double plmc_cpu_dot_f32(const float *a, const float *b, size_t n) {
-    if (!g_cpu_inited) plmc_cpu_init();
-    if (g_cpu_caps & PLMC_CPU_AVX512) return plmc_avx512_dot_f32(a, b, n);
-    if (g_cpu_caps & PLMC_CPU_AVX2) return plmc_avx2_dot_f32(a, b, n);
+    uint32_t caps = get_cpu_caps();
+    if (caps & PLMC_CPU_AVX512) return plmc_avx512_dot_f32(a, b, n);
+    if (caps & PLMC_CPU_AVX2) return plmc_avx2_dot_f32(a, b, n);
     double acc = 0.0;
     for (size_t i = 0; i < n; ++i) acc += (double)a[i] * (double)b[i];
     return acc;
 }
 
 void plmc_cpu_axpy_f32(float *y, const float *x, float alpha, size_t n) {
-    if (!g_cpu_inited) plmc_cpu_init();
-    if (g_cpu_caps & PLMC_CPU_AVX512) { plmc_avx512_axpy_f32(y, x, alpha, n); return; }
-    if (g_cpu_caps & PLMC_CPU_AVX2) { plmc_avx2_axpy_f32(y, x, alpha, n); return; }
+    uint32_t caps = get_cpu_caps();
+    if (caps & PLMC_CPU_AVX512) { plmc_avx512_axpy_f32(y, x, alpha, n); return; }
+    if (caps & PLMC_CPU_AVX2) { plmc_avx2_axpy_f32(y, x, alpha, n); return; }
     for (size_t i = 0; i < n; ++i) y[i] += alpha * x[i];
 }
 
 void plmc_cpu_copy_axpy_f32(float *dst, const float *xp, const float *d, float step, size_t n) {
-    if (!g_cpu_inited) plmc_cpu_init();
-    if (g_cpu_caps & PLMC_CPU_AVX512) { plmc_avx512_copy_axpy_f32(dst, xp, d, step, n); return; }
-    if (g_cpu_caps & PLMC_CPU_AVX2) { plmc_avx2_copy_axpy_f32(dst, xp, d, step, n); return; }
+    uint32_t caps = get_cpu_caps();
+    if (caps & PLMC_CPU_AVX512) { plmc_avx512_copy_axpy_f32(dst, xp, d, step, n); return; }
+    if (caps & PLMC_CPU_AVX2) { plmc_avx2_copy_axpy_f32(dst, xp, d, step, n); return; }
     for (size_t i = 0; i < n; ++i) dst[i] = xp[i] + step * d[i];
 }
 
@@ -408,9 +415,9 @@ void plmc_cpu_diff_dots_f32(
     float *y, const float *g, const float *gp,
     size_t n, double *out_ys, double *out_yy
 ) {
-    if (!g_cpu_inited) plmc_cpu_init();
-    if (g_cpu_caps & PLMC_CPU_AVX512) { plmc_avx512_diff_dots_f32(s, x, xp, y, g, gp, n, out_ys, out_yy); return; }
-    if (g_cpu_caps & PLMC_CPU_AVX2) { plmc_avx2_diff_dots_f32(s, x, xp, y, g, gp, n, out_ys, out_yy); return; }
+    uint32_t caps = get_cpu_caps();
+    if (caps & PLMC_CPU_AVX512) { plmc_avx512_diff_dots_f32(s, x, xp, y, g, gp, n, out_ys, out_yy); return; }
+    if (caps & PLMC_CPU_AVX2) { plmc_avx2_diff_dots_f32(s, x, xp, y, g, gp, n, out_ys, out_yy); return; }
     double ys = 0.0, yy = 0.0;
     for (size_t i = 0; i < n; ++i) {
         float si = x[i] - xp[i];

@@ -339,22 +339,22 @@ pub fn read_msa(path: &Path, opts: &ReadOptions<'_>) -> Result<Alignment> {
             }
         }
         let mut ix = 0usize;
-        for i in 0..orig_n_sites {
-            if site_valid[i] {
+        for (i, &valid) in site_valid.iter().enumerate().take(orig_n_sites) {
+            if valid {
                 offsets[ix] = (i as i32) + 1 + left_offset;
                 ix += 1;
             }
         }
         let mut shift: isize = -1;
-        for s in 0..=(target_orig as usize) {
-            if seq_valid[s] {
+        for &valid in seq_valid.iter().take((target_orig as usize) + 1) {
+            if valid {
                 shift += 1;
             }
         }
         target_reduced = shift;
     } else {
-        for i in 0..n_valid_sites {
-            offsets[i] = (i as i32) + 1;
+        for (i, off) in offsets.iter_mut().enumerate().take(n_valid_sites) {
+            *off = (i as i32) + 1;
         }
     }
 

@@ -182,8 +182,8 @@ pub fn run_plmc(opts: &PlmcOptions) -> Result<RunResult> {
     if opts.theta >= 0.0 && opts.theta <= 1.0 {
         if opts.fast_mode && 100 < ali.n_seqs {
             let counts = reweight_fast_cpu(&ali, opts.theta, 100, &mut rng, opts.quiet);
-            for i in 0..ali.n_seqs {
-                ali.weights[i] = opts.scale / counts[i];
+            for (w, &c) in ali.weights.iter_mut().zip(counts.iter()).take(ali.n_seqs) {
+                *w = opts.scale / c;
             }
         } else {
             let counts = if let Some((ref lib, _)) = cuda_loaded {
@@ -191,8 +191,8 @@ pub fn run_plmc(opts: &PlmcOptions) -> Result<RunResult> {
             } else {
                 reweight_counts_cpu(&ali, opts.theta)
             };
-            for i in 0..ali.n_seqs {
-                ali.weights[i] = opts.scale / (counts[i] as f64);
+            for (w, &c) in ali.weights.iter_mut().zip(counts.iter()).take(ali.n_seqs) {
+                *w = opts.scale / (c as f64);
             }
         }
     } else {

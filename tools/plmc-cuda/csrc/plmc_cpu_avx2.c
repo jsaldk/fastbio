@@ -119,9 +119,10 @@ double plmc_avx2_site_eval_f64(
     const uint8_t *seq_t, const double *weights, const double *h_i,
     const double *w_i, double *d_i, double *dh_i, double *scratch_h
 ) {
-    const int S_BATCH = 64;
-    int active_s[64];
-    uint8_t active_si[64];
+    const int S_BATCH = 256;
+    const int J_BLK = 16;
+    int active_s[256];
+    uint8_t active_si[256];
     double site_fx = 0.0;
     const uint8_t *seq_i = seq_t + (size_t)site_i * (size_t)n_seqs;
     const size_t j_stride = (size_t)q * (size_t)q_pad;
@@ -143,26 +144,100 @@ double plmc_avx2_site_eval_f64(
         }
         if (n_act == 0) continue;
 
-        /* Forward */
-        for (int j = 0; j < n_sites; ++j) {
-            if (j == site_i) continue;
-            const uint8_t *seq_j = seq_t + (size_t)j * (size_t)n_seqs;
-            const double *w_j = w_i + (size_t)j * j_stride;
-            if (fast_q24) {
-                for (int u = 0; u < n_act; ++u) {
-                    uint8_t b = seq_j[active_s[u]];
-                    if (b < (uint8_t)q) {
-                        const double *wb = w_j + (size_t)b * 24;
-                        double *hu = scratch_h + (size_t)u * 24;
-                        _mm256_storeu_pd(hu + 0,  _mm256_add_pd(_mm256_loadu_pd(hu + 0),  _mm256_loadu_pd(wb + 0)));
-                        _mm256_storeu_pd(hu + 4,  _mm256_add_pd(_mm256_loadu_pd(hu + 4),  _mm256_loadu_pd(wb + 4)));
-                        _mm256_storeu_pd(hu + 8,  _mm256_add_pd(_mm256_loadu_pd(hu + 8),  _mm256_loadu_pd(wb + 8)));
-                        _mm256_storeu_pd(hu + 12, _mm256_add_pd(_mm256_loadu_pd(hu + 12), _mm256_loadu_pd(wb + 12)));
-                        _mm256_storeu_pd(hu + 16, _mm256_add_pd(_mm256_loadu_pd(hu + 16), _mm256_loadu_pd(wb + 16)));
-                        _mm256_storeu_pd(hu + 20, _mm256_add_pd(_mm256_loadu_pd(hu + 20), _mm256_loadu_pd(wb + 20)));
+        /* Forward: J_BLK-tiled + 2-way YMM register blocking for q_pad==24 */
+        if (fast_q24) {
+            for (int j0 = 0; j0 < n_sites; j0 += J_BLK) {
+                int j1 = j0 + J_BLK;
+                if (j1 > n_sites) j1 = n_sites;
+                int u = 0;
+                for (; u + 2 <= n_act; u += 2) {
+                    int s_a = active_s[u], s_b = active_s[u + 1];
+                    double *h0p = scratch_h + (size_t)u * 24;
+                    double *h1p = scratch_h + (size_t)(u + 1) * 24;
+                    __m256d h00 = _mm256_loadu_pd(h0p + 0);
+                    __m256d h01 = _mm256_loadu_pd(h0p + 4);
+                    __m256d h02 = _mm256_loadu_pd(h0p + 8);
+                    __m256d h03 = _mm256_loadu_pd(h0p + 12);
+                    __m256d h04 = _mm256_loadu_pd(h0p + 16);
+                    __m256d h05 = _mm256_loadu_pd(h0p + 20);
+                    __m256d h10 = _mm256_loadu_pd(h1p + 0);
+                    __m256d h11 = _mm256_loadu_pd(h1p + 4);
+                    __m256d h12 = _mm256_loadu_pd(h1p + 8);
+                    __m256d h13 = _mm256_loadu_pd(h1p + 12);
+                    __m256d h14 = _mm256_loadu_pd(h1p + 16);
+                    __m256d h15 = _mm256_loadu_pd(h1p + 20);
+                    for (int j = j0; j < j1; ++j) {
+                        if (j == site_i) continue;
+                        const uint8_t *seq_j = seq_t + (size_t)j * (size_t)n_seqs;
+                        const double *w_j = w_i + (size_t)j * j_stride;
+                        uint8_t b0 = seq_j[s_a], b1 = seq_j[s_b];
+                        if (b0 < (uint8_t)q) {
+                            const double *w = w_j + (size_t)b0 * 24;
+                            h00 = _mm256_add_pd(h00, _mm256_loadu_pd(w + 0));
+                            h01 = _mm256_add_pd(h01, _mm256_loadu_pd(w + 4));
+                            h02 = _mm256_add_pd(h02, _mm256_loadu_pd(w + 8));
+                            h03 = _mm256_add_pd(h03, _mm256_loadu_pd(w + 12));
+                            h04 = _mm256_add_pd(h04, _mm256_loadu_pd(w + 16));
+                            h05 = _mm256_add_pd(h05, _mm256_loadu_pd(w + 20));
+                        }
+                        if (b1 < (uint8_t)q) {
+                            const double *w = w_j + (size_t)b1 * 24;
+                            h10 = _mm256_add_pd(h10, _mm256_loadu_pd(w + 0));
+                            h11 = _mm256_add_pd(h11, _mm256_loadu_pd(w + 4));
+                            h12 = _mm256_add_pd(h12, _mm256_loadu_pd(w + 8));
+                            h13 = _mm256_add_pd(h13, _mm256_loadu_pd(w + 12));
+                            h14 = _mm256_add_pd(h14, _mm256_loadu_pd(w + 16));
+                            h15 = _mm256_add_pd(h15, _mm256_loadu_pd(w + 20));
+                        }
                     }
+                    _mm256_storeu_pd(h0p + 0,  h00);
+                    _mm256_storeu_pd(h0p + 4,  h01);
+                    _mm256_storeu_pd(h0p + 8,  h02);
+                    _mm256_storeu_pd(h0p + 12, h03);
+                    _mm256_storeu_pd(h0p + 16, h04);
+                    _mm256_storeu_pd(h0p + 20, h05);
+                    _mm256_storeu_pd(h1p + 0,  h10);
+                    _mm256_storeu_pd(h1p + 4,  h11);
+                    _mm256_storeu_pd(h1p + 8,  h12);
+                    _mm256_storeu_pd(h1p + 12, h13);
+                    _mm256_storeu_pd(h1p + 16, h14);
+                    _mm256_storeu_pd(h1p + 20, h15);
                 }
-            } else {
+                for (; u < n_act; ++u) {
+                    int s_a = active_s[u];
+                    double *hp = scratch_h + (size_t)u * 24;
+                    __m256d h00 = _mm256_loadu_pd(hp + 0);
+                    __m256d h01 = _mm256_loadu_pd(hp + 4);
+                    __m256d h02 = _mm256_loadu_pd(hp + 8);
+                    __m256d h03 = _mm256_loadu_pd(hp + 12);
+                    __m256d h04 = _mm256_loadu_pd(hp + 16);
+                    __m256d h05 = _mm256_loadu_pd(hp + 20);
+                    for (int j = j0; j < j1; ++j) {
+                        if (j == site_i) continue;
+                        uint8_t b = seq_t[(size_t)j * (size_t)n_seqs + s_a];
+                        if (b < (uint8_t)q) {
+                            const double *w = w_i + (size_t)j * j_stride + (size_t)b * 24;
+                            h00 = _mm256_add_pd(h00, _mm256_loadu_pd(w + 0));
+                            h01 = _mm256_add_pd(h01, _mm256_loadu_pd(w + 4));
+                            h02 = _mm256_add_pd(h02, _mm256_loadu_pd(w + 8));
+                            h03 = _mm256_add_pd(h03, _mm256_loadu_pd(w + 12));
+                            h04 = _mm256_add_pd(h04, _mm256_loadu_pd(w + 16));
+                            h05 = _mm256_add_pd(h05, _mm256_loadu_pd(w + 20));
+                        }
+                    }
+                    _mm256_storeu_pd(hp + 0,  h00);
+                    _mm256_storeu_pd(hp + 4,  h01);
+                    _mm256_storeu_pd(hp + 8,  h02);
+                    _mm256_storeu_pd(hp + 12, h03);
+                    _mm256_storeu_pd(hp + 16, h04);
+                    _mm256_storeu_pd(hp + 20, h05);
+                }
+            }
+        } else {
+            for (int j = 0; j < n_sites; ++j) {
+                if (j == site_i) continue;
+                const uint8_t *seq_j = seq_t + (size_t)j * (size_t)n_seqs;
+                const double *w_j = w_i + (size_t)j * j_stride;
                 for (int u = 0; u < n_act; ++u) {
                     uint8_t b = seq_j[active_s[u]];
                     if (b < (uint8_t)q) {
@@ -204,24 +279,54 @@ double plmc_avx2_site_eval_f64(
             dh_i[si] -= w;
         }
 
-        /* Backward */
+        /* Backward: run-length coalesced accumulation avoids x86 store-forwarding stalls */
         for (int j = 0; j < n_sites; ++j) {
             if (j == site_i) continue;
             const uint8_t *seq_j = seq_t + (size_t)j * (size_t)n_seqs;
             double *d_j = d_i + (size_t)j * j_stride;
             if (fast_q24) {
+                uint8_t prev_b = 255;
+                __m256d a0 = _mm256_setzero_pd(), a1 = _mm256_setzero_pd();
+                __m256d a2 = _mm256_setzero_pd(), a3 = _mm256_setzero_pd();
+                __m256d a4 = _mm256_setzero_pd(), a5 = _mm256_setzero_pd();
                 for (int u = 0; u < n_act; ++u) {
                     uint8_t b = seq_j[active_s[u]];
-                    if (b < (uint8_t)q) {
-                        double *db = d_j + (size_t)b * 24;
-                        const double *du = scratch_h + (size_t)u * 24;
-                        _mm256_storeu_pd(db + 0,  _mm256_add_pd(_mm256_loadu_pd(db + 0),  _mm256_loadu_pd(du + 0)));
-                        _mm256_storeu_pd(db + 4,  _mm256_add_pd(_mm256_loadu_pd(db + 4),  _mm256_loadu_pd(du + 4)));
-                        _mm256_storeu_pd(db + 8,  _mm256_add_pd(_mm256_loadu_pd(db + 8),  _mm256_loadu_pd(du + 8)));
-                        _mm256_storeu_pd(db + 12, _mm256_add_pd(_mm256_loadu_pd(db + 12), _mm256_loadu_pd(du + 12)));
-                        _mm256_storeu_pd(db + 16, _mm256_add_pd(_mm256_loadu_pd(db + 16), _mm256_loadu_pd(du + 16)));
-                        _mm256_storeu_pd(db + 20, _mm256_add_pd(_mm256_loadu_pd(db + 20), _mm256_loadu_pd(du + 20)));
+                    if (b >= (uint8_t)q) continue;
+                    const double *du = scratch_h + (size_t)u * 24;
+                    if (b == prev_b) {
+                        a0 = _mm256_add_pd(a0, _mm256_loadu_pd(du + 0));
+                        a1 = _mm256_add_pd(a1, _mm256_loadu_pd(du + 4));
+                        a2 = _mm256_add_pd(a2, _mm256_loadu_pd(du + 8));
+                        a3 = _mm256_add_pd(a3, _mm256_loadu_pd(du + 12));
+                        a4 = _mm256_add_pd(a4, _mm256_loadu_pd(du + 16));
+                        a5 = _mm256_add_pd(a5, _mm256_loadu_pd(du + 20));
+                    } else {
+                        if (prev_b < (uint8_t)q) {
+                            double *db = d_j + (size_t)prev_b * 24;
+                            _mm256_storeu_pd(db + 0,  _mm256_add_pd(_mm256_loadu_pd(db + 0),  a0));
+                            _mm256_storeu_pd(db + 4,  _mm256_add_pd(_mm256_loadu_pd(db + 4),  a1));
+                            _mm256_storeu_pd(db + 8,  _mm256_add_pd(_mm256_loadu_pd(db + 8),  a2));
+                            _mm256_storeu_pd(db + 12, _mm256_add_pd(_mm256_loadu_pd(db + 12), a3));
+                            _mm256_storeu_pd(db + 16, _mm256_add_pd(_mm256_loadu_pd(db + 16), a4));
+                            _mm256_storeu_pd(db + 20, _mm256_add_pd(_mm256_loadu_pd(db + 20), a5));
+                        }
+                        prev_b = b;
+                        a0 = _mm256_loadu_pd(du + 0);
+                        a1 = _mm256_loadu_pd(du + 4);
+                        a2 = _mm256_loadu_pd(du + 8);
+                        a3 = _mm256_loadu_pd(du + 12);
+                        a4 = _mm256_loadu_pd(du + 16);
+                        a5 = _mm256_loadu_pd(du + 20);
                     }
+                }
+                if (prev_b < (uint8_t)q) {
+                    double *db = d_j + (size_t)prev_b * 24;
+                    _mm256_storeu_pd(db + 0,  _mm256_add_pd(_mm256_loadu_pd(db + 0),  a0));
+                    _mm256_storeu_pd(db + 4,  _mm256_add_pd(_mm256_loadu_pd(db + 4),  a1));
+                    _mm256_storeu_pd(db + 8,  _mm256_add_pd(_mm256_loadu_pd(db + 8),  a2));
+                    _mm256_storeu_pd(db + 12, _mm256_add_pd(_mm256_loadu_pd(db + 12), a3));
+                    _mm256_storeu_pd(db + 16, _mm256_add_pd(_mm256_loadu_pd(db + 16), a4));
+                    _mm256_storeu_pd(db + 20, _mm256_add_pd(_mm256_loadu_pd(db + 20), a5));
                 }
             } else {
                 for (int u = 0; u < n_act; ++u) {

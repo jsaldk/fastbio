@@ -10,7 +10,6 @@ use plmc_cuda::output::{
     compute_coupling_scores, read_params_full, write_params_full, OutputMeta,
 };
 use plmc_cuda::{run_plmc, DevicePref, PlmcOptions, Precision};
-use std::path::Path;
 use std::time::Instant;
 
 #[test]
@@ -49,7 +48,7 @@ fn test_reweight_exact_vs_naive() {
 
     // Check exact match against naive O(N^2 L) on first 40 sequences
     let cutoff = exact_reweight_cutoff(0.20, ali.n_sites);
-    for s in 0..40 {
+    for (s, &actual) in counts.iter().enumerate().take(40) {
         let mut expected = 1u32;
         let rs = &ali.seq_row_major[s * ali.n_sites..(s + 1) * ali.n_sites];
         for t in 0..ali.n_seqs {
@@ -62,7 +61,7 @@ fn test_reweight_exact_vs_naive() {
                 expected += 1;
             }
         }
-        assert_eq!(counts[s], expected, "mismatch at seq {s}");
+        assert_eq!(actual, expected, "mismatch at seq {s}");
     }
 }
 
@@ -154,19 +153,21 @@ fn test_cpu_fp64_vs_fp32_and_params_roundtrip() {
     let params_path = dir.join("potts3.params");
     let ec_path = dir.join("potts3.ec");
 
-    let mut opts64 = PlmcOptions::default();
-    opts64.align_file = path.to_path_buf();
-    opts64.alphabet = "_*^".to_string();
-    opts64.is_default_aa = false;
-    opts64.theta = -1.0;
-    opts64.lambda_h = 1.0;
-    opts64.lambda_e = 1.0;
-    opts64.max_iter = 20;
-    opts64.device = DevicePref::Cpu;
-    opts64.precision = Precision::Fp64;
-    opts64.output_file = Some(params_path.clone());
-    opts64.couplings_file = Some(ec_path.clone());
-    opts64.quiet = true;
+    let opts64 = PlmcOptions {
+        align_file: path.to_path_buf(),
+        alphabet: "_*^".to_string(),
+        is_default_aa: false,
+        theta: -1.0,
+        lambda_h: 1.0,
+        lambda_e: 1.0,
+        max_iter: 20,
+        device: DevicePref::Cpu,
+        precision: Precision::Fp64,
+        output_file: Some(params_path.clone()),
+        couplings_file: Some(ec_path.clone()),
+        quiet: true,
+        ..Default::default()
+    };
 
     let res64 = run_plmc(&opts64).unwrap();
     let s64 = res64.summary.unwrap();
