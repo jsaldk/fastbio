@@ -64,4 +64,6 @@ jobs:
         with:
           persist-credentials: false
       - name: Build from pinned GitHub sources and exercise fastgz
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: bash assurance/fastgz/native-ci.sh

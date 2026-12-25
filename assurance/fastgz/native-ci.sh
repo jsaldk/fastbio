@@ -58,3 +58,63 @@ rustc --version
 cargo test --manifest-path "$manifest" --offline --locked -- --test-threads=1
 cargo build --manifest-path "$manifest" --offline --locked --release
 python3 -B assurance/fastgz/properties.py --fastgz tools/fastgz/target/release/fastgz --mutate-native
+
+# Timing on a shared runner is diagnostic. Output mismatches still fail.
+if [[ -z "${BASE_SHA:-}" ]]; then exit 0; fi
+[[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+source_at base jsaldk/fastbio "$BASE_SHA"
+if ! cmp -s original.lock base/tools/fastgz/Cargo.lock; then
+    echo '::notice::Skipping timing comparison across different dependencies'
+    exit 0
+fi
+
+build_release() {
+    cp tools/fastgz/Cargo.lock "$1/Cargo.lock"
+    cargo build --manifest-path "$1/Cargo.toml" --offline --locked --release
+}
+
+compare_readers() {
+    local mode rc
+    for mode in multi bgzf; do
+        rc=0
+        python3 -B assurance/fastgz/paired.py --mode "$mode" --threads 4 \
+            --baseline "$1" --candidate "$2" > "$mode.json" || rc=$?
+        cat "$mode.json"
+        python3 - "$mode.json" "$rc" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    report = json.load(f)
+if len(report["samples"]) != 12 or int(sys.argv[2]) != {"supported": 0, "withheld": 2, "control": 2}[report["verdict"]]:
+    raise SystemExit("incomplete or inconsistent decoder comparison")
+print("reader screen", {k: v for k, v in report.items() if k != "samples"})
+PY
+    done
+}
+build_release base/tools/fastgz
+compare_readers base/tools/fastgz/target/release/fastgz tools/fastgz/target/release/fastgz
+
+# One-time compatibility check for the parallel reader work on PR 30.
+source_at staging jsaldk/fastbio 6357a8a54e2982ed41bced22f0b3ef1ee4102e19
+cmp original.lock staging/tools/fastgz/Cargo.lock
+build_release staging/tools/fastgz
+cp staging/tools/fastgz/target/release/fastgz ./before-cas
+PYTHONPATH=assurance/fastgz python3 -B - <<'PY'
+import gzip, subprocess, pathlib
+from properties import bgzf_block, EOF
+f = pathlib.Path('mixed.gz')
+f.write_bytes(bgzf_block(b'head') + EOF + gzip.compress(b'tail', mtime=0))
+assert gzip.decompress(f.read_bytes()) == b'headtail'
+for binary in ('./before-cas','tools/fastgz/target/release/fastgz'):
+    for n in ('1','4'):
+        for args in ([],[f]):
+            r = subprocess.run([binary,'-dc','-p',n,*args],input=b'' if args else f.read_bytes(),capture_output=True,timeout=10)
+            print('mixed fixture',binary,n,'file' if args else 'pipe',r.returncode,r.stdout,r.stderr)
+PY
+diff -U2 base/tools/fastgz/src/gzip.rs tools/fastgz/src/gzip.rs > delta || test "$?" = 1
+patch --fuzz=0 staging/tools/fastgz/src/gzip.rs < delta
+cp -R tools/fastgz/src/gzip staging/tools/fastgz/src/
+build_release staging/tools/fastgz
+compare_readers ./before-cas staging/tools/fastgz/target/release/fastgz
+cp -R assurance staging/
+cargo test --manifest-path staging/tools/fastgz/Cargo.toml --offline --locked -- --test-threads=1
+python3 -B staging/assurance/fastgz/properties.py --fastgz staging/tools/fastgz/target/release/fastgz --mutate-native
