@@ -988,24 +988,81 @@ fn sd_lut() -> &'static [(u32, u32)] {
 pub fn rbs_from_masks(masks: &[(u32, u32)], rank: &[u8; 28]) -> [i32; 2] {
     let mut r = [0i32; 2];
     for &(a, b) in masks {
-        let x = rbs_pick(a, rank);
-        let y = rbs_pick(b, rank);
-        if x > r[0] {
-            r[0] = x;
+        if a & !1 != 0 {
+            let x = rbs_pick(a, rank);
+            if x > r[0] {
+                r[0] = x;
+            }
         }
-        if y > r[1] {
-            r[1] = y;
+        if b & !1 != 0 {
+            let y = rbs_pick(b, rank);
+            if y > r[1] {
+                r[1] = y;
+            }
+        }
+    }
+    r
+}
+
+#[inline]
+fn rbs_one_lut(enc: &EncSeq, n: &Node, rank: &[u8; 28], lut: &[(u32, u32)]) -> [i32; 2] {
+    let slen = enc.slen as i32;
+    let mut r = [0i32; 2];
+    let mut scan = |seq: &[u8], j: i32, st: i32| {
+        let (a, b) = if j >= 0 {
+            let p = j as usize;
+            let pat = ((seq[p] == A) as usize)
+                | (((seq[p + 1] == G) as usize) << 1)
+                | (((seq[p + 2] == G) as usize) << 2)
+                | (((seq[p + 3] == A) as usize) << 3)
+                | (((seq[p + 4] == G) as usize) << 4)
+                | (((seq[p + 5] == G) as usize) << 5);
+            lut[((st - j - 6) as usize) * 64 + pat]
+        } else {
+            (shine_dalgarno_exact_mask(seq, j, st), shine_dalgarno_mm_mask(seq, j, st))
+        };
+        if a & !1 != 0 {
+            let x = rbs_pick(a, rank);
+            if x > r[0] {
+                r[0] = x;
+            }
+        }
+        if b & !1 != 0 {
+            let y = rbs_pick(b, rank);
+            if y > r[1] {
+                r[1] = y;
+            }
+        }
+    };
+    if n.strand == 1 {
+        let mut j = n.ndx - 20;
+        while j <= n.ndx - 6 {
+            if j >= 0 {
+                scan(&enc.seq, j, n.ndx);
+            }
+            j += 1;
+        }
+    } else if n.strand == -1 {
+        let st = slen - 1 - n.ndx;
+        let mut j = slen - n.ndx - 21;
+        while j <= slen - n.ndx - 7 {
+            if j < slen {
+                scan(&enc.rseq, j, st);
+            }
+            j += 1;
         }
     }
     r
 }
 
 pub fn rbs_score(enc: &EncSeq, nod: &mut [Node], tinf: &Training) {
+    let rank = rbs_rank(&tinf.rbs_wt);
+    let lut = sd_lut();
     for n in nod.iter_mut() {
         if n.ntype == STOP || n.edge == 1 {
             continue;
         }
-        n.rbs = rbs_one(enc, n, &tinf.rbs_wt);
+        n.rbs = rbs_one_lut(enc, n, &rank, lut);
     }
 }
 
@@ -1099,12 +1156,11 @@ pub fn train_starts_sd(enc: &EncSeq, nod: &[Node], tinf: &mut Training) {
             let mut bndx = [-1i32; 3];
             let mut rbs = [0i32; 3];
             let mut ty = [0i32; 3];
-            let (strand, rng): (i32, Box<dyn Iterator<Item = usize>>) =
-                if pass == 0 { (1, Box::new(0..nn)) } else { (-1, Box::new((0..nn).rev())) };
-            for j in rng {
+            let strand: i32 = if pass == 0 { 1 } else { -1 };
+            let mut step = |j: usize| {
                 let n = &nod[j];
                 if n.ntype != STOP && n.edge == 1 {
-                    continue;
+                    return;
                 }
                 let fr = (n.ndx % 3) as usize;
                 if n.ntype == STOP && n.strand == strand {
@@ -1122,13 +1178,24 @@ pub fn train_starts_sd(enc: &EncSeq, nod: &[Node], tinf: &mut Training) {
                     ty[fr] = 0;
                 } else if n.strand == strand {
                     let max_rb = max_rb_of(tinf, n);
-                    if n.cscore + wt * tinf.rbs_wt[max_rb as usize] + wt * tinf.type_wt[n.ntype as usize] >= best[fr] {
-                        best[fr] = n.cscore + wt * tinf.rbs_wt[max_rb as usize];
-                        best[fr] += wt * tinf.type_wt[n.ntype as usize];
+                    let w_rbs = wt * tinf.rbs_wt[max_rb as usize];
+                    let w_ty = wt * tinf.type_wt[n.ntype as usize];
+                    if n.cscore + w_rbs + w_ty >= best[fr] {
+                        best[fr] = n.cscore + w_rbs;
+                        best[fr] += w_ty;
                         bndx[fr] = j as i32;
                         ty[fr] = n.ntype;
                         rbs[fr] = max_rb;
                     }
+                }
+            };
+            if pass == 0 {
+                for j in 0..nn {
+                    step(j);
+                }
+            } else {
+                for j in (0..nn).rev() {
+                    step(j);
                 }
             }
         }

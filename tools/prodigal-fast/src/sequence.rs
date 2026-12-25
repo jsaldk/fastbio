@@ -864,41 +864,41 @@ pub fn max_fr(n1: i32, n2: i32, n3: i32) -> i32 {
     }
 }
 
-/// calc_most_gc_frame port.
+/// calc_most_gc_frame port: single sliding window per reading frame (exact match, 1/4 memory).
 pub fn calc_most_gc_frame(seq: &[u8], slen: usize) -> Vec<i32> {
-    let mut fwd = vec![0i32; slen];
-    let mut bwd = vec![0i32; slen];
-    let mut tot = vec![0i32; slen];
     let mut gp = vec![-1i32; slen];
-    let init = slen.min(3);
-    for j in 0..init {
-        fwd[j] = is_gc(seq, j);
-        let b = slen - j - 1;
-        bwd[b] = is_gc(seq, b);
-    }
-    for j in 3..slen {
-        fwd[j] = fwd[j - 3] + is_gc(seq, j);
-        let b = slen - j - 1;
-        bwd[b] = bwd[b + 3] + is_gc(seq, b);
-    }
-    let half = (WINDOW / 2) as usize;
-    for i in 0..slen {
-        let mut t = fwd[i] + bwd[i] - is_gc(seq, i);
-        if i >= half {
-            t -= fwd[i - half];
-        }
-        if i + half < slen {
-            t -= bwd[i + half];
-        }
-        tot[i] = t;
-    }
+    let half = (WINDOW / 2) as usize; // 60 (multiple of 3)
     let mut i = 0usize;
+    if slen < 3 {
+        return gp;
+    }
+    // Initial window sums for i = 0, 1, 2: indices [0, half) in each frame.
+    let mut sum = [0i32; 3];
+    let end0 = half.min(slen);
+    for (j, &b) in seq[..end0].iter().enumerate() {
+        sum[j % 3] += (b == G || b == C) as i32;
+    }
     while i + 2 < slen {
-        let win = max_fr(tot[i], tot[i + 1], tot[i + 2]);
+        let win = max_fr(sum[0], sum[1], sum[2]);
         gp[i] = win;
         gp[i + 1] = win;
         gp[i + 2] = win;
-        i += 3;
+        let next = i + 3;
+        if next + 2 >= slen {
+            break;
+        }
+        // Advance each frame's open interval (f - half, f + half) by +3.
+        for (f, sf) in sum.iter_mut().enumerate() {
+            let add_idx = i + half + f;
+            if add_idx < slen {
+                *sf += is_gc(seq, add_idx);
+            }
+            let sub_pos = next + f;
+            if sub_pos >= half {
+                *sf -= is_gc(seq, sub_pos - half);
+            }
+        }
+        i = next;
     }
     gp
 }

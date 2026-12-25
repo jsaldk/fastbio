@@ -458,6 +458,7 @@ impl DpPlan {
 pub struct DpScratch {
     ft_sc: Vec<f64>,
     rs_sc: Vec<f64>,
+    cs_ss: Vec<f64>,
     d_fs_ft: MaxDeque,
     d_fs_rs: MaxDeque,
     d_rt_rs: MaxDeque,
@@ -472,6 +473,7 @@ impl Default for DpScratch {
         DpScratch {
             ft_sc: Vec::new(),
             rs_sc: Vec::new(),
+            cs_ss: Vec::new(),
             d_fs_ft: MaxDeque::new(),
             d_fs_rs: MaxDeque::new(),
             d_rt_rs: MaxDeque::new(),
@@ -847,150 +849,6 @@ pub fn record_overlapping_starts_lite(
     }
 }
 
-/// Compact flag==1 connection score (exact mirror of `conn(..., flag=1)`).
-#[inline]
-fn conn_lite(
-    lite: &[crate::mscore::Lite],
-    sc: &crate::mscore::Scores,
-    dp_score: &[f64],
-    dp_tb: &[i32],
-    star_ptr: &[[i32; 3]],
-    p1: usize,
-    p2: usize,
-    st: f64,
-) -> Option<f64> {
-    use crate::mscore::{F_FWD, F_STOP};
-    let n1 = &lite[p1];
-    let n2 = &lite[p2];
-    let f1 = n1.flags & F_FWD != 0;
-    let f2 = n2.flags & F_FWD != 0;
-    let s1 = n1.flags & F_STOP != 0;
-    let s2 = n2.flags & F_STOP != 0;
-    let mut left = n1.ndx;
-    let mut right = n2.ndx;
-    let mut score = 0.0f64;
-
-    if !s1 && !s2 && f1 == f2 {
-        return None;
-    } else if f1 && !s1 && !f2 {
-        return None;
-    } else if !f1 && s1 && f2 {
-        return None;
-    } else if !f1 && !s1 && f2 && s2 {
-        return None;
-    }
-    if dp_tb[p1] == -1 && f1 && s1 {
-        return None;
-    }
-    if dp_tb[p1] == -1 && !f1 && !s1 {
-        return None;
-    } else if f1 && f2 && !s1 && s2 {
-        if n2.stop_val >= n1.ndx || n1.ndx % 3 != n2.ndx % 3 {
-            return None;
-        }
-        score = sc.cscore[p1] + sc.sscore[p1];
-    } else if !f1 && !f2 && s1 && !s2 {
-        if n1.stop_val <= n2.ndx || n1.ndx % 3 != n2.ndx % 3 {
-            return None;
-        }
-        score = sc.cscore[p2] + sc.sscore[p2];
-    } else if f1 && s1 && f2 && !s2 {
-        left += 2;
-        if left >= right {
-            return None;
-        }
-        score = igm_lite(n1, n2, sc, p1, p2, st);
-    } else if f1 && s1 && !f2 && s2 {
-        left += 2;
-        right -= 2;
-        if left >= right {
-            return None;
-        }
-        let mut maxfr: i32 = -1;
-        let mut maxval = 0.0f64;
-        let sp2 = star_ptr[p2];
-        for i in 0..3 {
-            if sp2[i] == -1 {
-                continue;
-            }
-            let p3 = sp2[i] as usize;
-            let n3 = &lite[p3];
-            let ovlp = left - n3.stop_val + 3;
-            if ovlp <= 0 || ovlp >= MAX_OPP_OVLP {
-                continue;
-            }
-            if ovlp >= n3.ndx - left {
-                continue;
-            }
-            if dp_tb[p1] == -1 {
-                continue;
-            }
-            if ovlp >= n3.stop_val - lite[dp_tb[p1] as usize].ndx - 2 {
-                continue;
-            }
-            let v3 = sc.cscore[p3] + sc.sscore[p3] + igm_lite(n3, n2, sc, p3, p2, st);
-            if v3 > maxval {
-                maxfr = i as i32;
-                maxval = v3;
-            }
-        }
-        if maxfr != -1 {
-            let p3 = sp2[maxfr as usize] as usize;
-            score = sc.cscore[p3] + sc.sscore[p3] + igm_lite(&lite[p3], n2, sc, p3, p2, st);
-        } else {
-            score = igm_lite(n1, n2, sc, p1, p2, st);
-        }
-    } else if !f1 && !s1 && !f2 && s2 {
-        right -= 2;
-        if left >= right {
-            return None;
-        }
-        score = igm_lite(n1, n2, sc, p1, p2, st);
-    } else if !f1 && !s1 && f2 && !s2 {
-        if left >= right {
-            return None;
-        }
-        score = igm_lite(n1, n2, sc, p1, p2, st);
-    } else if f1 && f2 && s1 && s2 {
-        if n2.stop_val >= n1.ndx {
-            return None;
-        }
-        let p3 = star_ptr[p1][(n2.ndx % 3) as usize];
-        if p3 == -1 {
-            return None;
-        }
-        let p3 = p3 as usize;
-        score = sc.cscore[p3] + sc.sscore[p3] + igm_lite(n1, &lite[p3], sc, p1, p3, st);
-    } else if !f1 && !f2 && s1 && s2 {
-        if n1.stop_val <= n2.ndx {
-            return None;
-        }
-        let p3 = star_ptr[p2][(n1.ndx % 3) as usize];
-        if p3 == -1 {
-            return None;
-        }
-        let p3 = p3 as usize;
-        score = sc.cscore[p3] + sc.sscore[p3] + igm_lite(&lite[p3], n2, sc, p3, p2, st);
-    } else if f1 && s1 && !f2 && !s2 {
-        if n2.stop_val - 2 >= n1.ndx + 2 {
-            return None;
-        }
-        let ovlp = (n1.ndx + 2) - (n2.stop_val - 2) + 1;
-        if ovlp >= MAX_OPP_OVLP {
-            return None;
-        }
-        if (n1.ndx + 2 - n2.stop_val - 2 + 1) >= (n2.ndx - n1.ndx + 3 + 1) {
-            return None;
-        }
-        let bnd = if dp_tb[p1] == -1 { 0 } else { lite[dp_tb[p1] as usize].ndx };
-        if (n1.ndx + 2 - n2.stop_val - 2 + 1) >= (n2.stop_val - 3 - bnd + 1) {
-            return None;
-        }
-        score = sc.cscore[p2] + sc.sscore[p2] - 0.15 * st;
-    }
-    Some(dp_score[p1] + score)
-}
-
 /// Compact flag==1 DP scoring returning only the best path score (matches `meta_eval` bit-for-bit).
 pub fn dprog_lite_score(
     lite: &[crate::mscore::Lite],
@@ -1007,6 +865,15 @@ pub fn dprog_lite_score(
     dp.score.resize(nn, 0.0);
     dp.traceb.clear();
     dp.traceb.resize(nn, -1);
+    if dp.cs_ss.len() < nn {
+        dp.cs_ss.resize(nn, 0.0);
+    }
+    let cs_ss = &mut dp.cs_ss[..nn];
+    let cscore = &sc.cscore[..nn];
+    let sscore = &sc.sscore[..nn];
+    for i in 0..nn {
+        cs_ss[i] = cscore[i] + sscore[i];
+    }
     let dp_score = &mut dp.score[..nn];
     let dp_tb = &mut dp.traceb[..nn];
     let star_ptr = &dp.star_ptr[..nn];
@@ -1117,10 +984,36 @@ pub fn dprog_lite_score(
                         if nj + 2 >= right { continue; }
                         let j = ft[p] as usize;
                         if is_near(nj) {
-                            if let Some(v) = conn_lite(lite, sc, dp_score, dp_tb, star_ptr, j, i, st) {
-                                let jj = j as i64;
-                                if v > best_v || (v == best_v && jj > best_j) { best_v = v; best_j = jj; }
+                            let left = nj + 2;
+                            let mut maxfr: i32 = -1;
+                            let mut maxval = 0.0f64;
+                            let tbj = dp_tb[j];
+                            if tbj != -1 {
+                                let bnd = lite[tbj as usize].ndx;
+                                for (k, &p3i) in sp.iter().enumerate() {
+                                    if p3i == -1 { continue; }
+                                    let p3 = p3i as usize;
+                                    let n3 = &lite[p3];
+                                    let ovlp = left - n3.stop_val + 3;
+                                    if ovlp <= 0 || ovlp >= MAX_OPP_OVLP || ovlp >= n3.ndx - left || ovlp >= n3.stop_val - bnd - 2 {
+                                        continue;
+                                    }
+                                    let v3 = cs_ss[p3] + igm_lite(n3, &lite[i], sc, p3, i, st);
+                                    if v3 > maxval {
+                                        maxfr = k as i32;
+                                        maxval = v3;
+                                    }
+                                }
                             }
+                            let c = if maxfr != -1 {
+                                let p3 = sp[maxfr as usize] as usize;
+                                cs_ss[p3] + igm_lite(&lite[p3], &lite[i], sc, p3, i, st)
+                            } else {
+                                igm_lite(&lite[j], &lite[i], sc, j, i, st)
+                            };
+                            let v = s + c;
+                            let jj = j as i64;
+                            if v > best_v || (v == best_v && jj > best_j) { best_v = v; best_j = jj; }
                         } else {
                             let v = s + far;
                             let jj = j as i64;
@@ -1128,25 +1021,57 @@ pub fn dprog_lite_score(
                         }
                     }
                 } else {
+                    let small = b - a <= 32;
                     for &sv in &svs {
                         if sv == i32::MIN { continue; }
                         let lo_ndx = sv - 4;
                         let hi_ndx = sv + 195;
-                        let pa = a + ft_ndx[a..b].partition_point(|&x| x < lo_ndx);
-                        let pb = a + ft_ndx[a..b].partition_point(|&x| x < hi_ndx);
+                        let (pa, pb) = if small {
+                            (a, b)
+                        } else {
+                            (a + ft_ndx[a..b].partition_point(|&x| x < lo_ndx), a + ft_ndx[a..b].partition_point(|&x| x < hi_ndx))
+                        };
                         for p in pa..pb {
                             let nj = ft_ndx[p];
-                            if nj + 2 >= right || ft_sc[p] == f64::NEG_INFINITY { continue; }
+                            if nj < lo_ndx || nj >= hi_ndx || nj + 2 >= right || ft_sc[p] == f64::NEG_INFINITY {
+                                continue;
+                            }
                             let first_sv = svs.iter().position(|&s2| s2 != i32::MIN && {
                                 let ov = nj + 2 - s2 + 3;
                                 ov > 0 && ov < MAX_OPP_OVLP
                             });
                             if svs[first_sv.unwrap()] != sv { continue; }
                             let j = ft[p] as usize;
-                            if let Some(v) = conn_lite(lite, sc, dp_score, dp_tb, star_ptr, j, i, st) {
-                                let jj = j as i64;
-                                if v > best_v || (v == best_v && jj > best_j) { best_v = v; best_j = jj; }
+                            let left = nj + 2;
+                            let mut maxfr: i32 = -1;
+                            let mut maxval = 0.0f64;
+                            let tbj = dp_tb[j];
+                            if tbj != -1 {
+                                let bnd = lite[tbj as usize].ndx;
+                                for (k, &p3i) in sp.iter().enumerate() {
+                                    if p3i == -1 { continue; }
+                                    let p3 = p3i as usize;
+                                    let n3 = &lite[p3];
+                                    let ovlp = left - n3.stop_val + 3;
+                                    if ovlp <= 0 || ovlp >= MAX_OPP_OVLP || ovlp >= n3.ndx - left || ovlp >= n3.stop_val - bnd - 2 {
+                                        continue;
+                                    }
+                                    let v3 = cs_ss[p3] + igm_lite(n3, &lite[i], sc, p3, i, st);
+                                    if v3 > maxval {
+                                        maxfr = k as i32;
+                                        maxval = v3;
+                                    }
+                                }
                             }
+                            let c = if maxfr != -1 {
+                                let p3 = sp[maxfr as usize] as usize;
+                                cs_ss[p3] + igm_lite(&lite[p3], &lite[i], sc, p3, i, st)
+                            } else {
+                                igm_lite(&lite[j], &lite[i], sc, j, i, st)
+                            };
+                            let v = ft_sc[p] + c;
+                            let jj = j as i64;
+                            if v > best_v || (v == best_v && jj > best_j) { best_v = v; best_j = jj; }
                         }
                     }
                 }
@@ -1174,27 +1099,87 @@ pub fn dprog_lite_score(
                     let jj = rs[p] as i64;
                     if v > best_v || (v == best_v && jj > best_j) { best_v = v; best_j = jj; }
                 }
-                let (a, b) = range_in(rt, min, i);
-                for p in a..b {
-                    if rt_sv[p] <= ndx_i { continue; }
-                    let j = rt[p] as usize;
-                    if let Some(v) = conn_lite(lite, sc, dp_score, dp_tb, star_ptr, j, i, st) {
+                let (a, b) = (rr[2].0 as usize, rr[2].1 as usize);
+                if a < b {
+                    let mut c3 = [0.0f64; 3];
+                    for (k, slot) in c3.iter_mut().enumerate() {
+                        let p3i = sp[k];
+                        if p3i != -1 {
+                            let p3 = p3i as usize;
+                            *slot = cs_ss[p3] + igm_lite(&lite[p3], &lite[i], sc, p3, i, st);
+                        }
+                    }
+                    for p in a..b {
+                        if rt_sv[p] <= ndx_i { continue; }
+                        let j = rt[p] as usize;
+                        let fr_j = (lite[j].ndx % 3) as usize;
+                        if sp[fr_j] == -1 { continue; }
+                        let v = dp_score[j] + c3[fr_j];
                         let jj = j as i64;
                         if v > best_v || (v == best_v && jj > best_j) { best_v = v; best_j = jj; }
                     }
                 }
             }
+            FT => {
+                let sv_i = lite[i].stop_val;
+                let fr_i = (ndx_i % 3) as usize;
+                let l0 = &plan.fs3[fr_i];
+                for &j in &l0[rr[0].0 as usize..rr[0].1 as usize] {
+                    let j = j as usize;
+                    if sv_i >= lite[j].ndx { continue; }
+                    let v = dp_score[j] + cs_ss[j];
+                    let jj = j as i64;
+                    if v > best_v || (v == best_v && jj > best_j) { best_v = v; best_j = jj; }
+                }
+                for p in rr[1].0 as usize..rr[1].1 as usize {
+                    let j = ft[p] as usize;
+                    if dp_tb[j] == -1 || sv_i >= ft_ndx[p] { continue; }
+                    let p3i = star_ptr[j][fr_i];
+                    if p3i == -1 { continue; }
+                    let p3 = p3i as usize;
+                    let v = dp_score[j] + (cs_ss[p3] + igm_lite(&lite[j], &lite[p3], sc, j, p3, st));
+                    let jj = j as i64;
+                    if v > best_v || (v == best_v && jj > best_j) { best_v = v; best_j = jj; }
+                }
+            }
             _ => {
-                let f = (ndx_i % 3) as usize;
-                let l0: &[u32] = if ki == FT { &plan.fs3[f] } else { &plan.rt3[f] };
-                for (l, (a, b)) in [(l0, rr[0]), (ft, rr[1])] {
-                    for &j in &l[a as usize..b as usize] {
-                        let j = j as usize;
-                        if let Some(v) = conn_lite(lite, sc, dp_score, dp_tb, star_ptr, j, i, st) {
-                            let jj = j as i64;
-                            if v > best_v || (v == best_v && jj > best_j) { best_v = v; best_j = jj; }
-                        }
+                // RS
+                let sv_i = lite[i].stop_val;
+                let fr_i = (ndx_i % 3) as usize;
+                let c_i = cs_ss[i];
+                let l0 = &plan.rt3[fr_i];
+                let mut best_rt_sc = f64::NEG_INFINITY;
+                let mut best_rt_j = -1i64;
+                for &j in &l0[rr[0].0 as usize..rr[0].1 as usize] {
+                    let j = j as usize;
+                    if lite[j].stop_val <= ndx_i { continue; }
+                    let s = dp_score[j];
+                    let jj = j as i64;
+                    if s > best_rt_sc || (s == best_rt_sc && jj > best_rt_j) {
+                        best_rt_sc = s;
+                        best_rt_j = jj;
                     }
+                }
+                if best_rt_j >= 0 {
+                    let v = best_rt_sc + c_i;
+                    if v > best_v || (v == best_v && best_rt_j > best_j) { best_v = v; best_j = best_rt_j; }
+                }
+                let c_ft = c_i - 0.15 * st;
+                for p in rr[1].0 as usize..rr[1].1 as usize {
+                    let j = ft[p] as usize;
+                    let tbj = dp_tb[j];
+                    if tbj == -1 { continue; }
+                    let nj = ft_ndx[p];
+                    if sv_i - 2 >= nj + 2 { continue; }
+                    let ovlp = (nj + 2) - (sv_i - 2) + 1;
+                    if ovlp >= MAX_OPP_OVLP { continue; }
+                    let lhs = nj + 2 - sv_i - 2 + 1;
+                    if lhs > ndx_i - nj + 3 { continue; }
+                    let bnd = lite[tbj as usize].ndx;
+                    if lhs > sv_i - 3 - bnd { continue; }
+                    let v = dp_score[j] + c_ft;
+                    let jj = j as i64;
+                    if v > best_v || (v == best_v && jj > best_j) { best_v = v; best_j = jj; }
                 }
             }
         }

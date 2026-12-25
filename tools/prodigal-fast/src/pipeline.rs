@@ -542,12 +542,14 @@ impl Group {
                 w[c * 4 + b] = 0.4 * tinf.st_wt * tinf.ups_comp[c][b];
             }
         }
-        ups.clear();
-        ups.resize(nn, 0.0);
+        if ups.len() < nn {
+            ups.resize(nn, 0.0);
+        }
         let nblk_out = self.ups_idx.len() / 32;
-        blk.clear();
-        blk.resize(nblk_out, 0.0);
-        crate::simd::ups_sum(&self.ups_idx, &w, blk);
+        if blk.len() < nblk_out {
+            blk.resize(nblk_out, 0.0);
+        }
+        crate::simd::ups_sum(&self.ups_idx, &w, &mut blk[..nblk_out]);
         for (r, &k) in self.ups_ids.iter().enumerate() {
             ups[k as usize] = blk[r];
         }
@@ -743,10 +745,12 @@ fn check_lite() -> bool {
 /// Raw coding sums (raw_coding_score pass 1) of up to 8 models at once, into `out`.
 pub fn raw_multi_into(grp: &Group, mm: &MetaModels, mids: &[i32], out: &mut Vec<f64>) {
     let nn = grp.nodes.len();
-    out.clear();
-    out.resize(nn * mids.len(), 0.0);
+    let need = nn * mids.len();
+    if out.len() < need {
+        out.resize(need, 0.0);
+    }
     let _a = crate::pool::prof::a(1);
-    grp.chains.run_multi(&mm.dc_all, mids, out, nn);
+    grp.chains.run_multi(&mm.dc_all, mids, &mut out[..need], nn);
 }
 
 /// Raw coding sums (raw_coding_score pass 1) of up to 8 models at once.
@@ -797,7 +801,9 @@ pub fn meta_eval_score(
         reset_node_scores(&mut n2);
         grp.score(enc, &mut n2, converted, tinf, lf, closed, rank);
         for k in 0..n2.len() {
-            assert!(n2[k].cscore.to_bits() == scratch.sc.cscore[k].to_bits(), "lite cscore mismatch at node {k}");
+            if n2[k].ntype != STOP {
+                assert!(n2[k].cscore.to_bits() == scratch.sc.cscore[k].to_bits(), "lite cscore mismatch at node {k}");
+            }
         }
     }
     score

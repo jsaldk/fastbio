@@ -30,17 +30,15 @@ static void ups_avx512(const uint8_t *idx, size_t nblk, const double *w, double 
 }
 __attribute__((target("avx2")))
 static void ups_avx2(const uint8_t *idx, size_t nblk, const double *w, double *out) {
+  /* w is 128 doubles (1 KiB, L1d-resident): direct scalar loads beat microcoded
+   * vgatherdpd on Zen 2 while keeping the exact 8 ordered FP addition chains. */
   for (size_t b = 0; b < nblk; b++) {
     const uint8_t *p = idx + b * 256;
     __m256d a0 = _mm256_setzero_pd(), a1 = _mm256_setzero_pd();
     for (int c = 0; c < 32; c++) {
-      int32_t lo, hi;
-      __builtin_memcpy(&lo, p + c * 8, 4);
-      __builtin_memcpy(&hi, p + c * 8 + 4, 4);
-      __m128i i0 = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(lo));
-      __m128i i1 = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(hi));
-      a0 = _mm256_add_pd(a0, _mm256_i32gather_pd(w, i0, 8));
-      a1 = _mm256_add_pd(a1, _mm256_i32gather_pd(w, i1, 8));
+      const uint8_t *q = p + c * 8;
+      a0 = _mm256_add_pd(a0, _mm256_set_pd(w[q[3]], w[q[2]], w[q[1]], w[q[0]]));
+      a1 = _mm256_add_pd(a1, _mm256_set_pd(w[q[7]], w[q[6]], w[q[5]], w[q[4]]));
     }
     _mm256_storeu_pd(out + b * 8, a0);
     _mm256_storeu_pd(out + b * 8 + 4, a1);
@@ -98,10 +96,8 @@ static void chain_avx512(const uint16_t *terms, const uint32_t *ev, size_t nev, 
 __attribute__((target("avx2")))
 static void chain_avx2(const uint16_t *terms, const uint32_t *ev, size_t nev, const double *dc, const int32_t *mids, int nm,
                        double *out, size_t nn) {
-  /* two 4-lane halves */
-  int32_t offs[8];
-  for (int l = 0; l < 8; l++) offs[l] = mids[l < nm ? l : 0] * 4096;
-  __m128i o0 = _mm_loadu_si128((const __m128i *)offs), o1 = _mm_loadu_si128((const __m128i *)(offs + 4));
+  const double *d[8];
+  for (int l = 0; l < 8; l++) d[l] = dc + (size_t)mids[l < nm ? l : 0] * 4096;
   __m256d s0 = _mm256_setzero_pd(), s1 = _mm256_setzero_pd();
   size_t k = 0;
   double tmp[8];
@@ -111,14 +107,14 @@ static void chain_avx2(const uint16_t *terms, const uint32_t *ev, size_t nev, co
     uint32_t node = ev[2 * e + 1];
     if (two) {
       for (; k < end; k++) {
-        __m128i t = _mm_set1_epi32(terms[k]);
-        s0 = _mm256_add_pd(s0, _mm256_i32gather_pd(dc, _mm_add_epi32(o0, t), 8));
-        s1 = _mm256_add_pd(s1, _mm256_i32gather_pd(dc, _mm_add_epi32(o1, t), 8));
+        uint16_t t = terms[k];
+        s0 = _mm256_add_pd(s0, _mm256_set_pd(d[3][t], d[2][t], d[1][t], d[0][t]));
+        s1 = _mm256_add_pd(s1, _mm256_set_pd(d[7][t], d[6][t], d[5][t], d[4][t]));
       }
     } else {
       for (; k < end; k++) {
-        __m128i t = _mm_set1_epi32(terms[k]);
-        s0 = _mm256_add_pd(s0, _mm256_i32gather_pd(dc, _mm_add_epi32(o0, t), 8));
+        uint16_t t = terms[k];
+        s0 = _mm256_add_pd(s0, _mm256_set_pd(d[3][t], d[2][t], d[1][t], d[0][t]));
       }
     }
     if (node == 0xffffffffu) {
@@ -126,7 +122,7 @@ static void chain_avx2(const uint16_t *terms, const uint32_t *ev, size_t nev, co
       s1 = _mm256_setzero_pd();
     } else {
       _mm256_storeu_pd(tmp, s0);
-      _mm256_storeu_pd(tmp + 4, s1);
+      if (two) _mm256_storeu_pd(tmp + 4, s1);
       for (int l = 0; l < nm; l++) out[(size_t)l * nn + node] = tmp[l];
     }
   }

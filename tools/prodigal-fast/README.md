@@ -86,6 +86,25 @@ How to read these numbers:
   path, 16 Mbp on the GPU path, `PF_BATCH_MB` to change) and their
   precomputed tables, trading RAM for speed.
 
+### v0.3.0 vs v0.2.0 (CPU, AMD EPYC 7452 AVX2, `--device cpu`, median of 3 runs)
+
+| Input | Mode | Threads | Stock v2.6.3 | Time v0.2.0 → v0.3.0 | vs v0.2.0 | vs Stock | RAM v0.2.0 → v0.3.0 | Parity |
+|---|---|---|---|---|---|---|---|---|
+| Synthetic bacterial genome (5.0 Mbp) | single | 1 | 7.59 s | 1.33 s → 0.76 s | **1.75x** | **10.0x** | 141.3 MB → 102.6 MB | bit-exact (`cmp` gff/faa/fna) |
+| Synthetic bacterial genome (5.0 Mbp) | single | 8 | 7.59 s | 0.83 s → 0.69 s | **1.20x** | **11.0x** | 140.3 MB → 101.4 MB | bit-exact (`cmp` gff/faa/fna) |
+| Synthetic bacterial genome (5.0 Mbp) | single | 16 | 7.59 s | 0.75 s → 0.66 s | **1.14x** | **11.5x** | 140.5 MB → 104.3 MB | bit-exact (`cmp` gff/faa/fna) |
+| Synthetic metagenome (1,846 contigs, 20.0 Mbp) | meta | 1 | 163.76 s | 5.79 s → 4.94 s | **1.17x** | **33.1x** | 119.5 MB → 118.1 MB | bit-exact (`cmp` gff/faa/fna) |
+| Synthetic metagenome (1,846 contigs, 20.0 Mbp) | meta | 8 | 163.76 s | 0.85 s → 0.72 s | **1.18x** | **227x** | 123.1 MB → 116.5 MB | bit-exact (`cmp` gff/faa/fna) |
+| Synthetic metagenome (1,846 contigs, 20.0 Mbp) | meta | 16 | 163.76 s | 0.48 s → 0.41 s | **1.17x** | **399x** | 130.5 MB → 132.5 MB | bit-exact (`cmp` gff/faa/fna) |
+
+Key v0.3.0 changes (all bit-exact vs Prodigal v2.6.3 and v0.2.0):
+* `rbs_score` switched to `sd_lut()` + `rbs_rank()` in single-genome mode (`train: rbs_score` 1t: 269.3 ms → 23.1 ms, **11.7x**; `find: score_nodes` 1t: 347.7 ms → 98.9 ms, **3.52x**).
+* Replaced 4-buffer `calc_most_gc_frame` with a single-buffer sliding window per reading frame (`train: gc frame+bias`: 92.0 ms → 41.0 ms, **2.24x**; single peak RSS: 141.3 MB → 102.6 MB, **-27%**).
+* Replaced microcoded `_mm256_i32gather_pd` in `ups_avx2` and `chain_avx2` with direct L1 scalar loads preserving exact FP addition order (`meta: orf_gc+coding` 1t: 728.9 ms → 483.8 ms, **1.51x**; `meta: start scores` 1t: 1194.0 ms → 810.0 ms, **1.47x**).
+* Specialized `dprog_lite_score` transitions eliminating `conn_lite` 10-way dispatch, redundant `range_in` binary search, and repeated `cscore + sscore` additions (`meta: dprog` 1t: 1724.5 ms → 1176.0 ms, **1.47x**).
+* Removed `Box<dyn Iterator>` in `train_starts_sd`, skipped zero masks in `rbs_from_masks` (`meta: rbs/motif` 1t: 888.8 ms → 716.3 ms, **1.24x**), and skipped redundant zero-fills in `ups_scores_into` and `raw_multi_into`.
+* Zero aligned user-buffer ZMM ops, pure CPU default (`--device cpu`, 0 VRAM, 0 `libcuda`), ELF path-remapped release build.
+
 ### v0.2.0 vs v0.1.0 (CPU, AMD EPYC 7452 AVX2, `--device cpu`, median of 3 runs)
 
 | Input | Mode | Threads | Time v0.1.0 → v0.2.0 | Speedup | RAM v0.1.0 → v0.2.0 | Parity |
