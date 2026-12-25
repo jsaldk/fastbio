@@ -1,0 +1,20 @@
+[package]
+name = "gatk-haplotypecaller-fast"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency Rust + C11 SIMD PairHMM Forward kernel and deterministic local de Bruijn assembly pilot for GATK HaplotypeCaller."
+readme = "README.md"
+
+[[bin]]
+name = "gatk-hc-fast"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
