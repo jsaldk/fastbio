@@ -196,7 +196,7 @@ fn test_simd_and_thread_bit_exact_parity() {
     let ss_txt = format_ss(&seq1, p1);
     let tmp = std::env::temp_dir().join("psipred_fast_test_parse.ss");
     fs::write(&tmp, &ss_txt).unwrap();
-    let (pseq, pvals) = parse_ss_files(&[tmp.clone()]).unwrap();
+    let (pseq, pvals) = parse_ss_files(std::slice::from_ref(&tmp)).unwrap();
     let _ = fs::remove_file(&tmp);
     assert_eq!(pseq, seq1);
     assert_eq!(pvals.len(), seq1.len());

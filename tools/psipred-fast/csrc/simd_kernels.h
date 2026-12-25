@@ -20,6 +20,8 @@
 #define PSIPRED_SIMD_AVX2   1
 #define PSIPRED_SIMD_AVX512 2
 
+#define PSIPRED_MAX_BATCH_TILES 2
+
 int psipred_simd_detect(void);
 
 void psipred_stage1_tile(
@@ -34,6 +36,21 @@ void psipred_stage1_tile(
     float *h1_tile,
     float *h2_tile,
     float *out_tile
+);
+
+void psipred_stage1_batch(
+    int simd_mode,
+    int n_tiles,
+    float *x_tiles,
+    const float *w1,
+    const float *b1,
+    const float *w2,
+    const float *b2,
+    const float *w3,
+    const float *b3,
+    float *h1_tiles,
+    float *h2_tile,
+    float *out_tiles
 );
 
 void psipred_stage2_tile(
@@ -57,11 +74,21 @@ void psipred_stage2_tile_scalar(
     const float *x_tile, const float *w1, const float *b1,
     const float *w2, const float *b2, float *h_tile, float *out_tile);
 
+void psipred_stage1_batch_scalar(
+    int n_tiles, float *x_tiles, const float *w1, const float *b1,
+    const float *w2, const float *b2, const float *w3, const float *b3,
+    float *h1_tiles, float *h2_tile, float *out_tiles);
+
 #if defined(__x86_64__)
 void psipred_stage1_tile_avx2(
     float *x_tile, const float *w1, const float *b1,
     const float *w2, const float *b2, const float *w3, const float *b3,
     float *h1_tile, float *h2_tile, float *out_tile);
+
+void psipred_stage1_batch_avx2(
+    int n_tiles, float *x_tiles, const float *w1, const float *b1,
+    const float *w2, const float *b2, const float *w3, const float *b3,
+    float *h1_tiles, float *h2_tile, float *out_tiles);
 
 void psipred_stage2_tile_avx2(
     const float *x_tile, const float *w1, const float *b1,
@@ -71,6 +98,11 @@ void psipred_stage1_tile_avx512(
     float *x_tile, const float *w1, const float *b1,
     const float *w2, const float *b2, const float *w3, const float *b3,
     float *h1_tile, float *h2_tile, float *out_tile);
+
+void psipred_stage1_batch_avx512(
+    int n_tiles, float *x_tiles, const float *w1, const float *b1,
+    const float *w2, const float *b2, const float *w3, const float *b3,
+    float *h1_tiles, float *h2_tile, float *out_tiles);
 
 void psipred_stage2_tile_avx512(
     const float *x_tile, const float *w1, const float *b1,

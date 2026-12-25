@@ -155,7 +155,7 @@ fn parse_asn1_pssm(scan: &mut TokenScanner<'_>) -> Result<String, String> {
     if seq_codes.len() != seqlen {
         return Err("Mismatching sequence length in checkpoint file!".to_string());
     }
-    if seqlen < 5 || seqlen >= MAX_SINGLE_SEQLEN {
+    if !(5..MAX_SINGLE_SEQLEN).contains(&seqlen) {
         return Err("Sequence length error!".to_string());
     }
 

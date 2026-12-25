@@ -131,34 +131,52 @@ pub fn postfilter_stage2(mut preds: Vec<u8>, scores: Vec<[f32; 3]>) -> Stage2Res
     }
 }
 
-/// Run Stage-2 iterative filter on a single sequence on CPU using `simd_level`.
-pub fn run_stage2_single_cpu(
+struct Stage2Scratch {
+    profile: Vec<[f32; 3]>,
+    last_preds: Vec<u8>,
+    x_tile: Vec<f32>,
+    h_tile: Vec<f32>,
+    out_tile: Vec<f32>,
+}
+
+impl Stage2Scratch {
+    fn new() -> Self {
+        Self {
+            profile: Vec::new(),
+            last_preds: Vec::new(),
+            x_tile: vec![0.0f32; S2_NUM_IN * TILE_B],
+            h_tile: vec![0.0f32; 25 * TILE_B],
+            out_tile: vec![0.0f32; 3 * TILE_B],
+        }
+    }
+}
+
+fn run_stage2_single_cpu_scratch(
     init_probs: &[[f32; 3]],
     w: &Stage2Weights,
     niters: i32,
     dca: f32,
     dcb: f32,
     simd_level: c_int,
+    sc: &mut Stage2Scratch,
 ) -> Stage2Result {
     let seqlen = init_probs.len();
-    let mut profile = init_probs.to_vec();
+    sc.profile.clear();
+    sc.profile.extend_from_slice(init_probs);
     let mut scores = vec![[0.0f32; 3]; seqlen];
     let mut preds = vec![0u8; seqlen];
-    let mut last_preds = vec![0u8; seqlen];
+    sc.last_preds.resize(seqlen, 0u8);
+    sc.last_preds.fill(0u8);
     let mut iters_left = niters.max(1);
-
-    let mut x_tile = vec![0.0f32; S2_NUM_IN * TILE_B];
-    let mut h_tile = vec![0.0f32; 25 * TILE_B];
-    let mut out_tile = vec![0.0f32; 3 * TILE_B];
     let log_len = (seqlen as f64).ln() as f32;
 
     loop {
-        last_preds.copy_from_slice(&preds);
+        sc.last_preds.copy_from_slice(&preds);
 
         let mut av_c = 0.0f32;
         let mut av_h = 0.0f32;
         let mut av_e = 0.0f32;
-        for p in &profile {
+        for p in &sc.profile {
             av_c += p[0];
             av_h += p[1];
             av_e += p[2];
@@ -171,7 +189,7 @@ pub fn run_stage2_single_cpu(
         for t in 0..n_tiles {
             let start = t * TILE_B;
             let count = (seqlen - start).min(TILE_B);
-            x_tile.fill(0.0f32);
+            sc.x_tile.fill(0.0f32);
 
             for b in 0..count {
                 let winpos = (start + b) as isize;
@@ -179,43 +197,43 @@ pub fn run_stage2_single_cpu(
                     let pos = winpos + rel;
                     let feat_base = wj * S2_IPERGRP;
                     if pos >= 0 && (pos as usize) < seqlen {
-                        let p = profile[pos as usize];
-                        x_tile[(feat_base + 0) * TILE_B + b] = p[0];
-                        x_tile[(feat_base + 1) * TILE_B + b] = p[1];
-                        x_tile[(feat_base + 2) * TILE_B + b] = p[2];
+                        let p = sc.profile[pos as usize];
+                        sc.x_tile[feat_base * TILE_B + b] = p[0];
+                        sc.x_tile[(feat_base + 1) * TILE_B + b] = p[1];
+                        sc.x_tile[(feat_base + 2) * TILE_B + b] = p[2];
                     } else {
-                        x_tile[(feat_base + 3) * TILE_B + b] = 1.0f32;
+                        sc.x_tile[(feat_base + 3) * TILE_B + b] = 1.0f32;
                     }
                 }
-                x_tile[60 * TILE_B + b] = av_c;
-                x_tile[61 * TILE_B + b] = av_h;
-                x_tile[62 * TILE_B + b] = av_e;
-                x_tile[63 * TILE_B + b] = log_len;
+                sc.x_tile[60 * TILE_B + b] = av_c;
+                sc.x_tile[61 * TILE_B + b] = av_h;
+                sc.x_tile[62 * TILE_B + b] = av_e;
+                sc.x_tile[63 * TILE_B + b] = log_len;
             }
 
             stage2_tile(
                 simd_level,
-                &x_tile,
+                &sc.x_tile,
                 &w.w1,
                 &w.b1,
                 &w.w2,
                 &w.b2,
-                &mut h_tile,
-                &mut out_tile,
+                &mut sc.h_tile,
+                &mut sc.out_tile,
             );
 
             for b in 0..count {
-                let c = out_tile[b];
-                let h = out_tile[TILE_B + b];
-                let e = out_tile[2 * TILE_B + b];
+                let c = sc.out_tile[b];
+                let h = sc.out_tile[TILE_B + b];
+                let e = sc.out_tile[2 * TILE_B + b];
                 preds[start + b] = classify_s2(c, h, e, dca, dcb);
                 scores[start + b] = [c, h, e];
             }
         }
 
-        profile.copy_from_slice(&scores);
+        sc.profile.copy_from_slice(&scores);
         iters_left -= 1;
-        if preds == last_preds || iters_left <= 0 {
+        if preds == sc.last_preds || iters_left <= 0 {
             break;
         }
     }
@@ -223,7 +241,21 @@ pub fn run_stage2_single_cpu(
     postfilter_stage2(preds, scores)
 }
 
+/// Run Stage-2 iterative filter on a single sequence on CPU using `simd_level`.
+pub fn run_stage2_single_cpu(
+    init_probs: &[[f32; 3]],
+    w: &Stage2Weights,
+    niters: i32,
+    dca: f32,
+    dcb: f32,
+    simd_level: c_int,
+) -> Stage2Result {
+    let mut sc = Stage2Scratch::new();
+    run_stage2_single_cpu_scratch(init_probs, w, niters, dca, dcb, simd_level, &mut sc)
+}
+
 /// Run Stage-2 across a batch of sequences on CPU in parallel.
+#[allow(clippy::too_many_arguments)]
 pub fn run_stage2_batch_cpu(
     s1_probs: &[[f32; 3]],
     seq_offsets: &[usize],
@@ -240,10 +272,11 @@ pub fn run_stage2_batch_cpu(
     }
     let n_workers = threads.max(1).min(n_seqs);
     if n_workers == 1 {
+        let mut sc = Stage2Scratch::new();
         return (0..n_seqs)
             .map(|i| {
                 let sl = &s1_probs[seq_offsets[i]..seq_offsets[i + 1]];
-                run_stage2_single_cpu(sl, w, niters, dca, dcb, simd_level)
+                run_stage2_single_cpu_scratch(sl, w, niters, dca, dcb, simd_level, &mut sc)
             })
             .collect();
     }
@@ -255,15 +288,19 @@ pub fn run_stage2_batch_cpu(
     std::thread::scope(|s| {
         for _ in 0..n_workers {
             let next_idx = &next_idx;
-            s.spawn(move || loop {
-                let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                if i >= n_seqs {
-                    break;
-                }
-                let sl = &s1_probs[seq_offsets[i]..seq_offsets[i + 1]];
-                let r = run_stage2_single_cpu(sl, w, niters, dca, dcb, simd_level);
-                unsafe {
-                    *(res_addr as *mut Option<Stage2Result>).add(i) = Some(r);
+            s.spawn(move || {
+                let mut sc = Stage2Scratch::new();
+                loop {
+                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if i >= n_seqs {
+                        break;
+                    }
+                    let sl = &s1_probs[seq_offsets[i]..seq_offsets[i + 1]];
+                    let r =
+                        run_stage2_single_cpu_scratch(sl, w, niters, dca, dcb, simd_level, &mut sc);
+                    unsafe {
+                        *(res_addr as *mut Option<Stage2Result>).add(i) = Some(r);
+                    }
                 }
             });
         }
@@ -353,13 +390,13 @@ pub fn run_stage2_batch_gpu(
 pub fn format_ss2(seq: &[u8], res: &Stage2Result) -> String {
     let mut out = String::with_capacity(seq.len() * 34 + 40);
     out.push_str("# PSIPRED VFORMAT (PSIPRED V4.0)\n\n");
-    for i in 0..seq.len() {
+    for (i, &aa) in seq.iter().enumerate() {
         let p = res.scores[i];
         let _ = writeln!(
             out,
             "{:4} {} {}  {:6.3} {:6.3} {:6.3}",
             i + 1,
-            seq[i] as char,
+            aa as char,
             res.preds[i] as char,
             p[0],
             p[1],
@@ -413,7 +450,7 @@ pub fn format_horiz(seq: &[u8], res: &Stage2Result) -> String {
                 break;
             }
             let j = b * 60 + i + 5;
-            if j % 10 == 0 {
+            if j.is_multiple_of(10) {
                 let _ = write!(out, "{j:5}");
                 i += 5;
             } else {

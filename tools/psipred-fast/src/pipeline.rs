@@ -79,6 +79,7 @@ fn open_gpu_session(
 }
 
 /// Run batched Stage-1 (`psipred --batch-dir` or `--fasta-batch`).
+#[allow(clippy::too_many_arguments)]
 pub fn run_stage1_batch_cmd(
     ids: &[String],
     profiles: &[MtxProfile],
@@ -105,7 +106,7 @@ pub fn run_stage1_batch_cmd(
                 end += 1;
             }
             let slab = build_stage1_feat_slab(&profiles[idx..end]);
-            let chunk = run_stage1_gpu(&slab, &session)?;
+            let chunk = run_stage1_gpu(&slab, session)?;
             all_probs.extend_from_slice(&chunk);
             idx = end;
         }

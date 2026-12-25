@@ -103,6 +103,33 @@ void psipred_stage1_tile_scalar(
     }
 }
 
+void psipred_stage1_batch_scalar(
+    int n_tiles,
+    float *x_tiles,
+    const float *w1,
+    const float *b1,
+    const float *w2,
+    const float *b2,
+    const float *w3,
+    const float *b3,
+    float *h1_tiles,
+    float *h2_tile,
+    float *out_tiles
+) {
+    const size_t x_stride = (size_t)PSIPRED_S1_EXT_IN * PSIPRED_TILE_B;
+    const size_t h1_stride = (size_t)PSIPRED_S1_NUM_CONV * PSIPRED_TILE_B;
+    const size_t out_stride = (size_t)PSIPRED_S1_NUM_OUT * PSIPRED_TILE_B;
+    for (int t = 0; t < n_tiles; ++t) {
+        psipred_stage1_tile_scalar(
+            x_tiles + (size_t)t * x_stride,
+            w1, b1, w2, b2, w3, b3,
+            h1_tiles + (size_t)t * h1_stride,
+            h2_tile,
+            out_tiles + (size_t)t * out_stride
+        );
+    }
+}
+
 void psipred_stage2_tile_scalar(
     const float *x_tile,
     const float *w1,

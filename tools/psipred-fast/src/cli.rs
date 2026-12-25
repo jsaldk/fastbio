@@ -408,7 +408,7 @@ fn cmd_psipred(args: &[String]) -> Result<(), String> {
     let profile = parse_mtx_file(Path::new(&pos[0]))?;
     let wpaths: Vec<PathBuf> = pos[1..].iter().map(PathBuf::from).collect();
     let models = load_stage1_ensemble(&wpaths, opts.threads, opts.weights_cache.as_deref())?;
-    let slab = build_stage1_feat_slab(&[profile.clone()]);
+    let slab = build_stage1_feat_slab(std::slice::from_ref(&profile));
 
     let probs = match opts.device {
         DeviceMode::Cpu => run_stage1_cpu(&slab, &models, simd_level, opts.threads),

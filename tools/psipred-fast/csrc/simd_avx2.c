@@ -178,6 +178,180 @@ void psipred_stage1_tile_avx2(
     }
 }
 
+static void stage1_l1_2t_2k_avx2(
+    const float *xa,
+    const float *xb,
+    const float *w1,
+    const float *b1,
+    float *ha,
+    float *hb,
+    int k_start,
+    int k_end
+) {
+    const __m256 zero = _mm256_setzero_ps();
+    int k = k_start;
+    for (; k + 1 < k_end; k += 2) {
+        const float *w0 = w1 + (size_t)(k + 0) * PSIPRED_S1_CONV_K;
+        const float *w1p = w1 + (size_t)(k + 1) * PSIPRED_S1_CONV_K;
+        size_t o0 = (size_t)((k * 41) / 45) * PSIPRED_TILE_B;
+        size_t o1 = (size_t)(((k + 1) * 41) / 45) * PSIPRED_TILE_B;
+        const float *xa0 = xa + o0, *xa1 = xa + o1;
+        const float *xb0 = xb + o0, *xb1 = xb + o1;
+        __m256 a0l = _mm256_set1_ps(b1[k]), a0h = a0l;
+        __m256 a1l = _mm256_set1_ps(b1[k + 1]), a1h = a1l;
+        __m256 c0l = a0l, c0h = a0l, c1l = a1l, c1h = a1l;
+        for (int j = 0; j < PSIPRED_S1_CONV_K; ++j) {
+            size_t jo = (size_t)j * PSIPRED_TILE_B;
+            __m256 vw0 = _mm256_set1_ps(w0[j]);
+            __m256 vw1 = _mm256_set1_ps(w1p[j]);
+            a0l = _mm256_add_ps(a0l, _mm256_mul_ps(_mm256_loadu_ps(xa0 + jo), vw0));
+            a0h = _mm256_add_ps(a0h, _mm256_mul_ps(_mm256_loadu_ps(xa0 + jo + 8), vw0));
+            c0l = _mm256_add_ps(c0l, _mm256_mul_ps(_mm256_loadu_ps(xb0 + jo), vw0));
+            c0h = _mm256_add_ps(c0h, _mm256_mul_ps(_mm256_loadu_ps(xb0 + jo + 8), vw0));
+            a1l = _mm256_add_ps(a1l, _mm256_mul_ps(_mm256_loadu_ps(xa1 + jo), vw1));
+            a1h = _mm256_add_ps(a1h, _mm256_mul_ps(_mm256_loadu_ps(xa1 + jo + 8), vw1));
+            c1l = _mm256_add_ps(c1l, _mm256_mul_ps(_mm256_loadu_ps(xb1 + jo), vw1));
+            c1h = _mm256_add_ps(c1h, _mm256_mul_ps(_mm256_loadu_ps(xb1 + jo + 8), vw1));
+        }
+        _mm256_storeu_ps(ha + (size_t)k * PSIPRED_TILE_B, _mm256_max_ps(a0l, zero));
+        _mm256_storeu_ps(ha + (size_t)k * PSIPRED_TILE_B + 8, _mm256_max_ps(a0h, zero));
+        _mm256_storeu_ps(ha + (size_t)(k + 1) * PSIPRED_TILE_B, _mm256_max_ps(a1l, zero));
+        _mm256_storeu_ps(ha + (size_t)(k + 1) * PSIPRED_TILE_B + 8, _mm256_max_ps(a1h, zero));
+        _mm256_storeu_ps(hb + (size_t)k * PSIPRED_TILE_B, _mm256_max_ps(c0l, zero));
+        _mm256_storeu_ps(hb + (size_t)k * PSIPRED_TILE_B + 8, _mm256_max_ps(c0h, zero));
+        _mm256_storeu_ps(hb + (size_t)(k + 1) * PSIPRED_TILE_B, _mm256_max_ps(c1l, zero));
+        _mm256_storeu_ps(hb + (size_t)(k + 1) * PSIPRED_TILE_B + 8, _mm256_max_ps(c1h, zero));
+    }
+    for (; k < k_end; ++k) {
+        const float *wk = w1 + (size_t)k * PSIPRED_S1_CONV_K;
+        size_t o0 = (size_t)((k * 41) / 45) * PSIPRED_TILE_B;
+        const float *xa0 = xa + o0, *xb0 = xb + o0;
+        __m256 al = _mm256_set1_ps(b1[k]), ah = al;
+        __m256 cl = al, ch = al;
+        for (int j = 0; j < PSIPRED_S1_CONV_K; ++j) {
+            size_t jo = (size_t)j * PSIPRED_TILE_B;
+            __m256 vw = _mm256_set1_ps(wk[j]);
+            al = _mm256_add_ps(al, _mm256_mul_ps(_mm256_loadu_ps(xa0 + jo), vw));
+            ah = _mm256_add_ps(ah, _mm256_mul_ps(_mm256_loadu_ps(xa0 + jo + 8), vw));
+            cl = _mm256_add_ps(cl, _mm256_mul_ps(_mm256_loadu_ps(xb0 + jo), vw));
+            ch = _mm256_add_ps(ch, _mm256_mul_ps(_mm256_loadu_ps(xb0 + jo + 8), vw));
+        }
+        _mm256_storeu_ps(ha + (size_t)k * PSIPRED_TILE_B, _mm256_max_ps(al, zero));
+        _mm256_storeu_ps(ha + (size_t)k * PSIPRED_TILE_B + 8, _mm256_max_ps(ah, zero));
+        _mm256_storeu_ps(hb + (size_t)k * PSIPRED_TILE_B, _mm256_max_ps(cl, zero));
+        _mm256_storeu_ps(hb + (size_t)k * PSIPRED_TILE_B + 8, _mm256_max_ps(ch, zero));
+    }
+}
+
+void psipred_stage1_batch_avx2(
+    int n_tiles,
+    float *x_tiles,
+    const float *w1,
+    const float *b1,
+    const float *w2,
+    const float *b2,
+    const float *w3,
+    const float *b3,
+    float *h1_tiles,
+    float *h2_tile,
+    float *out_tiles
+) {
+    if (n_tiles <= 0) {
+        return;
+    }
+    const __m256 zero = _mm256_setzero_ps();
+    const size_t x_stride = (size_t)PSIPRED_S1_EXT_IN * PSIPRED_TILE_B;
+    const size_t h1_stride = (size_t)PSIPRED_S1_NUM_CONV * PSIPRED_TILE_B;
+    const size_t out_stride = (size_t)PSIPRED_S1_NUM_OUT * PSIPRED_TILE_B;
+    const size_t fb_bytes = (size_t)(PSIPRED_S1_EXT_IN - PSIPRED_S1_NUM_IN) * PSIPRED_TILE_B * sizeof(float);
+
+    int t = 0;
+    for (; t + 1 < n_tiles; t += 2) {
+        float *xa = x_tiles + (size_t)t * x_stride;
+        float *xb = x_tiles + (size_t)(t + 1) * x_stride;
+        float *ha = h1_tiles + (size_t)t * h1_stride;
+        float *hb = h1_tiles + (size_t)(t + 1) * h1_stride;
+
+        stage1_l1_2t_2k_avx2(xa, xb, w1, b1, ha, hb, 0, PSIPRED_S1_SPLIT_K);
+        memcpy(xa + (size_t)PSIPRED_S1_NUM_IN * PSIPRED_TILE_B, ha, fb_bytes);
+        memcpy(xb + (size_t)PSIPRED_S1_NUM_IN * PSIPRED_TILE_B, hb, fb_bytes);
+        stage1_l1_2t_2k_avx2(xa, xb, w1, b1, ha, hb, PSIPRED_S1_SPLIT_K, PSIPRED_S1_NUM_CONV);
+
+        for (int pair = 0; pair < 2; ++pair) {
+            const float *h1 = pair == 0 ? ha : hb;
+            float *out = out_tiles + (size_t)(t + pair) * out_stride;
+
+            for (int h = 0; h < PSIPRED_S1_NUM_HID; h += 4) {
+                const float *w0 = w2 + (size_t)(h + 0) * PSIPRED_S1_NUM_CONV;
+                const float *w1p = w2 + (size_t)(h + 1) * PSIPRED_S1_NUM_CONV;
+                const float *w2p = w2 + (size_t)(h + 2) * PSIPRED_S1_NUM_CONV;
+                const float *w3p = w2 + (size_t)(h + 3) * PSIPRED_S1_NUM_CONV;
+
+                __m256 a0l = _mm256_set1_ps(b2[h + 0]), a0h = a0l;
+                __m256 a1l = _mm256_set1_ps(b2[h + 1]), a1h = a1l;
+                __m256 a2l = _mm256_set1_ps(b2[h + 2]), a2h = a2l;
+                __m256 a3l = _mm256_set1_ps(b2[h + 3]), a3h = a3l;
+
+                for (int k = 0; k < PSIPRED_S1_NUM_CONV; ++k) {
+                    const float *hk = h1 + (size_t)k * PSIPRED_TILE_B;
+                    __m256 xl = _mm256_loadu_ps(hk);
+                    __m256 xh = _mm256_loadu_ps(hk + 8);
+                    __m256 vw0 = _mm256_set1_ps(w0[k]);
+                    __m256 vw1 = _mm256_set1_ps(w1p[k]);
+                    __m256 vw2 = _mm256_set1_ps(w2p[k]);
+                    __m256 vw3 = _mm256_set1_ps(w3p[k]);
+                    a0l = _mm256_add_ps(a0l, _mm256_mul_ps(xl, vw0));
+                    a0h = _mm256_add_ps(a0h, _mm256_mul_ps(xh, vw0));
+                    a1l = _mm256_add_ps(a1l, _mm256_mul_ps(xl, vw1));
+                    a1h = _mm256_add_ps(a1h, _mm256_mul_ps(xh, vw1));
+                    a2l = _mm256_add_ps(a2l, _mm256_mul_ps(xl, vw2));
+                    a2h = _mm256_add_ps(a2h, _mm256_mul_ps(xh, vw2));
+                    a3l = _mm256_add_ps(a3l, _mm256_mul_ps(xl, vw3));
+                    a3h = _mm256_add_ps(a3h, _mm256_mul_ps(xh, vw3));
+                }
+
+                _mm256_storeu_ps(h2_tile + (size_t)(h + 0) * PSIPRED_TILE_B, _mm256_max_ps(a0l, zero));
+                _mm256_storeu_ps(h2_tile + (size_t)(h + 0) * PSIPRED_TILE_B + 8, _mm256_max_ps(a0h, zero));
+                _mm256_storeu_ps(h2_tile + (size_t)(h + 1) * PSIPRED_TILE_B, _mm256_max_ps(a1l, zero));
+                _mm256_storeu_ps(h2_tile + (size_t)(h + 1) * PSIPRED_TILE_B + 8, _mm256_max_ps(a1h, zero));
+                _mm256_storeu_ps(h2_tile + (size_t)(h + 2) * PSIPRED_TILE_B, _mm256_max_ps(a2l, zero));
+                _mm256_storeu_ps(h2_tile + (size_t)(h + 2) * PSIPRED_TILE_B + 8, _mm256_max_ps(a2h, zero));
+                _mm256_storeu_ps(h2_tile + (size_t)(h + 3) * PSIPRED_TILE_B, _mm256_max_ps(a3l, zero));
+                _mm256_storeu_ps(h2_tile + (size_t)(h + 3) * PSIPRED_TILE_B + 8, _mm256_max_ps(a3h, zero));
+            }
+
+            for (int o = 0; o < PSIPRED_S1_NUM_OUT; ++o) {
+                const float *wo = w3 + (size_t)o * PSIPRED_S1_NUM_HID;
+                __m256 al = _mm256_set1_ps(b3[o]);
+                __m256 ah = al;
+                for (int h = 0; h < PSIPRED_S1_NUM_HID; ++h) {
+                    const float *hh = h2_tile + (size_t)h * PSIPRED_TILE_B;
+                    __m256 vw = _mm256_set1_ps(wo[h]);
+                    al = _mm256_add_ps(al, _mm256_mul_ps(_mm256_loadu_ps(hh), vw));
+                    ah = _mm256_add_ps(ah, _mm256_mul_ps(_mm256_loadu_ps(hh + 8), vw));
+                }
+                float tmp[PSIPRED_TILE_B];
+                _mm256_storeu_ps(tmp, al);
+                _mm256_storeu_ps(tmp + 8, ah);
+                float *dst = out + (size_t)o * PSIPRED_TILE_B;
+                for (int b = 0; b < PSIPRED_TILE_B; ++b) {
+                    dst[b] = sigmoid_f32(tmp[b]);
+                }
+            }
+        }
+    }
+
+    for (; t < n_tiles; ++t) {
+        psipred_stage1_tile_avx2(
+            x_tiles + (size_t)t * x_stride,
+            w1, b1, w2, b2, w3, b3,
+            h1_tiles + (size_t)t * h1_stride,
+            h2_tile,
+            out_tiles + (size_t)t * out_stride
+        );
+    }
+}
+
 void psipred_stage2_tile_avx2(
     const float *x_tile,
     const float *w1,

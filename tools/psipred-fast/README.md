@@ -41,6 +41,19 @@ Benchmarked head-to-head against unmodified **PSIPRED v4.01** on real SwissProt 
 | Medium SwissProt protein | 458 aa | 0.97 s | 0.09 s | 0.02 s | **10.8x / 48.5x** | 15.0 MiB -> 13.0 / 19.0 MiB | 100.00% byte-exact (`.mtx`, `.ss`, `.ss2`, `.horiz`) |
 | Long SwissProt protein | 2,432 aa | 3.72 s | 0.19 s | 0.03 s | **19.6x / 124.0x** | 15.0 MiB -> 13.1 / 20.0 MiB | 100.00% byte-exact (`.mtx`, `.ss`, `.ss2`, `.horiz`) |
 
+### v0.2.0 CPU Kernel Upgrade (`v0.1.0 -> v0.2.0`, AMD EPYC 7452 AVX2, Median of 3 Runs)
+
+v0.2.0 adds paired-tile (`2t x 2k` AVX2 / `2t x 4k` AVX-512) Stage-1 Layer-1 kernels that halve L3/DRAM weight traffic and scalar weight broadcasts, an atomic-cached SIMD capability detector, and hoisted per-worker Stage-2 scratch buffers (zero extra dependencies, 0 MiB VRAM, 100.00% byte-exact parity with v0.1.0 across `1t == 8t == 16t == scalar == avx2 == avx512`).
+
+| Cohort | Threads | v0.1.0 | v0.2.0 | Speedup | Peak RSS (Before -> After) | Parity vs v0.1.0 |
+|---|---:|---:|---:|---:|---:|---|
+| 100 proteins (25,520 aa) | 1t | 1.7323 s | **1.2075 s** | **1.43x** | 15.94 -> 15.94 MiB | Byte-exact |
+| 100 proteins (25,520 aa) | 8t | 0.2185 s | **0.1989 s** | **1.10x** | 22.00 -> 22.00 MiB | Byte-exact |
+| 100 proteins (25,520 aa) | 16t | 0.1366 s | **0.1228 s** | **1.11x** | 21.00 -> 22.00 MiB | Byte-exact |
+| 1,000 proteins (298,903 aa) | 1t | 16.4416 s | **13.9107 s** | **1.18x** | 44.33 -> 44.33 MiB | Byte-exact |
+| 1,000 proteins (298,903 aa) | 8t | 2.3245 s | **2.0965 s** | **1.11x** | 41.00 -> 42.00 MiB | Byte-exact |
+| 1,000 proteins (298,903 aa) | 16t | 1.2909 s | **1.1506 s** | **1.12x** | 42.00 -> 42.00 MiB | Byte-exact |
+
 ### Multi-Protein Cohort Benchmarks (CPU & GPU Separate Rows)
 
 **100 Real SwissProt Proteins (24,389 residues) — Head-to-Head vs Stock PSIPRED v4.0 Loop:**

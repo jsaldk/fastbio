@@ -1184,7 +1184,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/psipred-fast/README.md">psipred-fast</a></b><br><sub>PSIPRED v4.0 (<code>psipred</code>/<code>psipass2</code>/<code>seq2mtx</code>/<code>chkparse</code>) · <a href="https://github.com/psipred/psipred">Code</a> · <a href="https://doi.org/10.1006/jmbi.1999.3091">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-27-5-526-5x.svg" alt="27.5-526.5x"><br><sub>526.5× 100-prot · 124× single 2,432aa · 27.5–48.5× single (16t, default CPU)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-27-5-526-5x.svg" alt="27.5-526.5x"><br><sub>526.5× 100-prot · 124× single 2,432aa · 27.5–48.5× single (16t, default CPU) · v0.2.0: 1.43× 100p / 1.18× 1000p (1t) · 1.12× (16t) vs v0.1.0</sub></td>
       <td><sub>68.45s → <b>0.13s</b> (100p) · 3.72s → <b>0.03s</b> (2432aa)</sub></td>
       <td><sub>15M → <b>22M</b> RAM (0 VRAM, 0 weights bundled)</sub></td>
       <td><sub>100/100 BYTE-EXACT (<code>Q3=1.0000</code>, <code>0.000</code> diff)</sub></td>
