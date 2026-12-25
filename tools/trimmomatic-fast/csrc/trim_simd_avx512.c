@@ -1,6 +1,7 @@
 #include "trim_simd.h"
 #include <immintrin.h>
 #include <math.h>
+#include <string.h>
 
 static inline uint64_t calc_single_mask(size_t rem) {
     if (rem >= 16) return UINT64_MAX;
@@ -274,6 +275,144 @@ int64_t tm_scan_pigeonhole_3x5_avx512(const uint8_t *seq, size_t read_len, size_
     return (int64_t)count;
 }
 
+static inline uint32_t encode_5mer_ascii_fast_avx512(const uint8_t *s) {
+    uint32_t w;
+    memcpy(&w, s, 4);
+    uint32_t lo4 = ((w & 0x06060606U) * 0x00820820U) >> 24;
+    return lo4 | (((uint32_t)(s[4] >> 1) & 3U) << 8);
+}
+
+static inline size_t verify_packed_cand_sse2_z(const uint8_t *seq, size_t i,
+                                               uint32_t cand,
+                                               const uint8_t *seed_ascii16,
+                                               const int32_t *seed_j_off,
+                                               const uint32_t *seed_adapter_idx,
+                                               int seed_max_miss,
+                                               TmSeedHit *out_hits, size_t out_cap,
+                                               size_t count) {
+    __m128i r = _mm_loadu_si128((const __m128i *)(seq + i));
+    do {
+        int s = __builtin_ctz(cand);
+        cand &= cand - 1;
+        __m128i a = _mm_loadu_si128((const __m128i *)(seed_ascii16 + (size_t)s * 16));
+        uint32_t neq = (~(uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(r, a))) & 0xFFFFU;
+        if (__builtin_popcount(neq) <= seed_max_miss) {
+            if (count < out_cap) {
+                out_hits[count].offset = (int32_t)i - seed_j_off[s];
+                out_hits[count].adapter_idx = seed_adapter_idx[s];
+            }
+            count++;
+        }
+    } while (cand);
+    return count;
+}
+
+static inline size_t handle_packed_hit_avx512(uint64_t m, size_t p, size_t full_end,
+                                              const uint8_t *seq,
+                                              const uint8_t *seed_ascii16,
+                                              const int32_t *seed_j_off,
+                                              const uint32_t *seed_adapter_idx,
+                                              int seed_max_miss,
+                                              TmSeedHit *out_hits, size_t out_cap,
+                                              size_t count) {
+    uint32_t m0 = (uint32_t)(m & 0x1FFFFFULL);
+    if (m0 && p < full_end) {
+        count = verify_packed_cand_sse2_z(seq, p, m0, seed_ascii16, seed_j_off,
+                                          seed_adapter_idx, seed_max_miss,
+                                          out_hits, out_cap, count);
+    }
+    uint32_t m1 = (uint32_t)((m >> 21) & 0x1FFFFFULL);
+    if (m1 && p >= 5 && (p - 5) < full_end) {
+        count = verify_packed_cand_sse2_z(seq, p - 5, m1, seed_ascii16, seed_j_off,
+                                          seed_adapter_idx, seed_max_miss,
+                                          out_hits, out_cap, count);
+    }
+    uint32_t m2 = (uint32_t)((m >> 42) & 0x1FFFFFULL);
+    if (m2 && p >= 10 && (p - 10) < full_end) {
+        count = verify_packed_cand_sse2_z(seq, p - 10, m2, seed_ascii16, seed_j_off,
+                                          seed_adapter_idx, seed_max_miss,
+                                          out_hits, out_cap, count);
+    }
+    return count;
+}
+
+int64_t tm_scan_pigeonhole_3x5_packed_avx512(const uint8_t *seq, size_t read_len, size_t max_i,
+                                             const uint64_t *lut_packed,
+                                             const uint8_t *seed_ascii16, const int32_t *seed_j_off,
+                                             const uint32_t *seed_adapter_idx, size_t num_seeds,
+                                             int seed_max_miss,
+                                             TmSeedHit *out_hits, size_t out_cap) {
+    if (max_i == 0 || num_seeds == 0) return 0;
+
+    const __m512i vA = _mm512_set1_epi8('A');
+    const __m512i vC = _mm512_set1_epi8('C');
+    const __m512i vG = _mm512_set1_epi8('G');
+    const __m512i vT = _mm512_set1_epi8('T');
+
+    size_t p = 0;
+    for (; p + 64 <= read_len; p += 64) {
+        __m512i v = _mm512_loadu_si512((const void *)(seq + p));
+        __mmask64 valid = _mm512_cmpeq_epi8_mask(v, vA) |
+                          _mm512_cmpeq_epi8_mask(v, vC) |
+                          _mm512_cmpeq_epi8_mask(v, vG) |
+                          _mm512_cmpeq_epi8_mask(v, vT);
+        if ((uint64_t)valid != UINT64_MAX) {
+            return -1;
+        }
+    }
+    for (; p < read_len; p++) {
+        uint8_t c = seq[p];
+        if (c != 'A' && c != 'C' && c != 'G' && c != 'T') return -1;
+    }
+
+    size_t count = 0;
+    size_t full_end = (read_len >= 16) ? (read_len - 15) : 0;
+    if (full_end > max_i) full_end = max_i;
+
+    if (full_end > 0) {
+        size_t n5 = full_end + 10;
+        size_t i = 0;
+        for (; i + 4 <= n5; i += 4) {
+            uint64_t m0 = lut_packed[encode_5mer_ascii_fast_avx512(seq + i)];
+            uint64_t m1 = lut_packed[encode_5mer_ascii_fast_avx512(seq + i + 1)];
+            uint64_t m2 = lut_packed[encode_5mer_ascii_fast_avx512(seq + i + 2)];
+            uint64_t m3 = lut_packed[encode_5mer_ascii_fast_avx512(seq + i + 3)];
+            if (__builtin_expect((m0 | m1 | m2 | m3) != 0, 0)) {
+                if (m0) count = handle_packed_hit_avx512(m0, i, full_end, seq, seed_ascii16, seed_j_off, seed_adapter_idx, seed_max_miss, out_hits, out_cap, count);
+                if (m1) count = handle_packed_hit_avx512(m1, i + 1, full_end, seq, seed_ascii16, seed_j_off, seed_adapter_idx, seed_max_miss, out_hits, out_cap, count);
+                if (m2) count = handle_packed_hit_avx512(m2, i + 2, full_end, seq, seed_ascii16, seed_j_off, seed_adapter_idx, seed_max_miss, out_hits, out_cap, count);
+                if (m3) count = handle_packed_hit_avx512(m3, i + 3, full_end, seq, seed_ascii16, seed_j_off, seed_adapter_idx, seed_max_miss, out_hits, out_cap, count);
+            }
+        }
+        for (; i < n5; i++) {
+            uint64_t m = lut_packed[encode_5mer_ascii_fast_avx512(seq + i)];
+            if (__builtin_expect(m != 0, 0)) {
+                count = handle_packed_hit_avx512(m, i, full_end, seq, seed_ascii16, seed_j_off, seed_adapter_idx, seed_max_miss, out_hits, out_cap, count);
+            }
+        }
+    }
+
+    for (size_t i = full_end; i < max_i; i++) {
+        size_t rem = read_len - i;
+        uint8_t tail_buf[16] = {0};
+        for (size_t k = 0; k < rem; k++) tail_buf[k] = seq[i + k];
+        __m128i r = _mm_loadu_si128((const __m128i *)tail_buf);
+        uint32_t mask = (1U << rem) - 1U;
+        for (size_t s = 0; s < num_seeds; s++) {
+            __m128i a = _mm_loadu_si128((const __m128i *)(seed_ascii16 + s * 16));
+            uint32_t neq = (~(uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(r, a))) & mask;
+            if (__builtin_popcount(neq) <= seed_max_miss) {
+                if (count < out_cap) {
+                    out_hits[count].offset = (int32_t)i - seed_j_off[s];
+                    out_hits[count].adapter_idx = seed_adapter_idx[s];
+                }
+                count++;
+            }
+        }
+    }
+    return (int64_t)count;
+}
+
 int32_t tm_find_palindrome_hit_avx512(const uint64_t *pack1, size_t len1,
                                       const uint64_t *pack2, size_t len2,
                                       size_t prefix_len,
@@ -356,6 +495,17 @@ int32_t tm_find_palindrome_hit_avx512(const uint64_t *pack1, size_t len1,
         }
     }
     return -1;
+}
+
+int32_t tm_find_palindrome_hit_ascii_avx512(const uint8_t *p1, size_t plen1,
+                                            const uint8_t *s1, size_t slen1,
+                                            const uint8_t *p2, size_t plen2,
+                                            const uint8_t *s2, size_t slen2,
+                                            int32_t start_count, int32_t max_count,
+                                            int seed_max_miss) {
+    /* Delegate to AVX2/SSE2 implementation to keep a single clean unaligned ZMM-free path */
+    return tm_find_palindrome_hit_ascii_avx2(p1, plen1, s1, slen1, p2, plen2, s2, slen2,
+                                             start_count, max_count, seed_max_miss);
 }
 
 size_t tm_leading_avx512(const uint8_t *seq, const uint8_t *qual, size_t len,

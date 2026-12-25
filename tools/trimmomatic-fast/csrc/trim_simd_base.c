@@ -1,5 +1,6 @@
 #include "trim_simd.h"
 #include <math.h>
+#include <string.h>
 
 static inline uint64_t pack_ch_fwd(uint8_t c) {
     switch (c) {
@@ -176,6 +177,83 @@ int64_t tm_scan_pigeonhole_3x5_scalar(const uint8_t *seq, size_t read_len, size_
     return (int64_t)count;
 }
 
+static inline uint32_t encode_5mer_ascii_fast(const uint8_t *s) {
+    uint32_t w;
+    memcpy(&w, s, 4);
+    uint32_t lo4 = ((w & 0x06060606U) * 0x00820820U) >> 24;
+    return lo4 | (((uint32_t)(s[4] >> 1) & 3U) << 8);
+}
+
+int64_t tm_scan_pigeonhole_3x5_packed_scalar(const uint8_t *seq, size_t read_len, size_t max_i,
+                                             const uint64_t *lut_packed,
+                                             const uint8_t *seed_ascii16, const int32_t *seed_j_off,
+                                             const uint32_t *seed_adapter_idx, size_t num_seeds,
+                                             int seed_max_miss,
+                                             TmSeedHit *out_hits, size_t out_cap) {
+    if (max_i == 0 || num_seeds == 0) return 0;
+
+    for (size_t i = 0; i < read_len; i++) {
+        uint8_t c = seq[i];
+        if (c != 'A' && c != 'C' && c != 'G' && c != 'T') return -1;
+    }
+
+    size_t count = 0;
+    size_t full_end = (read_len >= 16) ? (read_len - 15) : 0;
+    if (full_end > max_i) full_end = max_i;
+
+    if (full_end > 0) {
+        size_t n5 = full_end + 10;
+        for (size_t p = 0; p < n5; p++) {
+            uint64_t m = lut_packed[encode_5mer_ascii_fast(seq + p)];
+            if (!m) continue;
+            uint64_t parts[3] = { m & 0x1FFFFFULL, (m >> 21) & 0x1FFFFFULL, (m >> 42) & 0x1FFFFFULL };
+            for (int k = 0; k < 3; k++) {
+                uint64_t cand = parts[k];
+                if (!cand) continue;
+                size_t off = (size_t)k * 5;
+                if (p < off) continue;
+                size_t i = p - off;
+                if (i >= full_end) continue;
+                do {
+                    int s = __builtin_ctzll(cand);
+                    cand &= cand - 1;
+                    const uint8_t *ap = seed_ascii16 + (size_t)s * 16;
+                    int miss = 0;
+                    for (int b = 0; b < 16; b++) {
+                        miss += (seq[i + (size_t)b] != ap[b]);
+                    }
+                    if (miss <= seed_max_miss) {
+                        if (count < out_cap) {
+                            out_hits[count].offset = (int32_t)i - seed_j_off[s];
+                            out_hits[count].adapter_idx = seed_adapter_idx[s];
+                        }
+                        count++;
+                    }
+                } while (cand);
+            }
+        }
+    }
+
+    for (size_t i = full_end; i < max_i; i++) {
+        size_t rem = read_len - i;
+        for (size_t s = 0; s < num_seeds; s++) {
+            const uint8_t *ap = seed_ascii16 + s * 16;
+            int miss = 0;
+            for (size_t k = 0; k < rem; k++) {
+                miss += (seq[i + k] != ap[k]);
+            }
+            if (miss <= seed_max_miss) {
+                if (count < out_cap) {
+                    out_hits[count].offset = (int32_t)i - seed_j_off[s];
+                    out_hits[count].adapter_idx = seed_adapter_idx[s];
+                }
+                count++;
+            }
+        }
+    }
+    return (int64_t)count;
+}
+
 int32_t tm_find_palindrome_hit_scalar(const uint64_t *pack1, size_t len1,
                                       const uint64_t *pack2, size_t len2,
                                       size_t prefix_len,
@@ -202,6 +280,89 @@ int32_t tm_find_palindrome_hit_scalar(const uint64_t *pack1, size_t len1,
         if ((test_idx < len2 && __builtin_popcountll(ref1 ^ pack2[test_idx]) <= max_bits) ||
             (test_idx < len1 && __builtin_popcountll(ref2 ^ pack1[test_idx]) <= max_bits)) {
             return count;
+        }
+        count++;
+        size_t next_ref = ref_idx + 1;
+        if ((count & 1) == 0 && next_ref < len1 && next_ref < len2) {
+            ref_idx = next_ref;
+        } else {
+            test_idx++;
+        }
+    }
+    return -1;
+}
+
+static inline uint8_t comp_acgt_strict(uint8_t c) {
+    switch (c) {
+        case 'A': return 'T';
+        case 'T': return 'A';
+        case 'C': return 'G';
+        case 'G': return 'C';
+        default:  return 0;
+    }
+}
+
+int32_t tm_find_palindrome_hit_ascii_scalar(const uint8_t *p1, size_t plen1,
+                                            const uint8_t *s1, size_t slen1,
+                                            const uint8_t *p2, size_t plen2,
+                                            const uint8_t *s2, size_t slen2,
+                                            int32_t start_count, int32_t max_count,
+                                            int seed_max_miss) {
+    size_t total1 = plen1 + slen1;
+    size_t total2 = plen2 + slen2;
+    if (total1 < 16 || total2 < 16) return -1;
+    if (total1 > 1024 || total2 > 1024) return -2;
+
+    size_t len1 = total1 - 15;
+    size_t len2 = total2 - 15;
+    size_t min_len = (len1 < len2) ? len1 : len2;
+    if (plen1 >= min_len || start_count >= max_count) return -1;
+
+    uint8_t buf1[1024];
+    uint8_t rev2[1024];
+    memcpy(buf1, p1, plen1);
+    memcpy(buf1 + plen1, s1, slen1);
+    for (size_t i = 0; i < total1; i++) {
+        uint8_t c = buf1[i];
+        if (c != 'A' && c != 'C' && c != 'G' && c != 'T') return -2;
+    }
+    for (size_t i = 0; i < plen2; i++) {
+        uint8_t rc = comp_acgt_strict(p2[i]);
+        if (!rc) return -2;
+        rev2[total2 - 1 - i] = rc;
+    }
+    for (size_t i = 0; i < slen2; i++) {
+        uint8_t rc = comp_acgt_strict(s2[i]);
+        if (!rc) return -2;
+        rev2[total2 - 1 - (plen2 + i)] = rc;
+    }
+
+    int32_t seed_skip = (plen1 > 16) ? (int32_t)(plen1 - 16) : 0;
+    if (start_count < seed_skip) start_count = seed_skip;
+    int32_t steps = start_count - seed_skip;
+    int32_t evens = (start_count >> 1) - (seed_skip >> 1);
+    int32_t max_ref_inc = (int32_t)(min_len - 1 - plen1);
+    int32_t ref_inc = (evens < max_ref_inc) ? evens : max_ref_inc;
+
+    size_t ref_idx = plen1 + (size_t)ref_inc;
+    size_t test_idx = (size_t)(seed_skip + (steps - ref_inc));
+    size_t r2_off = total2 - 16;
+    int32_t count = start_count;
+
+    while (count < max_count) {
+        if (test_idx < len2) {
+            int miss = 0;
+            const uint8_t *a = buf1 + ref_idx;
+            const uint8_t *b = rev2 + (r2_off - test_idx);
+            for (int k = 0; k < 16; k++) miss += (a[k] != b[k]);
+            if (miss <= seed_max_miss) return count;
+        }
+        if (test_idx < len1) {
+            int miss = 0;
+            const uint8_t *a = buf1 + test_idx;
+            const uint8_t *b = rev2 + (r2_off - ref_idx);
+            for (int k = 0; k < 16; k++) miss += (a[k] != b[k]);
+            if (miss <= seed_max_miss) return count;
         }
         count++;
         size_t next_ref = ref_idx + 1;

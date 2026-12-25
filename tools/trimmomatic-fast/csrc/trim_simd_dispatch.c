@@ -95,6 +95,30 @@ int64_t tm_scan_pigeonhole_3x5(const uint8_t *seq, size_t read_len, size_t max_i
                                          num_seeds, seed_max_miss, out_hits, out_cap);
 }
 
+int64_t tm_scan_pigeonhole_3x5_packed(const uint8_t *seq, size_t read_len, size_t max_i,
+                                      const uint64_t *lut_packed,
+                                      const uint8_t *seed_ascii16, const int32_t *seed_j_off,
+                                      const uint32_t *seed_adapter_idx, size_t num_seeds,
+                                      int seed_max_miss,
+                                      TmSeedHit *out_hits, size_t out_cap) {
+#if defined(__x86_64__) || defined(_M_X64)
+    int lvl = tm_simd_level();
+    if (lvl == 2) {
+        return tm_scan_pigeonhole_3x5_packed_avx512(seq, read_len, max_i, lut_packed,
+                                                    seed_ascii16, seed_j_off, seed_adapter_idx,
+                                                    num_seeds, seed_max_miss, out_hits, out_cap);
+    }
+    if (lvl == 1) {
+        return tm_scan_pigeonhole_3x5_packed_avx2(seq, read_len, max_i, lut_packed,
+                                                  seed_ascii16, seed_j_off, seed_adapter_idx,
+                                                  num_seeds, seed_max_miss, out_hits, out_cap);
+    }
+#endif
+    return tm_scan_pigeonhole_3x5_packed_scalar(seq, read_len, max_i, lut_packed,
+                                                seed_ascii16, seed_j_off, seed_adapter_idx,
+                                                num_seeds, seed_max_miss, out_hits, out_cap);
+}
+
 int32_t tm_find_palindrome_hit(const uint64_t *pack1, size_t len1,
                                const uint64_t *pack2, size_t len2,
                                size_t prefix_len,
@@ -113,6 +137,27 @@ int32_t tm_find_palindrome_hit(const uint64_t *pack1, size_t len1,
 #endif
     return tm_find_palindrome_hit_scalar(pack1, len1, pack2, len2, prefix_len,
                                          start_count, max_count, max_bits);
+}
+
+int32_t tm_find_palindrome_hit_ascii(const uint8_t *p1, size_t plen1,
+                                     const uint8_t *s1, size_t slen1,
+                                     const uint8_t *p2, size_t plen2,
+                                     const uint8_t *s2, size_t slen2,
+                                     int32_t start_count, int32_t max_count,
+                                     int seed_max_miss) {
+#if defined(__x86_64__) || defined(_M_X64)
+    int lvl = tm_simd_level();
+    if (lvl == 2) {
+        return tm_find_palindrome_hit_ascii_avx512(p1, plen1, s1, slen1, p2, plen2, s2, slen2,
+                                                   start_count, max_count, seed_max_miss);
+    }
+    if (lvl == 1) {
+        return tm_find_palindrome_hit_ascii_avx2(p1, plen1, s1, slen1, p2, plen2, s2, slen2,
+                                                 start_count, max_count, seed_max_miss);
+    }
+#endif
+    return tm_find_palindrome_hit_ascii_scalar(p1, plen1, s1, slen1, p2, plen2, s2, slen2,
+                                               start_count, max_count, seed_max_miss);
 }
 
 size_t tm_leading(const uint8_t *seq, const uint8_t *qual, size_t len,

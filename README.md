@@ -512,7 +512,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><b><a href="tools/trimmomatic-fast/README.md">trimmomatic-fast</a></b><br><sub>Trimmomatic v0.32 · <a href="https://github.com/usadellab/Trimmomatic">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btu170">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-11-0-86-9x.svg" alt="11.0-86.9x"><br><sub>15.4× PE / 13.1× SE plain · 11.2× SE <code>.gz</code> · 5.2× PE <code>.gz</code> (16t, v0.2.0)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-11-0-86-9x.svg" alt="11.0-86.9x"><br><sub>22.5× SE <code>.gz</code> · 18.9× PE <code>.gz</code> · 18.2× PE 8t (v0.3.0: 1.15–1.16× plain 8t, −20% RSS vs v0.2.0)</sub></td>
       <td><sub>14.43s → <b>1.29s</b> (SE <code>.gz</code>) · 13.95s → <b>2.66s</b> (PE <code>.gz</code>)</sub></td>
       <td><sub>2.43G → <b>30M</b> SE <code>.gz</code> (−53% vs v0.1, 0 VRAM)</sub></td>
       <td><sub>8/8 exact SHA-256 · no MT deadlock (rc=1)</sub></td>

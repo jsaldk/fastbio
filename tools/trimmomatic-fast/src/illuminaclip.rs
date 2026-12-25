@@ -176,6 +176,7 @@ struct PigeonholeIndex {
     lut0: Box<[u64; 1024]>,
     lut1: Box<[u64; 1024]>,
     lut2: Box<[u64; 1024]>,
+    lut_packed: Option<Box<[u64; 1024]>>,
     seed_ascii16: Vec<u8>,
     seed_j_off: Vec<i32>,
     seed_adapter_idx: Vec<u32>,
@@ -195,6 +196,15 @@ fn encode_5mer(s: &[u8]) -> Option<usize> {
         code = (code << 2) | v;
     }
     Some(code)
+}
+
+#[inline]
+fn encode_5mer_ascii_rev(s: &[u8]) -> usize {
+    let mut code = 0usize;
+    for (idx, &b) in s.iter().enumerate() {
+        code |= (((b >> 1) & 3) as usize) << (idx * 2);
+    }
+    code
 }
 
 impl PigeonholeIndex {
@@ -257,11 +267,26 @@ impl PigeonholeIndex {
             return None;
         }
 
+        let lut_packed = if seed_j_off.len() <= 21 {
+            let mut lp = Box::new([0u64; 1024]);
+            for s_idx in 0..seed_j_off.len() {
+                let seed = &seed_ascii16[s_idx * 16..(s_idx + 1) * 16];
+                let bit = 1u64 << s_idx;
+                lp[encode_5mer_ascii_rev(&seed[0..5])] |= bit;
+                lp[encode_5mer_ascii_rev(&seed[5..10])] |= bit << 21;
+                lp[encode_5mer_ascii_rev(&seed[10..15])] |= bit << 42;
+            }
+            Some(lp)
+        } else {
+            None
+        };
+
         Some((
             Self {
                 lut0,
                 lut1,
                 lut2,
+                lut_packed,
                 seed_ascii16,
                 seed_j_off,
                 seed_adapter_idx,
@@ -501,18 +526,32 @@ impl IlluminaClipper {
     ) -> Option<i32> {
         if let Some((ref idx, ref short_seqs)) = fast_idx {
             let max_i = seq.len().saturating_sub(self.min_sequence_overlap);
-            if let Some(hit_n) = simd::scan_pigeonhole_3x5(
-                seq,
-                max_i,
-                &idx.lut0,
-                &idx.lut1,
-                &idx.lut2,
-                &idx.seed_ascii16,
-                &idx.seed_j_off,
-                &idx.seed_adapter_idx,
-                self.seed_max_miss,
-                &mut scratch.hits,
-            ) {
+            let scan_res = if let Some(ref lp) = idx.lut_packed {
+                simd::scan_pigeonhole_3x5_packed(
+                    seq,
+                    max_i,
+                    lp,
+                    &idx.seed_ascii16,
+                    &idx.seed_j_off,
+                    &idx.seed_adapter_idx,
+                    self.seed_max_miss,
+                    &mut scratch.hits,
+                )
+            } else {
+                simd::scan_pigeonhole_3x5(
+                    seq,
+                    max_i,
+                    &idx.lut0,
+                    &idx.lut1,
+                    &idx.lut2,
+                    &idx.seed_ascii16,
+                    &idx.seed_j_off,
+                    &idx.seed_adapter_idx,
+                    self.seed_max_miss,
+                    &mut scratch.hits,
+                )
+            };
+            if let Some(hit_n) = scan_res {
                 let mut best: Option<i32> = None;
                 if hit_n > 0 {
                     if scratch.hits.len() > 1 {
@@ -585,13 +624,6 @@ impl IlluminaClipper {
         if seqlen1 < 16 || seqlen2 < 16 {
             return None;
         }
-        simd::pack_palindrome(&pp.prefix1, r1.seq, false, &mut scratch.pack1);
-        simd::pack_palindrome(&pp.prefix2, r2.seq, true, &mut scratch.pack2);
-
-        if prefix_len >= scratch.pack1.len() || prefix_len >= scratch.pack2.len() {
-            return None;
-        }
-
         let max_bits = self.seed_max_miss * 2;
         let max_count = (seqlen1.max(seqlen2) as i32) - 15 - self.min_prefix;
         let mut count = if prefix_len > 16 {
@@ -600,15 +632,46 @@ impl IlluminaClipper {
             0
         };
 
+        let mut use_packed = false;
         while count < max_count {
-            let hit = simd::find_palindrome_hit(
-                &scratch.pack1,
-                &scratch.pack2,
-                prefix_len,
-                count,
-                max_count,
-                max_bits,
-            );
+            let hit = if !use_packed {
+                let h = simd::find_palindrome_hit_ascii(
+                    &pp.prefix1,
+                    r1.seq,
+                    &pp.prefix2,
+                    r2.seq,
+                    count,
+                    max_count,
+                    self.seed_max_miss,
+                );
+                if h == -2 {
+                    use_packed = true;
+                    simd::pack_palindrome(&pp.prefix1, r1.seq, false, &mut scratch.pack1);
+                    simd::pack_palindrome(&pp.prefix2, r2.seq, true, &mut scratch.pack2);
+                    if prefix_len >= scratch.pack1.len() || prefix_len >= scratch.pack2.len() {
+                        return None;
+                    }
+                    simd::find_palindrome_hit(
+                        &scratch.pack1,
+                        &scratch.pack2,
+                        prefix_len,
+                        count,
+                        max_count,
+                        max_bits,
+                    )
+                } else {
+                    h
+                }
+            } else {
+                simd::find_palindrome_hit(
+                    &scratch.pack1,
+                    &scratch.pack2,
+                    prefix_len,
+                    count,
+                    max_count,
+                    max_bits,
+                )
+            };
             if hit < 0 {
                 return None;
             }

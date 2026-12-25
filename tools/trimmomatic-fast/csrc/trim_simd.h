@@ -38,12 +38,32 @@ int64_t tm_scan_pigeonhole_3x5(const uint8_t *seq, size_t read_len, size_t max_i
                                int seed_max_miss,
                                TmSeedHit *out_hits, size_t out_cap);
 
+/* Packed single-table 3x5-mer scanner for <= 21 seeds (8 KB L1 footprint, 1 lookup/base).
+ * Each entry packs lut0 in bits 0..20, lut1 in bits 21..41, lut2 in bits 42..62,
+ * indexed by b0|(b1<<2)|(b2<<4)|(b3<<6)|(b4<<8) where b = (ascii >> 1) & 3. */
+int64_t tm_scan_pigeonhole_3x5_packed(const uint8_t *seq, size_t read_len, size_t max_i,
+                                      const uint64_t *lut_packed,
+                                      const uint8_t *seed_ascii16, const int32_t *seed_j_off,
+                                      const uint32_t *seed_adapter_idx, size_t num_seeds,
+                                      int seed_max_miss,
+                                      TmSeedHit *out_hits, size_t out_cap);
+
 /* ILLUMINACLIP palindrome mode seed scanner: returns smallest count in [start_count, max_count) or -1 */
 int32_t tm_find_palindrome_hit(const uint64_t *pack1, size_t len1,
                                const uint64_t *pack2, size_t len2,
                                size_t prefix_len,
                                int32_t start_count, int32_t max_count,
                                int max_bits);
+
+/* Fast ASCII palindrome scanner for clean ACGT pairs (total len <= 1024).
+ * Returns smallest count in [start_count, max_count), -1 if no hit,
+ * or -2 if any byte is non-ACGT or total len > 1024 (caller falls back to 4-bit popcnt). */
+int32_t tm_find_palindrome_hit_ascii(const uint8_t *p1, size_t plen1,
+                                     const uint8_t *s1, size_t slen1,
+                                     const uint8_t *p2, size_t plen2,
+                                     const uint8_t *s2, size_t slen2,
+                                     int32_t start_count, int32_t max_count,
+                                     int seed_max_miss);
 
 /* Quality trimmers (exact Trimmomatic v0.32 N-base zeroing semantics) */
 size_t tm_leading(const uint8_t *seq, const uint8_t *qual, size_t len,
@@ -73,11 +93,23 @@ int64_t tm_scan_pigeonhole_3x5_scalar(const uint8_t *seq, size_t read_len, size_
                                       const uint32_t *seed_adapter_idx, size_t num_seeds,
                                       int seed_max_miss,
                                       TmSeedHit *out_hits, size_t out_cap);
+int64_t tm_scan_pigeonhole_3x5_packed_scalar(const uint8_t *seq, size_t read_len, size_t max_i,
+                                             const uint64_t *lut_packed,
+                                             const uint8_t *seed_ascii16, const int32_t *seed_j_off,
+                                             const uint32_t *seed_adapter_idx, size_t num_seeds,
+                                             int seed_max_miss,
+                                             TmSeedHit *out_hits, size_t out_cap);
 int32_t tm_find_palindrome_hit_scalar(const uint64_t *pack1, size_t len1,
                                       const uint64_t *pack2, size_t len2,
                                       size_t prefix_len,
                                       int32_t start_count, int32_t max_count,
                                       int max_bits);
+int32_t tm_find_palindrome_hit_ascii_scalar(const uint8_t *p1, size_t plen1,
+                                            const uint8_t *s1, size_t slen1,
+                                            const uint8_t *p2, size_t plen2,
+                                            const uint8_t *s2, size_t slen2,
+                                            int32_t start_count, int32_t max_count,
+                                            int seed_max_miss);
 size_t tm_leading_scalar(const uint8_t *seq, const uint8_t *qual, size_t len,
                          int phred_offset, int min_qual);
 size_t tm_trailing_scalar(const uint8_t *seq, const uint8_t *qual, size_t len,
@@ -106,11 +138,23 @@ int64_t tm_scan_pigeonhole_3x5_avx2(const uint8_t *seq, size_t read_len, size_t 
                                     const uint32_t *seed_adapter_idx, size_t num_seeds,
                                     int seed_max_miss,
                                     TmSeedHit *out_hits, size_t out_cap);
+int64_t tm_scan_pigeonhole_3x5_packed_avx2(const uint8_t *seq, size_t read_len, size_t max_i,
+                                           const uint64_t *lut_packed,
+                                           const uint8_t *seed_ascii16, const int32_t *seed_j_off,
+                                           const uint32_t *seed_adapter_idx, size_t num_seeds,
+                                           int seed_max_miss,
+                                           TmSeedHit *out_hits, size_t out_cap);
 int32_t tm_find_palindrome_hit_avx2(const uint64_t *pack1, size_t len1,
                                     const uint64_t *pack2, size_t len2,
                                     size_t prefix_len,
                                     int32_t start_count, int32_t max_count,
                                     int max_bits);
+int32_t tm_find_palindrome_hit_ascii_avx2(const uint8_t *p1, size_t plen1,
+                                          const uint8_t *s1, size_t slen1,
+                                          const uint8_t *p2, size_t plen2,
+                                          const uint8_t *s2, size_t slen2,
+                                          int32_t start_count, int32_t max_count,
+                                          int seed_max_miss);
 size_t tm_leading_avx2(const uint8_t *seq, const uint8_t *qual, size_t len,
                        int phred_offset, int min_qual);
 size_t tm_trailing_avx2(const uint8_t *seq, const uint8_t *qual, size_t len,
@@ -138,11 +182,23 @@ int64_t tm_scan_pigeonhole_3x5_avx512(const uint8_t *seq, size_t read_len, size_
                                       const uint32_t *seed_adapter_idx, size_t num_seeds,
                                       int seed_max_miss,
                                       TmSeedHit *out_hits, size_t out_cap);
+int64_t tm_scan_pigeonhole_3x5_packed_avx512(const uint8_t *seq, size_t read_len, size_t max_i,
+                                             const uint64_t *lut_packed,
+                                             const uint8_t *seed_ascii16, const int32_t *seed_j_off,
+                                             const uint32_t *seed_adapter_idx, size_t num_seeds,
+                                             int seed_max_miss,
+                                             TmSeedHit *out_hits, size_t out_cap);
 int32_t tm_find_palindrome_hit_avx512(const uint64_t *pack1, size_t len1,
                                       const uint64_t *pack2, size_t len2,
                                       size_t prefix_len,
                                       int32_t start_count, int32_t max_count,
                                       int max_bits);
+int32_t tm_find_palindrome_hit_ascii_avx512(const uint8_t *p1, size_t plen1,
+                                            const uint8_t *s1, size_t slen1,
+                                            const uint8_t *p2, size_t plen2,
+                                            const uint8_t *s2, size_t slen2,
+                                            int32_t start_count, int32_t max_count,
+                                            int seed_max_miss);
 size_t tm_leading_avx512(const uint8_t *seq, const uint8_t *qual, size_t len,
                          int phred_offset, int min_qual);
 size_t tm_trailing_avx512(const uint8_t *seq, const uint8_t *qual, size_t len,

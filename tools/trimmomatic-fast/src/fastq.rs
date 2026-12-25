@@ -3,7 +3,6 @@ use flate2::{Compress, Compression, Crc, FlushCompress, Status};
 use memchr::memchr;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::sync::Arc;
 
 pub const PREREAD_PHRED_COUNT: usize = 10_000;
 
@@ -26,7 +25,7 @@ pub struct RecordSpan {
 
 #[derive(Clone)]
 pub struct RecordChunk {
-    pub data: Arc<Vec<u8>>,
+    pub data: Vec<u8>,
     pub records: Vec<RecordSpan>,
 }
 
@@ -132,7 +131,7 @@ impl FastqReader {
             let offset = parse_fastq_spans(data, chunk_records, self.eof, &mut recs)?;
 
             if !recs.is_empty() && (recs.len() == chunk_records || self.eof) {
-                let chunk_bytes = Arc::new(data[..offset].to_vec());
+                let chunk_bytes = data[..offset].to_vec();
                 self.pos += offset;
                 return Ok(Some(RecordChunk {
                     data: chunk_bytes,

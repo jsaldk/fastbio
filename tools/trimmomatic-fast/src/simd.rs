@@ -47,6 +47,19 @@ extern "C" {
         out_hits: *mut SeedHit,
         out_cap: usize,
     ) -> i64;
+    fn tm_scan_pigeonhole_3x5_packed(
+        seq: *const u8,
+        read_len: usize,
+        max_i: usize,
+        lut_packed: *const u64,
+        seed_ascii16: *const u8,
+        seed_j_off: *const i32,
+        seed_adapter_idx: *const u32,
+        num_seeds: usize,
+        seed_max_miss: i32,
+        out_hits: *mut SeedHit,
+        out_cap: usize,
+    ) -> i64;
     fn tm_find_palindrome_hit(
         pack1: *const u64,
         len1: usize,
@@ -56,6 +69,19 @@ extern "C" {
         start_count: i32,
         max_count: i32,
         max_bits: i32,
+    ) -> i32;
+    fn tm_find_palindrome_hit_ascii(
+        p1: *const u8,
+        plen1: usize,
+        s1: *const u8,
+        slen1: usize,
+        p2: *const u8,
+        plen2: usize,
+        s2: *const u8,
+        slen2: usize,
+        start_count: i32,
+        max_count: i32,
+        seed_max_miss: i32,
     ) -> i32;
     fn tm_leading(
         seq: *const u8,
@@ -171,7 +197,7 @@ pub fn scan_seeds_masked(
             out_offsets.set_len(n);
         }
     } else {
-        out_offsets.reserve(n - cap);
+        out_offsets.reserve(n);
         let new_cap = out_offsets.capacity();
         let n2 = unsafe {
             tm_scan_seeds_masked(
@@ -241,7 +267,7 @@ pub fn scan_pigeonhole_3x5(
             out_hits.set_len(n);
         }
     } else {
-        out_hits.reserve(n - cap);
+        out_hits.reserve(n);
         let new_cap = out_hits.capacity();
         let n2 = unsafe {
             tm_scan_pigeonhole_3x5(
@@ -251,6 +277,77 @@ pub fn scan_pigeonhole_3x5(
                 lut0.as_ptr(),
                 lut1.as_ptr(),
                 lut2.as_ptr(),
+                seed_ascii16.as_ptr(),
+                seed_j_off.as_ptr(),
+                seed_adapter_idx.as_ptr(),
+                seed_j_off.len(),
+                seed_max_miss,
+                out_hits.as_mut_ptr(),
+                new_cap,
+            )
+        };
+        if n2 < 0 {
+            return None;
+        }
+        unsafe {
+            out_hits.set_len((n2 as usize).min(new_cap));
+        }
+    }
+    Some(out_hits.len())
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn scan_pigeonhole_3x5_packed(
+    seq: &[u8],
+    max_i: usize,
+    lut_packed: &[u64; 1024],
+    seed_ascii16: &[u8],
+    seed_j_off: &[i32],
+    seed_adapter_idx: &[u32],
+    seed_max_miss: i32,
+    out_hits: &mut Vec<SeedHit>,
+) -> Option<usize> {
+    out_hits.clear();
+    if max_i == 0 || seed_j_off.is_empty() {
+        return Some(0);
+    }
+    if out_hits.capacity() < 256 {
+        out_hits.reserve(256);
+    }
+    let cap = out_hits.capacity();
+    let n = unsafe {
+        tm_scan_pigeonhole_3x5_packed(
+            seq.as_ptr(),
+            seq.len(),
+            max_i,
+            lut_packed.as_ptr(),
+            seed_ascii16.as_ptr(),
+            seed_j_off.as_ptr(),
+            seed_adapter_idx.as_ptr(),
+            seed_j_off.len(),
+            seed_max_miss,
+            out_hits.as_mut_ptr(),
+            cap,
+        )
+    };
+    if n < 0 {
+        return None;
+    }
+    let n = n as usize;
+    if n <= cap {
+        unsafe {
+            out_hits.set_len(n);
+        }
+    } else {
+        out_hits.reserve(n);
+        let new_cap = out_hits.capacity();
+        let n2 = unsafe {
+            tm_scan_pigeonhole_3x5_packed(
+                seq.as_ptr(),
+                seq.len(),
+                max_i,
+                lut_packed.as_ptr(),
                 seed_ascii16.as_ptr(),
                 seed_j_off.as_ptr(),
                 seed_adapter_idx.as_ptr(),
@@ -289,6 +386,33 @@ pub fn find_palindrome_hit(
             start_count,
             max_count,
             max_bits,
+        )
+    }
+}
+
+#[inline]
+pub fn find_palindrome_hit_ascii(
+    p1: &[u8],
+    s1: &[u8],
+    p2: &[u8],
+    s2: &[u8],
+    start_count: i32,
+    max_count: i32,
+    seed_max_miss: i32,
+) -> i32 {
+    unsafe {
+        tm_find_palindrome_hit_ascii(
+            p1.as_ptr(),
+            p1.len(),
+            s1.as_ptr(),
+            s1.len(),
+            p2.as_ptr(),
+            p2.len(),
+            s2.as_ptr(),
+            s2.len(),
+            start_count,
+            max_count,
+            seed_max_miss,
         )
     }
 }
@@ -401,6 +525,19 @@ mod tests {
             lut0: *const u64,
             lut1: *const u64,
             lut2: *const u64,
+            seed_ascii16: *const u8,
+            seed_j_off: *const i32,
+            seed_adapter_idx: *const u32,
+            num_seeds: usize,
+            seed_max_miss: i32,
+            out_hits: *mut SeedHit,
+            out_cap: usize,
+        ) -> i64;
+        fn tm_scan_pigeonhole_3x5_packed_scalar(
+            seq: *const u8,
+            read_len: usize,
+            max_i: usize,
+            lut_packed: *const u64,
             seed_ascii16: *const u8,
             seed_j_off: *const i32,
             seed_adapter_idx: *const u32,
@@ -582,7 +719,7 @@ mod tests {
                     },
                     &mut o_simd,
                 );
-                let mut o_scal = vec![0i32; 512];
+                let mut o_scal = vec![0i32; 2048];
                 let n_scal = unsafe {
                     tm_scan_seeds_masked_scalar(
                         rp.as_ptr(),
@@ -657,6 +794,57 @@ mod tests {
                     assert_eq!(r_simd, None);
                     assert_eq!(n_p_scal, -1);
                 }
+
+                // Packed single-table 3x5-mer scalar vs SIMD vs reference
+                let enc5_fast = |x: &[u8]| -> usize {
+                    x.iter()
+                        .enumerate()
+                        .fold(0usize, |acc, (idx, &b)| acc | ((((b >> 1) & 3) as usize) << (idx * 2)))
+                };
+                let mut lut_p = [0u64; 1024];
+                lut_p[enc5_fast(&s16[0..5])] |= 1u64;
+                lut_p[enc5_fast(&s16[5..10])] |= 1u64 << 21;
+                lut_p[enc5_fast(&s16[10..15])] |= 1u64 << 42;
+                let mut hp_simd = Vec::new();
+                let rp_simd = scan_pigeonhole_3x5_packed(
+                    &clean,
+                    len - 11,
+                    &lut_p,
+                    s16,
+                    &[0],
+                    &[0],
+                    2,
+                    &mut hp_simd,
+                );
+                let mut hp_scal = vec![SeedHit { offset: 0, adapter_idx: 0 }; 2048];
+                let np_scal = unsafe {
+                    tm_scan_pigeonhole_3x5_packed_scalar(
+                        clean.as_ptr(),
+                        len,
+                        len - 11,
+                        lut_p.as_ptr(),
+                        s16.as_ptr(),
+                        [0i32].as_ptr(),
+                        [0u32].as_ptr(),
+                        1,
+                        2,
+                        hp_scal.as_mut_ptr(),
+                        hp_scal.len(),
+                    )
+                };
+                assert_eq!(rp_simd, Some(np_scal as usize));
+                hp_simd.sort_unstable();
+                hp_simd.dedup();
+                hp_scal.truncate(np_scal as usize);
+                hp_scal.sort_unstable();
+                hp_scal.dedup();
+                assert_eq!(hp_simd, hp_scal, "packed pigeonhole scalar vs simd mismatch len={}", len);
+                if len <= 1024 {
+                    let mut href = h_scal[..n_p_scal as usize].to_vec();
+                    href.sort_unstable();
+                    href.dedup();
+                    assert_eq!(hp_simd, href, "packed pigeonhole vs 3-table mismatch len={}", len);
+                }
             }
         }
 
@@ -689,6 +877,23 @@ mod tests {
                 };
                 assert_eq!(a, b, "palindrome hit mismatch at target={} start={}", target_test, start_c);
             }
+        }
+
+        // ASCII palindrome scanner must match packed 4-bit popcnt scanner on clean ACGT pairs
+        for start_c in 18..90 {
+            let a = find_palindrome_hit_ascii(p1, &r1, p2, &r2, start_c, 160, 2);
+            let b = find_palindrome_hit(&pk1, &pk2, p1.len(), start_c, 160, 4);
+            assert_eq!(a, b, "ascii palindrome mismatch at start={}", start_c);
+        }
+        // Inject a read-through palindrome hit (r2 = rc(r1[..50]))
+        let comp = |b: u8| match b { b'A' => b'T', b'T' => b'A', b'C' => b'G', _ => b'C' };
+        let r2_pal: Vec<u8> = r1[..50].iter().rev().map(|&b| comp(b)).chain(r2[50..].iter().copied()).collect();
+        let mut pk2_pal = Vec::new();
+        pack_palindrome(p2, &r2_pal, true, &mut pk2_pal);
+        for start_c in 18..90 {
+            let a = find_palindrome_hit_ascii(p1, &r1, p2, &r2_pal, start_c, 160, 2);
+            let b = find_palindrome_hit(&pk1, &pk2_pal, p1.len(), start_c, 160, 4);
+            assert_eq!(a, b, "ascii palindrome hit mismatch at start={}", start_c);
         }
     }
 

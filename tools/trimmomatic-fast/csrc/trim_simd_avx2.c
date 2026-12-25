@@ -1,6 +1,7 @@
 #include "trim_simd.h"
 #include <immintrin.h>
 #include <math.h>
+#include <string.h>
 
 static inline uint64_t calc_single_mask(size_t rem) {
     if (rem >= 16) return UINT64_MAX;
@@ -277,6 +278,132 @@ int64_t tm_scan_pigeonhole_3x5_avx2(const uint8_t *seq, size_t read_len, size_t 
     return (int64_t)count;
 }
 
+static inline uint32_t encode_5mer_ascii_fast_avx2(const uint8_t *s) {
+    uint32_t w;
+    memcpy(&w, s, 4);
+    uint32_t lo4 = ((w & 0x06060606U) * 0x00820820U) >> 24;
+    return lo4 | (((uint32_t)(s[4] >> 1) & 3U) << 8);
+}
+
+static inline size_t verify_packed_cand_sse2(const uint8_t *seq, size_t i,
+                                             uint32_t cand,
+                                             const uint8_t *seed_ascii16,
+                                             const int32_t *seed_j_off,
+                                             const uint32_t *seed_adapter_idx,
+                                             int seed_max_miss,
+                                             TmSeedHit *out_hits, size_t out_cap,
+                                             size_t count) {
+    __m128i r = _mm_loadu_si128((const __m128i *)(seq + i));
+    do {
+        int s = __builtin_ctz(cand);
+        cand &= cand - 1;
+        __m128i a = _mm_loadu_si128((const __m128i *)(seed_ascii16 + (size_t)s * 16));
+        uint32_t neq = (~(uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(r, a))) & 0xFFFFU;
+        if (__builtin_popcount(neq) <= seed_max_miss) {
+            if (count < out_cap) {
+                out_hits[count].offset = (int32_t)i - seed_j_off[s];
+                out_hits[count].adapter_idx = seed_adapter_idx[s];
+            }
+            count++;
+        }
+    } while (cand);
+    return count;
+}
+
+static inline size_t handle_packed_hit_avx2(uint64_t m, size_t p, size_t full_end,
+                                            const uint8_t *seq,
+                                            const uint8_t *seed_ascii16,
+                                            const int32_t *seed_j_off,
+                                            const uint32_t *seed_adapter_idx,
+                                            int seed_max_miss,
+                                            TmSeedHit *out_hits, size_t out_cap,
+                                            size_t count) {
+    uint32_t m0 = (uint32_t)(m & 0x1FFFFFULL);
+    if (m0 && p < full_end) {
+        count = verify_packed_cand_sse2(seq, p, m0, seed_ascii16, seed_j_off,
+                                        seed_adapter_idx, seed_max_miss,
+                                        out_hits, out_cap, count);
+    }
+    uint32_t m1 = (uint32_t)((m >> 21) & 0x1FFFFFULL);
+    if (m1 && p >= 5 && (p - 5) < full_end) {
+        count = verify_packed_cand_sse2(seq, p - 5, m1, seed_ascii16, seed_j_off,
+                                        seed_adapter_idx, seed_max_miss,
+                                        out_hits, out_cap, count);
+    }
+    uint32_t m2 = (uint32_t)((m >> 42) & 0x1FFFFFULL);
+    if (m2 && p >= 10 && (p - 10) < full_end) {
+        count = verify_packed_cand_sse2(seq, p - 10, m2, seed_ascii16, seed_j_off,
+                                        seed_adapter_idx, seed_max_miss,
+                                        out_hits, out_cap, count);
+    }
+    return count;
+}
+
+int64_t tm_scan_pigeonhole_3x5_packed_avx2(const uint8_t *seq, size_t read_len, size_t max_i,
+                                           const uint64_t *lut_packed,
+                                           const uint8_t *seed_ascii16, const int32_t *seed_j_off,
+                                           const uint32_t *seed_adapter_idx, size_t num_seeds,
+                                           int seed_max_miss,
+                                           TmSeedHit *out_hits, size_t out_cap) {
+    if (max_i == 0 || num_seeds == 0) return 0;
+
+    const __m256i vA = _mm256_set1_epi8('A');
+    const __m256i vC = _mm256_set1_epi8('C');
+    const __m256i vG = _mm256_set1_epi8('G');
+    const __m256i vT = _mm256_set1_epi8('T');
+
+    size_t p = 0;
+    for (; p + 32 <= read_len; p += 32) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(seq + p));
+        __m256i valid = _mm256_or_si256(
+            _mm256_or_si256(_mm256_cmpeq_epi8(v, vA), _mm256_cmpeq_epi8(v, vC)),
+            _mm256_or_si256(_mm256_cmpeq_epi8(v, vG), _mm256_cmpeq_epi8(v, vT)));
+        if ((uint32_t)_mm256_movemask_epi8(valid) != 0xFFFFFFFFU) {
+            return -1;
+        }
+    }
+    for (; p < read_len; p++) {
+        uint8_t c = seq[p];
+        if (c != 'A' && c != 'C' && c != 'G' && c != 'T') return -1;
+    }
+
+    size_t count = 0;
+    size_t full_end = (read_len >= 16) ? (read_len - 15) : 0;
+    if (full_end > max_i) full_end = max_i;
+
+    if (full_end > 0) {
+        size_t n5 = full_end + 10;
+        for (size_t i = 0; i < n5; i++) {
+            uint64_t m = lut_packed[encode_5mer_ascii_fast_avx2(seq + i)];
+            if (m) {
+                count = handle_packed_hit_avx2(m, i, full_end, seq, seed_ascii16, seed_j_off,
+                                               seed_adapter_idx, seed_max_miss,
+                                               out_hits, out_cap, count);
+            }
+        }
+    }
+
+    for (size_t i = full_end; i < max_i; i++) {
+        size_t rem = read_len - i;
+        uint8_t tail_buf[16] = {0};
+        for (size_t k = 0; k < rem; k++) tail_buf[k] = seq[i + k];
+        __m128i r = _mm_loadu_si128((const __m128i *)tail_buf);
+        uint32_t mask = (1U << rem) - 1U;
+        for (size_t s = 0; s < num_seeds; s++) {
+            __m128i a = _mm_loadu_si128((const __m128i *)(seed_ascii16 + s * 16));
+            uint32_t neq = (~(uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(r, a))) & mask;
+            if (__builtin_popcount(neq) <= seed_max_miss) {
+                if (count < out_cap) {
+                    out_hits[count].offset = (int32_t)i - seed_j_off[s];
+                    out_hits[count].adapter_idx = seed_adapter_idx[s];
+                }
+                count++;
+            }
+        }
+    }
+    return (int64_t)count;
+}
+
 int32_t tm_find_palindrome_hit_avx2(const uint64_t *pack1, size_t len1,
                                     const uint64_t *pack2, size_t len2,
                                     size_t prefix_len,
@@ -349,6 +476,154 @@ int32_t tm_find_palindrome_hit_avx2(const uint64_t *pack1, size_t len1,
         uint64_t ref2 = pack2[ref_idx];
         if ((test_idx < len2 && __builtin_popcountll(ref1 ^ pack2[test_idx]) <= max_bits) ||
             (test_idx < len1 && __builtin_popcountll(ref2 ^ pack1[test_idx]) <= max_bits)) {
+            return count;
+        }
+        count++;
+        size_t next_ref = ref_idx + 1;
+        if ((count & 1) == 0 && next_ref < len1 && next_ref < len2) {
+            ref_idx = next_ref;
+        } else {
+            test_idx++;
+        }
+    }
+    return -1;
+}
+
+static inline uint8_t comp_acgt_strict_avx2(uint8_t c) {
+    switch (c) {
+        case 'A': return 'T';
+        case 'T': return 'A';
+        case 'C': return 'G';
+        case 'G': return 'C';
+        default:  return 0;
+    }
+}
+
+static inline int validate_acgt_avx2(const uint8_t *buf, size_t len) {
+    const __m256i vA = _mm256_set1_epi8('A');
+    const __m256i vC = _mm256_set1_epi8('C');
+    const __m256i vG = _mm256_set1_epi8('G');
+    const __m256i vT = _mm256_set1_epi8('T');
+    size_t i = 0;
+    for (; i + 32 <= len; i += 32) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(buf + i));
+        __m256i valid = _mm256_or_si256(
+            _mm256_or_si256(_mm256_cmpeq_epi8(v, vA), _mm256_cmpeq_epi8(v, vC)),
+            _mm256_or_si256(_mm256_cmpeq_epi8(v, vG), _mm256_cmpeq_epi8(v, vT)));
+        if ((uint32_t)_mm256_movemask_epi8(valid) != 0xFFFFFFFFU) return 0;
+    }
+    for (; i < len; i++) {
+        uint8_t c = buf[i];
+        if (c != 'A' && c != 'C' && c != 'G' && c != 'T') return 0;
+    }
+    return 1;
+}
+
+static inline int revcomp_chunk_avx2(const uint8_t *src, size_t len, uint8_t *dst_end) {
+    const __m256i vA = _mm256_set1_epi8('A');
+    const __m256i vC = _mm256_set1_epi8('C');
+    const __m256i vG = _mm256_set1_epi8('G');
+    const __m256i vT = _mm256_set1_epi8('T');
+    const __m256i rev_shuf = _mm256_setr_epi8(
+        15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0,
+        15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+    size_t i = 0;
+    for (; i + 32 <= len; i += 32) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(src + i));
+        __m256i eA = _mm256_cmpeq_epi8(v, vA);
+        __m256i eT = _mm256_cmpeq_epi8(v, vT);
+        __m256i eC = _mm256_cmpeq_epi8(v, vC);
+        __m256i eG = _mm256_cmpeq_epi8(v, vG);
+        __m256i valid = _mm256_or_si256(_mm256_or_si256(eA, eT), _mm256_or_si256(eC, eG));
+        if ((uint32_t)_mm256_movemask_epi8(valid) != 0xFFFFFFFFU) return 0;
+        __m256i c = _mm256_or_si256(
+            _mm256_or_si256(_mm256_and_si256(eA, vT), _mm256_and_si256(eT, vA)),
+            _mm256_or_si256(_mm256_and_si256(eC, vG), _mm256_and_si256(eG, vC)));
+        c = _mm256_shuffle_epi8(c, rev_shuf);
+        c = _mm256_permute2x128_si256(c, c, 0x01);
+        _mm256_storeu_si256((__m256i *)(dst_end - i - 32), c);
+    }
+    for (; i < len; i++) {
+        uint8_t rc = comp_acgt_strict_avx2(src[i]);
+        if (!rc) return 0;
+        dst_end[-1 - (ptrdiff_t)i] = rc;
+    }
+    return 1;
+}
+
+static inline int hamming16_sse2(const uint8_t *a, const uint8_t *b) {
+    __m128i va = _mm_loadu_si128((const __m128i *)a);
+    __m128i vb = _mm_loadu_si128((const __m128i *)b);
+    uint32_t neq = (~(uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(va, vb))) & 0xFFFFU;
+    return __builtin_popcount(neq);
+}
+
+int32_t tm_find_palindrome_hit_ascii_avx2(const uint8_t *p1, size_t plen1,
+                                          const uint8_t *s1, size_t slen1,
+                                          const uint8_t *p2, size_t plen2,
+                                          const uint8_t *s2, size_t slen2,
+                                          int32_t start_count, int32_t max_count,
+                                          int seed_max_miss) {
+    size_t total1 = plen1 + slen1;
+    size_t total2 = plen2 + slen2;
+    if (total1 < 16 || total2 < 16) return -1;
+    if (total1 > 1024 || total2 > 1024) return -2;
+
+    size_t len1 = total1 - 15;
+    size_t len2 = total2 - 15;
+    size_t min_len = (len1 < len2) ? len1 : len2;
+    if (plen1 >= min_len || start_count >= max_count) return -1;
+
+    uint8_t buf1[1024];
+    uint8_t rev2[1024];
+    memcpy(buf1, p1, plen1);
+    memcpy(buf1 + plen1, s1, slen1);
+    if (!validate_acgt_avx2(buf1, total1)) return -2;
+    if (!revcomp_chunk_avx2(p2, plen2, rev2 + total2)) return -2;
+    if (!revcomp_chunk_avx2(s2, slen2, rev2 + slen2)) return -2;
+
+    int32_t seed_skip = (plen1 > 16) ? (int32_t)(plen1 - 16) : 0;
+    if (start_count < seed_skip) start_count = seed_skip;
+    int32_t steps = start_count - seed_skip;
+    int32_t evens = (start_count >> 1) - (seed_skip >> 1);
+    int32_t max_ref_inc = (int32_t)(min_len - 1 - plen1);
+    int32_t ref_inc = (evens < max_ref_inc) ? evens : max_ref_inc;
+
+    size_t ref_idx = plen1 + (size_t)ref_inc;
+    size_t test_idx = (size_t)(seed_skip + (steps - ref_inc));
+    size_t r2_off = total2 - 16;
+    int32_t count = start_count;
+
+    if ((count & 1) != 0 && count < max_count) {
+        if ((test_idx < len2 && hamming16_sse2(buf1 + ref_idx, rev2 + (r2_off - test_idx)) <= seed_max_miss) ||
+            (test_idx < len1 && hamming16_sse2(buf1 + test_idx, rev2 + (r2_off - ref_idx)) <= seed_max_miss)) {
+            return count;
+        }
+        count++;
+        size_t next_ref = ref_idx + 1;
+        if (next_ref < len1 && next_ref < len2) {
+            ref_idx = next_ref;
+        } else {
+            test_idx++;
+        }
+    }
+
+    while (count + 2 <= max_count && ref_idx + 1 < min_len && test_idx + 2 <= min_len) {
+        int e1 = hamming16_sse2(buf1 + ref_idx, rev2 + (r2_off - test_idx)) <= seed_max_miss;
+        int e2 = hamming16_sse2(buf1 + test_idx, rev2 + (r2_off - ref_idx)) <= seed_max_miss;
+        int o1 = hamming16_sse2(buf1 + ref_idx, rev2 + (r2_off - (test_idx + 1))) <= seed_max_miss;
+        int o2 = hamming16_sse2(buf1 + test_idx + 1, rev2 + (r2_off - ref_idx)) <= seed_max_miss;
+        if (e1 | e2 | o1 | o2) {
+            return (e1 | e2) ? count : (count + 1);
+        }
+        ref_idx++;
+        test_idx++;
+        count += 2;
+    }
+
+    while (count < max_count) {
+        if ((test_idx < len2 && hamming16_sse2(buf1 + ref_idx, rev2 + (r2_off - test_idx)) <= seed_max_miss) ||
+            (test_idx < len1 && hamming16_sse2(buf1 + test_idx, rev2 + (r2_off - ref_idx)) <= seed_max_miss)) {
             return count;
         }
         count++;
