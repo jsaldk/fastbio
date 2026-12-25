@@ -8,7 +8,7 @@ mod simd;
 
 use std::process::ExitCode;
 
-const VERSION_STR: &str = "seqkit-fast v0.2.0 (SeqKit v2.8.0 CLI compatible)";
+const VERSION_STR: &str = concat!("seqkit-fast v", env!("CARGO_PKG_VERSION"), " (SeqKit v2.8.0 CLI compatible)");
 
 fn root_help() -> &'static str {
     "seqkit-fast - high-throughput FASTA/FASTQ toolkit in Rust + C11 SIMD\n\n\

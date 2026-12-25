@@ -1,5 +1,5 @@
 use crate::cli::{parse_args, ArgKind, FlagSpec};
-use crate::fastx::{for_each_record_in_chunk, for_each_record_span_in_chunk, write_record, FastxChunkReader, Format};
+use crate::fastx::{for_each_record_in_chunk, for_each_record_span_in_chunk, open_mmap_chunks, write_record, ChunkData, FastxChunkReader, Format, RawChunk, DEFAULT_CHUNK_BYTES};
 use crate::io::{open_input, OutputWriter};
 use crate::seq_util::IdParser;
 use crate::simd::{revcomp_inplace, to_lower_inplace};
@@ -102,27 +102,41 @@ struct HashedChunk {
     spans: Vec<(u32, u32)>,
 }
 
+struct HashScratch {
+    rec: Vec<u8>,
+    tmp: Vec<u8>,
+    rc: Vec<u8>,
+}
+
+impl HashScratch {
+    fn new() -> Self {
+        Self {
+            rec: Vec::new(),
+            tmp: Vec::new(),
+            rc: Vec::new(),
+        }
+    }
+}
+
 fn hash_chunk(
     cfg: &RmdupCfg,
-    chunk: crate::fastx::RawChunk,
+    chunk: RawChunk,
     mut hashes: Vec<u128>,
     mut spans: Vec<(u32, u32)>,
+    sc: &mut HashScratch,
     track_spans: bool,
 ) -> Result<HashedChunk, String> {
     hashes.clear();
     spans.clear();
-    let mut scratch = Vec::new();
-    let mut tmp = Vec::new();
-    let mut rc_buf = Vec::new();
     if track_spans && chunk.format == Format::Fastq {
-        for_each_record_span_in_chunk(&chunk, &mut scratch, |s, e, rec| {
-            hashes.push(compute_key(cfg, rec.name, rec.seq, &mut tmp, &mut rc_buf));
+        for_each_record_span_in_chunk(&chunk, &mut sc.rec, |s, e, rec| {
+            hashes.push(compute_key(cfg, rec.name, rec.seq, &mut sc.tmp, &mut sc.rc));
             spans.push((s as u32, e as u32));
             Ok(())
         })?;
     } else {
-        for_each_record_in_chunk(&chunk, &mut scratch, |rec| {
-            hashes.push(compute_key(cfg, rec.name, rec.seq, &mut tmp, &mut rc_buf));
+        for_each_record_in_chunk(&chunk, &mut sc.rec, |rec| {
+            hashes.push(compute_key(cfg, rec.name, rec.seq, &mut sc.tmp, &mut sc.rc));
             Ok(())
         })?;
     }
@@ -236,14 +250,33 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if threads <= 1 {
         let mut hashes = Vec::with_capacity(8192);
         let mut spans = Vec::with_capacity(8192);
+        let mut h_sc = HashScratch::new();
         for path in &files {
+            if let Some((map, format, ranges)) = open_mmap_chunks(path, DEFAULT_CHUNK_BYTES)? {
+                for (id, (s, e)) in ranges.into_iter().enumerate() {
+                    let chunk = RawChunk {
+                        id: id as u64,
+                        format,
+                        data: ChunkData::Mmap {
+                            map: map.clone(),
+                            start: s,
+                            end: e,
+                        },
+                    };
+                    let hc = hash_chunk(&cfg, chunk, hashes, spans, &mut h_sc, fast_emit_fastq)?;
+                    emit_hashed(&hc)?;
+                    hashes = hc.hashes;
+                    spans = hc.spans;
+                }
+                continue;
+            }
             let reader = open_input(path)?;
             let mut cr = FastxChunkReader::new(reader);
             let mut raw_buf = Vec::with_capacity(1024 * 1024);
             while let Some(chunk) = cr.next_chunk_reuse(raw_buf)? {
-                let hc = hash_chunk(&cfg, chunk, hashes, spans, fast_emit_fastq)?;
+                let hc = hash_chunk(&cfg, chunk, hashes, spans, &mut h_sc, fast_emit_fastq)?;
                 emit_hashed(&hc)?;
-                raw_buf = hc.chunk.data;
+                raw_buf = hc.chunk.data.into_owned_vec().unwrap_or_else(|| Vec::with_capacity(1024 * 1024));
                 hashes = hc.hashes;
                 spans = hc.spans;
             }
@@ -274,6 +307,34 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 'files: for path in files_ref {
                     if cancel_r.load(Ordering::Relaxed) {
                         break;
+                    }
+                    match open_mmap_chunks(path, DEFAULT_CHUNK_BYTES) {
+                        Ok(Some((map, format, ranges))) => {
+                            for (st, en) in ranges {
+                                if cancel_r.load(Ordering::Relaxed) {
+                                    break 'files;
+                                }
+                                let chunk = RawChunk {
+                                    id: gid,
+                                    format,
+                                    data: ChunkData::Mmap {
+                                        map: map.clone(),
+                                        start: st,
+                                        end: en,
+                                    },
+                                };
+                                gid += 1;
+                                if _tx.send(chunk).is_err() {
+                                    break 'files;
+                                }
+                            }
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            set_err_r(e);
+                            break;
+                        }
                     }
                     let reader = match open_input(path) {
                         Ok(r) => r,
@@ -316,6 +377,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 let set_err_w = &set_err;
                 let cfg_ref = &cfg;
                 s.spawn(move || {
+                    let mut h_sc = HashScratch::new();
                     while let Ok(chunk) = rx_w.recv() {
                         if cancel_w.load(Ordering::Relaxed) {
                             break;
@@ -323,7 +385,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                         let (h_reuse, s_reuse) = rx_mf
                             .try_recv()
                             .unwrap_or_else(|_| (Vec::with_capacity(8192), Vec::with_capacity(8192)));
-                        match hash_chunk(cfg_ref, chunk, h_reuse, s_reuse, fast_emit_fastq) {
+                        match hash_chunk(cfg_ref, chunk, h_reuse, s_reuse, &mut h_sc, fast_emit_fastq) {
                             Ok(hc) => {
                                 if tx_o.send(hc).is_err() {
                                     break;
@@ -352,7 +414,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
                         set_err(e);
                         break;
                     }
-                    let _ = tx_raw_free.try_send(hc.chunk.data);
+                    if let Some(v) = hc.chunk.data.into_owned_vec() {
+                        let _ = tx_raw_free.try_send(v);
+                    }
                     let _ = tx_meta_free.try_send((hc.hashes, hc.spans));
                     next_id += 1;
                     while let Some(item) = pending.remove(&next_id) {
@@ -360,7 +424,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
                             set_err(e);
                             break;
                         }
-                        let _ = tx_raw_free.try_send(item.chunk.data);
+                        if let Some(v) = item.chunk.data.into_owned_vec() {
+                            let _ = tx_raw_free.try_send(v);
+                        }
                         let _ = tx_meta_free.try_send((item.hashes, item.spans));
                         next_id += 1;
                     }

@@ -1,4 +1,4 @@
-use crate::fastx::{FastxChunkReader, RawChunk};
+use crate::fastx::{open_mmap_chunks, ChunkData, FastxChunkReader, RawChunk, DEFAULT_CHUNK_BYTES};
 use crate::io::{compress_gzip_member, is_gzip_path, open_input, OutputWriter};
 use crossbeam_channel::bounded;
 use std::collections::BTreeMap;
@@ -31,20 +31,71 @@ where
     S: Sync,
     F: Fn(&S, &RawChunk, &mut Vec<u8>) -> Result<(), String> + Sync,
 {
+    run_parallel_files_with_header(files, threads, out_path, compress_level, None, state, process_chunk)
+}
+
+pub fn run_parallel_files_with_header<S, F>(
+    files: &[String],
+    threads: usize,
+    out_path: &str,
+    compress_level: i32,
+    header: Option<&[u8]>,
+    state: &S,
+    process_chunk: F,
+) -> Result<(), String>
+where
+    S: Sync,
+    F: Fn(&S, &RawChunk, &mut Vec<u8>) -> Result<(), String> + Sync,
+{
     let gz_out = out_path != "-" && is_gzip_path(out_path);
     let mut raw_out = OutputWriter::create_raw(out_path)?;
+    let mut wrote_any = false;
+
+    if let Some(hdr) = header {
+        if gz_out {
+            let gz = compress_gzip_member(hdr, compress_level)?;
+            raw_out.write_all(&gz).map_err(|e| format!("write error: {}", e))?;
+        } else {
+            raw_out.write_all(hdr).map_err(|e| format!("write error: {}", e))?;
+        }
+        wrote_any = true;
+    }
 
     if threads <= 1 {
         let mut out_buf = Vec::with_capacity(1024 * 1024);
         let mut raw_buf = Vec::with_capacity(1024 * 1024);
-        let mut wrote_any = false;
         for path in files {
+            if let Some((map, format, ranges)) = open_mmap_chunks(path, DEFAULT_CHUNK_BYTES)? {
+                for (id, (start, end)) in ranges.into_iter().enumerate() {
+                    let chunk = RawChunk {
+                        id: id as u64,
+                        format,
+                        data: ChunkData::Mmap {
+                            map: map.clone(),
+                            start,
+                            end,
+                        },
+                    };
+                    out_buf.clear();
+                    process_chunk(state, &chunk, &mut out_buf)?;
+                    if !out_buf.is_empty() {
+                        if gz_out {
+                            let gz = compress_gzip_member(&out_buf, compress_level)?;
+                            raw_out.write_all(&gz).map_err(|e| format!("write error: {}", e))?;
+                        } else {
+                            raw_out.write_all(&out_buf).map_err(|e| format!("write error: {}", e))?;
+                        }
+                        wrote_any = true;
+                    }
+                }
+                continue;
+            }
             let reader = open_input(path)?;
             let mut cr = FastxChunkReader::new(reader);
             while let Some(chunk) = cr.next_chunk_reuse(raw_buf)? {
                 out_buf.clear();
                 process_chunk(state, &chunk, &mut out_buf)?;
-                raw_buf = chunk.data;
+                raw_buf = chunk.data.into_owned_vec().unwrap_or_else(|| Vec::with_capacity(1024 * 1024));
                 if !out_buf.is_empty() {
                     if gz_out {
                         let gz = compress_gzip_member(&out_buf, compress_level)?;
@@ -72,7 +123,6 @@ where
     let (tx_raw_free, rx_raw_free) = bounded::<Vec<u8>>(cap + threads + 2);
     let (tx_out, rx_out) = bounded::<(u64, Vec<u8>)>(cap);
     let (tx_out_free, rx_out_free) = bounded::<Vec<u8>>(cap + threads + 2);
-    let mut wrote_any = false;
 
     std::thread::scope(|s| {
         // Reader thread owns tx_work; dropping tx_work on return/error unconditionally closes it.
@@ -84,6 +134,34 @@ where
             'files: for path in files {
                 if cancel_r.load(Ordering::Relaxed) {
                     break;
+                }
+                match open_mmap_chunks(path, DEFAULT_CHUNK_BYTES) {
+                    Ok(Some((map, format, ranges))) => {
+                        for (start, end) in ranges {
+                            if cancel_r.load(Ordering::Relaxed) {
+                                break 'files;
+                            }
+                            let chunk = RawChunk {
+                                id: global_id,
+                                format,
+                                data: ChunkData::Mmap {
+                                    map: map.clone(),
+                                    start,
+                                    end,
+                                },
+                            };
+                            global_id += 1;
+                            if _tx.send(chunk).is_err() {
+                                break 'files;
+                            }
+                        }
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        set_err(cancel_r, err_r, e);
+                        break;
+                    }
                 }
                 let reader = match open_input(path) {
                     Ok(r) => r,
@@ -130,12 +208,16 @@ where
                 let mut scratch_out = Vec::with_capacity(1024 * 1024);
                 while let Ok(chunk) = rx_w.recv() {
                     if cancel_w.load(Ordering::Relaxed) {
-                        let _ = tx_rf.try_send(chunk.data);
+                        if let Some(v) = chunk.data.into_owned_vec() {
+                            let _ = tx_rf.try_send(v);
+                        }
                         break;
                     }
                     scratch_out.clear();
                     let res = proc_ref(state, &chunk, &mut scratch_out);
-                    let _ = tx_rf.try_send(chunk.data);
+                    if let Some(v) = chunk.data.into_owned_vec() {
+                        let _ = tx_rf.try_send(v);
+                    }
                     if let Err(e) = res {
                         set_err(cancel_w, err_w, e);
                         break;

@@ -1,6 +1,6 @@
 # seqkit-fast
 
-`seqkit-fast` v0.2.0 is a clean-room Rust + C11 SIMD (AVX-512BW / AVX2 / scalar runtime dispatch) + `zlib-rs` drop-in accelerated replacement for SeqKit `v2.8.0` covering the 16 highest-impact FASTA/FASTQ subcommands.
+`seqkit-fast` v0.3.0 is a clean-room Rust + C11 SIMD (AVX-512BW / AVX2 / scalar runtime dispatch) + `zlib-rs` drop-in accelerated replacement for SeqKit `v2.8.0` covering the 16 highest-impact FASTA/FASTQ subcommands.
 
 ## Highlights
 
@@ -106,6 +106,37 @@ Key changes in `v0.2.0`:
 | `stats -a -T` (1M `.fq.gz`) | `-j 16` | `1.050s -> 1.020s` | **1.03x** | `5.0 MB -> 7.0 MB` | exact |
 | `seq -r -p` E2E (1M `.fq.gz -> .fq.gz`) | `-j 1` | `7.740s -> 7.680s` | **1.01x** | `8.0 MB -> 10.0 MB` | exact |
 | `seq -r -p` E2E (1M `.fq.gz -> .fq.gz`) | `-j 16` | `1.070s -> 1.070s` | **1.00x** | `55.5 MB -> 69.4 MB` | exact |
+
+## v0.2.0 -> v0.3.0 Improvements (CPU)
+
+Measured on Linux x86_64 (AMD EPYC 7452, AVX2), warm local storage, median of 3 runs comparing stock SeqKit `v2.8.0`, `seqkit-fast` `v0.2.0`, and `seqkit-fast` `v0.3.0` on 1M x 150 bp FASTQ (`326 MB` plain, `137 MB` `.fq.gz`), 50K IDs, and 200K x 600 bp DNA FASTA (`124 MB`). Every workload verified byte-exact (`cmp -s`) vs `v0.2.0` and `-j 1 == -j 8 == -j 16`.
+
+Key changes in `v0.3.0`:
+- **Zero-copy `mmap` chunking (`fastx.rs`, `pipeline.rs`, `stats.rs`, `rmdup.rs`, `grep.rs`, `sample.rs`):** eliminates reader-thread `read()` + `copy_within` + `extend_from_slice` copies for plain regular non-gzip files, with safe fallback to streaming `FastxChunkReader` for stdin, `.gz`, small files, or ambiguous boundaries.
+- **Lock-free parallel `stats` dispatch (`stats.rs`):** workers pull `mmap` chunk ranges via `AtomicUsize` with zero channel overhead.
+- **Unified `fx2tab` pipeline (`fx2tab.rs`):** reuses `run_parallel_files_with_header` for `mmap` input and output buffer recycling.
+- **Zero-alloc `mmap` `sort` (`sort.rs`):** stores compact byte-span offsets instead of per-record `Vec<u8>` allocations for single plain FASTA/FASTQ files.
+- **Fast-path `translate` inner loop (`translate.rs`):** hoists optional flag checks out of the per-codon loop and writes directly into a pre-sized slice.
+- **Larger `1 MB` I/O buffers (`io.rs`) and `HashScratch` recycling (`rmdup.rs`, `grep.rs`).**
+- **Derived version string (`main.rs`):** `VERSION_STR` uses `CARGO_PKG_VERSION`.
+
+| Workload | Threads | `v0.2.0 -> v0.3.0` | Speedup vs `v0.2.0` | Speedup vs Stock |
+| :--- | ---: | :--- | ---: | ---: |
+| `sort -l` (200K DNA FASTA) | `-j 1` | `0.180s -> 0.062s` | **2.90x** | **15.0x** |
+| `stats -a -T` (1M FASTQ) | `-j 16` | `0.136s -> 0.051s` | **2.67x** | **13.7x** |
+| `grep -s -p` motif (1M FASTQ) | `-j 16` | `0.145s -> 0.055s` | **2.64x** | **43.0x** |
+| `grep -f` 50K IDs (1M FASTQ) | `-j 16` | `0.162s -> 0.062s` | **2.61x** | **7.5x** |
+| `seq -r -p` (1M FASTQ) | `-j 8` | `0.144s -> 0.060s` | **2.40x** | **16.8x** |
+| `rmdup -s --quiet` (1M FASTQ) | `-j 8` | `0.140s -> 0.068s` | **2.06x** | **38.5x** |
+| `fq2fa` (1M FASTQ) | `-j 16` | `0.119s -> 0.058s` | **2.05x** | **4.5x** |
+| `seq -r -p` (1M FASTQ) | `-j 16` | `0.111s -> 0.056s` | **1.98x** | **18.4x** |
+| `rmdup -s --quiet` (1M FASTQ) | `-j 16` | `0.117s -> 0.059s` | **1.98x** | **45.7x** |
+| `translate -f 6` (200K DNA FASTA) | `-j 16` | `0.132s -> 0.070s` | **1.89x** | **157.5x** |
+| `fx2tab -l -g -q` (1M FASTQ) | `-j 16` | `0.116s -> 0.062s` | **1.87x** | **28.3x** |
+| `translate -f 6` (200K DNA FASTA) | `-j 1` | `1.014s -> 0.563s` | **1.80x** | **19.3x** |
+| `translate -f 6` (200K DNA FASTA) | `-j 8` | `0.159s -> 0.098s` | **1.62x** | **113.1x** |
+| `stats -a -T` (1M `.fq.gz`) | `-j 16` | `1.088s -> 1.068s` | **1.02x** | **2.3x** |
+| `seq -r -p` (1M `.fq.gz`) | `-j 8` | `1.039s -> 1.046s` | **0.99x** | **2.3x** |
 
 ## Building from Source
 

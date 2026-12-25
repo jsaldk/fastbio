@@ -1,5 +1,5 @@
 use crate::cli::{parse_args, ArgKind, FlagSpec};
-use crate::fastx::{for_each_record, write_record, Record};
+use crate::fastx::{for_each_record, open_mmap_chunks, write_record, Format, Record, DEFAULT_CHUNK_BYTES};
 use crate::io::{is_gzip_path, open_input, OutputWriter};
 use crate::seq_util::{natural_cmp, IdParser};
 use crate::simd::to_lower_inplace;
@@ -34,6 +34,7 @@ enum SortMode {
     Seq,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_two_pass_fasta(
     path: &str,
     mode: SortMode,
@@ -260,6 +261,271 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     parsed.global.compress_level,
                     threads,
                 );
+            }
+        }
+    }
+
+    if files.len() == 1 && files[0] != "-" && !is_gzip_path(&files[0]) && !ignore_case {
+        if let Some((map, format, _ranges)) = open_mmap_chunks(&files[0], DEFAULT_CHUNK_BYTES)? {
+            let buf: &[u8] = &map;
+            let can_fast = match format {
+                Format::Fastq => true,
+                Format::Fasta => true,
+                Format::Unknown => false,
+            };
+            if can_fast {
+                struct SpanItem {
+                    name_off: u64,
+                    name_len: u32,
+                    seq_off: u64,
+                    seq_len: u32,
+                    qual_off: u64,
+                    qual_len: u32,
+                    key_off: u64,
+                    key_len: u32,
+                    num_key: usize,
+                }
+                let mut items: Vec<SpanItem> = Vec::new();
+                let mut ok = true;
+                let mut pos = 0usize;
+                match format {
+                    Format::Fastq => {
+                        while pos < buf.len() {
+                            while pos < buf.len() && (buf[pos] == b'\n' || buf[pos] == b'\r') {
+                                pos += 1;
+                            }
+                            if pos >= buf.len() {
+                                break;
+                            }
+                            if buf[pos] != b'@' {
+                                ok = false;
+                                break;
+                            }
+                            let Some(nl1) = memchr::memchr(b'\n', &buf[pos..]) else {
+                                ok = false;
+                                break;
+                            };
+                            let mut n_end = pos + nl1;
+                            if n_end > pos + 1 && buf[n_end - 1] == b'\r' {
+                                n_end -= 1;
+                            }
+                            let name_off = pos + 1;
+                            let name_len = n_end - name_off;
+                            let l2 = pos + nl1 + 1;
+                            let Some(nl2) = memchr::memchr(b'\n', &buf[l2..]) else {
+                                ok = false;
+                                break;
+                            };
+                            let mut s_end = l2 + nl2;
+                            if s_end > l2 && buf[s_end - 1] == b'\r' {
+                                s_end -= 1;
+                            }
+                            let seq_len = s_end - l2;
+                            let l3 = l2 + nl2 + 1;
+                            if l3 >= buf.len() || buf[l3] != b'+' {
+                                ok = false;
+                                break;
+                            }
+                            let Some(nl3) = memchr::memchr(b'\n', &buf[l3..]) else {
+                                ok = false;
+                                break;
+                            };
+                            let l4 = l3 + nl3 + 1;
+                            let (q_end, next_pos) = match memchr::memchr(b'\n', &buf[l4..]) {
+                                Some(nl4) => (l4 + nl4, l4 + nl4 + 1),
+                                None => (buf.len(), buf.len()),
+                            };
+                            let mut qe = q_end;
+                            if qe > l4 && buf[qe - 1] == b'\r' {
+                                qe -= 1;
+                            }
+                            if qe - l4 != seq_len {
+                                ok = false;
+                                break;
+                            }
+                            let name_slice = &buf[name_off..n_end];
+                            let seq_slice = &buf[l2..s_end];
+                            let (num_key, key_off, key_len) = match mode {
+                                SortMode::Length => (seq_len, 0, 0),
+                                SortMode::Bases => {
+                                    (seq_slice.iter().filter(|&&b| gap_lut[b as usize] == 0).count(), 0, 0)
+                                }
+                                SortMode::Id => {
+                                    let id = id_parser.parse_id(name_slice);
+                                    let off = (id.as_ptr() as usize) - (buf.as_ptr() as usize);
+                                    (0, off, id.len())
+                                }
+                                SortMode::Name => (0, name_off, name_len),
+                                SortMode::Seq => {
+                                    let kl = if prefix_len > 0 && seq_len > prefix_len {
+                                        prefix_len
+                                    } else {
+                                        seq_len
+                                    };
+                                    (0, l2, kl)
+                                }
+                            };
+                            items.push(SpanItem {
+                                name_off: name_off as u64,
+                                name_len: name_len as u32,
+                                seq_off: l2 as u64,
+                                seq_len: seq_len as u32,
+                                qual_off: l4 as u64,
+                                qual_len: (qe - l4) as u32,
+                                key_off: key_off as u64,
+                                key_len: key_len as u32,
+                                num_key,
+                            });
+                            pos = next_pos;
+                        }
+                    }
+                    Format::Fasta => {
+                        while pos < buf.len() {
+                            while pos < buf.len() && (buf[pos] == b'\n' || buf[pos] == b'\r') {
+                                pos += 1;
+                            }
+                            if pos >= buf.len() {
+                                break;
+                            }
+                            if buf[pos] != b'>' {
+                                ok = false;
+                                break;
+                            }
+                            let (n_end, cur) = match memchr::memchr(b'\n', &buf[pos..]) {
+                                Some(nl) => (pos + nl, pos + nl + 1),
+                                None => (buf.len(), buf.len()),
+                            };
+                            let mut ne = n_end;
+                            if ne > pos + 1 && buf[ne - 1] == b'\r' {
+                                ne -= 1;
+                            }
+                            let name_off = pos + 1;
+                            let name_len = ne - name_off;
+                            if cur < buf.len() && buf[cur] != b'>' {
+                                let (s_end, next_pos) = match memchr::memchr(b'\n', &buf[cur..]) {
+                                    Some(nl) => (cur + nl, cur + nl + 1),
+                                    None => (buf.len(), buf.len()),
+                                };
+                                // If multi-line FASTA, fall back to general path
+                                if next_pos < buf.len() && buf[next_pos] != b'>' {
+                                    ok = false;
+                                    break;
+                                }
+                                let mut se = s_end;
+                                if se > cur && buf[se - 1] == b'\r' {
+                                    se -= 1;
+                                }
+                                let seq_len = se - cur;
+                                let name_slice = &buf[name_off..ne];
+                                let seq_slice = &buf[cur..se];
+                                let (num_key, key_off, key_len) = match mode {
+                                    SortMode::Length => (seq_len, 0, 0),
+                                    SortMode::Bases => {
+                                        (seq_slice.iter().filter(|&&b| gap_lut[b as usize] == 0).count(), 0, 0)
+                                    }
+                                    SortMode::Id => {
+                                        let id = id_parser.parse_id(name_slice);
+                                        let off = (id.as_ptr() as usize) - (buf.as_ptr() as usize);
+                                        (0, off, id.len())
+                                    }
+                                    SortMode::Name => (0, name_off, name_len),
+                                    SortMode::Seq => {
+                                        let kl = if prefix_len > 0 && seq_len > prefix_len {
+                                            prefix_len
+                                        } else {
+                                            seq_len
+                                        };
+                                        (0, cur, kl)
+                                    }
+                                };
+                                items.push(SpanItem {
+                                    name_off: name_off as u64,
+                                    name_len: name_len as u32,
+                                    seq_off: cur as u64,
+                                    seq_len: seq_len as u32,
+                                    qual_off: 0,
+                                    qual_len: 0,
+                                    key_off: key_off as u64,
+                                    key_len: key_len as u32,
+                                    num_key,
+                                });
+                                pos = next_pos;
+                            } else {
+                                let name_slice = &buf[name_off..ne];
+                                let (num_key, key_off, key_len) = match mode {
+                                    SortMode::Length | SortMode::Bases | SortMode::Seq => (0, 0, 0),
+                                    SortMode::Id => {
+                                        let id = id_parser.parse_id(name_slice);
+                                        let off = (id.as_ptr() as usize) - (buf.as_ptr() as usize);
+                                        (0, off, id.len())
+                                    }
+                                    SortMode::Name => (0, name_off, name_len),
+                                };
+                                items.push(SpanItem {
+                                    name_off: name_off as u64,
+                                    name_len: name_len as u32,
+                                    seq_off: cur as u64,
+                                    seq_len: 0,
+                                    qual_off: 0,
+                                    qual_len: 0,
+                                    key_off: key_off as u64,
+                                    key_len: key_len as u32,
+                                    num_key,
+                                });
+                                pos = cur;
+                            }
+                        }
+                    }
+                    Format::Unknown => ok = false,
+                }
+
+                if ok {
+                    let cmp = |a: &SpanItem, b: &SpanItem| -> Ordering {
+                        let ord = match mode {
+                            SortMode::Length | SortMode::Bases => a.num_key.cmp(&b.num_key),
+                            SortMode::Id | SortMode::Name if natural => natural_cmp(
+                                &buf[a.key_off as usize..a.key_off as usize + a.key_len as usize],
+                                &buf[b.key_off as usize..b.key_off as usize + b.key_len as usize],
+                            ),
+                            _ => buf[a.key_off as usize..a.key_off as usize + a.key_len as usize]
+                                .cmp(&buf[b.key_off as usize..b.key_off as usize + b.key_len as usize]),
+                        };
+                        if reverse { ord.reverse() } else { ord }
+                    };
+
+                    if threads > 1 && items.len() > 2048 {
+                        let pool = rayon::ThreadPoolBuilder::new()
+                            .num_threads(threads)
+                            .build()
+                            .map_err(|e| format!("thread pool: {}", e))?;
+                        pool.install(|| items.par_sort_by(cmp));
+                    } else {
+                        items.sort_by(cmp);
+                    }
+
+                    let mut out = OutputWriter::create(&parsed.global.out_file, parsed.global.compress_level)?;
+                    let mut out_buf = Vec::with_capacity(1024 * 1024);
+                    let is_fastq = format == Format::Fastq;
+                    for it in items {
+                        let name = &buf[it.name_off as usize..it.name_off as usize + it.name_len as usize];
+                        let seq = &buf[it.seq_off as usize..it.seq_off as usize + it.seq_len as usize];
+                        let qual = if is_fastq {
+                            Some(&buf[it.qual_off as usize..it.qual_off as usize + it.qual_len as usize])
+                        } else {
+                            None
+                        };
+                        write_record(&mut out_buf, name, seq, qual, line_width);
+                        if out_buf.len() >= 1024 * 1024 {
+                            out.write_all(&out_buf)?;
+                            out_buf.clear();
+                        }
+                    }
+                    if !out_buf.is_empty() {
+                        out.write_all(&out_buf)?;
+                    }
+                    out.finish()?;
+                    return Ok(());
+                }
             }
         }
     }

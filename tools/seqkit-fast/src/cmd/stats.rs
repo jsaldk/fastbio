@@ -1,5 +1,5 @@
 use crate::cli::{parse_args, ArgKind, FlagSpec};
-use crate::fastx::{for_each_record_in_chunk, FastxChunkReader, Format};
+use crate::fastx::{for_each_record_in_chunk, open_mmap_chunks, ChunkData, FastxChunkReader, Format, RawChunk, DEFAULT_CHUNK_BYTES};
 use crate::io::{open_input, OutputWriter};
 use crate::seq_util::{avg_qual_from_hist, fq_encoding_offset, guess_seq_type, SeqType};
 use crate::simd::count_gc_gap_default;
@@ -7,7 +7,7 @@ use crossbeam_channel::bounded;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 pub fn help_text() -> &'static str {
@@ -333,103 +333,193 @@ fn stat_one_file(path: &str, cfg: &StatsCfg, threads: usize) -> Result<FileStats
         path.to_string()
     };
 
-    let reader = open_input(path)?;
-    let mut cr = FastxChunkReader::new(reader);
     let mut total = PartialStats::new();
 
-    if threads <= 1 {
-        let mut scratch = Vec::new();
-        let mut raw_buf = Vec::with_capacity(1024 * 1024);
-        let mut qhist = QualHist4::new();
-        while let Some(chunk) = cr.next_chunk_reuse(raw_buf)? {
-            process_chunk_stats(&chunk, cfg, &mut scratch, &mut qhist, &mut total)?;
-            raw_buf = chunk.data;
-        }
-        qhist.flush_into(&mut total.qual_hist);
-    } else {
-        let cap = (threads * 2).max(4);
-        let (tx, rx) = bounded(cap);
-        let (tx_free, rx_free) = bounded::<Vec<u8>>(cap + threads + 2);
-        let cancel = AtomicBool::new(false);
-        let first_err: Mutex<Option<String>> = Mutex::new(None);
-        let partials: Mutex<Vec<(u64, PartialStats)>> = Mutex::new(Vec::new());
-
-        let set_err = |msg: String| {
-            {
+    if let Some((map, format, ranges)) = open_mmap_chunks(path, DEFAULT_CHUNK_BYTES)? {
+        if threads <= 1 || ranges.len() <= 1 {
+            let mut scratch = Vec::new();
+            let mut qhist = QualHist4::new();
+            for (id, (start, end)) in ranges.into_iter().enumerate() {
+                let chunk = RawChunk {
+                    id: id as u64,
+                    format,
+                    data: ChunkData::Mmap {
+                        map: map.clone(),
+                        start,
+                        end,
+                    },
+                };
+                process_chunk_stats(&chunk, cfg, &mut scratch, &mut qhist, &mut total)?;
+            }
+            qhist.flush_into(&mut total.qual_hist);
+        } else {
+            let next_idx = AtomicUsize::new(0);
+            let cancel = AtomicBool::new(false);
+            let first_err: Mutex<Option<String>> = Mutex::new(None);
+            let partials: Mutex<Vec<(u64, PartialStats)>> = Mutex::new(Vec::new());
+            let set_err = |msg: String| {
                 let mut g = first_err.lock().unwrap();
                 if g.is_none() {
                     *g = Some(msg);
                 }
-            }
-            cancel.store(true, Ordering::SeqCst);
-        };
-
-        std::thread::scope(|s| {
-            let cancel_r = &cancel;
-            let set_err_r = &set_err;
-            s.spawn(move || {
-                let _tx = tx;
-                loop {
-                    if cancel_r.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let reuse = rx_free.try_recv().unwrap_or_else(|_| Vec::with_capacity(1024 * 1024));
-                    match cr.next_chunk_reuse(reuse) {
-                        Ok(Some(chunk)) => {
-                            if _tx.send(chunk).is_err() {
+                cancel.store(true, Ordering::SeqCst);
+            };
+            let n_workers = threads.min(ranges.len());
+            let ranges_ref = &ranges;
+            let map_ref = &map;
+            std::thread::scope(|s| {
+                for _ in 0..n_workers {
+                    let next_ref = &next_idx;
+                    let cancel_w = &cancel;
+                    let set_err_w = &set_err;
+                    let partials_ref = &partials;
+                    s.spawn(move || {
+                        let mut scratch = Vec::new();
+                        let mut local = PartialStats::new();
+                        let mut qhist = QualHist4::new();
+                        let mut first_id = u64::MAX;
+                        loop {
+                            if cancel_w.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= ranges_ref.len() {
+                                break;
+                            }
+                            let (start, end) = ranges_ref[idx];
+                            if (idx as u64) < first_id {
+                                first_id = idx as u64;
+                            }
+                            let chunk = RawChunk {
+                                id: idx as u64,
+                                format,
+                                data: ChunkData::Mmap {
+                                    map: map_ref.clone(),
+                                    start,
+                                    end,
+                                },
+                            };
+                            if let Err(e) = process_chunk_stats(&chunk, cfg, &mut scratch, &mut qhist, &mut local) {
+                                set_err_w(e);
                                 break;
                             }
                         }
-                        Ok(None) => break,
-                        Err(e) => {
-                            set_err_r(e);
-                            break;
-                        }
-                    }
+                        qhist.flush_into(&mut local.qual_hist);
+                        partials_ref.lock().unwrap().push((first_id, local));
+                    });
                 }
             });
+            if let Some(e) = first_err.into_inner().unwrap() {
+                return Err(e);
+            }
+            let mut vec = partials.into_inner().unwrap();
+            vec.sort_by_key(|p| p.0);
+            for (_, p) in vec {
+                total.merge(p);
+            }
+        }
+    } else {
+        let reader = open_input(path)?;
+        let mut cr = FastxChunkReader::new(reader);
 
-            for _ in 0..threads {
-                let rx_w = rx.clone();
-                let tx_f = tx_free.clone();
-                let cancel_w = &cancel;
-                let set_err_w = &set_err;
-                let partials_ref = &partials;
+        if threads <= 1 {
+            let mut scratch = Vec::new();
+            let mut raw_buf = Vec::with_capacity(1024 * 1024);
+            let mut qhist = QualHist4::new();
+            while let Some(chunk) = cr.next_chunk_reuse(raw_buf)? {
+                process_chunk_stats(&chunk, cfg, &mut scratch, &mut qhist, &mut total)?;
+                raw_buf = chunk.data.into_owned_vec().unwrap_or_else(|| Vec::with_capacity(1024 * 1024));
+            }
+            qhist.flush_into(&mut total.qual_hist);
+        } else {
+            let cap = (threads * 2).max(4);
+            let (tx, rx) = bounded(cap);
+            let (tx_free, rx_free) = bounded::<Vec<u8>>(cap + threads + 2);
+            let cancel = AtomicBool::new(false);
+            let first_err: Mutex<Option<String>> = Mutex::new(None);
+            let partials: Mutex<Vec<(u64, PartialStats)>> = Mutex::new(Vec::new());
+
+            let set_err = |msg: String| {
+                {
+                    let mut g = first_err.lock().unwrap();
+                    if g.is_none() {
+                        *g = Some(msg);
+                    }
+                }
+                cancel.store(true, Ordering::SeqCst);
+            };
+
+            std::thread::scope(|s| {
+                let cancel_r = &cancel;
+                let set_err_r = &set_err;
                 s.spawn(move || {
-                    let mut scratch = Vec::new();
-                    let mut local = PartialStats::new();
-                    let mut qhist = QualHist4::new();
-                    let mut first_id = u64::MAX;
-                    while let Ok(chunk) = rx_w.recv() {
-                        if cancel_w.load(Ordering::Relaxed) {
-                            let _ = tx_f.try_send(chunk.data);
+                    let _tx = tx;
+                    loop {
+                        if cancel_r.load(Ordering::Relaxed) {
                             break;
                         }
-                        if chunk.id < first_id {
-                            first_id = chunk.id;
-                        }
-                        let res = process_chunk_stats(&chunk, cfg, &mut scratch, &mut qhist, &mut local);
-                        let _ = tx_f.try_send(chunk.data);
-                        if let Err(e) = res {
-                            set_err_w(e);
-                            break;
+                        let reuse = rx_free.try_recv().unwrap_or_else(|_| Vec::with_capacity(1024 * 1024));
+                        match cr.next_chunk_reuse(reuse) {
+                            Ok(Some(chunk)) => {
+                                if _tx.send(chunk).is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(e) => {
+                                set_err_r(e);
+                                break;
+                            }
                         }
                     }
-                    qhist.flush_into(&mut local.qual_hist);
-                    partials_ref.lock().unwrap().push((first_id, local));
                 });
-            }
-            drop(rx);
-            drop(tx_free);
-        });
 
-        if let Some(e) = first_err.into_inner().unwrap() {
-            return Err(e);
-        }
-        let mut vec = partials.into_inner().unwrap();
-        vec.sort_by_key(|p| p.0);
-        for (_, p) in vec {
-            total.merge(p);
+                for _ in 0..threads {
+                    let rx_w = rx.clone();
+                    let tx_f = tx_free.clone();
+                    let cancel_w = &cancel;
+                    let set_err_w = &set_err;
+                    let partials_ref = &partials;
+                    s.spawn(move || {
+                        let mut scratch = Vec::new();
+                        let mut local = PartialStats::new();
+                        let mut qhist = QualHist4::new();
+                        let mut first_id = u64::MAX;
+                        while let Ok(chunk) = rx_w.recv() {
+                            if cancel_w.load(Ordering::Relaxed) {
+                                if let Some(v) = chunk.data.into_owned_vec() {
+                                    let _ = tx_f.try_send(v);
+                                }
+                                break;
+                            }
+                            if chunk.id < first_id {
+                                first_id = chunk.id;
+                            }
+                            let res = process_chunk_stats(&chunk, cfg, &mut scratch, &mut qhist, &mut local);
+                            if let Some(v) = chunk.data.into_owned_vec() {
+                                let _ = tx_f.try_send(v);
+                            }
+                            if let Err(e) = res {
+                                set_err_w(e);
+                                break;
+                            }
+                        }
+                        qhist.flush_into(&mut local.qual_hist);
+                        partials_ref.lock().unwrap().push((first_id, local));
+                    });
+                }
+                drop(rx);
+                drop(tx_free);
+            });
+
+            if let Some(e) = first_err.into_inner().unwrap() {
+                return Err(e);
+            }
+            let mut vec = partials.into_inner().unwrap();
+            vec.sort_by_key(|p| p.0);
+            for (_, p) in vec {
+                total.merge(p);
+            }
         }
     }
 

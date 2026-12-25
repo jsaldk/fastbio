@@ -18,6 +18,7 @@ Flags:\n\
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn record_key(
     by_seq: bool,
     by_name: bool,

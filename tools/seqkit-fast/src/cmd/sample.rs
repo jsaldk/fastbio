@@ -1,5 +1,5 @@
 use crate::cli::{parse_args, ArgKind, FlagSpec};
-use crate::fastx::{for_each_record, write_record, Record};
+use crate::fastx::{for_each_record, for_each_record_in_chunk, open_mmap_chunks, write_record, ChunkData, FastxChunkReader, RawChunk, Record, DEFAULT_CHUNK_BYTES};
 use crate::io::{open_input, OutputWriter};
 
 pub fn help_text() -> &'static str {
@@ -79,18 +79,48 @@ pub fn run(args: &[String]) -> Result<(), String> {
         if !(0.0..=1.0).contains(&p) {
             return Err(format!("proportion must be in [0, 1], got {}", p));
         }
+        let mut scratch = Vec::new();
         for path in &files {
-            let reader = open_input(path)?;
-            for_each_record(reader, |rec| {
-                if rng.next_f64() < p {
-                    write_record(&mut out_buf, rec.name, rec.seq, rec.qual, line_width);
-                    if out_buf.len() >= 256 * 1024 {
-                        out.write_all(&out_buf)?;
-                        out_buf.clear();
-                    }
+            if let Some((map, format, ranges)) = open_mmap_chunks(path, DEFAULT_CHUNK_BYTES)? {
+                for (id, (st, en)) in ranges.into_iter().enumerate() {
+                    let chunk = RawChunk {
+                        id: id as u64,
+                        format,
+                        data: ChunkData::Mmap {
+                            map: map.clone(),
+                            start: st,
+                            end: en,
+                        },
+                    };
+                    for_each_record_in_chunk(&chunk, &mut scratch, |rec| {
+                        if rng.next_f64() < p {
+                            write_record(&mut out_buf, rec.name, rec.seq, rec.qual, line_width);
+                            if out_buf.len() >= 256 * 1024 {
+                                out.write_all(&out_buf)?;
+                                out_buf.clear();
+                            }
+                        }
+                        Ok(())
+                    })?;
                 }
-                Ok(())
-            })?;
+                continue;
+            }
+            let reader = open_input(path)?;
+            let mut cr = FastxChunkReader::new(reader);
+            let mut raw_buf = Vec::with_capacity(1024 * 1024);
+            while let Some(chunk) = cr.next_chunk_reuse(raw_buf)? {
+                for_each_record_in_chunk(&chunk, &mut scratch, |rec| {
+                    if rng.next_f64() < p {
+                        write_record(&mut out_buf, rec.name, rec.seq, rec.qual, line_width);
+                        if out_buf.len() >= 256 * 1024 {
+                            out.write_all(&out_buf)?;
+                            out_buf.clear();
+                        }
+                    }
+                    Ok(())
+                })?;
+                raw_buf = chunk.data.into_owned_vec().unwrap_or_else(|| Vec::with_capacity(1024 * 1024));
+            }
         }
         if !out_buf.is_empty() {
             out.write_all(&out_buf)?;

@@ -4,7 +4,7 @@ use flate2::Compression;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 
-const IO_BUF_SIZE: usize = 256 * 1024;
+const IO_BUF_SIZE: usize = 1024 * 1024;
 
 pub fn compression_level(level: i32) -> Compression {
     let lv = if level < 0 { 5 } else { level.clamp(0, 9) as u32 };

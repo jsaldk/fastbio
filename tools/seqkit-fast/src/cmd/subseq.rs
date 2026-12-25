@@ -135,6 +135,7 @@ fn parse_gtf(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn write_interval_reuse(
     out_buf: &mut Vec<u8>,
     seq: &[u8],

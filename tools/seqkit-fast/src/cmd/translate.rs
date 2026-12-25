@@ -35,6 +35,7 @@ struct TranslateState {
     guess_len: usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn translate_slice(
     code: &GeneticCode,
     seq: &[u8],
@@ -51,8 +52,37 @@ fn translate_slice(
     }
     let s = &seq[offset..];
     let n_codons = s.len() / 3;
-    out_aa.reserve(n_codons);
     let mut at_orf_start = true;
+    if !init_as_m && !clean && !trim {
+        out_aa.resize(n_codons, 0);
+        let dst = out_aa.as_mut_slice();
+        if allow_unknown {
+            let mut i = 0usize;
+            for slot in dst.iter_mut() {
+                *slot = code.translate_codon(s[i], s[i + 1], s[i + 2]).unwrap_or(b'X');
+                i += 3;
+            }
+        } else {
+            let mut i = 0usize;
+            for slot in dst.iter_mut() {
+                let b0 = s[i];
+                let b1 = s[i + 1];
+                let b2 = s[i + 2];
+                *slot = match code.translate_codon(b0, b1, b2) {
+                    Ok(a) => a,
+                    Err(()) => {
+                        return Err(format!(
+                            "unknown codon: {}{}{}",
+                            b0 as char, b1 as char, b2 as char
+                        ));
+                    }
+                };
+                i += 3;
+            }
+        }
+        return Ok(());
+    }
+    out_aa.reserve(n_codons);
     for c in 0..n_codons {
         let i = c * 3;
         let b0 = s[i];

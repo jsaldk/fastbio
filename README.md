@@ -653,9 +653,9 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>EXACT · <code>--kth 0.0</code> fixed · <code>#11B</code> exact</sub></td>
     </tr>
     <tr>
-      <td><b><a href="tools/seqkit-fast/README.md">seqkit-fast</a></b><br><sub>SeqKit v2.8.0 (16 tools, v0.2.0) · <a href="https://github.com/shenwei356/seqkit">Code</a> · <a href="https://doi.org/10.1002/imt2.191">Paper</a></sub></td>
+      <td><b><a href="tools/seqkit-fast/README.md">seqkit-fast</a></b><br><sub>SeqKit v2.8.0 (16 tools, v0.3.0) · <a href="https://github.com/shenwei356/seqkit">Code</a> · <a href="https://doi.org/10.1002/imt2.191">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-4-8-37-8x.svg" alt="4.8-37.8x"><br><sub>37.8× <code>translate</code> · +1.76× <code>rmdup</code> · +1.67× <code>grep</code> (v0.2)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-4-8-37-8x.svg" alt="4.8-37.8x"><br><sub>157× <code>translate</code> · 45.7× <code>rmdup</code> · 43.0× <code>grep</code> (v0.3.0: 2.90× <code>sort</code>, 2.67× <code>stats</code> 16t vs v0.2.0)</sub></td>
       <td><sub>15.8s → <b>0.42s</b> (<code>translate</code>) · 3.71s → <b>0.24s</b> (<code>grep -s</code>)</sub></td>
       <td><sub>114M → <b>6.0M</b> (<code>grep -s</code>, −19×) · 50M → <b>6M</b> (1t, 0 VRAM)</sub></td>
       <td><sub>100% byte-exact <code>cmp</code> (64/67 verified, 1t=16t)</sub></td>

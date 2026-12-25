@@ -1,5 +1,5 @@
 use crate::cli::{parse_args, ArgKind, FlagSpec};
-use crate::fastx::{for_each_record_in_chunk, write_record, FastxChunkReader};
+use crate::fastx::{for_each_record_in_chunk, open_mmap_chunks, write_record, ChunkData, FastxChunkReader, RawChunk, DEFAULT_CHUNK_BYTES};
 use crate::io::{open_input, OutputWriter};
 use crate::pipeline::run_parallel_files;
 use crate::seq_util::{degenerate_to_regex, iupac_mask, parse_region_str, resolve_region, IdParser};
@@ -391,9 +391,31 @@ pub fn run(args: &[String]) -> Result<(), String> {
             let mut tmp = Vec::new();
             let mut cnt = 0u64;
             for path in &files {
+                if let Some((map, format, ranges)) = open_mmap_chunks(path, DEFAULT_CHUNK_BYTES)? {
+                    for (id, (st, en)) in ranges.into_iter().enumerate() {
+                        let chunk = RawChunk {
+                            id: id as u64,
+                            format,
+                            data: ChunkData::Mmap {
+                                map: map.clone(),
+                                start: st,
+                                end: en,
+                            },
+                        };
+                        for_each_record_in_chunk(&chunk, &mut scratch, |rec| {
+                            let m = record_matches(&state, rec.name, rec.seq, &mut tmp);
+                            if m ^ state.invert {
+                                cnt += 1;
+                            }
+                            Ok(())
+                        })?;
+                    }
+                    continue;
+                }
                 let reader = open_input(path)?;
                 let mut cr = FastxChunkReader::new(reader);
-                while let Some(chunk) = cr.next_chunk()? {
+                let mut raw_buf = Vec::with_capacity(1024 * 1024);
+                while let Some(chunk) = cr.next_chunk_reuse(raw_buf)? {
                     for_each_record_in_chunk(&chunk, &mut scratch, |rec| {
                         let m = record_matches(&state, rec.name, rec.seq, &mut tmp);
                         if m ^ state.invert {
@@ -401,12 +423,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
                         }
                         Ok(())
                     })?;
+                    raw_buf = chunk.data.into_owned_vec().unwrap_or_else(|| Vec::with_capacity(1024 * 1024));
                 }
             }
             total.store(cnt, Ordering::Relaxed);
         } else {
             let cap = (threads * 2).max(4);
-            let (tx, rx) = bounded(cap);
+            let (tx, rx) = bounded::<RawChunk>(cap);
+            let (tx_free, rx_free) = bounded::<Vec<u8>>(cap + threads + 2);
             let cancel = AtomicBool::new(false);
             let first_err: Mutex<Option<String>> = Mutex::new(None);
             let set_err = |msg: String| {
@@ -422,9 +446,38 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 let files_ref = &files;
                 s.spawn(move || {
                     let _tx = tx;
+                    let mut gid = 0u64;
                     'outer: for path in files_ref {
                         if cancel_r.load(Ordering::Relaxed) {
                             break;
+                        }
+                        match open_mmap_chunks(path, DEFAULT_CHUNK_BYTES) {
+                            Ok(Some((map, format, ranges))) => {
+                                for (st, en) in ranges {
+                                    if cancel_r.load(Ordering::Relaxed) {
+                                        break 'outer;
+                                    }
+                                    let chunk = RawChunk {
+                                        id: gid,
+                                        format,
+                                        data: ChunkData::Mmap {
+                                            map: map.clone(),
+                                            start: st,
+                                            end: en,
+                                        },
+                                    };
+                                    gid += 1;
+                                    if _tx.send(chunk).is_err() {
+                                        break 'outer;
+                                    }
+                                }
+                                continue;
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                set_err_r(e);
+                                break;
+                            }
                         }
                         let reader = match open_input(path) {
                             Ok(r) => r,
@@ -438,8 +491,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
                             if cancel_r.load(Ordering::Relaxed) {
                                 break 'outer;
                             }
-                            match cr.next_chunk() {
-                                Ok(Some(chunk)) => {
+                            let reuse = rx_free.try_recv().unwrap_or_else(|_| Vec::with_capacity(1024 * 1024));
+                            match cr.next_chunk_reuse(reuse) {
+                                Ok(Some(mut chunk)) => {
+                                    chunk.id = gid;
+                                    gid += 1;
                                     if _tx.send(chunk).is_err() {
                                         break 'outer;
                                     }
@@ -456,6 +512,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
                 for _ in 0..threads {
                     let rx_w = rx.clone();
+                    let tx_f = tx_free.clone();
                     let cancel_w = &cancel;
                     let set_err_w = &set_err;
                     let st_ref = &state;
@@ -466,15 +523,22 @@ pub fn run(args: &[String]) -> Result<(), String> {
                         let mut local = 0u64;
                         while let Ok(chunk) = rx_w.recv() {
                             if cancel_w.load(Ordering::Relaxed) {
+                                if let Some(v) = chunk.data.into_owned_vec() {
+                                    let _ = tx_f.try_send(v);
+                                }
                                 break;
                             }
-                            if let Err(e) = for_each_record_in_chunk(&chunk, &mut scratch, |rec| {
+                            let res = for_each_record_in_chunk(&chunk, &mut scratch, |rec| {
                                 let m = record_matches(st_ref, rec.name, rec.seq, &mut tmp);
                                 if m ^ st_ref.invert {
                                     local += 1;
                                 }
                                 Ok(())
-                            }) {
+                            });
+                            if let Some(v) = chunk.data.into_owned_vec() {
+                                let _ = tx_f.try_send(v);
+                            }
+                            if let Err(e) = res {
                                 set_err_w(e);
                                 break;
                             }
@@ -483,6 +547,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     });
                 }
                 drop(rx);
+                drop(tx_free);
             });
             if let Some(e) = first_err.into_inner().unwrap() {
                 return Err(e);

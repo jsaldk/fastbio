@@ -1,5 +1,9 @@
 use memchr::{memchr, memmem};
+use memmap2::{Mmap, MmapOptions};
+use std::fs::File;
 use std::io::Read;
+use std::ops::Deref;
+use std::sync::Arc;
 
 pub const DEFAULT_CHUNK_BYTES: usize = 1024 * 1024;
 const READ_BUF_BYTES: usize = 512 * 1024;
@@ -25,19 +29,153 @@ pub struct RecordRef<'a> {
     pub qual: Option<&'a [u8]>,
 }
 
+pub enum ChunkData {
+    Owned(Vec<u8>),
+    Mmap {
+        map: Arc<Mmap>,
+        start: usize,
+        end: usize,
+    },
+}
+
+impl ChunkData {
+    #[inline(always)]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            ChunkData::Owned(v) => v.as_slice(),
+            ChunkData::Mmap { map, start, end } => &map[*start..*end],
+        }
+    }
+
+    #[inline(always)]
+    pub fn into_owned_vec(self) -> Option<Vec<u8>> {
+        match self {
+            ChunkData::Owned(v) => Some(v),
+            ChunkData::Mmap { .. } => None,
+        }
+    }
+}
+
+impl Deref for ChunkData {
+    type Target = [u8];
+
+    #[inline(always)]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
 pub struct RawChunk {
     pub id: u64,
     pub format: Format,
-    pub data: Vec<u8>,
+    pub data: ChunkData,
 }
 
-#[inline]
+#[inline(always)]
 fn strip_cr(s: &[u8]) -> &[u8] {
     if let Some(&b'\r') = s.last() {
         &s[..s.len() - 1]
     } else {
         s
     }
+}
+
+pub type MmapChunks = (Arc<Mmap>, Format, Vec<(usize, usize)>);
+
+/// Try to memory-map a plain regular non-gzip file and precompute safe chunk ranges.
+/// Returns Ok(None) for stdin, gzip files, small files, non-regular files, or ambiguous boundaries
+/// so callers seamlessly fall back to streaming `FastxChunkReader`.
+pub fn open_mmap_chunks(
+    path: &str,
+    target_chunk_bytes: usize,
+) -> Result<Option<MmapChunks>, String> {
+    if path == "-" {
+        return Ok(None);
+    }
+    let f = File::open(path).map_err(|e| format!("open {}: {}", path, e))?;
+    let meta = f.metadata().map_err(|e| format!("stat {}: {}", path, e))?;
+    if !meta.is_file() || meta.len() < 64 * 1024 {
+        return Ok(None);
+    }
+    // SAFETY: read-only mapping of an immutable regular input file for the duration of the command.
+    let map = match unsafe { MmapOptions::new().map(&f) } {
+        Ok(m) => m,
+        Err(_) => return Ok(None),
+    };
+    let buf: &[u8] = &map;
+    if buf.len() >= 2 && buf[0] == 0x1f && buf[1] == 0x8b {
+        return Ok(None);
+    }
+    let mut pos = 0usize;
+    while pos < buf.len() && matches!(buf[pos], b'\n' | b'\r' | b' ' | b'\t') {
+        pos += 1;
+    }
+    if pos >= buf.len() {
+        return Ok(None);
+    }
+    let format = match buf[pos] {
+        b'>' => Format::Fasta,
+        b'@' => Format::Fastq,
+        _ => return Ok(None),
+    };
+
+    let mut ranges = Vec::with_capacity(buf.len() / target_chunk_bytes + 2);
+    match format {
+        Format::Fastq => {
+            while pos < buf.len() {
+                while pos < buf.len() && (buf[pos] == b'\n' || buf[pos] == b'\r') {
+                    pos += 1;
+                }
+                if pos >= buf.len() {
+                    break;
+                }
+                if buf[pos] != b'@' {
+                    return Ok(None);
+                }
+                let cut = match FastxChunkReader::<&[u8]>::fast_fastq_cut(
+                    buf,
+                    pos,
+                    target_chunk_bytes,
+                    true,
+                ) {
+                    Some(c) if c > pos => c,
+                    _ => return Ok(None),
+                };
+                ranges.push((pos, cut));
+                pos = cut;
+            }
+        }
+        Format::Fasta => {
+            while pos < buf.len() {
+                while pos < buf.len() && (buf[pos] == b'\n' || buf[pos] == b'\r') {
+                    pos += 1;
+                }
+                if pos >= buf.len() {
+                    break;
+                }
+                if buf[pos] != b'>' {
+                    return Ok(None);
+                }
+                let cut = if buf.len() - pos <= target_chunk_bytes {
+                    buf.len()
+                } else {
+                    let search_from = pos + target_chunk_bytes;
+                    match memmem::find(&buf[search_from..], b"\n>") {
+                        Some(rel) => search_from + rel + 1,
+                        None => buf.len(),
+                    }
+                };
+                ranges.push((pos, cut));
+                pos = cut;
+            }
+        }
+        Format::Unknown => return Ok(None),
+    }
+
+    if ranges.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((Arc::new(map), format, ranges)))
 }
 
 /// Unconditional memchr(b'\n') streaming chunk reader for FASTA and FASTQ.
@@ -194,7 +332,7 @@ impl<R: Read> FastxChunkReader<R> {
     /// Avoids scanning every record on the single reader thread while workers still
     /// strictly validate every single record. Falls back to sequential scan on any ambiguity.
     #[inline]
-    fn fast_fastq_cut(buf: &[u8], start: usize, target_chunk_bytes: usize, eof: bool) -> Option<usize> {
+    pub(crate) fn fast_fastq_cut(buf: &[u8], start: usize, target_chunk_bytes: usize, eof: bool) -> Option<usize> {
         let avail = buf.len() - start;
         if avail < target_chunk_bytes {
             if eof && avail > 0 {
@@ -267,7 +405,7 @@ impl<R: Read> FastxChunkReader<R> {
                     return Ok(Some(RawChunk {
                         id,
                         format: Format::Fastq,
-                        data: reuse,
+                        data: ChunkData::Owned(reuse),
                     }));
                 }
             }
@@ -412,7 +550,7 @@ impl<R: Read> FastxChunkReader<R> {
         Ok(Some(RawChunk {
             id,
             format: Format::Fastq,
-            data: reuse,
+            data: ChunkData::Owned(reuse),
         }))
     }
 
@@ -473,7 +611,7 @@ impl<R: Read> FastxChunkReader<R> {
         Ok(Some(RawChunk {
             id,
             format: Format::Fasta,
-            data: reuse,
+            data: ChunkData::Owned(reuse),
         }))
     }
 }
@@ -488,7 +626,7 @@ pub fn for_each_record_span_in_chunk<F>(
 where
     F: FnMut(usize, usize, RecordRef<'_>) -> Result<(), String>,
 {
-    let data = &chunk.data;
+    let data = chunk.data.as_slice();
     match chunk.format {
         Format::Fastq => {
             let mut pos = 0;
@@ -557,7 +695,7 @@ pub fn for_each_record_in_chunk<F>(
 where
     F: FnMut(RecordRef<'_>) -> Result<(), String>,
 {
-    let data = &chunk.data;
+    let data = chunk.data.as_slice();
     match chunk.format {
         Format::Fastq => {
             let mut pos = 0;
