@@ -42,6 +42,7 @@ impl PartialOrd for HeapFrag {
 /// Exact incremental consistency graph maintaining strict transitive closure bounds:
 /// - `pred[s][t][p]` = largest position `q` in sequence `t` such that `(t, q) < (s, p)` (or -1).
 /// - `succ[s][t][p]` = smallest position `q` in sequence `t` such that `(s, p) < (t, q)` (or `L_t`).
+///
 /// Stored in `(s, t, p)` layout in compact `i16` (supporting sequences up to 32,760 residues,
 /// halving L3 cache bandwidth vs `i32`).
 struct ConsistencyGraph {
@@ -515,6 +516,7 @@ impl ConsistencyGraph {
 }
 
 /// Assemble a consistent multiple sequence alignment from weighted fragments.
+#[allow(clippy::too_many_arguments)]
 pub fn assemble_msa(
     raw_seqs: &[Vec<u8>],
     encoded_seqs: &[Vec<u8>],
@@ -700,7 +702,7 @@ pub fn assemble_msa(
     let mut node_key: Vec<(u32, u32)> = Vec::new();
 
     let mut res_node = vec![0u32; total_res];
-    for r_idx in 0..total_res {
+    for (r_idx, slot) in res_node.iter_mut().enumerate() {
         let root = graph.find(r_idx as u32) as usize;
         let nid = if root_to_node[root] == u32::MAX {
             let id = node_size.len() as u32;
@@ -716,15 +718,14 @@ pub fn assemble_msa(
             }
             id
         };
-        res_node[r_idx] = nid;
+        *slot = nid;
     }
 
     let n_nodes = node_size.len();
     let mut adj: Vec<Vec<u32>> = vec![Vec::new(); n_nodes];
     let mut indeg = vec![0u32; n_nodes];
-    for s in 0..n_seqs {
+    for (s, &ls) in seq_lens.iter().enumerate() {
         let off = graph.seq_offs[s];
-        let ls = seq_lens[s];
         for p in 0..ls.saturating_sub(1) {
             let u = res_node[off + p] as usize;
             let v = res_node[off + p + 1];

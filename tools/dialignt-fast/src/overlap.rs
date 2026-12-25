@@ -67,7 +67,7 @@ pub fn compute_overlap_weights(
     }
 
     let n_workers = threads.max(1).min(frags.len().max(1));
-    let chunk_size = (frags.len() + n_workers - 1) / n_workers;
+    let chunk_size = frags.len().div_ceil(n_workers);
 
     let per_seq_ref = &per_seq;
     let max_end_ref = &max_end_prefix;
@@ -152,6 +152,7 @@ fn accumulate_side_overlap(
     let is_dna_id = smat.is_dna_identity;
     let mat = &smat.mat_32x32;
     let max_frag = probs.max_frag_len;
+    let row_log_f = &pair_log_f[partner_seq * n_seqs..];
     let mut sum_bonus = 0i64;
 
     for r in &list[lo..hi] {
@@ -170,25 +171,20 @@ fn accumulate_side_overlap(
         let ov_len = (ov_hi - ov_lo) as usize;
         let p_off = (partner_start + (ov_lo - anchor_start)) as usize;
         let o_off = (r.other_start + (ov_lo - r.start)) as usize;
-        let seq_o = &encoded_seqs[other];
+        let sp = &seq_p[p_off..p_off + ov_len];
+        let so = &encoded_seqs[other][o_off..o_off + ov_len];
 
         let mut raw_score = 0i32;
         if is_dna_id {
-            for k in 0..ov_len {
-                let ca = seq_p[p_off + k];
-                let cb = seq_o[o_off + k];
-                if ca == cb && ca < 4 {
-                    raw_score += 1;
-                }
+            for (&ca, &cb) in sp.iter().zip(so.iter()) {
+                raw_score += ((ca == cb) & (ca < 4)) as i32;
             }
         } else {
-            for k in 0..ov_len {
-                let ca = seq_p[p_off + k] as usize;
-                let cb = seq_o[o_off + k] as usize;
-                raw_score += mat[(ca << 5) | cb] as i32;
+            for (&ca, &cb) in sp.iter().zip(so.iter()) {
+                raw_score += mat[((ca as usize) << 5) | (cb as usize)] as i32;
             }
         }
-        let log_f = pair_log_f[partner_seq * n_seqs + other];
+        let log_f = row_log_f[other];
         let eval_len = ov_len.min(max_frag);
         let w = probs.weight_q16(eval_len, raw_score, log_f);
         if w > 0 {

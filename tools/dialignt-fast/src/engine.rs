@@ -173,16 +173,7 @@ pub fn run(cfg: &Config) -> Result<(), String> {
     }
 
     let is_dna = cfg.seq_mode == SeqMode::Dna;
-    let low_win_max = match cfg.low_win_max {
-        Some(v) => v,
-        None => {
-            if is_dna {
-                4
-            } else {
-                4
-            }
-        }
-    };
+    let low_win_max = cfg.low_win_max.unwrap_or(4);
     let min_win_sum = if is_dna {
         match cfg.min_win_avg {
             Some(avg) => ((low_win_max as f64) * avg).round() as i32,
@@ -339,6 +330,60 @@ pub fn run(cfg: &Config) -> Result<(), String> {
     Ok(())
 }
 
+struct MinScoreCache {
+    entries: Vec<(i32, Vec<i32>)>,
+    next_evict: usize,
+}
+
+impl MinScoreCache {
+    fn new() -> Self {
+        Self {
+            entries: Vec::with_capacity(16),
+            next_evict: 0,
+        }
+    }
+
+    #[inline]
+    fn get_or_compute(
+        &mut self,
+        probs: &ProbTables,
+        min_frag_len: usize,
+        max_single_score: i32,
+        log_f: i32,
+        r_thresh_q16: i32,
+    ) -> &[i32] {
+        for i in 0..self.entries.len() {
+            if self.entries[i].0 == log_f {
+                return &self.entries[i].1;
+            }
+        }
+        if self.entries.len() < 16 {
+            let mut v = Vec::new();
+            probs.compute_min_score_for_len_into(
+                min_frag_len,
+                max_single_score,
+                log_f,
+                r_thresh_q16,
+                &mut v,
+            );
+            self.entries.push((log_f, v));
+            return &self.entries.last().unwrap().1;
+        }
+        let slot = self.next_evict;
+        self.next_evict = (self.next_evict + 1) & 15;
+        let entry = &mut self.entries[slot];
+        entry.0 = log_f;
+        probs.compute_min_score_for_len_into(
+            min_frag_len,
+            max_single_score,
+            log_f,
+            r_thresh_q16,
+            &mut entry.1,
+        );
+        &entry.1
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_stage1_cpu(
     simd_code: i32,
@@ -362,29 +407,26 @@ fn run_stage1_cpu(
         let mut scratch = PairScanScratch::new(max_seq_len);
         let mut chain_ws = ChainWorkspace::new(max_seq_len);
         let mut out = Vec::with_capacity(pairs.len() * 12);
-        let mut cached_log_f = i32::MIN;
-        let mut min_score_len = Vec::new();
+        let mut ms_cache = MinScoreCache::new();
 
         for &(si, sj) in pairs {
             let sa = &encoded_seqs[si as usize];
             let sb = &encoded_seqs[sj as usize];
             let log_f = pair_log_f_q16(sa.len(), sb.len());
-            if log_f != cached_log_f {
-                min_score_len = probs.compute_min_score_for_len(
-                    min_frag_len,
-                    smat.max_single_score,
-                    log_f,
-                    r_thresh_q16,
-                );
-                cached_log_f = log_f;
-            }
+            let min_score_len = ms_cache.get_or_compute(
+                probs,
+                min_frag_len,
+                smat.max_single_score,
+                log_f,
+                r_thresh_q16,
+            );
             let raw = scan_pair_cpu(
                 simd_code,
                 sa,
                 sb,
                 smat,
                 probs,
-                &min_score_len,
+                min_score_len,
                 min_frag_len,
                 log_f,
                 r_thresh_q16,
@@ -397,24 +439,24 @@ fn run_stage1_cpu(
         return out;
     }
 
-    // Dynamic chunked work-stealing across `n_workers` with deterministic merge by pair index
+    // Dynamic chunked work-stealing across `n_workers` writing directly into chunk-indexed slots
+    // (zero per-pair heap allocations and zero final sort).
     let next_chunk = AtomicUsize::new(0);
     let chunk_size = (pairs.len() / (n_workers * 8)).clamp(1, 32);
-    let mut worker_buckets: Vec<Vec<(usize, Vec<PairFrag>)>> = (0..n_workers)
-        .map(|_| Vec::new())
-        .collect();
     let n_pairs = pairs.len();
-    let total_chunks = (n_pairs + chunk_size - 1) / chunk_size;
+    let total_chunks = n_pairs.div_ceil(chunk_size);
+    let chunk_slots: Vec<std::sync::Mutex<Vec<PairFrag>>> =
+        (0..total_chunks).map(|_| std::sync::Mutex::new(Vec::new())).collect();
 
     std::thread::scope(|scope| {
-        for bucket in &mut worker_buckets {
+        for _ in 0..n_workers {
             let next_ref = &next_chunk;
+            let slots_ref = &chunk_slots;
             scope.spawn(move || {
                 let mut scratch = PairScanScratch::new(max_seq_len);
                 let mut chain_ws = ChainWorkspace::new(max_seq_len);
-                let mut cached_log_f = i32::MIN;
-                let mut min_score_len = Vec::new();
-                let mut local = Vec::with_capacity(64);
+                let mut ms_cache = MinScoreCache::new();
+                let mut local = Vec::with_capacity(chunk_size * 12);
 
                 loop {
                     let cid = next_ref.fetch_add(1, Ordering::Relaxed);
@@ -423,27 +465,25 @@ fn run_stage1_cpu(
                     }
                     let lo = cid * chunk_size;
                     let hi = (lo + chunk_size).min(n_pairs);
-                    for p_idx in lo..hi {
-                        let (si, sj) = pairs[p_idx];
+                    local.clear();
+                    for &(si, sj) in &pairs[lo..hi] {
                         let sa = &encoded_seqs[si as usize];
                         let sb = &encoded_seqs[sj as usize];
                         let log_f = pair_log_f_q16(sa.len(), sb.len());
-                        if log_f != cached_log_f {
-                            min_score_len = probs.compute_min_score_for_len(
-                                min_frag_len,
-                                smat.max_single_score,
-                                log_f,
-                                r_thresh_q16,
-                            );
-                            cached_log_f = log_f;
-                        }
+                        let min_score_len = ms_cache.get_or_compute(
+                            probs,
+                            min_frag_len,
+                            smat.max_single_score,
+                            log_f,
+                            r_thresh_q16,
+                        );
                         let raw = scan_pair_cpu(
                             simd_code,
                             sa,
                             sb,
                             smat,
                             probs,
-                            &min_score_len,
+                            min_score_len,
                             min_frag_len,
                             log_f,
                             r_thresh_q16,
@@ -451,26 +491,27 @@ fn run_stage1_cpu(
                             min_win_sum,
                             &mut scratch,
                         );
-                        local.clear();
                         chain_ws.chain_pair(si, sj, sb.len(), raw, &mut local);
-                        if !local.is_empty() {
-                            bucket.push((p_idx, std::mem::take(&mut local)));
-                        }
+                    }
+                    if !local.is_empty() {
+                        let mut dst = slots_ref[cid].lock().unwrap();
+                        std::mem::swap(&mut *dst, &mut local);
                     }
                 }
             });
         }
     });
 
-    // Deterministic merge in canonical pair index order
-    let mut ordered: Vec<(usize, Vec<PairFrag>)> = Vec::with_capacity(n_pairs);
-    for b in worker_buckets {
-        ordered.extend(b);
+    // Deterministic flatten in canonical chunk order
+    let mut total_frags = 0usize;
+    let mut chunks: Vec<Vec<PairFrag>> = Vec::with_capacity(total_chunks);
+    for m in chunk_slots {
+        let v = m.into_inner().unwrap();
+        total_frags += v.len();
+        chunks.push(v);
     }
-    ordered.sort_unstable_by_key(|(idx, _)| *idx);
-    let total_frags: usize = ordered.iter().map(|(_, v)| v.len()).sum();
     let mut out = Vec::with_capacity(total_frags);
-    for (_, v) in ordered {
+    for v in chunks {
         out.extend(v);
     }
     out
@@ -603,7 +644,7 @@ fn run_stage1_gpu(
             }
         } else {
             let w_cnt = n_workers.min(b_len);
-            let per_w = (b_len + w_cnt - 1) / w_cnt;
+            let per_w = b_len.div_ceil(w_cnt);
             let mut partials: Vec<Vec<PairFrag>> = vec![Vec::new(); w_cnt];
             let out_frags_ref = &out_frags;
             let out_counts_ref = &out_counts;

@@ -1079,7 +1079,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/dialignt-fast/README.md">dialignt-fast</a></b><br><sub>DIALIGN-T v0.2.2 (segment-based protein &amp; DNA <code>-D</code> MSA) · <a href="https://dialign-tx.gobics.de/">Code</a> · <a href="https://doi.org/10.1186/1748-7188-3-6">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-71-7-107-5x.svg" alt="71.7-107.5x"><br><sub>107.5× <code>dna_50</code> · 86.9× <code>dna_100</code> · 79.8× <code>dhfr_50</code> · 71.7× <code>dhfr_200</code> (16t, default CPU)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-71-7-107-5x.svg" alt="71.7-107.5x"><br><sub>107.5× <code>dna_50</code> · 86.9× <code>dna_100</code> · 79.8× <code>dhfr_50</code> · 71.7× <code>dhfr_200</code> (16t, default CPU) · v0.2.0: 1.50× prot S1 (1t–16t) · 1.51× prot_200 (8t) vs v0.1.0</sub></td>
       <td><sub>11.82s → <b>0.11s</b> (<code>dna_50</code>) · 51.98s → <b>0.73s</b> (<code>dhfr_200</code>)</sub></td>
       <td><sub>11M → <b>8M</b> RAM (0 VRAM)</sub></td>
       <td><sub>SP 0.97–1.02× (beats stock 7/9) · 96–98% F1</sub></td>

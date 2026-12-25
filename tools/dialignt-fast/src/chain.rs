@@ -17,7 +17,8 @@ pub struct PairFrag {
 
 pub struct ChainWorkspace {
     sorted: Vec<RawFrag>,
-    events: Vec<(u32, u8, u32)>, // (x_coord, kind: 0=insert 1=query, frag_idx)
+    // Packed event: (x_coord << 33) | (kind << 32) | frag_idx, where kind 0=insert, 1=query.
+    events: Vec<u64>,
     bit_val: Vec<i64>,
     bit_idx: Vec<i32>,
     dp: Vec<i64>,
@@ -64,11 +65,12 @@ impl ChainWorkspace {
         self.events.clear();
         self.events.reserve(f_len * 2);
         for (idx, f) in self.sorted.iter().enumerate() {
-            let a0 = f.pos_a as u32;
-            let a1 = a0 + f.len as u32;
+            let a0 = f.pos_a as u64;
+            let a1 = a0 + f.len as u64;
+            let u = idx as u64;
             // kind=0 (insert at a_end) sorts BEFORE kind=1 (query at a_start) at equal x
-            self.events.push((a1, 0, idx as u32));
-            self.events.push((a0, 1, idx as u32));
+            self.events.push((a1 << 33) | u);
+            self.events.push((a0 << 33) | (1u64 << 32) | u);
         }
         self.events.sort_unstable();
 
@@ -89,8 +91,9 @@ impl ChainWorkspace {
         let mut best_total = 0i64;
         let mut best_last = -1i32;
 
-        for &(_x, kind, uidx) in &self.events {
-            let idx = uidx as usize;
+        for &ev in &self.events {
+            let kind = (ev >> 32) & 1;
+            let idx = (ev & 0xffff_ffff) as usize;
             let f = self.sorted[idx];
             if kind == 1 {
                 // Query max dp over b_end <= f.pos_b (1-based index: pos_b + 1)

@@ -78,11 +78,11 @@ impl ScoreMatrix {
                     toks.len()
                 ));
             }
-            for offset in 0..need {
+            for (offset, tok) in toks.iter().enumerate().take(need) {
                 let col_idx = row_idx + offset;
-                let v = toks[offset]
+                let v = tok
                     .parse::<i32>()
-                    .map_err(|_| format!("invalid score '{}' at row {row_idx}", toks[offset]))?
+                    .map_err(|_| format!("invalid score '{tok}' at row {row_idx}"))?
                     + score_add;
                 let clamped = v.clamp(0, 255) as u8;
                 mat_32x32[(row_idx << 5) | col_idx] = clamped;
@@ -264,9 +264,8 @@ impl ProbTables {
         }
 
         // Fill any tail beyond max_seen[l] with the last valid entry for that length
-        for l in 1..=max_frag_len {
+        for (l, &last_s) in max_seen.iter().enumerate().take(max_frag_len + 1).skip(1) {
             let row_off = l * score_stride;
-            let last_s = max_seen[l];
             let last_val = neg_ln_p_q16[row_off + last_s];
             for s in (last_s + 1)..score_stride {
                 neg_ln_p_q16[row_off + s] = last_val;
@@ -423,8 +422,28 @@ impl ProbTables {
         log_f_q16: i32,
         r_thresh_q16: i32,
     ) -> Vec<i32> {
-        let mut out = vec![0x3fff_ffffi32; self.max_frag_len + 1];
-        for l in min_len..=self.max_frag_len {
+        let mut out = Vec::new();
+        self.compute_min_score_for_len_into(
+            min_len,
+            max_single_score,
+            log_f_q16,
+            r_thresh_q16,
+            &mut out,
+        );
+        out
+    }
+
+    pub fn compute_min_score_for_len_into(
+        &self,
+        min_len: usize,
+        max_single_score: i32,
+        log_f_q16: i32,
+        r_thresh_q16: i32,
+        out: &mut Vec<i32>,
+    ) {
+        out.clear();
+        out.resize(self.max_frag_len + 1, 0x3fff_ffffi32);
+        for (l, slot) in out.iter_mut().enumerate().take(self.max_frag_len + 1).skip(min_len) {
             let max_s = ((l as i32) * max_single_score).min(self.score_stride as i32 - 1);
             let row = &self.neg_ln_p_q16[l * self.score_stride..];
             let mut lo = 0i32;
@@ -439,10 +458,9 @@ impl ProbTables {
                 }
             }
             if lo <= max_s {
-                out[l] = lo;
+                *slot = lo;
             }
         }
-        out
     }
 
     #[inline]

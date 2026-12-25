@@ -66,6 +66,7 @@ pub struct Config {
     pub fasta_stdout: bool,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum Action {
     Help(String),
     Version(String),

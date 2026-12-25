@@ -45,6 +45,32 @@ dna_50 (-D)      DNA      50 x 500 bp      11.82 s         0.68 s          0.110
 dna_100 (-D)     DNA      100 x 400 bp     33.28 s         2.12 s          0.383 s         15.7x /  86.9x     23 MiB -> 21 MiB
 ```
 
+### v0.2.0 CPU Upgrade (Before vs After vs v0.1.0)
+
+v0.2.0 adds monotone window upper-bound checkpoints (`max_win_8/16/24/32`), fused 4-length AVX2/AVX-512 prefix-sum window scanning (single `pref[k]` load and single branch per 4 active lengths), 4x unrolled protein score-matrix lookup, hit-span-bounded Pareto sweeps, chunk-indexed Stage 1 worker buckets with reusable `min_score_len` caches (eliminating per-pair heap allocations and final sorting), `u64`-packed Fenwick chaining events, and bounds-check-free slice iteration in Stage 2 overlap rescoring.
+
+All values are medians of 3 interleaved runs on AMD EPYC 7452 (AVX2) using local configuration files (identical `BLOSUM.scr` + `BLOSUM.diag_prob_t10` for proteins; `dna_matrix.scr` + `dna_diag_prob_100_exp_550000` with `-D` for DNA). Shared-host scheduling jitter affects total wall time on short runs; Stage 1 (`S1`) and Stage 2 (`S2`) compute timings are stable across runs.
+
+```text
+Dataset   T   v0.1.0 Tot  v0.2.0 Tot  Tot Spd  v0.1.0 S1   v0.2.0 S1   S1 Spd  v0.1.0 S2  v0.2.0 S2  RSS (v0.1 -> v0.2)  Parity
+--------  --  ----------  ----------  -------  ----------  ----------  ------  ---------  ---------  ------------------  ------
+prot_50    1   302.96 ms   495.79 ms   0.61x    241.24 ms   162.18 ms   1.49x   21.87 ms   20.38 ms   4.0 ->  4.0 MiB    EXACT
+prot_50    8   487.03 ms    73.35 ms   6.64x     32.31 ms    22.30 ms   1.45x    4.25 ms    4.41 ms   4.0 ->  4.0 MiB    EXACT
+prot_50   16   103.80 ms    55.81 ms   1.86x     17.85 ms    12.98 ms   1.38x    3.83 ms    3.52 ms   4.0 ->  4.0 MiB    EXACT
+prot_100   1  1205.79 ms   900.96 ms   1.34x    969.70 ms   661.44 ms   1.47x  158.62 ms  151.40 ms  11.0 -> 11.0 MiB    EXACT
+prot_100   8   246.17 ms   269.34 ms   0.91x    128.01 ms    88.00 ms   1.45x   26.43 ms   25.00 ms  11.0 -> 11.0 MiB    EXACT
+prot_100  16   194.70 ms   244.86 ms   0.80x     65.88 ms    45.54 ms   1.45x   17.07 ms   15.47 ms  11.0 -> 11.0 MiB    EXACT
+prot_200   1  5571.15 ms  3869.96 ms   1.44x   3772.88 ms  2508.35 ms   1.50x  956.60 ms  910.09 ms  33.5 -> 34.0 MiB    EXACT
+prot_200   8  1240.07 ms   819.31 ms   1.51x    477.54 ms   317.86 ms   1.50x  138.63 ms  132.49 ms  37.0 -> 37.0 MiB    EXACT
+prot_200  16   980.30 ms   742.92 ms   1.32x    243.35 ms   162.45 ms   1.50x   80.36 ms   78.19 ms  37.0 -> 35.0 MiB    EXACT
+dna_50     1   897.88 ms   765.04 ms   1.17x    577.31 ms   512.75 ms   1.13x   43.24 ms   32.76 ms   8.0 ->  8.0 MiB    EXACT
+dna_50     8   149.43 ms   205.61 ms   0.73x     78.06 ms    69.09 ms   1.13x    7.98 ms    7.93 ms   8.0 ->  8.0 MiB    EXACT
+dna_50    16   106.16 ms   178.39 ms   0.60x     40.15 ms    36.20 ms   1.11x    5.53 ms    5.21 ms   8.0 ->  8.0 MiB    EXACT
+dna_100    1  2023.83 ms  2325.81 ms   0.87x   1572.39 ms  1439.79 ms   1.09x  235.20 ms  175.95 ms  21.0 -> 21.0 MiB    EXACT
+dna_100    8   485.93 ms   453.94 ms   1.07x    207.09 ms   189.17 ms   1.09x   35.71 ms   28.25 ms  20.0 -> 20.0 MiB    EXACT
+dna_100   16   347.85 ms   345.18 ms   1.01x    105.76 ms    97.20 ms   1.09x   22.09 ms   17.72 ms  21.0 -> 21.0 MiB    EXACT
+```
+
 ### GPU Benchmarks (Opt-In `--device gpu`, Dual CUDA 13 & CUDA 12)
 
 GPU accelerates Stage 1 all-pairs diagonal fragment extraction (up to 17.6x faster than single-core AVX2) with 100% byte-exact SHA-256 parity against CPU on both CUDA 13 and CUDA 12.
