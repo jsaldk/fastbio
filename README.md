@@ -749,7 +749,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/minimap2-fast/README.md">minimap2-fast</a></b><br><sub>minimap2 2.17 · <a href="https://github.com/lh3/minimap2">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/bty191">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-1-1-2-0x.svg" alt="1.1-2.0x"><br><sub>1.86× <code>asm5</code> · 1.76× <code>ont</code> PAF · 1.31× <code>ont -c</code> · 1.02× <code>sr</code> PE · v0.2.0</sub></td>
+      <td><img height="20" src="assets/badges/cpu-1-1-2-0x.svg" alt="1.1-2.0x"><br><sub>1.86× <code>asm5</code> · 1.76× <code>ont</code> PAF · 1.31× <code>ont -c</code> · 1.02× <code>sr</code> PE · v0.3.0: 1.40× <code>hifi</code> / 1.37× <code>ont -c</code> &amp; <code>sr</code> PE (16t, −21–24% RSS) vs v0.2.0</sub></td>
       <td><sub>0.81s → <b>0.46s</b> (ONT PAF) · 2.24s → <b>1.73s</b> (<code>sr</code>)</sub></td>
       <td><sub>620M → <b>259M</b> ONT <code>-c</code> (−58%, 0 VRAM)</sub></td>
       <td><sub>97.5–98.5% / 100% strand · bit-exact vs v0.1</sub></td>

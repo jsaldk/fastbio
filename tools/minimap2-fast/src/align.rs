@@ -163,6 +163,17 @@ pub fn align_chains_batch_flat(
     gpu: Option<&GpuBackend>,
     n_threads: usize,
 ) -> Result<Vec<Vec<AlignedHit>>, String> {
+    if gpu.is_none() {
+        return Ok(align_chains_batch_cpu_fused(
+            idx,
+            q_nt4_flat,
+            q_offs,
+            chains_batch,
+            cfg,
+            n_threads,
+        ));
+    }
+
     let n_reads = q_offs.len().saturating_sub(1);
 
     let mut q_rc_opt: Vec<Option<Vec<u8>>> = vec![None; n_reads];
@@ -727,6 +738,452 @@ pub fn align_chains_batch_flat(
     }
 
     Ok(per_read)
+}
+
+/// Reusable thread-local scratch buffers for zero-allocation per-read CPU alignment.
+#[derive(Default)]
+pub struct CpuAlignScratch {
+    pub scratch: AlignScratch,
+    pub q_rc_buf: Vec<u8>,
+    pub left_q_rev: Vec<u8>,
+    pub left_t_rev: Vec<u8>,
+    pub hpc_anc_buf: Vec<(i32, i32, i32)>,
+    pub full_cigar: Vec<u32>,
+}
+
+/// Align all chains for a single read on CPU using caller-owned reusable scratch buffers.
+/// Appends passing hits (`score >= cfg.min_dp_score`) to `out_hits` and preserves primary fallback.
+pub fn align_chains_for_read_cpu(
+    idx: &MinimizerIndex,
+    q_fwd: &[u8],
+    chains: &[Chain],
+    cfg: &Config,
+    ws: &mut CpuAlignScratch,
+    out_hits: &mut Vec<AlignedHit>,
+) {
+    out_hits.clear();
+    if chains.is_empty() {
+        return;
+    }
+
+    let max_ext_bw = cfg.bw.min(500);
+    let max_gap_bw = cfg.bw.min(500);
+    let q_open1 = cfg.o1 + cfg.e1;
+    let is_hpc = idx.hpc;
+    let base_params = Mm2AlignParams {
+        match_a: cfg.match_a,
+        mismatch_b: cfg.mismatch_b,
+        ambig: cfg.ambig,
+        o1: cfg.o1,
+        e1: cfg.e1,
+        o2: cfg.o2,
+        e2: cfg.e2,
+        zdrop: cfg.zdrop,
+        end_bonus: cfg.end_bonus,
+        band: cfg.bw,
+        mode: 0,
+    };
+
+    let qlen = q_fwd.len();
+    let qlen_i32 = qlen as i32;
+    let mut q_rc_ready = false;
+
+    for chain in chains {
+        let q_seq: &[u8] = if chain.rev {
+            if !q_rc_ready {
+                ws.q_rc_buf.clear();
+                ws.q_rc_buf.reserve(qlen);
+                for &c in q_fwd.iter().rev() {
+                    ws.q_rc_buf.push(if c < 4 { 3 - c } else { 4 });
+                }
+                q_rc_ready = true;
+            }
+            ws.q_rc_buf.as_slice()
+        } else {
+            q_fwd
+        };
+        let t_seq = idx.contig_seq(chain.rid as usize);
+        let tlen = t_seq.len();
+
+        let (q_orient_start, q_orient_end, t_start, t_end, cigar_slice): (
+            i32,
+            i32,
+            i32,
+            i32,
+            &[u32],
+        ) = if cfg.sr_mode
+            && !is_hpc
+            && qlen <= 300
+            && !chain.anchors.is_empty()
+            && {
+                let first = chain.anchors[0];
+                let diag = first.0 - first.1;
+                diag >= 0
+                    && (diag as usize) + qlen <= tlen
+                    && is_provably_optimal_ungapped(
+                        q_seq,
+                        &t_seq[diag as usize..diag as usize + qlen],
+                        cfg.match_a,
+                        cfg.mismatch_b,
+                        q_open1,
+                    )
+            }
+        {
+            let first = chain.anchors[0];
+            let t0 = first.0 - first.1;
+            ws.full_cigar.clear();
+            ws.full_cigar.push((qlen as u32) << 4);
+            (0i32, qlen_i32, t0, t0 + qlen_i32, ws.full_cigar.as_slice())
+        } else {
+            let chain_anchors: &[(i32, i32, i32)] = if is_hpc {
+                ws.hpc_anc_buf.clear();
+                let (mut pt, mut pq) = (-1i32, -1i32);
+                for &(te, qe, sp) in &chain.anchors {
+                    let mut nt = te as usize;
+                    if nt > 0 && nt < tlen {
+                        let base = t_seq[nt - 1];
+                        while nt < tlen && t_seq[nt] == base {
+                            nt += 1;
+                        }
+                    }
+                    let mut nq = qe as usize;
+                    if nq > 0 && nq < qlen {
+                        let base = q_seq[nq - 1];
+                        while nq < qlen && q_seq[nq] == base {
+                            nq += 1;
+                        }
+                    }
+                    let (nti, nqi) = (nt as i32, nq as i32);
+                    if nti > pt && nqi > pq {
+                        ws.hpc_anc_buf.push((nti, nqi, sp));
+                        pt = nti;
+                        pq = nqi;
+                    }
+                }
+                if ws.hpc_anc_buf.is_empty() {
+                    ws.hpc_anc_buf.push(chain.anchors[0]);
+                }
+                ws.hpc_anc_buf.as_slice()
+            } else {
+                chain.anchors.as_slice()
+            };
+            let anc_rigid = |span: i32| -> i32 {
+                if is_hpc {
+                    0
+                } else {
+                    span
+                }
+            };
+
+            ws.full_cigar.clear();
+            let first = chain_anchors[0];
+            let f_rigid = anc_rigid(first.2);
+            let qs0 = (first.1 - f_rigid).max(0) as usize;
+            let ts0 = (first.0 - f_rigid).max(0) as usize;
+
+            let (qs_o, ts_o) = if qs0 > 0 && ts0 > 0 {
+                if qs0 <= ts0 && is_exact_non_ambig(&q_seq[..qs0], &t_seq[ts0 - qs0..ts0]) {
+                    push_cigar(&mut ws.full_cigar, (qs0 as u32) << 4);
+                    (0i32, (ts0 - qs0) as i32)
+                } else {
+                    let max_ql = qs0.min(4096);
+                    let max_tl = ts0.min(max_ql + max_ext_bw as usize + 64);
+                    ws.left_q_rev.clear();
+                    ws.left_q_rev
+                        .extend(q_seq[qs0 - max_ql..qs0].iter().rev().copied());
+                    ws.left_t_rev.clear();
+                    ws.left_t_rev
+                        .extend(t_seq[ts0 - max_tl..ts0].iter().rev().copied());
+                    let mut p = base_params;
+                    p.band = max_ext_bw.min((max_ql.max(max_tl) as i32) + 32);
+                    p.mode = 1;
+                    let (res, ops) = ws.scratch.align(&ws.left_q_rev, &ws.left_t_rev, &p);
+                    if res.score > 0 && res.n_cigar > 0 {
+                        for &op in ops.iter().rev() {
+                            push_cigar(&mut ws.full_cigar, op);
+                        }
+                        (qs0 as i32 - res.max_q, ts0 as i32 - res.max_t)
+                    } else {
+                        (qs0 as i32, ts0 as i32)
+                    }
+                }
+            } else {
+                (qs0 as i32, ts0 as i32)
+            };
+
+            if f_rigid > 0 {
+                push_cigar(&mut ws.full_cigar, (f_rigid as u32) << 4);
+            }
+            let mut q_cur = first.1;
+            let mut t_cur = first.0;
+
+            for g in 0..chain_anchors.len().saturating_sub(1) {
+                let prev = chain_anchors[g];
+                let next = chain_anchors[g + 1];
+                let n_rigid = anc_rigid(next.2);
+                let pq_end = prev.1 as usize;
+                let pt_end = prev.0 as usize;
+                let nq_start = (next.1 - n_rigid).max(0) as usize;
+                let nt_start = (next.0 - n_rigid).max(0) as usize;
+
+                let skip_gap = if nq_start <= pq_end && nt_start <= pt_end {
+                    true
+                } else if nq_start < pq_end || nt_start < pt_end {
+                    let shift = pq_end
+                        .saturating_sub(nq_start)
+                        .max(pt_end.saturating_sub(nt_start));
+                    let gq_s = (nq_start + shift).min(next.1 as usize);
+                    let gt_s = (nt_start + shift).min(next.0 as usize);
+                    gq_s >= next.1 as usize
+                        || gt_s >= next.0 as usize
+                        || (gq_s <= pq_end && gt_s <= pt_end)
+                } else {
+                    false
+                };
+
+                if !skip_gap {
+                    let gq_e = nq_start.max(pq_end);
+                    let gt_e = nt_start.max(pt_end);
+                    let dq = gq_e - pq_end;
+                    let dt = gt_e - pt_end;
+                    if dq > 0 || dt > 0 {
+                        let qs_slice = &q_seq[pq_end..gq_e];
+                        let ts_slice = &t_seq[pt_end..gt_e];
+                        if dq == dt
+                            && is_provably_optimal_ungapped(
+                                qs_slice,
+                                ts_slice,
+                                cfg.match_a,
+                                cfg.mismatch_b,
+                                q_open1,
+                            )
+                        {
+                            push_cigar(&mut ws.full_cigar, (dq as u32) << 4);
+                            q_cur += dq as i32;
+                            t_cur += dq as i32;
+                        } else {
+                            let diff = (dq as i32 - dt as i32).abs();
+                            let mut p = base_params;
+                            p.band = (diff + 32).min(max_gap_bw).max(16);
+                            p.mode = 0;
+                            let (res, ops) = ws.scratch.align(qs_slice, ts_slice, &p);
+                            if res.n_cigar > 0 {
+                                for &op in ops {
+                                    push_cigar(&mut ws.full_cigar, op);
+                                }
+                            }
+                            q_cur += res.max_q;
+                            t_cur += res.max_t;
+                        }
+                    }
+                }
+
+                let dq_rem = next.1 - q_cur;
+                let dt_rem = next.0 - t_cur;
+                if dq_rem > 0 && dt_rem > 0 {
+                    let m = dq_rem.min(dt_rem);
+                    if dq_rem == dt_rem {
+                        push_cigar(&mut ws.full_cigar, (m as u32) << 4);
+                    } else if (nq_start as i32) < q_cur && dt_rem > dq_rem {
+                        push_cigar(&mut ws.full_cigar, (((dt_rem - dq_rem) as u32) << 4) | 2);
+                        push_cigar(&mut ws.full_cigar, (dq_rem as u32) << 4);
+                    } else if (nt_start as i32) < t_cur && dq_rem > dt_rem {
+                        push_cigar(&mut ws.full_cigar, (((dq_rem - dt_rem) as u32) << 4) | 1);
+                        push_cigar(&mut ws.full_cigar, (dt_rem as u32) << 4);
+                    } else {
+                        push_cigar(&mut ws.full_cigar, (m as u32) << 4);
+                        if dq_rem > m {
+                            push_cigar(&mut ws.full_cigar, (((dq_rem - m) as u32) << 4) | 1);
+                        } else if dt_rem > m {
+                            push_cigar(&mut ws.full_cigar, (((dt_rem - m) as u32) << 4) | 2);
+                        }
+                    }
+                    q_cur = next.1;
+                    t_cur = next.0;
+                } else if dq_rem > 0 {
+                    push_cigar(&mut ws.full_cigar, ((dq_rem as u32) << 4) | 1);
+                    q_cur = next.1;
+                } else if dt_rem > 0 {
+                    push_cigar(&mut ws.full_cigar, ((dt_rem as u32) << 4) | 2);
+                    t_cur = next.0;
+                }
+            }
+
+            let last = *chain_anchors.last().unwrap();
+            let qe_last = last.1 as usize;
+            let te_last = last.0 as usize;
+            let (qe_o, te_o) = if qe_last < qlen && te_last < tlen {
+                let q_rem = qlen - qe_last;
+                let t_rem = tlen - te_last;
+                if q_rem <= t_rem
+                    && is_exact_non_ambig(&q_seq[qe_last..], &t_seq[te_last..te_last + q_rem])
+                {
+                    push_cigar(&mut ws.full_cigar, (q_rem as u32) << 4);
+                    (q_cur + q_rem as i32, t_cur + q_rem as i32)
+                } else {
+                    let max_ql = q_rem.min(4096);
+                    let max_tl = t_rem.min(max_ql + max_ext_bw as usize + 64);
+                    let mut p = base_params;
+                    p.band = max_ext_bw.min((max_ql.max(max_tl) as i32) + 32);
+                    p.mode = 1;
+                    let (res, ops) = ws.scratch.align(
+                        &q_seq[qe_last..qe_last + max_ql],
+                        &t_seq[te_last..te_last + max_tl],
+                        &p,
+                    );
+                    if res.score > 0 && res.n_cigar > 0 {
+                        for &op in ops {
+                            push_cigar(&mut ws.full_cigar, op);
+                        }
+                        (q_cur + res.max_q, t_cur + res.max_t)
+                    } else {
+                        (q_cur, t_cur)
+                    }
+                }
+            } else {
+                (q_cur, t_cur)
+            };
+
+            (qs_o, qe_o, ts_o, te_o, ws.full_cigar.as_slice())
+        };
+
+        let (q_start, q_end) = if !chain.rev {
+            (q_orient_start, q_orient_end)
+        } else {
+            (qlen_i32 - q_orient_end, qlen_i32 - q_orient_start)
+        };
+
+        let stats = score_and_annotate_cigar(
+            cigar_slice,
+            &q_seq[q_orient_start as usize..q_orient_end as usize],
+            &t_seq[t_start as usize..t_end as usize],
+            cfg,
+        );
+        if stats.as_score < cfg.min_dp_score {
+            continue;
+        }
+        let final_cigar = if cfg.eqx {
+            stats.eqx_cigar
+        } else {
+            cigar_slice.to_vec()
+        };
+
+        out_hits.push(AlignedHit {
+            rid: chain.rid,
+            rev: chain.rev,
+            q_start,
+            q_end,
+            q_orient_start,
+            q_orient_end,
+            t_start,
+            t_end,
+            is_primary: chain.is_primary,
+            is_supp: chain.is_supp,
+            cm: chain.cnt,
+            s1: chain.score,
+            s2: chain.s2,
+            mapq: chain.mapq,
+            has_cigar: true,
+            score: stats.as_score,
+            max_seg_sc: stats.ms_score,
+            nm: stats.nm,
+            nn: stats.nn,
+            n_match: stats.n_match,
+            alen: stats.alen,
+            dv_or_de: stats.de,
+            cigar: final_cigar,
+            md: stats.md,
+            cs: stats.cs,
+        });
+    }
+
+    if !out_hits.is_empty() && !out_hits.iter().any(|h| h.is_primary) {
+        out_hits[0].is_primary = true;
+        out_hits[0].is_supp = false;
+        out_hits[0].mapq =
+            compute_chain_mapq(true, out_hits[0].s1, out_hits[0].s2, out_hits[0].cm, 0);
+    }
+}
+
+/// Zero-copy, thread-local fused CPU alignment path: eliminates global `q_pool`, `t_pool`,
+/// `plans`, `gap_segs`, `cigar_pool`, `results`, `overflow_cigars`, and `flat_hits` allocations.
+/// Produces 100% byte-identical output to the batched pool path.
+fn align_chains_batch_cpu_fused(
+    idx: &MinimizerIndex,
+    q_nt4_flat: &[u8],
+    q_offs: &[u32],
+    chains_batch: &[Vec<Chain>],
+    cfg: &Config,
+    n_threads: usize,
+) -> Vec<Vec<AlignedHit>> {
+    let n_reads = q_offs.len().saturating_sub(1);
+    let mut per_read: Vec<Vec<AlignedHit>> = (0..n_reads).map(|_| Vec::new()).collect();
+    if n_reads == 0 {
+        return per_read;
+    }
+
+    let pr_ptr = per_read.as_mut_ptr() as usize;
+    let t = n_threads.max(1).min(n_reads);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let chunk = 32usize;
+
+    if t == 1 {
+        let mut ws = CpuAlignScratch::default();
+        let mut out_hits = Vec::new();
+        for (r, chains) in chains_batch.iter().enumerate().take(n_reads) {
+            if chains.is_empty() {
+                continue;
+            }
+            let q_fwd = &q_nt4_flat[q_offs[r] as usize..q_offs[r + 1] as usize];
+            align_chains_for_read_cpu(idx, q_fwd, chains, cfg, &mut ws, &mut out_hits);
+            if !out_hits.is_empty() {
+                unsafe {
+                    std::ptr::swap((pr_ptr as *mut Vec<AlignedHit>).add(r), &mut out_hits);
+                }
+            }
+        }
+    } else {
+        std::thread::scope(|s| {
+            for _ in 0..t {
+                let next_ref = &next;
+                s.spawn(move || {
+                    let mut ws = CpuAlignScratch::default();
+                    let mut out_hits = Vec::new();
+                    loop {
+                        let start = next_ref.fetch_add(chunk, std::sync::atomic::Ordering::Relaxed);
+                        if start >= n_reads {
+                            break;
+                        }
+                        let end = (start + chunk).min(n_reads);
+                        for (r, chains) in chains_batch.iter().enumerate().take(end).skip(start) {
+                            if chains.is_empty() {
+                                continue;
+                            }
+                            let q_fwd = &q_nt4_flat[q_offs[r] as usize..q_offs[r + 1] as usize];
+                            align_chains_for_read_cpu(
+                                idx,
+                                q_fwd,
+                                chains,
+                                cfg,
+                                &mut ws,
+                                &mut out_hits,
+                            );
+                            if !out_hits.is_empty() {
+                                unsafe {
+                                    std::ptr::swap(
+                                        (pr_ptr as *mut Vec<AlignedHit>).add(r),
+                                        &mut out_hits,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    per_read
 }
 
 #[allow(clippy::too_many_arguments)]

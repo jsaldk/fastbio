@@ -13,7 +13,7 @@ pub mod simd;
 pub mod sketch;
 pub mod util;
 
-use align::{align_chains_batch_flat, chains_to_unaligned_hits, AlignedHit};
+use align::{align_chains_batch_flat, align_chains_for_read_cpu, chains_to_unaligned_hits, AlignedHit, CpuAlignScratch};
 use chain::{
     collect_anchors_for_query_buf, extract_and_classify_chains_buf,
     extract_and_classify_chains_slice, select_best_sr_pair, Chain, ChainExtractScratch,
@@ -446,6 +446,189 @@ fn process_single_end(
     out_writer: &mut Box<dyn Write>,
 ) -> Result<(), String> {
     let rg_id = extract_rg_id(&cfg.read_group);
+    if gpu.is_none() {
+        let total_reads = reads.len();
+        if total_reads == 0 {
+            return Ok(());
+        }
+        let idx_k = idx.k as i32;
+        let params = Mm2ChainParams {
+            max_dist_x: cfg.max_gap_ref,
+            max_dist_y: cfg.max_gap,
+            bw: cfg.bw,
+            max_iter: cfg.max_chain_iter,
+            avg_span_num: idx_k,
+        };
+        const FMT_CHUNK: usize = 64;
+        const WINDOW_READS: usize = 8192;
+        let mut w_start = 0usize;
+        while w_start < total_reads {
+            let w_end = (w_start + WINDOW_READS).min(total_reads);
+            let w_len = w_end - w_start;
+            let n_chunks = w_len.div_ceil(FMT_CHUNK);
+            let mut formatted: Vec<String> = (0..n_chunks).map(|_| String::new()).collect();
+            let fmt_ptr = formatted.as_mut_ptr() as usize;
+            let next = AtomicUsize::new(0);
+            let t = n_threads.max(1).min(n_chunks);
+
+            let run_chunk = |ci: usize,
+                             nt4_buf: &mut Vec<u8>,
+                             mins: &mut Vec<Minimizer>,
+                             raw: &mut Vec<(u64, i32, i32, i32)>,
+                             qa: &mut QueryAnchors,
+                             f: &mut Vec<i32>,
+                             p: &mut Vec<i32>,
+                             ex_scratch: &mut ChainExtractScratch,
+                             align_ws: &mut CpuAlignScratch,
+                             out_hits: &mut Vec<AlignedHit>,
+                             sam_scratch: &mut SamScratch| {
+                let lo = w_start + ci * FMT_CHUNK;
+                let hi = (lo + FMT_CHUNK).min(w_end);
+                let mut s = String::with_capacity((hi - lo) * 256);
+                for rec_idx in lo..hi {
+                    let seq = reads.seq(rec_idx);
+                    nt4_buf.clear();
+                    nt4_buf.reserve(seq.len());
+                    let tbl = &NT4_TABLE;
+                    for &b in seq {
+                        nt4_buf.push(tbl[b as usize]);
+                    }
+                    collect_anchors_for_query_buf(idx, nt4_buf, mins, raw, qa);
+                    let n = qa.x.len();
+                    let chains = if n == 0 {
+                        Vec::new()
+                    } else {
+                        if f.len() < n {
+                            f.resize(n, 0);
+                            p.resize(n, -1);
+                        }
+                        simd::chain_dp_dispatched(
+                            &qa.rid_rev,
+                            &qa.x,
+                            &qa.y,
+                            &qa.w,
+                            &params,
+                            &mut f[..n],
+                            &mut p[..n],
+                        );
+                        extract_and_classify_chains_buf(
+                            &qa.rid_rev,
+                            &qa.x,
+                            &qa.y,
+                            &qa.w,
+                            &f[..n],
+                            &p[..n],
+                            nt4_buf.len() as i32,
+                            cfg,
+                            idx_k,
+                            ex_scratch,
+                        )
+                    };
+                    if need_align {
+                        align_chains_for_read_cpu(idx, nt4_buf, &chains, cfg, align_ws, out_hits);
+                    } else {
+                        out_hits.clear();
+                        out_hits.extend(chains_to_unaligned_hits(&chains));
+                    }
+                    if cfg.out_sam {
+                        format_sam_se(
+                            &mut s,
+                            reads,
+                            rec_idx,
+                            out_hits,
+                            idx,
+                            cfg,
+                            rg_id,
+                            sam_scratch,
+                        );
+                    } else {
+                        format_paf_read(&mut s, reads.name(rec_idx), seq.len(), out_hits, idx);
+                    }
+                }
+                if !s.is_empty() {
+                    unsafe {
+                        std::ptr::swap((fmt_ptr as *mut String).add(ci), &mut s);
+                    }
+                }
+            };
+
+            if t == 1 {
+                let mut nt4_buf = Vec::new();
+                let mut mins = Vec::with_capacity(256);
+                let mut raw = Vec::with_capacity(512);
+                let mut qa = QueryAnchors::default();
+                let mut f = Vec::with_capacity(256);
+                let mut p = Vec::with_capacity(256);
+                let mut ex_scratch = ChainExtractScratch::default();
+                let mut align_ws = CpuAlignScratch::default();
+                let mut out_hits = Vec::new();
+                let mut sam_scratch = SamScratch::default();
+                for ci in 0..n_chunks {
+                    run_chunk(
+                        ci,
+                        &mut nt4_buf,
+                        &mut mins,
+                        &mut raw,
+                        &mut qa,
+                        &mut f,
+                        &mut p,
+                        &mut ex_scratch,
+                        &mut align_ws,
+                        &mut out_hits,
+                        &mut sam_scratch,
+                    );
+                }
+            } else {
+                std::thread::scope(|sc| {
+                    for _ in 0..t {
+                        let next_ref = &next;
+                        sc.spawn(move || {
+                            let mut nt4_buf = Vec::new();
+                            let mut mins = Vec::with_capacity(256);
+                            let mut raw = Vec::with_capacity(512);
+                            let mut qa = QueryAnchors::default();
+                            let mut f = Vec::with_capacity(256);
+                            let mut p = Vec::with_capacity(256);
+                            let mut ex_scratch = ChainExtractScratch::default();
+                            let mut align_ws = CpuAlignScratch::default();
+                            let mut out_hits = Vec::new();
+                            let mut sam_scratch = SamScratch::default();
+                            loop {
+                                let ci = next_ref.fetch_add(1, Ordering::Relaxed);
+                                if ci >= n_chunks {
+                                    break;
+                                }
+                                run_chunk(
+                                    ci,
+                                    &mut nt4_buf,
+                                    &mut mins,
+                                    &mut raw,
+                                    &mut qa,
+                                    &mut f,
+                                    &mut p,
+                                    &mut ex_scratch,
+                                    &mut align_ws,
+                                    &mut out_hits,
+                                    &mut sam_scratch,
+                                );
+                            }
+                        });
+                    }
+                });
+            }
+
+            for s in &formatted {
+                if !s.is_empty() {
+                    out_writer
+                        .write_all(s.as_bytes())
+                        .map_err(|e| format!("write error: {e}"))?;
+                }
+            }
+            w_start = w_end;
+        }
+        return Ok(());
+    }
+
     let mut start = 0usize;
     while start < reads.len() {
         let mut end = start;
@@ -528,6 +711,237 @@ fn process_paired_end(
 ) -> Result<(), String> {
     let rg_id = extract_rg_id(&cfg.read_group);
     let n_pairs = r1.len();
+    if gpu.is_none() {
+        if n_pairs == 0 {
+            return Ok(());
+        }
+        let idx_k = idx.k as i32;
+        let params = Mm2ChainParams {
+            max_dist_x: cfg.max_gap_ref,
+            max_dist_y: cfg.max_gap,
+            bw: cfg.bw,
+            max_iter: cfg.max_chain_iter,
+            avg_span_num: idx_k,
+        };
+        const FMT_CHUNK: usize = 256;
+        const WINDOW_PAIRS: usize = 16_384;
+        let run_one = |seq: &[u8],
+                       nt4_buf: &mut Vec<u8>,
+                       mins: &mut Vec<Minimizer>,
+                       raw: &mut Vec<(u64, i32, i32, i32)>,
+                       qa: &mut QueryAnchors,
+                       f: &mut Vec<i32>,
+                       p: &mut Vec<i32>,
+                       ex_scratch: &mut ChainExtractScratch|
+         -> Vec<Chain> {
+            nt4_buf.clear();
+            nt4_buf.reserve(seq.len());
+            let tbl = &NT4_TABLE;
+            for &b in seq {
+                nt4_buf.push(tbl[b as usize]);
+            }
+            collect_anchors_for_query_buf(idx, nt4_buf, mins, raw, qa);
+            let n = qa.x.len();
+            if n == 0 {
+                return Vec::new();
+            }
+            if f.len() < n {
+                f.resize(n, 0);
+                p.resize(n, -1);
+            }
+            simd::chain_dp_dispatched(
+                &qa.rid_rev,
+                &qa.x,
+                &qa.y,
+                &qa.w,
+                &params,
+                &mut f[..n],
+                &mut p[..n],
+            );
+            extract_and_classify_chains_buf(
+                &qa.rid_rev,
+                &qa.x,
+                &qa.y,
+                &qa.w,
+                &f[..n],
+                &p[..n],
+                nt4_buf.len() as i32,
+                cfg,
+                idx_k,
+                ex_scratch,
+            )
+        };
+
+        let mut w_start = 0usize;
+        while w_start < n_pairs {
+            let w_end = (w_start + WINDOW_PAIRS).min(n_pairs);
+            let w_len = w_end - w_start;
+            let n_chunks = w_len.div_ceil(FMT_CHUNK);
+            let mut formatted: Vec<String> = (0..n_chunks).map(|_| String::new()).collect();
+            let fmt_ptr = formatted.as_mut_ptr() as usize;
+            let next = AtomicUsize::new(0);
+            let t = n_threads.max(1).min(n_chunks);
+
+            let run_chunk = |ci: usize,
+                             nt4_1: &mut Vec<u8>,
+                             nt4_2: &mut Vec<u8>,
+                             mins: &mut Vec<Minimizer>,
+                             raw: &mut Vec<(u64, i32, i32, i32)>,
+                             qa: &mut QueryAnchors,
+                             f: &mut Vec<i32>,
+                             p: &mut Vec<i32>,
+                             ex_scratch: &mut ChainExtractScratch,
+                             align_ws: &mut CpuAlignScratch,
+                             h1: &mut Vec<AlignedHit>,
+                             h2: &mut Vec<AlignedHit>,
+                             sam_scratch: &mut SamScratch| {
+                let lo = w_start + ci * FMT_CHUNK;
+                let hi = (lo + FMT_CHUNK).min(w_end);
+                let mut s = String::with_capacity((hi - lo) * 600);
+                for rec_idx in lo..hi {
+                    let s1 = r1.seq(rec_idx);
+                    let s2 = r2.seq(rec_idx);
+                    let mut c1 = run_one(s1, nt4_1, mins, raw, qa, f, p, ex_scratch);
+                    let mut c2 = run_one(s2, nt4_2, mins, raw, qa, f, p, ex_scratch);
+                    let paired = select_best_sr_pair(&mut c1, &mut c2, cfg.max_frag_len).is_some();
+                    if need_align {
+                        align_chains_for_read_cpu(idx, nt4_1, &c1, cfg, align_ws, h1);
+                        align_chains_for_read_cpu(idx, nt4_2, &c2, cfg, align_ws, h2);
+                    } else {
+                        h1.clear();
+                        h1.extend(chains_to_unaligned_hits(&c1));
+                        h2.clear();
+                        h2.extend(chains_to_unaligned_hits(&c2));
+                    }
+                    if cfg.out_sam {
+                        let aligned_frag = if paired {
+                            let p1 = h1.iter().find(|h| h.is_primary && !h.is_supp);
+                            let p2 = h2.iter().find(|h| h.is_primary && !h.is_supp);
+                            match (p1, p2) {
+                                (Some(a), Some(b)) if a.rid == b.rid && a.rev != b.rev => {
+                                    let (fwd, rev_m) = if !a.rev { (a, b) } else { (b, a) };
+                                    let frag = rev_m.t_end - fwd.t_start;
+                                    if frag > 0 && frag <= cfg.max_frag_len {
+                                        Some(frag)
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        format_sam_pe(
+                            &mut s,
+                            r1,
+                            r2,
+                            rec_idx,
+                            h1,
+                            h2,
+                            aligned_frag,
+                            idx,
+                            cfg,
+                            rg_id,
+                            sam_scratch,
+                        );
+                    } else {
+                        format_paf_read(&mut s, r1.name(rec_idx), s1.len(), h1, idx);
+                        format_paf_read(&mut s, r2.name(rec_idx), s2.len(), h2, idx);
+                    }
+                }
+                if !s.is_empty() {
+                    unsafe {
+                        std::ptr::swap((fmt_ptr as *mut String).add(ci), &mut s);
+                    }
+                }
+            };
+
+            if t == 1 {
+                let mut nt4_1 = Vec::new();
+                let mut nt4_2 = Vec::new();
+                let mut mins = Vec::with_capacity(256);
+                let mut raw = Vec::with_capacity(512);
+                let mut qa = QueryAnchors::default();
+                let mut f = Vec::with_capacity(256);
+                let mut p = Vec::with_capacity(256);
+                let mut ex_scratch = ChainExtractScratch::default();
+                let mut align_ws = CpuAlignScratch::default();
+                let mut h1 = Vec::new();
+                let mut h2 = Vec::new();
+                let mut sam_scratch = SamScratch::default();
+                for ci in 0..n_chunks {
+                    run_chunk(
+                        ci,
+                        &mut nt4_1,
+                        &mut nt4_2,
+                        &mut mins,
+                        &mut raw,
+                        &mut qa,
+                        &mut f,
+                        &mut p,
+                        &mut ex_scratch,
+                        &mut align_ws,
+                        &mut h1,
+                        &mut h2,
+                        &mut sam_scratch,
+                    );
+                }
+            } else {
+                std::thread::scope(|sc| {
+                    for _ in 0..t {
+                        let next_ref = &next;
+                        sc.spawn(move || {
+                            let mut nt4_1 = Vec::new();
+                            let mut nt4_2 = Vec::new();
+                            let mut mins = Vec::with_capacity(256);
+                            let mut raw = Vec::with_capacity(512);
+                            let mut qa = QueryAnchors::default();
+                            let mut f = Vec::with_capacity(256);
+                            let mut p = Vec::with_capacity(256);
+                            let mut ex_scratch = ChainExtractScratch::default();
+                            let mut align_ws = CpuAlignScratch::default();
+                            let mut h1 = Vec::new();
+                            let mut h2 = Vec::new();
+                            let mut sam_scratch = SamScratch::default();
+                            loop {
+                                let ci = next_ref.fetch_add(1, Ordering::Relaxed);
+                                if ci >= n_chunks {
+                                    break;
+                                }
+                                run_chunk(
+                                    ci,
+                                    &mut nt4_1,
+                                    &mut nt4_2,
+                                    &mut mins,
+                                    &mut raw,
+                                    &mut qa,
+                                    &mut f,
+                                    &mut p,
+                                    &mut ex_scratch,
+                                    &mut align_ws,
+                                    &mut h1,
+                                    &mut h2,
+                                    &mut sam_scratch,
+                                );
+                            }
+                        });
+                    }
+                });
+            }
+
+            for s in &formatted {
+                if !s.is_empty() {
+                    out_writer
+                        .write_all(s.as_bytes())
+                        .map_err(|e| format!("write error: {e}"))?;
+                }
+            }
+            w_start = w_end;
+        }
+        return Ok(());
+    }
+
     let mut start = 0usize;
     while start < n_pairs {
         let mut end = start;

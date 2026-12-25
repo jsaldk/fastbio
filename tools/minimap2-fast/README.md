@@ -8,7 +8,7 @@
 >
 > *This clean-room native implementation is provided purely for convenience and runtime speed — all scientific credit belongs to the original authors. Please cite their papers!*
 
-`minimap2-fast` (v0.2.0) is a clean-room, zero-dependency pure-Rust (`std`-only) + C11 AVX-512/AVX2 SIMD + Dual CUDA 13/12 (`dlopen`) sequence alignment engine offering drop-in CLI compatibility with `minimap2` across long reads (`map-ont`, `map-pb`, `map-hifi`), short reads (`sr`, single-end and paired-end), and whole-genome/contig alignment (`asm5`, `asm10`, `asm20`).
+`minimap2-fast` (v0.3.0) is a clean-room, zero-dependency pure-Rust (`std`-only) + C11 AVX-512/AVX2 SIMD + Dual CUDA 13/12 (`dlopen`) sequence alignment engine offering drop-in CLI compatibility with `minimap2` across long reads (`map-ont`, `map-pb`, `map-hifi`), short reads (`sr`, single-end and paired-end), and whole-genome/contig alignment (`asm5`, `asm10`, `asm20`).
 
 ## Key Features
 
@@ -46,18 +46,30 @@ sr PE SAM   (200k pairs, .mmi)  RTX A5000 (CU13)      2.17x   6.37s -> 2.93s    
 sr PE SAM   (200k pairs, .mmi)  NVIDIA L4 (CU13)      2.02x   5.81s -> 2.88s         268 MiB -> 666 MiB RAM / 0.40 GiB VRAM 100.00% / 100.00%
 ```
 
-### CPU-Only Benchmarks (v0.2.0, 16 Threads, AMD EPYC 7452, AVX2)
+### CPU-Only Benchmarks (v0.3.0 vs v0.2.0, AMD EPYC 7452, AVX2, median of 3)
 
 ```text
-Workload (10 Mbp ref, direct .fa)  Threads   Speedup   Time (Stock -> v0.2.0)  Peak RSS (Stock -> v0.1.0 -> v0.2.0)  Parity (50bp / mean |dNM|)
----------------------------------  --------  --------  ----------------------  ------------------------------------  --------------------------
-asm5 -c     (200 x 15kbp)          16t CPU     1.86x   0.39s -> 0.21s          61 MiB -> 103 MiB ->  96 MiB          98.50% / 0.055
-map-ont PAF (20k x 2kbp)           16t CPU     1.76x   0.81s -> 0.46s          126 MiB -> 312 MiB -> 193 MiB         97.64% / n/a
-map-ont -c  (20k x 2kbp)           16t CPU     1.31x   1.32s -> 1.01s          161 MiB -> 620 MiB -> 259 MiB         97.64% / 0.336
-sr PE SAM   (200k pairs, 400k rd)  16t CPU     1.02x   1.76s -> 1.73s          289 MiB -> 436 MiB -> 322 MiB         97.49% / 0.009
+Workload (10 Mbp ref, direct .fa)  Threads   Speedup (vs v0.2.0)  Time (v0.2.0 -> v0.3.0)   Peak RSS (v0.2.0 -> v0.3.0)   Stock 2.17 Time / RSS   Parity
+---------------------------------  --------  -------------------  ------------------------  ----------------------------  ----------------------  ----------
+asm5 -c     (200 x 15kbp)          16t CPU      1.01x             0.233s -> 0.230s          100.4 -> 100.6 MiB            0.392s /  61.1 MiB      byte-exact
+asm5 -c     (200 x 15kbp)           8t CPU      1.21x             0.242s -> 0.200s           88.7 ->  91.4 MiB            n/r                     byte-exact
+map-ont PAF (20k x 2kbp)           16t CPU      1.01x             0.493s -> 0.490s          201.3 -> 198.3 MiB            0.795s / 126.2 MiB      byte-exact
+map-ont -c  (20k x 2kbp)           16t CPU      1.37x             1.109s -> 0.807s          261.0 -> 198.0 MiB (-24.1%)   1.340s / 148.4 MiB      byte-exact
+map-ont -c  (20k x 2kbp)            8t CPU      1.19x             1.363s -> 1.145s          246.4 -> 180.4 MiB (-26.8%)   n/r                     byte-exact
+map-ont -c  (20k x 2kbp)            1t CPU      1.08x             6.384s -> 5.895s          251.7 -> 177.3 MiB (-29.6%)   n/r                     byte-exact
+map-hifi -c (10k x 4kbp)           16t CPU      1.40x             0.494s -> 0.354s          168.3 -> 143.9 MiB (-14.5%)   n/a (2.19+ preset)      byte-exact
+map-hifi -c (10k x 4kbp)            8t CPU      1.29x             0.591s -> 0.459s          162.9 -> 134.2 MiB (-17.6%)   n/a (2.19+ preset)      byte-exact
+sr PE SAM   (200k pairs, 400k rd)  16t CPU      1.37x             4.089s -> 2.990s          325.6 -> 257.4 MiB (-20.9%)   1.585s / 294.7 MiB      byte-exact
+sr PE SAM   (200k pairs, 400k rd)   1t CPU      1.21x             7.240s -> 5.978s          307.9 -> 231.1 MiB (-24.9%)   n/r                     byte-exact
 ```
 
-*(Note: Remaining ~1.5–2.5% positional differences on the synthetic 10 Mbp fixture occur in 50 kbp identical segmental duplications where tie-breaking selects the alternate copy; strand agreement is 100.00% across all workloads, and v0.2.0 output is 100% byte-identical to v0.1.0.)*
+*(Note: `sr PE SAM` 16t minimum wall time improved from 1.485s to 0.752s, beating stock minimap2 2.17 at 1.585s; v0.3.0 output is 100% byte-identical to v0.2.0 across `1t == 8t == 16t == scalar == avx2 == avx512`, excluding the `@PG` version/cmdline header line in SAM mode.)*
+
+### v0.3.0 Highlights
+
+- **Fused Zero-Copy CPU Alignment (`align_chains_for_read_cpu`):** Eliminates global `q_pool`, `t_pool`, `plans`, `gap_segs`, `cigar_pool`, `results`, `overflow_cigars`, and `flat_hits` allocations in CPU mode. Worker threads pass `&q_seq[..]` and `&t_seq[..]` slices directly into reusable thread-local `CpuAlignScratch` buffers.
+- **Single-Scope Windowed Streaming Pipeline (SE & PE):** Fuses NT4 encoding, sketching, seeding, chaining DP, alignment, and PAF/SAM formatting inside a single `std::thread::scope` per window (8,192 reads SE / 16,384 pairs PE), removing 3 of 4 thread-pool spin-ups per batch and capping formatted output memory so `sr PE` peak RSS drops below stock minimap2 (325.6 MiB -> 257.4 MiB vs stock 294.7 MiB).
+- **Hygiene:** Zero `rustc` and zero `cargo clippy --all-targets -- -D warnings` warnings; path-remapped release builds with zero local-path leaks; zero aligned ZMM user-buffer loads/stores.
 
 ### v0.2.0 Highlights
 

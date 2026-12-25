@@ -3,7 +3,7 @@
 use crate::util::parse_si_u64;
 use std::path::PathBuf;
 
-pub const VERSION_STR: &str = "0.2.0 (minimap2-compatible)";
+pub const VERSION_STR: &str = "0.3.0 (minimap2-compatible)";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceMode {
