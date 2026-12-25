@@ -1,6 +1,6 @@
 [package]
 name = "newick-utils-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "High-performance SIMD and Rayon-parallel drop-in replacement for Newick Utilities 1.6"
 license = "BSD-3-Clause"

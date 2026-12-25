@@ -1,4 +1,4 @@
-use memchr::{memchr, memchr3};
+use memchr::{memchr, memchr2, memchr3};
 use rayon::prelude::*;
 
 /// Splits raw Newick bytes into individual tree slices (each ending with ';')
@@ -9,7 +9,6 @@ pub fn split_trees(input: &[u8]) -> Result<Vec<&[u8]>, String> {
     let n = input.len();
 
     while pos < n {
-        // Skip leading whitespace
         while pos < n && input[pos].is_ascii_whitespace() {
             pos += 1;
         }
@@ -46,7 +45,6 @@ pub fn split_trees(input: &[u8]) -> Result<Vec<&[u8]>, String> {
                                     Some(qrel) => {
                                         pos += qrel + 1;
                                         if pos < n && input[pos] == b'\'' {
-                                            // Escaped single quote ''
                                             pos += 1;
                                         } else {
                                             break;
@@ -59,7 +57,7 @@ pub fn split_trees(input: &[u8]) -> Result<Vec<&[u8]>, String> {
                             pos += 1;
                             let mut depth = 1usize;
                             while depth > 0 {
-                                match memchr3(b']', b'[', b']', &input[pos..]) {
+                                match memchr2(b'[', b']', &input[pos..]) {
                                     None => {
                                         return Err(
                                             "malformed Newick: unterminated comment".to_string()
@@ -90,19 +88,40 @@ pub fn split_trees(input: &[u8]) -> Result<Vec<&[u8]>, String> {
     Ok(trees)
 }
 
-/// Runs a per-tree function across all trees in `input`.
+/// Runs a per-tree function across all trees in `input` in deterministic input order.
 /// Single-tree inputs execute directly without thread-pool overhead.
-/// Multi-tree inputs execute in parallel via Rayon and merge results in strict input order.
-pub fn process_trees_parallel<F>(input: &[u8], f: F) -> Result<Vec<Vec<u8>>, String>
+/// Multi-tree inputs are processed in contiguous chunks so each Rayon worker reuses
+/// one scratch struct and appends into a single output buffer per chunk.
+pub fn process_trees_chunked<S, M, F>(
+    input: &[u8],
+    make_scratch: M,
+    f: F,
+) -> Result<Vec<Vec<u8>>, String>
 where
-    F: Fn(&[u8]) -> Result<Vec<u8>, String> + Sync,
+    M: Fn() -> S + Sync,
+    F: Fn(&[u8], &mut S, &mut Vec<u8>) -> Result<(), String> + Sync,
 {
     let slices = split_trees(input)?;
     if slices.is_empty() {
         return Ok(Vec::new());
     }
     if slices.len() == 1 {
-        return Ok(vec![f(slices[0])?]);
+        let mut scratch = make_scratch();
+        let mut out = Vec::with_capacity(slices[0].len().min(64 * 1024 * 1024));
+        f(slices[0], &mut scratch, &mut out)?;
+        return Ok(vec![out]);
     }
-    slices.par_iter().map(|&s| f(s)).collect()
+    let chunk_size = (slices.len() / 64).clamp(1, 32);
+    slices
+        .par_chunks(chunk_size)
+        .map(|chunk| {
+            let mut scratch = make_scratch();
+            let est: usize = chunk.iter().map(|s| s.len()).sum();
+            let mut out = Vec::with_capacity(est);
+            for &s in chunk {
+                f(s, &mut scratch, &mut out)?;
+            }
+            Ok(out)
+        })
+        .collect()
 }

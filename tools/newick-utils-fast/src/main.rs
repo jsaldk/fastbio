@@ -13,16 +13,22 @@ use std::process;
 use regex::Regex;
 use rustc_hash::FxHashMap;
 
-use cmd_distance::{DistMode, DistSelection, DistanceOpts, distance_tree};
+use cmd_distance::{
+    DistMode, DistSelection, DistanceOpts, distance_matrix_single_chunks, distance_tree_into,
+};
 use cmd_ops::{
     CladeOpts, OrderCriterion, OrderOpts, PruneOpts, RenameOpts, RerootOpts, TrimOpts,
-    bre_to_rust_regex, clade_tree, condense_tree, order_tree, prune_tree, rename_tree, reroot_tree,
-    trim_tree,
+    bre_to_rust_regex, clade_tree_into, condense_tree_into, order_tree_into, prune_tree_into,
+    rename_tree_into, reroot_tree_into, trim_tree_into,
 };
-use fast_scan::{LabelsOpts, TopologyOpts, indent_bytes, labels_tree, stats_tree, topology_tree};
-use splitter::process_trees_parallel;
+use fast_scan::{
+    LabelsOpts, TopologyOpts, indent_bytes_into, labels_tree_into, stats_tree_into,
+    topology_tree_into,
+};
+use splitter::{process_trees_chunked, split_trees};
+use tree::TreeScratch;
 
-const VERSION: &str = "0.1.0";
+const VERSION: &str = "0.2.0";
 
 const SUBCOMMANDS: &[&str] = &[
     "nw_stats",
@@ -131,7 +137,11 @@ fn run_stats(args: &[String]) -> Result<(), String> {
     }
     let path = pos_args.first().map(|s| s.as_str()).unwrap_or("-");
     let data = read_input(path)?;
-    let out = process_trees_parallel(&data, |t| stats_tree(t, line_format))?;
+    let out = process_trees_chunked(
+        &data,
+        || Vec::with_capacity(64),
+        |t, stack, buf| stats_tree_into(t, line_format, stack, buf),
+    )?;
     write_chunks(out)
 }
 
@@ -174,7 +184,7 @@ fn run_labels(args: &[String]) -> Result<(), String> {
     }
     let path = pos_args.first().map(|s| s.as_str()).unwrap_or("-");
     let data = read_input(path)?;
-    let out = process_trees_parallel(&data, |t| labels_tree(t, opts))?;
+    let out = process_trees_chunked(&data, || (), |t, _, buf| labels_tree_into(t, opts, buf))?;
     write_chunks(out)
 }
 
@@ -273,7 +283,19 @@ fn run_distance(args: &[String]) -> Result<(), String> {
         targets,
     };
     let data = read_input(path)?;
-    let out = process_trees_parallel(&data, |t| distance_tree(t, &opts))?;
+    if opts.mode == DistMode::Matrix {
+        let slices = split_trees(&data)?;
+        if slices.is_empty() {
+            return Ok(());
+        }
+        if slices.len() == 1 {
+            let chunks = distance_matrix_single_chunks(slices[0], &opts)?;
+            return write_chunks(chunks);
+        }
+    }
+    let out = process_trees_chunked(&data, TreeScratch::default, |t, sc, buf| {
+        distance_tree_into(t, &opts, sc, buf)
+    })?;
     write_chunks(out)
 }
 
@@ -316,13 +338,11 @@ fn run_reroot(args: &[String]) -> Result<(), String> {
     } else {
         Vec::new()
     };
-    let opts = RerootOpts {
-        deroot,
-        lax,
-        labels,
-    };
+    let opts = RerootOpts::new(deroot, lax, labels);
     let data = read_input(path)?;
-    let out = process_trees_parallel(&data, |t| reroot_tree(t, &opts))?;
+    let out = process_trees_chunked(&data, TreeScratch::default, |t, sc, buf| {
+        reroot_tree_into(t, &opts, sc, buf)
+    })?;
     write_chunks(out)
 }
 
@@ -380,9 +400,11 @@ fn run_prune(args: &[String]) -> Result<(), String> {
             }
         }
     }
-    let opts = PruneOpts { reverse, labels };
+    let opts = PruneOpts::new(reverse, labels);
     let data = read_input(path)?;
-    let out = process_trees_parallel(&data, |t| prune_tree(t, &opts))?;
+    let out = process_trees_chunked(&data, TreeScratch::default, |t, sc, buf| {
+        prune_tree_into(t, &opts, sc, buf)
+    })?;
     write_chunks(out)
 }
 
@@ -454,16 +476,18 @@ fn run_clade(args: &[String]) -> Result<(), String> {
         None
     };
 
-    let opts = CladeOpts {
+    let opts = CladeOpts::new(
         context_levels,
         monophyletic,
         use_regex,
         siblings,
-        args: target_args,
+        target_args,
         compiled_re,
-    };
+    );
     let data = read_input(path)?;
-    let out = process_trees_parallel(&data, |t| clade_tree(t, &opts))?;
+    let out = process_trees_chunked(&data, TreeScratch::default, |t, sc, buf| {
+        clade_tree_into(t, &opts, sc, buf)
+    })?;
     write_chunks(out)
 }
 
@@ -504,7 +528,7 @@ fn run_topology(args: &[String]) -> Result<(), String> {
     }
     let path = pos_args.first().map(|s| s.as_str()).unwrap_or("-");
     let data = read_input(path)?;
-    let out = process_trees_parallel(&data, |t| topology_tree(t, opts))?;
+    let out = process_trees_chunked(&data, || (), |t, _, buf| topology_tree_into(t, opts, buf))?;
     write_chunks(out)
 }
 
@@ -565,7 +589,9 @@ fn run_order(args: &[String]) -> Result<(), String> {
     let path = pos_args.first().map(|s| s.as_str()).unwrap_or("-");
     let opts = OrderOpts { criterion, reverse };
     let data = read_input(path)?;
-    let out = process_trees_parallel(&data, |t| order_tree(t, &opts))?;
+    let out = process_trees_chunked(&data, TreeScratch::default, |t, sc, buf| {
+        order_tree_into(t, &opts, sc, buf)
+    })?;
     write_chunks(out)
 }
 
@@ -583,7 +609,7 @@ fn run_condense(args: &[String]) -> Result<(), String> {
     }
     let path = pos_args.first().map(|s| s.as_str()).unwrap_or("-");
     let data = read_input(path)?;
-    let out = process_trees_parallel(&data, condense_tree)?;
+    let out = process_trees_chunked(&data, TreeScratch::default, condense_tree_into)?;
     write_chunks(out)
 }
 
@@ -650,7 +676,9 @@ fn run_rename(args: &[String]) -> Result<(), String> {
 
     let opts = RenameOpts { leaves_only, map };
     let data = read_input(path)?;
-    let out = process_trees_parallel(&data, |t| rename_tree(t, &opts))?;
+    let out = process_trees_chunked(&data, TreeScratch::default, |t, sc, buf| {
+        rename_tree_into(t, &opts, sc, buf)
+    })?;
     write_chunks(out)
 }
 
@@ -707,7 +735,9 @@ fn run_trim(args: &[String]) -> Result<(), String> {
         max_ancestors,
     };
     let data = read_input(path)?;
-    let out = process_trees_parallel(&data, |t| trim_tree(t, &opts))?;
+    let out = process_trees_chunked(&data, TreeScratch::default, |t, sc, buf| {
+        trim_tree_into(t, &opts, sc, buf)
+    })?;
     write_chunks(out)
 }
 
@@ -761,7 +791,9 @@ fn run_indent(args: &[String]) -> Result<(), String> {
 
     let path = pos_args.first().map(|s| s.as_str()).unwrap_or("-");
     let data = read_input(path)?;
-    let out = process_trees_parallel(&data, |t| indent_bytes(t, compact, indent_text.as_bytes()))?;
+    let out = process_trees_chunked(&data, || (), |t, _, buf| {
+        indent_bytes_into(t, compact, indent_text.as_bytes(), buf)
+    })?;
     write_chunks(out)
 }
 
@@ -828,6 +860,9 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cmd_distance::distance_tree;
+    use cmd_ops::{clade_tree, condense_tree, order_tree, prune_tree, rename_tree, reroot_tree, trim_tree};
+    use fast_scan::{indent_bytes, labels_tree, stats_tree, topology_tree};
 
     const T1: &[u8] =
         b"(((Homo:0.21,Pan:0.22)Hominini:0.15,Gorilla:0.35)Homininae:0.12,Pongo:0.45,Hylobates:0.50)Hominoidea:0.05;";
@@ -893,26 +928,26 @@ mod tests {
         );
         assert_eq!(
             String::from_utf8(
-                reroot_tree(T1, &RerootOpts { deroot: false, lax: false, labels: vec![b"Homo".to_vec()] }).unwrap()
+                reroot_tree(T1, &RerootOpts::new(false, false, vec![b"Homo".to_vec()])).unwrap()
             ).unwrap(),
             "(Homo:0.105,(Pan:0.22,(Gorilla:0.35,(Pongo:0.45,Hylobates:0.50)Hominoidea:0.12)Homininae:0.15)Hominini:0.105);\n"
         );
         assert_eq!(
             String::from_utf8(
-                prune_tree(T1, &PruneOpts { reverse: false, labels: vec![b"Homo".to_vec(), b"Pan".to_vec()] }).unwrap()
+                prune_tree(T1, &PruneOpts::new(false, vec![b"Homo".to_vec(), b"Pan".to_vec()])).unwrap()
             ).unwrap(),
             "(Gorilla:0.47,Pongo:0.45,Hylobates:0.50)Hominoidea:0.05;\n"
         );
         assert_eq!(
             String::from_utf8(
-                clade_tree(T1, &CladeOpts {
-                    context_levels: 0,
-                    monophyletic: true,
-                    use_regex: false,
-                    siblings: false,
-                    args: vec![b"Homo".to_vec(), b"Pan".to_vec()],
-                    compiled_re: None,
-                }).unwrap()
+                clade_tree(T1, &CladeOpts::new(
+                    0,
+                    true,
+                    false,
+                    false,
+                    vec![b"Homo".to_vec(), b"Pan".to_vec()],
+                    None,
+                )).unwrap()
             ).unwrap(),
             "(Homo:0.21,Pan:0.22)Hominini:0.15;\n"
         );

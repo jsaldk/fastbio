@@ -24,8 +24,19 @@ fn is_delim(b: u8) -> bool {
     DELIM_LUT[b as usize]
 }
 
-#[inline]
-fn skip_ws_comments(input: &[u8], mut pos: usize) -> Result<usize, String> {
+#[inline(always)]
+fn skip_ws_comments(input: &[u8], pos: usize) -> Result<usize, String> {
+    if pos < input.len() {
+        let b = input[pos];
+        if b > b' ' && b != b'[' {
+            return Ok(pos);
+        }
+    }
+    skip_ws_comments_slow(input, pos)
+}
+
+#[cold]
+fn skip_ws_comments_slow(input: &[u8], mut pos: usize) -> Result<usize, String> {
     let n = input.len();
     loop {
         while pos < n && input[pos].is_ascii_whitespace() {
@@ -107,8 +118,13 @@ fn scan_length(input: &[u8], mut pos: usize) -> Result<(&[u8], usize), String> {
     Ok((&input[start..pos], pos))
 }
 
-/// Zero-tree-allocation single-pass streaming `nw_stats`.
-pub fn stats_tree(input: &[u8], line_format: bool) -> Result<Vec<u8>, String> {
+/// Zero-tree-allocation single-pass streaming `nw_stats` reusing `stack` and appending into `out`.
+pub fn stats_tree_into(
+    input: &[u8],
+    line_format: bool,
+    stack: &mut Vec<u32>,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
     let mut pos = skip_ws_comments(input, 0)?;
     if pos >= input.len() || input[pos] == b';' {
         return Err("malformed Newick: empty tree".to_string());
@@ -122,8 +138,7 @@ pub fn stats_tree(input: &[u8], line_format: bool) -> Result<Vec<u8>, String> {
     let mut non_root_with_len: usize = 0;
     let root_has_len;
 
-    // Stack of child counts for open internal nodes.
-    let mut stack: Vec<u32> = Vec::with_capacity(64);
+    stack.clear();
     let mut node_done = false;
     let mut cur_has_children = false;
     let mut cur_has_label = false;
@@ -155,7 +170,6 @@ pub fn stats_tree(input: &[u8], line_format: bool) -> Result<Vec<u8>, String> {
                         );
                     }
                 };
-                // Finish current non-root child node
                 nodes += 1;
                 if cur_has_len {
                     non_root_with_len += 1;
@@ -182,7 +196,6 @@ pub fn stats_tree(input: &[u8], line_format: bool) -> Result<Vec<u8>, String> {
                     Some(c) => c,
                     None => return Err("malformed Newick: unmatched ')'".to_string()),
                 };
-                // Finish last non-root child node
                 nodes += 1;
                 if cur_has_len {
                     non_root_with_len += 1;
@@ -215,7 +228,6 @@ pub fn stats_tree(input: &[u8], line_format: bool) -> Result<Vec<u8>, String> {
                 if !stack.is_empty() {
                     return Err("malformed Newick: missing ')' before ';'".to_string());
                 }
-                // Finish root node
                 nodes += 1;
                 root_has_len = cur_has_len;
                 if !cur_has_children {
@@ -271,35 +283,42 @@ pub fn stats_tree(input: &[u8], line_format: bool) -> Result<Vec<u8>, String> {
         b"Neither"
     };
 
-    let mut out = Vec::with_capacity(128);
     if line_format {
         out.extend_from_slice(type_str);
         out.push(b'\t');
-        push_usize(&mut out, nodes);
+        push_usize(out, nodes);
         out.push(b'\t');
-        push_usize(&mut out, leaves);
+        push_usize(out, leaves);
         out.push(b'\t');
-        push_usize(&mut out, dichotomies);
+        push_usize(out, dichotomies);
         out.push(b'\t');
-        push_usize(&mut out, leaf_labels);
+        push_usize(out, leaf_labels);
         out.push(b'\t');
-        push_usize(&mut out, inner_labels);
+        push_usize(out, inner_labels);
         out.push(b'\n');
     } else {
         out.extend_from_slice(b"Type:\t");
         out.extend_from_slice(type_str);
         out.extend_from_slice(b"\n#nodes:\t");
-        push_usize(&mut out, nodes);
+        push_usize(out, nodes);
         out.extend_from_slice(b"\n#leaves:\t");
-        push_usize(&mut out, leaves);
+        push_usize(out, leaves);
         out.extend_from_slice(b"\n#dichotomies:\t");
-        push_usize(&mut out, dichotomies);
+        push_usize(out, dichotomies);
         out.extend_from_slice(b"\n#leaf labels:\t");
-        push_usize(&mut out, leaf_labels);
+        push_usize(out, leaf_labels);
         out.extend_from_slice(b"\n#inner labels:\t");
-        push_usize(&mut out, inner_labels);
+        push_usize(out, inner_labels);
         out.push(b'\n');
     }
+    Ok(())
+}
+
+#[cfg(test)]
+pub fn stats_tree(input: &[u8], line_format: bool) -> Result<Vec<u8>, String> {
+    let mut stack = Vec::with_capacity(64);
+    let mut out = Vec::with_capacity(128);
+    stats_tree_into(input, line_format, &mut stack, &mut out)?;
     Ok(out)
 }
 
@@ -311,14 +330,13 @@ pub struct LabelsOpts {
     pub tab_sep: bool,
 }
 
-/// Zero-tree-allocation single-pass streaming `nw_labels`.
-pub fn labels_tree(input: &[u8], opts: LabelsOpts) -> Result<Vec<u8>, String> {
+/// Zero-tree-allocation single-pass streaming `nw_labels` appending into `out`.
+pub fn labels_tree_into(input: &[u8], opts: LabelsOpts, out: &mut Vec<u8>) -> Result<(), String> {
     let mut pos = skip_ws_comments(input, 0)?;
     if pos >= input.len() || input[pos] == b';' {
         return Err("malformed Newick: empty tree".to_string());
     }
 
-    let mut out = Vec::with_capacity(input.len() / 2);
     let mut depth: usize = 0;
     let mut node_done = false;
     let mut cur_is_inner = false;
@@ -368,7 +386,7 @@ pub fn labels_tree(input: &[u8], opts: LabelsOpts) -> Result<Vec<u8>, String> {
                     return Err("malformed Newick: unexpected ',' outside parentheses".to_string());
                 }
                 if !opts.root_only {
-                    emit(cur_label, cur_is_inner, &mut out, &mut emitted_any);
+                    emit(cur_label, cur_is_inner, out, &mut emitted_any);
                 }
                 pos += 1;
                 node_done = false;
@@ -380,7 +398,7 @@ pub fn labels_tree(input: &[u8], opts: LabelsOpts) -> Result<Vec<u8>, String> {
                     return Err("malformed Newick: unmatched ')'".to_string());
                 }
                 if !opts.root_only {
-                    emit(cur_label, cur_is_inner, &mut out, &mut emitted_any);
+                    emit(cur_label, cur_is_inner, out, &mut emitted_any);
                 }
                 depth -= 1;
                 pos += 1;
@@ -400,7 +418,7 @@ pub fn labels_tree(input: &[u8], opts: LabelsOpts) -> Result<Vec<u8>, String> {
                     out.extend_from_slice(cur_label);
                     out.push(b'\n');
                 } else {
-                    emit(cur_label, cur_is_inner, &mut out, &mut emitted_any);
+                    emit(cur_label, cur_is_inner, out, &mut emitted_any);
                     if opts.tab_sep && emitted_any {
                         out.push(b'\n');
                     }
@@ -410,7 +428,7 @@ pub fn labels_tree(input: &[u8], opts: LabelsOpts) -> Result<Vec<u8>, String> {
                 if pos != input.len() {
                     return Err("malformed Newick: trailing data after ';'".to_string());
                 }
-                return Ok(out);
+                return Ok(());
             }
             b':' => {
                 if node_done {
@@ -437,6 +455,13 @@ pub fn labels_tree(input: &[u8], opts: LabelsOpts) -> Result<Vec<u8>, String> {
     }
 }
 
+#[cfg(test)]
+pub fn labels_tree(input: &[u8], opts: LabelsOpts) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len() / 2);
+    labels_tree_into(input, opts, &mut out)?;
+    Ok(out)
+}
+
 #[derive(Clone, Copy)]
 pub struct TopologyOpts {
     pub keep_lengths: bool,
@@ -444,14 +469,17 @@ pub struct TopologyOpts {
     pub drop_leaf_labels: bool,
 }
 
-/// Zero-tree-allocation single-pass streaming `nw_topology`.
-pub fn topology_tree(input: &[u8], opts: TopologyOpts) -> Result<Vec<u8>, String> {
+/// Zero-tree-allocation single-pass streaming `nw_topology` appending into `out`.
+pub fn topology_tree_into(
+    input: &[u8],
+    opts: TopologyOpts,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
     let mut pos = skip_ws_comments(input, 0)?;
     if pos >= input.len() || input[pos] == b';' {
         return Err("malformed Newick: empty tree".to_string());
     }
 
-    let mut out = Vec::with_capacity(input.len());
     let mut depth: usize = 0;
     let mut node_done = false;
 
@@ -509,7 +537,7 @@ pub fn topology_tree(input: &[u8], opts: TopologyOpts) -> Result<Vec<u8>, String
                 if pos != input.len() {
                     return Err("malformed Newick: trailing data after ';'".to_string());
                 }
-                return Ok(out);
+                return Ok(());
             }
             b':' => {
                 if node_done {
@@ -546,9 +574,20 @@ pub fn topology_tree(input: &[u8], opts: TopologyOpts) -> Result<Vec<u8>, String
     }
 }
 
-/// Purely lexical `nw_indent` (supports default indent, `-t <text>`, and `-c` compact).
-pub fn indent_bytes(input: &[u8], compact: bool, indent_text: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(input.len() * 2);
+#[cfg(test)]
+pub fn topology_tree(input: &[u8], opts: TopologyOpts) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len());
+    topology_tree_into(input, opts, &mut out)?;
+    Ok(out)
+}
+
+/// Purely lexical `nw_indent` appending into `out` (supports default indent, `-t <text>`, and `-c` compact).
+pub fn indent_bytes_into(
+    input: &[u8],
+    compact: bool,
+    indent_text: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
     let n = input.len();
     let mut pos = 0usize;
 
@@ -603,11 +642,20 @@ pub fn indent_bytes(input: &[u8], compact: bool, indent_text: &[u8]) -> Result<V
                 out.push(b'\n');
                 pos += 1;
             } else {
-                out.push(b);
+                // Copy maximal contiguous run of ordinary bytes in one slice copy.
+                let start = pos;
                 pos += 1;
+                while pos < n {
+                    let nb = input[pos];
+                    if nb <= b' ' || nb == b'\'' || nb == b'[' || nb == b';' {
+                        break;
+                    }
+                    pos += 1;
+                }
+                out.extend_from_slice(&input[start..pos]);
             }
         }
-        return Ok(out);
+        return Ok(());
     }
 
     let mut depth: usize = 0;
@@ -631,7 +679,7 @@ pub fn indent_bytes(input: &[u8], compact: bool, indent_text: &[u8]) -> Result<V
                 if !at_line_start {
                     out.push(b'\n');
                 }
-                push_indent(&mut out, depth);
+                push_indent(out, depth);
                 out.push(b'(');
                 out.push(b'\n');
                 depth += 1;
@@ -644,7 +692,7 @@ pub fn indent_bytes(input: &[u8], compact: bool, indent_text: &[u8]) -> Result<V
                     out.push(b'\n');
                 }
                 depth = depth.saturating_sub(1);
-                push_indent(&mut out, depth);
+                push_indent(out, depth);
                 out.push(b')');
                 at_line_start = false;
                 after_close_paren = true;
@@ -689,7 +737,7 @@ pub fn indent_bytes(input: &[u8], compact: bool, indent_text: &[u8]) -> Result<V
                 if !at_line_start {
                     out.push(b'\n');
                 }
-                push_indent(&mut out, depth);
+                push_indent(out, depth);
                 out.extend_from_slice(&input[start..pos]);
                 out.push(b'\n');
                 at_line_start = true;
@@ -697,7 +745,7 @@ pub fn indent_bytes(input: &[u8], compact: bool, indent_text: &[u8]) -> Result<V
             }
             b':' => {
                 if at_line_start {
-                    push_indent(&mut out, depth);
+                    push_indent(out, depth);
                     at_line_start = false;
                 }
                 out.push(b':');
@@ -731,11 +779,11 @@ pub fn indent_bytes(input: &[u8], compact: bool, indent_text: &[u8]) -> Result<V
                     }
                 }
                 if at_line_start {
-                    push_indent(&mut out, depth);
+                    push_indent(out, depth);
                     at_line_start = false;
                 } else if !after_close_paren {
                     out.push(b'\n');
-                    push_indent(&mut out, depth);
+                    push_indent(out, depth);
                 }
                 out.extend_from_slice(&input[start..pos]);
                 after_close_paren = false;
@@ -746,11 +794,11 @@ pub fn indent_bytes(input: &[u8], compact: bool, indent_text: &[u8]) -> Result<V
                     pos += 1;
                 }
                 if at_line_start {
-                    push_indent(&mut out, depth);
+                    push_indent(out, depth);
                     at_line_start = false;
                 } else if !after_close_paren {
                     out.push(b'\n');
-                    push_indent(&mut out, depth);
+                    push_indent(out, depth);
                 }
                 out.extend_from_slice(&input[start..pos]);
                 after_close_paren = false;
@@ -758,5 +806,12 @@ pub fn indent_bytes(input: &[u8], compact: bool, indent_text: &[u8]) -> Result<V
         }
     }
 
+    Ok(())
+}
+
+#[cfg(test)]
+pub fn indent_bytes(input: &[u8], compact: bool, indent_text: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len() * 2);
+    indent_bytes_into(input, compact, indent_text, &mut out)?;
     Ok(out)
 }

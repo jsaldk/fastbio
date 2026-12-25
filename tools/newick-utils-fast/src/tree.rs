@@ -90,6 +90,25 @@ pub enum TreeType {
     Neither,
 }
 
+/// Reusable per-worker scratch buffers for tree parsing, traversal, and mutation.
+#[derive(Default)]
+pub struct TreeScratch {
+    pub nodes: Vec<Node>,
+    pub extra: Vec<u8>,
+    pub stack: Vec<(u32, bool)>,
+    pub u32_stack: Vec<u32>,
+    pub order: Vec<u32>,
+    pub depths: Vec<u32>,
+    pub f64_a: Vec<f64>,
+    pub f64_b: Vec<f64>,
+    pub bool_buf: Vec<bool>,
+    pub children: Vec<u32>,
+    pub path: Vec<u32>,
+    pub extra_refs: Vec<TextRef>,
+    pub opt_refs: Vec<Option<TextRef>>,
+    pub key_buf: Vec<u32>,
+}
+
 pub struct Tree<'a> {
     pub input: &'a [u8],
     pub extra: Vec<u8>,
@@ -98,6 +117,11 @@ pub struct Tree<'a> {
 }
 
 impl<'a> Tree<'a> {
+    #[inline]
+    pub fn into_bufs(self) -> (Vec<Node>, Vec<u8>) {
+        (self.nodes, self.extra)
+    }
+
     #[inline]
     pub fn label(&self, id: u32) -> &[u8] {
         self.nodes[id as usize].label.get(self.input, &self.extra)
@@ -223,7 +247,6 @@ impl<'a> Tree<'a> {
             return;
         }
 
-        // Update parent pointers of spliced children
         let mut c = sub_first;
         while c != NONE {
             self.nodes[c as usize].parent = parent;
@@ -279,17 +302,22 @@ impl<'a> Tree<'a> {
         }
     }
 
-    /// Iterative post-order traversal (exact Newick order) of the subtree rooted at `start`.
-    pub fn postorder_from(&self, start: u32) -> Vec<u32> {
-        let mut order = Vec::with_capacity(self.nodes.len());
-        let mut stack: Vec<(u32, bool)> = Vec::with_capacity(128);
+    /// Iterative post-order traversal (exact Newick order) reusing `order` and `stack`.
+    pub fn postorder_from_into(
+        &self,
+        start: u32,
+        order: &mut Vec<u32>,
+        stack: &mut Vec<(u32, bool)>,
+    ) {
+        order.clear();
+        order.reserve(self.nodes.len());
+        stack.clear();
         stack.push((start, false));
         while let Some((u, visited)) = stack.pop() {
             if visited {
                 order.push(u);
             } else {
                 stack.push((u, true));
-                // Push children in reverse so first_child is processed first
                 let first = self.nodes[u as usize].first_child;
                 if first != NONE {
                     let base = stack.len();
@@ -302,11 +330,18 @@ impl<'a> Tree<'a> {
                 }
             }
         }
+    }
+
+    #[cfg(test)]
+    pub fn postorder_from(&self, start: u32) -> Vec<u32> {
+        let mut order = Vec::with_capacity(self.nodes.len());
+        let mut stack = Vec::with_capacity(128);
+        self.postorder_from_into(start, &mut order, &mut stack);
         order
     }
 
-    pub fn tree_type(&self) -> TreeType {
-        let order = self.postorder_from(self.root);
+    pub fn tree_type(&self, order: &mut Vec<u32>, stack: &mut Vec<(u32, bool)>) -> TreeType {
+        self.postorder_from_into(self.root, order, stack);
         let n = order.len();
         if n == 1 {
             return if self.has_length(self.root) {
@@ -317,7 +352,7 @@ impl<'a> Tree<'a> {
         }
         let mut non_root_with_len = 0usize;
         let mut non_root_total = 0usize;
-        for &u in &order {
+        for &u in order.iter() {
             if u != self.root {
                 non_root_total += 1;
                 if self.has_length(u) {
@@ -334,10 +369,11 @@ impl<'a> Tree<'a> {
         }
     }
 
-    /// Computes depth (number of edges from root) for every node in the tree.
-    pub fn depths_topo(&self) -> Vec<u32> {
-        let mut depth = vec![0u32; self.nodes.len()];
-        let mut stack = Vec::with_capacity(128);
+    /// Computes depth (number of edges from root) for every node reusing `depth` and `stack`.
+    pub fn depths_topo_into(&self, depth: &mut Vec<u32>, stack: &mut Vec<u32>) {
+        depth.clear();
+        depth.resize(self.nodes.len(), 0);
+        stack.clear();
         stack.push(self.root);
         while let Some(u) = stack.pop() {
             let d = depth[u as usize] + 1;
@@ -348,10 +384,18 @@ impl<'a> Tree<'a> {
                 c = self.nodes[c as usize].next_sibling;
             }
         }
+    }
+
+    #[cfg(test)]
+    pub fn depths_topo(&self) -> Vec<u32> {
+        let mut depth = Vec::with_capacity(self.nodes.len());
+        let mut stack = Vec::with_capacity(128);
+        self.depths_topo_into(&mut depth, &mut stack);
         depth
     }
 
     /// Computes LCA of two nodes in O(depth) using precomputed topological depths.
+    #[inline]
     pub fn lca_pair(&self, mut a: u32, mut b: u32, depth: &[u32]) -> u32 {
         while depth[a as usize] > depth[b as usize] {
             a = self.nodes[a as usize].parent;
@@ -366,18 +410,23 @@ impl<'a> Tree<'a> {
         a
     }
 
-    /// Computes LCA of a non-empty slice of nodes.
-    pub fn lca_many(&self, targets: &[u32]) -> Option<u32> {
+    /// Computes LCA of a non-empty slice of nodes reusing `depth` and `stack`.
+    pub fn lca_many_into(
+        &self,
+        targets: &[u32],
+        depth: &mut Vec<u32>,
+        stack: &mut Vec<u32>,
+    ) -> Option<u32> {
         if targets.is_empty() {
             return None;
         }
         if targets.len() == 1 {
             return Some(targets[0]);
         }
-        let depth = self.depths_topo();
+        self.depths_topo_into(depth, stack);
         let mut acc = targets[0];
         for &t in &targets[1..] {
-            acc = self.lca_pair(acc, t, &depth);
+            acc = self.lca_pair(acc, t, depth);
             if acc == self.root {
                 return Some(self.root);
             }
@@ -385,10 +434,9 @@ impl<'a> Tree<'a> {
         Some(acc)
     }
 
-    /// Strictly iterative Newick serializer for subtree rooted at `start`.
-    pub fn write_newick(&self, start: u32, out: &mut Vec<u8>) {
-        // Stack entries: (node_id, closing_phase)
-        let mut stack: Vec<(u32, bool)> = Vec::with_capacity(128);
+    /// Strictly iterative Newick serializer reusing `stack`.
+    pub fn write_newick_into(&self, start: u32, out: &mut Vec<u8>, stack: &mut Vec<(u32, bool)>) {
+        stack.clear();
         stack.push((start, false));
 
         while let Some((u, closing)) = stack.pop() {
@@ -441,7 +489,7 @@ impl<'a> Tree<'a> {
 
 /// Euler Tour + Sparse Table RMQ for O(1) LCA queries on large trees.
 pub struct EulerRmq {
-    first_occ: Vec<u32>,
+    pub first_occ: Vec<u32>,
     euler_node: Vec<u32>,
     euler_depth: Vec<u32>,
     table: Vec<u32>,
@@ -455,7 +503,6 @@ impl EulerRmq {
         let mut euler_node = Vec::with_capacity(2 * n);
         let mut euler_depth = Vec::with_capacity(2 * n);
 
-        // Iterative Euler tour: stack holds (node, depth, next_child)
         let mut stack: Vec<(u32, u32, u32)> = Vec::with_capacity(128);
         stack.push((tree.root, 0, tree.nodes[tree.root as usize].first_child));
         first_occ[tree.root as usize] = 0;
@@ -490,8 +537,8 @@ impl EulerRmq {
             (usize::BITS - m.leading_zeros()) as usize
         };
         let mut table = vec![0u32; levels * m];
-        for i in 0..m {
-            table[i] = i as u32;
+        for (i, slot) in table[..m].iter_mut().enumerate() {
+            *slot = i as u32;
         }
         for k in 1..levels {
             let half = 1usize << (k - 1);
@@ -518,13 +565,11 @@ impl EulerRmq {
         }
     }
 
-    #[inline]
-    pub fn lca(&self, u: u32, v: u32) -> u32 {
-        let mut l = self.first_occ[u as usize] as usize;
-        let mut r = self.first_occ[v as usize] as usize;
-        if l > r {
-            std::mem::swap(&mut l, &mut r);
-        }
+    /// O(1) LCA directly from precomputed Euler first-occurrence indices.
+    #[inline(always)]
+    pub fn lca_occ(&self, occ_u: u32, occ_v: u32) -> u32 {
+        let l = occ_u.min(occ_v) as usize;
+        let r = occ_u.max(occ_v) as usize;
         let len = r - l + 1;
         let k = (usize::BITS - 1 - len.leading_zeros()) as usize;
         let row = k * self.stride;
@@ -535,6 +580,12 @@ impl EulerRmq {
         } else {
             self.euler_node[b as usize]
         }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub fn lca(&self, u: u32, v: u32) -> u32 {
+        self.lca_occ(self.first_occ[u as usize], self.first_occ[v as usize])
     }
 }
 
@@ -576,8 +627,9 @@ pub fn parse_branch_len(b: &[u8]) -> Option<f64> {
         let mut seen_dot = false;
         let mut simple = true;
         for &ch in b {
-            if ch.is_ascii_digit() {
-                mantissa = mantissa * 10 + (ch - b'0') as u64;
+            let d = ch.wrapping_sub(b'0');
+            if d < 10 {
+                mantissa = mantissa * 10 + d as u64;
                 digits += 1;
                 if seen_dot {
                     frac_digits += 1;
@@ -600,8 +652,19 @@ pub fn parse_branch_len(b: &[u8]) -> Option<f64> {
     std::str::from_utf8(b).ok()?.trim().parse::<f64>().ok()
 }
 
-#[inline]
-fn skip_ws_and_comments(input: &[u8], mut pos: usize) -> Result<usize, String> {
+#[inline(always)]
+fn skip_ws_and_comments(input: &[u8], pos: usize) -> Result<usize, String> {
+    if pos < input.len() {
+        let b = input[pos];
+        if b > b' ' && b != b'[' {
+            return Ok(pos);
+        }
+    }
+    skip_ws_and_comments_slow(input, pos)
+}
+
+#[cold]
+fn skip_ws_and_comments_slow(input: &[u8], mut pos: usize) -> Result<usize, String> {
     let n = input.len();
     loop {
         while pos < n && input[pos].is_ascii_whitespace() {
@@ -617,7 +680,6 @@ fn skip_ws_and_comments(input: &[u8], mut pos: usize) -> Result<usize, String> {
                 match memchr(b']', &input[pos..]) {
                     None => return Err("malformed Newick: unterminated comment".to_string()),
                     Some(rel) => {
-                        // Check if there was a nested '[' before ']'
                         if let Some(orel) = memchr(b'[', &input[pos..pos + rel]) {
                             pos += orel + 1;
                             depth += 1;
@@ -684,13 +746,22 @@ fn read_length(input: &[u8], mut pos: usize) -> Result<(TextRef, usize), String>
     Ok((TextRef::from_input(start, pos - start), pos))
 }
 
-/// Strictly iterative flat-arena Newick parser for a single tree slice ending with ';'.
-pub fn parse_newick(input: &[u8]) -> Result<Tree<'_>, String> {
-    let est_nodes = memchr::memchr_iter(b',', input).count() * 2 + 4;
+/// Strictly iterative flat-arena Newick parser reusing `nodes` and `extra` backing buffers.
+pub fn parse_newick_with_bufs<'a>(
+    input: &'a [u8],
+    mut nodes: Vec<Node>,
+    mut extra: Vec<u8>,
+) -> Result<Tree<'a>, String> {
+    nodes.clear();
+    extra.clear();
+    let est_nodes = (input.len() / 12).max(16);
+    if nodes.capacity() < est_nodes {
+        nodes.reserve(est_nodes - nodes.len());
+    }
     let mut tree = Tree {
         input,
-        extra: Vec::new(),
-        nodes: Vec::with_capacity(est_nodes),
+        extra,
+        nodes,
         root: 0,
     };
 
@@ -783,4 +854,9 @@ pub fn parse_newick(input: &[u8]) -> Result<Tree<'_>, String> {
             }
         }
     }
+}
+
+#[cfg(test)]
+pub fn parse_newick(input: &[u8]) -> Result<Tree<'_>, String> {
+    parse_newick_with_bufs(input, Vec::new(), Vec::new())
 }

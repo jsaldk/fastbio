@@ -671,7 +671,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><b><a href="tools/newick-utils-fast/README.md">newick-utils-fast</a></b><br><sub>Newick Utilities 1.6 (12 tools) · <a href="https://github.com/tjunier/newick_utils">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btq243">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-21-6-2156x.svg" alt="21.6-2156x"><br><sub>2,156× <code>nw_distance -mm</code> (1k; &gt;4,700× 2k) · 22–28× bootstrap (16t)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-21-6-2156x.svg" alt="21.6-2156x"><br><sub>2,156× <code>nw_distance -mm</code> (1k; &gt;4,700× 2k) · 22–28× bootstrap (16t) · v0.2.0: 2.39× 2k <code>-mm</code> (1t, −52% RSS) · 1.92× 1k×2k <code>-mrn</code> vs v0.1.0</sub></td>
       <td><sub>75.1s → <b>0.035s</b> (1k <code>-mm</code>) · 5.19s → <b>0.195s</b> (1k×2k <code>reroot</code>)</sub></td>
       <td><sub>94M → <b>15M</b> (100k, −6.2×) · 39M → <b>4M</b> (<code>stats</code>, 0 VRAM)</sub></td>
       <td><sub>60/60 100% byte-exact <code>cmp</code> (1t=16t)</sub></td>
