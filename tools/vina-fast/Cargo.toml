@@ -1,0 +1,12 @@
+[package]
+name = "vina-fast"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Clean-room AutoDock Vina scoring, PDBQT parser, spatial grid culling, and deterministic batch docking engine."
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
