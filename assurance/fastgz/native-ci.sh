@@ -111,7 +111,7 @@ assert a.count(marker) == b.count(marker) == 1
 Path("staging", src).write_text(a.split(marker)[0] + marker + b.split(marker)[1])
 PY
 test_stage() {
-    cargo test --manifest-path staging/tools/fastgz/Cargo.toml --offline --locked "$@" -- --test-threads=1
+    cargo test --manifest-path staging/tools/fastgz/Cargo.toml --offline --locked -- --test-threads=1 "$@"
 }
 if test_stage t9_speculative_limit_includes_final_inflate t10_mixed_stream_preserves_read_ahead_and_checks_tail > regression.log 2>&1; then
     echo "Expected both controls to fail"; exit 1
