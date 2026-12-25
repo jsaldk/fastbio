@@ -559,6 +559,107 @@ fn emit_cluster(
     out.push(b'\n');
 }
 
+#[derive(Clone, Copy)]
+struct FusedStats {
+    sum: f64,
+    min: f64,
+    max: f64,
+    cnt: usize,
+    any: bool,
+}
+
+impl FusedStats {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            sum: 0.0,
+            min: f64::INFINITY,
+            max: f64::NEG_INFINITY,
+            cnt: 0,
+            any: false,
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.sum = 0.0;
+        self.min = f64::INFINITY;
+        self.max = f64::NEG_INFINITY;
+        self.cnt = 0;
+        self.any = false;
+    }
+
+    #[inline]
+    fn add_line(&mut self, line: &[u8], col: usize) {
+        if let Some(v) = get_col(line, col) {
+            let x = parse_f64_fast(v);
+            self.sum += x;
+            if x < self.min {
+                self.min = x;
+            }
+            if x > self.max {
+                self.max = x;
+            }
+            self.cnt += 1;
+            self.any = true;
+        }
+    }
+
+    #[inline]
+    fn emit(&self, out: &mut Vec<u8>, ops: &[(usize, MergeOp)], prec: i32) {
+        for &(_, op) in ops {
+            out.push(b'\t');
+            match op {
+                MergeOp::Count => push_u64(out, self.cnt as u64),
+                MergeOp::Sum => {
+                    if !self.any {
+                        out.push(b'0');
+                    } else {
+                        push_fmt_g_fast(out, self.sum, prec);
+                    }
+                }
+                MergeOp::Mean => {
+                    if self.cnt == 0 {
+                        out.push(b'0');
+                    } else {
+                        push_fmt_g_fast(out, self.sum / self.cnt as f64, prec);
+                    }
+                }
+                MergeOp::Min => {
+                    if !self.any {
+                        out.push(b'0');
+                    } else {
+                        push_fmt_g_fast(out, self.min, prec);
+                    }
+                }
+                MergeOp::Max => {
+                    if !self.any {
+                        out.push(b'0');
+                    } else {
+                        push_fmt_g_fast(out, self.max, prec);
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+fn fused_single_col(col_ops: &[(usize, MergeOp)]) -> Option<usize> {
+    if col_ops.is_empty() {
+        return None;
+    }
+    let col = col_ops[0].0;
+    let ok = col_ops.iter().all(|&(c, op)| {
+        c == col
+            && matches!(
+                op,
+                MergeOp::Sum | MergeOp::Mean | MergeOp::Min | MergeOp::Max | MergeOp::Count
+            )
+    });
+    if ok { Some(col) } else { None }
+}
+
 fn merge_chrom_run(
     records: &[Record],
     chrom_name: &[u8],
@@ -566,6 +667,70 @@ fn merge_chrom_run(
     cfg: &MergeArgs,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(records.len() * 16);
+    if !cfg.strand_specific {
+        if let Some(fcol) = fused_single_col(&cfg.col_ops) {
+            let mut cur_s = 0u64;
+            let mut cur_e = 0u64;
+            let mut cur_eff_s = 0u64;
+            let mut cur_eff_e = 0u64;
+            let mut cur_cnt = 0usize;
+            let mut stats = FusedStats::new();
+            for r in records {
+                if let Some(req_st) = cfg.specific_strand {
+                    if r.strand() != req_st {
+                        continue;
+                    }
+                }
+                let (es, ee) = r.eff_bounds();
+                if cur_cnt == 0 {
+                    cur_s = r.start;
+                    cur_e = r.end;
+                    cur_eff_s = es;
+                    cur_eff_e = ee;
+                    cur_cnt = 1;
+                    stats.reset();
+                    stats.add_line(r.line_bytes(buf), fcol);
+                } else if can_merge(cur_eff_e, es, cfg.max_dist) {
+                    if ee > cur_eff_e {
+                        cur_eff_e = ee;
+                    }
+                    if r.end > cur_e {
+                        cur_e = r.end;
+                    }
+                    cur_cnt += 1;
+                    stats.add_line(r.line_bytes(buf), fcol);
+                } else {
+                    let (emit_s, emit_e) = if cur_cnt == 1 { (cur_s, cur_e) } else { (cur_eff_s, cur_eff_e) };
+                    out.extend_from_slice(chrom_name);
+                    out.push(b'\t');
+                    push_u64(&mut out, emit_s);
+                    out.push(b'\t');
+                    push_u64(&mut out, emit_e);
+                    stats.emit(&mut out, &cfg.col_ops, cfg.prec);
+                    out.push(b'\n');
+                    cur_s = r.start;
+                    cur_e = r.end;
+                    cur_eff_s = es;
+                    cur_eff_e = ee;
+                    cur_cnt = 1;
+                    stats.reset();
+                    stats.add_line(r.line_bytes(buf), fcol);
+                }
+            }
+            if cur_cnt > 0 {
+                let (emit_s, emit_e) = if cur_cnt == 1 { (cur_s, cur_e) } else { (cur_eff_s, cur_eff_e) };
+                out.extend_from_slice(chrom_name);
+                out.push(b'\t');
+                push_u64(&mut out, emit_s);
+                out.push(b'\t');
+                push_u64(&mut out, emit_e);
+                stats.emit(&mut out, &cfg.col_ops, cfg.prec);
+                out.push(b'\n');
+            }
+            return out;
+        }
+    }
+
     let need_indices = !cfg.col_ops.is_empty();
     let ctx = MergeEmitCtx { records, buf, cfg };
     let mut nums_buf: Vec<f64> = Vec::new();

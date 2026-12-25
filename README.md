@@ -472,7 +472,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><b><a href="tools/bedtools-fast/README.md">bedtools-fast</a></b><br><sub>BEDTools v2.31.1 · <a href="https://github.com/arq5x/bedtools2">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btq033">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-7-4-97-8x.svg" alt="7.4-97.8x"><br><sub>13 subcmds · 38.8× <code>coverage</code> · 38.4× <code>merge -c sum,mean</code> (3.34× v0.1) · v0.2.0</sub></td>
+      <td><img height="20" src="assets/badges/cpu-7-4-97-8x.svg" alt="7.4-97.8x"><br><sub>246× <code>genomecov</code> · 36.9× <code>merge</code> · 36.0× <code>coverage</code> (v0.3.0: 1.50× <code>cov/sub</code> 1t · 1.47× <code>sort</code> 8t vs v0.2.0)</sub></td>
       <td><sub>2.00s → <b>0.051s</b> (<code>coverage</code>) · 1.58s → <b>0.041s</b> (<code>merge</code>)</sub></td>
       <td><sub>183M → <b>83M</b> <code>coverage</code> · 88M <code>intersect</code> (0 VRAM)</sub></td>
       <td><sub>10/10 480k + 69/69 exact MD5 (1t=16t)</sub></td>

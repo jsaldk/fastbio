@@ -1,4 +1,4 @@
-# bedtools-fast v0.2.0
+# bedtools-fast v0.3.0
 
 Clean-room Rust + C SIMD (AVX-512 / AVX2 / scalar runtime dispatch) drop-in replacement for **BEDTools v2.31.1** with exact byte-for-byte output parity.
 
@@ -24,6 +24,34 @@ Clean-room Rust + C SIMD (AVX-512 / AVX2 / scalar runtime dispatch) drop-in repl
 | `getfasta` | `-fi`, `-bed`, `-fo`, `-name`, `-name+`, `-nameOnly`, `-s`, `-tab`, `-bedOut`, `-split`, `-fullHeader`, `-rna` |
 | `jaccard` | `-a`, `-b`, `-s`, `-S`, `-f`, `-F`, `-r`, `-e` |
 | Global | `--threads N` (or `BEDTOOLS_THREADS=N`), `--simd auto\|avx512\|avx2\|scalar`, `--version`, `--info`, `--help` |
+
+## What's New in v0.3.0
+
+- Zero-index O(N + M) sorted sweep-line fast paths for `coverage` (default and `-counts`) and `subtract` (auto-detected per contiguous sorted chromosome run, falling back cleanly to `ChromIndex` on unsorted input): **1.50x faster** at 1t and **1.19x–1.32x faster** at 8t on 1.2M-interval datasets.
+- Fused single-pass zero-allocation scalar accumulator in `merge` when all requested ops target the same column (`sum`, `mean`, `min`, `max`, `count`): **1.32x faster** at 1t and **1.11x–1.12x faster** at 8t/16t on `merge -c 5 -o sum,mean`.
+- Parallel per-chromosome output formatting in bounded waves for `sort` (default mode): **1.47x faster** at 8t and 16t with controlled peak RSS.
+- Eliminated wasted pre-allocation before the parallel chunked BED parser and switched last-chrom caching to zero-allocation byte-offset tracking in `bed.rs`.
+- Pre-counted chromosome buckets and pre-sized output buffers in `genomecov`.
+
+## Benchmarks vs BEDTools v2.30.0 (v0.3.0 vs v0.2.0, 1.2M-interval BED6, 5 reps median, `/dev/null` stdout)
+
+Measured on an AMD EPYC 7452 (AVX2 backend selected at runtime via CPUID), 5 repetitions per configuration reporting median wall-clock time (`perf_counter`), peak RSS (`/usr/bin/time -f`), and full-output SHA-256 verification on 1,200,000-interval 24-chromosome BED6 datasets (600,000 intervals in B for unsorted `intersect`).
+
+```text
+Workload                | Stock(s) RSS | v0.2 1t | v0.3 1t | v0.2 8t | v0.3 8t | v0.2 16 | v0.3 16 | Spd vs Stk | RSS16 v2/v3 | Parity
+------------------------+--------------+---------+---------+---------+---------+---------+---------+------------+-------------+-------
+intersect -sorted -wo   |    1.495  20 |   0.200 |   0.203 |   0.095 |   0.096 |   0.096 |   0.096 |  15.6x(8t) |  206M/209M  | EXACT
+intersect -sorted -c    |    1.346  20 |   0.196 |   0.199 |   0.090 |   0.099 |   0.091 |   0.097 |  13.6x(8t) |  203M/211M  | EXACT
+intersect unsort -wo    |    1.687 208 |   0.371 |   0.370 |   0.113 |   0.113 |   0.098 |   0.096 |  17.6x(16) |  139M/141M  | EXACT
+intersect unsort -c     |    1.870 208 |   0.289 |   0.286 |   0.100 |   0.106 |   0.093 |   0.093 |  20.1x(16) |  137M/140M  | EXACT
+coverage                |    3.739 437 |   0.348 |   0.232 |   0.137 |   0.104 |   0.114 |   0.108 |  36.0x(8t) |  200M/211M  | EXACT
+merge                   |    0.698   4 |   0.113 |   0.113 |   0.062 |   0.061 |   0.062 |   0.069 |  11.4x(8t) |   96M/ 98M  | EXACT
+merge -c 5 -o sum,mean  |    2.917   4 |   0.297 |   0.225 |   0.096 |   0.086 |   0.088 |   0.079 |  36.9x(16) |   98M/100M  | EXACT
+sort                    |    2.493 480 |   0.276 |   0.267 |   0.187 |   0.127 |   0.190 |   0.129 |  19.6x(8t) |   99M/114M  | EXACT
+genomecov -bg           |   22.147 919 |   0.196 |   0.196 |   0.095 |   0.090 |   0.093 |   0.091 | 246.1x(8t) |  122M/127M  | EXACT
+subtract                |    2.452 400 |   0.335 |   0.224 |   0.120 |   0.101 |   0.112 |   0.104 |  24.3x(8t) |  201M/208M  | EXACT
+closest -d              |    2.241  20 |   0.218 |   0.215 |   0.109 |   0.105 |   0.103 |   0.110 |  21.3x(8t) |  230M/231M  | EXACT
+```
 
 ## What's New in v0.2.0
 

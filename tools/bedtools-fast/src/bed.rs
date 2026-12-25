@@ -170,10 +170,6 @@ impl ParsedFile {
             break;
         }
 
-        // Estimate capacity (~40 bytes/line)
-        let est = ((bytes.len() - pos) / 36).max(64);
-        records.reserve(est);
-
         if format == FileFormat::Bed {
             let remaining = bytes.len() - pos;
             let nthreads = rayon::current_num_threads();
@@ -209,7 +205,8 @@ impl ParsedFile {
                         let mut raw = [RawBedRec::default(); BATCH];
                         let mut local_chroms = ChromTable::new();
                         let mut recs = Vec::with_capacity(((c_end - c_start) / 36).max(64));
-                        let mut last_chrom_bytes: Vec<u8> = Vec::new();
+                        let mut last_chrom_off: usize = 0;
+                        let mut last_chrom_len: usize = 0;
                         let mut last_chrom_id: u32 = u32::MAX;
                         let mut local_ncols: u8 = 0;
                         let mut p = c_start;
@@ -225,15 +222,17 @@ impl ParsedFile {
                             for r in &raw[..n] {
                                 let line_off = p as u64 + r.line_off;
                                 let cs = line_off as usize;
-                                let c_bytes = &bytes[cs..cs + r.chrom_len as usize];
+                                let clen = r.chrom_len as usize;
+                                let c_bytes = &bytes[cs..cs + clen];
                                 let cid = if last_chrom_id != u32::MAX
-                                    && c_bytes == last_chrom_bytes.as_slice()
+                                    && clen == last_chrom_len
+                                    && c_bytes == &bytes[last_chrom_off..last_chrom_off + last_chrom_len]
                                 {
                                     last_chrom_id
                                 } else {
                                     let id = local_chroms.intern(c_bytes);
-                                    last_chrom_bytes.clear();
-                                    last_chrom_bytes.extend_from_slice(c_bytes);
+                                    last_chrom_off = cs;
+                                    last_chrom_len = clen;
                                     last_chrom_id = id;
                                     id
                                 };
@@ -306,9 +305,12 @@ impl ParsedFile {
             }
 
             // Single-threaded / fallback C SIMD chunked BED parser
+            let est = ((bytes.len() - pos) / 36).max(64);
+            records.reserve(est);
             const CHUNK: usize = 1024;
             let mut raw = [RawBedRec::default(); CHUNK];
-            let mut last_chrom_bytes: Vec<u8> = Vec::new();
+            let mut last_chrom_off: usize = 0;
+            let mut last_chrom_len: usize = 0;
             let mut last_chrom_id: u32 = u32::MAX;
             let mut first_rec = true;
             let mut simd_ok = true;
@@ -324,13 +326,17 @@ impl ParsedFile {
                 for r in &raw[..n] {
                     let line_off = pos as u64 + r.line_off;
                     let c_start = line_off as usize;
-                    let c_bytes = &bytes[c_start..c_start + r.chrom_len as usize];
-                    let cid = if c_bytes == last_chrom_bytes.as_slice() && last_chrom_id != u32::MAX {
+                    let clen = r.chrom_len as usize;
+                    let c_bytes = &bytes[c_start..c_start + clen];
+                    let cid = if last_chrom_id != u32::MAX
+                        && clen == last_chrom_len
+                        && c_bytes == &bytes[last_chrom_off..last_chrom_off + last_chrom_len]
+                    {
                         last_chrom_id
                     } else {
                         let id = chroms.intern(c_bytes);
-                        last_chrom_bytes.clear();
-                        last_chrom_bytes.extend_from_slice(c_bytes);
+                        last_chrom_off = c_start;
+                        last_chrom_len = clen;
                         last_chrom_id = id;
                         id
                     };

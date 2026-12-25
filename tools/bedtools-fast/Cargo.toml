@@ -1,6 +1,6 @@
 [package]
 name = "bedtools-fast"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 description = "Clean-room Rust + C SIMD drop-in replacement for BEDTools v2.31.1 with exact parity"

@@ -51,7 +51,7 @@ fn print_help() {
 fn print_info() {
     let threads = rayon::current_num_threads();
     println!(
-        "bedtools-fast 0.2.0 (BEDTools v2.31.1 compatible)\n\
+        "bedtools-fast 0.3.0 (BEDTools v2.31.1 compatible)\n\
          simd_backend: {} (id={})\n\
          threads: {}",
         simd::backend_name(),

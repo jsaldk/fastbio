@@ -117,37 +117,52 @@ pub fn run(cfg: &SortArgs) -> io::Result<()> {
     };
 
     let bytes = file.buf.as_bytes();
-    let n = file.records.len();
 
     // Fast compact sort keys: include original index for exact stable tie-breaking with par_sort_unstable!
     // Using par_sort_unstable_by_key with orig_idx tiebreaker is BOTH faster than merge-sort AND 100% stable!
-    let sorted_indices: Vec<u32> = match cfg.mode {
-        SortMode::Default => {
-            // Bucket by chrom_rank and sort each chrom bucket in parallel!
-            let max_rank = chrom_rank.iter().copied().max().unwrap_or(0) as usize + 1;
-            let mut counts = vec![0usize; max_rank];
-            for r in &file.records {
-                counts[chrom_rank[r.chrom as usize] as usize] += 1;
-            }
-            let mut buckets: Vec<Vec<(u64, u32)>> =
-                counts.into_iter().map(Vec::with_capacity).collect();
-            for (idx, r) in file.records.iter().enumerate() {
-                let rk = chrom_rank[r.chrom as usize] as usize;
-                buckets[rk].push((r.start, idx as u32));
-            }
-            buckets.par_iter_mut().for_each(|b| {
-                if b.len() > 1 {
-                    b.sort_unstable();
-                }
-            });
-            let mut out = Vec::with_capacity(n);
-            for b in buckets {
-                for (_, idx) in b {
-                    out.push(idx);
-                }
-            }
-            out
+    if cfg.mode == SortMode::Default {
+        let max_rank = chrom_rank.iter().copied().max().unwrap_or(0) as usize + 1;
+        let mut counts = vec![0usize; max_rank];
+        for r in &file.records {
+            counts[chrom_rank[r.chrom as usize] as usize] += 1;
         }
+        let mut buckets: Vec<Vec<(u64, u32)>> =
+            counts.into_iter().map(Vec::with_capacity).collect();
+        for (idx, r) in file.records.iter().enumerate() {
+            let rk = chrom_rank[r.chrom as usize] as usize;
+            buckets[rk].push((r.start, idx as u32));
+        }
+        // Sort and format each chromosome bucket in parallel waves to eliminate serial gather overhead!
+        let wave_size = rayon::current_num_threads().clamp(1, 4);
+        for wave in buckets.chunks_mut(wave_size) {
+            let rendered: Vec<Vec<u8>> = wave
+                .par_iter_mut()
+                .map(|b| {
+                    if b.is_empty() {
+                        return Vec::new();
+                    }
+                    if b.len() > 1 {
+                        b.sort_unstable();
+                    }
+                    let mut out = Vec::with_capacity(b.len().saturating_mul(40).min(16 * 1024 * 1024));
+                    for &(_, idx) in b.iter() {
+                        out.extend_from_slice(file.records[idx as usize].line_bytes(bytes));
+                        out.push(b'\n');
+                    }
+                    out
+                })
+                .collect();
+            for ch in rendered {
+                if !ch.is_empty() {
+                    writer.write_all(&ch)?;
+                }
+            }
+        }
+        return writer.flush();
+    }
+
+    let sorted_indices: Vec<u32> = match cfg.mode {
+        SortMode::Default => unreachable!(),
         SortMode::SizeA => {
             let mut keys: Vec<(u64, u32, u64, u32)> = file
                 .records

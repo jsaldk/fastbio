@@ -138,9 +138,21 @@ pub fn run(cfg: &GenomeCovArgs) -> io::Result<()> {
     let bytes = file.buf.as_bytes();
     let n_g = genome.order.len();
 
-    // Bucket starts & ends per genome chromosome
-    let mut starts_by_c: Vec<Vec<u64>> = (0..n_g).map(|_| Vec::new()).collect();
-    let mut ends_by_c: Vec<Vec<u64>> = (0..n_g).map(|_| Vec::new()).collect();
+    // Pre-count intervals per genome chromosome to avoid repeated Vec reallocations
+    let mut counts = vec![0usize; n_g];
+    for r in &file.records {
+        let cid = r.chrom as usize;
+        if cid < n_g {
+            if let Some(req_st) = cfg.strand {
+                if r.strand() != req_st {
+                    continue;
+                }
+            }
+            counts[cid] += 1;
+        }
+    }
+    let mut starts_by_c: Vec<Vec<u64>> = counts.iter().map(|&c| Vec::with_capacity(c)).collect();
+    let mut ends_by_c: Vec<Vec<u64>> = counts.into_iter().map(Vec::with_capacity).collect();
     let mut blocks = Vec::new();
 
     for r in &file.records {
@@ -203,7 +215,12 @@ pub fn run(cfg: &GenomeCovArgs) -> io::Result<()> {
                 ends.sort_unstable();
             }
 
-            let mut out = Vec::new();
+            let mut out = match cfg.mode {
+                GenomeCovMode::BedGraph | GenomeCovMode::BedGraphAll => {
+                    Vec::with_capacity(starts.len().saturating_mul(20).min(16 * 1024 * 1024))
+                }
+                _ => Vec::new(),
+            };
             let mut hist: FxHashMap<u64, u64> = FxHashMap::default();
 
             let mut si = 0usize;
