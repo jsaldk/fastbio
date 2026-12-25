@@ -1,3 +1,5 @@
+mod window;
+
 use crossbeam_channel as chan;
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 use std::collections::BTreeMap;
@@ -772,17 +774,14 @@ fn decompress_bgzf_parallel<W: Write>(
             s.spawn(move || {
                 let mut decompress = Decompress::new(false);
                 loop {
-                    let cur = next_idx_ref.load(Ordering::Relaxed);
-                    if cur >= total {
-                        break;
-                    }
-                    if cur >= expected_ref.load(Ordering::Acquire).saturating_add(window) {
-                        thread::yield_now();
-                        continue;
-                    }
-                    let idx = next_idx_ref.fetch_add(1, Ordering::Relaxed);
+                    let idx = next_idx_ref.load(Ordering::Relaxed);
                     if idx >= total {
                         break;
+                    }
+                    let written = expected_ref.load(Ordering::Acquire);
+                    if !window::reserve(next_idx_ref, idx, written, window) {
+                        thread::yield_now();
+                        continue;
                     }
                     let (start, end) = ranges[idx];
                     let mut out_buf = out_free_rx
@@ -889,17 +888,14 @@ fn decompress_multimember_parallel<W: Write>(
             s.spawn(move || {
                 let mut decompress = Decompress::new(false);
                 loop {
-                    let cur = next_idx_ref.load(Ordering::Relaxed);
-                    if cur >= total {
-                        break;
-                    }
-                    if cur >= expected_ref.load(Ordering::Acquire).saturating_add(window) {
-                        thread::yield_now();
-                        continue;
-                    }
-                    let idx = next_idx_ref.fetch_add(1, Ordering::Relaxed);
+                    let idx = next_idx_ref.load(Ordering::Relaxed);
                     if idx >= total {
                         break;
+                    }
+                    let written = expected_ref.load(Ordering::Acquire);
+                    if !window::reserve(next_idx_ref, idx, written, window) {
+                        thread::yield_now();
+                        continue;
                     }
                     let pos = cands[idx];
                     let mut out_buf = out_free_rx

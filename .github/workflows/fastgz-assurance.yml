@@ -1,0 +1,37 @@
+name: fastgz window
+on:
+  pull_request:
+    paths:
+      - "tools/fastgz/**"
+      - "assurance/fastgz/window.py"
+      - "assurance/fastgz/Window.*"
+      - ".github/workflows/fastgz-assurance.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Replay the model against the actual Rust reservation helper
+        run: |
+          rustc --version
+          rustc --edition=2021 --test tools/fastgz/src/gzip/window.rs -o "$RUNNER_TEMP/window"
+          "$RUNNER_TEMP/window"
+          python3 -B assurance/fastgz/window.py --rust
+      - name: Check both TLA+ variants with pinned TLC
+        working-directory: assurance/fastgz
+        run: |
+          curl -fsSL --retry 2 -o "$RUNNER_TEMP/tlc.jar" https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          echo "9b36e67cd0e1200c7c9cb7cb33ee3b23ace9df55d15e90a9a939f04a5a771ea1  $RUNNER_TEMP/tlc.jar" | sha256sum -c -
+          tlc() { java -Xmx512m -cp "$RUNNER_TEMP/tlc.jar" tlc2.TLC -workers 1 -config "$1" Window; }
+          tlc Window.cfg
+          sed 's/AtomicClaim = TRUE/AtomicClaim = FALSE/' Window.cfg > Old.cfg
+          if tlc Old.cfg > old.log 2>&1; then echo 'Missed stale admission'; exit 1; fi
+          cat old.log
+          grep -F 'Invariant Bounded is violated' old.log
