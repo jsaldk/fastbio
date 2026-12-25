@@ -1,0 +1,12 @@
+[package]
+name = "umap-hdbscan-fast"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Dependency-free Rust exact kNN, UMAP fuzzy graph + SGD layout, and HDBSCAN clustering."
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
