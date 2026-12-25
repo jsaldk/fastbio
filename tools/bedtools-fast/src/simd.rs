@@ -17,6 +17,7 @@ pub struct RawBedRec {
 extern "C" {
     fn bed_simd_backend_id() -> c_int;
     fn bed_simd_backend_name() -> *const c_char;
+    fn bed_simd_set_backend(id: c_int) -> c_int;
     fn bed_simd_find_byte(buf: *const u8, len: usize, target: u8) -> usize;
     fn bed_simd_parse_bed_chunk(
         buf: *const u8,
@@ -34,6 +35,22 @@ extern "C" {
 
 pub fn backend_id() -> i32 {
     unsafe { bed_simd_backend_id() }
+}
+
+pub fn set_backend_by_name(name: &str) -> Result<(), &'static str> {
+    let id = match name {
+        "auto" => -1,
+        "scalar" => 0,
+        "avx2" => 1,
+        "avx512" => 2,
+        _ => return Err("Invalid --simd value (expected auto, avx512, avx2, or scalar)"),
+    };
+    let rc = unsafe { bed_simd_set_backend(id) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err("Requested --simd backend is not supported on this CPU")
+    }
 }
 
 pub fn backend_name() -> &'static str {
@@ -109,7 +126,7 @@ pub fn push_fmt_g(out: &mut Vec<u8>, val: f64, prec: i32) {
         snprintf(
             tmp.as_mut_ptr() as *mut c_char,
             tmp.len(),
-            b"%.*g\0".as_ptr() as *const c_char,
+            c"%.*g".as_ptr() as *const c_char,
             prec as c_int,
             val,
         )
@@ -128,7 +145,7 @@ pub fn push_fmt_f(out: &mut Vec<u8>, val: f64, prec: i32) {
         snprintf(
             tmp.as_mut_ptr() as *mut c_char,
             tmp.len(),
-            b"%.*f\0".as_ptr() as *const c_char,
+            c"%.*f".as_ptr() as *const c_char,
             prec as c_int,
             val,
         )

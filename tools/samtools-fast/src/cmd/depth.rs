@@ -523,11 +523,11 @@ pub fn run(args: &[String]) -> io::Result<()> {
         // Determine if any cursor has reads on this tid
         let has_reads_on_tid = cursors
             .iter()
-            .any(|c| c.peek_tid_pos().map_or(false, |(t, _)| t == tid as i32));
+            .any(|c| c.peek_tid_pos().is_some_and(|(t, _)| t == tid as i32));
 
         // Skip unused chromosome unless -aa or explicit -a with -r/-b
         let emit_unused = all_mode >= 2
-            || (all_mode >= 1 && (region_filter.is_some() || bed.as_ref().map_or(false, |b| !b.by_tid[tid].is_empty())));
+            || (all_mode >= 1 && (region_filter.is_some() || bed.as_ref().is_some_and(|b| !b.by_tid[tid].is_empty())));
         if !has_reads_on_tid && !emit_unused {
             continue;
         }
@@ -723,6 +723,7 @@ fn run_single_bam_fast(
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_tid(
         ring: &mut DepthRing,
         tid: i32,

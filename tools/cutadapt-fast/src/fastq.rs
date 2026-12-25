@@ -39,14 +39,14 @@ impl SeqReader {
 
         let chained = io::Cursor::new(magic[..n].to_vec()).chain(raw);
         let mut reader: Box<dyn Read + Send> = if is_gz {
-            let br = BufReader::with_capacity(512 * 1024, chained);
+            let br = BufReader::with_capacity(256 * 1024, chained);
             Box::new(MultiGzDecoder::new(br))
         } else {
             Box::new(chained)
         };
 
-        let mut buf = vec![0u8; 4 * 1024 * 1024];
-        let filled = read_some(&mut *reader, &mut buf, 2 * 1024 * 1024)?;
+        let mut buf = vec![0u8; 2 * 1024 * 1024];
+        let filled = read_some(&mut *reader, &mut buf, 1024 * 1024)?;
         let first_non_ws = buf[..filled]
             .iter()
             .copied()
@@ -105,10 +105,8 @@ impl SeqReader {
         max_records: usize,
         exact_records: bool,
     ) -> io::Result<Option<RecordChunk>> {
-        if self.pos >= self.len {
-            if self.fill_more(target_bytes)? == 0 {
-                return Ok(None);
-            }
+        if self.pos >= self.len && self.fill_more(target_bytes)? == 0 {
+            return Ok(None);
         }
 
         while !self.eof && (self.len - self.pos) < target_bytes {
@@ -134,10 +132,8 @@ impl SeqReader {
     where
         F: FnMut(&[u8], &[RecordSpan]) -> io::Result<()>,
     {
-        if self.pos >= self.len {
-            if self.fill_more(target_bytes)? == 0 {
-                return Ok(false);
-            }
+        if self.pos >= self.len && self.fill_more(target_bytes)? == 0 {
+            return Ok(false);
         }
         while !self.eof && (self.len - self.pos) < target_bytes {
             if self.fill_more(target_bytes)? == 0 {
@@ -174,7 +170,8 @@ impl SeqReader {
         max_records: usize,
         exact_records: bool,
     ) -> io::Result<Option<RecordChunk>> {
-        let mut recs = Vec::with_capacity(max_records.min(8192));
+        let max_rec = max_records.min(8192);
+        let mut recs = Vec::with_capacity(max_rec);
         loop {
             recs.clear();
             let data = &self.buf[self.pos..self.len];
@@ -210,10 +207,8 @@ impl SeqReader {
         let mut recs = Vec::with_capacity(max_records.min(4096));
 
         loop {
-            if self.pos >= self.len {
-                if self.fill_more(1024 * 1024)? == 0 {
-                    break;
-                }
+            if self.pos >= self.len && self.fill_more(1024 * 1024)? == 0 {
+                break;
             }
 
             let data = &self.buf[self.pos..self.len];
@@ -475,8 +470,9 @@ impl OutputSink {
             None | Some("-") => (Box::new(io::stdout()), false),
             Some(p) => (Box::new(File::create(p)?), is_gzip_path(p)),
         };
+        let cap = if is_gzip { 256 * 1024 } else { 1024 * 1024 };
         Ok(Self {
-            writer: BufWriter::with_capacity(2 * 1024 * 1024, raw),
+            writer: BufWriter::with_capacity(cap, raw),
             is_gzip,
             level,
             wrote_any: false,

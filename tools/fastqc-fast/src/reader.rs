@@ -138,6 +138,11 @@ fn trim_cr(slice: &[u8]) -> &[u8] {
     }
 }
 
+enum OverRepTarget<'a> {
+    Build(&'a mut OverRepBuilder),
+    Frozen(&'a FrozenOverRepSet),
+}
+
 /// Single-pass zero-copy FASTQ parser over `data[..valid]`.
 /// Processes every complete 4-line FASTQ record in-place and returns `(bytes_consumed, next_idx_1based)`.
 /// If `eof` is true, also consumes a final record lacking a trailing newline.
@@ -147,15 +152,12 @@ fn process_fastq_inplace(
     eof: bool,
     start_idx_1based: u64,
     casava_filter: bool,
-    last_seq_len: &mut usize,
     stats: &mut WorkerStats,
-    mut overrep_builder: Option<&mut OverRepBuilder>,
-    frozen_overrep: Option<&FrozenOverRepSet>,
+    mut overrep: OverRepTarget<'_>,
 ) -> Result<(usize, u64), String> {
     let mut pos = 0usize;
     let len = data.len();
     let mut idx = start_idx_1based;
-    let _ = last_seq_len;
 
     while pos < len {
         // Skip empty lines (matching FastQFile.java)
@@ -241,14 +243,14 @@ fn process_fastq_inplace(
             continue;
         }
 
-        stats.process_read(
-            hdr,
-            seq,
-            qual,
-            idx,
-            overrep_builder.as_deref_mut(),
-            frozen_overrep,
-        );
+        match &mut overrep {
+            OverRepTarget::Build(b) => {
+                stats.process_read(hdr, seq, qual, idx, Some(&mut **b), None);
+            }
+            OverRepTarget::Frozen(f) => {
+                stats.process_read(hdr, seq, qual, idx, None, Some(*f));
+            }
+        }
         idx += 1;
     }
     Ok((pos, idx))
@@ -347,10 +349,8 @@ fn count_records_in_range(file: &File, start: u64, end: u64) -> io::Result<u64> 
             }
             p = nl + 1;
         }
-        if p < n {
-            if n - p > 1 || data[p] != b'\r' {
-                line_has_content = true;
-            }
+        if p < n && (n - p > 1 || data[p] != b'\r') {
+            line_has_content = true;
         }
         off += n as u64;
     }
@@ -374,7 +374,6 @@ fn process_plain_range(
     let mut valid = 0usize;
     let mut off = start;
     let mut next_idx = start_idx_1based;
-    let mut last_seq_len = 0usize;
 
     while off < end || valid > 0 {
         while off < end && valid < PLAIN_CHUNK {
@@ -398,10 +397,8 @@ fn process_plain_range(
             eof,
             next_idx,
             false,
-            &mut last_seq_len,
             stats,
-            None,
-            Some(frozen_overrep),
+            OverRepTarget::Frozen(frozen_overrep),
         )?;
         next_idx = new_idx;
         if consumed == 0 {
@@ -441,7 +438,6 @@ fn analyze_plain_fastq_parallel(
     let mut valid = 0usize;
     let mut file_off = 0u64;
     let mut next_idx = 1u64;
-    let mut last_seq_len = 0usize;
 
     while !overrep.frozen || (main_stats.tile_split_pos == -2 && !main_stats.tile_disabled) {
         if file_off < file_size && valid < STREAM_BUF_SIZE / 2 {
@@ -461,10 +457,8 @@ fn analyze_plain_fastq_parallel(
             eof,
             next_idx,
             false,
-            &mut last_seq_len,
             &mut main_stats,
-            Some(&mut overrep),
-            None,
+            OverRepTarget::Build(&mut overrep),
         )?;
         next_idx = new_idx;
         if consumed == 0 {
@@ -530,9 +524,9 @@ fn analyze_plain_fastq_parallel(
 
     let mut shard_starts = Vec::with_capacity(actual_shards);
     let mut cur_idx = next_idx;
-    for s in 0..actual_shards {
+    for &cnt in shard_counts.iter().take(actual_shards) {
         shard_starts.push(cur_idx);
-        cur_idx += shard_counts[s];
+        cur_idx += cnt;
     }
 
     // Pass 2 (parallel zero-copy pread + SIMD compute across all workers!)
@@ -807,7 +801,6 @@ fn analyze_fastq(
         let mut stats = WorkerStats::new(cfg, -2, false);
         let mut overrep = OverRepBuilder::new();
         let mut next_idx = 1u64;
-        let mut last_seq_len = 0usize;
 
         while !eof || valid > 0 {
             while !eof && valid < STREAM_BUF_SIZE {
@@ -831,10 +824,8 @@ fn analyze_fastq(
                 eof,
                 next_idx,
                 casava_filter,
-                &mut last_seq_len,
                 &mut stats,
-                Some(&mut overrep),
-                None,
+                OverRepTarget::Build(&mut overrep),
             )?;
             next_idx = new_idx;
             if consumed == 0 {
@@ -866,7 +857,6 @@ fn analyze_fastq(
     let mut overrep = OverRepBuilder::new();
     let mut next_idx = 1u64;
     let mut phase_a_buf = Vec::with_capacity(STREAM_BUF_SIZE);
-    let mut phase_a_last_len = 0usize;
 
     while !overrep.frozen || (main_stats.tile_split_pos == -2 && !main_stats.tile_disabled) {
         match chunk_reader
@@ -879,10 +869,8 @@ fn analyze_fastq(
                     true,
                     next_idx,
                     false,
-                    &mut phase_a_last_len,
                     &mut main_stats,
-                    Some(&mut overrep),
-                    None,
+                    OverRepTarget::Build(&mut overrep),
                 )?;
                 next_idx = new_idx;
             }
@@ -911,7 +899,6 @@ fn analyze_fastq(
             let res_lock = &worker_results;
             scope.spawn(move || {
                 let mut local = WorkerStats::new(cfg, locked_tile_split, true);
-                let mut last_len = 0usize;
                 let mut err: Option<String> = None;
                 while let Some(chunk) = q.pop() {
                     if let Err(e) = process_fastq_inplace(
@@ -919,10 +906,8 @@ fn analyze_fastq(
                         true,
                         chunk.start_idx_1based,
                         false,
-                        &mut last_len,
                         &mut local,
-                        None,
-                        Some(&fr),
+                        OverRepTarget::Frozen(&fr),
                     ) {
                         err = Some(e);
                         q.recycle_buf(chunk.data);
@@ -992,6 +977,36 @@ fn revcomp_in_place(seq: &mut [u8]) {
     }
 }
 
+#[inline]
+fn parse_u16_ascii(bytes: &[u8]) -> u16 {
+    let mut val = 0u32;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return 0;
+        }
+        val = val * 10 + (b - b'0') as u32;
+    }
+    val.min(u16::MAX as u32) as u16
+}
+
+#[inline]
+fn next_tab_field<'a>(line: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    if *pos > line.len() {
+        return None;
+    }
+    let start = *pos;
+    match memchr(b'\t', &line[start..]) {
+        Some(off) => {
+            *pos = start + off + 1;
+            Some(&line[start..start + off])
+        }
+        None => {
+            *pos = line.len() + 1;
+            Some(&line[start..])
+        }
+    }
+}
+
 fn analyze_sam(
     input: &str,
     display_name: String,
@@ -1003,7 +1018,7 @@ fn analyze_sam(
     let mut br = BufReader::with_capacity(1 << 20, reader);
     let mut stats = WorkerStats::new(cfg, -2, false);
     let mut overrep = OverRepBuilder::new();
-    let mut line = String::new();
+    let mut line: Vec<u8> = Vec::with_capacity(4096);
     let mut seq_buf = Vec::new();
     let mut qual_buf = Vec::new();
     let mut idx = 1u64;
@@ -1011,43 +1026,65 @@ fn analyze_sam(
     loop {
         line.clear();
         let n = br
-            .read_line(&mut line)
+            .read_until(b'\n', &mut line)
             .map_err(|e| format!("SAM read error: {}", e))?;
         if n == 0 {
             break;
         }
-        if line.starts_with('@') || line.trim().is_empty() {
+        let mut rec = line.as_slice();
+        while let Some(&b) = rec.last() {
+            if b == b'\n' || b == b'\r' {
+                rec = &rec[..rec.len() - 1];
+            } else {
+                break;
+            }
+        }
+        if rec.is_empty() || rec[0] == b'@' || rec.iter().all(|b| b.is_ascii_whitespace()) {
             continue;
         }
-        let mut fields = line.trim_end_matches(&['\r', '\n'][..]).split('\t');
-        let qname = match fields.next() {
+        let mut p = 0usize;
+        let qname = match next_tab_field(rec, &mut p) {
             Some(s) => s,
             None => continue,
         };
-        let flag: u16 = fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let flag = match next_tab_field(rec, &mut p) {
+            Some(s) => parse_u16_ascii(s),
+            None => continue,
+        };
         if only_mapped && (flag & 4) != 0 {
             continue;
         }
-        let seq_str = match fields.nth(7) {
+        // Skip fields 2..8 (RNAME, POS, MAPQ, CIGAR, RNEXT, PNEXT, TLEN)
+        let mut ok = true;
+        for _ in 0..7 {
+            if next_tab_field(rec, &mut p).is_none() {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let seq_bytes = match next_tab_field(rec, &mut p) {
             Some(s) => s,
             None => continue,
         };
-        let qual_str = match fields.next() {
+        let qual_bytes = match next_tab_field(rec, &mut p) {
             Some(s) => s,
             None => continue,
         };
         seq_buf.clear();
-        seq_buf.extend_from_slice(seq_str.as_bytes());
+        seq_buf.extend_from_slice(seq_bytes);
         qual_buf.clear();
-        if !(qual_str == "*" && seq_buf.len() != 1) {
-            qual_buf.extend_from_slice(qual_str.as_bytes());
+        if !(qual_bytes == b"*" && seq_buf.len() != 1) {
+            qual_buf.extend_from_slice(qual_bytes);
         }
         if (flag & 16) != 0 {
             revcomp_in_place(&mut seq_buf);
             qual_buf.reverse();
         }
         stats.process_read(
-            qname.as_bytes(),
+            qname,
             &seq_buf,
             &qual_buf,
             idx,
@@ -1150,7 +1187,7 @@ fn analyze_bam(
             &rec_buf[32..name_end]
         };
         let seq_off = 32 + l_read_name + n_cigar_op * 4;
-        let seq_bytes_len = (l_seq + 1) / 2;
+        let seq_bytes_len = l_seq.div_ceil(2);
         let qual_off = seq_off + seq_bytes_len;
         if qual_off + l_seq > block_size {
             continue;

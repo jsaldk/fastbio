@@ -10,7 +10,7 @@ use crate::io::{
 
 fn print_help() {
     println!(
-        "bedextract (bedops-fast 0.1.0)\n\
+        "bedextract (bedops-fast {})\n\
          \n\
          Usage:\n\
          \x20 bedextract --list-chr <sorted.bed>\n\
@@ -20,7 +20,8 @@ fn print_help() {
          Options:\n\
          \x20 --list-chr   Print unique chromosome names in sorted order\n\
          \x20 --help       Show this help message\n\
-         \x20 --version    Show version information"
+         \x20 --version    Show version information",
+        crate::VERSION
     );
 }
 
@@ -133,7 +134,7 @@ pub fn run(args: &[String]) -> Result<(), BedError> {
         return Ok(());
     }
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("bedextract (bedops-fast 0.1.0)");
+        println!("bedextract (bedops-fast {})", crate::VERSION);
         return Ok(());
     }
 

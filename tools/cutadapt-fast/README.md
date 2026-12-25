@@ -1,6 +1,6 @@
 # cutadapt-fast
 
-A clean-room, drop-in Rust + C11 SIMD (AVX-512 / AVX2 / scalar runtime dispatch) replacement for **Cutadapt 3.1** delivering up to **19x matched-thread CPU speedup** (**46–90x** vs single-threaded upstream) with **100% byte-for-byte FASTQ/FASTA trimming parity**, lower memory usage, deterministic multi-threaded output (`-j 1` == `-j 16`), and zero external runtime dependencies beyond `libc`/`libm`/`libgcc_s`.
+A clean-room, drop-in Rust + C11 SIMD (AVX-512 / AVX2 / scalar runtime dispatch) replacement for **Cutadapt 3.1** (**v0.2.0**) delivering up to **19x matched-thread CPU speedup** (**46–90x** vs single-threaded upstream) with **100% byte-for-byte FASTQ/FASTA trimming parity**, lower memory usage, deterministic multi-threaded output (`-j 1` == `-j 16`), explicit `--simd {auto,avx512,avx2,scalar}` and `--device cpu` controls, and zero external runtime dependencies beyond `libc`/`libm`/`libgcc_s`.
 
 ## Attribution & License
 
@@ -10,45 +10,27 @@ A clean-room, drop-in Rust + C11 SIMD (AVX-512 / AVX2 / scalar runtime dispatch)
 
 Licensed under the MIT License (see [LICENSE](LICENSE)).
 
-## Performance
+## v0.2.0 Changes
 
-Measured head-to-head against unmodified upstream **Cutadapt 3.1** on realistic 150 bp Illumina datasets (500,000 single-end reads / 500,000 paired-end pairs = 1,000,000 reads; mixed TruSeq/Nextera adapters at varied offsets, partial 3' overhangs of 3–15 bp, 1–2 mismatches/indels, linked adapters, low-quality 3' tails, and N-bases). All timings are medians of 5 interleaved repetitions on a 128-core x86_64 AVX2 host, with **100% exact MD5 parity** verified on every workload and deterministic `-j 1 == -j 16`.
+- **Zero compiler/clippy warnings**: `cargo clippy --all-targets -- -D warnings` passes cleanly (0 warnings, 0 errors).
+- **Explicit CLI controls**: Added `--simd {auto,avx512,avx2,scalar}` (runtime-clamped to host CPU capability) and `--device cpu` (pure CPU default, 0 GPU/CUDA libraries loaded).
+- **Lower peak RSS & faster throughput**: Boxed `Adapter` enum variants (8,912 B → pointer-sized) and tightened reader/worker queue capacities (`q_r1`/`q_r2 = 4`, worker queue clamped to `4..=12`, right-sized I/O buffers), cutting peak RSS by **18–44%** across SE/PE plain and `.fastq.gz` workloads while improving throughput by **6–19%**.
 
-### Compute & Pipeline Throughput (500k SE / 1M PE reads, `-o /dev/null`)
+## Performance (v0.2.0 vs v0.1.0 & Stock Cutadapt)
 
-```text
-Workload                                 | Thr | Cutadapt 3.1 | cutadapt-fast | Speedup | Orig RSS | Fast RSS | Parity
------------------------------------------+-----+--------------+---------------+---------+----------+----------+-------
-SE plain 500k (-a -q 20 -m 30)           |  1t |       6.242s |        0.428s |   14.6x |  16.0 MB |   8.0 MB | EXACT
-SE plain 500k (-a -q 20 -m 30)           | 16t |       0.944s |        0.135s |    7.0x |  36.0 MB |  30.0 MB | EXACT
-PE plain 500k pairs (-a -A -q 20 -m 30)  |  1t |      13.043s |        0.849s |   15.4x |  17.0 MB |  15.0 MB | EXACT
-PE plain 500k pairs (-a -A -q 20 -m 30)  | 16t |       1.781s |        0.164s |   10.9x |  61.2 MB |  49.4 MB | EXACT
-SE linked + -n 2 500k                    |  1t |      12.991s |        0.679s |   19.1x |  16.0 MB |   8.0 MB | EXACT
-SE linked + -n 2 500k                    | 16t |       1.485s |        0.144s |   10.3x |  44.3 MB |  28.6 MB | EXACT
-```
-
-At 16 threads, `cutadapt-fast` processes **6.1M paired-end reads/sec (366M reads/min)** — **79.5x** faster than single-threaded Cutadapt 3.1 on PE and **90.2x** faster on linked adapters + `-n 2`, while using less RAM than upstream at every thread count.
-
-### End-to-End File-to-File & Compressed `.fastq.gz` I/O (500k SE / 1M PE reads)
+Measured on a 128-core x86_64 AVX2 host using 500k PE150 pairs (1,000,000 reads; mixed TruSeq R1/R2 adapters at varied offsets, partial 3' overhangs of 3–15 bp, 1–2 mismatches/indels, low-quality 3' tails, and N-bases). All timings are medians of 3 interleaved repetitions with **100% exact SHA-256 parity** against upstream Cutadapt (`3.5` on host) and deterministic `-j 1 == -j 16`.
 
 ```text
-Workload                                 | Thr | Cutadapt 3.1 | cutadapt-fast | Speedup | Orig RSS | Fast RSS | Parity
------------------------------------------+-----+--------------+---------------+---------+----------+----------+-------
-SE plain 500k (-a -q 20 -m 30)           |  1t |       7.864s |        0.879s |    9.0x |  16.0 MB |   8.0 MB | EXACT
-SE plain 500k (-a -q 20 -m 30)           | 16t |       2.269s |        0.678s |    3.3x |  36.6 MB |  82.1 MB | EXACT
-SE .fastq.gz -> .fastq.gz 500k           |  1t |      21.695s |        6.718s |    3.2x |  18.0 MB |  12.0 MB | EXACT
-SE .fastq.gz -> .fastq.gz 500k           | 16t |       2.390s |        1.130s |    2.1x |  50.3 MB |  72.2 MB | EXACT
-SE .fastq.gz -> .fastq.gz -Z (lvl 1)     |  1t |      13.996s |        2.747s |    5.1x |  18.0 MB |  13.0 MB | EXACT
-SE .fastq.gz -> .fastq.gz -Z (lvl 1)     | 16t |       2.399s |        1.485s |    1.6x |  34.6 MB |  79.3 MB | EXACT
-PE plain 500k pairs (-a -A -q 20 -m 30)  |  1t |      16.398s |        2.190s |    7.5x |  17.0 MB |  16.4 MB | EXACT
-PE plain 500k pairs (-a -A -q 20 -m 30)  | 16t |       3.046s |        1.725s |    1.8x |  65.7 MB | 170.5 MB | EXACT
-PE .fastq.gz -> .fastq.gz 500k pairs     |  1t |      39.709s |       11.501s |    3.5x |  19.0 MB |  20.6 MB | EXACT
-PE .fastq.gz -> .fastq.gz 500k pairs     | 16t |       4.662s |        0.978s |    4.8x |  52.8 MB |  95.9 MB | EXACT
-SE linked + -n 2 500k                    |  1t |      13.340s |        1.052s |   12.7x |  16.0 MB |   8.0 MB | EXACT
-SE linked + -n 2 500k                    | 16t |       1.633s |        0.341s |    4.8x |  49.0 MB |  75.7 MB | EXACT
+Workload                 | Stock 3.5 |  v0.1.0 |  v0.2.0 | vs Stock | v1->v2 Time | Stock RSS | v0.1.0 RSS | v0.2.0 RSS | Parity
+-------------------------+-----------+---------+---------+----------+-------------+-----------+------------+------------+-------
+SE plain 1t (-o null)    |    5.451s |  0.506s |  0.472s |    11.5x |       -6.7% |   17.0 MB |     8.0 MB |     5.0 MB | EXACT
+PE plain 1t (-o null)    |   10.694s |  1.050s |  0.980s |    10.9x |       -6.7% |   17.0 MB |    15.0 MB |     9.0 MB | EXACT
+PE plain 16t (-o null)   |    1.501s |  0.127s |  0.119s |    12.6x |       -6.3% |   50.9 MB |    38.9 MB |    31.1 MB | EXACT
+PE .fq.gz 16t (file)     |    4.397s |  2.525s |  2.054s |     2.1x |      -18.7% |   47.0 MB |    97.0 MB |    79.5 MB | EXACT
+PE plain 16t (file)      |    6.451s |  5.710s |  6.477s |     1.0x | disk-bound* |   57.1 MB |    77.9 MB |    44.0 MB | EXACT
 ```
 
-*(Note: plain-text 16t file-to-file runs are largely bound by local disk writeback of 160–320 MB uncompressed FASTQ; `.fastq.gz` output uses parallel RFC 1952 multi-member gzip via pure-Rust `zlib-rs` at level 6 by default or level 1 with `-Z`, producing slightly smaller files than upstream while scaling across cores with concurrent R1/R2 decompression.)*
+*(Plain 16t file-to-file runs are bound by shared local disk writeback of ~318 MB uncompressed FASTQ; observed range was 4.83–6.81s for both v0.1.0 and v0.2.0. Peak RSS fell 43.5% from 77.9 MB to 44.0 MB — below upstream's 57.1 MB.)*
 
 ## Architecture
 

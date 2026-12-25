@@ -129,19 +129,23 @@ pub fn pack_palindrome(prefix: &[u8], seq: &[u8], reverse: bool, out: &mut Vec<u
     }
 }
 
+pub struct SeedScan<'a> {
+    pub adapt_pack: &'a [u64],
+    pub fixed_mask: u64,
+    pub stride: i32,
+    pub max_bits: i32,
+}
+
 #[inline]
 pub fn scan_seeds_masked(
     read_pack: &[u64],
     read_len: usize,
     max_i: usize,
-    adapt_pack: &[u64],
-    fixed_mask: u64,
-    stride: i32,
-    max_bits: i32,
+    scan: SeedScan<'_>,
     out_offsets: &mut Vec<i32>,
 ) {
     out_offsets.clear();
-    if max_i == 0 || adapt_pack.is_empty() {
+    if max_i == 0 || scan.adapt_pack.is_empty() {
         return;
     }
     if out_offsets.capacity() < 256 {
@@ -153,11 +157,11 @@ pub fn scan_seeds_masked(
             read_pack.as_ptr(),
             read_len,
             max_i,
-            adapt_pack.as_ptr(),
-            adapt_pack.len(),
-            fixed_mask,
-            stride,
-            max_bits,
+            scan.adapt_pack.as_ptr(),
+            scan.adapt_pack.len(),
+            scan.fixed_mask,
+            scan.stride,
+            scan.max_bits,
             out_offsets.as_mut_ptr(),
             cap,
         )
@@ -174,11 +178,11 @@ pub fn scan_seeds_masked(
                 read_pack.as_ptr(),
                 read_len,
                 max_i,
-                adapt_pack.as_ptr(),
-                adapt_pack.len(),
-                fixed_mask,
-                stride,
-                max_bits,
+                scan.adapt_pack.as_ptr(),
+                scan.adapt_pack.len(),
+                scan.fixed_mask,
+                scan.stride,
+                scan.max_bits,
                 out_offsets.as_mut_ptr(),
                 new_cap,
             )
@@ -566,7 +570,18 @@ mod tests {
                 pack_external(&clean, &mut rp);
                 let adapt_seeds = [rp[5], rp[len - 16] ^ 0x30];
                 let mut o_simd = Vec::new();
-                scan_seeds_masked(&rp, len, len - 15, &adapt_seeds, u64::MAX, 4, 4, &mut o_simd);
+                scan_seeds_masked(
+                    &rp,
+                    len,
+                    len - 15,
+                    SeedScan {
+                        adapt_pack: &adapt_seeds,
+                        fixed_mask: u64::MAX,
+                        stride: 4,
+                        max_bits: 4,
+                    },
+                    &mut o_simd,
+                );
                 let mut o_scal = vec![0i32; 512];
                 let n_scal = unsafe {
                     tm_scan_seeds_masked_scalar(

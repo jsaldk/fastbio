@@ -38,12 +38,20 @@ fn test_version_and_info() {
     let out = Command::new(bin_path()).arg("--version").output().unwrap();
     assert!(out.status.success());
     let s = String::from_utf8_lossy(&out.stdout);
-    assert!(s.contains("samtools 1.7 (samtools-fast 0.1.0)"));
+    assert!(s.contains("samtools 1.7 (samtools-fast 0.2.0)"));
 
     let info = Command::new(bin_path()).arg("--info").output().unwrap();
     assert!(info.status.success());
     let is = String::from_utf8_lossy(&info.stdout);
     assert!(is.contains("simd_backend:"));
+    assert!(is.contains("device: cpu"));
+
+    let scalar = Command::new(bin_path())
+        .args(["--simd", "scalar", "--device", "cpu", "--info"])
+        .output()
+        .unwrap();
+    assert!(scalar.status.success());
+    assert!(String::from_utf8_lossy(&scalar.stdout).contains("simd_backend: scalar"));
 }
 
 #[test]

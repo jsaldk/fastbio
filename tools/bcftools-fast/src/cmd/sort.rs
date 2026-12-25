@@ -297,7 +297,7 @@ fn emit_sorted_in_memory(
     for chunk in recs.chunks(batch_recs) {
         if out_fmt.is_bcf() {
             if threads > 1 && chunk.len() >= 1024 {
-                let sub = (chunk.len() + threads - 1) / threads;
+                let sub = chunk.len().div_ceil(threads);
                 let parts: io::Result<Vec<Vec<u8>>> = chunk
                     .par_chunks(sub)
                     .map(|sc| {

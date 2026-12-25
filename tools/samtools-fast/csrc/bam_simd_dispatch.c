@@ -1,5 +1,7 @@
 #include "bam_simd.h"
 #include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
 
 enum {
     SIMD_UNINIT = 0,
@@ -10,11 +12,7 @@ enum {
 
 static _Atomic int g_simd_level = SIMD_UNINIT;
 
-static int detect_simd_level(void) {
-    int lvl = atomic_load_explicit(&g_simd_level, memory_order_acquire);
-    if (lvl != SIMD_UNINIT) {
-        return lvl;
-    }
+static int cpu_max_simd_level(void) {
     int detected = SIMD_SCALAR;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     __builtin_cpu_init();
@@ -26,6 +24,48 @@ static int detect_simd_level(void) {
         detected = SIMD_AVX2;
     }
 #endif
+    return detected;
+}
+
+int bam_simd_set_mode(const char *mode) {
+    if (!mode || strcmp(mode, "auto") == 0) {
+        int detected = cpu_max_simd_level();
+        atomic_store_explicit(&g_simd_level, detected, memory_order_release);
+        return 0;
+    }
+    if (strcmp(mode, "scalar") == 0) {
+        atomic_store_explicit(&g_simd_level, SIMD_SCALAR, memory_order_release);
+        return 0;
+    }
+    if (strcmp(mode, "avx2") == 0) {
+        if (cpu_max_simd_level() < SIMD_AVX2) {
+            return -1;
+        }
+        atomic_store_explicit(&g_simd_level, SIMD_AVX2, memory_order_release);
+        return 0;
+    }
+    if (strcmp(mode, "avx512") == 0) {
+        if (cpu_max_simd_level() < SIMD_AVX512) {
+            return -1;
+        }
+        atomic_store_explicit(&g_simd_level, SIMD_AVX512, memory_order_release);
+        return 0;
+    }
+    return -2;
+}
+
+static int detect_simd_level(void) {
+    int lvl = atomic_load_explicit(&g_simd_level, memory_order_acquire);
+    if (lvl != SIMD_UNINIT) {
+        return lvl;
+    }
+    const char *env = getenv("SAMTOOLS_FAST_SIMD");
+    if (env && env[0] != '\0') {
+        if (bam_simd_set_mode(env) == 0) {
+            return atomic_load_explicit(&g_simd_level, memory_order_acquire);
+        }
+    }
+    int detected = cpu_max_simd_level();
     atomic_store_explicit(&g_simd_level, detected, memory_order_release);
     return detected;
 }

@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 
 use rayon::prelude::*;
 
@@ -207,6 +207,29 @@ pub fn run(args: &[String]) -> io::Result<()> {
         );
     }
 
+    // Fast streaming SAM -> BAM path (avoids mmap RSS inflation on large SAM files).
+    if out_bam && !count_only && !header_only && region_specs.is_empty() && in_path != "-" {
+        let mut f = File::open(in_path)?;
+        let meta = f.metadata()?;
+        if meta.is_file() && meta.len() > 0 {
+            let mut magic = [0u8; 4];
+            let got = f.read(&mut magic)?;
+            let is_bam = (got >= 2 && magic[0] == 0x1f && magic[1] == 0x8b)
+                || (got == 4 && &magic == b"BAM\x01");
+            if !is_bam {
+                let chained = io::Cursor::new(magic[..got].to_vec()).chain(f);
+                return stream_sam_to_bam(
+                    chained,
+                    filter,
+                    bed_path.as_deref(),
+                    comp_level,
+                    threads,
+                    out_writer,
+                );
+            }
+        }
+    }
+
     // Full-stream path (BAM or SAM)
     let mut input = AlignmentInput::open(in_path, threads)?;
     let hdr = input.header().clone();
@@ -247,7 +270,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
                         if filter.passes(rec)
                             && bed
                                 .as_ref()
-                                .map_or(true, |b| b.overlaps(rec.tid(), rec.pos(), rec.end_pos()))
+                                .is_none_or(|b| b.overlaps(rec.tid(), rec.pos(), rec.end_pos()))
                         {
                             count += 1;
                         }
@@ -347,10 +370,14 @@ pub fn run(args: &[String]) -> io::Result<()> {
                 };
 
                 if threads > 1 && slices.len() > 1 {
-                    let parts: io::Result<Vec<Vec<u8>>> =
-                        slices.par_iter().map(|&s| process_slice(s)).collect();
-                    for part in parts? {
-                        w.write_all(&part)?;
+                    // Process in bounded windows so peak RSS stays tiny on huge SAM inputs.
+                    let window_slices = (threads * 2).max(4);
+                    for win in slices.chunks(window_slices) {
+                        let parts: io::Result<Vec<Vec<u8>>> =
+                            win.par_iter().map(|&s| process_slice(s)).collect();
+                        for part in parts? {
+                            w.write_all(&part)?;
+                        }
                     }
                 } else {
                     // Single-threaded streaming: write each compressed BGZF block directly (low RSS!)
@@ -461,7 +488,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
             AlignmentInput::Bam(bam) => {
                 while let Some((slab_ref, rec_spans)) = bam.next_zero_copy_batch(&mut spans)? {
                     if threads > 1 && rec_spans.len() >= 1024 {
-                        let chunk_sz = (rec_spans.len() + threads * 2 - 1) / (threads * 2);
+                        let chunk_sz = rec_spans.len().div_ceil(threads * 2);
                         let formatted: Vec<Vec<u8>> = rec_spans
                             .par_chunks(chunk_sz)
                             .map(|ch| {
@@ -678,6 +705,181 @@ fn run_region_queries(
         }
     }
 }
+fn stream_sam_to_bam<R: Read>(
+    mut reader: R,
+    filter: ViewFilter,
+    bed_path: Option<&str>,
+    comp_level: u32,
+    threads: usize,
+    out_writer: Box<dyn Write>,
+) -> io::Result<()> {
+    let mut header_bytes = Vec::with_capacity(64 * 1024);
+    let mut chunk_buf = vec![0u8; 16 * 1024 * 1024];
+    let mut valid = 0usize;
+    let mut eof = false;
+    let mut scan = 0usize;
+
+    // Read until we have the complete SAM header (first non-'@' line or EOF).
+    let hdr = loop {
+        if !eof {
+            if valid == chunk_buf.len() {
+                chunk_buf.resize(chunk_buf.len() * 2, 0);
+            }
+            let n = reader.read(&mut chunk_buf[valid..])?;
+            if n == 0 {
+                eof = true;
+            } else {
+                valid += n;
+            }
+        }
+        header_bytes.extend_from_slice(&chunk_buf[..valid]);
+        let mut done = false;
+        while scan < header_bytes.len() {
+            if header_bytes[scan] != b'@' {
+                done = true;
+                break;
+            }
+            match memchr::memchr(b'\n', &header_bytes[scan..]) {
+                Some(off) => scan += off + 1,
+                None => break,
+            }
+        }
+        if done || eof {
+            let (hdr, pos) = crate::sam::parse_sam_header(&header_bytes)?;
+            let remain = header_bytes.len() - pos;
+            if remain > chunk_buf.len() {
+                chunk_buf.resize(remain, 0);
+            }
+            chunk_buf[..remain].copy_from_slice(&header_bytes[pos..]);
+            valid = remain;
+            break hdr;
+        }
+        valid = 0;
+    };
+
+    let bed = match bed_path {
+        Some(bp) => Some(BedIntervals::from_path(bp, &hdr)?),
+        None => None,
+    };
+    let no_filter = filter.req_flags == 0
+        && filter.excl_flags == 0
+        && filter.excl_all_flags == 0
+        && filter.min_mapq == 0
+        && bed.is_none();
+
+    let mut w = BufWriter::with_capacity(2 * 1024 * 1024, out_writer);
+    let mut hdr_bytes = Vec::new();
+    hdr.encode_bam_header(&mut hdr_bytes);
+    for chunk in hdr_bytes.chunks(BGZF_BLOCK_SIZE) {
+        w.write_all(&compress_bgzf_block(chunk, comp_level)?)?;
+    }
+
+    let hdr_ref = &hdr;
+    let bed_ref = bed.as_ref();
+    let process_slice = |sub: &[u8]| -> io::Result<Vec<u8>> {
+        let mut raw_block = Vec::with_capacity(BGZF_BLOCK_SIZE + 4096);
+        let mut comp_out = Vec::with_capacity(sub.len() / 2);
+        let mut rec_tmp = Vec::with_capacity(512);
+        let mut p = 0;
+        while p < sub.len() {
+            let nl = match memchr::memchr(b'\n', &sub[p..]) {
+                Some(off) => p + off,
+                None => sub.len(),
+            };
+            let line = &sub[p..nl];
+            p = (nl + 1).min(sub.len());
+            if line.is_empty() || line == b"\r" {
+                continue;
+            }
+            if no_filter {
+                parse_sam_line_to_bam(line, hdr_ref, &mut raw_block, true)?;
+            } else {
+                rec_tmp.clear();
+                parse_sam_line_to_bam(line, hdr_ref, &mut rec_tmp, false)?;
+                let rec = BamRecRef::from_validated(&rec_tmp);
+                if !filter.passes(rec) {
+                    continue;
+                }
+                if let Some(b) = bed_ref {
+                    if !b.overlaps(rec.tid(), rec.pos(), rec.end_pos()) {
+                        continue;
+                    }
+                }
+                raw_block.extend_from_slice(&(rec_tmp.len() as u32).to_le_bytes());
+                raw_block.extend_from_slice(&rec_tmp);
+            }
+            if raw_block.len() >= BGZF_BLOCK_SIZE {
+                let mut off = 0;
+                while off + BGZF_BLOCK_SIZE <= raw_block.len() {
+                    let blk = compress_bgzf_block(
+                        &raw_block[off..off + BGZF_BLOCK_SIZE],
+                        comp_level,
+                    )?;
+                    comp_out.extend_from_slice(&blk);
+                    off += BGZF_BLOCK_SIZE;
+                }
+                let rem = raw_block.len() - off;
+                if rem > 0 {
+                    raw_block.copy_within(off.., 0);
+                }
+                raw_block.truncate(rem);
+            }
+        }
+        if !raw_block.is_empty() {
+            let blk = compress_bgzf_block(&raw_block, comp_level)?;
+            comp_out.extend_from_slice(&blk);
+        }
+        Ok(comp_out)
+    };
+
+    loop {
+        if !eof {
+            while valid < chunk_buf.len() {
+                let n = reader.read(&mut chunk_buf[valid..])?;
+                if n == 0 {
+                    eof = true;
+                    break;
+                }
+                valid += n;
+            }
+        }
+        if valid == 0 {
+            break;
+        }
+        let process_end = if eof {
+            valid
+        } else if let Some(last_nl) = memchr::memrchr(b'\n', &chunk_buf[..valid]) {
+            last_nl + 1
+        } else {
+            // Single SAM line longer than current buffer; grow and keep reading.
+            chunk_buf.resize(chunk_buf.len() * 2, 0);
+            continue;
+        };
+        let window = &chunk_buf[..process_end];
+        if !window.is_empty() {
+            if threads > 1 && window.len() >= 256 * 1024 {
+                let n_slices = (window.len() / (1024 * 1024)).clamp(threads, 64);
+                let slices = split_newline_chunks(window, n_slices);
+                let parts: io::Result<Vec<Vec<u8>>> =
+                    slices.par_iter().map(|&s| process_slice(s)).collect();
+                for part in parts? {
+                    w.write_all(&part)?;
+                }
+            } else {
+                w.write_all(&process_slice(window)?)?;
+            }
+        }
+        let rem = valid - process_end;
+        if rem > 0 {
+            chunk_buf.copy_within(process_end..valid, 0);
+        }
+        valid = rem;
+    }
+
+    w.write_all(&BGZF_EOF_BLOCK)?;
+    w.flush()
+}
+
 fn write_header_only(
     hdr: &BamHeader,
     out_bam: bool,

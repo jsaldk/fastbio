@@ -1,5 +1,5 @@
 use flate2::bufread::MultiGzDecoder;
-use flate2::{Compression, GzBuilder};
+use flate2::{Compress, Compression, Crc, FlushCompress, Status};
 use memchr::memchr;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -366,14 +366,67 @@ fn read_some<R: Read + ?Sized>(r: &mut R, buf: &mut [u8], target: usize) -> io::
     Ok(got)
 }
 
+/// Reusable RFC 1952 gzip member encoder (mtime = 0, OS = unknown/0xff).
+/// Reuses the underlying zlib-rs deflate state across chunks to eliminate per-chunk state allocations.
+pub struct GzipMemberEncoder {
+    compress: Compress,
+    crc: Crc,
+}
+
+impl GzipMemberEncoder {
+    pub fn new() -> Self {
+        Self {
+            compress: Compress::new(Compression::default(), false),
+            crc: Crc::new(),
+        }
+    }
+
+    pub fn encode_vec(&mut self, raw: &[u8]) -> io::Result<Vec<u8>> {
+        let mut out = Vec::with_capacity((raw.len() / 2).max(64) + 18);
+        self.encode_into(raw, &mut out)?;
+        Ok(out)
+    }
+
+    pub fn encode_into(&mut self, raw: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+        out.clear();
+        // RFC 1952 header: ID1, ID2, CM=8 (deflate), FLG=0, MTIME=0, XFL=0, OS=0xff
+        out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff]);
+        self.crc.reset();
+        self.crc.update(raw);
+        self.compress.reset();
+
+        let mut consumed = 0usize;
+        loop {
+            let spare = out.capacity().saturating_sub(out.len());
+            if spare < 4096 {
+                out.reserve(raw.len().saturating_sub(consumed).max(16384));
+            }
+            let before_in = self.compress.total_in();
+            let status = self
+                .compress
+                .compress_vec(&raw[consumed..], out, FlushCompress::Finish)
+                .map_err(io::Error::other)?;
+            consumed += (self.compress.total_in() - before_in) as usize;
+            match status {
+                Status::StreamEnd => break,
+                Status::Ok | Status::BufError => {
+                    if out.len() == out.capacity() {
+                        out.reserve(16384);
+                    }
+                }
+            }
+        }
+
+        out.extend_from_slice(&self.crc.sum().to_le_bytes());
+        out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        Ok(())
+    }
+}
+
 /// Compress a raw byte buffer into a deterministic RFC 1952 gzip member (mtime = 0).
 pub fn compress_gzip_member(raw: &[u8]) -> io::Result<Vec<u8>> {
-    let cap = (raw.len() / 2).max(64);
-    let mut enc = GzBuilder::new()
-        .mtime(0)
-        .write(Vec::with_capacity(cap), Compression::default());
-    enc.write_all(raw)?;
-    enc.finish()
+    let mut enc = GzipMemberEncoder::new();
+    enc.encode_vec(raw)
 }
 
 pub struct OutputSink {

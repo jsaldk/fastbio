@@ -10,7 +10,7 @@ use crate::io::{
 
 fn print_help() {
     println!(
-        "closest-features (bedops-fast 0.1.0)\n\
+        "closest-features (bedops-fast {})\n\
          \n\
          Usage:\n\
          \x20 closest-features [options] <input.bed> <query.bed>\n\
@@ -27,7 +27,8 @@ fn print_help() {
          \x20 --ec               Validate input sorting and BED formatting strictly\n\
          \x20 --header           Skip header lines\n\
          \x20 --help             Show this help message\n\
-         \x20 --version          Show version information"
+         \x20 --version          Show version information",
+        crate::VERSION
     );
 }
 
@@ -155,17 +156,15 @@ fn sweep_closest<'a>(
                 if best_non_r.is_none() {
                     best_non_r = Some(q);
                 }
-            } else if q.end > r.start {
-                if !opts.no_overlaps {
-                    if is_left_overlap(r.start, r.end, q.start, q.end) {
-                        if q.start <= r.start {
-                            left_le = Some(q);
-                        } else if left_gt.is_none() {
-                            left_gt = Some(q);
-                        }
-                    } else {
-                        right_ovr = Some(q);
+            } else if q.end > r.start && !opts.no_overlaps {
+                if is_left_overlap(r.start, r.end, q.start, q.end) {
+                    if q.start <= r.start {
+                        left_le = Some(q);
+                    } else if left_gt.is_none() {
+                        left_gt = Some(q);
                     }
+                } else {
+                    right_ovr = Some(q);
                 }
             }
         }
@@ -255,7 +254,7 @@ pub fn run(args: &[String]) -> Result<(), BedError> {
                 return Ok(());
             }
             "--version" | "-V" => {
-                println!("closest-features (bedops-fast 0.1.0)");
+                println!("closest-features (bedops-fast {})", crate::VERSION);
                 return Ok(());
             }
             "--closest" => opts.closest = true,

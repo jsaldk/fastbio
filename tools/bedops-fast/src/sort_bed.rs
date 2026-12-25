@@ -12,7 +12,7 @@ use crate::io::{default_threads, parse_bed_line, strip_cr, BedError, InputData, 
 
 fn print_help() {
     println!(
-        "sort-bed (bedops-fast 0.1.0)\n\
+        "sort-bed (bedops-fast {})\n\
          \n\
          Usage:\n\
          \x20 sort-bed [options] <file1.bed> [file2.bed ...]\n\
@@ -25,7 +25,8 @@ fn print_help() {
          \x20 --duplicates       Emit only duplicate BED lines\n\
          \x20 --threads <N>      Worker threads for parallel sort (default: min(cpus, 16))\n\
          \x20 --help             Show this help message\n\
-         \x20 --version          Show version information"
+         \x20 --version          Show version information",
+        crate::VERSION
     );
 }
 
@@ -340,20 +341,36 @@ fn sort_in_memory(
                         return Vec::new();
                     }
                     if unique || duplicates {
-                        recs.par_sort_unstable_by(|a, b| {
-                            a.start
-                                .cmp(&b.start)
-                                .then_with(|| a.end.cmp(&b.end))
-                                .then_with(|| a.line(&bufs).cmp(b.line(&bufs)))
-                                .then_with(|| a.orig_idx.cmp(&b.orig_idx))
-                        });
-                    } else {
+                        if recs.len() >= 256_000 {
+                            recs.par_sort_unstable_by(|a, b| {
+                                a.start
+                                    .cmp(&b.start)
+                                    .then_with(|| a.end.cmp(&b.end))
+                                    .then_with(|| a.line(&bufs).cmp(b.line(&bufs)))
+                                    .then_with(|| a.orig_idx.cmp(&b.orig_idx))
+                            });
+                        } else {
+                            recs.sort_unstable_by(|a, b| {
+                                a.start
+                                    .cmp(&b.start)
+                                    .then_with(|| a.end.cmp(&b.end))
+                                    .then_with(|| a.line(&bufs).cmp(b.line(&bufs)))
+                                    .then_with(|| a.orig_idx.cmp(&b.orig_idx))
+                            });
+                        }
+                    } else if recs.len() >= 256_000 {
                         recs.par_sort_unstable_by_key(|r| (r.start, r.end, r.orig_idx));
+                    } else {
+                        recs.sort_unstable_by_key(|r| (r.start, r.end, r.orig_idx));
                     }
 
-                    let est_bytes: usize =
-                        recs.iter().map(|r| r.line_len as usize + 1).sum();
-                    let mut out = Vec::with_capacity(est_bytes);
+                    let sample_n = recs.len().min(64);
+                    let sample_bytes: usize = recs[..sample_n]
+                        .iter()
+                        .map(|r| r.line_len as usize + 1)
+                        .sum();
+                    let est_bytes = (sample_bytes / sample_n.max(1)).saturating_mul(recs.len());
+                    let mut out = Vec::with_capacity(est_bytes.saturating_add(est_bytes / 16));
                     if !unique && !duplicates {
                         for r in recs.iter() {
                             out.extend_from_slice(r.line(&bufs));
@@ -627,7 +644,7 @@ pub fn run(args: &[String]) -> Result<(), BedError> {
                 return Ok(());
             }
             "--version" | "-V" => {
-                println!("sort-bed (bedops-fast 0.1.0)");
+                println!("sort-bed (bedops-fast {})", crate::VERSION);
                 return Ok(());
             }
             "--check-sort" => check_sort = true,

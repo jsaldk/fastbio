@@ -9,7 +9,7 @@ use crate::io::{
 
 fn print_help() {
     println!(
-        "bedmap (bedops-fast 0.1.0)\n\
+        "bedmap (bedops-fast {})\n\
          \n\
          Usage:\n\
          \x20 bedmap [process-flags] [overlap-option] <operations...> <ref.bed> [map.bed]\n\
@@ -43,7 +43,8 @@ fn print_help() {
          \x20 --echo-map-id-uniq, --echo-map-range, --echo-map-score, --echo-map-size,\n\
          \x20 --echo-overlap-size, --sum, --mean, --median, --min, --max,\n\
          \x20 --min-element, --max-element, --stdev, --variance, --cv,\n\
-         \x20 --mad [mult], --kth <p>, --tmean <low> <hi>"
+         \x20 --mad [mult], --kth <p>, --tmean <low> <hi>",
+        crate::VERSION
     );
 }
 
@@ -251,6 +252,9 @@ fn kth_sorted(a: &[f64], p: f64) -> f64 {
     if n == 1 {
         return a[0];
     }
+    if p <= 0.0 {
+        return a[0];
+    }
     if p >= 1.0 {
         return a[n - 1];
     }
@@ -342,7 +346,7 @@ pub fn run(args: &[String]) -> Result<(), BedError> {
                 return Ok(());
             }
             "--version" | "-V" => {
-                println!("bedmap (bedops-fast 0.1.0)");
+                println!("bedmap (bedops-fast {})", crate::VERSION);
                 return Ok(());
             }
             "--chrom" => {
@@ -468,7 +472,7 @@ pub fn run(args: &[String]) -> Result<(), BedError> {
             }
             "--kth" => {
                 i += 1;
-                let v = parse_unit_frac(args.get(i), "--kth")?;
+                let v = parse_kth_frac(args.get(i))?;
                 ops.push(MapOp::Kth(v));
             }
             "--tmean" => {
@@ -594,7 +598,21 @@ pub fn run(args: &[String]) -> Result<(), BedError> {
                                 BedStream::from_range(r_bytes, rs, re, &cfg.ref_path, header);
                             let mut m_stream =
                                 BedStream::from_range(m_bytes, ms, me, &cfg.map_path, header);
-                            let mut out_vec = Vec::with_capacity((re - rs).saturating_mul(2));
+                            let has_echo = cfg.ops.iter().any(|o| {
+                                matches!(
+                                    o,
+                                    MapOp::Echo
+                                        | MapOp::EchoMap
+                                        | MapOp::MinElement
+                                        | MapOp::MaxElement
+                                )
+                            });
+                            let cap = if has_echo {
+                                (re - rs).saturating_mul(2)
+                            } else {
+                                re - rs
+                            };
+                            let mut out_vec = Vec::with_capacity(cap);
                             let mut out = OutBuf::from_vec(&mut out_vec);
                             sweep_bedmap(&mut r_stream, &mut m_stream, &cfg, &mut out)?;
                             drop(out);
@@ -1040,6 +1058,17 @@ fn parse_unit_frac(arg: Option<&String>, flag: &str) -> Result<f64, BedError> {
         .map_err(|_| BedError::Usage(format!("invalid value '{s}' for {flag}")))?;
     if !v.is_finite() || v <= 0.0 || v > 1.0 {
         return Err(BedError::Usage(format!("{flag} expects 0 < val <= 1")));
+    }
+    Ok(v)
+}
+
+fn parse_kth_frac(arg: Option<&String>) -> Result<f64, BedError> {
+    let s = arg.ok_or_else(|| BedError::Usage("--kth requires a value in [0, 1]".into()))?;
+    let v: f64 = s
+        .parse()
+        .map_err(|_| BedError::Usage(format!("invalid value '{s}' for --kth")))?;
+    if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+        return Err(BedError::Usage("--kth expects 0 <= val <= 1".into()));
     }
     Ok(v)
 }

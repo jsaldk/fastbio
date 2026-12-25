@@ -515,6 +515,10 @@ pub fn run(args: &[String]) -> io::Result<()> {
         let process_chunk = |chunk: &[u8]| -> io::Result<Vec<u8>> {
             let mut buf = Vec::with_capacity(chunk.len());
             let mut sample_slices: Vec<&[u8]> = Vec::with_capacity(n_hdr_samples);
+            let mut last_fmt: Vec<u8> = Vec::with_capacity(32);
+            let mut cached_fidxs: Vec<Option<usize>> = Vec::with_capacity(8);
+            let mut cached_block_idx: usize = usize::MAX;
+            let mut col_spans: Vec<(usize, usize)> = Vec::with_capacity(8);
             let mut pos = 0usize;
             while pos < chunk.len() {
                 let end = memchr::memchr(b'\n', &chunk[pos..])
@@ -559,6 +563,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
                     }
                 }
 
+                let mut block_idx = 0usize;
                 for op in &ops {
                     match op {
                         FmtOp::Lit(l) => buf.extend_from_slice(l),
@@ -611,16 +616,42 @@ pub fn run(args: &[String]) -> io::Result<()> {
                         },
                         FmtOp::SampleBlock(sops) => {
                             let fmt_b = view.format.unwrap_or(b"");
-                            // Pre-resolve FORMAT field indices for this record
-                            let fidxs: Vec<Option<usize>> = sops
-                                .iter()
-                                .map(|sop| match sop {
-                                    SampleOp::FmtTag(k) => format_field_index(fmt_b, k),
-                                    _ => None,
-                                })
-                                .collect();
+                            if fmt_b != last_fmt.as_slice() || cached_block_idx != block_idx {
+                                last_fmt.clear();
+                                last_fmt.extend_from_slice(fmt_b);
+                                cached_block_idx = block_idx;
+                                cached_fidxs.clear();
+                                for sop in sops {
+                                    cached_fidxs.push(match sop {
+                                        SampleOp::FmtTag(k) => format_field_index(fmt_b, k),
+                                        _ => None,
+                                    });
+                                }
+                            }
+                            block_idx += 1;
+                            let max_needed_fi = cached_fidxs.iter().filter_map(|&x| x).max();
+                            let single_tag = cached_fidxs.iter().filter(|x| x.is_some()).count() <= 1;
                             for &si in &sel_indices {
                                 let scol = sample_slices.get(si).copied().unwrap_or(b".");
+                                if !single_tag {
+                                    col_spans.clear();
+                                    if let Some(mfi) = max_needed_fi {
+                                        let mut cs = 0usize;
+                                        for _ in 0..=mfi {
+                                            if cs > scol.len() {
+                                                break;
+                                            }
+                                            let ce = memchr::memchr(b':', &scol[cs..])
+                                                .map(|r| cs + r)
+                                                .unwrap_or(scol.len());
+                                            col_spans.push((cs, ce));
+                                            if ce == scol.len() {
+                                                break;
+                                            }
+                                            cs = ce + 1;
+                                        }
+                                    }
+                                }
                                 for (oi, sop) in sops.iter().enumerate() {
                                     match sop {
                                         SampleOp::Lit(l) => buf.extend_from_slice(l),
@@ -632,8 +663,15 @@ pub fn run(args: &[String]) -> io::Result<()> {
                                         SampleOp::Ref => buf.extend_from_slice(view.ref_allele),
                                         SampleOp::Alt => buf.extend_from_slice(view.alt),
                                         SampleOp::FmtTag(_) => {
-                                            if let Some(fi) = fidxs[oi] {
-                                                let sub = colon_subfield(scol, fi).unwrap_or(b".");
+                                            if let Some(fi) = cached_fidxs[oi] {
+                                                let sub = if !single_tag {
+                                                    col_spans
+                                                        .get(fi)
+                                                        .map(|&(s, e)| &scol[s..e])
+                                                        .unwrap_or(b".")
+                                                } else {
+                                                    colon_subfield(scol, fi).unwrap_or(b".")
+                                                };
                                                 buf.extend_from_slice(sub);
                                             } else {
                                                 buf.push(b'.');

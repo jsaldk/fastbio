@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -23,7 +23,7 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
-fn write_file(dir: &PathBuf, name: &str, content: &str) -> PathBuf {
+fn write_file(dir: &Path, name: &str, content: &str) -> PathBuf {
     let p = dir.join(name);
     fs::write(&p, content).expect("write test fixture");
     p
@@ -340,6 +340,21 @@ fn test_shortest_tmean_ceil_and_sci_echo_regressions() {
         assert!(tm.status.success());
         assert_eq!(String::from_utf8(tm.stdout).unwrap(), expect);
     }
+
+    // Regression: bedmap --kth 0.0 returns minimum (matches stock BEDOPS 2.4.1) and --kth 1.0 returns maximum
+    let kth0 = Command::new(bin())
+        .args(["bedmap", "--kth", "0.0", q2.to_str().unwrap(), t2.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(kth0.status.success());
+    assert_eq!(String::from_utf8(kth0.stdout).unwrap(), "-7.500000\n");
+
+    let kth1 = Command::new(bin())
+        .args(["bedmap", "--kth", "1.0", q2.to_str().unwrap(), t2.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(kth1.status.success());
+    assert_eq!(String::from_utf8(kth1.stdout).unwrap(), "92.941000\n");
 
     // Bug #11C: bedmap --sci --echo keeps echoed ref col 5 fixed-point while stats use sci
     let q3 = dir.join("q3.bed");

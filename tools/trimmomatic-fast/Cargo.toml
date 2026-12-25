@@ -1,6 +1,6 @@
 [package]
 name = "trimmomatic-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Clean-room Rust + C11 SIMD drop-in replacement for Trimmomatic v0.32 with exact FASTQ parity"

@@ -6,6 +6,8 @@
 
 /* Runtime SIMD level: 0 = scalar, 1 = AVX2, 2 = AVX-512BW */
 int ca_simd_level(void);
+/* Override SIMD level: -1 = auto, 0 = scalar, 1 = avx2, 2 = avx512 (clamped to HW max). */
+void ca_set_simd_mode(int mode);
 const char *ca_simd_name(void);
 
 /* Case-insensitive exact substring search (needle must be uppercase ASCII A-Z).

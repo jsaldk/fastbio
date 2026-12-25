@@ -247,7 +247,7 @@ impl IndexBuilder {
                 let has_pbin = rb.n_records > 0;
                 let n_bins = rb.bins.len() + if has_pbin { 1 } else { 0 };
                 raw.extend_from_slice(&(n_bins as i32).to_le_bytes());
-                for (&bid, &(_, ref chunks)) in &rb.bins {
+                for (&bid, (_, chunks)) in &rb.bins {
                     raw.extend_from_slice(&bid.to_le_bytes());
                     raw.extend_from_slice(&(chunks.len() as i32).to_le_bytes());
                     for c in chunks {

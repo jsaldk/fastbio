@@ -43,10 +43,8 @@ pub fn detect_adapter_from_samples(samples: &[&[u8]]) -> Option<(String, String)
             }
         }
         // fastp requires meaningful adapter prevalence (>= 1% and >= 50 hits)
-        if hits >= 50 && hits * 100 >= n {
-            if best_known.map_or(true, |(b, _, _)| hits > b) {
-                best_known = Some((hits, seq, name));
-            }
+        if hits >= 50 && hits * 100 >= n && best_known.is_none_or(|(b, _, _)| hits > b) {
+            best_known = Some((hits, seq, name));
         }
     }
     if let Some((_, seq, name)) = best_known {

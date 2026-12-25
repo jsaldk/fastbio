@@ -351,10 +351,9 @@ fn af_bin_index(ac: u64, an: u64, af_override: Option<f64>) -> usize {
     if ac == 1 {
         return 0;
     }
-    // bcftools 1.13 maps af into 100 bins [0.00..0.99] via floor(af * 99) (with AC==1 in bin 0)
-    let af = (ac as f64) / (an as f64);
-    let idx = ((af * 99.0).floor() as isize).clamp(0, 99) as usize;
-    idx
+    // bcftools 1.13 maps af into 100 bins [0.00..0.99] via floor(ac * 99 / an) (with AC==1 in bin 0).
+    // Integer division avoids IEEE-754 rounding drift (e.g. 9/33 * 99 = 26.999999999999996 vs 27).
+    ((ac.saturating_mul(99)) / an).min(99) as usize
 }
 
 pub fn run(args: &[String]) -> io::Result<()> {
@@ -424,6 +423,9 @@ pub fn run(args: &[String]) -> io::Result<()> {
             let mut acc = StatsAccum::new(n_dp_bins, n_psc);
             let mut alt_info: Vec<(u8, i32, u8, u8, bool)> = Vec::with_capacity(8);
             let mut ac_vec: Vec<u64> = Vec::with_capacity(8);
+            let mut last_fmt: Vec<u8> = Vec::with_capacity(32);
+            let mut cached_gt_idx: Option<usize> = None;
+            let mut cached_dp_idx: Option<usize> = None;
             let mut pos = 0usize;
 
             while pos < chunk.len() {
@@ -617,12 +619,18 @@ pub fn run(args: &[String]) -> io::Result<()> {
 
                 if !got_ac_an && n_hdr_samples > 0 {
                     if let (Some(fmt), Some(sraw)) = (view.format, view.samples_slice) {
-                        let gt_idx_opt = format_field_index(fmt, b"GT");
-                        let dp_idx_opt = if n_psc > 0 {
-                            format_field_index(fmt, b"DP")
-                        } else {
-                            None
-                        };
+                        if fmt != last_fmt.as_slice() {
+                            last_fmt.clear();
+                            last_fmt.extend_from_slice(fmt);
+                            cached_gt_idx = format_field_index(fmt, b"GT");
+                            cached_dp_idx = if n_psc > 0 {
+                                format_field_index(fmt, b"DP")
+                            } else {
+                                None
+                            };
+                        }
+                        let gt_idx_opt = cached_gt_idx;
+                        let dp_idx_opt = cached_dp_idx;
                         let fast_gt0_dp1 = gt_idx_opt == Some(0) && dp_idx_opt == Some(1);
 
                         if gt_idx_opt.is_some() || dp_idx_opt.is_some() {
@@ -1063,8 +1071,8 @@ pub fn run(args: &[String]) -> io::Result<()> {
     // ST
     writeln!(out, "# ST, Substitution types:")?;
     writeln!(out, "# ST\t[2]id\t[3]type\t[4]count")?;
-    for i in 0..12 {
-        writeln!(out, "ST\t0\t{}\t{}", SUB_TYPE_NAMES[i], master.st_counts[i])?;
+    for (i, name) in SUB_TYPE_NAMES.iter().enumerate() {
+        writeln!(out, "ST\t0\t{}\t{}", name, master.st_counts[i])?;
     }
 
     // DP

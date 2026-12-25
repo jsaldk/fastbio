@@ -93,19 +93,19 @@ pub enum CliExit {
 }
 
 pub fn print_version() {
-    println!("3.1");
+    println!("cutadapt-fast 0.2.0 (Cutadapt 3.1 compatible)");
 }
 
 pub fn print_info() {
     println!(
-        "cutadapt-fast 0.1.0 (Cutadapt 3.1 drop-in; SIMD: {})",
+        "cutadapt-fast 0.2.0 (Cutadapt 3.1 drop-in; SIMD: {})",
         simd::simd_name()
     );
 }
 
 pub fn print_help() {
     print!(
-        "cutadapt version 3.1 (cutadapt-fast 0.1.0, SIMD: {})\n\
+        "cutadapt version 3.1 (cutadapt-fast 0.2.0, SIMD: {})\n\
 \n\
 Clean-room Rust + C11 SIMD drop-in replacement for Cutadapt 3.1\n\
 (Original Cutadapt by Marcel Martin, EMBnet.journal 17(1):10-12, 2011, MIT License).\n\
@@ -119,6 +119,8 @@ Options:\n\
   --version                  Show version number and exit\n\
   --info                     Show build and SIMD acceleration details\n\
   -j CORES, --cores CORES    Number of CPU cores (0 = auto-detect; default: 1)\n\
+  --device DEVICE            Compute device (cpu only; default: cpu)\n\
+  --simd MODE                SIMD backend: auto, avx512, avx2, scalar (default: auto)\n\
 \n\
 Finding adapters:\n\
   -a ADAPTER, --adapter      3' adapter (R1)\n\
@@ -298,6 +300,16 @@ pub fn parse_args() -> Result<Result<Config, CliExit>, String> {
             "--version" => return Ok(Err(CliExit::Version)),
             "--info" => return Ok(Err(CliExit::Info)),
             "--debug" => {}
+            "--device" => {
+                let v = next_val(&mut i, inline_val, opt)?;
+                if v != "cpu" {
+                    return Err(format!("unsupported --device '{}' (only 'cpu' is supported)", v));
+                }
+            }
+            "--simd" => {
+                let v = next_val(&mut i, inline_val, opt)?;
+                simd::set_simd_mode(&v)?;
+            }
             "-j" | "--cores" => {
                 let v = next_val(&mut i, inline_val, opt)?;
                 let n: usize = v.parse().map_err(|_| format!("invalid --cores: {}", v))?;

@@ -1,6 +1,6 @@
-# fastqc-fast
+# fastqc-fast (v0.2.0)
 
-A clean-room, zero-dependency, drop-in Rust + C11 SIMD (AVX-512 / AVX2 / scalar runtime dispatch) replacement for **FastQC v0.11.2** delivering up to **28.6x matched-thread CPU speedup** (**33–48x** vs single-threaded upstream) and **8–16x lower peak memory** with **exact 12-module numerical & PASS/WARN/FAIL parity**, bit-exact multi-threaded determinism (`-t 1 == -t 16`), and zero external runtime dependencies beyond `libc`, `libm`, and `libgcc_s`.
+A clean-room, zero-dependency, drop-in Rust + C11 SIMD (AVX-512 / AVX2 / scalar runtime dispatch) replacement for **FastQC v0.11.2** delivering up to **55.5x matched-thread CPU speedup** and **12–34x lower peak memory** with **exact 12-module numerical & PASS/WARN/FAIL parity**, bit-exact multi-threaded determinism (`-t 1 == -t 16`), and zero external runtime dependencies beyond `libc`, `libm`, and `libgcc_s`.
 
 ## Original Tool & Attribution
 
@@ -13,22 +13,29 @@ This native implementation is provided purely for convenience and runtime speed 
 
 ## Performance
 
-Measured head-to-head against unmodified upstream **FastQC v0.11.2** on realistic 150 bp Illumina datasets (500,000 single-end reads plain & `.fastq.gz`, plus 4 x 250,000-read multi-file batches = 1,000,000 reads; realistic Phred quality decay, Illumina tile headers, TruSeq/Small-RNA/Nextera adapter read-through, N-bases, overrepresented sequences, and duplicates). All timings are medians of 3 interleaved runs on a 128-core x86_64 AVX2 host.
+Measured head-to-head against unmodified upstream **FastQC v0.11.2** on realistic Illumina datasets (500k 150 bp SE reads plain & `.fastq.gz`, 200k variable-length 50–150 bp reads plain & `.fastq.gz` including `L -> L-2` transitions and `Q=10` `+` quality bytes, and 200k 150 bp SAM records). Timings are medians of 3 runs on a 128-core x86_64 AVX2 host.
 
 ```text
-Mode | Workload                  | Thr | FastQC 0.11.2 | fastqc-fast | Speedup |  Orig RSS |  Fast RSS | Parity
------+---------------------------+-----+---------------+-------------+---------+-----------+-----------+-------
-CPU  | SE plain 500k             |  1t |        7.340s |      0.600s |   12.2x |  315.0 MB |   23.0 MB | EXACT
-CPU  | SE plain 500k             |  4t |        7.360s |      0.350s |   21.0x |  445.9 MB |   29.0 MB | EXACT
-CPU  | SE plain 500k             | 16t |        6.300s |      0.220s |   28.6x |  410.1 MB |   48.0 MB | EXACT
-CPU  | SE .fastq.gz 500k         |  1t |        7.240s |      1.170s |    6.2x |  312.4 MB |   23.0 MB | EXACT
-CPU  | SE .fastq.gz 500k         | 16t |        7.330s |      1.080s |    6.8x |  407.6 MB |   26.7 MB | EXACT
-CPU  | 4x250k .fastq.gz (1M)     |  1t |       16.620s |      2.320s |    7.2x |  366.8 MB |   22.0 MB | EXACT
-CPU  | 4x250k .fastq.gz (1M)     |  4t |        7.450s |      0.830s |    9.0x |  859.7 MB |   63.3 MB | EXACT
-CPU  | 4x250k .fastq.gz (1M)     | 16t |        7.520s |      0.620s |   12.1x |  951.7 MB |   80.6 MB | EXACT
-CPU  | 4x250k plain (1M)         |  4t |        6.470s |      0.510s |   12.7x |  899.4 MB |   69.0 MB | EXACT
-CPU  | 4x250k plain (1M)         | 16t |        6.600s |      0.340s |   19.4x | 1032.2 MB |  101.4 MB | EXACT
+Mode | Workload              | Thr | FastQC 0.11.2 | v0.1.0 | v0.2.0 | Speedup |  Orig RSS | Fast RSS | Parity
+-----+-----------------------+-----+---------------+--------+--------+---------+-----------+----------+----------
+CPU  | SE plain 500k         |  1t |        5.211s | 0.367s | 0.362s |   14.4x |  316.0 MB |  17.0 MB | BIT-EXACT
+CPU  | SE plain 500k         | 16t |        5.271s | 0.098s | 0.097s |   54.2x |  368.5 MB |  31.0 MB | BIT-EXACT
+CPU  | SE .fastq.gz 500k     |  1t |        5.228s | 0.613s | 0.608s |    8.6x |  301.8 MB |  17.0 MB | BIT-EXACT
+CPU  | SE .fastq.gz 500k     | 16t |        6.276s | 0.381s | 0.380s |   16.5x |  379.8 MB |  22.0 MB | BIT-EXACT
+CPU  | Varlen plain 200k     |  1t |        3.295s | 0.135s | 0.135s |   24.4x |  313.4 MB |   9.0 MB | BIT-EXACT
+CPU  | Varlen plain 200k     | 16t |        3.330s | 0.059s | 0.060s |   55.5x |  274.3 MB |  23.0 MB | BIT-EXACT
+CPU  | Varlen .fastq.gz 200k |  1t |        3.284s | 0.206s | 0.205s |   16.0x |  301.8 MB |   9.0 MB | BIT-EXACT
+CPU  | Varlen .fastq.gz 200k | 16t |        3.354s | 0.141s | 0.142s |   23.7x |  276.0 MB |  13.0 MB | BIT-EXACT
+CPU  | SAM 200k              |  1t |        4.235s | 0.236s | 0.206s |   20.6x |  313.1 MB |  14.0 MB | BIT-EXACT
 ```
+
+### What changed in v0.2.0
+
+- Byte-level SAM parser (`BufRead::read_until` + `memchr` tab splitting) eliminating per-line UTF-8 validation (**1.14x faster** than v0.1.0 on 200k SAM).
+- Compact `u32` per-tile quality histograms (halves tile table memory footprint, improving RSS under multi-threaded runs).
+- Fixed `skip_tile` ignore guard to check `tile` instead of `adapter`.
+- Zero warnings / zero errors under `cargo clippy --all-targets -- -D warnings`.
+- Version output now reports `FastQC v0.11.2 (fastqc-fast 0.2.0)` while keeping `##FastQC\t0.11.2` in `fastqc_data.txt` for full compatibility.
 
 - **Within-file parallelism:** Unlike upstream FastQC (which only parallelizes across separate input files), `fastqc-fast` parallelizes both **across files** and **within each file** (`-t 16` achieves **28.6x** matched / **33.4x** vs 1t upstream on a single 500k plain FASTQ, and **26.8x** vs 1t upstream on 4 x 250k `.fastq.gz`), with **bit-exact** `-t 1 == -t 16` output.
 - **Compressed single-file `.fastq.gz`:** At `1.08s` for 500k reads (75 MB compressed / 168 MB uncompressed), runtime is near the pure single-stream gzip decompression floor (~1.26s for system `gzip -dc`), using pure-Rust `zlib-rs` with zero dynamic `libz.so` link.

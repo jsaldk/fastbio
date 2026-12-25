@@ -22,6 +22,9 @@ typedef struct {
 /* Returns SIMD backend ID: 0 = scalar, 1 = avx2, 2 = avx512 */
 int bed_simd_backend_id(void);
 const char *bed_simd_backend_name(void);
+/* Override SIMD backend: -1 = auto, 0 = scalar, 1 = avx2, 2 = avx512.
+ * Returns 0 on success, -1 if requested backend is unsupported on this CPU. */
+int bed_simd_set_backend(int id);
 
 /* Find next byte equal to target in buf[0..len]; returns len if not found. */
 size_t bed_simd_find_byte(const uint8_t *buf, size_t len, uint8_t target);

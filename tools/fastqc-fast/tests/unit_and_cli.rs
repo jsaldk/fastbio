@@ -10,7 +10,10 @@ fn bin_path() -> &'static str {
 fn test_version_and_help() {
     let out = Command::new(bin_path()).arg("--version").output().unwrap();
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "FastQC v0.11.2");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "FastQC v0.11.2 (fastqc-fast 0.2.0)"
+    );
 
     let out = Command::new(bin_path()).arg("--help").output().unwrap();
     assert!(out.status.success());

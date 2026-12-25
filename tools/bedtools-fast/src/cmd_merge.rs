@@ -221,22 +221,91 @@ fn can_merge(cur_eff_end: u64, next_eff_start: u64, max_dist: i64) -> bool {
 }
 
 fn parse_f64_fast(b: &[u8]) -> f64 {
+    if b.is_empty() {
+        return 0.0;
+    }
+    let (neg, digits) = if b[0] == b'-' {
+        (true, &b[1..])
+    } else if b[0] == b'+' {
+        (false, &b[1..])
+    } else {
+        (false, b)
+    };
+    if !digits.is_empty() && digits.len() <= 18 {
+        let mut v: u64 = 0;
+        let mut ok = true;
+        for &c in digits {
+            let d = c.wrapping_sub(b'0');
+            if d > 9 {
+                ok = false;
+                break;
+            }
+            v = v * 10 + d as u64;
+        }
+        if ok {
+            return if neg { -(v as f64) } else { v as f64 };
+        }
+    }
     std::str::from_utf8(b)
         .ok()
         .and_then(|s| s.parse::<f64>().ok())
         .unwrap_or(0.0)
 }
 
+#[inline]
+fn push_fmt_g_fast(out: &mut Vec<u8>, val: f64, prec: i32) {
+    if val == 0.0 && !val.is_sign_negative() {
+        out.push(b'0');
+        return;
+    }
+    if val.is_finite() && (1..=15).contains(&prec) && val.fract() == 0.0 {
+        let abs = val.abs();
+        let limit = match prec {
+            1 => 1e1,
+            2 => 1e2,
+            3 => 1e3,
+            4 => 1e4,
+            5 => 1e5,
+            6 => 1e6,
+            7 => 1e7,
+            8 => 1e8,
+            9 => 1e9,
+            10 => 1e10,
+            11 => 1e11,
+            12 => 1e12,
+            13 => 1e13,
+            14 => 1e14,
+            _ => 1e15,
+        };
+        if abs < limit {
+            if val < 0.0 {
+                out.push(b'-');
+            }
+            push_u64(out, abs as u64);
+            return;
+        }
+    }
+    simd::push_fmt_g(out, val, prec);
+}
+
+struct MergeEmitCtx<'a> {
+    records: &'a [Record],
+    buf: &'a [u8],
+    cfg: &'a MergeArgs,
+}
+
 fn eval_op(
     out: &mut Vec<u8>,
-    records: &[Record],
+    ctx: &MergeEmitCtx<'_>,
     group_indices: &[usize],
-    buf: &[u8],
     col: usize,
     op: MergeOp,
-    delim: &[u8],
-    prec: i32,
+    nums_buf: &mut Vec<f64>,
 ) {
+    let records = ctx.records;
+    let buf = ctx.buf;
+    let delim = &ctx.cfg.delim;
+    let prec = ctx.cfg.prec;
     match op {
         MergeOp::Count => {
             push_u64(out, group_indices.len() as u64);
@@ -336,63 +405,135 @@ fn eval_op(
                 out.extend_from_slice(best_v);
             }
         }
-        MergeOp::Sum
-        | MergeOp::Min
-        | MergeOp::Max
-        | MergeOp::AbsMin
-        | MergeOp::AbsMax
-        | MergeOp::Mean
-        | MergeOp::Median
-        | MergeOp::Stdev
-        | MergeOp::Sstdev => {
-            let mut nums: Vec<f64> = Vec::with_capacity(group_indices.len());
+        MergeOp::Sum => {
+            let mut sum = 0.0f64;
+            let mut any = false;
             for &ri in group_indices {
                 if let Some(v) = get_col(records[ri].line_bytes(buf), col) {
-                    nums.push(parse_f64_fast(v));
+                    sum += parse_f64_fast(v);
+                    any = true;
                 }
             }
-            if nums.is_empty() {
+            if !any {
+                out.push(b'0');
+            } else {
+                push_fmt_g_fast(out, sum, prec);
+            }
+        }
+        MergeOp::Mean => {
+            let mut sum = 0.0f64;
+            let mut cnt = 0usize;
+            for &ri in group_indices {
+                if let Some(v) = get_col(records[ri].line_bytes(buf), col) {
+                    sum += parse_f64_fast(v);
+                    cnt += 1;
+                }
+            }
+            if cnt == 0 {
+                out.push(b'0');
+            } else {
+                push_fmt_g_fast(out, sum / cnt as f64, prec);
+            }
+        }
+        MergeOp::Min => {
+            let mut best = f64::INFINITY;
+            let mut any = false;
+            for &ri in group_indices {
+                if let Some(v) = get_col(records[ri].line_bytes(buf), col) {
+                    let x = parse_f64_fast(v);
+                    if x < best {
+                        best = x;
+                    }
+                    any = true;
+                }
+            }
+            if !any {
+                out.push(b'0');
+            } else {
+                push_fmt_g_fast(out, best, prec);
+            }
+        }
+        MergeOp::Max => {
+            let mut best = f64::NEG_INFINITY;
+            let mut any = false;
+            for &ri in group_indices {
+                if let Some(v) = get_col(records[ri].line_bytes(buf), col) {
+                    let x = parse_f64_fast(v);
+                    if x > best {
+                        best = x;
+                    }
+                    any = true;
+                }
+            }
+            if !any {
+                out.push(b'0');
+            } else {
+                push_fmt_g_fast(out, best, prec);
+            }
+        }
+        MergeOp::AbsMin => {
+            let mut best: Option<f64> = None;
+            for &ri in group_indices {
+                if let Some(v) = get_col(records[ri].line_bytes(buf), col) {
+                    let x = parse_f64_fast(v);
+                    best = Some(match best {
+                        None => x,
+                        Some(cur) if x.abs() < cur.abs() => x,
+                        Some(cur) => cur,
+                    });
+                }
+            }
+            push_fmt_g_fast(out, best.unwrap_or(0.0), prec);
+        }
+        MergeOp::AbsMax => {
+            let mut best: Option<f64> = None;
+            for &ri in group_indices {
+                if let Some(v) = get_col(records[ri].line_bytes(buf), col) {
+                    let x = parse_f64_fast(v);
+                    best = Some(match best {
+                        None => x,
+                        Some(cur) if x.abs() > cur.abs() => x,
+                        Some(cur) => cur,
+                    });
+                }
+            }
+            push_fmt_g_fast(out, best.unwrap_or(0.0), prec);
+        }
+        MergeOp::Median | MergeOp::Stdev | MergeOp::Sstdev => {
+            nums_buf.clear();
+            for &ri in group_indices {
+                if let Some(v) = get_col(records[ri].line_bytes(buf), col) {
+                    nums_buf.push(parse_f64_fast(v));
+                }
+            }
+            if nums_buf.is_empty() {
                 out.push(b'0');
                 return;
             }
             let res = match op {
-                MergeOp::Sum => nums.iter().sum(),
-                MergeOp::Min => nums.iter().copied().fold(f64::INFINITY, f64::min),
-                MergeOp::Max => nums.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-                MergeOp::AbsMin => nums
-                    .iter()
-                    .copied()
-                    .min_by(|a, b| a.abs().total_cmp(&b.abs()))
-                    .unwrap_or(0.0),
-                MergeOp::AbsMax => nums
-                    .iter()
-                    .copied()
-                    .max_by(|a, b| a.abs().total_cmp(&b.abs()))
-                    .unwrap_or(0.0),
-                MergeOp::Mean => nums.iter().sum::<f64>() / nums.len() as f64,
                 MergeOp::Median => {
-                    nums.sort_by(|a, b| a.total_cmp(b));
-                    let m = nums.len();
+                    nums_buf.sort_by(|a, b| a.total_cmp(b));
+                    let m = nums_buf.len();
                     if m % 2 == 1 {
-                        nums[m / 2]
+                        nums_buf[m / 2]
                     } else {
-                        0.5 * (nums[m / 2 - 1] + nums[m / 2])
+                        0.5 * (nums_buf[m / 2 - 1] + nums_buf[m / 2])
                     }
                 }
                 MergeOp::Stdev | MergeOp::Sstdev => {
-                    let n = nums.len();
+                    let n = nums_buf.len();
                     if op == MergeOp::Sstdev && n <= 1 {
                         0.0
                     } else {
-                        let mean = nums.iter().sum::<f64>() / n as f64;
-                        let ss: f64 = nums.iter().map(|x| (x - mean) * (x - mean)).sum();
+                        let mean = nums_buf.iter().sum::<f64>() / n as f64;
+                        let ss: f64 = nums_buf.iter().map(|x| (x - mean) * (x - mean)).sum();
                         let denom = if op == MergeOp::Stdev { n as f64 } else { (n - 1) as f64 };
                         (ss / denom).sqrt()
                     }
                 }
                 _ => 0.0,
             };
-            simd::push_fmt_g(out, res, prec);
+            push_fmt_g_fast(out, res, prec);
         }
     }
 }
@@ -402,19 +543,18 @@ fn emit_cluster(
     chrom_name: &[u8],
     start: u64,
     end: u64,
-    records: &[Record],
+    ctx: &MergeEmitCtx<'_>,
     group_indices: &[usize],
-    buf: &[u8],
-    cfg: &MergeArgs,
+    nums_buf: &mut Vec<f64>,
 ) {
     out.extend_from_slice(chrom_name);
     out.push(b'\t');
     push_u64(out, start);
     out.push(b'\t');
     push_u64(out, end);
-    for &(col, op) in &cfg.col_ops {
+    for &(col, op) in &ctx.cfg.col_ops {
         out.push(b'\t');
-        eval_op(out, records, group_indices, buf, col, op, &cfg.delim, cfg.prec);
+        eval_op(out, ctx, group_indices, col, op, nums_buf);
     }
     out.push(b'\n');
 }
@@ -427,6 +567,8 @@ fn merge_chrom_run(
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(records.len() * 16);
     let need_indices = !cfg.col_ops.is_empty();
+    let ctx = MergeEmitCtx { records, buf, cfg };
+    let mut nums_buf: Vec<f64> = Vec::new();
 
     if !cfg.strand_specific {
         let mut cur_s = 0u64;
@@ -466,7 +608,7 @@ fn merge_chrom_run(
                 }
             } else {
                 let (emit_s, emit_e) = if cur_cnt == 1 { (cur_s, cur_e) } else { (cur_eff_s, cur_eff_e) };
-                emit_cluster(&mut out, chrom_name, emit_s, emit_e, records, &grp, buf, cfg);
+                emit_cluster(&mut out, chrom_name, emit_s, emit_e, &ctx, &grp, &mut nums_buf);
                 cur_s = r.start;
                 cur_e = r.end;
                 cur_eff_s = es;
@@ -480,7 +622,7 @@ fn merge_chrom_run(
         }
         if cur_cnt > 0 {
             let (emit_s, emit_e) = if cur_cnt == 1 { (cur_s, cur_e) } else { (cur_eff_s, cur_eff_e) };
-            emit_cluster(&mut out, chrom_name, emit_s, emit_e, records, &grp, buf, cfg);
+            emit_cluster(&mut out, chrom_name, emit_s, emit_e, &ctx, &grp, &mut nums_buf);
         }
         return out;
     }
@@ -591,7 +733,7 @@ fn merge_chrom_run(
         }
 
         let (emit_s, emit_e) = if cnt == 1 { (raw_s, raw_e) } else { (eff_s, eff_e) };
-        emit_cluster(&mut out, chrom_name, emit_s, emit_e, records, &grp, buf, cfg);
+        emit_cluster(&mut out, chrom_name, emit_s, emit_e, &ctx, &grp, &mut nums_buf);
     }
     out
 }

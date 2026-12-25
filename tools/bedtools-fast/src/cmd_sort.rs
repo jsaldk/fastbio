@@ -92,10 +92,10 @@ pub fn run(cfg: &SortArgs) -> io::Result<()> {
         let mut ranks = vec![u32::MAX; n_chroms];
         // Chroms in genome file get rank 0..g.len(), unknown chroms sorted lexicographically after
         let mut unknown: Vec<(usize, &[u8])> = Vec::new();
-        for cid in 0..n_chroms {
+        for (cid, rank_slot) in ranks.iter_mut().enumerate().take(n_chroms) {
             let name = chroms.name(cid as u32);
             if let Some(&r) = g.rank.get(name) {
-                ranks[cid] = r as u32;
+                *rank_slot = r as u32;
             } else {
                 unknown.push((cid, name));
             }

@@ -1,5 +1,7 @@
 use crate::cli::{Config, Mode};
-use crate::fastq::{compress_gzip_member, FastqReader, OutputSink, RecordChunk, RecordSpan};
+use crate::fastq::{
+    compress_gzip_member, FastqReader, GzipMemberEncoder, OutputSink, RecordChunk, RecordSpan,
+};
 use crate::trimmers::{apply_pipeline_pe, apply_pipeline_se, ReadView, Trimmer, WorkerScratch};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
@@ -259,12 +261,24 @@ pub fn run(cfg: &Config) -> io::Result<()> {
     }
 }
 
+struct TrimCtx<'a> {
+    trimmers: &'a [Trimmer],
+    phred_offset: i32,
+    want_trimlog: bool,
+}
+
+struct PeOutBufs<'a> {
+    out1p: &'a mut Vec<u8>,
+    out1u: &'a mut Vec<u8>,
+    out2p: &'a mut Vec<u8>,
+    out2u: &'a mut Vec<u8>,
+    log_buf: &'a mut Vec<u8>,
+}
+
 fn process_se_records(
     data: &[u8],
     recs: &[RecordSpan],
-    trimmers: &[Trimmer],
-    phred_offset: i32,
-    want_trimlog: bool,
+    ctx: &TrimCtx<'_>,
     scratch: &mut WorkerScratch,
     out_buf: &mut Vec<u8>,
     log_buf: &mut Vec<u8>,
@@ -277,14 +291,14 @@ fn process_se_records(
         let qual = &data[r.qual_start as usize..r.qual_end as usize];
 
         stats.input += 1;
-        let view = apply_pipeline_se(trimmers, seq, qual, phred_offset, scratch);
+        let view = apply_pipeline_se(ctx.trimmers, seq, qual, ctx.phred_offset, scratch);
         if view.alive {
             stats.surviving_fwd += 1;
             let s_out = view.slice(seq);
             let q_out = view.qual_slice(qual, &scratch.qual_buf1);
             write_fastq_record(out_buf, name, s_out, comment, q_out);
         }
-        if want_trimlog {
+        if ctx.want_trimlog {
             write_trimlog_entry(log_buf, name, seq.len(), &view);
         }
     }
@@ -321,11 +335,23 @@ fn run_se(cfg: &Config, input_path: &str, output_path: &str) -> io::Result<()> {
 
     let mut total_stats = TrimStats::default();
 
+    let ctx = TrimCtx {
+        trimmers: &cfg.trimmers,
+        phred_offset,
+        want_trimlog: want_log,
+    };
+
     if cfg.threads <= 1 {
         let mut scratch = WorkerScratch::new();
         let mut recs = Vec::with_capacity(CHUNK_RECORDS_SE);
         let mut out_buf = Vec::with_capacity(512 * 1024);
         let mut log_buf = Vec::with_capacity(if want_log { 128 * 1024 } else { 0 });
+        let mut gz_enc = if sink.is_gzip {
+            Some(GzipMemberEncoder::new())
+        } else {
+            None
+        };
+        let mut gz_buf = Vec::new();
 
         while reader.next_chunk_inplace(CHUNK_RECORDS_SE, &mut recs, |data, spans| {
             out_buf.clear();
@@ -333,18 +359,16 @@ fn run_se(cfg: &Config, input_path: &str, output_path: &str) -> io::Result<()> {
             let st = process_se_records(
                 data,
                 spans,
-                &cfg.trimmers,
-                phred_offset,
-                want_log,
+                &ctx,
                 &mut scratch,
                 &mut out_buf,
                 &mut log_buf,
             );
             total_stats.merge(&st);
             if !out_buf.is_empty() {
-                if sink.is_gzip {
-                    let gz = compress_gzip_member(&out_buf)?;
-                    sink.write_prepared(&gz)?;
+                if let Some(ref mut enc) = gz_enc {
+                    enc.encode_into(&out_buf, &mut gz_buf)?;
+                    sink.write_prepared(&gz_buf)?;
                 } else {
                     sink.write_prepared(&out_buf)?;
                 }
@@ -361,7 +385,7 @@ fn run_se(cfg: &Config, input_path: &str, output_path: &str) -> io::Result<()> {
         let is_gzip = sink.is_gzip;
         let trimmers = Arc::new(cfg.trimmers.clone());
         let in_q = Arc::new(BoundedQueue::<(usize, RecordChunk)>::new(n_workers * 2));
-        let out_q = Arc::new(OrderedSink::<io::Result<SeProcessed>>::new(n_workers * 3));
+        let out_q = Arc::new(OrderedSink::<io::Result<SeProcessed>>::new(n_workers * 2));
 
         let mut workers = Vec::with_capacity(n_workers);
         for _ in 0..n_workers {
@@ -370,30 +394,56 @@ fn run_se(cfg: &Config, input_path: &str, output_path: &str) -> io::Result<()> {
             let tr = Arc::clone(&trimmers);
             workers.push(thread::spawn(move || {
                 let mut scratch = WorkerScratch::new();
+                let mut gz_enc = if is_gzip {
+                    Some(GzipMemberEncoder::new())
+                } else {
+                    None
+                };
+                let mut raw_reuse = Vec::new();
+                let wctx = TrimCtx {
+                    trimmers: &tr,
+                    phred_offset,
+                    want_trimlog: want_log,
+                };
                 while let Some((id, chunk)) = iq.pop() {
-                    let mut out_buf = Vec::with_capacity(chunk.data.len());
                     let mut log_buf = Vec::with_capacity(if want_log {
                         chunk.records.len() * 48
                     } else {
                         0
                     });
-                    let stats = process_se_records(
-                        &chunk.data,
-                        &chunk.records,
-                        &tr,
-                        phred_offset,
-                        want_log,
-                        &mut scratch,
-                        &mut out_buf,
-                        &mut log_buf,
-                    );
-                    let res = if is_gzip && !out_buf.is_empty() {
-                        compress_gzip_member(&out_buf).map(|gz| SeProcessed {
-                            out: gz,
-                            log: log_buf,
-                            stats,
-                        })
+                    let res = if let Some(ref mut enc) = gz_enc {
+                        raw_reuse.clear();
+                        let stats = process_se_records(
+                            &chunk.data,
+                            &chunk.records,
+                            &wctx,
+                            &mut scratch,
+                            &mut raw_reuse,
+                            &mut log_buf,
+                        );
+                        if raw_reuse.is_empty() {
+                            Ok(SeProcessed {
+                                out: Vec::new(),
+                                log: log_buf,
+                                stats,
+                            })
+                        } else {
+                            enc.encode_vec(&raw_reuse).map(|gz| SeProcessed {
+                                out: gz,
+                                log: log_buf,
+                                stats,
+                            })
+                        }
                     } else {
+                        let mut out_buf = Vec::with_capacity(chunk.data.len());
+                        let stats = process_se_records(
+                            &chunk.data,
+                            &chunk.records,
+                            &wctx,
+                            &mut scratch,
+                            &mut out_buf,
+                            &mut log_buf,
+                        );
                         Ok(SeProcessed {
                             out: out_buf,
                             log: log_buf,
@@ -426,7 +476,7 @@ fn run_se(cfg: &Config, input_path: &str, output_path: &str) -> io::Result<()> {
         let join_handle = thread::spawn(move || -> io::Result<()> {
             let prod_res = match prod_handle.join() {
                 Ok(r) => r,
-                Err(_) => Err(io::Error::new(io::ErrorKind::Other, "reader thread panicked")),
+                Err(_) => Err(io::Error::other("reader thread panicked")),
             };
             iq_join.close();
             for w in workers {
@@ -475,7 +525,7 @@ fn run_se(cfg: &Config, input_path: &str, output_path: &str) -> io::Result<()> {
 
         let join_res = match join_handle.join() {
             Ok(r) => r,
-            Err(_) => Err(io::Error::new(io::ErrorKind::Other, "pipeline coordinator panicked")),
+            Err(_) => Err(io::Error::other("pipeline coordinator panicked")),
         };
         if let Some(e) = first_err {
             return Err(e);
@@ -502,21 +552,14 @@ struct PeProcessed {
     stats: TrimStats,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn process_pe_records(
     d1: &[u8],
     r1s: &[RecordSpan],
     d2: &[u8],
     r2s: &[RecordSpan],
-    trimmers: &[Trimmer],
-    phred_offset: i32,
-    want_trimlog: bool,
+    ctx: &TrimCtx<'_>,
     scratch: &mut WorkerScratch,
-    out1p: &mut Vec<u8>,
-    out1u: &mut Vec<u8>,
-    out2p: &mut Vec<u8>,
-    out2u: &mut Vec<u8>,
-    log_buf: &mut Vec<u8>,
+    out: &mut PeOutBufs<'_>,
 ) -> TrimStats {
     let mut stats = TrimStats::default();
     let n = r1s.len().min(r2s.len());
@@ -535,7 +578,15 @@ fn process_pe_records(
         let qual2 = &d2[r2.qual_start as usize..r2.qual_end as usize];
 
         stats.input += 1;
-        let (v1, v2) = apply_pipeline_pe(trimmers, seq1, qual1, seq2, qual2, phred_offset, scratch);
+        let (v1, v2) = apply_pipeline_pe(
+            ctx.trimmers,
+            seq1,
+            qual1,
+            seq2,
+            qual2,
+            ctx.phred_offset,
+            scratch,
+        );
 
         match (v1.alive, v2.alive) {
             (true, true) => {
@@ -544,27 +595,27 @@ fn process_pe_records(
                 let q1 = v1.qual_slice(qual1, &scratch.qual_buf1);
                 let s2 = v2.slice(seq2);
                 let q2 = v2.qual_slice(qual2, &scratch.qual_buf2);
-                write_fastq_record(out1p, name1, s1, comment1, q1);
-                write_fastq_record(out2p, name2, s2, comment2, q2);
+                write_fastq_record(out.out1p, name1, s1, comment1, q1);
+                write_fastq_record(out.out2p, name2, s2, comment2, q2);
             }
             (true, false) => {
                 stats.surviving_fwd += 1;
                 let s1 = v1.slice(seq1);
                 let q1 = v1.qual_slice(qual1, &scratch.qual_buf1);
-                write_fastq_record(out1u, name1, s1, comment1, q1);
+                write_fastq_record(out.out1u, name1, s1, comment1, q1);
             }
             (false, true) => {
                 stats.surviving_rev += 1;
                 let s2 = v2.slice(seq2);
                 let q2 = v2.qual_slice(qual2, &scratch.qual_buf2);
-                write_fastq_record(out2u, name2, s2, comment2, q2);
+                write_fastq_record(out.out2u, name2, s2, comment2, q2);
             }
             (false, false) => {}
         }
 
-        if want_trimlog {
-            write_trimlog_entry(log_buf, name1, seq1.len(), &v1);
-            write_trimlog_entry(log_buf, name2, seq2.len(), &v2);
+        if ctx.want_trimlog {
+            write_trimlog_entry(out.log_buf, name1, seq1.len(), &v1);
+            write_trimlog_entry(out.log_buf, name2, seq2.len(), &v2);
         }
     }
     stats
@@ -609,6 +660,12 @@ fn run_pe(
 
     let mut total_stats = TrimStats::default();
 
+    let ctx = TrimCtx {
+        trimmers: &cfg.trimmers,
+        phred_offset,
+        want_trimlog: want_log,
+    };
+
     if cfg.threads <= 1 {
         let mut scratch = WorkerScratch::new();
         let mut r1s = Vec::with_capacity(CHUNK_RECORDS_PE);
@@ -618,6 +675,13 @@ fn run_pe(
         let mut out2p = Vec::with_capacity(512 * 1024);
         let mut out2u = Vec::with_capacity(64 * 1024);
         let mut log_buf = Vec::with_capacity(if want_log { 128 * 1024 } else { 0 });
+        let any_gz = sink1p.is_gzip || sink1u.is_gzip || sink2p.is_gzip || sink2u.is_gzip;
+        let mut gz_enc = if any_gz {
+            Some(GzipMemberEncoder::new())
+        } else {
+            None
+        };
+        let mut gz_buf = Vec::new();
 
         while let (Some(len1), Some(len2)) = (
             reader1.prepare_chunk_inplace(CHUNK_RECORDS_PE, &mut r1s)?,
@@ -629,29 +693,30 @@ fn run_pe(
             out2u.clear();
             log_buf.clear();
 
+            let mut bufs = PeOutBufs {
+                out1p: &mut out1p,
+                out1u: &mut out1u,
+                out2p: &mut out2p,
+                out2u: &mut out2u,
+                log_buf: &mut log_buf,
+            };
             let st = process_pe_records(
                 reader1.current_slice(len1),
                 &r1s,
                 reader2.current_slice(len2),
                 &r2s,
-                &cfg.trimmers,
-                phred_offset,
-                want_log,
+                &ctx,
                 &mut scratch,
-                &mut out1p,
-                &mut out1u,
-                &mut out2p,
-                &mut out2u,
-                &mut log_buf,
+                &mut bufs,
             );
             reader1.consume(len1);
             reader2.consume(len2);
             total_stats.merge(&st);
 
-            write_maybe_gz(&mut sink1p, &out1p)?;
-            write_maybe_gz(&mut sink1u, &out1u)?;
-            write_maybe_gz(&mut sink2p, &out2p)?;
-            write_maybe_gz(&mut sink2u, &out2u)?;
+            write_maybe_gz(&mut sink1p, &out1p, &mut gz_enc, &mut gz_buf)?;
+            write_maybe_gz(&mut sink1u, &out1u, &mut gz_enc, &mut gz_buf)?;
+            write_maybe_gz(&mut sink2p, &out2p, &mut gz_enc, &mut gz_buf)?;
+            write_maybe_gz(&mut sink2u, &out2u, &mut gz_enc, &mut gz_buf)?;
             if let Some(ref mut lw) = trimlog_writer {
                 if !log_buf.is_empty() {
                     lw.write_all(&log_buf)?;
@@ -664,18 +729,19 @@ fn run_pe(
         let gz1u = sink1u.is_gzip;
         let gz2p = sink2p.is_gzip;
         let gz2u = sink2u.is_gzip;
+        let any_gz = gz1p || gz1u || gz2p || gz2u;
 
         let trimmers = Arc::new(cfg.trimmers.clone());
         let r1_q = Arc::new(BoundedQueue::<io::Result<RecordChunk>>::new(
-            (n_workers * 2).min(16),
+            (n_workers * 2).min(12),
         ));
         let r2_q = Arc::new(BoundedQueue::<io::Result<RecordChunk>>::new(
-            (n_workers * 2).min(16),
+            (n_workers * 2).min(12),
         ));
         let work_q = Arc::new(BoundedQueue::<(usize, RecordChunk, RecordChunk)>::new(
-            n_workers * 2,
+            n_workers.max(2),
         ));
-        let out_q = Arc::new(OrderedSink::<io::Result<PeProcessed>>::new(n_workers * 3));
+        let out_q = Arc::new(OrderedSink::<io::Result<PeProcessed>>::new(n_workers * 2));
 
         let r1_q_prod = Arc::clone(&r1_q);
         let h_r1 = thread::spawn(move || {
@@ -722,38 +788,83 @@ fn run_pe(
             let tr = Arc::clone(&trimmers);
             workers.push(thread::spawn(move || {
                 let mut scratch = WorkerScratch::new();
+                let mut gz_enc = if any_gz {
+                    Some(GzipMemberEncoder::new())
+                } else {
+                    None
+                };
+                let mut raw1p = Vec::new();
+                let mut raw1u = Vec::new();
+                let mut raw2p = Vec::new();
+                let mut raw2u = Vec::new();
+                let wctx = TrimCtx {
+                    trimmers: &tr,
+                    phred_offset,
+                    want_trimlog: want_log,
+                };
                 while let Some((id, c1, c2)) = wq.pop() {
-                    let mut out1p = Vec::with_capacity(c1.data.len());
-                    let mut out1u = Vec::with_capacity(c1.data.len() / 8);
-                    let mut out2p = Vec::with_capacity(c2.data.len());
-                    let mut out2u = Vec::with_capacity(c2.data.len() / 8);
                     let mut log_buf = Vec::with_capacity(if want_log {
                         c1.records.len() * 96
                     } else {
                         0
                     });
 
-                    let stats = process_pe_records(
-                        &c1.data,
-                        &c1.records,
-                        &c2.data,
-                        &c2.records,
-                        &tr,
-                        phred_offset,
-                        want_log,
-                        &mut scratch,
-                        &mut out1p,
-                        &mut out1u,
-                        &mut out2p,
-                        &mut out2u,
-                        &mut log_buf,
-                    );
-
-                    let prep = (|| -> io::Result<PeProcessed> {
-                        let out1p = maybe_compress(out1p, gz1p)?;
-                        let out1u = maybe_compress(out1u, gz1u)?;
-                        let out2p = maybe_compress(out2p, gz2p)?;
-                        let out2u = maybe_compress(out2u, gz2u)?;
+                    let prep = if let Some(ref mut enc) = gz_enc {
+                        raw1p.clear();
+                        raw1u.clear();
+                        raw2p.clear();
+                        raw2u.clear();
+                        let mut bufs = PeOutBufs {
+                            out1p: &mut raw1p,
+                            out1u: &mut raw1u,
+                            out2p: &mut raw2p,
+                            out2u: &mut raw2u,
+                            log_buf: &mut log_buf,
+                        };
+                        let stats = process_pe_records(
+                            &c1.data,
+                            &c1.records,
+                            &c2.data,
+                            &c2.records,
+                            &wctx,
+                            &mut scratch,
+                            &mut bufs,
+                        );
+                        (|| -> io::Result<PeProcessed> {
+                            let out1p = maybe_compress_reuse(&raw1p, gz1p, enc)?;
+                            let out1u = maybe_compress_reuse(&raw1u, gz1u, enc)?;
+                            let out2p = maybe_compress_reuse(&raw2p, gz2p, enc)?;
+                            let out2u = maybe_compress_reuse(&raw2u, gz2u, enc)?;
+                            Ok(PeProcessed {
+                                out1p,
+                                out1u,
+                                out2p,
+                                out2u,
+                                log: log_buf,
+                                stats,
+                            })
+                        })()
+                    } else {
+                        let mut out1p = Vec::with_capacity(c1.data.len());
+                        let mut out1u = Vec::with_capacity(c1.data.len() / 8);
+                        let mut out2p = Vec::with_capacity(c2.data.len());
+                        let mut out2u = Vec::with_capacity(c2.data.len() / 8);
+                        let mut bufs = PeOutBufs {
+                            out1p: &mut out1p,
+                            out1u: &mut out1u,
+                            out2p: &mut out2p,
+                            out2u: &mut out2u,
+                            log_buf: &mut log_buf,
+                        };
+                        let stats = process_pe_records(
+                            &c1.data,
+                            &c1.records,
+                            &c2.data,
+                            &c2.records,
+                            &wctx,
+                            &mut scratch,
+                            &mut bufs,
+                        );
                         Ok(PeProcessed {
                             out1p,
                             out1u,
@@ -762,7 +873,7 @@ fn run_pe(
                             log: log_buf,
                             stats,
                         })
-                    })();
+                    };
                     oq.push(id, prep);
                 }
             }));
@@ -803,7 +914,7 @@ fn run_pe(
         let join_handle = thread::spawn(move || -> io::Result<()> {
             let pair_res = match pair_handle.join() {
                 Ok(r) => r,
-                Err(_) => Err(io::Error::new(io::ErrorKind::Other, "pair coordinator panicked")),
+                Err(_) => Err(io::Error::other("pair coordinator panicked")),
             };
             wq_join.close();
             for w in workers {
@@ -863,7 +974,7 @@ fn run_pe(
 
         let join_res = match join_handle.join() {
             Ok(r) => r,
-            Err(_) => Err(io::Error::new(io::ErrorKind::Other, "pipeline coordinator panicked")),
+            Err(_) => Err(io::Error::other("pipeline coordinator panicked")),
         };
         if let Some(e) = first_err {
             return Err(e);
@@ -885,23 +996,40 @@ fn run_pe(
 }
 
 #[inline]
-fn write_maybe_gz(sink: &mut OutputSink, buf: &[u8]) -> io::Result<()> {
+fn write_maybe_gz(
+    sink: &mut OutputSink,
+    buf: &[u8],
+    gz_enc: &mut Option<GzipMemberEncoder>,
+    gz_buf: &mut Vec<u8>,
+) -> io::Result<()> {
     if buf.is_empty() {
         return Ok(());
     }
     if sink.is_gzip {
-        let gz = compress_gzip_member(buf)?;
-        sink.write_prepared(&gz)
+        if let Some(ref mut enc) = gz_enc {
+            enc.encode_into(buf, gz_buf)?;
+            sink.write_prepared(gz_buf)
+        } else {
+            let gz = compress_gzip_member(buf)?;
+            sink.write_prepared(&gz)
+        }
     } else {
         sink.write_prepared(buf)
     }
 }
 
 #[inline]
-fn maybe_compress(buf: Vec<u8>, is_gz: bool) -> io::Result<Vec<u8>> {
-    if is_gz && !buf.is_empty() {
-        compress_gzip_member(&buf)
+fn maybe_compress_reuse(
+    buf: &[u8],
+    is_gz: bool,
+    enc: &mut GzipMemberEncoder,
+) -> io::Result<Vec<u8>> {
+    if buf.is_empty() {
+        return Ok(Vec::new());
+    }
+    if is_gz {
+        enc.encode_vec(buf)
     } else {
-        Ok(buf)
+        Ok(buf.to_vec())
     }
 }

@@ -309,7 +309,7 @@ pub fn reg2bin(beg: i32, mut end: i32) -> u16 {
         return (((1 << 6) - 1) / 7 + (beg >> 23)) as u16;
     }
     if (beg >> 26) == (end >> 26) {
-        return (((1 << 3) - 1) / 7 + (beg >> 26)) as u16;
+        return (1 + (beg >> 26)) as u16;
     }
     0
 }
@@ -852,6 +852,7 @@ impl BamReader {
     /// Zero-copy parallel-ready batch: decompresses directly into internal reusable `batch.slab`,
     /// preserving any partial trailing record from the previous batch, and returns `(&[u8], &[(usize, usize)])`
     /// of ALL complete validated records in the batch with ZERO record copying!
+    #[allow(clippy::type_complexity)]
     pub fn next_zero_copy_batch<'a>(
         &'a mut self,
         spans: &'a mut Vec<(usize, usize)>,

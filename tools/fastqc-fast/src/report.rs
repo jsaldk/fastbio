@@ -836,9 +836,7 @@ fn make_solid_png(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
     let mut raw = Vec::with_capacity((h * (1 + w * 3)) as usize);
     for _ in 0..h {
         raw.push(0); // filter none
-        for _ in 0..w {
-            raw.extend_from_slice(&rgb);
-        }
+        raw.extend(std::iter::repeat_n(rgb, w as usize).flatten());
     }
     let mut z = ZlibEncoder::new(Vec::new(), Compression::fast());
     let _ = z.write_all(&raw);

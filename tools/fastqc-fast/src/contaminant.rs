@@ -67,14 +67,14 @@ impl Contaminant {
 
         for offset in start_off..end_off {
             if let Some(hit) = self.find_match_at(&self.forward, query_upper, offset) {
-                if best.as_ref().map_or(true, |b| hit.length > b.length) {
+                if best.as_ref().is_none_or(|b| hit.length > b.length) {
                     best = Some(hit);
                 }
             }
         }
         for offset in start_off..end_off {
             if let Some(hit) = self.find_match_at(&self.reverse, query_upper, offset) {
-                if best.as_ref().map_or(true, |b| hit.length > b.length) {
+                if best.as_ref().is_none_or(|b| hit.length > b.length) {
                     best = Some(hit);
                 }
             }
@@ -89,7 +89,7 @@ impl Contaminant {
         let mut start: usize = 0;
         let mut end: usize = 0;
 
-        for i in 0..ca.len() {
+        for (i, &cb) in ca.iter().enumerate() {
             let qi = i as isize + offset;
             if qi < 0 {
                 start = i + 1;
@@ -98,7 +98,7 @@ impl Contaminant {
             if qi >= qb.len() as isize {
                 break;
             }
-            if ca[i] == qb[qi as usize] {
+            if cb == qb[qi as usize] {
                 end = i;
             } else {
                 mismatch_count += 1;
@@ -168,7 +168,7 @@ impl ContaminantFinder {
         let mut best: Option<ContaminantHit> = None;
         for c in &self.contaminants {
             if let Some(hit) = c.find_match(&upper) {
-                if best.as_ref().map_or(true, |b| hit.length > b.length) {
+                if best.as_ref().is_none_or(|b| hit.length > b.length) {
                     best = Some(hit);
                 }
             }

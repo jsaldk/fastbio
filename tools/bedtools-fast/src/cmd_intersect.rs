@@ -211,20 +211,25 @@ fn window_query_bounds(a: &Record, cfg: &IntersectArgs) -> (u64, u64) {
     (as0.saturating_sub(l), ae0.saturating_add(r))
 }
 
+struct OverlapCtx<'a> {
+    a_bytes: &'a [u8],
+    a_fmt: FileFormat,
+    b_bytes: &'a [u8],
+    cfg: &'a IntersectArgs,
+}
+
 #[inline]
 fn write_overlap_line(
     out: &mut Vec<u8>,
+    ctx: &OverlapCtx<'_>,
     a: &Record,
-    a_bytes: &[u8],
-    a_fmt: FileFormat,
     b: &Record,
-    b_bytes: &[u8],
     ov_bp: u64,
-    cfg: &IntersectArgs,
     b_file_idx: Option<usize>,
 ) {
-    let a_line = a.line_bytes(a_bytes);
-    let b_line = b.line_bytes(b_bytes);
+    let a_line = a.line_bytes(ctx.a_bytes);
+    let b_line = b.line_bytes(ctx.b_bytes);
+    let cfg = ctx.cfg;
 
     if cfg.is_window {
         out.extend_from_slice(a_line);
@@ -245,16 +250,7 @@ fn write_overlap_line(
         out.push(b'\t');
         push_u64(out, ov_bp);
         out.push(b'\n');
-    } else if cfg.loj {
-        out.extend_from_slice(a_line);
-        if let Some(fi) = b_file_idx {
-            out.push(b'\t');
-            push_u64(out, (fi + 1) as u64);
-        }
-        out.push(b'\t');
-        out.extend_from_slice(b_line);
-        out.push(b'\n');
-    } else if cfg.wa && cfg.wb {
+    } else if cfg.loj || (cfg.wa && cfg.wb) {
         out.extend_from_slice(a_line);
         if let Some(fi) = b_file_idx {
             out.push(b'\t');
@@ -268,7 +264,7 @@ fn write_overlap_line(
         out.push(b'\n');
     } else if cfg.wb {
         let (cs, ce) = clipped_coords(a, b);
-        write_record_with_coords(out, a_line, a_fmt, cs, ce);
+        write_record_with_coords(out, a_line, ctx.a_fmt, cs, ce);
         if let Some(fi) = b_file_idx {
             out.push(b'\t');
             push_u64(out, (fi + 1) as u64);
@@ -278,7 +274,7 @@ fn write_overlap_line(
         out.push(b'\n');
     } else {
         let (cs, ce) = clipped_coords(a, b);
-        write_record_with_coords(out, a_line, a_fmt, cs, ce);
+        write_record_with_coords(out, a_line, ctx.a_fmt, cs, ce);
         out.push(b'\n');
     }
 }
@@ -296,11 +292,17 @@ fn clipped_coords(a: &Record, b: &Record) -> (u64, u64) {
 
 pub fn run(cfg: &IntersectArgs) -> io::Result<()> {
     let mut chroms = ChromTable::new();
-    let file_a = ParsedFile::load(&cfg.file_a, &mut chroms)?;
-    let mut files_b = Vec::with_capacity(cfg.files_b.len());
-    for bp in &cfg.files_b {
-        files_b.push(ParsedFile::load(bp, &mut chroms)?);
-    }
+    let (file_a, files_b) = if cfg.files_b.len() == 1 {
+        let (a, b) = ParsedFile::load_pair(&cfg.file_a, &cfg.files_b[0], &mut chroms)?;
+        (a, vec![b])
+    } else {
+        let a = ParsedFile::load(&cfg.file_a, &mut chroms)?;
+        let mut bs = Vec::with_capacity(cfg.files_b.len());
+        for bp in &cfg.files_b {
+            bs.push(ParsedFile::load(bp, &mut chroms)?);
+        }
+        (a, bs)
+    };
 
     let stdout = io::stdout();
     let mut writer = FastWriter::new(stdout.lock());
@@ -325,11 +327,8 @@ pub fn run(cfg: &IntersectArgs) -> io::Result<()> {
 
 /// Fast path for `-sorted` single-B intersect: O(N + M) two-pointer sweep per chromosome, parallelized across chromosomes!
 fn try_sorted_sweep(
-    a_recs: &[Record],
-    a_bytes: &[u8],
-    a_fmt: FileFormat,
-    b_recs: &[Record],
-    b_bytes: &[u8],
+    file_a: &ParsedFile,
+    file_b: &ParsedFile,
     b_null: &[u8],
     num_chroms: usize,
     cfg: &IntersectArgs,
@@ -338,6 +337,16 @@ fn try_sorted_sweep(
     if cfg.is_window || cfg.split {
         return Ok(false);
     }
+    let a_recs = &file_a.records;
+    let a_bytes = file_a.buf.as_bytes();
+    let b_recs = &file_b.records;
+    let b_bytes = file_b.buf.as_bytes();
+    let ov_ctx = OverlapCtx {
+        a_bytes,
+        a_fmt: file_a.format,
+        b_bytes,
+        cfg,
+    };
 
     // Group contiguous chromosome runs in A and verify sorted by eff_start within each chrom
     let mut a_runs: Vec<(u32, usize, usize)> = Vec::new();
@@ -491,7 +500,7 @@ fn try_sorted_sweep(
                             } else {
                                 a.end.min(b.end).saturating_sub(a.start.max(b.start))
                             };
-                            write_overlap_line(&mut out, a, a_bytes, a_fmt, b, b_bytes, ov, cfg, None);
+                            write_overlap_line(&mut out, &ov_ctx, a, b, ov, None);
                         }
                         if !emitted {
                             if cfg.loj {
@@ -548,7 +557,7 @@ fn try_sorted_sweep(
                             }
                             if let Some(ov) = cfg.opts.matches(a, b) {
                                 cnt += 1;
-                                write_overlap_line(&mut out, a, a_bytes, a_fmt, b, b_bytes, ov, cfg, None);
+                                write_overlap_line(&mut out, &ov_ctx, a, b, ov, None);
                             }
                         }
                         if cnt == 0 {
@@ -593,19 +602,15 @@ fn run_single_b(
 
     let a_recs: &[Record] = &file_a.records;
     let b_recs: &[Record] = &file_b.records;
+    let ov_ctx = OverlapCtx {
+        a_bytes,
+        a_fmt: file_a.format,
+        b_bytes,
+        cfg,
+    };
 
     if cfg.sorted
-        && try_sorted_sweep(
-            a_recs,
-            a_bytes,
-            file_a.format,
-            b_recs,
-            b_bytes,
-            &b_null,
-            num_chroms,
-            cfg,
-            writer,
-        )?
+        && try_sorted_sweep(file_a, file_b, &b_null, num_chroms, cfg, writer)?
     {
         return Ok(());
     }
@@ -841,17 +846,7 @@ fn run_single_b(
                     }
                     for &(_, bi, ov) in &hits {
                         let b = &b_recs[bi as usize];
-                        write_overlap_line(
-                            &mut out,
-                            a,
-                            a_bytes,
-                            file_a.format,
-                            b,
-                            b_bytes,
-                            ov,
-                            cfg,
-                            None,
-                        );
+                        write_overlap_line(&mut out, &ov_ctx, a, b, ov, None);
                     }
                 }
             }
@@ -1004,17 +999,13 @@ fn run_multi_b(
                     for &(_, bi, ov) in &hits {
                         total_hits += 1;
                         let b = &fb.records[bi as usize];
-                        write_overlap_line(
-                            &mut out,
-                            a,
+                        let ov_ctx = OverlapCtx {
                             a_bytes,
-                            file_a.format,
-                            b,
+                            a_fmt: file_a.format,
                             b_bytes,
-                            ov,
                             cfg,
-                            Some(fi),
-                        );
+                        };
+                        write_overlap_line(&mut out, &ov_ctx, a, b, ov, Some(fi));
                     }
                 }
                 if total_hits == 0 {

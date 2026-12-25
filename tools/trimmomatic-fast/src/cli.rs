@@ -118,7 +118,7 @@ fn calculate_templated_output(base: &str) -> Option<(String, String, String, Str
 }
 
 pub enum CliAction {
-    Run(Config),
+    Run(Box<Config>),
     ExitOk,
     UsageError,
 }
@@ -135,11 +135,11 @@ pub fn parse_args(args: &[String]) -> io::Result<CliAction> {
                 env!("CARGO_PKG_VERSION"),
                 crate::simd::simd_name()
             );
-            return Ok(CliAction::ExitOk);
+            Ok(CliAction::ExitOk)
         }
         "-h" | "--help" => {
             print_usage();
-            return Ok(CliAction::ExitOk);
+            Ok(CliAction::ExitOk)
         }
         "SE" => parse_se(&args[1..]),
         "PE" => parse_pe(&args[1..]),
@@ -213,13 +213,13 @@ fn parse_se(args: &[String]) -> io::Result<CliAction> {
         trimmers.push(Trimmer::parse(spec)?);
     }
 
-    Ok(CliAction::Run(Config {
+    Ok(CliAction::Run(Box::new(Config {
         mode: Mode::Se { input, output },
         threads,
         phred_offset,
         trimlog,
         trimmers,
-    }))
+    })))
 }
 
 fn parse_pe(args: &[String]) -> io::Result<CliAction> {
@@ -337,7 +337,7 @@ fn parse_pe(args: &[String]) -> io::Result<CliAction> {
         trimmers.push(Trimmer::parse(spec)?);
     }
 
-    Ok(CliAction::Run(Config {
+    Ok(CliAction::Run(Box::new(Config {
         mode: Mode::Pe {
             in1,
             in2,
@@ -350,5 +350,5 @@ fn parse_pe(args: &[String]) -> io::Result<CliAction> {
         phred_offset,
         trimlog,
         trimmers,
-    }))
+    })))
 }

@@ -1,6 +1,6 @@
-# fastp-fast
+# fastp-fast v0.2.0
 
-A clean-room, zero-dependency, drop-in Rust + C11 SIMD (AVX-512 / AVX2 / scalar runtime dispatch) replacement for **fastp 0.23.1** delivering **5.2–8.0x matched-thread compute speedup** (**3.84x** end-to-end 16-thread `.fastq.gz -> .fastq.gz` PE speedup), **100% byte-for-byte FASTQ & JSON stats parity**, **6–216x lower RAM usage** (6–10 MB at 1t vs 1.3–1.6 GB upstream), deterministic multi-threaded output (`-w 1` == `-w 16`), and zero external runtime dependencies beyond `libc`/`libm`/`libgcc_s`.
+A clean-room, zero-runtime-dependency, drop-in Rust + C11 SIMD (AVX-512 / AVX2 / scalar runtime dispatch with `--simd {auto,avx512,avx2,scalar}`) replacement for **fastp 0.23.1** delivering **5.9–6.8x PE compute speedup** (**2.38x** end-to-end 16-thread `.fastq.gz -> .fastq.gz` PE speedup), **100% byte-for-byte FASTQ parity**, **8–262x lower RAM usage**, deterministic multi-threaded output (`-w 1` == `-w 16`), and zero external runtime dependencies beyond `libc`/`libm`/`libgcc_s`.
 
 ## Attribution & License
 
@@ -14,36 +14,24 @@ Licensed under the MIT License (see [LICENSE](LICENSE)).
 
 Measured head-to-head against unmodified upstream **fastp 0.23.1** on realistic 150 bp Illumina datasets (500,000 single-end reads / 500,000 paired-end pairs = 1,000,000 reads; mixed TruSeq R1/R2 read-through adapters, overlapping and non-overlapping inserts, sequencing errors, low-quality 5'/3' tails, poly-G/poly-X tails, N-bases, and low-complexity sequences). All timings are medians of 5 interleaved repetitions on a 128-core x86_64 AVX2 host, with **100% exact MD5 parity** verified on every workload and deterministic `-w 1 == -w 16`.
 
-### Compute & QC Pipeline Throughput (500k SE / 1M PE reads)
+### v0.2.0 Results on PE150 500k Pairs (1M Reads) & SE150 500k Reads
+
+Measured on a 128-core x86_64 AVX2 host with TruSeq R1/R2 read-through adapters, overlapping and non-overlapping inserts, low-quality 5'/3' tails, poly-G tails, and N-bases. All outputs match upstream `fastp 0.23.1` with **100% exact SHA-256 parity**.
 
 ```text
-Workload                                | Thr | fastp 0.23.1 | fastp-fast | Speedup |  Orig RSS | Fast RSS | Parity
-----------------------------------------+-----+--------------+------------+---------+-----------+----------+-------
-SE compute-only (-a -3 -5 -g)           |  1t |       3.695s |     0.547s |   6.75x | 1297.1 MB |   6.0 MB | EXACT
-SE compute-only (-a -3 -5 -g)           | 16t |       1.771s |     0.220s |   8.04x | 1135.1 MB |  25.4 MB | EXACT
-PE compute-only (-c)                    |  1t |       6.606s |     1.275s |   5.18x | 1640.1 MB |   7.8 MB | EXACT
-PE compute-only (-c)                    | 16t |       1.955s |     0.360s |   5.42x | 1275.2 MB |  41.9 MB | EXACT
+Workload                                | Thr | fastp 0.23.1 |   v0.1.0 |   v0.2.0 | Speedup |  Orig RSS | v0.2 RSS | Parity
+----------------------------------------+-----+--------------+----------+----------+---------+-----------+----------+-------
+PE compute-only (-c)                    |  1t |       7.005s |   1.491s |   1.024s |   6.84x | 1652.4 MB |   6.3 MB | EXACT
+PE compute-only (-c)                    | 16t |       1.859s |   0.521s |   0.317s |   5.87x | 1278.6 MB |  35.0 MB | EXACT
+SE plain 500k (-3 -5 -g)                |  1t |       8.759s |   3.665s |   3.206s |   2.73x | 1802.1 MB |  14.0 MB | EXACT
+SE plain 500k (-3 -5 -g)                | 16t |       7.412s |   5.063s |   5.926s |   1.25x | 1578.5 MB |  83.0 MB | EXACT
+PE plain 500k pairs (-c)                |  1t |      17.015s |  14.768s |  11.809s |   1.44x | 1663.6 MB |   9.0 MB | EXACT
+PE plain 500k pairs (-c)                | 16t |       6.534s |   8.184s |   6.919s |   0.94x | 1372.1 MB |  58.3 MB | EXACT
+PE .fastq.gz -> .fastq.gz 500k (-c)     |  1t |       8.921s |   6.402s |   5.524s |   1.61x | 1651.2 MB |  86.6 MB | EXACT
+PE .fastq.gz -> .fastq.gz 500k (-c)     | 16t |       6.331s |   3.269s |   2.659s |   2.38x | 1597.2 MB | 183.6 MB | EXACT
 ```
 
-At 16 threads, `fastp-fast` processes **2.78M paired-end reads/sec (167M reads/min)** and **2.27M single-end reads/sec** while using **30–216x less RAM** than upstream fastp 0.23.1.
-
-### End-to-End File-to-File & Compressed `.fastq.gz` I/O (500k SE / 1M PE reads)
-
-```text
-Workload                                | Thr | fastp 0.23.1 | fastp-fast | Speedup |  Orig RSS | Fast RSS | Parity
-----------------------------------------+-----+--------------+------------+---------+-----------+----------+-------
-SE plain 500k (-a -3 -5 -g)             |  1t |       4.217s |     1.689s |   2.50x | 1300.1 MB |   8.0 MB | EXACT
-SE plain 500k (-a -3 -5 -g)             | 16t |       2.922s |     1.773s |   1.65x | 1184.4 MB |  79.9 MB | EXACT
-SE .fastq.gz -> .fastq.gz 500k (-a -g)  |  1t |       4.295s |     3.736s |   1.15x | 1289.1 MB |  64.5 MB | EXACT
-SE .fastq.gz -> .fastq.gz 500k (-a -g)  | 16t |       3.386s |     1.453s |   2.33x | 1259.7 MB | 120.0 MB | EXACT
-PE plain 500k pairs (-c)                |  1t |       9.189s |     2.767s |   3.32x | 1650.9 MB |  10.2 MB | EXACT
-PE plain 500k pairs (-c)                | 16t |       5.404s |     4.949s |   1.09x | 1386.2 MB |  93.7 MB | EXACT
-PE .fastq.gz -> .fastq.gz 500k (-c)     |  1t |       8.193s |     3.975s |   2.06x | 1639.2 MB |  99.3 MB | EXACT
-PE .fastq.gz -> .fastq.gz 500k (-c)     | 16t |       4.170s |     1.085s |   3.84x | 1545.9 MB | 242.7 MB | EXACT
-PE merge 500k pairs (-m -c)             | 16t |       5.053s |     3.299s |   1.53x | 1624.1 MB |  72.9 MB | EXACT
-```
-
-*(Note: plain-text 16t file-to-file runs are bounded by local disk writeback of 160–330 MB uncompressed FASTQ; `.fastq.gz` output uses parallel RFC 1952 multi-member gzip via pure-Rust `zlib-rs` at the requested `-z` compression level, scaling cleanly across cores with concurrent R1/R2 decompression and separate R1/R2 writer threads.)*
+*(What changed in v0.2.0: per-worker reusable `flate2::Compress::new_gzip` deflate state eliminating per-batch allocator/window churn, recycled `FastqChunk` input buffers eliminating per-chunk 1.5–3 MiB zero-fill allocations, right-sized bounded pipeline queues cutting 16t `.fastq.gz` RSS by 37% from 290.7 MB to 183.6 MB, `--simd {auto,avx512,avx2,scalar}` runtime dispatch flag, `--failed_out` fix for both-failed PE pairs, and zero compiler/clippy warnings under `-D warnings`.)*
 
 ## Architecture
 
@@ -59,7 +47,7 @@ PE merge 500k pairs (-m -c)             | 16t |       5.053s |     3.299s |   1.
 
 ## Supported fastp 0.23.1 CLI Features
 
-- **I/O**: `-i`/`--in1`, `-I`/`--in2`, `-o`/`--out1`, `-O`/`--out2`, `--unpaired1`, `--unpaired2`, `--overlapped_out`, `--failed_out`, `--stdout`, `--stdin`, `--interleaved_in`, `--reads_to_process`, `--dont_overwrite`, `-6`/`--phred64`, `-z`/`--compression` (1–9, default 4), `-w`/`--thread`, `-j`/`--json`, `-h`/`--html`, `-R`/`--report_title`, `-v`/`--version`, `-?`/`--help`.
+- **I/O**: `-i`/`--in1`, `-I`/`--in2`, `-o`/`--out1`, `-O`/`--out2`, `--unpaired1`, `--unpaired2`, `--overlapped_out`, `--failed_out`, `--stdout`, `--stdin`, `--interleaved_in`, `--reads_to_process`, `--dont_overwrite`, `-6`/`--phred64`, `-z`/`--compression` (1–9, default 4), `-w`/`--thread`, `--simd` (`auto`, `avx512`, `avx2`, `scalar`), `-j`/`--json`, `-h`/`--html`, `-R`/`--report_title`, `-v`/`--version`, `-?`/`--help`.
 - **Adapter trimming & PE overlap**: SE auto-detection & `-a`/`--adapter_sequence`, `-A`/`--disable_adapter_trimming`, PE overlap-based read-through trimming, `--detect_adapter_for_pe`, `--adapter_sequence_r2`, `--adapter_fasta`, `-c`/`--correction` (overlap base correction), `-m`/`--merge`, `--merged_out`, `--include_unmerged`, `--overlap_len_require`, `--overlap_diff_limit`, `--overlap_diff_percent_limit`.
 - **Poly-G / Poly-X & quality cutting**: `-g`/`--trim_poly_g` (auto-enabled on NextSeq/NovaSeq headers), `-G`/`--disable_trim_poly_g`, `--poly_g_min_len`, `-x`/`--trim_poly_x`, `--poly_x_min_len`, `-5`/`--cut_front`, `-3`/`--cut_tail`, `-r`/`--cut_right`, `-W`/`--cut_window_size`, `-M`/`--cut_mean_quality` (and per-mode overrides), `-f`/`-t`/`-b`/`-F`/`-T`/`-B`.
 - **Filtering & reporting**: `-Q`/`--disable_quality_filtering`, `-q`/`--qualified_quality_phred`, `-u`/`--unqualified_percent_limit`, `-n`/`--n_base_limit`, `-e`/`--average_qual`, `-L`/`--disable_length_filtering`, `-l`/`--length_required`, `--length_limit`, `-y`/`--low_complexity_filter`, `-Y`/`--complexity_threshold`, `--dont_eval_duplication`, full `fastp.json` schema, self-contained `fastp.html`, and fastp-compatible stderr summary.

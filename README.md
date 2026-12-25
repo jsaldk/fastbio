@@ -472,10 +472,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><b><a href="tools/bedtools-fast/README.md">bedtools-fast</a></b><br><sub>BEDTools v2.31.1 · <a href="https://github.com/arq5x/bedtools2">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btq033">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-7-4-97-8x.svg" alt="7.4-97.8x"><br><sub>13 subcmds · 97.8× getfasta · 81.8× genomecov · 28.9× intersect</sub></td>
-      <td><sub>6.55s → <b>0.080s</b> (genomecov 1M) · 5.38s → <b>0.135s</b> (coverage)</sub></td>
-      <td><sub>570M → <b>192M</b> jaccard (0 VRAM)</sub></td>
-      <td><sub>69/69 + 16/16 1M exact MD5 (1t=16t)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-7-4-97-8x.svg" alt="7.4-97.8x"><br><sub>13 subcmds · 38.8× <code>coverage</code> · 38.4× <code>merge -c sum,mean</code> (3.34× v0.1) · v0.2.0</sub></td>
+      <td><sub>2.00s → <b>0.051s</b> (<code>coverage</code>) · 1.58s → <b>0.041s</b> (<code>merge</code>)</sub></td>
+      <td><sub>183M → <b>83M</b> <code>coverage</code> · 88M <code>intersect</code> (0 VRAM)</sub></td>
+      <td><sub>10/10 480k + 69/69 exact MD5 (1t=16t)</sub></td>
     </tr>
     <tr>
       <td><b><a href="tools/infernal-fast/README.md">infernal-fast</a></b><br><sub>Infernal 1.1.2 · <a href="https://github.com/EddyRivasLab/infernal">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btt509">Paper</a></sub></td>
@@ -504,26 +504,26 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><b><a href="tools/cutadapt-fast/README.md">cutadapt-fast</a></b><br><sub>Cutadapt 3.1 · <a href="https://github.com/marcelm/cutadapt">Code</a> · <a href="https://doi.org/10.14806/ej.17.1.200">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-7-0-90-2x.svg" alt="7.0-90.2x"><br><sub>15–19× 1t · 7–11× 16t (6.1M rd/s) · 4.8× PE <code>.gz</code></sub></td>
-      <td><sub>13.0s → <b>0.16s</b> (1M PE, 16t) · 4.66s → <b>0.98s</b> (PE <code>.gz</code>)</sub></td>
-      <td><sub>61M → <b>49M</b> RAM (0 VRAM)</sub></td>
-      <td><sub>40/40 + 6/6 500k–1M exact MD5 (1t=16t)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-7-0-90-2x.svg" alt="7.0-90.2x"><br><sub>12.6× PE null · 11.5× SE 1t · 2.1× PE <code>.gz</code> (−19% vs v0.1) · v0.2.0</sub></td>
+      <td><sub>1.50s → <b>0.119s</b> (PE 16t) · 4.40s → <b>2.05s</b> (PE <code>.gz</code>)</sub></td>
+      <td><sub>78M → <b>44M</b> (−44% &lt;57M stk, 0 VRAM)</sub></td>
+      <td><sub>100% exact MD5 · N-wildcard + <code>--info-file</code></sub></td>
     </tr>
     <tr>
       <td><b><a href="tools/trimmomatic-fast/README.md">trimmomatic-fast</a></b><br><sub>Trimmomatic v0.32 · <a href="https://github.com/usadellab/Trimmomatic">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btu170">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-11-0-86-9x.svg" alt="11.0-86.9x"><br><sub>14–15× <code>.gz</code> (16t) · 21.7× PE compute (86.9× vs 1t)</sub></td>
-      <td><sub>11.1s → <b>0.79s</b> (1M PE <code>.gz</code>) · 2.91s → <b>0.13s</b> (PE)</sub></td>
-      <td><sub>5.15G → <b>70M</b> RAM (−74×, 0 VRAM)</sub></td>
-      <td><sub>23/23 + 4/4 500k–1M exact MD5 (1t=16t)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-11-0-86-9x.svg" alt="11.0-86.9x"><br><sub>15.4× PE / 13.1× SE plain · 11.2× SE <code>.gz</code> · 5.2× PE <code>.gz</code> (16t, v0.2.0)</sub></td>
+      <td><sub>14.43s → <b>1.29s</b> (SE <code>.gz</code>) · 13.95s → <b>2.66s</b> (PE <code>.gz</code>)</sub></td>
+      <td><sub>2.43G → <b>30M</b> SE <code>.gz</code> (−53% vs v0.1, 0 VRAM)</sub></td>
+      <td><sub>8/8 exact SHA-256 · no MT deadlock (rc=1)</sub></td>
     </tr>
     <tr>
       <td><b><a href="tools/fastqc-fast/README.md">fastqc-fast</a></b><br><sub>FastQC v0.11.2 · <a href="https://github.com/s-andrews/FastQC">Code</a> · <a href="https://www.bioinformatics.babraham.ac.uk/projects/fastqc/">Site</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-6-8-33-4x.svg" alt="6.8-33.4x"><br><sub>28.6× plain (33.4× vs 1t) · 12.1× 4×<code>.gz</code> (26.8× vs 1t)</sub></td>
-      <td><sub>6.30s → <b>0.22s</b> (500k, 16t) · 7.52s → <b>0.62s</b> (1M <code>.gz</code>)</sub></td>
-      <td><sub>952M → <b>81M</b> RAM (−12×, 0 VRAM)</sub></td>
-      <td><sub>12/12 modules exact (100% PASS/WARN/FAIL, 1t=16t)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-6-8-33-4x.svg" alt="6.8-33.4x"><br><sub>55.5× varlen · 54.2× 500k FQ · 20.6× SAM (1.14× v0.1) · v0.2.0</sub></td>
+      <td><sub>5.27s → <b>0.097s</b> (500k, 16t) · 4.24s → <b>0.206s</b> (SAM)</sub></td>
+      <td><sub>369M → <b>31M</b> (−12×, 0 VRAM)</sub></td>
+      <td><sub>9/9 bit-exact · L→L−2 Q=10 varlen OK</sub></td>
     </tr>
     <tr>
       <td><b><a href="tools/mash-fast/README.md">mash-fast</a></b><br><sub>Mash v2.1 · <a href="https://github.com/marbl/Mash">Code</a> · <a href="https://doi.org/10.1186/s13059-016-0997-x">Paper</a></sub></td>
@@ -568,10 +568,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><b><a href="tools/fastp-fast/README.md">fastp-fast</a></b><br><sub>fastp v0.23.1 · <a href="https://github.com/OpenGene/fastp">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/bty560">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-3-8-18-4x.svg" alt="3.8-18.4x"><br><sub>8.0× SE · 5.4× PE (16t; 18.4× vs 1t) · 3.8× PE <code>.gz</code></sub></td>
-      <td><sub>1.96s → <b>0.36s</b> (1M PE) · 4.17s → <b>1.09s</b> (PE <code>.gz</code>, 16t)</sub></td>
-      <td><sub>1.55G → <b>243M</b> (PE <code>.gz</code>) · 1.30G → <b>6M</b> (1t)</sub></td>
-      <td><sub>17/17 exact FASTQ, JSON stats &amp; 5-mers (1t=16t)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-3-8-18-4x.svg" alt="3.8-18.4x"><br><sub>6.84× PE 1t (−31%) · 5.87× PE 16t (−39%) · 2.38× PE <code>.gz</code> (−19%) · v0.2.0</sub></td>
+      <td><sub>7.01s → <b>1.02s</b> (1t) · 1.86s → <b>0.32s</b> (16t)</sub></td>
+      <td><sub>1.65G → <b>6.3M</b> (1t) · 291M → <b>184M</b> <code>.gz</code> (−37%)</sub></td>
+      <td><sub>100% exact SHA-256 · both-failed <code>--failed_out</code></sub></td>
     </tr>
     <tr>
       <td><b><a href="tools/kallisto-fast/README.md">kallisto-fast</a></b><br><sub>kallisto v0.43.0 · <a href="https://github.com/pachterlab/kallisto">Code</a> · <a href="https://doi.org/10.1038/nbt.3519">Paper</a></sub></td>
@@ -592,10 +592,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><b><a href="tools/samtools-fast/README.md">samtools-fast</a></b><br><sub>samtools 1.7 · <a href="https://github.com/samtools/samtools">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btp352">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-5-2-15-9x.svg" alt="5.2-15.9x"><br><sub>15.9× <code>depth</code> · 11.9× <code>faidx</code> · 8.3× <code>fastq</code> · 6.7× <code>view -b</code> · 5.2× <code>sort</code> (16t)</sub></td>
-      <td><sub>11.1s → <b>0.70s</b> (<code>depth</code>) · 7.34s → <b>0.88s</b> (<code>fastq</code>) · 3.23s → <b>0.62s</b> (<code>sort</code>)</sub></td>
-      <td><sub>277M → <b>266M</b> <code>sort</code> · 7–21M streaming (0 VRAM)</sub></td>
-      <td><sub>11/11 100% 0B MD5 · bidirectional BAM/BAI interop</sub></td>
+      <td><img height="20" src="assets/badges/cpu-5-2-15-9x.svg" alt="5.2-15.9x"><br><sub>55.0× <code>faidx</code> · 15.8× <code>depth</code> · 1.71× <code>index</code> · 1.46× <code>fastq</code> · v0.2.0</sub></td>
+      <td><sub>0.55s → <b>0.01s</b> (<code>faidx</code>) · 4.43s → <b>0.28s</b> (<code>depth</code>)</sub></td>
+      <td><sub>166M → <b>37M</b> <code>view -b</code> (−4.5×) · <b>6M</b> <code>faidx</code> (0 VRAM)</sub></td>
+      <td><sub>100% byte-exact · <code>quickcheck</code> + <code>--simd</code></sub></td>
     </tr>
     <tr>
       <td rowspan="2"><b><a href="tools/blastp-fast/README.md">blastp-fast</a></b><br><sub>NCBI BLAST+ 2.9.0 · <a href="https://blast.ncbi.nlm.nih.gov/">Code</a> · <a href="https://doi.org/10.1186/1471-2105-10-421">Paper</a></sub></td>
@@ -647,10 +647,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><b><a href="tools/bedops-fast/README.md">bedops-fast</a></b><br><sub>BEDOPS 2.4.1 (5 tools) · <a href="https://github.com/bedops/bedops">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/bts277">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-16-4-36-7x.svg" alt="16.4-36.7x"><br><sub>36.7× <code>bedmap</code> · 23–27× <code>bedops</code>/<code>closest</code> · 16.4× <code>sort-bed</code> (16t)</sub></td>
-      <td><sub>2.80s → <b>0.076s</b> (<code>bedmap</code> 1M×1M) · 1.48s → <b>0.090s</b> (<code>sort-bed</code>)</sub></td>
-      <td><sub>54M → <b>76–97M</b> <code>sort-bed</code> · 74–129M parallel sweep (0 VRAM)</sub></td>
-      <td><sub>100% byte-exact <code>cmp</code> (43/43 + 48/48 <code>--tmean</code>, 1t=16t)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-16-4-36-7x.svg" alt="16.4-36.7x"><br><sub>43.3× <code>bedmap</code> · 28.7× <code>-u</code> · 26.6× <code>-i</code> · 17.2× <code>sort-bed</code> (v0.2.0)</sub></td>
+      <td><sub>1.19s → <b>0.027s</b> (<code>bedmap</code> 500K) · 0.63s → <b>0.036s</b> (<code>sort-bed</code>)</sub></td>
+      <td><sub>35M → <b>29M</b> <code>-i</code> · 39–53M RAM (0 VRAM)</sub></td>
+      <td><sub>EXACT · <code>--kth 0.0</code> fixed · <code>#11B</code> exact</sub></td>
     </tr>
     <tr>
       <td><b><a href="tools/seqkit-fast/README.md">seqkit-fast</a></b><br><sub>SeqKit v2.8.0 (16 tools) · <a href="https://github.com/shenwei356/seqkit">Code</a> · <a href="https://doi.org/10.1002/imt2.191">Paper</a></sub></td>
@@ -687,10 +687,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><b><a href="tools/bcftools-fast/README.md">bcftools-fast</a></b><br><sub>bcftools 1.13 (10 subcmds) · <a href="https://github.com/samtools/bcftools">Code</a> · <a href="https://doi.org/10.1093/gigascience/giab008">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-6-7-18-3x.svg" alt="6.7-18.3x"><br><sub>18.3× <code>view</code> · 11.1× <code>isec</code> · 10.4× <code>stats -s -</code> · 10.0× <code>sort</code> · 9.0× <code>norm</code> (16t)</sub></td>
-      <td><sub>2.20s → <b>0.12s</b> (500k <code>view</code>) · 2.96s → <b>0.33s</b> (<code>norm</code>)</sub></td>
-      <td><sub>22–99M RAM (zero <code>htslib</code>/<code>libz</code>, 0 VRAM)</sub></td>
-      <td><sub>100% byte-exact · bidir BCF v2.2/CSI/TBI</sub></td>
+      <td><img height="20" src="assets/badges/cpu-6-7-18-3x.svg" alt="6.7-18.3x"><br><sub>9.40× <code>view gz</code> · 9.29× <code>index</code> · 8.23× <code>filter</code> · 7.27× <code>stats</code> (8t, v0.2.0)</sub></td>
+      <td><sub>0.94s → <b>0.10s</b> (<code>view</code>) · 0.65s → <b>0.07s</b> (<code>csi</code>)</sub></td>
+      <td><sub>26M → <b>19M</b> <code>bcf→vcf</code> (−27%, 0 VRAM)</sub></td>
+      <td><sub>100% EXACT (AF bin drift fixed) · bidir CSI</sub></td>
     </tr>
     <tr>
       <td><b><a href="tools/fastme-fast/README.md">fastme-fast</a></b><br><sub>FastME 2.1.5 · <a href="https://gite.lirmm.fr/atgc/FastME">Code</a> · <a href="https://doi.org/10.1093/molbev/msv150">Paper</a></sub></td>

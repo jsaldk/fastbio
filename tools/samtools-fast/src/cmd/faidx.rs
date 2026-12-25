@@ -2,7 +2,6 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use memmap2::Mmap;
 use rustc_hash::FxHashMap;
 
 #[derive(Clone, Debug)]
@@ -21,11 +20,10 @@ fn fai_path_for(fa_path: &Path) -> PathBuf {
 }
 
 fn build_fai(fa_path: &Path) -> io::Result<Vec<FaiEntry>> {
-    let file = File::open(fa_path)?;
+    let mut file = File::open(fa_path)?;
     let meta = file.metadata()?;
     let entries = if meta.is_file() && meta.len() > 0 {
-        let mmap = unsafe { Mmap::map(&file)? };
-        index_fasta_bytes(&mmap)?
+        index_fasta_stream(&mut file)?
     } else {
         Vec::new()
     };
@@ -43,9 +41,12 @@ fn build_fai(fa_path: &Path) -> io::Result<Vec<FaiEntry>> {
     Ok(entries)
 }
 
-fn index_fasta_bytes(data: &[u8]) -> io::Result<Vec<FaiEntry>> {
+fn index_fasta_stream<R: Read>(reader: &mut R) -> io::Result<Vec<FaiEntry>> {
     let mut entries: Vec<FaiEntry> = Vec::new();
-    let mut pos: usize = 0;
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    let mut valid: usize = 0;
+    let mut file_offset: u64 = 0;
+    let mut eof = false;
 
     let mut cur_name: Option<String> = None;
     let mut cur_len: u64 = 0;
@@ -54,74 +55,107 @@ fn index_fasta_bytes(data: &[u8]) -> io::Result<Vec<FaiEntry>> {
     let mut cur_line_width: u64 = 0;
     let mut saw_short_line = false;
 
-    while pos < data.len() {
-        let line_start = pos;
-        let (line_end, next_pos) = match memchr::memchr(b'\n', &data[pos..]) {
-            Some(off) => (pos + off, pos + off + 1),
-            None => (data.len(), data.len()),
-        };
-        let raw_line = &data[line_start..line_end];
-        let trimmed_end = if raw_line.last() == Some(&b'\r') {
-            raw_line.len() - 1
-        } else {
-            raw_line.len()
-        };
-        let line = &raw_line[..trimmed_end];
-        let width = (next_pos - line_start) as u64;
-
-        if line.starts_with(b">") {
-            if let Some(name) = cur_name.take() {
-                entries.push(FaiEntry {
-                    name,
-                    length: cur_len,
-                    offset: cur_offset,
-                    line_bases: cur_line_bases,
-                    line_width: cur_line_width,
-                });
+    loop {
+        if !eof {
+            let n = reader.read(&mut buf[valid..])?;
+            if n == 0 {
+                eof = true;
+            } else {
+                valid += n;
             }
-            let header = &line[1..];
-            let name_end = header
-                .iter()
-                .position(|&b| b == b' ' || b == b'\t')
-                .unwrap_or(header.len());
-            let name = std::str::from_utf8(&header[..name_end])
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 FASTA header"))?
-                .to_string();
-            cur_name = Some(name);
-            cur_len = 0;
-            cur_offset = next_pos as u64;
-            cur_line_bases = 0;
-            cur_line_width = 0;
-            saw_short_line = false;
-        } else if cur_name.is_some() {
-            if line.is_empty() {
-                if cur_len == 0 {
-                    cur_offset = next_pos as u64;
-                }
-                pos = next_pos;
-                continue;
-            }
-            // Strip trailing whitespace if any, count non-whitespace bases
-            let bases = line.len() as u64;
-            if cur_line_bases == 0 {
-                cur_line_bases = bases;
-                cur_line_width = width;
-            } else if saw_short_line {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "different line length in FASTA sequence",
-                ));
-            } else if bases < cur_line_bases {
-                saw_short_line = true;
-            } else if bases != cur_line_bases || width != cur_line_width {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "different line length in FASTA sequence",
-                ));
-            }
-            cur_len += bases;
         }
-        pos = next_pos;
+        if valid == 0 {
+            break;
+        }
+        let mut pos: usize = 0;
+        while pos < valid {
+            let line_start = pos;
+            let (line_end, next_pos) = match memchr::memchr(b'\n', &buf[pos..valid]) {
+                Some(off) => (pos + off, pos + off + 1),
+                None if !eof && line_start > 0 => {
+                    // Carry incomplete trailing line into next read chunk.
+                    break;
+                }
+                None if !eof => {
+                    // Single line larger than current buffer; grow and refill.
+                    buf.resize(buf.len() * 2, 0);
+                    break;
+                }
+                None => (valid, valid),
+            };
+            let raw_line = &buf[line_start..line_end];
+            let trimmed_end = if raw_line.last() == Some(&b'\r') {
+                raw_line.len() - 1
+            } else {
+                raw_line.len()
+            };
+            let line = &raw_line[..trimmed_end];
+            let width = (next_pos - line_start) as u64;
+            let line_next_file_off = file_offset + next_pos as u64;
+
+            if line.starts_with(b">") {
+                if let Some(name) = cur_name.take() {
+                    entries.push(FaiEntry {
+                        name,
+                        length: cur_len,
+                        offset: cur_offset,
+                        line_bases: cur_line_bases,
+                        line_width: cur_line_width,
+                    });
+                }
+                let header = &line[1..];
+                let name_end = header
+                    .iter()
+                    .position(|&b| b == b' ' || b == b'\t')
+                    .unwrap_or(header.len());
+                let name = std::str::from_utf8(&header[..name_end])
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 FASTA header"))?
+                    .to_string();
+                cur_name = Some(name);
+                cur_len = 0;
+                cur_offset = line_next_file_off;
+                cur_line_bases = 0;
+                cur_line_width = 0;
+                saw_short_line = false;
+            } else if cur_name.is_some() {
+                if line.is_empty() {
+                    if cur_len == 0 {
+                        cur_offset = line_next_file_off;
+                    }
+                    pos = next_pos;
+                    continue;
+                }
+                let bases = line.len() as u64;
+                if cur_line_bases == 0 {
+                    cur_line_bases = bases;
+                    cur_line_width = width;
+                } else if saw_short_line {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "different line length in FASTA sequence",
+                    ));
+                } else if bases < cur_line_bases {
+                    saw_short_line = true;
+                } else if bases != cur_line_bases || width != cur_line_width {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "different line length in FASTA sequence",
+                    ));
+                }
+                cur_len += bases;
+            }
+            pos = next_pos;
+        }
+        if pos > 0 {
+            let rem = valid - pos;
+            if rem > 0 {
+                buf.copy_within(pos..valid, 0);
+            }
+            valid = rem;
+            file_offset += pos as u64;
+        } else if eof {
+            break;
+        }
     }
 
     if let Some(name) = cur_name {

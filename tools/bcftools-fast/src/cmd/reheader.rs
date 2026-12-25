@@ -118,12 +118,12 @@ pub fn run(args: &[String]) -> io::Result<()> {
             let Some(name) = cols.next() else { continue };
             let len = cols.next().and_then(|s| s.parse::<u64>().ok());
             if let Some(&idx) = new_header.contig_map.get(name) {
-                if new_header.contigs[idx].length.is_none() && len.is_some() {
-                    new_header.contigs[idx].length = len;
+                if let (None, Some(l)) = (new_header.contigs[idx].length, len) {
+                    new_header.contigs[idx].length = Some(l);
                     let prefix = format!("##contig=<ID={}", name);
                     for m in &mut new_header.meta_lines {
                         if m.starts_with(&prefix) && !m.contains("length=") {
-                            *m = format!("##contig=<ID={},length={}>", name, len.unwrap());
+                            *m = format!("##contig=<ID={},length={}>", name, l);
                             break;
                         }
                     }

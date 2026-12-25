@@ -32,7 +32,7 @@ impl Eq for OverlapThresh {}
 
 fn print_help() {
     println!(
-        "bedops (bedops-fast 0.1.0)\n\
+        "bedops (bedops-fast {})\n\
          \n\
          Usage:\n\
          \x20 bedops [process-flags] <operation> <file1.bed> [file2.bed ...]\n\
@@ -56,7 +56,8 @@ fn print_help() {
          \x20 -c, --complement [-L] Intervening gaps (with -L, include [0, first_start))\n\
          \x20 -e, --element-of [T] Rows in file 1 overlapping merged files 2..N by T (default -100%)\n\
          \x20 -n, --not-element-of [T] Complement of -e\n\
-         \x20 --chop <N> [--stagger <S>] Split merged intervals into chunks of size N"
+         \x20 --chop <N> [--stagger <S>] Split merged intervals into chunks of size N",
+        crate::VERSION
     );
 }
 
@@ -92,7 +93,7 @@ fn try_parse_thresh(arg: &str) -> Option<OverlapThresh> {
     }
     if let Some(pct_s) = core.strip_suffix('%') {
         let p: f64 = pct_s.parse().ok()?;
-        if p.is_finite() && p >= 0.0 && p <= 100.0 {
+        if p.is_finite() && (0.0..=100.0).contains(&p) {
             return Some(OverlapThresh::Percent(p));
         }
         None
@@ -259,8 +260,7 @@ fn run_everything<'a>(
             let mut best_key: Option<(&[u8], u64, u64)> = None;
             for (fi, s) in streams.iter_mut().enumerate() {
                 // Skip records dropped by shrinking range.
-                loop {
-                    let Some(rec) = s.peek()? else { break };
+                while let Some(rec) = s.peek()? {
                     if let Some((ns, ne)) = apply_range(rec.start, rec.end, range) {
                         let key = (rec.chrom, ns, ne);
                         let is_better = match best_key {
@@ -749,7 +749,7 @@ pub fn run(args: &[String]) -> Result<(), BedError> {
             return Ok(());
         }
         if a == "--version" || a == "-V" {
-            println!("bedops (bedops-fast 0.1.0)");
+            println!("bedops (bedops-fast {})", crate::VERSION);
             return Ok(());
         }
         match a {
@@ -897,16 +897,29 @@ pub fn run(args: &[String]) -> Result<(), BedError> {
                 let bufs: Vec<Vec<u8>> = pool.install(|| {
                     wave.par_iter()
                         .map(|&ch| {
-                            let mut streams: Vec<BedStream<'_>> = datas
+                            let mut est_in = 0usize;
+                            let streams_and_est: Vec<(BedStream<'_>, usize)> = datas
                                 .iter()
                                 .zip(files.iter())
                                 .zip(indices.iter())
                                 .map(|((d, p), idx)| {
                                     let (s, e) = lookup_chrom_slice(idx, ch);
-                                    BedStream::from_range(d.as_bytes(), s, e, p, header)
+                                    (BedStream::from_range(d.as_bytes(), s, e, p, header), e - s)
                                 })
                                 .collect();
-                            let mut out_vec = Vec::with_capacity(64 * 1024);
+                            let mut streams: Vec<BedStream<'_>> =
+                                Vec::with_capacity(streams_and_est.len());
+                            for (st, sz) in streams_and_est {
+                                est_in = est_in.saturating_add(sz);
+                                streams.push(st);
+                            }
+                            let cap = match op {
+                                Op::Everything => est_in.saturating_add(est_in / 16),
+                                Op::Partition => est_in.saturating_mul(2),
+                                _ => est_in,
+                            }
+                            .max(64 * 1024);
+                            let mut out_vec = Vec::with_capacity(cap);
                             let mut out = OutBuf::from_vec(&mut out_vec);
                             execute_op(op, &mut streams, range, &mut out)?;
                             drop(out);

@@ -1,6 +1,6 @@
 [package]
 name = "bedops-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "GPL-2.0-only"
 description = "Clean-room Rust + SIMD accelerated drop-in replacement for BEDOPS core utilities"

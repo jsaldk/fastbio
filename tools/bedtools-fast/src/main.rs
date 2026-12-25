@@ -40,6 +40,7 @@ fn print_help() {
          \n\
          Global options:\n\
            --threads N   Set worker thread count (also via BEDTOOLS_THREADS env var)\n\
+           --simd MODE   Select SIMD backend: auto, avx512, avx2, or scalar\n\
            --version     Print compatible BEDTools version string\n\
            --info        Print engine and active SIMD backend info\n\
            --help        Print this help message",
@@ -50,7 +51,7 @@ fn print_help() {
 fn print_info() {
     let threads = rayon::current_num_threads();
     println!(
-        "bedtools-fast 0.1.0 (BEDTools v2.31.1 compatible)\n\
+        "bedtools-fast 0.2.0 (BEDTools v2.31.1 compatible)\n\
          simd_backend: {} (id={})\n\
          threads: {}",
         simd::backend_name(),
@@ -107,6 +108,24 @@ fn main() {
             }
             eprintln!("Error: invalid --threads value");
             process::exit(1);
+        } else if raw_args[i] == "--simd" {
+            if let Some(val) = raw_args.get(i + 1) {
+                if let Err(msg) = simd::set_backend_by_name(val) {
+                    eprintln!("Error: {}", msg);
+                    process::exit(1);
+                }
+                i += 2;
+                continue;
+            }
+            eprintln!("Error: --simd requires one of: auto, avx512, avx2, scalar");
+            process::exit(1);
+        } else if let Some(rest) = raw_args[i].strip_prefix("--simd=") {
+            if let Err(msg) = simd::set_backend_by_name(rest) {
+                eprintln!("Error: {}", msg);
+                process::exit(1);
+            }
+            i += 1;
+            continue;
         }
         filtered.push(raw_args[i].clone());
         i += 1;

@@ -3,20 +3,31 @@
 
 static atomic_int g_simd_level = -1;
 
-int ca_simd_level(void) {
-    int lvl = atomic_load_explicit(&g_simd_level, memory_order_relaxed);
-    if (lvl >= 0) return lvl;
-    lvl = 0;
+static int ca_hw_simd_level(void) {
+    int hw = 0;
 #if defined(__x86_64__) || defined(_M_X64)
     __builtin_cpu_init();
     if (__builtin_cpu_supports("avx512f") &&
         __builtin_cpu_supports("avx512bw") &&
         __builtin_cpu_supports("avx512vl")) {
-        lvl = 2;
+        hw = 2;
     } else if (__builtin_cpu_supports("avx2")) {
-        lvl = 1;
+        hw = 1;
     }
 #endif
+    return hw;
+}
+
+void ca_set_simd_mode(int mode) {
+    int hw = ca_hw_simd_level();
+    int lvl = (mode < 0 || mode > hw) ? hw : mode;
+    atomic_store_explicit(&g_simd_level, lvl, memory_order_relaxed);
+}
+
+int ca_simd_level(void) {
+    int lvl = atomic_load_explicit(&g_simd_level, memory_order_relaxed);
+    if (lvl >= 0) return lvl;
+    lvl = ca_hw_simd_level();
     atomic_store_explicit(&g_simd_level, lvl, memory_order_relaxed);
     return lvl;
 }

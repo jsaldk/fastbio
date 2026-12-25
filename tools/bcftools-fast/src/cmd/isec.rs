@@ -559,8 +559,8 @@ pub fn run(args: &[String]) -> io::Result<()> {
                     std::cmp::Ordering::Equal => {
                         let l0 = cur0.current_line();
                         let l1 = cur1.current_line();
-                        let same = &l0[a.t2 + 1..a.t3] == &l1[b.t2 + 1..b.t3]
-                            && &l0[a.t3 + 1..a.t4] == &l1[b.t3 + 1..b.t4];
+                        let same = l0[a.t2 + 1..a.t3] == l1[b.t2 + 1..b.t3]
+                            && l0[a.t3 + 1..a.t4] == l1[b.t3 + 1..b.t4];
                         if same {
                             if rule_matches(&active_rule, &[true, true]) {
                                 emit_site(&mut sites_writer, l0, a, b"11")?;
@@ -707,12 +707,10 @@ pub fn run(args: &[String]) -> io::Result<()> {
     loop {
         // Find minimum (tid, pos) among active heads
         let mut min_coord: Option<(usize, u64)> = None;
-        for h in &heads {
-            if let Some(rec) = h {
-                let k = (rec.tid, rec.pos);
-                if min_coord.map(|m| k < m).unwrap_or(true) {
-                    min_coord = Some(k);
-                }
+        for rec in heads.iter().flatten() {
+            let k = (rec.tid, rec.pos);
+            if min_coord.map(|m| k < m).unwrap_or(true) {
+                min_coord = Some(k);
             }
         }
         let Some((min_tid, min_pos)) = min_coord else {

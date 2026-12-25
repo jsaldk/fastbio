@@ -77,9 +77,9 @@ pub struct ReadWork {
 impl ReadWork {
     pub fn new(quality_base: i32) -> Self {
         let mut ee_lut = [0.0f64; 256];
-        for q in 0..256 {
+        for (q, slot) in ee_lut.iter_mut().enumerate() {
             let phred = (q as i32) - quality_base;
-            ee_lut[q] = 10.0f64.powf(-(phred as f64) / 10.0);
+            *slot = 10.0f64.powf(-(phred as f64) / 10.0);
         }
         Self {
             seq: Vec::with_capacity(512),
@@ -202,6 +202,7 @@ fn append_info_adapter_match(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub fn modify_single_read<'a>(
     header: &'a [u8],
     seq_in: &'a [u8],
@@ -702,6 +703,7 @@ pub enum FilterVerdict {
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_single_filter(
     header: &[u8],
     seq: &[u8],
@@ -801,6 +803,7 @@ pub fn combine_pair_verdict(
 
 /// Format read header with optional prefix/suffix/strip-suffix/length-tag/rc suffix into `out`.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub fn write_formatted_record(
     out: &mut Vec<u8>,
     is_fastq: bool,

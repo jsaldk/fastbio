@@ -135,7 +135,7 @@ impl ClippingSeq {
         } else {
             eprintln!("Using Long Clipping Sequence: '{}'", seq_str);
             let full = pack_seq_internal_fwd(&seq);
-            let n = (full.len() + INTERLEAVE - 1) / INTERLEAVE;
+            let n = full.len().div_ceil(INTERLEAVE);
             let mut pack = Vec::with_capacity(n);
             let mut i = 0;
             while i < full.len() {
@@ -272,6 +272,13 @@ impl PigeonholeIndex {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct ReadSlice<'a> {
+    pub seq: &'a [u8],
+    pub qual: &'a [u8],
+    pub phred: i32,
+}
+
 #[derive(Clone, Debug)]
 pub struct IlluminaClipper {
     seed_max_miss: i32,
@@ -320,14 +327,8 @@ impl IlluminaClipper {
             false
         };
 
-        let mut min_sequence_overlap =
-            ((min_sequence_likelihood as f32) / LOG10_4) as i32;
-        if min_sequence_overlap > 15 {
-            min_sequence_overlap = 15;
-        }
-        if min_sequence_overlap < 0 {
-            min_sequence_overlap = 0;
-        }
+        let min_sequence_overlap =
+            (((min_sequence_likelihood as f32) / LOG10_4) as i32).clamp(0, 15);
 
         let mut clipper = Self {
             seed_max_miss,
@@ -414,20 +415,16 @@ impl IlluminaClipper {
     /// Returns `(keep_r1, keep_r2)` where `None` = unchanged, `Some(k)` = clip to `k` (`k <= 0` drops read).
     pub fn process_pair(
         &self,
-        seq1: Option<&[u8]>,
-        qual1: Option<&[u8]>,
-        phred1: i32,
-        seq2: Option<&[u8]>,
-        qual2: Option<&[u8]>,
-        phred2: i32,
+        r1: Option<ReadSlice<'_>>,
+        r2: Option<ReadSlice<'_>>,
         scratch: &mut IlluminaScratch,
     ) -> (Option<i32>, Option<i32>) {
         let mut to_keep_fwd: Option<i32> = None;
         let mut to_keep_rev: Option<i32> = None;
 
-        if let (Some(s1), Some(q1), Some(s2), Some(q2)) = (seq1, qual1, seq2, qual2) {
+        if let (Some(a), Some(b)) = (r1, r2) {
             for pp in &self.prefix_pairs {
-                if let Some(clip) = self.palindrome_compare(pp, s1, q1, phred1, s2, q2, phred2, scratch) {
+                if let Some(clip) = self.palindrome_compare(pp, a, b, scratch) {
                     to_keep_fwd = min_opt(to_keep_fwd, Some(clip));
                     if self.palindrome_keep_both {
                         to_keep_rev = min_opt(to_keep_rev, Some(clip));
@@ -438,14 +435,14 @@ impl IlluminaClipper {
             }
         }
 
-        if let (Some(s1), Some(q1)) = (seq1, qual1) {
-            if to_keep_fwd.map_or(true, |k| k > 0)
+        if let Some(a) = r1 {
+            if to_keep_fwd.is_none_or(|k| k > 0)
                 && (!self.forward_seqs.is_empty() || !self.common_seqs.is_empty())
             {
                 let clip = self.clip_direction(
-                    s1,
-                    q1,
-                    phred1,
+                    a.seq,
+                    a.qual,
+                    a.phred,
                     &self.forward_seqs,
                     &self.fast_fwd,
                     scratch,
@@ -454,14 +451,14 @@ impl IlluminaClipper {
             }
         }
 
-        if let (Some(s2), Some(q2)) = (seq2, qual2) {
-            if to_keep_rev.map_or(true, |k| k > 0)
+        if let Some(b) = r2 {
+            if to_keep_rev.is_none_or(|k| k > 0)
                 && (!self.reverse_seqs.is_empty() || !self.common_seqs.is_empty())
             {
                 let clip = self.clip_direction(
-                    s2,
-                    q2,
-                    phred2,
+                    b.seq,
+                    b.qual,
+                    b.phred,
                     &self.reverse_seqs,
                     &self.fast_rev,
                     scratch,
@@ -578,22 +575,18 @@ impl IlluminaClipper {
     fn palindrome_compare(
         &self,
         pp: &PrefixPair,
-        seq1: &[u8],
-        qual1: &[u8],
-        phred1: i32,
-        seq2: &[u8],
-        qual2: &[u8],
-        phred2: i32,
+        r1: ReadSlice<'_>,
+        r2: ReadSlice<'_>,
         scratch: &mut IlluminaScratch,
     ) -> Option<i32> {
         let prefix_len = pp.prefix1.len();
-        let seqlen1 = seq1.len() + prefix_len;
-        let seqlen2 = seq2.len() + prefix_len;
+        let seqlen1 = r1.seq.len() + prefix_len;
+        let seqlen2 = r2.seq.len() + prefix_len;
         if seqlen1 < 16 || seqlen2 < 16 {
             return None;
         }
-        simd::pack_palindrome(&pp.prefix1, seq1, false, &mut scratch.pack1);
-        simd::pack_palindrome(&pp.prefix2, seq2, true, &mut scratch.pack2);
+        simd::pack_palindrome(&pp.prefix1, r1.seq, false, &mut scratch.pack1);
+        simd::pack_palindrome(&pp.prefix2, r2.seq, true, &mut scratch.pack2);
 
         if prefix_len >= scratch.pack1.len() || prefix_len >= scratch.pack2.len() {
             return None;
@@ -627,12 +620,8 @@ impl IlluminaClipper {
             let score = calc_palindrome_diff_quality(
                 &pp.prefix1,
                 &pp.prefix2,
-                seq1,
-                qual1,
-                phred1,
-                seq2,
-                qual2,
-                phred2,
+                r1,
+                r2,
                 actual_overlap,
                 skip1,
                 skip2,
@@ -676,10 +665,12 @@ impl IlluminaClipper {
             &scratch.read_pack,
             read_len,
             max_i,
-            &cs.pack[..num_seeds],
-            fixed_mask,
-            stride,
-            max_bits,
+            simd::SeedScan {
+                adapt_pack: &cs.pack[..num_seeds],
+                fixed_mask,
+                stride,
+                max_bits,
+            },
             &mut scratch.offsets,
         );
 
@@ -732,16 +723,11 @@ fn min_opt(a: Option<i32>, b: Option<i32>) -> Option<i32> {
 }
 
 /// Exact Trimmomatic v0.32 palindrome scoring (including integer division `-min(q1, q2) / 10`).
-#[allow(clippy::too_many_arguments)]
 fn calc_palindrome_diff_quality(
     prefix1: &[u8],
     prefix2: &[u8],
-    seq1: &[u8],
-    qual1: &[u8],
-    phred1: i32,
-    seq2: &[u8],
-    qual2: &[u8],
-    phred2: i32,
+    r1: ReadSlice<'_>,
+    r2: ReadSlice<'_>,
     overlap: usize,
     skip1: usize,
     skip2: usize,
@@ -756,11 +742,11 @@ fn calc_palindrome_diff_quality(
             (prefix1[p1], 100i32)
         } else {
             let idx = p1 - plen;
-            let b = seq1[idx];
+            let b = r1.seq[idx];
             let q = if b == b'N' {
                 0
             } else {
-                (qual1[idx] as i32) - phred1
+                (r1.qual[idx] as i32) - r1.phred
             };
             (b, q)
         };
@@ -769,11 +755,11 @@ fn calc_palindrome_diff_quality(
             (prefix2[p2], 100i32)
         } else {
             let idx = p2 - plen;
-            let b = seq2[idx];
+            let b = r2.seq[idx];
             let q = if b == b'N' {
                 0
             } else {
-                (qual2[idx] as i32) - phred2
+                (r2.qual[idx] as i32) - r2.phred
             };
             (b, q)
         };
@@ -868,7 +854,7 @@ fn parse_fasta(path: &str) -> io::Result<Vec<(String, String)>> {
             }
             let trimmed = rest.trim();
             let name = trimmed
-                .split(|c| c == '|' || c == ' ')
+                .split(['|', ' '])
                 .next()
                 .unwrap_or("")
                 .to_string();

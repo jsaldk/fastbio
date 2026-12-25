@@ -91,8 +91,7 @@ pub fn parse_subtract_args(args: &[String]) -> io::Result<SubtractArgs> {
 
 pub fn run(cfg: &SubtractArgs) -> io::Result<()> {
     let mut chroms = ChromTable::new();
-    let file_a = ParsedFile::load(&cfg.file_a, &mut chroms)?;
-    let file_b = ParsedFile::load(&cfg.file_b, &mut chroms)?;
+    let (file_a, file_b) = ParsedFile::load_pair(&cfg.file_a, &cfg.file_b, &mut chroms)?;
 
     let stdout = io::stdout();
     let mut writer = FastWriter::new(stdout.lock());
@@ -193,8 +192,15 @@ pub fn run(cfg: &SubtractArgs) -> io::Result<()> {
                     continue;
                 }
 
-                // Merge overlapping/adjacent B spans (already sorted by b.eff_start -> nearly sorted!)
-                if spans.len() > 1 {
+                // Merge overlapping/adjacent B spans (skip sort when already sorted by start!)
+                let mut is_sorted = true;
+                for w in spans.windows(2) {
+                    if w[1].0 < w[0].0 {
+                        is_sorted = false;
+                        break;
+                    }
+                }
+                if !is_sorted {
                     spans.sort_unstable();
                 }
 

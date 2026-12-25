@@ -110,10 +110,17 @@ pub struct FastqSpan {
     pub q_end: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct FastqChunk {
     pub data: Vec<u8>,
     pub spans: Vec<FastqSpan>,
+}
+
+impl FastqChunk {
+    pub fn clear(&mut self) {
+        self.data.clear();
+        self.spans.clear();
+    }
 }
 
 /// Detect gzip magic bytes (`1f 8b`) or `.gz` extension.
@@ -271,6 +278,7 @@ impl Read for AsyncByteReader {
 pub struct FastqReader {
     reader: Box<dyn Read + Send>,
     carry: Vec<u8>,
+    read_buf: Vec<u8>,
     eof: bool,
     record_idx: u64,
 }
@@ -280,26 +288,40 @@ impl FastqReader {
         Self {
             reader,
             carry: Vec::with_capacity(64 * 1024),
+            read_buf: vec![0u8; 256 * 1024],
             eof: false,
             record_idx: 0,
         }
     }
 
-    /// Read up to `max_records` complete FASTQ records into a contiguous `FastqChunk`.
+    /// Read up to `max_records` complete FASTQ records reusing `chunk`'s allocations.
     /// Returns `Ok(None)` cleanly at EOF.
-    pub fn next_chunk(&mut self, max_records: usize) -> Result<Option<FastqChunk>, String> {
+    pub fn next_chunk_into(
+        &mut self,
+        max_records: usize,
+        mut chunk: FastqChunk,
+    ) -> Result<Option<FastqChunk>, String> {
         if max_records == 0 {
             return Ok(None);
         }
 
         let target_bytes = (max_records * 360).clamp(64 * 1024, 8 * 1024 * 1024);
-        let mut data = Vec::with_capacity(target_bytes.max(self.carry.len() + 4096));
+        chunk.clear();
+        let mut data = chunk.data;
+        let need_cap = target_bytes.max(self.carry.len() + 4096);
+        if data.capacity() < need_cap {
+            data.reserve(need_cap - data.capacity());
+        }
         if !self.carry.is_empty() {
             data.extend_from_slice(&self.carry);
             self.carry.clear();
         }
 
-        let mut spans = Vec::with_capacity(max_records.min(8192));
+        let mut spans = chunk.spans;
+        let span_cap = max_records.min(8192);
+        if spans.capacity() < span_cap {
+            spans.reserve(span_cap - spans.capacity());
+        }
         let mut pos = 0usize;
 
         loop {
@@ -413,28 +435,21 @@ impl FastqReader {
                 break;
             }
 
-            // Need more bytes from underlying stream
-            let old_len = data.len();
-            let to_read = if spans.is_empty() {
-                target_bytes.max(256 * 1024)
+            // Refill via reusable `read_buf` (avoids zero-filling up to 3 MiB per chunk!)
+            let goal = if data.len() < target_bytes {
+                target_bytes
             } else {
-                // Only refill if we haven't filled enough records yet
-                256 * 1024
+                data.len() + self.read_buf.len()
             };
-            data.resize(old_len + to_read, 0);
-            let mut got = 0usize;
-            while got < to_read {
-                match self.reader.read(&mut data[old_len + got..old_len + to_read]) {
+            while data.len() < goal {
+                let want = (goal - data.len()).min(self.read_buf.len());
+                match self.reader.read(&mut self.read_buf[..want]) {
                     Ok(0) => {
                         self.eof = true;
                         break;
                     }
                     Ok(n) => {
-                        got += n;
-                        // Return early once we have a healthy chunk to avoid over-reading
-                        if old_len + got >= target_bytes {
-                            break;
-                        }
+                        data.extend_from_slice(&self.read_buf[..n]);
                     }
                     Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => {
@@ -442,7 +457,6 @@ impl FastqReader {
                     }
                 }
             }
-            data.truncate(old_len + got);
         }
 
         if pos < data.len() {

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use flate2::write::GzEncoder;
-use flate2::Compression;
+use flate2::{Compress, Compression, FlushCompress, Status};
 
 use crate::cli::Options;
 use crate::detect;
@@ -57,7 +57,7 @@ impl OutputBuffers {
 enum OutSink {
     None,
     Plain(BufWriter<Box<dyn Write + Send>>),
-    GzStream(GzEncoder<BufWriter<Box<dyn Write + Send>>>),
+    GzStream(Box<GzEncoder<BufWriter<Box<dyn Write + Send>>>>),
     GzRaw(BufWriter<Box<dyn Write + Send>>),
 }
 
@@ -76,7 +76,10 @@ impl OutSink {
             if parallel_gz {
                 Ok(OutSink::GzRaw(bw))
             } else {
-                Ok(OutSink::GzStream(GzEncoder::new(bw, Compression::new(level))))
+                Ok(OutSink::GzStream(Box::new(GzEncoder::new(
+                    bw,
+                    Compression::new(level),
+                ))))
             }
         } else {
             Ok(OutSink::Plain(bw))
@@ -259,21 +262,75 @@ struct GzFlags {
     level: u32,
 }
 
+struct GzCompressor {
+    comp: Compress,
+    scratch: Vec<u8>,
+}
+
+impl GzCompressor {
+    fn new(level: u32) -> Self {
+        Self {
+            comp: Compress::new_gzip(Compression::new(level), 15),
+            scratch: Vec::with_capacity(512 * 1024),
+        }
+    }
+
+    fn compress_swap(&mut self, buf: &mut Vec<u8>) -> io::Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        self.comp.reset();
+        self.scratch.clear();
+        let need = buf.len() / 3 + 128;
+        if self.scratch.capacity() < need {
+            self.scratch.reserve(need - self.scratch.capacity());
+        }
+        let mut in_off = 0usize;
+        loop {
+            if self.scratch.capacity() == self.scratch.len() {
+                let grow = (self.scratch.len() / 2).max(64 * 1024);
+                self.scratch.reserve(grow);
+            }
+            let prev_in = self.comp.total_in() as usize;
+            let status = self
+                .comp
+                .compress_vec(&buf[in_off..], &mut self.scratch, FlushCompress::Finish)
+                .map_err(io::Error::other)?;
+            in_off = self.comp.total_in() as usize;
+            match status {
+                Status::StreamEnd => break,
+                Status::Ok | Status::BufError => {
+                    if in_off == prev_in && self.scratch.capacity() == self.scratch.len() {
+                        self.scratch.reserve(64 * 1024);
+                    }
+                }
+            }
+        }
+        std::mem::swap(buf, &mut self.scratch);
+        self.scratch.clear();
+        Ok(())
+    }
+}
+
 fn compress_member(data: &[u8], level: u32) -> io::Result<Vec<u8>> {
     let mut enc = GzEncoder::new(Vec::with_capacity(data.len() / 3 + 64), Compression::new(level));
     enc.write_all(data)?;
     enc.finish()
 }
 
-fn maybe_compress_buffers(bufs: &mut OutputBuffers, gz: GzFlags) -> io::Result<()> {
+fn maybe_compress_buffers(
+    bufs: &mut OutputBuffers,
+    gz: GzFlags,
+    comp: &mut GzCompressor,
+) -> io::Result<()> {
     if gz.out1 && !bufs.out1.is_empty() {
-        bufs.out1 = compress_member(&bufs.out1, gz.level)?;
+        comp.compress_swap(&mut bufs.out1)?;
     }
     if gz.out2 && !bufs.out2.is_empty() {
-        bufs.out2 = compress_member(&bufs.out2, gz.level)?;
+        comp.compress_swap(&mut bufs.out2)?;
     }
     if gz.merged && !bufs.merged.is_empty() {
-        bufs.merged = compress_member(&bufs.merged, gz.level)?;
+        comp.compress_swap(&mut bufs.merged)?;
     }
     if gz.unpaired_shared {
         if !bufs.unpaired2.is_empty() {
@@ -281,21 +338,21 @@ fn maybe_compress_buffers(bufs: &mut OutputBuffers, gz: GzFlags) -> io::Result<(
             bufs.unpaired2.clear();
         }
         if gz.unpaired1 && !bufs.unpaired1.is_empty() {
-            bufs.unpaired1 = compress_member(&bufs.unpaired1, gz.level)?;
+            comp.compress_swap(&mut bufs.unpaired1)?;
         }
     } else {
         if gz.unpaired1 && !bufs.unpaired1.is_empty() {
-            bufs.unpaired1 = compress_member(&bufs.unpaired1, gz.level)?;
+            comp.compress_swap(&mut bufs.unpaired1)?;
         }
         if gz.unpaired2 && !bufs.unpaired2.is_empty() {
-            bufs.unpaired2 = compress_member(&bufs.unpaired2, gz.level)?;
+            comp.compress_swap(&mut bufs.unpaired2)?;
         }
     }
     if gz.overlapped && !bufs.overlapped.is_empty() {
-        bufs.overlapped = compress_member(&bufs.overlapped, gz.level)?;
+        comp.compress_swap(&mut bufs.overlapped)?;
     }
     if gz.failed && !bufs.failed.is_empty() {
-        bufs.failed = compress_member(&bufs.failed, gz.level)?;
+        comp.compress_swap(&mut bufs.failed)?;
     }
     Ok(())
 }
@@ -490,28 +547,28 @@ fn process_se_chunk(
     }
 }
 
-fn process_pe_chunk(
-    c1: &FastqChunk,
-    c2: &FastqChunk,
-    opt: &Options,
-    cfg: &ResolvedConfig,
+struct PairCtx<'a> {
+    opt: &'a Options,
+    cfg: &'a ResolvedConfig,
     act: ActiveOutputs,
-    stats: &mut WorkerStats,
-    scratch: &mut WorkerScratch,
-    out: &mut OutputBuffers,
-) {
-    let qual_cutoff = 33u8.saturating_add(opt.qualified_quality_phred);
-    let need_cx = opt.low_complexity_filter;
-    let adap_r1 = cfg.adapter_r1.as_deref();
-    let adap_r2 = cfg.adapter_r2.as_deref();
-    let has_fasta = !opt.fasta_adapters.is_empty();
+    stats: &'a mut WorkerStats,
+    scratch: &'a mut WorkerScratch,
+    out: &'a mut OutputBuffers,
+}
+
+fn process_pe_chunk(c1: &FastqChunk, c2: &FastqChunk, ctx: &mut PairCtx<'_>) {
+    let qual_cutoff = 33u8.saturating_add(ctx.opt.qualified_quality_phred);
+    let need_cx = ctx.opt.low_complexity_filter;
+    let adap_r1 = ctx.cfg.adapter_r1.as_deref();
+    let adap_r2 = ctx.cfg.adapter_r2.as_deref();
+    let has_fasta = !ctx.opt.fasta_adapters.is_empty();
     let npairs = c1.spans.len().min(c2.spans.len());
 
-    if act.out1 && out.out1.capacity() < c1.data.len() {
-        out.out1.reserve(c1.data.len());
+    if ctx.act.out1 && ctx.out.out1.capacity() < c1.data.len() {
+        ctx.out.out1.reserve(c1.data.len());
     }
-    if act.out2 && out.out2.capacity() < c2.data.len() {
-        out.out2.reserve(c2.data.len());
+    if ctx.act.out2 && ctx.out.out2.capacity() < c2.data.len() {
+        ctx.out.out2.reserve(c2.data.len());
     }
 
     for idx in 0..npairs {
@@ -524,35 +581,27 @@ fn process_pe_chunk(
             &c2.data[sp2.h_start as usize..sp2.h_end as usize],
             &c2.data[sp2.s_start as usize..sp2.s_end as usize],
             &c2.data[sp2.q_start as usize..sp2.q_end as usize],
-            opt,
-            cfg,
-            act,
+            ctx.opt,
+            ctx.cfg,
+            ctx.act,
             qual_cutoff,
             need_cx,
             adap_r1,
             adap_r2,
             has_fasta,
-            stats,
-            scratch,
-            out,
+            ctx.stats,
+            ctx.scratch,
+            ctx.out,
         );
     }
 }
 
-fn process_pe_interleaved_chunk(
-    chunk: &FastqChunk,
-    opt: &Options,
-    cfg: &ResolvedConfig,
-    act: ActiveOutputs,
-    stats: &mut WorkerStats,
-    scratch: &mut WorkerScratch,
-    out: &mut OutputBuffers,
-) {
-    let qual_cutoff = 33u8.saturating_add(opt.qualified_quality_phred);
-    let need_cx = opt.low_complexity_filter;
-    let adap_r1 = cfg.adapter_r1.as_deref();
-    let adap_r2 = cfg.adapter_r2.as_deref();
-    let has_fasta = !opt.fasta_adapters.is_empty();
+fn process_pe_interleaved_chunk(chunk: &FastqChunk, ctx: &mut PairCtx<'_>) {
+    let qual_cutoff = 33u8.saturating_add(ctx.opt.qualified_quality_phred);
+    let need_cx = ctx.opt.low_complexity_filter;
+    let adap_r1 = ctx.cfg.adapter_r1.as_deref();
+    let adap_r2 = ctx.cfg.adapter_r2.as_deref();
+    let has_fasta = !ctx.opt.fasta_adapters.is_empty();
     let npairs = chunk.spans.len() / 2;
 
     for idx in 0..npairs {
@@ -565,17 +614,17 @@ fn process_pe_interleaved_chunk(
             &chunk.data[sp2.h_start as usize..sp2.h_end as usize],
             &chunk.data[sp2.s_start as usize..sp2.s_end as usize],
             &chunk.data[sp2.q_start as usize..sp2.q_end as usize],
-            opt,
-            cfg,
-            act,
+            ctx.opt,
+            ctx.cfg,
+            ctx.act,
             qual_cutoff,
             need_cx,
             adap_r1,
             adap_r2,
             has_fasta,
-            stats,
-            scratch,
-            out,
+            ctx.stats,
+            ctx.scratch,
+            ctx.out,
         );
     }
 }
@@ -813,15 +862,14 @@ fn process_single_pair(
             simd::revcomp(s2_slice, &mut scratch.rc2);
             trim::merge_reads(
                 h1,
-                s1_slice,
-                q1_slice,
-                s2_slice,
-                q2_slice,
-                &scratch.rc2,
+                (s1_slice, q1_slice),
+                (s2_slice, q2_slice, &scratch.rc2),
                 &ov_adj,
-                &mut scratch.m_hdr,
-                &mut scratch.m_seq,
-                &mut scratch.m_qual,
+                trim::MergeOut {
+                    hdr: &mut scratch.m_hdr,
+                    seq: &mut scratch.m_seq,
+                    qual: &mut scratch.m_qual,
+                },
             );
         } else {
             if s2_slice.len() != scratch.rc2.len() {
@@ -829,15 +877,14 @@ fn process_single_pair(
             }
             trim::merge_reads(
                 h1,
-                s1_slice,
-                q1_slice,
-                s2_slice,
-                q2_slice,
-                &scratch.rc2,
+                (s1_slice, q1_slice),
+                (s2_slice, q2_slice, &scratch.rc2),
                 &ov,
-                &mut scratch.m_hdr,
-                &mut scratch.m_seq,
-                &mut scratch.m_qual,
+                trim::MergeOut {
+                    hdr: &mut scratch.m_hdr,
+                    seq: &mut scratch.m_seq,
+                    qual: &mut scratch.m_qual,
+                },
             );
         }
         let mm = simd::scan_read_metrics(&scratch.m_seq, &scratch.m_qual, qual_cutoff, need_cx);
@@ -955,6 +1002,9 @@ fn process_single_pair(
                     q2_slice,
                 );
             }
+        } else if act.failed {
+            write_failed_rec(&mut out.failed, h1, r1_res, s1_slice, q1_slice);
+            write_failed_rec(&mut out.failed, h2, r2_res, s2_slice, q2_slice);
         }
     }
 }
@@ -1153,9 +1203,21 @@ fn read_next_work_item(
     ask: usize,
     seq_id: u64,
 ) -> Result<Option<WorkItem>, String> {
+    read_next_work_item_recycled(r1, r2, interleaved, ask, seq_id, FastqChunk::default(), FastqChunk::default())
+}
+
+fn read_next_work_item_recycled(
+    r1: &mut FastqReader,
+    r2: &mut Option<FastqReader>,
+    interleaved: bool,
+    ask: usize,
+    seq_id: u64,
+    buf1: FastqChunk,
+    buf2: FastqChunk,
+) -> Result<Option<WorkItem>, String> {
     if let Some(ref mut r2_rdr) = r2 {
-        let c1 = r1.next_chunk(ask)?;
-        let c2 = r2_rdr.next_chunk(ask)?;
+        let c1 = r1.next_chunk_into(ask, buf1)?;
+        let c2 = r2_rdr.next_chunk_into(ask, buf2)?;
         match (c1, c2) {
             (Some(a), Some(b)) => {
                 if a.spans.len() != b.spans.len() {
@@ -1175,7 +1237,7 @@ fn read_next_work_item(
         }
     } else if interleaved {
         let ask_even = (ask + 1) & !1;
-        let Some(c) = r1.next_chunk(ask_even)? else {
+        let Some(c) = r1.next_chunk_into(ask_even, buf1)? else {
             return Ok(None);
         };
         if c.spans.len() % 2 != 0 {
@@ -1186,7 +1248,7 @@ fn read_next_work_item(
             payload: WorkPayload::PeInterleaved(c),
         }))
     } else {
-        let Some(c) = r1.next_chunk(ask)? else {
+        let Some(c) = r1.next_chunk_into(ask, buf1)? else {
             return Ok(None);
         };
         Ok(Some(WorkItem {
@@ -1197,9 +1259,7 @@ fn read_next_work_item(
 }
 
 fn has_any_gz_output(opt: &Options) -> bool {
-    (!opt.stdout && is_gz_path(&opt.out1))
-        || (!opt.stdout && is_gz_path(&opt.out2))
-        || (!opt.stdout && is_gz_path(&opt.merged_out))
+    (!opt.stdout && (is_gz_path(&opt.out1) || is_gz_path(&opt.out2) || is_gz_path(&opt.merged_out)))
         || is_gz_path(&opt.unpaired1)
         || is_gz_path(&opt.unpaired2)
         || is_gz_path(&opt.overlapped_out)
@@ -1270,17 +1330,35 @@ pub fn run_pipeline(opt: &Options) -> Result<(ResolvedConfig, WorkerStats), Stri
                     process_se_chunk(c, opt, &cfg, act, &mut stats, &mut scratch, &mut bufs)
                 }
                 WorkPayload::Pe(c1, c2) => {
-                    process_pe_chunk(c1, c2, opt, &cfg, act, &mut stats, &mut scratch, &mut bufs)
+                    let mut ctx = PairCtx {
+                        opt,
+                        cfg: &cfg,
+                        act,
+                        stats: &mut stats,
+                        scratch: &mut scratch,
+                        out: &mut bufs,
+                    };
+                    process_pe_chunk(c1, c2, &mut ctx);
                 }
-                WorkPayload::PeInterleaved(c) => process_pe_interleaved_chunk(
-                    c, opt, &cfg, act, &mut stats, &mut scratch, &mut bufs,
-                ),
+                WorkPayload::PeInterleaved(c) => {
+                    let mut ctx = PairCtx {
+                        opt,
+                        cfg: &cfg,
+                        act,
+                        stats: &mut stats,
+                        scratch: &mut scratch,
+                        out: &mut bufs,
+                    };
+                    process_pe_interleaved_chunk(c, &mut ctx);
+                }
             }
             sinks
                 .write_buffers(&bufs)
                 .map_err(|e| format!("Write error: {}", e))?;
         }
 
+        let mut reuse1 = FastqChunk::default();
+        let mut reuse2 = FastqChunk::default();
         loop {
             let batch_n = if is_paired {
                 if opt.interleaved_in { BATCH_PE * 2 } else { BATCH_PE }
@@ -1292,7 +1370,15 @@ pub fn run_pipeline(opt: &Options) -> Result<(ResolvedConfig, WorkerStats), Stri
                 Some(rem) => batch_n.min(if opt.interleaved_in { rem * 2 } else { rem }),
                 None => batch_n,
             };
-            let Some(wi) = read_next_work_item(&mut r1, &mut r2, opt.interleaved_in, ask, next_seq_id)? else {
+            let Some(wi) = read_next_work_item_recycled(
+                &mut r1,
+                &mut r2,
+                opt.interleaved_in,
+                ask,
+                next_seq_id,
+                std::mem::take(&mut reuse1),
+                std::mem::take(&mut reuse2),
+            )? else {
                 break;
             };
             if let Some(ref mut rem) = remaining_limit {
@@ -1301,16 +1387,36 @@ pub fn run_pipeline(opt: &Options) -> Result<(ResolvedConfig, WorkerStats), Stri
             next_seq_id += 1;
 
             bufs.clear();
-            match &wi.payload {
+            match wi.payload {
                 WorkPayload::Se(c) => {
-                    process_se_chunk(c, opt, &cfg, act, &mut stats, &mut scratch, &mut bufs)
+                    process_se_chunk(&c, opt, &cfg, act, &mut stats, &mut scratch, &mut bufs);
+                    reuse1 = c;
                 }
                 WorkPayload::Pe(c1, c2) => {
-                    process_pe_chunk(c1, c2, opt, &cfg, act, &mut stats, &mut scratch, &mut bufs)
+                    let mut ctx = PairCtx {
+                        opt,
+                        cfg: &cfg,
+                        act,
+                        stats: &mut stats,
+                        scratch: &mut scratch,
+                        out: &mut bufs,
+                    };
+                    process_pe_chunk(&c1, &c2, &mut ctx);
+                    reuse1 = c1;
+                    reuse2 = c2;
                 }
-                WorkPayload::PeInterleaved(c) => process_pe_interleaved_chunk(
-                    c, opt, &cfg, act, &mut stats, &mut scratch, &mut bufs,
-                ),
+                WorkPayload::PeInterleaved(c) => {
+                    let mut ctx = PairCtx {
+                        opt,
+                        cfg: &cfg,
+                        act,
+                        stats: &mut stats,
+                        scratch: &mut scratch,
+                        out: &mut bufs,
+                    };
+                    process_pe_interleaved_chunk(&c, &mut ctx);
+                    reuse1 = c;
+                }
             }
             sinks
                 .write_buffers(&bufs)
@@ -1345,10 +1451,12 @@ pub fn run_pipeline(opt: &Options) -> Result<(ResolvedConfig, WorkerStats), Stri
     };
 
     let nworkers = opt.threads;
-    let q_cap = (nworkers * 2).max(4);
+    let q_cap = (nworkers + 4).clamp(4, 20);
+    let rec_cap = (nworkers + 2).min(20);
     let work_q = Arc::new(BoundedQueue::<WorkItem>::new(q_cap));
     let out_q = Arc::new(BoundedQueue::<(u64, OutputBuffers)>::new(q_cap));
-    let recycle_q = Arc::new(BoundedQueue::<OutputBuffers>::new(q_cap + nworkers));
+    let recycle_q = Arc::new(BoundedQueue::<OutputBuffers>::new(rec_cap));
+    let in_recycle_q = Arc::new(BoundedQueue::<FastqChunk>::new(rec_cap * 2));
     let err_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let failed_flag = Arc::new(AtomicBool::new(false));
 
@@ -1513,6 +1621,7 @@ pub fn run_pipeline(opt: &Options) -> Result<(ResolvedConfig, WorkerStats), Stri
         let wq = Arc::clone(&work_q);
         let oq = Arc::clone(&out_q);
         let rq = Arc::clone(&recycle_q);
+        let irq = Arc::clone(&in_recycle_q);
         let o_ref = Arc::clone(&opt_arc);
         let c_ref = Arc::clone(&cfg_arc);
         let e_ref = Arc::clone(&err_slot);
@@ -1520,24 +1629,49 @@ pub fn run_pipeline(opt: &Options) -> Result<(ResolvedConfig, WorkerStats), Stri
         worker_handles.push(thread::spawn(move || -> WorkerStats {
             let mut stats = WorkerStats::new(!o_ref.dont_eval_duplication);
             let mut scratch = WorkerScratch::new();
+            let mut gz_comp = if parallel_gz {
+                Some(GzCompressor::new(gz_flags.level))
+            } else {
+                None
+            };
             while let Some(wi) = wq.pop() {
                 if f_ref.load(Ordering::Acquire) {
                     break;
                 }
                 let mut bufs = rq.try_pop().unwrap_or_default();
-                match &wi.payload {
+                match wi.payload {
                     WorkPayload::Se(c) => {
-                        process_se_chunk(c, &o_ref, &c_ref, act, &mut stats, &mut scratch, &mut bufs)
+                        process_se_chunk(&c, &o_ref, &c_ref, act, &mut stats, &mut scratch, &mut bufs);
+                        irq.try_push(c);
                     }
-                    WorkPayload::Pe(c1, c2) => process_pe_chunk(
-                        c1, c2, &o_ref, &c_ref, act, &mut stats, &mut scratch, &mut bufs,
-                    ),
-                    WorkPayload::PeInterleaved(c) => process_pe_interleaved_chunk(
-                        c, &o_ref, &c_ref, act, &mut stats, &mut scratch, &mut bufs,
-                    ),
+                    WorkPayload::Pe(c1, c2) => {
+                        let mut ctx = PairCtx {
+                            opt: &o_ref,
+                            cfg: &c_ref,
+                            act,
+                            stats: &mut stats,
+                            scratch: &mut scratch,
+                            out: &mut bufs,
+                        };
+                        process_pe_chunk(&c1, &c2, &mut ctx);
+                        irq.try_push(c1);
+                        irq.try_push(c2);
+                    }
+                    WorkPayload::PeInterleaved(c) => {
+                        let mut ctx = PairCtx {
+                            opt: &o_ref,
+                            cfg: &c_ref,
+                            act,
+                            stats: &mut stats,
+                            scratch: &mut scratch,
+                            out: &mut bufs,
+                        };
+                        process_pe_interleaved_chunk(&c, &mut ctx);
+                        irq.try_push(c);
+                    }
                 }
-                if parallel_gz {
-                    if let Err(e) = maybe_compress_buffers(&mut bufs, gz_flags) {
+                if let Some(ref mut comp) = gz_comp {
+                    if let Err(e) = maybe_compress_buffers(&mut bufs, gz_flags, comp) {
                         record_err(format!("Compression error: {}", e), &e_ref, &f_ref, &wq, &oq, &rq);
                         break;
                     }
@@ -1571,7 +1705,13 @@ pub fn run_pipeline(opt: &Options) -> Result<(ResolvedConfig, WorkerStats), Stri
                 Some(rem) => batch_n.min(if opt.interleaved_in { rem * 2 } else { rem }),
                 None => batch_n,
             };
-            match read_next_work_item(&mut r1, &mut r2, opt.interleaved_in, ask, next_seq_id) {
+            let b1 = in_recycle_q.try_pop().unwrap_or_default();
+            let b2 = if r2.is_some() {
+                in_recycle_q.try_pop().unwrap_or_default()
+            } else {
+                FastqChunk::default()
+            };
+            match read_next_work_item_recycled(&mut r1, &mut r2, opt.interleaved_in, ask, next_seq_id, b1, b2) {
                 Ok(Some(wi)) => {
                     if let Some(ref mut rem) = remaining_limit {
                         *rem = rem.saturating_sub(wi.item_count());
@@ -1595,6 +1735,7 @@ pub fn run_pipeline(opt: &Options) -> Result<(ResolvedConfig, WorkerStats), Stri
 
     // Unconditional teardown: close work_q -> join workers -> close out_q & recycle_q -> join writers!
     work_q.close();
+    in_recycle_q.close();
 
     let mut total_stats = WorkerStats::new(!opt.dont_eval_duplication);
     for h in worker_handles {

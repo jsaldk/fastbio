@@ -390,10 +390,8 @@ fn select_hits(cfg: &ClosestArgs, hits: &mut Vec<Hit>) {
         if hits.iter().any(|h| h.signed_d < 0) {
             hits.retain(|h| h.signed_d <= 0);
         }
-    } else if cfg.force_downstream {
-        if hits.iter().any(|h| h.signed_d > 0) {
-            hits.retain(|h| h.signed_d >= 0);
-        }
+    } else if cfg.force_downstream && hits.iter().any(|h| h.signed_d > 0) {
+        hits.retain(|h| h.signed_d >= 0);
     }
 
     hits.sort_unstable_by_key(|h| (h.abs_d, h.file_idx, h.rec_idx));
@@ -438,11 +436,17 @@ fn select_hits(cfg: &ClosestArgs, hits: &mut Vec<Hit>) {
 
 pub fn run(cfg: &ClosestArgs) -> io::Result<()> {
     let mut chroms = ChromTable::new();
-    let file_a = ParsedFile::load(&cfg.file_a, &mut chroms)?;
-    let mut files_b = Vec::with_capacity(cfg.files_b.len());
-    for bp in &cfg.files_b {
-        files_b.push(ParsedFile::load(bp, &mut chroms)?);
-    }
+    let (file_a, files_b) = if cfg.files_b.len() == 1 {
+        let (a, b) = ParsedFile::load_pair(&cfg.file_a, &cfg.files_b[0], &mut chroms)?;
+        (a, vec![b])
+    } else {
+        let a = ParsedFile::load(&cfg.file_a, &mut chroms)?;
+        let mut bs = Vec::with_capacity(cfg.files_b.len());
+        for bp in &cfg.files_b {
+            bs.push(ParsedFile::load(bp, &mut chroms)?);
+        }
+        (a, bs)
+    };
 
     let stdout = io::stdout();
     let mut writer = FastWriter::new(stdout.lock());
@@ -468,10 +472,9 @@ pub fn run(cfg: &ClosestArgs) -> io::Result<()> {
         && !cfg.ignore_downstream
         && !cfg.force_upstream
         && !cfg.force_downstream
+        && try_sorted_closest_sweep(&file_a, &files_b[0], chroms.len(), cfg, &mut writer)?
     {
-        if try_sorted_closest_sweep(&file_a, &files_b[0], chroms.len(), cfg, &mut writer)? {
-            return writer.flush();
-        }
+        return writer.flush();
     }
 
     let all_idx: Vec<Vec<ClosestChromIdx>> = files_b

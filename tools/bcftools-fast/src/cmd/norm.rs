@@ -247,7 +247,7 @@ impl FastaRef {
             if n == 0 {
                 break;
             }
-            let t = line.trim_end_matches(|c| c == '\n' || c == '\r');
+            let t = line.trim_end_matches(['\n', '\r']);
             if let Some(rest) = t.strip_prefix('>') {
                 if let Some(name) = cur_name.take() {
                     seqs.insert(name, std::mem::take(&mut cur_seq));
@@ -396,11 +396,8 @@ fn left_align_and_trim(rec: &mut NormRecord, fasta: Option<&FastaRef>) {
     }
 
     // Step 1: Trim right & extend left when any allele would become empty
-    loop {
-        let last_r = match rec.ref_a.last() {
-            Some(&b) => b.to_ascii_uppercase(),
-            None => break,
-        };
+    while let Some(&b) = rec.ref_a.last() {
+        let last_r = b.to_ascii_uppercase();
         let all_same_end = rec
             .alts
             .iter()

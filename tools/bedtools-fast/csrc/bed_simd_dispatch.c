@@ -1,6 +1,8 @@
 #include "bed_simd.h"
 
-static int detect_backend(void) {
+static int g_backend_override = -1;
+
+static int detect_hw_backend(void) {
     static int cached = -1;
     if (cached >= 0) return cached;
 #if defined(__x86_64__)
@@ -16,6 +18,24 @@ static int detect_backend(void) {
     cached = 0;
 #endif
     return cached;
+}
+
+static inline int detect_backend(void) {
+    if (g_backend_override >= 0) return g_backend_override;
+    return detect_hw_backend();
+}
+
+int bed_simd_set_backend(int id) {
+    if (id == -1) {
+        g_backend_override = -1;
+        return 0;
+    }
+    int hw = detect_hw_backend();
+    if (id < 0 || id > hw) {
+        return -1;
+    }
+    g_backend_override = id;
+    return 0;
 }
 
 int bed_simd_backend_id(void) {

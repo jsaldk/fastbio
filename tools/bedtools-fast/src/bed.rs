@@ -164,10 +164,8 @@ impl ParsedFile {
                 continue;
             }
             // Detect GFF vs BED from first data line if not already VCF/GFF
-            if format == FileFormat::Bed {
-                if looks_like_gff(line) {
-                    format = FileFormat::Gff;
-                }
+            if format == FileFormat::Bed && looks_like_gff(line) {
+                format = FileFormat::Gff;
             }
             break;
         }
@@ -364,6 +362,33 @@ impl ParsedFile {
         })
     }
 
+    /// Load two input files in parallel when neither is stdin and multiple threads are enabled.
+    pub fn load_pair(path_a: &str, path_b: &str, chroms: &mut ChromTable) -> io::Result<(Self, Self)> {
+        let is_stdin = |p: &str| p == "-" || p == "stdin";
+        if is_stdin(path_a) || is_stdin(path_b) || rayon::current_num_threads() <= 1 {
+            let a = Self::load(path_a, chroms)?;
+            let b = Self::load(path_b, chroms)?;
+            return Ok((a, b));
+        }
+        let mut chroms_b = ChromTable::new();
+        let (res_a, res_b) = rayon::join(
+            || Self::load(path_a, chroms),
+            || Self::load(path_b, &mut chroms_b),
+        );
+        let a = res_a?;
+        let mut b = res_b?;
+        let mut remap = Vec::with_capacity(chroms_b.len());
+        for lid in 0..chroms_b.len() {
+            remap.push(chroms.intern(chroms_b.name(lid as u32)));
+        }
+        if !remap.iter().enumerate().all(|(i, &g)| g as usize == i) {
+            b.records.par_iter_mut().for_each(|r| {
+                r.chrom = remap[r.chrom as usize];
+            });
+        }
+        Ok((a, b))
+    }
+
     pub fn write_headers(&self, out: &mut Vec<u8>) {
         let b = self.buf.as_bytes();
         for &(off, len) in &self.headers {
@@ -524,7 +549,7 @@ pub fn parse_strand(s: &[u8]) -> u8 {
 
 /// Extract 1-based column `col_1based` from a tab-delimited line.
 #[inline]
-pub fn get_col<'a>(line: &'a [u8], col_1based: usize) -> Option<&'a [u8]> {
+pub fn get_col(line: &[u8], col_1based: usize) -> Option<&[u8]> {
     if col_1based == 0 {
         return None;
     }

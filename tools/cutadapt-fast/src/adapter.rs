@@ -167,6 +167,7 @@ pub struct SingleAdapter {
 }
 
 impl SingleAdapter {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         name: String,
         kind: SingleKind,
@@ -209,8 +210,8 @@ impl SingleAdapter {
         };
 
         let mut max_err_by_len = vec![0u32; m + 1];
-        for l in 1..=m {
-            max_err_by_len[l] = ((l as f64) * eff_error_rate).floor() as u32;
+        for (l, slot) in max_err_by_len.iter_mut().enumerate().skip(1) {
+            *slot = ((l as f64) * eff_error_rate).floor() as u32;
         }
 
         let seq_masks: Vec<u8> = seq.iter().map(|&b| iupac_mask(b)).collect();
@@ -279,8 +280,8 @@ impl SingleAdapter {
         }
 
         let mut zero_err_limit = m + 1;
-        for l in 1..=m {
-            if max_err_by_len[l] >= 1 {
+        for (l, &e) in max_err_by_len.iter().enumerate().skip(1) {
+            if e >= 1 {
                 zero_err_limit = l;
                 break;
             }
@@ -297,8 +298,7 @@ impl SingleAdapter {
         if pure_acgt
             && !zero_errors_everywhere
             && matches!(kind, SingleKind::Back | SingleKind::Front)
-            && k_max >= 1
-            && k_max <= 3
+            && (1..=3).contains(&k_max)
         {
             let n_seeds = k_max + 1;
             let w = m / n_seeds;
@@ -326,12 +326,12 @@ impl SingleAdapter {
             && zero_err_limit < m
         {
             let k_ov = max_err_by_len[m - 1] as usize;
-            if zero_err_limit >= 6 && k_ov >= 1 && k_ov <= 3 {
+            if zero_err_limit >= 6 && (1..=3).contains(&k_ov) {
                 let mut trans = vec![0usize; k_ov + 1];
-                for r in 1..=k_ov {
-                    for l in 1..m {
-                        if max_err_by_len[l] as usize >= r {
-                            trans[r] = l;
+                for (r, tslot) in trans.iter_mut().enumerate().skip(1) {
+                    for (l, &e) in max_err_by_len.iter().enumerate().take(m).skip(1) {
+                        if e as usize >= r {
+                            *tslot = l;
                             break;
                         }
                     }
@@ -487,8 +487,8 @@ impl SingleAdapter {
                 SingleKind::AnchoredFront => {
                     if n >= m {
                         let mut exact = true;
-                        for k in 0..m {
-                            if (read[k] & 0xDF) != self.seq[k] {
+                        for (k, &rb) in read.iter().enumerate().take(m) {
+                            if (rb & 0xDF) != self.seq[k] {
                                 exact = false;
                                 break;
                             }
@@ -1118,15 +1118,15 @@ impl SingleAdapter {
         }
         let col = &mut scratch.col;
 
-        for i in 0..=m {
+        for (i, slot) in col.iter_mut().enumerate().take(m + 1) {
             if start_in_s1 {
-                col[i] = DpEntry {
+                *slot = DpEntry {
                     cost: 0,
                     matches: 0,
                     origin: -(i as i32),
                 };
             } else {
-                col[i] = DpEntry {
+                *slot = DpEntry {
                     cost: i as i32,
                     matches: 0,
                     origin: 0,
@@ -1284,13 +1284,11 @@ impl SingleAdapter {
             } else {
                 last
             };
-            for i in 1..=max_row {
-                consider(i, n, col[i]);
+            for (i, &entry) in col.iter().enumerate().take(max_row + 1).skip(1) {
+                consider(i, n, entry);
             }
-        } else if !stop_in_s2 {
-            if last == m {
-                consider(m, n, col[m]);
-            }
+        } else if !stop_in_s2 && last == m {
+            consider(m, n, col[m]);
         }
 
         best
@@ -1299,11 +1297,11 @@ impl SingleAdapter {
 
 #[derive(Clone, Debug)]
 pub enum Adapter {
-    Single(SingleAdapter),
+    Single(Box<SingleAdapter>),
     Linked {
         name: String,
-        front: SingleAdapter,
-        back: SingleAdapter,
+        front: Box<SingleAdapter>,
+        back: Box<SingleAdapter>,
         front_required: bool,
         back_required: bool,
     },
@@ -1496,8 +1494,8 @@ impl Adapter {
             )?;
             return Ok(Adapter::Linked {
                 name,
-                front,
-                back,
+                front: Box::new(front),
+                back: Box::new(back),
                 front_required,
                 back_required,
             });
@@ -1535,7 +1533,7 @@ impl Adapter {
             AdapterSpecKind::Anywhere => (SingleKind::Anywhere, main_spec),
         };
 
-        Ok(Adapter::Single(SingleAdapter::new(
+        Ok(Adapter::Single(Box::new(SingleAdapter::new(
             name,
             single_kind,
             seq_str,
@@ -1544,7 +1542,7 @@ impl Adapter {
             indels,
             match_read_wildcards,
             match_adapter_wildcards,
-        )?))
+        )?)))
     }
 
     pub fn match_to(&self, read: &[u8], scratch: &mut AlignerScratch) -> Option<AdapterMatch> {

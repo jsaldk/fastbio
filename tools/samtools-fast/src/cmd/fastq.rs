@@ -47,15 +47,10 @@ fn format_fastx_record(rec: BamRecRef<'_>, opts: FastxOpts, out: &mut Vec<u8>) {
     let l_seq = rec.l_seq();
     let is_rev = (flag & BAM_FREVERSE) != 0;
     if l_seq > 0 {
-        let s = out.len();
-        out.reserve(l_seq);
-        unsafe {
-            out.set_len(s + l_seq);
-        }
         if is_rev {
-            simd::decode_seq_revcomp(rec.seq_packed(), l_seq, &mut out[s..s + l_seq]);
+            simd::decode_seq_revcomp_append(rec.seq_packed(), l_seq, out);
         } else {
-            simd::decode_seq(rec.seq_packed(), l_seq, &mut out[s..s + l_seq]);
+            simd::decode_seq_append(rec.seq_packed(), l_seq, out);
         }
     }
     out.push(b'\n');
@@ -67,16 +62,10 @@ fn format_fastx_record(rec: BamRecRef<'_>, opts: FastxOpts, out: &mut Vec<u8>) {
             let s = out.len();
             if qual[0] == 0xFF {
                 out.resize(s + l_seq, opts.default_qual.saturating_add(33));
+            } else if is_rev {
+                simd::qual_to_ascii_rev_append(qual, out);
             } else {
-                out.reserve(l_seq);
-                unsafe {
-                    out.set_len(s + l_seq);
-                }
-                if is_rev {
-                    simd::qual_to_ascii_rev(qual, &mut out[s..s + l_seq]);
-                } else {
-                    simd::qual_to_ascii(qual, &mut out[s..s + l_seq]);
-                }
+                simd::qual_to_ascii_append(qual, out);
             }
         }
         out.push(b'\n');
@@ -297,7 +286,8 @@ pub fn run(args: &[String], is_fastq: bool) -> io::Result<()> {
 
         let mut dispatch_batch = |slab_ref: &[u8], rec_spans: &[(usize, usize)]| -> io::Result<()> {
             if threads > 1 && rec_spans.len() >= 1024 {
-                let chunk_sz = (rec_spans.len() + threads * 2 - 1) / (threads * 2);
+                let chunk_sz = rec_spans.len().div_ceil(threads * 2);
+                #[allow(clippy::type_complexity)]
                 let parts: Vec<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> = rec_spans
                     .par_chunks(chunk_sz)
                     .map(|ch| {

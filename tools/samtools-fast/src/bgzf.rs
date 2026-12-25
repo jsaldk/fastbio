@@ -263,7 +263,7 @@ pub fn compress_bgzf_block(data: &[u8], level: u32) -> io::Result<Vec<u8>> {
             let max_payload = BGZF_MAX_BLOCK_SIZE - 26;
             let dst = &mut scratch[18..18 + max_payload];
             let st = comp.compress(data, dst, FlushCompress::Finish).map_err(|e| {
-                io::Error::new(io::ErrorKind::Other, format!("BGZF deflate error: {}", e))
+                io::Error::other(format!("BGZF deflate error: {}", e))
             })?;
             if st == Status::StreamEnd && comp.total_in() as usize == data.len() {
                 Ok(Some(comp.total_out() as usize))
@@ -288,10 +288,7 @@ fn encode_stored_bgzf_block(data: &[u8], crc: u32, isize_u32: u32) -> Vec<u8> {
     let nlen = !len;
     let clen = 5 + data.len();
     let total_size = 18 + clen + 8;
-    let mut out = Vec::with_capacity(total_size);
-    unsafe {
-        out.set_len(total_size);
-    }
+    let mut out = vec![0u8; total_size];
     out[18] = 0x01;
     out[19..21].copy_from_slice(&len.to_le_bytes());
     out[21..23].copy_from_slice(&nlen.to_le_bytes());
@@ -402,10 +399,7 @@ impl BgzfReader {
 
     fn init(mut source: SourceKind, threads: usize) -> io::Result<Self> {
         let cap = if threads > 1 { 4 * 1024 * 1024 } else { 512 * 1024 };
-        let mut comp_buf = Vec::with_capacity(cap);
-        unsafe {
-            comp_buf.set_len(cap);
-        }
+        let mut comp_buf = vec![0u8; cap];
         let mut comp_len = 0usize;
         let mut eof_reached = false;
         while comp_len < 4 {
@@ -806,7 +800,7 @@ fn compress_and_write_slice_to<W: Write>(
     if data.is_empty() {
         return Ok(());
     }
-    let n_blocks = (data.len() + BGZF_BLOCK_SIZE - 1) / BGZF_BLOCK_SIZE;
+    let n_blocks = data.len().div_ceil(BGZF_BLOCK_SIZE);
     if threads > 1 && n_blocks > 1 {
         let compressed: io::Result<Vec<Vec<u8>>> = data
             .par_chunks(BGZF_BLOCK_SIZE)

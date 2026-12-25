@@ -1,4 +1,4 @@
-# bedtools-fast
+# bedtools-fast v0.2.0
 
 Clean-room Rust + C SIMD (AVX-512 / AVX2 / scalar runtime dispatch) drop-in replacement for **BEDTools v2.31.1** with exact byte-for-byte output parity.
 
@@ -23,9 +23,36 @@ Clean-room Rust + C SIMD (AVX-512 / AVX2 / scalar runtime dispatch) drop-in repl
 | `window` | `-a`, `-b`, `-w`, `-l`, `-r`, `-sw`, `-sm`, `-Sm`, `-u`, `-c`, `-v`, `-header` |
 | `getfasta` | `-fi`, `-bed`, `-fo`, `-name`, `-name+`, `-nameOnly`, `-s`, `-tab`, `-bedOut`, `-split`, `-fullHeader`, `-rna` |
 | `jaccard` | `-a`, `-b`, `-s`, `-S`, `-f`, `-F`, `-r`, `-e` |
-| Global | `--threads N` (or `BEDTOOLS_THREADS=N`), `--version`, `--info`, `--help` |
+| Global | `--threads N` (or `BEDTOOLS_THREADS=N`), `--simd auto\|avx512\|avx2\|scalar`, `--version`, `--info`, `--help` |
 
-## Benchmarks vs BEDTools v2.31.1
+## What's New in v0.2.0
+
+- Zero compiler and clippy warnings (`cargo clippy --all-targets -- -D warnings`).
+- Added `--simd {auto,avx512,avx2,scalar}` global runtime backend selector with bit-exact deterministic output across backends and thread counts.
+- Parallel A/B file loading (`rayon::join`) for two-file subcommands (`intersect`, `coverage`, `closest`, `subtract`).
+- Zero-allocation scalar accumulators, fast ASCII integer parsing, and `itoa` integer formatting fast path in `merge` (**3.3x faster** at 1t and **1.8x faster** at 16t on `merge -c 5 -o sum,mean`).
+- Zero-sort linear union for default `coverage` and skip-sort fast path in `subtract`, plus lower peak RSS across `intersect -sorted -wo` and `subtract`.
+
+## Benchmarks vs BEDTools v2.31.0 (v0.2.0, 480k-interval BED6, 5 reps median, `/dev/null` stdout)
+
+Measured on an AMD EPYC 7452 (AVX2 backend selected at runtime via CPUID), 5 interleaved repetitions per side, reporting median wall-clock time, peak RSS (`/usr/bin/time -f`), and full-output SHA-256 verification on 480,000-interval 24-chromosome BED6 datasets (240,000 intervals in B for unsorted `intersect`).
+
+```text
+Workload                | Orig(s) | v0.1 1t | v0.2 1t | v0.1 16 | v0.2 16 | Spd16t | RSS O/v1/v2(16t) | Parity
+------------------------+---------+---------+---------+---------+---------+--------+------------------+-------
+intersect -sorted -wo   |   0.767 |   0.094 |   0.093 |   0.059 |   0.047 |  16.3x |    4/100/ 88 MB  | EXACT
+intersect -sorted -c    |   0.565 |   0.088 |   0.085 |   0.055 |   0.045 |  12.6x |    4/ 85/ 85 MB  | EXACT
+intersect unsort -wo    |   1.067 |   0.231 |   0.231 |   0.060 |   0.057 |  18.9x |   85/ 47/ 55 MB  | EXACT
+intersect unsort -c     |   1.021 |   0.176 |   0.178 |   0.057 |   0.056 |  18.2x |   85/ 48/ 56 MB  | EXACT
+merge                   |   0.330 |   0.054 |   0.054 |   0.034 |   0.033 |  10.1x |    0/ 38/ 39 MB  | EXACT
+merge -c 5 -o sum,mean  |   1.583 |   0.387 |   0.116 |   0.072 |   0.041 |  38.4x |    1/ 37/ 38 MB  | EXACT
+sort                    |   1.090 |   0.121 |   0.114 |   0.083 |   0.077 |  14.2x |  190/ 36/ 37 MB  | EXACT
+coverage                |   1.997 |   0.159 |   0.152 |   0.063 |   0.051 |  38.8x |  183/ 86/ 83 MB  | EXACT
+closest -d              |   0.987 |   0.090 |   0.092 |   0.060 |   0.051 |  19.2x |    4/100/100 MB  | EXACT
+subtract                |   1.555 |   0.153 |   0.152 |   0.062 |   0.054 |  29.1x |  169/ 87/ 79 MB  | EXACT
+```
+
+## Benchmarks vs BEDTools v2.31.1 (v0.1.0 baseline, 960k-interval BED6)
 
 Measured on an AMD EPYC 7452 (AVX2 backend selected at runtime via CPUID), 5 interleaved repetitions per side with matched I/O, reporting median wall-clock time, peak RSS (`/usr/bin/time -f`), and full-output MD5 verification on 960,000-interval 24-chromosome BED6 datasets (and 200,000 intervals over a 50 Mbp FASTA for `getfasta`).
 

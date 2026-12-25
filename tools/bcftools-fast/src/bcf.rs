@@ -89,10 +89,10 @@ fn write_typed_header(out: &mut Vec<u8>, btype: u8, len: usize) {
 
 #[inline]
 fn write_typed_int_scalar(out: &mut Vec<u8>, v: i32) {
-    if v >= -120 && v <= 127 {
+    if (-120..=127).contains(&v) {
         out.push(0x10 | BCF_BT_INT8);
         out.push(v as i8 as u8);
-    } else if v >= -32760 && v <= 32767 {
+    } else if (-32760..=32767).contains(&v) {
         out.push(0x10 | BCF_BT_INT16);
         out.extend_from_slice(&(v as i16).to_le_bytes());
     } else {
@@ -920,7 +920,7 @@ pub fn format_bcf_float(f: f32, out: &mut Vec<u8>) {
     }
     // Use 6-significant-digit %g-style formatting matching htslib
     let abs = f.abs();
-    if abs != 0.0 && (abs < 1e-4 || abs >= 1e6) {
+    if abs != 0.0 && !(1e-4..1e6).contains(&abs) {
         let _ = write!(out, "{:.5e}", f);
     } else {
         let mut rbuf = ryu::Buffer::new();

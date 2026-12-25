@@ -255,3 +255,61 @@ fn test_pe_overlap_correction_merge_and_gz_determinism() {
 
     let _ = fs::remove_dir_all(&d);
 }
+
+#[test]
+fn test_simd_modes_and_both_failed_pe() {
+    let d = temp_dir("simd_fail");
+    let in1 = d.join("r1.fq");
+    let in2 = d.join("r2.fq");
+    let mut b1 = String::new();
+    let mut b2 = String::new();
+    for i in 0..200usize {
+        if i % 10 == 0 {
+            // Both reads fail length check
+            b1.push_str(&format!("@f{}\nACGTAC\n+\nIIIIII\n", i));
+            b2.push_str(&format!("@f{}\nACGTAC\n+\nIIIIII\n", i));
+        } else {
+            b1.push_str(&format!("@p{}\n{}\n+\n{}\n", i, "ACGT".repeat(25), "I".repeat(100)));
+            b2.push_str(&format!("@p{}\n{}\n+\n{}\n", i, "TGCA".repeat(25), "I".repeat(100)));
+        }
+    }
+    fs::write(&in1, &b1).unwrap();
+    fs::write(&in2, &b2).unwrap();
+
+    let mut ref_out1: Option<Vec<u8>> = None;
+    let mut ref_out2: Option<Vec<u8>> = None;
+    let mut ref_fail: Option<Vec<u8>> = None;
+    for mode in ["auto", "avx512", "avx2", "scalar"] {
+        let o1 = d.join(format!("o1_{}.fq", mode));
+        let o2 = d.join(format!("o2_{}.fq", mode));
+        let fo = d.join(format!("fail_{}.fq", mode));
+        let st = Command::new(bin_path())
+            .args([
+                "--simd", mode,
+                "-i", in1.to_str().unwrap(), "-I", in2.to_str().unwrap(),
+                "-o", o1.to_str().unwrap(), "-O", o2.to_str().unwrap(),
+                "--failed_out", fo.to_str().unwrap(),
+                "-c", "-G", "-w", "2",
+                "-j", "/dev/null", "-h", "/dev/null",
+            ])
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "simd={} failed: {}", mode, String::from_utf8_lossy(&st.stderr));
+        let d1 = fs::read(&o1).unwrap();
+        let d2 = fs::read(&o2).unwrap();
+        let df = fs::read(&fo).unwrap();
+        // 20 pairs * 2 reads * 4 lines = 160 lines in failed_out
+        assert_eq!(df.iter().filter(|&&b| b == b'\n').count(), 160, "both-failed PE reads missing in failed_out");
+        if let Some(ref r1) = ref_out1 {
+            assert_eq!(&d1, r1, "out1 mismatch for --simd {}", mode);
+            assert_eq!(&d2, ref_out2.as_ref().unwrap(), "out2 mismatch for --simd {}", mode);
+            assert_eq!(&df, ref_fail.as_ref().unwrap(), "failed_out mismatch for --simd {}", mode);
+        } else {
+            ref_out1 = Some(d1);
+            ref_out2 = Some(d2);
+            ref_fail = Some(df);
+        }
+    }
+
+    let _ = fs::remove_dir_all(&d);
+}

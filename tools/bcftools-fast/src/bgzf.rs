@@ -261,7 +261,7 @@ pub fn compress_bgzf_block(data: &[u8], level: u32) -> io::Result<Vec<u8>> {
             let max_payload = BGZF_MAX_BLOCK_SIZE - 26;
             let dst = &mut scratch[18..18 + max_payload];
             let st = comp.compress(data, dst, FlushCompress::Finish).map_err(|e| {
-                io::Error::new(io::ErrorKind::Other, format!("BGZF deflate error: {}", e))
+                io::Error::other(format!("BGZF deflate error: {}", e))
             })?;
             if st == Status::StreamEnd && comp.total_in() as usize == data.len() {
                 Ok(Some(comp.total_out() as usize))
@@ -384,7 +384,7 @@ pub enum StreamCompression {
 enum SourceKind {
     SeekableFile(File),
     Stream(Box<dyn Read + Send>),
-    PlainGz(MultiGzDecoder<Box<dyn Read + Send>>),
+    PlainGz(Box<MultiGzDecoder<Box<dyn Read + Send>>>),
 }
 
 impl SourceKind {
@@ -517,7 +517,7 @@ impl BgzfReader {
                 SourceKind::Stream(r) => Box::new(PrefixedReader { prefix, pos: 0, inner: r }),
                 SourceKind::PlainGz(_) => unreachable!(),
             };
-            (SourceKind::PlainGz(MultiGzDecoder::new(boxed)), 0, false)
+            (SourceKind::PlainGz(Box::new(MultiGzDecoder::new(boxed))), 0, false)
         } else {
             (source, comp_len, eof_reached)
         };
@@ -873,8 +873,8 @@ impl<W: Write> BgzfWriter<W> {
     /// Flush all buffered bytes as BGZF blocks (does NOT write EOF block).
     pub fn flush_blocks(&mut self) -> io::Result<()> {
         if !self.stage.is_empty() {
-            let rem = std::mem::take(&mut self.stage);
-            compress_and_write_slice_to(&mut self.inner, &rem, self.level, self.threads)?;
+            compress_and_write_slice_to(&mut self.inner, &self.stage, self.level, self.threads)?;
+            self.stage.clear();
         }
         Ok(())
     }
@@ -917,7 +917,7 @@ fn compress_and_write_slice_to<W: Write>(
     if data.is_empty() {
         return Ok(());
     }
-    let n_blocks = (data.len() + BGZF_BLOCK_SIZE - 1) / BGZF_BLOCK_SIZE;
+    let n_blocks = data.len().div_ceil(BGZF_BLOCK_SIZE);
     if threads > 1 && n_blocks > 1 {
         let compressed: io::Result<Vec<Vec<u8>>> = data
             .par_chunks(BGZF_BLOCK_SIZE)

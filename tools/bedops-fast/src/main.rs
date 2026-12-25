@@ -11,7 +11,7 @@ use std::process::ExitCode;
 
 use crate::io::BedError;
 
-const VERSION: &str = "0.1.0";
+pub const VERSION: &str = "0.2.0";
 
 fn print_top_help() {
     println!(

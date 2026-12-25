@@ -16,14 +16,14 @@ use std::path::Path;
 use crate::vcf::VcfHeader;
 
 /// Split a newline-delimited byte slab into up to `n_chunks` non-empty slices along `\n` boundaries.
-pub fn split_slab_lines<'a>(slab: &'a [u8], n_chunks: usize) -> Vec<&'a [u8]> {
+pub fn split_slab_lines(slab: &[u8], n_chunks: usize) -> Vec<&[u8]> {
     if slab.is_empty() {
         return Vec::new();
     }
     if n_chunks <= 1 || slab.len() < 16 * 1024 {
         return vec![slab];
     }
-    let target = (slab.len() + n_chunks - 1) / n_chunks;
+    let target = slab.len().div_ceil(n_chunks);
     let mut out = Vec::with_capacity(n_chunks);
     let mut start = 0usize;
     while start < slab.len() {

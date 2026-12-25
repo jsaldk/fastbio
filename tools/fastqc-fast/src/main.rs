@@ -31,7 +31,7 @@ fn main() {
     }
 
     if cfg.show_version {
-        println!("FastQC v0.11.2");
+        println!("FastQC v0.11.2 (fastqc-fast 0.2.0)");
         return;
     }
 
@@ -46,9 +46,7 @@ fn main() {
     // Validate input files (skip nonexistent with message, matching OfflineRunner)
     let mut valid_inputs: Vec<String> = Vec::new();
     for inp in &cfg.inputs {
-        if inp == "stdin" || inp == "-" {
-            valid_inputs.push(inp.clone());
-        } else if Path::new(inp).exists() {
+        if inp == "stdin" || inp == "-" || Path::new(inp).exists() {
             valid_inputs.push(inp.clone());
         } else {
             eprintln!("Skipping '{}' which didn't exist, or couldn't be read", inp);

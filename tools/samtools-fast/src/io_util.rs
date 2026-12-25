@@ -9,6 +9,8 @@ use crate::bam::{BamHeader, BamReader};
 use crate::bgzf::BgzfReader;
 use crate::sam::{parse_sam_header, parse_sam_line_to_bam};
 
+type ParsedSamChunk = (Vec<u8>, Vec<(usize, usize)>);
+
 pub fn init_thread_pool(total_threads: usize) {
     let n = total_threads.max(1);
     let _ = rayon::ThreadPoolBuilder::new()
@@ -187,7 +189,7 @@ impl AlignmentInput {
                 if *threads > 1 && chunk.len() >= 256 * 1024 {
                     let slices = split_newline_chunks(chunk, (*threads * 2).min(64));
                     let hdr_ref = &*header;
-                    let parts: io::Result<Vec<(Vec<u8>, Vec<(usize, usize)>)>> = slices
+                    let parts: io::Result<Vec<ParsedSamChunk>> = slices
                         .par_iter()
                         .map(|&sub| parse_sam_chunk(sub, hdr_ref))
                         .collect();
@@ -215,7 +217,7 @@ pub fn split_newline_chunks(buf: &[u8], n_parts: usize) -> Vec<&[u8]> {
     if buf.is_empty() || n_parts <= 1 {
         return vec![buf];
     }
-    let step = (buf.len() + n_parts - 1) / n_parts;
+    let step = buf.len().div_ceil(n_parts);
     let mut out = Vec::with_capacity(n_parts);
     let mut cur = 0;
     while cur < buf.len() {
@@ -239,7 +241,7 @@ pub fn split_newline_chunks(buf: &[u8], n_parts: usize) -> Vec<&[u8]> {
 fn parse_sam_chunk(
     chunk: &[u8],
     hdr: &BamHeader,
-) -> io::Result<(Vec<u8>, Vec<(usize, usize)>)> {
+) -> io::Result<ParsedSamChunk> {
     let mut slab = Vec::with_capacity(chunk.len() / 2);
     let mut spans = Vec::with_capacity(chunk.len() / 200);
     let mut p = 0;

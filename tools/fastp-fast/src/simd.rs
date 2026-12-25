@@ -14,6 +14,7 @@ pub struct FpReadMetrics {
 }
 
 extern "C" {
+    fn fp_simd_set_mode(mode: c_int) -> c_int;
     fn fp_simd_level() -> c_int;
     fn fp_simd_name() -> *const c_char;
     fn fp_scan_read_metrics(
@@ -60,6 +61,24 @@ extern "C" {
 #[allow(dead_code)]
 pub fn simd_level() -> i32 {
     unsafe { fp_simd_level() as i32 }
+}
+
+pub fn set_simd_mode(mode: &str) -> Result<(&'static str, bool), String> {
+    let req = match mode {
+        "auto" => -1,
+        "scalar" => 0,
+        "avx2" => 1,
+        "avx512" => 2,
+        other => {
+            return Err(format!(
+                "Invalid --simd mode '{}' (expected auto, avx512, avx2, or scalar)",
+                other
+            ));
+        }
+    };
+    let active = unsafe { fp_simd_set_mode(req) };
+    let fell_back = req >= 0 && active != req;
+    Ok((simd_name(), fell_back))
 }
 
 pub fn simd_name() -> &'static str {

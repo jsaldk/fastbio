@@ -1,6 +1,6 @@
 [package]
 name = "cutadapt-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Clean-room Rust + C11 SIMD drop-in replacement for Cutadapt 3.1 with exact FASTQ/FASTA parity"

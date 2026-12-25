@@ -371,6 +371,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
     writer.finish()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rewrite_filtered_line(
     view: &VcfLineView<'_>,
     passed: bool,
@@ -494,11 +495,9 @@ fn mask_sample_gt(scol: &[u8], gt_idx: usize, rep_ch: u8, out: &mut Vec<u8>) {
                 if b == b'/' || b == b'|' {
                     out.push(if rep_ch == b'.' { b'/' } else { b });
                     in_num = false;
-                } else if b.is_ascii_digit() || b == b'.' {
-                    if !in_num {
-                        out.push(rep_ch);
-                        in_num = true;
-                    }
+                } else if (b.is_ascii_digit() || b == b'.') && !in_num {
+                    out.push(rep_ch);
+                    in_num = true;
                 }
             }
         } else {
@@ -523,6 +522,7 @@ struct GapRec {
     extra_filter: Option<&'static str>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_gap_filtered(
     reader: VariantReader,
     out_header: &crate::vcf::VcfHeader,
@@ -642,13 +642,16 @@ fn run_gap_filtered(
                 }
             }
             if let Some(ig) = opts.indel_gap {
-                if prev.is_indel && new_rec.is_indel && new_rec.pos <= prev.end + ig {
-                    if prev.extra_filter.is_none() && new_rec.extra_filter.is_none() {
-                        if new_rec.qual > prev.qual {
-                            prev.extra_filter = Some("IndelGap");
-                        } else {
-                            new_rec.extra_filter = Some("IndelGap");
-                        }
+                if prev.is_indel
+                    && new_rec.is_indel
+                    && new_rec.pos <= prev.end + ig
+                    && prev.extra_filter.is_none()
+                    && new_rec.extra_filter.is_none()
+                {
+                    if new_rec.qual > prev.qual {
+                        prev.extra_filter = Some("IndelGap");
+                    } else {
+                        new_rec.extra_filter = Some("IndelGap");
                     }
                 }
             }

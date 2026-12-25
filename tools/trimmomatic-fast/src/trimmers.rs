@@ -1,4 +1,4 @@
-use crate::illuminaclip::{IlluminaClipper, IlluminaScratch};
+use crate::illuminaclip::{IlluminaClipper, IlluminaScratch, ReadSlice};
 use crate::simd;
 use std::io;
 
@@ -459,27 +459,25 @@ pub fn apply_pipeline_pe(
         }
         match t {
             Trimmer::IlluminaClip(clipper) => {
-                let s1 = if v1.alive { Some(v1.slice(seq1)) } else { None };
-                let q1 = if v1.alive {
-                    Some(v1.qual_slice(qual1, &scratch.qual_buf1))
+                let r1 = if v1.alive {
+                    Some(ReadSlice {
+                        seq: v1.slice(seq1),
+                        qual: v1.qual_slice(qual1, &scratch.qual_buf1),
+                        phred: v1.phred_offset,
+                    })
                 } else {
                     None
                 };
-                let s2 = if v2.alive { Some(v2.slice(seq2)) } else { None };
-                let q2 = if v2.alive {
-                    Some(v2.qual_slice(qual2, &scratch.qual_buf2))
+                let r2 = if v2.alive {
+                    Some(ReadSlice {
+                        seq: v2.slice(seq2),
+                        qual: v2.qual_slice(qual2, &scratch.qual_buf2),
+                        phred: v2.phred_offset,
+                    })
                 } else {
                     None
                 };
-                let (k1, k2) = clipper.process_pair(
-                    s1,
-                    q1,
-                    v1.phred_offset,
-                    s2,
-                    q2,
-                    v2.phred_offset,
-                    &mut scratch.illumina,
-                );
+                let (k1, k2) = clipper.process_pair(r1, r2, &mut scratch.illumina);
                 if let Some(k) = k1 {
                     if k > 0 {
                         v1.trim_sub(0, k as usize);

@@ -3,6 +3,7 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 pub const FASTP_COMPAT_VERSION: &str = "0.23.1";
+pub const FASTP_FAST_VERSION: &str = "0.2.0";
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -90,6 +91,7 @@ pub struct Options {
     pub html_file: String,
     pub report_title: String,
     pub threads: usize,
+    pub simd_mode: String,
 
     pub command_line: String,
 }
@@ -168,6 +170,7 @@ impl Default for Options {
             html_file: "fastp.html".to_string(),
             report_title: "fastp report".to_string(),
             threads: 3,
+            simd_mode: "auto".to_string(),
             command_line: String::new(),
         }
     }
@@ -180,7 +183,7 @@ impl Options {
 }
 
 pub enum CliAction {
-    Run(Options),
+    Run(Box<Options>),
     PrintVersion,
     PrintHelp,
 }
@@ -256,6 +259,7 @@ options:
   -h, --html                           HTML report file name (default fastp.html)
   -R, --report_title                   report title (default \"fastp report\")
   -w, --thread                         worker thread count (default 3)
+      --simd                           SIMD mode: auto, avx512, avx2, scalar (default auto)
   -v, --version                        print version
   -?, --help                           print this message",
         prog
@@ -292,8 +296,10 @@ fn load_adapter_fasta(path: &str) -> Result<Vec<Vec<u8>>, String> {
 }
 
 pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
-    let mut opt = Options::default();
-    opt.command_line = args.join(" ");
+    let mut opt = Options {
+        command_line: args.join(" "),
+        ..Default::default()
+    };
 
     let mut cut_w_shared: Option<usize> = None;
     let mut cut_m_shared: Option<u8> = None;
@@ -624,6 +630,16 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     .map_err(|_| "Invalid thread count".to_string())?;
                 opt.threads = t.max(1);
             }
+            "--simd" => {
+                let m = next_val(&mut i, inline_val, &flag)?.to_ascii_lowercase();
+                if !matches!(m.as_str(), "auto" | "avx512" | "avx2" | "scalar") {
+                    return Err(format!(
+                        "Invalid --simd mode '{}' (expected auto, avx512, avx2, or scalar)",
+                        m
+                    ));
+                }
+                opt.simd_mode = m;
+            }
             "--discard_unmerged" => {}
             _ => {
                 return Err(format!("Unknown option: {}", raw));
@@ -692,5 +708,5 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
         opt.fasta_adapters = load_adapter_fasta(&opt.adapter_fasta)?;
     }
 
-    Ok(CliAction::Run(opt))
+    Ok(CliAction::Run(Box::new(opt)))
 }

@@ -73,7 +73,7 @@ fn get_linear_interval(length: usize) -> usize {
         for &b in &base_values {
             let interval = b * multiplier;
             let mut how_many = 9 + (length - 9) / interval;
-            if (length - 9) % interval != 0 {
+            if !(length - 9).is_multiple_of(interval) {
                 how_many += 1;
             }
             if how_many < 75 {
@@ -158,8 +158,8 @@ impl GcModel {
             let high = ((gc as f64) + 0.5).clamp(0.0, rl);
             let low_pct = ((low * 100.0 / rl) + 0.5).floor() as usize;
             let high_pct = ((high * 100.0 / rl) + 0.5).floor() as usize;
-            for p in low_pct..=high_pct.min(100) {
-                counts[p] += 1;
+            for c in counts.iter_mut().take(high_pct.min(100) + 1).skip(low_pct) {
+                *c += 1;
             }
         }
         let mut models = Vec::with_capacity(read_length + 1);
@@ -169,8 +169,13 @@ impl GcModel {
             let low_pct = ((low * 100.0 / rl) + 0.5).floor() as usize;
             let high_pct = ((high * 100.0 / rl) + 0.5).floor() as usize;
             let mut entries = Vec::with_capacity(high_pct.saturating_sub(low_pct) + 1);
-            for p in low_pct..=high_pct.min(100) {
-                entries.push((p, 1.0 / (counts[p] as f64)));
+            for (p, &c) in counts
+                .iter()
+                .enumerate()
+                .take(high_pct.min(100) + 1)
+                .skip(low_pct)
+            {
+                entries.push((p, 1.0 / (c as f64)));
             }
             models.push(entries);
         }
@@ -247,14 +252,14 @@ pub fn duplication_corrected_count(
 /// Lanczos approximation of ln(Gamma(z)) accurate to ~15 decimal digits.
 fn lgamma(z: f64) -> f64 {
     const COEFFS: [f64; 9] = [
-        0.99999999999980993,
+        0.999_999_999_999_809_9,
         676.5203681218851,
         -1259.1392167224028,
-        771.32342877765313,
-        -176.61502916214059,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
         12.507343278686905,
         -0.13857109526572012,
-        9.9843695780195716e-6,
+        9.984_369_578_019_572e-6,
         1.5056327351493116e-7,
     ];
     let z = z - 1.0;

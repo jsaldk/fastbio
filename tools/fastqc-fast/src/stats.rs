@@ -31,8 +31,8 @@ fn hash_seq_upper(seq: &[u8]) -> u64 {
     }
     if i < n {
         let mut tail = 0u64;
-        for j in i..n {
-            tail |= ((seq[j] & 0xDF) as u64) << ((j - i) * 8);
+        for (j, &b) in seq.iter().enumerate().take(n).skip(i) {
+            tail |= ((b & 0xDF) as u64) << ((j - i) * 8);
         }
         h ^= tail;
         h = h.rotate_left(27).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -266,8 +266,8 @@ pub struct WorkerStats {
     is_default_adapters: bool,
     adapter_seqs: Vec<Vec<u8>>,
 
-    // Per-tile quality counts (sampled 1 in 10 unfiltered reads)
-    pub tile_counts: HashMap<i32, Vec<[u64; 128]>>,
+    // Per-tile quality counts (sampled 1 in 10 unfiltered reads; u32 halves RSS vs u64)
+    pub tile_counts: HashMap<i32, Vec<[u32; 128]>>,
     pub tile_disabled: bool,
     pub tile_split_pos: i32, // -2 = unset, -1 = disabled, >=0 = colon field index
     pub tile_max_len: usize,
@@ -295,7 +295,7 @@ impl WorkerStats {
             .max()
             .unwrap_or(0);
         let skip_adapter = cfg.limits.is_ignored("adapter") || cfg.adapters.is_empty();
-        let skip_tile = cfg.limits.is_ignored("tile") || cfg.limits.is_ignored("adapter");
+        let skip_tile = cfg.limits.is_ignored("tile");
         let skip_kmer = cfg.limits.is_ignored("kmer");
         let skip_overrep =
             cfg.limits.is_ignored("overrepresented") && cfg.limits.is_ignored("duplication");
@@ -497,7 +497,7 @@ impl WorkerStats {
         }
 
         // 3. Per-tile sequence quality (exact 1-in-10 unfiltered sampling)
-        if !self.skip_tile && !self.tile_disabled && global_idx_1based % 10 == 0 {
+        if !self.skip_tile && !self.tile_disabled && global_idx_1based.is_multiple_of(10) {
             self.process_tile(header, qual);
         }
 
@@ -514,8 +514,7 @@ impl WorkerStats {
             }
             if self.is_default_adapters {
                 let hits = simd::scan_default_adapters(seq);
-                for a_idx in 0..3 {
-                    let p = hits[a_idx];
+                for (a_idx, &p) in hits.iter().enumerate() {
                     if p >= 0 && (p as usize) < self.max_adapter_seq_len {
                         self.adapter_starts[a_idx][p as usize] += 1;
                     }
@@ -542,7 +541,7 @@ impl WorkerStats {
         }
 
         // 6. Kmer content (exact 1-in-50 unfiltered sampling, truncated to 500bp)
-        if !self.skip_kmer && global_idx_1based % 50 == 0 {
+        if !self.skip_kmer && global_idx_1based.is_multiple_of(50) {
             let trunc = slen.min(500);
             self.kmer_samples
                 .push((global_idx_1based, seq[..trunc].to_vec()));
@@ -573,7 +572,7 @@ impl WorkerStats {
             self.tile_max_len = qlen;
             for v in self.tile_counts.values_mut() {
                 if v.len() < qlen {
-                    v.resize(qlen, [0u64; 128]);
+                    v.resize(qlen, [0u32; 128]);
                 }
             }
         }
@@ -581,9 +580,9 @@ impl WorkerStats {
         let entry = self
             .tile_counts
             .entry(tile)
-            .or_insert_with(|| vec![[0u64; 128]; cur_len]);
+            .or_insert_with(|| vec![[0u32; 128]; cur_len]);
         if entry.len() < cur_len {
-            entry.resize(cur_len, [0u64; 128]);
+            entry.resize(cur_len, [0u32; 128]);
         }
         for (i, &q) in qual.iter().enumerate() {
             entry[i][(q & 0x7F) as usize] += 1;
@@ -710,9 +709,9 @@ impl WorkerStats {
                 let entry = self
                     .tile_counts
                     .entry(tile)
-                    .or_insert_with(|| vec![[0u64; 128]; ovec.len()]);
+                    .or_insert_with(|| vec![[0u32; 128]; ovec.len()]);
                 if ovec.len() > entry.len() {
-                    entry.resize(ovec.len(), [0u64; 128]);
+                    entry.resize(ovec.len(), [0u32; 128]);
                 }
                 for (pos, arr) in ovec.iter().enumerate() {
                     for q in 0..128 {
@@ -878,6 +877,28 @@ pub struct FinalReport {
     pub kmers: Option<KmerResult>,
 }
 
+fn hist_total_u32(h: &[u32]) -> u64 {
+    h.iter().map(|&v| v as u64).sum()
+}
+
+fn hist_mean_u32(h: &[u32], offset: i32) -> f64 {
+    let mut sum: u64 = 0;
+    let mut tot: u64 = 0;
+    let start = offset.max(0) as usize;
+    for (i, &c) in h.iter().enumerate().skip(start) {
+        if c > 0 {
+            let cu = c as u64;
+            sum += cu * ((i as i32 - offset) as u64);
+            tot += cu;
+        }
+    }
+    if tot == 0 {
+        0.0
+    } else {
+        sum as f64 / tot as f64
+    }
+}
+
 fn hist_total(h: &[u64]) -> u64 {
     h.iter().sum()
 }
@@ -886,8 +907,7 @@ fn hist_mean(h: &[u64], offset: i32) -> f64 {
     let mut sum: u64 = 0;
     let mut tot: u64 = 0;
     let start = offset.max(0) as usize;
-    for i in start..h.len() {
-        let c = h[i];
+    for (i, &c) in h.iter().enumerate().skip(start) {
         if c > 0 {
             sum += c * ((i as i32 - offset) as u64);
             tot += c;
@@ -905,8 +925,8 @@ fn hist_percentile(h: &[u64], offset: i32, pct: u64) -> f64 {
     let target = (total * pct) / 100;
     let mut cum: u64 = 0;
     let start = offset.max(0) as usize;
-    for i in start..h.len() {
-        cum += h[i];
+    for (i, &c) in h.iter().enumerate().skip(start) {
+        cum += c;
         if cum >= target {
             return (i as i32 - offset) as f64;
         }
@@ -1080,8 +1100,8 @@ pub fn build_final_report(
         let mut tile_min_char = 126u8;
         if let Some(first_arr) = stats.tile_counts.get(&tiles[0]) {
             for pos_arr in first_arr {
-                for q in 0..128 {
-                    if pos_arr[q] > 0 {
+                for (q, &c) in pos_arr.iter().enumerate() {
+                    if c > 0 {
                         if (q as u8) < tile_min_char {
                             tile_min_char = q as u8;
                         }
@@ -1098,10 +1118,9 @@ pub fn build_final_report(
             for (gi, g) in groups.iter().enumerate() {
                 let mut m_sum = 0.0;
                 let mut m_cnt = 0usize;
-                for pos in (g.lower - 1)..g.upper.min(tdata.len()) {
-                    let h = &tdata[pos];
-                    if hist_total(h) > 0 {
-                        m_sum += hist_mean(h, tile_offset);
+                for h in tdata.iter().take(g.upper.min(tdata.len())).skip(g.lower - 1) {
+                    if hist_total_u32(h) > 0 {
+                        m_sum += hist_mean_u32(h, tile_offset);
                         m_cnt += 1;
                     }
                 }
@@ -1109,19 +1128,19 @@ pub fn build_final_report(
             }
         }
         let mut avg = vec![0.0f64; groups.len()];
-        for ti in 0..tiles.len() {
-            for gi in 0..groups.len() {
-                avg[gi] += means[ti][gi];
+        for row in &means {
+            for (a, &v) in avg.iter_mut().zip(row.iter()) {
+                *a += v;
             }
         }
         for a in &mut avg {
             *a /= tiles.len() as f64;
         }
         let mut max_dev = 0.0f64;
-        for gi in 0..groups.len() {
-            for ti in 0..tiles.len() {
-                means[ti][gi] -= avg[gi];
-                let d = means[ti][gi].abs();
+        for row in &mut means {
+            for (v, &a) in row.iter_mut().zip(avg.iter()) {
+                *v -= a;
+                let d = v.abs();
                 if d > max_dev {
                     max_dev = d;
                 }
@@ -1268,10 +1287,10 @@ pub fn build_final_report(
         let mut total_count = 0.0f64;
         let mut first_mode = 0usize;
         let mut mode_count = 0.0f64;
-        for i in 0..101 {
-            total_count += gc_dist[i];
-            if gc_dist[i] > mode_count {
-                mode_count = gc_dist[i];
+        for (i, &c) in gc_dist.iter().enumerate() {
+            total_count += c;
+            if c > mode_count {
+                mode_count = c;
                 first_mode = i;
             }
         }
@@ -1281,8 +1300,8 @@ pub fn build_final_report(
         let mut mode_sum = 0.0f64;
         let mut mode_duplicates = 0usize;
         let mut fell_off_top = true;
-        for i in first_mode..101 {
-            if gc_dist[i] > thresh {
+        for (i, &c) in gc_dist.iter().enumerate().skip(first_mode) {
+            if c > thresh {
                 mode_sum += i as f64;
                 mode_duplicates += 1;
             } else {
@@ -1307,8 +1326,8 @@ pub fn build_final_report(
         };
 
         let mut stdev = 0.0f64;
-        for i in 0..101 {
-            stdev += (i as f64 - mode).powi(2) * gc_dist[i];
+        for (i, &c) in gc_dist.iter().enumerate() {
+            stdev += (i as f64 - mode).powi(2) * c;
         }
         stdev = if total_count > 1.0 {
             (stdev / (total_count - 1.0)).sqrt()
@@ -1364,9 +1383,9 @@ pub fn build_final_report(
         for g in &groups {
             let mut n_sum = 0u64;
             let mut tot_sum = 0u64;
-            for pos in (g.lower - 1)..g.upper {
+            for (pos, &tot) in reads_at_pos.iter().enumerate().take(g.upper).skip(g.lower - 1) {
                 n_sum += stats.pos_n[pos];
-                tot_sum += reads_at_pos[pos];
+                tot_sum += tot;
             }
             let pct = 100.0 * (n_sum as f64 / tot_sum as f64);
             if pct > err_lim {
@@ -1606,7 +1625,7 @@ pub fn build_final_report(
             let mut fail = false;
             let tot_f = stats.total_sequences as f64;
 
-            for a_idx in 0..cfg.adapters.len() {
+            for (a_idx, erow) in enrichments.iter_mut().enumerate().take(cfg.adapters.len()) {
                 let mut cum = vec![0u64; longest_seq];
                 let starts = &stats.adapter_starts[a_idx];
                 let mut acc = 0u64;
@@ -1618,8 +1637,8 @@ pub fn build_final_report(
                 }
                 for (gi, g) in groups.iter().enumerate() {
                     let mut sum = 0.0f64;
-                    for pos in (g.lower - 1)..g.upper.min(longest_seq) {
-                        sum += (cum[pos] as f64 * 100.0) / tot_f;
+                    for &c in cum.iter().take(g.upper.min(longest_seq)).skip(g.lower - 1) {
+                        sum += (c as f64 * 100.0) / tot_f;
                     }
                     let val = sum / ((g.upper - g.lower + 1) as f64);
                     if val > err_lim {
@@ -1627,7 +1646,7 @@ pub fn build_final_report(
                     } else if val > warn_lim {
                         warn = true;
                     }
-                    enrichments[a_idx][gi] = val;
+                    erow[gi] = val;
                 }
             }
             let st = if fail {
@@ -1675,8 +1694,8 @@ pub fn build_final_report(
             }
             let mut code = 0usize;
             let mut valid_run = 0usize;
-            for i in 0..len {
-                let bits = match seq[i] & 0xDF {
+            for (i, &b) in seq.iter().enumerate() {
+                let bits = match b & 0xDF {
                     b'A' => 0usize,
                     b'C' => 1usize,
                     b'G' => 2usize,
@@ -1721,11 +1740,11 @@ pub fn build_final_report(
             let group_totals: Vec<u64> = groups
                 .iter()
                 .map(|g| {
-                    let mut s = 0u64;
-                    for pos in (g.lower - 1)..g.upper.min(kmer_total_at_pos.len()) {
-                        s += kmer_total_at_pos[pos];
-                    }
-                    s
+                    kmer_total_at_pos
+                        .iter()
+                        .take(g.upper.min(kmer_total_at_pos.len()))
+                        .skip(g.lower - 1)
+                        .sum()
                 })
                 .collect();
 
@@ -1742,17 +1761,18 @@ pub fn build_final_report(
                 let mut max_g = 0usize;
 
                 for (gi, g) in groups.iter().enumerate() {
-                    let mut obs: u64 = 0;
-                    for pos in (g.lower - 1)..g.upper.min(pvec.len()) {
-                        obs += pvec[pos] as u64;
-                    }
+                    let obs: u64 = pvec
+                        .iter()
+                        .take(g.upper.min(pvec.len()))
+                        .skip(g.lower - 1)
+                        .map(|&v| v as u64)
+                        .sum();
                     let gt_eff = if pvec.len() < g.upper {
-                        let mut s = 0u64;
-                        for pos in (g.lower - 1)..g.upper.min(pvec.len()).min(kmer_total_at_pos.len())
-                        {
-                            s += kmer_total_at_pos[pos];
-                        }
-                        s
+                        kmer_total_at_pos
+                            .iter()
+                            .take(g.upper.min(pvec.len()).min(kmer_total_at_pos.len()))
+                            .skip(g.lower - 1)
+                            .sum()
                     } else {
                         group_totals[gi]
                     };

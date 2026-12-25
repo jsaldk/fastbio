@@ -10,12 +10,12 @@ mod simd;
 use std::process;
 
 fn print_version() {
-    println!("samtools 1.7 (samtools-fast 0.1.0)");
+    println!("samtools 1.7 (samtools-fast 0.2.0)");
     println!("Using pure-Rust zlib-rs parallel BGZF + C11 SIMD ({})", simd::backend_name());
 }
 
 fn print_help() {
-    eprintln!("Program: samtools (samtools-fast 0.1.0, drop-in for samtools 1.7)");
+    eprintln!("Program: samtools (samtools-fast 0.2.0, drop-in for samtools 1.7)");
     eprintln!("Usage:   samtools <command> [options]");
     eprintln!();
     eprintln!("Commands:");
@@ -32,13 +32,57 @@ fn print_help() {
     eprintln!("  merge        merge sorted alignments");
     eprintln!();
     eprintln!("Options:");
-    eprintln!("  --version    print version information");
-    eprintln!("  --info       print runtime SIMD backend info");
-    eprintln!("  --help       print this help");
+    eprintln!("  --version          print version information");
+    eprintln!("  --info             print runtime SIMD backend info");
+    eprintln!("  --simd MODE        force SIMD backend: auto, avx512, avx2, scalar [auto]");
+    eprintln!("  --device DEV       execution device: cpu [cpu]");
+    eprintln!("  --help             print this help");
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let raw_args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = Vec::with_capacity(raw_args.len());
+    args.push(raw_args[0].clone());
+
+    let mut i = 1;
+    while i < raw_args.len() {
+        let a = raw_args[i].as_str();
+        if a == "--simd" {
+            i += 1;
+            let Some(mode) = raw_args.get(i) else {
+                eprintln!("[main] option '--simd' requires an argument");
+                process::exit(1);
+            };
+            if let Err(msg) = simd::set_mode(mode) {
+                eprintln!("[main] --simd {}: {}", mode, msg);
+                process::exit(1);
+            }
+        } else if let Some(mode) = a.strip_prefix("--simd=") {
+            if let Err(msg) = simd::set_mode(mode) {
+                eprintln!("[main] --simd {}: {}", mode, msg);
+                process::exit(1);
+            }
+        } else if a == "--device" {
+            i += 1;
+            let Some(dev) = raw_args.get(i) else {
+                eprintln!("[main] option '--device' requires an argument");
+                process::exit(1);
+            };
+            if dev != "cpu" {
+                eprintln!("[main] unsupported --device '{}' (samtools-fast is CPU-only)", dev);
+                process::exit(1);
+            }
+        } else if let Some(dev) = a.strip_prefix("--device=") {
+            if dev != "cpu" {
+                eprintln!("[main] unsupported --device '{}' (samtools-fast is CPU-only)", dev);
+                process::exit(1);
+            }
+        } else {
+            args.push(raw_args[i].clone());
+        }
+        i += 1;
+    }
+
     if args.len() < 2 {
         print_help();
         process::exit(0);
@@ -57,7 +101,8 @@ fn main() {
             Ok(0)
         }
         "--info" => {
-            println!("samtools-fast 0.1.0 (samtools 1.7 drop-in)");
+            println!("samtools-fast 0.2.0 (samtools 1.7 drop-in)");
+            println!("device: cpu");
             println!("simd_backend: {}", simd::backend_name());
             println!("bgzf_engine: zlib-rs (parallel block-level)");
             Ok(0)

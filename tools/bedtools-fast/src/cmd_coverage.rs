@@ -100,8 +100,7 @@ pub fn parse_coverage_args(args: &[String]) -> io::Result<CoverageArgs> {
 
 pub fn run(cfg: &CoverageArgs) -> io::Result<()> {
     let mut chroms = ChromTable::new();
-    let file_a = ParsedFile::load(&cfg.file_a, &mut chroms)?;
-    let file_b = ParsedFile::load(&cfg.file_b, &mut chroms)?;
+    let (file_a, file_b) = ParsedFile::load_pair(&cfg.file_a, &cfg.file_b, &mut chroms)?;
 
     let stdout = io::stdout();
     let mut writer = FastWriter::new(stdout.lock());
@@ -125,14 +124,24 @@ pub fn run(cfg: &CoverageArgs) -> io::Result<()> {
     let chunk_size = 4096usize;
     let wave_recs = chunk_size * rayon::current_num_threads().max(1);
 
+    type CovChunkOut = (Vec<u8>, Option<FxHashMap<u64, u64>>, u64);
+    let is_hist = cfg.mode == CovMode::Hist;
     for wave_slice in file_a.records.chunks(wave_recs) {
-        let results: Vec<(Vec<u8>, FxHashMap<u64, u64>, u64)> = wave_slice
+        let results: Vec<CovChunkOut> = wave_slice
             .par_chunks(chunk_size)
             .map(|chunk| {
             let mut out = Vec::with_capacity(chunk.len() * 48);
-            let mut all_hist: FxHashMap<u64, u64> = FxHashMap::default();
+            let mut all_hist: Option<FxHashMap<u64, u64>> = if is_hist {
+                Some(FxHashMap::default())
+            } else {
+                None
+            };
             let mut total_bases = 0u64;
-            let mut events: Vec<(u64, i32)> = Vec::with_capacity(64);
+            let mut events: Vec<(u64, i32)> = if cfg.mode == CovMode::Default || cfg.mode == CovMode::Counts {
+                Vec::new()
+            } else {
+                Vec::with_capacity(64)
+            };
             let mut local_hist: FxHashMap<u64, u64> = FxHashMap::default();
 
             for a in chunk {
@@ -163,6 +172,60 @@ pub fn run(cfg: &CoverageArgs) -> io::Result<()> {
                     continue;
                 }
 
+                // Fast zero-alloc O(k) linear union for CovMode::Default!
+                // ChromIndex yields B intervals sorted by eff_bounds().0, so cs = max(as0, bs0) is non-decreasing.
+                if cfg.mode == CovMode::Default {
+                    let (lo, hi) = idx.candidate_range(as0, ae0);
+                    let mut n_ov = 0u64;
+                    let mut cov_bases = 0u64;
+                    let mut cur_s = 0u64;
+                    let mut cur_e = 0u64;
+                    for k in lo..hi {
+                        let be0 = idx.ends[k];
+                        if be0 > as0 {
+                            let ok = if simple {
+                                true
+                            } else {
+                                cfg.opts.matches(a, &file_b.records[idx.rec_idx[k] as usize]).is_some()
+                            };
+                            if ok {
+                                n_ov += 1;
+                                let cs = as0.max(idx.starts[k]);
+                                let ce = ae0.min(be0);
+                                if ce > cs {
+                                    if cur_e == 0 {
+                                        cur_s = cs;
+                                        cur_e = ce;
+                                    } else if cs <= cur_e {
+                                        if ce > cur_e {
+                                            cur_e = ce;
+                                        }
+                                    } else {
+                                        cov_bases += cur_e - cur_s;
+                                        cur_s = cs;
+                                        cur_e = ce;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if cur_e > cur_s {
+                        cov_bases += cur_e - cur_s;
+                    }
+                    let frac_f32 = if a_len > 0 { cov_bases as f32 / a_len as f32 } else { 0.0 };
+                    out.extend_from_slice(a_line);
+                    out.push(b'\t');
+                    push_u64(&mut out, n_ov);
+                    out.push(b'\t');
+                    push_u64(&mut out, cov_bases);
+                    out.push(b'\t');
+                    push_u64(&mut out, a_len);
+                    out.push(b'\t');
+                    simd::push_fmt_f7_f32(&mut out, frac_f32);
+                    out.push(b'\n');
+                    continue;
+                }
+
                 let (lo, hi) = idx.candidate_range(as0, ae0);
                 events.clear();
                 let mut n_ov = 0u64;
@@ -188,40 +251,12 @@ pub fn run(cfg: &CoverageArgs) -> io::Result<()> {
                 }
 
                 match cfg.mode {
-                    CovMode::Default => {
-                        let mut cov_bases = 0u64;
-                        if !events.is_empty() {
-                            events.sort_unstable_by_key(|&(p, _)| p);
-                            let mut depth = 0i64;
-                            let mut prev = as0;
-                            let mut ei = 0;
-                            while ei < events.len() {
-                                let pos = events[ei].0;
-                                if depth > 0 && pos > prev {
-                                    cov_bases += pos - prev;
-                                }
-                                while ei < events.len() && events[ei].0 == pos {
-                                    depth += events[ei].1 as i64;
-                                    ei += 1;
-                                }
-                                prev = pos;
-                            }
-                        }
-                        let frac_f32 = if a_len > 0 { cov_bases as f32 / a_len as f32 } else { 0.0 };
-                        out.extend_from_slice(a_line);
-                        out.push(b'\t');
-                        push_u64(&mut out, n_ov);
-                        out.push(b'\t');
-                        push_u64(&mut out, cov_bases);
-                        out.push(b'\t');
-                        push_u64(&mut out, a_len);
-                        out.push(b'\t');
-                        simd::push_fmt_f7_f32(&mut out, frac_f32);
-                        out.push(b'\n');
-                    }
+                    CovMode::Default => unreachable!(),
                     CovMode::Mean => {
                         let mut depth_sum = 0u128;
-                        if !events.is_empty() {
+                        if n_ov == 1 && events.len() == 2 {
+                            depth_sum = (events[1].0 - events[0].0) as u128;
+                        } else if !events.is_empty() {
                             events.sort_unstable_by_key(|&(p, _)| p);
                             let mut depth = 0i64;
                             let mut prev = as0;
@@ -273,8 +308,9 @@ pub fn run(cfg: &CoverageArgs) -> io::Result<()> {
                         }
                         let mut keys: Vec<(u64, u64)> = local_hist.iter().map(|(&d, &c)| (d, c)).collect();
                         keys.sort_unstable_by_key(|&(d, _)| d);
+                        let ah = all_hist.as_mut().unwrap();
                         for (d, c) in keys {
-                            *all_hist.entry(d).or_insert(0) += c;
+                            *ah.entry(d).or_insert(0) += c;
                             let frac_f32 = if a_len > 0 { c as f32 / a_len as f32 } else { 0.0 };
                             out.extend_from_slice(a_line);
                             out.push(b'\t');
@@ -319,9 +355,9 @@ pub fn run(cfg: &CoverageArgs) -> io::Result<()> {
             if !ch.is_empty() {
                 writer.write_all(&ch)?;
             }
-            if cfg.mode == CovMode::Hist {
+            if let Some(hist) = h {
                 global_bases += tb;
-                for (d, c) in h {
+                for (d, c) in hist {
                     *global_hist.entry(d).or_insert(0) += c;
                 }
             }

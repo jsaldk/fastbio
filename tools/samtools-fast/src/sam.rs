@@ -78,12 +78,7 @@ pub fn format_bam_to_sam(rec: BamRecRef<'_>, hdr: &BamHeader, out: &mut Vec<u8>)
     if l_seq == 0 {
         out.push(b'*');
     } else {
-        let start = out.len();
-        out.reserve(l_seq);
-        unsafe {
-            out.set_len(start + l_seq);
-        }
-        simd::decode_seq(rec.seq_packed(), l_seq, &mut out[start..start + l_seq]);
+        simd::decode_seq_append(rec.seq_packed(), l_seq, out);
     }
     out.push(b'\t');
 
@@ -95,12 +90,7 @@ pub fn format_bam_to_sam(rec: BamRecRef<'_>, hdr: &BamHeader, out: &mut Vec<u8>)
         if qual[0] == 0xFF {
             out.push(b'*');
         } else {
-            let start = out.len();
-            out.reserve(l_seq);
-            unsafe {
-                out.set_len(start + l_seq);
-            }
-            simd::qual_to_ascii(qual, &mut out[start..start + l_seq]);
+            simd::qual_to_ascii_append(qual, out);
         }
     }
 
@@ -276,7 +266,7 @@ fn format_c_g_f32(v: f32, out: &mut Vec<u8>) {
         return;
     }
     let abs = d.abs();
-    if abs >= 1e-4 && abs < 1e6 {
+    if (1e-4..1e6).contains(&abs) {
         let mut tmp = Vec::with_capacity(24);
         // Compute 6 significant digits
         let exp = abs.log10().floor() as i32;
@@ -533,12 +523,7 @@ pub fn parse_sam_line_to_bam(
     // Packed SEQ (no zero-fill!)
     let seq_bytes = (l_seq + 1) >> 1;
     if seq_bytes > 0 {
-        let s = out.len();
-        out.reserve(seq_bytes);
-        unsafe {
-            out.set_len(s + seq_bytes);
-        }
-        simd::encode_seq(seq_b, &mut out[s..s + seq_bytes]);
+        simd::encode_seq_append(seq_b, out);
     }
 
     // Raw QUAL (no zero-fill!)
@@ -547,11 +532,7 @@ pub fn parse_sam_line_to_bam(
         if qual_b == b"*" {
             out.resize(s + l_seq, 0xFF);
         } else {
-            out.reserve(l_seq);
-            unsafe {
-                out.set_len(s + l_seq);
-            }
-            simd::ascii_to_qual(qual_b, &mut out[s..s + l_seq]);
+            simd::ascii_to_qual_append(qual_b, out);
         }
     }
 

@@ -2,21 +2,37 @@
 #include <stdatomic.h>
 
 static atomic_int g_fp_simd_level = -1;
+static atomic_int g_fp_simd_max = -1;
 
-int fp_simd_level(void) {
-    int lvl = atomic_load_explicit(&g_fp_simd_level, memory_order_relaxed);
-    if (lvl >= 0) return lvl;
-    lvl = 0;
+int fp_simd_max_supported(void) {
+    int max_lvl = atomic_load_explicit(&g_fp_simd_max, memory_order_relaxed);
+    if (max_lvl >= 0) return max_lvl;
+    max_lvl = 0;
 #if defined(__x86_64__) || defined(_M_X64)
     __builtin_cpu_init();
     if (__builtin_cpu_supports("avx512f") &&
         __builtin_cpu_supports("avx512bw") &&
         __builtin_cpu_supports("avx512vl")) {
-        lvl = 2;
+        max_lvl = 2;
     } else if (__builtin_cpu_supports("avx2")) {
-        lvl = 1;
+        max_lvl = 1;
     }
 #endif
+    atomic_store_explicit(&g_fp_simd_max, max_lvl, memory_order_relaxed);
+    return max_lvl;
+}
+
+int fp_simd_set_mode(int mode) {
+    int max_lvl = fp_simd_max_supported();
+    int lvl = (mode < 0 || mode > max_lvl) ? max_lvl : mode;
+    atomic_store_explicit(&g_fp_simd_level, lvl, memory_order_relaxed);
+    return lvl;
+}
+
+int fp_simd_level(void) {
+    int lvl = atomic_load_explicit(&g_fp_simd_level, memory_order_relaxed);
+    if (lvl >= 0) return lvl;
+    lvl = fp_simd_max_supported();
     atomic_store_explicit(&g_fp_simd_level, lvl, memory_order_relaxed);
     return lvl;
 }

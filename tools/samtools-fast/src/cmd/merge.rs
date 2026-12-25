@@ -179,7 +179,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
     }
 
     init_thread_pool(threads);
-    let per_reader_threads = (threads / in_paths.len().max(1)).max(1).min(4);
+    let per_reader_threads = (threads / in_paths.len().max(1)).clamp(1, 4);
 
     let mut readers: Vec<BamReader> = Vec::with_capacity(in_paths.len());
     for p in &in_paths {

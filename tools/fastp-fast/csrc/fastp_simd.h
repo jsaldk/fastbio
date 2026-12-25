@@ -18,7 +18,9 @@ typedef struct {
     uint32_t complexity_diffs;
 } FpReadMetrics;
 
-/* Runtime SIMD level: 0 = scalar, 1 = avx2, 2 = avx512 */
+/* Runtime SIMD level: 0 = scalar, 1 = avx2, 2 = avx512; mode -1 = auto */
+int fp_simd_max_supported(void);
+int fp_simd_set_mode(int mode);
 int fp_simd_level(void);
 const char *fp_simd_name(void);
 

@@ -470,7 +470,7 @@ pub fn binary_search_chrom_end(buf: &[u8], base: usize, target: &[u8]) -> usize 
 }
 
 /// Index all chromosomes in a sorted BED buffer in O(C log N) time.
-pub fn index_chroms<'a>(buf: &'a [u8], skip_headers: bool) -> Vec<(&'a [u8], usize, usize)> {
+pub fn index_chroms(buf: &[u8], skip_headers: bool) -> Vec<(&[u8], usize, usize)> {
     let mut res = Vec::with_capacity(32);
     let mut pos = skip_leading_headers(buf, skip_headers);
     while pos < buf.len() {
@@ -491,7 +491,7 @@ pub fn index_chroms<'a>(buf: &'a [u8], skip_headers: bool) -> Vec<(&'a [u8], usi
     res
 }
 
-pub fn lookup_chrom_slice<'a>(idx: &[(&'a [u8], usize, usize)], target: &[u8]) -> (usize, usize) {
+pub fn lookup_chrom_slice(idx: &[(&[u8], usize, usize)], target: &[u8]) -> (usize, usize) {
     match idx.binary_search_by(|(c, _, _)| c.cmp(&target)) {
         Ok(i) => (idx[i].1, idx[i].2),
         Err(_) => (0, 0),

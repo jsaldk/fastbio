@@ -1,6 +1,6 @@
 # bcftools-fast
 
-Clean-room, zero-dependency pure-Rust + SIMD + parallel `zlib-rs` BGZF drop-in replacement for **bcftools 1.13** with exact output parity and 100% bidirectional RFC 1952 BGZF, BCF v2.2, CSI v1, and TBI v1 interoperability.
+Clean-room, zero-dependency pure-Rust + SIMD + parallel `zlib-rs` BGZF drop-in replacement for **bcftools 1.13** with exact output parity and 100% bidirectional RFC 1952 BGZF, BCF v2.2, CSI v1, and TBI v1 interoperability. Current release: **v0.2.0**.
 
 - **Original Tool:** [bcftools 1.13](https://github.com/samtools/bcftools) (MIT/Expat License)
 - **Original Authors:** Petr Danecek, James K. Bonfield, Jennifer Liddle, John Marshall, Valeriu Ohan, Martin O. Pollard, Andrew Whitwham, Thomas Keane, Shane A. McCarthy, Robert M. Davies, and Heng Li
@@ -30,6 +30,14 @@ Clean-room, zero-dependency pure-Rust + SIMD + parallel `zlib-rs` BGZF drop-in r
 | `isec` | Multi-file intersection/complement, `-p <dir>` (`README.txt`, `sites.txt`, `0000.vcf`..), `-n =\|+\|-\|~`, `-C`, `-c none\|snps\|indels\|both\|all\|some`, `-w`, `-f`, `-i`/`-e`, `-r`/`-R`, `-t`/`-T`, `-O v\|z\|b\|u`, `-o`, `--no-version`, `--threads` |
 | `reheader` | `-h <header.txt>`, `-s <samples.txt>` (1-col positional or 2-col `old new`), `-f <ref.fai>`, `-o`, zero-recompression BGZF body copy |
 | Global | `--version`, `--version-only`, `--info`, `--help` |
+
+## What's New in v0.2.0
+
+- **Zero compiler/clippy warnings** across all targets (`cargo clippy --all-targets -- -D warnings`).
+- **Exact `stats` AF bin parity fix:** switched AF bin indexing from floating-point `floor(ac / an * 99)` to exact integer `(ac * 99) / an`, eliminating IEEE-754 boundary rounding drift (e.g. `ac/an = 9/33` mapping to bin `0.26` instead of `0.27`).
+- **Zero-copy BCF-to-VCF slab decoding:** `view`/`stats`/`query`/`filter` on BCF inputs now decode record ranges directly from the decompressed BGZF slab instead of copying each record into an intermediate buffer (**26 -> 19 MB** peak RSS on 250k × 20 BCF reads, **-27%**).
+- **Per-chunk `FORMAT` index caching & single-pass sample column slicing:** `stats` and `query` cache resolved `FORMAT` field indices across records sharing the same `FORMAT` string and eliminate per-record heap allocations in `query` sample blocks.
+- **Persistent BGZF writer staging buffer:** `BgzfWriter::flush_blocks` retains its staging buffer instead of reallocating on flush.
 
 ## Benchmarks vs bcftools 1.13
 

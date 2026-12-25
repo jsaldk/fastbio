@@ -9,6 +9,7 @@ extern "C" {
 #endif
 
 /* Public runtime-dispatched entry points */
+int bam_simd_set_mode(const char *mode);
 const char *bam_simd_backend_name(void);
 void bam_decode_seq(const uint8_t *packed, size_t l_seq, uint8_t *out);
 void bam_decode_seq_revcomp(const uint8_t *packed, size_t l_seq, uint8_t *out);

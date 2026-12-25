@@ -957,14 +957,12 @@ fn eval_cmp(op: CmpOp, lhs: &ExprNode, rhs: &ExprNode, line: &VcfLineView<'_>, n
                 let mut any_v = false;
                 let mut hit = false;
                 let mut all_ne = true;
-                for x in xs {
-                    if let Some(a) = x {
-                        any_v = true;
-                        if cmp_f64(op, a, b) {
-                            hit = true;
-                        } else {
-                            all_ne = false;
-                        }
+                for a in xs.into_iter().flatten() {
+                    any_v = true;
+                    if cmp_f64(op, a, b) {
+                        hit = true;
+                    } else {
+                        all_ne = false;
                     }
                 }
                 if !any_v {
@@ -987,14 +985,12 @@ fn eval_cmp(op: CmpOp, lhs: &ExprNode, rhs: &ExprNode, line: &VcfLineView<'_>, n
                 let mut any_v = false;
                 let mut hit = false;
                 let mut all_ne = true;
-                for y in ys {
-                    if let Some(b) = y {
-                        any_v = true;
-                        if cmp_f64(op, a, b) {
-                            hit = true;
-                        } else {
-                            all_ne = false;
-                        }
+                for b in ys.into_iter().flatten() {
+                    any_v = true;
+                    if cmp_f64(op, a, b) {
+                        hit = true;
+                    } else {
+                        all_ne = false;
                     }
                 }
                 if !any_v {

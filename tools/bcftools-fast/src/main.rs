@@ -12,11 +12,11 @@ mod vcf;
 
 use std::process;
 
-const VERSION_STR: &str = "bcftools-fast 0.1.0 (drop-in for bcftools 1.13; pure-Rust + SIMD + parallel zlib-rs BGZF)";
+const VERSION_STR: &str = "bcftools-fast 0.2.0 (drop-in for bcftools 1.13; pure-Rust + SIMD + parallel zlib-rs BGZF)";
 
 fn print_usage() {
     eprintln!("Program: bcftools-fast (accelerated clean-room drop-in for bcftools 1.13)");
-    eprintln!("Version: 0.1.0");
+    eprintln!("Version: 0.2.0");
     eprintln!();
     eprintln!("Usage:   bcftools-fast [--version|--version-only] [--help] <command> <argument>");
     eprintln!();
@@ -46,7 +46,7 @@ fn main() {
     match sub {
         "--version" | "-v" => {
             println!("bcftools 1.13");
-            println!("Using pure-Rust zlib-rs BGZF (bcftools-fast 0.1.0)");
+            println!("Using pure-Rust zlib-rs BGZF (bcftools-fast 0.2.0)");
             return;
         }
         "--version-only" => {

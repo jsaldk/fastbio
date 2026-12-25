@@ -1026,7 +1026,7 @@ fn run_parallel(
     gz: GzipFlags,
 ) -> io::Result<RunStats> {
     let n_workers = cfg.cores.max(1);
-    let q_cap = n_workers + 4;
+    let q_cap = (n_workers / 2).clamp(4, 12);
     let in_q = Arc::new(BoundedQueue::<WorkItem>::new(q_cap));
     let out_q = Arc::new(BoundedQueue::<io::Result<ProcessedChunk>>::new(q_cap));
 
@@ -1117,8 +1117,8 @@ fn run_parallel(
                     // Concurrent R1 + R2 readers reading exact lockstep chunks of CHUNK_MAX_RECORDS_PE
                     let p1 = cfg.input1.clone();
                     let p2 = cfg.input2.clone().unwrap();
-                    let q_r1 = Arc::new(BoundedQueue::<io::Result<RecordChunk>>::new(16));
-                    let q_r2 = Arc::new(BoundedQueue::<io::Result<RecordChunk>>::new(16));
+                    let q_r1 = Arc::new(BoundedQueue::<io::Result<RecordChunk>>::new(4));
+                    let q_r2 = Arc::new(BoundedQueue::<io::Result<RecordChunk>>::new(4));
 
                     let q1_tx = Arc::clone(&q_r1);
                     let q2_tx = Arc::clone(&q_r2);
@@ -1239,7 +1239,7 @@ fn run_parallel(
             Ok(Ok(())) => {}
             Ok(Err(e)) => run_err = Some(e),
             Err(_) => {
-                run_err = Some(io::Error::new(io::ErrorKind::Other, "reader thread panicked"));
+                run_err = Some(io::Error::other("reader thread panicked"));
             }
         }
         in_q.close();
@@ -1256,7 +1256,7 @@ fn run_parallel(
             }
             Err(_) => {
                 if run_err.is_none() {
-                    run_err = Some(io::Error::new(io::ErrorKind::Other, "writer thread panicked"));
+                    run_err = Some(io::Error::other("writer thread panicked"));
                 }
             }
         }

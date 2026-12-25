@@ -59,8 +59,8 @@ pub fn trim_and_cut(
             let req = (w as u32) * (opt.cut_front_mean_quality as u32);
             let mut s = front;
             let mut sum: u32 = 0;
-            for i in s..s + w {
-                sum += qual[i].saturating_sub(33) as u32;
+            for &qb in qual.iter().skip(s).take(w) {
+                sum += qb.saturating_sub(33) as u32;
             }
             while sum < req {
                 s += 1;
@@ -94,8 +94,8 @@ pub fn trim_and_cut(
             let req = (w as u32) * (opt.cut_tail_mean_quality as u32);
             let mut t = len - tail_cut; // exclusive end
             let mut sum: u32 = 0;
-            for i in (t - w)..t {
-                sum += qual[i].saturating_sub(33) as u32;
+            for &qb in qual.iter().take(t).skip(t - w) {
+                sum += qb.saturating_sub(33) as u32;
             }
             while sum < req && t > w {
                 t -= 1;
@@ -133,8 +133,8 @@ pub fn trim_and_cut(
         let req = (w as u32) * (m_thr as u32);
         let qslice = &qual[front..end];
         let mut sum: u32 = 0;
-        for i in 0..w {
-            sum += qslice[i].saturating_sub(33) as u32;
+        for &qb in qslice.iter().take(w) {
+            sum += qb.saturating_sub(33) as u32;
         }
         let mut s = 0usize;
         while s + w < sub_len {
@@ -382,21 +382,27 @@ pub fn correct_by_overlap(
     corrected
 }
 
+pub struct MergeOut<'a> {
+    pub hdr: &'a mut Vec<u8>,
+    pub seq: &'a mut Vec<u8>,
+    pub qual: &'a mut Vec<u8>,
+}
+
 /// Exact fastp 0.23.1 PE read merging (`-m` / `--merge`).
 /// Produces `(merged_header, merged_seq, merged_qual)` matching fastp's exact base/quality
 /// selection and `merged_<len1>_<len2>` header suffix.
 pub fn merge_reads(
     h1: &[u8],
-    s1: &[u8],
-    q1: &[u8],
-    s2: &[u8],
-    q2: &[u8],
-    rc2: &[u8],
+    r1: (&[u8], &[u8]),
+    r2: (&[u8], &[u8], &[u8]),
     ov: &OverlapResult,
-    out_hdr: &mut Vec<u8>,
-    out_seq: &mut Vec<u8>,
-    out_qual: &mut Vec<u8>,
+    out: MergeOut<'_>,
 ) {
+    let (s1, q1) = r1;
+    let (s2, q2, rc2) = r2;
+    let out_hdr = out.hdr;
+    let out_seq = out.seq;
+    let out_qual = out.qual;
     out_hdr.clear();
     out_seq.clear();
     out_qual.clear();
@@ -407,7 +413,7 @@ pub fn merge_reads(
 
     let (len1_part, len2_part, start1, start_rc2) = if ov.offset >= 0 {
         let off = ov.offset as usize;
-        let tail2 = if len2 > ov_len { len2 - ov_len } else { 0 };
+        let tail2 = len2.saturating_sub(ov_len);
         (len1, tail2, off, 0usize)
     } else {
         // Negative offset (read-through): already trimmed or trim to overlap_len

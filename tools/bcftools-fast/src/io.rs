@@ -504,22 +504,110 @@ impl VariantReader {
         match self.kind {
             InputKind::Vcf => self.next_vcf_slab(out),
             InputKind::Bcf => {
-                let mut raw = Vec::new();
-                let mut ranges = Vec::new();
-                if !self.next_bcf_slab(&mut raw, &mut ranges)? {
+                debug_assert_eq!(self.kind, InputKind::Bcf);
+                out.clear();
+                let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(2048);
+
+                let (slab_slice, hit_chunk_end) = loop {
+                    if self.eof {
+                        break (&self.batch.slab[..0], false);
+                    }
+                    if self.indexed_chunks.is_some() {
+                        let cur_voff = self.batch.voffset_at(self.cursor);
+                        if cur_voff >= self.current_chunk_end {
+                            if !self.seek_next_chunk()? {
+                                break (&self.batch.slab[..0], false);
+                            }
+                            continue;
+                        }
+                    }
+                    ranges.clear();
+                    let mut pos = self.cursor;
+                    let slab_len = self.batch.slab.len();
+                    let mut chunk_end = false;
+
+                    while pos + 8 <= slab_len {
+                        if self.indexed_chunks.is_some() {
+                            let voff = self.batch.voffset_at(pos);
+                            if voff >= self.current_chunk_end {
+                                chunk_end = true;
+                                break;
+                            }
+                        }
+                        let l_shared = u32::from_le_bytes([
+                            self.batch.slab[pos],
+                            self.batch.slab[pos + 1],
+                            self.batch.slab[pos + 2],
+                            self.batch.slab[pos + 3],
+                        ]) as usize;
+                        let l_indiv = u32::from_le_bytes([
+                            self.batch.slab[pos + 4],
+                            self.batch.slab[pos + 5],
+                            self.batch.slab[pos + 6],
+                            self.batch.slab[pos + 7],
+                        ]) as usize;
+                        if l_shared < 24 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "corrupt BCF record (l_shared < 24)",
+                            ));
+                        }
+                        let rec_len = 8 + l_shared + l_indiv;
+                        if pos + rec_len > slab_len {
+                            break;
+                        }
+                        ranges.push((pos, pos + rec_len));
+                        pos += rec_len;
+                    }
+
+                    if !ranges.is_empty() {
+                        self.cursor = pos;
+                        break (self.batch.slab.as_slice(), chunk_end);
+                    }
+
+                    if chunk_end {
+                        if !self.seek_next_chunk()? {
+                            break (&self.batch.slab[..0], false);
+                        }
+                        continue;
+                    }
+
+                    let rem_before = self.batch.slab.len() - self.cursor;
+                    let ok = self.refill_slab()?;
+                    if !ok {
+                        if rem_before > 0 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "truncated BCF record at EOF",
+                            ));
+                        }
+                        break (&self.batch.slab[..0], false);
+                    }
+                    if self.eof && self.batch.slab.len() - self.cursor == rem_before {
+                        if rem_before > 0 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "truncated BCF record at EOF",
+                            ));
+                        }
+                        break (&self.batch.slab[..0], false);
+                    }
+                };
+
+                if ranges.is_empty() {
                     return Ok(false);
                 }
-                out.clear();
+
                 if threads > 1 && ranges.len() >= 256 {
                     use rayon::prelude::*;
-                    let chunk_sz = (ranges.len() + threads - 1) / threads;
+                    let chunk_sz = ranges.len().div_ceil(threads);
                     let hdr = &self.header;
                     let parts: io::Result<Vec<Vec<u8>>> = ranges
                         .par_chunks(chunk_sz)
                         .map(|chunk| {
                             let mut buf = Vec::with_capacity(chunk.len() * 128);
                             for &(s, e) in chunk {
-                                let rec = &raw[s..e];
+                                let rec = &slab_slice[s..e];
                                 let l_shared = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]) as usize;
                                 decode_bcf_record_to_vcf(&rec[8..8 + l_shared], &rec[8 + l_shared..], hdr, &mut buf)?;
                                 buf.push(b'\n');
@@ -532,11 +620,15 @@ impl VariantReader {
                     }
                 } else {
                     for &(s, e) in &ranges {
-                        let rec = &raw[s..e];
+                        let rec = &slab_slice[s..e];
                         let l_shared = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]) as usize;
                         decode_bcf_record_to_vcf(&rec[8..8 + l_shared], &rec[8 + l_shared..], &self.header, out)?;
                         out.push(b'\n');
                     }
+                }
+
+                if hit_chunk_end {
+                    let _ = self.seek_next_chunk()?;
                 }
                 Ok(true)
             }

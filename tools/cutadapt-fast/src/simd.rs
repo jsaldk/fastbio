@@ -2,6 +2,7 @@ use std::ffi::CStr;
 use std::os::raw::c_char;
 
 extern "C" {
+    fn ca_set_simd_mode(mode: i32);
     fn ca_simd_name() -> *const c_char;
     fn ca_find_exact_casei(
         haystack: *const u8,
@@ -67,6 +68,23 @@ extern "C" {
         cutoff: i32,
         base: i32,
     ) -> usize;
+}
+
+pub fn set_simd_mode(mode: &str) -> Result<(), String> {
+    let code = match mode {
+        "auto" => -1,
+        "scalar" => 0,
+        "avx2" => 1,
+        "avx512" => 2,
+        other => {
+            return Err(format!(
+                "invalid --simd mode '{}' (expected auto, avx512, avx2, or scalar)",
+                other
+            ));
+        }
+    };
+    unsafe { ca_set_simd_mode(code) };
+    Ok(())
 }
 
 #[inline]

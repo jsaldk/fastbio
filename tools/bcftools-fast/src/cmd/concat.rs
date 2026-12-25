@@ -196,7 +196,7 @@ fn merge_headers(headers: &[VcfHeader], check_samples: bool) -> io::Result<VcfHe
         for c in &h.contigs {
             out.add_contig_meta(&c.id, c.length);
         }
-        for (fid, _) in &h.filters {
+        for fid in h.filters.keys() {
             if !out.filters.contains_key(fid) {
                 out.add_filter_meta(fid, fid);
             }
@@ -349,8 +349,8 @@ pub fn run(args: &[String]) -> io::Result<()> {
         loop {
             // Find minimum (tid, pos, fi) across active cursors (O(K), zero heap alloc!)
             let mut best: Option<(usize, u64, usize)> = None;
-            for fi in 0..n_cur {
-                if let Some(ref c) = coords[fi] {
+            for (fi, coord_opt) in coords.iter().enumerate().take(n_cur) {
+                if let Some(c) = coord_opt {
                     let key = (c.tid, c.pos, fi);
                     if best.map(|b| key < b).unwrap_or(true) {
                         best = Some(key);

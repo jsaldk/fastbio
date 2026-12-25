@@ -11,6 +11,7 @@ Clean-room, zero-dependency Rust + C11 SIMD (`AVX-512` / `AVX2` / scalar runtime
 
 ## Highlights
 
+- **Version:** `0.2.0` (eliminates all clippy warnings/errors, adds `--simd {auto,avx512,avx2,scalar}` and `--device cpu` global flags, streams `view -b` SAM->BAM and `faidx` indexing with bounded buffers for **3.5x–4.7x lower peak RSS**, and uses zero-fill-free `spare_capacity_mut()` SIMD append helpers).
 - **Up to 15.9x faster** matched multi-threaded (and up to **11.9x faster** single-threaded) across 800,400-read 150 bp paired-end BAM and 50 Mbp FASTA benchmarks — with **100% exact 0-byte MD5 parity** verified against unmodified `samtools 1.7` across all 11 subcommands.
 - **100% Bidirectional BAM/BAI Interoperability:** BAM and `.bai` files written by `samtools-fast` pass `samtools quickcheck`, `samtools idxstats`, and `samtools view <region>` in stock `samtools 1.7` identically, and vice versa.
 - **Zero external runtime dependencies:** dynamically links only standard C runtime libraries (`libc`, `libm`, `libgcc_s`). Parallel block-level BGZF decompression and compression are built in using pure-Rust `zlib-rs` + hardware-accelerated `crc32fast`.
@@ -31,7 +32,7 @@ Clean-room, zero-dependency Rust + C11 SIMD (`AVX-512` / `AVX2` / scalar runtime
 | `faidx` | Fast `.fai` generation + O(1) random-access region extraction wrapped at 60 bp |
 | `quickcheck` | `-v`, `-q`, validates BAM/SAM headers and trailing 28-byte BGZF EOF block |
 | `merge` | `-f`, `-n`, `-u`, `-1`, `-l`, `-h`, `-b`, `-O SAM\|BAM`, `-@`, k-way sorted BAM merge |
-| Global | `--version`, `--version-only`, `--info`, `--help` |
+| Global | `--version`, `--version-only`, `--info`, `--simd {auto,avx512,avx2,scalar}`, `--device cpu`, `--help` |
 
 ## Benchmarks vs samtools 1.7
 
