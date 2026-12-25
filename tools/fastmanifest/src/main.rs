@@ -504,7 +504,7 @@ fn parse_json_manifest(content: &str) -> Result<BTreeMap<String, Entry>, String>
             Some(&b'}') => {
                 pos += 1;
                 break;
-            },
+            }
             Some(&b',') => {
                 pos += 1;
                 continue;
@@ -542,9 +542,8 @@ fn parse_json_manifest(content: &str) -> Result<BTreeMap<String, Entry>, String>
                         pos += 1;
                         let mut relpath = None;
                         let mut size = None;
-                        let mut mtime_ns = 0i128;
+                        let mut mtime_ns = None;
                         let mut sha256 = None;
-                        let mut seen = 0u8;
                         loop {
                             skip_ws(bytes, &mut pos);
                             match bytes.get(pos) {
@@ -560,17 +559,6 @@ fn parse_json_manifest(content: &str) -> Result<BTreeMap<String, Entry>, String>
                                 _ => return Err("unexpected token in file object".to_string()),
                             }
                             let fk = parse_json_str(bytes, &mut pos)?;
-                            let bit = match fk.as_str() {
-                                "relpath" => 1,
-                                "sha256" => 2,
-                                "size" => 4,
-                                "mtime_ns" => 8,
-                                _ => return Err(format!("unknown JSON field: {fk}")),
-                            };
-                            if seen & bit != 0 {
-                                return Err(format!("duplicate JSON field: {fk}"));
-                            }
-                            seen |= bit;
                             skip_ws(bytes, &mut pos);
                             if bytes.get(pos) != Some(&b':') {
                                 return Err("expected ':' in file object".to_string());
@@ -578,21 +566,31 @@ fn parse_json_manifest(content: &str) -> Result<BTreeMap<String, Entry>, String>
                             pos += 1;
                             skip_ws(bytes, &mut pos);
                             match fk.as_str() {
-                                "relpath" => relpath = Some(parse_json_str(bytes, &mut pos)?),
-                                "sha256" => sha256 = Some(parse_json_str(bytes, &mut pos)?),
-                                "size" => {
-                                    let v = parse_json_int(bytes, &mut pos)?;
-                                    size = Some(u64::try_from(v)
-                                        .map_err(|_| "size outside u64 range in manifest")?);
+                                "relpath" if relpath.is_none() => {
+                                    relpath = Some(parse_json_str(bytes, &mut pos)?);
                                 }
-                                "mtime_ns" => mtime_ns = parse_json_int(bytes, &mut pos)?,
+                                "sha256" if sha256.is_none() => {
+                                    sha256 = Some(parse_json_str(bytes, &mut pos)?);
+                                }
+                                "size" if size.is_none() => {
+                                    let v = parse_json_int(bytes, &mut pos)?;
+                                    let n = u64::try_from(v)
+                                        .map_err(|_| "size outside u64 range in manifest")?;
+                                    size = Some(n);
+                                }
+                                "mtime_ns" if mtime_ns.is_none() => {
+                                    mtime_ns = Some(parse_json_int(bytes, &mut pos)?);
+                                }
+                                "relpath" | "sha256" | "size" | "mtime_ns" => {
+                                    return Err(format!("duplicate JSON field: {fk}"));
+                                }
                                 _ => return Err(format!("unknown JSON field: {fk}")),
                             }
                         }
                         let entry = Entry {
                             relpath: relpath.ok_or("missing relpath in JSON entry")?,
                             size: size.ok_or("missing size in JSON entry")?,
-                            mtime_ns,
+                            mtime_ns: mtime_ns.unwrap_or_default(),
                             sha256: sha256.ok_or("missing sha256 in JSON entry")?,
                         };
                         if entries.insert(entry.relpath.clone(), entry).is_some() {
