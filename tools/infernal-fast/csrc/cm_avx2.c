@@ -26,15 +26,48 @@ static inline __m256 fast_exp2_neg_avx2(__m256 x) {
 }
 
 /* Fast vectorized log2(1 + t) for t in [0, 1], accurate to < 2e-5 bits via atanh series:
- * z = t / (2 + t) in [0, 1/3], log2(1 + t) = (2/ln2) * z * (1 + z^2/3 + z^4/5 + z^6/7) */
+ * z = t / (2 + t) in [0, 1/3], log2(1 + t) = (2/ln2) * z * (1 + z^2/3 + z^4/5 + z^6/7).
+ * Uses reciprocal + 1 Newton-Raphson refinement to avoid slow vdivps. */
 static inline __m256 fast_log2_1p_avx2(__m256 t) {
-    __m256 z = _mm256_div_ps(t, _mm256_add_ps(_mm256_set1_ps(2.0f), t));
+    __m256 d = _mm256_add_ps(_mm256_set1_ps(2.0f), t);
+    __m256 r = _mm256_rcp_ps(d);
+    r = _mm256_mul_ps(r, _mm256_fnmadd_ps(d, r, _mm256_set1_ps(2.0f)));
+    __m256 z = _mm256_mul_ps(t, r);
     __m256 z2 = _mm256_mul_ps(z, z);
     __m256 p = _mm256_set1_ps(1.0f / 7.0f);
     p = _mm256_fmadd_ps(p, z2, _mm256_set1_ps(1.0f / 5.0f));
     p = _mm256_fmadd_ps(p, z2, _mm256_set1_ps(1.0f / 3.0f));
     p = _mm256_fmadd_ps(p, z2, _mm256_set1_ps(1.0f));
     return _mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(2.8853900817779268f), z), p);
+}
+
+static inline __m128 fast_exp2_neg_sse(__m128 x) {
+    x = _mm_min_ps(_mm_max_ps(x, _mm_setzero_ps()), _mm_set1_ps(24.0f));
+    __m128 nx = _mm_sub_ps(_mm_setzero_ps(), x);
+    __m128 kf = _mm_floor_ps(nx);
+    __m128 f = _mm_sub_ps(nx, kf);
+    __m128 p = _mm_set1_ps(0.0018775767f);
+    p = _mm_fmadd_ps(p, f, _mm_set1_ps(0.0089893397f));
+    p = _mm_fmadd_ps(p, f, _mm_set1_ps(0.055826318f));
+    p = _mm_fmadd_ps(p, f, _mm_set1_ps(0.24015362f));
+    p = _mm_fmadd_ps(p, f, _mm_set1_ps(0.69315308f));
+    p = _mm_fmadd_ps(p, f, _mm_set1_ps(1.0f));
+    __m128i ki = _mm_add_epi32(_mm_cvtps_epi32(kf), _mm_set1_epi32(127));
+    __m128 pow2k = _mm_castsi128_ps(_mm_slli_epi32(ki, 23));
+    return _mm_mul_ps(p, pow2k);
+}
+
+static inline __m128 fast_log2_1p_sse(__m128 t) {
+    __m128 d = _mm_add_ps(_mm_set1_ps(2.0f), t);
+    __m128 r = _mm_rcp_ps(d);
+    r = _mm_mul_ps(r, _mm_fnmadd_ps(d, r, _mm_set1_ps(2.0f)));
+    __m128 z = _mm_mul_ps(t, r);
+    __m128 z2 = _mm_mul_ps(z, z);
+    __m128 p = _mm_set1_ps(1.0f / 7.0f);
+    p = _mm_fmadd_ps(p, z2, _mm_set1_ps(1.0f / 5.0f));
+    p = _mm_fmadd_ps(p, z2, _mm_set1_ps(1.0f / 3.0f));
+    p = _mm_fmadd_ps(p, z2, _mm_set1_ps(1.0f));
+    return _mm_mul_ps(_mm_mul_ps(_mm_set1_ps(2.8853900817779268f), z), p);
 }
 
 void ifast_cm_cyk_relax_avx2(float* dst, const float* src, float add_val, size_t n) {
@@ -161,6 +194,23 @@ static inline void cm_inside_relax_inline_avx2(float* dst, const float* src, flo
             __m256 corr = _mm256_and_ps(active, fast_log2_1p_avx2(t));
             _mm256_storeu_ps(dst + i, _mm256_add_ps(hi, _mm256_max_ps(corr, v_zero)));
         }
+    }
+    if (i + 4 <= n) {
+        __m128 v4 = _mm256_castps256_ps128(v_add);
+        __m128 a = _mm_loadu_ps(dst + i);
+        __m128 b = _mm_add_ps(_mm_loadu_ps(src + i), v4);
+        __m128 hi = _mm_max_ps(a, b);
+        __m128 lo = _mm_min_ps(a, b);
+        __m128 diff = _mm_sub_ps(hi, lo);
+        __m128 active = _mm_cmp_ps(diff, _mm256_castps256_ps128(v_cut), _CMP_LT_OQ);
+        if (_mm_movemask_ps(active) == 0) {
+            _mm_storeu_ps(dst + i, hi);
+        } else {
+            __m128 t = fast_exp2_neg_sse(diff);
+            __m128 corr = _mm_and_ps(active, fast_log2_1p_sse(t));
+            _mm_storeu_ps(dst + i, _mm_add_ps(hi, _mm_max_ps(corr, _mm_setzero_ps())));
+        }
+        i += 4;
     }
     for (; i < n; ++i) {
         float a = dst[i];

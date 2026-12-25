@@ -88,12 +88,28 @@ float ifast_p7_forward_avx2(
     const float local_bm = is_local ? prof->tp_bm[0] : 0.0f;
     const float carry_eps = (out_m == NULL) ? 1.0e-3f : 1.0e-7f;
     const __m256 v_carry_eps = _mm256_set1_ps(carry_eps);
+    const float* __restrict__ tp_mm = prof->tp_mm;
+    const float* __restrict__ tp_im = prof->tp_im;
+    const float* __restrict__ tp_dm = prof->tp_dm;
+    const float* __restrict__ tp_bm = prof->tp_bm;
+    const float* __restrict__ tp_mi = prof->tp_mi;
+    const float* __restrict__ tp_ii = prof->tp_ii;
+    const float* __restrict__ tp_md = prof->tp_md;
+    const float* __restrict__ tp_dd = prof->tp_dd;
+    const float* __restrict__ tp_me = prof->tp_me;
+    const float p_jj = prof->x_jj;
+    const float p_ej = prof->x_ej;
+    const float p_cc = prof->x_cc;
+    const float p_ec = prof->x_ec;
+    const float p_nn = prof->x_nn;
+    const float p_nb = prof->x_nb;
+    const float p_jb = prof->x_jb;
 
     for (size_t i = 1; i <= seq_len; ++i) {
         uint8_t sym = seq[i - 1];
         if (sym > 4) sym = 4;
-        const float* em = prof->em + (size_t)sym * row_floats;
-        const float* ei = prof->ei + (size_t)sym * row_floats;
+        const float* __restrict__ em = prof->em + (size_t)sym * row_floats;
+        const float* __restrict__ ei = prof->ei + (size_t)sym * row_floats;
 
         __m256 v_xB = _mm256_set1_ps(xB);
         __m256 v_xB_bm = _mm256_set1_ps(xB * local_bm);
@@ -110,20 +126,22 @@ float ifast_p7_forward_avx2(
             __m256 m_prev_d = _mm256_setzero_ps();
             for (int32_t q = 0; q < Q; ++q) {
                 size_t off = (size_t)q * 8u;
-                __m256 m_in = _mm256_fmadd_ps(prev_m, _mm256_loadu_ps(prof->tp_mm + off), v_xB_bm);
-                m_in = _mm256_fmadd_ps(prev_i, _mm256_loadu_ps(prof->tp_im + off), m_in);
-                m_in = _mm256_fmadd_ps(prev_d, _mm256_loadu_ps(prof->tp_dm + off), m_in);
-                __m256 m_val = _mm256_mul_ps(m_in, _mm256_loadu_ps(em + off));
-
                 __m256 cur_mp = mp[q];
                 __m256 cur_ip = ip[q];
-                __m256 i_in = _mm256_mul_ps(cur_mp, _mm256_loadu_ps(prof->tp_mi + off));
-                i_in = _mm256_fmadd_ps(cur_ip, _mm256_loadu_ps(prof->tp_ii + off), i_in);
+                __m256 cur_dp = dp[q];
+
+                __m256 m_in = _mm256_fmadd_ps(prev_m, _mm256_loadu_ps(tp_mm + off), v_xB_bm);
+                m_in = _mm256_fmadd_ps(prev_i, _mm256_loadu_ps(tp_im + off), m_in);
+                m_in = _mm256_fmadd_ps(prev_d, _mm256_loadu_ps(tp_dm + off), m_in);
+                __m256 m_val = _mm256_mul_ps(m_in, _mm256_loadu_ps(em + off));
+
+                __m256 i_in = _mm256_mul_ps(cur_mp, _mm256_loadu_ps(tp_mi + off));
+                i_in = _mm256_fmadd_ps(cur_ip, _mm256_loadu_ps(tp_ii + off), i_in);
                 __m256 i_val = _mm256_mul_ps(i_in, _mm256_loadu_ps(ei + off));
 
                 /* Fused D update (using m_prev_d = mc[q-1]; q=0 stripe carry from mc[Q-1] added right after!) */
-                __m256 d_val = _mm256_fmadd_ps(m_prev_d, _mm256_loadu_ps(prof->tp_md + off),
-                                               _mm256_mul_ps(d_prev, _mm256_loadu_ps(prof->tp_dd + off)));
+                __m256 d_val = _mm256_fmadd_ps(m_prev_d, _mm256_loadu_ps(tp_md + off),
+                                               _mm256_mul_ps(d_prev, _mm256_loadu_ps(tp_dd + off)));
 
                 mc[q] = m_val;
                 ic[q] = i_val;
@@ -134,25 +152,25 @@ float ifast_p7_forward_avx2(
 
                 prev_m = cur_mp;
                 prev_i = cur_ip;
-                prev_d = dp[q];
+                prev_d = cur_dp;
             }
             /* Seed stripe-boundary carry from mc[Q-1] and dc[Q-1]; skip propagation when negligible */
             __m256 m_wrap = shift_left_1f_avx2(mc[Q - 1]);
-            __m256 carry = _mm256_fmadd_ps(m_wrap, _mm256_loadu_ps(prof->tp_md),
-                                           _mm256_mul_ps(shift_left_1f_avx2(dc[Q - 1]), _mm256_loadu_ps(prof->tp_dd)));
+            __m256 carry = _mm256_fmadd_ps(m_wrap, _mm256_loadu_ps(tp_md),
+                                           _mm256_mul_ps(shift_left_1f_avx2(dc[Q - 1]), _mm256_loadu_ps(tp_dd)));
             __m256 d0_new = _mm256_add_ps(dc[0], carry);
             dc[0] = d0_new;
             if (_mm256_movemask_ps(_mm256_cmp_ps(carry, _mm256_mul_ps(d0_new, v_carry_eps), _CMP_GT_OQ)) != 0) {
                 for (int pass = 0; pass < 2; ++pass) {
                     int reached_end = 1;
                     int32_t q_start = (pass == 0) ? 1 : 0;
-                    for (int32_t q = q_start; q < Q; ++q) {
-                        size_t off = (size_t)q * 8u;
-                        __m256 add_d = _mm256_mul_ps(carry, _mm256_loadu_ps(prof->tp_dd + off));
-                        __m256 new_d = _mm256_add_ps(dc[q], add_d);
+                    for (int32_t qr = q_start; qr < Q; ++qr) {
+                        size_t off = (size_t)qr * 8u;
+                        __m256 add_d = _mm256_mul_ps(carry, _mm256_loadu_ps(tp_dd + off));
+                        __m256 new_d = _mm256_add_ps(dc[qr], add_d);
                         __m256 thr = _mm256_mul_ps(new_d, v_carry_eps);
                         int mask = _mm256_movemask_ps(_mm256_cmp_ps(add_d, thr, _CMP_GT_OQ));
-                        dc[q] = new_d;
+                        dc[qr] = new_d;
                         carry = add_d;
                         if (mask == 0) {
                             reached_end = 0;
@@ -166,21 +184,21 @@ float ifast_p7_forward_avx2(
         } else {
             for (int32_t q = 0; q < Q; ++q) {
                 size_t off = (size_t)q * 8u;
-                __m256 m_in = _mm256_mul_ps(v_xB, _mm256_loadu_ps(prof->tp_bm + off));
-                m_in = _mm256_fmadd_ps(prev_m, _mm256_loadu_ps(prof->tp_mm + off), m_in);
-                m_in = _mm256_fmadd_ps(prev_i, _mm256_loadu_ps(prof->tp_im + off), m_in);
-                m_in = _mm256_fmadd_ps(prev_d, _mm256_loadu_ps(prof->tp_dm + off), m_in);
+                __m256 m_in = _mm256_mul_ps(v_xB, _mm256_loadu_ps(tp_bm + off));
+                m_in = _mm256_fmadd_ps(prev_m, _mm256_loadu_ps(tp_mm + off), m_in);
+                m_in = _mm256_fmadd_ps(prev_i, _mm256_loadu_ps(tp_im + off), m_in);
+                m_in = _mm256_fmadd_ps(prev_d, _mm256_loadu_ps(tp_dm + off), m_in);
                 __m256 m_val = _mm256_mul_ps(m_in, _mm256_loadu_ps(em + off));
 
                 __m256 cur_mp = mp[q];
                 __m256 cur_ip = ip[q];
-                __m256 i_in = _mm256_mul_ps(cur_mp, _mm256_loadu_ps(prof->tp_mi + off));
-                i_in = _mm256_fmadd_ps(cur_ip, _mm256_loadu_ps(prof->tp_ii + off), i_in);
+                __m256 i_in = _mm256_mul_ps(cur_mp, _mm256_loadu_ps(tp_mi + off));
+                i_in = _mm256_fmadd_ps(cur_ip, _mm256_loadu_ps(tp_ii + off), i_in);
                 __m256 i_val = _mm256_mul_ps(i_in, _mm256_loadu_ps(ei + off));
 
                 mc[q] = m_val;
                 ic[q] = i_val;
-                v_esum = _mm256_fmadd_ps(m_val, _mm256_loadu_ps(prof->tp_me + off), v_esum);
+                v_esum = _mm256_fmadd_ps(m_val, _mm256_loadu_ps(tp_me + off), v_esum);
                 v_rsum = _mm256_add_ps(v_rsum, _mm256_add_ps(m_val, i_val));
 
                 prev_m = cur_mp;
@@ -193,8 +211,8 @@ float ifast_p7_forward_avx2(
             __m256 m_prev_d = shift_left_1f_avx2(mc[Q - 1]);
             for (int32_t q = 0; q < Q; ++q) {
                 size_t off = (size_t)q * 8u;
-                __m256 d_val = _mm256_fmadd_ps(m_prev_d, _mm256_loadu_ps(prof->tp_md + off),
-                                               _mm256_mul_ps(d_prev, _mm256_loadu_ps(prof->tp_dd + off)));
+                __m256 d_val = _mm256_fmadd_ps(m_prev_d, _mm256_loadu_ps(tp_md + off),
+                                               _mm256_mul_ps(d_prev, _mm256_loadu_ps(tp_dd + off)));
                 dc[q] = d_val;
                 d_prev = d_val;
                 m_prev_d = mc[q];
@@ -205,7 +223,7 @@ float ifast_p7_forward_avx2(
                 int reached_end = 1;
                 for (int32_t q = 0; q < Q; ++q) {
                     size_t off = (size_t)q * 8u;
-                    __m256 add_d = _mm256_mul_ps(carry, _mm256_loadu_ps(prof->tp_dd + off));
+                    __m256 add_d = _mm256_mul_ps(carry, _mm256_loadu_ps(tp_dd + off));
                     __m256 new_d = _mm256_add_ps(dc[q], add_d);
                     __m256 thr = _mm256_mul_ps(new_d, v_carry_eps);
                     int mask = _mm256_movemask_ps(_mm256_cmp_ps(add_d, thr, _CMP_GT_OQ));
@@ -225,10 +243,10 @@ float ifast_p7_forward_avx2(
         float e_sum = hsum_ps_avx2(v_esum) + d_last;
 
         xE = e_sum;
-        xJ = xJ * prof->x_jj + xE * prof->x_ej;
-        xC = xC * prof->x_cc + xE * prof->x_ec;
-        xN = xN * prof->x_nn;
-        xB = xN * prof->x_nb + xJ * prof->x_jb;
+        xJ = xJ * p_jj + xE * p_ej;
+        xC = xC * p_cc + xE * p_ec;
+        xN = xN * p_nn;
+        xB = xN * p_nb + xJ * p_jb;
 
         if (out_m != NULL) {
             for (int32_t q = 0; q < Q; ++q) {
@@ -261,9 +279,9 @@ float ifast_p7_forward_avx2(
                 ox[0] = xE; ox[1] = xN; ox[2] = xJ; ox[3] = xB; ox[4] = xC;
             }
         } else {
-            /* Fast score-only path: rescale every 32nd row or when magnitude leaves [1e-12, 1e12] */
+            /* Fast score-only path: rescale every 64th row or when magnitude leaves [1e-12, 1e12] */
             float mag = xE + xN + xJ + xB + xC;
-            if ((i & 31u) == 0u || mag > 1.0e12f || mag < 1.0e-12f) {
+            if ((i & 63u) == 0u || mag > 1.0e12f || mag < 1.0e-12f) {
                 __m256 svec = _mm256_setzero_ps();
                 for (int32_t q = 0; q < Q; ++q) {
                     svec = _mm256_add_ps(svec, _mm256_add_ps(mc[q], _mm256_add_ps(ic[q], dc[q])));

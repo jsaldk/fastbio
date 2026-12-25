@@ -1,4 +1,4 @@
-# infernal-fast (v0.2.0)
+# infernal-fast (v0.3.0)
 
 Clean-room, zero-dependency Rust + C SIMD (AVX-512 / AVX2 + scalar) native accelerator for **Infernal 1.1.2** (`cmsearch` and `cmscan`).
 
@@ -58,18 +58,27 @@ Supported flags: `--tblout <file>`, `--fmt 1|2`, `-o <file>`, `-E <x>`, `-T <x>`
 
 ## Benchmarks & Parity (CPU)
 
-Measured on an AMD EPYC 7452 host (AVX2+FMA) comparing upstream Infernal 1.1.2 (`cmsearch` / `cmscan`) against `infernal-fast` v0.2.0 with identical `--noali --tblout` invocations.
+Measured on an AMD EPYC 7452 host (AVX2+FMA, median of 3 runs) comparing upstream Infernal 1.1.2 (`cmsearch` / `cmscan`) against `infernal-fast` v0.2.0 and v0.3.0 with identical `--tblout` invocations.
 
 ```text
-Workload (Target: mrum-genome.fa, 2.94 Mb)   Threads  Infernal 1.1.2 -> v0.1.0 -> v0.2.0   Speedup  Peak RSS (MiB)     Parity / Notes
+Workload (Target: mrum-genome.fa, 2.94 Mb)   Threads  Infernal 1.1.2 -> v0.2.0 -> v0.3.0   Speedup  Peak RSS (MiB)     Parity / Notes
 -------------------------------------------  -------  -----------------------------------  -------  -----------------  --------------------------------
-minifam.cm (3 models)                        --cpu 1   2.61s -> 0.97s -> 0.89s              2.93x    68.8 ->  47.7     61/59 hits, 100% sig, exact v0.1
-minifam.cm (3 models)                        --cpu 16  0.71s -> 0.15s -> 0.13s              5.46x   265.2 -> 100.7     61/59 hits, 100% sig, 1t==16t
-minifam.cm --rfam (3 models, i16 Viterbi)    --cpu 1   0.75s -> 0.33s -> 0.29s              2.59x    13.2 ->  11.8     57/55 hits, 40.0-bit tRNA ok
-minifam.cm --rfam (3 models, i16 Viterbi)    --cpu 16  1.21s -> 0.10s -> 0.08s             15.13x    74.3 ->  21.8     57/55 hits, 40.0-bit tRNA ok
-cmscan minifam.cm vs metag-example.fa        --cpu 1   0.17s -> 0.13s -> 0.11s              1.55x    12.2 ->  18.0      4/4  hits, 100% sig, 1t==16t
-cmscan minifam.cm vs metag-example.fa        --cpu 16  0.16s -> 0.09s -> 0.08s              2.00x    23.9 ->  38.1      4/4  hits, 100% sig, 1t==16t
+minifam.cm (3 models)                        --cpu 1   2.66s -> 0.91s -> 0.76s              3.50x    68.8 ->  45.8     61/59 hits, 100% sig, 1t==8t==16t
+minifam.cm (3 models)                        --cpu 8   0.75s -> 0.18s -> 0.14s              5.36x   228.1 ->  65.8     61/59 hits, 100% sig, 1t==8t==16t
+minifam.cm (3 models)                        --cpu 16  0.72s -> 0.13s -> 0.12s              6.00x   264.2 ->  81.7     61/59 hits, 100% sig, 1t==8t==16t
+minifam.cm --rfam (3 models, i16 Viterbi)    --cpu 1   0.79s -> 0.34s -> 0.26s              3.04x    13.8 ->  10.8     57/55 hits, 54/54 tRNA ok
+minifam.cm --rfam (3 models, i16 Viterbi)    --cpu 8   0.35s -> 0.09s -> 0.07s              5.00x    43.2 ->  15.8     57/55 hits, 54/54 tRNA ok
+minifam.cm --rfam (3 models, i16 Viterbi)    --cpu 16  0.41s -> 0.11s -> 0.06s              6.83x    76.1 ->  16.8     57/55 hits, 54/54 tRNA ok
+cmscan minifam.cm vs metag-example.fa        --cpu 1   0.15s -> 0.11s -> 0.10s              1.50x    12.2 ->  18.0      4/4  hits, 100% sig, 1t==8t==16t
+cmscan minifam.cm vs metag-example.fa        --cpu 8   0.14s -> 0.08s -> 0.07s              2.00x    17.3 ->  37.0      4/4  hits, 100% sig, 1t==8t==16t
+cmscan minifam.cm vs metag-example.fa        --cpu 16  0.16s -> 0.08s -> 0.07s              2.29x    24.9 ->  36.0      4/4  hits, 100% sig, 1t==8t==16t
 ```
+
+### What changed in v0.3.0
+
+- **Tighter L2-friendly HMM-banded CM envelopes (`src/hmm_filter.rs`, `src/cm_dp.rs`)**: tuned `band_pad=2` and `max_col_band=20` (still covering the full 99.99% posterior tail), and removed redundant `+/-1` padding in `StateBands::rebuild`, cutting CM DP time by ~38-41% and peak RSS by 15-29% with 100% significant-hit parity (`54/54` `--rfam` tRNA hits including `NC_013790.1 361222..361150 (-)` at 39.9 bits).
+- **Division-free CM Inside & SSE tail (`csrc/cm_avx2.c`, `csrc/cm_avx512.c`, `csrc/cm_dp_body.inc`)**: replaced `vdivps` in `fast_log2_1p` with reciprocal + 1 Newton-Raphson refinement, added a 4-lane SSE tail to `cm_inside_relax_inline_avx2`, replaced libm `log2f`/`exp2f` in `CM_LOG2_SUM_EXP_S` with the matching polynomial, and hoisted `bands->rows` with `__restrict__`.
+- **Plan-7 Forward pointer & rescale cleanup (`csrc/hmm_avx2.c`, `csrc/hmm_avx512.c`)**: added `__restrict__` local pointers and hoisted scalar transition constants in the inner DP loop, and widened score-only rescale cadence from every 32 to every 64 rows.
 
 ### What changed in v0.2.0
 

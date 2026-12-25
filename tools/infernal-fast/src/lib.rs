@@ -42,7 +42,7 @@ pub fn cli_main(forced_mode: Option<RunMode>) -> i32 {
 
     if cfg.show_version {
         println!(
-            "infernal-fast 0.2.0 (Infernal 1.1.2 compatible; backend: {})",
+            "infernal-fast 0.3.0 (Infernal 1.1.2 compatible; backend: {})",
             device.description()
         );
         return 0;
@@ -52,7 +52,7 @@ pub fn cli_main(forced_mode: Option<RunMode>) -> i32 {
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
-        println!("infernal-fast 0.2.0");
+        println!("infernal-fast 0.3.0");
         println!("  algorithm : Infernal 1.1 (Nawrocki & Eddy, Bioinformatics 2013)");
         println!("  license   : BSD-3-Clause");
         println!("  device    : cpu ({})", device.description());

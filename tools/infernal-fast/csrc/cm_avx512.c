@@ -19,7 +19,10 @@ static inline __m512 fast_exp2_neg_avx512(__m512 x) {
 }
 
 static inline __m512 fast_log2_1p_avx512(__m512 t) {
-    __m512 z = _mm512_div_ps(t, _mm512_add_ps(_mm512_set1_ps(2.0f), t));
+    __m512 d = _mm512_add_ps(_mm512_set1_ps(2.0f), t);
+    __m512 r = _mm512_rcp14_ps(d);
+    r = _mm512_mul_ps(r, _mm512_fnmadd_ps(d, r, _mm512_set1_ps(2.0f)));
+    __m512 z = _mm512_mul_ps(t, r);
     __m512 z2 = _mm512_mul_ps(z, z);
     __m512 p = _mm512_set1_ps(1.0f / 7.0f);
     p = _mm512_fmadd_ps(p, z2, _mm512_set1_ps(1.0f / 5.0f));

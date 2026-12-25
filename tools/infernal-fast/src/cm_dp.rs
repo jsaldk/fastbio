@@ -154,10 +154,10 @@ impl StateBands {
                 let cmax_r = if cr >= 1 && cr <= cm.clen { col_max[cr] as usize } else { 0 };
 
                 if cmin_l > 0 && cmax_l >= cmin_l && cmin_r > 0 && cmax_r >= cmin_r {
-                    let imin = cmin_l.saturating_sub(1).max(1);
-                    let imax = (cmax_l + 1).min(env_len);
-                    let sjmin = cmin_r.saturating_sub(1).min(env_len);
-                    let sjmax = (cmax_r + 1).min(env_len);
+                    let imin = cmin_l.max(1);
+                    let imax = cmax_l.min(env_len);
+                    let sjmin = cmin_r.min(env_len);
+                    let sjmax = cmax_r.min(env_len);
                     self.jmin[v] = sjmin as i32;
                     self.jmax[v] = sjmax as i32;
 

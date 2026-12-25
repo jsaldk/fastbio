@@ -912,10 +912,10 @@ fn build_tight_envelope(
     let mut col_min = vec![0u16; m + 1];
     let mut col_max = vec![0u16; m + 1];
 
-    // Tight tail probability tau = 1e-4 with +/-3 pad and max_col_band = 26
+    // Tight tail probability tau = 1e-4 with +/-2 pad and max_col_band = 20
     let tau = 1.0e-4f32;
-    let band_pad = 3usize;
-    let max_col_band = 26usize;
+    let band_pad = 2usize;
+    let max_col_band = 20usize;
 
     if env_len <= u16::MAX as usize {
         for k in 1..=m {

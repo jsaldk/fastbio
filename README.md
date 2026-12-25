@@ -480,9 +480,9 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><b><a href="tools/infernal-fast/README.md">infernal-fast</a></b><br><sub>Infernal 1.1.2 · <a href="https://github.com/EddyRivasLab/infernal">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btt509">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-1-3-10-0x.svg" alt="1.3-10.0x"><br><sub>15.1× <code>--rfam</code> · 5.46× <code>minifam</code> · 2.00× <code>cmscan</code> (16t, v0.2.0)</sub></td>
-      <td><sub>1.21s → <b>0.08s</b> (<code>--rfam</code>) · 0.71s → <b>0.13s</b> (<code>minifam</code>)</sub></td>
-      <td><sub>265M → <b>101M</b> RAM (−62%, 0 VRAM)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-1-3-10-0x.svg" alt="1.3-10.0x"><br><sub>6.83× <code>--rfam</code> · 6.00× <code>minifam</code> · 2.29× <code>cmscan</code> (16t, v0.3.0: 0.11→<b>0.06s</b> <code>--rfam</code>, −20–29% RSS vs v0.2.0)</sub></td>
+      <td><sub>0.41s → <b>0.06s</b> (<code>--rfam</code>) · 0.72s → <b>0.12s</b> (<code>minifam</code>)</sub></td>
+      <td><sub>264M → <b>82M</b> RAM (−69%, 0 VRAM)</sub></td>
       <td><sub>100% sig · tRNA 39.9b <code>--rfam</code> OK · 1t=16t</sub></td>
     </tr>
     <tr>

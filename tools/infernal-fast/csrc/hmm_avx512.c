@@ -74,12 +74,28 @@ float ifast_p7_forward_avx512(
     const float local_bm = is_local ? prof->tp_bm[0] : 0.0f;
     const float carry_eps = (out_m == NULL) ? 1.0e-3f : 1.0e-7f;
     const __m512 v_carry_eps = _mm512_set1_ps(carry_eps);
+    const float* __restrict__ tp_mm = prof->tp_mm;
+    const float* __restrict__ tp_im = prof->tp_im;
+    const float* __restrict__ tp_dm = prof->tp_dm;
+    const float* __restrict__ tp_bm = prof->tp_bm;
+    const float* __restrict__ tp_mi = prof->tp_mi;
+    const float* __restrict__ tp_ii = prof->tp_ii;
+    const float* __restrict__ tp_md = prof->tp_md;
+    const float* __restrict__ tp_dd = prof->tp_dd;
+    const float* __restrict__ tp_me = prof->tp_me;
+    const float p_jj = prof->x_jj;
+    const float p_ej = prof->x_ej;
+    const float p_cc = prof->x_cc;
+    const float p_ec = prof->x_ec;
+    const float p_nn = prof->x_nn;
+    const float p_nb = prof->x_nb;
+    const float p_jb = prof->x_jb;
 
     for (size_t i = 1; i <= seq_len; ++i) {
         uint8_t sym = seq[i - 1];
         if (sym > 4) sym = 4;
-        const float* em = prof->em + (size_t)sym * row_floats;
-        const float* ei = prof->ei + (size_t)sym * row_floats;
+        const float* __restrict__ em = prof->em + (size_t)sym * row_floats;
+        const float* __restrict__ ei = prof->ei + (size_t)sym * row_floats;
 
         __m512 v_xB = _mm512_set1_ps(xB);
         __m512 v_xB_bm = _mm512_set1_ps(xB * local_bm);
@@ -95,19 +111,21 @@ float ifast_p7_forward_avx512(
             __m512 m_prev_d = _mm512_setzero_ps();
             for (int32_t q = 0; q < Q; ++q) {
                 size_t off = (size_t)q * 16u;
-                __m512 m_in = _mm512_fmadd_ps(prev_m, _mm512_loadu_ps(prof->tp_mm + off), v_xB_bm);
-                m_in = _mm512_fmadd_ps(prev_i, _mm512_loadu_ps(prof->tp_im + off), m_in);
-                m_in = _mm512_fmadd_ps(prev_d, _mm512_loadu_ps(prof->tp_dm + off), m_in);
-                __m512 m_val = _mm512_mul_ps(m_in, _mm512_loadu_ps(em + off));
-
                 __m512 cur_mp = mp[q];
                 __m512 cur_ip = ip[q];
-                __m512 i_in = _mm512_mul_ps(cur_mp, _mm512_loadu_ps(prof->tp_mi + off));
-                i_in = _mm512_fmadd_ps(cur_ip, _mm512_loadu_ps(prof->tp_ii + off), i_in);
+                __m512 cur_dp = dp[q];
+
+                __m512 m_in = _mm512_fmadd_ps(prev_m, _mm512_loadu_ps(tp_mm + off), v_xB_bm);
+                m_in = _mm512_fmadd_ps(prev_i, _mm512_loadu_ps(tp_im + off), m_in);
+                m_in = _mm512_fmadd_ps(prev_d, _mm512_loadu_ps(tp_dm + off), m_in);
+                __m512 m_val = _mm512_mul_ps(m_in, _mm512_loadu_ps(em + off));
+
+                __m512 i_in = _mm512_mul_ps(cur_mp, _mm512_loadu_ps(tp_mi + off));
+                i_in = _mm512_fmadd_ps(cur_ip, _mm512_loadu_ps(tp_ii + off), i_in);
                 __m512 i_val = _mm512_mul_ps(i_in, _mm512_loadu_ps(ei + off));
 
-                __m512 d_val = _mm512_fmadd_ps(m_prev_d, _mm512_loadu_ps(prof->tp_md + off),
-                                               _mm512_mul_ps(d_prev, _mm512_loadu_ps(prof->tp_dd + off)));
+                __m512 d_val = _mm512_fmadd_ps(m_prev_d, _mm512_loadu_ps(tp_md + off),
+                                               _mm512_mul_ps(d_prev, _mm512_loadu_ps(tp_dd + off)));
 
                 mc[q] = m_val;
                 ic[q] = i_val;
@@ -118,11 +136,11 @@ float ifast_p7_forward_avx512(
 
                 prev_m = cur_mp;
                 prev_i = cur_ip;
-                prev_d = dp[q];
+                prev_d = cur_dp;
             }
             __m512 m_wrap = shift_left_1f_avx512(mc[Q - 1], 0.0f);
-            __m512 carry = _mm512_fmadd_ps(m_wrap, _mm512_loadu_ps(prof->tp_md),
-                                           _mm512_mul_ps(shift_left_1f_avx512(dc[Q - 1], 0.0f), _mm512_loadu_ps(prof->tp_dd)));
+            __m512 carry = _mm512_fmadd_ps(m_wrap, _mm512_loadu_ps(tp_md),
+                                           _mm512_mul_ps(shift_left_1f_avx512(dc[Q - 1], 0.0f), _mm512_loadu_ps(tp_dd)));
             __m512 d0_new = _mm512_add_ps(dc[0], carry);
             dc[0] = d0_new;
             if (_mm512_cmp_ps_mask(carry, _mm512_mul_ps(d0_new, v_carry_eps), _CMP_GT_OQ) != 0) {
@@ -131,7 +149,7 @@ float ifast_p7_forward_avx512(
                     int32_t q_start = (pass == 0) ? 1 : 0;
                     for (int32_t q = q_start; q < Q; ++q) {
                         size_t off = (size_t)q * 16u;
-                        __m512 add_d = _mm512_mul_ps(carry, _mm512_loadu_ps(prof->tp_dd + off));
+                        __m512 add_d = _mm512_mul_ps(carry, _mm512_loadu_ps(tp_dd + off));
                         __m512 new_d = _mm512_add_ps(dc[q], add_d);
                         __m512 thr = _mm512_mul_ps(new_d, v_carry_eps);
                         __mmask16 mask = _mm512_cmp_ps_mask(add_d, thr, _CMP_GT_OQ);
@@ -149,34 +167,36 @@ float ifast_p7_forward_avx512(
         } else {
             for (int32_t q = 0; q < Q; ++q) {
                 size_t off = (size_t)q * 16u;
-                __m512 m_in = _mm512_mul_ps(v_xB, _mm512_loadu_ps(prof->tp_bm + off));
-                m_in = _mm512_fmadd_ps(prev_m, _mm512_loadu_ps(prof->tp_mm + off), m_in);
-                m_in = _mm512_fmadd_ps(prev_i, _mm512_loadu_ps(prof->tp_im + off), m_in);
-                m_in = _mm512_fmadd_ps(prev_d, _mm512_loadu_ps(prof->tp_dm + off), m_in);
-                __m512 m_val = _mm512_mul_ps(m_in, _mm512_loadu_ps(em + off));
-
                 __m512 cur_mp = mp[q];
                 __m512 cur_ip = ip[q];
-                __m512 i_in = _mm512_mul_ps(cur_mp, _mm512_loadu_ps(prof->tp_mi + off));
-                i_in = _mm512_fmadd_ps(cur_ip, _mm512_loadu_ps(prof->tp_ii + off), i_in);
+                __m512 cur_dp = dp[q];
+
+                __m512 m_in = _mm512_mul_ps(v_xB, _mm512_loadu_ps(tp_bm + off));
+                m_in = _mm512_fmadd_ps(prev_m, _mm512_loadu_ps(tp_mm + off), m_in);
+                m_in = _mm512_fmadd_ps(prev_i, _mm512_loadu_ps(tp_im + off), m_in);
+                m_in = _mm512_fmadd_ps(prev_d, _mm512_loadu_ps(tp_dm + off), m_in);
+                __m512 m_val = _mm512_mul_ps(m_in, _mm512_loadu_ps(em + off));
+
+                __m512 i_in = _mm512_mul_ps(cur_mp, _mm512_loadu_ps(tp_mi + off));
+                i_in = _mm512_fmadd_ps(cur_ip, _mm512_loadu_ps(tp_ii + off), i_in);
                 __m512 i_val = _mm512_mul_ps(i_in, _mm512_loadu_ps(ei + off));
 
                 mc[q] = m_val;
                 ic[q] = i_val;
-                v_esum = _mm512_fmadd_ps(m_val, _mm512_loadu_ps(prof->tp_me + off), v_esum);
+                v_esum = _mm512_fmadd_ps(m_val, _mm512_loadu_ps(tp_me + off), v_esum);
                 v_rsum = _mm512_add_ps(v_rsum, _mm512_add_ps(m_val, i_val));
 
                 prev_m = cur_mp;
                 prev_i = cur_ip;
-                prev_d = dp[q];
+                prev_d = cur_dp;
             }
 
             __m512 d_prev = _mm512_setzero_ps();
             __m512 m_prev_d = shift_left_1f_avx512(mc[Q - 1], 0.0f);
             for (int32_t q = 0; q < Q; ++q) {
                 size_t off = (size_t)q * 16u;
-                __m512 d_val = _mm512_fmadd_ps(m_prev_d, _mm512_loadu_ps(prof->tp_md + off),
-                                               _mm512_mul_ps(d_prev, _mm512_loadu_ps(prof->tp_dd + off)));
+                __m512 d_val = _mm512_fmadd_ps(m_prev_d, _mm512_loadu_ps(tp_md + off),
+                                               _mm512_mul_ps(d_prev, _mm512_loadu_ps(tp_dd + off)));
                 dc[q] = d_val;
                 d_prev = d_val;
                 m_prev_d = mc[q];
@@ -187,7 +207,7 @@ float ifast_p7_forward_avx512(
                 int reached_end = 1;
                 for (int32_t q = 0; q < Q; ++q) {
                     size_t off = (size_t)q * 16u;
-                    __m512 add_d = _mm512_mul_ps(carry, _mm512_loadu_ps(prof->tp_dd + off));
+                    __m512 add_d = _mm512_mul_ps(carry, _mm512_loadu_ps(tp_dd + off));
                     __m512 new_d = _mm512_add_ps(dc[q], add_d);
                     __m512 thr = _mm512_mul_ps(new_d, v_carry_eps);
                     __mmask16 mask = _mm512_cmp_ps_mask(add_d, thr, _CMP_GT_OQ);
@@ -207,10 +227,10 @@ float ifast_p7_forward_avx512(
         float e_sum = _mm512_reduce_add_ps(v_esum) + d_last;
 
         xE = e_sum;
-        xJ = xJ * prof->x_jj + xE * prof->x_ej;
-        xC = xC * prof->x_cc + xE * prof->x_ec;
-        xN = xN * prof->x_nn;
-        xB = xN * prof->x_nb + xJ * prof->x_jb;
+        xJ = xJ * p_jj + xE * p_ej;
+        xC = xC * p_cc + xE * p_ec;
+        xN = xN * p_nn;
+        xB = xN * p_nb + xJ * p_jb;
 
         if (out_m != NULL) {
             for (int32_t q = 0; q < Q; ++q) {

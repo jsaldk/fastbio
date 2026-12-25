@@ -55,7 +55,7 @@ pub fn write_main_output<W: Write>(
         RunMode::CmSearch => "search CM(s) against a sequence database",
         RunMode::CmScan => "search sequence(s) against a CM database",
     };
-    writeln!(w, "# {} :: {} (infernal-fast 0.2.0)", prog, desc_line)?;
+    writeln!(w, "# {} :: {} (infernal-fast 0.3.0)", prog, desc_line)?;
     writeln!(w, "# INFERNAL 1.1.2 compatible clean-room SIMD accelerator")?;
     writeln!(w, "# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -")?;
     match cfg.mode {
@@ -251,7 +251,7 @@ pub fn write_tblout<W: Write>(
         RunMode::CmScan => "SCAN",
     };
     writeln!(w, "#")?;
-    writeln!(w, "# Program:         {} (infernal-fast 0.2.0)", prog)?;
+    writeln!(w, "# Program:         {} (infernal-fast 0.3.0)", prog)?;
     writeln!(w, "# Version:         1.1.2-compatible")?;
     writeln!(w, "# Pipeline mode:   {}", pmode)?;
     match cfg.mode {

@@ -13,7 +13,26 @@ static inline float CM_LOG2_SUM_EXP_S(float a, float b) {
     float hi = (a >= b) ? a : b;
     float diff = fabsf(a - b);
     if (diff >= 24.0f) return hi;
-    return hi + log2f(1.0f + exp2f(-diff));
+    float nx = -diff;
+    float kf = floorf(nx);
+    float f = nx - kf;
+    float p = 0.0018775767f;
+    p = fmaf(p, f, 0.0089893397f);
+    p = fmaf(p, f, 0.055826318f);
+    p = fmaf(p, f, 0.24015362f);
+    p = fmaf(p, f, 0.69315308f);
+    p = fmaf(p, f, 1.0f);
+    int32_t ki = ((int32_t)kf + 127) << 23;
+    float pow2k;
+    memcpy(&pow2k, &ki, sizeof(float));
+    float t = p * pow2k;
+    float z = t / (2.0f + t);
+    float z2 = z * z;
+    float lp = 1.0f / 7.0f;
+    lp = fmaf(lp, z2, 1.0f / 5.0f);
+    lp = fmaf(lp, z2, 1.0f / 3.0f);
+    lp = fmaf(lp, z2, 1.0f);
+    return hi + 2.8853900817779268f * z * lp;
 }
 
 #define CM_ST_D   0
@@ -38,6 +57,7 @@ static void cm_dp_cyk_impl(
     const int32_t M = cm->m;
     const float root_scale = cm->root_scale;
     const float el_self = cm->el_selfsc;
+    const ifast_row_band_t* __restrict__ rows = bands->rows;
 
     for (int32_t v = M - 1; v >= 0; --v) {
         const int32_t jmin = bands->jmin[v];
@@ -49,7 +69,7 @@ static void cm_dp_cyk_impl(
 
         if (st == CM_ST_E) {
             for (int32_t j = jmin; j <= jmax; ++j) {
-                ifast_row_band_t rb = bands->rows[v_base + (uint32_t)(j - jmin)];
+                ifast_row_band_t rb = rows[v_base + (uint32_t)(j - jmin)];
                 if (rb.dlo <= rb.dhi) {
                     alpha[rb.off] = 0.0f;
                 }
@@ -72,9 +92,9 @@ static void cm_dp_cyk_impl(
             int32_t j1 = (jmax < r_jmax) ? jmax : r_jmax;
 
             for (int32_t j = j0; j <= j1; ++j) {
-                ifast_row_band_t dst = bands->rows[v_base + (uint32_t)(j - jmin)];
+                ifast_row_band_t dst = rows[v_base + (uint32_t)(j - jmin)];
                 if (dst.dlo > dst.dhi) continue;
-                ifast_row_band_t r_row = bands->rows[r_base + (uint32_t)(j - r_jmin)];
+                ifast_row_band_t r_row = rows[r_base + (uint32_t)(j - r_jmin)];
                 if (r_row.dlo > r_row.dhi) continue;
 
                 const int32_t dlo = (int32_t)dst.dlo;
@@ -95,7 +115,7 @@ static void cm_dp_cyk_impl(
                     float r_val = r_ptr[k - r_dlo];
                     if (r_val <= CM_NEG_INF * 0.5f) continue;
                     int32_t jl = j - k;
-                    ifast_row_band_t l_row = bands->rows[l_base + (uint32_t)(jl - l_jmin)];
+                    ifast_row_band_t l_row = rows[l_base + (uint32_t)(jl - l_jmin)];
                     if (l_row.dlo > l_row.dhi) continue;
                     int32_t l_dlo = (int32_t)l_row.dlo;
                     int32_t l_dhi = (int32_t)l_row.dhi;
@@ -293,6 +313,7 @@ static void cm_dp_inside_impl(
     const int32_t M = cm->m;
     const float root_scale = cm->root_scale;
     const float el_self = cm->el_selfsc;
+    const ifast_row_band_t* __restrict__ rows = bands->rows;
 
     for (int32_t v = M - 1; v >= 0; --v) {
         const int32_t jmin = bands->jmin[v];
@@ -304,7 +325,7 @@ static void cm_dp_inside_impl(
 
         if (st == CM_ST_E) {
             for (int32_t j = jmin; j <= jmax; ++j) {
-                ifast_row_band_t rb = bands->rows[v_base + (uint32_t)(j - jmin)];
+                ifast_row_band_t rb = rows[v_base + (uint32_t)(j - jmin)];
                 if (rb.dlo <= rb.dhi) {
                     alpha[rb.off] = 0.0f;
                 }
@@ -327,9 +348,9 @@ static void cm_dp_inside_impl(
             int32_t j1 = (jmax < r_jmax) ? jmax : r_jmax;
 
             for (int32_t j = j0; j <= j1; ++j) {
-                ifast_row_band_t dst = bands->rows[v_base + (uint32_t)(j - jmin)];
+                ifast_row_band_t dst = rows[v_base + (uint32_t)(j - jmin)];
                 if (dst.dlo > dst.dhi) continue;
-                ifast_row_band_t r_row = bands->rows[r_base + (uint32_t)(j - r_jmin)];
+                ifast_row_band_t r_row = rows[r_base + (uint32_t)(j - r_jmin)];
                 if (r_row.dlo > r_row.dhi) continue;
 
                 const int32_t dlo = (int32_t)dst.dlo;
@@ -350,7 +371,7 @@ static void cm_dp_inside_impl(
                     float r_val = r_ptr[k - r_dlo];
                     if (r_val <= CM_NEG_INF * 0.5f) continue;
                     int32_t jl = j - k;
-                    ifast_row_band_t l_row = bands->rows[l_base + (uint32_t)(jl - l_jmin)];
+                    ifast_row_band_t l_row = rows[l_base + (uint32_t)(jl - l_jmin)];
                     if (l_row.dlo > l_row.dhi) continue;
                     int32_t l_dlo = (int32_t)l_row.dlo;
                     int32_t l_dhi = (int32_t)l_row.dhi;
