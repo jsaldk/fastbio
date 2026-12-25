@@ -1,6 +1,6 @@
 # seqkit-fast
 
-`seqkit-fast` v0.1.0 is a clean-room Rust + C11 SIMD (AVX-512BW / AVX2 / scalar runtime dispatch) + `zlib-rs` drop-in accelerated replacement for SeqKit `v2.8.0` covering the 16 highest-impact FASTA/FASTQ subcommands.
+`seqkit-fast` v0.2.0 is a clean-room Rust + C11 SIMD (AVX-512BW / AVX2 / scalar runtime dispatch) + `zlib-rs` drop-in accelerated replacement for SeqKit `v2.8.0` covering the 16 highest-impact FASTA/FASTQ subcommands.
 
 ## Highlights
 
@@ -68,6 +68,44 @@ Datasets:
 | `fq2fa` (1M FASTQ) | `0.58s -> 0.38s` | **1.5x** | `19.0 MB -> 5.0 MB` | exact |
 | `grep -f` 50K IDs (1M FASTQ) | `0.53s -> 0.42s` | **1.3x** | `52.0 MB -> 11.0 MB` | exact |
 | `seq -r -p` E2E (1M `.fq.gz -> .fq.gz`) | `13.75s -> 11.45s` | **1.2x** | `23.0 MB -> 8.0 MB` | exact |
+
+## v0.1.0 -> v0.2.0 Improvements (CPU)
+
+Measured on Linux x86_64 (AMD EPYC 7452, AVX2), warm local storage, median of 3 runs comparing `seqkit-fast` `v0.1.0` vs `v0.2.0` on identical 1M x 150 bp FASTQ (`313 MB` plain, `133 MB` `.fq.gz`), 50K IDs, 200K x 600 bp DNA FASTA (`119 MB`), and 50K-interval BED inputs. Every workload verified byte-exact (`cmp -s`, or `gzip -dc` for `.fq.gz`) vs `v0.1.0` and `-j 1 == -j 16`.
+
+Key changes in `v0.2.0`:
+- **Fast safe chunk boundary scanning (`fastx.rs`):** O(1) jump to `1 MB` target boundary with `memmem` `\n@` / `\n>` search and 2-record validation for FASTQ (sequential fallback on ambiguity); workers still validate every record strictly.
+- **Buffer recycling (`pipeline.rs`, `stats.rs`, `rmdup.rs`):** bounded free-list channels reuse `1 MB` raw chunk and output buffers across reader, workers, and writer.
+- **Zero-reparse `rmdup` + identity hashing + SIMD RNA check (`rmdup.rs`):** pre-hashed 128-bit XXH3 `HashSet`, `memchr2` `'U'`/`'u'` scan, and direct span copying for FASTQ.
+- **Thread-local 4-way quality histogram (`stats.rs`):** eliminates per-read histogram zeroing and store-to-load stalls on repeated quality bytes.
+- **Precomputed `memmem::Finder` (`grep.rs`) and allocation-free `itoa` formatting (`subseq.rs`).**
+- **2x unrolled AVX-512BW GC/gap counting (`seq_simd_avx512.c`):** unaligned `_mm512_loadu_si512` only.
+
+| Workload | Threads | `v0.1.0 -> v0.2.0` | Speedup | Peak RSS (`v0.1.0 -> v0.2.0`) | Parity |
+| :--- | ---: | :--- | ---: | :--- | :---: |
+| `rmdup -s --quiet` (1M FASTQ) | `-j 1` | `0.440s -> 0.250s` | **1.76x** | `8.0 MB -> 10.0 MB` | exact |
+| `rmdup -s --quiet` (1M FASTQ) | `-j 16` | `0.200s -> 0.120s` | **1.67x** | `33.5 MB -> 16.0 MB` | exact |
+| `grep -s -p` motif (1M FASTQ) | `-j 8` | `0.200s -> 0.120s` | **1.67x** | `6.0 MB -> 9.0 MB` | exact |
+| `grep -s -p` motif (1M FASTQ) | `-j 16` | `0.170s -> 0.110s` | **1.55x** | `6.0 MB -> 9.0 MB` | exact |
+| `grep -s -p` motif (1M FASTQ) | `-j 1` | `0.310s -> 0.210s` | **1.48x** | `5.0 MB -> 6.0 MB` | exact |
+| `seq -r -p` (1M FASTQ) | `-j 16` | `0.160s -> 0.110s` | **1.45x** | `19.8 MB -> 30.0 MB` | exact |
+| `fq2fa` (1M FASTQ) | `-j 16` | `0.160s -> 0.110s` | **1.45x** | `11.6 MB -> 14.0 MB` | exact |
+| `fq2fa` (1M FASTQ) | `-j 8` | `0.170s -> 0.120s` | **1.42x** | `5.0 MB -> 10.0 MB` | exact |
+| `subseq -r 10:120` (1M FASTQ) | `-j 8` | `0.170s -> 0.120s` | **1.42x** | `11.7 MB -> 12.0 MB` | exact |
+| `grep -f` 50K IDs (1M FASTQ) | `-j 1` | `0.220s -> 0.160s` | **1.38x** | `11.0 MB -> 12.0 MB` | exact |
+| `rmdup -s --quiet` (1M FASTQ) | `-j 8` | `0.180s -> 0.130s` | **1.38x** | `12.0 MB -> 15.0 MB` | exact |
+| `fq2fa` (1M FASTQ) | `-j 1` | `0.160s -> 0.120s` | **1.33x** | `5.0 MB -> 6.0 MB` | exact |
+| `stats -a -T` (1M FASTQ) | `-j 8` | `0.160s -> 0.120s` | **1.33x** | `7.0 MB -> 8.0 MB` | exact |
+| `seq -r -p` (1M FASTQ) | `-j 8` | `0.170s -> 0.130s` | **1.31x** | `10.8 MB -> 19.0 MB` | exact |
+| `stats -a -T` (1M FASTQ) | `-j 16` | `0.170s -> 0.130s` | **1.31x** | `7.0 MB -> 9.0 MB` | exact |
+| `grep -f` 50K IDs (1M FASTQ) | `-j 16` | `0.180s -> 0.140s` | **1.29x** | `11.0 MB -> 13.0 MB` | exact |
+| `subseq --bed` 50K (200K FASTA) | `-j 1` | `0.100s -> 0.080s` | **1.25x** | `20.0 MB -> 20.0 MB` | exact |
+| `seq -r -p` (1M FASTQ) | `-j 1` | `0.290s -> 0.250s` | **1.16x** | `5.0 MB -> 7.0 MB` | exact |
+| `stats -a -T` (1M FASTQ) | `-j 1` | `0.360s -> 0.320s` | **1.12x** | `5.0 MB -> 6.0 MB` | exact |
+| `seq -r -p` E2E (1M `.fq.gz -> .fq.gz`) | `-j 8` | `1.090s -> 1.060s` | **1.03x** | `28.4 MB -> 44.5 MB` | exact |
+| `stats -a -T` (1M `.fq.gz`) | `-j 16` | `1.050s -> 1.020s` | **1.03x** | `5.0 MB -> 7.0 MB` | exact |
+| `seq -r -p` E2E (1M `.fq.gz -> .fq.gz`) | `-j 1` | `7.740s -> 7.680s` | **1.01x** | `8.0 MB -> 10.0 MB` | exact |
+| `seq -r -p` E2E (1M `.fq.gz -> .fq.gz`) | `-j 16` | `1.070s -> 1.070s` | **1.00x** | `55.5 MB -> 69.4 MB` | exact |
 
 ## Building from Source
 

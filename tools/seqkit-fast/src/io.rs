@@ -79,7 +79,7 @@ pub fn compress_gzip_member(data: &[u8], level: i32) -> Result<Vec<u8>, String> 
 
 pub enum OutputWriter {
     Plain(BufWriter<Box<dyn Write + Send>>),
-    Gzip(GzEncoder<BufWriter<Box<dyn Write + Send>>>),
+    Gzip(Box<GzEncoder<BufWriter<Box<dyn Write + Send>>>>),
 }
 
 impl OutputWriter {
@@ -92,10 +92,10 @@ impl OutputWriter {
         };
         let bw = BufWriter::with_capacity(IO_BUF_SIZE, sink);
         if path != "-" && is_gzip_path(path) {
-            Ok(OutputWriter::Gzip(GzEncoder::new(
+            Ok(OutputWriter::Gzip(Box::new(GzEncoder::new(
                 bw,
                 compression_level(compress_level),
-            )))
+            ))))
         } else {
             Ok(OutputWriter::Plain(bw))
         }

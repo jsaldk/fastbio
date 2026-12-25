@@ -36,8 +36,8 @@ Flags:\n\
 enum Matcher {
     ExactSet(FxHashSet<Vec<u8>>),
     SeqSingle {
-        fwd: Vec<u8>,
-        rc: Option<Vec<u8>>,
+        fwd: Box<memmem::Finder<'static>>,
+        rc: Option<Box<memmem::Finder<'static>>>,
     },
     SeqAc(AhoCorasick),
     SeqMismatch {
@@ -187,11 +187,11 @@ fn record_matches(st: &GrepState, name: &[u8], seq: &[u8], tmp: &mut Vec<u8>) ->
 
     match &st.matcher {
         Matcher::SeqSingle { fwd, rc } => {
-            if memmem::find(hay, fwd).is_some() {
+            if fwd.find(hay).is_some() {
                 return true;
             }
             if let Some(ref r) = rc {
-                if memmem::find(hay, r).is_some() {
+                if r.find(hay).is_some() {
                     return true;
                 }
             }
@@ -356,7 +356,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
             } else {
                 None
             };
-            Matcher::SeqSingle { fwd, rc }
+            Matcher::SeqSingle {
+                fwd: Box::new(memmem::Finder::new(&fwd).into_owned()),
+                rc: rc.map(|r| Box::new(memmem::Finder::new(&r).into_owned())),
+            }
         } else {
             let ac = AhoCorasickBuilder::new()
                 .build(&exact_pats)

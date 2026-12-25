@@ -35,14 +35,16 @@ where
     let mut raw_out = OutputWriter::create_raw(out_path)?;
 
     if threads <= 1 {
-        let mut out_buf = Vec::with_capacity(512 * 1024);
+        let mut out_buf = Vec::with_capacity(1024 * 1024);
+        let mut raw_buf = Vec::with_capacity(1024 * 1024);
         let mut wrote_any = false;
         for path in files {
             let reader = open_input(path)?;
             let mut cr = FastxChunkReader::new(reader);
-            while let Some(chunk) = cr.next_chunk()? {
+            while let Some(chunk) = cr.next_chunk_reuse(raw_buf)? {
                 out_buf.clear();
                 process_chunk(state, &chunk, &mut out_buf)?;
+                raw_buf = chunk.data;
                 if !out_buf.is_empty() {
                     if gz_out {
                         let gz = compress_gzip_member(&out_buf, compress_level)?;
@@ -53,6 +55,7 @@ where
                     wrote_any = true;
                 }
             }
+            raw_buf = Vec::with_capacity(1024 * 1024);
         }
         if gz_out && !wrote_any {
             let gz = compress_gzip_member(&[], compress_level)?;
@@ -66,7 +69,9 @@ where
     let cancel = AtomicBool::new(false);
     let first_err: Mutex<Option<String>> = Mutex::new(None);
     let (tx_work, rx_work) = bounded::<RawChunk>(cap);
+    let (tx_raw_free, rx_raw_free) = bounded::<Vec<u8>>(cap + threads + 2);
     let (tx_out, rx_out) = bounded::<(u64, Vec<u8>)>(cap);
+    let (tx_out_free, rx_out_free) = bounded::<Vec<u8>>(cap + threads + 2);
     let mut wrote_any = false;
 
     std::thread::scope(|s| {
@@ -92,7 +97,8 @@ where
                     if cancel_r.load(Ordering::Relaxed) {
                         break 'files;
                     }
-                    match cr.next_chunk() {
+                    let reuse = rx_raw_free.try_recv().unwrap_or_else(|_| Vec::with_capacity(1024 * 1024));
+                    match cr.next_chunk_reuse(reuse) {
                         Ok(Some(mut chunk)) => {
                             chunk.id = global_id;
                             global_id += 1;
@@ -111,21 +117,26 @@ where
             // _tx dropped here unconditionally
         });
 
-        // Worker threads own clones of rx_work and tx_out; originals dropped immediately after spawn.
+        // Worker threads own clones of rx_work, tx_out, tx_raw_free, rx_out_free.
         for _ in 0..threads {
             let rx_w = rx_work.clone();
             let tx_o = tx_out.clone();
+            let tx_rf = tx_raw_free.clone();
+            let rx_of = rx_out_free.clone();
             let cancel_w = &cancel;
             let err_w = &first_err;
             let proc_ref = &process_chunk;
             s.spawn(move || {
-                let mut scratch_out = Vec::with_capacity(512 * 1024);
+                let mut scratch_out = Vec::with_capacity(1024 * 1024);
                 while let Ok(chunk) = rx_w.recv() {
                     if cancel_w.load(Ordering::Relaxed) {
+                        let _ = tx_rf.try_send(chunk.data);
                         break;
                     }
                     scratch_out.clear();
-                    if let Err(e) = proc_ref(state, &chunk, &mut scratch_out) {
+                    let res = proc_ref(state, &chunk, &mut scratch_out);
+                    let _ = tx_rf.try_send(chunk.data);
+                    if let Err(e) = res {
                         set_err(cancel_w, err_w, e);
                         break;
                     }
@@ -138,7 +149,8 @@ where
                             }
                         }
                     } else {
-                        std::mem::replace(&mut scratch_out, Vec::with_capacity(512 * 1024))
+                        let next_buf = rx_of.try_recv().unwrap_or_else(|_| Vec::with_capacity(1024 * 1024));
+                        std::mem::replace(&mut scratch_out, next_buf)
                     };
                     if tx_o.send((chunk.id, payload)).is_err() {
                         break;
@@ -149,6 +161,7 @@ where
         }
         drop(rx_work);
         drop(tx_out);
+        drop(tx_raw_free);
 
         // Writer runs on caller thread inside scope, owns rx_out.
         let mut next_id: u64 = 0;
@@ -165,6 +178,9 @@ where
                     }
                     wrote_any = true;
                 }
+                if !gz_out {
+                    let _ = tx_out_free.try_send(payload);
+                }
                 next_id += 1;
                 while let Some(buf) = pending.remove(&next_id) {
                     if !buf.is_empty() {
@@ -174,6 +190,9 @@ where
                         }
                         wrote_any = true;
                     }
+                    if !gz_out {
+                        let _ = tx_out_free.try_send(buf);
+                    }
                     next_id += 1;
                 }
             } else {
@@ -182,6 +201,7 @@ where
         }
         // Drop rx_out explicitly BEFORE scope joins workers, unblocking any blocked tx_out.send()
         drop(rx_out);
+        drop(tx_out_free);
     });
 
     if let Some(err) = first_err.into_inner().unwrap() {

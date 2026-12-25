@@ -31,7 +31,7 @@ struct IntervalFeat {
     start1: usize, // 1-based inclusive
     end1: usize,   // 1-based inclusive
     strand: char,  // '+' or '-'
-    name: String,
+    name: Vec<u8>,
 }
 
 fn parse_bed(path: &str, chr_filter: &Option<FxHashSet<String>>) -> Result<Vec<IntervalFeat>, String> {
@@ -43,24 +43,24 @@ fn parse_bed(path: &str, chr_filter: &Option<FxHashSet<String>>) -> Result<Vec<I
         if t.is_empty() || t.starts_with('#') || t.starts_with("track") || t.starts_with("browser") {
             continue;
         }
-        let cols: Vec<&str> = t.split('\t').collect();
-        if cols.len() < 3 {
-            continue;
-        }
-        let chr = cols[0];
+        let mut it = t.split('\t');
+        let Some(chr) = it.next() else { continue };
+        let Some(s_str) = it.next() else { continue };
+        let Some(e_str) = it.next() else { continue };
         if let Some(ref cf) = chr_filter {
             if !cf.contains(&chr.to_lowercase()) {
                 continue;
             }
         }
-        let s0: usize = cols[1]
+        let s0: usize = s_str
             .parse()
-            .map_err(|_| format!("invalid BED start: {}", cols[1]))?;
-        let e1: usize = cols[2]
+            .map_err(|_| format!("invalid BED start: {}", s_str))?;
+        let e1: usize = e_str
             .parse()
-            .map_err(|_| format!("invalid BED end: {}", cols[2]))?;
-        let name = if cols.len() >= 4 { cols[3].to_string() } else { String::new() };
-        let strand = if cols.len() >= 6 && cols[5] == "-" { '-' } else { '+' };
+            .map_err(|_| format!("invalid BED end: {}", e_str))?;
+        let name = it.next().map(|s| s.as_bytes().to_vec()).unwrap_or_default();
+        let _score = it.next();
+        let strand = if it.next() == Some("-") { '-' } else { '+' };
         feats.push(IntervalFeat {
             chr: chr.as_bytes().to_vec(),
             start1: s0 + 1,
@@ -122,7 +122,7 @@ fn parse_gtf(
             .parse()
             .map_err(|_| format!("invalid GTF end: {}", cols[4]))?;
         let strand = if cols[6] == "-" { '-' } else { '+' };
-        let name = extract_gtf_tag(cols[8], tag);
+        let name = extract_gtf_tag(cols[8], tag).into_bytes();
         feats.push(IntervalFeat {
             chr: chr.as_bytes().to_vec(),
             start1: s1,
@@ -134,17 +134,24 @@ fn parse_gtf(
     Ok(feats)
 }
 
-fn extract_interval(
+#[inline]
+fn write_interval_reuse(
+    out_buf: &mut Vec<u8>,
     seq: &[u8],
     qual: Option<&[u8]>,
     feat: &IntervalFeat,
     up: usize,
     down: usize,
     only_flank: bool,
-) -> Option<(String, Vec<u8>, Option<Vec<u8>>)> {
+    line_width: usize,
+    hdr_buf: &mut Vec<u8>,
+    seq_buf: &mut Vec<u8>,
+    qual_buf: &mut Vec<u8>,
+    ibuf: &mut itoa::Buffer,
+) {
     let len = seq.len();
     if len == 0 || feat.start1 == 0 || feat.start1 > feat.end1 {
-        return None;
+        return;
     }
     let s1 = feat.start1 as i64;
     let e1 = feat.end1 as i64;
@@ -152,60 +159,79 @@ fn extract_interval(
     let u = up as i64;
     let d = down as i64;
 
-    let (r_start, r_end, suffix) = if only_flank {
+    let (r_start, r_end, suf_tag, suf_val) = if only_flank {
         if up > 0 && down > 0 {
-            return None;
+            return;
         }
         if up > 0 {
             if feat.strand == '+' {
-                ((s1 - u).max(1), (s1 - 1).min(l), format!("_usf:{}", up))
+                ((s1 - u).max(1), (s1 - 1).min(l), b"_usf:".as_slice(), up)
             } else {
-                ((e1 + 1).max(1), (e1 + u).min(l), format!("_usf:{}", up))
+                ((e1 + 1).max(1), (e1 + u).min(l), b"_usf:".as_slice(), up)
             }
         } else if down > 0 {
             if feat.strand == '+' {
-                ((e1 + 1).max(1), (e1 + d).min(l), format!("_dsf:{}", down))
+                ((e1 + 1).max(1), (e1 + d).min(l), b"_dsf:".as_slice(), down)
             } else {
-                ((s1 - d).max(1), (s1 - 1).min(l), format!("_dsf:{}", down))
+                ((s1 - d).max(1), (s1 - 1).min(l), b"_dsf:".as_slice(), down)
             }
         } else {
-            (s1.max(1), e1.min(l), String::new())
+            (s1.max(1), e1.min(l), b"".as_slice(), 0)
         }
+    } else if feat.strand == '+' {
+        ((s1 - u).max(1), (e1 + d).min(l), b"".as_slice(), 0)
     } else {
-        let mut suf = String::new();
-        if up > 0 {
-            suf.push_str(&format!("_us:{}", up));
-        }
-        if down > 0 {
-            suf.push_str(&format!("_ds:{}", down));
-        }
-        if feat.strand == '+' {
-            ((s1 - u).max(1), (e1 + d).min(l), suf)
-        } else {
-            ((s1 - d).max(1), (e1 + u).min(l), suf)
-        }
+        ((s1 - d).max(1), (e1 + u).min(l), b"".as_slice(), 0)
     };
 
     if r_start > r_end || r_start > l || r_end < 1 {
-        return None;
+        return;
     }
     let lo = (r_start - 1) as usize;
     let hi = r_end as usize;
-    let mut sub_seq = seq[lo..hi].to_vec();
-    let mut sub_qual = qual.map(|q| q[lo..hi].to_vec());
+
+    let sub_seq: &[u8];
+    let sub_qual: Option<&[u8]>;
     if feat.strand == '-' {
-        revcomp_inplace(&mut sub_seq, false);
-        if let Some(ref mut sq) = sub_qual {
-            reverse_inplace(sq);
-        }
+        seq_buf.clear();
+        seq_buf.extend_from_slice(&seq[lo..hi]);
+        revcomp_inplace(seq_buf, false);
+        sub_seq = seq_buf.as_slice();
+        sub_qual = qual.map(|q| {
+            qual_buf.clear();
+            qual_buf.extend_from_slice(&q[lo..hi]);
+            reverse_inplace(qual_buf);
+            qual_buf.as_slice()
+        });
+    } else {
+        sub_seq = &seq[lo..hi];
+        sub_qual = qual.map(|q| &q[lo..hi]);
     }
 
-    let chr_str = String::from_utf8_lossy(&feat.chr);
-    let hdr = format!(
-        "{}_{}-{}:{}{} {}",
-        chr_str, feat.start1, feat.end1, feat.strand, suffix, feat.name
-    );
-    Some((hdr, sub_seq, sub_qual))
+    hdr_buf.clear();
+    hdr_buf.extend_from_slice(&feat.chr);
+    hdr_buf.push(b'_');
+    hdr_buf.extend_from_slice(ibuf.format(feat.start1).as_bytes());
+    hdr_buf.push(b'-');
+    hdr_buf.extend_from_slice(ibuf.format(feat.end1).as_bytes());
+    hdr_buf.push(b':');
+    hdr_buf.push(feat.strand as u8);
+    if !suf_tag.is_empty() {
+        hdr_buf.extend_from_slice(suf_tag);
+        hdr_buf.extend_from_slice(ibuf.format(suf_val).as_bytes());
+    } else {
+        if up > 0 {
+            hdr_buf.extend_from_slice(b"_us:");
+            hdr_buf.extend_from_slice(ibuf.format(up).as_bytes());
+        }
+        if down > 0 {
+            hdr_buf.extend_from_slice(b"_ds:");
+            hdr_buf.extend_from_slice(ibuf.format(down).as_bytes());
+        }
+    }
+    hdr_buf.push(b' ');
+    hdr_buf.extend_from_slice(&feat.name);
+    write_record(out_buf, hdr_buf, sub_seq, sub_qual, line_width);
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
@@ -284,6 +310,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             |st, chunk, out| {
                 let mut scratch = Vec::new();
                 let mut hdr_buf = Vec::new();
+                let mut ibuf = itoa::Buffer::new();
                 for_each_record_in_chunk(chunk, &mut scratch, |rec| {
                     let id = st.id_parser.parse_id(rec.name);
                     if let Some(ref cf) = st.chr_filter {
@@ -295,7 +322,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
                         let name: &[u8] = if st.chr_filter.is_some() {
                             hdr_buf.clear();
                             hdr_buf.extend_from_slice(id);
-                            hdr_buf.extend_from_slice(format!("_{}-{} ", st.s, st.e).as_bytes());
+                            hdr_buf.push(b'_');
+                            hdr_buf.extend_from_slice(ibuf.format(st.s).as_bytes());
+                            hdr_buf.push(b'-');
+                            hdr_buf.extend_from_slice(ibuf.format(st.e).as_bytes());
+                            hdr_buf.push(b' ');
                             hdr_buf.extend_from_slice(id);
                             &hdr_buf
                         } else {
@@ -341,14 +372,22 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     let name: &[u8] = if st.chr_filter.is_some() {
                         hdr_buf.clear();
                         hdr_buf.extend_from_slice(id);
-                        hdr_buf.extend_from_slice(format!("_{}-{} ", lo + 1, hi).as_bytes());
+                        hdr_buf.push(b'_');
+                        hdr_buf.extend_from_slice(ibuf.format(lo + 1).as_bytes());
+                        hdr_buf.push(b'-');
+                        hdr_buf.extend_from_slice(ibuf.format(hi).as_bytes());
+                        hdr_buf.push(b' ');
                         hdr_buf.extend_from_slice(id);
                         &hdr_buf
                     } else if st.region_coord {
                         let (id, desc) = st.id_parser.split_id_desc(rec.name);
                         hdr_buf.clear();
                         hdr_buf.extend_from_slice(id);
-                        hdr_buf.extend_from_slice(format!(":{}-{} ", lo + 1, hi).as_bytes());
+                        hdr_buf.push(b':');
+                        hdr_buf.extend_from_slice(ibuf.format(lo + 1).as_bytes());
+                        hdr_buf.push(b'-');
+                        hdr_buf.extend_from_slice(ibuf.format(hi).as_bytes());
+                        hdr_buf.push(b' ');
                         hdr_buf.extend_from_slice(desc);
                         &hdr_buf
                     } else {
@@ -390,7 +429,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
 
     let mut out = OutputWriter::create(&parsed.global.out_file, parsed.global.compress_level)?;
-    let mut out_buf = Vec::with_capacity(256 * 1024);
+    let mut out_buf = Vec::with_capacity(512 * 1024);
+    let mut hdr_buf = Vec::with_capacity(128);
+    let mut seq_buf = Vec::with_capacity(1024);
+    let mut qual_buf = Vec::with_capacity(1024);
+    let mut ibuf = itoa::Buffer::new();
 
     for path in &files {
         let reader = open_input(path)?;
@@ -398,20 +441,23 @@ pub fn run(args: &[String]) -> Result<(), String> {
             let id = id_parser.parse_id(rec.name);
             if let Some(indices) = by_chr.get(id) {
                 for &idx in indices {
-                    if let Some((hdr, sub_seq, sub_qual)) =
-                        extract_interval(rec.seq, rec.qual, &feats[idx], up, down, only_flank)
-                    {
-                        write_record(
-                            &mut out_buf,
-                            hdr.as_bytes(),
-                            &sub_seq,
-                            sub_qual.as_deref(),
-                            line_width,
-                        );
-                        if out_buf.len() >= 256 * 1024 {
-                            out.write_all(&out_buf)?;
-                            out_buf.clear();
-                        }
+                    write_interval_reuse(
+                        &mut out_buf,
+                        rec.seq,
+                        rec.qual,
+                        &feats[idx],
+                        up,
+                        down,
+                        only_flank,
+                        line_width,
+                        &mut hdr_buf,
+                        &mut seq_buf,
+                        &mut qual_buf,
+                        &mut ibuf,
+                    );
+                    if out_buf.len() >= 256 * 1024 {
+                        out.write_all(&out_buf)?;
+                        out_buf.clear();
                     }
                 }
             }

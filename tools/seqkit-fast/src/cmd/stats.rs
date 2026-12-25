@@ -2,7 +2,7 @@ use crate::cli::{parse_args, ArgKind, FlagSpec};
 use crate::fastx::{for_each_record_in_chunk, FastxChunkReader, Format};
 use crate::io::{open_input, OutputWriter};
 use crate::seq_util::{avg_qual_from_hist, fq_encoding_offset, guess_seq_type, SeqType};
-use crate::simd::{count_gc_gap_default, qual_hist_256};
+use crate::simd::count_gc_gap_default;
 use crossbeam_channel::bounded;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -176,7 +176,7 @@ fn compute_quartiles_and_nx(
     }
 
     let q2 = median_range(&pairs, 0, num_seqs);
-    let (q1, q3) = if num_seqs % 2 == 0 {
+    let (q1, q3) = if num_seqs.is_multiple_of(2) {
         (
             median_range(&pairs, 0, num_seqs / 2),
             median_range(&pairs, num_seqs / 2, num_seqs),
@@ -220,16 +220,59 @@ fn compute_quartiles_and_nx(
     (q1, q2, q3, n50, n50_num, extra_vals)
 }
 
+struct QualHist4 {
+    h0: [u64; 256],
+    h1: [u64; 256],
+    h2: [u64; 256],
+    h3: [u64; 256],
+}
+
+impl QualHist4 {
+    fn new() -> Self {
+        Self {
+            h0: [0u64; 256],
+            h1: [0u64; 256],
+            h2: [0u64; 256],
+            h3: [0u64; 256],
+        }
+    }
+
+    #[inline]
+    fn add(&mut self, qual: &[u8]) {
+        let mut i = 0;
+        let len = qual.len();
+        while i + 4 <= len {
+            self.h0[qual[i] as usize] += 1;
+            self.h1[qual[i + 1] as usize] += 1;
+            self.h2[qual[i + 2] as usize] += 1;
+            self.h3[qual[i + 3] as usize] += 1;
+            i += 4;
+        }
+        while i < len {
+            self.h0[qual[i] as usize] += 1;
+            i += 1;
+        }
+    }
+
+    fn flush_into(&self, dst: &mut [u64; 256]) {
+        for (k, d) in dst.iter_mut().enumerate() {
+            *d += self.h0[k] + self.h1[k] + self.h2[k] + self.h3[k];
+        }
+    }
+}
+
 fn process_chunk_stats(
     chunk: &crate::fastx::RawChunk,
     cfg: &StatsCfg,
     scratch: &mut Vec<u8>,
+    qhist: &mut QualHist4,
     acc: &mut PartialStats,
 ) -> Result<(), String> {
     if acc.format.is_none() {
         acc.format = Some(chunk.format);
     }
     let need_all = cfg.all || !cfg.extra_n.is_empty();
+    let is_fastq = chunk.format == Format::Fastq;
     for_each_record_in_chunk(chunk, scratch, |rec| {
         let len = rec.seq.len() as u64;
         if acc.seq_type.is_none() {
@@ -268,8 +311,10 @@ fn process_chunk_stats(
                 }
                 acc.sum_gap += g;
             }
-            if let Some(q) = rec.qual {
-                qual_hist_256(q, &mut acc.qual_hist);
+            if is_fastq {
+                if let Some(q) = rec.qual {
+                    qhist.add(q);
+                }
             }
         }
         Ok(())
@@ -294,12 +339,17 @@ fn stat_one_file(path: &str, cfg: &StatsCfg, threads: usize) -> Result<FileStats
 
     if threads <= 1 {
         let mut scratch = Vec::new();
-        while let Some(chunk) = cr.next_chunk()? {
-            process_chunk_stats(&chunk, cfg, &mut scratch, &mut total)?;
+        let mut raw_buf = Vec::with_capacity(1024 * 1024);
+        let mut qhist = QualHist4::new();
+        while let Some(chunk) = cr.next_chunk_reuse(raw_buf)? {
+            process_chunk_stats(&chunk, cfg, &mut scratch, &mut qhist, &mut total)?;
+            raw_buf = chunk.data;
         }
+        qhist.flush_into(&mut total.qual_hist);
     } else {
         let cap = (threads * 2).max(4);
         let (tx, rx) = bounded(cap);
+        let (tx_free, rx_free) = bounded::<Vec<u8>>(cap + threads + 2);
         let cancel = AtomicBool::new(false);
         let first_err: Mutex<Option<String>> = Mutex::new(None);
         let partials: Mutex<Vec<(u64, PartialStats)>> = Mutex::new(Vec::new());
@@ -323,7 +373,8 @@ fn stat_one_file(path: &str, cfg: &StatsCfg, threads: usize) -> Result<FileStats
                     if cancel_r.load(Ordering::Relaxed) {
                         break;
                     }
-                    match cr.next_chunk() {
+                    let reuse = rx_free.try_recv().unwrap_or_else(|_| Vec::with_capacity(1024 * 1024));
+                    match cr.next_chunk_reuse(reuse) {
                         Ok(Some(chunk)) => {
                             if _tx.send(chunk).is_err() {
                                 break;
@@ -340,29 +391,36 @@ fn stat_one_file(path: &str, cfg: &StatsCfg, threads: usize) -> Result<FileStats
 
             for _ in 0..threads {
                 let rx_w = rx.clone();
+                let tx_f = tx_free.clone();
                 let cancel_w = &cancel;
                 let set_err_w = &set_err;
                 let partials_ref = &partials;
                 s.spawn(move || {
                     let mut scratch = Vec::new();
                     let mut local = PartialStats::new();
+                    let mut qhist = QualHist4::new();
                     let mut first_id = u64::MAX;
                     while let Ok(chunk) = rx_w.recv() {
                         if cancel_w.load(Ordering::Relaxed) {
+                            let _ = tx_f.try_send(chunk.data);
                             break;
                         }
                         if chunk.id < first_id {
                             first_id = chunk.id;
                         }
-                        if let Err(e) = process_chunk_stats(&chunk, cfg, &mut scratch, &mut local) {
+                        let res = process_chunk_stats(&chunk, cfg, &mut scratch, &mut qhist, &mut local);
+                        let _ = tx_f.try_send(chunk.data);
+                        if let Err(e) = res {
                             set_err_w(e);
                             break;
                         }
                     }
+                    qhist.flush_into(&mut local.qual_hist);
                     partials_ref.lock().unwrap().push((first_id, local));
                 });
             }
             drop(rx);
+            drop(tx_free);
         });
 
         if let Some(e) = first_err.into_inner().unwrap() {
@@ -466,7 +524,7 @@ fn fmt_commas(n: u64) -> String {
     }
     let mut out = String::with_capacity(len + len / 3);
     for (i, &b) in bytes.iter().enumerate() {
-        if i > 0 && (len - i) % 3 == 0 {
+        if i > 0 && (len - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(b as char);

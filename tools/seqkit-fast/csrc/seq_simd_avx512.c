@@ -14,6 +14,26 @@ void sk_count_gc_gap_default_avx512(const uint8_t *seq, size_t len,
 
     uint64_t gc = 0, gap = 0;
     size_t i = 0;
+    for (; i + 128 <= len; i += 128) {
+        __m512i v0 = _mm512_loadu_si512((const void *)(seq + i));
+        __m512i v1 = _mm512_loadu_si512((const void *)(seq + i + 64));
+        __m512i lo0 = _mm512_or_si512(v0, v20);
+        __m512i lo1 = _mm512_or_si512(v1, v20);
+        __mmask64 m_gc0 = _mm512_cmpeq_epi8_mask(lo0, vg) |
+                          _mm512_cmpeq_epi8_mask(lo0, vc);
+        __mmask64 m_gc1 = _mm512_cmpeq_epi8_mask(lo1, vg) |
+                          _mm512_cmpeq_epi8_mask(lo1, vc);
+        __mmask64 m_gap0 = _mm512_cmpeq_epi8_mask(v0, vdash) |
+                           _mm512_cmpeq_epi8_mask(v0, vsp) |
+                           _mm512_cmpeq_epi8_mask(v0, vdot);
+        __mmask64 m_gap1 = _mm512_cmpeq_epi8_mask(v1, vdash) |
+                           _mm512_cmpeq_epi8_mask(v1, vsp) |
+                           _mm512_cmpeq_epi8_mask(v1, vdot);
+        gc += (uint64_t)__builtin_popcountll((unsigned long long)m_gc0) +
+              (uint64_t)__builtin_popcountll((unsigned long long)m_gc1);
+        gap += (uint64_t)__builtin_popcountll((unsigned long long)m_gap0) +
+               (uint64_t)__builtin_popcountll((unsigned long long)m_gap1);
+    }
     for (; i + 64 <= len; i += 64) {
         __m512i v = _mm512_loadu_si512((const void *)(seq + i));
         __m512i lo = _mm512_or_si512(v, v20);
@@ -40,6 +60,16 @@ void sk_count_g_c_avx512(const uint8_t *seq, size_t len,
 
     uint64_t g = 0, c = 0;
     size_t i = 0;
+    for (; i + 128 <= len; i += 128) {
+        __m512i v0 = _mm512_loadu_si512((const void *)(seq + i));
+        __m512i v1 = _mm512_loadu_si512((const void *)(seq + i + 64));
+        __m512i lo0 = _mm512_or_si512(v0, v20);
+        __m512i lo1 = _mm512_or_si512(v1, v20);
+        g += (uint64_t)__builtin_popcountll((unsigned long long)_mm512_cmpeq_epi8_mask(lo0, vg)) +
+             (uint64_t)__builtin_popcountll((unsigned long long)_mm512_cmpeq_epi8_mask(lo1, vg));
+        c += (uint64_t)__builtin_popcountll((unsigned long long)_mm512_cmpeq_epi8_mask(lo0, vc)) +
+             (uint64_t)__builtin_popcountll((unsigned long long)_mm512_cmpeq_epi8_mask(lo1, vc));
+    }
     for (; i + 64 <= len; i += 64) {
         __m512i v = _mm512_loadu_si512((const void *)(seq + i));
         __m512i lo = _mm512_or_si512(v, v20);

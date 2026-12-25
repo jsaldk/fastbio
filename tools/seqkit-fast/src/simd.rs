@@ -5,7 +5,6 @@ extern "C" {
     fn sk_simd_name() -> *const c_char;
     fn sk_count_gc_gap_default(seq: *const u8, len: usize, gc_out: *mut u64, gap_out: *mut u64);
     fn sk_count_g_c(seq: *const u8, len: usize, g_out: *mut u64, c_out: *mut u64);
-    fn sk_qual_hist_256(qual: *const u8, len: usize, hist: *mut u64);
     fn sk_reverse_inplace(buf: *mut u8, len: usize);
     fn sk_complement_inplace(buf: *mut u8, len: usize, is_rna: c_int);
     fn sk_revcomp_inplace(buf: *mut u8, len: usize, is_rna: c_int);
@@ -38,13 +37,6 @@ pub fn count_g_c(seq: &[u8]) -> (u64, u64) {
         sk_count_g_c(seq.as_ptr(), seq.len(), &mut g, &mut c);
     }
     (g, c)
-}
-
-#[inline]
-pub fn qual_hist_256(qual: &[u8], hist: &mut [u64; 256]) {
-    unsafe {
-        sk_qual_hist_256(qual.as_ptr(), qual.len(), hist.as_mut_ptr());
-    }
 }
 
 #[inline]

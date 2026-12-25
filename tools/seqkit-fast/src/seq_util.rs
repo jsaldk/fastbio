@@ -201,8 +201,8 @@ pub fn phred_err_table() -> &'static [f64; 256] {
     static TBL: OnceLock<[f64; 256]> = OnceLock::new();
     TBL.get_or_init(|| {
         let mut t = [0.0f64; 256];
-        for q in 0..256usize {
-            t[q] = 10.0f64.powf(-(q as f64) / 10.0);
+        for (q, slot) in t.iter_mut().enumerate() {
+            *slot = 10.0f64.powf(-(q as f64) / 10.0);
         }
         t
     })

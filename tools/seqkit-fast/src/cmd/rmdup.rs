@@ -1,14 +1,39 @@
 use crate::cli::{parse_args, ArgKind, FlagSpec};
-use crate::fastx::{for_each_record_in_chunk, write_record, FastxChunkReader};
+use crate::fastx::{for_each_record_in_chunk, for_each_record_span_in_chunk, write_record, FastxChunkReader, Format};
 use crate::io::{open_input, OutputWriter};
 use crate::seq_util::IdParser;
 use crate::simd::{revcomp_inplace, to_lower_inplace};
 use crossbeam_channel::bounded;
-use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::BTreeMap;
+use memchr::memchr2;
+use rustc_hash::FxHashMap;
+use std::collections::{BTreeMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use xxhash_rust::xxh3::xxh3_128;
+
+/// Identity hasher for already-avalanched 128-bit XXH3 digests.
+#[derive(Default)]
+struct PreHashedU128(u64);
+
+impl Hasher for PreHashedU128 {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        if bytes.len() >= 8 {
+            self.0 = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+        }
+    }
+    #[inline]
+    fn write_u128(&mut self, i: u128) {
+        self.0 = (i as u64) ^ ((i >> 64) as u64);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type U128Set = HashSet<u128, BuildHasherDefault<PreHashedU128>>;
 
 pub fn help_text() -> &'static str {
     "Remove duplicate FASTA/FASTQ records by ID, full header, or sequence.\n\n\
@@ -46,7 +71,7 @@ fn compute_key(cfg: &RmdupCfg, name: &[u8], seq: &[u8], tmp: &mut Vec<u8>, rc_bu
         if cfg.only_pos {
             h_fwd
         } else {
-            let is_rna = base_slice.iter().any(|&b| b == b'U' || b == b'u');
+            let is_rna = memchr2(b'U', b'u', base_slice).is_some();
             rc_buf.clear();
             rc_buf.extend_from_slice(base_slice);
             revcomp_inplace(rc_buf, is_rna);
@@ -74,21 +99,38 @@ struct HashedChunk {
     id: u64,
     chunk: crate::fastx::RawChunk,
     hashes: Vec<u128>,
+    spans: Vec<(u32, u32)>,
 }
 
-fn hash_chunk(cfg: &RmdupCfg, chunk: crate::fastx::RawChunk) -> Result<HashedChunk, String> {
-    let mut hashes = Vec::with_capacity(4096);
+fn hash_chunk(
+    cfg: &RmdupCfg,
+    chunk: crate::fastx::RawChunk,
+    mut hashes: Vec<u128>,
+    mut spans: Vec<(u32, u32)>,
+    track_spans: bool,
+) -> Result<HashedChunk, String> {
+    hashes.clear();
+    spans.clear();
     let mut scratch = Vec::new();
     let mut tmp = Vec::new();
     let mut rc_buf = Vec::new();
-    for_each_record_in_chunk(&chunk, &mut scratch, |rec| {
-        hashes.push(compute_key(cfg, rec.name, rec.seq, &mut tmp, &mut rc_buf));
-        Ok(())
-    })?;
+    if track_spans && chunk.format == Format::Fastq {
+        for_each_record_span_in_chunk(&chunk, &mut scratch, |s, e, rec| {
+            hashes.push(compute_key(cfg, rec.name, rec.seq, &mut tmp, &mut rc_buf));
+            spans.push((s as u32, e as u32));
+            Ok(())
+        })?;
+    } else {
+        for_each_record_in_chunk(&chunk, &mut scratch, |rec| {
+            hashes.push(compute_key(cfg, rec.name, rec.seq, &mut tmp, &mut rc_buf));
+            Ok(())
+        })?;
+    }
     Ok(HashedChunk {
         id: chunk.id,
         chunk,
         hashes,
+        spans,
     })
 }
 
@@ -129,41 +171,57 @@ pub fn run(args: &[String]) -> Result<(), String> {
         None => None,
     };
 
-    let mut seen: FxHashSet<u128> = FxHashSet::default();
+    let mut seen: U128Set = U128Set::default();
     let mut dup_groups: FxHashMap<u128, Vec<Vec<u8>>> = FxHashMap::default();
     let mut dup_count: u64 = 0;
 
-    let mut out_buf = Vec::with_capacity(512 * 1024);
+    let mut out_buf = Vec::with_capacity(1024 * 1024);
     let mut dup_buf = Vec::with_capacity(128 * 1024);
     let mut scratch = Vec::new();
+    let fast_emit_fastq = !track_dup_ids;
 
-    let mut emit_hashed = |hc: HashedChunk| -> Result<(), String> {
+    let mut emit_hashed = |hc: &HashedChunk| -> Result<(), String> {
         out_buf.clear();
         dup_buf.clear();
-        let mut idx = 0usize;
-        for_each_record_in_chunk(&hc.chunk, &mut scratch, |rec| {
-            let key = hc.hashes[idx];
-            idx += 1;
-            if seen.insert(key) {
-                write_record(&mut out_buf, rec.name, rec.seq, rec.qual, line_width);
-                if track_dup_ids {
-                    let id = cfg.id_parser.parse_id(rec.name).to_vec();
-                    dup_groups.insert(key, vec![id]);
-                }
-            } else {
-                dup_count += 1;
-                if dup_out.is_some() {
-                    write_record(&mut dup_buf, rec.name, rec.seq, rec.qual, line_width);
-                }
-                if track_dup_ids {
-                    let id = cfg.id_parser.parse_id(rec.name).to_vec();
-                    if let Some(v) = dup_groups.get_mut(&key) {
-                        v.push(id);
+        if fast_emit_fastq && hc.chunk.format == Format::Fastq && !hc.spans.is_empty() {
+            let data = hc.chunk.data.as_slice();
+            for (&key, &(s, e)) in hc.hashes.iter().zip(hc.spans.iter()) {
+                let slice = &data[s as usize..e as usize];
+                if seen.insert(key) {
+                    out_buf.extend_from_slice(slice);
+                } else {
+                    dup_count += 1;
+                    if dup_out.is_some() {
+                        dup_buf.extend_from_slice(slice);
                     }
                 }
             }
-            Ok(())
-        })?;
+        } else {
+            let mut idx = 0usize;
+            for_each_record_in_chunk(&hc.chunk, &mut scratch, |rec| {
+                let key = hc.hashes[idx];
+                idx += 1;
+                if seen.insert(key) {
+                    write_record(&mut out_buf, rec.name, rec.seq, rec.qual, line_width);
+                    if track_dup_ids {
+                        let id = cfg.id_parser.parse_id(rec.name).to_vec();
+                        dup_groups.insert(key, vec![id]);
+                    }
+                } else {
+                    dup_count += 1;
+                    if dup_out.is_some() {
+                        write_record(&mut dup_buf, rec.name, rec.seq, rec.qual, line_width);
+                    }
+                    if track_dup_ids {
+                        let id = cfg.id_parser.parse_id(rec.name).to_vec();
+                        if let Some(v) = dup_groups.get_mut(&key) {
+                            v.push(id);
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        }
         if !out_buf.is_empty() {
             out.write_all(&out_buf)?;
         }
@@ -176,18 +234,26 @@ pub fn run(args: &[String]) -> Result<(), String> {
     };
 
     if threads <= 1 {
+        let mut hashes = Vec::with_capacity(8192);
+        let mut spans = Vec::with_capacity(8192);
         for path in &files {
             let reader = open_input(path)?;
             let mut cr = FastxChunkReader::new(reader);
-            while let Some(chunk) = cr.next_chunk()? {
-                let hc = hash_chunk(&cfg, chunk)?;
-                emit_hashed(hc)?;
+            let mut raw_buf = Vec::with_capacity(1024 * 1024);
+            while let Some(chunk) = cr.next_chunk_reuse(raw_buf)? {
+                let hc = hash_chunk(&cfg, chunk, hashes, spans, fast_emit_fastq)?;
+                emit_hashed(&hc)?;
+                raw_buf = hc.chunk.data;
+                hashes = hc.hashes;
+                spans = hc.spans;
             }
         }
     } else {
         let cap = (threads + 2).max(4);
         let (tx_work, rx_work) = bounded::<crate::fastx::RawChunk>(cap);
         let (tx_out, rx_out) = bounded::<HashedChunk>(cap);
+        let (tx_raw_free, rx_raw_free) = bounded::<Vec<u8>>(cap + threads + 2);
+        let (tx_meta_free, rx_meta_free) = bounded::<(Vec<u128>, Vec<(u32, u32)>)>(cap + threads + 2);
         let cancel = AtomicBool::new(false);
         let first_err: Mutex<Option<String>> = Mutex::new(None);
         let set_err = |msg: String| {
@@ -221,7 +287,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
                         if cancel_r.load(Ordering::Relaxed) {
                             break 'files;
                         }
-                        match cr.next_chunk() {
+                        let raw_reuse = rx_raw_free
+                            .try_recv()
+                            .unwrap_or_else(|_| Vec::with_capacity(1024 * 1024));
+                        match cr.next_chunk_reuse(raw_reuse) {
                             Ok(Some(mut chunk)) => {
                                 chunk.id = gid;
                                 gid += 1;
@@ -242,6 +311,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             for _ in 0..threads {
                 let rx_w = rx_work.clone();
                 let tx_o = tx_out.clone();
+                let rx_mf = rx_meta_free.clone();
                 let cancel_w = &cancel;
                 let set_err_w = &set_err;
                 let cfg_ref = &cfg;
@@ -250,7 +320,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
                         if cancel_w.load(Ordering::Relaxed) {
                             break;
                         }
-                        match hash_chunk(cfg_ref, chunk) {
+                        let (h_reuse, s_reuse) = rx_mf
+                            .try_recv()
+                            .unwrap_or_else(|_| (Vec::with_capacity(8192), Vec::with_capacity(8192)));
+                        match hash_chunk(cfg_ref, chunk, h_reuse, s_reuse, fast_emit_fastq) {
                             Ok(hc) => {
                                 if tx_o.send(hc).is_err() {
                                     break;
@@ -266,6 +339,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             drop(rx_work);
             drop(tx_out);
+            drop(rx_meta_free);
 
             let mut next_id = 0u64;
             let mut pending: BTreeMap<u64, HashedChunk> = BTreeMap::new();
@@ -274,16 +348,20 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     break;
                 }
                 if hc.id == next_id {
-                    if let Err(e) = emit_hashed(hc) {
+                    if let Err(e) = emit_hashed(&hc) {
                         set_err(e);
                         break;
                     }
+                    let _ = tx_raw_free.try_send(hc.chunk.data);
+                    let _ = tx_meta_free.try_send((hc.hashes, hc.spans));
                     next_id += 1;
                     while let Some(item) = pending.remove(&next_id) {
-                        if let Err(e) = emit_hashed(item) {
+                        if let Err(e) = emit_hashed(&item) {
                             set_err(e);
                             break;
                         }
+                        let _ = tx_raw_free.try_send(item.chunk.data);
+                        let _ = tx_meta_free.try_send((item.hashes, item.spans));
                         next_id += 1;
                     }
                 } else {
@@ -291,6 +369,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 }
             }
             drop(rx_out);
+            drop(tx_raw_free);
+            drop(tx_meta_free);
         });
 
         if let Some(e) = first_err.into_inner().unwrap() {

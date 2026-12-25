@@ -1,8 +1,8 @@
-use memchr::memchr;
+use memchr::{memchr, memmem};
 use std::io::Read;
 
-pub const DEFAULT_CHUNK_BYTES: usize = 512 * 1024;
-const READ_BUF_BYTES: usize = 256 * 1024;
+pub const DEFAULT_CHUNK_BYTES: usize = 1024 * 1024;
+const READ_BUF_BYTES: usize = 512 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -132,19 +132,108 @@ impl<R: Read> FastxChunkReader<R> {
     }
 
     pub fn next_chunk(&mut self) -> Result<Option<RawChunk>, String> {
+        self.next_chunk_reuse(Vec::new())
+    }
+
+    pub fn next_chunk_reuse(&mut self, reuse: Vec<u8>) -> Result<Option<RawChunk>, String> {
         let fmt = self.detect_format()?;
         if fmt == Format::Unknown {
             return Ok(None);
         }
 
         match fmt {
-            Format::Fastq => self.next_fastq_chunk(),
-            Format::Fasta => self.next_fasta_chunk(),
+            Format::Fastq => self.next_fastq_chunk(reuse),
+            Format::Fasta => self.next_fasta_chunk(reuse),
             Format::Unknown => Ok(None),
         }
     }
 
-    fn next_fastq_chunk(&mut self) -> Result<Option<RawChunk>, String> {
+    /// Try to validate one FASTQ record starting at `pos` inside `buf`.
+    /// Returns Some(next_pos) if strictly valid (@, seq, +, qual, seq.len()==qual.len()).
+    #[inline]
+    fn try_one_fastq_record(buf: &[u8], mut pos: usize, eof: bool) -> Option<usize> {
+        while pos < buf.len() && (buf[pos] == b'\n' || buf[pos] == b'\r') {
+            pos += 1;
+        }
+        if pos >= buf.len() {
+            return None;
+        }
+        if buf[pos] != b'@' {
+            return None;
+        }
+        let nl1 = memchr(b'\n', &buf[pos..])?;
+        let l2 = pos + nl1 + 1;
+        let nl2 = memchr(b'\n', &buf[l2..])?;
+        let seq = strip_cr(&buf[l2..l2 + nl2]);
+        let l3 = l2 + nl2 + 1;
+        if l3 >= buf.len() || buf[l3] != b'+' {
+            return None;
+        }
+        let nl3 = memchr(b'\n', &buf[l3..])?;
+        let l4 = l3 + nl3 + 1;
+        let (qual, end) = match memchr(b'\n', &buf[l4..]) {
+            Some(nl4) => (strip_cr(&buf[l4..l4 + nl4]), l4 + nl4 + 1),
+            None => {
+                if eof {
+                    if l4 == buf.len() && !seq.is_empty() {
+                        return None;
+                    }
+                    (strip_cr(&buf[l4..]), buf.len())
+                } else {
+                    return None;
+                }
+            }
+        };
+        if qual.len() != seq.len() {
+            return None;
+        }
+        Some(end)
+    }
+
+    /// Fast O(1) boundary search near `start + target_chunk_bytes` for well-formed FASTQ.
+    /// Avoids scanning every record on the single reader thread while workers still
+    /// strictly validate every single record. Falls back to sequential scan on any ambiguity.
+    #[inline]
+    fn fast_fastq_cut(buf: &[u8], start: usize, target_chunk_bytes: usize, eof: bool) -> Option<usize> {
+        let avail = buf.len() - start;
+        if avail < target_chunk_bytes {
+            if eof && avail > 0 {
+                return Some(buf.len());
+            }
+            return None;
+        }
+        let search_from = start + target_chunk_bytes - 1;
+        let mut cursor = search_from;
+        while let Some(rel) = memmem::find(&buf[cursor..], b"\n@") {
+            let nl_pos = cursor + rel;
+            let cand = nl_pos + 1;
+            // Reject candidate if the immediately preceding line starts with '+'
+            // (a quality line of a record whose header line wasn't checked).
+            let mut prev_nl = nl_pos;
+            while prev_nl > start && buf[prev_nl - 1] != b'\n' {
+                prev_nl -= 1;
+            }
+            if buf[prev_nl] == b'+' {
+                cursor = cand;
+                continue;
+            }
+            if let Some(end1) = Self::try_one_fastq_record(buf, cand, eof) {
+                if end1 == buf.len() && eof {
+                    return Some(cand);
+                }
+                if let Some(_end2) = Self::try_one_fastq_record(buf, end1, eof) {
+                    return Some(cand);
+                }
+            }
+            cursor = cand;
+        }
+        if eof {
+            return Some(buf.len());
+        }
+        None
+    }
+
+    fn next_fastq_chunk(&mut self, mut reuse: Vec<u8>) -> Result<Option<RawChunk>, String> {
         // Ensure enough bytes in buffer for a full chunk if available.
         if (self.buf.len() - self.pos) < self.target_chunk_bytes && !self.eof {
             self.fill_until(self.target_chunk_bytes + READ_BUF_BYTES)?;
@@ -164,6 +253,27 @@ impl<R: Read> FastxChunkReader<R> {
         }
 
         let mut start = self.pos;
+
+        // Fast path: jump directly to target_chunk_bytes and verify 2 consecutive FASTQ records.
+        // Workers still validate every single record strictly and fail fast on any malformed record.
+        if self.buf[start] == b'@' {
+            if let Some(cut) = Self::fast_fastq_cut(&self.buf, start, self.target_chunk_bytes, self.eof) {
+                if cut > start {
+                    reuse.clear();
+                    reuse.extend_from_slice(&self.buf[start..cut]);
+                    self.pos = cut;
+                    let id = self.next_id;
+                    self.next_id += 1;
+                    return Ok(Some(RawChunk {
+                        id,
+                        format: Format::Fastq,
+                        data: reuse,
+                    }));
+                }
+            }
+        }
+
+        // Exact sequential fallback (handles records longer than READ_BUF_BYTES, malformed headers, etc.)
         let mut cur = start;
         let mut last_complete_end = start;
 
@@ -294,18 +404,19 @@ impl<R: Read> FastxChunkReader<R> {
             return Ok(None);
         }
 
-        let data = self.buf[start..last_complete_end].to_vec();
+        reuse.clear();
+        reuse.extend_from_slice(&self.buf[start..last_complete_end]);
         self.pos = last_complete_end;
         let id = self.next_id;
         self.next_id += 1;
         Ok(Some(RawChunk {
             id,
             format: Format::Fastq,
-            data,
+            data: reuse,
         }))
     }
 
-    fn next_fasta_chunk(&mut self) -> Result<Option<RawChunk>, String> {
+    fn next_fasta_chunk(&mut self, mut reuse: Vec<u8>) -> Result<Option<RawChunk>, String> {
         if (self.buf.len() - self.pos) < self.target_chunk_bytes && !self.eof {
             self.fill_until(self.target_chunk_bytes + READ_BUF_BYTES)?;
         }
@@ -329,73 +440,111 @@ impl<R: Read> FastxChunkReader<R> {
         }
 
         let mut start = self.pos;
-        let mut cur = start;
-        let mut seen_header = false;
-        let mut cut = start;
+        let mut search_from = if self.buf.len() - start > self.target_chunk_bytes {
+            start + self.target_chunk_bytes
+        } else {
+            start + 1
+        };
 
-        loop {
-            let line_start = cur;
-            if line_start >= self.buf.len() {
-                if self.eof {
-                    cut = self.buf.len();
-                    break;
-                }
-                if cut > start {
-                    break;
-                }
-                let prev_pos = self.pos;
-                self.fill_until((self.buf.len() - self.pos) + READ_BUF_BYTES)?;
-                start -= prev_pos;
-                cut -= prev_pos;
-                cur -= prev_pos;
-                continue;
+        let cut = loop {
+            if let Some(rel) = memmem::find(&self.buf[search_from..], b"\n>") {
+                break search_from + rel + 1;
             }
-
-            if self.buf[line_start] == b'>' {
-                if seen_header {
-                    cut = line_start;
-                    if cut - start >= self.target_chunk_bytes {
-                        break;
-                    }
-                } else {
-                    seen_header = true;
-                }
+            if self.eof {
+                break self.buf.len();
             }
-
-            match memchr(b'\n', &self.buf[line_start..]) {
-                Some(nl_rel) => {
-                    cur = line_start + nl_rel + 1;
-                }
-                None => {
-                    if self.eof {
-                        cut = self.buf.len();
-                        break;
-                    }
-                    if cut > start {
-                        break;
-                    }
-                    let prev_pos = self.pos;
-                    self.fill_until((self.buf.len() - self.pos) + READ_BUF_BYTES)?;
-                    start -= prev_pos;
-                    cut -= prev_pos;
-                    cur -= prev_pos;
-                }
-            }
-        }
+            let prev_pos = self.pos;
+            let prev_len = self.buf.len();
+            self.fill_until((self.buf.len() - self.pos) + READ_BUF_BYTES)?;
+            start -= prev_pos;
+            // Overlap by 1 byte in case '\n' was the last byte of previous buffer
+            search_from = (prev_len - prev_pos).saturating_sub(1);
+        };
 
         if cut <= start {
             return Ok(None);
         }
 
-        let data = self.buf[start..cut].to_vec();
+        reuse.clear();
+        reuse.extend_from_slice(&self.buf[start..cut]);
         self.pos = cut;
         let id = self.next_id;
         self.next_id += 1;
         Ok(Some(RawChunk {
             id,
             format: Format::Fasta,
-            data,
+            data: reuse,
         }))
+    }
+}
+
+/// Iterate records within a validated RawChunk, also yielding byte spans (start, end)
+/// in `chunk.data` for zero-reparse slice copying.
+pub fn for_each_record_span_in_chunk<F>(
+    chunk: &RawChunk,
+    seq_scratch: &mut Vec<u8>,
+    mut f: F,
+) -> Result<(), String>
+where
+    F: FnMut(usize, usize, RecordRef<'_>) -> Result<(), String>,
+{
+    let data = &chunk.data;
+    match chunk.format {
+        Format::Fastq => {
+            let mut pos = 0;
+            while pos < data.len() {
+                while pos < data.len() && (data[pos] == b'\n' || data[pos] == b'\r') {
+                    pos += 1;
+                }
+                if pos >= data.len() {
+                    break;
+                }
+                let rec_start = pos;
+                if data[pos] != b'@' {
+                    return Err("malformed FASTQ chunk: missing '@'".into());
+                }
+                let nl1 = memchr(b'\n', &data[pos..])
+                    .ok_or_else(|| "malformed FASTQ chunk: truncated header".to_string())?;
+                let name = strip_cr(&data[pos + 1..pos + nl1]);
+                let l2 = pos + nl1 + 1;
+                let nl2 = memchr(b'\n', &data[l2..])
+                    .ok_or_else(|| "malformed FASTQ chunk: truncated seq".to_string())?;
+                let seq = strip_cr(&data[l2..l2 + nl2]);
+                let l3 = l2 + nl2 + 1;
+                if l3 >= data.len() || data[l3] != b'+' {
+                    return Err("malformed FASTQ chunk: missing '+'".into());
+                }
+                let nl3 = memchr(b'\n', &data[l3..])
+                    .ok_or_else(|| "malformed FASTQ chunk: truncated '+' line".to_string())?;
+                let l4 = l3 + nl3 + 1;
+                let (qual, next_pos) = match memchr(b'\n', &data[l4..]) {
+                    Some(nl4) => (strip_cr(&data[l4..l4 + nl4]), l4 + nl4 + 1),
+                    None => (strip_cr(&data[l4..]), data.len()),
+                };
+                if qual.len() != seq.len() {
+                    return Err(format!(
+                        "malformed FASTQ: sequence length ({}) != quality length ({})",
+                        seq.len(),
+                        qual.len()
+                    ));
+                }
+                f(
+                    rec_start,
+                    next_pos,
+                    RecordRef {
+                        name,
+                        seq,
+                        qual: Some(qual),
+                    },
+                )?;
+                pos = next_pos;
+            }
+            Ok(())
+        }
+        Format::Fasta => {
+            for_each_record_in_chunk(chunk, seq_scratch, |rec| f(0, 0, rec))
+        }
+        Format::Unknown => Ok(()),
     }
 }
 
