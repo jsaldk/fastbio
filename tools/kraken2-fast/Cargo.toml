@@ -1,6 +1,6 @@
 [package]
 name = "kraken2-fast"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 description = "Native Rust + C SIMD + CUDA drop-in reimplementation of the Kraken 2 (2.0.9-beta) classifier"

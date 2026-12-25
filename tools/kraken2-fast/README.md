@@ -83,6 +83,27 @@ Key changes in `v0.2.0`: conditional second-cache-line prefetch and `PF_DIST=24`
 
 \*Best-of-3 `se_fq_1t` classify was `2.071 s → 2.088 s` on a busy shared node (~77 load avg); the matched profile run was `2.070 s → 1.934 s` (−6.6%).
 
+### v0.2.0 → v0.3.0 CPU upgrade (AMD EPYC 7452, 128 MiB hash table @ 60% load, 150 Mbp synthetic reads)
+
+Key changes in `v0.3.0`: specialized `scan_dna_rle_w5` in `src/scanner.rs` (register shift register replacing stack-array `ring`, branchless RLE emission, deferred toggle XOR, and `SPACED` const specialization), 32-byte aligned AVX2 probing (`probe_avx2_aligned`) plus branch-free `k2f_probe_avx2_nomask` kernel when `minimum_acceptable_hash_value == 0` in `csrc/k2f_simd.c`, raw-pointer `lookup_group` eliminating redundant per-run dedup, split `!quick` `assemble_group`, single-run `call_fragment` fast path in `src/classify.rs`, and fast `strip_end` in `src/reader.rs`. All 12 outputs (SE/PE FASTQ/FASTA/gzip × 1t/8t/16t) are byte-exact vs `v0.2.0` and upstream `kraken2` 2.0.9-beta, with `1t == 8t == 16t` determinism.
+
+| Input | Threads | Classify v0.2.0 → v0.3.0 | vs v0.2.0 | Stock classify | vs stock | RSS v0.2.0 → v0.3.0 |
+|---|---|---|---|---|---|---|
+| SE FASTQ 1 M | 1 | 2.296 s → 1.510 s | **1.52×** | 9.977 s | **6.61×** | 158.6 → 157.6 MB |
+| SE FASTQ 1 M | 8 | 0.327 s → 0.262 s | **1.25×** | 1.782 s | **6.80×** | 255.5 → 253.0 MB |
+| SE FASTQ 1 M | 16 | 0.187 s → 0.156 s | **1.20×** | 0.980 s | **6.28×** | 275.9 → 274.2 MB |
+| SE FASTA 1 M | 1 | 1.860 s → 1.451 s | **1.28×** | 9.679 s | **6.67×** | 160.3 → 161.1 MB |
+| SE FASTA 1 M | 8 | 0.339 s → 0.273 s | **1.24×** | 1.808 s | **6.62×** | 243.0 → 240.5 MB |
+| SE FASTA 1 M | 16 | 0.219 s → 0.176 s | **1.24×** | 1.046 s | **5.94×** | 290.1 → 286.7 MB |
+| PE FASTQ 500 k | 1 | 1.731 s → 1.405 s | **1.23×** | 9.309 s | **6.63×** | 178.3 → 179.0 MB |
+| PE FASTQ 500 k | 8 | 0.315 s → 0.231 s | **1.36×** | 1.563 s | **6.77×** | 342.0 → 333.0 MB |
+| PE FASTQ 500 k | 16 | 0.216 s → 0.162 s | **1.33×** | 1.055 s | **6.51×** | 484.0 → 405.9 MB |
+| SE FASTQ.gz 1 M | 1 | 2.028 s → 1.508 s | **1.34×** | 11.520 s | **7.64×** | 145.2 → 146.2 MB |
+| SE FASTQ.gz 1 M | 8 | 0.566 s → 0.556 s | **1.02×** | 2.321 s | **4.17×** | 176.9 → 175.1 MB |
+| SE FASTQ.gz 1 M | 16 | 0.569 s → 0.595 s | 0.96×* | 2.030 s | **3.41×** | 204.1 → 198.5 MB |
+
+\*Single-member gzip decompression (~0.56 s single-threaded `zlib-rs` inflate) dominates 8t/16t `se_gz`. Median of 3 runs on a shared node (~80–88 load avg). Per-stage `se_fq_1t` profile: `scan` 0.820 s → 0.519 s (−36.7%), `probe` 0.784 s → 0.683 s (−12.9%), `assemble` 0.156 s → 0.088 s (−43.6%).
+
 **Not 100×.** Upstream is already a tight C++ hash-probe loop; the per-read work left is
 memory-bound probing of a multi-GB table and a k-mer scan of about 10 cycles per base.
 kraken2-fast removes the locks, per-read allocation, the serial table load and repeated

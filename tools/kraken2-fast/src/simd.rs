@@ -6,17 +6,20 @@ extern "C" {
     fn k2f_simd_level() -> i32;
     fn k2f_probe_scalar(table: *const u32, cap: u64, vb: u32, hc: *const u64, idx: *const u64, out: *mut u32, n: usize);
     fn k2f_probe_avx2(table: *const u32, cap: u64, vb: u32, hc: *const u64, idx: *const u64, out: *mut u32, n: usize);
+    fn k2f_probe_avx2_nomask(table: *const u32, cap: u64, vb: u32, hc: *const u64, idx: *const u64, out: *mut u32, n: usize);
     fn k2f_probe_avx512(table: *const u32, cap: u64, vb: u32, hc: *const u64, idx: *const u64, out: *mut u32, n: usize);
 }
 
 /// Resolve a batch of hash probes (`idx == u64::MAX` = skipped, yields 0).
+/// When `nomask` is true, callers guarantee no entry of `idx` equals `u64::MAX`.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub fn probe_batch(table: *const u32, capacity: u64, value_bits: u32, hc: &[u64], idx: &[u64], out: &mut [u32]) {
+pub fn probe_batch(table: *const u32, capacity: u64, value_bits: u32, hc: &[u64], idx: &[u64], out: &mut [u32], nomask: bool) {
     assert!(hc.len() == idx.len() && idx.len() == out.len());
     let n = hc.len();
     unsafe {
         match level() {
             Level::Avx512 => k2f_probe_avx512(table, capacity, value_bits, hc.as_ptr(), idx.as_ptr(), out.as_mut_ptr(), n),
+            Level::Avx2 if nomask => k2f_probe_avx2_nomask(table, capacity, value_bits, hc.as_ptr(), idx.as_ptr(), out.as_mut_ptr(), n),
             Level::Avx2 => k2f_probe_avx2(table, capacity, value_bits, hc.as_ptr(), idx.as_ptr(), out.as_mut_ptr(), n),
             Level::Scalar => k2f_probe_scalar(table, capacity, value_bits, hc.as_ptr(), idx.as_ptr(), out.as_mut_ptr(), n),
         }

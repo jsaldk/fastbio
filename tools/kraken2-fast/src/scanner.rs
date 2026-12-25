@@ -142,6 +142,14 @@ impl ScanParams {
     }
 
     fn dispatch<const RLE: bool>(&self, seq: &[u8], out: &mut Vec<u64>, ends: &mut Vec<u32>) {
+        if RLE && self.dna && self.revcom_version != 0 && self.w == 5 {
+            if self.spaced == 0 {
+                self.scan_dna_rle_w5::<false>(seq, out, ends);
+            } else {
+                self.scan_dna_rle_w5::<true>(seq, out, ends);
+            }
+            return;
+        }
         match (self.dna && self.revcom_version != 0, self.w) {
             (true, 1) => self.scan_w::<1, 1, RLE>(seq, out, ends),
             (true, 2) => self.scan_w::<2, 1, RLE>(seq, out, ends),
@@ -159,6 +167,112 @@ impl ScanParams {
                     self.scan_deque(seq, out)
                 }
             }
+        }
+    }
+
+    /// Specialized fast path for standard Kraken 2 DNA parameters (w = k - l + 1 = 5,
+    /// rolling revcom, RLE output). Keeps the 4-element candidate window in registers,
+    /// defers toggle XOR until run emission, and only writes to out/ends on run changes.
+    fn scan_dna_rle_w5<const SPACED: bool>(&self, seq: &[u8], out: &mut Vec<u64>, ends: &mut Vec<u32>) {
+        let (k, l) = (self.k, self.l);
+        let lut = &self.lut;
+        let mask = self.lmer_mask;
+        let rshift = 2 * (l as u32 - 1);
+        let spaced = self.spaced;
+        let toggle = self.toggle;
+        let n = seq.len();
+        let base = out.len();
+        let ebase = ends.len();
+        let mut nr = 0usize;
+        let mut prev = u64::MAX - 1;
+        let mut fwd = 0u64;
+        let mut rev = 0u64;
+        let mut r0 = 0u64;
+        let mut r1 = 0u64;
+        let mut r2 = 0u64;
+        let mut r3 = 0u64;
+        let mut clean = 0usize;
+        unsafe {
+            let dst = out.as_mut_ptr().add(base);
+            let edst = ends.as_mut_ptr().add(ebase);
+            let p = seq.as_ptr();
+            let mut i = 0usize;
+            while i < n {
+                // Warm-up / ambiguous region until we have k consecutive valid bases.
+                while i < n && clean < k {
+                    let c = *lut.get_unchecked(*p.add(i) as usize);
+                    if c == 0xFF {
+                        clean = 0;
+                    } else {
+                        clean += 1;
+                        fwd = ((fwd << 2) | c as u64) & mask;
+                        rev = (rev >> 2) | (((c ^ 3) as u64) << rshift);
+                        let mut canon = fwd.min(rev);
+                        if SPACED {
+                            canon &= spaced;
+                        }
+                        let cand = canon ^ toggle;
+                        if clean == k {
+                            let m = cand.min(r0).min(r1.min(r2)).min(r3);
+                            nr += (m != prev) as usize;
+                            prev = m;
+                            *dst.add(nr - 1) = m;
+                            *edst.add(nr - 1) = (i + 2 - k) as u32;
+                        }
+                        r3 = r2;
+                        r2 = r1;
+                        r1 = r0;
+                        r0 = cand;
+                    }
+                    if i + 1 >= k && clean < k {
+                        nr += (AMBIG_MIN != prev) as usize;
+                        prev = AMBIG_MIN;
+                        *dst.add(nr - 1) = AMBIG_MIN;
+                        *edst.add(nr - 1) = (i + 2 - k) as u32;
+                    }
+                    i += 1;
+                }
+                // Clean hot loop: no i+1>=k check, no clean>=k check, registers only,
+                // branchless RLE emission with deferred toggle XOR.
+                while i < n {
+                    let c = *lut.get_unchecked(*p.add(i) as usize);
+                    if c == 0xFF {
+                        clean = 0;
+                        nr += (AMBIG_MIN != prev) as usize;
+                        prev = AMBIG_MIN;
+                        *dst.add(nr - 1) = AMBIG_MIN;
+                        *edst.add(nr - 1) = (i + 2 - k) as u32;
+                        i += 1;
+                        break;
+                    }
+                    fwd = ((fwd << 2) | c as u64) & mask;
+                    rev = (rev >> 2) | (((c ^ 3) as u64) << rshift);
+                    let mut canon = fwd.min(rev);
+                    if SPACED {
+                        canon &= spaced;
+                    }
+                    let cand = canon ^ toggle;
+                    let m = cand.min(r0).min(r1.min(r2)).min(r3);
+                    r3 = r2;
+                    r2 = r1;
+                    r1 = r0;
+                    r0 = cand;
+                    nr += (m != prev) as usize;
+                    prev = m;
+                    *dst.add(nr - 1) = m;
+                    *edst.add(nr - 1) = (i + 2 - k) as u32;
+                    i += 1;
+                }
+            }
+            // Untoggle emitted valid runs once per run instead of once per k-mer.
+            for j in 0..nr {
+                let v = *dst.add(j);
+                if v != AMBIG_MIN {
+                    *dst.add(j) = v ^ toggle;
+                }
+            }
+            out.set_len(base + nr);
+            ends.set_len(ebase + nr);
         }
     }
 

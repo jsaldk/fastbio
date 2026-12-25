@@ -557,7 +557,11 @@ impl<'a> MemStream<'a> {
     }
 }
 
+#[inline(always)]
 fn strip_end(d: &[u8], s: usize, mut e: usize) -> usize {
+    if e > s && d[e - 1] > b' ' {
+        return e;
+    }
     while e > s && c_isspace(d[e - 1]) {
         e -= 1;
     }

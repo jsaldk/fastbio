@@ -140,48 +140,67 @@ impl<'a> CpuEngine<'a> {
         }
     }
 
-    /// Collect one probe per change of minimizer, then resolve them with the
-    /// prefetching SIMD probe kernel.
+    /// Collect one probe per non-ambiguous run, then resolve them with the
+    /// prefetching SIMD probe kernel. `scan_runs` guarantees consecutive runs
+    /// within a unit have distinct minimizers, so no dedup check is needed.
     fn lookup_group(&self, ws: &mut Workspace) {
+        let cap = ws.run_vals.len();
         ws.lk_hc.clear();
         ws.lk_idx.clear();
+        ws.lk_hc.reserve(cap);
+        ws.lk_idx.reserve(cap);
         let min_hash = self.opts.min_hash_value;
         let fmod = &self.hash.fmod;
-        if min_hash == 0 {
-            for u in &ws.units {
-                let mut last = u64::MAX;
-                for &m in &ws.run_vals[u.run_start..u.run_end] {
-                    if m == AMBIG_MIN || m == last {
-                        continue;
+        let mut n = 0usize;
+        unsafe {
+            let hc_ptr = ws.lk_hc.as_mut_ptr();
+            let idx_ptr = ws.lk_idx.as_mut_ptr();
+            let vals = ws.run_vals.as_ptr();
+            if min_hash == 0 {
+                for u in &ws.units {
+                    for r in u.run_start..u.run_end {
+                        let m = *vals.add(r);
+                        if m == AMBIG_MIN {
+                            continue;
+                        }
+                        let hc = murmur3(m);
+                        *hc_ptr.add(n) = hc;
+                        *idx_ptr.add(n) = fmod.rem(hc);
+                        n += 1;
                     }
-                    last = m;
-                    let hc = murmur3(m);
-                    ws.lk_hc.push(hc);
-                    ws.lk_idx.push(fmod.rem(hc));
+                }
+            } else {
+                for u in &ws.units {
+                    for r in u.run_start..u.run_end {
+                        let m = *vals.add(r);
+                        if m == AMBIG_MIN {
+                            continue;
+                        }
+                        let hc = murmur3(m);
+                        *hc_ptr.add(n) = hc;
+                        *idx_ptr.add(n) = if hc < min_hash { u64::MAX } else { fmod.rem(hc) };
+                        n += 1;
+                    }
                 }
             }
-        } else {
-            for u in &ws.units {
-                let mut last = u64::MAX;
-                for &m in &ws.run_vals[u.run_start..u.run_end] {
-                    if m == AMBIG_MIN || m == last {
-                        continue;
-                    }
-                    last = m;
-                    let hc = murmur3(m);
-                    ws.lk_hc.push(hc);
-                    ws.lk_idx.push(if hc < min_hash { u64::MAX } else { fmod.rem(hc) });
-                }
-            }
+            ws.lk_hc.set_len(n);
+            ws.lk_idx.set_len(n);
         }
-        let n = ws.lk_hc.len();
         ws.lk_val.clear();
         ws.lk_val.reserve(n);
         // SAFETY: probe_batch unconditionally writes every element of out[0..n].
         #[allow(clippy::uninit_vec)]
         unsafe { ws.lk_val.set_len(n); }
         let t = crate::prof::start();
-        crate::simd::probe_batch(self.hash.cells, self.hash.capacity, self.hash.value_bits, &ws.lk_hc, &ws.lk_idx, &mut ws.lk_val);
+        crate::simd::probe_batch(
+            self.hash.cells,
+            self.hash.capacity,
+            self.hash.value_bits,
+            &ws.lk_hc,
+            &ws.lk_idx,
+            &mut ws.lk_val,
+            min_hash == 0,
+        );
         t.stop(crate::prof::PROBE_KERNEL);
     }
 
@@ -193,51 +212,85 @@ impl<'a> CpuEngine<'a> {
         let quick = self.opts.quick;
         let mhg = self.opts.min_hit_groups;
         let mut li = 0usize;
-        for &(u0, u1) in &ws.frag_units {
-            let start = runs.len();
-            let mut hit_groups: i64 = 0;
-            let mut stopped = false;
-            for u in &ws.units[u0..u1] {
-                let mut last = u64::MAX;
-                let mut last_taxon = 0u32;
-                let mut prev_end = 0u32;
-                for r in u.run_start..u.run_end {
-                    let m = ws.run_vals[r];
-                    let end = ws.run_ends[r];
-                    let count = end - prev_end;
-                    prev_end = end;
-                    let code = if m == AMBIG_MIN {
-                        T_AMBIG
-                    } else {
-                        if m != last {
-                            last = m;
-                            last_taxon = ws.lk_val[li];
+        let vals = ws.run_vals.as_ptr();
+        let ends = ws.run_ends.as_ptr();
+        let lk = ws.lk_val.as_ptr();
+        if !quick {
+            for &(u0, u1) in &ws.frag_units {
+                let start = runs.len();
+                let mut hit_groups: i64 = 0;
+                for u in &ws.units[u0..u1] {
+                    let mut prev_end = 0u32;
+                    for r in u.run_start..u.run_end {
+                        let m = unsafe { *vals.add(r) };
+                        let end = unsafe { *ends.add(r) };
+                        let count = end - prev_end;
+                        prev_end = end;
+                        let code = if m == AMBIG_MIN {
+                            T_AMBIG
+                        } else {
+                            let t = unsafe { *lk.add(li) };
                             li += 1;
-                            hit_groups += (last_taxon != 0) as i64;
+                            hit_groups += (t != 0) as i64;
+                            t
+                        };
+                        if runs.len() > start {
+                            let l = runs.len() - 1;
+                            if runs[l].code == code {
+                                runs[l].count += count;
+                                continue;
+                            }
                         }
-                        last_taxon
-                    };
-                    if stopped {
-                        continue;
-                    }
-                    if quick && code != 0 && code != T_AMBIG && hit_groups >= mhg {
-                        stopped = true;
-                        continue;
-                    }
-                    if runs.len() > start && runs[runs.len() - 1].code == code {
-                        let l = runs.len() - 1;
-                        runs[l].count += count;
-                    } else {
                         runs.push(Run { code, count });
                     }
+                    if u.marker != 0 {
+                        push_run(runs, start, u.marker);
+                    }
                 }
-                if !stopped && u.marker != 0 {
-                    push_run(runs, start, u.marker);
-                }
+                out.push(FragRuns { start, len: runs.len() - start, hit_groups });
             }
-            // After a quick-mode stop hit_groups keeps counting; it only feeds
-            // the `hit_groups < mhg` test, which is already false at the stop.
-            out.push(FragRuns { start, len: runs.len() - start, hit_groups });
+        } else {
+            for &(u0, u1) in &ws.frag_units {
+                let start = runs.len();
+                let mut hit_groups: i64 = 0;
+                let mut stopped = false;
+                for u in &ws.units[u0..u1] {
+                    let mut prev_end = 0u32;
+                    for r in u.run_start..u.run_end {
+                        let m = unsafe { *vals.add(r) };
+                        let end = unsafe { *ends.add(r) };
+                        let count = end - prev_end;
+                        prev_end = end;
+                        let code = if m == AMBIG_MIN {
+                            T_AMBIG
+                        } else {
+                            let t = unsafe { *lk.add(li) };
+                            li += 1;
+                            hit_groups += (t != 0) as i64;
+                            t
+                        };
+                        if stopped {
+                            continue;
+                        }
+                        if code != 0 && code != T_AMBIG && hit_groups >= mhg {
+                            stopped = true;
+                            continue;
+                        }
+                        if runs.len() > start {
+                            let l = runs.len() - 1;
+                            if runs[l].code == code {
+                                runs[l].count += count;
+                                continue;
+                            }
+                        }
+                        runs.push(Run { code, count });
+                    }
+                    if !stopped && u.marker != 0 {
+                        push_run(runs, start, u.marker);
+                    }
+                }
+                out.push(FragRuns { start, len: runs.len() - start, hit_groups });
+            }
         }
         debug_assert_eq!(li, ws.lk_val.len());
     }
@@ -260,7 +313,8 @@ pub fn hit_counts(runs: &[Run], counts: &mut Vec<(u32, u64)>) {
 
 /// gcc x86-64 `uint32_t = double` conversion (cvttsd2si to 64 bit, low half).
 fn c_double_to_u32(v: f64) -> u32 {
-    if v.is_nan() || !(-9.223372036854775808e18..9.223372036854775808e18).contains(&v) {
+    const LIMIT: f64 = -(i64::MIN as f64);
+    if v.is_nan() || !(-LIMIT..LIMIT).contains(&v) {
         0
     } else {
         (v as i64) as u32
@@ -315,6 +369,21 @@ pub fn resolve_tree(hits: &[(u32, u64)], tax: &Taxonomy, total_minimizers: u64, 
 /// Decide the call for one fragment (classify.cc tail).
 pub fn call_fragment(f: &FragRuns, runs: &[Run], opts: &ClassifyOpts, tax: &Taxonomy, counts: &mut Vec<(u32, u64)>) -> u32 {
     let r = &runs[f.start..f.start + f.len];
+    if r.len() == 1 {
+        let x = r[0];
+        if x.code == 0 || x.code >= T_AMBIG || f.hit_groups < opts.min_hit_groups {
+            return 0;
+        }
+        let mut total = x.count as u64;
+        if opts.paired {
+            total = total.wrapping_sub(1);
+        }
+        if opts.translated {
+            total = total.wrapping_sub(if opts.paired { 4 } else { 2 });
+        }
+        let required = c_double_to_u32((opts.confidence * total as f64).ceil());
+        return if x.count >= required { x.code } else { 0 };
+    }
     hit_counts(r, counts);
     let mut total: u64 = r.iter().map(|x| x.count as u64).sum();
     if opts.paired {

@@ -184,7 +184,9 @@ pub struct DeviceInfo {
     pub cc: (i32, i32),
 }
 
-pub fn probe_devices() -> (Option<(String, String, Vec<DeviceInfo>)>, Vec<String>) {
+pub type ProbeDevicesResult = (Option<(String, String, Vec<DeviceInfo>)>, Vec<String>);
+
+pub fn probe_devices() -> ProbeDevicesResult {
     let mut log = Vec::new();
     let Some((lib, n)) = find_lib(&mut log) else { return (None, log) };
     let mut devs = Vec::new();

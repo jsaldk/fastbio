@@ -39,6 +39,6 @@ fn main() {
     }
     let t0 = Instant::now();
     let mut s = 0u64;
-    for j in 0..n { s += t.cell(idx[j]) as u64; }
+    for &i in idx.iter().take(n) { s += t.cell(i) as u64; }
     println!("1-load seq {:.2} ns/key (sum {})", t0.elapsed().as_nanos() as f64 / n as f64, s);
 }

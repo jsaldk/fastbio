@@ -266,7 +266,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>max_abs 3.2e-12 (TIP4P FP64)</sub></td>
     </tr>
     <tr>
-      <td rowspan="2"><b><a href="tools/kraken2-fast/README.md">kraken2-fast</a></b><br><sub>Kraken 2 v2.0.9-beta (v0.2.0) · <a href="https://github.com/DerrickWood/kraken2">Code</a> · <a href="https://doi.org/10.1186/s13059-019-1891-0">Paper</a></sub></td>
+      <td rowspan="2"><b><a href="tools/kraken2-fast/README.md">kraken2-fast</a></b><br><sub>Kraken 2 v2.0.9-beta (v0.3.0) · <a href="https://github.com/DerrickWood/kraken2">Code</a> · <a href="https://doi.org/10.1186/s13059-019-1891-0">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
       <td><img height="20" src="assets/badges/gpu-3-7-8-8x.svg" alt="3.7-8.8x"><br><sub>vs Kraken 2 wall (RTX A5000)</sub></td>
       <td><sub>35.25s → <b>4.12s</b> (16M reads, 4 thr)</sub></td>
@@ -275,7 +275,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-3-9-11-1x.svg" alt="3.9-11.1x"><br><sub>vs Kraken 2 wall · +1.29× PE 8t classify (v0.2)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-3-9-11-1x.svg" alt="3.9-11.1x"><br><sub>vs Kraken 2 wall · v0.3.0: 1.52× SE 1t / 1.36× PE 8t / 1.33× PE 16t (−16% RSS) vs v0.2.0</sub></td>
       <td><sub>6.89s → <b>0.62s</b> (4M reads, 32 thr)</sub></td>
       <td><sub>8.70G → <b>8.20G</b> RAM (0 VRAM)</sub></td>
       <td><sub>Byte-identical output</sub></td>

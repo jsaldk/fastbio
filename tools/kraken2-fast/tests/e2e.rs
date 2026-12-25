@@ -198,7 +198,7 @@ fn synthetic_database_end_to_end() {
             read = (0..len).map(|_| r.base()).collect();
         }
         for c in read.iter_mut() {
-            if r.next() % 100 == 0 {
+            if r.next().is_multiple_of(100) {
                 *c = b"ACGTN"[(r.next() % 5) as usize];
             }
         }
