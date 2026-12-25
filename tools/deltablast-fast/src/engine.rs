@@ -161,7 +161,7 @@ fn decode_psq_parallel(raw: &[u8], dst: &mut [u8], num_threads: usize) {
         return;
     }
     let threads = num_threads.min(32);
-    let chunk_size = ((n + threads - 1) / threads + 63) & !63;
+    let chunk_size = (n.div_ceil(threads) + 63) & !63;
     std::thread::scope(|s| {
         let mut src_rem = raw;
         let mut dst_rem = dst;
@@ -185,7 +185,7 @@ fn build_balanced_chunks(subj_lens: &[u32], target_chunks: usize) -> Vec<u32> {
     }
     let total: u64 = subj_lens.iter().map(|&l| l as u64 + 16).sum();
     let k = target_chunks.min(n).max(1);
-    let per_chunk = (total + k as u64 - 1) / k as u64;
+    let per_chunk = total.div_ceil(k as u64);
     let mut bounds = Vec::with_capacity(k + 1);
     bounds.push(0u32);
     let mut acc = 0u64;
@@ -463,20 +463,74 @@ pub fn run(cfg: &Config) -> Result<(), String> {
                 );
             }
 
-            for (pos, subj_hits) in round_results.into_iter().enumerate() {
-                let qi = active_indices[pos];
-                let job = &jobs[qi];
-                let st = &mut states[qi];
-                process_iteration_state(
-                    job,
-                    st,
-                    iter,
-                    max_iters,
-                    subj_hits,
-                    &target_db,
-                    &matrix,
-                    cfg,
-                )?;
+            let act_len = active_indices.len();
+            if cfg.num_threads <= 1 || act_len <= 1 {
+                for (pos, subj_hits) in round_results.into_iter().enumerate() {
+                    let qi = active_indices[pos];
+                    let job = &jobs[qi];
+                    let st = &mut states[qi];
+                    process_iteration_state(
+                        job,
+                        st,
+                        iter,
+                        max_iters,
+                        subj_hits,
+                        &target_db,
+                        &matrix,
+                        cfg,
+                    )?;
+                }
+            } else {
+                let slots: Vec<std::sync::Mutex<Option<Vec<SubjectHit>>>> = round_results
+                    .into_iter()
+                    .map(|v| std::sync::Mutex::new(Some(v)))
+                    .collect();
+                let errs: Vec<std::sync::Mutex<Option<String>>> =
+                    (0..act_len).map(|_| std::sync::Mutex::new(None)).collect();
+                let next_pos = AtomicUsize::new(0);
+                let workers = cfg.num_threads.min(act_len);
+                let states_ptr = states.as_mut_ptr() as usize;
+                let active_ref = active_indices.as_slice();
+                let jobs_ref = jobs.as_slice();
+                let db_ref = &target_db;
+                let mat_ref = &matrix;
+
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        let slots_ref = &slots;
+                        let errs_ref = &errs;
+                        let next_ref = &next_pos;
+                        scope.spawn(move || loop {
+                            let pos = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if pos >= act_len {
+                                break;
+                            }
+                            let subj_hits = slots_ref[pos].lock().unwrap().take().unwrap_or_default();
+                            let qi = active_ref[pos];
+                            // SAFETY: active_indices holds distinct query indices, and each pos is
+                            // claimed by at most one worker via fetch_add.
+                            let st = unsafe { &mut *(states_ptr as *mut QueryState).add(qi) };
+                            if let Err(e) = process_iteration_state(
+                                &jobs_ref[qi],
+                                st,
+                                iter,
+                                max_iters,
+                                subj_hits,
+                                db_ref,
+                                mat_ref,
+                                cfg,
+                            ) {
+                                *errs_ref[pos].lock().unwrap() = Some(e);
+                            }
+                        });
+                    }
+                });
+
+                for e_slot in errs {
+                    if let Some(e) = e_slot.into_inner().unwrap() {
+                        return Err(e);
+                    }
+                }
             }
         }
 
@@ -810,12 +864,13 @@ fn run_cpu_group_stage1(
             diag_acc += dsz;
         }
 
+        let grp_ent: usize = grp.iter().map(|&pos| lookups[pos].entries.len()).sum();
         let mut cell_8000 = vec![0u32; NUM_KMER_BUCKETS];
-        let mut overflow_u16: Vec<u16> = Vec::with_capacity(4096);
+        let mut overflow_u16: Vec<u16> = Vec::with_capacity(grp_ent.max(1024));
         let mut bucket_tmp: Vec<u16> = Vec::with_capacity(32);
         let mut overflow_ok = true;
 
-        for c in 0..NUM_KMER_BUCKETS {
+        for (c, cell_slot) in cell_8000.iter_mut().enumerate() {
             bucket_tmp.clear();
             for (m, &pos) in grp.iter().enumerate() {
                 let lk = &lookups[pos];
@@ -831,10 +886,10 @@ fn run_cpu_group_stage1(
             match bucket_tmp.len() {
                 0 => {}
                 1 => {
-                    cell_8000[c] = (bucket_tmp[0] as u32) + 1;
+                    *cell_slot = (bucket_tmp[0] as u32) + 1;
                 }
                 2 => {
-                    cell_8000[c] = 0x8000_0000u32
+                    *cell_slot = 0x8000_0000u32
                         | ((bucket_tmp[1] as u32) << 15)
                         | (bucket_tmp[0] as u32);
                 }
@@ -844,7 +899,7 @@ fn run_cpu_group_stage1(
                         overflow_ok = false;
                         break;
                     }
-                    cell_8000[c] =
+                    *cell_slot =
                         0xC000_0000u32 | ((cnt as u32) << 16) | (ov_beg as u32);
                     overflow_u16.extend_from_slice(&bucket_tmp);
                 }
@@ -1391,7 +1446,7 @@ fn finish_batch_stage2_and_stage3(
         }
     } else {
         const BLOCK: usize = 64;
-        let n_blocks = (total_t + BLOCK - 1) / BLOCK;
+        let n_blocks = total_t.div_ceil(BLOCK);
         let workers = cfg.num_threads.min(n_blocks);
         let next_blk = AtomicUsize::new(0);
         let tasks_ref = &flat_tasks;
@@ -1412,8 +1467,7 @@ fn finish_batch_stage2_and_stage3(
                         }
                         let beg = b * BLOCK;
                         let end = (beg + BLOCK).min(total_t);
-                        for idx in beg..end {
-                            let (pos_u, t) = tasks_ref[idx];
+                        for (idx, &(pos_u, t)) in tasks_ref.iter().enumerate().take(end).skip(beg) {
                             let pssm = &states[active_indices[pos_u as usize]].cur_pssm;
                             let s_seq = target_db.seq_slice(t.subj_oid);
                             let sc = simd::pssm_gapped_score(
@@ -1437,9 +1491,12 @@ fn finish_batch_stage2_and_stage3(
     }
 
     // 3. Collect per-query surviving candidate subjects & flatten Stage 2C tracebacks
+    type SeedList = Vec<(i32, u32, u32)>;
+    type CandEntry = (usize, u32, SeedList);
+    type SubjCand = (u32, i32, SeedList);
     let max_cands = (cfg.max_target_seqs + 80).max(560);
     let mut cbs_caches: Vec<Option<PssmCompCache>> = (0..n_act).map(|_| None).collect();
-    let mut flat_cands: Vec<(usize, u32, Vec<(i32, u32, u32)>)> = Vec::new();
+    let mut flat_cands: Vec<CandEntry> = Vec::new();
 
     for pos in 0..n_act {
         let (t_beg, t_end) = task_ranges[pos];
@@ -1447,7 +1504,7 @@ fn finish_batch_stage2_and_stage3(
             continue;
         }
         let gcut = gapped_cutoffs[pos];
-        let mut cands: Vec<(u32, i32, Vec<(i32, u32, u32)>)> = Vec::new();
+        let mut cands: Vec<SubjCand> = Vec::new();
         let mut k = t_beg;
         while k < t_end {
             let oid = flat_tasks[k].1.subj_oid;
@@ -1483,6 +1540,15 @@ fn finish_batch_stage2_and_stage3(
 
     if flat_cands.is_empty() {
         return Ok((0..n_act).map(|_| Vec::new()).collect());
+    }
+
+    // LPT ordering: launch heaviest traceback candidates first to prevent worker tail stragglers.
+    if cfg.num_threads > 1 && flat_cands.len() >= 16 {
+        flat_cands.sort_unstable_by(|a, b| {
+            let wa = states[active_indices[a.0]].cur_pssm.q_len * a.2.len();
+            let wb = states[active_indices[b.0]].cur_pssm.q_len * b.2.len();
+            wb.cmp(&wa).then(a.0.cmp(&b.0)).then(a.1.cmp(&b.1))
+        });
     }
 
     struct RawSubjTrace {
@@ -1612,7 +1678,7 @@ fn finish_batch_stage2_and_stage3(
             .collect()
     } else {
         const CBLK: usize = 4;
-        let n_cblks = (flat_cands.len() + CBLK - 1) / CBLK;
+        let n_cblks = flat_cands.len().div_ceil(CBLK);
         let workers = cfg.num_threads.min(n_cblks);
         let next_c = AtomicUsize::new(0);
         let mut per_worker: Vec<Vec<RawSubjTrace>> = (0..workers).map(|_| Vec::new()).collect();
@@ -1630,9 +1696,8 @@ fn finish_batch_stage2_and_stage3(
                         }
                         let beg = b * CBLK;
                         let end = (beg + CBLK).min(cands_ref.len());
-                        for idx in beg..end {
-                            let (pos, oid, ref seeds) = cands_ref[idx];
-                            if let Some(sh) = trace_ref(pos, oid, seeds, &mut sc) {
+                        for (pos, oid, seeds) in cands_ref.iter().take(end).skip(beg) {
+                            if let Some(sh) = trace_ref(*pos, *oid, seeds, &mut sc) {
                                 slot.push(sh);
                             }
                         }
@@ -1860,7 +1925,7 @@ fn finish_stage2_and_stage3(
         }
     } else {
         let workers = num_threads.min(gap_tasks.len());
-        let chunk_sz = (gap_tasks.len() + workers - 1) / workers;
+        let chunk_sz = gap_tasks.len().div_ceil(workers);
         let tasks_ref = &gap_tasks;
         let pssm_scores = &pssm.scores;
         let q_len = pssm.q_len;
@@ -1893,7 +1958,8 @@ fn finish_stage2_and_stage3(
         });
     }
 
-    let mut cand_subjects: Vec<(u32, i32, Vec<(i32, u32, u32)>)> = Vec::new();
+    type SingleSubjCand = (u32, i32, Vec<(i32, u32, u32)>);
+    let mut cand_subjects: Vec<SingleSubjCand> = Vec::new();
     let mut k = 0usize;
     while k < gap_tasks.len() {
         let oid = gap_tasks[k].subj_oid;

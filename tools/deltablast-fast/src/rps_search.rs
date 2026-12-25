@@ -540,7 +540,7 @@ fn seed_units_cpu(
     }
 
     const TILE_SIZE: usize = 64;
-    let n_tiles = (n + TILE_SIZE - 1) / TILE_SIZE;
+    let n_tiles = n.div_ceil(TILE_SIZE);
     let workers = num_threads.max(1).min(n_tiles);
     let tile_slots: Vec<std::sync::Mutex<Vec<Vec<UngapTrigger>>>> =
         (0..n_tiles).map(|_| std::sync::Mutex::new(Vec::new())).collect();
@@ -574,8 +574,8 @@ fn seed_units_cpu(
                     let tlen = u_end - u_start;
 
                     q_keys_tile.clear();
-                    for ui in u_start..u_end {
-                        let qseq = &units[ui].aa_ncaa;
+                    for unit in units.iter().take(u_end).skip(u_start) {
+                        let qseq = &unit.aa_ncaa;
                         if qseq.len() < 3 {
                             q_keys_tile.push(Vec::new());
                         } else {
@@ -970,12 +970,12 @@ fn rps_gapped_half_tb(
     let mut j_lo = 0usize;
     let mut j_hi = 0usize;
     let mut row0_tb = vec![0u8];
-    for j in 1..=max_j {
+    for (j, slot) in prev_h.iter_mut().enumerate().take(max_j + 1).skip(1) {
         let v = -(gap_open + gap_extend * j as i32);
         if v < -xdrop {
             break;
         }
-        prev_h[j] = v;
+        *slot = v;
         row0_tb.push(2 | if j > 1 { 8 } else { 0 });
         j_hi = j;
     }
@@ -1023,7 +1023,7 @@ fn rps_gapped_half_tb(
         let mut thresh = best_score - xdrop;
 
         while j <= max_j {
-            let h_diag = if j >= 1 && j - 1 >= j_lo && j - 1 <= j_hi {
+            let h_diag = if j >= 1 && j > j_lo && j - 1 <= j_hi {
                 prev_h[j - 1]
             } else {
                 RPS_NEG_INF
@@ -1522,8 +1522,7 @@ fn rps_comp_scale_ratio(
         for _ in 0..25 {
             let mut f = -1.0f64;
             let mut df = 0.0f64;
-            for idx in lo_i..=hi_i {
-                let w = hist[idx];
+            for (idx, &w) in hist.iter().enumerate().take(hi_i + 1).skip(lo_i) {
                 if w == 0.0 {
                     continue;
                 }

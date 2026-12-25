@@ -1,6 +1,6 @@
 [package]
 name = "deltablast-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Clean-room pure-Rust + C11 AVX-512/AVX2 SIMD + optional dual CUDA 13/12 accelerated drop-in for NCBI BLAST+ 2.9.0 deltablast"

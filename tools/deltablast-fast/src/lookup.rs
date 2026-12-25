@@ -44,16 +44,16 @@ impl PssmLookup {
         }
 
         let mut row_max = vec![-128i32; q_len];
-        for p in 0..q_len {
+        for (p, slot) in row_max.iter_mut().enumerate().take(q_len) {
             let row = &pssm.scores[p * PSSM_STRIDE..];
             let mut mx = -128i32;
-            for a in 0..NUM_STD_AA {
-                let v = row[a] as i32;
+            for &rv in row.iter().take(NUM_STD_AA) {
+                let v = rv as i32;
                 if v > mx {
                     mx = v;
                 }
             }
-            row_max[p] = mx;
+            *slot = mx;
         }
 
         for p in 0..=(q_len - 3) {
@@ -81,20 +81,20 @@ impl PssmLookup {
             if row_max[p] + max12 < threshold {
                 continue;
             }
-            for a0 in 0..NUM_STD_AA {
-                let s0 = r0[a0] as i32;
+            for (a0, &r0a) in r0.iter().enumerate().take(NUM_STD_AA) {
+                let s0 = r0a as i32;
                 if s0 + max12 < threshold {
                     continue;
                 }
                 let base0 = a0 * 400;
-                for a1 in 0..NUM_STD_AA {
-                    let s01 = s0 + (r1[a1] as i32);
+                for (a1, &r1a) in r1.iter().enumerate().take(NUM_STD_AA) {
+                    let s01 = s0 + (r1a as i32);
                     if s01 + max2 < threshold {
                         continue;
                     }
                     let base01 = base0 + a1 * 20;
-                    for a2 in 0..NUM_STD_AA {
-                        if s01 + (r2[a2] as i32) >= threshold {
+                    for (a2, &r2a) in r2.iter().enumerate().take(NUM_STD_AA) {
+                        if s01 + (r2a as i32) >= threshold {
                             let code = base01 + a2;
                             pairs.push((code as u16, p as u32));
                             counts[code] += 1;

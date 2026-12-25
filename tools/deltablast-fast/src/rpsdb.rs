@@ -682,13 +682,13 @@ fn read_ber_tlv<'a>(buf: &'a [u8], pos: &mut usize) -> Option<(u8, &'a [u8])> {
                 }
             }
         }
-        return Some((tag, &buf[start..*pos]));
+        Some((tag, &buf[start..*pos]))
     } else if len_byte < 0x80 {
         let len = len_byte as usize;
         let end = (*pos + len).min(buf.len());
         let slice = &buf[*pos..end];
         *pos = end;
-        return Some((tag, slice));
+        Some((tag, slice))
     } else {
         let nb = (len_byte & 0x7F) as usize;
         if *pos + nb > buf.len() {
@@ -702,7 +702,7 @@ fn read_ber_tlv<'a>(buf: &'a [u8], pos: &mut usize) -> Option<(u8, &'a [u8])> {
         let end = (*pos + len).min(buf.len());
         let slice = &buf[*pos..end];
         *pos = end;
-        return Some((tag, slice));
+        Some((tag, slice))
     }
 }
 

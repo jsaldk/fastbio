@@ -62,12 +62,13 @@ pub struct Config {
     pub show_info: bool,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum CliAction {
     Run(Config),
     PrintAndExit(String),
 }
 
-pub const VERSION_STR: &str = "0.1.0";
+pub const VERSION_STR: &str = "0.2.0";
 
 fn help_text() -> String {
     format!(

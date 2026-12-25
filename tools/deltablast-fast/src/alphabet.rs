@@ -100,6 +100,7 @@ pub const STD_AA_NCAA: [u8; 20] = [
 ];
 
 /// Robinson & Robinson (1991) standard protein background frequencies indexed by NCBIstdaa `0..28`.
+#[allow(clippy::excessive_precision)]
 pub const STD_AA_PROBS_NCAA: [f64; RPS_AA_SIZE] = [
     0.0,
     0.07804728231572947, // 1: A

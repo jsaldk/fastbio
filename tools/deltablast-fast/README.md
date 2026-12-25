@@ -26,7 +26,28 @@
 
 ---
 
-## Performance Summary (Before -> After vs NCBI BLAST+ 2.9.0 `deltablast`)
+## Performance Summary
+
+### Pure-CPU v0.1.0 -> v0.2.0 (Default — 0 MiB VRAM)
+
+Measured on an x86-64 AVX2 CPU node (`200` CDD delta profiles, `57,449` profile columns, searched against Swiss-Prot `100k` at `-evalue 1e-5`, `-outfmt 6`; median of 3 runs, single run for `q50, 2 iters, 1t`):
+
+```text
+Workload (200 CDD profiles)             Threads   v0.1.0    v0.2.0   Speedup   Peak RSS (v0.1.0 -> v0.2.0)   Parity
+--------------------------------------------------------------------------------------------------------------------
+50 queries x 100k Swiss-Prot (1 iter)        1t   45.812s   44.567s    1.03x   160.4 MiB -> 159.9 MiB        EXACT
+50 queries x 100k Swiss-Prot (1 iter)        8t    4.620s    4.631s    1.00x   161.4 MiB -> 163.3 MiB        EXACT
+50 queries x 100k Swiss-Prot (1 iter)       16t    2.731s    2.850s    0.96x   166.4 MiB -> 167.4 MiB        EXACT
+50 queries x 100k Swiss-Prot (2 iters)       1t   85.463s   82.120s    1.04x   179.5 MiB -> 178.0 MiB        EXACT
+50 queries x 100k Swiss-Prot (2 iters)       8t   10.103s    8.312s    1.22x   183.0 MiB -> 188.6 MiB        EXACT
+50 queries x 100k Swiss-Prot (2 iters)      16t    6.383s    4.472s    1.43x   185.9 MiB -> 189.6 MiB        EXACT
+200 queries x 100k Swiss-Prot (1 iter)       8t   12.261s   11.902s    1.03x   266.4 MiB -> 263.4 MiB        EXACT
+200 queries x 100k Swiss-Prot (1 iter)      16t    6.458s    6.379s    1.01x   264.4 MiB -> 261.4 MiB        EXACT
+```
+
+Key v0.2.0 CPU changes: parallel per-query multi-iteration PSSM updates (`process_iteration_state`), span-clipped exact early-exit redundancy pruning in `is_redundant_row` (cutting the 2-iteration PSSM update gap from `2.02s` to `0.16s`), LPT ordering for Stage 2C traceback candidates, accurate `overflow_u16` capacity sizing in Stage 2A group packing, zero-`memmove` traceback row offset indexing in C11, AVX2 lane-permute diagonal shift with hoisted loop invariants and split scalar tail, and AVX-512 register-only lane-15 extraction (removing a 64-byte stack spill). Output is byte-exact across `v0.1.0 == v0.2.0 == 1t == 8t == 16t == scalar == avx2 == avx512`.
+
+### Before -> After vs NCBI BLAST+ 2.9.0 `deltablast`
 
 Benchmarked on real mixed-domain protein cohorts (`50`, `200`, and `500` queries mixing queries with conserved domain hits and queries without domain hits) searched against a 200-profile DELTA-BLAST RPS database (`57,449` profile columns) and Swiss-Prot `100k` (`38.7M` aa) and `575k` (`209.0M` aa) protein BLAST databases at `-evalue 1e-5`, `-outfmt 6`.
 

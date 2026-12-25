@@ -97,17 +97,17 @@ fn write_synthetic_rpsdb(prefix: &Path, seq_ascii: &[u8]) {
     rps.extend_from_slice(&(total_cols as u32).to_le_bytes());
 
     let mut wcounts = rps.clone();
-    for c in 0..total_cols {
+    for &aa in seq_compact.iter().take(len) {
         for ncaa in 0..RPS_AA_SIZE {
-            if c == len || ncaa == 0 {
+            if ncaa == 0 {
                 rps.extend_from_slice(&(-32768i32).to_le_bytes());
                 wcounts.extend_from_slice(&0i32.to_le_bytes());
             } else {
                 let comp = deltablast_fast::alphabet::ncbistdaa_to_aa(ncaa as u8);
-                let sc = mat.score(seq_compact[c], comp);
+                let sc = mat.score(aa, comp);
                 rps.extend_from_slice(&sc.to_le_bytes());
                 let wf = if (comp as usize) < 20 {
-                    (mat.cond_target[seq_compact[c] as usize][comp as usize] * 1000.0).floor()
+                    (mat.cond_target[aa as usize][comp as usize] * 1000.0).floor()
                         as i32
                 } else {
                     0
@@ -115,6 +115,10 @@ fn write_synthetic_rpsdb(prefix: &Path, seq_ascii: &[u8]) {
                 wcounts.extend_from_slice(&wf.to_le_bytes());
             }
         }
+    }
+    for _ in 0..RPS_AA_SIZE {
+        rps.extend_from_slice(&(-32768i32).to_le_bytes());
+        wcounts.extend_from_slice(&0i32.to_le_bytes());
     }
     fs::write(format!("{}.rps", prefix.display()), &rps).unwrap();
     fs::write(format!("{}.wcounts", prefix.display()), &wcounts).unwrap();

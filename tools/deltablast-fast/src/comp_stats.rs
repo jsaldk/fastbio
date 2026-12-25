@@ -2,7 +2,7 @@
 //! - Mode 0: disabled (standard Karlin-Altschul)
 //! - Mode 1: Schaffer et al. (2001) composition-based statistics for PSSMs & matrices
 //! - Mode 2: Yu & Altschul (2005) conditioned compositional score adjustment for Round 1
-//!           (automatically switches to mode 1 on PSSMs, matching NCBI BLAST+ 2.9.0 `psiblast`)
+//!   (automatically switches to mode 1 on PSSMs, matching NCBI BLAST+ 2.9.0 `psiblast`)
 //!
 //! Uses a precomputed `[20][65]` per-PSSM score histogram (`PssmCompCache`) so scoring each
 //! candidate subject takes ~400 FLOPs instead of `q_len * 20` (~8,000) iterations (~20x faster).
@@ -123,17 +123,16 @@ impl PssmCompCache {
             return None;
         }
         let mut bins = [0.0_f64; SCORE_BINS];
-        for j in 0..NUM_STD_AA {
-            let qj = q[j];
+        for (j, &qj) in q.iter().enumerate().take(NUM_STD_AA) {
             let ch = &self.col_hist[j];
-            for idx in self.min_bin..=self.max_bin {
-                bins[idx] += qj * ch[idx];
+            for (idx, b_slot) in bins.iter_mut().enumerate().take(self.max_bin + 1).skip(self.min_bin) {
+                *b_slot += qj * ch[idx];
             }
         }
         let mut expected = 0.0_f64;
-        for idx in self.min_bin..=self.max_bin {
-            if bins[idx] > 0.0 {
-                expected += bins[idx] * ((idx as i32 + SCORE_MIN) as f64);
+        for (idx, &bv) in bins.iter().enumerate().take(self.max_bin + 1).skip(self.min_bin) {
+            if bv > 0.0 {
+                expected += bv * ((idx as i32 + SCORE_MIN) as f64);
             }
         }
         solve_bins_lambda(&bins, self.min_bin, self.max_bin, expected, init_lambda)
@@ -171,10 +170,10 @@ fn solve_bins_lambda(
     let mut act_s = [0.0_f64; SCORE_BINS];
     let mut act_w = [0.0_f64; SCORE_BINS];
     let mut n_act = 0usize;
-    for idx in min_bin..=max_bin {
-        if bins[idx] > 0.0 {
+    for (idx, &bv) in bins.iter().enumerate().take(max_bin + 1).skip(min_bin) {
+        if bv > 0.0 {
             act_s[n_act] = (idx as i32 + SCORE_MIN) as f64;
-            act_w[n_act] = bins[idx];
+            act_w[n_act] = bv;
             n_act += 1;
         }
     }
@@ -215,12 +214,11 @@ fn solve_matrix_comp_lambda(
 ) -> Option<f64> {
     let mut bins = [0.0_f64; SCORE_BINS];
     let mut expected = 0.0_f64;
-    for i in 0..NUM_STD_AA {
-        let pi = p[i];
+    for (i, &pi) in p.iter().enumerate().take(NUM_STD_AA) {
         let row = i * ALPHABET_SIZE;
-        for j in 0..NUM_STD_AA {
+        for (j, &qj) in q.iter().enumerate().take(NUM_STD_AA) {
             let s = matrix.scores[row + j] as i32;
-            let w = pi * q[j];
+            let w = pi * qj;
             expected += w * (s as f64);
             let idx = (s - SCORE_MIN).clamp(0, (SCORE_BINS - 1) as i32) as usize;
             bins[idx] += w;

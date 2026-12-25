@@ -58,8 +58,8 @@ impl Pssm {
         for i in 0..q_len {
             let qa = query_seq[i] as usize;
             let dst = &mut scores[i * PSSM_STRIDE..(i + 1) * PSSM_STRIDE];
-            for j in 0..26 {
-                dst[j] = matrix.scores[qa * 26 + j];
+            for (j, slot) in dst.iter_mut().enumerate().take(26) {
+                *slot = matrix.scores[qa * 26 + j];
             }
             dst[AA_SENTINEL as usize] = -128;
             if qa < NUM_STD_AA {
@@ -217,8 +217,7 @@ impl Pssm {
 
             // Data-dependent BLOSUM pseudocounts g_b = sum_a f_a * T(b | a)
             let mut g_pseudo = [0.0f64; NUM_STD_AA];
-            for a in 0..NUM_STD_AA {
-                let fa = f_obs[a];
+            for (a, &fa) in f_obs.iter().enumerate().take(NUM_STD_AA) {
                 if fa > 0.0 {
                     let row_t = &matrix.cond_target[a];
                     for b in 0..NUM_STD_AA {
@@ -235,8 +234,8 @@ impl Pssm {
                 q_sum += target_probs[c][b];
             }
             let inv_q = 1.0 / q_sum;
-            for b in 0..NUM_STD_AA {
-                target_probs[c][b] *= inv_q;
+            for slot in target_probs[c].iter_mut().take(NUM_STD_AA) {
+                *slot *= inv_q;
             }
             rel_weight[c] = alpha_c / denom;
         }
@@ -257,17 +256,27 @@ impl Pssm {
         }
 
         let mut rows: Vec<Vec<u8>> = Vec::with_capacity(included_hits.len() + 1);
+        let mut row_spans: Vec<(usize, usize)> = Vec::with_capacity(included_hits.len() + 1);
         rows.push(query_seq.to_vec());
+        row_spans.push((0, q_len));
 
         for &(s_seq, aln) in included_hits {
             let mut row = vec![COL_UNALIGNED; q_len];
             let mut qi = aln.q_start;
             let mut si = aln.s_start;
+            let mut r_start = q_len;
+            let mut r_end = 0usize;
             for &op in &aln.ops {
                 match op {
                     EditOp::Match => {
                         if qi < q_len && si < s_seq.len() {
                             row[qi] = s_seq[si];
+                            if qi < r_start {
+                                r_start = qi;
+                            }
+                            if qi + 1 > r_end {
+                                r_end = qi + 1;
+                            }
                         }
                         qi += 1;
                         si += 1;
@@ -275,6 +284,12 @@ impl Pssm {
                     EditOp::DelInSubj => {
                         if qi < q_len {
                             row[qi] = COL_GAP;
+                            if qi < r_start {
+                                r_start = qi;
+                            }
+                            if qi + 1 > r_end {
+                                r_end = qi + 1;
+                            }
                         }
                         qi += 1;
                     }
@@ -283,8 +298,9 @@ impl Pssm {
                     }
                 }
             }
-            if !is_redundant_row(&row, &rows, 0.98) {
+            if !is_redundant_row(&row, (r_start, r_end), &rows, &row_spans, 0.98) {
                 rows.push(row);
+                row_spans.push((r_start, r_end));
             }
         }
 
@@ -315,11 +331,11 @@ impl Pssm {
             let qch = aa_to_ascii(self.query_seq[i]) as char;
             write!(f, "{:5} {}  ", i + 1, qch).map_err(|e| e.to_string())?;
             let row = &self.scores[i * PSSM_STRIDE..];
-            for a in 0..NUM_STD_AA {
+            for (a, &ra) in row.iter().enumerate().take(NUM_STD_AA) {
                 if a > 0 {
                     write!(f, " ").map_err(|e| e.to_string())?;
                 }
-                write!(f, "{:3}", row[a]).map_err(|e| e.to_string())?;
+                write!(f, "{:3}", ra).map_err(|e| e.to_string())?;
             }
             write!(f, "  ").map_err(|e| e.to_string())?;
             for a in 0..NUM_STD_AA {
@@ -615,15 +631,41 @@ fn fill_int_scores(real_scores: &[[f64; NUM_STD_AA]], scale: f64, scores: &mut [
     }
 }
 
-fn is_redundant_row(cand: &[u8], kept: &[Vec<u8>], max_ident: f64) -> bool {
-    for prev in kept {
+fn is_redundant_row(
+    cand: &[u8],
+    cand_span: (usize, usize),
+    kept: &[Vec<u8>],
+    kept_spans: &[(usize, usize)],
+    max_ident: f64,
+) -> bool {
+    let (cs, ce) = cand_span;
+    if cs >= ce {
+        return false;
+    }
+    'outer: for (prev, &(ps, pe)) in kept.iter().zip(kept_spans.iter()) {
+        let os = cs.max(ps);
+        let oe = ce.min(pe);
+        if os >= oe {
+            continue;
+        }
         let mut aligned = 0usize;
         let mut ident = 0usize;
-        for (&a, &b) in cand.iter().zip(prev.iter()) {
+        let c_sl = &cand[os..oe];
+        let p_sl = &prev[os..oe];
+        let len = c_sl.len();
+        for k in 0..len {
+            let a = c_sl[k];
+            let b = p_sl[k];
             if a != COL_UNALIGNED && b != COL_UNALIGNED {
                 aligned += 1;
                 if a == b {
                     ident += 1;
+                } else {
+                    let rem = len - (k + 1);
+                    let max_al = (aligned + rem) as f64;
+                    if ((ident + rem) as f64) < max_ident * max_al - 1e-9 {
+                        continue 'outer;
+                    }
                 }
             }
         }
@@ -681,8 +723,8 @@ fn build_pssm_from_msa_rows(
             }
         }
         let mut d_aa = 0u32;
-        for a in 0..NUM_STD_AA {
-            if cnts[a] > 0 {
+        for &cv in cnts.iter().take(NUM_STD_AA) {
+            if cv > 0 {
                 d_aa += 1;
             }
         }
@@ -778,7 +820,7 @@ fn build_pssm_from_msa_rows(
             obs_pct[c][a] = (f_obs[a] * 100.0).floor().clamp(0.0, 100.0) as u8;
         }
 
-        let min_depth = ((m_cnt + 1) / 2).max(2) as u32;
+        let min_depth = m_cnt.div_ceil(2).max(2) as u32;
         let mut sum_d = 0.0_f64;
         let mut n_d = 0usize;
         for k in 0..q_len {
@@ -795,8 +837,7 @@ fn build_pssm_from_msa_rows(
         let alpha_c = ((r_avg - 1.0).max(0.0)) * ng_frac;
 
         let mut g_pseudo = [0.0_f64; NUM_STD_AA];
-        for a in 0..NUM_STD_AA {
-            let fa = f_obs[a];
+        for (a, &fa) in f_obs.iter().enumerate().take(NUM_STD_AA) {
             if fa > 0.0 {
                 let row_t = &matrix.cond_target[a];
                 for b in 0..NUM_STD_AA {
@@ -813,8 +854,8 @@ fn build_pssm_from_msa_rows(
             q_sum += target_probs[c][b];
         }
         let inv_q = 1.0 / q_sum;
-        for b in 0..NUM_STD_AA {
-            target_probs[c][b] *= inv_q;
+        for slot in target_probs[c].iter_mut().take(NUM_STD_AA) {
+            *slot *= inv_q;
         }
         rel_weight[c] = alpha_c / denom;
     }
@@ -895,10 +936,10 @@ pub fn compute_pssm_ungapped_lambda(scores: &[i8], q_len: usize, init_lambda: f6
     for _ in 0..25 {
         let mut f = -1.0_f64;
         let mut df = 0.0_f64;
-        for idx in 0..BINS {
-            if hist[idx] > 0.0 {
+        for (idx, &hv) in hist.iter().enumerate().take(BINS) {
+            if hv > 0.0 {
                 let s = (idx as i32 - OFF) as f64;
-                let term = hist[idx] * (lam * s).exp();
+                let term = hv * (lam * s).exp();
                 f += term;
                 df += term * s;
             }

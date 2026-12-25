@@ -122,9 +122,13 @@ int32_t delta_avx2_pssm_gapped_half(
     __m256i v_gext   = _mm256_set1_epi32(gap_extend);
     __m256i v_neginf = _mm256_set1_epi32(DELTA_NEG_INF);
     __m256i v_halfni = _mm256_set1_epi32(DELTA_NEG_INF / 2);
+    __m256i v_one    = _mm256_set1_epi32(1);
     __m256i v_kg     = _mm256_setr_epi32(
         0, gap_extend, 2 * gap_extend, 3 * gap_extend,
         4 * gap_extend, 5 * gap_extend, 6 * gap_extend, 7 * gap_extend);
+    __m256i idx_sh1  = _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6);
+    __m256i idx_sh2  = _mm256_setr_epi32(0, 0, 0, 1, 2, 3, 4, 5);
+    __m256i idx_sh4  = _mm256_setr_epi32(0, 0, 0, 0, 0, 1, 2, 3);
     __m128i v_15_8   = _mm_set1_epi8(15);
     __m128i v_16_8   = _mm_set1_epi8(16);
     __m128i v_rev8   = _mm_setr_epi8(7, 6, 5, 4, 3, 2, 1, 0, -1, -1, -1, -1, -1, -1, -1, -1);
@@ -144,14 +148,6 @@ int32_t delta_avx2_pssm_gapped_half(
         int32_t first_ok = s_rem + 1;
         int32_t last_ok = -1;
         int32_t row_max = best;
-
-        /* Ensure clean NEG_INF sentinels just past prev_hi for SIMD loads */
-        int32_t pad_end = prev_hi + 9;
-        if (pad_end > s_rem + 8) pad_end = s_rem + 8;
-        for (int32_t p = prev_hi + 1; p <= pad_end; ++p) {
-            scratch_h[p] = DELTA_NEG_INF;
-            scratch_e[p] = DELTA_NEG_INF;
-        }
 
         int32_t j = prev_lo;
         if (j == 0) {
@@ -173,21 +169,16 @@ int32_t delta_avx2_pssm_gapped_half(
             j = 1;
         }
 
-        __m256i v_cut = _mm256_set1_epi32(row_cutoff);
-        __m256i v_rmax = _mm256_set1_epi32(row_max);
+        __m256i v_cut_m1 = _mm256_sub_epi32(_mm256_set1_epi32(row_cutoff), v_one);
+        __m256i v_rmax   = _mm256_set1_epi32(row_max);
 
-        /* Main 8-wide SIMD band loop while strictly inside [1 .. prev_hi] and s_rem */
         while (j + 7 <= prev_hi && j + 7 <= s_rem) {
-            /* Load 8 old_h and old_e */
             __m256i old_h = _mm256_loadu_si256((const __m256i *)(scratch_h + j));
             __m256i old_e = _mm256_loadu_si256((const __m256i *)(scratch_e + j));
 
-            /* diag_h = [prev_diag_h, old_h[0..6]] */
-            __m256i diag_h = _mm256_setr_epi32(
-                prev_diag_h,
-                scratch_h[j], scratch_h[j + 1], scratch_h[j + 2],
-                scratch_h[j + 3], scratch_h[j + 4], scratch_h[j + 5], scratch_h[j + 6]);
-            prev_diag_h = scratch_h[j + 7];
+            __m256i diag_h = _mm256_permutevar8x32_epi32(old_h, idx_sh1);
+            diag_h = _mm256_blend_epi32(diag_h, _mm256_set1_epi32(prev_diag_h), 0x01);
+            prev_diag_h = _mm256_extract_epi32(old_h, 7);
 
             /* Lookup 8 PSSM scores via vpshufb */
             __m128i s8;
@@ -215,27 +206,24 @@ int32_t delta_avx2_pssm_gapped_half(
                Note: if a lane drops below row_cutoff, in scalar f resets to NEG_INF!
                To guarantee 100% bit-exactness with scalar f-reset at pruned cells,
                check if all 8 lanes of h0 are >= row_cutoff OR fall back to scalar for boundary blocks! */
-            __m256i all_ok_mask = _mm256_cmpgt_epi32(h0, _mm256_sub_epi32(v_cut, _mm256_set1_epi32(1)));
+            __m256i all_ok_mask = _mm256_cmpgt_epi32(h0, v_cut_m1);
             int ok_bits = _mm256_movemask_ps(_mm256_castsi256_ps(all_ok_mask));
-            if (ok_bits == 0xFF) {
-                /* ALL 8 cells are guaranteed >= row_cutoff -> ZERO f-resets possible -> pure SIMD prefix-max! */
+            if (__builtin_expect(ok_bits == 0xFF, 1)) {
                 __m256i h0_sub = _mm256_sub_epi32(h0, v_goe);
-                /* Build X = [f, h0_sub[0] + 1g, h0_sub[1] + 2g, ..., h0_sub[6] + 7g] */
-                __m256i h0_sh1 = _mm256_permutevar8x32_epi32(
-                    h0_sub, _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6));
+                __m256i h0_sh1 = _mm256_permutevar8x32_epi32(h0_sub, idx_sh1);
                 __m256i x = _mm256_add_epi32(h0_sh1, v_kg);
                 x = _mm256_blend_epi32(x, _mm256_set1_epi32(f), 0x01);
 
                 /* 3-step exact inclusive prefix-max across 8 lanes */
-                __m256i s1 = _mm256_permutevar8x32_epi32(x, _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6));
+                __m256i s1 = _mm256_permutevar8x32_epi32(x, idx_sh1);
                 s1 = _mm256_blend_epi32(s1, v_neginf, 0x01);
                 x  = _mm256_max_epi32(x, s1);
 
-                __m256i s2 = _mm256_permutevar8x32_epi32(x, _mm256_setr_epi32(0, 0, 0, 1, 2, 3, 4, 5));
+                __m256i s2 = _mm256_permutevar8x32_epi32(x, idx_sh2);
                 s2 = _mm256_blend_epi32(s2, v_neginf, 0x03);
                 x  = _mm256_max_epi32(x, s2);
 
-                __m256i s4 = _mm256_permutevar8x32_epi32(x, _mm256_setr_epi32(0, 0, 0, 0, 0, 1, 2, 3));
+                __m256i s4 = _mm256_permutevar8x32_epi32(x, idx_sh4);
                 s4 = _mm256_blend_epi32(s4, v_neginf, 0x0F);
                 x  = _mm256_max_epi32(x, s4);
 
@@ -293,11 +281,10 @@ int32_t delta_avx2_pssm_gapped_half(
             row_max = _mm_cvtsi128_si32(m);
         }
 
-        /* Exact scalar tail for remaining cells (and right F-extension past prev_hi) */
-        for (; j <= s_rem; ++j) {
-            if (j > prev_hi + 1 && f < row_cutoff) break;
-            int32_t old_h = (j >= prev_lo && j <= prev_hi) ? scratch_h[j] : DELTA_NEG_INF;
-            int32_t old_e = (j >= prev_lo && j <= prev_hi) ? scratch_e[j] : DELTA_NEG_INF;
+        int32_t j_mid_end = (prev_hi < s_rem) ? prev_hi : s_rem;
+        for (; j <= j_mid_end; ++j) {
+            int32_t old_h = scratch_h[j];
+            int32_t old_e = scratch_e[j];
             int32_t e_open = old_h - g_oe;
             int32_t e_ext  = old_e - gap_extend;
             int32_t e_val  = (e_ext > e_open) ? e_ext : e_open;
@@ -324,7 +311,33 @@ int32_t delta_avx2_pssm_gapped_half(
                 scratch_h[j] = DELTA_NEG_INF;
                 scratch_e[j] = DELTA_NEG_INF;
                 f = DELTA_NEG_INF;
-                if (j > prev_hi) break;
+            }
+        }
+        for (; j <= s_rem; ++j) {
+            if (j > prev_hi + 1 && f < row_cutoff) break;
+            uint8_t sa = (dir > 0) ? s_seq[seed_s + j - 1] : s_seq[seed_s - j];
+            int32_t d_val = (prev_diag_h > DELTA_NEG_INF / 2)
+                          ? (prev_diag_h + (int32_t)row[sa])
+                          : DELTA_NEG_INF;
+            prev_diag_h = DELTA_NEG_INF;
+            int32_t e_val = DELTA_NEG_INF - g_oe;
+            int32_t h_val = (d_val >= e_val) ? d_val : e_val;
+            if (f > h_val) h_val = f;
+
+            if (h_val >= row_cutoff) {
+                scratch_h[j] = h_val;
+                scratch_e[j] = e_val;
+                if (h_val > row_max) row_max = h_val;
+                int32_t f_open = h_val - g_oe;
+                int32_t f_ext  = f - gap_extend;
+                f = (f_ext > f_open) ? f_ext : f_open;
+                if (first_ok > j) first_ok = j;
+                last_ok = j;
+            } else {
+                scratch_h[j] = DELTA_NEG_INF;
+                scratch_e[j] = DELTA_NEG_INF;
+                f = DELTA_NEG_INF;
+                break;
             }
         }
 

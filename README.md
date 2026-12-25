@@ -1214,7 +1214,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/deltablast-fast/README.md">deltablast-fast</a></b><br><sub>NCBI BLAST+ 2.9.0 (<code>deltablast</code>; completes 100% BLAST+!) · <a href="https://blast.ncbi.nlm.nih.gov/">Code</a> · <a href="https://doi.org/10.1186/1745-6150-7-12">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-2-2-14-1x.svg" alt="2.2-14.1x"><br><sub>14.07× vs 1t / 2.84–3.46× vs 16t (100k DB) · 3.16× 2-iter · 2.19× 575k</sub></td>
+      <td><img height="20" src="assets/badges/cpu-2-2-14-1x.svg" alt="2.2-14.1x"><br><sub>14.07× vs 1t / 2.84–3.46× vs 16t (100k DB) · 3.16× 2-iter · 2.19× 575k · v0.2.0: 1.43× 2-iter (16t) · 1.22× (8t) vs v0.1.0</sub></td>
       <td><sub>40.23s/8.11s → <b>2.86s</b> (q50) · 69.00s → <b>19.95s</b> (q500)</sub></td>
       <td><sub>95M → <b>165M</b> RAM (0 VRAM, AVX-512 / AVX2)</sub></td>
       <td><sub>96.8–97.0% rec (r=0.995) · 98.1% domain rec</sub></td>
