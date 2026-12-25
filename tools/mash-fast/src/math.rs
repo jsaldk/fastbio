@@ -15,13 +15,7 @@ pub fn mash_distance(common: u32, denom: u32, k: u32) -> f64 {
     }
     let j = (common as f64) / (denom as f64);
     let d = -(2.0 * j / (1.0 + j)).ln() / (k as f64);
-    if d > 1.0 {
-        1.0
-    } else if d < 0.0 {
-        0.0
-    } else {
-        d
-    }
+    d.clamp(0.0, 1.0)
 }
 
 /// Compute Mash screen identity from containment `c = shared / total`.
@@ -68,30 +62,23 @@ pub fn lgamma(x: f64) -> f64 {
     0.5 * (2.0 * std::f64::consts::PI).ln() + (z + 0.5) * t.ln() - t + sum.ln()
 }
 
-/// Exact binomial upper tail P(X >= x) for X ~ Binomial(n, r).
-/// Uses direct log-space summation from `x` upward (or `1 - lower` when `x < n*r`),
-/// matching GSL `gsl_cdf_binomial_Q(x - 1, r, n)` used by Mash v2.1 to ~1e-13.
-pub fn binomial_upper_tail(x: u32, n: u32, r: f64) -> f64 {
-    if x == 0 {
-        return 1.0;
-    }
-    if x > n || r <= 0.0 {
-        return 0.0;
-    }
-    if r >= 1.0 {
-        return 1.0;
-    }
-
+/// Exact binomial upper tail P(X >= x) using precomputed `lgamma(n+1)`, `lgamma(x+1)`, and `lgamma(n-x+1)`.
+#[inline]
+pub fn binomial_upper_tail_fast(
+    x: u32,
+    n: u32,
+    r: f64,
+    lgamma_n1: f64,
+    lgamma_x1: f64,
+    lgamma_nx1: f64,
+) -> f64 {
     let nf = n as f64;
     let mean = nf * r;
     let log_r = r.ln();
     let log_1mr = (-r).ln_1p();
-    let lgamma_n1 = lgamma(nf + 1.0);
 
-    // If x <= mean, compute 1 - P(X <= x - 1) to stay in the lower tail
     if (x as f64) <= mean {
         let mut cdf = 0.0f64;
-        // Start from i = x - 1 down to 0
         let start = x - 1;
         let log_p = lgamma_n1
             - lgamma((start + 1) as f64)
@@ -113,13 +100,7 @@ pub fn binomial_upper_tail(x: u32, n: u32, r: f64) -> f64 {
         return (1.0 - cdf).clamp(0.0, 1.0);
     }
 
-    // Upper tail: sum from i = x up to n using log-recurrence
-    let log_p0 = lgamma_n1
-        - lgamma((x + 1) as f64)
-        - lgamma((n - x + 1) as f64)
-        + (x as f64) * log_r
-        + ((n - x) as f64) * log_1mr;
-
+    let log_p0 = lgamma_n1 - lgamma_x1 - lgamma_nx1 + (x as f64) * log_r + ((n - x) as f64) * log_1mr;
     if log_p0 < -745.0 {
         return 0.0;
     }
@@ -136,25 +117,45 @@ pub fn binomial_upper_tail(x: u32, n: u32, r: f64) -> f64 {
     total.min(1.0)
 }
 
-/// Exact Mash v2.1 pairwise distance p-value.
+/// Exact binomial upper tail P(X >= x) for X ~ Binomial(n, r), accepting precomputed `lgamma(n + 1)`.
 #[inline]
-pub fn p_value_dist(
-    common: u32,
-    length_ref: u64,
-    length_qry: u64,
-    kmer_space: f64,
-    sketch_size: u32,
-) -> f64 {
-    if common == 0 {
+pub fn binomial_upper_tail_cached(x: u32, n: u32, r: f64, lgamma_n1: f64) -> f64 {
+    if x == 0 {
         return 1.0;
     }
-    if length_ref == 0 || length_qry == 0 {
+    if x > n || r <= 0.0 {
+        return 0.0;
+    }
+    if r >= 1.0 {
         return 1.0;
     }
-    let p_x = 1.0 / (1.0 + kmer_space / (length_ref as f64));
-    let p_y = 1.0 / (1.0 + kmer_space / (length_qry as f64));
+    let lg_x1 = lgamma((x + 1) as f64);
+    let lg_nx1 = lgamma((n - x + 1) as f64);
+    binomial_upper_tail_fast(x, n, r, lgamma_n1, lg_x1, lg_nx1)
+}
+
+/// Exact binomial upper tail P(X >= x) for X ~ Binomial(n, r).
+pub fn binomial_upper_tail(x: u32, n: u32, r: f64) -> f64 {
+    if x == 0 {
+        return 1.0;
+    }
+    if x > n || r <= 0.0 {
+        return 0.0;
+    }
+    if r >= 1.0 {
+        return 1.0;
+    }
+    binomial_upper_tail_cached(x, n, r, lgamma((n as f64) + 1.0))
+}
+
+/// Exact Mash v2.1 pairwise distance p-value using precomputed `p_x`, `p_y`, and `lgamma(denom + 1)`.
+#[inline]
+pub fn p_value_dist_fast(common: u32, p_x: f64, p_y: f64, sketch_size: u32, lgamma_n1: f64) -> f64 {
+    if common == 0 || p_x == 0.0 || p_y == 0.0 {
+        return 1.0;
+    }
     let r = p_x * p_y / (p_x + p_y - p_x * p_y);
-    binomial_upper_tail(common, sketch_size, r)
+    binomial_upper_tail_cached(common, sketch_size, r, lgamma_n1)
 }
 
 /// Exact Mash v2.1 screen containment p-value.
@@ -172,53 +173,106 @@ pub fn p_value_screen(
     binomial_upper_tail(shared, query_hashes, r)
 }
 
-/// Format a floating-point number identically to C++ `std::ostream` default (`%.6g`).
-pub fn fmt_cpp_g6(val: f64) -> String {
+/// Append a base-10 `u32` directly into `out` without `core::fmt` overhead.
+#[inline]
+pub fn push_u32(mut v: u32, out: &mut Vec<u8>) {
+    if v < 10 {
+        out.push(b'0' + v as u8);
+        return;
+    }
+    let mut buf = [0u8; 10];
+    let mut i = 10;
+    while v > 0 {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    out.extend_from_slice(&buf[i..]);
+}
+
+/// Append a `f64` formatted identically to C++ `std::ostream` default (`%.6g`) into `out`
+/// with zero heap allocation.
+#[inline]
+pub fn fmt_cpp_g6_buf(val: f64, out: &mut Vec<u8>) {
+    use std::io::Write;
     if val == 0.0 {
-        return "0".to_string();
+        out.push(b'0');
+        return;
     }
     if val.is_infinite() {
-        return if val.is_sign_positive() {
-            "inf".to_string()
-        } else {
-            "-inf".to_string()
-        };
+        out.extend_from_slice(if val.is_sign_positive() { b"inf" } else { b"-inf" });
+        return;
     }
     if val.is_nan() {
-        return "nan".to_string();
+        out.extend_from_slice(b"nan");
+        return;
     }
+    let mut stack = [0u8; 64];
+    let mut cur = std::io::Cursor::new(&mut stack[..]);
     let abs = val.abs();
     let exp = abs.log10().floor() as i32;
-    // Match printf("%.6g"): scientific if exp < -4 or exp >= 6
-    if exp < -4 || exp >= 6 {
-        let s = format!("{:.5e}", val);
-        // s is like "2.62501e-42" or "1.00000e-05"
-        let (mant, exp_part) = s.split_once('e').unwrap();
-        let mant_trimmed = if mant.contains('.') {
-            mant.trim_end_matches('0').trim_end_matches('.')
-        } else {
-            mant
-        };
-        let exp_num: i32 = exp_part.parse().unwrap();
-        if exp_num < 0 {
-            format!("{}e-{:02}", mant_trimmed, -exp_num)
-        } else {
-            format!("{}e+{:02}", mant_trimmed, exp_num)
+    if !(-4..6).contains(&exp) {
+        let _ = write!(cur, "{:.5e}", val);
+        let len = cur.position() as usize;
+        let s = &stack[..len];
+        if let Some(epos) = s.iter().position(|&b| b == b'e') {
+            let mut mant = &s[..epos];
+            if mant.contains(&b'.') {
+                while mant.last() == Some(&b'0') {
+                    mant = &mant[..mant.len() - 1];
+                }
+                if mant.last() == Some(&b'.') {
+                    mant = &mant[..mant.len() - 1];
+                }
+            }
+            out.extend_from_slice(mant);
+            out.push(b'e');
+            let exp_slice = &s[epos + 1..];
+            let neg = exp_slice.first() == Some(&b'-');
+            let digits = if neg || exp_slice.first() == Some(&b'+') {
+                &exp_slice[1..]
+            } else {
+                exp_slice
+            };
+            let mut exp_num = 0i32;
+            for &b in digits {
+                exp_num = exp_num * 10 + (b - b'0') as i32;
+            }
+            out.push(if neg { b'-' } else { b'+' });
+            if exp_num < 10 {
+                out.push(b'0');
+                out.push(b'0' + exp_num as u8);
+            } else {
+                push_u32(exp_num as u32, out);
+            }
         }
     } else {
         let dec = (5 - exp).max(0) as usize;
-        let s = format!("{:.*}", dec, val);
-        if s.contains('.') {
-            let t = s.trim_end_matches('0').trim_end_matches('.');
-            if t == "-0" {
-                "0".to_string()
-            } else {
-                t.to_string()
+        let _ = write!(cur, "{:.*}", dec, val);
+        let len = cur.position() as usize;
+        let mut s = &stack[..len];
+        if s.contains(&b'.') {
+            while s.last() == Some(&b'0') {
+                s = &s[..s.len() - 1];
             }
-        } else {
-            s
+            if s.last() == Some(&b'.') {
+                s = &s[..s.len() - 1];
+            }
+            if s == b"-0" {
+                out.push(b'0');
+                return;
+            }
         }
+        out.extend_from_slice(s);
     }
+}
+
+/// Format a floating-point number identically to C++ `std::ostream` default (`%.6g`).
+pub fn fmt_cpp_g6(val: f64) -> String {
+    let mut out = Vec::with_capacity(24);
+    fmt_cpp_g6_buf(val, &mut out);
+    // Safety: fmt_cpp_g6_buf only pushes ASCII bytes.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 /// Normal inverse CDF (Acklam's rational approximation, accurate to <1.15e-9) for `mash bounds`.
@@ -227,7 +281,7 @@ pub fn norm_inv(p: f64) -> f64 {
         -3.969_683_028_665_376e1,
         2.209_460_984_245_205e2,
         -2.759_285_104_469_687e2,
-        1.383_577_518_672_690e2,
+        1.383_577_518_672_69e2,
         -3.066_479_806_614_716e1,
         2.506_628_277_459_239e0,
     ];

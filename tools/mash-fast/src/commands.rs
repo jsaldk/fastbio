@@ -8,7 +8,8 @@
 
 use crate::capnp::{read_msh, write_msh, SketchEntry, SketchFile};
 use crate::math::{
-    fmt_cpp_g6, mash_distance, mash_screen_identity, p_value_dist, p_value_screen,
+    fmt_cpp_g6, fmt_cpp_g6_buf, lgamma, mash_distance, mash_screen_identity, p_value_dist_fast,
+    p_value_screen, push_u32,
 };
 use crate::seqio::{is_msh_path, SeqReader, SeqRecord};
 use crate::simd;
@@ -317,22 +318,165 @@ struct PairResult {
     denom: u32,
 }
 
-#[inline]
-fn compare_sketches(
-    a: &SketchEntry,
-    b: &SketchEntry,
+/// Precomputed L1-resident tables for exact `dist` / `triangle` hot loops when `denom == max_size`.
+struct DistTables {
     max_size: usize,
-    k: u32,
-    kmer_space: f64,
-) -> PairResult {
-    let (common, denom) = simd::intersect_sorted_u64(&a.hashes, &b.hashes, max_size);
-    let dist = mash_distance(common, denom, k);
-    let pval = p_value_dist(common, a.length, b.length, kmer_space, denom);
-    PairResult {
-        dist,
-        pval,
-        common,
-        denom,
+    lgamma_tbl: Vec<f64>,
+    lgamma_max1: f64,
+    dist_val: Vec<f64>,
+    dist_str_data: Vec<u8>,
+    dist_str_off: Vec<u32>,
+}
+
+impl DistTables {
+    fn new(max_size: usize, k: u32) -> Self {
+        let cap = max_size + 1;
+        let lgamma_max1 = lgamma((max_size as f64) + 1.0);
+        let lgamma_tbl = if max_size <= 16384 {
+            (0..=max_size).map(|i| lgamma((i + 1) as f64)).collect()
+        } else {
+            Vec::new()
+        };
+        let mut dist_val = Vec::new();
+        let mut dist_str_data = Vec::new();
+        let mut dist_str_off = Vec::new();
+        if max_size <= 16384 {
+            dist_val.reserve(cap);
+            dist_str_off.reserve(cap + 1);
+            dist_str_off.push(0);
+            let mut tmp = Vec::with_capacity(24);
+            for c in 0..=max_size {
+                let d = mash_distance(c as u32, max_size as u32, k);
+                dist_val.push(d);
+                tmp.clear();
+                if c == 0 {
+                    tmp.push(b'1');
+                } else if c == max_size {
+                    tmp.push(b'0');
+                } else {
+                    fmt_cpp_g6_buf(d, &mut tmp);
+                }
+                dist_str_data.extend_from_slice(&tmp);
+                dist_str_off.push(dist_str_data.len() as u32);
+            }
+        }
+        Self {
+            max_size,
+            lgamma_tbl,
+            lgamma_max1,
+            dist_val,
+            dist_str_data,
+            dist_str_off,
+        }
+    }
+
+    #[inline(always)]
+    fn dist_bytes<'a>(&'a self, common: u32, denom: u32, dist: f64, tmp: &'a mut Vec<u8>) -> &'a [u8] {
+        if denom as usize == self.max_size && !self.dist_str_off.is_empty() {
+            let idx = common as usize;
+            let s = self.dist_str_off[idx] as usize;
+            let e = self.dist_str_off[idx + 1] as usize;
+            &self.dist_str_data[s..e]
+        } else if common == 0 {
+            b"1"
+        } else if common == denom {
+            b"0"
+        } else {
+            tmp.clear();
+            fmt_cpp_g6_buf(dist, tmp);
+            tmp.as_slice()
+        }
+    }
+
+    #[inline(always)]
+    fn compare(
+        &self,
+        a: &SketchEntry,
+        b: &SketchEntry,
+        px: f64,
+        py: f64,
+        k: u32,
+        max_distance: f64,
+    ) -> Option<PairResult> {
+        let (common, denom) = simd::intersect_sorted_u64(&a.hashes, &b.hashes, self.max_size);
+        let is_full = denom as usize == self.max_size && !self.dist_val.is_empty();
+        let dist = if is_full {
+            self.dist_val[common as usize]
+        } else {
+            mash_distance(common, denom, k)
+        };
+        if dist > max_distance {
+            return None;
+        }
+        let pval = if is_full && common > 0 && px != 0.0 && py != 0.0 {
+            let r = px * py / (px + py - px * py);
+            if r >= 1.0 {
+                1.0
+            } else if r <= 0.0 {
+                0.0
+            } else {
+                let x = common;
+                let n = denom;
+                let lg_x1 = self.lgamma_tbl[x as usize];
+                let lg_nx1 = self.lgamma_tbl[(n - x) as usize];
+                crate::math::binomial_upper_tail_fast(x, n, r, self.lgamma_max1, lg_x1, lg_nx1)
+            }
+        } else {
+            let lg = if denom as usize == self.max_size {
+                self.lgamma_max1
+            } else {
+                lgamma((denom as f64) + 1.0)
+            };
+            p_value_dist_fast(common, px, py, denom, lg)
+        };
+        Some(PairResult {
+            dist,
+            pval,
+            common,
+            denom,
+        })
+    }
+}
+
+#[inline]
+fn sketch_prob(len: u64, kmer_space: f64) -> f64 {
+    if len == 0 {
+        0.0
+    } else {
+        1.0 / (1.0 + kmer_space / (len as f64))
+    }
+}
+
+#[inline]
+fn write_dist_line(
+    buf: &mut Vec<u8>,
+    r_name: &[u8],
+    q_name: &[u8],
+    pr: PairResult,
+    tables: &DistTables,
+    tmp: &mut Vec<u8>,
+) {
+    buf.extend_from_slice(r_name);
+    buf.push(b'\t');
+    buf.extend_from_slice(q_name);
+    buf.push(b'\t');
+    if pr.common == 0 {
+        buf.extend_from_slice(b"1\t1\t0/");
+        push_u32(pr.denom, buf);
+        buf.push(b'\n');
+    } else {
+        buf.extend_from_slice(tables.dist_bytes(pr.common, pr.denom, pr.dist, tmp));
+        buf.push(b'\t');
+        if pr.pval == 0.0 {
+            buf.push(b'0');
+        } else {
+            fmt_cpp_g6_buf(pr.pval, buf);
+        }
+        buf.push(b'\t');
+        push_u32(pr.common, buf);
+        buf.push(b'/');
+        push_u32(pr.denom, buf);
+        buf.push(b'\n');
     }
 }
 
@@ -417,67 +561,55 @@ pub fn run_dist(
         return w.flush();
     }
 
+    let tables = Arc::new(DistTables::new(max_size, k));
+    let ref_px: Vec<f64> = ref_sf
+        .sketches
+        .iter()
+        .map(|r| sketch_prob(r.length, kmer_space))
+        .collect();
+
     let threads = opts.threads.max(1).min(n_qry);
     if threads <= 1 || (n_ref * n_qry) < 256 {
-        // Direct single-thread path with zero-overhead formatting for common/zero cases
+        let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
+        let mut tmp: Vec<u8> = Vec::with_capacity(24);
         for q in &qry_sketches {
+            let py = sketch_prob(q.length, kmer_space);
+            line_buf.clear();
             if opts.tabular {
-                w.write_all(q.name.as_bytes())?;
-                for r in &ref_sf.sketches {
-                    let pr = compare_sketches(r, q, max_size, k, kmer_space);
-                    w.write_all(b"\t")?;
-                    if pr.pval <= opts.max_pvalue && pr.dist <= opts.max_distance {
-                        if pr.common == 0 {
-                            w.write_all(b"1")?;
-                        } else if pr.common == pr.denom {
-                            w.write_all(b"0")?;
-                        } else {
-                            w.write_all(fmt_cpp_g6(pr.dist).as_bytes())?;
+                line_buf.extend_from_slice(q.name.as_bytes());
+                for (ri, r) in ref_sf.sketches.iter().enumerate() {
+                    line_buf.push(b'\t');
+                    if let Some(pr) =
+                        tables.compare(r, q, ref_px[ri], py, k, opts.max_distance)
+                    {
+                        if pr.pval <= opts.max_pvalue {
+                            line_buf.extend_from_slice(
+                                tables.dist_bytes(pr.common, pr.denom, pr.dist, &mut tmp),
+                            );
                         }
                     }
                 }
-                w.write_all(b"\n")?;
+                line_buf.push(b'\n');
+                w.write_all(&line_buf)?;
             } else {
-                for r in &ref_sf.sketches {
-                    let pr = compare_sketches(r, q, max_size, k, kmer_space);
-                    if pr.pval <= opts.max_pvalue && pr.dist <= opts.max_distance {
-                        w.write_all(r.name.as_bytes())?;
-                        w.write_all(b"\t")?;
-                        w.write_all(q.name.as_bytes())?;
-                        w.write_all(b"\t")?;
-                        if pr.common == 0 {
-                            writeln!(w, "1\t1\t0/{}", pr.denom)?;
-                        } else if pr.common == pr.denom {
-                            if pr.pval == 0.0 {
-                                writeln!(w, "0\t0\t{}/{}", pr.common, pr.denom)?;
-                            } else {
-                                writeln!(
-                                    w,
-                                    "0\t{}\t{}/{}",
-                                    fmt_cpp_g6(pr.pval),
-                                    pr.common,
-                                    pr.denom
-                                )?;
-                            }
-                        } else if pr.pval == 0.0 {
-                            writeln!(
-                                w,
-                                "{}\t0\t{}/{}",
-                                fmt_cpp_g6(pr.dist),
-                                pr.common,
-                                pr.denom
-                            )?;
-                        } else {
-                            writeln!(
-                                w,
-                                "{}\t{}\t{}/{}",
-                                fmt_cpp_g6(pr.dist),
-                                fmt_cpp_g6(pr.pval),
-                                pr.common,
-                                pr.denom
-                            )?;
+                for (ri, r) in ref_sf.sketches.iter().enumerate() {
+                    if let Some(pr) =
+                        tables.compare(r, q, ref_px[ri], py, k, opts.max_distance)
+                    {
+                        if pr.pval <= opts.max_pvalue {
+                            write_dist_line(
+                                &mut line_buf,
+                                r.name.as_bytes(),
+                                q.name.as_bytes(),
+                                pr,
+                                &tables,
+                                &mut tmp,
+                            );
                         }
                     }
+                }
+                if !line_buf.is_empty() {
+                    w.write_all(&line_buf)?;
                 }
             }
         }
@@ -485,8 +617,8 @@ pub fn run_dist(
     }
 
     // Multi-threaded parallel distance computation: format query rows in parallel and emit in exact order!
-    // Pre-cache Ref/Query common/denom for fast formatting; use a thread-local raw byte buffer to avoid fmt overhead!
     let refs_arc = Arc::new(ref_sf.sketches);
+    let ref_px_arc = Arc::new(ref_px);
     let qrys_arc = Arc::new(qry_sketches);
     let next_q = Arc::new(AtomicUsize::new(0));
     let row_bufs: Arc<Mutex<Vec<Option<Vec<u8>>>>> =
@@ -500,11 +632,13 @@ pub fn run_dist(
     let mut handles = Vec::with_capacity(threads);
     for _ in 0..threads {
         let refs = Arc::clone(&refs_arc);
+        let rpx = Arc::clone(&ref_px_arc);
         let qrys = Arc::clone(&qrys_arc);
+        let tbl = Arc::clone(&tables);
         let nq = Arc::clone(&next_q);
         let rows = Arc::clone(&row_bufs);
         handles.push(std::thread::spawn(move || {
-            use std::io::Write as IoWrite;
+            let mut tmp: Vec<u8> = Vec::with_capacity(24);
             loop {
                 let start = nq.fetch_add(batch_sz, Ordering::Relaxed);
                 if start >= qrys.len() {
@@ -514,46 +648,33 @@ pub fn run_dist(
                 let mut local = Vec::with_capacity(end - start);
                 for qi in start..end {
                     let q = &qrys[qi];
+                    let py = sketch_prob(q.length, kmer_space);
                     let mut buf: Vec<u8> = Vec::with_capacity(refs.len() * 40);
                     if tabular {
                         buf.extend_from_slice(q.name.as_bytes());
-                        for r in refs.iter() {
-                            let pr = compare_sketches(r, q, max_size, k, kmer_space);
+                        for (ri, r) in refs.iter().enumerate() {
                             buf.push(b'\t');
-                            if pr.pval <= max_p && pr.dist <= max_d {
-                                buf.extend_from_slice(fmt_cpp_g6(pr.dist).as_bytes());
+                            if let Some(pr) = tbl.compare(r, q, rpx[ri], py, k, max_d) {
+                                if pr.pval <= max_p {
+                                    buf.extend_from_slice(
+                                        tbl.dist_bytes(pr.common, pr.denom, pr.dist, &mut tmp),
+                                    );
+                                }
                             }
                         }
                         buf.push(b'\n');
                     } else {
-                        for r in refs.iter() {
-                            let pr = compare_sketches(r, q, max_size, k, kmer_space);
-                            if pr.pval <= max_p && pr.dist <= max_d {
-                                buf.extend_from_slice(r.name.as_bytes());
-                                buf.push(b'\t');
-                                buf.extend_from_slice(q.name.as_bytes());
-                                buf.push(b'\t');
-                                if pr.common == 0 {
-                                    buf.extend_from_slice(b"1\t1\t0/");
-                                    let _ = write!(buf, "{}\n", pr.denom);
-                                } else if pr.common == pr.denom {
-                                    buf.extend_from_slice(b"0\t");
-                                    if pr.pval == 0.0 {
-                                        buf.extend_from_slice(b"0\t");
-                                    } else {
-                                        buf.extend_from_slice(fmt_cpp_g6(pr.pval).as_bytes());
-                                        buf.push(b'\t');
-                                    }
-                                    let _ = write!(buf, "{}/{}\n", pr.common, pr.denom);
-                                } else {
-                                    buf.extend_from_slice(fmt_cpp_g6(pr.dist).as_bytes());
-                                    buf.push(b'\t');
-                                    if pr.pval == 0.0 {
-                                        buf.push(b'0');
-                                    } else {
-                                        buf.extend_from_slice(fmt_cpp_g6(pr.pval).as_bytes());
-                                    }
-                                    let _ = write!(buf, "\t{}/{}\n", pr.common, pr.denom);
+                        for (ri, r) in refs.iter().enumerate() {
+                            if let Some(pr) = tbl.compare(r, q, rpx[ri], py, k, max_d) {
+                                if pr.pval <= max_p {
+                                    write_dist_line(
+                                        &mut buf,
+                                        r.name.as_bytes(),
+                                        q.name.as_bytes(),
+                                        pr,
+                                        &tbl,
+                                        &mut tmp,
+                                    );
                                 }
                             }
                         }
@@ -573,10 +694,8 @@ pub fn run_dist(
     }
 
     let mut guard = row_bufs.lock().unwrap();
-    for slot in guard.iter_mut() {
-        if let Some(ref b) = slot {
-            w.write_all(b)?;
-        }
+    for b in guard.iter_mut().flatten() {
+        w.write_all(b)?;
     }
     w.flush()
 }
@@ -615,6 +734,13 @@ pub fn run_triangle(inputs: &[String], opts: &TriangleOptions) -> io::Result<()>
         return w.flush();
     }
 
+    let tables = Arc::new(DistTables::new(max_size, k));
+    let px_all: Vec<f64> = sf
+        .sketches
+        .iter()
+        .map(|s| sketch_prob(s.length, kmer_space))
+        .collect();
+
     let threads = opts.threads.max(1).min(n);
     let use_comment = opts.use_comment;
     let edge_list = opts.edge_list;
@@ -622,57 +748,66 @@ pub fn run_triangle(inputs: &[String], opts: &TriangleOptions) -> io::Result<()>
     let mut max_pval = 0.0f64;
 
     if threads <= 1 || n < 32 {
+        let mut line_buf: Vec<u8> = Vec::with_capacity(n * 12 + 64);
+        let mut tmp: Vec<u8> = Vec::with_capacity(24);
         for i in 0..n {
             let si = &sf.sketches[i];
             let label_i = if use_comment { &si.comment } else { &si.name };
+            line_buf.clear();
             if !edge_list {
-                write!(w, "{}", label_i)?;
+                line_buf.extend_from_slice(label_i.as_bytes());
             }
             for j in 0..i {
                 let sj = &sf.sketches[j];
-                let pr = compare_sketches(si, sj, max_size, k, kmer_space);
+                let pr = tables
+                    .compare(si, sj, px_all[i], px_all[j], k, f64::INFINITY)
+                    .unwrap();
                 if pr.pval > max_pval {
                     max_pval = pr.pval;
                 }
                 if edge_list {
                     let label_j = if use_comment { &sj.comment } else { &sj.name };
-                    writeln!(
-                        w,
-                        "{}\t{}\t{}\t{}\t{}/{}",
-                        label_i,
-                        label_j,
-                        fmt_cpp_g6(pr.dist),
-                        fmt_cpp_g6(pr.pval),
-                        pr.common,
-                        pr.denom
-                    )?;
+                    write_dist_line(
+                        &mut line_buf,
+                        label_i.as_bytes(),
+                        label_j.as_bytes(),
+                        pr,
+                        &tables,
+                        &mut tmp,
+                    );
                 } else {
-                    write!(w, "\t{}", fmt_cpp_g6(pr.dist))?;
+                    line_buf.push(b'\t');
+                    line_buf.extend_from_slice(
+                        tables.dist_bytes(pr.common, pr.denom, pr.dist, &mut tmp),
+                    );
                 }
             }
             if !edge_list {
-                writeln!(w)?;
+                line_buf.push(b'\n');
             }
+            w.write_all(&line_buf)?;
         }
     } else {
         // Compute rows 0..n in parallel using dynamic work stealing (heavier rows have larger i)
         let sketches = Arc::new(sf.sketches);
+        let px_arc = Arc::new(px_all);
         let next_row = Arc::new(AtomicUsize::new(0));
-        let rows: Arc<Mutex<Vec<Option<String>>>> =
+        let rows: Arc<Mutex<Vec<Option<Vec<u8>>>>> =
             Arc::new(Mutex::new((0..n).map(|_| None).collect()));
         let worker_max_p: Arc<Mutex<f64>> = Arc::new(Mutex::new(0.0));
 
         let mut handles = Vec::with_capacity(threads);
         for _ in 0..threads {
             let sk = Arc::clone(&sketches);
+            let px = Arc::clone(&px_arc);
+            let tbl = Arc::clone(&tables);
             let nr = Arc::clone(&next_row);
             let out_rows = Arc::clone(&rows);
             let wmp = Arc::clone(&worker_max_p);
             handles.push(std::thread::spawn(move || {
-                use std::fmt::Write as FmtWrite;
                 let mut local_max_p = 0.0f64;
+                let mut tmp: Vec<u8> = Vec::with_capacity(24);
                 loop {
-                    // Take from high i downward so large rows start first (LPT load balancing!)
                     let rev_i = nr.fetch_add(1, Ordering::Relaxed);
                     if rev_i >= sk.len() {
                         break;
@@ -680,37 +815,40 @@ pub fn run_triangle(inputs: &[String], opts: &TriangleOptions) -> io::Result<()>
                     let i = sk.len() - 1 - rev_i;
                     let si = &sk[i];
                     let label_i = if use_comment { &si.comment } else { &si.name };
-                    let mut s = String::with_capacity(i * 12 + label_i.len() + 2);
+                    let mut buf = Vec::with_capacity(i * 12 + label_i.len() + 2);
                     if !edge_list {
-                        s.push_str(label_i);
+                        buf.extend_from_slice(label_i.as_bytes());
                     }
                     for j in 0..i {
                         let sj = &sk[j];
-                        let pr = compare_sketches(si, sj, max_size, k, kmer_space);
+                        let pr = tbl
+                            .compare(si, sj, px[i], px[j], k, f64::INFINITY)
+                            .unwrap();
                         if pr.pval > local_max_p {
                             local_max_p = pr.pval;
                         }
                         if edge_list {
                             let label_j = if use_comment { &sj.comment } else { &sj.name };
-                            let _ = writeln!(
-                                s,
-                                "{}\t{}\t{}\t{}\t{}/{}",
-                                label_i,
-                                label_j,
-                                fmt_cpp_g6(pr.dist),
-                                fmt_cpp_g6(pr.pval),
-                                pr.common,
-                                pr.denom
+                            write_dist_line(
+                                &mut buf,
+                                label_i.as_bytes(),
+                                label_j.as_bytes(),
+                                pr,
+                                &tbl,
+                                &mut tmp,
                             );
                         } else {
-                            let _ = write!(s, "\t{}", fmt_cpp_g6(pr.dist));
+                            buf.push(b'\t');
+                            buf.extend_from_slice(
+                                tbl.dist_bytes(pr.common, pr.denom, pr.dist, &mut tmp),
+                            );
                         }
                     }
                     if !edge_list {
-                        s.push('\n');
+                        buf.push(b'\n');
                     }
                     let mut g = out_rows.lock().unwrap();
-                    g[i] = Some(s);
+                    g[i] = Some(buf);
                 }
                 let mut mp = wmp.lock().unwrap();
                 if local_max_p > *mp {
@@ -724,10 +862,8 @@ pub fn run_triangle(inputs: &[String], opts: &TriangleOptions) -> io::Result<()>
         }
         max_pval = *worker_max_p.lock().unwrap();
         let guard = rows.lock().unwrap();
-        for slot in guard.iter() {
-            if let Some(ref s) = slot {
-                w.write_all(s.as_bytes())?;
-            }
+        for b in guard.iter().flatten() {
+            w.write_all(b)?;
         }
     }
 

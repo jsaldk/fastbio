@@ -207,7 +207,7 @@ fn try_parse_sketch_flag(
         "-k" => {
             let v = next_arg(args, i, "-k")?;
             let k = parse_u32(&v, "-k")?;
-            if k < 1 || k > 32 {
+            if !(1..=32).contains(&k) {
                 return Err(format!("k-mer size must be in 1..=32 (got {})", k));
             }
             params.kmer_size = k;

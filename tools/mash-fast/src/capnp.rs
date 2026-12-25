@@ -529,7 +529,7 @@ fn push_text(words: &mut Vec<u64>, ptr_widx: usize, s: &str) {
     let offset = target_widx - ptr_widx - 1;
     words[ptr_widx] = make_list_ptr(offset, 2, total_bytes);
 
-    let nwords = (total_bytes + 7) / 8;
+    let nwords = total_bytes.div_ceil(8);
     let start = words.len();
     words.resize(start + nwords, 0u64);
     for (i, &b) in bytes.iter().enumerate() {
@@ -543,7 +543,7 @@ fn push_u32_list(words: &mut Vec<u64>, ptr_widx: usize, vals: &[u32]) {
     let target_widx = words.len();
     let offset = target_widx - ptr_widx - 1;
     words[ptr_widx] = make_list_ptr(offset, 4, vals.len());
-    let nwords = (vals.len() + 1) / 2;
+    let nwords = vals.len().div_ceil(2);
     let start = words.len();
     words.resize(start + nwords, 0u64);
     for (i, &v) in vals.iter().enumerate() {

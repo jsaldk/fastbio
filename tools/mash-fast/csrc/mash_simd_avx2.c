@@ -416,6 +416,150 @@ size_t mash_hash_dna_canon_run_avx2(
         }
 
         size_t i = start_i;
+        for (; i + 12 <= safe_n; i += 12) {
+            const uint8_t *p[12];
+            for (int u = 0; u < 12; u++) {
+                p[u] = choose_canon_branchless(fwd + i + u, rev + (n - 1 - i - u), k);
+            }
+
+            /* 4 scalar lanes execute on integer ALU imul concurrently with AVX2 vpmuludq */
+            const uint64_t C1 = 0x87c37b91114253d5ULL;
+            const uint64_t C2 = 0x4cf5ad432745937fULL;
+            uint64_t sh1[4], sh2[4];
+            for (int u = 0; u < 4; u++) {
+                uint64_t sk1 = load_u64_le(p[8 + u]) * C1;
+                sk1 = ((sk1 << 31) | (sk1 >> 33)) * C2;
+                uint64_t h1 = (uint64_t)seed ^ sk1;
+                h1 = (((h1 << 27) | (h1 >> 37)) + (uint64_t)seed) * 5ULL + 0x52dce729ULL;
+                sh1[u] = h1;
+                sh2[u] = (uint64_t)seed;
+            }
+
+            __m256i ha, hb;
+            /* Start AVX2 8-way interleaved with scalar k2/tail/fmix */
+            __m256i w0a = _mm256_set_epi64x(
+                (long long)load_u64_le(p[3]), (long long)load_u64_le(p[2]),
+                (long long)load_u64_le(p[1]), (long long)load_u64_le(p[0]));
+            __m256i w0b = _mm256_set_epi64x(
+                (long long)load_u64_le(p[7]), (long long)load_u64_le(p[6]),
+                (long long)load_u64_le(p[5]), (long long)load_u64_le(p[4]));
+            __m256i w1a = _mm256_set_epi64x(
+                (long long)load_u64_le(p[3] + 8), (long long)load_u64_le(p[2] + 8),
+                (long long)load_u64_le(p[1] + 8), (long long)load_u64_le(p[0] + 8));
+            __m256i w1b = _mm256_set_epi64x(
+                (long long)load_u64_le(p[7] + 8), (long long)load_u64_le(p[6] + 8),
+                (long long)load_u64_le(p[5] + 8), (long long)load_u64_le(p[4] + 8));
+            __m256i w2a = _mm256_set_epi64x(
+                (long long)(load_u64_le(p[3] + 16) & tail_mask), (long long)(load_u64_le(p[2] + 16) & tail_mask),
+                (long long)(load_u64_le(p[1] + 16) & tail_mask), (long long)(load_u64_le(p[0] + 16) & tail_mask));
+            __m256i w2b = _mm256_set_epi64x(
+                (long long)(load_u64_le(p[7] + 16) & tail_mask), (long long)(load_u64_le(p[6] + 16) & tail_mask),
+                (long long)(load_u64_le(p[5] + 16) & tail_mask), (long long)(load_u64_le(p[4] + 16) & tail_mask));
+
+            const __m256i c1    = _mm256_set1_epi64x((long long)C1);
+            const __m256i c1_hi = _mm256_set1_epi64x((long long)(C1 >> 32));
+            const __m256i c2    = _mm256_set1_epi64x((long long)C2);
+            const __m256i c2_hi = _mm256_set1_epi64x((long long)(C2 >> 32));
+            const __m256i m1    = _mm256_set1_epi64x((long long)0xff51afd7ed558ccdULL);
+            const __m256i m1_hi = _mm256_set1_epi64x((long long)(0xff51afd7ed558ccdULL >> 32));
+            const __m256i m2    = _mm256_set1_epi64x((long long)0xc4ceb9fe1a85ec53ULL);
+            const __m256i m2_hi = _mm256_set1_epi64x((long long)(0xc4ceb9fe1a85ec53ULL >> 32));
+            const __m256i n1    = _mm256_set1_epi64x((long long)0x52dce729ULL);
+            const __m256i n2    = _mm256_set1_epi64x((long long)0x38495ab5ULL);
+            const __m256i vlen  = _mm256_set1_epi64x((long long)k);
+            const __m256i vseed = _mm256_set1_epi64x((long long)(uint64_t)seed);
+
+            __m256i h1a = vseed, h2a = vseed;
+            __m256i h1b = vseed, h2b = vseed;
+
+            __m256i k1a = mul64_const_avx2(w0a, c1, c1_hi);
+            __m256i k1b = mul64_const_avx2(w0b, c1, c1_hi);
+            k1a = mul64_const_avx2(rotl64_avx2(k1a, 31), c2, c2_hi);
+            k1b = mul64_const_avx2(rotl64_avx2(k1b, 31), c2, c2_hi);
+            h1a = _mm256_add_epi64(rotl64_avx2(_mm256_xor_si256(h1a, k1a), 27), h2a);
+            h1b = _mm256_add_epi64(rotl64_avx2(_mm256_xor_si256(h1b, k1b), 27), h2b);
+            h1a = _mm256_add_epi64(_mm256_add_epi64(_mm256_slli_epi64(h1a, 2), h1a), n1);
+            h1b = _mm256_add_epi64(_mm256_add_epi64(_mm256_slli_epi64(h1b, 2), h1b), n1);
+
+            for (int u = 0; u < 4; u++) {
+                uint64_t sk2 = load_u64_le(p[8 + u] + 8) * C2;
+                sk2 = ((sk2 << 33) | (sk2 >> 31)) * C1;
+                uint64_t h2 = sh2[u] ^ sk2;
+                sh2[u] = (((h2 << 31) | (h2 >> 33)) + sh1[u]) * 5ULL + 0x38495ab5ULL;
+            }
+
+            __m256i k2a = mul64_const_avx2(w1a, c2, c2_hi);
+            __m256i k2b = mul64_const_avx2(w1b, c2, c2_hi);
+            k2a = mul64_const_avx2(rotl64_avx2(k2a, 33), c1, c1_hi);
+            k2b = mul64_const_avx2(rotl64_avx2(k2b, 33), c1, c1_hi);
+            h2a = _mm256_add_epi64(rotl64_avx2(_mm256_xor_si256(h2a, k2a), 31), h1a);
+            h2b = _mm256_add_epi64(rotl64_avx2(_mm256_xor_si256(h2b, k2b), 31), h1b);
+            h2a = _mm256_add_epi64(_mm256_add_epi64(_mm256_slli_epi64(h2a, 2), h2a), n2);
+            h2b = _mm256_add_epi64(_mm256_add_epi64(_mm256_slli_epi64(h2b, 2), h2b), n2);
+
+            uint64_t hs[4];
+            for (int u = 0; u < 4; u++) {
+                uint64_t tk = (load_u64_le(p[8 + u] + 16) & tail_mask) * C1;
+                tk = ((tk << 31) | (tk >> 33)) * C2;
+                uint64_t h1 = (sh1[u] ^ tk) ^ (uint64_t)k;
+                uint64_t h2 = sh2[u] ^ (uint64_t)k;
+                h1 += h2; h2 += h1;
+                h1 ^= h1 >> 33; h1 *= 0xff51afd7ed558ccdULL;
+                h1 ^= h1 >> 33; h1 *= 0xc4ceb9fe1a85ec53ULL;
+                h1 ^= h1 >> 33;
+                h2 ^= h2 >> 33; h2 *= 0xff51afd7ed558ccdULL;
+                h2 ^= h2 >> 33; h2 *= 0xc4ceb9fe1a85ec53ULL;
+                h2 ^= h2 >> 33;
+                hs[u] = h1 + h2;
+            }
+
+            __m256i tka = mul64_const_avx2(w2a, c1, c1_hi);
+            __m256i tkb = mul64_const_avx2(w2b, c1, c1_hi);
+            tka = mul64_const_avx2(rotl64_avx2(tka, 31), c2, c2_hi);
+            tkb = mul64_const_avx2(rotl64_avx2(tkb, 31), c2, c2_hi);
+            h1a = _mm256_xor_si256(_mm256_xor_si256(h1a, tka), vlen);
+            h2a = _mm256_xor_si256(h2a, vlen);
+            h1b = _mm256_xor_si256(_mm256_xor_si256(h1b, tkb), vlen);
+            h2b = _mm256_xor_si256(h2b, vlen);
+            h1a = _mm256_add_epi64(h1a, h2a);
+            h2a = _mm256_add_epi64(h2a, h1a);
+            h1b = _mm256_add_epi64(h1b, h2b);
+            h2b = _mm256_add_epi64(h2b, h1b);
+            ha = _mm256_add_epi64(fmix64_fast_avx2(h1a, m1, m1_hi, m2, m2_hi),
+                                  fmix64_fast_avx2(h2a, m1, m1_hi, m2, m2_hi));
+            hb = _mm256_add_epi64(fmix64_fast_avx2(h1b, m1, m1_hi, m2, m2_hi),
+                                  fmix64_fast_avx2(h2b, m1, m1_hi, m2, m2_hi));
+
+            if (!use64) {
+                ha = _mm256_and_si256(ha, mask32);
+                hb = _mm256_and_si256(hb, mask32);
+                hs[0] &= 0xFFFFFFFFULL; hs[1] &= 0xFFFFFFFFULL;
+                hs[2] &= 0xFFFFFFFFULL; hs[3] &= 0xFFFFFFFFULL;
+            }
+
+            uint32_t ma = cmp_ule_mask4_avx2(ha, thresh_biased, sign_bit);
+            uint32_t mb = cmp_ule_mask4_avx2(hb, thresh_biased, sign_bit);
+            uint32_t sc_hit = (hs[0] <= threshold) | (hs[1] <= threshold) |
+                              (hs[2] <= threshold) | (hs[3] <= threshold);
+            if (__builtin_expect((ma | mb | sc_hit) != 0, 0)) {
+                if (ma | mb) {
+                    uint64_t tmp[8];
+                    _mm256_storeu_si256((__m256i *)tmp, ha);
+                    _mm256_storeu_si256((__m256i *)(tmp + 4), hb);
+                    uint32_t m = ma | (mb << 4);
+                    while (m && out_n < out_cap) {
+                        int idx = __builtin_ctz(m);
+                        out_hashes[out_n++] = tmp[idx];
+                        m &= m - 1;
+                    }
+                }
+                for (int u = 0; u < 4; u++) {
+                    if (hs[u] <= threshold && out_n < out_cap) {
+                        out_hashes[out_n++] = hs[u];
+                    }
+                }
+            }
+        }
         for (; i + 8 <= safe_n; i += 8) {
             const uint8_t *p0 = choose_canon_branchless(fwd + i,     rev + (n - 1 - i), k);
             const uint8_t *p1 = choose_canon_branchless(fwd + i + 1, rev + (n - 2 - i), k);

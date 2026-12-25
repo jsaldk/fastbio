@@ -14,7 +14,7 @@ pub struct SeqRecord {
 
 enum ReaderInner {
     Plain(BufReader<Box<dyn Read + Send>>),
-    Gzip(BufReader<MultiGzDecoder<BufReader<Box<dyn Read + Send>>>>),
+    Gzip(Box<BufReader<MultiGzDecoder<BufReader<Box<dyn Read + Send>>>>>),
 }
 
 pub struct SeqReader {
@@ -42,7 +42,10 @@ impl SeqReader {
         let peek = br.fill_buf()?;
         let is_gz = peek.len() >= 2 && peek[0] == 0x1f && peek[1] == 0x8b;
         let inner = if is_gz {
-            ReaderInner::Gzip(BufReader::with_capacity(256 * 1024, MultiGzDecoder::new(br)))
+            ReaderInner::Gzip(Box::new(BufReader::with_capacity(
+                256 * 1024,
+                MultiGzDecoder::new(br),
+            )))
         } else {
             ReaderInner::Plain(br)
         };
@@ -62,7 +65,7 @@ impl SeqReader {
             ReaderInner::Plain(r) => r.read_until(b'\n', dst)?,
             ReaderInner::Gzip(r) => r.read_until(b'\n', dst)?,
         };
-        while dst.last().map_or(false, |&b| b == b'\n' || b == b'\r') {
+        while dst.last().is_some_and(|&b| b == b'\n' || b == b'\r') {
             dst.pop();
         }
         Ok(n)

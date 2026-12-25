@@ -34,6 +34,34 @@ sketch -a 20k proteins (8 Maa)         | 16t |    0.260s |    0.050s |   5.21x |
 
 At 16 threads, `mash-fast` sketches **1.06 Gbp/s** of bacterial genomes (**52x** faster than single-threaded Mash v2.1) and computes **4.1M pairwise genome distances/sec** (**67x** faster than single-threaded Mash v2.1 on 500x500 `.msh`), while screening 100k `.fastq.gz` reads in **96 ms** with **4x less RAM** (`24.5 MB -> 6.0 MB`).
 
+### v0.2.0 Optimizations (vs v0.1.0)
+
+Measured head-to-head against `mash-fast v0.1.0` (median of 5 interleaved runs on a 128-core x86_64 AVX2 host, synthetic 50 x 5 Mbp bacterial genomes, 500x500 `.msh` all-vs-all, 100k x 150 bp `.fastq.gz` screen, and 20k x 400 aa proteins). Every output is SHA-256 byte-exact vs `v0.1.0` and deterministic (`-p 1 == -p 16`).
+
+```text
+Workload                 | Thr | v0.1.0(s) | v0.2.0(s) | Speedup | v0.1.0 RSS | v0.2.0 RSS | Parity
+-------------------------+-----+-----------+-----------+---------+------------+------------+-------
+sketch 50x5Mbp .fna      |  1t |    1.5465 |    1.3117 |   1.18x |    16.1 MB |    16.1 MB | EXACT
+sketch 50x5Mbp .fna      |  8t |    0.2444 |    0.2173 |   1.12x |    82.0 MB |    82.0 MB | EXACT
+sketch 50x5Mbp .fna      | 16t |    0.1637 |    0.1518 |   1.08x |   162.0 MB |   161.0 MB | EXACT
+sketch 50x5Mbp .fna.gz   |  1t |    2.2304 |    2.0010 |   1.11x |    23.1 MB |    27.9 MB | EXACT
+sketch 50x5Mbp .fna.gz   | 16t |    0.2133 |    0.1993 |   1.07x |   162.0 MB |   162.0 MB | EXACT
+dist 500x500 .msh        |  1t |    0.5940 |    0.5147 |   1.15x |    13.1 MB |    13.1 MB | EXACT
+dist 500x500 .msh        |  8t |    0.1194 |    0.1052 |   1.13x |    38.1 MB |    38.1 MB | EXACT
+dist 500x500 .msh        | 16t |    0.0722 |    0.0637 |   1.13x |    29.1 MB |    29.1 MB | EXACT
+dist -t 500x500 .msh     | 16t |    0.0625 |    0.0541 |   1.16x |    13.1 MB |    13.1 MB | EXACT
+triangle 500 .msh        |  1t |    0.2994 |    0.2610 |   1.15x |     9.0 MB |     9.0 MB | EXACT
+triangle 500 .msh        |  8t |    0.0523 |    0.0440 |   1.19x |     9.0 MB |     9.0 MB | EXACT
+triangle 500 .msh        | 16t |    0.0342 |    0.0305 |   1.12x |     9.0 MB |     9.0 MB | EXACT
+screen 50 ref vs 100k gz |  1t |    0.1586 |    0.1519 |   1.04x |     4.0 MB |     4.0 MB | EXACT
+screen 50 ref vs 100k gz | 16t |    0.0834 |    0.0827 |   1.01x |     5.0 MB |     5.0 MB | EXACT
+```
+
+Key changes in `v0.2.0`:
+- **Hybrid AVX2 + scalar ILP MurmurHash3_x64_128 (`csrc/mash_simd_avx2.c`)**: processes 12 canonical `k=17..24` k-mers per iteration by running 8 AVX2 lanes (`vpmuludq` on FP ports) concurrently with 4 scalar lanes (`imul` on integer ALU ports), unlocking ~1.18x faster single-thread DNA sketching without AVX-512.
+- **L1-resident `DistTables` and zero-allocation formatting (`src/commands.rs`, `src/math.rs`)**: precomputes `lgamma`, Mash distance floats, and formatted ASCII distance strings once per `max_size` sketch window; checks `max_distance` before computing binomial p-values; formats integers and floats directly into reusable byte buffers (`push_u32`, `fmt_cpp_g6_buf`).
+- **Leaner `SeqReader` enum (`src/seqio.rs`)** and clippy cleanup across `src/capnp.rs`, `src/math.rs`, `src/seqio.rs`, `src/sketch.rs`, and `src/main.rs`.
+
 ## Architecture
 
 - **Runtime-dispatched C11 SIMD (`csrc/mash_simd_{avx512,avx2,base,dispatch}.c`)**:

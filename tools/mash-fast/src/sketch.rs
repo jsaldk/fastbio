@@ -164,7 +164,7 @@ struct SimpleBloom {
 
 impl SimpleBloom {
     fn new(bytes: u64) -> Self {
-        let n_u64 = ((bytes + 7) / 8).max(16) as usize;
+        let n_u64 = bytes.div_ceil(8).max(16) as usize;
         Self {
             bits: vec![0u64; n_u64],
             num_bits: (n_u64 as u64) * 64,
@@ -1102,8 +1102,7 @@ pub fn translate_6frames(dna: &[u8], frames: &mut [Vec<u8>; 6]) {
         return;
     }
     // Forward frames 0, 1, 2
-    for frame in 0..3 {
-        let dst = &mut frames[frame];
+    for (frame, dst) in frames.iter_mut().enumerate().take(3) {
         let mut i = frame;
         while i + 2 < n {
             dst.push(codon_to_aa(dna[i], dna[i + 1], dna[i + 2]));
