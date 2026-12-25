@@ -504,7 +504,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><b><a href="tools/cutadapt-fast/README.md">cutadapt-fast</a></b><br><sub>Cutadapt 3.1 · <a href="https://github.com/marcelm/cutadapt">Code</a> · <a href="https://doi.org/10.14806/ej.17.1.200">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-7-0-90-2x.svg" alt="7.0-90.2x"><br><sub>12.6× PE null · 11.5× SE 1t · 2.1× PE <code>.gz</code> (−19% vs v0.1) · v0.2.0</sub></td>
+      <td><img height="20" src="assets/badges/cpu-7-0-90-2x.svg" alt="7.0-90.2x"><br><sub>10.3× PE 16t · 7.49× SE 1t · 1.50× PE <code>.gz</code> · v0.3.0: 4.09× IUPAC-N 1t / 3.90× 8t · 1.11× PE <code>.gz</code> (−20–25% RSS) vs v0.2.0</sub></td>
       <td><sub>1.50s → <b>0.119s</b> (PE 16t) · 4.40s → <b>2.05s</b> (PE <code>.gz</code>)</sub></td>
       <td><sub>78M → <b>44M</b> (−44% &lt;57M stk, 0 VRAM)</sub></td>
       <td><sub>100% exact MD5 · N-wildcard + <code>--info-file</code></sub></td>

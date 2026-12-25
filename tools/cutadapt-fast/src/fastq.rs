@@ -1,6 +1,6 @@
 use flate2::bufread::MultiGzDecoder;
 use flate2::write::GzEncoder;
-use flate2::Compression;
+use flate2::{Compress, Compression, Crc, FlushCompress, Status};
 use memchr::memchr;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -455,6 +455,67 @@ pub fn compress_gzip_member(raw: &[u8], level: u32) -> io::Result<Vec<u8>> {
     );
     enc.write_all(raw)?;
     enc.finish()
+}
+
+/// Reusable per-worker gzip member compressor (avoids allocating and freeing the
+/// ~260 KB zlib deflate state on every chunk).
+pub struct GzMemberCompressor {
+    compress: Compress,
+    crc: Crc,
+}
+
+impl GzMemberCompressor {
+    pub fn new(level: u32) -> Self {
+        Self {
+            compress: Compress::new(Compression::new(level), false),
+            crc: Crc::new(),
+        }
+    }
+
+    pub fn compress_into(&mut self, raw: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+        out.clear();
+        let need = raw.len() / 2 + 128;
+        if out.capacity() < need {
+            out.reserve(need - out.capacity());
+        }
+        // Standard 10-byte gzip header (MTIME=0, XFL=0, OS=255)
+        out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff]);
+
+        self.compress.reset();
+        self.crc.reset();
+        self.crc.update(raw);
+
+        let mut in_pos = 0usize;
+        while in_pos < raw.len() {
+            let before_in = self.compress.total_in();
+            if out.capacity() - out.len() < 32 * 1024 {
+                out.reserve((raw.len() - in_pos).max(64 * 1024));
+            }
+            let st = self
+                .compress
+                .compress_vec(&raw[in_pos..], out, FlushCompress::None)
+                .map_err(|e| io::Error::other(format!("gzip compress error: {}", e)))?;
+            in_pos += (self.compress.total_in() - before_in) as usize;
+            if st == Status::BufError && self.compress.total_in() == before_in {
+                out.reserve(64 * 1024);
+            }
+        }
+        loop {
+            if out.capacity() - out.len() < 32 * 1024 {
+                out.reserve(64 * 1024);
+            }
+            let st = self
+                .compress
+                .compress_vec(&[], out, FlushCompress::Finish)
+                .map_err(|e| io::Error::other(format!("gzip finish error: {}", e)))?;
+            if st == Status::StreamEnd {
+                break;
+            }
+        }
+        out.extend_from_slice(&self.crc.sum().to_le_bytes());
+        out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        Ok(())
+    }
 }
 
 pub struct OutputSink {

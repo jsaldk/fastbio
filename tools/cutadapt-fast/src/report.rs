@@ -85,7 +85,7 @@ pub fn write_report(cfg: &Config, stats: &RunStats, elapsed: Duration) -> io::Re
             let m_per_min = (stats.reads_processed as f64) / 1e6 / (secs / 60.0);
 
             buf.push_str(&format!(
-                "This is cutadapt 3.1 (cutadapt-fast 0.2.0, SIMD: {})\n",
+                "This is cutadapt 3.1 (cutadapt-fast 0.3.0, SIMD: {})\n",
                 simd::simd_name()
             ));
             buf.push_str(&format!(

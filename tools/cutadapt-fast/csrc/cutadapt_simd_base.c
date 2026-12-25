@@ -111,10 +111,10 @@ size_t ca_find_exact_3p_overhang_scalar(const uint8_t *read, size_t n,
     if (hi > m) hi = m;
     if (hi < min_ov) return 0;
     const uint8_t a0 = adapt[0];
-    const uint8_t a1 = (min_ov >= 2) ? adapt[1] : 0;
+    const uint8_t a1 = (m >= 2) ? adapt[1] : 0;
     for (size_t l = hi; l >= min_ov; l--) {
         size_t start = n - l;
-        if ((read[start] & 0xDFu) == a0 && (min_ov < 2 || (read[start + 1] & 0xDFu) == a1)) {
+        if ((read[start] & 0xDFu) == a0 && (l < 2 || (read[start + 1] & 0xDFu) == a1)) {
             if (l <= 2 || eq_upper_slice(read + start + 2, adapt + 2, l - 2)) {
                 return l;
             }

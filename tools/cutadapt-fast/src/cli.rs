@@ -93,19 +93,19 @@ pub enum CliExit {
 }
 
 pub fn print_version() {
-    println!("cutadapt-fast 0.2.0 (Cutadapt 3.1 compatible)");
+    println!("cutadapt-fast 0.3.0 (Cutadapt 3.1 compatible)");
 }
 
 pub fn print_info() {
     println!(
-        "cutadapt-fast 0.2.0 (Cutadapt 3.1 drop-in; SIMD: {})",
+        "cutadapt-fast 0.3.0 (Cutadapt 3.1 drop-in; SIMD: {})",
         simd::simd_name()
     );
 }
 
 pub fn print_help() {
     print!(
-        "cutadapt version 3.1 (cutadapt-fast 0.2.0, SIMD: {})\n\
+        "cutadapt version 3.1 (cutadapt-fast 0.3.0, SIMD: {})\n\
 \n\
 Clean-room Rust + C11 SIMD drop-in replacement for Cutadapt 3.1\n\
 (Original Cutadapt by Marcel Martin, EMBnet.journal 17(1):10-12, 2011, MIT License).\n\

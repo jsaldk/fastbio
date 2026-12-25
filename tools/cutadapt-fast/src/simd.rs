@@ -177,6 +177,41 @@ pub fn scan_full_seeds_casei(
 }
 
 #[inline]
+pub fn scan_core_seeds_casei(
+    haystack: &[u8],
+    full_adapt_len: usize,
+    seeds_buf: &[u8],
+    seed_offsets: &[u32],
+    seed_lens: &[u32],
+    seed_adapt_pos: &[u32],
+    max_err: u32,
+) -> FullSeedScan {
+    let mut ws = 0usize;
+    let mut we = 0usize;
+    let r = unsafe {
+        ca_scan_full_seeds_casei(
+            haystack.as_ptr(),
+            haystack.len(),
+            std::ptr::null(),
+            full_adapt_len,
+            seeds_buf.as_ptr(),
+            seed_offsets.as_ptr(),
+            seed_lens.as_ptr(),
+            seed_adapt_pos.as_ptr(),
+            seed_offsets.len() as u32,
+            max_err,
+            &mut ws,
+            &mut we,
+        )
+    };
+    if r == -1 {
+        FullSeedScan::NoHit
+    } else {
+        FullSeedScan::Window(ws, we)
+    }
+}
+
+#[inline]
 pub fn find_exact_3p_overhang(
     read: &[u8],
     adapt: &[u8],

@@ -155,6 +155,11 @@ pub struct SingleAdapter {
     pub full_seed_lens: Vec<u32>,
     pub full_seed_adapt_pos: Vec<u32>,
     pub use_full_seed_scan: bool,
+    pub use_core_seed_scan: bool,
+    pub core_start: usize,
+    pub core_end: usize,
+    pub lead_n: usize,
+    pub tail_all_acgt: bool,
 
     // Region B (partial overhang tail): Prefix Pigeonhole seeds for imperfect overhangs (len >= zero_err_limit)
     pub tail_seeds_buf: Vec<u8>,
@@ -293,8 +298,11 @@ impl SingleAdapter {
         let mut full_seed_lens = Vec::new();
         let mut full_seed_adapt_pos = Vec::new();
         let mut use_full_seed_scan = false;
+        let mut use_core_seed_scan = false;
+        let mut core_start = 0usize;
+        let mut core_end = 0usize;
 
-        let k_max = max_err_by_len[m] as usize;
+        let k_max = max_err_by_len[eff_full_len] as usize;
         if pure_acgt
             && !zero_errors_everywhere
             && matches!(kind, SingleKind::Back | SingleKind::Front)
@@ -312,7 +320,60 @@ impl SingleAdapter {
                 }
                 use_full_seed_scan = true;
             }
+        } else if !pure_acgt
+            && !match_read_wildcards
+            && match_adapter_wildcards
+            && matches!(kind, SingleKind::Back | SingleKind::Front)
+            && k_max <= 3
+        {
+            // Find longest contiguous pure-ACGT run inside wildcard adapter.
+            // Any full-length alignment with <= k_max total errors has <= k_max errors
+            // inside this core, so by Pigeonhole at least one of k_max+1 disjoint seeds
+            // matches verbatim.
+            let mut best_s = 0usize;
+            let mut best_e = 0usize;
+            let mut cur_s = 0usize;
+            for (i, &b) in seq.iter().enumerate() {
+                if matches!(b, b'A' | b'C' | b'G' | b'T') {
+                    if i == cur_s || !matches!(seq[i - 1], b'A' | b'C' | b'G' | b'T') {
+                        cur_s = i;
+                    }
+                    if i + 1 - cur_s > best_e - best_s {
+                        best_s = cur_s;
+                        best_e = i + 1;
+                    }
+                }
+            }
+            let core_len = best_e - best_s;
+            let n_seeds = k_max + 1;
+            let w = core_len / n_seeds;
+            if (k_max == 0 && core_len >= 4) || (k_max >= 1 && w >= 4) {
+                core_start = best_s;
+                core_end = best_e;
+                if k_max >= 1 {
+                    for s in 0..n_seeds {
+                        let apos = best_s + s * w;
+                        full_seed_offsets.push(full_seeds_buf.len() as u32);
+                        full_seed_lens.push(w as u32);
+                        full_seed_adapt_pos.push(apos as u32);
+                        full_seeds_buf.extend_from_slice(&seq[apos..apos + w]);
+                    }
+                }
+                use_core_seed_scan = true;
+            }
         }
+
+        let mut lead_n = 0usize;
+        while lead_n < m && match_adapter_wildcards && seq[lead_n] == b'N' {
+            lead_n += 1;
+        }
+        let tail_all_acgt = !pure_acgt
+            && !match_read_wildcards
+            && match_adapter_wildcards
+            && kind == SingleKind::Back
+            && lead_n > 0
+            && lead_n < m
+            && is_plain_acgt(&seq[lead_n..]);
 
         // Region B: Prefix Pigeonhole seeds for imperfect partial overhangs (len in [zero_err_limit .. m-1])
         let mut tail_seeds_buf = Vec::new();
@@ -320,16 +381,18 @@ impl SingleAdapter {
         let mut tail_seed_lens = Vec::new();
         let mut use_tail_seed_prefilter = false;
 
-        if pure_acgt
+        if (pure_acgt || tail_all_acgt)
             && !zero_errors_everywhere
             && matches!(kind, SingleKind::Back | SingleKind::Front)
-            && zero_err_limit < m
+            && zero_err_limit < m - lead_n
         {
-            let k_ov = max_err_by_len[m - 1] as usize;
+            let eff_base = if tail_all_acgt { lead_n } else { 0 };
+            let eff_m = m - eff_base;
+            let k_ov = max_err_by_len[eff_m - 1] as usize;
             if zero_err_limit >= 6 && (1..=3).contains(&k_ov) {
                 let mut trans = vec![0usize; k_ov + 1];
                 for (r, tslot) in trans.iter_mut().enumerate().skip(1) {
-                    for (l, &e) in max_err_by_len.iter().enumerate().take(m).skip(1) {
+                    for (l, &e) in max_err_by_len.iter().enumerate().take(eff_m).skip(1) {
                         if e as usize >= r {
                             *tslot = l;
                             break;
@@ -344,11 +407,11 @@ impl SingleAdapter {
                     intervals.push((trans[r], trans[r + 1]));
                 }
                 let all_ok = intervals.len() == k_ov + 1
-                    && intervals.iter().all(|&(a, b)| b > a && b - a >= 3 && b < m);
+                    && intervals.iter().all(|&(a, b)| b > a && b - a >= 3 && b < eff_m);
                 if all_ok {
                     for &(a, b) in &intervals {
                         let (sa, sb) = if kind == SingleKind::Back {
-                            (a, b)
+                            (eff_base + a, eff_base + b)
                         } else {
                             (m - b, m - a)
                         };
@@ -383,6 +446,11 @@ impl SingleAdapter {
             full_seed_lens,
             full_seed_adapt_pos,
             use_full_seed_scan,
+            use_core_seed_scan,
+            core_start,
+            core_end,
+            lead_n,
+            tail_all_acgt,
             tail_seeds_buf,
             tail_seed_offsets,
             tail_seed_lens,
@@ -565,6 +633,11 @@ impl SingleAdapter {
                 }
                 _ => {}
             }
+        }
+
+        // Fast core-seed + tail-window path for IUPAC/N-wildcard 3' (-a) and 5' (-g) adapters
+        if self.use_core_seed_scan {
+            return self.find_match_wildcard_fast(read, scratch);
         }
 
         // TIER 1: Myers 64-bit bit-parallel exact rejection filter
@@ -990,6 +1063,235 @@ impl SingleAdapter {
                     };
                     best = Self::pick_better(best, cand);
                 }
+            }
+        }
+
+        best
+    }
+
+    /// Core-seed + windowed fast path for IUPAC/N-wildcard regular 3' (`-a`) and 5' (`-g`) adapters.
+    /// Zero false negatives: any full-length match with <= k_max errors matches at least one
+    /// pure-ACGT core seed verbatim by the Pigeonhole Principle; partial overhangs are strictly
+    /// bounded to the trailing/leading (m - 1 + k_ov) bytes.
+    #[inline]
+    fn find_match_wildcard_fast(
+        &self,
+        read: &[u8],
+        scratch: &mut AlignerScratch,
+    ) -> Option<MatchResult> {
+        let n = read.len();
+        let m = self.seq.len();
+        let is_back = self.kind == SingleKind::Back;
+        let k_max = self.max_err_by_len[m - self.n_prefix[m]] as usize;
+
+        // REGION A: Full-length match anywhere in read (STOP_WITHIN_SEQ2)
+        let mut best: Option<MatchResult> = None;
+        if n + k_max >= m {
+            let win = if k_max == 0 {
+                let core = &self.seq[self.core_start..self.core_end];
+                match simd::find_exact_casei(read, core) {
+                    None => None,
+                    Some(pos) => {
+                        if pos >= self.core_start && (pos - self.core_start) + m <= n {
+                            let ws = pos - self.core_start;
+                            let we = (ws + m).min(n);
+                            Some((ws, we))
+                        } else {
+                            // Rare case where core appears too close to read boundary; fall back to full read
+                            Some((0, n))
+                        }
+                    }
+                }
+            } else {
+                match simd::scan_core_seeds_casei(
+                    read,
+                    m,
+                    &self.full_seeds_buf,
+                    &self.full_seed_offsets,
+                    &self.full_seed_lens,
+                    &self.full_seed_adapt_pos,
+                    k_max as u32,
+                ) {
+                    FullSeedScan::NoHit => None,
+                    FullSeedScan::Window(ws, we) => Some((ws, we)),
+                    FullSeedScan::Exact(_) => Some((0, n)),
+                }
+            };
+
+            if let Some((ws, we)) = win {
+                let sub = &read[ws..we];
+                let full_flags = START_WITHIN_SEQ2 | STOP_WITHIN_SEQ2;
+                let may_hit = if self.use_myers {
+                    simd::myers_exists_64(
+                        self.peq_fwd.as_ref().unwrap(),
+                        m as u32,
+                        sub,
+                        m as u32,
+                        &self.max_err_by_len,
+                        1 | 4,
+                    )
+                } else {
+                    true
+                };
+                if may_hit {
+                    best = if !self.indels {
+                        self.align_no_indels_with_flags(sub, full_flags, ws)
+                    } else {
+                        self.align_ukkonen_with_flags(sub, full_flags, ws, scratch)
+                    };
+                }
+            }
+        }
+
+        if let Some(b) = best {
+            if b.matches >= m {
+                return Some(b);
+            }
+        }
+
+        // REGION B: Partial overhang strictly inside trailing/leading (m - 1 + k_ov) bytes
+        let k_ov = self.max_err_by_len[(m - 1).saturating_sub(self.n_prefix[m - 1])] as usize;
+        if is_back {
+            let tail_len = (m - 1 + k_ov).min(n);
+            let tail_off = n - tail_len;
+            let tail = &read[tail_off..];
+
+            if self.tail_all_acgt
+                && self.use_tail_seed_prefilter
+                && n >= self.lead_n
+                && read[n - self.lead_n..]
+                    .iter()
+                    .all(|&b| matches!(b & 0xDF, b'A' | b'C' | b'G' | b'T'))
+            {
+                let ln = self.lead_n;
+                // Trivial 0-error match of leading N's (if ln >= min_overlap)
+                if ln >= self.min_overlap {
+                    best = Self::pick_better(
+                        best,
+                        Some(MatchResult {
+                            a_start: 0,
+                            r_start: n - ln,
+                            r_stop: n,
+                            matches: ln,
+                            errors: 0,
+                            trim_front: false,
+                        }),
+                    );
+                }
+                // Check exact 0-error extension into seq[ln..] (wait: only if read[n-l..n-ln] are ACGT;
+                // if any N appears before the match, fall through to exact DP via seed prefilter)
+                let core_slice = &self.seq[ln..];
+                let max_ext = (m - 1 - ln).min(n - ln);
+                if max_ext >= 1 {
+                    let hit = if max_ext >= 3 {
+                        simd::find_exact_3p_overhang(read, core_slice, 1, max_ext)
+                    } else {
+                        let mut found = 0usize;
+                        for l in (1..=max_ext).rev() {
+                            if read[n - l..]
+                                .iter()
+                                .zip(&core_slice[..l])
+                                .all(|(&rb, &ab)| (rb & 0xDF) == ab)
+                            {
+                                found = l;
+                                break;
+                            }
+                        }
+                        found
+                    };
+                    if hit > 0 && n >= ln + hit {
+                        if read[n - ln - hit..n - hit]
+                            .iter()
+                            .all(|&b| matches!(b & 0xDF, b'A' | b'C' | b'G' | b'T'))
+                        {
+                            let tot_l = ln + hit;
+                            if tot_l >= self.min_overlap {
+                                best = Self::pick_better(
+                                    best,
+                                    Some(MatchResult {
+                                        a_start: 0,
+                                        r_start: n - tot_l,
+                                        r_stop: n,
+                                        matches: tot_l,
+                                        errors: 0,
+                                        trim_front: false,
+                                    }),
+                                );
+                            }
+                        } else {
+                            // Leading-N region of this exact hit contained a non-ACGT char; run exact DP!
+                            let ov_flags = START_WITHIN_SEQ2 | STOP_WITHIN_SEQ1;
+                            let cand = if !self.indels {
+                                self.align_no_indels_with_flags(tail, ov_flags, tail_off)
+                            } else {
+                                self.align_ukkonen_with_flags(tail, ov_flags, tail_off, scratch)
+                            };
+                            return Self::pick_better(best, cand);
+                        }
+                    }
+                }
+                // Check imperfect overhangs (only possible if tail contains at least one Prefix-Pigeonhole seed)
+                if simd::prefilter_seeds_casei(
+                    tail,
+                    &self.tail_seeds_buf,
+                    &self.tail_seed_offsets,
+                    &self.tail_seed_lens,
+                ) {
+                    let ov_flags = START_WITHIN_SEQ2 | STOP_WITHIN_SEQ1;
+                    let cand = if !self.indels {
+                        self.align_no_indels_with_flags(tail, ov_flags, tail_off)
+                    } else {
+                        self.align_ukkonen_with_flags(tail, ov_flags, tail_off, scratch)
+                    };
+                    best = Self::pick_better(best, cand);
+                }
+                return best;
+            }
+
+            let tail_hit = if self.use_myers {
+                simd::myers_exists_64(
+                    self.peq_fwd.as_ref().unwrap(),
+                    m as u32,
+                    tail,
+                    self.min_overlap as u32,
+                    &self.max_err_by_len,
+                    1 | 2,
+                )
+            } else {
+                true
+            };
+            if tail_hit {
+                let ov_flags = START_WITHIN_SEQ2 | STOP_WITHIN_SEQ1;
+                let cand = if !self.indels {
+                    self.align_no_indels_with_flags(tail, ov_flags, tail_off)
+                } else {
+                    self.align_ukkonen_with_flags(tail, ov_flags, tail_off, scratch)
+                };
+                best = Self::pick_better(best, cand);
+            }
+        } else {
+            let head_len = (m - 1 + k_ov).min(n);
+            let head = &read[..head_len];
+            let head_hit = if self.use_myers {
+                simd::myers_exists_64(
+                    self.peq_rev.as_ref().unwrap(),
+                    m as u32,
+                    head,
+                    self.min_overlap as u32,
+                    &self.max_err_by_len,
+                    1 | 2 | 8,
+                )
+            } else {
+                true
+            };
+            if head_hit {
+                let ov_flags = START_WITHIN_SEQ1 | STOP_WITHIN_SEQ2;
+                let cand = if !self.indels {
+                    self.align_no_indels_with_flags(head, ov_flags, 0)
+                } else {
+                    self.align_ukkonen_with_flags(head, ov_flags, 0, scratch)
+                };
+                best = Self::pick_better(best, cand);
             }
         }
 

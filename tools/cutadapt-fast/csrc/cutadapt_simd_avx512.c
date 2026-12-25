@@ -193,53 +193,99 @@ ptrdiff_t ca_scan_full_seeds_casei_avx512(
     }
 
     const __m512i vmask = _mm512_set1_epi8((char)0xDF);
-    __m512i vf[4], vs1[4], vs2[4];
+    __m512i vf[4], vs1[4], vs2[4], vs3[4], vs4[4];
+    const int use5 = (min_len >= 5);
     for (uint32_t s = 0; s < num_seeds; s++) {
         const uint8_t *p = seeds_buf + seed_offsets[s];
         vf[s]  = _mm512_set1_epi8((char)p[0]);
         vs1[s] = _mm512_set1_epi8((char)p[1]);
         vs2[s] = _mm512_set1_epi8((char)p[2]);
+        vs3[s] = use5 ? _mm512_set1_epi8((char)p[3]) : vf[s];
+        vs4[s] = use5 ? _mm512_set1_epi8((char)p[4]) : vf[s];
     }
 
     int hit = 0;
     size_t wstart = hlen, wend = 0;
     const size_t safe_end = hlen - max_len + 1;
     size_t i = 0;
-    for (;;) {
-        __m512i v0 = _mm512_and_si512(_mm512_loadu_si512((const void *)(haystack + i)), vmask);
-        __m512i v1 = _mm512_and_si512(_mm512_loadu_si512((const void *)(haystack + i + 1)), vmask);
-        __m512i v2 = _mm512_and_si512(_mm512_loadu_si512((const void *)(haystack + i + 2)), vmask);
-        uint64_t any = 0;
-        uint64_t ms[4];
-        for (uint32_t s = 0; s < num_seeds; s++) {
-            ms[s] = (uint64_t)(_mm512_cmpeq_epi8_mask(v0, vf[s]) &
-                               _mm512_cmpeq_epi8_mask(v1, vs1[s]) &
-                               _mm512_cmpeq_epi8_mask(v2, vs2[s]));
-            any |= ms[s];
-        }
-        if (any != 0) {
+    if (use5) {
+        for (;;) {
+            __m512i v0 = _mm512_and_si512(_mm512_loadu_si512((const void *)(haystack + i)), vmask);
+            __m512i v1 = _mm512_and_si512(_mm512_loadu_si512((const void *)(haystack + i + 1)), vmask);
+            __m512i v2 = _mm512_and_si512(_mm512_loadu_si512((const void *)(haystack + i + 2)), vmask);
+            __m512i v3 = _mm512_and_si512(_mm512_loadu_si512((const void *)(haystack + i + 3)), vmask);
+            __m512i v4 = _mm512_and_si512(_mm512_loadu_si512((const void *)(haystack + i + 4)), vmask);
+            uint64_t any = 0;
+            uint64_t ms[4];
             for (uint32_t s = 0; s < num_seeds; s++) {
-                uint64_t m = ms[s];
-                if (m != 0) {
-                    const uint8_t *needle = seeds_buf + seed_offsets[s];
-                    const size_t nlen = seed_lens[s];
-                    while (m != 0) {
-                        size_t pos = i + (size_t)__builtin_ctzll(m);
-                        if (nlen <= 3 || eq_upper_tail_avx512(haystack + pos + 3, needle + 3, nlen - 3)) {
-                            if (s == 0 && exact_needle && pos + exact_len <= hlen &&
-                                eq_upper_tail_avx512(haystack + pos + nlen, exact_needle + nlen, exact_len - nlen)) {
-                                return (ptrdiff_t)pos;
+                ms[s] = (uint64_t)(_mm512_cmpeq_epi8_mask(v0, vf[s]) &
+                                   _mm512_cmpeq_epi8_mask(v1, vs1[s]) &
+                                   _mm512_cmpeq_epi8_mask(v2, vs2[s]) &
+                                   _mm512_cmpeq_epi8_mask(v3, vs3[s]) &
+                                   _mm512_cmpeq_epi8_mask(v4, vs4[s]));
+                any |= ms[s];
+            }
+            if (any != 0) {
+                for (uint32_t s = 0; s < num_seeds; s++) {
+                    uint64_t m = ms[s];
+                    if (m != 0) {
+                        const uint8_t *needle = seeds_buf + seed_offsets[s];
+                        const size_t nlen = seed_lens[s];
+                        while (m != 0) {
+                            size_t pos = i + (size_t)__builtin_ctzll(m);
+                            if (nlen <= 5 || eq_upper_tail_avx512(haystack + pos + 5, needle + 5, nlen - 5)) {
+                                if (s == 0 && exact_needle && pos + exact_len <= hlen &&
+                                    eq_upper_tail_avx512(haystack + pos + nlen, exact_needle + nlen, exact_len - nlen)) {
+                                    return (ptrdiff_t)pos;
+                                }
+                                expand_win_avx512(pos, seed_adapt_pos[s], exact_len, max_err, hlen, &wstart, &wend, &hit);
                             }
-                            expand_win_avx512(pos, seed_adapt_pos[s], exact_len, max_err, hlen, &wstart, &wend, &hit);
+                            m &= m - 1;
                         }
-                        m &= m - 1;
                     }
                 }
             }
+            if (i + 64 == safe_end) break;
+            i += 64;
+            if (i + 64 > safe_end) i = safe_end - 64;
         }
-        if (i + 64 == safe_end) break;
-        i += 64;
-        if (i + 64 > safe_end) i = safe_end - 64;
+    } else {
+        for (;;) {
+            __m512i v0 = _mm512_and_si512(_mm512_loadu_si512((const void *)(haystack + i)), vmask);
+            __m512i v1 = _mm512_and_si512(_mm512_loadu_si512((const void *)(haystack + i + 1)), vmask);
+            __m512i v2 = _mm512_and_si512(_mm512_loadu_si512((const void *)(haystack + i + 2)), vmask);
+            uint64_t any = 0;
+            uint64_t ms[4];
+            for (uint32_t s = 0; s < num_seeds; s++) {
+                ms[s] = (uint64_t)(_mm512_cmpeq_epi8_mask(v0, vf[s]) &
+                                   _mm512_cmpeq_epi8_mask(v1, vs1[s]) &
+                                   _mm512_cmpeq_epi8_mask(v2, vs2[s]));
+                any |= ms[s];
+            }
+            if (any != 0) {
+                for (uint32_t s = 0; s < num_seeds; s++) {
+                    uint64_t m = ms[s];
+                    if (m != 0) {
+                        const uint8_t *needle = seeds_buf + seed_offsets[s];
+                        const size_t nlen = seed_lens[s];
+                        while (m != 0) {
+                            size_t pos = i + (size_t)__builtin_ctzll(m);
+                            if (nlen <= 3 || eq_upper_tail_avx512(haystack + pos + 3, needle + 3, nlen - 3)) {
+                                if (s == 0 && exact_needle && pos + exact_len <= hlen &&
+                                    eq_upper_tail_avx512(haystack + pos + nlen, exact_needle + nlen, exact_len - nlen)) {
+                                    return (ptrdiff_t)pos;
+                                }
+                                expand_win_avx512(pos, seed_adapt_pos[s], exact_len, max_err, hlen, &wstart, &wend, &hit);
+                            }
+                            m &= m - 1;
+                        }
+                    }
+                }
+            }
+            if (i + 64 == safe_end) break;
+            i += 64;
+            if (i + 64 > safe_end) i = safe_end - 64;
+        }
     }
 
     for (uint32_t s = 0; s < num_seeds; s++) {

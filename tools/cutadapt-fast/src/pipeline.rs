@@ -1,5 +1,8 @@
 use crate::cli::Config;
-use crate::fastq::{compress_gzip_member, OutputSink, RecordChunk, RecordSpan, SeqFormat, SeqReader};
+use crate::fastq::{
+    compress_gzip_member, GzMemberCompressor, OutputSink, RecordChunk, RecordSpan, SeqFormat,
+    SeqReader,
+};
 use crate::trim::{
     combine_pair_verdict, evaluate_single_filter, modify_single_read, write_formatted_record,
     FilterVerdict, ReadWork, RunStats,
@@ -170,6 +173,18 @@ struct GzipFlags {
 }
 
 impl GzipFlags {
+    fn any(&self) -> bool {
+        self.main1
+            || self.main2
+            || self.too_short1
+            || self.too_short2
+            || self.too_long1
+            || self.too_long2
+            || self.untrimmed1
+            || self.untrimmed2
+            || self.info_file
+    }
+
     fn from_outputs(o: &OutputSet, level: u32) -> Self {
         Self {
             main1: o.main1.is_gzip,
@@ -186,12 +201,32 @@ impl GzipFlags {
     }
 }
 
+fn compress_slot(
+    buf: &mut Vec<u8>,
+    tmp: &mut Vec<u8>,
+    gz_comp: &mut Option<GzMemberCompressor>,
+    level: u32,
+) -> io::Result<()> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    if let Some(ref mut comp) = gz_comp {
+        comp.compress_into(buf, tmp)?;
+        std::mem::swap(buf, tmp);
+    } else {
+        *buf = compress_gzip_member(buf, level)?;
+    }
+    Ok(())
+}
+
 fn process_se_chunk(
     id: usize,
     chunk: &RecordChunk,
     cfg: &Config,
     gz: GzipFlags,
     work: &mut ReadWork,
+    gz_comp: &mut Option<GzMemberCompressor>,
+    gz_tmp: &mut Vec<u8>,
 ) -> io::Result<ProcessedChunk> {
     let mut out1 = Vec::with_capacity(chunk.data.len());
     let mut too_short1 = Vec::new();
@@ -323,20 +358,20 @@ fn process_se_chunk(
         }
     }
 
-    if gz.main1 && !out1.is_empty() {
-        out1 = compress_gzip_member(&out1, gz.level)?;
+    if gz.main1 {
+        compress_slot(&mut out1, gz_tmp, gz_comp, gz.level)?;
     }
-    if gz.too_short1 && !too_short1.is_empty() {
-        too_short1 = compress_gzip_member(&too_short1, gz.level)?;
+    if gz.too_short1 {
+        compress_slot(&mut too_short1, gz_tmp, gz_comp, gz.level)?;
     }
-    if gz.too_long1 && !too_long1.is_empty() {
-        too_long1 = compress_gzip_member(&too_long1, gz.level)?;
+    if gz.too_long1 {
+        compress_slot(&mut too_long1, gz_tmp, gz_comp, gz.level)?;
     }
-    if gz.untrimmed1 && !untrimmed1.is_empty() {
-        untrimmed1 = compress_gzip_member(&untrimmed1, gz.level)?;
+    if gz.untrimmed1 {
+        compress_slot(&mut untrimmed1, gz_tmp, gz_comp, gz.level)?;
     }
-    if gz.info_file && !info_out.is_empty() {
-        info_out = compress_gzip_member(&info_out, gz.level)?;
+    if gz.info_file {
+        compress_slot(&mut info_out, gz_tmp, gz_comp, gz.level)?;
     }
 
     Ok(ProcessedChunk {
@@ -354,6 +389,7 @@ fn process_se_chunk(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_pe_chunk(
     id: usize,
     c1: &RecordChunk,
@@ -362,6 +398,8 @@ fn process_pe_chunk(
     gz: GzipFlags,
     work1: &mut ReadWork,
     work2: &mut ReadWork,
+    gz_comp: &mut Option<GzMemberCompressor>,
+    gz_tmp: &mut Vec<u8>,
 ) -> io::Result<ProcessedChunk> {
     let mut out1 = Vec::with_capacity(c1.data.len());
     let mut out2 = Vec::with_capacity(c2.data.len());
@@ -612,32 +650,32 @@ fn process_pe_chunk(
         }
     }
 
-    if gz.main1 && !out1.is_empty() {
-        out1 = compress_gzip_member(&out1, gz.level)?;
+    if gz.main1 {
+        compress_slot(&mut out1, gz_tmp, gz_comp, gz.level)?;
     }
-    if gz.main2 && !out2.is_empty() {
-        out2 = compress_gzip_member(&out2, gz.level)?;
+    if gz.main2 {
+        compress_slot(&mut out2, gz_tmp, gz_comp, gz.level)?;
     }
-    if gz.too_short1 && !too_short1.is_empty() {
-        too_short1 = compress_gzip_member(&too_short1, gz.level)?;
+    if gz.too_short1 {
+        compress_slot(&mut too_short1, gz_tmp, gz_comp, gz.level)?;
     }
-    if gz.too_short2 && !too_short2.is_empty() {
-        too_short2 = compress_gzip_member(&too_short2, gz.level)?;
+    if gz.too_short2 {
+        compress_slot(&mut too_short2, gz_tmp, gz_comp, gz.level)?;
     }
-    if gz.too_long1 && !too_long1.is_empty() {
-        too_long1 = compress_gzip_member(&too_long1, gz.level)?;
+    if gz.too_long1 {
+        compress_slot(&mut too_long1, gz_tmp, gz_comp, gz.level)?;
     }
-    if gz.too_long2 && !too_long2.is_empty() {
-        too_long2 = compress_gzip_member(&too_long2, gz.level)?;
+    if gz.too_long2 {
+        compress_slot(&mut too_long2, gz_tmp, gz_comp, gz.level)?;
     }
-    if gz.untrimmed1 && !untrimmed1.is_empty() {
-        untrimmed1 = compress_gzip_member(&untrimmed1, gz.level)?;
+    if gz.untrimmed1 {
+        compress_slot(&mut untrimmed1, gz_tmp, gz_comp, gz.level)?;
     }
-    if gz.untrimmed2 && !untrimmed2.is_empty() {
-        untrimmed2 = compress_gzip_member(&untrimmed2, gz.level)?;
+    if gz.untrimmed2 {
+        compress_slot(&mut untrimmed2, gz_tmp, gz_comp, gz.level)?;
     }
-    if gz.info_file && !info_out.is_empty() {
-        info_out = compress_gzip_member(&info_out, gz.level)?;
+    if gz.info_file {
+        compress_slot(&mut info_out, gz_tmp, gz_comp, gz.level)?;
     }
 
     Ok(ProcessedChunk {
@@ -729,6 +767,12 @@ fn run_single_thread(
 ) -> io::Result<RunStats> {
     let mut total = RunStats::new(cfg.adapters_r1.len(), cfg.adapters_r2.len());
     let mut work1 = ReadWork::new(cfg.quality_base);
+    let mut gz_comp = if gz.any() {
+        Some(GzMemberCompressor::new(gz.level))
+    } else {
+        None
+    };
+    let mut gz_tmp = Vec::new();
 
     if !cfg.is_paired {
         let mut reader = SeqReader::open(&cfg.input1)?;
@@ -774,8 +818,13 @@ fn run_single_thread(
                     );
                     if gz.main1 {
                         if !out1.is_empty() {
-                            let c = compress_gzip_member(&out1, gz.level)?;
-                            outputs.main1.write_prepared(&c)?;
+                            if let Some(ref mut comp) = gz_comp {
+                                comp.compress_into(&out1, &mut gz_tmp)?;
+                                outputs.main1.write_prepared(&gz_tmp)?;
+                            } else {
+                                let c = compress_gzip_member(&out1, gz.level)?;
+                                outputs.main1.write_prepared(&c)?;
+                            }
                         }
                     } else {
                         outputs.main1.write_prepared(&out1)?;
@@ -820,7 +869,8 @@ fn run_single_thread(
             while let Some(chunk) =
                 reader.next_chunk(CHUNK_TARGET_BYTES, CHUNK_MAX_RECORDS_SE, false)?
             {
-                let processed = process_se_chunk(id, &chunk, cfg, gz, &mut work1)?;
+                let processed =
+                    process_se_chunk(id, &chunk, cfg, gz, &mut work1, &mut gz_comp, &mut gz_tmp)?;
                 total.merge(&processed.stats);
                 outputs.write_chunk(&processed)?;
                 id += 1;
@@ -834,7 +884,17 @@ fn run_single_thread(
             reader.next_chunk(CHUNK_TARGET_BYTES, CHUNK_MAX_RECORDS_PE * 2, false)?
         {
             let (c1, c2) = split_interleaved_chunk(chunk);
-            let processed = process_pe_chunk(id, &c1, &c2, cfg, gz, &mut work1, &mut work2)?;
+            let processed = process_pe_chunk(
+                id,
+                &c1,
+                &c2,
+                cfg,
+                gz,
+                &mut work1,
+                &mut work2,
+                &mut gz_comp,
+                &mut gz_tmp,
+            )?;
             total.merge(&processed.stats);
             outputs.write_chunk(&processed)?;
             id += 1;
@@ -858,8 +918,17 @@ fn run_single_thread(
                             "paired-end files have different numbers of reads",
                         ));
                     }
-                    let processed =
-                        process_pe_chunk(id, &ch1, &ch2, cfg, gz, &mut work1, &mut work2)?;
+                    let processed = process_pe_chunk(
+                        id,
+                        &ch1,
+                        &ch2,
+                        cfg,
+                        gz,
+                        &mut work1,
+                        &mut work2,
+                        &mut gz_comp,
+                        &mut gz_tmp,
+                    )?;
                     total.merge(&processed.stats);
                     outputs.write_chunk(&processed)?;
                     id += 1;
@@ -1042,12 +1111,28 @@ fn run_parallel(
             worker_handles.push(scope.spawn(move || {
                 let mut w1 = ReadWork::new(cfg.quality_base);
                 let mut w2 = ReadWork::new(cfg.quality_base);
+                let mut gz_comp = if gz.any() {
+                    Some(GzMemberCompressor::new(gz.level))
+                } else {
+                    None
+                };
+                let mut gz_tmp = Vec::new();
                 while let Some(item) = iq.pop() {
                     let res = match item {
-                        WorkItem::Se(id, ch) => process_se_chunk(id, &ch, cfg, gz, &mut w1),
-                        WorkItem::Pe(id, c1, c2) => {
-                            process_pe_chunk(id, &c1, &c2, cfg, gz, &mut w1, &mut w2)
+                        WorkItem::Se(id, ch) => {
+                            process_se_chunk(id, &ch, cfg, gz, &mut w1, &mut gz_comp, &mut gz_tmp)
                         }
+                        WorkItem::Pe(id, c1, c2) => process_pe_chunk(
+                            id,
+                            &c1,
+                            &c2,
+                            cfg,
+                            gz,
+                            &mut w1,
+                            &mut w2,
+                            &mut gz_comp,
+                            &mut gz_tmp,
+                        ),
                     };
                     if !oq.push(res) {
                         break;

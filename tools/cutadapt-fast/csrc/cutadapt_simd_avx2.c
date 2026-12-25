@@ -124,6 +124,60 @@ int ca_prefilter_seeds_casei_avx2(const uint8_t *haystack, size_t hlen,
             if (seed_lens[s] < min_len) min_len = seed_lens[s];
             if (seed_lens[s] > max_len) max_len = seed_lens[s];
         }
+        if (min_len >= 5 && hlen >= 36 && hlen < (size_t)max_len + 31) {
+            /* Single-vector 5-byte AVX2 path for short tails (cuts false positives 16x vs 3-byte) */
+            const __m256i vmask = _mm256_set1_epi8((char)0xDF);
+            __m256i v0 = _mm256_and_si256(_mm256_loadu_si256((const __m256i *)(haystack)), vmask);
+            __m256i v1 = _mm256_and_si256(_mm256_loadu_si256((const __m256i *)(haystack + 1)), vmask);
+            __m256i v2 = _mm256_and_si256(_mm256_loadu_si256((const __m256i *)(haystack + 2)), vmask);
+            __m256i v3 = _mm256_and_si256(_mm256_loadu_si256((const __m256i *)(haystack + 3)), vmask);
+            __m256i v4 = _mm256_and_si256(_mm256_loadu_si256((const __m256i *)(haystack + 4)), vmask);
+            __m256i any = _mm256_setzero_si256();
+            __m256i eqs[4];
+            for (uint32_t s = 0; s < num_seeds; s++) {
+                const uint8_t *p = seeds_buf + seed_offsets[s];
+                __m256i e01 = _mm256_and_si256(
+                    _mm256_cmpeq_epi8(v0, _mm256_set1_epi8((char)p[0])),
+                    _mm256_cmpeq_epi8(v1, _mm256_set1_epi8((char)p[1])));
+                __m256i e23 = _mm256_and_si256(
+                    _mm256_cmpeq_epi8(v2, _mm256_set1_epi8((char)p[2])),
+                    _mm256_cmpeq_epi8(v3, _mm256_set1_epi8((char)p[3])));
+                eqs[s] = _mm256_and_si256(_mm256_and_si256(e01, e23),
+                                          _mm256_cmpeq_epi8(v4, _mm256_set1_epi8((char)p[4])));
+                any = _mm256_or_si256(any, eqs[s]);
+            }
+            if (!_mm256_testz_si256(any, any)) {
+                for (uint32_t s = 0; s < num_seeds; s++) {
+                    const size_t nlen = seed_lens[s];
+                    if (hlen < nlen) continue;
+                    const size_t max_pos = hlen - nlen;
+                    uint32_t m = (uint32_t)_mm256_movemask_epi8(eqs[s]);
+                    if (max_pos < 31) {
+                        m &= (1u << (max_pos + 1)) - 1u;
+                    }
+                    if (m != 0) {
+                        const uint8_t *needle = seeds_buf + seed_offsets[s];
+                        while (m != 0) {
+                            size_t pos = (size_t)__builtin_ctz(m);
+                            if (nlen <= 5 || eq_upper_tail_avx2(haystack + pos + 5, needle + 5, nlen - 5)) {
+                                return 1;
+                            }
+                            m &= m - 1;
+                        }
+                    }
+                }
+            }
+            for (uint32_t s = 0; s < num_seeds; s++) {
+                const size_t nlen = seed_lens[s];
+                if (hlen >= nlen + 32) {
+                    const uint8_t *needle = seeds_buf + seed_offsets[s];
+                    if (ca_find_exact_casei_scalar(haystack + 32, hlen - 32, needle, nlen) >= 0) {
+                        return 1;
+                    }
+                }
+            }
+            return 0;
+        }
         if (min_len >= 3 && hlen >= 34 && hlen < (size_t)max_len + 31) {
             /* Single-vector AVX2 path for short tails (e.g. 34..40 byte 3'/5' overhang tails) */
             const __m256i vmask = _mm256_set1_epi8((char)0xDF);
@@ -386,6 +440,37 @@ size_t ca_find_exact_3p_overhang_avx2(const uint8_t *read, size_t n,
     if (hi > m) hi = m;
     if (hi < min_ov) return 0;
     const size_t span = hi - min_ov + 1;
+    if (min_ov >= 3 && n >= 34 && span <= 32) {
+        const size_t base_pos = n - hi;
+        const size_t load_pos = (base_pos + 34 <= n) ? base_pos : (n - 34);
+        const uint32_t shift = (uint32_t)(base_pos - load_pos);
+        const __m256i vmask = _mm256_set1_epi8((char)0xDF);
+        const __m256i va0 = _mm256_set1_epi8((char)adapt[0]);
+        const __m256i va1 = _mm256_set1_epi8((char)adapt[1]);
+        const __m256i va2 = _mm256_set1_epi8((char)adapt[2]);
+        __m256i v0 = _mm256_and_si256(_mm256_loadu_si256((const __m256i *)(read + load_pos)), vmask);
+        __m256i v1 = _mm256_and_si256(_mm256_loadu_si256((const __m256i *)(read + load_pos + 1)), vmask);
+        __m256i v2 = _mm256_and_si256(_mm256_loadu_si256((const __m256i *)(read + load_pos + 2)), vmask);
+        uint32_t mask = (uint32_t)_mm256_movemask_epi8(
+            _mm256_and_si256(
+                _mm256_and_si256(_mm256_cmpeq_epi8(v0, va0), _mm256_cmpeq_epi8(v1, va1)),
+                _mm256_cmpeq_epi8(v2, va2))
+        );
+        mask >>= shift;
+        if (span < 32) {
+            mask &= (1u << span) - 1u;
+        }
+        while (mask != 0) {
+            uint32_t bit = (uint32_t)__builtin_ctz(mask);
+            size_t start = base_pos + (size_t)bit;
+            size_t l = n - start;
+            if (l <= 3 || eq_upper_tail_avx2(read + start + 3, adapt + 3, l - 3)) {
+                return l;
+            }
+            mask &= mask - 1;
+        }
+        return 0;
+    }
     if (min_ov >= 2 && n >= 33 && span <= 32) {
         const size_t base_pos = n - hi;
         /* Ensure base_pos + 33 <= n by shifting load start left if needed */
@@ -425,6 +510,36 @@ size_t ca_find_exact_5p_overhang_avx2(const uint8_t *read, size_t n,
     if (hi > m) hi = m;
     if (hi < min_ov) return 0;
     const size_t span = hi - min_ov + 1;
+    if (min_ov >= 3 && n >= 34 && span <= 32) {
+        const size_t base_pos = min_ov - 3;
+        const size_t load_pos = (base_pos + 34 <= n) ? base_pos : (n - 34);
+        const uint32_t shift = (uint32_t)(base_pos - load_pos);
+        const __m256i vmask = _mm256_set1_epi8((char)0xDF);
+        const __m256i vam3 = _mm256_set1_epi8((char)adapt[m - 3]);
+        const __m256i vam2 = _mm256_set1_epi8((char)adapt[m - 2]);
+        const __m256i vam1 = _mm256_set1_epi8((char)adapt[m - 1]);
+        __m256i v0 = _mm256_and_si256(_mm256_loadu_si256((const __m256i *)(read + load_pos)), vmask);
+        __m256i v1 = _mm256_and_si256(_mm256_loadu_si256((const __m256i *)(read + load_pos + 1)), vmask);
+        __m256i v2 = _mm256_and_si256(_mm256_loadu_si256((const __m256i *)(read + load_pos + 2)), vmask);
+        uint32_t mask = (uint32_t)_mm256_movemask_epi8(
+            _mm256_and_si256(
+                _mm256_and_si256(_mm256_cmpeq_epi8(v0, vam3), _mm256_cmpeq_epi8(v1, vam2)),
+                _mm256_cmpeq_epi8(v2, vam1))
+        );
+        mask >>= shift;
+        if (span < 32) {
+            mask &= (1u << span) - 1u;
+        }
+        while (mask != 0) {
+            uint32_t bit = 31u - (uint32_t)__builtin_clz(mask);
+            size_t l = min_ov + (size_t)bit;
+            if (l <= 3 || eq_upper_tail_avx2(read, adapt + (m - l), l - 3)) {
+                return l;
+            }
+            mask &= ~(1u << bit);
+        }
+        return 0;
+    }
     if (min_ov >= 2 && n >= 33 && span <= 32) {
         /* Looking for read[l-2..l] == adapt[m-2..m] for l in [min_ov..hi], i.e. idx = l-2 in [min_ov-2 .. hi-2] */
         const size_t base_pos = min_ov - 2;
