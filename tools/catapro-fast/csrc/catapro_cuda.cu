@@ -28,7 +28,7 @@ __constant__ uint8_t c_rel_bucket[REL_LUT_LEN];
         cudaError_t _e = (call);                                                             \
         if (_e != cudaSuccess) {                                                             \
             if (err_buf && err_cap > 0) {                                                    \
-                snprintf(err_buf, err_cap, "CUDA error at %s:%d: %s", __FILE__, __LINE__,    \
+                snprintf(err_buf, err_cap, "CUDA error at %s:%d: %s", "catapro_cuda.cu", __LINE__, \
                          cudaGetErrorString(_e));                                            \
             }                                                                                \
             return nullptr;                                                                  \
@@ -40,7 +40,7 @@ __constant__ uint8_t c_rel_bucket[REL_LUT_LEN];
         cublasStatus_t _s = (call);                                                          \
         if (_s != CUBLAS_STATUS_SUCCESS) {                                                   \
             if (err_buf && err_cap > 0) {                                                    \
-                snprintf(err_buf, err_cap, "cuBLASLt error %d at %s:%d", (int)_s, __FILE__,  \
+                snprintf(err_buf, err_cap, "cuBLASLt error %d at %s:%d", (int)_s, "catapro_cuda.cu", \
                          __LINE__);                                                          \
             }                                                                                \
             return nullptr;                                                                  \
@@ -51,7 +51,7 @@ __constant__ uint8_t c_rel_bucket[REL_LUT_LEN];
     do {                                                                                     \
         cudaError_t _e = (call);                                                             \
         if (_e != cudaSuccess) {                                                             \
-            fprintf(stderr, "CUDA error at %s:%d: %s\n", __FILE__, __LINE__,                 \
+            fprintf(stderr, "CUDA error at %s:%d: %s\n", "catapro_cuda.cu", __LINE__,          \
                     cudaGetErrorString(_e));                                                 \
             return (int)_e;                                                                  \
         }                                                                                    \
