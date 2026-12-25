@@ -2604,6 +2604,55 @@ fn cyan(s: &str) -> String {
     }
 }
 
+// Filter discovery only. Direct lookup and full builds use the complete registry.
+fn catalog(show_all: bool) -> impl Iterator<Item = &'static ToolSpec> {
+    const ADDITIONAL: &[&str] = &[
+        "jet2-fast",
+        "grasp-fast",
+        "msms-fast",
+        "trimal-fast",
+        "mcl-fast",
+        "newick-utils-fast",
+        "phylip-fast",
+        "fastme-fast",
+        "iqtree-fast",
+        "raxml-fast",
+        "dialignt-fast",
+        "cutadapt-fast",
+        "trimmomatic-fast",
+        "fastqc-fast",
+        "bbmerge-fast",
+        "pear-fast",
+        "mummer-fast",
+        "vsearch-fast",
+        "jellyfish-fast",
+        "kmc-fast",
+        "velvet-fast",
+        "idba-fast",
+        "soapdenovo2-fast",
+        "minimap2-fast",
+        "star-fast",
+        "bowtie1-fast",
+        "gmap-fast",
+        "cufflinks-fast",
+        "aragorn-fast",
+        "barrnap-fast",
+        "glimmer3-fast",
+        "fimo-fast",
+        "minced-fast",
+        "pilercr-fast",
+        "gffread-fast",
+        "picard-fast",
+        "bedops-fast",
+        "bcftools-fast",
+        "cdbfasta-fast",
+        "varscan-fast",
+    ];
+    TOOLS
+        .iter()
+        .filter(move |t| show_all || !ADDITIONAL.contains(&t.name))
+}
+
 fn find_tool(query: &str) -> Option<&'static ToolSpec> {
     let q = query.trim().to_ascii_lowercase();
     TOOLS.iter().find(|t| t.name == q || t.alias == q)
@@ -2699,7 +2748,7 @@ fn locate_cuda_so(tool: &ToolSpec, bin_path: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
-fn cmd_help() {
+fn cmd_help(show_all: bool) {
     println!(
         "{} v{} — AI accelerated evolution of AI tools for Bio (all CUDA, Rust, kernels)",
         bold("fastbio"),
@@ -2711,18 +2760,20 @@ fn cmd_help() {
     println!("  fastbio <tool> [tool-args...]    (direct zero-overhead exec)");
     println!();
     println!("{}", bold("COMMANDS:"));
-    println!("  list                         List all tools, install status, throughput, and speedups");
-    println!("  bench [tool]                 Show verified multi-hardware throughput (X/s) & speedup tables");
-    println!("  info  [tool]                 Show local CPU/GPU hardware or detailed info for one tool");
-    println!("  doctor                       Check toolchain, built binaries, ldd hygiene, and weight caches");
+    println!("  list [--all]                 List tools, install status, throughput, and speedups");
+    println!("  bench [tool|--all]           Show verified multi-hardware throughput (X/s) & speedup tables");
+    println!("  info [tool|--all]            Show local CPU/GPU hardware or detailed info for one tool");
+    println!("  doctor [--all]               Check toolchain, built binaries, ldd hygiene, and weight caches");
     println!("  build [tool|all] [--cpu-only] [--cuda-archs \"...\"]");
     println!("                               Build one or all native tools into dist/bin/");
     println!("  run <tool> [args...]         Execute a tool binary directly");
     println!("  version                      Print version");
-    println!("  help                         Print this help");
+    println!("  help [--all]                 Print this help");
+    println!();
+    println!("Use --all with a listing command to include additional tools.");
     println!();
     println!("{}", bold("TOOL SHORTCUTS:"));
-    for t in TOOLS {
+    for t in catalog(show_all) {
         println!("  {:<12} ({:<14})  {}", t.alias, t.name, t.summary);
     }
     println!();
@@ -2734,7 +2785,7 @@ fn cmd_help() {
     println!("  fastbio enzymm -i protein.pdb -o hits.tsv");
 }
 
-fn cmd_list() {
+fn cmd_list(show_all: bool) {
     println!(
         "{}",
         bold("fastbio — Native Rust + C + CUDA Bio Tool Catalog")
@@ -2753,7 +2804,7 @@ fn cmd_list() {
         "---------------------------",
         "------------------------------"
     );
-    for t in TOOLS {
+    for t in catalog(show_all) {
         let bin = locate_tool_binary(t);
         let cuda = locate_cuda_so(t, bin.as_deref());
         let status_plain = match (&bin, &cuda) {
@@ -2799,21 +2850,21 @@ fn print_tool_bench(t: &ToolSpec) {
 }
 
 fn cmd_bench(tool_arg: Option<&str>) -> i32 {
-    if let Some(q) = tool_arg {
+    if let Some(q) = tool_arg.filter(|&q| q != "--all") {
         match find_tool(q) {
             Some(t) => {
                 print_tool_bench(t);
                 0
             }
             None => {
-                eprintln!("Unknown tool: {q}. Run `fastbio list` to see available tools.");
+                eprintln!("Unknown tool: {q}. Run `fastbio list --all` to see available tools.");
                 2
             }
         }
     } else {
         println!("{}", bold("fastbio — Verified Multi-Hardware Gains"));
         println!();
-        for t in TOOLS {
+        for t in catalog(tool_arg == Some("--all")) {
             print_tool_bench(t);
         }
         0
@@ -2869,9 +2920,9 @@ fn run_capture(program: &str, args: &[&str]) -> Option<String> {
 }
 
 fn cmd_info(tool_arg: Option<&str>) -> i32 {
-    if let Some(q) = tool_arg {
+    if let Some(q) = tool_arg.filter(|&q| q != "--all") {
         let Some(t) = find_tool(q) else {
-            eprintln!("Unknown tool: {q}. Run `fastbio list` to see available tools.");
+            eprintln!("Unknown tool: {q}. Run `fastbio list --all` to see available tools.");
             return 2;
         };
         let bin = locate_tool_binary(t);
@@ -2938,7 +2989,7 @@ fn cmd_info(tool_arg: Option<&str>) -> i32 {
         println!("  Repo root:  {}", root.display());
     }
     println!();
-    cmd_list();
+    cmd_list(tool_arg == Some("--all"));
     0
 }
 
@@ -2964,7 +3015,7 @@ fn check_ldd_clean(bin: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
-fn cmd_doctor() -> i32 {
+fn cmd_doctor(show_all: bool) -> i32 {
     println!("{}", bold("fastbio doctor"));
     println!();
     println!("{}", bold("Toolchain:"));
@@ -2990,7 +3041,7 @@ fn cmd_doctor() -> i32 {
     println!();
     println!("{}", bold("Binaries & ldd zero-external-link check:"));
     let home = env::var("HOME").unwrap_or_default();
-    for t in TOOLS {
+    for t in catalog(show_all) {
         let bin = locate_tool_binary(t);
         let cuda = locate_cuda_so(t, bin.as_deref());
         let cache_dir = PathBuf::from(&home).join(".cache/fastbio").join(t.cache_subdir);
@@ -3153,7 +3204,7 @@ fn cmd_build(args: &[String]) -> i32 {
 fn cmd_exec_tool(tool_name: &str, passthrough: &[String]) -> i32 {
     let Some(t) = find_tool(tool_name) else {
         eprintln!("Unknown command or tool: `{tool_name}`");
-        eprintln!("Run `fastbio help` or `fastbio list` to see available tools.");
+        eprintln!("Run `fastbio help` or `fastbio list --all` to see available tools.");
         return 2;
     };
     let Some(bin) = locate_tool_binary(t) else {
@@ -3184,12 +3235,14 @@ fn cmd_exec_tool(tool_name: &str, passthrough: &[String]) -> i32 {
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
-        cmd_help();
+        cmd_help(false);
         return;
     }
+    let arg = args.get(1).map(String::as_str);
+    let show_all = arg == Some("--all");
     let code = match args[0].as_str() {
         "-h" | "--help" | "help" => {
-            cmd_help();
+            cmd_help(show_all);
             0
         }
         "-V" | "--version" | "version" => {
@@ -3197,12 +3250,12 @@ fn main() {
             0
         }
         "list" | "ls" => {
-            cmd_list();
+            cmd_list(show_all);
             0
         }
-        "bench" | "benchmarks" => cmd_bench(args.get(1).map(|s| s.as_str())),
-        "info" => cmd_info(args.get(1).map(|s| s.as_str())),
-        "doctor" => cmd_doctor(),
+        "bench" | "benchmarks" => cmd_bench(arg),
+        "info" => cmd_info(arg),
+        "doctor" => cmd_doctor(show_all),
         "build" => cmd_build(&args[1..]),
         "run" => {
             if args.len() < 2 {

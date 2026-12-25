@@ -61,7 +61,7 @@ def make_badge_svg(label: str, kind: str) -> str:
 
 
 def make_hero_svg(tools_data: list[dict]) -> str:
-    """Render a crisp dark-card horizontal log-scale speedup bar chart for all native tools."""
+    """Render a crisp dark-card horizontal log-scale speedup bar chart for the featured native tools."""
     # Sort descending by peak speedup across GPU & CPU
     items = sorted(
         tools_data,
@@ -90,7 +90,7 @@ def make_hero_svg(tools_data: list[dict]) -> str:
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" role="img" aria-label="FastBio Peak Speedups Overview">',
         f'  <rect x="0.5" y="0.5" width="{width - 1}" height="{height - 1}" rx="12" fill="#0D1117" stroke="#30363D" stroke-width="1.2"/>',
         '  <text x="24" y="31" font-family="Inter, -apple-system, BlinkMacSystemFont, \'Segoe UI\', Helvetica, Arial, sans-serif" font-size="18" font-weight="800" fill="#F8FAFC">FastBio Peak Speedups vs Upstream Tools (Log Scale)</text>',
-        f'  <text x="24" y="50" font-family="Inter, -apple-system, BlinkMacSystemFont, \'Segoe UI\', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#94A3B8">Head-to-head parity benchmarks across all {len(items)} native Rust / C SIMD / CUDA drop-in tools</text>',
+        f'  <text x="24" y="50" font-family="Inter, -apple-system, BlinkMacSystemFont, \'Segoe UI\', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#94A3B8">Head-to-head benchmarks for {len(items)} featured native tools</text>',
         # Legend top-right
         f'  <rect x="{width - 235}" y="18" width="12" height="12" rx="3" fill="#FB923C"/>',
         f'  <text x="{width - 218}" y="28.5" font-family="Inter, -apple-system, BlinkMacSystemFont, \'Segoe UI\', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#FDBA74">GPU (CUDA)</text>',
@@ -172,14 +172,14 @@ def make_hero_svg(tools_data: list[dict]) -> str:
 
 def main() -> None:
     BADGE_DIR.mkdir(parents=True, exist_ok=True)
-    # Remove any old badges to keep directory clean
-    for old in BADGE_DIR.glob("*.svg"):
-        old.unlink()
 
     txt = README.read_text(encoding="utf-8")
 
     # 1. Extract native tools data for hero chart
-    native_section = txt.split("## Install a Single Tool")[0]
+    # Python runners and additional tools have their own benchmark tables.
+    native_section, separator, _ = txt.partition("\n## Python runners\n")
+    if not separator:
+        raise ValueError("Missing end of native catalog (## Python runners)")
     tools_map: dict[str, dict] = {}
     cur_tool = None
     for tr in re.findall(r"<tr>(.*?)</tr>", native_section, re.S):
@@ -196,6 +196,8 @@ def main() -> None:
             else:
                 tools_map[cur_tool]["cpu_peak"] = max(tools_map[cur_tool]["cpu_peak"], peak)
 
+    if not tools_map:
+        raise ValueError("No native benchmarks found")
     HERO_SVG.write_text(make_hero_svg(list(tools_map.values())), encoding="utf-8")
     print(f"Wrote {HERO_SVG} ({len(tools_map)} tools)")
 
@@ -207,6 +209,7 @@ def main() -> None:
     out_lines = []
     cur_mode = "cpu"
     generated = 0
+    used_badges = set()
     for line in txt.splitlines(keepends=True):
         if "<b>GPU</b>" in line:
             cur_mode = "gpu"
@@ -230,6 +233,7 @@ def main() -> None:
                 kind = "cpu"
             slug = slugify(kind, alt)
             svg_path = BADGE_DIR / f"{slug}.svg"
+            used_badges.add(svg_path)
             svg_path.write_text(make_badge_svg(alt, kind), encoding="utf-8")
             generated += 1
             return f'<img height="20" src="assets/badges/{slug}.svg" alt="{html.escape(alt)}">'
@@ -241,26 +245,27 @@ def main() -> None:
     # 3. Put hero SVG chart inside a clean collapsible <details> block (discreet by default)
     hero_block = (
         '<details>\n'
-        f'<summary>Peak speedup chart across all {len(tools_map)} native tools (log scale)</summary>\n'
+        f'<summary>Peak speedup chart for {len(tools_map)} featured tools (log scale)</summary>\n'
         '<p align="center">\n'
         '  <img src="assets/speedup_overview.svg" alt="FastBio Peak Speedups Overview" width="100%">\n'
         '</p>\n'
         '</details>\n\n'
     )
-    new_txt = re.sub(
-        r'(?:<details>.*?</details>\s*|<p align="center">\s*<img src="assets/speedup_overview\.svg"[^>]*>\s*</p>\s*)',
-        "",
-        new_txt,
-        flags=re.S,
-    )
-    new_txt = re.sub(
-        r"(## Overview of All \d+ Native Tools\n\n)",
-        rf"\1{hero_block}",
+    # Replace only the chart. The other disclosures hold benchmark data and credits.
+    new_txt, replaced = re.subn(
+        r'<details>\s*<summary>Peak speedup chart[^<]*</summary>\s*'
+        r'<p align="center">\s*<img src="assets/speedup_overview\.svg"[^>]*>\s*</p>\s*</details>\s*',
+        hero_block,
         new_txt,
         count=1,
     )
+    if not replaced:
+        raise ValueError("Missing speedup chart in README.md")
 
     README.write_text(new_txt, encoding="utf-8")
+    for old in BADGE_DIR.glob("*.svg"):
+        if old not in used_badges:
+            old.unlink()
     print(f"Generated {generated} badge references ({len(list(BADGE_DIR.glob('*.svg')))} unique SVGs)")
 
 

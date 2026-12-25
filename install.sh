@@ -40,6 +40,23 @@ ALL_TOOLS=(
   hmmbuild-fast gcta-fast phmmer-fast ufasta-fast
 )
 
+# Visibility affects listings only. Keep the standalone installer self-contained.
+list_tools() {
+  local tool
+  for tool in "${ALL_TOOLS[@]}"; do
+    case "$tool" in
+      jet2-fast|grasp-fast|msms-fast) continue ;;
+      trimal-fast|mcl-fast|newick-utils-fast|phylip-fast|fastme-fast|iqtree-fast|raxml-fast|dialignt-fast) continue ;;
+      cutadapt-fast|trimmomatic-fast|fastqc-fast|bbmerge-fast|pear-fast) continue ;;
+      mummer-fast|vsearch-fast|jellyfish-fast|kmc-fast|velvet-fast|idba-fast|soapdenovo2-fast) continue ;;
+      minimap2-fast|star-fast|bowtie1-fast|gmap-fast|cufflinks-fast) continue ;;
+      aragorn-fast|barrnap-fast|glimmer3-fast|fimo-fast|minced-fast|pilercr-fast|gffread-fast) continue ;;
+      picard-fast|bedops-fast|bcftools-fast|cdbfasta-fast|varscan-fast) continue ;;
+    esac
+    printf '%s\n' "$tool"
+  done
+}
+
 usage() {
   cat <<'EOF'
 fastbio single-tool installer — install one or more tools without cloning all of fastbio.
@@ -54,7 +71,6 @@ Tools (short alias or full name, ordered by popularity):
   plmc | plmc-cuda             PLMC Potts-model coevolution optimizer
   gemme | gemme-fast           GEMME global epistatic mutational effects
   catapro | catapro-fast       ProtT5-XL + MolT5 + CataPro kinetics
-  grasp | grasp-fast           GrASP GATv2 binding-site predictor
   enzymm | enzymm-fast         EnzyMM 0.3.1 M-CSA 3D catalytic motif matcher
   allmetal3d | allmetal3d-fast AllMetal3D 0.7.3 + Water3D 3D CNN
   squidly | squidly-fast       Squidly 3B + reusable ESM2-3B core
@@ -68,25 +84,17 @@ Tools (short alias or full name, ordered by popularity):
   tmalign | TMalign | tmalign-fast  TM-align 20190822 structure alignment
   lolalign | foldseek-lolalign | lolalign-fast  LoL-align (foldseek --alignment-type 3)
   bwa | bwamem | bwamem-fast   BWA-MEM 0.7.17 short-read mapper (bwa mem / bwa index)
-  jet2 | jet2-fast             JET2 protein interface & evolutionary trace
   fpocket | fpocket-fast       fpocket 4.0 protein pocket detection
   cdhit | cd-hit | cdhit-fast  CD-HIT 4.8.1 sequence clustering (cd-hit / cd-hit-est / 2d)
   clustalo | clustalo-fast     Clustal Omega 1.2.4 multiple sequence alignment
-  trimal | trimal-fast         trimAl 1.4.rev15 automated alignment trimming
   propka | propka3 | propka-fast  PROPKA 3.5.1 empirical protein pKa prediction
   freesasa | freesasa-fast     FreeSASA 2.2.1 Lee-Richards & Shrake-Rupley SASA
   bedtools | bedtools-fast     BEDTools 2.31.1 genomic interval arithmetic (13 subcmds)
   infernal | cmsearch | cmscan | infernal-fast  Infernal 1.1.2 RNA covariance model search
   bowtie2 | bowtie2-build | bowtie2-fast  Bowtie 2 v2.4.2 gapped read aligner & .bt2 builder
-  mcl | mcl-fast               MCL 14-137 Markov Cluster Algorithm for protein graphs
-  cutadapt | cutadapt-fast     Cutadapt 3.1 SIMD adapter & quality trimmer (SE/PE/.gz)
-  trimmomatic | trimmomatic-fast  Trimmomatic 0.32 SIMD Illumina read trimmer (SE/PE/.gz)
-  fastqc | fastqc-fast         FastQC 0.11.2 SIMD quality control (all 12 modules, .gz)
   mash | mash-fast             Mash 2.1 SIMD MinHash sketch/dist/triangle/screen/paste/info
   fastani | fastANI | fastani-fast  FastANI 1.33 SIMD winnowed-MinHash whole-genome ANI (zero GSL)
   seqtk | seqtk-fast           seqtk 1.1 SIMD FASTA/FASTQ toolkit (17 subcommands, .gz)
-  aragorn | aragorn-fast       ARAGORN 1.2.36 SIMD multi-threaded tRNA/tmRNA/mtRNA finder
-  barrnap | barrnap-fast       Barrnap 0.9 zero-Perl/zero-nhmmer SIMD rRNA predictor
   fastp | fastp-fast           fastp 0.23.1 SIMD all-in-one FASTQ QC/trim/merge + zlib-rs
   kallisto | kallisto-fast     kallisto 0.43.0 SIMD RNA-seq pseudoalignment & EM (zero HDF5)
   clustalw | clustalw2 | clustalw-fast  ClustalW 2.1 SIMD + MT progressive MSA (7 formats)
@@ -95,63 +103,32 @@ Tools (short alias or full name, ordered by popularity):
   blastp | blastp-fast         NCBI BLAST+ 2.9.0 byte-exact protein search (SIMD + CUDA 13/12)
   bbduk | bbduk.sh | bbduk-fast  BBTools 38.94 BBDuk SIMD adapter/quality/PhiX trimmer (.fq/.gz)
   kaiju | mkbwt | mkfmi | kaiju-fast  Kaiju SIMD taxonomic read classifier & 8-tool FM-index suite
-  picard | picard-fast         Broad Picard 2.23.4 MarkDuplicates/SortSam/metrics (zero JVM/htslib)
-  bbmerge | bbmerge.sh | bbmerge-fast  BBTools 38.94 BBMerge SIMD paired-end read merger (.fq/.gz)
-  bedops | sort-bed | bedmap | bedops-fast  BEDOPS 2.4.1 parallel genomic interval suite (5 tools)
   seqkit | seqkit-fast         SeqKit v2.8.0 SIMD FASTA/FASTQ toolkit (16 subcommands, zlib-rs)
-  mummer | nucmer | mummer-fast  MUMmer 3.22 / NUCmer 3.07 whole-genome aligner (5 tools, zero Perl)
-  newick-utils | nw_stats | newick-utils-fast  Newick Utilities 1.6 phylogenetic tree toolkit (12 tools)
-  phylip | neighbor | dnadist | protdist | seqboot | consense | phylip-fast  PHYLIP 3.697 phylogenetics suite (5 tools)
-  bcftools | bcftools-fast     BCFtools 1.13 zero-htslib VCF/BCF/CSI/TBI toolkit (10 subcommands)
-  fastme|fastme-fast           FastME 2.1.5 BioNJ/NJ/UNJ/NNI/SPR phylogeny & DNA/protein distances
-  vsearch | vsearch-fast       VSEARCH 2.21.1 SIMD derep/sort/FASTQ/search_exact/usearch_global/cluster
-  glimmer3 | glimmer3-fast     Glimmer 3.02 gene finder (glimmer3/build-icm/long-orfs/extract/multi-extract)
   foldmason | foldmason-fast   FoldMason 3Di+AA multiple protein structure aligner (easy-msa/structuremsa)
   foldseek | foldseek-fast     Foldseek 3Di+AA structure search/cluster + CUDA 13/12 (createdb/search/cluster)
   hhsuite | hhblits | hhsearch | hhsuite-fast  HH-suite 3.3.0 byte-exact hhblits/hhsearch (SIMD + CUDA 13/12)
   diamond | diamond-fast       DIAMOND 2.1.24 protein search & indexing (makedb/blastp, SIMD + CUDA 13/12)
-  iqtree | iqtree-fast         IQ-TREE 1.6.2 ML phylogenetics & ModelFinder (SIMD + CUDA 13/12)
-  minimap2 | minimap2-fast     minimap2 2.17 long/short-read & genome aligner (SIMD + CUDA 13/12)
   tblastn | blastx | tblastn-fast  NCBI BLAST+ 2.9.0 tblastn & blastx (SIMD + CUDA 13/12)
   blastn | megablast | blastn-fast  NCBI BLAST+ 2.9.0 blastn/megablast/dc-megablast (SIMD + CUDA 13/12)
   jackhmmer | jackhmmer-fast   HMMER 3.4 iterative protein search (SIMD + CUDA 13/12)
   nhmmer | hmmbuild | hmmalign | nhmmer-fast  HMMER 3.4 DNA search, build & align (SIMD + CUDA 13/12)
-  fimo | mast | fimo-fast      MEME 4.11 fimo & mast DNA/protein motif scanning (SIMD + CUDA 13/12)
   viennarna | RNAfold | RNAeval | viennarna-fast  ViennaRNA 2.5.1 RNAfold & RNAeval (SIMD + CUDA 13/12)
   psiblast | psiblast-fast     NCBI BLAST+ 2.9.0 PSI-BLAST iterative PSSM search (SIMD + CUDA 13/12)
   usalign | USalign | usalign-fast  US-align 20220511 monomer/multimer/RNA alignment (SIMD + CUDA 13/12)
-  star | STAR | star-fast      STAR 2.7.1a spliced RNA-seq aligner & genomeGenerate (SIMD + CUDA 13/12)
-  raxml | raxmlHPC | raxml-fast  RAxML 8.2.12 ML phylogenetics & rapid bootstrap (SIMD + CUDA 13/12)
   metabat2 | metabat2-fast     MetaBAT 2 v2.11.2 metagenomic contig binning (SIMD + CUDA 13/12)
-  minced | minced-fast         MinCED 0.4.2 zero-JVM CRISPR array finder (SIMD + CUDA 13/12)
-  pilercr | pilercr-fast       PILER-CR v1.06 CRISPR repeat finder (SIMD + CUDA 13/12)
-  pear | pear-fast             PEAR v0.9.2 Illumina paired-end read merger (SIMD + CUDA 13/12)
   fasta3 | ssearch | fasta3-fast  FASTA3 v3.4t23 exact Smith-Waterman ssearch & fasta3 (SIMD + CUDA 13/12)
-  jellyfish | jellyfish-fast   Jellyfish 2.3.0 exact k-mer count/dump/histo/stats/query/merge (SIMD + CUDA 13/12)
   ccmpred | ccmpred-fast       CCMpred PLM protein coevolutionary contacts (SIMD + CUDA 13/12)
   trnascan | tRNAscan-SE | trnascan-fast  tRNAscan-SE zero-Perl tRNA gene finder (SIMD + CUDA 13/12)
   hbplus | hbplus-fast         HBPLUS v3.2 protein H-bond (.hb2) & contact (.nb2) calculator (SIMD + CUDA 13/12)
-  msms | msms-fast             MSMS v2.6.1 rolling-probe SES/SAS molecular surface mesh & area (SIMD + CUDA 13/12)
-  kmc | kmc_dump | kmc_tools | kmc-fast  KMC 3.0.0 exact k-mer counting & set algebra (SIMD + CUDA 13/12)
-  dialignt | dialign-t | dialignt-fast  DIALIGN-T v0.2.2 segment-based protein & DNA MSA (SIMD + CUDA 13/12)
   blastmask | segmasker | dustmasker | blastmask-fast  BLAST+ 2.9.0 exact segmasker & dustmasker (SIMD + CUDA 13/12)
   tblastx | tblastx-fast       NCBI BLAST+ 2.9.0 6-frame translated DNA tblastx search (SIMD + CUDA 13/12)
   windowmasker | windowmasker-fast  NCBI BLAST+ 2.9.0 exact genome repeat windowmasker (SIMD + CUDA 13/12)
   rpsblast | rpstblastn | makeprofiledb | rpsblast-fast  NCBI BLAST+ 2.9.0 CDD/PSSM search & DB builder (SIMD + CUDA 13/12)
-  cdbfasta | cdbyank | cdbfasta-fast  CDBFASTA 0.99 & CDBYANK 0.981 bit-exact .cidx indexing (SIMD + CUDA 13/12)
   makeblastdb | blastdbcmd | makeblastdb-fast  NCBI BLAST+ 2.9.0 exact DB builder & extractor (SIMD + CUDA 13/12)
   psipred | psipass2 | seq2mtx | chkparse | psipred-fast  PSIPRED v4.0 secondary structure predictor (zero weights, SIMD + CUDA 13/12)
-  bowtie | bowtie-build | bowtie1-fast  Bowtie 1 v0.12.7 ungapped short-read aligner & .ebwt builder (SIMD + CUDA 13/12)
   deltablast | deltablast-fast  NCBI BLAST+ 2.9.0 domain-enhanced protein search (SIMD + CUDA 13/12)
-  varscan | varscan-fast       VarScan 2 v2.3.7 zero-JVM variant/somatic caller (SIMD + CUDA 13/12)
-  velvet | velveth | velvetg | velvet-fast  Velvet v1.2.10 de Bruijn graph assembler (SIMD + CUDA 13/12)
-  idba | idba_ud | fq2fa | idba-fast  IDBA-UD v1.1.1 iterative metagenomic assembler (SIMD + CUDA 13/12)
   blastfmt | convert2blastmask | blast_formatter | blastfmt-fast  BLAST+ 2.9.0 mask/archive formatter (SIMD + CUDA 13/12)
-  soapdenovo2 | SOAPdenovo-63mer | soapdenovo2-fast  SOAPdenovo2 v2.04 genome assembler (SIMD + CUDA 13/12)
-  gffread | cuffcompare | gffread-fast  Cufflinks v2.2.1 GFF/GTF extraction & comparison (SIMD + CUDA 13/12)
   abyss | ABYSS | abyss-fast   ABySS v1.5.2 de Bruijn graph assembler (SIMD + CUDA 13/12)
-  cufflinks | cufflinks-fast   Cufflinks v2.2.1 transcript assembly & FPKM quant (SIMD + CUDA 13/12)
-  gmap | gsnap | gmap_build | gmap-fast  GMAP/GSNAP 2019-09-12 spliced cDNA & RNA-seq aligner (SIMD + CUDA 13/12)
   canu | canu-fast             Canu v1.4 long-read assembly pipeline (SIMD + CUDA 13/12)
   cuffdiff | cuffquant | cuffnorm | cuffdiff-fast  Cufflinks v2.2.1 differential expression suite (SIMD + CUDA 13/12)
   sga | sga-fast               SGA v0.10.13 string graph assembler (SIMD + CUDA 13/12)
@@ -161,7 +138,7 @@ Tools (short alias or full name, ordered by popularity):
   gcta | gcta64 | gcta-fast    GCTA v1.93.2 beta GRM, PCA & MLMA (SIMD + CUDA 13/12)
   phmmer | nhmmscan | hmmfetch | hmmstat | makehmmerdb | phmmer-fast  HMMER 3.4 search & profile utils (SIMD + CUDA 13/12)
   ufasta | ufasta-fast         ufasta 0.0.3 FASTA utilities (SIMD + mmap/writev, pure CPU)
-  all                          Install all 113 tools
+  all                          Install every tool, including additional tools
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -169,7 +146,8 @@ Options:
   --cpu-only         When building from source, skip nvcc CUDA backend
   --version <TAG>    GitHub Release tag to download [default: latest]
   --no-wrapper       Do not install short upstream alias wrappers (e.g. famsa, mafft, muscle)
-  --list             Print available tool names and exit
+  --list             Print the default tool list and exit
+  --list-all         Print every installable tool name and exit
   -h, --help         Show this help
 EOF
 }
@@ -322,7 +300,8 @@ while [[ $# -gt 0 ]]; do
     --version)    VERSION="$2"; shift 2 ;;
     --version=*)  VERSION="${1#--version=}"; shift ;;
     --no-wrapper) NO_WRAPPER=1; shift ;;
-    --list)       printf '%s\n' "${ALL_TOOLS[@]}"; exit 0 ;;
+    --list)       list_tools; exit 0 ;;
+    --list-all)   printf '%s\n' "${ALL_TOOLS[@]}"; exit 0 ;;
     -h|--help)    usage; exit 0 ;;
     all)          TOOLS+=("${ALL_TOOLS[@]}"); shift ;;
     -*)           echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -455,7 +434,7 @@ install_from_source() {
 for req in "${TOOLS[@]}"; do
   resolved="$(resolve_tool "$req")"
   if [[ -z "$resolved" ]]; then
-    echo "Error: unknown tool '$req'. Run with --list to see valid names." >&2
+    echo "Error: unknown tool '$req'. Run with --list-all to see valid names." >&2
     exit 2
   fi
   tool="${resolved%%:*}"
