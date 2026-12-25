@@ -87,8 +87,7 @@ impl EntropyProfile {
         let inv_tot = 1.0 / (total as f64);
         let mut ent = [0.0f64; 20];
         let mut h = 0.0f64;
-        for i in 0..20 {
-            let c = counts[i];
+        for (i, &c) in counts.iter().enumerate() {
             if c > 0 {
                 let p = (c as f64) * inv_tot;
                 let e = -p * p.ln();
@@ -102,8 +101,8 @@ impl EntropyProfile {
         let inv_h = 1.0 / h;
         let mut dp2 = 0.0f64;
         let mut dn2 = 0.0f64;
-        for i in 0..20 {
-            let ei = ent[i] * inv_h;
+        for (i, &ent_i) in ent.iter().enumerate() {
+            let ei = ent_i * inv_h;
             let dp = ei - self.pos[i];
             let dn = ei - self.neg[i];
             dp2 += dp * dp;
@@ -136,7 +135,7 @@ impl EntropyProfile {
             }
         } else {
             for _ in 0..n_codons {
-                let c = ((bases[p] as u8) << 4) | ((bases[p + 1] as u8) << 2) | bases[p + 2];
+                let c = (bases[p] << 4) | (bases[p + 1] << 2) | bases[p + 2];
                 let rc = revcomp_codon_6bit(c) as usize;
                 let aa = CODON_TO_AA[rc];
                 if aa < 20 {

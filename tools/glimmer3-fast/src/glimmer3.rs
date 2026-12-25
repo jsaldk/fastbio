@@ -265,6 +265,8 @@ impl IndepModel {
     }
 }
 
+const SCORE_CHUNK_SZ: usize = 65_536;
+
 /// Precomputed 6-frame ICM prefix sums + GC prefix sum for O(1) scoring on any span.
 struct GenomeScorer {
     /// Forward reverse-ICM prefix sums for frame `f = hi % 3` in `0..3`, length `total_len + 1`.
@@ -294,18 +296,15 @@ impl GenomeScorer {
 
         let mut gc_pref = vec![0u32; total_len + 1];
         let mut acc = 0u32;
-        for i in 0..total_len {
-            if bases[i] == 1 || bases[i] == 2 {
-                acc += 1;
-            }
+        for (i, &b) in bases.iter().enumerate() {
+            acc += u32::from(b == 1 || b == 2);
             gc_pref[i + 1] = acc;
         }
 
         let stop_limit = total_len.saturating_sub(2);
         let stops = scan_stops_6frame(bases, stop_limit, fwd_stops, rev_stops);
 
-        // Compute per-base ICM scores directly into prefix-sum buffers (no duplicate scratch arrays!).
-        let chunk_sz = 65_536usize;
+        // Compute per-base ICM scores directly into exact f64 prefix-sum buffers.
         let mut fwd_pref = [
             vec![0.0f64; total_len + 1],
             vec![0.0f64; total_len + 1],
@@ -317,105 +316,136 @@ impl GenomeScorer {
             vec![0.0f64; total_len + 1],
         ];
 
-        let eval_fwd_chunk = |f: usize, start: usize, dst: &mut [f64]| {
-            let mut ctx = [0u8; 32];
-            let end = start + dst.len();
+        // Each chunk owns `dst[0..dst.len()]` corresponding to `pref[start..start+dst.len()]`.
+        // Returns the total sum accumulated over `bases[start..start+dst.len()]`.
+        let eval_fwd_chunk = |f: usize, start: usize, dst: &mut [f64]| -> f64 {
             let valid_end = total_len.saturating_sub(ctx_len);
-            let lim = end.min(valid_end);
             let mut acc = 0.0f64;
-            for p in start..lim {
-                for j in 0..ctx_len {
-                    ctx[j] = bases[p + ctx_len - j];
+            if p_mod == 3 && icm.trees.len() == 3 {
+                let mut t_idx = (f + 3 - (start % 3)) % 3;
+                for (k, d) in dst.iter_mut().enumerate() {
+                    *d = acc;
+                    let p = start + k;
+                    if p < valid_end {
+                        // SAFETY: p < valid_end => p + ctx_len < bases.len(), bases[p] < 4,
+                        // and IcmModel::from_bytes verified all mut_pos < ctx_len.
+                        acc += unsafe {
+                            icm.trees.get_unchecked(t_idx).score_full_fwd_unchecked(
+                                bases,
+                                p + ctx_len,
+                                *bases.get_unchecked(p),
+                            )
+                        };
+                        t_idx = if t_idx == 0 { 2 } else { t_idx - 1 };
+                    }
                 }
-                let t_idx = if p_mod == 3 {
-                    (f + 3 - (p % 3)) % 3
-                } else {
-                    0
-                };
-                acc += icm.trees[t_idx].score_full(&ctx[..ctx_len], bases[p]);
-                dst[p - start] = acc;
-            }
-            for p in lim..end {
-                dst[p - start] = acc;
-            }
-        };
-
-        let eval_rev_chunk = |f: usize, start: usize, dst: &mut [f64]| {
-            let mut ctx = [0u8; 32];
-            let end = start + dst.len();
-            let lo = start.max(ctx_len);
-            let mut acc = 0.0f64;
-            for p in start..lo.min(end) {
-                dst[p - start] = 0.0;
-            }
-            for p in lo..end {
-                for j in 0..ctx_len {
-                    ctx[j] = 3 - bases[p - ctx_len + j];
-                }
-                let t_idx = if p_mod == 3 {
-                    (p % 3 + 4 - f) % 3
-                } else {
-                    0
-                };
-                acc += icm.trees[t_idx].score_full(&ctx[..ctx_len], 3 - bases[p]);
-                dst[p - start] = acc;
-            }
-        };
-
-        let fixup_chunks = |buf: &mut [f64]| {
-            // buf[1..] currently holds per-chunk prefix sums; add cumulative chunk offsets.
-            let data = &mut buf[1..];
-            let n_chunks = (data.len() + chunk_sz - 1) / chunk_sz;
-            if n_chunks <= 1 {
-                return;
-            }
-            let mut offsets = vec![0.0f64; n_chunks];
-            let mut run = 0.0f64;
-            for ci in 0..n_chunks {
-                offsets[ci] = run;
-                let end = ((ci + 1) * chunk_sz).min(data.len());
-                run += data[end - 1];
-            }
-            if parallel_chunks && data.len() >= chunk_sz * 2 {
-                data.par_chunks_mut(chunk_sz)
-                    .enumerate()
-                    .skip(1)
-                    .for_each(|(ci, sl)| {
-                        let off = offsets[ci];
-                        for v in sl.iter_mut() {
-                            *v += off;
-                        }
-                    });
             } else {
-                for ci in 1..n_chunks {
-                    let off = offsets[ci];
-                    let s = ci * chunk_sz;
-                    let e = (s + chunk_sz).min(data.len());
-                    for v in &mut data[s..e] {
-                        *v += off;
+                let t0 = &icm.trees[0];
+                for (k, d) in dst.iter_mut().enumerate() {
+                    *d = acc;
+                    let p = start + k;
+                    if p < valid_end {
+                        acc += unsafe {
+                            t0.score_full_fwd_unchecked(
+                                bases,
+                                p + ctx_len,
+                                *bases.get_unchecked(p),
+                            )
+                        };
                     }
                 }
             }
+            acc
         };
 
-        if parallel_chunks && total_len >= chunk_sz {
-            // Compute all 6 frames in parallel across chunks.
-            for f in 0..3 {
-                fwd_pref[f][1..]
-                    .par_chunks_mut(chunk_sz)
-                    .enumerate()
-                    .for_each(|(ci, sl)| eval_fwd_chunk(f, ci * chunk_sz, sl));
-                fixup_chunks(&mut fwd_pref[f]);
-                rev_pref[f][1..]
-                    .par_chunks_mut(chunk_sz)
-                    .enumerate()
-                    .for_each(|(ci, sl)| eval_rev_chunk(f, ci * chunk_sz, sl));
-                fixup_chunks(&mut rev_pref[f]);
+        let eval_rev_chunk = |f: usize, start: usize, dst: &mut [f64]| -> f64 {
+            let mut acc = 0.0f64;
+            if p_mod == 3 && icm.trees.len() == 3 {
+                let mut t_idx = (start % 3 + 4 - f) % 3;
+                for (k, d) in dst.iter_mut().enumerate() {
+                    *d = acc;
+                    let p = start + k;
+                    if p >= ctx_len && p < total_len {
+                        // SAFETY: p >= ctx_len and p < bases.len(), bases[p] < 4,
+                        // and IcmModel::from_bytes verified all mut_pos < ctx_len.
+                        acc += unsafe {
+                            icm.trees.get_unchecked(t_idx).score_full_rev_unchecked(
+                                bases,
+                                p - ctx_len,
+                                3 - *bases.get_unchecked(p),
+                            )
+                        };
+                    }
+                    t_idx = if t_idx == 2 { 0 } else { t_idx + 1 };
+                }
+            } else {
+                let t0 = &icm.trees[0];
+                for (k, d) in dst.iter_mut().enumerate() {
+                    *d = acc;
+                    let p = start + k;
+                    if p >= ctx_len && p < total_len {
+                        acc += unsafe {
+                            t0.score_full_rev_unchecked(
+                                bases,
+                                p - ctx_len,
+                                3 - *bases.get_unchecked(p),
+                            )
+                        };
+                    }
+                }
             }
+            acc
+        };
+
+        let apply_offsets = |buf: &mut [f64], totals: &[f64]| {
+            if totals.len() <= 1 {
+                return;
+            }
+            let mut offsets = vec![0.0f64; totals.len()];
+            let mut run = 0.0f64;
+            for (ci, &tot) in totals.iter().enumerate() {
+                offsets[ci] = run;
+                run += tot;
+            }
+            buf.par_chunks_mut(SCORE_CHUNK_SZ)
+                .enumerate()
+                .skip(1)
+                .for_each(|(ci, sl)| {
+                    let off = offsets[ci];
+                    for v in sl.iter_mut() {
+                        *v += off;
+                    }
+                });
+        };
+
+        if parallel_chunks && total_len >= SCORE_CHUNK_SZ {
+            // Compute all 6 frames inside a single Rayon scope to cut barrier overhead.
+            rayon::scope(|s| {
+                for (f, pf) in fwd_pref.iter_mut().enumerate() {
+                    s.spawn(move |_| {
+                        let totals: Vec<f64> = pf
+                            .par_chunks_mut(SCORE_CHUNK_SZ)
+                            .enumerate()
+                            .map(|(ci, sl)| eval_fwd_chunk(f, ci * SCORE_CHUNK_SZ, sl))
+                            .collect();
+                        apply_offsets(pf, &totals);
+                    });
+                }
+                for (f, pr) in rev_pref.iter_mut().enumerate() {
+                    s.spawn(move |_| {
+                        let totals: Vec<f64> = pr
+                            .par_chunks_mut(SCORE_CHUNK_SZ)
+                            .enumerate()
+                            .map(|(ci, sl)| eval_rev_chunk(f, ci * SCORE_CHUNK_SZ, sl))
+                            .collect();
+                        apply_offsets(pr, &totals);
+                    });
+                }
+            });
         } else {
             for f in 0..3 {
-                eval_fwd_chunk(f, 0, &mut fwd_pref[f][1..]);
-                eval_rev_chunk(f, 0, &mut rev_pref[f][1..]);
+                eval_fwd_chunk(f, 0, &mut fwd_pref[f]);
+                eval_rev_chunk(f, 0, &mut rev_pref[f]);
             }
         }
 
@@ -1058,6 +1088,7 @@ fn write_detail_header<W: Write>(
 }
 
 /// Compute 6-frame + NC Bayesian posterior probabilities for coding span `[lo, hi)`.
+#[allow(clippy::too_many_arguments)]
 fn compute_6frame_posterior(
     scorer: &GenomeScorer,
     bases: &[u8],
@@ -1074,7 +1105,7 @@ fn compute_6frame_posterior(
     let mut lls: [Option<f64>; 6] = [None; 6];
     let mut max_ll = if no_indep { f64::NEG_INFINITY } else { nc_ll };
 
-    for fi in 0..6usize {
+    for (fi, slot) in lls.iter_mut().enumerate() {
         if fi != own_frame_idx && scorer.has_internal_stop(fi, lo, hi) {
             continue;
         }
@@ -1083,7 +1114,7 @@ fn compute_6frame_posterior(
         } else {
             scorer.score_rev_span(bases, icm, lo, hi, fi - 3)
         };
-        lls[fi] = Some(ll);
+        *slot = Some(ll);
         if ll > max_ll {
             max_ll = ll;
         }
@@ -1193,7 +1224,7 @@ fn analyze_genome_sequence(
                 if next_stop <= orf_lo {
                     continue;
                 }
-                if (next_stop - orf_lo) % 3 != 0 {
+                if !(next_stop - orf_lo).is_multiple_of(3) {
                     let mut p = orf_lo;
                     let max_p = orf_lo + n;
                     let mut found = None;
@@ -1276,7 +1307,7 @@ fn analyze_genome_sequence(
                 if next_stop <= coding_lo {
                     continue;
                 }
-                if (next_stop - coding_lo) % 3 != 0 {
+                if !(next_stop - coding_lo).is_multiple_of(3) {
                     let mut p = coding_lo;
                     let max_p = coding_lo + n;
                     let mut found = None;
@@ -1657,8 +1688,7 @@ fn run_gene_dp(
             let mut best_prev_s = 0.0f64;
             let mut best_prev_i = usize::MAX;
 
-            for pf in 0..6usize {
-                let fr = &frontier[pf];
+        for (pf, fr) in frontier.iter().enumerate() {
                 if fr.is_empty() {
                     continue;
                 }
@@ -1795,7 +1825,8 @@ fn run_separate_genes<W1: Write, W2: Write>(
         .map_err(|e| format!("Write error: {}", e))?;
     }
 
-    let results: Vec<(String, usize, f64, u32, [Option<u32>; 6], u32)> = records
+    type SeparateGeneRow = (String, usize, f64, u32, [Option<u32>; 6], u32);
+    let results: Vec<SeparateGeneRow> = records
         .par_iter()
         .map(|rec| {
             let enc = EncodedSeq::from_ascii(&rec.seq, 0);

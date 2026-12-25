@@ -1,4 +1,4 @@
-//! Multi-call entry point for `glimmer3-fast` (v0.1.0).
+//! Multi-call entry point for `glimmer3-fast` (v0.2.0).
 //! Dispatches by `argv[0]` basename or explicit subcommand across:
 //! `glimmer3`, `build-icm`, `long-orfs`, `extract`, `multi-extract`.
 
@@ -92,7 +92,7 @@ fn main() -> ExitCode {
                 if let Some(sub) = tool_from_name(first) {
                     (sub, &raw_args[2..])
                 } else if first == "--version" || first == "-V" {
-                    println!("glimmer3-fast 0.1.0");
+                    println!("glimmer3-fast 0.2.0");
                     return ExitCode::SUCCESS;
                 } else {
                     (Tool::Glimmer3, &raw_args[1..])
@@ -199,18 +199,19 @@ mod tests {
         let (fm, rm) = codons_to_masks(&stops);
         let res = scan_stops_6frame(&enc.bases, seq.len() - 2, fm, rm);
         // Verify every reported stop matches directly.
-        for f in 0..3 {
-            for &p in &res[f] {
+        for (f, frame_stops) in res.iter().enumerate().take(3) {
+            for &p in frame_stops {
                 let p = p as usize;
                 assert_eq!(p % 3, f);
                 let cod = &seq[p..p + 3];
                 assert!(cod == b"taa" || cod == b"tag" || cod == b"tga");
             }
         }
-        for f in 0..3 {
-            for &p in &res[3 + f] {
+        for (f, frame_stops) in res.iter().enumerate().skip(3) {
+            let fr = f - 3;
+            for &p in frame_stops {
                 let p = p as usize;
-                assert_eq!(p % 3, f);
+                assert_eq!(p % 3, fr);
                 let cod = &seq[p..p + 3];
                 assert!(cod == b"tta" || cod == b"cta" || cod == b"tca");
             }

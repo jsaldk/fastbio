@@ -82,6 +82,60 @@ impl IcmTree {
         unsafe { (*self.log_probs.get_unchecked(nid))[target as usize] as f64 }
     }
 
+    /// Evaluate a full context window directly from `bases` on the forward strand
+    /// without copying into a temporary buffer.
+    ///
+    /// # Safety
+    /// Caller must ensure `base_top >= ctx_len`, `base_top < bases.len()`,
+    /// `target < 4`, and every non-negative `mut_pos[nid] < ctx_len`.
+    #[inline(always)]
+    pub unsafe fn score_full_fwd_unchecked(&self, bases: &[u8], base_top: usize, target: u8) -> f64 {
+        let mut nid = 0usize;
+        let mp_ptr = self.mut_pos.as_ptr();
+        let num_nodes = self.mut_pos.len();
+        let b_ptr = bases.as_ptr();
+        loop {
+            let mp = *mp_ptr.add(nid);
+            if mp < 0 {
+                break;
+            }
+            let b = *b_ptr.add(base_top - mp as usize) as usize;
+            let child = (nid << 2) + 1 + b;
+            if child >= num_nodes || *mp_ptr.add(child) == MISSING_NODE {
+                break;
+            }
+            nid = child;
+        }
+        (*self.log_probs.get_unchecked(nid))[target as usize] as f64
+    }
+
+    /// Evaluate a full context window directly from `bases` on the reverse strand
+    /// without copying into a temporary buffer.
+    ///
+    /// # Safety
+    /// Caller must ensure `base_lo + ctx_len <= bases.len()`,
+    /// `target < 4`, and every non-negative `mut_pos[nid] < ctx_len`.
+    #[inline(always)]
+    pub unsafe fn score_full_rev_unchecked(&self, bases: &[u8], base_lo: usize, target: u8) -> f64 {
+        let mut nid = 0usize;
+        let mp_ptr = self.mut_pos.as_ptr();
+        let num_nodes = self.mut_pos.len();
+        let b_ptr = bases.as_ptr();
+        loop {
+            let mp = *mp_ptr.add(nid);
+            if mp < 0 {
+                break;
+            }
+            let b = 3usize - (*b_ptr.add(base_lo + mp as usize) as usize);
+            let child = (nid << 2) + 1 + b;
+            if child >= num_nodes || *mp_ptr.add(child) == MISSING_NODE {
+                break;
+            }
+            nid = child;
+        }
+        (*self.log_probs.get_unchecked(nid))[target as usize] as f64
+    }
+
     /// Evaluate a partial context where only the last `avail` bases of the `model_len - 1`
     /// context exist (`ctx_tail` has length `avail`; position `mp` in the full window maps
     /// to `mp - (ctx_len - avail)` if `mp >= ctx_len - avail`).
@@ -178,6 +232,8 @@ impl IcmModel {
         let num_nodes_u = num_nodes as usize;
         let periodicity_u = periodicity as usize;
 
+        let model_len_u = model_len as usize;
+        let ctx_len = model_len_u - 1;
         let mut sparse_trees: Vec<Vec<SparseIcmNode>> = Vec::with_capacity(periodicity_u);
         let mut cur: Vec<SparseIcmNode> = Vec::new();
         let mut off = ICM_HEADER_BYTES + 24;
@@ -204,6 +260,15 @@ impl IcmModel {
             let p2 = f32::from_le_bytes([data[off + 12], data[off + 13], data[off + 14], data[off + 15]]);
             let p3 = f32::from_le_bytes([data[off + 16], data[off + 17], data[off + 18], data[off + 19]]);
             let mut_pos = i16::from_le_bytes([data[off + 20], data[off + 21]]);
+            if mut_pos >= 0 && (mut_pos as usize) >= ctx_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "ICM mut_info_pos {} out of range 0..{}",
+                        mut_pos, ctx_len
+                    ),
+                ));
+            }
             cur.push(SparseIcmNode {
                 id: nid,
                 log_probs: [p0, p1, p2, p3],

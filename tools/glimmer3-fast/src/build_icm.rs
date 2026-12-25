@@ -145,10 +145,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if positional.len() != 1 {
         return Err("USAGE: build-icm [options] output_file < input-file".to_string());
     }
-    if depth < 1 || depth > 14 {
+    if !(1..=14).contains(&depth) {
         return Err(format!("Bad model depth value \"{}\"", depth));
     }
-    if width < 2 || width > 32 {
+    if !(2..=32).contains(&width) {
         return Err(format!("Bad model width value \"{}\"", width));
     }
     if depth >= width {
@@ -427,19 +427,22 @@ fn base_strict(b: u8) -> u8 {
     }
 }
 
-/// Compute target counts `[4]` and 4x4 joint counts `[ctx_len][16]` for all available context positions.
+/// Compute target counts `[4]` and 4x4 joint counts `[ctx_len][16]` for all available context positions
+/// using stack-allocated arrays (zero heap allocations per tree node).
+    type JointTables = ([u32; 4], [(usize, usize); 32], [[u32; 16]; 32], usize);
 fn count_joint_tables<W: WinWord>(
     windows: &[W],
     ctx_len: usize,
     avail_mask: u32,
-) -> ([u32; 4], Vec<(usize, [u32; 16])>) {
-    let mut avail_positions = Vec::with_capacity(ctx_len);
+) -> JointTables {
+    let mut avail_positions = [(0usize, 0usize); 32];
+    let mut m = 0usize;
     for pos in 0..ctx_len {
         if (avail_mask & (1u32 << pos)) != 0 {
-            avail_positions.push((pos, 2 * (ctx_len - pos)));
+            avail_positions[m] = (pos, 2 * (ctx_len - pos));
+            m += 1;
         }
     }
-    let m = avail_positions.len();
 
     // Parallel chunk reduction for large slices (top levels of tree).
     if windows.len() >= 32_768 && m > 0 {
@@ -447,12 +450,12 @@ fn count_joint_tables<W: WinWord>(
             .par_chunks(16_384)
             .map(|chunk| {
                 let mut y = [0u32; 4];
-                let mut xy = vec![[0u32; 16]; m];
+                let mut xy = [[0u32; 16]; 32];
                 for &win_w in chunk {
                     let win = win_w.to_u64();
                     let tb = (win & 3) as usize;
                     y[tb] += 1;
-                    for (k, &(_, shift)) in avail_positions.iter().enumerate() {
+                    for (k, &(_, shift)) in avail_positions[..m].iter().enumerate() {
                         let xb = ((win >> shift) & 3) as usize;
                         xy[k][(xb << 2) | tb] += 1;
                     }
@@ -460,7 +463,7 @@ fn count_joint_tables<W: WinWord>(
                 (y, xy)
             })
             .reduce(
-                || ([0u32; 4], vec![[0u32; 16]; m]),
+                || ([0u32; 4], [[0u32; 16]; 32]),
                 |(mut y1, mut xy1), (y2, xy2)| {
                     for b in 0..4 {
                         y1[b] += y2[b];
@@ -473,31 +476,21 @@ fn count_joint_tables<W: WinWord>(
                     (y1, xy1)
                 },
             );
-        let tables = avail_positions
-            .into_iter()
-            .zip(tot_xy.into_iter())
-            .map(|((pos, _), tbl)| (pos, tbl))
-            .collect();
-        return (tot_y, tables);
+        return (tot_y, avail_positions, tot_xy, m);
     }
 
     let mut y = [0u32; 4];
-    let mut xy = vec![[0u32; 16]; m];
+    let mut xy = [[0u32; 16]; 32];
     for &win_w in windows {
         let win = win_w.to_u64();
         let tb = (win & 3) as usize;
         y[tb] += 1;
-        for (k, &(_, shift)) in avail_positions.iter().enumerate() {
+        for (k, &(_, shift)) in avail_positions[..m].iter().enumerate() {
             let xb = ((win >> shift) & 3) as usize;
             xy[k][(xb << 2) | tb] += 1;
         }
     }
-    let tables = avail_positions
-        .into_iter()
-        .zip(xy.into_iter())
-        .map(|((pos, _), tbl)| (pos, tbl))
-        .collect();
-    (y, tables)
+    (y, avail_positions, xy, m)
 }
 
 /// Mutual information I(X; Y) in nats from 4x4 joint contingency table `xy[x*4 + y]`.
@@ -533,32 +526,35 @@ fn mutual_info_nats(xy: &[u32; 16], y_counts: &[u32; 4], total: u32) -> f64 {
     }
 }
 
-/// Partition `windows` in-place (using a single scratch buffer) into 4 contiguous buckets
+/// Partition `windows` using a hoisted `scratch` buffer into 4 contiguous buckets
 /// by the 2-bit base at `pos` (`shift = 2 * (ctx_len - pos)`). Returns the 4 bucket lengths.
-fn partition_by_pos<W: WinWord>(windows: &mut [W], shift: usize) -> [usize; 4] {
+fn partition_by_pos<W: WinWord>(windows: &mut [W], scratch: &mut [W], shift: usize) -> [usize; 4] {
+    let n = windows.len();
+    let dst = &mut scratch[..n];
     let mut counts = [0usize; 4];
     for &w in windows.iter() {
         counts[((w.to_u64() >> shift) & 3) as usize] += 1;
     }
-    let mut offsets = [0usize; 4];
-    offsets[1] = counts[0];
-    offsets[2] = offsets[1] + counts[1];
-    offsets[3] = offsets[2] + counts[2];
-
-    let mut scratch = vec![W::zero(); windows.len()];
-    let mut cur = offsets;
+    let mut cur = [
+        0usize,
+        counts[0],
+        counts[0] + counts[1],
+        counts[0] + counts[1] + counts[2],
+    ];
     for &w in windows.iter() {
         let b = ((w.to_u64() >> shift) & 3) as usize;
-        scratch[cur[b]] = w;
+        dst[cur[b]] = w;
         cur[b] += 1;
     }
-    windows.copy_from_slice(&scratch);
+    windows.copy_from_slice(dst);
     counts
 }
 
 /// Recursively build subtree rooted at `node_id` at current `level` (`0..=max_depth`).
+#[allow(clippy::too_many_arguments)]
 fn build_subtree<W: WinWord>(
     windows: &mut [W],
+    scratch: &mut [W],
     node_id: usize,
     level: usize,
     max_depth: usize,
@@ -568,14 +564,14 @@ fn build_subtree<W: WinWord>(
     out: &mut Vec<SparseIcmNode>,
 ) {
     let total = windows.len() as u32;
-    let (y_counts, tables) = if level <= max_depth && avail_mask != 0 && total > 0 {
+    let (y_counts, avail_pos, tables, m) = if level <= max_depth && avail_mask != 0 && total > 0 {
         count_joint_tables(windows, ctx_len, avail_mask)
     } else {
         let mut y = [0u32; 4];
         for &w in windows.iter() {
             y[(w.to_u64() & 3) as usize] += 1;
         }
-        (y, Vec::new())
+        (y, [(0usize, 0usize); 32], [[0u32; 16]; 32], 0usize)
     };
 
     let probs = compute_probs_and_lambda(&y_counts, parent_probs.as_ref());
@@ -591,11 +587,12 @@ fn build_subtree<W: WinWord>(
     let mut best_pos: i16 = -1;
     let mut best_mi = 0.0f64;
     if total > 0 {
-        for (pos, tbl) in &tables {
-            let mi = mutual_info_nats(tbl, &y_counts, total);
+        for k in 0..m {
+            let pos = avail_pos[k].0;
+            let mi = mutual_info_nats(&tables[k], &y_counts, total);
             if mi > best_mi {
                 best_mi = mi;
-                best_pos = *pos as i16;
+                best_pos = pos as i16;
             }
         }
     }
@@ -621,24 +618,28 @@ fn build_subtree<W: WinWord>(
 
     let split_pos = stored_mut_pos as usize;
     let shift = 2 * (ctx_len - split_pos);
-    let counts = partition_by_pos(windows, shift);
+    let counts = partition_by_pos(windows, scratch, shift);
     let child_mask = avail_mask & !(1u32 << split_pos);
 
     let (b0, rest) = windows.split_at_mut(counts[0]);
     let (b1, rest) = rest.split_at_mut(counts[1]);
     let (b2, b3) = rest.split_at_mut(counts[2]);
-    let mut slices = [b0, b1, b2, b3];
+    let (s0, srest) = scratch.split_at_mut(counts[0]);
+    let (s1, srest) = srest.split_at_mut(counts[1]);
+    let (s2, s3) = srest.split_at_mut(counts[2]);
+    let mut pairs = [(b0, s0), (b1, s1), (b2, s2), (b3, s3)];
 
     // Parallelize across the 4 children at shallow levels with substantial data.
     if level <= 2 && total >= 4096 {
-        let child_results: Vec<Vec<SparseIcmNode>> = slices
+        let child_results: Vec<Vec<SparseIcmNode>> = pairs
             .par_iter_mut()
             .enumerate()
-            .map(|(b, sl)| {
+            .map(|(b, (sl, sc))| {
                 let mut local = Vec::new();
                 let cid = (node_id << 2) + 1 + b;
                 build_subtree(
                     sl,
+                    sc,
                     cid,
                     level + 1,
                     max_depth,
@@ -654,10 +655,11 @@ fn build_subtree<W: WinWord>(
             out.append(&mut v);
         }
     } else {
-        for (b, sl) in slices.iter_mut().enumerate() {
+        for (b, (sl, sc)) in pairs.iter_mut().enumerate() {
             let cid = (node_id << 2) + 1 + b;
             build_subtree(
                 sl,
+                sc,
                 cid,
                 level + 1,
                 max_depth,
@@ -685,9 +687,11 @@ fn build_trees_generic<W: WinWord>(
     by_period
         .par_iter_mut()
         .map(|windows| {
+            let mut scratch = vec![W::zero(); windows.len()];
             let mut nodes = Vec::new();
             build_subtree(
                 windows.as_mut_slice(),
+                scratch.as_mut_slice(),
                 0,
                 0,
                 cfg.depth,

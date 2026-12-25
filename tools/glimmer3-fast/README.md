@@ -7,7 +7,26 @@ Clean-room pure-Rust multi-call drop-in accelerated replacement for **Glimmer 3.
 - **Byte-exact determinism**: `1t == 16t` identical MD5 output across all five tools.
 - **License**: MIT (clean-room implementation).
 
-## Benchmarks (CPU)
+## v0.2.0 Upgrade (vs v0.1.0)
+
+Measured on a 32-core x86_64 AVX2 Linux server (`/usr/bin/time -v`), comparing `glimmer3-fast` `v0.1.0` against `v0.2.0` with byte-exact output parity across all tools:
+
+```text
+Workload                        | v0.1.0 (1t) | v0.2.0 (1t)     | v0.1.0 (16t) | v0.2.0 (16t)    | Peak RSS (v0.1.0 -> v0.2.0, 16t)
+--------------------------------+-------------+-----------------+--------------+-----------------+---------------------------------
+5 Mbp circular: long-orfs       |     0.08 s  | 0.08 s  (1.00x) |      0.07 s  | 0.07 s  (1.00x) |   21.5 MiB ->  21.5 MiB
+5 Mbp circular: build-icm -r    |     0.52 s  | 0.43 s  (1.21x) |      0.11 s  | 0.10 s  (1.10x) |   50.7 MiB ->  55.0 MiB
+5 Mbp circular: glimmer3        |     2.07 s  | 1.12 s  (1.85x) |      0.38 s  | 0.29 s  (1.31x) |  335.5 MiB -> 335.0 MiB
+20 Mbp (100x200k): glimmer3 -l  |     6.06 s  | 3.13 s  (1.94x) |      0.83 s  | 0.66 s  (1.26x) |  349.5 MiB -> 351.6 MiB
+```
+
+Key v0.2.0 optimizations:
+- **Zero-copy ICM tree traversal (`src/icm.rs`)**: `score_full_fwd_unchecked` / `score_full_rev_unchecked` read context positions directly from the 2-bit encoded DNA slice without copying 11-byte windows into stack buffers (with `mut_info_pos` bounds validated at load time in `IcmModel::from_bytes`).
+- **Branchless incremental periodicity + single-scope 6-frame scheduling (`src/glimmer3.rs`)**: eliminates `% 3` modulo inside the hot prefix-sum loop and schedules all 6 reading frames inside one `rayon::scope` using exact `f64` chunk totals.
+- **Zero-allocation node counting & hoisted partition scratch (`src/build_icm.rs`)**: stack-allocated 4x4 joint contingency tables and a hoisted radix-partition scratch buffer eliminate per-node heap allocations during tree construction.
+- **Zero `clippy` warnings** across all targets.
+
+## Benchmarks (CPU, vs Stock Glimmer 3.02)
 
 Measured on a 32-core x86_64 AVX2 Linux server (median of 3 runs via `/usr/bin/time -v`), comparing single-threaded stock Glimmer 3.02 against `glimmer3-fast` at 1 thread (`--threads 1`) and 16 threads (`--threads 16`):
 

@@ -709,9 +709,9 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>8/8 SHA-256 bit-exact vs v0.1.0 (1t=16t)</sub></td>
     </tr>
     <tr>
-      <td><b><a href="tools/glimmer3-fast/README.md">glimmer3-fast</a></b><br><sub>Glimmer 3.02 (5 tools) · <a href="https://ccb.jhu.edu/software/glimmer/">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btm009">Paper</a></sub></td>
+      <td><b><a href="tools/glimmer3-fast/README.md">glimmer3-fast</a></b><br><sub>Glimmer 3.02 (5 tools, v0.2.0) · <a href="https://ccb.jhu.edu/software/glimmer/">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btm009">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-14-4-92-5x.svg" alt="14.4-92.5x"><br><sub>92.5× <code>build-icm</code> · 70.2× <code>glimmer3 -l</code> · 45.4× 5 Mbp pipeline (16t)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-14-4-92-5x.svg" alt="14.4-92.5x"><br><sub>92.5× <code>build-icm</code> · +1.94× 20m <code>glimmer3 -l</code> · +1.85× 5m (v0.2)</sub></td>
       <td><sub>104.3s → <b>1.13s</b> (<code>build-icm</code>) · 35.4s → <b>0.78s</b> (5 Mbp)</sub></td>
       <td><sub>11–337M RAM (zero <code>libstdc++</code>, 0 VRAM)</sub></td>
       <td><sub>bidir <code>.icm</code> · 98.8–99.5% stop · 1t=16t</sub></td>

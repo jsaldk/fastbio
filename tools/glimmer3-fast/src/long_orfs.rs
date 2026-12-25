@@ -213,9 +213,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let bases = &enc.bases;
     candidates.par_iter_mut().for_each(|c| {
         let is_fwd = c.frame > 0;
-        let coding_lo = if is_fwd {
-            c.span_lo
-        } else if without_stops {
+        let coding_lo = if is_fwd || without_stops {
             c.span_lo
         } else {
             c.span_lo + 3
@@ -345,8 +343,7 @@ fn find_candidate_orfs(
     let mut out = Vec::new();
 
     // Forward frames 0, 1, 2.
-    for fr in 0..3usize {
-        let st = &stops[fr];
+    for (fr, st) in stops.iter().enumerate().take(3) {
         if circular && !st.is_empty() {
             let m = st.len();
             for k in 0..m {
@@ -361,7 +358,7 @@ fn find_candidate_orfs(
                 }
                 // Ensure frame alignment when n % 3 != 0 across wrap-around.
                 let orf_start = prev_stop + 3;
-                if (next_stop - orf_start) % 3 != 0 {
+                if !(next_stop - orf_start).is_multiple_of(3) {
                     // For circular genomes with n % 3 != 0, scan explicitly past origin to find actual in-frame stop.
                     let mut p = orf_start;
                     let max_p = orf_start + n;
@@ -477,7 +474,7 @@ fn find_candidate_orfs(
                 if next_stop <= coding_lo {
                     continue;
                 }
-                if (next_stop - coding_lo) % 3 != 0 {
+                if !(next_stop - coding_lo).is_multiple_of(3) {
                     let mut p = coding_lo;
                     let max_p = coding_lo + n;
                     let mut found = None;
