@@ -11,7 +11,7 @@
 
 ## Overview
 
-`viennarna-fast` (`v0.1.0`) is a clean-room, zero-external-crate pure-Rust (`std`-only) + C11 AVX-512/AVX2 SIMD + optional dual CUDA 13 / CUDA 12 (`dlopen`) drop-in acceleration of **ViennaRNA 2.5.1 `RNAfold` and `RNAeval`**.
+`viennarna-fast` (`v0.2.0`) is a clean-room, zero-external-crate pure-Rust (`std`-only) + C11 AVX-512/AVX2 SIMD + optional dual CUDA 13 / CUDA 12 (`dlopen`) drop-in acceleration of **ViennaRNA 2.5.1 `RNAfold` and `RNAeval`**.
 
 - **Pure CPU by default (`--device cpu`, 0 MiB VRAM, zero CUDA initialization):** ships as a single ~830 KB native binary linking only `libc`, `libm`, and `libgcc_s`. Runtime CPUID selects AVX-512, AVX2, or portable scalar automatically.
 - **Opt-in GPU acceleration (`--device gpu` / `--gpu 1` / `--device auto`):** dynamically loads `libviennarna_fast_cuda.so` (CUDA 13: `sm_75..sm_120 + compute_120` PTX) or `libviennarna_fast_cuda_cu12.so` (CUDA 12: `sm_75..sm_90 + compute_90` PTX) via `dlopen` (override path with `VIENNARNA_FAST_CUDA_LIB`). Bounded to a `<= 768 MiB` VRAM workspace slab with seamless CPU fallback when no GPU is visible.
@@ -36,6 +36,22 @@ Measured head-to-head on identical inputs (CPU: AMD EPYC 7452 AVX2; GPUs: NVIDIA
 | `RNAfold` Long MFE (1,500 + 2,000 nt) | CPU `1t` | **3.89x** | — | `5.29s -> 1.36s` | `24.1 MiB -> 108.1 MiB` | `0.00 kcal/mol` exact |
 | `RNAfold` Long MFE (1,500 + 2,000 nt) | CPU `16t` | **20.3x** | — | `5.29s -> 0.26s` | `24.1 MiB -> 168.0 MiB` | `0.00 kcal/mol` exact |
 | `RNAeval` (500 structures, 100–400 nt) | CPU `1t` | **> 10x** | — | `0.030s -> <0.005s` | `2.0 MiB -> 3.0 MiB` | `0.00 kcal/mol` exact |
+
+### `v0.1.0` -> `v0.2.0` Pure CPU Upgrade (AMD EPYC 7452 AVX2, `0 MiB` VRAM)
+
+Key `v0.2.0` changes: reusable per-worker `MfeWorkspace` / `PfWorkspace` DP scratch buffers, aliased `c_use`/`qb_use` matrices when `--noLP` is off, cached temperature-level Boltzmann tables, single-spawn spin-barrier tiled parallelism for long RNAs, cached `SimdOps` function-pointer dispatch, 2x-unrolled `vrna_min_add4_i32`, fused `vrna_dot4_f64` for 4-column `Qm2` batching, fused `vrna_int_generic_dot_f64` for PF generic internal loops, and branchless `PAIR_TYPE_LUT`.
+
+| Workload | Threads | Speedup (`v0.2.0` vs. `v0.1.0`) | Time (`v0.1.0 -> v0.2.0`) | Peak Host RAM (`v0.1.0 -> v0.2.0`) | Parity vs. `v0.1.0` |
+|---|---|---:|---|---|---|
+| `RNAfold` MFE (500 RNAs, 100–400 nt) | `1t` | **1.16x** | `5.83s -> 5.04s` | `7.4 MiB -> 6.0 MiB` | **100% SHA-256 exact** |
+| `RNAfold` MFE (500 RNAs, 100–400 nt) | `8t` | **1.09x** | `0.71s -> 0.65s` | `34.1 MiB -> 26.0 MiB` | **100% SHA-256 exact** |
+| `RNAfold` MFE (500 RNAs, 100–400 nt) | `16t` | **1.09x** | `0.38s -> 0.35s` | `63.0 MiB -> 50.0 MiB` | **100% SHA-256 exact** |
+| `RNAfold -p` PF (50 RNAs, 150–350 nt) | `1t` | **1.17x** | `2.92s -> 2.49s` | `14.9 MiB -> 16.3 MiB` | **100% SHA-256 exact** |
+| `RNAfold -p` PF (50 RNAs, 150–350 nt) | `8t` | **1.03x** | `0.40s -> 0.39s` | `82.9 MiB -> 82.8 MiB` | **100% SHA-256 exact** |
+| `RNAfold -p` PF (50 RNAs, 150–350 nt) | `16t` | **1.15x** | `0.23s -> 0.20s` | `138.8 MiB -> 138.1 MiB` | **100% SHA-256 exact** |
+| `RNAfold` Long MFE (1,500 + 2,000 nt) | `1t` | **1.06x** | `1.29s -> 1.22s` | `108.6 MiB -> 93.0 MiB` | **100% SHA-256 exact** |
+| `RNAfold` Long MFE (1,500 + 2,000 nt) | `16t` | **1.30x** | `0.26s -> 0.20s` | `168.0 MiB -> 144.0 MiB` | **100% SHA-256 exact** |
+| `RNAeval` (500 structures, 100–400 nt) | `1t` | — | `<0.01s -> <0.01s` | `3.0 MiB -> 3.0 MiB` | **100% SHA-256 exact** |
 
 ### Optional GPU (Opt-In `--device gpu` / `--gpu 1`, Dual CUDA 13 & CUDA 12)
 

@@ -208,14 +208,14 @@ fn try_load_cuda() -> Option<CudaBackend> {
         if handle.is_null() {
             continue;
         }
-        let p_probe = unsafe { dlsym(handle, b"vrna_cuda_probe\0".as_ptr() as *const c_char) };
-        let p_mfe = unsafe { dlsym(handle, b"vrna_cuda_mfe_batch\0".as_ptr() as *const c_char) };
-        let p_pf = unsafe { dlsym(handle, b"vrna_cuda_pf_batch\0".as_ptr() as *const c_char) };
+        let p_probe = unsafe { dlsym(handle, c"vrna_cuda_probe".as_ptr()) };
+        let p_mfe = unsafe { dlsym(handle, c"vrna_cuda_mfe_batch".as_ptr()) };
+        let p_pf = unsafe { dlsym(handle, c"vrna_cuda_pf_batch".as_ptr()) };
         if p_probe.is_null() || p_mfe.is_null() || p_pf.is_null() {
             unsafe { dlclose(handle) };
             continue;
         }
-        let probe: ProbeFn = unsafe { std::mem::transmute(p_probe) };
+        let probe: ProbeFn = unsafe { std::mem::transmute::<*mut std::ffi::c_void, ProbeFn>(p_probe) };
         let mut abi = 0;
         let mut cu_ver = 0;
         let mut dev_cnt = 0;
@@ -237,8 +237,8 @@ fn try_load_cuda() -> Option<CudaBackend> {
                 lib_path: s,
                 device_name,
                 cuda_version: cu_ver,
-                mfe_batch: unsafe { std::mem::transmute(p_mfe) },
-                pf_batch: unsafe { std::mem::transmute(p_pf) },
+                mfe_batch: unsafe { std::mem::transmute::<*mut std::ffi::c_void, MfeBatchFn>(p_mfe) },
+                pf_batch: unsafe { std::mem::transmute::<*mut std::ffi::c_void, PfBatchFn>(p_pf) },
             });
         }
         unsafe { dlclose(handle) };

@@ -74,12 +74,12 @@ fn best_d1_stems(
 
         // Check if p - 1 is free (in [lo..hi] and not paired to previous stem)
         let prev_q = if idx > 0 { Some(stems[idx - 1].1) } else { None };
-        let has_left_unpaired = p > lo && prev_q.map_or(true, |pq| p > pq + 1);
-        let left_shared_with_prev_d3 = prev_q.map_or(false, |pq| p == pq + 2);
+        let has_left_unpaired = p > lo && prev_q.is_none_or(|pq| p > pq + 1);
+        let left_shared_with_prev_d3 = prev_q.is_some_and(|pq| p == pq + 2);
         let s5 = if has_left_unpaired { seq[p - 1] as usize } else { 0 };
 
         let next_p = if idx + 1 < m { Some(stems[idx + 1].0) } else { None };
-        let has_right_unpaired = q < hi && next_p.map_or(true, |np| q + 1 < np);
+        let has_right_unpaired = q < hi && next_p.is_none_or(|np| q + 1 < np);
         let s3 = if has_right_unpaired { seq[q + 1] as usize } else { 0 };
 
         let d5 = if s5 != 0 { params.dangle5[t as usize][s5] } else { 0 };
@@ -309,6 +309,7 @@ pub fn eval_structure(
     let mut total = 0i32;
 
     // Recursive helper evaluating loop closed by (i, j)
+    #[allow(clippy::too_many_arguments)]
     fn eval_loop(
         i: usize,
         j: usize,
@@ -365,7 +366,7 @@ pub fn eval_structure(
             let e = if t == 0 || t2 == 0 {
                 // Non-canonical interior loop approximation (matches ViennaRNA non-pair type 7 penalty)
                 let usum = u1 + u2;
-                let diff = if u1 > u2 { u1 - u2 } else { u2 - u1 } as i32;
+                let diff = u1.abs_diff(u2) as i32;
                 if usum == 0 {
                     0
                 } else if u1 == 0 || u2 == 0 {

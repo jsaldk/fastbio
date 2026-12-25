@@ -291,11 +291,11 @@ fn inflate_stream(br: &mut BitReader<'_>, out: &mut Vec<u8>) -> Result<(), Strin
                         }
                         17 => {
                             let rep = br.read_bits(3)? as usize + 3;
-                            for _ in 0..rep { all_lens.push(0); }
+                            all_lens.extend(std::iter::repeat_n(0, rep));
                         }
                         18 => {
                             let rep = br.read_bits(7)? as usize + 11;
-                            for _ in 0..rep { all_lens.push(0); }
+                            all_lens.extend(std::iter::repeat_n(0, rep));
                         }
                         _ => return Err("invalid code length symbol".into()),
                     }

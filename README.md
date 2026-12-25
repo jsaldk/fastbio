@@ -837,9 +837,9 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>CPU=CU13=CU12 exact (14/14 configs)</sub></td>
     </tr>
     <tr>
-      <td rowspan="2"><b><a href="tools/viennarna-fast/README.md">viennarna-fast</a></b><br><sub>ViennaRNA 2.5.1 (<code>RNAfold</code>/<code>RNAeval</code>) · <a href="https://www.tbi.univie.ac.at/RNA/">Code</a> · <a href="https://doi.org/10.1186/1748-7188-6-26">Paper</a></sub></td>
+      <td rowspan="2"><b><a href="tools/viennarna-fast/README.md">viennarna-fast</a></b><br><sub>ViennaRNA 2.5.1 (v0.2.0) · <a href="https://www.tbi.univie.ac.at/RNA/">Code</a> · <a href="https://doi.org/10.1186/1748-7188-6-26">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-4-0-61-5x.svg" alt="4.0-61.5x"><br><sub>61.5× vs 1t / 4.11× vs 16t MFE · 32.4× <code>-p</code> · 20.3× 2k-nt (default CPU)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-4-0-61-5x.svg" alt="4.0-61.5x"><br><sub>61.5× MFE · 32.4× <code>-p</code> · +1.30× long MFE 16t (v0.2)</sub></td>
       <td><sub>24.0s → <b>0.39s</b> (500 MFE) · 6.21s → <b>1.51s</b> (2k, 16t)</sub></td>
       <td><sub>10M → <b>65M</b> RAM (836 KB bin, 0 VRAM)</sub></td>
       <td><sub>100% 0.00 kcal/mol (2,000 MFE + 1,400 eval)</sub></td>

@@ -7,14 +7,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use viennarna_fast::eval::eval_structure;
-use viennarna_fast::fold::{fold_mfe, FoldResult};
+use viennarna_fast::fold::{fold_mfe_with_ws, FoldResult, MfeWorkspace};
 use viennarna_fast::gpu::{get_cuda_backend, gpu_fold_mfe_batch, gpu_pf_batch};
 use viennarna_fast::io::{parse_eval_records, parse_fold_records, read_file_maybe_gz, read_stdin_all};
 use viennarna_fast::params::{normalize_rna_seq, EnergyParams, FoldConfig};
-use viennarna_fast::pf::{compute_pf, PfResult};
+use viennarna_fast::pf::{compute_pf_with_ws, PfResult, PfWorkspace};
 use viennarna_fast::simd::backend_name;
 
-const VERSION_STR: &str = "0.1.0";
+const VERSION_STR: &str = "0.2.0";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
@@ -101,7 +101,7 @@ fn format_freq(v: f64) -> String {
     if v == 0.0 {
         return "0".to_string();
     }
-    if v >= 1e-4 && v < 1e6 {
+    if (1e-4..1e6).contains(&v) {
         // 6 significant digits like C %g
         let prec = if v >= 1.0 {
             5
@@ -390,13 +390,15 @@ fn run_fold(args: &[String]) -> Result<(), String> {
     }
 
     if !did_gpu_mfe {
-        // Pure CPU execution with LPT (longest-processing-time-first) dynamic scheduling!
+        // Pure CPU execution with LPT (longest-processing-time-first) dynamic scheduling and per-worker reusable workspace.
         if n_rec == 1 {
-            let r = fold_mfe(&norm_seqs[0], &params, &cfg, threads);
+            let mut ws = MfeWorkspace::new();
+            let r = fold_mfe_with_ws(&norm_seqs[0], &params, &cfg, threads, &mut ws);
             mfe_results[0] = Some(r);
         } else if threads <= 1 {
+            let mut ws = MfeWorkspace::new();
             for idx in 0..n_rec {
-                mfe_results[idx] = Some(fold_mfe(&norm_seqs[idx], &params, &cfg, 1));
+                mfe_results[idx] = Some(fold_mfe_with_ws(&norm_seqs[idx], &params, &cfg, 1, &mut ws));
             }
         } else {
             let mut order: Vec<usize> = (0..n_rec).collect();
@@ -408,6 +410,7 @@ fn run_fold(args: &[String]) -> Result<(), String> {
             std::thread::scope(|s| {
                 for _ in 0..n_workers {
                     s.spawn(|| {
+                        let mut ws = MfeWorkspace::new();
                         let mut local = Vec::new();
                         loop {
                             let k = next_idx.fetch_add(1, Ordering::Relaxed);
@@ -415,7 +418,7 @@ fn run_fold(args: &[String]) -> Result<(), String> {
                                 break;
                             }
                             let idx = order[k];
-                            let r = fold_mfe(&norm_seqs[idx], &params, &cfg, intra);
+                            let r = fold_mfe_with_ws(&norm_seqs[idx], &params, &cfg, intra, &mut ws);
                             local.push((idx, r));
                         }
                         let mut guard = out_lock.lock().unwrap();
@@ -445,8 +448,10 @@ fn run_fold(args: &[String]) -> Result<(), String> {
         }
         if !did_gpu_pf {
             if threads <= 1 || n_rec == 1 {
+                let mut ws = PfWorkspace::new();
                 for idx in 0..n_rec {
-                    pf_results[idx] = Some(compute_pf(&norm_seqs[idx], mfe_e[idx], &params, &cfg));
+                    pf_results[idx] =
+                        Some(compute_pf_with_ws(&norm_seqs[idx], mfe_e[idx], &params, &cfg, &mut ws));
                 }
             } else {
                 let mut order: Vec<usize> = (0..n_rec).collect();
@@ -457,6 +462,7 @@ fn run_fold(args: &[String]) -> Result<(), String> {
                 std::thread::scope(|s| {
                     for _ in 0..n_workers {
                         s.spawn(|| {
+                            let mut ws = PfWorkspace::new();
                             let mut local = Vec::new();
                             loop {
                                 let k = next_idx.fetch_add(1, Ordering::Relaxed);
@@ -464,7 +470,8 @@ fn run_fold(args: &[String]) -> Result<(), String> {
                                     break;
                                 }
                                 let idx = order[k];
-                                let r = compute_pf(&norm_seqs[idx], mfe_e[idx], &params, &cfg);
+                                let r =
+                                    compute_pf_with_ws(&norm_seqs[idx], mfe_e[idx], &params, &cfg, &mut ws);
                                 local.push((idx, r));
                             }
                             let mut guard = out_lock.lock().unwrap();
@@ -673,7 +680,8 @@ fn run_eval(args: &[String]) -> Result<(), String> {
         }
     } else {
         let next_idx = AtomicUsize::new(0);
-        let slots: Mutex<Vec<Option<Result<(String, viennarna_fast::eval::EvalResult), String>>>> =
+        type EvalSlot = Option<Result<(String, viennarna_fast::eval::EvalResult), String>>;
+        let slots: Mutex<Vec<EvalSlot>> =
             Mutex::new((0..n_rec).map(|_| None).collect());
         let nw = threads.min(n_rec);
         std::thread::scope(|s| {

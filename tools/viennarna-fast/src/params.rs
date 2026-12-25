@@ -63,6 +63,12 @@ pub fn encode_seq(seq: &[u8]) -> Vec<u8> {
     seq.iter().map(|&b| encode_base(b)).collect()
 }
 
+pub fn encode_seq_into(seq: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(seq.len());
+    out.extend(seq.iter().map(|&b| encode_base(b)));
+}
+
 pub fn normalize_rna_seq(seq: &str, no_conv: bool) -> String {
     let mut out = String::with_capacity(seq.len());
     for ch in seq.chars() {
@@ -79,16 +85,20 @@ pub fn normalize_rna_seq(seq: &str, no_conv: bool) -> String {
     out
 }
 
+const PAIR_TYPE_LUT: [[u8; 5]; 5] = [
+    [0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 5], // A-U
+    [0, 0, 0, 1, 0], // C-G
+    [0, 0, 2, 0, 3], // G-C, G-U
+    [0, 6, 0, 4, 0], // U-A, U-G
+];
+
 #[inline(always)]
 pub fn pair_type_raw(a: u8, b: u8) -> u8 {
-    match (a, b) {
-        (2, 3) => 1, // CG
-        (3, 2) => 2, // GC
-        (3, 4) => 3, // GU
-        (4, 3) => 4, // UG
-        (1, 4) => 5, // AU
-        (4, 1) => 6, // UA
-        _ => 0,
+    if a < 5 && b < 5 {
+        PAIR_TYPE_LUT[a as usize][b as usize]
+    } else {
+        0
     }
 }
 
@@ -258,7 +268,7 @@ impl EnergyParams {
         let mut size_ninio_rev = [INF; 32 * 32];
         for u1 in 1..=30usize {
             for u2 in 1..=(30 - u1) {
-                let diff = if u1 > u2 { u1 - u2 } else { u2 - u1 } as i32;
+                let diff = u1.abs_diff(u2) as i32;
                 let asym = (diff * ninio).min(max_ninio);
                 size_ninio_rev[u1 * 32 + (30 - u2)] = internal[u1 + u2] + asym;
             }
@@ -393,12 +403,12 @@ impl EnergyParams {
             let mut pos = 0;
             buf[pos] = seq[j];
             pos += 1;
-            for k in (j + 1)..n {
-                buf[pos] = seq[k];
+            for &b in &seq[(j + 1)..n] {
+                buf[pos] = b;
                 pos += 1;
             }
-            for k in 0..=i {
-                buf[pos] = seq[k];
+            for &b in &seq[..=i] {
+                buf[pos] = b;
                 pos += 1;
             }
             let key = pack_bases(&buf[..pos]);
@@ -435,6 +445,7 @@ impl EnergyParams {
     }
 
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     pub fn e_loop_int(
         &self,
         t1: u8,
@@ -484,7 +495,7 @@ impl EnergyParams {
             return self.e_int22(t1, t2, s_i1, s_p1, s_q1, s_j1);
         }
         let usum = u1 + u2;
-        let diff = if u1 > u2 { u1 - u2 } else { u2 - u1 } as i32;
+        let diff = u1.abs_diff(u2) as i32;
         let asym = (diff * self.ninio).min(self.max_ninio);
         let base = if usum <= MAXLOOP {
             self.internal[usum]

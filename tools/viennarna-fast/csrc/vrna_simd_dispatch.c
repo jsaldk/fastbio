@@ -47,6 +47,37 @@ int vrna_simd_backend(void) {
     return b;
 }
 
+void vrna_simd_get_ops(vrna_simd_ops *out) {
+    int bkd = vrna_simd_backend();
+    out->backend = bkd;
+#if defined(__x86_64__) || defined(_M_X64)
+    if (bkd == 2) {
+        out->min_add_i32 = vrna_min_add_i32_avx512;
+        out->min_add4_i32 = vrna_min_add4_i32_avx512;
+        out->int_generic_min_i32 = vrna_int_generic_min_i32_avx512;
+        out->dot_f64 = vrna_dot_f64_avx512;
+        out->dot4_f64 = vrna_dot4_f64_avx512;
+        out->int_generic_dot_f64 = vrna_int_generic_dot_f64_avx512;
+        return;
+    }
+    if (bkd == 1) {
+        out->min_add_i32 = vrna_min_add_i32_avx2;
+        out->min_add4_i32 = vrna_min_add4_i32_avx2;
+        out->int_generic_min_i32 = vrna_int_generic_min_i32_avx2;
+        out->dot_f64 = vrna_dot_f64_avx2;
+        out->dot4_f64 = vrna_dot4_f64_avx2;
+        out->int_generic_dot_f64 = vrna_int_generic_dot_f64_avx2;
+        return;
+    }
+#endif
+    out->min_add_i32 = vrna_min_add_i32_scalar;
+    out->min_add4_i32 = vrna_min_add4_i32_scalar;
+    out->int_generic_min_i32 = vrna_int_generic_min_i32_scalar;
+    out->dot_f64 = vrna_dot_f64_scalar;
+    out->dot4_f64 = vrna_dot4_f64_scalar;
+    out->int_generic_dot_f64 = vrna_int_generic_dot_f64_scalar;
+}
+
 int32_t vrna_min_add_i32(const int32_t *a, const int32_t *b, int len) {
     int bkd = vrna_simd_backend();
 #if defined(__x86_64__) || defined(_M_X64)
@@ -87,4 +118,28 @@ double vrna_dot_f64(const double *a, const double *b, int len) {
     if (bkd == 1) return vrna_dot_f64_avx2(a, b, len);
 #endif
     return vrna_dot_f64_scalar(a, b, len);
+}
+
+void vrna_dot4_f64(const double *a,
+                   const double *b0, const double *b1,
+                   const double *b2, const double *b3,
+                   int len, double out[4]) {
+    int bkd = vrna_simd_backend();
+#if defined(__x86_64__) || defined(_M_X64)
+    if (bkd == 2) { vrna_dot4_f64_avx512(a, b0, b1, b2, b3, len, out); return; }
+    if (bkd == 1) { vrna_dot4_f64_avx2(a, b0, b1, b2, b3, len, out); return; }
+#endif
+    vrna_dot4_f64_scalar(a, b0, b1, b2, b3, len, out);
+}
+
+double vrna_int_generic_dot_f64(const double *qb_mmi_base,
+                                int stride,
+                                const double *exp_size_ninio_rev,
+                                int i, int j, int max_u) {
+    int bkd = vrna_simd_backend();
+#if defined(__x86_64__) || defined(_M_X64)
+    if (bkd == 2) return vrna_int_generic_dot_f64_avx512(qb_mmi_base, stride, exp_size_ninio_rev, i, j, max_u);
+    if (bkd == 1) return vrna_int_generic_dot_f64_avx2(qb_mmi_base, stride, exp_size_ninio_rev, i, j, max_u);
+#endif
+    return vrna_int_generic_dot_f64_scalar(qb_mmi_base, stride, exp_size_ninio_rev, i, j, max_u);
 }
