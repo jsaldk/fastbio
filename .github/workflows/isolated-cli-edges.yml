@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 94a33c2be559f37b1ca5f62b0e2ccaa4723a7eba
+          ref: f6bb0b0e7fefc6e51641e1248dc88757cf6893c5
           sparse-checkout: |
             tools/fastgz
             tools/seqtk-fast
@@ -84,5 +84,6 @@ jobs:
               assert len(new)==1 and new[0][0]==tool, new
           PY
               cargo build --offline --release --locked --manifest-path "$manifest"
+              cargo test --offline --locked --manifest-path "$manifest" -- --test-threads=1
           done
           python3 -B assurance/cli_edges/check.py --bin "$CARGO_TARGET_DIR/release"
