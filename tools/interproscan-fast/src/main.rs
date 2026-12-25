@@ -677,6 +677,12 @@ fn execute_run(cfg: &RunConfig) -> Result<bool, String> {
                 s.name, s.adapter, s.db_version, s.qualification, s.cache_hits, s.cache_misses, s.unique_executed
             );
         }
+    } else if cfg.stats_json.is_none() {
+        for s in &member_stats {
+            if let Some(err) = &s.error {
+                eprintln!("interproscan-fast: member {} failed: {err}", s.name);
+            }
+        }
     }
 
     Ok(has_error)
