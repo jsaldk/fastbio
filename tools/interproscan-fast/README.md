@@ -1,0 +1,79 @@
+# interproscan-fast
+
+Pure-CPU offline core runner, content-addressed cache, and member-adapter scheduler for InterProScan (`MIT` licensed, zero external Rust crates).
+
+This initial release focuses on the offline orchestration layer:
+
+- Local release manifest (`interproscan_version`, member DB versions/paths, adapter kind, flags, batch limits, and qualification status).
+- Content-addressed offline cache keyed by `SHA-256(sequence_sha256, member, db_version, flags, adapter)` with atomic writes and **zero network calls**.
+- Streaming FASTA parsing with sequence normalization, duplicate-ID handling, within-batch deduplication, and deterministic output ordering.
+- Bounded multi-member scheduler (`--jobs`) with safe resume semantics and per-member JSON timing summaries.
+- Adapter interface for `hmmer-fast-hmmsearch`, `hmmer-fast-hmmscan`, `phmmer-fast`, and `passthrough` for non-native members (with explicit qualification tracking).
+
+## License
+
+MIT License. See [LICENSE](LICENSE).
+
+## Usage
+
+```text
+interproscan-fast manifest init > manifest.tsv
+interproscan-fast manifest show --manifest manifest.tsv --format json
+
+interproscan-fast plan \
+  --manifest manifest.tsv \
+  -i input.fa \
+  --cache-dir cache/
+
+interproscan-fast run \
+  --manifest manifest.tsv \
+  -i input.fa \
+  -o results.tsv \
+  --cache-dir cache/ \
+  --batch-size 500 \
+  --jobs 2 \
+  --threads 1 \
+  --stats-json run_stats.json
+
+interproscan-fast cache stats --cache-dir cache/
+interproscan-fast cache clear --cache-dir cache/
+```
+
+## Build
+
+```sh
+cargo build --release --offline
+cargo clippy --all-targets --offline -- -D warnings
+cargo test --release --offline
+```
+
+For reproducible path-clean release builds, set `--remap-path-prefix` via `RUSTFLAGS` to replace the local source directory prefix with `/build`.
+
+## Member Adapter Qualification
+
+| Member | Adapter | Status | Notes |
+| --- | --- | --- | --- |
+| Pfam | `hmmer-fast-hmmsearch` | `adapter-ready` | Native HMMER3 `--domtblout` adapter |
+| TIGRFAM | `hmmer-fast-hmmsearch` | `adapter-ready` | Native HMMER3 `--domtblout` adapter |
+| Gene3D | `hmmer-fast-hmmsearch` | `requires-postprocess` | Needs `cath-resolve-hits` postprocessing |
+| PANTHER | `passthrough` | `stock-passthrough` | Member-specific scoring wrapper |
+| TMHMM / SignalP / Phobius | `passthrough` | `missing-licensed-binary` | Optional third-party binaries/models |
+
+## Orchestrator Benchmark
+
+Measured on 32 synthetic protein sequences (28 unique, 4 exact duplicates) across 3 member adapters (2 `hmmer-fast-hmmsearch` + 1 `passthrough` local stubs, `--batch-size 16 --jobs 3 --threads 1`) to isolate orchestrator and content-addressed cache overhead without full member-DB scans:
+
+```text
+Run    Total Wall (ms)   Cache Hits   Cache Misses   Unique Executed   Batches   Matches
+----------------------------------------------------------------------------------------
+cold                 7            0             96                84         6        96
+warm                 0           96              0                 0         0        96
+```
+
+Cold and warm TSV outputs matched byte-for-byte. Cache footprint: 84 entries (20,804 bytes).
+
+## Safety & Offline Guarantee
+
+- No HTTP clients, sockets, or remote lookup calls.
+- CPU-default execution; requesting `--device gpu` or `--device auto` prints an explicit fallback notice and reports `"effective_device": "cpu"` in `--stats-json`.
+- Output TSV rows are sorted deterministically by `(seq_idx, member_idx, signature, start, end)`.
