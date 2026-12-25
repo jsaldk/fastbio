@@ -509,12 +509,12 @@ DESCRIPTION
 
 pub fn version_text(full: bool) -> &'static str {
     if full {
-        "windowmasker-fast: 0.1.0 (NCBI BLAST+ windowmasker 1.0.0 compatible)\n\
+        "windowmasker-fast: 0.2.0 (NCBI BLAST+ windowmasker 1.0.0 compatible)\n\
          window-masker-algorithm:1.0.0\n\
          windowmasker-statistics-algorithm-version:1.0.0\n\
          windowmasker-statistics-format-version:ascii 1.0.0\n\
          windowmasker-statistics-format-version:binary 1.0.0\n"
     } else {
-        "windowmasker-fast 0.1.0\n"
+        "windowmasker-fast 0.2.0\n"
     }
 }

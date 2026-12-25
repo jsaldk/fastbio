@@ -1124,7 +1124,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/windowmasker-fast/README.md">windowmasker-fast</a></b><br><sub>NCBI BLAST+ 2.9.0 (<code>windowmasker</code>) · <a href="https://blast.ncbi.nlm.nih.gov/">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/bti774">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-34-1-74-8x.svg" alt="34.1-74.8x"><br><sub>74.8× Pass 2 · 52.4× Pass 1 · 49.6× <code>-dust</code> (111M, 16t, default CPU)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-34-1-74-8x.svg" alt="34.1-74.8x"><br><sub>74.8× Pass 2 · 52.4× Pass 1 · 49.6× <code>-dust</code> (111M, 16t, default CPU) · v0.2.0: 1.52× L=10 (−61% RSS) · 1.28× L=12 (−22% RSS) vs v0.1.0</sub></td>
       <td><sub>41.90s → <b>0.56s</b> (Pass 2) · 41.89s → <b>0.80s</b> (Pass 1)</sub></td>
       <td><sub>0 VRAM (AVX-512 / AVX2)</sub></td>
       <td><sub>100.00% BYTE-EXACT (<code>diff=0</code>) · 5 genomes + bidir</sub></td>

@@ -60,10 +60,10 @@ fn write_interval<W: Write>(
     cfg: &Config,
 ) -> io::Result<()> {
     let mut buf = Vec::with_capacity(1 << 20);
-    for idx in 0..arena.len() {
+    for (idx, ivs) in masks.iter().enumerate().take(arena.len()) {
         write_header(&mut buf, arena.header(idx), cfg.parse_seqids)?;
         buf.push(b'\n');
-        for &(from, to) in &masks[idx] {
+        for &(from, to) in ivs {
             push_u32(&mut buf, from);
             buf.extend_from_slice(b" - ");
             push_u32(&mut buf, to);
@@ -90,7 +90,7 @@ fn write_fasta<W: Write>(
     let mut seq_buf = Vec::with_capacity(4096);
     let mut out_buf = Vec::with_capacity(1 << 20);
 
-    for idx in 0..arena.len() {
+    for (idx, ivs) in masks.iter().enumerate().take(arena.len()) {
         write_header(&mut out_buf, arena.header(idx), cfg.parse_seqids)?;
         out_buf.push(b'\n');
 
@@ -99,7 +99,7 @@ fn write_fasta<W: Write>(
         seq_buf.resize(len, 0);
         simd::normalize_upper(seq, &mut seq_buf, simd_level);
 
-        for &(from, to) in &masks[idx] {
+        for &(from, to) in ivs {
             let s = (from as usize).min(len);
             let e = ((to as usize) + 1).min(len);
             for b in &mut seq_buf[s..e] {
@@ -138,12 +138,12 @@ fn write_acclist<W: Write>(
     cfg: &Config,
 ) -> io::Result<()> {
     let mut buf = Vec::with_capacity(1 << 20);
-    for idx in 0..arena.len() {
-        if masks[idx].is_empty() {
+    for (idx, ivs) in masks.iter().enumerate().take(arena.len()) {
+        if ivs.is_empty() {
             continue;
         }
         let hdr = arena.header(idx);
-        for &(from, to) in &masks[idx] {
+        for &(from, to) in ivs {
             write_header(&mut buf, hdr, cfg.parse_seqids)?;
             buf.push(b'\t');
             push_u32(&mut buf, from);
@@ -215,8 +215,7 @@ fn write_seqloc_asn1<W: Write>(
     arena: &FastaArena,
     masks: &[Vec<(u32, u32)>],
 ) -> io::Result<()> {
-    for idx in 0..arena.len() {
-        let ivs = &masks[idx];
+    for (idx, ivs) in masks.iter().enumerate().take(arena.len()) {
         if ivs.is_empty() {
             continue;
         }

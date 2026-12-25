@@ -234,11 +234,11 @@ fn run_ustat(cfg: &Config, simd_level: SimdLevel) -> Result<(), String> {
             let mut clean_lens = Vec::new();
             let mut clean_map = Vec::new();
 
-            for i in 0..arena.len() {
+            for (i, hn) in has_n_seq.iter_mut().enumerate().take(arena.len()) {
                 let seq = arena.seq(i);
                 let has_n = seq.iter().any(|&b| b == b'N' || b == b'n' || b == b'-');
                 if has_n {
-                    has_n_seq[i] = true;
+                    *hn = true;
                 } else if seq.len() >= 3 {
                     any_clean = true;
                     clean_offsets.push(clean_seqs.len() as u64);

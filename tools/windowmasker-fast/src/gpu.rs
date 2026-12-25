@@ -245,6 +245,7 @@ impl CudaBackend {
         Err(last_err)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn mk_counts(
         &self,
         flat_ascii: &[u8],

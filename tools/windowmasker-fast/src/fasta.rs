@@ -6,6 +6,58 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read};
 
+/// Fast 8-byte SWAR search for `b'\n'` starting at `pos`.
+#[inline]
+fn find_newline(data: &[u8], mut pos: usize) -> usize {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const NL_MASK: u64 = 0x0A0A_0A0A_0A0A_0A0A;
+    let n = data.len();
+    while pos + 8 <= n {
+        let word = u64::from_ne_bytes(unsafe {
+            *(data.as_ptr().add(pos) as *const [u8; 8])
+        });
+        let x = word ^ NL_MASK;
+        let has_zero = x.wrapping_sub(LO) & !x & HI;
+        if has_zero != 0 {
+            #[cfg(target_endian = "little")]
+            let idx = (has_zero.trailing_zeros() >> 3) as usize;
+            #[cfg(target_endian = "big")]
+            let idx = (has_zero.leading_zeros() >> 3) as usize;
+            return pos + idx;
+        }
+        pos += 8;
+    }
+    while pos < n && data[pos] != b'\n' {
+        pos += 1;
+    }
+    pos
+}
+
+/// Fast 8-byte SWAR check for any byte `<= b' '` (ASCII whitespace / control).
+#[inline]
+fn has_ascii_ws(line: &[u8]) -> bool {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const TH: u64 = 0x2121_2121_2121_2121; // b' ' + 1
+    let mut i = 0usize;
+    let n = line.len();
+    while i + 8 <= n {
+        let w = u64::from_ne_bytes(unsafe {
+            *(line.as_ptr().add(i) as *const [u8; 8])
+        });
+        if (w.wrapping_sub(TH) & !w & HI) != 0 {
+            return true;
+        }
+        i += 8;
+    }
+    for &b in &line[i..] {
+        if b <= b' ' {
+            return true;
+        }
+    }
+    false
+}
+
 /// Compact arena storing all parsed FASTA headers and sequences contiguously.
 pub struct FastaArena {
     pub headers: Vec<u8>,
@@ -78,10 +130,7 @@ impl FastaArena {
 
         while pos < n {
             let line_start = pos;
-            let mut line_end = pos;
-            while line_end < n && data[line_end] != b'\n' {
-                line_end += 1;
-            }
+            let line_end = find_newline(data, pos);
             pos = if line_end < n { line_end + 1 } else { n };
 
             let mut end = line_end;
@@ -104,14 +153,7 @@ impl FastaArena {
                 cur_seq_start = self.seqs.len();
                 in_record = true;
             } else if in_record {
-                let mut has_ws = false;
-                for &b in line {
-                    if b <= b' ' {
-                        has_ws = true;
-                        break;
-                    }
-                }
-                if !has_ws {
+                if !has_ascii_ws(line) {
                     self.seqs.extend_from_slice(line);
                 } else {
                     for &b in line {

@@ -48,7 +48,7 @@ pub fn revcomp_code(mut x: u32, unit_len: u32) -> u32 {
     x = ((x & 0x3333_3333) << 2) | ((x >> 2) & 0x3333_3333);
     x = ((x & 0x0F0F_0F0F) << 4) | ((x >> 4) & 0x0F0F_0F0F);
     x = ((x & 0x00FF_00FF) << 8) | ((x >> 8) & 0x00FF_00FF);
-    x = (x << 16) | (x >> 16);
+    x = x.rotate_right(16);
     (!x) >> (32 - 2 * unit_len)
 }
 
@@ -63,8 +63,8 @@ pub fn compute_thresholds_from_hist(hist: &[u64; 501], ecodes: u64) -> (u32, u32
     let mut t_high = 0u32;
     let mut cum = 0u64;
     let inv = 100.0f64 / (ecodes as f64);
-    for i in 1..=500usize {
-        cum += hist[i];
+    for (i, &h_val) in hist.iter().enumerate().skip(1) {
+        cum += h_val;
         let pct = (cum as f64) * inv;
         if t_low == 0 && pct >= 90.0 {
             t_low = i as u32;
@@ -117,7 +117,17 @@ pub fn mk_counts_cpu(
             eff_threads,
             simd_level,
         )
-    } else if unit_len <= 14 && user_t_high.unwrap_or(500) <= 60_000 {
+    } else if unit_len <= 13 && user_t_high.unwrap_or(500) <= 60_000 {
+        mk_counts_radix_u16_offsets(
+            arena,
+            unit_len,
+            user_t_low,
+            user_t_high,
+            meta,
+            eff_threads,
+            simd_level,
+        )
+    } else if unit_len == 14 && user_t_high.unwrap_or(500) <= 60_000 {
         mk_counts_radix_u16(
             arena,
             unit_len,
@@ -183,7 +193,7 @@ fn mk_counts_direct_small(
 ) -> UnitCounts {
     let table_size = 1usize << (2 * unit_len);
     let total_bp = arena.total_residues();
-    let n_workers = threads.min((total_bp / 200_000).max(1));
+    let n_workers = threads.min((total_bp / 1_000_000).max(1));
     let chunks = build_sequence_chunks(arena, unit_len, n_workers * 4);
 
     let counts: Vec<u16> = if n_workers <= 1 || chunks.len() <= 1 {
@@ -289,12 +299,40 @@ fn mk_counts_direct_small(
     }
 }
 
+fn rolling_canon_direct(run: &[u8], unit_len: u32, cnt: &mut [u16]) {
+    let ul = unit_len as usize;
+    if run.len() < ul {
+        return;
+    }
+    let mask = if unit_len == 16 {
+        u32::MAX
+    } else {
+        (1u32 << (2 * unit_len)) - 1
+    };
+    let shift = 2 * (unit_len - 1);
+    let mut u = 0u32;
+    let mut rc = 0u32;
+    for i in 0..(ul - 1) {
+        let b = unsafe { *run.get_unchecked(i) } as u32;
+        u = ((u << 2) | b) & mask;
+        rc = (rc >> 2) | ((b ^ 3) << shift);
+    }
+    for i in (ul - 1)..run.len() {
+        let b = unsafe { *run.get_unchecked(i) } as u32;
+        u = ((u << 2) | b) & mask;
+        rc = (rc >> 2) | ((b ^ 3) << shift);
+        let c = if u < rc { u } else { rc };
+        let slot = unsafe { cnt.get_unchecked_mut(c as usize) };
+        *slot = slot.saturating_add(1);
+    }
+}
+
 fn count_slice_direct(
     seq: &[u8],
     unit_len: u32,
     simd_level: SimdLevel,
     dna_buf: &mut Vec<u8>,
-    canon_buf: &mut Vec<u32>,
+    _canon_buf: &mut Vec<u32>,
     cnt: &mut [u16],
 ) {
     let ul = unit_len as usize;
@@ -309,13 +347,7 @@ fn count_slice_direct(
         dna_buf.resize(sub.len(), 0);
         let has_bad = simd::encode_dna_strict(sub, dna_buf, simd_level);
         if !has_bad {
-            let n_out = dna_buf.len() - ul + 1;
-            canon_buf.resize(n_out, 0);
-            simd::extract_canon_batch(dna_buf, unit_len, canon_buf, simd_level);
-            for &c in canon_buf.iter() {
-                let slot = unsafe { cnt.get_unchecked_mut(c as usize) };
-                *slot = slot.saturating_add(1);
-            }
+            rolling_canon_direct(dna_buf, unit_len, cnt);
         } else {
             let mut i = 0usize;
             while i < dna_buf.len() {
@@ -327,14 +359,7 @@ fn count_slice_direct(
                     i += 1;
                 }
                 if i - rs >= ul {
-                    let run = &dna_buf[rs..i];
-                    let n_out = run.len() - ul + 1;
-                    canon_buf.resize(n_out, 0);
-                    simd::extract_canon_batch(run, unit_len, canon_buf, simd_level);
-                    for &c in canon_buf.iter() {
-                        let slot = unsafe { cnt.get_unchecked_mut(c as usize) };
-                        *slot = slot.saturating_add(1);
-                    }
+                    rolling_canon_direct(&dna_buf[rs..i], unit_len, cnt);
                 }
             }
         }
@@ -342,6 +367,274 @@ fn count_slice_direct(
             break;
         }
         pos += STEP;
+    }
+}
+
+#[inline]
+fn rolling_canon_scatter_u16(
+    run: &[u8],
+    unit_len: u32,
+    low_bits: u32,
+    low_mask: u32,
+    buckets: &mut [Vec<u16>],
+) {
+    let ul = unit_len as usize;
+    if run.len() < ul {
+        return;
+    }
+    let mask = if unit_len == 16 {
+        u32::MAX
+    } else {
+        (1u32 << (2 * unit_len)) - 1
+    };
+    let shift = 2 * (unit_len - 1);
+    let mut u = 0u32;
+    let mut rc = 0u32;
+    for i in 0..(ul - 1) {
+        let b = unsafe { *run.get_unchecked(i) } as u32;
+        u = ((u << 2) | b) & mask;
+        rc = (rc >> 2) | ((b ^ 3) << shift);
+    }
+    for i in (ul - 1)..run.len() {
+        let b = unsafe { *run.get_unchecked(i) } as u32;
+        u = ((u << 2) | b) & mask;
+        rc = (rc >> 2) | ((b ^ 3) << shift);
+        let c = if u < rc { u } else { rc };
+        let bkt = (c >> low_bits) as usize;
+        unsafe { buckets.get_unchecked_mut(bkt).push((c & low_mask) as u16) };
+    }
+}
+
+fn scatter_slice_radix_u16(
+    seq: &[u8],
+    unit_len: u32,
+    low_bits: u32,
+    low_mask: u32,
+    simd_level: SimdLevel,
+    dna_buf: &mut Vec<u8>,
+    buckets: &mut [Vec<u16>],
+) {
+    let ul = unit_len as usize;
+    if seq.len() < ul {
+        return;
+    }
+    const STEP: usize = 32_768;
+    let mut pos = 0usize;
+    while pos + ul <= seq.len() {
+        let end = (pos + STEP + ul - 1).min(seq.len());
+        let sub = &seq[pos..end];
+        dna_buf.resize(sub.len(), 0);
+        let has_bad = simd::encode_dna_strict(sub, dna_buf, simd_level);
+        if !has_bad {
+            rolling_canon_scatter_u16(dna_buf, unit_len, low_bits, low_mask, buckets);
+        } else {
+            let mut i = 0usize;
+            while i < dna_buf.len() {
+                while i < dna_buf.len() && dna_buf[i] == 4 {
+                    i += 1;
+                }
+                let rs = i;
+                while i < dna_buf.len() && dna_buf[i] != 4 {
+                    i += 1;
+                }
+                if i - rs >= ul {
+                    rolling_canon_scatter_u16(&dna_buf[rs..i], unit_len, low_bits, low_mask, buckets);
+                }
+            }
+        }
+        if end == seq.len() {
+            break;
+        }
+        pos += STEP;
+    }
+}
+
+/// Compact `u16`-offset radix-partitioned counter for `11 <= L <= 13`.
+/// Every bucket has `low_bits = 16` (`64K` `u16` slots = `128 KiB` L2-resident) and stores
+/// 2-byte offsets instead of 4-byte, halving transient RAM and memory bandwidth.
+fn mk_counts_radix_u16_offsets(
+    arena: &FastaArena,
+    unit_len: u32,
+    user_t_low: Option<u32>,
+    user_t_high: Option<u32>,
+    meta: Option<String>,
+    threads: usize,
+    simd_level: SimdLevel,
+) -> UnitCounts {
+    let total_bits = 2 * unit_len;
+    let low_bits: u32 = 16;
+    let bucket_bits: u32 = total_bits - low_bits; // L=11 -> 6 (64), L=12 -> 8 (256), L=13 -> 10 (1024)
+    let n_buckets = 1usize << bucket_bits;
+    let bucket_size = 1usize << low_bits; // 65536
+    let low_mask = (bucket_size as u32) - 1;
+
+    let total_bp = arena.total_residues();
+    let n_workers = threads.min((total_bp / 250_000).max(1));
+    let chunks = build_sequence_chunks(arena, unit_len, n_workers * 4);
+
+    let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+    let mut worker_buckets: Vec<Vec<Vec<u16>>> = vec![Vec::new(); n_workers];
+    std::thread::scope(|s| {
+        for slot in &mut worker_buckets {
+            let nc = &next_chunk;
+            let ch = &chunks;
+            s.spawn(move || {
+                let est_per_b = (total_bp / (n_workers * n_buckets) + 16).min(1 << 16);
+                let mut local_b: Vec<Vec<u16>> =
+                    (0..n_buckets).map(|_| Vec::with_capacity(est_per_b)).collect();
+                let mut dna_buf = Vec::with_capacity(32_768 + unit_len as usize);
+                loop {
+                    let cid = nc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if cid >= ch.len() {
+                        break;
+                    }
+                    let (sidx, st, en) = ch[cid];
+                    scatter_slice_radix_u16(
+                        &arena.seq(sidx)[st..en],
+                        unit_len,
+                        low_bits,
+                        low_mask,
+                        simd_level,
+                        &mut dna_buf,
+                        &mut local_b,
+                    );
+                }
+                *slot = local_b;
+            });
+        }
+    });
+
+    let min_keep: u32 = match user_t_low {
+        Some(1) => 1,
+        Some(v) => v,
+        None => 2,
+    };
+    let next_bucket = std::sync::atomic::AtomicUsize::new(0);
+    let mut bucket_hists: Vec<[u64; 501]> = vec![[0u64; 501]; n_buckets];
+    let mut bucket_ecodes: Vec<u64> = vec![0u64; n_buckets];
+    let mut bucket_entries: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_buckets];
+
+    let wb_ref = &worker_buckets;
+    let bh_ptr = bucket_hists.as_mut_ptr() as usize;
+    let be_ptr = bucket_ecodes.as_mut_ptr() as usize;
+    let bent_ptr = bucket_entries.as_mut_ptr() as usize;
+
+    std::thread::scope(|s| {
+        for _ in 0..threads.min(n_buckets) {
+            let nb = &next_bucket;
+            s.spawn(move || {
+                let mut cnt = vec![0u16; bucket_size];
+                loop {
+                    let b = nb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if b >= n_buckets {
+                        break;
+                    }
+                    cnt.fill(0);
+                    for w in wb_ref {
+                        for &lo in &w[b] {
+                            let slot = unsafe { cnt.get_unchecked_mut(lo as usize) };
+                            *slot = slot.saturating_add(1);
+                        }
+                    }
+                    let base = (b as u32) << low_bits;
+                    let mut h = [0u64; 501];
+                    let mut ec = 0u64;
+                    let mut ents = Vec::new();
+                    for (lo, &raw) in cnt.iter().enumerate() {
+                        if raw == 0 {
+                            continue;
+                        }
+                        let c = base | (lo as u32);
+                        let is_pal = c == revcomp_code(c, unit_len);
+                        let count = if is_pal { (raw as u32) * 2 } else { raw as u32 };
+                        let w = if is_pal { 1u64 } else { 2u64 };
+                        ec += w;
+                        h[(count as usize).min(500)] += w;
+                        if count >= min_keep {
+                            ents.push((c, count));
+                        }
+                    }
+                    unsafe {
+                        *((bh_ptr as *mut [u64; 501]).add(b)) = h;
+                        *((be_ptr as *mut u64).add(b)) = ec;
+                        *((bent_ptr as *mut Vec<(u32, u32)>).add(b)) = ents;
+                    }
+                }
+            });
+        }
+    });
+
+    let mut hist = [0u64; 501];
+    let mut ecodes = 0u64;
+    for b in 0..n_buckets {
+        ecodes += bucket_ecodes[b];
+        for i in 1..=500 {
+            hist[i] += bucket_hists[b][i];
+        }
+    }
+
+    let (t_low, t_extend, t_threshold, t_high) = compute_thresholds_from_hist(&hist, ecodes);
+    let store_low = user_t_low.unwrap_or(t_low);
+    let store_high = user_t_high.unwrap_or(t_high);
+
+    if store_low < min_keep {
+        for b in 0..n_buckets {
+            let mut cnt = vec![0u16; bucket_size];
+            for w in &worker_buckets {
+                for &lo in &w[b] {
+                    cnt[lo as usize] = cnt[lo as usize].saturating_add(1);
+                }
+            }
+            let base = (b as u32) << low_bits;
+            let mut ents = Vec::new();
+            for (lo, &raw) in cnt.iter().enumerate() {
+                if raw == 0 {
+                    continue;
+                }
+                let c = base | (lo as u32);
+                let count = if c == revcomp_code(c, unit_len) {
+                    (raw as u32) * 2
+                } else {
+                    raw as u32
+                };
+                if count >= store_low {
+                    ents.push((c, count.min(store_high)));
+                }
+            }
+            bucket_entries[b] = ents;
+        }
+    } else {
+        for ents in &mut bucket_entries {
+            ents.retain_mut(|e| {
+                if e.1 >= store_low {
+                    if e.1 > store_high {
+                        e.1 = store_high;
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+
+    let total_entries: usize = bucket_entries.iter().map(|v| v.len()).sum();
+    let mut entries = Vec::with_capacity(total_entries);
+    for v in bucket_entries {
+        entries.extend_from_slice(&v);
+    }
+
+    UnitCounts {
+        unit_len,
+        t_low,
+        t_extend,
+        t_threshold,
+        t_high,
+        meta,
+        entries,
+        ecodes: Some(ecodes),
+        hist_501: Some(hist),
+        store_low,
     }
 }
 
@@ -547,6 +840,41 @@ fn mk_counts_radix_u16(
     }
 }
 
+#[inline]
+fn rolling_canon_scatter_u32(
+    run: &[u8],
+    unit_len: u32,
+    low_bits: u32,
+    low_mask: u32,
+    buckets: &mut [Vec<u32>],
+) {
+    let ul = unit_len as usize;
+    if run.len() < ul {
+        return;
+    }
+    let mask = if unit_len == 16 {
+        u32::MAX
+    } else {
+        (1u32 << (2 * unit_len)) - 1
+    };
+    let shift = 2 * (unit_len - 1);
+    let mut u = 0u32;
+    let mut rc = 0u32;
+    for i in 0..(ul - 1) {
+        let b = unsafe { *run.get_unchecked(i) } as u32;
+        u = ((u << 2) | b) & mask;
+        rc = (rc >> 2) | ((b ^ 3) << shift);
+    }
+    for i in (ul - 1)..run.len() {
+        let b = unsafe { *run.get_unchecked(i) } as u32;
+        u = ((u << 2) | b) & mask;
+        rc = (rc >> 2) | ((b ^ 3) << shift);
+        let c = if u < rc { u } else { rc };
+        let bkt = (c >> low_bits) as usize;
+        unsafe { buckets.get_unchecked_mut(bkt).push(c & low_mask) };
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scatter_slice_radix(
     seq: &[u8],
@@ -555,7 +883,7 @@ fn scatter_slice_radix(
     low_mask: u32,
     simd_level: SimdLevel,
     dna_buf: &mut Vec<u8>,
-    canon_buf: &mut Vec<u32>,
+    _canon_buf: &mut Vec<u32>,
     buckets: &mut [Vec<u32>],
 ) {
     let ul = unit_len as usize;
@@ -570,13 +898,7 @@ fn scatter_slice_radix(
         dna_buf.resize(sub.len(), 0);
         let has_bad = simd::encode_dna_strict(sub, dna_buf, simd_level);
         if !has_bad {
-            let n_out = dna_buf.len() - ul + 1;
-            canon_buf.resize(n_out, 0);
-            simd::extract_canon_batch(dna_buf, unit_len, canon_buf, simd_level);
-            for &c in canon_buf.iter() {
-                let b = (c >> low_bits) as usize;
-                unsafe { buckets.get_unchecked_mut(b).push(c & low_mask) };
-            }
+            rolling_canon_scatter_u32(dna_buf, unit_len, low_bits, low_mask, buckets);
         } else {
             let mut i = 0usize;
             while i < dna_buf.len() {
@@ -588,14 +910,7 @@ fn scatter_slice_radix(
                     i += 1;
                 }
                 if i - rs >= ul {
-                    let run = &dna_buf[rs..i];
-                    let n_out = run.len() - ul + 1;
-                    canon_buf.resize(n_out, 0);
-                    simd::extract_canon_batch(run, unit_len, canon_buf, simd_level);
-                    for &c in canon_buf.iter() {
-                        let b = (c >> low_bits) as usize;
-                        unsafe { buckets.get_unchecked_mut(b).push(c & low_mask) };
-                    }
+                    rolling_canon_scatter_u32(&dna_buf[rs..i], unit_len, low_bits, low_mask, buckets);
                 }
             }
         }
@@ -814,13 +1129,13 @@ fn write_counts_ascii<W: Write>(w: &mut W, uc: &UnitCounts) -> io::Result<()> {
         // into the base count shown for bins 1..store_low-1.
         let mut base_below = 0u64;
         let sl = (uc.store_low as usize).clamp(1, 501);
-        for b in 1..sl {
-            base_below += hist[b];
+        for &h_val in hist.iter().take(sl).skip(1) {
+            base_below += h_val;
         }
         let mut cum = base_below;
-        for i in 1..=500usize {
+        for (i, &h_val) in hist.iter().enumerate().skip(1) {
             if i >= sl {
-                cum += hist[i];
+                cum += h_val;
             }
             let pct = if ecodes > 0 {
                 100.0 * (cum as f64) / (ecodes as f64)
@@ -946,7 +1261,7 @@ fn parse_counts_binary(data: &[u8], n_hdr: usize, hdr_len: usize) -> Result<Unit
         return Err(format!("invalid unit_len {unit_len} in binary counts file"));
     }
     let trailer_off = data.len() - 16;
-    if (trailer_off - off) % 8 != 0 {
+    if !(trailer_off - off).is_multiple_of(8) {
         return Err("misaligned entry table in binary counts file".to_string());
     }
     let n_entries = (trailer_off - off) / 8;

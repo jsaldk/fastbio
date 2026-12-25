@@ -1,7 +1,10 @@
 #include "wm_simd.h"
+#include <stdatomic.h>
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <cpuid.h>
+
+static _Atomic int g_wm_simd_level = -1;
 
 static uint64_t read_xcr0(void) {
     uint32_t eax = 0, edx = 0;
@@ -9,7 +12,7 @@ static uint64_t read_xcr0(void) {
     return ((uint64_t)edx << 32) | (uint64_t)eax;
 }
 
-int wm_simd_detect(void) {
+static int wm_simd_detect_uncached(void) {
     unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
     if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
         return WM_SIMD_SCALAR;
@@ -37,6 +40,16 @@ int wm_simd_detect(void) {
         return WM_SIMD_AVX2;
     }
     return WM_SIMD_SCALAR;
+}
+
+int wm_simd_detect(void) {
+    int cached = atomic_load_explicit(&g_wm_simd_level, memory_order_relaxed);
+    if (cached >= 0) {
+        return cached;
+    }
+    int detected = wm_simd_detect_uncached();
+    atomic_store_explicit(&g_wm_simd_level, detected, memory_order_relaxed);
+    return detected;
 }
 #else
 int wm_simd_detect(void) {

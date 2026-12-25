@@ -146,8 +146,10 @@ fn test_dust_union_and_output_formats() {
     let fa = b">seq1 test desc\nCGTGCGTGCGTGAAAACGTGCGTGCGTG\n";
     let arena = fasta::parse_fasta(fa);
     let masks = vec![vec![(8u32, 19u32)]];
-    let mut cfg = cli::Config::default();
-    cfg.mode = Mode::Ustat;
+    let mut cfg = cli::Config {
+        mode: Mode::Ustat,
+        ..Default::default()
+    };
 
     for fmt in [
         OutFmt::Interval,

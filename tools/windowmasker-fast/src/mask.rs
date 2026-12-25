@@ -46,7 +46,7 @@ impl MaskParams {
         let k_units = win_len - (unit_len as usize) + 1;
         let t_low = t_low_ov.unwrap_or(uc.t_low);
         let t_high = t_high_ov.unwrap_or(uc.t_high);
-        let set_t_low = set_t_low_ov.unwrap_or((t_low + 1) / 2);
+        let set_t_low = set_t_low_ov.unwrap_or(t_low.div_ceil(2));
         let set_t_high = set_t_high_ov.unwrap_or(t_high);
         let t_extend = match t_ext_ov {
             Some(0) | None => uc.t_extend,
@@ -154,10 +154,9 @@ impl ScoreTable {
             let size = 1usize << (2 * params.unit_len);
             let def = params.set_t_low as u16;
             let mut table = if threads > 1 && size >= (1 << 20) {
-                let mut v = Vec::with_capacity(size);
-                unsafe { v.set_len(size) };
+                let mut v = vec![def; size];
                 let n_chunks = threads.min(16);
-                let chunk_sz = (size + n_chunks - 1) / n_chunks;
+                let chunk_sz = size.div_ceil(n_chunks);
                 std::thread::scope(|s| {
                     for ch in v.chunks_mut(chunk_sz) {
                         s.spawn(move || {
@@ -272,7 +271,27 @@ fn hash_u32(mut x: u32) -> u32 {
     x ^ (x >> 16)
 }
 
-/// Mask all sequences in `arena` on CPU using SIMD + work-stealing + intra-chromosome tiling.
+/// Reusable per-worker scratch buffers so scanning performs zero per-contig/per-run allocations
+/// and keeps encoded DNA + prefix sums + bitmasks hot in L1d cache.
+struct ScanScratch {
+    dna: Vec<u8>,
+    prefix: Vec<u32>,
+    ext_bits: Vec<u16>,
+    trig_bits: Vec<u16>,
+}
+
+impl ScanScratch {
+    fn new() -> Self {
+        Self {
+            dna: Vec::with_capacity(32_768 + 64),
+            prefix: Vec::with_capacity(4096 + 64),
+            ext_bits: Vec::with_capacity(256),
+            trig_bits: Vec::with_capacity(256),
+        }
+    }
+}
+
+/// Mask all sequences in `arena` on CPU using SIMD + flattened work-stealing + L1-resident tiling.
 pub fn mask_arena_cpu(
     arena: &FastaArena,
     table: &ScoreTable,
@@ -286,54 +305,117 @@ pub fn mask_arena_cpu(
     }
     let eff_threads = threads.max(1);
     if eff_threads == 1 {
+        let mut scratch = ScanScratch::new();
+        let mut comps = Vec::new();
         let mut out = Vec::with_capacity(n);
         for idx in 0..n {
-            out.push(mask_single_seq(
-                arena.seq(idx),
-                table,
-                params,
-                1,
-                simd_level,
-            ));
+            let seq = arena.seq(idx);
+            let mut ivs = Vec::new();
+            if seq.len() >= params.win_len {
+                comps.clear();
+                let n_win = seq.len() - params.win_len + 1;
+                scan_seq_window_range(seq, 0, n_win, table, params, simd_level, &mut scratch, &mut comps);
+                finalize_components(&comps, &mut ivs);
+            }
+            out.push(ivs);
         }
         return out;
     }
 
-    // If few long chromosomes (e.g. 1..16 chromosomes), parallelize inside each long sequence;
-    // if many contigs, work-steal across sequences.
-    if n <= eff_threads * 2 {
-        let mut out = Vec::with_capacity(n);
-        for idx in 0..n {
-            out.push(mask_single_seq(
-                arena.seq(idx),
-                table,
-                params,
-                eff_threads,
-                simd_level,
-            ));
+    let total_win: usize = arena
+        .seq_lens
+        .iter()
+        .map(|&l| {
+            let lu = l as usize;
+            if lu >= params.win_len {
+                lu - params.win_len + 1
+            } else {
+                0
+            }
+        })
+        .sum();
+    if total_win == 0 {
+        return vec![Vec::new(); n];
+    }
+
+    // Build a single flat task queue across all sequences so one thread-scope barrier
+    // balances both multi-chromosome eukaryotic genomes and multi-contig metagenomes.
+    let target_chunk = (total_win / (eff_threads * 4)).max(65_536);
+    let mut tasks: Vec<(usize, usize, usize)> = Vec::new();
+    let mut seq_task_ranges: Vec<(usize, usize)> = Vec::with_capacity(n);
+    for idx in 0..n {
+        let start_t = tasks.len();
+        let len = arena.seq_lens[idx] as usize;
+        if len >= params.win_len {
+            let n_win = len - params.win_len + 1;
+            if n_win < 131_072 {
+                tasks.push((idx, 0, n_win));
+            } else {
+                let mut ws = 0usize;
+                while ws < n_win {
+                    let we = (ws + target_chunk).min(n_win);
+                    tasks.push((idx, ws, we));
+                    ws = we;
+                }
+            }
         }
-        out
-    } else {
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let mut results: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n];
-        let res_ptr = results.as_mut_ptr() as usize;
-        std::thread::scope(|s| {
-            for _ in 0..eff_threads.min(n) {
-                let nc = &next;
-                s.spawn(move || loop {
-                    let idx = nc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if idx >= n {
+        seq_task_ranges.push((start_t, tasks.len()));
+    }
+
+    let n_tasks = tasks.len();
+    let mut task_comps: Vec<Vec<ExtComp>> = vec![Vec::new(); n_tasks];
+    let tc_ptr = task_comps.as_mut_ptr() as usize;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let tasks_ref = &tasks;
+
+    std::thread::scope(|s| {
+        for _ in 0..eff_threads.min(n_tasks) {
+            let nc = &next;
+            s.spawn(move || {
+                let mut scratch = ScanScratch::new();
+                loop {
+                    let tid = nc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if tid >= n_tasks {
                         break;
                     }
-                    let ivs = mask_single_seq(arena.seq(idx), table, params, 1, simd_level);
+                    let (sidx, ws, we) = tasks_ref[tid];
+                    let mut comps = Vec::new();
+                    scan_seq_window_range(
+                        arena.seq(sidx),
+                        ws,
+                        we,
+                        table,
+                        params,
+                        simd_level,
+                        &mut scratch,
+                        &mut comps,
+                    );
                     unsafe {
-                        *((res_ptr as *mut Vec<(u32, u32)>).add(idx)) = ivs;
+                        *((tc_ptr as *mut Vec<ExtComp>).add(tid)) = comps;
                     }
-                });
+                }
+            });
+        }
+    });
+
+    let mut results: Vec<Vec<(u32, u32)>> = Vec::with_capacity(n);
+    let mut merged = Vec::new();
+    for &(st, en) in &seq_task_ranges {
+        let mut ivs = Vec::new();
+        if st == en {
+            // empty
+        } else if st + 1 == en {
+            finalize_components(&task_comps[st], &mut ivs);
+        } else {
+            merged.clear();
+            for tc in task_comps.iter().take(en).skip(st) {
+                merged.extend_from_slice(tc);
             }
-        });
-        results
+            finalize_components(&merged, &mut ivs);
+        }
+        results.push(ivs);
     }
+    results
 }
 
 /// Mask a single DNA sequence (parallelized into exact associative-monoid tiles when
@@ -351,15 +433,16 @@ pub fn mask_single_seq(
     }
     let n_win = len - params.win_len + 1;
     if threads <= 1 || len < 131_072 {
+        let mut scratch = ScanScratch::new();
         let mut comps = Vec::new();
-        scan_seq_window_range(seq, 0, n_win, table, params, simd_level, &mut comps);
+        scan_seq_window_range(seq, 0, n_win, table, params, simd_level, &mut scratch, &mut comps);
         let mut out = Vec::new();
         finalize_components(&comps, &mut out);
         return out;
     }
 
     let n_chunks = threads.min((n_win / 32_768).max(1));
-    let chunk_w = (n_win + n_chunks - 1) / n_chunks;
+    let chunk_w = n_win.div_ceil(n_chunks);
     let mut per_chunk: Vec<Vec<ExtComp>> = vec![Vec::new(); n_chunks];
     std::thread::scope(|s| {
         for (cid, slot) in per_chunk.iter_mut().enumerate() {
@@ -369,7 +452,8 @@ pub fn mask_single_seq(
                 continue;
             }
             s.spawn(move || {
-                scan_seq_window_range(seq, ws, we, table, params, simd_level, slot);
+                let mut scratch = ScanScratch::new();
+                scan_seq_window_range(seq, ws, we, table, params, simd_level, &mut scratch, slot);
             });
         }
     });
@@ -384,7 +468,9 @@ pub fn mask_single_seq(
     out
 }
 
-/// Scan window start indices `[w_start, w_end)` of `seq` and emit exact `ExtComp` records.
+/// Scan window start indices `[w_start, w_end)` of `seq` in L1-resident tiles
+/// and emit exact `ExtComp` records.
+#[allow(clippy::too_many_arguments)]
 fn scan_seq_window_range(
     seq: &[u8],
     w_start: usize,
@@ -392,50 +478,82 @@ fn scan_seq_window_range(
     table: &ScoreTable,
     params: &MaskParams,
     simd_level: SimdLevel,
+    scratch: &mut ScanScratch,
     out: &mut Vec<ExtComp>,
 ) {
     if w_start >= w_end {
         return;
     }
     let w_len = params.win_len;
-    let base_start = w_start;
-    let base_end = (w_end - 1 + w_len).min(seq.len());
-    let sub = &seq[base_start..base_end];
-    if sub.len() < w_len {
-        return;
-    }
+    const ENCODE_TILE_W: usize = 32_768;
 
-    let mut dna = vec![0u8; sub.len()];
-    let has_bad = simd::encode_dna_strict(sub, &mut dna, simd_level);
+    let mut ws = w_start;
+    while ws < w_end {
+        let we = (ws + ENCODE_TILE_W).min(w_end);
+        let base_start = ws;
+        let base_end = (we - 1 + w_len).min(seq.len());
+        let sub = &seq[base_start..base_end];
+        if sub.len() < w_len {
+            break;
+        }
 
-    if !has_bad {
-        scan_clean_run(&dna, base_start, table, params, simd_level, out);
-    } else {
-        let mut i = 0usize;
-        let n = dna.len();
-        while i < n {
-            while i < n && dna[i] == 4 {
-                i += 1;
-            }
-            let rs = i;
-            while i < n && dna[i] != 4 {
-                i += 1;
-            }
-            if i - rs >= w_len {
-                scan_clean_run(&dna[rs..i], base_start + rs, table, params, simd_level, out);
+        scratch.dna.resize(sub.len(), 0);
+        let has_bad = simd::encode_dna_strict(sub, &mut scratch.dna, simd_level);
+
+        if !has_bad {
+            scan_clean_run(
+                &scratch.dna,
+                base_start,
+                table,
+                params,
+                simd_level,
+                &mut scratch.prefix,
+                &mut scratch.ext_bits,
+                &mut scratch.trig_bits,
+                out,
+            );
+        } else {
+            let mut i = 0usize;
+            let n = scratch.dna.len();
+            while i < n {
+                while i < n && scratch.dna[i] == 4 {
+                    i += 1;
+                }
+                let rs = i;
+                while i < n && scratch.dna[i] != 4 {
+                    i += 1;
+                }
+                if i - rs >= w_len {
+                    scan_clean_run(
+                        &scratch.dna[rs..i],
+                        base_start + rs,
+                        table,
+                        params,
+                        simd_level,
+                        &mut scratch.prefix,
+                        &mut scratch.ext_bits,
+                        &mut scratch.trig_bits,
+                        out,
+                    );
+                }
             }
         }
+        ws = we;
     }
 }
 
 /// Scan a clean `{0,1,2,3}` ACGT run starting at sequence offset `run_offset`,
 /// using L1-cached prefix sums + C11 AVX-512/AVX2/scalar 16-window bitmask classification!
+#[allow(clippy::too_many_arguments)]
 fn scan_clean_run(
     dna: &[u8],
     run_offset: usize,
     table: &ScoreTable,
     params: &MaskParams,
     simd_level: SimdLevel,
+    prefix: &mut Vec<u32>,
+    ext_bits: &mut Vec<u16>,
+    trig_bits: &mut Vec<u16>,
     out: &mut Vec<ExtComp>,
 ) {
     let ul = params.unit_len as usize;
@@ -470,9 +588,17 @@ fn scan_clean_run(
     };
 
     const TILE_W: usize = 4096;
-    let mut prefix = vec![0u32; TILE_W + k + 1];
-    let mut ext_bits = vec![0u16; (TILE_W + 15) >> 4];
-    let mut trig_bits = vec![0u16; (TILE_W + 15) >> 4];
+    let pref_len = TILE_W + k + 1;
+    if prefix.len() < pref_len {
+        prefix.resize(pref_len, 0);
+    }
+    let bits_len = (TILE_W + 15) >> 4;
+    if ext_bits.len() < bits_len {
+        ext_bits.resize(bits_len, 0);
+    }
+    if trig_bits.len() < bits_len {
+        trig_bits.resize(bits_len, 0);
+    }
 
     let ext_sum_u32 = params.ext_sum as u32;
     let thr_sum_u32 = params.thr_sum as u32;
@@ -485,21 +611,13 @@ fn scan_clean_run(
         trig_end: 0,
     };
 
-    // Prime rolling `u` for the first `ul - 1` bases of the run.
-    let mut u: u32 = 0;
-    for &b in dna.iter().take(ul - 1) {
-        u = ((u << 2) | (b as u32)) & mask;
-    }
-    // We maintain `dna_pos` pointing at the last base of unit `u_idx` (starts at `ul - 1`).
-    // Actually, for clean tiling of window starts `w_base = 0, TILE_W, 2*TILE_W, ...`,
-    // just re-seed `u` at `w_base` (costs `ul <= 13` ops once per 4096 bases!).
     let mut w_base = 0usize;
     while w_base < n_win_total {
         let tile_w = (n_win_total - w_base).min(TILE_W);
         let tile_u = tile_w + k - 1;
 
         // Build prefix sum `prefix[0..=tile_u]` for units starting at `w_base .. w_base + tile_u`.
-        u = 0;
+        let mut u: u32 = 0;
         for j in 0..(ul - 1) {
             u = ((u << 2) | (unsafe { *dna.get_unchecked(w_base + j) } as u32)) & mask;
         }

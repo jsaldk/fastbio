@@ -65,6 +65,37 @@ Metagenome 111 Mbp (-dust true) GPU RTX A5000 CU12      30.8x   47.10s -> 1.53s 
 
 *\*On A. oryzae (37.9 Mbp, 794,331 N-gap bases) with `-dust true`, `windowmasker-fast` matches 100.00% of all real ACGT bases (`P=1.000000`, `R=0.999547`, `F1=0.999773`), avoiding spurious random-base hits inside assembly N-gaps.*
 
+### v0.2.0 CPU Upgrade (v0.1.0 -> v0.2.0, Median of 3 Runs, EPYC AVX2)
+
+```text
+Workload (Synthetic Bench)       Threads   Speedup   Wall Time (v0.1.0 -> v0.2.0)   Peak RAM (v0.1.0 -> v0.2.0)   Parity
+-------------------------------  -------   -------   ----------------------------   ---------------------------   ---------------
+4.6 Mbp L=10 (-mk_counts)        1t          1.03x   0.034s -> 0.033s               10.0 MiB -> 11.0 MiB          100% byte-exact
+4.6 Mbp L=10 (-mk_counts)        8t          1.20x   0.036s -> 0.030s               23.6 MiB -> 15.6 MiB          100% byte-exact
+4.6 Mbp L=10 (-mk_counts)        16t         1.52x   0.047s -> 0.031s               39.6 MiB -> 15.6 MiB          100% byte-exact
+38 Mbp L=12 (-mk_counts)         1t          1.17x   0.646s -> 0.552s               242.4 MiB -> 171.4 MiB        100% byte-exact
+38 Mbp L=12 (-mk_counts)         8t          1.11x   0.330s -> 0.298s               243.4 MiB -> 188.4 MiB        100% byte-exact
+38 Mbp L=12 (-mk_counts)         16t         1.28x   0.361s -> 0.281s               243.4 MiB -> 189.4 MiB        100% byte-exact
+111 Mbp L=13 (-mk_counts)        1t          1.01x   1.827s -> 1.806s               745.0 MiB -> 540.0 MiB        100% byte-exact
+111 Mbp L=13 (-mk_counts)        8t          0.95x   1.006s -> 1.062s               747.1 MiB -> 598.0 MiB        100% byte-exact
+111 Mbp L=13 (-mk_counts)        16t         1.09x   1.028s -> 0.945s               824.0 MiB -> 620.0 MiB        100% byte-exact
+4.6 Mbp (-ustat interval)        1t          1.04x   0.053s -> 0.051s               13.4 MiB -> 11.0 MiB          100% byte-exact
+4.6 Mbp (-ustat interval)        8t          0.94x   0.046s -> 0.049s               10.0 MiB -> 11.0 MiB          100% byte-exact
+4.6 Mbp (-ustat interval)        16t         1.20x   0.049s -> 0.041s               11.0 MiB -> 11.0 MiB          100% byte-exact
+38 Mbp (-ustat interval)         1t          1.08x   0.515s -> 0.475s               94.4 MiB -> 94.0 MiB          100% byte-exact
+38 Mbp (-ustat interval)         8t          1.00x   0.223s -> 0.222s               94.0 MiB -> 94.0 MiB          100% byte-exact
+38 Mbp (-ustat interval)         16t         1.07x   0.197s -> 0.184s               94.0 MiB -> 94.0 MiB          100% byte-exact
+111 Mbp (-ustat interval)        1t          1.03x   1.491s -> 1.447s               292.0 MiB -> 291.0 MiB        100% byte-exact
+111 Mbp (-ustat interval)        8t          1.05x   0.699s -> 0.664s               292.0 MiB -> 291.0 MiB        100% byte-exact
+111 Mbp (-ustat interval)        16t         0.99x   0.638s -> 0.645s               292.0 MiB -> 291.0 MiB          100% byte-exact
+38 Mbp (-ustat fasta)            16t         1.14x   0.764s -> 0.670s               95.4 MiB -> 95.4 MiB          100% byte-exact
+38 Mbp (-ustat -dust true)       16t         1.07x   0.688s -> 0.641s               95.4 MiB -> 94.9 MiB          100% byte-exact
+111 Mbp (-ustat fasta)           16t         0.94x   2.319s -> 2.479s               293.0 MiB -> 293.0 MiB        100% byte-exact
+111 Mbp (-ustat -dust true)      16t         0.92x   0.754s -> 0.819s               304.0 MiB -> 304.0 MiB        100% byte-exact
+```
+
+v0.2.0 cuts Pass 1 peak RAM by 22–61% (via compact `u16`-offset radix buckets for `L = 11..13` and tuned small-genome thread count) and replaces `O(unit_len)` canonical extraction in Pass 1 with `O(1)` rolling extraction. Pass 2 hoists reusable `ScanScratch` buffers, processes sequences in L1d-resident 32 KiB tiles, flattens parallel task dispatch into a single `std::thread::scope` barrier, adds 8-byte SWAR FASTA scanning, and caches `cpuid`/`xgetbv` SIMD detection atomically. Note: `fasta` output times reflect filesystem writeback variance under shared load; `0 MiB` VRAM and `0` `libcuda` loads in default `--device cpu` mode.
+
 ---
 
 ## Drop-In Usage

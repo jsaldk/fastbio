@@ -171,7 +171,7 @@ pub fn mask_triplets_parallel(
         merge_intervals(&mut raw, params.linker as u32);
         return raw;
     }
-    let chunk_size = (n_tri + n_chunks - 1) / n_chunks;
+    let chunk_size = n_tri.div_ceil(n_chunks);
     let mut per_chunk: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_chunks];
     std::thread::scope(|s| {
         for (cid, slot) in per_chunk.iter_mut().enumerate() {

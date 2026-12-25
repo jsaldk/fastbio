@@ -132,6 +132,7 @@ pub fn extract_canon_batch(dna: &[u8], unit_len: u32, out_canon: &mut [u32], lev
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub fn classify_prefix_windows(
     prefix: &[u32],
     n_win: usize,
