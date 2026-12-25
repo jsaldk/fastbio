@@ -93,28 +93,39 @@ PY
 build_release base/tools/fastgz
 compare_readers base/tools/fastgz/target/release/fastgz tools/fastgz/target/release/fastgz
 
-# One-time compatibility check for the parallel reader work on PR 30.
-source_at staging jsaldk/fastbio 6357a8a54e2982ed41bced22f0b3ef1ee4102e19
+# One-time replay against the T9/T10 branch. Test the original implementation
+# with the new regression tests, then test the corrected and combined trees.
+source_at staging jsaldk/fastbio 35137c3036e892cec729ca33a6cd4cd4b25ce898
+source_at original jsaldk/fastbio 6357a8a54e2982ed41bced22f0b3ef1ee4102e19
 cmp original.lock staging/tools/fastgz/Cargo.lock
-build_release staging/tools/fastgz
-cp staging/tools/fastgz/target/release/fastgz ./before-cas
-PYTHONPATH=assurance/fastgz python3 -B - <<'PY'
-import gzip, subprocess, pathlib
-from properties import bgzf_block, EOF
-f = pathlib.Path('mixed.gz')
-f.write_bytes(bgzf_block(b'head') + EOF + gzip.compress(b'tail', mtime=0))
-assert gzip.decompress(f.read_bytes()) == b'headtail'
-for binary in ('./before-cas','tools/fastgz/target/release/fastgz'):
-    for n in ('1','4'):
-        for args in ([],[f]):
-            r = subprocess.run([binary,'-dc','-p',n,*args],input=b'' if args else f.read_bytes(),capture_output=True,timeout=10)
-            print('mixed fixture',binary,n,'file' if args else 'pipe',r.returncode,r.stdout,r.stderr)
-PY
-diff -U2 base/tools/fastgz/src/gzip.rs tools/fastgz/src/gzip.rs > delta || test "$?" = 1
-patch --fuzz=0 staging/tools/fastgz/src/gzip.rs < delta
-cp -R tools/fastgz/src/gzip staging/tools/fastgz/src/
-build_release staging/tools/fastgz
-compare_readers ./before-cas staging/tools/fastgz/target/release/fastgz
+cp tools/fastgz/Cargo.lock staging/tools/fastgz/Cargo.lock
 cp -R assurance staging/
-cargo test --manifest-path staging/tools/fastgz/Cargo.toml --offline --locked -- --test-threads=1
+file=tools/fastgz/src/gzip.rs
+cp staging/$file fixed.rs
+python3 - <<'PY'
+from pathlib import Path
+src = Path("tools/fastgz/src/gzip.rs")
+a, b = [Path(p, src).read_text() for p in ("original","staging")]
+marker = "#[cfg(test)]\nmod tests"
+assert a.count(marker) == b.count(marker) == 1
+Path("staging", src).write_text(a.split(marker)[0] + marker + b.split(marker)[1])
+PY
+test_stage() {
+    cargo test --manifest-path staging/tools/fastgz/Cargo.toml --offline --locked "$@" -- --test-threads=1
+}
+if test_stage t9_speculative_limit_includes_final_inflate t10_mixed_stream_preserves_read_ahead_and_checks_tail > regression.log 2>&1; then
+    echo "Expected both controls to fail"; exit 1
+fi
+cat regression.log
+grep -F 't9_speculative_limit_includes_final_inflate ... FAILED' regression.log
+grep -F 't10_mixed_stream_preserves_read_ahead_and_checks_tail ... FAILED' regression.log
+cp fixed.rs staging/$file
+test_stage
+build_release staging/tools/fastgz
 python3 -B staging/assurance/fastgz/properties.py --fastgz staging/tools/fastgz/target/release/fastgz --mutate-native
+diff -U2 base/$file "$file" > delta || test "$?" = 1
+patch --fuzz=0 staging/$file < delta
+cp -R tools/fastgz/src/gzip staging/tools/fastgz/src/
+test_stage
+build_release staging/tools/fastgz
+python3 -B staging/assurance/fastgz/properties.py --fastgz staging/tools/fastgz/target/release/fastgz

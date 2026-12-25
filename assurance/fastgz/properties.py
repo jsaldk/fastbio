@@ -138,6 +138,23 @@ def exercise(binary, seed, directory):
     return dict(cases=len(sizes), bytes=total, workload_sha256=witness.hexdigest(), checks=checks)
 
 
+def mixed_members(binary, directory):
+    """Keep the buffered suffix when switching from BGZF to ordinary gzip."""
+    data = bgzf_block(b"head") + EOF + gzip.compress(b"tail", mtime=0)
+    require(run(["gzip", "-dc"], data) == b"headtail", "mixed reference")
+    path = directory / "mixed.gz"
+    checks = 0
+    for candidate, reject in ((data, False), (data[:-1], True), (flip(data, -8), True)):
+        path.write_bytes(candidate)
+        for threads in (1, 4):
+            for args, payload in (([], candidate), ([path], b"")):
+                decoded = run([binary, "-dc", "-p", str(threads), *args], payload, reject)
+                if not reject:
+                    require(decoded == b"headtail", "lost mixed member")
+                checks += 1
+    return checks
+
+
 def mutate_native(directory):
     """Build single-site source mutants offline, after a successful clean build."""
     crate = directory / "mutants"
@@ -199,6 +216,8 @@ if __name__ == "__main__":
         if target:
             report["binary_sha256"] = hashlib.sha256(target.read_bytes()).hexdigest()
         report.update(exercise(target, args.seed, Path(temp)))
+        if target:
+            report["mixed_checks"] = mixed_members(target, Path(temp))
         if args.mutate_native:
             report["source_kills"] = mutate_native(Path(temp))
         print(json.dumps(report, sort_keys=True))
