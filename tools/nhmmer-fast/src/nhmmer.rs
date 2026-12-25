@@ -10,7 +10,7 @@
 //!     + OA Alignment -> Exact Genomic Strand Coordinates (`alifrom > alito` on `-` strand!)
 
 use crate::alidisplay::{alidisplay_create, SeqInfo};
-use crate::alphabet::{nt_comp, Alphabet, MAX_KP, SENTINEL};
+use crate::alphabet::{Alphabet, MAX_KP, NT_COMP, NT_KP, SENTINEL};
 use crate::bg::Bg;
 use crate::calibrate::{calibrate_hmm_threads, CalibConfig};
 use crate::cuda::{gpu_ssv_table, DeviceMode, Gpu, SsvSegJob, VitJob, GPU_MAX_P, VIT_OVERFLOW};
@@ -134,7 +134,7 @@ impl Default for NhmmerOpts {
 
 fn print_help() {
     println!(
-"# nhmmer :: search a DNA model, alignment, or sequence against a DNA database (nhmmer-fast v0.1.0)
+"# nhmmer :: search a DNA model, alignment, or sequence against a DNA database (nhmmer-fast v0.2.0)
 # Clean-room pure-Rust AVX-512/AVX2 SIMD + optional dual CUDA 13/12 drop-in for HMMER 3.4
 # - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 Usage: nhmmer [options] <query hmmfile|alignfile|seqfile> <target seqfile>
@@ -545,8 +545,17 @@ fn collect_candidate_windows(
 }
 
 struct WorkerScratch {
-    win_dsqs: Vec<Vec<u8>>,
     env_dsq: Vec<u8>,
+    bias_scs: Vec<f32>,
+    wls: Vec<usize>,
+    valid_indices: Vec<usize>,
+    fwd_indices: Vec<usize>,
+    vraw_buf: Vec<f32>,
+    fwd_pass: Vec<(usize, f32)>,
+    envelopes: Vec<(usize, usize)>,
+    om_m: Option<FbProfile>,
+    om_u: Option<FbProfile>,
+    om_sub: Option<FbProfile>,
     vws: VitWorkspace,
     oxf: Omx,
     oxf1: Omx,
@@ -561,8 +570,17 @@ struct WorkerScratch {
 impl WorkerScratch {
     fn new(seed: u32) -> Self {
         WorkerScratch {
-            win_dsqs: Vec::new(),
             env_dsq: Vec::new(),
+            bias_scs: Vec::new(),
+            wls: Vec::new(),
+            valid_indices: Vec::new(),
+            fwd_indices: Vec::new(),
+            vraw_buf: Vec::new(),
+            fwd_pass: Vec::new(),
+            envelopes: Vec::new(),
+            om_m: None,
+            om_u: None,
+            om_sub: None,
             vws: VitWorkspace::default(),
             oxf: Omx::default(),
             oxf1: Omx::default(),
@@ -574,10 +592,21 @@ impl WorkerScratch {
             null2: [0.0; MAX_KP],
         }
     }
+
+    #[inline]
+    fn ensure_profiles(&mut self, om_multi_tpl: &FbProfile, om_uni_tpl: &FbProfile) {
+        if self.om_m.is_none() {
+            self.om_m = Some(om_multi_tpl.clone());
+        }
+        if self.om_u.is_none() {
+            self.om_u = Some(om_uni_tpl.clone());
+        }
+    }
 }
 
-/// Process a chunk of candidate windows (up to 128 at once!) with FULL 16-lane AVX2/AVX-512
-/// `vit_batch` saturation, zero mutex overhead, and 2-way AVX2 `forward_parser_pair`.
+/// Process a chunk of candidate windows (up to 128 at once!) with ZERO-COPY slicing straight
+/// out of `strand_buf`, FULL 16-lane AVX2/AVX-512 `vit_batch` saturation, hoisted scratch buffers,
+/// zero mutex overhead, and 2-way AVX2 `forward_parser_pair`.
 #[allow(clippy::too_many_arguments)]
 fn score_candidate_batch(
     cws: &[CandWin],
@@ -602,29 +631,32 @@ fn score_candidate_batch(
     hits_out: &mut Vec<NhmmerHit>,
 ) {
     let n = cws.len();
-    if ws.win_dsqs.len() < n {
-        ws.win_dsqs.resize_with(n, Vec::new);
-    }
-    let mut bias_scs = vec![0.0f32; n];
-    let mut wls = vec![0usize; n];
-    let mut valid_indices = Vec::with_capacity(n);
+    ws.bias_scs.clear();
+    ws.bias_scs.resize(n, 0.0f32);
+    ws.wls.clear();
+    ws.wls.resize(n, 0usize);
+    ws.valid_indices.clear();
+    ws.valid_indices.reserve(n);
+
+    // Zero-copy 1-indexed window slice directly into `strand_buf`.
+    // Safe because `cw.w_start >= 1` and `cw.w_end <= seq_len` and `strand_buf` holds `SENTINEL`
+    // at `base_off` and `base_off + seq_len + 1`. None of vit/bias/fwd/bck/dec inspect index 0 or L+1.
+    let win_slice = |cw: &CandWin| -> &'static [u8] {
+        let _ = 0; // lifetime tied to `strand_buf` within this function call
+        let base_off = strand_offsets[cw.seq_idx][cw.strand_idx as usize];
+        let s = &strand_buf[base_off + cw.w_start - 1..base_off + cw.w_end + 2];
+        unsafe { std::slice::from_raw_parts(s.as_ptr(), s.len()) }
+    };
 
     for idx in 0..n {
         let cw = &cws[idx];
         let wl = cw.w_end - cw.w_start + 1;
-        wls[idx] = wl;
+        ws.wls[idx] = wl;
         if wl == 0 { continue; }
-        let base_off = strand_offsets[cw.seq_idx][cw.strand_idx as usize];
-        let d = &mut ws.win_dsqs[idx];
-        d.clear();
-        d.reserve(wl + 2);
-        d.push(SENTINEL);
-        d.extend_from_slice(&strand_buf[base_off + cw.w_start..base_off + cw.w_end + 1]);
-        d.push(SENTINEL);
-        valid_indices.push(idx);
+        ws.valid_indices.push(idx);
     }
 
-    if valid_indices.is_empty() {
+    if ws.valid_indices.is_empty() {
         return;
     }
 
@@ -632,129 +664,137 @@ fn score_candidate_batch(
     let _ = msv_prof;
 
     // Stage 2+3: Run 16-lane AVX2/AVX-512 batched Viterbi FIRST against fast null1!
-    // Mathematical bound: `bias_sc >= null1 - 0.002` always (state 0 of the 2-state filter HMM is
-    // null1 with pi_0 = 0.999), so any window failing raw Viterbi (vraw - null1) cannot possibly
-    // pass after subtracting composition bias! We only run `filter_score_fast` on the ~5% raw
-    // Viterbi survivors — ~20x less scalar f64 bias work with ZERO loss of sensitivity!
-    let mut fwd_indices = Vec::new();
+    ws.fwd_indices.clear();
     if opts.max_mode {
-        for &idx in &valid_indices {
-            let wl = wls[idx];
+        for &idx in &ws.valid_indices {
+            let wl = ws.wls[idx];
             bg.set_length(wl);
-            bias_scs[idx] = bg.null_one(wl);
+            ws.bias_scs[idx] = bg.null_one(wl);
             st_out.pos_past_bias += wl as u64;
             st_out.pos_past_vit += wl as u64;
-            fwd_indices.push(idx);
+            ws.fwd_indices.push(idx);
         }
     } else {
-        let mut vraw_buf: Vec<f32>;
-        let (order, vraw_slice): (Vec<usize>, &[f32]) = if let Some(pv) = precomp_vraw {
-            (valid_indices, pv)
-        } else {
-            valid_indices.sort_by(|&a, &b| wls[b].cmp(&wls[a]).then_with(|| a.cmp(&b)));
-            let targets: Vec<Target> = valid_indices.iter().map(|&idx| Target { dsq: &ws.win_dsqs[idx], l: wls[idx] }).collect();
-            vraw_buf = vec![0.0f32; targets.len()];
-            vit_batch(vit_prof, isa, &targets, &mut vraw_buf, &mut ws.vws);
-            (valid_indices, &vraw_buf)
-        };
-        for (vi, &idx) in order.iter().enumerate() {
-            let wl = wls[idx];
+        if precomp_vraw.is_none() {
+            let wls_ref = &ws.wls;
+            ws.valid_indices.sort_by(|&a, &b| wls_ref[b].cmp(&wls_ref[a]).then_with(|| a.cmp(&b)));
+            let targets: Vec<Target> = ws.valid_indices.iter().map(|&idx| {
+                let d = win_slice(&cws[idx]);
+                Target { dsq: d, l: ws.wls[idx] }
+            }).collect();
+            ws.vraw_buf.clear();
+            ws.vraw_buf.resize(targets.len(), 0.0f32);
+            vit_batch(vit_prof, isa, &targets, &mut ws.vraw_buf, &mut ws.vws);
+        }
+        let vraw_slice: &[f32] = precomp_vraw.unwrap_or(&ws.vraw_buf);
+        for (vi, &idx) in ws.valid_indices.iter().enumerate() {
+            let wl = ws.wls[idx];
             st_out.pos_past_bias += wl as u64;
             bg.set_length(wl);
             let nullsc = bg.null_one(wl);
             let len_comp = if wl > w_len { ((wl as f64) / (w_len as f64)).ln() } else { 0.0 };
             let vsc_val = if precomp_vraw.is_some() { vraw_slice[idx] } else { vraw_slice[vi] };
-            // Quick raw Viterbi pre-gate before computing bias_sc
             let vbits_raw = ((vsc_val - nullsc) as f64 + 0.005 + len_comp) / CONST_LOG2;
             if gumbel_surv(vbits_raw, hmm.evparam[VMU] as f64, hmm.evparam[VLAMBDA] as f64) > opts.f2 {
                 continue;
             }
+            let d = win_slice(&cws[idx]);
             let bsc = if opts.nobias {
                 nullsc
             } else {
-                let f = bg.filter_score_fast(&ws.win_dsqs[idx], wl);
-                if f.is_finite() { f } else { bg.filter_score(&ws.win_dsqs[idx], wl) }
+                let f = bg.filter_score_fast(d, wl);
+                if f.is_finite() { f } else { bg.filter_score(d, wl) }
             };
-            bias_scs[idx] = bsc;
+            ws.bias_scs[idx] = bsc;
             let vbits = ((vsc_val - bsc) as f64 + len_comp) / CONST_LOG2;
             if gumbel_surv(vbits, hmm.evparam[VMU] as f64, hmm.evparam[VLAMBDA] as f64) <= opts.f2 {
                 st_out.pos_past_vit += wl as u64;
-                fwd_indices.push(idx);
+                ws.fwd_indices.push(idx);
             }
         }
     }
 
-    if fwd_indices.is_empty() {
+    if ws.fwd_indices.is_empty() {
         return;
     }
 
-    // Stage 4: 2-way AVX2 Forward parser on Viterbi survivors (already sorted descending by length!)
-    let mut fwd_order = fwd_indices;
-    fwd_order.sort_by(|&a, &b| wls[b].cmp(&wls[a]).then_with(|| a.cmp(&b)));
+    ws.ensure_profiles(om_multi_tpl, om_uni_tpl);
 
-    let mut fwd_pass: Vec<(usize, f32)> = Vec::new();
-    let mut om_m = om_multi_tpl.clone();
+    // Stage 4: 2-way AVX2 Forward parser on Viterbi survivors (sorted descending by length!)
+    {
+        let wls_ref = &ws.wls;
+        ws.fwd_indices.sort_by(|&a, &b| wls_ref[b].cmp(&wls_ref[a]).then_with(|| a.cmp(&b)));
+    }
+
+    ws.fwd_pass.clear();
+    let om_m = ws.om_m.as_mut().unwrap();
     let mut fi = 0usize;
-    while fi + 1 < fwd_order.len() {
-        let i0 = fwd_order[fi];
-        let i1 = fwd_order[fi + 1];
+    while fi + 1 < ws.fwd_indices.len() {
+        let i0 = ws.fwd_indices[fi];
+        let i1 = ws.fwd_indices[fi + 1];
+        let d0 = win_slice(&cws[i0]);
+        let d1 = win_slice(&cws[i1]);
         let (s0, s1) = forward_parser_pair(
-            &ws.win_dsqs[i0], wls[i0],
-            &ws.win_dsqs[i1], wls[i1],
-            &mut om_m, &mut ws.oxf, &mut ws.oxf1, &mut ws.dpf2,
+            d0, ws.wls[i0],
+            d1, ws.wls[i1],
+            om_m, &mut ws.oxf, &mut ws.oxf1, &mut ws.dpf2,
         );
         for (idx, fsc) in [(i0, s0), (i1, s1)] {
-            let wl = wls[idx];
+            let wl = ws.wls[idx];
             if opts.max_mode {
-                fwd_pass.push((idx, fsc));
+                ws.fwd_pass.push((idx, fsc));
             } else {
                 let len_comp = if wl > w_len { ((wl as f64) / (w_len as f64)).ln() } else { 0.0 };
-                let fbits = ((fsc - bias_scs[idx]) as f64 + len_comp) / CONST_LOG2;
+                let fbits = ((fsc - ws.bias_scs[idx]) as f64 + len_comp) / CONST_LOG2;
                 let fp = exp_surv(fbits, hmm.evparam[FTAU] as f64, hmm.evparam[FLAMBDA] as f64);
                 if fp <= opts.f3 {
-                    fwd_pass.push((idx, fsc));
+                    ws.fwd_pass.push((idx, fsc));
                 }
             }
         }
         fi += 2;
     }
-    if fi < fwd_order.len() {
-        let idx = fwd_order[fi];
-        let wl = wls[idx];
+    if fi < ws.fwd_indices.len() {
+        let idx = ws.fwd_indices[fi];
+        let wl = ws.wls[idx];
         om_m.reconfig_length(wl);
-        let fsc = forward(false, &ws.win_dsqs[idx], wl, &om_m, &mut ws.oxf);
+        let d = win_slice(&cws[idx]);
+        let fsc = forward(false, d, wl, om_m, &mut ws.oxf);
         if opts.max_mode {
-            fwd_pass.push((idx, fsc));
+            ws.fwd_pass.push((idx, fsc));
         } else {
             let len_comp = if wl > w_len { ((wl as f64) / (w_len as f64)).ln() } else { 0.0 };
-            let fbits = ((fsc - bias_scs[idx]) as f64 + len_comp) / CONST_LOG2;
+            let fbits = ((fsc - ws.bias_scs[idx]) as f64 + len_comp) / CONST_LOG2;
             let fp = exp_surv(fbits, hmm.evparam[FTAU] as f64, hmm.evparam[FLAMBDA] as f64);
             if fp <= opts.f3 {
-                fwd_pass.push((idx, fsc));
+                ws.fwd_pass.push((idx, fsc));
             }
         }
     }
 
     // Restore original deterministic candidate order before envelope extraction
-    fwd_pass.sort_by_key(|&(idx, _)| idx);
+    ws.fwd_pass.sort_by_key(|&(idx, _)| idx);
 
     // Stage 5: Envelope Extraction & Unihit Local Envelope Scoring (configured at L_cfg = W!)
-    for (idx, _fsc_pair) in fwd_pass {
+    for fpi in 0..ws.fwd_pass.len() {
+        let (idx, _fsc_pair) = ws.fwd_pass[fpi];
         let cw = &cws[idx];
-        let wl = wls[idx];
+        let wl = ws.wls[idx];
+        let d_win = win_slice(cw);
         st_out.pos_past_fwd += wl as u64;
 
+        let om_m = ws.om_m.as_mut().unwrap();
         om_m.reconfig_length(wl);
-        let fsc = forward(false, &ws.win_dsqs[idx], wl, &om_m, &mut ws.oxf);
-        let _bsc = backward(false, &ws.win_dsqs[idx], wl, &om_m, &ws.oxf, &mut ws.oxb);
+        let fsc = forward(false, d_win, wl, om_m, &mut ws.oxf);
+        let _bsc = backward(false, d_win, wl, om_m, &ws.oxf, &mut ws.oxb);
         ws.dd.grow_to(wl);
-        if domain_decoding(&om_m, &ws.oxf, &ws.oxb, &mut ws.dd.btot, &mut ws.dd.etot, &mut ws.dd.mocc).is_err() {
+        if domain_decoding(om_m, &ws.oxf, &ws.oxb, &mut ws.dd.btot, &mut ws.dd.etot, &mut ws.dd.mocc).is_err() {
             continue;
         }
 
         let rt1 = 0.25f32;
         let rt2 = 0.50f32;
-        let mut envelopes: Vec<(usize, usize)> = Vec::new();
+        ws.envelopes.clear();
         let mut i = 1usize;
         while i <= wl {
             if ws.dd.mocc[i] >= rt1 {
@@ -772,32 +812,33 @@ fn score_candidate_batch(
                             name: &batch.names[cw.seq_idx],
                             acc: None,
                             desc: Some(&batch.descs[cw.seq_idx]),
-                            dsq: &ws.win_dsqs[idx],
+                            dsq: d_win,
                             l: wl,
                         };
-                        let mut om_sub = om_m.clone();
-                        ws.dd.by_posterior_heuristics(&sq_info, &mut om_sub, gm_multi, &ws.oxf, &ws.oxb);
+                        let om_sub = ws.om_sub.get_or_insert_with(|| om_multi_tpl.clone());
+                        om_sub.reconfig_length(wl);
+                        ws.dd.by_posterior_heuristics(&sq_info, om_sub, gm_multi, &ws.oxf, &ws.oxb);
                         if !ws.dd.dcl.is_empty() {
                             for d in &ws.dd.dcl {
                                 let es = (d.ienv as usize).clamp(1, wl);
                                 let ee = (d.jenv as usize).clamp(es, wl);
-                                envelopes.push((es, ee));
+                                ws.envelopes.push((es, ee));
                             }
                             continue;
                         }
                     }
-                    envelopes.push((s, e));
+                    ws.envelopes.push((s, e));
                 }
             } else {
                 i += 1;
             }
         }
 
-        if envelopes.is_empty() {
+        if ws.envelopes.is_empty() {
             bg.set_length(wl);
             let fbits = (fsc - bg.null_one(wl)) as f64 / CONST_LOG2;
             if fbits >= 5.0 {
-                envelopes.push((1, wl));
+                ws.envelopes.push((1, wl));
             }
         }
 
@@ -805,33 +846,34 @@ fn score_candidate_batch(
         let is_minus = cw.strand_idx == 1;
         let strand_ch = if is_minus { '-' } else { '+' };
 
-        for (env_s, env_e) in envelopes {
+        for ei in 0..ws.envelopes.len() {
+            let (env_s, env_e) = ws.envelopes[ei];
             let len_e = env_e - env_s + 1;
             if len_e == 0 { continue; }
             ws.env_dsq.clear();
             ws.env_dsq.reserve(len_e + 2);
             ws.env_dsq.push(SENTINEL);
-            ws.env_dsq.extend_from_slice(&ws.win_dsqs[idx][env_s..=env_e]);
+            ws.env_dsq.extend_from_slice(&d_win[env_s..=env_e]);
             ws.env_dsq.push(SENTINEL);
 
             // Configure unihit profile & null1 at window length L_cfg = max(W, len_e)
             // (Wheeler & Eddy 2013 nhmmer exact scoring!)
             let l_cfg = w_len.max(len_e);
-            let mut om_u = om_uni_tpl.clone();
+            let om_u = ws.om_u.as_mut().unwrap();
             om_u.reconfig_length(l_cfg);
             let mut bg_e = bg_tpl.clone();
             bg_e.set_length(l_cfg);
             let null_e = bg_e.null_one(len_e);
 
-            let env_fsc = forward(true, &ws.env_dsq, len_e, &om_u, &mut ws.oxf);
-            let _env_bsc = backward(true, &ws.env_dsq, len_e, &om_u, &ws.oxf, &mut ws.oxb);
-            if decoding(&om_u, &ws.oxf, &mut ws.oxb).is_err() {
+            let env_fsc = forward(true, &ws.env_dsq, len_e, om_u, &mut ws.oxf);
+            let _env_bsc = backward(true, &ws.env_dsq, len_e, om_u, &ws.oxf, &mut ws.oxb);
+            if decoding(&*om_u, &ws.oxf, &mut ws.oxb).is_err() {
                 continue;
             }
 
-            let _oasc = optimal_accuracy(&om_u, &ws.oxb, &mut ws.oxa);
+            let _oasc = optimal_accuracy(&*om_u, &ws.oxb, &mut ws.oxa);
             ws.tr.reuse();
-            oa_trace(&om_u, &ws.oxb, &ws.oxa, &mut ws.tr);
+            oa_trace(&*om_u, &ws.oxb, &ws.oxa, &mut ws.tr);
 
             let mut has_m = false;
             let mut pp_sum = 0.0f64;
@@ -852,7 +894,7 @@ fn score_candidate_batch(
             let dombias_nats = if opts.nonull2 || opts.nobias {
                 0.0f32
             } else {
-                null2_by_expectation(&om_u, &mut ws.oxb, &mut ws.null2);
+                null2_by_expectation(&*om_u, &mut ws.oxb, &mut ws.null2);
                 let mut n2sum = 0.0f64;
                 for pos in 1..=len_e {
                     let v = ws.null2[ws.env_dsq[pos] as usize];
@@ -875,7 +917,7 @@ fn score_candidate_batch(
                 dsq: &ws.env_dsq,
                 l: len_e,
             };
-            let mut ad = alidisplay_create(&ws.tr, &om_u, gm_uni, &sq_info);
+            let mut ad = alidisplay_create(&ws.tr, &*om_u, gm_uni, &sq_info);
 
             let r_env_s = (cw.w_start - 1 + env_s) as i64;
             let r_env_e = (cw.w_start - 1 + env_e) as i64;
@@ -1020,7 +1062,7 @@ fn fmt_eval_hmmer(e: f64) -> String {
 
 fn write_nhmmer_main_header<W: Write + ?Sized>(w: &mut W, opts: &NhmmerOpts, gpu_info: Option<&str>) -> io::Result<()> {
     writeln!(w, "# nhmmer :: search a DNA model, alignment, or sequence against a DNA database")?;
-    writeln!(w, "# HMMER 3.4 (Aug 2023) [nhmmer-fast v0.1.0]; http://hmmer.org/")?;
+    writeln!(w, "# HMMER 3.4 (Aug 2023) [nhmmer-fast v0.2.0]; http://hmmer.org/")?;
     writeln!(w, "# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -")?;
     writeln!(w, "# query file:                      {}", opts.query_path)?;
     writeln!(w, "# target sequence database:        {}", opts.target_path)?;
@@ -1470,7 +1512,8 @@ pub fn run_nhmmer(args: &[String]) -> Result<(), String> {
                                 let dst = sbuf_ptr as *mut u8;
                                 unsafe {
                                     for r in c0..c1 {
-                                        *dst.add(dst_off + 1 + r) = nt_comp(*src.get_unchecked(l - r));
+                                        let b = *src.get_unchecked(l - r);
+                                        *dst.add(dst_off + 1 + r) = if (b as usize) < NT_KP { *NT_COMP.get_unchecked(b as usize) } else { 15 };
                                     }
                                 }
                             });
@@ -1847,7 +1890,7 @@ pub fn run_nhmmer(args: &[String]) -> Result<(), String> {
     writeln!(main_out, "[ok]").ok();
     main_out.flush().ok();
     if let Some(mut tw) = tbl_out {
-        writeln!(tw, "#\n# Program:         nhmmer\n# Version:         3.4 (nhmmer-fast v0.1.0)\n# [ok]").ok();
+        writeln!(tw, "#\n# Program:         nhmmer\n# Version:         3.4 (nhmmer-fast v0.2.0)\n# [ok]").ok();
         tw.flush().ok();
     }
     if let Some(mut dw) = dfam_out { dw.flush().ok(); }

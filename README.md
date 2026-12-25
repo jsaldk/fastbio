@@ -809,7 +809,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/nhmmer-fast/README.md">nhmmer-fast</a></b><br><sub>HMMER 3.4 (<code>nhmmer</code>/<code>hmmbuild</code>/<code>hmmalign</code>) · <a href="https://github.com/EddyRivasLab/hmmer">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btt403">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-3-3-10-6x.svg" alt="3.3-10.6x"><br><sub>10.55× <code>hmmalign</code> DNA · 5.79× prot · 5.10× <code>hmmbuild</code> 1t · 3.33× <code>nhmmer</code> (16t)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-3-3-10-6x.svg" alt="3.3-10.6x"><br><sub>10.55× <code>hmmalign</code> DNA · 5.79× prot · 5.10× <code>hmmbuild</code> 1t · 3.33× <code>nhmmer</code> (16t) · v0.2.0: 1.21× 5-FASTA (16t) · 1.10× <code>hmmbuild</code> (8t) vs v0.1.0</sub></td>
       <td><sub>1.16s → <b>0.11s</b> (<code>hmmalign</code>) · 6.19s → <b>1.86s</b> (<code>nhmmer</code>)</sub></td>
       <td><sub>70–190M RAM (bidir <code>.hmm</code>, 0 VRAM)</sub></td>
       <td><sub>100% recall (r=0.9998) · 2,000/2,000 exact cols</sub></td>

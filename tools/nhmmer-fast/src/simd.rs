@@ -2,13 +2,14 @@
 //!
 //! No `-C target-cpu=native` is ever used: the binary runs on any x86-64 node.
 
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
 pub enum Isa {
-    Portable,
-    Avx2,
-    Avx512,
+    Portable = 1,
+    Avx2 = 2,
+    Avx512 = 3,
 }
 
 impl Isa {
@@ -21,22 +22,35 @@ impl Isa {
     }
 }
 
+static CACHED_ISA: AtomicU8 = AtomicU8::new(0);
+
+#[inline(always)]
 pub fn detect() -> Isa {
-    static D: OnceLock<Isa> = OnceLock::new();
-    *D.get_or_init(|| {
-        if let Ok(v) = std::env::var("NHMMER_FAST_ISA") {
-            let want = match v.as_str() {
-                "avx512" => Isa::Avx512,
-                "avx2" => Isa::Avx2,
-                "portable" | "sse2" | "scalar" => Isa::Portable,
-                other => panic!("NHMMER_FAST_ISA={other}: expected avx512|avx2|portable"),
-            };
-            let have = hw();
-            assert!(want <= have, "NHMMER_FAST_ISA={v} requested but CPU only supports {}", have.name());
-            return want;
-        }
+    match CACHED_ISA.load(Ordering::Relaxed) {
+        1 => Isa::Portable,
+        2 => Isa::Avx2,
+        3 => Isa::Avx512,
+        _ => detect_slow(),
+    }
+}
+
+#[cold]
+fn detect_slow() -> Isa {
+    let isa = if let Ok(v) = std::env::var("NHMMER_FAST_ISA") {
+        let want = match v.as_str() {
+            "avx512" => Isa::Avx512,
+            "avx2" => Isa::Avx2,
+            "portable" | "sse2" | "scalar" => Isa::Portable,
+            other => panic!("NHMMER_FAST_ISA={other}: expected avx512|avx2|portable"),
+        };
+        let have = hw();
+        assert!(want <= have, "NHMMER_FAST_ISA={v} requested but CPU only supports {}", have.name());
+        want
+    } else {
         hw()
-    })
+    };
+    CACHED_ISA.store(isa as u8, Ordering::Relaxed);
+    isa
 }
 
 fn hw() -> Isa {

@@ -108,13 +108,12 @@ fn align_one_cpu(
     dsq: &[u8],
     l: usize,
     alph: Alphabet,
-    om_template: &FbProfile,
+    om: &mut FbProfile,
     oxf: &mut Omx,
     oxb: &mut Omx,
     oxa: &mut Omx,
     tr: &mut Trace,
 ) -> AlignedSeq {
-    let mut om = om_template.clone();
     if l == 0 {
         return AlignedSeq {
             name: name.to_string(),
@@ -131,12 +130,12 @@ fn align_one_cpu(
         };
     }
     om.reconfig_length(l);
-    let _fsc = forward(true, dsq, l, &om, oxf);
-    let _bsc = backward(true, dsq, l, &om, oxf, oxb);
-    let _ = decoding(&om, oxf, oxb);
-    let _oasc = optimal_accuracy(&om, oxb, oxa);
+    let _fsc = forward(true, dsq, l, om, oxf);
+    let _bsc = backward(true, dsq, l, om, oxf, oxb);
+    let _ = decoding(om, oxf, oxb);
+    let _oasc = optimal_accuracy(om, oxb, oxa);
     tr.reuse();
-    oa_trace(&om, oxb, oxa, tr);
+    oa_trace(om, oxb, oxa, tr);
     trace_to_aligned(name, desc, dsq, alph, om.m, tr)
 }
 
@@ -347,7 +346,7 @@ fn assemble_msa(aligned: &[AlignedSeq], m: usize, trim: bool) -> Msa {
 
 fn print_help() {
     println!(
-"# hmmalign :: align sequences to a profile HMM (nhmmer-fast v0.1.0)
+"# hmmalign :: align sequences to a profile HMM (nhmmer-fast v0.2.0)
 # Clean-room pure-Rust AVX-512/AVX2 SIMD + optional CUDA 13/12 drop-in for HMMER 3.4
 # - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 Usage: hmmalign [-options] <hmmfile> <seqfile>
@@ -543,6 +542,7 @@ pub fn run_hmmalign(args: &[String]) -> Result<(), String> {
     // Fill all remaining sequences on CPU (100% of sequences in default --device cpu mode!)
     let todo: Vec<usize> = (0..nseq).filter(|&idx| aligned[idx].is_none()).collect();
     if !todo.is_empty() {
+        const BATCH: usize = 16;
         let workers = cpu.min(todo.len()).max(1);
         let next_idx = AtomicUsize::new(0);
         let out_mu = Mutex::new(&mut aligned);
@@ -550,27 +550,36 @@ pub fn run_hmmalign(args: &[String]) -> Result<(), String> {
             for _ in 0..workers {
                 sc.spawn(|| {
                     hmmer_fp_init();
+                    let mut om_w = om.clone();
                     let mut oxf = Omx::default();
                     let mut oxb = Omx::default();
                     let mut oxa = Omx::default();
                     let mut tr = Trace::default();
+                    let mut local: Vec<(usize, AlignedSeq)> = Vec::with_capacity(BATCH);
                     loop {
-                        let ti = next_idx.fetch_add(1, Ordering::Relaxed);
-                        if ti >= todo.len() { break; }
-                        let si = todo[ti];
-                        let al = align_one_cpu(
-                            &batch.names[si],
-                            &batch.descs[si],
-                            batch.dsq(si),
-                            batch.len[si],
-                            alph,
-                            &om,
-                            &mut oxf,
-                            &mut oxb,
-                            &mut oxa,
-                            &mut tr,
-                        );
-                        out_mu.lock().unwrap()[si] = Some(al);
+                        let start = next_idx.fetch_add(BATCH, Ordering::Relaxed);
+                        if start >= todo.len() { break; }
+                        let end = (start + BATCH).min(todo.len());
+                        local.clear();
+                        for &si in &todo[start..end] {
+                            let al = align_one_cpu(
+                                &batch.names[si],
+                                &batch.descs[si],
+                                batch.dsq(si),
+                                batch.len[si],
+                                alph,
+                                &mut om_w,
+                                &mut oxf,
+                                &mut oxb,
+                                &mut oxa,
+                                &mut tr,
+                            );
+                            local.push((si, al));
+                        }
+                        let mut guard = out_mu.lock().unwrap();
+                        for (si, al) in local.drain(..) {
+                            guard[si] = Some(al);
+                        }
                     }
                 });
             }

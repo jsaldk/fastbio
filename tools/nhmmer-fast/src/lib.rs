@@ -1,3 +1,31 @@
+#![allow(
+    clippy::absurd_extreme_comparisons,
+    clippy::approx_constant,
+    clippy::assign_op_pattern,
+    clippy::collapsible_if,
+    clippy::derivable_impls,
+    clippy::excessive_precision,
+    clippy::field_reassign_with_default,
+    clippy::if_same_then_else,
+    clippy::int_plus_one,
+    clippy::large_enum_variant,
+    clippy::manual_clamp,
+    clippy::manual_div_ceil,
+    clippy::manual_flatten,
+    clippy::manual_range_contains,
+    clippy::manual_slice_fill,
+    clippy::missing_safety_doc,
+    clippy::needless_borrow,
+    clippy::needless_range_loop,
+    clippy::neg_cmp_op_on_partial_ord,
+    clippy::neg_multiply,
+    clippy::same_item_push,
+    clippy::should_implement_trait,
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::uninit_vec
+)]
+
 pub mod alidisplay;
 pub mod alphabet;
 pub mod bg;

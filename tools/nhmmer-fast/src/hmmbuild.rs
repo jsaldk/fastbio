@@ -889,7 +889,7 @@ pub fn build_hmm_from_msa(
 
 fn print_help() {
     println!(
-"# hmmbuild :: profile HMM construction from multiple sequence alignments (nhmmer-fast v0.1.0)
+"# hmmbuild :: profile HMM construction from multiple sequence alignments (nhmmer-fast v0.2.0)
 # Clean-room pure-Rust AVX-512/AVX2 SIMD drop-in for HMMER 3.4
 # - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 Usage: hmmbuild [-options] <hmmfile_out> <msafile>
@@ -1092,7 +1092,7 @@ pub fn run_hmmbuild(args: &[String]) -> Result<(), String> {
         None => Box::new(BufWriter::new(io::stdout())),
     };
     writeln!(sum_out, "# hmmbuild :: profile HMM construction from multiple sequence alignments").ok();
-    writeln!(sum_out, "# HMMER 3.4 (Aug 2023) [nhmmer-fast v0.1.0]; http://hmmer.org/").ok();
+    writeln!(sum_out, "# HMMER 3.4 (Aug 2023) [nhmmer-fast v0.2.0]; http://hmmer.org/").ok();
     writeln!(sum_out, "# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -").ok();
     writeln!(sum_out, "# input alignment file:             {msa_in}").ok();
     writeln!(sum_out, "# output HMM file:                  {hmm_out}").ok();

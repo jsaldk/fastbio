@@ -10,7 +10,39 @@
 
 ---
 
-`nhmmer-fast` is a clean-room, `std`-only Rust + AVX-512/AVX2 SIMD + optional dual CUDA 13 / CUDA 12 (`dlopen`) multi-call drop-in acceleration of HMMER 3.4 **`nhmmer`**, **`hmmbuild`**, and **`hmmalign`**.
+`nhmmer-fast` v0.2.0 is a clean-room, `std`-only Rust + AVX-512/AVX2 SIMD + optional dual CUDA 13 / CUDA 12 (`dlopen`) multi-call drop-in acceleration of HMMER 3.4 **`nhmmer`**, **`hmmbuild`**, and **`hmmalign`**.
+
+## What's New in v0.2.0
+
+- **Zero-copy candidate window slicing:** `score_candidate_batch` slices candidate windows directly out of the unified strand buffer instead of copying every candidate window with synthetic sentinels.
+- **AVX2 `lo16` Viterbi emission fast-path:** `vit_batch` skips the upper-16 `vpshufb`/`vbroadcasti128` lookup pair whenever all active lanes in a row hold codes `< 16` (almost all DNA/RNA rows), and caches per-lane sequence pointers outside the model loop.
+- **Hoisted per-worker scratch & profile reuse:** `nhmmer` reuses `FbProfile` instances and batch scratch buffers across chunks/envelopes instead of cloning per batch; `hmmalign` hoists `FbProfile` outside the worker loop and batches work claiming.
+- **Atomic ISA dispatch cache:** `simd::detect()` uses a relaxed `AtomicU8` fast path instead of `OnceLock`.
+- **Branchless Crick reverse-complement:** replaces per-base bounds-checked helper calls with direct table lookup.
+- **Hygiene & strict lint:** path-remapped release build (0 leaked build paths), 0 aligned ZMM user-buffer ops, `cargo clippy --all-targets -- -D warnings` clean.
+
+## v0.1.0 -> v0.2.0 CPU Benchmarks
+
+Measured on a shared 128-vCPU AVX2 host (AMD EPYC 7452, median of 3 runs, `--device cpu`, 0 MiB VRAM) with 100% byte-exact `.tbl` parity against v0.1.0 (`portable == avx2 == 1t == 8t == 16t`, `sha256=61de68e450613413`):
+
+```text
+Workload                        Threads  v0.1.0 (Peak RSS)      v0.2.0 (Peak RSS)      Speedup
+------------------------------  -------  ---------------------  ---------------------  -------
+nhmmer 40-HMM x 20 Mbp genome    1t      6.62 s  ( 66.8 MiB)    6.28 s  ( 65.8 MiB)    1.05x
+nhmmer 40-HMM x 20 Mbp genome    8t      1.10 s  ( 76.3 MiB)    1.08 s  ( 79.3 MiB)    1.02x
+nhmmer 40-HMM x 20 Mbp genome   16t      0.76 s  (101.4 MiB)    0.74 s  ( 98.3 MiB)    1.03x
+nhmmer 5-FASTA x 20 Mbp genome   1t      0.60 s  ( 56.0 MiB)    0.60 s  ( 56.0 MiB)    1.00x
+nhmmer 5-FASTA x 20 Mbp genome   8t      0.21 s  ( 55.6 MiB)    0.20 s  ( 54.8 MiB)    1.05x
+nhmmer 5-FASTA x 20 Mbp genome  16t      0.23 s  ( 57.6 MiB)    0.19 s  ( 55.6 MiB)    1.21x
+hmmalign 2,000 Protein seqs      1t      0.25 s  ( 16.0 MiB)    0.23 s  ( 16.0 MiB)    1.09x
+hmmalign 2,000 Protein seqs      8t      0.05 s  ( 17.0 MiB)    0.05 s  ( 18.0 MiB)    1.00x
+hmmalign 2,000 Protein seqs     16t      0.04 s  ( 19.0 MiB)    0.04 s  ( 19.0 MiB)    1.00x
+hmmbuild 200 DNA MSAs            1t      1.28 s  (  9.0 MiB)    1.27 s  (  9.0 MiB)    1.01x
+hmmbuild 200 DNA MSAs            8t      0.23 s  (  5.0 MiB)    0.21 s  (  5.0 MiB)    1.10x
+hmmbuild 100 Protein MSAs        1t      0.95 s  (  7.0 MiB)    0.93 s  (  7.0 MiB)    1.02x
+```
+
+Per-model single-thread profiling showed the `post` stage (Viterbi + bias + Forward/Backward + OA alignment) improved by 10–13% across models (e.g., `M=179`: `0.132 s -> 0.118 s`; `M=128`: `0.089 s -> 0.080 s`; `M=60`: `0.064 s -> 0.057 s`), with zero `ssv` regression.
 
 ## Key Properties
 

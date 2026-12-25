@@ -1,4 +1,4 @@
-//! Multi-call entry point for `nhmmer-fast` v0.1.0:
+//! Multi-call entry point for `nhmmer-fast` v0.2.0:
 //! Dispatches by `argv[0]` basename (`nhmmer`, `nhmmer-fast`, `hmmbuild`, `hmmbuild-fast`,
 //! `hmmalign`, `hmmalign-fast`) or explicit subcommand (`nhmmer-fast nhmmer|hmmbuild|hmmalign ...`).
 
@@ -8,7 +8,7 @@ use std::process::ExitCode;
 
 fn print_root_help() {
     println!(
-"nhmmer-fast v0.1.0 — Clean-room pure-Rust AVX-512/AVX2 SIMD + optional dual CUDA 13/12
+"nhmmer-fast v0.2.0 — Clean-room pure-Rust AVX-512/AVX2 SIMD + optional dual CUDA 13/12
 drop-in acceleration of HMMER 3.4 nhmmer, hmmbuild, and hmmalign (BSD-3-Clause).
 
 Usage:
@@ -43,7 +43,7 @@ fn main() -> ExitCode {
             "hmmbuild" => ("hmmbuild", &raw[2..]),
             "hmmalign" => ("hmmalign", &raw[2..]),
             "--version" | "-V" => {
-                println!("nhmmer-fast 0.1.0 (HMMER 3.4 clean-room drop-in; ISA={})", simd::detect().name());
+                println!("nhmmer-fast 0.2.0 (HMMER 3.4 clean-room drop-in; ISA={})", simd::detect().name());
                 return ExitCode::SUCCESS;
             }
             _ => ("nhmmer", &raw[1..]),

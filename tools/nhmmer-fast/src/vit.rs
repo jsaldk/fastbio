@@ -204,8 +204,17 @@ pub trait VI16: Copy {
     unsafe fn from_arr(a: &[i16]) -> Self;
     /// Per-row lookup state built from lane residues.
     type Idx: Copy;
+    const HAS_LO16_FAST: bool = false;
     unsafe fn make_idx(res: &[u8]) -> Self::Idx;
     unsafe fn lookup(vp: &VitProfile, k: usize, idx: Self::Idx) -> Self;
+    #[inline(always)]
+    unsafe fn make_idx_lo16(res: &[u8]) -> Self::Idx {
+        Self::make_idx(res)
+    }
+    #[inline(always)]
+    unsafe fn lookup_lo16(vp: &VitProfile, k: usize, idx: Self::Idx) -> Self {
+        Self::lookup(vp, k, idx)
+    }
     type ResetMask: Copy;
     unsafe fn make_reset_mask(mask: u64) -> Self::ResetMask;
     /// Replace lanes set in `mask` (bit per lane) with -32768.
@@ -297,6 +306,7 @@ pub mod x86 {
 
     impl VI16 for W2 {
         const W: usize = 16;
+        const HAS_LO16_FAST: bool = true;
         type Idx = [__m256i; 4];
         #[inline(always)]
         unsafe fn splat(v: i16) -> Self {
@@ -347,6 +357,23 @@ pub mod x86 {
             ]
         }
         #[inline(always)]
+        unsafe fn make_idx_lo16(res: &[u8]) -> [__m256i; 4] {
+            let mut lo0 = [0x80u8; 32];
+            let mut hi0 = [0x80u8; 32];
+            for l in 0..16 {
+                let r = *res.get_unchecked(l);
+                lo0[2 * l] = r;
+                hi0[2 * l + 1] = r;
+            }
+            let z = _mm256_setzero_si256();
+            [
+                _mm256_loadu_si256(lo0.as_ptr() as *const __m256i),
+                z,
+                _mm256_loadu_si256(hi0.as_ptr() as *const __m256i),
+                z,
+            ]
+        }
+        #[inline(always)]
         unsafe fn lookup(vp: &VitProfile, k: usize, idx: [__m256i; 4]) -> Self {
             let t = &vp.node2.get_unchecked(k).em16;
             let a = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_loadu_si128(t[0].as_ptr() as *const __m128i)), idx[0]);
@@ -354,6 +381,13 @@ pub mod x86 {
             let c = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_loadu_si128(t[2].as_ptr() as *const __m128i)), idx[2]);
             let d = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_loadu_si128(t[3].as_ptr() as *const __m128i)), idx[3]);
             W2(_mm256_or_si256(_mm256_or_si256(a, b), _mm256_or_si256(c, d)))
+        }
+        #[inline(always)]
+        unsafe fn lookup_lo16(vp: &VitProfile, k: usize, idx: [__m256i; 4]) -> Self {
+            let t = &vp.node2.get_unchecked(k).em16;
+            let a = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_loadu_si128(t[0].as_ptr() as *const __m128i)), idx[0]);
+            let c = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_loadu_si128(t[2].as_ptr() as *const __m128i)), idx[2]);
+            W2(_mm256_or_si256(a, c))
         }
         type ResetMask = __m256i;
         #[inline(always)]
@@ -451,6 +485,8 @@ unsafe fn vit_batch_kernel<V: VI16>(vp: &VitProfile, targets: &[Target], out: &m
     }
 
     let mut lane_t = [usize::MAX; MAXW]; // original target index per lane
+    let mut lane_ptr = [std::ptr::null::<u8>(); MAXW];
+    let mut lane_len = [0usize; MAXW];
     let mut lane_i = [0usize; MAXW]; // next row (1-based) per lane
     let mut xb = [0i16; MAXW];
     let mut xj = [NEG; MAXW];
@@ -466,6 +502,8 @@ unsafe fn vit_batch_kernel<V: VI16>(vp: &VitProfile, targets: &[Target], out: &m
             let ti = ord[next];
             let t = &targets[ti];
             lane_t[l] = ti;
+            lane_ptr[l] = t.dsq.as_ptr();
+            lane_len[l] = t.l;
             lane_i[l] = 1;
             mv[l] = vp.move_w(t.l);
             xb[l] = (BASE_W as i32 + mv[l] as i32) as i16;
@@ -495,32 +533,56 @@ unsafe fn vit_batch_kernel<V: VI16>(vp: &VitProfile, targets: &[Target], out: &m
             }
             reset_mask = 0;
         }
+        let mut r_or = 0u8;
         for l in 0..w {
-            res[l] = if lane_t[l] != usize::MAX { *targets[lane_t[l]].dsq.get_unchecked(lane_i[l]) } else { 0 };
+            let r = if lane_t[l] != usize::MAX { *lane_ptr[l].add(lane_i[l]) } else { 0 };
+            res[l] = r;
+            r_or |= r;
         }
-        let idx = V::make_idx(&res[..w]);
         let xbv = V::from_arr(&xb[..w]);
         let mut xev = neg;
         let mut mp = neg;
         let mut ip = neg;
         let mut dp = neg;
         let mut dcur = neg;
-        for k in 1..=m {
-            let t = if V::W == 16 { vp.node2.get_unchecked(k).trans2.as_ptr() } else { vp.trans2.get_unchecked(k).as_ptr() };
-            let mut sv = V::adds(xbv, V::splat2(t));
-            sv = V::max(sv, V::adds(mp, V::splat2(t.add(1))));
-            sv = V::max(sv, V::adds(ip, V::splat2(t.add(2))));
-            sv = V::max(sv, V::adds(dp, V::splat2(t.add(3))));
-            sv = V::adds(sv, V::lookup(vp, k, idx));
-            xev = V::max(xev, sv);
-            let cell = rows.get_unchecked_mut(k);
-            mp = cell[0];
-            ip = cell[1];
-            dp = cell[2];
-            cell[1] = V::max(V::adds(mp, V::splat2(t.add(5))), V::adds(ip, V::splat2(t.add(6))));
-            cell[0] = sv;
-            cell[2] = dcur;
-            dcur = V::max(V::adds(sv, V::splat2(t.add(4))), V::adds(dcur, V::splat2(t.add(7))));
+        if V::HAS_LO16_FAST && r_or < 16 {
+            let idx = V::make_idx_lo16(&res[..w]);
+            for k in 1..=m {
+                let t = if V::W == 16 { vp.node2.get_unchecked(k).trans2.as_ptr() } else { vp.trans2.get_unchecked(k).as_ptr() };
+                let mut sv = V::adds(xbv, V::splat2(t));
+                sv = V::max(sv, V::adds(mp, V::splat2(t.add(1))));
+                sv = V::max(sv, V::adds(ip, V::splat2(t.add(2))));
+                sv = V::max(sv, V::adds(dp, V::splat2(t.add(3))));
+                sv = V::adds(sv, V::lookup_lo16(vp, k, idx));
+                xev = V::max(xev, sv);
+                let cell = rows.get_unchecked_mut(k);
+                mp = cell[0];
+                ip = cell[1];
+                dp = cell[2];
+                cell[1] = V::max(V::adds(mp, V::splat2(t.add(5))), V::adds(ip, V::splat2(t.add(6))));
+                cell[0] = sv;
+                cell[2] = dcur;
+                dcur = V::max(V::adds(sv, V::splat2(t.add(4))), V::adds(dcur, V::splat2(t.add(7))));
+            }
+        } else {
+            let idx = V::make_idx(&res[..w]);
+            for k in 1..=m {
+                let t = if V::W == 16 { vp.node2.get_unchecked(k).trans2.as_ptr() } else { vp.trans2.get_unchecked(k).as_ptr() };
+                let mut sv = V::adds(xbv, V::splat2(t));
+                sv = V::max(sv, V::adds(mp, V::splat2(t.add(1))));
+                sv = V::max(sv, V::adds(ip, V::splat2(t.add(2))));
+                sv = V::max(sv, V::adds(dp, V::splat2(t.add(3))));
+                sv = V::adds(sv, V::lookup(vp, k, idx));
+                xev = V::max(xev, sv);
+                let cell = rows.get_unchecked_mut(k);
+                mp = cell[0];
+                ip = cell[1];
+                dp = cell[2];
+                cell[1] = V::max(V::adds(mp, V::splat2(t.add(5))), V::adds(ip, V::splat2(t.add(6))));
+                cell[0] = sv;
+                cell[2] = dcur;
+                dcur = V::max(V::adds(sv, V::splat2(t.add(4))), V::adds(dcur, V::splat2(t.add(7))));
+            }
         }
         V::to_arr(xev, &mut xe_arr[..w]);
         for l in 0..w {
@@ -535,7 +597,7 @@ unsafe fn vit_batch_kernel<V: VI16>(vp: &VitProfile, targets: &[Target], out: &m
             xc[l] = (xc[l] as i32).max(xe as i32 + vp.e_move as i32) as i16;
             xj[l] = (xj[l] as i32).max(xe as i32 + vp.e_loop as i32) as i16;
             xb[l] = (xj[l] as i32 + mv[l] as i32).max(BASE_W as i32 + mv[l] as i32) as i16;
-            if lane_i[l] == targets[ti].l {
+            if lane_i[l] == lane_len[l] {
                 out[ti] = if ovf[l] { f32::INFINITY } else { vp.finish(xc[l], mv[l]) };
                 active -= 1;
                 lane_t[l] = usize::MAX;
@@ -546,6 +608,8 @@ unsafe fn vit_batch_kernel<V: VI16>(vp: &VitProfile, targets: &[Target], out: &m
                         panic!("vit_batch: zero-length target must be filtered by caller");
                     }
                     lane_t[l] = nti;
+                    lane_ptr[l] = t.dsq.as_ptr();
+                    lane_len[l] = t.l;
                     lane_i[l] = 1;
                     mv[l] = vp.move_w(t.l);
                     xb[l] = (BASE_W as i32 + mv[l] as i32) as i16;
