@@ -9,7 +9,7 @@ use crate::ffi::{self, Workspace};
 use crate::output::Hit;
 use crate::search::Job;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -119,7 +119,7 @@ fn no_device_reason() -> Option<String> {
     None
 }
 
-fn open_one(path: &PathBuf) -> Result<Lib, String> {
+fn open_one(path: &Path) -> Result<Lib, String> {
     let c = CString::new(path.to_string_lossy().as_bytes()).unwrap();
     let h = unsafe { dlopen(c.as_ptr(), RTLD_NOW) };
     if h.is_null() {
@@ -139,7 +139,7 @@ fn open_one(path: &PathBuf) -> Result<Lib, String> {
         if n <= 0 {
             return Err(s);
         }
-        Ok(Lib { info: s, path: path.clone(), run, err })
+        Ok(Lib { info: s, path: path.to_path_buf(), run, err })
     }
 }
 
@@ -248,7 +248,7 @@ pub fn run(job: &Job, verbose: u32) -> Result<Vec<Vec<Hit>>, String> {
         kernel_s += res.kernel_ms / 1000.0;
         peak_dev = peak_dev.max(res.dev_bytes);
         if verbose >= 3 {
-            let bl = batch.iter().map(|p| lmax(p)).max().unwrap_or(0);
+            let bl = batch.iter().map(&lmax).max().unwrap_or(0);
             eprintln!("lolalign-fast: GPU batch {} pairs={} maxlen={} kernel={:.3}s warps={} workspace={:.0} MiB",
                       bi, batch.len(), bl, res.kernel_ms / 1000.0, res.slots, res.ws_bytes as f64 / 1048576.0);
         }

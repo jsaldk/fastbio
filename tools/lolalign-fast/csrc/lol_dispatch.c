@@ -1,5 +1,6 @@
 /* Runtime CPU dispatch: AVX-512 -> AVX2+FMA -> scalar. Override with LOLALIGN_ISA=scalar|avx2|avx512. */
 #include "lol_core.h"
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -32,7 +33,7 @@ typedef struct {
 #define VT(sfx) {lol_ws_new_##sfx, lol_ws_free_##sfx, lol_set_query_##sfx, lol_align_##sfx, \
                  lol_identity_##sfx, lol_isa_level_##sfx, lol_get_stats_##sfx, lol_post_##sfx}
 static const lol_vtable VT_SCALAR = VT(scalar), VT_AVX2 = VT(avx2), VT_AVX512 = VT(avx512);
-static const lol_vtable *vt;
+static _Atomic(const lol_vtable *) vt = NULL;
 
 static int cpu_avx512(void) {
     return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl") &&
@@ -57,23 +58,28 @@ static const lol_vtable *pick(void) {
 
 /* Returns the selected level, or -1 if LOLALIGN_ISA requested an unknown/unsupported level. */
 int lol_init(void) {
-    if (!vt) vt = pick();
-    return vt ? vt->isa() : -1;
+    const lol_vtable *v = atomic_load_explicit(&vt, memory_order_acquire);
+    if (!v) {
+        v = pick();
+        atomic_store_explicit(&vt, v, memory_order_release);
+    }
+    return v ? v->isa() : -1;
 }
-lol_ws *lol_ws_new(int n) { return vt->ws_new(n); }
-void lol_ws_free(lol_ws *w) { vt->ws_free(w); }
-float lol_set_query(lol_ws *w, const lol_chain *q, int md) { return vt->set_query(w, q, md); }
-void lol_align(lol_ws *w, const lol_chain *t, int md, lol_result *r, char *c) { vt->align(w, t, md, r, c); }
-void lol_identity(const lol_chain *q, lol_result *r, char *c) { vt->identity(q, r, c); }
+static inline const lol_vtable *get_vt(void) { return atomic_load_explicit(&vt, memory_order_acquire); }
+lol_ws *lol_ws_new(int n) { return get_vt()->ws_new(n); }
+void lol_ws_free(lol_ws *w) { get_vt()->ws_free(w); }
+float lol_set_query(lol_ws *w, const lol_chain *q, int md) { return get_vt()->set_query(w, q, md); }
+void lol_align(lol_ws *w, const lol_chain *t, int md, lol_result *r, char *c) { get_vt()->align(w, t, md, r, c); }
+void lol_identity(const lol_chain *q, lol_result *r, char *c) { get_vt()->identity(q, r, c); }
 void lol_threedi_fma(int, const double *, const double *, const double *, double *, uint8_t *);
 void lol_threedi_nofma(int, const double *, const double *, const double *, double *, uint8_t *);
 void lol_threedi(int len, const double *ca, const double *n, const double *c, double *cb, uint8_t *s) {
-    if (vt != &VT_SCALAR) lol_threedi_fma(len, ca, n, c, cb, s);
+    if (get_vt() != &VT_SCALAR) lol_threedi_fma(len, ca, n, c, cb, s);
     else lol_threedi_nofma(len, ca, n, c, cb, s);
 }
-int lol_isa_level(void) { return vt->isa(); }
-void lol_get_stats(lol_ws *w, lol_stats *s) { vt->stats(w, s); }
+int lol_isa_level(void) { return get_vt()->isa(); }
+void lol_get_stats(lol_ws *w, lol_stats *s) { get_vt()->stats(w, s); }
 void lol_post(lol_ws *w, const lol_chain *t, int md, const uint8_t *aqb, const uint8_t *atb, int al, float maxLol,
               float maxAA3Di, float normSelf, lol_result *r, char *c) {
-    vt->post(w, t, md, aqb, atb, al, maxLol, maxAA3Di, normSelf, r, c);
+    get_vt()->post(w, t, md, aqb, atb, al, maxLol, maxAA3Di, normSelf, r, c);
 }

@@ -134,7 +134,7 @@ fn parse_f64(s: &str) -> f64 {
     s.trim().parse::<f64>().unwrap_or(f64::NAN)
 }
 
-fn find_or_add_model<'a>(models: &'a mut Vec<Model>, name: &str) -> usize {
+fn find_or_add_model(models: &mut Vec<Model>, name: &str) -> usize {
     if let Some(i) = models.iter().position(|m| m.name == name) {
         return i;
     }

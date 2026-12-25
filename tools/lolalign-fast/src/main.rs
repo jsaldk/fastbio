@@ -142,8 +142,8 @@ fn load_set(path: &Path, threads: usize) -> Vec<prep::Prepared> {
     if !path.exists() { die(&format!("{}: no such file or directory", path.display())); }
     let files = structure::collect_inputs(path);
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let slots: Vec<std::sync::Mutex<Option<Result<Vec<prep::Prepared>, String>>>> =
-        files.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    type LoadSlot = std::sync::Mutex<Option<Result<Vec<prep::Prepared>, String>>>;
+    let slots: Vec<LoadSlot> = files.iter().map(|_| std::sync::Mutex::new(None)).collect();
     std::thread::scope(|s| {
         for _ in 0..threads.min(files.len()).max(1) {
             s.spawn(|| loop {

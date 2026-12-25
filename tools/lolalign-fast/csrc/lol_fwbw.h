@@ -63,6 +63,12 @@ static inline void fb_first_exp(float *bc0, float *zei0, float *bp0, float *ze0,
     *bc0 = v[0]; *zei0 = v[1]; *bp0 = v[2]; *ze0 = v[3]; *zf0 = v[4];
 }
 
+static inline int is_exact_pow2(float x) {
+    uint32_t u;
+    memcpy(&u, &x, 4);
+    return (u & 0x007FFFFFu) == 0 && x > 0.0f && isfinite(x);
+}
+
 /* rows [g0,g1) x cols [g2,g3) of the input matrix divided by the temperature, plus their exponentials */
 static void fb_init_scores(fwbw *f, const float *in, int ild, const int *g) {
     f->rows = g[1] - g[0];
@@ -70,21 +76,52 @@ static void fb_init_scores(fwbw *f, const float *in, int ild, const int *g) {
     f->colpad = ((f->cols + FB_VS - 1) / FB_VS) * FB_VS;
     f->blocks = f->cols / FB_BLK + (f->cols % FB_BLK != 0);
     const float T = f->temperature;
+    const int use_inv = is_exact_pow2(T);
+    const float invT = use_inv ? (1.0f / T) : 0.0f;
     const int C = f->cols, CP = f->colpad, CE = (C / FB_VS) * FB_VS;
     const v8 vT = vset(T);
+    const v8 vInvT = vset(invT);
+#if defined(__AVX512F__)
+    const int CE16 = (C / 16) * 16;
+    const v16 vT16 = vset16(T);
+    const v16 vInvT16 = vset16(invT);
+#endif
     for (int i = 0; i < f->rows; i++) {
         const float *src = in + (size_t)(i + g[0]) * ild + g[2];
         float *dst = f->sf + (size_t)i * f->ld;
         float *ex = f->ex + (size_t)i * f->ld;
         int j = 0;
-        for (; j < CE; j += FB_VS) {
-            v8 v = vld(src + j) / vT;
-            vst(dst + j, v);
-            vst(ex + j, vexp(v));
+#if defined(__AVX512F__)
+        if (use_inv) {
+            for (; j < CE16; j += 16) {
+                v16 v = vld16(src + j) * vInvT16;
+                vst16(dst + j, v);
+                vst16(ex + j, vexp16(v));
+            }
+        } else {
+            for (; j < CE16; j += 16) {
+                v16 v = vld16(src + j) / vT16;
+                vst16(dst + j, v);
+                vst16(ex + j, vexp16(v));
+            }
+        }
+#endif
+        if (use_inv) {
+            for (; j < CE; j += FB_VS) {
+                v8 v = vld(src + j) * vInvT;
+                vst(dst + j, v);
+                vst(ex + j, vexp(v));
+            }
+        } else {
+            for (; j < CE; j += FB_VS) {
+                v8 v = vld(src + j) / vT;
+                vst(dst + j, v);
+                vst(ex + j, vexp(v));
+            }
         }
         if (j < CP) {
             v8 v = vset(FB_MINEXP);
-            for (int k = 0; j + k < C; k++) v[k] = src[j + k] / T;
+            for (int k = 0; j + k < C; k++) v[k] = use_inv ? (src[j + k] * invT) : (src[j + k] / T);
             vst(dst + j, v);
             vst(ex + j, vexp(v));
         }
@@ -147,6 +184,37 @@ static inline void fb_row(fwbw *f, fbch *c, int d, int i, const fbch *zin) {
     const float cur = c->cur + logzm;
     const v8 vCur = vset(cur);
     for (int k = 0; k < nck; k++) zc[k] = zc[k] / vZmMax;
+#if defined(__AVX512F__)
+    if (nck == 2) {
+        v16 l16 = vlog16(vcat(zc[0], zc[1])) + vset16(cur);
+        v8 l0 = vlo(l16), l1 = vhi(l16);
+        if (!d) {
+            float *zrow = f->zm + (size_t)(i - 1) * ld + start;
+            c->vmx = vmax(c->vmx, l0);
+            c->vnan |= (v8i)(l0 != l0);
+            vst(&zrow[0], l0);
+            c->vmx = vmax(c->vmx, l1);
+            c->vnan |= (v8i)(l1 != l1);
+            vst(&zrow[8], l1);
+        } else {
+            const int full = mc / FB_VS, rem = mc % FB_VS;
+            int fbs = C - start;
+            float *brow = f->bw + (size_t)(R - i) * ld;
+            if (full == 2) {
+                fbs -= FB_VS;
+                vst(&brow[fbs], vrev(l0));
+                fbs -= FB_VS;
+                vst(&brow[fbs], vrev(l1));
+            } else {
+                fbs -= FB_VS;
+                vst(&brow[fbs], vrev(l0));
+                if (rem) {
+                    for (int q = 0; q < rem; q++) brow[rem - q - 1] = l1[q];
+                }
+            }
+        }
+    } else
+#endif
     if (!d) {
         float *zrow = f->zm + (size_t)(i - 1) * ld + start;
         for (int k = 0; k < nck; k++) {
@@ -246,9 +314,21 @@ static void fb_run(fwbw *f) {
     for (int k = 0; k < FB_VS; k++) max_zm = (max_zm < vMax[k]) ? vMax[k] : max_zm;
     const v8 vmz = vset(max_zm);
     v8 vsum = vzero();
+#if defined(__AVX512F__)
+    const v16 vmz16 = vset16(max_zm);
+    const int cp16 = (CP / 16) * 16;
+#endif
     for (int i = 0; i < R; i++) {
         const float *zr = f->zm + (size_t)i * ld;
-        for (int j = 0; j < CP; j += FB_VS) vsum = vsum + vexp(vld(&zr[j]) - vmz);
+        int j = 0;
+#if defined(__AVX512F__)
+        for (; j < cp16; j += 16) {
+            v16 e = vexp16(vld16(&zr[j]) - vmz16);
+            vsum = vsum + vlo(e);
+            vsum = vsum + vhi(e);
+        }
+#endif
+        for (; j < CP; j += FB_VS) vsum = vsum + vexp(vld(&zr[j]) - vmz);
     }
     float sum_exp = 0.0f;
     sum_exp += vhadd(vsum);
@@ -260,20 +340,37 @@ static void fb_run(fwbw *f) {
     const int cend = (C / FB_VS) * FB_VS;
     float maxP = 0.0f;
     v8 vMaxP = vzero();
+#if defined(__AVX512F__)
+    const v16 vlse16 = vset16(lse);
+    const int cend16 = (C / 16) * 16;
+    v16 vMaxP16 = vzero16();
+#endif
     for (int i = 0; i < R; i++) {
         float *zr = f->zm + (size_t)i * ld;
         const float *br = f->bw + (size_t)i * ld;
         const float *sr = f->sf + (size_t)i * ld;
-        for (int j = 0; j < cend; j += FB_VS) {
+        int j = 0;
+#if defined(__AVX512F__)
+        for (; j < cend16; j += 16) {
+            v16 p = vexp16((vld16(&zr[j]) + vld16(&br[j])) - (vld16(&sr[j]) + vlse16));
+            vst16(&zr[j], p);
+            vMaxP16 = vmax16(vMaxP16, p);
+        }
+#endif
+        for (; j < cend; j += FB_VS) {
             v8 p = vexp((vld(&zr[j]) + vld(&br[j])) - (vld(&sr[j]) + vlse));
             vst(&zr[j], p);
             vMaxP = vmax(vMaxP, p);
         }
-        for (int j = cend; j < C; j++) {
+        for (j = cend; j < C; j++) {
             zr[j] = lm_expf((zr[j] + br[j]) - sr[j] - lse);
             maxP = (maxP < zr[j]) ? zr[j] : maxP;
         }
     }
+#if defined(__AVX512F__)
+    vMaxP = vmax(vMaxP, vlo(vMaxP16));
+    vMaxP = vmax(vMaxP, vhi(vMaxP16));
+#endif
     for (int k = 0; k < FB_VS; k++) maxP = (maxP < vMaxP[k]) ? vMaxP[k] : maxP;
     f->maxP = maxP;
 }

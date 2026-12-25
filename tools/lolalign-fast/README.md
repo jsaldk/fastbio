@@ -38,6 +38,28 @@ CPU table. GPU memory is what the program allocates on the device. The workspace
 memory (at most 60 % of it, capped with `LOLALIGN_GPU_MEM_MB`). The CUDA 12 library gives the same
 output at the same speed (within 5 %).
 
+### CPU v0.1.0 → v0.2.0 (AMD EPYC 7452, AVX2)
+
+Measured on the Foldseek example cohort (30 chains, 900 all-versus-all pairs, `--device cpu`,
+median of 3 runs, peak RSS from `/usr/bin/time`):
+
+| Threads | v0.1.0 → v0.2.0 | Speed-up | Peak RSS v0.1.0 → v0.2.0 | Parity |
+|---:|---|---|---|---:|
+| 1 | 4.55 s → 4.09 s | **1.11×** | 4,096 KiB → 4,096 KiB | 900/900 exact |
+| 8 | 0.63 s → 0.58 s | **1.09×** | 18,432 KiB → 19,456 KiB | 900/900 exact |
+| 16 | 0.36 s → 0.33 s | **1.09×** | 34,816 KiB → 35,840 KiB | 900/900 exact |
+
+Key v0.2.0 changes (all bit-exact against v0.1.0 and the Foldseek reference across `scalar`, `avx2`,
+and `avx512`):
+* Fused `fabsf(dq - dtr[j])` into `lol_score_row_fused` (eliminates the `lolDist` store/reload round
+  trip in `lol_matrix`) with hoisted MLP weight vectors and a 16-lane AVX-512 path.
+* Added a 16-lane AVX-512 (`v16`) path for `fb_init_scores`, `fb_row` (`vlog16` on full 16-column
+  blocks), `sum_exp`, and posterior `vexp16` while preserving exact AVX2 reduction order; replaced
+  division by exact power-of-2 temperatures (`T = 2.0`, `4.0`) with multiplication by `1.0 / T`.
+* Precomputed `seq_dist` (`sd_lut`, sized `2 * cap + 32`) and `pair_score` (`PS_LUT`) lookup tables
+  plus lazy demand-paged `calloc` for large workspace matrices.
+* Made the runtime CPU-dispatch vtable cache atomic (`_Atomic` acquire/release).
+
 ### CPU (AMD EPYC 7702)
 
 | Cohort (pairs) | Threads | Before → After | Speed-up | Throughput (pairs/s) | RAM Before → After | Parity |

@@ -380,7 +380,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-1-2-2-6x.svg" alt="1.2-2.6x"><br><sub>16 thr vs Foldseek <code>--alignment-type 3</code> · 1 thr 1.17×</sub></td>
+      <td><img height="20" src="assets/badges/cpu-1-2-2-6x.svg" alt="1.2-2.6x"><br><sub>16 thr vs Foldseek <code>--alignment-type 3</code> · 1 thr 1.17× · v0.2.0: 1.11× (1t) · 1.09× (8t/16t) vs v0.1.0</sub></td>
       <td><sub>449.4s → <b>363.1s</b> (250,000 pairs, 16 thr)</sub></td>
       <td><sub>612M → <b>704M</b> RAM (0 VRAM)</sub></td>
       <td><sub>100% row-identical (LoLscore, prob, alignment)</sub></td>

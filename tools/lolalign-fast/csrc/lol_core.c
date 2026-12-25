@@ -2,6 +2,7 @@
 #include "lol_core.h"
 #include "lol_fwbw.h"
 #include "lol_weights.h"
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <stdio.h>
 
@@ -40,6 +41,24 @@ static inline float pair_score(int qa, int qs, int ta, int ts) {
     return (float)__builtin_fma((double)SUBAA[qa][ta], 1.4, (double)M3DI[qs][ts] * 2.1);
 }
 
+static _Atomic int ps_state = 0;
+static float PS_LUT[420 * 420];
+
+static void ps_lut_init(void) {
+    if (atomic_load_explicit(&ps_state, memory_order_acquire) == 2) return;
+    int expected = 0;
+    if (atomic_compare_exchange_strong(&ps_state, &expected, 1)) {
+        for (int qa = 0; qa < 21; qa++)
+            for (int qs = 0; qs < 20; qs++)
+                for (int ta = 0; ta < 21; ta++)
+                    for (int ts = 0; ts < 20; ts++)
+                        PS_LUT[(size_t)(qa * 20 + qs) * 420 + ta * 20 + ts] = pair_score(qa, qs, ta, ts);
+        atomic_store_explicit(&ps_state, 2, memory_order_release);
+    } else {
+        while (atomic_load_explicit(&ps_state, memory_order_acquire) != 2) {}
+    }
+}
+
 /* ---- workspace ---- */
 struct lol_ws {
     int cap, ld;
@@ -53,6 +72,8 @@ struct lol_ws {
     float saScore[N_START];
     int aLen[N_START], naLen[N_START];
     float *lolDist, *lolSeqDist, *lolVec, *lolVecSh;
+    float *sd_lut;
+    uint16_t *t_idx;
     int *finQ, *finT;
     /* query */
     lol_chain q;
@@ -91,6 +112,12 @@ struct lol_ws {
 #define PROF_LAP(k) (void)0
 #endif
 
+static void *xalloc_raw(size_t n) {
+    void *p = calloc(1, n ? n : 64);
+    if (!p) { fprintf(stderr, "lolalign-fast: out of memory\n"); exit(1); }
+    return p;
+}
+
 static void *xalloc(size_t n) {
     void *p = NULL;
     if (posix_memalign(&p, 64, n ? n : 64) != 0) { fprintf(stderr, "lolalign-fast: out of memory\n"); exit(1); }
@@ -99,22 +126,28 @@ static void *xalloc(size_t n) {
 }
 
 lol_ws *LOL_FN(lol_ws_new)(int max_len) {
+    ps_lut_init();
     lol_ws *w = (lol_ws *)xalloc(sizeof(lol_ws));
     int cap = max_len + 2;
     int ld = ((cap + 16 + 15) / 16) * 16;
     w->cap = cap; w->ld = ld;
     size_t m = (size_t)cap * ld * sizeof(float);
-    w->lolS = xalloc(m); w->probM = xalloc(m); w->dij = xalloc(m); w->dkl = xalloc(m);
+    w->lolS = xalloc_raw(m); w->probM = xalloc_raw(m); w->dij = xalloc_raw(m); w->dkl = xalloc_raw(m);
     w->fb.cap = cap; w->fb.ld = ld;
-    w->fb.sf = xalloc(m); w->fb.zm = xalloc(m);
-    w->fb.ex = xalloc(m); w->fb.bw = xalloc(m);
+    w->fb.sf = xalloc_raw(m); w->fb.zm = xalloc_raw(m);
+    w->fb.ex = xalloc_raw(m); w->fb.bw = xalloc_raw(m);
     w->fb.nbmax = cap / FB_BLK + 2;
     w->fb.ch = xalloc(sizeof(fbch) * 2 * (size_t)w->fb.nbmax);
     for (int s = 0; s < N_START; s++) { w->aq[s] = xalloc(cap + 16); w->at[s] = xalloc(cap + 16); }
     size_t fv = (size_t)(ld + 16) * sizeof(float);
     w->lolDist = xalloc(fv); w->lolSeqDist = xalloc(fv); w->lolVec = xalloc(fv); w->lolVecSh = xalloc(fv);
+    int sd_n = 2 * cap + 32;
+    w->sd_lut = xalloc_raw((size_t)sd_n * sizeof(float));
+    w->sd_lut[0] = 0.0f;
+    for (int d = 1; d < sd_n; d++) w->sd_lut[d] = (float)(double)lm_logf(1 + fabsf((float)d));
+    w->t_idx = xalloc_raw((size_t)cap * sizeof(uint16_t));
     w->finQ = xalloc(cap * sizeof(int)); w->finT = xalloc(cap * sizeof(int));
-    w->lddtClose = xalloc((size_t)cap * cap);
+    w->lddtClose = xalloc_raw((size_t)cap * cap);
     w->lddtNorm = xalloc(cap * sizeof(float)); w->lddtRed = xalloc(cap * sizeof(float));
     w->q2a = xalloc(cap * sizeof(int)); w->a2q = xalloc(cap * sizeof(int)); w->a2t = xalloc(cap * sizeof(int));
     w->qDeg = xalloc(cap * sizeof(int)); w->tDeg = xalloc(cap * sizeof(int));
@@ -133,6 +166,7 @@ void LOL_FN(lol_ws_free)(lol_ws *w) {
     free(w->fb.sf); free(w->fb.zm); free(w->fb.ex); free(w->fb.bw); free(w->fb.ch);
     for (int s = 0; s < N_START; s++) { free(w->aq[s]); free(w->at[s]); }
     free(w->lolDist); free(w->lolSeqDist); free(w->lolVec); free(w->lolVecSh);
+    free(w->sd_lut); free(w->t_idx);
     free(w->finQ); free(w->finT); free(w->lddtClose); free(w->lddtNorm); free(w->lddtRed);
     free(w->q2a); free(w->a2q); free(w->a2t); free(w->qDeg); free(w->tDeg);
     free(w->qEs); free(w->qEd); free(w->qEb); free(w->tEs); free(w->tEd); free(w->tEb);
@@ -177,8 +211,8 @@ static inline float mul_nc(float a, float b) {
     return r;
 }
 
-static inline float seq_dist(int d) {
-    return (float)(copysign(1.0, (double)d) * (double)lm_logf(1 + fabsf((float)d)));
+static inline float seq_dist_lut(const lol_ws *w, int d) {
+    return d >= 0 ? w->sd_lut[d] : -w->sd_lut[-d];
 }
 
 /* MLP on (distance difference, signed log sequence separation), accumulated into score;
@@ -199,36 +233,68 @@ static void lol_score_vec(lol_ws *w, const float *dist, const float *dSeq, float
     }
 }
 
-/* row version: constant sequence separation, accumulated into score[start ...] */
-static void lol_score_row(lol_ws *w, const float *dDist, float dSeq, float *score, int length, int start) {
+/* row version: constant sequence separation, fused fabsf(dq - dtr[i]), accumulated into score[0..length) */
+static void lol_score_row_fused(lol_ws *w, float dq, const float *dtr, float dSeq, float *score, int length) {
     const v8 zero = vzero();
+    const v8 vdq = vset(dq);
     const v8 seq0 = vset(dSeq) * vset(W1[0][0]);
     const v8 seq1 = vset(dSeq) * vset(W1[0][1]);
     const v8 seq2 = vset(dSeq) * vset(W1[0][2]);
+    const v8 w10 = vset(W1[1][0]), w11 = vset(W1[1][1]), w12 = vset(W1[1][2]);
+    const v8 b10 = vset(B1[0]), b11 = vset(B1[1]), b12 = vset(B1[2]);
+    const v8 w20 = vset(W2[0]), w21 = vset(W2[1]), w22 = vset(W2[2]);
+    const v8 b2 = vset(B2);
     w->mlp += (uint64_t)(length > 0 ? length : 0);
     int i = 0;
+#if defined(__AVX512F__)
+    const v16 zero16 = vzero16();
+    const v16 vdq16 = vset16(dq);
+    const v16 seq0_16 = vset16(dSeq) * vset16(W1[0][0]);
+    const v16 seq1_16 = vset16(dSeq) * vset16(W1[0][1]);
+    const v16 seq2_16 = vset16(dSeq) * vset16(W1[0][2]);
+    const v16 w10_16 = vset16(W1[1][0]), w11_16 = vset16(W1[1][1]), w12_16 = vset16(W1[1][2]);
+    const v16 b10_16 = vset16(B1[0]), b11_16 = vset16(B1[1]), b12_16 = vset16(B1[2]);
+    const v16 w20_16 = vset16(W2[0]), w21_16 = vset16(W2[1]), w22_16 = vset16(W2[2]);
+    const v16 b2_16 = vset16(B2);
+    for (; i <= length - 16; i += 16) {
+        v16 diff = vdq16 - vld16(&dtr[i]);
+        v16 dd = vasf16(vasi16(diff) & 0x7FFFFFFF);
+        v16 h0 = seq0_16 + VFMA16(dd, w10_16, b10_16);
+        v16 h1 = seq1_16 + VFMA16(dd, w11_16, b11_16);
+        v16 h2 = seq2_16 + VFMA16(dd, w12_16, b12_16);
+        h0 = vmax16(h0, zero16); h1 = vmax16(h1, zero16); h2 = vmax16(h2, zero16);
+        v16 s = vld16(&score[i]);
+        s = VFMA16(h0, w20_16, s);
+        s = VFMA16(h1, w21_16, s);
+        s = VFMA16(h2, w22_16, s);
+        s = s + b2_16;
+        vst16(&score[i], s);
+    }
+#endif
     for (; i <= length - FB_VS; i += FB_VS) {
-        v8 dd = vld(&dDist[i]);
-        v8 h0 = seq0 + VFMA(dd, vset(W1[1][0]), vset(B1[0]));
-        v8 h1 = seq1 + VFMA(dd, vset(W1[1][1]), vset(B1[1]));
-        v8 h2 = seq2 + VFMA(dd, vset(W1[1][2]), vset(B1[2]));
+        v8 diff = vdq - vld(&dtr[i]);
+        v8 dd = vasf(vasi(diff) & 0x7FFFFFFF);
+        v8 h0 = seq0 + VFMA(dd, w10, b10);
+        v8 h1 = seq1 + VFMA(dd, w11, b11);
+        v8 h2 = seq2 + VFMA(dd, w12, b12);
         h0 = vmax(h0, zero); h1 = vmax(h1, zero); h2 = vmax(h2, zero);
-        v8 s = vld(&score[i + start]);
-        s = VFMA(h0, vset(W2[0]), s);
-        s = VFMA(h1, vset(W2[1]), s);
-        s = VFMA(h2, vset(W2[2]), s);
-        s = s + vset(B2);
-        vst(&score[i + start], s);
+        v8 s = vld(&score[i]);
+        s = VFMA(h0, w20, s);
+        s = VFMA(h1, w21, s);
+        s = VFMA(h2, w22, s);
+        s = s + b2;
+        vst(&score[i], s);
     }
     for (; i < length; ++i) {
+        float dd = fabsf(dq - dtr[i]);
         for (int k = 0; k < 3; ++k) {
             float h = mul_nc(dSeq, W1[0][k]);
-            h = __builtin_fmaf(dDist[i], W1[1][k], h);
+            h = __builtin_fmaf(dd, W1[1][k], h);
             h += B1[k];
             h = (0.0f < h) ? h : 0.0f;
-            score[i + start] = __builtin_fmaf(h, W2[k], score[i + start]);
+            score[i] = __builtin_fmaf(h, W2[k], score[i]);
         }
-        score[i + start] += B2;
+        score[i] += B2;
     }
 }
 
@@ -304,20 +370,19 @@ static void lol_matrix(lol_ws *w, const uint8_t *aq, const uint8_t *at, int nA, 
     const int g0 = gaps[0], g1 = gaps[1], g2 = gaps[2], g3 = gaps[3];
     int anchorQ = 0, anchorT = 0;
     const int ld = w->ld;
-    float *dd = w->lolDist;
+    const int len = g3 - g2;
     for (int i = 0; i < nA; i++) {
         for (int a = anchorQ + 1; a < qLen; a++) if (aq[a] == 2) { anchorQ = a; break; }
         for (int a = anchorT + 1; a < tLen; a++) if (at[a] == 2) { anchorT = a; break; }
         const float *dqr = w->dij + (size_t)anchorQ * ld;
-        const float *dtr = w->dkl + (size_t)anchorT * ld;
+        const float *dtr = w->dkl + (size_t)anchorT * ld + g2;
         for (int j = g0; j < g1; j++) {
             float dq = dqr[j];
             if (dq > 0) {
                 if (j < w->minIdx) w->minIdx = j;
                 if (j + 1 > w->maxIdx) w->maxIdx = j + 1;
-                float sd = seq_dist(anchorQ - j);
-                for (int l = g2; l < g3; l++) dd[l - g2] = fabsf(dq - dtr[l]);
-                lol_score_row(w, dd, sd, w->lolS + (size_t)j * ld, g3 - g2, g2);
+                float sd = seq_dist_lut(w, anchorQ - j);
+                lol_score_row_fused(w, dq, dtr, sd, w->lolS + (size_t)j * ld + g2, len);
 #ifdef LOL_PROF
                 w->dirty[j] = 1;
 #endif
@@ -565,7 +630,7 @@ float LOL_FN(lol_set_query)(lol_ws *w, const lol_chain *q, int multidomain) {
     for (int i = 0; i < L; i++) {
         const float *dr = w->dij + (size_t)i * w->ld;
         for (int j = 0; j < L; j++) {
-            if (dr[j] > 0) { w->lolDist[j] = 0; w->lolSeqDist[j] = seq_dist(i - j); }
+            if (dr[j] > 0) { w->lolDist[j] = 0; w->lolSeqDist[j] = seq_dist_lut(w, i - j); }
             else { w->lolDist[j] = -1; w->lolSeqDist[j] = -1; }
         }
         lol_score_vec(w, w->lolDist, w->lolSeqDist, w->lolVec, L);
@@ -593,10 +658,12 @@ void LOL_FN(lol_align)(lol_ws *w, const lol_chain *t, int multidomain, lol_resul
     w->maxIdx = 0;
     w->minIdx = qLen;
     float *S = w->lolS;
+    uint16_t *t_idx = w->t_idx;
+    for (int j = 0; j < tLen; ++j) t_idx[j] = (uint16_t)(t->aa[j] * 20 + t->ss[j]);
     for (int i = 0; i < qLen; ++i) {
         float *r = S + (size_t)i * ld;
-        const int qa = w->q.aa[i], qs = w->q.ss[i];
-        for (int j = 0; j < tLen; ++j) r[j] = pair_score(qa, qs, t->aa[j], t->ss[j]);
+        const float *prow = PS_LUT + (size_t)(w->q.aa[i] * 20 + w->q.ss[i]) * 420;
+        for (int j = 0; j < tLen; ++j) r[j] = prow[t_idx[j]];
     }
     for (int i = 0; i < N_START; i++) { w->saIndex[i] = i; w->saScore[i] = 0; }
     dist_matrix(t->x, t->y, t->z, tLen, w->dkl, ld, 0);
@@ -666,7 +733,7 @@ void LOL_FN(lol_align)(lol_ws *w, const lol_chain *t, int multidomain, lol_resul
             for (int j = 0; j < dl; j++) {
                 if (dqr[startRow + j] > 0) {
                     w->lolDist[j] = fabsf(dqr[startRow + j] - dtr[startCol + j]);
-                    w->lolSeqDist[j] = seq_dist(mx + i - startRow + j);
+                    w->lolSeqDist[j] = seq_dist_lut(w, mx + i - startRow + j);
                 } else { w->lolDist[j] = -1; w->lolSeqDist[j] = -1; }
             }
             lol_score_vec(w, w->lolDist, w->lolSeqDist, vec, dl);
@@ -775,8 +842,8 @@ void LOL_FN(lol_align)(lol_ws *w, const lol_chain *t, int multidomain, lol_resul
                     w->maxIdx = qLen;
                     for (int i = 0; i < qLen; ++i) {
                         float *r = S + (size_t)i * ld;
-                        const int qa = w->q.aa[i], qs = w->q.ss[i];
-                        for (int j = 0; j < tLen; ++j) r[j] += pair_score(qa, qs, t->aa[j], t->ss[j]);
+                        const float *prow = PS_LUT + (size_t)(w->q.aa[i] * 20 + w->q.ss[i]) * 420;
+                        for (int j = 0; j < tLen; ++j) r[j] += prow[t_idx[j]];
                     }
                     const int tmp = w->saIndex[N_START - it - 1 - REFINE_SEEDS];
                     w->aLen[tmp] = w->aLen[sa];
@@ -809,7 +876,7 @@ void LOL_FN(lol_align)(lol_ws *w, const lol_chain *t, int multidomain, lol_resul
             for (int j = 0; j < al; j++) {
                 if (dqr[fq[j]] > 0.0) {
                     w->lolDist[j] = fabsf(dqr[fq[j]] - dtr[ft[j]]);
-                    w->lolSeqDist[j] = seq_dist(fq[i] - fq[j]);
+                    w->lolSeqDist[j] = seq_dist_lut(w, fq[i] - fq[j]);
                 } else { w->lolDist[j] = -1; w->lolSeqDist[j] = -1; }
             }
             lol_score_vec(w, w->lolDist, w->lolSeqDist, vec, al);
@@ -836,7 +903,7 @@ void LOL_FN(lol_align)(lol_ws *w, const lol_chain *t, int multidomain, lol_resul
     for (int i = 0; i < al; i++) {
         const float *dqr = w->dij + (size_t)fq[i] * ld;
         for (int j = 0; j < al; j++) {
-            if (dqr[fq[j]] > 0.0) { w->lolDist[j] = 0; w->lolSeqDist[j] = seq_dist(fq[i] - fq[j]); }
+            if (dqr[fq[j]] > 0.0) { w->lolDist[j] = 0; w->lolSeqDist[j] = seq_dist_lut(w, fq[i] - fq[j]); }
             else { w->lolDist[j] = -1; w->lolSeqDist[j] = -1; }
         }
         lol_score_vec(w, w->lolDist, w->lolSeqDist, vsh, al);
@@ -847,7 +914,7 @@ void LOL_FN(lol_align)(lol_ws *w, const lol_chain *t, int multidomain, lol_resul
         for (int j = 0; j < al; j++) {
             if (dqr[fq[j]] > 0.0) {
                 w->lolDist[j] = fabsf(dqr[fq[j]] - dtr[ft[j]]);
-                w->lolSeqDist[j] = seq_dist(fq[i] - fq[j]);
+                w->lolSeqDist[j] = seq_dist_lut(w, fq[i] - fq[j]);
             } else { w->lolDist[j] = -1; w->lolSeqDist[j] = -1; }
         }
         lol_score_vec(w, w->lolDist, w->lolSeqDist, vec, al);
