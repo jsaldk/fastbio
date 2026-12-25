@@ -228,6 +228,42 @@ Key observations:
 - Cache invalidation test: added end-to-end test `cache_invalidates_on_db_version_and_query_change` verifying that changing `db_version` (`33.1` -> `33.2`) or mutating query bytes under the same FASTA header forces a cache miss and never returns stale cached hits.
 - Verification: `cargo clippy --all-targets --offline -- -D warnings` passed (0 warnings) and `cargo test --release --offline` passed (12/12).
 
+## Tranche 7: 6-Member Combined Orchestration & Fail-Closed CLI Checks
+
+Measured end-to-end on the 11 unique public InterProScan `5.48-83.0` sample sequences (`5,228 aa` total: 6 from `test_proteins.fasta` and 5 from `test_all_appl.fasta`) in a single `interproscan-fast run` invocation covering 6 HMMER3 member databases (`Pfam 33.1`, `TIGRFAM 15.0`, `Gene3D 4.2.0`, `SFLD 4`, `HAMAP 2020_05`, and `PIRSF 3.10`) using `hmmer-fast 0.3.0` (`--batch-size 500 --threads 4`).
+
+```text
+Run             Jobs  Internal (ms)  Ext Wall   Peak RSS   Cache Hits/Misses  Unique Exec  Batches  Matches
+-----------------------------------------------------------------------------------------------------------
+cold               1         90,355   1:30.35    80.8 MB                0/66           66        6    3,214
+warm               1              6   0:00.00     4.0 MB               66/0             0        0    3,214
+cold               2         64,615   1:04.62    77.1 MB                0/66           66        6    3,214
+warm               2              6   0:00.00     3.0 MB               66/0             0        0    3,214
+```
+
+Per-member breakdown (cold, 11 sequences each, raw HMMER3 stage where postprocessing applies):
+
+```text
+Member (version, flags)              Cold j=1 (ms)  Cold j=2 (ms)  Matches
+--------------------------------------------------------------------------
+Pfam 33.1 (--cut_ga --noali)                14,931         15,679       22
+TIGRFAM 15.0 (--cut_tc --noali)              7,098          6,942        5
+Gene3D 4.2.0 (--noali)                      57,077         57,651    3,041
+SFLD 4 (--cut_ga --noali)                      582            515        1
+HAMAP 2020_05 (--noali)                      4,000          3,838       84
+PIRSF 3.10 (--noali)                         6,638          6,321       61
+```
+
+Key observations:
+
+- Determinism & cache exactness: `cold` and `warm` TSV outputs matched byte-for-byte across both `--jobs 1` and `--jobs 2` (`477,088 bytes`, `3,215` lines including header, SHA-256 `873c481941194264f80fe4e6268754232a5999c540b581f25373497b7f3336cf`).
+- Scheduler & warm-cache speedup: `--jobs 2` overlaps the shorter members behind Gene3D `4.2.0` (`90,355 ms` -> `64,615 ms`, `1.40×` cold speedup); warm-cache reruns return all 3,214 matches in `6 ms` (`15,059×` vs cold `--jobs 1`, `10,769×` vs cold `--jobs 2`).
+- Cache footprint: `66` entries (`185,057 bytes`) across the 6 members.
+- Fail-closed CLI checks:
+  - Missing member DB path: exits non-zero (`rc=1`); note that per-member errors are currently recorded in `--stats-json` (`MemberStats.error`) rather than echoed to stderr when `--stats-json` is omitted.
+  - Invalid flag (`--bogus-flag`): exits non-zero (`rc=2`) with stderr `interproscan-fast: error: unknown flag '--bogus-flag'`.
+- Verification: `cargo clippy --all-targets --offline -- -D warnings` passed (0 warnings) and `cargo test --release --offline` passed (12/12).
+
 ## Safety & Offline Guarantee
 
 - No HTTP clients, sockets, or remote lookup calls.
