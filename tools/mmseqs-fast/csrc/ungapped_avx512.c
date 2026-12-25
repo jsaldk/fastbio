@@ -73,6 +73,32 @@ DEF_FIXED(14)
 DEF_FIXED(15)
 DEF_FIXED(16)
 
+// Shift bytes across 128-bit lane boundaries using one masked permutation.
+__attribute__((target("avx512vbmi")))
+static inline __m512i shl1_vbmi(__m512i v) {
+    const __m512i indices = _mm512_set_epi32(
+        0x3e3d3c3b, 0x3a393837, 0x36353433, 0x3231302f,
+        0x2e2d2c2b, 0x2a292827, 0x26252423, 0x2221201f,
+        0x1e1d1c1b, 0x1a191817, 0x16151413, 0x1211100f,
+        0x0e0d0c0b, 0x0a090807, 0x06050403, 0x02010000);
+    return _mm512_maskz_permutexvar_epi8((__mmask64)~1ULL, indices, v);
+}
+
+// 65..128 positions. Keep the two maxima independent until the final reduction.
+__attribute__((target("avx512vbmi")))
+static int score_vbmi_2(const __m512i *prof, __m512i vb, const uint8_t *t, int n) {
+    __m512i a = _mm512_setzero_si512(), b = a, ma = a, mb = a;
+    for (int j = 0; j < n; j++) {
+        const __m512i *p = prof + (size_t)t[j] * 2;
+        __m512i carry = shl1_vbmi(b);
+        b = _mm512_subs_epu8(_mm512_adds_epu8(a, _mm512_load_si512(p + 1)), vb);
+        a = _mm512_subs_epu8(_mm512_adds_epu8(carry, _mm512_load_si512(p)), vb);
+        ma = _mm512_max_epu8(ma, a);
+        mb = _mm512_max_epu8(mb, b);
+    }
+    return hmax_u8(_mm512_max_epu8(ma, mb));
+}
+
 typedef __m512i m512u __attribute__((__aligned__(1), __may_alias__));
 
 static int score_generic(const __m512i *prof, int W, __m512i vb, const uint8_t *t, int n, uint8_t *a, uint8_t *b) {
@@ -101,7 +127,9 @@ int mmsf_ungapped_score_avx512(const uint8_t *prof_raw, int len, uint8_t bias, c
     __m512i vb = _mm512_set1_epi8((char)bias);
     switch (W) {
     case 1: return score_w1(prof, vb, t, n);
-    case 2: return score_w2(prof, vb, t, n);
+    case 2:
+        if (__builtin_cpu_supports("avx512vbmi")) return score_vbmi_2(prof, vb, t, n);
+        return score_w2(prof, vb, t, n);
     case 3: return score_w3(prof, vb, t, n);
     case 4: return score_w4(prof, vb, t, n);
     case 5: return score_w5(prof, vb, t, n);
@@ -122,3 +150,4 @@ int mmsf_ungapped_score_avx512(const uint8_t *prof_raw, int len, uint8_t bias, c
     }
     }
 }
+
