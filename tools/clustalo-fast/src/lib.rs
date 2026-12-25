@@ -23,9 +23,14 @@ use tree::Tree;
 
 static PROFILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
+#[inline(always)]
+pub fn profile_enabled() -> bool {
+    *PROFILE.get_or_init(|| std::env::var_os("CLUSTALO_FAST_PROFILE").is_some())
+}
+
 /// Stage timing to stderr when CLUSTALO_FAST_PROFILE is set.
 pub fn prof(label: &str, t: std::time::Instant) {
-    if *PROFILE.get_or_init(|| std::env::var_os("CLUSTALO_FAST_PROFILE").is_some()) {
+    if profile_enabled() {
         eprintln!(
             "[profile] {:<32} {:9.3} s",
             label,
@@ -52,11 +57,24 @@ pub mod pacc {
     pub static T4: AtomicU64 = AtomicU64::new(0);
     pub static FTM: AtomicU64 = AtomicU64::new(0);
     pub static FTID: AtomicU64 = AtomicU64::new(0);
-    #[inline]
-    pub fn add(c: &AtomicU64, t: std::time::Instant) {
-        c.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    #[inline(always)]
+    pub fn now() -> Option<std::time::Instant> {
+        if super::profile_enabled() {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        }
+    }
+    #[inline(always)]
+    pub fn add(c: &AtomicU64, t: Option<std::time::Instant>) {
+        if let Some(t) = t {
+            c.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
     }
     pub fn report() {
+        if !super::profile_enabled() {
+            return;
+        }
         let o = Ordering::Relaxed;
         super::prof_val("kt pairs", crate::ktuple::PAIRS.load(o) as f64);
         super::prof_val("kt rows", crate::ktuple::ROWS.load(o) as f64);
@@ -91,7 +109,7 @@ pub mod pacc {
 }
 
 pub fn prof_val(label: &str, v: f64) {
-    if *PROFILE.get_or_init(|| std::env::var_os("CLUSTALO_FAST_PROFILE").is_some()) {
+    if profile_enabled() {
         eprintln!("[profile] {:<32} {:9.3} s", label, v);
     }
 }

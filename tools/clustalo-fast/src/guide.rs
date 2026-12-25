@@ -115,6 +115,7 @@ fn upgma_from(n: usize, d: &[f64]) -> Tree {
 }
 
 /// Number of mBed seeds: (int) pow(log2(n), 2) with log2(x) = 1.442695041*log(x).
+#[allow(clippy::approx_constant)]
 fn num_seeds(n: usize) -> usize {
     let l = 1.442695041f64 * (n as f64).ln();
     let s = l.powf(2.0) as usize;

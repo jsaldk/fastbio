@@ -11,6 +11,7 @@ pub const ENDGAP: u8 = 22;
 
 /// Log2(float) from util-C.h: C++ `log(float)` resolves to logf, result widened to double.
 #[inline]
+#[allow(clippy::approx_constant)]
 pub fn log2_hh(x: f32) -> f32 {
     if x <= 0.0 {
         -100000.0
@@ -32,7 +33,9 @@ fn lg2tab() -> &'static Lg2Tab {
         let mut prev = 0.0f32;
         for i in 1..=1024usize {
             let lf = ((1024 + i) as f32).ln();
-            lg2[i] = ((lf as f64) * 1.442695041f64 - 10.0f32 as f64) as f32;
+            #[allow(clippy::approx_constant)]
+            let v = ((lf as f64) * 1.442695041f64 - 10.0f32 as f64) as f32;
+            lg2[i] = v;
             diff[i - 1] = (((lg2[i] - prev) as f64) * 1.2352E-4f64) as f32;
             prev = lg2[i];
         }

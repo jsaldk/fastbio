@@ -301,7 +301,7 @@ fn slope_ranges(
         displ[i] = 0;
         diag_index[i] = i as i32;
     }
-    let tk1 = std::time::Instant::now();
+    let tk1 = crate::pacc::now();
     let nc = s1.occ_start.len() - 1;
     for c in 1..nc {
         let (a0, a1) = (s1.occ_start[c] as usize, s1.occ_start[c + 1] as usize);
@@ -320,7 +320,7 @@ fn slope_ranges(
         }
     }
     crate::pacc::add(&crate::pacc::K1, tk1);
-    let tk2 = std::time::Instant::now();
+    let tk2 = crate::pacc::now();
     let mut j = tl1 as i32 - p.signif + 1;
     if j < 1 {
         j = 1;
@@ -329,8 +329,8 @@ fn slope_ranges(
     des_quick_select(displ, diag_index, tl1 as i32, j, tl1 as i32 - 1);
     let mut wins: [(i32, i32); 16] = [(0, 0); 16];
     let mut nw = 0;
+    let mut overflow: Option<Vec<(i32, i32)>> = None;
     let mut i = tl1 as i32;
-    let mut all = Vec::new();
     while i >= j {
         if displ[i as usize] > 0 {
             let pos = diag_index[i as usize];
@@ -344,19 +344,27 @@ fn slope_ranges(
             } else {
                 pos + p.window
             };
-            if nw < wins.len() {
+            if let Some(ref mut v) = overflow {
+                v.push((l, m));
+            } else if nw < wins.len() {
                 wins[nw] = (l, m);
                 nw += 1;
             } else {
-                all.push((l, m));
+                let mut v = Vec::with_capacity(nw + 8);
+                v.extend_from_slice(&wins[..nw]);
+                v.push((l, m));
+                overflow = Some(v);
             }
         }
         i -= 1;
     }
-    all.extend_from_slice(&wins[..nw]);
-    all.sort_unstable();
+    let slice: &mut [(i32, i32)] = match overflow {
+        Some(ref mut v) => v.as_mut_slice(),
+        None => &mut wins[..nw],
+    };
+    slice.sort_unstable();
     out.clear();
-    for (l, m) in all {
+    for &(l, m) in slice.iter() {
         match out.last_mut() {
             Some(last) if l <= last.1 + 1 => {
                 if m > last.1 {
@@ -366,9 +374,7 @@ fn slope_ranges(
             _ => out.push((l, m)),
         }
     }
-    for i in 1..=tl1 {
-        displ[i] = 0;
-    }
+    displ[1..=tl1].fill(0);
     crate::pacc::add(&crate::pacc::K2, tk2);
 }
 
@@ -426,13 +432,15 @@ pub fn ktuple_dist(
     } = w;
     slope_ranges(s1, s2, p, tl1, displ, diag_index, ranges);
     let ranges = &ranges[..];
-    PAIRS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    ROWS.fetch_add(l1 as u64, std::sync::atomic::Ordering::Relaxed);
-    SCAN.fetch_add(
-        l1 as u64 * ranges.iter().map(|r| (r.1 - r.0 + 1) as u64).sum::<u64>(),
-        std::sync::atomic::Ordering::Relaxed,
-    );
-    let tk3 = std::time::Instant::now();
+    if crate::profile_enabled() {
+        PAIRS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ROWS.fetch_add(l1 as u64, std::sync::atomic::Ordering::Relaxed);
+        SCAN.fetch_add(
+            l1 as u64 * ranges.iter().map(|r| (r.1 - r.0 + 1) as u64).sum::<u64>(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+    let tk3 = crate::pacc::now();
     let fen = &mut fen[..l2 as usize + 1];
     fen.fill(0);
     pend.clear();

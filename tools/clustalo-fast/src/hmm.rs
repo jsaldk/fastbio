@@ -224,7 +224,7 @@ pub fn build_hmm(prof: &[&[u8]], par: &HhParams) -> Hmm {
     }
     let l = lm;
     // ---- Filter2
-    let t_f = std::time::Instant::now();
+    let t_f = crate::pacc::now();
     let keep = filter2(&x, lw, l, n, keep, &nres);
     crate::pacc::add(&crate::pacc::FILT, t_f);
     let nfilt = keep.iter().filter(|&&v| v > 0).count();
@@ -286,10 +286,10 @@ pub fn build_hmm(prof: &[&[u8]], par: &HhParams) -> Hmm {
             first: &first,
             last: &last,
         };
-        let t_m = std::time::Instant::now();
+        let t_m = crate::pacc::now();
         neff_hmm = m_state(&ctx, &prof, &mut f, &mut tr, &mut neff_m, &sm.pb);
         crate::pacc::add(&crate::pacc::FTM, t_m);
-        let t_id = std::time::Instant::now();
+        let t_id = crate::pacc::now();
         i_state(&ctx, &prof, &mut tr, &mut neff_i);
         d_state(&ctx, &prof, &mut tr, &mut neff_d);
         crate::pacc::add(&crate::pacc::FTID, t_id);
@@ -440,11 +440,31 @@ impl<'a> FtCtx<'a> {
     }
 }
 
-/// Run the column tasks (local weights + Neff), in parallel when the total work is large.
+/// Run the column tasks (local weights + Neff), deduplicating identical member sets (since
+/// `column_task` is a pure function of `members` for a given `init` and `wg_rule`). Runs unique
+/// tasks in parallel when the total work is large.
 fn run_tasks(p: &Profile, tasks: &[(usize, Vec<usize>)], init: f32, rule_ge: bool) -> Vec<TaskOut> {
-    let work: usize = tasks.iter().map(|t| t.1.len()).sum::<usize>() * p.l;
-    let f = |t: &(usize, Vec<usize>)| {
-        column_task(p, &t.1, init, |ncol| {
+    if tasks.is_empty() {
+        return Vec::new();
+    }
+    let mut map: std::collections::HashMap<&[usize], usize> =
+        std::collections::HashMap::with_capacity(tasks.len());
+    let mut unique: Vec<&[usize]> = Vec::with_capacity(tasks.len());
+    let mut remap: Vec<usize> = Vec::with_capacity(tasks.len());
+    for t in tasks {
+        let key = t.1.as_slice();
+        if let Some(&ui) = map.get(key) {
+            remap.push(ui);
+        } else {
+            let ui = unique.len();
+            map.insert(key, ui);
+            unique.push(key);
+            remap.push(ui);
+        }
+    }
+    let work: usize = unique.iter().map(|m| m.len()).sum::<usize>() * p.l;
+    let f = |members: &&[usize]| {
+        column_task(p, members, init, |ncol| {
             if rule_ge {
                 ncol >= NCOLMIN
             } else {
@@ -452,11 +472,34 @@ fn run_tasks(p: &Profile, tasks: &[(usize, Vec<usize>)], init: f32, rule_ge: boo
             }
         })
     };
-    if work > 1 << 18 && tasks.len() > 1 {
-        tasks.par_iter().map(f).collect()
+    let unique_outs: Vec<TaskOut> = if work > 1 << 18 && unique.len() > 1 {
+        unique.par_iter().map(f).collect()
     } else {
-        tasks.iter().map(f).collect()
+        unique.iter().map(f).collect()
+    };
+    if unique_outs.len() == tasks.len() {
+        return unique_outs;
     }
+    let mut slots: Vec<Option<TaskOut>> = unique_outs.into_iter().map(Some).collect();
+    let mut refcnt = vec![0usize; slots.len()];
+    for &ui in &remap {
+        refcnt[ui] += 1;
+    }
+    let mut out = Vec::with_capacity(remap.len());
+    for ui in remap {
+        refcnt[ui] -= 1;
+        if refcnt[ui] == 0 {
+            out.push(slots[ui].take().unwrap());
+        } else {
+            let o = slots[ui].as_ref().unwrap();
+            out.push(TaskOut {
+                w: o.w.clone(),
+                neff: o.neff,
+                used_wg: o.used_wg,
+            });
+        }
+    }
+    out
 }
 
 fn m_state(

@@ -6,6 +6,7 @@
 use crate::hhmath::*;
 use crate::hmm::*;
 use crate::tree::{TNode, Tree};
+use std::cell::RefCell;
 
 const STOP: u8 = 0;
 const IM: u8 = 3;
@@ -85,7 +86,92 @@ fn pf_row(qi: &[f32; 20], tpt: &[f32], w: usize, out: &mut [f32]) {
     crate::simd::pf_row(qi, tpt, w, out);
 }
 
+/// Per-thread reusable scratch buffers for `mac_align`.
+#[derive(Default)]
+struct AlignWork {
+    tpt: Vec<f32>,
+    pfm: Vec<f32>,
+    fmm: Vec<f64>,
+    gd_p: Vec<f64>,
+    gd_c: Vec<f64>,
+    im_p: Vec<f64>,
+    im_c: Vec<f64>,
+    dg_p: Vec<f64>,
+    mi_p: Vec<f64>,
+    dg_c: Vec<f64>,
+    mi_c: Vec<f64>,
+    scale: Vec<f64>,
+    bmm_n: Vec<f64>,
+    bmm_c: Vec<f64>,
+    bgd: Vec<f64>,
+    bim: Vec<f64>,
+    bdg_n: Vec<f64>,
+    bmi_n: Vec<f64>,
+    bdg_c: Vec<f64>,
+    bmi_c: Vec<f64>,
+    bt: Vec<u8>,
+    sp: Vec<f64>,
+    sc: Vec<f64>,
+}
+
+impl AlignWork {
+    fn ensure(&mut self, ql: usize, w: usize) {
+        let cells = (ql + 1) * w;
+        if self.tpt.len() < 20 * w {
+            self.tpt.resize(20 * w, 0.0);
+        }
+        if self.pfm.len() < cells {
+            self.pfm.resize(cells, 0.0);
+        }
+        if self.fmm.len() < cells {
+            self.fmm.resize(cells, 0.0);
+        }
+        if self.bt.len() < cells {
+            self.bt.resize(cells, 0);
+        }
+        if self.scale.len() < ql + 2 {
+            self.scale.resize(ql + 2, 1.0);
+        }
+        let w1 = w + 1;
+        for v in [
+            &mut self.gd_p,
+            &mut self.gd_c,
+            &mut self.im_p,
+            &mut self.im_c,
+            &mut self.dg_p,
+            &mut self.mi_p,
+            &mut self.dg_c,
+            &mut self.mi_c,
+            &mut self.bmm_n,
+            &mut self.bmm_c,
+            &mut self.bgd,
+            &mut self.bim,
+            &mut self.bdg_n,
+            &mut self.bmi_n,
+            &mut self.bdg_c,
+            &mut self.bmi_c,
+            &mut self.sp,
+            &mut self.sc,
+        ] {
+            if v.len() < w1 {
+                v.resize(w1, 0.0);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static ALIGN_WORK: RefCell<AlignWork> = RefCell::new(AlignWork::default());
+}
+
 fn mac_align(q: &mut Hmm, t: &mut Hmm) -> Result<Path, AlignError> {
+    ALIGN_WORK.with(|cell| {
+        let mut wk = cell.borrow_mut();
+        mac_align_with(q, t, &mut wk)
+    })
+}
+
+fn mac_align_with(q: &mut Hmm, t: &mut Hmm, wk: &mut AlignWork) -> Result<Path, AlignError> {
     let ql = q.l;
     let tl = t.l;
     // irep == 1 transition overrides
@@ -116,56 +202,64 @@ fn mac_align(q: &mut Hmm, t: &mut Hmm) -> Result<Path, AlignError> {
         }
     }
     let mo = 60usize.min(((0.333f32 * ql.min(tl) as f32) as usize) + 1);
-    // cell_off only in the two corners (global alignment, no self, no exclstr)
-    let off = |i: usize, j: usize| -> bool {
-        (i < mo && (j as i64) >= i as i64 - mo as i64 + tl as i64 + 1 && j <= tl)
-            || (i + mo >= ql + 1
-                && i <= ql
-                && j >= 1
-                && (j as i64) < i as i64 + mo as i64 - ql as i64)
-    };
     let w = tl + 1;
-    // transposed template profile
-    let mut tpt = vec![0f32; 20 * w];
+    let cells = (ql + 1) * w;
+    let w1 = w + 1;
+    wk.ensure(ql, w);
+    let tpt = &mut wk.tpt[..20 * w];
     for j in 1..=tl {
         for a in 0..20 {
             tpt[a * w + j] = t.p[j][a];
         }
     }
-    let ttr: Vec<[f32; NTR]> = t.tr.clone();
+    let ttr = &t.tr;
     let cshift = 2f64.powf(-0.01f32 as f64);
-    let mut pfm = vec![0f32; (ql + 1) * w]; // ProbFwd matrix
-    let mut fmm = vec![0f64; (ql + 1) * w];
-    let mut gd = vec![0f64; w];
-    let mut im = vec![0f64; w];
-    let mut dg_p = vec![0f64; w];
-    let mut mi_p = vec![0f64; w];
-    let mut dg_c = vec![0f64; w];
-    let mut mi_c = vec![0f64; w];
-    let mut scale = vec![1f64; ql + 2];
+    let pfm = &mut wk.pfm[..cells];
+    let fmm = &mut wk.fmm[..cells];
+    let mut gd_p = &mut wk.gd_p[..w1];
+    let mut gd_c = &mut wk.gd_c[..w1];
+    let mut im_p = &mut wk.im_p[..w1];
+    let mut im_c = &mut wk.im_c[..w1];
+    let mut dg_p = &mut wk.dg_p[..w1];
+    let mut mi_p = &mut wk.mi_p[..w1];
+    let mut dg_c = &mut wk.dg_c[..w1];
+    let mut mi_c = &mut wk.mi_c[..w1];
+    let scale = &mut wk.scale[..ql + 2];
+    gd_p.fill(0.0);
+    gd_c.fill(0.0);
+    im_p.fill(0.0);
+    im_c.fill(0.0);
+    dg_p.fill(0.0);
+    mi_p.fill(0.0);
+    dg_c.fill(0.0);
+    mi_c.fill(0.0);
+    scale.fill(1.0);
     // ---- Forward
-    let tf = std::time::Instant::now();
+    let tf = crate::pacc::now();
     {
         let (pr, _) = pfm.split_at_mut(2 * w);
-        pf_row(&q.p[1], &tpt, w, &mut pr[w..2 * w]);
+        pf_row(&q.p[1], tpt, w, &mut pr[w..2 * w]);
     }
     let qtr1 = q.tr[1];
-    for j in 1..=tl {
-        if off(1, j) {
-            fmm[w + j] = 0.0;
-            mi_p[j] = 0.0;
-            dg_p[j] = 0.0;
-            im[j] = 0.0;
-            gd[j] = 0.0;
-        } else {
+    {
+        let jmax1 = (tl as i64).min(1i64 - mo as i64 + tl as i64) as usize;
+        fmm[w] = 0.0;
+        for j in 1..=jmax1 {
             let pf = pfm[w + j];
-            fmm[w + j] = (pf as f64) * cshift * 1.0f64;
+            fmm[w + j] = (pf as f64) * cshift;
             mi_p[j] = 0.0;
             dg_p[j] = 0.0;
             let tt = &ttr[j - 1];
-            im[j] = fmm[w + j - 1] * qtr1[M2I] as f64 * tt[M2M] as f64
-                + im[j - 1] * qtr1[I2I] as f64 * tt[M2M] as f64;
-            gd[j] = fmm[w + j - 1] * tt[M2D] as f64 + gd[j - 1] * tt[D2D] as f64;
+            im_p[j] = fmm[w + j - 1] * qtr1[M2I] as f64 * tt[M2M] as f64
+                + im_p[j - 1] * qtr1[I2I] as f64 * tt[M2M] as f64;
+            gd_p[j] = fmm[w + j - 1] * tt[M2D] as f64 + gd_p[j - 1] * tt[D2D] as f64;
+        }
+        if jmax1 < tl {
+            fmm[w + jmax1 + 1..w + tl + 1].fill(0.0);
+            mi_p[jmax1 + 1..=tl].fill(0.0);
+            dg_p[jmax1 + 1..=tl].fill(0.0);
+            im_p[jmax1 + 1..=tl].fill(0.0);
+            gd_p[jmax1 + 1..=tl].fill(0.0);
         }
     }
     let mut scale_prod = 1.0f64;
@@ -177,8 +271,10 @@ fn mac_align(q: &mut Hmm, t: &mut Hmm) -> Result<Path, AlignError> {
         }
         {
             let row = &mut pfm[i * w..(i + 1) * w];
-            pf_row(&q.p[i], &tpt, w, row);
+            pf_row(&q.p[i], tpt, w, row);
         }
+        let jmin = 1i64.max(i as i64 + mo as i64 - ql as i64) as usize;
+        let jmax = (tl as i64).min(i as i64 - mo as i64 + tl as i64) as usize;
         let si = scale[i];
         let qp = q.tr[i - 1];
         let qc = q.tr[i];
@@ -188,34 +284,26 @@ fn mac_align(q: &mut Hmm, t: &mut Hmm) -> Result<Path, AlignError> {
         };
         let pfr = &pfm[i * w..(i + 1) * w];
         // j = 1
-        let gd_prev1 = gd[1];
-        let im_prev1 = im[1];
-        let _ = (gd_prev1, im_prev1);
-        let mut gd_left; // F_GD[i][j-1]
-        let mut im_left;
-        let mut mm_left;
-        // keep previous-row GD/IM for diagonal use
-        let gd_prev = gd.clone();
-        let im_prev = im.clone();
-        if off(i, 1) {
-            fcur[1] = 0.0;
-            mi_c[1] = 0.0;
-            dg_c[1] = 0.0;
-            im[1] = 0.0;
-            gd[1] = 0.0;
+        if jmin > 1 {
+            fcur[1..jmin].fill(0.0);
+            mi_c[1..jmin].fill(0.0);
+            dg_c[1..jmin].fill(0.0);
+            im_c[1..jmin].fill(0.0);
+            gd_c[1..jmin].fill(0.0);
         } else {
-            fcur[1] = scale_prod * pfr[1] as f64 * 1.0f64 * cshift * 1.0f64;
-            im[1] = 0.0;
-            gd[1] = 0.0;
+            fcur[1] = scale_prod * pfr[1] as f64 * cshift;
+            im_c[1] = 0.0;
+            gd_c[1] = 0.0;
             let tt = &ttr[1];
             mi_c[1] = si
                 * (fprev[1] * qp[M2M] as f64 * tt[M2I] as f64
                     + mi_p[1] * qp[M2M] as f64 * tt[I2I] as f64);
             dg_c[1] = si * (fprev[1] * qp[M2D] as f64 + dg_p[1] * qp[D2D] as f64);
         }
-        mm_left = fcur[1];
-        gd_left = gd[1];
-        im_left = im[1];
+        let j0 = jmin.max(2);
+        let mut mm_left = fcur[j0 - 1];
+        let mut gd_left = gd_c[j0 - 1];
+        let mut im_left = im_c[j0 - 1];
         let mut pmax = 0f64;
         let (q_m2m, q_i2m, q_d2m, q_m2d, q_d2d) = (
             qp[M2M] as f64,
@@ -225,47 +313,46 @@ fn mac_align(q: &mut Hmm, t: &mut Hmm) -> Result<Path, AlignError> {
             qp[D2D] as f64,
         );
         let (qc_m2i, qc_i2i) = (qc[M2I] as f64, qc[I2I] as f64);
-        for j in 2..=tl {
-            if off(i, j) {
-                fcur[j] = 0.0;
-                mi_c[j] = 0.0;
-                dg_c[j] = 0.0;
-                im[j] = 0.0;
-                gd[j] = 0.0;
-            } else {
-                let tp = &ttr[j - 1];
-                let tc = &ttr[j];
-                let (tp_m2m, tp_d2m, tp_i2m, tp_m2d, tp_d2d) = (
-                    tp[M2M] as f64,
-                    tp[D2M] as f64,
-                    tp[I2M] as f64,
-                    tp[M2D] as f64,
-                    tp[D2D] as f64,
-                );
-                let sum = 0.0f64
-                    + fprev[j - 1] * q_m2m * tp_m2m
-                    + gd_prev[j - 1] * q_m2m * tp_d2m
-                    + im_prev[j - 1] * q_i2m * tp_m2m
-                    + dg_p[j - 1] * q_d2m * tp_m2m
-                    + mi_p[j - 1] * q_m2m * tp_i2m;
-                let mm = pfr[j] as f64 * cshift * 1.0f64 * si * sum;
-                let g = mm_left * tp_m2d + gd_left * tp_d2d + 0.0;
-                let ii = mm_left * qc_m2i * tp_m2m + im_left * qc_i2i * tp_m2m + 0.0;
-                dg_c[j] = si * (fprev[j] * q_m2d + dg_p[j] * q_d2d);
-                mi_c[j] =
-                    si * (fprev[j] * q_m2m * tc[M2I] as f64 + mi_p[j] * q_m2m * tc[I2I] as f64);
-                fcur[j] = mm;
-                gd[j] = g;
-                im[j] = ii;
-                if mm > pmax {
-                    pmax = mm;
-                }
+        for j in j0..=jmax {
+            let tp = &ttr[j - 1];
+            let tc = &ttr[j];
+            let (tp_m2m, tp_d2m, tp_i2m, tp_m2d, tp_d2d) = (
+                tp[M2M] as f64,
+                tp[D2M] as f64,
+                tp[I2M] as f64,
+                tp[M2D] as f64,
+                tp[D2D] as f64,
+            );
+            let sum = fprev[j - 1] * q_m2m * tp_m2m
+                + gd_p[j - 1] * q_m2m * tp_d2m
+                + im_p[j - 1] * q_i2m * tp_m2m
+                + dg_p[j - 1] * q_d2m * tp_m2m
+                + mi_p[j - 1] * q_m2m * tp_i2m;
+            let mm = pfr[j] as f64 * cshift * si * sum;
+            let g = mm_left * tp_m2d + gd_left * tp_d2d;
+            let ii = mm_left * qc_m2i * tp_m2m + im_left * qc_i2i * tp_m2m;
+            dg_c[j] = si * (fprev[j] * q_m2d + dg_p[j] * q_d2d);
+            mi_c[j] = si * (fprev[j] * q_m2m * tc[M2I] as f64 + mi_p[j] * q_m2m * tc[I2I] as f64);
+            fcur[j] = mm;
+            gd_c[j] = g;
+            im_c[j] = ii;
+            if mm > pmax {
+                pmax = mm;
             }
-            mm_left = fcur[j];
-            gd_left = gd[j];
-            im_left = im[j];
+            mm_left = mm;
+            gd_left = g;
+            im_left = ii;
+        }
+        if jmax < tl {
+            fcur[jmax + 1..=tl].fill(0.0);
+            mi_c[jmax + 1..=tl].fill(0.0);
+            dg_c[jmax + 1..=tl].fill(0.0);
+            im_c[jmax + 1..=tl].fill(0.0);
+            gd_c[jmax + 1..=tl].fill(0.0);
         }
         scale[i + 1] = 1.0 / (pmax + 1.0);
+        std::mem::swap(&mut gd_p, &mut gd_c);
+        std::mem::swap(&mut im_p, &mut im_c);
         std::mem::swap(&mut dg_p, &mut dg_c);
         std::mem::swap(&mut mi_p, &mut mi_c);
     }
@@ -287,20 +374,20 @@ fn mac_align(q: &mut Hmm, t: &mut Hmm) -> Result<Path, AlignError> {
     }
     crate::pacc::add(&crate::pacc::FWD, tf);
     // ---- Backward (posterior written into fmm)
-    let tb = std::time::Instant::now();
-    let mut bmm_n = vec![0f64; w + 1];
-    let mut bmm_c = vec![0f64; w + 1];
-    let mut bgd = vec![0f64; w + 1];
-    let mut bim = vec![0f64; w + 1];
-    let mut bdg_n = vec![0f64; w + 1];
-    let mut bmi_n = vec![0f64; w + 1];
-    let mut bdg_c = vec![0f64; w + 1];
-    let mut bmi_c = vec![0f64; w + 1];
-    for j in 1..=tl {
-        bmm_n[j] = if off(ql, j) { 0.0 } else { scale[ql + 1] };
-        bdg_n[j] = 0.0;
-        bmi_n[j] = 0.0;
-    }
+    let tb = crate::pacc::now();
+    let mut bmm_n = &mut wk.bmm_n[..w1];
+    let mut bmm_c = &mut wk.bmm_c[..w1];
+    let bgd = &mut wk.bgd[..w1];
+    let bim = &mut wk.bim[..w1];
+    let mut bdg_n = &mut wk.bdg_n[..w1];
+    let mut bmi_n = &mut wk.bmi_n[..w1];
+    let mut bdg_c = &mut wk.bdg_c[..w1];
+    let mut bmi_c = &mut wk.bmi_c[..w1];
+    let jmin_ql = 1i64.max(ql as i64 + mo as i64 - ql as i64) as usize;
+    bmm_n[1..jmin_ql].fill(0.0);
+    bmm_n[jmin_ql..=tl].fill(scale[ql + 1]);
+    bdg_n[1..=tl].fill(0.0);
+    bmi_n[1..=tl].fill(0.0);
     for j in 1..=tl {
         let r = fmm[ql * w + j] / pfw;
         fmm[ql * w + j] = bmm_n[j] * r;
@@ -312,11 +399,21 @@ fn mac_align(q: &mut Hmm, t: &mut Hmm) -> Result<Path, AlignError> {
         i -= 1;
         scale_prod *= scale[i + 1];
         let s1 = scale[i + 1];
-        bmm_c[tl] = if off(i, tl) { 0.0 } else { scale_prod };
-        bim[tl] = 0.0;
-        bmi_c[tl] = 0.0;
-        bdg_c[tl] = 0.0;
-        bgd[tl] = 0.0;
+        let jmin = 1i64.max(i as i64 + mo as i64 - ql as i64) as usize;
+        let jmax = (tl as i64).min(i as i64 - mo as i64 + tl as i64) as usize;
+        if jmax < tl {
+            bmm_c[jmax + 1..=tl].fill(0.0);
+            bgd[jmax + 1..=tl].fill(0.0);
+            bim[jmax + 1..=tl].fill(0.0);
+            bdg_c[jmax + 1..=tl].fill(0.0);
+            bmi_c[jmax + 1..=tl].fill(0.0);
+        } else {
+            bmm_c[tl] = scale_prod;
+            bim[tl] = 0.0;
+            bmi_c[tl] = 0.0;
+            bdg_c[tl] = 0.0;
+            bgd[tl] = 0.0;
+        }
         let qt = q.tr[i];
         let (q_m2m, q_m2d, q_m2i, q_i2m, q_i2i, q_d2m, q_d2d) = (
             qt[M2M] as f64,
@@ -328,43 +425,42 @@ fn mac_align(q: &mut Hmm, t: &mut Hmm) -> Result<Path, AlignError> {
             qt[D2D] as f64,
         );
         let pfr = &pfm[(i + 1) * w..(i + 2) * w];
-        let mut j = tl;
-        while j > 1 {
+        let jhi = jmax.min(tl - 1);
+        let mut j = jhi + 1;
+        while j > jmin {
             j -= 1;
-            if off(i, j) {
-                bmm_c[j] = 0.0;
-                bgd[j] = 0.0;
-                bim[j] = 0.0;
-                bdg_c[j] = 0.0;
-                bmi_c[j] = 0.0;
-            } else {
-                let tt = &ttr[j];
-                let (t_m2m, t_m2d, t_m2i, t_i2m, t_i2i, t_d2m, t_d2d) = (
-                    tt[M2M] as f64,
-                    tt[M2D] as f64,
-                    tt[M2I] as f64,
-                    tt[I2M] as f64,
-                    tt[I2I] as f64,
-                    tt[D2M] as f64,
-                    tt[D2D] as f64,
-                );
-                let pmatch = bmm_n[j + 1] * pfr[j + 1] as f64 * 1.0f64 * cshift * s1;
-                let b_mm = 0.0f64
-                    + pmatch * q_m2m * t_m2m
-                    + bgd[j + 1] * t_m2d
-                    + bim[j + 1] * q_m2i * t_m2m
-                    + bdg_n[j] * q_m2d * s1
-                    + bmi_n[j] * q_m2m * t_m2i * s1;
-                let b_gd = pmatch * q_m2m * t_d2m + bgd[j + 1] * t_d2d;
-                let b_im = pmatch * q_i2m * t_m2m + bim[j + 1] * q_i2i * t_m2m;
-                let b_dg = pmatch * q_d2m * t_m2m + bdg_n[j] * q_d2d * s1;
-                let b_mi = pmatch * q_m2m * t_i2m + bmi_n[j] * q_m2m * t_i2i * s1;
-                bmm_c[j] = b_mm;
-                bgd[j] = b_gd;
-                bim[j] = b_im;
-                bdg_c[j] = b_dg;
-                bmi_c[j] = b_mi;
-            }
+            let tt = &ttr[j];
+            let (t_m2m, t_m2d, t_m2i, t_i2m, t_i2i, t_d2m, t_d2d) = (
+                tt[M2M] as f64,
+                tt[M2D] as f64,
+                tt[M2I] as f64,
+                tt[I2M] as f64,
+                tt[I2I] as f64,
+                tt[D2M] as f64,
+                tt[D2D] as f64,
+            );
+            let pmatch = bmm_n[j + 1] * pfr[j + 1] as f64 * cshift * s1;
+            let b_mm = pmatch * q_m2m * t_m2m
+                + bgd[j + 1] * t_m2d
+                + bim[j + 1] * q_m2i * t_m2m
+                + bdg_n[j] * q_m2d * s1
+                + bmi_n[j] * q_m2m * t_m2i * s1;
+            let b_gd = pmatch * q_m2m * t_d2m + bgd[j + 1] * t_d2d;
+            let b_im = pmatch * q_i2m * t_m2m + bim[j + 1] * q_i2i * t_m2m;
+            let b_dg = pmatch * q_d2m * t_m2m + bdg_n[j] * q_d2d * s1;
+            let b_mi = pmatch * q_m2m * t_i2m + bmi_n[j] * q_m2m * t_i2i * s1;
+            bmm_c[j] = b_mm;
+            bgd[j] = b_gd;
+            bim[j] = b_im;
+            bdg_c[j] = b_dg;
+            bmi_c[j] = b_mi;
+        }
+        if jmin > 1 {
+            bmm_c[1..jmin].fill(0.0);
+            bgd[1..jmin].fill(0.0);
+            bim[1..jmin].fill(0.0);
+            bdg_c[1..jmin].fill(0.0);
+            bmi_c[1..jmin].fill(0.0);
         }
         for j in 1..=tl {
             let r = fmm[i * w + j] / pfw;
@@ -382,11 +478,13 @@ fn mac_align(q: &mut Hmm, t: &mut Hmm) -> Result<Path, AlignError> {
     }
     crate::pacc::add(&crate::pacc::BWD, tb);
     // ---- MAC
-    let tm = std::time::Instant::now();
-    let post = &fmm;
-    let mut bt = vec![0u8; (ql + 1) * w];
-    let mut sp = vec![0f64; w + 1];
-    let mut sc = vec![0f64; w + 1];
+    let tm = crate::pacc::now();
+    let post = &fmm[..];
+    let bt = &mut wk.bt[..cells];
+    let mut sp = &mut wk.sp[..w1];
+    let mut sc = &mut wk.sc[..w1];
+    sp.fill(0.0);
+    sc.fill(0.0);
     let mut score_mac = -(i32::MAX as f64);
     let (mut i2, mut j2) = (0usize, 0usize);
     for i in 1..=ql {
@@ -400,10 +498,10 @@ fn mac_align(q: &mut Hmm, t: &mut Hmm) -> Result<Path, AlignError> {
         let brow = &mut bt[i * w..(i + 1) * w];
         for j in jmin..=jmax {
             let b = prow[j];
-            let v1 = b - 0.0;
-            let v2 = sp[j - 1] + b - 0.0;
-            let v3 = sp[j] - 0.5 * 0.0;
-            let v4 = sc[j - 1] - 0.5 * 0.0;
+            let v1 = b;
+            let v2 = sp[j - 1] + b;
+            let v3 = sp[j];
+            let v4 = sc[j - 1];
             let (mut m, mut st) = if v1 > v2 { (v1, STOP) } else { (v2, MM) };
             if v3 > m {
                 m = v3;
@@ -421,9 +519,7 @@ fn mac_align(q: &mut Hmm, t: &mut Hmm) -> Result<Path, AlignError> {
                 score_mac = m;
             }
         }
-        for j in jmax + 1..=tl {
-            sc[j] = 0.0;
-        }
+        sc[jmax + 1..=tl].fill(0.0);
         if sc[jmax] > score_mac {
             i2 = i;
             j2 = jmax;
@@ -595,7 +691,7 @@ pub fn hhalign_pair(
     tp: &[&[u8]],
 ) -> Result<(Vec<Vec<u8>>, Vec<Vec<u8>>), AlignError> {
     let par = PROTEIN_PARAMS;
-    let th = std::time::Instant::now();
+    let th = crate::pacc::now();
     let (mut q, mut t) = if qp.len() + tp.len() > 64 {
         rayon::join(|| build_hmm(qp, &par), || build_hmm(tp, &par))
     } else {
@@ -605,7 +701,7 @@ pub fn hhalign_pair(
     include_null(&q, &mut t);
     crate::pacc::add(&crate::pacc::HMM, th);
     let path = mac_align(&mut q, &mut t)?;
-    let tasm = std::time::Instant::now();
+    let tasm = crate::pacc::now();
     let cap = q.l + t.l + 8;
     let mut qa = Half::new(&q.seq, q.l, q.has_inserts, cap);
     let mut ta = Half::new(&t.seq, t.l, t.has_inserts, cap);

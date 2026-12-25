@@ -32,6 +32,30 @@ long5000  (5000 x 505)   CPU 16 threads   28.3x                 439.46 s -> 15.5
 
 Matched `--threads 16` speedups span **10.2x to 28.3x** across the 7 cohorts (single-threaded `--threads 1` vs `--threads 1`: **2.4x / 2.2x / 2.2x / 2.1x / 2.0x / 3.2x / 3.1x**).
 
+### `v0.1.0` -> `v0.2.0` optimization pass (AMD EPYC 7452, AVX2, `--device cpu`)
+
+Measured on `green-clustering` with synthetic 4-subfamily protein benchmarks (250–500 sequences, 250–450 aa). Every output is byte-identical to `v0.1.0` (and `1t == 16t` exact).
+
+```text
+Cohort (seqs x avg len)   Threads   Speedup   v0.1.0 -> v0.2.0   RSS v0.1.0 -> v0.2.0   Parity
+------------------------  --------  --------  -----------------  ---------------------  -------
+prot250_250 (250 x 250)   1t        1.96x     4.54 s -> 2.32 s   6.0 MB -> 6.0 MB       EXACT
+prot250_250 (250 x 250)   8t        1.81x     0.76 s -> 0.42 s   9.0 MB -> 10.0 MB      EXACT
+prot250_250 (250 x 250)   16t       1.80x     0.63 s -> 0.35 s   10.0 MB -> 10.0 MB     EXACT
+prot500_250 (500 x 250)   1t        1.70x     7.32 s -> 4.31 s   7.8 MB -> 7.7 MB       EXACT
+prot500_250 (500 x 250)   8t        1.63x     1.11 s -> 0.68 s   15.5 MB -> 17.5 MB     EXACT
+prot500_250 (500 x 250)   16t       1.43x     0.77 s -> 0.54 s   22.2 MB -> 26.2 MB     EXACT
+prot500_450 (500 x 450)   1t        2.01x     23.05 s -> 11.46 s 13.6 MB -> 12.2 MB     EXACT
+prot500_450 (500 x 450)   8t        1.88x     3.16 s -> 1.68 s   34.3 MB -> 37.8 MB     EXACT
+prot500_450 (500 x 450)   16t       1.73x     1.89 s -> 1.09 s   55.0 MB -> 62.1 MB     EXACT
+```
+
+Key `v0.2.0` changes (all bit-exact, zero aligned ZMM ops, 0 `libcuda` loads under `--device cpu`):
+- **HHalign `run_tasks` deduplication (`src/hmm.rs`):** memoizes identical active-member slices within each `m_state`/`d_state`/`i_state` call, cutting `prot500_450` tasks from **137,206 -> 71,242** (`1.93x`).
+- **Local weights & Neff (`src/ftw.rs`):** thread-local reusable `FtWork` scratch buffers, single-pass column-major `xs` (drops `xr` transpose and unused `valid` array), skips all-gap columns (`naa == 0`), `m == 1` O(L) fast path, and 8-column interleaved branchless Neff accumulation (`task neff`: **8.60 s -> 2.86 s**, `3.01x`; `task gather`: **6.09 s -> 2.42 s**, `2.52x`; `task weights`: **2.39 s -> 1.06 s**, `2.26x`).
+- **MAC Forward/Backward (`src/align.rs`):** thread-local `AlignWork` buffers, removes per-row `gd.clone()`/`im.clone()`, and iterates only over the active `jmin..=jmax` band (`forward`: **1.32 s -> 0.85 s**, `1.54x`).
+- **k-tuple & profiling (`src/ktuple.rs`, `src/lib.rs`):** stack-allocated `slope_ranges` window buffer (no per-pair `Vec` alloc) and `CLUSTALO_FAST_PROFILE`-gated timers/atomics.
+
 ### GPU
 
 Matched on one node: NVIDIA GeForce RTX 3070 Ti (8 GB) + 16-core Intel Xeon E5-2687W v2 (2013, AVX without AVX2, so the CPU side of `clustalo-fast` runs its scalar path here). Upstream `--threads 16` (default OpenMP settings) vs `clustalo-fast --device cuda --threads 16` (CU13 library) on the same node.

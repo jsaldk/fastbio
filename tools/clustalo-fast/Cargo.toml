@@ -1,6 +1,6 @@
 [package]
 name = "clustalo-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Native Rust + C SIMD + CUDA reimplementation of Clustal Omega 1.2.4 (mBed + HHalign MAC) with output parity"
 license = "GPL-2.0-or-later"

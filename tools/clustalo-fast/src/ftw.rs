@@ -6,8 +6,9 @@
 //! *independent* reductions (members for the weights, columns for the frequencies), so every
 //! path is bit-identical to the scalar reference.
 
-use crate::hhmath::{fast_log2, normalize_to1, ANY, ENDGAP};
+use crate::hhmath::{fast_log2, normalize_to1, ENDGAP};
 use crate::simd::{level, Level};
+use std::cell::RefCell;
 
 pub const NCOLMIN: i32 = 10;
 pub static TASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -73,6 +74,20 @@ pub fn row_spans(x: &[u8], lw: usize, l: usize, n: usize) -> (Vec<u32>, Vec<u32>
     (first, last)
 }
 
+/// Per-thread reusable scratch buffers for `column_task`.
+#[derive(Default)]
+struct FtWork {
+    diff: Vec<i32>,
+    vcols: Vec<u32>,
+    xs: Vec<u8>,
+    inv: Vec<f64>,
+    w: Vec<f32>,
+}
+
+thread_local! {
+    static FT_WORK: RefCell<FtWork> = RefCell::new(FtWork::default());
+}
+
 /// Local weights + Neff for one column's member set.
 /// `wg_rule(ncol)` decides whether the global weights replace the local ones.
 pub fn column_task(
@@ -81,12 +96,62 @@ pub fn column_task(
     init: f32,
     wg_rule: impl Fn(i32) -> bool,
 ) -> TaskOut {
+    FT_WORK.with(|cell| {
+        let mut wk = cell.borrow_mut();
+        column_task_with(p, members, init, wg_rule, &mut wk)
+    })
+}
+
+fn column_task_with(
+    p: &Profile,
+    members: &[usize],
+    init: f32,
+    wg_rule: impl Fn(i32) -> bool,
+    wk: &mut FtWork,
+) -> TaskOut {
     let l = p.l;
     let m = members.len();
+    if m == 1 {
+        let k = members[0];
+        let (f, e) = (p.first[k] as usize, p.last[k] as usize);
+        let mut ncol = 0i32;
+        if f <= e {
+            let row = &p.x[k * p.lw..k * p.lw + l + 1];
+            for &v in &row[f..=e] {
+                if v < 20 {
+                    ncol += 1;
+                }
+            }
+        }
+        let used_wg = wg_rule(ncol);
+        let w0 = if used_wg {
+            p.wg[k]
+        } else {
+            let mut acc = init;
+            for _ in 0..ncol {
+                acc = (acc as f64 + 1.0) as f32;
+            }
+            acc
+        };
+        if crate::profile_enabled() {
+            TASKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            WORK.fetch_add(ncol as u64, std::sync::atomic::Ordering::Relaxed);
+            WORKL.fetch_add(l as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        return TaskOut {
+            w: vec![w0],
+            neff: 1.0,
+            used_wg,
+        };
+    }
     let mp = m.div_ceil(MPAD) * MPAD;
-    let t1 = std::time::Instant::now();
+    let t1 = crate::pacc::now();
     // ENDGAP count per column from the member spans (difference array)
-    let mut diff = vec![0i32; l + 2];
+    if wk.diff.len() < l + 2 {
+        wk.diff.resize(l + 2, 0);
+    }
+    let diff = &mut wk.diff[..l + 2];
+    diff.fill(0);
     for &k in members {
         let (f, e) = (p.first[k] as usize, p.last[k] as usize);
         if f > e {
@@ -100,86 +165,116 @@ pub fn column_task(
         }
     }
     let lim = MAXENDGAPFRAC * m as f32;
-    let mut valid = vec![false; l + 1];
-    let mut vcols: Vec<u32> = Vec::new();
+    wk.vcols.clear();
     let mut run = 0i32;
     for j in 1..=l {
         run += diff[j];
         if !((run as f32) > lim) {
-            valid[j] = true;
-            vcols.push(j as u32);
+            wk.vcols.push(j as u32);
         }
     }
-    let nv = vcols.len();
-    TASKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    WORK.fetch_add((m * nv) as u64, std::sync::atomic::Ordering::Relaxed);
-    WORKL.fetch_add((m * l) as u64, std::sync::atomic::Ordering::Relaxed);
+    let nv = wk.vcols.len();
+    if crate::profile_enabled() {
+        TASKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        WORK.fetch_add((m * nv) as u64, std::sync::atomic::Ordering::Relaxed);
+        WORKL.fetch_add((m * l) as u64, std::sync::atomic::Ordering::Relaxed);
+    }
     crate::pacc::add(&crate::pacc::T1, t1);
-    let t2 = std::time::Instant::now();
-    // gathered codes of the members on valid columns: xs (column-major, for the per-member
-    // weight chains) and xr (member-major, for the per-column frequency sums), plus counts
-    let nvp = nv.div_ceil(16) * 16;
-    let mut xs = vec![ENDGAP; nv * mp];
-    let mut xr = vec![ENDGAP; m * nvp];
-    let mut inv = vec![0f64; nv * IW];
-    let mut ncol = 0;
-    for (vi, &j) in vcols.iter().enumerate() {
+    let t2 = crate::pacc::now();
+    // Gathered codes of the members on valid columns (column-major only: xs[vi * mp + r]),
+    // plus inv tables; columns with naa == 0 contribute nothing to weights or Neff.
+    let xs_need = nv * mp;
+    if wk.xs.len() < xs_need {
+        wk.xs.resize(xs_need, ENDGAP);
+    }
+    let inv_need = nv * IW;
+    if wk.inv.len() < inv_need {
+        wk.inv.resize(inv_need, 0.0);
+    }
+    let xs = &mut wk.xs[..xs_need];
+    let inv = &mut wk.inv[..inv_need];
+    let mut ncol = 0usize;
+    for &j in &wk.vcols {
         let j = j as usize;
         let src = &p.xt[j * p.n..j * p.n + p.n];
-        let dst = &mut xs[vi * mp..vi * mp + m];
-        let mut c = [[0i32; 24]; 4];
-        let mut r = 0;
-        while r + 4 <= m {
-            for t in 0..4 {
-                let v = src[members[r + t]];
-                dst[r + t] = v;
-                xr[(r + t) * nvp + vi] = v;
-                c[t][v as usize] += 1;
+        let dst = &mut xs[ncol * mp..ncol * mp + mp];
+        let mut ca = [0i32; 32];
+        if m == p.n {
+            dst[..m].copy_from_slice(src);
+            for &v in src {
+                ca[(v & 31) as usize] += 1;
             }
-            r += 4;
-        }
-        while r < m {
-            let v = src[members[r]];
-            dst[r] = v;
-            xr[r * nvp + vi] = v;
-            c[0][v as usize] += 1;
-            r += 1;
+        } else {
+            let mut r = 0;
+            while r + 4 <= m {
+                let v0 = src[members[r]];
+                let v1 = src[members[r + 1]];
+                let v2 = src[members[r + 2]];
+                let v3 = src[members[r + 3]];
+                dst[r] = v0;
+                dst[r + 1] = v1;
+                dst[r + 2] = v2;
+                dst[r + 3] = v3;
+                ca[(v0 & 31) as usize] += 1;
+                ca[(v1 & 31) as usize] += 1;
+                ca[(v2 & 31) as usize] += 1;
+                ca[(v3 & 31) as usize] += 1;
+                r += 4;
+            }
+            while r < m {
+                let v = src[members[r]];
+                dst[r] = v;
+                ca[(v & 31) as usize] += 1;
+                r += 1;
+            }
         }
         let mut naa = 0;
-        let mut ca = [0i32; 20];
-        for a in 0..20 {
-            ca[a] = c[0][a] + c[1][a] + c[2][a] + c[3][a];
-            if ca[a] != 0 {
+        for &cnt in &ca[..20] {
+            if cnt != 0 {
                 naa += 1;
             }
         }
         if naa == 0 {
             continue;
         }
-        ncol += 1;
-        for a in 0..20 {
-            if ca[a] != 0 {
-                inv[vi * IW + a] = 1.0f64 / ((ca[a] * naa) as f32) as f64;
-            }
+        if m < mp {
+            dst[m..mp].fill(ENDGAP);
         }
+        let iv = &mut inv[ncol * IW..ncol * IW + IW];
+        for a in 0..20 {
+            iv[a] = if ca[a] != 0 {
+                1.0f64 / ((ca[a] * naa) as f32) as f64
+            } else {
+                0.0
+            };
+        }
+        iv[20..IW].fill(0.0);
+        ncol += 1;
     }
     crate::pacc::add(&crate::pacc::T2, t2);
-    let t3 = std::time::Instant::now();
-    let mut w = vec![init; mp];
-    weights(&xs, mp, nv, &inv, &mut w);
+    let t3 = crate::pacc::now();
+    if wk.w.len() < mp {
+        wk.w.resize(mp, init);
+    }
+    let wbuf = &mut wk.w[..mp];
+    wbuf.fill(init);
+    weights(xs, mp, ncol, inv, wbuf);
     crate::pacc::add(&crate::pacc::T3, t3);
-    w.truncate(m);
-    let used_wg = wg_rule(ncol);
+    let w_slice = &mut wbuf[..m];
+    let used_wg = wg_rule(ncol as i32);
     if used_wg {
         for (r, &k) in members.iter().enumerate() {
-            w[r] = p.wg[k];
+            w_slice[r] = p.wg[k];
         }
     }
-    let t4 = std::time::Instant::now();
-    let neff = neff(&xr, nvp, nv, &w, ncol);
+    let t4 = crate::pacc::now();
+    let neff = neff_from_xs(xs, mp, m, ncol, w_slice);
     crate::pacc::add(&crate::pacc::T4, t4);
-    let _ = &valid;
-    TaskOut { w, neff, used_wg }
+    TaskOut {
+        w: w_slice.to_vec(),
+        neff,
+        used_wg,
+    }
 }
 
 fn weights(xs: &[u8], mp: usize, nv: usize, inv: &[f64], w: &mut [f32]) {
@@ -274,130 +369,84 @@ unsafe fn weights_avx2(xs: &[u8], mp: usize, nv: usize, inv: &[f64], w: &mut [f3
     }
 }
 
-/// Neff = 2^(-sum_j sum_a f_ja log2 f_ja / ncol) over the valid columns, with f_j the normalised
-/// weighted residue counts of the members (accumulated in member order).
-/// xr[r * nvp + vi] holds the code of member r at valid column vi.
-fn neff(xr: &[u8], nvp: usize, nv: usize, w: &[f32], ncol: i32) -> f32 {
-    let mut fj = vec![0f32; nvp * 20];
-    accumulate(xr, nvp, nv, w, &mut fj);
+/// Neff = 2^(-sum_j sum_a f_ja log2 f_ja / ncol) over the non-empty valid columns, with f_j the
+/// normalised weighted residue counts of the members accumulated in ascending member order directly
+/// from column-major `xs`. Processes up to 8 columns simultaneously for ILP while keeping each
+/// column's summation order strictly ascending in `r`.
+fn neff_from_xs(xs: &[u8], mp: usize, m: usize, ncol: usize, w: &[f32]) -> f32 {
+    if ncol == 0 {
+        return 1.0;
+    }
+    let w = &w[..m];
     let mut s = 0f32;
-    for vi in 0..nv {
-        let f = &mut fj[vi * 20..vi * 20 + 20];
-        normalize_to1(f, 20, None);
-        for a in 0..20 {
-            if (f[a] as f64) > 1E-10 {
-                s -= f[a] * fast_log2(f[a]);
-            }
-        }
-    }
-    if ncol > 0 {
-        2f64.powf((s / ncol as f32) as f64) as f32
-    } else {
-        1.0
-    }
-}
-
-/// fj[vi*20 + a] = sum over members r (in order) of w[r] where xr[r][vi] == a.
-fn accumulate(xr: &[u8], nvp: usize, nv: usize, w: &[f32], fj: &mut [f32]) {
-    let m = w.len();
-    let mut v0 = 0usize;
-    #[cfg(target_arch = "x86_64")]
-    {
-        match level() {
-            Level::Avx512 => unsafe {
-                while v0 < nv {
-                    acc_block_avx512(xr, nvp, m, w, v0, fj);
-                    v0 += 16;
-                }
-            },
-            Level::Avx2 => unsafe {
-                while v0 < nv {
-                    acc_block_avx2(xr, nvp, m, w, v0, fj);
-                    v0 += 8;
-                }
-            },
-            Level::Scalar => {}
-        }
-    }
-    // scalar: 4 interleaved columns for ILP (xr is padded to a multiple of 16 columns)
-    while v0 < nv {
-        let mut f = [[0f32; 20]; 4];
+    let mut vi = 0usize;
+    while vi + 8 <= ncol {
+        let c0 = &xs[vi * mp..vi * mp + m];
+        let c1 = &xs[(vi + 1) * mp..(vi + 1) * mp + m];
+        let c2 = &xs[(vi + 2) * mp..(vi + 2) * mp + m];
+        let c3 = &xs[(vi + 3) * mp..(vi + 3) * mp + m];
+        let c4 = &xs[(vi + 4) * mp..(vi + 4) * mp + m];
+        let c5 = &xs[(vi + 5) * mp..(vi + 5) * mp + m];
+        let c6 = &xs[(vi + 6) * mp..(vi + 6) * mp + m];
+        let c7 = &xs[(vi + 7) * mp..(vi + 7) * mp + m];
+        let mut f = [[0f32; 32]; 8];
         for r in 0..m {
-            let row = &xr[r * nvp + v0..r * nvp + v0 + 4];
             let wr = w[r];
-            for t in 0..4 {
-                let v = row[t];
-                if v < ANY {
-                    f[t][v as usize] += wr;
+            f[0][(c0[r] & 31) as usize] += wr;
+            f[1][(c1[r] & 31) as usize] += wr;
+            f[2][(c2[r] & 31) as usize] += wr;
+            f[3][(c3[r] & 31) as usize] += wr;
+            f[4][(c4[r] & 31) as usize] += wr;
+            f[5][(c5[r] & 31) as usize] += wr;
+            f[6][(c6[r] & 31) as usize] += wr;
+            f[7][(c7[r] & 31) as usize] += wr;
+        }
+        for fi in &mut f {
+            normalize_to1(&mut fi[..20], 20, None);
+            for &fa in &fi[..20] {
+                if (fa as f64) > 1E-10 {
+                    s -= fa * fast_log2(fa);
                 }
             }
         }
-        for t in 0..4 {
-            fj[(v0 + t) * 20..(v0 + t) * 20 + 20].copy_from_slice(&f[t]);
-        }
-        v0 += 4;
+        vi += 8;
     }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
-unsafe fn acc_block_avx512(xr: &[u8], nvp: usize, m: usize, w: &[f32], v0: usize, fj: &mut [f32]) {
-    use std::arch::x86_64::*;
-    let mut tmp = [[0f32; 16]; 20];
-    // two passes of 10 residue codes keep accumulators + codes in registers
-    for half in 0..2 {
-        let mut acc = [_mm512_setzero_ps(); 10];
-        let codes: [__m512i; 10] =
-            std::array::from_fn(|a| _mm512_set1_epi32((half * 10 + a) as i32));
+    while vi + 4 <= ncol {
+        let c0 = &xs[vi * mp..vi * mp + m];
+        let c1 = &xs[(vi + 1) * mp..(vi + 1) * mp + m];
+        let c2 = &xs[(vi + 2) * mp..(vi + 2) * mp + m];
+        let c3 = &xs[(vi + 3) * mp..(vi + 3) * mp + m];
+        let mut f = [[0f32; 32]; 4];
         for r in 0..m {
-            let v = _mm512_cvtepu8_epi32(_mm_loadu_si128(
-                xr.as_ptr().add(r * nvp + v0) as *const __m128i
-            ));
-            let wv = _mm512_set1_ps(*w.get_unchecked(r));
-            for a in 0..10 {
-                let mk = _mm512_cmpeq_epi32_mask(v, codes[a]);
-                acc[a] = _mm512_mask_add_ps(acc[a], mk, acc[a], wv);
+            let wr = w[r];
+            f[0][(c0[r] & 31) as usize] += wr;
+            f[1][(c1[r] & 31) as usize] += wr;
+            f[2][(c2[r] & 31) as usize] += wr;
+            f[3][(c3[r] & 31) as usize] += wr;
+        }
+        for fi in &mut f {
+            normalize_to1(&mut fi[..20], 20, None);
+            for &fa in &fi[..20] {
+                if (fa as f64) > 1E-10 {
+                    s -= fa * fast_log2(fa);
+                }
             }
         }
-        for a in 0..10 {
-            _mm512_storeu_ps(tmp[half * 10 + a].as_mut_ptr(), acc[a]);
-        }
+        vi += 4;
     }
-    for t in 0..16 {
-        let f = &mut fj[(v0 + t) * 20..(v0 + t) * 20 + 20];
-        for a in 0..20 {
-            f[a] = tmp[a][t];
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn acc_block_avx2(xr: &[u8], nvp: usize, m: usize, w: &[f32], v0: usize, fj: &mut [f32]) {
-    use std::arch::x86_64::*;
-    let mut tmp = [[0f32; 8]; 20];
-    for q in 0..4 {
-        let mut acc = [_mm256_setzero_ps(); 5];
-        let codes: [__m256i; 5] = std::array::from_fn(|a| _mm256_set1_epi32((q * 5 + a) as i32));
+    while vi < ncol {
+        let col = &xs[vi * mp..vi * mp + m];
+        let mut f = [0f32; 32];
         for r in 0..m {
-            let v = _mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                xr.as_ptr().add(r * nvp + v0) as *const __m128i
-            ));
-            let wv = _mm256_set1_ps(*w.get_unchecked(r));
-            for a in 0..5 {
-                let mk = _mm256_castsi256_ps(_mm256_cmpeq_epi32(v, codes[a]));
-                // masked-out lanes add +0.0, which leaves a non-negative accumulator unchanged
-                acc[a] = _mm256_add_ps(acc[a], _mm256_and_ps(mk, wv));
+            f[(col[r] & 31) as usize] += w[r];
+        }
+        normalize_to1(&mut f[..20], 20, None);
+        for &fa in &f[..20] {
+            if (fa as f64) > 1E-10 {
+                s -= fa * fast_log2(fa);
             }
         }
-        for a in 0..5 {
-            _mm256_storeu_ps(tmp[q * 5 + a].as_mut_ptr(), acc[a]);
-        }
+        vi += 1;
     }
-    for t in 0..8 {
-        let f = &mut fj[(v0 + t) * 20..(v0 + t) * 20 + 20];
-        for a in 0..20 {
-            f[a] = tmp[a][t];
-        }
-    }
+    2f64.powf((s / ncol as f32) as f64) as f32
 }

@@ -431,7 +431,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>5/5 byte-identical vs stock <code>-T 1</code></sub></td>
     </tr>
     <tr>
-      <td rowspan="2"><b><a href="tools/clustalo-fast/README.md">clustalo-fast</a></b><br><sub>Clustal Omega v1.2.4 · <a href="http://www.clustal.org/omega/">Code</a> · <a href="https://doi.org/10.1038/msb.2011.75">Paper</a></sub></td>
+      <td rowspan="2"><b><a href="tools/clustalo-fast/README.md">clustalo-fast</a></b><br><sub>Clustal Omega v1.2.4 (v0.2.0) · <a href="http://www.clustal.org/omega/">Code</a> · <a href="https://doi.org/10.1038/msb.2011.75">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
       <td><img height="20" src="assets/badges/gpu-4-6-15-2x.svg" alt="4.6-15.2x"><br><sub>matched 16t (RTX 3070 Ti)</sub></td>
       <td><sub>85.3s → <b>5.60s</b> (long1000) · 11.4s → <b>1.56s</b> (hemo4188)</sub></td>
@@ -440,10 +440,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-10-2-28-3x.svg" alt="10.2-28.3x"><br><sub>matched 16t vs Clustal Omega 1.2.4 (EPYC AVX2)</sub></td>
-      <td><sub>439.5s → <b>15.5s</b> (long5000) · 88.5s → <b>3.25s</b> (long1000)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-10-2-28-3x.svg" alt="10.2-28.3x"><br><sub>matched 16t · +1.73–2.01× vs v0.1 (EPYC AVX2)</sub></td>
+      <td><sub>439.5s → <b>15.5s</b> (long5000) · 23.1→<b>11.5s</b> (1t)</sub></td>
       <td><sub>350M → <b>302M</b> RAM (0 VRAM)</sub></td>
-      <td><sub>7/7 MD5 bit-exact &amp; deterministic (1t=16t)</sub></td>
+      <td><sub>100% bit-exact vs v0.1 &amp; upstream (1t=16t)</sub></td>
     </tr>
     <tr>
       <td><b><a href="tools/trimal-fast/README.md">trimal-fast</a></b><br><sub>trimAl v1.4.rev15 · <a href="https://github.com/inab/trimal">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btp348">Paper</a></sub></td>
