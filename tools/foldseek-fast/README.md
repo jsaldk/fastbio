@@ -15,7 +15,8 @@ Licensed under **GPL-3.0** (see `LICENSE`).
   - `--prefilter-mode 2` / `--exhaustive-search 1`: Exhaustive all-vs-all alignment.
   - `--alignment-type 2` (default 3Di+AA Gotoh SW), `0` (3Di-only), and `1` (iterative Kabsch TM-align), plus exact Kabsch TM-score (`alntmscore`, `qtmscore`, `ttmscore`), precomputed 15 A C-alpha LDDT, composition bias correction, E-value, bitscore, and homology probability.
   - Supports `--format-mode 0|4` and standard `--format-output` columns (`query`, `target`, `fident`, `pident`, `alnlen`, `mismatch`, `gapopen`, `qstart`, `qend`, `tstart`, `tend`, `evalue`, `bits`, `alntmscore`, `qtmscore`, `ttmscore`, `lddt`, `qcov`, `tcov`, `qlen`, `tlen`, `cigar`, `qaln`, `taln`, `prob`, etc.).
-- **Full GPU Stage 2 structural alignment & rescoring (v0.2.0)**: Warp-cooperative 4-rows/lane (128-row strip) exact `int32` dual-alphabet 3Di+AA Forward and Reverse Gotoh Smith-Waterman, 1-warp/pair anti-diagonal banded affine-gap Gotoh traceback (up to bandwidth 254), and exact IEEE-754 GPU C-alpha LDDT and Kabsch TM-score batch kernels on both CUDA 13 and CUDA 12.
+- **Full GPU Stage 2 structural alignment & rescoring (v0.2.0+)**: Warp-cooperative 4-rows/lane (128-row strip) exact `int32` dual-alphabet 3Di+AA Forward and Reverse Gotoh Smith-Waterman, 1-warp/pair anti-diagonal banded affine-gap Gotoh traceback (up to bandwidth 254), and exact IEEE-754 GPU C-alpha LDDT and Kabsch TM-score batch kernels on both CUDA 13 and CUDA 12.
+- **Lazy branch-and-bound k-mer expansion (v0.3.0)**: Replaces the eager 204 MiB 3-mer `ExtMatrix` table with a 1.6 KiB pre-sorted substitution matrix and per-thread lazy row cache (`cutoff.max(-6)`), eliminating the `0.17s` (8t) / `0.59s` (1t) startup build while cutting k-mer search and clustering peak RSS by `11x`–`16x` with bit-exact parity.
 - **Structure clustering (`easy-cluster`, `cluster`)**: Greedy set-cover (`--cluster-mode 0`), connected component (`1`), and greedy length-sorted (`2`) clustering with `--tmscore-threshold`, `--lddt-threshold`, `-c`, `--cov-mode`, and `--min-seq-id`, accelerated on GPU (`--gpu 1` / `--device auto`) and CPU (compact hashed k-mer CSR + cached extended 3Di matrices), producing standard `<prefix>_cluster.tsv`, `<prefix>_rep_seq.fasta`, and `<prefix>_all_seqs.fasta`.
 - **Lazy C-alpha loading & low memory footprint**: Parallel `.index` and sequence ingestion with on-demand C-alpha coordinate decoding cuts host RAM by `2x`–`4x` and clamps GPU prefilter buffers to `<= 0.8 GiB` VRAM.
 - **Portable Dual CUDA 13 / CUDA 12 GPU acceleration**: Runtime `dlopen` of `libfoldseek_fast_cuda.so` (CUDA 13, `sm_75`..`sm_120` + `compute_120` PTX) or `libfoldseek_fast_cuda_cu12.so` (CUDA 12, `sm_75`..`sm_90` + `compute_90` PTX) via the NVIDIA driver API (`libcuda.so.1`) with automatic CPU fallback. Selectable via `--gpu 0|1` or `--device auto|cpu|gpu`.
@@ -46,7 +47,24 @@ foldseek-fast easy-cluster structures_dir/ clu_out tmp_dir -c 0.8 --tmscore-thre
 
 ---
 
-## Benchmarks (v0.2.0)
+## Benchmarks (v0.3.0)
+
+### v0.2.0 -> v0.3.0 CPU Improvement (600 crystal PDB chains, 8t / 1t, x86-64 AVX2)
+
+```text
+Workload                                       Threads   Stock Time   v0.2.0 Time   v0.3.0 Time   vs Stock   vs v0.2.0   RAM (v0.2.0 -> v0.3.0)
+-----------------------------------------------------------------------------------------------------------------------------------------------
+createdb (600 crystal PDB chains)              8t        0.16s        0.07s         0.07s         2.29x      1.00x       13.0 -> 14.0 MiB
+easy-search k-mer (12q x 600t)                 8t        1.21s        0.33s         0.16s         7.56x      2.06x       199.4 -> 12.7 MiB
+easy-search ungapped (12q x 600t)              8t        0.32s        0.13s         0.13s         2.46x      1.00x       4.0 -> 4.0 MiB
+easy-cluster (600 crystal PDB chains)          8t        3.43s        0.44s         0.28s         12.25x     1.57x       197.6 -> 17.5 MiB
+cluster (600 crystal PDB chains)               8t        3.15s        0.37s         0.21s         15.00x     1.76x       199.0 -> 12.0 MiB
+cluster (600 crystal PDB chains)               1t        10.19s       2.04s         1.37s         7.44x      1.49x       209.0 -> 15.0 MiB
+```
+
+All outputs are **100% byte-identical** (SHA-256) between `v0.2.0` and `v0.3.0` and across `1t == 8t == 16t`.
+
+### Prior Full-Database Benchmarks (v0.2.0)
 
 All timings are **median of 3 runs** against stock Foldseek (`24020d257933c362dd1c22fd64cf478f89d5efc6`) and `foldseek-fast v0.1.0` on public CATH50 (`195,223` domains) and SCOPe datasets.
 

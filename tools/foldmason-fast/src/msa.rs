@@ -229,21 +229,25 @@ fn build_profile(
         }
         occ[c] = w_non_gap;
         if w_non_gap > 0.0 {
-            for b in 0..ALPH {
-                let mut sa = 0f32;
-                let mut s3 = 0f32;
-                for a in 0..ALPH {
-                    let fa = aa_freq[c][a];
-                    let f3 = s3di_freq[c][a];
-                    if fa != 0.0 {
-                        sa += fa * sub.aa[a][b];
-                    }
-                    if f3 != 0.0 {
-                        s3 += f3 * sub.s3di[a][b];
+            let p_aa = &mut aa_pssm[c];
+            let p_3d = &mut s3di_pssm[c];
+            let f_aa = &aa_freq[c];
+            let f_3d = &s3di_freq[c];
+            for a in 0..ALPH {
+                let fa = f_aa[a];
+                if fa != 0.0 {
+                    let row_a = &sub.aa[a];
+                    for b in 0..ALPH {
+                        p_aa[b] += fa * row_a[b];
                     }
                 }
-                aa_pssm[c][b] = sa;
-                s3di_pssm[c][b] = s3;
+                let f3 = f_3d[a];
+                if f3 != 0.0 {
+                    let row_3 = &sub.s3di[a];
+                    for b in 0..ALPH {
+                        p_3d[b] += f3 * row_3[b];
+                    }
+                }
             }
         }
     }
@@ -340,11 +344,13 @@ fn align_profiles(a: &Profile, b: &Profile, opts: &MsaOpts, sub: &SubF32) -> Pro
         ix_curr[0] = if i == 1 { -term_ge } else { ix_prev[0] - term_ge };
         row_tb[0] = 1u8 << 2;
 
-        for j in 1..=n {
+        let ext_y = if i == m { term_ge } else { ge };
+        let op_y = if i == m { term_ge } else { go_a };
+
+        for j in 1..n {
             let go_b = open_b[j - 1];
             let s = row_scores[j - 1] + net_bias * occ_ai * b.occ[j - 1];
 
-            // M(i, j): match column i-1 of A with column j-1 of B.
             let pm = m_prev[j - 1];
             let pix = ix_prev[j - 1];
             let piy = iy_prev[j - 1];
@@ -357,11 +363,8 @@ fn align_profiles(a: &Profile, b: &Profile, opts: &MsaOpts, sub: &SubF32) -> Pro
             };
             m_curr[j] = best_p + s;
 
-            // Ix(i, j): gap in B (advance i), terminal gap if j == n.
-            let ext_x = if j == n { term_ge } else { ge };
-            let op_x = if j == n { term_ge } else { go_b };
-            let ix_from_m = m_prev[j] - op_x;
-            let ix_from_ix = ix_prev[j] - ext_x;
+            let ix_from_m = m_prev[j] - go_b;
+            let ix_from_ix = ix_prev[j] - ge;
             let (ix_val, ix_from) = if ix_from_m >= ix_from_ix {
                 (ix_from_m, 0u8)
             } else {
@@ -369,9 +372,44 @@ fn align_profiles(a: &Profile, b: &Profile, opts: &MsaOpts, sub: &SubF32) -> Pro
             };
             ix_curr[j] = ix_val;
 
-            // Iy(i, j): gap in A (advance j), terminal gap if i == m.
-            let ext_y = if i == m { term_ge } else { ge };
-            let op_y = if i == m { term_ge } else { go_a };
+            let iy_from_m = m_curr[j - 1] - op_y;
+            let iy_from_iy = iy_curr[j - 1] - ext_y;
+            let (iy_val, iy_from) = if iy_from_m >= iy_from_iy {
+                (iy_from_m, 0u8)
+            } else {
+                (iy_from_iy, 2u8)
+            };
+            iy_curr[j] = iy_val;
+
+            row_tb[j] = m_from | (ix_from << 2) | (iy_from << 4);
+        }
+
+        // Terminal column j == n uses term_ge for gaps in B.
+        {
+            let j = n;
+            let s = row_scores[j - 1] + net_bias * occ_ai * b.occ[j - 1];
+
+            let pm = m_prev[j - 1];
+            let pix = ix_prev[j - 1];
+            let piy = iy_prev[j - 1];
+            let (best_p, m_from) = if pm >= pix && pm >= piy {
+                (pm, 0u8)
+            } else if pix >= piy {
+                (pix, 1u8)
+            } else {
+                (piy, 2u8)
+            };
+            m_curr[j] = best_p + s;
+
+            let ix_from_m = m_prev[j] - term_ge;
+            let ix_from_ix = ix_prev[j] - term_ge;
+            let (ix_val, ix_from) = if ix_from_m >= ix_from_ix {
+                (ix_from_m, 0u8)
+            } else {
+                (ix_from_ix, 1u8)
+            };
+            ix_curr[j] = ix_val;
+
             let iy_from_m = m_curr[j - 1] - op_y;
             let iy_from_iy = iy_curr[j - 1] - ext_y;
             let (iy_val, iy_from) = if iy_from_m >= iy_from_iy {
@@ -434,26 +472,45 @@ fn align_profiles(a: &Profile, b: &Profile, opts: &MsaOpts, sub: &SubF32) -> Pro
     seq_ids.extend_from_slice(&a.seq_ids);
     seq_ids.extend_from_slice(&b.seq_ids);
 
-    let mut aa_rows = vec![vec![GAP; new_len]; na + nb];
-    let mut s3di_rows = vec![vec![GAP; new_len]; na + nb];
-
-    let mut ai = 0usize;
-    let mut bj = 0usize;
-    for (col, &op) in ops.iter().enumerate() {
-        if op == 0 || op == 1 {
-            for r in 0..na {
-                aa_rows[r][col] = a.aa_rows[r][ai];
-                s3di_rows[r][col] = a.s3di_rows[r][ai];
+    let mut aa_rows = Vec::with_capacity(na + nb);
+    let mut s3di_rows = Vec::with_capacity(na + nb);
+    for r in 0..na {
+        let src_aa = &a.aa_rows[r];
+        let src_3d = &a.s3di_rows[r];
+        let mut dst_aa = Vec::with_capacity(new_len);
+        let mut dst_3d = Vec::with_capacity(new_len);
+        let mut ai = 0usize;
+        for &op in &ops {
+            if op == 0 || op == 1 {
+                dst_aa.push(src_aa[ai]);
+                dst_3d.push(src_3d[ai]);
+                ai += 1;
+            } else {
+                dst_aa.push(GAP);
+                dst_3d.push(GAP);
             }
-            ai += 1;
         }
-        if op == 0 || op == 2 {
-            for r in 0..nb {
-                aa_rows[na + r][col] = b.aa_rows[r][bj];
-                s3di_rows[na + r][col] = b.s3di_rows[r][bj];
+        aa_rows.push(dst_aa);
+        s3di_rows.push(dst_3d);
+    }
+    for r in 0..nb {
+        let src_aa = &b.aa_rows[r];
+        let src_3d = &b.s3di_rows[r];
+        let mut dst_aa = Vec::with_capacity(new_len);
+        let mut dst_3d = Vec::with_capacity(new_len);
+        let mut bj = 0usize;
+        for &op in &ops {
+            if op == 0 || op == 2 {
+                dst_aa.push(src_aa[bj]);
+                dst_3d.push(src_3d[bj]);
+                bj += 1;
+            } else {
+                dst_aa.push(GAP);
+                dst_3d.push(GAP);
             }
-            bj += 1;
         }
+        aa_rows.push(dst_aa);
+        s3di_rows.push(dst_3d);
     }
 
     build_profile(seq_ids, aa_rows, s3di_rows, sub, opts.wg)
@@ -732,7 +789,7 @@ fn build_upgma_tree(n: usize, dist_in: &[f64]) -> GuideTree {
         }
     }
 
-    for node in nodes.into_iter().flatten() {
+    if let Some(node) = nodes.into_iter().flatten().next() {
         return node;
     }
     GuideTree::Leaf(0)
@@ -881,13 +938,14 @@ fn compute_msa_lddt_cpu(
     if aln_len == 0 {
         return 0.0;
     }
-    // Map (row, col) -> residue index in that structure's C-alpha array.
-    let mut col_res: Vec<Vec<i32>> = vec![vec![-1; aln_len]; k];
-    for r in 0..k {
+    // Map (row, col) -> residue index in that structure's C-alpha array (flat layout).
+    let mut col_res = vec![-1i32; k * aln_len];
+    for (r, row) in aa_rows.iter().enumerate().take(k) {
         let mut idx = 0i32;
-        for c in 0..aln_len {
-            if aa_rows[r][c] != GAP {
-                col_res[r][c] = idx;
+        let out_row = &mut col_res[r * aln_len..(r + 1) * aln_len];
+        for (c, &aa) in row.iter().enumerate().take(aln_len) {
+            if aa != GAP {
+                out_row[c] = idx;
                 idx += 1;
             }
         }
@@ -905,7 +963,7 @@ fn compute_msa_lddt_cpu(
     let per_col: Vec<(u64, u64, bool)> = par_map(aln_len, threads, 4, |_tid, c| {
         let mut occupied: Vec<(usize, usize)> = Vec::with_capacity(k);
         for r in 0..k {
-            let ri = col_res[r][c];
+            let ri = col_res[r * aln_len + c];
             if ri >= 0 {
                 occupied.push((r, ri as usize));
             }
@@ -916,50 +974,57 @@ fn compute_msa_lddt_cpu(
         let mut preserved = 0u64;
         let mut total = 0u64;
         let mut pair_idx = 0usize;
-        for a in 0..occupied.len() {
-            let (ra, ia) = occupied[a];
+        let mut neighbors: Vec<(usize, f32)> = Vec::with_capacity(64);
+        for (a, &(ra, ia)) in occupied.iter().enumerate() {
             let ca_a = db.ca_coords(seq_ids[ra]);
             if ia >= ca_a.len() {
                 continue;
             }
             let pa = ca_a[ia];
-            for b in (a + 1)..occupied.len() {
-                pair_idx += 1;
-                if stride > 1 && (pair_idx % stride) != 0 {
+            let res_a = &col_res[ra * aln_len..(ra + 1) * aln_len];
+            // Hoist a-side 15A neighbor filter and sqrt outside partner loop b.
+            neighbors.clear();
+            for (c2, &ia2) in res_a.iter().enumerate() {
+                if c2 == c || ia2 < 0 {
                     continue;
                 }
-                let (rb, ib) = occupied[b];
+                let ia2u = ia2 as usize;
+                if ia2u >= ca_a.len() {
+                    continue;
+                }
+                let qa = ca_a[ia2u];
+                let dx_a = pa[0] - qa[0];
+                let dy_a = pa[1] - qa[1];
+                let dz_a = pa[2] - qa[2];
+                let d2_a = dx_a * dx_a + dy_a * dy_a + dz_a * dz_a;
+                if d2_a < R_CUT2 {
+                    neighbors.push((c2, d2_a.sqrt()));
+                }
+            }
+            for &(rb, ib) in occupied.iter().skip(a + 1) {
+                pair_idx += 1;
+                if stride > 1 && !pair_idx.is_multiple_of(stride) {
+                    continue;
+                }
                 let ca_b = db.ca_coords(seq_ids[rb]);
                 if ib >= ca_b.len() {
                     continue;
                 }
                 let pb = ca_b[ib];
-                for c2 in 0..aln_len {
-                    if c2 == c {
+                let res_b = &col_res[rb * aln_len..(rb + 1) * aln_len];
+                for &(c2, d_a) in &neighbors {
+                    let ib2 = res_b[c2];
+                    if ib2 < 0 {
                         continue;
                     }
-                    let ia2 = col_res[ra][c2];
-                    let ib2 = col_res[rb][c2];
-                    if ia2 < 0 || ib2 < 0 {
-                        continue;
-                    }
-                    let (ia2u, ib2u) = (ia2 as usize, ib2 as usize);
-                    if ia2u >= ca_a.len() || ib2u >= ca_b.len() {
-                        continue;
-                    }
-                    let qa = ca_a[ia2u];
-                    let dx_a = pa[0] - qa[0];
-                    let dy_a = pa[1] - qa[1];
-                    let dz_a = pa[2] - qa[2];
-                    let d2_a = dx_a * dx_a + dy_a * dy_a + dz_a * dz_a;
-                    if d2_a >= R_CUT2 {
+                    let ib2u = ib2 as usize;
+                    if ib2u >= ca_b.len() {
                         continue;
                     }
                     let qb = ca_b[ib2u];
                     let dx_b = pb[0] - qb[0];
                     let dy_b = pb[1] - qb[1];
                     let dz_b = pb[2] - qb[2];
-                    let d_a = d2_a.sqrt();
                     let d_b = (dx_b * dx_b + dy_b * dy_b + dz_b * dz_b).sqrt();
                     let diff = (d_a - d_b).abs();
                     total += 4;
@@ -1099,8 +1164,8 @@ fn refine_profile(
         let mut b_ids = Vec::new();
         let mut b_aa = Vec::new();
         let mut b_3di = Vec::new();
-        for r in 0..k {
-            if mask[r] {
+        for (r, &is_a) in mask.iter().enumerate().take(k) {
+            if is_a {
                 a_ids.push(prof.seq_ids[r]);
                 a_aa.push(prof.aa_rows[r].clone());
                 a_3di.push(prof.s3di_rows[r].clone());
@@ -1376,11 +1441,13 @@ mod tests {
     #[test]
     fn msa_cpu_1t_matches_4t_and_lddt_par() {
         let db = make_synthetic_db(&[18, 25, 33, 41, 29, 37, 22, 31]);
-        let mut o1 = MsaOpts::default();
-        o1.device = DeviceMode::Cpu;
-        o1.threads = 1;
-        o1.refine_iters = 3;
-        o1.verbosity = 0;
+        let o1 = MsaOpts {
+            device: DeviceMode::Cpu,
+            threads: 1,
+            refine_iters: 3,
+            verbosity: 0,
+            ..Default::default()
+        };
 
         let mut o4 = o1.clone();
         o4.threads = 4;
@@ -1418,11 +1485,13 @@ mod tests {
             assert_eq!(cpu, gpu_res, "SW mismatch for use_bias={use_bias} go={go} ge={ge}");
         }
 
-        let mut o_cpu = MsaOpts::default();
-        o_cpu.device = DeviceMode::Cpu;
-        o_cpu.threads = 2;
-        o_cpu.refine_iters = 3;
-        o_cpu.verbosity = 0;
+        let o_cpu = MsaOpts {
+            device: DeviceMode::Cpu,
+            threads: 2,
+            refine_iters: 3,
+            verbosity: 0,
+            ..Default::default()
+        };
 
         let mut o_gpu = o_cpu.clone();
         o_gpu.device = DeviceMode::Gpu;

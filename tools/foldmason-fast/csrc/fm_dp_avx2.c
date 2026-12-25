@@ -67,32 +67,42 @@ void fm_sw_batch_avx2(
             }
         }
 
+        const __m256i v_lens = _mm256_loadu_si256((const __m256i *)lens);
+        const __m256i v_one = _mm256_set1_epi32(1);
         __m256i v_best = v_zero;
         int32_t scores[8];
+        int32_t raa_b[FM_ALPH];
+        int32_t r3d_i[FM_ALPH];
         for (int32_t i = 0; i < q_len; i++) {
             const int16_t *raa = sub_aa + (int32_t)q_aa[i] * FM_ALPH;
             const int16_t *r3d = sub_3di + (int32_t)q_3di[i] * FM_ALPH;
             int32_t bias = q_bias ? (int32_t)q_bias[i] : 0;
+            for (int32_t c = 0; c < FM_ALPH; c++) {
+                raa_b[c] = (int32_t)raa[c] + bias;
+                r3d_i[c] = (int32_t)r3d[c];
+            }
             __m256i v_f = v_ninf;
             __m256i v_h_diag = v_zero;
             __m256i v_h_left = v_zero;
+            __m256i v_j = v_zero;
             for (int32_t j = 0; j < max_t; j++) {
                 const uint8_t *pa = ta_t + j * W;
                 const uint8_t *p3 = t3_t + j * W;
-                int32_t s0 = (int32_t)raa[pa[0]] + (int32_t)r3d[p3[0]] + bias;
-                int32_t s1 = (int32_t)raa[pa[1]] + (int32_t)r3d[p3[1]] + bias;
-                int32_t s2 = (int32_t)raa[pa[2]] + (int32_t)r3d[p3[2]] + bias;
-                int32_t s3 = (int32_t)raa[pa[3]] + (int32_t)r3d[p3[3]] + bias;
-                int32_t s4 = (int32_t)raa[pa[4]] + (int32_t)r3d[p3[4]] + bias;
-                int32_t s5 = (int32_t)raa[pa[5]] + (int32_t)r3d[p3[5]] + bias;
-                int32_t s6 = (int32_t)raa[pa[6]] + (int32_t)r3d[p3[6]] + bias;
-                int32_t s7 = (int32_t)raa[pa[7]] + (int32_t)r3d[p3[7]] + bias;
-                __m256i v_sub = _mm256_setr_epi32(s0, s1, s2, s3, s4, s5, s6, s7);
+                __m256i v_sub = _mm256_setr_epi32(
+                    raa_b[pa[0]] + r3d_i[p3[0]],
+                    raa_b[pa[1]] + r3d_i[p3[1]],
+                    raa_b[pa[2]] + r3d_i[p3[2]],
+                    raa_b[pa[3]] + r3d_i[p3[3]],
+                    raa_b[pa[4]] + r3d_i[p3[4]],
+                    raa_b[pa[5]] + r3d_i[p3[5]],
+                    raa_b[pa[6]] + r3d_i[p3[6]],
+                    raa_b[pa[7]] + r3d_i[p3[7]]);
 
-                __m256i v_h_up = h_buf[j + 1];
-                __m256i v_e = _mm256_max_epi32(_mm256_sub_epi32(e_buf[j + 1], v_ge),
+                __m256i v_h_up = _mm256_loadu_si256(&h_buf[j + 1]);
+                __m256i v_e_prev = _mm256_loadu_si256(&e_buf[j + 1]);
+                __m256i v_e = _mm256_max_epi32(_mm256_sub_epi32(v_e_prev, v_ge),
                                                _mm256_sub_epi32(v_h_up, v_go));
-                e_buf[j + 1] = v_e;
+                _mm256_storeu_si256(&e_buf[j + 1], v_e);
                 v_f = _mm256_max_epi32(_mm256_sub_epi32(v_f, v_ge),
                                        _mm256_sub_epi32(v_h_left, v_go));
                 __m256i v_h = _mm256_add_epi32(v_h_diag, v_sub);
@@ -101,15 +111,13 @@ void fm_sw_batch_avx2(
                 v_h = _mm256_max_epi32(v_h, v_zero);
 
                 // Mask lanes past target length so padded positions never update best.
-                __m256i v_mask = _mm256_cmpgt_epi32(
-                    _mm256_setr_epi32(lens[0], lens[1], lens[2], lens[3],
-                                      lens[4], lens[5], lens[6], lens[7]),
-                    _mm256_set1_epi32(j));
+                __m256i v_mask = _mm256_cmpgt_epi32(v_lens, v_j);
                 v_best = _mm256_max_epi32(v_best, _mm256_and_si256(v_h, v_mask));
 
                 v_h_diag = v_h_up;
                 v_h_left = v_h;
-                h_buf[j + 1] = v_h;
+                _mm256_storeu_si256(&h_buf[j + 1], v_h);
+                v_j = _mm256_add_epi32(v_j, v_one);
             }
         }
         _mm256_storeu_si256((__m256i *)scores, v_best);

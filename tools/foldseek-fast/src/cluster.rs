@@ -298,8 +298,8 @@ pub fn clust_indices(lens: &[u32], sets: &[Vec<(u32, u16)>], mode: u8, max_iter:
             out.push(v);
         }
     }
-    for ml in 0..n {
-        let rl = rep_local[ml] as usize;
+    for (ml, &rl_u) in rep_local.iter().enumerate() {
+        let rl = rl_u as usize;
         if ml != rl {
             out[cl_idx[rl] as usize].push(ml as u32);
         }

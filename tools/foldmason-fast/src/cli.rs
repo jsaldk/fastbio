@@ -7,7 +7,7 @@ use crate::util::effective_threads;
 use std::collections::HashMap;
 use std::time::Instant;
 
-pub const VERSION: &str = "0.2.0";
+pub const VERSION: &str = "0.3.0";
 
 fn print_help() {
     println!(

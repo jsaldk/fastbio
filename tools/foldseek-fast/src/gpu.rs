@@ -1,4 +1,4 @@
-//! dlopen-based Dual CUDA 13 / CUDA 12 GPU backend for foldseek-fast v0.2.0.
+//! dlopen-based Dual CUDA 13 / CUDA 12 GPU backend for foldseek-fast v0.3.0.
 //! Links zero CUDA libraries at build time; probes libfoldseek_fast_cuda.so (CU13)
 //! then libfoldseek_fast_cuda_cu12.so (CU12), falling back seamlessly to CPU if unavailable.
 
@@ -9,7 +9,7 @@ use crate::prefilter::{cmp_pref_hits, PrefHit, PrefParams, UngappedProfile};
 use crate::tmscore::{tm_d0, QueryLddtIndex};
 use crate::util::{effective_threads, par_for, par_map, prof_enabled, SendPtr};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 extern "C" {
@@ -186,7 +186,7 @@ unsafe fn sym<T: Copy>(h: *mut c_void, name: &str) -> Result<T, String> {
     Ok(std::mem::transmute_copy::<*mut c_void, T>(&p))
 }
 
-unsafe fn open_shim(path: &PathBuf) -> Result<Shim, String> {
+unsafe fn open_shim(path: &Path) -> Result<Shim, String> {
     let c = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| "bad shim path".to_string())?;
     let h = dlopen(c.as_ptr(), RTLD_NOW);
     if h.is_null() {

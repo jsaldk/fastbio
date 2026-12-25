@@ -40,11 +40,10 @@ impl QueryLddtIndex {
         for qi in 0..ql {
             let qa = q_ca[qi];
             if qa[0].is_finite() {
-                for qj in 0..ql {
+                for (qj, &qb) in q_ca.iter().enumerate() {
                     if qj == qi {
                         continue;
                     }
-                    let qb = q_ca[qj];
                     if !qb[0].is_finite() {
                         continue;
                     }
@@ -108,21 +107,28 @@ fn jacobi_sym3(mut a: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
         a[q][q] = aqq + t * apq;
         a[p][q] = 0.0;
         a[q][p] = 0.0;
-        for r in 0..3 {
+        let mut rp = [0.0f64; 3];
+        let mut rq = [0.0f64; 3];
+        for (r, row) in a.iter_mut().enumerate() {
             if r != p && r != q {
-                let arp = a[r][p];
-                let arq = a[r][q];
-                a[r][p] = c * arp - s * arq;
-                a[p][r] = a[r][p];
-                a[r][q] = s * arp + c * arq;
-                a[q][r] = a[r][q];
+                let arp = row[p];
+                let arq = row[q];
+                let np = c * arp - s * arq;
+                let nq = s * arp + c * arq;
+                row[p] = np;
+                row[q] = nq;
+                rp[r] = np;
+                rq[r] = nq;
             }
         }
-        for r in 0..3 {
-            let vrp = v[r][p];
-            let vrq = v[r][q];
-            v[r][p] = c * vrp - s * vrq;
-            v[r][q] = s * vrp + c * vrq;
+        let r = 3 - p - q;
+        a[p][r] = rp[r];
+        a[q][r] = rq[r];
+        for vr in &mut v {
+            let vrp = vr[p];
+            let vrq = vr[q];
+            vr[p] = c * vrp - s * vrq;
+            vr[q] = s * vrp + c * vrq;
         }
     }
     let vals = [a[0][0], a[1][1], a[2][2]];

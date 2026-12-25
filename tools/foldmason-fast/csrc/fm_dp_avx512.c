@@ -67,27 +67,45 @@ void fm_sw_batch_avx512(
             }
         }
         __m512i v_lens = _mm512_loadu_si512(lens);
+        const __m512i v_one = _mm512_set1_epi32(1);
         __m512i v_best = v_zero;
         int32_t scores[16];
-        int32_t sub_tmp[16];
+        int32_t raa_lo[16], raa_hi[16], r3d_lo[16], r3d_hi[16];
         for (int32_t i = 0; i < q_len; i++) {
             const int16_t *raa = sub_aa + (int32_t)q_aa[i] * FM_ALPH;
             const int16_t *r3d = sub_3di + (int32_t)q_3di[i] * FM_ALPH;
             int32_t bias = q_bias ? (int32_t)q_bias[i] : 0;
+            for (int32_t c = 0; c < 16; c++) {
+                raa_lo[c] = (int32_t)raa[c] + bias;
+                r3d_lo[c] = (int32_t)r3d[c];
+            }
+            for (int32_t c = 0; c < 5; c++) {
+                raa_hi[c] = (int32_t)raa[16 + c] + bias;
+                r3d_hi[c] = (int32_t)r3d[16 + c];
+            }
+            for (int32_t c = 5; c < 16; c++) {
+                raa_hi[c] = 0;
+                r3d_hi[c] = 0;
+            }
+            __m512i v_raa_lo = _mm512_loadu_si512(raa_lo);
+            __m512i v_raa_hi = _mm512_loadu_si512(raa_hi);
+            __m512i v_r3d_lo = _mm512_loadu_si512(r3d_lo);
+            __m512i v_r3d_hi = _mm512_loadu_si512(r3d_hi);
             __m512i v_f = v_ninf;
             __m512i v_h_diag = v_zero;
             __m512i v_h_left = v_zero;
+            __m512i v_j = v_zero;
             for (int32_t j = 0; j < max_t; j++) {
-                const uint8_t *pa = ta_t + j * W;
-                const uint8_t *p3 = t3_t + j * W;
-                for (int32_t k = 0; k < 16; k++) {
-                    sub_tmp[k] = (int32_t)raa[pa[k]] + (int32_t)r3d[p3[k]] + bias;
-                }
-                __m512i v_sub = _mm512_loadu_si512(sub_tmp);
-                __m512i v_h_up = h_buf[j + 1];
-                __m512i v_e = _mm512_max_epi32(_mm512_sub_epi32(e_buf[j + 1], v_ge),
+                __m512i v_idx_a = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(ta_t + j * W)));
+                __m512i v_idx_3 = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(t3_t + j * W)));
+                __m512i v_sub = _mm512_add_epi32(
+                    _mm512_permutex2var_epi32(v_raa_lo, v_idx_a, v_raa_hi),
+                    _mm512_permutex2var_epi32(v_r3d_lo, v_idx_3, v_r3d_hi));
+                __m512i v_h_up = _mm512_loadu_si512(&h_buf[j + 1]);
+                __m512i v_e_prev = _mm512_loadu_si512(&e_buf[j + 1]);
+                __m512i v_e = _mm512_max_epi32(_mm512_sub_epi32(v_e_prev, v_ge),
                                                _mm512_sub_epi32(v_h_up, v_go));
-                e_buf[j + 1] = v_e;
+                _mm512_storeu_si512(&e_buf[j + 1], v_e);
                 v_f = _mm512_max_epi32(_mm512_sub_epi32(v_f, v_ge),
                                        _mm512_sub_epi32(v_h_left, v_go));
                 __m512i v_h = _mm512_add_epi32(v_h_diag, v_sub);
@@ -95,12 +113,13 @@ void fm_sw_batch_avx512(
                 v_h = _mm512_max_epi32(v_h, v_f);
                 v_h = _mm512_max_epi32(v_h, v_zero);
 
-                __mmask16 mask = _mm512_cmpgt_epi32_mask(v_lens, _mm512_set1_epi32(j));
+                __mmask16 mask = _mm512_cmpgt_epi32_mask(v_lens, v_j);
                 v_best = _mm512_mask_max_epi32(v_best, mask, v_best, v_h);
 
                 v_h_diag = v_h_up;
                 v_h_left = v_h;
-                h_buf[j + 1] = v_h;
+                _mm512_storeu_si512(&h_buf[j + 1], v_h);
+                v_j = _mm512_add_epi32(v_j, v_one);
             }
         }
         _mm512_storeu_si512(scores, v_best);

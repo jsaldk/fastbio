@@ -298,8 +298,17 @@ impl StripedProfile {
         p.rebuild(q_ss, q_aa, cb, mat_ss, mat_aa, dual, rev);
         p
     }
+}
 
-    fn run(&self, t_ss: &[u8], t_aa: &[u8], rev: bool, go: i32, ge: i32, terminate: i32, ws: &mut Vec<u8>) -> SwEnd {
+struct SwCfg {
+    rev: bool,
+    go: i32,
+    ge: i32,
+    terminate: i32,
+}
+
+impl StripedProfile {
+    fn run(&self, t_ss: &[u8], t_aa: &[u8], cfg: SwCfg, ws: &mut Vec<u8>) -> SwEnd {
         let seg = self.qlen.div_ceil(self.lanes).max(1);
         let need = 4 * seg * self.lanes * 2 + 128;
         if ws.len() < need {
@@ -313,13 +322,13 @@ impl StripedProfile {
                     t_ss.as_ptr(),
                     t_aa_ptr,
                     t_ss.len() as i32,
-                    rev as i32,
+                    cfg.rev as i32,
                     self.prof_ss.as_ptr(),
                     aa_ptr,
                     self.qlen as i32,
-                    go,
-                    ge,
-                    terminate,
+                    cfg.go,
+                    cfg.ge,
+                    cfg.terminate,
                     ws.as_mut_ptr(),
                 )
             } else {
@@ -327,13 +336,13 @@ impl StripedProfile {
                     t_ss.as_ptr(),
                     t_aa_ptr,
                     t_ss.len() as i32,
-                    rev as i32,
+                    cfg.rev as i32,
                     self.prof_ss.as_ptr(),
                     aa_ptr,
                     self.qlen as i32,
-                    go,
-                    ge,
-                    terminate,
+                    cfg.go,
+                    cfg.ge,
+                    cfg.terminate,
                     ws.as_mut_ptr(),
                 )
             }
@@ -800,7 +809,7 @@ pub fn align_hits(q: &StructDb, t: &StructDb, pref: &[Vec<PrefHit>], p: &AlignPa
             } else {
                 let tf0 = if prof_on { Some(std::time::Instant::now()) } else { None };
                 let r = if let Some(ref prof) = fwd_prof {
-                    let rr = prof.run(t_ss, t_aa, false, go, ge, -1, &mut w.sw_ws);
+                    let rr = prof.run(t_ss, t_aa, SwCfg { rev: false, go, ge, terminate: -1 }, &mut w.sw_ws);
                     if rr.score < 0 {
                         sw_exact_i32(q_ss, q_aa, q_cb, t_ss, t_aa, &mat_ss.sub, &mat_aa.sub, dual, false, go, ge, None)
                     } else {
@@ -857,7 +866,7 @@ pub fn align_hits(q: &StructDb, t: &StructDb, pref: &[Vec<PrefHit>], p: &AlignPa
                         last_rev_qend = q_end;
                     }
                     let WorkerWs { ref rev_prof, ref mut sw_ws, .. } = *w;
-                    let rr = rev_prof.run(&t_ss[..=t_end], &t_aa[..=t_end], true, go, ge, fwd.score, sw_ws);
+                    let rr = rev_prof.run(&t_ss[..=t_end], &t_aa[..=t_end], SwCfg { rev: true, go, ge, terminate: fwd.score }, sw_ws);
                     if rr.score != fwd.score || rr.db_end < 0 {
                         sw_exact_i32(
                             &q_ss[..=q_end],

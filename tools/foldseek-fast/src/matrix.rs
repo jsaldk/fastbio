@@ -71,8 +71,8 @@ impl SubMatrix {
                 let v = MAT3DI_RAW[i][j] as f64 * scale;
                 sub[i][j] = v.round() as i16;
             }
-            sub[i][X as usize] = (-1.0 * scale).round() as i16;
-            sub[X as usize][i] = (-1.0 * scale).round() as i16;
+            sub[i][X as usize] = (-scale).round() as i16;
+            sub[X as usize][i] = (-scale).round() as i16;
         }
         sub[X as usize][X as usize] = 0;
         SubMatrix {
@@ -129,12 +129,12 @@ impl SubMatrix {
         const W: i32 = 40;
         // Precompute expected background score per alphabet letter: E_a = sum_b p_back[b] * sub[a][b]
         let mut exp_bg = [0.0f64; ALPH];
-        for a in 0..ALPH {
+        for (a, eb) in exp_bg.iter_mut().enumerate() {
             let mut s = 0.0f64;
             for b in 0..ALPH {
                 s += self.p_back[b] * self.sub[a][b] as f64;
             }
-            exp_bg[a] = s;
+            *eb = s;
         }
         for i in 0..n {
             let lo = (i - W / 2).max(0);

@@ -1,6 +1,6 @@
 [package]
 name = "foldmason-fast"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Clean-room Rust + C SIMD (AVX-512/AVX2) + dual CUDA 13/12 multiple protein structure aligner compatible with FoldMason"
 license = "GPL-3.0-only"

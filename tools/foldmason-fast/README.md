@@ -76,7 +76,21 @@ tim_200           16    4.451    0.626      7.1x        862        916    0.1921
 ```
 
 Notes:
-- On `cath_50`–`cath_800` (homologous ~259 aa CATH50 domain cohorts), `foldmason-fast` v0.2.0 achieves higher `foldmason msa2lddt` than stock FoldMason (`+0.0035` to `+0.0273`), uses `~2–17 MiB` host RAM on CPU (`~175–195 MiB` host RAM + `186–428 MiB` VRAM on GPU) versus `~1.15–1.20 GiB` for stock FoldMason, and accelerates all-vs-all SW up to `262x` (`337 GCUPS` on L40) and `--refine-iters 5` up to `14.0x` on L40 / `13.6x` on L4 with 100% byte-exact parity across `CPU 1t == CPU 16t == CUDA 13 == CUDA 12 == CPU fallback`.
+- On `cath_50`–`cath_800` (homologous ~259 aa CATH50 domain cohorts), `foldmason-fast` v0.3.0 achieves higher `foldmason msa2lddt` than stock FoldMason (`+0.0035` to `+0.0273`), uses `~2–17 MiB` host RAM on CPU (`~175–195 MiB` host RAM + `186–428 MiB` VRAM on GPU) versus `~1.15–1.20 GiB` for stock FoldMason, and accelerates all-vs-all SW up to `262x` (`337 GCUPS` on L40) and `--refine-iters 5` up to `14.0x` on L40 / `13.6x` on L4 with 100% byte-exact parity across `CPU 1t == CPU 16t == CUDA 13 == CUDA 12 == CPU fallback`.
+
+### v0.3.0 CPU Optimization Summary (x86_64 AVX-512, median of 3 runs)
+
+v0.3.0 replaces scalar substitution lookups in the AVX-512 Smith-Waterman Gotoh loop with `_mm512_permutex2var_epi32` register-table gathers (and pre-widens/hoists row bias on AVX2), skips zero-frequency PSSM columns, splits terminal gap branches out of the profile-profile inner loop, converts traceback emission to row-major sequential writes, and hoists C-alpha 15 Å neighbor filtering and `sqrt` outside the pairwise partner loop in CPU LDDT refinement. All outputs remain 100% byte-exact with v0.2.0 (`1t == 16t`).
+
+```text
+benchmark              threads   stock_s   v0.2.0_s   v0.3.0_s   vs_v0.2.0   vs_stock   stock_rss   v0.3.0_rss   parity
+easy5 (5 PDBs)              16     0.240      0.030      0.010        3.0x      24.0x   357.5 MiB      3.0 MiB   BYTE-EXACT
+easy5 (5 PDBs)               1       n/a        n/a      0.020         n/a        n/a         n/a      3.0 MiB   BYTE-EXACT
+homolog_200                  1       n/a      1.200      1.040       1.15x        n/a         n/a      4.0 MiB   BYTE-EXACT
+homolog_200                 16     3.320      0.350      0.220       1.59x      15.1x  1123.7 MiB      5.0 MiB   BYTE-EXACT
+homolog_400                 16     5.240      0.760      0.550       1.38x       9.5x  1135.2 MiB      7.4 MiB   BYTE-EXACT
+homolog_200_ref3            16       n/a      0.710      0.280       2.54x        n/a         n/a      4.0 MiB   BYTE-EXACT
+```
 
 ### Cross-GPU & CPU Benchmark Summary (v0.2.0, CATH50 homologous cluster cohorts)
 

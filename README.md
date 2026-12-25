@@ -48,12 +48,12 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>CPU=CU13=CU12 exact · ARI=1.0</sub></td>
     </tr>
     <tr>
-      <td rowspan="2"><b><a href="tools/foldseek-fast/README.md">foldseek-fast</a></b><br><sub>Foldseek (v0.2.0) · <a href="https://github.com/steineggerlab/foldseek">Code</a> · <a href="https://doi.org/10.1038/s41587-023-01773-0">Paper</a></sub></td>
+      <td rowspan="2"><b><a href="tools/foldseek-fast/README.md">foldseek-fast</a></b><br><sub>Foldseek (v0.3.0) · <a href="https://github.com/steineggerlab/foldseek">Code</a> · <a href="https://doi.org/10.1038/s41587-023-01773-0">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-2-3-12-5x.svg" alt="2.3-12.5x"><br><sub>12.5× <code>createdb</code> · 8.38× <code>cluster</code> 1k · 2.27× <code>easy-search</code> 195k (16t, default CPU)</sub></td>
-      <td><sub>4.02s → <b>0.48s</b> (1k <code>cluster</code>) · 6.02s → <b>2.65s</b> (195k)</sub></td>
-      <td><sub>863M → <b>191M</b> (−4.5×, 0 VRAM)</sub></td>
-      <td><sub>4,776/4,776 3Di · 474/474 recall · ARI=1.0</sub></td>
+      <td><img height="20" src="assets/badges/cpu-2-3-12-5x.svg" alt="2.3-12.5x"><br><sub>15.0× <code>cluster</code> (1.76× v0.2) · 12.25× <code>easy-cluster</code> · 7.56× <code>easy-search</code> (8t)</sub></td>
+      <td><sub>3.15s → <b>0.21s</b> (<code>cluster</code>) · 1.21s → <b>0.16s</b> (<code>k-mer</code>)</sub></td>
+      <td><sub>861M → <b>12M</b> RAM (−72×, 0 VRAM)</sub></td>
+      <td><sub>100% SHA-256 bit-exact vs v0.2.0 (1t=8t=16t)</sub></td>
     </tr>
     <tr>
       <td><sub>🟠 <b>GPU</b></sub></td>
@@ -63,12 +63,12 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>CPU=CU13=CU12 exact (incl. TM+LDDT+CIGAR)</sub></td>
     </tr>
     <tr>
-      <td rowspan="2"><b><a href="tools/foldmason-fast/README.md">foldmason-fast</a></b><br><sub>FoldMason (v0.2.0) · <a href="https://github.com/steineggerlab/foldmason">Code</a> · <a href="https://doi.org/10.1038/s41587-026-03030-6">Paper</a></sub></td>
+      <td rowspan="2"><b><a href="tools/foldmason-fast/README.md">foldmason-fast</a></b><br><sub>FoldMason (v0.3.0) · <a href="https://github.com/steineggerlab/foldmason">Code</a> · <a href="https://doi.org/10.1038/s41587-026-03030-6">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-3-0-58-0x.svg" alt="3.0-58.0x"><br><sub>58× globins · 11.7× <code>cath_100</code> · 4.2× <code>cath_200</code> · 3.0× <code>cath_500</code> (16t, default CPU)</sub></td>
-      <td><sub>0.58s → <b>0.01s</b> (26 globins) · 0.82s → <b>0.07s</b> (100)</sub></td>
-      <td><sub>695 KB bin · 2–8M RAM (0 VRAM)</sub></td>
-      <td><sub>+0.004 to +0.070 LDDT · 1t=16t exact</sub></td>
+      <td><img height="20" src="assets/badges/cpu-3-0-58-0x.svg" alt="3.0-58.0x"><br><sub>24.0× <code>easy5</code> (3.0× v0.2) · 15.1× <code>hom200</code> · 2.54× <code>ref3</code> (16t, v0.3.0)</sub></td>
+      <td><sub>0.24s → <b>0.01s</b> (<code>easy5</code>) · 3.32s → <b>0.22s</b> (<code>hom200</code>)</sub></td>
+      <td><sub>1124M → <b>5.0M</b> RAM (−225×, 0 VRAM)</sub></td>
+      <td><sub>100% BYTE-EXACT vs v0.2.0 (1t=16t)</sub></td>
     </tr>
     <tr>
       <td><sub>🟠 <b>GPU</b></sub></td>

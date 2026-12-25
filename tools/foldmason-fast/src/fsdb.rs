@@ -228,26 +228,24 @@ pub fn decode_ca(bytes: &[u8], l: usize) -> Vec<[f32; 3]> {
     if bytes.len() == diff_bytes || bytes.len() == diff_bytes + 1 {
         let mut out = vec![[0.0f32; 3]; l];
         let stride = 4 + 2 * (l - 1);
-        for axis in 0..3 {
-            let base = axis * stride;
+        for (axis, base) in (0..3).map(|a| (a, a * stride)) {
             let mut cur = i32::from_le_bytes([bytes[base], bytes[base + 1], bytes[base + 2], bytes[base + 3]]);
             out[0][axis] = cur as f32 * 0.001;
-            for k in 1..l {
+            for (k, pt) in out.iter_mut().enumerate().take(l).skip(1) {
                 let p = base + 4 + 2 * (k - 1);
                 let d = i16::from_le_bytes([bytes[p], bytes[p + 1]]) as i32;
                 cur += d;
-                out[k][axis] = cur as f32 * 0.001;
+                pt[axis] = cur as f32 * 0.001;
             }
         }
         return out;
     }
     if bytes.len() >= 12 * l {
         let mut out = vec![[0.0f32; 3]; l];
-        for axis in 0..3 {
-            let base = axis * l * 4;
-            for k in 0..l {
+        for (axis, base) in (0..3).map(|a| (a, a * l * 4)) {
+            for (k, pt) in out.iter_mut().enumerate().take(l) {
                 let p = base + k * 4;
-                out[k][axis] = f32::from_le_bytes([bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3]]);
+                pt[axis] = f32::from_le_bytes([bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3]]);
             }
         }
         return out;
@@ -293,8 +291,8 @@ pub fn encode_ca(ca: &[[f32; 3]], coord_store_mode: u8, buf: &mut Vec<u8>) {
             buf.reserve(3 * (4 + 2 * (l - 1)) + 1);
             for axis in 0..3 {
                 buf.extend_from_slice(&q[0][axis].to_le_bytes());
-                for i in 1..l {
-                    let d = (q[i][axis] - q[i - 1][axis]) as i16;
+                for pair in q.windows(2) {
+                    let d = (pair[1][axis] - pair[0][axis]) as i16;
                     buf.extend_from_slice(&d.to_le_bytes());
                 }
             }

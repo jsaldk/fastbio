@@ -64,7 +64,7 @@ pub struct ClusterCfg {
 }
 
 pub fn usage_main() -> &'static str {
-    "foldseek-fast v0.2.0 - Native Rust + AVX-512/AVX2 + Dual CUDA 13/12 drop-in replacement for Foldseek\n\
+    "foldseek-fast v0.3.0 - Native Rust + AVX-512/AVX2 + Dual CUDA 13/12 drop-in replacement for Foldseek\n\
      \n\
      usage: foldseek-fast <command> [<args>]\n\
      \n\
@@ -126,8 +126,8 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
     }
     let cmd = args[1].as_str();
     match cmd {
-        "-h" | "--help" | "help" => return Ok(Command::Help(args.get(2).cloned())),
-        "-V" | "--version" | "version" => return Ok(Command::Version),
+        "-h" | "--help" | "help" => Ok(Command::Help(args.get(2).cloned())),
+        "-V" | "--version" | "version" => Ok(Command::Version),
         "createdb" => parse_createdb(&args[2..]),
         "easy-search" => parse_search(&args[2..], true),
         "search" => parse_search(&args[2..], false),

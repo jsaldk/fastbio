@@ -290,127 +290,179 @@ fn kmer_index(kmer: &[u8]) -> usize {
     idx
 }
 
-/// Compact extended m-mer matrix keeping only entries scoring >= min_score (cuts RAM/build ~6x).
-struct ExtMatrix {
+const EXT_MIN_SCORE: i16 = -6;
+
+/// Pre-sorted per-letter rows of the 3Di substitution matrix (1.6 KiB total)
+/// for lazy branch-and-bound k-mer expansion.
+struct SortedSub {
+    row_max: [i16; SEED_ALPH],
+    sorted: [[(i16, u8); SEED_ALPH]; SEED_ALPH],
+}
+
+impl SortedSub {
+    fn new(m: &SubMatrix) -> SortedSub {
+        let mut row_max = [i16::MIN; SEED_ALPH];
+        let mut sorted = [[(0i16, 0u8); SEED_ALPH]; SEED_ALPH];
+        for a in 0..SEED_ALPH {
+            let mut row = [(0i16, 0u8); SEED_ALPH];
+            for (b, slot) in row.iter_mut().enumerate() {
+                *slot = (m.sub[a][b], b as u8);
+            }
+            row.sort_unstable_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)));
+            row_max[a] = row[0].0;
+            sorted[a] = row;
+        }
+        SortedSub { row_max, sorted }
+    }
+
+    #[inline]
+    fn max_score3(&self, kidx: usize) -> i16 {
+        let a0 = kidx % SEED_ALPH;
+        let t = kidx / SEED_ALPH;
+        let a1 = t % SEED_ALPH;
+        let a2 = t / SEED_ALPH;
+        self.row_max[a0] + self.row_max[a1] + self.row_max[a2]
+    }
+
+    fn build_row3(&self, kidx: usize, min_score: i16) -> ExtRow {
+        let a0 = kidx % SEED_ALPH;
+        let t = kidx / SEED_ALPH;
+        let a1 = t % SEED_ALPH;
+        let a2 = t / SEED_ALPH;
+        let r0 = &self.sorted[a0];
+        let r1 = &self.sorted[a1];
+        let r2 = &self.sorted[a2];
+        let m12 = self.row_max[a1] + self.row_max[a2];
+        let m2 = self.row_max[a2];
+        let eff_min = min_score.max(EXT_MIN_SCORE);
+        let max_s = self.row_max[a0] + m12;
+        if max_s < eff_min {
+            return ExtRow {
+                min_score: eff_min,
+                score: Vec::new(),
+                index: Vec::new(),
+            };
+        }
+        let mut pairs: Vec<(i16, u16)> = Vec::with_capacity(256);
+        for &(s0, b0) in r0 {
+            if s0 + m12 < eff_min {
+                break;
+            }
+            let b0u = b0 as usize;
+            for &(s1, b1) in r1 {
+                let s01 = s0 + s1;
+                if s01 + m2 < eff_min {
+                    break;
+                }
+                let idx01 = b0u + b1 as usize * SEED_ALPH;
+                for &(s2, b2) in r2 {
+                    let s = s01 + s2;
+                    if s < eff_min {
+                        break;
+                    }
+                    pairs.push((s, (idx01 + b2 as usize * (SEED_ALPH * SEED_ALPH)) as u16));
+                }
+            }
+        }
+        let mut sc = vec![0i16; pairs.len()];
+        let mut ix = vec![0u16; pairs.len()];
+        if !pairs.is_empty() {
+            let mut hi = eff_min;
+            for &(s, _) in &pairs {
+                if s > hi {
+                    hi = s;
+                }
+            }
+            let span_s = (hi - eff_min) as usize + 1;
+            let mut cnt = vec![0u32; span_s];
+            for &(s, _) in &pairs {
+                cnt[(hi - s) as usize] += 1;
+            }
+            let mut acc = 0u32;
+            for c in &mut cnt {
+                let v = *c;
+                *c = acc;
+                acc += v;
+            }
+            for &(s, i) in &pairs {
+                let b = (hi - s) as usize;
+                let p = cnt[b] as usize;
+                cnt[b] = (p + 1) as u32;
+                sc[p] = s;
+                ix[p] = i;
+            }
+            let mut start = 0usize;
+            for &end_u in &cnt {
+                let end = end_u as usize;
+                if end > start + 1 {
+                    ix[start..end].sort_unstable();
+                }
+                start = end;
+            }
+        }
+        ExtRow {
+            min_score: eff_min,
+            score: sc,
+            index: ix,
+        }
+    }
+}
+
+struct ExtRow {
+    min_score: i16,
+    score: Vec<i16>,
+    index: Vec<u16>,
+}
+
+/// Compact extended 2-mer matrix (400 x 400 max, < 0.6 MiB).
+struct ExtMatrix2 {
     off: Vec<u32>,
     score: Vec<i16>,
     index: Vec<u16>,
 }
 
-impl ExtMatrix {
-    fn new(m: &SubMatrix, mlen: usize, min_score: i16, threads: usize) -> ExtMatrix {
-        let n = pow20(mlen);
+impl ExtMatrix2 {
+    fn new(m: &SubMatrix, min_score: i16) -> ExtMatrix2 {
+        let n = pow20(2);
         let mut row_max = [i16::MIN; SEED_ALPH];
-        for a in 0..SEED_ALPH {
+        for (a, rm) in row_max.iter_mut().enumerate() {
             let mut mx = i16::MIN;
-            for b in 0..SEED_ALPH {
-                mx = mx.max(m.sub[a][b]);
+            for &v in &m.sub[a][..SEED_ALPH] {
+                mx = mx.max(v);
             }
-            row_max[a] = mx;
+            *rm = mx;
         }
-        let rows: Vec<(Vec<i16>, Vec<u16>)> = par_map(n, threads, 64, |_, row| {
-            let mut a = [0u8; 3];
-            let mut r = row;
-            for d in a.iter_mut().take(mlen) {
-                *d = (r % SEED_ALPH) as u8;
-                r /= SEED_ALPH;
-            }
-            let mut pairs: Vec<(i16, u16)> = Vec::with_capacity(256);
-            if mlen == 3 {
-                let r0 = &m.sub[a[0] as usize];
-                let r1 = &m.sub[a[1] as usize];
-                let r2 = &m.sub[a[2] as usize];
-                let m12 = row_max[a[1] as usize] + row_max[a[2] as usize];
-                let m2 = row_max[a[2] as usize];
-                for b0 in 0..SEED_ALPH {
-                    let s0 = r0[b0];
-                    if s0 + m12 < min_score {
-                        continue;
-                    }
-                    for b1 in 0..SEED_ALPH {
-                        let s01 = s0 + r1[b1];
-                        if s01 + m2 < min_score {
-                            continue;
-                        }
-                        let idx01 = b0 + b1 * SEED_ALPH;
-                        for b2 in 0..SEED_ALPH {
-                            let s = s01 + r2[b2];
-                            if s >= min_score {
-                                pairs.push((s, (idx01 + b2 * (SEED_ALPH * SEED_ALPH)) as u16));
-                            }
-                        }
-                    }
-                }
-            } else {
-                let r0 = &m.sub[a[0] as usize];
-                let r1 = &m.sub[a[1] as usize];
-                let m1 = row_max[a[1] as usize];
-                for b0 in 0..SEED_ALPH {
-                    let s0 = r0[b0];
-                    if s0 + m1 < min_score {
-                        continue;
-                    }
-                    for b1 in 0..SEED_ALPH {
-                        let s = s0 + r1[b1];
-                        if s >= min_score {
-                            pairs.push((s, (b0 + b1 * SEED_ALPH) as u16));
-                        }
-                    }
-                }
-            }
-            // Counting sort descending by score, ascending by index (O(K) instead of O(K log K))
-            let mut sc = vec![0i16; pairs.len()];
-            let mut ix = vec![0u16; pairs.len()];
-            if !pairs.is_empty() {
-                let mut max_s = min_score;
-                for &(s, _) in &pairs {
-                    if s > max_s {
-                        max_s = s;
-                    }
-                }
-                let span_s = (max_s - min_score) as usize + 1;
-                let mut cnt = vec![0u32; span_s];
-                for &(s, _) in &pairs {
-                    cnt[(max_s - s) as usize] += 1;
-                }
-                let mut acc = 0u32;
-                for c in &mut cnt {
-                    let v = *c;
-                    *c = acc;
-                    acc += v;
-                }
-                // Note: pairs are already generated in ascending index order (b0 + b1*20 + b2*400)
-                // when outer loops are b2, b1, b0; let's iterate buckets preserving exact tie order.
-                for &(s, i) in &pairs {
-                    let b = (max_s - s) as usize;
-                    let p = cnt[b] as usize;
-                    cnt[b] = (p + 1) as u32;
-                    sc[p] = s;
-                    ix[p] = i;
-                }
-                // Sort ties within each equal-score bucket by index ascending (small runs)
-                let mut start = 0usize;
-                for &end_u in &cnt {
-                    let end = end_u as usize;
-                    if end > start + 1 {
-                        ix[start..end].sort_unstable();
-                    }
-                    start = end;
-                }
-            }
-            (sc, ix)
-        });
-        let total: usize = rows.iter().map(|r| r.0.len()).sum();
         let mut off = Vec::with_capacity(n + 1);
-        let mut score = Vec::with_capacity(total);
-        let mut index = Vec::with_capacity(total);
+        let mut score = Vec::new();
+        let mut index = Vec::new();
         off.push(0u32);
-        for (sc, ix) in rows {
-            score.extend_from_slice(&sc);
-            index.extend_from_slice(&ix);
+        let mut pairs: Vec<(i16, u16)> = Vec::with_capacity(256);
+        for row in 0..n {
+            let a0 = row % SEED_ALPH;
+            let a1 = row / SEED_ALPH;
+            let r0 = &m.sub[a0];
+            let r1 = &m.sub[a1];
+            let m1 = row_max[a1];
+            pairs.clear();
+            for (b0, &s0) in r0.iter().enumerate().take(SEED_ALPH) {
+                if s0 + m1 < min_score {
+                    continue;
+                }
+                for (b1, &s1) in r1.iter().enumerate().take(SEED_ALPH) {
+                    let s = s0 + s1;
+                    if s >= min_score {
+                        pairs.push((s, (b0 + b1 * SEED_ALPH) as u16));
+                    }
+                }
+            }
+            pairs.sort_unstable_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)));
+            for &(s, i) in &pairs {
+                score.push(s);
+                index.push(i);
+            }
             off.push(score.len() as u32);
         }
-        ExtMatrix { off, score, index }
+        ExtMatrix2 { off, score, index }
     }
 
     #[inline]
@@ -429,35 +481,55 @@ impl ExtMatrix {
 }
 
 struct KmerGen<'a> {
-    steps: Vec<(usize, &'a ExtMatrix)>,
+    steps: Vec<usize>,
+    three: &'a SortedSub,
+    two: &'a ExtMatrix2,
+    cache3: Vec<Option<ExtRow>>,
     a: Vec<(i16, usize)>,
     b: Vec<(i16, usize)>,
     out: Vec<usize>,
 }
 
 impl<'a> KmerGen<'a> {
-    fn new(k: usize, three: &'a ExtMatrix, two: &'a ExtMatrix) -> KmerGen<'a> {
+    fn new(k: usize, three: &'a SortedSub, two: &'a ExtMatrix2) -> KmerGen<'a> {
         let t = k / 3;
-        let mut steps: Vec<(usize, &ExtMatrix)> = match k % 3 {
-            0 => (0..t).map(|_| (3, three)).collect(),
+        let mut steps: Vec<usize> = match k % 3 {
+            0 => vec![3; t],
             1 => {
-                let mut v: Vec<(usize, &ExtMatrix)> = (0..t - 1).map(|_| (3, three)).collect();
-                v.push((2, two));
-                v.push((2, two));
+                let mut v = vec![3; t - 1];
+                v.push(2);
+                v.push(2);
                 v
             }
             _ => {
-                let mut v: Vec<(usize, &ExtMatrix)> = (0..t).map(|_| (3, three)).collect();
-                v.push((2, two));
+                let mut v = vec![3; t];
+                v.push(2);
                 v
             }
         };
         steps.reverse();
+        let need3 = steps.contains(&3);
+        let cache3 = if need3 { (0..pow20(3)).map(|_| None).collect() } else { Vec::new() };
         KmerGen {
             steps,
+            three,
+            two,
+            cache3,
             a: Vec::new(),
             b: Vec::new(),
             out: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn ensure_row3(&mut self, kidx: usize, cutoff: i16) {
+        let eff = cutoff.max(EXT_MIN_SCORE);
+        let rebuild = match &self.cache3[kidx] {
+            Some(r) => eff < r.min_score,
+            None => true,
+        };
+        if rebuild {
+            self.cache3[kidx] = Some(self.three.build_row3(kidx, eff));
         }
     }
 
@@ -468,10 +540,14 @@ impl<'a> KmerGen<'a> {
         let mut highest = [0i16; 8];
         let mut rest = [0i16; 8];
         let mut before = 0;
-        for (s, &(d, m)) in self.steps.iter().enumerate() {
+        for (s, &d) in self.steps.iter().enumerate() {
             kidx[s] = kmer_index(&kmer[before..before + d]);
             mult[s] = pow20(before);
-            highest[s] = m.max_score(kidx[s]);
+            highest[s] = if d == 3 {
+                self.three.max_score3(kidx[s])
+            } else {
+                self.two.max_score(kidx[s])
+            };
             before += d;
         }
         rest[ns - 1] = 0;
@@ -479,7 +555,15 @@ impl<'a> KmerGen<'a> {
             rest[s - 1] = highest[s].wrapping_add(rest[s]);
         }
         let mut cutoff1 = threshold.wrapping_sub(rest[0]);
-        let (s0, i0) = self.steps[0].1.row(kidx[0]);
+        if self.steps[0] == 3 {
+            self.ensure_row3(kidx[0], cutoff1);
+        }
+        let (s0, i0) = if self.steps[0] == 3 {
+            let r = self.cache3[kidx[0]].as_ref().unwrap();
+            (r.score.as_slice(), r.index.as_slice())
+        } else {
+            self.two.row(kidx[0])
+        };
         self.a.clear();
         for p in 0..s0.len() {
             if s0[p] < cutoff1 {
@@ -488,10 +572,32 @@ impl<'a> KmerGen<'a> {
             self.a.push((s0[p], i0[p] as usize));
         }
         for s in 0..ns - 1 {
-            let (ns_, ni) = self.steps[s + 1].1.row(kidx[s + 1]);
-            self.b.clear();
             let pr = rest[s + 1];
             let pw = mult[s + 1];
+            let mut min_c2 = i16::MAX;
+            for &(si, _) in &self.a {
+                if si < cutoff1 {
+                    break;
+                }
+                let c2 = (threshold as i32 - si as i32 - pr as i32) as i16;
+                if c2 < min_c2 {
+                    min_c2 = c2;
+                }
+            }
+            if min_c2 == i16::MAX {
+                self.a.clear();
+                break;
+            }
+            if self.steps[s + 1] == 3 {
+                self.ensure_row3(kidx[s + 1], min_c2);
+            }
+            let (ns_, ni) = if self.steps[s + 1] == 3 {
+                let r = self.cache3[kidx[s + 1]].as_ref().unwrap();
+                (r.score.as_slice(), r.index.as_slice())
+            } else {
+                self.two.row(kidx[s + 1])
+            };
+            self.b.clear();
             'outer: for &(si, ki) in &self.a {
                 if si < cutoff1 {
                     break;
@@ -599,11 +705,11 @@ fn diag_ungapped_score(prof: &[i8], qlen: usize, t: &[u8], diag: i32) -> i32 {
     best
 }
 
-fn cached_ext_matrices(threads: usize) -> &'static (ExtMatrix, ExtMatrix) {
-    static CACHE: std::sync::OnceLock<(ExtMatrix, ExtMatrix)> = std::sync::OnceLock::new();
+fn cached_ext_matrices() -> &'static (SortedSub, ExtMatrix2) {
+    static CACHE: std::sync::OnceLock<(SortedSub, ExtMatrix2)> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| {
         let m = SubMatrix::mat3di(2.0);
-        (ExtMatrix::new(&m, 3, -6, threads), ExtMatrix::new(&m, 2, -6, threads))
+        (SortedSub::new(&m), ExtMatrix2::new(&m, EXT_MIN_SCORE))
     })
 }
 
@@ -716,14 +822,14 @@ fn build_kmer_index(t: &StructDb, pat: &[usize], span: usize, tsize: usize, thre
     });
 
     // Parallel 2-phase prefix sum over tsize + 1
-    let n_chunks = (threads * 4).max(1).min(256);
+    let n_chunks = (threads * 4).clamp(1, 256);
     let chunk_sz = (tsize + 1).div_ceil(n_chunks);
     let chunk_sums: Vec<usize> = par_map(n_chunks, threads, 1, |_, c| {
         let a = c * chunk_sz;
         let b = (a + chunk_sz).min(tsize + 1);
         let mut s = 0usize;
-        for idx in a..b {
-            s += counts[idx].load(AOrd::Relaxed) as usize;
+        for cnt in counts.iter().take(b).skip(a) {
+            s += cnt.load(AOrd::Relaxed) as usize;
         }
         s
     });
@@ -737,9 +843,9 @@ fn build_kmer_index(t: &StructDb, pat: &[usize], span: usize, tsize: usize, thre
         let a = c * chunk_sz;
         let b = (a + chunk_sz).min(tsize + 1);
         let mut cur = chunk_base[c];
-        for idx in a..b {
-            let v = counts[idx].load(AOrd::Relaxed) as usize;
-            counts[idx].store(cur as u32, AOrd::Relaxed);
+        for cnt in counts.iter().take(b).skip(a) {
+            let v = cnt.load(AOrd::Relaxed) as usize;
+            cnt.store(cur as u32, AOrd::Relaxed);
             cur += v;
         }
     });
@@ -785,7 +891,7 @@ pub fn kmer_prefilter_cpu(q: &StructDb, t: &StructDb, p: &PrefParams) -> Vec<Vec
 
     let kmer_mat = SubMatrix::mat3di(2.0);
     let diag_mat = SubMatrix::mat3di(2.0);
-    let (three, two) = cached_ext_matrices(threads);
+    let (three, two) = cached_ext_matrices();
     let t_ext = t0.elapsed();
     let max_kmer_list = if p.sensitivity >= 8.5 { 2048 } else { 1024 };
 
@@ -849,11 +955,11 @@ pub fn kmer_prefilter_cpu(q: &StructDb, t: &StructDb, p: &PrefParams) -> Vec<Vec
             ws.bias.resize(qlen, 0.0);
         }
         ws.prof.resize(qlen * ALPH, 0);
-        for pos in 0..qlen {
+        for (pos, &ss_pos) in qss.iter().enumerate() {
             let corr = ws.bias[pos].round().clamp(-32.0, 32.0) as i32;
-            let row = &diag_mat.sub[qss[pos] as usize];
-            for a in 0..ALPH {
-                ws.prof[pos * ALPH + a] = (row[a] as i32 + corr).clamp(-128, 127) as i8;
+            let row = &diag_mat.sub[ss_pos as usize];
+            for (a, &rv) in row.iter().enumerate() {
+                ws.prof[pos * ALPH + a] = (rv as i32 + corr).clamp(-128, 127) as i8;
             }
         }
 

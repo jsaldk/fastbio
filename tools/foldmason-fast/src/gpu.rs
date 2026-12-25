@@ -5,7 +5,7 @@
 use crate::fsdb::StructDb;
 use crate::matrix::ALPH;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 extern "C" {
@@ -200,7 +200,7 @@ unsafe fn sym<T: Copy>(h: *mut c_void, name: &str) -> Result<T, String> {
     Ok(std::mem::transmute_copy::<*mut c_void, T>(&p))
 }
 
-unsafe fn open_shim(path: &PathBuf) -> Result<Shim, String> {
+unsafe fn open_shim(path: &Path) -> Result<Shim, String> {
     let c = CString::new(path.as_os_str().as_encoded_bytes())
         .map_err(|_| "bad shim path".to_string())?;
     let h = dlopen(c.as_ptr(), RTLD_NOW);

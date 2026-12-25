@@ -28,7 +28,7 @@ pub fn detect_isa() -> Isa {
 pub fn has_fma() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        return is_x86_feature_detected!("fma") && is_x86_feature_detected!("avx2");
+        is_x86_feature_detected!("fma") && is_x86_feature_detected!("avx2")
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
