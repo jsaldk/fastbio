@@ -932,4 +932,120 @@ mod tests {
         .unwrap();
         assert!(err.contains("failed to spawn"));
     }
+
+    #[test]
+    fn cache_invalidates_on_db_version_and_query_change() {
+        let base = std::env::temp_dir().join(format!(
+            "interproscan_fast_invalidation_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let script = base.join("fake_hmmsearch.sh");
+        let write_fake = |sig: &str| {
+            fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\n\
+                     OUT=\"\"\n\
+                     PREV=\"\"\n\
+                     for a in \"$@\"; do\n\
+                       if [ \"$PREV\" = \"--domtblout\" ]; then OUT=\"$a\"; fi\n\
+                       PREV=\"$a\"\n\
+                     done\n\
+                     FASTA=\"$PREV\"\n\
+                     : > \"$OUT\"\n\
+                     while IFS= read -r line; do\n\
+                       case \"$line\" in\n\
+                         \\>*) ID=${{line#>}}; echo \"$ID - 120 FakeDom {sig} 100 1e-20 80.0 0.0 1 1 1e-21 1e-20 79.5 0.0 1 100 5 105 5 105 0.99 Fake domain\" >> \"$OUT\" ;;\n\
+                       esac\n\
+                     done < \"$FASTA\"\n"
+                ),
+            )
+            .unwrap();
+            let mut perms = fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&script, perms).unwrap();
+        };
+
+        let write_manifest = |path: &Path, db_ver: &str| {
+            fs::write(
+                path,
+                format!(
+                    "interproscan_version\t5.48-83.0\n\
+                     install_root\t{}\n\
+                     Pfam\ttrue\thmmer-fast-hmmsearch\t{db_ver}\tdummy.hmm\t{}\t--cut_ga\t2\tadapter-ready\n",
+                    base.display(),
+                    script.display()
+                ),
+            )
+            .unwrap();
+        };
+
+        let fasta = base.join("input.fa");
+        fs::write(&fasta, ">s1\nMKKLLAAA\n").unwrap();
+        let manifest_v1 = base.join("manifest_v1.tsv");
+        write_manifest(&manifest_v1, "33.1");
+        write_fake("PF00001.1");
+
+        let cache_dir = base.join("cache");
+        let run_case = |label: &str, manifest: &Path, input: &Path| -> (String, String) {
+            let out = base.join(format!("{label}.tsv"));
+            let stats = base.join(format!("{label}.json"));
+            let cfg = RunConfig {
+                manifest_path: manifest.to_path_buf(),
+                input_path: input.to_path_buf(),
+                output_path: Some(out.clone()),
+                cache_dir: cache_dir.clone(),
+                appl: None,
+                batch_size: 2,
+                jobs: 1,
+                threads: 1,
+                device: DevicePref::Cpu,
+                resume: true,
+                dry_run: false,
+                stats_json: Some(stats.clone()),
+                work_dir: Some(base.join("work")),
+            };
+            assert!(!execute_run(&cfg).unwrap());
+            (
+                fs::read_to_string(&out).unwrap(),
+                fs::read_to_string(&stats).unwrap(),
+            )
+        };
+
+        // 1. Cold populate under db_version 33.1.
+        let (tsv1, stats1) = run_case("cold_v1", &manifest_v1, &fasta);
+        assert!(tsv1.contains("PF00001.1"));
+        assert!(stats1.contains("\"cache_hits\":0"));
+        assert!(stats1.contains("\"cache_misses\":1"));
+
+        // 2. Replace script output; same db_version + same query must still hit cache.
+        write_fake("PF00002.2");
+        let (tsv_warm, stats_warm) = run_case("warm_v1", &manifest_v1, &fasta);
+        assert_eq!(tsv_warm, tsv1);
+        assert!(stats_warm.contains("\"cache_hits\":1"));
+        assert!(stats_warm.contains("\"cache_misses\":0"));
+
+        // 3. Bump db_version to 33.2: must miss cache and return new signature.
+        let manifest_v2 = base.join("manifest_v2.tsv");
+        write_manifest(&manifest_v2, "33.2");
+        let (tsv_v2, stats_v2) = run_case("cold_v2", &manifest_v2, &fasta);
+        assert!(tsv_v2.contains("PF00002.2"));
+        assert!(!tsv_v2.contains("PF00001.1"));
+        assert!(stats_v2.contains("\"cache_hits\":0"));
+        assert!(stats_v2.contains("\"cache_misses\":1"));
+
+        // 4. Mutate query sequence bytes under same header and db_version 33.1: must miss cache.
+        let fasta_mut = base.join("input_mut.fa");
+        fs::write(&fasta_mut, ">s1\nMKKLLAAW\n").unwrap();
+        let (tsv_mut, stats_mut) = run_case("cold_mut", &manifest_v1, &fasta_mut);
+        assert!(tsv_mut.contains("PF00002.2"));
+        assert!(!tsv_mut.contains("PF00001.1"));
+        assert!(stats_mut.contains("\"cache_hits\":0"));
+        assert!(stats_mut.contains("\"cache_misses\":1"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

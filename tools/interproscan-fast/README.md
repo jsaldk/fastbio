@@ -200,6 +200,34 @@ PANTHER 15.0 read-only index and metadata check (no full DB scan performed):
 - Status: format-compatible with `hmmer-fast-hmmsearch` for raw HMMER3 scanning, but left as `passthrough` (`stock-passthrough`) pending `panther_score.py` subfamily/tree scoring integration and a dedicated high-IO benchmark.
 - Verification: `cargo clippy --all-targets --offline -- -D warnings` passed (0 warnings) and `cargo test --release --offline` passed (11/11).
 
+## Tranche 6: Pfam 33.1 Batch-Size Scaling & Cache Invalidation
+
+Measured on warm OS page cache against Pfam 33.1 (`pfam_a.hmm`, 1.46 GB, `--cut_ga --noali`) comparing `interproscan-fast run --batch-size 500 --jobs 1` (`hmmer-fast 0.3.0`) cold/warm against direct `hmmer-fast 0.3.0` and stock HMMER 3.3 `hmmsearch` across `--threads 4` and `--threads 8`.
+
+Input construction (explicitly synthetic-mutated past 11 seeds so `interproscan-fast` cold executes every sequence without deduplicating back to 11):
+
+- `N=11` (5,228 aa): the 11 unique public InterProScan sample sequences (6 from `test_proteins.fasta` and 5 from `test_all_appl.fasta`).
+- `N=44` (20,912 aa) and `N=110` (52,280 aa): those 11 public seeds plus deterministic single-site mutated variants (`_v1`..`_v3` and `_v1`..`_v9`) preserving sequence length and composition with distinct SHA-256 hashes (`unique_executed == N` verified on every cold run).
+
+```text
+  N  Threads  Cold (ms)  Cold RSS  Warm (ms)  Warm RSS  Fast (ms/MB)   Stock (ms/MB)  Fast/Stock  Warm vs Cold  Hits  Parity
+--------------------------------------------------------------------------------------------------------------------------------
+ 11        4     15,382   35.2 MB          4    2.0 MB  14,993 / 31.7  15,281 /  9.0       1.02x        4,010x    22  22/22 exact
+ 11        8     14,817   33.2 MB          3    2.0 MB  14,791 / 33.3  23,817 / 15.0       1.61x        4,304x    22  22/22 exact
+ 44        4     16,403   94.4 MB          5    2.0 MB  16,183 / 91.7  20,489 /  9.0       1.27x        3,582x    87  87/87 exact
+ 44        8     15,356   92.8 MB          5    2.0 MB  15,097 / 94.8  30,173 / 14.0       2.00x        3,278x    87  87/87 exact
+110        4     17,394   92.5 MB          6    2.0 MB  16,949 / 98.8  29,217 / 18.1       1.72x        2,868x   221  221/221 exact
+110        8     16,523  154.2 MB          6    2.0 MB  16,517 / 164.6 40,567 / 16.0       2.46x        2,593x   221  221/221 exact
+```
+
+Key observations:
+
+- Parity: 100% exact domain overlap across all 6 configurations (`only_fast=0`, `only_stock=0`, `max_score_diff=0.000`, `max_env_diff=0`, `max_eval_ratio=1.0000`) and byte-for-byte cold vs warm TSV equality.
+- Crossover & scaling: on warm page cache, `hmmer-fast 0.3.0` edges past stock HMMER 3.3 even at `N=11` (`1.02x` at 4 threads, `1.61x` at 8 threads) and pulls sharply ahead as batch size grows (`1.72x` at `N=110`/4t, `2.46x` at `N=110`/8t). `hmmer-fast` cold runtime stays nearly flat over a 10× batch increase (`14.8 s -> 16.5 s` at 8 threads), while stock HMMER 3.3 climbs steeply (`23.8 s -> 40.6 s` at 8 threads, showing overhead/contention above 4 threads on this host).
+- Cache scaling & memory: warm cache lookup scales from `3–4 ms` (11 entries, 3,119 bytes) to `6 ms` (110 entries, 31,235 bytes; `2 ms` internal wall). `hmmer-fast` trades higher peak RSS (`32–165 MB`) for lower wall time compared to stock HMMER 3.3 (`9–18 MB`).
+- Cache invalidation test: added end-to-end test `cache_invalidates_on_db_version_and_query_change` verifying that changing `db_version` (`33.1` -> `33.2`) or mutating query bytes under the same FASTA header forces a cache miss and never returns stale cached hits.
+- Verification: `cargo clippy --all-targets --offline -- -D warnings` passed (0 warnings) and `cargo test --release --offline` passed (12/12).
+
 ## Safety & Offline Guarantee
 
 - No HTTP clients, sockets, or remote lookup calls.
