@@ -558,9 +558,9 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>36/36 exact 0B diff (Prokka <code>-w</code>, <code>-q</code>, <code>-mt</code>, 1t=16t)</sub></td>
     </tr>
     <tr>
-      <td><b><a href="tools/barrnap-fast/README.md">barrnap-fast</a></b><br><sub>Barrnap 0.9 · <a href="https://github.com/tseemann/barrnap">Code</a></sub></td>
+      <td><b><a href="tools/barrnap-fast/README.md">barrnap-fast</a></b><br><sub>Barrnap 0.9 (v0.2.0) · <a href="https://github.com/tseemann/barrnap">Code</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-5-7-58-1x.svg" alt="5.7-58.1x"><br><sub>9.6× <code>bac</code> · 8.8× <code>euk</code> (16t) · 58.1× 56M cohort vs 1t</sub></td>
+      <td><img height="20" src="assets/badges/cpu-5-7-58-1x.svg" alt="5.7-58.1x"><br><sub>9.6× <code>bac</code> (+1.50× v0.2, −40% RSS) · +1.40× <code>arc</code> · +1.37× <code>euk</code></sub></td>
       <td><sub>1.39s → <b>0.15s</b> (E. coli, 16t) · 51.1s → <b>0.88s</b> (56M)</sub></td>
       <td><sub>3.16G → <b>251M</b> RAM (−12.6×, 0 VRAM)</sub></td>
       <td><sub>100% hits across 4 kingdoms (264/264 0bp diff, 1t=16t)</sub></td>

@@ -37,29 +37,38 @@ int32_t barrnap_ssv1_avx2(
     const __m256i v_thr_m1 = _mm256_set1_epi8((int8_t)(thr_s - 1));
 
     int32_t d = d_start;
-    /* Process 128 diagonals (4 YMM vectors) at a time */
+    /* 4-way d x 4-way k unrolled (128 diagonals) to eliminate loop overhead without spilling YMMs */
     for (; d + 128 <= d_end; d += 128) {
         __m256i dp0 = v_floor, dp1 = v_floor, dp2 = v_floor, dp3 = v_floor;
         __m256i mx0 = v_floor, mx1 = v_floor, mx2 = v_floor, mx3 = v_floor;
-        const uint8_t *sp0 = seq_pad + d;
-        const uint8_t *sp1 = sp0 + 32;
-        const uint8_t *sp2 = sp0 + 64;
-        const uint8_t *sp3 = sp0 + 96;
+        const uint8_t *p = seq_pad + d;
+        const int8_t *lp = lut1;
+        int32_t k = 0;
 
-        for (int32_t k = 0; k < m_len; k++) {
-            __m128i lut128 = _mm_loadu_si128((const __m128i *)(lut1 + (size_t)k * 16));
-            __m256i lut = _mm256_broadcastsi128_si256(lut128);
-
-            __m256i s0 = _mm256_loadu_si256((const __m256i *)(sp0 + k));
-            __m256i s1 = _mm256_loadu_si256((const __m256i *)(sp1 + k));
-            __m256i s2 = _mm256_loadu_si256((const __m256i *)(sp2 + k));
-            __m256i s3 = _mm256_loadu_si256((const __m256i *)(sp3 + k));
-
-            dp0 = _mm256_adds_epi8(dp0, _mm256_shuffle_epi8(lut, s0));
-            dp1 = _mm256_adds_epi8(dp1, _mm256_shuffle_epi8(lut, s1));
-            dp2 = _mm256_adds_epi8(dp2, _mm256_shuffle_epi8(lut, s2));
-            dp3 = _mm256_adds_epi8(dp3, _mm256_shuffle_epi8(lut, s3));
-
+        for (; k + 3 < m_len; k += 4, p += 4, lp += 64) {
+            #define SSV1_STEP(s_idx) do { \
+                __m256i lut = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(lp + (s_idx) * 16))); \
+                dp0 = _mm256_adds_epi8(dp0, _mm256_shuffle_epi8(lut, _mm256_loadu_si256((const __m256i *)(p + (s_idx) + 0)))); \
+                dp1 = _mm256_adds_epi8(dp1, _mm256_shuffle_epi8(lut, _mm256_loadu_si256((const __m256i *)(p + (s_idx) + 32)))); \
+                dp2 = _mm256_adds_epi8(dp2, _mm256_shuffle_epi8(lut, _mm256_loadu_si256((const __m256i *)(p + (s_idx) + 64)))); \
+                dp3 = _mm256_adds_epi8(dp3, _mm256_shuffle_epi8(lut, _mm256_loadu_si256((const __m256i *)(p + (s_idx) + 96)))); \
+                mx0 = _mm256_max_epi8(mx0, dp0); \
+                mx1 = _mm256_max_epi8(mx1, dp1); \
+                mx2 = _mm256_max_epi8(mx2, dp2); \
+                mx3 = _mm256_max_epi8(mx3, dp3); \
+            } while (0)
+            SSV1_STEP(0);
+            SSV1_STEP(1);
+            SSV1_STEP(2);
+            SSV1_STEP(3);
+            #undef SSV1_STEP
+        }
+        for (; k < m_len; k++, p += 1, lp += 16) {
+            __m256i lut = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)lp));
+            dp0 = _mm256_adds_epi8(dp0, _mm256_shuffle_epi8(lut, _mm256_loadu_si256((const __m256i *)(p + 0))));
+            dp1 = _mm256_adds_epi8(dp1, _mm256_shuffle_epi8(lut, _mm256_loadu_si256((const __m256i *)(p + 32))));
+            dp2 = _mm256_adds_epi8(dp2, _mm256_shuffle_epi8(lut, _mm256_loadu_si256((const __m256i *)(p + 64))));
+            dp3 = _mm256_adds_epi8(dp3, _mm256_shuffle_epi8(lut, _mm256_loadu_si256((const __m256i *)(p + 96))));
             mx0 = _mm256_max_epi8(mx0, dp0);
             mx1 = _mm256_max_epi8(mx1, dp1);
             mx2 = _mm256_max_epi8(mx2, dp2);
@@ -119,25 +128,38 @@ int32_t barrnap_ssv2_avx2(
     const __m256i v_thr_m1 = _mm256_set1_epi8((int8_t)(thr_s - 1));
 
     int32_t d = d_start;
-    /* 4-way unrolled (128 diagonals), compact 16B/pair LUT stays 100% inside 32 KB L1D */
+    /* 4-way d x 4-way j unrolled (128 diagonals), compact 16B/pair LUT stays inside 32 KB L1D */
     for (; d + 128 <= d_end; d += 128) {
         __m256i dp0 = v_floor, dp1 = v_floor, dp2 = v_floor, dp3 = v_floor;
         __m256i mx0 = v_floor, mx1 = v_floor, mx2 = v_floor, mx3 = v_floor;
-        const uint8_t *sp0 = seq_di + d;
-        const uint8_t *sp1 = sp0 + 32;
-        const uint8_t *sp2 = sp0 + 64;
-        const uint8_t *sp3 = sp0 + 96;
+        const uint8_t *p = seq_di + d;
+        const int8_t *lp = lut2;
+        int32_t j = 0;
 
-        for (int32_t j = 0; j < n_pairs; j++) {
-            __m128i lut128 = _mm_loadu_si128((const __m128i *)(lut2 + (size_t)j * 16));
-            __m256i lut = _mm256_broadcastsi128_si256(lut128);
-            int32_t off = j * 2;
-
-            dp0 = _mm256_adds_epi8(dp0, _mm256_shuffle_epi8(lut, _mm256_loadu_si256((const __m256i *)(sp0 + off))));
-            dp1 = _mm256_adds_epi8(dp1, _mm256_shuffle_epi8(lut, _mm256_loadu_si256((const __m256i *)(sp1 + off))));
-            dp2 = _mm256_adds_epi8(dp2, _mm256_shuffle_epi8(lut, _mm256_loadu_si256((const __m256i *)(sp2 + off))));
-            dp3 = _mm256_adds_epi8(dp3, _mm256_shuffle_epi8(lut, _mm256_loadu_si256((const __m256i *)(sp3 + off))));
-
+        for (; j + 3 < n_pairs; j += 4, p += 8, lp += 64) {
+            #define SSV2_STEP(s_idx, off) do { \
+                __m256i lut = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(lp + (s_idx) * 16))); \
+                dp0 = _mm256_adds_epi8(dp0, _mm256_shuffle_epi8(lut, _mm256_loadu_si256((const __m256i *)(p + (off) + 0)))); \
+                dp1 = _mm256_adds_epi8(dp1, _mm256_shuffle_epi8(lut, _mm256_loadu_si256((const __m256i *)(p + (off) + 32)))); \
+                dp2 = _mm256_adds_epi8(dp2, _mm256_shuffle_epi8(lut, _mm256_loadu_si256((const __m256i *)(p + (off) + 64)))); \
+                dp3 = _mm256_adds_epi8(dp3, _mm256_shuffle_epi8(lut, _mm256_loadu_si256((const __m256i *)(p + (off) + 96)))); \
+                mx0 = _mm256_max_epi8(mx0, dp0); \
+                mx1 = _mm256_max_epi8(mx1, dp1); \
+                mx2 = _mm256_max_epi8(mx2, dp2); \
+                mx3 = _mm256_max_epi8(mx3, dp3); \
+            } while (0)
+            SSV2_STEP(0, 0);
+            SSV2_STEP(1, 2);
+            SSV2_STEP(2, 4);
+            SSV2_STEP(3, 6);
+            #undef SSV2_STEP
+        }
+        for (; j < n_pairs; j++, p += 2, lp += 16) {
+            __m256i lut = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)lp));
+            dp0 = _mm256_adds_epi8(dp0, _mm256_shuffle_epi8(lut, _mm256_loadu_si256((const __m256i *)(p + 0))));
+            dp1 = _mm256_adds_epi8(dp1, _mm256_shuffle_epi8(lut, _mm256_loadu_si256((const __m256i *)(p + 32))));
+            dp2 = _mm256_adds_epi8(dp2, _mm256_shuffle_epi8(lut, _mm256_loadu_si256((const __m256i *)(p + 64))));
+            dp3 = _mm256_adds_epi8(dp3, _mm256_shuffle_epi8(lut, _mm256_loadu_si256((const __m256i *)(p + 96))));
             mx0 = _mm256_max_epi8(mx0, dp0);
             mx1 = _mm256_max_epi8(mx1, dp1);
             mx2 = _mm256_max_epi8(mx2, dp2);

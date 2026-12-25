@@ -218,9 +218,9 @@ pub fn parse_hmm_file(path: &Path) -> Result<Vec<HmmModel>, String> {
             .ok_or_else(|| "Unexpected EOF at COMPO".to_string())?;
         let mut t0 = line0.split_ascii_whitespace();
         let ins0_line = if t0.next() == Some("COMPO") {
-            for a in 0..4 {
+            for c in &mut compo {
                 if let Some(tok) = t0.next() {
-                    compo[a] = parse_neglog(tok)?;
+                    *c = parse_neglog(tok)?;
                 }
             }
             lines
@@ -231,22 +231,22 @@ pub fn parse_hmm_file(path: &Path) -> Result<Vec<HmmModel>, String> {
         };
 
         let mut ins0_it = ins0_line.split_ascii_whitespace();
-        for a in 0..4 {
+        for dst in &mut ins_p[0] {
             let tok = ins0_it
                 .next()
                 .ok_or_else(|| format!("Malformed node 0 insert line in {}", name))?;
-            ins_p[0][a] = parse_neglog(tok)?;
+            *dst = parse_neglog(tok)?;
         }
 
         let tr0_line = lines
             .next()
             .ok_or_else(|| "Unexpected EOF at node 0 transitions".to_string())?;
         let mut tr0_it = tr0_line.split_ascii_whitespace();
-        for j in 0..7 {
+        for dst in &mut trans_p[0] {
             let tok = tr0_it
                 .next()
                 .ok_or_else(|| format!("Malformed node 0 transition line in {}", name))?;
-            trans_p[0][j] = parse_neglog(tok)?;
+            *dst = parse_neglog(tok)?;
         }
 
         for k in 1..=m_len {
@@ -254,33 +254,33 @@ pub fn parse_hmm_file(path: &Path) -> Result<Vec<HmmModel>, String> {
                 .next()
                 .ok_or_else(|| format!("Unexpected EOF at node {} match", k))?;
             let mut mit = ml.split_ascii_whitespace().skip(1);
-            for a in 0..4 {
+            for dst in &mut mat_p[k] {
                 let tok = mit
                     .next()
                     .ok_or_else(|| format!("Malformed match line at node {} in {}", k, name))?;
-                mat_p[k][a] = parse_neglog(tok)?;
+                *dst = parse_neglog(tok)?;
             }
 
             let il = lines
                 .next()
                 .ok_or_else(|| format!("Unexpected EOF at node {} insert", k))?;
             let mut iit = il.split_ascii_whitespace();
-            for a in 0..4 {
+            for dst in &mut ins_p[k] {
                 let tok = iit
                     .next()
                     .ok_or_else(|| format!("Malformed insert line at node {} in {}", k, name))?;
-                ins_p[k][a] = parse_neglog(tok)?;
+                *dst = parse_neglog(tok)?;
             }
 
             let tl = lines
                 .next()
                 .ok_or_else(|| format!("Unexpected EOF at node {} trans", k))?;
             let mut tit = tl.split_ascii_whitespace();
-            for j in 0..7 {
+            for dst in &mut trans_p[k] {
                 let tok = tit
                     .next()
                     .ok_or_else(|| format!("Malformed trans line at node {} in {}", k, name))?;
-                trans_p[k][j] = parse_neglog(tok)?;
+                *dst = parse_neglog(tok)?;
             }
         }
 
@@ -364,8 +364,8 @@ impl Profile {
                 + (1.0 - occ[k - 1]) * hmm.trans_p[k - 1][T_DM];
         }
         let mut z_occ = 0.0_f64;
-        for k in 1..=m {
-            z_occ += occ[k] * ((m - k + 1) as f64);
+        for (k, &o) in occ.iter().enumerate().take(m + 1).skip(1) {
+            z_occ += o * ((m - k + 1) as f64);
         }
 
         // 2. Match & insert emission log-odds (nats) and odds ratios
@@ -550,7 +550,7 @@ impl Profile {
         let vit_tdd: Vec<i16> = t_dd_l.iter().map(|&v| wordify(v as f64)).collect();
 
         // Build AVX2-striped (16 lanes) Viterbi arrays
-        let q_len = (m + 15) / 16;
+        let q_len = m.div_ceil(16);
         let stride = q_len * 16;
         let mut vit_rw_msc = vec![-32768_i16; 5 * stride];
         let mut vit_rw_isc = vec![-32768_i16; 5 * stride];
@@ -565,8 +565,8 @@ impl Profile {
                         vit_rw_msc[a * stride + idx] = vit_msc[a * m + k];
                         vit_rw_isc[a * stride + idx] = vit_isc[a * m + k];
                     }
-                    vit_tw[0 * stride + idx] = vit_tmm[k];
-                    vit_tw[1 * stride + idx] = vit_tim[k];
+                    vit_tw[idx] = vit_tmm[k];
+                    vit_tw[stride + idx] = vit_tim[k];
                     vit_tw[2 * stride + idx] = vit_tdm[k];
                     vit_tw[3 * stride + idx] = vit_tbm[k];
                     vit_tw[4 * stride + idx] = vit_tmi[k];

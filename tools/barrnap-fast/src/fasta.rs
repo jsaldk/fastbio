@@ -85,45 +85,20 @@ pub fn revcomp_ascii(seq: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Reverse-complement an encoded 0..=4 sequence.
-pub fn revcomp_enc(enc: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(enc.len());
-    for &b in enc.iter().rev() {
-        out.push(if b < 4 { 3 - b } else { 4 });
-    }
-    out
-}
-
 pub fn load_fasta(path: Option<&Path>, keep_raw_input: bool, keep_raw_seq: bool) -> Result<FastaData, String> {
-    let raw_bytes: Vec<u8> = match path {
-        Some(p) => {
-            let mut f = File::open(p)
-                .map_err(|e| format!("Failed to open target sequence file {}: {}", p.display(), e))?;
-            let meta_len = f.metadata().map(|m| m.len() as usize).unwrap_or(0);
-            let mut buf = Vec::with_capacity(meta_len);
-            f.read_to_end(&mut buf)
-                .map_err(|e| format!("Failed to read target sequence file {}: {}", p.display(), e))?;
-            maybe_decompress(buf)?
-        }
-        None => {
-            let stdin = io::stdin();
-            let mut reader = BufReader::new(stdin.lock());
-            let mut buf = Vec::new();
-            reader
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("Failed to read target sequences from stdin: {}", e))?;
-            maybe_decompress(buf)?
-        }
+    let mut raw_input_buf: Option<Vec<u8>> = if keep_raw_input { Some(Vec::new()) } else { None };
+    let init_cap = match path {
+        Some(p) => File::open(p)
+            .ok()
+            .and_then(|f| f.metadata().ok())
+            .map(|m| (m.len() as usize).min(16 * 1024 * 1024))
+            .unwrap_or(1024 * 1024),
+        None => 1024 * 1024,
     };
-
-    if raw_bytes.is_empty() {
-        return Err("Failed to autodetect format for empty target sequence database".to_string());
-    }
 
     let mut contigs: Vec<Contig> = Vec::new();
     let mut total_nt: u64 = 0;
     let mut cur_id: Option<String> = None;
-    let init_cap = raw_bytes.len().min(8 * 1024 * 1024);
     let mut cur_raw: Vec<u8> = if keep_raw_seq { Vec::with_capacity(init_cap) } else { Vec::new() };
     let mut cur_enc: Vec<u8> = Vec::with_capacity(init_cap);
 
@@ -131,39 +106,89 @@ pub fn load_fasta(path: Option<&Path>, keep_raw_input: bool, keep_raw_seq: bool)
     let mut sample_canonical: u64 = 0;
     let mut sample_total: u64 = 0;
     let mut saw_protein_only = false;
+    let mut saw_any_byte = false;
+    let mut in_header = false;
+    let mut hdr_buf: Vec<u8> = Vec::new();
+    let mut hdr_done = false;
 
-    for line in raw_bytes.split(|&b| b == b'\n') {
-        let line = if line.ends_with(b"\r") {
-            &line[..line.len() - 1]
-        } else {
-            line
-        };
-        if line.is_empty() {
-            continue;
+    let mut process_chunk = |chunk: &[u8]| -> Result<(), String> {
+        if chunk.is_empty() {
+            return Ok(());
         }
-        if line[0] == b'>' {
-            if let Some(id) = cur_id.take() {
-                total_nt += cur_enc.len() as u64;
-                contigs.push(Contig {
-                    id,
-                    raw_seq: std::mem::take(&mut cur_raw),
-                    enc_fwd: std::mem::take(&mut cur_enc),
-                });
+        saw_any_byte = true;
+        if let Some(ref mut raw) = raw_input_buf {
+            raw.extend_from_slice(chunk);
+        }
+
+        let mut pos = 0usize;
+        let len = chunk.len();
+        while pos < len {
+            if in_header {
+                if let Some(rel_nl) = chunk[pos..].iter().position(|&b| b == b'\n') {
+                    if !hdr_done {
+                        for &b in &chunk[pos..pos + rel_nl] {
+                            if b == b' ' || b == b'\t' || b == b'\r' {
+                                hdr_done = true;
+                                break;
+                            }
+                            hdr_buf.push(b);
+                        }
+                    }
+                    let id = String::from_utf8_lossy(&hdr_buf).into_owned();
+                    if id.is_empty() {
+                        return Err("Malformed FASTA header: empty sequence identifier".to_string());
+                    }
+                    cur_id = Some(id);
+                    hdr_buf.clear();
+                    in_header = false;
+                    hdr_done = false;
+                    pos += rel_nl + 1;
+                } else {
+                    if !hdr_done {
+                        for &b in &chunk[pos..] {
+                            if b == b' ' || b == b'\t' || b == b'\r' {
+                                hdr_done = true;
+                                break;
+                            }
+                            hdr_buf.push(b);
+                        }
+                    }
+                    pos = len;
+                }
+                continue;
             }
-            let hdr = &line[1..];
-            let id_end = hdr
-                .iter()
-                .position(|&b| b == b' ' || b == b'\t')
-                .unwrap_or(hdr.len());
-            let id = String::from_utf8_lossy(&hdr[..id_end]).into_owned();
-            if id.is_empty() {
-                return Err("Malformed FASTA header: empty sequence identifier".to_string());
+
+            let b0 = chunk[pos];
+            if b0 == b'>' {
+                if let Some(id) = cur_id.take() {
+                    total_nt += cur_enc.len() as u64;
+                    contigs.push(Contig {
+                        id,
+                        raw_seq: std::mem::take(&mut cur_raw),
+                        enc_fwd: std::mem::take(&mut cur_enc),
+                    });
+                }
+                in_header = true;
+                hdr_done = false;
+                hdr_buf.clear();
+                pos += 1;
+                continue;
             }
-            cur_id = Some(id);
-        } else {
+            if b0 == b'\n' || b0 == b'\r' {
+                pos += 1;
+                continue;
+            }
+
             if cur_id.is_none() {
                 return Err("Failed to autodetect FASTA format: expected '>' header".to_string());
             }
+
+            let line_end = chunk[pos..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map(|rel| pos + rel)
+                .unwrap_or(len);
+            let line = &chunk[pos..line_end];
             cur_enc.reserve(line.len());
             if keep_raw_seq {
                 cur_raw.reserve(line.len());
@@ -181,7 +206,7 @@ pub fn load_fasta(path: Option<&Path>, keep_raw_input: bool, keep_raw_seq: bool)
                     if keep_raw_seq {
                         cur_raw.push(b);
                     }
-                } else if e == 0xFE {
+                } else if e == 0xFE || b == b'\r' {
                     continue;
                 } else if b.is_ascii_alphabetic() {
                     saw_protein_only = true;
@@ -195,7 +220,77 @@ pub fn load_fasta(path: Option<&Path>, keep_raw_input: bool, keep_raw_seq: bool)
                     ));
                 }
             }
+            pos = if line_end < len { line_end + 1 } else { len };
         }
+        Ok(())
+    };
+
+    let mut read_stream = |reader: &mut dyn Read| -> Result<(), String> {
+        let mut head = [0u8; 2];
+        let mut n_head = 0usize;
+        while n_head < 2 {
+            let r = reader
+                .read(&mut head[n_head..])
+                .map_err(|e| format!("Failed to read target sequences: {}", e))?;
+            if r == 0 {
+                break;
+            }
+            n_head += r;
+        }
+        if n_head == 0 {
+            return Ok(());
+        }
+        let is_gz = n_head == 2 && head[0] == 0x1f && head[1] == 0x8b;
+        let chained = std::io::Cursor::new(head[..n_head].to_vec()).chain(reader);
+        let mut buf = vec![0u8; 256 * 1024];
+        if is_gz {
+            let mut dec = MultiGzDecoder::new(chained);
+            loop {
+                let n = dec
+                    .read(&mut buf)
+                    .map_err(|e| format!("Failed to decompress gzip input: {}", e))?;
+                if n == 0 {
+                    break;
+                }
+                process_chunk(&buf[..n])?;
+            }
+        } else {
+            let mut r = chained;
+            loop {
+                let n = r
+                    .read(&mut buf)
+                    .map_err(|e| format!("Failed to read target sequences: {}", e))?;
+                if n == 0 {
+                    break;
+                }
+                process_chunk(&buf[..n])?;
+            }
+        }
+        Ok(())
+    };
+
+    match path {
+        Some(p) => {
+            let mut f = File::open(p)
+                .map_err(|e| format!("Failed to open target sequence file {}: {}", p.display(), e))?;
+            read_stream(&mut f)?;
+        }
+        None => {
+            let stdin = io::stdin();
+            let mut reader = BufReader::with_capacity(256 * 1024, stdin.lock());
+            read_stream(&mut reader)?;
+        }
+    }
+
+    if !saw_any_byte {
+        return Err("Failed to autodetect format for empty target sequence database".to_string());
+    }
+    if in_header {
+        let id = String::from_utf8_lossy(&hdr_buf).into_owned();
+        if id.is_empty() {
+            return Err("Malformed FASTA header: empty sequence identifier".to_string());
+        }
+        cur_id = Some(id);
     }
 
     if let Some(id) = cur_id.take() {
@@ -223,18 +318,6 @@ pub fn load_fasta(path: Option<&Path>, keep_raw_input: bool, keep_raw_seq: bool)
     Ok(FastaData {
         contigs,
         total_nt,
-        raw_input: if keep_raw_input { Some(raw_bytes) } else { None },
+        raw_input: raw_input_buf,
     })
-}
-
-fn maybe_decompress(buf: Vec<u8>) -> Result<Vec<u8>, String> {
-    if buf.len() >= 2 && buf[0] == 0x1f && buf[1] == 0x8b {
-        let mut dec = MultiGzDecoder::new(&buf[..]);
-        let mut out = Vec::new();
-        dec.read_to_end(&mut out)
-            .map_err(|e| format!("Failed to decompress gzip input: {}", e))?;
-        Ok(out)
-    } else {
-        Ok(buf)
-    }
 }

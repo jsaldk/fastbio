@@ -440,6 +440,7 @@ extern "C" {
     ) -> f64;
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn ssv1_scan(
     isa: SimdIsa,
     seq_pad: &[u8],
@@ -492,6 +493,7 @@ pub fn ssv1_scan(
     n.max(0) as usize
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn ssv2_scan(
     isa: SimdIsa,
     seq_di: &[u8],

@@ -13,6 +13,30 @@ A clean-room, zero-dependency, SIMD-accelerated Rust + C11 drop-in replacement f
 - **100% rRNA hit, strand, product, and `(partial)` parity** across all four kingdoms (`bac`, `arc`, `euk`, `mito`), **0 bp coordinate diff** on bacterial chromosomes (`22/22` and `264/264`), and **100% byte-identical `--threads 1 == --threads 16` determinism**.
 - **Zero external runtime dependencies:** single native binary linking only `libc`, `libm`, `libgcc_s`, and `ld-linux` (no `nhmmer`, no `perl`, no `bedtools`, no `libz.so`). Supports plain and `.gz` FASTA, stdin (`-` or pipe), `--incseq`, and read-only `--outseq` extraction without creating `.fai` index files.
 
+## v0.2.0 Optimizations vs v0.1.0 (AMD EPYC 7452, AVX2)
+
+Interleaved runs (median of 5) comparing `barrnap-fast v0.1.0` against `v0.2.0` on representative synthetic rRNA genomes (`bac` 4.6 Mbp, `arc` 2.4 Mbp, `euk` 12.2 Mbp) with identical HMM databases and `--quiet`:
+
+```text
+Dataset          King  Thr  v0.1.0 Wall  v0.2.0 Wall  Speedup  v0.1.0 RSS -> v0.2.0 RSS  Parity
+---------------  ----  ---  -----------  -----------  -------  ------------------------  ------------------
+bacteria 4.6Mb   bac     1      0.620s       0.500s    1.24x    24.1 MB ->  16.0 MB      15/15 (1t == 16t)
+bacteria 4.6Mb   bac     8      0.140s       0.100s    1.40x   105.5 MB ->  67.0 MB      15/15 (1t == 16t)
+bacteria 4.6Mb   bac    16      0.120s       0.080s    1.50x   142.5 MB ->  85.0 MB      15/15 (1t == 16t)
+archaea  2.4Mb   arc     1      0.320s       0.260s    1.23x    20.0 MB ->  14.0 MB       7/7  (1t == 16t)
+archaea  2.4Mb   arc     8      0.080s       0.060s    1.33x    54.4 MB ->  39.0 MB       7/7  (1t == 16t)
+archaea  2.4Mb   arc    16      0.070s       0.050s    1.40x    63.4 MB ->  40.0 MB       7/7  (1t == 16t)
+euk     12.2Mb   euk     1      1.700s       1.320s    1.29x    41.4 MB ->  24.0 MB       8/8  (1t == 16t)
+euk     12.2Mb   euk     8      0.340s       0.250s    1.36x   123.8 MB ->  73.0 MB       8/8  (1t == 16t)
+euk     12.2Mb   euk    16      0.260s       0.190s    1.37x   133.8 MB ->  75.0 MB       8/8  (1t == 16t)
+```
+
+Key `v0.2.0` changes:
+- **4x4-unrolled pointer-stepped SIMD SSV kernels:** Cuts Stage 1 SSV time by `1.38x–1.39x` on AVX2 (`0.349s -> 0.253s` `bac`, `0.191s -> 0.138s` `arc`, `1.198s -> 0.861s` `euk`) with identical unaligned-only AVX-512BW 4x4 unrolling and 100% bit-exact output.
+- **Streaming FASTA reader & zero-copy reverse-strand block scanning:** Streams plain/gzip/stdin FASTA in 256 KB chunks, eliminates the full-genome reverse-complement copy, and replaces the 1 MB per-worker ambiguous-base prefix-sum array with a 1 KB sub-block flag array (`30%–44%` lower peak RSS across `1t`–`16t`).
+- **Hoisted per-worker scratch buffers & zero-overhead profiling:** Reuses `msc_biased` and segmentation posterior vectors across windows and guards `Instant::now()` behind `BARRNAP_DEBUG`.
+- **Clean `clippy -D warnings` build.**
+
 ## Benchmarks (CPU, AMD EPYC 7452, AVX2)
 
 Interleaved runs (median of 5 runs; 3 runs for 55.7 Mbp `1t`) comparing unmodified Barrnap 0.9 (`nhmmer` + Perl) against `barrnap-fast` with identical databases and flags (`--quiet`).

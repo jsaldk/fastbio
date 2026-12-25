@@ -63,7 +63,7 @@ pub fn format_evalue(ev: f64) -> String {
         return "0".to_string();
     }
     // Emulate C printf("%.2g", ev)
-    if ev >= 1e-4 && ev < 100.0 {
+    if (1e-4..100.0).contains(&ev) {
         let s = format!("{:.1e}", ev);
         // Convert scientific to %.2g form
         let v: f64 = s.parse().unwrap_or(ev);
@@ -97,11 +97,7 @@ pub fn format_evalue(ev: f64) -> String {
             } else {
                 digits.to_string()
             };
-            let clean_mant = if mant.ends_with(".0") {
-                &mant[..mant.len() - 2]
-            } else {
-                mant
-            };
+            let clean_mant = mant.strip_suffix(".0").unwrap_or(mant);
             format!("{}e{}{}", clean_mant, sign, padded)
         } else {
             s

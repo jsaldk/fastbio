@@ -1,4 +1,4 @@
-use crate::fasta::{revcomp_enc, Contig};
+use crate::fasta::Contig;
 use crate::hmm::Profile;
 use crate::output::Hit;
 use crate::pipeline::{evaluate_candidate_window, verify_ssv_diag, WorkerScratch};
@@ -26,45 +26,78 @@ struct CandidateWindow {
     end: usize,
 }
 
-/// Prepare padded 1-base sequence, dinucleotide sequence, and ambiguous-base prefix sum
-/// for a strand slice `slice` of length `L`, padded on both sides by `max_m` sentinels (`5`).
+/// Prepare padded 1-base sequence, dinucleotide sequence, and compact ambiguous-base
+/// sub-block flags (1 byte per SIMD_SUBBLOCK=256 bases, ~1 KB vs 1 MB prefix-sum array)
+/// for a contig block on either strand, padded on both sides by `max_m` sentinels (`5`).
+#[allow(clippy::too_many_arguments)]
 fn prepare_block_buffers(
-    slice: &[u8],
+    enc_fwd: &[u8],
+    block_start: usize,
+    block_end: usize,
+    is_rev: bool,
     max_m: usize,
     seq_pad: &mut Vec<u8>,
     seq_di: &mut Vec<u8>,
-    ambig_pref: &mut Vec<u32>,
+    ambig_sub: &mut Vec<u8>,
 ) {
-    let l = slice.len();
+    let l = block_end - block_start;
     let pad_left = max_m;
     let pad_right = max_m + 64;
     let total = pad_left + l + pad_right;
 
     seq_pad.clear();
-    seq_pad.resize(total, 5);
-    seq_pad[pad_left..pad_left + l].copy_from_slice(slice);
-
-    seq_di.clear();
-    seq_di.resize(total, 0);
-    ambig_pref.clear();
-    ambig_pref.resize(total + 1, 0);
-
-    let mut acc = 0u32;
-    for i in 0..total {
-        let b0 = seq_pad[i];
-        let b1 = if i + 1 < total { seq_pad[i + 1] } else { 5 };
-        if b0 < 4 && b1 < 4 {
-            seq_di[i] = (b0 << 2) | b1;
-        } else {
-            seq_di[i] = 0;
-            acc += 1;
-        }
-        ambig_pref[i + 1] = acc;
+    seq_pad.resize(pad_left, 5);
+    if !is_rev {
+        seq_pad.extend_from_slice(&enc_fwd[block_start..block_end]);
+    } else {
+        let flen = enc_fwd.len();
+        let src = &enc_fwd[flen - block_end..flen - block_start];
+        seq_pad.extend(src.iter().rev().map(|&b| if b < 4 { 3 - b } else { 4 }));
     }
+    seq_pad.resize(total, 5);
+
+    seq_di.resize(total, 0);
+    let n_sub = total.div_ceil(SIMD_SUBBLOCK);
+    ambig_sub.clear();
+    ambig_sub.resize(n_sub, 0);
+
+    for (sb, flag) in ambig_sub.iter_mut().enumerate() {
+        let s0 = sb * SIMD_SUBBLOCK;
+        let s1 = (s0 + SIMD_SUBBLOCK).min(total);
+        let mut any_amb = 0u8;
+        for i in s0..s1 {
+            let b0 = seq_pad[i];
+            let b1 = if i + 1 < total { seq_pad[i + 1] } else { 5 };
+            if b0 < 4 && b1 < 4 {
+                seq_di[i] = (b0 << 2) | b1;
+            } else {
+                seq_di[i] = 0;
+                any_amb = 1;
+            }
+        }
+        *flag = any_amb;
+    }
+}
+
+#[inline]
+fn range_has_ambig(ambig_sub: &[u8], start: usize, end: usize) -> bool {
+    if start >= end {
+        return false;
+    }
+    let b0 = start / SIMD_SUBBLOCK;
+    let b1 = (end - 1) / SIMD_SUBBLOCK;
+    let hi = (b1 + 1).min(ambig_sub.len());
+    for &f in &ambig_sub[b0..hi] {
+        if f != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 /// Run SSV scan for one profile on one prepared block, returning global strand-relative
 /// candidate intervals `[win_start, win_end)`.
+#[allow(clippy::too_many_arguments)]
 fn ssv_scan_block_for_profile(
     profile: &Profile,
     isa: SimdIsa,
@@ -74,7 +107,7 @@ fn ssv_scan_block_for_profile(
     max_m: usize,
     seq_pad: &[u8],
     seq_di: &[u8],
-    ambig_pref: &[u32],
+    ambig_sub: &[u8],
     diag_buf: &mut Vec<i32>,
 ) -> Vec<(usize, usize)> {
     let m = profile.m_len;
@@ -85,7 +118,6 @@ fn ssv_scan_block_for_profile(
     let base_off = max_m - (m - 1);
     let local_pad = &seq_pad[base_off..];
     let local_di = &seq_di[base_off..];
-    let local_ap = &ambig_pref[base_off..];
 
     let num_diags = block_len + m - 1;
     if diag_buf.len() < 4096 {
@@ -139,9 +171,8 @@ fn ssv_scan_block_for_profile(
         let mut d = interior_start;
         while d < interior_end {
             let d_hi = (d + SIMD_SUBBLOCK * 16).min(interior_end);
-            let span_end = (d_hi + m).min(local_ap.len() - 1);
-            let has_ambig = local_ap[span_end] > local_ap[d];
-            if !has_ambig {
+            let span_end = (base_off + d_hi + m).min(seq_pad.len());
+            if !range_has_ambig(ambig_sub, base_off + d, span_end) {
                 let n = ssv2_scan(
                     isa,
                     local_di,
@@ -171,8 +202,8 @@ fn ssv_scan_block_for_profile(
                 let mut sd = d;
                 while sd < d_hi {
                     let sd_hi = (sd + SIMD_SUBBLOCK).min(d_hi);
-                    let sub_end = (sd_hi + m).min(local_ap.len() - 1);
-                    if local_ap[sub_end] == local_ap[sd] {
+                    let sub_end = (base_off + sd_hi + m).min(seq_pad.len());
+                    if !range_has_ambig(ambig_sub, base_off + sd, sub_end) {
                         let n = ssv2_scan(
                             isa,
                             local_di,
@@ -238,13 +269,11 @@ pub fn scan_all(
     }
 
     let isa = SimdIsa::detect();
+    let debug_enabled = std::env::var_os("BARRNAP_DEBUG").is_some();
     let n_threads = threads.max(1);
     let max_m = profiles.iter().map(|p| p.m_len).max().unwrap_or(1);
     let max_w = profiles.iter().map(|p| p.window_len).max().unwrap_or(3878);
     let block_overlap = max_m + max_w;
-
-    // Precompute reverse-complement encoded strands once (fast, ~2 ms for 5 Mbp)
-    let rev_strands: Vec<Vec<u8>> = contigs.iter().map(|c| revcomp_enc(&c.enc_fwd)).collect();
 
     // Build deterministic list of SSV block jobs across all contigs and both strands
     let mut jobs: Vec<ScanJob> = Vec::new();
@@ -281,7 +310,11 @@ pub fn scan_all(
         }
     }
 
-    let t0 = std::time::Instant::now();
+    let t0 = if debug_enabled {
+        Some(std::time::Instant::now())
+    } else {
+        None
+    };
     // Stage 1: Parallel SIMD SSV scan across blocks (lock-free AtomicUsize queue)
     let next_job = AtomicUsize::new(0);
     let num_jobs = jobs.len();
@@ -292,7 +325,6 @@ pub fn scan_all(
         for _ in 0..workers {
             let jobs_ref = &jobs;
             let contigs_ref = contigs;
-            let rev_ref = &rev_strands;
             let profiles_ref = profiles;
             let next_ref = &next_job;
 
@@ -300,7 +332,7 @@ pub fn scan_all(
                 let mut local_wins: Vec<CandidateWindow> = Vec::new();
                 let mut seq_pad = Vec::with_capacity(BLOCK_LEN + 2 * max_m + 128);
                 let mut seq_di = Vec::with_capacity(BLOCK_LEN + 2 * max_m + 128);
-                let mut ambig_pref = Vec::with_capacity(BLOCK_LEN + 2 * max_m + 129);
+                let mut ambig_sub = Vec::with_capacity((BLOCK_LEN + 2 * max_m + 128) / SIMD_SUBBLOCK + 2);
                 let mut diag_buf = vec![0i32; 4096];
 
                 loop {
@@ -309,25 +341,30 @@ pub fn scan_all(
                         break;
                     }
                     let job = &jobs_ref[idx];
-                    let full_strand: &[u8] = if job.is_rev {
-                        &rev_ref[job.contig_idx]
-                    } else {
-                        &contigs_ref[job.contig_idx].enc_fwd
-                    };
-                    let slice = &full_strand[job.block_start..job.block_end];
-                    prepare_block_buffers(slice, max_m, &mut seq_pad, &mut seq_di, &mut ambig_pref);
+                    let enc_fwd = &contigs_ref[job.contig_idx].enc_fwd;
+                    let block_len = job.block_end - job.block_start;
+                    prepare_block_buffers(
+                        enc_fwd,
+                        job.block_start,
+                        job.block_end,
+                        job.is_rev,
+                        max_m,
+                        &mut seq_pad,
+                        &mut seq_di,
+                        &mut ambig_sub,
+                    );
 
                     for (mi, prof) in profiles_ref.iter().enumerate() {
                         let wins = ssv_scan_block_for_profile(
                             prof,
                             isa,
                             job.block_start,
-                            slice.len(),
-                            full_strand.len(),
+                            block_len,
+                            enc_fwd.len(),
                             max_m,
                             &seq_pad,
                             &seq_di,
-                            &ambig_pref,
+                            &ambig_sub,
                             &mut diag_buf,
                         );
                         for (ws, we) in wins {
@@ -379,10 +416,13 @@ pub fn scan_all(
         merged_wins.push(w);
     }
 
-    let t_ssv = t0.elapsed();
+    let t_ssv = t0.map(|t| t.elapsed());
     // Stage 2-4: Parallel exact Viterbi + Forward/Backward + Null2 + OEA on merged candidate windows
-    let t1 = std::time::Instant::now();
-    let vit_pass_cnt = AtomicUsize::new(0);
+    let t1 = if debug_enabled {
+        Some(std::time::Instant::now())
+    } else {
+        None
+    };
     let total_win_nt: usize = merged_wins.iter().map(|w| w.end - w.start).sum();
     let next_win = AtomicUsize::new(0);
     let win_workers = n_threads.min(merged_wins.len().max(1));
@@ -392,13 +432,16 @@ pub fn scan_all(
         for _ in 0..win_workers {
             let wins_ref = &merged_wins;
             let contigs_ref = contigs;
-            let rev_ref = &rev_strands;
             let profiles_ref = profiles;
             let next_ref = &next_win;
 
             handles.push(scope.spawn(move || {
                 let mut local_hits: Vec<Hit> = Vec::new();
-                let mut scratch = WorkerScratch::default();
+                let mut scratch = WorkerScratch {
+                    debug_enabled,
+                    ..WorkerScratch::default()
+                };
+                let mut rev_win: Vec<u8> = Vec::new();
 
                 loop {
                     let idx = next_ref.fetch_add(1, Ordering::Relaxed);
@@ -407,26 +450,51 @@ pub fn scan_all(
                     }
                     let w = &wins_ref[idx];
                     let contig = &contigs_ref[w.contig_idx];
-                    let strand_seq: &[u8] = if w.is_rev {
-                        &rev_ref[w.contig_idx]
+                    let flen = contig.enc_fwd.len();
+                    let prof = &profiles_ref[w.model_idx];
+                    if !w.is_rev {
+                        evaluate_candidate_window(
+                            prof,
+                            isa,
+                            w.contig_idx,
+                            &contig.id,
+                            flen,
+                            &contig.enc_fwd,
+                            false,
+                            w.start,
+                            w.end,
+                            z_space,
+                            evalue_cutoff,
+                            &mut scratch,
+                            &mut local_hits,
+                        );
                     } else {
-                        &contig.enc_fwd
-                    };
-                    evaluate_candidate_window(
-                        &profiles_ref[w.model_idx],
-                        isa,
-                        w.contig_idx,
-                        &contig.id,
-                        contig.enc_fwd.len(),
-                        strand_seq,
-                        w.is_rev,
-                        w.start,
-                        w.end,
-                        z_space,
-                        evalue_cutoff,
-                        &mut scratch,
-                        &mut local_hits,
-                    );
+                        // Reverse-complement only the padded window (allows expansion on truncated ends).
+                        let pad = prof.m_len + 256;
+                        let ext_s = w.start.saturating_sub(pad);
+                        let ext_e = (w.end + pad).min(flen);
+                        let src = &contig.enc_fwd[flen - ext_e..flen - ext_s];
+                        rev_win.clear();
+                        rev_win.reserve(src.len());
+                        for &b in src.iter().rev() {
+                            rev_win.push(if b < 4 { 3 - b } else { 4 });
+                        }
+                        evaluate_candidate_window(
+                            prof,
+                            isa,
+                            w.contig_idx,
+                            &contig.id,
+                            flen - ext_s,
+                            &rev_win,
+                            true,
+                            w.start - ext_s,
+                            w.end - ext_s,
+                            z_space,
+                            evalue_cutoff,
+                            &mut scratch,
+                            &mut local_hits,
+                        );
+                    }
                 }
                 (local_hits, scratch)
             }));
@@ -439,7 +507,7 @@ pub fn scan_all(
         all
     });
 
-    if std::env::var_os("BARRNAP_DEBUG").is_some() {
+    if let (Some(ssv_dur), Some(t1_start)) = (t_ssv, t1) {
         let mut vc = 0usize;
         let mut vp = 0usize;
         let mut ec = 0usize;
@@ -458,13 +526,12 @@ pub fn scan_all(
             ne += sc.ns_env_fb;
             nb += sc.ns_fwd_bias;
         }
-        let _ = vit_pass_cnt;
         eprintln!(
             "[profile] SSV={:.3}s merged_wins={} total_win_nt={} downstream={:.3}s | vit={:.3}s({}/{}) fwd_pre={:.3}s fb_seg={:.3}s env_fb={:.3}s({}) fwd_bias={:.3}s",
-            t_ssv.as_secs_f64(),
+            ssv_dur.as_secs_f64(),
             merged_wins.len(),
             total_win_nt,
-            t1.elapsed().as_secs_f64(),
+            t1_start.elapsed().as_secs_f64(),
             nv as f64 / 1e9,
             vp,
             vc,

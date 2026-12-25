@@ -256,23 +256,22 @@ impl SpecialTrans {
     }
 }
 
-struct SegPosteriors {
-    fwd_nats: f64,
-    pp_b: Vec<f32>,
-    pp_e: Vec<f32>,
-    pp_model: Vec<f32>,
-    pp_j: Vec<f32>,
-}
-
-fn run_segmentation_fb(profile: &Profile, isa: SimdIsa, seq: &[u8]) -> SegPosteriors {
+fn run_segmentation_fb(
+    profile: &Profile,
+    isa: SimdIsa,
+    seq: &[u8],
+    scratch: &mut WorkerScratch,
+) -> f64 {
     let len = seq.len();
     let st = SpecialTrans::new(len.max(profile.window_len), false);
-    let mut pp_b = vec![0.0_f32; len + 1];
-    let mut pp_e = vec![0.0_f32; len + 1];
-    let mut pp_model = vec![0.0_f32; len + 1];
-    let mut pp_j = vec![0.0_f32; len + 1];
+    if scratch.pp_b.len() < len + 1 {
+        scratch.pp_b.resize(len + 1, 0.0);
+        scratch.pp_e.resize(len + 1, 0.0);
+        scratch.pp_model.resize(len + 1, 0.0);
+        scratch.pp_j.resize(len + 1, 0.0);
+    }
 
-    let fwd_nats = fb_seg_run(
+    fb_seg_run(
         isa,
         seq,
         profile.m_len,
@@ -294,41 +293,39 @@ fn run_segmentation_fb(profile: &Profile, isa: SimdIsa, seq: &[u8]) -> SegPoster
         st.t_jb,
         st.t_cc,
         st.t_ct,
-        &mut pp_b,
-        &mut pp_e,
-        &mut pp_model,
-        &mut pp_j,
-    );
-
-    SegPosteriors {
-        fwd_nats,
-        pp_b,
-        pp_e,
-        pp_model,
-        pp_j,
-    }
+        &mut scratch.pp_b[..len + 1],
+        &mut scratch.pp_e[..len + 1],
+        &mut scratch.pp_model[..len + 1],
+        &mut scratch.pp_j[..len + 1],
+    )
 }
 
 /// Returns `(env_start, env_end, core_start, core_end)` 0-based half-open intervals.
-fn segment_envelopes(seg: &SegPosteriors, m_len: usize) -> Vec<(usize, usize, usize, usize)> {
-    let len = seg.pp_model.len() - 1;
+fn segment_envelopes(
+    pp_b: &[f32],
+    pp_e: &[f32],
+    pp_model: &[f32],
+    pp_j: &[f32],
+    m_len: usize,
+) -> Vec<(usize, usize, usize, usize)> {
+    let len = pp_model.len() - 1;
     let rt1 = 0.25_f32;
     let rt2 = 0.10_f32;
 
     let mut raw_regions: Vec<(usize, usize)> = Vec::new();
     let mut i = 1usize;
     while i <= len {
-        if seg.pp_model[i] >= rt1 {
-            let mut peak = seg.pp_model[i];
+        if pp_model[i] >= rt1 {
+            let mut peak = pp_model[i];
             let mut r_start = i;
             let mut r_end = i;
-            while r_end < len && seg.pp_model[r_end + 1] >= rt2 {
+            while r_end < len && pp_model[r_end + 1] >= rt2 {
                 r_end += 1;
-                if seg.pp_model[r_end] > peak {
-                    peak = seg.pp_model[r_end];
+                if pp_model[r_end] > peak {
+                    peak = pp_model[r_end];
                 }
             }
-            while r_start > 1 && seg.pp_model[r_start - 1] >= rt2 {
+            while r_start > 1 && pp_model[r_start - 1] >= rt2 {
                 r_start -= 1;
             }
             if peak >= rt1 {
@@ -344,15 +341,15 @@ fn segment_envelopes(seg: &SegPosteriors, m_len: usize) -> Vec<(usize, usize, us
     for (r_start, r_end) in raw_regions {
         let b_lo = r_start.saturating_sub(1);
         let b_hi = r_end.min(len);
-        let exp_dom: f32 = seg.pp_b[b_lo..b_hi].iter().sum();
+        let exp_dom: f32 = pp_b[b_lo..b_hi].iter().sum();
 
         if exp_dom <= 1.5 {
             let mut e_s = r_start;
-            while e_s > 1 && seg.pp_model[e_s - 1] >= 0.01 && r_start - e_s < 64 {
+            while e_s > 1 && pp_model[e_s - 1] >= 0.01 && r_start - e_s < 64 {
                 e_s -= 1;
             }
             let mut e_e = r_end;
-            while e_e < len && seg.pp_model[e_e + 1] >= 0.01 && e_e - r_end < 64 {
+            while e_e < len && pp_model[e_e + 1] >= 0.01 && e_e - r_end < 64 {
                 e_e += 1;
             }
             let pad = 8usize;
@@ -366,7 +363,7 @@ fn segment_envelopes(seg: &SegPosteriors, m_len: usize) -> Vec<(usize, usize, us
             let mut cum_b = 0.0_f32;
             let mut next_target = 1.0_f32;
             for pos in r_start..r_end {
-                cum_b += seg.pp_b[pos];
+                cum_b += pp_b[pos];
                 if cum_b >= next_target {
                     let lo = pos.saturating_sub(12).max(*splits.last().unwrap() + 10);
                     let hi = (pos + 12).min(r_end.saturating_sub(10));
@@ -374,7 +371,7 @@ fn segment_envelopes(seg: &SegPosteriors, m_len: usize) -> Vec<(usize, usize, us
                         let mut best_p = pos;
                         let mut best_score = -1e9_f32;
                         for p in lo..=hi {
-                            let sc = seg.pp_b[p] + seg.pp_e[p] + seg.pp_j[p] - seg.pp_model[p];
+                            let sc = pp_b[p] + pp_e[p] + pp_j[p] - pp_model[p];
                             if sc > best_score {
                                 best_score = sc;
                                 best_p = p;
@@ -425,6 +422,12 @@ fn segment_envelopes(seg: &SegPosteriors, m_len: usize) -> Vec<(usize, usize, us
 pub struct WorkerScratch {
     pub vit: Vec<i16>,
     pub env_buf: EnvBuf,
+    pub msc_biased: Vec<f32>,
+    pub pp_b: Vec<f32>,
+    pub pp_e: Vec<f32>,
+    pub pp_model: Vec<f32>,
+    pub pp_j: Vec<f32>,
+    pub debug_enabled: bool,
     pub vit_calls: usize,
     pub vit_pass: usize,
     pub ns_vit: u64,
@@ -461,8 +464,13 @@ pub fn rescore_and_align_envelope(
 
     let w = profile.window_len.max(len);
     let st = SpecialTrans::new(w, true);
-    scratch.env_calls += 1;
-    let t_env0 = std::time::Instant::now();
+    let dbg = scratch.debug_enabled;
+    let t_env0 = if dbg {
+        scratch.env_calls += 1;
+        Some(std::time::Instant::now())
+    } else {
+        None
+    };
 
     // 1. Fused compact ragged-band Forward + Backward + OEA on unbiased profile
     let (fwd_unbiased, ali_start, ali_end, hmm_from, hmm_to, env_start, env_end) = env_fb_oea_run(
@@ -486,7 +494,9 @@ pub fn rescore_and_align_envelope(
         st.t_ct,
         &mut scratch.env_buf,
     )?;
-    scratch.ns_env_fb += t_env0.elapsed().as_nanos() as u64;
+    if let Some(t0) = t_env0 {
+        scratch.ns_env_fb += t0.elapsed().as_nanos() as u64;
+    }
 
     // 2. Estimate target local base composition on the exact aligned region [ali_start..=ali_end]
     let core_slice = &seq_env[ali_start..=(ali_end.min(len - 1))];
@@ -504,8 +514,12 @@ pub fn rescore_and_align_envelope(
         scale_a[a] = (0.25 / f_loc) as f32;
     }
 
-    // Build bias-adjusted match emission odds for exact DNA null2 bias measurement
-    let mut msc_biased = vec![1.0_f32; 5 * m];
+    // Build bias-adjusted match emission odds in reusable scratch buffer
+    let need_m5 = 5 * m;
+    if scratch.msc_biased.len() < need_m5 {
+        scratch.msc_biased.resize(need_m5, 1.0_f32);
+    }
+    let msc_biased = &mut scratch.msc_biased[..need_m5];
     for a in 0..4 {
         let sa = scale_a[a];
         let src = &profile.msc_prob[a * m..(a + 1) * m];
@@ -514,14 +528,15 @@ pub fn rescore_and_align_envelope(
             dst[k] = src[k] * sa;
         }
     }
+    msc_biased[4 * m..5 * m].fill(1.0_f32);
 
     // 3. Low-memory Forward on bias-adjusted profile (~1-2 ms)
-    let t_b0 = std::time::Instant::now();
+    let t_b0 = if dbg { Some(std::time::Instant::now()) } else { None };
     let fwd_biased = fwd_unihit_run(
         isa,
         seq_env,
         m,
-        &msc_biased,
+        msc_biased,
         &profile.isc_prob,
         &profile.t_mm_p,
         &profile.t_im_p,
@@ -537,7 +552,9 @@ pub fn rescore_and_align_envelope(
         st.t_cc,
         st.t_ct,
     );
-    scratch.ns_fwd_bias += t_b0.elapsed().as_nanos() as u64;
+    if let Some(t0) = t_b0 {
+        scratch.ns_fwd_bias += t0.elapsed().as_nanos() as u64;
+    }
     if fwd_biased < -1e20 || !fwd_biased.is_finite() {
         return None;
     }
@@ -598,19 +615,28 @@ pub fn evaluate_candidate_window(
     }
 
     let mut local_hits: Vec<Hit> = Vec::new();
+    let dbg = scratch.debug_enabled;
 
     for (sw_s, sw_e) in sub_windows {
         let sub_seq = &strand_seq[sw_s..sw_e];
 
         // Stage 2: 16-bit Striped Viterbi filter (F2)
-        scratch.vit_calls += 1;
-        let tv0 = std::time::Instant::now();
+        let tv0 = if dbg {
+            scratch.vit_calls += 1;
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         let v_ok = passes_viterbi_filter(profile, isa, sub_seq, &mut scratch.vit);
-        scratch.ns_vit += tv0.elapsed().as_nanos() as u64;
+        if let Some(t0) = tv0 {
+            scratch.ns_vit += t0.elapsed().as_nanos() as u64;
+        }
         if !v_ok {
             continue;
         }
-        scratch.vit_pass += 1;
+        if dbg {
+            scratch.vit_pass += 1;
+        }
 
         // Fast single-gene path for long models (M >= 500) when the window physically holds at most one
         // full copy (len <= m + 700): skip redundant multihit fb_seg and score directly in unihit!
@@ -618,7 +644,7 @@ pub fn evaluate_candidate_window(
         if profile.m_len >= 500 && sub_seq.len() <= profile.m_len + 700 {
             let w = profile.window_len.max(sub_seq.len());
             let st_uni = SpecialTrans::new(w, true);
-            let tf0 = std::time::Instant::now();
+            let tf0 = if dbg { Some(std::time::Instant::now()) } else { None };
             let fwd_raw = fwd_unihit_run(
                 isa,
                 sub_seq,
@@ -639,7 +665,9 @@ pub fn evaluate_candidate_window(
                 st_uni.t_cc,
                 st_uni.t_ct,
             );
-            scratch.ns_fwd_pre += tf0.elapsed().as_nanos() as u64;
+            if let Some(t0) = tf0 {
+                scratch.ns_fwd_pre += t0.elapsed().as_nanos() as u64;
+            }
             let fwd_bits = (fwd_raw - null1_nhmmer(sub_seq.len(), w)) / LN_2;
             if fwd_bits < profile.fwd_thr_bits - 2.0 {
                 continue;
@@ -712,15 +740,24 @@ pub fn evaluate_candidate_window(
         }
 
         // Stage 3: Multihit AVX2 Scaled Forward/Backward (F3 + envelope segmentation)
-        let ts0 = std::time::Instant::now();
-        let seg = run_segmentation_fb(profile, isa, sub_seq);
-        scratch.ns_fb_seg += ts0.elapsed().as_nanos() as u64;
-        let seg_fwd_bits = (seg.fwd_nats - null1_nhmmer(sub_seq.len(), profile.window_len)) / LN_2;
+        let ts0 = if dbg { Some(std::time::Instant::now()) } else { None };
+        let seg_fwd_nats = run_segmentation_fb(profile, isa, sub_seq, scratch);
+        if let Some(t0) = ts0 {
+            scratch.ns_fb_seg += t0.elapsed().as_nanos() as u64;
+        }
+        let seg_fwd_bits = (seg_fwd_nats - null1_nhmmer(sub_seq.len(), profile.window_len)) / LN_2;
         if seg_fwd_bits < profile.fwd_thr_bits - 2.0 {
             continue;
         }
 
-        let envelopes = segment_envelopes(&seg, profile.m_len);
+        let sl = sub_seq.len() + 1;
+        let envelopes = segment_envelopes(
+            &scratch.pp_b[..sl],
+            &scratch.pp_e[..sl],
+            &scratch.pp_model[..sl],
+            &scratch.pp_j[..sl],
+            profile.m_len,
+        );
         for (es, ee, _cs, _ce) in envelopes {
             let abs_s = sw_s + es;
             let abs_e = sw_s + ee;

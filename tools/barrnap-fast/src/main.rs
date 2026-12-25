@@ -418,7 +418,7 @@ mod tests {
         // Inject a strong matching motif at offset 400
         let mut lut1 = vec![0i8; m * 16];
         for k in 0..m {
-            let pref = (k % 4) as usize;
+            let pref = k % 4;
             for a in 0..4 {
                 lut1[k * 16 + a] = if a == pref { 6 } else { -8 };
             }
@@ -550,7 +550,7 @@ mod tests {
         );
         #[cfg(target_arch = "x86_64")]
         {
-            let q_len = (m_s + 15) / 16;
+            let q_len = m_s.div_ceil(16);
             let stride = q_len * 16;
             let mut rw_msc = vec![-32768i16; 5 * stride];
             let mut rw_isc = vec![-32768i16; 5 * stride];
@@ -564,8 +564,8 @@ mod tests {
                             rw_msc[a * stride + idx] = vit_msc[a * m_s + k];
                             rw_isc[a * stride + idx] = vit_isc[a * m_s + k];
                         }
-                        tw[0 * stride + idx] = vt_mm[k];
-                        tw[1 * stride + idx] = vt_im[k];
+                        tw[idx] = vt_mm[k];
+                        tw[stride + idx] = vt_im[k];
                         tw[2 * stride + idx] = vt_dm[k];
                         tw[3 * stride + idx] = vt_bm[k];
                         tw[4 * stride + idx] = vt_mi[k];
