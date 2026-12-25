@@ -58,3 +58,37 @@ rustc --version
 cargo test --manifest-path "$manifest" --offline --locked -- --test-threads=1
 cargo build --manifest-path "$manifest" --offline --locked --release
 python3 -B assurance/fastgz/properties.py --fastgz tools/fastgz/target/release/fastgz --mutate-native
+
+# Timing on a shared runner is diagnostic. Output mismatches still fail.
+if [[ -z "${BASE_SHA:-}" ]]; then exit 0; fi
+[[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+source_at base jsaldk/fastbio "$BASE_SHA"
+if ! cmp -s original.lock base/tools/fastgz/Cargo.lock; then
+    echo '::notice::Skipping timing comparison across different dependencies'
+    exit 0
+fi
+
+build_release() {
+    cp tools/fastgz/Cargo.lock "$1/Cargo.lock"
+    cargo build --manifest-path "$1/Cargo.toml" --offline --locked --release
+}
+
+compare_readers() {
+    local mode rc
+    for mode in multi bgzf; do
+        rc=0
+        python3 -B assurance/fastgz/paired.py --mode "$mode" --threads 4 \
+            --baseline "$1" --candidate "$2" > "$mode.json" || rc=$?
+        cat "$mode.json"
+        python3 - "$mode.json" "$rc" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    report = json.load(f)
+if len(report["samples"]) != 12 or int(sys.argv[2]) != {"supported": 0, "withheld": 2, "control": 2}[report["verdict"]]:
+    raise SystemExit("incomplete or inconsistent decoder comparison")
+print("reader screen", {k: v for k, v in report.items() if k != "samples"})
+PY
+    done
+}
+build_release base/tools/fastgz
+compare_readers base/tools/fastgz/target/release/fastgz tools/fastgz/target/release/fastgz
