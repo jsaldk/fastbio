@@ -130,7 +130,7 @@ fn dedup_raw_hits(mut hits: Vec<RawHit>) -> Vec<RawHit> {
 
 fn build_tiles(subj_db: &SubjectDb, tile_bases: u32, span: u32, stride: u32) -> Vec<CudaTile> {
     let mut tiles = Vec::new();
-    let aligned_tile = ((tile_bases + stride - 1) / stride) * stride;
+    let aligned_tile = tile_bases.div_ceil(stride) * stride;
     for m in &subj_db.metas {
         if (m.len as u32) < span {
             continue;
@@ -264,7 +264,7 @@ pub fn run_search(opts: &SearchOpts) -> Result<(), String> {
                     .collect()
             } else {
                 let mut out: Vec<Vec<u8>> = vec![Vec::new(); batch_n];
-                let chunk = (batch_n + n_threads - 1) / n_threads;
+                let chunk = batch_n.div_ceil(n_threads);
                 std::thread::scope(|s| {
                     for (ci, slot_slice) in out.chunks_mut(chunk).enumerate() {
                         let start = ci * chunk;
@@ -586,7 +586,7 @@ pub fn run_search(opts: &SearchOpts) -> Result<(), String> {
                             );
                         }
                     } else {
-                        let chunk = (tasks.len() + n_threads - 1) / n_threads;
+                        let chunk = tasks.len().div_ceil(n_threads);
                         std::thread::scope(|s| {
                             for (ci, out_chunk) in scores.chunks_mut(chunk).enumerate() {
                                 let start = ci * chunk;

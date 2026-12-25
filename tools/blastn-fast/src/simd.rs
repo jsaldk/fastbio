@@ -78,6 +78,7 @@ pub fn active_isa_code() -> i32 {
 
 /// Scan a subject range `[s_begin, s_end)` appending all passing ungapped `RawHit`s to `out`.
 /// Automatically grows and retries if the slice produces more hits than the temporary buffer.
+#[allow(clippy::too_many_arguments)]
 pub fn scan_subject_range(
     p: &ScanParamsFFI,
     s_2bit: &[u8],

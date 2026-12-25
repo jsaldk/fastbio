@@ -6,7 +6,7 @@ use blastn_fast::engine::run_search;
 use blastn_fast::simd::active_isa_name;
 
 fn print_info() {
-    println!("blastn-fast 0.1.0 (clean-room NCBI BLAST+ 2.9.0 blastn/megablast drop-in)");
+    println!("blastn-fast 0.2.0 (clean-room NCBI BLAST+ 2.9.0 blastn/megablast drop-in)");
     println!("Default device: cpu (0 MiB VRAM, zero CUDA initialization)");
     println!("CPU SIMD ISA: {}", active_isa_name());
     match CudaBackend::try_load(0) {

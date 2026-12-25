@@ -779,7 +779,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/blastn-fast/README.md">blastn-fast</a></b><br><sub>NCBI BLAST+ 2.9.0 (<code>blastn</code>/<code>megablast</code>) · <a href="https://blast.ncbi.nlm.nih.gov/">Code</a> · <a href="https://doi.org/10.1089/10665270050081478">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-2-1-6-2x.svg" alt="2.1-6.2x"><br><sub>6.16× <code>blastn-short</code> · 4.35× <code>blastn</code> · 3.89× <code>megablast</code> · 2.09× <code>dc-megablast</code> (16t)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-2-1-6-2x.svg" alt="2.1-6.2x"><br><sub>6.16× <code>blastn-short</code> · 4.35× <code>blastn</code> · 3.89× <code>megablast</code> · 2.09× <code>dc-megablast</code> (16t) · v0.2.0: 2.06× <code>megablast</code> · 1.71× <code>dc-megablast</code> · 1.47× short (16t) vs v0.1.0</sub></td>
       <td><sub>11.2s → <b>1.81s</b> (short) · 5.22s → <b>1.20s</b> (<code>blastn</code>)</sub></td>
       <td><sub>40M → <b>30M</b> (short) · 180M <code>blastn</code> (0 VRAM)</sub></td>
       <td><sub>99.92–100% recall · r=0.999+ · 100% strand</sub></td>

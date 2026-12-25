@@ -93,6 +93,7 @@ pub fn sub_score_scaled(qb: u8, sb: u8, ka: &KaParams) -> i32 {
 /// in direction `reverse`. Unpacks lazily in 64-base chunks so short X-drop noise hits
 /// unpack only ~64 bases instead of thousands!
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn ensure_unpacked(
     buf: &[u8],
     amb: &[u8],

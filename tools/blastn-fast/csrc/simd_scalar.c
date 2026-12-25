@@ -198,8 +198,7 @@ uint32_t blastn_scan_subject_range_scalar(
     if (s_end > max_pos) s_end = max_pos;
     if (s_begin >= s_end) return 0;
 
-    UngapLutPair luts;
-    build_ungap_luts(&luts, p->reward, p->penalty);
+    const UngapLutPair *luts = get_ungap_luts(p->reward, p->penalty);
 
     uint64_t s_amb_off = s_off_2bit >> 1;
     const uint32_t *bitset = p->bitset;
@@ -207,12 +206,11 @@ uint32_t blastn_scan_subject_range_scalar(
     if (p->template_mask != 0) {
         uint32_t tmask = p->template_mask;
         uint32_t half = span >> 1;
-        uint32_t pos_idx[16];
-        uint32_t n_idx = 0;
+        TemplateRun runs[16];
+        uint32_t n_runs = compile_template_runs(tmask, span, runs);
         uint64_t tmask_2bit = 0;
         for (uint32_t k = 0; k < span; k++) {
             if ((tmask >> (span - 1u - k)) & 1u) {
-                pos_idx[n_idx++] = k;
                 tmask_2bit |= (3ULL << (62u - 2u * k));
             }
         }
@@ -223,9 +221,8 @@ uint32_t blastn_scan_subject_range_scalar(
             if (amb32 & amb_mask_shifted) continue;
             uint64_t w64 = load_32bases(s_2bit, s_off_2bit, s_pos);
             uint32_t key = 0;
-            for (uint32_t j = 0; j < n_idx; j++) {
-                uint32_t shift = 62u - 2u * pos_idx[j];
-                key = (key << 2) | (uint32_t)((w64 >> shift) & 3u);
+            for (uint32_t j = 0; j < n_runs; j++) {
+                key = (key << runs[j].key_shift) | (uint32_t)((w64 >> runs[j].src_shift) & runs[j].mask);
             }
             if (!(bitset[key >> 5] & (1u << (key & 31u)))) continue;
 
@@ -252,11 +249,11 @@ uint32_t blastn_scan_subject_range_scalar(
                 int32_t r_sc = ungapped_right_scalar(
                     p->q_2bit, p->q_amb, q_off, qm, q_len,
                     s_2bit, s_amb, s_off_2bit, sm, s_len,
-                    &luts, p->reward, p->penalty, p->n_score, p->x_drop_ungap, &r_len);
+                    luts, p->reward, p->penalty, p->n_score, p->x_drop_ungap, &r_len);
                 int32_t l_sc = ungapped_left_scalar(
                     p->q_2bit, p->q_amb, q_off, qm,
                     s_2bit, s_amb, s_off_2bit, sm,
-                    &luts, p->reward, p->penalty, p->n_score, p->x_drop_ungap, &l_len);
+                    luts, p->reward, p->penalty, p->n_score, p->x_drop_ungap, &l_len);
                 int32_t total = l_sc + r_sc;
                 if (total >= p->q_ungap_cut[q_unit]) {
                     uint32_t idx = out_count++;
@@ -291,7 +288,7 @@ uint32_t blastn_scan_subject_range_scalar(
             uint32_t kmer = w32 >> key_shift;
             if (bitset[kmer >> 5] & (1u << (kmer & 31u))) {
                 process_bucket_contiguous_scalar(
-                    p, &luts, s_2bit, s_amb, subj_oid, s_off_2bit, s_len,
+                    p, luts, s_2bit, s_amb, subj_oid, s_off_2bit, s_len,
                     s_pos, kmer, out_hits, out_cap, &out_count);
             }
         }
@@ -309,7 +306,7 @@ uint32_t blastn_scan_subject_range_scalar(
                     uint32_t kmer = (uint32_t)((w64 >> (64u - 2u * (k + key_len))) & key_mask);
                     if (bitset[kmer >> 5] & (1u << (kmer & 31u))) {
                         process_bucket_contiguous_scalar(
-                            p, &luts, s_2bit, s_amb, subj_oid, s_off_2bit, s_len,
+                            p, luts, s_2bit, s_amb, subj_oid, s_off_2bit, s_len,
                             s_pos + k, kmer, out_hits, out_cap, &out_count);
                     }
                 }
@@ -321,7 +318,7 @@ uint32_t blastn_scan_subject_range_scalar(
                 uint32_t kmer = (uint32_t)((w64 >> (64u - 2u * (k + key_len))) & key_mask);
                 if (bitset[kmer >> 5] & (1u << (kmer & 31u))) {
                     process_bucket_contiguous_scalar(
-                        p, &luts, s_2bit, s_amb, subj_oid, s_off_2bit, s_len,
+                        p, luts, s_2bit, s_amb, subj_oid, s_off_2bit, s_len,
                         s_pos + k, kmer, out_hits, out_cap, &out_count);
                 }
             }
@@ -334,7 +331,7 @@ uint32_t blastn_scan_subject_range_scalar(
             uint32_t kmer = (uint32_t)(w64 >> (64u - 2u * key_len));
             if (bitset[kmer >> 5] & (1u << (kmer & 31u))) {
                 process_bucket_contiguous_scalar(
-                    p, &luts, s_2bit, s_amb, subj_oid, s_off_2bit, s_len,
+                    p, luts, s_2bit, s_amb, subj_oid, s_off_2bit, s_len,
                     s_pos, kmer, out_hits, out_cap, &out_count);
             }
         }
@@ -350,7 +347,7 @@ uint32_t blastn_scan_subject_range_scalar(
         uint32_t kmer = (uint32_t)(w64 >> (64u - 2u * key_len));
         if (bitset[kmer >> 5] & (1u << (kmer & 31u))) {
             process_bucket_contiguous_scalar(
-                p, &luts, s_2bit, s_amb, subj_oid, s_off_2bit, s_len,
+                p, luts, s_2bit, s_amb, subj_oid, s_off_2bit, s_len,
                 s_pos, kmer, out_hits, out_cap, &out_count);
         }
     }

@@ -4,7 +4,6 @@ use std::fs::File;
 use std::io::{self, BufReader};
 use std::path::Path;
 
-use crate::alphabet::ascii_to_nt;
 use crate::gzip::read_maybe_gzip;
 
 #[derive(Clone, Debug)]
@@ -29,6 +28,29 @@ pub fn read_nucl_fasta(path_str: &str) -> Result<Vec<FastaRecord>, String> {
     parse_nucl_fasta_bytes(&bytes, path_str)
 }
 
+/// 256-byte lookup table for FASTA sequence lines:
+/// `0..=4` = compact nucleotide (`A,C,G,T,N`), `254` = ASCII whitespace, `255` = invalid.
+const FASTA_SEQ_LUT: [u8; 256] = {
+    let mut t = [255u8; 256];
+    let mut c = 0usize;
+    while c < 256 {
+        let b = c as u8;
+        if b.is_ascii_alphabetic() || b == b'-' || b == b'*' {
+            t[c] = match b {
+                b'A' | b'a' => 0,
+                b'C' | b'c' => 1,
+                b'G' | b'g' => 2,
+                b'T' | b't' | b'U' | b'u' => 3,
+                _ => 4,
+            };
+        } else if b.is_ascii_whitespace() {
+            t[c] = 254;
+        }
+        c += 1;
+    }
+    t
+};
+
 pub fn parse_nucl_fasta_bytes(bytes: &[u8], source_name: &str) -> Result<Vec<FastaRecord>, String> {
     let mut records = Vec::new();
     let mut cur_id: Option<String> = None;
@@ -42,11 +64,11 @@ pub fn parse_nucl_fasta_bytes(bytes: &[u8], source_name: &str) -> Result<Vec<Fas
         } else {
             raw_line
         };
-        if line.is_empty() || line.iter().all(|b| b.is_ascii_whitespace()) {
+        if line.is_empty() {
             continue;
         }
-        saw_non_ws = true;
         if line[0] == b'>' {
+            saw_non_ws = true;
             if let Some(id) = cur_id.take() {
                 if cur_seq.is_empty() {
                     return Err(format!("{source_name}: empty sequence for '{id}'"));
@@ -67,23 +89,36 @@ pub fn parse_nucl_fasta_bytes(bytes: &[u8], source_name: &str) -> Result<Vec<Fas
             cur_id = Some(id);
             cur_title = title;
         } else {
+            if line.iter().all(|b| b.is_ascii_whitespace()) {
+                continue;
+            }
+            saw_non_ws = true;
             if cur_id.is_none() {
                 return Err(format!(
                     "{source_name}: malformed FASTA (sequence data before '>' header)"
                 ));
             }
+            let start_len = cur_seq.len();
+            cur_seq.resize(start_len + line.len(), 0);
+            let dst = &mut cur_seq[start_len..];
+            let mut out_len = 0usize;
             for &b in line {
-                if b.is_ascii_whitespace() {
+                let code = FASTA_SEQ_LUT[b as usize];
+                if code <= 4 {
+                    unsafe {
+                        *dst.get_unchecked_mut(out_len) = code;
+                    }
+                    out_len += 1;
+                } else if code == 254 {
                     continue;
-                }
-                if !b.is_ascii_alphabetic() && b != b'-' && b != b'*' {
+                } else {
                     return Err(format!(
                         "{source_name}: invalid nucleotide character '{}'",
                         b as char
                     ));
                 }
-                cur_seq.push(ascii_to_nt(b));
             }
+            cur_seq.truncate(start_len + out_len);
         }
     }
 

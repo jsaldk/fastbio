@@ -121,8 +121,7 @@ pub fn dust_mask(seq: &[u8], params: DustParams) -> Vec<u8> {
             let mut best_len: usize = 0;
 
             let lim = (start + max_t).min(n_trip);
-            for t_idx in start..lim {
-                let code = trips[t_idx];
+            for (t_idx, &code) in trips.iter().enumerate().take(lim).skip(start) {
                 if code < 64 {
                     let c = sub_counts[code as usize] as i64;
                     r_sum += c;
@@ -132,12 +131,12 @@ pub fn dust_mask(seq: &[u8], params: DustParams) -> Vec<u8> {
                 if l >= 2 {
                     let den = (l - 1) as i64;
                     let num = 10 * r_sum;
-                    if num > thresh * den {
-                        if best_len == 0 || num * best_score_den >= best_score_num * den {
-                            best_score_num = num;
-                            best_score_den = den;
-                            best_len = l;
-                        }
+                    if num > thresh * den
+                        && (best_len == 0 || num * best_score_den >= best_score_num * den)
+                    {
+                        best_score_num = num;
+                        best_score_den = den;
+                        best_len = l;
                     }
                 }
             }

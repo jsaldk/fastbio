@@ -183,20 +183,31 @@ static inline void process_bucket_contiguous_avx512(
     int32_t core_score = (int32_t)key_len * p->reward;
     uint64_t s_amb_off = s_off_2bit >> 1;
 
+    const uint8_t *q2 = p->q_2bit;
+    const uint8_t *qa = p->q_amb;
+    const uint64_t *q_off_arr = p->q_off_2bit;
+    const uint32_t *q_len_arr = p->q_len;
+    const int32_t *q_cut_arr = p->q_ungap_cut;
+    const BlastnSeedEntry *entries = p->entries;
+    int32_t reward = p->reward;
+    int32_t penalty = p->penalty;
+    int32_t n_score = p->n_score;
+    int32_t xdrop = p->x_drop_ungap;
+
     for (uint32_t ei = beg; ei < end; ei++) {
-        uint32_t uf = p->entries[ei].q_unit_flag;
+        uint32_t uf = entries[ei].q_unit_flag;
         uint32_t q_unit = uf & 0x7FFFFFFFu;
         uint32_t prev_ok = uf >> 31;
-        uint32_t q_pos = p->entries[ei].q_pos;
-        uint64_t q_off = p->q_off_2bit[q_unit];
-        uint32_t q_len = p->q_len[q_unit];
+        uint32_t q_pos = entries[ei].q_pos;
+        uint64_t q_off = q_off_arr[q_unit];
+        uint32_t q_len = q_len_arr[q_unit];
 
         if (exact_w > key_len) {
             uint32_t need = exact_w - key_len;
             uint32_t max_l = (q_pos < s_pos) ? q_pos : s_pos;
             if (max_l > need) max_l = need;
             uint32_t l_ext = exact_left_common(
-                p->q_2bit, p->q_amb, q_off, q_pos,
+                q2, qa, q_off, q_pos,
                 s_2bit, s_amb, s_off_2bit, s_pos, max_l);
             if (prev_ok && l_ext >= stride) continue;
             if (l_ext < need) {
@@ -206,31 +217,31 @@ static inline void process_bucket_contiguous_avx512(
                 uint32_t rem_need = need - l_ext;
                 if (max_r < rem_need) continue;
                 uint32_t r_ext = exact_right_common(
-                    p->q_2bit, p->q_amb, q_off, q_pos + key_len,
+                    q2, qa, q_off, q_pos + key_len,
                     s_2bit, s_amb, s_off_2bit, s_pos + key_len, rem_need);
                 if (r_ext < rem_need) continue;
             }
         } else if (prev_ok && s_pos > 0 && q_pos > 0) {
             if (!(get_amb_bit(s_amb, s_amb_off, s_pos - 1u) |
-                  get_amb_bit(p->q_amb, q_off >> 1, q_pos - 1u)) &&
+                  get_amb_bit(qa, q_off >> 1, q_pos - 1u)) &&
                 get_base_2bit(s_2bit, s_off_2bit, s_pos - 1u) ==
-                    get_base_2bit(p->q_2bit, q_off, q_pos - 1u)) {
+                    get_base_2bit(q2, q_off, q_pos - 1u)) {
                 continue;
             }
         }
 
         uint32_t r_len = 0, l_len = 0;
         int32_t r_sc = ungapped_right_avx512(
-            p->q_2bit, p->q_amb, q_off, q_pos + key_len, q_len,
+            q2, qa, q_off, q_pos + key_len, q_len,
             s_2bit, s_amb, s_off_2bit, s_pos + key_len, s_len,
-            luts, p->reward, p->penalty, p->n_score, p->x_drop_ungap, &r_len);
+            luts, reward, penalty, n_score, xdrop, &r_len);
         int32_t l_sc = ungapped_left_avx512(
-            p->q_2bit, p->q_amb, q_off, q_pos,
+            q2, qa, q_off, q_pos,
             s_2bit, s_amb, s_off_2bit, s_pos,
-            luts, p->reward, p->penalty, p->n_score, p->x_drop_ungap, &l_len);
+            luts, reward, penalty, n_score, xdrop, &l_len);
 
         int32_t total = l_sc + core_score + r_sc;
-        if (total >= p->q_ungap_cut[q_unit]) {
+        if (total >= q_cut_arr[q_unit]) {
             uint32_t idx = (*out_count)++;
             if (idx < out_cap) {
                 out_hits[idx].q_unit = q_unit;
@@ -260,8 +271,7 @@ uint32_t blastn_scan_subject_range_avx512(
     if (s_end > max_pos) s_end = max_pos;
     if (s_begin >= s_end) return 0;
 
-    UngapLutPair luts;
-    build_ungap_luts(&luts, p->reward, p->penalty);
+    const UngapLutPair *luts = get_ungap_luts(p->reward, p->penalty);
 
     uint64_t s_amb_off = s_off_2bit >> 1;
     const uint32_t *bitset = p->bitset;
@@ -269,68 +279,87 @@ uint32_t blastn_scan_subject_range_avx512(
     if (p->template_mask != 0) {
         uint32_t tmask = p->template_mask;
         uint32_t half = span >> 1;
-        uint32_t pos_idx[16];
-        uint32_t n_idx = 0;
+        TemplateRun runs[16];
+        uint32_t n_runs = compile_template_runs(tmask, span, runs);
         uint64_t tmask_2bit = 0;
         for (uint32_t k = 0; k < span; k++) {
             if ((tmask >> (span - 1u - k)) & 1u) {
-                pos_idx[n_idx++] = k;
                 tmask_2bit |= (3ULL << (62u - 2u * k));
             }
         }
         uint32_t amb_mask_shifted = tmask << (32u - span);
+        uint32_t hit_pos[32];
+        uint32_t hit_key[32];
+        uint32_t s_pos = s_begin;
+        const uint8_t *q2 = p->q_2bit;
+        const uint8_t *qa = p->q_amb;
+        const uint64_t *q_off_arr = p->q_off_2bit;
+        const uint32_t *q_len_arr = p->q_len;
+        const int32_t *q_cut_arr = p->q_ungap_cut;
+        const BlastnSeedEntry *entries = p->entries;
 
-        for (uint32_t s_pos = s_begin; s_pos < s_end; s_pos++) {
-            uint32_t amb32 = load_32amb(s_amb, s_amb_off, s_pos);
-            if (amb32 & amb_mask_shifted) continue;
-            uint64_t w64 = load_32bases(s_2bit, s_off_2bit, s_pos);
-            uint32_t key = 0;
-            for (uint32_t j = 0; j < n_idx; j++) {
-                uint32_t shift = 62u - 2u * pos_idx[j];
-                key = (key << 2) | (uint32_t)((w64 >> shift) & 3u);
-            }
-            if (!(bitset[key >> 5] & (1u << (key & 31u)))) continue;
-
-            uint32_t beg = p->offsets[key];
-            uint32_t end = p->offsets[key + 1u];
-            for (uint32_t ei = beg; ei < end; ei++) {
-                uint32_t uf = p->entries[ei].q_unit_flag;
-                uint32_t q_unit = uf & 0x7FFFFFFFu;
-                uint32_t prev_ok = uf >> 31;
-                uint32_t q_pos = p->entries[ei].q_pos;
-                uint64_t q_off = p->q_off_2bit[q_unit];
-                uint32_t q_len = p->q_len[q_unit];
-                if (prev_ok && s_pos > 0 && q_pos > 0) {
-                    uint32_t pamb = (load_32amb(s_amb, s_amb_off, s_pos - 1u) |
-                                     load_32amb(p->q_amb, q_off >> 1, q_pos - 1u)) & amb_mask_shifted;
-                    if (pamb == 0) {
-                        uint64_t pdiff = (load_32bases(s_2bit, s_off_2bit, s_pos - 1u) ^
-                                          load_32bases(p->q_2bit, q_off, q_pos - 1u)) & tmask_2bit;
-                        if (pdiff == 0) continue;
-                    }
+        while (s_pos < s_end) {
+            uint32_t chunk_end = (s_pos + 32u <= s_end) ? (s_pos + 32u) : s_end;
+            uint32_t nh = 0;
+            for (; s_pos < chunk_end; s_pos++) {
+                uint32_t amb32 = load_32amb(s_amb, s_amb_off, s_pos);
+                if (amb32 & amb_mask_shifted) continue;
+                uint64_t w64 = load_32bases(s_2bit, s_off_2bit, s_pos);
+                uint32_t key = 0;
+                for (uint32_t j = 0; j < n_runs; j++) {
+                    key = (key << runs[j].key_shift) | (uint32_t)((w64 >> runs[j].src_shift) & runs[j].mask);
                 }
-                uint32_t qm = q_pos + half, sm = s_pos + half;
-                uint32_t r_len = 0, l_len = 0;
-                int32_t r_sc = ungapped_right_avx512(
-                    p->q_2bit, p->q_amb, q_off, qm, q_len,
-                    s_2bit, s_amb, s_off_2bit, sm, s_len,
-                    &luts, p->reward, p->penalty, p->n_score, p->x_drop_ungap, &r_len);
-                int32_t l_sc = ungapped_left_avx512(
-                    p->q_2bit, p->q_amb, q_off, qm,
-                    s_2bit, s_amb, s_off_2bit, sm,
-                    &luts, p->reward, p->penalty, p->n_score, p->x_drop_ungap, &l_len);
-                int32_t total = l_sc + r_sc;
-                if (total >= p->q_ungap_cut[q_unit]) {
-                    uint32_t idx = out_count++;
-                    if (idx < out_cap) {
-                        out_hits[idx].q_unit = q_unit;
-                        out_hits[idx].subj_oid = subj_oid;
-                        out_hits[idx].q_start = qm - l_len;
-                        out_hits[idx].q_end = qm + r_len;
-                        out_hits[idx].s_start = sm - l_len;
-                        out_hits[idx].s_end = sm + r_len;
-                        out_hits[idx].score = total;
-                        out_hits[idx]._pad = 0;
+                if (bitset[key >> 5] & (1u << (key & 31u))) {
+                    __builtin_prefetch(&p->offsets[key], 0, 1);
+                    hit_pos[nh] = s_pos;
+                    hit_key[nh] = key;
+                    nh++;
+                }
+            }
+            for (uint32_t h = 0; h < nh; h++) {
+                uint32_t hp = hit_pos[h];
+                uint32_t key = hit_key[h];
+                uint32_t beg = p->offsets[key];
+                uint32_t end = p->offsets[key + 1u];
+                for (uint32_t ei = beg; ei < end; ei++) {
+                    uint32_t uf = entries[ei].q_unit_flag;
+                    uint32_t q_unit = uf & 0x7FFFFFFFu;
+                    uint32_t prev_ok = uf >> 31;
+                    uint32_t q_pos = entries[ei].q_pos;
+                    uint64_t q_off = q_off_arr[q_unit];
+                    uint32_t q_len = q_len_arr[q_unit];
+                    if (prev_ok && hp > 0 && q_pos > 0) {
+                        uint32_t pamb = (load_32amb(s_amb, s_amb_off, hp - 1u) |
+                                         load_32amb(qa, q_off >> 1, q_pos - 1u)) & amb_mask_shifted;
+                        if (pamb == 0) {
+                            uint64_t pdiff = (load_32bases(s_2bit, s_off_2bit, hp - 1u) ^
+                                              load_32bases(q2, q_off, q_pos - 1u)) & tmask_2bit;
+                            if (pdiff == 0) continue;
+                        }
+                    }
+                    uint32_t qm = q_pos + half, sm = hp + half;
+                    uint32_t r_len = 0, l_len = 0;
+                    int32_t r_sc = ungapped_right_avx512(
+                        q2, qa, q_off, qm, q_len,
+                        s_2bit, s_amb, s_off_2bit, sm, s_len,
+                        luts, p->reward, p->penalty, p->n_score, p->x_drop_ungap, &r_len);
+                    int32_t l_sc = ungapped_left_avx512(
+                        q2, qa, q_off, qm,
+                        s_2bit, s_amb, s_off_2bit, sm,
+                        luts, p->reward, p->penalty, p->n_score, p->x_drop_ungap, &l_len);
+                    int32_t total = l_sc + r_sc;
+                    if (total >= q_cut_arr[q_unit]) {
+                        uint32_t idx = out_count++;
+                        if (idx < out_cap) {
+                            out_hits[idx].q_unit = q_unit;
+                            out_hits[idx].subj_oid = subj_oid;
+                            out_hits[idx].q_start = qm - l_len;
+                            out_hits[idx].q_end = qm + r_len;
+                            out_hits[idx].s_start = sm - l_len;
+                            out_hits[idx].s_end = sm + r_len;
+                            out_hits[idx].score = total;
+                            out_hits[idx]._pad = 0;
+                        }
                     }
                 }
             }
@@ -353,7 +382,7 @@ uint32_t blastn_scan_subject_range_avx512(
             uint32_t kmer = w32 >> key_shift;
             if (bitset[kmer >> 5] & (1u << (kmer & 31u))) {
                 process_bucket_contiguous_avx512(
-                    p, &luts, s_2bit, s_amb, subj_oid, s_off_2bit, s_len,
+                    p, luts, s_2bit, s_amb, subj_oid, s_off_2bit, s_len,
                     s_pos, kmer, out_hits, out_cap, &out_count);
             }
         }
@@ -363,8 +392,44 @@ uint32_t blastn_scan_subject_range_avx512(
     if (stride == 1u) {
         uint32_t key_mask = (1u << (2u * key_len)) - 1u;
         uint32_t s_pos = s_begin;
-        uint32_t hit_pos[16];
-        uint32_t hit_kmer[16];
+        uint32_t hit_pos[64];
+        uint32_t hit_kmer[64];
+        while (s_pos + 64u <= s_end) {
+            uint32_t nh = 0;
+            for (uint32_t blk = 0; blk < 4u; blk++) {
+                uint32_t bp = s_pos + blk * 16u;
+                uint64_t w64 = load_32bases(s_2bit, s_off_2bit, bp);
+                uint32_t amb32 = load_32amb(s_amb, s_amb_off, bp);
+                if (amb32 == 0) {
+                    for (uint32_t k = 0; k < 16u; k++) {
+                        uint32_t kmer = (uint32_t)((w64 >> (64u - 2u * (k + key_len))) & key_mask);
+                        if (bitset[kmer >> 5] & (1u << (kmer & 31u))) {
+                            __builtin_prefetch(&p->offsets[kmer], 0, 1);
+                            hit_pos[nh] = bp + k;
+                            hit_kmer[nh] = kmer;
+                            nh++;
+                        }
+                    }
+                } else {
+                    for (uint32_t k = 0; k < 16u; k++) {
+                        if ((amb32 << k) & amb_top_mask) continue;
+                        uint32_t kmer = (uint32_t)((w64 >> (64u - 2u * (k + key_len))) & key_mask);
+                        if (bitset[kmer >> 5] & (1u << (kmer & 31u))) {
+                            __builtin_prefetch(&p->offsets[kmer], 0, 1);
+                            hit_pos[nh] = bp + k;
+                            hit_kmer[nh] = kmer;
+                            nh++;
+                        }
+                    }
+                }
+            }
+            for (uint32_t h = 0; h < nh; h++) {
+                process_bucket_contiguous_avx512(
+                    p, luts, s_2bit, s_amb, subj_oid, s_off_2bit, s_len,
+                    hit_pos[h], hit_kmer[h], out_hits, out_cap, &out_count);
+            }
+            s_pos += 64u;
+        }
         while (s_pos + 16u <= s_end) {
             uint64_t w64 = load_32bases(s_2bit, s_off_2bit, s_pos);
             uint32_t amb32 = load_32amb(s_amb, s_amb_off, s_pos);
@@ -393,7 +458,7 @@ uint32_t blastn_scan_subject_range_avx512(
             }
             for (uint32_t h = 0; h < nh; h++) {
                 process_bucket_contiguous_avx512(
-                    p, &luts, s_2bit, s_amb, subj_oid, s_off_2bit, s_len,
+                    p, luts, s_2bit, s_amb, subj_oid, s_off_2bit, s_len,
                     hit_pos[h], hit_kmer[h], out_hits, out_cap, &out_count);
             }
             s_pos += 16u;
@@ -405,7 +470,7 @@ uint32_t blastn_scan_subject_range_avx512(
             uint32_t kmer = (uint32_t)(w64 >> (64u - 2u * key_len));
             if (bitset[kmer >> 5] & (1u << (kmer & 31u))) {
                 process_bucket_contiguous_avx512(
-                    p, &luts, s_2bit, s_amb, subj_oid, s_off_2bit, s_len,
+                    p, luts, s_2bit, s_amb, subj_oid, s_off_2bit, s_len,
                     s_pos, kmer, out_hits, out_cap, &out_count);
             }
         }
@@ -421,7 +486,7 @@ uint32_t blastn_scan_subject_range_avx512(
         uint32_t kmer = (uint32_t)(w64 >> (64u - 2u * key_len));
         if (bitset[kmer >> 5] & (1u << (kmer & 31u))) {
             process_bucket_contiguous_avx512(
-                p, &luts, s_2bit, s_amb, subj_oid, s_off_2bit, s_len,
+                p, luts, s_2bit, s_amb, subj_oid, s_off_2bit, s_len,
                 s_pos, kmer, out_hits, out_cap, &out_count);
         }
     }

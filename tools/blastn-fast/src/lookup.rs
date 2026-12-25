@@ -141,7 +141,7 @@ impl QueryLookupTable {
         num_threads: usize,
     ) -> Self {
         let num_buckets = 1usize << (2 * spec.key_len);
-        let bitset_words = (num_buckets + 31) / 32;
+        let bitset_words = num_buckets.div_ceil(32);
 
         // Small tables (<= 65,536 buckets, e.g. blastn-short W=7) fit completely in L1/L2 cache
         if num_buckets <= 65_536 {
@@ -164,7 +164,7 @@ impl QueryLookupTable {
 
         // Stage A: parallel extraction of (key, SeedEntry) into thread-local 256-way partitions
         // preserving exact query-unit ordering across chunks.
-        let chunk_sz = (units.len() + n_threads - 1) / n_threads;
+        let chunk_sz = units.len().div_ceil(n_threads);
         let total_q_bases: usize = units.iter().map(|u| u.seq.len()).sum();
         let est_per_part = (total_q_bases / (n_threads * N_PARTS)).max(32);
         let mut per_thread_parts: Vec<Vec<Vec<KeyEntry>>> = (0..n_threads)
@@ -264,7 +264,7 @@ impl QueryLookupTable {
         // Stage B: parallel L2-cache-resident CSR scatter per partition (256 independent slices!)
         let bs_words_per_part = bitset_words / N_PARTS;
         let b_threads = num_threads.clamp(1, 32).min(N_PARTS);
-        let parts_per_t = (N_PARTS + b_threads - 1) / b_threads;
+        let parts_per_t = N_PARTS.div_ceil(b_threads);
 
         let offsets_ptr = offsets.as_mut_ptr() as usize;
         let bitset_ptr = bitset.as_mut_ptr() as usize;

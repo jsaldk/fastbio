@@ -212,8 +212,8 @@ impl BlastNuclVolume {
         let rem = (packed[n_bytes - 1] & 3) as usize;
         let full_bytes = n_bytes - 1;
         let total_bases = full_bytes * 4 + rem;
-        let n_2bit = (total_bases + 3) / 4;
-        let n_2bit_padded = ((n_2bit + 64 + 63) / 64) * 64;
+        let n_2bit = total_bases.div_ceil(4);
+        let n_2bit_padded = (n_2bit + 64).div_ceil(64) * 64;
         let n_amb_padded = n_2bit_padded / 2;
 
         seq_2bit.resize(off_2bit + n_2bit_padded, 0);

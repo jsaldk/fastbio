@@ -53,38 +53,35 @@ static int detect_hw_isa(void) {
 
 static int g_isa = -1;
 
-static void init_isa(void) {
-    if (g_isa >= 0) {
-        return;
+static inline int init_isa(void) {
+    int isa = __atomic_load_n(&g_isa, __ATOMIC_ACQUIRE);
+    if (isa >= 0) {
+        return isa;
     }
     int hw = detect_hw_isa();
+    int chosen = hw;
     const char *env = getenv("BLASTN_FAST_SIMD");
     if (env && env[0] != '\0') {
         if (strcmp(env, "scalar") == 0) {
-            g_isa = 0;
-            return;
-        }
-        if (strcmp(env, "avx2") == 0 && hw >= 1) {
-            g_isa = 1;
-            return;
-        }
-        if (strcmp(env, "avx512") == 0 && hw >= 2) {
-            g_isa = 2;
-            return;
+            chosen = 0;
+        } else if (strcmp(env, "avx2") == 0 && hw >= 1) {
+            chosen = 1;
+        } else if (strcmp(env, "avx512") == 0 && hw >= 2) {
+            chosen = 2;
         }
     }
-    g_isa = hw;
+    __atomic_store_n(&g_isa, chosen, __ATOMIC_RELEASE);
+    return chosen;
 }
 
 int blastn_simd_active_isa(void) {
-    init_isa();
-    return g_isa;
+    return init_isa();
 }
 
 const char *blastn_simd_isa_name(void) {
-    init_isa();
-    if (g_isa == 2) return "avx512";
-    if (g_isa == 1) return "avx2";
+    int isa = init_isa();
+    if (isa == 2) return "avx512";
+    if (isa == 1) return "avx2";
     return "scalar";
 }
 
@@ -100,13 +97,13 @@ uint32_t blastn_scan_subject_range(
     BlastnRawHit *out_hits,
     uint32_t out_cap
 ) {
-    init_isa();
+    int isa = init_isa();
 #if defined(__x86_64__) || defined(_M_X64)
-    if (g_isa == 2) {
+    if (isa == 2) {
         return blastn_scan_subject_range_avx512(
             p, s_2bit, s_amb, subj_oid, s_off_2bit, s_len, s_begin, s_end, out_hits, out_cap);
     }
-    if (g_isa == 1) {
+    if (isa == 1) {
         return blastn_scan_subject_range_avx2(
             p, s_2bit, s_amb, subj_oid, s_off_2bit, s_len, s_begin, s_end, out_hits, out_cap);
     }

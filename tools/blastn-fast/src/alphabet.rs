@@ -7,16 +7,26 @@ pub const NT_G: u8 = 2;
 pub const NT_T: u8 = 3;
 pub const NT_N: u8 = 4;
 
+/// 256-byte lookup table mapping ASCII byte to compact nucleotide (`A=0, C=1, G=2, T/U=3, other=4`).
+pub const ASCII_TO_NT_LUT: [u8; 256] = {
+    let mut t = [NT_N; 256];
+    t[b'A' as usize] = NT_A;
+    t[b'a' as usize] = NT_A;
+    t[b'C' as usize] = NT_C;
+    t[b'c' as usize] = NT_C;
+    t[b'G' as usize] = NT_G;
+    t[b'g' as usize] = NT_G;
+    t[b'T' as usize] = NT_T;
+    t[b't' as usize] = NT_T;
+    t[b'U' as usize] = NT_T;
+    t[b'u' as usize] = NT_T;
+    t
+};
+
 /// Map ASCII nucleotide byte (upper/lower, U->T, IUPAC ambiguities -> N=4).
-#[inline]
+#[inline(always)]
 pub fn ascii_to_nt(b: u8) -> u8 {
-    match b {
-        b'A' | b'a' => NT_A,
-        b'C' | b'c' => NT_C,
-        b'G' | b'g' => NT_G,
-        b'T' | b't' | b'U' | b'u' => NT_T,
-        _ => NT_N,
-    }
+    ASCII_TO_NT_LUT[b as usize]
 }
 
 /// Map compact nucleotide `0..=4` back to uppercase ASCII.
@@ -69,8 +79,8 @@ pub fn pack_sequence_aligned(
     debug_assert_eq!(amb_bits.len(), off_amb);
 
     let len = seq.len();
-    let n_2bit = (len + 3) / 4;
-    let n_2bit_padded = ((n_2bit + 64 + 63) / 64) * 64;
+    let n_2bit = len.div_ceil(4);
+    let n_2bit_padded = (n_2bit + 64).div_ceil(64) * 64;
     let n_amb_padded = n_2bit_padded / 2;
 
     seq_2bit.resize(off_2bit + n_2bit_padded, 0);
@@ -80,13 +90,13 @@ pub fn pack_sequence_aligned(
     let dst_amb = &mut amb_bits[off_amb..];
 
     let full_quads = len / 4;
-    for q in 0..full_quads {
+    for (q, out_byte) in dst_2bit.iter_mut().enumerate().take(full_quads) {
         let i = q * 4;
         let b0 = seq[i];
         let b1 = seq[i + 1];
         let b2 = seq[i + 2];
         let b3 = seq[i + 3];
-        dst_2bit[q] = ((b0 & 3) << 6) | ((b1 & 3) << 4) | ((b2 & 3) << 2) | (b3 & 3);
+        *out_byte = ((b0 & 3) << 6) | ((b1 & 3) << 4) | ((b2 & 3) << 2) | (b3 & 3);
         let amb_nibble = (((b0 >= 4) as u8) << 3)
             | (((b1 >= 4) as u8) << 2)
             | (((b2 >= 4) as u8) << 1)

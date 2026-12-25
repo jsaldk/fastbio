@@ -18,6 +18,13 @@ typedef struct {
     UngapLutEntry rev[256]; /* bit 0 = base 0 .. bit 7 = base 7 */
 } UngapLutPair;
 
+typedef struct {
+    int32_t valid;
+    int32_t reward;
+    int32_t penalty;
+    UngapLutPair pair;
+} UngapLutCache;
+
 static inline void build_ungap_luts(UngapLutPair *luts, int32_t reward, int32_t penalty) {
     for (uint32_t b = 0; b < 256u; b++) {
         int32_t s = 0, peak = 0, min_p = 0, max_drop = 0;
@@ -49,6 +56,46 @@ static inline void build_ungap_luts(UngapLutPair *luts, int32_t reward, int32_t 
         luts->rev[b].max_drop = (int16_t)max_drop;
         luts->rev[b].peak_pos = ppos;
     }
+}
+
+static inline const UngapLutPair *get_ungap_luts(int32_t reward, int32_t penalty) {
+    static _Thread_local UngapLutCache cache = {0, 0, 0, {{{0}}, {{0}}}};
+    if (!cache.valid || cache.reward != reward || cache.penalty != penalty) {
+        build_ungap_luts(&cache.pair, reward, penalty);
+        cache.reward = reward;
+        cache.penalty = penalty;
+        cache.valid = 1;
+    }
+    return &cache.pair;
+}
+
+typedef struct {
+    uint32_t src_shift;
+    uint32_t key_shift;
+    uint32_t mask;
+} TemplateRun;
+
+static inline uint32_t compile_template_runs(
+    uint32_t tmask, uint32_t span, TemplateRun out[16]
+) {
+    uint32_t n_runs = 0;
+    uint32_t k = 0;
+    while (k < span) {
+        if (!((tmask >> (span - 1u - k)) & 1u)) {
+            k++;
+            continue;
+        }
+        uint32_t start = k;
+        while (k < span && ((tmask >> (span - 1u - k)) & 1u)) {
+            k++;
+        }
+        uint32_t len = k - start;
+        out[n_runs].src_shift = 64u - 2u * k;
+        out[n_runs].key_shift = 2u * len;
+        out[n_runs].mask = (1u << (2u * len)) - 1u;
+        n_runs++;
+    }
+    return n_runs;
 }
 
 static inline uint8_t pack_diff8_u16(uint32_t d16) {

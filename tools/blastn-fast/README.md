@@ -39,6 +39,32 @@ Benchmarked head-to-head against unmodified NCBI BLAST+ 2.9.0 `blastn` (`-evalue
 | `blastn-short` 2,000q (16t) | 11.15 s | 1.81 s | **6.16x** | 0.04 GB → 0.03 GB | 100.00% / `r=0.99998` / 100.00% |
 | `dc-megablast` 500q (16t) | 1.11 s | 0.53 s | **2.09x** | 0.05 GB → 0.06 GB | 100.00% / `r=0.99959` / 100.00% |
 
+### v0.1.0 → v0.2.0 CPU Upgrade (Default `--device cpu`, 0 MiB VRAM — AMD EPYC 7452, AVX2)
+
+Measured head-to-head on a deterministic 37.8 Mbp 12-chromosome nucleotide FASTA genome (`-subject`, `-evalue 1e-5 -max_target_seqs 50 -outfmt 6`), median of 3 runs, peak RSS in MiB. Every row is 100% byte-identical (`sha256sum`) across v0.1.0, v0.2.0, 1t, 8t, 16t, `scalar`, and `avx2` (plus Xeon AVX-512).
+
+| Task & Workload | Threads | v0.1.0 Time (RSS) | v0.2.0 Time (RSS) | Speedup | Parity |
+|---|---:|---:|---:|---:|---|
+| `megablast` 2,000q | 1 | 1.310 s (165.9 MiB) | 0.940 s (165.0 MiB) | **1.39x** | Exact SHA-256 |
+| `megablast` 2,000q | 8 | 0.710 s (171.8 MiB) | 0.360 s (171.0 MiB) | **1.97x** | Exact SHA-256 |
+| `megablast` 2,000q | 16 | 0.660 s (174.2 MiB) | 0.320 s (171.0 MiB) | **2.06x** | Exact SHA-256 |
+| `blastn` 2,000q | 1 | 8.020 s (117.1 MiB) | 7.670 s (116.0 MiB) | **1.05x** | Exact SHA-256 |
+| `blastn` 2,000q | 8 | 2.030 s (122.1 MiB) | 1.540 s (121.0 MiB) | **1.32x** | Exact SHA-256 |
+| `blastn` 2,000q | 16 | 1.240 s (122.1 MiB) | 0.920 s (122.0 MiB) | **1.35x** | Exact SHA-256 |
+| `blastn-short` 500q | 1 | 8.070 s (74.0 MiB) | 7.430 s (74.0 MiB) | **1.09x** | Exact SHA-256 |
+| `blastn-short` 500q | 8 | 1.530 s (74.0 MiB) | 1.160 s (74.0 MiB) | **1.32x** | Exact SHA-256 |
+| `blastn-short` 500q | 16 | 1.030 s (74.0 MiB) | 0.700 s (74.0 MiB) | **1.47x** | Exact SHA-256 |
+| `dc-megablast` 500q | 1 | 3.650 s (75.0 MiB) | 2.830 s (75.0 MiB) | **1.29x** | Exact SHA-256 |
+| `dc-megablast` 500q | 8 | 1.050 s (75.0 MiB) | 0.620 s (75.0 MiB) | **1.69x** | Exact SHA-256 |
+| `dc-megablast` 500q | 16 | 0.820 s (75.0 MiB) | 0.480 s (75.0 MiB) | **1.71x** | Exact SHA-256 |
+
+Key v0.2.0 CPU changes:
+- **256-byte LUT FASTA parser & nucleotide table:** cuts 37.8 Mbp `-subject` FASTA loading from `0.484 s` to `0.175 s` (**2.77x**).
+- **Thread-local ungapped X-drop LUT cache:** eliminates rebuilding the 6 KiB score table on every subject scan tile.
+- **Contiguous-run spaced-seed compiler & batched prefetch:** speeds up `dc-megablast` Stage 1 scanning from `238.6 ms` to `165.3 ms` (**1.44x**), and widens `stride=1` prefetch batching from 16 to 64 positions for `blastn` / `blastn-short`.
+- **Thread-safe atomic ISA cache:** replaces non-atomic static dispatch flag with acquire/release atomics.
+- **Zero clippy warnings:** passes `cargo clippy --all-targets -- -D warnings`.
+
 ### GPU Mode (Opt-In `--device gpu` / `--gpu 1`, Dual CUDA 13 & CUDA 12)
 
 Measured on 1-CPU-core Slurm GPU shards (Stage 1+2 GPU kernel time shown in parentheses; Stage 3 traceback runs on the 1 allocated host CPU core). Output is 100% byte-identical (`sha256sum`) to CPU 1t/16t on every GPU and CUDA version.

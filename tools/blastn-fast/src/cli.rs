@@ -63,7 +63,7 @@ pub enum CliAction {
     Help,
     Version,
     Info,
-    Run(SearchOpts),
+    Run(Box<SearchOpts>),
 }
 
 #[derive(Clone, Debug)]
@@ -102,8 +102,8 @@ pub struct SearchOpts {
 }
 
 pub fn print_version() {
-    println!("blastn: 2.9.0+ (blastn-fast 0.1.0)");
-    println!(" Package: blastn-fast 0.1.0, clean-room drop-in for NCBI BLAST+ 2.9.0");
+    println!("blastn: 2.9.0+ (blastn-fast 0.2.0)");
+    println!(" Package: blastn-fast 0.2.0, clean-room drop-in for NCBI BLAST+ 2.9.0");
 }
 
 pub fn print_help() {
@@ -212,7 +212,7 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 evalue = v
                     .parse::<f64>()
                     .map_err(|_| format!("Invalid -evalue '{v}'"))?;
-                if !(evalue >= 0.0) || !evalue.is_finite() {
+                if evalue.is_nan() || evalue < 0.0 || !evalue.is_finite() {
                     return Err(format!("Invalid -evalue '{v}'"));
                 }
             }
@@ -452,7 +452,7 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
         ));
     }
 
-    Ok(CliAction::Run(SearchOpts {
+    Ok(CliAction::Run(Box::new(SearchOpts {
         task,
         query,
         db,
@@ -484,7 +484,7 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
         device,
         gpu_id,
         verbose,
-    }))
+    })))
 }
 
 fn next_val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
