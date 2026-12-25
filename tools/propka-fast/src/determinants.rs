@@ -394,7 +394,7 @@ fn run_iterative_solver(
 
     for inter in interactions.iter() {
         for &gid in &[inter.g1, inter.g2] {
-            if !group_to_iter.contains_key(&gid) {
+            if let std::collections::hash_map::Entry::Vacant(e) = group_to_iter.entry(gid) {
                 let g = &conf.groups[gid];
                 let mut noniter = g.model_pka + g.energy_volume + g.energy_local;
                 for d in &g.det_sidechain {
@@ -407,7 +407,7 @@ fn run_iterative_solver(
                     noniter += d.value;
                 }
                 let id = iters.len();
-                group_to_iter.insert(gid, id);
+                e.insert(id);
                 iters.push(IterGroup {
                     group_id: gid,
                     q: g.charge,
@@ -531,13 +531,13 @@ fn run_iterative_solver(
     for it in &iters {
         let gid = it.group_id;
         for &(other_it, v) in &it.det_sc {
-            if v > UNK_MIN_VALUE || v < -UNK_MIN_VALUE {
+            if !(-UNK_MIN_VALUE..=UNK_MIN_VALUE).contains(&v) {
                 let d = conf.groups[iters[other_it].group_id].make_determinant(v);
                 conf.groups[gid].det_sidechain.push(d);
             }
         }
         for &(other_it, v) in &it.det_qq {
-            if v > UNK_MIN_VALUE || v < -UNK_MIN_VALUE {
+            if !(-UNK_MIN_VALUE..=UNK_MIN_VALUE).contains(&v) {
                 let d = conf.groups[iters[other_it].group_id].make_determinant(v);
                 conf.groups[gid].det_coulomb.push(d);
             }

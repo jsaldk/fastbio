@@ -1,6 +1,6 @@
 # propka-fast
 
-Zero-Python native Rust reimplementation of **PROPKA 3.5.1** (`VersionA`) for empirical protein and protein-ligand pKa prediction. Produces byte-for-byte identical `.pka` output files (determinants, summary, folding profile, charge profile, and pI) while eliminating Python startup, interpreter overhead, and `O(N^2)` neighbor scans.
+Zero-Python native Rust reimplementation of **PROPKA 3.5.1** (`VersionA`) for empirical protein and protein-ligand pKa prediction (**v0.2.0**). Produces byte-for-byte identical `.pka` output files (determinants, summary, folding profile, charge profile, and pI) while eliminating Python startup, interpreter overhead, and `O(N^2)` neighbor scans.
 
 - **Single static-like native binary** (~796 KB stripped, zero external crate dependencies; links only `libc`, `libm`, `libgcc_s`).
 - **Drop-in `propka3` CLI** (`wrappers/propka3`) supporting standard flags plus multi-file batch mode (`-F <list>`, multiple positional paths) and native multi-threading (`--threads N`).
@@ -43,6 +43,24 @@ Measured on a 128-core Linux x86_64 server against upstream `propka3` 3.5.1 (Pyt
 | **Total (10 cold)** | **744** | **All 10 structures** | **7420.43** | **106.26** | | **69.8x** | **0.000** | **10/10** |
 
 Note on storage I/O: on local disk partitions monitored by synchronous file-close scanners, writing many small `.pka` files can add several milliseconds per file and bound multi-threaded batch wall time.
+
+### v0.2.0 vs v0.1.0 (5 Public wwPDB Crystal Fixtures, Interleaved)
+
+Measured on the same 128-core Linux x86_64 host with 7 interleaved repetitions per structure (plus a 50-file unique-filename batch across 1 and 16 threads). Every `.pka` output is byte-for-byte identical to v0.1.0 (`SHA-256` match, `1t == 16t` with 0 mismatches across 50 files).
+
+| Case | v0.1.0 | v0.2.0 | Speedup | Peak RSS |
+|---|---:|---:|---:|---|
+| `1brs` compute (in-process) | 20.69 ms | 17.27 ms | **1.20x** | `sort_atoms` 2.00x, `parse` 1.69x, `bonds` 1.24x |
+| `5caj` compute (in-process) | 18.69 ms | 16.47 ms | **1.13x** | `sort_atoms` 1.82x, `parse` 1.25x, `bonds` 1.24x |
+| `1tim` compute (in-process) | 8.14 ms | 7.46 ms | **1.09x** | `bonds` 1.25x, `avg+fmt` 1.19x |
+| `6mrr` compute (in-process) | 2.27 ms | 1.90 ms | **1.19x** | - |
+| `1qys` compute (in-process) | 1.22 ms | 1.11 ms | **1.10x** | - |
+| `1brs` cold CLI | 29.39 ms | 26.50 ms | **1.11x** | 6.8 MiB -> 6.0 MiB (-12%) |
+| `5caj` cold CLI | 27.85 ms | 25.61 ms | **1.09x** | 7.0 MiB -> 6.0 MiB (-14%) |
+| 50-PDB batch (1 thread) | 537.23 ms | 514.81 ms | **1.04x** | 9.5 MiB -> 8.9 MiB (-6%) |
+| 50-PDB batch (16 threads, min) | 65.74 ms | 61.80 ms | **1.06x** | 76.0 MiB -> 63.5 MiB (-16%) |
+
+v0.2.0 changes: in-place cycle permutation in `sort_atoms`, zero-dependency `FxHasher` maps/sets in `top_up_conformations`, unboxed `SmallBonds` spill storage, compact `(u64, u32)` `SpatialGrid` build entries, duplicate-free `find_bonds` half-space traversal, precomputed `10^(q*pKa)` `get_pi` bisection, and zero `cargo clippy --all-targets -- -D warnings` diagnostics.
 
 ## Build & Test
 

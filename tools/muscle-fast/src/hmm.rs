@@ -20,6 +20,12 @@ pub struct MuscleRng {
     inited: bool,
 }
 
+impl Default for MuscleRng {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MuscleRng {
     pub fn new() -> Self {
         Self { slcg: 1, x: [0; 5], inited: false }
@@ -128,12 +134,16 @@ impl HmmParams {
         let mut emits = vec![vec![0.0f32; n]; n];
         let src: &[f32] = if nucleo { &DEFAULT_NT_EMITS } else { &DEFAULT_AMINO_EMITS };
         let mut idx = 0;
-        for i in 0..n {
-            for j in 0..=i {
-                let p = src[idx];
+        for (i, row) in emits.iter_mut().enumerate().take(n) {
+            for cell in row.iter_mut().take(i + 1) {
+                *cell = src[idx];
                 idx += 1;
-                emits[i][j] = p;
-                emits[j][i] = p;
+            }
+        }
+        #[allow(clippy::needless_range_loop)]
+        for i in 0..n {
+            for j in 0..i {
+                emits[j][i] = emits[i][j];
             }
         }
         let mut hp = Self { alpha, trans: DEFAULT_TRANS, emits, var: 0.25 };
@@ -169,7 +179,6 @@ impl HmmParams {
         for i in 0..n {
             for j in 0..=i {
                 let p = self.emits[i][j];
-                self.emits[i][j] = p;
                 self.emits[j][i] = p;
                 sum_e += p;
                 if i != j {
@@ -212,8 +221,8 @@ impl HmmParams {
     pub fn to_pair_hmm(&self) -> MfHmm {
         let n = self.alpha.len();
         let mut trans_log = [0.0f32; 10];
-        for i in 0..10 {
-            trans_log[i] = self.trans[i].ln();
+        for (dst, &src) in trans_log.iter_mut().zip(self.trans.iter()) {
+            *dst = src.ln();
         }
         let mut ins_scores = Vec::with_capacity(n);
         for i in 0..n {
@@ -255,12 +264,11 @@ impl HmmParams {
         h.ins.fill(wild_ins);
         h.match_score.fill(wild_match);
 
-        for i in 0..n {
-            let a = self.alpha[i];
+        for (&a, &ins_score) in self.alpha.iter().zip(ins_scores.iter()) {
             let lo = a.to_ascii_lowercase() as usize;
             let up = a.to_ascii_uppercase() as usize;
-            h.ins[lo] = ins_scores[i];
-            h.ins[up] = ins_scores[i];
+            h.ins[lo] = ins_score;
+            h.ins[up] = ins_score;
         }
         for i in 0..n {
             let a = self.alpha[i];

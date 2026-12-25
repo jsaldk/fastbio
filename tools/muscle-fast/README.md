@@ -6,6 +6,12 @@
 
 Clean-room **Rust + C SIMD (AVX-512 / AVX2+FMA) + dual CUDA 13/12** acceleration of **MUSCLE 5.3** (`-align` PPP Pair-HMM posterior alignment, consistency transformation, progressive EA alignment, iterative refinement, guide-tree permutations, and stratified/diversified ensembles) with seamless `--device auto|cuda|cpu` fallback, zero external runtime links (`libc`, `libm`, `libgcc_s` only), and exact parity against untouched MUSCLE 5.3.
 
+**v0.2.0 improvements:**
+- Eliminated all Rust compiler and Clippy warnings (`0 warnings, 0 errors`).
+- Reused per-worker flat posterior scratch buffers (`tmp_offs` / `tmp_ents`) sized to the active ISA batch width (`16` on AVX-512, `8` on AVX2/scalar), cutting peak CPU RSS by **35–87%** and speeding up `post` by **1.39–1.87x**.
+- Reused `AlignScratch::partials` buffers across progressive joins and refinement iterations (bounded to `active_nt` non-empty chunks), speeding up `ref` by up to **1.69x**.
+- Split `mf_cons_pair` into three branch-free `Z` range loops (`0..X`, `X+1..Y`, `Y+1..N`) with exact ascending `(Z, z)` accumulation order preserved.
+
 ---
 
 ## Verified Gains and Parity

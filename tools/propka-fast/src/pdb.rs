@@ -259,7 +259,6 @@ pub fn parse_pdb(
     chains_filter: Option<&[String]>,
 ) -> Result<ParsedMolecule, String> {
     let mut conf_indices: HashMap<(i32, u8), usize> = HashMap::new();
-    let mut conf_keys: Vec<(i32, u8)> = Vec::new();
     let mut conformations: Vec<Conformation> = Vec::new();
 
     let mut nterm_residue: Option<[u8; 4]> = None;
@@ -344,7 +343,6 @@ pub fn parse_pdb(
             None => {
                 let i = conformations.len();
                 conf_indices.insert(ck, i);
-                conf_keys.push(ck);
                 conformations.push(Conformation::new(format!("{model}{}", alt_conf as char)));
                 i
             }
@@ -652,13 +650,56 @@ fn split_cif_tokens(line: &str) -> Vec<&str> {
     out
 }
 
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl std::hash::Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        let mut i = 0;
+        while i + 8 <= bytes.len() {
+            let v = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+            h = (h.rotate_left(5) ^ v).wrapping_mul(K);
+            i += 8;
+        }
+        if i + 4 <= bytes.len() {
+            let v = u32::from_ne_bytes(bytes[i..i + 4].try_into().unwrap()) as u64;
+            h = (h.rotate_left(5) ^ v).wrapping_mul(K);
+            i += 4;
+        }
+        while i < bytes.len() {
+            h = (h.rotate_left(5) ^ bytes[i] as u64).wrapping_mul(K);
+            i += 1;
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FastHasher>>;
+type FastSet<K> = HashSet<K, std::hash::BuildHasherDefault<FastHasher>>;
+
 fn top_up_conformations(conformations: &mut [Conformation]) {
     if conformations.len() <= 1 {
         return;
     }
     let est = conformations[0].atoms.len();
     let mut ref_atoms: Vec<Atom> = Vec::with_capacity(est);
-    let mut ref_idx: HashMap<AtomKey, usize> = HashMap::with_capacity(est * 2);
+    let mut ref_idx: FastMap<AtomKey, usize> =
+        FastMap::with_capacity_and_hasher(est * 2, Default::default());
     for conf in conformations.iter().rev() {
         for atom in &conf.atoms {
             let k = atom.key();
@@ -673,9 +714,10 @@ fn top_up_conformations(conformations: &mut [Conformation]) {
     }
 
     for conf in conformations.iter_mut() {
-        let mut my_keys: HashSet<AtomKey> = HashSet::with_capacity(conf.atoms.len() * 2);
-        let mut res_names: HashMap<(u8, i32), TinyStr<4>> =
-            HashMap::with_capacity(conf.atoms.len() / 4 + 16);
+        let mut my_keys: FastSet<AtomKey> =
+            FastSet::with_capacity_and_hasher(conf.atoms.len() * 2, Default::default());
+        let mut res_names: FastMap<(u8, i32), TinyStr<4>> =
+            FastMap::with_capacity_and_hasher(conf.atoms.len() / 4 + 16, Default::default());
         for a in &conf.atoms {
             my_keys.insert(a.key());
             res_names.insert((a.chain_id, a.res_num), a.res_name);

@@ -107,7 +107,13 @@ impl<const N: usize> fmt::Display for TinyStr<N> {
 pub struct SmallBonds {
     inline: [usize; 6],
     len: u8,
-    spill: Option<Box<Vec<usize>>>,
+    spill: Option<Vec<usize>>,
+}
+
+impl Default for SmallBonds {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SmallBonds {
@@ -168,7 +174,7 @@ impl SmallBonds {
             let mut v = Vec::with_capacity(8);
             v.extend_from_slice(&self.inline);
             v.push(val);
-            self.spill = Some(Box::new(v));
+            self.spill = Some(v);
         }
     }
 
@@ -362,8 +368,7 @@ fn format_group_label(atom: &Atom, initial_res_type: &str) -> TinyStr<16> {
             .name
             .as_str()
             .chars()
-            .filter(|&c| c != '\'')
-            .last()
+            .rfind(|&c| c != '\'')
             .unwrap_or(' ');
         format!("{t_ch}{e_ch}{n_ch}{:>4}{:>2}", atom.res_num, ch)
     } else {
@@ -630,18 +635,28 @@ impl Conformation {
             old_to_new[old_idx] = new_idx;
         }
 
-        let old_atoms = std::mem::take(&mut self.atoms);
-        let mut slots: Vec<Option<Atom>> = old_atoms.into_iter().map(Some).collect();
-        let mut new_atoms = Vec::with_capacity(n);
-        for (new_idx, &(_, old_idx)) in order.iter().enumerate() {
-            let mut a = slots[old_idx].take().unwrap();
+        // In-place cycle permutation avoids allocating Vec<Option<Atom>> + a second Vec<Atom>.
+        let mut visited = vec![false; n];
+        for i in 0..n {
+            if visited[i] {
+                continue;
+            }
+            let mut cur = i;
+            while !visited[cur] {
+                visited[cur] = true;
+                let dst = old_to_new[cur];
+                if !visited[dst] {
+                    self.atoms.swap(i, dst);
+                }
+                cur = dst;
+            }
+        }
+        for (new_idx, a) in self.atoms.iter_mut().enumerate() {
             a.numb = (new_idx + 1) as i32;
             for b in a.bonded.as_mut_slice() {
                 *b = old_to_new[*b];
             }
-            new_atoms.push(a);
         }
-        self.atoms = new_atoms;
 
         for g in &mut self.groups {
             g.atom_id = old_to_new[g.atom_id];
@@ -1029,7 +1044,7 @@ fn setup_group(
         let ch = a.chain_char();
         if !list
             .iter()
-            .any(|(c, r, ic)| c.len() == 1 && c.as_bytes()[0] == a.chain_id && *r == a.res_num && *ic == a.icode || (c.chars().next() == Some(ch) && *r == a.res_num && *ic == a.icode))
+            .any(|(c, r, ic)| c.len() == 1 && c.as_bytes()[0] == a.chain_id && *r == a.res_num && *ic == a.icode || (c.starts_with(ch) && *r == a.res_num && *ic == a.icode))
         {
             group.titratable = false;
             if group.residue_type == "CYS" {

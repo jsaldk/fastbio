@@ -134,6 +134,8 @@ fn candidate_so_paths() -> Vec<String> {
     paths
 }
 
+pub type PosteriorsOutput = (Vec<f32>, Vec<u64>, Vec<u64>, Vec<u32>, Vec<MfEntry>);
+
 impl CudaBackend {
     pub fn try_load(gpu_id: i32) -> Option<Self> {
         if let Ok(v) = std::env::var("CUDA_VISIBLE_DEVICES") {
@@ -175,12 +177,12 @@ impl CudaBackend {
                 let peak_vram_fn: Option<PeakVramFn> = if p_vram.is_null() {
                     None
                 } else {
-                    Some(std::mem::transmute(p_vram))
+                    Some(std::mem::transmute::<*mut c_void, PeakVramFn>(p_vram))
                 };
                 let build_post_fn: Option<BuildPostFn> = if p_bpost.is_null() {
                     None
                 } else {
-                    Some(std::mem::transmute(p_bpost))
+                    Some(std::mem::transmute::<*mut c_void, BuildPostFn>(p_bpost))
                 };
 
                 let mut name_buf = [0i8; 256];
@@ -227,7 +229,7 @@ impl CudaBackend {
         seqs_flat: &[u8],
         seq_off: &[u64],
         seq_len: &[u32],
-    ) -> Result<(Vec<f32>, Vec<u64>, Vec<u64>, Vec<u32>, Vec<MfEntry>), String> {
+    ) -> Result<PosteriorsOutput, String> {
         let n = seq_len.len();
         let npairs = (n * (n - 1)) / 2;
         let mut ea_mat = vec![0.0f32; n * n];
@@ -267,6 +269,7 @@ impl CudaBackend {
     }
 
     /// Run `iters` iterations of sparse ProbCons consistency transformation on GPU in place.
+    #[allow(clippy::too_many_arguments)]
     pub fn run_consistency(
         &self,
         n: usize,
@@ -297,6 +300,7 @@ impl CudaBackend {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn build_post(
         &self,
         smi1: &[u32],

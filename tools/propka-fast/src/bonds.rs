@@ -51,19 +51,10 @@ fn check_bond_distance(a1: &Atom, a2: &Atom) -> bool {
 
 #[inline]
 fn try_make_bond(atoms: &mut [Atom], i: usize, j: usize) {
-    if i == j {
-        return;
-    }
-    if atoms[j].bonded.contains(&i) {
-        return;
-    }
+    debug_assert_ne!(i, j);
     if check_bond_distance(&atoms[i], &atoms[j]) {
-        if !atoms[i].bonded.contains(&j) {
-            atoms[i].bonded.push(j);
-        }
-        if !atoms[j].bonded.contains(&i) {
-            atoms[j].bonded.push(i);
-        }
+        atoms[i].bonded.push(j);
+        atoms[j].bonded.push(i);
         if atoms[i].element == "S" && atoms[j].element == "S" {
             atoms[i].cysteine_bridge = true;
             atoms[j].cysteine_bridge = true;
@@ -77,10 +68,10 @@ pub fn find_bonds(conf: &mut Conformation) {
 
     for &(cx, cy, cz, start, len) in grid.cells() {
         let cell = grid.span(start, len);
-        for a in 0..cell.len() {
-            let i = cell[a] as usize;
-            for b in (a + 1)..cell.len() {
-                let j = cell[b] as usize;
+        for (a, &ia) in cell.iter().enumerate() {
+            let i = ia as usize;
+            for &jb in &cell[a + 1..] {
+                let j = jb as usize;
                 try_make_bond(&mut conf.atoms, i, j);
             }
         }

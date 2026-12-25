@@ -102,10 +102,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-3-5-5-9x.svg" alt="3.5-5.9x"><br><sub>vs MUSCLE 5.3</sub></td>
-      <td><sub>61.8s → <b>11.4s</b> (16 thr)</sub></td>
-      <td><sub>866M → <b>688M</b> RAM (0 VRAM)</sub></td>
-      <td><sub>100% exact (1=32 thr)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-3-5-5-9x.svg" alt="3.5-5.9x"><br><sub>vs MUSCLE 5.3 · v0.2.0 +67% <code>50x450</code> / −69–87% RSS</sub></td>
+      <td><sub>1.57s → <b>0.94s</b> (50×450, 16t) · 0.81s → <b>0.69s</b></sub></td>
+      <td><sub>507M → <b>67M</b> (−87%) · 887M → <b>192M</b> (−78%, 0 VRAM)</sub></td>
+      <td><sub>100% SHA-256 exact (1t=16t=v0.1.0)</sub></td>
     </tr>
     <tr>
       <td rowspan="2"><b><a href="tools/mafft-fast/README.md">mafft-fast</a></b><br><sub>MAFFT v7.526 · <a href="https://mafft.cbrc.jp/alignment/software/">Code</a> · <a href="https://doi.org/10.1093/molbev/mst010">Paper</a></sub></td>
@@ -456,10 +456,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><b><a href="tools/propka-fast/README.md">propka-fast</a></b><br><sub>PROPKA 3.5.1 · <a href="https://github.com/jensengroup/propka">Code</a> · <a href="https://doi.org/10.1021/ct100578z">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-29-5-956x.svg" alt="29.5-956x"><br><sub>30–101× 1t cold · 214× 8t (10p) · 956× 16t (100p)</sub></td>
-      <td><sub>2.78s → <b>0.027s</b> (1brs) · 6.65s → <b>0.031s</b> (10p, 8t)</sub></td>
-      <td><sub>32M → <b>6.8M</b> RAM (0 VRAM)</sub></td>
-      <td><sub>10/10 byte-exact <code>.pka</code> (0.000 max |ΔpKa|)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-29-5-956x.svg" alt="29.5-956x"><br><sub>104.7× 1brs cold · 1.20× v0.1 compute · 50p 16t −16% RSS · v0.2.0</sub></td>
+      <td><sub>2.78s → <b>0.0265s</b> (1brs) · 65.7ms → <b>61.8ms</b> (50p, 16t)</sub></td>
+      <td><sub>32M → <b>6.1M</b> (−12%) · 78M → <b>65M</b> (50p, 0 VRAM)</sub></td>
+      <td><sub>5/5 + 50/50 byte-exact <code>.pka</code> (1t=16t)</sub></td>
     </tr>
     <tr>
       <td><b><a href="tools/freesasa-fast/README.md">freesasa-fast</a></b><br><sub>FreeSASA 2.2.1 · <a href="https://github.com/mittinatten/freesasa">Code</a> · <a href="https://doi.org/10.12688/f1000research.7931.1">Paper</a></sub></td>

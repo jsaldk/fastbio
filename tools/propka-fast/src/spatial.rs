@@ -23,6 +23,15 @@ fn pack_cell(cx: i32, cy: i32, cz: i32) -> u64 {
 }
 
 #[inline]
+fn unpack_cell(key: u64) -> (i32, i32, i32) {
+    const BIAS: i64 = 1 << 20;
+    let x = ((key >> 42) & 0x1F_FFFF) as i64 - BIAS;
+    let y = ((key >> 21) & 0x1F_FFFF) as i64 - BIAS;
+    let z = (key & 0x1F_FFFF) as i64 - BIAS;
+    (x as i32, y as i32, z as i32)
+}
+
+#[inline]
 fn hash_u64(mut k: u64) -> usize {
     k ^= k >> 33;
     k = k.wrapping_mul(0xff51_afd7_ed55_8ccd);
@@ -47,14 +56,14 @@ impl SpatialGrid {
             };
         }
 
-        let mut entries: Vec<(u64, i32, i32, i32, u32)> = Vec::with_capacity(n);
+        let mut entries: Vec<(u64, u32)> = Vec::with_capacity(n);
         for (i, p) in points.iter().enumerate() {
             let cx = (p.x * inv_cell).floor() as i32;
             let cy = (p.y * inv_cell).floor() as i32;
             let cz = (p.z * inv_cell).floor() as i32;
-            entries.push((pack_cell(cx, cy, cz), cx, cy, cz, i as u32));
+            entries.push((pack_cell(cx, cy, cz), i as u32));
         }
-        entries.sort_unstable_by_key(|e| (e.0, e.4));
+        entries.sort_unstable();
 
         // Count unique cells and collect contiguous spans.
         let mut cell_coords: Vec<(i32, i32, i32, u32, u32)> = Vec::new();
@@ -62,12 +71,10 @@ impl SpatialGrid {
         let mut idx = 0;
         while idx < n {
             let key = entries[idx].0;
-            let cx = entries[idx].1;
-            let cy = entries[idx].2;
-            let cz = entries[idx].3;
+            let (cx, cy, cz) = unpack_cell(key);
             let start = items.len() as u32;
             while idx < n && entries[idx].0 == key {
-                items.push(entries[idx].4);
+                items.push(entries[idx].1);
                 idx += 1;
             }
             let len = (items.len() as u32) - start;

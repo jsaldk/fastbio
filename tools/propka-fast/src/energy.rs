@@ -144,17 +144,24 @@ impl HeavyAtomSoA {
         }
     }
 
+}
+
+struct DesolvQuery {
+    gx: f64,
+    gy: f64,
+    gz: f64,
+    group_rkey: u64,
+    desolv_sq: f64,
+    buried_sq: f64,
+}
+
+impl HeavyAtomSoA {
     #[inline]
     fn scan_range(
         &self,
         start: usize,
         end: usize,
-        gx: f64,
-        gy: f64,
-        gz: f64,
-        group_rkey: u64,
-        desolv_sq: f64,
-        buried_sq: f64,
+        q: &DesolvQuery,
         volume: &mut f64,
         num_buried: &mut u32,
     ) {
@@ -163,6 +170,12 @@ impl HeavyAtomSoA {
         let zs = &self.zs[start..end];
         let vdw = &self.vdw[start..end];
         let rkeys = &self.res_keys[start..end];
+        let gx = q.gx;
+        let gy = q.gy;
+        let gz = q.gz;
+        let group_rkey = q.group_rkey;
+        let desolv_sq = q.desolv_sq;
+        let buried_sq = q.buried_sq;
         let mut vol = *volume;
         let mut cnt = *num_buried;
 
@@ -185,68 +198,48 @@ impl HeavyAtomSoA {
     }
 
     pub fn compute_desolvation(&self, group: &mut Group, params: &Parameters) {
-        let gx = group.center.x;
-        let gy = group.center.y;
-        let gz = group.center.z;
-        let group_rkey = make_res_key(group.chain_id, group.res_num);
-        let desolv_sq = params.desolv_cutoff * params.desolv_cutoff;
-        let buried_sq = params.buried_cutoff * params.buried_cutoff;
+        let q = DesolvQuery {
+            gx: group.center.x,
+            gy: group.center.y,
+            gz: group.center.z,
+            group_rkey: make_res_key(group.chain_id, group.res_num),
+            desolv_sq: params.desolv_cutoff * params.desolv_cutoff,
+            buried_sq: params.buried_cutoff * params.buried_cutoff,
+        };
 
         let mut volume = 0.0;
         let mut num_buried = 0u32;
 
         if self.cell_spans.is_empty() {
-            self.scan_range(
-                0,
-                self.xs.len(),
-                gx,
-                gy,
-                gz,
-                group_rkey,
-                desolv_sq,
-                buried_sq,
-                &mut volume,
-                &mut num_buried,
-            );
+            self.scan_range(0, self.xs.len(), &q, &mut volume, &mut num_buried);
         } else {
-            let max_sq = desolv_sq.max(buried_sq);
+            let max_sq = q.desolv_sq.max(q.buried_sq);
             for &(min_p, max_p, start, end) in &self.cell_spans {
-                let dx = if gx < min_p.x {
-                    min_p.x - gx
-                } else if gx > max_p.x {
-                    gx - max_p.x
+                let dx = if q.gx < min_p.x {
+                    min_p.x - q.gx
+                } else if q.gx > max_p.x {
+                    q.gx - max_p.x
                 } else {
                     0.0
                 };
-                let dy = if gy < min_p.y {
-                    min_p.y - gy
-                } else if gy > max_p.y {
-                    gy - max_p.y
+                let dy = if q.gy < min_p.y {
+                    min_p.y - q.gy
+                } else if q.gy > max_p.y {
+                    q.gy - max_p.y
                 } else {
                     0.0
                 };
-                let dz = if gz < min_p.z {
-                    min_p.z - gz
-                } else if gz > max_p.z {
-                    gz - max_p.z
+                let dz = if q.gz < min_p.z {
+                    min_p.z - q.gz
+                } else if q.gz > max_p.z {
+                    q.gz - max_p.z
                 } else {
                     0.0
                 };
                 if dx * dx + dy * dy + dz * dz >= max_sq {
                     continue;
                 }
-                self.scan_range(
-                    start,
-                    end,
-                    gx,
-                    gy,
-                    gz,
-                    group_rkey,
-                    desolv_sq,
-                    buried_sq,
-                    &mut volume,
-                    &mut num_buried,
-                );
+                self.scan_range(start, end, &q, &mut volume, &mut num_buried);
             }
         }
 

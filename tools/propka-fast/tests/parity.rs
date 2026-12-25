@@ -198,8 +198,10 @@ fn altloc_conformations_and_titrate_only() {
     assert!(res.average.groups.iter().any(|g| g.label.as_str() == "N+    1 A"));
     assert!(res.average.groups.iter().any(|g| g.label.as_str() == "C-    1 A"));
 
-    let mut only_opts = Options::default();
-    only_opts.titrate_only = Some(parse_titrate_only("A:1").unwrap());
+    let only_opts = Options {
+        titrate_only: Some(parse_titrate_only("A:1").unwrap()),
+        ..Default::default()
+    };
     let res_only = run_pdb_str(MINI_PEPTIDE_PDB, "mini", &params, &only_opts).unwrap();
     // Only residue 1 groups (N+ 1, ASP 1) remain titratable.
     assert!(res_only.average.groups.iter().all(|g| g.res_num == 1));

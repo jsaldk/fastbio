@@ -257,7 +257,7 @@ pub fn format_pka_file(
         let ph_milli = (ph * 1000.0).round() as i64;
         if ph_milli >= w_min_milli && ph_milli <= w_max_milli && delta_milli > 0 {
             let rem = ph_milli.rem_euclid(delta_milli);
-            if rem < 50 || rem > 950 {
+            if !(50..=950).contains(&rem) {
                 let _ = writeln!(out, "{:6.2}{:10.2}", ph_milli as f64 / 1000.0, dg);
             }
         }

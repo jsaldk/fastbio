@@ -1,6 +1,6 @@
 [package]
 name = "muscle-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Rust + C SIMD + CUDA reimplementation of MUSCLE 5.3 (PPP -align and -super5) with bit-exact output parity"
 license = "GPL-3.0-only"

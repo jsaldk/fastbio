@@ -125,11 +125,11 @@ impl SparseMatrices {
                     for r in 0..lx {
                         let a = off[r] as usize;
                         let b = off[r + 1] as usize;
-                        for k in a..b {
-                            let c = ent[k].col as usize;
+                        for (k, e) in ent.iter().enumerate().take(b).skip(a) {
+                            let c = e.col as usize;
                             let pos = counts[c] as usize;
                             counts[c] += 1;
-                            *dst_tent.add(pos) = MfEntry { p: ent[k].p, col: r as u32 };
+                            *dst_tent.add(pos) = MfEntry { p: e.p, col: r as u32 };
                             *dst_map.add(k) = pos as u32;
                         }
                     }
@@ -199,12 +199,12 @@ pub fn calc_posteriors_cpu(
 
     // Group pairs by row i (same X), sorting partners j > i by descending LY
     // so SIMD lanes in each batch have nearly identical lengths (minimal padding).
+    let batch_w = if unsafe { crate::ffi::mf_cpu_isa() } >= 3 { 16 } else { 8 };
     let mut row_groups: Vec<(usize, Vec<usize>)> = Vec::with_capacity(n.saturating_sub(1));
     for i in 0..n.saturating_sub(1) {
         let mut js: Vec<usize> = ((i + 1)..n).collect();
         js.sort_unstable_by(|&a, &b| seq_len[b].cmp(&seq_len[a]).then(a.cmp(&b)));
-        // Split into chunks of 16 (AVX-512 width; AVX2 splits 16 into two 8-lane batches)
-        for chunk in js.chunks(16) {
+        for chunk in js.chunks(batch_w) {
             row_groups.push((i, chunk.to_vec()));
         }
     }
@@ -222,8 +222,10 @@ pub fn calc_posteriors_cpu(
             s.spawn(|| {
                 let mut work: Vec<f32> = Vec::new();
                 let mut tasks: Vec<MfPairTask> = Vec::with_capacity(16);
-                let mut tmp_offs: Vec<Vec<u32>> = Vec::with_capacity(16);
-                let mut tmp_ents: Vec<Vec<MfEntry>> = Vec::with_capacity(16);
+                let mut tmp_offs: Vec<u32> = Vec::new();
+                let mut tmp_ents: Vec<MfEntry> = Vec::new();
+                let mut off_starts: [usize; 16] = [0; 16];
+                let mut ent_starts: [usize; 16] = [0; 16];
                 loop {
                     let gidx = next_grp.fetch_add(1, Ordering::Relaxed);
                     if gidx >= ngroups {
@@ -231,23 +233,36 @@ pub fn calc_posteriors_cpu(
                     }
                     let (i, ref js) = row_groups[gidx];
                     let lx = seq_len[i];
+                    let lx_usize = lx as usize;
+                    let off_stride = lx_usize + 1;
                     let xptr = unique[i].seq.as_ptr();
-                    tasks.clear();
-                    tmp_offs.clear();
-                    tmp_ents.clear();
-                    for &j in js {
-                        let ly = seq_len[j];
-                        tmp_offs.push(vec![0u32; lx as usize + 1]);
-                        tmp_ents.push(vec![MfEntry { p: 0.0, col: 0 }; (lx as usize) * (ly as usize)]);
+
+                    let mut total_off_need = 0usize;
+                    let mut total_ent_need = 0usize;
+                    for (k, &j) in js.iter().enumerate() {
+                        off_starts[k] = total_off_need;
+                        ent_starts[k] = total_ent_need;
+                        total_off_need += off_stride;
+                        total_ent_need += lx_usize * (seq_len[j] as usize);
                     }
+                    if tmp_offs.len() < total_off_need {
+                        tmp_offs.resize(total_off_need, 0);
+                    }
+                    if tmp_ents.len() < total_ent_need {
+                        tmp_ents.resize(total_ent_need, MfEntry { p: 0.0, col: 0 });
+                    }
+
+                    tasks.clear();
+                    let offs_base = tmp_offs.as_mut_ptr();
+                    let ents_base = tmp_ents.as_mut_ptr();
                     for (k, &j) in js.iter().enumerate() {
                         tasks.push(MfPairTask {
                             x: xptr,
                             y: unique[j].seq.as_ptr(),
                             lx,
                             ly: seq_len[j],
-                            offsets: tmp_offs[k].as_mut_ptr(),
-                            entries: tmp_ents[k].as_mut_ptr(),
+                            offsets: unsafe { offs_base.add(off_starts[k]) },
+                            entries: unsafe { ents_base.add(ent_starts[k]) },
                             nnz: 0,
                             ea: 0.0,
                         });
@@ -278,11 +293,10 @@ pub fn calc_posteriors_cpu(
                     for (k, &j) in js.iter().enumerate() {
                         let pidx = pair_index(n, i, j);
                         let nnz = tasks[k].nnz as usize;
-                        tmp_ents[k].truncate(nnz);
-                        let mut off_v = std::mem::take(&mut tmp_offs[k]);
-                        let mut ent_v = std::mem::take(&mut tmp_ents[k]);
-                        off_v.shrink_to_fit();
-                        ent_v.shrink_to_fit();
+                        let os = off_starts[k];
+                        let es = ent_starts[k];
+                        let off_v = tmp_offs[os..os + off_stride].to_vec();
+                        let ent_v = tmp_ents[es..es + nnz].to_vec();
                         unsafe {
                             *(po_ptr as *mut Vec<u32>).add(pidx) = off_v;
                             *(pe_ptr as *mut Vec<MfEntry>).add(pidx) = ent_v;
@@ -369,8 +383,8 @@ pub fn run_consistency_cpu(sm: &mut SparseMatrices, iters: u32, threads: usize) 
             }
         });
 
-        for k in 0..total_ent {
-            sm.entries[k].p = new_probs[k];
+        for (dst, &p) in sm.entries.iter_mut().zip(new_probs.iter()) {
+            dst.p = p;
         }
         sm.refresh_transpose_probs(threads);
     }
@@ -441,6 +455,7 @@ struct AlignScratch {
     p2c2: Vec<u32>,
     p2c2_off: Vec<u64>,
     post: Vec<f32>,
+    partials: Vec<Vec<f32>>,
     dprows: Vec<f32>,
     tb: Vec<u8>,
     path: Vec<u8>,
@@ -454,6 +469,7 @@ impl AlignScratch {
             p2c2: Vec::new(),
             p2c2_off: Vec::new(),
             post: Vec::new(),
+            partials: Vec::new(),
             dprows: Vec::new(),
             tb: Vec::new(),
             path: Vec::new(),
@@ -526,7 +542,16 @@ impl AlignScratch {
                 ) as usize
             }
         } else if nt > 1 && n1 * n2 >= 512 {
-            let mut partials: Vec<Vec<f32>> = vec![vec![0.0f32; need_post]; nt];
+            let chunk = n1.div_ceil(nt);
+            let active_nt = n1.div_ceil(chunk);
+            if self.partials.len() < active_nt {
+                self.partials.resize_with(active_nt, Vec::new);
+            }
+            for buf in self.partials.iter_mut().take(active_nt) {
+                if buf.len() < need_post {
+                    buf.resize(need_post, 0.0);
+                }
+            }
             let store_addr = store as *const MfSparseStore as usize;
             let smi1_ref = &g1.smis;
             let p2c1_ref = &self.p2c1;
@@ -534,14 +559,10 @@ impl AlignScratch {
             let smi2_ref = &g2.smis;
             let p2c2_ref = &self.p2c2;
             let p2c2_off_ref = &self.p2c2_off;
-            let chunk = (n1 + nt - 1) / nt;
             std::thread::scope(|s| {
-                for (tid, buf) in partials.iter_mut().enumerate() {
+                for (tid, buf) in self.partials.iter_mut().take(active_nt).enumerate() {
                     let a_lo = tid * chunk;
                     let a_hi = (a_lo + chunk).min(n1);
-                    if a_lo >= a_hi {
-                        continue;
-                    }
                     s.spawn(move || unsafe {
                         mf_build_post_slice(
                             store_addr as *const MfSparseStore,
@@ -561,9 +582,9 @@ impl AlignScratch {
                     });
                 }
             });
-            self.post[..need_post].copy_from_slice(&partials[0]);
-            for p in &partials[1..] {
-                for (dst, &src) in self.post[..need_post].iter_mut().zip(p.iter()) {
+            self.post[..need_post].copy_from_slice(&self.partials[0][..need_post]);
+            for p in self.partials.iter().take(active_nt).skip(1) {
+                for (dst, &src) in self.post[..need_post].iter_mut().zip(p[..need_post].iter()) {
                     *dst += src;
                 }
             }
@@ -666,7 +687,7 @@ pub fn run_mpc_align(
         let mut seqs_flat: Vec<u8> = Vec::new();
         let mut seq_off: Vec<u64> = Vec::with_capacity(n);
         let mut seq_len: Vec<u32> = Vec::with_capacity(n);
-        for s in &unique {
+        for s in unique.iter().take(n) {
             seq_off.push(seqs_flat.len() as u64);
             seq_len.push(s.seq.len() as u32);
             seqs_flat.extend_from_slice(&s.seq);
@@ -723,8 +744,8 @@ pub fn run_mpc_align(
     let join_count = n - 1;
     let node_count = n + join_count;
     let mut prog: Vec<Option<AlignedGroup>> = Vec::with_capacity(node_count);
-    for i in 0..n {
-        prog.push(Some(AlignedGroup::single(i as u32, &unique[i].seq)));
+    for (i, u) in unique.iter().enumerate().take(n) {
+        prog.push(Some(AlignedGroup::single(i as u32, &u.seq)));
     }
     let mut scratch = AlignScratch::new();
     for k in 0..join_count {

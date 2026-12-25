@@ -1,6 +1,6 @@
 [package]
 name = "propka-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "LGPL-2.1-only"
 description = "Zero-Python native Rust implementation of PROPKA 3.5.1 protein pKa prediction"

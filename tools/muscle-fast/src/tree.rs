@@ -185,7 +185,7 @@ impl Tree {
         self.n1.len()
     }
     pub fn leaf_count(&self) -> usize {
-        (self.node_count() + 1) / 2
+        self.node_count().div_ceil(2)
     }
     pub fn root(&self) -> u32 {
         self.root
@@ -451,8 +451,7 @@ impl Tree {
         let mut lefts = vec![NULL; node_count];
         let mut rights = vec![NULL; node_count];
         let mut root = NULL;
-        for node in 0..node_count {
-            let p = parents[node];
+        for (node, &p) in parents.iter().enumerate().take(node_count) {
             if p == NULL {
                 assert_eq!(root, NULL);
                 root = node as u32;
@@ -485,7 +484,7 @@ impl Tree {
             }
         }
         let leaf_count = leaf_nodes.len();
-        assert_eq!(leaf_count, (node_count + 1) / 2);
+        assert_eq!(leaf_count, node_count.div_ceil(2));
         let mut t = Tree::with_nodes(node_count);
         for (i, &node) in leaf_nodes.iter().enumerate() {
             assert!(!labels[node].is_empty());
@@ -680,8 +679,7 @@ impl Tree {
         }
         let mut best = NULL;
         let mut best_diff = NULL;
-        for node in 0..self.node_count() {
-            let c = sizes[node];
+        for (node, &c) in sizes.iter().enumerate().take(self.node_count()) {
             let diff = c.abs_diff(target);
             if best == NULL || diff < best_diff {
                 best = node as u32;
@@ -793,7 +791,7 @@ pub fn fmt_g(x: f64) -> String {
             s.to_string()
         }
     };
-    if exp < P && exp >= -4 {
+    if (-4..P).contains(&exp) {
         strip(&format!("{:.*}", (P - 1 - exp) as usize, x))
     } else {
         let sign = if exp < 0 { '-' } else { '+' };

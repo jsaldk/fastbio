@@ -254,14 +254,42 @@ pub fn get_charge_profile(conf: &Conformation, grid: [f64; 3]) -> Vec<(f64, f64,
 
 pub fn get_pi(conf: &Conformation) -> (f64, f64) {
     const PRECISION: f64 = 1e-4;
-    let bisect = |unfolded: bool| -> f64 {
+    let n = conf.groups.len();
+    let mut q_vals: Vec<f64> = Vec::with_capacity(n);
+    let mut k_mod: Vec<f64> = Vec::with_capacity(n);
+    let mut k_pro: Vec<f64> = Vec::with_capacity(n);
+    let mut is_pos: Vec<bool> = Vec::with_capacity(n);
+
+    for g in &conf.groups {
+        if !g.titratable {
+            continue;
+        }
+        q_vals.push(g.charge);
+        k_mod.push(10.0_f64.powf(g.charge * g.model_pka));
+        k_pro.push(10.0_f64.powf(g.charge * g.pka_value));
+        is_pos.push(g.charge > 0.0);
+    }
+
+    let bisect = |ks: &[f64]| -> f64 {
         let mut min_v = 0.0_f64;
         let mut max_v = 14.0_f64;
         let mut ph = 7.0_f64;
         while max_v - min_v > PRECISION {
-            let (u, f) = calculate_charge(&conf.groups, ph);
-            let q = if unfolded { u } else { f };
-            if q > 0.0 {
+            let p_pos = 10.0_f64.powf(-ph);
+            let p_neg = 10.0_f64.powf(ph);
+            let mut q_sum = 0.0;
+            for i in 0..q_vals.len() {
+                let q = q_vals[i];
+                let f = if is_pos[i] { p_pos } else { p_neg };
+                let f_eff = if q.abs() == 1.0 {
+                    f
+                } else {
+                    10.0_f64.powf(-q * ph)
+                };
+                let r = ks[i] * f_eff;
+                q_sum += q * (r / (1.0 + r));
+            }
+            if q_sum > 0.0 {
                 min_v = ph;
             } else {
                 max_v = ph;
@@ -270,5 +298,5 @@ pub fn get_pi(conf: &Conformation) -> (f64, f64) {
         }
         ph
     };
-    (bisect(false), bisect(true))
+    (bisect(&k_pro), bisect(&k_mod))
 }

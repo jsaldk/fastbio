@@ -373,21 +373,19 @@ void MF_SUFFIX(cons_pair)(const mf_sparse_store_t *s, uint32_t X, uint32_t Y, fl
                 prow[ent[k].col] = ent[k].p * 2.0f;
         }
     }
-    for (uint32_t Z = 0; Z < N; ++Z) {
-        if (Z == X || Z == Y) continue;
+    for (uint32_t Z = 0; Z < X; ++Z) {
         const uint32_t lenZ = s->seq_len[Z];
-        if (Z < X) {
-            /* ZX (CSR: row=z, col=x) and ZY (CSR: row=z, col=y) */
-            uint64_t pzx = mf_pair_index(N, Z, X);
-            uint64_t pzy = mf_pair_index(N, Z, Y);
-            const uint32_t *ozx = s->offsets + s->row_off[pzx];
-            const mf_entry_t *ezx = s->entries + s->ent_off[pzx];
-            const uint32_t *ozy = s->offsets + s->row_off[pzy];
-            const mf_entry_t *ezy = s->entries + s->ent_off[pzy];
-            for (uint32_t z = 0; z < lenZ; ++z) {
-                uint32_t a0 = ozx[z], a1 = ozx[z + 1];
-                uint32_t b0 = ozy[z], b1 = ozy[z + 1];
-                if (a0 == a1 || b0 == b1) continue;
+        /* ZX (CSR: row=z, col=x) and ZY (CSR: row=z, col=y) */
+        uint64_t pzx = mf_pair_index(N, Z, X);
+        uint64_t pzy = mf_pair_index(N, Z, Y);
+        const uint32_t *ozx = s->offsets + s->row_off[pzx];
+        const mf_entry_t *ezx = s->entries + s->ent_off[pzx];
+        const uint32_t *ozy = s->offsets + s->row_off[pzy];
+        const mf_entry_t *ezy = s->entries + s->ent_off[pzy];
+        uint32_t a0 = ozx[0], b0 = ozy[0];
+        for (uint32_t z = 0; z < lenZ; ++z) {
+            uint32_t a1 = ozx[z + 1], b1 = ozy[z + 1];
+            if (a0 != a1 && b0 != b1) {
                 for (uint32_t a = a0; a < a1; ++a) {
                     float pxz = ezx[a].p;
                     float *prow = post + (uint64_t)ezx[a].col * LY;
@@ -395,17 +393,22 @@ void MF_SUFFIX(cons_pair)(const mf_sparse_store_t *s, uint32_t X, uint32_t Y, fl
                         prow[ezy[b].col] = MF_FMAF(pxz, ezy[b].p, prow[ezy[b].col]);
                 }
             }
-        } else if (Z < Y) {
-            /* XZ (CSR: row=x, col=z) and ZY (CSR: row=z, col=y) */
-            uint64_t pxz = mf_pair_index(N, X, Z);
-            uint64_t pzy = mf_pair_index(N, Z, Y);
-            const uint32_t *oxz = s->offsets + s->row_off[pxz];
-            const mf_entry_t *exz = s->entries + s->ent_off[pxz];
-            const uint32_t *ozy = s->offsets + s->row_off[pzy];
-            const mf_entry_t *ezy = s->entries + s->ent_off[pzy];
-            for (uint32_t x = 0; x < LX; ++x) {
-                uint32_t a0 = oxz[x], a1 = oxz[x + 1];
-                if (a0 == a1) continue;
+            a0 = a1;
+            b0 = b1;
+        }
+    }
+    for (uint32_t Z = X + 1; Z < Y; ++Z) {
+        /* XZ (CSR: row=x, col=z) and ZY (CSR: row=z, col=y) */
+        uint64_t pxz = mf_pair_index(N, X, Z);
+        uint64_t pzy = mf_pair_index(N, Z, Y);
+        const uint32_t *oxz = s->offsets + s->row_off[pxz];
+        const mf_entry_t *exz = s->entries + s->ent_off[pxz];
+        const uint32_t *ozy = s->offsets + s->row_off[pzy];
+        const mf_entry_t *ezy = s->entries + s->ent_off[pzy];
+        uint32_t a0 = oxz[0];
+        for (uint32_t x = 0; x < LX; ++x) {
+            uint32_t a1 = oxz[x + 1];
+            if (a0 != a1) {
                 float *prow = post + (uint64_t)x * LY;
                 for (uint32_t a = a0; a < a1; ++a) {
                     float p1 = exz[a].p;
@@ -415,17 +418,21 @@ void MF_SUFFIX(cons_pair)(const mf_sparse_store_t *s, uint32_t X, uint32_t Y, fl
                         prow[ezy[b].col] = MF_FMAF(p1, ezy[b].p, prow[ezy[b].col]);
                 }
             }
-        } else {
-            /* XZ (CSR: row=x, col=z) and YZ^T (CSC: row=z, col=y) */
-            uint64_t pxz = mf_pair_index(N, X, Z);
-            uint64_t pyz = mf_pair_index(N, Y, Z);
-            const uint32_t *oxz = s->offsets + s->row_off[pxz];
-            const mf_entry_t *exz = s->entries + s->ent_off[pxz];
-            const uint32_t *tyz = s->toffsets + s->trow_off[pyz];
-            const mf_entry_t *eyz = s->tentries + s->ent_off[pyz];
-            for (uint32_t x = 0; x < LX; ++x) {
-                uint32_t a0 = oxz[x], a1 = oxz[x + 1];
-                if (a0 == a1) continue;
+            a0 = a1;
+        }
+    }
+    for (uint32_t Z = Y + 1; Z < N; ++Z) {
+        /* XZ (CSR: row=x, col=z) and YZ^T (CSC: row=z, col=y) */
+        uint64_t pxz = mf_pair_index(N, X, Z);
+        uint64_t pyz = mf_pair_index(N, Y, Z);
+        const uint32_t *oxz = s->offsets + s->row_off[pxz];
+        const mf_entry_t *exz = s->entries + s->ent_off[pxz];
+        const uint32_t *tyz = s->toffsets + s->trow_off[pyz];
+        const mf_entry_t *eyz = s->tentries + s->ent_off[pyz];
+        uint32_t a0 = oxz[0];
+        for (uint32_t x = 0; x < LX; ++x) {
+            uint32_t a1 = oxz[x + 1];
+            if (a0 != a1) {
                 float *prow = post + (uint64_t)x * LY;
                 for (uint32_t a = a0; a < a1; ++a) {
                     float p1 = exz[a].p;
@@ -435,6 +442,7 @@ void MF_SUFFIX(cons_pair)(const mf_sparse_store_t *s, uint32_t X, uint32_t Y, fl
                         prow[eyz[b].col] = MF_FMAF(p1, eyz[b].p, prow[eyz[b].col]);
                 }
             }
+            a0 = a1;
         }
     }
     const uint32_t *off = s->offsets + s->row_off[pxy];

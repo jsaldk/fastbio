@@ -19,7 +19,7 @@ where
     if total == 0 {
         return;
     }
-    let nt = effective_threads(threads).min((total + chunk - 1) / chunk).max(1);
+    let nt = effective_threads(threads).min(total.div_ceil(chunk)).max(1);
     if nt <= 1 {
         f(0, total);
         return;
