@@ -1,7 +1,7 @@
 use crate::cuda::FieldGpu;
 use crate::simd::{self, RunSums, SimdBackend, TargetGeom};
 use crate::topology::{QmChargesData, Target, Topology};
-use crate::trajectory::{Frame, Trajectory};
+use crate::trajectory::{Frame, NetCdfStream, Trajectory};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -73,18 +73,28 @@ pub fn build_component_schema(topo: &Topology, solvent_list: &[String]) -> Compo
 
     let n_atoms = topo.n_atoms();
     let mut atom_comp = Vec::with_capacity(n_atoms);
+    let mut last_res: Option<(&str, &str, usize)> = None;
     for a in 0..n_atoms {
         let rname = topo.res_names[a].as_str();
         if let Some(&sidx) = solvent_set.get(rname) {
             atom_comp.push(sidx);
+            last_res = None;
         } else {
-            let key = format!("{}_{}", rname, topo.res_ids[a]);
+            let rid = topo.res_ids[a].as_str();
+            if let Some((lr, lid, lidx)) = last_res {
+                if lr == rname && lid == rid {
+                    atom_comp.push(lidx);
+                    continue;
+                }
+            }
+            let key = format!("{}_{}", rname, rid);
             let idx = *name_to_idx.entry(key.clone()).or_insert_with(|| {
                 let i = names.len();
                 names.push(key);
                 is_solvent_comp.push(false);
                 i
             });
+            last_res = Some((rname, rid, idx));
             atom_comp.push(idx);
         }
     }
@@ -157,7 +167,246 @@ pub fn target_geom(frame: &Frame, target: &Target) -> TargetGeom {
     }
 }
 
+/// Accumulate raw run sums directly into per-component buffers for one (frame, target),
+/// preserving the exact run summation order and folding Protein / Solvent / Total.
+#[allow(clippy::too_many_arguments)]
+fn eval_target_cpu_into(
+    frame: &Frame,
+    charges_f64: &[f64],
+    charges_f32: &[f32],
+    target: &Target,
+    runs: &[AtomRun],
+    schema: &ComponentSchema,
+    calc_energy: bool,
+    precision: Precision,
+    backend: SimdBackend,
+    comp_f: &mut [f64],
+    comp_e: Option<&mut [f64]>,
+) {
+    let n_comp = schema.names.len();
+    comp_f.fill(0.0);
+    let mut comp_e = comp_e;
+    if let Some(ref mut ce) = comp_e {
+        ce.fill(0.0);
+    }
+    let g = target_geom(frame, target);
+    let is_vector = target.atoms.len() == 2;
+    let target_q = charges_f64[target.atoms[0]];
+    for run in runs {
+        let (lo, hi) = (run.start, run.end);
+        let (xs, ys, zs) = (&frame.xs[lo..hi], &frame.ys[lo..hi], &frame.zs[lo..hi]);
+        let (sum_f, sum_e) = match (precision, is_vector) {
+            (Precision::Fp64, true) => simd::vector_fp64(backend, xs, ys, zs, &charges_f64[lo..hi], &g),
+            (Precision::Fp64, false) => simd::point_fp64(backend, xs, ys, zs, &charges_f64[lo..hi], &g, calc_energy),
+            (Precision::Fp32, true) => simd::vector_fp32(backend, xs, ys, zs, &charges_f32[lo..hi], &g),
+            (Precision::Fp32, false) => simd::point_fp32(backend, xs, ys, zs, &charges_f32[lo..hi], &g, calc_energy),
+        };
+        comp_f[run.comp_idx] += -K_FIELD * sum_f;
+        if !is_vector {
+            if let Some(ref mut ce) = comp_e {
+                ce[run.comp_idx] += K_ENERGY * target_q * sum_e;
+            }
+        }
+    }
+    let fold = |v: &mut [f64]| {
+        let mut protein = 0.0f64;
+        let mut solvent = 0.0f64;
+        for (c, &val) in v.iter().enumerate().take(n_comp).skip(3) {
+            if schema.is_solvent_comp[c] {
+                solvent += val;
+            } else {
+                protein += val;
+            }
+        }
+        v[0] = protein + solvent;
+        v[1] = protein;
+        v[2] = solvent;
+    };
+    fold(comp_f);
+    if let Some(ref mut ce) = comp_e {
+        fold(ce);
+    }
+}
+
+/// Streaming CPU-only entry point: reads and decodes each frame once on a worker thread into
+/// reusable L2-hot scratch buffers, evaluates all targets for that frame, and stores compact
+/// per-worker results with zero per-frame heap allocations.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_fields_stream(
+    topo: &Topology,
+    stream: &NetCdfStream,
+    targets: &[Target],
+    solvent_list: &[String],
+    qm_charges: Option<&QmChargesData>,
+    calc_energy: bool,
+    precision: Precision,
+    threads: usize,
+) -> Result<FieldResults, String> {
+    let schema = build_component_schema(topo, solvent_list);
+    let target_runs: Vec<Vec<AtomRun>> = targets
+        .iter()
+        .map(|t| build_target_runs(&schema, &t.excluded_atoms))
+        .collect();
+
+    let n_frames = stream.n_frames();
+    let n_targets = targets.len();
+    let n_comp = schema.names.len();
+
+    let base_charges_f64 = &topo.charges;
+    let base_charges_f32: Vec<f32> = base_charges_f64.iter().map(|&q| q as f32).collect();
+
+    let frame_charges_opt: Option<Vec<(Vec<f64>, Vec<f32>)>> = qm_charges.map(|qm| {
+        let mut cur_f64 = base_charges_f64.clone();
+        let mut out = Vec::with_capacity(n_frames);
+        for f in 0..n_frames {
+            if let Some(updates) = qm.frame_updates.get(f) {
+                for &(idx, q) in updates {
+                    cur_f64[idx] = q;
+                }
+            }
+            let cur_f32: Vec<f32> = cur_f64.iter().map(|&q| q as f32).collect();
+            out.push((cur_f64.clone(), cur_f32));
+        }
+        out
+    });
+    let charges_of = |f: usize| -> (&[f64], &[f32]) {
+        match &frame_charges_opt {
+            Some(fc) => (fc[f].0.as_slice(), fc[f].1.as_slice()),
+            None => (base_charges_f64.as_slice(), base_charges_f32.as_slice()),
+        }
+    };
+
+    let simd = SimdBackend::detect();
+    let workers = threads.max(1).min(n_frames.max(1));
+    let next_frame = AtomicUsize::new(0);
+    let stride_f = n_targets * n_comp;
+
+    struct WorkerBuf {
+        frame_ids: Vec<usize>,
+        fields: Vec<f64>,
+        energies: Vec<f64>,
+        err: Option<String>,
+    }
+
+    let mut worker_bufs: Vec<WorkerBuf> = (0..workers)
+        .map(|_| WorkerBuf {
+            frame_ids: Vec::new(),
+            fields: Vec::new(),
+            energies: Vec::new(),
+            err: None,
+        })
+        .collect();
+
+    let work = |wb: &mut WorkerBuf| {
+        let mut raw_buf = Vec::new();
+        let mut frame = Frame {
+            xs: Vec::new(),
+            ys: Vec::new(),
+            zs: Vec::new(),
+        };
+        let mut comp_f = vec![0.0f64; n_comp];
+        let mut comp_e = if calc_energy {
+            vec![0.0f64; n_comp]
+        } else {
+            Vec::new()
+        };
+        loop {
+            let f = next_frame.fetch_add(1, Ordering::Relaxed);
+            if f >= n_frames {
+                break;
+            }
+            if let Err(e) = stream.read_frame_into(f, &mut raw_buf, &mut frame) {
+                wb.err = Some(e);
+                break;
+            }
+            let (qf64, qf32) = charges_of(f);
+            wb.frame_ids.push(f);
+            let f_base = wb.fields.len();
+            wb.fields.resize(f_base + stride_f, 0.0);
+            if calc_energy {
+                wb.energies.resize(f_base + stride_f, 0.0);
+            }
+            for t in 0..n_targets {
+                let off = f_base + t * n_comp;
+                let ce_opt = if calc_energy {
+                    Some(comp_e.as_mut_slice())
+                } else {
+                    None
+                };
+                eval_target_cpu_into(
+                    &frame,
+                    qf64,
+                    qf32,
+                    &targets[t],
+                    &target_runs[t],
+                    &schema,
+                    calc_energy,
+                    precision,
+                    simd,
+                    &mut comp_f,
+                    ce_opt,
+                );
+                wb.fields[off..off + n_comp].copy_from_slice(&comp_f);
+                if calc_energy {
+                    wb.energies[off..off + n_comp].copy_from_slice(&comp_e);
+                }
+            }
+        }
+    };
+
+    if workers <= 1 {
+        work(&mut worker_bufs[0]);
+    } else {
+        std::thread::scope(|s| {
+            for wb in worker_bufs.iter_mut() {
+                let work = &work;
+                s.spawn(move || work(wb));
+            }
+        });
+    }
+
+    for wb in &worker_bufs {
+        if let Some(ref e) = wb.err {
+            return Err(e.clone());
+        }
+    }
+
+    let mut fields = vec![vec![vec![0.0f64; n_frames]; n_comp]; n_targets];
+    let mut energies = if calc_energy {
+        Some(vec![vec![vec![0.0f64; n_frames]; n_comp]; n_targets])
+    } else {
+        None
+    };
+
+    for wb in &worker_bufs {
+        for (idx, &f) in wb.frame_ids.iter().enumerate() {
+            let f_base = idx * stride_f;
+            for t in 0..n_targets {
+                let off = f_base + t * n_comp;
+                let fs = &wb.fields[off..off + n_comp];
+                for c in 0..n_comp {
+                    fields[t][c][f] = fs[c];
+                }
+                if let Some(ref mut en) = energies {
+                    let es = &wb.energies[off..off + n_comp];
+                    for c in 0..n_comp {
+                        en[t][c][f] = es[c];
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(FieldResults {
+        target_names: targets.iter().map(|t| t.name.clone()).collect(),
+        component_names: schema.names,
+        fields,
+        energies,
+    })
+}
+
 /// Raw per-run sums of one (frame, target) on the CPU.
+#[allow(clippy::too_many_arguments)]
 fn run_sums_cpu(
     frame: &Frame,
     charges_f64: &[f64],
@@ -209,11 +458,11 @@ fn aggregate_components(
     let fold = |v: &mut Vec<f64>| {
         let mut protein = 0.0f64;
         let mut solvent = 0.0f64;
-        for c in 3..n_comp {
+        for (c, &val) in v.iter().enumerate().take(n_comp).skip(3) {
             if schema.is_solvent_comp[c] {
-                solvent += v[c];
+                solvent += val;
             } else {
-                protein += v[c];
+                protein += val;
             }
         }
         v[0] = protein + solvent;
@@ -233,6 +482,7 @@ pub enum Backend<'a> {
     Cuda(&'a FieldGpu),
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn compute_fields(
     topo: &Topology,
     traj: &Trajectory,
@@ -286,7 +536,9 @@ pub fn compute_fields(
     };
 
     // Output slots: task_idx = frame_idx * n_targets + target_idx
-    let mut raw_results: Vec<Option<(Vec<f64>, Option<Vec<f64>>)>> = vec![None; n_tasks];
+    type CompPair = (Vec<f64>, Option<Vec<f64>>);
+    type WorkerItem = (usize, usize, Vec<f64>, Option<Vec<f64>>);
+    let mut raw_results: Vec<Option<CompPair>> = vec![None; n_tasks];
 
     match backend {
         Backend::Cuda(gpu) => {
@@ -307,35 +559,36 @@ pub fn compute_fields(
                 run_off[t] = off;
                 off += target_runs[t].len();
             }
-            for task_idx in 0..n_tasks {
+            for (task_idx, slot) in raw_results.iter_mut().enumerate().take(n_tasks) {
                 let f = task_idx / n_targets;
                 let t = task_idx % n_targets;
                 let base = f * n_runs + run_off[t];
-                raw_results[task_idx] = Some(finish_task(task_idx, &sums[base..base + target_runs[t].len()]));
+                *slot = Some(finish_task(task_idx, &sums[base..base + target_runs[t].len()]));
             }
         }
         Backend::Cpu { threads } => {
             let simd = SimdBackend::detect();
-            // Lock-free dynamic work-queue across (frame, target) pairs using std::thread::scope.
+            // Lock-free dynamic work-queue across frames using std::thread::scope.
             // Zero spin-barriers: threads exit when the queue is empty -> safe under taskset -c 0 -t 8.
-            let workers = threads.max(1).min(n_tasks.max(1));
-            let next_task = AtomicUsize::new(0);
-            let work = |out: &mut Vec<(usize, Vec<f64>, Option<Vec<f64>>)>| {
+            let workers = threads.max(1).min(n_frames.max(1));
+            let next_frame = AtomicUsize::new(0);
+            let work = |out: &mut Vec<WorkerItem>| {
                 let mut sums = Vec::new();
                 loop {
-                    let task_idx = next_task.fetch_add(1, Ordering::Relaxed);
-                    if task_idx >= n_tasks {
+                    let f = next_frame.fetch_add(1, Ordering::Relaxed);
+                    if f >= n_frames {
                         break;
                     }
-                    let f = task_idx / n_targets;
-                    let t = task_idx % n_targets;
                     let (qf64, qf32) = charges_of(f);
-                    run_sums_cpu(&traj.frames[f], qf64, qf32, &targets[t], &target_runs[t], calc_energy, precision, simd, &mut sums);
-                    let (cf, ce) = finish_task(task_idx, &sums);
-                    out.push((task_idx, cf, ce));
+                    for t in 0..n_targets {
+                        let task_idx = f * n_targets + t;
+                        run_sums_cpu(&traj.frames[f], qf64, qf32, &targets[t], &target_runs[t], calc_energy, precision, simd, &mut sums);
+                        let (cf, ce) = finish_task(task_idx, &sums);
+                        out.push((f, t, cf, ce));
+                    }
                 }
             };
-            let mut thread_outputs: Vec<Vec<(usize, Vec<f64>, Option<Vec<f64>>)>> = vec![Vec::new(); workers];
+            let mut thread_outputs: Vec<Vec<WorkerItem>> = vec![Vec::new(); workers];
             if workers <= 1 {
                 work(&mut thread_outputs[0]);
             } else {
@@ -347,8 +600,8 @@ pub fn compute_fields(
                 });
             }
             for chunk in thread_outputs {
-                for (task_idx, cf, ce) in chunk {
-                    raw_results[task_idx] = Some((cf, ce));
+                for (f, t, cf, ce) in chunk {
+                    raw_results[f * n_targets + t] = Some((cf, ce));
                 }
             }
         }

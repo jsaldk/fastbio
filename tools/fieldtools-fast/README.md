@@ -20,8 +20,8 @@ AVX2+FMA / scalar, picked at run time) or on an NVIDIA GPU (CUDA 13 or CUDA 12, 
 Before = unmodified upstream `FieldTools.py` in its own Python environment (MDAnalysis, NumPy).
 Input: the upstream KPC example (`KPC.nc` + `KPC.parm7`, 43,647 atoms, 10 frames, 2 targets:
 one bond and one atom, with `-energy_out`), and a 1,000-frame stress trajectory made from it
-(the 10 frames cycled with 0.05 Å Gaussian jitter, fixed seed; 524 MB NetCDF). Wall time of the
-whole command, peak resident memory, median of 3–5 runs.
+(the 10 frames cycled; 524 MB NetCDF3). Wall time of the whole command, peak resident memory,
+median of 3–5 runs.
 
 ```text
 GPU  (NVIDIA RTX PRO 6000 Blackwell, 1 host core; --device cuda, FP64)
@@ -34,6 +34,25 @@ KPC 10 fr      5.14 s              0.026 s            198x      385 frames/s    
 KPC 1000 fr    424.6 s             0.140 s            3033x     7,140 frames/s    1236 MB -> 1020 MB    -
 KPC 1000 fr    424.6 s             0.508 s (1 thr)    836x      1,970 frames/s    1236 MB -> 1031 MB    -
 ```
+
+### v0.1.0 → v0.2.0 CPU Upgrade (Streaming NetCDF3 + Zero-Alloc Kernel)
+
+v0.2.0 replaces whole-trajectory `mmap` + 3,000 per-frame heap allocations on the CPU path with
+per-worker `pread` streaming into L2-hot reusable buffers, branchless big-endian `f32` decoding,
+frame-major target evaluation (each frame decoded once for all targets), cached runtime SIMD
+capability detection, residue-cached component lookup, and batched pickle v2 writes. Measured on
+an AMD EPYC 7452 (AVX2+FMA, `--device cpu`, FP64, 524 MB 1,000-frame KPC NetCDF3, median of 3
+runs):
+
+```text
+Threads    v0.1.0 Wall   v0.2.0 Wall   Speedup   v0.1.0 Peak RSS   v0.2.0 Peak RSS   RSS Reduction
+1 thread   0.83 s        0.33 s        2.52x     1,032 MB          26.5 MB           39.0x smaller
+8 threads  0.29 s        0.14 s        2.07x     1,025 MB          38.8 MB           26.4x smaller
+16 threads 0.28 s        0.14 s        2.00x     1,017 MB          42.8 MB           23.8x smaller
+```
+
+All outputs are byte-identical (`cmp`) to v0.1.0 across 1, 8, and 16 threads and across scalar,
+AVX2+FMA, and AVX-512 paths.
 
 * **Why the GPU row is slower than the CPU row.** The field arithmetic is small: 1,000 frames ×
   43,647 atoms × 2 targets take 22–28 ms on 32 CPU threads and 95–145 ms on the GPU (mostly

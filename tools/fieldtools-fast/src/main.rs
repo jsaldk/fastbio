@@ -6,14 +6,14 @@ mod topology;
 mod trajectory;
 
 use cuda::FieldGpu;
-use kernel::{compute_fields, Backend, Precision};
+use kernel::{compute_fields, compute_fields_stream, Backend, Precision};
 use output::{write_results, OutputFormat};
 use std::env;
 use std::path::PathBuf;
 use std::process;
 use std::time::Instant;
 use topology::Topology;
-use trajectory::Trajectory;
+use trajectory::{NetCdfStream, Trajectory};
 
 fn print_usage() {
     println!("|------------------------------------------------------------------------------------------------------------|");
@@ -321,20 +321,6 @@ fn main() {
         None
     };
 
-    let traj = Trajectory::load(&cli.nc, keep_mask.as_deref(), cli.threads).unwrap_or_else(|e| {
-        eprintln!("Trajectory error: {}", e);
-        process::exit(1);
-    });
-
-    if traj.n_atoms != topo.n_atoms() {
-        eprintln!(
-            "Error! Trajectory atom count ({}) != Topology atom count ({})",
-            traj.n_atoms,
-            topo.n_atoms()
-        );
-        process::exit(1);
-    }
-
     let targets = topo
         .parse_targets(&cli.target, cli.exclude_atoms.as_deref())
         .unwrap_or_else(|e| {
@@ -378,56 +364,67 @@ fn main() {
         None => None,
     };
 
-    let t_compute = Instant::now();
-    let mut results = None;
-    if let (true, Some((g, init_s))) = (want_gpu, gpu.as_ref()) {
-        match compute_fields(
+    let use_cpu_stream = !(want_gpu && gpu.is_some());
+    let stream_opt = if use_cpu_stream {
+        NetCdfStream::open(&cli.nc, keep_mask.as_deref()).unwrap_or_else(|e| {
+            eprintln!("Trajectory error: {}", e);
+            process::exit(1);
+        })
+    } else {
+        None
+    };
+
+    let (results, n_frames, compute_s) = if let Some(ref stream) = stream_opt {
+        if stream.n_atoms() != topo.n_atoms() {
+            eprintln!(
+                "Error! Trajectory atom count ({}) != Topology atom count ({})",
+                stream.n_atoms(),
+                topo.n_atoms()
+            );
+            process::exit(1);
+        }
+        if cli.verbose {
+            eprintln!(
+                "fieldtools-fast: device cpu ({}, {} threads)",
+                simd::SimdBackend::detect().name(),
+                cli.threads
+            );
+        }
+        let t_compute = Instant::now();
+        let res = compute_fields_stream(
             &topo,
-            &traj,
+            stream,
             &targets,
             &cli.solvent,
             qm_data.as_ref(),
             cli.energy_out.is_some(),
             cli.precision,
-            Backend::Cuda(g),
-        ) {
-            Ok(r) => {
-                if cli.verbose {
-                    eprintln!(
-                        "fieldtools-fast: device cuda ({}, {} SMs, {:.0} GiB, {}) init {:.3}s, GPU {:.3} ms, device buffers {:.1} MiB",
-                        g.name,
-                        g.sm_count,
-                        g.total_mem as f64 / (1u64 << 30) as f64,
-                        g.lib,
-                        init_s,
-                        g.last_ms.get(),
-                        g.last_device_bytes() as f64 / 1048576.0
-                    );
-                }
-                results = Some(r);
-            }
-            Err(e) if cli.device == Device::Cuda => {
-                eprintln!("Error! CUDA field computation failed: {}", e);
-                process::exit(1);
-            }
-            Err(e) => {
-                if cli.verbose {
-                    eprintln!("fieldtools-fast: CUDA failed ({}), falling back to CPU", e);
-                }
-            }
+            cli.threads,
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("Error! {}", e);
+            process::exit(1);
+        });
+        (res, stream.n_frames(), t_compute.elapsed().as_secs_f64())
+    } else {
+        let traj = Trajectory::load(&cli.nc, keep_mask.as_deref(), cli.threads).unwrap_or_else(|e| {
+            eprintln!("Trajectory error: {}", e);
+            process::exit(1);
+        });
+
+        if traj.n_atoms != topo.n_atoms() {
+            eprintln!(
+                "Error! Trajectory atom count ({}) != Topology atom count ({})",
+                traj.n_atoms,
+                topo.n_atoms()
+            );
+            process::exit(1);
         }
-    }
-    let results = match results {
-        Some(r) => r,
-        None => {
-            if cli.verbose {
-                eprintln!(
-                    "fieldtools-fast: device cpu ({}, {} threads)",
-                    simd::SimdBackend::detect().name(),
-                    cli.threads
-                );
-            }
-            compute_fields(
+
+        let t_compute = Instant::now();
+        let mut results = None;
+        if let (true, Some((g, init_s))) = (want_gpu, gpu.as_ref()) {
+            match compute_fields(
                 &topo,
                 &traj,
                 &targets,
@@ -435,15 +432,62 @@ fn main() {
                 qm_data.as_ref(),
                 cli.energy_out.is_some(),
                 cli.precision,
-                Backend::Cpu { threads: cli.threads },
-            )
-            .unwrap_or_else(|e| {
-                eprintln!("Error! {}", e);
-                process::exit(1);
-            })
+                Backend::Cuda(g),
+            ) {
+                Ok(r) => {
+                    if cli.verbose {
+                        eprintln!(
+                            "fieldtools-fast: device cuda ({}, {} SMs, {:.0} GiB, {}) init {:.3}s, GPU {:.3} ms, device buffers {:.1} MiB",
+                            g.name,
+                            g.sm_count,
+                            g.total_mem as f64 / (1u64 << 30) as f64,
+                            g.lib,
+                            init_s,
+                            g.last_ms.get(),
+                            g.last_device_bytes() as f64 / 1048576.0
+                        );
+                    }
+                    results = Some(r);
+                }
+                Err(e) if cli.device == Device::Cuda => {
+                    eprintln!("Error! CUDA field computation failed: {}", e);
+                    process::exit(1);
+                }
+                Err(e) => {
+                    if cli.verbose {
+                        eprintln!("fieldtools-fast: CUDA failed ({}), falling back to CPU", e);
+                    }
+                }
+            }
         }
+        let res = match results {
+            Some(r) => r,
+            None => {
+                if cli.verbose {
+                    eprintln!(
+                        "fieldtools-fast: device cpu ({}, {} threads)",
+                        simd::SimdBackend::detect().name(),
+                        cli.threads
+                    );
+                }
+                compute_fields(
+                    &topo,
+                    &traj,
+                    &targets,
+                    &cli.solvent,
+                    qm_data.as_ref(),
+                    cli.energy_out.is_some(),
+                    cli.precision,
+                    Backend::Cpu { threads: cli.threads },
+                )
+                .unwrap_or_else(|e| {
+                    eprintln!("Error! {}", e);
+                    process::exit(1);
+                })
+            }
+        };
+        (res, traj.frames.len(), t_compute.elapsed().as_secs_f64())
     };
-    let compute_s = t_compute.elapsed().as_secs_f64();
     drop(gpu);
     write_results(
         &cli.out,
@@ -474,7 +518,7 @@ fn main() {
     if cli.verbose {
         eprintln!(
             "fieldtools-fast: {} frames, {} atoms, {} targets, {} components; fields {:.3} ms, done in {:.3} ms",
-            traj.frames.len(),
+            n_frames,
             topo.n_atoms(),
             targets.len(),
             results.component_names.len(),
@@ -499,7 +543,7 @@ mod tests {
         // For vector target (atom 0 -> atom 1): Center = (1, 0, 0), VEC = (1, 0, 0).
         // Distance from Center to Atom 2 = 1 Bohr along +x.
         // Field at Center from +1e at +1 Bohr along +x points in -x, so projection onto +x = -5140.0 MV/cm.
-        let bohr = 0.529177249_f32;
+        let bohr = 0.529_177_25_f32;
         let topo = Topology {
             atom_names: vec!["A1".into(), "A2".into(), "S1".into()],
             res_names: vec!["LIG".into(), "LIG".into(), "ASP".into()],

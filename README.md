@@ -260,7 +260,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-198-3033x.svg" alt="198-3033x"><br><sub>vs Python (32 thr)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-198-3033x.svg" alt="198-3033x"><br><sub>vs Python (32 thr) · v0.2.0: 2.52× (1t, −39× RSS) · 2.07× (8t, −26× RSS) vs v0.1.0</sub></td>
       <td><sub>5.14s / 425s → <b>0.026s / 0.140s</b></sub></td>
       <td><sub>105M / 1.2G → <b>18M / 1.0G</b> RAM</sub></td>
       <td><sub>max_abs 3.2e-12 (TIP4P FP64)</sub></td>

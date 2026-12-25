@@ -161,6 +161,7 @@ impl FieldGpu {
 
     /// Raw sums for every (frame, run): result[f * runs.len() + r]. `runs` lists every target's
     /// runs in target order as `(target index, run)`; `geoms[f * n_targets + t]`.
+    #[allow(clippy::too_many_arguments)]
     pub fn run_sums(
         &self,
         traj: &Trajectory,

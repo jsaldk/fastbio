@@ -13,6 +13,8 @@
 //! The scalar code is the specification (`f64::mul_add` is a correctly rounded FMA); the SIMD
 //! paths are faster encodings of it and are checked against it bit for bit in the tests.
 
+use std::sync::atomic::{AtomicU8, Ordering};
+
 /// Raw sums for one run. Point target: `(sum q / r^2, sum q / r)` (second is 0 without energy).
 /// Vector target: `(sum q (d . v) / r^3, 0)`.
 pub type RunSums = (f64, f64);
@@ -24,19 +26,34 @@ pub enum SimdBackend {
     Scalar,
 }
 
+static SIMD_CAPS_CACHE: AtomicU8 = AtomicU8::new(0);
+
 impl SimdBackend {
     pub fn detect() -> SimdBackend {
+        match SIMD_CAPS_CACHE.load(Ordering::Relaxed) {
+            1 => return SimdBackend::Scalar,
+            2 => return SimdBackend::Avx2Fma,
+            3 => return SimdBackend::Avx512,
+            _ => {}
+        }
+        #[allow(unused_mut)]
+        let mut backend = SimdBackend::Scalar;
         #[cfg(target_arch = "x86_64")]
         {
             let avx2 = std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
             if avx2 && std::arch::is_x86_feature_detected!("avx512f") {
-                return SimdBackend::Avx512;
-            }
-            if avx2 {
-                return SimdBackend::Avx2Fma;
+                backend = SimdBackend::Avx512;
+            } else if avx2 {
+                backend = SimdBackend::Avx2Fma;
             }
         }
-        SimdBackend::Scalar
+        let code = match backend {
+            SimdBackend::Scalar => 1,
+            SimdBackend::Avx2Fma => 2,
+            SimdBackend::Avx512 => 3,
+        };
+        SIMD_CAPS_CACHE.store(code, Ordering::Relaxed);
+        backend
     }
 
     pub fn name(self) -> &'static str {
@@ -401,6 +418,7 @@ mod x86 {
 // Unfused tails shared by the SIMD paths (identical to the scalar reference tails).
 
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn finish_point_fp64(xs: &[f32], ys: &[f32], zs: &[f32], qs: &[f64], g: &TargetGeom, energy: bool, nb: usize, mut sf: f64, mut se: f64) -> RunSums {
     for i in nb..xs.len() {
         let dx = (xs[i] as f64) - g.tx;
@@ -430,6 +448,7 @@ fn finish_vector_fp64(xs: &[f32], ys: &[f32], zs: &[f32], qs: &[f64], g: &Target
 }
 
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn finish_point_fp32(xs: &[f32], ys: &[f32], zs: &[f32], qs: &[f32], g: &TargetGeom, energy: bool, nb: usize, mut sf: f64, mut se: f64) -> RunSums {
     let (tx, ty, tz) = (g.tx as f32, g.ty as f32, g.tz as f32);
     for i in nb..xs.len() {
@@ -505,8 +524,9 @@ pub fn vector_fp32(b: SimdBackend, xs: &[f32], ys: &[f32], zs: &[f32], qs: &[f32
 mod tests {
     use super::*;
 
+    type Fixture = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f64>, Vec<f32>);
     /// Deterministic pseudo-random run with realistic coordinates and charges.
-    fn run(n: usize, seed: u64) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f64>, Vec<f32>) {
+    fn run(n: usize, seed: u64) -> Fixture {
         let mut s = seed;
         let mut next = || {
             s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);

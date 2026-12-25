@@ -5,9 +5,434 @@ use std::path::Path;
 extern "C" {
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     fn munmap(addr: *mut u8, len: usize) -> i32;
+    fn pread(fd: i32, buf: *mut u8, count: usize, off: i64) -> isize;
 }
 const PROT_READ: i32 = 1;
 const MAP_PRIVATE: i32 = 2;
+
+fn pread_exact(fd: i32, buf: &mut [u8], mut offset: u64) -> Result<(), String> {
+    let mut done = 0usize;
+    while done < buf.len() {
+        let n = unsafe {
+            pread(
+                fd,
+                buf[done..].as_mut_ptr(),
+                buf.len() - done,
+                offset as i64,
+            )
+        };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("pread failed at offset {}: {}", offset, err));
+        }
+        if n == 0 {
+            return Err(format!(
+                "Unexpected EOF reading trajectory at offset {} (got {}/{})",
+                offset,
+                done,
+                buf.len()
+            ));
+        }
+        done += n as usize;
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+struct NetCdfMeta {
+    n_frames: usize,
+    orig_n_atoms: usize,
+    kept_atoms: usize,
+    begin: usize,
+    stride: usize,
+    frame_bytes: usize,
+    is_f32: bool,
+}
+
+fn parse_netcdf3_header(
+    data: &[u8],
+    file_len: usize,
+    keep_mask: Option<&[bool]>,
+) -> Result<NetCdfMeta, String> {
+    if data.len() < 8 {
+        return Err("NetCDF3 file too short".to_string());
+    }
+    let is_64bit = match &data[0..4] {
+        b"CDF\x01" => false,
+        b"CDF\x02" => true,
+        _ => return Err("Not a NetCDF3 file".to_string()),
+    };
+
+    let mut pos = 4usize;
+    let read_u32 = |pos: &mut usize| -> Result<u32, String> {
+        if *pos + 4 > data.len() {
+            return Err("Unexpected EOF in NetCDF3 header".to_string());
+        }
+        let v = u32::from_be_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]]);
+        *pos += 4;
+        Ok(v)
+    };
+    let read_u64 = |pos: &mut usize| -> Result<u64, String> {
+        if *pos + 8 > data.len() {
+            return Err("Unexpected EOF in NetCDF3 header (u64)".to_string());
+        }
+        let v = u64::from_be_bytes([
+            data[*pos],
+            data[*pos + 1],
+            data[*pos + 2],
+            data[*pos + 3],
+            data[*pos + 4],
+            data[*pos + 5],
+            data[*pos + 6],
+            data[*pos + 7],
+        ]);
+        *pos += 8;
+        Ok(v)
+    };
+    let read_string = |pos: &mut usize| -> Result<String, String> {
+        let len = read_u32(pos)? as usize;
+        let padded = (len + 3) & !3;
+        if *pos + padded > data.len() {
+            return Err("Unexpected EOF reading NetCDF3 string".to_string());
+        }
+        let s = std::str::from_utf8(&data[*pos..*pos + len])
+            .unwrap_or("")
+            .to_string();
+        *pos += padded;
+        Ok(s)
+    };
+    let nc_type_size = |nc_type: u32| -> Result<usize, String> {
+        match nc_type {
+            1 | 2 => Ok(1), // BYTE, CHAR
+            3 => Ok(2),     // SHORT
+            4 | 5 => Ok(4), // INT, FLOAT
+            6 => Ok(8),     // DOUBLE
+            _ => Err(format!("Unknown NetCDF3 type {}", nc_type)),
+        }
+    };
+    let skip_att_list = |pos: &mut usize| -> Result<(), String> {
+        let tag = read_u32(pos)?;
+        let count = read_u32(pos)?;
+        if tag == 0 && count == 0 {
+            return Ok(());
+        }
+        if tag != 12 {
+            return Err(format!("Expected NC_ATTRIBUTE (12), got {}", tag));
+        }
+        for _ in 0..count {
+            let _name = read_string(pos)?;
+            let nc_type = read_u32(pos)?;
+            let nelems = read_u32(pos)? as usize;
+            let elem_sz = nc_type_size(nc_type)?;
+            let nbytes = nelems * elem_sz;
+            let padded = (nbytes + 3) & !3;
+            if *pos + padded > data.len() {
+                return Err("Unexpected EOF skipping NetCDF3 attribute".to_string());
+            }
+            *pos += padded;
+        }
+        Ok(())
+    };
+
+    let numrecs = read_u32(&mut pos)?;
+
+    let dim_tag = read_u32(&mut pos)?;
+    let dim_count = read_u32(&mut pos)?;
+    let mut dims: Vec<(String, usize)> = Vec::new();
+    let mut unlim_dim_idx: Option<usize> = None;
+    if dim_tag == 10 {
+        for i in 0..dim_count as usize {
+            let name = read_string(&mut pos)?;
+            let len = read_u32(&mut pos)? as usize;
+            if len == 0 {
+                unlim_dim_idx = Some(i);
+            }
+            dims.push((name, len));
+        }
+    } else if !(dim_tag == 0 && dim_count == 0) {
+        return Err(format!("Expected NC_DIMENSION (10), got {}", dim_tag));
+    }
+
+    skip_att_list(&mut pos)?;
+
+    let var_tag = read_u32(&mut pos)?;
+    let var_count = read_u32(&mut pos)?;
+    if var_tag != 11 {
+        return Err(format!("Expected NC_VARIABLE (11), got {}", var_tag));
+    }
+
+    struct NcVar {
+        name: String,
+        dim_ids: Vec<usize>,
+        nc_type: u32,
+        vsize: usize,
+        begin: usize,
+        is_record: bool,
+    }
+    let mut vars = Vec::with_capacity(var_count as usize);
+    let mut recsize: usize = 0;
+
+    for _ in 0..var_count {
+        let name = read_string(&mut pos)?;
+        let ndims = read_u32(&mut pos)? as usize;
+        let mut dim_ids = Vec::with_capacity(ndims);
+        for _ in 0..ndims {
+            dim_ids.push(read_u32(&mut pos)? as usize);
+        }
+        skip_att_list(&mut pos)?;
+        let nc_type = read_u32(&mut pos)?;
+        let vsize = read_u32(&mut pos)? as usize;
+        let begin = if is_64bit {
+            read_u64(&mut pos)? as usize
+        } else {
+            read_u32(&mut pos)? as usize
+        };
+        let is_record = !dim_ids.is_empty() && Some(dim_ids[0]) == unlim_dim_idx;
+        if is_record {
+            let padded_vsize = (vsize + 3) & !3;
+            recsize += padded_vsize;
+        }
+        vars.push(NcVar {
+            name,
+            dim_ids,
+            nc_type,
+            vsize,
+            begin,
+            is_record,
+        });
+    }
+
+    let coord_var = vars
+        .iter()
+        .find(|v| v.name == "coordinates")
+        .ok_or_else(|| "NetCDF3 file has no 'coordinates' variable".to_string())?;
+
+    if coord_var.dim_ids.len() != 3 {
+        return Err(format!(
+            "Expected 3D 'coordinates' variable (frame, atom, spatial), got {}D",
+            coord_var.dim_ids.len()
+        ));
+    }
+
+    let n_frames = if coord_var.is_record {
+        if numrecs == u32::MAX {
+            if recsize == 0 || file_len <= coord_var.begin {
+                0
+            } else {
+                (file_len - coord_var.begin) / recsize
+            }
+        } else {
+            numrecs as usize
+        }
+    } else {
+        dims[coord_var.dim_ids[0]].1
+    };
+    let orig_n_atoms = dims[coord_var.dim_ids[1]].1;
+    let spatial = dims[coord_var.dim_ids[2]].1;
+    if spatial != 3 {
+        return Err(format!("Expected spatial=3 in NetCDF3, got {}", spatial));
+    }
+    if coord_var.nc_type != 5 && coord_var.nc_type != 6 {
+        return Err(format!(
+            "Unsupported NetCDF3 coordinates type {} (expected float=5 or double=6)",
+            coord_var.nc_type
+        ));
+    }
+
+    let elem_sz = if coord_var.nc_type == 5 { 4 } else { 8 };
+    let stride = if coord_var.is_record {
+        recsize
+    } else {
+        orig_n_atoms * 3 * elem_sz
+    };
+
+    let kept_atoms = match keep_mask {
+        Some(m) => {
+            if m.len() != orig_n_atoms {
+                return Err(format!(
+                    "TIP4P mask length {} != NetCDF3 atom count {}",
+                    m.len(),
+                    orig_n_atoms
+                ));
+            }
+            m.iter().filter(|&&b| b).count()
+        }
+        None => orig_n_atoms,
+    };
+
+    let frame_bytes = orig_n_atoms * 3 * elem_sz;
+    for f in 0..n_frames {
+        let base = coord_var.begin + f * stride;
+        if base + frame_bytes > file_len {
+            return Err(format!(
+                "NetCDF3 truncated at frame {} (need {}, file len {})",
+                f,
+                base + frame_bytes,
+                file_len
+            ));
+        }
+    }
+
+    let _ = coord_var.vsize;
+    Ok(NetCdfMeta {
+        n_frames,
+        orig_n_atoms,
+        kept_atoms,
+        begin: coord_var.begin,
+        stride,
+        frame_bytes,
+        is_f32: coord_var.nc_type == 5,
+    })
+}
+
+#[inline]
+fn decode_netcdf3_frame_into(
+    slice: &[u8],
+    orig_n_atoms: usize,
+    kept_atoms: usize,
+    is_f32: bool,
+    keep_mask: Option<&[bool]>,
+    frame: &mut Frame,
+) {
+    if is_f32 && keep_mask.is_none() {
+        frame.xs.resize(kept_atoms, 0.0);
+        frame.ys.resize(kept_atoms, 0.0);
+        frame.zs.resize(kept_atoms, 0.0);
+        for (((x, y), z), c) in frame
+            .xs
+            .iter_mut()
+            .zip(frame.ys.iter_mut())
+            .zip(frame.zs.iter_mut())
+            .zip(slice.chunks_exact(12))
+        {
+            *x = f32::from_be_bytes([c[0], c[1], c[2], c[3]]);
+            *y = f32::from_be_bytes([c[4], c[5], c[6], c[7]]);
+            *z = f32::from_be_bytes([c[8], c[9], c[10], c[11]]);
+        }
+        return;
+    }
+
+    frame.xs.clear();
+    frame.ys.clear();
+    frame.zs.clear();
+    frame.xs.reserve(kept_atoms);
+    frame.ys.reserve(kept_atoms);
+    frame.zs.reserve(kept_atoms);
+
+    if is_f32 {
+        for (a, c) in slice.chunks_exact(12).enumerate().take(orig_n_atoms) {
+            if let Some(m) = keep_mask {
+                if !m[a] {
+                    continue;
+                }
+            }
+            frame.xs.push(f32::from_be_bytes([c[0], c[1], c[2], c[3]]));
+            frame.ys.push(f32::from_be_bytes([c[4], c[5], c[6], c[7]]));
+            frame.zs.push(f32::from_be_bytes([c[8], c[9], c[10], c[11]]));
+        }
+    } else {
+        for (a, c) in slice.chunks_exact(24).enumerate().take(orig_n_atoms) {
+            if let Some(m) = keep_mask {
+                if !m[a] {
+                    continue;
+                }
+            }
+            frame
+                .xs
+                .push(f64::from_be_bytes(c[0..8].try_into().unwrap()) as f32);
+            frame
+                .ys
+                .push(f64::from_be_bytes(c[8..16].try_into().unwrap()) as f32);
+            frame
+                .zs
+                .push(f64::from_be_bytes(c[16..24].try_into().unwrap()) as f32);
+        }
+    }
+}
+
+/// Streaming NetCDF3 reader backed by `pread` into per-worker scratch buffers.
+/// Keeps peak RSS proportional to `threads * frame_bytes` instead of full trajectory size.
+pub struct NetCdfStream {
+    file: File,
+    meta: NetCdfMeta,
+    keep_mask: Option<Vec<bool>>,
+}
+
+impl NetCdfStream {
+    /// Open `path` as a streaming NetCDF3 reader; returns `Ok(None)` for non-NetCDF3 files.
+    pub fn open(path: &Path, keep_mask: Option<&[bool]>) -> Result<Option<Self>, String> {
+        let file = File::open(path)
+            .map_err(|e| format!("Failed to open trajectory {}: {}", path.display(), e))?;
+        let file_len = file
+            .metadata()
+            .map_err(|e| format!("Failed to stat trajectory {}: {}", path.display(), e))?
+            .len() as usize;
+        if file_len < 8 {
+            return Ok(None);
+        }
+        let mut magic = [0u8; 4];
+        pread_exact(file.as_raw_fd(), &mut magic, 0)?;
+        if &magic != b"CDF\x01" && &magic != b"CDF\x02" {
+            return Ok(None);
+        }
+
+        let mut hdr_len = file_len.min(64 * 1024);
+        let meta = loop {
+            let mut hdr = vec![0u8; hdr_len];
+            pread_exact(file.as_raw_fd(), &mut hdr, 0)?;
+            match parse_netcdf3_header(&hdr, file_len, keep_mask) {
+                Ok(m) => break m,
+                Err(e) if hdr_len < file_len && e.contains("Unexpected EOF") => {
+                    hdr_len = (hdr_len * 4).min(file_len);
+                }
+                Err(e) => return Err(e),
+            }
+        };
+
+        Ok(Some(NetCdfStream {
+            file,
+            meta,
+            keep_mask: keep_mask.map(|m| m.to_vec()),
+        }))
+    }
+
+    pub fn n_frames(&self) -> usize {
+        self.meta.n_frames
+    }
+
+    pub fn n_atoms(&self) -> usize {
+        self.meta.kept_atoms
+    }
+
+    pub fn read_frame_into(
+        &self,
+        f: usize,
+        raw_buf: &mut Vec<u8>,
+        frame: &mut Frame,
+    ) -> Result<(), String> {
+        if raw_buf.len() < self.meta.frame_bytes {
+            raw_buf.resize(self.meta.frame_bytes, 0);
+        }
+        let offset = (self.meta.begin + f * self.meta.stride) as u64;
+        pread_exact(
+            self.file.as_raw_fd(),
+            &mut raw_buf[..self.meta.frame_bytes],
+            offset,
+        )?;
+        decode_netcdf3_frame_into(
+            &raw_buf[..self.meta.frame_bytes],
+            self.meta.orig_n_atoms,
+            self.meta.kept_atoms,
+            self.meta.is_f32,
+            self.keep_mask.as_deref(),
+            frame,
+        );
+        Ok(())
+    }
+}
 
 /// Read-only memory map of a whole file (no copy of multi-GB trajectories into the heap).
 struct Mapped {
@@ -56,7 +481,7 @@ fn parallel_frames(n: usize, threads: usize, decode: &(dyn Fn(usize) -> Frame + 
     if threads <= 1 || n < 4 {
         return (0..n).map(decode).collect();
     }
-    let chunk = (n + threads - 1) / threads;
+    let chunk = n.div_ceil(threads);
     let mut parts: Vec<Vec<Frame>> = Vec::new();
     std::thread::scope(|s| {
         let hs: Vec<_> = (0..n)
@@ -109,265 +534,29 @@ impl Trajectory {
 
     /// Pure-Rust NetCDF3 Classic (CDF\x01) and 64-bit Offset (CDF\x02) reader for Amber trajectories.
     fn parse_netcdf3(data: &[u8], keep_mask: Option<&[bool]>, threads: usize) -> Result<Self, String> {
-        if data.len() < 8 {
-            return Err("NetCDF3 file too short".to_string());
-        }
-        let is_64bit = match &data[0..4] {
-            b"CDF\x01" => false,
-            b"CDF\x02" => true,
-            _ => return Err("Not a NetCDF3 file".to_string()),
-        };
-
-        let mut pos = 4usize;
-        let read_u32 = |pos: &mut usize| -> Result<u32, String> {
-            if *pos + 4 > data.len() {
-                return Err("Unexpected EOF in NetCDF3 header".to_string());
-            }
-            let v = u32::from_be_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]]);
-            *pos += 4;
-            Ok(v)
-        };
-        let read_u64 = |pos: &mut usize| -> Result<u64, String> {
-            if *pos + 8 > data.len() {
-                return Err("Unexpected EOF in NetCDF3 header (u64)".to_string());
-            }
-            let v = u64::from_be_bytes([
-                data[*pos],
-                data[*pos + 1],
-                data[*pos + 2],
-                data[*pos + 3],
-                data[*pos + 4],
-                data[*pos + 5],
-                data[*pos + 6],
-                data[*pos + 7],
-            ]);
-            *pos += 8;
-            Ok(v)
-        };
-        let read_string = |pos: &mut usize| -> Result<String, String> {
-            let len = read_u32(pos)? as usize;
-            let padded = (len + 3) & !3;
-            if *pos + padded > data.len() {
-                return Err("Unexpected EOF reading NetCDF3 string".to_string());
-            }
-            let s = std::str::from_utf8(&data[*pos..*pos + len])
-                .unwrap_or("")
-                .to_string();
-            *pos += padded;
-            Ok(s)
-        };
-        let nc_type_size = |nc_type: u32| -> Result<usize, String> {
-            match nc_type {
-                1 | 2 => Ok(1), // BYTE, CHAR
-                3 => Ok(2),     // SHORT
-                4 | 5 => Ok(4), // INT, FLOAT
-                6 => Ok(8),     // DOUBLE
-                _ => Err(format!("Unknown NetCDF3 type {}", nc_type)),
-            }
-        };
-        let skip_att_list = |pos: &mut usize| -> Result<(), String> {
-            let tag = read_u32(pos)?;
-            let count = read_u32(pos)?;
-            if tag == 0 && count == 0 {
-                return Ok(());
-            }
-            if tag != 12 {
-                return Err(format!("Expected NC_ATTRIBUTE (12), got {}", tag));
-            }
-            for _ in 0..count {
-                let _name = read_string(pos)?;
-                let nc_type = read_u32(pos)?;
-                let nelems = read_u32(pos)? as usize;
-                let elem_sz = nc_type_size(nc_type)?;
-                let nbytes = nelems * elem_sz;
-                let padded = (nbytes + 3) & !3;
-                if *pos + padded > data.len() {
-                    return Err("Unexpected EOF skipping NetCDF3 attribute".to_string());
-                }
-                *pos += padded;
-            }
-            Ok(())
-        };
-
-        let numrecs = read_u32(&mut pos)?;
-
-        // dim_list
-        let dim_tag = read_u32(&mut pos)?;
-        let dim_count = read_u32(&mut pos)?;
-        let mut dims: Vec<(String, usize)> = Vec::new();
-        let mut unlim_dim_idx: Option<usize> = None;
-        if dim_tag == 10 {
-            for i in 0..dim_count as usize {
-                let name = read_string(&mut pos)?;
-                let len = read_u32(&mut pos)? as usize;
-                if len == 0 {
-                    unlim_dim_idx = Some(i);
-                }
-                dims.push((name, len));
-            }
-        } else if !(dim_tag == 0 && dim_count == 0) {
-            return Err(format!("Expected NC_DIMENSION (10), got {}", dim_tag));
-        }
-
-        // gatt_list
-        skip_att_list(&mut pos)?;
-
-        // var_list
-        let var_tag = read_u32(&mut pos)?;
-        let var_count = read_u32(&mut pos)?;
-        if var_tag != 11 {
-            return Err(format!("Expected NC_VARIABLE (11), got {}", var_tag));
-        }
-
-        struct NcVar {
-            name: String,
-            dim_ids: Vec<usize>,
-            nc_type: u32,
-            vsize: usize,
-            begin: usize,
-            is_record: bool,
-        }
-        let mut vars = Vec::with_capacity(var_count as usize);
-        let mut recsize: usize = 0;
-
-        for _ in 0..var_count {
-            let name = read_string(&mut pos)?;
-            let ndims = read_u32(&mut pos)? as usize;
-            let mut dim_ids = Vec::with_capacity(ndims);
-            for _ in 0..ndims {
-                dim_ids.push(read_u32(&mut pos)? as usize);
-            }
-            skip_att_list(&mut pos)?;
-            let nc_type = read_u32(&mut pos)?;
-            let vsize = read_u32(&mut pos)? as usize;
-            let begin = if is_64bit {
-                read_u64(&mut pos)? as usize
-            } else {
-                read_u32(&mut pos)? as usize
-            };
-            let is_record = !dim_ids.is_empty() && Some(dim_ids[0]) == unlim_dim_idx;
-            if is_record {
-                // NetCDF3 pads each record variable's vsize to a multiple of 4 bytes (unless only 1 record var of byte/char/short)
-                let padded_vsize = (vsize + 3) & !3;
-                recsize += padded_vsize;
-            }
-            vars.push(NcVar {
-                name,
-                dim_ids,
-                nc_type,
-                vsize,
-                begin,
-                is_record,
-            });
-        }
-
-        let coord_var = vars
-            .iter()
-            .find(|v| v.name == "coordinates")
-            .ok_or_else(|| "NetCDF3 file has no 'coordinates' variable".to_string())?;
-
-        if coord_var.dim_ids.len() != 3 {
-            return Err(format!(
-                "Expected 3D 'coordinates' variable (frame, atom, spatial), got {}D",
-                coord_var.dim_ids.len()
-            ));
-        }
-
-        let n_frames = if coord_var.is_record {
-            if numrecs == u32::MAX {
-                if recsize == 0 || data.len() <= coord_var.begin {
-                    0
-                } else {
-                    (data.len() - coord_var.begin) / recsize
-                }
-            } else {
-                numrecs as usize
-            }
-        } else {
-            dims[coord_var.dim_ids[0]].1
-        };
-        let orig_n_atoms = dims[coord_var.dim_ids[1]].1;
-        let spatial = dims[coord_var.dim_ids[2]].1;
-        if spatial != 3 {
-            return Err(format!("Expected spatial=3 in NetCDF3, got {}", spatial));
-        }
-        if coord_var.nc_type != 5 && coord_var.nc_type != 6 {
-            return Err(format!(
-                "Unsupported NetCDF3 coordinates type {} (expected float=5 or double=6)",
-                coord_var.nc_type
-            ));
-        }
-
-        let stride = if coord_var.is_record {
-            recsize
-        } else {
-            let elem_sz = if coord_var.nc_type == 5 { 4 } else { 8 };
-            orig_n_atoms * 3 * elem_sz
-        };
-
-        let kept_atoms = match keep_mask {
-            Some(m) => {
-                if m.len() != orig_n_atoms {
-                    return Err(format!(
-                        "TIP4P mask length {} != NetCDF3 atom count {}",
-                        m.len(),
-                        orig_n_atoms
-                    ));
-                }
-                m.iter().filter(|&&b| b).count()
-            }
-            None => orig_n_atoms,
-        };
-
-        let elem_sz = if coord_var.nc_type == 5 { 4 } else { 8 };
-        let frame_bytes = orig_n_atoms * 3 * elem_sz;
-        for f in 0..n_frames {
-            let base = coord_var.begin + f * stride;
-            if base + frame_bytes > data.len() {
-                return Err(format!(
-                    "NetCDF3 truncated at frame {} (need {}, file len {})",
-                    f,
-                    base + frame_bytes,
-                    data.len()
-                ));
-            }
-        }
-        let is_f32 = coord_var.nc_type == 5;
-        let begin = coord_var.begin;
+        let meta = parse_netcdf3_header(data, data.len(), keep_mask)?;
         let decode = |f: usize| -> Frame {
-            let base = begin + f * stride;
-            let slice = &data[base..base + frame_bytes];
-            let mut xs = Vec::with_capacity(kept_atoms);
-            let mut ys = Vec::with_capacity(kept_atoms);
-            let mut zs = Vec::with_capacity(kept_atoms);
-            for a in 0..orig_n_atoms {
-                if let Some(m) = keep_mask {
-                    if !m[a] {
-                        continue;
-                    }
-                }
-                if is_f32 {
-                    // Big-endian f32
-                    let c: &[u8; 12] = slice[a * 12..a * 12 + 12].try_into().unwrap();
-                    xs.push(f32::from_be_bytes([c[0], c[1], c[2], c[3]]));
-                    ys.push(f32::from_be_bytes([c[4], c[5], c[6], c[7]]));
-                    zs.push(f32::from_be_bytes([c[8], c[9], c[10], c[11]]));
-                } else {
-                    // Big-endian f64 -> f32
-                    let off = a * 24;
-                    xs.push(f64::from_be_bytes(slice[off..off + 8].try_into().unwrap()) as f32);
-                    ys.push(f64::from_be_bytes(slice[off + 8..off + 16].try_into().unwrap()) as f32);
-                    zs.push(f64::from_be_bytes(slice[off + 16..off + 24].try_into().unwrap()) as f32);
-                }
-            }
-            Frame { xs, ys, zs }
+            let base = meta.begin + f * meta.stride;
+            let slice = &data[base..base + meta.frame_bytes];
+            let mut frame = Frame {
+                xs: Vec::new(),
+                ys: Vec::new(),
+                zs: Vec::new(),
+            };
+            decode_netcdf3_frame_into(
+                slice,
+                meta.orig_n_atoms,
+                meta.kept_atoms,
+                meta.is_f32,
+                keep_mask,
+                &mut frame,
+            );
+            frame
         };
-        let frames = parallel_frames(n_frames, threads, &decode);
-
-        let _ = coord_var.vsize;
+        let frames = parallel_frames(meta.n_frames, threads, &decode);
         Ok(Trajectory {
             frames,
-            n_atoms: kept_atoms,
+            n_atoms: meta.kept_atoms,
         })
     }
 

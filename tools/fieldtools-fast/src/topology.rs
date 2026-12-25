@@ -40,15 +40,12 @@ impl Topology {
             Self::parse_pqr(&content)
         } else if ext == "pdb" || ext == "ent" {
             Self::parse_pdb(&content)
+        } else if content.starts_with("%VERSION") || content.starts_with("%FLAG") || content.contains("%FLAG") {
+            Self::parse_prmtop(&content)
+        } else if content.lines().take(200).any(|l| l.starts_with("ATOM  ") || l.starts_with("HETATM")) {
+            Self::parse_pdb(&content)
         } else {
-            // Default: Amber prmtop / parm7 / top
-            if content.contains("%FLAG") {
-                Self::parse_prmtop(&content)
-            } else if content.lines().any(|l| l.starts_with("ATOM  ") || l.starts_with("HETATM")) {
-                Self::parse_pdb(&content)
-            } else {
-                Self::parse_prmtop(&content)
-            }
+            Self::parse_prmtop(&content)
         }
     }
 
@@ -329,8 +326,8 @@ impl Topology {
         let mut new_res_names = Vec::with_capacity(n);
         let mut new_res_ids = Vec::with_capacity(n);
         let mut new_charges = Vec::with_capacity(n);
-        for i in 0..n {
-            if keep[i] {
+        for (i, &k) in keep.iter().enumerate().take(n) {
+            if k {
                 new_names.push(std::mem::take(&mut self.atom_names[i]));
                 new_res_names.push(std::mem::take(&mut self.res_names[i]));
                 new_res_ids.push(std::mem::take(&mut self.res_ids[i]));
@@ -445,9 +442,9 @@ impl Topology {
                 }
             } else {
                 // Default: exclude full residue of first target atom
-                for a in 0..n_atoms {
+                for (a, ex) in excluded.iter_mut().enumerate().take(n_atoms) {
                     if self.res_ids[a] == first_resid {
-                        excluded[a] = true;
+                        *ex = true;
                     }
                 }
             }

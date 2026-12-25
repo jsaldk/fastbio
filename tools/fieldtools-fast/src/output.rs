@@ -72,34 +72,41 @@ fn write_pickle_v2<W: Write>(
     // PROTO 2
     w.write_all(&[0x80, 0x02])?;
     // EMPTY_DICT
-    w.write_all(&[b'}'])?;
+    w.write_all(b"}")?;
 
     for (ti, tname) in target_names.iter().enumerate() {
         write_pickle_unicode(w, tname)?;
         // EMPTY_DICT (inner dict)
-        w.write_all(&[b'}'])?;
+        w.write_all(b"}")?;
 
         for (ci, cname) in component_names.iter().enumerate() {
             write_pickle_unicode(w, cname)?;
             // EMPTY_LIST + MARK + BINFLOAT* + APPENDS
-            w.write_all(&[b']', b'('])?;
-            for &val in &data[ti][ci] {
-                w.write_all(&[b'G'])?;
-                w.write_all(&val.to_be_bytes())?;
+            w.write_all(b"](")?;
+            let vals = &data[ti][ci];
+            let mut buf = [0u8; 9 * 64];
+            for chunk in vals.chunks(64) {
+                let mut pos = 0;
+                for &val in chunk {
+                    buf[pos] = b'G';
+                    buf[pos + 1..pos + 9].copy_from_slice(&val.to_be_bytes());
+                    pos += 9;
+                }
+                w.write_all(&buf[..pos])?;
             }
-            w.write_all(&[b'e', b's'])?; // APPENDS, SETITEM
+            w.write_all(b"es")?; // APPENDS, SETITEM
         }
-        w.write_all(&[b's'])?; // SETITEM on outer dict
+        w.write_all(b"s")?; // SETITEM on outer dict
     }
 
     // STOP
-    w.write_all(&[b'.'])
+    w.write_all(b".")
 }
 
 #[inline]
 fn write_pickle_unicode<W: Write>(w: &mut W, s: &str) -> std::io::Result<()> {
     let bytes = s.as_bytes();
-    w.write_all(&[b'X'])?; // BINUNICODE (4-byte little-endian length + UTF-8 bytes)
+    w.write_all(b"X")?; // BINUNICODE (4-byte little-endian length + UTF-8 bytes)
     w.write_all(&(bytes.len() as u32).to_le_bytes())?;
     w.write_all(bytes)
 }
@@ -115,7 +122,7 @@ fn write_json<W: Write>(
         if ti > 0 {
             w.write_all(b",\n")?;
         }
-        write!(w, "  {:?}: {{\n", tname)?;
+        writeln!(w, "  {:?}: {{", tname)?;
         for (ci, cname) in component_names.iter().enumerate() {
             if ci > 0 {
                 w.write_all(b",\n")?;
