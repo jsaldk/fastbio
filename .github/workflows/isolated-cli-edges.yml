@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 714c6b7bdc17e6c319b7ad5dedf387b65c686c47
+          ref: 94a33c2be559f37b1ca5f62b0e2ccaa4723a7eba
           sparse-checkout: |
             tools/fastgz
             tools/seqtk-fast
