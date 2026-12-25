@@ -17,6 +17,10 @@ import json
 import os
 import sys
 
+if os.getenv("SLOW"):
+    import time
+    time.sleep(2)
+
 args = sys.argv[1:]
 assert args[0] == "query"
 def val(flag):
@@ -28,6 +32,12 @@ else:
     rows = [line.split("\t") for line in Path(val("-q")).read_text().splitlines()]
 with open("calls", "a") as log:
     print(json.dumps([len(rows), int(val("-t")), val("-i")]), file=log)
+if os.getenv("EXTRA_DUP"):
+    (Path(rows[0][2]).parent / "two").write_bytes(b"unexpected")
+if os.getenv("NEW_DIR"):
+    Path("result").mkdir()
+if os.getenv("FAIL_LATE") and len(Path("calls").read_text().splitlines()) > 1:
+    raise SystemExit(4)
 for i, (src, token, dest) in enumerate(rows):
     if os.getenv("FAIL") and i:
         raise SystemExit(4)
@@ -104,6 +114,65 @@ class OfflineBatch(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse((self.root / "result").exists())
                 self.assertEqual(result.stdout, "")
+
+    def test_duplicate_destination_cannot_hide_unrequested_native_output(self):
+        result = self.invoke("--out-dir", "result", EXTRA_DUP="1")
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.root / "result").exists())
+        self.assertEqual(result.stdout, "")
+
+    def test_new_destination_during_processing_is_preserved(self):
+        result = self.invoke("--out-dir", "result", NEW_DIR="1")
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list((self.root / "result").iterdir()), [])
+        self.assertEqual(result.stdout, "")
+
+    def test_chunking_keeps_global_order_and_reuses_distant_duplicate(self):
+        self.manifest.write_text("b\tzero\ta\nb\t1\tb\nb\t2\tc\nb\t3\td\n"
+                                 "b\t4\te\nb\t1\tf\nb\tzero\tg\n")
+        result = self.invoke("--batch-size", "2", "--out-dir", "result")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual((summary["submitted"], summary["launches"]), (5, 3))
+        self.assertEqual([n for n, _, _ in self.calls()], [2, 2, 1])
+        out = self.root / "result"
+        self.assertEqual((out / "f").read_bytes(), b"b|1|header")
+        self.assertEqual((out / "g").read_bytes(), b"")
+
+    def test_chunked_benchmark_preserves_native_control(self):
+        result = self.invoke("--batch-size", "2", "--benchmark", "1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(summary["submitted_per_round"],
+                         {"single": 5, "native": 5, "coalesced": 4})
+        self.assertEqual(summary["launches_per_round"],
+                         {"single": 5, "native": 3, "coalesced": 2})
+        self.assertEqual([n for n, _, _ in self.calls()], [1]*5 + [2, 2, 1] + [2, 2])
+
+    def test_late_failure_never_publishes_earlier_chunks(self):
+        result = self.invoke("--batch-size", "2", "--out-dir", "result", FAIL_LATE="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(self.calls()), 2)
+        self.assertFalse((self.root / "result").exists())
+        self.assertEqual(result.stdout, "")
+
+    def test_timeout_removes_staging(self):
+        before = set(self.root.iterdir())
+        for action in (("--out-dir", "result"), ("--benchmark", "1", "--scratch", ".")):
+            with self.subTest(action=action):
+                result = self.invoke("--timeout", "0.1", *action, SLOW="1")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("timed out", result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(set(self.root.iterdir()), before)
+
+    def test_invalid_limits_before_launch(self):
+        for arg, value in (("--threads", "-1"), ("--batch-size", "-1"),
+                           ("--timeout", "0"), ("--timeout", "nan"), ("--timeout", "inf")):
+            with self.subTest(arg=arg, value=value):
+                result = self.invoke(arg, value, "--out-dir", "result")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((self.root / "calls").exists())
 
     def test_invalid_manifest_rejected_before_launch(self):
         for bad in ("", "b\ttoken\n", "b\ttoken\t../escape\n", "b\ttoken\t/a\n",
