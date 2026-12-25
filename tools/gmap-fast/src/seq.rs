@@ -7,50 +7,92 @@ pub struct SeqRecord {
     pub qual: Vec<u8>,
 }
 
-#[inline]
+const CANON_LUT: [u8; 256] = {
+    let mut t = [b'N'; 256];
+    t[b'A' as usize] = b'A';
+    t[b'a' as usize] = b'A';
+    t[b'C' as usize] = b'C';
+    t[b'c' as usize] = b'C';
+    t[b'G' as usize] = b'G';
+    t[b'g' as usize] = b'G';
+    t[b'T' as usize] = b'T';
+    t[b't' as usize] = b'T';
+    t[b'U' as usize] = b'T';
+    t[b'u' as usize] = b'T';
+    t
+};
+
+const REVCOMP_LUT: [u8; 256] = {
+    let mut t = [b'N'; 256];
+    t[b'A' as usize] = b'T';
+    t[b'a' as usize] = b'T';
+    t[b'C' as usize] = b'G';
+    t[b'c' as usize] = b'G';
+    t[b'G' as usize] = b'C';
+    t[b'g' as usize] = b'C';
+    t[b'T' as usize] = b'A';
+    t[b't' as usize] = b'A';
+    t[b'U' as usize] = b'A';
+    t[b'u' as usize] = b'A';
+    t
+};
+
+const BASE_2BIT_LUT: [u8; 256] = {
+    let mut t = [0xFFu8; 256];
+    t[b'A' as usize] = 0;
+    t[b'a' as usize] = 0;
+    t[b'C' as usize] = 1;
+    t[b'c' as usize] = 1;
+    t[b'G' as usize] = 2;
+    t[b'g' as usize] = 2;
+    t[b'T' as usize] = 3;
+    t[b't' as usize] = 3;
+    t[b'U' as usize] = 3;
+    t[b'u' as usize] = 3;
+    t
+};
+
+#[allow(dead_code)]
+#[inline(always)]
 pub fn canon_base(b: u8) -> u8 {
-    match b {
-        b'A' | b'a' => b'A',
-        b'C' | b'c' => b'C',
-        b'G' | b'g' => b'G',
-        b'T' | b't' | b'U' | b'u' => b'T',
-        _ => b'N',
-    }
+    CANON_LUT[b as usize]
+}
+
+#[inline(always)]
+pub fn revcomp_base(b: u8) -> u8 {
+    REVCOMP_LUT[b as usize]
 }
 
 #[inline]
-pub fn revcomp_base(b: u8) -> u8 {
-    match b {
-        b'A' | b'a' => b'T',
-        b'C' | b'c' => b'G',
-        b'G' | b'g' => b'C',
-        b'T' | b't' | b'U' | b'u' => b'A',
-        _ => b'N',
+pub fn revcomp_into(seq: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(seq.len());
+    for &b in seq.iter().rev() {
+        out.push(REVCOMP_LUT[b as usize]);
     }
 }
 
+#[allow(dead_code)]
 pub fn revcomp(seq: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(seq.len());
-    for &b in seq.iter().rev() {
-        out.push(revcomp_base(b));
-    }
+    revcomp_into(seq, &mut out);
     out
 }
 
-pub fn rev_qual(qual: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(qual.len());
-    out.extend(qual.iter().rev().copied());
-    out
-}
-
+#[allow(dead_code)]
+#[inline(always)]
 pub fn base_to_2bit(b: u8) -> Option<u32> {
-    match b {
-        b'A' | b'a' => Some(0),
-        b'C' | b'c' => Some(1),
-        b'G' | b'g' => Some(2),
-        b'T' | b't' | b'U' | b'u' => Some(3),
-        _ => None,
+    let v = BASE_2BIT_LUT[b as usize];
+    if v < 4 {
+        Some(v as u32)
+    } else {
+        None
     }
+}
+
+#[inline(always)]
+pub fn base_to_2bit_u8(b: u8) -> u8 {
+    BASE_2BIT_LUT[b as usize]
 }
 
 fn parse_header_name(line: &str) -> String {
@@ -81,8 +123,8 @@ impl<R: Read> SeqReader<R> {
             return Ok(None);
         }
 
-        let header = if let Some(h) = self.pending_header.take() {
-            h
+        let (is_fastq, name) = if let Some(h) = self.pending_header.take() {
+            (h.starts_with('@'), parse_header_name(&h))
         } else {
             loop {
                 self.line.clear();
@@ -93,25 +135,23 @@ impl<R: Read> SeqReader<R> {
                 }
                 let trimmed = self.line.trim();
                 if !trimmed.is_empty() {
-                    break self.line.clone();
+                    break (trimmed.starts_with('@'), parse_header_name(trimmed));
                 }
             }
         };
 
-        if header.starts_with('@') {
-            let name = parse_header_name(&header);
+        if is_fastq {
             self.line.clear();
             let n = self.reader.read_line(&mut self.line)?;
             if n == 0 {
                 self.eof = true;
                 return Ok(None);
             }
-            let seq: Vec<u8> = self
-                .line
-                .trim_end()
-                .bytes()
-                .map(canon_base)
-                .collect();
+            let seq_bytes = self.line.trim_end().as_bytes();
+            let mut seq = Vec::with_capacity(seq_bytes.len());
+            for &b in seq_bytes {
+                seq.push(CANON_LUT[b as usize]);
+            }
             self.line.clear();
             let _ = self.reader.read_line(&mut self.line)?; // '+'
             self.line.clear();
@@ -125,7 +165,6 @@ impl<R: Read> SeqReader<R> {
         }
 
         // FASTA
-        let name = parse_header_name(&header);
         let mut seq = Vec::with_capacity(512);
         loop {
             self.line.clear();
@@ -135,12 +174,13 @@ impl<R: Read> SeqReader<R> {
                 break;
             }
             if self.line.starts_with('>') || self.line.starts_with('@') {
-                self.pending_header = Some(self.line.clone());
+                self.pending_header = Some(std::mem::take(&mut self.line));
+                self.line.reserve(256);
                 break;
             }
             for b in self.line.trim_end().bytes() {
                 if !b.is_ascii_whitespace() {
-                    seq.push(canon_base(b));
+                    seq.push(CANON_LUT[b as usize]);
                 }
             }
         }

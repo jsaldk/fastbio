@@ -1349,8 +1349,8 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/gmap-fast/README.md">gmap-fast</a></b><br><sub>GMAP / GSNAP 2019-09-12 · <a href="http://research-pub.gene.com/gmap/">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/bti310">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-1-2-19-8x.svg" alt="1.2-19.8x"><br><sub>19.8× 1t / 5.0× 16t <code>gmap</code> · 6.73× <code>build</code> · 99.8% SE / 99.4% PE</sub></td>
-      <td><sub>13.36s → <b>0.67s</b> (1t) · 1.23s → <b>0.25s</b> (16t)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-1-2-19-8x.svg" alt="1.2-19.8x"><br><sub>41.6× 1t / 16.4× 16t <code>gmap</code> · v0.3.0: 3.25× <code>gmap</code> 16t / 1.77× <code>gsnap</code> SE vs v0.2.0</sub></td>
+      <td><sub>14.99s → <b>0.36s</b> (1t) · 1.31s → <b>0.08s</b> (16t)</sub></td>
       <td><sub>448M → <b>226M</b> RAM (0 VRAM)</sub></td>
       <td><sub>gmap jF1=99.74% · gsnap jF1=97.83% (1 FP)</sub></td>
     </tr>

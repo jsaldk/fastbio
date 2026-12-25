@@ -422,14 +422,16 @@ pub fn find_best_splice_split(
 /// Refine a junction between two exons represented by their genome diagonal offsets:
 ///   - left exon diagonal `d_left = r_pos - q_pos`
 ///   - right exon diagonal `d_right = r_pos - q_pos`
-/// Searches query split coordinates `[q_lo, q_hi]` (inclusive).
-pub fn refine_exon_junction(
+///     Searches query split coordinates `[q_lo, q_hi]` (inclusive).
+pub fn refine_exon_junction_buf(
     genome: &[u8],
     q: &[u8],
     d_left: usize,
     d_right: usize,
     q_lo: usize,
     q_hi: usize,
+    pref: &mut Vec<u32>,
+    suff: &mut Vec<u32>,
 ) -> Option<SpliceChoice> {
     if q_lo >= q_hi || q_hi > q.len() || d_right <= d_left {
         return None;
@@ -440,14 +442,18 @@ pub fn refine_exon_junction(
     if d_left + w_end > genome.len() || d_right + w_end > genome.len() {
         return None;
     }
+    if pref.len() < w_len + 1 {
+        pref.resize(w_len + 1, 0);
+    }
+    if suff.len() < w_len + 1 {
+        suff.resize(w_len + 1, 0);
+    }
     let mut best: Option<SpliceChoice> = None;
-    let mut pref = vec![0u32; w_len + 1];
-    let mut suff = vec![0u32; w_len + 1];
     let qw = &q[w_start..w_end];
     let lw = &genome[d_left + w_start..d_left + w_end];
     let rw = &genome[d_right + w_start..d_right + w_end];
-    prefix_matches(qw, lw, &mut pref);
-    suffix_matches(qw, rw, &mut suff);
+    prefix_matches(qw, lw, &mut pref[..=w_len]);
+    suffix_matches(qw, rw, &mut suff[..=w_len]);
 
     for rel in 0..=w_len {
         let lm = pref[rel];

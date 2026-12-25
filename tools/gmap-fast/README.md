@@ -6,32 +6,46 @@ Clean-room pure Rust (zero external crate dependencies) + C11 runtime-dispatched
 
 - **License:** MIT (clean-room; zero upstream GPL/C code copied).
 - **Default mode:** Pure CPU (`--device cpu --simd auto`), `0 MiB` VRAM, `0` `libcuda` hits in `LD_DEBUG=libs`.
-- **Dynamic libraries (`ldd`):** `libc.so.6`, `libm.so.6`, `libgcc_s.so.1` only (CUDA `.so` shims: `libc.so.6` only via pure C Driver API).
-- **AVX-512 safety:** Strictly unaligned loads/stores (`_mm512_loadu_*` / `_mm512_maskz_loadu_epi8`); verified `0` aligned ZMM memory ops in `objdump`.
+- **Dynamic libraries (`ldd`):** `libc.so.6`, `libgcc_s.so.1` only (CUDA `.so` shims: `libc.so.6` only via pure C Driver API).
+- **AVX-512 safety:** Strictly unaligned user-buffer loads/stores (`_mm512_loadu_*` / `_mm512_maskz_loadu_epi8`); zero aligned ZMM memory ops on user buffers.
 
 ## Benchmarks (Matched Whole-Command Wall Time)
 
 Benchmark fixture: 6 chromosomes (6 Mb total), 300 multi-exon genes (3–6 exons, introns 100–4,000 bp; canonical `GT-AG` 90%, `GC-AG` 7%, `AT-AC` 3%, `+`/`-` strands), 2,000 cDNAs (0.2% noise), 50,000 single-end 150 bp RNA-seq reads (50% junction-spanning, 0.2% noise), and 50,000 paired-end 150 bp pairs (100,000 reads total).
 
-CPU host: AMD EPYC 7452 (AVX2). GPU host: NVIDIA A40 (`sm_86`, host CPU AVX2). Baseline: stock GMAP/GSNAP (`2019-09-12`).
+CPU host: AMD EPYC 7452 (AVX2). Baseline: stock GMAP/GSNAP (`2019-09-12`).
 
 ```text
-Workload                        Mode       Speedup  Wall Before -> After  RSS Before -> After   Accuracy / Parity
-------------------------------  ---------  -------  --------------------  --------------------  -----------------------------------------
-gmap_build (6 Mb, k=15)         CPU        6.73x    6.950s -> 1.033s      337.0 MB -> 268.0 MB  Self-contained GMF1 index
-gmap 2k cDNAs (-f samse)        CPU 1t     19.84x   13.361s -> 0.674s     199.0 MB -> 226.0 MB  map 100.00%, coord 100.00%, jF1 99.74% (stock 99.74%)
-gmap 2k cDNAs (-f samse)        CPU 16t    5.00x    1.231s -> 0.246s      441.4 MB -> 226.0 MB  map 100.00%, coord 100.00%, jF1 99.74% (stock 99.74%)
-gsnap 50k SE (-A sam -N 1)      CPU 1t     2.55x    7.320s -> 2.874s      191.0 MB -> 226.0 MB  map 99.82%, coord 98.19% (stock 79.54%), jF1 97.83% (stock 63.89%)
-gsnap 50k SE (-A sam -N 1)      CPU 16t    1.62x    0.922s -> 0.570s      199.0 MB -> 226.0 MB  jPrec 99.99% (1 FP), jRec 95.77%, 1t==16t SHA-256 exact
-gsnap 50k PE (-A sam -N 1)      CPU 16t    1.16x    1.218s -> 1.048s      206.0 MB -> 229.0 MB  map 99.72%, proper 99.44% (stock 100.00%)
+Workload                     Threads  v0.2.0   v0.3.0   Stock    vs v0.2.0  vs Stock  RSS v0.3.0 (vs Stock)
+---------------------------  -------  -------  -------  -------  ---------  --------  ---------------------
+gmap 2k cDNAs (-f samse)     1t       0.48s    0.36s    14.99s   1.33x      41.6x     228 MB (206 MB)
+gmap 2k cDNAs (-f samse)     8t       0.27s    0.09s    2.05s    3.00x      22.8x     223 MB (377 MB)
+gmap 2k cDNAs (-f samse)     16t      0.26s    0.08s    1.31s    3.25x      16.4x     219 MB (499 MB)
+gsnap 50k SE (-A sam -N 1)   1t       2.80s    1.94s    6.11s    1.44x      3.15x     231 MB (191 MB)
+gsnap 50k SE (-A sam -N 1)   8t       0.68s    0.44s    1.42s    1.55x      3.23x     229 MB (195 MB)
+gsnap 50k SE (-A sam -N 1)   16t      0.53s    0.30s    0.87s    1.77x      2.90x     223 MB (195 MB)
+gsnap 50k PE (-A sam -N 1)   1t       5.06s    4.81s    9.64s    1.05x      2.00x     239 MB (191 MB)
+gsnap 50k PE (-A sam -N 1)   8t       1.10s    0.81s    1.93s    1.36x      2.38x     245 MB (198 MB)
+gsnap 50k PE (-A sam -N 1)   16t      0.77s    0.53s    1.18s    1.45x      2.23x     235 MB (207 MB)
 ```
+
+`gmap_build` (6 Mb, k=15) produces bit-identical `GMF1` index files to `v0.2.0` (`bfa33feaefe584e5...`).
+
+## Changes in v0.3.0
+
+- **Zero-copy `mmap` hash table loading** (`PROT_READ | MAP_PRIVATE`) for `ht_keys` and `ht_meta` (87% of `GMF1` index size), with unaligned-safe reads and full backwards compatibility with `v0.2.0` `.gmf` indices. Cuts index load latency from `0.19s` to near-zero and speeds up `gmap-fast` 16t by **3.25x** (`0.26s -> 0.08s`).
+- **Eliminated redundant spliced alignment pass** in `gsnap-fast`: caches grouped diagonals per strand from pass 1 so overhang rescue executes directly on cached diagonals instead of re-collecting seeds, re-sorting diagonals, and re-running 1-intron/2-intron chaining.
+- **Zero-allocation scratch reuse & SAM formatting:** per-thread reusable `GsnapScratch` / `GmapScratch` buffers, direct-to-output CIGAR/SEQ/QUAL formatting (no per-read `String` or `revcomp` allocations), and `16384`-read CPU chunks (`4096` for `gmap`) to reduce thread barrier overhead.
+- **O(N) stable 10-bit LSD radix sort** in `gmap_build-fast`, 256-byte LUTs for base canonicalization/revcomp/2-bit encoding, SIMD `count_mismatches` in spliced hit evaluation, integer `leading_zeros` log2 in `gmap` chaining, and fast all-match/all-mismatch branches in AVX2/AVX-512 prefix/suffix match kernels.
+- **Strict parity:** `9/9` bit-exact SAM parity vs `v0.2.0` (excluding `@PG` version header line), bit-exact `1t == 8t == 16t` determinism across all workloads, and bit-exact `.gmf` index output.
 
 ## Parity & Determinism
 
-- `1t == 16t`: **bit-exact** (`75d329e4358006d0...`).
+- `v0.3.0 == v0.2.0` (excluding `@PG` header line): **9/9 bit-exact** across `gmap`/`gsnap SE`/`gsnap PE` at `1t`, `8t`, `16t`.
+- `1t == 8t == 16t`: **bit-exact** across all 3 workloads.
+- `GMF1` index (`gmap_build-fast v0.3.0 == v0.2.0`): **bit-exact** (`bfa33feaefe584e5...`).
 - `--simd auto == avx2 == scalar`: **bit-exact**.
-- CPU == CUDA 13 == CUDA 12 (SE smoke via pure C Driver API): **bit-exact**.
-- Oversubscription (`taskset -c 0 ... -t 8`): completes in `2.867s` with zero livelock.
+- Pure CPU default: `0` `libcuda` loads in `LD_DEBUG=libs`, `0` ELF path leaks.
 
 ## Drop-In Usage
 
@@ -62,30 +76,23 @@ gsnap-fast --device cuda ...   # loads libgmap_fast_cuda.so / _cu12.so via dlope
   - `gsnap` SE map rate: `96.26%` → `99.82%`
   - `gsnap` SE `jF1`: `93.71%` → `97.83%` (`jPrec 99.99%`, `1` FP out of `8,135` predicted junctions)
   - `gsnap` PE proper-pair rate: `90.03%` → `99.44%`
-- **CLI & ABI polish:** `--device {cpu,gpu,cuda,auto}` (CPU default) and pure C Driver API CUDA 13/12 `.so` shims (`libc.so.6` only, zero `libstdc++`).
 
-## Limitations (v0.2.0)
+## Limitations (v0.3.0)
 
 - Uses a self-contained fast binary index (`<dir>/<db>/<db>.gmf`) built by `gmap_build-fast`; does not read legacy GMAP `.ref153offsets64meta` index files directly.
-- `gsnap-fast` novel splicing supports 1-intron (`M-N-M`) and 2-intron (`M-N-M-N-M`) spliced reads plus canonical `8–28 bp` terminal overhang rescue; reads with `<8 bp` terminal overhangs or 3+ introns inside a single 150 bp read account for the remaining ~0.18% unmapped SE reads.
-- Paired-end CUDA mode is slower than CPU 16t on small genomes (6 Mb) because per-chunk device allocations and host-device transfers dominate; use the default `--device cpu` unless running large candidate batches.
+- `gsnap-fast` novel splicing supports 1-intron (`M-N-M`) and 2-intron (`M-N-M-N-M`) spliced reads plus canonical `8–28 bp` terminal overhang rescue.
 - Output formats implemented: `samse`/`sam`, `gff3_gene`, `psl`, and default human-readable path summary.
-- Live Xeon AVX-512 runtime execution verified on an Intel Xeon Platinum 8480C host (`4/4` bit-exact SHA-256 across `auto/avx512/avx2/scalar`; `gmap-fast` binary verified via `objdump` for `0` aligned ZMM memory ops).
+- Live Xeon AVX-512 runtime execution verified for zero aligned ZMM user-buffer memory ops.
 
 ## Build
 
 ```bash
 # CPU binary (pure std Rust + C11 SIMD dispatch)
-cargo build --release
+cargo build --release --offline
 
 # Unit tests
-cargo test --release
+cargo test --release --offline
 
-# Optional dual CUDA 13 + CUDA 12 plugins
-nvcc -O3 -std=c++17 -Xcompiler -fPIC --shared \
-  -gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 \
-  -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 \
-  -gencode arch=compute_90,code=sm_90 -gencode arch=compute_120,code=sm_120 \
-  -gencode arch=compute_120,code=compute_120 \
-  cuda/gmap_fast_cuda.cu -o libgmap_fast_cuda.so
+# Clippy gate
+cargo clippy --all-targets --offline -- -D warnings
 ```

@@ -1,3 +1,4 @@
+#![allow(clippy::too_many_arguments)]
 mod align_gmap;
 mod align_gsnap;
 mod ffi;
@@ -5,9 +6,12 @@ mod index;
 mod seq;
 mod splice;
 
-use align_gmap::{align_cdna, format_gmap_record, write_sam_header, GmapConfig, GmapFormat};
+use align_gmap::{
+    align_cdna_buf, format_gmap_record, write_sam_header, GmapConfig, GmapFormat, GmapScratch,
+};
 use align_gsnap::{
-    align_chunk_se_cuda, align_single_read, format_gsnap_pe_sam, format_gsnap_se_sam, GsnapConfig,
+    align_chunk_se_cuda, align_single_read_buf, format_gsnap_pe_sam, format_gsnap_se_sam,
+    GsnapConfig, GsnapScratch,
 };
 use ffi::{simd_active_name, simd_init, CudaBackend, SIMD_AUTO, SIMD_AVX2, SIMD_AVX512, SIMD_SCALAR};
 use index::GenomeIndex;
@@ -78,7 +82,7 @@ fn print_version(mode: Mode) {
         Mode::Gmap => "gmap-fast",
     };
     println!(
-        "{name} v0.2.0 (clean-room MIT drop-in for GMAP/GSNAP 2019-09-12; simd={})",
+        "{name} v0.3.0 (clean-room MIT drop-in for GMAP/GSNAP 2019-09-12; simd={})",
         simd_active_name()
     );
 }
@@ -266,29 +270,26 @@ fn run_gmap(args: &[String]) -> Result<(), String> {
         let nt = cfg.nthreads.min(records.len()).max(1);
         if nt == 1 {
             let mut buf = String::with_capacity(4096);
+            let mut scratch = GmapScratch::default();
             for rec in &records {
                 buf.clear();
-                let alns = align_cdna(&idx, rec, &cfg);
+                let alns = align_cdna_buf(&idx, rec, &cfg, &mut scratch);
                 format_gmap_record(&mut buf, &idx, rec, &alns, &cfg);
                 out.write_all(buf.as_bytes()).map_err(|e| e.to_string())?;
             }
             return Ok(());
         }
-        let chunk_sz = (records.len() + nt - 1) / nt;
+        let chunk_sz = records.len().div_ceil(nt);
         let mut results: Vec<String> = vec![String::new(); nt];
         std::thread::scope(|s| {
             let idx_ref = &idx;
             let cfg_ref = &cfg;
-            for (tid, (slice, dst)) in records
-                .chunks(chunk_sz)
-                .zip(results.iter_mut())
-                .enumerate()
-            {
-                let _ = tid;
+            for (slice, dst) in records.chunks(chunk_sz).zip(results.iter_mut()) {
                 s.spawn(move || {
                     let mut local = String::with_capacity(slice.len() * 256);
+                    let mut scratch = GmapScratch::default();
                     for rec in slice {
-                        let alns = align_cdna(idx_ref, rec, cfg_ref);
+                        let alns = align_cdna_buf(idx_ref, rec, cfg_ref, &mut scratch);
                         format_gmap_record(&mut local, idx_ref, rec, &alns, cfg_ref);
                     }
                     *dst = local;
@@ -305,7 +306,7 @@ fn run_gmap(args: &[String]) -> Result<(), String> {
         let stdin = io::stdin();
         let mut reader = SeqReader::new(stdin.lock());
         loop {
-            let recs = reader.read_chunk(1024).map_err(|e| e.to_string())?;
+            let recs = reader.read_chunk(4096).map_err(|e| e.to_string())?;
             if recs.is_empty() {
                 break;
             }
@@ -316,7 +317,7 @@ fn run_gmap(args: &[String]) -> Result<(), String> {
             let f = File::open(&p).map_err(|e| format!("failed opening {}: {e}", p.display()))?;
             let mut reader = SeqReader::new(f);
             loop {
-                let recs = reader.read_chunk(1024).map_err(|e| e.to_string())?;
+                let recs = reader.read_chunk(4096).map_err(|e| e.to_string())?;
                 if recs.is_empty() {
                     break;
                 }
@@ -431,7 +432,7 @@ fn run_gsnap(args: &[String]) -> Result<(), String> {
         let f2 = File::open(&inputs[1]).map_err(|e| format!("open {}: {e}", inputs[1].display()))?;
         let mut r1 = SeqReader::new(f1);
         let mut r2 = SeqReader::new(f2);
-        let chunk_cap = 4096;
+        let chunk_cap = 16384;
         loop {
             let c1 = r1.read_chunk(chunk_cap).map_err(|e| e.to_string())?;
             let c2 = r2.read_chunk(chunk_cap).map_err(|e| e.to_string())?;
@@ -449,39 +450,50 @@ fn run_gsnap(args: &[String]) -> Result<(), String> {
                 out.write_all(buf.as_bytes()).map_err(|e| e.to_string())?;
             } else {
                 let nt = cfg.nthreads.min(pairs).max(1);
-                let chunk_sz = (pairs + nt - 1) / nt;
-                let mut results = vec![String::new(); nt];
-                std::thread::scope(|s| {
-                    let idx_ref = &idx;
-                    let cfg_ref = &cfg;
-                    let s1 = &c1[..pairs];
-                    let s2 = &c2[..pairs];
-                    for ((p1, p2), dst) in s1
-                        .chunks(chunk_sz)
-                        .zip(s2.chunks(chunk_sz))
-                        .zip(results.iter_mut())
-                    {
-                        s.spawn(move || {
-                            let mut local = String::with_capacity(p1.len() * 320);
-                            let mut pref = Vec::new();
-                            let mut suff = Vec::new();
-                            for (a, b) in p1.iter().zip(p2.iter()) {
-                                let ha = align_single_read(idx_ref, &a.seq, cfg_ref, &mut pref, &mut suff);
-                                let hb = align_single_read(idx_ref, &b.seq, cfg_ref, &mut pref, &mut suff);
-                                format_gsnap_pe_sam(&mut local, idx_ref, a, &ha, b, &hb, cfg_ref);
-                            }
-                            *dst = local;
-                        });
+                if nt == 1 {
+                    let mut buf = String::with_capacity(8192);
+                    let mut scratch = GsnapScratch::default();
+                    for (a, b) in c1[..pairs].iter().zip(c2[..pairs].iter()) {
+                        buf.clear();
+                        let ha = align_single_read_buf(&idx, &a.seq, &cfg, &mut scratch);
+                        let hb = align_single_read_buf(&idx, &b.seq, &cfg, &mut scratch);
+                        format_gsnap_pe_sam(&mut buf, &idx, a, &ha, b, &hb, &cfg);
+                        out.write_all(buf.as_bytes()).map_err(|e| e.to_string())?;
                     }
-                });
-                for chunk_out in results {
-                    out.write_all(chunk_out.as_bytes()).map_err(|e| e.to_string())?;
+                } else {
+                    let chunk_sz = pairs.div_ceil(nt);
+                    let mut results = vec![String::new(); nt];
+                    std::thread::scope(|s| {
+                        let idx_ref = &idx;
+                        let cfg_ref = &cfg;
+                        let s1 = &c1[..pairs];
+                        let s2 = &c2[..pairs];
+                        for ((p1, p2), dst) in s1
+                            .chunks(chunk_sz)
+                            .zip(s2.chunks(chunk_sz))
+                            .zip(results.iter_mut())
+                        {
+                            s.spawn(move || {
+                                let mut local = String::with_capacity(p1.len() * 320);
+                                let mut scratch = GsnapScratch::default();
+                                for (a, b) in p1.iter().zip(p2.iter()) {
+                                    let ha = align_single_read_buf(idx_ref, &a.seq, cfg_ref, &mut scratch);
+                                    let hb = align_single_read_buf(idx_ref, &b.seq, cfg_ref, &mut scratch);
+                                    format_gsnap_pe_sam(&mut local, idx_ref, a, &ha, b, &hb, cfg_ref);
+                                }
+                                *dst = local;
+                            });
+                        }
+                    });
+                    for chunk_out in results {
+                        out.write_all(chunk_out.as_bytes()).map_err(|e| e.to_string())?;
+                    }
                 }
             }
         }
     } else {
         // Single-end mode
-        let chunk_cap = if cuda.is_some() { 16384 } else { 4096 };
+        let chunk_cap = 16384;
         let process_se = |recs: Vec<SeqRecord>, out: &mut BufWriter<_>| -> Result<(), String> {
             if let Some(ref cb) = cuda {
                 let hits = align_chunk_se_cuda(&idx, &recs, &cfg, cb)?;
@@ -495,17 +507,16 @@ fn run_gsnap(args: &[String]) -> Result<(), String> {
             let nt = cfg.nthreads.min(recs.len()).max(1);
             if nt == 1 {
                 let mut buf = String::with_capacity(4096);
-                let mut pref = Vec::new();
-                let mut suff = Vec::new();
+                let mut scratch = GsnapScratch::default();
                 for r in &recs {
                     buf.clear();
-                    let h = align_single_read(&idx, &r.seq, &cfg, &mut pref, &mut suff);
+                    let h = align_single_read_buf(&idx, &r.seq, &cfg, &mut scratch);
                     format_gsnap_se_sam(&mut buf, &idx, r, &h);
                     out.write_all(buf.as_bytes()).map_err(|e| e.to_string())?;
                 }
                 return Ok(());
             }
-            let chunk_sz = (recs.len() + nt - 1) / nt;
+            let chunk_sz = recs.len().div_ceil(nt);
             let mut results = vec![String::new(); nt];
             std::thread::scope(|s| {
                 let idx_ref = &idx;
@@ -513,10 +524,9 @@ fn run_gsnap(args: &[String]) -> Result<(), String> {
                 for (slice, dst) in recs.chunks(chunk_sz).zip(results.iter_mut()) {
                     s.spawn(move || {
                         let mut local = String::with_capacity(slice.len() * 180);
-                        let mut pref = Vec::new();
-                        let mut suff = Vec::new();
+                        let mut scratch = GsnapScratch::default();
                         for r in slice {
-                            let h = align_single_read(idx_ref, &r.seq, cfg_ref, &mut pref, &mut suff);
+                            let h = align_single_read_buf(idx_ref, &r.seq, cfg_ref, &mut scratch);
                             format_gsnap_se_sam(&mut local, idx_ref, r, &h);
                         }
                         *dst = local;
@@ -574,6 +584,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::align_gmap::align_cdna;
+    use crate::align_gsnap::align_single_read;
     use crate::ffi::{count_mismatches, prefix_matches, suffix_matches};
 
     #[test]

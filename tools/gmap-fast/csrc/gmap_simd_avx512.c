@@ -71,9 +71,20 @@ void gmap_prefix_matches_avx512(
         __mmask64 eq = _mm512_cmpeq_epi8_mask(vq, vr);
         __mmask64 qn = _mm512_cmpeq_epi8_mask(vq, vn);
         uint64_t ok = (uint64_t)(eq & ~qn);
-        for (size_t b = 0; b < 64; b++) {
-            acc += (uint32_t)((ok >> b) & 1ULL);
-            pref[i + b + 1] = acc;
+        if (ok == ~0ULL) {
+            for (size_t b = 0; b < 64; b++) {
+                pref[i + b + 1] = acc + (uint32_t)(b + 1);
+            }
+            acc += 64u;
+        } else if (ok == 0ULL) {
+            for (size_t b = 0; b < 64; b++) {
+                pref[i + b + 1] = acc;
+            }
+        } else {
+            for (size_t b = 0; b < 64; b++) {
+                acc += (uint32_t)((ok >> b) & 1ULL);
+                pref[i + b + 1] = acc;
+            }
         }
     }
     for (; i < len; i++) {
@@ -97,9 +108,20 @@ void gmap_suffix_matches_avx512(
         __mmask64 eq = _mm512_cmpeq_epi8_mask(vq, vr);
         __mmask64 qn = _mm512_cmpeq_epi8_mask(vq, vn);
         uint64_t ok = (uint64_t)(eq & ~qn);
-        for (size_t b = 64; b > 0; b--) {
-            acc += (uint32_t)((ok >> (b - 1)) & 1ULL);
-            suff[i + b - 1] = acc;
+        if (ok == ~0ULL) {
+            for (size_t b = 64; b > 0; b--) {
+                suff[i + b - 1] = acc + (uint32_t)(65 - b);
+            }
+            acc += 64u;
+        } else if (ok == 0ULL) {
+            for (size_t b = 64; b > 0; b--) {
+                suff[i + b - 1] = acc;
+            }
+        } else {
+            for (size_t b = 64; b > 0; b--) {
+                acc += (uint32_t)((ok >> (b - 1)) & 1ULL);
+                suff[i + b - 1] = acc;
+            }
         }
     }
     while (i > 0) {

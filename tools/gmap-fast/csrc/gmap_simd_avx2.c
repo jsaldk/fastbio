@@ -65,9 +65,20 @@ void gmap_prefix_matches_avx2(
         __m256i qn = _mm256_cmpeq_epi8(vq, vn);
         __m256i ok = _mm256_andnot_si256(qn, eq);
         uint32_t mask = (uint32_t)_mm256_movemask_epi8(ok);
-        for (size_t b = 0; b < 32; b++) {
-            acc += (mask >> b) & 1u;
-            pref[i + b + 1] = acc;
+        if (mask == 0xFFFFFFFFu) {
+            for (size_t b = 0; b < 32; b++) {
+                pref[i + b + 1] = acc + (uint32_t)(b + 1);
+            }
+            acc += 32u;
+        } else if (mask == 0u) {
+            for (size_t b = 0; b < 32; b++) {
+                pref[i + b + 1] = acc;
+            }
+        } else {
+            for (size_t b = 0; b < 32; b++) {
+                acc += (mask >> b) & 1u;
+                pref[i + b + 1] = acc;
+            }
         }
     }
     for (; i < len; i++) {
@@ -92,9 +103,20 @@ void gmap_suffix_matches_avx2(
         __m256i qn = _mm256_cmpeq_epi8(vq, vn);
         __m256i ok = _mm256_andnot_si256(qn, eq);
         uint32_t mask = (uint32_t)_mm256_movemask_epi8(ok);
-        for (size_t b = 32; b > 0; b--) {
-            acc += (mask >> (b - 1)) & 1u;
-            suff[i + b - 1] = acc;
+        if (mask == 0xFFFFFFFFu) {
+            for (size_t b = 32; b > 0; b--) {
+                suff[i + b - 1] = acc + (uint32_t)(33 - b);
+            }
+            acc += 32u;
+        } else if (mask == 0u) {
+            for (size_t b = 32; b > 0; b--) {
+                suff[i + b - 1] = acc;
+            }
+        } else {
+            for (size_t b = 32; b > 0; b--) {
+                acc += (mask >> (b - 1)) & 1u;
+                suff[i + b - 1] = acc;
+            }
         }
     }
     while (i > 0) {
