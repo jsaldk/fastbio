@@ -1,6 +1,6 @@
 [package]
 name = "cdhit-fast"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "GPL-2.0-only"
 description = "Drop-in native CD-HIT (cd-hit, cd-hit-est, cd-hit-2d, cd-hit-est-2d) with exact cluster parity"

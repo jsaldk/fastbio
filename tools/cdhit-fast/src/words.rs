@@ -217,6 +217,9 @@ pub struct WordTable {
     ht: HugeArr,
     arenas: Vec<Arena>,
     naan: usize,
+    /// Fixed-point multiplier for division-free `arena_of(w)`: `floor(w * recip / 2^64)`.
+    recip: u64,
+    has_frozen: bool,
     fresh: usize,
     /// total number of (word, rep) entries, CD-HIT's `WordTable::size`
     pub size: usize,
@@ -237,12 +240,42 @@ impl<T> SendPtr<T> {
 impl WordTable {
     pub fn new(naan: usize) -> WordTable {
         let mut arenas: Vec<Arena> = (0..NARENA).map(|_| Arena::default()).collect();
-        let lo = |a: usize| (a as u64 * naan as u64).div_ceil(NARENA as u64) as usize;
+        let recip = if naan <= 1 {
+            0
+        } else {
+            (((NARENA as u128) << 64) / naan as u128).min(u64::MAX as u128) as u64
+        };
+        let arena_fn = |w: usize| -> usize {
+            if naan <= 1 {
+                0
+            } else {
+                (((w as u128) * (recip as u128)) >> 64).min((NARENA - 1) as u128) as usize
+            }
+        };
+        // Compute contiguous [lo, hi) bounds matching arena_fn monotonically.
+        let mut cur = 0usize;
         for (a, ar) in arenas.iter_mut().enumerate() {
-            ar.lo = lo(a);
-            ar.hi = lo(a + 1).min(naan);
+            ar.lo = cur;
+            let hi = if a + 1 == NARENA {
+                naan
+            } else {
+                // binary search first w in [cur, naan) with arena_fn(w) > a
+                let mut l = cur;
+                let mut r = naan;
+                while l < r {
+                    let m = l + (r - l) / 2;
+                    if arena_fn(m) <= a {
+                        l = m + 1;
+                    } else {
+                        r = m;
+                    }
+                }
+                l
+            };
+            ar.hi = hi;
+            cur = hi;
         }
-        let t = WordTable { ht: HugeArr::new(naan, EMPTY), arenas, naan, size: 0, fresh: 0 };
+        let t = WordTable { ht: HugeArr::new(naan, EMPTY), arenas, naan, recip, has_frozen: false, size: 0, fresh: 0 };
         for w in [0usize, naan / 3, naan.saturating_sub(1)] {
             let a = t.arena_of(w);
             debug_assert!(w >= t.arenas[a].lo && w < t.arenas[a].hi);
@@ -324,12 +357,16 @@ impl WordTable {
             ar.touched.clear();
         });
         self.size = kept.into_inner();
+        self.has_frozen = self.arenas.iter().any(|ar| !ar.foff.is_empty());
         self.fresh = 0;
     }
 
     #[inline(always)]
     pub fn arena_of(&self, w: usize) -> usize {
-        (w as u64 * NARENA as u64 / self.naan as u64) as usize
+        if self.naan <= 1 {
+            return 0;
+        }
+        (((w as u128) * (self.recip as u128)) >> 64).min((NARENA - 1) as u128) as usize
     }
 
     pub fn clear(&mut self) {
@@ -368,6 +405,7 @@ impl WordTable {
             });
         }
         self.size = 0;
+        self.has_frozen = false;
         self.fresh = 0;
     }
 
@@ -554,15 +592,20 @@ impl Index for WordTable {
     #[inline(always)]
     fn prefetch_head(&self, w: usize) {
         prefetch(self.head_addr(w));
-        let a = self.arena_of(w);
-        let ar = unsafe { self.arenas.get_unchecked(a) };
-        if !ar.foff.is_empty() {
-            prefetch(unsafe { ar.foff.as_ptr().add(w - ar.lo) });
+        if self.has_frozen {
+            let a = self.arena_of(w);
+            let ar = unsafe { self.arenas.get_unchecked(a) };
+            if !ar.foff.is_empty() {
+                prefetch(unsafe { ar.foff.as_ptr().add(w - ar.lo) });
+            }
         }
     }
     #[inline(always)]
     fn head(&self, w: usize) -> u64 {
         let h = WordTable::head(self, w);
+        if !self.has_frozen {
+            return if h == NIL { u64::MAX } else { (w as u64) | ((h as u64) << 32) };
+        }
         let (_, s, e) = self.frozen_run(w);
         if h == NIL && s == e {
             return u64::MAX;
@@ -571,12 +614,14 @@ impl Index for WordTable {
     }
     #[inline(always)]
     fn prefetch_body(&self, h: u64) {
-        let w = (h & 0xffff_ffff) as usize;
         let fh = (h >> 32) as u32;
-        let (a, s, e) = self.frozen_run(w);
-        if s < e {
-            let ar = unsafe { self.arenas.get_unchecked(a) };
-            prefetch(unsafe { ar.fdata.as_ptr().add(2 * s) });
+        if self.has_frozen {
+            let w = (h & 0xffff_ffff) as usize;
+            let (a, s, e) = self.frozen_run(w);
+            if s < e {
+                let ar = unsafe { self.arenas.get_unchecked(a) };
+                prefetch(unsafe { ar.fdata.as_ptr().add(2 * s) });
+            }
         }
         if fh != NIL {
             prefetch(self.block_addr(fh));
@@ -584,13 +629,15 @@ impl Index for WordTable {
     }
     #[inline(always)]
     fn chain<F: FnMut(&[u32]) -> bool>(&self, h: u64, mut f: F) {
-        let w = (h & 0xffff_ffff) as usize;
         let fh = (h >> 32) as u32;
-        let (a, s, e) = self.frozen_run(w);
-        if s < e {
-            let ar = unsafe { self.arenas.get_unchecked(a) };
-            if !f(&ar.fdata[2 * s..2 * e]) {
-                return;
+        if self.has_frozen {
+            let w = (h & 0xffff_ffff) as usize;
+            let (a, s, e) = self.frozen_run(w);
+            if s < e {
+                let ar = unsafe { self.arenas.get_unchecked(a) };
+                if !f(&ar.fdata[2 * s..2 * e]) {
+                    return;
+                }
             }
         }
         if fh != NIL {

@@ -401,31 +401,42 @@ impl Worker {
                 let full = last_r < limit;
                 let mut cnt = 0u64;
                 if can_add {
+                    seen.reserve(n);
+                    let mut slen = seen.len();
+                    let sptr = seen.as_mut_ptr();
                     if qc == 1 {
                         if full {
                             for idx in 0..n {
+                                if idx + 4 < n {
+                                    crate::words::prefetch(unsafe { acc.as_ptr().add(*seg.get_unchecked(2 * (idx + 4)) as usize) });
+                                }
                                 let r = unsafe { *seg.get_unchecked(2 * idx) };
                                 let a = unsafe { acc.get_unchecked_mut(r as usize) };
                                 if *a == 0 {
-                                    seen.push((r, j0));
+                                    unsafe { *sptr.add(slen) = (r, j0) };
+                                    slen += 1;
                                 }
                                 *a += 1;
                             }
+                            unsafe { seen.set_len(slen) };
                             cnt = n as u64;
                         } else {
                             for idx in 0..n {
                                 let r = unsafe { *seg.get_unchecked(2 * idx) };
                                 if r >= limit {
+                                    unsafe { seen.set_len(slen) };
                                     npost += cnt;
                                     return false;
                                 }
                                 cnt += 1;
                                 let a = unsafe { acc.get_unchecked_mut(r as usize) };
                                 if *a == 0 {
-                                    seen.push((r, j0));
+                                    unsafe { *sptr.add(slen) = (r, j0) };
+                                    slen += 1;
                                 }
                                 *a += 1;
                             }
+                            unsafe { seen.set_len(slen) };
                         }
                     } else if full {
                         for idx in 0..n {
@@ -434,15 +445,18 @@ impl Worker {
                             let c = if rc < qc { rc } else { qc };
                             let a = unsafe { acc.get_unchecked_mut(r as usize) };
                             if *a == 0 {
-                                seen.push((r, j0));
+                                unsafe { *sptr.add(slen) = (r, j0) };
+                                slen += 1;
                             }
                             *a += c;
                         }
+                        unsafe { seen.set_len(slen) };
                         cnt = n as u64;
                     } else {
                         for idx in 0..n {
                             let r = unsafe { *seg.get_unchecked(2 * idx) };
                             if r >= limit {
+                                unsafe { seen.set_len(slen) };
                                 npost += cnt;
                                 return false;
                             }
@@ -451,10 +465,12 @@ impl Worker {
                             let c = if rc < qc { rc } else { qc };
                             let a = unsafe { acc.get_unchecked_mut(r as usize) };
                             if *a == 0 {
-                                seen.push((r, j0));
+                                unsafe { *sptr.add(slen) = (r, j0) };
+                                slen += 1;
                             }
                             *a += c;
                         }
+                        unsafe { seen.set_len(slen) };
                     }
                 } else if qc == 1 {
                     if full {
@@ -513,10 +529,11 @@ impl Worker {
         self.cands.clear();
         let m = min.max(0) as u32;
         for &(r, p) in seen.iter() {
-            if acc[r as usize] >= m {
+            let a = unsafe { acc.get_unchecked_mut(r as usize) };
+            if *a >= m {
                 self.cands.push((r, p));
             }
-            acc[r as usize] = 0;
+            *a = 0;
         }
         self.stats.cands += self.cands.len() as u64;
     }
@@ -558,7 +575,7 @@ impl Worker {
                 }
                 let aap = if comp { &self.aap_c } else { &self.aap };
                 let bw1 = if ctx.band_width < len + len2 - 2 { ctx.band_width } else { len + len2 - 2 };
-                diag_test(ctx.est, rep, len, aap, &mut self.sc, bw1, req.aa1, ctx.cluster_thd)
+                diag_test(ctx.est, rep, len, aap, &mut self.sc, bw1, req.aa1, ctx.cluster_thd, req.aas)
             }
         };
         if let (true, Some(p)) = (ctx.check_gpu_dp, pd) {

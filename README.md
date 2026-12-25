@@ -425,7 +425,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-4-2x-geomean.svg" alt="4.2x geomean"><br><sub>15.0× <code>p20k_c90</code> · 9.7× <code>d20k_c95</code> (1.27× v0.1) · v0.2.0</sub></td>
+      <td><img height="20" src="assets/badges/cpu-4-2x-geomean.svg" alt="4.2x geomean"><br><sub>17.2× <code>p_c90</code> · 8.6× <code>d_c95</code> (16t, v0.3.0: 2.06× 1t / 1.27× 16t vs v0.2.0)</sub></td>
       <td><sub>3.46s → <b>0.23s</b> (<code>p20k</code>) · 7.06s → <b>0.73s</b> (<code>d20k</code>)</sub></td>
       <td><sub>385M → <b>247M</b> (<code>c90</code>) · 191M → <b>83M</b> (0 VRAM)</sub></td>
       <td><sub>5/5 byte-identical vs stock <code>-T 1</code></sub></td>

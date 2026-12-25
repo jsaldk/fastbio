@@ -248,7 +248,7 @@ pub fn band_align_c(
         short_unmatch_per: p.short_unmatch_per,
         long_unmatch_per: p.long_unmatch_per,
     };
-    let need_seq = s1.len() + s2.len() + 32;
+    let need_seq = s1.len() + s2.len() + 64;
     if sc.seqbuf.len() < need_seq {
         sc.seqbuf.resize(need_seq, 0);
     }
@@ -299,12 +299,13 @@ pub fn diag_test(
     band_width: i32,
     required_aa1: i32,
     cluster_thd: f64,
+    min_aas: i32,
 ) -> DiagOut {
     let len2 = rep.len() as i32;
     let nall = (len1 + len2 - 1) as usize;
     let max_cpx = if est { 4u64 } else { 2u64 };
     if (band_width.max(0) as u64) * max_cpx * (len1.min(len2).max(0) as u64) < u16::MAX as u64 {
-        return diag_test_u32(est, rep, len1, q, sc, band_width, required_aa1, cluster_thd);
+        return diag_test_u32(est, rep, len1, q, sc, band_width, required_aa1, cluster_thd, min_aas);
     }
     if sc.diag.len() < nall + 1 {
         sc.diag.resize(nall + 1, 0);
@@ -444,6 +445,7 @@ fn diag_test_u32(
     band_width: i32,
     required_aa1: i32,
     cluster_thd: f64,
+    min_aas: i32,
 ) -> DiagOut {
     let len2 = rep.len() as i32;
     let nall = (len1 + len2 - 1) as usize;
@@ -452,24 +454,34 @@ fn diag_test_u32(
     }
     let dpk = &mut sc.dpk32[..nall + 1];
     dpk.fill(0);
+    let mut total_hits: u32 = 0;
     if !est {
         let len22 = (len2 - 1).max(0) as usize;
         if len22 > 0 {
+            let dp = dpk.as_mut_ptr();
+            let aap_sp = q.aap_span.as_ptr();
+            let aap_ls = q.aap_list.as_ptr();
             let mut i1 = (len1 - 1) as usize;
-            let mut r0 = rep[0] as usize;
+            let mut r0 = unsafe { *rep.get_unchecked(0) } as usize;
             for i in 0..len22 {
                 let r1 = unsafe { *rep.get_unchecked(i + 1) } as usize;
-                let sp = unsafe { *q.aap_span.get_unchecked(r0 * 21 + r1) };
+                let sp = unsafe { *aap_sp.add(r0 * 21 + r1) };
                 let j = (sp >> 32) as usize;
                 if j != 0 {
+                    total_hits += j as u32;
                     let inc = 1u32 | ((1 + (r0 != r1) as u32) << 16);
                     let m = sp as u32 as usize;
-                    if j == 1 {
-                        let p = unsafe { *q.aap_list.get_unchecked(m) } as usize;
-                        unsafe { *dpk.get_unchecked_mut(i1 - p) += inc };
-                    } else {
-                        for &p in unsafe { q.aap_list.get_unchecked(m..m + j) } {
-                            unsafe { *dpk.get_unchecked_mut(i1 - p as usize) += inc };
+                    let mut pp = unsafe { aap_ls.add(m) };
+                    let dp_i1 = unsafe { dp.add(i1) };
+                    unsafe {
+                        let p0 = *pp as usize;
+                        *dp_i1.sub(p0) += inc;
+                        let mut rem = j - 1;
+                        while rem != 0 {
+                            pp = pp.add(1);
+                            let pk = *pp as usize;
+                            *dp_i1.sub(pk) += inc;
+                            rem -= 1;
                         }
                     }
                 }
@@ -479,25 +491,50 @@ fn diag_test_u32(
         }
     } else {
         let len22 = (len2 - 3).max(0) as usize;
+        let dp = dpk.as_mut_ptr();
+        let aap_sp = q.aap_span.as_ptr();
+        let aap_ls = q.aap_list.as_ptr();
         let mut i1 = (len1 - 1) as usize;
         for i in 0..len22 {
-            let (c0, c1, c2, c3) = (rep[i], rep[i + 1], rep[i + 2], rep[i + 3]);
-            if c0 < 4 && c1 < 4 && c2 < 4 && c3 < 4 {
-                let c22 = c0 as usize * 64 + c1 as usize * 16 + c2 as usize * 4 + c3 as usize;
-                let j = q.taap[c22] as usize;
+            let (c0, c1, c2, c3) = unsafe {
+                (
+                    *rep.get_unchecked(i),
+                    *rep.get_unchecked(i + 1),
+                    *rep.get_unchecked(i + 2),
+                    *rep.get_unchecked(i + 3),
+                )
+            };
+            if (c0 | c1 | c2 | c3) < 4 {
+                let c22 = ((c0 as usize) << 6) | ((c1 as usize) << 4) | ((c2 as usize) << 2) | (c3 as usize);
+                let sp = unsafe { *aap_sp.add(c22) };
+                let j = (sp >> 32) as usize;
                 if j != 0 {
+                    total_hits += j as u32;
                     let cpx = 1 + (c0 != c1) as u32 + (c1 != c2) as u32 + (c2 != c3) as u32;
                     let inc = 1u32 | (cpx << 16);
-                    let m = q.aap_begin[c22] as usize;
-                    for &p in &q.aap_list[m..m + j] {
-                        unsafe { *dpk.get_unchecked_mut(i1 - p as usize) += inc };
+                    let m = sp as u32 as usize;
+                    let mut pp = unsafe { aap_ls.add(m) };
+                    let dp_i1 = unsafe { dp.add(i1) };
+                    unsafe {
+                        let p0 = *pp as usize;
+                        *dp_i1.sub(p0) += inc;
+                        let mut rem = j - 1;
+                        while rem != 0 {
+                            pp = pp.add(1);
+                            let pk = *pp as usize;
+                            *dp_i1.sub(pk) += inc;
+                            rem -= 1;
+                        }
                     }
                 }
             }
             i1 += 1;
         }
     }
-    let dpk = &sc.dpk32[..];
+    if min_aas > 0 && total_hits < min_aas as u32 {
+        return DiagOut { best_sum: 0, band_left: 0, band_right: 0, band_center: 0 };
+    }
+    let dp = sc.dpk32.as_ptr();
     let lo = |v: u32| (v & 0xffff) as i32;
     let hi = |v: u32| (v >> 16) as i32;
     let nall = nall as i32;
@@ -509,7 +546,7 @@ fn diag_test_u32(
     let mut imax_diag = 0i32;
     let mut i = band_b;
     while i <= band_m {
-        let v = dpk[i as usize];
+        let v = unsafe { *dp.add(i as usize) };
         best = best.wrapping_add(v);
         if hi(v) > max_diag2 {
             max_diag2 = hi(v);
@@ -526,8 +563,9 @@ fn diag_test_u32(
     let mut j = (band_m + 1) as usize;
     let be = band_e.max(0) as usize;
     while j < be {
-        let vj = dpk[j];
-        score = score.wrapping_add(vj).wrapping_sub(dpk[k]);
+        let vj = unsafe { *dp.add(j) };
+        let vk = unsafe { *dp.add(k) };
+        score = score.wrapping_add(vj).wrapping_sub(vk);
         let score2 = hi(score);
         if score2 > best_score2 {
             from = k as i32 + 1;
@@ -542,7 +580,7 @@ fn diag_test_u32(
         j += 1;
         k += 1;
     }
-    let diag = |x: i32| lo(dpk[x as usize]);
+    let diag = |x: i32| lo(unsafe { *dp.add(x as usize) });
     let mut mlen = imax_diag;
     if imax_diag > len1 {
         mlen = nall - imax_diag;

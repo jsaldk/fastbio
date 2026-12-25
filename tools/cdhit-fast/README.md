@@ -175,6 +175,14 @@ All inputs are public: random samples of UniProtKB/Swiss-Prot (20k and 100k prot
 UniRef50 (100k proteins) and proGenomes3 genes (50k), drawn with `bench/make_dataset.py`.
 Cases and flags are listed in `bench/cases.tsv`.
 
+## Changes in v0.3.0
+
+- Added order-isomorphic rescaled `int32_t` anti-diagonal banded DP kernels (`fill_avx512_32` 16-lane AVX-512, `fill_avx2_32` 8-lane AVX2, `fill_scalar_32`) with exact overflow and 32-bit edge-wrap safety guards that fall back seamlessly to the existing `int64_t` path (`cdf_band_align`).
+- Replaced runtime 64-bit integer division in `WordTable::arena_of` with a precomputed fixed-point reciprocal multiply-shift (`recip`) and monotonic boundary initialization, and added a `has_frozen` flag so unfrozen lookups skip CSR checks completely.
+- Extended `diag_test_u32` with `aap_span` + peeled-hit loops and `(c0 | c1 | c2 | c3) < 4` bit-checks for nucleotides, unchecked sliding-window access, and an exact `total_hits < min_aas` early exit before the window scan and trim.
+- Hoisted `seen.reserve(n)` with raw-pointer append, unchecked accumulator drain, and `+4`-ahead software prefetching on `acc[r]` inside `Worker::count`.
+- Maintained zero compiler/clippy warnings, pure-CPU default (`0` CUDA library loads), and byte-identical cluster parity across all thread counts.
+
 ## Changes in v0.2.0
 
 - Added `--version` / `-V` flag printing `cdhit-fast 0.2.0`.
