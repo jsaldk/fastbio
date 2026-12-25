@@ -2,7 +2,7 @@ mod gzip;
 
 use std::env;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 
@@ -310,7 +310,7 @@ fn run_single_file(cli: &Cli, path_str: &str) -> io::Result<()> {
     let mut dec_cfg = gzip::DecompressConfig { threads: budget };
 
     if path_str == "-" {
-        let mut stdin = io::stdin();
+        let stdin = io::stdin();
         if cli.test {
             return gzip::decompress_pipe(stdin, io::sink(), dec_cfg, auto);
         }
@@ -319,16 +319,7 @@ fn run_single_file(cli: &Cli, path_str: &str) -> io::Result<()> {
         if cli.decompress {
             return gzip::decompress_pipe(stdin, out, dec_cfg, auto);
         }
-        if auto && budget > 3 {
-            // Probe at most 256 KiB + 1 and replay the bytes exactly once.
-            let mut prefix = Vec::new();
-            stdin.by_ref().take(gzip::TINY_INPUT + 1).read_to_end(&mut prefix)?;
-            if prefix.len() as u64 <= gzip::TINY_INPUT {
-                comp_cfg.threads = 1;
-            }
-            return gzip::compress_stream(io::Cursor::new(prefix).chain(stdin), out, comp_cfg);
-        }
-        return gzip::compress_stream(stdin, out, comp_cfg);
+        return gzip::compress_pipe(stdin, out, comp_cfg, auto);
     }
 
     let in_path = Path::new(path_str);
