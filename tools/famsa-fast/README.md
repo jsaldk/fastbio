@@ -4,7 +4,7 @@
 > **Papers:** [*FAMSA 2* (*Nature Biotechnology* 2026)](https://doi.org/10.1038/s41587-026-03095-3) · [*FAMSA* (*Scientific Reports* 2016)](https://www.nature.com/articles/srep33964) · **Upstream License:** GPL-3.0  
 > **Credits:** This native implementation is provided purely for convenience and runtime speed — all scientific credit belongs to the original authors 🙏. Thank you for creating and sharing this tool; please cite their papers!
 
-A clean-room Rust, C, and CUDA rewrite of **FAMSA 2 (v2.5.2)** multiple sequence alignment. Combines `O(log N)` GPU Boruvka MST (3-instruction PTX `LOP3` bit-parallel LCS), GPU wave-batched anti-diagonal profile DP, a zero-futex hybrid spin-yield Parallel Prim MST on CPU (`AVX-512` / `AVX2`), and lazy `O(N*W)` gap materialization — with **100.00% bit-exact parity** and identical FAMSA 2 CLI flags.
+A clean-room Rust, C, and CUDA rewrite of **FAMSA 2 (v2.5.2)** multiple sequence alignment (`v0.4.0`). Combines `O(log N)` GPU Boruvka MST (3-instruction PTX `LOP3` bit-parallel LCS), GPU wave-batched anti-diagonal profile DP, a zero-futex hybrid spin-yield Parallel Prim MST on CPU (`AVX-512` / `AVX2`, work-aware parallelism down to `N >= 256` on long proteins), exact AVX2 64-bit profile dot products, `pow075` LUT distance matrix computation, and lazy `O(N*W)` gap materialization — with **100.00% bit-exact parity** and identical FAMSA 2 CLI flags.
 
 ## Speed and Memory: Before vs After
 

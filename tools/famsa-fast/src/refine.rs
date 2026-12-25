@@ -118,8 +118,8 @@ fn optimize_gaps(seqs: &mut [GappedSeq], params: &Params) {
     }
 
     let mut exch_cols: Vec<usize> = Vec::new();
-    for c in 1..width {
-        if boundaries[c] != 0 {
+    for (c, &b) in boundaries.iter().enumerate().take(width).skip(1) {
+        if b != 0 {
             exch_cols.push(c);
         }
     }
@@ -388,8 +388,8 @@ pub fn calculate_total_score(
     // Triangular indexing for gap_matrix[len][pos] (1 <= len <= width, 1 <= pos <= width - len + 1)
     let mut row_offsets = vec![0usize; width + 2];
     let mut off = 0usize;
-    for len in 1..=width {
-        row_offsets[len] = off;
+    for (len, slot) in row_offsets.iter_mut().enumerate().take(width + 1).skip(1) {
+        *slot = off;
         off += width + 2 - len; // index 0..=width-len+1
     }
     scratch.gap_matrix.resize(off, 0);
@@ -482,7 +482,7 @@ pub fn calculate_total_score(
         if pos + len > 2 {
             n_inside -= scratch.gap_ranges[row_offsets[pos + len - 2] + 1] as i64;
         }
-        if pos + 1 <= width {
+        if pos < width {
             n_inside -= scratch.gap_ranges[row_offsets[width - pos] + pos + 1] as i64;
         }
         let cur_n = scratch.gap_matrix[row_offsets[len] + pos] as i64;
@@ -555,8 +555,8 @@ pub fn refine_alignment(seqs: &mut Vec<GappedSeq>, params: &Params) {
         }
 
         let mut tmp: Vec<(usize, usize)> = Vec::new();
-        for c in 1..=width {
-            let x = gap_stats[c].min(n_seq - gap_stats[c]);
+        for (c, &gs) in gap_stats.iter().enumerate().take(width + 1).skip(1) {
+            let x = gs.min(n_seq - gs);
             if x > 0 {
                 tmp.push((c, x));
             }

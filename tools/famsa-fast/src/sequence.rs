@@ -395,7 +395,7 @@ pub fn load_fasta_gapped(path: &str) -> io::Result<Vec<GappedSeq>> {
 }
 
 /// Sort sequences descending by length, tie-breaking lexicographically by encoded symbols (stable).
-pub fn sort_sequences(seqs: &mut Vec<Sequence>) {
+pub fn sort_sequences(seqs: &mut [Sequence]) {
     seqs.sort_by(|a, b| {
         b.data
             .len()
@@ -425,6 +425,7 @@ pub fn deduplicate_sorted(seqs: &[Sequence], keep_duplicates: bool) -> (Vec<usiz
 }
 
 /// Write aligned sequences directly in parallel into contiguous buffer(s), 60-char wrapped, optional gzip & column trimming.
+#[allow(clippy::too_many_arguments)]
 pub fn write_fasta_from_col_maps(
     output_path: &str,
     sorted_seqs: &[Sequence],
@@ -481,7 +482,7 @@ pub fn write_fasta_from_col_maps(
                 &row
             };
 
-            let n_lines = (final_row.len() + 59) / 60;
+            let n_lines = final_row.len().div_ceil(60);
             let mut out = Vec::with_capacity(s.id.len() + 1 + final_row.len() + n_lines);
             out.extend_from_slice(s.id.as_bytes());
             out.push(b'\n');
@@ -539,7 +540,7 @@ pub fn write_fasta_gapped(
             } else {
                 &row
             };
-            let n_lines = (final_row.len() + 59) / 60;
+            let n_lines = final_row.len().div_ceil(60);
             let mut out = Vec::with_capacity(s.id.len() + 1 + final_row.len() + n_lines);
             out.extend_from_slice(s.id.as_bytes());
             out.push(b'\n');

@@ -115,13 +115,11 @@ fn main() {
                 "nvcc".to_string()
             }
         });
-        if let Some(so) = compile_cuda_so(
+        let _ = compile_cuda_so(
             &primary_nvcc,
             "libfamsa_cuda.so",
             "/usr/local/cuda/targets/x86_64-linux/lib:/usr/local/cuda/lib64",
-        ) {
-            println!("cargo:rustc-env=FAMSA_CUDA_SO_PATH={}", so.display());
-        }
+        );
 
         let cu12_nvcc = "/usr/local/cuda-12.8/bin/nvcc";
         if Path::new(cu12_nvcc).exists() && primary_nvcc != cu12_nvcc {

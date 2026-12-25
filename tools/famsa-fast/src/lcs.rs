@@ -94,7 +94,7 @@ pub fn cpu_lcs_one_vs_targets(
     out_lcs: &mut Vec<u32>,
 ) {
     let q_len = query.len() as u32;
-    let w = ((q_len + 63) / 64).max(1);
+    let w = q_len.div_ceil(64).max(1);
     u_buf.resize(25 * w as usize, 0);
     unsafe {
         famsa_cpu_build_bitmasks_u64(query.as_ptr(), q_len, u_buf.as_mut_ptr(), w);

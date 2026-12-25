@@ -154,9 +154,11 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
 
     let avail_cpus = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(1);
     let n_threads = rayon::current_num_threads().min(avail_cpus).max(1);
+    let max_w = max_len.div_ceil(64).max(1);
+    let work_est = (n as u64) * (n as u64) * (max_w as u64);
 
-    // Single-threaded fast path (also used for small N where thread-spawn overhead isn't worth it)
-    if n_threads == 1 || n < 2048 {
+    // Single-threaded fast path (skip thread-spawn overhead on tiny work)
+    if n_threads == 1 || n < 256 || work_est < 4_000_000 {
         let mut cur: usize = 0;
         let mut u_buf = Vec::<u64>::new();
         let mut ptrs_buf = Vec::<*const u8>::new();
@@ -167,7 +169,7 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
         for _step in 0..(n - 1) {
             let q_seq = seqs[cur].data.as_slice();
             let q_len = lens[cur];
-            let w = ((q_len + 63) / 64).max(1);
+            let w = q_len.div_ceil(64).max(1);
             u_buf.resize(25 * w as usize, 0);
             unsafe {
                 crate::lcs::famsa_cpu_build_bitmasks_u64(q_seq.as_ptr(), q_len, u_buf.as_mut_ptr(), w);
@@ -237,7 +239,7 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
     // preventing livelock under cgroup limits or shared-node contention.
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    let n_workers = n_threads.min(n / 128).max(1);
+    let n_workers = n_threads.min(n / 64).max(1);
     let n_helpers = n_workers - 1;
     let mut part_u: Vec<Vec<u32>> = vec![Vec::new(); n_workers];
     let mut part_d: Vec<Vec<f64>> = vec![Vec::new(); n_workers];
@@ -251,7 +253,6 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
         part_p[w_id].push(0u32);
     }
 
-    let max_w = ((max_len + 63) / 64).max(1);
     let shared_u_buf = vec![0u64; 25 * max_w];
     let shared_cur = AtomicUsize::new(0);
     let shared_w = AtomicUsize::new(1);
@@ -409,7 +410,7 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
         for step in 0..(n - 1) {
             let q_seq = seqs[cur].data.as_slice();
             let q_len = lens_ref[cur];
-            let w = ((q_len + 63) / 64).max(1);
+            let w = q_len.div_ceil(64).max(1);
             unsafe {
                 crate::lcs::famsa_cpu_build_bitmasks_u64(
                     q_seq.as_ptr(),
@@ -556,6 +557,24 @@ pub fn compute_dist_matrix_f32(
         }
     }
 
+    let pow075_lut: Vec<f64> = if !pid && measure == DistanceMeasure::Indel075DivLcs {
+        (0..=(2 * max_len + 1)).map(|k| (k as f64).powf(0.75)).collect()
+    } else {
+        Vec::new()
+    };
+
+    #[inline(always)]
+    fn dist_lut_f32(lcs: u32, l1: u32, l2: u32, measure: DistanceMeasure, lut: &[f64]) -> f32 {
+        if lcs == 0 {
+            return f64::from_bits(f64::MAX.to_bits() - 1) as f32;
+        }
+        let indel = (l1 + l2 - 2 * lcs) as usize;
+        match measure {
+            DistanceMeasure::Indel075DivLcs => (lut[indel] / (lcs as f64)) as f32,
+            DistanceMeasure::IndelDivLcs => ((indel as f64) / (lcs as f64)) as f32,
+        }
+    }
+
     let targets_all: Vec<&[u8]> = seqs.iter().map(|s| s.data.as_slice()).collect();
     if square {
         let mut mat = vec![0.0f32; n * n];
@@ -578,7 +597,7 @@ pub fn compute_dist_matrix_f32(
                         row[j] = if pid {
                             calc_pid_f32(lcs_buf[j], len_i, len_j)
                         } else {
-                            calc_dist_f64(lcs_buf[j], len_i, len_j, measure) as f32
+                            dist_lut_f32(lcs_buf[j], len_i, len_j, measure, &pow075_lut)
                         };
                     }
                 },
@@ -608,7 +627,7 @@ pub fn compute_dist_matrix_f32(
                         let v = if pid {
                             calc_pid_f32(lcs_buf[j], len_i, len_j)
                         } else {
-                            calc_dist_f64(lcs_buf[j], len_i, len_j, measure) as f32
+                            dist_lut_f32(lcs_buf[j], len_i, len_j, measure, &pow075_lut)
                         };
                         r.push(v);
                     }
@@ -929,8 +948,7 @@ fn clarans_cluster(
         let mut best1 = f32::MAX;
         let mut best2 = f32::MAX;
         let mut idx1 = 0usize;
-        for mm in 0..n_medoids {
-            let m = cand[mm];
+        for (mm, &m) in cand.iter().enumerate().take(n_medoids) {
             let d = if x == m { 0.0 } else { dist[tri_idx(x, m)] };
             if d < best1 {
                 best2 = best1;
@@ -953,8 +971,7 @@ fn clarans_cluster(
         }
 
         let mut cur_cost = 0.0f32;
-        for mm in 0..n_medoids {
-            let m = candidate[mm];
+        for (mm, &m) in candidate.iter().enumerate().take(n_medoids) {
             dists_nearest[m] = 0.0;
             dists_second[m] = -1.0;
             assign_nearest[m] = mm;
@@ -970,11 +987,10 @@ fn clarans_cluster(
             let x = candidate[xx];
             deltas.fill(0.0);
 
-            for yy in n_medoids..n_elems {
+            for (yy, &y) in candidate.iter().enumerate().take(n_elems).skip(n_medoids) {
                 if yy == xx {
                     continue;
                 }
-                let y = candidate[yy];
                 let dxy = dist[tri_idx(x, y)];
                 let nn = assign_nearest[y];
                 let dn = dists_nearest[y];
@@ -982,20 +998,20 @@ fn clarans_cluster(
                 deltas[nn] += dxy.min(ds) - dn;
                 let change = dxy - dn;
                 if change < 0.0 {
-                    for kk in 0..nn {
-                        deltas[kk] += change;
+                    for d in deltas.iter_mut().take(nn) {
+                        *d += change;
                     }
-                    for kk in (nn + 1)..n_medoids {
-                        deltas[kk] += change;
+                    for d in deltas.iter_mut().take(n_medoids).skip(nn + 1) {
+                        *d += change;
                     }
                 }
             }
 
             let mut mm_new = 1usize.min(n_medoids - 1);
             let mut best_delta = deltas[mm_new];
-            for mm in (mm_new + 1)..n_medoids {
-                if deltas[mm] < best_delta {
-                    best_delta = deltas[mm];
+            for (mm, &d) in deltas.iter().enumerate().take(n_medoids).skip(mm_new + 1) {
+                if d < best_delta {
+                    best_delta = d;
                     mm_new = mm;
                 }
             }
@@ -1377,8 +1393,8 @@ pub fn tree_to_unique(tree: &mut TreeStructure, orig2unique: &[usize], n_uniques
     tree.drain(n_uniques..n_total);
 
     let mut out_ids = vec![0i32; tree.len()];
-    for i in 0..n_uniques {
-        out_ids[i] = i as i32;
+    for (i, slot) in out_ids.iter_mut().enumerate().take(n_uniques) {
+        *slot = i as i32;
     }
     let mut n_dups = 0usize;
 
@@ -1392,10 +1408,7 @@ pub fn tree_to_unique(tree: &mut TreeStructure, orig2unique: &[usize], n_uniques
         let a_is_dup = (out_ids[a] as usize) < n_uniques;
         let b_is_dup = (out_ids[b] as usize) < n_uniques;
 
-        if a == b {
-            n_dups += 1;
-            out_ids[i] = b as i32;
-        } else if a_is_dup && b as i32 == out_ids[a] {
+        if a == b || (a_is_dup && b as i32 == out_ids[a]) {
             n_dups += 1;
             out_ids[i] = b as i32;
         } else if b_is_dup && a as i32 == out_ids[b] {
@@ -1420,7 +1433,7 @@ pub fn tree_to_unique(tree: &mut TreeStructure, orig2unique: &[usize], n_uniques
 /// Expand a unique-sequence guide tree back to include duplicates for Newick export.
 pub fn tree_from_unique(tree: &mut TreeStructure, orig2unique: &[usize]) {
     let n_total = orig2unique.len();
-    let n_uniques = (tree.len() + 1) / 2;
+    let n_uniques = tree.len().div_ceil(2);
     let n_dups = n_total - n_uniques;
     if n_dups == 0 {
         return;
@@ -1452,8 +1465,7 @@ pub fn tree_from_unique(tree: &mut TreeStructure, orig2unique: &[usize]) {
         };
     }
 
-    for i in n_uniques..tree.len() {
-        let (a, b) = tree[i];
+    for &(a, b) in tree.iter().skip(n_uniques) {
         let na = if (a as usize) < n_uniques {
             out_ids[a as usize]
         } else {

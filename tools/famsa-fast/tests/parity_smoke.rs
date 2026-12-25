@@ -41,7 +41,7 @@ fn lcs_simd_matches_scalar_multiword() {
         targets.push(make_seq(&format!("t{}", k), &s, k + 1));
     }
 
-    let w = ((q.data.len() as u32 + 63) / 64).max(1);
+    let w = (q.data.len() as u32).div_ceil(64).max(1);
     let mut u_buf = vec![0u64; 25 * w as usize];
     unsafe {
         famsa_cpu_build_bitmasks_u64(q.data.as_ptr(), q.data.len() as u32, u_buf.as_mut_ptr(), w);
@@ -83,7 +83,7 @@ fn distance_and_pid_exact() {
 
 #[test]
 fn end_to_end_mst_progressive_and_refine() {
-    let seqs = vec![
+    let seqs = [
         make_seq("s0", b"LWTTPDTSPNCRIDQDKDSKLSLVLTKCGSQILANVSLIVV", 0),
         make_seq("s1", b"LWTTPDTSPNCRIDQDKDSKLSLVLTKCGSQILANVSLIV", 1),
         make_seq("s2", b"LWTTPDTSPNCRIDQDKDSKLSLVLTKCGSQILNVSLIVV", 2),

@@ -25,7 +25,7 @@ use crate::tree::{
 };
 use std::time::Instant;
 
-pub const VERSION: &str = "0.3.0 (FAMSA 2.5.2 parity)";
+pub const VERSION: &str = "0.4.0 (FAMSA 2.5.2 parity)";
 
 pub struct RunStats {
     pub n_sequences: usize,
@@ -345,8 +345,7 @@ pub fn run_pipeline(mut params: Params) -> Result<RunStats, String> {
         for (si, s) in sequences.iter().enumerate() {
             orig_to_sorted[s.original_no] = si;
         }
-        for orig_i in 0..n_total {
-            let si = orig_to_sorted[orig_i];
+        for (orig_i, &si) in orig_to_sorted.iter().enumerate().take(n_total) {
             let rep = &unique_gapped[by_u_idx[sorted_to_unique[si]]];
             let mut gs = rep.clone();
             gs.id = sequences[si].id.clone();

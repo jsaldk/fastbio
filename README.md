@@ -123,7 +123,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>25/25 bit-exact</sub></td>
     </tr>
     <tr>
-      <td rowspan="2"><b><a href="tools/famsa-fast/README.md">famsa-fast</a></b><br><sub>FAMSA 2 v2.5.2 · <a href="https://github.com/refresh-bio/FAMSA">Code</a> · <a href="https://doi.org/10.1038/s41587-026-03095-3">Paper</a></sub></td>
+      <td rowspan="2"><b><a href="tools/famsa-fast/README.md">famsa-fast</a></b><br><sub>FAMSA 2 v2.5.2 (v0.4.0) · <a href="https://github.com/refresh-bio/FAMSA">Code</a> · <a href="https://doi.org/10.1038/s41587-026-03095-3">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
       <td><img height="20" src="assets/badges/gpu-6-89x-e2e.svg" alt="6.89x e2e"><br><sub>42–348× tree</sub></td>
       <td><sub>22.7s → <b>3.29s</b> (100k LRR)</sub></td>
@@ -133,9 +133,9 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
       <td><img height="20" src="assets/badges/cpu-2-4-4-6x.svg" alt="2.4-4.6x"><br><sub>e2e (32 thr)</sub></td>
-      <td><sub>22.7s → <b>9.54s</b> (100k) · 2.29→<b>0.50s</b></sub></td>
-      <td><sub>O(N·L) RAM (0 VRAM)</sub></td>
-      <td><sub>16/16 bit-exact</sub></td>
+      <td><sub>22.7s → <b>9.54s</b> (100k) · 4.23→<b>2.06s</b> (2k×500)</sub></td>
+      <td><sub><b>37M</b> vs 372M (−9.9×, 0 VRAM)</sub></td>
+      <td><sub>100% bit-exact (1t=16t)</sub></td>
     </tr>
     <tr>
       <td rowspan="2"><b><a href="tools/plmc-cuda/README.md">plmc-cuda</a></b><br><sub>PLMC <code>1a9a1e9</code> · <a href="https://github.com/debbiemarkslab/plmc">Code</a> · <a href="https://www.nature.com/articles/nbt.3769">Paper</a></sub></td>

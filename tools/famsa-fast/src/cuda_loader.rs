@@ -1,6 +1,7 @@
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
-use std::path::PathBuf;
+
+type MstEdges = (Vec<u32>, Vec<u32>, Vec<f64>);
 
 type InitFn = unsafe extern "C" fn(c_int, *mut c_char, usize, *mut c_int, *mut c_int) -> *mut c_void;
 type DestroyFn = unsafe extern "C" fn(*mut c_void);
@@ -120,19 +121,6 @@ fn candidate_so_paths() -> Vec<String> {
         }
     }
 
-    if let Some(compile_so) = option_env!("FAMSA_CUDA_SO_PATH") {
-        let p = PathBuf::from(compile_so);
-        if p.exists() {
-            paths.push(compile_so.to_string());
-        }
-        if let Some(dir) = p.parent() {
-            let cu12 = dir.join("libfamsa_cuda_cu12.so");
-            if cu12.exists() {
-                paths.push(cu12.to_string_lossy().into_owned());
-            }
-        }
-    }
-
     for name in &names {
         paths.push((*name).to_string());
     }
@@ -159,12 +147,12 @@ impl CudaBackend {
                 if handle.is_null() {
                     continue;
                 }
-                let sym_init = libc::dlsym(handle, b"famsa_cuda_init\0".as_ptr() as *const c_char);
-                let sym_destroy = libc::dlsym(handle, b"famsa_cuda_destroy\0".as_ptr() as *const c_char);
-                let sym_boruvka = libc::dlsym(handle, b"famsa_cuda_boruvka_mst\0".as_ptr() as *const c_char);
-                let sym_dist = libc::dlsym(handle, b"famsa_cuda_dist_matrix_f32\0".as_ptr() as *const c_char);
-                let sym_queries = libc::dlsym(handle, b"famsa_cuda_lcs_queries_vs_all\0".as_ptr() as *const c_char);
-                let sym_wave = libc::dlsym(handle, b"famsa_cuda_align_wave_batch\0".as_ptr() as *const c_char);
+                let sym_init = libc::dlsym(handle, c"famsa_cuda_init".as_ptr());
+                let sym_destroy = libc::dlsym(handle, c"famsa_cuda_destroy".as_ptr());
+                let sym_boruvka = libc::dlsym(handle, c"famsa_cuda_boruvka_mst".as_ptr());
+                let sym_dist = libc::dlsym(handle, c"famsa_cuda_dist_matrix_f32".as_ptr());
+                let sym_queries = libc::dlsym(handle, c"famsa_cuda_lcs_queries_vs_all".as_ptr());
+                let sym_wave = libc::dlsym(handle, c"famsa_cuda_align_wave_batch".as_ptr());
 
                 if sym_init.is_null()
                     || sym_destroy.is_null()
@@ -176,15 +164,15 @@ impl CudaBackend {
                     continue;
                 }
 
-                let init_fn: InitFn = std::mem::transmute(sym_init);
-                let destroy_fn: DestroyFn = std::mem::transmute(sym_destroy);
-                let boruvka_fn: BoruvkaFn = std::mem::transmute(sym_boruvka);
-                let dist_mat_fn: DistMatFn = std::mem::transmute(sym_dist);
-                let queries_lcs_fn: QueriesLcsFn = std::mem::transmute(sym_queries);
+                let init_fn: InitFn = std::mem::transmute::<*mut c_void, InitFn>(sym_init);
+                let destroy_fn: DestroyFn = std::mem::transmute::<*mut c_void, DestroyFn>(sym_destroy);
+                let boruvka_fn: BoruvkaFn = std::mem::transmute::<*mut c_void, BoruvkaFn>(sym_boruvka);
+                let dist_mat_fn: DistMatFn = std::mem::transmute::<*mut c_void, DistMatFn>(sym_dist);
+                let queries_lcs_fn: QueriesLcsFn = std::mem::transmute::<*mut c_void, QueriesLcsFn>(sym_queries);
                 let align_wave_fn: Option<AlignWaveBatchFn> = if sym_wave.is_null() {
                     None
                 } else {
-                    Some(std::mem::transmute(sym_wave))
+                    Some(std::mem::transmute::<*mut c_void, AlignWaveBatchFn>(sym_wave))
                 };
 
                 let mut name_buf = [0u8; 256];
@@ -230,7 +218,7 @@ impl CudaBackend {
         offsets: &[u64],
         lens: &[u32],
         dist_mode: i32,
-    ) -> Result<(Vec<u32>, Vec<u32>, Vec<f64>), i32> {
+    ) -> Result<MstEdges, i32> {
         let m = (n_seqs as usize).saturating_sub(1);
         let mut out_u = vec![0u32; m];
         let mut out_v = vec![0u32; m];
@@ -316,6 +304,7 @@ impl CudaBackend {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn align_wave_batch(
         &self,
         tasks: &[FamsaDpTaskDesc],
