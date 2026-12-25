@@ -1,6 +1,6 @@
 [package]
 name = "diamond-fast"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Clean-room Rust + C11 SIMD + dual CUDA 13/12 acceleration of DIAMOND protein alignment"

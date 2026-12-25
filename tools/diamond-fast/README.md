@@ -9,7 +9,7 @@
 
 ## What it is
 
-`diamond-fast` (v0.2.0) is a clean-room native Rust + C11 SIMD (runtime-dispatched AVX-512 / AVX2 / scalar) + dual CUDA 13 / CUDA 12 (`dlopen`) drop-in acceleration of **DIAMOND 2.1.24** `makedb` and `blastp`. It links only `libc`, `libm`, and `libgcc_s` with zero external Rust crates and zero link-time CUDA dependencies.
+`diamond-fast` (v0.3.0) is a clean-room native Rust + C11 SIMD (runtime-dispatched AVX-512 / AVX2 / scalar) + dual CUDA 13 / CUDA 12 (`dlopen`) drop-in acceleration of **DIAMOND 2.1.24** `makedb` and `blastp`. It links only `libc`, `libm`, and `libgcc_s` with zero external Rust crates and zero link-time CUDA dependencies.
 
 Key architectural elements:
 
@@ -18,7 +18,9 @@ Key architectural elements:
 - **Per-target associative deduplication & left-maximal filtering:** Both CPU SIMD (`csrc/`) and GPU CUDA (`cuda/`) kernels apply an exact left-maximal filter and associative per-target `(max_score, min_diag, max_diag)` merge in L1/shared memory, slashing raw candidate volume by >50x while keeping CPU and GPU bit-for-bit identical.
 - **Dual CUDA 13 & CUDA 12 GPU backend (`dlopen`):** Dynamically loads `libdiamond_fast_cuda.so` (CUDA 13, `sm_75`..`sm_120` + `compute_120` PTX) or `libdiamond_fast_cuda_cu12.so` (CUDA 12, `sm_75`..`sm_90` + `compute_90` PTX). Runs Stage 1 seeding + ungapped X-drop, Stage 2 warp-cooperative 32-bit prefix-max banded affine-gap Smith-Waterman (up to band half-width 256), and Stage 3 GPU alignment traceback stats directly on device with automatic CPU fallback (`--device auto` or `CUDA_VISIBLE_DEVICES=""`).
 - **Clean-room `.dmnd` (`DMDF0001`) + direct FASTA(`.gz`):** `diamond-fast makedb` writes a 64-byte-aligned zero-copy `mmap` binary database (`DMDF0001` format). `diamond-fast blastp` reads either `diamond-fast` `.dmnd` databases or plain/gzipped FASTA files directly via `-d <targets.faa[.gz]>`.
-- **Byte-exact determinism & fail-closed CLI:** Identical MD5 output across `1t`, `16t`, `scalar`, `AVX2`, `CUDA 13`, `CUDA 12`, and `CUDA_VISIBLE_DEVICES=""` CPU fallback. Unsupported subcommands (such as `blastx`, `cluster`, `deepclust`, `getseq`, `view`) and malformed inputs fail closed (`rc != 0`).
+- **Exact `i16` AVX2/AVX-512 banded Smith-Waterman & Lazy-E skip:** Stage 2 scores bands in 16-lane AVX2 / 32-lane AVX-512 saturating `int16_t` with vectorized `vpshufb` BLOSUM62 lookups (zero scalar gather stalls), unaligned ZMM loads/stores only, automatic `int32_t` fallback at score `>= 20,000`, and an exact Lazy-E skip that bypasses the prefix-max gap scan whenever no cell in the vector can open a positive horizontal gap (2.17x–2.34x faster SW stage).
+- **Parallel bucketed deduplication & hoisted-weight seeding:** Stage 1.5 uses a two-pass `qid` counting scatter with parallel per-query deduplication and top-M capping (2.4x–2.9x faster dedup), while Stage 1 hoists seed-weight dispatch outside the position loop with a packed prefetch slot struct.
+- **Byte-exact determinism & fail-closed CLI:** Identical MD5 output across `1t`, `8t`, `16t`, `scalar`, `AVX2`, `AVX-512`, `CUDA 13`, `CUDA 12`, and `CUDA_VISIBLE_DEVICES=""` CPU fallback. Unsupported subcommands (such as `blastx`, `cluster`, `deepclust`, `getseq`, `view`) and malformed inputs fail closed (`rc != 0`).
 
 ## Speed
 
@@ -64,6 +66,18 @@ Workload (500q x 150k, 16t)            Stock     v0.1.0    v0.2.0    vs v0.1.0  
 makedb (tantan masking)                5.46s     13.71s    9.53s     1.44x       0.57x      745 MB -> 1152 MB -> 587 MB       DMND byte-exact
 blastp default                         5.30s     4.47s     3.42s     1.31x       1.55x      831 MB -> 681 MB -> 696 MB        SHA-256 exact
 blastp --sensitive                     14.12s    24.03s    8.94s     2.69x       1.58x      1005 MB -> 760 MB -> 786 MB       SHA-256 exact
+```
+
+### v0.3.0 CPU Upgrade (AMD EPYC 7452, AVX2 SIMD, median-of-3, 500q x 200,000 protein targets / 48.4M aa)
+
+```text
+Workload (500q x 200k)                 v0.2.0    v0.3.0    Speedup   RSS (v0.2.0 -> v0.3.0)   Parity (MD5)
+--------------------------------------------------------------------------------------------------------------------
+blastp default 1t                      7.86s     5.84s     1.35x     103 MB -> 103 MB         1t=8t=16t=scalar exact
+blastp default 8t                      1.22s     0.94s     1.30x     87 MB -> 103 MB          1t=8t=16t=scalar exact
+blastp default 16t                     0.73s     0.55s     1.33x     78 MB -> 90 MB           1t=8t=16t=scalar exact
+blastp --sensitive 8t                  2.94s     2.16s     1.36x     130 MB -> 161 MB         8t=16t exact
+blastp --sensitive 16t                 1.59s     1.23s     1.29x     126 MB -> 152 MB         8t=16t exact
 ```
 
 ## Verified Parity & Determinism

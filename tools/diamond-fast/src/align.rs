@@ -157,65 +157,164 @@ pub fn deduplicate_hits_capped(
     base_band: i32,
     max_per_query: usize,
 ) -> Vec<SwTask> {
-    if hits.is_empty() {
-        return Vec::new();
+    deduplicate_hits_capped_threads(hits, base_band, max_per_query, 1)
+}
+
+#[inline]
+fn dedup_query_bucket(
+    bucket: &mut [UngappedHit],
+    base_band: i32,
+    max_per_query: usize,
+    out: &mut Vec<SwTask>,
+) {
+    if bucket.is_empty() {
+        return;
     }
-    hits.sort_unstable_by(|a, b| {
-        a.qid
-            .cmp(&b.qid)
-            .then_with(|| a.tid.cmp(&b.tid))
+    bucket.sort_unstable_by(|a, b| {
+        a.tid
+            .cmp(&b.tid)
             .then_with(|| b.score.cmp(&a.score))
             .then_with(|| a.diag.cmp(&b.diag))
     });
 
-    let mut tasks = Vec::with_capacity(hits.len().min(65536));
+    let mut q_cands: Vec<(i32, SwTask)> = Vec::new();
     let mut i = 0usize;
-    while i < hits.len() {
-        let qid = hits[i].qid;
-        let mut q_cands: Vec<(i32, SwTask)> = Vec::new();
-        while i < hits.len() && hits[i].qid == qid {
-            let tid = hits[i].tid;
-            let best_score = hits[i].score;
-            let best_diag = hits[i].diag;
-            let mut d_lo = hits[i].d_lo;
-            let mut d_hi = hits[i].d_hi;
+    let qid = bucket[0].qid;
+    while i < bucket.len() {
+        let tid = bucket[i].tid;
+        let best_score = bucket[i].score;
+        let best_diag = bucket[i].diag;
+        let mut d_lo = bucket[i].d_lo;
+        let mut d_hi = bucket[i].d_hi;
+        let mut j = i + 1;
+        while j < bucket.len() && bucket[j].tid == tid {
+            if bucket[j].d_lo < d_lo {
+                d_lo = bucket[j].d_lo;
+            }
+            if bucket[j].d_hi > d_hi {
+                d_hi = bucket[j].d_hi;
+            }
+            j += 1;
+        }
+        // Clamp extreme repeat-induced diagonal spreads safely around best_diag
+        if d_lo > d_hi || d_hi.saturating_sub(d_lo) > 440 {
+            d_lo = best_diag;
+            d_hi = best_diag;
+        }
+        let center_diag = d_lo + (d_hi - d_lo) / 2;
+        let half_span = (d_hi - d_lo + 1) / 2 + 24;
+        let band_half = half_span.clamp(base_band, 256);
+        q_cands.push((
+            best_score,
+            SwTask {
+                qid,
+                tid,
+                center_diag,
+                band_half,
+            },
+        ));
+        i = j;
+    }
+    if q_cands.len() > max_per_query {
+        q_cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.tid.cmp(&b.1.tid)));
+        q_cands.truncate(max_per_query);
+        q_cands.sort_unstable_by(|a, b| a.1.tid.cmp(&b.1.tid));
+    }
+    for (_, tk) in q_cands {
+        out.push(tk);
+    }
+}
+
+pub fn deduplicate_hits_capped_threads(
+    hits: &mut [UngappedHit],
+    base_band: i32,
+    max_per_query: usize,
+    threads: usize,
+) -> Vec<SwTask> {
+    if hits.is_empty() {
+        return Vec::new();
+    }
+    if hits.len() < 16384 || threads <= 1 {
+        hits.sort_unstable_by(|a, b| {
+            a.qid
+                .cmp(&b.qid)
+                .then_with(|| a.tid.cmp(&b.tid))
+                .then_with(|| b.score.cmp(&a.score))
+                .then_with(|| a.diag.cmp(&b.diag))
+        });
+        let mut tasks = Vec::with_capacity(hits.len().min(65536));
+        let mut i = 0usize;
+        while i < hits.len() {
+            let qid = hits[i].qid;
             let mut j = i + 1;
-            while j < hits.len() && hits[j].qid == qid && hits[j].tid == tid {
-                if hits[j].d_lo < d_lo {
-                    d_lo = hits[j].d_lo;
-                }
-                if hits[j].d_hi > d_hi {
-                    d_hi = hits[j].d_hi;
-                }
+            while j < hits.len() && hits[j].qid == qid {
                 j += 1;
             }
-            // Clamp extreme repeat-induced diagonal spreads safely around best_diag
-            if d_lo > d_hi || d_hi.saturating_sub(d_lo) > 440 {
-                d_lo = best_diag;
-                d_hi = best_diag;
-            }
-            let center_diag = d_lo + (d_hi - d_lo) / 2;
-            let half_span = (d_hi - d_lo + 1) / 2 + 24;
-            let band_half = half_span.clamp(base_band, 256);
-            q_cands.push((
-                best_score,
-                SwTask {
-                    qid,
-                    tid,
-                    center_diag,
-                    band_half,
-                },
-            ));
+            dedup_query_bucket(&mut hits[i..j], base_band, max_per_query, &mut tasks);
             i = j;
         }
-        if q_cands.len() > max_per_query {
-            q_cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.tid.cmp(&b.1.tid)));
-            q_cands.truncate(max_per_query);
-            q_cands.sort_unstable_by(|a, b| a.1.tid.cmp(&b.1.tid));
+        return tasks;
+    }
+
+    // Two-pass O(N) counting bucket scatter by `qid` followed by parallel per-query dedup.
+    let mut max_qid = 0u32;
+    for h in hits.iter() {
+        if h.qid > max_qid {
+            max_qid = h.qid;
         }
-        for (_, tk) in q_cands {
-            tasks.push(tk);
-        }
+    }
+    let nq = (max_qid as usize) + 1;
+    let mut counts = vec![0usize; nq];
+    for h in hits.iter() {
+        counts[h.qid as usize] += 1;
+    }
+    let mut offsets = vec![0usize; nq + 1];
+    for q in 0..nq {
+        offsets[q + 1] = offsets[q] + counts[q];
+    }
+    let mut cursor = offsets[..nq].to_vec();
+    let mut scattered = vec![UngappedHit::default(); hits.len()];
+    for &h in hits.iter() {
+        let dst = cursor[h.qid as usize];
+        cursor[h.qid as usize] += 1;
+        scattered[dst] = h;
+    }
+
+    let nw = threads.min(nq.max(1));
+    let chunk = nq.div_ceil(nw);
+    let base_ptr = scattered.as_mut_ptr() as usize;
+    let parts: Vec<Vec<SwTask>> = std::thread::scope(|sc| {
+        let handles: Vec<_> = (0..nw)
+            .map(|t| {
+                let lo_q = t * chunk;
+                let hi_q = (lo_q + chunk).min(nq);
+                let offsets = &offsets;
+                sc.spawn(move || {
+                    let mut local = Vec::new();
+                    for q in lo_q..hi_q {
+                        let a = offsets[q];
+                        let b = offsets[q + 1];
+                        if a < b {
+                            let slice = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    (base_ptr as *mut UngappedHit).add(a),
+                                    b - a,
+                                )
+                            };
+                            dedup_query_bucket(slice, base_band, max_per_query, &mut local);
+                        }
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let total: usize = parts.iter().map(|p| p.len()).sum();
+    let mut tasks = Vec::with_capacity(total);
+    for p in parts {
+        tasks.extend_from_slice(&p);
     }
     tasks
 }

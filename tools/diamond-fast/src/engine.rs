@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use crate::align::{
-    banded_sw_traceback, deduplicate_hits_capped, format_row, Alignment, OutCol, SwScoreResult,
-    SwTask, UngappedHit,
+    banded_sw_traceback, deduplicate_hits_capped_threads, format_row, Alignment, OutCol,
+    SwScoreResult, SwTask, UngappedHit,
 };
 use crate::cuda::{CudaAlnStats, CudaTbTask, GpuBackend};
 use crate::db::TargetDb;
@@ -190,7 +190,7 @@ pub fn run_blastp(cfg: &SearchConfig) -> Result<SearchStats, String> {
         // Stage 1.5: Deterministic deduplication + top-M ungapped cap per query
         let ts2 = Instant::now();
         let cand_cap = cfg.sensitivity.max_sw_cands_per_query(cfg.max_target_seqs);
-        let tasks = deduplicate_hits_capped(&mut raw_hits, base_band, cand_cap);
+        let tasks = deduplicate_hits_capped_threads(&mut raw_hits, base_band, cand_cap, threads);
         let n_tasks = tasks.len();
         drop(raw_hits);
         acc_dedup += ts2.elapsed().as_secs_f64();

@@ -719,7 +719,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/diamond-fast/README.md">diamond-fast</a></b><br><sub>DIAMOND 2.1.24 · <a href="https://github.com/bbuchfink/diamond">Code</a> · <a href="https://doi.org/10.1038/s41592-021-01101-x">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-1-7-4-0x.svg" alt="1.7-4.0x"><br><sub>1.58× <code>--sensitive</code> (2.69× v0.1, seed 3.09×) · 1.55× default (16t, v0.2.0)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-1-7-4-0x.svg" alt="1.7-4.0x"><br><sub>1.58× <code>--sensitive</code> (2.69× v0.1, seed 3.09×) · 1.55× default (16t, v0.2.0) · v0.3.0: 1.36× <code>--sens</code> (8t) · 1.35× def (1t) · SW 2.34× vs v0.2.0</sub></td>
       <td><sub>14.1s → <b>8.94s</b> (<code>--sens</code>) · 5.30s → <b>3.42s</b> (def)</sub></td>
       <td><sub>1152M → <b>587M</b> <code>makedb</code> (−49%, 0 VRAM)</sub></td>
       <td><sub>100% SHA-256 bit-exact vs v0.1.0</sub></td>

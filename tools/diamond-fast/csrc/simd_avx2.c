@@ -56,6 +56,82 @@ static inline void aa_to_red13_avx2(const uint8_t* src, uint8_t* dst, uint32_t l
     }
 }
 
+typedef struct {
+    uint64_t key;
+    uint64_t h;
+    uint64_t bm;
+    uint32_t widx;
+    uint32_t pos;
+} DfPfSlotAvx2;
+
+static inline void df_probe_hit_avx2(
+    const DfSeedCtx* ctx,
+    const uint8_t*   tseq,
+    const uint8_t*   tred,
+    uint32_t         tlen,
+    uint32_t         qpos_t,
+    uint64_t         key,
+    uint64_t         h,
+    const uint32_t*  bstarts,
+    const uint64_t*  ekeys,
+    const uint64_t*  evals,
+    uint32_t         bucket_mask,
+    int32_t          strong_cut,
+    uint32_t         epoch,
+    uint32_t*        seen_epoch,
+    uint64_t*        best_pk,
+    int32_t*         d_lo_arr,
+    int32_t*         d_hi_arr,
+    uint32_t*        touched,
+    uint32_t*        n_touched) {
+    uint32_t bkt = (uint32_t)((h >> 18) & bucket_mask);
+    uint32_t lo = bstarts[bkt];
+    uint32_t hi = bstarts[bkt + 1];
+    uint8_t prev_tred = (qpos_t > 0) ? tred[qpos_t - 1] : 13u;
+
+    for (uint32_t e = lo; e < hi; e++) {
+        if (ekeys[e] != key) continue;
+        uint64_t val = evals[e];
+        uint32_t qid = (uint32_t)(val >> 32);
+        uint32_t qpos = (uint32_t)(val & 0xFFFFFFFFu);
+        uint64_t qoff = ctx->q_offsets[qid];
+        if (qpos > 0 && prev_tred < 13u && ctx->q_red[qoff + qpos - 1] == prev_tred) {
+            continue;
+        }
+        int32_t sc = df_ungapped_xdrop(
+            ctx->q_seqs + qoff,
+            (int32_t)ctx->q_lengths[qid],
+            (int32_t)qpos,
+            tseq,
+            (int32_t)tlen,
+            (int32_t)qpos_t,
+            ctx->mat32,
+            ctx->xdrop_ungap);
+        if (sc >= ctx->ungapped_cutoff) {
+            int32_t diag = (int32_t)qpos - (int32_t)qpos_t;
+            uint64_t pk = df_pack_sd_avx2(sc, diag);
+            if (seen_epoch[qid] != epoch) {
+                seen_epoch[qid] = epoch;
+                best_pk[qid] = pk;
+                if (sc >= strong_cut) {
+                    d_lo_arr[qid] = diag;
+                    d_hi_arr[qid] = diag;
+                } else {
+                    d_lo_arr[qid] = INT32_MAX;
+                    d_hi_arr[qid] = INT32_MIN;
+                }
+                touched[(*n_touched)++] = qid;
+            } else {
+                if (pk > best_pk[qid]) best_pk[qid] = pk;
+                if (sc >= strong_cut) {
+                    if (diag < d_lo_arr[qid]) d_lo_arr[qid] = diag;
+                    if (diag > d_hi_arr[qid]) d_hi_arr[qid] = diag;
+                }
+            }
+        }
+    }
+}
+
 void df_scan_targets_avx2(
     const DfSeedCtx* ctx,
     const uint8_t*   t_seqs,
@@ -100,6 +176,39 @@ void df_scan_targets_avx2(
         }
         uint32_t n_touched = 0;
 
+#define DF_SCAN_SHAPE_LOOP_AVX2(...)                                                         \
+    do {                                                                                     \
+        for (uint32_t pos = 0; pos <= lim; pos++) {                                          \
+            if (pos < lim) {                                                                 \
+                const uint8_t* p = tred + pos;                                               \
+                uint64_t key = 0;                                                            \
+                uint8_t bad = 0;                                                             \
+                __VA_ARGS__                                                                  \
+                if (!bad) {                                                                  \
+                    uint64_t h = df_mix64(key);                                              \
+                    uint32_t widx = (uint32_t)((h >> 39) & bmask_w);                         \
+                    uint64_t bm = (1ULL << (h & 63u))                                        \
+                                | (1ULL << ((h >> 6) & 63u))                                 \
+                                | (1ULL << ((h >> 12) & 63u));                               \
+                    __builtin_prefetch(&bloom[widx], 0, 3);                                  \
+                    DfPfSlotAvx2* sl = &pf[(pf_head + pf_count) & (PF - 1)];                 \
+                    sl->key = key; sl->h = h; sl->bm = bm; sl->widx = widx; sl->pos = pos;   \
+                    pf_count++;                                                              \
+                }                                                                            \
+            }                                                                                \
+            while (pf_count >= PF || (pos == lim && pf_count > 0)) {                         \
+                const DfPfSlotAvx2* sl = &pf[pf_head];                                       \
+                pf_head = (pf_head + 1) & (PF - 1);                                          \
+                pf_count--;                                                                  \
+                if ((bloom[sl->widx] & sl->bm) != sl->bm) continue;                          \
+                df_probe_hit_avx2(                                                           \
+                    ctx, tseq, tred, tlen, sl->pos, sl->key, sl->h,                          \
+                    bstarts, ekeys, evals, bucket_mask, strong_cut, epoch,                   \
+                    seen_epoch, best_pk, d_lo_arr, d_hi_arr, touched, &n_touched);           \
+            }                                                                                \
+        }                                                                                    \
+    } while (0)
+
         for (uint32_t s = 0; s < ctx->num_shapes; s++) {
             const DfShapeDesc* sh = &ctx->shapes[s];
             uint32_t span = sh->span;
@@ -117,130 +226,52 @@ void df_scan_targets_avx2(
             uint8_t o4 = sh->offsets[4], o5 = sh->offsets[5], o6 = sh->offsets[6], o7 = sh->offsets[7];
             uint8_t o8 = sh->offsets[8], o9 = sh->offsets[9];
 
-            /* Software-pipelined bloom prefetch ring buffer (overlaps 16 independent L2/L3 loads). */
             enum { PF = 16 };
-            uint64_t pf_key[PF];
-            uint64_t pf_h[PF];
-            uint64_t pf_bm[PF];
-            uint32_t pf_widx[PF];
-            uint32_t pf_pos[PF];
+            DfPfSlotAvx2 pf[PF];
             uint32_t pf_head = 0, pf_count = 0;
 
-            for (uint32_t pos = 0; pos <= lim; pos++) {
-                if (pos < lim) {
-                    const uint8_t* p = tred + pos;
-                    uint64_t key = 0;
-                    uint8_t bad = 0;
-                    if (weight == 9u) {
-                        uint8_t c0 = p[o0], c1 = p[o1], c2 = p[o2], c3 = p[o3], c4 = p[o4];
-                        uint8_t c5 = p[o5], c6 = p[o6], c7 = p[o7], c8 = p[o8];
-                        bad = (c0 >= 13u) | (c1 >= 13u) | (c2 >= 13u) | (c3 >= 13u) | (c4 >= 13u)
-                            | (c5 >= 13u) | (c6 >= 13u) | (c7 >= 13u) | (c8 >= 13u);
-                        key = ((uint64_t)c0 << 32) | ((uint64_t)c1 << 28) | ((uint64_t)c2 << 24)
-                            | ((uint64_t)c3 << 20) | ((uint64_t)c4 << 16) | ((uint64_t)c5 << 12)
-                            | ((uint64_t)c6 << 8)  | ((uint64_t)c7 << 4)  | (uint64_t)c8;
-                    } else if (weight == 8u) {
-                        uint8_t c0 = p[o0], c1 = p[o1], c2 = p[o2], c3 = p[o3];
-                        uint8_t c4 = p[o4], c5 = p[o5], c6 = p[o6], c7 = p[o7];
-                        bad = (c0 >= 13u) | (c1 >= 13u) | (c2 >= 13u) | (c3 >= 13u)
-                            | (c4 >= 13u) | (c5 >= 13u) | (c6 >= 13u) | (c7 >= 13u);
-                        key = ((uint64_t)c0 << 28) | ((uint64_t)c1 << 24) | ((uint64_t)c2 << 20)
-                            | ((uint64_t)c3 << 16) | ((uint64_t)c4 << 12) | ((uint64_t)c5 << 8)
-                            | ((uint64_t)c6 << 4)  | (uint64_t)c7;
-                    } else if (weight == 10u) {
-                        uint8_t c0 = p[o0], c1 = p[o1], c2 = p[o2], c3 = p[o3], c4 = p[o4];
-                        uint8_t c5 = p[o5], c6 = p[o6], c7 = p[o7], c8 = p[o8], c9 = p[o9];
-                        bad = (c0 >= 13u) | (c1 >= 13u) | (c2 >= 13u) | (c3 >= 13u) | (c4 >= 13u)
-                            | (c5 >= 13u) | (c6 >= 13u) | (c7 >= 13u) | (c8 >= 13u) | (c9 >= 13u);
-                        key = ((uint64_t)c0 << 36) | ((uint64_t)c1 << 32) | ((uint64_t)c2 << 28)
-                            | ((uint64_t)c3 << 24) | ((uint64_t)c4 << 20) | ((uint64_t)c5 << 16)
-                            | ((uint64_t)c6 << 12) | ((uint64_t)c7 << 8)  | ((uint64_t)c8 << 4)
-                            | (uint64_t)c9;
-                    } else {
-                        for (uint32_t w = 0; w < weight; w++) {
-                            uint8_t c = p[sh->offsets[w]];
-                            bad |= (c >= 13u);
-                            key = (key << 4) | (uint64_t)c;
-                        }
+            if (weight == 9u) {
+                DF_SCAN_SHAPE_LOOP_AVX2({
+                    uint8_t c0 = p[o0], c1 = p[o1], c2 = p[o2], c3 = p[o3], c4 = p[o4];
+                    uint8_t c5 = p[o5], c6 = p[o6], c7 = p[o7], c8 = p[o8];
+                    bad = (c0 >= 13u) | (c1 >= 13u) | (c2 >= 13u) | (c3 >= 13u) | (c4 >= 13u)
+                        | (c5 >= 13u) | (c6 >= 13u) | (c7 >= 13u) | (c8 >= 13u);
+                    key = ((uint64_t)c0 << 32) | ((uint64_t)c1 << 28) | ((uint64_t)c2 << 24)
+                        | ((uint64_t)c3 << 20) | ((uint64_t)c4 << 16) | ((uint64_t)c5 << 12)
+                        | ((uint64_t)c6 << 8)  | ((uint64_t)c7 << 4)  | (uint64_t)c8;
+                });
+            } else if (weight == 8u) {
+                DF_SCAN_SHAPE_LOOP_AVX2({
+                    uint8_t c0 = p[o0], c1 = p[o1], c2 = p[o2], c3 = p[o3];
+                    uint8_t c4 = p[o4], c5 = p[o5], c6 = p[o6], c7 = p[o7];
+                    bad = (c0 >= 13u) | (c1 >= 13u) | (c2 >= 13u) | (c3 >= 13u)
+                        | (c4 >= 13u) | (c5 >= 13u) | (c6 >= 13u) | (c7 >= 13u);
+                    key = ((uint64_t)c0 << 28) | ((uint64_t)c1 << 24) | ((uint64_t)c2 << 20)
+                        | ((uint64_t)c3 << 16) | ((uint64_t)c4 << 12) | ((uint64_t)c5 << 8)
+                        | ((uint64_t)c6 << 4)  | (uint64_t)c7;
+                });
+            } else if (weight == 10u) {
+                DF_SCAN_SHAPE_LOOP_AVX2({
+                    uint8_t c0 = p[o0], c1 = p[o1], c2 = p[o2], c3 = p[o3], c4 = p[o4];
+                    uint8_t c5 = p[o5], c6 = p[o6], c7 = p[o7], c8 = p[o8], c9 = p[o9];
+                    bad = (c0 >= 13u) | (c1 >= 13u) | (c2 >= 13u) | (c3 >= 13u) | (c4 >= 13u)
+                        | (c5 >= 13u) | (c6 >= 13u) | (c7 >= 13u) | (c8 >= 13u) | (c9 >= 13u);
+                    key = ((uint64_t)c0 << 36) | ((uint64_t)c1 << 32) | ((uint64_t)c2 << 28)
+                        | ((uint64_t)c3 << 24) | ((uint64_t)c4 << 20) | ((uint64_t)c5 << 16)
+                        | ((uint64_t)c6 << 12) | ((uint64_t)c7 << 8)  | ((uint64_t)c8 << 4)
+                        | (uint64_t)c9;
+                });
+            } else {
+                DF_SCAN_SHAPE_LOOP_AVX2({
+                    for (uint32_t w = 0; w < weight; w++) {
+                        uint8_t c = p[sh->offsets[w]];
+                        bad |= (c >= 13u);
+                        key = (key << 4) | (uint64_t)c;
                     }
-                    if (!bad) {
-                        uint64_t h = df_mix64(key);
-                        uint32_t widx = (uint32_t)((h >> 39) & bmask_w);
-                        uint64_t bm = (1ULL << (h & 63u))
-                                    | (1ULL << ((h >> 6) & 63u))
-                                    | (1ULL << ((h >> 12) & 63u));
-                        __builtin_prefetch(&bloom[widx], 0, 3);
-                        uint32_t slot = (pf_head + pf_count) & (PF - 1);
-                        pf_key[slot] = key;
-                        pf_h[slot] = h;
-                        pf_bm[slot] = bm;
-                        pf_widx[slot] = widx;
-                        pf_pos[slot] = pos;
-                        pf_count++;
-                    }
-                }
-
-                while (pf_count >= PF || (pos == lim && pf_count > 0)) {
-                    uint32_t slot = pf_head;
-                    pf_head = (pf_head + 1) & (PF - 1);
-                    pf_count--;
-
-                    uint32_t widx = pf_widx[slot];
-                    uint64_t bm = pf_bm[slot];
-                    if ((bloom[widx] & bm) != bm) continue;
-
-                    uint64_t key = pf_key[slot];
-                    uint64_t h = pf_h[slot];
-                    uint32_t qpos_t = pf_pos[slot];
-                    uint32_t bkt = (uint32_t)((h >> 18) & bucket_mask);
-                    uint32_t lo = bstarts[bkt];
-                    uint32_t hi = bstarts[bkt + 1];
-                    uint8_t prev_tred = (qpos_t > 0) ? tred[qpos_t - 1] : 13u;
-
-                    for (uint32_t e = lo; e < hi; e++) {
-                        if (ekeys[e] != key) continue;
-                        uint64_t val = evals[e];
-                        uint32_t qid = (uint32_t)(val >> 32);
-                        uint32_t qpos = (uint32_t)(val & 0xFFFFFFFFu);
-                        uint64_t qoff = ctx->q_offsets[qid];
-                        if (qpos > 0 && prev_tred < 13u && ctx->q_red[qoff + qpos - 1] == prev_tred) {
-                            continue;
-                        }
-                        int32_t sc = df_ungapped_xdrop(
-                            ctx->q_seqs + qoff,
-                            (int32_t)ctx->q_lengths[qid],
-                            (int32_t)qpos,
-                            tseq,
-                            (int32_t)tlen,
-                            (int32_t)qpos_t,
-                            ctx->mat32,
-                            ctx->xdrop_ungap);
-                        if (sc >= ctx->ungapped_cutoff) {
-                            int32_t diag = (int32_t)qpos - (int32_t)qpos_t;
-                            uint64_t pk = df_pack_sd_avx2(sc, diag);
-                            if (seen_epoch[qid] != epoch) {
-                                seen_epoch[qid] = epoch;
-                                best_pk[qid] = pk;
-                                if (sc >= strong_cut) {
-                                    d_lo_arr[qid] = diag;
-                                    d_hi_arr[qid] = diag;
-                                } else {
-                                    d_lo_arr[qid] = INT32_MAX;
-                                    d_hi_arr[qid] = INT32_MIN;
-                                }
-                                touched[n_touched++] = qid;
-                            } else {
-                                if (pk > best_pk[qid]) best_pk[qid] = pk;
-                                if (sc >= strong_cut) {
-                                    if (diag < d_lo_arr[qid]) d_lo_arr[qid] = diag;
-                                    if (diag > d_hi_arr[qid]) d_hi_arr[qid] = diag;
-                                }
-                            }
-                        }
-                    }
-                }
+                });
             }
         }
+#undef DF_SCAN_SHAPE_LOOP_AVX2
 
         for (uint32_t k = 0; k < n_touched; k++) {
             uint32_t qid = touched[k];
@@ -265,8 +296,7 @@ void df_scan_targets_avx2(
 
 /* Shift an 8x int32 AVX2 vector left by `k` lanes, filling low lanes with NEG_INF. */
 static inline __m256i shift_left_i32_1(__m256i v, __m256i neg) {
-    __m256i hi_carry = _mm256_permute2x128_si256(neg, v, 0x21); /* low128=v_lo? no: 0x03 -> low=neg_hi, hi=v_lo */
-    hi_carry = _mm256_permute2x128_si256(neg, v, 0x20);         /* low128=neg_lo, hi128=v_lo */
+    __m256i hi_carry = _mm256_permute2x128_si256(neg, v, 0x20);
     return _mm256_alignr_epi8(v, hi_carry, 12);
 }
 
@@ -277,6 +307,205 @@ static inline __m256i shift_left_i32_2(__m256i v, __m256i neg) {
 
 static inline __m256i shift_left_i32_4(__m256i v, __m256i neg) {
     return _mm256_permute2x128_si256(neg, v, 0x20);
+}
+
+/* Shift a 16x int16 AVX2 vector left by `k` lanes, filling low lanes with NEG_INF_16. */
+static inline __m256i shift_left_i16_1(__m256i v, __m256i neg) {
+    __m256i hi_carry = _mm256_permute2x128_si256(neg, v, 0x20);
+    return _mm256_alignr_epi8(v, hi_carry, 14);
+}
+
+static inline __m256i shift_left_i16_2(__m256i v, __m256i neg) {
+    __m256i hi_carry = _mm256_permute2x128_si256(neg, v, 0x20);
+    return _mm256_alignr_epi8(v, hi_carry, 12);
+}
+
+static inline __m256i shift_left_i16_4(__m256i v, __m256i neg) {
+    __m256i hi_carry = _mm256_permute2x128_si256(neg, v, 0x20);
+    return _mm256_alignr_epi8(v, hi_carry, 8);
+}
+
+static inline __m256i shift_left_i16_8(__m256i v, __m256i neg) {
+    return _mm256_permute2x128_si256(neg, v, 0x20);
+}
+
+static inline DfSwScoreResult banded_sw_one_i32_avx2(
+    const uint8_t* q, const int8_t* qb, int32_t qlen,
+    const uint8_t* t, int32_t tlen,
+    int32_t center, int32_t bh,
+    const int8_t* mat32, int32_t gap_open, int32_t gap_extend,
+    int32_t* h_buf0, int32_t* h_buf1, int32_t* f_buf0, int32_t* f_buf1) {
+    const int32_t g_open_ext = gap_open + gap_extend;
+    const __m256i v_zero = _mm256_setzero_si256();
+    const __m256i v_neg = _mm256_set1_epi32(DF_NEG_INF);
+    const __m256i v_goe = _mm256_set1_epi32(g_open_ext);
+    const __m256i v_ge1 = _mm256_set1_epi32(gap_extend);
+    const __m256i v_ge2 = _mm256_set1_epi32(gap_extend * 2);
+    const __m256i v_ge4 = _mm256_set1_epi32(gap_extend * 4);
+    const __m256i v_decay_carry = _mm256_setr_epi32(
+        0, gap_extend * 1, gap_extend * 2, gap_extend * 3,
+        gap_extend * 4, gap_extend * 5, gap_extend * 6, gap_extend * 7);
+    const __m128i v128_1f = _mm_set1_epi8(0x1F);
+    const __m128i v128_0f = _mm_set1_epi8(0x0F);
+    const __m128i v128_15 = _mm_set1_epi8(15);
+
+    if (bh > 256) bh = 256;
+    int32_t bw = 2 * bh + 1;
+
+    int32_t* h_prev = h_buf0;
+    int32_t* h_curr = h_buf1;
+    int32_t* f_prev = f_buf0;
+    int32_t* f_curr = f_buf1;
+    for (int32_t b = 0; b <= bw + 8; b++) {
+        h_prev[b] = 0;
+        f_prev[b] = DF_NEG_INF;
+    }
+
+    int32_t best_score = 0, best_i = -1, best_j = -1;
+    int32_t i_start = center - bh;
+    if (i_start < 0) i_start = 0;
+    int32_t i_end = (tlen - 1) + center + bh;
+    if (i_end >= qlen) i_end = qlen - 1;
+
+    for (int32_t i = i_start; i <= i_end; i++) {
+        int32_t j_min = i - center - bh;
+        int32_t j_lo = j_min > 0 ? j_min : 0;
+        int32_t j_hi = i - center + bh;
+        if (j_hi >= tlen) j_hi = tlen - 1;
+        const int8_t* row_mat = mat32 + ((uint32_t)(q[i] & 0x1Fu) << 5);
+        int32_t bias_i = (int32_t)qb[i];
+        const __m128i lut_lo = _mm_loadu_si128((const __m128i*)row_mat);
+        const __m128i lut_hi = _mm_loadu_si128((const __m128i*)(row_mat + 16));
+
+        int32_t b_lo = j_lo - j_min;
+        int32_t b_hi = j_hi - j_min;
+        if (b_lo > 0) {
+            h_curr[b_lo - 1] = 0;
+            f_curr[b_lo - 1] = DF_NEG_INF;
+        }
+        h_curr[b_hi + 1] = 0;
+        f_curr[b_hi + 1] = DF_NEG_INF;
+        h_prev[bw] = DF_NEG_INF;
+        f_prev[bw] = DF_NEG_INF;
+
+        int32_t e_carry = DF_NEG_INF;
+        int32_t j = j_lo;
+
+        if (j == 0 && j <= j_hi) {
+            int32_t b = j - j_min;
+            int32_t m = (int32_t)row_mat[t[0] & 0x1Fu] - bias_i;
+            int32_t f_val = DF_NEG_INF;
+            if (i > 0 && b + 1 < bw) {
+                int32_t fo = h_prev[b + 1] - g_open_ext;
+                int32_t fe = f_prev[b + 1] - gap_extend;
+                f_val = fe >= fo ? fe : fo;
+            }
+            f_curr[b] = f_val;
+            int32_t h = m > 0 ? m : 0;
+            if (f_val > h) h = f_val;
+            h_curr[b] = h;
+            e_carry = h - g_open_ext;
+            if (h > best_score) {
+                best_score = h;
+                best_i = i;
+                best_j = 0;
+            }
+            j = 1;
+        }
+
+        if (i > 0) {
+            __m256i v_bias = _mm256_set1_epi32(bias_i);
+            __m256i v_best = _mm256_set1_epi32(best_score);
+            for (; j + 7 <= j_hi; j += 8) {
+                int32_t b = j - j_min;
+                __m128i raw = _mm_loadl_epi64((const __m128i*)(t + j));
+                __m128i code = _mm_and_si128(raw, v128_1f);
+                __m128i idx_v = _mm_and_si128(code, v128_0f);
+                __m128i hi_sel = _mm_cmpgt_epi8(code, v128_15);
+                __m128i s8 = _mm_blendv_epi8(
+                    _mm_shuffle_epi8(lut_lo, idx_v),
+                    _mm_shuffle_epi8(lut_hi, idx_v),
+                    hi_sel);
+                __m256i v_sub = _mm256_sub_epi32(_mm256_cvtepi8_epi32(s8), v_bias);
+                __m256i v_hp = _mm256_loadu_si256((const __m256i*)(h_prev + b));
+                __m256i v_m = _mm256_add_epi32(v_hp, v_sub);
+
+                __m256i v_hp1 = _mm256_loadu_si256((const __m256i*)(h_prev + b + 1));
+                __m256i v_fp1 = _mm256_loadu_si256((const __m256i*)(f_prev + b + 1));
+                __m256i v_f = _mm256_max_epi32(
+                    _mm256_sub_epi32(v_hp1, v_goe),
+                    _mm256_sub_epi32(v_fp1, v_ge1));
+                _mm256_storeu_si256((__m256i*)(f_curr + b), v_f);
+
+                __m256i v_h0 = _mm256_max_epi32(v_zero, _mm256_max_epi32(v_m, v_f));
+
+                __m256i v_e_from_carry = _mm256_sub_epi32(_mm256_set1_epi32(e_carry), v_decay_carry);
+                __m256i v_open = shift_left_i32_1(_mm256_sub_epi32(v_h0, v_goe), v_neg);
+                __m256i v_e = _mm256_max_epi32(v_e_from_carry, v_open);
+                v_e = _mm256_max_epi32(v_e, _mm256_sub_epi32(shift_left_i32_1(v_e, v_neg), v_ge1));
+                v_e = _mm256_max_epi32(v_e, _mm256_sub_epi32(shift_left_i32_2(v_e, v_neg), v_ge2));
+                v_e = _mm256_max_epi32(v_e, _mm256_sub_epi32(shift_left_i32_4(v_e, v_neg), v_ge4));
+
+                __m256i v_h = _mm256_max_epi32(v_h0, v_e);
+                _mm256_storeu_si256((__m256i*)(h_curr + b), v_h);
+
+                int32_t last_h = _mm256_extract_epi32(v_h, 7);
+                int32_t last_e = _mm256_extract_epi32(v_e, 7);
+                int32_t ec1 = last_h - g_open_ext;
+                int32_t ec2 = last_e - gap_extend;
+                e_carry = ec2 >= ec1 ? ec2 : ec1;
+
+                __m256i v_cmp = _mm256_cmpgt_epi32(v_h, v_best);
+                if (!_mm256_testz_si256(v_cmp, v_cmp)) {
+                    for (int32_t k = 0; k < 8; k++) {
+                        int32_t hv = h_curr[b + k];
+                        if (hv > best_score) {
+                            best_score = hv;
+                            best_i = i;
+                            best_j = j + k;
+                        }
+                    }
+                    v_best = _mm256_set1_epi32(best_score);
+                }
+            }
+        }
+
+        for (; j <= j_hi; j++) {
+            int32_t b = j - j_min;
+            int32_t diag_h = (i > 0 && j > 0) ? h_prev[b] : 0;
+            int32_t m = diag_h + ((int32_t)row_mat[t[j] & 0x1Fu] - bias_i);
+            int32_t f_val = DF_NEG_INF;
+            if (i > 0 && b + 1 < bw) {
+                int32_t fo = h_prev[b + 1] - g_open_ext;
+                int32_t fe = f_prev[b + 1] - gap_extend;
+                f_val = fe >= fo ? fe : fo;
+            }
+            f_curr[b] = f_val;
+            int32_t h_no_e = m > 0 ? m : 0;
+            if (f_val > h_no_e) h_no_e = f_val;
+            int32_t e_val = (j > j_lo) ? e_carry : DF_NEG_INF;
+            int32_t h = h_no_e > e_val ? h_no_e : e_val;
+            h_curr[b] = h;
+            int32_t ec1 = h - g_open_ext;
+            int32_t ec2 = e_val - gap_extend;
+            e_carry = ec2 >= ec1 ? ec2 : ec1;
+            if (h > best_score) {
+                best_score = h;
+                best_i = i;
+                best_j = j;
+            }
+        }
+
+        int32_t* tmp = h_prev; h_prev = h_curr; h_curr = tmp;
+        tmp = f_prev; f_prev = f_curr; f_curr = tmp;
+    }
+
+    DfSwScoreResult r;
+    r.score = best_score;
+    r.q_end = best_i;
+    r.t_end = best_j;
+    r.pad = 0;
+    return r;
 }
 
 void df_banded_sw_batch_avx2(
@@ -294,21 +523,35 @@ void df_banded_sw_batch_avx2(
     int32_t          gap_extend,
     DfSwScoreResult* out) {
     const int32_t g_open_ext = gap_open + gap_extend;
-    const __m256i v_zero = _mm256_setzero_si256();
-    const __m256i v_neg = _mm256_set1_epi32(DF_NEG_INF);
-    const __m256i v_goe = _mm256_set1_epi32(g_open_ext);
-    const __m256i v_ge1 = _mm256_set1_epi32(gap_extend);
-    const __m256i v_ge2 = _mm256_set1_epi32(gap_extend * 2);
-    const __m256i v_ge4 = _mm256_set1_epi32(gap_extend * 4);
-    const __m256i v_decay_carry = _mm256_setr_epi32(
-        gap_extend * 1, gap_extend * 2, gap_extend * 3, gap_extend * 4,
-        gap_extend * 5, gap_extend * 6, gap_extend * 7, gap_extend * 8);
+    const int use_i16 = (gap_open >= 0 && gap_extend >= 1 && g_open_ext <= 1024);
+    const int16_t NEG16 = -30000;
+    const int16_t SAT_LIMIT = 20000;
 
-    int32_t __attribute__((aligned(32))) h_buf0[544];
-    int32_t __attribute__((aligned(32))) h_buf1[544];
-    int32_t __attribute__((aligned(32))) f_buf0[544];
-    int32_t __attribute__((aligned(32))) f_buf1[544];
-    int32_t __attribute__((aligned(32))) sub_buf[8];
+    const __m256i v_zero16 = _mm256_setzero_si256();
+    const __m256i v_neg16 = _mm256_set1_epi16(NEG16);
+    const __m256i v_goe16 = _mm256_set1_epi16((int16_t)g_open_ext);
+    const __m256i v_ge1_16 = _mm256_set1_epi16((int16_t)gap_extend);
+    const __m256i v_ge2_16 = _mm256_set1_epi16((int16_t)(gap_extend * 2));
+    const __m256i v_ge4_16 = _mm256_set1_epi16((int16_t)(gap_extend * 4));
+    const __m256i v_ge8_16 = _mm256_set1_epi16((int16_t)(gap_extend * 8));
+    const __m256i v_decay16 = _mm256_setr_epi16(
+        0, (int16_t)(gap_extend * 1), (int16_t)(gap_extend * 2), (int16_t)(gap_extend * 3),
+        (int16_t)(gap_extend * 4), (int16_t)(gap_extend * 5), (int16_t)(gap_extend * 6), (int16_t)(gap_extend * 7),
+        (int16_t)(gap_extend * 8), (int16_t)(gap_extend * 9), (int16_t)(gap_extend * 10), (int16_t)(gap_extend * 11),
+        (int16_t)(gap_extend * 12), (int16_t)(gap_extend * 13), (int16_t)(gap_extend * 14), (int16_t)(gap_extend * 15));
+    const __m128i v128_1f = _mm_set1_epi8(0x1F);
+    const __m128i v128_0f = _mm_set1_epi8(0x0F);
+    const __m128i v128_15 = _mm_set1_epi8(15);
+
+    int16_t __attribute__((aligned(32))) h16_0[560];
+    int16_t __attribute__((aligned(32))) h16_1[560];
+    int16_t __attribute__((aligned(32))) f16_0[560];
+    int16_t __attribute__((aligned(32))) f16_1[560];
+
+    int32_t __attribute__((aligned(32))) h32_0[544];
+    int32_t __attribute__((aligned(32))) h32_1[544];
+    int32_t __attribute__((aligned(32))) f32_0[544];
+    int32_t __attribute__((aligned(32))) f32_1[544];
 
     for (size_t idx = 0; idx < num_tasks; idx++) {
         DfSwTask tk = tasks[idx];
@@ -321,18 +564,26 @@ void df_banded_sw_batch_avx2(
         int32_t center = tk.center_diag;
         int32_t bh = tk.band_half;
         if (bh > 256) bh = 256;
-        int32_t bw = 2 * bh + 1;
 
-        int32_t* h_prev = h_buf0;
-        int32_t* h_curr = h_buf1;
-        int32_t* f_prev = f_buf0;
-        int32_t* f_curr = f_buf1;
-        for (int32_t b = 0; b <= bw + 8; b++) {
-            h_prev[b] = 0;
-            f_prev[b] = DF_NEG_INF;
+        if (!use_i16) {
+            out[idx] = banded_sw_one_i32_avx2(
+                q, qb, qlen, t, tlen, center, bh, mat32, gap_open, gap_extend,
+                h32_0, h32_1, f32_0, f32_1);
+            continue;
         }
 
-        int32_t best_score = 0, best_i = -1, best_j = -1;
+        int32_t bw = 2 * bh + 1;
+        int16_t* h_prev = h16_0;
+        int16_t* h_curr = h16_1;
+        int16_t* f_prev = f16_0;
+        int16_t* f_curr = f16_1;
+        for (int32_t b = 0; b <= bw + 16; b++) {
+            h_prev[b] = 0;
+            f_prev[b] = NEG16;
+        }
+
+        int16_t best_score = 0;
+        int32_t best_i = -1, best_j = -1;
         int32_t i_start = center - bh;
         if (i_start < 0) i_start = 0;
         int32_t i_end = (tlen - 1) + center + bh;
@@ -345,148 +596,158 @@ void df_banded_sw_batch_avx2(
             if (j_hi >= tlen) j_hi = tlen - 1;
             const int8_t* row_mat = mat32 + ((uint32_t)(q[i] & 0x1Fu) << 5);
             int32_t bias_i = (int32_t)qb[i];
+            const __m128i lut_lo = _mm_loadu_si128((const __m128i*)row_mat);
+            const __m128i lut_hi = _mm_loadu_si128((const __m128i*)(row_mat + 16));
 
             int32_t b_lo = j_lo - j_min;
             int32_t b_hi = j_hi - j_min;
-            for (int32_t b = 0; b < b_lo; b++) {
-                h_curr[b] = 0;
-                f_curr[b] = DF_NEG_INF;
+            if (b_lo > 0) {
+                h_curr[b_lo - 1] = 0;
+                f_curr[b_lo - 1] = NEG16;
             }
-            for (int32_t b = b_hi + 1; b <= bw + 8; b++) {
-                h_curr[b] = 0;
-                f_curr[b] = DF_NEG_INF;
-            }
-            /* Ensure out-of-band sentinel at b == bw gives NEG_INF for f_prev[b+1] */
-            h_prev[bw] = DF_NEG_INF;
-            f_prev[bw] = DF_NEG_INF;
+            h_curr[b_hi + 1] = 0;
+            f_curr[b_hi + 1] = NEG16;
+            h_prev[bw] = NEG16;
+            f_prev[bw] = NEG16;
 
-            int32_t e_carry = DF_NEG_INF;
+            int32_t e_carry = NEG16;
             int32_t j = j_lo;
 
-            /* Handle first cell j==0 specially if i>0 && j==0 so diag_h=0 */
             if (j == 0 && j <= j_hi) {
                 int32_t b = j - j_min;
                 int32_t m = (int32_t)row_mat[t[0] & 0x1Fu] - bias_i;
-                int32_t f_val = DF_NEG_INF;
+                int32_t f_val = NEG16;
                 if (i > 0 && b + 1 < bw) {
-                    int32_t fo = h_prev[b + 1] - g_open_ext;
-                    int32_t fe = f_prev[b + 1] - gap_extend;
+                    int32_t fo = (int32_t)h_prev[b + 1] - g_open_ext;
+                    int32_t fe = (int32_t)f_prev[b + 1] - gap_extend;
                     f_val = fe >= fo ? fe : fo;
+                    if (f_val < NEG16) f_val = NEG16;
                 }
-                f_curr[b] = f_val;
+                f_curr[b] = (int16_t)f_val;
                 int32_t h = m > 0 ? m : 0;
                 if (f_val > h) h = f_val;
-                h_curr[b] = h;
+                if (h > 32767) h = 32767;
+                h_curr[b] = (int16_t)h;
                 e_carry = h - g_open_ext;
-                if (h > best_score) {
-                    best_score = h;
+                if (e_carry < NEG16) e_carry = NEG16;
+                if ((int16_t)h > best_score) {
+                    best_score = (int16_t)h;
                     best_i = i;
                     best_j = 0;
                 }
                 j = 1;
             }
 
-            /* Main 8-wide AVX2 loop for j >= 1 (diag_h = h_prev[b] unconditionally when i > 0!) */
             if (i > 0) {
-                __m256i v_bias = _mm256_set1_epi32(bias_i);
-                for (; j + 7 <= j_hi; j += 8) {
+                __m256i v_bias = _mm256_set1_epi16((int16_t)bias_i);
+                __m256i v_best = _mm256_set1_epi16(best_score);
+                for (; j + 15 <= j_hi; j += 16) {
                     int32_t b = j - j_min;
-                    sub_buf[0] = (int32_t)row_mat[t[j + 0] & 0x1Fu];
-                    sub_buf[1] = (int32_t)row_mat[t[j + 1] & 0x1Fu];
-                    sub_buf[2] = (int32_t)row_mat[t[j + 2] & 0x1Fu];
-                    sub_buf[3] = (int32_t)row_mat[t[j + 3] & 0x1Fu];
-                    sub_buf[4] = (int32_t)row_mat[t[j + 4] & 0x1Fu];
-                    sub_buf[5] = (int32_t)row_mat[t[j + 5] & 0x1Fu];
-                    sub_buf[6] = (int32_t)row_mat[t[j + 6] & 0x1Fu];
-                    sub_buf[7] = (int32_t)row_mat[t[j + 7] & 0x1Fu];
-
-                    __m256i v_sub = _mm256_sub_epi32(_mm256_load_si256((const __m256i*)sub_buf), v_bias);
+                    __m128i raw = _mm_loadu_si128((const __m128i*)(t + j));
+                    __m128i code = _mm_and_si128(raw, v128_1f);
+                    __m128i idx_v = _mm_and_si128(code, v128_0f);
+                    __m128i hi_sel = _mm_cmpgt_epi8(code, v128_15);
+                    __m128i s8 = _mm_blendv_epi8(
+                        _mm_shuffle_epi8(lut_lo, idx_v),
+                        _mm_shuffle_epi8(lut_hi, idx_v),
+                        hi_sel);
+                    __m256i v_sub = _mm256_subs_epi16(_mm256_cvtepi8_epi16(s8), v_bias);
                     __m256i v_hp = _mm256_loadu_si256((const __m256i*)(h_prev + b));
-                    __m256i v_m = _mm256_add_epi32(v_hp, v_sub);
+                    __m256i v_m = _mm256_adds_epi16(v_hp, v_sub);
 
                     __m256i v_hp1 = _mm256_loadu_si256((const __m256i*)(h_prev + b + 1));
                     __m256i v_fp1 = _mm256_loadu_si256((const __m256i*)(f_prev + b + 1));
-                    __m256i v_f = _mm256_max_epi32(
-                        _mm256_sub_epi32(v_hp1, v_goe),
-                        _mm256_sub_epi32(v_fp1, v_ge1));
+                    __m256i v_f = _mm256_max_epi16(
+                        _mm256_subs_epi16(v_hp1, v_goe16),
+                        _mm256_subs_epi16(v_fp1, v_ge1_16));
                     _mm256_storeu_si256((__m256i*)(f_curr + b), v_f);
 
-                    __m256i v_h0 = _mm256_max_epi32(v_zero, _mm256_max_epi32(v_m, v_f));
+                    __m256i v_h0 = _mm256_max_epi16(v_zero16, _mm256_max_epi16(v_m, v_f));
 
-                    /* Exact E prefix-max scan across 8 lanes:
-                       For lane k in 0..7, e[k] = max(e_carry - k*ge, max_{r<k}(h0[r] - goe - (k-1-r)*ge)).
-                       Note: e_carry here equals max(h_curr[b-1] - goe, e_prev[b-1] - ge) for lane 0! */
-                    __m256i v_e_from_carry = _mm256_sub_epi32(
-                        _mm256_set1_epi32(e_carry),
-                        _mm256_sub_epi32(v_decay_carry, v_ge1));
-                    /* Shift h0 - goe left by 1 lane -> lane k gets h0[k-1] - goe */
-                    __m256i v_open = shift_left_i32_1(_mm256_sub_epi32(v_h0, v_goe), v_neg);
-                    __m256i v_e = _mm256_max_epi32(v_e_from_carry, v_open);
-                    v_e = _mm256_max_epi32(v_e, _mm256_sub_epi32(shift_left_i32_1(v_e, v_neg), v_ge1));
-                    v_e = _mm256_max_epi32(v_e, _mm256_sub_epi32(shift_left_i32_2(v_e, v_neg), v_ge2));
-                    v_e = _mm256_max_epi32(v_e, _mm256_sub_epi32(shift_left_i32_4(v_e, v_neg), v_ge4));
+                    __m256i v_open_src = _mm256_cmpgt_epi16(v_h0, v_goe16);
+                    __m256i v_h;
+                    if (e_carry <= 0 && _mm256_testz_si256(v_open_src, v_open_src)) {
+                        v_h = v_h0;
+                        _mm256_storeu_si256((__m256i*)(h_curr + b), v_h);
+                        e_carry = 0;
+                    } else {
+                        __m256i v_ec = _mm256_subs_epi16(_mm256_set1_epi16((int16_t)e_carry), v_decay16);
+                        __m256i v_open = shift_left_i16_1(_mm256_subs_epi16(v_h0, v_goe16), v_neg16);
+                        __m256i v_e = _mm256_max_epi16(v_ec, v_open);
+                        v_e = _mm256_max_epi16(v_e, _mm256_subs_epi16(shift_left_i16_1(v_e, v_neg16), v_ge1_16));
+                        v_e = _mm256_max_epi16(v_e, _mm256_subs_epi16(shift_left_i16_2(v_e, v_neg16), v_ge2_16));
+                        v_e = _mm256_max_epi16(v_e, _mm256_subs_epi16(shift_left_i16_4(v_e, v_neg16), v_ge4_16));
+                        v_e = _mm256_max_epi16(v_e, _mm256_subs_epi16(shift_left_i16_8(v_e, v_neg16), v_ge8_16));
 
-                    __m256i v_h = _mm256_max_epi32(v_h0, v_e);
-                    _mm256_storeu_si256((__m256i*)(h_curr + b), v_h);
+                        v_h = _mm256_max_epi16(v_h0, v_e);
+                        _mm256_storeu_si256((__m256i*)(h_curr + b), v_h);
 
-                    /* Prepare e_carry for next chunk (lane 0 of next chunk = j+8): */
-                    int32_t last_h = h_curr[b + 7];
-                    int32_t last_e = _mm256_extract_epi32(v_e, 7);
-                    int32_t ec1 = last_h - g_open_ext;
-                    int32_t ec2 = last_e - gap_extend;
-                    e_carry = ec2 >= ec1 ? ec2 : ec1;
+                        int32_t last_h = (int16_t)_mm256_extract_epi16(v_h, 15);
+                        int32_t last_e = (int16_t)_mm256_extract_epi16(v_e, 15);
+                        int32_t ec1 = last_h - g_open_ext;
+                        int32_t ec2 = last_e - gap_extend;
+                        e_carry = ec2 >= ec1 ? ec2 : ec1;
+                        if (e_carry < NEG16) e_carry = NEG16;
+                    }
 
-                    /* Quick vector max test before updating scalar best */
-                    __m256i v_cmp = _mm256_cmpgt_epi32(v_h, _mm256_set1_epi32(best_score));
+                    __m256i v_cmp = _mm256_cmpgt_epi16(v_h, v_best);
                     if (!_mm256_testz_si256(v_cmp, v_cmp)) {
-                        for (int32_t k = 0; k < 8; k++) {
-                            int32_t hv = h_curr[b + k];
+                        for (int32_t k = 0; k < 16; k++) {
+                            int16_t hv = h_curr[b + k];
                             if (hv > best_score) {
                                 best_score = hv;
                                 best_i = i;
                                 best_j = j + k;
                             }
                         }
+                        v_best = _mm256_set1_epi16(best_score);
                     }
                 }
             }
 
-            /* Scalar tail (and i == 0 row) */
             for (; j <= j_hi; j++) {
                 int32_t b = j - j_min;
-                int32_t diag_h = (i > 0 && j > 0) ? h_prev[b] : 0;
+                int32_t diag_h = (i > 0 && j > 0) ? (int32_t)h_prev[b] : 0;
                 int32_t m = diag_h + ((int32_t)row_mat[t[j] & 0x1Fu] - bias_i);
-                int32_t f_val = DF_NEG_INF;
+                int32_t f_val = NEG16;
                 if (i > 0 && b + 1 < bw) {
-                    int32_t fo = h_prev[b + 1] - g_open_ext;
-                    int32_t fe = f_prev[b + 1] - gap_extend;
+                    int32_t fo = (int32_t)h_prev[b + 1] - g_open_ext;
+                    int32_t fe = (int32_t)f_prev[b + 1] - gap_extend;
                     f_val = fe >= fo ? fe : fo;
+                    if (f_val < NEG16) f_val = NEG16;
                 }
-                f_curr[b] = f_val;
+                f_curr[b] = (int16_t)f_val;
                 int32_t h_no_e = m > 0 ? m : 0;
                 if (f_val > h_no_e) h_no_e = f_val;
-                int32_t e_val = (j > j_lo) ? e_carry : DF_NEG_INF;
+                int32_t e_val = (j > j_lo) ? e_carry : NEG16;
                 int32_t h = h_no_e > e_val ? h_no_e : e_val;
-                h_curr[b] = h;
+                if (h > 32767) h = 32767;
+                h_curr[b] = (int16_t)h;
                 int32_t ec1 = h - g_open_ext;
                 int32_t ec2 = e_val - gap_extend;
                 e_carry = ec2 >= ec1 ? ec2 : ec1;
-                if (h > best_score) {
-                    best_score = h;
+                if (e_carry < NEG16) e_carry = NEG16;
+                if ((int16_t)h > best_score) {
+                    best_score = (int16_t)h;
                     best_i = i;
                     best_j = j;
                 }
             }
 
-            /* Restore h_prev[bw] cleanly when swapped */
-            int32_t* tmp = h_prev; h_prev = h_curr; h_curr = tmp;
+            int16_t* tmp = h_prev; h_prev = h_curr; h_curr = tmp;
             tmp = f_prev; f_prev = f_curr; f_curr = tmp;
         }
 
-        out[idx].score = best_score;
-        out[idx].q_end = best_i;
-        out[idx].t_end = best_j;
-        out[idx].pad = 0;
+        if (best_score >= SAT_LIMIT) {
+            out[idx] = banded_sw_one_i32_avx2(
+                q, qb, qlen, t, tlen, center, bh, mat32, gap_open, gap_extend,
+                h32_0, h32_1, f32_0, f32_1);
+        } else {
+            out[idx].score = (int32_t)best_score;
+            out[idx].q_end = best_i;
+            out[idx].t_end = best_j;
+            out[idx].pad = 0;
+        }
     }
 }
 
