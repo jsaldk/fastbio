@@ -1,6 +1,6 @@
 [package]
 name = "ufasta-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Clean-room pure-std Rust + C11 runtime-dispatched AVX-512/AVX2/scalar drop-in replacement for ufasta 0.0.3"

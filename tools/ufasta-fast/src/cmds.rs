@@ -86,7 +86,7 @@ fn format_g6(v: f64) -> String {
     // Match C++ std::ostream default precision=6 (%g)
     let abs = v.abs();
     let exp = abs.log10().floor() as i32;
-    let s = if exp < -4 || exp >= 6 {
+    let s = if !(-4..6).contains(&exp) {
         let raw = format!("{v:.5e}");
         // Strip trailing zeros in mantissa and leading zeros in exponent if needed
         let parts: Vec<&str> = raw.split('e').collect();
@@ -119,7 +119,7 @@ Options (default value in (), *required):
  -V, --version                            Version
 ";
 
-pub fn cmd_one(args: &[String]) -> Result<(), String> {
+pub fn cmd_one(args: &[String], threads: usize) -> Result<(), String> {
     let mut files = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -138,16 +138,95 @@ pub fn cmd_one(args: &[String]) -> Result<(), String> {
     }
     let files = effective_files(files);
     let stdout = io::stdout();
-    let mut out = BufWriter::with_capacity(8 * 1024 * 1024, stdout.lock());
-    let mut scratch = Vec::with_capacity(128 * 1024);
+
+    fn process_one_chunk(chunk: &[u8], local: &mut Vec<u8>) {
+        let mut pos = 0usize;
+        let n = chunk.len();
+        while pos < n {
+            let h_end = match simd::find_byte(&chunk[pos..], b'\n') {
+                Some(rel) => pos + rel,
+                None => n,
+            };
+            let seq_start = if h_end < n { h_end + 1 } else { n };
+            local.extend_from_slice(&chunk[pos..seq_start]);
+            if h_end == n {
+                local.push(b'\n');
+            }
+            let rec_end = fasta::find_next_header(chunk, seq_start);
+            let seq = &chunk[seq_start..rec_end];
+            let s = seq.strip_suffix(b"\n").unwrap_or(seq);
+            simd::copy_strip_nl_into(s, local);
+            local.push(b'\n');
+            pos = rec_end;
+        }
+    }
 
     for path in &files {
+        if path != "-" && path != "/dev/stdin" {
+            let data = fasta::InputBuf::open(path).map_err(|e| format!("{path}: {e}"))?;
+            let slice: &[u8] = &data;
+            let ranges = fasta::split_chunk_boundaries(slice, threads.max(1));
+            if ranges.is_empty() {
+                continue;
+            }
+            if ranges.len() == 1 {
+                let (lo, hi) = ranges[0];
+                let chunk = &slice[lo..hi];
+                let mut local = Vec::with_capacity(chunk.len().min(8 * 1024 * 1024) + 1024);
+                let mut lock = stdout.lock();
+                let mut pos = 0usize;
+                let n = chunk.len();
+                while pos < n {
+                    let h_end = match simd::find_byte(&chunk[pos..], b'\n') {
+                        Some(rel) => pos + rel,
+                        None => n,
+                    };
+                    let seq_start = if h_end < n { h_end + 1 } else { n };
+                    local.extend_from_slice(&chunk[pos..seq_start]);
+                    if h_end == n {
+                        local.push(b'\n');
+                    }
+                    let rec_end = fasta::find_next_header(chunk, seq_start);
+                    let seq = &chunk[seq_start..rec_end];
+                    let s = seq.strip_suffix(b"\n").unwrap_or(seq);
+                    simd::copy_strip_nl_into(s, &mut local);
+                    local.push(b'\n');
+                    pos = rec_end;
+                    if local.len() >= 8 * 1024 * 1024 {
+                        lock.write_all(&local).map_err(|e| e.to_string())?;
+                        local.clear();
+                    }
+                }
+                if !local.is_empty() {
+                    lock.write_all(&local).map_err(|e| e.to_string())?;
+                }
+                continue;
+            }
+            let parts: Vec<Vec<u8>> = thread::scope(|s| {
+                let mut hs = Vec::with_capacity(ranges.len());
+                for (lo, hi) in ranges {
+                    hs.push(s.spawn(move || {
+                        let chunk = &slice[lo..hi];
+                        let mut local = Vec::with_capacity(chunk.len());
+                        process_one_chunk(chunk, &mut local);
+                        local
+                    }));
+                }
+                hs.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let ptrs: Vec<*const u8> = parts.iter().map(|p| p.as_ptr()).collect();
+            let lens: Vec<usize> = parts.iter().map(|p| p.len()).collect();
+            fasta::writev_stdout(&ptrs, &lens).map_err(|e| e.to_string())?;
+            continue;
+        }
+
+        let mut out = BufWriter::with_capacity(8 * 1024 * 1024, stdout.lock());
+        let mut scratch = Vec::with_capacity(128 * 1024);
         let reader = fasta::open_input(path).map_err(|e| format!("{path}: {e}"))?;
         fasta::for_each_record(reader, |hdr, seq, _, _| {
             out.write_all(b">")?;
             out.write_all(hdr)?;
             out.write_all(b"\n")?;
-            // Strip trailing single '\n' if present; ufasta `one` prints '\n' even for empty seq
             let s = seq.strip_suffix(b"\n").unwrap_or(seq);
             if scratch.len() < s.len() {
                 scratch.resize(s.len(), 0);
@@ -158,8 +237,9 @@ pub fn cmd_one(args: &[String]) -> Result<(), String> {
             Ok(true)
         })
         .map_err(|e| format!("{path}: {e}"))?;
+        out.flush().map_err(|e| e.to_string())?;
     }
-    out.flush().map_err(|e| e.to_string())
+    Ok(())
 }
 
 // ============================================================================
@@ -180,7 +260,7 @@ Options (default value in (), *required):
  -V, --version                            Version
 ";
 
-pub fn cmd_sizes(args: &[String]) -> Result<(), String> {
+pub fn cmd_sizes(args: &[String], threads: usize) -> Result<(), String> {
     let mut show_hdr = false;
     let mut show_idx = false;
     let mut quiet = false;
@@ -212,28 +292,111 @@ pub fn cmd_sizes(args: &[String]) -> Result<(), String> {
     let files = effective_files(files);
     let print_fn = is_header_print(quiet, verbose, files.len());
     let stdout = io::stdout();
-    let mut out = BufWriter::with_capacity(1024 * 1024, stdout.lock());
+
+    fn process_sizes_chunk(
+        chunk: &[u8],
+        base_off: u64,
+        show_hdr: bool,
+        show_idx: bool,
+        local: &mut Vec<u8>,
+    ) {
+        let mut pos = 0usize;
+        let n = chunk.len();
+        while pos < n {
+            let h_end = match simd::find_byte(&chunk[pos..], b'\n') {
+                Some(rel) => pos + rel,
+                None => n,
+            };
+            let seq_start = if h_end < n { h_end + 1 } else { n };
+            let rec_end = fasta::find_next_header(chunk, seq_start);
+            let seq = &chunk[seq_start..rec_end];
+            let nls = simd::count_byte(seq, b'\n');
+            let len = (seq.len() as u64).saturating_sub(nls);
+            if show_hdr {
+                let hdr = if h_end > pos { &chunk[pos + 1..h_end] } else { &[] };
+                local.extend_from_slice(fasta::header_first_word(hdr));
+                local.push(b' ');
+            }
+            fasta::push_u64(local, len);
+            if show_idx {
+                let start_off = base_off + seq_start as u64;
+                let end_off = base_off + rec_end as u64;
+                local.push(b' ');
+                fasta::push_u64(local, start_off);
+                local.push(b' ');
+                fasta::push_u64(local, end_off);
+            }
+            local.push(b'\n');
+            pos = rec_end;
+        }
+    }
 
     for path in &files {
         if print_fn {
-            writeln!(out, "==> {path} <==").map_err(|e| e.to_string())?;
+            let mut lock = stdout.lock();
+            writeln!(lock, "==> {path} <==").map_err(|e| e.to_string())?;
         }
+        if path != "-" && path != "/dev/stdin" {
+            let data = fasta::InputBuf::open(path).map_err(|e| format!("{path}: {e}"))?;
+            let slice: &[u8] = &data;
+            let ranges = fasta::split_chunk_boundaries(slice, threads.max(1));
+            if ranges.is_empty() {
+                continue;
+            }
+            if ranges.len() == 1 {
+                let (lo, hi) = ranges[0];
+                let mut local = Vec::with_capacity(64 * 1024);
+                process_sizes_chunk(&slice[lo..hi], lo as u64, show_hdr, show_idx, &mut local);
+                let mut lock = stdout.lock();
+                lock.write_all(&local).map_err(|e| e.to_string())?;
+                continue;
+            }
+            let parts: Vec<Vec<u8>> = thread::scope(|s| {
+                let mut hs = Vec::with_capacity(ranges.len());
+                for (lo, hi) in ranges {
+                    hs.push(s.spawn(move || {
+                        let mut local = Vec::with_capacity(16 * 1024);
+                        process_sizes_chunk(
+                            &slice[lo..hi],
+                            lo as u64,
+                            show_hdr,
+                            show_idx,
+                            &mut local,
+                        );
+                        local
+                    }));
+                }
+                hs.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let ptrs: Vec<*const u8> = parts.iter().map(|p| p.as_ptr()).collect();
+            let lens: Vec<usize> = parts.iter().map(|p| p.len()).collect();
+            fasta::writev_stdout(&ptrs, &lens).map_err(|e| e.to_string())?;
+            continue;
+        }
+
+        let mut out = BufWriter::with_capacity(1024 * 1024, stdout.lock());
         let reader = fasta::open_input(path).map_err(|e| format!("{path}: {e}"))?;
+        let mut line_buf = Vec::with_capacity(64);
         fasta::for_each_record_size(reader, |hdr, len, start_off, end_off| {
+            line_buf.clear();
             if show_hdr {
-                out.write_all(fasta::header_first_word(hdr))?;
-                out.write_all(b" ")?;
+                line_buf.extend_from_slice(fasta::header_first_word(hdr));
+                line_buf.push(b' ');
             }
+            fasta::push_u64(&mut line_buf, len);
             if show_idx {
-                writeln!(out, "{len} {start_off} {end_off}")?;
-            } else {
-                writeln!(out, "{len}")?;
+                line_buf.push(b' ');
+                fasta::push_u64(&mut line_buf, start_off);
+                line_buf.push(b' ');
+                fasta::push_u64(&mut line_buf, end_off);
             }
-            Ok(())
+            line_buf.push(b'\n');
+            out.write_all(&line_buf)
         })
         .map_err(|e| format!("{path}: {e}"))?;
+        out.flush().map_err(|e| e.to_string())?;
     }
-    out.flush().map_err(|e| e.to_string())
+    Ok(())
 }
 
 // ============================================================================
@@ -407,8 +570,8 @@ pub fn cmd_tail(args: &[String]) -> Result<(), String> {
                     }
                 }
             }
-        } else if entries_str.starts_with('+') {
-            let skip: usize = parse_val(&entries_str[1..], "-n")?;
+        } else if let Some(rest) = entries_str.strip_prefix('+') {
+            let skip: usize = parse_val(rest, "-n")?;
             let skip0 = skip.saturating_sub(1);
             let mut idx = 0usize;
             let reader = fasta::open_input(path).map_err(|e| format!("{path}: {e}"))?;
@@ -497,7 +660,86 @@ pub fn cmd_rc(args: &[String], threads: usize) -> Result<(), String> {
             continue;
         }
 
-        if threads <= 1 {
+        if path != "-" && path != "/dev/stdin" {
+            // Zero-copy mmap + direct-into-output-buffer revcomp preserving exact record order
+            let data = fasta::InputBuf::open(path).map_err(|e| format!("{path}: {e}"))?;
+            let slice: &[u8] = &data;
+            let ranges = fasta::split_chunk_boundaries(slice, threads.max(1));
+            if ranges.is_empty() {
+                continue;
+            }
+            if ranges.len() == 1 {
+                drop(out);
+                let (lo, hi) = ranges[0];
+                let chunk = &slice[lo..hi];
+                let mut local = Vec::with_capacity(chunk.len().min(8 * 1024 * 1024) + 1024);
+                let mut lock = stdout.lock();
+                let mut pos = 0usize;
+                let n = chunk.len();
+                while pos < n {
+                    let h_end = match simd::find_byte(&chunk[pos..], b'\n') {
+                        Some(rel) => pos + rel,
+                        None => n,
+                    };
+                    let seq_start = if h_end < n { h_end + 1 } else { n };
+                    local.extend_from_slice(&chunk[pos..seq_start]);
+                    let rec_end = fasta::find_next_header(chunk, seq_start);
+                    let seq = &chunk[seq_start..rec_end];
+                    let had_nl = seq.ends_with(b"\n");
+                    let body = if had_nl { &seq[..seq.len() - 1] } else { seq };
+                    simd::revcomp_bytes_into(body, &mut local);
+                    if had_nl {
+                        local.push(b'\n');
+                    }
+                    pos = rec_end;
+                    if local.len() >= 8 * 1024 * 1024 {
+                        lock.write_all(&local).map_err(|e| e.to_string())?;
+                        local.clear();
+                    }
+                }
+                if !local.is_empty() {
+                    lock.write_all(&local).map_err(|e| e.to_string())?;
+                }
+                drop(lock);
+                out = BufWriter::with_capacity(8 * 1024 * 1024, stdout.lock());
+                continue;
+            }
+            let parts: Vec<Vec<u8>> = thread::scope(|s| {
+                let mut handles = Vec::with_capacity(ranges.len());
+                for (lo, hi) in ranges {
+                    handles.push(s.spawn(move || {
+                        let chunk = &slice[lo..hi];
+                        let mut local = Vec::with_capacity(chunk.len());
+                        let mut pos = 0usize;
+                        let n = chunk.len();
+                        while pos < n {
+                            let h_end = match simd::find_byte(&chunk[pos..], b'\n') {
+                                Some(rel) => pos + rel,
+                                None => n,
+                            };
+                            let seq_start = if h_end < n { h_end + 1 } else { n };
+                            local.extend_from_slice(&chunk[pos..seq_start]);
+                            let rec_end = fasta::find_next_header(chunk, seq_start);
+                            let seq = &chunk[seq_start..rec_end];
+                            let had_nl = seq.ends_with(b"\n");
+                            let body = if had_nl { &seq[..seq.len() - 1] } else { seq };
+                            simd::revcomp_bytes_into(body, &mut local);
+                            if had_nl {
+                                local.push(b'\n');
+                            }
+                            pos = rec_end;
+                        }
+                        local
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            drop(out);
+            let ptrs: Vec<*const u8> = parts.iter().map(|p| p.as_ptr()).collect();
+            let lens: Vec<usize> = parts.iter().map(|p| p.len()).collect();
+            fasta::writev_stdout(&ptrs, &lens).map_err(|e| e.to_string())?;
+            out = BufWriter::with_capacity(8 * 1024 * 1024, stdout.lock());
+        } else {
             let mut rc_buf = Vec::with_capacity(128 * 1024);
             let reader = fasta::open_input(path).map_err(|e| format!("{path}: {e}"))?;
             fasta::for_each_record(reader, |hdr, seq, _, _| {
@@ -517,54 +759,6 @@ pub fn cmd_rc(args: &[String], threads: usize) -> Result<(), String> {
                 Ok(true)
             })
             .map_err(|e| format!("{path}: {e}"))?;
-        } else {
-            // Zero-copy mmap + boundary-partitioned parallel rc preserving exact record order
-            let data = fasta::InputBuf::open(path).map_err(|e| format!("{path}: {e}"))?;
-            let slice: &[u8] = &data;
-            let ranges = fasta::split_chunk_boundaries(slice, threads);
-            if ranges.is_empty() {
-                continue;
-            }
-            let parts: Vec<Vec<u8>> = thread::scope(|s| {
-                let mut handles = Vec::with_capacity(ranges.len());
-                for (lo, hi) in ranges {
-                    handles.push(s.spawn(move || {
-                        let chunk = &slice[lo..hi];
-                        let mut local = Vec::with_capacity(chunk.len());
-                        let mut tmp = Vec::with_capacity(64 * 1024);
-                        let mut pos = 0usize;
-                        let n = chunk.len();
-                        while pos < n {
-                            let h_end = match simd::find_byte(&chunk[pos..], b'\n') {
-                                Some(rel) => pos + rel,
-                                None => n,
-                            };
-                            let seq_start = if h_end < n { h_end + 1 } else { n };
-                            local.extend_from_slice(&chunk[pos..seq_start]);
-                            let rec_end = fasta::find_next_header(chunk, seq_start);
-                            let seq = &chunk[seq_start..rec_end];
-                            let had_nl = seq.ends_with(b"\n");
-                            let body = if had_nl { &seq[..seq.len() - 1] } else { seq };
-                            if tmp.len() < body.len() {
-                                tmp.resize(body.len(), 0);
-                            }
-                            simd::revcomp_bytes(body, &mut tmp[..body.len()]);
-                            local.extend_from_slice(&tmp[..body.len()]);
-                            if had_nl {
-                                local.push(b'\n');
-                            }
-                            pos = rec_end;
-                        }
-                        local
-                    }));
-                }
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            });
-            drop(out);
-            let ptrs: Vec<*const u8> = parts.iter().map(|p| p.as_ptr()).collect();
-            let lens: Vec<usize> = parts.iter().map(|p| p.len()).collect();
-            fasta::writev_stdout(&ptrs, &lens).map_err(|e| e.to_string())?;
-            out = BufWriter::with_capacity(8 * 1024 * 1024, stdout.lock());
         }
     }
     out.flush().map_err(|e| e.to_string())
@@ -678,7 +872,7 @@ pub fn cmd_n50(args: &[String], threads: usize) -> Result<(), String> {
                 total_sum += val;
                 lengths.push(val);
             }
-        } else if threads <= 1 || path == "-" || path == "/dev/stdin" {
+        } else if path == "-" || path == "/dev/stdin" {
             let reader = fasta::open_input(path).map_err(|e| format!("{path}: {e}"))?;
             fasta::for_each_record_size(reader, |_, len, _, _| {
                 total_sum += len;
@@ -689,39 +883,61 @@ pub fn cmd_n50(args: &[String], threads: usize) -> Result<(), String> {
         } else {
             let data = fasta::InputBuf::open(path).map_err(|e| format!("{path}: {e}"))?;
             let slice: &[u8] = &data;
-            let ranges = fasta::split_chunk_boundaries(slice, threads);
+            let ranges = fasta::split_chunk_boundaries(slice, threads.max(1));
             if !ranges.is_empty() {
-                let parts: Vec<(u64, Vec<u64>)> = thread::scope(|s| {
-                    let mut hs = Vec::with_capacity(ranges.len());
-                    for (lo, hi) in ranges {
-                        hs.push(s.spawn(move || {
-                            let chunk = &slice[lo..hi];
-                            let mut v = Vec::new();
-                            let mut sum = 0u64;
-                            let mut pos = 0usize;
-                            let n = chunk.len();
-                            while pos < n {
-                                let h_end = match simd::find_byte(&chunk[pos..], b'\n') {
-                                    Some(rel) => pos + rel,
-                                    None => n,
-                                };
-                                let seq_start = if h_end < n { h_end + 1 } else { n };
-                                let rec_end = fasta::find_next_header(chunk, seq_start);
-                                let seq = &chunk[seq_start..rec_end];
-                                let nls = simd::count_byte(seq, b'\n');
-                                let l = (seq.len() as u64).saturating_sub(nls);
-                                sum += l;
-                                v.push(l);
-                                pos = rec_end;
-                            }
-                            (sum, v)
-                        }));
+                if ranges.len() == 1 {
+                    let (lo, hi) = ranges[0];
+                    let chunk = &slice[lo..hi];
+                    lengths.reserve(chunk.len() / 2000);
+                    let mut pos = 0usize;
+                    let n = chunk.len();
+                    while pos < n {
+                        let h_end = match simd::find_byte(&chunk[pos..], b'\n') {
+                            Some(rel) => pos + rel,
+                            None => n,
+                        };
+                        let seq_start = if h_end < n { h_end + 1 } else { n };
+                        let rec_end = fasta::find_next_header(chunk, seq_start);
+                        let seq = &chunk[seq_start..rec_end];
+                        let nls = simd::count_byte(seq, b'\n');
+                        let l = (seq.len() as u64).saturating_sub(nls);
+                        total_sum += l;
+                        lengths.push(l);
+                        pos = rec_end;
                     }
-                    hs.into_iter().map(|h| h.join().unwrap()).collect()
-                });
-                for (ps, pv) in parts {
-                    total_sum += ps;
-                    lengths.extend_from_slice(&pv);
+                } else {
+                    let parts: Vec<(u64, Vec<u64>)> = thread::scope(|s| {
+                        let mut hs = Vec::with_capacity(ranges.len());
+                        for (lo, hi) in ranges {
+                            hs.push(s.spawn(move || {
+                                let chunk = &slice[lo..hi];
+                                let mut v = Vec::with_capacity(chunk.len() / 2000);
+                                let mut sum = 0u64;
+                                let mut pos = 0usize;
+                                let n = chunk.len();
+                                while pos < n {
+                                    let h_end = match simd::find_byte(&chunk[pos..], b'\n') {
+                                        Some(rel) => pos + rel,
+                                        None => n,
+                                    };
+                                    let seq_start = if h_end < n { h_end + 1 } else { n };
+                                    let rec_end = fasta::find_next_header(chunk, seq_start);
+                                    let seq = &chunk[seq_start..rec_end];
+                                    let nls = simd::count_byte(seq, b'\n');
+                                    let l = (seq.len() as u64).saturating_sub(nls);
+                                    sum += l;
+                                    v.push(l);
+                                    pos = rec_end;
+                                }
+                                (sum, v)
+                            }));
+                        }
+                        hs.into_iter().map(|h| h.join().unwrap()).collect()
+                    });
+                    for (ps, pv) in parts {
+                        total_sum += ps;
+                        lengths.extend_from_slice(&pv);
+                    }
                 }
             }
         }
@@ -953,7 +1169,7 @@ Options (default value in (), *required):
  -V, --version                            Version
 ";
 
-pub fn cmd_format(args: &[String]) -> Result<(), String> {
+pub fn cmd_format(args: &[String], threads: usize) -> Result<(), String> {
     let mut line_len: usize = 70;
     let mut case_dir: i32 = 0; // 1=upper, -1=lower
     let mut strip_ws = false;
@@ -991,10 +1207,112 @@ pub fn cmd_format(args: &[String]) -> Result<(), String> {
     }
     let files = effective_files(files);
     let stdout = io::stdout();
-    let mut out = BufWriter::with_capacity(8 * 1024 * 1024, stdout.lock());
-    let mut flat = Vec::with_capacity(128 * 1024);
+
+    #[inline]
+    fn write_wrapped(src: &[u8], line_len: usize, out: &mut Vec<u8>) {
+        if src.is_empty() {
+            return;
+        }
+        let n_lines = src.len().div_ceil(line_len);
+        out.reserve(src.len() + n_lines);
+        let mut off = 0usize;
+        while off + line_len <= src.len() {
+            out.extend_from_slice(&src[off..off + line_len]);
+            out.push(b'\n');
+            off += line_len;
+        }
+        if off < src.len() {
+            out.extend_from_slice(&src[off..]);
+            out.push(b'\n');
+        }
+    }
 
     for path in &files {
+        if path != "-" && path != "/dev/stdin" {
+            let data = fasta::InputBuf::open(path).map_err(|e| format!("{path}: {e}"))?;
+            let slice: &[u8] = &data;
+            let ranges = fasta::split_chunk_boundaries(slice, threads.max(1));
+            if ranges.is_empty() {
+                continue;
+            }
+            if ranges.len() == 1 {
+                let (lo, hi) = ranges[0];
+                let chunk = &slice[lo..hi];
+                let mut flat = Vec::with_capacity(128 * 1024);
+                let mut local = Vec::with_capacity(chunk.len().min(8 * 1024 * 1024) + 1024);
+                let mut lock = stdout.lock();
+                let mut pos = 0usize;
+                let n = chunk.len();
+                while pos < n {
+                    let h_end = match simd::find_byte(&chunk[pos..], b'\n') {
+                        Some(rel) => pos + rel,
+                        None => n,
+                    };
+                    let seq_start = if h_end < n { h_end + 1 } else { n };
+                    local.extend_from_slice(&chunk[pos..seq_start]);
+                    if h_end == n {
+                        local.push(b'\n');
+                    }
+                    let rec_end = fasta::find_next_header(chunk, seq_start);
+                    let seq = &chunk[seq_start..rec_end];
+                    if flat.len() < seq.len() {
+                        flat.resize(seq.len(), 0);
+                    }
+                    let wn = simd::copy_strip_nl_case(seq, &mut flat, case_dir, strip_ws);
+                    write_wrapped(&flat[..wn], line_len, &mut local);
+                    pos = rec_end;
+                    if local.len() >= 8 * 1024 * 1024 {
+                        lock.write_all(&local).map_err(|e| e.to_string())?;
+                        local.clear();
+                    }
+                }
+                if !local.is_empty() {
+                    lock.write_all(&local).map_err(|e| e.to_string())?;
+                }
+                continue;
+            }
+            let parts: Vec<Vec<u8>> = thread::scope(|s| {
+                let mut hs = Vec::with_capacity(ranges.len());
+                for (lo, hi) in ranges {
+                    hs.push(s.spawn(move || {
+                        let chunk = &slice[lo..hi];
+                        let mut flat = Vec::with_capacity(128 * 1024);
+                        let mut local = Vec::with_capacity(chunk.len() + chunk.len() / line_len + 64);
+                        let mut pos = 0usize;
+                        let n = chunk.len();
+                        while pos < n {
+                            let h_end = match simd::find_byte(&chunk[pos..], b'\n') {
+                                Some(rel) => pos + rel,
+                                None => n,
+                            };
+                            let seq_start = if h_end < n { h_end + 1 } else { n };
+                            local.extend_from_slice(&chunk[pos..seq_start]);
+                            if h_end == n {
+                                local.push(b'\n');
+                            }
+                            let rec_end = fasta::find_next_header(chunk, seq_start);
+                            let seq = &chunk[seq_start..rec_end];
+                            if flat.len() < seq.len() {
+                                flat.resize(seq.len(), 0);
+                            }
+                            let wn = simd::copy_strip_nl_case(seq, &mut flat, case_dir, strip_ws);
+                            write_wrapped(&flat[..wn], line_len, &mut local);
+                            pos = rec_end;
+                        }
+                        local
+                    }));
+                }
+                hs.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let ptrs: Vec<*const u8> = parts.iter().map(|p| p.as_ptr()).collect();
+            let lens: Vec<usize> = parts.iter().map(|p| p.len()).collect();
+            fasta::writev_stdout(&ptrs, &lens).map_err(|e| e.to_string())?;
+            continue;
+        }
+
+        let mut out = BufWriter::with_capacity(8 * 1024 * 1024, stdout.lock());
+        let mut flat = Vec::with_capacity(128 * 1024);
+        let mut wrapped = Vec::with_capacity(128 * 1024);
         let reader = fasta::open_input(path).map_err(|e| format!("{path}: {e}"))?;
         fasta::for_each_record(reader, |hdr, seq, _, _| {
             out.write_all(b">")?;
@@ -1004,18 +1322,15 @@ pub fn cmd_format(args: &[String]) -> Result<(), String> {
                 flat.resize(seq.len(), 0);
             }
             let n = simd::copy_strip_nl_case(seq, &mut flat, case_dir, strip_ws);
-            let mut off = 0usize;
-            while off < n {
-                let end = (off + line_len).min(n);
-                out.write_all(&flat[off..end])?;
-                out.write_all(b"\n")?;
-                off = end;
-            }
+            wrapped.clear();
+            write_wrapped(&flat[..n], line_len, &mut wrapped);
+            out.write_all(&wrapped)?;
             Ok(true)
         })
         .map_err(|e| format!("{path}: {e}"))?;
+        out.flush().map_err(|e| e.to_string())?;
     }
-    out.flush().map_err(|e| e.to_string())
+    Ok(())
 }
 
 // ============================================================================
@@ -1040,7 +1355,7 @@ Options (default value in (), *required):
  -V, --version                            Version
 ";
 
-fn extract_sort_key<'a>(hdr_no_gt: &'a [u8], full: bool, col_1: usize, char_1: usize) -> &'a [u8] {
+fn extract_sort_key(hdr_no_gt: &[u8], full: bool, col_1: usize, char_1: usize) -> &[u8] {
     let base = if full {
         hdr_no_gt
     } else if col_1 <= 1 {

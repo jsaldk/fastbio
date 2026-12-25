@@ -77,6 +77,21 @@ pub fn copy_strip_nl(src: &[u8], dst: &mut [u8]) -> usize {
     unsafe { ufasta_copy_strip_nl(src.as_ptr(), src.len(), dst.as_mut_ptr()) }
 }
 
+/// Append `src` with all `\n` bytes removed directly into `dst`'s spare capacity.
+#[inline]
+pub fn copy_strip_nl_into(src: &[u8], dst: &mut Vec<u8>) {
+    if src.is_empty() {
+        return;
+    }
+    dst.reserve(src.len());
+    let old = dst.len();
+    let ptr = dst.spare_capacity_mut().as_mut_ptr() as *mut u8;
+    let written = unsafe { ufasta_copy_strip_nl(src.as_ptr(), src.len(), ptr) };
+    unsafe {
+        dst.set_len(old + written);
+    }
+}
+
 #[inline]
 pub fn copy_strip_nl_case(src: &[u8], dst: &mut [u8], case_dir: i32, strip_ws: bool) -> usize {
     assert!(dst.len() >= src.len());
@@ -101,4 +116,19 @@ pub fn revcomp_bytes(src: &[u8], dst: &mut [u8]) {
         return;
     }
     unsafe { ufasta_revcomp_bytes(src.as_ptr(), src.len(), dst.as_mut_ptr()) }
+}
+
+/// Append reverse-complement of `src` directly into `dst`'s spare capacity.
+#[inline]
+pub fn revcomp_bytes_into(src: &[u8], dst: &mut Vec<u8>) {
+    if src.is_empty() {
+        return;
+    }
+    dst.reserve(src.len());
+    let old = dst.len();
+    let ptr = dst.spare_capacity_mut().as_mut_ptr() as *mut u8;
+    unsafe {
+        ufasta_revcomp_bytes(src.as_ptr(), src.len(), ptr);
+        dst.set_len(old + src.len());
+    }
 }

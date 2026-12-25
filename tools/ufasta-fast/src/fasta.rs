@@ -428,6 +428,23 @@ where
     Ok(())
 }
 
+/// Append decimal representation of `v` directly to `out` without fmt overhead.
+#[inline]
+pub fn push_u64(out: &mut Vec<u8>, mut v: u64) {
+    if v == 0 {
+        out.push(b'0');
+        return;
+    }
+    let mut tmp = [0u8; 20];
+    let mut i = 20usize;
+    while v > 0 {
+        i -= 1;
+        tmp[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    out.extend_from_slice(&tmp[i..]);
+}
+
 /// Extract header name (bytes up to first space/tab/CR) from a header slice without leading `>`.
 #[inline]
 pub fn header_first_word(header: &[u8]) -> &[u8] {

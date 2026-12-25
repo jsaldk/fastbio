@@ -132,14 +132,14 @@ fn main() {
             let _ = io::stdout().write_all(b"ufasta 0.0.3\n");
             Ok(())
         }
-        "one" => cmds::cmd_one(rest),
-        "sizes" => cmds::cmd_sizes(rest),
+        "one" => cmds::cmd_one(rest, threads),
+        "sizes" => cmds::cmd_sizes(rest, threads),
         "head" => cmds::cmd_head(rest),
         "tail" => cmds::cmd_tail(rest),
         "rc" => cmds::cmd_rc(rest, threads),
         "n50" | "stats" => cmds::cmd_n50(rest, threads),
         "extract" => cmds::cmd_extract(rest),
-        "format" => cmds::cmd_format(rest),
+        "format" => cmds::cmd_format(rest, threads),
         "hsort" | "sort" => cmds::cmd_sort(rest),
         "dsort" => cmds::cmd_dsort(rest),
         "rsort" => cmds::cmd_rsort(rest),

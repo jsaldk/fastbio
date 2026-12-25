@@ -59,6 +59,30 @@ uint64_t ufasta_count_byte_avx512(const uint8_t *buf, size_t len, uint8_t needle
     return total;
 }
 
+static inline size_t copy_strip_nl_from_mask_avx512(const uint8_t *src, uint64_t mask, uint8_t *dst) {
+    size_t out = 0;
+    size_t prev = 0;
+    while (mask != 0) {
+        size_t pos = (size_t)__builtin_ctzll(mask);
+        size_t span = pos - prev;
+        if (span > 0) {
+            __builtin_memcpy(dst + out, src + prev, span);
+            out += span;
+        }
+        prev = pos + 1;
+        mask &= mask - 1;
+    }
+    if (prev < 64) {
+        __builtin_memcpy(dst + out, src + prev, 64 - prev);
+        out += 64 - prev;
+    }
+    return out;
+}
+
+static inline int is_ascii_ws_avx512(uint8_t c) {
+    return c == '\n' || c == '\r' || c == ' ' || c == '\t' || c == '\v' || c == '\f';
+}
+
 size_t ufasta_copy_strip_nl_avx512(const uint8_t *src, size_t len, uint8_t *dst) {
     const __m512i nl = _mm512_set1_epi8('\n');
     size_t i = 0;
@@ -70,10 +94,7 @@ size_t ufasta_copy_strip_nl_avx512(const uint8_t *src, size_t len, uint8_t *dst)
             _mm512_storeu_si512((void *)(dst + out), v);
             out += 64;
         } else {
-            for (size_t k = 0; k < 64; ++k) {
-                uint8_t c = src[i + k];
-                if (c != '\n') dst[out++] = c;
-            }
+            out += copy_strip_nl_from_mask_avx512(src + i, (uint64_t)eq, dst + out);
         }
         i += 64;
     }
@@ -95,18 +116,30 @@ size_t ufasta_copy_strip_ws_avx512(const uint8_t *src, size_t len, uint8_t *dst)
             _mm512_storeu_si512((void *)(dst + out), v);
             out += 64;
         } else {
-            for (size_t k = 0; k < 64; ++k) {
-                uint8_t c = src[i + k];
-                if (c != '\n' && c != '\r' && c != ' ' && c != '\t' && c != '\v' && c != '\f') {
-                    dst[out++] = c;
+            uint64_t le_mask = ~(uint64_t)gt;
+            size_t prev = 0;
+            while (le_mask != 0) {
+                size_t pos = (size_t)__builtin_ctzll(le_mask);
+                if (is_ascii_ws_avx512(src[i + pos])) {
+                    size_t span = pos - prev;
+                    if (span > 0) {
+                        __builtin_memcpy(dst + out, src + i + prev, span);
+                        out += span;
+                    }
+                    prev = pos + 1;
                 }
+                le_mask &= le_mask - 1;
+            }
+            if (prev < 64) {
+                __builtin_memcpy(dst + out, src + i + prev, 64 - prev);
+                out += 64 - prev;
             }
         }
         i += 64;
     }
     for (; i < len; ++i) {
         uint8_t c = src[i];
-        if (c != '\n' && c != '\r' && c != ' ' && c != '\t' && c != '\v' && c != '\f') {
+        if (!is_ascii_ws_avx512(c)) {
             dst[out++] = c;
         }
     }
@@ -126,30 +159,42 @@ size_t ufasta_copy_strip_nl_case_avx512(const uint8_t *src, size_t len, uint8_t 
     size_t out = 0;
     while (i + 64 <= len) {
         __m512i v = _mm512_loadu_si512((const void *)(src + i));
-        __mmask64 ws_ok = strip_ws
-            ? (_mm512_cmpgt_epi8_mask(v, sp) == ~(__mmask64)0)
-            : (_mm512_cmpeq_epi8_mask(v, nl) == 0);
-        if (ws_ok) {
-            if (to_upper > 0) {
-                __mmask64 m = _mm512_cmpge_epu8_mask(v, lo_a) & _mm512_cmple_epu8_mask(v, lo_z);
-                v = _mm512_mask_sub_epi8(v, m, v, delta32);
-            } else if (to_upper < 0) {
-                __mmask64 m = _mm512_cmpge_epu8_mask(v, hi_a) & _mm512_cmple_epu8_mask(v, hi_z);
-                v = _mm512_mask_add_epi8(v, m, v, delta32);
-            }
+        uint64_t bad_mask = strip_ws
+            ? ~(uint64_t)_mm512_cmpgt_epi8_mask(v, sp)
+            : (uint64_t)_mm512_cmpeq_epi8_mask(v, nl);
+        if (to_upper > 0) {
+            __mmask64 m = _mm512_cmpge_epu8_mask(v, lo_a) & _mm512_cmple_epu8_mask(v, lo_z);
+            v = _mm512_mask_sub_epi8(v, m, v, delta32);
+        } else if (to_upper < 0) {
+            __mmask64 m = _mm512_cmpge_epu8_mask(v, hi_a) & _mm512_cmple_epu8_mask(v, hi_z);
+            v = _mm512_mask_add_epi8(v, m, v, delta32);
+        }
+        if (bad_mask == 0) {
             _mm512_storeu_si512((void *)(dst + out), v);
             out += 64;
+        } else if (!strip_ws) {
+            uint8_t tmp[64];
+            _mm512_storeu_si512((void *)tmp, v);
+            out += copy_strip_nl_from_mask_avx512(tmp, bad_mask, dst + out);
         } else {
-            for (size_t k = 0; k < 64; ++k) {
-                uint8_t c = src[i + k];
-                if (strip_ws) {
-                    if (c == '\n' || c == '\r' || c == ' ' || c == '\t' || c == '\v' || c == '\f') continue;
-                } else if (c == '\n') {
-                    continue;
+            uint8_t tmp[64];
+            _mm512_storeu_si512((void *)tmp, v);
+            size_t prev = 0;
+            while (bad_mask != 0) {
+                size_t pos = (size_t)__builtin_ctzll(bad_mask);
+                if (is_ascii_ws_avx512(tmp[pos])) {
+                    size_t span = pos - prev;
+                    if (span > 0) {
+                        __builtin_memcpy(dst + out, tmp + prev, span);
+                        out += span;
+                    }
+                    prev = pos + 1;
                 }
-                if (to_upper > 0 && c >= 'a' && c <= 'z') c -= 32;
-                else if (to_upper < 0 && c >= 'A' && c <= 'Z') c += 32;
-                dst[out++] = c;
+                bad_mask &= bad_mask - 1;
+            }
+            if (prev < 64) {
+                __builtin_memcpy(dst + out, tmp + prev, 64 - prev);
+                out += 64 - prev;
             }
         }
         i += 64;
@@ -157,7 +202,7 @@ size_t ufasta_copy_strip_nl_case_avx512(const uint8_t *src, size_t len, uint8_t 
     for (; i < len; ++i) {
         uint8_t c = src[i];
         if (strip_ws) {
-            if (c == '\n' || c == '\r' || c == ' ' || c == '\t' || c == '\v' || c == '\f') continue;
+            if (is_ascii_ws_avx512(c)) continue;
         } else if (c == '\n') {
             continue;
         }

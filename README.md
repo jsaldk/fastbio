@@ -1484,7 +1484,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><b><a href="tools/ufasta-fast/README.md">ufasta-fast</a></b><br><sub>ufasta 0.0.3 (14 cmds) · <a href="https://github.com/gmarcais/ufasta">Code</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-1-5-6-2x.svg" alt="1.5-6.2x"><br><sub>6.22× <code>rc</code> · 5.41× <code>n50 -a</code> (16t) · 2.06× <code>sort</code> · 1.67× <code>hsort</code></sub></td>
+      <td><img height="20" src="assets/badges/cpu-1-5-6-2x.svg" alt="1.5-6.2x"><br><sub>6.22× <code>rc</code> · 5.41× <code>n50 -a</code> (16t) · 2.06× <code>sort</code> · 1.67× <code>hsort</code> · v0.2.0: 5.59× <code>format</code> · 3.11× <code>sizes</code> · 2.60× <code>one</code> (16t) vs v0.1.0</sub></td>
       <td><sub>0.25s → <b>0.04s</b> (<code>rc</code>) · 0.09s → <b>0.02s</b> (<code>n50</code>)</sub></td>
       <td><sub>102M → <b>102M</b> RAM (0 VRAM)</sub></td>
       <td><sub>107/107 + 7/7 98 MiB byte-exact SHA-256</sub></td>

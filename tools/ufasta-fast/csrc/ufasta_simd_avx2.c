@@ -50,6 +50,30 @@ uint64_t ufasta_count_byte_avx2(const uint8_t *buf, size_t len, uint8_t needle) 
     return total;
 }
 
+static inline size_t copy_strip_nl_from_mask_avx2(const uint8_t *src, uint32_t mask, uint8_t *dst) {
+    size_t out = 0;
+    size_t prev = 0;
+    while (mask != 0) {
+        size_t pos = (size_t)__builtin_ctz(mask);
+        size_t span = pos - prev;
+        if (span > 0) {
+            __builtin_memcpy(dst + out, src + prev, span);
+            out += span;
+        }
+        prev = pos + 1;
+        mask &= mask - 1;
+    }
+    if (prev < 32) {
+        __builtin_memcpy(dst + out, src + prev, 32 - prev);
+        out += 32 - prev;
+    }
+    return out;
+}
+
+static inline int is_ascii_ws(uint8_t c) {
+    return c == '\n' || c == '\r' || c == ' ' || c == '\t' || c == '\v' || c == '\f';
+}
+
 size_t ufasta_copy_strip_nl_avx2(const uint8_t *src, size_t len, uint8_t *dst) {
     const __m256i nl = _mm256_set1_epi8('\n');
     size_t i = 0;
@@ -62,10 +86,7 @@ size_t ufasta_copy_strip_nl_avx2(const uint8_t *src, size_t len, uint8_t *dst) {
             _mm256_storeu_si256((__m256i *)(dst + out), v);
             out += 32;
         } else {
-            for (size_t k = 0; k < 32; ++k) {
-                uint8_t c = src[i + k];
-                if (c != '\n') dst[out++] = c;
-            }
+            out += copy_strip_nl_from_mask_avx2(src + i, mask, dst + out);
         }
         i += 32;
     }
@@ -89,18 +110,30 @@ size_t ufasta_copy_strip_ws_avx2(const uint8_t *src, size_t len, uint8_t *dst) {
             _mm256_storeu_si256((__m256i *)(dst + out), v);
             out += 32;
         } else {
-            for (size_t k = 0; k < 32; ++k) {
-                uint8_t c = src[i + k];
-                if (c != '\n' && c != '\r' && c != ' ' && c != '\t' && c != '\v' && c != '\f') {
-                    dst[out++] = c;
+            uint32_t le_mask = ~mask;
+            size_t prev = 0;
+            while (le_mask != 0) {
+                size_t pos = (size_t)__builtin_ctz(le_mask);
+                if (is_ascii_ws(src[i + pos])) {
+                    size_t span = pos - prev;
+                    if (span > 0) {
+                        __builtin_memcpy(dst + out, src + i + prev, span);
+                        out += span;
+                    }
+                    prev = pos + 1;
                 }
+                le_mask &= le_mask - 1;
+            }
+            if (prev < 32) {
+                __builtin_memcpy(dst + out, src + i + prev, 32 - prev);
+                out += 32 - prev;
             }
         }
         i += 32;
     }
     for (; i < len; ++i) {
         uint8_t c = src[i];
-        if (c != '\n' && c != '\r' && c != ' ' && c != '\t' && c != '\v' && c != '\f') {
+        if (!is_ascii_ws(c)) {
             dst[out++] = c;
         }
     }
@@ -108,7 +141,73 @@ size_t ufasta_copy_strip_ws_avx2(const uint8_t *src, size_t len, uint8_t *dst) {
 }
 
 size_t ufasta_copy_strip_nl_case_avx2(const uint8_t *src, size_t len, uint8_t *dst, int to_upper, int strip_ws) {
-    return ufasta_copy_strip_nl_case_scalar(src, len, dst, to_upper, strip_ws);
+    const __m256i nl = _mm256_set1_epi8('\n');
+    const __m256i sp = _mm256_set1_epi8(' ');
+    const __m256i lo_bound = _mm256_set1_epi8((char)('a' - 1));
+    const __m256i lo_hi = _mm256_set1_epi8((char)('z' + 1));
+    const __m256i up_bound = _mm256_set1_epi8((char)('A' - 1));
+    const __m256i up_hi = _mm256_set1_epi8((char)('Z' + 1));
+    const __m256i delta32 = _mm256_set1_epi8(32);
+
+    size_t i = 0;
+    size_t out = 0;
+    while (i + 32 <= len) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(src + i));
+        uint32_t bad_mask;
+        if (strip_ws) {
+            bad_mask = ~(uint32_t)_mm256_movemask_epi8(_mm256_cmpgt_epi8(v, sp));
+        } else {
+            bad_mask = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, nl));
+        }
+        if (to_upper > 0) {
+            __m256i m = _mm256_and_si256(_mm256_cmpgt_epi8(v, lo_bound), _mm256_cmpgt_epi8(lo_hi, v));
+            v = _mm256_sub_epi8(v, _mm256_and_si256(m, delta32));
+        } else if (to_upper < 0) {
+            __m256i m = _mm256_and_si256(_mm256_cmpgt_epi8(v, up_bound), _mm256_cmpgt_epi8(up_hi, v));
+            v = _mm256_add_epi8(v, _mm256_and_si256(m, delta32));
+        }
+        if (bad_mask == 0) {
+            _mm256_storeu_si256((__m256i *)(dst + out), v);
+            out += 32;
+        } else if (!strip_ws) {
+            uint8_t tmp[32];
+            _mm256_storeu_si256((__m256i *)tmp, v);
+            out += copy_strip_nl_from_mask_avx2(tmp, bad_mask, dst + out);
+        } else {
+            uint8_t tmp[32];
+            _mm256_storeu_si256((__m256i *)tmp, v);
+            size_t prev = 0;
+            while (bad_mask != 0) {
+                size_t pos = (size_t)__builtin_ctz(bad_mask);
+                if (is_ascii_ws(tmp[pos])) {
+                    size_t span = pos - prev;
+                    if (span > 0) {
+                        __builtin_memcpy(dst + out, tmp + prev, span);
+                        out += span;
+                    }
+                    prev = pos + 1;
+                }
+                bad_mask &= bad_mask - 1;
+            }
+            if (prev < 32) {
+                __builtin_memcpy(dst + out, tmp + prev, 32 - prev);
+                out += 32 - prev;
+            }
+        }
+        i += 32;
+    }
+    for (; i < len; ++i) {
+        uint8_t c = src[i];
+        if (strip_ws) {
+            if (is_ascii_ws(c)) continue;
+        } else if (c == '\n') {
+            continue;
+        }
+        if (to_upper > 0 && c >= 'a' && c <= 'z') c -= 32;
+        else if (to_upper < 0 && c >= 'A' && c <= 'Z') c += 32;
+        dst[out++] = c;
+    }
+    return out;
 }
 
 void ufasta_revcomp_bytes_avx2(const uint8_t *src, size_t len, uint8_t *dst) {
