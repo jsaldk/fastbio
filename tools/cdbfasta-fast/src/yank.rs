@@ -358,59 +358,49 @@ pub fn run_cdbyank(args: &YankArgs) -> Result<(), String> {
     }
 
     let nls = scan_newlines(&stdin_buf, 0, args.simd);
-    let mut raw_lines: Vec<&[u8]> = Vec::with_capacity(nls.len() + 1);
-    let mut prev = 0usize;
-    for &nl in &nls {
-        let end = nl as usize;
-        let line = trim_query_line(&stdin_buf[prev..end]);
-        if !line.is_empty() {
-            raw_lines.push(line);
-        }
-        prev = end + 1;
-    }
-    if prev < stdin_buf.len() {
-        let line = trim_query_line(&stdin_buf[prev..]);
-        if !line.is_empty() {
-            raw_lines.push(line);
-        }
-    }
-    if raw_lines.is_empty() {
-        return Ok(());
-    }
-
-    let nq = raw_lines.len();
-    let mut queries: Vec<&[u8]> = Vec::with_capacity(nq);
-    let mut ranges: Vec<Option<(usize, usize)>> = Vec::with_capacity(if args.range_mode { nq } else { 0 });
+    let est_q = nls.len() + 1;
+    let mut queries: Vec<&[u8]> = Vec::with_capacity(est_q);
+    let mut ranges: Vec<Option<(usize, usize)>> =
+        Vec::with_capacity(if args.range_mode { est_q } else { 0 });
 
     let multi = args.allow_multi && !args.pos_only;
     let dedup_consecutive = !args.allow_multi && !args.pos_only;
+    let mut prev_key: Option<&[u8]> = None;
+    let mut prev = 0usize;
 
-    if args.range_mode {
-        let mut prev_key: Option<&[u8]> = None;
-        for line in &raw_lines {
-            let (k, s, e) = parse_range_line(line)?;
-            if dedup_consecutive && prev_key == Some(k) {
-                continue;
+    for i in 0..=nls.len() {
+        let end = if i < nls.len() {
+            nls[i] as usize
+        } else {
+            stdin_buf.len()
+        };
+        if end > prev {
+            let line = trim_query_line(&stdin_buf[prev..end]);
+            if !line.is_empty() {
+                if args.range_mode {
+                    let (k, s, e) = parse_range_line(line)?;
+                    if !dedup_consecutive || prev_key != Some(k) {
+                        prev_key = Some(k);
+                        queries.push(k);
+                        ranges.push(Some((s, e)));
+                    }
+                } else {
+                    let mut tend = 0usize;
+                    while tend < line.len() && line[tend] != b' ' && line[tend] != b'\t' {
+                        tend += 1;
+                    }
+                    let k = &line[..tend];
+                    if !dedup_consecutive || prev_key != Some(k) {
+                        prev_key = Some(k);
+                        queries.push(k);
+                    }
+                }
             }
-            prev_key = Some(k);
-            queries.push(k);
-            ranges.push(Some((s, e)));
         }
-    } else {
-        let mut prev_key: Option<&[u8]> = None;
-        for line in &raw_lines {
-            // Take first whitespace-delimited token if extra columns exist on line
-            let mut end = 0usize;
-            while end < line.len() && line[end] != b' ' && line[end] != b'\t' {
-                end += 1;
-            }
-            let k = &line[..end];
-            if dedup_consecutive && prev_key == Some(k) {
-                continue;
-            }
-            prev_key = Some(k);
-            queries.push(k);
-        }
+        prev = end.saturating_add(1);
+    }
+    if queries.is_empty() {
+        return Ok(());
     }
     let nq = queries.len();
     let mut missing_count = 0usize;
@@ -456,14 +446,14 @@ pub fn run_cdbyank(args: &YankArgs) -> Result<(), String> {
             }
         }
     } else if !multi {
-        let nt = args.threads.max(1).min(32);
+        let nt = args.threads.clamp(1, 32);
         let mut results: Vec<Option<RecordSpan>> = vec![None; nq];
         if nt <= 1 || nq < 1024 {
             for i in 0..nq {
                 results[i] = reader.lookup_first(queries[i], args.case_insensitive);
             }
         } else {
-            let chunk = (nq + nt - 1) / nt;
+            let chunk = nq.div_ceil(nt);
             let reader_ref = &reader;
             let q_ref = &queries;
             let ci = args.case_insensitive;
@@ -497,7 +487,7 @@ pub fn run_cdbyank(args: &YankArgs) -> Result<(), String> {
             }
         }
     } else {
-        let nt = args.threads.max(1).min(32);
+        let nt = args.threads.clamp(1, 32);
         let results: Vec<Vec<RecordSpan>> = if nt <= 1 || nq < 1024 {
             queries
                 .iter()
@@ -508,7 +498,7 @@ pub fn run_cdbyank(args: &YankArgs) -> Result<(), String> {
                 })
                 .collect()
         } else {
-            let chunk = (nq + nt - 1) / nt;
+            let chunk = nq.div_ceil(nt);
             let reader_ref = &reader;
             let q_ref = &queries;
             let ci = args.case_insensitive;
@@ -522,9 +512,9 @@ pub fn run_cdbyank(args: &YankArgs) -> Result<(), String> {
                     let b = (a + chunk).min(nq);
                     hs.push(s.spawn(move || {
                         let mut block = Vec::with_capacity(b - a);
-                        for idx in a..b {
+                        for q in q_ref.iter().take(b).skip(a) {
                             let mut v = Vec::new();
-                            reader_ref.lookup_all(q_ref[idx], ci, &mut v);
+                            reader_ref.lookup_all(q, ci, &mut v);
                             block.push(v);
                         }
                         block

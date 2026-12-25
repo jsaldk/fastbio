@@ -1154,7 +1154,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/cdbfasta-fast/README.md">cdbfasta-fast</a></b><br><sub>CDBFASTA v0.99 &amp; CDBYANK v0.981 · <a href="https://github.com/gpertea/cdbfasta">Code</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-6-7-40-6x.svg" alt="6.7-40.6x"><br><sub>40.6× SwissProt <code>-m</code> (3M keys) · 12.0× 575k · 6.7× 2M FASTQ · 3.5× <code>cdbyank</code> (16t)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-6-7-40-6x.svg" alt="6.7-40.6x"><br><sub>40.6× SwissProt <code>-m</code> (3M keys) · 12.0× 575k · 6.7× 2M FASTQ · 3.5× <code>cdbyank</code> (16t) · v0.2.0: 1.85× FASTQ / 1.78× FASTA CPU · 1.94× <code>-i</code> (8t) vs v0.1.0</sub></td>
       <td><sub>21.13s → <b>0.52s</b> (<code>-m</code>) · 1.68s → <b>0.14s</b> (575k)</sub></td>
       <td><sub>0 VRAM (AVX-512 / AVX2)</sub></td>
       <td><sub>100.00% BIT-EXACT <code>.cidx</code> &amp; <code>cdbyank</code> + bidir stock</sub></td>

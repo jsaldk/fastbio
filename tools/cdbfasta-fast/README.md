@@ -61,6 +61,35 @@ FASTQ 2.0M 100k batch keys (stdin)    GPU RTX A5000 CU13     1.0x  0.40s -> 0.42
 
 *Why CPU 16t beats GPU on single-shot runs:* indexing and yanking a 254–647 MB file is PCIe/file-I/O bound; CUDA context initialization (~0.18–0.30s) plus PCIe transfer dominates sub-second workloads, whereas 16-core SIMD scanning + `O(N)` path-compressed DSU hash-table construction completes in 0.14–0.52s directly on host RAM with zero VRAM usage. Opt-in `--device gpu` delivers 100% bit-exact parity across both CUDA 13 and CUDA 12.
 
+### v0.1.0 -> v0.2.0 CPU Upgrade Benchmarks (EPYC AVX2, Median of 3 Interleaved)
+
+Measured head-to-head on synthetic 575,000-sequence multi-FASTA (229.2 MB) and 2,000,000-read 4-line FASTQ (662.8 MB) datasets with `user+sys` CPU time (isolating compute gains from shared-host I/O/scheduling jitter), wall time, and peak RSS (`0 MiB` VRAM, 0 `libcuda` loads):
+
+```text
+Workload                          Threads  CPU Time (v0.1.0 -> v0.2.0)  Wall Time (v0.1.0 -> v0.2.0)  Peak RSS (v0.1.0 -> v0.2.0)  Parity
+--------------------------------  -------  ---------------------------  ----------------------------  ---------------------------  ---------------
+cdbfasta FASTA default (575k)     1t       0.41s -> 0.23s (1.78x)       0.695s -> 0.490s (1.42x)      274.7 -> 274.7 MiB           100% bit-exact
+cdbfasta FASTA default (575k)     8t       0.50s -> 0.30s (1.67x)       0.790s -> 0.630s (1.25x)      265.0 -> 270.0 MiB           100% bit-exact
+cdbfasta FASTA default (575k)     16t      0.54s -> 0.32s (1.69x)       0.570s -> 0.391s (1.46x)      252.1 -> 260.2 MiB           100% bit-exact
+cdbfasta FASTA -m multi-key       1t       0.75s -> 0.54s (1.39x)       5.230s -> 4.347s (1.20x)      410.1 -> 410.1 MiB           100% bit-exact
+cdbfasta FASTA -m multi-key       8t       0.88s -> 0.71s (1.24x)       1.780s -> 1.530s (1.16x)      407.0 -> 412.0 MiB           100% bit-exact
+cdbfasta FASTA -m multi-key       16t      0.91s -> 0.74s (1.23x)       3.610s -> 3.224s (1.12x)      392.6 -> 396.2 MiB           100% bit-exact
+cdbfasta FASTA -c shortcut        1t       n/r                          0.810s -> 0.585s (1.39x)      266.7 -> 266.7 MiB           100% bit-exact
+cdbfasta FASTA -c shortcut        8t       n/r                          0.534s -> 0.412s (1.30x)      254.6 -> 256.4 MiB           100% bit-exact
+cdbfasta FASTA -c shortcut        16t      n/r                          0.535s -> 0.423s (1.26x)      244.8 -> 248.2 MiB           100% bit-exact
+cdbfasta FASTA -i case-ins        1t       n/r                          1.570s -> 1.080s (1.45x)      328.2 -> 328.2 MiB           100% bit-exact
+cdbfasta FASTA -i case-ins        8t       n/r                          1.809s -> 0.931s (1.94x)      321.7 -> 323.2 MiB           100% bit-exact
+cdbfasta FASTA -i case-ins        16t      n/r                          1.243s -> 1.036s (1.20x)      311.7 -> 314.0 MiB           100% bit-exact
+cdbfasta FASTQ -Q (2.0M reads)    1t       1.33s -> 0.75s (1.77x)       2.621s -> 2.518s (1.04x)      804.2 -> 817.0 MiB           100% bit-exact
+cdbfasta FASTQ -Q (2.0M reads)    8t       1.68s -> 0.91s (1.85x)       2.460s -> 2.133s (1.15x)      849.3 -> 794.1 MiB (-55 MiB) 100% bit-exact
+cdbfasta FASTQ -Q (2.0M reads)    16t      1.73s -> 0.95s (1.82x)       2.930s -> 4.700s (host load)  831.2 -> 778.1 MiB (-53 MiB) 100% bit-exact
+cdbyank FASTA -l list keys        1t       n/r                          0.469s -> 0.398s (1.18x)      26.0 -> 26.0 MiB             100% bit-exact
+cdbyank FASTA 200k batch keys     8t       n/r                          1.755s -> 1.463s (1.20x)      266.0 -> 263.0 MiB           100% bit-exact
+cdbyank FASTQ 100k batch keys     16t      n/r                          0.732s -> 0.626s (1.17x)      724.0 -> 724.0 MiB           100% bit-exact
+```
+
+*What changed in v0.2.0:* atomically cached CPUID/XGETBV feature detection (eliminating 575k–2M serializing `cpuid` calls per run), fast-path default/shortcut defline scanning without redundant `\n` FFI lookups, fused single-pass parallel FASTA/FASTQ scan + verification + key extraction (removing the 64 MiB FASTQ newline merge and 32 MiB record-offset array), uninitialized-buffer parallel CDB emission with 8-byte `(hash, pos)` stores, and single-pass `cdbyank` stdin query parsing.
+
 ---
 
 ## Drop-In Usage

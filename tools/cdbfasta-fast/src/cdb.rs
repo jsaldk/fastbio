@@ -117,9 +117,7 @@ impl<'a> CdbReader<'a> {
                     "corrupted .cidx hash table bounds for bucket {i} (pos={pos}, len={len})"
                 ));
             }
-            if len > 0 && (pos as usize) < data_end {
-                data_end = pos as usize;
-            } else if i == 0 && (pos as usize) < data_end {
+            if (len > 0 || i == 0) && (pos as usize) < data_end {
                 data_end = pos as usize;
             }
             *slot = (pos, len);
@@ -226,10 +224,11 @@ impl<'a> CdbReader<'a> {
                 if rp + 8 <= self.data_end {
                     let kl = read_u32_le(self.data, rp) as usize;
                     let vl = read_u32_le(self.data, rp + 4) as usize;
-                    if kl == key.len() && rp + 8 + kl + vl <= self.data_end {
-                        if Self::key_eq(&self.data[rp + 8..rp + 8 + kl], key, case_insensitive) {
-                            return Self::decode_val(&self.data[rp + 8 + kl..rp + 8 + kl + vl]);
-                        }
+                    if kl == key.len()
+                        && rp + 8 + kl + vl <= self.data_end
+                        && Self::key_eq(&self.data[rp + 8..rp + 8 + kl], key, case_insensitive)
+                    {
+                        return Self::decode_val(&self.data[rp + 8 + kl..rp + 8 + kl + vl]);
                     }
                 }
             }
@@ -266,13 +265,14 @@ impl<'a> CdbReader<'a> {
                 if rp + 8 <= self.data_end {
                     let kl = read_u32_le(self.data, rp) as usize;
                     let vl = read_u32_le(self.data, rp + 4) as usize;
-                    if kl == key.len() && rp + 8 + kl + vl <= self.data_end {
-                        if Self::key_eq(&self.data[rp + 8..rp + 8 + kl], key, case_insensitive) {
-                            if let Some(sp) =
-                                Self::decode_val(&self.data[rp + 8 + kl..rp + 8 + kl + vl])
-                            {
-                                out.push(sp);
-                            }
+                    if kl == key.len()
+                        && rp + 8 + kl + vl <= self.data_end
+                        && Self::key_eq(&self.data[rp + 8..rp + 8 + kl], key, case_insensitive)
+                    {
+                        if let Some(sp) =
+                            Self::decode_val(&self.data[rp + 8 + kl..rp + 8 + kl + vl])
+                        {
+                            out.push(sp);
                         }
                     }
                 }
@@ -321,6 +321,7 @@ pub struct CdbKeyItem {
 pub const KEY_FLAG_LOWER_FROM_SRC: u8 = 1;
 pub const KEY_FLAG_FROM_EXTRA: u8 = 2;
 
+#[allow(clippy::too_many_arguments, clippy::uninit_vec)]
 pub fn write_cidx_parallel<P: AsRef<Path>>(
     out_path: P,
     src_buf: &[u8],
@@ -337,11 +338,14 @@ pub fn write_cidx_parallel<P: AsRef<Path>>(
         return Err("number of keys exceeds 32-bit CDB limit".to_string());
     }
 
-    let nt = threads.max(1).min(32);
+    let nt = threads.clamp(1, 32);
 
     // 1. Compute per-bucket counts, per-item data positions, and 256-bucket radix partition
     let mut bucket_counts = [0usize; 256];
-    let mut item_pos = vec![0u32; n_keys];
+    let mut item_pos: Vec<u32> = Vec::with_capacity(n_keys);
+    unsafe {
+        item_pos.set_len(n_keys);
+    }
     let data_end: u64;
     let mut bucket_starts = [0usize; 257];
     let mut bucket_entries: Vec<(u32, u32)>;
@@ -363,7 +367,10 @@ pub fn write_cidx_parallel<P: AsRef<Path>>(
         }
         let mut bucket_write = [0usize; 256];
         bucket_write.copy_from_slice(&bucket_starts[..256]);
-        bucket_entries = vec![(0, 0); n_keys];
+        bucket_entries = Vec::with_capacity(n_keys);
+        unsafe {
+            bucket_entries.set_len(n_keys);
+        }
         for (i, it) in items.iter().enumerate() {
             let b = (it.hash & 0xff) as usize;
             let idx = bucket_write[b];
@@ -371,8 +378,8 @@ pub fn write_cidx_parallel<P: AsRef<Path>>(
             bucket_write[b] = idx + 1;
         }
     } else {
-        let chunk = (n_keys + nt - 1) / nt;
-        let n_chunks = (n_keys + chunk - 1) / chunk;
+        let chunk = n_keys.div_ceil(nt);
+        let n_chunks = n_keys.div_ceil(chunk);
         // Pass 1 (parallel): per-chunk bucket histograms & byte lengths
         let chunk_meta: Vec<([usize; 256], u64)> = std::thread::scope(|s| {
             let mut hs = Vec::with_capacity(n_chunks);
@@ -402,8 +409,8 @@ pub fn write_cidx_parallel<P: AsRef<Path>>(
             }
             chunk_data_starts[c] = cur_pos;
             cur_pos += chunk_meta[c].1;
-            for b in 0..256 {
-                bucket_counts[b] += chunk_meta[c].0[b];
+            for (b, bc) in bucket_counts.iter_mut().enumerate() {
+                *bc += chunk_meta[c].0[b];
             }
         }
         if cur_pos > u32::MAX as u64 {
@@ -424,7 +431,10 @@ pub fn write_cidx_parallel<P: AsRef<Path>>(
         }
 
         // Pass 2 (parallel): compute item_pos and scatter into bucket_entries at disjoint ranges
-        bucket_entries = vec![(0u32, 0u32); n_keys];
+        bucket_entries = Vec::with_capacity(n_keys);
+        unsafe {
+            bucket_entries.set_len(n_keys);
+        }
         let entries_ptr = bucket_entries.as_mut_ptr() as usize;
         std::thread::scope(|s| {
             for (c, pos_slice) in item_pos.chunks_mut(chunk).enumerate() {
@@ -496,7 +506,7 @@ pub fn write_cidx_parallel<P: AsRef<Path>>(
     if nt <= 1 || n_keys < 4096 {
         fill_data_chunk(after_hdr, CDB_HEADER_BYTES as u32, items, &item_pos, src_buf, extra_keys);
     } else {
-        let chunk_items = (n_keys + nt - 1) / nt;
+        let chunk_items = n_keys.div_ceil(nt);
         std::thread::scope(|s| {
             let mut rem_buf = after_hdr;
             let mut start_idx = 0usize;
@@ -534,7 +544,7 @@ pub fn write_cidx_parallel<P: AsRef<Path>>(
             &bucket_byte_lens,
         );
     } else {
-        let b_per_t = (256 + nt - 1) / nt;
+        let b_per_t = 256_usize.div_ceil(nt);
         std::thread::scope(|s| {
             let mut rem_tbl = tbl_slice;
             let mut b0 = 0usize;
@@ -664,17 +674,21 @@ fn build_hash_buckets(
         let my_tbl = &mut tbl_slice[local_off..local_off + blen];
         let entries = &bucket_entries[bucket_starts[b]..bucket_starts[b + 1]];
         if slots >= 256 {
-            next_free.clear();
-            next_free.reserve(slots);
-            for s in 0..slots {
-                next_free.push(s as u32);
+            if next_free.capacity() < slots {
+                next_free.reserve(slots - next_free.len());
+            }
+            unsafe {
+                next_free.set_len(slots);
+            }
+            for (s, slot) in next_free.iter_mut().enumerate() {
+                *slot = s as u32;
             }
             for &(h, pos) in entries {
                 let s0 = ((h >> 8) as usize) % slots;
                 let s = find_free_slot(&mut next_free, s0);
                 let so = s * 8;
-                my_tbl[so..so + 4].copy_from_slice(&h.to_le_bytes());
-                my_tbl[so + 4..so + 8].copy_from_slice(&pos.to_le_bytes());
+                let pair = (h as u64) | ((pos as u64) << 32);
+                my_tbl[so..so + 8].copy_from_slice(&pair.to_le_bytes());
                 next_free[s] = if s + 1 == slots { 0 } else { (s + 1) as u32 };
             }
         } else {
@@ -689,8 +703,8 @@ fn build_hash_buckets(
                         my_tbl[so + 7],
                     ]);
                     if existing_pos == 0 {
-                        my_tbl[so..so + 4].copy_from_slice(&h.to_le_bytes());
-                        my_tbl[so + 4..so + 8].copy_from_slice(&pos.to_le_bytes());
+                        let pair = (h as u64) | ((pos as u64) << 32);
+                        my_tbl[so..so + 8].copy_from_slice(&pair.to_le_bytes());
                         break;
                     }
                     slot += 1;

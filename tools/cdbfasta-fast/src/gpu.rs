@@ -447,6 +447,7 @@ impl CudaBackend {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn yank_probe(
         &self,
         cidx: &[u8],

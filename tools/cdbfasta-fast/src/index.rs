@@ -79,7 +79,7 @@ fn trim_strip<'a>(mut s: &'a [u8], lut: &[bool; 256]) -> &'a [u8] {
 #[inline]
 fn field_selected(field_1based: usize, ranges: &[(usize, Option<usize>)]) -> bool {
     for &(start, end) in ranges {
-        if field_1based >= start && end.map_or(true, |e| field_1based <= e) {
+        if field_1based >= start && end.is_none_or(|e| field_1based <= e) {
             return true;
         }
     }
@@ -177,6 +177,7 @@ fn extract_shortcut_span(tok: &[u8]) -> usize {
     tok.len()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_ncbi_entry_keys(
     buf: &[u8],
     tok_start: u64,
@@ -322,6 +323,7 @@ fn emit_ncbi_entry_keys(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_keys_for_record(
     buf: &[u8],
     rec_start: u64,
@@ -341,6 +343,31 @@ fn extract_keys_for_record(
         return;
     }
     let slice = &buf[def_start..rec_end];
+
+    if matches!(key_mode, KeyMode::Default | KeyMode::ShortcutOnly) {
+        let mut end = 0usize;
+        while end < slice.len() && !is_default_stop(slice[end]) {
+            end += 1;
+        }
+        if end > 0 {
+            let klen = if matches!(key_mode, KeyMode::ShortcutOnly) {
+                extract_shortcut_span(&slice[..end])
+            } else {
+                end
+            };
+            push_src_key(
+                buf,
+                def_start as u64,
+                klen as u32,
+                rec_start,
+                rec_len,
+                case_insensitive,
+                out,
+            );
+        }
+        return;
+    }
+
     let nl = find_byte(slice, b'\n', simd).unwrap_or(slice.len());
     let mut defline = &slice[..nl];
     if defline.last() == Some(&b'\r') {
@@ -348,41 +375,7 @@ fn extract_keys_for_record(
     }
 
     match key_mode {
-        KeyMode::Default => {
-            let mut end = 0usize;
-            while end < defline.len() && !is_default_stop(defline[end]) {
-                end += 1;
-            }
-            if end > 0 {
-                push_src_key(
-                    buf,
-                    def_start as u64,
-                    end as u32,
-                    rec_start,
-                    rec_len,
-                    case_insensitive,
-                    out,
-                );
-            }
-        }
-        KeyMode::ShortcutOnly => {
-            let mut end = 0usize;
-            while end < defline.len() && !is_default_stop(defline[end]) {
-                end += 1;
-            }
-            if end > 0 {
-                let klen = extract_shortcut_span(&defline[..end]);
-                push_src_key(
-                    buf,
-                    def_start as u64,
-                    klen as u32,
-                    rec_start,
-                    rec_len,
-                    case_insensitive,
-                    out,
-                );
-            }
-        }
+        KeyMode::Default | KeyMode::ShortcutOnly => unreachable!(),
         KeyMode::FullAndShortcut | KeyMode::AccOnly | KeyMode::FullAndAcc => {
             let mut pos = 0usize;
             while pos < defline.len() {
@@ -497,13 +490,13 @@ fn scan_fasta_starts_parallel(
     if buf.is_empty() {
         return Vec::new();
     }
-    let nt = threads.max(1).min(32);
+    let nt = threads.clamp(1, 32);
     if delim.len() == 1 {
         let d = delim[0];
         if nt <= 1 || buf.len() < 262_144 {
             return scan_fasta_starts(buf, d, true, 0, simd);
         }
-        let chunk = (buf.len() + nt - 1) / nt;
+        let chunk = buf.len().div_ceil(nt);
         let parts: Vec<Vec<u64>> = std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(nt);
             for t in 0..nt {
@@ -552,11 +545,11 @@ fn scan_fastq_records_cpu(
     if buf.is_empty() {
         return Vec::new();
     }
-    let nt = threads.max(1).min(32);
+    let nt = threads.clamp(1, 32);
     let nl_offs: Vec<u64> = if nt <= 1 || buf.len() < 262_144 {
         scan_newlines(buf, 0, simd)
     } else {
-        let chunk = (buf.len() + nt - 1) / nt;
+        let chunk = buf.len().div_ceil(nt);
         let parts: Vec<Vec<u64>> = std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(nt);
             for t in 0..nt {
@@ -579,13 +572,13 @@ fn scan_fastq_records_cpu(
     };
 
     let num_lines = nl_offs.len() + if *buf.last().unwrap() != b'\n' { 1 } else { 0 };
-    if num_lines >= 4 && num_lines % 4 == 0 {
+    if num_lines >= 4 && num_lines.is_multiple_of(4) {
         let nrec = num_lines / 4;
         // Verify strict 4-line FASTQ framing in parallel
         let valid = if nt <= 1 || nrec < 4096 {
             check_4line_fastq(buf, &nl_offs, 0..nrec)
         } else {
-            let per = (nrec + nt - 1) / nt;
+            let per = nrec.div_ceil(nt);
             std::thread::scope(|s| {
                 let mut hs = Vec::new();
                 for t in 0..nt {
@@ -673,7 +666,7 @@ fn build_keys_cpu(
     stopwords: &HashSet<Vec<u8>>,
 ) -> (Vec<CdbKeyItem>, Vec<u8>) {
     let nrec = records.len();
-    let nt = args.threads.max(1).min(32);
+    let nt = args.threads.clamp(1, 32);
     if nt <= 1 || nrec < 4096 {
         let mut extra = Vec::new();
         let mut items = Vec::with_capacity(nrec * if args.case_insensitive { 2 } else { 1 });
@@ -695,7 +688,7 @@ fn build_keys_cpu(
         return (items, extra);
     }
 
-    let chunk = (nrec + nt - 1) / nt;
+    let chunk = nrec.div_ceil(nt);
     let parts: Vec<(Vec<CdbKeyItem>, Vec<u8>)> = std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(nt);
         for t in 0..nt {
@@ -989,6 +982,403 @@ fn index_with_gpu(
     Ok((recs.len() as u32, items, extra))
 }
 
+fn merge_key_parts(parts: Vec<(Vec<CdbKeyItem>, Vec<u8>)>) -> (Vec<CdbKeyItem>, Vec<u8>) {
+    let total_items: usize = parts.iter().map(|p| p.0.len()).sum();
+    let total_extra: usize = parts.iter().map(|p| p.1.len()).sum();
+    let mut items = Vec::with_capacity(total_items);
+    let mut extra = Vec::with_capacity(total_extra);
+    for (mut p_items, p_extra) in parts {
+        let base_extra = extra.len() as u64;
+        if base_extra > 0 {
+            for it in &mut p_items {
+                if (it.flags & KEY_FLAG_FROM_EXTRA) != 0 {
+                    it.key_off += base_extra;
+                }
+            }
+        }
+        extra.extend_from_slice(&p_extra);
+        items.extend_from_slice(&p_items);
+    }
+    (items, extra)
+}
+
+#[inline]
+fn nl_lookup_cursor(parts: &[Vec<u64>], base: &[usize], idx: usize, cur: &mut usize) -> u64 {
+    let mut p = *cur;
+    while p + 1 < parts.len() && idx >= base[p + 1] {
+        p += 1;
+    }
+    while p > 0 && idx < base[p] {
+        p -= 1;
+    }
+    *cur = p;
+    parts[p][idx - base[p]]
+}
+
+type FastaChunkOut = (usize, Option<u64>, Option<u64>, Vec<CdbKeyItem>, Vec<u8>);
+type KeyPart = (Vec<CdbKeyItem>, Vec<u8>);
+
+fn index_fasta_cpu_fused(
+    buf: &[u8],
+    delim: u8,
+    args: &FastaArgs,
+    strip_lut: &[bool; 256],
+    stopwords: &HashSet<Vec<u8>>,
+) -> (u32, Vec<CdbKeyItem>, Vec<u8>) {
+    if buf.is_empty() {
+        return (0, Vec::new(), Vec::new());
+    }
+    let nt = args.threads.clamp(1, 32);
+    if nt <= 1 || buf.len() < 262_144 {
+        let starts = scan_fasta_starts(buf, delim, true, 0, args.simd);
+        let mut extra = Vec::new();
+        let mut items = Vec::with_capacity(starts.len() * if args.case_insensitive { 2 } else { 1 });
+        for i in 0..starts.len() {
+            let end = if i + 1 < starts.len() {
+                starts[i + 1]
+            } else {
+                buf.len() as u64
+            };
+            let len = record_length(buf, starts[i], end);
+            extract_keys_for_record(
+                buf,
+                starts[i],
+                len,
+                1,
+                &args.key_mode,
+                args.case_insensitive,
+                strip_lut,
+                stopwords,
+                args.simd,
+                &mut extra,
+                &mut items,
+            );
+        }
+        return (starts.len() as u32, items, extra);
+    }
+
+    let chunk = buf.len().div_ceil(nt);
+    let parts: Vec<FastaChunkOut> =
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(nt);
+            for t in 0..nt {
+                let start = t * chunk;
+                if start >= buf.len() {
+                    break;
+                }
+                let end = (start + chunk).min(buf.len());
+                let (slice, check_zero, base_off) = if t == 0 {
+                    (&buf[0..end], true, 0u64)
+                } else {
+                    (&buf[start - 1..end], false, (start - 1) as u64)
+                };
+                let km = &args.key_mode;
+                let ci = args.case_insensitive;
+                let simd = args.simd;
+                handles.push(s.spawn(move || {
+                    let starts = scan_fasta_starts(slice, delim, check_zero, base_off, simd);
+                    let n = starts.len();
+                    if n == 0 {
+                        return (0usize, None, None, Vec::new(), Vec::new());
+                    }
+                    let mut extra = Vec::new();
+                    let mut items = Vec::with_capacity(n * if ci { 2 } else { 1 });
+                    for i in 0..n - 1 {
+                        let rec_start = starts[i];
+                        let rec_len = record_length(buf, rec_start, starts[i + 1]);
+                        extract_keys_for_record(
+                            buf,
+                            rec_start,
+                            rec_len,
+                            1,
+                            km,
+                            ci,
+                            strip_lut,
+                            stopwords,
+                            simd,
+                            &mut extra,
+                            &mut items,
+                        );
+                    }
+                    (n, Some(starts[0]), Some(starts[n - 1]), items, extra)
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+    let n_parts = parts.len();
+    let mut num_records = 0usize;
+    let mut total_items = 0usize;
+    let mut total_extra = 0usize;
+    for p in &parts {
+        num_records += p.0;
+        total_items += p.3.len();
+        total_extra += p.4.len();
+    }
+
+    let mut items = Vec::with_capacity(total_items + n_parts * if args.case_insensitive { 2 } else { 1 });
+    let mut extra = Vec::with_capacity(total_extra);
+    let mut b_items = Vec::new();
+    let mut b_extra = Vec::new();
+
+    for (idx, (_n, _first, last, p_items, p_extra)) in parts.iter().enumerate().map(|(i, p)| {
+        (i, (p.0, p.1, p.2, p.3.as_slice(), p.4.as_slice()))
+    }) {
+        let base_extra = extra.len() as u64;
+        if base_extra > 0 && !p_items.is_empty() {
+            items.reserve(p_items.len());
+            for mut it in p_items.iter().copied() {
+                if (it.flags & KEY_FLAG_FROM_EXTRA) != 0 {
+                    it.key_off += base_extra;
+                }
+                items.push(it);
+            }
+        } else {
+            items.extend_from_slice(p_items);
+        }
+        extra.extend_from_slice(p_extra);
+
+        if let Some(rec_start) = last {
+            let mut next_start = buf.len() as u64;
+            for nxt in &parts[idx + 1..] {
+                if let Some(fs) = nxt.1 {
+                    next_start = fs;
+                    break;
+                }
+            }
+            let rec_len = record_length(buf, rec_start, next_start);
+            b_items.clear();
+            b_extra.clear();
+            extract_keys_for_record(
+                buf,
+                rec_start,
+                rec_len,
+                1,
+                &args.key_mode,
+                args.case_insensitive,
+                strip_lut,
+                stopwords,
+                args.simd,
+                &mut b_extra,
+                &mut b_items,
+            );
+            let b_base = extra.len() as u64;
+            if b_base > 0 && !b_items.is_empty() {
+                for mut it in b_items.drain(..) {
+                    if (it.flags & KEY_FLAG_FROM_EXTRA) != 0 {
+                        it.key_off += b_base;
+                    }
+                    items.push(it);
+                }
+            } else {
+                items.extend_from_slice(&b_items);
+            }
+            extra.extend_from_slice(&b_extra);
+        }
+    }
+
+    (num_records as u32, items, extra)
+}
+
+fn index_fastq_cpu_fused(
+    buf: &[u8],
+    args: &FastaArgs,
+    strip_lut: &[bool; 256],
+    stopwords: &HashSet<Vec<u8>>,
+) -> (u32, Vec<CdbKeyItem>, Vec<u8>) {
+    if buf.is_empty() {
+        return (0, Vec::new(), Vec::new());
+    }
+    let nt = args.threads.clamp(1, 32);
+    let nl_parts: Vec<Vec<u64>> = if nt <= 1 || buf.len() < 262_144 {
+        vec![scan_newlines(buf, 0, args.simd)]
+    } else {
+        let chunk = buf.len().div_ceil(nt);
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(nt);
+            for t in 0..nt {
+                let start = t * chunk;
+                if start >= buf.len() {
+                    break;
+                }
+                let end = (start + chunk).min(buf.len());
+                let slice = &buf[start..end];
+                let simd = args.simd;
+                handles.push(s.spawn(move || scan_newlines(slice, start as u64, simd)));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        })
+    };
+
+    let mut nl_base = Vec::with_capacity(nl_parts.len() + 1);
+    nl_base.push(0usize);
+    let mut total_nl = 0usize;
+    for p in &nl_parts {
+        total_nl += p.len();
+        nl_base.push(total_nl);
+    }
+    let num_lines = total_nl + if *buf.last().unwrap() != b'\n' { 1 } else { 0 };
+
+    if num_lines >= 4 && num_lines.is_multiple_of(4) {
+        let nrec = num_lines / 4;
+        let parts_ref = &nl_parts;
+        let base_ref = &nl_base;
+        let km = &args.key_mode;
+        let ci = args.case_insensitive;
+        let simd = args.simd;
+
+        let res: Result<Vec<KeyPart>, ()> = if nt <= 1 || nrec < 4096 {
+            let mut extra = Vec::new();
+            let mut items = Vec::with_capacity(nrec * if ci { 2 } else { 1 });
+            let mut ok = true;
+            let mut cur = 0usize;
+            for r in 0..nrec {
+                let rec_start = if r == 0 {
+                    0
+                } else {
+                    nl_lookup_cursor(parts_ref, base_ref, r * 4 - 1, &mut cur) + 1
+                };
+                let plus_start =
+                    (nl_lookup_cursor(parts_ref, base_ref, r * 4 + 1, &mut cur) + 1) as usize;
+                if (rec_start as usize) >= buf.len()
+                    || plus_start >= buf.len()
+                    || buf[rec_start as usize] != b'@'
+                    || buf[plus_start] != b'+'
+                {
+                    ok = false;
+                    break;
+                }
+                let rec_end = if r * 4 + 3 < total_nl {
+                    nl_lookup_cursor(parts_ref, base_ref, r * 4 + 3, &mut cur)
+                } else {
+                    buf.len() as u64
+                };
+                extract_keys_for_record(
+                    buf,
+                    rec_start,
+                    (rec_end - rec_start) as u32,
+                    1,
+                    km,
+                    ci,
+                    strip_lut,
+                    stopwords,
+                    simd,
+                    &mut extra,
+                    &mut items,
+                );
+            }
+            if ok {
+                Ok(vec![(items, extra)])
+            } else {
+                Err(())
+            }
+        } else {
+            let per = nrec.div_ceil(nt);
+            let chunk_res: Vec<Option<KeyPart>> = std::thread::scope(|s| {
+                let mut hs = Vec::new();
+                for t in 0..nt {
+                    let a = t * per;
+                    if a >= nrec {
+                        break;
+                    }
+                    let b = (a + per).min(nrec);
+                    hs.push(s.spawn(move || {
+                        let mut extra = Vec::new();
+                        let mut items = Vec::with_capacity((b - a) * if ci { 2 } else { 1 });
+                        let mut cur = 0usize;
+                        for r in a..b {
+                            let rec_start = if r == 0 {
+                                0
+                            } else {
+                                nl_lookup_cursor(parts_ref, base_ref, r * 4 - 1, &mut cur) + 1
+                            };
+                            let plus_start =
+                                (nl_lookup_cursor(parts_ref, base_ref, r * 4 + 1, &mut cur) + 1)
+                                    as usize;
+                            if (rec_start as usize) >= buf.len()
+                                || plus_start >= buf.len()
+                                || buf[rec_start as usize] != b'@'
+                                || buf[plus_start] != b'+'
+                            {
+                                return None;
+                            }
+                            let rec_end = if r * 4 + 3 < total_nl {
+                                nl_lookup_cursor(parts_ref, base_ref, r * 4 + 3, &mut cur)
+                            } else {
+                                buf.len() as u64
+                            };
+                            extract_keys_for_record(
+                                buf,
+                                rec_start,
+                                (rec_end - rec_start) as u32,
+                                1,
+                                km,
+                                ci,
+                                strip_lut,
+                                stopwords,
+                                simd,
+                                &mut extra,
+                                &mut items,
+                            );
+                        }
+                        Some((items, extra))
+                    }));
+                }
+                hs.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            if chunk_res.iter().all(|x| x.is_some()) {
+                Ok(chunk_res.into_iter().map(|x| x.unwrap()).collect())
+            } else {
+                Err(())
+            }
+        };
+
+        if let Ok(key_parts) = res {
+            let (items, extra) = merge_key_parts(key_parts);
+            return (nrec as u32, items, extra);
+        }
+    }
+
+    // Fallback: sequential multi-line FASTQ parser (records with >= 4 lines)
+    let mut nl_offs = Vec::with_capacity(total_nl);
+    for p in nl_parts {
+        nl_offs.extend_from_slice(&p);
+    }
+    let mut recs = Vec::new();
+    let mut line_starts = Vec::with_capacity(num_lines);
+    line_starts.push(0u64);
+    for &nl in &nl_offs {
+        if (nl as usize) + 1 < buf.len() {
+            line_starts.push(nl + 1);
+        }
+    }
+    let mut li = 0usize;
+    while li < line_starts.len() {
+        let off = line_starts[li] as usize;
+        if buf[off] != b'@' {
+            li += 1;
+            continue;
+        }
+        let rec_start = off as u64;
+        let mut next = li + 4;
+        while next < line_starts.len() {
+            if buf[line_starts[next] as usize] == b'@' {
+                break;
+            }
+            next += 1;
+        }
+        let rec_end = if next < line_starts.len() {
+            line_starts[next]
+        } else {
+            buf.len() as u64
+        };
+        recs.push((rec_start, record_length(buf, rec_start, rec_end)));
+        li = next;
+    }
+    let (items, extra) = build_keys_cpu(buf, &recs, 1, args, strip_lut, stopwords);
+    (recs.len() as u32, items, extra)
+}
+
 pub fn run_cdbfasta(args: &FastaArgs) -> Result<(), String> {
     let stopwords = load_stopwords(args.stopwords_path.as_deref())?;
     let strip_lut = make_strip_lut(&args.strip_chars);
@@ -1016,9 +1406,9 @@ pub fn run_cdbfasta(args: &FastaArgs) -> Result<(), String> {
     let (num_records, items, extra_keys) = if let Some(ref backend) = gpu {
         index_with_gpu(backend, buf, args, &strip_lut, &stopwords)?
     } else if args.fastq {
-        let recs = scan_fastq_records_cpu(buf, args.threads, args.simd);
-        let (items, extra) = build_keys_cpu(buf, &recs, 1, args, &strip_lut, &stopwords);
-        (recs.len() as u32, items, extra)
+        index_fastq_cpu_fused(buf, args, &strip_lut, &stopwords)
+    } else if args.delim.len() == 1 {
+        index_fasta_cpu_fused(buf, args.delim[0], args, &strip_lut, &stopwords)
     } else {
         let starts = scan_fasta_starts_parallel(buf, &args.delim, args.threads, args.simd);
         let mut recs = Vec::with_capacity(starts.len());

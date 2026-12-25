@@ -2,7 +2,7 @@ use crate::simd::SimdMode;
 use std::env;
 use std::path::Path;
 
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = "0.2.0";
 pub const DEFAULT_STRIP_CHARS: &str = "'\",`.(){}/[]!:;~|><+-";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
