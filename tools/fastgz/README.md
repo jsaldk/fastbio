@@ -144,6 +144,42 @@ chr4:75000-80000    51 (5a4617ff81cd)        51 (5a4617ff81cd)        OK
 chr5:99000-100000   11 (52075de4ffcb)        11 (52075de4ffcb)        OK
 ```
 
+## Streaming Pipe Mode, Decompress Scaling & Edge Cases (100.00 MiB FASTQ)
+
+Measured on a 128-core Linux x86_64 host (local NVMe scratch, 100.00 MiB synthetic Illumina-like FASTQ, 453,930 records; `multi.gz` 26.15 MiB ratio 0.262, `multi.bgzf` 27.64 MiB ratio 0.276; 1 cold + 2 warm runs, `/usr/bin/time` max RSS; throughput uses best warm time relative to uncompressed 100.00 MiB). All outputs verified byte-exact by SHA-256 against the original input.
+
+### Streaming `stdin`/`stdout` Pipe Round-Trip (`cat -> compress -> decompress`)
+
+```
+Pipeline                                     Cold      Warm     MB/s     RSS   Parity
+cat | gzip -c -6 | gzip -dc                14.402s   14.363s      7.0    3.0M  OK
+cat | pigz -c -6 -p 16 | pigz -dc -p 16     0.620s    0.617s    162.2    6.0M  OK
+cat | fastgz -c -6 -p 16 | fastgz -dc       0.309s    0.317s    315.3   43.0M  OK
+cat | fastgz -c -6 --bgzf -p 16 | fastgz -dc 0.235s   0.246s    406.3    7.0M  OK
+```
+
+In streaming pipe mode, `fastgz -6 --bgzf -p 16` is 58.4x faster than `gzip -6` (14.363s -> 0.246s) and 2.5x faster than `pigz -6 -p 16` (0.617s -> 0.246s) at 7.0M max RSS.
+
+### Multi-Member & BGZF Decompress Scaling (`1t` / `8t` / `16t`)
+
+```
+Input / Tool                  Cold      Warm     MB/s     RSS   Parity
+multi / gzip -dc (1t)        0.493s    0.484s    206.5    1.0M  OK
+multi / pigz -dc -p 16       0.321s    0.320s    312.4    2.0M  OK
+multi / fastgz -dc -p 1      0.170s    0.169s    593.1    2.0M  OK
+multi / fastgz -dc -p 8      0.078s    0.078s   1276.7   46.0M  OK
+multi / fastgz -dc -p 16     0.061s    0.059s   1681.0   62.0M  OK
+bgzf  / fastgz -dc -p 1      0.177s    0.176s    566.7    2.0M  OK
+bgzf  / fastgz -dc -p 8      0.076s    0.074s   1345.6   30.0M  OK
+bgzf  / fastgz -dc -p 16     0.055s    0.051s   1973.4   31.0M  OK
+```
+
+On 100.00 MiB multi-member gzip, `fastgz -dc -p 16` is 8.2x faster than `gzip -dc`, 5.4x faster than `pigz -dc -p 16`, and 2.9x faster than `fastgz -dc -p 1`. On BGZF, `fastgz -dc -p 16` reaches 1973.4 MB/s (3.5x faster than `-p 1`, 31.0M max RSS).
+
+### Edge-Case Integration Suite
+
+`tests/edge_cases.rs` verifies end-to-end CLI SHA-256 round-trip parity and `gzip -dc` / `bgzip -dc` interoperability for empty 0-byte input, 1-byte input, exact 64 KiB (65,536-byte) and 65,280-byte BGZF block boundaries, and concatenated multi-member gzip streams (>= 128 KiB parallel scan trigger).
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
