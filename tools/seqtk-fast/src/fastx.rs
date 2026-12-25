@@ -589,7 +589,6 @@ impl StreamBuf {
         if !append {
             dst.clear();
         }
-        let start_len = dst.len();
         let mut got = false;
         loop {
             if self.pos >= self.end && !self.fill()? {
@@ -609,7 +608,9 @@ impl StreamBuf {
         if !got {
             return Ok(false);
         }
-        if dst.len() - start_len > 1 && dst.last() == Some(&b'\r') {
+        // kseq tests the complete accumulated field. The first sequence
+        // byte was already appended before read_line_into was called.
+        if dst.len() > 1 && dst.last() == Some(&b'\r') {
             dst.pop();
         }
         Ok(true)
