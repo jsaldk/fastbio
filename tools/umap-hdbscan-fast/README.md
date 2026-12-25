@@ -161,3 +161,26 @@ UMAP (umap_only)         16t    3943.8 ->   582.7     6.77x          - ->       
 ```
 
 `kp` denotes mean 15-NN overlap between the high-D input and 2D embedding across a deterministic 500-point sample. UMAP coordinate differences vs `793696c` are consistent with stochastic negative sampling and relaxed parallel Hogwild updates while preserving neighborhood overlap.
+
+## Tranche 4 Scaling Benchmark
+
+Follow-up `N=20,000` CPU scaling receipt on the optimized binary (`D=64`, `k=15`, 4 Gaussian clusters + 200 uniform outliers, `min_samples=5`, `min_cluster_size=10`, `x86_64` AVX2+FMA, `16t`, single run with `/usr/bin/time -f MAXRSS_KB=%M` peak RSS, 60s timeout per command).
+
+```text
+Workload                          Wall (ms)   Algo (ms)   RSS (MB)   Throughput              Parity
+---------------------------------------------------------------------------------------------------
+N=20,000, D=64 (200 outliers)
+kNN sklearn 1.8.0 brute (16t)        1840.2       343.7      218.1   872,848 edges/s         ref
+kNN umap-hdbscan-fast 16t             463.6       400.3       12.0   749,400 edges/s         299998/300000 (max 7.63e-6)
+
+HDBSCAN sklearn 1.8.0 brute (ref)    9948.6      7985.0     6286.9     2,505 pts/s           4 cl, 200 noise
+HDBSCAN umap-hdbscan-fast 16t         767.2       744.7       15.0    26,857 pts/s           ARI=1.0000 AMI=1.0000 r=0.9958
+
+UMAP umap-hdbscan-fast 16t           1037.1      1012.4       19.0   438,335 edges/s (umap)  258853 edges, 200 epochs
+```
+
+Notes:
+- **HDBSCAN (`N=20,000`):** `10.7x` faster algo (`13.0x` faster wall) and `419x` lower peak RSS (`15.0 MB` vs `6286.9 MB`) than `scikit-learn 1.8.0` brute HDBSCAN with `ARI=1.0000`, `AMI=1.0000`, `ARI_true=1.0000`, and `prob_corr=0.9958`.
+- **kNN (`N=20,000`):** `3.97x` faster wall (`18.2x` lower peak RSS) than `scikit-learn 1.8.0` brute kNN (`n_jobs=16`); `sklearn` algo time (`343.7 ms` vs `400.3 ms`) uses BLAS SGEMM distance matrix materialization, whereas `umap-hdbscan-fast` streams exact AVX2+FMA distances in `O(n*k)` memory.
+- **UMAP (`N=20,000`):** Default `n_epochs=200` (`n > 10k`); `knn_ms=421.9`, `umap_ms=590.5`, `total_ms=1024.9` (`19,754 pts/s` end-to-end `knn+umap`). `umap-learn` was not installed in this environment.
+- **Determinism check (`N=2,000`):** `hdbscan` `1t` vs `16t` MST weight matched bit-exact (`20471.98920631`, `diff=0.00e+00`, identical labels and probabilities).
