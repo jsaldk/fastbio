@@ -52,7 +52,7 @@ impl Default for NeighborConfig {
 
 pub fn print_help() {
     println!(
-        "neighbor-fast (phylip-fast 0.1.0) - SIMD + multi-threaded Neighbor-Joining / UPGMA\n\
+        "neighbor-fast (phylip-fast 0.2.0) - SIMD + multi-threaded Neighbor-Joining / UPGMA\n\
          \n\
          Usage:\n\
            neighbor-fast                       Interactive PHYLIP 3.697 stdin menu (reads infile)\n\
@@ -88,7 +88,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 return Ok(());
             }
             "-V" | "--version" => {
-                println!("phylip-fast 0.1.0 (neighbor)");
+                println!("phylip-fast 0.2.0 (neighbor)");
                 return Ok(());
             }
             "-i" | "--input" => {
@@ -520,17 +520,13 @@ fn run_nj(ds: &DistDataset, outgroup: usize, allow_inner_par: bool) -> NjTree {
             steps_since_rsum = 0;
         }
 
-        for k in 0..stride {
-            r_scaled[k] = if alive[k] {
-                rsum[k] * inv_denom
-            } else {
-                0.0
-            };
+        for &k in &active_indices {
+            r_scaled[k] = rsum[k] * inv_denom;
         }
 
         // Find pair (best_i, best_j) minimizing d[i,j] - r_scaled[i] - r_scaled[j]
         // Note: dead columns have mat[i*stride + j] = +INFINITY so SIMD skips them branchlessly!
-        let (best_i, best_j) = if allow_inner_par && m >= 96 {
+        let (best_i, best_j) = if allow_inner_par && m >= 160 {
             let best = active_indices
                 .par_iter()
                 .map(|&i| {
@@ -607,28 +603,23 @@ fn run_nj(ds: &DistDataset, outgroup: usize, allow_inner_par: bool) -> NjTree {
         dead_since_compact += 1;
         steps_since_rsum += 1;
 
-        // Compact active matrix every 32 steps when stride is significantly larger than m
+        // Compact active matrix in-place every 32 steps (zero allocation since active_indices is
+        // strictly ascending so old_i >= ni_s and old_j >= nj_s always holds).
         if dead_since_compact >= 32 && m >= 32 && stride > m + 24 {
             let new_stride = m;
-            let mut new_mat = vec![0.0f64; new_stride * new_stride];
-            let mut new_slot_node = Vec::with_capacity(new_stride);
-            let mut new_rsum = Vec::with_capacity(new_stride);
             for (ni_s, &old_i) in active_indices.iter().enumerate() {
-                new_slot_node.push(slot_node[old_i]);
-                new_rsum.push(rsum[old_i]);
-                let old_row = &mat[old_i * stride..(old_i + 1) * stride];
-                let dst_row = &mut new_mat[ni_s * new_stride..(ni_s + 1) * new_stride];
+                slot_node[ni_s] = slot_node[old_i];
+                rsum[ni_s] = rsum[old_i];
+                let old_base = old_i * stride;
+                let dst_base = ni_s * new_stride;
                 for (nj_s, &old_j) in active_indices.iter().enumerate() {
-                    dst_row[nj_s] = old_row[old_j];
+                    mat[dst_base + nj_s] = mat[old_base + old_j];
                 }
             }
-            mat = new_mat;
             stride = new_stride;
-            slot_node = new_slot_node;
-            rsum = new_rsum;
-            alive = vec![true; new_stride];
-            r_scaled.resize(new_stride, 0.0);
-            active_indices = (0..new_stride).collect();
+            alive[..new_stride].fill(true);
+            active_indices.clear();
+            active_indices.extend(0..new_stride);
             dead_since_compact = 0;
         }
     }
@@ -801,7 +792,7 @@ fn run_upgma(ds: &DistDataset, allow_inner_par: bool) -> UpgmaTree {
     let mut dead_since_compact = 0usize;
 
     while m > 1 {
-        let (best_i, best_j) = if allow_inner_par && m >= 96 {
+        let (best_i, best_j) = if allow_inner_par && m >= 160 {
             let best = active_indices
                 .par_iter()
                 .map(|&i| {
@@ -877,27 +868,20 @@ fn run_upgma(ds: &DistDataset, allow_inner_par: bool) -> UpgmaTree {
 
         if dead_since_compact >= 32 && m >= 32 && stride > m + 24 {
             let new_stride = m;
-            let mut new_mat = vec![0.0f64; new_stride * new_stride];
-            let mut new_slot_node = Vec::with_capacity(new_stride);
-            let mut new_size = Vec::with_capacity(new_stride);
-            let mut new_height = Vec::with_capacity(new_stride);
             for (ni_s, &old_i) in active_indices.iter().enumerate() {
-                new_slot_node.push(slot_node[old_i]);
-                new_size.push(size[old_i]);
-                new_height.push(height[old_i]);
-                let old_row = &mat[old_i * stride..(old_i + 1) * stride];
-                let dst_row = &mut new_mat[ni_s * new_stride..(ni_s + 1) * new_stride];
+                slot_node[ni_s] = slot_node[old_i];
+                size[ni_s] = size[old_i];
+                height[ni_s] = height[old_i];
+                let old_base = old_i * stride;
+                let dst_base = ni_s * new_stride;
                 for (nj_s, &old_j) in active_indices.iter().enumerate() {
-                    dst_row[nj_s] = old_row[old_j];
+                    mat[dst_base + nj_s] = mat[old_base + old_j];
                 }
             }
-            mat = new_mat;
             stride = new_stride;
-            slot_node = new_slot_node;
-            size = new_size;
-            height = new_height;
-            alive = vec![true; new_stride];
-            active_indices = (0..new_stride).collect();
+            alive[..new_stride].fill(true);
+            active_indices.clear();
+            active_indices.extend(0..new_stride);
             dead_since_compact = 0;
         }
     }

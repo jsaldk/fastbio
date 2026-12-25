@@ -81,7 +81,7 @@ impl Default for DnaDistConfig {
 
 pub fn print_help() {
     println!(
-        "dnadist-fast (phylip-fast 0.1.0) - SIMD + multi-threaded DNA distance matrices\n\
+        "dnadist-fast (phylip-fast 0.2.0) - SIMD + multi-threaded DNA distance matrices\n\
          \n\
          Usage:\n\
            dnadist-fast                        Interactive PHYLIP 3.697 stdin menu (reads infile)\n\
@@ -116,7 +116,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 return Ok(());
             }
             "-V" | "--version" => {
-                println!("phylip-fast 0.1.0 (dnadist)");
+                println!("phylip-fast 0.2.0 (dnadist)");
                 return Ok(());
             }
             "-i" | "--input" => {
@@ -887,64 +887,62 @@ fn compute_dnadist_matrix(ds: &MsaDataset, cfg: &DnaDistConfig, allow_par: bool)
         None
     };
 
-    // Build list of upper-triangular pairs (i, j) with i < j
-    let npairs = n * (n - 1) / 2;
-    let mut pairs = Vec::with_capacity(npairs);
-    for i in 0..n {
+    let eval_row = |i: usize| -> Vec<f64> {
+        let mut row = Vec::with_capacity(n - 1 - i);
+        let ei = &encoded[i];
         for j in (i + 1)..n {
-            pairs.push((i, j));
-        }
-    }
-
-    let eval_pair = |&(i, j): &(usize, usize)| -> f64 {
-        match cfg.model {
-            DnaModel::F84 | DnaModel::Kimura => {
-                if seq_has_iupac[i] || seq_has_iupac[j] {
-                    f84.solve_ml_iupac(&ds.seqs[i], &ds.seqs[j])
-                } else {
-                    let counts = dna_pair_counts_7(&encoded[i], &encoded[j]);
-                    f84.solve_ml_7(&counts)
-                }
-            }
-            DnaModel::JukesCantor => {
-                let c = dna_pair_counts_7(&encoded[i], &encoded[j]);
-                let same = c[0] + c[1] + c[2] + c[3];
-                let total = same + c[4] + c[5] + c[6];
-                if total == 0 {
-                    -1.0
-                } else {
-                    let p = (total - same) as f64 / total as f64;
-                    let arg = 1.0 - (4.0 / 3.0) * p;
-                    if arg <= 0.0 {
-                        -1.0
-                    } else if let Some(a) = alpha {
-                        0.75 * a * (arg.powf(-1.0 / a) - 1.0)
+            let ej = &encoded[j];
+            let v = match cfg.model {
+                DnaModel::F84 | DnaModel::Kimura => {
+                    if seq_has_iupac[i] || seq_has_iupac[j] {
+                        f84.solve_ml_iupac(&ds.seqs[i], &ds.seqs[j])
                     } else {
-                        -0.75 * arg.ln()
+                        let counts = dna_pair_counts_7(ei, ej);
+                        f84.solve_ml_7(&counts)
                     }
                 }
-            }
-            DnaModel::LogDet => {
-                let c4x4 = dna_pair_counts_4x4(&encoded[i], &encoded[j]);
-                solve_logdet(&c4x4)
-            }
-            DnaModel::Similarity => {
-                let c = dna_pair_counts_7(&encoded[i], &encoded[j]);
-                let same = c[0] + c[1] + c[2] + c[3];
-                let total = same + c[4] + c[5] + c[6];
-                if total == 0 {
-                    0.0
-                } else {
-                    same as f64 / total as f64
+                DnaModel::JukesCantor => {
+                    let c = dna_pair_counts_7(ei, ej);
+                    let same = c[0] + c[1] + c[2] + c[3];
+                    let total = same + c[4] + c[5] + c[6];
+                    if total == 0 {
+                        -1.0
+                    } else {
+                        let p = (total - same) as f64 / total as f64;
+                        let arg = 1.0 - (4.0 / 3.0) * p;
+                        if arg <= 0.0 {
+                            -1.0
+                        } else if let Some(a) = alpha {
+                            0.75 * a * (arg.powf(-1.0 / a) - 1.0)
+                        } else {
+                            -0.75 * arg.ln()
+                        }
+                    }
                 }
-            }
+                DnaModel::LogDet => {
+                    let c4x4 = dna_pair_counts_4x4(ei, ej);
+                    solve_logdet(&c4x4)
+                }
+                DnaModel::Similarity => {
+                    let c = dna_pair_counts_7(ei, ej);
+                    let same = c[0] + c[1] + c[2] + c[3];
+                    let total = same + c[4] + c[5] + c[6];
+                    if total == 0 {
+                        0.0
+                    } else {
+                        same as f64 / total as f64
+                    }
+                }
+            };
+            row.push(v);
         }
+        row
     };
 
-    let pair_vals: Vec<f64> = if allow_par {
-        pairs.par_iter().map(eval_pair).collect()
+    let rows: Vec<Vec<f64>> = if allow_par {
+        (0..n).into_par_iter().map(eval_row).collect()
     } else {
-        pairs.iter().map(eval_pair).collect()
+        (0..n).map(eval_row).collect()
     };
 
     let mut mat = vec![0.0f64; n * n];
@@ -953,9 +951,12 @@ fn compute_dnadist_matrix(ds: &MsaDataset, cfg: &DnaDistConfig, allow_par: bool)
             mat[i * n + i] = 1.0;
         }
     }
-    for (&(i, j), &v) in pairs.iter().zip(pair_vals.iter()) {
-        mat[i * n + j] = v;
-        mat[j * n + i] = v;
+    for (i, row) in rows.iter().enumerate() {
+        for (off, &v) in row.iter().enumerate() {
+            let j = i + 1 + off;
+            mat[i * n + j] = v;
+            mat[j * n + i] = v;
+        }
     }
     mat
 }

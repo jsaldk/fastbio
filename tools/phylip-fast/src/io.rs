@@ -599,7 +599,7 @@ pub fn open_output_writer(
         File::create(&path)
             .map_err(|e| format!("failed to create '{}': {}", path, e))?
     };
-    Ok((BufWriter::with_capacity(256 * 1024, file), path))
+    Ok((BufWriter::with_capacity(1024 * 1024, file), path))
 }
 
 /// Write a PHYLIP distance matrix (square or lower-triangular) with 6 decimal places.

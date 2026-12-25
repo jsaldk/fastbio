@@ -1,4 +1,4 @@
-# phylip-fast
+# phylip-fast (v0.2.0)
 
 Clean-room Rust + SIMD (AVX-512 / AVX2 / scalar) + Rayon multi-threaded multi-call drop-in replacement for the 5 core phylogenetic tools of **PHYLIP 3.697**: `neighbor`, `dnadist`, `protdist`, `seqboot`, and `consense`.
 
@@ -6,7 +6,16 @@ Clean-room Rust + SIMD (AVX-512 / AVX2 / scalar) + Rayon multi-threaded multi-ca
 - **Optional non-interactive CLI mode**: `-i <infile>`, `-o <outfile>`, `--outtree <outtree>`, `-t`/`--threads <N>`, `--model`, `-V`/`--version`, `-h`/`--help`.
 - **Single multi-call binary**: dispatches via `argv[0]` symlink basename (`neighbor-fast`, `dnadist-fast`, `protdist-fast`, `seqboot-fast`, `consense-fast`, `_fast` aliases, or base names) or explicit subcommand (`phylip-fast neighbor ...`).
 - **Strict determinism**: `RAYON_NUM_THREADS=1` and `RAYON_NUM_THREADS=16` produce byte-exact identical MD5 outputs across all 5 tools.
+- **Pure CPU default**: 0 VRAM, zero `libcuda` dependencies, strictly unaligned SIMD loads/stores (`_loadu`/`_storeu`).
 - **Zero-panic fail-fast**: unconditional SIMD `memchr(b'\n')` parsing rejects missing or malformed inputs cleanly (`rc != 0`, `<10 ms`, zero panics, zero deadlocks).
+
+## What Changed in v0.2.0
+
+- **`seqboot`**: bounded parallel batch streaming with 1 MB `BufWriter` cuts peak RSS by **8x-15x** (`115 MB -> 7.9 MB` at 1t, `107 MB -> 13.2 MB` at 16t) and speeds up 8t throughput by **1.46x** while keeping byte-exact MD5 parity.
+- **`consense`**: single-pass zero-AST streaming Newick split extractor with per-thread hoisted bitset stacks (`rayon::map_init`), contiguous flattened `MRe` compatibility array, and reusable split-pattern formatting buffer (`1.31x` faster at 1t).
+- **`protdist`**: compact 210-entry upper-triangular contingency counter (`prot_pair_counts_210`), row-wise L1-hot Rayon parallelism (no `pairs` Vec allocation), and 4-wide unrolled inner dot-product loops in ML Newton-Raphson (`1.25x` faster at 1t).
+- **`dnadist`**: row-wise L1-hot Rayon parallelism eliminating the `O(n^2)` `pairs` Vec allocation.
+- **`neighbor` / `simd`**: in-place zero-reallocation matrix compaction (`-18%` to `-20%` peak RSS on 1,000-1,500 taxa), raised inner Rayon threshold (`m >= 160`), and added unaligned AVX-512F `upgma_row_min_f64` kernel.
 
 ## Tools & Models Supported
 
@@ -17,6 +26,26 @@ Clean-room Rust + SIMD (AVX-512 / AVX2 / scalar) + Rayon multi-threaded multi-ca
 | `protdist` | JTT (default), PMB (`P`), Dayhoff PAM (`P` 2x), Kimura (`P` 3x), Similarity (`P` 4x), Categories (`P` 5x), Gamma (`G`), Lower-triangular (`L`), Sequential/Interleaved (`I`), Multiple datasets (`M`) | Precomputed 20x20 reversible eigensystem (Jacobi) + branchless 20x20 site-pair contingency table + sparse-nonzero Newton-Raphson ML across Rayon threads; AVX-512BW/AVX2 Kimura/Similarity kernel |
 | `seqboot` | Bootstrap (default), Jackknife (`J`), Permute (`J` 2x), Rewrite (`J` 3x), Block bootstrap (`B`), Replicates (`R`), Weights-only (`S`), Sampling fraction (`%`), Interleaved/Sequential (`I`) | Deterministic per-replicate SplitMix64 PRNG + parallel Rayon replicate rendering into pre-sized byte buffers |
 | `consense` | Majority-rule extended (`MRe`, default), Strict (`C`), Majority-rule (`C` 2x), `M_l` (`C` 3x), Rooted (`R`), Outgroup (`O`), Tree weights | Zero-copy `memchr` Newick splitting, parallel Rayon `Vec<u64>` bitset split extraction, deterministic accumulation and fast word-level compatibility checks |
+
+## v0.1.0 -> v0.2.0 Delta (CPU, x86-64 AVX2, Median of 3 Runs)
+
+Measured on AMD EPYC 7452 (x86-64 AVX2) comparing `phylip-fast v0.1.0` vs `phylip-fast v0.2.0` with identical inputs and byte-exact MD5 parity (`1t == 8t == 16t == v0.1.0`):
+
+| Workload | Threads | `v0.1.0` Wall | `v0.2.0` Wall | `v0.1.0` RSS | `v0.2.0` RSS | MD5 Parity |
+|---|---:|---:|---:|---:|---:|---|
+| `seqboot` (500 x 200 x 1,000 bp) | 1t | 3.209 s | 2.979 s | 115.0 MB | **7.9 MB** | Exact |
+| `seqboot` (500 x 200 x 1,000 bp) | 8t | 3.021 s | **2.076 s** | 113.0 MB | **8.9 MB** | Exact |
+| `seqboot` (500 x 200 x 1,000 bp) | 16t | 2.902 s | **2.278 s** | 107.0 MB | **13.2 MB** | Exact |
+| `consense` MRe (500 x 500 leaves) | 1t | 1.269 s | **0.970 s** | 34.0 MB | 34.0 MB | Exact |
+| `consense` MRe (500 x 500 leaves) | 8t | 1.178 s | **1.054 s** | 33.0 MB | 33.0 MB | Exact |
+| `protdist` JTT (250 x 300 aa) | 1t | 0.474 s | **0.381 s** | 3.0 MB | 3.0 MB | Exact |
+| `protdist` JTT (250 x 300 aa) | 8t | 0.071 s | **0.065 s** | 3.0 MB | 3.0 MB | Exact |
+| `neighbor` NJ (1,000 taxa) | 1t | 0.268 s | 0.275 s | 41.0 MB | **33.0 MB** | Exact |
+| `neighbor` NJ (1,500 taxa) | 1t | 0.676 s | 0.700 s | 89.0 MB | **73.0 MB** | Exact |
+| `dnadist` F84 (400 x 1,000 bp) | 16t | 0.037 s | **0.036 s** | 6.0 MB | **5.0 MB** | Exact |
+| `dnadist` K2P (400 x 1,000 bp) | 1t | 0.077 s | 0.078 s | 5.0 MB | 5.0 MB | Exact |
+
+*Note: wall-clock timings on shared multi-tenant hardware carry ~5-10% run-to-run jitter.*
 
 ## Benchmarks (CPU, x86-64 AVX2, Median of 3 Runs)
 

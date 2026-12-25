@@ -4,9 +4,8 @@ use crate::io::{
 };
 use crate::prot_models::{
     build_categories_model, build_jtt_model, build_pam_model, build_pmb_model, ProteinEigenModel,
-    PAIR_INDEX,
 };
-use crate::simd::{prot_pair_counts_upper, prot_pair_match_valid};
+use crate::simd::{prot_pair_counts_210, prot_pair_match_valid};
 use rayon::prelude::*;
 use std::fs;
 use std::io::{self, Write};
@@ -80,7 +79,7 @@ impl Default for ProtDistConfig {
 
 pub fn print_help() {
     println!(
-        "protdist-fast (phylip-fast 0.1.0) - SIMD + multi-threaded protein distance matrices\n\
+        "protdist-fast (phylip-fast 0.2.0) - SIMD + multi-threaded protein distance matrices\n\
          \n\
          Usage:\n\
            protdist-fast                       Interactive PHYLIP 3.697 stdin menu (reads infile)\n\
@@ -113,7 +112,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 return Ok(());
             }
             "-V" | "--version" => {
-                println!("phylip-fast 0.1.0 (protdist)");
+                println!("phylip-fast 0.2.0 (protdist)");
                 return Ok(());
             }
             "-i" | "--input" => {
@@ -366,7 +365,7 @@ fn encode_aa(b: u8) -> u8 {
 
 fn solve_prot_ml(
     model: &ProteinEigenModel,
-    counts_upper: &[u32; 400],
+    counts_210: &[u32; 210],
     valid: u32,
     matches: u32,
     alpha: Option<f64>,
@@ -378,18 +377,15 @@ fn solve_prot_ml(
         return 0.000010;
     }
 
-    // Extract sparse nonzero upper-triangular pairs (idx_210, count_f64)
+    // Extract sparse nonzero compact upper-triangular pairs (idx_210, count_f64)
     let mut nz_idx = [0u16; 210];
     let mut nz_cnt = [0.0f64; 210];
     let mut nnz = 0usize;
-    for r in 0..20 {
-        for c in r..20 {
-            let v = counts_upper[r * 20 + c];
-            if v > 0 {
-                nz_idx[nnz] = PAIR_INDEX[r * 20 + c];
-                nz_cnt[nnz] = v as f64;
-                nnz += 1;
-            }
+    for (idx, &v) in counts_210.iter().enumerate() {
+        if v > 0 {
+            nz_idx[nnz] = idx as u16;
+            nz_cnt[nnz] = v as f64;
+            nnz += 1;
         }
     }
 
@@ -437,16 +433,41 @@ fn solve_prot_ml(
 
         for m in 0..nnz {
             let w_row = &weights[nz_idx[m] as usize];
-            let mut p0 = 0.0f64;
-            let mut p1 = 0.0f64;
-            let mut p2 = 0.0f64;
-            for k in 0..20 {
-                let wk = w_row[k];
-                p0 += wk * e0[k];
-                p1 += wk * e1[k];
-                p2 += wk * e2[k];
+            let mut p0_0 = 0.0f64;
+            let mut p0_1 = 0.0f64;
+            let mut p0_2 = 0.0f64;
+            let mut p0_3 = 0.0f64;
+            let mut p1_0 = 0.0f64;
+            let mut p1_1 = 0.0f64;
+            let mut p1_2 = 0.0f64;
+            let mut p1_3 = 0.0f64;
+            let mut p2_0 = 0.0f64;
+            let mut p2_1 = 0.0f64;
+            let mut p2_2 = 0.0f64;
+            let mut p2_3 = 0.0f64;
+            let mut k = 0usize;
+            while k < 20 {
+                let w0 = w_row[k];
+                let w1 = w_row[k + 1];
+                let w2 = w_row[k + 2];
+                let w3 = w_row[k + 3];
+                p0_0 += w0 * e0[k];
+                p0_1 += w1 * e0[k + 1];
+                p0_2 += w2 * e0[k + 2];
+                p0_3 += w3 * e0[k + 3];
+                p1_0 += w0 * e1[k];
+                p1_1 += w1 * e1[k + 1];
+                p1_2 += w2 * e1[k + 2];
+                p1_3 += w3 * e1[k + 3];
+                p2_0 += w0 * e2[k];
+                p2_1 += w1 * e2[k + 1];
+                p2_2 += w2 * e2[k + 2];
+                p2_3 += w3 * e2[k + 3];
+                k += 4;
             }
-            let p0 = p0.max(1e-300);
+            let p0 = ((p0_0 + p0_1) + (p0_2 + p0_3)).max(1e-300);
+            let p1 = (p1_0 + p1_1) + (p1_2 + p1_3);
+            let p2 = (p2_0 + p2_1) + (p2_2 + p2_3);
             let ratio = p1 / p0;
             let cnt = nz_cnt[m];
             g1 += cnt * ratio;
@@ -500,55 +521,54 @@ fn compute_protdist_matrix(
         None
     };
 
-    let npairs = n * (n - 1) / 2;
-    let mut pairs = Vec::with_capacity(npairs);
-    for i in 0..n {
+    let eval_row = |i: usize| -> Vec<f64> {
+        let mut row = Vec::with_capacity(n - 1 - i);
+        let ei = &encoded[i];
         for j in (i + 1)..n {
-            pairs.push((i, j));
-        }
-    }
-
-    let eval_pair = |&(i, j): &(usize, usize)| -> f64 {
-        match cfg.model {
-            ProtModelKind::Kimura => {
-                let (matches, valid) = prot_pair_match_valid(&encoded[i], &encoded[j]);
-                if valid == 0 {
-                    -1.0
-                } else if matches == valid {
-                    0.0
-                } else {
-                    let p = (valid - matches) as f64 / valid as f64;
-                    let arg = 1.0 - p - 0.2 * p * p;
-                    if arg <= 0.0 {
+            let ej = &encoded[j];
+            let v = match cfg.model {
+                ProtModelKind::Kimura => {
+                    let (matches, valid) = prot_pair_match_valid(ei, ej);
+                    if valid == 0 {
                         -1.0
+                    } else if matches == valid {
+                        0.0
                     } else {
-                        -arg.ln()
+                        let p = (valid - matches) as f64 / valid as f64;
+                        let arg = 1.0 - p - 0.2 * p * p;
+                        if arg <= 0.0 {
+                            -1.0
+                        } else {
+                            -arg.ln()
+                        }
                     }
                 }
-            }
-            ProtModelKind::Similarity => {
-                let (matches, valid) = prot_pair_match_valid(&encoded[i], &encoded[j]);
-                if valid == 0 {
-                    0.0
-                } else {
-                    matches as f64 / valid as f64
+                ProtModelKind::Similarity => {
+                    let (matches, valid) = prot_pair_match_valid(ei, ej);
+                    if valid == 0 {
+                        0.0
+                    } else {
+                        matches as f64 / valid as f64
+                    }
                 }
-            }
-            ProtModelKind::Jtt
-            | ProtModelKind::Pmb
-            | ProtModelKind::Pam
-            | ProtModelKind::Categories => {
-                let model = eigen_model.unwrap();
-                let (counts, valid, matches) = prot_pair_counts_upper(&encoded[i], &encoded[j]);
-                solve_prot_ml(model, &counts, valid, matches, alpha)
-            }
+                ProtModelKind::Jtt
+                | ProtModelKind::Pmb
+                | ProtModelKind::Pam
+                | ProtModelKind::Categories => {
+                    let model = eigen_model.unwrap();
+                    let (counts, valid, matches) = prot_pair_counts_210(ei, ej);
+                    solve_prot_ml(model, &counts, valid, matches, alpha)
+                }
+            };
+            row.push(v);
         }
+        row
     };
 
-    let vals: Vec<f64> = if allow_par {
-        pairs.par_iter().map(eval_pair).collect()
+    let rows: Vec<Vec<f64>> = if allow_par {
+        (0..n).into_par_iter().map(eval_row).collect()
     } else {
-        pairs.iter().map(eval_pair).collect()
+        (0..n).map(eval_row).collect()
     };
 
     let mut mat = vec![0.0f64; n * n];
@@ -557,9 +577,12 @@ fn compute_protdist_matrix(
             mat[i * n + i] = 1.0;
         }
     }
-    for (&(i, j), &v) in pairs.iter().zip(vals.iter()) {
-        mat[i * n + j] = v;
-        mat[j * n + i] = v;
+    for (i, row) in rows.iter().enumerate() {
+        for (off, &v) in row.iter().enumerate() {
+            let j = i + 1 + off;
+            mat[i * n + j] = v;
+            mat[j * n + i] = v;
+        }
     }
     mat
 }

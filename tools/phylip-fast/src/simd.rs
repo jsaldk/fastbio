@@ -121,6 +121,10 @@ unsafe fn nj_row_min_avx512(row: &[f64], r_scaled: &[f64], start_j: usize, end_j
 pub fn upgma_row_min_f64(row: &[f64], start_j: usize, end_j: usize) -> (f64, usize) {
     #[cfg(target_arch = "x86_64")]
     {
+        if std::is_x86_feature_detected!("avx512f") {
+            // SAFETY: CPU feature avx512f verified at runtime.
+            return unsafe { upgma_row_min_avx512(row, start_j, end_j) };
+        }
         if std::is_x86_feature_detected!("avx2") {
             // SAFETY: CPU feature avx2 verified at runtime.
             return unsafe { upgma_row_min_avx2(row, start_j, end_j) };
@@ -134,6 +138,43 @@ pub fn upgma_row_min_f64(row: &[f64], start_j: usize, end_j: usize) -> (f64, usi
             best_val = v;
             best_j = j;
         }
+    }
+    (best_val, best_j)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn upgma_row_min_avx512(row: &[f64], start_j: usize, end_j: usize) -> (f64, usize) {
+    use std::arch::x86_64::*;
+
+    let mut best_val = f64::INFINITY;
+    let mut best_j = start_j;
+    let mut j = start_j;
+    let rp = row.as_ptr();
+    let mut vmin = _mm512_set1_pd(f64::INFINITY);
+    while j + 8 <= end_j {
+        let vr = _mm512_loadu_pd(rp.add(j));
+        let mask = _mm512_cmp_pd_mask::<_CMP_LE_OQ>(vr, vmin);
+        if mask != 0 {
+            let mut tmp = [0.0f64; 8];
+            _mm512_storeu_pd(tmp.as_mut_ptr(), vr);
+            for lane in 0..8 {
+                if tmp[lane] <= best_val {
+                    best_val = tmp[lane];
+                    best_j = j + lane;
+                }
+            }
+            vmin = _mm512_set1_pd(best_val);
+        }
+        j += 8;
+    }
+    while j < end_j {
+        let v = *rp.add(j);
+        if v <= best_val {
+            best_val = v;
+            best_j = j;
+        }
+        j += 1;
     }
     (best_val, best_j)
 }
@@ -461,7 +502,48 @@ unsafe fn prot_pair_match_valid_avx512(a: &[u8], b: &[u8]) -> (u32, u32) {
 }
 
 /// Branchless 20x20 protein site-pair contingency table (encoded 0..19 = AA, 20 = gap/X).
+/// Returns compact upper-triangular counts `counts[0..210]` in row-major `r <= c` order
+/// (matching `prot_models::PAIR_INDEX`), plus total valid sites and matches.
+#[inline]
+pub fn prot_pair_counts_210(a: &[u8], b: &[u8]) -> ([u32; 210], u32, u32) {
+    let mut c441 = [0u32; 441];
+    let n = a.len().min(b.len());
+    let mut i = 0usize;
+    while i + 4 <= n {
+        c441[a[i] as usize * 21 + b[i] as usize] += 1;
+        c441[a[i + 1] as usize * 21 + b[i + 1] as usize] += 1;
+        c441[a[i + 2] as usize * 21 + b[i + 2] as usize] += 1;
+        c441[a[i + 3] as usize * 21 + b[i + 3] as usize] += 1;
+        i += 4;
+    }
+    while i < n {
+        c441[a[i] as usize * 21 + b[i] as usize] += 1;
+        i += 1;
+    }
+
+    let mut out = [0u32; 210];
+    let mut valid = 0u32;
+    let mut matches = 0u32;
+    let mut pidx = 0usize;
+    for r in 0..20 {
+        let diag = c441[r * 21 + r];
+        out[pidx] = diag;
+        pidx += 1;
+        valid += diag;
+        matches += diag;
+        for c in (r + 1)..20 {
+            let v = c441[r * 21 + c] + c441[c * 21 + r];
+            out[pidx] = v;
+            pidx += 1;
+            valid += v;
+        }
+    }
+    (out, valid, matches)
+}
+
+/// Branchless 20x20 protein site-pair contingency table (encoded 0..19 = AA, 20 = gap/X).
 /// Returns folded upper-triangular counts `counts[i*20 + j]` (for `i <= j`) + total valid sites + matches.
+#[cfg(test)]
 #[inline]
 pub fn prot_pair_counts_upper(a: &[u8], b: &[u8]) -> ([u32; 400], u32, u32) {
     let mut c441 = [0u32; 441];

@@ -72,7 +72,7 @@ impl Default for ConsenseConfig {
 
 pub fn print_help() {
     println!(
-        "consense-fast (phylip-fast 0.1.0) - Parallel Newick consensus tree builder\n\
+        "consense-fast (phylip-fast 0.2.0) - Parallel Newick consensus tree builder\n\
          \n\
          Usage:\n\
            consense-fast                       Interactive PHYLIP 3.697 stdin menu (reads intree)\n\
@@ -105,7 +105,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 return Ok(());
             }
             "-V" | "--version" => {
-                println!("phylip-fast 0.1.0 (consense)");
+                println!("phylip-fast 0.2.0 (consense)");
                 return Ok(());
             }
             "-i" | "--input" | "--intree" => {
@@ -270,39 +270,26 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let outgroup_idx = cfg.outgroup - 1;
     let nwords = (ntaxa + 63) / 64;
 
-    // Extract canonical splits from all trees in parallel via Rayon
+    // Extract canonical splits from all trees in parallel via zero-AST streaming parser
+    // with per-thread hoisted bitset scratch buffers.
     let per_tree: Result<Vec<(f64, Vec<Vec<u64>>)>, String> = tree_slices
         .par_iter()
         .enumerate()
-        .map(|(t_idx, slice)| {
-            let parsed = parse_newick_node(slice)
-                .map_err(|e| format!("tree {}: {}", t_idx + 1, e))?;
-            let mut splits = Vec::with_capacity(ntaxa);
-            let mut seen_leaves = 0usize;
-            let root_bits = extract_splits(
-                &parsed.root,
-                &name_to_id,
-                ntaxa,
-                nwords,
-                cfg.rooted,
-                outgroup_idx,
-                &mut splits,
-                &mut seen_leaves,
-            )
-            .map_err(|e| format!("tree {}: {}", t_idx + 1, e))?;
-            if seen_leaves != ntaxa || popcount(&root_bits) != ntaxa {
-                return Err(format!(
-                    "tree {} has {} leaves (expected {} distinct matching species)",
-                    t_idx + 1,
-                    seen_leaves,
-                    ntaxa
-                ));
-            }
-            // Deduplicate splits within this single tree (e.g. unrooted binary root splits)
-            splits.sort_unstable();
-            splits.dedup();
-            Ok((parsed.weight, splits))
-        })
+        .map_init(
+            || Vec::<u64>::with_capacity(ntaxa * 2 * nwords),
+            |bit_stack, (t_idx, slice)| {
+                extract_splits_streaming(
+                    slice,
+                    &name_to_id,
+                    ntaxa,
+                    nwords,
+                    cfg.rooted,
+                    outgroup_idx,
+                    bit_stack,
+                )
+                .map_err(|e| format!("tree {}: {}", t_idx + 1, e))
+            },
+        )
         .collect();
     let per_tree = per_tree?;
 
@@ -360,8 +347,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
         }
         ConsensusType::MRe => {
+            let mut inc_flat: Vec<u64> = Vec::with_capacity(ntaxa * nwords);
             for item in all_splits {
-                if included.iter().all(|(inc, _)| bits_compatible(&item.0, inc)) {
+                let mut compat = true;
+                for chunk in inc_flat.chunks_exact(nwords) {
+                    if !bits_compatible(&item.0, chunk) {
+                        compat = false;
+                        break;
+                    }
+                }
+                if compat {
+                    inc_flat.extend_from_slice(&item.0);
                     included.push(item);
                 } else {
                     excluded.push(item);
@@ -472,6 +468,7 @@ struct RawNode {
     children: Vec<RawNode>,
 }
 
+#[allow(dead_code)]
 struct ParsedTree {
     root: RawNode,
     weight: f64,
@@ -716,6 +713,244 @@ fn cmp_bits_phylip(a: &[u64], b: &[u64], ntaxa: usize) -> std::cmp::Ordering {
     std::cmp::Ordering::Equal
 }
 
+fn extract_splits_streaming(
+    slice: &[u8],
+    map: &HashMap<String, usize>,
+    ntaxa: usize,
+    nwords: usize,
+    rooted: bool,
+    outgroup_idx: usize,
+    bit_stack: &mut Vec<u64>,
+) -> Result<(f64, Vec<Vec<u64>>), String> {
+    let mut pos = 0usize;
+    let len = slice.len();
+    let mut weight = 1.0f64;
+    let mut seen_leaves = 0usize;
+    let mut splits = Vec::with_capacity(ntaxa);
+    bit_stack.clear();
+
+    #[inline]
+    fn skip_ws_and_comments(
+        slice: &[u8],
+        pos: &mut usize,
+        weight: &mut f64,
+    ) -> Result<(), String> {
+        while *pos < slice.len() {
+            let b = slice[*pos];
+            if b.is_ascii_whitespace() {
+                *pos += 1;
+            } else if b == b'[' {
+                *pos += 1;
+                let cstart = *pos;
+                while *pos < slice.len() && slice[*pos] != b']' {
+                    *pos += 1;
+                }
+                if *pos >= slice.len() {
+                    return Err("unclosed '[' comment in Newick tree".to_string());
+                }
+                let comment = std::str::from_utf8(&slice[cstart..*pos]).unwrap_or("").trim();
+                if let Ok(w) = comment.parse::<f64>() {
+                    if w > 0.0 && w.is_finite() {
+                        *weight = w;
+                    }
+                }
+                *pos += 1;
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn skip_branch_len(
+        slice: &[u8],
+        pos: &mut usize,
+        weight: &mut f64,
+    ) -> Result<(), String> {
+        skip_ws_and_comments(slice, pos, weight)?;
+        if *pos < slice.len() && slice[*pos] == b':' {
+            *pos += 1;
+            skip_ws_and_comments(slice, pos, weight)?;
+            let start = *pos;
+            while *pos < slice.len() {
+                let b = slice[*pos];
+                if b == b',' || b == b')' || b == b'[' || b.is_ascii_whitespace() {
+                    break;
+                }
+                *pos += 1;
+            }
+            if *pos == start {
+                return Err("empty branch length after ':'".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn parse_label_borrow<'a>(
+        slice: &'a [u8],
+        pos: &mut usize,
+        weight: &mut f64,
+        scratch: &mut String,
+    ) -> Result<&'a str, String> {
+        skip_ws_and_comments(slice, pos, weight)?;
+        if *pos >= slice.len() {
+            return Ok("");
+        }
+        if slice[*pos] == b'\'' {
+            *pos += 1;
+            scratch.clear();
+            while *pos < slice.len() {
+                if slice[*pos] == b'\'' {
+                    if *pos + 1 < slice.len() && slice[*pos + 1] == b'\'' {
+                        scratch.push('\'');
+                        *pos += 2;
+                    } else {
+                        *pos += 1;
+                        return Err("__QUOTED__".to_string());
+                    }
+                } else {
+                    scratch.push(slice[*pos] as char);
+                    *pos += 1;
+                }
+            }
+            return Err("unterminated quoted label in Newick tree".to_string());
+        }
+        let start = *pos;
+        while *pos < slice.len() {
+            let b = slice[*pos];
+            if b == b',' || b == b')' || b == b'(' || b == b':' || b == b'[' {
+                break;
+            }
+            *pos += 1;
+        }
+        let raw = std::str::from_utf8(&slice[start..*pos])
+            .map_err(|_| "invalid UTF-8 in Newick label".to_string())?
+            .trim();
+        Ok(raw)
+    }
+
+    let mut q_scratch = String::new();
+    let mut depth = 0usize;
+    let mut expect_node = true;
+
+    loop {
+        skip_ws_and_comments(slice, &mut pos, &mut weight)?;
+        if expect_node {
+            if pos >= len {
+                return Err("unexpected end of Newick tree".to_string());
+            }
+            if slice[pos] == b'(' {
+                pos += 1;
+                let base = bit_stack.len();
+                bit_stack.resize(base + nwords, 0);
+                depth += 1;
+                expect_node = true;
+            } else {
+                let lbl = match parse_label_borrow(slice, &mut pos, &mut weight, &mut q_scratch) {
+                    Ok(s) => s,
+                    Err(ref e) if e == "__QUOTED__" => q_scratch.as_str(),
+                    Err(e) => return Err(e),
+                };
+                if lbl.is_empty() {
+                    return Err("empty leaf label in Newick tree".to_string());
+                }
+                let &id = map
+                    .get(lbl)
+                    .ok_or_else(|| format!("unknown species '{}' not present in first tree", lbl))?;
+                seen_leaves += 1;
+                if depth > 0 {
+                    let top = bit_stack.len() - nwords;
+                    set_bit(&mut bit_stack[top..top + nwords], id);
+                } else {
+                    let base = bit_stack.len();
+                    bit_stack.resize(base + nwords, 0);
+                    set_bit(&mut bit_stack[base..base + nwords], id);
+                }
+                skip_branch_len(slice, &mut pos, &mut weight)?;
+                expect_node = false;
+            }
+        } else {
+            if depth == 0 {
+                break;
+            }
+            if pos >= len {
+                return Err("unclosed '(' in Newick tree".to_string());
+            }
+            match slice[pos] {
+                b',' => {
+                    pos += 1;
+                    expect_node = true;
+                }
+                b')' => {
+                    pos += 1;
+                    let _internal =
+                        match parse_label_borrow(slice, &mut pos, &mut weight, &mut q_scratch) {
+                            Ok(s) => s,
+                            Err(ref e) if e == "__QUOTED__" => q_scratch.as_str(),
+                            Err(e) => return Err(e),
+                        };
+                    skip_branch_len(slice, &mut pos, &mut weight)?;
+
+                    let child_start = bit_stack.len() - nwords;
+                    depth -= 1;
+
+                    let sz = popcount(&bit_stack[child_start..child_start + nwords]);
+                    if depth > 0 {
+                        // Record split for this child clade (matching extract_splits)
+                        if rooted {
+                            if sz >= 2 && sz < ntaxa {
+                                splits.push(bit_stack[child_start..child_start + nwords].to_vec());
+                            }
+                        } else if sz >= 2 && sz <= ntaxa - 2 {
+                            let mut canon = bit_stack[child_start..child_start + nwords].to_vec();
+                            if get_bit(&canon, outgroup_idx) {
+                                invert_bits(&mut canon, ntaxa);
+                            }
+                            let csz = popcount(&canon);
+                            if csz >= 2 && csz <= ntaxa - 2 {
+                                splits.push(canon);
+                            }
+                        }
+                        // OR child bits into parent frame
+                        let parent_start = child_start - nwords;
+                        for w in 0..nwords {
+                            bit_stack[parent_start + w] |= bit_stack[child_start + w];
+                        }
+                        bit_stack.truncate(child_start);
+                    }
+                    expect_node = false;
+                }
+                other => {
+                    return Err(format!(
+                        "unexpected character '{}' inside Newick group",
+                        other as char
+                    ));
+                }
+            }
+        }
+    }
+
+    skip_ws_and_comments(slice, &mut pos, &mut weight)?;
+    if pos != len {
+        return Err(format!(
+            "unexpected trailing token '{}' in Newick tree",
+            slice[pos] as char
+        ));
+    }
+    if bit_stack.len() != nwords || seen_leaves != ntaxa || popcount(bit_stack) != ntaxa {
+        return Err(format!(
+            "tree has {} leaves (expected {} distinct matching species)",
+            seen_leaves, ntaxa
+        ));
+    }
+    splits.sort_unstable();
+    splits.dedup();
+    Ok((weight, splits))
+}
+
+#[allow(dead_code)]
 fn extract_splits(
     node: &RawNode,
     map: &HashMap<String, usize>,
@@ -916,15 +1151,24 @@ fn build_consensus_newick(
     s
 }
 
-fn format_split_pattern(bits: &[u64], ntaxa: usize) -> String {
-    let mut s = String::with_capacity(ntaxa + ntaxa / 10);
-    for i in 0..ntaxa {
-        if i > 0 && i % 10 == 0 {
-            s.push(' ');
+fn write_split_pattern_into(buf: &mut Vec<u8>, bits: &[u64], ntaxa: usize) {
+    buf.clear();
+    let mut idx = 0usize;
+    for &word in bits {
+        let mut w = word;
+        let lim = (ntaxa - idx).min(64);
+        for _ in 0..lim {
+            if idx > 0 && idx % 10 == 0 {
+                buf.push(b' ');
+            }
+            buf.push(if (w & 1) != 0 { b'*' } else { b'.' });
+            w >>= 1;
+            idx += 1;
         }
-        s.push(if get_bit(bits, i) { '*' } else { '.' });
     }
-    s
+    while buf.len() < 26 {
+        buf.push(b' ');
+    }
 }
 
 fn write_consense_outfile<W: Write>(
@@ -943,6 +1187,7 @@ fn write_consense_outfile<W: Write>(
     }
 
     if cfg.print_sets {
+        let mut pat_buf = Vec::with_capacity(ntaxa + ntaxa / 10 + 32);
         writeln!(w, "\n\nSets included in the consensus tree\n")?;
         writeln!(
             w,
@@ -953,8 +1198,9 @@ fn write_consense_outfile<W: Write>(
             writeln!(w, " NONE")?;
         } else {
             for (bits, count) in included {
-                let pat = format_split_pattern(bits, ntaxa);
-                writeln!(w, "{:<26} {:6.2}", pat, count)?;
+                write_split_pattern_into(&mut pat_buf, bits, ntaxa);
+                w.write_all(&pat_buf)?;
+                writeln!(w, " {:6.2}", count)?;
             }
         }
 
@@ -968,8 +1214,9 @@ fn write_consense_outfile<W: Write>(
                 total_weight
             )?;
             for (bits, count) in excluded {
-                let pat = format_split_pattern(bits, ntaxa);
-                writeln!(w, "{:<26} {:6.2}", pat, count)?;
+                write_split_pattern_into(&mut pat_buf, bits, ntaxa);
+                w.write_all(&pat_buf)?;
+                writeln!(w, " {:6.2}", count)?;
             }
         }
     }

@@ -2,6 +2,7 @@
 //! with deterministic 20x20 symmetric Jacobi eigendecomposition.
 
 /// Upper-triangular pair index map `(r, c) -> 0..210` for `r <= c`.
+#[cfg(test)]
 pub const PAIR_INDEX: [u16; 400] = {
     let mut tbl = [0u16; 400];
     let mut idx = 0u16;

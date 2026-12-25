@@ -72,7 +72,7 @@ impl Default for SeqbootConfig {
 
 pub fn print_help() {
     println!(
-        "seqboot-fast (phylip-fast 0.1.0) - Multi-threaded PHYLIP bootstrap / jackknife / permute\n\
+        "seqboot-fast (phylip-fast 0.2.0) - Multi-threaded PHYLIP bootstrap / jackknife / permute\n\
          \n\
          Usage:\n\
            seqboot-fast                        Interactive PHYLIP 3.697 stdin menu (reads infile)\n\
@@ -107,7 +107,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 return Ok(());
             }
             "-V" | "--version" => {
-                println!("phylip-fast 0.1.0 (seqboot)");
+                println!("phylip-fast 0.2.0 (seqboot)");
                 return Ok(());
             }
             "-i" | "--input" => {
@@ -294,14 +294,22 @@ pub fn run(args: &[String]) -> Result<(), String> {
         })
         .collect();
 
-    // Generate all replicate buffers in parallel in deterministic order (1t == 16t byte-exact!)
-    let buffers: Vec<Vec<u8>> = (0..reps)
-        .into_par_iter()
-        .map(|rep_idx| render_replicate(ds, &padded_names, &cfg, rep_idx))
-        .collect();
-
-    for buf in &buffers {
-        out_writer.write_all(buf).map_err(|e| e.to_string())?;
+    // Stream replicates in bounded parallel batches to keep peak RSS low while preserving
+    // byte-exact deterministic ordering across thread counts (1t == 16t).
+    let batch_size = (rayon::current_num_threads() * 4).clamp(16, 64);
+    let mut batch_bufs: Vec<Vec<u8>> = Vec::with_capacity(batch_size);
+    let mut rep_start = 0usize;
+    while rep_start < reps {
+        let rep_end = (rep_start + batch_size).min(reps);
+        batch_bufs.clear();
+        (rep_start..rep_end)
+            .into_par_iter()
+            .map(|rep_idx| render_replicate(ds, &padded_names, &cfg, rep_idx))
+            .collect_into_vec(&mut batch_bufs);
+        for buf in &batch_bufs {
+            out_writer.write_all(buf).map_err(|e| e.to_string())?;
+        }
+        rep_start = rep_end;
     }
     out_writer.flush().map_err(|e| e.to_string())?;
 
@@ -533,8 +541,7 @@ fn format_msa_from_cols(
     let est = 32 + ntaxa * (out_sites + out_sites / 10 + 24);
     let mut out = Vec::with_capacity(est);
 
-    let hdr = format!("{:5}{:6}\n", ntaxa, out_sites);
-    out.extend_from_slice(hdr.as_bytes());
+    let _ = write!(&mut out, "{:5}{:6}\n", ntaxa, out_sites);
 
     if interleaved {
         let mut pos = 0usize;
@@ -576,9 +583,11 @@ fn format_msa_from_cols(
                 if pos > 0 {
                     out.extend_from_slice(b"          ");
                 }
-                for &col in &cols[pos..line_end] {
-                    out.push(seq[col]);
-                }
+                let start_len = out.len();
+                let chunk_len = line_end - pos;
+                out.reserve(chunk_len + 1);
+                out.extend(cols[pos..line_end].iter().map(|&c| seq[c]));
+                debug_assert_eq!(out.len(), start_len + chunk_len);
                 out.push(b'\n');
                 pos = line_end;
             }

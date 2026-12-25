@@ -46,7 +46,7 @@ fn extract_threads(args: &[String]) -> Result<Option<usize>, String> {
 
 fn print_main_help() {
     println!(
-        "phylip-fast 0.1.0 - SIMD & multi-threaded drop-in replacement for core PHYLIP 3.697 tools\n\
+        "phylip-fast 0.2.0 - SIMD & multi-threaded drop-in replacement for core PHYLIP 3.697 tools\n\
          \n\
          Usage:\n\
            phylip-fast <subcommand> [OPTIONS]\n\
@@ -84,7 +84,7 @@ fn main() {
                     process::exit(0);
                 }
                 "-V" | "--version" => {
-                    println!("phylip-fast 0.1.0");
+                    println!("phylip-fast 0.2.0");
                     process::exit(0);
                 }
                 sub => {
