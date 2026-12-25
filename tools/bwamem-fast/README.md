@@ -50,6 +50,25 @@ Only seeding runs on the GPU. Chaining, banded Smith-Waterman extension, pairing
 still run on the CPU, so GPU mode beats CPU mode only when the host CPU is weak. Moving extension
 onto the GPU is the next step toward larger GPU gains.
 
+## What's new in 0.3.0
+
+- Replaced the `async fn` + `Box::pin` coroutine executor in `collect_intv_many` with a zero-allocation explicit lane state machine (`SmemLane`), and removed per-group `go`/`skip`/`gs`/`tmp` allocations in `mem::align_reads`.
+- Added single-base BWT occurrence counting (`bwt::occ1_2`, `bwt::count1_range`, `bwt::extend_single`, `bwt::extend_fwd_one`): `smem1a`'s backward pass now counts only the queried base instead of all 4, forward extensions on unique intervals (`x[2] == 1`) skip `occ4_2` (0 `occ` calls on mismatch, 1 `occ` call on match), and forward extensions for `A`/`T` (`c == 0 || c == 3`) compute `x[0]` from `occ1_2` without counting the other 3 bases.
+- Used unaligned full-word `u64` loads (`word64_full`) for popcount-only full 32-base BWT words in `count4`, `count4_range`, `count1`, and `count1_range`.
+- Eliminated per-pair `Vec<Aln>` allocation and `Aln::clone()` in the common paired-end path (`pair::sam_pe_chunk`) when no supplementary alignment is present.
+- Pure CPU default (`--device cpu`, 0 MiB VRAM, zero `libcuda` loads). Verified with `cargo clippy --all-targets -- -D warnings`, `cargo test --release --locked` (10 unit + 3 e2e tests), and byte-exact parity against v0.2.0 (`1t == 8t == 16t == scalar == avx2 == avx512`).
+
+Measured on a synthetic 10 Mbp multi-contig reference with 200k simulated PE150 read pairs (`-K 10000000`, AMD EPYC 7452, CPU mode, interleaved median of 3 runs per side):
+
+| Mode | Speedup | Time v0.2.0 → v0.3.0 | Range v0.2.0 → v0.3.0 | RSS v0.2.0 → v0.3.0 | Parity |
+|---|---|---|---|---|---|
+| SE 1t | **1.17x** | 9.22 s → 7.90 s | 9.20–9.49 s → 7.76–8.06 s | 161.0 → 161.6 MiB | byte-exact |
+| SE 8t | **1.17x** | 1.40 s → 1.20 s | 1.39–1.41 s → 1.20–1.21 s | 158.1 → 156.1 MiB | byte-exact |
+| SE 16t | **1.14x** | 0.79 s → 0.69 s | 0.79–0.79 s → 0.69–0.70 s | 153.1 → 151.1 MiB | byte-exact |
+| PE 1t | **1.18x** | 18.46 s → 15.71 s | 18.40–18.79 s → 15.44–15.89 s | 174.5 → 175.1 MiB | byte-exact |
+| PE 8t | **1.18x** | 2.60 s → 2.21 s | 2.57–2.60 s → 2.20–2.22 s | 175.1 → 182.9 MiB | byte-exact |
+| PE 16t | **1.18x** | 1.45 s → 1.23 s | 1.43–1.47 s → 1.23–1.24 s | 172.4 → 179.4 MiB | byte-exact |
+
 ## What's new in 0.2.0
 
 - Zero compiler and Clippy warnings (`cargo clippy --all-targets -- -D warnings` clean).

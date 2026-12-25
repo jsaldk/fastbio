@@ -509,14 +509,13 @@ pub fn sam_pe(
                     xa[i].as_ref().and_then(|v| v[k].as_ref().map(|s| String::from_utf8_lossy(s).into_owned()))
                 };
                 let mut h: [Aln; 2] = Default::default();
-                let mut aa: [Vec<Aln>; 2] = Default::default();
+                let mut supp: [Option<Aln>; 2] = [None, None];
                 for i in 0..2 {
                     let zi = z[i] as usize;
                     h[i] = reg2aln(ctx, &s[i].seq, Some(&a[i][zi]), aux);
                     h[i].mapq = q_se[i];
                     h[i].flag |= (0x40 << i) | extra_flag;
                     h[i].xa = xa_str(i, zi);
-                    aa[i].push(h[i].clone());
                     if n_pri[i] < a[i].len() {
                         let p = a[i][n_pri[i]];
                         if p.score < opt.t || p.secondary >= 0 || p.is_alt == 0 {
@@ -525,14 +524,24 @@ pub fn sam_pe(
                         let mut g = reg2aln(ctx, &s[i].seq, Some(&p), aux);
                         g.flag |= 0x800 | (0x40 << i) | extra_flag;
                         g.xa = xa_str(i, n_pri[i]);
-                        aa[i].push(g);
+                        supp[i] = Some(g);
                     }
                 }
-                for i in 0..aa[0].len() {
-                    aln2sam(ctx, out0, s[0], &aa[0], i, Some(&h[1]));
+                let [s0, s1] = supp;
+                let [h0, h1] = h;
+                if let Some(g) = s0 {
+                    let list = [h0.clone(), g];
+                    aln2sam(ctx, out0, s[0], &list, 0, Some(&h1));
+                    aln2sam(ctx, out0, s[0], &list, 1, Some(&h1));
+                } else {
+                    aln2sam(ctx, out0, s[0], std::slice::from_ref(&h0), 0, Some(&h1));
                 }
-                for i in 0..aa[1].len() {
-                    aln2sam(ctx, out1, s[1], &aa[1], i, Some(&h[0]));
+                if let Some(g) = s1 {
+                    let list = [h1.clone(), g];
+                    aln2sam(ctx, out1, s[1], &list, 0, Some(&h0));
+                    aln2sam(ctx, out1, s[1], &list, 1, Some(&h0));
+                } else {
+                    aln2sam(ctx, out1, s[1], std::slice::from_ref(&h1), 0, Some(&h0));
                 }
                 check_names(s[0], s[1]);
                 paired_done = true;

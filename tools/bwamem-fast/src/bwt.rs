@@ -11,31 +11,6 @@ use std::io::{self, Read};
 
 pub const OCC_INTV_SHIFT: u32 = 7;
 
-/// A future that is pending exactly once.
-pub struct Yield(pub bool);
-impl std::future::Future for Yield {
-    type Output = ();
-    #[inline(always)]
-    fn poll(mut self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<()> {
-        if self.0 {
-            std::task::Poll::Ready(())
-        } else {
-            self.0 = true;
-            std::task::Poll::Pending
-        }
-    }
-}
-
-/// Poll every future round-robin until all are done (no-op waker: every
-/// pending point is a `Yield`, which is always ready on the next poll).
-pub fn run_interleaved<F: std::future::Future<Output = ()>>(futs: &mut [std::pin::Pin<&mut F>]) {
-    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-    let mut live: Vec<usize> = (0..futs.len()).collect();
-    while !live.is_empty() {
-        live.retain(|&i| futs[i].as_mut().poll(&mut cx).is_pending());
-    }
-}
-
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Intv {
@@ -117,6 +92,13 @@ const LO: u64 = 0x5555_5555_5555_5555;
 #[inline(always)]
 fn word64(w: &[u32], q: usize) -> u64 {
     ((w[2 * q] as u64) << 32) | w[2 * q + 1] as u64
+}
+
+/// Read two adjacent u32 words as one u64 without byte/word reordering.
+/// Valid for full-word popcounts where base position order does not matter.
+#[inline(always)]
+fn word64_full(w: &[u32], q: usize) -> u64 {
+    unsafe { std::ptr::read_unaligned(w.as_ptr().add(2 * q) as *const u64) }
 }
 
 impl Bwt {
@@ -257,7 +239,7 @@ impl Bwt {
                 q += 1;
             }
             while q < q1 {
-                let x = word64(&w[8..], q);
+                let x = word64_full(&w[8..], q);
                 let lo = x & LO;
                 let hi = (x >> 1) & LO;
                 a += (!(hi | lo) & LO).count_ones();
@@ -284,7 +266,33 @@ impl Bwt {
 
     #[inline(always)]
     fn count4(w: &[u32], m: u64, cnt: &mut [u64; 4]) {
-        Self::count4_range(w, 0, m, cnt);
+        let mut a = 0u32;
+        let mut c = 0u32;
+        let mut g = 0u32;
+        let full = (m >> 5) as usize;
+        for q in 0..full {
+            let x = word64_full(&w[8..], q);
+            let lo = x & LO;
+            let hi = (x >> 1) & LO;
+            a += (!(hi | lo) & LO).count_ones();
+            c += (lo & !hi).count_ones();
+            g += (hi & !lo).count_ones();
+        }
+        let r = (m & 31) as u32;
+        if r != 0 {
+            let x = word64(&w[8..], full);
+            let mask = !0u64 << (64 - 2 * r);
+            let lo = x & LO & mask;
+            let hi = (x >> 1) & LO & mask;
+            a += (!(hi | lo) & LO & mask).count_ones();
+            c += (lo & !hi).count_ones();
+            g += (hi & !lo).count_ones();
+        }
+        let t = m as u32 - a - c - g;
+        cnt[0] += a as u64;
+        cnt[1] += c as u64;
+        cnt[2] += g as u64;
+        cnt[3] += t as u64;
     }
 
     #[inline(always)]
@@ -293,7 +301,7 @@ impl Bwt {
         let mut n = 0u32;
         let full = (m >> 5) as usize;
         for q in 0..full {
-            let y = word64(&w[8..], q) ^ pat;
+            let y = word64_full(&w[8..], q) ^ pat;
             n += (!(y | (y >> 1)) & LO).count_ones();
         }
         let r = (m & 31) as u32;
@@ -303,6 +311,50 @@ impl Bwt {
             n += (!(y | (y >> 1)) & LO & mask).count_ones();
         }
         n as u64
+    }
+
+    #[inline(always)]
+    fn count1_range(w: &[u32], m0: u64, m1: u64, ch: u8) -> u64 {
+        if m0 >= m1 {
+            return 0;
+        }
+        let pat = [0u64, LO, LO << 1, !0u64][ch as usize];
+        let q0 = (m0 >> 5) as usize;
+        let q1 = (m1 >> 5) as usize;
+        let r0 = (m0 & 31) as u32;
+        let r1 = (m1 & 31) as u32;
+        let mut n = 0u32;
+        if q0 == q1 {
+            let y = word64(&w[8..], q0) ^ pat;
+            let hi_mask = !0u64 << (64 - 2 * r1);
+            let lo_mask = if r0 == 0 { !0u64 } else { !0u64 >> (2 * r0) };
+            n += (!(y | (y >> 1)) & LO & hi_mask & lo_mask).count_ones();
+        } else {
+            let mut q = q0;
+            if r0 != 0 {
+                let y = word64(&w[8..], q) ^ pat;
+                let mask = !0u64 >> (2 * r0);
+                n += (!(y | (y >> 1)) & LO & mask).count_ones();
+                q += 1;
+            }
+            while q < q1 {
+                let y = word64_full(&w[8..], q) ^ pat;
+                n += (!(y | (y >> 1)) & LO).count_ones();
+                q += 1;
+            }
+            if r1 != 0 {
+                let y = word64(&w[8..], q1) ^ pat;
+                let mask = !0u64 << (64 - 2 * r1);
+                n += (!(y | (y >> 1)) & LO & mask).count_ones();
+            }
+        }
+        n as u64
+    }
+
+    #[inline(always)]
+    fn block_counts_one(w: &[u32], c: u8) -> u64 {
+        let i = (c as usize) << 1;
+        (w[i] as u64) | ((w[i + 1] as u64) << 32)
     }
 
     #[inline(always)]
@@ -360,6 +412,83 @@ impl Bwt {
     }
 
     #[inline]
+    pub fn occ1_2(&self, k: u64, l: u64, c: u8) -> (u64, u64) {
+        let k2 = k.wrapping_sub((k >= self.primary) as u64);
+        let l2 = l.wrapping_sub((l >= self.primary) as u64);
+        if (l2 >> OCC_INTV_SHIFT) != (k2 >> OCC_INTV_SHIFT) || k == u64::MAX || l == u64::MAX {
+            (self.occ(k, c), self.occ(l, c))
+        } else {
+            let w = self.block(k2);
+            let base = Self::block_counts_one(w, c);
+            let m1 = (k2 & 127) + 1;
+            let m2 = (l2 & 127) + 1;
+            let ck = base + Self::count1(w, m1, c);
+            let cl = ck + Self::count1_range(w, m1, m2, c);
+            (ck, cl)
+        }
+    }
+
+    #[inline(always)]
+    pub fn extend_single(&self, ik: &Intv, c: u8, is_back: bool) -> (u64, u64) {
+        let nb = (!is_back) as usize;
+        let k = ik.x[nb].wrapping_sub(1);
+        let l = k.wrapping_add(ik.x[2]);
+        if ik.x[2] == 1 {
+            if l == self.primary || l == u64::MAX {
+                return (0, 0);
+            }
+            let l2 = l - (l >= self.primary) as u64;
+            if self.b0(l2) != c {
+                return (0, 0);
+            }
+            return (self.l2[c as usize] + 1 + self.occ(k, c), 1);
+        }
+        let (tk, tl) = self.occ1_2(k, l, c);
+        (self.l2[c as usize] + 1 + tk, tl.wrapping_sub(tk))
+    }
+
+    /// Exact bidirectional forward step for a single base `c`.
+    /// When `ik.x[2] == 1`, avoids `occ4_2` entirely (0 occ calls on mismatch, 1 occ call on match).
+    /// When `c == 0` or `c == 3`, computes `ok[c].x[0]` from `occ1_2` without counting the other 3 bases.
+    #[inline(always)]
+    pub fn extend_fwd_one(&self, ik: &Intv, c: u8) -> Intv {
+        if ik.x[2] == 1 {
+            let l = ik.x[1];
+            if l == self.primary || l == u64::MAX {
+                return Intv::default();
+            }
+            let l2 = l - (l >= self.primary) as u64;
+            if self.b0(l2) != c {
+                return Intv::default();
+            }
+            let k = l.wrapping_sub(1);
+            let tk = self.occ(k, c);
+            return Intv {
+                x: [ik.x[0], self.l2[c as usize] + 1 + tk, 1],
+                info: 0,
+            };
+        }
+        if c == 0 || c == 3 {
+            let k = ik.x[1].wrapping_sub(1);
+            let l = k.wrapping_add(ik.x[2]);
+            let (tk, tl) = self.occ1_2(k, l, c);
+            let x2 = tl.wrapping_sub(tk);
+            let x0 = if c == 0 {
+                ik.x[0] + ik.x[2] - x2
+            } else {
+                ik.x[0] + (ik.x[1] <= self.primary && ik.x[1] + ik.x[2] > self.primary) as u64
+            };
+            return Intv {
+                x: [x0, self.l2[c as usize] + 1 + tk, x2],
+                info: 0,
+            };
+        }
+        let mut ok = [Intv::default(); 4];
+        self.extend(ik, &mut ok, false);
+        ok[c as usize]
+    }
+
+    #[inline]
     pub fn set_intv(&self, c: u8, ik: &mut Intv) {
         let c = c as usize;
         ik.x[0] = self.l2[c] + 1;
@@ -383,28 +512,16 @@ impl Bwt {
         ok[0].x[b] = ok[1].x[b] + ok[1].x[2];
     }
 
-    /// `extend` after prefetching its Occ blocks and yielding once, so that a
-    /// round-robin executor can overlap the cache misses of independent reads.
     #[inline(always)]
-    pub async fn extend_y(&self, ik: &Intv, ok: &mut [Intv; 4], is_back: bool) {
-        let nb = (!is_back) as usize;
-        let k = ik.x[nb].wrapping_sub(1);
-        self.prefetch(k);
-        self.prefetch(k.wrapping_add(ik.x[2]));
-        Yield(false).await;
-        self.extend(ik, ok, is_back);
-    }
-
-    #[inline]
     fn inv_psi(&self, k: u64) -> u64 {
-        let x = k - (k > self.primary) as u64;
-        let c = self.b0(x);
-        let x = self.l2[c as usize] + self.occ(k, c);
         if k == self.primary {
-            0
-        } else {
-            x
+            return 0;
         }
+        let k2 = k - (k > self.primary) as u64;
+        let w = self.block(k2);
+        let c = ((w[(8 + ((k2 & 0x7f) >> 4)) as usize] >> (((!k2) & 15) << 1)) & 3) as usize;
+        let occ = Self::block_counts_one(w, c as u8) + Self::count1(w, (k2 & 127) + 1, c as u8);
+        self.l2[c] + occ
     }
 
     #[inline(always)]
@@ -495,110 +612,4 @@ impl Bwt {
         }
     }
 
-    /// bwt_smem1a
-    #[allow(clippy::too_many_arguments)]
-    pub async fn smem1a(
-        &self,
-        q: &[u8],
-        x: usize,
-        min_intv: u64,
-        max_intv: u64,
-        mem: &mut Vec<Intv>,
-        prev: &mut Vec<Intv>,
-        curr: &mut Vec<Intv>,
-    ) -> usize {
-        let len = q.len();
-        mem.clear();
-        if q[x] > 3 {
-            return x + 1;
-        }
-        let min_intv = if min_intv < 1 { 1 } else { min_intv };
-        let mut ik = Intv::default();
-        let mut ok = [Intv::default(); 4];
-        self.set_intv(q[x], &mut ik);
-        ik.info = (x + 1) as u64;
-        curr.clear();
-        let mut i = x + 1;
-        while i < len {
-            if ik.x[2] < max_intv {
-                curr.push(ik);
-                break;
-            } else if q[i] < 4 {
-                let c = (3 - q[i]) as usize;
-                self.extend_y(&ik, &mut ok, false).await;
-                if ok[c].x[2] != ik.x[2] {
-                    curr.push(ik);
-                    if ok[c].x[2] < min_intv {
-                        break;
-                    }
-                }
-                ik = ok[c];
-                ik.info = (i + 1) as u64;
-            } else {
-                curr.push(ik);
-                break;
-            }
-            i += 1;
-        }
-        if i == len {
-            curr.push(ik);
-        }
-        curr.reverse();
-        let ret = curr[0].info as usize;
-        std::mem::swap(prev, curr);
-        let mut i = x as isize - 1;
-        while i >= -1 {
-            let c: i32 = if i < 0 { -1 } else if q[i as usize] < 4 { q[i as usize] as i32 } else { -1 };
-            curr.clear();
-            for &p in prev.iter() {
-                if c >= 0 && ik.x[2] >= max_intv {
-                    self.extend_y(&p, &mut ok, true).await;
-                }
-                if c < 0 || ik.x[2] < max_intv || ok[c as usize].x[2] < min_intv {
-                    if curr.is_empty() && (mem.is_empty() || ((i + 1) as u64) < mem[mem.len() - 1].info >> 32) {
-                        ik = p;
-                        ik.info |= ((i + 1) as u64) << 32;
-                        mem.push(ik);
-                    }
-                } else if curr.is_empty() || ok[c as usize].x[2] != curr[curr.len() - 1].x[2] {
-                    ok[c as usize].info = p.info;
-                    curr.push(ok[c as usize]);
-                }
-            }
-            if curr.is_empty() {
-                break;
-            }
-            std::mem::swap(prev, curr);
-            i -= 1;
-        }
-        mem.reverse();
-        ret
-    }
-
-    /// bwt_seed_strategy1
-    pub async fn seed_strategy1(&self, q: &[u8], x: usize, min_len: i32, max_intv: i32, mem: &mut Intv) -> usize {
-        let len = q.len();
-        *mem = Intv::default();
-        if q[x] > 3 {
-            return x + 1;
-        }
-        let mut ik = Intv::default();
-        let mut ok = [Intv::default(); 4];
-        self.set_intv(q[x], &mut ik);
-        for (i, &qi) in q.iter().enumerate().skip(x + 1) {
-            if qi < 4 {
-                let c = (3 - qi) as usize;
-                self.extend_y(&ik, &mut ok, false).await;
-                if ok[c].x[2] < max_intv as u64 && (i - x) as i32 >= min_len {
-                    *mem = ok[c];
-                    mem.info = ((x as u64) << 32) | (i + 1) as u64;
-                    return i + 1;
-                }
-                ik = ok[c];
-            } else {
-                return i + 1;
-            }
-        }
-        len
-    }
 }

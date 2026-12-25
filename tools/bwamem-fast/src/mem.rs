@@ -116,63 +116,381 @@ pub struct SmemBuf {
     curr: Vec<Intv>,
 }
 
-/// mem_collect_intv (async: yields before every BWT extension).
-pub async fn collect_intv(opt: &MemOpt, bwt: &Bwt, seq: &[u8], a: &mut SmemBuf) {
-    let len = seq.len();
-    let split_len = ((opt.min_seed_len as f32 * opt.split_factor) as f64 + 0.499) as i32;
-    a.mem.clear();
-    let mut x = 0usize;
-    while x < len {
-        if seq[x] < 4 {
-            x = bwt.smem1a(seq, x, 1, 0, &mut a.mem1, &mut a.prev, &mut a.curr).await;
-            for p in a.mem1.iter() {
-                let slen = (p.info as u32 as i64 - (p.info >> 32) as i64) as i32;
-                if slen >= opt.min_seed_len {
-                    a.mem.push(*p);
-                }
-            }
-        } else {
-            x += 1;
-        }
-    }
-    let old_n = a.mem.len();
-    for k in 0..old_n {
-        let p = a.mem[k];
-        let start = (p.info >> 32) as i32;
-        let end = p.info as u32 as i32;
-        if end - start < split_len || p.x[2] > opt.split_width as u64 {
-            continue;
-        }
-        bwt.smem1a(seq, ((start + end) >> 1) as usize, p.x[2] + 1, 0, &mut a.mem1, &mut a.prev, &mut a.curr).await;
-        for m in a.mem1.iter() {
-            if (m.info as u32 as i64 - (m.info >> 32) as i64) >= opt.min_seed_len as i64 {
-                a.mem.push(*m);
-            }
-        }
-    }
-    if opt.max_mem_intv > 0 {
-        let mut x = 0usize;
-        while x < len {
-            if seq[x] < 4 {
-                let mut m = Intv::default();
-                x = bwt.seed_strategy1(seq, x, opt.min_seed_len, opt.max_mem_intv as i32, &mut m).await;
-                if m.x[2] > 0 {
-                    a.mem.push(m);
-                }
-            } else {
-                x += 1;
-            }
-        }
-    }
-    introsort(&mut a.mem, |a, b| a.info < b.info);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SmemPhase {
+    Pass1Start,
+    SplitStart,
+    SeedStart,
+    SmemFwdWait,
+    SmemBwdWait,
+    SeedFwdWait,
+    Done,
 }
 
-/// collect_intv for several reads with their BWT cache misses interleaved.
+struct SmemLane {
+    phase: SmemPhase,
+    in_split: bool,
+    x: usize,
+    old_n: usize,
+    i: isize,
+    pidx: usize,
+    ik: Intv,
+    min_intv: u64,
+    ret: usize,
+}
+
+impl SmemLane {
+    #[inline]
+    fn new(len: usize, min_seed_len: i32) -> Self {
+        SmemLane {
+            phase: if len as i32 >= min_seed_len { SmemPhase::Pass1Start } else { SmemPhase::Done },
+            in_split: false,
+            x: 0,
+            old_n: 0,
+            i: 0,
+            pidx: 0,
+            ik: Intv::default(),
+            min_intv: 1,
+            ret: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn finish_smem_fwd(&mut self, bwt: &Bwt, seq: &[u8], buf: &mut SmemBuf) -> bool {
+        buf.curr.reverse();
+        self.ret = buf.curr[0].info as usize;
+        std::mem::swap(&mut buf.prev, &mut buf.curr);
+        self.i = self.x_anchor(buf) - 1;
+        self.pidx = 0;
+        buf.curr.clear();
+        self.drive_bwd(bwt, seq, buf)
+    }
+
+    #[inline(always)]
+    fn x_anchor(&self, buf: &SmemBuf) -> isize {
+        if self.in_split {
+            let p = buf.mem[self.x];
+            let start = (p.info >> 32) as i32;
+            let end = p.info as u32 as i32;
+            ((start + end) >> 1) as isize
+        } else {
+            self.x as isize
+        }
+    }
+
+    #[inline(always)]
+    fn drive_fwd(&mut self, bwt: &Bwt, seq: &[u8], buf: &mut SmemBuf) -> bool {
+        let len = seq.len();
+        let ui = self.i as usize;
+        if ui >= len {
+            buf.curr.push(self.ik);
+            return self.finish_smem_fwd(bwt, seq, buf);
+        }
+        if seq[ui] < 4 {
+            let k = self.ik.x[1].wrapping_sub(1);
+            bwt.prefetch(k);
+            bwt.prefetch(k.wrapping_add(self.ik.x[2]));
+            self.phase = SmemPhase::SmemFwdWait;
+            true
+        } else {
+            buf.curr.push(self.ik);
+            self.finish_smem_fwd(bwt, seq, buf)
+        }
+    }
+
+    #[inline(always)]
+    fn drive_bwd(&mut self, bwt: &Bwt, seq: &[u8], buf: &mut SmemBuf) -> bool {
+        loop {
+            if self.i < -1 {
+                buf.mem1.reverse();
+                return false; // smem1a finished
+            }
+            let c: i32 = if self.i < 0 {
+                -1
+            } else if seq[self.i as usize] < 4 {
+                seq[self.i as usize] as i32
+            } else {
+                -1
+            };
+            while self.pidx < buf.prev.len() {
+                let p = buf.prev[self.pidx];
+                if c >= 0 {
+                    let k = p.x[0].wrapping_sub(1);
+                    bwt.prefetch(k);
+                    bwt.prefetch(k.wrapping_add(p.x[2]));
+                    self.phase = SmemPhase::SmemBwdWait;
+                    return true;
+                }
+                if buf.curr.is_empty() && (buf.mem1.is_empty() || ((self.i + 1) as u64) < buf.mem1[buf.mem1.len() - 1].info >> 32) {
+                    self.ik = p;
+                    self.ik.info |= ((self.i + 1) as u64) << 32;
+                    buf.mem1.push(self.ik);
+                }
+                self.pidx += 1;
+            }
+            if buf.curr.is_empty() {
+                buf.mem1.reverse();
+                return false;
+            }
+            std::mem::swap(&mut buf.prev, &mut buf.curr);
+            buf.curr.clear();
+            self.pidx = 0;
+            self.i -= 1;
+        }
+    }
+
+    #[inline(always)]
+    fn start_smem1a(&mut self, bwt: &Bwt, seq: &[u8], buf: &mut SmemBuf, anchor: usize, min_intv: u64) -> bool {
+        buf.mem1.clear();
+        self.min_intv = min_intv.max(1);
+        bwt.set_intv(seq[anchor], &mut self.ik);
+        self.ik.info = (anchor + 1) as u64;
+        buf.curr.clear();
+        self.i = (anchor + 1) as isize;
+        self.drive_fwd(bwt, seq, buf)
+    }
+
+    #[inline(always)]
+    fn on_smem_done(&mut self, opt: &MemOpt, buf: &mut SmemBuf) {
+        for m in buf.mem1.iter() {
+            let slen = (m.info as u32 as i64 - (m.info >> 32) as i64) as i32;
+            if slen >= opt.min_seed_len {
+                buf.mem.push(*m);
+            }
+        }
+        if !self.in_split {
+            self.x = self.ret;
+            self.phase = SmemPhase::Pass1Start;
+        } else {
+            self.x += 1;
+            self.phase = SmemPhase::SplitStart;
+        }
+    }
+
+    #[inline(always)]
+    fn drive_seed(&mut self, bwt: &Bwt, seq: &[u8], opt: &MemOpt, buf: &mut SmemBuf) -> bool {
+        let len = seq.len();
+        let ui = self.i as usize;
+        if ui >= len {
+            self.x = len;
+            self.phase = SmemPhase::SeedStart;
+            return self.drive_outer(opt, bwt, seq, buf, 0);
+        }
+        if seq[ui] < 4 {
+            let k = self.ik.x[1].wrapping_sub(1);
+            bwt.prefetch(k);
+            bwt.prefetch(k.wrapping_add(self.ik.x[2]));
+            self.phase = SmemPhase::SeedFwdWait;
+            true
+        } else {
+            self.x = ui + 1;
+            self.phase = SmemPhase::SeedStart;
+            false
+        }
+    }
+
+    #[inline]
+    fn drive_outer(&mut self, opt: &MemOpt, bwt: &Bwt, seq: &[u8], buf: &mut SmemBuf, split_len: i32) -> bool {
+        let len = seq.len();
+        loop {
+            match self.phase {
+                SmemPhase::Pass1Start => {
+                    while self.x < len && seq[self.x] >= 4 {
+                        self.x += 1;
+                    }
+                    if self.x < len {
+                        self.in_split = false;
+                        if self.start_smem1a(bwt, seq, buf, self.x, 1) {
+                            return true;
+                        }
+                        self.on_smem_done(opt, buf);
+                        continue;
+                    }
+                    self.old_n = buf.mem.len();
+                    self.x = 0;
+                    self.phase = SmemPhase::SplitStart;
+                }
+                SmemPhase::SplitStart => {
+                    while self.x < self.old_n {
+                        let p = buf.mem[self.x];
+                        let start = (p.info >> 32) as i32;
+                        let end = p.info as u32 as i32;
+                        if end - start >= split_len && p.x[2] <= opt.split_width as u64 {
+                            self.in_split = true;
+                            let mid = ((start + end) >> 1) as usize;
+                            if seq[mid] > 3 {
+                                self.x += 1;
+                                continue;
+                            }
+                            if self.start_smem1a(bwt, seq, buf, mid, p.x[2] + 1) {
+                                return true;
+                            }
+                            self.on_smem_done(opt, buf);
+                            continue;
+                        }
+                        self.x += 1;
+                    }
+                    if opt.max_mem_intv > 0 {
+                        self.x = 0;
+                        self.phase = SmemPhase::SeedStart;
+                    } else {
+                        introsort(&mut buf.mem, |a, b| a.info < b.info);
+                        self.phase = SmemPhase::Done;
+                        return false;
+                    }
+                }
+                SmemPhase::SeedStart => {
+                    while self.x < len && seq[self.x] >= 4 {
+                        self.x += 1;
+                    }
+                    if self.x < len {
+                        bwt.set_intv(seq[self.x], &mut self.ik);
+                        self.i = (self.x + 1) as isize;
+                        if self.i as usize >= len {
+                            self.x = len;
+                            continue;
+                        }
+                        if seq[self.i as usize] < 4 {
+                            let k = self.ik.x[1].wrapping_sub(1);
+                            bwt.prefetch(k);
+                            bwt.prefetch(k.wrapping_add(self.ik.x[2]));
+                            self.phase = SmemPhase::SeedFwdWait;
+                            return true;
+                        } else {
+                            self.x = self.i as usize + 1;
+                            continue;
+                        }
+                    }
+                    introsort(&mut buf.mem, |a, b| a.info < b.info);
+                    self.phase = SmemPhase::Done;
+                    return false;
+                }
+                SmemPhase::Done => return false,
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn step(&mut self, opt: &MemOpt, bwt: &Bwt, seq: &[u8], buf: &mut SmemBuf, split_len: i32) -> bool {
+        match self.phase {
+            SmemPhase::SmemFwdWait => {
+                let ui = self.i as usize;
+                let c = 3 - seq[ui];
+                let okc = bwt.extend_fwd_one(&self.ik, c);
+                if okc.x[2] != self.ik.x[2] {
+                    buf.curr.push(self.ik);
+                    if okc.x[2] < self.min_intv {
+                        if self.finish_smem_fwd(bwt, seq, buf) {
+                            return true;
+                        }
+                        self.on_smem_done(opt, buf);
+                        return self.drive_outer(opt, bwt, seq, buf, split_len);
+                    }
+                }
+                self.ik = okc;
+                self.ik.info = (ui + 1) as u64;
+                self.i += 1;
+                if self.drive_fwd(bwt, seq, buf) {
+                    return true;
+                }
+                self.on_smem_done(opt, buf);
+                self.drive_outer(opt, bwt, seq, buf, split_len)
+            }
+            SmemPhase::SmemBwdWait => {
+                let p = buf.prev[self.pidx];
+                let c = seq[self.i as usize];
+                let (new_x0, new_x2) = bwt.extend_single(&p, c, true);
+                if new_x2 < self.min_intv {
+                    if buf.curr.is_empty() && (buf.mem1.is_empty() || ((self.i + 1) as u64) < buf.mem1[buf.mem1.len() - 1].info >> 32) {
+                        self.ik = p;
+                        self.ik.info |= ((self.i + 1) as u64) << 32;
+                        buf.mem1.push(self.ik);
+                    }
+                } else if buf.curr.is_empty() || new_x2 != buf.curr[buf.curr.len() - 1].x[2] {
+                    buf.curr.push(Intv { x: [new_x0, 0, new_x2], info: p.info });
+                }
+                self.pidx += 1;
+                if self.drive_bwd(bwt, seq, buf) {
+                    return true;
+                }
+                self.on_smem_done(opt, buf);
+                self.drive_outer(opt, bwt, seq, buf, split_len)
+            }
+            SmemPhase::SeedFwdWait => {
+                let ui = self.i as usize;
+                let c = 3 - seq[ui];
+                let okc = bwt.extend_fwd_one(&self.ik, c);
+                if okc.x[2] < opt.max_mem_intv && (ui - self.x) as i32 >= opt.min_seed_len {
+                    if okc.x[2] > 0 {
+                        let mut m = okc;
+                        m.info = ((self.x as u64) << 32) | (ui + 1) as u64;
+                        buf.mem.push(m);
+                    }
+                    self.x = ui + 1;
+                    self.phase = SmemPhase::SeedStart;
+                    return self.drive_outer(opt, bwt, seq, buf, split_len);
+                }
+                self.ik = okc;
+                self.i += 1;
+                if self.drive_seed(bwt, seq, opt, buf) {
+                    return true;
+                }
+                self.drive_outer(opt, bwt, seq, buf, split_len)
+            }
+            SmemPhase::Done => false,
+            _ => self.drive_outer(opt, bwt, seq, buf, split_len),
+        }
+    }
+}
+
+/// collect_intv for several reads with their BWT cache misses interleaved via
+/// an explicit zero-allocation lane state machine.
 pub fn collect_intv_many(opt: &MemOpt, bwt: &Bwt, seqs: &[&[u8]], bufs: &mut [SmemBuf]) {
     let _t = crate::prof::Timer::new(0);
-    let mut futs: Vec<_> = seqs.iter().zip(bufs.iter_mut()).map(|(s, b)| Box::pin(collect_intv(opt, bwt, s, b))).collect();
-    let mut pins: Vec<_> = futs.iter_mut().map(|f| f.as_mut()).collect();
-    crate::bwt::run_interleaved(&mut pins);
+    let n = seqs.len();
+    if n == 0 {
+        return;
+    }
+    let split_len = ((opt.min_seed_len as f32 * opt.split_factor) as f64 + 0.499) as i32;
+    let mut stack_lanes: [SmemLane; 32] = [const {
+        SmemLane {
+            phase: SmemPhase::Done,
+            in_split: false,
+            x: 0,
+            old_n: 0,
+            i: 0,
+            pidx: 0,
+            ik: Intv { x: [0; 3], info: 0 },
+            min_intv: 1,
+            ret: 0,
+        }
+    }; 32];
+    let mut heap_lanes: Vec<SmemLane>;
+    let lanes: &mut [SmemLane] = if n <= 32 {
+        &mut stack_lanes[..n]
+    } else {
+        heap_lanes = (0..n).map(|k| SmemLane::new(seqs[k].len(), opt.min_seed_len)).collect();
+        &mut heap_lanes[..]
+    };
+    let mut active = 0usize;
+    for k in 0..n {
+        bufs[k].mem.clear();
+        lanes[k] = SmemLane::new(seqs[k].len(), opt.min_seed_len);
+        if lanes[k].phase != SmemPhase::Done && lanes[k].drive_outer(opt, bwt, seqs[k], &mut bufs[k], split_len) {
+            active += 1;
+        }
+    }
+    while active > 0 {
+        for k in 0..n {
+            if lanes[k].phase == SmemPhase::Done {
+                continue;
+            }
+            if !lanes[k].step(opt, bwt, seqs[k], &mut bufs[k], split_len) {
+                active -= 1;
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1581,30 +1899,25 @@ pub fn align_reads(ctx: &Ctx, seqs: &[&[u8]], aux: &mut Aux) -> Vec<Vec<AlnReg>>
     let mut bufs = std::mem::take(&mut aux.smem);
     bufs.resize_with(bufs.len().max(seqs.len()), SmemBuf::default);
     let opt = ctx.opt;
-    let (go, skip): (Vec<usize>, Vec<usize>) = (0..seqs.len()).partition(|&k| seqs[k].len() as i32 >= opt.min_seed_len);
-    for &k in &skip {
-        bufs[k].mem.clear();
-    }
-    let gs: Vec<&[u8]> = go.iter().map(|&k| seqs[k]).collect();
-    {
-        // reorder scratch so that bufs[0..go.len()] belong to `go`
-        let mut tmp: Vec<SmemBuf> = go.iter().map(|&k| std::mem::take(&mut bufs[k])).collect();
-        collect_intv_many(opt, ctx.bwt, &gs, &mut tmp);
-        for (x, &k) in go.iter().enumerate() {
-            bufs[k] = std::mem::take(&mut tmp[x]);
-        }
-    }
+    collect_intv_many(opt, ctx.bwt, seqs, &mut bufs[..seqs.len()]);
     // resolve the SA lookups of the whole group in one interleaved batch
     let mut sa_in = std::mem::take(&mut aux.sa_in);
     let mut sa_out = std::mem::take(&mut aux.sa_out);
     sa_in.clear();
-    let mut bounds = Vec::with_capacity(seqs.len() + 1);
-    bounds.push(0usize);
+    let mut stack_bounds = [0usize; 33];
+    let mut heap_bounds: Vec<usize>;
+    let bounds: &mut [usize] = if seqs.len() <= 32 {
+        &mut stack_bounds[..seqs.len() + 1]
+    } else {
+        heap_bounds = vec![0usize; seqs.len() + 1];
+        &mut heap_bounds[..]
+    };
+    bounds[0] = 0;
     for (k, s) in seqs.iter().enumerate() {
         if s.len() as i32 >= opt.min_seed_len {
             push_lookups(opt, &bufs[k].mem, &mut sa_in);
         }
-        bounds.push(sa_in.len());
+        bounds[k + 1] = sa_in.len();
     }
     {
         let _t = crate::prof::Timer::new(1);
