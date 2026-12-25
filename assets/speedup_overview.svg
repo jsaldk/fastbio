@@ -1,439 +1,280 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="980" height="2736" viewBox="0 0 980 2736" role="img" aria-label="FastBio Peak Speedups Overview">
-  <rect x="0.5" y="0.5" width="979" height="2735" rx="12" fill="#0D1117" stroke="#30363D" stroke-width="1.2"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="1696" viewBox="0 0 980 1696" role="img" aria-label="FastBio Peak Speedups Overview">
+  <rect x="0.5" y="0.5" width="979" height="1695" rx="12" fill="#0D1117" stroke="#30363D" stroke-width="1.2"/>
   <text x="24" y="31" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="18" font-weight="800" fill="#F8FAFC">FastBio Peak Speedups vs Upstream Tools (Log Scale)</text>
-  <text x="24" y="50" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#94A3B8">Head-to-head parity benchmarks across all 101 native Rust / C SIMD / CUDA drop-in tools</text>
+  <text x="24" y="50" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#94A3B8">Head-to-head benchmarks for 61 featured native tools</text>
   <rect x="745" y="18" width="12" height="12" rx="3" fill="#FB923C"/>
   <text x="762" y="28.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#FDBA74">GPU (CUDA)</text>
   <rect x="855" y="18" width="12" height="12" rx="3" fill="#4ADE80"/>
   <text x="872" y="28.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#86EFAC">CPU (SIMD)</text>
-  <line x1="175.0" y1="62" x2="175.0" y2="2698" stroke="#21262D" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="175.0" y="2716" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#8B949E">1×</text>
-  <line x1="344.4" y1="62" x2="344.4" y2="2698" stroke="#21262D" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="344.4" y="2716" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#8B949E">10×</text>
-  <line x1="513.8" y1="62" x2="513.8" y2="2698" stroke="#21262D" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="513.8" y="2716" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#8B949E">100×</text>
-  <line x1="683.2" y1="62" x2="683.2" y2="2698" stroke="#21262D" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="683.2" y="2716" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#8B949E">1,000×</text>
-  <line x1="801.6" y1="62" x2="801.6" y2="2698" stroke="#21262D" stroke-width="1" stroke-dasharray="3,3"/>
-  <text x="801.6" y="2716" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#8B949E">5,000×</text>
+  <line x1="175.0" y1="62" x2="175.0" y2="1658" stroke="#21262D" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="175.0" y="1676" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#8B949E">1×</text>
+  <line x1="344.4" y1="62" x2="344.4" y2="1658" stroke="#21262D" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="344.4" y="1676" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#8B949E">10×</text>
+  <line x1="513.8" y1="62" x2="513.8" y2="1658" stroke="#21262D" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="513.8" y="1676" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#8B949E">100×</text>
+  <line x1="683.2" y1="62" x2="683.2" y2="1658" stroke="#21262D" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="683.2" y="1676" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#8B949E">1,000×</text>
+  <line x1="801.6" y1="62" x2="801.6" y2="1658" stroke="#21262D" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="801.6" y="1676" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#8B949E">5,000×</text>
   <rect x="14" y="66" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="82.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">jet2-fast</text>
-  <rect x="175" y="72.5" width="629.0" height="12" rx="3" fill="#4ADE80"/>
-  <text x="812.0" y="82.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">5,166× CPU</text>
-  <text x="163" y="108.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">fieldtools-fast</text>
-  <rect x="175" y="96" width="433.0" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="106" width="589.8" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="772.8" y="109" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">360× GPU · 3,033× CPU</text>
+  <text x="163" y="82.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">fieldtools-fast</text>
+  <rect x="175" y="70" width="433.0" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="80" width="589.8" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="772.8" y="83" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">360× GPU · 3,033× CPU</text>
+  <text x="163" y="108.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">propka-fast</text>
+  <rect x="175" y="98.5" width="504.9" height="12" rx="3" fill="#4ADE80"/>
+  <text x="687.9" y="108.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">956× CPU</text>
   <rect x="14" y="118" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="134.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">newick-utils-fast</text>
-  <rect x="175" y="124.5" width="564.7" height="12" rx="3" fill="#4ADE80"/>
-  <text x="747.7" y="134.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">2,156× CPU</text>
-  <text x="163" y="160.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">phylip-fast</text>
-  <rect x="175" y="150.5" width="542.3" height="12" rx="3" fill="#4ADE80"/>
-  <text x="725.3" y="160.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">1,590× CPU</text>
+  <text x="163" y="134.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">muscle-fast</text>
+  <rect x="175" y="122" width="488.3" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="132" width="130.6" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="671.3" y="135" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">763× GPU · 5.9× CPU</text>
+  <text x="163" y="160.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">prodigal-fast</text>
+  <rect x="175" y="148" width="420.1" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="158" width="482.1" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="665.1" y="161" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">302× GPU · 701× CPU</text>
   <rect x="14" y="170" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="186.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">propka-fast</text>
-  <rect x="175" y="176.5" width="504.9" height="12" rx="3" fill="#4ADE80"/>
-  <text x="687.9" y="186.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">956× CPU</text>
-  <text x="163" y="212.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">muscle-fast</text>
-  <rect x="175" y="200" width="488.3" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="210" width="130.6" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="671.3" y="213" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">763× GPU · 5.9× CPU</text>
+  <text x="163" y="186.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">enzymm-fast</text>
+  <rect x="175" y="174" width="477.2" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="184" width="419.6" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="660.2" y="187" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">656× GPU · 300× CPU</text>
+  <text x="163" y="212.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">trnascan-fast</text>
+  <rect x="175" y="200" width="234.1" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="210" width="461.2" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="644.2" y="213" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">24.1× GPU · 528× CPU</text>
   <rect x="14" y="222" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="238.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">prodigal-fast</text>
-  <rect x="175" y="226" width="420.1" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="236" width="482.1" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="665.1" y="239" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">302× GPU · 701× CPU</text>
-  <text x="163" y="264.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">enzymm-fast</text>
-  <rect x="175" y="252" width="477.2" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="262" width="419.6" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="660.2" y="265" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">656× GPU · 300× CPU</text>
+  <text x="163" y="238.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">psipred-fast</text>
+  <rect x="175" y="226" width="369.6" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="236" width="461.0" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="644.0" y="239" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">152× GPU · 526× CPU</text>
+  <text x="163" y="264.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">plmc-cuda</text>
+  <rect x="175" y="252" width="455.9" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="262" width="286.3" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="638.9" y="265" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">491× GPU · 49× CPU</text>
   <rect x="14" y="274" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="290.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">fastme-fast</text>
-  <rect x="175" y="280.5" width="476.7" height="12" rx="3" fill="#4ADE80"/>
-  <text x="659.7" y="290.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">652× CPU</text>
-  <text x="163" y="316.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">trnascan-fast</text>
-  <rect x="175" y="304" width="234.1" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="314" width="461.2" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="644.2" y="317" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">24.1× GPU · 528× CPU</text>
+  <text x="163" y="290.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">gemme-fast</text>
+  <rect x="175" y="278" width="356.4" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="288" width="441.7" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="624.7" y="291" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">127× GPU · 405× CPU</text>
+  <text x="163" y="316.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">fpocket-fast</text>
+  <rect x="175" y="304" width="359.2" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="314" width="439.9" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="622.9" y="317" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">132× GPU · 395× CPU</text>
   <rect x="14" y="326" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="342.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">psipred-fast</text>
-  <rect x="175" y="330" width="369.6" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="340" width="461.0" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="644.0" y="343" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">152× GPU · 526× CPU</text>
-  <text x="163" y="368.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">plmc-cuda</text>
-  <rect x="175" y="356" width="455.9" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="366" width="286.3" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="638.9" y="369" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">491× GPU · 49× CPU</text>
+  <text x="163" y="342.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">fasta3-fast</text>
+  <rect x="175" y="330" width="325.4" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="340" width="426.7" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="609.7" y="343" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">83.4× GPU · 330× CPU</text>
+  <text x="163" y="368.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">emboss-align-fast</text>
+  <rect x="175" y="356" width="372.0" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="366" width="419.6" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="602.6" y="369" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">157× GPU · 300× CPU</text>
   <rect x="14" y="378" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="394.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">fimo-fast</text>
-  <rect x="175" y="382" width="419.4" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="392" width="448.6" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="631.6" y="395" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">299× GPU · 445× CPU</text>
-  <text x="163" y="420.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">trimal-fast</text>
-  <rect x="175" y="410.5" width="442.8" height="12" rx="3" fill="#4ADE80"/>
-  <text x="625.8" y="420.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">411× CPU</text>
+  <text x="163" y="394.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">mafft-fast</text>
+  <rect x="175" y="382" width="385.6" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="392" width="122.7" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="568.6" y="395" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">189× GPU · 5.3× CPU</text>
+  <text x="163" y="420.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">hmmer-fast</text>
+  <rect x="175" y="408" width="365.1" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="418" width="374.3" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="557.3" y="421" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">143× GPU · 162× CPU</text>
   <rect x="14" y="430" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="446.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">gemme-fast</text>
-  <rect x="175" y="434" width="356.4" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="444" width="441.7" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="624.7" y="447" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">127× GPU · 405× CPU</text>
-  <text x="163" y="472.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">fpocket-fast</text>
-  <rect x="175" y="460" width="359.2" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="470" width="439.9" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="622.9" y="473" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">132× GPU · 395× CPU</text>
+  <text x="163" y="446.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">tmalign-fast</text>
+  <rect x="175" y="434" width="252.6" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="444" width="361.9" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="544.9" y="447" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">31× GPU · 137× CPU</text>
+  <text x="163" y="472.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">bedtools-fast</text>
+  <rect x="175" y="462.5" width="337.2" height="12" rx="3" fill="#4ADE80"/>
+  <text x="520.2" y="472.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">97.8× CPU</text>
   <rect x="14" y="482" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="498.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">fasta3-fast</text>
-  <rect x="175" y="486" width="325.4" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="496" width="426.7" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="609.7" y="499" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">83.4× GPU · 330× CPU</text>
-  <text x="163" y="524.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">emboss-align-fast</text>
-  <rect x="175" y="512" width="372.0" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="522" width="419.6" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="602.6" y="525" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">157× GPU · 300× CPU</text>
+  <text x="163" y="498.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">catapro-fast</text>
+  <rect x="175" y="486" width="329.7" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="496" width="296.1" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="512.7" y="499" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">88.4× GPU · 56× CPU</text>
+  <text x="163" y="524.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">fastani-fast</text>
+  <rect x="175" y="514.5" width="323.6" height="12" rx="3" fill="#4ADE80"/>
+  <text x="506.6" y="524.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">81.3× CPU</text>
   <rect x="14" y="534" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="550.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">varscan-fast</text>
-  <rect x="175" y="538" width="257.0" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="548" width="408.8" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="591.8" y="551" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">32.9× GPU · 259× CPU</text>
-  <text x="163" y="576.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">mafft-fast</text>
-  <rect x="175" y="564" width="385.6" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="574" width="122.7" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="568.6" y="577" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">189× GPU · 5.3× CPU</text>
+  <text x="163" y="550.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">usalign-fast</text>
+  <rect x="175" y="538" width="296.1" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="548" width="318.3" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="501.3" y="551" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">56× GPU · 75.7× CPU</text>
+  <text x="163" y="576.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">windowmasker-fast</text>
+  <rect x="175" y="564" width="294.0" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="574" width="317.4" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="500.4" y="577" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">54.4× GPU · 74.8× CPU</text>
   <rect x="14" y="586" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="602.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">hmmer-fast</text>
-  <rect x="175" y="590" width="365.1" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="600" width="374.3" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="557.3" y="603" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">143× GPU · 162× CPU</text>
-  <text x="163" y="628.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">grasp-fast</text>
-  <rect x="175" y="616" width="363.5" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="626" width="323.0" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="546.5" y="629" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">140× GPU · 80.7× CPU</text>
+  <text x="163" y="602.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">clustalw-fast</text>
+  <rect x="175" y="592.5" width="310.7" height="12" rx="3" fill="#4ADE80"/>
+  <text x="493.7" y="602.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">68.3× CPU</text>
+  <text x="163" y="628.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">metabat2-fast</text>
+  <rect x="175" y="616" width="305.3" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="626" width="308.0" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="491.0" y="629" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">63.4× GPU · 65.8× CPU</text>
   <rect x="14" y="638" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="654.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">tmalign-fast</text>
-  <rect x="175" y="642" width="252.6" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="652" width="361.9" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="544.9" y="655" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">31× GPU · 137× CPU</text>
-  <text x="163" y="680.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">iqtree-fast</text>
-  <rect x="175" y="668" width="347.7" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="678" width="231.3" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="530.7" y="681" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">113× GPU · 23.2× CPU</text>
+  <text x="163" y="654.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">freesasa-fast</text>
+  <rect x="175" y="644.5" width="306.2" height="12" rx="3" fill="#4ADE80"/>
+  <text x="489.2" y="654.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">64.2× CPU</text>
+  <text x="163" y="680.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">seqtk-fast</text>
+  <rect x="175" y="670.5" width="304.8" height="12" rx="3" fill="#4ADE80"/>
+  <text x="487.8" y="680.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">63× CPU</text>
   <rect x="14" y="690" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="706.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">dialignt-fast</text>
-  <rect x="175" y="694" width="259.4" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="704" width="344.1" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="527.1" y="707" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">34× GPU · 108× CPU</text>
-  <text x="163" y="732.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">bedtools-fast</text>
-  <rect x="175" y="722.5" width="337.2" height="12" rx="3" fill="#4ADE80"/>
-  <text x="520.2" y="732.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">97.8× CPU</text>
+  <text x="163" y="706.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">hbplus-fast</text>
+  <rect x="175" y="694" width="128.0" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="704" width="303.6" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="486.6" y="707" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">5.7× GPU · 62× CPU</text>
+  <text x="163" y="732.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">viennarna-fast</text>
+  <rect x="175" y="720" width="272.5" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="730" width="303.0" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="486.0" y="733" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">40.6× GPU · 61.5× CPU</text>
   <rect x="14" y="742" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="758.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">glimmer3-fast</text>
-  <rect x="175" y="748.5" width="333.1" height="12" rx="3" fill="#4ADE80"/>
-  <text x="516.1" y="758.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">92.5× CPU</text>
-  <text x="163" y="784.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">cutadapt-fast</text>
-  <rect x="175" y="774.5" width="331.2" height="12" rx="3" fill="#4ADE80"/>
-  <text x="514.2" y="784.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">90.2× CPU</text>
+  <text x="163" y="758.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">foldmason-fast</text>
+  <rect x="175" y="746" width="195.7" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="756" width="298.7" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="481.7" y="759" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">14.3× GPU · 58× CPU</text>
+  <text x="163" y="784.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">allmetal3d-fast</text>
+  <rect x="175" y="772" width="193.6" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="782" width="296.9" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="479.9" y="785" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">13.9× GPU · 56.6× CPU</text>
   <rect x="14" y="794" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="810.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">catapro-fast</text>
-  <rect x="175" y="798" width="329.7" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="808" width="296.1" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="512.7" y="811" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">88.4× GPU · 56× CPU</text>
-  <text x="163" y="836.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">trimmomatic-fast</text>
-  <rect x="175" y="826.5" width="328.5" height="12" rx="3" fill="#4ADE80"/>
-  <text x="511.5" y="836.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">86.9× CPU</text>
+  <text x="163" y="810.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">blastfmt-fast</text>
+  <rect x="175" y="800.5" width="293.0" height="12" rx="3" fill="#4ADE80"/>
+  <text x="476.0" y="810.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">53.7× CPU</text>
+  <text x="163" y="836.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">squidly-fast</text>
+  <rect x="175" y="826.5" width="292.1" height="12" rx="3" fill="#FB923C"/>
+  <text x="475.1" y="836.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#FDBA74">53× GPU</text>
   <rect x="14" y="846" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="862.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">fastani-fast</text>
-  <rect x="175" y="852.5" width="323.6" height="12" rx="3" fill="#4ADE80"/>
-  <text x="506.6" y="862.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">81.3× CPU</text>
-  <text x="163" y="888.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">usalign-fast</text>
-  <rect x="175" y="876" width="296.1" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="886" width="318.3" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="501.3" y="889" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">56× GPU · 75.7× CPU</text>
+  <text x="163" y="862.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">blastp-fast</text>
+  <rect x="175" y="850" width="291.2" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="860" width="64.4" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="474.2" y="863" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">52.4× GPU · 2.4× CPU</text>
+  <text x="163" y="888.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">blastmask-fast</text>
+  <rect x="175" y="876" width="250.7" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="886" width="289.0" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="472.0" y="889" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">30.2× GPU · 50.8× CPU</text>
   <rect x="14" y="898" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="914.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">windowmasker-fast</text>
-  <rect x="175" y="902" width="294.0" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="912" width="317.4" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="500.4" y="915" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">54.4× GPU · 74.8× CPU</text>
-  <text x="163" y="940.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">aragorn-fast</text>
-  <rect x="175" y="930.5" width="312.4" height="12" rx="3" fill="#4ADE80"/>
-  <text x="495.4" y="940.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">69.9× CPU</text>
+  <text x="163" y="914.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">dssp-fast</text>
+  <rect x="175" y="902" width="286.3" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="912" width="242.5" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="469.3" y="915" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">49× GPU · 27× CPU</text>
+  <text x="163" y="940.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">phmmer-fast</text>
+  <rect x="175" y="930.5" width="282.8" height="12" rx="3" fill="#4ADE80"/>
+  <text x="465.8" y="940.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">46.7× CPU</text>
   <rect x="14" y="950" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="966.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">clustalw-fast</text>
-  <rect x="175" y="956.5" width="310.7" height="12" rx="3" fill="#4ADE80"/>
-  <text x="493.7" y="966.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">68.3× CPU</text>
-  <text x="163" y="992.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">metabat2-fast</text>
-  <rect x="175" y="980" width="305.3" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="990" width="308.0" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="491.0" y="993" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">63.4× GPU · 65.8× CPU</text>
+  <text x="163" y="966.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">seqkit-fast</text>
+  <rect x="175" y="956.5" width="267.2" height="12" rx="3" fill="#4ADE80"/>
+  <text x="450.2" y="966.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">37.8× CPU</text>
+  <text x="163" y="992.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">gcta-fast</text>
+  <rect x="175" y="980" width="231.0" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="990" width="261.6" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="444.6" y="993" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">23.1× GPU · 35× CPU</text>
   <rect x="14" y="1002" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="1018.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">pilercr-fast</text>
-  <rect x="175" y="1006" width="207.1" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="1016" width="306.4" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="489.4" y="1019" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">16.7× GPU · 64.4× CPU</text>
-  <text x="163" y="1044.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">freesasa-fast</text>
-  <rect x="175" y="1034.5" width="306.2" height="12" rx="3" fill="#4ADE80"/>
-  <text x="489.2" y="1044.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">64.2× CPU</text>
+  <text x="163" y="1018.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">makeblastdb-fast</text>
+  <rect x="175" y="1006" width="175.7" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="1016" width="253.6" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="436.6" y="1019" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">10.9× GPU · 31.4× CPU</text>
+  <text x="163" y="1044.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">ccmpred-fast</text>
+  <rect x="175" y="1032" width="250.9" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="1042" width="217.4" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="433.9" y="1045" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">30.3× GPU · 19.2× CPU</text>
   <rect x="14" y="1054" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="1070.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">raxml-fast</text>
-  <rect x="175" y="1058" width="306.0" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="1068" width="242.7" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="489.0" y="1071" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">64× GPU · 27.1× CPU</text>
-  <text x="163" y="1096.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">seqtk-fast</text>
-  <rect x="175" y="1086.5" width="304.8" height="12" rx="3" fill="#4ADE80"/>
-  <text x="487.8" y="1096.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">63× CPU</text>
+  <text x="163" y="1070.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">hmmbuild-fast</text>
+  <rect x="175" y="1058" width="113.9" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="1068" width="250.0" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="433.0" y="1071" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">4.7× GPU · 29.9× CPU</text>
+  <text x="163" y="1096.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">clustalo-fast</text>
+  <rect x="175" y="1084" width="200.2" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="1094" width="245.9" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="428.9" y="1097" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">15.2× GPU · 28.3× CPU</text>
   <rect x="14" y="1106" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="1122.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">vsearch-fast</text>
-  <rect x="175" y="1112.5" width="304.6" height="12" rx="3" fill="#4ADE80"/>
-  <text x="487.6" y="1122.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">62.8× CPU</text>
-  <text x="163" y="1148.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">hbplus-fast</text>
-  <rect x="175" y="1136" width="128.0" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="1146" width="303.6" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="486.6" y="1149" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">5.7× GPU · 62× CPU</text>
+  <text x="163" y="1122.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">kaiju-fast</text>
+  <rect x="175" y="1112.5" width="236.5" height="12" rx="3" fill="#4ADE80"/>
+  <text x="419.5" y="1122.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">24.9× CPU</text>
+  <text x="163" y="1148.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">foldseek-fast</text>
+  <rect x="175" y="1136" width="233.5" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="1146" width="185.8" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="416.5" y="1149" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">23.9× GPU · 12.5× CPU</text>
   <rect x="14" y="1158" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="1174.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">viennarna-fast</text>
-  <rect x="175" y="1162" width="272.5" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="1172" width="303.0" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="486.0" y="1175" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">40.6× GPU · 61.5× CPU</text>
-  <text x="163" y="1200.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">barrnap-fast</text>
-  <rect x="175" y="1190.5" width="298.8" height="12" rx="3" fill="#4ADE80"/>
-  <text x="481.8" y="1200.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">58.1× CPU</text>
+  <text x="163" y="1174.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">blastn-fast</text>
+  <rect x="175" y="1162" width="225.4" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="1172" width="134.2" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="408.4" y="1175" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">21.4× GPU · 6.2× CPU</text>
+  <text x="163" y="1200.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">mmseqs-fast</text>
+  <rect x="175" y="1188" width="223.6" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="1198" width="167.9" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="406.6" y="1201" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">20.9× GPU · 9.8× CPU</text>
   <rect x="14" y="1210" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="1226.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">foldmason-fast</text>
-  <rect x="175" y="1214" width="195.7" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="1224" width="298.7" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="481.7" y="1227" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">14.3× GPU · 58× CPU</text>
-  <text x="163" y="1252.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">allmetal3d-fast</text>
-  <rect x="175" y="1240" width="193.6" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="1250" width="296.9" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="479.9" y="1253" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">13.9× GPU · 56.6× CPU</text>
+  <text x="163" y="1226.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">rpsblast-fast</text>
+  <rect x="175" y="1214" width="165.6" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="1224" width="203.0" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="386.0" y="1227" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">9.5× GPU · 15.8× CPU</text>
+  <text x="163" y="1252.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">nhmmer-fast</text>
+  <rect x="175" y="1240" width="202.1" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="1250" width="173.7" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="385.1" y="1253" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">15.6× GPU · 10.6× CPU</text>
   <rect x="14" y="1262" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="1278.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">squidly-fast</text>
-  <rect x="175" y="1268.5" width="292.1" height="12" rx="3" fill="#FB923C"/>
-  <text x="475.1" y="1278.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#FDBA74">53× GPU</text>
-  <text x="163" y="1304.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">blastp-fast</text>
-  <rect x="175" y="1292" width="291.2" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="1302" width="64.4" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="474.2" y="1305" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">52.4× GPU · 2.4× CPU</text>
+  <text x="163" y="1278.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">diamond-fast</text>
+  <rect x="175" y="1266" width="201.2" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="1276" width="102.0" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="384.2" y="1279" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">15.4× GPU · 4.0× CPU</text>
+  <text x="163" y="1304.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">deltablast-fast</text>
+  <rect x="175" y="1292" width="78.3" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="1302" width="194.7" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="377.7" y="1305" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">2.9× GPU · 14.1× CPU</text>
   <rect x="14" y="1314" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="1330.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">pear-fast</text>
-  <rect x="175" y="1318" width="289.3" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="1328" width="250.9" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="472.3" y="1331" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">51× GPU · 30.3× CPU</text>
-  <text x="163" y="1356.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">blastmask-fast</text>
-  <rect x="175" y="1344" width="250.7" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="1354" width="289.0" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="472.0" y="1357" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">30.2× GPU · 50.8× CPU</text>
+  <text x="163" y="1330.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">mash-fast</text>
+  <rect x="175" y="1320.5" width="193.1" height="12" rx="3" fill="#4ADE80"/>
+  <text x="376.1" y="1330.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">13.8× CPU</text>
+  <text x="163" y="1356.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">kraken2-fast</text>
+  <rect x="175" y="1344" width="160.0" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="1354" width="177.1" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="360.1" y="1357" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">8.8× GPU · 11.1× CPU</text>
   <rect x="14" y="1366" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="1382.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">dssp-fast</text>
-  <rect x="175" y="1370" width="286.3" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="1380" width="242.5" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="469.3" y="1383" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">49× GPU · 27× CPU</text>
-  <text x="163" y="1408.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">kmc-fast</text>
-  <rect x="175" y="1396" width="162.5" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="1406" width="276.0" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="459.0" y="1409" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">9.1× GPU · 42.6× CPU</text>
+  <text x="163" y="1382.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">infernal-fast</text>
+  <rect x="175" y="1372.5" width="169.4" height="12" rx="3" fill="#4ADE80"/>
+  <text x="352.4" y="1382.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">10× CPU</text>
+  <text x="163" y="1408.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">tblastx-fast</text>
+  <rect x="175" y="1396" width="164.8" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="1406" width="87.8" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="347.8" y="1409" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">9.4× GPU · 3.3× CPU</text>
   <rect x="14" y="1418" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="1434.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">cdbfasta-fast</text>
-  <rect x="175" y="1422" width="94.2" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="1432" width="272.5" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="455.5" y="1435" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">3.6× GPU · 40.6× CPU</text>
-  <text x="163" y="1460.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">minced-fast</text>
-  <rect x="175" y="1448" width="175.1" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="1458" width="268.6" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="451.6" y="1461" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">10.8× GPU · 38.5× CPU</text>
+  <text x="163" y="1434.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">jackhmmer-fast</text>
+  <rect x="175" y="1422" width="162.5" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="1432" width="142.1" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="345.5" y="1435" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">9.1× GPU · 6.9× CPU</text>
+  <text x="163" y="1460.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">cdhit-fast</text>
+  <rect x="175" y="1448" width="149.2" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="1458" width="105.6" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="332.2" y="1461" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">7.6× GPU · 4.2× CPU</text>
   <rect x="14" y="1470" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="1486.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">seqkit-fast</text>
-  <rect x="175" y="1476.5" width="267.2" height="12" rx="3" fill="#4ADE80"/>
-  <text x="450.2" y="1486.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">37.8× CPU</text>
-  <text x="163" y="1512.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">bedops-fast</text>
-  <rect x="175" y="1502.5" width="265.0" height="12" rx="3" fill="#4ADE80"/>
-  <text x="448.0" y="1512.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">36.7× CPU</text>
+  <text x="163" y="1486.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">tblastn-fast</text>
+  <rect x="175" y="1474" width="143.2" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="1484" width="110.7" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="326.2" y="1487" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">7.0× GPU · 4.5× CPU</text>
+  <text x="163" y="1512.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">famsa-fast</text>
+  <rect x="175" y="1500" width="142.0" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="1510" width="112.3" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="325.0" y="1513" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">6.9× GPU · 4.6× CPU</text>
   <rect x="14" y="1522" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="1538.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">star-fast</text>
-  <rect x="175" y="1526" width="220.0" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="1536" width="259.9" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="442.9" y="1539" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">19.9× GPU · 34.2× CPU</text>
-  <text x="163" y="1564.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">fastqc-fast</text>
-  <rect x="175" y="1554.5" width="258.1" height="12" rx="3" fill="#4ADE80"/>
-  <text x="441.1" y="1564.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">33.4× CPU</text>
+  <text x="163" y="1538.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">hhsuite-fast</text>
+  <rect x="175" y="1526" width="103.8" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="1536" width="136.6" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="319.6" y="1539" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">4.1× GPU · 6.4× CPU</text>
+  <text x="163" y="1564.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">ufasta-fast</text>
+  <rect x="175" y="1554.5" width="134.2" height="12" rx="3" fill="#4ADE80"/>
+  <text x="317.2" y="1564.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">6.2× CPU</text>
   <rect x="14" y="1574" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="1590.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">picard-fast</text>
-  <rect x="175" y="1580.5" width="257.9" height="12" rx="3" fill="#4ADE80"/>
-  <text x="440.9" y="1590.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">33.3× CPU</text>
-  <text x="163" y="1616.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">makeblastdb-fast</text>
-  <rect x="175" y="1604" width="175.7" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="1614" width="253.6" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="436.6" y="1617" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">10.9× GPU · 31.4× CPU</text>
+  <text x="163" y="1590.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">fasttree-fast</text>
+  <rect x="175" y="1578" width="84.6" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="1588" width="103.8" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="286.8" y="1591" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">3.2× GPU · 4.1× CPU</text>
+  <text x="163" y="1616.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">psiblast-fast</text>
+  <rect x="175" y="1604" width="70.3" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="1614" width="94.2" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="277.2" y="1617" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">2.6× GPU · 3.6× CPU</text>
   <rect x="14" y="1626" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="1642.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">ccmpred-fast</text>
-  <rect x="175" y="1630" width="250.9" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="1640" width="217.4" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="433.9" y="1643" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">30.3× GPU · 19.2× CPU</text>
-  <text x="163" y="1668.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">blastfmt-fast</text>
-  <rect x="175" y="1658.5" width="249.0" height="12" rx="3" fill="#4ADE80"/>
-  <text x="432.0" y="1668.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">29.5× CPU</text>
-  <rect x="14" y="1678" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="1694.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">clustalo-fast</text>
-  <rect x="175" y="1682" width="200.2" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="1692" width="245.9" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="428.9" y="1695" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">15.2× GPU · 28.3× CPU</text>
-  <text x="163" y="1720.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">kaiju-fast</text>
-  <rect x="175" y="1710.5" width="236.5" height="12" rx="3" fill="#4ADE80"/>
-  <text x="419.5" y="1720.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">24.9× CPU</text>
-  <rect x="14" y="1730" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="1746.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">foldseek-fast</text>
-  <rect x="175" y="1734" width="233.5" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="1744" width="185.8" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="416.5" y="1747" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">23.9× GPU · 12.5× CPU</text>
-  <text x="163" y="1772.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">jellyfish-fast</text>
-  <rect x="175" y="1760" width="229.7" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="1770" width="175.7" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="412.7" y="1773" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">22.7× GPU · 10.9× CPU</text>
-  <rect x="14" y="1782" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="1798.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">blastn-fast</text>
-  <rect x="175" y="1786" width="225.4" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="1796" width="134.2" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="408.4" y="1799" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">21.4× GPU · 6.2× CPU</text>
-  <text x="163" y="1824.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">bowtie1-fast</text>
-  <rect x="175" y="1812" width="224.0" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="1822" width="121.3" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="407.0" y="1825" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">21× GPU · 5.2× CPU</text>
-  <rect x="14" y="1834" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="1850.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">mmseqs-fast</text>
-  <rect x="175" y="1838" width="223.6" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="1848" width="167.9" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="406.6" y="1851" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">20.9× GPU · 9.8× CPU</text>
-  <text x="163" y="1876.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">mummer-fast</text>
-  <rect x="175" y="1866.5" width="215.4" height="12" rx="3" fill="#4ADE80"/>
-  <text x="398.4" y="1876.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">18.7× CPU</text>
-  <rect x="14" y="1886" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="1902.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">fastp-fast</text>
-  <rect x="175" y="1892.5" width="214.3" height="12" rx="3" fill="#4ADE80"/>
-  <text x="397.3" y="1902.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">18.4× CPU</text>
-  <text x="163" y="1928.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">bcftools-fast</text>
-  <rect x="175" y="1918.5" width="213.9" height="12" rx="3" fill="#4ADE80"/>
-  <text x="396.9" y="1928.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">18.3× CPU</text>
-  <rect x="14" y="1938" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="1954.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">mcl-fast</text>
-  <rect x="175" y="1944.5" width="205.3" height="12" rx="3" fill="#4ADE80"/>
-  <text x="388.3" y="1954.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">16.3× CPU</text>
-  <text x="163" y="1980.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">samtools-fast</text>
-  <rect x="175" y="1970.5" width="203.5" height="12" rx="3" fill="#4ADE80"/>
-  <text x="386.5" y="1980.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">15.9× CPU</text>
-  <rect x="14" y="1990" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="2006.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">rpsblast-fast</text>
-  <rect x="175" y="1994" width="165.6" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="2004" width="203.0" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="386.0" y="2007" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">9.5× GPU · 15.8× CPU</text>
-  <text x="163" y="2032.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">nhmmer-fast</text>
-  <rect x="175" y="2020" width="202.1" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="2030" width="173.7" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="385.1" y="2033" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">15.6× GPU · 10.6× CPU</text>
-  <rect x="14" y="2042" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="2058.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">diamond-fast</text>
-  <rect x="175" y="2046" width="201.2" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="2056" width="102.0" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="384.2" y="2059" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">15.4× GPU · 4.0× CPU</text>
-  <text x="163" y="2084.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">deltablast-fast</text>
-  <rect x="175" y="2072" width="78.3" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="2082" width="194.7" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="377.7" y="2085" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">2.9× GPU · 14.1× CPU</text>
-  <rect x="14" y="2094" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="2110.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">mash-fast</text>
-  <rect x="175" y="2100.5" width="193.1" height="12" rx="3" fill="#4ADE80"/>
-  <text x="376.1" y="2110.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">13.8× CPU</text>
-  <text x="163" y="2136.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">bbmerge-fast</text>
-  <rect x="175" y="2126.5" width="189.3" height="12" rx="3" fill="#4ADE80"/>
-  <text x="372.3" y="2136.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">13.1× CPU</text>
-  <rect x="14" y="2146" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="2162.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">bowtie2-fast</text>
-  <rect x="175" y="2152.5" width="178.4" height="12" rx="3" fill="#4ADE80"/>
-  <text x="361.4" y="2162.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">11.3× CPU</text>
-  <text x="163" y="2188.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">kraken2-fast</text>
-  <rect x="175" y="2176" width="160.0" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="2186" width="177.1" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="360.1" y="2189" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">8.8× GPU · 11.1× CPU</text>
-  <rect x="14" y="2198" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="2214.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">soapdenovo2-fast</text>
-  <rect x="175" y="2202" width="105.6" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="2212" width="172.3" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="355.3" y="2215" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">4.2× GPU · 10.4× CPU</text>
-  <text x="163" y="2240.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">infernal-fast</text>
-  <rect x="175" y="2230.5" width="169.4" height="12" rx="3" fill="#4ADE80"/>
-  <text x="352.4" y="2240.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">10× CPU</text>
-  <rect x="14" y="2250" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="2266.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">kallisto-fast</text>
-  <rect x="175" y="2256.5" width="168.7" height="12" rx="3" fill="#4ADE80"/>
-  <text x="351.7" y="2266.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">9.9× CPU</text>
-  <text x="163" y="2292.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">tblastx-fast</text>
-  <rect x="175" y="2280" width="164.8" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="2290" width="87.8" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="347.8" y="2293" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">9.4× GPU · 3.3× CPU</text>
-  <rect x="14" y="2302" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="2318.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">jackhmmer-fast</text>
-  <rect x="175" y="2306" width="162.5" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="2316" width="142.1" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="345.5" y="2319" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">9.1× GPU · 6.9× CPU</text>
-  <text x="163" y="2344.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">msms-fast</text>
-  <rect x="175" y="2332" width="100.1" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="2342" width="160.8" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="343.8" y="2345" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">3.9× GPU · 8.9× CPU</text>
-  <rect x="14" y="2354" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="2370.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">minimap2-fast</text>
-  <rect x="175" y="2358" width="160.0" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="2368" width="51.0" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="343.0" y="2371" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">8.8× GPU · 2.0× CPU</text>
-  <text x="163" y="2396.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">cdhit-fast</text>
-  <rect x="175" y="2384" width="149.2" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="2394" width="105.6" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="332.2" y="2397" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">7.6× GPU · 4.2× CPU</text>
-  <rect x="14" y="2406" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="2422.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">tblastn-fast</text>
-  <rect x="175" y="2410" width="143.2" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="2420" width="110.7" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="326.2" y="2423" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">7.0× GPU · 4.5× CPU</text>
-  <text x="163" y="2448.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">famsa-fast</text>
-  <rect x="175" y="2436" width="142.0" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="2446" width="112.3" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="325.0" y="2449" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">6.9× GPU · 4.6× CPU</text>
-  <rect x="14" y="2458" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="2474.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">hhsuite-fast</text>
-  <rect x="175" y="2462" width="103.8" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="2472" width="136.6" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="319.6" y="2475" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">4.1× GPU · 6.4× CPU</text>
-  <text x="163" y="2500.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">idba-fast</text>
-  <rect x="175" y="2488" width="90.0" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="2498" width="136.6" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="319.6" y="2501" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">3.4× GPU · 6.4× CPU</text>
-  <rect x="14" y="2510" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="2526.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">bbduk-fast</text>
-  <rect x="175" y="2516.5" width="121.3" height="12" rx="3" fill="#4ADE80"/>
-  <text x="304.3" y="2526.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#86EFAC">5.2× CPU</text>
-  <text x="163" y="2552.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">fasttree-fast</text>
-  <rect x="175" y="2540" width="84.6" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="2550" width="103.8" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="286.8" y="2553" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">3.2× GPU · 4.1× CPU</text>
-  <rect x="14" y="2562" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="2578.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">psiblast-fast</text>
-  <rect x="175" y="2566" width="70.3" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="2576" width="94.2" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="277.2" y="2579" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">2.6× GPU · 3.6× CPU</text>
-  <text x="163" y="2604.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">velvet-fast</text>
-  <rect x="175" y="2592" width="64.4" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="2602" width="75.7" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="258.7" y="2605" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">2.4× GPU · 2.8× CPU</text>
-  <rect x="14" y="2614" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="2630.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">lolalign-fast</text>
-  <rect x="175" y="2618" width="73.1" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="2628" width="70.3" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="256.1" y="2631" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">2.7× GPU · 2.6× CPU</text>
-  <text x="163" y="2656.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">bwamem-fast</text>
-  <rect x="175" y="2644" width="61.3" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="2654" width="73.1" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="256.1" y="2657" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">2.3× GPU · 2.7× CPU</text>
-  <rect x="14" y="2666" width="952" height="26" rx="4" fill="#161B22" opacity="0.65"/>
-  <text x="163" y="2682.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">gffread-fast</text>
-  <rect x="175" y="2670" width="51.0" height="8.5" rx="2.5" fill="#FB923C"/>
-  <rect x="175" y="2680" width="73.1" height="8.5" rx="2.5" fill="#4ADE80"/>
-  <text x="256.1" y="2683" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">2.0× GPU · 2.7× CPU</text>
+  <text x="163" y="1642.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#E6EDF3">lolalign-fast</text>
+  <rect x="175" y="1630" width="73.1" height="8.5" rx="2.5" fill="#FB923C"/>
+  <rect x="175" y="1640" width="70.3" height="8.5" rx="2.5" fill="#4ADE80"/>
+  <text x="256.1" y="1643" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="800" fill="#F8FAFC">2.7× GPU · 2.6× CPU</text>
 </svg>
