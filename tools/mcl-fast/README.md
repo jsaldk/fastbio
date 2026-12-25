@@ -35,6 +35,27 @@ prot100k_3M (100k / 3.0M)    2.0  16     3    16.3x   20.418 s -> 1.254 s       
 
 Small graphs (`<= 5k` nodes) see lower speedups (`1.4x–6.1x`) because process startup and I/O dominate sub-second wall time; speedups grow steadily to `9.0x–16.3x` on realistic `20k–100k` protein networks.
 
+### v0.1.0 -> v0.2.0 (matched threads, AMD EPYC 7452, AVX2 path)
+
+`v0.2.0` converts all AVX-512/AVX2 accumulator loads/stores to unaligned intrinsics, hoists per-iteration bucketing/singleton scratch buffers, eliminates chunk column-ID copies, parallelizes singleton handling and final row-ascending CSC sorting, adds an inline short-column inflate+normalize fast path (skipping FFI/dispatch overhead), and uses an 8-byte unrolled avalanched hash for `--abc` interning.
+
+```text
+Cohort (nodes / edges)       I    te  reps  Ratio    Time v0.1.0 -> v0.2.0 (median)   RAM v0.1.0 -> v0.2.0 (MB)  Parity
+---------------------------  ---  --  ----  -------  -------------------------------  -------------------------  ------
+prot5k (5k / 55k)            2.0   1     3   1.50x   0.240 s -> 0.160 s                 9.6 ->   9.5             exact
+prot5k (5k / 55k)            2.0   8     3   1.00x   0.060 s -> 0.060 s                12.1 ->  12.8             exact
+prot5k (5k / 55k)            2.0  16     3   0.50x   0.030 s -> 0.060 s                14.3 ->  15.4             exact
+prot20k (20k / 206k)         2.0   1     3   0.96x   0.260 s -> 0.270 s                14.0 ->  14.0             exact
+prot20k (20k / 206k)         2.0   8     3   1.00x   0.070 s -> 0.070 s                22.7 ->  22.6             exact
+prot20k (20k / 206k)         2.0  16     3   1.00x   0.060 s -> 0.060 s                26.2 ->  25.7             exact
+prot50k (50k / 511k)         2.0   1     3   0.98x   1.950 s -> 1.990 s               125.9 -> 124.6             exact
+prot50k (50k / 511k)         2.0   8     3   0.95x   0.390 s -> 0.410 s               155.5 -> 158.1             exact
+prot50k (50k / 511k)         2.0  16     3   1.14x   0.320 s -> 0.280 s               176.9 -> 180.3             exact
+prot50k_dense (50k / 624k)   2.0   1     3   1.00x   2.490 s -> 2.490 s               143.6 -> 146.3             exact
+prot50k_dense (50k / 624k)   2.0   8     3   1.02x   0.530 s -> 0.520 s               173.5 -> 174.0             exact
+prot50k_dense (50k / 624k)   2.0  16     3   1.06x   0.350 s -> 0.330 s               192.4 -> 191.8             exact
+```
+
 ### Why it is faster
 
 1. **Community-grouped 8-wide (AVX2) / 16-wide (AVX-512) SIMD SpGEMM:** in dense middle iterations, non-singleton columns are bucketed in `O(N)` by their dominant neighbor so 8 (or 16) columns from the same protein family share a union neighbor list. Each shared neighbor column `M[:, r]` is read once and accumulated across all 8 or 16 columns simultaneously with 32/64-byte aligned `vfmadd231ps` instructions and branchless `vptest` first-touch tracking.

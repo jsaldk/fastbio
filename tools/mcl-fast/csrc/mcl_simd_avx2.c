@@ -77,7 +77,23 @@ size_t mcl_scatter_init_f32_avx2(
     float a)
 {
     size_t nt = 0;
-    for (size_t k = 0; k < len; k++) {
+    size_t k = 0;
+    for (; k + 4 <= len; k += 4) {
+        if (k + 16 < len) {
+            _mm_prefetch((const char *)&acc[rows[k + 12]], _MM_HINT_T0);
+            _mm_prefetch((const char *)&acc[rows[k + 14]], _MM_HINT_T0);
+        }
+        uint32_t i0 = rows[k], i1 = rows[k + 1], i2 = rows[k + 2], i3 = rows[k + 3];
+        float p0 = a * vals[k];
+        float p1 = a * vals[k + 1];
+        float p2 = a * vals[k + 2];
+        float p3 = a * vals[k + 3];
+        acc[i0] = p0; touched[nt] = i0; nt += (size_t)(p0 > 0.0f);
+        acc[i1] = p1; touched[nt] = i1; nt += (size_t)(p1 > 0.0f);
+        acc[i2] = p2; touched[nt] = i2; nt += (size_t)(p2 > 0.0f);
+        acc[i3] = p3; touched[nt] = i3; nt += (size_t)(p3 > 0.0f);
+    }
+    for (; k < len; k++) {
         uint32_t idx = rows[k];
         float p = a * vals[k];
         acc[idx] = p;
@@ -126,7 +142,7 @@ void mcl_scatter_add_f32_avx2(
 }
 
 /* 8-column grouped AVX2+FMA scatter kernel:
- * Computes 8 columns simultaneously with 32-byte aligned contiguous YMM FMAs
+ * Computes 8 columns simultaneously with unaligned contiguous YMM FMAs
  * and single-cycle branchless _mm256_testz_ps first-touch tracking. */
 void mcl_scatter_group8_f32_avx2(
     float * restrict acc8,
@@ -150,10 +166,10 @@ void mcl_scatter_group8_f32_avx2(
                 _mm_prefetch((const char *)(acc8 + ((size_t)rows[k + 15] << 3)), _MM_HINT_T0);
             }
             uint32_t i0 = rows[k], i1 = rows[k + 1], i2 = rows[k + 2], i3 = rows[k + 3];
-            _mm256_store_ps(acc8 + ((size_t)i0 << 3), _mm256_mul_ps(va, _mm256_broadcast_ss(vals + k)));
-            _mm256_store_ps(acc8 + ((size_t)i1 << 3), _mm256_mul_ps(va, _mm256_broadcast_ss(vals + k + 1)));
-            _mm256_store_ps(acc8 + ((size_t)i2 << 3), _mm256_mul_ps(va, _mm256_broadcast_ss(vals + k + 2)));
-            _mm256_store_ps(acc8 + ((size_t)i3 << 3), _mm256_mul_ps(va, _mm256_broadcast_ss(vals + k + 3)));
+            _mm256_storeu_ps(acc8 + ((size_t)i0 << 3), _mm256_mul_ps(va, _mm256_broadcast_ss(vals + k)));
+            _mm256_storeu_ps(acc8 + ((size_t)i1 << 3), _mm256_mul_ps(va, _mm256_broadcast_ss(vals + k + 1)));
+            _mm256_storeu_ps(acc8 + ((size_t)i2 << 3), _mm256_mul_ps(va, _mm256_broadcast_ss(vals + k + 2)));
+            _mm256_storeu_ps(acc8 + ((size_t)i3 << 3), _mm256_mul_ps(va, _mm256_broadcast_ss(vals + k + 3)));
             touched[k] = i0;
             touched[k + 1] = i1;
             touched[k + 2] = i2;
@@ -161,7 +177,7 @@ void mcl_scatter_group8_f32_avx2(
         }
         for (; k < len; k++) {
             uint32_t idx = rows[k];
-            _mm256_store_ps(acc8 + ((size_t)idx << 3), _mm256_mul_ps(va, _mm256_broadcast_ss(vals + k)));
+            _mm256_storeu_ps(acc8 + ((size_t)idx << 3), _mm256_mul_ps(va, _mm256_broadcast_ss(vals + k)));
             touched[k] = idx;
         }
         *n_touched = len;
@@ -182,10 +198,10 @@ void mcl_scatter_group8_f32_avx2(
         float *d2 = acc8 + ((size_t)i2 << 3);
         float *d3 = acc8 + ((size_t)i3 << 3);
 
-        __m256 c0 = _mm256_load_ps(d0);
-        __m256 c1 = _mm256_load_ps(d1);
-        __m256 c2 = _mm256_load_ps(d2);
-        __m256 c3 = _mm256_load_ps(d3);
+        __m256 c0 = _mm256_loadu_ps(d0);
+        __m256 c1 = _mm256_loadu_ps(d1);
+        __m256 c2 = _mm256_loadu_ps(d2);
+        __m256 c3 = _mm256_loadu_ps(d3);
 
         __m256i ci0 = _mm256_castps_si256(c0);
         __m256i ci1 = _mm256_castps_si256(c1);
@@ -202,10 +218,10 @@ void mcl_scatter_group8_f32_avx2(
         __m256 b2 = _mm256_broadcast_ss(vals + k + 2);
         __m256 b3 = _mm256_broadcast_ss(vals + k + 3);
 
-        _mm256_store_ps(d0, _mm256_fmadd_ps(va, b0, c0));
-        _mm256_store_ps(d1, _mm256_fmadd_ps(va, b1, c1));
-        _mm256_store_ps(d2, _mm256_fmadd_ps(va, b2, c2));
-        _mm256_store_ps(d3, _mm256_fmadd_ps(va, b3, c3));
+        _mm256_storeu_ps(d0, _mm256_fmadd_ps(va, b0, c0));
+        _mm256_storeu_ps(d1, _mm256_fmadd_ps(va, b1, c1));
+        _mm256_storeu_ps(d2, _mm256_fmadd_ps(va, b2, c2));
+        _mm256_storeu_ps(d3, _mm256_fmadd_ps(va, b3, c3));
 
         touched[nt] = i0; nt += (size_t)z0;
         touched[nt] = i1; nt += (size_t)z1;
@@ -215,11 +231,11 @@ void mcl_scatter_group8_f32_avx2(
     for (; k < len; k++) {
         uint32_t idx = rows[k];
         float *dst = acc8 + ((size_t)idx << 3);
-        __m256 cur = _mm256_load_ps(dst);
+        __m256 cur = _mm256_loadu_ps(dst);
         __m256i ci = _mm256_castps_si256(cur);
         int z = _mm256_testz_si256(ci, ci);
         __m256 vb = _mm256_broadcast_ss(vals + k);
-        _mm256_store_ps(dst, _mm256_fmadd_ps(va, vb, cur));
+        _mm256_storeu_ps(dst, _mm256_fmadd_ps(va, vb, cur));
         touched[nt] = idx;
         nt += (size_t)z;
     }
@@ -317,10 +333,10 @@ void mcl_extract_zero_group8_f32_avx2(
         }
         uint32_t idx = touched[t];
         const float *src = acc8 + ((size_t)idx << 3);
-        __m256 v = _mm256_load_ps(src);
+        __m256 v = _mm256_loadu_ps(src);
         int m_ge = _mm256_movemask_ps(_mm256_cmp_ps(v, vthresh, _CMP_GE_OQ));
         if (m_ge) {
-            _mm256_store_ps(tmp, v);
+            _mm256_storeu_ps(tmp, v);
             while (m_ge) {
                 int l = __builtin_ctz((unsigned int)m_ge);
                 m_ge &= m_ge - 1;
@@ -342,20 +358,36 @@ void mcl_extract_zero_group8_f32_avx2(
 
     /* Pass 2: fast vector zero when no lane needs recovery (common case); otherwise recover. */
     if (need_rec == 0) {
-        for (size_t t = 0; t < m; t++) {
-            _mm256_store_ps(acc8 + ((size_t)touched[t] << 3), vzero);
+        size_t t = 0;
+        for (; t + 4 <= m; t += 4) {
+            if (t + 16 < m) {
+                _mm_prefetch((const char *)(acc8 + ((size_t)touched[t + 12] << 3)), _MM_HINT_T0);
+                _mm_prefetch((const char *)(acc8 + ((size_t)touched[t + 13] << 3)), _MM_HINT_T0);
+                _mm_prefetch((const char *)(acc8 + ((size_t)touched[t + 14] << 3)), _MM_HINT_T0);
+                _mm_prefetch((const char *)(acc8 + ((size_t)touched[t + 15] << 3)), _MM_HINT_T0);
+            }
+            _mm256_storeu_ps(acc8 + ((size_t)touched[t] << 3), vzero);
+            _mm256_storeu_ps(acc8 + ((size_t)touched[t + 1] << 3), vzero);
+            _mm256_storeu_ps(acc8 + ((size_t)touched[t + 2] << 3), vzero);
+            _mm256_storeu_ps(acc8 + ((size_t)touched[t + 3] << 3), vzero);
+        }
+        for (; t < m; t++) {
+            _mm256_storeu_ps(acc8 + ((size_t)touched[t] << 3), vzero);
         }
     } else {
         for (size_t t = 0; t < m; t++) {
+            if (t + 8 < m) {
+                _mm_prefetch((const char *)(acc8 + ((size_t)touched[t + 8] << 3)), _MM_HINT_T0);
+            }
             uint32_t idx = touched[t];
             float *src = acc8 + ((size_t)idx << 3);
-            __m256 v = _mm256_load_ps(src);
-            _mm256_store_ps(src, vzero);
+            __m256 v = _mm256_loadu_ps(src);
+            _mm256_storeu_ps(src, vzero);
             int m_ge = _mm256_movemask_ps(_mm256_cmp_ps(v, vthresh, _CMP_GE_OQ));
             int m_nz = _mm256_movemask_ps(_mm256_cmp_ps(v, vzero, _CMP_GT_OQ));
             int m_lt = (m_nz & ~m_ge) & need_rec;
             if (m_lt) {
-                _mm256_store_ps(tmp, v);
+                _mm256_storeu_ps(tmp, v);
                 while (m_lt) {
                     int l = __builtin_ctz((unsigned int)m_lt);
                     m_lt &= m_lt - 1;

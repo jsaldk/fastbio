@@ -114,22 +114,22 @@ impl TransformSpec {
                     }
                 }
                 ValueOp::Gq(t) => {
-                    if !(v >= t) {
+                    if v.is_nan() || v < t {
                         return None;
                     }
                 }
                 ValueOp::Gt(t) => {
-                    if !(v > t) {
+                    if v.is_nan() || v <= t {
                         return None;
                     }
                 }
                 ValueOp::Lq(t) => {
-                    if !(v <= t) {
+                    if v.is_nan() || v > t {
                         return None;
                     }
                 }
                 ValueOp::Lt(t) => {
-                    if !(v < t) {
+                    if v.is_nan() || v >= t {
                         return None;
                     }
                 }

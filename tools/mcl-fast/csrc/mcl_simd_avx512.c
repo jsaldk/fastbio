@@ -65,7 +65,23 @@ size_t mcl_scatter_init_f32_avx512(
     float a)
 {
     size_t nt = 0;
-    for (size_t k = 0; k < len; k++) {
+    size_t k = 0;
+    for (; k + 4 <= len; k += 4) {
+        if (k + 16 < len) {
+            _mm_prefetch((const char *)&acc[rows[k + 12]], _MM_HINT_T0);
+            _mm_prefetch((const char *)&acc[rows[k + 14]], _MM_HINT_T0);
+        }
+        uint32_t i0 = rows[k], i1 = rows[k + 1], i2 = rows[k + 2], i3 = rows[k + 3];
+        float p0 = a * vals[k];
+        float p1 = a * vals[k + 1];
+        float p2 = a * vals[k + 2];
+        float p3 = a * vals[k + 3];
+        acc[i0] = p0; touched[nt] = i0; nt += (size_t)(p0 > 0.0f);
+        acc[i1] = p1; touched[nt] = i1; nt += (size_t)(p1 > 0.0f);
+        acc[i2] = p2; touched[nt] = i2; nt += (size_t)(p2 > 0.0f);
+        acc[i3] = p3; touched[nt] = i3; nt += (size_t)(p3 > 0.0f);
+    }
+    for (; k < len; k++) {
         uint32_t idx = rows[k];
         float p = a * vals[k];
         acc[idx] = p;
@@ -113,7 +129,7 @@ void mcl_scatter_add_f32_avx512(
     *n_touched = nt;
 }
 
-/* 16-column grouped AVX-512+FMA scatter kernel (64-byte aligned ZMM FMAs). */
+/* 16-column grouped AVX-512+FMA scatter kernel (unaligned ZMM loads/stores). */
 void mcl_scatter_group16_f32_avx512(
     float * restrict acc16,
     uint32_t * restrict touched,
@@ -124,7 +140,6 @@ void mcl_scatter_group16_f32_avx512(
     const float * restrict a16)
 {
     __m512 va = _mm512_loadu_ps(a16);
-    __m512i vzeroi = _mm512_setzero_si512();
     size_t nt = *n_touched;
     size_t k = 0;
 
@@ -137,10 +152,10 @@ void mcl_scatter_group16_f32_avx512(
                 _mm_prefetch((const char *)(acc16 + ((size_t)rows[k + 15] << 4)), _MM_HINT_T0);
             }
             uint32_t i0 = rows[k], i1 = rows[k + 1], i2 = rows[k + 2], i3 = rows[k + 3];
-            _mm512_store_ps(acc16 + ((size_t)i0 << 4), _mm512_mul_ps(va, _mm512_set1_ps(vals[k])));
-            _mm512_store_ps(acc16 + ((size_t)i1 << 4), _mm512_mul_ps(va, _mm512_set1_ps(vals[k + 1])));
-            _mm512_store_ps(acc16 + ((size_t)i2 << 4), _mm512_mul_ps(va, _mm512_set1_ps(vals[k + 2])));
-            _mm512_store_ps(acc16 + ((size_t)i3 << 4), _mm512_mul_ps(va, _mm512_set1_ps(vals[k + 3])));
+            _mm512_storeu_ps(acc16 + ((size_t)i0 << 4), _mm512_mul_ps(va, _mm512_set1_ps(vals[k])));
+            _mm512_storeu_ps(acc16 + ((size_t)i1 << 4), _mm512_mul_ps(va, _mm512_set1_ps(vals[k + 1])));
+            _mm512_storeu_ps(acc16 + ((size_t)i2 << 4), _mm512_mul_ps(va, _mm512_set1_ps(vals[k + 2])));
+            _mm512_storeu_ps(acc16 + ((size_t)i3 << 4), _mm512_mul_ps(va, _mm512_set1_ps(vals[k + 3])));
             touched[k] = i0;
             touched[k + 1] = i1;
             touched[k + 2] = i2;
@@ -148,7 +163,7 @@ void mcl_scatter_group16_f32_avx512(
         }
         for (; k < len; k++) {
             uint32_t idx = rows[k];
-            _mm512_store_ps(acc16 + ((size_t)idx << 4), _mm512_mul_ps(va, _mm512_set1_ps(vals[k])));
+            _mm512_storeu_ps(acc16 + ((size_t)idx << 4), _mm512_mul_ps(va, _mm512_set1_ps(vals[k])));
             touched[k] = idx;
         }
         *n_touched = len;
@@ -168,21 +183,20 @@ void mcl_scatter_group16_f32_avx512(
         float *d2 = acc16 + ((size_t)i2 << 4);
         float *d3 = acc16 + ((size_t)i3 << 4);
 
-        __m512 c0 = _mm512_load_ps(d0);
-        __m512 c1 = _mm512_load_ps(d1);
-        __m512 c2 = _mm512_load_ps(d2);
-        __m512 c3 = _mm512_load_ps(d3);
+        __m512 c0 = _mm512_loadu_ps(d0);
+        __m512 c1 = _mm512_loadu_ps(d1);
+        __m512 c2 = _mm512_loadu_ps(d2);
+        __m512 c3 = _mm512_loadu_ps(d3);
 
         size_t z0 = (_mm512_test_epi32_mask(_mm512_castps_si512(c0), _mm512_castps_si512(c0)) == 0);
         size_t z1 = (_mm512_test_epi32_mask(_mm512_castps_si512(c1), _mm512_castps_si512(c1)) == 0);
         size_t z2 = (_mm512_test_epi32_mask(_mm512_castps_si512(c2), _mm512_castps_si512(c2)) == 0);
         size_t z3 = (_mm512_test_epi32_mask(_mm512_castps_si512(c3), _mm512_castps_si512(c3)) == 0);
-        (void)vzeroi;
 
-        _mm512_store_ps(d0, _mm512_fmadd_ps(va, _mm512_set1_ps(vals[k]), c0));
-        _mm512_store_ps(d1, _mm512_fmadd_ps(va, _mm512_set1_ps(vals[k + 1]), c1));
-        _mm512_store_ps(d2, _mm512_fmadd_ps(va, _mm512_set1_ps(vals[k + 2]), c2));
-        _mm512_store_ps(d3, _mm512_fmadd_ps(va, _mm512_set1_ps(vals[k + 3]), c3));
+        _mm512_storeu_ps(d0, _mm512_fmadd_ps(va, _mm512_set1_ps(vals[k]), c0));
+        _mm512_storeu_ps(d1, _mm512_fmadd_ps(va, _mm512_set1_ps(vals[k + 1]), c1));
+        _mm512_storeu_ps(d2, _mm512_fmadd_ps(va, _mm512_set1_ps(vals[k + 2]), c2));
+        _mm512_storeu_ps(d3, _mm512_fmadd_ps(va, _mm512_set1_ps(vals[k + 3]), c3));
 
         touched[nt] = i0; nt += z0;
         touched[nt] = i1; nt += z1;
@@ -192,9 +206,9 @@ void mcl_scatter_group16_f32_avx512(
     for (; k < len; k++) {
         uint32_t idx = rows[k];
         float *dst = acc16 + ((size_t)idx << 4);
-        __m512 cur = _mm512_load_ps(dst);
+        __m512 cur = _mm512_loadu_ps(dst);
         size_t z = (_mm512_test_epi32_mask(_mm512_castps_si512(cur), _mm512_castps_si512(cur)) == 0);
-        _mm512_store_ps(dst, _mm512_fmadd_ps(va, _mm512_set1_ps(vals[k]), cur));
+        _mm512_storeu_ps(dst, _mm512_fmadd_ps(va, _mm512_set1_ps(vals[k]), cur));
         touched[nt] = idx;
         nt += z;
     }
@@ -247,10 +261,10 @@ void mcl_extract_zero_group16_f32_avx512(
         }
         uint32_t idx = touched[t];
         const float *src = acc16 + ((size_t)idx << 4);
-        __m512 v = _mm512_load_ps(src);
+        __m512 v = _mm512_loadu_ps(src);
         unsigned int m_ge = (unsigned int)_mm512_cmp_ps_mask(v, vthresh, _CMP_GE_OQ);
         if (m_ge) {
-            _mm512_store_ps(tmp, v);
+            _mm512_storeu_ps(tmp, v);
             while (m_ge) {
                 int l = __builtin_ctz(m_ge);
                 m_ge &= m_ge - 1;
@@ -271,20 +285,36 @@ void mcl_extract_zero_group16_f32_avx512(
     }
 
     if (need_rec == 0) {
-        for (size_t t = 0; t < m; t++) {
-            _mm512_store_ps(acc16 + ((size_t)touched[t] << 4), vzero);
+        size_t t = 0;
+        for (; t + 4 <= m; t += 4) {
+            if (t + 16 < m) {
+                _mm_prefetch((const char *)(acc16 + ((size_t)touched[t + 12] << 4)), _MM_HINT_T0);
+                _mm_prefetch((const char *)(acc16 + ((size_t)touched[t + 13] << 4)), _MM_HINT_T0);
+                _mm_prefetch((const char *)(acc16 + ((size_t)touched[t + 14] << 4)), _MM_HINT_T0);
+                _mm_prefetch((const char *)(acc16 + ((size_t)touched[t + 15] << 4)), _MM_HINT_T0);
+            }
+            _mm512_storeu_ps(acc16 + ((size_t)touched[t] << 4), vzero);
+            _mm512_storeu_ps(acc16 + ((size_t)touched[t + 1] << 4), vzero);
+            _mm512_storeu_ps(acc16 + ((size_t)touched[t + 2] << 4), vzero);
+            _mm512_storeu_ps(acc16 + ((size_t)touched[t + 3] << 4), vzero);
+        }
+        for (; t < m; t++) {
+            _mm512_storeu_ps(acc16 + ((size_t)touched[t] << 4), vzero);
         }
     } else {
         for (size_t t = 0; t < m; t++) {
+            if (t + 8 < m) {
+                _mm_prefetch((const char *)(acc16 + ((size_t)touched[t + 8] << 4)), _MM_HINT_T0);
+            }
             uint32_t idx = touched[t];
             float *src = acc16 + ((size_t)idx << 4);
-            __m512 v = _mm512_load_ps(src);
-            _mm512_store_ps(src, vzero);
+            __m512 v = _mm512_loadu_ps(src);
+            _mm512_storeu_ps(src, vzero);
             unsigned int m_ge = (unsigned int)_mm512_cmp_ps_mask(v, vthresh, _CMP_GE_OQ);
             unsigned int m_nz = (unsigned int)_mm512_cmp_ps_mask(v, vzero, _CMP_GT_OQ);
             unsigned int m_lt = (m_nz & ~m_ge) & need_rec;
             if (m_lt) {
-                _mm512_store_ps(tmp, v);
+                _mm512_storeu_ps(tmp, v);
                 while (m_lt) {
                     int l = __builtin_ctz(m_lt);
                     m_lt &= m_lt - 1;

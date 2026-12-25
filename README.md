@@ -494,9 +494,9 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>99.97–100% map% · bit-exact vs v0.1.0</sub></td>
     </tr>
     <tr>
-      <td><b><a href="tools/mcl-fast/README.md">mcl-fast</a></b><br><sub>MCL 14-137 · <a href="https://micans.org/mcl/">Code</a> · <a href="https://doi.org/10.1137/040608635">Paper</a></sub></td>
+      <td><b><a href="tools/mcl-fast/README.md">mcl-fast</a></b><br><sub>MCL 14-137 (v0.2.0) · <a href="https://micans.org/mcl/">Code</a> · <a href="https://doi.org/10.1137/040608635">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-8-7-16-3x.svg" alt="8.7-16.3x"><br><sub>16.3× 100k/3M · 13.8× 50k/1.5M (16t AVX2)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-8-7-16-3x.svg" alt="8.7-16.3x"><br><sub>16.3× 100k/3M · +1.50× 5k 1t · +1.14× 50k 16t (v0.2)</sub></td>
       <td><sub>20.4s → <b>1.25s</b> (100k/3M) · 11.2s → <b>0.81s</b> (50k/1.5M)</sub></td>
       <td><sub>466M → <b>573M</b> RAM (0 VRAM)</sub></td>
       <td><sub>16/16 + 50k exact (ARI 1.000) · 100k ARI 0.99996</sub></td>

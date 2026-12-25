@@ -1,6 +1,6 @@
 [package]
 name = "mcl-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Clean-room native Rust + C11 SIMD (AVX-512 / AVX2 / scalar) drop-in replacement for MCL 14-137"
 license = "GPL-3.0-or-later"

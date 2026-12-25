@@ -89,11 +89,11 @@ pub fn extract_clusters(
     // Assign compact system IDs to attractor roots in ascending root order.
     let mut root_to_sys: HashMap<usize, usize> = HashMap::new();
     let mut sys_count = 0usize;
-    for i in 0..n {
-        if is_attractor[i] {
+    for (i, &attr) in is_attractor.iter().enumerate() {
+        if attr {
             let r = dsu.find(i);
-            if !root_to_sys.contains_key(&r) {
-                root_to_sys.insert(r, sys_count);
+            if let std::collections::hash_map::Entry::Vacant(e) = root_to_sys.entry(r) {
+                e.insert(sys_count);
                 sys_count += 1;
             }
         }
@@ -107,9 +107,8 @@ pub fn extract_clusters(
     // Small reusable buffer for per-column system mass aggregation.
     let mut sys_mass: Vec<(usize, f64)> = Vec::with_capacity(8);
 
-    for j in 0..n {
+    for (j, &mx) in col_max.iter().enumerate() {
         let (rows, vals) = limit.col(j);
-        let mx = col_max[j];
         if rows.is_empty() || mx <= 0.0 {
             orphan_clusters.push(vec![j as u32]);
             continue;
@@ -244,7 +243,7 @@ pub fn extract_clusters(
             result.sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a[0].cmp(&b[0])));
         }
         SortMode::Lex => {
-            result.sort_unstable_by(|a, b| a.cmp(b));
+            result.sort_unstable();
         }
         SortMode::None => {}
     }
@@ -317,6 +316,21 @@ pub fn write_clusters(
     }
 }
 
+#[inline]
+fn write_u32_ascii<W: Write>(w: &mut W, mut v: u32) -> io::Result<()> {
+    let mut buf = [0u8; 10];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    w.write_all(&buf[i..])
+}
+
 fn write_clusters_to<W: Write>(
     w: &mut W,
     clusters: &[Vec<u32>],
@@ -342,11 +356,12 @@ fn write_clusters_to<W: Write>(
         writeln!(w, "(mclmatrix")?;
         writeln!(w, "begin")?;
         for (cid, c) in clusters.iter().enumerate() {
-            write!(w, "{}", cid)?;
+            write_u32_ascii(w, cid as u32)?;
             for &u in c {
-                write!(w, " {}", u)?;
+                w.write_all(b" ")?;
+                write_u32_ascii(w, u)?;
             }
-            writeln!(w, " $")?;
+            w.write_all(b" $\n")?;
         }
         writeln!(w, ")")?;
     }

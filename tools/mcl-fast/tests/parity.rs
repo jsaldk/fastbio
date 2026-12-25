@@ -37,12 +37,14 @@ fn test_two_cliques_exact_and_deterministic() {
     let p = temp_file("two_cliques.abc");
     fs::write(&p, two_cliques_abc()).unwrap();
 
-    let mut cfg1 = MclConfig::default();
-    cfg1.input = p.to_string_lossy().into_owned();
-    cfg1.abc_mode = true;
-    cfg1.inflation = 2.0;
-    cfg1.threads = 1;
-    cfg1.quiet = true;
+    let cfg1 = MclConfig {
+        input: p.to_string_lossy().into_owned(),
+        abc_mode: true,
+        inflation: 2.0,
+        threads: 1,
+        quiet: true,
+        ..Default::default()
+    };
 
     let mut cfg4 = cfg1.clone();
     cfg4.threads = 4;
@@ -73,11 +75,13 @@ fn test_mci_and_use_tab_roundtrip() {
     let tab_p = temp_file("rt.tab");
     fs::write(&abc_p, two_cliques_abc()).unwrap();
 
-    let mut cfg_w = MclConfig::default();
-    cfg_w.input = abc_p.to_string_lossy().into_owned();
-    cfg_w.abc_mode = true;
-    cfg_w.write_graph = Some(mci_p.to_string_lossy().into_owned());
-    cfg_w.quiet = true;
+    let cfg_w = MclConfig {
+        input: abc_p.to_string_lossy().into_owned(),
+        abc_mode: true,
+        write_graph: Some(mci_p.to_string_lossy().into_owned()),
+        quiet: true,
+        ..Default::default()
+    };
     let r_abc = execute_mcl(&cfg_w).unwrap();
     let lbls = r_abc.labels.as_ref().unwrap();
 
@@ -87,11 +91,13 @@ fn test_mci_and_use_tab_roundtrip() {
     }
     fs::write(&tab_p, tab_str).unwrap();
 
-    let mut cfg_mci = MclConfig::default();
-    cfg_mci.input = mci_p.to_string_lossy().into_owned();
-    cfg_mci.abc_mode = false;
-    cfg_mci.use_tab = Some(tab_p.to_string_lossy().into_owned());
-    cfg_mci.quiet = true;
+    let cfg_mci = MclConfig {
+        input: mci_p.to_string_lossy().into_owned(),
+        abc_mode: false,
+        use_tab: Some(tab_p.to_string_lossy().into_owned()),
+        quiet: true,
+        ..Default::default()
+    };
     let r_mci = execute_mcl(&cfg_mci).unwrap();
 
     assert_eq!(r_abc.clusters, r_mci.clusters);
@@ -112,13 +118,15 @@ fn test_abc_neg_log10_and_transforms() {
     )
     .unwrap();
 
-    let mut cfg = MclConfig::default();
-    cfg.input = p.to_string_lossy().into_owned();
-    cfg.abc_mode = true;
-    cfg.abc_neg_log10 = true;
-    cfg.abc_tf = Some("ceil(200)".to_string());
-    cfg.inflation = 2.0;
-    cfg.quiet = true;
+    let cfg = MclConfig {
+        input: p.to_string_lossy().into_owned(),
+        abc_mode: true,
+        abc_neg_log10: true,
+        abc_tf: Some("ceil(200)".to_string()),
+        inflation: 2.0,
+        quiet: true,
+        ..Default::default()
+    };
 
     let res = execute_mcl(&cfg).unwrap();
     assert_eq!(res.clusters.len(), 2);
@@ -182,13 +190,15 @@ fn test_large_multi_community_determinism_1t_vs_8t() {
     let out1 = temp_file("multi300.1t.cls");
     let out8 = temp_file("multi300.8t.cls");
 
-    for &(te, ref outp) in &[(1usize, &out1), (8usize, &out8)] {
-        let mut cfg = MclConfig::default();
-        cfg.input = p.to_string_lossy().into_owned();
-        cfg.abc_mode = true;
-        cfg.inflation = 2.0;
-        cfg.threads = te;
-        cfg.quiet = true;
+    for &(te, outp) in &[(1usize, &out1), (8usize, &out8)] {
+        let cfg = MclConfig {
+            input: p.to_string_lossy().into_owned(),
+            abc_mode: true,
+            inflation: 2.0,
+            threads: te,
+            quiet: true,
+            ..Default::default()
+        };
         let res = execute_mcl(&cfg).unwrap();
         assert_eq!(res.clusters.len(), 10);
         write_clusters(

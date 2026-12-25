@@ -32,7 +32,7 @@ void mcl_scatter_add_f32(
     size_t len,
     float a);
 
-/* 8-column grouped SpGEMM scatter-FMA: acc8 is 32-byte aligned, length n * 8. */
+/* 8-column grouped SpGEMM scatter-FMA: acc8 is cache-line aligned for speed, length n * 8. */
 void mcl_scatter_group8_f32(
     float *acc8,
     uint32_t *touched,
@@ -42,7 +42,7 @@ void mcl_scatter_group8_f32(
     size_t len,
     const float *a8);
 
-/* 16-column grouped SpGEMM scatter-FMA: acc16 is 64-byte aligned, length n * 16. */
+/* 16-column grouped SpGEMM scatter-FMA: acc16 is cache-line aligned for speed, length n * 16. */
 void mcl_scatter_group16_f32(
     float *acc16,
     uint32_t *touched,

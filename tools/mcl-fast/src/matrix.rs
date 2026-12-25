@@ -243,11 +243,24 @@ fn parse_f64_fast(bytes: &[u8]) -> Option<f64> {
 
 #[inline]
 fn fx_hash(bytes: &[u8]) -> u64 {
+    const K: u64 = 0x517cc1b727220a95;
     let mut h: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
+    let mut chunks = bytes.chunks_exact(8);
+    for c in &mut chunks {
+        let w = u64::from_ne_bytes(c.try_into().unwrap());
+        h = (h.rotate_left(5) ^ w).wrapping_mul(K);
     }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        let w = u64::from_ne_bytes(tail);
+        h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+    }
+    h ^= bytes.len() as u64;
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51afd7ed558ccd);
+    h ^= h >> 33;
     h
 }
 
@@ -497,7 +510,7 @@ fn load_abc(
 
         // Merge local interners sequentially in chunk order -> exact first-appearance global IDs.
         let total_local_nodes: usize = chunks.iter().map(|c| c.interner.slices.len()).sum();
-        let mut global = SliceInterner::with_capacity(total_local_nodes.min(1 << 20).max(1024));
+        let mut global = SliceInterner::with_capacity(total_local_nodes.clamp(1024, 1 << 20));
         let mut remaps: Vec<Vec<u32>> = Vec::with_capacity(chunks.len());
         for ch in &chunks {
             let mut map = Vec::with_capacity(ch.interner.slices.len());
@@ -547,10 +560,12 @@ fn load_abc(
         col_ptr[n] = running;
         drop(deg_chunks);
 
-        let mut raw_pairs: Vec<(u32, f32)> = Vec::with_capacity(running);
-        unsafe {
-            raw_pairs.set_len(running);
-        }
+        #[allow(clippy::uninit_vec)]
+        let mut raw_pairs: Vec<(u32, f32)> = {
+            let mut v = Vec::with_capacity(running);
+            unsafe { v.set_len(running); }
+            v
+        };
         let raw_ptr = raw_pairs.as_mut_ptr() as usize;
 
         chunks
@@ -615,10 +630,12 @@ fn assemble_undirected_csc(
     }
     let raw_nnz = col_ptr[n];
 
-    let mut raw_pairs: Vec<(u32, f32)> = Vec::with_capacity(raw_nnz);
-    unsafe {
-        raw_pairs.set_len(raw_nnz);
-    }
+    #[allow(clippy::uninit_vec)]
+    let mut raw_pairs: Vec<(u32, f32)> = {
+        let mut v = Vec::with_capacity(raw_nnz);
+        unsafe { v.set_len(raw_nnz); }
+        v
+    };
     let mut cursor = col_ptr[..n].to_vec();
     for &(u, v, w) in edges {
         let p1 = cursor[u as usize];
@@ -813,16 +830,7 @@ fn load_mci(cfg: &MclConfig, tf: Option<&TransformSpec>) -> Result<LoadedGraph, 
                 cur_col = None;
                 continue;
             }
-            if cur_col.is_none() {
-                let c: usize = tok
-                    .parse()
-                    .map_err(|_| format!("invalid column id '{}' in .mci", tok))?;
-                if c >= cols.len() {
-                    cols.resize_with(c + 1, Vec::new);
-                }
-                cur_col = Some(c);
-            } else {
-                let c = cur_col.unwrap();
+            if let Some(c) = cur_col {
                 let (r_str, v_str) = match tok.split_once(':') {
                     Some((r, v)) => (r, Some(v)),
                     None => (tok, None),
@@ -846,6 +854,14 @@ fn load_mci(cfg: &MclConfig, tf: Option<&TransformSpec>) -> Result<LoadedGraph, 
                     cols.resize_with(r as usize + 1, Vec::new);
                 }
                 cols[c].push((r, v as f32));
+            } else {
+                let c: usize = tok
+                    .parse()
+                    .map_err(|_| format!("invalid column id '{}' in .mci", tok))?;
+                if c >= cols.len() {
+                    cols.resize_with(c + 1, Vec::new);
+                }
+                cur_col = Some(c);
             }
         }
     }
