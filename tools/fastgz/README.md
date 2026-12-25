@@ -2,6 +2,26 @@
 
 Fast, MIT-licensed, pure-Rust parallel RFC 1952 gzip and BGZF compressor/decompressor built on `zlib-rs` (via `flate2`), `crc32fast`, `memchr`, and `crossbeam-channel`. Zero external C library dependencies.
 
+## Thread budget
+
+The default and `-p0` select a budget for each input. A positive `-p N` can
+lower the ceiling. The limit includes the calling thread, reader and codec
+workers. It cannot exceed 24, available parallelism, a positive
+`SLURM_CPUS_PER_TASK`, or the detected CPU quota (rounded down, minimum one).
+At a budget of 24, a streaming job uses at most 22 codec workers plus the
+reader and writer. In-memory decoding uses up to 23 workers plus the writer.
+When fewer than two codec workers fit, the job runs inline.
+
+Auto mode keeps inputs up to 256 KiB inline and sizes regular files by block
+count. For compression from stdin it buffers at most 256 KiB plus one byte
+before selecting the inline or parallel path. Streaming BGZF decompression
+processes the prefix inline, then starts the pool when input crosses that
+threshold. Ordinary single-member streaming inflate remains serial.
+
+On Linux, build with `cargo build --release` and run
+`python3 check_thread_budget.py target/release/fastgz` to sample live threads
+and verify round trips. The unit tests check the budget arithmetic independently.
+
 ## Features
 
 - Drop-in gzip-compatible CLI (`-d`/`--decompress`, `-t`/`--test`, `-c`/`--stdout`, `-k`/`--keep`, `-f`/`--force`, `-p N`/`--threads N`, `-1..-9`, `--fast`, `--best`, `--bgzf`, `-b`/`--block-size`, `-q`/`--quiet`, `--version`, `--help`, files or stdin).
