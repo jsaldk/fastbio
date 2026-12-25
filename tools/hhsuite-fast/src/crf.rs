@@ -357,54 +357,114 @@ impl CrfEngine {
     /// scratch buffer resized to `size`.
     pub fn add_to_profile(&self, counts: &[[f64; NAA]], out: &mut [[f64; NAA]], _scores: &mut Vec<f64>) {
         assert_eq!(counts.len(), out.len());
-        // columns are independent: split them over the worker threads
-        crate::util::par_chunks_mut(out, 16, |first, chunk| {
-            let mut scores = vec![0f64; self.size];
-            for (k, pc) in chunk.iter_mut().enumerate() {
-                self.column(counts, first + k, &mut scores, pc);
-            }
-        });
-    }
-
-    /// One column of `AddToProfile`.
-    #[inline]
-    fn column(&self, counts: &[[f64; NAA]], i: usize, scores: &mut [f64], pc: &mut [f64; NAA]) {
         let len = counts.len();
         let size = self.size;
         let center = self.center();
-        scores.iter_mut().for_each(|s| *s = 0.0);
-        let beg = i.saturating_sub(center);
-        let end = (i + center + 1).min(len);
-        for (ii, j) in (beg..end).zip(beg + center - i..) {
-            let col = &counts[ii];
-            for (a, &c) in col.iter().enumerate() {
-                let w = &self.ctx[(j * NAA + a) * size..(j * NAA + a + 1) * size];
-                for (s, &wk) in scores.iter_mut().zip(w) {
-                    *s += wk * c;
+        const B: usize = 8;
+        const K_TILE: usize = 256;
+        // Columns are independent; batch up to B=8 columns per tile so each ctx row is loaded
+        // once and reused across B columns while keeping the exact (j asc, a asc) sum order.
+        crate::util::par_chunks_mut(out, 16, |first, chunk| {
+            let mut full_scores = vec![0f64; B * size];
+            let mut tile_scores = vec![0f64; B * K_TILE];
+            let mut offset = 0usize;
+            while offset < chunk.len() {
+                let b_len = (chunk.len() - offset).min(B);
+                let i0 = first + offset;
+                let mut maxs = [-f64::MAX; B];
+                let mut k0 = 0usize;
+                while k0 < size {
+                    let k_len = (size - k0).min(K_TILE);
+                    for ts in tile_scores[..b_len * k_len].iter_mut() {
+                        *ts = 0.0;
+                    }
+                    for j in 0..self.wlen {
+                        // For column b at i = i0 + b, the source column is ii = i + j - center.
+                        let mut active_mask = 0u8;
+                        let mut ii_arr = [0usize; B];
+                        for (b, slot) in ii_arr.iter_mut().enumerate().take(b_len) {
+                            let i = i0 + b;
+                            if i + j >= center {
+                                let ii = i + j - center;
+                                if ii < len {
+                                    *slot = ii;
+                                    active_mask |= 1u8 << b;
+                                }
+                            }
+                        }
+                        if active_mask == 0 {
+                            continue;
+                        }
+                        let row_base = j * NAA * size + k0;
+                        #[allow(clippy::needless_range_loop)]
+                        for a in 0..NAA {
+                            let mut cs = [0f64; B];
+                            let mut any = false;
+                            for b in 0..b_len {
+                                if (active_mask & (1u8 << b)) != 0 {
+                                    let c = counts[ii_arr[b]][a];
+                                    if c != 0.0 {
+                                        cs[b] = c;
+                                        any = true;
+                                    }
+                                }
+                            }
+                            if !any {
+                                continue;
+                            }
+                            let w = &self.ctx[row_base + a * size..row_base + a * size + k_len];
+                            for (b, &c) in cs.iter().enumerate().take(b_len) {
+                                if c != 0.0 {
+                                    let dst = &mut tile_scores[b * k_len..(b + 1) * k_len];
+                                    for (s, &wk) in dst.iter_mut().zip(w) {
+                                        *s += wk * c;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let bias_tile = &self.bias[k0..k0 + k_len];
+                    for b in 0..b_len {
+                        let src = &tile_scores[b * k_len..(b + 1) * k_len];
+                        let dst = &mut full_scores[b * size + k0..b * size + k0 + k_len];
+                        let mut m = maxs[b];
+                        for ((d, &s), &bi) in dst.iter_mut().zip(src).zip(bias_tile) {
+                            let v = s + bi;
+                            *d = v;
+                            if v > m {
+                                m = v;
+                            }
+                        }
+                        maxs[b] = m;
+                    }
+                    k0 += k_len;
                 }
+                for b in 0..b_len {
+                    let scores = &full_scores[b * size..(b + 1) * size];
+                    let max = maxs[b];
+                    let mut sum = 0.0f64;
+                    for &s in scores {
+                        sum += (s - max).exp();
+                    }
+                    let tmp = max + sum.ln();
+                    let pc = &mut chunk[offset + b];
+                    *pc = [0.0; NAA];
+                    for (k, &s) in scores.iter().enumerate() {
+                        let e = (s - tmp).exp();
+                        if e == 0.0 {
+                            continue;
+                        }
+                        let pk = &self.pc[k * NAA..(k + 1) * NAA];
+                        #[allow(clippy::needless_range_loop)]
+                        for a in 0..NAA {
+                            pc[a] += e * pk[a];
+                        }
+                    }
+                    normalize_array(pc);
+                }
+                offset += b_len;
             }
-        }
-        let mut max = -f64::MAX;
-        for (s, &b) in scores.iter_mut().zip(&self.bias) {
-            *s += b;
-            if *s > max {
-                max = *s;
-            }
-        }
-        let mut sum = 0.0f64;
-        for &s in scores.iter() {
-            sum += (s - max).exp();
-        }
-        let tmp = max + sum.ln();
-        *pc = [0.0; NAA];
-        for (k, &s) in scores.iter().enumerate() {
-            let e = (s - tmp).exp();
-            let pk = &self.pc[k * NAA..(k + 1) * NAA];
-            for a in 0..NAA {
-                pc[a] += e * pk[a];
-            }
-        }
-        normalize_array(pc);
+        });
     }
 
     /// port of `Pseudocounts::AddTo(const CountProfile&, Admix&)`: CRF pseudocounts, admixture

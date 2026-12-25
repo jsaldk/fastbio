@@ -248,23 +248,45 @@ impl Prefilter {
     pub fn dense_query_profile(&self, q: &Hmm, score_offset: i32, bit_factor: i32) -> Vec<u8> {
         let lq = q.l;
         let mut dense = vec![0u8; (CS219_SIZE + 1) * lq];
-        for j in 0..lq {
-            // query_profile[j + 1][k] = sum_a p[j][a] * probs[k][a] / pav[a]  (float accumulator)
-            for k in 0..CS219_SIZE {
-                let mut sum = 0f32;
-                for a in 0..20 {
-                    sum = (sum as f64 + (q.p[j][a] as f64 * self.lib.probs[k][a]) / q.pav[a] as f64) as f32;
+        let (rows, any_row) = dense.split_at_mut(CS219_SIZE * lq);
+        any_row.fill((score_offset - 1) as u8);
+        let bf = bit_factor as f32;
+        let off = score_offset as f32;
+        let fill_range = |k0: usize, dst_all: &mut [u8]| {
+            let nk = dst_all.len() / lq;
+            for lk in 0..nk {
+                let k = k0 + lk;
+                let pk = &self.lib.probs[k];
+                let dst = &mut dst_all[lk * lq..(lk + 1) * lq];
+                for (j, dslot) in dst.iter_mut().enumerate().take(lq) {
+                    let pj = &q.p[j];
+                    let mut sum = 0f32;
+                    for a in 0..20 {
+                        sum = (sum as f64 + (pj[a] as f64 * pk[a]) / q.pav[a] as f64) as f32;
+                    }
+                    let dummy = ((flog2(sum) * bf + off) as f64 + 0.5) as f32;
+                    *dslot = if dummy as f64 > 255.0 {
+                        255
+                    } else if dummy < 0.0 {
+                        0
+                    } else {
+                        dummy as u8
+                    };
                 }
-                let dummy = ((flog2(sum) * bit_factor as f32 + score_offset as f32) as f64 + 0.5) as f32;
-                dense[k * lq + j] = if dummy as f64 > 255.0 {
-                    255
-                } else if dummy < 0.0 {
-                    0
-                } else {
-                    dummy as u8
-                };
             }
-            dense[CS219_SIZE * lq + j] = (score_offset - 1) as u8;
+        };
+        let w = crate::util::workers().min(CS219_SIZE.div_ceil(16)).max(1);
+        if w == 1 {
+            fill_range(0, rows);
+        } else {
+            let chunk_rows = CS219_SIZE.div_ceil(w);
+            let chunk_bytes = chunk_rows * lq;
+            std::thread::scope(|sc| {
+                for (ci, chunk) in rows.chunks_mut(chunk_bytes).enumerate() {
+                    let k0 = ci * chunk_rows;
+                    sc.spawn(move || fill_range(k0, chunk));
+                }
+            });
         }
         dense
     }
@@ -470,6 +492,13 @@ fn check_state(x: u8) -> usize {
     x as usize
 }
 
+#[inline]
+fn validate_seq(db: &[u8]) {
+    if let Some(&x) = db.iter().find(|&&x| x as usize > CS219_SIZE) {
+        panic!("cs219 sequence contains invalid column state {x}");
+    }
+}
+
 /// Lane-for-lane scalar model of the 32-byte vector kernels (the parity reference).
 mod scalar {
     use super::{check_state, StripedProfile, LANES};
@@ -579,7 +608,7 @@ mod scalar {
 /// AVX2 kernels: the upstream instruction sequence on `__m256i` (32 lanes).
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
-    use super::{check_state, StripedProfile, LANES};
+    use super::{StripedProfile, LANES};
     use std::arch::x86_64::*;
 
     /// `_mm256_shift_left<1>`: byte shift across the two 128-bit halves, zero fill.
@@ -593,9 +622,14 @@ mod avx2 {
     #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn hmax(v: __m256i) -> u8 {
-        let mut b = [0u8; LANES];
-        _mm256_storeu_si256(b.as_mut_ptr() as *mut __m256i, v);
-        b.into_iter().max().unwrap()
+        let lo = _mm256_castsi256_si128(v);
+        let hi = _mm256_extracti128_si256::<1>(v);
+        let mut m = _mm_max_epu8(lo, hi);
+        m = _mm_max_epu8(m, _mm_srli_si128::<8>(m));
+        m = _mm_max_epu8(m, _mm_srli_si128::<4>(m));
+        m = _mm_max_epu8(m, _mm_srli_si128::<2>(m));
+        m = _mm_max_epu8(m, _mm_srli_si128::<1>(m));
+        _mm_cvtsi128_si32(m) as u8
     }
 
     /// Lazy-F exit test: `vF <= vH - gapO` (saturating) in all 32 lanes.
@@ -608,6 +642,7 @@ mod avx2 {
 
     #[target_feature(enable = "avx2")]
     pub unsafe fn ungapped(prof: &StripedProfile, db: &[u8], off: u8, ws: &mut [u8]) -> u8 {
+        super::validate_seq(db);
         let w = prof.w;
         assert!(ws.len() >= 2 * w * LANES && prof.qc.len() == (super::CS219_SIZE + 1) * w * LANES);
         let ws = ws.as_mut_ptr() as *mut __m256i;
@@ -621,7 +656,7 @@ mod avx2 {
         let mut smax = zero;
         let qc = prof.qc.as_ptr() as *const __m256i;
         for &x in db {
-            let mut q = qc.add(check_state(x) * w);
+            let mut q = qc.add(x as usize * w);
             let mut s = shiftl(_mm256_loadu_si256(s_curr.add(w - 1)));
             std::mem::swap(&mut s_prev, &mut s_curr);
             let mut c = s_curr;
@@ -642,6 +677,7 @@ mod avx2 {
 
     #[target_feature(enable = "avx2")]
     pub unsafe fn sw(prof: &StripedProfile, db: &[u8], gap_o: u8, gap_e: u8, bias: u8, ws: &mut [u8]) -> u8 {
+        super::validate_seq(db);
         let seg = prof.w;
         assert!(ws.len() >= 3 * seg * LANES && prof.qc.len() == (super::CS219_SIZE + 1) * seg * LANES);
         let base = ws.as_mut_ptr() as *mut __m256i;
@@ -658,7 +694,7 @@ mod avx2 {
         let mut max_score = zero;
         let qc = prof.qc.as_ptr() as *const __m256i;
         for &x in db {
-            let vp = qc.add(check_state(x) * seg);
+            let vp = qc.add(x as usize * seg);
             let mut vf = zero;
             let mut max_col = zero;
             let mut vh = shiftl(_mm256_loadu_si256(h_store.add(seg - 1)));
@@ -703,7 +739,7 @@ mod avx2 {
 /// AVX-512BW stage-1 kernel: the ungapped recurrence on 64 lanes.
 #[cfg(target_arch = "x86_64")]
 mod avx512 {
-    use super::{check_state, StripedProfile, CS219_SIZE};
+    use super::{StripedProfile, CS219_SIZE};
     use std::arch::x86_64::*;
 
     const LANES: usize = 64;
@@ -719,6 +755,7 @@ mod avx512 {
 
     #[target_feature(enable = "avx512f,avx512bw")]
     pub unsafe fn ungapped(prof: &StripedProfile, db: &[u8], off: u8, ws: &mut [u8]) -> u8 {
+        super::validate_seq(db);
         let w = prof.w;
         assert!(prof.lanes == LANES && ws.len() >= 2 * w * LANES && prof.qc.len() == (CS219_SIZE + 1) * w * LANES);
         let ws = ws.as_mut_ptr() as *mut __m512i;
@@ -732,7 +769,7 @@ mod avx512 {
         let mut smax = zero;
         let qc = prof.qc.as_ptr() as *const __m512i;
         for &x in db {
-            let q = qc.add(check_state(x) * w);
+            let q = qc.add(x as usize * w);
             let mut s = shiftl(_mm512_loadu_si512(s_curr.add(w - 1)));
             std::mem::swap(&mut s_prev, &mut s_curr);
             for i in 0..w {

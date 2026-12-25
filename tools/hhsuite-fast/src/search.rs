@@ -24,7 +24,7 @@ use crate::prefilter::{std_sort, Cs219Lib, Prefilter};
 use crate::pseudo;
 use crate::uhash::UHash;
 use crate::util;
-use crate::viterbi::{self, DbEntry as VEntry, ExcludedPath, ViterbiWorkspace, EARLY_STOP_BLOCK, LANES};
+use crate::viterbi::{self, ExcludedPath, EARLY_STOP_BLOCK};
 use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
@@ -393,25 +393,18 @@ impl<'a> Search<'a> {
                     built
                 } else {
                     let t0 = Instant::now();
-                    let batches: Vec<&[usize]> = blk.chunks(LANES).collect();
-                    let (excluded_ref, kept_ref) = (&excluded, &kept);
-                    let res: Vec<Vec<Hit>> = util::par_map(batches.len(), 1, |b| {
-                        let mut ws = ViterbiWorkspace::default();
-                        let lanes = batches[b];
-                        let has_cell_off =
-                            lanes.iter().any(|id| excluded_ref.get(id).is_some_and(|ps| ps.iter().any(|p| p.nsteps > 1)));
-                        lanes
-                            .iter()
-                            .map(|&id| {
-                                let t = &kept_ref[&id];
-                                let ve = VEntry { name: &self.entries[id].name, seq_len: seq_len[id], hmm: t };
-                                let ex = excluded_ref.get(&id).map(|v| v.as_slice()).unwrap_or(&[]);
-                                viterbi::align_entry(par, q, &ve, id, ex, has_cell_off, &mut ws)
-                            })
-                            .collect()
+                    let kts: Vec<KTemplate> = util::par_map(blk.len(), 16, |k| KTemplate::from_hmm(&kept[&blk[k]]));
+                    let views: Vec<_> = kts.iter().map(|k| k.view()).collect();
+                    let exs: Vec<&[ExcludedPath]> = blk.iter().map(|id| excluded.get(id).map(|v| v.as_slice()).unwrap_or(&[])).collect();
+                    let outs = pass1::run_cpu_cell_off(&qprof, &views, &exs, dp);
+                    let res: Vec<(Hit, Option<Hmm>)> = util::par_map(blk.len(), 8, |k| {
+                        let id = blk[k];
+                        let t = &kept[&id];
+                        let hit = viterbi::hit_from_vitout(par, q, t, id, &self.entries[id].name, outs[k].clone());
+                        (hit, None)
                     });
-                    self.timing.add("viterbi alt passes", t0);
-                    res.into_iter().flatten().map(|h| (h, None)).collect()
+                    self.timing.add("viterbi alt passes (simd)", t0);
+                    res
                 };
                 for (mut hit, t) in block_hits {
                     hit.irep = alignment + 1;
@@ -1008,7 +1001,7 @@ fn print_info() {
     } else if is_x86_feature_detected!("avx2") {
         "AVX2 (8 lanes)"
     } else {
-        "none (unsupported: needs AVX2)"
+        "scalar (fallback)"
     };
     println!("cpu: {} logical cores, Viterbi SIMD {simd}", std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
     match gpu::select("auto") {

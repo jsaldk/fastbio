@@ -1,6 +1,6 @@
 [package]
 name = "hhsuite-fast"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Native Rust + SIMD + CUDA port of HH-suite 3.3.0 hhsearch/hhblits with output parity"

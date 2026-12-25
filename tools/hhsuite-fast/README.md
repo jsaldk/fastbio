@@ -7,13 +7,16 @@
 >
 > This native implementation is provided purely for convenience and runtime speed — all scientific credit belongs to the original authors 🙏. Please cite their paper!
 
-`hhsuite-fast` v0.2.0 is a single native binary that re-implements HH-suite 3.3.0 `hhsearch` and
+`hhsuite-fast` v0.3.0 is a single native binary that re-implements HH-suite 3.3.0 `hhsearch` and
 `hhblits`. It takes the same command line, reads the same databases (`.hhm`, `.a3m`,
 ffindex `_a3m`/`_hhm`/`_cs219`), and writes the same `.hhr` and `-oa3m` files. On the
 same machine, the output is **byte-identical** to upstream: hit ranking, scores, E-values,
 P-values, Prob%, alignments and the merged A3M.
 
-It is written in Rust with AVX-512/AVX2 kernels chosen at run time, parallel MAC realignment
+It is written in Rust with AVX-512/AVX2 kernels chosen at run time (with scalar fallback),
+column-batched L1/L2 cache-tiled CRF pseudocounts with zero-count skipping, SIMD Viterbi
+for both pass 1 and alternative (`cell_off`) passes, parallelized prefilter query-profile
+construction with SIMD horizontal max and hoisted validation, parallel MAC realignment
 across `-cpu` workers (preserving exact per-group order and `pb` state), and chunked CPU
 pass-1 processing to bound peak memory on large databases. The first Viterbi pass can
 also run on an NVIDIA GPU through a CUDA backend that is loaded at run time (CUDA 13 or 12).
@@ -30,7 +33,25 @@ are every k-th entry of the public ColabFold `pdb100` A3M database (MSAs capped 
 Every output was compared byte for byte with upstream (the `.hhr` without the Date/Command
 lines, and the `-oa3m` file).
 
-### GPU node (NVIDIA RTX A5000 + 8 cores of an Intel Xeon E5-2680 v4), `-cpu 8`
+### v0.3.0 CPU-only delta (AMD EPYC 7452, AVX2, 2000-entry DB, 428 aa query)
+
+Median of 3 runs per configuration against upstream HH-suite 3.3.0 (reference `-cpu 1` for
+exact parity; upstream itself can vary in rare tie orders at `-cpu 16`). Peak RAM is reported
+in MB.
+
+| Workload | Threads | Upstream | v0.2.0 | v0.3.0 | vs v0.2.0 | vs Upstream | Peak RAM (Upstream → v0.3.0) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `hhsearch` | 1 | 3.560 s | 1.828 s | 1.370 s | **1.33x** | **2.60x** | 180.3 → 113.2 MB |
+| `hhsearch` | 8 | 1.613 s | 0.425 s | 0.356 s | **1.19x** | **4.53x** | 713.1 → 131.4 MB |
+| `hhsearch` | 16 | 2.313 s | 0.383 s | 0.297 s | **1.29x** | **7.79x** | 1318.4 → 139.3 MB |
+| `hhblits -n 2` | 1 | 4.913 s | 1.996 s | 1.273 s | **1.57x** | **3.86x** | 161.5 → 46.0 MB |
+| `hhblits -n 2` | 8 | 2.793 s | 0.538 s | 0.395 s | **1.36x** | **7.07x** | 850.5 → 54.4 MB |
+| `hhblits -n 2` | 16 | 4.361 s | 0.445 s | 0.406 s | **1.10x** | **10.75x** | 1674.5 → 52.2 MB |
+
+Parity: byte-identical `.hhr` (excluding Date/Command) and `-oa3m` against upstream `-cpu 1`
+and `v0.2.0`, with exact `1t == 8t == 16t` determinism.
+
+### GPU node (NVIDIA RTX A5000 + 8 cores of an Intel Xeon E5-2680 v4), `-cpu 8` (v0.2.0 receipt)
 
 | Workload | Upstream | hhsuite-fast `--device cuda` | hhsuite-fast `--device auto` (default) | Peak RAM / VRAM |
 |---|---|---|---|---|

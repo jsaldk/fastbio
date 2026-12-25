@@ -95,16 +95,23 @@ pub fn align_batch(q: &QProfile, ts: &[TView], local: bool, shift: f32, pen_q: f
     ws.ttr.resize(rows * 7 * w, -f32::MAX);
     for (lane, t) in ts.iter().enumerate() {
         for i in 0..=t.l {
-            for a in 0..20 {
-                ws.tp[(i * 20 + a) * w + lane] = t.p[i * 20 + a];
+            let psrc = &t.p[i * 20..(i + 1) * 20];
+            let pdst = i * 20 * w + lane;
+            for (a, &v) in psrc.iter().enumerate() {
+                ws.tp[pdst + a * w] = v;
             }
-            for x in 0..7 {
-                ws.ttr[(i * 7 + x) * w + lane] = t.tr[i * 7 + x];
+            let tsrc = &t.tr[i * 7..(i + 1) * 7];
+            let tdst = i * 7 * w + lane;
+            for (x, &v) in tsrc.iter().enumerate() {
+                ws.ttr[tdst + x * w] = v;
             }
         }
     }
     ws.row.resize(rows * 5 * w, 0.0);
-    ws.bt.resize((q.lq + 1) * rows * w, 0);
+    let bt_len = (q.lq + 1) * rows * w;
+    if ws.bt.len() < bt_len {
+        ws.bt.resize(bt_len, 0);
+    }
     let mut score = [0f32; 16];
     let mut i2 = [0i32; 16];
     let mut j2 = [0i32; 16];
@@ -112,7 +119,80 @@ pub fn align_batch(q: &QProfile, ts: &[TView], local: bool, shift: f32, pen_q: f
         match w {
             16 => dp_avx512(q, lmax, local, shift, pen_q, pen_t, ws, &mut score[..w], &mut i2[..w], &mut j2[..w]),
             8 => dp_avx2(q, lmax, local, shift, pen_q, pen_t, ws, &mut score[..w], &mut i2[..w], &mut j2[..w]),
+            1 => dp_scalar(q, lmax, local, shift, pen_q, pen_t, ws, &mut score[..1], &mut i2[..1], &mut j2[..1]),
             _ => panic!("align_batch: unsupported width {w}"),
+        }
+    }
+    (0..ts.len()).map(|lane| backtrace(&ws.bt, rows, w, lane, score[lane], i2[lane], j2[lane])).collect()
+}
+
+/// Align up to `width` templates with excluded cells (`CELL_OFF = 0x80` bit in backtrace matrix).
+/// `excluded[lane]` holds slices of `(i_steps, j_steps, nsteps)` to mask out for that lane.
+#[allow(clippy::too_many_arguments)]
+pub fn align_batch_cell_off(
+    q: &QProfile,
+    ts: &[TView],
+    excluded: &[&[crate::viterbi::ExcludedPath]],
+    local: bool,
+    shift: f32,
+    pen_q: f32,
+    pen_t: f32,
+    width: usize,
+    ws: &mut Workspace,
+) -> Vec<VitOut> {
+    assert!(!ts.is_empty() && ts.len() <= width && ts.len() == excluded.len());
+    let lmax = ts.iter().map(|t| t.l).max().unwrap();
+    let w = width;
+    let rows = lmax + 1;
+    ws.tp.clear();
+    ws.tp.resize(rows * 20 * w, 0.0);
+    ws.ttr.clear();
+    ws.ttr.resize(rows * 7 * w, -f32::MAX);
+    for (lane, t) in ts.iter().enumerate() {
+        for i in 0..=t.l {
+            let psrc = &t.p[i * 20..(i + 1) * 20];
+            let pdst = i * 20 * w + lane;
+            for (a, &v) in psrc.iter().enumerate() {
+                ws.tp[pdst + a * w] = v;
+            }
+            let tsrc = &t.tr[i * 7..(i + 1) * 7];
+            let tdst = i * 7 * w + lane;
+            for (x, &v) in tsrc.iter().enumerate() {
+                ws.ttr[tdst + x * w] = v;
+            }
+        }
+    }
+    ws.row.resize(rows * 5 * w, 0.0);
+    let bt_len = (q.lq + 1) * rows * w;
+    if ws.bt.len() < bt_len {
+        ws.bt.resize(bt_len, 0);
+    }
+    ws.bt[..bt_len].fill(0);
+    let pw = crate::params::VITERBI_PATH_WIDTH;
+    for (lane, ex_list) in excluded.iter().enumerate() {
+        let lt = ts[lane].l as i32;
+        let lq = q.lq as i32;
+        for p in *ex_list {
+            for step in 1..p.nsteps as usize {
+                let (i, j) = (p.i[step], p.j[step]);
+                for ii in (i - pw).max(1)..=(i + pw).min(lq) {
+                    ws.bt[(ii as usize * rows + j as usize) * w + lane] |= 0x80;
+                }
+                for jj in (j - pw).max(1)..=(j + pw).min(lt) {
+                    ws.bt[(i as usize * rows + jj as usize) * w + lane] |= 0x80;
+                }
+            }
+        }
+    }
+    let mut score = [0f32; 16];
+    let mut i2 = [0i32; 16];
+    let mut j2 = [0i32; 16];
+    unsafe {
+        match w {
+            16 => dp_avx512_cell_off(q, lmax, local, shift, pen_q, pen_t, ws, &mut score[..w], &mut i2[..w], &mut j2[..w]),
+            8 => dp_avx2_cell_off(q, lmax, local, shift, pen_q, pen_t, ws, &mut score[..w], &mut i2[..w], &mut j2[..w]),
+            1 => dp_scalar_cell_off(q, lmax, local, shift, pen_q, pen_t, ws, &mut score[..1], &mut i2[..1], &mut j2[..1]),
+            _ => panic!("align_batch_cell_off: unsupported width {w}"),
         }
     }
     (0..ts.len()).map(|lane| backtrace(&ws.bt, rows, w, lane, score[lane], i2[lane], j2[lane])).collect()
@@ -172,12 +252,13 @@ fn backtrace(bt: &[u8], rows: usize, w: usize, lane: usize, score: f32, bi: i32,
 }
 
 macro_rules! dp_kernel {
-    ($name:ident, $feat:literal, $W:expr, $vf:ty, $vi:ty,
+    ($name:ident, $feat:literal, $W:expr, $cell_off:expr, $vf:ty, $vi:ty,
      set1: $set1:path, seti: $seti:path, load: $load:path, store: $store:path,
      add: $add:path, mul: $mul:path, sub: $sub:path, max: |$ma:ident, $mb:ident| $maxe:expr,
      gt: |$ga:ident, $gb:ident| $gte:expr, sel: |$sm:ident, $sa:ident, $sb:ident| $sele:expr,
      iand_m: |$am:ident, $av:ident| $ande:expr, ior: $ior:path, ixor: $ixor:path, imax: $imax:path,
      log2: $log2:ident, store_bytes: |$bp:ident, $bv:ident| $sbe:expr,
+     load_cell_off: |$lbp:ident, $lneg:ident| $lcoe:expr,
      storei: $storei:path) => {
         #[target_feature(enable = $feat)]
         #[allow(clippy::too_many_arguments)]
@@ -319,6 +400,13 @@ macro_rules! dp_kernel {
                     code = $ixor(code, { let $am = { let $ga = a1; let $gb = c1; $gte }; let $av = b64; $ande });
                     let s_mi = { let $ma = a1; let $mb = c1; $maxe };
 
+                    let (s_mm, s_gd, s_im, s_dg, s_mi) = if $cell_off {
+                        let co = { let $lbp = btrow.add(j * W); let $lneg = neg; $lcoe };
+                        ($add(s_mm, co), $add(s_gd, co), $add(s_im, co), $add(s_dg, co), $add(s_mi, co))
+                    } else {
+                        (s_mm, s_gd, s_im, s_dg, s_mi)
+                    };
+
                     $store(cj, s_mm);
                     $store(cj.add(W), s_dg);
                     $store(cj.add(2 * W), s_mi);
@@ -373,28 +461,186 @@ unsafe fn log2f4_256(x: __m256) -> __m256 {
     _mm256_add_ps(p, e)
 }
 
+#[inline]
+#[target_feature(enable = "avx512f")]
+unsafe fn cell_off_add_512(p: *const u8, neg: __m512) -> __m512 {
+    let b = _mm_loadu_si128(p as *const __m128i);
+    let mask = _mm512_test_epi32_mask(_mm512_cvtepu8_epi32(b), _mm512_set1_epi32(0x80));
+    _mm512_maskz_mov_ps(mask, neg)
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn cell_off_add_256(p: *const u8, neg: __m256) -> __m256 {
+    let b = _mm_loadl_epi64(p as *const __m128i);
+    let v = _mm256_cvtepu8_epi32(b);
+    let m = _mm256_cmpgt_epi32(v, _mm256_set1_epi32(127));
+    _mm256_and_ps(_mm256_castsi256_ps(m), neg)
+}
+
 // _mm_max_ps(a, b) == (a > b) ? a : b ; AVX-512 has the same NaN/equal semantics.
-dp_kernel!(dp_avx512, "avx512f", 16, __m512, __m512i,
+dp_kernel!(dp_avx512, "avx512f", 16, false, __m512, __m512i,
     set1: _mm512_set1_ps, seti: _mm512_set1_epi32, load: _mm512_loadu_ps, store: _mm512_storeu_ps,
     add: _mm512_add_ps, mul: _mm512_mul_ps, sub: _mm512_sub_ps, max: |a, b| _mm512_max_ps(a, b),
     gt: |a, b| _mm512_cmp_ps_mask::<_CMP_GT_OQ>(a, b), sel: |m, a, b| _mm512_mask_blend_epi32(m, b, a),
     iand_m: |m, v| _mm512_maskz_mov_epi32(m, v), ior: _mm512_or_si512, ixor: _mm512_xor_si512, imax: _mm512_max_epu32,
     log2: log2f4_512, store_bytes: |p, v| _mm_storeu_si128(p as *mut __m128i, _mm512_cvtepi32_epi8(v)),
+    load_cell_off: |p, neg| cell_off_add_512(p, neg),
     storei: _mm512_storeu_si512);
 
+dp_kernel!(dp_avx512_cell_off, "avx512f", 16, true, __m512, __m512i,
+    set1: _mm512_set1_ps, seti: _mm512_set1_epi32, load: _mm512_loadu_ps, store: _mm512_storeu_ps,
+    add: _mm512_add_ps, mul: _mm512_mul_ps, sub: _mm512_sub_ps, max: |a, b| _mm512_max_ps(a, b),
+    gt: |a, b| _mm512_cmp_ps_mask::<_CMP_GT_OQ>(a, b), sel: |m, a, b| _mm512_mask_blend_epi32(m, b, a),
+    iand_m: |m, v| _mm512_maskz_mov_epi32(m, v), ior: _mm512_or_si512, ixor: _mm512_xor_si512, imax: _mm512_max_epu32,
+    log2: log2f4_512, store_bytes: |p, v| _mm_storeu_si128(p as *mut __m128i, _mm512_cvtepi32_epi8(v)),
+    load_cell_off: |p, neg| cell_off_add_512(p, neg),
+    storei: _mm512_storeu_si512);
+
+#[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn store_bytes8(p: *mut u8, v: __m256i) {
-    let mut tmp = [0i32; 8];
-    _mm256_storeu_si256(tmp.as_mut_ptr() as *mut __m256i, v);
-    for (k, &v) in tmp.iter().enumerate() {
-        *p.add(k) = v as u8;
-    }
+    let lo = _mm256_castsi256_si128(v);
+    let hi = _mm256_extracti128_si256::<1>(v);
+    let p16 = _mm_packus_epi32(lo, hi);
+    let p8 = _mm_packus_epi16(p16, p16);
+    _mm_storel_epi64(p as *mut __m128i, p8);
 }
 
-dp_kernel!(dp_avx2, "avx2", 8, __m256, __m256i,
+dp_kernel!(dp_avx2, "avx2", 8, false, __m256, __m256i,
     set1: _mm256_set1_ps, seti: _mm256_set1_epi32, load: _mm256_loadu_ps, store: _mm256_storeu_ps,
     add: _mm256_add_ps, mul: _mm256_mul_ps, sub: _mm256_sub_ps, max: |a, b| _mm256_max_ps(a, b),
     gt: |a, b| _mm256_castps_si256(_mm256_cmp_ps::<_CMP_GT_OQ>(a, b)), sel: |m, a, b| _mm256_blendv_epi8(b, a, m),
     iand_m: |m, v| _mm256_and_si256(m, v), ior: _mm256_or_si256, ixor: _mm256_xor_si256, imax: _mm256_max_epu32,
     log2: log2f4_256, store_bytes: |p, v| store_bytes8(p, v),
+    load_cell_off: |p, neg| cell_off_add_256(p, neg),
     storei: _mm256_storeu_si256);
+
+dp_kernel!(dp_avx2_cell_off, "avx2", 8, true, __m256, __m256i,
+    set1: _mm256_set1_ps, seti: _mm256_set1_epi32, load: _mm256_loadu_ps, store: _mm256_storeu_ps,
+    add: _mm256_add_ps, mul: _mm256_mul_ps, sub: _mm256_sub_ps, max: |a, b| _mm256_max_ps(a, b),
+    gt: |a, b| _mm256_castps_si256(_mm256_cmp_ps::<_CMP_GT_OQ>(a, b)), sel: |m, a, b| _mm256_blendv_epi8(b, a, m),
+    iand_m: |m, v| _mm256_and_si256(m, v), ior: _mm256_or_si256, ixor: _mm256_xor_si256, imax: _mm256_max_epu32,
+    log2: log2f4_256, store_bytes: |p, v| store_bytes8(p, v),
+    load_cell_off: |p, neg| cell_off_add_256(p, neg),
+    storei: _mm256_storeu_si256);
+
+#[allow(clippy::too_many_arguments)]
+fn dp_scalar(q: &QProfile, lmax: usize, local: bool, shift: f32, pen_q: f32, pen_t: f32, ws: &mut Workspace,
+             score_out: &mut [f32], i2_out: &mut [i32], j2_out: &mut [i32]) {
+    dp_scalar_impl(q, lmax, local, shift, pen_q, pen_t, false, ws, score_out, i2_out, j2_out);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dp_scalar_cell_off(q: &QProfile, lmax: usize, local: bool, shift: f32, pen_q: f32, pen_t: f32, ws: &mut Workspace,
+                      score_out: &mut [f32], i2_out: &mut [i32], j2_out: &mut [i32]) {
+    dp_scalar_impl(q, lmax, local, shift, pen_q, pen_t, true, ws, score_out, i2_out, j2_out);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dp_scalar_impl(q: &QProfile, lmax: usize, local: bool, shift: f32, pen_q: f32, pen_t: f32, cell_off: bool, ws: &mut Workspace,
+                  score_out: &mut [f32], i2_out: &mut [i32], j2_out: &mut [i32]) {
+    const FMIN: f32 = -f32::MAX;
+    let smin = if local { 0.0f32 } else { FMIN };
+    let rows = lmax + 1;
+    let maxps = |a: f32, b: f32| if a > b { a } else { b };
+    for j in 0..=lmax {
+        let r = j * 5;
+        ws.row[r] = (-(j as i32)) as f32 * pen_t;
+        ws.row[r + 1] = FMIN;
+        ws.row[r + 2] = FMIN;
+        ws.row[r + 3] = FMIN;
+        ws.row[r + 4] = FMIN;
+    }
+    let (mut score, mut i2, mut j2) = (FMIN, 0i32, 0i32);
+    for i in 1..=q.lq {
+        let mut d_mm = (-((i - 1) as i32)) as f32 * pen_q;
+        let (mut d_dg, mut d_mi, mut d_gd, mut d_im) = (FMIN, FMIN, FMIN, FMIN);
+        ws.row[0] = (-(i as i32)) as f32 * pen_q;
+        ws.row[1] = FMIN;
+        ws.row[2] = FMIN;
+        ws.row[3] = FMIN;
+        ws.row[4] = FMIN;
+        let qtr1 = &q.tr[(i - 1) * 7..i * 7];
+        let qtr0 = &q.tr[i * 7..i * 7 + 7];
+        let qp = &q.p[i * 20..i * 20 + 20];
+        let find_max = local || i == q.lq;
+        let btrow = i * rows;
+        let mut s_mm = 0.0f32;
+        for j in 1..=lmax {
+            let t1 = &ws.ttr[(j - 1) * 7..j * 7];
+            let t0 = &ws.ttr[j * 7..j * 7 + 7];
+            let v = (d_mm + qtr1[T_M2M]) + t1[T_M2M];
+            let mut code = if v > smin { 2u8 } else { 0u8 };
+            s_mm = maxps(smin, v);
+            let v = (d_gd + qtr1[T_M2M]) + t1[T_D2M];
+            if v > s_mm { code |= 3; }
+            s_mm = maxps(s_mm, v);
+            let v = (d_im + qtr1[T_I2M]) + t1[T_M2M];
+            if v > s_mm { code = code.max(4); }
+            s_mm = maxps(s_mm, v);
+            let v = (d_dg + qtr1[T_D2M]) + t1[T_M2M];
+            if v > s_mm { code = code.max(5); }
+            s_mm = maxps(s_mm, v);
+            let v = (d_mi + qtr1[T_M2M]) + t1[T_I2M];
+            if v > s_mm { code = code.max(6); }
+            s_mm = maxps(s_mm, v);
+
+            let tpj = &ws.tp[j * 20..j * 20 + 20];
+            let mut r0 = tpj[0] * qp[0];
+            let mut r1 = tpj[1] * qp[1];
+            let mut r2 = tpj[2] * qp[2];
+            let mut r3 = tpj[3] * qp[3];
+            let mut a = 4;
+            while a < 20 {
+                r0 += tpj[a] * qp[a];
+                r1 += tpj[a + 1] * qp[a + 1];
+                r2 += tpj[a + 2] * qp[a + 2];
+                r3 += tpj[a + 3] * qp[a + 3];
+                a += 4;
+            }
+            s_mm += crate::viterbi::log2f4((r0 + r1) + (r2 + r3)) + shift;
+
+            let cj1 = (j - 1) * 5;
+            let cj = j * 5;
+            let (mm_j1, gd_j1, im_j1) = (ws.row[cj1], ws.row[cj1 + 3], ws.row[cj1 + 4]);
+            let (mm_j, dg_j, mi_j) = (ws.row[cj], ws.row[cj + 1], ws.row[cj + 2]);
+            d_mm = mm_j; d_dg = dg_j; d_mi = mi_j; d_gd = ws.row[cj + 3]; d_im = ws.row[cj + 4];
+
+            let a1 = mm_j1 + t1[T_M2D];
+            let c1 = gd_j1 + t1[T_D2D];
+            if a1 > c1 { code ^= 8; }
+            let mut s_gd = maxps(a1, c1);
+            let a1 = (mm_j1 + qtr0[T_M2I]) + t1[T_M2M];
+            let c1 = (im_j1 + qtr0[T_I2I]) + t1[T_M2M];
+            if a1 > c1 { code ^= 16; }
+            let mut s_im = maxps(a1, c1);
+            let a1 = mm_j + qtr1[T_M2D];
+            let c1 = dg_j + qtr1[T_D2D];
+            if a1 > c1 { code ^= 32; }
+            let mut s_dg = maxps(a1, c1);
+            let a1 = (mm_j + qtr1[T_M2M]) + t0[T_M2I];
+            let c1 = (mi_j + qtr1[T_M2M]) + t0[T_I2I];
+            if a1 > c1 { code ^= 64; }
+            let mut s_mi = maxps(a1, c1);
+
+            if cell_off {
+                let add = if ws.bt[btrow + j] & 0x80 != 0 { FMIN } else { 0.0 };
+                s_mm += add; s_gd += add; s_im += add; s_dg += add; s_mi += add;
+            }
+            ws.row[cj] = s_mm;
+            ws.row[cj + 1] = s_dg;
+            ws.row[cj + 2] = s_mi;
+            ws.row[cj + 3] = s_gd;
+            ws.row[cj + 4] = s_im;
+            ws.bt[btrow + j] = code;
+            if find_max && s_mm > score {
+                score = s_mm; i2 = i as i32; j2 = j as i32;
+            }
+        }
+        if !local && s_mm > score {
+            score = s_mm; i2 = i as i32; j2 = lmax as i32;
+        }
+    }
+    score_out[0] = score; i2_out[0] = i2; j2_out[0] = j2;
+}

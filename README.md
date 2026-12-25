@@ -78,10 +78,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>CPU=CU13=CU12 exact (IEEE-754 LDDT)</sub></td>
     </tr>
     <tr>
-      <td rowspan="2"><b><a href="tools/hhsuite-fast/README.md">hhsuite-fast</a></b><br><sub>HH-suite 3.3.0 (v0.2.0) · <a href="https://github.com/soedinglab/hh-suite">Code</a> · <a href="https://doi.org/10.1186/s12859-019-3019-7">Paper</a></sub></td>
+      <td rowspan="2"><b><a href="tools/hhsuite-fast/README.md">hhsuite-fast</a></b><br><sub>HH-suite 3.3.0 (v0.3.0) · <a href="https://github.com/soedinglab/hh-suite">Code</a> · <a href="https://doi.org/10.1186/s12859-019-3019-7">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-2-5-6-4x.svg" alt="2.5-6.4x"><br><sub>4.74× <code>hhsearch</code> 16t / 3.06× <code>hhblits -n 2</code> vs v0.1 · 2.92× / 2.29× vs stock 3.3.0</sub></td>
-      <td><sub>2.14s → <b>0.45s</b> (<code>hhsearch</code> 16t) · 2.49s → <b>0.81s</b> (<code>hhblits</code> 16t)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-2-5-6-4x.svg" alt="2.5-6.4x"><br><sub>10.8× <code>hhblits -n 2</code> · 7.79× <code>hhsearch</code> (16t, v0.3.0: 1.57× / 1.33× 1t vs v0.2.0)</sub></td>
+      <td><sub>2.31s → <b>0.30s</b> (<code>hhsearch</code> 16t) · 4.36s → <b>0.41s</b> (<code>hhblits</code> 16t)</sub></td>
       <td><sub>673M → <b>66M</b> (−10×, 0 VRAM)</sub></td>
       <td><sub>100% byte-exact <code>.hhr</code> + <code>-oa3m</code></sub></td>
     </tr>

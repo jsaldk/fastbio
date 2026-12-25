@@ -62,9 +62,6 @@ pub fn run(q: &QProfile, ts: &[TView], dp: DpParams, gpu: Option<&Cuda>) -> Vec<
 
 fn run_cpu(q: &QProfile, ts: &[TView], dp: DpParams) -> Vec<VitOut> {
     let width = best_width();
-    if width == 1 {
-        panic!("this CPU has neither AVX2 nor AVX-512F; the scalar Viterbi path is not built");
-    }
     // longest first, so lanes of a batch have similar lengths (padding wastes lanes)
     let mut order: Vec<usize> = (0..ts.len()).collect();
     order.sort_by(|&a, &b| ts[b].l.cmp(&ts[a].l).then(a.cmp(&b)));
@@ -99,6 +96,53 @@ fn run_cpu(q: &QProfile, ts: &[TView], dp: DpParams) -> Vec<VitOut> {
         });
     }
     out.into_inner().unwrap().into_iter().map(|v| v.expect("pass1: template not aligned")).collect()
+}
+
+/// Run an alternative Viterbi pass (with excluded cells) on CPU using the widest SIMD kernel.
+pub fn run_cpu_cell_off(
+    q: &QProfile,
+    ts: &[TView],
+    excluded: &[&[crate::viterbi::ExcludedPath]],
+    dp: DpParams,
+) -> Vec<VitOut> {
+    if ts.is_empty() {
+        return Vec::new();
+    }
+    let width = best_width();
+    let mut order: Vec<usize> = (0..ts.len()).collect();
+    order.sort_by(|&a, &b| ts[b].l.cmp(&ts[a].l).then(a.cmp(&b)));
+    let batches: Vec<&[usize]> = order.chunks(width).collect();
+    let next = AtomicUsize::new(0);
+    let out: Mutex<Vec<Option<VitOut>>> = Mutex::new((0..ts.len()).map(|_| None).collect());
+    let nw = crate::util::workers().min(batches.len()).max(1);
+    let work = || {
+        let mut ws = Workspace::default();
+        let mut local: Vec<(usize, VitOut)> = Vec::new();
+        loop {
+            let b = next.fetch_add(1, Ordering::Relaxed);
+            if b >= batches.len() {
+                break;
+            }
+            let views: Vec<TView> = batches[b].iter().map(|&k| TView { l: ts[k].l, p: ts[k].p, tr: ts[k].tr }).collect();
+            let exs: Vec<&[crate::viterbi::ExcludedPath]> = batches[b].iter().map(|&k| excluded[k]).collect();
+            let res = crate::viterbi_simd::align_batch_cell_off(q, &views, &exs, dp.local, dp.shift, dp.pen_q, dp.pen_t, width, &mut ws);
+            local.extend(batches[b].iter().copied().zip(res));
+        }
+        let mut o = out.lock().unwrap();
+        for (k, v) in local {
+            o[k] = Some(v);
+        }
+    };
+    if nw == 1 {
+        work();
+    } else {
+        std::thread::scope(|sc| {
+            for _ in 0..nw {
+                sc.spawn(work);
+            }
+        });
+    }
+    out.into_inner().unwrap().into_iter().map(|v| v.expect("alt pass: template not aligned")).collect()
 }
 
 fn run_gpu(q: &QProfile, ts: &[TView], dp: DpParams, cuda: &Cuda) -> Vec<VitOut> {
