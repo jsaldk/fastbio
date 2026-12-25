@@ -29,7 +29,7 @@ def equal(got, expected):
                          f'{got[first:first+16]!r} vs {expected[first:first+16]!r}')
 
 
-def run(argv, *, stdin=None, status=0, full=False, limit=None):
+def run(argv, *, stdin=None, status=0, full=False, limit=None, diagnostic=None):
     def limits():
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         if limit:
@@ -47,6 +47,9 @@ def run(argv, *, stdin=None, status=0, full=False, limit=None):
             require(rc in (1, 2) and err, f'expected diagnosed rejection, exit {rc} {err}')
         else:
             require(rc == status, f'exit {rc}, expected {status} {err}')
+        if diagnostic:
+            require(diagnostic in err.lower(), f'wrong diagnostic {err!r}')
+            require(output.tell() == 0, 'partial output on allocation failure')
         require(output.tell() <= 32 * M, 'oversized output')
         output.seek(0)
         return output.read()
@@ -139,7 +142,8 @@ def gzip_cases(test, directory, binary):
         for size in ('8M', str(2**64-1)):
             test(f'refuse-block-{n}-{size}', lambda: run(
                 [binary, '-c', '-p', str(n), '-b', size, '-'],
-                stdin=b'x', limit=12, status=None))
+                stdin=b'x', limit=12, status=1,
+                diagnostic='out of memory' if size == '8M' else 'block size too large'))
     for cap in (96, 24):
         test(f'address-space-{cap}MiB', lambda: equal(gzip.decompress(
             run([binary, '-c', '-p', '1', '-b', '8M', '-'], stdin=raw, limit=cap)), raw),
