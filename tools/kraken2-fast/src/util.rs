@@ -124,18 +124,35 @@ impl Drop for MappedFile {
     }
 }
 
-/// Append the decimal representation of `v`.
+/// Append the decimal representation of `v` using a two-digit lookup table.
 #[inline]
 pub fn push_u64(out: &mut Vec<u8>, mut v: u64) {
+    const DIGITS: &[u8; 200] = b"0001020304050607080910111213141516171819\
+        2021222324252627282930313233343536373839\
+        4041424344454647484950515253545556575859\
+        6061626364656667686970717273747576777879\
+        8081828384858687888990919293949596979899";
+    if v < 10 {
+        out.push(b'0' + v as u8);
+        return;
+    }
     let mut buf = [0u8; 20];
     let mut i = 20;
-    loop {
+    while v >= 100 {
+        let d = ((v % 100) * 2) as usize;
+        v /= 100;
+        i -= 2;
+        buf[i] = DIGITS[d];
+        buf[i + 1] = DIGITS[d + 1];
+    }
+    if v >= 10 {
+        let d = (v * 2) as usize;
+        i -= 2;
+        buf[i] = DIGITS[d];
+        buf[i + 1] = DIGITS[d + 1];
+    } else {
         i -= 1;
-        buf[i] = b'0' + (v % 10) as u8;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
+        buf[i] = b'0' + v as u8;
     }
     out.extend_from_slice(&buf[i..]);
 }

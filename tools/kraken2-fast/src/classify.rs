@@ -146,21 +146,40 @@ impl<'a> CpuEngine<'a> {
         ws.lk_hc.clear();
         ws.lk_idx.clear();
         let min_hash = self.opts.min_hash_value;
-        for u in &ws.units {
-            let mut last = u64::MAX;
-            for &m in &ws.run_vals[u.run_start..u.run_end] {
-                if m == AMBIG_MIN || m == last {
-                    continue;
+        let fmod = &self.hash.fmod;
+        if min_hash == 0 {
+            for u in &ws.units {
+                let mut last = u64::MAX;
+                for &m in &ws.run_vals[u.run_start..u.run_end] {
+                    if m == AMBIG_MIN || m == last {
+                        continue;
+                    }
+                    last = m;
+                    let hc = murmur3(m);
+                    ws.lk_hc.push(hc);
+                    ws.lk_idx.push(fmod.rem(hc));
                 }
-                last = m;
-                let hc = murmur3(m);
-                ws.lk_hc.push(hc);
-                ws.lk_idx.push(if min_hash != 0 && hc < min_hash { u64::MAX } else { self.hash.fmod.rem(hc) });
+            }
+        } else {
+            for u in &ws.units {
+                let mut last = u64::MAX;
+                for &m in &ws.run_vals[u.run_start..u.run_end] {
+                    if m == AMBIG_MIN || m == last {
+                        continue;
+                    }
+                    last = m;
+                    let hc = murmur3(m);
+                    ws.lk_hc.push(hc);
+                    ws.lk_idx.push(if hc < min_hash { u64::MAX } else { fmod.rem(hc) });
+                }
             }
         }
         let n = ws.lk_hc.len();
         ws.lk_val.clear();
-        ws.lk_val.resize(n, 0);
+        ws.lk_val.reserve(n);
+        // SAFETY: probe_batch unconditionally writes every element of out[0..n].
+        #[allow(clippy::uninit_vec)]
+        unsafe { ws.lk_val.set_len(n); }
         let t = crate::prof::start();
         crate::simd::probe_batch(self.hash.cells, self.hash.capacity, self.hash.value_bits, &ws.lk_hc, &ws.lk_idx, &mut ws.lk_val);
         t.stop(crate::prof::PROBE_KERNEL);
@@ -250,13 +269,20 @@ fn c_double_to_u32(v: f64) -> u32 {
 
 /// `ResolveTree` from classify.cc.
 pub fn resolve_tree(hits: &[(u32, u64)], tax: &Taxonomy, total_minimizers: u64, confidence: f64) -> u32 {
+    if hits.is_empty() {
+        return 0;
+    }
+    let required = c_double_to_u32((confidence * total_minimizers as f64).ceil());
+    if hits.len() == 1 {
+        let (t, c) = hits[0];
+        return if (c as u32) >= required { t } else { 0 };
+    }
     let mut max_taxon = 0u32;
     let mut max_score = 0u32;
-    let required = c_double_to_u32((confidence * total_minimizers as f64).ceil());
-    for &(t, _) in hits {
-        let mut score = 0u32;
+    for &(t, c) in hits {
+        let mut score = c as u32;
         for &(t2, c2) in hits {
-            if tax.is_a_ancestor_of_b(t2, t) {
+            if t2 != t && tax.is_a_ancestor_of_b(t2, t) {
                 score = score.wrapping_add(c2 as u32);
             }
         }
@@ -266,6 +292,9 @@ pub fn resolve_tree(hits: &[(u32, u64)], tax: &Taxonomy, total_minimizers: u64, 
         } else if score == max_score {
             max_taxon = tax.lca(max_taxon, t);
         }
+    }
+    if required == 0 {
+        return max_taxon;
     }
     max_score = hits.iter().find(|e| e.0 == max_taxon).map(|e| e.1 as u32).unwrap_or(0);
     while max_taxon != 0 && max_score < required {

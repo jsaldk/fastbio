@@ -154,16 +154,7 @@ impl ScanParams {
             (false, 4) if !self.dna => self.scan_w::<4, 0, RLE>(seq, out, ends),
             _ => {
                 if RLE {
-                    let mut tmp = Vec::with_capacity(seq.len() - self.k + 1);
-                    self.scan_deque(seq, &mut tmp);
-                    for (i, &v) in tmp.iter().enumerate() {
-                        if i == 0 || v != tmp[i - 1] {
-                            out.push(v);
-                            ends.push(i as u32 + 1);
-                        } else {
-                            *ends.last_mut().unwrap() = i as u32 + 1;
-                        }
-                    }
+                    self.scan_deque_rle(seq, out, ends);
                 } else {
                     self.scan_deque(seq, out)
                 }
@@ -200,9 +191,8 @@ impl ScanParams {
         let base = out.len();
         let ebase = ends.len();
         let n = seq.len();
-        // RLE state: number of runs so far, previous value
         let mut nr = 0usize;
-        let mut prev = u64::MAX - 1; // never a per-k-mer value
+        let mut prev = u64::MAX - 1;
         unsafe {
             if !RLE {
                 out.set_len(base + n - k + 1);
@@ -249,6 +239,60 @@ impl ScanParams {
             if RLE {
                 out.set_len(base + nr);
                 ends.set_len(ebase + nr);
+            }
+        }
+    }
+
+    /// General window with direct RLE emission (avoids temporary Vec allocation).
+    fn scan_deque_rle(&self, seq: &[u8], out: &mut Vec<u64>, ends: &mut Vec<u32>) {
+        let (k, l, w) = (self.k, self.l, self.w);
+        let cap = (w + 1).next_power_of_two();
+        let cmask = cap - 1;
+        let mut dq_val = vec![0u64; cap];
+        let mut dq_pos = vec![0usize; cap];
+        let (mut head, mut tail) = (0usize, 0usize);
+        let rshift = 2 * (l as u32 - 1);
+        let (mut fwd, mut rev) = (0u64, 0u64);
+        let mut clean = 0usize;
+        let mut prev = u64::MAX - 1;
+        for (i, &ch) in seq.iter().enumerate() {
+            let c = self.lut[ch as usize];
+            if c == 0xFF {
+                clean = 0;
+                head = tail;
+            } else {
+                clean += 1;
+                fwd = ((fwd << self.bits) | c as u64) & self.lmer_mask;
+                if self.dna {
+                    rev = (rev >> 2) | (((c ^ 3) as u64) << rshift);
+                }
+                if clean >= l {
+                    let mut cand = self.canonical(fwd, rev);
+                    if self.spaced != 0 {
+                        cand &= self.spaced;
+                    }
+                    cand ^= self.toggle;
+                    while tail != head && dq_val[(tail - 1) & cmask] > cand {
+                        tail -= 1;
+                    }
+                    dq_val[tail & cmask] = cand;
+                    dq_pos[tail & cmask] = i;
+                    tail += 1;
+                    if dq_pos[head & cmask] + w <= i {
+                        head += 1;
+                    }
+                }
+            }
+            if i + 1 >= k {
+                let v = if clean >= k { dq_val[head & cmask] ^ self.toggle } else { AMBIG_MIN };
+                let end = (i + 2 - k) as u32;
+                if v != prev {
+                    out.push(v);
+                    ends.push(end);
+                    prev = v;
+                } else if let Some(last) = ends.last_mut() {
+                    *last = end;
+                }
             }
         }
     }
@@ -313,14 +357,22 @@ fn revcom_v0(kmer: u64, n: u32) -> u64 {
 /// `TranslateToAllFrames` from `aa_translate.cc`.
 pub fn translate_to_all_frames(dna: &[u8], frames: &mut [Vec<u8>; 6]) {
     const MAP: &[u8; 64] = b"KKNNRRSSTTTTIMIIEEDDGGGGAAAAVVVVQQHHRRRRPPPPLLLL**YY*WCCSSSSLLFF";
-    let mut fwd_t = [0xFFu8; 256];
-    let mut rev_t = [0xFFu8; 256];
-    for (c, f, r) in [(b'A', 0u8, 0x30u8), (b'G', 1, 0x20), (b'C', 2, 0x10), (b'T', 3, 0x00)] {
-        fwd_t[c as usize] = f;
-        fwd_t[c.to_ascii_lowercase() as usize] = f;
-        rev_t[c as usize] = r;
-        rev_t[c.to_ascii_lowercase() as usize] = r;
-    }
+    const FWD_T: [u8; 256] = {
+        let mut t = [0xFFu8; 256];
+        t[b'A' as usize] = 0; t[b'a' as usize] = 0;
+        t[b'G' as usize] = 1; t[b'g' as usize] = 1;
+        t[b'C' as usize] = 2; t[b'c' as usize] = 2;
+        t[b'T' as usize] = 3; t[b't' as usize] = 3;
+        t
+    };
+    const REV_T: [u8; 256] = {
+        let mut t = [0xFFu8; 256];
+        t[b'A' as usize] = 0x30; t[b'a' as usize] = 0x30;
+        t[b'G' as usize] = 0x20; t[b'g' as usize] = 0x20;
+        t[b'C' as usize] = 0x10; t[b'c' as usize] = 0x10;
+        t[b'T' as usize] = 0x00; t[b't' as usize] = 0x00;
+        t
+    };
     let max_size = dna.len() / 3 + 1;
     for f in frames.iter_mut() {
         f.clear();
@@ -340,8 +392,8 @@ pub fn translate_to_all_frames(dna: &[u8], frames: &mut [Vec<u8>; 6]) {
         if ambig > 0 {
             ambig -= 1;
         }
-        let fc = fwd_t[ch as usize];
-        let rc = rev_t[ch as usize];
+        let fc = FWD_T[ch as usize];
+        let rc = REV_T[ch as usize];
         if fc == 0xFF {
             ambig = 3;
         } else {
@@ -556,7 +608,7 @@ mod tests {
                 let mut st = 0u32;
                 for (v, e) in vals.iter().zip(&ends) {
                     assert!(*e > st);
-                    expanded.extend(std::iter::repeat(*v).take((*e - st) as usize));
+                    expanded.extend(std::iter::repeat_n(*v, (*e - st) as usize));
                     st = *e;
                 }
                 assert_eq!(expanded, want);

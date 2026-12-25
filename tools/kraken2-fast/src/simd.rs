@@ -10,6 +10,7 @@ extern "C" {
 }
 
 /// Resolve a batch of hash probes (`idx == u64::MAX` = skipped, yields 0).
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub fn probe_batch(table: *const u32, capacity: u64, value_bits: u32, hc: &[u64], idx: &[u64], out: &mut [u32]) {
     assert!(hc.len() == idx.len() && idx.len() == out.len());
     let n = hc.len();

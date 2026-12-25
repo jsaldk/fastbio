@@ -42,21 +42,25 @@ static inline uint32_t probe_scalar(const uint32_t *table, uint64_t capacity, ui
     }
 }
 
-#define PF_DIST 16
+#define PF_DIST 24
 #define NO_PROBE UINT64_MAX
 
 static inline void prefetch_cells(const uint32_t *table, uint64_t idx) {
-    __builtin_prefetch(table + idx, 0, 3);
-    __builtin_prefetch(table + idx + 15, 0, 3);
+    /* One 64-byte cache line holds 16 uint32_t cells. Only prefetch the next
+     * line when the probe starts near a cache-line boundary, avoiding ~2x
+     * wasted DRAM bandwidth at multi-thread concurrency. */
+    __builtin_prefetch(table + idx, 0, 2);
+    if (__builtin_expect((idx & 15) >= 13, 0))
+        __builtin_prefetch(table + idx + 15, 0, 2);
 }
 
 void k2f_probe_scalar(const uint32_t *table, uint64_t capacity, uint32_t vb, const uint64_t *hc,
                       const uint64_t *idx, uint32_t *out, size_t n) {
     uint32_t vmask = (uint32_t)((1ull << vb) - 1);
     for (size_t j = 0; j < n && j < PF_DIST; j++)
-        if (idx[j] != NO_PROBE) __builtin_prefetch(table + idx[j], 0, 3);
+        if (idx[j] != NO_PROBE) __builtin_prefetch(table + idx[j], 0, 2);
     for (size_t j = 0; j < n; j++) {
-        if (j + PF_DIST < n && idx[j + PF_DIST] != NO_PROBE) __builtin_prefetch(table + idx[j + PF_DIST], 0, 3);
+        if (j + PF_DIST < n && idx[j + PF_DIST] != NO_PROBE) __builtin_prefetch(table + idx[j + PF_DIST], 0, 2);
         out[j] = idx[j] == NO_PROBE ? 0 : probe_scalar(table, capacity, vb, vmask, hc[j], idx[j], idx[j]);
     }
 }
@@ -75,22 +79,25 @@ void k2f_probe_avx2(const uint32_t *table, uint64_t capacity, uint32_t vb, const
         if (j + PF_DIST < n && idx[j + PF_DIST] != NO_PROBE) prefetch_cells(table, idx[j + PF_DIST]);
         uint64_t i0 = idx[j];
         if (i0 == NO_PROBE) { out[j] = 0; continue; }
-        if (i0 + 16 > capacity) {
+        if (__builtin_expect(i0 + 16 > capacity, 0)) {
             out[j] = probe_scalar(table, capacity, vb, vmask, hc[j], i0, i0);
             continue;
         }
         const __m256i key = _mm256_set1_epi32((int)(uint32_t)(hc[j] >> (32 + vb)));
         __m256i a = _mm256_loadu_si256((const __m256i *)(table + i0));
-        __m256i b = _mm256_loadu_si256((const __m256i *)(table + i0 + 8));
         __m256i ea = _mm256_cmpeq_epi32(_mm256_and_si256(a, vm), zero);
-        __m256i eb = _mm256_cmpeq_epi32(_mm256_and_si256(b, vm), zero);
         __m256i ka = _mm256_cmpeq_epi32(_mm256_srl_epi32(a, shift), key);
-        __m256i kb = _mm256_cmpeq_epi32(_mm256_srl_epi32(b, shift), key);
         uint32_t ma = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_or_si256(ea, ka)));
+        if (__builtin_expect(ma != 0, 1)) {
+            out[j] = table[i0 + (uint32_t)__builtin_ctz(ma)] & vmask;
+            continue;
+        }
+        __m256i b = _mm256_loadu_si256((const __m256i *)(table + i0 + 8));
+        __m256i eb = _mm256_cmpeq_epi32(_mm256_and_si256(b, vm), zero);
+        __m256i kb = _mm256_cmpeq_epi32(_mm256_srl_epi32(b, shift), key);
         uint32_t mb = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_or_si256(eb, kb)));
-        uint32_t stop = ma | (mb << 8);
-        if (__builtin_expect(stop != 0, 1)) {
-            out[j] = table[i0 + (uint32_t)__builtin_ctz(stop)] & vmask;
+        if (__builtin_expect(mb != 0, 1)) {
+            out[j] = table[i0 + 8 + (uint32_t)__builtin_ctz(mb)] & vmask;
         } else {
             uint64_t nx = i0 + 16 == capacity ? 0 : i0 + 16;
             out[j] = nx == i0 ? 0 : probe_scalar(table, capacity, vb, vmask, hc[j], i0, nx);
@@ -110,7 +117,7 @@ void k2f_probe_avx512(const uint32_t *table, uint64_t capacity, uint32_t vb, con
         if (j + PF_DIST < n && idx[j + PF_DIST] != NO_PROBE) prefetch_cells(table, idx[j + PF_DIST]);
         uint64_t i0 = idx[j];
         if (i0 == NO_PROBE) { out[j] = 0; continue; }
-        if (i0 + 16 > capacity) {
+        if (__builtin_expect(i0 + 16 > capacity, 0)) {
             out[j] = probe_scalar(table, capacity, vb, vmask, hc[j], i0, i0);
             continue;
         }

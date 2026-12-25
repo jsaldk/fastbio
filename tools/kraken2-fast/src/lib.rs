@@ -148,7 +148,7 @@ pub fn run_main(args: Vec<String>) -> i32 {
                 die_plain(255, &format!("{}: {} does not exist!", prog, f));
             }
         }
-        if c.paired && (c.files.len() % 2 != 0 || c.files.is_empty()) {
+        if c.paired && (!c.files.len().is_multiple_of(2) || c.files.is_empty()) {
             die_plain(255, &format!("{}: --paired requires positive and even number filenames", prog));
         }
         if c.confidence < 0.0 {

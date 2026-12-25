@@ -207,6 +207,9 @@ pub fn process_input(ctx: &Ctx, input: Input, outputs: &mut Outputs, totals: &mu
     let (done_tx, done_rx) = sync_channel::<Done>(threads * 2);
     // spent block buffers go back to the reader (no fresh page faults per block)
     let (recycle_tx, recycle_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    // spent Done output buffers go back to workers (no repeated mmap/faults)
+    let (done_recycle_tx, done_recycle_rx) = std::sync::mpsc::channel::<Done>();
+    let done_recycle_rx = Mutex::new(done_recycle_rx);
     let job_rx = Mutex::new(job_rx);
     let first_id = *next_id;
     let single_file_pairs = ctx.single_file_pairs;
@@ -290,12 +293,21 @@ pub fn process_input(ctx: &Ctx, input: Input, outputs: &mut Outputs, totals: &mu
             let done_tx = done_tx.clone();
             let job_rx = &job_rx;
             let recycle_tx = recycle_tx.clone();
+            let done_recycle_rx = &done_recycle_rx;
             s.spawn(move || {
                 let mut w = Worker::new(ctx, recycle_tx);
                 loop {
                     let job = { job_rx.lock().unwrap().recv() };
                     let Ok(job) = job else { break };
-                    let d = w.process(job);
+                    let mut d = done_recycle_rx.lock().unwrap().try_recv().unwrap_or_default();
+                    d.kraken.clear();
+                    d.c1.clear();
+                    d.c2.clear();
+                    d.u1.clear();
+                    d.u2.clear();
+                    d.calls.clear();
+                    d.stats = Stats::default();
+                    w.process_into(job, &mut d);
                     if done_tx.send(d).is_err() {
                         break;
                     }
@@ -306,12 +318,19 @@ pub fn process_input(ctx: &Ctx, input: Input, outputs: &mut Outputs, totals: &mu
         drop(recycle_tx);
 
         // ordered writer (this thread)
-        write_in_order(ctx, done_rx, outputs, totals, first_id);
+        write_in_order(ctx, done_rx, done_recycle_tx, outputs, totals, first_id);
         *next_id = reader.join().unwrap();
     });
 }
 
-fn write_in_order(ctx: &Ctx, rx: Receiver<Done>, outputs: &mut Outputs, totals: &mut RunTotals, first_id: u64) {
+fn write_in_order(
+    ctx: &Ctx,
+    rx: Receiver<Done>,
+    done_recycle_tx: std::sync::mpsc::Sender<Done>,
+    outputs: &mut Outputs,
+    totals: &mut RunTotals,
+    first_id: u64,
+) {
     let mut pending: BTreeMap<u64, Done> = BTreeMap::new();
     let mut next = first_id;
     let tty = unsafe { libc::isatty(2) } == 1;
@@ -331,6 +350,7 @@ fn write_in_order(ctx: &Ctx, rx: Receiver<Done>, outputs: &mut Outputs, totals: 
             let t = crate::prof::start();
             outputs.write(&d);
             t.stop(crate::prof::WRITE);
+            let _ = done_recycle_tx.send(d);
             next += 1;
         }
     }
@@ -414,10 +434,10 @@ impl<'a> Worker<'a> {
         }
     }
 
-    fn process(&mut self, job: Job) -> Done {
+    fn process_into(&mut self, job: Job, d: &mut Done) {
         let ctx = self.ctx;
         let opts = ctx.opts;
-        let mut d = Done { id: job.id, ..Default::default() };
+        d.id = job.id;
         let t = crate::prof::start();
         // Parse every chunk and pair up fragments the upstream way.
         let mut blocks: Vec<(ParsedBlock, Option<ParsedBlock>, usize)> = Vec::with_capacity(job.chunks.len());
@@ -535,7 +555,6 @@ impl<'a> Worker<'a> {
             }
         }
         t.stop(crate::prof::POST);
-        d
     }
 }
 

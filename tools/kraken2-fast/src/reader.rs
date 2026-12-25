@@ -435,7 +435,7 @@ impl BatchLoader {
             last = (p, nl);
             p = next;
             let done = match fmt {
-                Format::Fastq => *line_count % 4 == 0,
+                Format::Fastq => (*line_count).is_multiple_of(4),
                 Format::Fasta => avail[next] == b'>',
             };
             if done {
@@ -491,7 +491,7 @@ impl BatchLoader {
             }
             valid = true;
             if fmt == Format::Fastq {
-                if line_count % 4 == 0 {
+                if line_count.is_multiple_of(4) {
                     record_count -= 1;
                 }
             } else if ins.peek() == Some(b'>') {
@@ -608,7 +608,8 @@ pub fn parse_block(text: Vec<u8>, format: Format, max_records: usize) -> ParsedB
         die_tool(EX_DATAERR, "input block exceeds 4 GiB");
     }
     let mut records = Vec::new();
-    let mut arena = Vec::with_capacity(text.len());
+    let arena_cap = if format == Format::Fastq { text.len() / 2 } else { text.len() };
+    let mut arena = Vec::with_capacity(arena_cap);
     {
         let d = &text[..];
         let mut is = MemStream { d, pos: 0, eof: false, fail: false };
@@ -639,9 +640,7 @@ pub fn parse_block(text: Vec<u8>, format: Format, max_records: usize) -> ParsedB
             if he - hs <= 1 {
                 break;
             }
-            let id_end = d[hs + 1..he]
-                .iter()
-                .position(|&c| c == b' ' || c == b'\t' || c == b'\r')
+            let id_end = memchr::memchr3(b' ', b'\t', b'\r', &d[hs + 1..he])
                 .map(|p| hs + 1 + p)
                 .unwrap_or(he);
             let mut rec = Record {

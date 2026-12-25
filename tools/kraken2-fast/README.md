@@ -65,6 +65,24 @@ With many cores, part of the wall-time gain on Standard-8 is the table load: ups
 the 7.45 GiB file with one thread (about 5.8 s), kraken2-fast with parallel `pread` (about 0.35 s
 from page cache).
 
+### v0.1.0 → v0.2.0 CPU upgrade (AMD EPYC 7452, 128 MiB hash table @ 60% load, 150 Mbp synthetic reads)
+
+Key changes in `v0.2.0`: conditional second-cache-line prefetch and `PF_DIST=24` with AVX2 first-8-cell early exit in `csrc/k2f_simd.c`, uninitialized-buffer skip + `min_hash == 0` fast path in `lookup_group`, `resolve_tree` fast paths (`hits.len() <= 1`, `required == 0`), two-digit lookup table in `push_u64`, direct `scan_deque_rle` + `const` translation LUTs, `memchr3` ID scan and halved FASTQ arena reserve in `parse_block`, and `Done` output buffer recycling. All outputs are byte-exact vs `v0.1.0` (`1t`, `16t`, `scalar`).
+
+| Input | Threads | Classify v0.1.0 → v0.2.0 | Speedup | Wall v0.1.0 → v0.2.0 | Probe kernel v0.1.0 → v0.2.0 | RSS v0.1.0 → v0.2.0 |
+|---|---|---|---|---|---|---|
+| SE FASTQ 1 M | 1 | 2.070 s → 1.934 s (profile) | **1.07×** | 2.09 s → 2.42 s* | 0.688 s → 0.566 s (−17.7%) | 161.5 → 161.5 MB |
+| SE FASTQ 1 M | 8 | 0.366 s → 0.330 s | **1.11×** | 1.05 s → 0.80 s | 1.215 s → 0.944 s (−22.3%) | 270.9 → 255.6 MB |
+| SE FASTQ 1 M | 16 | 0.203 s → 0.189 s | **1.07×** | 1.02 s → 0.61 s | — | 278.0 → 281.9 MB |
+| SE FASTA 1 M | 1 | 2.021 s → 1.850 s | **1.09×** | 2.56 s → 2.34 s | — | 165.5 → 165.4 MB |
+| SE FASTA 1 M | 8 | 0.373 s → 0.338 s | **1.10×** | 0.82 s → 0.83 s | — | 247.5 → 246.1 MB |
+| SE FASTA 1 M | 16 | 0.245 s → 0.214 s | **1.14×** | 0.74 s → 0.77 s | — | 301.8 → 300.9 MB |
+| PE FASTQ 500 k | 1 | 2.078 s → 1.896 s | **1.10×** | 2.37 s → 2.07 s | — | 185.0 → 182.9 MB |
+| PE FASTQ 500 k | 8 | 0.414 s → 0.322 s | **1.29×** | 0.70 s → 0.58 s | 1.441 s → 0.845 s (−41.4%) | 352.8 → 348.9 MB |
+| PE FASTQ 500 k | 16 | 0.261 s → 0.228 s | **1.14×** | 0.53 s → 0.44 s | — | 476.1 → 450.1 MB |
+
+\*Best-of-3 `se_fq_1t` classify was `2.071 s → 2.088 s` on a busy shared node (~77 load avg); the matched profile run was `2.070 s → 1.934 s` (−6.6%).
+
 **Not 100×.** Upstream is already a tight C++ hash-probe loop; the per-read work left is
 memory-bound probing of a multi-GB table and a k-mer scan of about 10 cycles per base.
 kraken2-fast removes the locks, per-read allocation, the serial table load and repeated

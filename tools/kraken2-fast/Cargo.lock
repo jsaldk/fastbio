@@ -38,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "kraken2-fast"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bzip2",
  "cc",
