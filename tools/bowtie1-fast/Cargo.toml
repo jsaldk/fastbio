@@ -1,6 +1,6 @@
 [package]
 name = "bowtie1-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Clean-room pure-Rust + C11 AVX-512/AVX2 SIMD + optional dual CUDA 13/12 ungapped FM-index short-read aligner drop-in compatible with Bowtie 1 (v0.12.7)"
 license = "MIT"

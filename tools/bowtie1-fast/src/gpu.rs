@@ -377,6 +377,7 @@ impl CudaBackend {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn align_se_batch(
         &self,
         seqs: &[u8],

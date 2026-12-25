@@ -53,13 +53,11 @@ impl<R: Read> BitReader<R> {
     #[inline]
     fn ensure_bits(&mut self, n: u32) -> io::Result<()> {
         while self.bit_cnt < n {
-            if self.pos >= self.len {
-                if self.refill_bytes()? == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "unexpected EOF in deflate stream",
-                    ));
-                }
+            if self.pos >= self.len && self.refill_bytes()? == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF in deflate stream",
+                ));
             }
             self.bit_buf |= (self.buf[self.pos] as u64) << self.bit_cnt;
             self.pos += 1;
@@ -128,10 +126,27 @@ impl<R: Read> BitReader<R> {
     }
 }
 
+const FAST_BITS: u32 = 9;
+const FAST_SIZE: usize = 1 << FAST_BITS;
+const FAST_MASK: u64 = (FAST_SIZE as u64) - 1;
+
 struct HuffTable {
     max_bits: u32,
     counts: [u16; 16],
     symbols: Vec<u16>,
+    /// Packed primary lookup table for codes of length <= FAST_BITS:
+    /// entry = (len << 16) | sym, or 0 if invalid / longer than FAST_BITS.
+    fast: [u32; FAST_SIZE],
+}
+
+#[inline(always)]
+fn reverse_bits(mut x: u32, bits: u32) -> u32 {
+    let mut r = 0u32;
+    for _ in 0..bits {
+        r = (r << 1) | (x & 1);
+        x >>= 1;
+    }
+    r
 }
 
 impl HuffTable {
@@ -156,22 +171,78 @@ impl HuffTable {
             total = total.saturating_add(counts[b]);
         }
         let mut symbols = vec![0u16; total as usize];
+        let mut next_code = [0u32; 16];
+        let mut code = 0u32;
+        for b in 1..16 {
+            code = (code + counts[b - 1] as u32) << 1;
+            next_code[b] = code;
+        }
+        let mut fast = [0u32; FAST_SIZE];
         for (sym, &l) in lengths.iter().enumerate() {
             if l > 0 {
-                let idx = offsets[l as usize] as usize;
-                offsets[l as usize] += 1;
+                let len = l as usize;
+                let idx = offsets[len] as usize;
+                offsets[len] += 1;
                 symbols[idx] = sym as u16;
+                let c = next_code[len];
+                next_code[len] += 1;
+                if (len as u32) <= FAST_BITS {
+                    let rev = reverse_bits(c, len as u32) as usize;
+                    let step = 1usize << len;
+                    let packed = ((len as u32) << 16) | (sym as u32);
+                    let mut fill = rev;
+                    while fill < FAST_SIZE {
+                        fast[fill] = packed;
+                        fill += step;
+                    }
+                }
             }
         }
         Ok(Self {
             max_bits,
             counts,
             symbols,
+            fast,
         })
+    }
+
+    #[inline(always)]
+    fn try_fill_bits<R: Read>(br: &mut BitReader<R>) {
+        while br.bit_cnt <= 56 && br.pos < br.len {
+            br.bit_buf |= (unsafe { *br.buf.get_unchecked(br.pos) } as u64) << br.bit_cnt;
+            br.pos += 1;
+            br.bit_cnt += 8;
+        }
     }
 
     #[inline]
     fn decode<R: Read>(&self, br: &mut BitReader<R>) -> io::Result<u16> {
+        if br.bit_cnt < FAST_BITS {
+            Self::try_fill_bits(br);
+            if br.bit_cnt < FAST_BITS && br.pos >= br.len {
+                let _ = br.refill_bytes()?;
+                Self::try_fill_bits(br);
+            }
+        }
+        if br.bit_cnt >= FAST_BITS {
+            let entry = self.fast[(br.bit_buf & FAST_MASK) as usize];
+            if entry != 0 {
+                let len = entry >> 16;
+                br.bit_buf >>= len;
+                br.bit_cnt -= len;
+                return Ok((entry & 0xFFFF) as u16);
+            }
+        } else {
+            let entry = self.fast[(br.bit_buf & FAST_MASK) as usize];
+            if entry != 0 {
+                let len = entry >> 16;
+                if len <= br.bit_cnt {
+                    br.bit_buf >>= len;
+                    br.bit_cnt -= len;
+                    return Ok((entry & 0xFFFF) as u16);
+                }
+            }
+        }
         let mut code: i32 = 0;
         let mut first: i32 = 0;
         let mut index: i32 = 0;
@@ -213,18 +284,10 @@ const CL_ORDER: [usize; 19] = [
 
 fn fixed_tables() -> (HuffTable, HuffTable) {
     let mut lit = [0u8; 288];
-    for i in 0..=143 {
-        lit[i] = 8;
-    }
-    for i in 144..=255 {
-        lit[i] = 9;
-    }
-    for i in 256..=279 {
-        lit[i] = 7;
-    }
-    for i in 280..=287 {
-        lit[i] = 8;
-    }
+    lit[..=143].fill(8);
+    lit[144..=255].fill(9);
+    lit[256..=279].fill(7);
+    lit[280..=287].fill(8);
     let dist = [5u8; 32];
     (
         HuffTable::build(&lit).unwrap(),
@@ -268,6 +331,7 @@ pub struct AutoReader<R: Read> {
     inner: AutoReaderInner<R>,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum AutoReaderInner<R: Read> {
     Plain {
         reader: R,
@@ -553,11 +617,18 @@ impl<R: Read> Read for AutoReader<R> {
                                 }
                                 let dist = DIST_BASE[dsym] as usize
                                     + br.read_bits(DIST_EXTRA[dsym] as u32)? as usize;
-                                for _ in 0..length {
-                                    let b = window[(*win_pos + 32768 - dist) & 32767];
-                                    out.push(b);
-                                    window[*win_pos] = b;
-                                    *win_pos = (*win_pos + 1) & 32767;
+                                if dist <= *win_pos && dist >= length && *win_pos + length <= 32768 {
+                                    let src = *win_pos - dist;
+                                    out.extend_from_slice(&window[src..src + length]);
+                                    window.copy_within(src..src + length, *win_pos);
+                                    *win_pos = (*win_pos + length) & 32767;
+                                } else {
+                                    for _ in 0..length {
+                                        let b = window[(*win_pos + 32768 - dist) & 32767];
+                                        out.push(b);
+                                        window[*win_pos] = b;
+                                        *win_pos = (*win_pos + 1) & 32767;
+                                    }
                                 }
                             }
                         }

@@ -3,7 +3,7 @@
 use crate::simd::SimdMode;
 use std::path::Path;
 
-pub const VERSION_STR: &str = "0.12.7 (bowtie1-fast 0.1.0)";
+pub const VERSION_STR: &str = "0.12.7 (bowtie1-fast 0.2.0)";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceMode {
@@ -122,6 +122,7 @@ pub struct AlignArgs {
 }
 
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum CommandMode {
     Build(BuildArgs),
     Align(AlignArgs),

@@ -1,6 +1,6 @@
 //! Bowtie 1 (v0.12.7) exact zero-allocation tabular (8-column) and SAM (`-S`) output formatting.
 
-use crate::align::{Hit, PairHit, PairOutcome, ReadOutcome};
+use crate::align::{Hit, OutcomeTag, PairHit, PairOutcome, ReadOutcome};
 use crate::cli::{AlignArgs, VERSION_STR};
 use crate::ebwt::EbwtIndex;
 use crate::simd::unpack_ref;
@@ -13,6 +13,12 @@ pub struct FormatScratch {
     pub qual_buf: Vec<u8>,
     pub ref_buf: Vec<u8>,
     pub mm_buf: Vec<u8>,
+}
+
+impl Default for FormatScratch {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl FormatScratch {
@@ -215,6 +221,7 @@ fn trim_sam_pe_qname(name: &[u8]) -> &[u8] {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn format_single_output_fast(
     idx: &EbwtIndex,
     name: &[u8],
@@ -225,11 +232,36 @@ pub fn format_single_output_fast(
     fs: &mut FormatScratch,
     out: &mut Vec<u8>,
 ) {
+    match outcome {
+        ReadOutcome::Aligned(hits, other) => {
+            format_single_output_parts(idx, name, seq, qual, hits, OutcomeTag::Aligned(*other), args, fs, out);
+        }
+        ReadOutcome::Unaligned => {
+            format_single_output_parts(idx, name, seq, qual, &[], OutcomeTag::Unaligned, args, fs, out);
+        }
+        ReadOutcome::MaxSuppressed => {
+            format_single_output_parts(idx, name, seq, qual, &[], OutcomeTag::MaxSuppressed, args, fs, out);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn format_single_output_parts(
+    idx: &EbwtIndex,
+    name: &[u8],
+    seq: &[u8],
+    qual: &[u8],
+    hits: &[Hit],
+    tag: OutcomeTag,
+    args: &AlignArgs,
+    fs: &mut FormatScratch,
+    out: &mut Vec<u8>,
+) {
     if args.sam {
         let qname = trim_qname(name);
-        match outcome {
-            ReadOutcome::Aligned(hits, other) => {
-                let is_cap_m = args.max_report_cap_m.map(|m| *other > m).unwrap_or(false);
+        match tag {
+            OutcomeTag::Aligned(other) => {
+                let is_cap_m = args.max_report_cap_m.map(|m| other > m).unwrap_or(false);
                 let mapq = if is_cap_m { 0u32 } else { args.mapq as u32 };
                 for h in hits {
                     let flag: u32 = if h.is_rc { 16 } else { 0 };
@@ -262,8 +294,8 @@ pub fn format_single_output_fast(
                     out.push(b'\n');
                 }
             }
-            ReadOutcome::Unaligned | ReadOutcome::MaxSuppressed => {
-                let xm: u8 = if matches!(outcome, ReadOutcome::MaxSuppressed) {
+            OutcomeTag::Unaligned | OutcomeTag::MaxSuppressed => {
+                let xm: u8 = if matches!(tag, OutcomeTag::MaxSuppressed) {
                     b'1'
                 } else {
                     b'0'
@@ -279,7 +311,7 @@ pub fn format_single_output_fast(
                 out.push(b'\n');
             }
         }
-    } else if let ReadOutcome::Aligned(hits, other) = outcome {
+    } else if let OutcomeTag::Aligned(other) = tag {
         let suppress = !args.suppress_cols.is_empty();
         for h in hits {
             orient_seq_qual(seq, qual, h.is_rc, &mut fs.seq_buf, &mut fs.qual_buf);
@@ -304,7 +336,7 @@ pub fn format_single_output_fast(
                 out.push(b'\t');
                 out.extend_from_slice(&fs.qual_buf);
                 out.push(b'\t');
-                push_u32(out, *other);
+                push_u32(out, other);
                 out.push(b'\t');
                 out.extend_from_slice(&fs.mm_buf);
                 out.push(b'\n');
@@ -325,7 +357,7 @@ pub fn format_single_output_fast(
                         4 => push_u32(out, pos),
                         5 => out.extend_from_slice(&fs.seq_buf),
                         6 => out.extend_from_slice(&fs.qual_buf),
-                        7 => push_u32(out, *other),
+                        7 => push_u32(out, other),
                         8 => out.extend_from_slice(&fs.mm_buf),
                         _ => {}
                     }
@@ -350,11 +382,78 @@ pub fn format_pair_output_fast(
     fs: &mut FormatScratch,
     out: &mut Vec<u8>,
 ) {
+    match outcome {
+        PairOutcome::Aligned(pairs, other) => {
+            format_pair_output_parts(
+                idx,
+                name1,
+                seq1,
+                qual1,
+                name2,
+                seq2,
+                qual2,
+                pairs,
+                OutcomeTag::Aligned(*other),
+                args,
+                fs,
+                out,
+            );
+        }
+        PairOutcome::Unaligned => {
+            format_pair_output_parts(
+                idx,
+                name1,
+                seq1,
+                qual1,
+                name2,
+                seq2,
+                qual2,
+                &[],
+                OutcomeTag::Unaligned,
+                args,
+                fs,
+                out,
+            );
+        }
+        PairOutcome::MaxSuppressed => {
+            format_pair_output_parts(
+                idx,
+                name1,
+                seq1,
+                qual1,
+                name2,
+                seq2,
+                qual2,
+                &[],
+                OutcomeTag::MaxSuppressed,
+                args,
+                fs,
+                out,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn format_pair_output_parts(
+    idx: &EbwtIndex,
+    name1: &[u8],
+    seq1: &[u8],
+    qual1: &[u8],
+    name2: &[u8],
+    seq2: &[u8],
+    qual2: &[u8],
+    pairs: &[PairHit],
+    tag: OutcomeTag,
+    args: &AlignArgs,
+    fs: &mut FormatScratch,
+    out: &mut Vec<u8>,
+) {
     if args.sam {
         let qname = trim_sam_pe_qname(name1);
-        match outcome {
-            PairOutcome::Aligned(pairs, other) => {
-                let is_cap_m = args.max_report_cap_m.map(|m| *other > m).unwrap_or(false);
+        match tag {
+            OutcomeTag::Aligned(other) => {
+                let is_cap_m = args.max_report_cap_m.map(|m| other > m).unwrap_or(false);
                 let mapq = if is_cap_m { 0u32 } else { args.mapq as u32 };
                 for PairHit { h1, h2, .. } in pairs {
                     let m1_first = h1.ref_off <= h2.ref_off;
@@ -364,7 +463,8 @@ pub fn format_pair_output_fast(
                         (h2, seq2, qual2, false, h1, seq1, qual1)
                     };
                     let tlen_abs = ((sh.ref_off + sseq.len() as u32) as i64) - (fh.ref_off as i64);
-                    let items: [(&Hit, &[u8], &[u8], bool, &Hit, i64); 2] = [
+                    type SamMate<'a> = (&'a Hit, &'a [u8], &'a [u8], bool, &'a Hit, i64);
+                    let items: [SamMate<'_>; 2] = [
                         (fh, fseq, fqual, f_is_m1, sh, tlen_abs),
                         (sh, sseq, squal, !f_is_m1, fh, -tlen_abs),
                     ];
@@ -415,8 +515,8 @@ pub fn format_pair_output_fast(
                     }
                 }
             }
-            PairOutcome::Unaligned | PairOutcome::MaxSuppressed => {
-                let xm: u8 = if matches!(outcome, PairOutcome::MaxSuppressed) {
+            OutcomeTag::Unaligned | OutcomeTag::MaxSuppressed => {
+                let xm: u8 = if matches!(tag, OutcomeTag::MaxSuppressed) {
                     b'1'
                 } else {
                     b'0'
@@ -436,10 +536,11 @@ pub fn format_pair_output_fast(
                 }
             }
         }
-    } else if let PairOutcome::Aligned(pairs, other) = outcome {
+    } else if let OutcomeTag::Aligned(other) = tag {
         for PairHit { h1, h2, .. } in pairs {
             let m1_first = h1.ref_off <= h2.ref_off;
-            let ordered: [(&Hit, &[u8], &[u8], &[u8], u8); 2] = if m1_first {
+            type TabMate<'a> = (&'a Hit, &'a [u8], &'a [u8], &'a [u8], u8);
+            let ordered: [TabMate<'_>; 2] = if m1_first {
                 [(h1, name1, seq1, qual1, b'1'), (h2, name2, seq2, qual2, b'2')]
             } else {
                 [(h2, name2, seq2, qual2, b'2'), (h1, name1, seq1, qual1, b'1')]
@@ -473,7 +574,7 @@ pub fn format_pair_output_fast(
                 out.push(b'\t');
                 out.extend_from_slice(&fs.qual_buf);
                 out.push(b'\t');
-                push_u32(out, *other);
+                push_u32(out, other);
                 out.push(b'\t');
                 out.extend_from_slice(&fs.mm_buf);
                 out.push(b'\n');

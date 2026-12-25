@@ -33,7 +33,7 @@ fn simd_kernels_exact_parity_across_isa() {
     unsafe { bwt1_revcomp_codes_scalar(s_enc.as_ptr(), s_rc.as_mut_ptr(), dna.len()) };
 
     // Build 2-bit packed reference of 200 bases
-    let mut packed = vec![0u8; 50];
+    let mut packed = [0u8; 50];
     for i in 0..200 {
         let c = ((i * 7 + 3) & 3) as u8;
         packed[i >> 2] |= c << ((i & 3) << 1);

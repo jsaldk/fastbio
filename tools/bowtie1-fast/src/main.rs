@@ -1,8 +1,9 @@
 //! Main entry point for `bowtie1-fast` (multi-call `bowtie` and `bowtie-build`).
 
 use bowtie1_fast::align::{
-    align_pair_cpu, align_single_cpu, align_single_slices, finalize_single_hits, maq_round_qual,
-    AlignScratch, Hit, PairHit, PairOutcome, ReadOutcome,
+    align_pair_cpu, align_pair_cpu_reuse, align_single_cpu, align_single_cpu_reuse,
+    align_single_slices_reuse, finalize_single_hits, maq_round_qual, AlignScratch, Hit,
+    OutcomeTag, PairHit, PairOutcome, ReadOutcome,
 };
 use bowtie1_fast::cli::{
     dispatch_and_parse, print_bowtie_help, print_build_help, AlignArgs, AlignPolicy, CommandMode,
@@ -11,7 +12,8 @@ use bowtie1_fast::cli::{
 use bowtie1_fast::ebwt::{load_index, run_build, EbwtIndex};
 use bowtie1_fast::gpu::{CudaAlignCfg, CudaBackend, CudaHit, CudaPairHit};
 use bowtie1_fast::output::{
-    format_pair_output_fast, format_sam_header, format_single_output_fast, FormatScratch,
+    format_pair_output_fast, format_pair_output_parts, format_sam_header,
+    format_single_output_fast, format_single_output_parts, FormatScratch,
 };
 use bowtie1_fast::seqio::{FastFastqReader, FlatFastqChunk, ReadPair, ReadStream};
 use bowtie1_fast::simd::configure_simd;
@@ -159,6 +161,7 @@ fn trim_slice(s: &[u8], t5: usize, t3: usize) -> &[u8] {
 }
 
 /// Zero-allocation parallel single-end FASTQ processor (CPU or GPU).
+#[allow(clippy::too_many_arguments)]
 fn process_flat_fastq_chunk(
     gpu: Option<&CudaBackend>,
     idx: &EbwtIndex,
@@ -207,23 +210,20 @@ fn process_flat_fastq_chunk(
             offsets.push(seqs.len() as u32);
             lengths.push(s.len() as u32);
             seqs.extend_from_slice(s);
-            let qlen = q_raw.len();
             if do_maq_round {
                 for i in 0..s.len() {
-                    let pq = if i < qlen {
-                        q_raw[i].saturating_sub(qual_offset)
-                    } else {
-                        40
-                    };
+                    let pq = q_raw
+                        .get(i)
+                        .map(|&q| q.saturating_sub(qual_offset))
+                        .unwrap_or(40);
                     quals.push(maq_round_qual(pq));
                 }
             } else {
                 for i in 0..s.len() {
-                    let pq = if i < qlen {
-                        q_raw[i].saturating_sub(qual_offset)
-                    } else {
-                        40
-                    };
+                    let pq = q_raw
+                        .get(i)
+                        .map(|&q| q.saturating_sub(qual_offset))
+                        .unwrap_or(40);
                     quals.push(pq);
                 }
             }
@@ -243,7 +243,7 @@ fn process_flat_fastq_chunk(
         )?;
 
         let fmt_threads = args.threads.max(1).min(n);
-        let chunk_sz = (n + fmt_threads - 1) / fmt_threads;
+        let chunk_sz = n.div_ceil(fmt_threads);
         let results: Vec<ChunkRes> = std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(fmt_threads);
             for t in 0..fmt_threads {
@@ -274,7 +274,12 @@ fn process_flat_fastq_chunk(
                         let rid = first_id + (st + k) as u64;
                         let cnt = cslice[k];
                         let oc = if cnt < 0 {
-                            align_single_slices(idx, seq, q_raw, qual_offset, rid, args, &mut sc)
+                            let tag = align_single_slices_reuse(idx, seq, q_raw, qual_offset, rid, args, &mut sc);
+                            match tag {
+                                OutcomeTag::Aligned(o) => ReadOutcome::Aligned(sc.hits.clone(), o),
+                                OutcomeTag::Unaligned => ReadOutcome::Unaligned,
+                                OutcomeTag::MaxSuppressed => ReadOutcome::MaxSuppressed,
+                            }
                         } else {
                             hit_vec.clear();
                             let base = k * stride;
@@ -360,7 +365,7 @@ fn process_flat_fastq_chunk(
 
     // CPU zero-allocation parallel path!
     let n_threads = args.threads.min(n).max(1);
-    let chunk_sz = (n + n_threads - 1) / n_threads;
+    let chunk_sz = n.div_ceil(n_threads);
 
     let run_slice = |st: usize, en: usize| -> ChunkRes {
         let sslice = &spans[st..en];
@@ -379,18 +384,18 @@ fn process_flat_fastq_chunk(
             let seq = trim_slice(&raw[ss as usize..se as usize], args.trim5, args.trim3);
             let q_raw = trim_slice(&raw[qs as usize..qe as usize], args.trim5, args.trim3);
             let rid = first_id + (st + k) as u64;
-            let oc = align_single_slices(idx, seq, q_raw, qual_offset, rid, args, &mut sc);
-            match &oc {
-                ReadOutcome::Aligned(v, _) => {
+            let tag = align_single_slices_reuse(idx, seq, q_raw, qual_offset, rid, args, &mut sc);
+            match tag {
+                OutcomeTag::Aligned(_) => {
                     al += 1;
-                    rep += v.len() as u64;
+                    rep += sc.hits.len() as u64;
                     if need_side { tags.push(0); }
                 }
-                ReadOutcome::Unaligned => {
+                OutcomeTag::Unaligned => {
                     un += 1;
                     if need_side { tags.push(1); }
                 }
-                ReadOutcome::MaxSuppressed => {
+                OutcomeTag::MaxSuppressed => {
                     sup += 1;
                     if need_side { tags.push(2); }
                 }
@@ -409,7 +414,7 @@ fn process_flat_fastq_chunk(
                 }
                 &norm_q
             };
-            format_single_output_fast(idx, name, seq, q_out, &oc, args, &mut fs, &mut buf);
+            format_single_output_parts(idx, name, seq, q_out, &sc.hits, tag, args, &mut fs, &mut buf);
         }
         ChunkRes {
             buf,
@@ -479,7 +484,7 @@ fn process_batch_cpu(
 ) -> io::Result<()> {
     let n = batch.len();
     let n_threads = args.threads.min(n).max(1);
-    let chunk_sz = (n + n_threads - 1) / n_threads;
+    let chunk_sz = n.div_ceil(n_threads);
     let need_side = side.al.is_some() || side.un.is_some() || side.max.is_some();
 
     struct ChunkResult {
@@ -503,23 +508,23 @@ fn process_batch_cpu(
         let (mut al, mut un, mut sup, mut rep) = (0u64, 0u64, 0u64, 0u64);
         for pair in slice {
             if let Some(m2) = &pair.m2 {
-                let oc = align_pair_cpu(idx, &pair.m1, m2, args, &mut sc);
-                match &oc {
-                    PairOutcome::Aligned(v, _) => {
+                let tag = align_pair_cpu_reuse(idx, &pair.m1, m2, args, &mut sc);
+                match tag {
+                    OutcomeTag::Aligned(_) => {
                         al += 1;
-                        rep += v.len() as u64;
+                        rep += sc.pair_hits.len() as u64;
                         if need_side { tags.push(0); }
                     }
-                    PairOutcome::Unaligned => {
+                    OutcomeTag::Unaligned => {
                         un += 1;
                         if need_side { tags.push(1); }
                     }
-                    PairOutcome::MaxSuppressed => {
+                    OutcomeTag::MaxSuppressed => {
                         sup += 1;
                         if need_side { tags.push(2); }
                     }
                 }
-                format_pair_output_fast(
+                format_pair_output_parts(
                     idx,
                     &pair.m1.name,
                     &pair.m1.seq,
@@ -527,34 +532,36 @@ fn process_batch_cpu(
                     &m2.name,
                     &m2.seq,
                     &m2.qual,
-                    &oc,
+                    &sc.pair_hits,
+                    tag,
                     args,
                     &mut fs,
                     &mut buf,
                 );
             } else {
-                let oc = align_single_cpu(idx, &pair.m1, args, &mut sc);
-                match &oc {
-                    ReadOutcome::Aligned(v, _) => {
+                let tag = align_single_cpu_reuse(idx, &pair.m1, args, &mut sc);
+                match tag {
+                    OutcomeTag::Aligned(_) => {
                         al += 1;
-                        rep += v.len() as u64;
+                        rep += sc.hits.len() as u64;
                         if need_side { tags.push(0); }
                     }
-                    ReadOutcome::Unaligned => {
+                    OutcomeTag::Unaligned => {
                         un += 1;
                         if need_side { tags.push(1); }
                     }
-                    ReadOutcome::MaxSuppressed => {
+                    OutcomeTag::MaxSuppressed => {
                         sup += 1;
                         if need_side { tags.push(2); }
                     }
                 }
-                format_single_output_fast(
+                format_single_output_parts(
                     idx,
                     &pair.m1.name,
                     &pair.m1.seq,
                     &pair.m1.qual,
-                    &oc,
+                    &sc.hits,
+                    tag,
                     args,
                     &mut fs,
                     &mut buf,
@@ -677,7 +684,7 @@ fn process_batch_gpu(
         )?;
 
         let fmt_threads = args.threads.max(1).min(n);
-        let chunk_sz = (n + fmt_threads - 1) / fmt_threads;
+        let chunk_sz = n.div_ceil(fmt_threads);
         struct FmtChunk {
             buf: Vec<u8>,
             al: u64,
@@ -834,7 +841,7 @@ fn process_batch_gpu(
         )?;
 
         let fmt_threads = args.threads.max(1).min(n);
-        let chunk_sz = (n + fmt_threads - 1) / fmt_threads;
+        let chunk_sz = n.div_ceil(fmt_threads);
         struct FmtChunk {
             buf: Vec<u8>,
             al: u64,

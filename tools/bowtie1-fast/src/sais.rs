@@ -154,9 +154,9 @@ fn sais_u32_gt(text: &[u32], k: usize) -> Vec<u32> {
     }
 
     let mut num_lms = 0usize;
-    for i in 1..n {
+    for (i, &ch) in text.iter().enumerate().take(n).skip(1) {
         if is_lms(&is_s, i) {
-            let c = text[i] as usize;
+            let c = ch as usize;
             bkt_ptr[c] -= 1;
             sa[bkt_ptr[c] as usize] = i as u32;
             num_lms += 1;

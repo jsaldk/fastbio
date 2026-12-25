@@ -1199,7 +1199,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/bowtie1-fast/README.md">bowtie1-fast</a></b><br><sub>Bowtie 1 v0.12.7 (<code>bowtie</code> &amp; <code>bowtie-build</code>) · <a href="https://github.com/BenLangmead/bowtie">Code</a> · <a href="https://doi.org/10.1186/gb-2009-10-3-r25">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-2-3-5-2x.svg" alt="2.3-5.2x"><br><sub>5.19× <code>-v 0</code> 16t / <code>-v 2</code> 1t · 4.96× <code>bowtie-build</code> · 3.53× <code>-n 2</code> 16t</sub></td>
+      <td><img height="20" src="assets/badges/cpu-2-3-5-2x.svg" alt="2.3-5.2x"><br><sub>5.19× <code>-v 0</code> 16t / <code>-v 2</code> 1t · 4.96× <code>bowtie-build</code> · 3.53× <code>-n 2</code> 16t · v0.2.0: 2.55× PE <code>-v 2</code> (1t) · 1.46× (8t) · 1.27× SE <code>-v 0</code> (16t) vs v0.1.0</sub></td>
       <td><sub>3.53s → <b>0.68s</b> (1M <code>-v 0</code>) · 3.37s → <b>0.68s</b> (build)</sub></td>
       <td><sub>9M → <b>56M</b> RAM (0 VRAM, AVX-512 / AVX2)</sub></td>
       <td><sub>100.00% mapped · bidir <code>.ebwt</code> <code>diff=0</code></sub></td>

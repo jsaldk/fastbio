@@ -371,6 +371,15 @@ impl EbwtIndex {
     /// unambiguous fragment (never crossing an `N` stretch or contig boundary).
     #[inline]
     pub fn joined_to_ref(&self, joined_off: u32, read_len: u32) -> Option<(u32, u32)> {
+        if self.rstarts.len() == 1 {
+            let rs = unsafe { *self.rstarts.get_unchecked(0) };
+            let flen = unsafe { *self.frag_lens.get_unchecked(0) };
+            let intra = joined_off.checked_sub(rs.joined_off)?;
+            if intra + read_len > flen {
+                return None;
+            }
+            return Some((rs.ref_idx, rs.ref_off + intra));
+        }
         let idx = self
             .rstarts
             .partition_point(|r| r.joined_off <= joined_off)
@@ -394,6 +403,15 @@ impl EbwtIndex {
     /// `[J + F - (rev_off - J + match_len) .. J + F - (rev_off - J))`!
     #[inline]
     pub fn rev_joined_to_fwd_joined(&self, rev_joined_off: u32, match_len: u32) -> Option<u32> {
+        if self.rstarts.len() == 1 {
+            let rs = unsafe { *self.rstarts.get_unchecked(0) };
+            let flen = unsafe { *self.frag_lens.get_unchecked(0) };
+            let intra = rev_joined_off.checked_sub(rs.joined_off)?;
+            if intra + match_len > flen {
+                return None;
+            }
+            return Some(rs.joined_off + flen - intra - match_len);
+        }
         let idx = self
             .rstarts
             .partition_point(|r| r.joined_off <= rev_joined_off)
@@ -410,6 +428,18 @@ impl EbwtIndex {
     /// Given `(ref_idx, ref_off)` and `len`, return the forward `joined_off` if valid inside a single fragment.
     #[inline]
     pub fn ref_to_joined(&self, ref_idx: u32, ref_off: u32, len: u32) -> Option<u32> {
+        if self.rstarts.len() == 1 {
+            let rs = unsafe { *self.rstarts.get_unchecked(0) };
+            if rs.ref_idx != ref_idx {
+                return None;
+            }
+            let flen = unsafe { *self.frag_lens.get_unchecked(0) };
+            let intra = ref_off.checked_sub(rs.ref_off)?;
+            if intra + len > flen {
+                return None;
+            }
+            return Some(rs.joined_off + intra);
+        }
         // Binary search by (ref_idx, ref_off) in rstarts (which is strictly sorted by (ref_idx, ref_off))
         let idx = self
             .rstarts
@@ -456,10 +486,12 @@ fn read_file_all(path: &str) -> io::Result<Vec<u8>> {
 
 /// Parse one half (`.1.ebwt` + `.2.ebwt`, or `.rev.1.ebwt` + `.rev.2.ebwt`) into an `FmHalf`
 /// plus optional metadata (`plen`, `rstarts`, `ref_names`).
+type EbwtHalfLoaded = (FmHalf, u32, Vec<u32>, Vec<RStart>, Vec<String>);
+
 fn load_ebwt_half(
     ebwt1_path: &str,
     ebwt2_path: &str,
-) -> io::Result<(FmHalf, u32, Vec<u32>, Vec<RStart>, Vec<String>)> {
+) -> io::Result<EbwtHalfLoaded> {
     let b1 = read_file_all(ebwt1_path)?;
     let b2 = read_file_all(ebwt2_path)?;
     let mut pos = 0usize;
@@ -511,7 +543,7 @@ fn load_ebwt_half(
     let side_bwt_bytes = side_sz - 8;
     let side_bwt_len = side_bwt_bytes * 4;
     let bwt_len = len + 1;
-    let mut num_sides = ((bwt_len as usize) + side_bwt_len - 1) / side_bwt_len;
+    let mut num_sides = (bwt_len as usize).div_ceil(side_bwt_len);
     if (num_sides & 1) == 1 {
         num_sides += 1;
     }
@@ -574,7 +606,7 @@ fn load_ebwt_half(
         ));
     }
     let off_step = 1u32 << off_rate;
-    let expected_sa = ((bwt_len + off_step - 1) / off_step) as usize;
+    let expected_sa = bwt_len.div_ceil(off_step) as usize;
     if p2 + expected_sa * 4 > b2.len() {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -587,7 +619,7 @@ fn load_ebwt_half(
     }
 
     // Convert Bowtie 1 two-sided BWT blocks into 64-byte planar 128-char `FmBlock`s!
-    let n_blocks = ((bwt_len as usize) + 127) / 128 + 1;
+    let n_blocks = (bwt_len as usize).div_ceil(128) + 1;
     let mut blocks = vec![FmBlock::default(); n_blocks];
     let mut cum_occ = [0u32; 4];
 
@@ -653,7 +685,7 @@ fn load_ebwt_half(
             }
         }
     }
-    if (bwt_len as usize) % 128 == 0 {
+    if (bwt_len as usize).is_multiple_of(128) {
         blocks[(bwt_len as usize) >> 7].occ = cum_occ;
     }
 
@@ -764,6 +796,7 @@ pub fn load_index(base: &str) -> io::Result<EbwtIndex> {
 
 /// Build and write one half (`.1.ebwt` + `.2.ebwt` or `.rev.1.ebwt` + `.rev.2.ebwt`)
 /// strictly compatible with Bowtie 0.12.7.
+#[allow(clippy::too_many_arguments)]
 fn build_and_write_half(
     dna: &[u8],
     ebwt1_path: &str,
@@ -806,7 +839,7 @@ fn build_and_write_half(
     }
 
     // 2. Pack two-sided Bowtie 1 BWT buffer (64-byte sides, 224 chars/side).
-    let mut num_sides = ((bwt_len as usize) + BOWTIE1_SIDE_BWT_LEN - 1) / BOWTIE1_SIDE_BWT_LEN;
+    let mut num_sides = (bwt_len as usize).div_ceil(BOWTIE1_SIDE_BWT_LEN);
     if (num_sides & 1) == 1 {
         num_sides += 1;
     }

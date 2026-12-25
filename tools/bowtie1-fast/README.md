@@ -66,6 +66,34 @@ E. coli PE 500k x 50bp (-v 2)     GPU (L40)           5.75 s (16t)     2.49 s   
 - **Determinism:** 100% SHA-256 bit-exact across CPU 1t, CPU 16t, `--simd scalar`, `--simd avx2`, `taskset -c 0 -p 8`, `CUDA_VISIBLE_DEVICES="" --device auto`, GPU L40 (CU13 & CU12), and GPU RTX A5000 (CU13 & CU12).
 - **Exact All-Hits Parity:** 100.00% exact hit-set match vs stock Bowtie 0.12.7 on `-a -v 2` (738/738), `-a -v 2 --best --strata` (730/730), `-a -n 2 --best --strata` (775/775), and `-m 1 -v 2` (633/633).
 
+### v0.1.0 -> v0.2.0 CPU Upgrade (EPYC AVX2, median of 3 interleaved runs)
+
+Key v0.2.0 improvements: zero-allocation outcome reuse (`OutcomeTag` + hoisted mate-1 scratch buffers), iterative single-base `occ` exact extension when `rem_mm == 0` (eliminating `occ4` popcount overhead and recursion), single-fragment `rstarts` fast path, skipping redundant exact-range scans during mismatch search, early-exit end-to-end paired-end mate-window rescue, SWAR 8-byte newline scanning, and a 9-bit primary Huffman lookup table with bulk non-overlapping LZ77 copy for `.gz` streaming.
+
+```
+Workload                                Mode     v0.1.0    v0.2.0    Speedup   Peak RSS (Before -> After)    Parity
+--------------------------------------  -------  --------  --------  --------  ----------------------------  ------
+4.64 Mbp SE 500k x 50bp (-v 0)          CPU 1t   1.560 s   1.540 s   1.01x     58.1 MiB -> 58.1 MiB          EXACT
+4.64 Mbp SE 500k x 50bp (-v 0)          CPU 8t   0.620 s   0.670 s   0.93x     51.6 MiB -> 52.3 MiB          EXACT
+4.64 Mbp SE 500k x 50bp (-v 0)          CPU 16t  0.650 s   0.510 s   1.27x     49.3 MiB -> 49.3 MiB          EXACT
+4.64 Mbp SE 500k x 50bp (-v 2 --best)   CPU 1t   2.900 s   2.780 s   1.04x     70.3 MiB -> 70.3 MiB          EXACT
+4.64 Mbp SE 500k x 50bp (-v 2 --best)   CPU 8t   1.330 s   1.200 s   1.11x     65.3 MiB -> 64.6 MiB          EXACT
+4.64 Mbp SE 500k x 50bp (-v 2 --best)   CPU 16t  1.270 s   1.270 s   1.00x     54.3 MiB -> 56.3 MiB          EXACT
+4.64 Mbp SE 500k x 50bp (-n 2 --best)   CPU 1t   3.960 s   3.680 s   1.08x     71.3 MiB -> 71.3 MiB          EXACT
+4.64 Mbp SE 500k x 50bp (-n 2 --best)   CPU 8t   1.610 s   1.530 s   1.05x     64.3 MiB -> 66.3 MiB          EXACT
+4.64 Mbp SE 500k x 50bp (-n 2 --best)   CPU 16t  1.250 s   1.110 s   1.13x     54.6 MiB -> 56.3 MiB          EXACT
+4.64 Mbp SE 500k x 50bp (-n 2, .fq.gz)  CPU 8t   2.100 s   1.880 s   1.12x     65.3 MiB -> 66.3 MiB          EXACT
+4.64 Mbp PE 250k x 50bp (-v 2 --best)   CPU 1t   10.640 s  4.180 s   2.55x     107.5 MiB -> 107.7 MiB        EXACT
+4.64 Mbp PE 250k x 50bp (-v 2 --best)   CPU 8t   2.970 s   2.040 s   1.46x     115.6 MiB -> 108.3 MiB        EXACT
+4.64 Mbp PE 250k x 50bp (-v 2 --best)   CPU 16t  2.160 s   1.790 s   1.21x     109.3 MiB -> 109.3 MiB        EXACT
+16 Mbp SE 250k x 100bp (-v 2 --best)    CPU 1t   3.490 s   3.400 s   1.03x     90.1 MiB -> 89.5 MiB          EXACT
+16 Mbp SE 250k x 100bp (-v 2 --best)    CPU 8t   1.500 s   1.830 s   0.82x     86.1 MiB -> 87.1 MiB          EXACT
+16 Mbp SE 250k x 100bp (-v 2 --best)    CPU 16t  1.290 s   1.110 s   1.16x     79.3 MiB -> 79.1 MiB          EXACT
+16 Mbp SE 250k x 100bp (-n 2 --best)    CPU 1t   3.340 s   3.620 s   0.92x     91.6 MiB -> 91.6 MiB          EXACT
+16 Mbp SE 250k x 100bp (-n 2 --best)    CPU 8t   1.650 s   1.880 s   0.88x     86.3 MiB -> 87.1 MiB          EXACT
+16 Mbp SE 250k x 100bp (-n 2 --best)    CPU 16t  1.360 s   1.320 s   1.03x     79.1 MiB -> 79.1 MiB          EXACT
+```
+
 ## Drop-In Usage
 
 ```bash

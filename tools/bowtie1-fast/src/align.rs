@@ -34,6 +34,13 @@ pub struct PairHit {
     pub qual_sum: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutcomeTag {
+    Aligned(u32), // other_in_stratum_count
+    Unaligned,
+    MaxSuppressed,
+}
+
 #[derive(Clone, Debug)]
 pub enum ReadOutcome {
     Aligned(Vec<Hit>, u32), // (reported hits, other_in_stratum_count)
@@ -54,12 +61,22 @@ pub struct AlignScratch {
     pub rc_codes: Vec<u8>,
     pub fwd_quals: Vec<u8>,
     pub rc_quals: Vec<u8>,
+    pub m1_fwd: Vec<u8>,
+    pub m1_rc: Vec<u8>,
+    pub m1_fq: Vec<u8>,
+    pub m1_rq: Vec<u8>,
     pub rev_pat: Vec<u8>,
     pub ref_buf: Vec<u8>,
     pub mate_win: Vec<u8>,
     pub hits: Vec<Hit>,
     pub hits2: Vec<Hit>,
     pub pair_hits: Vec<PairHit>,
+}
+
+impl Default for AlignScratch {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AlignScratch {
@@ -69,6 +86,10 @@ impl AlignScratch {
             rc_codes: Vec::with_capacity(256),
             fwd_quals: Vec::with_capacity(256),
             rc_quals: Vec::with_capacity(256),
+            m1_fwd: Vec::with_capacity(256),
+            m1_rc: Vec::with_capacity(256),
+            m1_fq: Vec::with_capacity(256),
+            m1_rq: Vec::with_capacity(256),
             rev_pat: Vec::with_capacity(256),
             ref_buf: Vec::with_capacity(512),
             mate_win: Vec::with_capacity(4096),
@@ -85,6 +106,7 @@ pub fn maq_round_qual(q: u8) -> u8 {
     ((clamped + 5) / 10) * 10
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_read_slices(
     seq: &[u8],
     qual_ascii: &[u8],
@@ -158,6 +180,7 @@ pub fn prepare_read(
 
 /// Returns `true` if a new valid hit was added.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn verify_and_push_hit(
     idx: &EbwtIndex,
     joined_off: u32,
@@ -286,6 +309,46 @@ fn backtrack_fwd_segment(
         return;
     }
     if pos < min_mm_here as usize {
+        return;
+    }
+
+    // Fast iterative exact-extension path when no mismatches remain:
+    // uses single-base `occ(lo, c)`/`occ(hi, c)` (4x fewer popcounts than `occ4`) and zero recursion.
+    if rem_mm == 0 {
+        let mut p = pos;
+        let mut cur_lo = lo;
+        let mut cur_hi = hi;
+        while p > 0 && cur_lo < cur_hi {
+            p -= 1;
+            let c = pat[p];
+            if c >= 4 {
+                return;
+            }
+            let f = fm.fchr[c as usize];
+            cur_lo = f + fm.occ(cur_lo, c);
+            cur_hi = f + fm.occ(cur_hi, c);
+        }
+        if cur_lo < cur_hi {
+            let offset_delta = seg_offset_in_read + p as u32;
+            for row in cur_lo..cur_hi {
+                let sa_pos = fm.locate(row);
+                if sa_pos >= offset_delta {
+                    let joined_off = sa_pos - offset_delta;
+                    let ok = verify_and_push_hit(
+                        idx, joined_off, read_codes, read_quals, is_rc, policy, ref_buf, out_hits,
+                    );
+                    if out_hits.len() >= max_collect {
+                        return;
+                    }
+                    if p == 0 && !ok && max_collect != usize::MAX && cur_hi - cur_lo > DIRECT_VERIFY_THRESH {
+                        if *bts_left == 0 {
+                            return;
+                        }
+                        *bts_left -= 1;
+                    }
+                }
+            }
+        }
         return;
     }
 
@@ -441,6 +504,46 @@ fn backtrack_rev_segment(
         return;
     }
 
+    if rem_mm == 0 {
+        let mut p = pos;
+        let mut cur_lo = lo;
+        let mut cur_hi = hi;
+        while p > 0 && cur_lo < cur_hi {
+            p -= 1;
+            let c = rev_pat[p];
+            if c >= 4 {
+                return;
+            }
+            let f = fm.fchr[c as usize];
+            cur_lo = f + fm.occ(cur_lo, c);
+            cur_hi = f + fm.occ(cur_hi, c);
+        }
+        if cur_lo < cur_hi {
+            let mlen = (rev_pat.len() - p) as u32;
+            for row in cur_lo..cur_hi {
+                let rev_sa = fm.locate(row);
+                if let Some(fwd_sub_joined) = idx.rev_joined_to_fwd_joined(rev_sa, mlen) {
+                    if fwd_sub_joined >= fwd_sub_start_in_read {
+                        let joined_off = fwd_sub_joined - fwd_sub_start_in_read;
+                        let ok = verify_and_push_hit(
+                            idx, joined_off, read_codes, read_quals, is_rc, policy, ref_buf, out_hits,
+                        );
+                        if out_hits.len() >= max_collect {
+                            return;
+                        }
+                        if p == 0 && !ok && max_collect != usize::MAX && cur_hi - cur_lo > DIRECT_VERIFY_THRESH {
+                            if *bts_left == 0 {
+                                return;
+                            }
+                            *bts_left -= 1;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     let next_pos = pos - 1;
     let c = rev_pat[next_pos];
     let o_lo = fm.occ4(lo);
@@ -558,15 +661,29 @@ fn search_1mm_fwd_half(
     let k = fm.fast_k as usize;
     let emit_or_extend = |lo: u32,
                           hi: u32,
+                          p: usize,
                           ref_buf: &mut Vec<u8>,
                           out_hits: &mut Vec<Hit>,
                           bts_left: &mut u32| {
         if lo >= hi || out_hits.len() >= max_collect {
             return;
         }
-        if hi - lo <= DIRECT_VERIFY_THRESH || seg_start == 0 {
+        let mut cur_lo = lo;
+        let mut cur_hi = hi;
+        let mut pp = p;
+        while pp > 0 && cur_lo < cur_hi {
+            pp -= 1;
+            let c = rpat[pp];
+            let f = fm.fchr[c as usize];
+            cur_lo = f + fm.occ(cur_lo, c);
+            cur_hi = f + fm.occ(cur_hi, c);
+        }
+        if cur_lo >= cur_hi {
+            return;
+        }
+        if cur_hi - cur_lo <= DIRECT_VERIFY_THRESH || seg_start == 0 {
             let delta = (win_start + seg_start) as u32;
-            for row in lo..hi {
+            for row in cur_lo..cur_hi {
                 let sa = fm.locate(row);
                 if sa >= delta {
                     verify_and_push_hit(
@@ -591,8 +708,8 @@ fn search_1mm_fwd_half(
                 &win[..seg_end],
                 win_start as u32,
                 seg_start,
-                lo,
-                hi,
+                cur_lo,
+                cur_hi,
                 left_rem_mm,
                 0,
                 read_codes,
@@ -613,14 +730,20 @@ fn search_1mm_fwd_half(
         let mut tail_ambig = 0usize;
         let mut tail_ambig_pos = 0usize;
         let mut base_code = 0usize;
-        for j in tail_start..rlen {
-            let b = rpat[j];
+        for &b in &rpat[tail_start..rlen] {
             if b >= 4 {
                 tail_ambig += 1;
-                tail_ambig_pos = j;
                 base_code <<= 2;
             } else {
                 base_code = (base_code << 2) | (b as usize);
+            }
+        }
+        if tail_ambig == 1 {
+            for (j, &b) in rpat[tail_start..rlen].iter().enumerate() {
+                if b >= 4 {
+                    tail_ambig_pos = tail_start + j;
+                    break;
+                }
             }
         }
         if ambig_cnt == 0 || (ambig_cnt == 1 && ambig_pos >= tail_start) {
@@ -629,8 +752,7 @@ fn search_1mm_fwd_half(
             } else {
                 (tail_start, rlen)
             };
-            for mp in mp_lo..mp_hi {
-                let orig = rpat[mp];
+            for (mp, &orig) in rpat.iter().enumerate().take(mp_hi).skip(mp_lo) {
                 let shift = 2 * (rlen - 1 - mp);
                 let cleared = base_code & !(3usize << shift);
                 for alt in 0u8..4u8 {
@@ -638,18 +760,10 @@ fn search_1mm_fwd_half(
                         continue;
                     }
                     let code = cleared | ((alt as usize) << shift);
-                    let mut lo = unsafe { *fm.fast_lo.get_unchecked(code) };
-                    let mut hi = unsafe { *fm.fast_hi.get_unchecked(code) };
-                    let mut p = tail_start;
-                    while p > 0 && lo < hi {
-                        p -= 1;
-                        let c = rpat[p];
-                        let f = fm.fchr[c as usize];
-                        lo = f + fm.occ(lo, c);
-                        hi = f + fm.occ(hi, c);
-                    }
+                    let lo = unsafe { *fm.fast_lo.get_unchecked(code) };
+                    let hi = unsafe { *fm.fast_hi.get_unchecked(code) };
                     if lo < hi {
-                        emit_or_extend(lo, hi, ref_buf, out_hits, bts_left);
+                        emit_or_extend(lo, hi, tail_start, ref_buf, out_hits, bts_left);
                         if out_hits.len() >= max_collect {
                             return;
                         }
@@ -675,18 +789,10 @@ fn search_1mm_fwd_half(
                             continue;
                         }
                         let f = fm.fchr[alt as usize];
-                        let mut lo = f + o_lo[alt as usize];
-                        let mut hi = f + o_hi[alt as usize];
-                        let mut p = mp;
-                        while p > 0 && lo < hi {
-                            p -= 1;
-                            let c = rpat[p];
-                            let f2 = fm.fchr[c as usize];
-                            lo = f2 + fm.occ(lo, c);
-                            hi = f2 + fm.occ(hi, c);
-                        }
+                        let lo = f + o_lo[alt as usize];
+                        let hi = f + o_hi[alt as usize];
                         if lo < hi {
-                            emit_or_extend(lo, hi, ref_buf, out_hits, bts_left);
+                            emit_or_extend(lo, hi, mp, ref_buf, out_hits, bts_left);
                             if out_hits.len() >= max_collect {
                                 return;
                             }
@@ -719,18 +825,10 @@ fn search_1mm_fwd_half(
                         continue;
                     }
                     let f = fm.fchr[alt as usize];
-                    let mut lo = f + o_lo[alt as usize];
-                    let mut hi = f + o_hi[alt as usize];
-                    let mut p = mp;
-                    while p > 0 && lo < hi {
-                        p -= 1;
-                        let c = rpat[p];
-                        let f2 = fm.fchr[c as usize];
-                        lo = f2 + fm.occ(lo, c);
-                        hi = f2 + fm.occ(hi, c);
-                    }
+                    let lo = f + o_lo[alt as usize];
+                    let hi = f + o_hi[alt as usize];
                     if lo < hi {
-                        emit_or_extend(lo, hi, ref_buf, out_hits, bts_left);
+                        emit_or_extend(lo, hi, mp, ref_buf, out_hits, bts_left);
                         if out_hits.len() >= max_collect {
                             return;
                         }
@@ -849,14 +947,20 @@ fn search_1mm_rev_half(
         let mut tail_ambig = 0usize;
         let mut tail_ambig_pos = 0usize;
         let mut base_code = 0usize;
-        for j in tail_start..rlen {
-            let b = rpat[j];
+        for &b in &rpat[tail_start..rlen] {
             if b >= 4 {
                 tail_ambig += 1;
-                tail_ambig_pos = j;
                 base_code <<= 2;
             } else {
                 base_code = (base_code << 2) | (b as usize);
+            }
+        }
+        if tail_ambig == 1 {
+            for (j, &b) in rpat[tail_start..rlen].iter().enumerate() {
+                if b >= 4 {
+                    tail_ambig_pos = tail_start + j;
+                    break;
+                }
             }
         }
         if ambig_cnt == 0 || (ambig_cnt == 1 && ambig_pos >= tail_start) {
@@ -865,8 +969,7 @@ fn search_1mm_rev_half(
             } else {
                 (tail_start, rlen)
             };
-            for mp in mp_lo..mp_hi {
-                let orig = rpat[mp];
+            for (mp, &orig) in rpat.iter().enumerate().take(mp_hi).skip(mp_lo) {
                 let shift = 2 * (rlen - 1 - mp);
                 let cleared = base_code & !(3usize << shift);
                 for alt in 0u8..4u8 {
@@ -996,6 +1099,7 @@ fn search_strand_pigeonhole(
     max_mm: u32,
     max_collect: usize,
     maxbts: u32,
+    skip_exact: bool,
     rev_pat: &mut Vec<u8>,
     ref_buf: &mut Vec<u8>,
     out_hits: &mut Vec<Hit>,
@@ -1007,24 +1111,26 @@ fn search_strand_pigeonhole(
     }
 
     // 0-mismatch fast path (exact match on entire window!)
-    let (lo0, hi0) = idx.fwd.exact_range(win);
-    if lo0 < hi0 {
-        let ws = win_start as u32;
-        for row in lo0..hi0 {
-            let sa = idx.fwd.locate(row);
-            if sa >= ws {
-                verify_and_push_hit(
-                    idx,
-                    sa - ws,
-                    read_codes,
-                    read_quals,
-                    is_rc,
-                    policy,
-                    ref_buf,
-                    out_hits,
-                );
-                if out_hits.len() >= max_collect {
-                    return;
+    if !skip_exact {
+        let (lo0, hi0) = idx.fwd.exact_range(win);
+        if lo0 < hi0 {
+            let ws = win_start as u32;
+            for row in lo0..hi0 {
+                let sa = idx.fwd.locate(row);
+                if sa >= ws {
+                    verify_and_push_hit(
+                        idx,
+                        sa - ws,
+                        read_codes,
+                        read_quals,
+                        is_rc,
+                        policy,
+                        ref_buf,
+                        out_hits,
+                    );
+                    if out_hits.len() >= max_collect {
+                        return;
+                    }
                 }
             }
         }
@@ -1187,8 +1293,8 @@ fn search_strand_pigeonhole(
     }
 
     let mut bounds = [0usize; 5];
-    for p in 0..=parts {
-        bounds[p] = (p * wlen) / parts;
+    for (p, slot) in bounds.iter_mut().enumerate().take(parts + 1) {
+        *slot = (p * wlen) / parts;
     }
 
     // 1. Rightmost exact chunk -> forward FM-index, extend left across [0..bounds[parts-1])
@@ -1353,21 +1459,19 @@ fn search_strand_pigeonhole(
     }
 }
 
-/// Deterministic sort & deduplicate hits by `(ref_idx, ref_off, is_rc)`.
+/// Deterministic sort & deduplicate hits in place without allocating a new `Vec<Hit>`.
 /// Ordering for `--best`: `(stratum, qual_sum, total_mms, ref_idx, ref_off, is_rc)`.
-pub fn finalize_single_hits(
+pub fn finalize_single_hits_reuse(
     hits: &mut Vec<Hit>,
     args: &AlignArgs,
     read_id: u64,
-) -> ReadOutcome {
+) -> OutcomeTag {
     if hits.is_empty() {
-        return ReadOutcome::Unaligned;
+        return OutcomeTag::Unaligned;
     }
-    // Deduplicate exact same (ref_idx, ref_off, is_rc)
     hits.sort_unstable_by_key(|h| (h.ref_idx, h.ref_off, h.is_rc));
     hits.dedup_by_key(|h| (h.ref_idx, h.ref_off, h.is_rc));
 
-    // Order deterministically: best stratum first, then lowest qual_sum, then coordinate!
     hits.sort_unstable_by_key(|h| (h.seed_mms, h.qual_sum, h.total_mms, h.ref_idx, h.ref_off, h.is_rc));
 
     let best_stratum = hits[0].seed_mms;
@@ -1377,7 +1481,6 @@ pub fn finalize_single_hits(
         hits.retain(|h| h.seed_mms == best_stratum);
     }
 
-    // Check -m / -M suppression threshold!
     let check_count = if args.strata {
         in_best_stratum
     } else {
@@ -1385,15 +1488,17 @@ pub fn finalize_single_hits(
     };
     if let Some(m) = args.max_report_m {
         if check_count > m {
-            return ReadOutcome::MaxSuppressed;
+            hits.clear();
+            return OutcomeTag::MaxSuppressed;
         }
     }
     if let Some(m) = args.max_report_cap_m {
         if check_count > m {
-            // -M reports 1 deterministic pseudo-random hit from best stratum (with MAPQ=0 handled by output)
             let pick = (read_id as usize) % (in_best_stratum as usize).max(1);
             let h = hits[pick];
-            return ReadOutcome::Aligned(vec![h], in_best_stratum);
+            hits.clear();
+            hits.push(h);
+            return OutcomeTag::Aligned(in_best_stratum);
         }
     }
 
@@ -1404,7 +1509,47 @@ pub fn finalize_single_hits(
     };
     hits.truncate(limit);
     let other = in_best_stratum.saturating_sub(1);
-    ReadOutcome::Aligned(hits.clone(), other)
+    OutcomeTag::Aligned(other)
+}
+
+pub fn finalize_single_hits(
+    hits: &mut Vec<Hit>,
+    args: &AlignArgs,
+    read_id: u64,
+) -> ReadOutcome {
+    match finalize_single_hits_reuse(hits, args, read_id) {
+        OutcomeTag::Aligned(other) => ReadOutcome::Aligned(hits.clone(), other),
+        OutcomeTag::Unaligned => ReadOutcome::Unaligned,
+        OutcomeTag::MaxSuppressed => ReadOutcome::MaxSuppressed,
+    }
+}
+
+/// Zero-allocation slice-based single-end alignment leaving reported hits in `sc.hits`.
+pub fn align_single_slices_reuse(
+    idx: &EbwtIndex,
+    seq: &[u8],
+    qual_ascii: &[u8],
+    qual_offset: u8,
+    read_id: u64,
+    args: &AlignArgs,
+    sc: &mut AlignScratch,
+) -> OutcomeTag {
+    let n = seq.len();
+    if n == 0 {
+        sc.hits.clear();
+        return OutcomeTag::Unaligned;
+    }
+    let ambig = prepare_read_slices(
+        seq,
+        qual_ascii,
+        qual_offset,
+        args.policy,
+        &mut sc.fwd_codes,
+        &mut sc.rc_codes,
+        &mut sc.fwd_quals,
+        &mut sc.rc_quals,
+    );
+    align_single_prepared_reuse(idx, n, ambig, read_id, args, sc)
 }
 
 /// Zero-allocation slice-based single-end alignment (for FlatFastqChunk hot path).
@@ -1417,33 +1562,24 @@ pub fn align_single_slices(
     args: &AlignArgs,
     sc: &mut AlignScratch,
 ) -> ReadOutcome {
-    let n = seq.len();
-    if n == 0 {
-        return ReadOutcome::Unaligned;
+    match align_single_slices_reuse(idx, seq, qual_ascii, qual_offset, read_id, args, sc) {
+        OutcomeTag::Aligned(other) => ReadOutcome::Aligned(sc.hits.clone(), other),
+        OutcomeTag::Unaligned => ReadOutcome::Unaligned,
+        OutcomeTag::MaxSuppressed => ReadOutcome::MaxSuppressed,
     }
-    let ambig = prepare_read_slices(
-        seq,
-        qual_ascii,
-        qual_offset,
-        args.policy,
-        &mut sc.fwd_codes,
-        &mut sc.rc_codes,
-        &mut sc.fwd_quals,
-        &mut sc.rc_quals,
-    );
-    align_single_prepared(idx, n, ambig, read_id, args, sc)
 }
 
-/// Align a single-end read on CPU using exact stratum-ordered bidirectional pigeonhole search.
-pub fn align_single_cpu(
+/// Align a single-end read on CPU without allocating a per-read outcome Vec (hits in `sc.hits`).
+pub fn align_single_cpu_reuse(
     idx: &EbwtIndex,
     rec: &ReadRecord,
     args: &AlignArgs,
     sc: &mut AlignScratch,
-) -> ReadOutcome {
+) -> OutcomeTag {
     let n = rec.seq.len();
     if n == 0 {
-        return ReadOutcome::Unaligned;
+        sc.hits.clear();
+        return OutcomeTag::Unaligned;
     }
     let ambig = prepare_read(
         rec,
@@ -1453,21 +1589,36 @@ pub fn align_single_cpu(
         &mut sc.fwd_quals,
         &mut sc.rc_quals,
     );
-    align_single_prepared(idx, n, ambig, rec.id, args, sc)
+    align_single_prepared_reuse(idx, n, ambig, rec.id, args, sc)
 }
 
-fn align_single_prepared(
+/// Align a single-end read on CPU using exact stratum-ordered bidirectional pigeonhole search.
+pub fn align_single_cpu(
+    idx: &EbwtIndex,
+    rec: &ReadRecord,
+    args: &AlignArgs,
+    sc: &mut AlignScratch,
+) -> ReadOutcome {
+    match align_single_cpu_reuse(idx, rec, args, sc) {
+        OutcomeTag::Aligned(other) => ReadOutcome::Aligned(sc.hits.clone(), other),
+        OutcomeTag::Unaligned => ReadOutcome::Unaligned,
+        OutcomeTag::MaxSuppressed => ReadOutcome::MaxSuppressed,
+    }
+}
+
+fn align_single_prepared_reuse(
     idx: &EbwtIndex,
     n: usize,
     ambig: u32,
     read_id: u64,
     args: &AlignArgs,
     sc: &mut AlignScratch,
-) -> ReadOutcome {
+) -> OutcomeTag {
     let (max_mm, seed_len) = match args.policy {
         AlignPolicy::EndToEnd(v) => {
             if ambig > v {
-                return ReadOutcome::Unaligned;
+                sc.hits.clear();
+                return OutcomeTag::Unaligned;
             }
             (v, n)
         }
@@ -1477,7 +1628,8 @@ fn align_single_prepared(
             let sl = (seed_len as usize).min(n);
             let seed_ambig = sc.fwd_codes[..sl].iter().filter(|&&c| c >= 4).count() as u32;
             if seed_ambig > seed_mms {
-                return ReadOutcome::Unaligned;
+                sc.hits.clear();
+                return OutcomeTag::Unaligned;
             }
             (seed_mms, sl)
         }
@@ -1489,8 +1641,6 @@ fn align_single_prepared(
         usize::MAX
     } else if let Some(m) = args.max_report_m.or(args.max_report_cap_m) {
         ((m as usize) + 8) * 6
-    } else if args.best {
-        ((args.report_k as usize) + 8) * 6
     } else {
         ((args.report_k as usize) + 8) * 6
     };
@@ -1697,6 +1847,7 @@ fn align_single_prepared(
                         cur_mm,
                         max_collect,
                         args.maxbts,
+                        true,
                         &mut sc.rev_pat,
                         &mut sc.ref_buf,
                         &mut sc.hits,
@@ -1714,6 +1865,7 @@ fn align_single_prepared(
                         cur_mm,
                         max_collect,
                         args.maxbts,
+                        true,
                         &mut sc.rev_pat,
                         &mut sc.ref_buf,
                         &mut sc.hits,
@@ -1742,6 +1894,7 @@ fn align_single_prepared(
                     max_mm,
                     max_collect,
                     args.maxbts,
+                    true,
                     &mut sc.rev_pat,
                     &mut sc.ref_buf,
                     &mut sc.hits,
@@ -1759,6 +1912,7 @@ fn align_single_prepared(
                     max_mm,
                     max_collect,
                     args.maxbts,
+                    true,
                     &mut sc.rev_pat,
                     &mut sc.ref_buf,
                     &mut sc.hits,
@@ -1767,7 +1921,7 @@ fn align_single_prepared(
         }
     }
 
-    finalize_single_hits(&mut sc.hits, args, read_id)
+    finalize_single_hits_reuse(&mut sc.hits, args, read_id)
 }
 
 /// Check if `(h1, h2)` satisfies Bowtie 1 paired-end orientation and `[minins, maxins]` outer insert size.
@@ -1900,9 +2054,31 @@ fn rescue_mate_in_window(
         mate_win.resize(win_span as usize, 0);
         unpack_ref(&idx.ref_packed, j_start, mate_win);
         let n_pos = (hi_pos2 - lo_pos2 + 1) as usize;
+        let l2 = len2 as usize;
+        let is_e2e = matches!(args.policy, AlignPolicy::EndToEnd(_));
         for d in 0..n_pos {
-            let slice = &mate_win[d..d + len2 as usize];
-            let (sm, tm, qs) = verify_unpacked(mate2_codes, mate2_quals, slice, seed_start, seed_end);
+            let slice = &mate_win[d..d + l2];
+            let (sm, tm, qs) = if is_e2e {
+                let mut mms = 0u32;
+                let mut qsum = 0u32;
+                let mut rejected = false;
+                for p in 0..l2 {
+                    if unsafe { *mate2_codes.get_unchecked(p) != *slice.get_unchecked(p) } {
+                        mms += 1;
+                        if mms > max_total_mms {
+                            rejected = true;
+                            break;
+                        }
+                        qsum += unsafe { *mate2_quals.get_unchecked(p) } as u32;
+                    }
+                }
+                if rejected {
+                    continue;
+                }
+                (mms, mms, qsum)
+            } else {
+                verify_unpacked(mate2_codes, mate2_quals, slice, seed_start, seed_end)
+            };
             if sm <= max_seed_mms && tm <= max_total_mms && qs <= max_qual_sum {
                 let h2 = Hit {
                     ref_idx: anchor.ref_idx,
@@ -1951,26 +2127,30 @@ fn rescue_mate_in_window(
     }
 }
 
-/// Align a paired-end read pair `(m1, m2)` on CPU.
-pub fn align_pair_cpu(
+/// Align a paired-end read pair `(m1, m2)` on CPU without allocating per-pair Vecs (pairs in `sc.pair_hits`).
+pub fn align_pair_cpu_reuse(
     idx: &EbwtIndex,
     m1: &ReadRecord,
     m2: &ReadRecord,
     args: &AlignArgs,
     sc: &mut AlignScratch,
-) -> PairOutcome {
+) -> OutcomeTag {
     let n1 = m1.seq.len();
     let n2 = m2.seq.len();
     if n1 == 0 || n2 == 0 {
-        return PairOutcome::Unaligned;
+        sc.pair_hits.clear();
+        return OutcomeTag::Unaligned;
     }
 
-    // Prepare mate 1
-    let mut m1_fwd = Vec::with_capacity(n1);
-    let mut m1_rc = Vec::with_capacity(n1);
-    let mut m1_fq = Vec::with_capacity(n1);
-    let mut m1_rq = Vec::with_capacity(n1);
-    let amb1 = prepare_read(m1, args.policy, &mut m1_fwd, &mut m1_rc, &mut m1_fq, &mut m1_rq);
+    // Prepare mate 1 into hoisted scratch buffers (zero heap allocation!)
+    let amb1 = prepare_read(
+        m1,
+        args.policy,
+        &mut sc.m1_fwd,
+        &mut sc.m1_rc,
+        &mut sc.m1_fq,
+        &mut sc.m1_rq,
+    );
 
     // Prepare mate 2
     let amb2 = prepare_read(
@@ -1985,7 +2165,8 @@ pub fn align_pair_cpu(
     let (max_mm, sl1, sl2) = match args.policy {
         AlignPolicy::EndToEnd(v) => {
             if amb1 > v || amb2 > v {
-                return PairOutcome::Unaligned;
+                sc.pair_hits.clear();
+                return OutcomeTag::Unaligned;
             }
             (v, n1, n2)
         }
@@ -2004,8 +2185,8 @@ pub fn align_pair_cpu(
     if !args.nofw {
         search_strand_pigeonhole(
             idx,
-            &m1_fwd,
-            &m1_fq,
+            &sc.m1_fwd,
+            &sc.m1_fq,
             false,
             args.policy,
             0,
@@ -2013,6 +2194,7 @@ pub fn align_pair_cpu(
             max_mm,
             anchor_cap,
             args.maxbts,
+            false,
             &mut sc.rev_pat,
             &mut sc.ref_buf,
             &mut sc.hits,
@@ -2021,8 +2203,8 @@ pub fn align_pair_cpu(
     if !args.norc {
         search_strand_pigeonhole(
             idx,
-            &m1_rc,
-            &m1_rq,
+            &sc.m1_rc,
+            &sc.m1_rq,
             true,
             args.policy,
             n1 - sl1,
@@ -2030,6 +2212,7 @@ pub fn align_pair_cpu(
             max_mm,
             anchor_cap,
             args.maxbts,
+            false,
             &mut sc.rev_pat,
             &mut sc.ref_buf,
             &mut sc.hits,
@@ -2080,6 +2263,7 @@ pub fn align_pair_cpu(
                 max_mm,
                 anchor_cap,
                 args.maxbts,
+                false,
                 &mut sc.rev_pat,
                 &mut sc.ref_buf,
                 &mut sc.hits2,
@@ -2097,6 +2281,7 @@ pub fn align_pair_cpu(
                 max_mm,
                 anchor_cap,
                 args.maxbts,
+                false,
                 &mut sc.rev_pat,
                 &mut sc.ref_buf,
                 &mut sc.hits2,
@@ -2120,7 +2305,7 @@ pub fn align_pair_cpu(
     }
 
     if sc.pair_hits.is_empty() {
-        return PairOutcome::Unaligned;
+        return OutcomeTag::Unaligned;
     }
 
     sc.pair_hits.sort_unstable_by_key(|p| {
@@ -2170,14 +2355,17 @@ pub fn align_pair_cpu(
     };
     if let Some(m) = args.max_report_m {
         if check_count > m {
-            return PairOutcome::MaxSuppressed;
+            sc.pair_hits.clear();
+            return OutcomeTag::MaxSuppressed;
         }
     }
     if let Some(m) = args.max_report_cap_m {
         if check_count > m {
             let pick = (m1.id as usize) % (in_best as usize).max(1);
             let p = sc.pair_hits[pick];
-            return PairOutcome::Aligned(vec![p], in_best);
+            sc.pair_hits.clear();
+            sc.pair_hits.push(p);
+            return OutcomeTag::Aligned(in_best);
         }
     }
     let limit = if args.report_all {
@@ -2186,5 +2374,20 @@ pub fn align_pair_cpu(
         (args.report_k as usize).min(sc.pair_hits.len())
     };
     sc.pair_hits.truncate(limit);
-    PairOutcome::Aligned(sc.pair_hits.clone(), in_best.saturating_sub(1))
+    OutcomeTag::Aligned(in_best.saturating_sub(1))
+}
+
+/// Align a paired-end read pair `(m1, m2)` on CPU.
+pub fn align_pair_cpu(
+    idx: &EbwtIndex,
+    m1: &ReadRecord,
+    m2: &ReadRecord,
+    args: &AlignArgs,
+    sc: &mut AlignScratch,
+) -> PairOutcome {
+    match align_pair_cpu_reuse(idx, m1, m2, args, sc) {
+        OutcomeTag::Aligned(other) => PairOutcome::Aligned(sc.pair_hits.clone(), other),
+        OutcomeTag::Unaligned => PairOutcome::Unaligned,
+        OutcomeTag::MaxSuppressed => PairOutcome::MaxSuppressed,
+    }
 }

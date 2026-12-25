@@ -313,6 +313,12 @@ pub struct FlatFastqChunk {
     pub first_id: u64,
 }
 
+impl Default for FlatFastqChunk {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl FlatFastqChunk {
     pub fn new() -> Self {
         Self {
@@ -329,6 +335,32 @@ pub struct FastFastqReader {
     reader: Option<BufReader<Box<dyn Read>>>,
     carry: Vec<u8>,
     next_id: u64,
+}
+
+#[inline]
+fn find_nl(buf: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    let len = buf.len();
+    const NL_MASK: u64 = 0x0A0A_0A0A_0A0A_0A0A;
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    while i + 8 <= len {
+        let mut w_bytes = [0u8; 8];
+        w_bytes.copy_from_slice(&buf[i..i + 8]);
+        let w = u64::from_le_bytes(w_bytes) ^ NL_MASK;
+        let has_zero = w.wrapping_sub(LO) & !w & HI;
+        if has_zero != 0 {
+            return Some(i + (has_zero.trailing_zeros() >> 3) as usize);
+        }
+        i += 8;
+    }
+    while i < len {
+        if buf[i] == b'\n' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 impl FastFastqReader {
@@ -408,32 +440,32 @@ impl FastFastqReader {
                 }
                 let rec_start = pos;
                 // Find 4 lines
-                let l1_nl = match buf[pos..].iter().position(|&b| b == b'\n') {
-                    Some(d) => pos + d,
+                let l1_nl = match find_nl(buf, pos) {
+                    Some(d) => d,
                     None => {
                         pos = rec_start;
                         break;
                     }
                 };
                 let l2_s = l1_nl + 1;
-                let l2_nl = match buf[l2_s..].iter().position(|&b| b == b'\n') {
-                    Some(d) => l2_s + d,
+                let l2_nl = match find_nl(buf, l2_s) {
+                    Some(d) => d,
                     None => {
                         pos = rec_start;
                         break;
                     }
                 };
                 let l3_s = l2_nl + 1;
-                let l3_nl = match buf[l3_s..].iter().position(|&b| b == b'\n') {
-                    Some(d) => l3_s + d,
+                let l3_nl = match find_nl(buf, l3_s) {
+                    Some(d) => d,
                     None => {
                         pos = rec_start;
                         break;
                     }
                 };
                 let l4_s = l3_nl + 1;
-                let l4_nl = match buf[l4_s..].iter().position(|&b| b == b'\n') {
-                    Some(d) => l4_s + d,
+                let l4_nl = match find_nl(buf, l4_s) {
+                    Some(d) => d,
                     None => {
                         if at_eof {
                             blen
