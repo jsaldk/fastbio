@@ -1,0 +1,29 @@
+name: FastBio isolated CPU validation
+on:
+  push:
+    branches: ['validation/fastbio-dec25-cap-search']
+permissions:
+  contents: read
+jobs:
+  fastgz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: bb768fb8a909d109dd9d987436a5a12012e2fa22
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: c3b4dce630378168b7e9882c4d2e22cbd02205aa
+          sparse-checkout: assurance/fastgz
+          path: checked
+          persist-credentials: false
+      - name: Pinned offline build, unit, integration, budget and CLI parity checks
+        env:
+          CARGO_NET_OFFLINE: 'true'
+          CARGO_BUILD_JOBS: '2'
+        run: |
+          cp -R checked/assurance .
+          sed -i '/^cargo build .*--release$/a python3 -B tools/fastgz/check_thread_budget.py tools/fastgz/target/release/fastgz' assurance/fastgz/native-ci.sh
+          bash assurance/fastgz/native-ci.sh
