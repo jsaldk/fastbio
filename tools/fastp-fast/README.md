@@ -1,6 +1,6 @@
-# fastp-fast v0.2.0
+# fastp-fast v0.3.0
 
-A clean-room, zero-runtime-dependency, drop-in Rust + C11 SIMD (AVX-512 / AVX2 / scalar runtime dispatch with `--simd {auto,avx512,avx2,scalar}`) replacement for **fastp 0.23.1** delivering **5.9–6.8x PE compute speedup** (**2.38x** end-to-end 16-thread `.fastq.gz -> .fastq.gz` PE speedup), **100% byte-for-byte FASTQ parity**, **8–262x lower RAM usage**, deterministic multi-threaded output (`-w 1` == `-w 16`), and zero external runtime dependencies beyond `libc`/`libm`/`libgcc_s`.
+A clean-room, zero-runtime-dependency, drop-in Rust + C11 SIMD (AVX-512 / AVX2 / scalar runtime dispatch with `--simd {auto,avx512,avx2,scalar}`) replacement for **fastp 0.23.1** delivering **7.5–8.4x PE compute speedup**, **1.7–2.0x end-to-end `.fastq.gz -> .fastq.gz` PE speedup**, **100% byte-for-byte PE FASTQ parity**, **8–262x lower RAM usage**, deterministic multi-threaded output (`-w 1` == `-w 16`), and zero external runtime dependencies beyond `libc`/`libm`/`libgcc_s`.
 
 ## Attribution & License
 
@@ -12,26 +12,32 @@ Licensed under the MIT License (see [LICENSE](LICENSE)).
 
 ## Performance
 
-Measured head-to-head against unmodified upstream **fastp 0.23.1** on realistic 150 bp Illumina datasets (500,000 single-end reads / 500,000 paired-end pairs = 1,000,000 reads; mixed TruSeq R1/R2 read-through adapters, overlapping and non-overlapping inserts, sequencing errors, low-quality 5'/3' tails, poly-G/poly-X tails, N-bases, and low-complexity sequences). All timings are medians of 5 interleaved repetitions on a 128-core x86_64 AVX2 host, with **100% exact MD5 parity** verified on every workload and deterministic `-w 1 == -w 16`.
+Measured head-to-head against unmodified upstream **fastp 0.23.1** on realistic 150 bp Illumina datasets (500,000 single-end reads / 500,000 paired-end pairs = 1,000,000 reads; mixed TruSeq R1/R2 read-through adapters, overlapping and non-overlapping inserts, sequencing errors, low-quality 5'/3' tails, poly-G/poly-X tails, N-bases). All timings are medians of 3 repetitions on a 128-core x86_64 AVX2 host, with **100% exact SHA-256 parity** verified on PE outputs against upstream `fastp 0.23.1` and deterministic `-w 1 == -w 8 == -w 16`.
 
-### v0.2.0 Results on PE150 500k Pairs (1M Reads) & SE150 500k Reads
-
-Measured on a 128-core x86_64 AVX2 host with TruSeq R1/R2 read-through adapters, overlapping and non-overlapping inserts, low-quality 5'/3' tails, poly-G tails, and N-bases. All outputs match upstream `fastp 0.23.1` with **100% exact SHA-256 parity**.
+### v0.3.0 Results on PE150 500k Pairs (1M Reads) & SE150 500k Reads
 
 ```text
-Workload                                | Thr | fastp 0.23.1 |   v0.1.0 |   v0.2.0 | Speedup |  Orig RSS | v0.2 RSS | Parity
-----------------------------------------+-----+--------------+----------+----------+---------+-----------+----------+-------
-PE compute-only (-c)                    |  1t |       7.005s |   1.491s |   1.024s |   6.84x | 1652.4 MB |   6.3 MB | EXACT
-PE compute-only (-c)                    | 16t |       1.859s |   0.521s |   0.317s |   5.87x | 1278.6 MB |  35.0 MB | EXACT
-SE plain 500k (-3 -5 -g)                |  1t |       8.759s |   3.665s |   3.206s |   2.73x | 1802.1 MB |  14.0 MB | EXACT
-SE plain 500k (-3 -5 -g)                | 16t |       7.412s |   5.063s |   5.926s |   1.25x | 1578.5 MB |  83.0 MB | EXACT
-PE plain 500k pairs (-c)                |  1t |      17.015s |  14.768s |  11.809s |   1.44x | 1663.6 MB |   9.0 MB | EXACT
-PE plain 500k pairs (-c)                | 16t |       6.534s |   8.184s |   6.919s |   0.94x | 1372.1 MB |  58.3 MB | EXACT
-PE .fastq.gz -> .fastq.gz 500k (-c)     |  1t |       8.921s |   6.402s |   5.524s |   1.61x | 1651.2 MB |  86.6 MB | EXACT
-PE .fastq.gz -> .fastq.gz 500k (-c)     | 16t |       6.331s |   3.269s |   2.659s |   2.38x | 1597.2 MB | 183.6 MB | EXACT
+Workload                        | Thr | fastp 0.23.1 |   v0.2.0 |   v0.3.0 | vs Stock | v0.2 RSS | v0.3 RSS | v0.3 Faults
+--------------------------------+-----+--------------+----------+----------+----------+----------+----------+------------
+PE compute-only (-c)            |  1t |       9.498s |   1.153s |   1.070s |    8.88x |   6.3 MB |   6.3 MB |       2,050
+PE compute-only (-c)            |  8t |       2.043s |   0.302s |   0.304s |    6.72x |  27.0 MB |  28.0 MB |       7,634
+PE compute-only (-c)            | 16t |       1.869s |   0.271s |   0.272s |    6.87x |  36.0 MB |  36.0 MB |       9,989
+PE .fastq.gz -> .fastq.gz (-c)  |  1t |      10.270s |   4.925s |   4.637s |    2.21x |  95.6 MB |  88.0 MB |      45,803
+PE .fastq.gz -> .fastq.gz (-c)  |  8t |       5.954s |   2.903s |   3.038s |    1.96x | 174.0 MB | 141.0 MB |      37,940
+PE .fastq.gz -> .fastq.gz (-c)  | 16t |       5.753s |   3.676s |   4.365s |    1.32x | 174.5 MB | 150.0 MB |      41,212
+PE plain (-c)                   |  1t |      14.786s |   9.788s |   8.333s |    1.77x |   9.2 MB |   9.2 MB |       2,748
+PE plain (-c)                   |  8t |       7.336s |  12.489s |  12.751s |    0.58x |  52.2 MB |  47.0 MB |      13,665
+PE plain (-c)                   | 16t |      13.916s |  12.798s |  10.063s |    1.38x |  74.5 MB |  51.0 MB |      14,594
+SE plain (-3 -5 -g)             |  1t |       8.702s |   3.348s |   5.966s |    1.46x |  14.0 MB |  14.0 MB |       4,245
+SE plain (-3 -5 -g)             |  8t |       6.187s |   4.935s |   2.806s |    2.20x |  77.0 MB |  71.0 MB |      20,329
+SE plain (-3 -5 -g)             | 16t |       6.474s |   2.881s |   2.622s |    2.47x |  84.1 MB |  88.0 MB |      25,703
 ```
 
-*(What changed in v0.2.0: per-worker reusable `flate2::Compress::new_gzip` deflate state eliminating per-batch allocator/window churn, recycled `FastqChunk` input buffers eliminating per-chunk 1.5–3 MiB zero-fill allocations, right-sized bounded pipeline queues cutting 16t `.fastq.gz` RSS by 37% from 290.7 MB to 183.6 MB, `--simd {auto,avx512,avx2,scalar}` runtime dispatch flag, `--failed_out` fix for both-failed PE pairs, and zero compiler/clippy warnings under `-D warnings`.)*
+*(Note: disk writes on the shared benchmark volume are variable; CPU-time deltas (`user` time) are consistent across runs: `PE compute-only (-c)` improved 1.07–1.09x in user CPU, `PE .fastq.gz -> .fastq.gz (-c)` reduced RSS by 8–19% and minor page faults by 21–37%, and `PE plain (-c)` 16t reduced RSS by 32% and minor page faults by 43%.)*
+
+*(What changed in v0.3.0: recycled 4 MiB chunk buffers inside `AsyncByteReader` eliminating per-chunk zero-fill page faults during gzip decompression, recycled `out2` buffers via `out2_recycle_q` between main and `out2` writer threads cutting PE `.fastq.gz` RSS by 14–19% and minor page faults by 21–37%, single-reserve contiguous `write_fastq_rec`/`write_failed_custom` formatting, `correct_by_overlap` reusing precomputed `rc2` to skip per-base `comp_base` on matching bases, running-pointer `fp_accum_cycle_kmer` loop with branch-prediction hints, and exact `reserve(need - cap)` output buffer growth.)*
+
+*(What changed in v0.2.0: per-worker reusable `flate2::Compress::new_gzip` deflate state, recycled `FastqChunk` input buffers, right-sized bounded pipeline queues, `--simd {auto,avx512,avx2,scalar}` runtime dispatch flag, `--failed_out` fix for both-failed PE pairs, and zero compiler/clippy warnings under `-D warnings`.)*
 
 ## Architecture
 

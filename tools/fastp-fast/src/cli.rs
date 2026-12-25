@@ -3,7 +3,7 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 pub const FASTP_COMPAT_VERSION: &str = "0.23.1";
-pub const FASTP_FAST_VERSION: &str = "0.2.0";
+pub const FASTP_FAST_VERSION: &str = "0.3.0";
 
 #[derive(Clone, Debug)]
 pub struct Options {

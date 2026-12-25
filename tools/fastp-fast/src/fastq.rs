@@ -175,8 +175,11 @@ fn read_up_to<R: Read>(r: &mut R, dst: &mut [u8]) -> io::Result<usize> {
 }
 
 /// Concurrent background stream reader for overlapping R1/R2 gzip decompression.
+/// Recycles 4 MiB chunk buffers between consumer and producer to avoid per-chunk
+/// allocation and kernel page-zeroing overhead.
 pub struct AsyncByteReader {
     q: Arc<BoundedQueue<io::Result<Vec<u8>>>>,
+    recycle_q: Arc<BoundedQueue<Vec<u8>>>,
     handle: Option<thread::JoinHandle<()>>,
     cur: Vec<u8>,
     pos: usize,
@@ -186,10 +189,16 @@ pub struct AsyncByteReader {
 impl AsyncByteReader {
     pub fn spawn(mut reader: Box<dyn Read + Send>) -> Self {
         let q = Arc::new(BoundedQueue::new(3));
+        let recycle_q = Arc::new(BoundedQueue::new(4));
         let q_prod = Arc::clone(&q);
+        let rq_prod = Arc::clone(&recycle_q);
         let handle = thread::spawn(move || {
             loop {
-                let mut buf = vec![0u8; READ_BUF_CAP];
+                let mut buf: Vec<u8> = rq_prod.try_pop().unwrap_or_default();
+                if buf.capacity() < READ_BUF_CAP {
+                    buf.reserve(READ_BUF_CAP - buf.capacity());
+                }
+                buf.resize(READ_BUF_CAP, 0);
                 let mut filled = 0;
                 let mut err_out: Option<io::Error> = None;
                 while filled < READ_BUF_CAP {
@@ -218,9 +227,11 @@ impl AsyncByteReader {
                 }
             }
             q_prod.close();
+            rq_prod.close();
         });
         Self {
             q,
+            recycle_q,
             handle: Some(handle),
             cur: Vec::new(),
             pos: 0,
@@ -230,6 +241,7 @@ impl AsyncByteReader {
 
     pub fn close(&mut self) {
         self.q.close();
+        self.recycle_q.close();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -248,6 +260,11 @@ impl Read for AsyncByteReader {
             return Ok(0);
         }
         while self.pos >= self.cur.len() {
+            if self.cur.capacity() >= READ_BUF_CAP {
+                let mut recycled = std::mem::take(&mut self.cur);
+                recycled.clear();
+                self.recycle_q.try_push(recycled);
+            }
             match self.q.pop() {
                 Some(Ok(buf)) => {
                     self.cur = buf;

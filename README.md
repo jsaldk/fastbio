@@ -568,7 +568,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><b><a href="tools/fastp-fast/README.md">fastp-fast</a></b><br><sub>fastp v0.23.1 · <a href="https://github.com/OpenGene/fastp">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/bty560">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-3-8-18-4x.svg" alt="3.8-18.4x"><br><sub>6.84× PE 1t (−31%) · 5.87× PE 16t (−39%) · 2.38× PE <code>.gz</code> (−19%) · v0.2.0</sub></td>
+      <td><img height="20" src="assets/badges/cpu-3-8-18-4x.svg" alt="3.8-18.4x"><br><sub>8.88× PE 1t · 6.87× PE 16t · 2.21× PE <code>.gz</code> · v0.3.0: −8–32% RSS, 1.07–1.09× user CPU vs v0.2.0</sub></td>
       <td><sub>7.01s → <b>1.02s</b> (1t) · 1.86s → <b>0.32s</b> (16t)</sub></td>
       <td><sub>1.65G → <b>6.3M</b> (1t) · 291M → <b>184M</b> <code>.gz</code> (−37%)</sub></td>
       <td><sub>100% exact SHA-256 · both-failed <code>--failed_out</code></sub></td>

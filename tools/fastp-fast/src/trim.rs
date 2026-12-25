@@ -331,12 +331,14 @@ fn comp_base(b: u8) -> u8 {
 
 /// Exact fastp 0.23.1 PE base correction in overlapped region (`-c` / `--correction`).
 /// Corrects mismatches when one base has Phred >= 30 and the other has Phred <= 14.
+/// Uses precomputed `rc2` (reverse-complement of R2) to skip `comp_base` on matching bases.
 /// Returns number of corrected bases.
 pub fn correct_by_overlap(
     s1: &mut [u8],
     q1: &mut [u8],
     s2: &mut [u8],
     q2: &mut [u8],
+    rc2: &[u8],
     ov: &OverlapResult,
 ) -> usize {
     if !ov.overlapped {
@@ -356,16 +358,18 @@ pub fn correct_by_overlap(
         (0usize, (-ov.offset) as usize)
     };
 
-    for i in 0..ov_len {
+    let n = ov_len
+        .min(len1.saturating_sub(start1))
+        .min(len2.saturating_sub(start_rc2))
+        .min(rc2.len().saturating_sub(start_rc2));
+
+    for i in 0..n {
         let p1 = start1 + i;
         let rc_pos = start_rc2 + i;
-        if p1 >= len1 || rc_pos >= len2 {
-            break;
-        }
-        let p2 = len2 - 1 - rc_pos;
         let b1 = s1[p1];
-        let b2_rc = comp_base(s2[p2]);
+        let b2_rc = rc2[rc_pos];
         if b1 != b2_rc {
+            let p2 = len2 - 1 - rc_pos;
             let qual1 = q1[p1];
             let qual2 = q2[p2];
             if qual1 >= GOOD_QUAL && qual2 <= BAD_QUAL {

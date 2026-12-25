@@ -16,17 +16,19 @@ void fp_accum_cycle_kmer(const uint8_t * restrict seq, const uint8_t * restrict 
                          uint32_t * restrict kmer_count) {
     uint32_t code = 0;
     uint32_t valid = 0;
-    for (size_t i = 0; i < len; i++) {
+    uint32_t * restrict cb = cycle_base;
+    uint32_t * restrict cq = cycle_qual;
+    for (size_t i = 0; i < len; i++, cb += 5, cq += 5) {
         uint32_t bi = FP_BASE_LUT[seq[i]];
-        uint32_t q = (qual[i] >= 33u) ? (uint32_t)(qual[i] - 33u) : 0u;
-        size_t off = i * 5u;
-        cycle_base[off + bi] += 1u;
-        cycle_qual[off + 4u] += q;
-        if (bi < 4u) {
-            cycle_qual[off + bi] += q;
+        uint8_t qr = qual[i];
+        uint32_t q = (qr >= 33u) ? (uint32_t)(qr - 33u) : 0u;
+        cb[bi] += 1u;
+        cq[4] += q;
+        if (__builtin_expect(bi < 4u, 1)) {
+            cq[bi] += q;
             code = ((code << 2) | bi) & 0x3FFu;
             valid++;
-            if (valid >= 5u) {
+            if (__builtin_expect(valid >= 5u, 1)) {
                 kmer_count[code] += 1u;
             }
         } else {

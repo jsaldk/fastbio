@@ -359,26 +359,53 @@ fn maybe_compress_buffers(
 
 #[inline]
 fn write_fastq_rec(dst: &mut Vec<u8>, hdr: &[u8], seq: &[u8], qual: &[u8]) {
-    dst.extend_from_slice(hdr);
-    dst.push(b'\n');
-    dst.extend_from_slice(seq);
-    dst.extend_from_slice(b"\n+\n");
-    dst.extend_from_slice(qual);
-    dst.push(b'\n');
+    let total = hdr.len() + seq.len() + qual.len() + 5;
+    dst.reserve(total);
+    let base = dst.len();
+    unsafe {
+        let mut p = dst.as_mut_ptr().add(base);
+        std::ptr::copy_nonoverlapping(hdr.as_ptr(), p, hdr.len());
+        p = p.add(hdr.len());
+        *p = b'\n';
+        p = p.add(1);
+        std::ptr::copy_nonoverlapping(seq.as_ptr(), p, seq.len());
+        p = p.add(seq.len());
+        p.copy_from_nonoverlapping(b"\n+\n".as_ptr(), 3);
+        p = p.add(3);
+        std::ptr::copy_nonoverlapping(qual.as_ptr(), p, qual.len());
+        p = p.add(qual.len());
+        *p = b'\n';
+        dst.set_len(base + total);
+    }
 }
 
 #[inline]
 fn write_failed_custom(dst: &mut Vec<u8>, hdr: &[u8], tag: &[u8], seq: &[u8], qual: &[u8]) {
-    dst.extend_from_slice(hdr);
-    if !tag.is_empty() {
-        dst.push(b' ');
-        dst.extend_from_slice(tag);
+    let tag_extra = if tag.is_empty() { 0 } else { 1 + tag.len() };
+    let total = hdr.len() + tag_extra + seq.len() + qual.len() + 5;
+    dst.reserve(total);
+    let base = dst.len();
+    unsafe {
+        let mut p = dst.as_mut_ptr().add(base);
+        std::ptr::copy_nonoverlapping(hdr.as_ptr(), p, hdr.len());
+        p = p.add(hdr.len());
+        if !tag.is_empty() {
+            *p = b' ';
+            p = p.add(1);
+            std::ptr::copy_nonoverlapping(tag.as_ptr(), p, tag.len());
+            p = p.add(tag.len());
+        }
+        *p = b'\n';
+        p = p.add(1);
+        std::ptr::copy_nonoverlapping(seq.as_ptr(), p, seq.len());
+        p = p.add(seq.len());
+        p.copy_from_nonoverlapping(b"\n+\n".as_ptr(), 3);
+        p = p.add(3);
+        std::ptr::copy_nonoverlapping(qual.as_ptr(), p, qual.len());
+        p = p.add(qual.len());
+        *p = b'\n';
+        dst.set_len(base + total);
     }
-    dst.push(b'\n');
-    dst.extend_from_slice(seq);
-    dst.extend_from_slice(b"\n+\n");
-    dst.extend_from_slice(qual);
-    dst.push(b'\n');
 }
 
 #[inline]
@@ -443,7 +470,7 @@ fn process_se_chunk(
     let has_fasta = !opt.fasta_adapters.is_empty();
 
     if act.out1 && out.out1.capacity() < chunk.data.len() {
-        out.out1.reserve(chunk.data.len());
+        out.out1.reserve(chunk.data.len() - out.out1.capacity());
     }
 
     for sp in &chunk.spans {
@@ -565,10 +592,10 @@ fn process_pe_chunk(c1: &FastqChunk, c2: &FastqChunk, ctx: &mut PairCtx<'_>) {
     let npairs = c1.spans.len().min(c2.spans.len());
 
     if ctx.act.out1 && ctx.out.out1.capacity() < c1.data.len() {
-        ctx.out.out1.reserve(c1.data.len());
+        ctx.out.out1.reserve(c1.data.len() - ctx.out.out1.capacity());
     }
     if ctx.act.out2 && ctx.out.out2.capacity() < c2.data.len() {
-        ctx.out.out2.reserve(c2.data.len());
+        ctx.out.out2.reserve(c2.data.len() - ctx.out.out2.capacity());
     }
 
     for idx in 0..npairs {
@@ -750,6 +777,7 @@ fn process_single_pair(
                 &mut scratch.q1,
                 &mut scratch.s2,
                 &mut scratch.q2,
+                &scratch.rc2,
                 &ov,
             );
             if ncorr > 0 {
@@ -1498,11 +1526,17 @@ pub fn run_pipeline(opt: &Options) -> Result<(ResolvedConfig, WorkerStats), Stri
     } else {
         None
     };
+    let out2_recycle_q: Option<Arc<BoundedQueue<Vec<u8>>>> = if split_out2 {
+        Some(Arc::new(BoundedQueue::new(rec_cap)))
+    } else {
+        None
+    };
 
     let out2_writer_handle = if let Some(ref q2) = out2_q {
         let mut sink2 = std::mem::replace(&mut sinks.out2, OutSink::None);
         let comp_lvl = opt.compression;
         let q2_c = Arc::clone(q2);
+        let rq2_c = out2_recycle_q.clone();
         let wq_c = Arc::clone(&work_q);
         let oq_c = Arc::clone(&out_q);
         let rq_c = Arc::clone(&recycle_q);
@@ -1510,7 +1544,7 @@ pub fn run_pipeline(opt: &Options) -> Result<(ResolvedConfig, WorkerStats), Stri
         let flag_c = Arc::clone(&failed_flag);
         Some(thread::spawn(move || {
             let mut wrote = false;
-            while let Some(buf) = q2_c.pop() {
+            while let Some(mut buf) = q2_c.pop() {
                 if flag_c.load(Ordering::Acquire) {
                     break;
                 }
@@ -1520,6 +1554,10 @@ pub fn run_pipeline(opt: &Options) -> Result<(ResolvedConfig, WorkerStats), Stri
                         return;
                     }
                     wrote = true;
+                }
+                if let Some(ref rq2) = rq2_c {
+                    buf.clear();
+                    rq2.try_push(buf);
                 }
             }
             if !flag_c.load(Ordering::Acquire) {
@@ -1542,6 +1580,7 @@ pub fn run_pipeline(opt: &Options) -> Result<(ResolvedConfig, WorkerStats), Stri
     let work_q_writer = Arc::clone(&work_q);
     let recycle_q_writer = Arc::clone(&recycle_q);
     let out2_q_writer = out2_q.clone();
+    let out2_rq_writer = out2_recycle_q.clone();
     let err_writer = Arc::clone(&err_slot);
     let flag_writer = Arc::clone(&failed_flag);
     let writer_handle = thread::spawn(move || {
@@ -1550,7 +1589,11 @@ pub fn run_pipeline(opt: &Options) -> Result<(ResolvedConfig, WorkerStats), Stri
 
         let dispatch_one = |mut bufs: OutputBuffers, sinks: &mut AllSinks| -> Result<(), String> {
             if let Some(ref q2) = out2_q_writer {
-                let b2 = std::mem::take(&mut bufs.out2);
+                let replacement = out2_rq_writer
+                    .as_ref()
+                    .and_then(|rq2| rq2.try_pop())
+                    .unwrap_or_default();
+                let b2 = std::mem::replace(&mut bufs.out2, replacement);
                 if !b2.is_empty() && q2.push(b2).is_err() {
                     return Err("out2 writer closed unexpectedly".to_string());
                 }
@@ -1759,6 +1802,9 @@ pub fn run_pipeline(opt: &Options) -> Result<(ResolvedConfig, WorkerStats), Stri
     let _ = writer_handle.join();
     if let Some(ref q2) = out2_q {
         q2.close();
+    }
+    if let Some(ref rq2) = out2_recycle_q {
+        rq2.close();
     }
     if let Some(h2) = out2_writer_handle {
         let _ = h2.join();
