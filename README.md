@@ -1017,9 +1017,9 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>GPU vs CPU r=1.000000 · A5000=L40=A40 exact</sub></td>
     </tr>
     <tr>
-      <td rowspan="2"><b><a href="tools/trnascan-fast/README.md">trnascan-fast</a></b><br><sub>tRNAscan-SE (zero-Perl bacterial/archaeal/euk tRNA finder) · <a href="http://lowelab.ucsc.edu/tRNAscan-SE/">Code</a> · <a href="https://doi.org/10.1093/nar/25.5.955">Paper</a></sub></td>
+      <td rowspan="2"><b><a href="tools/trnascan-fast/README.md">trnascan-fast</a></b><br><sub>tRNAscan-SE (v0.2.0) · <a href="http://lowelab.ucsc.edu/tRNAscan-SE/">Code</a> · <a href="https://doi.org/10.1093/nar/25.5.955">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-121-3-528-0x.svg" alt="121.3-528.0x"><br><sub>528.0× <i>E. coli</i> <code>-B</code> · 518.5× <i>Aquifex</i> · 332.5× <i>M. rum</i> <code>-A</code> · 121.3× yeast <code>-G</code> (16t)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-121-3-528-0x.svg" alt="121.3-528.0x"><br><sub>528.0× <i>E. coli</i> · +2.82× <code>-E</code> / +2.77× <code>-G</code> · −48% RSS (v0.2)</sub></td>
       <td><sub>26.4s → <b>0.05s</b> (<i>E. coli</i>) · 10.4s → <b>0.02s</b> (<i>Aquifex</i>)</sub></td>
       <td><sub>9M → <b>5M</b> RAM (zero Perl, 0 VRAM)</sub></td>
       <td><sub>99.61% recall (100% non-Undet) · 61/61 introns · 0 bp med</sub></td>

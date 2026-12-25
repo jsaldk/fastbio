@@ -44,10 +44,7 @@ pub fn run_scan(cfg: &CliConfig, contigs: &[Contig]) -> Result<RunSummary, Strin
     let mut cuda_opt: Option<CudaBackend> = match cfg.device {
         DeviceMode::Cpu => None,
         DeviceMode::Gpu => Some(CudaBackend::try_load(cfg.gpu_id)?),
-        DeviceMode::Auto => match CudaBackend::try_load(cfg.gpu_id) {
-            Ok(b) => Some(b),
-            Err(_) => None,
-        },
+        DeviceMode::Auto => CudaBackend::try_load(cfg.gpu_id).ok(),
     };
 
     let backend_label = if let Some(ref cb) = cuda_opt {
@@ -257,7 +254,7 @@ fn run_stage2_parallel(
             .collect();
     }
 
-    if n_contigs >= threads {
+    if n_contigs >= threads * 4 {
         let next_idx = Arc::new(AtomicUsize::new(0));
         let n_workers = threads.min(n_contigs);
         let mut buckets: Vec<Vec<(usize, ContigResult)>> = vec![Vec::new(); n_workers];

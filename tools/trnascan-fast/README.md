@@ -13,7 +13,13 @@
 
 ## Overview
 
-`trnascan-fast` v0.1.0 is a clean-room, zero-dependency pure-Rust (`std`-only) + C11 AVX-512/AVX2/scalar SIMD + optional runtime-loaded (`dlopen`) dual CUDA 13 / CUDA 12 drop-in acceleration of **tRNAscan-SE**.
+`trnascan-fast` v0.2.0 is a clean-room, zero-dependency pure-Rust (`std`-only) + C11 AVX-512/AVX2/scalar SIMD + optional runtime-loaded (`dlopen`) dual CUDA 13 / CUDA 12 drop-in acceleration of **tRNAscan-SE**.
+
+- **What's new in v0.2.0:**
+  - **Stage 2 cloverleaf DP (~2.7x–3.4x faster, 100% byte-exact):** Deduplicated D-arm core evaluation across bridge shifts `0..=2` (eliminating 3× redundant scoring), added tight exact upper-bound pruning before D-arm and anticodon-arm loops, lazy variable-arm hairpin evaluation, and SeC `TCA` anticodon pre-filtering prior to D-arm scoring.
+  - **Streaming plain-FASTA reader (~40%–48% lower Peak RSS):** Eliminates buffering the full raw FASTA file alongside the encoded sequence buffer for non-gzip inputs.
+  - **Tighter Stage 1 SIMD:** Two-load `alignr` sliding window (`_mm256_alignr_epi8` / `_mm512_alignr_epi8`) and zero scalar B-box re-scoring using strictly unaligned loads/stores.
+  - **Better multi-contig Stage 2 load balancing & buffered output:** Fine-grained contig sharding when `n_contigs < threads * 4`, pre-sized report buffers, and `BufWriter` file writes.
 
 - **Pure CPU by default (`--device cpu`, `0 MiB` VRAM):** Never calls `dlopen` on any CUDA or NVIDIA shared library unless GPU execution is explicitly requested via `--device gpu`, `--gpu 1`, or `--device auto` (verified via `LD_DEBUG=libs`).
 - **Zero external runtime dependencies:** The `trnascan-fast` binary links only `libc.so.6` and `libgcc_s.so.1` (includes built-in pure-Rust RFC 1952/1951 GZIP decompression for `.fa.gz` / `.fna.gz` inputs, zero Perl, zero Conda). Optional CUDA shared libraries (`libtrnascan_fast_cuda.so` for CUDA 13 and `libtrnascan_fast_cuda_cu12.so` for CUDA 12) link only `libc.so.6`.
@@ -33,7 +39,25 @@ Measured head-to-head against unmodified **tRNAscan-SE v1.23** on five real biol
 5. *Saccharomyces cerevisiae* S288c (`12.10 Mbp`, 16 chromosomes, general `-G`, 275 tRNAs incl. 59 eukaryotic introns).
 6. Combined 5-genome real cohort (`23.52 Mbp`, 20 contigs, `-G`) and 4x tiled real metagenome cohort (`94.09 Mbp`, 80 contigs, `-G`).
 
-### CPU Mode (Default, `0 MiB` VRAM, AMD EPYC 7452)
+### v0.1.0 → v0.2.0 CPU Upgrade (Default, `0 MiB` VRAM, AMD EPYC 7452)
+
+Measured head-to-head on synthetic bacterial (`10 Mbp`, 1 contig, `-B`), eukaryotic (`30 Mbp`, 12 contigs, `-E`), and metagenome (`60 Mbp`, 24 contigs, `-G`) genomes with planted Type I, Type II, `SeC`, and intron-containing tRNAs on both strands:
+
+```text
+Workload                 Mode       Wall (v0.1.0 -> v0.2.0)   Wall Speedup   Stage 2 (v0.1.0 -> v0.2.0)   S2 Speedup   Peak RSS (v0.1.0 -> v0.2.0)   Parity
+------------------------------------------------------------------------------------------------------------------------------------------------------------
+Bacterial (10 Mbp, -B)   CPU 1t     1.38s -> 0.56s            2.46x          1.3250s -> 0.4648s           2.85x        20.0 MiB -> 12.0 MiB (-40%)   100% byte-exact
+Bacterial (10 Mbp, -B)   CPU 8t     0.22s -> 0.11s            2.00x          0.1732s -> 0.0617s           2.81x        20.0 MiB -> 12.0 MiB (-40%)   100% byte-exact
+Bacterial (10 Mbp, -B)   CPU 16t    0.13s -> 0.06s            2.17x          0.0915s -> 0.0333s           2.75x        20.0 MiB -> 12.0 MiB (-40%)   100% byte-exact
+Eukaryotic (30 Mbp, -E)  CPU 1t     5.56s -> 1.97s            2.82x          5.3999s -> 1.8492s           2.92x        58.0 MiB -> 31.0 MiB (-47%)   100% byte-exact
+Eukaryotic (30 Mbp, -E)  CPU 8t     1.02s -> 0.45s            2.27x          0.9014s -> 0.2645s           3.41x        58.0 MiB -> 31.0 MiB (-47%)   100% byte-exact
+Eukaryotic (30 Mbp, -E)  CPU 16t    0.52s -> 0.25s            2.08x          0.3894s -> 0.1446s           2.69x        58.0 MiB -> 31.0 MiB (-47%)   100% byte-exact
+Metagenome (60 Mbp, -G)  CPU 1t    11.01s -> 3.97s            2.77x         10.7008s -> 3.6358s           2.94x       116.0 MiB -> 60.0 MiB (-48%)   100% byte-exact
+Metagenome (60 Mbp, -G)  CPU 8t     1.64s -> 0.74s            2.22x          1.3669s -> 0.5077s           2.69x       116.0 MiB -> 60.0 MiB (-48%)   100% byte-exact
+Metagenome (60 Mbp, -G)  CPU 16t    1.17s -> 0.48s            2.44x          0.9026s -> 0.2827s           3.19x       116.0 MiB -> 60.0 MiB (-48%)   100% byte-exact
+```
+
+### CPU Mode (Default, `0 MiB` VRAM, AMD EPYC 7452, v0.1.0 Baseline vs Upstream)
 
 ```text
 Workload                               Mode       Speedup   Time (Before -> After)   Peak RAM (Before -> After)   Parity vs tRNAscan-SE

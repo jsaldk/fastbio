@@ -12,7 +12,8 @@ use std::collections::HashMap;
 use std::fmt::Write as FmtWrite;
 
 pub fn format_tabular(cfg: &CliConfig, summary: &RunSummary) -> String {
-    let mut out = String::new();
+    let total_hits: usize = summary.results.iter().map(|r| r.hits.len()).sum();
+    let mut out = String::with_capacity(256 + total_hits * 72);
     let max_name = summary
         .results
         .iter()
@@ -23,7 +24,7 @@ pub fn format_tabular(cfg: &CliConfig, summary: &RunSummary) -> String {
         .max(8);
 
     if !cfg.brief {
-        let codon_hdr = if cfg.show_codons { "Codon" } else { "Codon" };
+        let codon_hdr = "Codon";
         let anti_hdr = if cfg.show_codons { "mRNA" } else { "Anti" };
         if cfg.show_hmm_2str {
             let _ = writeln!(
@@ -179,7 +180,8 @@ pub fn format_acedb(summary: &RunSummary) -> String {
 }
 
 pub fn format_structures(summary: &RunSummary) -> String {
-    let mut out = String::new();
+    let total_hits: usize = summary.results.iter().map(|r| r.hits.len()).sum();
+    let mut out = String::with_capacity(total_hits * 360);
     for res in &summary.results {
         for (idx, h) in res.hits.iter().enumerate() {
             let len = h.seq_display.len();
@@ -295,7 +297,7 @@ pub fn format_stats(cfg: &CliConfig, summary: &RunSummary) -> String {
         }
     }
 
-    let _ = writeln!(out, "\ntrnascan-fast v0.1.0 scan results");
+    let _ = writeln!(out, "\ntrnascan-fast v0.2.0 scan results");
     let _ = writeln!(
         out,
         "------------------------------------------------------------"

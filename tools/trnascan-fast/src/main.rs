@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::process;
 
 use trnascan_fast::cli::{help_text, parse_args};
@@ -10,7 +10,12 @@ use trnascan_fast::report::{format_acedb, format_stats, format_structures, forma
 
 fn write_or_stdout(path: Option<&str>, content: &str) -> Result<(), String> {
     if let Some(p) = path {
-        fs::write(p, content).map_err(|e| format!("failed to write output file '{p}': {e}"))?;
+        let f = fs::File::create(p).map_err(|e| format!("failed to write output file '{p}': {e}"))?;
+        let mut w = BufWriter::with_capacity(64 * 1024, f);
+        w.write_all(content.as_bytes())
+            .map_err(|e| format!("failed to write output file '{p}': {e}"))?;
+        w.flush()
+            .map_err(|e| format!("failed to flush output file '{p}': {e}"))?;
     } else {
         let mut stdout = io::stdout().lock();
         stdout
@@ -29,7 +34,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     if cfg.show_version {
-        println!("trnascan-fast 0.1.0");
+        println!("trnascan-fast 0.2.0");
         return Ok(());
     }
 
@@ -60,7 +65,7 @@ fn run() -> Result<(), String> {
 
     if let Some(ref lf) = cfg.log_file {
         let log_txt = format!(
-            "trnascan-fast v0.1.0\nmode={}\nbackend={}\nseqs={}\nbases={}\ncandidates={}\nhits={}\ntime={:.4}s\n",
+            "trnascan-fast v0.2.0\nmode={}\nbackend={}\nseqs={}\nbases={}\ncandidates={}\nhits={}\ntime={:.4}s\n",
             cfg.domain.label(),
             summary.backend_label,
             summary.results.len(),

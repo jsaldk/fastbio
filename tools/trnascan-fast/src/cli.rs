@@ -122,7 +122,7 @@ impl Default for CliConfig {
 }
 
 pub fn help_text() -> &'static str {
-    "trnascan-fast v0.1.0 (clean-room drop-in acceleration for tRNAscan-SE)\n\
+    "trnascan-fast v0.2.0 (clean-room drop-in acceleration for tRNAscan-SE)\n\
 \n\
 Usage: trnascan-fast [options] <FASTA file(s)>\n\
 \n\
@@ -367,7 +367,7 @@ pub fn parse_args(args: &[String]) -> Result<CliConfig, String> {
                     let sc: f64 = v
                         .parse()
                         .map_err(|_| format!("invalid score cutoff '{v}' for -X"))?;
-                    if !sc.is_finite() || sc < -100.0 || sc > 500.0 {
+                    if !sc.is_finite() || !(-100.0..=500.0).contains(&sc) {
                         return Err(format!("score cutoff '{sc}' out of valid range [-100, 500]"));
                     }
                     cfg.score_cutoff = sc;

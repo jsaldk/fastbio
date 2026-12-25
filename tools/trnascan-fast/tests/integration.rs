@@ -83,9 +83,11 @@ fn detects_type1_type2_sec_intron_both_strands() {
         ">bact_test\n{pad}{SYNTH_GLY_GCC}{pad}{SYNTH_SER_GGA}{pad}{SYNTH_SEC_TCA}{pad}{rc_gly}{pad}\n"
     );
     let contigs_b = parse_fasta_bytes(fa_bact.as_bytes()).unwrap();
-    let mut cfg_b = CliConfig::default();
-    cfg_b.domain = DomainMode::Bacterial;
-    cfg_b.threads = 2;
+    let cfg_b = CliConfig {
+        domain: DomainMode::Bacterial,
+        threads: 2,
+        ..Default::default()
+    };
     let sum_b = run_scan(&cfg_b, &contigs_b).unwrap();
     let hits_b = &sum_b.results[0].hits;
     assert_eq!(hits_b.len(), 4, "expected 4 bacterial tRNAs, got {hits_b:#?}");
@@ -106,9 +108,11 @@ fn detects_type1_type2_sec_intron_both_strands() {
     // Test Archaeal mode: intron-containing Met-CAT on both '+' and '-' strands
     let fa_arch = format!(">arch_test\n{pad}{SYNTH_MET_INTRON}{pad}{rc_intron}{pad}\n");
     let contigs_a = parse_fasta_bytes(fa_arch.as_bytes()).unwrap();
-    let mut cfg_a = CliConfig::default();
-    cfg_a.domain = DomainMode::Archaeal;
-    cfg_a.threads = 2;
+    let cfg_a = CliConfig {
+        domain: DomainMode::Archaeal,
+        threads: 2,
+        ..Default::default()
+    };
     let sum_a = run_scan(&cfg_a, &contigs_a).unwrap();
     let hits_a = &sum_a.results[0].hits;
     assert_eq!(hits_a.len(), 2, "expected 2 intron tRNAs, got {hits_a:#?}");
@@ -151,11 +155,13 @@ fn simd_backends_and_thread_counts_are_byte_exact() {
         (1, SimdMode::Avx2),
         (4, SimdMode::Auto),
     ] {
-        let mut cfg = CliConfig::default();
-        cfg.domain = DomainMode::General;
-        cfg.threads = threads;
-        cfg.simd = simd;
-        cfg.show_hmm_2str = true;
+        let cfg = CliConfig {
+            domain: DomainMode::General,
+            threads,
+            simd,
+            show_hmm_2str: true,
+            ..Default::default()
+        };
         let sum = run_scan(&cfg, &contigs).unwrap();
         let tab = format_tabular(&cfg, &sum);
         let ss = format_structures(&sum);

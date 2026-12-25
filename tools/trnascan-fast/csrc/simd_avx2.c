@@ -54,26 +54,50 @@ void trnascan_stage1_scan_avx2(
             __m256i acc_f = _mm256_setzero_si256();
             __m256i acc_r = _mm256_setzero_si256();
 
-            for (int k = 0; k < 11; ++k) {
-                __m256i raw = _mm256_loadu_si256((const __m256i *)(enc_seq + p + (size_t)k));
-                __m256i idx = _mm256_min_epu8(raw, v_four);
-                acc_f = _mm256_add_epi8(acc_f, _mm256_shuffle_epi8(lut_fwd[k], idx));
-                acc_r = _mm256_add_epi8(acc_r, _mm256_shuffle_epi8(lut_rev[k], idx));
+            if (p + 48 <= seq_len) {
+                __m256i w0 = _mm256_min_epu8(_mm256_loadu_si256((const __m256i *)(enc_seq + p)), v_four);
+                __m256i w1 = _mm256_min_epu8(_mm256_loadu_si256((const __m256i *)(enc_seq + p + 16)), v_four);
+                acc_f = _mm256_add_epi8(acc_f, _mm256_shuffle_epi8(lut_fwd[0], w0));
+                acc_r = _mm256_add_epi8(acc_r, _mm256_shuffle_epi8(lut_rev[0], w0));
+                acc_f = _mm256_add_epi8(acc_f, _mm256_shuffle_epi8(lut_fwd[1], _mm256_alignr_epi8(w1, w0, 1)));
+                acc_r = _mm256_add_epi8(acc_r, _mm256_shuffle_epi8(lut_rev[1], _mm256_alignr_epi8(w1, w0, 1)));
+                acc_f = _mm256_add_epi8(acc_f, _mm256_shuffle_epi8(lut_fwd[2], _mm256_alignr_epi8(w1, w0, 2)));
+                acc_r = _mm256_add_epi8(acc_r, _mm256_shuffle_epi8(lut_rev[2], _mm256_alignr_epi8(w1, w0, 2)));
+                acc_f = _mm256_add_epi8(acc_f, _mm256_shuffle_epi8(lut_fwd[3], _mm256_alignr_epi8(w1, w0, 3)));
+                acc_r = _mm256_add_epi8(acc_r, _mm256_shuffle_epi8(lut_rev[3], _mm256_alignr_epi8(w1, w0, 3)));
+                acc_f = _mm256_add_epi8(acc_f, _mm256_shuffle_epi8(lut_fwd[4], _mm256_alignr_epi8(w1, w0, 4)));
+                acc_r = _mm256_add_epi8(acc_r, _mm256_shuffle_epi8(lut_rev[4], _mm256_alignr_epi8(w1, w0, 4)));
+                acc_f = _mm256_add_epi8(acc_f, _mm256_shuffle_epi8(lut_fwd[5], _mm256_alignr_epi8(w1, w0, 5)));
+                acc_r = _mm256_add_epi8(acc_r, _mm256_shuffle_epi8(lut_rev[5], _mm256_alignr_epi8(w1, w0, 5)));
+                acc_f = _mm256_add_epi8(acc_f, _mm256_shuffle_epi8(lut_fwd[6], _mm256_alignr_epi8(w1, w0, 6)));
+                acc_r = _mm256_add_epi8(acc_r, _mm256_shuffle_epi8(lut_rev[6], _mm256_alignr_epi8(w1, w0, 6)));
+                acc_f = _mm256_add_epi8(acc_f, _mm256_shuffle_epi8(lut_fwd[7], _mm256_alignr_epi8(w1, w0, 7)));
+                acc_r = _mm256_add_epi8(acc_r, _mm256_shuffle_epi8(lut_rev[7], _mm256_alignr_epi8(w1, w0, 7)));
+                acc_f = _mm256_add_epi8(acc_f, _mm256_shuffle_epi8(lut_fwd[8], _mm256_alignr_epi8(w1, w0, 8)));
+                acc_r = _mm256_add_epi8(acc_r, _mm256_shuffle_epi8(lut_rev[8], _mm256_alignr_epi8(w1, w0, 8)));
+                acc_f = _mm256_add_epi8(acc_f, _mm256_shuffle_epi8(lut_fwd[9], _mm256_alignr_epi8(w1, w0, 9)));
+                acc_r = _mm256_add_epi8(acc_r, _mm256_shuffle_epi8(lut_rev[9], _mm256_alignr_epi8(w1, w0, 9)));
+                acc_f = _mm256_add_epi8(acc_f, _mm256_shuffle_epi8(lut_fwd[10], _mm256_alignr_epi8(w1, w0, 10)));
+                acc_r = _mm256_add_epi8(acc_r, _mm256_shuffle_epi8(lut_rev[10], _mm256_alignr_epi8(w1, w0, 10)));
+            } else {
+                for (int k = 0; k < 11; ++k) {
+                    __m256i raw = _mm256_loadu_si256((const __m256i *)(enc_seq + p + (size_t)k));
+                    __m256i idx = _mm256_min_epu8(raw, v_four);
+                    acc_f = _mm256_add_epi8(acc_f, _mm256_shuffle_epi8(lut_fwd[k], idx));
+                    acc_r = _mm256_add_epi8(acc_r, _mm256_shuffle_epi8(lut_rev[k], idx));
+                }
             }
 
             if ((flag & 1) == 0) {
                 uint32_t mf = (uint32_t)_mm256_movemask_epi8(_mm256_cmpgt_epi8(acc_f, v_thresh));
-                while (mf != 0) {
-                    int bit = __builtin_ctz(mf);
-                    mf &= mf - 1;
-                    size_t pos = p + (size_t)bit;
-                    int32_t bf = 0;
-                    for (size_t k = 0; k < 11; ++k) {
-                        uint8_t b = enc_seq[pos + k];
-                        if (b > 4) b = 4;
-                        bf += (int32_t)TRNA_B_FWD[k][b];
-                    }
-                    if (bf >= b_prefilter) {
+                if (mf != 0) {
+                    int8_t scores_f[32];
+                    _mm256_storeu_si256((__m256i *)scores_f, acc_f);
+                    while (mf != 0) {
+                        int bit = __builtin_ctz(mf);
+                        mf &= mf - 1;
+                        size_t pos = p + (size_t)bit;
+                        int32_t bf = (int32_t)scores_f[bit];
                         int32_t t_arm = bf + trna_eval_t_stem(enc_seq, seq_len, pos);
                         if (t_arm >= t_arm_thresh) {
                             if (t_arm >= t_arm_strong ||
@@ -88,17 +112,14 @@ void trnascan_stage1_scan_avx2(
 
             if ((flag & 2) == 0) {
                 uint32_t mr = (uint32_t)_mm256_movemask_epi8(_mm256_cmpgt_epi8(acc_r, v_thresh));
-                while (mr != 0) {
-                    int bit = __builtin_ctz(mr);
-                    mr &= mr - 1;
-                    size_t pos = p + (size_t)bit;
-                    int32_t br = 0;
-                    for (size_t k = 0; k < 11; ++k) {
-                        uint8_t b = enc_seq[pos + k];
-                        if (b > 4) b = 4;
-                        br += (int32_t)TRNA_B_REV[k][b];
-                    }
-                    if (br >= b_prefilter) {
+                if (mr != 0) {
+                    int8_t scores_r[32];
+                    _mm256_storeu_si256((__m256i *)scores_r, acc_r);
+                    while (mr != 0) {
+                        int bit = __builtin_ctz(mr);
+                        mr &= mr - 1;
+                        size_t pos = p + (size_t)bit;
+                        int32_t br = (int32_t)scores_r[bit];
                         int32_t t_arm = br + trna_eval_t_stem(enc_seq, seq_len, pos);
                         if (t_arm >= t_arm_thresh) {
                             if (t_arm >= t_arm_strong ||

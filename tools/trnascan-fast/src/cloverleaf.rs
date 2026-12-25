@@ -196,7 +196,7 @@ fn score_var_arm(var: &[u8], type2_pen: f64) -> VarArmEval {
                     continue;
                 }
                 let rem = inner - loop_len;
-                if rem % 2 != 0 {
+                if !rem.is_multiple_of(2) {
                     continue;
                 }
                 let slen = rem / 2;
@@ -247,11 +247,16 @@ struct DArmEval {
     valid: bool,
 }
 
-fn score_d_arm(darm: &[u8], is_sec_candidate: bool) -> DArmEval {
-    let total_n = darm.len();
+const VAR_LEN_ORDER: [usize; 21] = [
+    4, 5, 3, 6, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
+];
+
+/// Score a single D-arm core of length `n` (with shift already stripped).
+#[inline]
+fn score_d_core(darm: &[u8], is_sec_candidate: bool, p10_11: f64, min_score: f64) -> DArmEval {
+    let n = darm.len();
     let max_stem = if is_sec_candidate { 6 } else { 4 };
     let min_stem = if is_sec_candidate { 3 } else { 2 };
-    let max_shift = if is_sec_candidate { 0 } else { 2 };
     let mut best = DArmEval {
         prim: -100.0,
         sec: -100.0,
@@ -259,27 +264,18 @@ fn score_d_arm(darm: &[u8], is_sec_candidate: bool) -> DArmEval {
         bridge_shift: 0,
         valid: false,
     };
-    let mut best_tot = -1e9;
+    let mut best_tot = min_score;
 
-    for shift in 0..=max_shift {
-        if total_n < 12 + shift {
-            continue;
-        }
-        let n = total_n - shift;
-        let shift_pen = if shift == 0 { 0.0 } else { 1.4 * (shift as f64) };
+    if !is_sec_candidate {
+        let p24_25 = p10_11 + score_pos24(darm[n - 2]) + score_pos25(darm[n - 1]);
         for slen in min_stem..=max_stem {
             if n < 2 * slen + 4 {
                 continue;
             }
             let loop_len = n - 2 * slen;
-            if is_sec_candidate {
-                if !(4..=10).contains(&loop_len) {
-                    continue;
-                }
-            } else if !(5..=15).contains(&loop_len) {
+            if !(5..=15).contains(&loop_len) {
                 continue;
             }
-
             let mut sec = 0.0;
             let mut n_pairs = 0usize;
             for i in 0..slen {
@@ -293,54 +289,42 @@ fn score_d_arm(darm: &[u8], is_sec_candidate: bool) -> DArmEval {
             if n_pairs < 2 {
                 continue;
             }
-            let mut prim = (if slen == 2 { -1.8 } else { 0.0 }) - shift_pen;
-            if !is_sec_candidate {
-                prim += score_pos10(darm[0]);
-                prim += score_pos11(darm[1]);
-                prim += score_pos24(darm[n - 2]);
-                prim += score_pos25(darm[n - 1]);
-                let a14_idx = 4.min(n - 1);
-                let a14_alt = 3.min(n - 1);
-                let s14 = score_pos14(darm[a14_idx]).max(score_pos14(darm[a14_alt]) - 0.5);
-                prim += s14;
-                if a14_idx + 1 < n {
-                    prim += score_pos15(darm[a14_idx + 1]);
-                }
-                let l_start = slen + 1;
-                let l_end = n - slen;
-                let mut gg_s = -3.0;
-                if l_end > l_start + 1 {
-                    for j in l_start..(l_end - 1) {
-                        if darm[j] == 2 && darm[j + 1] == 2 {
-                            gg_s = 5.2;
-                            break;
-                        }
-                        if darm[j] == 2 && gg_s < 1.0 {
-                            gg_s = 1.0;
-                        }
+            let mut prim = (if slen == 2 { -1.8 } else { 0.0 }) + p24_25;
+            if prim + sec + 13.15 <= best_tot {
+                continue;
+            }
+            let a14_idx = 4.min(n - 1);
+            let a14_alt = 3.min(n - 1);
+            let s14 = score_pos14(darm[a14_idx]).max(score_pos14(darm[a14_alt]) - 0.5);
+            prim += s14;
+            if a14_idx + 1 < n {
+                prim += score_pos15(darm[a14_idx + 1]);
+            }
+            let l_start = slen + 1;
+            let l_end = n - slen;
+            let mut gg_s = -3.0;
+            if l_end > l_start + 1 {
+                for j in l_start..(l_end - 1) {
+                    if darm[j] == 2 && darm[j + 1] == 2 {
+                        gg_s = 5.2;
+                        break;
+                    }
+                    if darm[j] == 2 && gg_s < 1.0 {
+                        gg_s = 1.0;
                     }
                 }
-                prim += gg_s;
-                if n > slen {
-                    prim += score_pos21(darm[n - slen - 1]);
-                }
-                if (7..=11).contains(&loop_len) {
-                    prim += 0.8;
-                } else if loop_len == 6 || loop_len == 12 {
-                    prim += 0.2;
-                } else {
-                    prim -= 1.0;
-                }
-            } else {
-                prim += score_pos10(darm[0]) * 0.5;
-                if n_pairs >= 4 {
-                    prim += 3.5;
-                }
-                if (4..=6).contains(&loop_len) {
-                    prim += 2.0;
-                }
             }
-
+            prim += gg_s;
+            if n > slen {
+                prim += score_pos21(darm[n - slen - 1]);
+            }
+            if (7..=11).contains(&loop_len) {
+                prim += 0.8;
+            } else if loop_len == 6 || loop_len == 12 {
+                prim += 0.2;
+            } else {
+                prim -= 1.0;
+            }
             let tot = prim + sec;
             if tot > best_tot {
                 best_tot = tot;
@@ -348,10 +332,52 @@ fn score_d_arm(darm: &[u8], is_sec_candidate: bool) -> DArmEval {
                     prim,
                     sec,
                     stem_len: slen,
-                    bridge_shift: shift,
+                    bridge_shift: 0,
                     valid: true,
                 };
             }
+        }
+        return best;
+    }
+
+    for slen in min_stem..=max_stem {
+        if n < 2 * slen + 4 {
+            continue;
+        }
+        let loop_len = n - 2 * slen;
+        if !(4..=10).contains(&loop_len) {
+            continue;
+        }
+        let mut sec = 0.0;
+        let mut n_pairs = 0usize;
+        for i in 0..slen {
+            let b1 = darm[i];
+            let b2 = darm[n - 1 - i];
+            if is_canonical_pair(b1, b2) {
+                n_pairs += 1;
+            }
+            sec += pair_cov_score(b1, b2);
+        }
+        if n_pairs < 2 {
+            continue;
+        }
+        let mut prim = (if slen == 2 { -1.8 } else { 0.0 }) + score_pos10(darm[0]) * 0.5;
+        if n_pairs >= 4 {
+            prim += 3.5;
+        }
+        if (4..=6).contains(&loop_len) {
+            prim += 2.0;
+        }
+        let tot = prim + sec;
+        if tot > best_tot {
+            best_tot = tot;
+            best = DArmEval {
+                prim,
+                sec,
+                stem_len: slen,
+                bridge_shift: 0,
+                valid: true,
+            };
         }
     }
     best
@@ -411,27 +437,8 @@ fn eval_anchor_oriented(
     }
     let t_prim = score_t_loop(tloop, params.a54_bonus) + score_t_stem_primary(t5, t3);
 
-    // Precompute possible variable-arm lengths (Type I: 3..=6, Type II: 10..=26)
-    let mut var_cache: [(usize, VarArmEval); 21] = [(
-        0,
-        VarArmEval {
-            prim: -100.0,
-            sec: -100.0,
-            stem_l: 0,
-            stem_r: 0,
-            stem_len: 0,
-        },
-    ); 21];
-    let mut n_vars = 0usize;
-    for vlen in [4usize, 5, 3, 6, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26] {
-        if t_pos >= vlen + 36 {
-            let ev = score_var_arm(&buf[t_pos - vlen..t_pos], params.type2_var_penalty);
-            if vlen <= 6 || ev.stem_len >= 3 {
-                var_cache[n_vars] = (vlen, ev);
-                n_vars += 1;
-            }
-        }
-    }
+    // Lazy variable-arm cache: avoid evaluating 17 Type II hairpins on rejected anchors.
+    let mut var_cache: [Option<VarArmEval>; 21] = [None; 21];
 
     let max_span = (72 + max_intron_len).min(t_pos);
     let min_span = 41usize;
@@ -443,9 +450,14 @@ fn eval_anchor_oriented(
     let mut best_score = score_cutoff - 1.5; // slight margin before final rounding/tail
 
     let scale = params.score_scale * params.custom_cm_scale;
-    // Maximum theoretical remaining raw score from D-arm (~34) + B26 (1.4) + AC-arm (~22) + Var (~6) = 64.0
     let base_bias = params.primary_bias + params.secondary_bias;
     let t_tot = t_prim + t_sec;
+    let max_var_tot = 5.5_f64.max(10.4 - params.type2_var_penalty);
+    let intronless_ac_var_max = 21.85 + max_var_tot;
+    let intron_ac_var_max = 24.05 + max_var_tot;
+    const MAX_D_TOT: f64 = 30.5;
+    const MAX_B26: f64 = 1.4;
+    let mut need_raw = best_score / scale - base_bias - t_tot;
 
     // Pass 1: Standard 7-bp acceptor stem (Type I, Type II, and canonical 37/38 introns)
     for span in min_span..=max_span {
@@ -471,57 +483,104 @@ fn eval_anchor_oriented(
             continue;
         }
         let sep_prim = score_pos8(buf[start + 7]) + score_pos9(buf[start + 8]);
-        // Exact upper-bound prune before D-arm / AC-arm evaluation
         let span_intron_min = if span > 75 {
             params.intron_open_penalty + params.intron_len_penalty * ((span - 75) as f64)
         } else {
             0.0
         };
-        if (t_tot + acc_sec + sep_prim + 66.0 - span_intron_min + base_bias) * scale <= best_score {
+        let ac_var_max = if span >= 48 {
+            intron_ac_var_max
+        } else {
+            intronless_ac_var_max
+        };
+        let min_d_needed =
+            need_raw - acc_sec - sep_prim + span_intron_min - MAX_B26 - ac_var_max - 0.05;
+        if min_d_needed > MAX_D_TOT {
             continue;
         }
 
-        // Precompute D-arm evaluations for d_len in 12..=22
-        let mut d_evals: [DArmEval; 11] = [DArmEval {
+        let d_start = start + 9;
+        let max_d_len = t_pos.saturating_sub(d_start + 18).min(22);
+        if max_d_len < 12 {
+            continue;
+        }
+        let p10_11 = score_pos10(buf[d_start]) + score_pos11(buf[d_start + 1]);
+        // Evaluate each unique D-arm core ONCE instead of 3x across bridge shifts 0..=2.
+        let mut core_evals: [DArmEval; 11] = [DArmEval {
             prim: -100.0,
             sec: -100.0,
             stem_len: 3,
             bridge_shift: 0,
             valid: false,
         }; 11];
-        let mut any_d = false;
-        for d_len in 12..=22usize {
-            if start + 9 + d_len + 18 <= t_pos {
-                let ev = score_d_arm(&buf[start + 9..start + 9 + d_len], false);
-                if ev.valid {
-                    d_evals[d_len - 12] = ev;
-                    any_d = true;
-                }
-            }
-        }
-        if !any_d {
-            continue;
+        for core_len in 12..=max_d_len {
+            core_evals[core_len - 12] = score_d_core(
+                &buf[d_start..d_start + core_len],
+                false,
+                p10_11,
+                min_d_needed,
+            );
         }
 
-        for d_len in 12..=22usize {
-            let d_ev = d_evals[d_len - 12];
+        for d_len in 12..=max_d_len {
+            let mut d_ev = core_evals[d_len - 12];
+            let mut best_d_tot = if d_ev.valid {
+                d_ev.prim + d_ev.sec
+            } else {
+                min_d_needed
+            };
+            if d_len >= 13 {
+                let c1 = core_evals[d_len - 13];
+                if c1.valid {
+                    let p1 = c1.prim - 1.4;
+                    let t1 = p1 + c1.sec;
+                    if t1 > best_d_tot {
+                        best_d_tot = t1;
+                        d_ev = DArmEval {
+                            prim: p1,
+                            sec: c1.sec,
+                            stem_len: c1.stem_len,
+                            bridge_shift: 1,
+                            valid: true,
+                        };
+                    }
+                }
+            }
+            if d_len >= 14 {
+                let c2 = core_evals[d_len - 14];
+                if c2.valid {
+                    let p2 = c2.prim - 2.8;
+                    let t2 = p2 + c2.sec;
+                    if t2 > best_d_tot {
+                        d_ev = DArmEval {
+                            prim: p2,
+                            sec: c2.sec,
+                            stem_len: c2.stem_len,
+                            bridge_shift: 2,
+                            valid: true,
+                        };
+                    }
+                }
+            }
             if !d_ev.valid {
                 continue;
             }
-            let b26_pos = start + 9 + d_len;
+            let b26_pos = d_start + d_len;
             let b26_prim = score_pos26(buf[b26_pos]);
             let ac5_abs = b26_pos + 1;
-            // Upper-bound prune on D-arm + B26 before scanning var_cache
-            if (t_tot + acc_sec + sep_prim + d_ev.prim + d_ev.sec + b26_prim + 32.0 - span_intron_min
-                + base_bias)
-                * scale
-                <= best_score
-            {
+            let rem_needed = need_raw - acc_sec - sep_prim - d_ev.prim - d_ev.sec - b26_prim;
+            if rem_needed + span_intron_min > ac_var_max + 0.05 {
                 continue;
             }
 
-            for vi in 0..n_vars {
-                let (var_len, var_ev) = var_cache[vi];
+            let base_prim_d = t_prim + sep_prim + d_ev.prim + b26_prim + params.primary_bias;
+            let base_sec_d = t_sec + acc_sec + d_ev.sec + params.secondary_bias;
+            let pre_no_ac_var = base_prim_d + base_sec_d;
+
+            for (vi, &var_len) in VAR_LEN_ORDER.iter().enumerate() {
+                if t_pos < var_len + 36 {
+                    continue;
+                }
                 let ac3_end_abs = t_pos - var_len;
                 if ac3_end_abs < ac5_abs + 17 {
                     continue;
@@ -565,11 +624,14 @@ fn eval_anchor_oriented(
                     + score_pos37(b37)
                     + score_pos38(b38);
 
-                // Intron penalty + small pre-tRNA anticodon-intron base-pairing bonus
                 let mut intron_pen = 0.0;
                 if intron_len > 0 {
                     intron_pen =
                         params.intron_open_penalty + params.intron_len_penalty * (intron_len as f64);
+                    // Exact upper-bound prune before anticodon-intron scan and var_arm eval
+                    if (pre_no_ac_var + ac_prim + ac_sec + 2.2 - intron_pen + max_var_tot + 0.05) * scale <= best_score {
+                        continue;
+                    }
                     let intr_start = ac5_abs + 11;
                     let intr_end = ac3_end_abs - 6;
                     let mut max_ac_intr = 0usize;
@@ -595,18 +657,29 @@ fn eval_anchor_oriented(
                     } else if max_ac_intr == 2 {
                         ac_prim += 0.8;
                     }
+                } else if (pre_no_ac_var + ac_prim + ac_sec + max_var_tot + 0.05) * scale <= best_score {
+                    continue;
                 }
 
-                let prim = (t_prim + sep_prim + d_ev.prim + b26_prim + ac_prim + var_ev.prim
-                    - intron_pen
-                    + params.primary_bias)
-                    * scale;
-                let sec = (t_sec + acc_sec + d_ev.sec + ac_sec + var_ev.sec + params.secondary_bias)
-                    * scale;
+                let var_ev = match var_cache[vi] {
+                    Some(ev) => ev,
+                    None => {
+                        let ev = score_var_arm(&buf[t_pos - var_len..t_pos], params.type2_var_penalty);
+                        var_cache[vi] = Some(ev);
+                        ev
+                    }
+                };
+                if var_len > 6 && var_ev.stem_len < 3 {
+                    continue;
+                }
+
+                let prim = (base_prim_d + ac_prim + var_ev.prim - intron_pen) * scale;
+                let sec = (base_sec_d + ac_sec + var_ev.sec) * scale;
                 let total = prim + sec;
 
                 if total > best_score {
                     best_score = total;
+                    need_raw = best_score / scale - base_bias - t_tot;
                     let tail_end = compute_tail_end(buf, t_pos + 24, params.allow_genomic_cca);
                     let (irel_s, irel_e) = if intron_len > 0 {
                         (ac5_abs + 11 - start, ac3_end_abs - 6 - start)
@@ -660,10 +733,6 @@ fn eval_anchor_oriented(
                 if start + 10 + d_len + 27 > t_pos {
                     continue;
                 }
-                let d_ev = score_d_arm(&buf[start + 10..start + 10 + d_len], true);
-                if !d_ev.valid {
-                    continue;
-                }
                 let ac5_abs = start + 10 + d_len + 1;
                 let ac3_end_abs = ac5_abs + 17;
                 if ac3_end_abs + 12 > t_pos {
@@ -673,7 +742,7 @@ fn eval_anchor_oriented(
                 if !(12..=26).contains(&var_len) {
                     continue;
                 }
-                // Check anticodon == TCA (3, 1, 0)
+                // Check anticodon == TCA (3, 1, 0) BEFORE expensive D-arm evaluation
                 if !(buf[ac5_abs + 7] == 3 && buf[ac5_abs + 8] == 1 && buf[ac5_abs + 9] == 0) {
                     continue;
                 }
@@ -690,6 +759,10 @@ fn eval_anchor_oriented(
                 if ac_pairs < 4 {
                     continue;
                 }
+                let d_ev = score_d_core(&buf[start + 10..start + 10 + d_len], true, 0.0, -1e9);
+                if !d_ev.valid {
+                    continue;
+                }
                 let var_ev = score_var_arm(&buf[ac3_end_abs..t_pos], params.type2_var_penalty);
                 if var_ev.stem_len < 4 {
                     continue;
@@ -698,7 +771,6 @@ fn eval_anchor_oriented(
                     + score_pos33(buf[ac5_abs + 6])
                     + score_pos37(buf[ac5_abs + 10])
                     + score_pos38(buf[ac3_end_abs - 6]);
-                let scale = params.score_scale * params.custom_cm_scale;
                 let prim = (t_prim + sep_prim + d_ev.prim + ac_prim + var_ev.prim
                     + params.sec_bonus
                     + params.primary_bias)
