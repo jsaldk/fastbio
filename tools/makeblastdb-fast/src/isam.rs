@@ -9,42 +9,134 @@ const STRING_ISAM_PAGE_SIZE: usize = 64;
 const STRING_ISAM_MAX_LINE: u32 = 4096;
 const NUMERIC_ISAM_PAGE_SIZE: usize = 256;
 
+#[derive(Clone, Copy)]
+pub struct IsamRef {
+    pub off: u32,
+    pub len: u32,
+    pub oid: u32,
+}
+
+/// Flat arena storing String ISAM keys contiguously to avoid per-key heap allocations.
+#[derive(Default)]
+pub struct StringIsamBuilder {
+    pub key_data: Vec<u8>,
+    pub refs: Vec<IsamRef>,
+}
+
+impl StringIsamBuilder {
+    pub fn with_capacity(bytes: usize, keys: usize) -> Self {
+        Self {
+            key_data: Vec::with_capacity(bytes),
+            refs: Vec::with_capacity(keys),
+        }
+    }
+
+    #[inline]
+    pub fn push_raw(&mut self, key: &[u8], oid: u32) {
+        let off = self.key_data.len() as u32;
+        self.key_data.extend_from_slice(key);
+        self.refs.push(IsamRef {
+            off,
+            len: key.len() as u32,
+            oid,
+        });
+    }
+
+    #[inline]
+    pub fn push_lower(&mut self, key: &[u8], oid: u32) {
+        let off = self.key_data.len() as u32;
+        self.key_data.reserve(key.len());
+        for &b in key {
+            self.key_data.push(b.to_ascii_lowercase());
+        }
+        self.refs.push(IsamRef {
+            off,
+            len: key.len() as u32,
+            oid,
+        });
+    }
+
+    #[inline]
+    pub fn push_parts_lower(&mut self, parts: &[&[u8]], oid: u32) {
+        let off = self.key_data.len() as u32;
+        let total: usize = parts.iter().map(|p| p.len()).sum();
+        self.key_data.reserve(total);
+        for &p in parts {
+            for &b in p {
+                self.key_data.push(b.to_ascii_lowercase());
+            }
+        }
+        self.refs.push(IsamRef {
+            off,
+            len: total as u32,
+            oid,
+        });
+    }
+
+    #[inline]
+    pub fn push_u32_key(&mut self, val: u32, oid: u32) {
+        let mut buf = [0u8; 16];
+        let s = format_u32(val, &mut buf);
+        self.push_raw(s, oid);
+    }
+
+    pub fn append(&mut self, other: &mut Self) {
+        if other.refs.is_empty() {
+            return;
+        }
+        let base = self.key_data.len() as u32;
+        self.key_data.extend_from_slice(&other.key_data);
+        self.refs.reserve(other.refs.len());
+        for mut r in other.refs.drain(..) {
+            r.off += base;
+            self.refs.push(r);
+        }
+        other.key_data.clear();
+    }
+}
+
 /// Write exact BLAST4 String ISAM pair (`idx_path` = `.psi`/`.nsi`/`.phi`/`.nhi`,
-/// `dat_path` = `.psd`/`.nsd`/`.phd`/`.nhd`).
-/// `entries` must contain `(lowercased_key_bytes, oid)`; this function sorts and deduplicates them.
-pub fn write_string_isam(
+/// `dat_path` = `.psd`/`.nsd`/`.phd`/`.nhd`) from a flat `StringIsamBuilder`.
+pub fn write_string_isam_arena(
     idx_path: &Path,
     dat_path: &Path,
-    mut entries: Vec<(Vec<u8>, u32)>,
+    mut arena: StringIsamBuilder,
     threads: usize,
 ) -> io::Result<()> {
-    parallel_sort_entries(&mut entries, threads);
-    entries.dedup();
+    let key_data = &arena.key_data;
+    let refs = &mut arena.refs;
+    parallel_sort_refs(key_data, refs, threads);
+    refs.dedup_by(|a, b| {
+        a.oid == b.oid
+            && a.len == b.len
+            && key_data[a.off as usize..(a.off + a.len) as usize]
+                == key_data[b.off as usize..(b.off + b.len) as usize]
+    });
 
-    let n_keys = entries.len();
+    let n_keys = refs.len();
     let n_pages = if n_keys == 0 {
         0
     } else {
-        (n_keys + STRING_ISAM_PAGE_SIZE - 1) / STRING_ISAM_PAGE_SIZE
+        n_keys.div_ceil(STRING_ISAM_PAGE_SIZE)
     };
 
-    // Build .psd data buffer and record page byte offsets + page boundary keys
-    let est_dat: usize = entries.iter().map(|(k, _)| k.len() + 10).sum();
+    let est_dat = key_data.len() + n_keys * 10;
     let mut dat = Vec::with_capacity(est_dat);
     let mut page_offs: Vec<u32> = Vec::with_capacity(n_pages + 1);
-    let mut page_keys: Vec<Vec<u8>> = Vec::with_capacity(n_pages);
+    let mut page_key_data: Vec<u8> = Vec::with_capacity(n_pages * 24);
+    let mut page_key_rel_offs: Vec<u32> = Vec::with_capacity(n_pages + 1);
 
     let mut num_buf = [0u8; 16];
-    for (idx, (key, oid)) in entries.iter().enumerate() {
-        let oid_bytes = format_u32(*oid, &mut num_buf);
+    for (idx, r) in refs.iter().enumerate() {
+        let key = &key_data[r.off as usize..(r.off + r.len) as usize];
+        let oid_bytes = format_u32(r.oid, &mut num_buf);
         if idx % STRING_ISAM_PAGE_SIZE == 0 {
             page_offs.push(dat.len() as u32);
-            let mut pk = Vec::with_capacity(key.len() + 1 + oid_bytes.len() + 1);
-            pk.extend_from_slice(key);
-            pk.push(0x02);
-            pk.extend_from_slice(oid_bytes);
-            pk.push(0x00);
-            page_keys.push(pk);
+            page_key_rel_offs.push(page_key_data.len() as u32);
+            page_key_data.extend_from_slice(key);
+            page_key_data.push(0x02);
+            page_key_data.extend_from_slice(oid_bytes);
+            page_key_data.push(0x00);
         }
         dat.extend_from_slice(key);
         dat.push(0x02);
@@ -52,15 +144,10 @@ pub fn write_string_isam(
         dat.push(b'\n');
     }
     page_offs.push(dat.len() as u32);
+    page_key_rel_offs.push(page_key_data.len() as u32);
 
-    // Build .psi index buffer
-    // Header: 9 BE u32s = 36 bytes
-    // page_offs: (n_pages + 1) BE u32s
-    // key_offs: (n_pages + 1) BE u32s
-    // strings: concatenated NUL-terminated page_keys
     let header_and_tables = 36 + 4 * (n_pages + 1) * 2;
-    let total_key_bytes: usize = page_keys.iter().map(|k| k.len()).sum();
-    let mut idx_buf = Vec::with_capacity(header_and_tables + total_key_bytes);
+    let mut idx_buf = Vec::with_capacity(header_and_tables + page_key_data.len());
 
     let hdr: [u32; 9] = [
         1,                       // version
@@ -79,15 +166,11 @@ pub fn write_string_isam(
     for &po in &page_offs {
         idx_buf.extend_from_slice(&po.to_be_bytes());
     }
-    let mut cur_key_off = header_and_tables as u32;
-    for pk in &page_keys {
-        idx_buf.extend_from_slice(&cur_key_off.to_be_bytes());
-        cur_key_off += pk.len() as u32;
+    let key_base = header_and_tables as u32;
+    for &ro in &page_key_rel_offs {
+        idx_buf.extend_from_slice(&(key_base + ro).to_be_bytes());
     }
-    idx_buf.extend_from_slice(&cur_key_off.to_be_bytes());
-    for pk in &page_keys {
-        idx_buf.extend_from_slice(pk);
-    }
+    idx_buf.extend_from_slice(&page_key_data);
 
     write_all_fast(dat_path, &dat)?;
     write_all_fast(idx_path, &idx_buf)?;
@@ -106,7 +189,7 @@ pub fn write_numeric_isam(
         return Ok(());
     }
     let n_keys = pairs.len();
-    let n_pages = (n_keys + NUMERIC_ISAM_PAGE_SIZE - 1) / NUMERIC_ISAM_PAGE_SIZE;
+    let n_pages = n_keys.div_ceil(NUMERIC_ISAM_PAGE_SIZE);
 
     let mut dat = Vec::with_capacity(n_keys * 8);
     for &(gi, oid) in &pairs {
@@ -165,7 +248,7 @@ fn write_all_fast(path: &Path, data: &[u8]) -> io::Result<()> {
 }
 
 #[inline]
-fn format_u32<'a>(mut v: u32, buf: &'a mut [u8; 16]) -> &'a [u8] {
+fn format_u32(mut v: u32, buf: &mut [u8; 16]) -> &[u8] {
     if v == 0 {
         buf[15] = b'0';
         return &buf[15..16];
@@ -179,41 +262,47 @@ fn format_u32<'a>(mut v: u32, buf: &'a mut [u8; 16]) -> &'a [u8] {
     &buf[i..16]
 }
 
-fn parallel_sort_entries(entries: &mut Vec<(Vec<u8>, u32)>, threads: usize) {
-    let t = threads.max(1).min(16);
-    if t <= 1 || entries.len() < 4096 {
-        entries.sort_unstable();
+fn parallel_sort_refs(key_data: &[u8], refs: &mut Vec<IsamRef>, threads: usize) {
+    let cmp_ref = |a: &IsamRef, b: &IsamRef| {
+        let ka = &key_data[a.off as usize..(a.off + a.len) as usize];
+        let kb = &key_data[b.off as usize..(b.off + b.len) as usize];
+        ka.cmp(kb).then_with(|| a.oid.cmp(&b.oid))
+    };
+    let t = threads.clamp(1, 16);
+    if t <= 1 || refs.len() < 4096 {
+        refs.sort_unstable_by(cmp_ref);
         return;
     }
-    // 256-way radix partition by first byte of key -> sort each bucket in parallel!
-    let mut buckets: Vec<Vec<(Vec<u8>, u32)>> = (0..256).map(|_| Vec::new()).collect();
-    for item in entries.drain(..) {
-        let b = item.0.first().copied().unwrap_or(0) as usize;
-        buckets[b].push(item);
+    // 256-way counting radix partition by first byte of key, then parallel sort each bucket.
+    let mut counts = [0usize; 256];
+    for r in refs.iter() {
+        let b = if r.len > 0 { key_data[r.off as usize] as usize } else { 0 };
+        counts[b] += 1;
     }
-    let non_empty: Vec<usize> = (0..256).filter(|&i| !buckets[i].is_empty()).collect();
-    let chunk = (non_empty.len() + t - 1) / t;
-
-    // Sort buckets in parallel via std::thread::scope
-    let mut wrapped: Vec<(usize, Vec<(Vec<u8>, u32)>)> = buckets
-        .into_iter()
-        .enumerate()
-        .filter(|(_, v)| !v.is_empty())
+    let mut buckets: Vec<Vec<IsamRef>> = (0..256)
+        .map(|i| Vec::with_capacity(counts[i]))
         .collect();
-    let wlen = wrapped.len();
-    let wchunk = (wlen + t - 1) / t.max(1);
-    let _ = chunk;
+    for r in refs.drain(..) {
+        let b = if r.len > 0 { key_data[r.off as usize] as usize } else { 0 };
+        buckets[b].push(r);
+    }
+    let mut non_empty: Vec<Vec<IsamRef>> = buckets
+        .into_iter()
+        .filter(|v| !v.is_empty())
+        .collect();
+    let wlen = non_empty.len();
+    let wchunk = wlen.div_ceil(t);
     std::thread::scope(|s| {
-        for slice in wrapped.chunks_mut(wchunk.max(1)) {
+        for slice in non_empty.chunks_mut(wchunk.max(1)) {
             s.spawn(move || {
-                for (_, v) in slice.iter_mut() {
-                    v.sort_unstable();
+                for v in slice.iter_mut() {
+                    v.sort_unstable_by(cmp_ref);
                 }
             });
         }
     });
-    for (_, mut v) in wrapped {
-        entries.append(&mut v);
+    for mut v in non_empty {
+        refs.append(&mut v);
     }
 }
 
@@ -371,7 +460,7 @@ fn parse_ascii_u32(s: &[u8]) -> Option<u32> {
     }
     let mut v: u32 = 0;
     for &b in s {
-        if b < b'0' || b > b'9' {
+        if !b.is_ascii_digit() {
             return None;
         }
         v = v.checked_mul(10)?.checked_add((b - b'0') as u32)?;

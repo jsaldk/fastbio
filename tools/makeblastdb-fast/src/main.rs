@@ -1,4 +1,4 @@
-//! `makeblastdb-fast` v0.1.0 — Clean-room MIT drop-in acceleration of NCBI BLAST+
+//! `makeblastdb-fast` v0.2.0 — Clean-room MIT drop-in acceleration of NCBI BLAST+
 //! `makeblastdb` and `blastdbcmd` (std-only Rust + C11 SIMD + optional dual CUDA 13/12).
 
 mod asn1;
@@ -14,7 +14,7 @@ use std::env;
 use std::path::Path;
 use std::process;
 
-const VERSION_STR: &str = "0.1.0";
+const VERSION_STR: &str = "0.2.0";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Program {

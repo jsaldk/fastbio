@@ -129,7 +129,7 @@ fn format_commas(n: u64) -> String {
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     let len = bytes.len();
     for (i, &b) in bytes.iter().enumerate() {
-        if i > 0 && (len - i) % 3 == 0 {
+        if i > 0 && (len - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(b as char);
@@ -197,11 +197,11 @@ fn parse_fasta_spans(data: &[u8], threads: usize, simd_mode: i32) -> Result<Vec<
     if data.is_empty() {
         return Err("empty FASTA input".into());
     }
-    let t = threads.max(1).min(32);
+    let t = threads.clamp(1, 32);
     let starts: Vec<u64> = if t == 1 || data.len() < (1 << 20) {
         simd::scan_fasta_starts(data, true, 0, simd_mode)
     } else {
-        let chunk_sz = (data.len() + t - 1) / t;
+        let chunk_sz = data.len().div_ceil(t);
         let mut parts: Vec<Vec<u64>> = vec![Vec::new(); t];
         std::thread::scope(|s| {
             for (tid, out) in parts.iter_mut().enumerate() {
@@ -367,24 +367,24 @@ pub fn run_makeblastdb(opts: &MakeBlastDbOpts) -> Result<(), String> {
         .clone()
         .unwrap_or_else(|| opts.input.clone());
     let date_str = resolve_blast_date(&opts.date_override);
-    let threads = opts.threads.max(1).min(32);
+    let threads = opts.threads.clamp(1, 32);
 
     // Phase 1: Parallel BER ASN.1 defline encoding + ISAM key extraction + GI extraction
     struct HdrChunk {
         phr_bytes: Vec<u8>,
         rel_lens: Vec<u32>,
-        str_keys: Vec<(Vec<u8>, u32)>,
+        str_arena: isam::StringIsamBuilder,
         gi_pairs: Vec<(u32, u32)>,
         oid_to_gi: Vec<i32>,
     }
 
     let h_chunks = threads.min(nseq.max(1));
-    let h_step = (nseq + h_chunks - 1) / h_chunks;
+    let h_step = nseq.div_ceil(h_chunks);
     let mut hdr_parts: Vec<HdrChunk> = (0..h_chunks)
         .map(|_| HdrChunk {
             phr_bytes: Vec::new(),
             rel_lens: Vec::new(),
-            str_keys: Vec::new(),
+            str_arena: isam::StringIsamBuilder::default(),
             gi_pairs: Vec::new(),
             oid_to_gi: Vec::new(),
         })
@@ -404,40 +404,39 @@ pub fn run_makeblastdb(opts: &MakeBlastDbOpts) -> Result<(), String> {
                 part.phr_bytes.reserve((b - a) * 96);
                 part.rel_lens.reserve(b - a);
                 if parse_seqids {
-                    part.str_keys.reserve((b - a) * 2);
+                    part.str_arena.key_data.reserve((b - a) * 24);
+                    part.str_arena.refs.reserve((b - a) * 2);
                     part.oid_to_gi.reserve(b - a);
                 }
-                let mut key_tmp: Vec<Vec<u8>> = Vec::with_capacity(4);
                 for (j, sp) in spans_ref.iter().enumerate() {
                     let oid = (a + j) as u32;
                     let hslice = &raw[sp.hdr_start as usize..sp.hdr_end as usize];
-                    let deflines = asn1::build_deflines(hslice, oid, parse_seqids, taxid);
                     let start_len = part.phr_bytes.len();
+                    if !parse_seqids {
+                        asn1::encode_bl_ord_defline(hslice, oid, taxid, &mut part.phr_bytes);
+                        part.rel_lens.push((part.phr_bytes.len() - start_len) as u32);
+                        continue;
+                    }
+                    let deflines = asn1::build_deflines(hslice, oid, true, taxid);
                     asn1::encode_defline_set(&deflines, &mut part.phr_bytes);
                     part.rel_lens.push((part.phr_bytes.len() - start_len) as u32);
 
-                    if parse_seqids {
-                        let mut first_gi: i32 = -1;
-                        for dl in &deflines {
-                            for id in &dl.seqids {
-                                if let asn1::SeqId::Gi(g) = *id {
-                                    if g >= 0 && g <= i32::MAX as i64 {
-                                        if first_gi < 0 {
-                                            first_gi = g as i32;
-                                        }
-                                        part.gi_pairs.push((g as u32, oid));
+                    let mut first_gi: i32 = -1;
+                    for dl in &deflines {
+                        for id in &dl.seqids {
+                            if let asn1::SeqId::Gi(g) = *id {
+                                if g >= 0 && g <= i32::MAX as i64 {
+                                    if first_gi < 0 {
+                                        first_gi = g as i32;
                                     }
-                                } else {
-                                    key_tmp.clear();
-                                    id.push_isam_keys(&mut key_tmp);
-                                    for k in key_tmp.drain(..) {
-                                        part.str_keys.push((k, oid));
-                                    }
+                                    part.gi_pairs.push((g as u32, oid));
                                 }
+                            } else {
+                                id.push_isam_keys_into(&mut part.str_arena, oid);
                             }
                         }
-                        part.oid_to_gi.push(first_gi);
                     }
+                    part.oid_to_gi.push(first_gi);
                 }
             });
         }
@@ -477,17 +476,18 @@ pub fn run_makeblastdb(opts: &MakeBlastDbOpts) -> Result<(), String> {
     }
 
     // Collect ISAM entries before dropping hdr_parts
-    let mut all_str_keys: Vec<(Vec<u8>, u32)> = Vec::new();
+    let mut all_str_arena = isam::StringIsamBuilder::default();
     let mut all_gi_pairs: Vec<(u32, u32)> = Vec::new();
     let mut all_oid_to_gi: Vec<i32> = Vec::new();
     if opts.parse_seqids {
-        let tk: usize = hdr_parts.iter().map(|p| p.str_keys.len()).sum();
+        let tb: usize = hdr_parts.iter().map(|p| p.str_arena.key_data.len()).sum();
+        let tk: usize = hdr_parts.iter().map(|p| p.str_arena.refs.len()).sum();
         let tg: usize = hdr_parts.iter().map(|p| p.gi_pairs.len()).sum();
-        all_str_keys.reserve(tk);
+        all_str_arena = isam::StringIsamBuilder::with_capacity(tb, tk);
         all_gi_pairs.reserve(tg);
         all_oid_to_gi.reserve(nseq);
         for p in &mut hdr_parts {
-            all_str_keys.append(&mut p.str_keys);
+            all_str_arena.append(&mut p.str_arena);
             all_gi_pairs.append(&mut p.gi_pairs);
             all_oid_to_gi.append(&mut p.oid_to_gi);
         }
@@ -532,7 +532,7 @@ pub fn run_makeblastdb(opts: &MakeBlastDbOpts) -> Result<(), String> {
                     err: Option<String>,
                 }
                 let nchunks = threads.min(nseq.max(1));
-                let step = (nseq + nchunks - 1) / nchunks;
+                let step = nseq.div_ceil(nchunks);
                 let mut parts: Vec<ProtChunk> = (0..nchunks)
                     .map(|_| ProtChunk {
                         bytes: Vec::new(),
@@ -659,7 +659,7 @@ pub fn run_makeblastdb(opts: &MakeBlastDbOpts) -> Result<(), String> {
                 // Build ambiguity tables (only for sequences where has_amb[i] != 0 or len <= 2) in parallel!
                 let mut amb_tables: Vec<Vec<u8>> = vec![Vec::new(); nseq];
                 let nchunks = threads.min(nseq.max(1));
-                let step = (nseq + nchunks - 1) / nchunks;
+                let step = nseq.div_ceil(nchunks);
                 std::thread::scope(|s| {
                     for (cid, slice) in amb_tables.chunks_mut(step.max(1)).enumerate() {
                         let base_i = cid * step;
@@ -707,117 +707,129 @@ pub fn run_makeblastdb(opts: &MakeBlastDbOpts) -> Result<(), String> {
                     .map_err(|e| format!("failed flushing '{seq_path}': {e}"))?;
                 seq_hashes = hashes;
             } else {
-                // CPU parallel nucleotide encoding: balance by raw byte size so 8 huge chromosomes
-                // AND 100k small contigs both parallelize smoothly!
-                struct NuclSeqOut {
+                // CPU parallel nucleotide encoding: contiguous byte-balanced chunks with reusable scratch
+                // (avoids per-sequence Vec allocations on 100k+ contigs while saturating threads on chromosomes).
+                struct NuclChunk {
                     bytes: Vec<u8>,
-                    seq_byte_len: u32,
-                    amb_byte_len: u32,
-                    nbases: u32,
-                    hash: u32,
+                    seq_byte_lens: Vec<u32>,
+                    amb_byte_lens: Vec<u32>,
+                    nbases: Vec<u32>,
+                    hashes: Vec<u32>,
+                    err: Option<String>,
                 }
-                let mut seq_outs: Vec<Option<NuclSeqOut>> = (0..nseq).map(|_| None).collect();
-                let mut errs: Vec<Option<String>> = vec![None; threads];
+                let nchunks = threads.min(nseq.max(1));
+                let total_raw_seq: u64 = spans.iter().map(|sp| sp.seq_end - sp.seq_start).sum();
+                let target_bytes = (total_raw_seq / nchunks as u64).max(1);
+                let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(nchunks);
+                let mut rstart = 0usize;
+                let mut acc_bytes = 0u64;
+                for (i, sp) in spans.iter().enumerate() {
+                    acc_bytes += sp.seq_end - sp.seq_start;
+                    let remaining_chunks = nchunks.saturating_sub(ranges.len() + 1);
+                    let remaining_seqs = nseq - (i + 1);
+                    if remaining_chunks > 0
+                        && (acc_bytes >= target_bytes || remaining_seqs == remaining_chunks)
+                    {
+                        ranges.push((rstart, i + 1));
+                        rstart = i + 1;
+                        acc_bytes = 0;
+                    }
+                }
+                if rstart < nseq {
+                    ranges.push((rstart, nseq));
+                }
+
+                let mut parts: Vec<NuclChunk> = (0..ranges.len())
+                    .map(|_| NuclChunk {
+                        bytes: Vec::new(),
+                        seq_byte_lens: Vec::new(),
+                        amb_byte_lens: Vec::new(),
+                        nbases: Vec::new(),
+                        hashes: Vec::new(),
+                        err: None,
+                    })
+                    .collect();
                 let simd_mode = opts.simd_mode;
                 let want_hash = opts.hash_index;
-
-                // Dynamic atomic work stealing over sequences for perfect load balance!
-                let next_idx = std::sync::atomic::AtomicUsize::new(0);
-                let out_ptrs = seq_outs.as_mut_ptr() as usize;
                 std::thread::scope(|s| {
-                    for err_slot in errs.iter_mut() {
-                        let next_ref = &next_idx;
-                        let spans_ref = &spans;
+                    for (part, &(a, b)) in parts.iter_mut().zip(ranges.iter()) {
+                        let sp_slice = &spans[a..b];
                         s.spawn(move || {
+                            let est_raw = (sp_slice[sp_slice.len() - 1].seq_end
+                                - sp_slice[0].seq_start) as usize;
+                            part.bytes.reserve((est_raw / 4) + (b - a) * 4 + 64);
+                            part.seq_byte_lens.reserve(b - a);
+                            part.amb_byte_lens.reserve(b - a);
+                            part.nbases.reserve(b - a);
+                            if want_hash {
+                                part.hashes.reserve(b - a);
+                            }
                             let mut tmp_4na: Vec<u8> = Vec::new();
-                            loop {
-                                let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                if i >= nseq {
-                                    break;
-                                }
-                                let sp = spans_ref[i];
+                            for (j, sp) in sp_slice.iter().enumerate() {
                                 let src = &raw[sp.seq_start as usize..sp.seq_end as usize];
-                                let mut out_bytes = Vec::with_capacity((src.len() / 4) + 64);
-
-                                // Fast path: try pure ACGTU SIMD single-pass packing!
-                                match simd::pack_nucl_pure_acgt(src, &mut out_bytes, simd_mode) {
+                                let before = part.bytes.len();
+                                match simd::pack_nucl_pure_acgt(src, &mut part.bytes, simd_mode) {
                                     Ok(Some(nb)) => {
                                         if nb == 0 {
-                                            *err_slot = Some(format!(
+                                            part.err = Some(format!(
                                                 "empty sequence at record {}",
-                                                i + 1
+                                                a + j + 1
                                             ));
                                             return;
                                         }
-                                        let seq_blen = out_bytes.len() as u32;
-                                        let hash = if want_hash {
-                                            simd::blast_seq_hash_from_2na(&out_bytes, nb)
-                                        } else {
-                                            0
-                                        };
+                                        let seq_blen = (part.bytes.len() - before) as u32;
+                                        if want_hash {
+                                            part.hashes.push(simd::blast_seq_hash_from_2na(
+                                                &part.bytes[before..before + seq_blen as usize],
+                                                nb,
+                                            ));
+                                        }
                                         let amb_blen = if nb <= 2 {
-                                            out_bytes.extend_from_slice(&0u32.to_be_bytes());
+                                            part.bytes.extend_from_slice(&0u32.to_be_bytes());
                                             4u32
                                         } else {
                                             0u32
                                         };
-                                        unsafe {
-                                            let slot = (out_ptrs as *mut Option<NuclSeqOut>).add(i);
-                                            *slot = Some(NuclSeqOut {
-                                                bytes: out_bytes,
-                                                seq_byte_len: seq_blen,
-                                                amb_byte_len: amb_blen,
-                                                nbases: nb as u32,
-                                                hash,
-                                            });
-                                        }
+                                        part.seq_byte_lens.push(seq_blen);
+                                        part.amb_byte_lens.push(amb_blen);
+                                        part.nbases.push(nb as u32);
                                     }
                                     Ok(None) => {
-                                        // Has ambiguous bases -> SIMD strip to 4NA, then pack 2NA + build amb table
                                         tmp_4na.clear();
                                         match simd::encode_nucl_4na_strip(src, &mut tmp_4na, simd_mode) {
                                             Ok(nb) => {
                                                 if nb == 0 {
-                                                    *err_slot = Some(format!(
+                                                    part.err = Some(format!(
                                                         "empty sequence at record {}",
-                                                        i + 1
+                                                        a + j + 1
                                                     ));
                                                     return;
                                                 }
-                                                out_bytes.clear();
-                                                pack_4na_to_2na_cpu(&tmp_4na, &mut out_bytes);
-                                                let seq_blen = out_bytes.len() as u32;
-                                                build_amb_table_from_4na(&tmp_4na, &mut out_bytes);
-                                                let amb_blen = (out_bytes.len() as u32) - seq_blen;
-                                                let hash = if want_hash {
-                                                    simd::blast_seq_hash(&tmp_4na)
-                                                } else {
-                                                    0
-                                                };
-                                                unsafe {
-                                                    let slot = (out_ptrs as *mut Option<NuclSeqOut>).add(i);
-                                                    *slot = Some(NuclSeqOut {
-                                                        bytes: out_bytes,
-                                                        seq_byte_len: seq_blen,
-                                                        amb_byte_len: amb_blen,
-                                                        nbases: nb as u32,
-                                                        hash,
-                                                    });
+                                                part.bytes.truncate(before);
+                                                pack_4na_to_2na_cpu(&tmp_4na, &mut part.bytes);
+                                                let seq_blen = (part.bytes.len() - before) as u32;
+                                                build_amb_table_from_4na(&tmp_4na, &mut part.bytes);
+                                                let amb_blen = (part.bytes.len() - before) as u32 - seq_blen;
+                                                if want_hash {
+                                                    part.hashes.push(simd::blast_seq_hash(&tmp_4na));
                                                 }
+                                                part.seq_byte_lens.push(seq_blen);
+                                                part.amb_byte_lens.push(amb_blen);
+                                                part.nbases.push(nb as u32);
                                             }
                                             Err(bad) => {
-                                                *err_slot = Some(format!(
+                                                part.err = Some(format!(
                                                     "invalid nucleotide character '{}' (0x{:02x}) at record {}",
-                                                    bad as char, bad, i + 1
+                                                    bad as char, bad, a + j + 1
                                                 ));
                                                 return;
                                             }
                                         }
                                     }
                                     Err(bad) => {
-                                        *err_slot = Some(format!(
+                                        part.err = Some(format!(
                                             "invalid nucleotide character '{}' (0x{:02x}) at record {}",
-                                            bad as char, bad, i + 1
+                                            bad as char, bad, a + j + 1
                                         ));
                                         return;
                                     }
@@ -826,8 +838,10 @@ pub fn run_makeblastdb(opts: &MakeBlastDbOpts) -> Result<(), String> {
                         });
                     }
                 });
-                for e in errs.into_iter().flatten() {
-                    return Err(e);
+                for p in &parts {
+                    if let Some(ref e) = p.err {
+                        return Err(e.clone());
+                    }
                 }
 
                 let f = File::create(&seq_path)
@@ -840,23 +854,25 @@ pub fn run_makeblastdb(opts: &MakeBlastDbOpts) -> Result<(), String> {
                 if want_hash {
                     seq_hashes.reserve(nseq);
                 }
-                for item in seq_outs.into_iter() {
-                    let s = item.ok_or_else(|| "internal error: missing sequence output".to_string())?;
-                    w.write_all(&s.bytes)
+                for p in &parts {
+                    w.write_all(&p.bytes)
                         .map_err(|e| format!("failed writing '{seq_path}': {e}"))?;
-                    total_len += s.nbases as u64;
-                    if s.nbases > max_len {
-                        max_len = s.nbases;
+                    for k in 0..p.nbases.len() {
+                        let nb = p.nbases[k];
+                        total_len += nb as u64;
+                        if nb > max_len {
+                            max_len = nb;
+                        }
+                        cur += p.seq_byte_lens[k] as u64;
+                        amb_offsets.push(cur as u32);
+                        cur += p.amb_byte_lens[k] as u64;
+                        if cur > u32::MAX as u64 {
+                            return Err(".nsq exceeds 4 GiB BLASTDB v4 single-volume limit".into());
+                        }
+                        seq_offsets.push(cur as u32);
                     }
-                    cur += s.seq_byte_len as u64;
-                    amb_offsets.push(cur as u32);
-                    cur += s.amb_byte_len as u64;
-                    if cur > u32::MAX as u64 {
-                        return Err(".nsq exceeds 4 GiB BLASTDB v4 single-volume limit".into());
-                    }
-                    seq_offsets.push(cur as u32);
                     if want_hash {
-                        seq_hashes.push(s.hash);
+                        seq_hashes.extend_from_slice(&p.hashes);
                     }
                 }
                 amb_offsets.push(cur as u32);
@@ -886,7 +902,7 @@ pub fn run_makeblastdb(opts: &MakeBlastDbOpts) -> Result<(), String> {
     if opts.parse_seqids {
         let si_path = format!("{}.{ext_si}", opts.out);
         let sd_path = format!("{}.{ext_sd}", opts.out);
-        isam::write_string_isam(Path::new(&si_path), Path::new(&sd_path), all_str_keys, threads)
+        isam::write_string_isam_arena(Path::new(&si_path), Path::new(&sd_path), all_str_arena, threads)
             .map_err(|e| format!("failed writing string ISAM: {e}"))?;
 
         let og_path = format!("{}.{ext_og}", opts.out);
@@ -902,13 +918,13 @@ pub fn run_makeblastdb(opts: &MakeBlastDbOpts) -> Result<(), String> {
     }
 
     if opts.hash_index {
-        let mut h_entries: Vec<(Vec<u8>, u32)> = Vec::with_capacity(nseq);
+        let mut h_arena = isam::StringIsamBuilder::with_capacity(nseq * 10, nseq);
         for (oid, &h) in seq_hashes.iter().enumerate() {
-            h_entries.push((h.to_string().into_bytes(), oid as u32));
+            h_arena.push_u32_key(h, oid as u32);
         }
         let hi_path = format!("{}.{ext_hi}", opts.out);
         let hd_path = format!("{}.{ext_hd}", opts.out);
-        isam::write_string_isam(Path::new(&hi_path), Path::new(&hd_path), h_entries, threads)
+        isam::write_string_isam_arena(Path::new(&hi_path), Path::new(&hd_path), h_arena, threads)
             .map_err(|e| format!("failed writing hash ISAM: {e}"))?;
     }
 
@@ -965,9 +981,7 @@ fn write_pin_nin_v4(
     buf.extend_from_slice(tb);
     buf.extend_from_slice(&(date_padded_len as u32).to_be_bytes());
     buf.extend_from_slice(db);
-    for _ in 0..pad {
-        buf.push(0u8);
-    }
+    buf.extend(std::iter::repeat_n(0u8, pad));
     buf.extend_from_slice(&nseq.to_be_bytes());
     buf.extend_from_slice(&total_len.to_le_bytes()); // Little-endian u64 (BLAST4 spec!)
     buf.extend_from_slice(&max_len.to_be_bytes());
@@ -1239,8 +1253,8 @@ impl BlastDb {
     /// Build fallback accession -> OID map by scanning `.phr`/`.nhr` in parallel (used for v5 DBs
     /// or DBs built without `-parse_seqids` when a user queries by ID).
     pub fn build_fallback_lookup(&self, threads: usize) -> HashMap<Vec<u8>, Vec<u32>> {
-        let t = threads.max(1).min(16).min(self.nseq.max(1));
-        let step = (self.nseq + t - 1) / t;
+        let t = threads.clamp(1, 16).min(self.nseq.max(1));
+        let step = self.nseq.div_ceil(t);
         let mut locals: Vec<HashMap<Vec<u8>, Vec<u32>>> = (0..t).map(|_| HashMap::new()).collect();
         std::thread::scope(|s| {
             for (tid, map) in locals.iter_mut().enumerate() {
@@ -1622,6 +1636,31 @@ fn format_fasta_header(
     out.push(b'\n');
 }
 
+#[inline]
+fn push_u64_ascii(mut v: u64, out: &mut Vec<u8>) {
+    if v == 0 {
+        out.push(b'0');
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut i = 20;
+    while v > 0 {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    out.extend_from_slice(&buf[i..20]);
+}
+
+#[inline]
+fn push_i64_ascii(v: i64, out: &mut Vec<u8>) {
+    if v < 0 {
+        out.push(b'-');
+    }
+    push_u64_ascii(v.unsigned_abs(), out);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn format_record(
     oid: usize,
     full_len: usize,
@@ -1636,8 +1675,9 @@ fn format_record(
     out: &mut Vec<u8>,
 ) {
     if outfmt == "%f" {
-        format_fasta_header(deflines, range_clamped, strand, long_seqids, ctrl_a, out);
         let ll = line_length.max(1);
+        out.reserve(seq_ascii.len() + seq_ascii.len() / ll + 96);
+        format_fasta_header(deflines, range_clamped, strand, long_seqids, ctrl_a, out);
         let mut i = 0usize;
         while i < seq_ascii.len() {
             let end = (i + ll).min(seq_ascii.len());
@@ -1707,32 +1747,33 @@ fn format_record(
                     }
                 }
                 b'l' => {
-                    out.extend_from_slice(full_len.to_string().as_bytes());
+                    push_u64_ascii(full_len as u64, out);
                 }
                 b's' => {
                     out.extend_from_slice(seq_ascii);
                 }
                 b'T' => {
                     let tx = dl0.map(|d| d.taxid).unwrap_or(0);
-                    out.extend_from_slice(tx.to_string().as_bytes());
+                    push_i64_ascii(tx as i64, out);
                 }
                 b'o' => {
-                    out.extend_from_slice(oid.to_string().as_bytes());
+                    push_u64_ascii(oid as u64, out);
                 }
                 b'g' => {
-                    let gi = dl0
-                        .and_then(|d| {
-                            d.seqids.iter().find_map(|id| {
-                                if let asn1::SeqId::Gi(g) = *id {
-                                    Some(g)
-                                } else {
-                                    None
-                                }
-                            })
+                    let gi = dl0.and_then(|d| {
+                        d.seqids.iter().find_map(|id| {
+                            if let asn1::SeqId::Gi(g) = *id {
+                                Some(g)
+                            } else {
+                                None
+                            }
                         })
-                        .map(|g| g.to_string())
-                        .unwrap_or_else(|| "N/A".to_string());
-                    out.extend_from_slice(gi.as_bytes());
+                    });
+                    if let Some(g) = gi {
+                        push_i64_ascii(g, out);
+                    } else {
+                        out.extend_from_slice(b"N/A");
+                    }
                 }
                 other => {
                     out.push(b'%');
@@ -1797,7 +1838,7 @@ pub fn run_blastdbcmd(opts: &BlastDbCmdOpts) -> Result<(), String> {
         return Ok(());
     }
 
-    let threads = opts.threads.max(1).min(32);
+    let threads = opts.threads.clamp(1, 32);
 
     // Build list of QueryItems
     let items: Vec<QueryItem> = if let Some(ref entry_str) = opts.entry {
@@ -1874,7 +1915,7 @@ pub fn run_blastdbcmd(opts: &BlastDbCmdOpts) -> Result<(), String> {
 
         // Resolve batch entries in parallel!
         let nchunks = threads.min(lines.len().max(1));
-        let step = (lines.len() + nchunks - 1) / nchunks;
+        let step = lines.len().div_ceil(nchunks);
         let mut resolved: Vec<Result<Vec<QueryItem>, String>> = (0..nchunks).map(|_| Ok(Vec::new())).collect();
         std::thread::scope(|s| {
             for (cid, slot) in resolved.iter_mut().enumerate() {
@@ -1951,7 +1992,7 @@ pub fn run_blastdbcmd(opts: &BlastDbCmdOpts) -> Result<(), String> {
         let end = (idx + batch_items * threads).min(items.len());
         let slice = &items[idx..end];
         let nchunks = threads.min(slice.len().max(1));
-        let step = (slice.len() + nchunks - 1) / nchunks;
+        let step = slice.len().div_ceil(nchunks);
         let mut bufs: Vec<Vec<u8>> = (0..nchunks).map(|_| Vec::new()).collect();
         let simd_mode = opts.simd_mode;
         std::thread::scope(|s| {
@@ -2076,7 +2117,7 @@ fn run_blastdbcmd_gpu(
 
         // Apply sparse ambiguity patches + optional minus strand + format in parallel on CPU!
         let nthreads = threads.min(nchunk.max(1));
-        let step = (nchunk + nthreads - 1) / nthreads;
+        let step = nchunk.div_ceil(nthreads);
         let mut bufs: Vec<Vec<u8>> = (0..nthreads).map(|_| Vec::new()).collect();
         let simd_mode = opts.simd_mode;
         let flat_ptr = flat.as_mut_ptr() as usize;

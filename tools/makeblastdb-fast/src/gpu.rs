@@ -262,6 +262,7 @@ impl CudaBackend {
         Err(last_err)
     }
 
+    #[allow(clippy::type_complexity)]
     pub fn encode_prot(
         &self,
         raw: &[u8],
@@ -304,6 +305,7 @@ impl CudaBackend {
         Ok((psq, seq_offs, res_lens, hashes))
     }
 
+    #[allow(clippy::type_complexity)]
     pub fn encode_nucl_4na(
         &self,
         raw: &[u8],

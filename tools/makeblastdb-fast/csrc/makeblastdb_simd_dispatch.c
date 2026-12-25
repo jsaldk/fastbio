@@ -9,32 +9,36 @@ static uint64_t xgetbv0(void) {
     return ((uint64_t)edx << 32) | (uint64_t)eax;
 }
 
+static uint32_t g_mbdb_caps_cache = 0;
+
 uint32_t mbdb_simd_caps(void) {
+    uint32_t cached = __atomic_load_n(&g_mbdb_caps_cache, __ATOMIC_RELAXED);
+    if (cached != 0) {
+        return cached & ~0x80000000u;
+    }
     uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
-    if (!__get_cpuid(0, &eax, &ebx, &ecx, &edx) || eax < 7) {
-        return 0;
-    }
-    __get_cpuid(1, &eax, &ebx, &ecx, &edx);
-    int osxsave = (ecx & (1u << 27)) != 0;
-    int avx = (ecx & (1u << 28)) != 0;
-    if (!osxsave || !avx) {
-        return 0;
-    }
-    uint64_t xcr0 = xgetbv0();
-    if ((xcr0 & 0x6ull) != 0x6ull) {
-        return 0;
-    }
     uint32_t caps = 0;
-    __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx);
-    if (ebx & (1u << 5)) {
-        caps |= MBDB_CAP_AVX2;
-    }
-    if ((xcr0 & 0xe6ull) == 0xe6ull) {
-        uint32_t need = (1u << 16) | (1u << 30) | (1u << 31); /* AVX512F | BW | VL */
-        if ((ebx & need) == need) {
-            caps |= MBDB_CAP_AVX512;
+    if (__get_cpuid(0, &eax, &ebx, &ecx, &edx) && eax >= 7) {
+        __get_cpuid(1, &eax, &ebx, &ecx, &edx);
+        int osxsave = (ecx & (1u << 27)) != 0;
+        int avx = (ecx & (1u << 28)) != 0;
+        if (osxsave && avx) {
+            uint64_t xcr0 = xgetbv0();
+            if ((xcr0 & 0x6ull) == 0x6ull) {
+                __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx);
+                if (ebx & (1u << 5)) {
+                    caps |= MBDB_CAP_AVX2;
+                }
+                if ((xcr0 & 0xe6ull) == 0xe6ull) {
+                    uint32_t need = (1u << 16) | (1u << 30) | (1u << 31); /* AVX512F | BW | VL */
+                    if ((ebx & need) == need) {
+                        caps |= MBDB_CAP_AVX512;
+                    }
+                }
+            }
         }
     }
+    __atomic_store_n(&g_mbdb_caps_cache, caps | 0x80000000u, __ATOMIC_RELAXED);
     return caps;
 }
 #else

@@ -167,10 +167,10 @@ fn reverse_bits(mut v: u32, bits: u32) -> u32 {
 
 fn fixed_tables() -> (HuffTable, HuffTable) {
     let mut ll = [0u8; 288];
-    for i in 0..=143 { ll[i] = 8; }
-    for i in 144..=255 { ll[i] = 9; }
-    for i in 256..=279 { ll[i] = 7; }
-    for i in 280..=287 { ll[i] = 8; }
+    ll[0..=143].fill(8);
+    ll[144..=255].fill(9);
+    ll[256..=279].fill(7);
+    ll[280..=287].fill(8);
     let dist = [5u8; 32];
     (HuffTable::build(&ll).unwrap(), HuffTable::build(&dist).unwrap())
 }

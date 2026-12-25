@@ -401,5 +401,38 @@ void mbdb_decode_nucl_2na_avx512(const uint8_t *src_2na, size_t n_bases, uint8_t
 }
 
 void mbdb_revcomp_iupac_avx512(const uint8_t *src, uint8_t *dst, size_t len) {
-    mbdb_revcomp_iupac_avx2(src, dst, len);
+    static const uint8_t k_rev16[16] = {15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0};
+    static const uint8_t k_comp_lo[16] = {'T','V','G','H','E','F','C','D','I','J','M','L','K','N','O','P'};
+    static const uint8_t k_comp_hi[16] = {'Q','Y','S','A','A','B','W','X','R','Z', 0,0,0,0,0,0};
+    const __m512i rev16 = bcast16_to_512(k_rev16);
+    const __m512i comp_lo = bcast16_to_512(k_comp_lo);
+    const __m512i comp_hi = bcast16_to_512(k_comp_hi);
+    const __m512i v_A = set1_u8_reg('A');
+    const __m512i v_26 = set1_u8_reg(26);
+    const __m512i v_16 = set1_u8_reg(16);
+    const __m512i v_15 = set1_u8_reg(15);
+
+    size_t i = 0;
+    while (i + 64 <= len) {
+        __m512i x = _mm512_loadu_si512((const void *)(src + len - 64 - i));
+        __m512i idx = _mm512_sub_epi8(x, v_A);
+        __mmask64 is_up = _mm512_cmplt_epu8_mask(idx, v_26);
+        if ((uint64_t)is_up == ~0ULL) {
+            __mmask64 hi_sel = _mm512_cmpgt_epu8_mask(idx, v_15);
+            __m512i c = _mm512_mask_mov_epi8(
+                _mm512_shuffle_epi8(comp_lo, idx),
+                hi_sel,
+                _mm512_shuffle_epi8(comp_hi, _mm512_sub_epi8(idx, v_16)));
+            /* Reverse 16-byte chunks, then reverse the four 128-bit lanes (3,2,1,0). */
+            __m512i r = _mm512_shuffle_epi8(c, rev16);
+            r = _mm512_shuffle_i32x4(r, r, 0x1B);
+            _mm512_storeu_si512((void *)(dst + i), r);
+        } else {
+            mbdb_revcomp_iupac_scalar(src + len - 64 - i, dst + i, 64);
+        }
+        i += 64;
+    }
+    if (i < len) {
+        mbdb_revcomp_iupac_avx2(src, dst + i, len - i);
+    }
 }

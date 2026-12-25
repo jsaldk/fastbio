@@ -98,10 +98,10 @@ pub fn scan_fasta_starts(
 }
 
 /// Strip whitespace and encode ASCII protein residues into NCBISTDAA.
-/// Appends to `dst` (reserving slack for unaligned SIMD stores).
+/// Appends to `dst` (reserving slack for unaligned SIMD stores without zero-fill).
 pub fn encode_prot_strip(src: &[u8], dst: &mut Vec<u8>, simd_mode: i32) -> Result<usize, u8> {
     let old_len = dst.len();
-    dst.resize(old_len + src.len() + 64, 0);
+    dst.reserve(src.len() + 64);
     let mut bad: u8 = 0;
     let n = unsafe {
         mbdb_encode_prot_strip(
@@ -113,10 +113,9 @@ pub fn encode_prot_strip(src: &[u8], dst: &mut Vec<u8>, simd_mode: i32) -> Resul
         )
     };
     if n == usize::MAX {
-        dst.truncate(old_len);
         return Err(bad);
     }
-    dst.truncate(old_len + n);
+    unsafe { dst.set_len(old_len + n); }
     Ok(n)
 }
 
@@ -128,7 +127,7 @@ pub fn pack_nucl_pure_acgt(
     simd_mode: i32,
 ) -> Result<Option<usize>, u8> {
     let old_len = dst_2na.len();
-    dst_2na.resize(old_len + (src.len() / 4) + 64, 0);
+    dst_2na.reserve((src.len() / 4) + 64);
     let mut nbases: usize = 0;
     let mut bad: u8 = 0;
     let rc = unsafe {
@@ -142,13 +141,11 @@ pub fn pack_nucl_pure_acgt(
         )
     };
     if rc < 0 {
-        dst_2na.truncate(old_len);
         Err(bad)
     } else if rc == 0 {
-        dst_2na.truncate(old_len);
         Ok(None)
     } else {
-        dst_2na.truncate(old_len + (nbases / 4) + 1);
+        unsafe { dst_2na.set_len(old_len + (nbases / 4) + 1); }
         Ok(Some(nbases))
     }
 }
@@ -156,7 +153,7 @@ pub fn pack_nucl_pure_acgt(
 /// Strip whitespace and encode ASCII nucleotide sequence into NCBI4NA (0..15).
 pub fn encode_nucl_4na_strip(src: &[u8], dst: &mut Vec<u8>, simd_mode: i32) -> Result<usize, u8> {
     let old_len = dst.len();
-    dst.resize(old_len + src.len() + 64, 0);
+    dst.reserve(src.len() + 64);
     let mut bad: u8 = 0;
     let n = unsafe {
         mbdb_encode_nucl_4na_strip(
@@ -168,36 +165,36 @@ pub fn encode_nucl_4na_strip(src: &[u8], dst: &mut Vec<u8>, simd_mode: i32) -> R
         )
     };
     if n == usize::MAX {
-        dst.truncate(old_len);
         return Err(bad);
     }
-    dst.truncate(old_len + n);
+    unsafe { dst.set_len(old_len + n); }
     Ok(n)
 }
 
 pub fn decode_prot_ncbistdaa(src: &[u8], dst: &mut Vec<u8>, simd_mode: i32) {
     let old_len = dst.len();
-    dst.resize(old_len + src.len() + 64, 0);
+    dst.reserve(src.len() + 64);
     unsafe {
         mbdb_decode_prot_ncbistdaa(src.as_ptr(), src.len(), dst.as_mut_ptr().add(old_len), simd_mode);
+        dst.set_len(old_len + src.len());
     }
-    dst.truncate(old_len + src.len());
 }
 
 pub fn decode_nucl_2na(src_2na: &[u8], n_bases: usize, dst: &mut Vec<u8>, simd_mode: i32) {
     let old_len = dst.len();
-    dst.resize(old_len + n_bases + 64, 0);
+    dst.reserve(n_bases + 64);
     unsafe {
         mbdb_decode_nucl_2na(src_2na.as_ptr(), n_bases, dst.as_mut_ptr().add(old_len), simd_mode);
+        dst.set_len(old_len + n_bases);
     }
-    dst.truncate(old_len + n_bases);
 }
 
 pub fn revcomp_iupac(src: &[u8], dst: &mut Vec<u8>, simd_mode: i32) {
     let old_len = dst.len();
-    dst.resize(old_len + src.len(), 0);
+    dst.reserve(src.len());
     unsafe {
         mbdb_revcomp_iupac(src.as_ptr(), dst.as_mut_ptr().add(old_len), src.len(), simd_mode);
+        dst.set_len(old_len + src.len());
     }
 }
 

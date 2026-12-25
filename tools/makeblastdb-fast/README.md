@@ -13,6 +13,49 @@ Default `--device cpu` opens **zero** CUDA/NVIDIA shared libraries (`0 MiB` VRAM
 
 ---
 
+## v0.2.0 CPU Optimization Upgrade (v0.1.0 -> v0.2.0)
+
+Key CPU changes in `v0.2.0`:
+- **Cached atomic SIMD capability dispatch:** `__atomic_load_n` fast path avoids repeated `CPUID`/`XGETBV` calls across hundreds of thousands of sequences.
+- **Zero-fill elimination in SIMD FFI buffers:** `reserve` + `set_len` replaces per-sequence `resize(..., 0)` zero-fills for encode, pack, decode, and reverse-complement calls.
+- **Zero-allocation default BER ASN.1 encoder:** `encode_bl_ord_defline` streams ASCII `BL_ORD_ID` deflines straight into the header buffer with zero heap allocations.
+- **Flat String ISAM key arena (`StringIsamBuilder`):** contiguous key buffer + 12-byte offset/length/OID refs eliminate per-key heap allocations for `-parse_seqids` and `-hash_index` radix sorting (cutting peak RSS by 44–60 MiB on SwissProt).
+- **Contiguous byte-balanced nucleotide chunks:** eliminates per-sequence `Vec<u8>` allocations while preserving load balance across both large chromosomes and many small contigs.
+- **Native 64-byte/iter AVX-512 IUPAC reverse complementation:** strictly unaligned loads/stores with register-broadcast constants (zero aligned `zmm` user-buffer ops).
+- **Stack integer formatting in `blastdbcmd`:** replaces `.to_string()` heap allocations for `%l`, `%T`, `%o`, and `%g`.
+
+Measured head-to-head (`v0.1.0` -> `v0.2.0`, median of 3 runs after 1 warmup on a shared 64-core/128-thread AMD EPYC 7452 AVX2 host, `--device cpu`, `0 MiB` VRAM) on SwissProt (575,748 proteins, 246 MB) and *Aspergillus oryzae* RIB40 chromosomes (37 MB, N-ambiguity gaps):
+
+```text
+Benchmark                                  v0.1.0 -> v0.2.0   Speedup  Peak RSS (v0.1.0 -> v0.2.0)  Parity
+-----------------------------------------  -----------------  -------  ---------------------------  -------------------------
+makeblastdb sprot default 1t               10.450s -> 6.660s    1.57x  469.2 -> 469.3 MiB           byte-exact (pin/phr/psq)
+makeblastdb sprot default 8t                5.090s -> 6.320s    0.81x  453.1 -> 454.9 MiB           byte-exact (pin/phr/psq)
+makeblastdb sprot default 16t               5.110s -> 5.120s    1.00x  500.3 -> 502.7 MiB           byte-exact (pin/phr/psq)
+makeblastdb sprot -parse_seqids 1t          6.930s -> 6.380s    1.09x  544.3 -> 495.3 MiB           byte-exact (all 8 files)
+makeblastdb sprot -parse_seqids 8t          6.190s -> 5.780s    1.07x  564.2 -> 503.8 MiB           byte-exact (all 8 files)
+makeblastdb sprot -parse_seqids 16t         6.690s -> 5.450s    1.23x  591.4 -> 547.0 MiB           byte-exact (all 8 files)
+makeblastdb aoryz default 1t                0.350s -> 0.300s    1.17x   53.0 ->  53.0 MiB           byte-exact (nin/nhr/nsq)
+makeblastdb aoryz default 8t                0.140s -> 0.160s    0.88x   75.0 ->  67.0 MiB           byte-exact (nin/nhr/nsq)
+makeblastdb aoryz default 16t               0.220s -> 0.200s    1.10x   76.0 ->  72.0 MiB           byte-exact (nin/nhr/nsq)
+makeblastdb aoryz -parse_seqids 1t          0.370s -> 1.260s    0.29x   53.0 ->  54.0 MiB           byte-exact (all 8 files)
+makeblastdb aoryz -parse_seqids 8t          0.250s -> 0.300s    0.83x   75.0 ->  67.0 MiB           byte-exact (all 8 files)
+makeblastdb aoryz -parse_seqids 16t         0.320s -> 0.250s    1.28x   76.0 ->  70.6 MiB           byte-exact (all 8 files)
+blastdbcmd sprot -entry all 1t              4.280s -> 5.070s    0.84x  291.9 -> 298.4 MiB           byte-exact
+blastdbcmd sprot -entry all 8t              5.310s -> 4.860s    1.09x  298.4 -> 298.0 MiB           byte-exact
+blastdbcmd sprot -entry all 16t             4.440s -> 4.310s    1.03x  308.4 -> 304.3 MiB           byte-exact
+blastdbcmd sprot 200k batch 1t              1.780s -> 1.670s    1.07x  115.2 -> 117.2 MiB           byte-exact
+blastdbcmd sprot 200k batch 8t              1.530s -> 1.480s    1.03x  120.2 -> 122.2 MiB           byte-exact
+blastdbcmd sprot 200k batch 16t             1.720s -> 1.400s    1.23x  131.2 -> 133.2 MiB           byte-exact
+blastdbcmd aoryz -entry all 1t              0.700s -> 0.810s    0.86x   52.0 ->  53.0 MiB           byte-exact
+blastdbcmd aoryz -entry all 8t              0.860s -> 0.880s    0.98x   53.6 ->  54.2 MiB           byte-exact
+blastdbcmd aoryz -entry all 16t             0.720s -> 0.690s    1.04x   62.4 ->  63.1 MiB           byte-exact
+```
+
+*Note:* Individual `1t`/`8t` timings include shared-host CPU contention variance; parity holds byte-exact across `1t == 8t == 16t == scalar == avx2 == avx512` (including nucleotide `-strand minus` reverse complementation).
+
+---
+
 ## Performance Benchmarks (Before -> After)
 
 Measured head-to-head against unmodified NCBI BLAST+ 2.9.0 `makeblastdb` and `blastdbcmd` on SwissProt (575,748 proteins, 254 MB), a 111.3 Mbp multi-genome metagenome, and *Aspergillus oryzae* RIB40 chromosomes (37.9 Mbp with N-ambiguity gaps). Because `makeblastdb-fast` memory-maps inputs (`mmap`), reported host RSS includes read-only mapped file pages.

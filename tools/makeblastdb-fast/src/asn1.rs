@@ -188,6 +188,86 @@ impl SeqId {
             }
         }
     }
+
+    /// Collect all lowercased String ISAM keys directly into a flat arena without per-key heap allocations.
+    pub fn push_isam_keys_into(&self, out: &mut crate::isam::StringIsamBuilder, oid: u32) {
+        let mut ibuf = [0u8; 24];
+        match self {
+            SeqId::LocalStr(s) => {
+                out.push_lower(s.as_bytes(), oid);
+                out.push_parts_lower(&[b"lcl|", s.as_bytes()], oid);
+            }
+            SeqId::LocalInt(i) => {
+                let s = format_i64_stack(*i, &mut ibuf);
+                out.push_raw(s, oid);
+                out.push_parts_lower(&[b"lcl|", s], oid);
+            }
+            SeqId::General { db, tag_str, tag_int } => {
+                let tag_bytes = if let Some(s) = tag_str {
+                    s.as_bytes()
+                } else if let Some(i) = tag_int {
+                    format_i64_stack(*i, &mut ibuf)
+                } else {
+                    return;
+                };
+                out.push_lower(tag_bytes, oid);
+                out.push_parts_lower(&[b"gnl|", db.as_bytes(), b"|", tag_bytes], oid);
+            }
+            SeqId::Gi(_) => {} // Goes into Numeric ISAM (.pni/.pnd)
+            SeqId::TextSeq { name, accession, version, .. } => {
+                if let Some(acc) = accession {
+                    out.push_lower(acc.as_bytes(), oid);
+                    if let Some(v) = version {
+                        let vs = format_i64_stack(*v as i64, &mut ibuf);
+                        out.push_parts_lower(&[acc.as_bytes(), b".", vs], oid);
+                    }
+                }
+                if let Some(n) = name {
+                    if !n.is_empty() {
+                        out.push_lower(n.as_bytes(), oid);
+                    }
+                }
+            }
+            SeqId::Pdb { mol, chain, chain_id } => {
+                out.push_lower(mol.as_bytes(), oid);
+                let mut ch_one = [0u8; 1];
+                let ch: &[u8] = if let Some(cid) = chain_id {
+                    cid.as_bytes()
+                } else if let Some(c) = chain {
+                    ch_one[0] = *c;
+                    &ch_one
+                } else {
+                    &[]
+                };
+                if !ch.is_empty() {
+                    out.push_parts_lower(&[mol.as_bytes(), b" ", ch], oid);
+                    out.push_parts_lower(&[mol.as_bytes(), b"|", ch], oid);
+                    out.push_parts_lower(&[b"pdb|", mol.as_bytes(), b"|", ch], oid);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn format_i64_stack(val: i64, buf: &mut [u8; 24]) -> &[u8] {
+    if val == 0 {
+        buf[23] = b'0';
+        return &buf[23..24];
+    }
+    let neg = val < 0;
+    let mut v = val.unsigned_abs();
+    let mut i = 24;
+    while v > 0 {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    if neg {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    &buf[i..24]
 }
 
 /// Choose the primary display Seq-id from a defline's `seqids` (preferring non-GI accession over GI).
@@ -387,7 +467,7 @@ pub fn build_deflines(
         if trimmed.is_empty() {
             continue;
         }
-        let (tok, title) = match trimmed.find(|c: char| c == ' ' || c == '\t') {
+        let (tok, title) = match trimmed.find([' ', '\t']) {
             Some(pos) => (&trimmed[..pos], trimmed[pos..].trim_start().to_string()),
             None => (trimmed, String::new()),
         };
@@ -440,9 +520,9 @@ fn write_integer(out: &mut Vec<u8>, val: i64) {
     // Trim redundant leading sign-extension bytes (0x00 if next MSB is 0, 0xFF if next MSB is 1)
     let mut start = 0usize;
     while start < 7 {
-        if bytes[start] == 0x00 && (bytes[start + 1] & 0x80) == 0 {
-            start += 1;
-        } else if bytes[start] == 0xFF && (bytes[start + 1] & 0x80) != 0 {
+        if (bytes[start] == 0x00 && (bytes[start + 1] & 0x80) == 0)
+            || (bytes[start] == 0xFF && (bytes[start + 1] & 0x80) != 0)
+        {
             start += 1;
         } else {
             break;
@@ -593,6 +673,38 @@ pub fn encode_defline_set(deflines: &[Defline], out: &mut Vec<u8>) {
         write_eoc(out);
     }
     write_eoc(out);
+}
+
+/// Zero-allocation fast path for default (`!parse_seqids`) `BL_ORD_ID` BER encoding.
+/// Produces bit-identical bytes to `build_deflines(..., false, taxid)` + `encode_defline_set`.
+pub fn encode_bl_ord_defline(raw_header: &[u8], oid: u32, taxid: i32, out: &mut Vec<u8>) {
+    let mut end = raw_header.len();
+    while end > 0 && (raw_header[end - 1] == b'\r' || raw_header[end - 1] == b'\n') {
+        end -= 1;
+    }
+    let header = &raw_header[..end];
+    if !header.is_ascii() {
+        let deflines = build_deflines(raw_header, oid, false, taxid);
+        encode_defline_set(&deflines, out);
+        return;
+    }
+    out.reserve(header.len() + 48);
+    // Blast-def-line-set / Blast-def-line
+    out.extend_from_slice(&[0x30, 0x80, 0x30, 0x80, 0xA0, 0x80, 0x1A]);
+    write_ber_len(out, header.len());
+    out.extend_from_slice(header);
+    // End [0], start [1] seqid -> General Dbtag("BL_ORD_ID", oid)
+    out.extend_from_slice(&[
+        0x00, 0x00, 0xA1, 0x80, 0x30, 0x80, 0xAA, 0x80, 0x30, 0x80, 0xA0, 0x80, 0x1A, 0x09,
+        b'B', b'L', b'_', b'O', b'R', b'D', b'_', b'I', b'D', 0x00, 0x00, 0xA1, 0x80, 0xA0,
+        0x80,
+    ]);
+    write_integer(out, oid as i64);
+    out.extend_from_slice(&[
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xA2, 0x80,
+    ]);
+    write_integer(out, taxid as i64);
+    out.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
 }
 
 /* ==================== BER DECODER ==================== */

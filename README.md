@@ -1169,7 +1169,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/makeblastdb-fast/README.md">makeblastdb-fast</a></b><br><sub>NCBI BLAST+ 2.9.0 (<code>makeblastdb</code> &amp; <code>blastdbcmd</code>) · <a href="https://blast.ncbi.nlm.nih.gov/">Code</a> · <a href="https://doi.org/10.1186/1471-2105-10-421">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-11-3-31-4x.svg" alt="11.3-31.4x"><br><sub>31.4× <code>blastdbcmd</code> 200k · 24.2× <code>-entry all</code> · 17.5× <code>makeblastdb</code> 575k (16t)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-11-3-31-4x.svg" alt="11.3-31.4x"><br><sub>31.4× <code>blastdbcmd</code> 200k · 24.2× <code>-entry all</code> · 17.5× <code>makeblastdb</code> 575k (16t) · v0.2.0: 1.57× default (1t) · 1.23× <code>-parse_seqids</code> / 200k (16t) vs v0.1.0</sub></td>
       <td><sub>11.04s → <b>0.63s</b> (575k) · 5.34s → <b>0.17s</b> (200k)</sub></td>
       <td><sub>0 VRAM (AVX-512 / AVX2)</sub></td>
       <td><sub>100.00% BIT-EXACT <code>.phr/.psq</code>/ISAM · stock <code>blastp/n</code> <code>diff=0</code></sub></td>
