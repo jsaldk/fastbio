@@ -52,3 +52,16 @@ jobs:
           echo "b14f5e5159219dd1a1956c3b806813319f5e94ccd5bdfd56f54520609a5bb5ec  $RUNNER_TEMP/lean.tar.zst" | sha256sum -c -
           tar --zstd -xf "$RUNNER_TEMP/lean.tar.zst" -C "$RUNNER_TEMP"
           "$RUNNER_TEMP/lean-4.24.0-linux/bin/lean" -DwarningAsError=true assurance/fastgz/proof.lean
+
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CARGO_NET_OFFLINE: "true"
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build from pinned GitHub sources and exercise fastgz
+        run: bash assurance/fastgz/native-ci.sh

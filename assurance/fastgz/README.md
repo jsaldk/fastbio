@@ -3,6 +3,10 @@
 Run from the repository root. All payloads are synthetic. The PR workflow uses
 read-only permissions and checksum-pinned GitHub releases. With the tools
 installed the checks run locally without a service, dataset, or GPU.
+The native CI job uses pinned GitHub commits with the same package versions
+and dependency edges as the lockfile. It builds in a temporary directory.
+Those sources are not a byte-for-byte verification of registry packages.
+Use the cached locked commands below to check a local release build.
 
 ## Window conformance
 
