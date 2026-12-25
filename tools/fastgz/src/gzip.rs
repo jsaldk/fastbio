@@ -5,6 +5,16 @@ use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
+pub const MAX_THREADS: usize = 24;
+pub const TINY_INPUT: u64 = 256 * 1024;
+
+/// A return value of one selects the inline codec (no auxiliary threads).
+/// The caller writes results. Streaming pipelines also spawn a reader.
+fn workers(budget: usize, streaming: bool) -> usize {
+    let overhead = if streaming { 2 } else { 1 };
+    budget.min(MAX_THREADS).saturating_sub(overhead).max(1)
+}
+
 pub const DEFAULT_BLOCK_SIZE: usize = 1 << 20; // 1 MiB uncompressed per member
 pub const BGZF_MAX_BLOCK_SIZE: usize = 65_280; // safely below 65,536 byte compressed limit
 const IO_BUF_SIZE: usize = 256 * 1024;
@@ -252,7 +262,7 @@ pub fn compress_stream<R: Read + Send, W: Write>(
     } else {
         cfg.block_size.max(1024)
     };
-    let threads = cfg.threads.max(1);
+    let threads = workers(cfg.threads, true);
 
     if threads == 1 {
         let mut compressor = Compress::new(Compression::new(cfg.level), false);
@@ -749,7 +759,7 @@ fn skip_cstr(r: &mut impl BufRead) -> io::Result<()> {
 
 /// Decompress an in-memory buffer of gzip bytes in parallel when multi-member/BGZF.
 pub fn decompress_bytes<W: Write>(data: &[u8], writer: W, cfg: DecompressConfig) -> io::Result<()> {
-    let threads = cfg.threads.max(1);
+    let threads = workers(cfg.threads, false);
     if data.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1200,6 +1210,52 @@ fn read_up_to(r: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
     Ok(filled)
 }
 
+/// Auto stdin starts inline so a short pipe never starts a pool. Decode BGZF
+/// blocks as they arrive, without holding up output to wait for a size probe.
+/// An ordinary gzip member (also a mixed tail) switches to streaming inflate.
+pub fn decompress_pipe<R: Read + Send, W: Write>(
+    reader: R,
+    mut writer: W,
+    cfg: DecompressConfig,
+    auto: bool,
+) -> io::Result<()> {
+    if !auto || workers(cfg.threads, true) == 1 {
+        return decompress_stream_auto(reader, writer, cfg);
+    }
+    let mut br = BufReader::with_capacity(IO_BUF_SIZE, reader);
+    let mut block = Vec::new();
+    let mut out = Vec::new();
+    let mut decoder = Decompress::new(false);
+    let mut seen = 0u64;
+    loop {
+        match try_read_bgzf_block(&mut br, &mut block)? {
+            None if seen > 0 => return writer.flush(),
+            None => return Err(io::Error::new(io::ErrorKind::InvalidData, "empty gzip input")),
+            Some((false, _)) => {
+                return decompress_stream_single(io::Cursor::new(block).chain(br), writer);
+            }
+            Some((true, size)) => seen += size as u64,
+        }
+        if seen > TINY_INPUT {
+            return decompress_stream_auto(io::Cursor::new(block).chain(br), writer, cfg);
+        }
+        out.clear();
+        inflate_bgzf(&mut decoder, &block, &mut out)?;
+        writer.write_all(&out)?;
+    }
+}
+
+fn inflate_bgzf(decoder: &mut Decompress, block: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+    let consumed = inflate_member_into(decoder, block, out, Some(BGZF_MAX_MEMBER_SIZE))?;
+    if consumed != block.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "BGZF member length mismatch",
+        ));
+    }
+    Ok(())
+}
+
 /// T10: Bounded parallel BGZF streaming decoder for pipes and files >512 MiB.
 /// Handles concatenated BGZF streams (multiple EOF marker blocks), ordered writes,
 /// strict backpressure, immediate error propagation, and clean fallback for non-BGZF gzip.
@@ -1208,7 +1264,7 @@ pub fn decompress_stream_auto<R: Read + Send, W: Write>(
     writer: W,
     cfg: DecompressConfig,
 ) -> io::Result<()> {
-    let threads = cfg.threads.max(1);
+    let threads = workers(cfg.threads, true);
     if threads == 1 {
         return decompress_stream_single(reader, writer);
     }
@@ -1270,23 +1326,7 @@ pub fn decompress_stream_auto<R: Read + Send, W: Write>(
                         .try_recv()
                         .unwrap_or_else(|_| Vec::with_capacity(BGZF_MAX_BLOCK_SIZE));
                     out_buf.clear();
-                    let block_len = in_buf.len();
-                    let res = inflate_member_into(
-                        &mut decompress,
-                        &in_buf,
-                        &mut out_buf,
-                        Some(BGZF_MAX_MEMBER_SIZE),
-                    )
-                    .and_then(|consumed| {
-                        if consumed != block_len {
-                            Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "BGZF member length mismatch",
-                            ))
-                        } else {
-                            Ok(())
-                        }
-                    });
+                    let res = inflate_bgzf(&mut decompress, &in_buf, &mut out_buf);
                     let _ = in_free_tx.try_send(in_buf);
                     match res {
                         Ok(()) => {
@@ -1407,21 +1447,66 @@ pub fn decompress_file<W: Write>(
     writer: W,
     cfg: DecompressConfig,
 ) -> io::Result<()> {
+    // Avoid reading an entire file into memory when decoding will be inline.
+    if workers(cfg.threads, false) == 1 {
+        return decompress_stream_single(file, writer);
+    }
     let meta = file.metadata()?;
-    if cfg.threads > 1 && meta.len() <= PARALLEL_MMAP_READ_LIMIT && meta.len() >= MIN_PARALLEL_SCAN_SIZE as u64 {
+    if meta.is_file() && meta.len() <= PARALLEL_MMAP_READ_LIMIT && meta.len() >= MIN_PARALLEL_SCAN_SIZE as u64 {
         let mut data = Vec::with_capacity(meta.len() as usize);
         file.read_to_end(&mut data)?;
         decompress_bytes(&data, writer, cfg)
-    } else if cfg.threads > 1 {
-        decompress_stream_auto(file, writer, cfg)
     } else {
-        decompress_stream_single(file, writer)
+        decompress_stream_auto(file, writer, cfg)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mt24_counts_the_writer_and_optional_reader() {
+        for budget in 1..=64 {
+            for streaming in [false, true] {
+                let count = workers(budget, streaming);
+                let live = if count == 1 { 1 } else { count + 1 + usize::from(streaming) };
+                assert!(live <= budget.min(24));
+            }
+        }
+        assert_eq!(workers(24, true), 22);
+        assert_eq!(workers(64, false), 23);
+        assert_eq!(workers(4, true), 2);
+    }
+
+    #[test]
+    fn auto_pipe_replays_transition_block_and_mixed_tail() {
+        let mut state = 17u32;
+        let raw: Vec<u8> = (0..400_000)
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state >> 24) as u8
+            })
+            .collect();
+        let cfg = DecompressConfig { threads: 4 };
+        assert!(decompress_pipe(io::empty(), io::sink(), cfg, true).is_err());
+        for len in [100, raw.len()] {
+            let mut encoded = Vec::new();
+            let mut compressor = Compress::new(Compression::new(1), false);
+            for chunk in raw[..len].chunks(BGZF_MAX_BLOCK_SIZE) {
+                compress_bgzf_members(&mut compressor, 1, chunk, &mut encoded).unwrap();
+            }
+            assert_eq!(encoded.len() as u64 > TINY_INPUT, len == raw.len());
+            encoded.extend_from_slice(&BGZF_EOF_BLOCK);
+            compress_gzip_member(&mut compressor, 1, b"tail", &mut encoded).unwrap();
+            let mut decoded = Vec::new();
+            decompress_pipe(&encoded[..], &mut decoded, cfg, true).unwrap();
+            assert_eq!(&decoded[..len], &raw[..len]);
+            assert_eq!(&decoded[len..], b"tail");
+            encoded.pop();
+            assert!(decompress_pipe(&encoded[..], io::sink(), cfg, true).is_err());
+        }
+    }
 
     fn sample_fastq(n_records: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(n_records * 220);
