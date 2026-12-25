@@ -8,7 +8,10 @@
 //! order (oid is the last key), so the kept set is the top `prelim_hitlist_size` lists in
 //! that order, and the lists are e-value sorted iff the heap ever overflowed.
 
-use crate::gapalign::{get_gapped_score, get_gapped_score_with, GapAligner, GapCosts, GappedAlignment, GappedScoreParams};
+use crate::gapalign::{
+    get_gapped_score_with, prot_gapped_alignment_packed, GapAligner, GapCosts, GappedAlignment, GappedScoreParams,
+    PackedMatrix,
+};
 use crate::hits::{
     evalue_comp, evalue_compare_hsp_lists, get_best_evalue, hsp_get_num_identities_and_positives,
     hsp_list_get_bit_scores_kbp, hsp_list_get_evalues, hsp_list_purge_hsps_with_common_endpoints,
@@ -34,6 +37,7 @@ pub struct PrelimSearcher {
     pub setup: QuerySetup,
     pub query: Vec<u8>,
     pub lookup: AaLookup,
+    pub packed_mat: PackedMatrix,
     /// `word_options->window_size`.
     pub window_size: i32,
 }
@@ -87,10 +91,12 @@ impl PrelimSearcher {
             opts.word_size,
             opts.threshold,
         )?;
+        let packed_mat = PackedMatrix::from_score_matrix(&setup.matrix.s);
         Ok(PrelimSearcher {
             setup: setup.clone(),
             query: query.to_vec(),
             lookup,
+            packed_mat,
             window_size: opts.window_size,
         })
     }
@@ -163,6 +169,18 @@ impl PrelimSearcher {
         let c = self.cutoffs(subject.len());
         self.run_word_finder(ws, subject, c.word);
         self.finish_subject(ws, oid, subject, c)
+    }
+
+    /// Continues `search_subject` from externally computed initial hits without copying them.
+    pub fn search_subject_from_hits_ref(
+        &self,
+        ws: &mut Workspace,
+        oid: u32,
+        subject: &[u8],
+        init_hits: &[InitHsp],
+    ) -> Option<HspList> {
+        let c = self.cutoffs(subject.len());
+        self.finish_subject_hits(ws, oid, subject, c, init_hits, None)
     }
 
     /// Continues `search_subject` from externally computed initial hits (e.g. a GPU word
@@ -266,7 +284,23 @@ impl PrelimSearcher {
         c: SubjectCutoffs,
         ext: Option<&mut dyn FnMut(&mut GapAligner, i32, i32, bool) -> GappedAlignment>,
     ) -> Option<HspList> {
-        if ws.word.init_hits.is_empty() {
+        let init_hits = std::mem::take(&mut ws.word.init_hits);
+        let res = self.finish_subject_hits(ws, oid, subject, c, &init_hits, ext);
+        ws.word.init_hits = init_hits;
+        res
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn finish_subject_hits(
+        &self,
+        ws: &mut Workspace,
+        oid: u32,
+        subject: &[u8],
+        c: SubjectCutoffs,
+        init_hits: &[InitHsp],
+        ext: Option<&mut dyn FnMut(&mut GapAligner, i32, i32, bool) -> GappedAlignment>,
+    ) -> Option<HspList> {
+        if init_hits.is_empty() {
             return None;
         }
         let s = &self.setup;
@@ -299,28 +333,34 @@ impl PrelimSearcher {
                         subject,
                         self.matrix(),
                         &params,
-                        &ws.word.init_hits,
+                        init_hits,
                         &mut list,
                         ext,
                     );
                 }
                 None => {
-                    get_gapped_score(
+                    let packed = &self.packed_mat;
+                    let query = &self.query;
+                    let costs = &params.costs;
+                    get_gapped_score_with(
                         &mut ws.aligner,
                         &mut ws.tree,
-                        &self.query,
+                        query,
                         subject,
                         self.matrix(),
                         &params,
-                        &ws.word.init_hits,
+                        init_hits,
                         &mut list,
+                        &mut |al, q_off, s_off, restricted| {
+                            prot_gapped_alignment_packed(al, query, subject, q_off, s_off, packed, costs, restricted)
+                        },
                     );
                 }
             }
             hsp_list_purge_hsps_with_common_endpoints(&mut list);
             hsp_list_sort_by_score(&mut list);
         } else {
-            get_ungapped_hsp_list(&ws.word.init_hits, &mut list);
+            get_ungapped_hsp_list(init_hits, &mut list);
         }
 
         if list.hsps.is_empty() {

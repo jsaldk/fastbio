@@ -78,6 +78,20 @@ impl PrelimEditBlock {
     }
 }
 
+/// Pre-packed score matrix for SIMD C kernels (avoids re-packing or comparing 3 KB per extension).
+#[derive(Clone, Debug)]
+pub struct PackedMatrix {
+    pub mat32: [[i32; 32]; 32],
+    pub mat8: Option<[[i8; 32]; 32]>,
+}
+
+impl PackedMatrix {
+    pub fn from_score_matrix(matrix: &ScoreMatrix) -> PackedMatrix {
+        let (mat32, mat8) = pack_score_matrix(matrix);
+        PackedMatrix { mat32, mat8 }
+    }
+}
+
 /// Reusable working memory for gapped alignment (the dynamic parts of BlastGapAlignStruct:
 /// `dp_mem`, `state_struct`, `fwd_prelim_tback`, `rev_prelim_tback`).
 #[derive(Clone, Debug)]
@@ -147,6 +161,60 @@ impl GapAligner {
             self.mat8 = m8;
             self.mat_valid = true;
         }
+    }
+
+    /// Score-only semi-gapped extension using a pre-packed score matrix (zero memcmp overhead).
+    pub fn semi_gapped_align_packed(&mut self, a: &[u8], b: &[u8], reverse_sequence: bool, packed: &PackedMatrix, costs: &GapCosts) -> Extension {
+        if a.is_empty() || b.is_empty() {
+            return Extension::default();
+        }
+        self.ensure_dp(b.len());
+        let m8_ptr = packed.mat8.as_ref().map_or(std::ptr::null(), |m| m.as_ptr() as *const i8);
+        let m32_ptr = packed.mat32.as_ptr() as *const i32;
+        let r = unsafe {
+            bp_semi_gapped_dispatch(
+                a.as_ptr(),
+                a.len() as i32,
+                b.as_ptr(),
+                b.len() as i32,
+                reverse_sequence as i32,
+                m8_ptr,
+                m32_ptr,
+                costs.gap_open,
+                costs.gap_extend,
+                costs.x_dropoff,
+                self.dp_best.as_mut_ptr(),
+                self.dp_gap.as_mut_ptr(),
+            )
+        };
+        Extension { score: r.score, a_offset: r.a_offset, b_offset: r.b_offset }
+    }
+
+    /// Score-only restricted gapped extension using a pre-packed score matrix (zero memcmp overhead).
+    pub fn restricted_gapped_align_packed(&mut self, a: &[u8], b: &[u8], reverse_sequence: bool, packed: &PackedMatrix, costs: &GapCosts) -> Extension {
+        if a.is_empty() || b.is_empty() {
+            return Extension::default();
+        }
+        self.ensure_dp(b.len());
+        let m8_ptr = packed.mat8.as_ref().map_or(std::ptr::null(), |m| m.as_ptr() as *const i8);
+        let m32_ptr = packed.mat32.as_ptr() as *const i32;
+        let r = unsafe {
+            bp_restricted_gapped_dispatch(
+                a.as_ptr(),
+                a.len() as i32,
+                b.as_ptr(),
+                b.len() as i32,
+                reverse_sequence as i32,
+                m8_ptr,
+                m32_ptr,
+                costs.gap_open,
+                costs.gap_extend,
+                costs.x_dropoff,
+                self.dp_best.as_mut_ptr(),
+                self.dp_gap.as_mut_ptr(),
+            )
+        };
+        Extension { score: r.score, a_offset: r.a_offset, b_offset: r.b_offset }
     }
 
     /// Port of Blast_SemiGappedAlign with score_only = TRUE (blast_gapalign.c), non
@@ -592,6 +660,67 @@ pub struct GappedScoreParams {
 /// `kRestrictedMult` in BLAST_GetGappedScore.
 const RESTRICTED_MULT: f64 = 0.68;
 
+/// `prot_gapped_alignment` using a pre-packed score matrix (avoids 3 KB memcmp per extension).
+#[allow(clippy::too_many_arguments)]
+pub fn prot_gapped_alignment_packed(
+    aligner: &mut GapAligner,
+    query: &[u8],
+    subject: &[u8],
+    q_off: i32,
+    s_off: i32,
+    packed: &PackedMatrix,
+    costs: &GapCosts,
+    restricted_alignment: bool,
+) -> GappedAlignment {
+    let query_length = query.len() as i32;
+    let q_length = q_off + 1;
+    let (s_length, subject_length, subject_shift) = adjust_subject_range(s_off + 1, subject.len() as i32, q_length, query_length);
+    let mut g = GappedAlignment::default();
+
+    let mut score_left = 0;
+    let found_start = q_length != 0 && s_length != 0;
+    if found_start {
+        let a = &query[..q_length as usize];
+        let b = &subject[subject_shift as usize..(subject_shift + s_length) as usize];
+        let e = if restricted_alignment {
+            aligner.restricted_gapped_align_packed(a, b, true, packed, costs)
+        } else {
+            aligner.semi_gapped_align_packed(a, b, true, packed, costs)
+        };
+        score_left = e.score;
+        g.query_start = q_length - e.a_offset;
+        g.subject_start = s_length - e.b_offset + subject_shift;
+    }
+
+    let mut score_right = 0;
+    let found_end = q_length < query_length && s_length < subject_length;
+    if found_end {
+        let m = query_length - q_length;
+        let n = subject_length - s_length;
+        let a = &query[(q_off + 1) as usize..(q_off + 1 + m) as usize];
+        let b = &subject[(s_off + 1) as usize..(s_off + 1 + n) as usize];
+        let e = if restricted_alignment {
+            aligner.restricted_gapped_align_packed(a, b, false, packed, costs)
+        } else {
+            aligner.semi_gapped_align_packed(a, b, false, packed, costs)
+        };
+        score_right = e.score;
+        g.query_stop = e.a_offset + q_off + 1;
+        g.subject_stop = e.b_offset + s_off + 1;
+    }
+
+    if !found_start {
+        g.query_start = q_off;
+        g.subject_start = s_off;
+    }
+    if !found_end {
+        g.query_stop = q_off;
+        g.subject_stop = s_off;
+    }
+    g.score = score_right + score_left;
+    g
+}
+
 /// Port of BLAST_GetGappedScore (blast_gapalign.c), protein path, one query against one
 /// subject. `init_hsps` must be sorted by Blast_InitHitListSortByScore and carry ungapped
 /// data. New HSPs (score-only, no edit script) are appended to `hsp_list` in NCBI order.
@@ -646,7 +775,10 @@ pub fn get_gapped_score_with(
         restricted = matches!(first.ungapped, Some(u) if u.score < (RESTRICTED_MULT * cutoff as f64) as i32);
     }
 
-    tree.reinit(0, query.len() as i32 + 1, 0, subject.len() as i32 + 1);
+    let single_hit = init_hsps.len() == 1;
+    if !single_hit {
+        tree.reinit(0, query.len() as i32 + 1, 0, subject.len() as i32 + 1);
+    }
 
     if let Some(low) = params.low_score {
         let found_high_score = init_hsps.iter().any(|h| h.ungapped.expect("init HSP without ungapped data").score > low);
@@ -661,9 +793,11 @@ pub fn get_gapped_score_with(
         let init = init_hsps[index];
         index += 1;
         let u = init.ungapped.expect("blastp init HSP without ungapped data");
-        let tmp = TreeHsp { q_off: u.q_start, q_end: u.q_start + u.length, s_off: u.s_start, s_end: u.s_start + u.length, score: u.score };
-        if tree.contains(&tmp, 0, params.min_diag_separation) {
-            continue;
+        if !single_hit {
+            let tmp = TreeHsp { q_off: u.q_start, q_end: u.q_start + u.length, s_off: u.s_start, s_end: u.s_start + u.length, score: u.score };
+            if tree.contains(&tmp, 0, params.min_diag_separation) {
+                continue;
+            }
         }
         let restricted_cutoff = if restricted { (RESTRICTED_MULT * cutoff as f64) as i32 } else { 0 };
         extensions += 1;
@@ -676,7 +810,9 @@ pub fn get_gapped_score_with(
 
         if restricted && g.score < cutoff && g.score >= restricted_cutoff {
             restricted = false;
-            tree.reset();
+            if !single_hit {
+                tree.reset();
+            }
             hsp_list.hsps.clear();
             index = 0;
             continue;
@@ -690,7 +826,9 @@ pub fn get_gapped_score_with(
                 context: params.context,
                 ..Hsp::default()
             };
-            tree.add_hsp(&hsp, 0, IndexMethod::QueryAndSubject);
+            if !single_hit {
+                tree.add_hsp(&hsp, 0, IndexMethod::QueryAndSubject);
+            }
             hsp_list.hsps.push(hsp);
         }
     }

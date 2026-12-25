@@ -1,6 +1,6 @@
 [package]
 name = "blastp-fast"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "CC0-1.0"
 description = "Native Rust + SIMD + CUDA drop-in reimplementation of NCBI BLAST+ blastp"

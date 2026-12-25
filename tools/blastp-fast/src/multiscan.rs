@@ -409,7 +409,7 @@ pub fn prelim_groups(searchers: &[PrelimSearcher], subjects: &(dyn SubjectSource
                     let mut hits = std::mem::take(&mut sc.hits[k]);
                     init_hitlist_sort_by_score(&mut hits);
                     let ws = sc.ws[k].get_or_insert_with(|| srch.new_workspace());
-                    if let Some(list) = srch.search_subject_from_hits(ws, oid as u32, subject, &hits) {
+                    if let Some(list) = srch.search_subject_from_hits_ref(ws, oid as u32, subject, &hits) {
                         cols.add(m, list);
                     }
                     hits.clear();

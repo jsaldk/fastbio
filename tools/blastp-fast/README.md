@@ -9,7 +9,7 @@
 
 ## What it is
 
-`blastp-fast` (v0.2.0) is a drop-in reimplementation of NCBI BLAST+ 2.9.0 `blastp` in Rust + C11 SIMD
+`blastp-fast` (v0.3.0) is a drop-in reimplementation of NCBI BLAST+ 2.9.0 `blastp` in Rust + C11 SIMD
 (runtime-dispatched AVX-512 / AVX2 / scalar), with dual CUDA 13 and CUDA 12 backends loaded at
 run time via `dlopen`. It reads FASTA queries and native BLAST protein databases
 (`.pin/.phr/.psq`, memory-mapped) or a `-subject` FASTA, and writes the same `-outfmt 6/7/10`
@@ -130,6 +130,7 @@ and `SHA256SUMS`. The C ABI of the CUDA backend is in `include/blastp_fast_cuda.
 
 ## Changelog
 
+* **v0.3.0:** Pre-packed SIMD score matrices (`PackedMatrix`) on `PrelimSearcher` to eliminate per-extension 3 KB matrix comparisons; skipped `IntervalTree` reinit/bloom-filter clears when a subject has a single initial hit; added zero-copy `search_subject_from_hits_ref` in multi-query group scanning. On a 100-query × 100k-sequence Swiss-Prot CPU AVX2 benchmark (`-outfmt 6`, median of 3 runs, byte-identical to `v0.2.0` and NCBI BLAST+ 2.9.0), wall time improved across all thread counts: 1t `48.80 s → 48.31 s` (1.28x vs stock `61.99 s`, RSS `67.6 MB → 65.5 MB`), 8t `6.89 s → 6.78 s` (1.58x vs stock `10.68 s`), 16t `4.02 s → 3.98 s` (1.69x vs stock `6.71 s`).
 * **v0.2.0:** Increased default CPU multi-query group cap (`DEFAULT_GROUP_RESIDUES`) from 8,152 to 16,344 so a standard 10,000-residue query batch scans the database once per batch (32 KB `uint16_t` diagonal table); skipped per-subject cutoff vector refills when database word cutoffs are fixed; reused `KappaWork` per worker across parallel composition-based traceback chunks; resolved all compiler and clippy warnings (`0 warnings, 0 errors` with `--all-targets -- -D warnings`).
 
 ## License
