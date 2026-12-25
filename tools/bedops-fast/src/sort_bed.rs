@@ -179,6 +179,85 @@ struct ChunkParsed<'a> {
     total_recs: u32,
 }
 
+/// LSD 8-bit radix sort on `start: u64` (skipping uniform bytes) with tie-break by `(end, orig_idx)`.
+fn radix_sort_chrom_recs(recs: &mut [ChromRec]) {
+    let n = recs.len();
+    if n < 1024 {
+        recs.sort_unstable_by_key(|r| (r.start, r.end, r.orig_idx));
+        return;
+    }
+
+    let mut counts = [[0usize; 256]; 8];
+    for r in recs.iter() {
+        let s = r.start;
+        counts[0][(s & 0xFF) as usize] += 1;
+        counts[1][((s >> 8) & 0xFF) as usize] += 1;
+        counts[2][((s >> 16) & 0xFF) as usize] += 1;
+        counts[3][((s >> 24) & 0xFF) as usize] += 1;
+        counts[4][((s >> 32) & 0xFF) as usize] += 1;
+        counts[5][((s >> 40) & 0xFF) as usize] += 1;
+        counts[6][((s >> 48) & 0xFF) as usize] += 1;
+        counts[7][((s >> 56) & 0xFF) as usize] += 1;
+    }
+
+    let mut active_passes = [0usize; 8];
+    let mut num_passes = 0usize;
+    for (byte_idx, hist) in counts.iter().enumerate() {
+        if !hist.contains(&n) {
+            active_passes[num_passes] = byte_idx;
+            num_passes += 1;
+        }
+    }
+
+    if num_passes > 0 {
+        let mut scratch: Vec<ChromRec> = vec![recs[0]; n];
+        let mut src_is_recs = true;
+        for &byte_idx in &active_passes[..num_passes] {
+            let shift = byte_idx * 8;
+            let hist = &counts[byte_idx];
+            let mut offsets = [0usize; 256];
+            let mut sum = 0usize;
+            for (i, &c) in hist.iter().enumerate() {
+                offsets[i] = sum;
+                sum += c;
+            }
+            if src_is_recs {
+                for &r in recs.iter() {
+                    let b = ((r.start >> shift) & 0xFF) as usize;
+                    let idx = offsets[b];
+                    offsets[b] = idx + 1;
+                    scratch[idx] = r;
+                }
+            } else {
+                for &r in scratch.iter() {
+                    let b = ((r.start >> shift) & 0xFF) as usize;
+                    let idx = offsets[b];
+                    offsets[b] = idx + 1;
+                    recs[idx] = r;
+                }
+            }
+            src_is_recs = !src_is_recs;
+        }
+        if !src_is_recs {
+            recs.copy_from_slice(&scratch);
+        }
+    }
+
+    // Sort equal-`start` runs by `(end, orig_idx)` to guarantee exact stability.
+    let mut i = 0;
+    while i < n {
+        let s = recs[i].start;
+        let mut j = i + 1;
+        while j < n && recs[j].start == s {
+            j += 1;
+        }
+        if j - i > 1 {
+            recs[i..j].sort_unstable_by_key(|r| (r.end, r.orig_idx));
+        }
+        i = j;
+    }
+}
+
 fn parse_chunk<'a>(
     buf: &'a [u8],
     start_off: usize,
@@ -189,6 +268,8 @@ fn parse_chunk<'a>(
     let mut chrom_map: FxHashMap<&'a [u8], u32> = FxHashMap::default();
     let mut chroms: Vec<&'a [u8]> = Vec::with_capacity(32);
     let mut buckets: Vec<Vec<ChromRec>> = Vec::with_capacity(32);
+    let mut last_chrom: &'a [u8] = &[];
+    let mut last_cid: usize = 0;
 
     let mut pos = start_off;
     let mut local_idx: u32 = 0;
@@ -204,13 +285,19 @@ fn parse_chunk<'a>(
             continue;
         }
         let rec = parse_bed_line(line, path, (local_idx + 1) as usize)?;
-        let cid = if let Some(&id) = chrom_map.get(rec.chrom) {
-            id as usize
+        let cid = if rec.chrom == last_chrom && !last_chrom.is_empty() {
+            last_cid
+        } else if let Some(&id) = chrom_map.get(rec.chrom) {
+            last_chrom = rec.chrom;
+            last_cid = id as usize;
+            last_cid
         } else {
             let id = chroms.len();
             chroms.push(rec.chrom);
             chrom_map.insert(rec.chrom, id as u32);
             buckets.push(Vec::with_capacity(1024));
+            last_chrom = rec.chrom;
+            last_cid = id;
             id
         };
         buckets[cid].push(ChromRec::new(
@@ -230,6 +317,69 @@ fn parse_chunk<'a>(
     })
 }
 
+fn render_chrom_bucket(
+    recs: &mut [ChromRec],
+    bufs: &[&[u8]],
+    unique: bool,
+    duplicates: bool,
+) -> Vec<u8> {
+    if recs.is_empty() {
+        return Vec::new();
+    }
+    if unique || duplicates {
+        recs.sort_unstable_by(|a, b| {
+            a.start
+                .cmp(&b.start)
+                .then_with(|| a.end.cmp(&b.end))
+                .then_with(|| a.line(bufs).cmp(b.line(bufs)))
+                .then_with(|| a.orig_idx.cmp(&b.orig_idx))
+        });
+    } else {
+        radix_sort_chrom_recs(recs);
+    }
+
+    let sample_n = recs.len().min(64);
+    let sample_bytes: usize = recs[..sample_n]
+        .iter()
+        .map(|r| r.line_len as usize + 1)
+        .sum();
+    let est_bytes = (sample_bytes / sample_n.max(1)).saturating_mul(recs.len());
+    let mut out = Vec::with_capacity(est_bytes.saturating_add(est_bytes / 16));
+    if !unique && !duplicates {
+        for r in recs.iter() {
+            out.extend_from_slice(r.line(bufs));
+            out.push(b'\n');
+        }
+    } else if unique {
+        let mut prev: Option<&[u8]> = None;
+        for r in recs.iter() {
+            let line = r.line(bufs);
+            if prev != Some(line) {
+                out.extend_from_slice(line);
+                out.push(b'\n');
+                prev = Some(line);
+            }
+        }
+    } else {
+        let mut i = 0;
+        while i < recs.len() {
+            let line = recs[i].line(bufs);
+            let mut j = i + 1;
+            while j < recs.len() && recs[j].line(bufs) == line {
+                j += 1;
+            }
+            if j - i > 1 {
+                for _ in i..j {
+                    out.extend_from_slice(line);
+                    out.push(b'\n');
+                }
+            }
+            i = j;
+        }
+    }
+    out
+}
+
 fn sort_in_memory(
     inputs: &[InputData],
     paths: &[String],
@@ -237,13 +387,13 @@ fn sort_in_memory(
     unique: bool,
     duplicates: bool,
 ) -> Result<(), BedError> {
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads.max(1))
-        .build()
-        .map_err(|e| BedError::Io(format!("failed to create thread pool: {e}")))?;
-
+    let eff_threads = threads.max(1);
     let mut tasks: Vec<(u32, usize, usize)> = Vec::new();
-    let chunks_per_file = (threads * 2).max(1);
+    let chunks_per_file = if eff_threads == 1 {
+        1
+    } else {
+        (eff_threads * 2).max(1)
+    };
     for (fi, data) in inputs.iter().enumerate() {
         for (s, e) in split_chunks(data.as_bytes(), chunks_per_file) {
             tasks.push((fi as u32, s, e));
@@ -254,15 +404,36 @@ fn sort_in_memory(
         return Ok(());
     }
 
-    let parsed_chunks: Vec<ChunkParsed<'_>> = pool.install(|| {
+    let pool = if eff_threads > 1 {
+        Some(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(eff_threads)
+                .build()
+                .map_err(|e| BedError::Io(format!("failed to create thread pool: {e}")))?,
+        )
+    } else {
+        None
+    };
+
+    let parsed_chunks: Vec<ChunkParsed<'_>> = if let Some(ref pool) = pool {
+        pool.install(|| {
+            tasks
+                .par_iter()
+                .map(|&(fi, s, e)| {
+                    let buf = inputs[fi as usize].as_bytes();
+                    parse_chunk(buf, s, e, fi, &paths[fi as usize])
+                })
+                .collect::<Result<Vec<_>, BedError>>()
+        })?
+    } else {
         tasks
-            .par_iter()
+            .iter()
             .map(|&(fi, s, e)| {
                 let buf = inputs[fi as usize].as_bytes();
                 parse_chunk(buf, s, e, fi, &paths[fi as usize])
             })
-            .collect::<Result<Vec<_>, BedError>>()
-    })?;
+            .collect::<Result<Vec<_>, BedError>>()?
+    };
 
     // Merge unique chromosome names and sort once in ASCII order.
     let mut global_map: FxHashMap<&[u8], usize> = FxHashMap::default();
@@ -308,10 +479,8 @@ fn sort_in_memory(
         })
         .collect();
 
-    let mut global_buckets: Vec<Vec<ChromRec>> = chrom_counts
-        .iter()
-        .map(|&cnt| Vec::with_capacity(cnt))
-        .collect();
+    let mut global_buckets: Vec<Vec<ChromRec>> = vec![Vec::new(); num_chroms];
+    let mut reserved = vec![false; num_chroms];
 
     for (ci, ch) in parsed_chunks.into_iter().enumerate() {
         let base = chunk_base[ci];
@@ -323,7 +492,16 @@ fn sort_in_memory(
                     r.orig_idx = r.orig_idx.wrapping_add(base);
                 }
             }
-            global_buckets[gid].extend_from_slice(&b);
+            if global_buckets[gid].is_empty() && b.len() == chrom_counts[gid] {
+                global_buckets[gid] = b;
+                reserved[gid] = true;
+            } else {
+                if !reserved[gid] {
+                    global_buckets[gid].reserve_exact(chrom_counts[gid]);
+                    reserved[gid] = true;
+                }
+                global_buckets[gid].extend_from_slice(&b);
+            }
         }
     }
 
@@ -331,89 +509,31 @@ fn sort_in_memory(
     let stdout = io::stdout();
     let mut lock = stdout.lock();
 
-    // Process chromosomes in bounded waves to parallelize BOTH sorting AND byte gathering while keeping Peak RSS bounded!
-    let wave_size = (threads * 2).max(4);
-    for wave in global_buckets.chunks_mut(wave_size) {
+    if let Some(ref pool) = pool {
         let rendered: Vec<Vec<u8>> = pool.install(|| {
-            wave.par_iter_mut()
+            global_buckets
+                .par_iter_mut()
                 .map(|recs| {
-                    if recs.is_empty() {
-                        return Vec::new();
-                    }
-                    if unique || duplicates {
-                        if recs.len() >= 256_000 {
-                            recs.par_sort_unstable_by(|a, b| {
-                                a.start
-                                    .cmp(&b.start)
-                                    .then_with(|| a.end.cmp(&b.end))
-                                    .then_with(|| a.line(&bufs).cmp(b.line(&bufs)))
-                                    .then_with(|| a.orig_idx.cmp(&b.orig_idx))
-                            });
-                        } else {
-                            recs.sort_unstable_by(|a, b| {
-                                a.start
-                                    .cmp(&b.start)
-                                    .then_with(|| a.end.cmp(&b.end))
-                                    .then_with(|| a.line(&bufs).cmp(b.line(&bufs)))
-                                    .then_with(|| a.orig_idx.cmp(&b.orig_idx))
-                            });
-                        }
-                    } else if recs.len() >= 256_000 {
-                        recs.par_sort_unstable_by_key(|r| (r.start, r.end, r.orig_idx));
-                    } else {
-                        recs.sort_unstable_by_key(|r| (r.start, r.end, r.orig_idx));
-                    }
-
-                    let sample_n = recs.len().min(64);
-                    let sample_bytes: usize = recs[..sample_n]
-                        .iter()
-                        .map(|r| r.line_len as usize + 1)
-                        .sum();
-                    let est_bytes = (sample_bytes / sample_n.max(1)).saturating_mul(recs.len());
-                    let mut out = Vec::with_capacity(est_bytes.saturating_add(est_bytes / 16));
-                    if !unique && !duplicates {
-                        for r in recs.iter() {
-                            out.extend_from_slice(r.line(&bufs));
-                            out.push(b'\n');
-                        }
-                    } else if unique {
-                        let mut prev: Option<&[u8]> = None;
-                        for r in recs.iter() {
-                            let line = r.line(&bufs);
-                            if prev != Some(line) {
-                                out.extend_from_slice(line);
-                                out.push(b'\n');
-                                prev = Some(line);
-                            }
-                        }
-                    } else {
-                        let mut i = 0;
-                        while i < recs.len() {
-                            let line = recs[i].line(&bufs);
-                            let mut j = i + 1;
-                            while j < recs.len() && recs[j].line(&bufs) == line {
-                                j += 1;
-                            }
-                            if j - i > 1 {
-                                for _ in i..j {
-                                    out.extend_from_slice(line);
-                                    out.push(b'\n');
-                                }
-                            }
-                            i = j;
-                        }
-                    }
+                    let out = render_chrom_bucket(recs, &bufs, unique, duplicates);
                     recs.clear();
                     recs.shrink_to_fit();
                     out
                 })
                 .collect()
         });
-
         for buf in rendered {
             if !buf.is_empty() {
                 lock.write_all(&buf)?;
             }
+        }
+    } else {
+        for recs in global_buckets.iter_mut() {
+            let buf = render_chrom_bucket(recs, &bufs, unique, duplicates);
+            if !buf.is_empty() {
+                lock.write_all(&buf)?;
+            }
+            recs.clear();
+            recs.shrink_to_fit();
         }
     }
 

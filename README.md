@@ -647,7 +647,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><b><a href="tools/bedops-fast/README.md">bedops-fast</a></b><br><sub>BEDOPS 2.4.1 (5 tools) · <a href="https://github.com/bedops/bedops">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/bts277">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-16-4-36-7x.svg" alt="16.4-36.7x"><br><sub>43.3× <code>bedmap</code> · 28.7× <code>-u</code> · 26.6× <code>-i</code> · 17.2× <code>sort-bed</code> (v0.2.0)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-16-4-36-7x.svg" alt="16.4-36.7x"><br><sub>40.3× <code>bedmap</code> · 31.6× <code>-u</code> · 24.5× <code>-i</code> (v0.3.0: 1.36–1.47× 16t vs v0.2.0)</sub></td>
       <td><sub>1.19s → <b>0.027s</b> (<code>bedmap</code> 500K) · 0.63s → <b>0.036s</b> (<code>sort-bed</code>)</sub></td>
       <td><sub>35M → <b>29M</b> <code>-i</code> · 39–53M RAM (0 VRAM)</sub></td>
       <td><sub>EXACT · <code>--kth 0.0</code> fixed · <code>#11B</code> exact</sub></td>

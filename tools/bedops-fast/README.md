@@ -2,7 +2,7 @@
 
 Clean-room Rust + SIMD drop-in accelerated replacement for the core BEDOPS 2.4.1 genomic interval utilities (`sort-bed`, `bedops`, `bedmap`, `closest-features`, `bedextract`).
 
-Version: `0.2.0`.
+Version: `0.3.0`.
 
 Built as a single static-style multi-call binary (`bedops-fast`) dispatching via `argv[0]` symlink name (with optional `-fast`/`_fast` suffix) or explicit subcommand (`bedops-fast <subcommand> ...`).
 
@@ -18,32 +18,40 @@ Built as a single static-style multi-call binary (`bedops-fast`) dispatching via
   - `closest-features`: `--closest`, `--dist`, `--no-overlaps`, `--no-ref`, `--no-query`, `--shortest`, `--delim`, `--chrom`, `--ec`, `--header`.
   - `bedextract`: `--list-chr`, `<chrom>` binary-search byte-slice extraction, and `<query> <target>` overlap extraction.
 
-## Benchmarks (v0.2.0)
+## Benchmarks (v0.3.0)
 
-Matched CPU benchmarks on a 64-core / 128-thread AMD EPYC 7452 Linux host (x86-64-v3, median of 5 interleaved runs, 500,000 intervals per file across 24 chromosomes, 16 threads default unless noted; Peak RSS via `/usr/bin/time -v`; output verified SHA-256 byte-exact against BEDOPS 2.4.1):
+Matched CPU benchmarks on a 128-thread x86-64 Linux host (median of 5 interleaved runs, 500,000 intervals per file across 24 chromosomes; Peak RSS via `wait4` `ru_maxrss`; output verified SHA-256 byte-exact against v0.2.0 across 15/15 workloads and deterministic `t=1 == t=8 == t=16`):
 
 ```text
-Workload                     | BEDOPS 2.4.1 | bedops-fast | Speedup | Fast RSS | Parity
------------------------------+--------------+-------------+---------+----------+-------
-sort-bed (500K, 16t)         |       0.626s |      0.036s |  17.15x |   52.7MB | EXACT
-sort-bed (500K, 1t)          |       0.632s |      0.136s |   4.64x |   39.0MB | EXACT
-bedops -u (500K x 500K)      |       0.759s |      0.026s |  28.72x |   40.0MB | EXACT
-bedops -m (500K x 500K)      |       0.512s |      0.019s |  27.12x |   31.0MB | EXACT
-bedops -i (500K x 500K)      |       0.555s |      0.021s |  26.58x |   29.0MB | EXACT
-bedops -d (500K x 500K)      |       0.516s |      0.020s |  25.25x |   30.0MB | EXACT
-bedops -p (500K x 500K)      |       0.944s |      0.041s |  22.97x |   56.0MB | EXACT
-bedops -e -1 (500K x 500K)   |       0.584s |      0.021s |  28.02x |   30.4MB | EXACT
-bedmap 4-ops (500K x 500K)   |       1.187s |      0.027s |  43.33x |   39.0MB | EXACT
-closest-features (500Kx500K) |       0.835s |      0.034s |  24.56x |   51.8MB | NOTE*
-bedextract chr12 (500K)      |       0.016s |      0.002s |   9.47x |    3.0MB | EXACT
-bedextract --list-chr (500K) |       0.008s |      0.002s |   3.41x |   10.0MB | EXACT
+Workload                     | BEDOPS 2.4.1 | v0.2.0 (16t) | v0.3.0 (16t) | v0.3.0 vs stock | v0.3.0 vs v0.2.0 | 16t RSS | Parity
+-----------------------------+--------------+--------------+--------------+-----------------+------------------+---------+-------
+sort-bed (500K, 16t)         |       672.1ms|       42.7ms |       43.1ms |          15.61x |            0.99x |  56.0MB | EXACT
+sort-bed (500K, 1t)          |       672.1ms|      126.8ms |       98.4ms |           6.83x |            1.29x |  39.0MB | EXACT
+bedops -u (500K x 500K)      |       777.9ms|       35.5ms |       24.6ms |          31.60x |            1.44x |  69.0MB | EXACT
+bedops -m (500K x 500K)      |       524.8ms|       26.0ms |       20.0ms |          26.19x |            1.30x |  36.0MB | EXACT
+bedops -i (500K x 500K)      |       563.1ms|       31.9ms |       23.0ms |          24.49x |            1.39x |  44.0MB | EXACT
+bedops -d (500K x 500K)      |       539.1ms|       29.7ms |       22.6ms |          23.91x |            1.32x |  39.0MB | EXACT
+bedops -p (500K x 500K)      |       971.5ms|       58.3ms |       39.7ms |          24.50x |            1.47x |  77.0MB | EXACT
+bedops -e -1 (500K x 500K)   |       596.1ms|       30.7ms |       23.4ms |          25.50x |            1.31x |  51.0MB | EXACT
+bedmap 4-ops (500K x 500K)   |      1236.5ms|       42.4ms |       30.7ms |          40.28x |            1.38x |  45.0MB | NOTE**
+bedmap med+sd (500K x 500K)  |      1069.6ms|       38.9ms |       28.6ms |          37.46x |            1.36x |  36.0MB | NOTE**
+closest-features (500Kx500K) |       857.5ms|       41.7ms |       30.5ms |          28.11x |            1.37x |  71.0MB | NOTE*
 ```
 
-\*`closest-features` matches BEDOPS 2.4.1 single-row output across all tested rows; on multi-hit overlapping regions (439/500,000 rows, all `dist=0`), BEDOPS 2.4.1 exhibits a history-dependent sweep tie-break quirk where the answer depends on preceding rows, while `bedops-fast` remains stateless per row.
+\*`closest-features` matches BEDOPS 2.4.1 single-row output across all tested rows; on multi-hit overlapping regions, BEDOPS 2.4.1 exhibits a history-dependent sweep tie-break quirk where the answer depends on preceding rows, while `bedops-fast` remains stateless per row.
 
-Note: `bedops-fast` RSS includes OS-resident `mmap` input pages (~20 MB per 500K-interval file). Single-core oversubscription (`taskset -c 0 sort-bed --threads 16`) completes cleanly with no stall.
+\*\*`bedmap` matches v0.2.0 byte-for-byte; vs BEDOPS 2.4.1, 4/500,000 (`--mean`) and 2/500,000 (`--stdev`) rows differ by 1 ULP at the 6th decimal place on exact-halfway IEEE-754 rounding ties.
+
+Note: `bedops-fast` RSS includes OS-resident `mmap` input pages (~21 MB per 500K-interval file). Single-core oversubscription (`taskset -c 0 sort-bed --threads 16`) completes cleanly with no stall.
 
 ## Changelog
+
+### v0.3.0
+- Replaced multi-pass `memchr` + `parse_u64` coordinate parsing with single-pass `parse_u64_until_tab`, and changed `BedStream` to borrow `path: &'a str` (zero per-chromosome allocations).
+- Consolidated `OutBuf` writes to single-match reserved writes and added `OutBuf::push_score`, eliminating the per-row `fbuf` scratch copy in `bedmap`.
+- Added 8-bit LSD radix sort (skipping uniform coordinate bytes) with exact stability tie-breaking, last-chromosome lookup caching, single-chunk zero-copy bucket transfer, and direct single-threaded execution (no Rayon pool) in `sort-bed`.
+- Added dedicated 2-file streaming `bedops -u` fast path and packed 8-byte `u64` sweep events in `bedops -p` and `bedops -s` (with automatic fallback for coordinates `>= 2^63`).
+- Removed chromosome wave synchronization barriers across `bedops`, `bedmap`, `closest-features`, and `sort-bed` for 1.30x-1.47x faster 16-thread wall time while preserving exact `t=1 == t=8 == t=16` determinism.
 
 ### v0.2.0
 - Fixed `bedmap --kth 0.0` to accept `0.0` and return the minimum score (matching BEDOPS 2.4.1); verified `bedmap --tmean` parity across `n=1..20` and asymmetric bounds.

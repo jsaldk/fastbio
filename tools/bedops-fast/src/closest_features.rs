@@ -320,27 +320,26 @@ pub fn run(args: &[String]) -> Result<(), BedError> {
             let stdout = io::stdout();
             let mut lock = stdout.lock();
 
-            for wave in r_idx.chunks(n_threads) {
-                let bufs: Vec<Vec<u8>> = pool.install(|| {
-                    wave.par_iter()
-                        .map(|&(ch, rs, re)| {
-                            let (qs, qe) = lookup_chrom_slice(&q_idx, ch);
-                            let mut r_stream =
-                                BedStream::from_range(r_bytes, rs, re, &files[0], opts.header);
-                            let mut q_stream =
-                                BedStream::from_range(q_bytes, qs, qe, &files[1], opts.header);
-                            let mut out_vec = Vec::with_capacity((re - rs).saturating_mul(2));
-                            let mut out = OutBuf::from_vec(&mut out_vec);
-                            sweep_closest(&mut r_stream, &mut q_stream, &opts, &mut out)?;
-                            drop(out);
-                            Ok(out_vec)
-                        })
-                        .collect::<Result<Vec<_>, BedError>>()
-                })?;
-                for b in bufs {
-                    if !b.is_empty() {
-                        lock.write_all(&b)?;
-                    }
+            let bufs: Vec<Vec<u8>> = pool.install(|| {
+                r_idx
+                    .par_iter()
+                    .map(|&(ch, rs, re)| {
+                        let (qs, qe) = lookup_chrom_slice(&q_idx, ch);
+                        let mut r_stream =
+                            BedStream::from_range(r_bytes, rs, re, &files[0], opts.header);
+                        let mut q_stream =
+                            BedStream::from_range(q_bytes, qs, qe, &files[1], opts.header);
+                        let mut out_vec = Vec::with_capacity((re - rs).saturating_mul(2));
+                        let mut out = OutBuf::from_vec(&mut out_vec);
+                        sweep_closest(&mut r_stream, &mut q_stream, &opts, &mut out)?;
+                        drop(out);
+                        Ok(out_vec)
+                    })
+                    .collect::<Result<Vec<_>, BedError>>()
+            })?;
+            for b in bufs {
+                if !b.is_empty() {
+                    lock.write_all(&b)?;
                 }
             }
             lock.flush()?;

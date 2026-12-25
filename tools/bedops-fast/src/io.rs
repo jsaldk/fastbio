@@ -190,21 +190,67 @@ impl<'a> OutBuf<'a> {
     }
 
     #[inline]
+    pub fn push_score(&mut self, val: f64, prec: usize, sci: bool) {
+        let ib = &mut self.itoa_buf;
+        match &mut self.sink {
+            OutSink::Stdout(_) => format_score_with_buf(&mut self.buf, val, prec, sci, ib),
+            OutSink::Vec(v) => format_score_with_buf(v, val, prec, sci, ib),
+        }
+    }
+
+    #[inline]
     pub fn write_bed3(&mut self, chrom: &[u8], start: u64, end: u64) -> Result<(), BedError> {
-        self.push_bytes(chrom);
-        self.push_byte(b'\t');
-        self.push_u64(start);
-        self.push_byte(b'\t');
-        self.push_u64(end);
-        self.push_byte(b'\n');
-        self.maybe_flush()
+        let mut ib2 = itoa::Buffer::new();
+        let s_bytes = self.itoa_buf.format(start).as_bytes();
+        let e_bytes = ib2.format(end).as_bytes();
+        let need = chrom.len() + s_bytes.len() + e_bytes.len() + 3;
+        match &mut self.sink {
+            OutSink::Stdout(lock) => {
+                self.buf.reserve(need);
+                self.buf.extend_from_slice(chrom);
+                self.buf.push(b'\t');
+                self.buf.extend_from_slice(s_bytes);
+                self.buf.push(b'\t');
+                self.buf.extend_from_slice(e_bytes);
+                self.buf.push(b'\n');
+                if self.buf.len() >= 224 * 1024 {
+                    lock.write_all(&self.buf)?;
+                    self.buf.clear();
+                }
+            }
+            OutSink::Vec(v) => {
+                v.reserve(need);
+                v.extend_from_slice(chrom);
+                v.push(b'\t');
+                v.extend_from_slice(s_bytes);
+                v.push(b'\t');
+                v.extend_from_slice(e_bytes);
+                v.push(b'\n');
+            }
+        }
+        Ok(())
     }
 
     #[inline]
     pub fn write_line(&mut self, line: &[u8]) -> Result<(), BedError> {
-        self.push_bytes(line);
-        self.push_byte(b'\n');
-        self.maybe_flush()
+        let need = line.len() + 1;
+        match &mut self.sink {
+            OutSink::Stdout(lock) => {
+                self.buf.reserve(need);
+                self.buf.extend_from_slice(line);
+                self.buf.push(b'\n');
+                if self.buf.len() >= 224 * 1024 {
+                    lock.write_all(&self.buf)?;
+                    self.buf.clear();
+                }
+            }
+            OutSink::Vec(v) => {
+                v.reserve(need);
+                v.extend_from_slice(line);
+                v.push(b'\n');
+            }
+        }
+        Ok(())
     }
 
     pub fn write_raw_slice(&mut self, data: &[u8]) -> Result<(), BedError> {
@@ -257,22 +303,6 @@ pub fn is_header_line(line: &[u8]) -> bool {
     }
 }
 
-#[inline]
-pub fn parse_u64(bytes: &[u8]) -> Option<u64> {
-    if bytes.is_empty() {
-        return None;
-    }
-    let mut val: u64 = 0;
-    for &b in bytes {
-        let d = b.wrapping_sub(b'0');
-        if d > 9 {
-            return None;
-        }
-        val = val.checked_mul(10)?.checked_add(d as u64)?;
-    }
-    Some(val)
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct BedRec<'a> {
     pub chrom: &'a [u8],
@@ -312,37 +342,67 @@ impl<'a> BedRec<'a> {
 }
 
 #[inline]
+fn parse_u64_until_tab(bytes: &[u8]) -> Option<(u64, usize, bool)> {
+    let mut val: u64 = 0;
+    let mut i = 0;
+    let len = bytes.len();
+    while i < len {
+        let b = bytes[i];
+        if b == b'\t' {
+            return if i == 0 { None } else { Some((val, i, true)) };
+        }
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(d as u64)?;
+        i += 1;
+    }
+    if i == 0 {
+        None
+    } else {
+        Some((val, i, false))
+    }
+}
+
+#[inline]
 pub fn parse_bed_line<'a>(line: &'a [u8], path: &str, line_no: usize) -> Result<BedRec<'a>, BedError> {
-    let t1 = memchr(b'\t', line).ok_or_else(|| {
-        BedError::Parse(format!(
+    let mut t1 = 0;
+    while t1 < line.len() && line[t1] != b'\t' {
+        t1 += 1;
+    }
+    if t1 >= line.len() {
+        return Err(BedError::Parse(format!(
             "in {path}: expected at least 3 tab-separated columns at row {line_no}"
-        ))
-    })?;
-    let chrom = &line[..t1];
-    if chrom.is_empty() {
+        )));
+    }
+    if t1 == 0 {
         return Err(BedError::Parse(format!(
             "in {path}: empty chromosome name at row {line_no}"
         )));
     }
+    let chrom = &line[..t1];
     let after1 = &line[t1 + 1..];
-    let t2_rel = memchr(b'\t', after1).ok_or_else(|| {
-        BedError::Parse(format!(
-            "in {path}: expected at least 3 tab-separated columns at row {line_no}"
-        ))
-    })?;
-    let start_b = &after1[..t2_rel];
-    let after2 = &after1[t2_rel + 1..];
-    let (end_b, rest_start) = match memchr(b'\t', after2) {
-        Some(t3_rel) => (&after2[..t3_rel], t1 + 1 + t2_rel + 1 + t3_rel),
-        None => (after2, line.len()),
+    let Some((start, s_len, s_has_tab)) = parse_u64_until_tab(after1) else {
+        // Distinguish missing 3rd column from invalid start coordinate.
+        return if memchr(b'\t', after1).is_none() {
+            Err(BedError::Parse(format!(
+                "in {path}: expected at least 3 tab-separated columns at row {line_no}"
+            )))
+        } else {
+            Err(BedError::Parse(format!(
+                "in {path}: invalid start coordinate at row {line_no}"
+            )))
+        };
     };
-
-    let start = parse_u64(start_b).ok_or_else(|| {
-        BedError::Parse(format!(
-            "in {path}: invalid start coordinate at row {line_no}"
-        ))
-    })?;
-    let end = parse_u64(end_b).ok_or_else(|| {
+    if !s_has_tab {
+        return Err(BedError::Parse(format!(
+            "in {path}: expected at least 3 tab-separated columns at row {line_no}"
+        )));
+    }
+    let after2_off = t1 + 1 + s_len + 1;
+    let after2 = &line[after2_off..];
+    let (end, e_len, e_has_tab) = parse_u64_until_tab(after2).ok_or_else(|| {
         BedError::Parse(format!(
             "in {path}: invalid end coordinate at row {line_no}"
         ))
@@ -352,6 +412,11 @@ pub fn parse_bed_line<'a>(line: &'a [u8], path: &str, line_no: usize) -> Result<
             "in {path}: end coordinate must be greater than start coordinate at row {line_no}"
         )));
     }
+    let rest_start = if e_has_tab {
+        after2_off + e_len
+    } else {
+        line.len()
+    };
 
     Ok(BedRec {
         chrom,
@@ -514,7 +579,7 @@ pub struct BedStream<'a> {
     buf: &'a [u8],
     pos: usize,
     end: usize,
-    path: String,
+    path: &'a str,
     line_no: usize,
     skip_headers: bool,
     check_order: bool,
@@ -527,7 +592,7 @@ pub struct BedStream<'a> {
 impl<'a> BedStream<'a> {
     pub fn new(
         buf: &'a [u8],
-        path: &str,
+        path: &'a str,
         skip_headers: bool,
         check_order: bool,
         chrom_filter: Option<&[u8]>,
@@ -550,7 +615,7 @@ impl<'a> BedStream<'a> {
             buf,
             pos,
             end,
-            path: path.to_string(),
+            path,
             line_no: 0,
             skip_headers,
             check_order,
@@ -565,14 +630,14 @@ impl<'a> BedStream<'a> {
         buf: &'a [u8],
         start: usize,
         end: usize,
-        path: &str,
+        path: &'a str,
         skip_headers: bool,
     ) -> Self {
         Self {
             buf,
             pos: start,
             end,
-            path: path.to_string(),
+            path,
             line_no: 0,
             skip_headers,
             check_order: false,
@@ -603,7 +668,7 @@ impl<'a> BedStream<'a> {
                 continue;
             }
 
-            let rec = parse_bed_line(line, &self.path, self.line_no)?;
+            let rec = parse_bed_line(line, self.path, self.line_no)?;
 
             if self.check_order {
                 if let Some(pc) = self.prev_chrom {
@@ -705,7 +770,13 @@ const POW10_U64: [u64; 10] = [
 
 /// Fast glibc-compatible float formatter with zero-alloc fixed-point fast path.
 #[inline]
-pub fn format_score(out: &mut Vec<u8>, mut val: f64, prec: usize, sci: bool) {
+pub fn format_score_with_buf(
+    out: &mut Vec<u8>,
+    mut val: f64,
+    prec: usize,
+    sci: bool,
+    ib: &mut itoa::Buffer,
+) {
     if val.is_nan() {
         out.extend_from_slice(b"NAN");
         return;
@@ -725,7 +796,6 @@ pub fn format_score(out: &mut Vec<u8>, mut val: f64, prec: usize, sci: bool) {
                 if neg && rounded > 0 {
                     out.push(b'-');
                 }
-                let mut ib = itoa::Buffer::new();
                 if prec == 0 {
                     out.extend_from_slice(ib.format(rounded).as_bytes());
                 } else {

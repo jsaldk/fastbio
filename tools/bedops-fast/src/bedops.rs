@@ -247,11 +247,49 @@ fn next_min_chrom<'a>(streams: &mut [BedStream<'a>]) -> Result<Option<&'a [u8]>,
     Ok(min_c)
 }
 
+fn run_everything_fast_2<'a>(
+    s0: &mut BedStream<'a>,
+    s1: &mut BedStream<'a>,
+    out: &mut OutBuf<'_>,
+) -> Result<(), BedError> {
+    let mut r0 = s0.next_rec()?;
+    let mut r1 = s1.next_rec()?;
+
+    loop {
+        let next = match (r0, r1) {
+            (Some(a), Some(b)) => {
+                if (a.chrom, a.start, a.end) <= (b.chrom, b.start, b.end) {
+                    r0 = s0.next_rec()?;
+                    a
+                } else {
+                    r1 = s1.next_rec()?;
+                    b
+                }
+            }
+            (Some(a), None) => {
+                r0 = s0.next_rec()?;
+                a
+            }
+            (None, Some(b)) => {
+                r1 = s1.next_rec()?;
+                b
+            }
+            (None, None) => break,
+        };
+        out.write_line(next.line)?;
+    }
+    Ok(())
+}
+
 fn run_everything<'a>(
     streams: &mut [BedStream<'a>],
     range: Option<(i64, i64)>,
     out: &mut OutBuf<'_>,
 ) -> Result<(), BedError> {
+    if range.is_none() && streams.len() == 2 {
+        let (left, right) = streams.split_at_mut(1);
+        return run_everything_fast_2(&mut left[0], &mut right[0], out);
+    }
     let needs_sort = matches!(range, Some((l, _)) if l < 0);
     if !needs_sort {
         // Streaming k-way merge with stable file-order tie-breaking.
@@ -561,50 +599,100 @@ fn run_symmdiff<'a>(
     range: Option<(i64, i64)>,
     out: &mut OutBuf<'_>,
 ) -> Result<(), BedError> {
+    const PACK_LIMIT: u64 = 1u64 << 63;
     let mut per: Vec<(u64, u64)> = Vec::new();
-    let mut events: Vec<(u64, i32)> = Vec::new();
+    let mut packed: Vec<u64> = Vec::new();
+    let mut fallback: Vec<(u64, i32)> = Vec::new();
 
     while let Some(chrom) = next_min_chrom(streams)? {
-        events.clear();
+        packed.clear();
+        fallback.clear();
+        let mut use_fallback = false;
         for s in streams.iter_mut() {
             read_merged_chrom(s, chrom, range, &mut per)?;
             for &(iv_s, iv_e) in &per {
-                events.push((iv_s, 1));
-                events.push((iv_e, -1));
+                if !use_fallback && iv_e < PACK_LIMIT {
+                    packed.push((iv_s << 1) | 1);
+                    packed.push(iv_e << 1);
+                } else {
+                    if !use_fallback {
+                        use_fallback = true;
+                        for &ev in &packed {
+                            fallback.push((ev >> 1, if ev & 1 == 1 { 1 } else { -1 }));
+                        }
+                        packed.clear();
+                    }
+                    fallback.push((iv_s, 1));
+                    fallback.push((iv_e, -1));
+                }
             }
         }
-        if events.is_empty() {
-            continue;
-        }
-        events.sort_unstable_by_key(|&(pos, _)| pos);
-
-        let mut depth: i32 = 0;
-        let mut cur_out: Option<(u64, u64)> = None;
-        let mut i = 0;
-        while i < events.len() {
-            let pos = events[i].0;
-            let mut j = i;
-            while j < events.len() && events[j].0 == pos {
-                depth += events[j].1;
-                j += 1;
+        if !use_fallback {
+            if packed.is_empty() {
+                continue;
             }
-            if j < events.len() {
-                let next_pos = events[j].0;
-                if depth == 1 && next_pos > pos {
-                    match cur_out {
-                        None => cur_out = Some((pos, next_pos)),
-                        Some((os, oe)) if pos <= oe => cur_out = Some((os, next_pos)),
-                        Some((os, oe)) => {
-                            out.write_bed3(chrom, os, oe)?;
-                            cur_out = Some((pos, next_pos));
+            packed.sort_unstable();
+            let mut depth: i32 = 0;
+            let mut cur_out: Option<(u64, u64)> = None;
+            let mut i = 0;
+            while i < packed.len() {
+                let pos = packed[i] >> 1;
+                let mut j = i;
+                while j < packed.len() && (packed[j] >> 1) == pos {
+                    depth += if packed[j] & 1 == 1 { 1 } else { -1 };
+                    j += 1;
+                }
+                if j < packed.len() {
+                    let next_pos = packed[j] >> 1;
+                    if depth == 1 && next_pos > pos {
+                        match cur_out {
+                            None => cur_out = Some((pos, next_pos)),
+                            Some((os, oe)) if pos <= oe => cur_out = Some((os, next_pos)),
+                            Some((os, oe)) => {
+                                out.write_bed3(chrom, os, oe)?;
+                                cur_out = Some((pos, next_pos));
+                            }
                         }
                     }
                 }
+                i = j;
             }
-            i = j;
-        }
-        if let Some((os, oe)) = cur_out {
-            out.write_bed3(chrom, os, oe)?;
+            if let Some((os, oe)) = cur_out {
+                out.write_bed3(chrom, os, oe)?;
+            }
+        } else {
+            if fallback.is_empty() {
+                continue;
+            }
+            fallback.sort_unstable_by_key(|&(pos, _)| pos);
+            let mut depth: i32 = 0;
+            let mut cur_out: Option<(u64, u64)> = None;
+            let mut i = 0;
+            while i < fallback.len() {
+                let pos = fallback[i].0;
+                let mut j = i;
+                while j < fallback.len() && fallback[j].0 == pos {
+                    depth += fallback[j].1;
+                    j += 1;
+                }
+                if j < fallback.len() {
+                    let next_pos = fallback[j].0;
+                    if depth == 1 && next_pos > pos {
+                        match cur_out {
+                            None => cur_out = Some((pos, next_pos)),
+                            Some((os, oe)) if pos <= oe => cur_out = Some((os, next_pos)),
+                            Some((os, oe)) => {
+                                out.write_bed3(chrom, os, oe)?;
+                                cur_out = Some((pos, next_pos));
+                            }
+                        }
+                    }
+                }
+                i = j;
+            }
+            if let Some((os, oe)) = cur_out {
+                out.write_bed3(chrom, os, oe)?;
+            }
         }
     }
     Ok(())
@@ -615,10 +703,14 @@ fn run_partition<'a>(
     range: Option<(i64, i64)>,
     out: &mut OutBuf<'_>,
 ) -> Result<(), BedError> {
-    let mut events: Vec<(u64, i32)> = Vec::new();
+    const PACK_LIMIT: u64 = 1u64 << 63;
+    let mut packed: Vec<u64> = Vec::new();
+    let mut fallback: Vec<(u64, i32)> = Vec::new();
 
     while let Some(chrom) = next_min_chrom(streams)? {
-        events.clear();
+        packed.clear();
+        fallback.clear();
+        let mut use_fallback = false;
         for s in streams.iter_mut() {
             while let Some(rec) = s.peek()? {
                 if rec.chrom != chrom {
@@ -626,32 +718,67 @@ fn run_partition<'a>(
                 }
                 let _ = s.next_rec()?;
                 if let Some((iv_s, iv_e)) = apply_range(rec.start, rec.end, range) {
-                    events.push((iv_s, 1));
-                    events.push((iv_e, -1));
+                    if !use_fallback && iv_e < PACK_LIMIT {
+                        packed.push((iv_s << 1) | 1);
+                        packed.push(iv_e << 1);
+                    } else {
+                        if !use_fallback {
+                            use_fallback = true;
+                            for &ev in &packed {
+                                fallback.push((ev >> 1, if ev & 1 == 1 { 1 } else { -1 }));
+                            }
+                            packed.clear();
+                        }
+                        fallback.push((iv_s, 1));
+                        fallback.push((iv_e, -1));
+                    }
                 }
             }
         }
-        if events.is_empty() {
-            continue;
-        }
-        events.sort_unstable_by_key(|&(pos, _)| pos);
-
-        let mut depth: i32 = 0;
-        let mut i = 0;
-        while i < events.len() {
-            let pos = events[i].0;
-            let mut j = i;
-            while j < events.len() && events[j].0 == pos {
-                depth += events[j].1;
-                j += 1;
+        if !use_fallback {
+            if packed.is_empty() {
+                continue;
             }
-            if j < events.len() && depth > 0 {
-                let next_pos = events[j].0;
-                if next_pos > pos {
-                    out.write_bed3(chrom, pos, next_pos)?;
+            packed.sort_unstable();
+            let mut depth: i32 = 0;
+            let mut i = 0;
+            while i < packed.len() {
+                let pos = packed[i] >> 1;
+                let mut j = i;
+                while j < packed.len() && (packed[j] >> 1) == pos {
+                    depth += if packed[j] & 1 == 1 { 1 } else { -1 };
+                    j += 1;
                 }
+                if j < packed.len() && depth > 0 {
+                    let next_pos = packed[j] >> 1;
+                    if next_pos > pos {
+                        out.write_bed3(chrom, pos, next_pos)?;
+                    }
+                }
+                i = j;
             }
-            i = j;
+        } else {
+            if fallback.is_empty() {
+                continue;
+            }
+            fallback.sort_unstable_by_key(|&(pos, _)| pos);
+            let mut depth: i32 = 0;
+            let mut i = 0;
+            while i < fallback.len() {
+                let pos = fallback[i].0;
+                let mut j = i;
+                while j < fallback.len() && fallback[j].0 == pos {
+                    depth += fallback[j].1;
+                    j += 1;
+                }
+                if j < fallback.len() && depth > 0 {
+                    let next_pos = fallback[j].0;
+                    if next_pos > pos {
+                        out.write_bed3(chrom, pos, next_pos)?;
+                    }
+                }
+                i = j;
+            }
         }
     }
     Ok(())
@@ -893,44 +1020,34 @@ pub fn run(args: &[String]) -> Result<(), BedError> {
             let stdout = io::stdout();
             let mut lock = stdout.lock();
 
-            for wave in all_chroms.chunks(n_threads) {
-                let bufs: Vec<Vec<u8>> = pool.install(|| {
-                    wave.par_iter()
-                        .map(|&ch| {
-                            let mut est_in = 0usize;
-                            let streams_and_est: Vec<(BedStream<'_>, usize)> = datas
-                                .iter()
-                                .zip(files.iter())
-                                .zip(indices.iter())
-                                .map(|((d, p), idx)| {
-                                    let (s, e) = lookup_chrom_slice(idx, ch);
-                                    (BedStream::from_range(d.as_bytes(), s, e, p, header), e - s)
-                                })
-                                .collect();
-                            let mut streams: Vec<BedStream<'_>> =
-                                Vec::with_capacity(streams_and_est.len());
-                            for (st, sz) in streams_and_est {
-                                est_in = est_in.saturating_add(sz);
-                                streams.push(st);
-                            }
-                            let cap = match op {
-                                Op::Everything => est_in.saturating_add(est_in / 16),
-                                Op::Partition => est_in.saturating_mul(2),
-                                _ => est_in,
-                            }
-                            .max(64 * 1024);
-                            let mut out_vec = Vec::with_capacity(cap);
-                            let mut out = OutBuf::from_vec(&mut out_vec);
-                            execute_op(op, &mut streams, range, &mut out)?;
-                            drop(out);
-                            Ok(out_vec)
-                        })
-                        .collect::<Result<Vec<_>, BedError>>()
-                })?;
-                for b in bufs {
-                    if !b.is_empty() {
-                        lock.write_all(&b)?;
-                    }
+            let bufs: Vec<Vec<u8>> = pool.install(|| {
+                all_chroms
+                    .par_iter()
+                    .map(|&ch| {
+                        let mut est_in = 0usize;
+                        let mut streams: Vec<BedStream<'_>> = Vec::with_capacity(datas.len());
+                        for ((d, p), idx) in datas.iter().zip(files.iter()).zip(indices.iter()) {
+                            let (s, e) = lookup_chrom_slice(idx, ch);
+                            est_in = est_in.saturating_add(e - s);
+                            streams.push(BedStream::from_range(d.as_bytes(), s, e, p, header));
+                        }
+                        let cap = match op {
+                            Op::Everything => est_in.saturating_add(est_in / 16),
+                            Op::Partition => est_in.saturating_mul(2),
+                            _ => est_in,
+                        }
+                        .max(64 * 1024);
+                        let mut out_vec = Vec::with_capacity(cap);
+                        let mut out = OutBuf::from_vec(&mut out_vec);
+                        execute_op(op, &mut streams, range, &mut out)?;
+                        drop(out);
+                        Ok(out_vec)
+                    })
+                    .collect::<Result<Vec<_>, BedError>>()
+            })?;
+            for b in bufs {
+                if !b.is_empty() {
+                    lock.write_all(&b)?;
                 }
             }
             lock.flush()?;

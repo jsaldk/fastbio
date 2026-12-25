@@ -3,8 +3,8 @@ use std::io::{self, Write};
 use rayon::prelude::*;
 
 use crate::io::{
-    default_threads, format_score, index_chroms, lookup_chrom_slice, unescape_delim, BedError,
-    BedRec, BedStream, InputData, OutBuf,
+    default_threads, index_chroms, lookup_chrom_slice, unescape_delim, BedError, BedRec,
+    BedStream, InputData, OutBuf,
 };
 
 fn print_help() {
@@ -192,14 +192,11 @@ fn write_map_elem_line(
     reformat_score: bool,
     prec: usize,
     sci: bool,
-    fbuf: &mut Vec<u8>,
 ) {
     if reformat_score {
         if let Some((s5, e5)) = elem.col5_range {
             out.push_bytes(&elem.line[..s5]);
-            fbuf.clear();
-            format_score(fbuf, elem.score, prec, sci);
-            out.push_bytes(fbuf);
+            out.push_score(elem.score, prec, sci);
             out.push_bytes(&elem.line[e5..]);
             return;
         }
@@ -213,7 +210,6 @@ fn write_ref_echo(
     self_map_reformat: bool,
     prec: usize,
     sci: bool,
-    fbuf: &mut Vec<u8>,
 ) -> Result<(), BedError> {
     if self_map_reformat {
         if let Some((s5, e5)) = rec.col5_range() {
@@ -221,9 +217,7 @@ fn write_ref_echo(
                 BedError::Parse("invalid floating-point score in column 5".into())
             })?;
             out.push_bytes(&rec.line[..s5]);
-            fbuf.clear();
-            format_score(fbuf, val, prec, sci);
-            out.push_bytes(fbuf);
+            out.push_score(val, prec, sci);
             out.push_bytes(&rec.line[e5..]);
             return Ok(());
         }
@@ -589,41 +583,37 @@ pub fn run(args: &[String]) -> Result<(), BedError> {
             let stdout = io::stdout();
             let mut lock = stdout.lock();
 
-            for wave in r_idx.chunks(n_threads) {
-                let bufs: Vec<Vec<u8>> = pool.install(|| {
-                    wave.par_iter()
-                        .map(|&(ch, rs, re)| {
-                            let (ms, me) = lookup_chrom_slice(&m_idx, ch);
-                            let mut r_stream =
-                                BedStream::from_range(r_bytes, rs, re, &cfg.ref_path, header);
-                            let mut m_stream =
-                                BedStream::from_range(m_bytes, ms, me, &cfg.map_path, header);
-                            let has_echo = cfg.ops.iter().any(|o| {
-                                matches!(
-                                    o,
-                                    MapOp::Echo
-                                        | MapOp::EchoMap
-                                        | MapOp::MinElement
-                                        | MapOp::MaxElement
-                                )
-                            });
-                            let cap = if has_echo {
-                                (re - rs).saturating_mul(2)
-                            } else {
-                                re - rs
-                            };
-                            let mut out_vec = Vec::with_capacity(cap);
-                            let mut out = OutBuf::from_vec(&mut out_vec);
-                            sweep_bedmap(&mut r_stream, &mut m_stream, &cfg, &mut out)?;
-                            drop(out);
-                            Ok(out_vec)
-                        })
-                        .collect::<Result<Vec<_>, BedError>>()
-                })?;
-                for b in bufs {
-                    if !b.is_empty() {
-                        lock.write_all(&b)?;
-                    }
+            let has_echo = cfg.ops.iter().any(|o| {
+                matches!(
+                    o,
+                    MapOp::Echo | MapOp::EchoMap | MapOp::MinElement | MapOp::MaxElement
+                )
+            });
+            let bufs: Vec<Vec<u8>> = pool.install(|| {
+                r_idx
+                    .par_iter()
+                    .map(|&(ch, rs, re)| {
+                        let (ms, me) = lookup_chrom_slice(&m_idx, ch);
+                        let mut r_stream =
+                            BedStream::from_range(r_bytes, rs, re, &cfg.ref_path, header);
+                        let mut m_stream =
+                            BedStream::from_range(m_bytes, ms, me, &cfg.map_path, header);
+                        let cap = if has_echo {
+                            (re - rs).saturating_mul(2)
+                        } else {
+                            re - rs
+                        };
+                        let mut out_vec = Vec::with_capacity(cap);
+                        let mut out = OutBuf::from_vec(&mut out_vec);
+                        sweep_bedmap(&mut r_stream, &mut m_stream, &cfg, &mut out)?;
+                        drop(out);
+                        Ok(out_vec)
+                    })
+                    .collect::<Result<Vec<_>, BedError>>()
+            })?;
+            for b in bufs {
+                if !b.is_empty() {
+                    lock.write_all(&b)?;
                 }
             }
             lock.flush()?;
@@ -674,7 +664,6 @@ fn sweep_bedmap<'a>(
     let mut scores: Vec<f64> = Vec::with_capacity(64);
     let mut devs: Vec<f64> = Vec::with_capacity(64);
     let mut id_scratch: Vec<&[u8]> = Vec::with_capacity(64);
-    let mut fbuf: Vec<u8> = Vec::with_capacity(64);
 
     while let Some(r) = r_stream.next_rec()? {
         if cur_chrom != Some(r.chrom) {
@@ -810,20 +799,11 @@ fn sweep_bedmap<'a>(
                 MapOp::BasesUniq => out.push_u64(bases_uniq),
                 MapOp::BasesUniqF => {
                     let frac = (bases_uniq as f64) / ((r.end - r.start) as f64);
-                    fbuf.clear();
-                    format_score(&mut fbuf, frac, cfg.prec, cfg.sci);
-                    out.push_bytes(&fbuf);
+                    out.push_score(frac, cfg.prec, cfg.sci);
                 }
                 MapOp::Indicator => out.push_byte(if n > 0 { b'1' } else { b'0' }),
                 MapOp::Echo => {
-                    write_ref_echo(
-                        out,
-                        &r,
-                        cfg.self_map && cfg.need_score,
-                        cfg.prec,
-                        false,
-                        &mut fbuf,
-                    )?;
+                    write_ref_echo(out, &r, cfg.self_map && cfg.need_score, cfg.prec, false)?;
                 }
                 MapOp::EchoRefName => {
                     let id = r.col4().ok_or_else(|| {
@@ -840,14 +820,7 @@ fn sweep_bedmap<'a>(
                         if hi > 0 {
                             out.push_bytes(&cfg.multidelim);
                         }
-                        write_map_elem_line(
-                            out,
-                            &active[idx],
-                            cfg.need_score,
-                            cfg.prec,
-                            false,
-                            &mut fbuf,
-                        );
+                        write_map_elem_line(out, &active[idx], cfg.need_score, cfg.prec, false);
                     }
                 }
                 MapOp::EchoMapId => {
@@ -893,9 +866,7 @@ fn sweep_bedmap<'a>(
                         if hi > 0 {
                             out.push_bytes(&cfg.multidelim);
                         }
-                        fbuf.clear();
-                        format_score(&mut fbuf, active[idx].score, cfg.prec, cfg.sci);
-                        out.push_bytes(&fbuf);
+                        out.push_score(active[idx].score, cfg.prec, cfg.sci);
                     }
                 }
                 MapOp::EchoMapSize => {
@@ -915,44 +886,31 @@ fn sweep_bedmap<'a>(
                     }
                 }
                 MapOp::Sum => {
-                    fbuf.clear();
-                    format_score(
-                        &mut fbuf,
+                    out.push_score(
                         if n > 0 { sum_score } else { f64::NAN },
                         cfg.prec,
                         cfg.sci,
                     );
-                    out.push_bytes(&fbuf);
                 }
                 MapOp::Mean => {
-                    fbuf.clear();
-                    format_score(&mut fbuf, mean_val, cfg.prec, cfg.sci);
-                    out.push_bytes(&fbuf);
+                    out.push_score(mean_val, cfg.prec, cfg.sci);
                 }
                 MapOp::Median => {
-                    fbuf.clear();
-                    format_score(&mut fbuf, median_sorted(&scores), cfg.prec, cfg.sci);
-                    out.push_bytes(&fbuf);
+                    out.push_score(median_sorted(&scores), cfg.prec, cfg.sci);
                 }
                 MapOp::Min => {
-                    fbuf.clear();
-                    format_score(
-                        &mut fbuf,
+                    out.push_score(
                         if n > 0 { min_score } else { f64::NAN },
                         cfg.prec,
                         cfg.sci,
                     );
-                    out.push_bytes(&fbuf);
                 }
                 MapOp::Max => {
-                    fbuf.clear();
-                    format_score(
-                        &mut fbuf,
+                    out.push_score(
                         if n > 0 { max_score } else { f64::NAN },
                         cfg.prec,
                         cfg.sci,
                     );
-                    out.push_bytes(&fbuf);
                 }
                 MapOp::MinElement => {
                     if n > 0 {
@@ -962,7 +920,6 @@ fn sweep_bedmap<'a>(
                             cfg.need_score,
                             cfg.prec,
                             false,
-                            &mut fbuf,
                         );
                     } else {
                         out.push_bytes(b"NAN");
@@ -976,21 +933,16 @@ fn sweep_bedmap<'a>(
                             cfg.need_score,
                             cfg.prec,
                             false,
-                            &mut fbuf,
                         );
                     } else {
                         out.push_bytes(b"NAN");
                     }
                 }
                 MapOp::Variance => {
-                    fbuf.clear();
-                    format_score(&mut fbuf, var_val, cfg.prec, cfg.sci);
-                    out.push_bytes(&fbuf);
+                    out.push_score(var_val, cfg.prec, cfg.sci);
                 }
                 MapOp::Stdev => {
-                    fbuf.clear();
-                    format_score(&mut fbuf, var_val.sqrt(), cfg.prec, cfg.sci);
-                    out.push_bytes(&fbuf);
+                    out.push_score(var_val.sqrt(), cfg.prec, cfg.sci);
                 }
                 MapOp::Cv => {
                     let cv = if n < 2 || mean_val == 0.0 {
@@ -998,9 +950,7 @@ fn sweep_bedmap<'a>(
                     } else {
                         var_val.sqrt() / mean_val
                     };
-                    fbuf.clear();
-                    format_score(&mut fbuf, cv, cfg.prec, cfg.sci);
-                    out.push_bytes(&fbuf);
+                    out.push_score(cv, cfg.prec, cfg.sci);
                 }
                 MapOp::Mad(mult) => {
                     let val = if n < 2 {
@@ -1014,19 +964,13 @@ fn sweep_bedmap<'a>(
                         devs.sort_unstable_by(|a, b| a.total_cmp(b));
                         median_sorted(&devs) * mult
                     };
-                    fbuf.clear();
-                    format_score(&mut fbuf, val, cfg.prec, cfg.sci);
-                    out.push_bytes(&fbuf);
+                    out.push_score(val, cfg.prec, cfg.sci);
                 }
                 MapOp::Kth(p) => {
-                    fbuf.clear();
-                    format_score(&mut fbuf, kth_sorted(&scores, p), cfg.prec, cfg.sci);
-                    out.push_bytes(&fbuf);
+                    out.push_score(kth_sorted(&scores, p), cfg.prec, cfg.sci);
                 }
                 MapOp::Tmean(lo, hi) => {
-                    fbuf.clear();
-                    format_score(&mut fbuf, tmean_sorted(&scores, lo, hi), cfg.prec, cfg.sci);
-                    out.push_bytes(&fbuf);
+                    out.push_score(tmean_sorted(&scores, lo, hi), cfg.prec, cfg.sci);
                 }
             }
         }
