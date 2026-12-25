@@ -67,12 +67,14 @@ fn installer_visibility_matches_the_cli() {
     let readme = std::fs::read_to_string("../README.md").unwrap();
     let additional = std::fs::read_to_string("../ADDITIONAL.md").unwrap();
     assert!(readme.starts_with("# fastbio\n\n> **All credit belongs to the original authors"));
+    assert_eq!(readme.matches("<table>").count(), 1);
+    assert!(!readme.lines().any(|line| line.starts_with("| ")));
     for page in [&readme, &additional] {
         assert!(!page.contains("<details"));
     }
     for name in names(&all) {
         let link = format!("href=\"tools/{name}/README.md\"");
-        assert_eq!(readme.contains(&link), featured.contains(name), "{name}");
+        assert_eq!(readme.matches(&link).count(), usize::from(featured.contains(name)), "{name}");
         assert_eq!(additional.contains(&link), !featured.contains(name), "{name}");
         assert_eq!(help.contains(name), featured.contains(name), "{name}");
     }

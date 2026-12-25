@@ -177,11 +177,11 @@ def main() -> None:
     txt = README.read_text(encoding="utf-8")
     extra_txt = extra.read_text(encoding="utf-8")
 
-    # 1. Extract native tools data for hero chart
-    # Python runners and additional tools have their own benchmark tables.
-    native_section, separator, _ = txt.partition("\n## Python runners\n")
-    if not separator:
-        raise ValueError("Missing end of native catalog (## Python runners)")
+    # The shared table also contains Python comparisons against different baselines.
+    native = re.search(r'<tbody id="native-tools">(.*?)</tbody>', txt, re.S)
+    if not native:
+        raise ValueError("Missing native benchmark rows in README.md")
+    native_section = native.group(1)
     tools_map: dict[str, dict] = {}
     cur_tool = None
     for tr in re.findall(r"<tr>(.*?)</tr>", native_section, re.S):
