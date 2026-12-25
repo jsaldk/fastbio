@@ -97,23 +97,24 @@ impl SmallHashMap {
         }
     }
 
-    /// Returns existing value or inserts `next_val` and returns it.
+    /// Returns existing value or computes `f()`, inserts it, and returns it.
     #[inline]
-    fn get_or_insert(&mut self, h: u32, next_val: u32) -> (u32, bool) {
+    fn get_or_insert_with<F: FnOnce() -> u32>(&mut self, h: u32, f: F) -> u32 {
         let g = self.gen;
         let mask = self.mask;
         let mut idx = ((h as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & mask;
         loop {
             if unsafe { *self.occupied.get_unchecked(idx) } != g {
+                let val = f();
                 unsafe {
                     *self.occupied.get_unchecked_mut(idx) = g;
                     *self.keys.get_unchecked_mut(idx) = h;
-                    *self.vals.get_unchecked_mut(idx) = next_val;
+                    *self.vals.get_unchecked_mut(idx) = val;
                 }
-                return (next_val, true);
+                return val;
             }
             if unsafe { *self.keys.get_unchecked(idx) } == h {
-                return (unsafe { *self.vals.get_unchecked(idx) }, false);
+                return unsafe { *self.vals.get_unchecked(idx) };
             }
             idx = (idx + 1) & mask;
         }
@@ -169,9 +170,9 @@ impl MapperScratch {
         }
     }
 
+    // Build 256-bucket prefix table on top 8 bits of q_hashes for ~1-step rank lookup
     fn prepare_q(&mut self, q_hashes: &[u32]) {
         self.q_map.reset_with_sorted(q_hashes);
-        // Build 256-bucket prefix table on top 8 bits of q_hashes for ~1-step rank lookup
         self.q_bucket_off.fill(0);
         for &h in q_hashes {
             let b = (h >> 24) as usize;
@@ -181,18 +182,75 @@ impl MapperScratch {
             self.q_bucket_off[b] += self.q_bucket_off[b - 1];
         }
     }
+}
 
-    #[inline]
-    fn rank_in_q(&self, q_hashes: &[u32], h: u32) -> usize {
-        let b = (h >> 24) as usize;
-        let lo = self.q_bucket_off[b] as usize;
-        let hi = self.q_bucket_off[b + 1] as usize;
-        let mut i = lo;
-        while i < hi && unsafe { *q_hashes.get_unchecked(i) } < h {
-            i += 1;
-        }
-        i
+/// Fast single-window bottom-`s` intersection count (used for `peak_pos` seed evaluation).
+/// Avoids allocating/populating `win_elems`, `match_refcnt`, `intr_refcnt`, and the sliding loop.
+fn eval_l2_single_window(
+    q_hashes: &[u32],
+    window_mins: &[MinPos],
+    sc: &mut MapperScratch,
+) -> usize {
+    let s = q_hashes.len();
+    if window_mins.is_empty() || s == 0 {
+        return 0;
     }
+    let q_max = q_hashes[s - 1];
+    sc.intr_map.clear(window_mins.len());
+    sc.match_refcnt.clear();
+    sc.match_refcnt.resize(s, 0);
+    sc.intr_at_rank.clear();
+    sc.intr_at_rank.resize(s + 1, 0);
+
+    let mut num_unique_intr: u32 = 0;
+    let q_bucket_off = &sc.q_bucket_off;
+    for m in window_mins {
+        if m.hash > q_max {
+            continue;
+        }
+        if let Some(qi) = sc.q_map.get(m.hash) {
+            unsafe {
+                *sc.match_refcnt.get_unchecked_mut(qi as usize) = 1;
+            }
+        } else {
+            let mut is_new = false;
+            sc.intr_map.get_or_insert_with(m.hash, || {
+                is_new = true;
+                let id = num_unique_intr;
+                num_unique_intr += 1;
+                id
+            });
+            if is_new {
+                let b = (m.hash >> 24) as usize;
+                let mut i = q_bucket_off[b] as usize;
+                let hi = q_bucket_off[b + 1] as usize;
+                while i < hi && unsafe { *q_hashes.get_unchecked(i) } < m.hash {
+                    i += 1;
+                }
+                unsafe {
+                    *sc.intr_at_rank.get_unchecked_mut(i) += 1;
+                }
+            }
+        }
+    }
+
+    // Walk prefix of Q + intruders until merged count reaches s
+    let mut merged = 0usize;
+    let mut shared = 0usize;
+    for j in 0..s {
+        merged += unsafe { *sc.intr_at_rank.get_unchecked(j) } as usize;
+        if merged >= s {
+            break;
+        }
+        if unsafe { *sc.match_refcnt.get_unchecked(j) } != 0 {
+            shared += 1;
+        }
+        merged += 1;
+        if merged >= s {
+            break;
+        }
+    }
+    shared
 }
 
 /// Exact O(mlen) sliding-k L2 evaluation over `window_mins` (with ZERO sorting and ZERO trees!).
@@ -221,28 +279,37 @@ fn sweep_l2_sliding_k(
     let mut num_unique_intr: u32 = 0;
 
     for m in window_mins {
+        if m.hash > q_max {
+            sc.win_elems.push(WinElem {
+                kind: 0,
+                rank: 0,
+                slot: 0,
+            });
+            continue;
+        }
         if let Some(q_idx) = sc.q_map.get(m.hash) {
             sc.win_elems.push(WinElem {
                 kind: 1,
                 rank: 0,
                 slot: q_idx,
             });
-        } else if m.hash < q_max {
-            let (id, is_new) = sc.intr_map.get_or_insert(m.hash, num_unique_intr);
-            if is_new {
+        } else {
+            let q_bucket_off = &sc.q_bucket_off;
+            let val = sc.intr_map.get_or_insert_with(m.hash, || {
+                let id = num_unique_intr;
                 num_unique_intr += 1;
-            }
-            let r = sc.rank_in_q(q_hashes, m.hash);
+                let b = (m.hash >> 24) as usize;
+                let mut i = q_bucket_off[b] as usize;
+                let hi = q_bucket_off[b + 1] as usize;
+                while i < hi && unsafe { *q_hashes.get_unchecked(i) } < m.hash {
+                    i += 1;
+                }
+                (id << 16) | (i as u32)
+            });
             sc.win_elems.push(WinElem {
                 kind: 2,
-                rank: r as u16,
-                slot: id,
-            });
-        } else {
-            sc.win_elems.push(WinElem {
-                kind: 0,
-                rank: 0,
-                slot: 0,
+                rank: (val & 0xFFFF) as u16,
+                slot: val >> 16,
             });
         }
     }
@@ -259,6 +326,7 @@ fn sweep_l2_sliding_k(
     let mut intr_le_k: usize = 0; // I(k_idx) = sum_{r=0..=k_idx} intr_at_rank[r]
     let mut cur_shared: usize = 0; // unique matches in Q[0..k_idx]
 
+    #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     fn add_elem(
         e: WinElem,
@@ -305,6 +373,7 @@ fn sweep_l2_sliding_k(
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     fn rem_elem(
         e: WinElem,
@@ -431,6 +500,7 @@ fn sweep_l2_sliding_k(
     (best_sh, tie_first, tie_last)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn map_fragment(
     frag_idx: u32,
     q_start: u32,
@@ -457,7 +527,18 @@ fn map_fragment(
     }
     sc.touched_genomes.clear();
 
-    for &h in q_hashes {
+    const PREFETCH_DIST: usize = 8;
+    let q_len = q_hashes.len();
+    let mut pi = 0usize;
+    while pi < PREFETCH_DIST && pi < q_len {
+        ref_index.prefetch(unsafe { *q_hashes.get_unchecked(pi) });
+        pi += 1;
+    }
+    for (qi, &h) in q_hashes.iter().enumerate() {
+        let pf = qi + PREFETCH_DIST;
+        if pf < q_len {
+            ref_index.prefetch(unsafe { *q_hashes.get_unchecked(pf) });
+        }
         let plist = ref_index.lookup(h);
         for &hit in plist {
             let gid = unsafe { *ref_index.seq_to_genome.get_unchecked(hit.seq_id as usize) };
@@ -491,13 +572,21 @@ fn map_fragment(
 
     let mut q_prepared = false;
 
-    sc.bucketed_hits
-        .resize(total_qual as usize, RefHit { seq_id: 0, pos: 0 });
+    sc.bucketed_hits.clear();
+    let total_qual_usize = total_qual as usize;
+    if sc.bucketed_hits.capacity() < total_qual_usize {
+        sc.bucketed_hits.reserve(total_qual_usize);
+    }
+    unsafe {
+        sc.bucketed_hits.set_len(total_qual_usize);
+    }
     for &hit in &sc.raw_hits {
         let gid = unsafe { *ref_index.seq_to_genome.get_unchecked(hit.seq_id as usize) } as usize;
         if (sc.genome_counts[gid] as usize) >= min_hits {
             let dst = sc.genome_offsets[gid] as usize;
-            sc.bucketed_hits[dst] = hit;
+            unsafe {
+                *sc.bucketed_hits.get_unchecked_mut(dst) = hit;
+            }
             sc.genome_offsets[gid] += 1;
         }
     }
@@ -592,8 +681,7 @@ fn map_fragment(
                 let lo0 = r_mins.partition_point(|m| m.pos < p0);
                 let hi0 = r_mins.partition_point(|m| m.pos <= p0.saturating_add(win_span));
                 if hi0 > lo0 {
-                    let (seed_sh, _, _) =
-                        sweep_l2_sliding_k(q_hashes, &r_mins[lo0..hi0], p0, p0, win_span, min_hits, sc);
+                    let seed_sh = eval_l2_single_window(q_hashes, &r_mins[lo0..hi0], sc);
                     if seed_sh > floor_hits {
                         floor_hits = seed_sh;
                     }
@@ -660,7 +748,8 @@ fn map_fragment(
 
 /// 1-to-1 reciprocal best-hit filter on the reference side (greedy by descending ANI,
 /// rejecting mappings that overlap an already-accepted mapping on the same reference contig
-/// by >= 30% of fragLen).
+/// by >= 30% of fragLen). Zero per-bin heap allocations using a flat open-addressed bin table
+/// and linked node array.
 fn reciprocal_filter(mut mappings: Vec<FragMapping>, frag_len: u32) -> Vec<FragMapping> {
     if mappings.len() <= 1 {
         return mappings;
@@ -674,9 +763,18 @@ fn reciprocal_filter(mut mappings: Vec<FragMapping>, frag_len: u32) -> Vec<FragM
     // Reject if overlap >= 30% of fragLen (i.e. |r1 - r2| < 70% of fragLen)
     let min_sep = ((frag_len as u64 * 7) / 10) as u32;
     let bin_w = min_sep.max(1);
-    let mut accepted: Vec<FragMapping> = Vec::with_capacity(mappings.len());
-    let mut bins: std::collections::HashMap<(u32, u32), Vec<u32>> =
-        std::collections::HashMap::with_capacity(mappings.len());
+    let n = mappings.len();
+    let cap = (n * 4).max(32).next_power_of_two();
+    let mask = cap - 1;
+    let mut ht_keys = vec![u64::MAX; cap];
+    let mut ht_heads = vec![u32::MAX; cap];
+    let mut nodes: Vec<(u32, u32)> = Vec::with_capacity(n); // (r_start, next_node)
+    let mut accepted: Vec<FragMapping> = Vec::with_capacity(n);
+
+    #[inline(always)]
+    fn hash_bin(key: u64) -> usize {
+        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize
+    }
 
     for m in mappings {
         let bin = m.r_start / bin_w;
@@ -684,17 +782,48 @@ fn reciprocal_filter(mut mappings: Vec<FragMapping>, frag_len: u32) -> Vec<FragM
         let b_lo = bin.saturating_sub(1);
         let b_hi = bin + 1;
         'outer: for b in b_lo..=b_hi {
-            if let Some(positions) = bins.get(&(m.r_seq_id, b)) {
-                for &p in positions {
-                    if m.r_start.abs_diff(p) < min_sep {
-                        overlaps = true;
-                        break 'outer;
-                    }
+            let key = ((m.r_seq_id as u64) << 32) | (b as u64);
+            let mut idx = hash_bin(key) & mask;
+            loop {
+                let k = unsafe { *ht_keys.get_unchecked(idx) };
+                if k == u64::MAX {
+                    break;
                 }
+                if k == key {
+                    let mut cur = unsafe { *ht_heads.get_unchecked(idx) };
+                    while cur != u32::MAX {
+                        let (p, next) = unsafe { *nodes.get_unchecked(cur as usize) };
+                        if m.r_start.abs_diff(p) < min_sep {
+                            overlaps = true;
+                            break 'outer;
+                        }
+                        cur = next;
+                    }
+                    break;
+                }
+                idx = (idx + 1) & mask;
             }
         }
         if !overlaps {
-            bins.entry((m.r_seq_id, bin)).or_default().push(m.r_start);
+            let key = ((m.r_seq_id as u64) << 32) | (bin as u64);
+            let mut idx = hash_bin(key) & mask;
+            loop {
+                let k = unsafe { *ht_keys.get_unchecked(idx) };
+                if k == u64::MAX {
+                    let node_id = nodes.len() as u32;
+                    nodes.push((m.r_start, u32::MAX));
+                    ht_keys[idx] = key;
+                    ht_heads[idx] = node_id;
+                    break;
+                }
+                if k == key {
+                    let node_id = nodes.len() as u32;
+                    nodes.push((m.r_start, ht_heads[idx]));
+                    ht_heads[idx] = node_id;
+                    break;
+                }
+                idx = (idx + 1) & mask;
+            }
             accepted.push(m);
         }
     }
@@ -739,8 +868,7 @@ pub fn map_all_queries(
             (0..worker_count).map(|_| Mutex::new(Vec::new())).collect();
 
         std::thread::scope(|s| {
-            for wid in 0..worker_count {
-                let wr_slot = &worker_results[wid];
+            for wr_slot in &worker_results {
                 let chunks_ref = &chunks;
                 let next_ref = &next_chunk;
                 s.spawn(move || {

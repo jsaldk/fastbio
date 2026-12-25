@@ -1,4 +1,4 @@
-/// Pure-Rust MashMap / FastANI statistical parameter computation (zero GSL).
+// Pure-Rust MashMap / FastANI statistical parameter computation (zero GSL).
 
 const MIN_IDENTITY_TARGET: f64 = 0.80;
 const P_VALUE_MAX: f64 = 1e-3;
@@ -7,14 +7,14 @@ const REFERENCE_GENOME_SIZE_ASSUMED: f64 = 5_000_000.0;
 /// Lanczos approximation to ln(Gamma(z)) for z > 0.
 fn ln_gamma(z: f64) -> f64 {
     const COEFFS: [f64; 9] = [
-        0.99999999999980993,
+        0.999_999_999_999_809_9,
         676.5203681218851,
         -1259.1392167224028,
-        771.32342877765313,
-        -176.61502916214059,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
         12.507343278686905,
         -0.13857109526572012,
-        9.9843695780195716e-6,
+        9.984_369_578_019_572e-6,
         1.5056327351493116e-7,
     ];
     let z = z - 1.0;

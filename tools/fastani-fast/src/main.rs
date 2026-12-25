@@ -14,12 +14,13 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::process::ExitCode;
 
-/// Format a floating-point ANI value matching C++ default std::ostream precision (6 sig figs).
-fn format_ani_g6(val: f64) -> String {
+/// Write a floating-point ANI value matching C++ default std::ostream precision (6 sig figs)
+/// without allocating a heap String.
+#[inline]
+fn write_ani_g6<W: Write>(w: &mut W, val: f64) -> std::io::Result<()> {
     if (val - 100.0).abs() < 5e-5 {
-        return "100".to_string();
+        return w.write_all(b"100");
     }
-    // 6 significant digits (matching C++ ostream default setprecision(6))
     let abs = val.abs();
     let decimals = if abs >= 100.0 {
         3
@@ -30,12 +31,22 @@ fn format_ani_g6(val: f64) -> String {
     } else {
         6
     };
-    let s = format!("{:.*}", decimals, val);
-    if s.contains('.') {
-        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-        trimmed.to_string()
+    let mut buf = [0u8; 32];
+    let mut cur = std::io::Cursor::new(&mut buf[..]);
+    write!(cur, "{:.*}", decimals, val)?;
+    let n = cur.position() as usize;
+    let bytes = &buf[..n];
+    if bytes.contains(&b'.') {
+        let mut end = n;
+        while end > 0 && bytes[end - 1] == b'0' {
+            end -= 1;
+        }
+        if end > 0 && bytes[end - 1] == b'.' {
+            end -= 1;
+        }
+        w.write_all(&bytes[..end])
     } else {
-        s
+        w.write_all(bytes)
     }
 }
 
@@ -46,18 +57,17 @@ fn write_outputs(
 ) -> Result<(), String> {
     let out_f = File::create(&cfg.output_file)
         .map_err(|e| format!("Failed to create output file '{}': {}", cfg.output_file, e))?;
-    let mut out = BufWriter::new(out_f);
+    let mut out = BufWriter::with_capacity(64 * 1024, out_f);
 
     for r in results {
-        writeln!(
+        write!(
             out,
-            "{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t",
             cfg.query_files[r.query_id],
             cfg.ref_files[r.ref_id],
-            format_ani_g6(r.ani),
-            r.mapped_frags,
-            r.total_frags
         )
+        .and_then(|()| write_ani_g6(&mut out, r.ani))
+        .and_then(|()| writeln!(out, "\t{}\t{}", r.mapped_frags, r.total_frags))
         .map_err(|e| format!("Failed writing '{}': {}", cfg.output_file, e))?;
     }
     out.flush()
@@ -67,7 +77,7 @@ fn write_outputs(
         let vis_path = format!("{}.visual", cfg.output_file);
         let vis_f = File::create(&vis_path)
             .map_err(|e| format!("Failed to create '{}': {}", vis_path, e))?;
-        let mut vis = BufWriter::new(vis_f);
+        let mut vis = BufWriter::with_capacity(64 * 1024, vis_f);
         if let Some(r) = results.first() {
             let qname = &cfg.query_files[r.query_id];
             let rname = &cfg.ref_files[r.ref_id];
@@ -75,18 +85,16 @@ fn write_outputs(
                 let q_end = m.q_start + cfg.frag_len - 1;
                 let r_global = seq_genome_offset[m.r_seq_id as usize].saturating_add(m.r_start);
                 let r_end = r_global + cfg.frag_len - 1;
-                writeln!(
-                    vis,
-                    "{}\t{}\t{}\tNA\tNA\tNA\t{}\t{}\t{}\t{}\tNA\tNA",
-                    qname,
-                    rname,
-                    format_ani_g6(m.ani),
-                    m.q_start,
-                    q_end,
-                    r_global,
-                    r_end
-                )
-                .map_err(|e| format!("Failed writing '{}': {}", vis_path, e))?;
+                write!(vis, "{}\t{}\t", qname, rname)
+                    .and_then(|()| write_ani_g6(&mut vis, m.ani))
+                    .and_then(|()| {
+                        writeln!(
+                            vis,
+                            "\tNA\tNA\tNA\t{}\t{}\t{}\t{}\tNA\tNA",
+                            m.q_start, q_end, r_global, r_end
+                        )
+                    })
+                    .map_err(|e| format!("Failed writing '{}': {}", vis_path, e))?;
             }
         }
         vis.flush()

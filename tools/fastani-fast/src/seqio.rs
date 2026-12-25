@@ -21,8 +21,91 @@ fn read_line_trimmed(reader: &mut dyn BufRead, buf: &mut Vec<u8>) -> Result<Opti
     Ok(Some(buf.len()))
 }
 
+fn parse_fasta<R: BufRead>(
+    reader: &mut R,
+    path: &str,
+    data: &mut Vec<u8>,
+    contigs: &mut Vec<(usize, usize)>,
+) -> Result<(), String> {
+    let mut cur_start = data.len();
+    let mut in_header = false;
+    let mut at_line_start = true;
+    let mut has_contig = true;
+
+    loop {
+        let buf = reader
+            .fill_buf()
+            .map_err(|e| format!("Failed reading FASTA '{}': {}", path, e))?;
+        if buf.is_empty() {
+            break;
+        }
+        let mut i = 0;
+        let len = buf.len();
+        while i < len {
+            if in_header {
+                if let Some(rel_nl) = buf[i..].iter().position(|&b| b == b'\n') {
+                    i += rel_nl + 1;
+                    in_header = false;
+                    at_line_start = true;
+                } else {
+                    i = len;
+                }
+            } else if at_line_start {
+                let b = buf[i];
+                if b == b'>' {
+                    if has_contig {
+                        contigs.push((cur_start, data.len()));
+                    }
+                    cur_start = data.len();
+                    has_contig = true;
+                    in_header = true;
+                    i += 1;
+                } else if b == b'\n' || b == b'\r' {
+                    i += 1;
+                } else {
+                    at_line_start = false;
+                }
+            } else {
+                // Inside a sequence line: scan until newline
+                let end = match buf[i..].iter().position(|&b| b == b'\n') {
+                    Some(rel_nl) => i + rel_nl,
+                    None => len,
+                };
+                let mut slice = &buf[i..end];
+                if end < len && slice.last() == Some(&b'\r') {
+                    slice = &slice[..slice.len() - 1];
+                }
+                if !slice.is_empty() {
+                    if slice.iter().any(|&b| b <= b' ') {
+                        for &b in slice {
+                            if b > b' ' {
+                                data.push(b);
+                            }
+                        }
+                    } else {
+                        data.extend_from_slice(slice);
+                    }
+                }
+                if end < len {
+                    i = end + 1;
+                    at_line_start = true;
+                } else {
+                    i = len;
+                }
+            }
+        }
+        reader.consume(len);
+    }
+
+    if has_contig {
+        contigs.push((cur_start, data.len()));
+    }
+    Ok(())
+}
+
 pub fn read_genome(path: &str) -> Result<GenomeSeqs, String> {
     let mut file = File::open(path).map_err(|e| format!("Failed to open '{}': {}", path, e))?;
+    let file_len = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
     let mut magic = [0u8; 2];
     let n_read = file
         .read(&mut magic)
@@ -33,22 +116,44 @@ pub fn read_genome(path: &str) -> Result<GenomeSeqs, String> {
     let is_gz = n_read == 2 && magic[0] == 0x1f && magic[1] == 0x8b;
 
     let file = File::open(path).map_err(|e| format!("Failed to reopen '{}': {}", path, e))?;
-    let mut reader: Box<dyn BufRead> = if is_gz {
-        Box::new(BufReader::with_capacity(
+    let cap_hint = if is_gz {
+        file_len.saturating_mul(4)
+    } else {
+        file_len
+    }
+    .clamp(1024 * 1024, 256 * 1024 * 1024);
+    let mut data = Vec::with_capacity(cap_hint);
+    let mut contigs: Vec<(usize, usize)> = Vec::new();
+
+    if is_gz {
+        let mut reader = BufReader::with_capacity(
             256 * 1024,
             MultiGzDecoder::new(BufReader::with_capacity(128 * 1024, file)),
-        ))
+        );
+        read_genome_from_bufread(&mut reader, path, &mut data, &mut contigs)?;
     } else {
-        Box::new(BufReader::with_capacity(256 * 1024, file))
-    };
+        let mut reader = BufReader::with_capacity(256 * 1024, file);
+        read_genome_from_bufread(&mut reader, path, &mut data, &mut contigs)?;
+    }
 
+    if contigs.is_empty() {
+        return Err(format!("No contigs parsed from '{}'", path));
+    }
+
+    Ok(GenomeSeqs { data, contigs })
+}
+
+fn read_genome_from_bufread<R: BufRead>(
+    reader: &mut R,
+    path: &str,
+    data: &mut Vec<u8>,
+    contigs: &mut Vec<(usize, usize)>,
+) -> Result<(), String> {
     let mut line = Vec::with_capacity(1024);
-    let mut data = Vec::with_capacity(1024 * 1024);
-    let mut contigs: Vec<(usize, usize)> = Vec::new();
 
     // Find first non-empty line to determine FASTA vs FASTQ
     let first_byte = loop {
-        match read_line_trimmed(&mut *reader, &mut line)
+        match read_line_trimmed(reader, &mut line)
             .map_err(|e| format!("Failed reading '{}': {}", path, e))?
         {
             None => return Err(format!("Input sequence file '{}' has no records", path)),
@@ -58,43 +163,7 @@ pub fn read_genome(path: &str) -> Result<GenomeSeqs, String> {
     };
 
     match first_byte {
-        b'>' => {
-            let mut cur_start = data.len();
-            let mut has_contig = true;
-            loop {
-                match read_line_trimmed(&mut *reader, &mut line)
-                    .map_err(|e| format!("Failed reading FASTA '{}': {}", path, e))?
-                {
-                    None => {
-                        if has_contig {
-                            contigs.push((cur_start, data.len()));
-                        }
-                        break;
-                    }
-                    Some(0) => continue,
-                    Some(_) => {
-                        if line[0] == b'>' {
-                            if has_contig {
-                                contigs.push((cur_start, data.len()));
-                            }
-                            cur_start = data.len();
-                            has_contig = true;
-                        } else {
-                            // Strip any ASCII whitespace inside sequence lines
-                            if line.iter().any(|&b| b <= b' ') {
-                                for &b in &line {
-                                    if b > b' ' {
-                                        data.push(b);
-                                    }
-                                }
-                            } else {
-                                data.extend_from_slice(&line);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        b'>' => parse_fasta(reader, path, data, contigs),
         b'@' => {
             // FASTQ: header already read in `line`
             let mut rec_idx = 0usize;
@@ -103,7 +172,7 @@ pub fn read_genome(path: &str) -> Result<GenomeSeqs, String> {
                 let start = data.len();
                 // Read sequence line(s) until '+'
                 loop {
-                    match read_line_trimmed(&mut *reader, &mut line)
+                    match read_line_trimmed(reader, &mut line)
                         .map_err(|e| format!("Failed reading FASTQ '{}': {}", path, e))?
                     {
                         None => {
@@ -125,7 +194,7 @@ pub fn read_genome(path: &str) -> Result<GenomeSeqs, String> {
                 // Read quality line(s) matching seq_len
                 let mut qual_len = 0usize;
                 while qual_len < seq_len {
-                    match read_line_trimmed(&mut *reader, &mut line)
+                    match read_line_trimmed(reader, &mut line)
                         .map_err(|e| format!("Failed reading FASTQ '{}': {}", path, e))?
                     {
                         None => {
@@ -147,7 +216,7 @@ pub fn read_genome(path: &str) -> Result<GenomeSeqs, String> {
 
                 // Advance to next '@' header or EOF
                 let got_next = loop {
-                    match read_line_trimmed(&mut *reader, &mut line)
+                    match read_line_trimmed(reader, &mut line)
                         .map_err(|e| format!("Failed reading FASTQ '{}': {}", path, e))?
                     {
                         None => break false,
@@ -169,18 +238,11 @@ pub fn read_genome(path: &str) -> Result<GenomeSeqs, String> {
                     break;
                 }
             }
+            Ok(())
         }
-        other => {
-            return Err(format!(
-                "Malformed sequence file '{}': expected '>' (FASTA) or '@' (FASTQ), found '{}'",
-                path, other as char
-            ));
-        }
+        other => Err(format!(
+            "Malformed sequence file '{}': expected '>' (FASTA) or '@' (FASTQ), found '{}'",
+            path, other as char
+        )),
     }
-
-    if contigs.is_empty() {
-        return Err(format!("No contigs parsed from '{}'", path));
-    }
-
-    Ok(GenomeSeqs { data, contigs })
 }

@@ -176,64 +176,194 @@ size_t fastani_winnow_u32(
         return n_hashes;
     }
 
-    /* Power-of-2 ring buffer >= w + 1; stack buffer for common w <= 255 */
-    uint32_t cap = 1;
-    while (cap <= w) {
-        cap <<= 1;
-    }
-    uint32_t mask = cap - 1;
-
-    uint32_t stack_h[256];
-    uint32_t stack_p[256];
-    uint32_t *dq_h = stack_h;
-    uint32_t *dq_p = stack_p;
+    size_t w_sz = (size_t)w;
+    uint32_t stack_suf_h[256];
+    uint32_t stack_suf_p[256];
+    uint32_t *suf_h = stack_suf_h;
+    uint32_t *suf_p = stack_suf_p;
     int heap_alloc = 0;
-    if (cap > 256) {
-        dq_h = (uint32_t *)malloc((size_t)cap * sizeof(uint32_t));
-        dq_p = (uint32_t *)malloc((size_t)cap * sizeof(uint32_t));
-        if (!dq_h || !dq_p) {
-            free(dq_h);
-            free(dq_p);
+    if (w_sz > 256) {
+        suf_h = (uint32_t *)malloc(w_sz * sizeof(uint32_t));
+        suf_p = (uint32_t *)malloc(w_sz * sizeof(uint32_t));
+        if (!suf_h || !suf_p) {
+            free(suf_h);
+            free(suf_p);
             return 0;
         }
         heap_alloc = 1;
     }
 
-    uint32_t head = 0;
-    uint32_t tail = 0;
+    size_t n_windows = n_hashes - w_sz + 1;
     uint32_t last_emitted = UINT32_MAX;
     size_t out_n = 0;
 
-    for (size_t i = 0; i < n_hashes; ++i) {
-        uint32_t h = hashes[i];
-        uint32_t pos = (uint32_t)i;
-        while (head != tail && dq_h[(tail - 1) & mask] >= h) {
-            tail--;
+    for (size_t b_start = 0; b_start < n_windows; b_start += w_sz) {
+        size_t b_end = b_start + w_sz;
+        if (b_end > n_hashes) {
+            b_end = n_hashes;
         }
-        dq_h[tail & mask] = h;
-        dq_p[tail & mask] = pos;
-        tail++;
+        size_t b_len = b_end - b_start;
 
-        if (i >= (size_t)w) {
-            uint32_t expire = pos - w;
-            if (dq_p[head & mask] <= expire) {
-                head++;
+        /* Backward suffix rightmost-min within [b_start .. b_end) */
+        uint32_t mh = hashes[b_end - 1];
+        uint32_t mp = (uint32_t)(b_end - 1);
+        suf_h[b_len - 1] = mh;
+        suf_p[b_len - 1] = mp;
+        for (size_t j = b_len - 1; j > 0; --j) {
+            size_t idx = b_start + j - 1;
+            uint32_t h = hashes[idx];
+            if (h < mh) {
+                mh = h;
+                mp = (uint32_t)idx;
             }
+            suf_h[j - 1] = mh;
+            suf_p[j - 1] = mp;
         }
-        if (i + 1 >= (size_t)w) {
-            uint32_t min_p = dq_p[head & mask];
+
+        /* Window j=0 is entirely inside [b_start .. b_end) */
+        {
+            uint32_t min_p = suf_p[0];
             if (min_p != last_emitted) {
                 last_emitted = min_p;
-                out_hash[out_n] = dq_h[head & mask];
+                out_hash[out_n] = suf_h[0];
                 out_pos[out_n] = base_pos + min_p;
                 out_n++;
+            }
+        }
+
+        /* Windows j=1..w-1 span the boundary b_end */
+        size_t i_lim = b_start + w_sz;
+        if (i_lim > n_windows) {
+            i_lim = n_windows;
+        }
+        if (b_start + 1 < i_lim) {
+            uint32_t pre_h = hashes[b_end];
+            uint32_t pre_p = (uint32_t)b_end;
+            for (size_t j = 1; b_start + j < i_lim; ++j) {
+                if (j > 1) {
+                    size_t r_idx = b_end + j - 1;
+                    uint32_t rh = hashes[r_idx];
+                    if (rh <= pre_h) {
+                        pre_h = rh;
+                        pre_p = (uint32_t)r_idx;
+                    }
+                }
+                uint32_t sh = suf_h[j];
+                uint32_t sp = suf_p[j];
+                uint32_t min_h = (pre_h <= sh) ? pre_h : sh;
+                uint32_t min_p = (pre_h <= sh) ? pre_p : sp;
+                if (min_p != last_emitted) {
+                    last_emitted = min_p;
+                    out_hash[out_n] = min_h;
+                    out_pos[out_n] = base_pos + min_p;
+                    out_n++;
+                }
             }
         }
     }
 
     if (heap_alloc) {
-        free(dq_h);
-        free(dq_p);
+        free(suf_h);
+        free(suf_p);
+    }
+    return out_n;
+}
+
+size_t fastani_winnow_hashes_only_u32(
+    const uint32_t *hashes,
+    size_t n_hashes,
+    uint32_t w,
+    uint32_t *out_hash) {
+    if (w == 0 || n_hashes < (size_t)w) {
+        return 0;
+    }
+    if (w == 1) {
+        memcpy(out_hash, hashes, n_hashes * sizeof(uint32_t));
+        return n_hashes;
+    }
+
+    size_t w_sz = (size_t)w;
+    uint32_t stack_suf_h[256];
+    uint32_t stack_suf_p[256];
+    uint32_t *suf_h = stack_suf_h;
+    uint32_t *suf_p = stack_suf_p;
+    int heap_alloc = 0;
+    if (w_sz > 256) {
+        suf_h = (uint32_t *)malloc(w_sz * sizeof(uint32_t));
+        suf_p = (uint32_t *)malloc(w_sz * sizeof(uint32_t));
+        if (!suf_h || !suf_p) {
+            free(suf_h);
+            free(suf_p);
+            return 0;
+        }
+        heap_alloc = 1;
+    }
+
+    size_t n_windows = n_hashes - w_sz + 1;
+    uint32_t last_emitted = UINT32_MAX;
+    size_t out_n = 0;
+
+    for (size_t b_start = 0; b_start < n_windows; b_start += w_sz) {
+        size_t b_end = b_start + w_sz;
+        if (b_end > n_hashes) {
+            b_end = n_hashes;
+        }
+        size_t b_len = b_end - b_start;
+
+        uint32_t mh = hashes[b_end - 1];
+        uint32_t mp = (uint32_t)(b_end - 1);
+        suf_h[b_len - 1] = mh;
+        suf_p[b_len - 1] = mp;
+        for (size_t j = b_len - 1; j > 0; --j) {
+            size_t idx = b_start + j - 1;
+            uint32_t h = hashes[idx];
+            if (h < mh) {
+                mh = h;
+                mp = (uint32_t)idx;
+            }
+            suf_h[j - 1] = mh;
+            suf_p[j - 1] = mp;
+        }
+
+        {
+            uint32_t min_p = suf_p[0];
+            if (min_p != last_emitted) {
+                last_emitted = min_p;
+                out_hash[out_n++] = suf_h[0];
+            }
+        }
+
+        size_t i_lim = b_start + w_sz;
+        if (i_lim > n_windows) {
+            i_lim = n_windows;
+        }
+        if (b_start + 1 < i_lim) {
+            uint32_t pre_h = hashes[b_end];
+            uint32_t pre_p = (uint32_t)b_end;
+            for (size_t j = 1; b_start + j < i_lim; ++j) {
+                if (j > 1) {
+                    size_t r_idx = b_end + j - 1;
+                    uint32_t rh = hashes[r_idx];
+                    if (rh <= pre_h) {
+                        pre_h = rh;
+                        pre_p = (uint32_t)r_idx;
+                    }
+                }
+                uint32_t sh = suf_h[j];
+                uint32_t sp = suf_p[j];
+                uint32_t min_h = (pre_h <= sh) ? pre_h : sh;
+                uint32_t min_p = (pre_h <= sh) ? pre_p : sp;
+                if (min_p != last_emitted) {
+                    last_emitted = min_p;
+                    out_hash[out_n++] = min_h;
+                }
+            }
+        }
+    }
+
+    if (heap_alloc) {
+        free(suf_h);
+        free(suf_p);
     }
     return out_n;
 }

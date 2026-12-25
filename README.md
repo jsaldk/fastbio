@@ -534,9 +534,9 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>100% byte-exact · bidirectional <code>.msh</code> interop</sub></td>
     </tr>
     <tr>
-      <td><b><a href="tools/fastani-fast/README.md">fastani-fast</a></b><br><sub>FastANI v1.33 · <a href="https://github.com/ParBLiSS/FastANI">Code</a> · <a href="https://doi.org/10.1038/s41467-018-07641-9">Paper</a></sub></td>
+      <td><b><a href="tools/fastani-fast/README.md">fastani-fast</a></b><br><sub>FastANI v1.33 (v0.2.0) · <a href="https://github.com/ParBLiSS/FastANI">Code</a> · <a href="https://doi.org/10.1038/s41467-018-07641-9">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-7-5-81-3x.svg" alt="7.5-81.3x"><br><sub>12.5× 16×16 (16t) · 81.3× vs 1t · 7.5× matched 1t</sub></td>
+      <td><img height="20" src="assets/badges/cpu-7-5-81-3x.svg" alt="7.5-81.3x"><br><sub>12.5× 16×16 · +1.18–1.38× vs v0.1 (sketch 1.62×)</sub></td>
       <td><sub>7.40s → <b>0.59s</b> (16×16, 16t) · 48.0s → <b>6.44s</b> (1t)</sub></td>
       <td><sub>548M → <b>247M</b> RAM (−55%, 0 VRAM)</sub></td>
       <td><sub>156/156 exact pairs (mean |ΔANI| 0.020%, 1t=16t)</sub></td>

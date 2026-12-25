@@ -22,6 +22,12 @@ extern "C" {
         out_hash: *mut u32,
         out_pos: *mut u32,
     ) -> usize;
+    fn fastani_winnow_hashes_only_u32(
+        hashes: *const u32,
+        n_hashes: usize,
+        w: u32,
+        out_hash: *mut u32,
+    ) -> usize;
 }
 
 pub fn simd_level_name() -> &'static str {
@@ -32,15 +38,28 @@ pub fn simd_level_name() -> &'static str {
     }
 }
 
+#[inline]
+unsafe fn set_uninit_len<T>(v: &mut Vec<T>, n: usize) {
+    v.clear();
+    if v.capacity() < n {
+        v.reserve(n);
+    }
+    #[allow(clippy::uninit_vec)]
+    v.set_len(n);
+}
+
 pub fn prep_seq(src: &[u8], fwd_upper: &mut Vec<u8>, rc_upper: &mut Vec<u8>, is_bad: &mut Vec<u8>) -> usize {
     let n = src.len();
-    fwd_upper.resize(n, 0);
-    rc_upper.resize(n, 0);
-    is_bad.resize(n, 0);
     if n == 0 {
+        fwd_upper.clear();
+        rc_upper.clear();
+        is_bad.clear();
         return 0;
     }
     unsafe {
+        set_uninit_len(fwd_upper, n);
+        set_uninit_len(rc_upper, n);
+        set_uninit_len(is_bad, n);
         fastani_prep_seq(
             src.as_ptr(),
             n,
@@ -59,8 +78,8 @@ pub fn hash_kmers(fwd_upper: &[u8], rc_upper: &[u8], k: u32, out_hashes: &mut Ve
         return;
     }
     let n = len - k as usize + 1;
-    out_hashes.resize(n, 0);
     unsafe {
+        set_uninit_len(out_hashes, n);
         fastani_hash_kmers(
             fwd_upper.as_ptr(),
             rc_upper.as_ptr(),
@@ -83,21 +102,42 @@ pub fn winnow_u32(
         out_pos.clear();
         return 0;
     }
-    out_hash.resize(hashes.len(), 0);
-    out_pos.resize(hashes.len(), 0);
-    let n = unsafe {
-        fastani_winnow_u32(
+    unsafe {
+        out_hash.clear();
+        out_pos.clear();
+        out_hash.reserve(hashes.len());
+        out_pos.reserve(hashes.len());
+        let emitted = fastani_winnow_u32(
             hashes.as_ptr(),
             hashes.len(),
             w,
             base_pos,
             out_hash.as_mut_ptr(),
             out_pos.as_mut_ptr(),
-        )
-    };
-    out_hash.truncate(n);
-    out_pos.truncate(n);
-    n
+        );
+        out_hash.set_len(emitted);
+        out_pos.set_len(emitted);
+        emitted
+    }
+}
+
+pub fn winnow_hashes_only_u32(hashes: &[u32], w: u32, out_hash: &mut Vec<u32>) -> usize {
+    if w == 0 || hashes.len() < w as usize {
+        out_hash.clear();
+        return 0;
+    }
+    unsafe {
+        out_hash.clear();
+        out_hash.reserve(hashes.len());
+        let emitted = fastani_winnow_hashes_only_u32(
+            hashes.as_ptr(),
+            hashes.len(),
+            w,
+            out_hash.as_mut_ptr(),
+        );
+        out_hash.set_len(emitted);
+        emitted
+    }
 }
 
 #[cfg(test)]

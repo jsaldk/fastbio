@@ -1,5 +1,5 @@
 use crate::seqio::read_genome;
-use crate::simd::{hash_kmers, prep_seq, winnow_u32};
+use crate::simd::{hash_kmers, prep_seq, winnow_hashes_only_u32, winnow_u32};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -139,34 +139,45 @@ impl IndexShard {
             }
         }
 
-        // Prefix sums + write cursors
+        // Prefix sums; temporarily store running write cursor in slot.start
         let mut offset: u32 = 0;
-        let mut cursors = vec![0u32; cap];
-        for (i, slot) in table.iter_mut().enumerate() {
+        for slot in &mut table {
             if slot.count != 0 {
                 slot.start = offset;
-                cursors[i] = offset;
                 offset += slot.count;
             }
         }
 
         // Scatter in exact (seq_id, pos) order (entries are already ordered by seq_id, pos!)
-        let mut postings = vec![RefHit { seq_id: 0, pos: 0 }; entries.len()];
+        let mut postings: Vec<RefHit> = Vec::with_capacity(entries.len());
+        #[allow(clippy::uninit_vec)]
+        unsafe {
+            postings.set_len(entries.len());
+        }
         for e in entries {
             let m = mix_hash(e.hash);
             let mut idx = Self::slot_index(m, mask);
             loop {
-                let slot = &table[idx];
+                let slot = unsafe { table.get_unchecked_mut(idx) };
                 if slot.hash == e.hash {
-                    let dst = cursors[idx] as usize;
-                    postings[dst] = RefHit {
-                        seq_id: e.seq_id,
-                        pos: e.pos,
-                    };
-                    cursors[idx] += 1;
+                    let dst = slot.start as usize;
+                    slot.start += 1;
+                    unsafe {
+                        *postings.get_unchecked_mut(dst) = RefHit {
+                            seq_id: e.seq_id,
+                            pos: e.pos,
+                        };
+                    }
                     break;
                 }
                 idx = (idx + 1) & mask;
+            }
+        }
+
+        // Restore slot.start from end cursor back to start offset
+        for slot in &mut table {
+            if slot.count != 0 {
+                slot.start -= slot.count;
             }
         }
 
@@ -201,6 +212,20 @@ pub struct RefIndex {
 }
 
 impl RefIndex {
+    #[inline]
+    pub fn prefetch(&self, hash: u32) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let mixed = mix_hash(hash);
+            let sh = self.shards.get_unchecked(shard_of(mixed));
+            let idx = IndexShard::slot_index(mixed, sh.mask);
+            let ptr = sh.table.as_ptr().add(idx) as *const i8;
+            core::arch::x86_64::_mm_prefetch(ptr, core::arch::x86_64::_MM_HINT_T0);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = hash;
+    }
+
     #[inline]
     pub fn lookup(&self, hash: u32) -> &[RefHit] {
         let mixed = mix_hash(hash);
@@ -249,7 +274,7 @@ impl RefIndex {
         let worker_count = threads.min(n_seqs.max(1)).max(1);
 
         // Step 1: Partition contigs into contiguous seq_id ranges per worker, count per shard
-        let seqs_per_worker = (n_seqs + worker_count - 1) / worker_count;
+        let seqs_per_worker = n_seqs.div_ceil(worker_count);
         let mut worker_ranges: Vec<(usize, usize)> = Vec::with_capacity(worker_count);
         for w in 0..worker_count {
             let s = (w * seqs_per_worker).min(n_seqs);
@@ -264,8 +289,7 @@ impl RefIndex {
                 let mins_ref = &contig_mins;
                 let ranges_ref = &contig_min_ranges;
                 sc.spawn(move || {
-                    for sid in s_lo..s_hi {
-                        let (a, b) = ranges_ref[sid];
+                    for &(a, b) in &ranges_ref[s_lo..s_hi] {
                         for m in &mins_ref[a as usize..b as usize] {
                             lc[shard_of(mix_hash(m.hash))] += 1;
                         }
@@ -289,7 +313,14 @@ impl RefIndex {
         // Allocate per-shard contiguous entry buffers (each filled in parallel in exact seq_id order!)
         let mut shard_bufs: Vec<Vec<ShardEntry>> = shard_totals
             .iter()
-            .map(|&n| vec![ShardEntry::default(); n])
+            .map(|&n| {
+                let mut v = Vec::with_capacity(n);
+                #[allow(clippy::uninit_vec)]
+                unsafe {
+                    v.set_len(n);
+                }
+                v
+            })
             .collect();
 
         // Step 2: Parallel lock-free scatter into shard_bufs preserving exact (seq_id, pos) order!
@@ -313,9 +344,8 @@ impl RefIndex {
                 let mins_ref = &contig_mins;
                 let ranges_ref = &contig_min_ranges;
                 sc.spawn(move || {
-                    for sid in s_lo..s_hi {
-                        let (a, b) = ranges_ref[sid];
-                        let sid_u32 = sid as u32;
+                    for (offset_sid, &(a, b)) in ranges_ref[s_lo..s_hi].iter().enumerate() {
+                        let sid_u32 = (s_lo + offset_sid) as u32;
                         for m in &mins_ref[a as usize..b as usize] {
                             let sh = shard_of(mix_hash(m.hash));
                             let dst = cursors[sh];
@@ -336,7 +366,7 @@ impl RefIndex {
         // Step 3: Build all 64 L2-cache-sized shards in parallel!
         let next_shard = AtomicUsize::new(0);
         let built: Vec<Mutex<Option<IndexShard>>> = (0..NUM_SHARDS).map(|_| Mutex::new(None)).collect();
-        let build_workers = threads.min(NUM_SHARDS).max(1);
+        let build_workers = threads.clamp(1, NUM_SHARDS);
         std::thread::scope(|sc| {
             for _ in 0..build_workers {
                 sc.spawn(|| loop {
@@ -377,7 +407,6 @@ struct SketchScratch {
     win_h: Vec<u32>,
     win_p: Vec<u32>,
     runs: Vec<(usize, usize)>,
-    frag_buf: Vec<u32>,
 }
 
 impl SketchScratch {
@@ -390,7 +419,6 @@ impl SketchScratch {
             win_h: Vec::new(),
             win_p: Vec::new(),
             runs: Vec::new(),
-            frag_buf: Vec::new(),
         }
     }
 }
@@ -398,6 +426,7 @@ impl SketchScratch {
 /// Chunked L2-cache-hot sketching of a single contig.
 /// Produces 100% bit-identical reference and query-fragment minimizers to unchunked sketching
 /// while keeping per-thread scratch under ~2 MB (35x lower peak RAM on 16 threads).
+#[allow(clippy::too_many_arguments)]
 fn sketch_contig(
     seq: &[u8],
     k: u32,
@@ -419,6 +448,11 @@ fn sketch_contig(
 
     if clen < k_usize {
         return;
+    }
+
+    if need_query && n_frags > 0 {
+        query_frags.reserve(n_frags);
+        query_frag_hashes.reserve(n_frags * (fl_usize / (w_usize + 1)).saturating_mul(2).max(16));
     }
 
     // Choose chunk size as an exact multiple of frag_len around ~192 KB (fits in L2 cache!)
@@ -455,6 +489,7 @@ fn sketch_contig(
         if bad_count == 0 {
             hash_kmers(&sc.fwd, &sc.rc, k, &mut sc.hashes);
 
+            let ref_chunk_start = ref_out.len();
             if need_ref {
                 let n = winnow_u32(&sc.hashes, w, ref_lo as u32, &mut sc.win_h, &mut sc.win_p);
                 ref_out.reserve(n);
@@ -472,21 +507,60 @@ fn sketch_contig(
 
             if need_query && first_fi < last_fi_excl {
                 let kmers_per_frag = fl_usize - k_usize + 1;
+                let reuse_ref = need_ref && kmers_per_frag >= 2 * w_usize;
+                let mut r_cursor = ref_chunk_start;
+                let r_end = ref_out.len();
+                let edge_len = 2 * w_usize - 2;
+                let mut frag_tmp = Vec::with_capacity((fl_usize / (w_usize + 1)).saturating_mul(2).max(32));
+
                 for fi in first_fi..last_fi_excl {
-                    let fs_local = (fi * fl_usize) - ref_lo;
+                    let fs_global = fi * fl_usize;
+                    let fs_local = fs_global - ref_lo;
                     let hslice = &sc.hashes[fs_local..fs_local + kmers_per_frag];
-                    let n = winnow_u32(hslice, w, 0, &mut sc.win_h, &mut sc.win_p);
-                    sc.frag_buf.clear();
-                    sc.frag_buf.extend_from_slice(&sc.win_h[..n]);
-                    sc.frag_buf.sort_unstable();
-                    sc.frag_buf.dedup();
-                    let hs = query_frag_hashes.len() as u32;
-                    query_frag_hashes.extend_from_slice(&sc.frag_buf);
-                    query_frags.push(QueryFragMeta {
-                        hash_start: hs,
-                        hash_len: sc.frag_buf.len() as u32,
-                        q_start: q_genome_offset.saturating_add((fi * fl_usize) as u32),
-                    });
+
+                    if reuse_ref {
+                        frag_tmp.clear();
+                        // Left edge strip [0 .. edge_len)
+                        winnow_hashes_only_u32(&hslice[..edge_len], w, &mut sc.win_h);
+                        frag_tmp.extend_from_slice(&sc.win_h);
+
+                        // Exact interior minimizers directly from ref_out (zero re-winnowing!)
+                        let int_lo = (fs_global + w_usize - 1) as u32;
+                        let int_hi = (fs_global + kmers_per_frag - w_usize) as u32;
+                        while r_cursor < r_end && ref_out[r_cursor].pos < int_lo {
+                            r_cursor += 1;
+                        }
+                        let mut k_cur = r_cursor;
+                        while k_cur < r_end && ref_out[k_cur].pos <= int_hi {
+                            frag_tmp.push(ref_out[k_cur].hash);
+                            k_cur += 1;
+                        }
+
+                        // Right edge strip [L - edge_len .. L)
+                        winnow_hashes_only_u32(&hslice[kmers_per_frag - edge_len..], w, &mut sc.win_h);
+                        frag_tmp.extend_from_slice(&sc.win_h);
+
+                        frag_tmp.sort_unstable();
+                        frag_tmp.dedup();
+                        let hs = query_frag_hashes.len() as u32;
+                        query_frag_hashes.extend_from_slice(&frag_tmp);
+                        query_frags.push(QueryFragMeta {
+                            hash_start: hs,
+                            hash_len: frag_tmp.len() as u32,
+                            q_start: q_genome_offset.saturating_add(fs_global as u32),
+                        });
+                    } else {
+                        winnow_hashes_only_u32(hslice, w, &mut sc.win_h);
+                        sc.win_h.sort_unstable();
+                        sc.win_h.dedup();
+                        let hs = query_frag_hashes.len() as u32;
+                        query_frag_hashes.extend_from_slice(&sc.win_h);
+                        query_frags.push(QueryFragMeta {
+                            hash_start: hs,
+                            hash_len: sc.win_h.len() as u32,
+                            q_start: q_genome_offset.saturating_add(fs_global as u32),
+                        });
+                    }
                 }
             }
         } else {
@@ -514,8 +588,8 @@ fn sketch_contig(
                 Vec::new()
             };
 
-            let runs_copy: Vec<(usize, usize)> = sc.runs.clone();
-            for (rs, re) in runs_copy {
+            for ri in 0..sc.runs.len() {
+                let (rs, re) = sc.runs[ri];
                 let rlen = re - rs;
                 let fwd_slice = &sc.fwd[rs..re];
                 let rc_start = slen - re;
@@ -554,14 +628,8 @@ fn sketch_contig(
                             if ov_e >= ov_s + k_usize {
                                 let h_lo = ov_s - global_rs;
                                 let h_hi = (ov_e - k_usize + 1) - global_rs;
-                                let n = winnow_u32(
-                                    &sc.hashes[h_lo..h_hi],
-                                    w,
-                                    0,
-                                    &mut sc.win_h,
-                                    &mut sc.win_p,
-                                );
-                                frag_hash_lists[fi - first_fi].extend_from_slice(&sc.win_h[..n]);
+                                winnow_hashes_only_u32(&sc.hashes[h_lo..h_hi], w, &mut sc.win_h);
+                                frag_hash_lists[fi - first_fi].extend_from_slice(&sc.win_h);
                             }
                         }
                     }
@@ -713,8 +781,8 @@ pub fn build_sketches_and_index(
     }
 
     let n_unique = unique_paths.len();
-    let results: Vec<Mutex<Option<(Option<RefGenomeSketch>, Option<QuerySketch>)>>> =
-        (0..n_unique).map(|_| Mutex::new(None)).collect();
+    type SketchSlot = Mutex<Option<(Option<RefGenomeSketch>, Option<QuerySketch>)>>;
+    let results: Vec<SketchSlot> = (0..n_unique).map(|_| Mutex::new(None)).collect();
     let next_job = AtomicUsize::new(0);
     let has_error = AtomicBool::new(false);
     let first_error: Mutex<Option<String>> = Mutex::new(None);

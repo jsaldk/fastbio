@@ -48,6 +48,15 @@ size_t fastani_winnow_u32(
     uint32_t *out_hash,
     uint32_t *out_pos);
 
+/*
+ * Monotonic deque winnowing emitting only minimizer hashes (no position output).
+ */
+size_t fastani_winnow_hashes_only_u32(
+    const uint32_t *hashes,
+    size_t n_hashes,
+    uint32_t w,
+    uint32_t *out_hash);
+
 /* Internal per-ISA implementations */
 size_t fastani_prep_seq_scalar(
     const uint8_t *src, size_t len,
