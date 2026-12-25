@@ -1,4 +1,5 @@
 use ips6_postproc::index::{build_index, format_lookup_json, IndexReader};
+use ips6_postproc::xrefs::{format_xrefs_json, XRefDb};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -10,6 +11,7 @@ Zero-dependency InterProScan v6 ADD_XREFS indexer/lookup and REPRESENTATIVE_LOCA
 USAGE:
   ips6-postproc index <entries.json> <out.idx>
   ips6-postproc lookup <out.idx> <acc>...
+  ips6-postproc xref-lookup <interpro_dir> <ipr_acc>...
   ips6-postproc --version
   ips6-postproc --help",
         version = env!("CARGO_PKG_VERSION")
@@ -67,6 +69,19 @@ fn run() -> Result<(), String> {
                 results.push((acc.clone(), entry));
             }
             println!("{}", format_lookup_json(&results));
+            Ok(())
+        }
+        "xref-lookup" => {
+            if args.len() < 4 {
+                print_usage();
+                return Err("xref-lookup requires <interpro_dir> <ipr_acc>...".to_string());
+            }
+            let db = XRefDb::load_from_dir(Path::new(&args[2]))?;
+            let mut results = Vec::with_capacity(args.len() - 3);
+            for acc in &args[3..] {
+                results.push(db.lookup(acc)?);
+            }
+            println!("{}", format_xrefs_json(&results));
             Ok(())
         }
         other => {
