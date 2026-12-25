@@ -37,8 +37,8 @@ OPTIONS:
 ### Algorithms
 
 - **Exact kNN (`--algo knn`):** Parallel row-major top-`k` neighbor search excluding self, with total-order tie-breaking by `(distance, index)`.
-- **UMAP (`--algo umap`):** Binary-search `sigma`/`rho` fuzzy simplicial set construction, symmetric t-conorm union, power-iteration Laplacian initialization, and deterministic seeded SGD 2D layout.
-- **HDBSCAN (`--algo hdbscan`):** Exact `min_samples` core distances (matching `hdbscan 0.8.x` excluding-self convention), Prim's mutual-reachability MST in `O(n)` memory, single-linkage dendrogram condensation (`min_cluster_size`), Excess-of-Mass (EOM) cluster extraction, outlier labels (`-1`), and membership probabilities.
+- **UMAP (`--algo umap`):** Binary-search `sigma`/`rho` fuzzy simplicial set construction, symmetric t-conorm union, power-iteration Laplacian initialization, and seeded SGD 2D layout using a 5 KB L1-resident `PowLut` (`2^(b*e) * m^b`, max relative error `< 5e-4` on normal positive inputs) and sound relaxed-`AtomicU32` parallel Hogwild SGD across `--threads` (sequential deterministic loop when `--threads 1` or `n_edges < 4096`).
+- **HDBSCAN (`--algo hdbscan`):** Exact `min_samples` core distances (matching `hdbscan 0.8.x` excluding-self convention), parallel SoA Prim's mutual-reachability MST in `O(n)` memory with exact `max(core_cur, core_j) >= best_w` lower-bound skipping and double-buffered barrier reduction (bit-exact `(weight, index)` tie-breaking across threads), single-linkage dendrogram condensation (`min_cluster_size`), Excess-of-Mass (EOM) cluster extraction, outlier labels (`-1`), and membership probabilities.
 
 ## Build
 
@@ -125,4 +125,39 @@ UMAP umap-hdbscan-fast 16t           4198.9      4105.3        9.6   127358 edge
 Scaling notes:
 - At `N=10,000, D=64`, `umap-hdbscan-fast` 16t achieves `2.84x` faster algo time (`12.6x` faster wall) and `24.4x` lower peak RSS vs `sklearn 1.8.0` brute kNN, and `4.22x` faster algo time (`5.40x` faster wall) and `16.1x` lower peak RSS vs `sklearn 1.8.0` HDBSCAN with `ARI=1.0000`, `AMI=1.0000`.
 - `umap-learn` was not installed in the scaling benchmark environment, so only `umap-hdbscan-fast` timings are reported above (`knn_ms + umap_ms`).
-- Dominant single-threaded bottlenecks at 16t (`N=10,000`): Prim's MST accounts for ~91% of HDBSCAN runtime (`1000 ms` of `1104 ms`), and the SGD negative-sampling `powf` loop accounts for ~97% of UMAP runtime (`3991 ms` of `4105 ms`).
+- Dominant single-threaded bottlenecks identified at 16t (`N=10,000`) in v0.1.0: Prim's MST (~91% of HDBSCAN runtime, `1000 ms` of `1104 ms`) and the SGD negative-sampling `powf` loop (~97% of UMAP runtime, `3991 ms` of `4105 ms`).
+
+## Tranche 3 Optimization
+
+Follow-up optimization targeting both v0.1.0 bottlenecks (same-machine alternating median of 3 runs, `x86_64` AVX2+FMA, synthetic 4-cluster Gaussian fixtures with 1% uniform outliers, `D=64`, `k=15`, `min_samples=5`, `min_cluster_size=10`, peak RSS via `/usr/bin/time -f MAXRSS_KB=%M`):
+
+- **HDBSCAN (`src/hdbscan.rs`):** Replaced single-threaded Prim's MST with parallel SoA chunks, persistent worker threads synchronized by a single double-buffered generation barrier per iteration, and exact `max(core_cur, core_j) >= best_w` distance skipping. Preserves exact `(weight, index)` tie-breaking (`mst_diff=0.00e+00`, bit-identical MST weight, `ARI=1.0000`, `AMI=1.0000`, `r=1.0000`).
+- **UMAP (`src/umap.rs`):** Replaced per-sample libm `powf(b)` with a 5 KB L1-resident `PowLut` (`exp_tbl[256]` + `man_tbl[1024]`, zero branches, zero divisions, max relative error `< 5e-4`) and parallelized SGD epochs across `--threads` using sound relaxed-`AtomicU32` Hogwild updates with one epoch barrier per epoch.
+
+```text
+Workload             Threads   Algo Base->Opt (ms)   Speedup   Wall Base->Opt (ms)   RSS (MB)    Parity
+-------------------------------------------------------------------------------------------------------
+N=5,000, D=64 (50 outliers)
+HDBSCAN                   1t     625.5 ->   568.5     1.10x      633.8 ->   575.8    5.0-> 5.0   ARI=1.0000 AMI=1.0000 r=1.0000 mst_diff=0.00e+00
+HDBSCAN                   8t     281.2 ->   105.7     2.66x      289.2 ->   112.9    5.0-> 5.0   ARI=1.0000 AMI=1.0000 r=1.0000 mst_diff=0.00e+00
+HDBSCAN                  16t     266.7 ->    74.6     3.58x      275.6 ->    82.5    5.0-> 5.0   ARI=1.0000 AMI=1.0000 r=1.0000 mst_diff=0.00e+00
+UMAP (knn+umap)           1t    2388.9 ->  1548.2     1.54x     2397.3 ->  1557.2    7.0-> 7.0   edges=62336 kp=0.0373->0.0388
+UMAP (umap_only)          1t    1956.3 ->  1126.1     1.74x          - ->       -            -   -
+UMAP (knn+umap)           8t    2006.3 ->   543.6     3.69x     2014.9 ->   554.2    6.0-> 6.0   edges=62336 kp=0.0373->0.0405
+UMAP (umap_only)          8t    1949.3 ->   485.7     4.01x          - ->       -            -   -
+UMAP (knn+umap)          16t    1992.5 ->   358.9     5.55x     2001.5 ->   368.4    6.0-> 6.0   edges=62336 kp=0.0373->0.0357
+UMAP (umap_only)         16t    1962.8 ->   325.4     6.03x          - ->       -            -   -
+
+N=10,000, D=64 (100 outliers)
+HDBSCAN                   1t    2468.7 ->  2158.2     1.14x     2481.3 ->  2170.5    8.6-> 8.6   ARI=1.0000 AMI=1.0000 r=1.0000 mst_diff=0.00e+00
+HDBSCAN                   8t    1114.9 ->   361.2     3.09x     1127.4 ->   374.5    8.6-> 8.6   ARI=1.0000 AMI=1.0000 r=1.0000 mst_diff=0.00e+00
+HDBSCAN                  16t    1047.5 ->   223.6     4.68x     1061.2 ->   237.1    8.6-> 8.6   ARI=1.0000 AMI=1.0000 r=1.0000 mst_diff=0.00e+00
+UMAP (knn+umap)           1t    5556.4 ->  3897.2     1.43x     5571.0 ->  3911.0   11.6->11.6   edges=127125 kp=0.0193->0.0207
+UMAP (umap_only)          1t    3942.9 ->  2274.2     1.73x          - ->       -            -   -
+UMAP (knn+umap)           8t    4153.5 ->  1220.8     3.40x     4167.4 ->  1234.8   10.6->10.6   edges=127125 kp=0.0193->0.0192
+UMAP (umap_only)          8t    3945.1 ->  1013.7     3.89x          - ->       -            -   -
+UMAP (knn+umap)          16t    4050.1 ->   688.3     5.88x     4064.4 ->   703.3   10.6->10.6   edges=127125 kp=0.0193->0.0177
+UMAP (umap_only)         16t    3943.8 ->   582.7     6.77x          - ->       -            -   -
+```
+
+`kp` denotes mean 15-NN overlap between the high-D input and 2D embedding across a deterministic 500-point sample. UMAP coordinate differences vs `793696c` are consistent with stochastic negative sampling and relaxed parallel Hogwild updates while preserving neighborhood overlap.

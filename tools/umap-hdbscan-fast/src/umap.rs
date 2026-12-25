@@ -1,4 +1,5 @@
 use crate::knn::KnnResult;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 const SMOOTH_K_TOLERANCE: f64 = 1e-5;
 const MIN_K_DIST_SCALE: f64 = 1e-3;
@@ -307,7 +308,94 @@ fn clip_grad(v: f32) -> f32 {
     v.clamp(-4.0, 4.0)
 }
 
-pub fn run_umap(knn: &KnnResult, seed: u64, epochs_opt: Option<usize>) -> UmapResult {
+/// L1-resident lookup table for exact-exponent `x.powf(b)` over all normal
+/// IEEE-754 `f32` values (`x = m * 2^e => 2^(b*e) * m^b`).
+/// 5 KB total (1 KB exponent table + 4 KB 10-bit mantissa table), zero
+/// branches, zero divisions, max relative error < 5e-4 on normal positive inputs.
+struct PowLut {
+    exp_tbl: [f32; 256],
+    man_tbl: [f32; 1024],
+}
+
+impl PowLut {
+    fn new(b: f32) -> Self {
+        let bf = b as f64;
+        let mut exp_tbl = [0.0f32; 256];
+        for (e, slot) in exp_tbl.iter_mut().enumerate() {
+            *slot = if e == 0 {
+                0.0
+            } else {
+                2.0f64.powf((e as i32 - 127) as f64 * bf) as f32
+            };
+        }
+        let mut man_tbl = [0.0f32; 1024];
+        for (i, slot) in man_tbl.iter_mut().enumerate() {
+            let m = 1.0 + (i as f64 + 0.5) / 1024.0;
+            *slot = m.powf(bf) as f32;
+        }
+        Self { exp_tbl, man_tbl }
+    }
+
+    #[inline(always)]
+    fn pow(&self, x: f32) -> f32 {
+        let bits = x.to_bits();
+        let e = ((bits >> 23) as usize) & 0xff;
+        let m = ((bits >> 13) as usize) & 0x3ff;
+        self.exp_tbl[e] * self.man_tbl[m]
+    }
+}
+
+#[inline]
+fn load_f32(a: &AtomicU32) -> f32 {
+    f32::from_bits(a.load(Ordering::Relaxed))
+}
+
+#[inline]
+fn store_f32(a: &AtomicU32, v: f32) {
+    a.store(v.to_bits(), Ordering::Relaxed);
+}
+
+struct EpochBarrier {
+    n_workers: usize,
+    arrived: AtomicUsize,
+    generation: AtomicUsize,
+}
+
+impl EpochBarrier {
+    fn new(n_workers: usize) -> Self {
+        Self {
+            n_workers,
+            arrived: AtomicUsize::new(0),
+            generation: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn wait(&self) {
+        let gen = self.generation.load(Ordering::Acquire);
+        if self.arrived.fetch_add(1, Ordering::AcqRel) + 1 == self.n_workers {
+            self.arrived.store(0, Ordering::Relaxed);
+            self.generation.fetch_add(1, Ordering::Release);
+            return;
+        }
+        let mut spins = 0u32;
+        while self.generation.load(Ordering::Acquire) == gen {
+            if spins < 256 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
+pub fn run_umap(
+    knn: &KnnResult,
+    seed: u64,
+    epochs_opt: Option<usize>,
+    threads: usize,
+) -> UmapResult {
     let graph = build_fuzzy_graph(knn);
     let n = graph.n;
     let epochs = epochs_opt.unwrap_or(if n <= 10_000 { 500 } else { 200 });
@@ -354,65 +442,202 @@ pub fn run_umap(knn: &KnnResult, seed: u64, epochs_opt: Option<usize>) -> UmapRe
 
     let a = DEFAULT_A as f32;
     let b = DEFAULT_B as f32;
-    let mut rng = SplitMix64::new(seed);
+    let pow_lut = PowLut::new(b);
+    let neg_2ab = -2.0 * a * b;
+    let two_b = 2.0 * b;
+    let inv_epochs = 1.0 / epochs as f32;
+    let n_workers = if threads <= 1 || n_edges < 4096 {
+        1
+    } else {
+        threads.min(n_edges.div_ceil(1024)).max(1)
+    };
 
-    for epoch in 0..epochs {
-        let alpha = 1.0 - (epoch as f32 / epochs as f32);
-        let ef = epoch as f32;
-        for (edge_idx, &(u, v, _)) in graph.edges.iter().enumerate() {
-            if epoch_of_next_sample[edge_idx] > ef {
-                continue;
-            }
-            let ui = u as usize;
-            let vi = v as usize;
+    if n_workers == 1 {
+        let mut rng = SplitMix64::new(seed);
+        for epoch in 0..epochs {
+            let alpha = 1.0 - (epoch as f32 * inv_epochs);
+            let ef = epoch as f32;
+            for (edge_idx, &(u, v, _)) in graph.edges.iter().enumerate() {
+                if epoch_of_next_sample[edge_idx] > ef {
+                    continue;
+                }
+                let ui = u as usize;
+                let vi = v as usize;
 
-            let dx = coords[ui][0] - coords[vi][0];
-            let dy = coords[ui][1] - coords[vi][1];
-            let dist_sq = dx * dx + dy * dy;
-            if dist_sq > 0.0 {
-                let db = dist_sq.powf(b);
-                let grad_coeff = (-2.0 * a * b * (db / dist_sq)) / (a * db + 1.0);
-                let gx = clip_grad(grad_coeff * dx) * alpha;
-                let gy = clip_grad(grad_coeff * dy) * alpha;
-                coords[ui][0] += gx;
-                coords[ui][1] += gy;
-                coords[vi][0] -= gx;
-                coords[vi][1] -= gy;
-            }
-            epoch_of_next_sample[edge_idx] += epochs_per_sample[edge_idx];
-
-            let n_neg = ((ef - epoch_of_next_neg_sample[edge_idx])
-                / epochs_per_neg_sample[edge_idx]) as isize;
-            if n_neg > 0 {
-                for _ in 0..n_neg {
-                    let ki = rng.next_usize(n);
-                    if ki == ui {
-                        continue;
-                    }
-                    let dx = coords[ui][0] - coords[ki][0];
-                    let dy = coords[ui][1] - coords[ki][1];
-                    let dist_sq = dx * dx + dy * dy;
-                    let grad_coeff = if dist_sq > 0.0 {
-                        (2.0 * b) / ((0.001 + dist_sq) * (a * dist_sq.powf(b) + 1.0))
-                    } else {
-                        0.0
-                    };
-                    let gx = if grad_coeff > 0.0 {
-                        clip_grad(grad_coeff * dx) * alpha
-                    } else {
-                        4.0 * alpha
-                    };
-                    let gy = if grad_coeff > 0.0 {
-                        clip_grad(grad_coeff * dy) * alpha
-                    } else {
-                        4.0 * alpha
-                    };
+                let dx = coords[ui][0] - coords[vi][0];
+                let dy = coords[ui][1] - coords[vi][1];
+                let dist_sq = dx * dx + dy * dy;
+                if dist_sq > 0.0 {
+                    let db = pow_lut.pow(dist_sq);
+                    let grad_coeff = (neg_2ab * (db / dist_sq)) / (a * db + 1.0);
+                    let gx = clip_grad(grad_coeff * dx) * alpha;
+                    let gy = clip_grad(grad_coeff * dy) * alpha;
                     coords[ui][0] += gx;
                     coords[ui][1] += gy;
+                    coords[vi][0] -= gx;
+                    coords[vi][1] -= gy;
                 }
-                epoch_of_next_neg_sample[edge_idx] +=
-                    n_neg as f32 * epochs_per_neg_sample[edge_idx];
+                epoch_of_next_sample[edge_idx] += epochs_per_sample[edge_idx];
+
+                let n_neg = ((ef - epoch_of_next_neg_sample[edge_idx])
+                    / epochs_per_neg_sample[edge_idx]) as isize;
+                if n_neg > 0 {
+                    for _ in 0..n_neg {
+                        let ki = rng.next_usize(n);
+                        if ki == ui {
+                            continue;
+                        }
+                        let dx = coords[ui][0] - coords[ki][0];
+                        let dy = coords[ui][1] - coords[ki][1];
+                        let dist_sq = dx * dx + dy * dy;
+                        let grad_coeff = if dist_sq > 0.0 {
+                            two_b / ((0.001 + dist_sq) * (a * pow_lut.pow(dist_sq) + 1.0))
+                        } else {
+                            0.0
+                        };
+                        let gx = if grad_coeff > 0.0 {
+                            clip_grad(grad_coeff * dx) * alpha
+                        } else {
+                            4.0 * alpha
+                        };
+                        let gy = if grad_coeff > 0.0 {
+                            clip_grad(grad_coeff * dy) * alpha
+                        } else {
+                            4.0 * alpha
+                        };
+                        coords[ui][0] += gx;
+                        coords[ui][1] += gy;
+                    }
+                    epoch_of_next_neg_sample[edge_idx] +=
+                        n_neg as f32 * epochs_per_neg_sample[edge_idx];
+                }
             }
+        }
+    } else {
+        // Store 2D coordinates as relaxed AtomicU32 bits for sound Hogwild SGD.
+        let atomic_coords: Vec<AtomicU32> = coords
+            .iter()
+            .flat_map(|c| [AtomicU32::new(c[0].to_bits()), AtomicU32::new(c[1].to_bits())])
+            .collect();
+        let barrier = EpochBarrier::new(n_workers);
+        let chunk_size = n_edges.div_ceil(n_workers);
+
+        let edges_ref = &graph.edges;
+        let eps_ref = &epochs_per_sample;
+        let neg_eps_ref = &epochs_per_neg_sample;
+        let acoords_ref = &atomic_coords;
+        let barrier_ref = &barrier;
+        let lut_ref = &pow_lut;
+
+        std::thread::scope(|s| {
+            let mut next_s_chunks: Vec<&mut [f32]> = Vec::with_capacity(n_workers);
+            let mut next_n_chunks: Vec<&mut [f32]> = Vec::with_capacity(n_workers);
+            let mut rem_s = epoch_of_next_sample.as_mut_slice();
+            let mut rem_n = epoch_of_next_neg_sample.as_mut_slice();
+            for _ in 0..n_workers {
+                let take = chunk_size.min(rem_s.len());
+                let (ls, rs) = rem_s.split_at_mut(take);
+                let (ln, rn) = rem_n.split_at_mut(take);
+                next_s_chunks.push(ls);
+                next_n_chunks.push(ln);
+                rem_s = rs;
+                rem_n = rn;
+            }
+
+            for (tid, (next_s, next_n)) in next_s_chunks
+                .into_iter()
+                .zip(next_n_chunks.into_iter())
+                .enumerate()
+            {
+                let start = tid * chunk_size;
+                let end = (start + next_s.len()).min(n_edges);
+                let edge_slice = &edges_ref[start..end];
+                let eps_slice = &eps_ref[start..end];
+                let neg_eps_slice = &neg_eps_ref[start..end];
+                let worker_seed = seed ^ ((tid as u64).wrapping_add(1)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+
+                s.spawn(move || {
+                    let mut rng = SplitMix64::new(worker_seed);
+                    for epoch in 0..epochs {
+                        let alpha = 1.0 - (epoch as f32 * inv_epochs);
+                        let ef = epoch as f32;
+                        for local_idx in 0..edge_slice.len() {
+                            if next_s[local_idx] > ef {
+                                continue;
+                            }
+                            let (u, v, _) = edge_slice[local_idx];
+                            let ui = u as usize * 2;
+                            let vi = v as usize * 2;
+
+                            let ux = load_f32(&acoords_ref[ui]);
+                            let uy = load_f32(&acoords_ref[ui + 1]);
+                            let vx = load_f32(&acoords_ref[vi]);
+                            let vy = load_f32(&acoords_ref[vi + 1]);
+                            let dx = ux - vx;
+                            let dy = uy - vy;
+                            let dist_sq = dx * dx + dy * dy;
+                            let mut cur_ux = ux;
+                            let mut cur_uy = uy;
+                            if dist_sq > 0.0 {
+                                let db = lut_ref.pow(dist_sq);
+                                let grad_coeff = (neg_2ab * (db / dist_sq)) / (a * db + 1.0);
+                                let gx = clip_grad(grad_coeff * dx) * alpha;
+                                let gy = clip_grad(grad_coeff * dy) * alpha;
+                                cur_ux += gx;
+                                cur_uy += gy;
+                                store_f32(&acoords_ref[vi], vx - gx);
+                                store_f32(&acoords_ref[vi + 1], vy - gy);
+                            }
+                            next_s[local_idx] += eps_slice[local_idx];
+
+                            let n_neg = ((ef - next_n[local_idx]) / neg_eps_slice[local_idx]) as isize;
+                            if n_neg > 0 {
+                                for _ in 0..n_neg {
+                                    let ki = rng.next_usize(n) * 2;
+                                    if ki == ui {
+                                        continue;
+                                    }
+                                    let kx = load_f32(&acoords_ref[ki]);
+                                    let ky = load_f32(&acoords_ref[ki + 1]);
+                                    let dx = cur_ux - kx;
+                                    let dy = cur_uy - ky;
+                                    let dist_sq = dx * dx + dy * dy;
+                                    let grad_coeff = if dist_sq > 0.0 {
+                                        two_b
+                                            / ((0.001 + dist_sq)
+                                                * (a * lut_ref.pow(dist_sq) + 1.0))
+                                    } else {
+                                        0.0
+                                    };
+                                    let gx = if grad_coeff > 0.0 {
+                                        clip_grad(grad_coeff * dx) * alpha
+                                    } else {
+                                        4.0 * alpha
+                                    };
+                                    let gy = if grad_coeff > 0.0 {
+                                        clip_grad(grad_coeff * dy) * alpha
+                                    } else {
+                                        4.0 * alpha
+                                    };
+                                    cur_ux += gx;
+                                    cur_uy += gy;
+                                }
+                                next_n[local_idx] += n_neg as f32 * neg_eps_slice[local_idx];
+                            }
+                            store_f32(&acoords_ref[ui], cur_ux);
+                            store_f32(&acoords_ref[ui + 1], cur_uy);
+                        }
+                        barrier_ref.wait();
+                    }
+                });
+            }
+        });
+
+        for i in 0..n {
+            coords[i] = [
+                load_f32(&atomic_coords[i * 2]),
+                load_f32(&atomic_coords[i * 2 + 1]),
+            ];
         }
     }
 
@@ -421,5 +646,28 @@ pub fn run_umap(knn: &KnnResult, seed: u64, epochs_opt: Option<usize>) -> UmapRe
         n_edges,
         epochs,
         coords,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pow_lut_accuracy() {
+        let b = DEFAULT_B as f32;
+        let lut = PowLut::new(b);
+        let mut max_rel = 0.0f32;
+        let mut x = 1e-6f32;
+        while x <= 1e4f32 {
+            let exact = x.powf(b);
+            let approx = lut.pow(x);
+            let rel = ((approx - exact) / exact).abs();
+            if rel > max_rel {
+                max_rel = rel;
+            }
+            x *= 1.03;
+        }
+        assert!(max_rel < 1e-3, "max_rel={max_rel}");
     }
 }

@@ -2,6 +2,7 @@ use crate::knn::exact_knn;
 use crate::metric::MetricSpace;
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 
 #[derive(Clone, Debug)]
 pub struct HdbscanResult {
@@ -87,50 +88,320 @@ fn cmp_f64_idx(w1: f64, i1: usize, w2: f64, i2: usize) -> Ordering {
     a.total_cmp(&b).then_with(|| i1.cmp(&i2))
 }
 
-fn prim_mst(space: &MetricSpace, core: &[f64]) -> (Vec<MstEdge>, f64) {
-    let n = space.rows;
-    let mut active: Vec<usize> = (1..n).collect();
-    let mut best_weight = vec![f64::INFINITY; n];
-    let mut best_parent = vec![0u32; n];
-    let mut edges = Vec::with_capacity(n.saturating_sub(1));
-    let mut total_weight = 0.0f64;
+#[repr(align(64))]
+struct PrimSlot {
+    weight_bits: AtomicU64,
+    node: AtomicUsize,
+    parent: AtomicU32,
+}
 
-    let mut current = 0usize;
+impl PrimSlot {
+    fn new() -> Self {
+        Self {
+            weight_bits: AtomicU64::new(f64::INFINITY.to_bits()),
+            node: AtomicUsize::new(usize::MAX),
+            parent: AtomicU32::new(0),
+        }
+    }
+}
 
-    while !active.is_empty() {
-        let mut next_pos = 0usize;
-        let mut next_node = usize::MAX;
-        let mut next_w = f64::INFINITY;
-        let core_cur = core[current];
-        for (pos, &j) in active.iter().enumerate() {
-            let d = space.distance(current, j) as f64;
-            let c = core_cur.max(core[j]);
-            let mrd = if d > c { d } else { c };
-            if mrd < best_weight[j] {
-                best_weight[j] = mrd;
-                best_parent[j] = current as u32;
-            }
-            let cand = best_weight[j];
-            if next_node == usize::MAX
-                || cmp_f64_idx(cand, j, next_w, next_node) == Ordering::Less
-            {
-                next_w = cand;
-                next_node = j;
-                next_pos = pos;
+struct PrimBarrier {
+    n_workers: usize,
+    arrived: AtomicUsize,
+    generation: AtomicUsize,
+}
+
+impl PrimBarrier {
+    fn new(n_workers: usize) -> Self {
+        Self {
+            n_workers,
+            arrived: AtomicUsize::new(0),
+            generation: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn wait(&self) {
+        let gen = self.generation.load(AtomicOrdering::Acquire);
+        if self.arrived.fetch_add(1, AtomicOrdering::AcqRel) + 1 == self.n_workers {
+            self.arrived.store(0, AtomicOrdering::Relaxed);
+            self.generation.fetch_add(1, AtomicOrdering::Release);
+            return;
+        }
+        let mut spins = 0u32;
+        while self.generation.load(AtomicOrdering::Acquire) == gen {
+            if spins < 256 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                std::thread::yield_now();
             }
         }
-        active.swap_remove(next_pos);
-        let u = best_parent[next_node];
-        let v = next_node as u32;
-        let (lo, hi) = if u < v { (u, v) } else { (v, u) };
-        edges.push(MstEdge {
-            u: lo,
-            v: hi,
-            weight: next_w,
-        });
-        total_weight += next_w;
-        current = next_node;
     }
+}
+
+#[inline]
+fn update_active_chunk(
+    space: &MetricSpace,
+    current: usize,
+    core_cur: f64,
+    nodes: &[usize],
+    cores: &[f64],
+    best_w: &mut [f64],
+    best_p: &mut [u32],
+) -> (f64, usize, usize) {
+    let mut next_pos = 0usize;
+    let mut next_node = usize::MAX;
+    let mut next_w = f64::INFINITY;
+    let cur_u32 = current as u32;
+    for pos in 0..nodes.len() {
+        let j = nodes[pos];
+        let bw = best_w[pos];
+        let c = core_cur.max(cores[pos]);
+        // Exact lower bound: if max(core_cur, core_j) >= best_w, distance cannot improve best_w.
+        let cand = if c < bw {
+            let d = space.distance(current, j) as f64;
+            let mrd = if d > c { d } else { c };
+            if mrd < bw {
+                best_w[pos] = mrd;
+                best_p[pos] = cur_u32;
+                mrd
+            } else {
+                bw
+            }
+        } else {
+            bw
+        };
+        if next_node == usize::MAX || cmp_f64_idx(cand, j, next_w, next_node) == Ordering::Less {
+            next_w = cand;
+            next_node = j;
+            next_pos = pos;
+        }
+    }
+    (next_w, next_node, next_pos)
+}
+
+fn prim_mst(space: &MetricSpace, core: &[f64], threads: usize) -> (Vec<MstEdge>, f64) {
+    let n = space.rows;
+    if n <= 1 {
+        return (Vec::new(), 0.0);
+    }
+
+    let n_workers = if threads <= 1 || n < 512 {
+        1
+    } else {
+        threads.min(n.div_ceil(128)).max(1)
+    };
+
+    if n_workers == 1 {
+        let active_len = n - 1;
+        let mut active_node: Vec<usize> = (1..n).collect();
+        let mut active_core: Vec<f64> = core[1..n].to_vec();
+        let mut active_best_w = vec![f64::INFINITY; active_len];
+        let mut active_best_p = vec![0u32; active_len];
+        let mut edges = Vec::with_capacity(active_len);
+        let mut total_weight = 0.0f64;
+        let mut current = 0usize;
+
+        while !active_node.is_empty() {
+            let (next_w, next_node, next_pos) = update_active_chunk(
+                space,
+                current,
+                core[current],
+                &active_node,
+                &active_core,
+                &mut active_best_w,
+                &mut active_best_p,
+            );
+            let u = active_best_p[next_pos];
+            let v = next_node as u32;
+            let (lo, hi) = if u < v { (u, v) } else { (v, u) };
+            edges.push(MstEdge {
+                u: lo,
+                v: hi,
+                weight: next_w,
+            });
+            total_weight += next_w;
+            active_node.swap_remove(next_pos);
+            active_core.swap_remove(next_pos);
+            active_best_w.swap_remove(next_pos);
+            active_best_p.swap_remove(next_pos);
+            current = next_node;
+        }
+
+        return (edges, total_weight);
+    }
+
+    let total_active = n - 1;
+    let chunk_size = total_active.div_ceil(n_workers);
+    let buf0: Vec<PrimSlot> = (0..n_workers).map(|_| PrimSlot::new()).collect();
+    let buf1: Vec<PrimSlot> = (0..n_workers).map(|_| PrimSlot::new()).collect();
+    let slots = [buf0, buf1];
+    let barrier = PrimBarrier::new(n_workers);
+
+    let mut edges = Vec::with_capacity(total_active);
+    let mut total_weight = 0.0f64;
+    let slots_ref = &slots;
+    let barrier_ref = &barrier;
+
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(n_workers - 1);
+        for tid in 1..n_workers {
+            let start = 1 + tid * chunk_size;
+            let end = (start + chunk_size).min(n);
+            handles.push(s.spawn(move || {
+                let mut nodes: Vec<usize> = (start..end).collect();
+                let mut cores: Vec<f64> = if start < end {
+                    core[start..end].to_vec()
+                } else {
+                    Vec::new()
+                };
+                let mut best_w = vec![f64::INFINITY; nodes.len()];
+                let mut best_p = vec![0u32; nodes.len()];
+                let mut current = 0usize;
+
+                for step in 0..total_active {
+                    let cur_buf = &slots_ref[step & 1];
+                    let (local_w, local_node, local_pos) = if nodes.is_empty() {
+                        (f64::INFINITY, usize::MAX, 0)
+                    } else {
+                        update_active_chunk(
+                            space,
+                            current,
+                            core[current],
+                            &nodes,
+                            &cores,
+                            &mut best_w,
+                            &mut best_p,
+                        )
+                    };
+                    let local_parent = if local_node == usize::MAX {
+                        0
+                    } else {
+                        best_p[local_pos]
+                    };
+                    cur_buf[tid]
+                        .weight_bits
+                        .store(local_w.to_bits(), AtomicOrdering::Relaxed);
+                    cur_buf[tid]
+                        .node
+                        .store(local_node, AtomicOrdering::Relaxed);
+                    cur_buf[tid]
+                        .parent
+                        .store(local_parent, AtomicOrdering::Relaxed);
+
+                    barrier_ref.wait();
+
+                    let mut g_node = usize::MAX;
+                    let mut g_w = f64::INFINITY;
+                    let mut winner = 0usize;
+                    for (t, slot) in cur_buf.iter().enumerate() {
+                        let nd = slot.node.load(AtomicOrdering::Relaxed);
+                        if nd == usize::MAX {
+                            continue;
+                        }
+                        let w = f64::from_bits(slot.weight_bits.load(AtomicOrdering::Relaxed));
+                        if g_node == usize::MAX || cmp_f64_idx(w, nd, g_w, g_node) == Ordering::Less
+                        {
+                            g_w = w;
+                            g_node = nd;
+                            winner = t;
+                        }
+                    }
+
+                    if winner == tid {
+                        nodes.swap_remove(local_pos);
+                        cores.swap_remove(local_pos);
+                        best_w.swap_remove(local_pos);
+                        best_p.swap_remove(local_pos);
+                    }
+                    current = g_node;
+                }
+            }));
+        }
+
+        // Thread 0 participates and records MST edges in exact global order.
+        let start = 1usize;
+        let end = (start + chunk_size).min(n);
+        let mut nodes: Vec<usize> = (start..end).collect();
+        let mut cores: Vec<f64> = if start < end {
+            core[start..end].to_vec()
+        } else {
+            Vec::new()
+        };
+        let mut best_w = vec![f64::INFINITY; nodes.len()];
+        let mut best_p = vec![0u32; nodes.len()];
+        let mut current = 0usize;
+
+        for step in 0..total_active {
+            let cur_buf = &slots_ref[step & 1];
+            let (local_w, local_node, local_pos) = if nodes.is_empty() {
+                (f64::INFINITY, usize::MAX, 0)
+            } else {
+                update_active_chunk(
+                    space,
+                    current,
+                    core[current],
+                    &nodes,
+                    &cores,
+                    &mut best_w,
+                    &mut best_p,
+                )
+            };
+            let local_parent = if local_node == usize::MAX {
+                0
+            } else {
+                best_p[local_pos]
+            };
+            cur_buf[0]
+                .weight_bits
+                .store(local_w.to_bits(), AtomicOrdering::Relaxed);
+            cur_buf[0].node.store(local_node, AtomicOrdering::Relaxed);
+            cur_buf[0]
+                .parent
+                .store(local_parent, AtomicOrdering::Relaxed);
+
+            barrier_ref.wait();
+
+            let mut g_node = usize::MAX;
+            let mut g_w = f64::INFINITY;
+            let mut g_parent = 0u32;
+            let mut winner = 0usize;
+            for (t, slot) in cur_buf.iter().enumerate() {
+                let nd = slot.node.load(AtomicOrdering::Relaxed);
+                if nd == usize::MAX {
+                    continue;
+                }
+                let w = f64::from_bits(slot.weight_bits.load(AtomicOrdering::Relaxed));
+                if g_node == usize::MAX || cmp_f64_idx(w, nd, g_w, g_node) == Ordering::Less {
+                    g_w = w;
+                    g_node = nd;
+                    g_parent = slot.parent.load(AtomicOrdering::Relaxed);
+                    winner = t;
+                }
+            }
+
+            if winner == 0 {
+                nodes.swap_remove(local_pos);
+                cores.swap_remove(local_pos);
+                best_w.swap_remove(local_pos);
+                best_p.swap_remove(local_pos);
+            }
+            let v = g_node as u32;
+            let (lo, hi) = if g_parent < v { (g_parent, v) } else { (v, g_parent) };
+            edges.push(MstEdge {
+                u: lo,
+                v: hi,
+                weight: g_w,
+            });
+            total_weight += g_w;
+            current = g_node;
+        }
+
+        for h in handles {
+            let _ = h.join();
+        }
+    });
 
     (edges, total_weight)
 }
@@ -428,7 +699,7 @@ pub fn run_hdbscan(
         .map(|i| knn.row_distances(i)[k_core - 1] as f64)
         .collect();
 
-    let (mut mst_edges, mst_total_weight) = prim_mst(space, &core_distances);
+    let (mut mst_edges, mst_total_weight) = prim_mst(space, &core_distances, threads);
     let linkage = build_single_linkage(n, &mut mst_edges);
     let (condensed, n_condensed) = condense_tree(&linkage, n, min_cluster_size);
     let (labels, probabilities, n_clusters) = extract_eom(&condensed, n, n_condensed);

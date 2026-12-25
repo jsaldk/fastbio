@@ -297,7 +297,7 @@ fn run() -> Result<(), String> {
             let knn = exact_knn(&space, cli.k, cli.threads)?;
             let knn_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let t1 = Instant::now();
-            let res = run_umap(&knn, cli.seed, cli.n_epochs);
+            let res = run_umap(&knn, cli.seed, cli.n_epochs, cli.threads);
             let umap_ms = t1.elapsed().as_secs_f64() * 1000.0;
             let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
             if cli.json {
@@ -509,13 +509,40 @@ mod tests {
         let space = MetricSpace::new(&mat, Metric::Euclidean);
         let k1 = exact_knn(&space, 6, 1).unwrap();
         let k8 = exact_knn(&space, 6, 8).unwrap();
-        let u1 = run_umap(&k1, 42, Some(100));
-        let u8 = run_umap(&k8, 42, Some(100));
+        let u1 = run_umap(&k1, 42, Some(100), 1);
+        let u8 = run_umap(&k8, 42, Some(100), 1);
         assert_eq!(u1.n_edges, u8.n_edges);
         for i in 0..mat.rows {
             assert!(u1.coords[i][0].is_finite() && u1.coords[i][1].is_finite());
             assert_eq!(u1.coords[i][0].to_bits(), u8.coords[i][0].to_bits());
             assert_eq!(u1.coords[i][1].to_bits(), u8.coords[i][1].to_bits());
         }
+    }
+
+    #[test]
+    fn hdbscan_parallel_prim_exact_match() {
+        let n = 600usize;
+        let d = 8usize;
+        let mut data = Vec::with_capacity(n * d);
+        let mut s = 0x1234_5678_9abc_def0u64;
+        for i in 0..n {
+            let center = (i % 3) as f32 * 8.0;
+            for j in 0..d {
+                s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = s;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^= z >> 31;
+                let u = ((z >> 40) as f32) * (1.0 / (1u64 << 24) as f32) - 0.5;
+                data.push((if j == 0 { center } else { 0.0 }) + u);
+            }
+        }
+        let mat = Matrix::from_vec(n, d, data).unwrap();
+        let space = MetricSpace::new(&mat, Metric::Euclidean);
+        let r1 = run_hdbscan(&space, 5, 10, 1).unwrap();
+        let r4 = run_hdbscan(&space, 5, 10, 4).unwrap();
+        assert_eq!(r1.mst_total_weight.to_bits(), r4.mst_total_weight.to_bits());
+        assert_eq!(r1.labels, r4.labels);
+        assert_eq!(r1.probabilities, r4.probabilities);
     }
 }
