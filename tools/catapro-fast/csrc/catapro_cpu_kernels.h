@@ -13,8 +13,10 @@ extern "C" {
 #define CATAPRO_CPU_AVX512_BF16 (1u << 2)
 #define CATAPRO_CPU_AMX_BF16    (1u << 3)
 #define CATAPRO_CPU_OPENBLAS    (1u << 4)
+#define CATAPRO_CPU_F16C        (1u << 5)
 
-/* Detect CPU ISA capabilities, enable AMX tile state if present, and dlopen OpenBLAS if present. */
+/* Detect CPU ISA capabilities, enable AMX tile state if present, and dlopen OpenBLAS if present.
+ * Thread-safe (pthread_once + atomic publish). */
 uint32_t catapro_cpu_init(void);
 
 /* Row-major FP32 GEMM: C[M, N] = A[M, K] @ B[N, K]^T (uses OpenBLAS if available, else SIMD) */
@@ -25,8 +27,24 @@ void catapro_cpu_sgemm_nt(
     float *C, int ldc
 );
 
+/* Row-major FP32 GEMM: C[M, N] = A[M, K] @ B[K, N] (uses OpenBLAS if available, else SIMD) */
+void catapro_cpu_sgemm_nn(
+    int M, int N, int K,
+    const float *A, int lda,
+    const float *B, int ldb,
+    float *C, int ldc
+);
+
 /* Row-major FP32 GEMM without OpenBLAS (built-in AVX-512F -> AVX2 -> scalar) */
 void catapro_cpu_sgemm_nt_simd(
+    int M, int N, int K,
+    const float *A, int lda,
+    const float *B, int ldb,
+    float *C, int ldc
+);
+
+/* Row-major FP32 GEMM without OpenBLAS: C[M, N] = A[M, K] @ B[K, N] */
+void catapro_cpu_sgemm_nn_simd(
     int M, int N, int K,
     const float *A, int lda,
     const float *B, int ldb,
@@ -89,6 +107,25 @@ void catapro_cpu_avx2_sgemm_nt(
     const float *B, int ldb,
     float *C, int ldc
 );
+
+void catapro_cpu_avx512f_sgemm_nn(
+    int M, int N, int K,
+    const float *A, int lda,
+    const float *B, int ldb,
+    float *C, int ldc
+);
+
+void catapro_cpu_avx2_sgemm_nn(
+    int M, int N, int K,
+    const float *A, int lda,
+    const float *B, int ldb,
+    float *C, int ldc
+);
+
+void catapro_cpu_avx512f_f16_to_f32(const uint16_t *src, float *dst, size_t n);
+void catapro_cpu_avx2_f16_to_f32(const uint16_t *src, float *dst, size_t n);
+void catapro_cpu_avx512f_relu_f32(float *x, size_t n);
+void catapro_cpu_avx2_relu_f32(float *x, size_t n);
 
 /* Gated GELU (new/tanh): out[t, j] = gelu_new(in[t, j]) * in[t, d_ff + j] for j in 0..d_ff */
 void catapro_cpu_gated_gelu_f32(int M, int d_ff, const float *in_2d, float *out);

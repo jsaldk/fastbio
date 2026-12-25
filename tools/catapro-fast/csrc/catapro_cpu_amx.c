@@ -78,8 +78,8 @@ void catapro_cpu_amx_gemm_bf16(
                 _tile_stored(3, tmp11, 64);
 
                 for (int r = 0; r < 16; ++r) {
-                    __m512 v0 = _mm512_load_ps(tmp00 + r * 16);
-                    __m512 v1 = _mm512_load_ps(tmp01 + r * 16);
+                    __m512 v0 = _mm512_loadu_ps(tmp00 + r * 16);
+                    __m512 v1 = _mm512_loadu_ps(tmp01 + r * 16);
                     if (act_mode == CATAPRO_ACT_RELU) {
                         v0 = _mm512_max_ps(v0, zero);
                         v1 = _mm512_max_ps(v1, zero);
@@ -95,8 +95,8 @@ void catapro_cpu_amx_gemm_bf16(
                     }
                 }
                 for (int r = 0; r < 16; ++r) {
-                    __m512 v0 = _mm512_load_ps(tmp10 + r * 16);
-                    __m512 v1 = _mm512_load_ps(tmp11 + r * 16);
+                    __m512 v0 = _mm512_loadu_ps(tmp10 + r * 16);
+                    __m512 v1 = _mm512_loadu_ps(tmp11 + r * 16);
                     if (act_mode == CATAPRO_ACT_RELU) {
                         v0 = _mm512_max_ps(v0, zero);
                         v1 = _mm512_max_ps(v1, zero);

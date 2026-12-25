@@ -31,6 +31,7 @@ pub enum PrecisionPref {
     Fp32,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum T5Backend {
     Cuda(CudaT5Engine),
     Cpu(CpuT5Engine),
@@ -89,6 +90,7 @@ impl T5Backend {
     }
 
     /// Encode tokenized sequences. Automatically falls back to BF16/FP32 on CUDA if FP16 ever overflows.
+    #[allow(clippy::type_complexity)]
     pub fn encode_batch(
         &mut self,
         weights: &T5Weights,
@@ -153,6 +155,7 @@ pub struct PredictStats {
 }
 
 impl CataproPipeline {
+    #[allow(clippy::too_many_arguments)]
     pub fn load(
         weights_dir: Option<&Path>,
         prott5_path: Option<&Path>,
@@ -355,6 +358,8 @@ pub struct CataproHandle {
     pipe: CataproPipeline,
 }
 
+/// # Safety
+/// `weights_dir` must be either null or a valid NUL-terminated UTF-8 C string.
 #[no_mangle]
 pub unsafe extern "C" fn catapro_fast_create(
     weights_dir: *const c_char,
@@ -396,6 +401,9 @@ pub unsafe extern "C" fn catapro_fast_create(
     }
 }
 
+/// # Safety
+/// `handle` must be either null or a pointer previously returned by `catapro_fast_create`
+/// that has not yet been destroyed.
 #[no_mangle]
 pub unsafe extern "C" fn catapro_fast_destroy(handle: *mut CataproHandle) {
     if !handle.is_null() {
@@ -403,6 +411,9 @@ pub unsafe extern "C" fn catapro_fast_destroy(handle: *mut CataproHandle) {
     }
 }
 
+/// # Safety
+/// `handle` must be valid, `sequences`/`smiles` must point to `n_pairs` valid NUL-terminated
+/// UTF-8 C strings, and non-null output pointers must have room for `n_pairs` `f32` values.
 #[no_mangle]
 pub unsafe extern "C" fn catapro_fast_predict_pairs(
     handle: *mut CataproHandle,

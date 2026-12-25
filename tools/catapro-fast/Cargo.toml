@@ -1,6 +1,6 @@
 [package]
 name = "catapro-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Pure Rust + C + CUDA ProtT5-XL-U50 + MolT5-base + 10-fold CataPro enzyme kinetics engine"
 license = "MIT"

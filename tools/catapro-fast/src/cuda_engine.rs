@@ -261,6 +261,7 @@ impl CudaT5Engine {
 
     /// Encode arbitrary number of tokenized sequences via length-sorted VarLen micro-batching.
     /// Restores exact original sequence ordering. Returns (mean_embs [N * d_model], opt per-seq Vec<Vec<f32>>).
+    #[allow(clippy::type_complexity)]
     pub fn encode_batch(
         &mut self,
         seqs: &[Vec<i32>],

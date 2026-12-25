@@ -190,6 +190,20 @@ impl T5Weights {
     pub fn final_ln(&self) -> &[f32] {
         self.slice_f32(self.final_ln_off, self.cfg.d_model)
     }
+
+    /// Release resident page-cache pages for a byte range once copied into owned buffers.
+    /// File-backed read-only pages will transparently re-fault from disk if accessed again.
+    pub fn release_range(&self, start_off: usize, end_off: usize) {
+        let page_mask = !4095usize;
+        let start = (start_off + 4095) & page_mask;
+        let end = end_off & page_mask;
+        if end > start {
+            unsafe {
+                let ptr = self.mmap.as_ptr().add(start) as *mut libc::c_void;
+                let _ = libc::madvise(ptr, end - start, libc::MADV_DONTNEED);
+            }
+        }
+    }
 }
 
 pub struct CataproHeads {
@@ -219,7 +233,7 @@ impl CataproHeads {
         if file_len < 64 {
             bail!("{} is too small to be a CPHD file", path.display());
         }
-        let mut words = vec![0u32; (file_len + 3) / 4];
+        let mut words = vec![0u32; file_len.div_ceil(4)];
         let byte_slice: &mut [u8] = bytemuck::cast_slice_mut(&mut words);
         file.read_exact(&mut byte_slice[..file_len])?;
         let buf = &byte_slice[..file_len];

@@ -20,13 +20,14 @@ fn main() {
         .flag_if_supported("-fno-math-errno")
         .compile("catapro_cpu_base");
 
-    // 2. Isolated AVX2+FMA FP32 kernels (runtime CPUID gated)
+    // 2. Isolated AVX2+FMA+F16C FP32 kernels (runtime CPUID gated)
     cc::Build::new()
         .file("csrc/catapro_cpu_avx2.c")
         .include("csrc")
         .opt_level(3)
         .flag("-mavx2")
         .flag("-mfma")
+        .flag("-mf16c")
         .flag_if_supported("-fno-math-errno")
         .compile("catapro_cpu_avx2");
 

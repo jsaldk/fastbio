@@ -3,6 +3,7 @@
 
 #include <dlfcn.h>
 #include <math.h>
+#include <pthread.h>
 #include <string.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -29,6 +30,7 @@ typedef void (*fn_openblas_set_num_threads_t)(int num_threads);
 
 static uint32_t g_cpu_caps = 0;
 static int g_cpu_inited = 0;
+static pthread_once_t g_cpu_once = PTHREAD_ONCE_INIT;
 static fn_cblas_sgemm_t g_cblas_sgemm = NULL;
 
 static inline uint16_t f32_to_bf16_rne(float v) {
@@ -68,15 +70,15 @@ static inline float f16_bits_to_f32(uint16_t h) {
     return out;
 }
 
-uint32_t catapro_cpu_init(void) {
-    if (g_cpu_inited) {
-        return g_cpu_caps;
-    }
+static void catapro_cpu_init_once(void) {
     uint32_t caps = 0;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     __builtin_cpu_init();
     if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) {
         caps |= CATAPRO_CPU_AVX2;
+    }
+    if (__builtin_cpu_supports("f16c")) {
+        caps |= CATAPRO_CPU_F16C;
     }
     if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("fma")) {
         caps |= CATAPRO_CPU_AVX512F;
@@ -111,9 +113,15 @@ uint32_t catapro_cpu_init(void) {
         }
     }
 
-    g_cpu_caps = caps;
-    g_cpu_inited = 1;
-    return caps;
+    __atomic_store_n(&g_cpu_caps, caps, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_cpu_inited, 1, __ATOMIC_RELEASE);
+}
+
+uint32_t catapro_cpu_init(void) {
+    if (!__atomic_load_n(&g_cpu_inited, __ATOMIC_ACQUIRE)) {
+        pthread_once(&g_cpu_once, catapro_cpu_init_once);
+    }
+    return __atomic_load_n(&g_cpu_caps, __ATOMIC_ACQUIRE);
 }
 
 static void scalar_sgemm_nt(
@@ -136,19 +144,55 @@ static void scalar_sgemm_nt(
     }
 }
 
+static void scalar_sgemm_nn(
+    int M, int N, int K,
+    const float *A, int lda,
+    const float *B, int ldb,
+    float *C, int ldc
+) {
+    for (int m = 0; m < M; ++m) {
+        const float *am = A + (size_t)m * lda;
+        float *cm = C + (size_t)m * ldc;
+        for (int n = 0; n < N; ++n) cm[n] = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            float av = am[k];
+            const float *bk = B + (size_t)k * ldb;
+            for (int n = 0; n < N; ++n) {
+                cm[n] += av * bk[n];
+            }
+        }
+    }
+}
+
 void catapro_cpu_sgemm_nt_simd(
     int M, int N, int K,
     const float *A, int lda,
     const float *B, int ldb,
     float *C, int ldc
 ) {
-    if (!g_cpu_inited) catapro_cpu_init();
-    if (g_cpu_caps & CATAPRO_CPU_AVX512F) {
+    uint32_t caps = catapro_cpu_init();
+    if (caps & CATAPRO_CPU_AVX512F) {
         catapro_cpu_avx512f_sgemm_nt(M, N, K, A, lda, B, ldb, C, ldc);
-    } else if (g_cpu_caps & CATAPRO_CPU_AVX2) {
+    } else if (caps & CATAPRO_CPU_AVX2) {
         catapro_cpu_avx2_sgemm_nt(M, N, K, A, lda, B, ldb, C, ldc);
     } else {
         scalar_sgemm_nt(M, N, K, A, lda, B, ldb, C, ldc);
+    }
+}
+
+void catapro_cpu_sgemm_nn_simd(
+    int M, int N, int K,
+    const float *A, int lda,
+    const float *B, int ldb,
+    float *C, int ldc
+) {
+    uint32_t caps = catapro_cpu_init();
+    if (caps & CATAPRO_CPU_AVX512F) {
+        catapro_cpu_avx512f_sgemm_nn(M, N, K, A, lda, B, ldb, C, ldc);
+    } else if (caps & CATAPRO_CPU_AVX2) {
+        catapro_cpu_avx2_sgemm_nn(M, N, K, A, lda, B, ldb, C, ldc);
+    } else {
+        scalar_sgemm_nn(M, N, K, A, lda, B, ldb, C, ldc);
     }
 }
 
@@ -158,7 +202,7 @@ void catapro_cpu_sgemm_nt(
     const float *B, int ldb,
     float *C, int ldc
 ) {
-    if (!g_cpu_inited) catapro_cpu_init();
+    catapro_cpu_init();
     if (g_cblas_sgemm) {
         g_cblas_sgemm(
             CP_CBLAS_ROW_MAJOR, CP_CBLAS_NO_TRANS, CP_CBLAS_TRANS,
@@ -169,6 +213,25 @@ void catapro_cpu_sgemm_nt(
         return;
     }
     catapro_cpu_sgemm_nt_simd(M, N, K, A, lda, B, ldb, C, ldc);
+}
+
+void catapro_cpu_sgemm_nn(
+    int M, int N, int K,
+    const float *A, int lda,
+    const float *B, int ldb,
+    float *C, int ldc
+) {
+    catapro_cpu_init();
+    if (g_cblas_sgemm) {
+        g_cblas_sgemm(
+            CP_CBLAS_ROW_MAJOR, CP_CBLAS_NO_TRANS, CP_CBLAS_NO_TRANS,
+            M, N, K,
+            1.0f, A, lda, B, ldb,
+            0.0f, C, ldc
+        );
+        return;
+    }
+    catapro_cpu_sgemm_nn_simd(M, N, K, A, lda, B, ldb, C, ldc);
 }
 
 void catapro_cpu_rmsnorm_f32(
@@ -199,6 +262,15 @@ void catapro_cpu_f32_to_bf16(const float *src, uint16_t *dst, size_t n) {
 }
 
 void catapro_cpu_f16_to_f32(const uint16_t *src, float *dst, size_t n) {
+    uint32_t caps = catapro_cpu_init();
+    if (caps & CATAPRO_CPU_AVX512F) {
+        catapro_cpu_avx512f_f16_to_f32(src, dst, n);
+        return;
+    }
+    if ((caps & CATAPRO_CPU_AVX2) && (caps & CATAPRO_CPU_F16C)) {
+        catapro_cpu_avx2_f16_to_f32(src, dst, n);
+        return;
+    }
     for (size_t i = 0; i < n; ++i) {
         dst[i] = f16_bits_to_f32(src[i]);
     }
@@ -263,6 +335,15 @@ void catapro_cpu_gated_gelu_f32(int M, int d_ff, const float *in_2d, float *out)
 }
 
 void catapro_cpu_relu_f32(float *x, size_t n) {
+    uint32_t caps = catapro_cpu_init();
+    if (caps & CATAPRO_CPU_AVX512F) {
+        catapro_cpu_avx512f_relu_f32(x, n);
+        return;
+    }
+    if (caps & CATAPRO_CPU_AVX2) {
+        catapro_cpu_avx2_relu_f32(x, n);
+        return;
+    }
     for (size_t i = 0; i < n; ++i) {
         if (x[i] < 0.0f) x[i] = 0.0f;
     }

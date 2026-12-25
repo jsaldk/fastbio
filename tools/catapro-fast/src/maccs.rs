@@ -66,7 +66,7 @@ fn default_implicit_h(z: u8, aromatic: bool, bond_order_sum_x2: u32, deg: usize)
             _ => 0,
         };
     }
-    let val = (bond_order_sum_x2 + 1) / 2;
+    let val = bond_order_sum_x2.div_ceil(2);
     let target = match z {
         5 => 3,
         6 => 4,
@@ -595,6 +595,7 @@ enum APred {
     Z(u8),
     Q,          // [!#6;!#1]
     QH,         // [!#6;!#1;!H0]
+    #[allow(clippy::upper_case_acronyms)]
     QHR,        // [!#6;!#1;!H0;R]
     QR,         // [!#6;R] (also covers [!C;!c;R] since H is folded)
     Ring,       // [R]
@@ -712,6 +713,7 @@ fn count_matches(mol: &Mol, q: &Query<'_>, limit: usize) -> usize {
     let mut used = vec![false; mn];
     let mut unique_sets: Vec<Vec<usize>> = Vec::new();
 
+    #[allow(clippy::too_many_arguments)]
     fn bt(
         depth: usize,
         qn: usize,
@@ -792,6 +794,7 @@ fn has_ring_of_size(mol: &Mol, rlen: usize, need_hetero: bool, min_rings: usize,
     let mut path = Vec::with_capacity(rlen);
     let mut in_path = vec![false; na];
 
+    #[allow(clippy::too_many_arguments)]
     fn dfs(
         start: usize,
         cur: usize,

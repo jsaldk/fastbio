@@ -201,6 +201,7 @@ fn test_prott5_and_catapro_sample5_cpu_fp32() {
     let pair_p_idx = [0usize, 0, 0, 1, 2];
     let preds = eval_catapro_heads(&heads, &prot_embs, 3, &sbt_feats, 5, &pair_p_idx, &pair_s_idx);
 
+    #[allow(clippy::excessive_precision)]
     let ref_vals: [[f32; 3]; 5] = [
         [0.47882241, 0.08610322, 0.44202083],
         [0.19406702, 0.37375277, 0.39876699],

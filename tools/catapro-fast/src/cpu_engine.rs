@@ -8,6 +8,7 @@ pub const CPU_CAP_AVX512F: u32 = 1 << 1;
 pub const CPU_CAP_AVX512_BF16: u32 = 1 << 2;
 pub const CPU_CAP_AMX_BF16: u32 = 1 << 3;
 pub const CPU_CAP_OPENBLAS: u32 = 1 << 4;
+pub const CPU_CAP_F16C: u32 = 1 << 5;
 
 const ACT_NONE: i32 = 0;
 const ACT_RELU: i32 = 1;
@@ -20,7 +21,19 @@ extern "C" {
         b: *const f32, ldb: i32,
         c: *mut f32, ldc: i32,
     );
+    fn catapro_cpu_sgemm_nn(
+        m: i32, n: i32, k: i32,
+        a: *const f32, lda: i32,
+        b: *const f32, ldb: i32,
+        c: *mut f32, ldc: i32,
+    );
     fn catapro_cpu_sgemm_nt_simd(
+        m: i32, n: i32, k: i32,
+        a: *const f32, lda: i32,
+        b: *const f32, ldb: i32,
+        c: *mut f32, ldc: i32,
+    );
+    fn catapro_cpu_sgemm_nn_simd(
         m: i32, n: i32, k: i32,
         a: *const f32, lda: i32,
         b: *const f32, ldb: i32,
@@ -85,6 +98,7 @@ pub fn format_cpu_caps(caps: u32) -> String {
     if caps & CPU_CAP_AVX512_BF16 != 0 { parts.push("AVX-512-BF16"); }
     if caps & CPU_CAP_AVX512F != 0 { parts.push("AVX-512F"); }
     if caps & CPU_CAP_AVX2 != 0 { parts.push("AVX2+FMA"); }
+    if caps & CPU_CAP_F16C != 0 { parts.push("F16C"); }
     if caps & CPU_CAP_OPENBLAS != 0 { parts.push("OpenBLAS(dlopen)"); }
     if parts.is_empty() { parts.push("scalar"); }
     parts.join(", ")
@@ -209,7 +223,7 @@ impl CpuT5Engine {
         let hd = cfg.num_heads * cfg.d_kv;
         // BF16 VNNI packing requires N % 32 == 0 and K % 32 == 0 (true for ProtT5 & MolT5)
         if matches!(backend, CpuBackend::AmxBf16 | CpuBackend::Avx512Bf16)
-            && (cfg.d_model % 32 != 0 || hd % 32 != 0 || cfg.d_ff % 32 != 0)
+            && (!cfg.d_model.is_multiple_of(32) || !hd.is_multiple_of(32) || !cfg.d_ff.is_multiple_of(32))
         {
             backend = select_cpu_backend(true, no_openblas);
         }
@@ -233,11 +247,12 @@ impl CpuT5Engine {
         let wi_rows = if cfg.ffn_type == 1 { 2 * cfg.d_ff } else { cfg.d_ff };
         let use_bf16 = matches!(backend, CpuBackend::AmxBf16 | CpuBackend::Avx512Bf16);
 
+        let elem_bytes = if cfg.weight_dtype == 1 { 2 } else { 4 };
         let layers: Vec<LayerWeightsCpu> = (0..cfg.num_layers)
             .into_par_iter()
             .map(|li| {
                 let lo = &weights.layers[li];
-                if use_bf16 {
+                let layer_w = if use_bf16 {
                     LayerWeightsCpu::Bf16 {
                         qkv: pack_matrix_bf16(weights, lo.qkv, 3 * hd, cfg.d_model),
                         o_proj: pack_matrix_bf16(weights, lo.o_proj, cfg.d_model, hd),
@@ -251,7 +266,9 @@ impl CpuT5Engine {
                         wi: load_matrix_f32(weights, lo.wi, wi_rows * cfg.d_model),
                         wo: load_matrix_f32(weights, lo.wo, cfg.d_model * cfg.d_ff),
                     }
-                }
+                };
+                weights.release_range(lo.attn_ln, lo.wo + cfg.d_model * cfg.d_ff * elem_bytes);
+                layer_w
             })
             .collect();
 
@@ -275,6 +292,7 @@ impl CpuT5Engine {
     }
 
     /// Parallel tiled BF16 GEMM: C[M, N] = A_bf16[M_pad, K] @ B_packed^T
+    #[allow(clippy::too_many_arguments)]
     fn gemm_bf16_par(
         &self,
         m_real: usize,
@@ -291,16 +309,16 @@ impl CpuT5Engine {
         let k_blocks = k / 32;
         let b_panel_stride = k_blocks * 512;
         let strip_n = if n >= 4096 { 256 } else if n >= 1024 { 64 } else { 32 };
-        let n_strips = (n + strip_n - 1) / strip_n;
+        let n_strips = n.div_ceil(strip_n);
 
         // Also tile M when N is small (like wo: N=1024) and M is large
         let m_chunk = if is_amx {
-            if n_strips < 16 && m_pad >= 64 { ((m_pad / 32 + 3) / 4).max(1) * 32 } else { m_pad }
+            if n_strips < 16 && m_pad >= 64 { (m_pad / 32).div_ceil(4).max(1) * 32 } else { m_pad }
         } else {
-            if n_strips < 16 && m_real >= 32 { ((m_real + 3) / 4).max(1) } else { m_real }
+            if n_strips < 16 && m_real >= 32 { m_real.div_ceil(4).max(1) } else { m_real }
         };
         let m_eff = if is_amx { m_pad } else { m_real };
-        let m_tiles = (m_eff + m_chunk - 1) / m_chunk;
+        let m_tiles = m_eff.div_ceil(m_chunk);
         let total_tasks = m_tiles * n_strips;
 
         let a_ptr = SendPtr(a_bf16.as_ptr());
@@ -343,12 +361,13 @@ impl CpuT5Engine {
     }
 
     /// Parallel tiled FP32 GEMM: C[M, N] = A[M, K] @ B[N, K]^T
+    /// Deterministic L2-friendly tiling independent of thread count (guarantees 1t == 8t == 16t byte-exact parity).
     fn gemm_fp32_par(&self, m: usize, n: usize, k: usize, a: &[f32], b: &[f32], c: &mut [f32]) {
         let use_blas = self.backend == CpuBackend::OpenBlasFp32;
-        let strip_n = if n >= 4096 { 256 } else if n >= 1024 { 64 } else { 64 };
-        let n_strips = (n + strip_n - 1) / strip_n;
-        let m_chunk = if n_strips < 16 && m >= 32 { ((m + 3) / 4).max(1) } else { m };
-        let m_tiles = (m + m_chunk - 1) / m_chunk;
+        let strip_n = if n >= 4096 { 256 } else { 64 };
+        let n_strips = n.div_ceil(strip_n);
+        let m_chunk = if n_strips < 16 && m >= 32 { m.div_ceil(4).max(1) } else { m };
+        let m_tiles = m.div_ceil(m_chunk);
         let total_tasks = m_tiles * n_strips;
 
         let a_ptr = SendPtr(a.as_ptr());
@@ -434,8 +453,15 @@ impl CpuT5Engine {
             Vec::new()
         };
         let mut ffn_act_bf16 = if use_bf16 { vec![0u16; m_pad * d_ff] } else { Vec::new() };
+        let mut ffn_gelu_tmp_f32 = if use_bf16 && self.ffn_type == 1 {
+            vec![0.0f32; m_pad * d_ff]
+        } else {
+            Vec::new()
+        };
 
         let use_blas = self.backend == CpuBackend::OpenBlasFp32;
+        let qkv_stride = (3 * hd) as i32;
+        let attn_stride = hd as i32;
 
         for li in 0..self.num_layers {
             // 1. Attention RMSNorm
@@ -459,90 +485,96 @@ impl CpuT5Engine {
             }
 
             // 3. VarLen Multi-Head T5 Self-Attention parallel over (seq_id, head)
+            // Zero-copy strided Q/K/V GEMMs with per-worker reused scores buffer (no per-task heap churn).
             let qkv_ptr = SendPtr(qkv.as_ptr());
             let attn_ptr = SendMutPtr(attn_out.as_mut_ptr());
             let n_tasks = n_seqs * h_cnt;
-            (0..n_tasks).into_par_iter().for_each(|task| {
-                let s = task / h_cnt;
-                let h = task % h_cnt;
-                let s0 = cu[s];
-                let slen = cu[s + 1] - s0;
-                if slen == 0 { return; }
+            let rel_bias_hb = &self.rel_bias_hb;
+            let rel_lut = &self.rel_lut;
+            (0..n_tasks).into_par_iter().for_each_init(
+                Vec::<f32>::new,
+                |scores, task| {
+                    let s = task / h_cnt;
+                    let h = task % h_cnt;
+                    let s0 = cu[s];
+                    let slen = cu[s + 1] - s0;
+                    if slen == 0 { return; }
 
-                let mut q_h = vec![0.0f32; slen * d_kv];
-                let mut k_h = vec![0.0f32; slen * d_kv];
-                let mut v_h = vec![0.0f32; slen * d_kv];
-                let h_off = h * d_kv;
-                for i in 0..slen {
-                    let base = (s0 + i) * 3 * hd;
+                    let need = slen * slen;
+                    if scores.len() < need {
+                        scores.resize(need, 0.0f32);
+                    }
+                    let h_off = h * d_kv;
+                    let q_base = s0 * 3 * hd + h_off;
+                    let k_base = q_base + hd;
+                    let v_base = q_base + 2 * hd;
+                    let out_base = s0 * hd + h_off;
+
+                    // Scores[slen, slen] = Q_h @ K_h^T (NO 1/sqrt(d_kv) in T5!)
                     unsafe {
-                        std::ptr::copy_nonoverlapping(qkv_ptr.get().add(base + h_off), q_h.as_mut_ptr().add(i * d_kv), d_kv);
-                        std::ptr::copy_nonoverlapping(qkv_ptr.get().add(base + hd + h_off), k_h.as_mut_ptr().add(i * d_kv), d_kv);
-                        std::ptr::copy_nonoverlapping(qkv_ptr.get().add(base + 2 * hd + h_off), v_h.as_mut_ptr().add(i * d_kv), d_kv);
+                        let qp = qkv_ptr.get().add(q_base);
+                        let kp = qkv_ptr.get().add(k_base);
+                        if use_blas {
+                            catapro_cpu_sgemm_nt(
+                                slen as i32, slen as i32, d_kv as i32,
+                                qp, qkv_stride, kp, qkv_stride,
+                                scores.as_mut_ptr(), slen as i32,
+                            );
+                        } else {
+                            catapro_cpu_sgemm_nt_simd(
+                                slen as i32, slen as i32, d_kv as i32,
+                                qp, qkv_stride, kp, qkv_stride,
+                                scores.as_mut_ptr(), slen as i32,
+                            );
+                        }
                     }
-                }
 
-                // Scores[slen, slen] = Q_h @ K_h^T (NO 1/sqrt(d_kv) in T5!)
-                let mut scores = vec![0.0f32; slen * slen];
-                unsafe {
-                    if use_blas {
-                        catapro_cpu_sgemm_nt(slen as i32, slen as i32, d_kv as i32, q_h.as_ptr(), d_kv as i32, k_h.as_ptr(), d_kv as i32, scores.as_mut_ptr(), slen as i32);
-                    } else {
-                        catapro_cpu_sgemm_nt_simd(slen as i32, slen as i32, d_kv as i32, q_h.as_ptr(), d_kv as i32, k_h.as_ptr(), d_kv as i32, scores.as_mut_ptr(), slen as i32);
+                    // Add T5 relative position bias & row softmax
+                    let bias_h = &rel_bias_hb[h * 32..(h + 1) * 32];
+                    for i in 0..slen {
+                        let row = &mut scores[i * slen..(i + 1) * slen];
+                        let mut rmax = f32::NEG_INFINITY;
+                        for (j, cell) in row.iter_mut().enumerate() {
+                            let rel = ((j as i32) - (i as i32)).clamp(-128, 128);
+                            let bkt = rel_lut[(rel + 128) as usize] as usize;
+                            let v = *cell + bias_h[bkt];
+                            *cell = v;
+                            if v > rmax { rmax = v; }
+                        }
+                        let mut rsum = 0.0f32;
+                        for v in row.iter_mut() {
+                            let e = (*v - rmax).exp();
+                            *v = e;
+                            rsum += e;
+                        }
+                        let inv = 1.0f32 / rsum;
+                        for v in row.iter_mut() {
+                            *v *= inv;
+                        }
                     }
-                }
 
-                // Add T5 relative position bias & row softmax
-                let bias_h = &self.rel_bias_hb[h * 32..(h + 1) * 32];
-                for i in 0..slen {
-                    let row = &mut scores[i * slen..(i + 1) * slen];
-                    let mut rmax = f32::NEG_INFINITY;
-                    for j in 0..slen {
-                        let rel = ((j as i32) - (i as i32)).clamp(-128, 128);
-                        let bkt = self.rel_lut[(rel + 128) as usize] as usize;
-                        let v = row[j] + bias_h[bkt];
-                        row[j] = v;
-                        if v > rmax { rmax = v; }
-                    }
-                    let mut rsum = 0.0f32;
-                    for v in row.iter_mut() {
-                        let e = (*v - rmax).exp();
-                        *v = e;
-                        rsum += e;
-                    }
-                    let inv = 1.0f32 / rsum;
-                    for v in row.iter_mut() {
-                        *v *= inv;
-                    }
-                }
-
-                // Transpose V_h [slen, d_kv] -> V_t [d_kv, slen] so O = P @ V_t^T uses sgemm_nt!
-                let mut v_t = vec![0.0f32; d_kv * slen];
-                for j in 0..slen {
-                    let vj = &v_h[j * d_kv..(j + 1) * d_kv];
-                    for d in 0..d_kv {
-                        v_t[d * slen + j] = vj[d];
-                    }
-                }
-                let mut out_h = vec![0.0f32; slen * d_kv];
-                unsafe {
-                    if use_blas {
-                        catapro_cpu_sgemm_nt(slen as i32, d_kv as i32, slen as i32, scores.as_ptr(), slen as i32, v_t.as_ptr(), slen as i32, out_h.as_mut_ptr(), d_kv as i32);
-                    } else {
-                        catapro_cpu_sgemm_nt_simd(slen as i32, d_kv as i32, slen as i32, scores.as_ptr(), slen as i32, v_t.as_ptr(), slen as i32, out_h.as_mut_ptr(), d_kv as i32);
-                    }
-                }
-
-                for i in 0..slen {
+                    // O_h[slen, d_kv] = P[slen, slen] @ V_h[slen, d_kv] directly (no V transpose, no output copy!)
                     unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            out_h.as_ptr().add(i * d_kv),
-                            attn_ptr.get().add((s0 + i) * hd + h_off),
-                            d_kv,
-                        );
+                        let vp = qkv_ptr.get().add(v_base);
+                        let op = attn_ptr.get().add(out_base);
+                        if use_blas {
+                            catapro_cpu_sgemm_nn(
+                                slen as i32, d_kv as i32, slen as i32,
+                                scores.as_ptr(), slen as i32,
+                                vp, qkv_stride,
+                                op, attn_stride,
+                            );
+                        } else {
+                            catapro_cpu_sgemm_nn_simd(
+                                slen as i32, d_kv as i32, slen as i32,
+                                scores.as_ptr(), slen as i32,
+                                vp, qkv_stride,
+                                op, attn_stride,
+                            );
+                        }
                     }
-                }
-            });
+                },
+            );
 
             // 4. O projection -> delta + residual add
             match &self.layers[li] {
@@ -578,14 +610,13 @@ impl CpuT5Engine {
                         self.gemm_bf16_par(total_tok, m_pad, d_ff, d_model, &norm_bf16, wi, None, Some(&mut ffn_act_bf16), ACT_RELU);
                     } else {
                         self.gemm_bf16_par(total_tok, m_pad, 2 * d_ff, d_model, &norm_bf16, wi, Some(&mut ffn_mid_f32), None, ACT_NONE);
-                        let mut tmp = vec![0.0f32; m_pad * d_ff];
-                        tmp[..total_tok * d_ff]
+                        ffn_gelu_tmp_f32[..total_tok * d_ff]
                             .par_chunks_mut(d_ff)
                             .zip(ffn_mid_f32[..total_tok * 2 * d_ff].par_chunks(2 * d_ff))
                             .for_each(|(o, inp)| unsafe {
                                 catapro_cpu_gated_gelu_f32(1, d_ff as i32, inp.as_ptr(), o.as_mut_ptr());
                             });
-                        unsafe { catapro_cpu_f32_to_bf16(tmp.as_ptr(), ffn_act_bf16.as_mut_ptr(), m_pad * d_ff) };
+                        unsafe { catapro_cpu_f32_to_bf16(ffn_gelu_tmp_f32.as_ptr(), ffn_act_bf16.as_mut_ptr(), m_pad * d_ff) };
                     }
                     self.gemm_bf16_par(total_tok, m_pad, d_model, d_ff, &ffn_act_bf16, wo, Some(&mut delta), None, ACT_NONE);
                 }
@@ -632,15 +663,28 @@ impl CpuT5Engine {
             let s1 = cu[s + 1];
             let len = (s1 - s0).saturating_sub(1).max(1);
             let inv = 1.0f64 / (len as f64);
-            let mut acc = vec![0.0f64; d_model];
-            for t in s0..s0 + len {
-                let row = &h_final[t * d_model..(t + 1) * d_model];
-                for j in 0..d_model {
-                    acc[j] += row[j] as f64;
+            if d_model <= 1024 {
+                let mut acc = [0.0f64; 1024];
+                for t in s0..s0 + len {
+                    let row = &h_final[t * d_model..(t + 1) * d_model];
+                    for j in 0..d_model {
+                        acc[j] += row[j] as f64;
+                    }
                 }
-            }
-            for j in 0..d_model {
-                dst[j] = (acc[j] * inv) as f32;
+                for j in 0..d_model {
+                    dst[j] = (acc[j] * inv) as f32;
+                }
+            } else {
+                let mut acc = vec![0.0f64; d_model];
+                for t in s0..s0 + len {
+                    let row = &h_final[t * d_model..(t + 1) * d_model];
+                    for j in 0..d_model {
+                        acc[j] += row[j] as f64;
+                    }
+                }
+                for j in 0..d_model {
+                    dst[j] = (acc[j] * inv) as f32;
+                }
             }
         });
 
@@ -687,7 +731,7 @@ pub fn eval_catapro_heads(
     // Parallel N-strip GEMM for unique proteins: [n_prot, 1024] @ [12800, 1024]^T
     {
         let strip = 256usize;
-        let n_strips = (total_h + strip - 1) / strip;
+        let n_strips = total_h.div_ceil(strip);
         let a_ptr = SendPtr(uniq_prot_embs.as_ptr());
         let b_ptr = SendPtr(w_prot.as_ptr());
         let c_ptr = SendMutPtr(p_proj.as_mut_ptr());
@@ -707,7 +751,7 @@ pub fn eval_catapro_heads(
     // Parallel N-strip GEMM for unique substrates: [n_sbt, 935] @ [12800, 935]^T
     {
         let strip = 256usize;
-        let n_strips = (total_h + strip - 1) / strip;
+        let n_strips = total_h.div_ceil(strip);
         let a_ptr = SendPtr(uniq_sbt_feats.as_ptr());
         let b_ptr = SendPtr(w_sbt.as_ptr());
         let c_ptr = SendMutPtr(s_proj.as_mut_ptr());
