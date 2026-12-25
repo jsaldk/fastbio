@@ -4,7 +4,7 @@ mod fasta;
 mod manifest;
 mod sha256;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -548,7 +548,7 @@ fn execute_run(cfg: &RunConfig) -> Result<bool, String> {
     // Preserve first-seen batch order. Group once for all members so even a
     // warm cache needs just one key calculation and file read per unique input.
     let mut groups: Vec<Vec<usize>> = Vec::new();
-    let mut by_digest = BTreeMap::new();
+    let mut by_digest = HashMap::with_capacity(seqs.len());
     for seq in &seqs {
         let group = *by_digest.entry(seq.sha256.as_str()).or_insert_with(|| {
             groups.push(Vec::new());
@@ -579,20 +579,28 @@ fn execute_run(cfg: &RunConfig) -> Result<bool, String> {
                 if let Some(hits) = cache.get(&key) {
                     member_stats[m_idx].cache_hits += indices.len();
                     member_stats[m_idx].match_count += hits.len() * indices.len();
-                    for &index in indices {
+                    let mut emit = |index: usize, hit: MatchHit| {
                         let record = &seqs[index];
+                        rows.push(OutputRow {
+                            seq_idx: index,
+                            member_idx: m_idx,
+                            seq_id: record.id.clone(),
+                            seq_sha256: record.sha256.clone(),
+                            seq_len: record.seq.len(),
+                            member_name: member.name.clone(),
+                            db_version: member.db_version.clone(),
+                            hit,
+                        });
+                    };
+                    // Move the original hits for the first record. Only duplicate
+                    // IDs need copies. The final row sort restores input order.
+                    for &index in &indices[1..] {
                         for hit in &hits {
-                            rows.push(OutputRow {
-                                seq_idx: index,
-                                member_idx: m_idx,
-                                seq_id: record.id.clone(),
-                                seq_sha256: record.sha256.clone(),
-                                seq_len: record.seq.len(),
-                                member_name: member.name.clone(),
-                                db_version: member.db_version.clone(),
-                                hit: hit.clone(),
-                            });
+                            emit(index, hit.clone());
                         }
+                    }
+                    for hit in hits {
+                        emit(indices[0], hit);
                     }
                     continue;
                 }
