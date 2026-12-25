@@ -183,6 +183,7 @@ impl AlignmentInput {
                     if *threads > 1 && chunk.len() >= 256 * 1024 {
                         let slices = split_newline_chunks(chunk, (*threads * 2).min(64));
                         let hdr_ref = &*header;
+                        #[allow(clippy::type_complexity)]
                         let parts: io::Result<Vec<(Vec<u8>, Vec<(usize, usize)>)>> = slices
                             .par_iter()
                             .map(|&sub| parse_sam_chunk(sub, hdr_ref))
@@ -270,6 +271,7 @@ impl AlignmentInput {
                 if *threads > 1 && chunk.len() >= 256 * 1024 {
                     let slices = split_newline_chunks(chunk, (*threads * 2).min(64));
                     let hdr_ref = &*header;
+                    #[allow(clippy::type_complexity)]
                     let parts: io::Result<Vec<(Vec<u8>, Vec<(usize, usize)>)>> = slices
                         .par_iter()
                         .map(|&sub| parse_sam_chunk(sub, hdr_ref))
@@ -297,7 +299,7 @@ pub fn split_newline_chunks(buf: &[u8], n_parts: usize) -> Vec<&[u8]> {
     if buf.is_empty() || n_parts <= 1 {
         return vec![buf];
     }
-    let step = (buf.len() + n_parts - 1) / n_parts;
+    let step = buf.len().div_ceil(n_parts);
     let mut out = Vec::with_capacity(n_parts);
     let mut cur = 0;
     while cur < buf.len() {
@@ -318,6 +320,7 @@ pub fn split_newline_chunks(buf: &[u8], n_parts: usize) -> Vec<&[u8]> {
     out
 }
 
+#[allow(clippy::type_complexity)]
 fn parse_sam_chunk(
     chunk: &[u8],
     hdr: &BamHeader,
@@ -411,11 +414,9 @@ impl AlignmentOutput {
     pub fn write_record(&mut self, raw: &[u8]) -> io::Result<()> {
         match self {
             AlignmentOutput::Bam { writer, bai_path } => {
-                let beg_uoff = writer.current_uncompressed_offset();
-                let bsize = raw.len() as u32;
-                writer.write_all_bytes(&bsize.to_le_bytes())?;
-                writer.write_all_bytes(raw)?;
                 if bai_path.is_some() {
+                    let beg_uoff = writer.current_uncompressed_offset();
+                    writer.write_bam_record(raw)?;
                     let end_uoff = writer.current_uncompressed_offset();
                     let rec = BamRecRef::from_validated(raw);
                     writer.note_bai_record(
@@ -426,6 +427,8 @@ impl AlignmentOutput {
                         beg_uoff,
                         end_uoff,
                     );
+                } else {
+                    writer.write_bam_record(raw)?;
                 }
                 Ok(())
             }
@@ -437,6 +440,21 @@ impl AlignmentOutput {
                 line_buf.clear();
                 format_bam_to_sam(BamRecRef::from_validated(raw), header, line_buf);
                 writer.write_all(line_buf)
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_bam_without_index(&self) -> bool {
+        matches!(self, AlignmentOutput::Bam { bai_path: None, .. })
+    }
+
+    #[inline]
+    pub fn write_raw_bam_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
+        match self {
+            AlignmentOutput::Bam { writer, .. } => writer.write_all_bytes(bytes),
+            AlignmentOutput::Sam { .. } => {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "not BAM output"))
             }
         }
     }

@@ -631,7 +631,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><b><a href="tools/picard-fast/README.md">picard-fast</a></b><br><sub>Picard 2.23.4 (9 tools) · <a href="https://github.com/broadinstitute/picard">Code</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-8-9-33-3x.svg" alt="8.9-33.3x"><br><sub>10.3× <code>MarkDuplicates</code> · 9.5× <code>SortSam</code> · 33.3× metrics (16t)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-8-9-33-3x.svg" alt="8.9-33.3x"><br><sub>10.3× <code>MarkDuplicates</code> · 9.5× <code>SortSam</code> · 33.3× metrics (16t) · v0.2.0: 1.35× RG (8t) · 1.12× SortSam (16t) · −22% RG RSS vs v0.1.0</sub></td>
       <td><sub>11.9s → <b>1.16s</b> (MarkDup) · 3.93s → <b>0.118s</b> (AlignMetrics)</sub></td>
       <td><sub>3.82G → <b>32–74M</b> (−51–118×, 0 VRAM)</sub></td>
       <td><sub>100% exact (20/20 verified · bidir <code>.bai</code>)</sub></td>

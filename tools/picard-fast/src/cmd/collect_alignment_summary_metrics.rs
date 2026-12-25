@@ -395,8 +395,7 @@ fn is_noise_read(rec: BamRecRef<'_>) -> bool {
     let packed = rec.seq_packed();
     let mut a_or_n = 0usize;
     let pairs = l_seq >> 1;
-    for i in 0..pairs {
-        let b = packed[i];
+    for &b in packed.iter().take(pairs) {
         let hi = b >> 4;
         let lo = b & 0x0F;
         if hi == 1 || hi == 15 {
@@ -431,7 +430,7 @@ fn is_chimeric(rec: BamRecRef<'_>, max_insert_size: i32, exp: ExpectedOrients) -
     let mate_rev = (flag & BAM_FMREVERSE) != 0;
     if is_rev == mate_rev {
         !exp.tandem
-    } else if (tlen > 0) == !is_rev {
+    } else if (tlen > 0) != is_rev {
         !exp.fr
     } else {
         !exp.rf

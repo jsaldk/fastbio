@@ -126,28 +126,52 @@ pub fn run(raw_args: &[String]) -> io::Result<()> {
         create_index,
     )?;
 
+    let bulk_bam = out.is_bam_without_index();
     if global.threads > 1 {
         input.for_each_batch(|slab, spans| {
             let chunk_size = (spans.len() / (global.threads * 2)).max(512);
-            let parts: Vec<(Vec<u8>, Vec<(usize, usize)>)> = spans
-                .par_chunks(chunk_size)
-                .map(|chunk| {
-                    let mut out_slab = Vec::with_capacity(chunk.len() * 256);
-                    let mut out_spans = Vec::with_capacity(chunk.len());
-                    let mut tmp = Vec::with_capacity(512);
-                    for &(s, e) in chunk {
-                        let rec = BamRecRef::from_validated(&slab[s..e]);
-                        rewrite_rg_record(rec, rgid_bytes, &mut tmp);
-                        let p = out_slab.len();
-                        out_slab.extend_from_slice(&tmp);
-                        out_spans.push((p, out_slab.len()));
+            if bulk_bam {
+                let parts: Vec<Vec<u8>> = spans
+                    .par_chunks(chunk_size)
+                    .map(|chunk| {
+                        let mut out_slab = Vec::with_capacity(chunk.len() * 260);
+                        for &(s, e) in chunk {
+                            let rec = BamRecRef::from_validated(&slab[s..e]);
+                            let hdr_pos = out_slab.len();
+                            out_slab.extend_from_slice(&[0u8; 4]);
+                            rewrite_rg_record_append(rec, rgid_bytes, &mut out_slab);
+                            let rec_len = (out_slab.len() - hdr_pos - 4) as u32;
+                            out_slab[hdr_pos..hdr_pos + 4]
+                                .copy_from_slice(&rec_len.to_le_bytes());
+                        }
+                        out_slab
+                    })
+                    .collect();
+                for ps in parts {
+                    if !ps.is_empty() {
+                        out.write_raw_bam_bytes(&ps)?;
                     }
-                    (out_slab, out_spans)
-                })
-                .collect();
-            for (ps, psp) in parts {
-                for (s, e) in psp {
-                    out.write_record(&ps[s..e])?;
+                }
+            } else {
+                #[allow(clippy::type_complexity)]
+                let parts: Vec<(Vec<u8>, Vec<(usize, usize)>)> = spans
+                    .par_chunks(chunk_size)
+                    .map(|chunk| {
+                        let mut out_slab = Vec::with_capacity(chunk.len() * 256);
+                        let mut out_spans = Vec::with_capacity(chunk.len());
+                        for &(s, e) in chunk {
+                            let rec = BamRecRef::from_validated(&slab[s..e]);
+                            let p = out_slab.len();
+                            rewrite_rg_record_append(rec, rgid_bytes, &mut out_slab);
+                            out_spans.push((p, out_slab.len()));
+                        }
+                        (out_slab, out_spans)
+                    })
+                    .collect();
+                for (ps, psp) in parts {
+                    for (s, e) in psp {
+                        out.write_record(&ps[s..e])?;
+                    }
                 }
             }
             Ok(())
@@ -155,7 +179,8 @@ pub fn run(raw_args: &[String]) -> io::Result<()> {
     } else {
         let mut tmp = Vec::with_capacity(512);
         input.for_each_record(|rec| {
-            rewrite_rg_record(rec, rgid_bytes, &mut tmp);
+            tmp.clear();
+            rewrite_rg_record_append(rec, rgid_bytes, &mut tmp);
             out.write_record(&tmp)
         })?;
     }
@@ -166,6 +191,11 @@ pub fn run(raw_args: &[String]) -> io::Result<()> {
 #[inline]
 fn rewrite_rg_record(rec: BamRecRef<'_>, rgid: &[u8], out: &mut Vec<u8>) {
     out.clear();
+    rewrite_rg_record_append(rec, rgid, out);
+}
+
+#[inline]
+fn rewrite_rg_record_append(rec: BamRecRef<'_>, rgid: &[u8], out: &mut Vec<u8>) {
     let aux_off = rec.aux_offset();
     out.extend_from_slice(&rec.raw[..aux_off]);
     copy_aux_filtering(&rec.raw[aux_off..], &[*b"RG"], out);

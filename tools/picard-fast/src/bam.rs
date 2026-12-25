@@ -596,7 +596,7 @@ impl<'a> BamRecRef<'a> {
 #[inline]
 pub fn aux_value_end(aux: &[u8], start: usize, vtype: u8) -> Option<usize> {
     match vtype {
-        b'A' | b'c' | b'C' => (start + 1 <= aux.len()).then_some(start + 1),
+        b'A' | b'c' | b'C' => (start < aux.len()).then_some(start + 1),
         b's' | b'S' => (start + 2 <= aux.len()).then_some(start + 2),
         b'i' | b'I' | b'f' => (start + 4 <= aux.len()).then_some(start + 4),
         b'Z' | b'H' => match memchr::memchr(0, &aux[start..]) {
@@ -747,7 +747,7 @@ pub fn reg2bin(beg: i32, mut end: i32) -> u16 {
         return (((1 << 6) - 1) / 7 + (beg >> 23)) as u16;
     }
     if (beg >> 26) == (end >> 26) {
-        return (((1 << 3) - 1) / 7 + (beg >> 26)) as u16;
+        return (1 + (beg >> 26)) as u16;
     }
     0
 }
@@ -1197,6 +1197,7 @@ impl BamReader {
     /// Zero-copy parallel-ready batch: decompresses directly into internal reusable `batch.slab`,
     /// preserving any partial trailing record from the previous batch, and returns `(&[u8], &[(usize, usize)])`
     /// of ALL complete validated records in the batch with ZERO record copying!
+    #[allow(clippy::type_complexity)]
     pub fn next_zero_copy_batch<'a>(
         &'a mut self,
         spans: &'a mut Vec<(usize, usize)>,

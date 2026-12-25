@@ -15,7 +15,7 @@ use std::process;
 
 use cli::is_jvm_flag;
 
-const VERSION: &str = "0.1.0";
+const VERSION: &str = "0.2.0";
 const PICARD_COMPAT_VERSION: &str = "2.23.4";
 
 fn print_usage() {

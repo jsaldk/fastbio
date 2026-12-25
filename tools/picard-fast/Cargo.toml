@@ -1,6 +1,6 @@
 [package]
 name = "picard-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Clean-room Rust + C11 SIMD multi-threaded drop-in accelerated replacement for Picard 2.23.4"

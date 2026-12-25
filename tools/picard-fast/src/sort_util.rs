@@ -350,7 +350,7 @@ where
     let mut heap: BinaryHeap<HeapItem> = BinaryHeap::with_capacity(paths.len());
 
     for (idx, p) in paths.iter().enumerate() {
-        let mut r = BufReader::with_capacity(256 * 1024, File::open(p)?);
+        let mut r = BufReader::with_capacity(1024 * 1024, File::open(p)?);
         let mut buf = Vec::new();
         if read_spill_record(&mut r, &mut buf)? {
             heap.push(HeapItem {

@@ -22,7 +22,7 @@ pub fn backend_name() -> &'static str {
 
 #[inline]
 pub fn decode_seq(packed: &[u8], l_seq: usize, out: &mut [u8]) {
-    debug_assert!(packed.len() >= (l_seq + 1) / 2);
+    debug_assert!(packed.len() >= l_seq.div_ceil(2));
     debug_assert!(out.len() >= l_seq);
     if l_seq == 0 {
         return;
@@ -34,7 +34,7 @@ pub fn decode_seq(packed: &[u8], l_seq: usize, out: &mut [u8]) {
 
 #[inline]
 pub fn decode_seq_revcomp(packed: &[u8], l_seq: usize, out: &mut [u8]) {
-    debug_assert!(packed.len() >= (l_seq + 1) / 2);
+    debug_assert!(packed.len() >= l_seq.div_ceil(2));
     debug_assert!(out.len() >= l_seq);
     if l_seq == 0 {
         return;
@@ -47,7 +47,7 @@ pub fn decode_seq_revcomp(packed: &[u8], l_seq: usize, out: &mut [u8]) {
 #[inline]
 pub fn encode_seq(ascii: &[u8], packed: &mut [u8]) {
     let l_seq = ascii.len();
-    debug_assert!(packed.len() >= (l_seq + 1) / 2);
+    debug_assert!(packed.len() >= l_seq.div_ceil(2));
     if l_seq == 0 {
         return;
     }

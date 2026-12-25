@@ -202,6 +202,7 @@ pub fn run(raw_args: &[String]) -> io::Result<()> {
 
     let mut lib_metrics: Vec<LibMetrics> = vec![LibMetrics::default(); lib_names.len().max(1)];
     let mut pending_mates: FxHashMap<Vec<u8>, FirstEnd> = FxHashMap::default();
+    let mut free_qnames: Vec<Vec<u8>> = Vec::with_capacity(4096);
     let mut pairs: Vec<PairEnd> = Vec::with_capacity(65536);
     let mut frags: Vec<FragEnd> = Vec::with_capacity(65536);
     // For queryname-sorted propagation: groups of record indices sharing a QNAME
@@ -227,11 +228,11 @@ pub fn run(raw_args: &[String]) -> io::Result<()> {
         y: i32,
     }
 
-    for inp_idx in 0..inputs.len() {
+    for (inp_idx, inp_path) in inputs.iter().enumerate() {
         let mut reader = if inp_idx == 0 {
             first_opt.take().unwrap()
         } else {
-            AlignmentInput::open(&inputs[inp_idx], global.threads)?
+            AlignmentInput::open(inp_path, global.threads)?
         };
         let mut extracted: Vec<Extracted> = Vec::new();
         reader.for_each_batch(|slab, spans| {
@@ -341,7 +342,10 @@ pub fn run(raw_args: &[String]) -> io::Result<()> {
                 let is_paired_mapped_mate = (flag & BAM_FPAIRED) != 0 && (flag & BAM_FMUNMAP) == 0;
                 if is_paired_mapped_mate {
                     let qn = rec.qname();
-                    if let Some(first) = pending_mates.remove(qn) {
+                    if let Some((old_key, first)) = pending_mates.remove_entry(qn) {
+                        if free_qnames.len() < 65536 {
+                            free_qnames.push(old_key);
+                        }
                         lib_metrics[lib_id as usize].read_pairs_examined += 1;
                         frags.push(FragEnd {
                             lib_id: first.lib_id,
@@ -416,8 +420,11 @@ pub fn run(raw_args: &[String]) -> io::Result<()> {
                             y: first.y,
                         });
                     } else {
+                        let mut key = free_qnames.pop().unwrap_or_else(|| Vec::with_capacity(qn.len()));
+                        key.clear();
+                        key.extend_from_slice(qn);
                         pending_mates.insert(
-                            qn.to_vec(),
+                            key,
                             FirstEnd {
                                 rec_idx,
                                 lib_id,
@@ -648,6 +655,7 @@ pub fn run(raw_args: &[String]) -> io::Result<()> {
     };
 
     let mut global_idx: usize = 0;
+    let bulk_bam = out.is_bam_without_index();
     for inp_path in &inputs {
         let mut reader = AlignmentInput::open(inp_path, global.threads)?;
         if global.threads > 1 {
@@ -657,38 +665,74 @@ pub fn run(raw_args: &[String]) -> io::Result<()> {
                 global_idx += n;
                 let dup_slice = &dup_state[batch_base..batch_base + n];
                 let chunk_sz = (n / (global.threads * 2)).max(512);
-                let parts: Vec<(Vec<u8>, Vec<(usize, usize)>)> = spans
-                    .par_chunks(chunk_sz)
-                    .enumerate()
-                    .map(|(ci, span_chunk)| {
-                        let c_off = ci * chunk_sz;
-                        let mut out_slab = Vec::with_capacity(span_chunk.len() * 256);
-                        let mut out_spans = Vec::with_capacity(span_chunk.len());
-                        let mut tmp = Vec::with_capacity(512);
-                        for (k, &(s, e)) in span_chunk.iter().enumerate() {
-                            let st = dup_slice[c_off + k];
-                            if should_skip(st, remove_duplicates, remove_seq_duplicates) {
-                                continue;
+                if bulk_bam {
+                    let parts: Vec<Vec<u8>> = spans
+                        .par_chunks(chunk_sz)
+                        .enumerate()
+                        .map(|(ci, span_chunk)| {
+                            let c_off = ci * chunk_sz;
+                            let mut out_slab = Vec::with_capacity(span_chunk.len() * 260);
+                            for (k, &(s, e)) in span_chunk.iter().enumerate() {
+                                let st = dup_slice[c_off + k];
+                                if should_skip(st, remove_duplicates, remove_seq_duplicates) {
+                                    continue;
+                                }
+                                let rec = BamRecRef::from_validated(&slab[s..e]);
+                                let hdr_pos = out_slab.len();
+                                out_slab.extend_from_slice(&[0u8; 4]);
+                                rewrite_marked_record_append(
+                                    rec,
+                                    st,
+                                    tagging_policy,
+                                    clear_dt,
+                                    pg_tag_bytes,
+                                    &mut out_slab,
+                                );
+                                let rec_len = (out_slab.len() - hdr_pos - 4) as u32;
+                                out_slab[hdr_pos..hdr_pos + 4]
+                                    .copy_from_slice(&rec_len.to_le_bytes());
                             }
-                            let rec = BamRecRef::from_validated(&slab[s..e]);
-                            rewrite_marked_record(
-                                rec,
-                                st,
-                                tagging_policy,
-                                clear_dt,
-                                pg_tag_bytes,
-                                &mut tmp,
-                            );
-                            let p = out_slab.len();
-                            out_slab.extend_from_slice(&tmp);
-                            out_spans.push((p, out_slab.len()));
+                            out_slab
+                        })
+                        .collect();
+                    for ps in parts {
+                        if !ps.is_empty() {
+                            out.write_raw_bam_bytes(&ps)?;
                         }
-                        (out_slab, out_spans)
-                    })
-                    .collect();
-                for (ps, psp) in parts {
-                    for (s, e) in psp {
-                        out.write_record(&ps[s..e])?;
+                    }
+                } else {
+                    #[allow(clippy::type_complexity)]
+                    let parts: Vec<(Vec<u8>, Vec<(usize, usize)>)> = spans
+                        .par_chunks(chunk_sz)
+                        .enumerate()
+                        .map(|(ci, span_chunk)| {
+                            let c_off = ci * chunk_sz;
+                            let mut out_slab = Vec::with_capacity(span_chunk.len() * 256);
+                            let mut out_spans = Vec::with_capacity(span_chunk.len());
+                            for (k, &(s, e)) in span_chunk.iter().enumerate() {
+                                let st = dup_slice[c_off + k];
+                                if should_skip(st, remove_duplicates, remove_seq_duplicates) {
+                                    continue;
+                                }
+                                let rec = BamRecRef::from_validated(&slab[s..e]);
+                                let p = out_slab.len();
+                                rewrite_marked_record_append(
+                                    rec,
+                                    st,
+                                    tagging_policy,
+                                    clear_dt,
+                                    pg_tag_bytes,
+                                    &mut out_slab,
+                                );
+                                out_spans.push((p, out_slab.len()));
+                            }
+                            (out_slab, out_spans)
+                        })
+                        .collect();
+                    for (ps, psp) in parts {
+                        for (s, e) in psp {
+                            out.write_record(&ps[s..e])?;
+                        }
                     }
                 }
                 Ok(())
@@ -701,7 +745,8 @@ pub fn run(raw_args: &[String]) -> io::Result<()> {
                 if should_skip(st, remove_duplicates, remove_seq_duplicates) {
                     return Ok(());
                 }
-                rewrite_marked_record(rec, st, tagging_policy, clear_dt, pg_tag_bytes, &mut tmp);
+                tmp.clear();
+                rewrite_marked_record_append(rec, st, tagging_policy, clear_dt, pg_tag_bytes, &mut tmp);
                 out.write_record(&tmp)
             })?;
         }
@@ -728,7 +773,7 @@ fn should_skip(state: u8, remove_dups: bool, remove_seq_dups: bool) -> bool {
 }
 
 #[inline]
-fn rewrite_marked_record(
+fn rewrite_marked_record_append(
     rec: BamRecRef<'_>,
     state: u8,
     policy: TaggingPolicy,
@@ -736,7 +781,7 @@ fn rewrite_marked_record(
     pg_tag: Option<&[u8]>,
     out: &mut Vec<u8>,
 ) {
-    out.clear();
+    let base = out.len();
     let aux_off = rec.aux_offset();
     out.extend_from_slice(&rec.raw[..aux_off]);
 
@@ -747,7 +792,7 @@ fn rewrite_marked_record(
     } else {
         flag &= !BAM_FDUP;
     }
-    out[14..16].copy_from_slice(&flag.to_le_bytes());
+    out[base + 14..base + 16].copy_from_slice(&flag.to_le_bytes());
 
     // Determine DT tag to emit
     let dt_val: Option<&[u8]> = match (policy, state) {
@@ -882,8 +927,7 @@ fn find_optical_duplicates(group: &[PairEnd], dist: i32) -> Vec<bool> {
         if ga.tile < 0 {
             continue;
         }
-        for b_pos in (a_pos + 1)..n {
-            let b = order[b_pos];
+        for &b in order.iter().take(n).skip(a_pos + 1) {
             let gb = group[b];
             if gb.rg_id != ga.rg_id || gb.tile != ga.tile {
                 break;
@@ -899,9 +943,9 @@ fn find_optical_duplicates(group: &[PairEnd], dist: i32) -> Vec<bool> {
 
     // In each connected component, its root (lowest index in `group`) is the non-optical representative,
     // and every other member of that component is an optical duplicate!
-    for k in 1..n {
+    for (k, flag) in is_opt.iter_mut().enumerate().take(n).skip(1) {
         if find(&mut parent, k) != k {
-            is_opt[k] = true;
+            *flag = true;
         }
     }
     is_opt

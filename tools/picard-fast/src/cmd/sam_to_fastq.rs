@@ -16,7 +16,7 @@ use crate::simd;
 
 enum FastqSink {
     Plain(BufWriter<File>),
-    Gzip(BgzfWriter<File>),
+    Gzip(Box<BgzfWriter<File>>),
 }
 
 impl FastqSink {
@@ -29,7 +29,7 @@ impl FastqSink {
             .unwrap_or(false);
         let f = File::create(p)?;
         if is_gz {
-            Ok(FastqSink::Gzip(BgzfWriter::new(f, level, threads)))
+            Ok(FastqSink::Gzip(Box::new(BgzfWriter::new(f, level, threads))))
         } else {
             Ok(FastqSink::Plain(BufWriter::with_capacity(4 * 1024 * 1024, f)))
         }
@@ -150,6 +150,11 @@ pub fn run(raw_args: &[String]) -> io::Result<()> {
     };
 
     let mut pending: FxHashMap<Vec<u8>, PendingMate> = FxHashMap::default();
+    let mut free_keys: Vec<Vec<u8>> = Vec::with_capacity(4096);
+    let mut free_bufs: Vec<Vec<u8>> = Vec::with_capacity(4096);
+    let mut batch_r1: Vec<u8> = Vec::with_capacity(2 * 1024 * 1024);
+    let mut batch_r2: Vec<u8> = Vec::with_capacity(2 * 1024 * 1024);
+    let mut batch_u: Vec<u8> = Vec::new();
     let has_fu = sinku.is_some();
 
     let decode_chunk = |slab: &[u8], chunk: &[(usize, usize)]| -> (Vec<u8>, Vec<DecodedEntry>) {
@@ -201,6 +206,9 @@ pub fn run(raw_args: &[String]) -> io::Result<()> {
     };
 
     input.for_each_batch(|slab, spans| {
+        batch_r1.clear();
+        batch_r2.clear();
+        batch_u.clear();
         if global.threads > 1 && spans.len() >= 1024 {
             let chunk_sz = (spans.len() / (global.threads * 2)).max(512);
             let parts: Vec<(Vec<u8>, Vec<DecodedEntry>)> = spans
@@ -213,10 +221,13 @@ pub fn run(raw_args: &[String]) -> io::Result<()> {
                     &entries,
                     interleave,
                     &mut pending,
-                    &mut sink1,
-                    &mut sink2,
-                    &mut sinku,
-                )?;
+                    &mut free_keys,
+                    &mut free_bufs,
+                    &mut batch_r1,
+                    &mut batch_r2,
+                    &mut batch_u,
+                    has_fu,
+                );
             }
         } else {
             let (buf, entries) = decode_chunk(slab, spans);
@@ -225,10 +236,26 @@ pub fn run(raw_args: &[String]) -> io::Result<()> {
                 &entries,
                 interleave,
                 &mut pending,
-                &mut sink1,
-                &mut sink2,
-                &mut sinku,
-            )?;
+                &mut free_keys,
+                &mut free_bufs,
+                &mut batch_r1,
+                &mut batch_r2,
+                &mut batch_u,
+                has_fu,
+            );
+        }
+        if !batch_r1.is_empty() {
+            sink1.write_all(&batch_r1)?;
+        }
+        if !batch_r2.is_empty() {
+            if let Some(ref mut s2) = sink2 {
+                s2.write_all(&batch_r2)?;
+            }
+        }
+        if !batch_u.is_empty() {
+            if let Some(ref mut su) = sinku {
+                su.write_all(&batch_u)?;
+            }
         }
         Ok(())
     })?;
@@ -243,64 +270,79 @@ pub fn run(raw_args: &[String]) -> io::Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_entries(
     buf: &[u8],
     entries: &[DecodedEntry],
     interleave: bool,
     pending: &mut FxHashMap<Vec<u8>, PendingMate>,
-    sink1: &mut FastqSink,
-    sink2: &mut Option<FastqSink>,
-    sinku: &mut Option<FastqSink>,
-) -> io::Result<()> {
+    free_keys: &mut Vec<Vec<u8>>,
+    free_bufs: &mut Vec<Vec<u8>>,
+    batch_r1: &mut Vec<u8>,
+    batch_r2: &mut Vec<u8>,
+    batch_u: &mut Vec<u8>,
+    has_fu: bool,
+) {
     for ent in entries {
         let fq = &buf[ent.fq_span.0..ent.fq_span.1];
         match ent.kind {
             DecodedKind::Single => {
-                sink1.write_all(fq)?;
+                batch_r1.extend_from_slice(fq);
             }
             DecodedKind::Unpaired => {
-                if let Some(ref mut su) = sinku {
-                    su.write_all(fq)?;
+                if has_fu {
+                    batch_u.extend_from_slice(fq);
                 }
             }
             DecodedKind::Read1 | DecodedKind::Read2 => {
                 let is_r1 = matches!(ent.kind, DecodedKind::Read1);
                 let qn = &buf[ent.qname_span.0..ent.qname_span.1];
-                if let Some(mate) = pending.remove(qn) {
+                if let Some((old_key, mut mate)) = pending.remove_entry(qn) {
                     if mate.is_read1 == is_r1 {
-                        pending.insert(
-                            qn.to_vec(),
-                            PendingMate {
-                                is_read1: is_r1,
-                                formatted: fq.to_vec(),
-                            },
-                        );
+                        mate.formatted.clear();
+                        mate.formatted.extend_from_slice(fq);
+                        pending.insert(old_key, mate);
                         continue;
                     }
-                    let (r1_bytes, r2_bytes): (&[u8], &[u8]) = if is_r1 {
-                        (fq, &mate.formatted)
+                    if is_r1 {
+                        batch_r1.extend_from_slice(fq);
+                        if interleave {
+                            batch_r1.extend_from_slice(&mate.formatted);
+                        } else {
+                            batch_r2.extend_from_slice(&mate.formatted);
+                        }
                     } else {
-                        (&mate.formatted, fq)
-                    };
-                    sink1.write_all(r1_bytes)?;
-                    if interleave {
-                        sink1.write_all(r2_bytes)?;
-                    } else if let Some(ref mut s2) = sink2 {
-                        s2.write_all(r2_bytes)?;
+                        batch_r1.extend_from_slice(&mate.formatted);
+                        if interleave {
+                            batch_r1.extend_from_slice(fq);
+                        } else {
+                            batch_r2.extend_from_slice(fq);
+                        }
+                    }
+                    if free_keys.len() < 65536 {
+                        free_keys.push(old_key);
+                    }
+                    if free_bufs.len() < 65536 {
+                        free_bufs.push(mate.formatted);
                     }
                 } else {
+                    let mut key = free_keys.pop().unwrap_or_else(|| Vec::with_capacity(qn.len()));
+                    key.clear();
+                    key.extend_from_slice(qn);
+                    let mut fbuf = free_bufs.pop().unwrap_or_else(|| Vec::with_capacity(fq.len()));
+                    fbuf.clear();
+                    fbuf.extend_from_slice(fq);
                     pending.insert(
-                        qn.to_vec(),
+                        key,
                         PendingMate {
                             is_read1: is_r1,
-                            formatted: fq.to_vec(),
+                            formatted: fbuf,
                         },
                     );
                 }
             }
         }
     }
-    Ok(())
 }
 
 #[inline]

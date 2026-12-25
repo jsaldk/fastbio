@@ -31,7 +31,7 @@ pub fn run(raw_args: &[String]) -> io::Result<()> {
     let per_reader_threads = if inputs.len() == 1 {
         global.threads
     } else {
-        (global.threads / inputs.len()).max(1).min(4)
+        (global.threads / inputs.len()).clamp(1, 4)
     };
 
     let mut readers: Vec<AlignmentInput> = Vec::with_capacity(inputs.len());
@@ -45,9 +45,7 @@ pub fn run(raw_args: &[String]) -> io::Result<()> {
         merged_hdr.add_comment(co);
     }
 
-    let all_presorted = if sort_order == SortOrder::Unsorted {
-        true
-    } else if assume_sorted {
+    let all_presorted = if sort_order == SortOrder::Unsorted || assume_sorted {
         true
     } else {
         readers.iter().all(|r| {
@@ -97,7 +95,7 @@ pub fn run(raw_args: &[String]) -> io::Result<()> {
         )?;
         let mut streams: Vec<BufferedStream> = readers
             .into_iter()
-            .zip(tid_maps.into_iter())
+            .zip(tid_maps)
             .map(|(r, m)| BufferedStream::new(r, m))
             .collect();
 
@@ -243,10 +241,8 @@ fn merge_headers(
                 if seen_pg.insert(line.to_vec()) {
                     pg_lines.push(line.to_vec());
                 }
-            } else if line.starts_with(b"@CO\t") {
-                if seen_co.insert(line.to_vec()) {
-                    co_lines.push(line.to_vec());
-                }
+            } else if line.starts_with(b"@CO\t") && seen_co.insert(line.to_vec()) {
+                co_lines.push(line.to_vec());
             }
         }
     }

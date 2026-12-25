@@ -12,24 +12,64 @@ use crate::cli::PicardArgs;
 use crate::io_util::{init_thread_pool, AlignmentInput};
 use crate::metrics::{format_picard_float, write_picard_metrics_header};
 
+const DENSE_ISIZE_CAP: usize = 2048;
+
+struct DenseHist {
+    bins: Vec<u64>,
+    overflow: BTreeMap<i32, u64>,
+}
+
+impl Default for DenseHist {
+    fn default() -> Self {
+        Self {
+            bins: vec![0u64; DENSE_ISIZE_CAP],
+            overflow: BTreeMap::new(),
+        }
+    }
+}
+
+impl DenseHist {
+    #[inline]
+    fn inc(&mut self, val: i32) {
+        if val >= 0 && (val as usize) < DENSE_ISIZE_CAP {
+            self.bins[val as usize] += 1;
+        } else {
+            *self.overflow.entry(val).or_insert(0) += 1;
+        }
+    }
+
+    fn merge(&mut self, other: DenseHist) {
+        for (a, b) in self.bins.iter_mut().zip(other.bins.iter()) {
+            *a += *b;
+        }
+        for (k, v) in other.overflow {
+            *self.overflow.entry(k).or_insert(0) += v;
+        }
+    }
+
+    fn into_btree(self) -> BTreeMap<i32, u64> {
+        let mut m = self.overflow;
+        for (i, c) in self.bins.into_iter().enumerate() {
+            if c > 0 {
+                *m.entry(i as i32).or_insert(0) += c;
+            }
+        }
+        m
+    }
+}
+
 #[derive(Default)]
 struct HistAccum {
-    fr: BTreeMap<i32, u64>,
-    rf: BTreeMap<i32, u64>,
-    tandem: BTreeMap<i32, u64>,
+    fr: DenseHist,
+    rf: DenseHist,
+    tandem: DenseHist,
 }
 
 impl HistAccum {
     fn merge(&mut self, other: HistAccum) {
-        for (k, v) in other.fr {
-            *self.fr.entry(k).or_insert(0) += v;
-        }
-        for (k, v) in other.rf {
-            *self.rf.entry(k).or_insert(0) += v;
-        }
-        for (k, v) in other.tandem {
-            *self.tandem.entry(k).or_insert(0) += v;
-        }
+        self.fr.merge(other.fr);
+        self.rf.merge(other.rf);
+        self.tandem.merge(other.tandem);
     }
 }
 
@@ -87,9 +127,13 @@ pub fn run(raw_args: &[String]) -> io::Result<()> {
         })?;
     }
 
-    let total_pairs: u64 = accum.fr.values().sum::<u64>()
-        + accum.rf.values().sum::<u64>()
-        + accum.tandem.values().sum::<u64>();
+    let fr_map = accum.fr.into_btree();
+    let rf_map = accum.rf.into_btree();
+    let tandem_map = accum.tandem.into_btree();
+
+    let total_pairs: u64 = fr_map.values().sum::<u64>()
+        + rf_map.values().sum::<u64>()
+        + tandem_map.values().sum::<u64>();
 
     let cmd_str = crate::cli::format_deterministic_cmd("CollectInsertSizeMetrics", raw_args);
     let f = File::create(&output_path)?;
@@ -102,9 +146,9 @@ pub fn run(raw_args: &[String]) -> io::Result<()> {
 
     let mut emitted_hists: Vec<(&str, BTreeMap<i32, u64>)> = Vec::new();
     for (orient_name, col_suffix, hist) in [
-        ("FR", "fr_count", &accum.fr),
-        ("RF", "rf_count", &accum.rf),
-        ("TANDEM", "tandem_count", &accum.tandem),
+        ("FR", "fr_count", &fr_map),
+        ("RF", "rf_count", &rf_map),
+        ("TANDEM", "tandem_count", &tandem_map),
     ] {
         let count: u64 = hist.values().sum();
         if count == 0 || total_pairs == 0 {
@@ -193,11 +237,11 @@ fn observe_record(rec: BamRecRef<'_>, include_dups: bool, accum: &mut HistAccum)
     let is_rev = (flag & BAM_FREVERSE) != 0;
     let mate_rev = (flag & BAM_FMREVERSE) != 0;
     if is_rev == mate_rev {
-        *accum.tandem.entry(isize_val).or_insert(0) += 1;
-    } else if (tlen > 0) == !is_rev {
-        *accum.fr.entry(isize_val).or_insert(0) += 1;
+        accum.tandem.inc(isize_val);
+    } else if (tlen > 0) != is_rev {
+        accum.fr.inc(isize_val);
     } else {
-        *accum.rf.entry(isize_val).or_insert(0) += 1;
+        accum.rf.inc(isize_val);
     }
 }
 

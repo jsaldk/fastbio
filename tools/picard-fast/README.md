@@ -18,7 +18,49 @@ Clean-room Rust + C11 SIMD (AVX-512 / AVX2 / scalar runtime dispatch) + multi-th
 8. `MergeSamFiles`: multi-input `I=a.bam I=b.bam ...`, header merging (with optional `MERGE_SEQUENCE_DICTIONARIES=true`), streaming k-way merge for pre-sorted inputs, and external sort fallback.
 9. `SamToFastq`: `F=`/`FASTQ=`, `F2=`/`SECOND_END_FASTQ=`, `FU=`/`UNPAIRED_FASTQ=`, `INTERLEAVE=`, `RE_REVERSE=true` (SIMD reverse-complement + quality reversal), plain `.fq` and multi-threaded `.fq.gz` output.
 
+## Release Notes (v0.2.0)
+
+- **Zero-allocation BGZF compression slab**: `BgzfWriter` compresses parallel block batches directly into a reusable pre-allocated slab (`comp_slab`) with reusable `block_sizes`, eliminating per-block `Vec<u8>` allocations and shrinking peak RSS on multi-threaded writes (e.g., `AddOrReplaceReadGroups` 16t: `45.1 MiB -> 35.2 MiB`).
+- **Tuned L3-resident batch sizing**: `BgzfWriter` caps batch size at `(threads * 8).clamp(32, 128)` blocks for better cache locality while preserving identical deterministic block boundaries.
+- **Zero-copy BAM record writes & bulk parallel output**: `MarkDuplicates` Pass 2 and `AddOrReplaceReadGroups` append BAM records directly into parallel chunk slabs with backpatched 4-byte record lengths and single bulk writes when writing BAM without an index.
+- **Pooled mate-tracking buffers**: `MarkDuplicates` and `SamToFastq` recycle `Vec<u8>` QNAME keys and formatted mate buffers via bounded free lists (`remove_entry`), plus batched per-sink FASTQ writes.
+- **Dense insert-size histogram**: `CollectInsertSizeMetrics` uses a flat `Vec<u64>` histogram for insert sizes `< 2048` with `BTreeMap` overflow for rare large values.
+- **Zero-warning clippy & safe resizing**: passes `cargo clippy --all-targets -- -D warnings` on Rust 1.94.0 with safe `resize(..., 0)` in `sam.rs` and `BgzfReader` reusable block-metadata buffer.
+
 ## Benchmarks
+
+### v0.1.0 to v0.2.0 (Interleaved Median-of-3, 500k-Read Paired-End BAM, x86-64-v3 AVX2)
+
+```text
+Command                          Threads   v0.1.0 (s)   v0.2.0 (s)   Ratio   v0.1.0 RSS   v0.2.0 RSS
+-----------------------------------------------------------------------------------------------------
+MarkDuplicates                        1t       1.514s       1.516s   1.00x     27.6 MiB     28.3 MiB
+MarkDuplicates                        8t       0.688s       0.763s   0.90x     49.8 MiB     49.5 MiB
+MarkDuplicates                       16t       0.569s       0.562s   1.01x     66.5 MiB     74.4 MiB
+SortSam (coordinate)                  1t       1.615s       1.708s   0.95x    122.0 MiB    122.0 MiB
+SortSam (coordinate)                  8t       0.787s       0.751s   1.05x    138.0 MiB    136.0 MiB
+SortSam (coordinate)                 16t       0.766s       0.683s   1.12x    140.9 MiB    142.0 MiB
+AddOrReplaceReadGroups                1t       1.288s       1.223s   1.05x      7.0 MiB      7.0 MiB
+AddOrReplaceReadGroups                8t       0.524s       0.387s   1.35x     29.0 MiB     25.3 MiB
+AddOrReplaceReadGroups               16t       0.344s       0.427s   0.81x     45.1 MiB     35.2 MiB
+CollectInsertSizeMetrics              1t       0.165s       0.150s   1.10x      4.0 MiB      4.0 MiB
+CollectInsertSizeMetrics              8t       0.073s       0.099s   0.74x      7.0 MiB      9.0 MiB
+CollectInsertSizeMetrics             16t       0.060s       0.071s   0.85x      8.0 MiB      8.0 MiB
+CollectAlignmentSummaryMetrics        1t       0.150s       0.151s   1.00x      4.0 MiB      3.0 MiB
+CollectAlignmentSummaryMetrics        8t       0.097s       0.106s   0.92x      7.0 MiB      7.0 MiB
+CollectAlignmentSummaryMetrics       16t       0.069s       0.073s   0.95x      8.0 MiB      7.0 MiB
+SamToFastq (PE, .fq)                  1t       2.933s       3.115s   0.94x     14.0 MiB     14.0 MiB
+SamToFastq (PE, .fq)                  8t       2.799s       3.250s   0.86x     23.0 MiB     23.4 MiB
+SamToFastq (PE, .fq)                 16t       2.242s       3.034s   0.74x     30.4 MiB     32.4 MiB
+SamToFastq (PE, .fq.gz)               1t       1.531s       1.381s   1.11x     11.0 MiB     12.0 MiB
+SamToFastq (PE, .fq.gz)               8t       0.573s       0.516s   1.11x     28.8 MiB     29.8 MiB
+SamToFastq (PE, .fq.gz)              16t       0.445s       0.475s   0.94x     42.0 MiB     46.2 MiB
+```
+
+- **Limiter**: On the 500k-read BAM fixture, 80-85% of CPU time in `MarkDuplicates`, `SortSam`, `AddOrReplaceReadGroups`, and `SamToFastq (.fq.gz)` is spent in `zlib-rs` deflate level 5 (retained for byte-exact BGZF parity with v0.1.0); plain `.fq` wall time is dominated by disk write stalls (`u=0.17s, s=0.21s` vs `~3s` wall).
+- **Parity**: Byte-exact SHA-256 identity verified across all 7 benchmarked commands (`1t == 8t == 16t` and `v0.1.0 == v0.2.0`).
+
+### vs Stock Picard 2.23.4 (596,572-Read BAM, AVX2)
 
 Matched median-of-3 runs on x86-64 Linux (AVX2) against stock Picard `2.23.4` (`java -Xmx8g -jar picard.jar`) on a 596,572-read (36.63 MB BGZF BAM) realistic paired-end dataset with PCR duplicates, optical duplicates, soft-clips, and multiple chromosomes. Peak RSS measured via `/usr/bin/time -v`.
 
