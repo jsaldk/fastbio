@@ -518,6 +518,9 @@ pub fn pocket_asa(ctx: &AsaCtx, p: &Pocket, verts: &[Vert]) -> AsaResult {
     // local grid over surrounding atoms
     let sa_grid = CellGrid::new(&ctx.wlig_pts, &sa, (ctx.max_rad + 2.2).max(1.0));
     let reach = ctx.max_rad + 2.2 + 1e-3;
+    let tv_data: Vec<[f32; 4]> = tv.iter().map(|v| [v.x, v.y, v.z, v.ray * v.ray]).collect();
+    // (atom_idx, x, y, z, (radius + probe)^2) packed in L1 cache
+    let mut nbs: Vec<(u32, f32, f32, f32, f64)> = Vec::with_capacity(64);
     let mut res = AsaResult {
         surf: [0.0; 6],
         n_abpa: 0,
@@ -526,40 +529,56 @@ pub fn pocket_asa(ctx: &AsaCtx, p: &Pocket, verts: &[Vert]) -> AsaResult {
     let mut abpatmp: Vec<f32> = vec![0.0; ua.len()];
     for pass in 0..2 {
         let probe: f64 = if pass == 0 { 1.4 } else { 2.2 };
+        let atom_reach = ctx.max_rad + probe + 1e-3;
         for (i, &atom_idx) in ua.iter().enumerate() {
             let cura = &ctx.pdb.atoms[atom_idx as usize];
             let mut napol_s = 0f32;
             let mut npol_s = 0f32;
             let mut nnb = 0i32;
             let rr = cura.radius as f64 + probe;
+            let ax = cura.x as f64;
+            let ay = cura.y as f64;
+            let az = cura.z as f64;
+            // Gather every surrounding atom that can bury any sphere point of
+            // this atom once per (pass, atom), sorted by ascending index so
+            // the first hit is exact.
+            nbs.clear();
+            let qrad = rr + atom_reach;
+            sa_grid.for_each_near([ax, ay, az], qrad, |j| {
+                let a = &wl.atoms[j as usize];
+                let dsq = fddist(cura.x, cura.y, cura.z, a.x, a.y, a.z) as f64;
+                let max_d = rr + a.radius as f64 + probe + 1e-3;
+                if dsq <= max_d * max_d {
+                    let rp = a.radius as f64 + probe;
+                    nbs.push((j, a.x, a.y, a.z, rp * rp));
+                }
+            });
+            nbs.sort_unstable_by_key(|x| x.0);
+            let uvs = &ua_verts[i];
             for k in 0..100 {
                 let sp = ctx.sph.pts[k];
-                let tx = (cura.x as f64 + sp[0] as f64 * rr) as f32;
-                let ty = (cura.y as f64 + sp[1] as f64 * rr) as f32;
-                let tz = (cura.z as f64 + sp[2] as f64 * rr) as f32;
+                let tx = (ax + sp[0] as f64 * rr) as f32;
+                let ty = (ay + sp[1] as f64 * rr) as f32;
+                let tz = (az + sp[2] as f64 * rr) as f32;
                 // fpocket's `vrefburried` is 0 when the point lies inside one of
                 // the pocket's alpha spheres touching this atom; only such
                 // points can count as accessible
-                let in_pocket = ua_verts[i].iter().any(|&vk| {
-                    let v = tv[vk as usize];
-                    fddist(tx, ty, tz, v.x, v.y, v.z) <= v.ray * v.ray
+                let in_pocket = uvs.iter().any(|&vk| {
+                    let v = tv_data[vk as usize];
+                    fddist(tx, ty, tz, v[0], v[1], v[2]) <= v[3]
                 });
                 if !in_pocket {
                     continue;
                 }
                 // first burying atom in sa order
                 let mut best = u32::MAX;
-                sa_grid.for_each_near([tx as f64, ty as f64, tz as f64], reach, |j| {
-                    if j >= best {
-                        return;
-                    }
-                    let a = &wl.atoms[j as usize];
-                    let dsq = fddist(tx, ty, tz, a.x, a.y, a.z) as f64;
-                    let lim = (a.radius as f64 + probe) * (a.radius as f64 + probe);
+                for &(j, nx, ny, nz, lim) in &nbs {
+                    let dsq = fddist(tx, ty, tz, nx, ny, nz) as f64;
                     if dsq < lim {
                         best = j;
+                        break;
                     }
-                });
+                }
                 if best != u32::MAX {
                     if pass == 0 {
                         if (wl.atoms[best as usize].electroneg as f64) < 2.8 {
@@ -572,6 +591,7 @@ pub fn pocket_asa(ctx: &AsaCtx, p: &Pocket, verts: &[Vert]) -> AsaResult {
                     nnb += 1;
                 }
             }
+            let _ = reach;
             let area: f32 =
                 ((4.0 * std::f64::consts::PI * rr * rr / (100.0f32 as f64)) * nnb as f64) as f32;
             if pass == 0 {

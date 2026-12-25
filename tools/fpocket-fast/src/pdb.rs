@@ -75,34 +75,23 @@ impl<'a> Fgets<'a> {
         if self.pos >= self.data.len() {
             return false;
         }
-        let max = 81;
-        let mut n = 0;
-        while n < max && self.pos < self.data.len() {
-            let c = self.data[self.pos];
-            self.buf[n] = c;
-            self.pos += 1;
-            n += 1;
-            if c == b'\n' {
-                break;
-            }
-        }
+        let rem = &self.data[self.pos..];
+        let max = 81.min(rem.len());
+        let slice = &rem[..max];
+        let n = match slice.iter().position(|&c| c == b'\n') {
+            Some(idx) => idx + 1,
+            None => max,
+        };
+        self.buf[..n].copy_from_slice(&slice[..n]);
         self.buf[n] = 0;
+        self.pos += n;
         // strlen semantics (embedded NUL bytes)
         self.len = self.buf[..n].iter().position(|&c| c == 0).unwrap_or(n);
         true
     }
     #[inline]
     pub fn starts(&self, p: &[u8]) -> bool {
-        // strncmp(buf, p, len(p)) == 0
-        for (i, &c) in p.iter().enumerate() {
-            if self.buf[i] != c {
-                return false;
-            }
-            if c == 0 {
-                return true;
-            }
-        }
-        true
+        self.buf.len() >= p.len() && &self.buf[..p.len()] == p
     }
     /// NUL-terminated view of buf[a..b] where buf[b] is temporarily NUL.
     #[inline]
@@ -248,6 +237,65 @@ fn xlig_match(p: &Params, chain: u8, resn: i32, resb: &Fix<8>) -> bool {
 /// (`pdb_w_lig`). Returns None when no atom is read.
 pub fn read_pdb(data: &[u8], keep_lig: bool, p: &Params) -> Option<Structure> {
     let model_number = p.model_number;
+    // Fast single-pass path when no MODEL selection, no explicit ligand, and
+    // no chain_as_ligand are active (default fpocket invocation).
+    if model_number == 0 && p.xlig_resnumber == -1 && p.chain_as_ligand[0] == 0 {
+        let mut s = Structure::default();
+        s.atoms.reserve(data.len() / 80);
+        let mut l = Fgets::new(data);
+        let (mut tx, mut ty, mut tz) = (0f32, 0f32, 0f32);
+        while l.next_line() {
+            let b0 = l.buf[0];
+            if b0 == b'A' && l.starts(b"ATOM ") {
+                let c21 = l.buf[21];
+                if chain_kept(p, c21) {
+                    let c = extract_coords(&l);
+                    tx = c.0;
+                    ty = c.1;
+                    tz = c.2;
+                }
+                if (l.buf[16] == b' ' || l.buf[16] == b'A')
+                    && tx < 9990.0
+                    && ty < 9990.0
+                    && tz < 9990.0
+                {
+                    if chain_kept(p, c21) {
+                        s.atoms.push(extract_atom(&l));
+                    }
+                }
+            } else if b0 == b'H' && l.starts(b"HETATM") {
+                let c21 = l.buf[21];
+                if chain_kept(p, c21) {
+                    let c = extract_coords(&l);
+                    tx = c.0;
+                    ty = c.1;
+                    tz = c.2;
+                }
+                if (l.buf[16] == b' ' || l.buf[16] == b'A')
+                    && tx < 9990.0
+                    && ty < 9990.0
+                    && tz < 9990.0
+                {
+                    if chain_kept(p, c21) {
+                        let resb = extract_resname(&l);
+                        let rb = resb.as_bytes();
+                        if (keep_lig && not_water(rb)) || kept_hetatm_bytes(&resb.b[..3]) {
+                            let idx = s.atoms.len();
+                            s.atoms.push(extract_atom(&l));
+                            s.hetatm.push(idx);
+                        }
+                    }
+                }
+            } else if b0 == b'E' && l.starts(b"END") {
+                break;
+            }
+        }
+        if s.atoms.is_empty() {
+            return None;
+        }
+        finalize(&mut s, 0, Vec::new());
+        return Some(s);
+    }
     // ---- rpdb_open: model flag and explicit-ligand count ----
     let mut model_flag = false;
     if model_number > 0 {

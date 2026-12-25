@@ -77,6 +77,34 @@ The original tool is single-threaded, so it gains nothing from more cores on one
 structure. One core oversubscribed with 8 threads (`taskset -c 0 --threads 8`)
 runs the 150-PDB batch in 21.5 s.
 
+### v0.2.0 vs v0.1.0 (AMD EPYC 7452, AVX2 path, CPU-only, median of 3 runs)
+
+Changes in `v0.2.0`: single-pass PDB reader fast path for default runs,
+zero-allocation fixed-point `atof`, L1-cached neighbor packing with per-atom
+grid query hoisting and early-exit in ASA, open-addressed hash table cavity
+stitching in Bowyer–Watson Delaunay, flat 2-pass CSR binning in Monte-Carlo
+volume setup, hoisted box spans and empty-cell fast path in the C SIMD kernels
+(unaligned loads only), zero-allocation PDB/PQR/mmCIF writers with capped
+output-directory thread contention, and fixed nested thread oversubscription in
+batch mode (`inner = max(1, threads / outer)`).
+
+| Workload | v0.1.0 | v0.2.0 | Speedup | RAM v0.1.0 → v0.2.0 |
+|---|---|---|---|---|
+| 32-PDB batch (1ROB/1UBQ), 1 core | 1.08 s | 0.73 s | **1.48×** | 3.0 → 3.0 MiB |
+| 32-PDB batch (1ROB/1UBQ), 8 cores | 2.28 s | 0.12 s | **19.0×** | 2.0 → 2.0 MiB |
+| 32-PDB batch (1ROB/1UBQ), 16 cores | 1.13 s | 0.24 s | **4.71×** | 2.0 → 2.0 MiB |
+| 32× tiled 1ROB (34,465 lines), 1 core compute | 651.7 ms | 463.3 ms | **1.41×** | 20.9 → 20.9 MiB |
+| 32× tiled 1ROB (34,465 lines), 8 cores wall | 610.0 ms | 370.0 ms | **1.65×** | 24.7 → 24.8 MiB |
+| 32× tiled 1ROB (34,465 lines), 16 cores wall | 750.0 ms | 340.0 ms | **2.21×** | 25.1 → 23.3 MiB |
+| 1ROB, 1 core compute | 19.1 ms | 13.5 ms | **1.41×** | 3.0 → 2.0 MiB |
+| 3PTB (mmCIF), 1 core compute | 31.2 ms | 24.9 ms | **1.25×** | 3.0 → 3.0 MiB |
+
+Per-stage highlights on the 32× tiled 1ROB complex (1 core, median of 3):
+PDB read 97.3 → 33.0 ms (**2.95×**), ASA 187.5 → 93.0 ms (**2.02×**),
+alpha-sphere Delaunay 229.4 → 207.9 ms (**1.10×**), convex hull 10.1 → 9.2 ms
+(**1.10×**), MC volume + binning 116.4 → 109.4 ms (**1.06×**; 1.36–1.46× at
+8–16 cores). Outputs are byte-identical to `v0.1.0` across 1 and 16 threads.
+
 ## Parity
 
 Checked on the 150-PDB cohort:

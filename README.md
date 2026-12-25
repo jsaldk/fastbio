@@ -401,7 +401,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>100% byte-identical SAM + 5/5 index files</sub></td>
     </tr>
     <tr>
-      <td rowspan="2"><b><a href="tools/fpocket-fast/README.md">fpocket-fast</a></b><br><sub>fpocket 4.0 · <a href="https://github.com/Discngine/fpocket">Code</a> · <a href="https://doi.org/10.1186/1471-2105-10-168">Paper</a></sub></td>
+      <td rowspan="2"><b><a href="tools/fpocket-fast/README.md">fpocket-fast</a></b><br><sub>fpocket 4.0 (v0.2.0) · <a href="https://github.com/Discngine/fpocket">Code</a> · <a href="https://doi.org/10.1186/1471-2105-10-168">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
       <td><img height="20" src="assets/badges/gpu-132x.svg" alt="132x"><br><sub>150-PDB cohort (H200)</sub></td>
       <td><sub>425.1s → <b>3.23s</b> (150 PDB)</sub></td>

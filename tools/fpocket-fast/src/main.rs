@@ -84,6 +84,7 @@ fn main() {
         // also split its own stages over all threads: big structures started
         // early keep every core busy while small ones stream through.
         let outer = threads.min(files.len());
+        let inner = (threads / outer).max(1);
         let n = files.len();
         let mut order: Vec<usize> = (0..n).collect();
         let size = |i: usize| std::fs::metadata(&files[i]).map(|m| m.len()).unwrap_or(0);
@@ -96,7 +97,7 @@ fn main() {
                 let mut o = std::io::stdout().lock();
                 let _ = writeln!(o, "> Protein {} / {} : {}", i, n, f);
             }
-            run::process(f, &p, threads, mc_ref);
+            run::process(f, &p, inner, mc_ref);
         });
     } else {
         for f in &files {

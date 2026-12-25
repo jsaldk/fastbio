@@ -13,7 +13,8 @@ static inline uint64_t mix64(uint64_t z) {
     return z ^ (z >> 31);
 }
 
-static inline void sample_point(const FpfMcJob *j, uint64_t s, float *x, float *y, float *z) {
+static inline void sample_point_span(const FpfMcJob *j, float sx0, float sy0, float sz0, uint64_t s,
+                                     float *x, float *y, float *z) {
     uint64_t b = j->seed + s * 2u;
     uint64_t h1 = mix64(b);
     uint64_t h2 = mix64(b + 1u);
@@ -21,9 +22,9 @@ static inline void sample_point(const FpfMcJob *j, uint64_t s, float *x, float *
     float ux = (float)(h1 >> 40) * K;
     float uy = (float)((h1 >> 16) & 0xffffffULL) * K;
     float uz = (float)(h2 >> 40) * K;
-    *x = j->bmin[0] + ux * (j->bmax[0] - j->bmin[0]);
-    *y = j->bmin[1] + uy * (j->bmax[1] - j->bmin[1]);
-    *z = j->bmin[2] + uz * (j->bmax[2] - j->bmin[2]);
+    *x = j->bmin[0] + ux * sx0;
+    *y = j->bmin[1] + uy * sy0;
+    *z = j->bmin[2] + uz * sz0;
 }
 
 static inline long clampl(long v, long hi) { return v < 0 ? 0 : (v > hi ? hi : v); }
@@ -32,6 +33,7 @@ static inline long clampl(long v, long hi) { return v < 0 ? 0 : (v > hi ? hi : v
  * reciprocal multiply (instead of a division) can never miss a sphere. */
 typedef struct {
     double lo[3], inv[3];
+    float span[3];
     long hi[3], d0, d1;
 } CellMap;
 
@@ -40,6 +42,7 @@ static inline CellMap cell_map(const FpfMcJob *j) {
     for (int d = 0; d < 3; d++) {
         m.lo[d] = j->lo[d];
         m.inv[d] = 1.0 / j->cs[d];
+        m.span[d] = j->bmax[d] - j->bmin[d];
         m.hi[d] = j->dims[d] - 1;
     }
     m.d0 = j->dims[0];
@@ -69,12 +72,18 @@ static void job_scalar(const FpfMcJob *j, const uint32_t *cs, const float *sx, c
                        const float *sr2, uint32_t *counts) {
     const uint32_t *cst = cs + j->cell_off;
     CellMap cm = cell_map(j);
-    for (uint64_t s = 0, rep = 0; rep < FPF_MC_REPS; rep++) for (uint32_t it = 0; it < j->niter; it++, s++) {
-        float x, y, z;
-        sample_point(j, s, &x, &y, &z);
-        uint32_t c = cell_of(&cm, x, y, z);
-        if (hit_scalar(sx, sy, sz, sr2, j->sph_off + cst[c], j->sph_off + cst[c + 1], x, y, z))
-            counts[rep]++;
+    const uint32_t soff = j->sph_off;
+    for (uint64_t s = 0, rep = 0; rep < FPF_MC_REPS; rep++) {
+        uint32_t cnt = counts[rep];
+        for (uint32_t it = 0; it < j->niter; it++, s++) {
+            float x, y, z;
+            sample_point_span(j, cm.span[0], cm.span[1], cm.span[2], s, &x, &y, &z);
+            uint32_t c = cell_of(&cm, x, y, z);
+            uint32_t a = soff + cst[c], b = soff + cst[c + 1];
+            if (a == b) continue;
+            if (hit_scalar(sx, sy, sz, sr2, a, b, x, y, z)) cnt++;
+        }
+        counts[rep] = cnt;
     }
 }
 
@@ -83,27 +92,35 @@ __attribute__((target("avx2"))) static void job_avx2(const FpfMcJob *j, const ui
                                                     uint32_t *counts) {
     const uint32_t *cst = cs + j->cell_off;
     CellMap cm = cell_map(j);
-    for (uint64_t s = 0, rep = 0; rep < FPF_MC_REPS; rep++) for (uint32_t it = 0; it < j->niter; it++, s++) {
-        float x, y, z;
-        sample_point(j, s, &x, &y, &z);
-        uint32_t c = cell_of(&cm, x, y, z);
-        uint32_t a = j->sph_off + cst[c], b = j->sph_off + cst[c + 1];
-        __m256 vx = _mm256_set1_ps(x), vy = _mm256_set1_ps(y), vz = _mm256_set1_ps(z);
-        int hit = 0;
-        uint32_t k = a;
-        for (; k + 8 <= b; k += 8) {
-            __m256 xt = _mm256_sub_ps(_mm256_loadu_ps(sx + k), vx);
-            __m256 yt = _mm256_sub_ps(_mm256_loadu_ps(sy + k), vy);
-            __m256 zt = _mm256_sub_ps(_mm256_loadu_ps(sz + k), vz);
-            __m256 d = _mm256_add_ps(_mm256_mul_ps(xt, xt), _mm256_mul_ps(yt, yt));
-            d = _mm256_add_ps(d, _mm256_mul_ps(zt, zt));
-            if (_mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(sr2 + k), d, _CMP_GT_OQ))) {
-                hit = 1;
-                break;
+    const uint32_t soff = j->sph_off;
+    for (uint64_t s = 0, rep = 0; rep < FPF_MC_REPS; rep++) {
+        uint32_t cnt = counts[rep];
+        for (uint32_t it = 0; it < j->niter; it++, s++) {
+            float x, y, z;
+            sample_point_span(j, cm.span[0], cm.span[1], cm.span[2], s, &x, &y, &z);
+            uint32_t c = cell_of(&cm, x, y, z);
+            uint32_t a = soff + cst[c], b = soff + cst[c + 1];
+            if (a == b) continue;
+            int hit = 0;
+            uint32_t k = a;
+            if (k + 8 <= b) {
+                __m256 vx = _mm256_set1_ps(x), vy = _mm256_set1_ps(y), vz = _mm256_set1_ps(z);
+                for (; k + 8 <= b; k += 8) {
+                    __m256 xt = _mm256_sub_ps(_mm256_loadu_ps(sx + k), vx);
+                    __m256 yt = _mm256_sub_ps(_mm256_loadu_ps(sy + k), vy);
+                    __m256 zt = _mm256_sub_ps(_mm256_loadu_ps(sz + k), vz);
+                    __m256 d = _mm256_add_ps(_mm256_mul_ps(xt, xt), _mm256_mul_ps(yt, yt));
+                    d = _mm256_add_ps(d, _mm256_mul_ps(zt, zt));
+                    if (_mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(sr2 + k), d, _CMP_GT_OQ))) {
+                        hit = 1;
+                        break;
+                    }
+                }
             }
+            if (!hit) hit = hit_scalar(sx, sy, sz, sr2, k, b, x, y, z);
+            if (hit) cnt++;
         }
-        if (!hit) hit = hit_scalar(sx, sy, sz, sr2, k, b, x, y, z);
-        if (hit) counts[rep]++;
+        counts[rep] = cnt;
     }
 }
 
@@ -112,27 +129,33 @@ __attribute__((target("avx512f"))) static void job_avx512(const FpfMcJob *j, con
                                                          uint32_t *counts) {
     const uint32_t *cst = cs + j->cell_off;
     CellMap cm = cell_map(j);
-    for (uint64_t s = 0, rep = 0; rep < FPF_MC_REPS; rep++) for (uint32_t it = 0; it < j->niter; it++, s++) {
-        float x, y, z;
-        sample_point(j, s, &x, &y, &z);
-        uint32_t c = cell_of(&cm, x, y, z);
-        uint32_t a = j->sph_off + cst[c], b = j->sph_off + cst[c + 1];
-        __m512 vx = _mm512_set1_ps(x), vy = _mm512_set1_ps(y), vz = _mm512_set1_ps(z);
-        int hit = 0;
-        for (uint32_t k = a; k < b; k += 16) {
-            uint32_t left = b - k;
-            __mmask16 m = left >= 16 ? (__mmask16)0xffff : (__mmask16)((1u << left) - 1u);
-            __m512 xt = _mm512_sub_ps(_mm512_maskz_loadu_ps(m, sx + k), vx);
-            __m512 yt = _mm512_sub_ps(_mm512_maskz_loadu_ps(m, sy + k), vy);
-            __m512 zt = _mm512_sub_ps(_mm512_maskz_loadu_ps(m, sz + k), vz);
-            __m512 d = _mm512_add_ps(_mm512_mul_ps(xt, xt), _mm512_mul_ps(yt, yt));
-            d = _mm512_add_ps(d, _mm512_mul_ps(zt, zt));
-            if (_mm512_mask_cmp_ps_mask(m, _mm512_maskz_loadu_ps(m, sr2 + k), d, _CMP_GT_OQ)) {
-                hit = 1;
-                break;
+    const uint32_t soff = j->sph_off;
+    for (uint64_t s = 0, rep = 0; rep < FPF_MC_REPS; rep++) {
+        uint32_t cnt = counts[rep];
+        for (uint32_t it = 0; it < j->niter; it++, s++) {
+            float x, y, z;
+            sample_point_span(j, cm.span[0], cm.span[1], cm.span[2], s, &x, &y, &z);
+            uint32_t c = cell_of(&cm, x, y, z);
+            uint32_t a = soff + cst[c], b = soff + cst[c + 1];
+            if (a == b) continue;
+            __m512 vx = _mm512_set1_ps(x), vy = _mm512_set1_ps(y), vz = _mm512_set1_ps(z);
+            int hit = 0;
+            for (uint32_t k = a; k < b; k += 16) {
+                uint32_t left = b - k;
+                __mmask16 m = left >= 16 ? (__mmask16)0xffff : (__mmask16)((1u << left) - 1u);
+                __m512 xt = _mm512_sub_ps(_mm512_maskz_loadu_ps(m, sx + k), vx);
+                __m512 yt = _mm512_sub_ps(_mm512_maskz_loadu_ps(m, sy + k), vy);
+                __m512 zt = _mm512_sub_ps(_mm512_maskz_loadu_ps(m, sz + k), vz);
+                __m512 d = _mm512_add_ps(_mm512_mul_ps(xt, xt), _mm512_mul_ps(yt, yt));
+                d = _mm512_add_ps(d, _mm512_mul_ps(zt, zt));
+                if (_mm512_mask_cmp_ps_mask(m, _mm512_maskz_loadu_ps(m, sr2 + k), d, _CMP_GT_OQ)) {
+                    hit = 1;
+                    break;
+                }
             }
+            if (hit) cnt++;
         }
-        if (hit) counts[rep]++;
+        counts[rep] = cnt;
     }
 }
 

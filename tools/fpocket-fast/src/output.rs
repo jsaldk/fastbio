@@ -8,21 +8,21 @@ use std::fmt::Write as _;
 use std::io::Write;
 use std::path::Path;
 
-fn id_buf(id: i32) -> String {
+fn write_id_buf(o: &mut String, id: i32) {
     if id < 100000 {
-        format!("{:>5}", id)
+        let _ = write!(o, "{:>5}", id);
     } else {
-        format!("{:05x}", id)
+        let _ = write!(o, "{:05x}", id);
     }
 }
 
-fn res_id_buf(res_id: i32) -> String {
+fn write_res_id_buf(o: &mut String, res_id: i32) {
     if res_id < 10000 {
-        format!("{:>4}", res_id)
+        let _ = write!(o, "{:>4}", res_id);
     } else if res_id < 65536 {
-        format!("{:04x}", res_id)
+        let _ = write!(o, "{:04x}", res_id);
     } else {
-        "****".to_string()
+        o.push_str("****");
     }
 }
 
@@ -48,18 +48,11 @@ pub fn pdb_atom_line(
 ) {
     let alt = if alt == 0 { ' ' } else { alt as char };
     let ins = if insert != 0 { insert as char } else { ' ' };
-    let _ = write!(
-        o,
-        "{:<6}{:>5} {:>4}{}{:<4}{}{:>4}{}   ",
-        rec,
-        id_buf(id),
-        name,
-        alt,
-        res,
-        chain,
-        res_id_buf(res_id),
-        ins
-    );
+    let _ = write!(o, "{:<6}", rec);
+    write_id_buf(o, id);
+    let _ = write!(o, " {:>4}{}{:<4}{}", name, alt, res, chain);
+    write_res_id_buf(o, res_id);
+    let _ = write!(o, "{}   ", ins);
     fmt_f(o, x as f64, 8, 3);
     fmt_f(o, y as f64, 8, 3);
     fmt_f(o, z as f64, 8, 3);
@@ -67,12 +60,11 @@ pub fn pdb_atom_line(
     fmt_f(o, fin as f64, 6, 2);
     fmt_f(o, bfactor as f64, 6, 2);
     o.push_str("          ");
-    let cb = if charge == -1 {
-        "  ".to_string()
+    if charge == -1 {
+        let _ = writeln!(o, "{:>2}  ", symbol);
     } else {
-        format!("{:>2}", charge)
-    };
-    let _ = writeln!(o, "{:>2}{}", symbol, cb);
+        let _ = writeln!(o, "{:>2}{:>2}", symbol, charge);
+    }
 }
 
 fn atom_line(o: &mut String, a: &Atom) {
@@ -113,22 +105,15 @@ fn mmcif_atom_line(
     symbol: &str,
     charge: i32,
 ) {
-    let cb = if charge == -1 {
-        " 0".to_string()
+    let _ = write!(o, "{:<7} ", rec);
+    if id < 100000 {
+        let _ = write!(o, "{:>5} ", id);
     } else {
-        format!("{:>2}", charge)
-    };
-    let _ = write!(
-        o,
-        "{:<7} {:<6} {:>3} {:>4} . {:>4} {:>3} . {} ? ",
-        rec,
-        id_buf(id),
-        symbol,
-        name,
-        res,
-        chain,
-        res_id_buf(res_id)
-    );
+        let _ = write!(o, "{:05x} ", id);
+    }
+    let _ = write!(o, " {:>3} {:>4} . {:>4} {:>3} . ", symbol, name, res, chain);
+    write_res_id_buf(o, res_id);
+    o.push_str(" ? ");
     fmt_f(o, x as f64, 8, 3);
     o.push(' ');
     fmt_f(o, y as f64, 8, 3);
@@ -136,7 +121,11 @@ fn mmcif_atom_line(
     fmt_f(o, z as f64, 8, 3);
     o.push(' ');
     fmt_f(o, occ as f64, 6, 2);
-    let _ = writeln!(o, " {:>2}  {:>2}", cb, chain);
+    if charge == -1 {
+        let _ = writeln!(o, "  0  {:>2}", chain);
+    } else {
+        let _ = writeln!(o, " {:>2}  {:>2}", charge, chain);
+    }
 }
 
 fn mmcif_atom(o: &mut String, a: &Atom) {
@@ -172,25 +161,17 @@ fn mmcif_vert(o: &mut String, v: &Vert, i: i32) {
 
 fn pqr_vert(o: &mut String, v: &Vert, i: i32) {
     let name = if v.kind == APOLAR { "   C" } else { "   O" };
-    let rid = if v.resid < 10000 {
-        format!("{:>4}", v.resid)
+    let _ = write!(o, "{:<6}", "ATOM");
+    write_id_buf(o, i);
+    let _ = write!(o, " {:>4} {:<4} ", name, "STP");
+    if v.resid < 10000 {
+        let _ = write!(o, "{:>4}", v.resid);
     } else if v.resid < 65536 {
-        format!("{:04x}", v.resid)
+        let _ = write!(o, "{:04x}", v.resid);
     } else {
-        String::new()
-    };
-    let _ = write!(
-        o,
-        "{:<6}{:>5} {:>4}{}{:<4}{}{:>4}{}   ",
-        "ATOM",
-        id_buf(i),
-        name,
-        ' ',
-        "STP",
-        " ",
-        rid,
-        ' '
-    );
+        o.push_str("    ");
+    }
+    o.push_str("    ");
     fmt_f(o, v.x as f64, 8, 3);
     fmt_f(o, v.y as f64, 8, 3);
     fmt_f(o, v.z as f64, 8, 3);
@@ -657,7 +638,7 @@ pub fn write_outputs(
         }
         let pdir = format!("{}/pockets", out);
         let _ = std::fs::create_dir(&pdir);
-        crate::run::par_map(threads, pockets, |k, p| {
+        crate::run::par_map(threads.min(4), pockets, |k, p| {
             let rank = k + 1;
             write_file(
                 &format!("{}/pocket{}_vert.pqr", pdir, rank),

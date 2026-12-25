@@ -1,6 +1,6 @@
 [package]
 name = "fpocket-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Native drop-in reimplementation of fpocket 4.0 pocket detection"

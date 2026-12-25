@@ -106,46 +106,78 @@ pub fn atoi(s: &[u8]) -> i32 {
 }
 
 /// C `atof` (strtod subset: decimal floats with optional exponent, inf/nan).
+/// Zero-allocation fast path for standard fixed-point decimals up to 15 digits
+/// (single IEEE-754 division by an exact power of 10 matches strtod rounding).
 pub fn atof(s: &[u8]) -> f64 {
     let mut i = 0;
     while i < s.len() && c_isspace(s[i]) {
         i += 1;
     }
     let start = i;
+    let mut neg = false;
     if i < s.len() && (s[i] == b'+' || s[i] == b'-') {
+        neg = s[i] == b'-';
         i += 1;
     }
-    let rest = &s[i..];
-    let lower: Vec<u8> = rest
-        .iter()
-        .take(8)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    if lower.starts_with(b"inf") || lower.starts_with(b"nan") {
-        let neg = start < s.len() && s[start] == b'-';
-        let v = if lower.starts_with(b"inf") {
-            f64::INFINITY
-        } else {
-            f64::NAN
-        };
-        return if neg { -v } else { v };
-    }
-    let mut digits = 0;
-    while i < s.len() && s[i].is_ascii_digit() {
-        i += 1;
-        digits += 1;
-    }
-    if i < s.len() && s[i] == b'.' {
-        i += 1;
-        while i < s.len() && s[i].is_ascii_digit() {
-            i += 1;
-            digits += 1;
-        }
-    }
-    if digits == 0 {
+    if i >= s.len() {
         return 0.0;
     }
+    let c0 = s[i];
+    if !c0.is_ascii_digit() && c0 != b'.' {
+        let rest = &s[i..];
+        let mut lb = [0u8; 3];
+        if rest.len() >= 3 {
+            lb[0] = rest[0].to_ascii_lowercase();
+            lb[1] = rest[1].to_ascii_lowercase();
+            lb[2] = rest[2].to_ascii_lowercase();
+            if &lb == b"inf" {
+                return if neg { f64::NEG_INFINITY } else { f64::INFINITY };
+            }
+            if &lb == b"nan" {
+                return if neg { -f64::NAN } else { f64::NAN };
+            }
+        }
+        return 0.0;
+    }
+    let mut mant: u64 = 0;
+    let mut digits = 0usize;
+    let mut frac = 0usize;
+    let mut overflow = false;
+    while i < s.len() && s[i].is_ascii_digit() {
+        let d = (s[i] - b'0') as u64;
+        if mant < 1_000_000_000_000_000 {
+            mant = mant * 10 + d;
+            if digits > 0 || d != 0 {
+                digits += 1;
+            }
+        } else {
+            overflow = true;
+        }
+        i += 1;
+    }
+    let has_int = i > start + (if s[start] == b'+' || s[start] == b'-' { 1 } else { 0 });
+    if i < s.len() && s[i] == b'.' {
+        i += 1;
+        let fstart = i;
+        while i < s.len() && s[i].is_ascii_digit() {
+            let d = (s[i] - b'0') as u64;
+            if mant < 1_000_000_000_000_000 {
+                mant = mant * 10 + d;
+                if digits > 0 || d != 0 {
+                    digits += 1;
+                }
+                frac += 1;
+            } else {
+                overflow = true;
+            }
+            i += 1;
+        }
+        if !has_int && i == fstart {
+            return 0.0;
+        }
+    }
     let mant_end = i;
+    let mut has_exp = false;
     if i < s.len() && (s[i] == b'e' || s[i] == b'E') {
         let mut j = i + 1;
         if j < s.len() && (s[j] == b'+' || s[j] == b'-') {
@@ -157,15 +189,24 @@ pub fn atof(s: &[u8]) -> f64 {
         }
         if j > ds {
             i = j;
+            has_exp = true;
         }
+    }
+    if !overflow && !has_exp && digits <= 15 && frac <= 22 {
+        static POW10: [f64; 23] = [
+            1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+            1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+        ];
+        let v = if frac == 0 {
+            mant as f64
+        } else {
+            (mant as f64) / POW10[frac]
+        };
+        return if neg { -v } else { v };
     }
     let end = if i > mant_end { i } else { mant_end };
     let txt = std::str::from_utf8(&s[start..end]).unwrap_or("0");
-    let txt = if txt.ends_with('.') {
-        &txt[..txt.len() - 1]
-    } else {
-        txt
-    };
+    let txt = txt.strip_suffix('.').unwrap_or(txt);
     let txt = txt.strip_prefix('+').unwrap_or(txt);
     if let Some(stripped) = txt.strip_prefix('-') {
         if stripped.starts_with('.') {

@@ -184,17 +184,24 @@ impl McBatch {
         ];
         let lo = [job.bmin[0] as f64, job.bmin[1] as f64, job.bmin[2] as f64];
         let ncell = dims[0] * dims[1] * dims[2];
-        let mut lists: Vec<Vec<u32>> = vec![Vec::new(); ncell];
+        let mut counts = vec![0u32; ncell + 1];
+        let mut ranges: Vec<([usize; 3], [usize; 3], u32)> = Vec::with_capacity(job.spheres.len());
+        let inv = [1.0 / cs[0], 1.0 / cs[1], 1.0 / cs[2]];
+        let d0 = dims[0];
+        let d1 = dims[1];
+        let d2 = dims[2];
         for (k, sp) in job.spheres.iter().enumerate() {
-            // generous cover: a sample can only be inside if within sqrt(r2) of the centre
+            if sp[3] <= 0.0 {
+                continue;
+            }
             let r = (sp[3] as f64).max(0.0).sqrt() * 1.0001 + 1e-4;
             let c = [sp[0] as f64, sp[1] as f64, sp[2] as f64];
             let mut a = [0usize; 3];
             let mut b = [0usize; 3];
             let mut skip = false;
             for d in 0..3 {
-                let l = ((c[d] - r - lo[d]) / cs[d]).floor();
-                let h = ((c[d] + r - lo[d]) / cs[d]).floor();
+                let l = ((c[d] - r - lo[d]) * inv[d]).floor();
+                let h = ((c[d] + r - lo[d]) * inv[d]).floor();
                 if h < 0.0 || l > (dims[d] - 1) as f64 {
                     skip = true;
                     break;
@@ -202,32 +209,51 @@ impl McBatch {
                 a[d] = l.max(0.0) as usize;
                 b[d] = (h as usize).min(dims[d] - 1);
             }
-            if skip || sp[3] <= 0.0 {
+            if skip {
                 continue;
             }
+            let _ = d2;
             for z in a[2]..=b[2] {
+                let rz = z * d1;
                 for y in a[1]..=b[1] {
+                    let row = (rz + y) * d0;
                     for x in a[0]..=b[0] {
-                        lists[(z * dims[1] + y) * dims[0] + x].push(k as u32);
+                        counts[row + x + 1] += 1;
+                    }
+                }
+            }
+            ranges.push((a, b, k as u32));
+        }
+        for i in 0..ncell {
+            counts[i + 1] += counts[i];
+        }
+        let total = counts[ncell] as usize;
+        let cell_off = self.cell_start.len() as u32;
+        let sph_off = self.sx.len() as u32;
+        self.cell_start.extend_from_slice(&counts);
+        self.sx.resize(sph_off as usize + total, 0.0);
+        self.sy.resize(sph_off as usize + total, 0.0);
+        self.sz.resize(sph_off as usize + total, 0.0);
+        self.sr2.resize(sph_off as usize + total, 0.0);
+        let mut cursor = counts;
+        for (a, b, k) in ranges {
+            let sp = job.spheres[k as usize];
+            for z in a[2]..=b[2] {
+                let rz = z * d1;
+                for y in a[1]..=b[1] {
+                    let row = (rz + y) * d0;
+                    for x in a[0]..=b[0] {
+                        let ci = row + x;
+                        let dst = sph_off as usize + cursor[ci] as usize;
+                        cursor[ci] += 1;
+                        self.sx[dst] = sp[0];
+                        self.sy[dst] = sp[1];
+                        self.sz[dst] = sp[2];
+                        self.sr2[dst] = sp[3];
                     }
                 }
             }
         }
-        let cell_off = self.cell_start.len() as u32;
-        let sph_off = self.sx.len() as u32;
-        let mut acc = 0u32;
-        for l in &lists {
-            self.cell_start.push(acc);
-            for &k in l {
-                let sp = job.spheres[k as usize];
-                self.sx.push(sp[0]);
-                self.sy.push(sp[1]);
-                self.sz.push(sp[2]);
-                self.sr2.push(sp[3]);
-            }
-            acc += l.len() as u32;
-        }
-        self.cell_start.push(acc);
         self.jobs.push(FpfMcJob {
             bmin: job.bmin,
             bmax: job.bmax,

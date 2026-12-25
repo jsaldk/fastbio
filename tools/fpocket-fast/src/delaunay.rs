@@ -76,9 +76,10 @@ impl<'a> Mesh<'a> {
             }
             let tv = self.v[t as usize];
             let r = (self.next_rand() & 3) as usize;
+            let ps = [self.p(tv[0]), self.p(tv[1]), self.p(tv[2]), self.p(tv[3])];
             for k in 0..4 {
                 let i = (r + k) & 3;
-                let mut c = [self.p(tv[0]), self.p(tv[1]), self.p(tv[2]), self.p(tv[3])];
+                let mut c = ps;
                 c[i] = q;
                 if orient3d(c[0], c[1], c[2], c[3]) < 0 {
                     let nt = self.nb[t as usize][i];
@@ -99,7 +100,8 @@ impl<'a> Mesh<'a> {
         start: u32,
         cavity: &mut Vec<u32>,
         boundary: &mut Vec<(u32, u8, u32)>,
-        links: &mut Vec<(u64, u32, u8)>,
+        link_tab: &mut Vec<(u64, u32, u8)>,
+        link_used: &mut Vec<usize>,
     ) -> Option<u32> {
         let q = *self.p(pi);
         let t0 = self.locate(&q, start);
@@ -156,7 +158,12 @@ impl<'a> Mesh<'a> {
                 }
             }
         }
-        links.clear();
+        let need = (boundary.len() * 6).next_power_of_two().max(64);
+        if link_tab.len() < need {
+            link_tab.resize(need, (u64::MAX, 0, 0));
+        }
+        let mask = link_tab.len() - 1;
+        link_used.clear();
         let mut last = NONE;
         for bi in 0..boundary.len() {
             let (t, i, n) = boundary[bi];
@@ -192,17 +199,37 @@ impl<'a> Mesh<'a> {
                 } else {
                     ((e[1] as u64) << 32) | e[0] as u64
                 };
-                if let Some(pos) = links.iter().position(|x| x.0 == key) {
-                    let (_, ot, oj) = links.swap_remove(pos);
-                    self.nb[nt as usize][j as usize] = ot;
-                    self.nb[ot as usize][oj as usize] = nt;
-                } else {
-                    links.push((key, nt, j));
+                let mut slot = ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 32) as usize & mask;
+                let mut matched = false;
+                loop {
+                    let entry = link_tab[slot];
+                    if entry.0 == key {
+                        let (_, ot, oj) = entry;
+                        link_tab[slot].0 = u64::MAX - 1;
+                        self.nb[nt as usize][j as usize] = ot;
+                        self.nb[ot as usize][oj as usize] = nt;
+                        matched = true;
+                        break;
+                    }
+                    if entry.0 == u64::MAX {
+                        break;
+                    }
+                    slot = (slot + 1) & mask;
+                }
+                if !matched {
+                    let mut islot = ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 32) as usize & mask;
+                    while link_tab[islot].0 < u64::MAX - 1 {
+                        islot = (islot + 1) & mask;
+                    }
+                    link_tab[islot] = (key, nt, j);
+                    link_used.push(islot);
                 }
             }
             last = nt;
         }
-        debug_assert!(links.is_empty());
+        for &slot in link_used.iter() {
+            link_tab[slot].0 = u64::MAX;
+        }
         for &t in cavity.iter() {
             self.alive[t as usize] = false;
             self.free.push(t);
@@ -293,10 +320,18 @@ pub fn tetrahedralize(pts: &[[i64; 3]]) -> Tetrahedralization {
 
     let mut cavity = Vec::with_capacity(64);
     let mut boundary = Vec::with_capacity(64);
-    let mut links = Vec::with_capacity(64);
+    let mut link_tab = vec![(u64::MAX, 0u32, 0u8); 256];
+    let mut link_used = Vec::with_capacity(128);
     let mut start = 0u32;
     for &(_, i) in &order {
-        if let Some(t) = mesh.insert(i, start, &mut cavity, &mut boundary, &mut links) {
+        if let Some(t) = mesh.insert(
+            i,
+            start,
+            &mut cavity,
+            &mut boundary,
+            &mut link_tab,
+            &mut link_used,
+        ) {
             start = t;
         }
     }
