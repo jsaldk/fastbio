@@ -60,9 +60,9 @@ fn test_fail_closed_cli() {
         .unwrap();
     assert!(!out2.status.success());
 
-    // --version prints star-fast 0.2.0 (STAR 2.7.1a)
+    // --version prints star-fast 0.3.0 (STAR 2.7.1a)
     let out3 = Command::new(&bin).arg("--version").output().unwrap();
     assert!(out3.status.success());
     let ver = String::from_utf8_lossy(&out3.stdout);
-    assert!(ver.contains("0.2.0") && ver.contains("2.7.1a"), "unexpected --version: {ver}");
+    assert!(ver.contains("0.3.0") && ver.contains("2.7.1a"), "unexpected --version: {ver}");
 }

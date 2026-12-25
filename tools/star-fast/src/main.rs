@@ -7,7 +7,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     match parse_args(&args) {
         Ok(CliAction::PrintVersion) => {
-            println!("star-fast 0.2.0 (STAR 2.7.1a)");
+            println!("star-fast 0.3.0 (STAR 2.7.1a)");
             ExitCode::SUCCESS
         }
         Ok(CliAction::PrintHelp) => {

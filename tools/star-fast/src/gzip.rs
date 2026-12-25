@@ -2,16 +2,58 @@
 //! RFC 1952 / SAMtools BGZF writer (zero external crates, zero libz link).
 
 use std::io::{self, Write};
+use std::sync::OnceLock;
 
-/// Compute standard IEEE 802.3 CRC-32 (used by GZIP & BGZF).
+const fn build_crc32_tables() -> [[u32; 256]; 8] {
+    let mut t = [[0u32; 256]; 8];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            if (c & 1) != 0 {
+                c = (c >> 1) ^ 0xEDB8_8320u32;
+            } else {
+                c >>= 1;
+            }
+            j += 1;
+        }
+        t[0][i] = c;
+        i += 1;
+    }
+    let mut k = 1usize;
+    while k < 8 {
+        let mut i = 0usize;
+        while i < 256 {
+            let prev = t[k - 1][i];
+            t[k][i] = (prev >> 8) ^ t[0][(prev & 0xff) as usize];
+            i += 1;
+        }
+        k += 1;
+    }
+    t
+}
+
+static CRC32_TABLES: [[u32; 256]; 8] = build_crc32_tables();
+
+/// Compute standard IEEE 802.3 CRC-32 using slicing-by-8 (used by GZIP & BGZF).
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
-        }
+    let mut chunks = data.chunks_exact(8);
+    for ch in &mut chunks {
+        let lo = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) ^ crc;
+        let hi = u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]);
+        crc = CRC32_TABLES[7][(lo & 0xff) as usize]
+            ^ CRC32_TABLES[6][((lo >> 8) & 0xff) as usize]
+            ^ CRC32_TABLES[5][((lo >> 16) & 0xff) as usize]
+            ^ CRC32_TABLES[4][(lo >> 24) as usize]
+            ^ CRC32_TABLES[3][(hi & 0xff) as usize]
+            ^ CRC32_TABLES[2][((hi >> 8) & 0xff) as usize]
+            ^ CRC32_TABLES[1][((hi >> 16) & 0xff) as usize]
+            ^ CRC32_TABLES[0][(hi >> 24) as usize];
+    }
+    for &b in chunks.remainder() {
+        crc = (crc >> 8) ^ CRC32_TABLES[0][((crc ^ b as u32) & 0xff) as usize];
     }
     !crc
 }
@@ -90,7 +132,23 @@ impl<'a> BitReader<'a> {
     }
 }
 
+const FAST_BITS: usize = 9;
+const FAST_SIZE: usize = 1 << FAST_BITS;
+const FAST_MASK: u64 = (FAST_SIZE - 1) as u64;
+
+#[inline]
+fn reverse_bits(code: u32, len: usize) -> usize {
+    let mut rev = 0u32;
+    let mut c = code;
+    for _ in 0..len {
+        rev = (rev << 1) | (c & 1);
+        c >>= 1;
+    }
+    rev as usize
+}
+
 struct HuffTable {
+    fast: [u32; FAST_SIZE],
     max_bits: u32,
     counts: [u16; 16],
     symbols: Vec<u16>,
@@ -112,20 +170,39 @@ impl HuffTable {
             }
         }
         let mut offsets = [0u16; 16];
+        let mut next_code = [0u32; 16];
         let mut total = 0u16;
+        let mut code = 0u32;
         for b in 1..=15 {
+            code = (code + counts[b - 1] as u32) << 1;
+            next_code[b] = code;
             offsets[b] = total;
             total += counts[b];
         }
+        let mut fast = [0u32; FAST_SIZE];
         let mut symbols = vec![0u16; total as usize];
         for (sym, &len) in lengths.iter().enumerate() {
             if len > 0 {
-                let idx = offsets[len as usize] as usize;
-                offsets[len as usize] += 1;
+                let l = len as usize;
+                let idx = offsets[l] as usize;
+                offsets[l] += 1;
                 symbols[idx] = sym as u16;
+                let c = next_code[l];
+                next_code[l] += 1;
+                if l <= FAST_BITS {
+                    let rev = reverse_bits(c, l);
+                    let entry = (sym as u32) | ((l as u32) << 16);
+                    let step = 1usize << l;
+                    let mut k = rev;
+                    while k < FAST_SIZE {
+                        fast[k] = entry;
+                        k += step;
+                    }
+                }
             }
         }
         Ok(Self {
+            fast,
             max_bits,
             counts,
             symbols,
@@ -134,6 +211,16 @@ impl HuffTable {
 
     #[inline]
     fn decode(&self, br: &mut BitReader<'_>) -> Result<u16, String> {
+        if br.bit_cnt < FAST_BITS as u32 {
+            br.fill();
+        }
+        let entry = self.fast[(br.bit_buf & FAST_MASK) as usize];
+        let fast_len = entry >> 16;
+        if fast_len != 0 && fast_len <= br.bit_cnt {
+            br.bit_buf >>= fast_len;
+            br.bit_cnt -= fast_len;
+            return Ok((entry & 0xFFFF) as u16);
+        }
         let mut code = 0i32;
         let mut first = 0i32;
         let mut index = 0i32;
@@ -151,17 +238,20 @@ impl HuffTable {
     }
 }
 
-fn fixed_tables() -> (HuffTable, HuffTable) {
-    let mut lit_len = [0u8; 288];
-    lit_len[..=143].fill(8);
-    lit_len[144..=255].fill(9);
-    lit_len[256..=279].fill(7);
-    lit_len[280..=287].fill(8);
-    let dist_len = [5u8; 32];
-    (
-        HuffTable::build(&lit_len).unwrap(),
-        HuffTable::build(&dist_len).unwrap(),
-    )
+fn fixed_tables() -> &'static (HuffTable, HuffTable) {
+    static FIXED: OnceLock<(HuffTable, HuffTable)> = OnceLock::new();
+    FIXED.get_or_init(|| {
+        let mut lit_len = [0u8; 288];
+        lit_len[..=143].fill(8);
+        lit_len[144..=255].fill(9);
+        lit_len[256..=279].fill(7);
+        lit_len[280..=287].fill(8);
+        let dist_len = [5u8; 32];
+        (
+            HuffTable::build(&lit_len).unwrap(),
+            HuffTable::build(&dist_len).unwrap(),
+        )
+    })
 }
 
 const LEN_BASE: [u16; 29] = [
@@ -209,9 +299,17 @@ fn decode_huffman_block(
             if dist == 0 || dist > out.len() {
                 return Err("invalid back-reference distance in deflate".into());
             }
-            for _ in 0..length {
-                let b = out[out.len() - dist];
-                out.push(b);
+            if dist >= length {
+                let src_start = out.len() - dist;
+                out.extend_from_within(src_start..src_start + length);
+            } else {
+                let mut rem = length;
+                while rem > 0 {
+                    let take = rem.min(dist);
+                    let src_start = out.len() - dist;
+                    out.extend_from_within(src_start..src_start + take);
+                    rem -= take;
+                }
             }
         }
     }
@@ -276,7 +374,7 @@ pub fn decompress_gzip(input: &[u8]) -> Result<Vec<u8>, String> {
                     out.extend_from_slice(raw);
                 }
                 1 => {
-                    decode_huffman_block(&mut br, &fixed_lit, &fixed_dist, &mut out)?;
+                    decode_huffman_block(&mut br, fixed_lit, fixed_dist, &mut out)?;
                 }
                 2 => {
                     let hlit = br.read_bits(5)? as usize + 257;

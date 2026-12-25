@@ -3,8 +3,6 @@
 //! junction boundary optimization, short-overhang SJ rescue, local/end-to-end
 //! SIMD extension, paired-end concordant stitching, and STAR scoring/filtering.
 
-use std::fmt::Write as FmtWrite;
-
 use crate::cli::{AlignEndsType, Config, FilterIntronMotifs, SamStrandField};
 use crate::cuda::CudaSeed;
 use crate::index::GenomeIndex;
@@ -149,10 +147,59 @@ pub fn star_mapq(nh: usize) -> u8 {
     }
 }
 
-/// Compute exact SAM `MD:Z:` string from aligned blocks, reference genome, and read bases.
-pub fn compute_md_tag(idx: &GenomeIndex, mate: &MateAlign, q_oriented: &[u8]) -> String {
+#[inline]
+pub(crate) fn push_u32(s: &mut String, mut v: u32) {
+    let mut tmp = [0u8; 10];
+    let mut i = 10usize;
+    if v == 0 {
+        s.push('0');
+        return;
+    }
+    while v > 0 {
+        i -= 1;
+        tmp[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    // SAFETY: tmp[i..10] contains only ASCII digits.
+    s.push_str(unsafe { std::str::from_utf8_unchecked(&tmp[i..10]) });
+}
+
+#[inline]
+pub(crate) fn push_i32(s: &mut String, v: i32) {
+    if v < 0 {
+        s.push('-');
+        push_u32(s, v.unsigned_abs());
+    } else {
+        push_u32(s, v as u32);
+    }
+}
+
+#[inline]
+fn ungapped_score_fast(q: &[u8], r: &[u8]) -> (i32, u32, u32, u32) {
+    let n = q.len().min(r.len());
+    if n >= 32 {
+        return simd::ungapped_score(q, r);
+    }
+    let mut matches = 0u32;
+    let mut mismatches = 0u32;
+    let mut n_count = 0u32;
+    for i in 0..n {
+        let qb = q[i];
+        let rb = r[i];
+        if qb >= 4 || rb >= 4 {
+            n_count += 1;
+        } else if qb == rb {
+            matches += 1;
+        } else {
+            mismatches += 1;
+        }
+    }
+    (matches as i32 - mismatches as i32, matches, mismatches, n_count)
+}
+
+/// Write exact SAM `MD:Z:` string directly into `md` without allocating an intermediate String.
+pub fn write_md_tag_into(idx: &GenomeIndex, mate: &MateAlign, q_oriented: &[u8], md: &mut String) {
     let chr_off = idx.chroms[mate.chr_idx as usize].offset as usize;
-    let mut md = String::with_capacity(32);
     let mut q_pos = 0usize;
     let mut g_pos = mate.pos as usize;
     let mut match_run = 0u32;
@@ -169,7 +216,8 @@ pub fn compute_md_tag(idx: &GenomeIndex, mate: &MateAlign, q_oriented: &[u8]) ->
                 g_pos += n as usize;
             }
             CigarOp::D(n) => {
-                let _ = write!(md, "{match_run}^");
+                push_u32(md, match_run);
+                md.push('^');
                 match_run = 0;
                 for k in 0..n as usize {
                     let rb = idx.genome[chr_off + g_pos + k];
@@ -184,7 +232,7 @@ pub fn compute_md_tag(idx: &GenomeIndex, mate: &MateAlign, q_oriented: &[u8]) ->
                     if qb < 4 && rb < 4 && qb == rb {
                         match_run += 1;
                     } else {
-                        let _ = write!(md, "{match_run}");
+                        push_u32(md, match_run);
                         match_run = 0;
                         md.push(decode_base(rb) as char);
                     }
@@ -194,7 +242,13 @@ pub fn compute_md_tag(idx: &GenomeIndex, mate: &MateAlign, q_oriented: &[u8]) ->
             }
         }
     }
-    let _ = write!(md, "{match_run}");
+    push_u32(md, match_run);
+}
+
+/// Compute exact SAM `MD:Z:` string from aligned blocks, reference genome, and read bases.
+pub fn compute_md_tag(idx: &GenomeIndex, mate: &MateAlign, q_oriented: &[u8]) -> String {
+    let mut md = String::with_capacity(32);
+    write_md_tag_into(idx, mate, q_oriented, &mut md);
     md
 }
 
@@ -209,7 +263,8 @@ pub fn write_cigar_into(s: &mut String, cigar: &[CigarOp]) {
             CigarOp::N(n) => (n, 'N'),
             CigarOp::S(n) => (n, 'S'),
         };
-        let _ = write!(s, "{n}{ch}");
+        push_u32(s, n);
+        s.push(ch);
     }
 }
 
@@ -299,7 +354,7 @@ fn evaluate_bridge(
                 score: extra_q as i32,
             });
         }
-        let (gap_sc, _, _, _) = simd::ungapped_score(
+        let (gap_sc, _, _, _) = ungapped_score_fast(
             &q[a.q_end as usize..b.q_start as usize],
             &chr_seq[a.g_end as usize..b.g_start as usize],
         );
@@ -323,7 +378,7 @@ fn evaluate_bridge(
         for s in lo_q..=hi_q {
             let mut sc = 0i32;
             if s > a.q_end {
-                let (s1, _, _, _) = simd::ungapped_score(
+                let (s1, _, _, _) = ungapped_score_fast(
                     &q[a.q_end as usize..s as usize],
                     &chr_seq[(a.q_end as i64 + diag_a) as usize..(s as i64 + diag_a) as usize],
                 );
@@ -333,7 +388,7 @@ fn evaluate_bridge(
                 sc -= ov as i32;
             }
             if b.q_start > s {
-                let (s2, _, _, _) = simd::ungapped_score(
+                let (s2, _, _, _) = ungapped_score_fast(
                     &q[s as usize..b.q_start as usize],
                     &chr_seq[(s as i64 + diag_b) as usize..(b.q_start as i64 + diag_b) as usize],
                 );
@@ -376,7 +431,7 @@ fn evaluate_bridge(
             let right_q = s + ins_len;
             let mut sc = 0i32;
             if s > a.q_end {
-                let (s1, _, _, _) = simd::ungapped_score(
+                let (s1, _, _, _) = ungapped_score_fast(
                     &q[a.q_end as usize..s as usize],
                     &chr_seq[(a.q_end as i64 + diag_a) as usize..(s as i64 + diag_a) as usize],
                 );
@@ -385,7 +440,7 @@ fn evaluate_bridge(
                 sc -= (a.q_end - s) as i32;
             }
             if b.q_start > right_q {
-                let (s2, _, _, _) = simd::ungapped_score(
+                let (s2, _, _, _) = ungapped_score_fast(
                     &q[right_q as usize..b.q_start as usize],
                     &chr_seq
                         [(right_q as i64 + diag_b) as usize..(b.q_start as i64 + diag_b) as usize],
@@ -438,16 +493,14 @@ fn evaluate_bridge(
             let a1 = chr_seq[acceptor as usize - 1];
             let (motif, mut sj_strand) = classify_motif(d0, d1, a0, a1);
 
-            let (annotated, ann_strand) =
-                if let Some(&(st, is_ann)) = idx.sj_map.get(&(a.chr_idx, donor, acceptor)) {
-                    (is_ann, st)
-                } else {
-                    (false, 0)
+            let (annotated, ann_strand, in_sjdb) =
+                match idx.sj_map.get(&(a.chr_idx, donor, acceptor)) {
+                    Some(&(st, is_ann)) => (is_ann, st, true),
+                    None => (false, 0, false),
                 };
             if sj_strand == 0 && ann_strand != 0 {
                 sj_strand = ann_strand;
             }
-            let in_sjdb = idx.sj_map.contains_key(&(a.chr_idx, donor, acceptor));
 
             // Check motif filter early
             if !annotated
@@ -475,7 +528,7 @@ fn evaluate_bridge(
                     continue;
                 }
                 let (s1, _, mm1, _) =
-                    simd::ungapped_score(&q[a.q_end as usize..s as usize], &chr_seq[g0..g1]);
+                    ungapped_score_fast(&q[a.q_end as usize..s as usize], &chr_seq[g0..g1]);
                 base_sc += s1;
                 mm += mm1;
             } else {
@@ -489,7 +542,7 @@ fn evaluate_bridge(
                     continue;
                 }
                 let (s2, _, mm2, _) =
-                    simd::ungapped_score(&q[s as usize..b.q_start as usize], &chr_seq[g0..g1]);
+                    ungapped_score_fast(&q[s as usize..b.q_start as usize], &chr_seq[g0..g1]);
                 base_sc += s2;
                 mm += mm2;
                 base_sc += (b.q_end - b.q_start) as i32;
@@ -1144,6 +1197,42 @@ fn try_single_anchor_indel_rescue(
     best
 }
 
+/// Reusable per-worker scratch buffers to eliminate per-read heap allocations.
+#[derive(Default)]
+pub struct AlignScratch {
+    anchors: Vec<Anchor>,
+    win_ranges: Vec<(usize, usize, u32)>,
+    win: Vec<Anchor>,
+    dp_score: Vec<i32>,
+    dp_prev: Vec<Option<(usize, Bridge)>>,
+    order: Vec<usize>,
+    used_in_win: Vec<bool>,
+    chain_idx: Vec<usize>,
+    chain_br: Vec<Bridge>,
+    chain_ancs: Vec<Anchor>,
+    cands1: Vec<MateAlign>,
+    cands2: Vec<MateAlign>,
+}
+
+impl AlignScratch {
+    pub fn new() -> Self {
+        Self {
+            anchors: Vec::with_capacity(64),
+            win_ranges: Vec::with_capacity(16),
+            win: Vec::with_capacity(32),
+            dp_score: Vec::with_capacity(32),
+            dp_prev: Vec::with_capacity(32),
+            order: Vec::with_capacity(32),
+            used_in_win: Vec::with_capacity(32),
+            chain_idx: Vec::with_capacity(16),
+            chain_br: Vec::with_capacity(16),
+            chain_ancs: Vec::with_capacity(16),
+            cands1: Vec::with_capacity(8),
+            cands2: Vec::with_capacity(8),
+        }
+    }
+}
+
 /// Align a single mate from its precomputed MMP seeds, returning candidate alignments
 /// sorted deterministically by descending score, then `(chr_idx, pos, is_rev)`.
 pub fn align_mate_from_seeds(
@@ -1155,9 +1244,28 @@ pub fn align_mate_from_seeds(
     extend_5p: bool,
     extend_3p: bool,
 ) -> Vec<MateAlign> {
+    let mut scratch = AlignScratch::new();
+    let mut out = Vec::new();
+    align_mate_from_seeds_into(idx, cfg, q_fwd, q_rc, seeds, extend_5p, extend_3p, &mut scratch, &mut out);
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn align_mate_from_seeds_into(
+    idx: &GenomeIndex,
+    cfg: &Config,
+    q_fwd: &[u8],
+    q_rc: &[u8],
+    seeds: &[CudaSeed],
+    extend_5p: bool,
+    extend_3p: bool,
+    scratch: &mut AlignScratch,
+    out: &mut Vec<MateAlign>,
+) {
+    out.clear();
     let qlen = q_fwd.len() as u32;
     if qlen == 0 || seeds.is_empty() {
-        return Vec::new();
+        return;
     }
 
     let max_intron = if cfg.align_intron_max > 0 {
@@ -1173,7 +1281,6 @@ pub fn align_mate_from_seeds(
             && s.mmp_len as u32 == qlen
             && (s.sa_hi - s.sa_lo) as usize <= cfg.out_filter_multimap_nmax + 2
     }) {
-        let mut out = Vec::with_capacity(4);
         let span_pen = genomic_len_penalty(cfg, qlen);
         let score = qlen as i32 + span_pen;
         for &s in seeds {
@@ -1210,7 +1317,7 @@ pub fn align_mate_from_seeds(
                 .then_with(|| a.pos.cmp(&b.pos))
                 .then_with(|| a.is_rev.cmp(&b.is_rev))
         });
-        return out;
+        return;
     }
 
     // Two-tier seed expansion:
@@ -1233,7 +1340,7 @@ pub fn align_mate_from_seeds(
         1u8
     };
 
-    let cands = align_mate_tier(
+    align_mate_tier(
         idx,
         cfg,
         q_fwd,
@@ -1247,15 +1354,29 @@ pub fn align_mate_from_seeds(
         } else {
             None
         },
+        scratch,
+        out,
     );
     if !can_prune_weak_strand {
-        return cands;
+        return;
     }
     let min_ok_score = (cfg.out_filter_score_min_over_lread * qlen as f64) as i32;
-    if cands.first().is_some_and(|c| c.score >= min_ok_score) {
-        return cands;
+    if out.first().is_some_and(|c| c.score >= min_ok_score) {
+        return;
     }
-    align_mate_tier(idx, cfg, q_fwd, q_rc, seeds, max_intron, extend_5p, extend_3p, None)
+    align_mate_tier(
+        idx,
+        cfg,
+        q_fwd,
+        q_rc,
+        seeds,
+        max_intron,
+        extend_5p,
+        extend_3p,
+        None,
+        scratch,
+        out,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1269,12 +1390,15 @@ fn align_mate_tier(
     extend_5p: bool,
     extend_3p: bool,
     only_strand: Option<u8>,
-) -> Vec<MateAlign> {
+    scratch: &mut AlignScratch,
+    candidates: &mut Vec<MateAlign>,
+) {
+    candidates.clear();
     let qlen = q_fwd.len() as u32;
 
     // Expand seeds into genomic anchors (cap per-seed expansion to avoid repeat blowup)
     let expand_cap = (cfg.out_filter_multimap_nmax.max(16) * 4).min(200);
-    let mut anchors: Vec<Anchor> = Vec::with_capacity(seeds.len() * 2);
+    scratch.anchors.clear();
 
     for s in seeds {
         if let Some(st) = only_strand {
@@ -1292,7 +1416,7 @@ fn align_mate_tier(
             if let Some((chr_idx, pos)) = idx.global_to_chr(gpos) {
                 let mlen = s.mmp_len as u32;
                 if pos + mlen <= idx.chroms[chr_idx as usize].len {
-                    anchors.push(Anchor {
+                    scratch.anchors.push(Anchor {
                         chr_idx,
                         strand: s.strand,
                         q_start: s.q_pos as u32,
@@ -1304,13 +1428,13 @@ fn align_mate_tier(
             }
         }
     }
-    if anchors.is_empty() {
-        return Vec::new();
+    if scratch.anchors.is_empty() {
+        return;
     }
 
     // Sort anchors by (chr_idx, strand, g_start, q_start) and cluster into genomic windows
-    anchors.sort_unstable_by_key(|a| (a.chr_idx, a.strand, a.g_start, a.q_start));
-    anchors.dedup_by(|a, b| {
+    scratch.anchors.sort_unstable_by_key(|a| (a.chr_idx, a.strand, a.g_start, a.q_start));
+    scratch.anchors.dedup_by(|a, b| {
         a.chr_idx == b.chr_idx
             && a.strand == b.strand
             && a.q_start == b.q_start
@@ -1320,7 +1444,8 @@ fn align_mate_tier(
 
     // Partition into windows and sort windows by total anchor base coverage descending
     // so the best true genomic window is always evaluated FIRST!
-    let mut win_ranges: Vec<(usize, usize, u32)> = Vec::with_capacity(8);
+    scratch.win_ranges.clear();
+    let anchors = &scratch.anchors;
     let mut win_start = 0usize;
     while win_start < anchors.len() {
         let chr_idx = anchors[win_start].chr_idx;
@@ -1339,16 +1464,17 @@ fn align_mate_tier(
             cov += anchors[win_end].q_end - anchors[win_end].q_start;
             win_end += 1;
         }
-        win_ranges.push((win_start, win_end, cov));
+        scratch.win_ranges.push((win_start, win_end, cov));
         win_start = win_end;
     }
-    win_ranges.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    scratch.win_ranges.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
 
-    let mut candidates: Vec<MateAlign> = Vec::new();
     let mut best_score_so_far = i32::MIN;
     let min_good_score = (cfg.out_filter_score_min_over_lread * qlen as f64) as i32;
 
-    for (ws, we, cov) in win_ranges {
+    for ri in 0..scratch.win_ranges.len() {
+        let (ws, we, cov) = scratch.win_ranges[ri];
+        let anchors = &scratch.anchors;
         // Fast skip of weak single-anchor noise windows once we already have a strong alignment
         if we - ws == 1 && cov < 22 && best_score_so_far >= min_good_score {
             let a0 = anchors[ws];
@@ -1417,29 +1543,33 @@ fn align_mate_tier(
             }
         }
 
-        let mut win: Vec<Anchor> = anchors[ws..we].to_vec();
+        scratch.win.clear();
+        scratch.win.extend_from_slice(&anchors[ws..we]);
 
         // Sort window anchors by (q_start, g_start) for DAG chaining
-        win.sort_unstable_by_key(|a| (a.q_start, a.g_start));
-        if win.len() > cfg.seed_per_window_nmax {
-            win.sort_unstable_by(|a, b| {
+        scratch.win.sort_unstable_by_key(|a| (a.q_start, a.g_start));
+        if scratch.win.len() > cfg.seed_per_window_nmax {
+            scratch.win.sort_unstable_by(|a, b| {
                 (b.q_end - b.q_start)
                     .cmp(&(a.q_end - a.q_start))
                     .then_with(|| a.q_start.cmp(&b.q_start))
                     .then_with(|| a.g_start.cmp(&b.g_start))
             });
-            win.truncate(cfg.seed_per_window_nmax);
-            win.sort_unstable_by_key(|a| (a.q_start, a.g_start));
+            scratch.win.truncate(cfg.seed_per_window_nmax);
+            scratch.win.sort_unstable_by_key(|a| (a.q_start, a.g_start));
         }
 
+        let win = &scratch.win;
         let nw = win.len();
 
         // DP chaining across window anchors
-        let mut dp_score = vec![0i32; nw];
-        let mut dp_prev: Vec<Option<(usize, Bridge)>> = vec![None; nw];
+        scratch.dp_score.clear();
+        scratch.dp_score.resize(nw, 0);
+        scratch.dp_prev.clear();
+        scratch.dp_prev.resize(nw, None);
 
         for i in 0..nw {
-            dp_score[i] = (win[i].q_end - win[i].q_start) as i32;
+            scratch.dp_score[i] = (win[i].q_end - win[i].q_start) as i32;
             for j in 0..i {
                 if let Some(br) = evaluate_bridge(idx, cfg, q, win[j], win[i], max_intron) {
                     let add = match br {
@@ -1448,47 +1578,54 @@ fn align_mate_tier(
                         | Bridge::Insertion { score, .. }
                         | Bridge::Splice { score, .. } => score,
                     };
-                    let cand_sc = dp_score[j] + add;
-                    if cand_sc > dp_score[i] {
-                        dp_score[i] = cand_sc;
-                        dp_prev[i] = Some((j, br));
+                    let cand_sc = scratch.dp_score[j] + add;
+                    if cand_sc > scratch.dp_score[i] {
+                        scratch.dp_score[i] = cand_sc;
+                        scratch.dp_prev[i] = Some((j, br));
                     }
                 }
             }
         }
 
-        let mut order: Vec<usize> = (0..nw).collect();
-        order.sort_unstable_by(|&a, &b| dp_score[b].cmp(&dp_score[a]).then_with(|| a.cmp(&b)));
+        scratch.order.clear();
+        scratch.order.extend(0..nw);
+        let dp_sc = &scratch.dp_score;
+        scratch.order.sort_unstable_by(|&a, &b| dp_sc[b].cmp(&dp_sc[a]).then_with(|| a.cmp(&b)));
 
-        let mut used_in_win = vec![false; nw];
+        scratch.used_in_win.clear();
+        scratch.used_in_win.resize(nw, false);
         let mut tried = 0usize;
-        for end_i in order {
-            if used_in_win[end_i] {
+        for oi in 0..nw {
+            let end_i = scratch.order[oi];
+            if scratch.used_in_win[end_i] {
                 continue;
             }
-            let mut chain_idx = Vec::new();
-            let mut chain_br = Vec::new();
+            scratch.chain_idx.clear();
+            scratch.chain_br.clear();
             let mut cur = end_i;
             loop {
-                chain_idx.push(cur);
-                used_in_win[cur] = true;
-                if let Some((prev, br)) = dp_prev[cur] {
-                    chain_br.push(br);
+                scratch.chain_idx.push(cur);
+                scratch.used_in_win[cur] = true;
+                if let Some((prev, br)) = scratch.dp_prev[cur] {
+                    scratch.chain_br.push(br);
                     cur = prev;
                 } else {
                     break;
                 }
             }
-            chain_idx.reverse();
-            chain_br.reverse();
-            let chain_ancs: Vec<Anchor> = chain_idx.iter().map(|&k| win[k]).collect();
+            scratch.chain_idx.reverse();
+            scratch.chain_br.reverse();
+            scratch.chain_ancs.clear();
+            for &k in &scratch.chain_idx {
+                scratch.chain_ancs.push(win[k]);
+            }
 
             if let Some(ma) =
-                finalize_chain(idx, cfg, q, &chain_ancs, &chain_br, extend_5p, extend_3p)
+                finalize_chain(idx, cfg, q, &scratch.chain_ancs, &scratch.chain_br, extend_5p, extend_3p)
             {
                 let mut best_ma = ma;
                 // Only attempt single-anchor indel rescue on real anchors (>=25 bp), never noise hits!
-                if chain_ancs.len() == 1
+                if scratch.chain_ancs.len() == 1
                     && best_ma.mapped_len >= 25
                     && best_ma.mapped_len + 8 <= qlen
                 {
@@ -1496,7 +1633,7 @@ fn align_mate_tier(
                         idx,
                         cfg,
                         q,
-                        chain_ancs[0],
+                        scratch.chain_ancs[0],
                         extend_5p,
                         extend_3p,
                     ) {
@@ -1528,7 +1665,6 @@ fn align_mate_tier(
     candidates.dedup_by(|a, b| {
         a.chr_idx == b.chr_idx && a.pos == b.pos && a.is_rev == b.is_rev && a.cigar == b.cigar
     });
-    candidates
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1584,6 +1720,19 @@ pub fn align_se_from_seeds(
     q_rc: &[u8],
     seeds: &[CudaSeed],
 ) -> ReadResult {
+    let mut scratch = AlignScratch::new();
+    align_se_from_seeds_with_scratch(idx, cfg, q_fwd, q_rc, seeds, &mut scratch)
+}
+
+/// Align a single-end read using precomputed seeds and reusable per-worker scratch buffers.
+pub fn align_se_from_seeds_with_scratch(
+    idx: &GenomeIndex,
+    cfg: &Config,
+    q_fwd: &[u8],
+    q_rc: &[u8],
+    seeds: &[CudaSeed],
+    scratch: &mut AlignScratch,
+) -> ReadResult {
     let qlen = q_fwd.len() as u32;
     let ext5 = matches!(
         cfg.align_ends_type,
@@ -1591,8 +1740,10 @@ pub fn align_se_from_seeds(
     );
     let ext3 = matches!(cfg.align_ends_type, AlignEndsType::EndToEnd);
 
-    let cands = align_mate_from_seeds(idx, cfg, q_fwd, q_rc, seeds, ext5, ext3);
+    let mut cands = std::mem::take(&mut scratch.cands1);
+    align_mate_from_seeds_into(idx, cfg, q_fwd, q_rc, seeds, ext5, ext3, scratch, &mut cands);
     if cands.is_empty() {
+        scratch.cands1 = cands;
         return ReadResult {
             hits: Vec::new(),
             unmapped: Some(UnmappedReason::TooShort),
@@ -1603,7 +1754,7 @@ pub fn align_se_from_seeds(
     let mut best_fail: Option<UnmappedReason> = None;
     let mut best_score = i32::MIN;
 
-    for m in cands {
+    for m in cands.drain(..) {
         if !passing.is_empty() && m.score < best_score - cfg.out_filter_multimap_score_range {
             break;
         }
@@ -1643,6 +1794,7 @@ pub fn align_se_from_seeds(
             }
         }
     }
+    scratch.cands1 = cands;
 
     if passing.is_empty() {
         return ReadResult {
@@ -1680,6 +1832,23 @@ pub fn align_pe_from_seeds(
     q2_rc: &[u8],
     seeds2: &[CudaSeed],
 ) -> ReadResult {
+    let mut scratch = AlignScratch::new();
+    align_pe_from_seeds_with_scratch(idx, cfg, q1_fwd, q1_rc, seeds1, q2_fwd, q2_rc, seeds2, &mut scratch)
+}
+
+/// Align a paired-end read pair `(R1, R2)` using reusable per-worker scratch buffers.
+#[allow(clippy::too_many_arguments)]
+pub fn align_pe_from_seeds_with_scratch(
+    idx: &GenomeIndex,
+    cfg: &Config,
+    q1_fwd: &[u8],
+    q1_rc: &[u8],
+    seeds1: &[CudaSeed],
+    q2_fwd: &[u8],
+    q2_rc: &[u8],
+    seeds2: &[CudaSeed],
+    scratch: &mut AlignScratch,
+) -> ReadResult {
     let l1 = q1_fwd.len() as u32;
     let l2 = q2_fwd.len() as u32;
     let lread = l1 + l2;
@@ -1693,10 +1862,14 @@ pub fn align_pe_from_seeds(
     );
     let ext3 = matches!(cfg.align_ends_type, AlignEndsType::EndToEnd);
 
-    let c1 = align_mate_from_seeds(idx, cfg, q1_fwd, q1_rc, seeds1, ext5_1, ext3);
-    let c2 = align_mate_from_seeds(idx, cfg, q2_fwd, q2_rc, seeds2, ext5_2, ext3);
+    let mut c1 = std::mem::take(&mut scratch.cands1);
+    let mut c2 = std::mem::take(&mut scratch.cands2);
+    align_mate_from_seeds_into(idx, cfg, q1_fwd, q1_rc, seeds1, ext5_1, ext3, scratch, &mut c1);
+    align_mate_from_seeds_into(idx, cfg, q2_fwd, q2_rc, seeds2, ext5_2, ext3, scratch, &mut c2);
 
     if c1.is_empty() || c2.is_empty() {
+        scratch.cands1 = c1;
+        scratch.cands2 = c2;
         return ReadResult {
             hits: Vec::new(),
             unmapped: Some(UnmappedReason::TooShort),
@@ -1783,6 +1956,8 @@ pub fn align_pe_from_seeds(
             }
         }
     }
+    scratch.cands1 = c1;
+    scratch.cands2 = c2;
 
     if pairs.is_empty() {
         return ReadResult {

@@ -405,17 +405,29 @@ fn cmp_suffix_at_depth(genome: &[u8], suf: usize, q: &[u8], q_rem: usize, start_
     if start_d >= max_d {
         return if max_d == q_rem { 0 } else { -1 };
     }
-    let lcp = simd::lcp_len(&genome[suf + start_d..suf + max_d], &q[start_d..max_d]);
-    let d = start_d + lcp;
+    // Fast inline compare for first bytes before invoking SIMD LCP FFI.
+    let g_slice = &genome[suf + start_d..suf + max_d];
+    let q_slice = &q[start_d..max_d];
+    let fast_lim = g_slice.len().min(16);
+    for i in 0..fast_lim {
+        let gb = g_slice[i];
+        let qb = q_slice[i];
+        if gb != qb || gb >= 4 {
+            return if gb < qb { -1 } else { 1 };
+        }
+    }
+    if fast_lim == max_d - start_d {
+        return if max_d == q_rem { 0 } else { -1 };
+    }
+    let lcp = simd::lcp_len(&g_slice[fast_lim..], &q_slice[fast_lim..]);
+    let d = start_d + fast_lim + lcp;
     if d < max_d {
         let gb = genome[suf + d];
         let qb = q[d];
         if gb < qb {
             -1
-        } else if gb > qb {
-            1
         } else {
-            // Both >= 4 (N or sentinel): matches GPU `gb != qb || gb >= 4` -> returns 1
+            // gb > qb, or both >= 4 (N or sentinel): matches GPU `gb != qb || gb >= 4` -> returns 1
             1
         }
     } else if d == q_rem {

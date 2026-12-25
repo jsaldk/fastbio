@@ -3,7 +3,10 @@
 use std::fmt::Write as FmtWrite;
 use std::io::{self, Write};
 
-use crate::align::{compute_md_tag, star_mapq, write_cigar_into, AlignmentHit, CigarOp, MateAlign};
+use crate::align::{
+    compute_md_tag, push_i32, push_u32, star_mapq, write_cigar_into, write_md_tag_into,
+    AlignmentHit, CigarOp, MateAlign,
+};
 use crate::cli::{Config, SamSort};
 use crate::gzip::BgzfWriter;
 use crate::index::GenomeIndex;
@@ -321,6 +324,319 @@ pub fn build_records_for_pe(
         } else {
             out.push(r2);
             out.push(r1);
+        }
+    }
+}
+
+/// Append reverse-complemented ASCII sequence directly into `dst`.
+#[inline]
+fn push_revcomp_ascii(dst: &mut String, seq: &[u8]) {
+    dst.reserve(seq.len());
+    for &b in seq.iter().rev() {
+        dst.push(match b {
+            b'A' | b'a' => 'T',
+            b'C' | b'c' => 'G',
+            b'G' | b'g' => 'C',
+            b'T' | b't' | b'U' | b'u' => 'A',
+            _ => 'N',
+        });
+    }
+}
+
+/// Append reversed quality string directly into `dst`.
+#[inline]
+fn push_rev_qual(dst: &mut String, qual: &[u8]) {
+    dst.reserve(qual.len());
+    for &b in qual.iter().rev() {
+        dst.push(b as char);
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn write_mate_attrs_direct(
+    idx: &GenomeIndex,
+    cfg: &Config,
+    m: &MateAlign,
+    q_oriented: &[u8],
+    nh: i32,
+    hi: i32,
+    as_score: i32,
+    nm_mm: i32,
+    xs: Option<u8>,
+    buf: &mut String,
+) {
+    let mut emitted_xs = false;
+    for attr in &cfg.out_sam_attributes {
+        match attr.as_str() {
+            "NH" => {
+                buf.push_str("\tNH:i:");
+                push_i32(buf, nh);
+            }
+            "HI" => {
+                buf.push_str("\tHI:i:");
+                push_i32(buf, hi);
+            }
+            "AS" => {
+                buf.push_str("\tAS:i:");
+                push_i32(buf, as_score);
+            }
+            "nM" => {
+                buf.push_str("\tnM:i:");
+                push_i32(buf, nm_mm);
+            }
+            "NM" => {
+                buf.push_str("\tNM:i:");
+                push_u32(buf, m.mismatches + m.del_bases + m.ins_bases);
+            }
+            "MD" => {
+                buf.push_str("\tMD:Z:");
+                write_md_tag_into(idx, m, q_oriented, buf);
+            }
+            "jM" => {
+                buf.push_str("\tjM:B:c");
+                if m.sjs.is_empty() {
+                    buf.push_str(",-1");
+                } else {
+                    for sj in &m.sjs {
+                        buf.push(',');
+                        let code = sj.motif as i32 + if sj.annotated { 20 } else { 0 };
+                        push_i32(buf, code);
+                    }
+                }
+            }
+            "jI" => {
+                buf.push_str("\tjI:B:i");
+                if m.sjs.is_empty() {
+                    buf.push_str(",-1");
+                } else {
+                    for sj in &m.sjs {
+                        buf.push(',');
+                        push_u32(buf, sj.start + 1);
+                        buf.push(',');
+                        push_u32(buf, sj.end);
+                    }
+                }
+            }
+            "XS" => {
+                if let Some(xs_ch) = xs {
+                    buf.push_str("\tXS:A:");
+                    buf.push(xs_ch as char);
+                    emitted_xs = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !emitted_xs && cfg.out_sam_strand_field == crate::cli::SamStrandField::IntronMotif {
+        if let Some(xs_ch) = xs {
+            buf.push_str("\tXS:A:");
+            buf.push(xs_ch as char);
+        }
+    }
+}
+
+/// Format SE alignment(s) directly to SAM text with zero `AlignRecord` heap allocations.
+pub fn format_sam_se_direct(
+    idx: &GenomeIndex,
+    cfg: &Config,
+    rec: &ReadRecord,
+    q_rc: &[u8],
+    hits: &[AlignmentHit],
+    buf: &mut String,
+) {
+    if hits.is_empty() {
+        if cfg.out_sam_unmapped_within {
+            buf.push_str(&rec.name);
+            buf.push_str("\t4\t*\t0\t0\t*\t*\t0\t0\t");
+            buf.push_str(unsafe { std::str::from_utf8_unchecked(&rec.seq_ascii) });
+            buf.push('\t');
+            if cfg.out_sam_mode_no_qs || rec.qual.is_empty() {
+                buf.push('*');
+            } else {
+                buf.push_str(unsafe { std::str::from_utf8_unchecked(&rec.qual) });
+            }
+            buf.push_str("\tNH:i:0\tHI:i:0\tAS:i:0\tnM:i:0\n");
+        }
+        return;
+    }
+
+    let nh = hits.len();
+    let mapq = star_mapq(nh) as u32;
+    for (hi_idx, h) in hits.iter().enumerate() {
+        let m = &h.mate1;
+        let mut flag = 0u32;
+        if m.is_rev {
+            flag |= 16;
+        }
+        if hi_idx > 0 {
+            flag |= 256;
+        }
+        buf.push_str(&rec.name);
+        buf.push('\t');
+        push_u32(buf, flag);
+        buf.push('\t');
+        buf.push_str(&idx.chroms[m.chr_idx as usize].name);
+        buf.push('\t');
+        push_u32(buf, m.pos + 1);
+        buf.push('\t');
+        push_u32(buf, mapq);
+        buf.push('\t');
+        write_cigar_into(buf, &m.cigar);
+        buf.push_str("\t*\t0\t0\t");
+        if m.is_rev {
+            push_revcomp_ascii(buf, &rec.seq_ascii);
+        } else {
+            buf.push_str(unsafe { std::str::from_utf8_unchecked(&rec.seq_ascii) });
+        }
+        buf.push('\t');
+        if cfg.out_sam_mode_no_qs || rec.qual.is_empty() {
+            buf.push('*');
+        } else if m.is_rev {
+            push_rev_qual(buf, &rec.qual);
+        } else {
+            buf.push_str(unsafe { std::str::from_utf8_unchecked(&rec.qual) });
+        }
+        let q_oriented = if m.is_rev { q_rc } else { &rec.seq_enc };
+        let xs = match h.xs_strand {
+            1 => Some(b'+'),
+            2 => Some(b'-'),
+            _ => None,
+        };
+        write_mate_attrs_direct(
+            idx,
+            cfg,
+            m,
+            q_oriented,
+            nh as i32,
+            cfg.out_sam_attr_ih_start + hi_idx as i32,
+            h.score,
+            h.total_nm as i32,
+            xs,
+            buf,
+        );
+        buf.push('\n');
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_one_pe_mate_direct(
+    idx: &GenomeIndex,
+    cfg: &Config,
+    rec: &ReadRecord,
+    q_rc: &[u8],
+    m: &MateAlign,
+    mate: &MateAlign,
+    flag: u32,
+    mapq: u32,
+    tlen: i32,
+    nh: i32,
+    hi: i32,
+    as_score: i32,
+    nm_mm: i32,
+    xs: Option<u8>,
+    buf: &mut String,
+) {
+    buf.push_str(&rec.name);
+    buf.push('\t');
+    push_u32(buf, flag);
+    buf.push('\t');
+    buf.push_str(&idx.chroms[m.chr_idx as usize].name);
+    buf.push('\t');
+    push_u32(buf, m.pos + 1);
+    buf.push('\t');
+    push_u32(buf, mapq);
+    buf.push('\t');
+    write_cigar_into(buf, &m.cigar);
+    buf.push('\t');
+    if mate.chr_idx == m.chr_idx {
+        buf.push('=');
+    } else {
+        buf.push_str(&idx.chroms[mate.chr_idx as usize].name);
+    }
+    buf.push('\t');
+    push_u32(buf, mate.pos + 1);
+    buf.push('\t');
+    push_i32(buf, tlen);
+    buf.push('\t');
+    if m.is_rev {
+        push_revcomp_ascii(buf, &rec.seq_ascii);
+    } else {
+        buf.push_str(unsafe { std::str::from_utf8_unchecked(&rec.seq_ascii) });
+    }
+    buf.push('\t');
+    if cfg.out_sam_mode_no_qs || rec.qual.is_empty() {
+        buf.push('*');
+    } else if m.is_rev {
+        push_rev_qual(buf, &rec.qual);
+    } else {
+        buf.push_str(unsafe { std::str::from_utf8_unchecked(&rec.qual) });
+    }
+    let q_oriented = if m.is_rev { q_rc } else { &rec.seq_enc };
+    write_mate_attrs_direct(idx, cfg, m, q_oriented, nh, hi, as_score, nm_mm, xs, buf);
+    buf.push('\n');
+}
+
+/// Format PE alignment(s) directly to SAM text with zero `AlignRecord` heap allocations.
+#[allow(clippy::too_many_arguments)]
+pub fn format_sam_pe_direct(
+    idx: &GenomeIndex,
+    cfg: &Config,
+    rec1: &ReadRecord,
+    q1_rc: &[u8],
+    rec2: &ReadRecord,
+    q2_rc: &[u8],
+    hits: &[AlignmentHit],
+    buf: &mut String,
+) {
+    if hits.is_empty() {
+        if cfg.out_sam_unmapped_within {
+            for (mate_i, r) in [(0u32, rec1), (1u32, rec2)] {
+                let flag = 1 | 4 | 8 | if mate_i == 0 { 64 } else { 128 };
+                buf.push_str(&r.name);
+                buf.push('\t');
+                push_u32(buf, flag);
+                buf.push_str("\t*\t0\t0\t*\t*\t0\t0\t");
+                buf.push_str(unsafe { std::str::from_utf8_unchecked(&r.seq_ascii) });
+                buf.push('\t');
+                if cfg.out_sam_mode_no_qs || r.qual.is_empty() {
+                    buf.push('*');
+                } else {
+                    buf.push_str(unsafe { std::str::from_utf8_unchecked(&r.qual) });
+                }
+                buf.push_str("\tNH:i:0\tHI:i:0\tAS:i:0\tnM:i:0\n");
+            }
+        }
+        return;
+    }
+
+    let nh = hits.len();
+    let mapq = star_mapq(nh) as u32;
+    for (hi_idx, h) in hits.iter().enumerate() {
+        let m1 = &h.mate1;
+        let m2 = h.mate2.as_ref().unwrap();
+        let sec_bit = if hi_idx > 0 { 256u32 } else { 0u32 };
+        let hi = cfg.out_sam_attr_ih_start + hi_idx as i32;
+        let xs = match h.xs_strand {
+            1 => Some(b'+'),
+            2 => Some(b'-'),
+            _ => None,
+        };
+        let left_pos = m1.pos.min(m2.pos);
+        let right_end = m1.ref_end.max(m2.ref_end);
+        let span = (right_end - left_pos) as i32;
+        let tlen1 = if m1.pos <= m2.pos { span } else { -span };
+        let tlen2 = -tlen1;
+
+        let flag1 = 1 | 2 | 64 | sec_bit | (if m1.is_rev { 16 } else { 0 }) | (if m2.is_rev { 32 } else { 0 });
+        let flag2 = 1 | 2 | 128 | sec_bit | (if m2.is_rev { 16 } else { 0 }) | (if m1.is_rev { 32 } else { 0 });
+
+        if m1.pos <= m2.pos {
+            write_one_pe_mate_direct(idx, cfg, rec1, q1_rc, m1, m2, flag1, mapq, tlen1, nh as i32, hi, h.score, h.total_nm as i32, xs, buf);
+            write_one_pe_mate_direct(idx, cfg, rec2, q2_rc, m2, m1, flag2, mapq, tlen2, nh as i32, hi, h.score, h.total_nm as i32, xs, buf);
+        } else {
+            write_one_pe_mate_direct(idx, cfg, rec2, q2_rc, m2, m1, flag2, mapq, tlen2, nh as i32, hi, h.score, h.total_nm as i32, xs, buf);
+            write_one_pe_mate_direct(idx, cfg, rec1, q1_rc, m1, m2, flag1, mapq, tlen1, nh as i32, hi, h.score, h.total_nm as i32, xs, buf);
         }
     }
 }

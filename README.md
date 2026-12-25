@@ -884,7 +884,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/star-fast/README.md">star-fast</a></b><br><sub>STAR 2.7.1a (<code>STAR</code> spliced RNA-seq) · <a href="https://github.com/alexdobin/STAR">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/bts635">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-13-4-34-2x.svg" alt="13.4-34.2x"><br><sub>67.3× PE 200k (1.87× v0.1) · 19.3× <code>genomeGenerate</code> (16t, v0.2.0)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-13-4-34-2x.svg" alt="13.4-34.2x"><br><sub>v0.3.0: 3.05× SE 16t (50.8× stk) · 2.57× PE 16t (~205× stk) · 2.36× <code>.fq.gz</code> · 1.97× BAM vs v0.2.0</sub></td>
       <td><sub>59.9s → <b>0.89s</b> (PE) · 8.90s → <b>0.46s</b> (idx)</sub></td>
       <td><sub>2.76G → <b>193M</b> RAM (−14.3×, 0 VRAM)</sub></td>
       <td><sub>SJ rec 0.9997 · Gene r=0.9972 · bit-exact</sub></td>

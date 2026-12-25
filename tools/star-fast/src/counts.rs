@@ -201,7 +201,9 @@ impl ChunkAccum {
         // Record splice junctions (deduplicated per read across mates, per locus)
         if !cfg.out_sj_filter_reads_unique_only || is_unique {
             for h in &res.hits {
-                let mut seen: Vec<(u32, u32, u32)> = Vec::new();
+                let mut seen_stack = [(0u32, 0u32, 0u32); 8];
+                let mut seen_len = 0usize;
+                let mut seen_overflow: Vec<(u32, u32, u32)> = Vec::new();
                 for sj in h
                     .mate1
                     .sjs
@@ -209,10 +211,17 @@ impl ChunkAccum {
                     .chain(h.mate2.iter().flat_map(|m| m.sjs.iter()))
                 {
                     let key = (sj.chr_idx, sj.start, sj.end);
-                    if seen.contains(&key) {
+                    if seen_stack[..seen_len].contains(&key)
+                        || (!seen_overflow.is_empty() && seen_overflow.contains(&key))
+                    {
                         continue;
                     }
-                    seen.push(key);
+                    if seen_len < seen_stack.len() {
+                        seen_stack[seen_len] = key;
+                        seen_len += 1;
+                    } else {
+                        seen_overflow.push(key);
+                    }
                     let e = self.sjs.entry(key).or_insert(SjStats {
                         strand: sj.strand,
                         motif: sj.motif,
@@ -270,7 +279,9 @@ impl ChunkAccum {
 
         // Collect unique overlapping genes across all aligned blocks of mate1 (and mate2 if PE)
         let max_ends = &idx.chr_gene_max_end[chr_idx];
-        let mut hit_genes: Vec<u32> = Vec::with_capacity(4);
+        let mut hg_stack = [0u32; 8];
+        let mut hg_len = 0usize;
+        let mut hg_overflow: Vec<u32> = Vec::new();
         for &(bs, be) in hit
             .mate1
             .blocks
@@ -285,16 +296,25 @@ impl ChunkAccum {
                     break;
                 }
                 let (_es, ee, gidx) = exons[k];
-                if ee > bs && !hit_genes.contains(&gidx) {
-                    hit_genes.push(gidx);
+                if ee > bs
+                    && !hg_stack[..hg_len].contains(&gidx)
+                    && (hg_overflow.is_empty() || !hg_overflow.contains(&gidx))
+                {
+                    if hg_len < hg_stack.len() {
+                        hg_stack[hg_len] = gidx;
+                        hg_len += 1;
+                    } else {
+                        hg_overflow.push(gidx);
+                    }
                 }
             }
         }
+        let total_hg = hg_len + hg_overflow.len();
 
         // Column 0: unstranded
-        match hit_genes.len() {
+        match total_hg {
             0 => self.n_nofeature[0] += 1,
-            1 => self.gene_counts[hit_genes[0] as usize][0] += 1,
+            1 => self.gene_counts[hg_stack[0] as usize][0] += 1,
             _ => self.n_ambiguous[0] += 1,
         }
 
@@ -307,7 +327,7 @@ impl ChunkAccum {
         let mut s2_hit: Option<u32> = None;
         let mut s2_cnt = 0usize;
 
-        for &g in &hit_genes {
+        for &g in hg_stack[..hg_len].iter().chain(hg_overflow.iter()) {
             let gs = idx.genes[g as usize].strand;
             if gs == m1_strand {
                 s1_hit = Some(g);

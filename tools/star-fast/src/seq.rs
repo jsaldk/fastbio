@@ -69,12 +69,28 @@ pub fn clean_read_name(raw: &str, sep: &str) -> String {
 }
 
 /// One sequence record from FASTA or FASTQ.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ReadRecord {
     pub name: String,
     pub seq_ascii: Vec<u8>,
     pub seq_enc: Vec<u8>,
     pub qual: Vec<u8>,
+}
+
+/// Trim read name at whitespace and at `read_name_sep` (e.g. '/'), writing into `dst`.
+#[inline]
+pub fn clean_read_name_into(raw: &str, sep: &str, dst: &mut String) {
+    dst.clear();
+    let s = raw.split_whitespace().next().unwrap_or(raw);
+    if !sep.is_empty() && sep != "-" {
+        if let Some(ch) = sep.chars().next() {
+            if let Some(idx) = s.find(ch) {
+                dst.push_str(&s[..idx]);
+                return;
+            }
+        }
+    }
+    dst.push_str(s);
 }
 
 /// Read an entire FASTA file (plain or .gz) into `(name, encoded_bases)` chromosomes.
@@ -269,6 +285,15 @@ impl FastxReader {
     }
 
     pub fn next_record(&mut self) -> Result<Option<ReadRecord>, String> {
+        let mut rec = ReadRecord::default();
+        if self.next_record_into(&mut rec)? {
+            Ok(Some(rec))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn next_record_into(&mut self, dst: &mut ReadRecord) -> Result<bool, String> {
         if let Some(h) = self.pending_header.take() {
             self.hdr_buf = h;
         } else {
@@ -278,7 +303,7 @@ impl FastxReader {
                     .read_line_bytes(&mut self.hdr_buf)
                     .map_err(|e| format!("read I/O error: {e}"))?;
                 if n == 0 {
-                    return Ok(None);
+                    return Ok(false);
                 }
                 if !self.hdr_buf.is_empty() {
                     break;
@@ -288,18 +313,16 @@ impl FastxReader {
 
         if self.hdr_buf[0] == b'@' {
             // FASTQ
-            let name = {
-                let raw_name = std::str::from_utf8(&self.hdr_buf[1..])
-                    .map_err(|_| "non-UTF8 FASTQ read name".to_string())?;
-                clean_read_name(raw_name, &self.name_sep)
-            };
+            let raw_name = std::str::from_utf8(&self.hdr_buf[1..])
+                .map_err(|_| "non-UTF8 FASTQ read name".to_string())?;
+            clean_read_name_into(raw_name, &self.name_sep, &mut dst.name);
 
             let n_seq = self
                 .src
                 .read_line_bytes(&mut self.seq_buf)
                 .map_err(|e| format!("FASTQ seq I/O error: {e}"))?;
             if n_seq == 0 {
-                return Err(format!("truncated FASTQ record for '{name}'"));
+                return Err(format!("truncated FASTQ record for '{}'", dst.name));
             }
 
             let n_plus = self
@@ -307,7 +330,7 @@ impl FastxReader {
                 .read_line_bytes(&mut self.line_buf)
                 .map_err(|e| format!("FASTQ '+' I/O error: {e}"))?;
             if n_plus == 0 {
-                return Err(format!("truncated FASTQ '+' line for '{name}'"));
+                return Err(format!("truncated FASTQ '+' line for '{}'", dst.name));
             }
 
             let n_qual = self
@@ -315,17 +338,16 @@ impl FastxReader {
                 .read_line_bytes(&mut self.qual_buf)
                 .map_err(|e| format!("FASTQ qual I/O error: {e}"))?;
             if n_qual == 0 {
-                return Err(format!("truncated FASTQ qual line for '{name}'"));
+                return Err(format!("truncated FASTQ qual line for '{}'", dst.name));
             }
 
-            Ok(Some(self.finalize_record_from_bufs(name, true)))
+            self.finalize_record_into(dst, true);
+            Ok(true)
         } else if self.hdr_buf[0] == b'>' {
             // FASTA
-            let name = {
-                let raw_name = std::str::from_utf8(&self.hdr_buf[1..])
-                    .map_err(|_| "non-UTF8 FASTA read name".to_string())?;
-                clean_read_name(raw_name, &self.name_sep)
-            };
+            let raw_name = std::str::from_utf8(&self.hdr_buf[1..])
+                .map_err(|_| "non-UTF8 FASTA read name".to_string())?;
+            clean_read_name_into(raw_name, &self.name_sep, &mut dst.name);
             self.seq_buf.clear();
             loop {
                 let n = self
@@ -344,7 +366,8 @@ impl FastxReader {
                 }
                 self.seq_buf.extend_from_slice(&self.line_buf);
             }
-            Ok(Some(self.finalize_record_from_bufs(name, false)))
+            self.finalize_record_into(dst, false);
+            Ok(true)
         } else {
             Err(format!(
                 "invalid FASTQ/FASTA header byte 0x{:02x} (expected '@' or '>')",
@@ -353,35 +376,30 @@ impl FastxReader {
         }
     }
 
-    fn finalize_record_from_bufs(&self, name: String, has_qual: bool) -> ReadRecord {
+    fn finalize_record_into(&self, dst: &mut ReadRecord, has_qual: bool) {
         let len = self.seq_buf.len();
         let start = self.clip5p.min(len);
         let end = len.saturating_sub(self.clip3p).max(start);
         let slice = &self.seq_buf[start..end];
-        let mut seq_ascii = Vec::with_capacity(slice.len());
-        let mut seq_enc = Vec::with_capacity(slice.len());
+        let slen = slice.len();
+        dst.seq_ascii.clear();
+        dst.seq_enc.clear();
+        dst.seq_ascii.reserve(slen);
+        dst.seq_enc.reserve(slen);
         for &b in slice {
             let enc = encode_base(b);
-            seq_enc.push(enc);
-            seq_ascii.push(decode_base(enc));
+            dst.seq_enc.push(enc);
+            dst.seq_ascii.push(decode_base(enc));
         }
-        let qual = if has_qual && self.qual_buf.len() == len {
-            let mut q = self.qual_buf[start..end].to_vec();
+        dst.qual.clear();
+        if has_qual && self.qual_buf.len() == len {
+            dst.qual.extend_from_slice(&self.qual_buf[start..end]);
             if self.qs_add != 0 {
-                for qb in &mut q {
+                for qb in &mut dst.qual {
                     let v = (*qb as i32 + self.qs_add).clamp(33, 126);
                     *qb = v as u8;
                 }
             }
-            q
-        } else {
-            Vec::new()
-        };
-        ReadRecord {
-            name,
-            seq_ascii,
-            seq_enc,
-            qual,
         }
     }
 }

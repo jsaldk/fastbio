@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use crate::align::{self, ReadResult};
+use crate::align::{self, AlignScratch, ReadResult};
 use crate::bam::{
-    build_records_for_pe, build_records_for_se, build_sam_header, format_sam_record,
-    write_bam_header, write_bam_record, AlignRecord,
+    build_records_for_pe, build_records_for_se, build_sam_header, format_sam_pe_direct,
+    format_sam_record, format_sam_se_direct, write_bam_header, write_bam_record, AlignRecord,
 };
 use crate::cli::{Config, DeviceMode, OutStd, RunMode, SamFormat, SamSort, TwoPassMode};
 use crate::counts::ChunkAccum;
@@ -96,7 +96,7 @@ fn run_align_reads(cfg: &Config) -> Result<(), String> {
 
     let mut log_out = String::new();
     log_out.push_str(&format!(
-        "star-fast 0.2.0 (STAR 2.7.1a drop-in)\ncommand: {}\nSIMD ISA: {}\n",
+        "star-fast 0.3.0 (STAR 2.7.1a drop-in)\ncommand: {}\nSIMD ISA: {}\n",
         cfg.raw_cmdline,
         simd::isa_name()
     ));
@@ -447,6 +447,12 @@ fn execute_mapping_pass(
 
     let mut batch1: Vec<ReadRecord> = Vec::with_capacity(BATCH_SIZE);
     let mut batch2: Vec<ReadRecord> = Vec::with_capacity(if is_pe { BATCH_SIZE } else { 0 });
+    let mut worker_scratches: Vec<AlignScratch> = (0..n_threads).map(|_| AlignScratch::new()).collect();
+    let max_sub_chunks = (n_threads * 4).max(1);
+    let mut chunk_sam_texts: Vec<String> = vec![String::new(); max_sub_chunks];
+    let mut chunk_records: Vec<Vec<AlignRecord>> = vec![Vec::new(); max_sub_chunks];
+    let mut chunk_unm1: Vec<String> = vec![String::new(); max_sub_chunks];
+    let mut chunk_unm2: Vec<String> = vec![String::new(); max_sub_chunks];
 
     // Reusable GPU batch buffers
     let mut gpu_seeds_buf: Vec<CudaSeed> = Vec::new();
@@ -455,8 +461,6 @@ fn execute_mapping_pass(
     let mut rc2: Vec<Vec<u8>> = Vec::new();
 
     loop {
-        batch1.clear();
-        batch2.clear();
         let remaining = if max_reads >= 0 {
             (max_reads as u64).saturating_sub(read_counter) as usize
         } else {
@@ -466,66 +470,88 @@ fn execute_mapping_pass(
         if target == 0 {
             break;
         }
+        let mut batch1_len = 0usize;
+        let mut batch2_len = 0usize;
         if let Some(ref mut rdr2) = r2 {
             if n_threads >= 2 {
                 let (res1, res2) = std::thread::scope(|s| {
                     let b1 = &mut batch1;
                     let b2 = &mut batch2;
-                    let h1 = s.spawn(|| -> Result<(), String> {
-                        for _ in 0..target {
-                            match r1.next_record()? {
-                                Some(rec) => b1.push(rec),
-                                None => break,
+                    let h1 = s.spawn(|| -> Result<usize, String> {
+                        let mut n = 0usize;
+                        for i in 0..target {
+                            if i == b1.len() {
+                                b1.push(ReadRecord::default());
+                            }
+                            if r1.next_record_into(&mut b1[i])? {
+                                n += 1;
+                            } else {
+                                break;
                             }
                         }
-                        Ok(())
+                        Ok(n)
                     });
-                    let h2 = s.spawn(|| -> Result<(), String> {
-                        for _ in 0..target {
-                            match rdr2.next_record()? {
-                                Some(rec) => b2.push(rec),
-                                None => break,
+                    let h2 = s.spawn(|| -> Result<usize, String> {
+                        let mut n = 0usize;
+                        for i in 0..target {
+                            if i == b2.len() {
+                                b2.push(ReadRecord::default());
+                            }
+                            if rdr2.next_record_into(&mut b2[i])? {
+                                n += 1;
+                            } else {
+                                break;
                             }
                         }
-                        Ok(())
+                        Ok(n)
                     });
                     (h1.join().unwrap(), h2.join().unwrap())
                 });
-                res1?;
-                res2?;
-                if batch2.len() < batch1.len() {
+                batch1_len = res1?;
+                batch2_len = res2?;
+                if batch2_len < batch1_len {
                     return Err("paired-end R2 file ended before R1".to_string());
                 }
-                if batch2.len() > batch1.len() {
-                    batch2.truncate(batch1.len());
+                if batch2_len > batch1_len {
+                    batch2_len = batch1_len;
                 }
             } else {
-                for _ in 0..target {
-                    match r1.next_record()? {
-                        Some(rec1) => {
-                            let rec2 = rdr2
-                                .next_record()?
-                                .ok_or_else(|| "paired-end R2 file ended before R1".to_string())?;
-                            batch1.push(rec1);
-                            batch2.push(rec2);
+                for i in 0..target {
+                    if i == batch1.len() {
+                        batch1.push(ReadRecord::default());
+                    }
+                    if r1.next_record_into(&mut batch1[i])? {
+                        if i == batch2.len() {
+                            batch2.push(ReadRecord::default());
                         }
-                        None => break,
+                        if !rdr2.next_record_into(&mut batch2[i])? {
+                            return Err("paired-end R2 file ended before R1".to_string());
+                        }
+                        batch1_len += 1;
+                        batch2_len += 1;
+                    } else {
+                        break;
                     }
                 }
             }
         } else {
-            for _ in 0..target {
-                match r1.next_record()? {
-                    Some(rec1) => batch1.push(rec1),
-                    None => break,
+            for i in 0..target {
+                if i == batch1.len() {
+                    batch1.push(ReadRecord::default());
+                }
+                if r1.next_record_into(&mut batch1[i])? {
+                    batch1_len += 1;
+                } else {
+                    break;
                 }
             }
         }
-        if batch1.is_empty() {
+        let _ = batch2_len;
+        if batch1_len == 0 {
             break;
         }
 
-        let batch_n = batch1.len();
+        let batch_n = batch1_len;
         let base_order = read_counter;
         read_counter += batch_n as u64;
 
@@ -540,8 +566,12 @@ fn execute_mapping_pass(
             }
             // Compute RC and pack flat arrays
             let total_mates = if is_pe { batch_n * 2 } else { batch_n };
-            let total_bases: usize = batch1.iter().map(|r| r.seq_enc.len()).sum::<usize>()
-                + batch2.iter().map(|r| r.seq_enc.len()).sum::<usize>();
+            let total_bases: usize = batch1[..batch_n].iter().map(|r| r.seq_enc.len()).sum::<usize>()
+                + if is_pe {
+                    batch2[..batch_n].iter().map(|r| r.seq_enc.len()).sum::<usize>()
+                } else {
+                    0
+                };
             let mut flat_fwd = Vec::with_capacity(total_bases);
             let mut flat_rc = Vec::with_capacity(total_bases);
             let mut offsets = Vec::with_capacity(total_mates);
@@ -585,14 +615,16 @@ fn execute_mapping_pass(
         let sub_chunks = (n_threads * 4).min(batch_n).max(1);
         let sub_size = batch_n.div_ceil(sub_chunks);
 
-        let mut chunk_sam_texts: Vec<String> = vec![String::new(); sub_chunks];
-        let mut chunk_records: Vec<Vec<AlignRecord>> = vec![Vec::new(); sub_chunks];
-        let mut chunk_unm1: Vec<String> = vec![String::new(); sub_chunks];
-        let mut chunk_unm2: Vec<String> = vec![String::new(); sub_chunks];
+        for cid in 0..sub_chunks {
+            chunk_sam_texts[cid].clear();
+            chunk_records[cid].clear();
+            chunk_unm1[cid].clear();
+            chunk_unm2[cid].clear();
+        }
 
         let next_chunk = AtomicUsize::new(0);
-        let b1_ref = &batch1;
-        let b2_ref = &batch2;
+        let b1_ref = &batch1[..batch_n];
+        let b2_ref = if is_pe { &batch2[..batch_n] } else { &batch2[..0] };
         let rc1_ref = &rc1;
         let rc2_ref = &rc2;
         let gseeds_ref = &gpu_seeds_buf;
@@ -602,6 +634,7 @@ fn execute_mapping_pass(
         let sam_ptr = chunk_sam_texts.as_mut_ptr() as usize;
         let rec_ptr = chunk_records.as_mut_ptr() as usize;
         let wacc_ptr = worker_accums.as_mut_ptr() as usize;
+        let wscr_ptr = worker_scratches.as_mut_ptr() as usize;
         let u1_ptr = chunk_unm1.as_mut_ptr() as usize;
         let u2_ptr = chunk_unm2.as_mut_ptr() as usize;
 
@@ -615,6 +648,7 @@ fn execute_mapping_pass(
                     let mut local_seeds2 = Vec::with_capacity(MAX_SEEDS_PER_READ);
                     let mut local_recs = Vec::with_capacity(16);
                     let acc = unsafe { &mut *(wacc_ptr as *mut ChunkAccum).add(tid) };
+                    let scratch = unsafe { &mut *(wscr_ptr as *mut AlignScratch).add(tid) };
 
                     loop {
                         let cid = nc_ref.fetch_add(1, Ordering::Relaxed);
@@ -632,7 +666,10 @@ fn execute_mapping_pass(
                         let u2_out = unsafe { &mut *(u2_ptr as *mut String).add(cid) };
 
                         if emit_output && use_sam_text_fastpath {
-                            sam_out.reserve((hi - lo) * 260);
+                            let need = (hi - lo) * 260;
+                            if sam_out.capacity() < need {
+                                sam_out.reserve(need - sam_out.len());
+                            }
                         }
 
                         for i in lo..hi {
@@ -686,7 +723,7 @@ fn execute_mapping_pass(
                                     );
                                     &local_seeds2
                                 };
-                                let r = align::align_pe_from_seeds(
+                                let r = align::align_pe_from_seeds_with_scratch(
                                     idx,
                                     cfg,
                                     &rec1.seq_enc,
@@ -695,15 +732,17 @@ fn execute_mapping_pass(
                                     &rec2.seq_enc,
                                     q2_rc_slice,
                                     seeds2,
+                                    scratch,
                                 );
                                 (r, (rec1.seq_enc.len() + rec2.seq_enc.len()) as u64)
                             } else {
-                                let r = align::align_se_from_seeds(
+                                let r = align::align_se_from_seeds_with_scratch(
                                     idx,
                                     cfg,
                                     &rec1.seq_enc,
                                     q1_rc_slice,
                                     seeds1,
+                                    scratch,
                                 );
                                 (r, rec1.seq_enc.len() as u64)
                             };
@@ -718,42 +757,66 @@ fn execute_mapping_pass(
                                     }
                                 }
                                 if cfg.out_sam_format != SamFormat::None {
-                                    local_recs.clear();
-                                    let order = base_order + i as u64;
-                                    if is_pe {
-                                        let rec2 = &b2_ref[i];
-                                        let q2_rc_slice: &[u8] = if gpu_seeds_ready {
-                                            &rc2_ref[i]
-                                        } else {
-                                            &local_rc2
-                                        };
-                                        build_records_for_pe(
-                                            idx,
-                                            cfg,
-                                            order,
-                                            rec1,
-                                            q1_rc_slice,
-                                            rec2,
-                                            q2_rc_slice,
-                                            &res.hits,
-                                            &mut local_recs,
-                                        );
-                                    } else {
-                                        build_records_for_se(
-                                            idx,
-                                            cfg,
-                                            order,
-                                            rec1,
-                                            q1_rc_slice,
-                                            &res.hits,
-                                            &mut local_recs,
-                                        );
-                                    }
                                     if use_sam_text_fastpath {
-                                        for ar in &local_recs {
-                                            format_sam_record(idx, cfg, ar, sam_out);
+                                        if is_pe {
+                                            let rec2 = &b2_ref[i];
+                                            let q2_rc_slice: &[u8] = if gpu_seeds_ready {
+                                                &rc2_ref[i]
+                                            } else {
+                                                &local_rc2
+                                            };
+                                            format_sam_pe_direct(
+                                                idx,
+                                                cfg,
+                                                rec1,
+                                                q1_rc_slice,
+                                                rec2,
+                                                q2_rc_slice,
+                                                &res.hits,
+                                                sam_out,
+                                            );
+                                        } else {
+                                            format_sam_se_direct(
+                                                idx,
+                                                cfg,
+                                                rec1,
+                                                q1_rc_slice,
+                                                &res.hits,
+                                                sam_out,
+                                            );
                                         }
                                     } else {
+                                        local_recs.clear();
+                                        let order = base_order + i as u64;
+                                        if is_pe {
+                                            let rec2 = &b2_ref[i];
+                                            let q2_rc_slice: &[u8] = if gpu_seeds_ready {
+                                                &rc2_ref[i]
+                                            } else {
+                                                &local_rc2
+                                            };
+                                            build_records_for_pe(
+                                                idx,
+                                                cfg,
+                                                order,
+                                                rec1,
+                                                q1_rc_slice,
+                                                rec2,
+                                                q2_rc_slice,
+                                                &res.hits,
+                                                &mut local_recs,
+                                            );
+                                        } else {
+                                            build_records_for_se(
+                                                idx,
+                                                cfg,
+                                                order,
+                                                rec1,
+                                                q1_rc_slice,
+                                                &res.hits,
+                                                &mut local_recs,
+                                            );
+                                        }
                                         rec_out.append(&mut local_recs);
                                     }
                                 }

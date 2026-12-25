@@ -9,7 +9,7 @@
 
 ## Overview
 
-`star-fast` v0.2.0 is a clean-room, zero-dependency pure-Rust (`std`-only) + C11 AVX-512/AVX2/scalar SIMD + optional runtime-loaded (`dlopen`) dual CUDA 13 / CUDA 12 drop-in acceleration of **STAR 2.7.1a**.
+`star-fast` v0.3.0 is a clean-room, zero-dependency pure-Rust (`std`-only) + C11 AVX-512/AVX2/scalar SIMD + optional runtime-loaded (`dlopen`) dual CUDA 13 / CUDA 12 drop-in acceleration of **STAR 2.7.1a**.
 
 - **Pure CPU by default (`--device cpu`, `0 MiB` VRAM):** Never calls `dlopen` on any CUDA or NVIDIA library unless GPU execution is explicitly requested via `--device gpu`, `--gpu 1`, or `--device auto`.
 - **Zero external runtime dependencies:** The `star-fast` binary links only `libc.so.6`, `libm.so.6`, and `libgcc_s.so.1` (includes built-in pure-Rust RFC 1952/1951 GZIP decompression and native BGZF BAM writer). Optional CUDA shared libraries (`libstar_fast_cuda.so` and `libstar_fast_cuda_cu12.so`) link only `libc.so.6`.
@@ -20,7 +20,34 @@
 
 Measured head-to-head against unmodified **STAR 2.7.1a** on a real 37.9 Mbp fungal reference genome (*Aspergillus oryzae* RIB40, 12 contigs, 11,597 multi-exon genes, 24,037 real biological introns) with 200,000 single-end (100 bp) and 100,000 paired-end (2x100 bp = 200,000 reads) RNA-seq reads containing spliced junctions, SNPs, indels, multi-mappers, and unmapped reads.
 
-### CPU Mode (Default, `0 MiB` VRAM)
+### CPU Mode v0.3.0 vs v0.2.0 vs Stock STAR 2.7.1a (Default, `0 MiB` VRAM)
+
+Measured on a 36.0 Mbp 12-chromosome synthetic RNA-seq genome (6,000 multi-exon genes, 18,014 exons, canonical GT/AG and GC/AG introns, 200k SE 100 bp and 100k PE 2x100 bp reads with SNPs, indels, repeats, and unmapped reads, with `--quantMode GeneCounts`):
+
+```text
+Workload                        Threads   Stock STAR   v0.2.0   v0.3.0   v0.3.0 vs Stock   v0.3.0 vs v0.2.0   v0.3.0 Peak RAM
+--------------------------------------------------------------------------------------------------------------------------------
+genomeGenerate (36 Mbp+GTF)     16t       -            0.91s    0.90s    -                 1.01x              389 MiB
+alignReads SE 200k (100 bp)     1t        ~43s         6.71s    3.13s    ~13.7x            2.14x              218 MiB
+alignReads SE 200k (100 bp)     8t        ~31s         1.81s    0.81s    ~38.3x            2.23x              218 MiB
+alignReads SE 200k (100 bp)     16t       ~31s         1.86s    0.61s    ~50.8x            3.05x              212 MiB
+alignReads PE 100k pairs        1t        ~118s        3.72s    3.73s    ~31.6x            1.00x              242 MiB
+alignReads PE 100k pairs        8t        ~117s        1.70s    0.85s    ~137.6x           2.00x              246 MiB
+alignReads PE 100k pairs        16t       ~119s        1.49s    0.58s    ~205.2x           2.57x              243 MiB
+alignReads SE 200k (.fq.gz)     16t       -            1.82s    0.77s    -                 2.36x              253 MiB
+alignReads SE 200k (BAM)        16t       -            1.69s    0.86s    -                 1.97x              225 MiB
+```
+
+**What changed in v0.3.0:**
+- Zero-copy direct SAM formatting with stack-buffered integer formatting (bypasses `AlignRecord` construction, cloning, and `std::fmt`).
+- Reusable per-batch `ReadRecord` and chunk output buffers, plus reusable per-worker `AlignScratch` buffers across reads.
+- Slicing-by-8 `const` CRC-32 table (accelerates both GZIP decompression and BGZF BAM output), 9-bit primary Huffman lookup table, cached fixed DEFLATE tables, and `extend_from_within` LZ77 copies.
+- Inline short-slice scoring and prefix comparison to eliminate C FFI call overhead on short anchors and suffix-array binary search steps.
+- Stack-buffered gene-overlap and splice-junction deduplication in `GeneCounts` / `SJ.out.tab` aggregation.
+- Single-lookup `sj_map` query in splice-bridge evaluation.
+- 100% byte-exact parity vs `v0.2.0` across SE/PE/gzip SAM bodies, BAM alignment payloads, `SJ.out.tab`, `ReadsPerGene.out.tab`, and 1t==8t==16t determinism.
+
+### CPU Mode (Real *A. oryzae* RIB40 400k Reads, v0.2.0 baseline, `0 MiB` VRAM)
 
 ```text
 Workload                        Mode       Speedup   Time (Before -> After)   Peak RAM (Before -> After)   Parity vs STAR 2.7.1a
