@@ -98,6 +98,16 @@ static inline uint64_t kaiju_update_si_inline(const KaijuFastFmi *f, uint8_t c,
             *out0 = n0;
             *out1 = n1;
             return n1 - n0;
+        } else {
+            /* Spans bwt_lo -> bwt_hi inside the same 128-byte block: reuse single super_occ/occ_mid lookup */
+            const uint64_t mask_lo = kaiju_eq_mask64(blk->bwt_lo, c);
+            const uint64_t mask_hi = kaiju_eq_mask64(blk->bwt_hi, c);
+            const uint64_t n0 = base - (uint64_t)kaiju_popcnt64(mask_lo >> off0);
+            const uint64_t n1 = base + (uint64_t)kaiju_popcnt64(mask_hi & ((1ULL << (off1 - 64U)) - 1ULL));
+            if (n0 >= n1) return 0ULL;
+            *out0 = n0;
+            *out1 = n1;
+            return n1 - n0;
         }
     }
 
@@ -275,6 +285,9 @@ void KAIJU_FN(_fmi_get_suffix_batch)(const KaijuFastFmi *f,
                     pos[l] = npos;
                     if ((npos & check_mask) != 0ULL) {
                         __builtin_prefetch(&f->blocks[npos >> 7], 0, 1);
+                    } else if ((npos >> chpt_exp) > nseq_bias) {
+                        size_t chpt_idx = (size_t)((npos >> chpt_exp) - nseq_bias - 1ULL);
+                        __builtin_prefetch(sa + chpt_idx * (size_t)nbytes, 0, 1);
                     }
                 }
             }

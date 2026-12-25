@@ -113,7 +113,7 @@ impl<'a> GetOpt<'a> {
     }
 
     fn next(&mut self, spec: &str) -> Result<Option<(char, Option<String>)>, String> {
-        while self.idx < self.args.len() {
+        if self.idx < self.args.len() {
             let cur = &self.args[self.idx];
             if self.char_pos == 0 {
                 if !cur.starts_with('-') || cur == "-" {

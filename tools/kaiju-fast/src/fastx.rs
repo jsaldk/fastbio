@@ -8,7 +8,7 @@
 use flate2::read::MultiGzDecoder;
 use memchr::memchr;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 const READ_BUF_SIZE: usize = 2 * 1024 * 1024; // 2 MiB chunked buffered reads
@@ -42,9 +42,9 @@ impl FastxReader {
             .map_err(|e| format!("Error reading {}: {}", path.display(), e))?;
         let is_gzip = n == 2 && magic == [0x1f, 0x8b];
 
-        // Reopen cleanly from offset 0 so MultiGzDecoder / raw File see the full stream.
-        let file = File::open(path)
-            .map_err(|e| format!("Could not open file {}: {}", path.display(), e))?;
+        // Rewind to offset 0 so MultiGzDecoder / raw File see the full stream without reopening.
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("Error seeking {}: {}", path.display(), e))?;
         let inner: Box<dyn Read + Send> = if is_gzip {
             Box::new(MultiGzDecoder::new(file))
         } else {

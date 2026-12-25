@@ -14,7 +14,7 @@ const SEG_MAXTRIM: usize = 50;
 const SEG_MAXBOGUS: i32 = 2;
 const ALPHASIZE: usize = 20;
 const LN_20: f64 = 2.9957322735539909;
-const LN_2: f64 = 0.69314718055994530941723212145818;
+const LN_2: f64 = std::f64::consts::LN_2;
 
 const LNFACT_TAB_LEN: usize = 10001;
 const FIXED_SCALE: f64 = 1_000_000_000.0; // 1e9 -> exact to 9 decimal places, zero float drift

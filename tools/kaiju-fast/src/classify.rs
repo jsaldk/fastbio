@@ -126,87 +126,87 @@ const BLOSUM_SUBST: [[u8; 19]; 20] = [
 /// Indices >= 64 (resulting from any 0xFF non-ACGTU base) map to b'*'.
 const CODON_TO_AA: [u8; 256] = {
     let mut t = [b'*'; 256];
-    // A = 0, C = 1, G = 2, T = 3
+    // A = 0, C = 1, G = 2, T = 3, index = (b0 << 4) | (b1 << 2) | b2
     // AA*
-    t[(0 << 4) | (0 << 2) | 0] = b'K'; // AAA
-    t[(0 << 4) | (0 << 2) | 1] = b'N'; // AAC
-    t[(0 << 4) | (0 << 2) | 2] = b'K'; // AAG
-    t[(0 << 4) | (0 << 2) | 3] = b'N'; // AAT
+    t[0] = b'K'; // AAA
+    t[1] = b'N'; // AAC
+    t[2] = b'K'; // AAG
+    t[3] = b'N'; // AAT
     // AC*
-    t[(0 << 4) | (1 << 2) | 0] = b'T'; // ACA
-    t[(0 << 4) | (1 << 2) | 1] = b'T'; // ACC
-    t[(0 << 4) | (1 << 2) | 2] = b'T'; // ACG
-    t[(0 << 4) | (1 << 2) | 3] = b'T'; // ACT
+    t[4] = b'T'; // ACA
+    t[5] = b'T'; // ACC
+    t[6] = b'T'; // ACG
+    t[7] = b'T'; // ACT
     // AG*
-    t[(0 << 4) | (2 << 2) | 0] = b'R'; // AGA
-    t[(0 << 4) | (2 << 2) | 1] = b'S'; // AGC
-    t[(0 << 4) | (2 << 2) | 2] = b'R'; // AGG
-    t[(0 << 4) | (2 << 2) | 3] = b'S'; // AGT
+    t[8] = b'R'; // AGA
+    t[9] = b'S'; // AGC
+    t[10] = b'R'; // AGG
+    t[11] = b'S'; // AGT
     // AT*
-    t[(0 << 4) | (3 << 2) | 0] = b'I'; // ATA
-    t[(0 << 4) | (3 << 2) | 1] = b'I'; // ATC
-    t[(0 << 4) | (3 << 2) | 2] = b'M'; // ATG
-    t[(0 << 4) | (3 << 2) | 3] = b'I'; // ATT
+    t[12] = b'I'; // ATA
+    t[13] = b'I'; // ATC
+    t[14] = b'M'; // ATG
+    t[15] = b'I'; // ATT
     // CA*
-    t[(1 << 4) | (0 << 2) | 0] = b'Q'; // CAA
-    t[(1 << 4) | (0 << 2) | 1] = b'H'; // CAC
-    t[(1 << 4) | (0 << 2) | 2] = b'Q'; // CAG
-    t[(1 << 4) | (0 << 2) | 3] = b'H'; // CAT
+    t[16] = b'Q'; // CAA
+    t[17] = b'H'; // CAC
+    t[18] = b'Q'; // CAG
+    t[19] = b'H'; // CAT
     // CC*
-    t[(1 << 4) | (1 << 2) | 0] = b'P'; // CCA
-    t[(1 << 4) | (1 << 2) | 1] = b'P'; // CCC
-    t[(1 << 4) | (1 << 2) | 2] = b'P'; // CCG
-    t[(1 << 4) | (1 << 2) | 3] = b'P'; // CCT
+    t[20] = b'P'; // CCA
+    t[21] = b'P'; // CCC
+    t[22] = b'P'; // CCG
+    t[23] = b'P'; // CCT
     // CG*
-    t[(1 << 4) | (2 << 2) | 0] = b'R'; // CGA
-    t[(1 << 4) | (2 << 2) | 1] = b'R'; // CGC
-    t[(1 << 4) | (2 << 2) | 2] = b'R'; // CGG
-    t[(1 << 4) | (2 << 2) | 3] = b'R'; // CGT
+    t[24] = b'R'; // CGA
+    t[25] = b'R'; // CGC
+    t[26] = b'R'; // CGG
+    t[27] = b'R'; // CGT
     // CT*
-    t[(1 << 4) | (3 << 2) | 0] = b'L'; // CTA
-    t[(1 << 4) | (3 << 2) | 1] = b'L'; // CTC
-    t[(1 << 4) | (3 << 2) | 2] = b'L'; // CTG
-    t[(1 << 4) | (3 << 2) | 3] = b'L'; // CTT
+    t[28] = b'L'; // CTA
+    t[29] = b'L'; // CTC
+    t[30] = b'L'; // CTG
+    t[31] = b'L'; // CTT
     // GA*
-    t[(2 << 4) | (0 << 2) | 0] = b'E'; // GAA
-    t[(2 << 4) | (0 << 2) | 1] = b'D'; // GAC
-    t[(2 << 4) | (0 << 2) | 2] = b'E'; // GAG
-    t[(2 << 4) | (0 << 2) | 3] = b'D'; // GAT
+    t[32] = b'E'; // GAA
+    t[33] = b'D'; // GAC
+    t[34] = b'E'; // GAG
+    t[35] = b'D'; // GAT
     // GC*
-    t[(2 << 4) | (1 << 2) | 0] = b'A'; // GCA
-    t[(2 << 4) | (1 << 2) | 1] = b'A'; // GCC
-    t[(2 << 4) | (1 << 2) | 2] = b'A'; // GCG
-    t[(2 << 4) | (1 << 2) | 3] = b'A'; // GCT
+    t[36] = b'A'; // GCA
+    t[37] = b'A'; // GCC
+    t[38] = b'A'; // GCG
+    t[39] = b'A'; // GCT
     // GG*
-    t[(2 << 4) | (2 << 2) | 0] = b'G'; // GGA
-    t[(2 << 4) | (2 << 2) | 1] = b'G'; // GGC
-    t[(2 << 4) | (2 << 2) | 2] = b'G'; // GGG
-    t[(2 << 4) | (2 << 2) | 3] = b'G'; // GGT
+    t[40] = b'G'; // GGA
+    t[41] = b'G'; // GGC
+    t[42] = b'G'; // GGG
+    t[43] = b'G'; // GGT
     // GT*
-    t[(2 << 4) | (3 << 2) | 0] = b'V'; // GTA
-    t[(2 << 4) | (3 << 2) | 1] = b'V'; // GTC
-    t[(2 << 4) | (3 << 2) | 2] = b'V'; // GTG
-    t[(2 << 4) | (3 << 2) | 3] = b'V'; // GTT
+    t[44] = b'V'; // GTA
+    t[45] = b'V'; // GTC
+    t[46] = b'V'; // GTG
+    t[47] = b'V'; // GTT
     // TA*
-    t[(3 << 4) | (0 << 2) | 0] = b'*'; // TAA
-    t[(3 << 4) | (0 << 2) | 1] = b'Y'; // TAC
-    t[(3 << 4) | (0 << 2) | 2] = b'*'; // TAG
-    t[(3 << 4) | (0 << 2) | 3] = b'Y'; // TAT
+    t[48] = b'*'; // TAA
+    t[49] = b'Y'; // TAC
+    t[50] = b'*'; // TAG
+    t[51] = b'Y'; // TAT
     // TC*
-    t[(3 << 4) | (1 << 2) | 0] = b'S'; // TCA
-    t[(3 << 4) | (1 << 2) | 1] = b'S'; // TCC
-    t[(3 << 4) | (1 << 2) | 2] = b'S'; // TCG
-    t[(3 << 4) | (1 << 2) | 3] = b'S'; // TCT
+    t[52] = b'S'; // TCA
+    t[53] = b'S'; // TCC
+    t[54] = b'S'; // TCG
+    t[55] = b'S'; // TCT
     // TG*
-    t[(3 << 4) | (2 << 2) | 0] = b'*'; // TGA
-    t[(3 << 4) | (2 << 2) | 1] = b'C'; // TGC
-    t[(3 << 4) | (2 << 2) | 2] = b'W'; // TGG
-    t[(3 << 4) | (2 << 2) | 3] = b'C'; // TGT
+    t[56] = b'*'; // TGA
+    t[57] = b'C'; // TGC
+    t[58] = b'W'; // TGG
+    t[59] = b'C'; // TGT
     // TT*
-    t[(3 << 4) | (3 << 2) | 0] = b'L'; // TTA
-    t[(3 << 4) | (3 << 2) | 1] = b'F'; // TTC
-    t[(3 << 4) | (3 << 2) | 2] = b'L'; // TTG
-    t[(3 << 4) | (3 << 2) | 3] = b'F'; // TTT
+    t[60] = b'L'; // TTA
+    t[61] = b'F'; // TTC
+    t[62] = b'L'; // TTG
+    t[63] = b'F'; // TTT
     t
 };
 
@@ -294,6 +294,22 @@ impl ReadChunk {
             c.seq2_offs.push(0);
         }
         c
+    }
+
+    #[inline]
+    fn clear(&mut self, chunk_id: u64) {
+        self.chunk_id = chunk_id;
+        self.names.clear();
+        self.name_offs.clear();
+        self.name_offs.push(0);
+        self.seqs1.clear();
+        self.seq1_offs.clear();
+        self.seq1_offs.push(0);
+        if self.paired {
+            self.seqs2.clear();
+            self.seq2_offs.clear();
+            self.seq2_offs.push(0);
+        }
     }
 
     #[inline]
@@ -445,53 +461,6 @@ impl WorkerState {
         self.best_matches_si.clear();
         self.best_matches_verbose.clear();
         self.best_match_score = 0;
-    }
-
-    #[inline]
-    fn push_fragment(
-        &mut self,
-        seq: &[u8],
-        key: u32,
-        num_mm: u16,
-        seg_checked: bool,
-        diff: i32,
-        si0: u64,
-        si1: u64,
-        matchlen: i32,
-    ) {
-        let off = self.frag_pool.len() as u32;
-        self.frag_pool.extend_from_slice(seq);
-        let order = Reverse(self.next_seq_no);
-        self.next_seq_no += 1;
-        self.frag_heap.push(FragEntry {
-            key,
-            order,
-            pool_off: off,
-            pool_len: seq.len() as u32,
-            num_mm,
-            seg_checked,
-            diff,
-            si0,
-            si1,
-            matchlen,
-        });
-    }
-
-    #[inline]
-    fn maybe_add_initial_frag(&mut self, seq: &[u8], cfg: &ClassifyConfig) {
-        if seq.len() >= cfg.min_fragment_length {
-            match cfg.mode {
-                SearchMode::GreedyBlosum => {
-                    let score = calc_score(seq, 0);
-                    if score >= cfg.min_score {
-                        self.push_fragment(seq, score, 0, false, 0, 0, 0, 0);
-                    }
-                }
-                SearchMode::Mem => {
-                    self.push_fragment(seq, seq.len() as u32, 0, false, 0, 0, 0, 0);
-                }
-            }
-        }
     }
 
     /// Fast 3x-unrolled 6-frame translation with incremental BLOSUM62 score (zero modulo, zero second pass).
@@ -708,32 +677,77 @@ impl WorkerState {
 
     fn extract_protein_fragments(&mut self, prot: &[u8], cfg: &ClassifyConfig) {
         self.frames[0].clear();
+        let min_len = cfg.min_fragment_length;
+        let is_greedy = cfg.mode == SearchMode::GreedyBlosum;
+        let min_score = cfg.min_score;
         for &b in prot {
             let up = b.to_ascii_uppercase();
             if AA_TO_IDX[up as usize] < 20 {
                 self.frames[0].push(up);
             } else {
-                if self.frames[0].len() >= cfg.min_fragment_length {
-                    let tmp = self.frames[0].clone();
-                    self.maybe_add_initial_frag(&tmp, cfg);
+                let flen = self.frames[0].len();
+                if flen >= min_len {
+                    let key = if is_greedy {
+                        calc_score(&self.frames[0], 0)
+                    } else {
+                        flen as u32
+                    };
+                    if !is_greedy || key >= min_score {
+                        let off = self.frag_pool.len() as u32;
+                        self.frag_pool.extend_from_slice(&self.frames[0]);
+                        let order = Reverse(self.next_seq_no);
+                        self.next_seq_no += 1;
+                        self.frag_heap.push(FragEntry {
+                            key,
+                            order,
+                            pool_off: off,
+                            pool_len: flen as u32,
+                            num_mm: 0,
+                            seg_checked: false,
+                            diff: 0,
+                            si0: 0,
+                            si1: 0,
+                            matchlen: 0,
+                        });
+                    }
                 }
                 self.frames[0].clear();
             }
         }
-        if self.frames[0].len() >= cfg.min_fragment_length {
-            let tmp = self.frames[0].clone();
-            self.maybe_add_initial_frag(&tmp, cfg);
+        let flen = self.frames[0].len();
+        if flen >= min_len {
+            let key = if is_greedy {
+                calc_score(&self.frames[0], 0)
+            } else {
+                flen as u32
+            };
+            if !is_greedy || key >= min_score {
+                let off = self.frag_pool.len() as u32;
+                self.frag_pool.extend_from_slice(&self.frames[0]);
+                let order = Reverse(self.next_seq_no);
+                self.next_seq_no += 1;
+                self.frag_heap.push(FragEntry {
+                    key,
+                    order,
+                    pool_off: off,
+                    pool_len: flen as u32,
+                    num_mm: 0,
+                    seg_checked: false,
+                    diff: 0,
+                    si0: 0,
+                    si1: 0,
+                    matchlen: 0,
+                });
+            }
         }
     }
 
     fn get_next_fragment(&mut self, min_key: u32, cfg: &ClassifyConfig) -> Option<FragEntry> {
-        let mut f = loop {
-            let top = self.frag_heap.peek()?;
-            if top.key < min_key {
-                return None;
-            }
-            break self.frag_heap.pop()?;
-        };
+        let top = self.frag_heap.peek()?;
+        if top.key < min_key {
+            return None;
+        }
+        let mut f = self.frag_heap.pop()?;
 
         while cfg.seg && !f.seg_checked {
             let off = f.pool_off as usize;
@@ -845,11 +859,13 @@ impl WorkerState {
 
     #[inline]
     fn translate_to_nums(&mut self, pool_off: usize, pool_len: usize, index: &KaijuIndex) {
-        self.seq_num_buf.clear();
-        self.seq_num_buf.reserve(pool_len);
+        self.seq_num_buf.resize(pool_len, 0);
         let trans = &index.trans;
-        for &b in &self.frag_pool[pool_off..pool_off + pool_len] {
-            self.seq_num_buf.push(trans[(b & 0x7F) as usize]);
+        for (dst, &b) in self.seq_num_buf[..pool_len]
+            .iter_mut()
+            .zip(&self.frag_pool[pool_off..pool_off + pool_len])
+        {
+            *dst = trans[(b & 0x7F) as usize];
         }
     }
 
@@ -1055,9 +1071,7 @@ impl WorkerState {
             let head_match = self.match_buf[n - 1];
             if ql > longest_len {
                 self.best_matches_si.clear();
-                for k in 0..n {
-                    self.best_matches_si.push(self.match_buf[k]);
-                }
+                self.best_matches_si.extend_from_slice(&self.match_buf[..n]);
                 longest_len = ql;
                 if cfg.verbose {
                     self.best_matches_verbose.clear();
@@ -1065,9 +1079,7 @@ impl WorkerState {
                         .push((f.pool_off + head_match.qi as u32, head_match.ql as u32));
                 }
             } else if ql == longest_len {
-                for k in 0..n {
-                    self.best_matches_si.push(self.match_buf[k]);
-                }
+                self.best_matches_si.extend_from_slice(&self.match_buf[..n]);
                 if cfg.verbose {
                     self.best_matches_verbose
                         .push((f.pool_off + head_match.qi as u32, head_match.ql as u32));
@@ -1623,18 +1635,6 @@ impl WorkerState {
             }
         }
     }
-
-    fn process_chunk(
-        &mut self,
-        chunk: &ReadChunk,
-        index: &KaijuIndex,
-        taxonomy: Option<&Taxonomy>,
-        cfg: &ClassifyConfig,
-    ) -> Vec<u8> {
-        let mut out = Vec::with_capacity(chunk.len() * 40);
-        self.process_chunk_into(chunk, index, taxonomy, cfg, &mut out);
-        out
-    }
 }
 
 #[inline]
@@ -1709,6 +1709,7 @@ pub fn run_classify(
 fn read_next_chunk(
     reader1: &mut FastxReader,
     reader2: Option<&mut FastxReader>,
+    chunk: &mut ReadChunk,
     chunk_id: u64,
     in1_path: &Path,
     in2_path: Option<&Path>,
@@ -1717,9 +1718,8 @@ fn read_next_chunk(
     name2: &mut Vec<u8>,
     seq2: &mut Vec<u8>,
     line_scratch: &mut Vec<u8>,
-) -> Result<Option<ReadChunk>, String> {
-    let paired = reader2.is_some();
-    let mut chunk = ReadChunk::new(chunk_id, paired);
+) -> Result<bool, String> {
+    chunk.clear(chunk_id);
     let mut r2_opt = reader2;
 
     for _ in 0..CHUNK_READS {
@@ -1759,11 +1759,7 @@ fn read_next_chunk(
         }
     }
 
-    if chunk.len() == 0 {
-        Ok(None)
-    } else {
-        Ok(Some(chunk))
-    }
+    Ok(chunk.len() > 0)
 }
 
 fn run_single_threaded(
@@ -1783,11 +1779,13 @@ fn run_single_threaded(
     let mut seq2 = Vec::with_capacity(512);
     let mut line_scratch = Vec::with_capacity(512);
     let mut out_buf = Vec::with_capacity(1 << 18);
+    let mut chunk = ReadChunk::new(0, reader2.is_some());
     let mut chunk_id: u64 = 0;
 
-    while let Some(chunk) = read_next_chunk(
+    while read_next_chunk(
         reader1,
         reader2.as_deref_mut(),
+        &mut chunk,
         chunk_id,
         in1_path,
         in2_path,
@@ -1835,9 +1833,13 @@ fn run_multi_threaded(
     taxonomy: Option<&Taxonomy>,
     cfg: &ClassifyConfig,
 ) -> Result<(), String> {
+    let paired = reader2.is_some();
     let cap = (cfg.num_threads * 4).clamp(8, 64);
     let (work_tx, work_rx): (Sender<ReadChunk>, Receiver<ReadChunk>) = bounded(cap);
     let (out_tx, out_rx): (Sender<(u64, Vec<u8>)>, Receiver<(u64, Vec<u8>)>) = bounded(cap);
+    // Non-blocking recycle pools eliminate per-chunk heap churn with zero deadlock risk.
+    let (free_chunk_tx, free_chunk_rx): (Sender<ReadChunk>, Receiver<ReadChunk>) = bounded(cap + 2);
+    let (free_buf_tx, free_buf_rx): (Sender<Vec<u8>>, Receiver<Vec<u8>>) = bounded(cap + 2);
 
     let abort = AtomicBool::new(false);
     let first_err: Mutex<Option<String>> = Mutex::new(None);
@@ -1846,6 +1848,7 @@ fn run_multi_threaded(
         // 1. Writer thread: owns out_rx exclusively. On write error, drops out_rx + sets abort.
         let abort_ref = &abort;
         let err_ref = &first_err;
+        let buf_ret = free_buf_tx;
         scope.spawn(move || {
             let rx = out_rx;
             let mut pending: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
@@ -1856,12 +1859,14 @@ fn run_multi_threaded(
                     break;
                 }
                 pending.insert(cid, buf);
-                while let Some(data) = pending.remove(&next_id) {
+                while let Some(mut data) = pending.remove(&next_id) {
                     if let Err(e) = writer.write_all(&data) {
                         record_error(abort_ref, err_ref, format!("Write error: {}", e));
                         drop(rx);
                         return;
                     }
+                    data.clear();
+                    let _ = buf_ret.try_send(data);
                     next_id += 1;
                 }
             }
@@ -1884,6 +1889,8 @@ fn run_multi_threaded(
         for _ in 0..cfg.num_threads {
             let rx = work_rx.clone();
             let tx = out_tx.clone();
+            let chunk_ret = free_chunk_tx.clone();
+            let buf_pool = free_buf_rx.clone();
             let abort_w = &abort;
             scope.spawn(move || {
                 let mut state = WorkerState::new();
@@ -1892,7 +1899,12 @@ fn run_multi_threaded(
                         break;
                     }
                     let cid = chunk.chunk_id;
-                    let buf = state.process_chunk(&chunk, index, taxonomy, cfg);
+                    let mut buf = buf_pool
+                        .try_recv()
+                        .unwrap_or_else(|_| Vec::with_capacity(chunk.len() * 40));
+                    buf.clear();
+                    state.process_chunk_into(&chunk, index, taxonomy, cfg, &mut buf);
+                    let _ = chunk_ret.try_send(chunk);
                     if tx.send((cid, buf)).is_err() {
                         break;
                     }
@@ -1903,6 +1915,8 @@ fn run_multi_threaded(
         // Drop parent copies so channels close immediately when reader/workers finish!
         drop(work_rx);
         drop(out_tx);
+        drop(free_chunk_tx);
+        drop(free_buf_rx);
 
         // 3. Reader runs on main thread inside scope, owning work_tx exclusively.
         // Any error drops work_tx immediately, unblocking all workers cleanly!
@@ -1917,9 +1931,13 @@ fn run_multi_threaded(
             if abort.load(AtomicOrdering::Acquire) {
                 break;
             }
+            let mut chunk = free_chunk_rx
+                .try_recv()
+                .unwrap_or_else(|_| ReadChunk::new(chunk_id, paired));
             match read_next_chunk(
                 &mut reader1,
                 reader2.as_mut(),
+                &mut chunk,
                 chunk_id,
                 in1_path,
                 in2_path,
@@ -1929,13 +1947,13 @@ fn run_multi_threaded(
                 &mut seq2,
                 &mut line_scratch,
             ) {
-                Ok(Some(chunk)) => {
+                Ok(true) => {
                     chunk_id += 1;
                     if work_tx.send(chunk).is_err() {
                         break;
                     }
                 }
-                Ok(None) => break,
+                Ok(false) => break,
                 Err(msg) => {
                     record_error(&abort, &first_err, msg);
                     break;

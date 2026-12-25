@@ -621,9 +621,9 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>100% byte-exact <code>cmp</code> (23/23 verified, 1t=16t)</sub></td>
     </tr>
     <tr>
-      <td><b><a href="tools/kaiju-fast/README.md">kaiju-fast</a></b><br><sub>Kaiju (8 tools) · <a href="https://github.com/bioinformatics-centre/kaiju">Code</a> · <a href="https://doi.org/10.1038/ncomms11257">Paper</a></sub></td>
+      <td><b><a href="tools/kaiju-fast/README.md">kaiju-fast</a></b><br><sub>Kaiju (8 tools, v0.2.0) · <a href="https://github.com/bioinformatics-centre/kaiju">Code</a> · <a href="https://doi.org/10.1038/ncomms11257">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-6-2-24-9x.svg" alt="6.2-24.9x"><br><sub>6.5–7.0× SE/PE (16t; 19–25× vs 1t) · 7.9× <code>kaijuReport</code></sub></td>
+      <td><img height="20" src="assets/badges/cpu-6-2-24-9x.svg" alt="6.2-24.9x"><br><sub>6.5–7.0× SE/PE · +1.31× SE MEM 8t (v0.2) · 7.9× report</sub></td>
       <td><sub>4.39s → <b>0.63s</b> (PE Greedy, 16t) · 3.02s → <b>0.38s</b> (report)</sub></td>
       <td><sub>412M → <b>17.2M</b> (−24× report, 0 VRAM)</sub></td>
       <td><sub>100% byte-exact (23/23 verified · bidir <code>.fmi</code>)</sub></td>

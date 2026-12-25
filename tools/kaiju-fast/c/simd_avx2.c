@@ -7,8 +7,8 @@
 
 static inline uint64_t kaiju_eq_mask64(const uint8_t *half, uint8_t c) {
     const __m256i vc = _mm256_set1_epi8((char)c);
-    const __m256i v0 = _mm256_load_si256((const __m256i *)(const void *)half);
-    const __m256i v1 = _mm256_load_si256((const __m256i *)(const void *)(half + 32));
+    const __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)half);
+    const __m256i v1 = _mm256_loadu_si256((const __m256i *)(const void *)(half + 32));
     const uint32_t m0 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, vc));
     const uint32_t m1 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, vc));
     return (uint64_t)m0 | ((uint64_t)m1 << 32);

@@ -1216,6 +1216,7 @@ fn build_fast_fmi_parallel(
     let n_super = (bwtlen >> 16) + 1;
     // Every field of every KaijuBlock128 is written in parallel inside fill_superblock.
     let mut blocks: Vec<KaijuBlock128> = Vec::with_capacity(n_blocks);
+    #[allow(clippy::uninit_vec)]
     unsafe {
         blocks.set_len(n_blocks);
     }

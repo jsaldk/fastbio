@@ -7,7 +7,7 @@
 
 static inline uint64_t kaiju_eq_mask64(const uint8_t *half, uint8_t c) {
     const __m512i vc = _mm512_set1_epi8((char)c);
-    const __m512i v  = _mm512_load_si512((const void *)half);
+    const __m512i v  = _mm512_loadu_si512((const void *)half);
     return (uint64_t)_mm512_cmpeq_epi8_mask(v, vc);
 }
 

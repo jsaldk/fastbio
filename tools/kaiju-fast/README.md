@@ -45,6 +45,29 @@ addTaxonNames (-p)                   1t      2.78 s     0.36 s    7.81x  411.8 M
 
 ---
 
+## v0.2.0 Upgrade Notes & Measured Delta
+
+- **Non-blocking buffer recycling:** bounded `try_send` recycle pools reuse `ReadChunk` and output `Vec<u8>` buffers across multi-threaded workers (single-chunk reuse in `-z 1`), cutting allocator contention and peak RSS with zero deadlock risk.
+- **SIMD & FM-index polish:** switched BWT block loads to unaligned `_mm512_loadu_si512` / `_mm256_loadu_si256` (zero aligned ZMM ops), added a single-lookup same-block cross-half path in `kaiju_update_si_inline`, and added SA checkpoint prefetching in `kaiju_fmi_get_suffix_batch`.
+- **Zero-alloc hot paths & hygiene:** removed `clone()` per protein fragment, replaced `File::open` double-open with `seek(0)`, used `resize` + slice zip in `translate_to_nums`, used `extend_from_slice` in `classify_mem`, and cleared all `cargo clippy --all-targets` errors (0 compiler warnings).
+
+Interleaved **median of 3 runs** on a synthetic 15,000-protein (~4.5M AA) RefSeq-like database with **400,000 Illumina 150 bp** reads (x86_64 AVX2 backend):
+
+```text
+Workload               Threads  v0.1.0 Wall  v0.2.0 Wall  Speedup  v0.1.0 RSS  v0.2.0 RSS  Parity
+---------------------  -------  -----------  -----------  -------  ----------  ----------  ------------------
+SE MEM (400k reads)         1t      1.652 s      1.627 s    1.02x    50.0 MiB    50.0 MiB  100% byte-exact
+SE MEM (400k reads)         8t      0.338 s      0.259 s    1.31x    47.0 MiB    48.0 MiB  100% byte-exact
+SE MEM (400k reads)        16t      0.249 s      0.239 s    1.04x    48.0 MiB    47.0 MiB  100% exact (1t==16t)
+SE Greedy -e 3 (400k)       1t      2.046 s      2.009 s    1.02x    50.0 MiB    50.0 MiB  100% byte-exact
+SE Greedy -e 3 (400k)       8t      0.426 s      0.389 s    1.09x    48.0 MiB    47.0 MiB  100% byte-exact
+PE Greedy+SEG (400k)        8t      0.976 s      0.966 s    1.01x    49.7 MiB    49.7 MiB  100% byte-exact
+PE Greedy+SEG (400k)       16t      0.510 s      0.543 s    0.94x    57.8 MiB    54.8 MiB  100% exact (1t==16t)
+mkbwt + mkfmi              16t      0.122 s      0.112 s    1.09x    32.6 MiB    32.6 MiB  Bidir .fmi exact
+```
+
+---
+
 ## Parity & Compatibility Matrix
 
 All 36 automated parity checks + verbose and oversubscription gates pass 100% byte-exact against stock Kaiju:
