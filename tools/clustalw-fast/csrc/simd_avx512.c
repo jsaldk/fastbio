@@ -538,10 +538,20 @@ void cw_prf_score_matrix_avx512_i16(
             __m512i d1 = _mm512_madd_epi16(a, _mm512_loadu_si512((const void *)(p2 + (size_t)(j + 1) * 32)));
             __m512i d2 = _mm512_madd_epi16(a, _mm512_loadu_si512((const void *)(p2 + (size_t)(j + 2) * 32)));
             __m512i d3 = _mm512_madd_epi16(a, _mm512_loadu_si512((const void *)(p2 + (size_t)(j + 3) * 32)));
-            out_row[j + 0] = _mm512_reduce_add_epi32(d0) / 10;
-            out_row[j + 1] = _mm512_reduce_add_epi32(d1) / 10;
-            out_row[j + 2] = _mm512_reduce_add_epi32(d2) / 10;
-            out_row[j + 3] = _mm512_reduce_add_epi32(d3) / 10;
+            __m256i s0 = _mm256_add_epi32(_mm512_castsi512_si256(d0), _mm512_extracti64x4_epi64(d0, 1));
+            __m256i s1 = _mm256_add_epi32(_mm512_castsi512_si256(d1), _mm512_extracti64x4_epi64(d1, 1));
+            __m256i s2 = _mm256_add_epi32(_mm512_castsi512_si256(d2), _mm512_extracti64x4_epi64(d2, 1));
+            __m256i s3 = _mm256_add_epi32(_mm512_castsi512_si256(d3), _mm512_extracti64x4_epi64(d3, 1));
+            __m256i h01 = _mm256_hadd_epi32(s0, s1);
+            __m256i h23 = _mm256_hadd_epi32(s2, s3);
+            __m256i h = _mm256_hadd_epi32(h01, h23);
+            __m128i r = _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
+            int32_t tmp[4];
+            _mm_storeu_si128((__m128i *)tmp, r);
+            out_row[j + 0] = tmp[0] / 10;
+            out_row[j + 1] = tmp[1] / 10;
+            out_row[j + 2] = tmp[2] / 10;
+            out_row[j + 3] = tmp[3] / 10;
         }
         for (; j < n; j++) {
             __m512i d = _mm512_madd_epi16(a, _mm512_loadu_si512((const void *)(p2 + (size_t)j * 32)));

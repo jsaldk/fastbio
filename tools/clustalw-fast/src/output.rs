@@ -75,8 +75,7 @@ pub fn format_clustal(aln: &AlignmentData, params: &UserParams) -> String {
     let length = aln.length_longest();
     let names_width = aln
         .max_names
-        .min(MAXNAMESTODISPLAY)
-        .max(MINNAMESTODISPLAY);
+        .clamp(MINNAMESTODISPLAY, MAXNAMESTODISPLAY);
 
     let mut line_length = PAGEWIDTH.saturating_sub(names_width);
     line_length -= line_length % 10;
@@ -84,11 +83,7 @@ pub fn format_clustal(aln: &AlignmentData, params: &UserParams) -> String {
         line_length = LINELENGTH;
     }
 
-    let chunks = if length == 0 {
-        0
-    } else {
-        (length + line_length - 1) / line_length
-    };
+    let chunks = length.div_ceil(line_length);
 
     let mut out = String::with_capacity(nseqs * (length + 64));
     let _ = writeln!(
@@ -178,9 +173,9 @@ pub fn format_clustal(aln: &AlignmentData, params: &UserParams) -> String {
             if ident == nseqs {
                 sym = '*';
             } else if !params.dna_flag {
-                if cat1.iter().any(|&c| c == nseqs) {
+                if cat1.contains(&nseqs) {
                     sym = ':';
-                } else if cat2.iter().any(|&c| c == nseqs) {
+                } else if cat2.contains(&nseqs) {
                     sym = '.';
                 }
             }
@@ -238,11 +233,7 @@ pub fn format_fasta(aln: &AlignmentData, _params: &UserParams) -> String {
 pub fn format_phylip(aln: &AlignmentData) -> String {
     let nseqs = aln.num_seqs();
     let length = aln.length_longest();
-    let chunks = if length == 0 {
-        0
-    } else {
-        (length + GCG_LINELENGTH - 1) / GCG_LINELENGTH
-    };
+    let chunks = length.div_ceil(GCG_LINELENGTH);
 
     let mut out = String::new();
     let _ = write!(out, "{:>6} {:>6}", nseqs, length);
@@ -284,11 +275,7 @@ pub fn format_phylip(aln: &AlignmentData) -> String {
 pub fn format_nexus(aln: &AlignmentData, params: &UserParams) -> String {
     let nseqs = aln.num_seqs();
     let length = aln.length_longest();
-    let chunks = if length == 0 {
-        0
-    } else {
-        (length + GCG_LINELENGTH - 1) / GCG_LINELENGTH
-    };
+    let chunks = length.div_ceil(GCG_LINELENGTH);
     let dtype = if params.dna_flag { "DNA " } else { "PROTEIN " };
 
     let mut out = String::new();
@@ -368,7 +355,7 @@ pub fn format_gcg(aln: &AlignmentData, params: &UserParams) -> String {
     let nseqs = aln.num_seqs();
     let length = aln.length_longest();
     let mut all_checks = vec![0i32; nseqs + 1];
-    for i in 1..=nseqs {
+    for (i, check) in all_checks.iter_mut().enumerate().take(nseqs + 1).skip(1) {
         let s = &aln.seqs[i - 1];
         let slen = s.encoded.len().saturating_sub(1);
         let mut buf = Vec::with_capacity(length);
@@ -384,7 +371,7 @@ pub fn format_gcg(aln: &AlignmentData, params: &UserParams) -> String {
                 buf.push(b'.');
             }
         }
-        all_checks[i] = gcg_checksum(&buf);
+        *check = gcg_checksum(&buf);
     }
     let mut grand = 0i64;
     for ii in 1..=nseqs {
@@ -414,11 +401,7 @@ pub fn format_gcg(aln: &AlignmentData, params: &UserParams) -> String {
     }
     out.push_str("\n//\n");
 
-    let chunks = if length == 0 {
-        0
-    } else {
-        (length + GCG_LINELENGTH - 1) / GCG_LINELENGTH
-    };
+    let chunks = length.div_ceil(GCG_LINELENGTH);
     for block in 1..=chunks {
         out.push_str("\n\n");
         let pos1 = (block - 1) * GCG_LINELENGTH + 1;

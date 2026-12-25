@@ -61,7 +61,7 @@ fn fmt_cpp_double(v: f64) -> String {
     let raw = format!("{:.5e}", v);
     let parts: Vec<&str> = raw.split('e').collect();
     let exp: i32 = parts[1].parse().unwrap_or(0);
-    if exp < -4 || exp >= 6 {
+    if !(-4..6).contains(&exp) {
         let mant = parts[0].trim_end_matches('0').trim_end_matches('.');
         if exp >= 0 {
             format!("{mant}e+{exp:02}")

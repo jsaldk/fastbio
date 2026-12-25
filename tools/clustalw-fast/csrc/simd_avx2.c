@@ -197,6 +197,7 @@ void cw_pw_reverse_batch_avx2_i16(
     const __m256i v_se1  = _mm256_loadu_si256((const __m256i *)se1);
     const __m256i v_se2  = _mm256_loadu_si256((const __m256i *)se2);
     const __m256i v_target = _mm256_loadu_si256((const __m256i *)max_score);
+    const __m256i v_target_m1 = _mm256_sub_epi32(v_target, v_one);
 
     int32_t min_se1 = se1[0];
     int32_t min_se2 = se2[0];
@@ -275,7 +276,7 @@ void cw_pw_reverse_batch_avx2_i16(
             row_gt = _mm256_or_si256(row_gt, gt);
 
             __m256i reached = _mm256_and_si256(
-                _mm256_cmpgt_epi32(v_cost, _mm256_sub_epi32(v_target, v_one)), gt);
+                _mm256_cmpgt_epi32(v_cost, v_target_m1), gt);
             v_done = _mm256_or_si256(v_done, reached);
             row_elig = _mm256_andnot_si256(v_done, active_i);
         }

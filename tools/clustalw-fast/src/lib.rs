@@ -35,13 +35,13 @@ pub fn run(mut params: UserParams) -> Result<(), String> {
     match params.action {
         Action::Convert => {
             write_alignment(&aln, &params)?;
-            return Ok(());
+            Ok(())
         }
         Action::TreeFromAlign => {
-            return run_tree_from_alignment(&aln, &params);
+            run_tree_from_alignment(&aln, &params)
         }
         Action::Bootstrap => {
-            return run_bootstrap_tree(&aln, &params);
+            run_bootstrap_tree(&aln, &params)
         }
         Action::GuideTreeOnly => {
             if nseqs < 2 {
@@ -72,7 +72,7 @@ pub fn run(mut params: UserParams) -> Result<(), String> {
             };
             fs::write(&tree_path, newick)
                 .map_err(|e| format!("Cannot write guide tree [{tree_path}]: {e}"))?;
-            return Ok(());
+            Ok(())
         }
         Action::AlignUseOldTree => {
             if nseqs < 2 {
@@ -96,7 +96,7 @@ pub fn run(mut params: UserParams) -> Result<(), String> {
                 write_stats(sp, &aln, &params)?;
             }
             write_alignment(&aln, &params)?;
-            return Ok(());
+            Ok(())
         }
         Action::Align => {
             if nseqs < 2 {

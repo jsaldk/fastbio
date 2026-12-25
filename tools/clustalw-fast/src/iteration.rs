@@ -21,8 +21,8 @@ pub fn objective_score(aln: &AlignmentData, params: &UserParams) -> i64 {
     }
     let mut norm_w = vec![0.0f32; n];
     if sum_w > 0 {
-        for i in 0..w_len {
-            norm_w[i] = (aln.seq_weights[i] as f32) / (sum_w as f32);
+        for (dst, &w) in norm_w.iter_mut().zip(aln.seq_weights.iter()).take(w_len) {
+            *dst = (w as f32) / (sum_w as f32);
         }
     } else {
         for w in &mut norm_w {

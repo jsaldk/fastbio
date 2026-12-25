@@ -489,8 +489,7 @@ pub fn full_pairwise_align(aln: &AlignmentData, params: &UserParams) -> Result<S
                             max_se2 = max_se2.max(out_se2[k] as usize);
                         }
                         if max_se1 == 0 || max_se2 == 0 {
-                            for k in 0..n_active {
-                                let sj = active[k];
+                            for &sj in active.iter().take(n_active) {
                                 local_out.push((
                                     si + 1,
                                     sj + 1,
@@ -788,8 +787,7 @@ pub fn full_pairwise_align(aln: &AlignmentData, params: &UserParams) -> Result<S
                             ));
                         }
                     } else {
-                        for k in 0..n_active {
-                            let sj = active[k];
+                        for &sj in active.iter().take(n_active) {
                             let m = seq_n_ref[sj];
                             let seq2 = &aln.seqs[sj].encoded;
                             let go = calc_gap_open(

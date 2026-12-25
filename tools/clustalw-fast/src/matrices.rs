@@ -498,10 +498,8 @@ pub fn build_matrix(
     let mut ix = 0usize;
     let mut max_res = 0i32;
 
-    for i in 0..=MAX_AA {
-        let ti = xref[i];
-        for j in 0..=i {
-            let tj = xref[j];
+    for (i, &ti) in xref.iter().enumerate().take(MAX_AA + 1) {
+        for &tj in xref.iter().take(i + 1) {
             if ti != -1 && tj != -1 {
                 let k = mat_tri[ix] as i32;
                 let u = ti as usize;
@@ -521,10 +519,10 @@ pub fn build_matrix(
     max_res -= 1;
 
     let mut av3 = 0i32;
-    for i in 0..=MAX_AA {
-        for j in 0..=i {
+    for (i, row) in matrix.iter().enumerate().take(MAX_AA + 1) {
+        for (j, &val) in row.iter().enumerate().take(i + 1) {
             if i != j {
-                av3 += matrix[i][j];
+                av3 += val;
             }
         }
     }
@@ -533,20 +531,18 @@ pub fn build_matrix(
     let mat_avg_score = -av3;
 
     let mut min_val = matrix[0][0];
-    for i in 0..=MAX_AA {
-        for j in 1..=i {
-            if matrix[i][j] < min_val {
-                min_val = matrix[i][j];
+    for (i, row) in matrix.iter().enumerate().take(MAX_AA + 1) {
+        for &val in row.iter().take(i + 1).skip(1) {
+            if val < min_val {
+                min_val = val;
             }
         }
     }
 
     if !neg_flag && min_val < 0 {
-        for i in 0..=MAX_AA {
-            let ti = xref[i];
+        for &ti in xref.iter().take(MAX_AA + 1) {
             if ti != -1 {
-                for j in 0..=MAX_AA {
-                    let tj = xref[j];
+                for &tj in xref.iter().take(MAX_AA + 1) {
                     if tj != -1 {
                         matrix[ti as usize][tj as usize] -= min_val;
                     }
@@ -557,12 +553,12 @@ pub fn build_matrix(
 
     let gp1 = GAP_POS1 as usize;
     let gp2 = GAP_POS2 as usize;
-    for i in 0..gp1 {
-        matrix[i][gp1] = 0;
-        matrix[gp1][i] = 0;
-        matrix[i][gp2] = 0;
-        matrix[gp2][i] = 0;
+    for row in matrix.iter_mut().take(gp1) {
+        row[gp1] = 0;
+        row[gp2] = 0;
     }
+    matrix[gp1][..gp1].fill(0);
+    matrix[gp2][..gp1].fill(0);
     matrix[gp1][gp1] = 0;
     matrix[gp2][gp2] = 0;
     matrix[gp2][gp1] = 0;

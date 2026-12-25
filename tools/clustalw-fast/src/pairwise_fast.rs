@@ -10,9 +10,11 @@ const AA2DNA: [i32; 36] = [
 ];
 
 struct KtupIndex {
-    tptr: Vec<i32>, // 1..=len
-    pl: Vec<i32>,   // 1..=limit
+    codes: Vec<u32>, // 1..=n_ktups (0 = invalid)
+    head: Vec<u32>,  // len = limit + 2; slice for code c is pos[head[c]..head[c+1]]
+    pos: Vec<i32>,   // positions in strictly descending order (matches upstream pl/tptr)
     len: usize,
+    limit: usize,
 }
 
 fn build_ktup_index(seq: &[u8], dna_flag: bool, ktup: usize) -> KtupIndex {
@@ -20,16 +22,17 @@ fn build_ktup_index(seq: &[u8], dna_flag: bool, ktup: usize) -> KtupIndex {
     let base: usize = if dna_flag { 4 } else { MAX_AA + 1 };
     let mut pot = [0usize; 10];
     let mut p = 1usize;
-    for k in 1..=ktup {
-        pot[k] = p;
+    for slot in pot.iter_mut().skip(1).take(ktup) {
+        *slot = p;
         p *= base;
     }
     let limit = p;
-    let mut pl = vec![0i32; limit + 1];
-    let mut tptr = vec![0i32; len + 1];
+    let n_ktups = if len >= ktup { len - ktup + 1 } else { 0 };
+    let mut codes = vec![0u32; n_ktups + 1];
+    let mut counts = vec![0u32; limit + 1];
 
-    if len >= ktup {
-        for i in 1..=(len - ktup + 1) {
+    if n_ktups > 0 {
+        for i in 1..=n_ktups {
             let mut code = 0usize;
             let mut invalid = false;
             if dna_flag {
@@ -51,18 +54,40 @@ fn build_ktup_index(seq: &[u8], dna_flag: bool, ktup: usize) -> KtupIndex {
                     code += r * pot[j];
                 }
             }
-            if invalid {
-                continue;
+            if !invalid {
+                let c = code + 1;
+                codes[i] = c as u32;
+                counts[c] += 1;
             }
-            code += 1;
-            if pl[code] != 0 {
-                tptr[i] = pl[code];
-            }
-            pl[code] = i as i32;
         }
     }
 
-    KtupIndex { tptr, pl, len }
+    let mut head = vec![0u32; limit + 2];
+    let mut acc = 0u32;
+    for c in 1..=limit {
+        head[c] = acc;
+        acc += counts[c];
+    }
+    head[limit + 1] = acc;
+
+    let mut pos = vec![0i32; acc as usize];
+    let mut write = head[..=limit].to_vec();
+    for i in (1..=n_ktups).rev() {
+        let c = codes[i] as usize;
+        if c != 0 {
+            let w = write[c] as usize;
+            pos[w] = i as i32;
+            write[c] = (w + 1) as u32;
+        }
+    }
+
+    KtupIndex {
+        codes,
+        head,
+        pos,
+        len,
+        limit,
+    }
 }
 
 fn des_quick_sort(array1: &mut [i32], array2: &mut [i32], array_size: usize) {
@@ -118,14 +143,18 @@ fn des_quick_sort(array1: &mut [i32], array2: &mut [i32], array_size: usize) {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Frag {
+    fs: i32,
+    v1: i32,
+    v2: i32,
+    next: i32,
+}
+
 struct FastScratch {
-    accum0: Vec<i32>,
-    accum1: Vec<i32>,
-    accum2: Vec<i32>,
-    accum3: Vec<i32>,
-    accum4: Vec<i32>,
+    frags: Vec<Frag>,
     displ: Vec<i32>,
-    slopes: Vec<i32>,
+    slopes: Vec<u8>,
     diag_index: Vec<i32>,
 }
 
@@ -133,11 +162,7 @@ impl FastScratch {
     fn new(max_aln_len: usize) -> Self {
         let num = 2 * max_aln_len + 2;
         Self {
-            accum0: vec![0; num],
-            accum1: vec![0; num],
-            accum2: vec![0; num],
-            accum3: vec![0; num],
-            accum4: vec![0; num],
+            frags: vec![Frag::default(); num],
             displ: vec![0; num],
             slopes: vec![0; num],
             diag_index: vec![0; num],
@@ -145,19 +170,20 @@ impl FastScratch {
     }
 
     #[inline]
-    fn put_frag(&mut self, curr_frag: usize, max_so_far: &mut usize, fs: i32, v1: i32, v2: i32, flen: i32) {
-        self.accum0[curr_frag] = fs;
-        self.accum1[curr_frag] = v1;
-        self.accum2[curr_frag] = v2;
-        self.accum3[curr_frag] = flen;
+    fn put_frag(&mut self, curr_frag: usize, max_so_far: &mut usize, fs: i32, v1: i32, v2: i32) {
+        self.frags[curr_frag] = Frag {
+            fs,
+            v1,
+            v2,
+            next: 0,
+        };
 
         if *max_so_far == 0 {
             *max_so_far = 1;
-            self.accum4[curr_frag] = 0;
             return;
         }
-        if fs >= self.accum0[*max_so_far] {
-            self.accum4[curr_frag] = *max_so_far as i32;
+        if fs >= self.frags[*max_so_far].fs {
+            self.frags[curr_frag].next = *max_so_far as i32;
             *max_so_far = curr_frag;
             return;
         }
@@ -165,22 +191,20 @@ impl FastScratch {
         let mut end;
         loop {
             end = next;
-            next = self.accum4[next] as usize;
-            if fs >= self.accum0[next] {
+            next = self.frags[next].next as usize;
+            if fs >= self.frags[next].fs {
                 break;
             }
         }
-        self.accum4[curr_frag] = next as i32;
-        self.accum4[end] = curr_frag as i32;
+        self.frags[curr_frag].next = next as i32;
+        self.frags[end].next = curr_frag as i32;
     }
 
     #[allow(clippy::too_many_arguments)]
     fn pair_align(
         &mut self,
-        seq1: &[u8],
         idx1: &KtupIndex,
         idx2: &KtupIndex,
-        dna_flag: bool,
         ktup: usize,
         window: usize,
         window_gap: i32,
@@ -192,32 +216,33 @@ impl FastScratch {
         if l1 == 0 || l2 == 0 {
             return 0;
         }
-        let base: usize = if dna_flag { 4 } else { MAX_AA + 1 };
-        let mut pot = [0usize; 10];
-        let mut p = 1usize;
-        for k in 1..=ktup {
-            pot[k] = p;
-            p *= base;
-        }
-        let limit = p;
+        let limit = idx1.limit;
         let tl1 = l1 + l2 - 1;
+        let kt = ktup as i32;
+        let l2_i32 = l2 as i32;
 
+        self.slopes[1..=tl1].fill(0);
+        self.displ[1..=tl1].fill(0);
         for i in 1..=tl1 {
-            self.slopes[i] = 0;
-            self.displ[i] = 0;
             self.diag_index[i] = i as i32;
         }
 
+        let displ = &mut self.displ;
         for code in 1..=limit {
-            let mut vn1 = idx1.pl[code];
-            while vn1 != 0 {
-                let mut vn2 = idx2.pl[code];
-                while vn2 != 0 {
-                    let osptr = (vn1 - vn2 + l2 as i32) as usize;
-                    self.displ[osptr] += 1;
-                    vn2 = idx2.tptr[vn2 as usize];
+            let s1 = idx1.head[code] as usize;
+            let e1 = idx1.head[code + 1] as usize;
+            let s2 = idx2.head[code] as usize;
+            let e2 = idx2.head[code + 1] as usize;
+            if s1 == e1 || s2 == e2 {
+                continue;
+            }
+            let p1_slice = &idx1.pos[s1..e1];
+            let p2_slice = &idx2.pos[s2..e2];
+            for &vn1 in p1_slice {
+                let base_off = vn1 + l2_i32;
+                for &vn2 in p2_slice {
+                    displ[(base_off - vn2) as usize] += 1;
                 }
-                vn1 = idx1.tptr[vn1 as usize];
             }
         }
 
@@ -229,116 +254,88 @@ impl FastScratch {
                 let pos = self.diag_index[i] as usize;
                 let lo = if pos > window { pos - window } else { 1 };
                 let hi = (pos + window).min(tl1);
-                for l in lo..=hi {
-                    self.slopes[l] = 1;
-                }
+                self.slopes[lo..=hi].fill(1);
             }
         }
 
-        for i in 1..=tl1 {
-            self.displ[i] = 0;
-        }
+        self.displ[1..=tl1].fill(0);
 
         let mut curr_frag = 0usize;
         let mut max_so_far = 0usize;
         let frag_cap = 2 * max_aln_len;
-        self.accum0[0] = 0;
+        self.frags[0].fs = 0;
 
-        if l1 >= ktup {
-            for i in 1..=(l1 - ktup + 1) {
-                let mut encrypt = 0usize;
-                let mut invalid = false;
-                if dna_flag {
-                    for j in 1..=ktup {
-                        let r = AA2DNA[seq1[i + j - 1] as usize];
-                        if !(0..=3).contains(&r) {
-                            invalid = true;
-                            break;
-                        }
-                        encrypt += (r as usize) * pot[j];
-                    }
-                } else {
-                    for j in 1..=ktup {
-                        let r = seq1[i + j - 1] as usize;
-                        if r > MAX_AA {
-                            invalid = true;
-                            break;
-                        }
-                        encrypt += r * pot[j];
-                    }
-                }
-                if invalid {
+        let n_ktups = idx1.codes.len().saturating_sub(1);
+        for i in 1..=n_ktups {
+            let encrypt = idx1.codes[i] as usize;
+            if encrypt == 0 {
+                continue;
+            }
+            let s2 = idx2.head[encrypt] as usize;
+            let e2 = idx2.head[encrypt + 1] as usize;
+            if s2 == e2 {
+                continue;
+            }
+            let i_i32 = i as i32;
+            let base_off = i_i32 + l2_i32;
+            for &vn2 in &idx2.pos[s2..e2] {
+                let osptr = (base_off - vn2) as usize;
+                if self.slopes[osptr] != 1 {
                     continue;
                 }
-                encrypt += 1;
-                let mut vn2 = idx2.pl[encrypt];
-                while vn2 != 0 {
-                    let osptr = (i as i32 - vn2 + l2 as i32) as usize;
-                    if self.slopes[osptr] != 1 {
-                        vn2 = idx2.tptr[vn2 as usize];
-                        continue;
-                    }
-                    let mut flen = 0i32;
-                    let mut fs = ktup as i32;
-                    let mut next = max_so_far;
-                    loop {
-                        if next == 0 {
-                            curr_frag += 1;
-                            if curr_frag >= frag_cap {
-                                return if max_so_far == 0 {
-                                    0
-                                } else {
-                                    self.accum0[max_so_far]
-                                };
-                            }
-                            self.displ[osptr] = curr_frag as i32;
-                            self.put_frag(curr_frag, &mut max_so_far, fs, i as i32, vn2, flen);
-                            break;
-                        } else {
-                            let tv1 = self.accum1[next];
-                            let tv2 = self.accum2[next];
-                            let rel = if (i as i32) - vn2 == tv1 - tv2 {
-                                tv1 < i as i32
+                let diag = i_i32 - vn2;
+                let mut fs = kt;
+                let mut next = max_so_far;
+                loop {
+                    if next == 0 {
+                        curr_frag += 1;
+                        if curr_frag >= frag_cap {
+                            return if max_so_far == 0 {
+                                0
                             } else {
-                                tv1 + (ktup as i32) - 1 < i as i32 && tv2 + (ktup as i32) - 1 < vn2
+                                self.frags[max_so_far].fs
                             };
-                            if rel {
-                                if (i as i32) - vn2 == tv1 - tv2 {
-                                    if (i as i32) > tv1 + (ktup as i32) - 1 {
-                                        fs = self.accum0[next] + ktup as i32;
-                                    } else {
-                                        fs = self.accum0[next] + (i as i32 - tv1);
-                                    }
-                                    flen = next as i32;
-                                    next = 0;
-                                    continue;
-                                } else {
-                                    let d_idx = self.displ[osptr] as usize;
-                                    let subt1 = if d_idx == 0 {
-                                        ktup as i32
-                                    } else if (i as i32) > self.accum1[d_idx] + (ktup as i32) - 1 {
-                                        self.accum0[d_idx] + ktup as i32
-                                    } else {
-                                        self.accum0[d_idx] + (i as i32 - self.accum1[d_idx])
-                                    };
-                                    let subt2 = self.accum0[next] - window_gap + ktup as i32;
-                                    if subt2 > subt1 {
-                                        flen = next as i32;
-                                        fs = subt2;
-                                    } else {
-                                        flen = d_idx as i32;
-                                        fs = subt1;
-                                    }
-                                    next = 0;
-                                    continue;
-                                }
-                            } else {
-                                next = self.accum4[next] as usize;
-                                continue;
-                            }
                         }
+                        self.displ[osptr] = curr_frag as i32;
+                        self.put_frag(curr_frag, &mut max_so_far, fs, i_i32, vn2);
+                        break;
                     }
-                    vn2 = idx2.tptr[vn2 as usize];
+                    let fg = self.frags[next];
+                    let tv1 = fg.v1;
+                    let tv2 = fg.v2;
+                    let same_diag = diag == tv1 - tv2;
+                    let rel = if same_diag {
+                        tv1 < i_i32
+                    } else {
+                        tv1 + kt - 1 < i_i32 && tv2 + kt - 1 < vn2
+                    };
+                    if rel {
+                        if same_diag {
+                            fs = if i_i32 > tv1 + kt - 1 {
+                                fg.fs + kt
+                            } else {
+                                fg.fs + (i_i32 - tv1)
+                            };
+                            next = 0;
+                        } else {
+                            let d_idx = self.displ[osptr] as usize;
+                            let subt1 = if d_idx == 0 {
+                                kt
+                            } else {
+                                let df = self.frags[d_idx];
+                                if i_i32 > df.v1 + kt - 1 {
+                                    df.fs + kt
+                                } else {
+                                    df.fs + (i_i32 - df.v1)
+                                }
+                            };
+                            let subt2 = fg.fs - window_gap + kt;
+                            fs = subt2.max(subt1);
+                            next = 0;
+                        }
+                    } else {
+                        next = fg.next as usize;
+                    }
                 }
             }
         }
@@ -346,7 +343,7 @@ impl FastScratch {
         if max_so_far == 0 {
             0
         } else {
-            self.accum0[max_so_far]
+            self.frags[max_so_far].fs
         }
     }
 }
@@ -366,7 +363,7 @@ pub fn fast_pairwise_align(aln: &AlignmentData, params: &UserParams) -> SymMatri
     let percent = params.percent;
     let max_aln_len = aln.max_aln_len;
 
-    // Precompute k-tuple index ONCE per sequence (upstream recomputed O(N^2) times!)
+    // Precompute k-tuple CSR index ONCE per sequence
     let indices: Vec<KtupIndex> = aln
         .seqs
         .iter()
@@ -389,15 +386,11 @@ pub fn fast_pairwise_align(aln: &AlignmentData, params: &UserParams) -> SymMatri
                     if i >= num_seqs {
                         break;
                     }
-                    let seq_i = &aln.seqs[i].encoded;
                     let idx_i = &idx_ref[i];
-                    for j in (i + 1)..num_seqs {
-                        let idx_j = &idx_ref[j];
+                    for (j, idx_j) in idx_ref.iter().enumerate().skip(i + 1) {
                         let raw = scratch.pair_align(
-                            seq_i,
                             idx_i,
                             idx_j,
-                            dna_flag,
                             ktup,
                             window,
                             window_gap,

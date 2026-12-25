@@ -1,6 +1,6 @@
 [package]
 name = "clustalw-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "LGPL-3.0-only"
 description = "Clean-room, zero-dependency, SIMD-accelerated and multi-threaded drop-in replacement for ClustalW 2.1"

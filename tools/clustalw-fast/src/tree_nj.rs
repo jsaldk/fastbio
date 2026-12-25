@@ -1,3 +1,14 @@
+#![allow(
+    clippy::too_many_arguments,
+    clippy::needless_range_loop,
+    clippy::write_with_newline,
+    clippy::collapsible_if,
+    clippy::manual_swap,
+    clippy::manual_range_contains,
+    clippy::manual_slice_fill,
+    clippy::manual_clamp
+)]
+
 use std::fmt::Write as FmtWrite;
 use std::fs;
 

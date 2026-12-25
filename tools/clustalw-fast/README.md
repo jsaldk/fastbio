@@ -9,6 +9,42 @@ A clean-room, zero-dependency, drop-in Rust + C11 SIMD (`AVX-512` / `AVX2` / sca
 > - **Original repository / homepage:** <http://www.clustal.org/clustal2/>
 > - **License:** GNU Lesser General Public License v3.0 (`LGPL-3.0`, see [LICENSE](LICENSE)). Copyright (c) 2026 jsaldk.
 
+## v0.1.0 -> v0.2.0 CPU Upgrade
+
+Measured as the median of 3 runs on AMD EPYC 7452 (AVX2, Linux x86_64) comparing released `v0.1.0` against `v0.2.0` at 1, 8, and 16 threads. Peak RSS measured with `/usr/bin/time -v`.
+
+```text
+Workload                 v0.1.0 (1t / 8t / 16t)             v0.2.0 (1t / 8t / 16t)             16t Speedup   Parity
+------------------------ ---------------------------------- ---------------------------------- ------------- --------------------
+prot_50x200 (default)    0.2598s / 0.1059s / 0.1000s        0.1910s / 0.0406s / 0.0314s        3.18x         100% byte-identical
+prot_100x250 (default)   0.9808s / 0.1536s / 0.1041s        0.8772s / 0.1576s / 0.0896s        1.16x         100% byte-identical
+prot_100x250 (UPGMA)     0.9923s / 0.2631s / 0.2164s        0.9631s / 0.3535s / 0.1558s        1.39x         100% byte-identical
+dna_100x400 (default)    2.2229s / 0.3875s / 0.2302s        2.0449s / 0.3098s / 0.1781s        1.29x         100% byte-identical
+prot_200x300 (QUICKTREE) 2.1880s / 0.3591s / 0.2365s        1.7711s / 0.3314s / 0.2081s        1.14x         100% byte-identical
+prot_200x300 (default)   4.6216s / 0.6583s / 0.4047s        4.6474s / 0.6714s / 0.4059s        1.00x         100% byte-identical
+prot_300x300 (default)   9.9983s / 1.4109s / 0.8193s        9.7707s / 1.3420s / 0.7613s        1.08x         100% byte-identical
+```
+
+Peak RSS (1t / 8t / 16t, MiB):
+
+```text
+Workload                 v0.1.0 (MiB)         v0.2.0 (MiB)
+------------------------ -------------------- --------------------
+prot_50x200 (default)    2.0 /  2.0 /  2.0    2.0 /  2.0 /  2.0
+prot_100x250 (default)   2.0 /  3.0 /  2.0    2.0 /  4.0 /  3.0
+prot_100x250 (UPGMA)     3.0 /  3.0 /  3.0    2.0 /  3.0 /  3.0
+dna_100x400 (default)    4.0 / 14.0 / 14.0    3.0 / 12.0 / 11.0
+prot_200x300 (QUICKTREE) 3.0 /  7.0 /  7.7    4.0 /  8.0 /  8.0
+prot_200x300 (default)   4.0 /  6.0 /  6.0    3.0 /  9.0 /  5.0
+prot_300x300 (default)   5.0 /  6.0 /  9.9    4.0 /  9.0 /  8.9
+```
+
+Key v0.2.0 improvements:
+- Branchless Myers–Miller `prog_diff` inner loops with peeled end-gap boundaries, algebraic `p2_gap` cancellation in the reverse pass, and reusable per-worker `ProfileScratch` buffers (eliminating per-merge heap allocations and per-wave `Mutex` locking).
+- Row-major sparse `col_w` accumulation in `calc_profile_with_sub` and cached Pascarella lookup table.
+- CSR flat k-tuple indices with precomputed codes and compact 16-byte AoS `Frag` records (dead `flen` field removed) in `pairwise_fast.rs`.
+- Batched 4-way AVX-512 reduction in `cw_prf_score_matrix_avx512_i16`, hoisted `v_target_m1` in `cw_pw_reverse_batch_avx2_i16`, and clean `cargo clippy --all-targets -- -D warnings`.
+
 ## Benchmark Summary (CPU)
 
 Measured as the median of 3–5 interleaved runs on AMD EPYC 7452 (AVX2, Linux x86_64) comparing unmodified ClustalW 2.1 (single-threaded) against `clustalw-fast` at matched `1t` and `16t`. Peak RSS measured with `/usr/bin/time -v`.

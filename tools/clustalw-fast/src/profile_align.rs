@@ -1,4 +1,6 @@
-use std::sync::{Arc, Mutex};
+#![allow(clippy::too_many_arguments, clippy::type_complexity, clippy::needless_range_loop)]
+
+use std::sync::OnceLock;
 
 use crate::dist_matrix::SymMatrix;
 use crate::io::AlignmentData;
@@ -22,13 +24,98 @@ struct ProfileData {
 }
 
 impl ProfileData {
-    fn new(prf_len: usize) -> Self {
+    fn new() -> Self {
         Self {
-            cols: vec![[0i32; NUMRES]; prf_len + 2],
-            gap_col: vec![0i32; prf_len + 2],
-            len_col: vec![0i32; prf_len + 2],
+            cols: Vec::new(),
+            gap_col: Vec::new(),
+            len_col: Vec::new(),
         }
     }
+
+    fn reset(&mut self, prf_len: usize) {
+        let need = prf_len + 2;
+        self.cols.clear();
+        self.cols.resize(need, [0i32; NUMRES]);
+        self.gap_col.clear();
+        self.gap_col.resize(need, 0);
+        self.len_col.clear();
+        self.len_col.resize(need, 0);
+    }
+}
+
+struct GapCoeffScratch {
+    gaps: Vec<i32>,
+    v_weight: Vec<i32>,
+    res_weight: Vec<i32>,
+    hyd_weight: Vec<i32>,
+    hyd: Vec<u8>,
+    gap_pos: Vec<i32>,
+}
+
+impl GapCoeffScratch {
+    fn new() -> Self {
+        Self {
+            gaps: Vec::new(),
+            v_weight: Vec::new(),
+            res_weight: Vec::new(),
+            hyd_weight: Vec::new(),
+            hyd: Vec::new(),
+            gap_pos: Vec::new(),
+        }
+    }
+}
+
+struct ProfileScratch {
+    p1: ProfileData,
+    p2: ProfileData,
+    gap_sc: GapCoeffScratch,
+    score_mat: Vec<i32>,
+    p1_i16: Vec<i16>,
+    p2_i16: Vec<i16>,
+    hh: Vec<i32>,
+    dd: Vec<i32>,
+    rr: Vec<i32>,
+    ss: Vec<i32>,
+    gs: Vec<i32>,
+    displ: Vec<i32>,
+    path1: Vec<u8>,
+    path2: Vec<u8>,
+}
+
+impl ProfileScratch {
+    fn new() -> Self {
+        Self {
+            p1: ProfileData::new(),
+            p2: ProfileData::new(),
+            gap_sc: GapCoeffScratch::new(),
+            score_mat: Vec::new(),
+            p1_i16: Vec::new(),
+            p2_i16: Vec::new(),
+            hh: Vec::new(),
+            dd: Vec::new(),
+            rr: Vec::new(),
+            ss: Vec::new(),
+            gs: Vec::new(),
+            displ: Vec::new(),
+            path1: Vec::new(),
+            path2: Vec::new(),
+        }
+    }
+}
+
+fn pascarella_lut() -> &'static [i32; 32] {
+    static LUT: OnceLock<[i32; 32]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut lut = [0i32; 32];
+        for (idx, &ch) in PASCARELLA_RES.iter().enumerate() {
+            for r in 0..=MAX_AA {
+                if aa_code(r as u8) == ch {
+                    lut[r] = 180 - PASCARELLA_PROB[idx];
+                }
+            }
+        }
+        lut
+    })
 }
 
 fn percent_id_profile(s1: &[u8], s2: &[u8], prf_len: usize) -> f32 {
@@ -51,6 +138,7 @@ fn percent_id_profile(s1: &[u8], s2: &[u8], prf_len: usize) -> f32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn calc_gap_coeff(
     profile: &mut ProfileData,
     seq_array: &[Vec<u8>],
@@ -60,7 +148,8 @@ fn calc_gap_coeff(
     params: &UserParams,
     gap_coef: i32,
     len_coef: i32,
-) -> Vec<i32> {
+    sc: &mut GapCoeffScratch,
+) {
     let num_seq = last_seq - first_seq;
     let pcid = if num_seq == 2 {
         percent_id_profile(&seq_array[first_seq], &seq_array[first_seq + 1], prf_len) as i32
@@ -79,7 +168,10 @@ fn calc_gap_coeff(
         )
     };
 
-    let mut gaps = vec![0i32; prf_len + 2];
+    let need = prf_len + 2;
+    sc.gaps.clear();
+    sc.gaps.resize(need, 0);
+    let gaps = &mut sc.gaps;
     for seq in &seq_array[first_seq..last_seq] {
         let mut is = 0usize;
         let mut ie = prf_len;
@@ -101,9 +193,9 @@ fn calc_gap_coeff(
     let dna_flag = params.dna_flag;
 
     // Variable gap penalties (only if !dna_flag && !n_var_pen)
-    let mut v_weight = Vec::new();
     if !dna_flag && !n_var_pen {
-        v_weight.resize(prf_len + 2, 100);
+        sc.v_weight.clear();
+        sc.v_weight.resize(need, 100);
         let vwindow = 5isize;
         let vll = 50i32;
         for i in 0..prf_len {
@@ -127,39 +219,31 @@ fn calc_gap_coeff(
             if val < vll {
                 val = vll;
             }
-            v_weight[i] = val;
+            sc.v_weight[i] = val;
         }
     }
 
     // Residue-specific penalties (Pascarella)
-    let mut res_weight = Vec::new();
     if !dna_flag && !n_pref_pen {
-        res_weight.resize(prf_len + 2, 0);
-        // LUT: residue code -> (180 - prob) or 0
-        let mut pas_lut = [0i32; 32];
-        for (idx, &ch) in PASCARELLA_RES.iter().enumerate() {
-            for r in 0..=MAX_AA {
-                if aa_code(r as u8) == ch {
-                    pas_lut[r] = 180 - PASCARELLA_PROB[idx];
-                }
-            }
-        }
+        sc.res_weight.clear();
+        sc.res_weight.resize(need, 0);
+        let pas_lut = pascarella_lut();
         for i in 0..prf_len {
             let mut acc = 0i32;
-            for k in first_seq..last_seq {
-                let ix = seq_array[k][i] as usize;
+            for seq in &seq_array[first_seq..last_seq] {
+                let ix = seq[i] as usize;
                 if ix <= MAX_AA {
                     acc += pas_lut[ix];
                 }
             }
-            res_weight[i] = acc / (num_seq as i32);
+            sc.res_weight[i] = acc / (num_seq as i32);
         }
     }
 
     // Hydrophilic stretch penalties
-    let mut hyd_weight = Vec::new();
     if !dna_flag && !n_hyd_pen {
-        hyd_weight.resize(prf_len + 2, 0);
+        sc.hyd_weight.clear();
+        sc.hyd_weight.resize(need, 0);
         let mut is_hyd = [false; 32];
         for b in params.hyd_residues.bytes() {
             for r in 0..=MAX_AA {
@@ -168,39 +252,41 @@ fn calc_gap_coeff(
                 }
             }
         }
-        let mut hyd = vec![0u8; prf_len + 2];
-        for k in first_seq..last_seq {
-            let seq = &seq_array[k];
+        sc.hyd.clear();
+        sc.hyd.resize(need, 0);
+        for seq in &seq_array[first_seq..last_seq] {
             for i in 0..prf_len {
                 let r = seq[i] as usize;
-                hyd[i] = if r <= MAX_AA && is_hyd[r] { 1 } else { 0 };
+                sc.hyd[i] = if r <= MAX_AA && is_hyd[r] { 1 } else { 0 };
             }
             let mut i = 0usize;
             while i < prf_len {
-                if hyd[i] == 0 {
+                if sc.hyd[i] == 0 {
                     i += 1;
                 } else {
                     let s = i;
-                    while i < prf_len && hyd[i] != 0 {
+                    while i < prf_len && sc.hyd[i] != 0 {
                         i += 1;
                     }
                     let e = i;
                     if e - s > 3 {
                         for j in s..e {
-                            hyd_weight[j] += 100;
+                            sc.hyd_weight[j] += 100;
                         }
                     }
                 }
             }
         }
         let scale = num_seq as f32;
-        for w in hyd_weight.iter_mut().take(prf_len) {
+        for w in sc.hyd_weight.iter_mut().take(prf_len) {
             *w = ((*w as f32) / scale) as i32;
         }
     }
 
     // Mark residues close to an existing gap
-    let mut gap_pos = vec![0i32; prf_len + 2];
+    sc.gap_pos.clear();
+    sc.gap_pos.resize(need, 0);
+    let gap_pos = &mut sc.gap_pos;
     if dna_flag || gdist <= 0 {
         gap_pos[..prf_len].copy_from_slice(&gaps[..prf_len]);
     } else {
@@ -244,6 +330,9 @@ fn calc_gap_coeff(
         }
     }
 
+    let v_weight = &sc.v_weight;
+    let res_weight = &sc.res_weight;
+    let hyd_weight = &sc.hyd_weight;
     for j in 0..prf_len {
         if gap_pos[j] <= 0 {
             if !dna_flag {
@@ -294,8 +383,6 @@ fn calc_gap_coeff(
         profile.gap_col[prf_len] = 0;
         profile.len_col[prf_len] = 0;
     }
-
-    gaps
 }
 
 fn calc_profile_with_sub(
@@ -333,27 +420,36 @@ fn calc_profile_with_sub(
                 }
             }
             let scale = ((num_seq - gaps[pos]) as f32) / (num_seq as f32);
-            let inv_sum2 = 1.0f32 / (sum2 as f32);
-            let _ = inv_sum2;
-            for res in 0..=MAX_AA {
-                let mut f = 0i32;
-                for aa in 0..=MAX_AA {
-                    f += col_w[aa] * matrix[aa][res];
-                }
-                f += col_w[gp1] * matrix[gp1][res];
-                f += col_w[gp2] * matrix[gp2][res];
-                profile.cols[pos + 1][res] = (((f as f32) / (sum2 as f32)) * scale) as i32;
-            }
-            let mut f1 = 0i32;
-            let mut f2 = 0i32;
+            let sum2_f = sum2 as f32;
+            let mut acc = [0i32; NUMRES];
             for aa in 0..=MAX_AA {
-                f1 += col_w[aa] * matrix[aa][gp1];
-                f2 += col_w[aa] * matrix[aa][gp2];
+                let w = col_w[aa];
+                if w != 0 {
+                    let mrow = &matrix[aa];
+                    for res in 0..=MAX_AA {
+                        acc[res] += w * mrow[res];
+                    }
+                    acc[gp1] += w * mrow[gp1];
+                    acc[gp2] += w * mrow[gp2];
+                }
             }
-            f1 += col_w[gp1] * matrix[gp1][gp1] + col_w[gp2] * matrix[gp2][gp1];
-            f2 += col_w[gp1] * matrix[gp1][gp2] + col_w[gp2] * matrix[gp2][gp2];
-            profile.cols[pos + 1][gp1] = (((f1 as f32) / (sum2 as f32)) * scale) as i32;
-            profile.cols[pos + 1][gp2] = (((f2 as f32) / (sum2 as f32)) * scale) as i32;
+            for &gidx in &[gp1, gp2] {
+                let w = col_w[gidx];
+                if w != 0 {
+                    let mrow = &matrix[gidx];
+                    for res in 0..=MAX_AA {
+                        acc[res] += w * mrow[res];
+                    }
+                    acc[gp1] += w * mrow[gp1];
+                    acc[gp2] += w * mrow[gp2];
+                }
+            }
+            let out_col = &mut profile.cols[pos + 1];
+            for res in 0..=MAX_AA {
+                out_col[res] = (((acc[res] as f32) / sum2_f) * scale) as i32;
+            }
+            out_col[gp1] = (((acc[gp1] as f32) / sum2_f) * scale) as i32;
+            out_col[gp2] = (((acc[gp2] as f32) / sum2_f) * scale) as i32;
         }
     }
 }
@@ -402,12 +498,12 @@ struct ProgAlignCtx<'a> {
     prf_len2: usize,
     end_gap_penalties: bool,
     score_mat: &'a [i32], // (prf_len1) x (prf_len2), 0-indexed: score(i1, j1) = score_mat[(i1-1)*prf_len2 + (j1-1)]
-    hh: Vec<i32>,
-    dd: Vec<i32>,
-    rr: Vec<i32>,
-    ss: Vec<i32>,
-    gs: Vec<i32>,
-    displ: Vec<i32>,
+    hh: &'a mut [i32],
+    dd: &'a mut [i32],
+    rr: &'a mut [i32],
+    ss: &'a mut [i32],
+    gs: &'a mut [i32],
+    displ: &'a mut [i32],
     print_ptr: usize,
     last_print: i32,
 }
@@ -580,11 +676,15 @@ impl<'a> ProgAlignCtx<'a> {
         let plen1 = self.prf_len1;
         let plen2 = self.prf_len2;
 
+        let peel_last = !end_gap && (b + n == plen2);
+        let j_hot = if peel_last { n - 1 } else { n };
+
         for i in 1..=midi {
             let ai = a + i;
             let s_row = (ai - 1) * plen2;
             let p1g_ai = self.p1_gap[ai];
             let p1l_ai = self.p1_len[ai];
+            let p1g_l = p1g_ai + p1l_ai;
             let no_gap1 = !end_gap && (ai == 0 || ai == plen1);
 
             let mut s = self.hh[0];
@@ -593,7 +693,46 @@ impl<'a> ProgAlignCtx<'a> {
             self.hh[0] = hh;
             let mut f = t - self.open_penalty1(ai, b + 1);
 
-            for j in 1..=n {
+            let sm = &self.score_mat[s_row + b..s_row + b + j_hot];
+            let p2g = &self.p2_gap[b + 1..b + 1 + j_hot];
+            let p2l = &self.p2_len[b + 1..b + 1 + j_hot];
+            let hh_s = &mut self.hh[1..=j_hot];
+            let dd_s = &mut self.dd[1..=j_hot];
+
+            if !no_gap1 {
+                for k in 0..j_hot {
+                    let g = p2g[k] + p1g_ai;
+                    let h1 = p2l[k];
+                    let t1 = hh - g - h1;
+                    f = (f - h1).max(t1);
+
+                    let hj = hh_s[k];
+                    let t2 = hj - (p2g[k] + p1g_l);
+                    let e = (dd_s[k] - p1l_ai).max(t2);
+
+                    hh = (s + sm[k]).max(f).max(e);
+                    s = hj;
+                    hh_s[k] = hh;
+                    dd_s[k] = e;
+                }
+            } else {
+                for k in 0..j_hot {
+                    if hh > f {
+                        f = hh;
+                    }
+                    let hj = hh_s[k];
+                    let t2 = hj - (p2g[k] + p1g_l);
+                    let e = (dd_s[k] - p1l_ai).max(t2);
+
+                    hh = (s + sm[k]).max(f).max(e);
+                    s = hj;
+                    hh_s[k] = hh;
+                    dd_s[k] = e;
+                }
+            }
+
+            if peel_last {
+                let j = n;
                 let bj = b + j;
                 let (g1, h1) = if no_gap1 {
                     (0, 0)
@@ -601,30 +740,11 @@ impl<'a> ProgAlignCtx<'a> {
                     (self.p2_gap[bj] + p1g_ai, self.p2_len[bj])
                 };
                 let t1 = hh - g1 - h1;
-                f -= h1;
-                if t1 > f {
-                    f = t1;
-                }
+                f = (f - h1).max(t1);
 
-                let (g2, h2) = if !end_gap && (bj == 0 || bj == plen2) {
-                    (0, 0)
-                } else {
-                    (p1g_ai + self.p2_gap[bj], p1l_ai)
-                };
-                let t2 = self.hh[j] - g2 - h2;
-                let mut e = self.dd[j] - h2;
-                if t2 > e {
-                    e = t2;
-                }
-
-                hh = s + self.score_mat[s_row + (bj - 1)];
-                if f > hh {
-                    hh = f;
-                }
-                if e > hh {
-                    hh = e;
-                }
-                s = self.hh[j];
+                let hj = self.hh[j];
+                let e = self.dd[j].max(hj);
+                hh = (s + self.score_mat[s_row + (bj - 1)]).max(f).max(e);
                 self.hh[j] = hh;
                 self.dd[j] = e;
             }
@@ -643,6 +763,8 @@ impl<'a> ProgAlignCtx<'a> {
             self.gs[j] = op2;
         }
 
+        let peel_first = !end_gap && b == 0;
+        let j_lo = if peel_first { 1 } else { 0 };
         tl = 0;
         for i in (midi..m).rev() {
             let ai = a + i;
@@ -654,6 +776,7 @@ impl<'a> ProgAlignCtx<'a> {
             let p1l_ai1 = self.p1_len[ai1];
             let is_last = i == m - 1;
             let p1g_ai2 = if is_last { 0 } else { self.p1_gap[ai + 2] };
+            let e_delta = p1g_ai2 - p1g_ai1 - p1l_ai1;
 
             let mut s = self.rr[n];
             let g0 = if go2 == 0 {
@@ -667,53 +790,92 @@ impl<'a> ProgAlignCtx<'a> {
             let mut prev_t = self.open_penalty1(ai, b + n);
             let mut f = self.rr[n] - prev_t;
 
-            for j in (0..n).rev() {
-                let bj = b + j;
-                let bj1 = bj + 1;
+            if !no_gap1 && !is_last {
+                let p2g1 = &self.p2_gap[b + 1..b + 1 + n];
+                let p2g0 = &self.p2_gap[b..b + n];
+                let p2l1 = &self.p2_len[b + 1..b + 1 + n];
+                let sm = &self.score_mat[s_row + b..s_row + b + n];
+                for j in (j_lo..n).rev() {
+                    let g1 = p2g1[j] + p1g_ai;
+                    let h1 = p2l1[j];
+                    let t1 = hh - g1 - h1;
+                    f = (f - h1 - g1 + prev_t).max(t1);
+                    prev_t = g1;
+
+                    let g2 = p1g_ai1 + p2g0[j];
+                    self.gs[j] = g2;
+                    let rj = self.rr[j];
+                    let t2 = rj - g2 - p1l_ai1;
+                    let e = (self.ss[j] + e_delta).max(t2);
+
+                    hh = (s + sm[j]).max(f).max(e);
+                    s = rj;
+                    self.rr[j] = hh;
+                    self.ss[j] = e;
+                }
+            } else if !no_gap1 && is_last {
+                let p2g1 = &self.p2_gap[b + 1..b + 1 + n];
+                let p2g0 = &self.p2_gap[b..b + n];
+                let p2l1 = &self.p2_len[b + 1..b + 1 + n];
+                let sm = &self.score_mat[s_row + b..s_row + b + n];
+                for j in (j_lo..n).rev() {
+                    let g1 = p2g1[j] + p1g_ai;
+                    let h1 = p2l1[j];
+                    let t1 = hh - g1 - h1;
+                    f = (f - h1 - g1 + prev_t).max(t1);
+                    prev_t = g1;
+
+                    let g2 = p1g_ai1 + p2g0[j];
+                    let rj = self.rr[j];
+                    let t2 = rj - g2 - p1l_ai1;
+                    let e = (self.ss[j] - p1l_ai1).max(t2);
+
+                    hh = (s + sm[j]).max(f).max(e);
+                    s = rj;
+                    self.rr[j] = hh;
+                    self.ss[j] = e;
+                }
+            } else {
+                for j in (j_lo..n).rev() {
+                    let bj = b + j;
+                    let bj1 = bj + 1;
+                    let t1 = hh;
+                    f = (f + prev_t).max(t1);
+                    prev_t = 0;
+
+                    let g2 = p1g_ai1 + self.p2_gap[bj];
+                    let rj = self.rr[j];
+                    let t2 = rj - g2 - p1l_ai1;
+                    let e = if is_last {
+                        self.ss[j] - p1l_ai1
+                    } else {
+                        self.gs[j] = g2;
+                        self.ss[j] + e_delta
+                    }
+                    .max(t2);
+
+                    hh = (s + self.score_mat[s_row + (bj1 - 1)]).max(f).max(e);
+                    s = rj;
+                    self.rr[j] = hh;
+                    self.ss[j] = e;
+                }
+            }
+
+            if peel_first {
+                let bj1 = b + 1;
                 let (g1, h1) = if no_gap1 {
                     (0, 0)
                 } else {
                     (self.p2_gap[bj1] + p1g_ai, self.p2_len[bj1])
                 };
                 let t1 = hh - g1 - h1;
-                f = f - h1 - g1 + prev_t;
-                if t1 > f {
-                    f = t1;
-                }
-                prev_t = g1;
+                f = (f - h1 - g1 + prev_t).max(t1);
 
-                let no_gap2 = !end_gap && (bj == 0 || bj == plen2);
-                let (g2, h2) = if no_gap2 {
-                    (0, 0)
-                } else {
-                    (p1g_ai1 + self.p2_gap[bj], p1l_ai1)
-                };
-                let t2 = self.rr[j] - g2 - h2;
-                let mut e = if is_last {
-                    self.ss[j] - h2
-                } else {
-                    let op2_next = if no_gap2 {
-                        0
-                    } else {
-                        p1g_ai2 + self.p2_gap[bj]
-                    };
-                    self.gs[j] = g2;
-                    self.ss[j] - h2 - g2 + op2_next
-                };
-                if t2 > e {
-                    e = t2;
-                }
-
-                hh = s + self.score_mat[s_row + (bj1 - 1)];
-                if f > hh {
-                    hh = f;
-                }
-                if e > hh {
-                    hh = e;
-                }
-                s = self.rr[j];
-                self.rr[j] = hh;
-                self.ss[j] = e;
+                let rj = self.rr[0];
+                let e = self.ss[0].max(rj);
+                hh = (s + self.score_mat[s_row + (bj1 - 1)]).max(f).max(e);
+                self.rr[0] = hh;
+                self.ss[0] = e;
             }
         }
         self.ss[n] = self.rr[n];
@@ -761,6 +923,17 @@ pub fn align_two_profiles(
     seqs2: &[(usize, Vec<u8>, i32)],
     dist_mat: &SymMatrix,
     params: &UserParams,
+) -> Result<(i32, Vec<(usize, Vec<u8>)>, Vec<(usize, Vec<u8>)>), String> {
+    let mut scratch = ProfileScratch::new();
+    align_two_profiles_with_scratch(seqs1, seqs2, dist_mat, params, &mut scratch)
+}
+
+fn align_two_profiles_with_scratch(
+    seqs1: &[(usize, Vec<u8>, i32)], // (seq_id_1idx, encoded_1idx, weight)
+    seqs2: &[(usize, Vec<u8>, i32)],
+    dist_mat: &SymMatrix,
+    params: &UserParams,
+    sc: &mut ProfileScratch,
 ) -> Result<(i32, Vec<(usize, Vec<u8>)>, Vec<(usize, Vec<u8>)>), String> {
     if seqs1.is_empty() || seqs2.is_empty() {
         return Ok((0, Vec::new(), Vec::new()));
@@ -877,13 +1050,32 @@ pub fn align_two_profiles(
         }
     };
 
-    let mut p1 = ProfileData::new(prf_len1);
-    let gaps1 = calc_gap_coeff(&mut p1, &seq_array, 0, nseqs1, prf_len1, params, gapcoef, lencoef);
-    calc_profile_with_sub(&mut p1, &seq_array, &gaps1, &matrix, &aln_weight, 0, nseqs1, prf_len1);
+    sc.p1.reset(prf_len1);
+    calc_gap_coeff(
+        &mut sc.p1,
+        &seq_array,
+        0,
+        nseqs1,
+        prf_len1,
+        params,
+        gapcoef,
+        lencoef,
+        &mut sc.gap_sc,
+    );
+    calc_profile_with_sub(
+        &mut sc.p1,
+        &seq_array,
+        &sc.gap_sc.gaps,
+        &matrix,
+        &aln_weight,
+        0,
+        nseqs1,
+        prf_len1,
+    );
 
-    let mut p2 = ProfileData::new(prf_len2);
-    let _gaps2 = calc_gap_coeff(
-        &mut p2,
+    sc.p2.reset(prf_len2);
+    calc_gap_coeff(
+        &mut sc.p2,
         &seq_array,
         nseqs1,
         nseqs1 + nseqs2,
@@ -891,14 +1083,26 @@ pub fn align_two_profiles(
         params,
         gapcoef,
         lencoef,
+        &mut sc.gap_sc,
     );
-    calc_standard_profile(&mut p2, &seq_array, &aln_weight, nseqs1, nseqs1 + nseqs2, prf_len2);
+    calc_standard_profile(
+        &mut sc.p2,
+        &seq_array,
+        &aln_weight,
+        nseqs1,
+        nseqs1 + nseqs2,
+        prf_len2,
+    );
 
     // Precompute exact prfScore matrix S[i][j] = dot(p1[i+1], p2[j+1]) / 10 using C11 SIMD!
-    let mut score_mat = vec![0i32; prf_len1 * prf_len2];
+    let sm_need = prf_len1 * prf_len2;
+    if sc.score_mat.len() < sm_need {
+        sc.score_mat.resize(sm_need, 0);
+    }
+    let score_mat = &mut sc.score_mat[..sm_need];
     let mut fits_i16 = true;
     for r in 1..=prf_len1 {
-        for &v in &p1.cols[r] {
+        for &v in &sc.p1.cols[r] {
             if v < i16::MIN as i32 || v > i16::MAX as i32 {
                 fits_i16 = false;
                 break;
@@ -910,11 +1114,15 @@ pub fn align_two_profiles(
     }
 
     if fits_i16 {
-        let mut p1_i16 = vec![0i16; prf_len1 * NUMRES];
-        let mut p2_i16 = vec![0i16; prf_len2 * NUMRES];
+        let p1_need = prf_len1 * NUMRES;
+        let p2_need = prf_len2 * NUMRES;
+        sc.p1_i16.clear();
+        sc.p1_i16.resize(p1_need, 0);
+        sc.p2_i16.clear();
+        sc.p2_i16.resize(p2_need, 0);
         for i in 0..prf_len1 {
-            let dst = &mut p1_i16[i * NUMRES..(i + 1) * NUMRES];
-            let src = &p1.cols[i + 1];
+            let dst = &mut sc.p1_i16[i * NUMRES..(i + 1) * NUMRES];
+            let src = &sc.p1.cols[i + 1];
             for k in 0..=MAX_AA {
                 dst[k] = src[k] as i16;
             }
@@ -922,22 +1130,22 @@ pub fn align_two_profiles(
             dst[GAP_POS2 as usize] = src[GAP_POS2 as usize] as i16;
         }
         for j in 0..prf_len2 {
-            let dst = &mut p2_i16[j * NUMRES..(j + 1) * NUMRES];
-            let src = &p2.cols[j + 1];
+            let dst = &mut sc.p2_i16[j * NUMRES..(j + 1) * NUMRES];
+            let src = &sc.p2.cols[j + 1];
             for k in 0..=MAX_AA {
                 dst[k] = src[k] as i16;
             }
             dst[GAP_POS1 as usize] = src[GAP_POS1 as usize] as i16;
             dst[GAP_POS2 as usize] = src[GAP_POS2 as usize] as i16;
         }
-        prf_score_matrix_i16(&p1_i16, prf_len1, &p2_i16, prf_len2, &mut score_mat);
+        prf_score_matrix_i16(&sc.p1_i16, prf_len1, &sc.p2_i16, prf_len2, score_mat);
     } else {
         let gp1 = GAP_POS1 as usize;
         let gp2 = GAP_POS2 as usize;
         for i in 0..prf_len1 {
-            let a = &p1.cols[i + 1];
+            let a = &sc.p1.cols[i + 1];
             for j in 0..prf_len2 {
-                let b = &p2.cols[j + 1];
+                let b = &sc.p2.cols[j + 1];
                 let mut acc = 0i32;
                 for k in 0..=MAX_AA {
                     acc += a[k] * b[k];
@@ -949,21 +1157,29 @@ pub fn align_two_profiles(
     }
 
     let max_aln = prf_len1 + prf_len2 + 4;
+    if sc.hh.len() < max_aln {
+        sc.hh.resize(max_aln, 0);
+        sc.dd.resize(max_aln, 0);
+        sc.rr.resize(max_aln, 0);
+        sc.ss.resize(max_aln, 0);
+        sc.gs.resize(max_aln, 0);
+        sc.displ.resize(max_aln, 0);
+    }
     let mut ctx = ProgAlignCtx {
-        p1_gap: &p1.gap_col,
-        p1_len: &p1.len_col,
-        p2_gap: &p2.gap_col,
-        p2_len: &p2.len_col,
+        p1_gap: &sc.p1.gap_col,
+        p1_len: &sc.p1.len_col,
+        p2_gap: &sc.p2.gap_col,
+        p2_len: &sc.p2.len_col,
         prf_len1,
         prf_len2,
         end_gap_penalties: params.end_gap_penalties,
-        score_mat: &score_mat,
-        hh: vec![0; max_aln],
-        dd: vec![0; max_aln],
-        rr: vec![0; max_aln],
-        ss: vec![0; max_aln],
-        gs: vec![0; max_aln],
-        displ: vec![0; max_aln],
+        score_mat,
+        hh: &mut sc.hh[..max_aln],
+        dd: &mut sc.dd[..max_aln],
+        rr: &mut sc.rr[..max_aln],
+        ss: &mut sc.ss[..max_aln],
+        gs: &mut sc.gs[..max_aln],
+        displ: &mut sc.displ[..max_aln],
         print_ptr: 1,
         last_print: 0,
     };
@@ -973,31 +1189,30 @@ pub fn align_two_profiles(
         0,
         prf_len1,
         prf_len2,
-        p1.gap_col[0],
-        p1.gap_col[prf_len1],
+        sc.p1.gap_col[0],
+        sc.p1.gap_col[prf_len1],
     );
 
     // Reconstruct alignment paths (progTracepath)
     let to_do = ctx.print_ptr - 1;
-    let mut path1 = Vec::with_capacity(prf_len1 + prf_len2);
-    let mut path2 = Vec::with_capacity(prf_len1 + prf_len2);
+    sc.path1.clear();
+    sc.path2.clear();
     for i in 1..=to_do {
-        let d = ctx.displ[i];
+        let d = sc.displ[i];
         if d == 0 {
-            path1.push(2u8);
-            path2.push(2u8);
+            sc.path1.push(2u8);
+            sc.path2.push(2u8);
         } else if d > 0 {
-            for _ in 0..d {
-                path1.push(1u8);
-                path2.push(2u8);
-            }
+            sc.path1.resize(sc.path1.len() + d as usize, 1u8);
+            sc.path2.resize(sc.path2.len() + d as usize, 2u8);
         } else {
-            for _ in 0..(-d) {
-                path1.push(2u8);
-                path2.push(1u8);
-            }
+            let cnt = (-d) as usize;
+            sc.path1.resize(sc.path1.len() + cnt, 2u8);
+            sc.path2.resize(sc.path2.len() + cnt, 1u8);
         }
     }
+    let path1 = &sc.path1;
+    let path2 = &sc.path2;
     let aln_len = path1.len();
 
     // Apply gaps to group 1 and group 2 sequences (addGGaps)
@@ -1007,7 +1222,7 @@ pub fn align_two_profiles(
         let mut dst = Vec::with_capacity(aln_len + 1);
         dst.push(0);
         let mut ix = 0usize;
-        for &p in &path1 {
+        for &p in path1 {
             if p == 2 {
                 dst.push(if ix < src.len() { src[ix] } else { GAP_POS1 });
                 ix += 1;
@@ -1024,7 +1239,7 @@ pub fn align_two_profiles(
         let mut dst = Vec::with_capacity(aln_len + 1);
         dst.push(0);
         let mut ix = 0usize;
-        for &p in &path2 {
+        for &p in path2 {
             if p == 2 {
                 dst.push(if ix < src.len() { src[ix] } else { GAP_POS1 });
                 ix += 1;
@@ -1140,6 +1355,8 @@ pub fn multi_seq_align(
         && active_steps.len() > 1
         && params.iteration != IterationMode::Tree;
 
+    let mut seq_scratch = ProfileScratch::new();
+
     if !run_parallel {
         for st in &active_steps {
             let s1: Vec<(usize, Vec<u8>, i32)> = st
@@ -1152,7 +1369,8 @@ pub fn multi_seq_align(
                 .iter()
                 .map(|&id| (id, aln.seqs[id - 1].encoded.clone(), seq_weight[id - 1]))
                 .collect();
-            let (_sc, mut out1, mut out2) = align_two_profiles(&s1, &s2, dist_mat, params)?;
+            let (_sc, mut out1, mut out2) =
+                align_two_profiles_with_scratch(&s1, &s2, dist_mat, params, &mut seq_scratch)?;
             if params.iteration == IterationMode::Tree {
                 crate::iteration::iterate_tree_node(&mut out1, &mut out2, params)?;
             }
@@ -1189,7 +1407,8 @@ pub fn multi_seq_align(
                     .iter()
                     .map(|&id| (id, aln.seqs[id - 1].encoded.clone(), seq_weight[id - 1]))
                     .collect();
-                let (_sc, out1, out2) = align_two_profiles(&s1, &s2, dist_mat, params)?;
+                let (_sc, out1, out2) =
+                    align_two_profiles_with_scratch(&s1, &s2, dist_mat, params, &mut seq_scratch)?;
                 for (id, enc) in out1.into_iter().chain(out2.into_iter()) {
                     aln.seqs[id - 1].encoded = enc;
                 }
@@ -1215,32 +1434,38 @@ pub fn multi_seq_align(
                 let n_jobs = jobs.len();
                 let n_workers = params.threads.min(n_jobs);
                 let next_job = std::sync::atomic::AtomicUsize::new(0);
-                let out_slots: Vec<Mutex<Option<Result<Vec<(usize, Vec<u8>)>, String>>>> =
-                    (0..n_jobs).map(|_| Mutex::new(None)).collect();
-                let out_ref = Arc::new(out_slots);
 
-                std::thread::scope(|scope| {
-                    for _ in 0..n_workers {
-                        let jobs_r = &jobs;
-                        let next_r = &next_job;
-                        let out_r = Arc::clone(&out_ref);
-                        scope.spawn(move || loop {
-                            let j = next_r.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if j >= jobs_r.len() {
-                                break;
-                            }
-                            let (ref s1, ref s2) = jobs_r[j];
-                            let res = align_two_profiles(s1, s2, dist_mat, params).map(|(_, o1, o2)| {
-                                o1.into_iter().chain(o2.into_iter()).collect::<Vec<_>>()
-                            });
-                            *out_r[j].lock().unwrap() = Some(res);
-                        });
-                    }
-                });
+                let per_worker: Vec<Result<Vec<(usize, Vec<u8>)>, String>> =
+                    std::thread::scope(|scope| {
+                        let mut handles = Vec::with_capacity(n_workers);
+                        for _ in 0..n_workers {
+                            let jobs_r = &jobs;
+                            let next_r = &next_job;
+                            handles.push(scope.spawn(move || {
+                                let mut sc = ProfileScratch::new();
+                                let mut merged = Vec::new();
+                                loop {
+                                    let j = next_r.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if j >= jobs_r.len() {
+                                        break;
+                                    }
+                                    let (ref s1, ref s2) = jobs_r[j];
+                                    let (_, o1, o2) =
+                                        align_two_profiles_with_scratch(s1, s2, dist_mat, params, &mut sc)?;
+                                    merged.extend(o1);
+                                    merged.extend(o2);
+                                }
+                                Ok(merged)
+                            }));
+                        }
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().expect("worker panicked"))
+                            .collect()
+                    });
 
-                for slot in out_ref.iter() {
-                    let res = slot.lock().unwrap().take().unwrap()?;
-                    for (id, enc) in res {
+                for res in per_worker {
+                    for (id, enc) in res? {
                         aln.seqs[id - 1].encoded = enc;
                     }
                 }
@@ -1331,7 +1556,8 @@ pub fn multi_seq_align(
         aligned[iseq] = true;
         aln.seq_weights = seq_weight.to_vec();
 
-        let (_sc, mut out1, mut out2) = align_two_profiles(&g1, &g2, dist_mat, params)?;
+        let (_sc, mut out1, mut out2) =
+            align_two_profiles_with_scratch(&g1, &g2, dist_mat, params, &mut seq_scratch)?;
         if params.iteration == IterationMode::Tree {
             crate::iteration::iterate_tree_node(&mut out1, &mut out2, params)?;
         }

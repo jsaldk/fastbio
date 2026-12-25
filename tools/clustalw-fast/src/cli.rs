@@ -3,6 +3,7 @@ use crate::params::{
     REVISION_LEVEL,
 };
 
+#[allow(clippy::large_enum_variant)]
 pub enum CliResult {
     Run(UserParams),
     ExitOk(String),
@@ -49,7 +50,7 @@ Parallelism (extension):\n\
     )
 }
 
-fn match_prefix<'a>(val: &str, options: &[&'a str]) -> Option<usize> {
+fn match_prefix(val: &str, options: &[&str]) -> Option<usize> {
     let v = val.to_ascii_lowercase();
     for (idx, opt) in options.iter().enumerate() {
         if opt.starts_with(&v) && !v.is_empty() {
