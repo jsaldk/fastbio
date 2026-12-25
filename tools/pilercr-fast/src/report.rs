@@ -219,8 +219,8 @@ pub fn format_report(
     out.push_str("\n\nSUMMARY BY SIMILARITY\n\n\n\n");
     let _ = writeln!(
         out,
-        "{:>5}  {:>16}  {:>10}  {:>10}  {:>8}  {:>6}  {:>6}  {}  Consensus",
-        "Array", "Sequence", "Position", "Length", "# Copies", "Repeat", "Spacer", "+"
+        "{:>5}  {:>16}  {:>10}  {:>10}  {:>8}  {:>6}  {:>6}  +  Consensus",
+        "Array", "Sequence", "Position", "Length", "# Copies", "Repeat", "Spacer"
     );
     let _ = writeln!(
         out,

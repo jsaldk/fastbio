@@ -942,9 +942,9 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>10-way CPU=CU13=CU12 byte-exact</sub></td>
     </tr>
     <tr>
-      <td rowspan="2"><b><a href="tools/pilercr-fast/README.md">pilercr-fast</a></b><br><sub>PILER-CR v1.06 (CRISPR repeat finder) · <a href="https://www.drive5.com/pilercr/">Code</a> · <a href="https://doi.org/10.1186/1471-2105-8-18">Paper</a></sub></td>
+      <td rowspan="2"><b><a href="tools/pilercr-fast/README.md">pilercr-fast</a></b><br><sub>PILER-CR v1.06 (v0.2.0) · <a href="https://www.drive5.com/pilercr/">Code</a> · <a href="https://doi.org/10.1186/1471-2105-8-18">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-21-2-64-4x.svg" alt="21.2-64.4x"><br><sub>64.4× 99.5 Mbp metagenome · 25.4× cohort · 21.2× genome (16t, default CPU)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-21-2-64-4x.svg" alt="21.2-64.4x"><br><sub>64.4× meta (+2.57× 1t / +4.42× scan v0.2) · −32.5% <code>.gz</code> RSS</sub></td>
       <td><sub>18.68s → <b>0.29s</b> (99.5M 16t) · 1.04s → <b>0.049s</b> (2.9M)</sub></td>
       <td><sub>142M → <b>99M</b> RAM (0 VRAM)</sub></td>
       <td><sub>49/49 (100%) recall &amp; exact consensus · 0/80 FPs</sub></td>

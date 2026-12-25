@@ -4,9 +4,9 @@
 //!   Other IUPAC letters -> 0x80 | uppercase ASCII (always >= 0x80)
 //!   Contig separator / tail padding -> 0xFF (never matches any base).
 
-use crate::gzip::{decompress_gzip, is_gzip};
+use crate::gzip::{decompress_gzip_streaming, is_gzip};
 use std::fs::{self, File};
-use std::io::{BufReader, Read};
+use std::io::Read;
 use std::path::Path;
 
 pub struct ContigMeta {
@@ -156,7 +156,14 @@ impl FastaStreamParser {
             while i < n && buf[i] != b'\n' {
                 i += 1;
             }
-            let chunk = &buf[start..i];
+            let mut chunk = &buf[start..i];
+            while let Some(&last) = chunk.last() {
+                if last == b'\r' {
+                    chunk = &chunk[..chunk.len() - 1];
+                } else {
+                    break;
+                }
+            }
             let old_len = self.seq.len();
             self.seq.reserve(chunk.len());
             unsafe {
@@ -164,10 +171,8 @@ impl FastaStreamParser {
                 let mut w = 0usize;
                 for &ch in chunk {
                     let code = *ENCODE_LUT.get_unchecked(ch as usize);
-                    if code != 0xFE {
-                        *dst.add(w) = code;
-                        w += 1;
-                    }
+                    *dst.add(w) = code;
+                    w += (code != 0xFE) as usize;
                 }
                 self.seq.set_len(old_len + w);
             }
@@ -221,21 +226,20 @@ pub fn load_fasta(path: &Path, d_max: usize) -> Result<PackedFasta, String> {
         raw.extend_from_slice(&magic);
         file.read_to_end(&mut raw)
             .map_err(|e| format!("cannot read '{}': {e}", path.display()))?;
-        let bytes = decompress_gzip(&raw)
+        let mut parser = FastaStreamParser::new(file_size.saturating_mul(3), d_max);
+        decompress_gzip_streaming(&raw, |chunk| parser.feed(chunk))
             .map_err(|e| format!("failed to decompress gzip '{}': {e}", path.display()))?;
-        drop(raw);
-        return parse_fasta_bytes(&bytes, d_max);
+        return Ok(parser.finish(d_max));
     }
 
-    // Stream plain FASTA in 2 MiB chunks to avoid doubling RAM (zero extra 100 MB raw copy)
+    // Stream plain FASTA directly into 2 MiB chunk buffer (zero BufReader double-copy)
     let mut parser = FastaStreamParser::new(file_size, d_max);
     if n_magic > 0 {
         parser.feed(&magic[..n_magic])?;
     }
-    let mut reader = BufReader::with_capacity(2 * 1024 * 1024, file);
     let mut chunk = vec![0u8; 2 * 1024 * 1024];
     loop {
-        let n = reader
+        let n = file
             .read(&mut chunk)
             .map_err(|e| format!("cannot read '{}': {e}", path.display()))?;
         if n == 0 {

@@ -1,24 +1,59 @@
 //! Clean-room pure-Rust RFC 1952/1951 GZIP/DEFLATE decompressor
 //! (zero external crates, zero libz link).
 
-pub fn crc32(data: &[u8]) -> u32 {
-    let mut table = [0u32; 256];
-    for i in 0..256u32 {
-        let mut c = i;
-        for _ in 0..8 {
+const CRC32_TABLE: [[u32; 256]; 8] = {
+    let mut t = [[0u32; 256]; 8];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
             if (c & 1) != 0 {
                 c = 0xEDB8_8320u32 ^ (c >> 1);
             } else {
                 c >>= 1;
             }
+            k += 1;
         }
-        table[i as usize] = c;
+        t[0][i] = c;
+        i += 1;
     }
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc = table[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+    let mut s = 1usize;
+    while s < 8 {
+        let mut j = 0usize;
+        while j < 256 {
+            let prev = t[s - 1][j];
+            t[s][j] = (prev >> 8) ^ t[0][(prev & 0xFF) as usize];
+            j += 1;
+        }
+        s += 1;
     }
-    !crc
+    t
+};
+
+#[inline]
+pub fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    let mut chunks = data.chunks_exact(8);
+    for c in chunks.by_ref() {
+        let d0 = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) ^ crc;
+        let d1 = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+        crc = CRC32_TABLE[7][(d0 & 0xFF) as usize]
+            ^ CRC32_TABLE[6][((d0 >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLE[5][((d0 >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLE[4][(d0 >> 24) as usize]
+            ^ CRC32_TABLE[3][(d1 & 0xFF) as usize]
+            ^ CRC32_TABLE[2][((d1 >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLE[1][((d1 >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLE[0][(d1 >> 24) as usize];
+    }
+    for &b in chunks.remainder() {
+        crc = CRC32_TABLE[0][((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc
+}
+
+pub fn crc32(data: &[u8]) -> u32 {
+    !crc32_update(0xFFFF_FFFFu32, data)
 }
 
 pub fn is_gzip(data: &[u8]) -> bool {
@@ -232,16 +267,81 @@ const CODE_LEN_ORDER: [usize; 19] = [
     16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
 ];
 
-fn decode_huffman_block(
+/// Sliding-window output sink for streaming DEFLATE decompression.
+/// Retains the most recent 32 KiB for LZ77 back-references and flushes
+/// completed chunks to the caller callback to avoid doubling peak RAM.
+struct StreamSink<'a, F: FnMut(&[u8]) -> Result<(), String>> {
+    buf: Vec<u8>,
+    flushed_pos: usize,
+    total_len: u64,
+    crc: u32,
+    on_chunk: &'a mut F,
+}
+
+const SLIDE_WINDOW: usize = 32 * 1024;
+const FLUSH_THRESHOLD: usize = 128 * 1024;
+
+impl<'a, F: FnMut(&[u8]) -> Result<(), String>> StreamSink<'a, F> {
+    fn new(on_chunk: &'a mut F) -> Self {
+        Self {
+            buf: Vec::with_capacity(FLUSH_THRESHOLD + SLIDE_WINDOW + 1024),
+            flushed_pos: 0,
+            total_len: 0,
+            crc: 0xFFFF_FFFFu32,
+            on_chunk,
+        }
+    }
+
+    #[inline(always)]
+    fn maybe_flush(&mut self) -> Result<(), String> {
+        if self.buf.len() - self.flushed_pos >= FLUSH_THRESHOLD {
+            self.flush_pending()?;
+        }
+        Ok(())
+    }
+
+    fn flush_pending(&mut self) -> Result<(), String> {
+        if self.flushed_pos < self.buf.len() {
+            let chunk = &self.buf[self.flushed_pos..];
+            self.crc = crc32_update(self.crc, chunk);
+            self.total_len += chunk.len() as u64;
+            (self.on_chunk)(chunk)?;
+            self.flushed_pos = self.buf.len();
+        }
+        if self.buf.len() > SLIDE_WINDOW * 2 {
+            let keep_from = self.buf.len() - SLIDE_WINDOW;
+            self.buf.copy_within(keep_from.., 0);
+            self.buf.truncate(SLIDE_WINDOW);
+            self.flushed_pos = SLIDE_WINDOW;
+        }
+        Ok(())
+    }
+
+    fn finish_member(&mut self) -> Result<(u32, u32), String> {
+        self.flush_pending()?;
+        let final_crc = !self.crc;
+        let final_isize = self.total_len as u32;
+        self.crc = 0xFFFF_FFFFu32;
+        self.total_len = 0;
+        self.buf.clear();
+        self.flushed_pos = 0;
+        Ok((final_crc, final_isize))
+    }
+}
+
+fn decode_huffman_block<F: FnMut(&[u8]) -> Result<(), String>>(
     br: &mut BitReader<'_>,
     lit_tbl: &HuffTable,
     dist_tbl: &HuffTable,
-    out: &mut Vec<u8>,
+    sink: &mut StreamSink<'_, F>,
 ) -> Result<(), String> {
     loop {
+        if sink.buf.len() - sink.flushed_pos >= FLUSH_THRESHOLD {
+            sink.flush_pending()?;
+        }
         let sym = lit_tbl.decode(br)?;
         if sym < 256 {
-            out.push(sym as u8);
+            sink.buf.push(sym as u8);
         } else if sym == 256 {
             return Ok(());
         } else {
@@ -255,25 +355,29 @@ fn decode_huffman_block(
                 return Err("invalid distance symbol in deflate".into());
             }
             let dist = DIST_BASE[dsym] as usize + br.read_bits(DIST_EXTRA[dsym])? as usize;
-            if dist == 0 || dist > out.len() {
+            if dist == 0 || dist > sink.buf.len() {
                 return Err("invalid back-reference distance in deflate".into());
             }
-            let start = out.len() - dist;
+            let start = sink.buf.len() - dist;
             if dist >= length {
-                out.extend_from_within(start..start + length);
+                sink.buf.extend_from_within(start..start + length);
             } else {
+                sink.buf.reserve(length);
                 for _ in 0..length {
-                    let b = out[out.len() - dist];
-                    out.push(b);
+                    let b = sink.buf[sink.buf.len() - dist];
+                    sink.buf.push(b);
                 }
             }
         }
     }
 }
 
-pub fn decompress_gzip(input: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(input.len().saturating_mul(3));
+pub fn decompress_gzip_streaming<F: FnMut(&[u8]) -> Result<(), String>>(
+    input: &[u8],
+    mut on_chunk: F,
+) -> Result<(), String> {
     let mut pos = 0usize;
+    let mut sink = StreamSink::new(&mut on_chunk);
 
     while pos < input.len() {
         if pos + 18 > input.len() {
@@ -310,7 +414,6 @@ pub fn decompress_gzip(input: &[u8]) -> Result<Vec<u8>, String> {
             return Err("truncated gzip header fields".into());
         }
 
-        let member_start = out.len();
         let mut br = BitReader::new(input, pos);
         let (fixed_lit, fixed_dist) = fixed_tables();
 
@@ -326,10 +429,11 @@ pub fn decompress_gzip(input: &[u8]) -> Result<Vec<u8>, String> {
                         return Err("corrupt stored deflate block length".into());
                     }
                     let raw = br.read_aligned_bytes(len)?;
-                    out.extend_from_slice(raw);
+                    sink.buf.extend_from_slice(raw);
+                    sink.maybe_flush()?;
                 }
                 1 => {
-                    decode_huffman_block(&mut br, &fixed_lit, &fixed_dist, &mut out)?;
+                    decode_huffman_block(&mut br, &fixed_lit, &fixed_dist, &mut sink)?;
                 }
                 2 => {
                     let hlit = br.read_bits(5)? as usize + 257;
@@ -367,7 +471,7 @@ pub fn decompress_gzip(input: &[u8]) -> Result<Vec<u8>, String> {
                     }
                     let lit_tbl = HuffTable::build(&lengths[..hlit])?;
                     let dist_tbl = HuffTable::build(&lengths[hlit..hlit + hdist])?;
-                    decode_huffman_block(&mut br, &lit_tbl, &dist_tbl, &mut out)?;
+                    decode_huffman_block(&mut br, &lit_tbl, &dist_tbl, &mut sink)?;
                 }
                 _ => return Err("invalid deflate block type".into()),
             }
@@ -392,13 +496,21 @@ pub fn decompress_gzip(input: &[u8]) -> Result<Vec<u8>, String> {
             input[pos + 6],
             input[pos + 7],
         ]);
-        let actual_crc = crc32(&out[member_start..]);
-        let actual_isize = (out.len() - member_start) as u32;
+        let (actual_crc, actual_isize) = sink.finish_member()?;
         if actual_crc != expected_crc || actual_isize != expected_isize {
             return Err("gzip CRC32/ISIZE checksum mismatch".into());
         }
         pos += 8;
     }
 
+    Ok(())
+}
+
+pub fn decompress_gzip(input: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len().saturating_mul(3));
+    decompress_gzip_streaming(input, |chunk| {
+        out.extend_from_slice(chunk);
+        Ok(())
+    })?;
     Ok(out)
 }

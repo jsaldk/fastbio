@@ -130,11 +130,13 @@ fn test_detect_planted_crispr_and_reject_tandem() {
     let dinuc = "AT".repeat(200);
 
     let fa = format!(">contig1\n{crispr}\n>tandem\n{tandem}\n>homo\n{homo}\n>dinuc\n{dinuc}\n");
-    let mut cfg = Config::default();
-    cfg.in_path = PathBuf::from("test.fa");
-    cfg.out_path = PathBuf::from("test.out");
-    cfg.seq_path = Some(PathBuf::from("test.seq"));
-    cfg.threads = 2;
+    let mut cfg = Config {
+        in_path: PathBuf::from("test.fa"),
+        out_path: PathBuf::from("test.out"),
+        seq_path: Some(PathBuf::from("test.seq")),
+        threads: 2,
+        ..Default::default()
+    };
 
     let (d_min, d_max, seed_k, vlen, vmin) = scan_params(&cfg);
     let parsed = parse_fasta_bytes(fa.as_bytes(), d_max as usize).unwrap();
@@ -167,12 +169,14 @@ fn test_threshold_sensitivity_and_trimseqs() {
     let c2 = make_synthetic_crispr(rc_rep, 6, 34, 0xBBBB_0002);
     let fa = format!(">c1\n{c1}\n>c2\n{c2}\n");
 
-    let mut cfg = Config::default();
-    cfg.in_path = PathBuf::from("sim.fa");
-    cfg.out_path = PathBuf::from("sim.out");
-    cfg.seq_path = Some(PathBuf::from("sim.seq"));
-    cfg.trim_seqs = true;
-    cfg.threads = 2;
+    let mut cfg = Config {
+        in_path: PathBuf::from("sim.fa"),
+        out_path: PathBuf::from("sim.out"),
+        seq_path: Some(PathBuf::from("sim.seq")),
+        trim_seqs: true,
+        threads: 2,
+        ..Default::default()
+    };
 
     let (d_min, d_max, seed_k, vlen, vmin) = scan_params(&cfg);
     let parsed = parse_fasta_bytes(fa.as_bytes(), d_max as usize).unwrap();

@@ -3,7 +3,8 @@
 //! -> multiple-alignment consensus -> CRISPR specificity & complexity filtering.
 
 use crate::align::{
-    build_msa_ascii, find_local_self_hits, pairwise_identity_packed, semi_global_find_packed,
+    build_msa_ascii, find_local_self_hits_with_scratch, pairwise_identity_packed_with_scratch,
+    semi_global_find_packed_with_scratch, AlignScratch,
 };
 use crate::cli::Config;
 use crate::fasta::{decode_base, decode_slice};
@@ -106,9 +107,7 @@ pub fn scan_params(cfg: &Config) -> (u32, u32, u32, u32, u32) {
         8
     } else if min_hit >= 16 && cfg.min_id >= 0.88 {
         6
-    } else if min_hit >= 16 && cfg.min_id >= 0.85 {
-        5
-    } else if min_hit >= 12 && cfg.min_id >= 0.88 {
+    } else if (min_hit >= 16 && cfg.min_id >= 0.85) || (min_hit >= 12 && cfg.min_id >= 0.88) {
         5
     } else {
         4
@@ -138,11 +137,23 @@ pub fn detect_arrays_in_region(
     region_end: usize,
     cfg: &Config,
 ) -> Vec<CrisprArray> {
+    let mut scratch = AlignScratch::new();
+    detect_arrays_in_region_with_scratch(contig, contig_idx, region_start, region_end, cfg, &mut scratch)
+}
+
+pub fn detect_arrays_in_region_with_scratch(
+    contig: &[u8],
+    contig_idx: usize,
+    region_start: usize,
+    region_end: usize,
+    cfg: &Config,
+    scratch: &mut AlignScratch,
+) -> Vec<CrisprArray> {
     let region = &contig[region_start..region_end];
     let (d_min, d_max, seed_k, _, _) = scan_params(cfg);
     let min_hit_len = cfg.min_hit_length.min(cfg.min_repeat).max(4);
 
-    let hits = find_local_self_hits(
+    let hits = find_local_self_hits_with_scratch(
         region,
         d_min as usize,
         d_max as usize,
@@ -150,6 +161,7 @@ pub fn detect_arrays_in_region(
         min_hit_len,
         cfg.max_repeat,
         cfg.min_id,
+        scratch,
     );
     if hits.is_empty() {
         return Vec::new();
@@ -294,8 +306,8 @@ pub fn detect_arrays_in_region(
 
     // Group piles by connected component
     let mut comp_map: Vec<Vec<usize>> = vec![Vec::new(); n_piles];
-    for p in 0..n_piles {
-        if valid_pile[p] {
+    for (p, &is_valid) in valid_pile.iter().enumerate().take(n_piles) {
+        if is_valid {
             let root = uf.find(p);
             comp_map[root].push(p);
         }
@@ -321,7 +333,9 @@ pub fn detect_arrays_in_region(
                 .map(|&pid| (region_start + piles[pid].rep_lo, region_start + piles[pid].rep_hi))
                 .collect();
 
-            if let Some(arr) = refine_and_validate_array(contig, contig_idx, init_intervals, cfg) {
+            if let Some(arr) =
+                refine_and_validate_array(contig, contig_idx, init_intervals, cfg, scratch)
+            {
                 candidates.push(arr);
             }
         }
@@ -384,13 +398,14 @@ fn refine_and_validate_array(
     contig_idx: usize,
     mut intervals: Vec<(usize, usize)>,
     cfg: &Config,
+    scratch: &mut AlignScratch,
 ) -> Option<CrisprArray> {
     if intervals.len() < 2 {
         return None;
     }
 
     // 1. Align copies to central copy to synchronize endpoints
-    synchronize_endpoints(contig, &mut intervals, cfg);
+    synchronize_endpoints(contig, &mut intervals, cfg, scratch);
 
     // 1b. Trim degraded/truncated terminal copies before boundary refinement
     //     so a short/diverged edge copy cannot chop conserved columns off the core array.
@@ -439,7 +454,7 @@ fn refine_and_validate_array(
 
     // 4. Rescue flanking terminal repeats left & right (e.g. slightly diverged edge copies)
     let before_n = intervals.len();
-    rescue_flanking_repeats(contig, &mut intervals, cfg);
+    rescue_flanking_repeats(contig, &mut intervals, cfg, scratch);
 
     if intervals.len() != before_n {
         // Re-refine boundaries with the full rescued copy set
@@ -532,12 +547,26 @@ fn refine_and_validate_array(
             }
         }
         if !trimmed {
-            return finalize_and_filter(contig, contig_idx, &intervals, aligned_rows, cons_aligned, pct_ids, cfg);
+            return finalize_and_filter(
+                contig,
+                contig_idx,
+                &intervals,
+                aligned_rows,
+                cons_aligned,
+                pct_ids,
+                cfg,
+                scratch,
+            );
         }
     }
 }
 
-fn synchronize_endpoints(contig: &[u8], intervals: &mut [(usize, usize)], cfg: &Config) {
+fn synchronize_endpoints(
+    contig: &[u8],
+    intervals: &mut [(usize, usize)],
+    cfg: &Config,
+    scratch: &mut AlignScratch,
+) {
     if intervals.len() < 2 {
         return;
     }
@@ -567,7 +596,9 @@ fn synchronize_endpoints(contig: &[u8], intervals: &mut [(usize, usize)], cfg: &
         let pad = diff_pad.min(cfg.max_repeat);
         let w_lo = lo.saturating_sub(pad);
         let w_hi = (hi + pad).min(clen);
-        if let Some((s, e, matches, aln_len)) = semi_global_find_packed(anchor_seq, &contig[w_lo..w_hi]) {
+        if let Some((s, e, matches, aln_len)) =
+            semi_global_find_packed_with_scratch(anchor_seq, &contig[w_lo..w_hi], scratch)
+        {
             if aln_len > 0 && (matches as f64 / aln_len as f64) >= 0.78 {
                 let nlo = w_lo + s;
                 let nhi = w_lo + e;
@@ -801,7 +832,12 @@ fn compute_ungapped_consensus_packed(contig: &[u8], intervals: &[(usize, usize)]
         .collect()
 }
 
-fn rescue_flanking_repeats(contig: &[u8], intervals: &mut Vec<(usize, usize)>, cfg: &Config) {
+fn rescue_flanking_repeats(
+    contig: &[u8],
+    intervals: &mut Vec<(usize, usize)>,
+    cfg: &Config,
+    scratch: &mut AlignScratch,
+) {
     let clen = contig.len();
     let rescue_min_id = (cfg.min_cons - 0.02).clamp(0.84, 0.88);
 
@@ -823,7 +859,9 @@ fn rescue_flanking_repeats(contig: &[u8], intervals: &mut Vec<(usize, usize)>, c
         if w_hi <= w_lo + cfg.min_repeat.saturating_sub(2) {
             break;
         }
-        if let Some((s, e, matches, aln_len)) = semi_global_find_packed(&cons, &contig[w_lo..w_hi]) {
+        if let Some((s, e, matches, aln_len)) =
+            semi_global_find_packed_with_scratch(&cons, &contig[w_lo..w_hi], scratch)
+        {
             let id = matches as f64 / aln_len.max(1) as f64;
             let cand_lo = w_lo + s;
             let cand_hi = w_lo + e;
@@ -865,7 +903,9 @@ fn rescue_flanking_repeats(contig: &[u8], intervals: &mut Vec<(usize, usize)>, c
         if w_hi <= w_lo + cfg.min_repeat.saturating_sub(2) {
             break;
         }
-        if let Some((s, e, matches, aln_len)) = semi_global_find_packed(&cons, &contig[w_lo..w_hi]) {
+        if let Some((s, e, matches, aln_len)) =
+            semi_global_find_packed_with_scratch(&cons, &contig[w_lo..w_hi], scratch)
+        {
             let id = matches as f64 / aln_len.max(1) as f64;
             let cand_lo = w_lo + s;
             let cand_hi = w_lo + e;
@@ -983,6 +1023,7 @@ fn spacers_are_conserved_tandem(
     contig: &[u8],
     intervals: &[(usize, usize)],
     cons_ungapped: &[u8],
+    scratch: &mut AlignScratch,
 ) -> bool {
     let n_sp = intervals.len().saturating_sub(1);
     if n_sp < 2 {
@@ -997,7 +1038,7 @@ fn spacers_are_conserved_tandem(
     while i + 1 < n_sp {
         let s1 = &contig[intervals[i].1..intervals[i + 1].0];
         let s2 = &contig[intervals[i + 1].1..intervals[i + 2].0];
-        let id = pairwise_identity_packed(s1, s2);
+        let id = pairwise_identity_packed_with_scratch(s1, s2, scratch);
         sum_id += id;
         if id >= 0.62 {
             high_pairs += 1;
@@ -1021,7 +1062,7 @@ fn spacers_are_conserved_tandem(
     let mut k = 0usize;
     while k < n_sp {
         let s = &contig[intervals[k].1..intervals[k + 1].0];
-        sp_rep_sum += pairwise_identity_packed(s, &cons_packed);
+        sp_rep_sum += pairwise_identity_packed_with_scratch(s, &cons_packed, scratch);
         sp_rep_cnt += 1;
         k += step;
     }
@@ -1040,6 +1081,7 @@ fn spacers_are_conserved_tandem(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_and_filter(
     contig: &[u8],
     contig_idx: usize,
@@ -1048,6 +1090,7 @@ fn finalize_and_filter(
     cons_aligned: Vec<u8>,
     pct_ids: Vec<f64>,
     cfg: &Config,
+    scratch: &mut AlignScratch,
 ) -> Option<CrisprArray> {
     let n = intervals.len();
     if n < cfg.min_array {
@@ -1113,7 +1156,7 @@ fn finalize_and_filter(
     }
 
     // Anti-tandem-repeat check: spacers must not be conserved repeats
-    if spacers_are_conserved_tandem(contig, intervals, &cons_ungapped) {
+    if spacers_are_conserved_tandem(contig, intervals, &cons_ungapped, scratch) {
         return None;
     }
 

@@ -109,6 +109,13 @@ static inline int pilercr_is_trivial_seed(const uint8_t *seq, uint64_t pos, uint
 }
 
 static inline uint64_t pilercr_run_mask64(uint64_t lo, uint64_t hi, uint32_t seed_k) {
+    if (seed_k == 8u) {
+        uint64_t r_lo = lo & ((lo >> 1) | (hi << 63));
+        uint64_t r_hi = hi & (hi >> 1);
+        r_lo = r_lo & ((r_lo >> 2) | (r_hi << 62));
+        r_hi = r_hi & (r_hi >> 2);
+        return r_lo & ((r_lo >> 4) | (r_hi << 60));
+    }
     uint64_t r = lo;
     for (uint32_t s = 1u; s < seed_k; ++s) {
         r &= (lo >> s) | (hi << (64u - s));

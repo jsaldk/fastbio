@@ -45,10 +45,39 @@ pub fn revcomp_ascii(s: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Reusable per-worker scratch buffers for seed scanning and DP alignments.
+/// Eliminates per-region and per-hit heap allocations in Stage 2.
+#[derive(Default)]
+pub struct AlignScratch {
+    pub seed_buf: Vec<u32>,
+    pub used_end: Vec<usize>,
+    pub sw_dp: Vec<i32>,
+    pub sw_tb: Vec<u8>,
+    pub nw_dp: Vec<i32>,
+    pub nw_tb: Vec<u8>,
+    pub sg_dp: Vec<i32>,
+    pub sg_tb: Vec<u8>,
+}
+
+impl AlignScratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
 /// Global Needleman-Wunsch alignment of two short sequences (ASCII or packed).
 /// Returns (aligned_a, aligned_b, matches, aln_len).
 /// Gap byte is `gap_char` (e.g. `b'-'`).
 pub fn global_align_ascii(a: &[u8], b: &[u8]) -> (Vec<u8>, Vec<u8>, usize, usize) {
+    let mut scratch = AlignScratch::default();
+    global_align_ascii_with_scratch(a, b, &mut scratch)
+}
+
+pub fn global_align_ascii_with_scratch(
+    a: &[u8],
+    b: &[u8],
+    scratch: &mut AlignScratch,
+) -> (Vec<u8>, Vec<u8>, usize, usize) {
     let m = a.len();
     let n = b.len();
     const MATCH: i32 = 2;
@@ -56,8 +85,15 @@ pub fn global_align_ascii(a: &[u8], b: &[u8]) -> (Vec<u8>, Vec<u8>, usize, usize
     const GAP: i32 = -3;
 
     let cols = n + 1;
-    let mut dp = vec![0i32; (m + 1) * cols];
-    let mut tb = vec![0u8; (m + 1) * cols]; // 0=diag, 1=up(gap in b), 2=left(gap in a)
+    let cells = (m + 1) * cols;
+    if scratch.nw_dp.len() < cells {
+        scratch.nw_dp.resize(cells, 0);
+        scratch.nw_tb.resize(cells, 0);
+    }
+    let dp = &mut scratch.nw_dp[..cells];
+    let tb = &mut scratch.nw_tb[..cells];
+    dp[0] = 0;
+    tb[0] = 0;
 
     for i in 1..=m {
         dp[i * cols] = (i as i32) * GAP;
@@ -130,12 +166,21 @@ pub fn global_align_ascii(a: &[u8], b: &[u8]) -> (Vec<u8>, Vec<u8>, usize, usize
 
 /// Pairwise identity of two packed sequences via global NW alignment.
 pub fn pairwise_identity_packed(a: &[u8], b: &[u8]) -> f64 {
+    let mut scratch = AlignScratch::default();
+    pairwise_identity_packed_with_scratch(a, b, &mut scratch)
+}
+
+pub fn pairwise_identity_packed_with_scratch(
+    a: &[u8],
+    b: &[u8],
+    scratch: &mut AlignScratch,
+) -> f64 {
     if a.is_empty() || b.is_empty() {
         return 0.0;
     }
     let aa: Vec<u8> = a.iter().map(|&x| decode_base(x)).collect();
     let bb: Vec<u8> = b.iter().map(|&x| decode_base(x)).collect();
-    let (_, _, matches, aln_len) = global_align_ascii(&aa, &bb);
+    let (_, _, matches, aln_len) = global_align_ascii_with_scratch(&aa, &bb, scratch);
     if aln_len == 0 {
         0.0
     } else {
@@ -147,6 +192,15 @@ pub fn pairwise_identity_packed(a: &[u8], b: &[u8]) -> f64 {
 /// with free leading/trailing gaps in `target`.
 /// Returns `(target_start, target_end, matches, aln_len)`.
 pub fn semi_global_find_packed(query: &[u8], target: &[u8]) -> Option<(usize, usize, usize, usize)> {
+    let mut scratch = AlignScratch::default();
+    semi_global_find_packed_with_scratch(query, target, &mut scratch)
+}
+
+pub fn semi_global_find_packed_with_scratch(
+    query: &[u8],
+    target: &[u8],
+    scratch: &mut AlignScratch,
+) -> Option<(usize, usize, usize, usize)> {
     let m = query.len();
     let n = target.len();
     if m == 0 || n == 0 {
@@ -157,8 +211,15 @@ pub fn semi_global_find_packed(query: &[u8], target: &[u8]) -> Option<(usize, us
     const GAP: i32 = -3;
 
     let cols = n + 1;
-    let mut dp = vec![0i32; (m + 1) * cols];
-    let mut tb = vec![0u8; (m + 1) * cols];
+    let cells = (m + 1) * cols;
+    if scratch.sg_dp.len() < cells {
+        scratch.sg_dp.resize(cells, 0);
+        scratch.sg_tb.resize(cells, 0);
+    }
+    let dp = &mut scratch.sg_dp[..cells];
+    let tb = &mut scratch.sg_tb[..cells];
+    dp[..cols].fill(0);
+    tb[..cols].fill(0);
 
     // Free start gap in target (row 0 = 0), penalized gap in query (col 0 = i * GAP)
     for i in 1..=m {
@@ -245,6 +306,30 @@ pub fn find_local_self_hits(
     max_repeat: usize,
     min_id: f64,
 ) -> Vec<LocalHit> {
+    let mut scratch = AlignScratch::default();
+    find_local_self_hits_with_scratch(
+        region,
+        d_min,
+        d_max,
+        seed_k,
+        min_hit_len,
+        max_repeat,
+        min_id,
+        &mut scratch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn find_local_self_hits_with_scratch(
+    region: &[u8],
+    d_min: usize,
+    d_max: usize,
+    seed_k: usize,
+    min_hit_len: usize,
+    max_repeat: usize,
+    min_id: f64,
+    scratch: &mut AlignScratch,
+) -> Vec<LocalHit> {
     let m = region.len();
     if m <= d_min + min_hit_len {
         return Vec::new();
@@ -261,19 +346,26 @@ pub fn find_local_self_hits(
     const BAND: usize = 3; // diagonal shift ±3 handles up to 3-bp indels cleanly
 
     let mut hits: Vec<LocalHit> = Vec::new();
-    let mut used_end: Vec<usize> = vec![0; eff_d_max + 2];
+    let used_len = eff_d_max + 2;
+    if scratch.used_end.len() < used_len {
+        scratch.used_end.resize(used_len, 0);
+    }
+    scratch.used_end[..used_len].fill(0);
     let sw_gate_matches = (min_hit_len * 2 / 3).max(seed_k);
-    let mut seed_buf: Vec<u32> = vec![0u32; m.min(65536)];
+    let seed_cap = m.min(65536);
+    if scratch.seed_buf.len() < seed_cap {
+        scratch.seed_buf.resize(seed_cap, 0);
+    }
 
     for d in d_min..=eff_d_max {
         let limit = m - d;
-        if seed_buf.len() < limit && limit <= 65536 {
-            seed_buf.resize(limit, 0);
+        if scratch.seed_buf.len() < limit && limit <= 65536 {
+            scratch.seed_buf.resize(limit, 0);
         }
-        let n_seeds = find_lag_seeds(region, limit, d as u32, seed_k as u32, &mut seed_buf);
-        for &seed_u32 in &seed_buf[..n_seeds] {
-            let seed_start = seed_u32 as usize;
-            if seed_start < used_end[d] {
+        let n_seeds = find_lag_seeds(region, limit, d as u32, seed_k as u32, &mut scratch.seed_buf);
+        for si in 0..n_seeds {
+            let seed_start = scratch.seed_buf[si] as usize;
+            if seed_start < scratch.used_end[d] {
                 continue;
             }
             let p_end = seed_start + seed_k;
@@ -369,6 +461,8 @@ pub fn find_local_self_hits(
                         MATCH,
                         MISMATCH,
                         GAP,
+                        &mut scratch.sw_dp,
+                        &mut scratch.sw_tb,
                     ) {
                         let alen_a = gh.a_hi - gh.a_lo;
                         let alen_b = gh.b_hi - gh.b_lo;
@@ -395,12 +489,12 @@ pub fn find_local_self_hits(
             }
 
             if let Some(h) = chosen {
-                if h.a_hi > used_end[d] {
-                    used_end[d] = h.a_hi;
+                if h.a_hi > scratch.used_end[d] {
+                    scratch.used_end[d] = h.a_hi;
                 }
                 hits.push(h);
             } else {
-                used_end[d] = used_end[d].max(u_hi.max(p_end));
+                scratch.used_end[d] = scratch.used_end[d].max(u_hi.max(p_end));
             }
         }
     }
@@ -445,6 +539,8 @@ fn local_sw_window(
     match_sc: i32,
     mismatch_sc: i32,
     gap_sc: i32,
+    dp_buf: &mut Vec<i32>,
+    tb_buf: &mut Vec<u8>,
 ) -> Option<LocalHit> {
     let m = a_hi - a_lo;
     let n = b_hi - b_lo;
@@ -452,8 +548,15 @@ fn local_sw_window(
         return None;
     }
     let cols = n + 1;
-    let mut dp = vec![0i32; (m + 1) * cols];
-    let mut tb = vec![0u8; (m + 1) * cols]; // 0=stop, 1=diag, 2=up, 3=left
+    let cells = (m + 1) * cols;
+    if dp_buf.len() < cells {
+        dp_buf.resize(cells, 0);
+        tb_buf.resize(cells, 0);
+    }
+    let dp = &mut dp_buf[..cells];
+    let tb = &mut tb_buf[..cells];
+    dp.fill(0);
+    tb.fill(0);
 
     let mut best_score = 0i32;
     let mut best_i = 0usize;
@@ -466,7 +569,7 @@ fn local_sw_window(
         for j in 1..=n {
             let bj = seq[b_lo + j - 1];
             // Never align a base with itself or cross diagonal (a_pos >= b_pos)
-            if a_lo + i - 1 >= b_lo + j - 1 {
+            if a_lo + i > b_lo + j - 1 {
                 continue;
             }
             let sub = if ai < 4 && ai == bj {
@@ -628,9 +731,7 @@ pub fn build_msa_ascii(seqs: &[Vec<u8>]) -> (Vec<Vec<u8>>, Vec<u8>) {
             for &ch in &ins_chars {
                 row.push(ch);
             }
-            for _ in 0..pad {
-                row.push(b'-');
-            }
+            row.extend(std::iter::repeat_n(b'-', pad));
             if ci < c_len {
                 if k < ac.len() {
                     row.push(asq[k]);
@@ -681,9 +782,9 @@ pub fn build_msa_ascii(seqs: &[Vec<u8>]) -> (Vec<Vec<u8>>, Vec<u8>) {
         }
         let mut best_k = 0usize;
         let mut best_v = cnt[0];
-        for k in 1..6 {
-            if cnt[k] > best_v {
-                best_v = cnt[k];
+        for (k, &v) in cnt.iter().enumerate().skip(1) {
+            if v > best_v {
+                best_v = v;
                 best_k = k;
             }
         }

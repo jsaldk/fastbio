@@ -9,7 +9,7 @@
 
 ## Overview
 
-`pilercr-fast` v0.1.0 is a clean-room, zero-dependency pure-Rust (`std`-only) + C11 AVX-512/AVX2/scalar SIMD + optional runtime-loaded (`dlopen`) dual CUDA 13 / CUDA 12 drop-in acceleration of **PILER-CR v1.06**.
+`pilercr-fast` v0.2.0 is a clean-room, zero-dependency pure-Rust (`std`-only) + C11 exact rolling k-mer / AVX-512 / AVX2 / scalar SIMD + optional runtime-loaded (`dlopen`) dual CUDA 13 / CUDA 12 drop-in acceleration of **PILER-CR v1.06**.
 
 - **Pure CPU by default (`--device cpu`, `0 MiB` VRAM):** Never calls `dlopen` on any CUDA or NVIDIA library unless GPU execution is explicitly requested via `--device gpu`, `--gpu 1`, or `--device auto`.
 - **Zero external runtime dependencies:** The `pilercr-fast` binary links only `libc.so.6`, `libm.so.6`, and `libgcc_s.so.1` (includes built-in pure-Rust RFC 1952/1951 GZIP decompression for `.fa.gz` / `.fna.gz` inputs). Optional CUDA shared libraries (`libpilercr_fast_cuda.so` and `libpilercr_fast_cuda_cu12.so`) link only `libc.so.6`.
@@ -23,7 +23,25 @@ Measured head-to-head against unmodified **PILER-CR v1.06** on:
 2. **Parity validation cohort:** `6.13 Mbp` combining real *M. ruminantium* + *A. aeolicus* genomes with 40 diverse planted CRISPR arrays (repeat lengths 20–48 bp, spacer lengths 24–47 bp, 4–18 copies, substitutions, reverse-complement families) and 80 negative decoys (homopolymers and tandem repeats).
 3. **100 Mbp metagenome cohort:** `99.53 Mbp` across 192 microbial contigs containing real and planted CRISPR arrays.
 
-### CPU Mode (Default, `0 MiB` VRAM)
+### v0.2.0 vs v0.1.0 (3-Run Median, Pure CPU Default, `0 MiB` VRAM)
+
+v0.2.0 adds an exact lossless rolling k-mer seed scanner (`seed_k` in `[6, 8]`), binary-doubling run detection in the AVX-512/AVX2/scalar kernels, streaming DEFLATE decompression with slicing-by-8 CRC32, direct unbuffered-read FASTA streaming, hoisted per-worker DP/seed scratch buffers, and buffered report output. All 7 benchmark runs maintain 100% byte-exact parity against v0.1.0 (identical report body and consensus FASTA SHA-256) and across `1t == 8t == 16t == scalar == avx2`.
+
+```text
+Workload                          Mode       Total (v0.1.0 -> v0.2.0)   Scan (v0.1.0 -> v0.2.0)    Peak RAM (v0.1.0 -> v0.2.0)
+----------------------------------------------------------------------------------------------------------------------------------
+Synthetic genome (5.01 Mbp)       CPU 1t     0.092s -> 0.048s (1.92x)   0.060s -> 0.014s (4.29x)     8.0 MiB ->  8.0 MiB
+Synthetic genome (5.01 Mbp)       CPU 8t     0.037s -> 0.032s (1.16x)   0.010s -> 0.005s (2.00x)     8.0 MiB ->  8.0 MiB
+Synthetic genome (5.01 Mbp)       CPU 16t    0.035s -> 0.032s (1.09x)   0.007s -> 0.006s (1.17x)     8.0 MiB ->  8.0 MiB
+Metagenome (59.43 Mbp, 120 seqs)  CPU 1t     0.876s -> 0.341s (2.57x)   0.699s -> 0.158s (4.42x)    60.0 MiB -> 60.0 MiB
+Metagenome (59.43 Mbp, 120 seqs)  CPU 8t     0.212s -> 0.147s (1.44x)   0.092s -> 0.025s (3.68x)    60.0 MiB -> 60.0 MiB
+Metagenome (59.43 Mbp, 120 seqs)  CPU 16t    0.160s -> 0.157s (1.02x)   0.050s -> 0.015s (3.33x)    60.0 MiB -> 60.0 MiB
+Metagenome (59.43 Mbp, .fa.gz)    CPU 16t    0.586s -> 0.436s (1.34x)   0.048s -> 0.016s (3.00x)   115.5 MiB -> 78.0 MiB (1.48x)
+```
+
+*Note:* Plain 16-thread metagenome wall time is I/O/parse-dominated (`0.105s` load vs `0.015s` scan). Gzipped input benefits from streaming DEFLATE + slicing-by-8 CRC32 (`0.529s -> 0.409s` load) and avoids holding the full uncompressed FASTA in memory (`-32.5%` peak RSS).
+
+### CPU Mode vs Stock PILER-CR v1.06 (v0.1.0 Baseline, `0 MiB` VRAM)
 
 ```text
 Workload                          Mode       Speedup   Time (Before -> After)   Peak RAM (Before -> After)   Parity vs PILER-CR v1.06

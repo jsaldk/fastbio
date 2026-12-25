@@ -4,13 +4,17 @@
 //! Stage 2: Parallel region-level local alignment, pile clustering, refinement & filtering
 //! Stage 3: Deterministic report & consensus FASTA output.
 
+use crate::align::AlignScratch;
 use crate::cli::{Config, DeviceMode};
-use crate::crispr::{detect_arrays_in_region, resolve_overlaps, scan_params, CrisprArray};
+use crate::crispr::{
+    detect_arrays_in_region_with_scratch, resolve_overlaps, scan_params, CrisprArray,
+};
 use crate::cuda::CudaBackend;
 use crate::fasta::{load_fasta, PackedFasta};
 use crate::report::format_report;
 use crate::simd::{scan_blocks_slice, simd_name};
-use std::fs;
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -41,11 +45,11 @@ pub fn run(cfg: &Config) -> Result<(), String> {
     let arrays = detect_all(&fasta, cfg, d_min, d_max, seed_k, verify_len, verify_min_matches)?;
     let (report_txt, seq_txt) = format_report(&arrays, &fasta.contigs, cfg);
 
-    fs::write(&cfg.out_path, report_txt.as_bytes())
+    write_buffered(&cfg.out_path, report_txt.as_bytes())
         .map_err(|e| format!("cannot write report '{}': {e}", cfg.out_path.display()))?;
 
     if let Some(ref seq_path) = cfg.seq_path {
-        fs::write(seq_path, seq_txt.as_bytes())
+        write_buffered(seq_path, seq_txt.as_bytes())
             .map_err(|e| format!("cannot write seq FASTA '{}': {e}", seq_path.display()))?;
     }
 
@@ -180,11 +184,18 @@ pub fn detect_all(
     let mut per_region: Vec<Vec<CrisprArray>> = (0..n_regions).map(|_| Vec::new()).collect();
 
     if workers == 1 {
+        let mut scratch = AlignScratch::new();
         for (ri, reg) in regions.iter().enumerate() {
             let c = &fasta.contigs[reg.contig_idx];
             let contig_slice = &fasta.seq[c.offset..c.offset + c.len];
-            per_region[ri] =
-                detect_arrays_in_region(contig_slice, reg.contig_idx, reg.start, reg.end, cfg);
+            per_region[ri] = detect_arrays_in_region_with_scratch(
+                contig_slice,
+                reg.contig_idx,
+                reg.start,
+                reg.end,
+                cfg,
+                &mut scratch,
+            );
         }
     } else {
         let next_idx = AtomicUsize::new(0);
@@ -198,6 +209,7 @@ pub fn detect_all(
                 let next_ref = &next_idx;
                 handles.push(scope.spawn(move || {
                     let mut local = Vec::new();
+                    let mut scratch = AlignScratch::new();
                     loop {
                         let ri = next_ref.fetch_add(1, Ordering::Relaxed);
                         if ri >= n_regions {
@@ -206,12 +218,13 @@ pub fn detect_all(
                         let reg = regions_ref[ri];
                         let c = &contigs_ref[reg.contig_idx];
                         let contig_slice = &seq_ref[c.offset..c.offset + c.len];
-                        let found = detect_arrays_in_region(
+                        let found = detect_arrays_in_region_with_scratch(
                             contig_slice,
                             reg.contig_idx,
                             reg.start,
                             reg.end,
                             cfg,
+                            &mut scratch,
                         );
                         if !found.is_empty() {
                             local.push((ri, found));
@@ -354,4 +367,11 @@ fn build_candidate_regions(
         }
     }
     regions
+}
+
+fn write_buffered(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    let file = File::create(path)?;
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
+    writer.write_all(data)?;
+    writer.flush()
 }
