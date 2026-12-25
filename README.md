@@ -542,9 +542,9 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>156/156 exact pairs (mean |ΔANI| 0.020%, 1t=16t)</sub></td>
     </tr>
     <tr>
-      <td><b><a href="tools/seqtk-fast/README.md">seqtk-fast</a></b><br><sub>seqtk 1.1 · <a href="https://github.com/lh3/seqtk">Code</a></sub></td>
+      <td><b><a href="tools/seqtk-fast/README.md">seqtk-fast</a></b><br><sub>seqtk 1.1 (v0.2.0) · <a href="https://github.com/lh3/seqtk">Code</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-10-3-63-0x.svg" alt="10.3-63.0x"><br><sub>63× <code>comp</code> · 17.7× <code>fqchk</code> · 15.3× <code>seq -r</code> · 13.6× <code>cutN</code> (16t)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-10-3-63-0x.svg" alt="10.3-63.0x"><br><sub>63× <code>comp</code> (+1.33× v0.2) · 17.7× <code>fqchk</code> · 15.3× <code>seq -r</code></sub></td>
       <td><sub>3.03s → <b>0.048s</b> (1M <code>comp</code>) · 0.78s → <b>0.051s</b> (<code>seq -r</code>)</sub></td>
       <td><sub>2M → <b>5–34M</b> RAM (0 VRAM)</sub></td>
       <td><sub>48/48 exact MD5 across all 17 subcommands (1t=16t)</sub></td>

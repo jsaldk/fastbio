@@ -168,7 +168,7 @@ fn main() {
             global_threads = rest.parse().unwrap_or(0);
             cmd_idx += 1;
         } else if a == "--info" {
-            println!("seqtk-fast 0.1.0 (seqtk 1.1 compatible; SIMD: {})", simd::simd_name());
+            println!("seqtk-fast 0.2.0 (seqtk 1.1 compatible; SIMD: {})", simd::simd_name());
             process::exit(0);
         } else {
             break;

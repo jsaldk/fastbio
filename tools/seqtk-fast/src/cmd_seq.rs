@@ -153,6 +153,9 @@ fn process_record_into(
         if opts.flag_drop_ambig && simd::has_ambig(rec.seq) {
             return;
         }
+        let hdr_extra = if !comment.is_empty() { 1 + comment.len() } else { 0 };
+        let qual_extra = if keep_qual { 3 + rec.qual.len() } else { 0 };
+        out.reserve(1 + rec.name.len() + hdr_extra + 1 + rec.seq.len() + 1 + qual_extra);
         out.push(if keep_qual { b'@' } else { b'>' });
         out.extend_from_slice(rec.name);
         if !comment.is_empty() {
@@ -181,6 +184,9 @@ fn process_record_into(
         && !opts.flag_drop_ambig
         && unwrapped
     {
+        let hdr_extra = if !comment.is_empty() { 1 + comment.len() } else { 0 };
+        let qual_extra = if keep_qual { 3 + rec.qual.len() } else { 0 };
+        out.reserve(1 + rec.name.len() + hdr_extra + 1 + rec.seq.len() + 1 + qual_extra);
         out.push(if keep_qual { b'@' } else { b'>' });
         out.extend_from_slice(rec.name);
         if !comment.is_empty() {
@@ -296,7 +302,12 @@ fn process_record_into(
 }
 
 fn process_chunk(chunk: &[u8], opts: &SeqOpts) -> io::Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(chunk.len() + chunk.len() / 16);
+    let cap = if opts.flag_fa {
+        chunk.len() / 2 + chunk.len() / 16
+    } else {
+        chunk.len() + chunk.len() / 16
+    };
+    let mut out = Vec::with_capacity(cap);
     let mut seq_scratch = Vec::new();
     let mut qual_scratch = Vec::new();
     let mut scanner = SliceScanner::new(chunk);

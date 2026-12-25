@@ -50,6 +50,32 @@ void seqtk_revcomp_copy_avx2(const uint8_t *src, uint8_t *dst, size_t len) {
         }
         i += 32;
     }
+    if (i + 16 <= len) {
+        const __m128i shuf = _mm_setr_epi8(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+        const __m128i lo_lut = _mm_setr_epi8(
+            '@','T','V','G','H','E','F','C','D','I','J','M','L','K','N','O'
+        );
+        const __m128i hi_lut = _mm_setr_epi8(
+            'P','Q','Y','S','A','A','B','W','X','R','Z','[','\\',']','^','_'
+        );
+        __m128i v = _mm_loadu_si128((const __m128i *)(src + len - i - 16));
+        __m128i lower = _mm_or_si128(v, _mm_set1_epi8(0x20));
+        __m128i is_let = _mm_cmpgt_epi8(_mm_set1_epi8(-102), _mm_sub_epi8(lower, _mm_set1_epi8((char)0xE1)));
+        if (__builtin_expect(_mm_movemask_epi8(is_let) == 0xFFFF, 1)) {
+            __m128i case_bit = _mm_and_si128(v, _mm_set1_epi8(0x20));
+            __m128i idx = _mm_and_si128(v, _mm_set1_epi8(0x1F));
+            __m128i is_hi = _mm_cmpgt_epi8(idx, _mm_set1_epi8(15));
+            __m128i c_lo = _mm_shuffle_epi8(lo_lut, idx);
+            __m128i c_hi = _mm_shuffle_epi8(hi_lut, _mm_and_si128(idx, _mm_set1_epi8(0x0F)));
+            __m128i comp = _mm_or_si128(_mm_blendv_epi8(c_lo, c_hi, is_hi), case_bit);
+            _mm_storeu_si128((__m128i *)(dst + i), _mm_shuffle_epi8(comp, shuf));
+        } else {
+            for (size_t k = 0; k < 16; ++k) {
+                dst[i + k] = seqtk_comp_tab[src[len - 1 - (i + k)]];
+            }
+        }
+        i += 16;
+    }
     for (; i < len; ++i) {
         dst[i] = seqtk_comp_tab[src[len - 1 - i]];
     }
@@ -89,6 +115,12 @@ void seqtk_reverse_copy_avx2(const uint8_t *src, uint8_t *dst, size_t len) {
         _mm256_storeu_si256((__m256i *)(dst + i), avx2_reverse_bytes(v));
         i += 32;
     }
+    if (i + 16 <= len) {
+        const __m128i shuf = _mm_setr_epi8(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+        __m128i v = _mm_loadu_si128((const __m128i *)(src + len - i - 16));
+        _mm_storeu_si128((__m128i *)(dst + i), _mm_shuffle_epi8(v, shuf));
+        i += 16;
+    }
     for (; i < len; ++i) {
         dst[i] = src[len - 1 - i];
     }
@@ -123,6 +155,10 @@ void seqtk_comp_counts_avx2(const uint8_t *seq, size_t len, uint8_t prev_b,
     const __m256i v_A_bias = _mm256_set1_epi8((char)(0x41 + 0x80));
     const __m256i v_26_cmp = _mm256_set1_epi8(-102);
 
+    int64_t ca = 0, cc = 0, cg = 0, ct = 0, cn = 0, ccpg = 0;
+    uint8_t lb_nt0 = prev_b ? seqtk_nt16_table[prev_b] : 0xFF;
+    uint32_t prev_cy = (lb_nt0 == 2 || lb_nt0 == 10) ? 1u : 0u;
+
     size_t i = 0;
     while (i + 32 <= len) {
         __m256i v = _mm256_loadu_si256((const __m256i *)(seq + i));
@@ -143,15 +179,21 @@ void seqtk_comp_counts_avx2(const uint8_t *seq, size_t len, uint8_t prev_b,
             uint32_t mt = (uint32_t)_mm256_movemask_epi8(eq_t);
             uint32_t mn = (uint32_t)_mm256_movemask_epi8(eq_n);
 
-            uint8_t lb_byte = (i > 0) ? seq[i - 1] : prev_b;
             uint8_t nb_byte = (i + 32 < len) ? seq[i + 32] : next_b;
-            uint8_t lb_nt = lb_byte ? seqtk_nt16_table[lb_byte] : 0xFF;
-            uint8_t nb_nt = seqtk_nt16_table[nb_byte];
-            uint32_t prev_cy = (lb_nt == 2 || lb_nt == 10) ? 1u : 0u;
-            uint32_t next_gr = (nb_nt == 4 || nb_nt == 5) ? (1u << 31) : 0u;
+            uint32_t next_gr;
+            if ((nb_byte | 0x20) == 'g') {
+                next_gr = (1u << 31);
+            } else if ((nb_byte | 0x20) == 'a' || (nb_byte | 0x20) == 'c' ||
+                       (nb_byte | 0x20) == 't' || (nb_byte | 0x20) == 'n') {
+                next_gr = 0u;
+            } else {
+                uint8_t nb_nt = seqtk_nt16_table[nb_byte];
+                next_gr = (nb_nt == 4 || nb_nt == 5) ? (1u << 31) : 0u;
+            }
 
             uint32_t cpg = (mc & ((mg >> 1) | next_gr)) |
                            (mg & ((mc << 1) | prev_cy));
+            prev_cy = mc >> 31;
 
             if (upper_only) {
                 __m256i u = _mm256_sub_epi8(v, v_A_bias);
@@ -164,19 +206,81 @@ void seqtk_comp_counts_avx2(const uint8_t *seq, size_t len, uint8_t prev_b,
                 mn &= um;
                 cpg &= um;
             }
-            cnt[0] += __builtin_popcount(ma);
-            cnt[1] += __builtin_popcount(mc);
-            cnt[2] += __builtin_popcount(mg);
-            cnt[3] += __builtin_popcount(mt);
-            cnt[6] += __builtin_popcount(mn);
-            cnt[7] += __builtin_popcount(cpg);
+            ca += __builtin_popcount(ma);
+            cc += __builtin_popcount(mc);
+            cg += __builtin_popcount(mg);
+            ct += __builtin_popcount(mt);
+            cn += __builtin_popcount(mn);
+            ccpg += __builtin_popcount(cpg);
         } else {
             uint8_t pb = (i > 0) ? seq[i - 1] : prev_b;
             uint8_t nb = (i + 32 < len) ? seq[i + 32] : next_b;
             seqtk_comp_counts_scalar(seq + i, 32, pb, nb, upper_only, cnt);
+            uint8_t last_nt = seqtk_nt16_table[seq[i + 31]];
+            prev_cy = (last_nt == 2 || last_nt == 10) ? 1u : 0u;
         }
         i += 32;
     }
+    if (i + 16 <= len) {
+        const __m128i s_20 = _mm_set1_epi8(0x20);
+        __m128i v = _mm_loadu_si128((const __m128i *)(seq + i));
+        __m128i low = _mm_or_si128(v, s_20);
+        __m128i eq_a = _mm_cmpeq_epi8(low, _mm_set1_epi8('a'));
+        __m128i eq_c = _mm_cmpeq_epi8(low, _mm_set1_epi8('c'));
+        __m128i eq_g = _mm_cmpeq_epi8(low, _mm_set1_epi8('g'));
+        __m128i eq_t = _mm_cmpeq_epi8(low, _mm_set1_epi8('t'));
+        __m128i eq_n = _mm_cmpeq_epi8(low, _mm_set1_epi8('n'));
+        __m128i all_ok = _mm_or_si128(
+            _mm_or_si128(eq_a, eq_c),
+            _mm_or_si128(_mm_or_si128(eq_g, eq_t), eq_n)
+        );
+        if (__builtin_expect(_mm_movemask_epi8(all_ok) == 0xFFFF, 1)) {
+            uint32_t ma = (uint32_t)_mm_movemask_epi8(eq_a);
+            uint32_t mc = (uint32_t)_mm_movemask_epi8(eq_c);
+            uint32_t mg = (uint32_t)_mm_movemask_epi8(eq_g);
+            uint32_t mt = (uint32_t)_mm_movemask_epi8(eq_t);
+            uint32_t mn = (uint32_t)_mm_movemask_epi8(eq_n);
+
+            uint8_t nb_byte = (i + 16 < len) ? seq[i + 16] : next_b;
+            uint32_t next_gr;
+            if ((nb_byte | 0x20) == 'g') {
+                next_gr = (1u << 15);
+            } else if ((nb_byte | 0x20) == 'a' || (nb_byte | 0x20) == 'c' ||
+                       (nb_byte | 0x20) == 't' || (nb_byte | 0x20) == 'n') {
+                next_gr = 0u;
+            } else {
+                uint8_t nb_nt = seqtk_nt16_table[nb_byte];
+                next_gr = (nb_nt == 4 || nb_nt == 5) ? (1u << 15) : 0u;
+            }
+
+            uint32_t cpg = (mc & ((mg >> 1) | next_gr)) |
+                           (mg & ((mc << 1) | prev_cy));
+            if (upper_only) {
+                __m128i u = _mm_sub_epi8(v, _mm_set1_epi8((char)(0x41 + 0x80)));
+                uint32_t um = (uint32_t)_mm_movemask_epi8(
+                    _mm_cmpgt_epi8(_mm_set1_epi8(-102), u));
+                ma &= um;
+                mc &= um;
+                mg &= um;
+                mt &= um;
+                mn &= um;
+                cpg &= um;
+            }
+            ca += __builtin_popcount(ma);
+            cc += __builtin_popcount(mc);
+            cg += __builtin_popcount(mg);
+            ct += __builtin_popcount(mt);
+            cn += __builtin_popcount(mn);
+            ccpg += __builtin_popcount(cpg);
+            i += 16;
+        }
+    }
+    cnt[0] += ca;
+    cnt[1] += cc;
+    cnt[2] += cg;
+    cnt[3] += ct;
+    cnt[6] += cn;
+    cnt[7] += ccpg;
     if (i < len) {
         uint8_t pb = (i > 0) ? seq[i - 1] : prev_b;
         seqtk_comp_counts_scalar(seq + i, len - i, pb, next_b, upper_only, cnt);

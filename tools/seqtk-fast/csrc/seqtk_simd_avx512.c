@@ -11,8 +11,8 @@ static inline __m512i avx512_reverse_bytes(__m512i v) {
     static const int64_t lane_rev[8] __attribute__((aligned(64))) = {
         6, 7, 4, 5, 2, 3, 0, 1
     };
-    __m512i r16 = _mm512_shuffle_epi8(v, _mm512_load_si512((const void *)shuf16));
-    return _mm512_permutexvar_epi64(_mm512_load_si512((const void *)lane_rev), r16);
+    __m512i r16 = _mm512_shuffle_epi8(v, _mm512_loadu_si512((const void *)shuf16));
+    return _mm512_permutexvar_epi64(_mm512_loadu_si512((const void *)lane_rev), r16);
 }
 
 static inline int avx512_all_ascii_letters(__m512i v) {
@@ -38,8 +38,8 @@ static inline __m512i avx512_comp_letters(__m512i v) {
     __m512i case_bit = _mm512_and_si512(v, _mm512_set1_epi8(0x20));
     __m512i idx = _mm512_and_si512(v, _mm512_set1_epi8(0x1F));
     __mmask64 is_hi = _mm512_cmpgt_epi8_mask(idx, _mm512_set1_epi8(15));
-    __m512i c_lo = _mm512_shuffle_epi8(_mm512_load_si512((const void *)lo_bytes), idx);
-    __m512i c_hi = _mm512_shuffle_epi8(_mm512_load_si512((const void *)hi_bytes),
+    __m512i c_lo = _mm512_shuffle_epi8(_mm512_loadu_si512((const void *)lo_bytes), idx);
+    __m512i c_hi = _mm512_shuffle_epi8(_mm512_loadu_si512((const void *)hi_bytes),
                                        _mm512_and_si512(idx, _mm512_set1_epi8(0x0F)));
     __m512i comp = _mm512_mask_mov_epi8(c_lo, is_hi, c_hi);
     return _mm512_or_si512(comp, case_bit);
@@ -132,6 +132,10 @@ void seqtk_comp_counts_avx512(const uint8_t *seq, size_t len, uint8_t prev_b,
     const __m512i v_A  = _mm512_set1_epi8('A');
     const __m512i v_26 = _mm512_set1_epi8(26);
 
+    int64_t ca = 0, cc = 0, cg = 0, ct = 0, cn = 0, ccpg = 0;
+    uint8_t lb_nt0 = prev_b ? seqtk_nt16_table[prev_b] : 0xFF;
+    uint64_t prev_cy = (lb_nt0 == 2 || lb_nt0 == 10) ? 1ULL : 0ULL;
+
     size_t i = 0;
     while (i + 64 <= len) {
         __m512i v = _mm512_loadu_si512((const void *)(seq + i));
@@ -142,15 +146,21 @@ void seqtk_comp_counts_avx512(const uint8_t *seq, size_t len, uint8_t prev_b,
         uint64_t mt = (uint64_t)_mm512_cmpeq_epi8_mask(low, v_t);
         uint64_t mn = (uint64_t)_mm512_cmpeq_epi8_mask(low, v_n);
         if (__builtin_expect((ma | mc | mg | mt | mn) == ~0ULL, 1)) {
-            uint8_t lb_byte = (i > 0) ? seq[i - 1] : prev_b;
             uint8_t nb_byte = (i + 64 < len) ? seq[i + 64] : next_b;
-            uint8_t lb_nt = lb_byte ? seqtk_nt16_table[lb_byte] : 0xFF;
-            uint8_t nb_nt = seqtk_nt16_table[nb_byte];
-            uint64_t prev_cy = (lb_nt == 2 || lb_nt == 10) ? 1ULL : 0ULL;
-            uint64_t next_gr = (nb_nt == 4 || nb_nt == 5) ? (1ULL << 63) : 0ULL;
+            uint64_t next_gr;
+            if ((nb_byte | 0x20) == 'g') {
+                next_gr = (1ULL << 63);
+            } else if ((nb_byte | 0x20) == 'a' || (nb_byte | 0x20) == 'c' ||
+                       (nb_byte | 0x20) == 't' || (nb_byte | 0x20) == 'n') {
+                next_gr = 0ULL;
+            } else {
+                uint8_t nb_nt = seqtk_nt16_table[nb_byte];
+                next_gr = (nb_nt == 4 || nb_nt == 5) ? (1ULL << 63) : 0ULL;
+            }
 
             uint64_t cpg = (mc & ((mg >> 1) | next_gr)) |
                            (mg & ((mc << 1) | prev_cy));
+            prev_cy = mc >> 63;
 
             if (upper_only) {
                 uint64_t um = (uint64_t)_mm512_cmplt_epu8_mask(_mm512_sub_epi8(v, v_A), v_26);
@@ -161,19 +171,27 @@ void seqtk_comp_counts_avx512(const uint8_t *seq, size_t len, uint8_t prev_b,
                 mn &= um;
                 cpg &= um;
             }
-            cnt[0] += __builtin_popcountll(ma);
-            cnt[1] += __builtin_popcountll(mc);
-            cnt[2] += __builtin_popcountll(mg);
-            cnt[3] += __builtin_popcountll(mt);
-            cnt[6] += __builtin_popcountll(mn);
-            cnt[7] += __builtin_popcountll(cpg);
+            ca += __builtin_popcountll(ma);
+            cc += __builtin_popcountll(mc);
+            cg += __builtin_popcountll(mg);
+            ct += __builtin_popcountll(mt);
+            cn += __builtin_popcountll(mn);
+            ccpg += __builtin_popcountll(cpg);
         } else {
             uint8_t pb = (i > 0) ? seq[i - 1] : prev_b;
             uint8_t nb = (i + 64 < len) ? seq[i + 64] : next_b;
             seqtk_comp_counts_scalar(seq + i, 64, pb, nb, upper_only, cnt);
+            uint8_t last_nt = seqtk_nt16_table[seq[i + 63]];
+            prev_cy = (last_nt == 2 || last_nt == 10) ? 1ULL : 0ULL;
         }
         i += 64;
     }
+    cnt[0] += ca;
+    cnt[1] += cc;
+    cnt[2] += cg;
+    cnt[3] += ct;
+    cnt[6] += cn;
+    cnt[7] += ccpg;
     if (i < len) {
         uint8_t pb = (i > 0) ? seq[i - 1] : prev_b;
         seqtk_comp_counts_avx2(seq + i, len - i, pb, next_b, upper_only, cnt);
@@ -326,13 +344,13 @@ void seqtk_fqchk_accum_u16_avx512(const uint8_t *seq, const uint8_t *qual,
         b = _mm512_mask_mov_epi8(b, mc, _mm512_set1_epi8(1));
         b = _mm512_mask_mov_epi8(b, mg, _mm512_set1_epi8(2));
         b = _mm512_mask_mov_epi8(b, mt, _mm512_set1_epi8(3));
-        _mm512_store_si512((void *)btmp, b);
+        _mm512_storeu_si512((void *)btmp, b);
 
         __m512i qv = _mm512_loadu_si512((const void *)(qual + i));
         __m512i q_sub = _mm512_subs_epi8(qv, v_33);
         q_sub = _mm512_max_epi8(q_sub, v_0);
         q_sub = _mm512_min_epi8(q_sub, v_93);
-        _mm512_store_si512((void *)qtmp, q_sub);
+        _mm512_storeu_si512((void *)qtmp, q_sub);
 
         uint16_t *bp = b_pos + i * 5;
         uint16_t *qp = q_pos + i * 94;

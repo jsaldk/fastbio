@@ -8,7 +8,7 @@ use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-const FLUSH_BATCH: u32 = 32_768;
+const FLUSH_BATCH: u32 = 65_535;
 
 struct FqchkAccum {
     min_len: usize,
@@ -122,8 +122,8 @@ fn emit_fqchk(acc: &mut FqchkAccum, qthres: i32) -> io::Result<()> {
     acc.flush_u16();
 
     let mut perr = [0.0f64; 94];
-    for k in 0..=93 {
-        perr[k] = 10.0f64.powf(-0.1 * (k as f64));
+    for (k, slot) in perr.iter_mut().enumerate() {
+        *slot = 10.0f64.powf(-0.1 * (k as f64));
     }
     perr[0] = 0.5;
     perr[1] = 0.5;
@@ -133,16 +133,16 @@ fn emit_fqchk(acc: &mut FqchkAccum, qthres: i32) -> io::Result<()> {
     let mut all_b = [0i64; 5];
     let mut all_q = [0i64; 94];
     for i in 0..acc.max_len {
-        for k in 0..5 {
-            all_b[k] += acc.b_i64[i * 5 + k];
+        for (k, slot) in all_b.iter_mut().enumerate() {
+            *slot += acc.b_i64[i * 5 + k];
         }
-        for k in 0..94 {
-            all_q[k] += acc.q_i64[i * 94 + k];
+        for (k, slot) in all_q.iter_mut().enumerate() {
+            *slot += acc.q_i64[i * 94 + k];
         }
     }
     let mut n_diff_q = 0i32;
-    for k in 0..94 {
-        if all_q[k] > 0 {
+    for &cnt in &all_q {
+        if cnt > 0 {
             n_diff_q += 1;
         }
     }
@@ -157,8 +157,8 @@ fn emit_fqchk(acc: &mut FqchkAccum, qthres: i32) -> io::Result<()> {
     let mut col_hdr = Vec::with_capacity(512);
     col_hdr.extend_from_slice(b"POS\t#bases\t%A\t%C\t%G\t%T\t%N\tavgQ\terrQ");
     if qthres <= 0 {
-        for k in 0..94 {
-            if all_q[k] > 0 {
+        for (k, &cnt) in all_q.iter().enumerate() {
+            if cnt > 0 {
                 col_hdr.extend_from_slice(format!("\t%Q{}", k).as_bytes());
             }
         }

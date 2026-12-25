@@ -244,56 +244,55 @@ size_t seqtk_gc_scan(const uint8_t *seq, size_t len, int is_at, double q,
                            : (uint8_t)(c == 2 || c == 4 || c == 6);
     }
 
-    int64_t start = 0, max_i = 0, n_hits = 0, start_hits = 0, max_hits = 0;
-    double sc = 0.0, max = 0.0;
+    const double step[2] = { -1.0, q };
     size_t n_out = 0;
+    size_t i = 0;
 
-    for (size_t i = 0; i < len; ++i) {
-        if (sc == 0.0) {
-            while (i < len && !hit_tab[seq[i]]) ++i;
-            if (i >= len) break;
-            ++n_hits;
-            start = (int64_t)i;
-            start_hits = n_hits;
-            sc = q;
-            max = q;
-            max_i = (int64_t)i;
-            max_hits = n_hits;
-            continue;
-        }
-        if (hit_tab[seq[i]]) {
-            ++n_hits;
-            sc += q;
+    while (i < len) {
+        /* Inline fast scan for next GC/AT hit */
+        while (i < len && !hit_tab[seq[i]]) ++i;
+        if (i >= len) break;
+
+        int64_t start = (int64_t)i;
+        int64_t max_i = (int64_t)i;
+        int64_t cur_hits = 1;
+        int64_t max_hits = 1;
+        double sc = q;
+        double max = q;
+        ++i;
+
+        /* Tight inner loop while active (sc >= 0 && max - sc <= xdropoff) */
+        while (i < len) {
+            uint32_t h = hit_tab[seq[i]];
+            cur_hits += (int64_t)h;
+            sc += step[h];
             if (sc > max) {
                 max = sc;
                 max_i = (int64_t)i;
-                max_hits = n_hits;
-            }
-        } else {
-            sc -= 1.0;
-            if (sc < 0.0 || max - sc > xdropoff) {
+                max_hits = cur_hits;
+            } else if (sc < 0.0 || max - sc > xdropoff) {
                 if (__builtin_expect(max_i + 1 - start >= min_l, 0)) {
                     if (n_out < max_out) {
                         out[n_out].start = (int32_t)start;
                         out[n_out].end   = (int32_t)(max_i + 1);
-                        out[n_out].hits  = (int32_t)(max_hits - start_hits + 1);
+                        out[n_out].hits  = (int32_t)max_hits;
                     }
                     ++n_out;
                 }
-                sc = 0.0;
+                i = (size_t)max_i + 1;
                 max = 0.0;
-                i = (size_t)max_i;
+                break;
             }
+            ++i;
         }
-    }
-
-    if (max > 0.0 && max_i + 1 - start >= min_l) {
-        if (n_out < max_out) {
-            out[n_out].start = (int32_t)start;
-            out[n_out].end   = (int32_t)(max_i + 1);
-            out[n_out].hits  = (int32_t)(max_hits - start_hits + 1);
+        if (i >= len && max > 0.0 && max_i + 1 - start >= min_l) {
+            if (n_out < max_out) {
+                out[n_out].start = (int32_t)start;
+                out[n_out].end   = (int32_t)(max_i + 1);
+                out[n_out].hits  = (int32_t)max_hits;
+            }
+            ++n_out;
         }
-        ++n_out;
     }
     return n_out;
 }

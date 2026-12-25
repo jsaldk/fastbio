@@ -20,19 +20,13 @@ struct TrimOpts {
 impl TrimOpts {
     fn new(param: f64, min_len: usize, left: usize, right: usize, fixed_len: isize) -> Self {
         let mut q_int2real = [0.0f64; 128];
-        for i in 0..128 {
-            q_int2real[i] = 10.0f64.powf(-((i as i32 - 33) as f64) / 10.0);
+        for (i, slot) in q_int2real.iter_mut().enumerate() {
+            *slot = 10.0f64.powf(-((i as i32 - 33) as f64) / 10.0);
         }
         let mut delta = [0.0f64; 256];
-        for b in 0..256 {
-            let mut q = (b as u8) as i8 as i32;
-            if q < 36 {
-                q = 36;
-            }
-            if q > 127 {
-                q = 127;
-            }
-            delta[b] = param - q_int2real[q as usize];
+        for (b, slot) in delta.iter_mut().enumerate() {
+            let q = ((b as u8) as i8 as i32).clamp(36, 127);
+            *slot = param - q_int2real[q as usize];
         }
         let mut all_pos_thresh = None;
         for q in 36..=127 {
@@ -104,8 +98,8 @@ fn trim_bounds(seq_len: usize, qual: &[u8], opts: &TrimOpts) -> (usize, usize) {
 
     if end - beg < opts.min_len {
         let mut is: i32 = 0;
-        for i in 0..opts.min_len {
-            is += (qual[i] as i8 as i32) - 33;
+        for &qb in qual.iter().take(opts.min_len) {
+            is += (qb as i8 as i32) - 33;
         }
         let mut imax = is;
         beg = 0;
@@ -126,6 +120,10 @@ fn trim_bounds(seq_len: usize, qual: &[u8], opts: &TrimOpts) -> (usize, usize) {
 fn process_record_into(rec: FastxRec<'_>, opts: &TrimOpts, out: &mut Vec<u8>) {
     let (beg, end) = trim_bounds(rec.seq.len(), rec.qual, opts);
     let has_qual = !rec.qual.is_empty();
+    let slen = end - beg;
+    let extra = if !rec.comment.is_empty() { 1 + rec.comment.len() } else { 0 };
+    let qextra = if has_qual { 3 + slen } else { 0 };
+    out.reserve(1 + rec.name.len() + extra + 1 + slen + 1 + qextra);
     out.push(if has_qual { b'@' } else { b'>' });
     out.extend_from_slice(rec.name);
     if !rec.comment.is_empty() {

@@ -192,7 +192,8 @@ impl<'a> SliceScanner<'a> {
         }
     }
 
-    /* Ultra-fast (seq, qual) scanner for fqchk: skips name/comment parsing completely on 4-line FASTQ */
+    /* Ultra-fast (seq, qual) scanner for fqchk: skips name/comment parsing and uses 2-memchr 4-line FASTQ fast path */
+    #[allow(clippy::type_complexity)]
     #[inline]
     pub fn next_seq_qual(&mut self) -> Result<Option<(&[u8], &[u8])>, ()> {
         let data = self.data;
@@ -205,7 +206,26 @@ impl<'a> SliceScanner<'a> {
                 if l1_start < len {
                     if let Some(nl1) = memchr(b'\n', &data[l1_start..]) {
                         let l1_end = l1_start + nl1;
+                        let seq_len = nl1;
                         let l2_start = l1_end + 1;
+                        if seq_len > 0
+                            && l2_start + 1 < len
+                            && data[l2_start] == b'+'
+                            && data[l2_start + 1] == b'\n'
+                        {
+                            let l3_start = l2_start + 2;
+                            let l3_end = l3_start + seq_len;
+                            if l3_end < len && data[l3_end] == b'\n' {
+                                let s0 = data[l1_start];
+                                if s0 != b'>' && s0 != b'+' && s0 != b'@' && data[l1_end - 1] != b'\r' {
+                                    self.pos = l3_end + 1;
+                                    return Ok(Some((
+                                        &data[l1_start..l1_end],
+                                        &data[l3_start..l3_end],
+                                    )));
+                                }
+                            }
+                        }
                         if l2_start < len && data[l2_start] == b'+' {
                             if let Some(nl2) = memchr(b'\n', &data[l2_start..]) {
                                 let l3_start = l2_start + nl2 + 1;
@@ -251,7 +271,31 @@ impl<'a> SliceScanner<'a> {
                 if l1_start < len {
                     if let Some(nl1) = memchr(b'\n', &data[l1_start..]) {
                         let l1_end = l1_start + nl1;
+                        let seq_len = nl1;
                         let l2_start = l1_end + 1;
+                        if seq_len > 0
+                            && l2_start + 1 < len
+                            && data[l2_start] == b'+'
+                            && data[l2_start + 1] == b'\n'
+                        {
+                            let l3_start = l2_start + 2;
+                            let l3_end = l3_start + seq_len;
+                            if l3_end < len && data[l3_end] == b'\n' {
+                                let s0 = data[l1_start];
+                                if s0 != b'>' && s0 != b'+' && s0 != b'@' && data[l1_end - 1] != b'\r' {
+                                    let hdr = &data[start + 1..l0_end];
+                                    let (name, comment) = split_header_kseq(hdr);
+                                    self.pos = l3_end + 1;
+                                    self.last_char = 0;
+                                    return Ok(Some(FastxRec {
+                                        name,
+                                        comment,
+                                        seq: &data[l1_start..l1_end],
+                                        qual: &data[l3_start..l3_end],
+                                    }));
+                                }
+                            }
+                        }
                         if l2_start < len && data[l2_start] == b'+' {
                             if let Some(nl2) = memchr(b'\n', &data[l2_start..]) {
                                 let l2_end = l2_start + nl2;
@@ -588,7 +632,7 @@ impl StreamReader {
         Ok(Self {
             sb: StreamBuf {
                 input,
-                buf: vec![0u8; 512 * 1024],
+                buf: vec![0u8; 1024 * 1024],
                 pos: 0,
                 end: 0,
                 eof: false,
@@ -601,7 +645,7 @@ impl StreamReader {
         })
     }
 
-    /* Ultra-fast (seq, qual) scanner for fqchk: skips name/comment parsing on 4-line FASTQ */
+    /* Ultra-fast (seq, qual) scanner for fqchk: skips name/comment parsing and uses 2-memchr 4-line FASTQ fast path */
     #[inline]
     pub fn next_seq_qual(&mut self) -> io::Result<Option<(&[u8], &[u8])>> {
         let fast_hit = if self.last_char == 0
@@ -616,8 +660,29 @@ impl StreamReader {
                 if l1_start < avail.len() {
                     if let Some(nl1) = memchr(b'\n', &avail[l1_start..]) {
                         let l1_end = l1_start + nl1;
+                        let seq_len = nl1;
                         let l2_start = l1_end + 1;
-                        if l2_start < avail.len() && avail[l2_start] == b'+' {
+                        if seq_len > 0
+                            && l2_start + 1 < avail.len()
+                            && avail[l2_start] == b'+'
+                            && avail[l2_start + 1] == b'\n'
+                        {
+                            let l3_start = l2_start + 2;
+                            let l3_end = l3_start + seq_len;
+                            if l3_end < avail.len() && avail[l3_end] == b'\n' {
+                                let s0 = avail[l1_start];
+                                if s0 != b'>' && s0 != b'+' && s0 != b'@' && avail[l1_end - 1] != b'\r' {
+                                    found = Some((
+                                        start + l1_start,
+                                        start + l1_end,
+                                        start + l3_start,
+                                        start + l3_end,
+                                        start + l3_end + 1,
+                                    ));
+                                }
+                            }
+                        }
+                        if found.is_none() && l2_start < avail.len() && avail[l2_start] == b'+' {
                             if let Some(nl2) = memchr(b'\n', &avail[l2_start..]) {
                                 let l3_start = l2_start + nl2 + 1;
                                 if l3_start < avail.len() {
@@ -676,8 +741,31 @@ impl StreamReader {
                 if l1_start < avail.len() {
                     if let Some(nl1) = memchr(b'\n', &avail[l1_start..]) {
                         let l1_end = l1_start + nl1;
+                        let seq_len = nl1;
                         let l2_start = l1_end + 1;
-                        if l2_start < avail.len() && avail[l2_start] == b'+' {
+                        if seq_len > 0
+                            && l2_start + 1 < avail.len()
+                            && avail[l2_start] == b'+'
+                            && avail[l2_start + 1] == b'\n'
+                        {
+                            let l3_start = l2_start + 2;
+                            let l3_end = l3_start + seq_len;
+                            if l3_end < avail.len() && avail[l3_end] == b'\n' {
+                                let s0 = avail[l1_start];
+                                if s0 != b'>' && s0 != b'+' && s0 != b'@' && avail[l1_end - 1] != b'\r' {
+                                    found = Some((
+                                        start + 1,
+                                        start + l0_end,
+                                        start + l1_start,
+                                        start + l1_end,
+                                        start + l3_start,
+                                        start + l3_end,
+                                        start + l3_end + 1,
+                                    ));
+                                }
+                            }
+                        }
+                        if found.is_none() && l2_start < avail.len() && avail[l2_start] == b'+' {
                             if let Some(nl2) = memchr(b'\n', &avail[l2_start..]) {
                                 let l2_end = l2_start + nl2;
                                 let l3_start = l2_end + 1;
@@ -1293,19 +1381,41 @@ pub fn parse_atoi(s: &[u8]) -> i32 {
     }
 }
 
-/* Fast integer formatting into Vec<u8> */
+/* Fast 2-digit-at-a-time integer formatting into Vec<u8> */
+const DIGITS2: &[u8; 200] = b"0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
 #[inline]
 pub fn push_u64(out: &mut Vec<u8>, mut v: u64) {
     if v < 10 {
         out.push(b'0' + v as u8);
         return;
     }
+    if v < 100 {
+        let idx = (v as usize) * 2;
+        out.extend_from_slice(&DIGITS2[idx..idx + 2]);
+        return;
+    }
     let mut tmp = [0u8; 20];
     let mut i = 20;
-    while v > 0 {
+    while v >= 100 {
+        let idx = ((v % 100) as usize) * 2;
+        v /= 100;
+        i -= 2;
+        tmp[i] = DIGITS2[idx];
+        tmp[i + 1] = DIGITS2[idx + 1];
+    }
+    if v >= 10 {
+        let idx = (v as usize) * 2;
+        i -= 2;
+        tmp[i] = DIGITS2[idx];
+        tmp[i + 1] = DIGITS2[idx + 1];
+    } else {
         i -= 1;
-        tmp[i] = b'0' + (v % 10) as u8;
-        v /= 10;
+        tmp[i] = b'0' + v as u8;
     }
     out.extend_from_slice(&tmp[i..]);
 }
@@ -1323,15 +1433,21 @@ pub fn push_i64(out: &mut Vec<u8>, v: i64) {
 #[inline]
 pub fn push_wrapped(out: &mut Vec<u8>, s: &[u8], line_len: usize) {
     if line_len != 0 && line_len != u32::MAX as usize {
+        let lines = s.len().div_ceil(line_len);
+        out.reserve(s.len() + lines + 1);
         let mut i = 0;
-        while i < s.len() {
+        while i + line_len <= s.len() {
             out.push(b'\n');
-            let end = (i + line_len).min(s.len());
-            out.extend_from_slice(&s[i..end]);
-            i = end;
+            out.extend_from_slice(&s[i..i + line_len]);
+            i += line_len;
+        }
+        if i < s.len() {
+            out.push(b'\n');
+            out.extend_from_slice(&s[i..]);
         }
         out.push(b'\n');
     } else {
+        out.reserve(s.len() + 2);
         out.push(b'\n');
         out.extend_from_slice(s);
         out.push(b'\n');

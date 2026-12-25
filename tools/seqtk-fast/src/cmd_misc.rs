@@ -337,7 +337,7 @@ pub fn run_cutn(args: &[String], global_threads: usize) -> i32 {
         if let Some(pf) = PlainFile::open_if_plain(path)? {
             let eff_t = resolve_threads(threads, Some(pf.len()));
             if eff_t > 1 {
-                if let Some(slices) = split_plain_fastx(&pf, 4 * 1024 * 1024)? {
+                if let Some(slices) = split_plain_fastx(&pf, 2 * 1024 * 1024)? {
                     if slices.len() >= 2 {
                         run_parallel_plain_ordered(
                             &pf,
@@ -460,7 +460,7 @@ pub fn run_gc(args: &[String], global_threads: usize) -> i32 {
         if let Some(pf) = PlainFile::open_if_plain(path)? {
             let eff_t = resolve_threads(threads, Some(pf.len()));
             if eff_t > 1 {
-                if let Some(slices) = split_plain_fastx(&pf, 4 * 1024 * 1024)? {
+                if let Some(slices) = split_plain_fastx(&pf, 2 * 1024 * 1024)? {
                     if slices.len() >= 2 {
                         run_parallel_plain_ordered(
                             &pf,
@@ -743,7 +743,7 @@ pub fn run_randbase(args: &[String]) -> i32 {
 /* ==================== famask ==================== */
 pub fn run_famask(args: &[String]) -> i32 {
     let mut parser = OptParser::new(args, "@:");
-    while let Some(_) = parser.next_opt() {}
+    while parser.next_opt().is_some() {}
     let pos_args = parser.rest();
     if pos_args.len() < 2 {
         eprintln!("Usage: seqtk famask <src.fa> <mask.fa>");
@@ -781,9 +781,8 @@ pub fn run_famask(args: &[String]) -> i32 {
             let min_l = s0.seq.len().min(seq1.len());
             tmp.clear();
             tmp.reserve(min_l);
-            for l in 0..min_l {
-                let mut c0 = s0.seq[l];
-                let c1 = seq1[l];
+            for (&s_byte, &c1) in s0.seq.iter().zip(seq1.iter()).take(min_l) {
+                let mut c0 = s_byte;
                 if c1 == b'x' {
                     c0 = c0.to_ascii_lowercase();
                 } else if c1 != b'X' {

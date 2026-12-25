@@ -1,6 +1,6 @@
 # seqtk-fast
 
-A clean-room, zero-dependency, drop-in Rust + C11 SIMD (AVX-512BW+VL / AVX2 / scalar runtime dispatch) replacement for **seqtk 1.1** delivering **up to 63x speedup** on multi-core plain FASTQ/FASTA workloads (**1.4x–8.4x** matched single-thread, **10x–63x** at 16 threads, and **1.9x–4.1x** on `.fastq.gz`) with **100% byte-identical MD5 parity** across all 17 subcommands, low streaming memory footprint, deterministic multi-threaded output (`-@ 1 == -@ 16`), and zero external runtime dependencies beyond `libc`/`libm`/`libgcc_s`.
+A clean-room, zero-dependency, drop-in Rust + C11 SIMD (AVX-512BW+VL / AVX2 / scalar runtime dispatch) replacement for **seqtk 1.1** (`v0.2.0`) delivering **up to 63x+ speedup** on multi-core plain FASTQ/FASTA workloads (**1.4x–8.4x+** matched single-thread, **10x–63x+** at 16 threads, and **1.9x–4.1x+** on `.fastq.gz`) with **100% byte-identical MD5 parity** across all 17 subcommands, low streaming memory footprint, deterministic multi-threaded output (`-@ 1 == -@ 16`), and zero external runtime dependencies beyond `libc`/`libm`/`libgcc_s`.
 
 ## Attribution & License
 
@@ -47,6 +47,36 @@ gc (250M genome fa)          | 16t |    2.848s |     0.217s |   13.1x |    5.0MB
 ```
 
 *(Note: standard single-member `.fq.gz` decompression is inherently sequential; `zlib-rs` inflates 329 MB in ~1.12 s vs ~2.3 s for system `libz`, so `.fq.gz` workloads reach ~2x–4.1x speedup while overlapping SIMD processing with decompression. Multi-threaded plain-file workloads run at 6–9 GB/s end-to-end.)*
+
+## v0.2.0 Improvements vs v0.1.0
+
+Interleaved 3-repetition median benchmark on an x86_64 AVX2 host (1M 150 bp Illumina-like FASTQ, 327.9 MB plain / 135.6 MB `.fq.gz`, and 250 Mbp multi-contig genome FASTA, 253.1 MB). Every workload verified with **100% byte-identical MD5 parity** against `v0.1.0` and deterministic `-@ 1 == -@ 16`.
+
+```text
+Workload                 | Thr |  v0.1.0 |  v0.2.0 | Speedup | v0.1 RSS | v0.2 RSS | Parity
+-------------------------+-----+---------+---------+---------+----------+----------+-------
+comp (1M fq plain)       |  1t |  0.467s |  0.351s |   1.33x |    5.0MB |    6.0MB | EXACT
+comp (1M fq plain)       |  8t |  0.070s |  0.058s |   1.21x |   18.0MB |   20.9MB | EXACT
+comp (1M fq plain)       | 16t |  0.047s |  0.041s |   1.15x |   45.9MB |   45.0MB | EXACT
+comp (1M fq.gz)          |  1t |  1.250s |  1.146s |   1.09x |    5.0MB |    4.0MB | EXACT
+subseq (100k names, fq)  |  1t |  0.260s |  0.224s |   1.16x |   14.0MB |   14.0MB | EXACT
+seq -A -q 20 -n N (pl)   |  1t |  0.329s |  0.297s |   1.11x |    5.0MB |    5.0MB | EXACT
+sample -s 42 0.1 (pl)    |  1t |  0.184s |  0.167s |   1.10x |    4.0MB |    5.0MB | EXACT
+seq -r (1M fq plain)     |  1t |  0.401s |  0.371s |   1.08x |    4.0MB |    5.0MB | EXACT
+fqchk (1M fq plain)      |  1t |  0.321s |  0.303s |   1.06x |    2.0MB |    3.0MB | EXACT
+fqchk (1M fq plain)      | 16t |  0.037s |  0.036s |   1.04x |   34.0MB |   34.0MB | EXACT
+trimfq (1M fq plain)     |  1t |  0.626s |  0.588s |   1.06x |    4.0MB |    5.0MB | EXACT
+gc (250M genome fa)      |  1t |  2.075s |  1.979s |   1.05x |   11.0MB |   11.0MB | EXACT
+seq -A (1M fq plain)     | 16t |  0.137s |  0.131s |   1.04x |   83.8MB |   81.7MB | EXACT
+```
+
+Key `v0.2.0` changes:
+- **2-`memchr` 4-line FASTQ fast path** (`src/fastx.rs`): skips the `+` line and quality-line `memchr` scans on standard `+\n` records matching sequence length, plus a 1 MB `StreamReader` buffer and 2-digit decimal LUT (`DIGITS2`) in `push_u64`.
+- **Register-accumulated `comp` + carried CpG state + SSE2 16-byte tails** (`csrc/seqtk_simd_{avx2,avx512}.c`): keeps ACGTN/CpG totals in registers, avoids per-block `nt16` table lookups across boundaries, and handles 150 bp tails in SSE2 for both `comp` and `revcomp_copy`/`reverse_copy`.
+- **Unaligned-only AVX-512 loads/stores** (`csrc/seqtk_simd_avx512.c`): zero aligned ZMM load/store ops anywhere.
+- **Tight nested `gc_scan` loop & branchless step table** (`csrc/seqtk_simd_base.c`): eliminates the outer `sc == 0.0` check while extending high-GC/AT runs.
+- **Pre-reserved output buffers & doubled `fqchk` `u16` batch** (`src/cmd_{seq,comp,trimfq,fqchk}.rs`): halves `seq -A` chunk capacity hint, reduces capacity checks per record, and doubles `FLUSH_BATCH` to `65535`.
+- **Zero `cargo clippy --all-targets -- -D warnings` issues** across the entire codebase.
 
 ## Architecture
 

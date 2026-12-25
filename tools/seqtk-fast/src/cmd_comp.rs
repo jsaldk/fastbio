@@ -22,7 +22,7 @@ fn comp_counts_parallel_if_huge(
         simd::comp_counts(seq, prev_b, next_b, upper_only, &mut cnt);
         return cnt;
     }
-    let chunk = (seq.len() + threads - 1) / threads;
+    let chunk = seq.len().div_ceil(threads);
     let mut totals = [0i64; 11];
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(threads);
@@ -95,6 +95,7 @@ fn format_comp_record(
         }
     } else {
         let cnt = comp_counts_parallel_if_huge(seq, 0, 0, upper_only, intra_threads);
+        out.reserve(rec.name.len() + 128);
         out.extend_from_slice(rec.name);
         out.push(b'\t');
         push_u64(out, seq.len() as u64);
@@ -107,7 +108,7 @@ fn format_comp_record(
 }
 
 fn process_chunk(chunk: &[u8], upper_only: bool, reg_map: Option<&RegMap>) -> io::Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(chunk.len() / 4 + 4096);
+    let mut out = Vec::with_capacity(chunk.len() / 5 + 4096);
     let mut scanner = SliceScanner::new(chunk);
     while let Ok(Some(rec)) = scanner.next_record() {
         format_comp_record(rec, upper_only, reg_map, 1, &mut out);

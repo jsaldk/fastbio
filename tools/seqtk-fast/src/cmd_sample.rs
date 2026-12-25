@@ -145,7 +145,7 @@ pub fn run(args: &[String], _global_threads: usize) -> i32 {
         // Pass 1
         {
             let mut reader = StreamReader::open(path)?;
-            while let Some(_) = reader.next_seq_qual()? {
+            while reader.next_seq_qual()?.is_some() {
                 let r = kr.drand();
                 n_seqs += 1;
                 let y = if n_seqs - 1 < num {
