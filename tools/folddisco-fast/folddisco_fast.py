@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -67,36 +68,57 @@ def worker_count(requested):
     return max(1, min(limits) - 2)
 
 
-def execute(rows, command, folder, mode):
-    """Run one arm. The upstream engine reads the original source strings."""
+def execute(rows, command, folder, mode, batch_size=0, timeout=None):
+    """Run one arm. Return the number of submitted rows and stock launches."""
     folder.mkdir()
+    launches = 0
+
+    def launch(args):
+        nonlocal launches
+        subprocess.run(command + args, check=True, stdout=subprocess.DEVNULL, timeout=timeout)
+        launches += 1
+
     if mode == "single":
         for row in rows:
-            subprocess.run(command + ["-p", row.source, "-q", row.query,
-                                      "-o", str(folder / row.name)], check=True,
-                           stdout=subprocess.DEVNULL)
-        return len(rows)
+            launch(["-p", row.source, "-q", row.query, "-o", str(folder / row.name)])
+        return len(rows), launches
 
-    first = {}
+    # Deduplicate globally before splitting. A repeated request in a later
+    # chunk must not be sent to the stock executable again.
+    selected = rows
     copies = []
+    if mode == "coalesced":
+        first = {}
+        for row in rows:
+            key = row.source, row.query
+            if key in first:
+                copies.append((first[key].name, row.name))
+            else:
+                first[key] = row
+        selected = list(first.values())
     manifest = folder.parent / "requests.tsv"
     if any(c in str(folder) for c in "\t\r\n"):
         raise ValueError("batch scratch path cannot contain tabs or newlines")
-    with manifest.open("w", encoding="utf-8", newline="") as stream:
-        for row in rows:
-            key = row.source, row.query
-            output = folder / row.name
-            if mode == "coalesced" and key in first:
-                copies.append((first[key], output))
-                continue
-            first[key] = output
-            stream.write(f"{row.source}\t{row.query}\t{output}\n")
-    subprocess.run(command + ["-q", str(manifest)], check=True, stdout=subprocess.DEVNULL)
-    for source, output in copies:
+    size = batch_size or len(selected)
+    for start in range(0, len(selected), size):
+        with manifest.open("w", encoding="utf-8", newline="") as stream:
+            for i in range(start, min(start + size, len(selected))):
+                row = selected[i]
+                stream.write(f"{row.source}\t{row.query}\t{folder / row.name}\n")
+        launch(["-q", str(manifest)])
+    for original, duplicate in copies:
+        source = folder / original
         if source.is_symlink() or not source.is_file():
-            raise ValueError(f"missing regular output {source.name}")
-        shutil.copyfile(source, output)
-    return len(rows) - len(copies)
+            raise ValueError(f"missing regular output {original}")
+        # A stray native output must never be overwritten by a duplicate.
+        with source.open("rb") as src, (folder / duplicate).open("xb") as dst:
+            shutil.copyfileobj(src, dst, length=1024 * 1024)
+    return len(selected), launches
+
+
+def require_new_directory(dest):
+    if dest.exists() or dest.is_symlink():
+        raise ValueError("output directory must be new")
 
 
 def validate(rows, folder, digest=False):
@@ -116,17 +138,20 @@ def validate(rows, folder, digest=False):
     return hashes
 
 
-def benchmark(rows, command, rounds, scratch):
+def benchmark(rows, command, rounds, scratch, batch_size=0, timeout=None):
     modes = ["single", "native", "coalesced"]
     times = {key: [] for key in modes}
+    launches = {}
+    submitted = {}
     reference = None
     for i in range(rounds):
         start = i % len(modes)
         for mode in modes[start:] + modes[:start]:
             with tempfile.TemporaryDirectory(dir=scratch) as root:
-                folder = Path(root) / "outputs"
+                folder = Path(root).absolute() / "outputs"
                 t0 = time.perf_counter()
-                execute(rows, command, folder, mode)
+                submitted[mode], launches[mode] = execute(
+                    rows, command, folder, mode, batch_size, timeout)
                 times[mode].append(time.perf_counter() - t0)
                 actual = validate(rows, folder, digest=True)
                 if reference is None:
@@ -135,7 +160,8 @@ def benchmark(rows, command, rounds, scratch):
                     bad = next(key for key in reference if actual[key] != reference[key])
                     raise ValueError(f"{mode} round {i + 1}: byte parity failed for {bad}")
     return {"seconds": times, "median_seconds": {k: statistics.median(v) for k, v in times.items()},
-            "matched_files": len(rows)}
+            "matched_files": len(rows), "launches_per_round": launches,
+            "submitted_per_round": submitted}
 
 
 def main():
@@ -144,6 +170,10 @@ def main():
     parser.add_argument("--index", required=True, help="existing local index prefix")
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--threads", type=int, default=0, help="CPU budget (0 = auto, ceiling 24)")
+    parser.add_argument("--batch-size", type=int, default=0, metavar="N",
+                        help="rows per stock batch after grouping (0 = all)")
+    parser.add_argument("--timeout", type=float, metavar="SECONDS",
+                        help="positive time limit for each stock process")
     parser.add_argument("--header", action="store_true")
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--out-dir", type=Path, help="new directory for coalesced results")
@@ -156,29 +186,39 @@ def main():
             raise ValueError("FoldDisco executable unavailable")
         if not args.index or args.index.startswith("-"):
             raise ValueError("invalid index prefix")
+        if args.batch_size < 0:
+            raise ValueError("--batch-size must be nonnegative")
+        if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0):
+            raise ValueError("--timeout must be positive and finite")
         workers = worker_count(args.threads)
         command = [binary, "query", "-i", args.index, "-t", str(workers)]
         if args.header:
             command.append("--header")
         rows = read_requests(args.manifest)
         summary = {"requests": len(rows), "unique": len({r[:2] for r in rows}),
-                   "workers": workers, "binary": binary}
+                   "workers": workers, "binary": binary, "batch_size": args.batch_size,
+                   "timeout": args.timeout}
         if args.benchmark is not None:
             if args.benchmark < 1:
                 raise ValueError("--benchmark requires at least one round")
-            summary.update(benchmark(rows, command, args.benchmark, args.scratch))
+            summary.update(benchmark(rows, command, args.benchmark, args.scratch,
+                                     args.batch_size, args.timeout))
         else:
             if args.scratch is not None:
                 raise ValueError("--scratch applies only to --benchmark")
             dest = args.out_dir.absolute()
-            if dest.exists() or dest.is_symlink():
-                raise ValueError("output directory must be new")
+            require_new_directory(dest)
             with tempfile.TemporaryDirectory(dir=dest.parent) as root:
-                folder = Path(root) / "outputs"
-                execute(rows, command, folder, "coalesced")
+                folder = Path(root).absolute() / "outputs"
+                summary["submitted"], summary["launches"] = execute(
+                    rows, command, folder, "coalesced", args.batch_size, args.timeout)
                 validate(rows, folder)
+                require_new_directory(dest)
                 folder.rename(dest)
         print(json.dumps(summary, sort_keys=True))
+    except subprocess.TimeoutExpired as error:
+        print(f"folddisco-fast: stock process timed out after {error.timeout}s", file=sys.stderr)
+        return 1
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         print(f"folddisco-fast: {error}", file=sys.stderr)
         return 1
