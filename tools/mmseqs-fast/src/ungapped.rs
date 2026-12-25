@@ -287,12 +287,26 @@ pub fn ungapped_prefilter_cpu_isa(q: &SeqDb, t: &SeqDb, p: &Params, same_db: boo
     let nblocks = if nq >= want || nt == 0 { 1 } else { want.div_ceil(nq.max(1)).min(nt.div_ceil(256)).max(1) };
     let bsize = nt.div_ceil(nblocks).max(1);
     let tasks = nq * nblocks;
+    // Small query sets split one query across multiple target blocks. Initialize
+    // its immutable profile once, leaving the mutable scorer local to each task.
+    let shared: Vec<std::sync::OnceLock<UngappedProfile>> = if nblocks > 1 {
+        (0..nq).map(|_| std::sync::OnceLock::new()).collect()
+    } else {
+        Vec::new()
+    };
     let part: Vec<Vec<PrefHit>> = crate::util::par_map(tasks, threads, 1, |_, task| {
         let qi = task / nblocks;
         let b = task % nblocks;
         let qs = q.seq(qi);
-        let prof = UngappedProfile::new(qs, &m, p.comp_bias_corr, p.comp_bias_corr_scale);
-        let mut sc = Scorer::new(&prof, isa);
+        let build = || UngappedProfile::new(qs, &m, p.comp_bias_corr, p.comp_bias_corr_scale);
+        let local;
+        let prof = if nblocks > 1 {
+            shared[qi].get_or_init(build)
+        } else {
+            local = build();
+            &local
+        };
+        let mut sc = Scorer::new(prof, isa);
         let ql = qs.len() as f32;
         let mut hits = Vec::new();
         let tend = ((b + 1) * bsize).min(nt);
@@ -310,9 +324,21 @@ pub fn ungapped_prefilter_cpu_isa(q: &SeqDb, t: &SeqDb, p: &Params, same_db: boo
                 }
             }
         }
-        keep_top(&mut hits, p.max_seqs);
-        hits
+        if nblocks == 1 {
+            // Complete each query on its worker. No serial copy or second top-k.
+            let mut row = finish_hits(hits, p.max_seqs);
+            if row.capacity() > row.len().saturating_mul(2) {
+                row.shrink_to_fit();
+            }
+            row
+        } else {
+            keep_top(&mut hits, p.max_seqs);
+            hits
+        }
     });
+    if nblocks == 1 {
+        return part;
+    }
     let mut out = Vec::with_capacity(nq);
     let mut it = part.into_iter();
     for _ in 0..nq {
@@ -392,6 +418,26 @@ mod tests {
         let prof = UngappedProfile::new(&a, &m, true, 1.0);
         let mut sc = Scorer::new(&prof, detect_isa());
         assert_eq!(sc.score(&a), prof.cap as i32);
+    }
+
+    #[test]
+    fn split_and_unsplit_queries_match_on_ties() {
+        let m = prefilter_matrix();
+        let queries = b">q\nMKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVG\n".repeat(4);
+        let targets = b">t\nMKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVG\n".repeat(513);
+        let q = SeqDb::parse_fasta(&queries, &m).unwrap();
+        let t = SeqDb::parse_fasta(&targets, &m).unwrap();
+        for max_seqs in [0, 1, 17, 513] {
+            let mut p = Params { threads: 1, max_seqs, ..Params::default() };
+            let reference = ungapped_prefilter_cpu_isa(&q, &t, &p, false, Isa::Scalar);
+            p.threads = 4;
+            let actual = ungapped_prefilter_cpu_isa(&q, &t, &p, false, Isa::Scalar);
+            assert_eq!(actual, reference);
+            for row in actual {
+                assert_eq!(row.len(), max_seqs);
+                assert!(row.iter().enumerate().all(|(i, hit)| hit.target as usize == i));
+            }
+        }
     }
 
     #[test]
