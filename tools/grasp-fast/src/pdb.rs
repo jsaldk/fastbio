@@ -67,7 +67,8 @@ pub fn parse_structure_file<P: AsRef<Path>>(path: P) -> Result<Vec<PdbAtom>, Str
 pub fn parse_pdb<P: AsRef<Path>>(path: P) -> Result<Vec<PdbAtom>, String> {
     let file = File::open(path.as_ref())
         .map_err(|e| format!("Failed to open PDB {}: {e}", path.as_ref().display()))?;
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(file);
+    let mut line = String::with_capacity(128);
 
     let mut atoms = Vec::with_capacity(2048);
     let mut in_model = false;
@@ -75,8 +76,13 @@ pub fn parse_pdb<P: AsRef<Path>>(path: P) -> Result<Vec<PdbAtom>, String> {
     let mut cur_res_key: Option<(char, i32, char)> = None;
     let mut res_uid = 0u32;
 
-    for line_res in reader.lines() {
-        let line = line_res.map_err(|e| format!("Read error: {e}"))?;
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).map_err(|e| format!("Read error: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        let line = line.trim_end_matches(&['\n', '\r'][..]);
         if line.starts_with("MODEL ") || line == "MODEL" {
             model_count += 1;
             if model_count > 1 {
@@ -202,7 +208,8 @@ fn split_cif_tokens(line: &str) -> Vec<&str> {
 pub fn parse_mmcif<P: AsRef<Path>>(path: P) -> Result<Vec<PdbAtom>, String> {
     let file = File::open(path.as_ref())
         .map_err(|e| format!("Failed to open mmCIF {}: {e}", path.as_ref().display()))?;
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(file);
+    let mut line = String::with_capacity(160);
 
     let mut in_atom_site = false;
     let mut cols: Vec<String> = Vec::new();
@@ -224,8 +231,12 @@ pub fn parse_mmcif<P: AsRef<Path>>(path: P) -> Result<Vec<PdbAtom>, String> {
     let mut idx_elem = None;
     let mut idx_model = None;
 
-    for line_res in reader.lines() {
-        let line = line_res.map_err(|e| format!("Read error: {e}"))?;
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).map_err(|e| format!("Read error: {e}"))?;
+        if n == 0 {
+            break;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;

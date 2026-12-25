@@ -153,13 +153,13 @@ impl CudaEngine {
             dec_w: [std::ptr::null(); 6],
             dec_b: [std::ptr::null(); 6],
         };
-        for l in 0..12 {
+        for (l, wt) in lin_edge_w_t.iter().enumerate().take(12) {
             desc.att[l] = weights.layers[l].att.as_ptr();
             desc.aggr_w[l] = weights.layers[l].aggr_w.as_ptr();
             desc.aggr_b[l] = weights.layers[l].aggr_b.as_ptr();
             desc.lin_l_w[l] = weights.layers[l].lin_l_w.as_ptr();
             desc.lin_r_w[l] = weights.layers[l].lin_r_w.as_ptr();
-            desc.lin_edge_w_t[l] = lin_edge_w_t[l].as_ptr();
+            desc.lin_edge_w_t[l] = wt.as_ptr();
             desc.norm_w[l] = weights.layers[l].norm_w.as_ptr();
             desc.norm_b[l] = weights.layers[l].norm_b.as_ptr();
         }

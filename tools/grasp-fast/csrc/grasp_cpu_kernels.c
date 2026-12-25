@@ -54,6 +54,39 @@ void grasp_linear_base(
     }
 }
 
+void grasp_linear_bt_base(
+    const float* A, const float* B_T, const float* bias,
+    float* C, int i_start, int i_end, int N, int K, int mode)
+{
+    int accum = (mode >= 2);
+    int apply_elu = (mode == 1 || mode == 3);
+    for (int i = i_start; i < i_end; ++i) {
+        const float* a_row = A + (size_t)i * K;
+        float* c_row = C + (size_t)i * N;
+        if (accum) {
+            if (bias) {
+                for (int j = 0; j < N; ++j) c_row[j] += bias[j];
+            }
+        } else if (bias) {
+            memcpy(c_row, bias, (size_t)N * sizeof(float));
+        } else {
+            memset(c_row, 0, (size_t)N * sizeof(float));
+        }
+        for (int k = 0; k < K; ++k) {
+            float av = a_row[k];
+            const float* b_row = B_T + (size_t)k * N;
+            for (int j = 0; j < N; ++j) {
+                c_row[j] += av * b_row[j];
+            }
+        }
+        if (apply_elu) {
+            for (int j = 0; j < N; ++j) {
+                c_row[j] = fast_elu(c_row[j]);
+            }
+        }
+    }
+}
+
 void grasp_instance_norm_base(
     const float* in, const float* residual,
     const float* weight, const float* bias,
@@ -120,8 +153,9 @@ void grasp_instance_norm_base(
     }
 }
 
-void grasp_gatv2_layer_base(
-    int n_nodes,
+void grasp_gatv2_layer_range_base(
+    int i_start,
+    int i_end,
     const uint32_t* row_ptr,
     const uint32_t* src,
     const float* edge_attr,
@@ -133,19 +167,25 @@ void grasp_gatv2_layer_base(
     const float* aggr_b,
     float* out)
 {
-    int max_deg = 256;
-    for (int i = 0; i < n_nodes; ++i) {
-        int d = (int)(row_ptr[i + 1] - row_ptr[i]);
-        if (d > max_deg) max_deg = d;
-    }
-    float* scores = (float*)malloc((size_t)max_deg * 4 * sizeof(float));
+    float scores_stack[256 * 4];
+    float* scores_heap = NULL;
+    int heap_cap = 0;
 
-    for (int i = 0; i < n_nodes; ++i) {
+    for (int i = i_start; i < i_end; ++i) {
         uint32_t start = row_ptr[i];
         uint32_t end = row_ptr[i + 1];
         int deg = (int)(end - start);
-        const float* xr_i = x_r + (size_t)i * 64;
+        float* scores = scores_stack;
+        if (deg > 256) {
+            if (deg > heap_cap) {
+                heap_cap = deg;
+                free(scores_heap);
+                scores_heap = (float*)malloc((size_t)heap_cap * 4 * sizeof(float));
+            }
+            scores = scores_heap;
+        }
 
+        const float* xr_i = x_r + (size_t)i * 64;
         float max_s[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
 
         for (int k = 0; k < deg; ++k) {
@@ -154,18 +194,24 @@ void grasp_gatv2_layer_base(
             const float* xl_j = x_l + (size_t)j * 64;
             const float* ea = edge_attr + (size_t)e * 7;
 
+            float ep[64];
+            memset(ep, 0, sizeof(ep));
+            for (int d = 0; d < 7; ++d) {
+                float ead = ea[d];
+                if (ead != 0.0f) {
+                    const float* w_d = lin_edge_w_T + d * 64;
+                    for (int ch = 0; ch < 64; ++ch) {
+                        ep[ch] += ead * w_d[ch];
+                    }
+                }
+            }
+
             for (int h = 0; h < 4; ++h) {
                 int h_off = h * 16;
                 float s = 0.0f;
                 for (int c = 0; c < 16; ++c) {
                     int ch = h_off + c;
-                    float ep = 0.0f;
-                    for (int d = 0; d < 7; ++d) {
-                        if (ea[d] != 0.0f) {
-                            ep += ea[d] * lin_edge_w_T[d * 64 + ch];
-                        }
-                    }
-                    float z = xr_i[ch] + xl_j[ch] + ep;
+                    float z = xr_i[ch] + xl_j[ch] + ep[ch];
                     if (z < 0.0f) z *= 0.2f;
                     s += z * att[ch];
                 }
@@ -216,5 +262,22 @@ void grasp_gatv2_layer_base(
         }
     }
 
-    free(scores);
+    free(scores_heap);
+}
+
+void grasp_gatv2_layer_base(
+    int n_nodes,
+    const uint32_t* row_ptr,
+    const uint32_t* src,
+    const float* edge_attr,
+    const float* x_l,
+    const float* x_r,
+    const float* lin_edge_w_T,
+    const float* att,
+    const float* aggr_w,
+    const float* aggr_b,
+    float* out)
+{
+    grasp_gatv2_layer_range_base(
+        0, n_nodes, row_ptr, src, edge_attr, x_l, x_r, lin_edge_w_T, att, aggr_w, aggr_b, out);
 }

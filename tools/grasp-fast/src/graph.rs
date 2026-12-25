@@ -73,8 +73,8 @@ impl GraspGraph {
             }
         }
         // Append self-loop (i -> i) with fill_value = [0, 0, 0, 0, 0, 0, 1]
-        for i in 0..n {
-            let pos = cursor[i] as usize;
+        for (i, &c_pos) in cursor.iter().enumerate().take(n) {
+            let pos = c_pos as usize;
             src_out[pos] = i as u32;
             attr_out[pos * 7 + 6] = 1.0;
         }

@@ -1,6 +1,6 @@
 [package]
 name = "grasp-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Standalone native Rust + C + dual CUDA 13/12 rewrite of GrASP GATv2 protein binding-site predictor"
 license = "MIT"

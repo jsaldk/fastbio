@@ -1,7 +1,7 @@
 use grasp_fast::cluster::{cluster_agglomerative, Pocket};
 use grasp_fast::cpu_engine::CpuEngine;
 use grasp_fast::cuda_engine::CudaEngine;
-use grasp_fast::featurize::featurize_protein;
+use grasp_fast::featurize::featurize_protein_mt;
 use grasp_fast::graph::GraspGraph;
 use grasp_fast::pdb::parse_structure_file;
 use grasp_fast::weights::{default_weights_path, GraspWeights};
@@ -40,7 +40,7 @@ struct CliArgs {
 
 fn print_usage() {
     eprintln!(
-        "grasp-fast 0.1.0 — Standalone native Rust + C + CUDA GrASP GATv2 pocket predictor\n\
+        "grasp-fast 0.2.0 — Standalone native Rust + C + CUDA GrASP GATv2 pocket predictor\n\
          \n\
          USAGE:\n\
            grasp-fast predict <pdb_or_dir> -o <out_dir> [OPTIONS]\n\
@@ -53,7 +53,7 @@ fn print_usage() {
            --weights <path>             Path to .grsp weights binary\n\
            --format <json|tsv>          Output format (default: json)\n\
            --graph-bin                  Treat input as pre-exported .gbin PyG graph(s)\n\
-           --threads <N>                CPU worker threads for directory batches (default: 1)\n\
+           --threads <N>                CPU worker threads for featurization and inference (default: 1)\n\
            --prob-threshold <float>     Surface atom probability threshold (default: 0.3)\n\
            --distance-threshold <float> Average-linkage clustering distance A (default: 15.0)\n\
            -h, --help                   Show this help"
@@ -67,7 +67,7 @@ fn parse_args() -> Result<CliArgs, String> {
         std::process::exit(0);
     }
     if args[1] == "--version" || args[1] == "-V" {
-        println!("grasp-fast 0.1.0");
+        println!("grasp-fast 0.2.0");
         std::process::exit(0);
     }
 
@@ -211,6 +211,7 @@ fn collect_inputs(path: &Path, graph_bin: bool) -> Result<Vec<PathBuf>, String> 
     Ok(files)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_json_output(
     out_path: &Path,
     entry_id: &str,
@@ -224,10 +225,10 @@ fn write_json_output(
     let f = File::create(out_path).map_err(|e| format!("create {}: {e}", out_path.display()))?;
     let mut w = BufWriter::new(f);
 
-    // Per-residue max and mean surface-atom probabilities
-    let mut res_vals: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+    // Per-residue max surface-atom probabilities (avoid String/Vec alloc per atom)
+    let mut res_vals: BTreeMap<String, f32> = BTreeMap::new();
     let mut surf_indices = Vec::new();
-    for i in 0..graph.n_nodes {
+    for (i, &p) in probs.iter().enumerate().take(graph.n_nodes) {
         if graph.surf_mask[i] {
             surf_indices.push(i);
             if i < graph.meta.len() {
@@ -238,7 +239,14 @@ fn write_json_output(
                     am.icode.to_string()
                 };
                 let key = format!("{}:{}{}", am.chain, am.resseq, ic);
-                res_vals.entry(key).or_default().push(probs[i]);
+                res_vals
+                    .entry(key)
+                    .and_modify(|cur| {
+                        if p > *cur {
+                            *cur = p;
+                        }
+                    })
+                    .or_insert(p);
             }
         }
     }
@@ -279,8 +287,7 @@ fn write_json_output(
     // Per-residue max probabilities
     writeln!(w, "  \"per_residue_prob_max\": {{").map_err(|e| e.to_string())?;
     let n_res = res_vals.len();
-    for (ri, (k, vals)) in res_vals.iter().enumerate() {
-        let max_p = vals.iter().copied().fold(0.0f32, f32::max);
+    for (ri, (k, &max_p)) in res_vals.iter().enumerate() {
         let comma = if ri + 1 < n_res { "," } else { "" };
         writeln!(w, "    \"{k}\": {:.6}{comma}", max_p).map_err(|e| e.to_string())?;
     }
@@ -318,7 +325,7 @@ fn write_tsv_output(
     let mut w = BufWriter::new(f);
     writeln!(w, "atom_index\tchain\tresseq\ticode\tresname\tatom_name\tx\ty\tz\tprob_pos")
         .map_err(|e| e.to_string())?;
-    for i in 0..graph.n_nodes {
+    for (i, &p) in probs.iter().enumerate().take(graph.n_nodes) {
         if !graph.surf_mask[i] {
             continue;
         }
@@ -330,14 +337,14 @@ fn write_tsv_output(
             writeln!(
                 w,
                 "{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.7}",
-                graph.atom_index[i], m.chain, m.resseq, ic, res, m.atom_name, c[0], c[1], c[2], probs[i]
+                graph.atom_index[i], m.chain, m.resseq, ic, res, m.atom_name, c[0], c[1], c[2], p
             )
             .map_err(|e| e.to_string())?;
         } else {
             writeln!(
                 w,
                 "{}\t-\t0\t-\tUNK\tUNK\t{:.4}\t{:.4}\t{:.4}\t{:.7}",
-                graph.atom_index[i], c[0], c[1], c[2], probs[i]
+                graph.atom_index[i], c[0], c[1], c[2], p
             )
             .map_err(|e| e.to_string())?;
         }
@@ -435,7 +442,7 @@ fn main() {
                     eprintln!("Error parsing {}: {e}", path.display());
                     std::process::exit(1);
                 });
-                featurize_protein(&atoms, 1e-4, 5.0, 1)
+                featurize_protein_mt(&atoms, 1e-4, 5.0, 1, 1)
             };
             let feat_ms = t0.elapsed().as_secs_f64() * 1000.0;
             total_feat_ms += feat_ms;
@@ -487,124 +494,67 @@ fn main() {
         );
     } else {
         let cpu = cpu_engine.as_ref().unwrap();
-        let n_workers = cli.threads.min(inputs.len()).max(1);
-        if n_workers == 1 {
-            for path in &inputs {
-                let eid = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("structure");
-                let t0 = Instant::now();
-                let graph = if cli.graph_bin {
-                    GraspGraph::from_gbin(path).unwrap_or_else(|e| {
-                        eprintln!("Error loading {}: {e}", path.display());
-                        std::process::exit(1);
-                    })
-                } else {
-                    let atoms = parse_structure_file(path).unwrap_or_else(|e| {
-                        eprintln!("Error parsing {}: {e}", path.display());
-                        std::process::exit(1);
-                    });
-                    featurize_protein(&atoms, 1e-4, 5.0, 1)
-                };
-                let feat_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                total_feat_ms += feat_ms;
-
-                let t1 = Instant::now();
-                let (_logits, probs) = cpu.infer_graph(&graph);
-                let infer_ms = t1.elapsed().as_secs_f64() * 1000.0;
-                total_infer_ms += infer_ms;
-
-                let pockets = cluster_agglomerative(
-                    &graph.coords,
-                    &probs,
-                    &graph.surf_mask,
-                    &graph.meta,
-                    cli.prob_threshold,
-                    cli.distance_threshold,
-                );
-
-                let ext = if cli.format == OutputFormat::Json { "json" } else { "tsv" };
-                let out_path = cli.out_dir.join(format!("{eid}.{ext}"));
-                match cli.format {
-                    OutputFormat::Json => write_json_output(
-                        &out_path,
-                        eid,
-                        &backend_label,
-                        &graph,
-                        &probs,
-                        &pockets,
-                        feat_ms,
-                        infer_ms,
-                    ),
-                    OutputFormat::Tsv => write_tsv_output(&out_path, &graph, &probs),
-                }
-                .unwrap_or_else(|e| {
-                    eprintln!("Write error: {e}");
+        let n_threads = cli.threads.max(1);
+        for path in &inputs {
+            let eid = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("structure");
+            let t0 = Instant::now();
+            let graph = if cli.graph_bin {
+                GraspGraph::from_gbin(path).unwrap_or_else(|e| {
+                    eprintln!("Error loading {}: {e}", path.display());
+                    std::process::exit(1);
+                })
+            } else {
+                let atoms = parse_structure_file(path).unwrap_or_else(|e| {
+                    eprintln!("Error parsing {}: {e}", path.display());
                     std::process::exit(1);
                 });
+                featurize_protein_mt(&atoms, 1e-4, 5.0, 1, n_threads)
+            };
+            let feat_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            total_feat_ms += feat_ms;
+
+            let t1 = Instant::now();
+            let (_logits, probs) = cpu.infer_graph_mt(&graph, n_threads);
+            let infer_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            total_infer_ms += infer_ms;
+
+            let pockets = cluster_agglomerative(
+                &graph.coords,
+                &probs,
+                &graph.surf_mask,
+                &graph.meta,
+                cli.prob_threshold,
+                cli.distance_threshold,
+            );
+
+            let ext = if cli.format == OutputFormat::Json { "json" } else { "tsv" };
+            let out_path = cli.out_dir.join(format!("{eid}.{ext}"));
+            match cli.format {
+                OutputFormat::Json => write_json_output(
+                    &out_path,
+                    eid,
+                    &backend_label,
+                    &graph,
+                    &probs,
+                    &pockets,
+                    feat_ms,
+                    infer_ms,
+                ),
+                OutputFormat::Tsv => write_tsv_output(&out_path, &graph, &probs),
             }
-        } else {
-            let chunk_size = (inputs.len() + n_workers - 1) / n_workers;
-            std::thread::scope(|s| {
-                for chunk in inputs.chunks(chunk_size) {
-                    let out_dir = &cli.out_dir;
-                    let backend_label = &backend_label;
-                    let fmt = cli.format;
-                    let gbin = cli.graph_bin;
-                    let p_thr = cli.prob_threshold;
-                    let d_thr = cli.distance_threshold;
-                    s.spawn(move || {
-                        for path in chunk {
-                            let eid = path
-                                .file_stem()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("structure");
-                            let t0 = Instant::now();
-                            let graph = if gbin {
-                                GraspGraph::from_gbin(path).expect("load gbin")
-                            } else {
-                                let atoms = parse_structure_file(path).expect("parse pdb");
-                                featurize_protein(&atoms, 1e-4, 5.0, 1)
-                            };
-                            let feat_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                            let t1 = Instant::now();
-                            let (_logits, probs) = cpu.infer_graph(&graph);
-                            let infer_ms = t1.elapsed().as_secs_f64() * 1000.0;
-                            let pockets = cluster_agglomerative(
-                                &graph.coords,
-                                &probs,
-                                &graph.surf_mask,
-                                &graph.meta,
-                                p_thr,
-                                d_thr,
-                            );
-                            let ext = if fmt == OutputFormat::Json { "json" } else { "tsv" };
-                            let out_path = out_dir.join(format!("{eid}.{ext}"));
-                            match fmt {
-                                OutputFormat::Json => write_json_output(
-                                    &out_path,
-                                    eid,
-                                    backend_label,
-                                    &graph,
-                                    &probs,
-                                    &pockets,
-                                    feat_ms,
-                                    infer_ms,
-                                ),
-                                OutputFormat::Tsv => write_tsv_output(&out_path, &graph, &probs),
-                            }
-                            .expect("write output");
-                        }
-                    });
-                }
+            .unwrap_or_else(|e| {
+                eprintln!("Write error: {e}");
+                std::process::exit(1);
             });
         }
         eprintln!(
             "[grasp-fast] done {} structures in {:.3}s (threads={} feat={:.1}ms infer={:.1}ms)",
             inputs.len(),
             t_total.elapsed().as_secs_f64(),
-            n_workers,
+            n_threads,
             total_feat_ms,
             total_infer_ms
         );
