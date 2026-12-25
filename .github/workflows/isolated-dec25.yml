@@ -21,7 +21,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: f73d46295273383054479d3a7fdd1bf2ac170b99
+          ref: d78743ac6b87876723f0be9e11c35a1a57c0d40a
           sparse-checkout: tools/mmseqs-fast
           path: patch
           persist-credentials: false
@@ -93,7 +93,7 @@ jobs:
               fixture('query',count)
               ref=None
               samples={'base':[],'patch':[]}
-              for r in range(6):
+              for r in range(12):
                   for state in (['base','patch'] if r%2==0 else ['patch','base']):
                       out=Path('hits'+str(r)+state+str(count))
                       cmd=[f'./{state}/tools/{tool}-fast/target/release/{tool}-fast','easy-search','query','target',str(out),'tmp'+out.name,'--threads','4','--device','cpu','--prefilter-mode','1','--max-seqs','64']
