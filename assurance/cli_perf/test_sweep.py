@@ -9,7 +9,7 @@ import sys
 import tempfile
 import unittest
 
-from sweep import run_matrix
+from sweep import run_matrix, within_budget
 
 
 class SweepTests(unittest.TestCase):
@@ -22,6 +22,13 @@ class SweepTests(unittest.TestCase):
     def arm(self, body, code=0):
         script = f'import sys; sys.stdout.buffer.write({body!r}); sys.exit({code})'
         return [sys.executable, '-c', script]
+
+    def test_budget_and_no_eligible_file(self):
+        results = {'p6': (50, 100), 'p1': (5, 101), 'f1': (1, 116), 'f2': (2, 115),
+                   'f3': (3, 110)}
+        self.assertEqual(within_budget(results, 15), 'f2')
+        self.assertEqual(within_budget(results, 10), 'f3')
+        self.assertIsNone(within_budget(results, 9))
 
     def test_paired_orders_and_excluded_warmup(self):
         arms = {str(i): self.arm(self.raw) for i in range(3)}
