@@ -2047,6 +2047,9 @@ pub fn compare_hits_by_ij(a: &BestHit, b: &BestHit) -> Ordering {
 /// in the same order; `v[k..]` is left in unspecified order. The stable merge sort orders
 /// ties by position, so it equals a sort by (criterion, position) when no criterion is NaN.
 fn stable_sort_prefix(v: &mut [BestHit], k: usize) {
+    if k == 0 {
+        return;
+    }
     if v.len() <= 2 * k.max(16) || v.iter().any(|h| h.criterion.is_nan()) {
         c_qsort(v, &compare_hits_by_criterion);
         return;
@@ -2190,6 +2193,18 @@ mod tests {
         c_qsort(&mut v, &|a: &(i32, i32), b: &(i32, i32)| a.0.cmp(&b.0));
         w.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(v, w);
+    }
+
+    #[test]
+    fn zero_prefix_still_saves_the_best_hit() {
+        let _g = crate::opts::test_guard();
+        // 33 hits exceed the small-sort cutoff for an empty prefix.
+        let mut hits: Vec<_> = (1..=33).rev()
+            .map(|j| BestHit { j, criterion: j as f64, ..Default::default() })
+            .collect();
+        let mut top = TopHits { top_hits_lists: vec![Default::default()], ..Default::default() };
+        sort_save_best_hits_prefix(0, &mut hits, 33, 1, 0, &mut top);
+        assert_eq!(top.top_hits_lists[0].hits[0].j, 1);
     }
 
     #[test]
