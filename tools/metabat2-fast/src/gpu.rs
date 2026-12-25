@@ -118,10 +118,10 @@ pub fn try_init_gpu(mode: DeviceMode, gpu_id: i32) -> Result<Option<GpuBackend>,
     // Fast short-circuit when CUDA_VISIBLE_DEVICES is explicitly empty in auto mode
     if let Ok(vis) = env::var("CUDA_VISIBLE_DEVICES") {
         let trimmed = vis.trim();
-        if trimmed.is_empty() || trimmed == "-1" || trimmed.eq_ignore_ascii_case("NoDevFiles") {
-            if mode == DeviceMode::Auto {
-                return Ok(None);
-            }
+        if (trimmed.is_empty() || trimmed == "-1" || trimmed.eq_ignore_ascii_case("NoDevFiles"))
+            && mode == DeviceMode::Auto
+        {
+            return Ok(None);
         }
     }
 

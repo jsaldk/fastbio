@@ -10,7 +10,7 @@
 
 ## What It Is
 
-`metabat2-fast` (`v0.1.0`) is a clean-room, zero-external-crate pure-Rust + C11 AVX-512/AVX2+FMA/scalar SIMD + opt-in runtime-loaded (`dlopen`) dual CUDA 13 / CUDA 12 metagenome binning engine that is drop-in CLI compatible with **MetaBAT 2 v2.11.2**.
+`metabat2-fast` (`v0.2.0`) is a clean-room, zero-external-crate pure-Rust + C11 AVX-512/AVX2+FMA/scalar SIMD + opt-in runtime-loaded (`dlopen`) dual CUDA 13 / CUDA 12 metagenome binning engine that is drop-in CLI compatible with **MetaBAT 2 v2.11.2**.
 
 Key properties:
 - **Pure CPU by default (`--device cpu`):** `0 MiB` GPU VRAM and zero CUDA/NVIDIA library `dlopen` calls in default mode.
@@ -40,6 +40,30 @@ mock_25k      GPU opt-in (RTX A5000, CU13)    56.2x             130.513s -> 2.32
 - `*` Device buffer footprint (excluding static CUDA runtime context); GPU k-NN graph build alone on `mock_25k` (626M contig pairs) completes in `0.49s` on L40 and `0.61s` on A5000.
 - `**` Warm-cache end-to-end time (`2.06s` on L40 CU12 = `63.4x` vs stock 16t; `2.25s` on A5000 CU12 = `58.0x` vs stock 16t).
 - All modes (`std`, `--cvExt`, `--noAdd`, TNF-only without `-a`, `.fa.gz`) achieve `100.00%` completeness and `100.00%` purity on ground-truth microbial species and `0.93–0.96` ARI against stock MetaBAT 2 (differences are solely unbinned contigs recovered at 100% purity).
+
+## v0.2.0 Optimizations (Before -> After vs v0.1.0)
+
+CPU-only upgrades preserving 100% byte-exact SHA-256 parity with `v0.1.0` (`1t == 8t == 16t`), zero external crates, pure CPU default (`0 MiB` VRAM, zero `libcuda` loads), and strictly unaligned SIMD loads/stores (`_mm512_loadu_si512` only):
+
+- Exact integer dot-product kernel (`dist_sq = norm2[a] + norm2[b] - 2 * dot(a, b)`) eliminating 16-bit subtractions, zero-spill 4x2 AVX2 register tiling, integer upper-bound row prefiltering, and branch-free off-diagonal tiles.
+- Single-label fast path in deterministic progressive label propagation (skips per-node sorting when all active neighbors agree).
+- Streaming `BufReader` FASTA parser (avoids holding full raw file and parsed contigs simultaneously) and zero-allocation depth-table row parsing.
+- 256-entry lookup-table CRC-32, non-overlapping deflate back-reference copies, and a 9-bit primary Huffman lookup table in the built-in RFC 1952/1951 gzip reader.
+
+3-run median wall time and max RSS (x86-64 AVX2, `--seed 42 --saveCls`, byte-exact parity):
+
+```text
+Dataset       Mode                     Speedup vs v0.1.0   Wall Time (v0.1.0 -> v0.2.0)   Host RAM (v0.1.0 -> v0.2.0)   Parity
+------------  -----------------------  -----------------   ----------------------------   ---------------------------   ------
+mock_2k       CPU default (1t, AVX2)   1.06x               0.17s -> 0.16s                 23.0 -> 20.0 MiB              EXACT
+mock_2k       CPU default (8t, AVX2)   1.33x               0.08s -> 0.06s                 23.0 -> 16.0 MiB              EXACT
+mock_2k       CPU default (16t, AVX2)  1.40x               0.07s -> 0.05s                 23.0 -> 16.0 MiB              EXACT
+mock_2k_gz    CPU default (8t, AVX2)   1.61x               0.29s -> 0.18s                 24.0 -> 24.0 MiB              EXACT
+mock_2k_tnf   CPU default (8t, AVX2)   1.60x               0.08s -> 0.05s                 23.0 -> 15.0 MiB              EXACT
+mock_10k      CPU default (1t, AVX2)   1.09x               2.36s -> 2.17s                 110.0 -> 104.0 MiB            EXACT
+mock_10k      CPU default (8t, AVX2)   1.23x               0.76s -> 0.62s                 111.0 -> 96.0 MiB             EXACT
+mock_10k      CPU default (16t, AVX2)  1.16x               0.59s -> 0.51s                 110.0 -> 97.4 MiB             EXACT
+```
 
 ## Drop-In Usage
 

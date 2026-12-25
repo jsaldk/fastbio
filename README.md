@@ -914,7 +914,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/metabat2-fast/README.md">metabat2-fast</a></b><br><sub>MetaBAT 2 v2.11.2 (metagenomic contig binning) · <a href="https://bitbucket.org/berkeleylab/metabat">Code</a> · <a href="https://doi.org/10.7717/peerj.7359">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-43-0-65-8x.svg" alt="43.0-65.8x"><br><sub>43.7× 25k contigs (16t) · 43.0× 10k (16t) · 65.8× (1t, default CPU)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-43-0-65-8x.svg" alt="43.0-65.8x"><br><sub>43.7× 25k contigs (16t) · 43.0× 10k (16t) · 65.8× (1t, default CPU) · v0.2.0: 1.61× gz / 1.60× TNF (8t) · 1.40× (16t) vs v0.1.0</sub></td>
       <td><sub>130.5s → <b>2.83s</b> (25k 16t) · 32.9s → <b>0.77s</b> (10k 16t)</sub></td>
       <td><sub>589 KB bin (0 VRAM)</sub></td>
       <td><sub>100% purity &amp; completeness (ARI=1.000)</sub></td>

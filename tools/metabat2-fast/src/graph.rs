@@ -131,7 +131,7 @@ pub fn build_knn_csr(
         } else {
             // Divide into modest row blocks (multiple of 4 for 4x4 SIMD tiling) so load balances smoothly
             // without any spin-barriers (uses std::sync::atomic work queue via std::thread::scope).
-            let chunk = ((n_contigs + threads - 1) / threads).max(4);
+            let chunk = n_contigs.div_ceil(threads).max(4);
             let chunk_aligned = (chunk + 3) & !3;
 
             std::thread::scope(|s| {
@@ -277,7 +277,7 @@ pub fn build_knn_csr(
             uniq_deg[i] = w;
         }
     } else {
-        let chunk = (n_contigs + csr_threads - 1) / csr_threads;
+        let chunk = n_contigs.div_ceil(csr_threads);
         std::thread::scope(|sc| {
             let mut rem_edges = raw_edges.as_mut_slice();
             let mut rem_deg = uniq_deg.as_mut_slice();

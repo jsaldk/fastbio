@@ -4,7 +4,7 @@ use crate::cli::Config;
 use crate::gzip::read_file_maybe_gzip;
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 #[derive(Debug, Clone)]
@@ -21,10 +21,58 @@ pub struct DepthTable {
     pub by_name: HashMap<String, (Vec<f32>, Vec<f32>)>,
 }
 
+fn push_fasta_line(
+    line: &[u8],
+    saw_header: &mut bool,
+    cur_name: &mut Option<String>,
+    cur_header: &mut String,
+    cur_seq: &mut Vec<u8>,
+    contigs: &mut Vec<Contig>,
+) -> Result<(), String> {
+    let line = match line.last() {
+        Some(&b'\n') => &line[..line.len() - 1],
+        _ => line,
+    };
+    let line = match line.last() {
+        Some(&b'\r') => &line[..line.len() - 1],
+        _ => line,
+    };
+    if line.is_empty() {
+        return Ok(());
+    }
+    if line[0] == b'>' {
+        *saw_header = true;
+        if let Some(name) = cur_name.take() {
+            contigs.push(Contig {
+                name,
+                header: std::mem::take(cur_header),
+                seq: std::mem::take(cur_seq),
+            });
+        }
+        let hdr = String::from_utf8_lossy(&line[1..]).trim().to_string();
+        let name = hdr.split_whitespace().next().unwrap_or("").to_string();
+        if name.is_empty() {
+            return Err("Malformed FASTA: empty contig name after '>'".to_string());
+        }
+        *cur_name = Some(name);
+        *cur_header = hdr;
+    } else {
+        if !*saw_header {
+            return Err("Malformed FASTA: sequence data before first '>' header".to_string());
+        }
+        cur_seq.extend_from_slice(line);
+    }
+    Ok(())
+}
+
 pub fn read_fasta(path: &Path) -> Result<Vec<Contig>, String> {
-    let bytes = read_file_maybe_gzip(path)
+    let mut f = File::open(path)
         .map_err(|e| format!("Failed to read FASTA {}: {e}", path.display()))?;
-    if bytes.is_empty() {
+    let mut magic = [0u8; 2];
+    let n_read = f
+        .read(&mut magic)
+        .map_err(|e| format!("Failed to read FASTA {}: {e}", path.display()))?;
+    if n_read == 0 {
         return Err(format!("Empty FASTA input file: {}", path.display()));
     }
 
@@ -34,39 +82,57 @@ pub fn read_fasta(path: &Path) -> Result<Vec<Contig>, String> {
     let mut cur_seq: Vec<u8> = Vec::new();
     let mut saw_header = false;
 
-    for line in bytes.split(|&b| b == b'\n') {
-        let line = match line.last() {
-            Some(&b'\r') => &line[..line.len() - 1],
-            _ => line,
-        };
-        if line.is_empty() {
-            continue;
+    if n_read == 2 && magic[0] == 0x1F && magic[1] == 0x8B {
+        drop(f);
+        let bytes = read_file_maybe_gzip(path)
+            .map_err(|e| format!("Failed to read FASTA {}: {e}", path.display()))?;
+        if bytes.is_empty() {
+            return Err(format!("Empty FASTA input file: {}", path.display()));
         }
-        if line[0] == b'>' {
-            saw_header = true;
-            if let Some(name) = cur_name.take() {
-                contigs.push(Contig {
-                    name,
-                    header: std::mem::take(&mut cur_header),
-                    seq: std::mem::take(&mut cur_seq),
-                });
+        for line in bytes.split(|&b| b == b'\n') {
+            push_fasta_line(
+                line,
+                &mut saw_header,
+                &mut cur_name,
+                &mut cur_header,
+                &mut cur_seq,
+                &mut contigs,
+            )?;
+        }
+    } else {
+        // Stream plain FASTA line-by-line so peak RSS never holds raw file + parsed contigs at once.
+        let mut reader = BufReader::with_capacity(256 * 1024, f);
+        let mut line_buf = Vec::with_capacity(4096);
+        line_buf.extend_from_slice(&magic[..n_read]);
+        if line_buf.last() != Some(&b'\n') {
+            reader
+                .read_until(b'\n', &mut line_buf)
+                .map_err(|e| format!("Failed to read FASTA {}: {e}", path.display()))?;
+        }
+        push_fasta_line(
+            &line_buf,
+            &mut saw_header,
+            &mut cur_name,
+            &mut cur_header,
+            &mut cur_seq,
+            &mut contigs,
+        )?;
+        loop {
+            line_buf.clear();
+            let got = reader
+                .read_until(b'\n', &mut line_buf)
+                .map_err(|e| format!("Failed to read FASTA {}: {e}", path.display()))?;
+            if got == 0 {
+                break;
             }
-            let hdr = String::from_utf8_lossy(&line[1..]).trim().to_string();
-            let name = hdr
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .to_string();
-            if name.is_empty() {
-                return Err("Malformed FASTA: empty contig name after '>'".to_string());
-            }
-            cur_name = Some(name);
-            cur_header = hdr;
-        } else {
-            if !saw_header {
-                return Err("Malformed FASTA: sequence data before first '>' header".to_string());
-            }
-            cur_seq.extend_from_slice(line);
+            push_fasta_line(
+                &line_buf,
+                &mut saw_header,
+                &mut cur_name,
+                &mut cur_header,
+                &mut cur_seq,
+                &mut contigs,
+            )?;
         }
     }
 
@@ -113,7 +179,7 @@ pub fn read_depth_file(path: &Path, cv_ext: bool) -> Result<DepthTable, String> 
         }
         hdr_cols.len() - 1
     } else {
-        if hdr_cols.len() < 5 || (hdr_cols.len() - 3) % 2 != 0 {
+        if hdr_cols.len() < 5 || !(hdr_cols.len() - 3).is_multiple_of(2) {
             return Err(format!(
                 "Malformed depth file {}: expected contigName, contigLen, totalAvgDepth, and (mean, var) pairs (got {} columns)",
                 path.display(),
@@ -123,26 +189,31 @@ pub fn read_depth_file(path: &Path, cv_ext: bool) -> Result<DepthTable, String> 
         (hdr_cols.len() - 3) / 2
     };
 
-    let mut by_name = HashMap::new();
+    let est_rows = (text.len() / 64).max(16);
+    let mut by_name = HashMap::with_capacity(est_rows);
     for (line_no, line) in lines.enumerate() {
-        let cols: Vec<&str> = line.split('\t').collect();
+        let mut cols = line.split('\t');
+        let name = cols
+            .next()
+            .ok_or_else(|| format!("Malformed depth line {}: empty line", line_no + 2))?
+            .trim()
+            .to_string();
         if cv_ext {
-            if cols.len() < 1 + n_samples {
-                return Err(format!(
-                    "Malformed --cvExt depth line {}: expected {} columns, got {}",
-                    line_no + 2,
-                    1 + n_samples,
-                    cols.len()
-                ));
-            }
-            let name = cols[0].trim().to_string();
             let mut means = Vec::with_capacity(n_samples);
             let mut vars = Vec::with_capacity(n_samples);
             for s in 0..n_samples {
-                let m = cols[1 + s].trim().parse::<f32>().map_err(|_| {
+                let raw = cols.next().ok_or_else(|| {
+                    format!(
+                        "Malformed --cvExt depth line {}: expected {} columns, got {}",
+                        line_no + 2,
+                        1 + n_samples,
+                        1 + s
+                    )
+                })?;
+                let m = raw.trim().parse::<f32>().map_err(|_| {
                     format!(
                         "Invalid float '{}' in depth file line {} col {}",
-                        cols[1 + s],
+                        raw,
                         line_no + 2,
                         2 + s
                     )
@@ -159,29 +230,44 @@ pub fn read_depth_file(path: &Path, cv_ext: bool) -> Result<DepthTable, String> 
             }
             by_name.insert(name, (means, vars));
         } else {
-            if cols.len() < 3 + 2 * n_samples {
+            // Skip contigLen and totalAvgDepth
+            if cols.next().is_none() || cols.next().is_none() {
                 return Err(format!(
-                    "Malformed depth line {}: expected {} columns, got {}",
+                    "Malformed depth line {}: expected {} columns",
                     line_no + 2,
-                    3 + 2 * n_samples,
-                    cols.len()
+                    3 + 2 * n_samples
                 ));
             }
-            let name = cols[0].trim().to_string();
             let mut means = Vec::with_capacity(n_samples);
             let mut vars = Vec::with_capacity(n_samples);
             for s in 0..n_samples {
-                let m = cols[3 + 2 * s].trim().parse::<f32>().map_err(|_| {
+                let raw_m = cols.next().ok_or_else(|| {
+                    format!(
+                        "Malformed depth line {}: expected {} columns, got {}",
+                        line_no + 2,
+                        3 + 2 * n_samples,
+                        3 + 2 * s
+                    )
+                })?;
+                let raw_v = cols.next().ok_or_else(|| {
+                    format!(
+                        "Malformed depth line {}: expected {} columns, got {}",
+                        line_no + 2,
+                        3 + 2 * n_samples,
+                        4 + 2 * s
+                    )
+                })?;
+                let m = raw_m.trim().parse::<f32>().map_err(|_| {
                     format!(
                         "Invalid mean float '{}' in depth file line {}",
-                        cols[3 + 2 * s],
+                        raw_m,
                         line_no + 2
                     )
                 })?;
-                let v = cols[4 + 2 * s].trim().parse::<f32>().map_err(|_| {
+                let v = raw_v.trim().parse::<f32>().map_err(|_| {
                     format!(
                         "Invalid var float '{}' in depth file line {}",
-                        cols[4 + 2 * s],
+                        raw_v,
                         line_no + 2
                     )
                 })?;
@@ -263,7 +349,7 @@ pub fn write_outputs(
     }
 
     if !cfg.no_bin_out {
-        for b in 1..=num_bins {
+        for (b, members) in bin_members.iter().enumerate().take(num_bins + 1).skip(1) {
             let path = if cfg.only_label {
                 format!("{base}.{b}")
             } else {
@@ -272,7 +358,7 @@ pub fn write_outputs(
             let f = File::create(&path)
                 .map_err(|e| format!("Failed to create bin file {path}: {e}"))?;
             let mut w = BufWriter::with_capacity(256 * 1024, f);
-            for &idx in &bin_members[b] {
+            for &idx in members {
                 if cfg.only_label {
                     writeln!(w, "{}", contigs[idx].name)
                         .map_err(|e| format!("Write error on {path}: {e}"))?;

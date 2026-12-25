@@ -20,13 +20,13 @@ fn synth_genome(len: usize, gc: f64, seed: u64) -> Vec<u8> {
     };
     let bases = [b'A', b'C', b'G', b'T'];
     let mut trans = [[0.25f64; 4]; 16];
-    for ctx in 0..16 {
+    for row in &mut trans {
         let p_gc = (gc + (next_f64() - 0.5) * 0.30).clamp(0.12, 0.88);
         let p_c = p_gc * (0.30 + 0.40 * next_f64());
         let p_g = p_gc - p_c;
         let p_a = (1.0 - p_gc) * (0.30 + 0.40 * next_f64());
         let p_t = 1.0 - p_gc - p_a;
-        trans[ctx] = [p_a, p_c, p_g, p_t];
+        *row = [p_a, p_c, p_g, p_t];
     }
     let mut seq = Vec::with_capacity(len);
     let mut b0 = (next_f64() * 4.0) as usize % 4;
@@ -38,8 +38,8 @@ fn synth_genome(len: usize, gc: f64, seed: u64) -> Vec<u8> {
         let x = next_f64();
         let mut acc = 0.0;
         let mut chosen = 3usize;
-        for b in 0..4 {
-            acc += probs[b];
+        for (b, &prob) in probs.iter().enumerate() {
+            acc += prob;
             if x <= acc {
                 chosen = b;
                 break;

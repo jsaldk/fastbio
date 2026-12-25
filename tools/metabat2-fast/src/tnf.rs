@@ -50,15 +50,15 @@ pub fn extract_tnf_one(seq: &[u8], canon_lut: &[u8; 256], out_q14: &mut [i16], m
         // Uniform fallback for all-N contig
         let val = (1.0 / (TNF_DIM as f64).sqrt()) as f32;
         let q = (val * TNF_SCALE + 0.5) as i16;
-        for k in 0..TNF_DIM {
-            out_q14[k] = q;
+        for slot in out_q14.iter_mut().take(TNF_DIM) {
+            *slot = q;
         }
-        for k in TNF_DIM..TNF_PAD {
-            out_q14[k] = 0;
+        for slot in out_q14.iter_mut().take(TNF_PAD).skip(TNF_DIM) {
+            *slot = 0;
         }
         if let Some(fbuf) = out_f32 {
-            for k in 0..TNF_DIM {
-                fbuf[k] = val;
+            for slot in fbuf.iter_mut().take(TNF_DIM) {
+                *slot = val;
             }
         }
         return;
@@ -81,8 +81,8 @@ pub fn extract_tnf_one(seq: &[u8], canon_lut: &[u8; 256], out_q14: &mut [i16], m
             fbuf[k] = v;
         }
     }
-    for k in TNF_DIM..TNF_PAD {
-        out_q14[k] = 0;
+    for slot in out_q14.iter_mut().take(TNF_PAD).skip(TNF_DIM) {
+        *slot = 0;
     }
 }
 
@@ -113,7 +113,7 @@ pub fn extract_tnf_parallel(seqs: &[&[u8]], num_threads: usize) -> (Vec<i16>, Ve
         return (tnf_q14, tnf_f32);
     }
 
-    let chunk = (n + threads - 1) / threads;
+    let chunk = n.div_ceil(threads);
     std::thread::scope(|s| {
         let mut q_rem = tnf_q14.as_mut_slice();
         let mut f_rem = tnf_f32.as_mut_slice();

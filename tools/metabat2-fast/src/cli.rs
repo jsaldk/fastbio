@@ -82,7 +82,7 @@ pub enum CliAction {
 
 pub fn print_help() {
     println!(
-        "metabat2-fast v0.1.0 (drop-in MetaBAT 2 v2.11.2 compatible)\n\
+        "metabat2-fast v0.2.0 (drop-in MetaBAT 2 v2.11.2 compatible)\n\
          Metagenome Binning based on Abundance and Tetranucleotide frequency\n\n\
          Allowed options:\n\
            -h [ --help ]                     produce help message\n\
@@ -117,7 +117,7 @@ pub fn print_help() {
 }
 
 pub fn print_version() {
-    println!("metabat2-fast 0.1.0 (MetaBAT 2 v2.11.2 CLI-compatible)");
+    println!("metabat2-fast 0.2.0 (MetaBAT 2 v2.11.2 CLI-compatible)");
 }
 
 fn next_val(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {

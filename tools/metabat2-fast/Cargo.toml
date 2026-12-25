@@ -1,6 +1,6 @@
 [package]
 name = "metabat2-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Clean-room pure-Rust + C11 AVX-512/AVX2 SIMD + dual CUDA 13/12 metagenome binning engine drop-in compatible with MetaBAT 2 (v2.11.2)"
 license = "MIT"

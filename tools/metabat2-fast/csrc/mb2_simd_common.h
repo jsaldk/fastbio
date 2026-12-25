@@ -3,6 +3,47 @@
 
 #include "mb2_simd.h"
 #include "mb2_math.h"
+#include <stdlib.h>
+
+/* Precompute exact integer squared L2 norms for Q14 TNF vectors and max inv_len. */
+static inline int32_t* mb2_alloc_norm2_q14(const int16_t* tnf_q14, uint32_t n) {
+    int32_t* norm2 = (int32_t*)malloc((size_t)n * sizeof(int32_t));
+    if (!norm2) return NULL;
+    for (uint32_t i = 0; i < n; ++i) {
+        const int16_t* row = tnf_q14 + (size_t)i * MB2_TNF_PAD;
+        int32_t s = 0;
+        for (int k = 0; k < MB2_TNF_DIM; ++k) {
+            int32_t v = (int32_t)row[k];
+            s += v * v;
+        }
+        norm2[i] = s;
+    }
+    return norm2;
+}
+
+static inline float mb2_compute_max_inv_len(const float* inv_len, uint32_t n) {
+    float mx = 0.0f;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (inv_len[i] > mx) mx = inv_len[i];
+    }
+    return mx;
+}
+
+/* Safe upper bound on integer dist_sq for which pair (i, j) could pass prefilter for ANY j.
+ * Only tight when best_tnf_u16 >= 60000; otherwise returns INT32_MAX. */
+static inline int32_t mb2_row_max_dsq_ub(
+    uint16_t best_tnf_u16,
+    float cur_pref_mult,
+    float inv_len_i,
+    float max_inv_len
+) {
+    if (best_tnf_u16 < 60000u) return 0x7FFFFFFF;
+    float max_var = MB2_TNF_BIO_VAR + MB2_TNF_LEN_COEFF * (inv_len_i + max_inv_len);
+    float ub = cur_pref_mult * max_var;
+    if (ub >= 2.0e9f) return 0x7FFFFFFF;
+    if (ub <= 0.0f) return 0;
+    return (int32_t)ub + 2;
+}
 
 /* Compute exact tightened prefilter multiplier once heap is full.
  * Guaranteed 100% mathematically exact: any pair that could enter the heap
@@ -50,6 +91,14 @@ static inline void mb2_eval_pair_into_heap(
     if ((float)dist_sq > (*cur_pref_mult) * base_var) {
         if (*best_tnf_u16 >= 60000u) {
             return;
+        }
+        /* Fast skip if dist_sq cannot possibly beat current best_tnf_u16. */
+        if (*best_tnf_u16 > 1u) {
+            float best_p_lo = (float)(*best_tnf_u16 - 1u) * (1.0f / 65535.0f);
+            float best_mult = mb2_tnf_prefilter_mult(best_p_lo);
+            if ((float)dist_sq > best_mult * base_var) {
+                return;
+            }
         }
         float p_tnf = mb2_tnf_prob_from_sq(dist_sq, inv_sum);
         uint16_t pt16 = (uint16_t)(p_tnf * 65535.0f + 0.5f);

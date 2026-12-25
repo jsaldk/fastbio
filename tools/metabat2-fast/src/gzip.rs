@@ -92,14 +92,28 @@ pub fn decompress_gzip(data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+            j += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
 fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in bytes {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
-        }
+        let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32_TABLE[idx];
     }
     !crc
 }
@@ -163,10 +177,15 @@ impl<'a> BitReader<'a> {
     }
 }
 
+const HUFF_FAST_BITS: usize = 9;
+const HUFF_FAST_SIZE: usize = 1 << HUFF_FAST_BITS;
+
 struct HuffTable {
     counts: [u16; 16],
     symbols: Vec<u16>,
     max_bits: usize,
+    /// Primary LSB-first lookup table: `(len << 16) | sym` when `len > 0`.
+    fast: [u32; HUFF_FAST_SIZE],
 }
 
 impl HuffTable {
@@ -190,23 +209,60 @@ impl HuffTable {
             offsets[bits] = total;
             total = total.checked_add(counts[bits]).ok_or("Huffman symbol overflow")?;
         }
+        let mut next_code = [0u32; 16];
+        let mut code = 0u32;
+        for bits in 1..=15 {
+            code = (code + counts[bits - 1] as u32) << 1;
+            next_code[bits] = code;
+        }
         let mut symbols = vec![0u16; total as usize];
+        let mut fast = [0u32; HUFF_FAST_SIZE];
         for (sym, &len) in lengths.iter().enumerate() {
             if len > 0 {
-                let idx = offsets[len as usize] as usize;
-                offsets[len as usize] += 1;
+                let len_u = len as usize;
+                let idx = offsets[len_u] as usize;
+                offsets[len_u] += 1;
                 symbols[idx] = sym as u16;
+
+                let c = next_code[len_u];
+                next_code[len_u] = c + 1;
+                if len_u <= HUFF_FAST_BITS {
+                    let rev = (c.reverse_bits()) >> (32 - len_u);
+                    let entry = ((len as u32) << 16) | (sym as u32);
+                    let step = 1usize << len_u;
+                    let mut p = rev as usize;
+                    while p < HUFF_FAST_SIZE {
+                        fast[p] = entry;
+                        p += step;
+                    }
+                }
             }
         }
         Ok(Self {
             counts,
             symbols,
             max_bits,
+            fast,
         })
     }
 
     #[inline]
     fn decode(&self, br: &mut BitReader<'_>) -> Result<u16, String> {
+        if br.bit_cnt < HUFF_FAST_BITS as u32 {
+            while br.bit_cnt < 15 && br.byte_pos < br.src.len() {
+                br.bit_buf |= (br.src[br.byte_pos] as u64) << br.bit_cnt;
+                br.byte_pos += 1;
+                br.bit_cnt += 8;
+            }
+        }
+        let entry = self.fast[(br.bit_buf as usize) & (HUFF_FAST_SIZE - 1)];
+        let fast_len = entry >> 16;
+        if fast_len != 0 && fast_len <= br.bit_cnt {
+            br.bit_buf >>= fast_len;
+            br.bit_cnt -= fast_len;
+            return Ok((entry & 0xFFFF) as u16);
+        }
+
         let mut code = 0i32;
         let mut first = 0i32;
         let mut index = 0i32;
@@ -307,15 +363,11 @@ fn inflate_deflate(src: &[u8], out: &mut Vec<u8>) -> Result<usize, String> {
                             }
                             17 => {
                                 let rep = br.read_bits(3)? as usize + 3;
-                                for _ in 0..rep {
-                                    lens.push(0);
-                                }
+                                lens.resize(lens.len() + rep, 0);
                             }
                             18 => {
                                 let rep = br.read_bits(7)? as usize + 11;
-                                for _ in 0..rep {
-                                    lens.push(0);
-                                }
+                                lens.resize(lens.len() + rep, 0);
                             }
                             _ => return Err("Invalid code-length symbol".to_string()),
                         }
@@ -350,9 +402,14 @@ fn inflate_deflate(src: &[u8], out: &mut Vec<u8>) -> Result<usize, String> {
                             return Err("Deflate back-reference out of bounds".to_string());
                         }
                         let start = out.len() - dist;
-                        for k in 0..length {
-                            let b = out[start + (k % dist)];
-                            out.push(b);
+                        if dist >= length {
+                            out.extend_from_within(start..start + length);
+                        } else {
+                            out.reserve(length);
+                            for k in 0..length {
+                                let b = out[start + k];
+                                out.push(b);
+                            }
                         }
                     }
                 }

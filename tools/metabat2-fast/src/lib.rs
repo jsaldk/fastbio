@@ -41,7 +41,7 @@ pub fn run_pipeline(cfg: &Config) -> Result<OutputSummary, String> {
             None => format!("cpu ({}, {} threads)", active_simd.label(), num_threads),
         };
         eprintln!(
-            "metabat2-fast v0.1.0 using minContig {}, minCV {:.1}, minCVSum {:.1}, maxP {:.0}%, minS {:.0}, maxEdges {}, backend {}",
+            "metabat2-fast v0.2.0 using minContig {}, minCV {:.1}, minCVSum {:.1}, maxP {:.0}%, minS {:.0}, maxEdges {}, backend {}",
             cfg.min_contig, cfg.min_cv, cfg.min_cv_sum, cfg.max_p, cfg.min_s, cfg.max_edges, backend_desc
         );
     }

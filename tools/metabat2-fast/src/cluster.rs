@@ -100,18 +100,45 @@ pub fn run_progressive_lpa(
                     continue;
                 }
 
-                votes.clear();
+                // Fast path: check if all neighbors with weight >= thr share one label.
+                // When true (dominant state after iteration 0), skip pushing and sorting votes.
+                let mut first_lbl = 0u32;
+                let mut all_same = true;
+                let mut saw_any = false;
                 for idx in start..end {
                     if graph.weight_u32[idx] < thr {
                         continue;
                     }
                     let v = graph.col_idx[idx] as usize;
                     let lbl = labels[v];
-                    let w = edge_vote_base[idx] * node_weight[v];
-                    votes.push((lbl, w));
+                    if !saw_any {
+                        first_lbl = lbl;
+                        saw_any = true;
+                    } else if lbl != first_lbl {
+                        all_same = false;
+                        break;
+                    }
                 }
-                if votes.is_empty() {
+                if !saw_any {
                     continue;
+                }
+                if all_same {
+                    if first_lbl != labels[u] {
+                        labels[u] = first_lbl;
+                        changed += 1;
+                    }
+                    continue;
+                }
+
+                votes.clear();
+                for (idx, &evb) in edge_vote_base.iter().enumerate().take(end).skip(start) {
+                    if graph.weight_u32[idx] < thr {
+                        continue;
+                    }
+                    let v = graph.col_idx[idx] as usize;
+                    let lbl = labels[v];
+                    let w = evb * node_weight[v];
+                    votes.push((lbl, w));
                 }
 
                 // Deterministic aggregation: sort by label ID, sum weights per label
@@ -239,8 +266,8 @@ fn build_bin_centroids(
 
         let mut tnf_q14 = [0i16; TNF_PAD];
         let mut norm_sq = 0.0f64;
-        for k in 0..TNF_DIM {
-            norm_sq += tnf_acc[k] * tnf_acc[k];
+        for &ta in tnf_acc.iter().take(TNF_DIM) {
+            norm_sq += ta * ta;
         }
         let inv_norm = if norm_sq > 0.0 { 1.0 / norm_sq.sqrt() } else { 0.0 };
         for k in 0..TNF_DIM {
