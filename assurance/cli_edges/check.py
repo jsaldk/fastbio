@@ -69,18 +69,26 @@ def sequence_cases(test, directory, tool, binary):
     records = [(b'dup' if i % 3 == 0 else str(i).encode(),
                 (b'AcgTN' * ((n + 4)//5))[:n]) for i, n in enumerate(lengths)]
     seqtk = tool == 'seqtk-fast'
+    # seqtk normalizes CRLF. ufasta 0.0.3 one.cc uses getline and keeps
+    # every CR, including internal wraps. Reconstruct this independently.
+    crlf = data(records[:14], wrap=11, eol=b'\r\n')
+    one = b''.join(b'>'+name+b'\r\n'+b''.join(
+        body[i:i+11]+b'\r' for i in range(0, len(body), 11))+b'\n'
+        for name, body in records[:14])
     cases = [('empty', b'', b''), ('single', b'>id\nN', b'>id\nN\n'),
              ('lengths', data(records), data(records)),
              ('wrapped-no-eol', data(records, wrap=79)[:-1], data(records)),
-             ('crlf', data(records[:14], wrap=11, eol=b'\r\n'), data(records[:14]))]
+             ('crlf', crlf, data(records[:14]) if seqtk else one)]
     if seqtk:
-        cases += [('quality', data(records[:29], quality=True), data(records[:29])),
+        cases += [('crlf-fq', data(records[:14], quality=True, eol=b'\r\n'), data(records[:14])),
+                  ('crlf-gzip', gzip.compress(crlf, mtime=0), data(records[:14])),
+                  ('quality', data(records[:29], quality=True), data(records[:29])),
                   ('gzip', gzip.compress(data(records), mtime=0), data(records))]
     for n in (1, 4):
         args = ([binary, '-@', str(n), 'seq', '-A'] if seqtk else
                 [binary, '--threads', str(n), '--simd', 'scalar' if n == 1 else 'auto', 'one'])
         for name, payload, expected in cases:
-            path = directory / ('in.gz' if name == 'gzip' else 'in.fa')
+            path = directory / ('in.gz' if name.endswith('gzip') else 'in.fa')
             path.write_bytes(payload)
             test(f'{name}-{n}', lambda: equal(run([*args, path]), expected))
         stream = data(records[:17], wrap=17)
@@ -127,6 +135,11 @@ def gzip_cases(test, directory, binary):
         require(path.read_bytes() == wire[:-1] and not path.with_suffix('').exists(),
                 'input changed or partial file left behind')
     test('cleanup', cleanup)
+    for n in (1, 4):
+        for size in ('8M', str(2**64-1)):
+            test(f'refuse-block-{n}-{size}', lambda: run(
+                [binary, '-c', '-p', str(n), '-b', size, '-'],
+                stdin=b'x', limit=12, status=None))
     for cap in (96, 24):
         test(f'address-space-{cap}MiB', lambda: equal(gzip.decompress(
             run([binary, '-c', '-p', '1', '-b', '8M', '-'], stdin=raw, limit=cap)), raw),
@@ -170,6 +183,9 @@ def manifest_cases(test, directory, binary):
     test('json-overflow', lambda: verify(encode([dict(rows[0], size=rows[0]['size']+2**64)]
                                               + rows[1:]), 2))
     test('json-trailing', lambda: verify(blob+b'{}', 2))
+    test('json-field', lambda: verify(blob.replace(b'"size":', b'"size":42,"size":', 1), 2))
+    test('json-lone-surrogate', lambda: verify(json.dumps(parsed).encode().replace(
+         b'\\ud83d\\uddc2', b'\\ud83d', 1), 2))
 
 
 def main():
