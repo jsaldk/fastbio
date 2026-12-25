@@ -687,7 +687,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><b><a href="tools/bcftools-fast/README.md">bcftools-fast</a></b><br><sub>bcftools 1.13 (10 subcmds) · <a href="https://github.com/samtools/bcftools">Code</a> · <a href="https://doi.org/10.1093/gigascience/giab008">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-6-7-18-3x.svg" alt="6.7-18.3x"><br><sub>9.40× <code>view gz</code> · 9.29× <code>index</code> · 8.23× <code>filter</code> · 7.27× <code>stats</code> (8t, v0.2.0)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-6-7-18-3x.svg" alt="6.7-18.3x"><br><sub>9.40× <code>view gz</code> · 9.29× <code>index</code> · 8.23× <code>filter</code> · 7.27× <code>stats</code> (8t) · v0.3.0: 2.04× <code>bcf→vcf</code> (1t) / 1.50× (8t) · 1.40× <code>view flt</code> (8t) · 1.24× <code>view gz</code> (16t) vs v0.2.0</sub></td>
       <td><sub>0.94s → <b>0.10s</b> (<code>view</code>) · 0.65s → <b>0.07s</b> (<code>csi</code>)</sub></td>
       <td><sub>26M → <b>19M</b> <code>bcf→vcf</code> (−27%, 0 VRAM)</sub></td>
       <td><sub>100% EXACT (AF bin drift fixed) · bidir CSI</sub></td>

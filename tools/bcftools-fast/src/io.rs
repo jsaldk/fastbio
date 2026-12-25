@@ -2,7 +2,10 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use crate::bcf::{decode_bcf_header, decode_bcf_record_to_vcf, encode_bcf_header, peek_bcf_record_coords};
+use crate::bcf::{
+    decode_bcf_header, decode_bcf_record_to_vcf_with_scratch, encode_bcf_header,
+    peek_bcf_record_coords, BcfDecodeScratch,
+};
 use crate::bgzf::{BgzfReader, BgzfWriter, FlatBatch, StreamCompression};
 use crate::index::{Chunk, GenomicIndex};
 use crate::region::RegionSet;
@@ -605,11 +608,18 @@ impl VariantReader {
                     let parts: io::Result<Vec<Vec<u8>>> = ranges
                         .par_chunks(chunk_sz)
                         .map(|chunk| {
-                            let mut buf = Vec::with_capacity(chunk.len() * 128);
+                            let mut buf = Vec::with_capacity(chunk.len() * 256);
+                            let mut scratch = BcfDecodeScratch::new(hdr);
                             for &(s, e) in chunk {
                                 let rec = &slab_slice[s..e];
                                 let l_shared = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]) as usize;
-                                decode_bcf_record_to_vcf(&rec[8..8 + l_shared], &rec[8 + l_shared..], hdr, &mut buf)?;
+                                decode_bcf_record_to_vcf_with_scratch(
+                                    &rec[8..8 + l_shared],
+                                    &rec[8 + l_shared..],
+                                    hdr,
+                                    &mut scratch,
+                                    &mut buf,
+                                )?;
                                 buf.push(b'\n');
                             }
                             Ok(buf)
@@ -619,10 +629,18 @@ impl VariantReader {
                         out.extend_from_slice(&p);
                     }
                 } else {
+                    out.reserve(ranges.len() * 256);
+                    let mut scratch = BcfDecodeScratch::new(&self.header);
                     for &(s, e) in &ranges {
                         let rec = &slab_slice[s..e];
                         let l_shared = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]) as usize;
-                        decode_bcf_record_to_vcf(&rec[8..8 + l_shared], &rec[8 + l_shared..], &self.header, out)?;
+                        decode_bcf_record_to_vcf_with_scratch(
+                            &rec[8..8 + l_shared],
+                            &rec[8 + l_shared..],
+                            &self.header,
+                            &mut scratch,
+                            out,
+                        )?;
                         out.push(b'\n');
                     }
                 }

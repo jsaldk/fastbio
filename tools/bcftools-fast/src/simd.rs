@@ -258,22 +258,39 @@ pub fn parse_gt_alleles(gt: &[u8], out: &mut Vec<(i32, bool)>) {
     }
 }
 
+/// Find the first occurrence of `needle` using a tight inline loop for short slices and `memchr` for longer ones.
+#[inline(always)]
+pub fn find_byte_short(haystack: &[u8], needle: u8) -> Option<usize> {
+    if haystack.len() < 32 {
+        let mut i = 0usize;
+        while i < haystack.len() {
+            if haystack[i] == needle {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    } else {
+        memchr::memchr(needle, haystack)
+    }
+}
+
 /// Find the nth colon-delimited subfield (0-based) in a FORMAT sample field.
 #[inline(always)]
 pub fn colon_subfield(sample: &[u8], target_idx: usize) -> Option<&[u8]> {
     if target_idx == 0 {
-        return match memchr::memchr(b':', sample) {
+        return match find_byte_short(sample, b':') {
             Some(p) => Some(&sample[..p]),
             None => Some(sample),
         };
     }
     let mut idx = 0usize;
     let mut start = 0usize;
-    while let Some(rel) = memchr::memchr(b':', &sample[start..]) {
+    while let Some(rel) = find_byte_short(&sample[start..], b':') {
         idx += 1;
         start += rel + 1;
         if idx == target_idx {
-            let end = memchr::memchr(b':', &sample[start..])
+            let end = find_byte_short(&sample[start..], b':')
                 .map(|r| start + r)
                 .unwrap_or(sample.len());
             return Some(&sample[start..end]);

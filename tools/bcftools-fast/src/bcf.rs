@@ -2,7 +2,7 @@
 
 use std::io;
 
-use crate::simd::{parse_f64_fast, parse_gt_alleles, parse_i64_fast};
+use crate::simd::{find_byte_short, parse_f64_fast, parse_gt_alleles, parse_i64_fast};
 use crate::vcf::{HeaderValType, VcfHeader, VcfLineView};
 
 pub const BCF_MAGIC: &[u8; 5] = b"BCF\x02\x02";
@@ -178,6 +178,11 @@ pub struct BcfEncodeScratch {
     pub fmt_keys: Vec<(u32, bool, HeaderValType)>,
     pub field_strs: Vec<(usize, usize)>,
     pub last_fmt_raw: Vec<u8>,
+    pub last_chrom: Vec<u8>,
+    pub last_chrom_id: i32,
+    pub last_filter: Vec<u8>,
+    pub last_filter_ids: Vec<i32>,
+    pub info_schema: Vec<(Vec<u8>, u32, HeaderValType)>,
 }
 
 impl BcfEncodeScratch {
@@ -197,8 +202,45 @@ impl BcfEncodeScratch {
             fmt_keys: Vec::with_capacity(16),
             field_strs: Vec::with_capacity(64),
             last_fmt_raw: Vec::with_capacity(32),
+            last_chrom: Vec::with_capacity(32),
+            last_chrom_id: -1,
+            last_filter: Vec::with_capacity(16),
+            last_filter_ids: Vec::with_capacity(4),
+            info_schema: Vec::with_capacity(16),
         }
     }
+}
+
+#[inline(always)]
+fn parse_i32_scalar_or_comma(sub: &[u8]) -> Result<i32, bool> {
+    if sub.is_empty() || sub == b"." {
+        return Ok(BCF_INT32_MISSING);
+    }
+    let (neg, start) = if sub[0] == b'-' {
+        (true, 1)
+    } else if sub[0] == b'+' {
+        (false, 1)
+    } else {
+        (false, 0)
+    };
+    if start >= sub.len() {
+        return Err(false);
+    }
+    let mut v: i64 = 0;
+    let mut i = start;
+    while i < sub.len() {
+        let b = sub[i];
+        let d = b.wrapping_sub(b'0');
+        if d <= 9 {
+            v = v.wrapping_mul(10).wrapping_add(d as i64);
+        } else if b == b',' {
+            return Err(true);
+        } else {
+            return Err(false);
+        }
+        i += 1;
+    }
+    Ok(if neg { -(v as i32) } else { v as i32 })
 }
 
 /// Encode a text `VcfLineView` directly into BCF v2.2 binary record bytes appended to `out`.
@@ -211,14 +253,22 @@ pub fn encode_vcf_line_to_bcf(
     scratch.shared.clear();
     scratch.indiv.clear();
 
-    let chrom_str = std::str::from_utf8(line.chrom)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 CHROM"))?;
-    let chrom_id = header.contig_map.get(chrom_str).copied().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("contig '{}' not defined in header for BCF encoding", chrom_str),
-        )
-    })? as i32;
+    let chrom_id = if scratch.last_chrom_id >= 0 && line.chrom == scratch.last_chrom.as_slice() {
+        scratch.last_chrom_id
+    } else {
+        let chrom_str = std::str::from_utf8(line.chrom)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 CHROM"))?;
+        let cid = header.contig_map.get(chrom_str).copied().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("contig '{}' not defined in header for BCF encoding", chrom_str),
+            )
+        })? as i32;
+        scratch.last_chrom.clear();
+        scratch.last_chrom.extend_from_slice(line.chrom);
+        scratch.last_chrom_id = cid;
+        cid
+    };
 
     let pos0 = (line.pos.saturating_sub(1)) as i32;
     let end1 = line.end_pos();
@@ -265,12 +315,27 @@ pub fn encode_vcf_line_to_bcf(
         }
     }
 
-    // FILTER
-    scratch.ints.clear();
-    if line.filter != b"." && !line.filter.is_empty() {
+    // FILTER (cached across identical FILTER strings)
+    if line.filter == b"." || line.filter.is_empty() {
+        scratch.shared.push(BCF_BT_NULL);
+    } else if line.filter == scratch.last_filter.as_slice() && !scratch.last_filter_ids.is_empty() {
+        let fids = &scratch.last_filter_ids;
+        if fids.len() == 1 && fids[0] >= -120 && fids[0] <= 127 {
+            scratch.shared.push(0x10 | BCF_BT_INT8);
+            scratch.shared.push(fids[0] as i8 as u8);
+        } else {
+            scratch.ints.clear();
+            for &id in fids {
+                scratch.ints.push(Some(id));
+            }
+            write_typed_ints(&mut scratch.shared, &scratch.ints);
+        }
+    } else {
+        scratch.ints.clear();
+        scratch.last_filter_ids.clear();
         let mut s = 0usize;
         loop {
-            let e = memchr::memchr(b';', &line.filter[s..])
+            let e = find_byte_short(&line.filter[s..], b';')
                 .map(|r| s + r)
                 .unwrap_or(line.filter.len());
             let tok = std::str::from_utf8(&line.filter[s..e]).unwrap_or("");
@@ -281,37 +346,66 @@ pub fn encode_vcf_line_to_bcf(
                 )
             })? as i32;
             scratch.ints.push(Some(idx));
+            scratch.last_filter_ids.push(idx);
             if e == line.filter.len() {
                 break;
             }
             s = e + 1;
         }
+        scratch.last_filter.clear();
+        scratch.last_filter.extend_from_slice(line.filter);
+        write_typed_ints(&mut scratch.shared, &scratch.ints);
     }
-    write_typed_ints(&mut scratch.shared, &scratch.ints);
 
-    // INFO
+    // INFO (position-matched schema cache avoids per-record FxHashMap lookups)
     let mut n_info: u16 = 0;
     if line.info != b"." && !line.info.is_empty() {
         let mut s = 0usize;
+        let mut info_pos_idx = 0usize;
         while s < line.info.len() {
             let e = memchr::memchr(b';', &line.info[s..])
                 .map(|r| s + r)
                 .unwrap_or(line.info.len());
             let entry = &line.info[s..e];
             if !entry.is_empty() {
-                let (key_b, val_opt) = match memchr::memchr(b'=', entry) {
+                let (key_b, val_opt) = match find_byte_short(entry, b'=') {
                     Some(eq) => (&entry[..eq], Some(&entry[eq + 1..])),
                     None => (entry, None),
                 };
-                let key_str = std::str::from_utf8(key_b).unwrap_or("");
-                let tag_def = header.infos.get(key_str).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("INFO '{}' not defined in header", key_str),
-                    )
-                })?;
-                write_typed_int_scalar(&mut scratch.shared, tag_def.bcf_idx as i32);
-                match (tag_def.ty, val_opt) {
+                let (bcf_idx, tag_ty) = if let Some(slot) = scratch.info_schema.get(info_pos_idx) {
+                    if slot.0.as_slice() == key_b {
+                        (slot.1, slot.2)
+                    } else {
+                        let key_str = std::str::from_utf8(key_b).unwrap_or("");
+                        let tag_def = header.infos.get(key_str).ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("INFO '{}' not defined in header", key_str),
+                            )
+                        })?;
+                        let slot_mut = &mut scratch.info_schema[info_pos_idx];
+                        slot_mut.0.clear();
+                        slot_mut.0.extend_from_slice(key_b);
+                        slot_mut.1 = tag_def.bcf_idx;
+                        slot_mut.2 = tag_def.ty;
+                        (tag_def.bcf_idx, tag_def.ty)
+                    }
+                } else {
+                    let key_str = std::str::from_utf8(key_b).unwrap_or("");
+                    let tag_def = header.infos.get(key_str).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("INFO '{}' not defined in header", key_str),
+                        )
+                    })?;
+                    scratch
+                        .info_schema
+                        .push((key_b.to_vec(), tag_def.bcf_idx, tag_def.ty));
+                    (tag_def.bcf_idx, tag_def.ty)
+                };
+                info_pos_idx += 1;
+                write_typed_int_scalar(&mut scratch.shared, bcf_idx as i32);
+                match (tag_ty, val_opt) {
                     (HeaderValType::Flag, _) | (_, None) => {
                         scratch.shared.push(BCF_BT_NULL);
                     }
@@ -319,7 +413,7 @@ pub fn encode_vcf_line_to_bcf(
                         scratch.ints.clear();
                         let mut vs = 0usize;
                         loop {
-                            let ve = memchr::memchr(b',', &vb[vs..])
+                            let ve = find_byte_short(&vb[vs..], b',')
                                 .map(|r| vs + r)
                                 .unwrap_or(vb.len());
                             let tok = &vb[vs..ve];
@@ -339,7 +433,7 @@ pub fn encode_vcf_line_to_bcf(
                         scratch.floats.clear();
                         let mut vs = 0usize;
                         loop {
-                            let ve = memchr::memchr(b',', &vb[vs..])
+                            let ve = find_byte_short(&vb[vs..], b',')
                                 .map(|r| vs + r)
                                 .unwrap_or(vb.len());
                             let tok = &vb[vs..ve];
@@ -397,40 +491,39 @@ pub fn encode_vcf_line_to_bcf(
             let n_fmt_u = scratch.fmt_keys.len();
             n_fmt = n_fmt_u as u8;
 
-            // Single-pass tab + colon split across all samples into flat `sample_fields[s * n_fmt + f]`!
+            // Single-pass inline tab + colon split across all samples into flat `sample_fields[s * n_fmt + f]`!
             scratch.sample_fields.clear();
+            let sbytes = samples_raw;
+            let slen = sbytes.len();
             let mut s_count = 0usize;
             let mut ss = 0usize;
-            while ss <= samples_raw.len() {
-                let se = memchr::memchr(b'\t', &samples_raw[ss..])
-                    .map(|r| ss + r)
-                    .unwrap_or(samples_raw.len());
-                // Split col `ss..se` by `:` once into n_fmt_u slots
+            while ss <= slen {
+                let mut se = ss;
+                while se < slen && sbytes[se] != b'\t' {
+                    se += 1;
+                }
                 let mut p = ss;
                 for fi in 0..n_fmt_u {
                     if p > se {
                         scratch.sample_fields.push((se, se));
                     } else if fi + 1 == n_fmt_u {
-                        let ce = memchr::memchr(b':', &samples_raw[p..se])
-                            .map(|r| p + r)
-                            .unwrap_or(se);
+                        let mut ce = p;
+                        while ce < se && sbytes[ce] != b':' {
+                            ce += 1;
+                        }
                         scratch.sample_fields.push((p, ce));
                         p = se + 1;
                     } else {
-                        match memchr::memchr(b':', &samples_raw[p..se]) {
-                            Some(rel) => {
-                                scratch.sample_fields.push((p, p + rel));
-                                p += rel + 1;
-                            }
-                            None => {
-                                scratch.sample_fields.push((p, se));
-                                p = se + 1;
-                            }
+                        let mut ce = p;
+                        while ce < se && sbytes[ce] != b':' {
+                            ce += 1;
                         }
+                        scratch.sample_fields.push((p, ce));
+                        p = if ce < se { ce + 1 } else { se + 1 };
                     }
                 }
                 s_count += 1;
-                if se == samples_raw.len() {
+                if se == slen {
                     break;
                 }
                 ss = se + 1;
@@ -554,20 +647,25 @@ pub fn encode_vcf_line_to_bcf(
                             for si in 0..n_sample {
                                 let (fb, fe) = scratch.sample_fields[si * n_fmt_u + f_idx];
                                 let sub = &samples_raw[fb..fe];
-                                if sub == b"." || sub.is_empty() {
-                                    scratch.fmt_ints.push(BCF_INT32_MISSING);
-                                } else if memchr::memchr(b',', sub).is_none() {
-                                    let v = parse_i64_fast(sub).unwrap_or(0) as i32;
-                                    if v < min_v {
-                                        min_v = v;
+                                match parse_i32_scalar_or_comma(sub) {
+                                    Ok(v) => {
+                                        if v != BCF_INT32_MISSING {
+                                            if v < min_v {
+                                                min_v = v;
+                                            }
+                                            if v > max_v {
+                                                max_v = v;
+                                            }
+                                        }
+                                        scratch.fmt_ints.push(v);
                                     }
-                                    if v > max_v {
-                                        max_v = v;
+                                    Err(true) => {
+                                        has_multi = true;
+                                        break;
                                     }
-                                    scratch.fmt_ints.push(v);
-                                } else {
-                                    has_multi = true;
-                                    break;
+                                    Err(false) => {
+                                        scratch.fmt_ints.push(0);
+                                    }
                                 }
                             }
                             if !has_multi {
@@ -904,28 +1002,64 @@ pub fn peek_bcf_record_coords(buf: &[u8]) -> Option<(i32, i32, i32, usize)> {
     Some((chrom, pos0, rlen, total))
 }
 
-/// Format an `f32` matching htslib/bcftools `%g` style (`50`, `35.5`, `0.25`, etc.).
+/// Reusable scratch workspace for BCF v2.2 decoding (eliminates per-record heap allocations).
+pub struct BcfDecodeScratch {
+    pub fmt_fields: Vec<(bool, u8, usize, usize)>,
+    pub gt_bcf_id: Option<usize>,
+    pub ibuf: itoa::Buffer,
+    pub rbuf: ryu::Buffer,
+}
+
+impl BcfDecodeScratch {
+    pub fn new(header: &VcfHeader) -> Self {
+        Self {
+            fmt_fields: Vec::with_capacity(16),
+            gt_bcf_id: header.id_to_idx.get("GT").map(|&v| v as usize),
+            ibuf: itoa::Buffer::new(),
+            rbuf: ryu::Buffer::new(),
+        }
+    }
+}
+
+#[inline(always)]
+fn push_u32_fast(val: u32, ibuf: &mut itoa::Buffer, out: &mut Vec<u8>) {
+    if val < 10 {
+        out.push(b'0' + val as u8);
+    } else if val < 100 {
+        let q = (val / 10) as u8;
+        let r = (val % 10) as u8;
+        out.extend_from_slice(&[b'0' + q, b'0' + r]);
+    } else {
+        out.extend_from_slice(ibuf.format(val).as_bytes());
+    }
+}
+
+#[inline(always)]
+fn push_i32_fast(val: i32, ibuf: &mut itoa::Buffer, out: &mut Vec<u8>) {
+    if (0..100).contains(&val) {
+        push_u32_fast(val as u32, ibuf, out);
+    } else {
+        out.extend_from_slice(ibuf.format(val).as_bytes());
+    }
+}
+
+/// Format an `f32` matching htslib/bcftools `%g` style (`50`, `35.5`, `0.25`, etc.) using reusable buffers.
 #[inline]
-pub fn format_bcf_float(f: f32, out: &mut Vec<u8>) {
+pub fn format_bcf_float_buf(f: f32, ibuf: &mut itoa::Buffer, rbuf: &mut ryu::Buffer, out: &mut Vec<u8>) {
     use std::io::Write;
     if f.is_nan() {
         out.push(b'.');
         return;
     }
-    // Check exact integer value in common range
     if f.fract() == 0.0 && f.abs() < 1e7 {
-        let mut ibuf = itoa::Buffer::new();
         out.extend_from_slice(ibuf.format(f as i64).as_bytes());
         return;
     }
-    // Use 6-significant-digit %g-style formatting matching htslib
     let abs = f.abs();
     if abs != 0.0 && !(1e-4..1e6).contains(&abs) {
         let _ = write!(out, "{:.5e}", f);
     } else {
-        let mut rbuf = ryu::Buffer::new();
         let s = rbuf.format(f);
-        // Strip trailing ".0"
         if let Some(stripped) = s.strip_suffix(".0") {
             out.extend_from_slice(stripped.as_bytes());
         } else {
@@ -934,11 +1068,21 @@ pub fn format_bcf_float(f: f32, out: &mut Vec<u8>) {
     }
 }
 
-/// Decode a single BCF v2.2 record (`shared` + `indiv`) directly into a VCF text line (without `\n`).
-pub fn decode_bcf_record_to_vcf(
+/// Format an `f32` matching htslib/bcftools `%g` style (`50`, `35.5`, `0.25`, etc.).
+#[inline]
+pub fn format_bcf_float(f: f32, out: &mut Vec<u8>) {
+    let mut ibuf = itoa::Buffer::new();
+    let mut rbuf = ryu::Buffer::new();
+    format_bcf_float_buf(f, &mut ibuf, &mut rbuf, out);
+}
+
+/// Decode a single BCF v2.2 record (`shared` + `indiv`) directly into a VCF text line (without `\n`),
+/// reusing `scratch` to avoid per-record heap allocations and specializing common INT/GT layouts.
+pub fn decode_bcf_record_to_vcf_with_scratch(
     shared: &[u8],
     indiv: &[u8],
     header: &VcfHeader,
+    scratch: &mut BcfDecodeScratch,
     out: &mut Vec<u8>,
 ) -> io::Result<()> {
     if shared.len() < 24 {
@@ -969,7 +1113,9 @@ pub fn decode_bcf_record_to_vcf(
             )
         })?;
 
-    let mut ibuf = itoa::Buffer::new();
+    let ibuf = &mut scratch.ibuf;
+    let rbuf = &mut scratch.rbuf;
+
     // CHROM \t POS \t
     out.extend_from_slice(chrom_name);
     out.push(b'\t');
@@ -1026,7 +1172,7 @@ pub fn decode_bcf_record_to_vcf(
     if bcf_float_is_missing(qual_bits) {
         out.push(b'.');
     } else {
-        format_bcf_float(f32::from_bits(qual_bits), out);
+        format_bcf_float_buf(f32::from_bits(qual_bits), ibuf, rbuf, out);
     }
     out.push(b'\t');
 
@@ -1105,7 +1251,7 @@ pub fn decode_bcf_record_to_vcf(
                         if is_miss {
                             out.push(b'.');
                         } else {
-                            out.extend_from_slice(ibuf.format(val).as_bytes());
+                            push_i32_fast(val, ibuf, out);
                         }
                     }
                 }
@@ -1135,7 +1281,7 @@ pub fn decode_bcf_record_to_vcf(
                         if bcf_float_is_missing(bits) {
                             out.push(b'.');
                         } else {
-                            format_bcf_float(f32::from_bits(bits), out);
+                            format_bcf_float_buf(f32::from_bits(bits), ibuf, rbuf, out);
                         }
                     }
                 }
@@ -1149,9 +1295,10 @@ pub fn decode_bcf_record_to_vcf(
         }
     }
 
-    // FORMAT & Samples
+    // FORMAT & Samples (reusing scratch.fmt_fields with zero per-record allocation)
     if n_sample > 0 && n_fmt > 0 {
-        let mut fmt_fields: Vec<(bool, u8, usize, usize)> = Vec::with_capacity(n_fmt);
+        let fmt_fields = &mut scratch.fmt_fields;
+        fmt_fields.clear();
         let mut ipos = 0usize;
         out.push(b'\t');
         for fi in 0..n_fmt {
@@ -1174,7 +1321,8 @@ pub fn decode_bcf_record_to_vcf(
                     "truncated BCF FORMAT data",
                 ));
             }
-            fmt_fields.push((key_name == "GT", vty, vlen, ipos));
+            let is_gt = scratch.gt_bcf_id == Some(key_id);
+            fmt_fields.push((is_gt, vty, vlen, ipos));
             ipos += total_bytes;
         }
 
@@ -1184,9 +1332,37 @@ pub fn decode_bcf_record_to_vcf(
                 if fi > 0 {
                     out.push(b':');
                 }
-                let elem_sz = bcf_type_size(vty);
-                let mut fpos = base_off + si * vlen * elem_sz;
                 if is_gt {
+                    if vty == BCF_BT_INT8 && vlen == 2 {
+                        let off = base_off + si * 2;
+                        let c0 = indiv[off] as i8;
+                        let c1 = indiv[off + 1] as i8;
+                        if c0 != BCF_INT8_VECTOR_END && c1 != BCF_INT8_VECTOR_END {
+                            let sep = if (c1 & 1) != 0 { b'|' } else { b'/' };
+                            let a0 = c0 >> 1;
+                            let a1 = c1 >> 1;
+                            let ch0 = if c0 == BCF_INT8_MISSING || a0 == 0 {
+                                Some(b'.')
+                            } else if (1..=10).contains(&a0) {
+                                Some(b'0' + (a0 - 1) as u8)
+                            } else {
+                                None
+                            };
+                            let ch1 = if c1 == BCF_INT8_MISSING || a1 == 0 {
+                                Some(b'.')
+                            } else if (1..=10).contains(&a1) {
+                                Some(b'0' + (a1 - 1) as u8)
+                            } else {
+                                None
+                            };
+                            if let (Some(b0), Some(b1)) = (ch0, ch1) {
+                                out.extend_from_slice(&[b0, sep, b1]);
+                                continue;
+                            }
+                        }
+                    }
+                    let elem_sz = bcf_type_size(vty);
+                    let mut fpos = base_off + si * vlen * elem_sz;
                     let mut printed = false;
                     for p in 0..vlen {
                         let (code, is_miss, is_end) = read_raw_int_checked(indiv, &mut fpos, vty)?;
@@ -1200,7 +1376,7 @@ pub fn decode_bcf_record_to_vcf(
                             out.push(b'.');
                         } else {
                             let allele = (code >> 1) - 1;
-                            out.extend_from_slice(ibuf.format(allele).as_bytes());
+                            push_i32_fast(allele, ibuf, out);
                         }
                         printed = true;
                     }
@@ -1209,9 +1385,55 @@ pub fn decode_bcf_record_to_vcf(
                     }
                 } else {
                     match vty {
+                        BCF_BT_INT8 if vlen == 1 => {
+                            let v = indiv[base_off + si] as i8;
+                            if v == BCF_INT8_MISSING || v == BCF_INT8_VECTOR_END {
+                                out.push(b'.');
+                            } else {
+                                push_i32_fast(v as i32, ibuf, out);
+                            }
+                        }
+                        BCF_BT_INT16 if vlen == 1 => {
+                            let fpos = base_off + si * 2;
+                            let v = i16::from_le_bytes([indiv[fpos], indiv[fpos + 1]]);
+                            if v == BCF_INT16_MISSING || v == BCF_INT16_VECTOR_END {
+                                out.push(b'.');
+                            } else {
+                                push_i32_fast(v as i32, ibuf, out);
+                            }
+                        }
+                        BCF_BT_INT32 if vlen == 1 => {
+                            let fpos = base_off + si * 4;
+                            let v = i32::from_le_bytes([
+                                indiv[fpos],
+                                indiv[fpos + 1],
+                                indiv[fpos + 2],
+                                indiv[fpos + 3],
+                            ]);
+                            if v == BCF_INT32_MISSING || v == BCF_INT32_VECTOR_END {
+                                out.push(b'.');
+                            } else {
+                                push_i32_fast(v, ibuf, out);
+                            }
+                        }
+                        BCF_BT_FLOAT if vlen == 1 => {
+                            let fpos = base_off + si * 4;
+                            let bits = u32::from_le_bytes([
+                                indiv[fpos],
+                                indiv[fpos + 1],
+                                indiv[fpos + 2],
+                                indiv[fpos + 3],
+                            ]);
+                            if bcf_float_is_missing(bits) || bcf_float_is_vector_end(bits) {
+                                out.push(b'.');
+                            } else {
+                                format_bcf_float_buf(f32::from_bits(bits), ibuf, rbuf, out);
+                            }
+                        }
                         BCF_BT_CHAR => {
+                            let fpos = base_off + si * vlen;
                             let raw = &indiv[fpos..fpos + vlen];
-                            let s = match memchr::memchr(0, raw) {
+                            let s = match find_byte_short(raw, 0) {
                                 Some(z) => &raw[..z],
                                 None => raw,
                             };
@@ -1222,6 +1444,8 @@ pub fn decode_bcf_record_to_vcf(
                             }
                         }
                         BCF_BT_INT8 | BCF_BT_INT16 | BCF_BT_INT32 => {
+                            let elem_sz = bcf_type_size(vty);
+                            let mut fpos = base_off + si * vlen * elem_sz;
                             let mut first = true;
                             for _ in 0..vlen {
                                 let (val, is_miss, is_end) =
@@ -1236,7 +1460,7 @@ pub fn decode_bcf_record_to_vcf(
                                 if is_miss {
                                     out.push(b'.');
                                 } else {
-                                    out.extend_from_slice(ibuf.format(val).as_bytes());
+                                    push_i32_fast(val, ibuf, out);
                                 }
                             }
                             if first {
@@ -1244,6 +1468,7 @@ pub fn decode_bcf_record_to_vcf(
                             }
                         }
                         BCF_BT_FLOAT => {
+                            let mut fpos = base_off + si * vlen * 4;
                             let mut first = true;
                             for _ in 0..vlen {
                                 let bits = u32::from_le_bytes([
@@ -1263,7 +1488,7 @@ pub fn decode_bcf_record_to_vcf(
                                 if bcf_float_is_missing(bits) {
                                     out.push(b'.');
                                 } else {
-                                    format_bcf_float(f32::from_bits(bits), out);
+                                    format_bcf_float_buf(f32::from_bits(bits), ibuf, rbuf, out);
                                 }
                             }
                             if first {
@@ -1278,6 +1503,17 @@ pub fn decode_bcf_record_to_vcf(
     }
 
     Ok(())
+}
+
+/// Decode a single BCF v2.2 record (`shared` + `indiv`) directly into a VCF text line (without `\n`).
+pub fn decode_bcf_record_to_vcf(
+    shared: &[u8],
+    indiv: &[u8],
+    header: &VcfHeader,
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    let mut scratch = BcfDecodeScratch::new(header);
+    decode_bcf_record_to_vcf_with_scratch(shared, indiv, header, &mut scratch, out)
 }
 
 #[inline]

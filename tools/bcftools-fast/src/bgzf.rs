@@ -239,60 +239,69 @@ pub fn decompress_bgzf_into(block: &[u8], meta: BgzfBlockMeta, dst: &mut [u8]) -
     Ok(())
 }
 
-pub fn compress_bgzf_block(data: &[u8], level: u32) -> io::Result<Vec<u8>> {
+pub fn compress_bgzf_block_into(data: &[u8], level: u32, dst: &mut Vec<u8>) -> io::Result<usize> {
     debug_assert!(data.len() <= BGZF_BLOCK_SIZE);
     let crc = crc32fast::hash(data);
     let isize_u32 = data.len() as u32;
 
     if level == 0 {
-        return Ok(encode_stored_bgzf_block(data, crc, isize_u32));
+        return Ok(encode_stored_bgzf_block_into(data, crc, isize_u32, dst));
     }
 
-    TL_COMP_BUF.with(|buf_cell| {
-        let mut scratch = buf_cell.borrow_mut();
-        let compressed_len = TL_COMPRESS.with(|cell| -> io::Result<Option<usize>> {
-            let mut guard = cell.borrow_mut();
-            if guard.0 != level {
-                *guard = (level, Compress::new(Compression::new(level), false));
-            } else {
-                guard.1.reset();
-            }
-            let comp = &mut guard.1;
-            let max_payload = BGZF_MAX_BLOCK_SIZE - 26;
-            let dst = &mut scratch[18..18 + max_payload];
-            let st = comp.compress(data, dst, FlushCompress::Finish).map_err(|e| {
-                io::Error::other(format!("BGZF deflate error: {}", e))
-            })?;
-            if st == Status::StreamEnd && comp.total_in() as usize == data.len() {
-                Ok(Some(comp.total_out() as usize))
-            } else {
-                Ok(None)
-            }
+    let max_payload = BGZF_MAX_BLOCK_SIZE - 26;
+    if dst.len() < BGZF_MAX_BLOCK_SIZE {
+        dst.resize(BGZF_MAX_BLOCK_SIZE, 0);
+    }
+    let compressed_len = TL_COMPRESS.with(|cell| -> io::Result<Option<usize>> {
+        let mut guard = cell.borrow_mut();
+        if guard.0 != level {
+            *guard = (level, Compress::new(Compression::new(level), false));
+        } else {
+            guard.1.reset();
+        }
+        let comp = &mut guard.1;
+        let out_slice = &mut dst[18..18 + max_payload];
+        let st = comp.compress(data, out_slice, FlushCompress::Finish).map_err(|e| {
+            io::Error::other(format!("BGZF deflate error: {}", e))
         })?;
+        if st == Status::StreamEnd && comp.total_in() as usize == data.len() {
+            Ok(Some(comp.total_out() as usize))
+        } else {
+            Ok(None)
+        }
+    })?;
 
-        let clen = match compressed_len {
-            Some(n) if 18 + n + 8 <= BGZF_MAX_BLOCK_SIZE => n,
-            _ => return Ok(encode_stored_bgzf_block(data, crc, isize_u32)),
-        };
+    let clen = match compressed_len {
+        Some(n) if 18 + n + 8 <= BGZF_MAX_BLOCK_SIZE => n,
+        _ => return Ok(encode_stored_bgzf_block_into(data, crc, isize_u32, dst)),
+    };
 
-        let total_size = 18 + clen + 8;
-        write_bgzf_header_and_trailer(&mut scratch, total_size, crc, isize_u32);
-        Ok(scratch[..total_size].to_vec())
-    })
+    let total_size = 18 + clen + 8;
+    write_bgzf_header_and_trailer(dst, total_size, crc, isize_u32);
+    Ok(total_size)
 }
 
-fn encode_stored_bgzf_block(data: &[u8], crc: u32, isize_u32: u32) -> Vec<u8> {
+pub fn compress_bgzf_block(data: &[u8], level: u32) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let n = compress_bgzf_block_into(data, level, &mut out)?;
+    out.truncate(n);
+    Ok(out)
+}
+
+fn encode_stored_bgzf_block_into(data: &[u8], crc: u32, isize_u32: u32, out: &mut Vec<u8>) -> usize {
     let len = data.len() as u16;
     let nlen = !len;
     let clen = 5 + data.len();
     let total_size = 18 + clen + 8;
-    let mut out = vec![0u8; total_size];
+    if out.len() < total_size {
+        out.resize(total_size, 0);
+    }
     out[18] = 0x01;
     out[19..21].copy_from_slice(&len.to_le_bytes());
     out[21..23].copy_from_slice(&nlen.to_le_bytes());
     out[23..23 + data.len()].copy_from_slice(data);
-    write_bgzf_header_and_trailer(&mut out, total_size, crc, isize_u32);
-    out
+    write_bgzf_header_and_trailer(out, total_size, crc, isize_u32);
+    total_size
 }
 
 #[inline]
@@ -821,6 +830,7 @@ pub struct BgzfWriter<W: Write> {
     threads: usize,
     stage: Vec<u8>,
     stage_limit: usize,
+    comp_bufs: Vec<Vec<u8>>,
     finished: bool,
 }
 
@@ -838,6 +848,7 @@ impl<W: Write> BgzfWriter<W> {
             threads,
             stage: Vec::with_capacity(stage_limit + BGZF_BLOCK_SIZE),
             stage_limit,
+            comp_bufs: Vec::new(),
             finished: false,
         }
     }
@@ -861,6 +872,7 @@ impl<W: Write> BgzfWriter<W> {
             &self.stage[..full_len],
             self.level,
             self.threads,
+            &mut self.comp_bufs,
         )?;
         let rem = self.stage.len() - full_len;
         if rem > 0 {
@@ -873,7 +885,13 @@ impl<W: Write> BgzfWriter<W> {
     /// Flush all buffered bytes as BGZF blocks (does NOT write EOF block).
     pub fn flush_blocks(&mut self) -> io::Result<()> {
         if !self.stage.is_empty() {
-            compress_and_write_slice_to(&mut self.inner, &self.stage, self.level, self.threads)?;
+            compress_and_write_slice_to(
+                &mut self.inner,
+                &self.stage,
+                self.level,
+                self.threads,
+                &mut self.comp_bufs,
+            )?;
             self.stage.clear();
         }
         Ok(())
@@ -913,23 +931,29 @@ fn compress_and_write_slice_to<W: Write>(
     data: &[u8],
     level: u32,
     threads: usize,
+    comp_bufs: &mut Vec<Vec<u8>>,
 ) -> io::Result<()> {
     if data.is_empty() {
         return Ok(());
     }
     let n_blocks = data.len().div_ceil(BGZF_BLOCK_SIZE);
+    if comp_bufs.len() < n_blocks {
+        comp_bufs.resize_with(n_blocks, Vec::new);
+    }
     if threads > 1 && n_blocks > 1 {
-        let compressed: io::Result<Vec<Vec<u8>>> = data
-            .par_chunks(BGZF_BLOCK_SIZE)
-            .map(|chunk| compress_bgzf_block(chunk, level))
+        let lens: io::Result<Vec<usize>> = comp_bufs[..n_blocks]
+            .par_iter_mut()
+            .zip(data.par_chunks(BGZF_BLOCK_SIZE))
+            .map(|(dst, chunk)| compress_bgzf_block_into(chunk, level, dst))
             .collect();
-        for blk in compressed? {
-            inner.write_all(&blk)?;
+        for (blk, len) in comp_bufs[..n_blocks].iter().zip(lens?) {
+            inner.write_all(&blk[..len])?;
         }
     } else {
+        let dst = &mut comp_bufs[0];
         for chunk in data.chunks(BGZF_BLOCK_SIZE) {
-            let blk = compress_bgzf_block(chunk, level)?;
-            inner.write_all(&blk)?;
+            let len = compress_bgzf_block_into(chunk, level, dst)?;
+            inner.write_all(&dst[..len])?;
         }
     }
     Ok(())

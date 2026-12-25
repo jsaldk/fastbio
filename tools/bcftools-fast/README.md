@@ -1,6 +1,6 @@
 # bcftools-fast
 
-Clean-room, zero-dependency pure-Rust + SIMD + parallel `zlib-rs` BGZF drop-in replacement for **bcftools 1.13** with exact output parity and 100% bidirectional RFC 1952 BGZF, BCF v2.2, CSI v1, and TBI v1 interoperability. Current release: **v0.2.0**.
+Clean-room, zero-dependency pure-Rust + SIMD + parallel `zlib-rs` BGZF drop-in replacement for **bcftools 1.13** with exact output parity and 100% bidirectional RFC 1952 BGZF, BCF v2.2, CSI v1, and TBI v1 interoperability. Current release: **v0.3.0**.
 
 - **Original Tool:** [bcftools 1.13](https://github.com/samtools/bcftools) (MIT/Expat License)
 - **Original Authors:** Petr Danecek, James K. Bonfield, Jennifer Liddle, John Marshall, Valeriu Ohan, Martin O. Pollard, Andrew Whitwham, Thomas Keane, Shane A. McCarthy, Robert M. Davies, and Heng Li
@@ -30,6 +30,40 @@ Clean-room, zero-dependency pure-Rust + SIMD + parallel `zlib-rs` BGZF drop-in r
 | `isec` | Multi-file intersection/complement, `-p <dir>` (`README.txt`, `sites.txt`, `0000.vcf`..), `-n =\|+\|-\|~`, `-C`, `-c none\|snps\|indels\|both\|all\|some`, `-w`, `-f`, `-i`/`-e`, `-r`/`-R`, `-t`/`-T`, `-O v\|z\|b\|u`, `-o`, `--no-version`, `--threads` |
 | `reheader` | `-h <header.txt>`, `-s <samples.txt>` (1-col positional or 2-col `old new`), `-f <ref.fai>`, `-o`, zero-recompression BGZF body copy |
 | Global | `--version`, `--version-only`, `--info`, `--help` |
+
+## What's New in v0.3.0
+
+- **Zero-allocation BCF v2.2 decoder with specialized scalar & diploid GT fast paths:** `BcfDecodeScratch` reuses the per-record `FORMAT` descriptor table and number formatters across all records in a batch, hoists type dispatch out of the inner sample loop, and writes diploid `INT8` genotypes and `0..=99` scalar integers directly without per-sample bounds or `itoa` overhead (**2.04x faster** `view` BCF→VCF at 1t, `0.920s → 0.450s`, **1.50x faster** at 8t, `0.210s → 0.140s`; now **1.76x faster** than stock `bcftools 1.13` single-threaded).
+- **Cached BCF v2.2 encoder & single-pass inline sample scanning:** `BcfEncodeScratch` caches contig IDs, `FILTER` IDs, and position-matched `INFO` key schemas across consecutive records, replaces per-sample `memchr` calls with inline byte scanning (`find_byte_short`) for short sample columns, and combines integer parsing with comma detection (**1.11x faster** `view -O b` VCF→BCF at 1t, `2.240s → 2.020s`).
+- **Reusable BGZF writer compression buffers:** `BgzfWriter` reuses persistent 64 KiB output slots across parallel `rayon` flushes instead of allocating and zero-filling a fresh `Vec<u8>` per block (**1.24x faster** `view -O z` at 16t, `1.150s → 0.930s`, **1.17x faster** `concat -a -D` at 16t, `1.110s → 0.950s`).
+- **Inline short-field byte scan in `stats -s -`:** `find_byte_short` accelerates the `GT:DP` sample loop (**1.18x faster** at 1t, `0.800s → 0.680s`).
+
+### v0.2.0 → v0.3.0 Interleaved A/B Benchmark (500k × 20, median of 3 runs, AMD EPYC 7452 AVX2)
+
+```text
+Workload       |  T |  v0.2.0 |  v0.3.0 |    Spd | RSS 0.2->0.3 | Parity
+---------------+----+---------+---------+--------+--------------+-------------
+view_bcf_vcf   |  1 |  0.920s |  0.450s |  2.04x |    8M ->  9M | EXACT 0B MD5
+view_bcf_vcf   |  8 |  0.210s |  0.140s |  1.50x |   20M -> 20M | EXACT 0B MD5
+view_bcf_vcf   | 16 |  0.180s |  0.150s |  1.20x |   31M -> 31M | EXACT 0B MD5
+view_vcf_gz    |  1 |  3.860s |  3.630s |  1.06x |    8M ->  8M | EXACT 0B MD5
+view_vcf_gz    |  8 |  1.160s |  1.040s |  1.12x |   24M -> 33M | EXACT 0B MD5
+view_vcf_gz    | 16 |  1.150s |  0.930s |  1.24x |   36M -> 49M | EXACT 0B MD5
+view_vcf_bcf   |  1 |  2.240s |  2.020s |  1.11x |    8M ->  8M | EXACT 0B MD5
+view_vcf_bcf   |  8 |  0.500s |  0.480s |  1.04x |   28M -> 36M | EXACT 0B MD5
+view_vcf_bcf   | 16 |  0.420s |  0.410s |  1.02x |   31M -> 47M | EXACT 0B MD5
+view_flt_gz    |  8 |  0.630s |  0.450s |  1.40x |   30M -> 35M | EXACT 0B MD5
+stats_s        |  1 |  0.800s |  0.680s |  1.18x |    6M ->  6M | EXACT 0B MD5
+stats_s        |  8 |  0.200s |  0.190s |  1.05x |   14M -> 14M | EXACT 0B MD5
+filter_gz      |  8 |  1.110s |  1.040s |  1.07x |   28M -> 36M | EXACT 0B MD5
+filter_gz      | 16 |  0.900s |  0.860s |  1.05x |   50M -> 60M | EXACT 0B MD5
+concat_gz      |  1 |  4.210s |  4.020s |  1.05x |   15M -> 14M | EXACT 0B MD5
+concat_gz      |  8 |  1.280s |  1.230s |  1.04x |   40M -> 46M | EXACT 0B MD5
+concat_gz      | 16 |  1.110s |  0.950s |  1.17x |   64M -> 78M | EXACT 0B MD5
+index_csi      | 16 |  0.150s |  0.130s |  1.15x |   22M -> 22M | EXACT 0B MD5
+```
+
+Note: `v0.2.0` vs `v0.3.0` output is byte-for-byte identical (0B MD5 mismatch across both plain and BGZF/BCF outputs, `1t == 8t == 16t`). Persistent 64 KiB compression buffer slots in `BgzfWriter` add ~10–15 MB peak RSS on 16-thread gzip-output workloads in exchange for eliminating per-block heap allocations and zero-fills.
 
 ## What's New in v0.2.0
 

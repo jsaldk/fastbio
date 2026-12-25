@@ -15,8 +15,8 @@ use crate::expr::FilterExpr;
 use crate::io::VariantReader;
 use crate::region::RegionSet;
 use crate::simd::{
-    colon_subfield, format_field_index, info_field_lookup, parse_f64_fast, parse_gt_diploid_fast,
-    parse_i64_fast,
+    colon_subfield, find_byte_short, format_field_index, info_field_lookup, parse_f64_fast,
+    parse_gt_diploid_fast, parse_i64_fast,
 };
 use crate::vcf::{
     classify_allele, is_transition, sub_type_index, VcfLineView, SUB_TYPE_NAMES, VTYPE_INDEL,
@@ -637,7 +637,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
                             let mut ss = 0usize;
                             let mut si = 0usize;
                             while ss <= sraw.len() && si < n_hdr_samples {
-                                let se = memchr::memchr(b'\t', &sraw[ss..])
+                                let se = find_byte_short(&sraw[ss..], b'\t')
                                     .map(|r| ss + r)
                                     .unwrap_or(sraw.len());
                                 let scol = &sraw[ss..se];
@@ -645,10 +645,10 @@ pub fn run(args: &[String]) -> io::Result<()> {
 
                                 // Single-pass GT + DP extraction for the 99% `GT:DP:...` layout
                                 let (gt_slice, dp_slice) = if fast_gt0_dp1 {
-                                    match memchr::memchr(b':', scol) {
+                                    match find_byte_short(scol, b':') {
                                         Some(c1) => {
                                             let rem = &scol[c1 + 1..];
-                                            let dp_s = match memchr::memchr(b':', rem) {
+                                            let dp_s = match find_byte_short(rem, b':') {
                                                 Some(c2) => &rem[..c2],
                                                 None => rem,
                                             };
