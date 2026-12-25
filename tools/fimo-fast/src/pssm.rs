@@ -267,7 +267,7 @@ pub fn calc_u8_thresh(min_score: i32, u8_div: u32) -> u8 {
     if min_score == i32::MAX {
         return 255;
     }
-    let t = (min_score as u64 + u8_div as u64 - 1) / u8_div as u64;
+    let t = (min_score as u64).div_ceil(u8_div as u64);
     t.min(255) as u8
 }
 
@@ -304,7 +304,7 @@ fn build_u8_luts(
     loop {
         let mut sum_u8 = 0u32;
         for &mx in &col_max {
-            sum_u8 += (mx + div - 1) / div;
+            sum_u8 += mx.div_ceil(div);
         }
         if sum_u8 <= 254 {
             break;
@@ -314,7 +314,7 @@ fn build_u8_luts(
 
     let ceil_div = |val: i16| -> u8 {
         let v = val.max(0) as u32;
-        (((v + div - 1) / div).min(254)) as u8
+        (v.div_ceil(div).min(254)) as u8
     };
 
     match alpha {
@@ -396,10 +396,17 @@ pub fn combined_pvalue_product(seq_pvalues: &[f64]) -> f64 {
 
     // Compute log terms: t_k = -x + k * ln(x) - ln(k!)
     let ln_x = x.ln();
-    let mut log_terms = Vec::with_capacity(m);
+    let mut stack_terms = [0.0f64; 64];
+    let mut heap_terms: Vec<f64>;
+    let log_terms: &mut [f64] = if m <= stack_terms.len() {
+        &mut stack_terms[..m]
+    } else {
+        heap_terms = vec![0.0f64; m];
+        &mut heap_terms[..]
+    };
     let mut log_fact = 0.0f64;
     let mut max_lt = f64::NEG_INFINITY;
-    for k in 0..m {
+    for (k, slot) in log_terms.iter_mut().enumerate() {
         if k > 0 {
             log_fact += (k as f64).ln();
         }
@@ -407,7 +414,7 @@ pub fn combined_pvalue_product(seq_pvalues: &[f64]) -> f64 {
         if lt > max_lt {
             max_lt = lt;
         }
-        log_terms.push(lt);
+        *slot = lt;
     }
     let sum_exp: f64 = log_terms.iter().map(|&lt| (lt - max_lt).exp()).sum();
     let log_q = max_lt + sum_exp.ln();

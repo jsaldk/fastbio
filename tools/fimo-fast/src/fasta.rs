@@ -96,6 +96,49 @@ pub fn parse_fasta_file(
     parse_fasta_bytes(&bytes, path, alpha, parse_coords)
 }
 
+const fn build_upper_lut() -> [u8; 256] {
+    let mut lut = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        let b = i as u8;
+        lut[i] = if b >= b'a' && b <= b'z' { b - 32 } else { b };
+        i += 1;
+    }
+    lut
+}
+
+const fn build_dna_lut() -> [u8; 256] {
+    let mut lut = [4u8; 256];
+    lut[b'A' as usize] = 0;
+    lut[b'a' as usize] = 0;
+    lut[b'C' as usize] = 1;
+    lut[b'c' as usize] = 1;
+    lut[b'G' as usize] = 2;
+    lut[b'g' as usize] = 2;
+    lut[b'T' as usize] = 3;
+    lut[b't' as usize] = 3;
+    lut[b'U' as usize] = 3;
+    lut[b'u' as usize] = 3;
+    lut
+}
+
+const fn build_prot_lut() -> [u8; 256] {
+    let mut lut = [20u8; 256];
+    let letters = b"ACDEFGHIKLMNPQRSTVWY";
+    let mut i = 0;
+    while i < letters.len() {
+        let u = letters[i];
+        lut[u as usize] = i as u8;
+        lut[(u + 32) as usize] = i as u8;
+        i += 1;
+    }
+    lut
+}
+
+const UPPER_LUT: [u8; 256] = build_upper_lut();
+const DNA_ENC_LUT: [u8; 256] = build_dna_lut();
+const PROT_ENC_LUT: [u8; 256] = build_prot_lut();
+
 pub fn parse_fasta_bytes(
     bytes: &[u8],
     label: &str,
@@ -104,6 +147,10 @@ pub fn parse_fasta_bytes(
 ) -> Result<Vec<Sequence>, String> {
     let mut seqs: Vec<Sequence> = Vec::new();
     let ambig = alpha.len() as u8;
+    let enc_lut = match alpha {
+        Alphabet::Dna => &DNA_ENC_LUT,
+        Alphabet::Protein => &PROT_ENC_LUT,
+    };
 
     let mut cur_name: Option<String> = None;
     let mut cur_desc = String::new();
@@ -183,21 +230,42 @@ pub fn parse_fasta_bytes(
                     "malformed FASTA file '{label}': sequence data before '>' header"
                 ));
             }
-            cur_raw.reserve(line.len());
-            cur_enc.reserve(line.len());
-            for &b in line {
-                if b.is_ascii_whitespace() {
-                    continue;
+            if !line.iter().any(|&b| b <= b' ') {
+                let start = cur_raw.len();
+                let n = line.len();
+                cur_raw.resize(start + n, 0);
+                cur_enc.resize(start + n, 0);
+                let raw_dst = &mut cur_raw[start..start + n];
+                let enc_dst = &mut cur_enc[start..start + n];
+                for i in 0..n {
+                    let b = line[i];
+                    let c = enc_lut[b as usize];
+                    raw_dst[i] = UPPER_LUT[b as usize];
+                    enc_dst[i] = c;
+                    if c < ambig {
+                        run_len += 1;
+                    } else if run_len > 0 {
+                        cur_runs.push(run_len);
+                        run_len = 0;
+                    }
                 }
-                let u = b.to_ascii_uppercase();
-                let c = alpha.encode_char(u);
-                cur_raw.push(u);
-                cur_enc.push(c);
-                if c < ambig {
-                    run_len += 1;
-                } else if run_len > 0 {
-                    cur_runs.push(run_len);
-                    run_len = 0;
+            } else {
+                cur_raw.reserve(line.len());
+                cur_enc.reserve(line.len());
+                for &b in line {
+                    if b.is_ascii_whitespace() {
+                        continue;
+                    }
+                    let u = UPPER_LUT[b as usize];
+                    let c = enc_lut[b as usize];
+                    cur_raw.push(u);
+                    cur_enc.push(c);
+                    if c < ambig {
+                        run_len += 1;
+                    } else if run_len > 0 {
+                        cur_runs.push(run_len);
+                        run_len = 0;
+                    }
                 }
             }
         }

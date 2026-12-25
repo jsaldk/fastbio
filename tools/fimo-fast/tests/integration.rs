@@ -228,7 +228,7 @@ fn test_mast_combined_pvalue_and_bh_qvalues() {
 
     // Extreme underflow stress: 40 motifs each with p=1e-15 (product 1e-600 would underflow f64!)
     let extreme = combined_pvalue_product(&[1e-15; 40]);
-    assert!(extreme.is_finite() && extreme >= 0.0 && extreme < 1e-100);
+    assert!(extreme.is_finite() && (0.0..1e-100).contains(&extreme));
 
     // BH q-values monotonicity
     let qs = benjamini_hochberg(&[1e-6, 1e-5, 2e-5, 2e-5], 1000);

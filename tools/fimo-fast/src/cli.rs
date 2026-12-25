@@ -5,7 +5,7 @@ use std::path::Path;
 use crate::cuda::probe_cuda_info;
 use crate::simd::active_isa_name;
 
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = "0.2.0";
 pub const MEME_COMPAT_VERSION: &str = "4.11.3";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -311,7 +311,7 @@ fn parse_fimo_args(args: &[String]) -> Result<CliAction, String> {
                 let f: f64 = v
                     .parse()
                     .map_err(|_| format!("invalid --thresh '{v}'"))?;
-                if !f.is_finite() || f < 0.0 || f > 1.0 {
+                if !f.is_finite() || !(0.0..=1.0).contains(&f) {
                     return Err(format!("--thresh must be in [0, 1], got {f}"));
                 }
                 cfg.thresh = f;
@@ -402,15 +402,13 @@ fn parse_fimo_args(args: &[String]) -> Result<CliAction, String> {
             }
             other => {
                 if let Some((flag, val)) = other.split_once('=') {
-                    let mut expanded = vec![flag.to_string(), val.to_string()];
-                    expanded.extend_from_slice(&args[i + 1..]);
                     // Handle --opt=val cleanly by dispatching known value flags
                     match flag {
                         "--thresh" => {
                             let f: f64 = val
                                 .parse()
                                 .map_err(|_| format!("invalid --thresh '{val}'"))?;
-                            if !f.is_finite() || f < 0.0 || f > 1.0 {
+                            if !f.is_finite() || !(0.0..=1.0).contains(&f) {
                                 return Err(format!("--thresh must be in [0, 1], got {f}"));
                             }
                             cfg.thresh = f;
@@ -561,7 +559,7 @@ fn parse_mast_args(args: &[String], full_args: &[String]) -> Result<CliAction, S
             "-mt" => {
                 let v = next_val(args, &mut i, a)?;
                 let f: f64 = v.parse().map_err(|_| format!("invalid -mt '{v}'"))?;
-                if !f.is_finite() || f < 0.0 || f > 1.0 {
+                if !f.is_finite() || !(0.0..=1.0).contains(&f) {
                     return Err(format!("-mt must be in [0, 1], got {f}"));
                 }
                 cfg.mt_thresh = f;

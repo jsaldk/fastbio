@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use crate::cli::{DeviceMode, FimoConfig, MastConfig, ToolConfig, MEME_COMPAT_VERSION, VERSION};
 use crate::cuda::{CudaBackend, CudaMotifMeta, CudaTile};
-use crate::fasta::{build_protein_split, parse_fasta_file, Sequence};
+use crate::fasta::{parse_fasta_file, Sequence};
 use crate::meme::{
     normalize_bg, parse_background_file, parse_meme_file, Alphabet, MemeFile, Motif,
 };
@@ -21,6 +21,7 @@ use crate::simd::{scan_dna_motif_range, scan_prot_motif_range, RawHit};
 const CPU_CHUNK_POS: usize = 65_536;
 const GPU_TILE_POS: u32 = 512;
 const GPU_BATCH_MAX_BYTES: usize = 64 * 1024 * 1024;
+const OUT_BUF_CAP: usize = 256 * 1024;
 
 pub fn run(cfg: &ToolConfig) -> Result<(), String> {
     match cfg {
@@ -118,10 +119,12 @@ fn scan_all_cpu(
     }
 
     let mut work: Vec<WorkItem> = Vec::new();
+    let mut has_long_chunks = false;
     let mut seq_i = 0usize;
     while seq_i < n_seqs {
         let len = seqs[seq_i].len;
         if len >= CPU_CHUNK_POS {
+            has_long_chunks = true;
             let mut pb = 0usize;
             while pb < len {
                 let pe = (pb + CPU_CHUNK_POS).min(len);
@@ -160,17 +163,33 @@ fn scan_all_cpu(
     } else {
         0
     };
+    let worker_best_len = if track_best && has_long_chunks {
+        best_len
+    } else {
+        0
+    };
+    let worker_rev_len = if rev_len > 0 && has_long_chunks {
+        rev_len
+    } else {
+        0
+    };
     let mut worker_bf: Vec<Vec<i32>> = (0..n_workers)
-        .map(|_| vec![i32::MIN; best_len])
+        .map(|_| vec![i32::MIN; worker_best_len])
         .collect();
     let mut worker_br: Vec<Vec<i32>> = (0..n_workers)
-        .map(|_| vec![i32::MIN; rev_len])
+        .map(|_| vec![i32::MIN; worker_rev_len])
         .collect();
+    let mut worker_seq_bf: Vec<Vec<(usize, Vec<i32>)>> =
+        (0..n_workers).map(|_| Vec::new()).collect();
+    let mut worker_seq_br: Vec<Vec<(usize, Vec<i32>)>> =
+        (0..n_workers).map(|_| Vec::new()).collect();
 
     std::thread::scope(|s| {
-        for (wh, (wbf, wbr)) in worker_hits
+        for (((wh, (wbf, wbr)), wsbf), wsbr) in worker_hits
             .iter_mut()
             .zip(worker_bf.iter_mut().zip(worker_br.iter_mut()))
+            .zip(worker_seq_bf.iter_mut())
+            .zip(worker_seq_br.iter_mut())
         {
             let work_ref = &work;
             let next_ref = &next_item;
@@ -293,27 +312,31 @@ fn scan_all_cpu(
                             }
                         }
                         WorkItem::SeqRange { seq_begin, seq_end } => {
+                            let n_local = seq_end - seq_begin;
+                            let mut local_bf = if track_best {
+                                vec![i32::MIN; n_local * n_motifs]
+                            } else {
+                                Vec::new()
+                            };
+                            let mut local_br = if rev_len > 0 {
+                                vec![i32::MIN; n_local * n_motifs]
+                            } else {
+                                Vec::new()
+                            };
                             for seq_idx in seq_begin..seq_end {
                                 let seq = &seqs[seq_idx];
                                 if seq.len < min_w {
                                     continue;
                                 }
+                                let lbase = (seq_idx - seq_begin) * n_motifs;
                                 if alpha == Alphabet::Dna {
                                     for (m, pssm) in pssms.iter().enumerate() {
                                         if seq.len < pssm.width {
                                             continue;
                                         }
                                         let max_p = (seq.len - pssm.width + 1) as u32;
-                                        let mut bf = if track_best {
-                                            wbf[seq_idx * n_motifs + m]
-                                        } else {
-                                            i32::MIN
-                                        };
-                                        let mut br = if rev_len > 0 {
-                                            wbr[seq_idx * n_motifs + m]
-                                        } else {
-                                            i32::MIN
-                                        };
+                                        let mut bf = i32::MIN;
+                                        let mut br = i32::MIN;
                                         scan_dna_motif_range(
                                             &seq.encoded,
                                             0,
@@ -329,28 +352,39 @@ fn scan_all_cpu(
                                             wh,
                                         );
                                         if track_best {
-                                            wbf[seq_idx * n_motifs + m] = bf;
+                                            local_bf[lbase + m] = bf;
                                         }
                                         if rev_len > 0 {
-                                            wbr[seq_idx * n_motifs + m] = br;
+                                            local_br[lbase + m] = br;
                                         }
                                     }
                                 } else {
-                                    let (lo, hi) = build_protein_split(&seq.encoded);
+                                    prot_lo.clear();
+                                    prot_hi.clear();
+                                    prot_lo.reserve(seq.encoded.len());
+                                    prot_hi.reserve(seq.encoded.len());
+                                    for &c in &seq.encoded {
+                                        if c < 16 {
+                                            prot_lo.push(c);
+                                            prot_hi.push(0x80);
+                                        } else if c <= 20 {
+                                            prot_lo.push(0x80);
+                                            prot_hi.push(c - 16);
+                                        } else {
+                                            prot_lo.push(0x80);
+                                            prot_hi.push(0x80);
+                                        }
+                                    }
                                     for (m, pssm) in pssms.iter().enumerate() {
                                         if seq.len < pssm.width {
                                             continue;
                                         }
                                         let max_p = (seq.len - pssm.width + 1) as u32;
-                                        let mut bf = if track_best {
-                                            wbf[seq_idx * n_motifs + m]
-                                        } else {
-                                            i32::MIN
-                                        };
+                                        let mut bf = i32::MIN;
                                         scan_prot_motif_range(
                                             &seq.encoded,
-                                            &lo,
-                                            &hi,
+                                            &prot_lo,
+                                            &prot_hi,
                                             0,
                                             max_p,
                                             seq_idx as u32,
@@ -361,10 +395,16 @@ fn scan_all_cpu(
                                             wh,
                                         );
                                         if track_best {
-                                            wbf[seq_idx * n_motifs + m] = bf;
+                                            local_bf[lbase + m] = bf;
                                         }
                                     }
                                 }
+                            }
+                            if track_best {
+                                wsbf.push((seq_begin, local_bf));
+                            }
+                            if rev_len > 0 {
+                                wsbr.push((seq_begin, local_br));
                             }
                         }
                     }
@@ -388,6 +428,12 @@ fn scan_all_cpu(
                 }
             }
         }
+        for wsbf in worker_seq_bf {
+            for (seq_begin, local) in wsbf {
+                let off = seq_begin * n_motifs;
+                best_fwd[off..off + local.len()].copy_from_slice(&local);
+            }
+        }
     }
     let mut best_rev = vec![i32::MIN; rev_len];
     if rev_len > 0 {
@@ -396,6 +442,12 @@ fn scan_all_cpu(
                 if src > *dst {
                     *dst = src;
                 }
+            }
+        }
+        for wsbr in worker_seq_br {
+            for (seq_begin, local) in wsbr {
+                let off = seq_begin * n_motifs;
+                best_rev[off..off + local.len()].copy_from_slice(&local);
             }
         }
     }
@@ -566,34 +618,93 @@ struct FimoHit {
     qvalue: Option<f64>,
 }
 
-fn fmt_fimo_num(x: f64, sig: usize) -> String {
+fn write_fimo_num<W: Write>(w: &mut W, x: f64, sig: usize) -> io::Result<()> {
     if x == 0.0 {
-        return "0".to_string();
+        return w.write_all(b"0");
     }
+    let mut buf = [0u8; 64];
     let ax = x.abs();
     if ax < 1e-4 || ax >= 1e6 {
         let prec = sig.saturating_sub(1);
-        let s = format!("{x:.prec$e}");
-        // Match C %g exponent formatting (e.g. e-07 instead of e-7)
-        if let Some((mant, exp)) = s.split_once('e') {
-            let mant_trim = mant.trim_end_matches('0').trim_end_matches('.');
-            let exp_val: i32 = exp.parse().unwrap_or(0);
-            if exp_val < 0 {
-                format!("{mant_trim}e-{:02}", -exp_val)
+        let mut cur = io::Cursor::new(&mut buf[..]);
+        write!(cur, "{x:.prec$e}")?;
+        let n = cur.position() as usize;
+        let s = &buf[..n];
+        if let Some(e_pos) = s.iter().position(|&b| b == b'e') {
+            let mut m_end = e_pos;
+            while m_end > 0 && s[m_end - 1] == b'0' {
+                m_end -= 1;
+            }
+            if m_end > 0 && s[m_end - 1] == b'.' {
+                m_end -= 1;
+            }
+            w.write_all(&s[..m_end])?;
+            let exp_bytes = &s[e_pos + 1..];
+            let (neg, digits) = if exp_bytes.first() == Some(&b'-') {
+                (true, &exp_bytes[1..])
+            } else if exp_bytes.first() == Some(&b'+') {
+                (false, &exp_bytes[1..])
             } else {
-                format!("{mant_trim}e+{:02}", exp_val)
+                (false, exp_bytes)
+            };
+            let sign = if neg { b'-' } else { b'+' };
+            if digits.len() == 1 {
+                w.write_all(&[b'e', sign, b'0', digits[0]])
+            } else {
+                w.write_all(&[b'e', sign])?;
+                w.write_all(digits)
             }
         } else {
-            s
+            w.write_all(s)
         }
     } else {
         let mag = ax.log10().floor() as i32;
         let dec = ((sig as i32) - 1 - mag).max(0) as usize;
-        let s = format!("{x:.dec$}");
-        if s.contains('.') {
-            s.trim_end_matches('0').trim_end_matches('.').to_string()
+        let mut cur = io::Cursor::new(&mut buf[..]);
+        write!(cur, "{x:.dec$}")?;
+        let n = cur.position() as usize;
+        let s = &buf[..n];
+        if s.contains(&b'.') {
+            let mut end = n;
+            while end > 0 && s[end - 1] == b'0' {
+                end -= 1;
+            }
+            if end > 0 && s[end - 1] == b'.' {
+                end -= 1;
+            }
+            w.write_all(&s[..end])
         } else {
-            s
+            w.write_all(s)
+        }
+    }
+}
+
+fn fill_matched_subseq(sub_buf: &mut Vec<u8>, seq: &Sequence, pos: usize, width: usize, strand: u8) {
+    sub_buf.clear();
+    let slice = &seq.raw_ascii[pos..pos + width];
+    if strand == 0 {
+        sub_buf.extend_from_slice(slice);
+    } else {
+        sub_buf.reserve(width);
+        for &b in slice.iter().rev() {
+            let c = match b {
+                b'A' => b'T',
+                b'C' => b'G',
+                b'G' => b'C',
+                b'T' | b'U' => b'A',
+                b'R' => b'Y',
+                b'Y' => b'R',
+                b'S' => b'S',
+                b'W' => b'W',
+                b'K' => b'M',
+                b'M' => b'K',
+                b'B' => b'V',
+                b'D' => b'H',
+                b'H' => b'D',
+                b'V' => b'B',
+                _ => b,
+            };
+            sub_buf.push(c);
         }
     }
 }
@@ -776,7 +887,7 @@ fn run_fimo(cfg: &FimoConfig) -> Result<(), String> {
     if cfg.text {
         // Already sorted in (motif_idx, seq_idx, pos, strand)
         let stdout = io::stdout();
-        let mut w = BufWriter::new(stdout.lock());
+        let mut w = BufWriter::with_capacity(OUT_BUF_CAP, stdout.lock());
         write_fimo_txt(&mut w, &hits, &pssms, &seqs, cfg.skip_matched_sequence)?;
         w.flush().map_err(|e| format!("stdout flush failed: {e}"))?;
     } else {
@@ -801,21 +912,21 @@ fn run_fimo(cfg: &FimoConfig) -> Result<(), String> {
         {
             let f = File::create(out_path.join("fimo.txt"))
                 .map_err(|e| format!("failed to create fimo.txt: {e}"))?;
-            let mut w = BufWriter::new(f);
+            let mut w = BufWriter::with_capacity(OUT_BUF_CAP, f);
             write_fimo_txt(&mut w, &hits, &pssms, &seqs, cfg.skip_matched_sequence)?;
             w.flush().map_err(|e| format!("failed writing fimo.txt: {e}"))?;
         }
         {
             let f = File::create(out_path.join("fimo.tsv"))
                 .map_err(|e| format!("failed to create fimo.tsv: {e}"))?;
-            let mut w = BufWriter::new(f);
+            let mut w = BufWriter::with_capacity(OUT_BUF_CAP, f);
             write_fimo_tsv(&mut w, &hits, &pssms, &seqs, cfg.skip_matched_sequence)?;
             w.flush().map_err(|e| format!("failed writing fimo.tsv: {e}"))?;
         }
         {
             let f = File::create(out_path.join("fimo.gff"))
                 .map_err(|e| format!("failed to create fimo.gff: {e}"))?;
-            let mut w = BufWriter::new(f);
+            let mut w = BufWriter::with_capacity(OUT_BUF_CAP, f);
             write_fimo_gff(&mut w, &hits, &pssms, &seqs, alpha, cfg.skip_matched_sequence)?;
             w.flush().map_err(|e| format!("failed writing fimo.gff: {e}"))?;
         }
@@ -835,6 +946,12 @@ fn run_fimo(cfg: &FimoConfig) -> Result<(), String> {
     Ok(())
 }
 
+fn fmt_fimo_num(x: f64, sig: usize) -> String {
+    let mut out = Vec::with_capacity(24);
+    let _ = write_fimo_num(&mut out, x, sig);
+    String::from_utf8(out).unwrap_or_default()
+}
+
 fn write_fimo_txt<W: Write>(
     w: &mut W,
     hits: &[FimoHit],
@@ -842,78 +959,36 @@ fn write_fimo_txt<W: Write>(
     seqs: &[Sequence],
     skip_seq: bool,
 ) -> Result<(), String> {
-    writeln!(
-        w,
-        "#pattern name\tsequence name\tstart\tstop\tstrand\tscore\tp-value\tq-value\tmatched sequence"
+    w.write_all(
+        b"#pattern name\tsequence name\tstart\tstop\tstrand\tscore\tp-value\tq-value\tmatched sequence\n",
     )
     .map_err(|e| format!("write error: {e}"))?;
 
     let mut sub_buf: Vec<u8> = Vec::with_capacity(64);
+    let map_e = |e: io::Error| format!("write error: {e}");
     for h in hits {
         let pssm = &pssms[h.motif_idx];
         let seq = &seqs[h.seq_idx];
         let start = seq.coord_offset + h.pos + 1;
         let stop = start + pssm.width - 1;
-        let strand = if h.strand == 0 { '+' } else { '-' };
-        sub_buf.clear();
-        if !skip_seq {
-            let slice = &seq.raw_ascii[h.pos..h.pos + pssm.width];
-            if h.strand == 0 {
-                sub_buf.extend_from_slice(slice);
-            } else {
-                for &b in slice.iter().rev() {
-                    let c = match b {
-                        b'A' => b'T',
-                        b'C' => b'G',
-                        b'G' => b'C',
-                        b'T' | b'U' => b'A',
-                        b'R' => b'Y',
-                        b'Y' => b'R',
-                        b'S' => b'S',
-                        b'W' => b'W',
-                        b'K' => b'M',
-                        b'M' => b'K',
-                        b'B' => b'V',
-                        b'D' => b'H',
-                        b'H' => b'D',
-                        b'V' => b'B',
-                        _ => b,
-                    };
-                    sub_buf.push(c);
-                }
-            }
-        }
-        let subseq = std::str::from_utf8(&sub_buf).unwrap_or("");
+        let strand = if h.strand == 0 { b'+' } else { b'-' };
+        w.write_all(pssm.id.as_bytes()).map_err(map_e)?;
+        w.write_all(b"\t").map_err(map_e)?;
+        w.write_all(seq.display_name.as_bytes()).map_err(map_e)?;
+        write!(w, "\t{start}\t{stop}\t{}\t", strand as char).map_err(map_e)?;
+        write_fimo_num(w, h.score, 6).map_err(map_e)?;
+        w.write_all(b"\t").map_err(map_e)?;
+        write_fimo_num(w, h.pvalue, 3).map_err(map_e)?;
+        w.write_all(b"\t").map_err(map_e)?;
         if let Some(q) = h.qvalue {
-            writeln!(
-                w,
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                pssm.id,
-                seq.display_name,
-                start,
-                stop,
-                strand,
-                fmt_fimo_num(h.score, 6),
-                fmt_fimo_num(h.pvalue, 3),
-                fmt_fimo_num(q, 3),
-                subseq
-            )
-            .map_err(|e| format!("write error: {e}"))?;
-        } else {
-            writeln!(
-                w,
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t\t{}",
-                pssm.id,
-                seq.display_name,
-                start,
-                stop,
-                strand,
-                fmt_fimo_num(h.score, 6),
-                fmt_fimo_num(h.pvalue, 3),
-                subseq
-            )
-            .map_err(|e| format!("write error: {e}"))?;
+            write_fimo_num(w, q, 3).map_err(map_e)?;
         }
+        w.write_all(b"\t").map_err(map_e)?;
+        if !skip_seq {
+            fill_matched_subseq(&mut sub_buf, seq, h.pos, pssm.width, h.strand);
+            w.write_all(&sub_buf).map_err(map_e)?;
+        }
+        w.write_all(b"\n").map_err(map_e)?;
     }
     Ok(())
 }
@@ -925,42 +1000,38 @@ fn write_fimo_tsv<W: Write>(
     seqs: &[Sequence],
     skip_seq: bool,
 ) -> Result<(), String> {
-    writeln!(
-        w,
-        "motif_id\tmotif_alt_id\tsequence_name\tstart\tstop\tstrand\tscore\tp-value\tq-value\tmatched_sequence"
+    w.write_all(
+        b"motif_id\tmotif_alt_id\tsequence_name\tstart\tstop\tstrand\tscore\tp-value\tq-value\tmatched_sequence\n",
     )
     .map_err(|e| format!("write error: {e}"))?;
 
+    let mut sub_buf: Vec<u8> = Vec::with_capacity(64);
+    let map_e = |e: io::Error| format!("write error: {e}");
     for h in hits {
         let pssm = &pssms[h.motif_idx];
         let seq = &seqs[h.seq_idx];
         let start = seq.coord_offset + h.pos + 1;
         let stop = start + pssm.width - 1;
-        let strand = if h.strand == 0 { '+' } else { '-' };
-        let qstr = match h.qvalue {
-            Some(q) => fmt_fimo_num(q, 3),
-            None => String::new(),
-        };
-        let subseq = if skip_seq {
-            String::new()
-        } else {
-            seq.matched_subseq(h.pos, pssm.width, h.strand)
-        };
-        writeln!(
-            w,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            pssm.id,
-            pssm.alt_id,
-            seq.display_name,
-            start,
-            stop,
-            strand,
-            fmt_fimo_num(h.score, 6),
-            fmt_fimo_num(h.pvalue, 3),
-            qstr,
-            subseq
-        )
-        .map_err(|e| format!("write error: {e}"))?;
+        let strand = if h.strand == 0 { b'+' } else { b'-' };
+        w.write_all(pssm.id.as_bytes()).map_err(map_e)?;
+        w.write_all(b"\t").map_err(map_e)?;
+        w.write_all(pssm.alt_id.as_bytes()).map_err(map_e)?;
+        w.write_all(b"\t").map_err(map_e)?;
+        w.write_all(seq.display_name.as_bytes()).map_err(map_e)?;
+        write!(w, "\t{start}\t{stop}\t{}\t", strand as char).map_err(map_e)?;
+        write_fimo_num(w, h.score, 6).map_err(map_e)?;
+        w.write_all(b"\t").map_err(map_e)?;
+        write_fimo_num(w, h.pvalue, 3).map_err(map_e)?;
+        w.write_all(b"\t").map_err(map_e)?;
+        if let Some(q) = h.qvalue {
+            write_fimo_num(w, q, 3).map_err(map_e)?;
+        }
+        w.write_all(b"\t").map_err(map_e)?;
+        if !skip_seq {
+            fill_matched_subseq(&mut sub_buf, seq, h.pos, pssm.width, h.strand);
+            w.write_all(&sub_buf).map_err(map_e)?;
+        }
+        w.write_all(b"\n").map_err(map_e)?;
     }
     Ok(())
 }
@@ -1255,16 +1326,38 @@ fn run_mast(cfg: &MastConfig) -> Result<(), String> {
     };
     let t_scan = t_scan_start.elapsed();
 
-    // Group raw hits by seq_idx
-    let mut hits_by_seq: Vec<Vec<RawHit>> = vec![Vec::new(); n_seqs];
-    for h in scan.hits {
-        hits_by_seq[h.seq_idx as usize].push(h);
+    // Group raw hits by seq_idx using flat CSR layout (zero per-sequence Vec allocations)
+    let mut seq_counts = vec![0usize; n_seqs + 1];
+    for h in &scan.hits {
+        seq_counts[h.seq_idx as usize + 1] += 1;
     }
+    for i in 0..n_seqs {
+        seq_counts[i + 1] += seq_counts[i];
+    }
+    let mut write_pos = seq_counts[..n_seqs].to_vec();
+    let mut grouped_hits: Vec<RawHit> = Vec::with_capacity(scan.hits.len());
+    let default_hit = RawHit {
+        seq_idx: 0,
+        pos: 0,
+        motif_idx: 0,
+        strand: 0,
+        _pad: 0,
+        score: 0,
+    };
+    grouped_hits.resize(scan.hits.len(), default_hit);
+    for h in scan.hits {
+        let s = h.seq_idx as usize;
+        let dst = write_pos[s];
+        grouped_hits[dst] = h;
+        write_pos[s] = dst + 1;
+    }
+    drop(write_pos);
 
     let n_db_seqs = n_seqs.max(cfg.minseqs.unwrap_or(0)) * if sep_strands { 2 } else { 1 };
     let n_db_f = n_db_seqs as f64;
 
     let mut results: Vec<MastSeqResult> = Vec::new();
+    let mut seq_pvals: Vec<f64> = Vec::with_capacity(n_motifs);
     let strand_variants: &[Option<u8>] = if sep_strands {
         &[Some(0), Some(1)]
     } else {
@@ -1301,8 +1394,10 @@ fn run_mast(cfg: &MastConfig) -> Result<(), String> {
             }
         };
 
+        let seq_hits = &grouped_hits[seq_counts[s_idx]..seq_counts[s_idx + 1]];
+
         for &sv in strand_variants {
-            let mut seq_pvals = Vec::with_capacity(n_motifs);
+            seq_pvals.clear();
             let strand_mult: u64 = if scan_rc && !sep_strands { 2 } else { 1 };
             for (m, pssm) in pssms.iter().enumerate() {
                 let best_sc = match sv {
@@ -1324,8 +1419,8 @@ fn run_mast(cfg: &MastConfig) -> Result<(), String> {
             }
 
             // Collect hits for this sequence (and strand variant if -sep)
-            let mut cand: Vec<MastHit> = Vec::new();
-            for rh in &hits_by_seq[s_idx] {
+            let mut cand: Vec<MastHit> = Vec::with_capacity(seq_hits.len().min(64));
+            for rh in seq_hits {
                 if let Some(want_s) = sv {
                     if rh.strand != want_s {
                         continue;
@@ -1369,7 +1464,7 @@ fn run_mast(cfg: &MastConfig) -> Result<(), String> {
     if cfg.hit_list {
         // MAST -hit_list preserves sequence order (and within sequence, position order)
         let stdout = io::stdout();
-        let mut w = BufWriter::new(stdout.lock());
+        let mut w = BufWriter::with_capacity(OUT_BUF_CAP, stdout.lock());
         let db_disp = cfg.df_name.as_deref().unwrap_or(&cfg.seq_file);
         writeln!(w, "# All non-overlapping hits in all sequences from \"{db_disp}\".")
             .map_err(|e| format!("write error: {e}"))?;
@@ -1378,29 +1473,40 @@ fn run_mast(cfg: &MastConfig) -> Result<(), String> {
             "# sequence_name motif hit_start hit_end score hit_p-value"
         )
         .map_err(|e| format!("write error: {e}"))?;
+        let map_e = |e: io::Error| format!("write error: {e}");
         for r in &results {
             let seq = &seqs[r.seq_idx];
             for h in &r.hits {
                 if h.is_weak {
                     continue;
                 }
-                let motif_tok = if alpha == Alphabet::Dna {
+                if alpha == Alphabet::Dna {
                     let sgn = if h.strand == 0 { '+' } else { '-' };
-                    format!("{sgn}{}", h.motif_num_1based)
+                    writeln!(
+                        w,
+                        "{} {}{} {} {} {:8.2} {:.2e}",
+                        seq.name,
+                        sgn,
+                        h.motif_num_1based,
+                        h.pos + 1,
+                        h.pos + h.width,
+                        h.score_x100,
+                        h.pvalue
+                    )
+                    .map_err(map_e)?;
                 } else {
-                    format!("{}", h.motif_num_1based)
-                };
-                writeln!(
-                    w,
-                    "{} {} {} {} {:8.2} {:.2e}",
-                    seq.name,
-                    motif_tok,
-                    h.pos + 1,
-                    h.pos + h.width,
-                    h.score_x100,
-                    h.pvalue
-                )
-                .map_err(|e| format!("write error: {e}"))?;
+                    writeln!(
+                        w,
+                        "{} {} {} {} {:8.2} {:.2e}",
+                        seq.name,
+                        h.motif_num_1based,
+                        h.pos + 1,
+                        h.pos + h.width,
+                        h.score_x100,
+                        h.pvalue
+                    )
+                    .map_err(map_e)?;
+                }
             }
         }
         writeln!(w, "# {}", cfg.raw_cmdline).map_err(|e| format!("write error: {e}"))?;
@@ -1417,7 +1523,7 @@ fn run_mast(cfg: &MastConfig) -> Result<(), String> {
 
         if cfg.text {
             let stdout = io::stdout();
-            let mut w = BufWriter::new(stdout.lock());
+            let mut w = BufWriter::with_capacity(OUT_BUF_CAP, stdout.lock());
             write_mast_txt(
                 &mut w,
                 cfg,
@@ -1436,7 +1542,7 @@ fn run_mast(cfg: &MastConfig) -> Result<(), String> {
                 .map_err(|e| format!("failed to create output dir '{}': {e}", cfg.out_dir))?;
             let f = File::create(Path::new(&cfg.out_dir).join("mast.txt"))
                 .map_err(|e| format!("failed to create mast.txt: {e}"))?;
-            let mut w = BufWriter::new(f);
+            let mut w = BufWriter::with_capacity(OUT_BUF_CAP, f);
             write_mast_txt(
                 &mut w,
                 cfg,

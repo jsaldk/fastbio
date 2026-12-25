@@ -38,6 +38,31 @@ Benchmarked head-to-head against unmodified MEME Suite 4.11.2 `fimo` and `mast` 
 
 \* Median absolute score difference against stock `mast` on DNA is `0.032` bits (stock `mast 4.11.2` exhibits a negative-score overflow outlier on one `N`-adjacent site while preserving `p = 1.34e-6`). FIMO directory mode (`--oc` on 2 Mbp *A. oryzae*) matches `99.88%` recall with `r_logQ = 0.9967`.
 
+### v0.2.0 CPU Optimizations (`v0.1.0` → `v0.2.0`, AMD EPYC 7452, AVX2)
+
+Measured on synthetic 30 Mbp DNA (12 seqs × 50 motifs, both strands) and 40k protein (14 M aa × 20 motifs) benchmarks, 3-run median, pure CPU default (`--device cpu`, 0 MiB VRAM), 100% byte-exact SHA-256 parity vs `v0.1.0` and across `1t == 8t == 16t`:
+
+| Program & Workload | `v0.1.0` | `v0.2.0` | Speedup | RSS Before → After | Parity |
+|---|---|---|---|---|---|
+| `fimo` DNA 30 Mbp × 50 (1t) | 1.513 s | 1.002 s | **1.51x** | 94.8 MB → 94.8 MB | EXACT |
+| `fimo` DNA 30 Mbp × 50 (8t) | 0.923 s | 0.525 s | **1.76x** | 92.0 MB → 93.0 MB | EXACT |
+| `fimo` DNA 30 Mbp × 50 (16t) | 0.873 s | 0.493 s | **1.77x** | 93.0 MB → 93.0 MB | EXACT |
+| `fimo` Protein 40k × 20 (1t) | 0.695 s | 0.630 s | **1.10x** | 76.0 MB → 76.0 MB | EXACT |
+| `fimo` Protein 40k × 20 (8t) | 0.446 s | 0.369 s | **1.21x** | 76.0 MB → 76.0 MB | EXACT |
+| `fimo` Protein 40k × 20 (16t) | 0.424 s | 0.340 s | **1.25x** | 76.0 MB → 76.0 MB | EXACT |
+| `mast` DNA 30 Mbp × 50 (1t) | 1.312 s | 0.894 s | **1.47x** | 94.0 MB → 94.0 MB | EXACT |
+| `mast` DNA 30 Mbp × 50 (8t) | 0.740 s | 0.426 s | **1.74x** | 94.0 MB → 94.0 MB | EXACT |
+| `mast` DNA 30 Mbp × 50 (16t) | 0.701 s | 0.394 s | **1.78x** | 94.0 MB → 94.0 MB | EXACT |
+| `mast` Protein 40k × 20 (1t) | 0.970 s | 0.961 s | **1.01x** | 76.0 MB → 76.0 MB | EXACT |
+| `mast` Protein 40k × 20 (8t) | 0.409 s | 0.365 s | **1.12x** | 88.0 MB → 76.0 MB | EXACT |
+| `mast` Protein 40k × 20 (16t) | 0.379 s | 0.306 s | **1.24x** | 113.0 MB → 76.0 MB | EXACT |
+
+Key `v0.2.0` changes:
+- **2x-vector unrolled SIMD loops (AVX2 `pos += 64`, AVX-512 `pos += 128`, strictly unaligned loads):** reuses each column LUT across two independent sequence vectors, cutting L1 LUT loads in half and increasing ILP (`track_best == 0` guarded for short protein sequences so `probe` warms up at 32 lanes).
+- **256-byte LUT FASTA parser with whitespace-free fast path:** cuts 30 Mbp DNA parse time from `0.444 s` to `0.150 s` (**2.96x**).
+- **Zero-allocation output formatting & 256 KiB `BufWriter`:** streams numbers and matched subsequences directly without per-hit `String` allocations.
+- **Hoisted per-worker protein split buffers, disjoint `SeqRange` best-score tracking, CSR hit grouping in MAST, and stack-buffered `combined_pvalue_product`:** eliminates 80k+ per-sequence allocations and drops `mast` Protein 16t peak RSS by **33%** (`113.0 MB` → `76.0 MB`).
+
 ### GPU Mode (Opt-In `--device gpu` / `--gpu 1`, Dual CUDA 13 & CUDA 12)
 
 Measured on GPU shards (end-to-end wall time including single-threaded FASTA parsing & TSV output, with pure GPU scan kernel time in parentheses). Output is 100% byte-identical (`sha256sum`) to CPU 1t/16t on every GPU and CUDA version.

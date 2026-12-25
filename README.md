@@ -822,9 +822,9 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>CPU=CU13=CU12 exact (exact minus strand)</sub></td>
     </tr>
     <tr>
-      <td rowspan="2"><b><a href="tools/fimo-fast/README.md">fimo-fast</a></b><br><sub>MEME 4.11 (<code>fimo</code>/<code>mast</code>) · <a href="https://meme-suite.org/">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btr064">Paper</a></sub></td>
+      <td rowspan="2"><b><a href="tools/fimo-fast/README.md">fimo-fast</a></b><br><sub>MEME 4.11 (v0.2.0) · <a href="https://meme-suite.org/">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btr064">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-22-4-445x.svg" alt="22.4-445x"><br><sub>445× <code>fimo</code> DNA (280× 1t) · 123× prot · 87× <code>mast</code> DNA · 22.4× prot (16t, default CPU)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-22-4-445x.svg" alt="22.4-445x"><br><sub>445× <code>fimo</code> DNA (+1.77× v0.2) · +1.78× <code>mast</code> · −33% RSS</sub></td>
       <td><sub>467s → <b>1.05s</b> (50 motifs × 37.9M) · 38.0s → <b>0.31s</b></sub></td>
       <td><sub>4–294M → <b>98–142M</b> RAM (0 VRAM)</sub></td>
       <td><sub>99.1–99.9% recall · r=0.99998 · 1t=16t</sub></td>
