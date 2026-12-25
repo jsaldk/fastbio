@@ -10,7 +10,7 @@ use std::path::Path;
 
 /// Fast width-9, 3-decimal fixed-point formatter identical to `format!("{:9.3}", v)`.
 #[inline]
-fn push_f9_3(buf: &mut Vec<u8>, v: f64) {
+fn fmt_f9_3(dst: &mut [u8], mut cursor: usize, v: f64) -> usize {
     let mut scaled = (v * 1000.0).round() as i64;
     let neg = scaled < 0;
     if neg {
@@ -46,15 +46,16 @@ fn push_f9_3(buf: &mut Vec<u8>, v: f64) {
     }
     let len = 24 - pos;
     if len < 9 {
-        for _ in 0..(9 - len) {
-            buf.push(b' ');
-        }
+        let pad = 9 - len;
+        dst[cursor..cursor + pad].fill(b' ');
+        cursor += pad;
     }
-    buf.extend_from_slice(&tmp[pos..24]);
+    dst[cursor..cursor + len].copy_from_slice(&tmp[pos..24]);
+    cursor + len
 }
 
 #[inline]
-fn push_i_width(buf: &mut Vec<u8>, v: i32, width: usize) {
+fn fmt_i_width(dst: &mut [u8], mut cursor: usize, v: i32, width: usize) -> usize {
     let mut tmp = [0u8; 16];
     let mut pos = 16usize;
     let neg = v < 0;
@@ -75,11 +76,59 @@ fn push_i_width(buf: &mut Vec<u8>, v: i32, width: usize) {
     }
     let len = 16 - pos;
     if len < width {
-        for _ in 0..(width - len) {
-            buf.push(b' ');
+        let pad = width - len;
+        dst[cursor..cursor + pad].fill(b' ');
+        cursor += pad;
+    }
+    dst[cursor..cursor + len].copy_from_slice(&tmp[pos..16]);
+    cursor + len
+}
+
+#[inline]
+fn fmt_f_w_4(dst: &mut [u8], mut cursor: usize, v: f64, width: usize) -> usize {
+    let mut scaled = (v * 10000.0).round() as i64;
+    let neg = scaled < 0;
+    if neg {
+        scaled = -scaled;
+    }
+    let ip = (scaled / 10000) as u64;
+    let fp = (scaled % 10000) as u64;
+
+    let mut tmp = [0u8; 24];
+    let mut pos = 24usize;
+    pos -= 1;
+    tmp[pos] = b'0' + (fp % 10) as u8;
+    pos -= 1;
+    tmp[pos] = b'0' + ((fp / 10) % 10) as u8;
+    pos -= 1;
+    tmp[pos] = b'0' + ((fp / 100) % 10) as u8;
+    pos -= 1;
+    tmp[pos] = b'0' + (fp / 1000) as u8;
+    pos -= 1;
+    tmp[pos] = b'.';
+    if ip == 0 {
+        pos -= 1;
+        tmp[pos] = b'0';
+    } else {
+        let mut x = ip;
+        while x > 0 {
+            pos -= 1;
+            tmp[pos] = b'0' + (x % 10) as u8;
+            x /= 10;
         }
     }
-    buf.extend_from_slice(&tmp[pos..16]);
+    if neg {
+        pos -= 1;
+        tmp[pos] = b'-';
+    }
+    let len = 24 - pos;
+    if len < width {
+        let pad = width - len;
+        dst[cursor..cursor + pad].fill(b' ');
+        cursor += pad;
+    }
+    dst[cursor..cursor + len].copy_from_slice(&tmp[pos..24]);
+    cursor + len
 }
 
 pub fn write_mesh_files(
@@ -116,32 +165,44 @@ pub fn write_mesh_files(
                 }
                 s.spawn(move || {
                     let mut b = Vec::with_capacity((hi - lo) * 84);
+                    let mut line = [0u8; 160];
                     for i in lo..hi {
-                        push_f9_3(&mut b, mesh.vx[i]);
-                        b.push(b' ');
-                        push_f9_3(&mut b, mesh.vy[i]);
-                        b.push(b' ');
-                        push_f9_3(&mut b, mesh.vz[i]);
-                        b.push(b' ');
-                        push_f9_3(&mut b, mesh.nx[i]);
-                        b.push(b' ');
-                        push_f9_3(&mut b, mesh.ny[i]);
-                        b.push(b' ');
-                        push_f9_3(&mut b, mesh.nz[i]);
-                        b.push(b' ');
-                        push_i_width(&mut b, mesh.v_face_idx[i], 7);
-                        b.push(b' ');
+                        let mut c = 0usize;
+                        c = fmt_f9_3(&mut line, c, mesh.vx[i]);
+                        line[c] = b' '; c += 1;
+                        c = fmt_f9_3(&mut line, c, mesh.vy[i]);
+                        line[c] = b' '; c += 1;
+                        c = fmt_f9_3(&mut line, c, mesh.vz[i]);
+                        line[c] = b' '; c += 1;
+                        c = fmt_f9_3(&mut line, c, mesh.nx[i]);
+                        line[c] = b' '; c += 1;
+                        c = fmt_f9_3(&mut line, c, mesh.ny[i]);
+                        line[c] = b' '; c += 1;
+                        c = fmt_f9_3(&mut line, c, mesh.nz[i]);
+                        line[c] = b' '; c += 1;
+                        c = fmt_i_width(&mut line, c, mesh.v_face_idx[i], 7);
+                        line[c] = b' '; c += 1;
                         let sp = mesh.v_sphere[i];
-                        push_i_width(&mut b, sp, 7);
-                        b.push(b' ');
-                        push_i_width(&mut b, mesh.v_type[i], 2);
-                        b.push(b' ');
+                        c = fmt_i_width(&mut line, c, sp, 7);
+                        line[c] = b' '; c += 1;
+                        c = fmt_i_width(&mut line, c, mesh.v_type[i], 2);
+                        line[c] = b' '; c += 1;
                         if atoms.has_names {
                             if let Some(nm) = atoms.names.get((sp - 1).max(0) as usize) {
-                                b.extend_from_slice(nm.as_bytes());
+                                let nb = nm.as_bytes();
+                                if c + nb.len() + 1 <= line.len() {
+                                    line[c..c + nb.len()].copy_from_slice(nb);
+                                    c += nb.len();
+                                } else {
+                                    b.extend_from_slice(&line[..c]);
+                                    b.extend_from_slice(nb);
+                                    b.push(b'\n');
+                                    continue;
+                                }
                             }
                         }
-                        b.push(b'\n');
+                        line[c] = b'\n'; c += 1;
+                        b.extend_from_slice(&line[..c]);
                     }
                     *bslot = b;
                 });
@@ -186,17 +247,20 @@ pub fn write_mesh_files(
                 }
                 s.spawn(move || {
                     let mut b = Vec::with_capacity((hi - lo) * 32);
+                    let mut line = [0u8; 64];
                     for i in lo..hi {
-                        push_i_width(&mut b, mesh.f_v1[i], 6);
-                        b.push(b' ');
-                        push_i_width(&mut b, mesh.f_v2[i], 6);
-                        b.push(b' ');
-                        push_i_width(&mut b, mesh.f_v3[i], 6);
-                        b.push(b' ');
-                        push_i_width(&mut b, mesh.f_type[i], 2);
-                        b.push(b' ');
-                        push_i_width(&mut b, mesh.f_ses_idx[i], 6);
-                        b.push(b'\n');
+                        let mut c = 0usize;
+                        c = fmt_i_width(&mut line, c, mesh.f_v1[i], 6);
+                        line[c] = b' '; c += 1;
+                        c = fmt_i_width(&mut line, c, mesh.f_v2[i], 6);
+                        line[c] = b' '; c += 1;
+                        c = fmt_i_width(&mut line, c, mesh.f_v3[i], 6);
+                        line[c] = b' '; c += 1;
+                        c = fmt_i_width(&mut line, c, mesh.f_type[i], 2);
+                        line[c] = b' '; c += 1;
+                        c = fmt_i_width(&mut line, c, mesh.f_ses_idx[i], 6);
+                        line[c] = b'\n'; c += 1;
+                        b.extend_from_slice(&line[..c]);
                     }
                     *bslot = b;
                 });
@@ -248,18 +312,39 @@ pub fn write_area_file(
     }
     writeln!(w, " ").map_err(|e| e.to_string())?;
 
+    let mut buf = Vec::with_capacity(atoms.len() * (16 + areas.len() * 18));
+    let mut line = [0u8; 256];
     for i in 0..atoms.len() {
-        write!(w, "{:6} ", i).map_err(|e| e.to_string())?;
+        let mut c = fmt_i_width(&mut line, 0, i as i32, 6);
+        line[c] = b' '; c += 1;
         for a in areas {
-            write!(w, "{:8.4} {:7.4} ", a.atom_ses[i], a.atom_sas[i])
-                .map_err(|e| e.to_string())?;
+            if c + 24 > line.len() {
+                buf.extend_from_slice(&line[..c]);
+                c = 0;
+            }
+            c = fmt_f_w_4(&mut line, c, a.atom_ses[i], 8);
+            line[c] = b' '; c += 1;
+            c = fmt_f_w_4(&mut line, c, a.atom_sas[i], 7);
+            line[c] = b' '; c += 1;
         }
         if atoms.has_names {
-            writeln!(w, "{}", atoms.names[i]).map_err(|e| e.to_string())?;
+            let nb = atoms.names[i].as_bytes();
+            if c + nb.len() + 1 <= line.len() {
+                line[c..c + nb.len()].copy_from_slice(nb);
+                c += nb.len();
+                line[c] = b'\n'; c += 1;
+                buf.extend_from_slice(&line[..c]);
+            } else {
+                buf.extend_from_slice(&line[..c]);
+                buf.extend_from_slice(nb);
+                buf.push(b'\n');
+            }
         } else {
-            writeln!(w).map_err(|e| e.to_string())?;
+            line[c] = b'\n'; c += 1;
+            buf.extend_from_slice(&line[..c]);
         }
     }
+    w.write_all(&buf).map_err(|e| e.to_string())?;
     w.flush().map_err(|e| e.to_string())?;
     Ok(())
 }

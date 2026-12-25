@@ -1047,9 +1047,9 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>100% bit-exact CPU=L40=A5000 CU13=CU12</sub></td>
     </tr>
     <tr>
-      <td rowspan="2"><b><a href="tools/msms-fast/README.md">msms-fast</a></b><br><sub>MSMS v2.6.1 (rolling-probe SES/SAS surface mesh &amp; area) · <a href="https://ccsb.scripps.edu/msms/">Code</a> · <a href="https://doi.org/10.1002/(SICI)1097-0282(199603)38:3%3C305::AID-BIP4%3E3.0.CO;2-Y">Paper</a></sub></td>
+      <td rowspan="2"><b><a href="tools/msms-fast/README.md">msms-fast</a></b><br><sub>MSMS v2.6.1 (v0.2.0) · <a href="https://ccsb.scripps.edu/msms/">Code</a> · <a href="https://doi.org/10.1002/(SICI)1097-0282(199603)38:3%3C305::AID-BIP4%3E3.0.CO;2-Y">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-6-8-8-9x.svg" alt="6.8-8.9x"><br><sub>8.9× <code>7ua3A</code> (35.6k atoms <code>d=1.0</code>) · 6.8× <code>d=3.0</code> · 7.0× <code>ases</code> (16t, default CPU)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-6-8-8-9x.svg" alt="6.8-8.9x"><br><sub>8.9× <code>7ua3A</code> · +4.5× dense 3.5k 1t · +1.6× 32.7k <code>ases</code> (v0.2)</sub></td>
       <td><sub>5.98s → <b>0.67s</b> (<code>d=1.0</code>) · 7.86s → <b>1.16s</b> (<code>d=3.0</code>)</sub></td>
       <td><sub>157M RAM (0 VRAM; fixes <code>1tim</code> +4πR² bug)</sub></td>
       <td><sub>SAS 0.000% · SES +0.03% (<code>1crn</code>) · 0.023 Å dist</sub></td>

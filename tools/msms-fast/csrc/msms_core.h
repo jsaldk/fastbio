@@ -152,4 +152,18 @@ void msms_eval_sdf_avx512(
     const MsmsSdfContext *ctx, const double *qx, const double *qy, const double *qz,
     int32_t lo, int32_t hi, double *out_phi);
 
+int32_t msms_eval_pairs_compact_avx2(
+    const int32_t *pair_i, const int32_t *pair_j,
+    int32_t pair_lo, int32_t pair_hi,
+    const double *ax, const double *ay, const double *az, const double *ar_exp,
+    const int32_t *nbr_off, const int32_t *nbr_idx,
+    MsmsExposedArc *out_arcs, int32_t out_cap);
+
+int32_t msms_eval_pairs_compact_avx512(
+    const int32_t *pair_i, const int32_t *pair_j,
+    int32_t pair_lo, int32_t pair_hi,
+    const double *ax, const double *ay, const double *az, const double *ar_exp,
+    const int32_t *nbr_off, const int32_t *nbr_idx,
+    MsmsExposedArc *out_arcs, int32_t out_cap);
+
 #endif /* MSMS_CORE_H */

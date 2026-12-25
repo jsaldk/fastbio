@@ -1,6 +1,6 @@
 [package]
 name = "msms-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Clean-room MIT std-only Rust + C11 AVX-512/AVX2 SIMD + optional dual CUDA 13/12 acceleration of MSMS v2.6.1 solvent-excluded and solvent-accessible molecular surface computation"
 license = "MIT"

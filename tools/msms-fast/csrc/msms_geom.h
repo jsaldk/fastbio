@@ -263,7 +263,15 @@ MSMS_HD int msms_compute_pair_arcs(
     double rho = c.rho;
     double rho2 = rho * rho;
     double two_rho = 2.0 * rho;
+    double two_rho_miss = two_rho * (1.0 - 1e-12);
+    double two_rho_miss2 = two_rho_miss * two_rho_miss;
+    double two_rho_safe = two_rho * (1.0 + 1e-10);
+    double two_rho_safe2 = two_rho_safe * two_rho_safe;
 
+    /* Pass 1: fast sqrt-free / div-free check for a covering sphere k
+     * and non-intersecting neighbor rejection (100% conservative near boundary). */
+    int32_t hit_k[256];
+    int     n_hit = 0;
     for (int32_t idx = s0; idx < s1; ++idx) {
         int32_t k = nbr_idx[idx];
         if (k == i || k == j) continue;
@@ -274,7 +282,6 @@ MSMS_HD int msms_compute_pair_arcs(
         double w2 = dx * dx + dy * dy + dz * dz;
         double rk2 = rk * rk;
 
-        /* Quick bounding reject: distance from c_k to circle is >= |sqrt(w2) - rho|. */
         double max_d = rk + rho;
         if (w2 >= max_d * max_d) continue;
 
@@ -287,11 +294,50 @@ MSMS_HD int msms_compute_pair_arcs(
             if (rhs < 0.0) return 0; /* Circle completely inside sphere k. */
             continue;
         }
+        double rhs2 = rhs * rhs;
+        if (rhs > 0.0) {
+            if (rhs2 >= two_rho_safe2 * up2) continue; /* Guaranteed miss. */
+        } else {
+            if (rhs2 >= two_rho_miss2 * up2) return 0; /* Covers entire circle. */
+        }
+        if (n_hit < 256) {
+            hit_k[n_hit++] = k;
+        } else {
+            /* Rare >256 active blockers: fall through directly to exact loop. */
+            n_hit = -1;
+            break;
+        }
+    }
+
+    int32_t iter_end = (n_hit >= 0) ? n_hit : (s1 - s0);
+    for (int32_t hi = 0; hi < iter_end; ++hi) {
+        int32_t k = (n_hit >= 0) ? hit_k[hi] : nbr_idx[s0 + hi];
+        if (n_hit < 0 && (k == i || k == j)) continue;
+        double rk = r_exp[k];
+        double dx = x[k] - c.mx;
+        double dy = y[k] - c.my;
+        double dz = z[k] - c.mz;
+        double w2 = dx * dx + dy * dy + dz * dz;
+        double rk2 = rk * rk;
+        if (n_hit < 0) {
+            double max_d = rk + rho;
+            if (w2 >= max_d * max_d) continue;
+        }
+
+        double u1 = dx * c.e1x + dy * c.e1y + dz * c.e1z;
+        double u2 = dx * c.e2x + dy * c.e2y + dz * c.e2z;
+        double up2 = u1 * u1 + u2 * u2;
+        double rhs = w2 + rho2 - rk2;
+
+        if (up2 <= 1e-22) {
+            if (rhs < 0.0) return 0;
+            continue;
+        }
         double up = sqrt(up2);
         double denom = two_rho * up;
         double gamma = rhs / denom;
-        if (gamma >= 1.0 - 1e-12) continue;      /* Sphere k misses circle. */
-        if (gamma <= -1.0 + 1e-12) return 0;     /* Sphere k covers entire circle. */
+        if (gamma >= 1.0 - 1e-12) continue;
+        if (gamma <= -1.0 + 1e-12) return 0;
 
         double delta = msms_acos(gamma);
         double tk = msms_atan2_pos(u2, u1);
@@ -300,12 +346,12 @@ MSMS_HD int msms_compute_pair_arcs(
 
         if (a < 0.0) {
             if (nb + 2 <= 256) {
-                blo[nb] = 0.0;            bhi[nb] = b;           klo[nb] = k; khi[nb] = k; nb++;
+                blo[nb] = 0.0;             bhi[nb] = b;           klo[nb] = k; khi[nb] = k; nb++;
                 blo[nb] = a + MSMS_TWO_PI; bhi[nb] = MSMS_TWO_PI; klo[nb] = k; khi[nb] = k; nb++;
             }
         } else if (b > MSMS_TWO_PI) {
             if (nb + 2 <= 256) {
-                blo[nb] = a;   bhi[nb] = MSMS_TWO_PI;    klo[nb] = k; khi[nb] = k; nb++;
+                blo[nb] = a;   bhi[nb] = MSMS_TWO_PI;     klo[nb] = k; khi[nb] = k; nb++;
                 blo[nb] = 0.0; bhi[nb] = b - MSMS_TWO_PI; klo[nb] = k; khi[nb] = k; nb++;
             }
         } else {
@@ -398,6 +444,12 @@ MSMS_HD int msms_compute_pair_arcs(
     return n_out;
 }
 
+MSMS_HD double msms_cell_min_d2_1d(double q, double lo, double hi) {
+    if (q < lo) { double d = lo - q; return d * d; }
+    if (q > hi) { double d = q - hi; return d * d; }
+    return 0.0;
+}
+
 /* Exact rolling-probe SES signed distance evaluation at point (qx, qy, qz)
  * for one active surface component.
  * Shared verbatim between CPU and CUDA backends. */
@@ -427,6 +479,7 @@ MSMS_HD void msms_eval_sdf_point(
     MsmsSdfResult *out
 ) {
     double best_d2 = 1e30;
+    double best_d = 1e15;
     double best_px = qx, best_py = qy, best_pz = qz;
     int32_t best_type = 0;
     int32_t best_atom = -1;
@@ -443,10 +496,19 @@ MSMS_HD void msms_eval_sdf_point(
         int32_t z0 = (cz > 0) ? cz - 1 : 0;
         int32_t z1 = (cz + 1 < p_nz) ? cz + 1 : p_nz - 1;
         if (cx >= -1 && cx <= p_nx && cy >= -1 && cy <= p_ny && cz >= -1 && cz <= p_nz) {
+            double p_cell = 1.0 / p_inv_cell;
             for (int32_t iz = z0; iz <= z1; ++iz) {
+                double zlo = p_oz + (double)iz * p_cell;
+                double dz_min2 = msms_cell_min_d2_1d(qz, zlo, zlo + p_cell);
+                if (dz_min2 >= best_d2) continue;
                 for (int32_t iy = y0; iy <= y1; ++iy) {
+                    double ylo = p_oy + (double)iy * p_cell;
+                    double dyz_min2 = dz_min2 + msms_cell_min_d2_1d(qy, ylo, ylo + p_cell);
+                    if (dyz_min2 >= best_d2) continue;
                     int32_t row = (iz * p_ny + iy) * p_nx;
                     for (int32_t ix = x0; ix <= x1; ++ix) {
+                        double xlo = p_ox + (double)ix * p_cell;
+                        if (dyz_min2 + msms_cell_min_d2_1d(qx, xlo, xlo + p_cell) >= best_d2) continue;
                         int32_t cid = row + ix;
                         int32_t s = probe_cell_off[cid];
                         int32_t e = probe_cell_off[cid + 1];
@@ -459,6 +521,7 @@ MSMS_HD void msms_eval_sdf_point(
                             double d2 = dx * dx + dy * dy + dz * dz;
                             if (d2 < best_d2) {
                                 best_d2 = d2;
+                                best_d = sqrt(d2);
                                 best_px = pr->px; best_py = pr->py; best_pz = pr->pz;
                                 best_type = 2;
                                 /* Closest of the 3 touching atoms by surface distance. */
@@ -521,6 +584,7 @@ MSMS_HD void msms_eval_sdf_point(
                     double c1 = u1 * inv_up;
                     double c2 = u2 * inv_up;
                     best_d2 = d2;
+                    best_d = sqrt(d2);
                     best_px = ag->mx + c1 * ag->e1x + c2 * ag->e2x;
                     best_py = ag->my + c1 * ag->e1y + c2 * ag->e2y;
                     best_pz = ag->mz + c1 * ag->e1z + c2 * ag->e2z;
@@ -561,6 +625,10 @@ MSMS_HD void msms_eval_sdf_point(
                             double dist2 = dx * dx + dy * dy + dz * dz;
                             double ri_exp = ar_exp[i];
                             if (dist2 >= ri_exp * ri_exp || dist2 <= 1e-18) continue;
+                            if (best_type != 0) {
+                                double r_min = ri_exp - best_d - 1e-12;
+                                if (r_min > 0.0 && dist2 < r_min * r_min) continue;
+                            }
                             double dist = sqrt(dist2);
                             double dc = ri_exp - dist;
                             double dc2 = dc * dc;
@@ -586,6 +654,7 @@ MSMS_HD void msms_eval_sdf_point(
                             }
                             if (valid) {
                                 best_d2 = dc2;
+                                best_d = dc;
                                 best_px = pcx; best_py = pcy; best_pz = pcz;
                                 best_type = 3;
                                 best_atom = i;
@@ -598,7 +667,7 @@ MSMS_HD void msms_eval_sdf_point(
     }
 
     if (best_type != 0) {
-        out->phi = rp - sqrt(best_d2);
+        out->phi = rp - best_d;
         out->px = best_px; out->py = best_py; out->pz = best_pz;
         out->surf_type = best_type;
         out->atom_idx = best_atom;

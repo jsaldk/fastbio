@@ -45,6 +45,27 @@ Workload                                      Mode                   Speedup   T
 
 *Note: Single-command GPU timings include ~0.35–0.50s CUDA context initialization and run host grid/mesh assembly on a single Slurm CPU core.*
 
+### v0.2.0 Upgrade Benchmarks (msms-fast v0.1.0 -> v0.2.0, CPU AVX2)
+
+Adds single-pass AVX2/AVX-512 `sqrt`-free and division-free circle-arc neighbor filtering with a 64-sector exact full-coverage early exit, cell-AABB lower-bound pruning and `sqrt`-free contact rejection in exact SDF evaluation, deterministic `FxHash` and root-index tie-breaking (fixing multi-copy `1t != 8t != 16t` component ordering), hoisted Gauss-Bonnet scratch buffers, in-place vertex projection, zero-concat narrow-band SDF evaluation, chord-interval atom splatting, parallel area/volume reduction, and stack-buffered `.vert`/`.face`/`.area` writers:
+
+```text
+Workload                                      Mode              Speedup   v0.1.0 -> v0.2.0   RSS v0.1.0 -> v0.2.0         Parity
+-----------------------------------------------------------------------------------------------------------------------------------------
+prot_3k5 (3,500 atoms dense, d=1.0 tses)      CPU 1t (AVX2)       4.5x    3.962s -> 0.887s   15.0 MiB -> 15.0 MiB (0 VRAM) 100% bit-exact
+prot_3k5 (3,500 atoms dense, d=3.0 tses)      CPU 8t (AVX2)       3.6x    0.656s -> 0.181s   13.0 MiB -> 12.0 MiB (0 VRAM) 100% bit-exact
+crn_5x5x4 (32,700 atoms, -surface ases)       CPU 1t (AVX2)       1.6x    1.792s -> 1.105s   46.7 MiB -> 52.6 MiB (0 VRAM) 100% bit-exact
+crn_5x5x4 (32,700 atoms, -surface ases)       CPU 16t (AVX2)      1.4x    0.260s -> 0.186s   55.1 MiB -> 54.3 MiB (0 VRAM) 100% bit-exact
+crn_5x5x4 (32,700 atoms, d=1.0 tses)          CPU 1t (AVX2)       1.4x    2.089s -> 1.498s   64.6 MiB -> 64.1 MiB (0 VRAM) 100% bit-exact
+crn_5x5x4 (32,700 atoms, d=1.0 tses)          CPU 16t (AVX2)      1.1x    0.333s -> 0.303s   61.4 MiB -> 65.8 MiB (0 VRAM) 100% bit-exact
+crn_5x5x4 (32,700 atoms, d=3.0 tses)          CPU 16t (AVX2)      1.2x    0.431s -> 0.372s   89.7 MiB -> 97.0 MiB (0 VRAM) 100% bit-exact
+crn_3x3x3 (8,829 atoms, d=1.0 tses)           CPU 1t (AVX2)       1.3x    0.614s -> 0.483s   21.2 MiB -> 21.0 MiB (0 VRAM) 1t==8t==16t exact
+crn_3x3x3 (8,829 atoms, d=1.0 tses)           CPU 8t (AVX2)       1.3x    0.148s -> 0.116s   16.0 MiB -> 17.4 MiB (0 VRAM) 1t==8t==16t exact
+crn_3x3x3 (8,829 atoms, d=3.0 tses)           CPU 1t (AVX2)       1.1x    0.859s -> 0.762s   34.2 MiB -> 32.3 MiB (0 VRAM) 100% bit-exact
+crn_2x2x2 (2,616 atoms, d=3.0 tses)           CPU 1t (AVX2)       1.2x    0.316s -> 0.267s   14.0 MiB -> 13.8 MiB (0 VRAM) 100% bit-exact
+1crn (327 atoms, d=3.0 tses)                  CPU 8t (AVX2)       1.0x    0.027s -> 0.026s   12.0 MiB -> 12.0 MiB (0 VRAM) 100% bit-exact
+```
+
 ---
 
 ## Scientific Parity vs Stock MSMS v2.6.1

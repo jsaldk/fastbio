@@ -200,6 +200,7 @@ impl PointGrid {
         let n_cells = (nx as usize) * (ny as usize) * (nz as usize);
 
         let mut counts = vec![0i32; n_cells];
+        let mut cboxes: Vec<[i32; 6]> = Vec::with_capacity(abox.len());
         for b in &abox {
             let x0 = (((b[0] - ox) * inv_cell).floor() as i32).clamp(0, nx - 1);
             let y0 = (((b[1] - oy) * inv_cell).floor() as i32).clamp(0, ny - 1);
@@ -207,6 +208,7 @@ impl PointGrid {
             let x1 = (((b[3] - ox) * inv_cell).floor() as i32).clamp(0, nx - 1);
             let y1 = (((b[4] - oy) * inv_cell).floor() as i32).clamp(0, ny - 1);
             let z1 = (((b[5] - oz) * inv_cell).floor() as i32).clamp(0, nz - 1);
+            cboxes.push([x0, y0, z0, x1, y1, z1]);
             for iz in z0..=z1 {
                 for iy in y0..=y1 {
                     let row = ((iz * ny + iy) * nx) as usize;
@@ -223,13 +225,7 @@ impl PointGrid {
         let total = cell_off[n_cells] as usize;
         let mut cursor = cell_off[..n_cells].to_vec();
         let mut cell_idx = vec![0i32; total];
-        for (aid, b) in abox.iter().enumerate() {
-            let x0 = (((b[0] - ox) * inv_cell).floor() as i32).clamp(0, nx - 1);
-            let y0 = (((b[1] - oy) * inv_cell).floor() as i32).clamp(0, ny - 1);
-            let z0 = (((b[2] - oz) * inv_cell).floor() as i32).clamp(0, nz - 1);
-            let x1 = (((b[3] - ox) * inv_cell).floor() as i32).clamp(0, nx - 1);
-            let y1 = (((b[4] - oy) * inv_cell).floor() as i32).clamp(0, ny - 1);
-            let z1 = (((b[5] - oz) * inv_cell).floor() as i32).clamp(0, nz - 1);
+        for (aid, &[x0, y0, z0, x1, y1, z1]) in cboxes.iter().enumerate() {
             for iz in z0..=z1 {
                 for iy in y0..=y1 {
                     let row = ((iz * ny + iy) * nx) as usize;

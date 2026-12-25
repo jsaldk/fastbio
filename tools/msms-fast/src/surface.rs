@@ -8,8 +8,57 @@ use crate::ffi::{
 use crate::gpu::{GpuEngine, MsmsCudaSdfArgs};
 use crate::grid::PointGrid;
 use crate::input::AtomSet;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// Zero-dependency deterministic FxHash for fast integer-key hash maps.
+#[derive(Default)]
+struct FxHasher {
+    hash: u64,
+}
+
+impl FxHasher {
+    const K: u64 = 0x517cc1b727220a95;
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut i = 0;
+        while i + 8 <= bytes.len() {
+            let v = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+            self.add(v);
+            i += 8;
+        }
+        if i + 4 <= bytes.len() {
+            let v = u32::from_ne_bytes(bytes[i..i + 4].try_into().unwrap()) as u64;
+            self.add(v);
+            i += 4;
+        }
+        while i < bytes.len() {
+            self.add(bytes[i] as u64);
+            i += 1;
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, i: u8) { self.add(i as u64); }
+    #[inline]
+    fn write_i32(&mut self, i: i32) { self.add(i as u32 as u64); }
+    #[inline]
+    fn write_usize(&mut self, i: usize) { self.add(i as u64); }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+type FastSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
 
 const TWO_PI: f64 = 2.0 * PI;
 
@@ -347,40 +396,85 @@ impl CoarseExteriorGrid {
         });
 
         let mut is_ext = vec![0u8; total];
-        let mut q = VecDeque::with_capacity(total / 8);
-        if occ[0] == 0 {
-            is_ext[0] = 1;
-            q.push_back(0usize);
-        }
         let stride_y = nx;
         let stride_z = nx * ny;
-        while let Some(u) = q.pop_front() {
-            let ix = u % nx;
-            let iy = (u / nx) % ny;
-            let iz = u / stride_z;
-            if ix > 0 {
-                let v = u - 1;
-                if occ[v] == 0 && is_ext[v] == 0 { is_ext[v] = 1; q.push_back(v); }
+        if total <= u32::MAX as usize {
+            let mut q: Vec<u32> = Vec::with_capacity(total / 8);
+            let mut head = 0usize;
+            if occ[0] == 0 {
+                is_ext[0] = 1;
+                q.push(0u32);
             }
-            if ix + 1 < nx {
-                let v = u + 1;
-                if occ[v] == 0 && is_ext[v] == 0 { is_ext[v] = 1; q.push_back(v); }
+            while head < q.len() {
+                let u = q[head] as usize;
+                head += 1;
+                let iz = u / stride_z;
+                let rem = u - iz * stride_z;
+                let iy = rem / stride_y;
+                let ix = rem - iy * stride_y;
+                if ix > 0 {
+                    let v = u - 1;
+                    if occ[v] == 0 && is_ext[v] == 0 { is_ext[v] = 1; q.push(v as u32); }
+                }
+                if ix + 1 < nx {
+                    let v = u + 1;
+                    if occ[v] == 0 && is_ext[v] == 0 { is_ext[v] = 1; q.push(v as u32); }
+                }
+                if iy > 0 {
+                    let v = u - stride_y;
+                    if occ[v] == 0 && is_ext[v] == 0 { is_ext[v] = 1; q.push(v as u32); }
+                }
+                if iy + 1 < ny {
+                    let v = u + stride_y;
+                    if occ[v] == 0 && is_ext[v] == 0 { is_ext[v] = 1; q.push(v as u32); }
+                }
+                if iz > 0 {
+                    let v = u - stride_z;
+                    if occ[v] == 0 && is_ext[v] == 0 { is_ext[v] = 1; q.push(v as u32); }
+                }
+                if iz + 1 < nz {
+                    let v = u + stride_z;
+                    if occ[v] == 0 && is_ext[v] == 0 { is_ext[v] = 1; q.push(v as u32); }
+                }
             }
-            if iy > 0 {
-                let v = u - stride_y;
-                if occ[v] == 0 && is_ext[v] == 0 { is_ext[v] = 1; q.push_back(v); }
+        } else {
+            let mut q: Vec<usize> = Vec::with_capacity(total / 8);
+            let mut head = 0usize;
+            if occ[0] == 0 {
+                is_ext[0] = 1;
+                q.push(0usize);
             }
-            if iy + 1 < ny {
-                let v = u + stride_y;
-                if occ[v] == 0 && is_ext[v] == 0 { is_ext[v] = 1; q.push_back(v); }
-            }
-            if iz > 0 {
-                let v = u - stride_z;
-                if occ[v] == 0 && is_ext[v] == 0 { is_ext[v] = 1; q.push_back(v); }
-            }
-            if iz + 1 < nz {
-                let v = u + stride_z;
-                if occ[v] == 0 && is_ext[v] == 0 { is_ext[v] = 1; q.push_back(v); }
+            while head < q.len() {
+                let u = q[head];
+                head += 1;
+                let iz = u / stride_z;
+                let rem = u - iz * stride_z;
+                let iy = rem / stride_y;
+                let ix = rem - iy * stride_y;
+                if ix > 0 {
+                    let v = u - 1;
+                    if occ[v] == 0 && is_ext[v] == 0 { is_ext[v] = 1; q.push(v); }
+                }
+                if ix + 1 < nx {
+                    let v = u + 1;
+                    if occ[v] == 0 && is_ext[v] == 0 { is_ext[v] = 1; q.push(v); }
+                }
+                if iy > 0 {
+                    let v = u - stride_y;
+                    if occ[v] == 0 && is_ext[v] == 0 { is_ext[v] = 1; q.push(v); }
+                }
+                if iy + 1 < ny {
+                    let v = u + stride_y;
+                    if occ[v] == 0 && is_ext[v] == 0 { is_ext[v] = 1; q.push(v); }
+                }
+                if iz > 0 {
+                    let v = u - stride_z;
+                    if occ[v] == 0 && is_ext[v] == 0 { is_ext[v] = 1; q.push(v); }
+                }
+                if iz + 1 < nz {
+                    let v = u + stride_z;
+                    if occ[v] == 0 && is_ext[v] == 0 { is_ext[v] = 1; q.push(v); }
+                }
             }
         }
         Self { ox, oy, oz, inv_h, nx, ny, nz, is_ext }
@@ -521,7 +615,6 @@ pub fn compute_surface(
     let mut nbr_idx = vec![0i32; total_nbrs];
     let nbr_idx_ptr = nbr_idx.as_mut_ptr() as usize;
     run_chunks(n, threads, |lo, hi| {
-        let mut dummy = vec![0i32; hi - lo];
         unsafe {
             msms_find_neighbors_range(
                 atoms.x.as_ptr(),
@@ -541,7 +634,7 @@ pub fn compute_surface(
                 lo as i32,
                 hi as i32,
                 cfg.simd_mode,
-                dummy.as_mut_ptr(),
+                std::ptr::null_mut(),
                 nbr_idx_ptr as *mut i32,
                 nbr_off[lo..].as_ptr(),
             );
@@ -658,8 +751,9 @@ pub fn compute_surface(
         out
     };
 
-    // Deduplicate valid probe vertices p_{ijk} canonically.
-    let mut probe_map: HashMap<(i32, i32, i32, u8), i32> = HashMap::with_capacity(raw_arcs.len());
+    // Deduplicate valid probe vertices p_{ijk} canonically (deterministic FxHash).
+    let mut probe_map: FastMap<(i32, i32, i32, u8), i32> =
+        FastMap::with_capacity_and_hasher(raw_arcs.len(), BuildHasherDefault::default());
     let mut probes: Vec<MsmsProbeGeom> = Vec::with_capacity(raw_arcs.len());
     let mut arcs: Vec<ArcRecord> = Vec::with_capacity(raw_arcs.len());
     let mut atom_has_arc = vec![false; n];
@@ -774,10 +868,10 @@ pub fn compute_surface(
     }
 
     let ext_grid = CoarseExteriorGrid::build(atoms, &r_exp, rp, threads);
-    let mut root_touches_ext: HashMap<usize, bool> = HashMap::new();
-    let mut root_max_x: HashMap<usize, f64> = HashMap::new();
-    let mut root_size: HashMap<usize, usize> = HashMap::new();
-    let mut root_atoms: HashMap<usize, Vec<i32>> = HashMap::new();
+    let mut root_touches_ext: FastMap<usize, bool> = FastMap::default();
+    let mut root_max_x: FastMap<usize, f64> = FastMap::default();
+    let mut root_size: FastMap<usize, usize> = FastMap::default();
+    let mut root_atoms: FastMap<usize, Vec<i32>> = FastMap::default();
 
     for (pid, pr) in probes.iter().enumerate() {
         let r = uf.find(pid);
@@ -816,7 +910,8 @@ pub fn compute_surface(
         }
     }
 
-    // Select main exterior component (largest exterior RS shell; ties broken by max x).
+    // Select main exterior component (largest exterior RS shell; ties broken by max x,
+    // then smallest root index for 100% determinism across runs/thread counts).
     // Only merge another exterior subgraph into Component 0 if it shares an atom with
     // Component 0 (handles multi-loop genus>=1 rings while keeping detached chains/waters
     // in separate components, matching stock MSMS v2.6.1!).
@@ -830,7 +925,9 @@ pub fn compute_surface(
                 None => true,
                 Some(prev) => {
                     let psz = *root_size.get(&prev).unwrap_or(&0);
-                    (sz > psz) || (sz == psz && xval > best_ext_x)
+                    (sz > psz)
+                        || (sz == psz && xval > best_ext_x)
+                        || (sz == psz && xval == best_ext_x && r < prev)
                 }
             };
             if is_better {
@@ -841,19 +938,23 @@ pub fn compute_surface(
     }
     if main_ext_root.is_none() {
         for (&r, &xval) in &root_max_x {
-            if xval > best_ext_x {
+            let is_better = match main_ext_root {
+                None => true,
+                Some(prev) => xval > best_ext_x || (xval == best_ext_x && r < prev),
+            };
+            if is_better {
                 best_ext_x = xval;
                 main_ext_root = Some(r);
             }
         }
     }
 
-    let mut comp_root_map: HashMap<usize, usize> = HashMap::new();
+    let mut comp_root_map: FastMap<usize, usize> = FastMap::default();
     let mut n_comps = 0usize;
     if let Some(mr) = main_ext_root {
         comp_root_map.insert(mr, 0);
         n_comps = 1;
-        let mut comp0_atoms: HashSet<i32> = HashSet::new();
+        let mut comp0_atoms: FastSet<i32> = FastSet::default();
         if let Some(v) = root_atoms.get(&mr) {
             for &a in v { comp0_atoms.insert(a); }
         }
@@ -895,11 +996,13 @@ pub fn compute_surface(
     extra_roots.sort_by(|a, b| {
         let sa = root_size[a];
         let sb = root_size[b];
-        sb.cmp(&sa).then_with(|| {
-            let xa = root_max_x[a];
-            let xb = root_max_x[b];
-            xb.partial_cmp(&xa).unwrap_or(std::cmp::Ordering::Equal)
-        })
+        sb.cmp(&sa)
+            .then_with(|| {
+                let xa = root_max_x[a];
+                let xb = root_max_x[b];
+                xb.partial_cmp(&xa).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.cmp(b))
     });
     for r in extra_roots {
         comp_root_map.insert(r, n_comps);
@@ -1007,15 +1110,21 @@ pub fn compute_surface(
         comp_exposed_atoms[cid].push(ai);
     }
 
-    // Parallel exact Gauss-Bonnet SAS & Contact SES per atom.
+    // Parallel exact Gauss-Bonnet SAS & Contact SES per atom (hoisted thread scratch buffers).
     let mut atom_gb: Vec<Vec<(usize, f64, f64)>> = vec![Vec::new(); n];
     let gb_ptr = atom_gb.as_mut_ptr() as usize;
     run_chunks(n, threads, |lo, hi| {
+        let mut cids_present: Vec<usize> = Vec::with_capacity(8);
+        let mut sub: Vec<&AtomDirectedArc> = Vec::with_capacity(64);
+        let mut used: Vec<bool> = Vec::with_capacity(64);
         for i in lo..hi {
             if atom_arcs[i].is_empty() {
                 continue;
             }
-            let mut cids_present: Vec<usize> = atom_arcs[i].iter().map(|a| a.comp_id).collect();
+            cids_present.clear();
+            for a in &atom_arcs[i] {
+                cids_present.push(a.comp_id);
+            }
             cids_present.sort_unstable();
             cids_present.dedup();
             let ci = [atoms.x[i], atoms.y[i], atoms.z[i]];
@@ -1023,13 +1132,16 @@ pub fn compute_surface(
             let ri = atoms.r[i];
             let mut res_i = Vec::with_capacity(cids_present.len());
 
-            for cid in cids_present {
-                let sub: Vec<&AtomDirectedArc> = atom_arcs[i]
-                    .iter()
-                    .filter(|a| a.comp_id == cid)
-                    .collect();
+            for &cid in &cids_present {
+                sub.clear();
+                for a in &atom_arcs[i] {
+                    if a.comp_id == cid {
+                        sub.push(a);
+                    }
+                }
                 let m = sub.len();
-                let mut used = vec![false; m];
+                used.clear();
+                used.resize(m, false);
                 let mut omega_sum = 0.0f64;
 
                 for start in 0..m {
@@ -1317,9 +1429,12 @@ pub fn compute_surface(
                             }
                             let area = rp2 * spherical_triangle_solid_angle(va, vb, vc);
                             tot += area;
-                            let d0 = ((qx - atoms.x[a0]).powi(2) + (qy - atoms.y[a0]).powi(2) + (qz - atoms.z[a0]).powi(2)).sqrt() - atoms.r[a0];
-                            let d1 = ((qx - atoms.x[a1]).powi(2) + (qy - atoms.y[a1]).powi(2) + (qz - atoms.z[a1]).powi(2)).sqrt() - atoms.r[a1];
-                            let d2 = ((qx - atoms.x[a2]).powi(2) + (qy - atoms.y[a2]).powi(2) + (qz - atoms.z[a2]).powi(2)).sqrt() - atoms.r[a2];
+                            let d0x = qx - atoms.x[a0]; let d0y = qy - atoms.y[a0]; let d0z = qz - atoms.z[a0];
+                            let d1x = qx - atoms.x[a1]; let d1y = qy - atoms.y[a1]; let d1z = qz - atoms.z[a1];
+                            let d2x = qx - atoms.x[a2]; let d2y = qy - atoms.y[a2]; let d2z = qz - atoms.z[a2];
+                            let d0 = (d0x * d0x + d0y * d0y + d0z * d0z).sqrt() - atoms.r[a0];
+                            let d1 = (d1x * d1x + d1y * d1y + d1z * d1z).sqrt() - atoms.r[a1];
+                            let d2 = (d2x * d2x + d2y * d2y + d2z * d2z).sqrt() - atoms.r[a2];
                             if d0 <= d1 && d0 <= d2 { split[0] += area; }
                             else if d1 <= d2 { split[1] += area; }
                             else { split[2] += area; }
@@ -1572,9 +1687,12 @@ fn triangulate_component(
                             let dy = (oy + iy as f64 * h) - cy;
                             let dyz2 = dy * dy + dz2;
                             if dyz2 >= r_nb2 { continue; }
+                            let xspan = (r_nb2 - dyz2).sqrt();
+                            let ix_lo = (((cx - xspan - ox) * inv_h).floor() as isize).clamp(x0 as isize, x1 as isize) as usize;
+                            let ix_hi = (((cx + xspan - ox) * inv_h).ceil() as isize).clamp(x0 as isize, x1 as isize) as usize;
                             let row = (zbase + iy) * nx;
                             let mut hit = false;
-                            for ix in x0..=x1 {
+                            for ix in ix_lo..=ix_hi {
                                 let dx = (ox + ix as f64 * h) - cx;
                                 let d2 = dx * dx + dyz2;
                                 if d2 >= r_nb2 { continue; }
@@ -1663,18 +1781,6 @@ fn triangulate_component(
         }
     });
     drop(state);
-
-    let n_nb: usize = nb_chunks.iter().map(|c| c.0.len()).sum();
-    let mut nb_gid = Vec::with_capacity(n_nb);
-    let mut nb_x = Vec::with_capacity(n_nb);
-    let mut nb_y = Vec::with_capacity(n_nb);
-    let mut nb_z = Vec::with_capacity(n_nb);
-    for (g, x, y, z) in nb_chunks {
-        nb_gid.extend_from_slice(&g);
-        nb_x.extend_from_slice(&x);
-        nb_y.extend_from_slice(&y);
-        nb_z.extend_from_slice(&z);
-    }
 
     let ctx = MsmsSdfContext {
         n_atoms: atoms.len() as i32,
@@ -1767,35 +1873,58 @@ fn triangulate_component(
         e_nz: egrid.nz,
     };
 
-    // Exact narrow-band SDF evaluation (CPU SIMD or opt-in CUDA).
-    let mut nb_phi = vec![0.0f64; n_nb];
-    if n_nb > 0 {
-        if let Some(g) = gpu {
+    // Exact narrow-band SDF evaluation (CPU SIMD zero-concat or opt-in CUDA).
+    if let Some(g) = gpu {
+        let n_nb: usize = nb_chunks.iter().map(|c| c.0.len()).sum();
+        if n_nb > 0 {
+            let mut nb_gid = Vec::with_capacity(n_nb);
+            let mut nb_x = Vec::with_capacity(n_nb);
+            let mut nb_y = Vec::with_capacity(n_nb);
+            let mut nb_z = Vec::with_capacity(n_nb);
+            for (gid, x, y, z) in &nb_chunks {
+                nb_gid.extend_from_slice(gid);
+                nb_x.extend_from_slice(x);
+                nb_y.extend_from_slice(y);
+                nb_z.extend_from_slice(z);
+            }
+            let mut nb_phi = vec![0.0f64; n_nb];
             g.eval_sdf(&cuda_args, &nb_x, &nb_y, &nb_z, &mut nb_phi)?;
-        } else {
-            let nb_phi_ptr = nb_phi.as_mut_ptr() as usize;
-            run_chunks(n_nb, threads, |lo, hi| unsafe {
-                msms_eval_sdf_range(
-                    &ctx,
-                    nb_x.as_ptr(),
-                    nb_y.as_ptr(),
-                    nb_z.as_ptr(),
-                    lo as i32,
-                    hi as i32,
-                    simd_mode,
-                    nb_phi_ptr as *mut f64,
-                );
-            });
+            for k in 0..n_nb {
+                phi[nb_gid[k]] = nb_phi[k] as f32;
+            }
         }
+    } else {
+        let phi_ptr = phi.as_mut_ptr() as usize;
+        std::thread::scope(|s| {
+            for (gids, xs, ys, zs) in &nb_chunks {
+                if gids.is_empty() {
+                    continue;
+                }
+                let ctx_ref = &ctx;
+                s.spawn(move || {
+                    let m = gids.len();
+                    let mut local_phi = vec![0.0f64; m];
+                    unsafe {
+                        msms_eval_sdf_range(
+                            ctx_ref,
+                            xs.as_ptr(),
+                            ys.as_ptr(),
+                            zs.as_ptr(),
+                            0,
+                            m as i32,
+                            simd_mode,
+                            local_phi.as_mut_ptr(),
+                        );
+                        let pbase = phi_ptr as *mut f32;
+                        for k in 0..m {
+                            *pbase.add(gids[k]) = local_phi[k] as f32;
+                        }
+                    }
+                });
+            }
+        });
     }
-    for k in 0..n_nb {
-        phi[nb_gid[k]] = nb_phi[k] as f32;
-    }
-    drop(nb_gid);
-    drop(nb_x);
-    drop(nb_y);
-    drop(nb_z);
-    drop(nb_phi);
+    drop(nb_chunks);
 
     // ------------------------------------------------------------------
     // Parallel Dual Surface Nets: active cubes -> exact SES projection -> quads
@@ -1891,22 +2020,19 @@ fn triangulate_component(
 
     let n_verts: usize = cube_chunks.iter().map(|c| c.0.len()).sum();
     let mut cube_vid = vec![-1i32; cnx * cny * cnz];
-    let mut v0x = Vec::with_capacity(n_verts);
-    let mut v0y = Vec::with_capacity(n_verts);
-    let mut v0z = Vec::with_capacity(n_verts);
+    let mut vx = Vec::with_capacity(n_verts);
+    let mut vy = Vec::with_capacity(n_verts);
+    let mut vz = Vec::with_capacity(n_verts);
     for (cids, xs, ys, zs) in cube_chunks {
-        let base = v0x.len() as i32;
+        let base = vx.len() as i32;
         for (k, &cid) in cids.iter().enumerate() {
             cube_vid[cid] = base + k as i32;
         }
-        v0x.extend_from_slice(&xs);
-        v0y.extend_from_slice(&ys);
-        v0z.extend_from_slice(&zs);
+        vx.extend_from_slice(&xs);
+        vy.extend_from_slice(&ys);
+        vz.extend_from_slice(&zs);
     }
 
-    let mut vx = vec![0.0f64; n_verts];
-    let mut vy = vec![0.0f64; n_verts];
-    let mut vz = vec![0.0f64; n_verts];
     let mut vnx = vec![0.0f64; n_verts];
     let mut vny = vec![0.0f64; n_verts];
     let mut vnz = vec![0.0f64; n_verts];
@@ -1916,6 +2042,9 @@ fn triangulate_component(
     let max_disp = 0.72 * h;
     if n_verts > 0 {
         if let Some(g) = gpu {
+            let v0x = vx.clone();
+            let v0y = vy.clone();
+            let v0z = vz.clone();
             g.project_vertices(
                 &cuda_args,
                 &v0x,
@@ -1943,9 +2072,9 @@ fn triangulate_component(
             run_chunks(n_verts, threads, |lo, hi| unsafe {
                 msms_project_vertices_range(
                     &ctx,
-                    v0x.as_ptr(),
-                    v0y.as_ptr(),
-                    v0z.as_ptr(),
+                    p_vx as *const f64,
+                    p_vy as *const f64,
+                    p_vz as *const f64,
                     max_disp,
                     lo as i32,
                     hi as i32,
@@ -1962,9 +2091,6 @@ fn triangulate_component(
             });
         }
     }
-    drop(v0x);
-    drop(v0y);
-    drop(v0z);
 
     // Parallel manifold quad emission (deterministic Z-slice chunks concatenated in order).
     let n_qchunks = threads.min(cnz).max(1);
@@ -2079,19 +2205,46 @@ fn triangulate_component(
         }
     }
 
+    let n_av_chunks = if n_faces < 8192 { 1 } else { threads.min(16) };
+    let mut av_partials = vec![(0.0f64, 0.0f64); n_av_chunks];
+    let av_chunk = (n_faces + n_av_chunks - 1) / n_av_chunks;
+    std::thread::scope(|s| {
+        for (ci, slot) in av_partials.iter_mut().enumerate() {
+            let lo = ci * av_chunk;
+            let hi = (lo + av_chunk).min(n_faces);
+            if lo >= hi {
+                continue;
+            }
+            let fv1 = &f_v1;
+            let fv2 = &f_v2;
+            let fv3 = &f_v3;
+            let vxr = &vx;
+            let vyr = &vy;
+            let vzr = &vz;
+            s.spawn(move || {
+                let mut a_sum = 0.0f64;
+                let mut v_sum = 0.0f64;
+                for f in lo..hi {
+                    let a = (fv1[f] - 1) as usize;
+                    let b = (fv2[f] - 1) as usize;
+                    let c = (fv3[f] - 1) as usize;
+                    let p0 = [vxr[a], vyr[a], vzr[a]];
+                    let p1 = [vxr[b], vyr[b], vzr[b]];
+                    let p2 = [vxr[c], vyr[c], vzr[c]];
+                    let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                    let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                    a_sum += 0.5 * norm3(cross3(e1, e2));
+                    v_sum += dot3(p0, cross3(p1, p2)) / 6.0;
+                }
+                *slot = (a_sum, v_sum);
+            });
+        }
+    });
     let mut ses_area = 0.0f64;
     let mut ses_volume = 0.0f64;
-    for f in 0..f_v1.len() {
-        let a = (f_v1[f] - 1) as usize;
-        let b = (f_v2[f] - 1) as usize;
-        let c = (f_v3[f] - 1) as usize;
-        let p0 = [vx[a], vy[a], vz[a]];
-        let p1 = [vx[b], vy[b], vz[b]];
-        let p2 = [vx[c], vy[c], vz[c]];
-        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
-        ses_area += 0.5 * norm3(cross3(e1, e2));
-        ses_volume += dot3(p0, cross3(p1, p2)) / 6.0;
+    for (a, v) in av_partials {
+        ses_area += a;
+        ses_volume += v;
     }
 
     let v_sphere: Vec<i32> = v_atom.iter().map(|&a| a + 1).collect();

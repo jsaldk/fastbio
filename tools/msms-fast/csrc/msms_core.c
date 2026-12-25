@@ -47,7 +47,7 @@ static void msms_find_neighbors_scalar(
 ) {
     for (int32_t i = atom_lo; i < atom_hi; ++i) {
         if (buried[i]) {
-            out_counts[i - atom_lo] = 0;
+            if (out_counts) out_counts[i - atom_lo] = 0;
             continue;
         }
         double xi = ax[i], yi = ay[i], zi = az[i], ri = ar_exp[i];
@@ -85,7 +85,7 @@ static void msms_find_neighbors_scalar(
                 }
             }
         }
-        out_counts[i - atom_lo] = cnt;
+        if (out_counts) out_counts[i - atom_lo] = cnt;
     }
 }
 
@@ -128,6 +128,16 @@ int32_t msms_eval_pairs_compact(
     MsmsExposedArc *out_arcs,
     int32_t         out_cap
 ) {
+    int32_t isa = msms_resolve_simd(MSMS_SIMD_AUTO);
+    if (isa == MSMS_SIMD_AVX512) {
+        return msms_eval_pairs_compact_avx512(
+            pair_i, pair_j, pair_lo, pair_hi,
+            ax, ay, az, ar_exp, nbr_off, nbr_idx, out_arcs, out_cap);
+    } else if (isa == MSMS_SIMD_AVX2) {
+        return msms_eval_pairs_compact_avx2(
+            pair_i, pair_j, pair_lo, pair_hi,
+            ax, ay, az, ar_exp, nbr_off, nbr_idx, out_arcs, out_cap);
+    }
     MsmsExposedArc tmp[MSMS_MAX_ARCS_PER_PAIR];
     int32_t total = 0;
     for (int32_t p = pair_lo; p < pair_hi; ++p) {
