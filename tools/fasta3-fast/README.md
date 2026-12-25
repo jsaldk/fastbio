@@ -51,6 +51,22 @@ Measured head-to-head against stock FASTA3 (`ssearch34` / `ssearch34_t` / `fasta
 | **SSEARCH DNA `-n`** (5 × 500, both strands) | **CPU (16t)** (`ssearch34_t -n -T 16` → `fasta3-fast -n -T 16`) | **95.8×** | `48.84s → 0.51s` | `5.0 MiB → 22.7 MiB` | `0 MiB` | **100.00% exact** (`5000/5000`) |
 | **SSEARCH DNA `-n`** (5 × 500, both strands) | **GPU** (RTX A5000) | **29.0×** | `48.96s → 1.69s` | `4.0 MiB → 183.1 MiB` | `214 MiB` | **100.00% exact** (byte-identical to CPU) |
 
+### v0.1.0 → v0.2.0 CPU Upgrade (AMD EPYC 7452 AVX2, median of 3 runs)
+
+v0.2.0 adds unaligned AVX-512 ZMM loads/stores (`_mm512_loadu_*/_mm512_storeu_*`), atomic SIMD capability caching, reusable per-thread aligned `SwWorkspace` buffers, persistent single-scope worker pools across all `(query, tile)` tasks, end-of-target saturation checks and redundant `max(..., 0)` removal in striped `i16` Smith-Waterman, packed 16-byte diagonal state (`DiagState`), specialized rolling k-tuple loops for protein `ktup=2` and DNA, bounds-check-free `rescore_diagonal`, and `restrict`/branchless `max` in scalar/banded SW.
+
+| Workload | Threads | Wall Time (v0.1.0 → v0.2.0) | CPU Time (v0.1.0 → v0.2.0) | Speedup | Peak RSS (v0.1.0 → v0.2.0) | Parity |
+|---|---:|---|---|---:|---|---|
+| **`ssearch` protein** (20 × 10,000) | 1t | `5.670s → 5.600s` | `5.620s → 5.550s` | 1.01× | `10.0 MiB → 10.0 MiB` | Byte-exact |
+| **`ssearch` protein** (20 × 10,000) | 8t | `0.890s → 0.870s` | `5.740s → 5.650s` | 1.02× | `10.9 MiB → 10.9 MiB` | Byte-exact |
+| **`ssearch` protein** (20 × 10,000) | 16t | `0.560s → 0.540s` | `5.850s → 5.740s` | 1.04× | `13.9 MiB → 13.9 MiB` | Byte-exact |
+| **`fasta` protein** (20 × 10,000) | 1t | `14.910s → 13.610s` | `14.830s → 13.510s` | **1.10×** | `10.0 MiB → 10.0 MiB` | Byte-exact |
+| **`fasta` protein** (20 × 10,000) | 8t | `2.060s → 1.860s` | `15.050s → 13.730s` | **1.11×** | `10.0 MiB → 10.0 MiB` | Byte-exact |
+| **`fasta` protein** (20 × 10,000) | 16t | `1.130s → 1.010s` | `15.220s → 13.850s` | **1.12×** | `10.0 MiB → 10.0 MiB` | Byte-exact |
+| **`ssearch` DNA `-n`** (5 × 500) | 1t | `1.560s → 1.580s` | `1.510s → 1.530s` | 0.99× | `7.4 MiB → 7.5 MiB` | Byte-exact |
+| **`ssearch` DNA `-n`** (5 × 500) | 8t | `0.330s → 0.350s` | `1.560s → 1.560s` | 0.94× | `11.0 MiB → 11.0 MiB` | Byte-exact |
+| **`ssearch` DNA `-n`** (5 × 500) | 16t | `0.380s → 0.270s` | `1.570s → 1.570s` | **1.41×** | `10.0 MiB → 14.0 MiB` | Byte-exact |
+
 ### Parity Summary Across Scoring Matrices (5 queries × 2,000 SwissProt targets)
 
 | Matrix & Gap Penalty | Exact Raw SW Score Match | Top-20 Recall | Bit-Score Pearson `r` | `log10(E)` Pearson `r` |

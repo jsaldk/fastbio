@@ -974,7 +974,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/fasta3-fast/README.md">fasta3-fast</a></b><br><sub>FASTA3 v3.4t23 (<code>ssearch</code> / <code>fasta3</code>) · <a href="https://github.com/wrpearson/fasta36">Code</a> · <a href="https://doi.org/10.1073/pnas.85.8.2444">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-14-8-330-5x.svg" alt="14.8-330.5x"><br><sub>330.5× vs 1t / 169.0× vs 16t <code>ssearch</code> (20×10k BL50) · 96.0× DNA <code>-n</code> · 14.8× <code>fasta</code></sub></td>
+      <td><img height="20" src="assets/badges/cpu-14-8-330-5x.svg" alt="14.8-330.5x"><br><sub>330.5× vs 1t / 169.0× vs 16t <code>ssearch</code> (20×10k BL50) · 96.0× DNA <code>-n</code> · 14.8× <code>fasta</code> · v0.2.0: 1.41× DNA (16t) · 1.12× <code>fasta</code> (16t) vs v0.1.0</sub></td>
       <td><sub>241.0s → <b>0.73s</b> (16t) · 48.8s → <b>0.51s</b> (DNA <code>-n</code>)</sub></td>
       <td><sub><b>18.5M</b> RAM (0 VRAM)</sub></td>
       <td><sub>100.00% exact raw SW (BL50/BL62/PAM250/DNA)</sub></td>

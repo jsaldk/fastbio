@@ -11,19 +11,37 @@ static void *aligned_alloc_64(size_t bytes) {
     return ptr;
 }
 
+void *fasta3_sw_ws_alloc(size_t bytes) {
+    void *ptr = NULL;
+    size_t sz = (bytes + 63u) & ~(size_t)63u;
+    if (sz == 0) sz = 64;
+    if (posix_memalign(&ptr, 64, sz) != 0) return NULL;
+    return ptr;
+}
+
+void fasta3_sw_ws_free(void *ws) {
+    free(ws);
+}
+
 int fasta3_detect_simd(void) {
+    static int g_cached_simd = -1;
+    int cached = __atomic_load_n(&g_cached_simd, __ATOMIC_RELAXED);
+    if (cached >= 0) {
+        return cached;
+    }
+    int mode = FASTA3_SIMD_SCALAR;
 #if defined(__x86_64__) || defined(_M_X64)
     __builtin_cpu_init();
     if (__builtin_cpu_supports("avx512f") &&
         __builtin_cpu_supports("avx512bw") &&
         __builtin_cpu_supports("avx512vl")) {
-        return FASTA3_SIMD_AVX512;
-    }
-    if (__builtin_cpu_supports("avx2")) {
-        return FASTA3_SIMD_AVX2;
+        mode = FASTA3_SIMD_AVX512;
+    } else if (__builtin_cpu_supports("avx2")) {
+        mode = FASTA3_SIMD_AVX2;
     }
 #endif
-    return FASTA3_SIMD_SCALAR;
+    __atomic_store_n(&g_cached_simd, mode, __ATOMIC_RELAXED);
+    return mode;
 }
 
 Fasta3SwProfile *fasta3_sw_profile_create(
@@ -128,23 +146,9 @@ void fasta3_sw_profile_free(Fasta3SwProfile *p) {
     free(p);
 }
 
-void fasta3_sw_score_batch(
-    const Fasta3SwProfile *p,
-    const uint8_t *t_concat,
-    const uint64_t *t_offsets,
-    const uint32_t *t_lens,
-    size_t n_targets,
-    int32_t *out_scores)
-{
-    if (!p || n_targets == 0) return;
-
-    int32_t qlen = p->qlen;
-    if (qlen <= 0) {
-        memset(out_scores, 0, n_targets * sizeof(int32_t));
-        return;
-    }
-
-    size_t scalar_bytes = (size_t)(2 * qlen + 16) * sizeof(int32_t);
+size_t fasta3_sw_profile_ws_bytes(const Fasta3SwProfile *p) {
+    if (!p || p->qlen <= 0) return 0;
+    size_t scalar_bytes = (size_t)(2 * p->qlen + 16) * sizeof(int32_t);
     size_t vec_bytes = 0;
     if (p->simd_mode == FASTA3_SIMD_AVX512) {
         size_t b8 = (size_t)3 * (size_t)p->seg_len_u8 * 64u;
@@ -155,9 +159,25 @@ void fasta3_sw_score_batch(
         size_t b16 = (size_t)3 * (size_t)p->seg_len_i16 * 32u;
         vec_bytes = (b8 > b16) ? b8 : b16;
     }
-    size_t ws_bytes = (vec_bytes > scalar_bytes) ? vec_bytes : scalar_bytes;
-    void *ws = aligned_alloc_64(ws_bytes);
-    if (!ws) return;
+    return (vec_bytes > scalar_bytes) ? vec_bytes : scalar_bytes;
+}
+
+void fasta3_sw_score_batch_ws(
+    const Fasta3SwProfile *p,
+    const uint8_t *t_concat,
+    const uint64_t *t_offsets,
+    const uint32_t *t_lens,
+    size_t n_targets,
+    int32_t *out_scores,
+    void *ws)
+{
+    if (!p || n_targets == 0 || !ws) return;
+
+    int32_t qlen = p->qlen;
+    if (qlen <= 0) {
+        memset(out_scores, 0, n_targets * sizeof(int32_t));
+        return;
+    }
 
     int use_u8 = (p->gap_first <= 255 && p->gap_ext <= 255 && p->u8_limit > 0);
     int use_i16 = (p->gap_first <= 32000 && p->gap_ext <= 32000 && p->i16_limit > 0);
@@ -197,6 +217,24 @@ void fasta3_sw_score_batch(
         }
         out_scores[idx] = sc;
     }
+}
 
-    free(ws);
+void fasta3_sw_score_batch(
+    const Fasta3SwProfile *p,
+    const uint8_t *t_concat,
+    const uint64_t *t_offsets,
+    const uint32_t *t_lens,
+    size_t n_targets,
+    int32_t *out_scores)
+{
+    if (!p || n_targets == 0) return;
+    if (p->qlen <= 0) {
+        memset(out_scores, 0, n_targets * sizeof(int32_t));
+        return;
+    }
+    size_t ws_bytes = fasta3_sw_profile_ws_bytes(p);
+    void *ws = fasta3_sw_ws_alloc(ws_bytes);
+    if (!ws) return;
+    fasta3_sw_score_batch_ws(p, t_concat, t_offsets, t_lens, n_targets, out_scores, ws);
+    fasta3_sw_ws_free(ws);
 }

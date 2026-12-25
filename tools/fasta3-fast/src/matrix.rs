@@ -143,6 +143,7 @@ pub fn reverse_complement(seq: &[u8]) -> Vec<u8> {
     seq.iter().rev().map(|&b| complement_dna_sym(b)).collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_matrix(
     name: &str,
     kind: SeqKind,
@@ -387,8 +388,6 @@ pub fn dna_5_4() -> ScoringMatrix {
                 // Disjoint ambiguous codes
                 if ci == 1 && cj == 2 || cj == 1 && ci == 2 {
                     -1
-                } else if ci == 1 && cj == 3 || cj == 1 && ci == 3 {
-                    -2
                 } else {
                     -2
                 }

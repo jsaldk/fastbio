@@ -45,18 +45,18 @@ int32_t fasta3_sw_avx2_u8(
     const __m256i vGapExt = _mm256_set1_epi8((char)(uint8_t)p->gap_ext);
     const __m256i vLimit = _mm256_set1_epi8((char)(uint8_t)p->u8_limit);
 
-    __m256i *pvHStore = (__m256i *)ws;
-    __m256i *pvHLoad = pvHStore + seg_len;
-    __m256i *pvE = pvHLoad + seg_len;
+    __m256i *restrict pvHStore = (__m256i *)ws;
+    __m256i *restrict pvHLoad = pvHStore + seg_len;
+    __m256i *restrict pvE = pvHLoad + seg_len;
 
     memset(pvHStore, 0, (size_t)seg_len * sizeof(__m256i));
     memset(pvE, 0, (size_t)seg_len * sizeof(__m256i));
 
     __m256i vMaxScore = vZero;
-    const __m256i *prof_base = (const __m256i *)p->prof_u8;
+    const __m256i *restrict prof_base = (const __m256i *)p->prof_u8;
 
     for (int32_t j = 0; j < tlen; ++j) {
-        const __m256i *vP = prof_base + (size_t)t[j] * (size_t)seg_len;
+        const __m256i *restrict vP = prof_base + (size_t)t[j] * (size_t)seg_len;
         __m256i vF = vZero;
 
         /* Swap HLoad and HStore */
@@ -92,7 +92,7 @@ int32_t fasta3_sw_avx2_u8(
             __m256i vHCur = _mm256_load_si256(pvHStore + k);
             __m256i vHSub = _mm256_subs_epu8(vHCur, vGapFirst);
             __m256i vDiff = _mm256_subs_epu8(vF, vHSub);
-            if (_mm256_testz_si256(vDiff, vDiff)) {
+            if (__builtin_expect(_mm256_testz_si256(vDiff, vDiff), 1)) {
                 break;
             }
             vHCur = _mm256_max_epu8(vHCur, vF);
@@ -109,14 +109,12 @@ int32_t fasta3_sw_avx2_u8(
                 k = 0;
             }
         }
-
-        /* Early saturation check: if any lane >= u8_limit, fall back to i16 */
-        __m256i vSat = _mm256_subs_epu8(vMaxScore, vLimit);
-        if (!_mm256_testz_si256(vSat, vSat)) {
-            return -1;
-        }
     }
 
+    __m256i vSat = _mm256_subs_epu8(vMaxScore, vLimit);
+    if (__builtin_expect(!_mm256_testz_si256(vSat, vSat), 0)) {
+        return -1;
+    }
     int32_t best = hmax_epu8(vMaxScore);
     if (best >= p->u8_limit) return -1;
     return best;
@@ -131,18 +129,18 @@ int32_t fasta3_sw_avx2_i16(
     const __m256i vGapExt = _mm256_set1_epi16((int16_t)p->gap_ext);
     const __m256i vLimit = _mm256_set1_epi16((int16_t)p->i16_limit);
 
-    __m256i *pvHStore = (__m256i *)ws;
-    __m256i *pvHLoad = pvHStore + seg_len;
-    __m256i *pvE = pvHLoad + seg_len;
+    __m256i *restrict pvHStore = (__m256i *)ws;
+    __m256i *restrict pvHLoad = pvHStore + seg_len;
+    __m256i *restrict pvE = pvHLoad + seg_len;
 
     memset(pvHStore, 0, (size_t)seg_len * sizeof(__m256i));
     memset(pvE, 0, (size_t)seg_len * sizeof(__m256i));
 
     __m256i vMaxScore = vZero;
-    const __m256i *prof_base = (const __m256i *)p->prof_i16;
+    const __m256i *restrict prof_base = (const __m256i *)p->prof_i16;
 
     for (int32_t j = 0; j < tlen; ++j) {
-        const __m256i *vP = prof_base + (size_t)t[j] * (size_t)seg_len;
+        const __m256i *restrict vP = prof_base + (size_t)t[j] * (size_t)seg_len;
         __m256i vF = vZero;
 
         __m256i *tmp = pvHLoad;
@@ -153,7 +151,6 @@ int32_t fasta3_sw_avx2_i16(
 
         for (int32_t i = 0; i < seg_len; ++i) {
             vH = _mm256_adds_epi16(vH, _mm256_load_si256(vP + i));
-            vH = _mm256_max_epi16(vH, vZero);
 
             __m256i vE = _mm256_load_si256(pvE + i);
             vH = _mm256_max_epi16(vH, vE);
@@ -163,10 +160,10 @@ int32_t fasta3_sw_avx2_i16(
             _mm256_store_si256(pvHStore + i, vH);
 
             __m256i vHOpen = _mm256_max_epi16(_mm256_subs_epi16(vH, vGapFirst), vZero);
-            vE = _mm256_max_epi16(_mm256_max_epi16(_mm256_subs_epi16(vE, vGapExt), vZero), vHOpen);
+            vE = _mm256_max_epi16(_mm256_subs_epi16(vE, vGapExt), vHOpen);
             _mm256_store_si256(pvE + i, vE);
 
-            vF = _mm256_max_epi16(_mm256_max_epi16(_mm256_subs_epi16(vF, vGapExt), vZero), vHOpen);
+            vF = _mm256_max_epi16(_mm256_subs_epi16(vF, vGapExt), vHOpen);
             vH = _mm256_load_si256(pvHLoad + i);
         }
 
@@ -176,7 +173,7 @@ int32_t fasta3_sw_avx2_i16(
             __m256i vHCur = _mm256_load_si256(pvHStore + k);
             __m256i vHSub = _mm256_max_epi16(_mm256_subs_epi16(vHCur, vGapFirst), vZero);
             __m256i vCmp = _mm256_cmpgt_epi16(vF, vHSub);
-            if (_mm256_testz_si256(vCmp, vCmp)) {
+            if (__builtin_expect(_mm256_testz_si256(vCmp, vCmp), 1)) {
                 break;
             }
             vHCur = _mm256_max_epi16(vHCur, vF);
@@ -194,13 +191,12 @@ int32_t fasta3_sw_avx2_i16(
                 k = 0;
             }
         }
-
-        __m256i vSat = _mm256_cmpgt_epi16(vMaxScore, vLimit);
-        if (!_mm256_testz_si256(vSat, vSat)) {
-            return -1;
-        }
     }
 
+    __m256i vSat = _mm256_cmpgt_epi16(vMaxScore, vLimit);
+    if (__builtin_expect(!_mm256_testz_si256(vSat, vSat), 0)) {
+        return -1;
+    }
     int32_t best = hmax_epi16(vMaxScore);
     if (best >= p->i16_limit) return -1;
     return best;

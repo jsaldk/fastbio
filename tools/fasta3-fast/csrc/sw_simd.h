@@ -68,6 +68,24 @@ Fasta3SwProfile *fasta3_sw_profile_create(
 
 void fasta3_sw_profile_free(Fasta3SwProfile *p);
 
+/* Minimum 64-byte aligned workspace size in bytes required for scoring with `p`. */
+size_t fasta3_sw_profile_ws_bytes(const Fasta3SwProfile *p);
+
+/* Reusable 64-byte aligned workspace allocation helpers. */
+void *fasta3_sw_ws_alloc(size_t bytes);
+void fasta3_sw_ws_free(void *ws);
+
+/* Score a batch of targets against one query profile using a caller-owned workspace
+ * (must be 64-byte aligned and at least `fasta3_sw_profile_ws_bytes(p)` bytes). */
+void fasta3_sw_score_batch_ws(
+    const Fasta3SwProfile *p,
+    const uint8_t *t_concat,
+    const uint64_t *t_offsets,
+    const uint32_t *t_lens,
+    size_t n_targets,
+    int32_t *out_scores,
+    void *ws);
+
 /* Score a batch of targets against one query profile.
  * t_concat: concatenated target bytes
  * t_offsets: length n_targets (byte offset of each target in t_concat)

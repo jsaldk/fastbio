@@ -1,10 +1,13 @@
 //! Safe Rust FFI bindings to the C11 AVX-512 / AVX2 / scalar Smith-Waterman kernels.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 pub const SIMD_SCALAR: i32 = 0;
 pub const SIMD_AVX2: i32 = 1;
 pub const SIMD_AVX512: i32 = 2;
+
+static SIMD_CAPS_CACHE: AtomicI32 = AtomicI32::new(-1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SimdMode {
@@ -16,7 +19,7 @@ pub enum SimdMode {
 
 impl SimdMode {
     pub fn resolve(self) -> i32 {
-        let detected = unsafe { fasta3_detect_simd() };
+        let detected = detect_simd();
         match self {
             SimdMode::Auto => detected,
             SimdMode::Avx512 => {
@@ -87,6 +90,22 @@ extern "C" {
 
     fn fasta3_sw_profile_free(p: *mut c_void);
 
+    fn fasta3_sw_profile_ws_bytes(p: *const c_void) -> usize;
+
+    fn fasta3_sw_ws_alloc(bytes: usize) -> *mut c_void;
+
+    fn fasta3_sw_ws_free(ws: *mut c_void);
+
+    fn fasta3_sw_score_batch_ws(
+        p: *const c_void,
+        t_concat: *const u8,
+        t_offsets: *const u64,
+        t_lens: *const u32,
+        n_targets: usize,
+        out_scores: *mut i32,
+        ws: *mut c_void,
+    );
+
     fn fasta3_sw_score_batch(
         p: *const c_void,
         t_concat: *const u8,
@@ -98,7 +117,13 @@ extern "C" {
 }
 
 pub fn detect_simd() -> i32 {
-    unsafe { fasta3_detect_simd() }
+    let cached = SIMD_CAPS_CACHE.load(Ordering::Relaxed);
+    if cached >= 0 {
+        return cached;
+    }
+    let detected = unsafe { fasta3_detect_simd() };
+    SIMD_CAPS_CACHE.store(detected, Ordering::Relaxed);
+    detected
 }
 
 pub fn sw_scalar(
@@ -178,6 +203,50 @@ pub struct SwProfile {
 unsafe impl Send for SwProfile {}
 unsafe impl Sync for SwProfile {}
 
+/// Reusable 64-byte aligned workspace for Farrar SIMD SW scoring.
+pub struct SwWorkspace {
+    ptr: *mut c_void,
+    cap: usize,
+}
+
+impl SwWorkspace {
+    pub fn new(bytes: usize) -> Option<Self> {
+        let alloc = bytes.max(64);
+        let ptr = unsafe { fasta3_sw_ws_alloc(alloc) };
+        if ptr.is_null() {
+            return None;
+        }
+        Some(Self { ptr, cap: alloc })
+    }
+
+    pub fn ensure(&mut self, bytes: usize) -> bool {
+        if bytes <= self.cap {
+            return true;
+        }
+        let next = bytes.max(self.cap.saturating_mul(2)).max(64);
+        let ptr = unsafe { fasta3_sw_ws_alloc(next) };
+        if ptr.is_null() {
+            return false;
+        }
+        if !self.ptr.is_null() {
+            unsafe { fasta3_sw_ws_free(self.ptr) };
+        }
+        self.ptr = ptr;
+        self.cap = next;
+        true
+    }
+}
+
+impl Drop for SwWorkspace {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { fasta3_sw_ws_free(self.ptr) };
+            self.ptr = std::ptr::null_mut();
+            self.cap = 0;
+        }
+    }
+}
+
 impl SwProfile {
     pub fn new(
         q: &[u8],
@@ -208,6 +277,41 @@ impl SwProfile {
             _q_owned: q_owned,
             _mat_owned: mat_owned,
         })
+    }
+
+    pub fn ws_bytes(&self) -> usize {
+        unsafe { fasta3_sw_profile_ws_bytes(self.ptr) }
+    }
+
+    pub fn score_batch_ws(
+        &self,
+        t_concat: &[u8],
+        t_offsets: &[u64],
+        t_lens: &[u32],
+        out_scores: &mut [i32],
+        ws: &mut SwWorkspace,
+    ) {
+        debug_assert_eq!(t_offsets.len(), t_lens.len());
+        debug_assert_eq!(t_offsets.len(), out_scores.len());
+        if t_offsets.is_empty() {
+            return;
+        }
+        let need = self.ws_bytes();
+        if ws.ensure(need) {
+            unsafe {
+                fasta3_sw_score_batch_ws(
+                    self.ptr,
+                    t_concat.as_ptr(),
+                    t_offsets.as_ptr(),
+                    t_lens.as_ptr(),
+                    t_offsets.len(),
+                    out_scores.as_mut_ptr(),
+                    ws.ptr,
+                );
+            }
+        } else {
+            self.score_batch(t_concat, t_offsets, t_lens, out_scores);
+        }
     }
 
     pub fn score_batch(

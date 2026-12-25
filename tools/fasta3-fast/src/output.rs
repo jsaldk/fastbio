@@ -26,10 +26,10 @@ pub fn format_evalue(e: f64) -> String {
     if e == 0.0 {
         return "0".to_string();
     }
-    if e >= 0.01 && e < 10.0 {
+    if (0.01..10.0).contains(&e) {
         let s = format!("{e:.2}");
         s.trim_end_matches('0').trim_end_matches('.').to_string()
-    } else if e >= 10.0 && e < 1000.0 {
+    } else if (10.0..1000.0).contains(&e) {
         format!("{e:.1}")
     } else {
         format!("{e:.2e}")
@@ -44,10 +44,10 @@ pub fn write_header(w: &mut impl Write, cfg: &Config) -> Result<(), String> {
         Program::Ssearch => "SSEARCH",
         Program::Fasta => "FASTA",
     };
-    writeln!(w, "# fasta3-fast ({prog_name}) v0.1.0").map_err(|e| e.to_string())?;
+    writeln!(w, "# fasta3-fast ({prog_name}) v0.2.0").map_err(|e| e.to_string())?;
     if cfg.program == Program::Ssearch {
         writeln!(w, "SSEARCH searches a sequence data bank").map_err(|e| e.to_string())?;
-        writeln!(w, " fasta3-fast v0.1.0 (FASTA3.4/3.6 compatible)").map_err(|e| e.to_string())?;
+        writeln!(w, " fasta3-fast v0.2.0 (FASTA3.4/3.6 compatible)").map_err(|e| e.to_string())?;
         writeln!(w, "Please cite:").map_err(|e| e.to_string())?;
         writeln!(w, " T. F. Smith and M. S. Waterman, (1981) J. Mol. Biol. 147:195-197;")
             .map_err(|e| e.to_string())?;
@@ -55,7 +55,7 @@ pub fn write_header(w: &mut impl Write, cfg: &Config) -> Result<(), String> {
     } else {
         writeln!(w, "FASTA searches a protein or DNA sequence data bank")
             .map_err(|e| e.to_string())?;
-        writeln!(w, " fasta3-fast v0.1.0 (FASTA3.4/3.6 compatible)").map_err(|e| e.to_string())?;
+        writeln!(w, " fasta3-fast v0.2.0 (FASTA3.4/3.6 compatible)").map_err(|e| e.to_string())?;
         writeln!(w, "Please cite:").map_err(|e| e.to_string())?;
         writeln!(w, " W.R. Pearson & D.J. Lipman PNAS (1988) 85:2444-2448\n")
             .map_err(|e| e.to_string())?;
@@ -89,7 +89,7 @@ pub fn write_query_results(
                     Program::Ssearch => "ssearch",
                     Program::Fasta => "fasta",
                 };
-                writeln!(w, "# fasta3-fast {prog} 0.1.0").map_err(|e| e.to_string())?;
+                writeln!(w, "# fasta3-fast {prog} 0.2.0").map_err(|e| e.to_string())?;
                 writeln!(w, "# Query: {} {} - {} {}", q_meta.id, q_meta.desc, q_meta.len, unit)
                     .map_err(|e| e.to_string())?;
                 writeln!(w, "# Database: {}", cfg.library_path).map_err(|e| e.to_string())?;
@@ -397,7 +397,7 @@ fn write_machine10(
         Program::Fasta => "fasta",
     };
     writeln!(w, "; pg_name: fasta3-fast ({prog})").map_err(|e| e.to_string())?;
-    writeln!(w, "; pg_ver: 0.1.0").map_err(|e| e.to_string())?;
+    writeln!(w, "; pg_ver: 0.2.0").map_err(|e| e.to_string())?;
     writeln!(
         w,
         "; pg_matrix: {} ({}:{})",
@@ -458,7 +458,7 @@ pub fn write_footer(w: &mut impl Write, cfg: &Config, q_db: &SeqDb, t_db: &SeqDb
         Program::Ssearch => "SSEARCH",
         Program::Fasta => "FASTA",
     };
-    writeln!(w, "\nFunction used was {prog} [fasta3-fast v0.1.0]")
+    writeln!(w, "\nFunction used was {prog} [fasta3-fast v0.2.0]")
         .map_err(|e| e.to_string())?;
     Ok(())
 }

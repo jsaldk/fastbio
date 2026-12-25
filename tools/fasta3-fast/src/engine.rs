@@ -14,7 +14,7 @@ use crate::fasta_heur::{
 };
 use crate::matrix::{reverse_complement, SeqKind};
 use crate::output::{write_footer, write_header, write_query_results, ScoredHit};
-use crate::simd::SwProfile;
+use crate::simd::{SwProfile, SwWorkspace};
 use crate::stats::ScoreStatsModel;
 
 /// Target database packed in length-sorted order for warp-coalesced GPU scoring,
@@ -241,11 +241,14 @@ fn run_ssearch(
         }
     } else {
         // CPU multi-threaded Farrar striped SIMD with lock-free dynamic work stealing
-        // across 64-target tiles (eliminates length-skew stragglers like 35k-aa Titin
-        // while writing into disjoint deterministic slots).
+        // across (job, 64-target tile) pairs in a single persistent thread scope.
+        // Reuses one 64-byte aligned workspace per worker thread and eliminates
+        // per-query thread spawn/join barriers.
         let n_threads = cfg.threads.max(1);
         let tile: usize = 64;
-        for (j_idx, job) in jobs.iter().enumerate() {
+        let mut profiles: Vec<SwProfile> = Vec::with_capacity(n_jobs);
+        let mut max_ws_bytes = 64usize;
+        for job in &jobs {
             let prof = SwProfile::new(
                 &job.seq,
                 &cfg.matrix.scores,
@@ -255,47 +258,61 @@ fn run_ssearch(
                 simd_id,
             )
             .ok_or_else(|| "failed to build striped SIMD profile".to_string())?;
+            max_ws_bytes = max_ws_bytes.max(prof.ws_bytes());
+            profiles.push(prof);
+        }
 
-            let dst = &mut all_scores[j_idx * n_targets..(j_idx + 1) * n_targets];
-            if n_threads == 1 || n_targets <= tile {
-                prof.score_batch(&t_db.concat, &t_db.offsets, &t_db.lens, dst);
-            } else {
-                let n_tiles = (n_targets + tile - 1) / tile;
-                let next_tile = AtomicUsize::new(0);
-                let workers = n_threads.min(n_tiles);
-                let dst_ptr = dst.as_mut_ptr() as usize;
-                std::thread::scope(|s| {
-                    for _ in 0..workers {
-                        let prof_ref = &prof;
-                        let next_ref = &next_tile;
-                        let t_concat = &t_db.concat;
-                        let t_offsets = &t_db.offsets;
-                        let t_lens = &t_db.lens;
-                        s.spawn(move || loop {
-                            let tid = next_ref.fetch_add(1, Ordering::Relaxed);
-                            if tid >= n_tiles {
+        if n_threads == 1 || (n_jobs * n_targets) <= tile {
+            let mut ws = SwWorkspace::new(max_ws_bytes)
+                .ok_or_else(|| "failed to allocate SW workspace".to_string())?;
+            for (j_idx, prof) in profiles.iter().enumerate() {
+                let dst = &mut all_scores[j_idx * n_targets..(j_idx + 1) * n_targets];
+                prof.score_batch_ws(&t_db.concat, &t_db.offsets, &t_db.lens, dst, &mut ws);
+            }
+        } else {
+            let n_tiles = n_targets.div_ceil(tile);
+            let total_tasks = n_jobs * n_tiles;
+            let next_task = AtomicUsize::new(0);
+            let workers = n_threads.min(total_tasks);
+            let all_ptr = all_scores.as_mut_ptr() as usize;
+            let profiles_ref = &profiles;
+            let next_ref = &next_task;
+            let t_concat = &t_db.concat;
+            let t_offsets = &t_db.offsets;
+            let t_lens = &t_db.lens;
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(move || {
+                        let mut ws = SwWorkspace::new(max_ws_bytes)
+                            .expect("failed to allocate SW workspace");
+                        loop {
+                            let task_id = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if task_id >= total_tasks {
                                 break;
                             }
+                            let j_idx = task_id / n_tiles;
+                            let tid = task_id % n_tiles;
                             let start = tid * tile;
                             let end = (start + tile).min(n_targets);
                             let len = end - start;
-                            // Safety: each tile [start..end) is strictly disjoint across threads.
+                            // Safety: each (j_idx, start..end) range is strictly disjoint across threads.
                             let slice = unsafe {
                                 std::slice::from_raw_parts_mut(
-                                    (dst_ptr as *mut i32).add(start),
+                                    (all_ptr as *mut i32).add(j_idx * n_targets + start),
                                     len,
                                 )
                             };
-                            prof_ref.score_batch(
+                            profiles_ref[j_idx].score_batch_ws(
                                 t_concat,
                                 &t_offsets[start..end],
                                 &t_lens[start..end],
                                 slice,
+                                &mut ws,
                             );
-                        });
-                    }
-                });
-            }
+                        }
+                    });
+                }
+            });
         }
     }
 
@@ -468,6 +485,102 @@ fn run_fasta(
     };
 
     let n_threads = cfg.threads.max(1);
+
+    // Build all QueryKtupIndex up front so CPU multi-threading can run a single
+    // persistent thread scope across all (job, tile) pairs while reusing one
+    // FastaScratch per worker thread.
+    let q_indices: Vec<QueryKtupIndex> = jobs
+        .iter()
+        .map(|job| QueryKtupIndex::build(&job.seq, kind, cfg.ktup, &cfg.matrix))
+        .collect();
+
+    let mut all_fasta_res: Vec<FastaDiagScore> = vec![
+        FastaDiagScore {
+            initn: 0,
+            init1: 0,
+            opt: 0,
+            best_d: 0,
+        };
+        n_jobs * n_targets
+    ];
+
+    if gpu.is_none() {
+        let tile: usize = 64;
+        if n_threads == 1 || (n_jobs * n_targets) < 256 {
+            let mut ws = FastaScratch::new();
+            for j_idx in 0..n_jobs {
+                let q_seq = &jobs[j_idx].seq;
+                let q_idx = &q_indices[j_idx];
+                let dst = &mut all_fasta_res[j_idx * n_targets..(j_idx + 1) * n_targets];
+                for (ti, slot) in dst.iter_mut().enumerate() {
+                    *slot = fasta_score_target(
+                        q_seq,
+                        q_idx,
+                        t_db.seq(ti),
+                        &cfg.matrix,
+                        cfg.gap_first,
+                        cfg.gap_ext,
+                        opt_cut,
+                        band_half,
+                        &mut ws,
+                    );
+                }
+            }
+        } else {
+            let n_tiles = n_targets.div_ceil(tile);
+            let total_tasks = n_jobs * n_tiles;
+            let next_task = AtomicUsize::new(0);
+            let workers = n_threads.min(total_tasks);
+            let res_ptr = all_fasta_res.as_mut_ptr() as usize;
+            let jobs_ref = &jobs;
+            let qi_ref = &q_indices;
+            let mat_ref = &cfg.matrix;
+            let gf = cfg.gap_first;
+            let ge = cfg.gap_ext;
+            let next_ref = &next_task;
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(move || {
+                        let mut ws = FastaScratch::new();
+                        loop {
+                            let task_id = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if task_id >= total_tasks {
+                                break;
+                            }
+                            let j_idx = task_id / n_tiles;
+                            let tid = task_id % n_tiles;
+                            let start = tid * tile;
+                            let end = (start + tile).min(n_targets);
+                            let q_ref = jobs_ref[j_idx].seq.as_slice();
+                            let q_idx = &qi_ref[j_idx];
+                            // Safety: each (j_idx, start..end) range is strictly disjoint across threads.
+                            let slice = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    (res_ptr as *mut FastaDiagScore).add(j_idx * n_targets + start),
+                                    end - start,
+                                )
+                            };
+                            for (k, slot) in slice.iter_mut().enumerate() {
+                                let ti = start + k;
+                                *slot = fasta_score_target(
+                                    q_ref,
+                                    q_idx,
+                                    t_db.seq(ti),
+                                    mat_ref,
+                                    gf,
+                                    ge,
+                                    opt_cut,
+                                    band_half,
+                                    &mut ws,
+                                );
+                            }
+                        }
+                    });
+                }
+            });
+        }
+    }
+
     let mut job_cursor = 0usize;
 
     for qi in 0..q_db.len() {
@@ -480,34 +593,33 @@ fn run_fasta(
         let mut strand_results: Vec<Vec<FastaDiagScore>> = Vec::with_capacity(strand_jobs.len());
 
         for &ji in &strand_jobs {
-            let q_seq = &jobs[ji].seq;
-            let q_idx = QueryKtupIndex::build(q_seq, kind, cfg.ktup, &cfg.matrix);
-
-            let mut res = vec![
-                FastaDiagScore {
-                    initn: 0,
-                    init1: 0,
-                    opt: 0,
-                    best_d: 0,
-                };
-                n_targets
-            ];
-
             if let Some(backend) = gpu.as_mut() {
+                let q_seq = &jobs[ji].seq;
+                let q_idx = &q_indices[ji];
+                let mut res = vec![
+                    FastaDiagScore {
+                        initn: 0,
+                        init1: 0,
+                        opt: 0,
+                        best_d: 0,
+                    };
+                    n_targets
+                ];
+
                 // Stage 1: multi-threaded CPU ktup seeding + top-10 diagonal rescore
                 if n_threads == 1 || n_targets < 256 {
                     let mut ws = FastaScratch::new();
-                    for ti in 0..n_targets {
+                    for (ti, slot) in res.iter_mut().enumerate().take(n_targets) {
                         let (initn, init1, best_d) = fasta_seed_target(
                             q_seq,
-                            &q_idx,
+                            q_idx,
                             t_db.seq(ti),
                             &cfg.matrix,
                             cfg.gap_first,
                             cfg.gap_ext,
                             &mut ws,
                         );
-                        res[ti] = FastaDiagScore {
+                        *slot = FastaDiagScore {
                             initn,
                             init1,
                             opt: initn,
@@ -516,7 +628,7 @@ fn run_fasta(
                     }
                 } else {
                     let tile: usize = 64;
-                    let n_tiles = (n_targets + tile - 1) / tile;
+                    let n_tiles = n_targets.div_ceil(tile);
                     let next_tile = AtomicUsize::new(0);
                     let workers = n_threads.min(n_tiles);
                     let res_ptr = res.as_mut_ptr() as usize;
@@ -524,7 +636,7 @@ fn run_fasta(
                         for _ in 0..workers {
                             let next_ref = &next_tile;
                             let q_ref = q_seq.as_slice();
-                            let qi_ref = &q_idx;
+                            let qi_ref = q_idx;
                             let mat_ref = &cfg.matrix;
                             let gf = cfg.gap_first;
                             let ge = cfg.gap_ext;
@@ -594,71 +706,11 @@ fn run_fasta(
                         res[ti].opt = sc.max(res[ti].init1);
                     }
                 }
-            } else if n_threads == 1 || n_targets < 256 {
-                let mut ws = FastaScratch::new();
-                for ti in 0..n_targets {
-                    res[ti] = fasta_score_target(
-                        q_seq,
-                        &q_idx,
-                        t_db.seq(ti),
-                        &cfg.matrix,
-                        cfg.gap_first,
-                        cfg.gap_ext,
-                        opt_cut,
-                        band_half,
-                        &mut ws,
-                    );
-                }
+                strand_results.push(res);
             } else {
-                let tile: usize = 64;
-                let n_tiles = (n_targets + tile - 1) / tile;
-                let next_tile = AtomicUsize::new(0);
-                let workers = n_threads.min(n_tiles);
-                let res_ptr = res.as_mut_ptr() as usize;
-                std::thread::scope(|s| {
-                    for _ in 0..workers {
-                        let next_ref = &next_tile;
-                        let q_ref = q_seq.as_slice();
-                        let qi_ref = &q_idx;
-                        let mat_ref = &cfg.matrix;
-                        let gf = cfg.gap_first;
-                        let ge = cfg.gap_ext;
-                        s.spawn(move || {
-                            let mut ws = FastaScratch::new();
-                            loop {
-                                let tid = next_ref.fetch_add(1, Ordering::Relaxed);
-                                if tid >= n_tiles {
-                                    break;
-                                }
-                                let start = tid * tile;
-                                let end = (start + tile).min(n_targets);
-                                let slice = unsafe {
-                                    std::slice::from_raw_parts_mut(
-                                        (res_ptr as *mut FastaDiagScore).add(start),
-                                        end - start,
-                                    )
-                                };
-                                for (k, slot) in slice.iter_mut().enumerate() {
-                                    let ti = start + k;
-                                    *slot = fasta_score_target(
-                                        q_ref,
-                                        qi_ref,
-                                        t_db.seq(ti),
-                                        mat_ref,
-                                        gf,
-                                        ge,
-                                        opt_cut,
-                                        band_half,
-                                        &mut ws,
-                                    );
-                                }
-                            }
-                        });
-                    }
-                });
+                let slice = &all_fasta_res[ji * n_targets..(ji + 1) * n_targets];
+                strand_results.push(slice.to_vec());
             }
-
-            strand_results.push(res);
         }
 
         // Fit statistics on opt scores across all database targets

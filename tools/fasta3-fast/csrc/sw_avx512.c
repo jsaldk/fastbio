@@ -53,61 +53,61 @@ int32_t fasta3_sw_avx512_u8(
     const __m512i vGapExt = _mm512_set1_epi8((char)(uint8_t)p->gap_ext);
     const __m512i vLimit = _mm512_set1_epi8((char)(uint8_t)p->u8_limit);
 
-    __m512i *pvHStore = (__m512i *)ws;
-    __m512i *pvHLoad = pvHStore + seg_len;
-    __m512i *pvE = pvHLoad + seg_len;
+    __m512i *restrict pvHStore = (__m512i *)ws;
+    __m512i *restrict pvHLoad = pvHStore + seg_len;
+    __m512i *restrict pvE = pvHLoad + seg_len;
 
     memset(pvHStore, 0, (size_t)seg_len * sizeof(__m512i));
     memset(pvE, 0, (size_t)seg_len * sizeof(__m512i));
 
     __m512i vMaxScore = vZero;
-    const __m512i *prof_base = (const __m512i *)p->prof_u8;
+    const __m512i *restrict prof_base = (const __m512i *)p->prof_u8;
 
     for (int32_t j = 0; j < tlen; ++j) {
-        const __m512i *vP = prof_base + (size_t)t[j] * (size_t)seg_len;
+        const __m512i *restrict vP = prof_base + (size_t)t[j] * (size_t)seg_len;
         __m512i vF = vZero;
 
         __m512i *tmp = pvHLoad;
         pvHLoad = pvHStore;
         pvHStore = tmp;
 
-        __m512i vH = slli_si512_1(_mm512_load_si512(pvHLoad + seg_len - 1));
+        __m512i vH = slli_si512_1(_mm512_loadu_si512(pvHLoad + seg_len - 1));
 
         for (int32_t i = 0; i < seg_len; ++i) {
-            vH = _mm512_adds_epu8(vH, _mm512_load_si512(vP + i));
+            vH = _mm512_adds_epu8(vH, _mm512_loadu_si512(vP + i));
             vH = _mm512_subs_epu8(vH, vBias);
 
-            __m512i vE = _mm512_load_si512(pvE + i);
+            __m512i vE = _mm512_loadu_si512(pvE + i);
             vH = _mm512_max_epu8(vH, vE);
             vH = _mm512_max_epu8(vH, vF);
 
             vMaxScore = _mm512_max_epu8(vMaxScore, vH);
-            _mm512_store_si512(pvHStore + i, vH);
+            _mm512_storeu_si512(pvHStore + i, vH);
 
             __m512i vHOpen = _mm512_subs_epu8(vH, vGapFirst);
             vE = _mm512_max_epu8(_mm512_subs_epu8(vE, vGapExt), vHOpen);
-            _mm512_store_si512(pvE + i, vE);
+            _mm512_storeu_si512(pvE + i, vE);
 
             vF = _mm512_max_epu8(_mm512_subs_epu8(vF, vGapExt), vHOpen);
-            vH = _mm512_load_si512(pvHLoad + i);
+            vH = _mm512_loadu_si512(pvHLoad + i);
         }
 
         vF = slli_si512_1(vF);
         int32_t k = 0;
         for (;;) {
-            __m512i vHCur = _mm512_load_si512(pvHStore + k);
+            __m512i vHCur = _mm512_loadu_si512(pvHStore + k);
             __m512i vHSub = _mm512_subs_epu8(vHCur, vGapFirst);
             __mmask64 mask = _mm512_cmpgt_epu8_mask(vF, vHSub);
-            if (mask == 0) {
+            if (__builtin_expect(mask == 0, 1)) {
                 break;
             }
             vHCur = _mm512_max_epu8(vHCur, vF);
-            _mm512_store_si512(pvHStore + k, vHCur);
+            _mm512_storeu_si512(pvHStore + k, vHCur);
             vMaxScore = _mm512_max_epu8(vMaxScore, vHCur);
 
-            __m512i vE = _mm512_load_si512(pvE + k);
+            __m512i vE = _mm512_loadu_si512(pvE + k);
             vE = _mm512_max_epu8(vE, _mm512_subs_epu8(vHCur, vGapFirst));
-            _mm512_store_si512(pvE + k, vE);
+            _mm512_storeu_si512(pvE + k, vE);
 
             vF = _mm512_subs_epu8(vF, vGapExt);
             if (++k >= seg_len) {
@@ -115,15 +115,12 @@ int32_t fasta3_sw_avx512_u8(
                 k = 0;
             }
         }
-
-        if (_mm512_cmpge_epu8_mask(vMaxScore, vLimit) != 0) {
-            return -1;
-        }
     }
 
-    int32_t best = hmax_epu8_512(vMaxScore);
-    if (best >= p->u8_limit) return -1;
-    return best;
+    if (__builtin_expect(_mm512_cmpge_epu8_mask(vMaxScore, vLimit) != 0, 0)) {
+        return -1;
+    }
+    return hmax_epu8_512(vMaxScore);
 }
 
 int32_t fasta3_sw_avx512_i16(
@@ -135,62 +132,61 @@ int32_t fasta3_sw_avx512_i16(
     const __m512i vGapExt = _mm512_set1_epi16((int16_t)p->gap_ext);
     const __m512i vLimit = _mm512_set1_epi16((int16_t)p->i16_limit);
 
-    __m512i *pvHStore = (__m512i *)ws;
-    __m512i *pvHLoad = pvHStore + seg_len;
-    __m512i *pvE = pvHLoad + seg_len;
+    __m512i *restrict pvHStore = (__m512i *)ws;
+    __m512i *restrict pvHLoad = pvHStore + seg_len;
+    __m512i *restrict pvE = pvHLoad + seg_len;
 
     memset(pvHStore, 0, (size_t)seg_len * sizeof(__m512i));
     memset(pvE, 0, (size_t)seg_len * sizeof(__m512i));
 
     __m512i vMaxScore = vZero;
-    const __m512i *prof_base = (const __m512i *)p->prof_i16;
+    const __m512i *restrict prof_base = (const __m512i *)p->prof_i16;
 
     for (int32_t j = 0; j < tlen; ++j) {
-        const __m512i *vP = prof_base + (size_t)t[j] * (size_t)seg_len;
+        const __m512i *restrict vP = prof_base + (size_t)t[j] * (size_t)seg_len;
         __m512i vF = vZero;
 
         __m512i *tmp = pvHLoad;
         pvHLoad = pvHStore;
         pvHStore = tmp;
 
-        __m512i vH = slli_si512_2(_mm512_load_si512(pvHLoad + seg_len - 1));
+        __m512i vH = slli_si512_2(_mm512_loadu_si512(pvHLoad + seg_len - 1));
 
         for (int32_t i = 0; i < seg_len; ++i) {
-            vH = _mm512_adds_epi16(vH, _mm512_load_si512(vP + i));
-            vH = _mm512_max_epi16(vH, vZero);
+            vH = _mm512_adds_epi16(vH, _mm512_loadu_si512(vP + i));
 
-            __m512i vE = _mm512_load_si512(pvE + i);
+            __m512i vE = _mm512_loadu_si512(pvE + i);
             vH = _mm512_max_epi16(vH, vE);
             vH = _mm512_max_epi16(vH, vF);
 
             vMaxScore = _mm512_max_epi16(vMaxScore, vH);
-            _mm512_store_si512(pvHStore + i, vH);
+            _mm512_storeu_si512(pvHStore + i, vH);
 
             __m512i vHOpen = _mm512_max_epi16(_mm512_subs_epi16(vH, vGapFirst), vZero);
-            vE = _mm512_max_epi16(_mm512_max_epi16(_mm512_subs_epi16(vE, vGapExt), vZero), vHOpen);
-            _mm512_store_si512(pvE + i, vE);
+            vE = _mm512_max_epi16(_mm512_subs_epi16(vE, vGapExt), vHOpen);
+            _mm512_storeu_si512(pvE + i, vE);
 
-            vF = _mm512_max_epi16(_mm512_max_epi16(_mm512_subs_epi16(vF, vGapExt), vZero), vHOpen);
-            vH = _mm512_load_si512(pvHLoad + i);
+            vF = _mm512_max_epi16(_mm512_subs_epi16(vF, vGapExt), vHOpen);
+            vH = _mm512_loadu_si512(pvHLoad + i);
         }
 
         vF = slli_si512_2(vF);
         int32_t k = 0;
         for (;;) {
-            __m512i vHCur = _mm512_load_si512(pvHStore + k);
+            __m512i vHCur = _mm512_loadu_si512(pvHStore + k);
             __m512i vHSub = _mm512_max_epi16(_mm512_subs_epi16(vHCur, vGapFirst), vZero);
             __mmask32 mask = _mm512_cmpgt_epi16_mask(vF, vHSub);
-            if (mask == 0) {
+            if (__builtin_expect(mask == 0, 1)) {
                 break;
             }
             vHCur = _mm512_max_epi16(vHCur, vF);
-            _mm512_store_si512(pvHStore + k, vHCur);
+            _mm512_storeu_si512(pvHStore + k, vHCur);
             vMaxScore = _mm512_max_epi16(vMaxScore, vHCur);
 
-            __m512i vE = _mm512_load_si512(pvE + k);
+            __m512i vE = _mm512_loadu_si512(pvE + k);
             __m512i vHOpen = _mm512_max_epi16(_mm512_subs_epi16(vHCur, vGapFirst), vZero);
             vE = _mm512_max_epi16(vE, vHOpen);
-            _mm512_store_si512(pvE + k, vE);
+            _mm512_storeu_si512(pvE + k, vE);
 
             vF = _mm512_max_epi16(_mm512_subs_epi16(vF, vGapExt), vZero);
             if (++k >= seg_len) {
@@ -198,14 +194,11 @@ int32_t fasta3_sw_avx512_i16(
                 k = 0;
             }
         }
-
-        if (_mm512_cmpge_epi16_mask(vMaxScore, vLimit) != 0) {
-            return -1;
-        }
     }
 
-    int32_t best = hmax_epi16_512(vMaxScore);
-    if (best >= p->i16_limit) return -1;
-    return best;
+    if (__builtin_expect(_mm512_cmpge_epi16_mask(vMaxScore, vLimit) != 0, 0)) {
+        return -1;
+    }
+    return hmax_epi16_512(vMaxScore);
 }
 #endif

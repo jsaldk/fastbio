@@ -61,6 +61,7 @@ pub struct Config {
     pub simd: SimdMode,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum CliAction {
     Help(String),
     Version(String),
@@ -84,7 +85,7 @@ fn detect_program_from_argv0(argv0: &str) -> Program {
 
 fn usage_text() -> String {
     concat!(
-        "fasta3-fast v0.1.0 - Clean-room SIMD + dual CUDA 13/12 drop-in for FASTA3 (ssearch / fasta)\n",
+        "fasta3-fast v0.2.0 - Clean-room SIMD + dual CUDA 13/12 drop-in for FASTA3 (ssearch / fasta)\n",
         "\n",
         "Usage:\n",
         "  ssearch34 [options] <query.fa> <library.fa>\n",
@@ -170,17 +171,13 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
             "-h" | "--help" => return Ok(CliAction::Help(usage_text())),
             "-V" | "--version" => {
                 return Ok(CliAction::Version(
-                    "fasta3-fast 0.1.0 (clean-room FASTA3 ssearch/fasta compatible)".to_string(),
+                    "fasta3-fast 0.2.0 (clean-room FASTA3 ssearch/fasta compatible)".to_string(),
                 ));
             }
             "-Q" | "-q" => quiet = true,
             "-H" => {}
             "-n" | "-p" => {
-                if a == "-n" {
-                    is_dna = true;
-                } else {
-                    is_dna = false;
-                }
+                is_dna = a == "-n";
             }
             "-3" => strand = StrandMode::ForwardOnly,
             "-i" => strand = StrandMode::ReverseOnly,

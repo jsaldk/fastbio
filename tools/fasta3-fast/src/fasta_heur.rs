@@ -45,8 +45,8 @@ impl QueryKtupIndex {
         let mut ktup_bonus = vec![(ktup as i32) * 5; num_buckets];
         if !is_dna {
             if ktup == 1 {
-                for a in 0..24 {
-                    ktup_bonus[a] = mat.score(a as u8, a as u8).max(1);
+                for (a, slot) in ktup_bonus.iter_mut().enumerate().take(24) {
+                    *slot = mat.score(a as u8, a as u8).max(1);
                 }
             } else {
                 for a in 0..24 {
@@ -121,13 +121,20 @@ fn encode_ktup(slice: &[u8], is_dna: bool) -> Option<usize> {
     }
 }
 
+/// Packed 16-byte diagonal state (4 entries per 64-byte cache line instead of 4 separate arrays).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DiagState {
+    epoch: u32,
+    last_t: i32,
+    score: i32,
+    best: i32,
+}
+
 /// Reusable per-thread workspace for FASTA diagonal seeding (O(1) clear via epoch stamp).
 pub struct FastaScratch {
     epoch: u32,
-    diag_epoch: Vec<u32>,
-    diag_last_t: Vec<i32>,
-    diag_score: Vec<i32>,
-    diag_best: Vec<i32>,
+    diags: Vec<DiagState>,
     touched_diags: Vec<usize>,
     pub sw_buf: Vec<i32>,
 }
@@ -136,25 +143,19 @@ impl FastaScratch {
     pub fn new() -> Self {
         Self {
             epoch: 1,
-            diag_epoch: Vec::new(),
-            diag_last_t: Vec::new(),
-            diag_score: Vec::new(),
-            diag_best: Vec::new(),
+            diags: Vec::new(),
             touched_diags: Vec::new(),
             sw_buf: Vec::new(),
         }
     }
 
     fn prepare(&mut self, n_diags: usize) {
-        if self.diag_epoch.len() < n_diags {
-            self.diag_epoch.resize(n_diags, 0);
-            self.diag_last_t.resize(n_diags, 0);
-            self.diag_score.resize(n_diags, 0);
-            self.diag_best.resize(n_diags, 0);
+        if self.diags.len() < n_diags {
+            self.diags.resize(n_diags, DiagState::default());
         }
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
-            self.diag_epoch.fill(0);
+            self.diags.fill(DiagState::default());
             self.epoch = 1;
         }
         self.touched_diags.clear();
@@ -190,26 +191,37 @@ fn rescore_diagonal(
     let alpha = mat.alpha_size;
     let scores = &mat.scores;
 
+    let qs = i_start as usize;
+    let qe = i_end as usize + 1;
+    let ts = (i_start + d) as usize;
+    let te = ts + (qe - qs);
+    let q_sub = &q[qs..qe];
+    let t_sub = &t[ts..te];
+
     let mut cur = 0i32;
     let mut cur_start = i_start;
     let mut best = 0i32;
     let mut best_start = i_start;
     let mut best_end = i_start;
 
-    let mut i = i_start;
-    while i <= i_end {
-        let j = i + d;
-        let sc = scores[(q[i as usize] as usize) * alpha + (t[j as usize] as usize)] as i32;
-        cur += sc;
-        if cur <= 0 {
-            cur = 0;
-            cur_start = i + 1;
-        } else if cur > best {
-            best = cur;
-            best_start = cur_start;
-            best_end = i;
+    if scores.len() >= alpha * alpha {
+        for (off, (&qa, &ta)) in q_sub.iter().zip(t_sub.iter()).enumerate() {
+            let qa = qa as usize;
+            let ta = ta as usize;
+            let i = i_start + off as i32;
+            debug_assert!(qa < alpha && ta < alpha);
+            // Safety: SeqDb encoding guarantees qa < alpha and ta < alpha; scores.len() >= alpha * alpha.
+            let sc = unsafe { *scores.get_unchecked(qa * alpha + ta) as i32 };
+            cur += sc;
+            if cur <= 0 {
+                cur = 0;
+                cur_start = i + 1;
+            } else if cur > best {
+                best = cur;
+                best_start = cur_start;
+                best_end = i;
+            }
         }
-        i += 1;
     }
 
     DiagRun {
@@ -217,6 +229,60 @@ fn rescore_diagonal(
         score: best,
         q_start: best_start,
         q_end: best_end,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn accumulate_ktup_hits(
+    q_idx: &QueryKtupIndex,
+    code: usize,
+    j_i32: i32,
+    qlen_i32: i32,
+    ktup_i32: i32,
+    is_dna: bool,
+    epoch: u32,
+    diags: &mut [DiagState],
+    touched_diags: &mut Vec<usize>,
+) {
+    let start = q_idx.offsets[code] as usize;
+    let end = q_idx.offsets[code + 1] as usize;
+    if start >= end {
+        return;
+    }
+    let bonus = q_idx.ktup_bonus[code];
+    for &qpos in &q_idx.positions[start..end] {
+        let d_idx = (j_i32 - qpos as i32 + qlen_i32) as usize;
+        let st = &mut diags[d_idx];
+        if st.epoch != epoch {
+            st.epoch = epoch;
+            st.last_t = j_i32;
+            st.score = bonus;
+            st.best = bonus;
+            touched_diags.push(d_idx);
+        } else {
+            let gap = j_i32 - st.last_t;
+            let next_sc = if gap <= ktup_i32 {
+                st.score + (bonus * gap) / ktup_i32
+            } else {
+                let decay = if is_dna {
+                    (gap - ktup_i32) * 2
+                } else {
+                    gap - ktup_i32
+                };
+                let decayed = st.score - decay;
+                if decayed > 0 {
+                    decayed + bonus
+                } else {
+                    bonus
+                }
+            };
+            st.score = next_sc;
+            st.last_t = j_i32;
+            if next_sc > st.best {
+                st.best = next_sc;
+            }
+        }
     }
 }
 
@@ -242,51 +308,79 @@ pub fn fasta_seed_target(
     ws.prepare(n_diags);
     let epoch = ws.epoch;
     let is_dna = q_idx.is_dna;
+    let qlen_i32 = qlen as i32;
+    let ktup_i32 = ktup as i32;
+    let diags = &mut ws.diags;
+    let touched = &mut ws.touched_diags;
 
-    let mut j = 0usize;
-    while j + ktup <= tlen {
-        if let Some(code) = encode_ktup(&t[j..j + ktup], is_dna) {
-            let start = q_idx.offsets[code] as usize;
-            let end = q_idx.offsets[code + 1] as usize;
-            if start < end {
-                let bonus = q_idx.ktup_bonus[code];
-                let j_i32 = j as i32;
-                for p in start..end {
-                    let i_i32 = q_idx.positions[p] as i32;
-                    let d_idx = (j_i32 - i_i32 + qlen as i32) as usize;
-                    if ws.diag_epoch[d_idx] != epoch {
-                        ws.diag_epoch[d_idx] = epoch;
-                        ws.diag_last_t[d_idx] = j_i32;
-                        ws.diag_score[d_idx] = bonus;
-                        ws.diag_best[d_idx] = bonus;
-                        ws.touched_diags.push(d_idx);
-                    } else {
-                        let gap = j_i32 - ws.diag_last_t[d_idx];
-                        let next_sc = if gap <= ktup as i32 {
-                            // Overlapping k-tuple: add proportional increment
-                            ws.diag_score[d_idx] + (bonus * gap) / (ktup as i32)
-                        } else {
-                            let decay = if is_dna { (gap - ktup as i32) * 2 } else { gap - ktup as i32 };
-                            let decayed = ws.diag_score[d_idx] - decay;
-                            if decayed > 0 {
-                                decayed + bonus
-                            } else {
-                                bonus
-                            }
-                        };
-                        ws.diag_score[d_idx] = next_sc;
-                        ws.diag_last_t[d_idx] = j_i32;
-                        if next_sc > ws.diag_best[d_idx] {
-                            ws.diag_best[d_idx] = next_sc;
-                        }
-                    }
+    if !is_dna && ktup == 2 {
+        // Fast rolling 2-mer loop for protein (most common FASTA path)
+        let mut prev = t[0] as usize;
+        for (j, &tb) in t[1..].iter().enumerate() {
+            let cur = tb as usize;
+            if prev < 24 && cur < 24 {
+                let code = prev * 24 + cur;
+                accumulate_ktup_hits(
+                    q_idx,
+                    code,
+                    j as i32,
+                    qlen_i32,
+                    2,
+                    false,
+                    epoch,
+                    diags,
+                    touched,
+                );
+            }
+            prev = cur;
+        }
+    } else if is_dna && ktup > 0 {
+        // Fast rolling 2-bit k-mer loop for DNA
+        let mask = (1usize << (2 * ktup)) - 1;
+        let mut code = 0usize;
+        let mut run = 0usize;
+        for (idx, &tb) in t.iter().enumerate() {
+            let v = match tb {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                3 | 4 => 3,
+                _ => {
+                    run = 0;
+                    code = 0;
+                    continue;
                 }
+            };
+            code = ((code << 2) | v) & mask;
+            run += 1;
+            if run >= ktup {
+                let j_i32 = (idx + 1 - ktup) as i32;
+                accumulate_ktup_hits(
+                    q_idx, code, j_i32, qlen_i32, ktup_i32, true, epoch, diags, touched,
+                );
             }
         }
-        j += 1;
+    } else {
+        let mut j = 0usize;
+        while j + ktup <= tlen {
+            if let Some(code) = encode_ktup(&t[j..j + ktup], is_dna) {
+                accumulate_ktup_hits(
+                    q_idx,
+                    code,
+                    j as i32,
+                    qlen_i32,
+                    ktup_i32,
+                    is_dna,
+                    epoch,
+                    diags,
+                    touched,
+                );
+            }
+            j += 1;
+        }
     }
 
-    if ws.touched_diags.is_empty() {
+    if touched.is_empty() {
         return (0, 0, 0);
     }
 
@@ -294,8 +388,8 @@ pub fn fasta_seed_target(
     const TOP_K: usize = 20;
     let mut top: [(i32, usize); TOP_K] = [(0, 0); TOP_K];
     let mut top_len = 0usize;
-    for &d_idx in &ws.touched_diags {
-        let sc = ws.diag_best[d_idx];
+    for &d_idx in touched.iter() {
+        let sc = diags[d_idx].best;
         if top_len < TOP_K {
             top[top_len] = (sc, d_idx);
             top_len += 1;
