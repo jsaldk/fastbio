@@ -4,7 +4,7 @@ mod fasta;
 mod manifest;
 mod sha256;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -545,18 +545,30 @@ fn execute_run(cfg: &RunConfig) -> Result<bool, String> {
         })
         .collect();
 
-    // Map (member_idx, seq_idx) -> hits
-    let results: Mutex<Vec<OutputRow>> = Mutex::new(Vec::new());
+    // Preserve first-seen batch order. Group once for all members so even a
+    // warm cache needs just one key calculation and file read per unique input.
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut by_digest = HashMap::with_capacity(seqs.len());
+    for seq in &seqs {
+        let group = *by_digest.entry(seq.sha256.as_str()).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[group].push(seq.index);
+    }
+    drop(by_digest);
+    let mut rows: Vec<OutputRow> = Vec::new();
     let mut pending_batches: Vec<PendingBatch> = Vec::new();
     let mut seq_members_to_fill: Vec<Vec<(usize, String)>> = vec![Vec::new(); members.len()];
 
     for (m_idx, member) in members.iter().enumerate() {
-        let mut seen_miss: BTreeSet<String> = BTreeSet::new();
         let mut miss_unique_indices: Vec<usize> = Vec::new();
         let mut miss_unique_keys: Vec<(String, String)> = Vec::new();
 
-        for seq in &seqs {
+        for indices in &groups {
+            let seq = &seqs[indices[0]];
             let key = ContentCache::key_for(
+                &manifest.interproscan_version,
                 &seq.sha256,
                 &member.name,
                 &member.db_version,
@@ -565,30 +577,40 @@ fn execute_run(cfg: &RunConfig) -> Result<bool, String> {
             );
             if cfg.resume {
                 if let Some(hits) = cache.get(&key) {
-                    member_stats[m_idx].cache_hits += 1;
-                    member_stats[m_idx].match_count += hits.len();
-                    let mut guard = results.lock().unwrap();
-                    for hit in hits {
-                        guard.push(OutputRow {
-                            seq_idx: seq.index,
+                    member_stats[m_idx].cache_hits += indices.len();
+                    member_stats[m_idx].match_count += hits.len() * indices.len();
+                    let mut emit = |index: usize, hit: MatchHit| {
+                        let record = &seqs[index];
+                        rows.push(OutputRow {
+                            seq_idx: index,
                             member_idx: m_idx,
-                            seq_id: seq.id.clone(),
-                            seq_sha256: seq.sha256.clone(),
-                            seq_len: seq.seq.len(),
+                            seq_id: record.id.clone(),
+                            seq_sha256: record.sha256.clone(),
+                            seq_len: record.seq.len(),
                             member_name: member.name.clone(),
                             db_version: member.db_version.clone(),
                             hit,
                         });
+                    };
+                    // Move the original hits for the first record. Only duplicate
+                    // IDs need copies. The final row sort restores input order.
+                    for &index in &indices[1..] {
+                        for hit in &hits {
+                            emit(index, hit.clone());
+                        }
+                    }
+                    for hit in hits {
+                        emit(indices[0], hit);
                     }
                     continue;
                 }
             }
-            member_stats[m_idx].cache_misses += 1;
-            seq_members_to_fill[m_idx].push((seq.index, key.clone()));
-            if seen_miss.insert(seq.sha256.clone()) {
-                miss_unique_indices.push(seq.index);
-                miss_unique_keys.push((seq.sha256.clone(), key));
+            member_stats[m_idx].cache_misses += indices.len();
+            for &index in indices {
+                seq_members_to_fill[m_idx].push((index, key.clone()));
             }
+            miss_unique_indices.push(seq.index);
+            miss_unique_keys.push((seq.sha256.clone(), key));
         }
 
         let effective_batch = cfg.batch_size.min(member.max_batch).max(1);
@@ -612,7 +634,7 @@ fn execute_run(cfg: &RunConfig) -> Result<bool, String> {
 
     let stats_mutex = Mutex::new(member_stats);
     let next_task = AtomicUsize::new(0);
-    let n_workers = planned_jobs.min(pending_batches.len().max(1)).max(1);
+    let n_workers = planned_jobs.min(pending_batches.len());
     let pid = std::process::id();
     let cache_hits_after: Mutex<BTreeMap<(usize, String), Vec<MatchHit>>> =
         Mutex::new(BTreeMap::new());
@@ -686,7 +708,7 @@ fn execute_run(cfg: &RunConfig) -> Result<bool, String> {
 
     let mut member_stats = stats_mutex.into_inner().unwrap();
     let fresh_map = cache_hits_after.into_inner().unwrap();
-    let mut rows = results.into_inner().unwrap();
+    drop(groups);
 
     for (m_idx, entries) in seq_members_to_fill.iter().enumerate() {
         let member = &members[m_idx];
@@ -1113,6 +1135,17 @@ mod tests {
         assert_eq!(tsv_warm, tsv1);
         assert!(stats_warm.contains("\"cache_hits\":1"));
         assert!(stats_warm.contains("\"cache_misses\":0"));
+
+        // Keep the member version fixed while changing the workflow release.
+        let manifest_v6 = base.join("manifest_v6.tsv");
+        let text = fs::read_to_string(&manifest_v1).unwrap();
+        assert!(text.contains("5.48-83.0"));
+        fs::write(&manifest_v6, text.replace("5.48-83.0", "6.0.3.0")).unwrap();
+        let (tsv6, stats6) = run_case("cold_v6", &manifest_v6, &fasta);
+        assert!(tsv6.contains("PF00002.2"));
+        assert!(stats6.contains("\"cache_hits\":0"));
+        let (again, _) = run_case("warm_v5_again", &manifest_v1, &fasta);
+        assert_eq!(again, tsv1);
 
         // 3. Bump db_version to 33.2: must miss cache and return new signature.
         let manifest_v2 = base.join("manifest_v2.tsv");

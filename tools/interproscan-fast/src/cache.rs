@@ -61,6 +61,7 @@ impl ContentCache {
     }
 
     pub fn key_for(
+        release: &str,
         seq_sha256: &str,
         member: &str,
         db_version: &str,
@@ -68,6 +69,8 @@ impl ContentCache {
         adapter: &str,
     ) -> String {
         let mut h = Sha256::new();
+        h.update(release.as_bytes());
+        h.update(&[0]);
         h.update(seq_sha256.as_bytes());
         h.update(&[0]);
         h.update(member.as_bytes());
@@ -192,9 +195,9 @@ mod tests {
 
     #[test]
     fn key_changes_with_flags_and_db_version() {
-        let k1 = ContentCache::key_for("abc", "Pfam", "33.1", "--cut_ga", "hmmsearch");
-        let k2 = ContentCache::key_for("abc", "Pfam", "33.2", "--cut_ga", "hmmsearch");
-        let k3 = ContentCache::key_for("abc", "Pfam", "33.1", "--cut_tc", "hmmsearch");
+        let k1 = ContentCache::key_for("5.48-83.0", "abc", "Pfam", "33.1", "--cut_ga", "hmmsearch");
+        let k2 = ContentCache::key_for("5.48-83.0", "abc", "Pfam", "33.2", "--cut_ga", "hmmsearch");
+        let k3 = ContentCache::key_for("5.48-83.0", "abc", "Pfam", "33.1", "--cut_tc", "hmmsearch");
         assert_ne!(k1, k2);
         assert_ne!(k1, k3);
         assert_eq!(k1.len(), 64);
@@ -208,7 +211,7 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         let cache = ContentCache::new(dir.clone());
-        let key = ContentCache::key_for("deadbeef", "Pfam", "33.1", "--cut_ga", "hmmsearch");
+        let key = ContentCache::key_for("5.48-83.0", "deadbeef", "Pfam", "33.1", "--cut_ga", "hmmsearch");
         assert!(cache.get(&key).is_none());
 
         let hits = vec![MatchHit {
