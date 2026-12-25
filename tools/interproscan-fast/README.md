@@ -2,10 +2,16 @@
 
 Pure-CPU offline core runner, content-addressed cache, and member-adapter scheduler for InterProScan (`MIT` licensed, zero external Rust crates).
 
+The cache includes the manifest's InterProScan release. Old unversioned entries stay
+on disk and are treated as misses on the first run. Duplicate sequences require
+one lookup per member. Output IDs, hit counts and ordering remain per input record.
+This isolation is preparatory work for side-by-side testing of release manifests.
+It does not install or validate the v6 workflow or any member databases.
+
 This initial release focuses on the offline orchestration layer:
 
 - Local release manifest (`interproscan_version`, member DB versions/paths, adapter kind, flags, batch limits, and qualification status).
-- Content-addressed offline cache keyed by `SHA-256(sequence_sha256, member, db_version, flags, adapter)` with atomic writes and **zero network calls**.
+- Content-addressed offline cache keyed by `SHA-256(interproscan_version, sequence_sha256, member, db_version, flags, adapter)` with atomic writes and **zero network calls**.
 - Streaming FASTA parsing with sequence normalization, duplicate-ID handling, within-batch deduplication, and deterministic output ordering.
 - Bounded multi-member scheduler (`--jobs`) with safe resume semantics and per-member JSON timing summaries.
 - Adapter interface for `hmmer-fast-hmmsearch`, `hmmer-fast-hmmscan`, `phmmer-fast`, and `passthrough` for non-native members (with explicit qualification tracking).
