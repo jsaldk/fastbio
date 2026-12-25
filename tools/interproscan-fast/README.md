@@ -176,6 +176,30 @@ Parity details (all 3 member DBs):
 - Cache footprint (11 entries each): SFLD 1,947 bytes; HAMAP 6,303 bytes; PIRSF 5,223 bytes.
 - Verification: `cargo clippy --all-targets --offline -- -D warnings` passed (0 warnings) and `cargo test --release --offline` passed (11/11).
 
+## Tranche 5: SUPERFAMILY 1.75 Parity & PANTHER 15.0 Compatibility
+
+Measured on the same 11 unique public InterProScan sample protein sequences (5,228 aa total: 6 from `test_proteins.fasta` and 5 from `test_all_appl.fasta`) against SUPERFAMILY 1.75 (`hmmlib_1.75`, 1.2 GB `HMMER3/b` with pressed `.h3f`/`.h3i`/`.h3m`/`.h3p` indexes, 15,438 models, `--noali --cpu 4`; raw HMMER3 stage prior to SUPERFAMILY postprocessing) using `interproscan-fast run --threads 4 --batch-size 500 --jobs 1` with `hmmer-fast 0.3.0` (`hmmer-fast-hmmsearch`) versus stock HMMER 3.3 `hmmsearch`:
+
+```text
+Member (flags)                 Cold (ms)  Cold RSS  Warm (ms)  Warm RSS  Speedup  Fast (ms/MB)    Stock (ms/MB)   Hits   Parity
+-------------------------------------------------------------------------------------------------------------------------------------
+SUPERFAMILY 1.75 (--noali)        12,887   37.8 MB          2    2.0 MB   6,444x  12,870 / 38.0   14,255 / 10.0   1,132  1,132/1,132 exact
+```
+
+Parity details:
+
+- Cold vs warm `interproscan-fast` TSV output: exact byte-for-byte match (165,870 bytes / 1,133 lines including header).
+- `interproscan-fast` TSV vs direct `hmmer-fast` `--domtblout`: exact match on all 1,132 hits `(seq_id, signature, env_from, env_to, dom_score, i-Evalue)` using accession when present.
+- `hmmer-fast 0.3.0` vs stock HMMER 3.3 `--domtblout`: 1,132/1,132 exact domain overlap (`only_fast=0`, `only_stock=0`), `max_score_diff=0.000`, `max_env_diff=0`, `max_ali_diff=0`, `max_eval_ratio=1.0000`.
+- Cache footprint: 11 entries (56,558 bytes).
+- Note: on SUPERFAMILY 1.75, raw `hmmer-fast` is slightly faster than stock HMMER 3.3 (`12,870 ms` vs `14,255 ms`, `1.11x`); warm-cache reruns skip the scan entirely (`12,887 ms` -> `2 ms`, `6,444x`).
+
+PANTHER 15.0 read-only index and metadata check (no full DB scan performed):
+
+- `panther.hmm` (28 GB) is standard `HMMER3/f [3.1b2 | February 2015]` amino format (`LENG 418`, `MM yes`, `CONS yes`, `MAP yes`, no `GA`/`TC`/`NC` cutoffs in the inspected first model header), accompanied by `names.tab` (6.6 MB) and pressed HMMER3 index files `panther.hmm.h3f` (4.5 GB), `panther.hmm.h3i` (6.2 MB), `panther.hmm.h3m` (12 GB), and `panther.hmm.h3p` (14 GB) (57 GB total directory footprint).
+- Status: format-compatible with `hmmer-fast-hmmsearch` for raw HMMER3 scanning, but left as `passthrough` (`stock-passthrough`) pending `panther_score.py` subfamily/tree scoring integration and a dedicated high-IO benchmark.
+- Verification: `cargo clippy --all-targets --offline -- -D warnings` passed (0 warnings) and `cargo test --release --offline` passed (11/11).
+
 ## Safety & Offline Guarantee
 
 - No HTTP clients, sockets, or remote lookup calls.
