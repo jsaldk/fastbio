@@ -119,8 +119,8 @@ impl Engine {
                 errors.push(format!("{}: {}", path.display(), last_dlerror()));
                 continue;
             }
-            let probe = unsafe { dlsym(h, b"tmfc_probe\0".as_ptr() as *const c_char) };
-            let align = unsafe { dlsym(h, b"tmfc_align\0".as_ptr() as *const c_char) };
+            let probe = unsafe { dlsym(h, c"tmfc_probe".as_ptr()) };
+            let align = unsafe { dlsym(h, c"tmfc_align".as_ptr()) };
             if probe.is_null() || align.is_null() {
                 errors.push(format!("{}: missing symbols", path.display()));
                 unsafe { dlclose(h) };

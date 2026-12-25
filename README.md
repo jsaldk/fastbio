@@ -356,7 +356,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>100% byte-identical (SS, H-bond, ACC)</sub></td>
     </tr>
     <tr>
-      <td rowspan="2"><b><a href="tools/tmalign-fast/README.md">tmalign-fast</a></b><br><sub>TM-align 20190822 · <a href="https://zhanggroup.org/TM-align/">Code</a> · <a href="https://doi.org/10.1093/nar/gki524">Paper</a></sub></td>
+      <td rowspan="2"><b><a href="tools/tmalign-fast/README.md">tmalign-fast</a></b><br><sub>TM-align 20190822 (v0.2.0) · <a href="https://zhanggroup.org/TM-align/">Code</a> · <a href="https://doi.org/10.1093/nar/gki524">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
       <td><img height="20" src="assets/badges/gpu-24-31x.svg" alt="24-31x"><br><sub>vs serial TMalign · FP64-bound (A5000)</sub></td>
       <td><sub>1415.7s → <b>45.3s</b> (4,950 pairs, A5000)</sub></td>
@@ -365,9 +365,9 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-134-137x.svg" alt="134-137x"><br><sub>128 thr · 2.2× vs 128 parallel TMalign · 1 thr 2.3–2.4×</sub></td>
-      <td><sub>1415.7s → <b>10.4s</b> (4,950 pairs, 128 thr)</sub></td>
-      <td><sub>26M → <b>917M</b> RAM (0 VRAM)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-134-137x.svg" alt="134-137x"><br><sub>128 thr · +1.43× 1v200 / +1.38× ava32 (v0.2)</sub></td>
+      <td><sub>1415.7s → <b>10.4s</b> (4,950 pairs) · 0.20→<b>0.14s</b> (1v200)</sub></td>
+      <td><sub>30M → <b>3M</b> ava32 (−10×, 0 VRAM)</sub></td>
       <td><sub>100% byte-identical (TM, RMSD, alignment)</sub></td>
     </tr>
     <tr>

@@ -175,7 +175,7 @@ struct CifIdx {
     mn: usize,
 }
 
-fn tok<'a>(t: &'a [Vec<u8>], k: usize) -> &'a [u8] {
+fn tok(t: &[Vec<u8>], k: usize) -> &[u8] {
     if k >= 1 && k <= t.len() {
         &t[k - 1]
     } else {

@@ -1,6 +1,6 @@
 [package]
 name = "tmalign-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Native drop-in reimplementation of the TM-align protein structure alignment program"
 license = "MIT"

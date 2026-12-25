@@ -17,11 +17,14 @@
 #define TMF_IMPL tmf_scalar
 #endif
 
+static int tmf_isa_level = -1;
+static int tmf_detect_isa(void);
+
 /* ------------------------------------------------------------------------ */
 /* workspace                                                                 */
 /* ------------------------------------------------------------------------ */
 struct tmf_memo_ent { uint64_t k1, k2; uint32_t gen; int it; };
-#define TMF_MEMO_BITS 16
+#define TMF_MEMO_BITS 13
 #define TMF_MEMO_CAP (1 << TMF_MEMO_BITS)
 
 struct tmf_ws {
@@ -55,7 +58,7 @@ struct tmf_ws {
     int *k_ali, *k_ali0, *iL0;
     double score_v;
     /* scratch for get_GL / get_score / main */
-    float *xo1, *yo1, *zo1, *xo2, *yo2, *zo2, *dis2;
+    float *xo1, *yo1, *zo1, *xo2, *yo2, *zo2, *dis2, *inv_buf;
     double *r1, *r2;
     float *tx1, *ty1, *tz1, *tx2, *ty2, *tz2;
     int *ifr;
@@ -82,7 +85,7 @@ static void ws_free_arrays(tmf_ws *w)
     free(w->xb); free(w->yb); free(w->zb);
     free(w->i_ali); free(w->k_ali); free(w->k_ali0); free(w->iL0);
     free(w->xo1); free(w->yo1); free(w->zo1);
-    free(w->xo2); free(w->yo2); free(w->zo2); free(w->dis2);
+    free(w->xo2); free(w->yo2); free(w->zo2); free(w->dis2); free(w->inv_buf);
     free(w->r1); free(w->r2);
     free(w->tx1); free(w->ty1); free(w->tz1);
     free(w->tx2); free(w->ty2); free(w->tz2);
@@ -116,7 +119,9 @@ static void ws_reserve(tmf_ws *w, int n1, int n2)
     size_t cells = (size_t)(c1 + 1) * (size_t)(c2 + 1);
     w->score = xcalloc(cells, sizeof(float));
     w->dp_scratch = xcalloc(8 * ((size_t)c1 + 64) + 6 * ((size_t)c2 + 64), sizeof(float));
-    w->dp_bits = xcalloc(2 * cells + 2 * ((size_t)c2 / 8 + 2) * ((size_t)c1 + 80), 1);
+    if (tmf_isa_level < 0) tmf_isa_level = tmf_detect_isa();
+    size_t simd_bits = 2 * ((size_t)c2 / 8 + 2) * ((size_t)c1 + 80);
+    w->dp_bits = xcalloc(tmf_isa_level >= 2 ? simd_bits : (2 * cells + simd_bits), 1);
     w->rxr = xcalloc((size_t)c1 + 2, sizeof(float));
     w->ryr = xcalloc((size_t)c1 + 2, sizeof(float));
     w->rzr = xcalloc((size_t)c1 + 2, sizeof(float));
@@ -128,7 +133,7 @@ static void ws_reserve(tmf_ws *w, int n1, int n2)
     A(xb, float); A(yb, float); A(zb, float);
     A(i_ali, int); A(k_ali, int); A(k_ali0, int); A(iL0, int);
     A(xo1, float); A(yo1, float); A(zo1, float);
-    A(xo2, float); A(yo2, float); A(zo2, float); A(dis2, float);
+    A(xo2, float); A(yo2, float); A(zo2, float); A(dis2, float); A(inv_buf, float);
     A(tx1, float); A(ty1, float); A(tz1, float);
     A(tx2, float); A(ty2, float); A(tz2, float);
     A(ifr, int);
@@ -160,6 +165,104 @@ static inline void u3b_sums(const double *x, const double *y, int n, tmf_u3b_sum
     S->sxx = sxx; S->sxy = sxy; S->sxz = sxz;
     S->syx = syx; S->syy = syy; S->syz = syz;
     S->szx = szx; S->szy = szy; S->szz = szz;
+}
+
+static inline void u3b_sums_idx_f(const float *x1, const float *y1, const float *z1,
+                                  const float *x2, const float *y2, const float *z2,
+                                  const int *idx, int cnt, tmf_u3b_sums *S)
+{
+    double s1x = 0, s1y = 0, s1z = 0, s2x = 0, s2y = 0, s2z = 0;
+    double sxx = 0, sxy = 0, sxz = 0, syx = 0, syy = 0, syz = 0, szx = 0, szy = 0, szz = 0;
+    for (int i = 0; i < cnt; i++) {
+        int m = idx[i];
+        double c1x = (double)x1[m], c1y = (double)y1[m], c1z = (double)z1[m];
+        double c2x = (double)x2[m], c2y = (double)y2[m], c2z = (double)z2[m];
+        s1x += c1x; s1y += c1y; s1z += c1z;
+        s2x += c2x; s2y += c2y; s2z += c2z;
+        sxx += c1x * c2x; sxy += c1x * c2y; sxz += c1x * c2z;
+        syx += c1y * c2x; syy += c1y * c2y; syz += c1y * c2z;
+        szx += c1z * c2x; szy += c1z * c2y; szz += c1z * c2z;
+    }
+    S->s1x = s1x; S->s1y = s1y; S->s1z = s1z;
+    S->s2x = s2x; S->s2y = s2y; S->s2z = s2z;
+    S->sxx = sxx; S->sxy = sxy; S->sxz = sxz;
+    S->syx = syx; S->syy = syy; S->syz = syz;
+    S->szx = szx; S->szy = szy; S->szz = szz;
+}
+
+static inline void u3b_sums_soa_f(const float *x1, const float *y1, const float *z1,
+                                  const float *x2, const float *y2, const float *z2,
+                                  int n, tmf_u3b_sums *S)
+{
+    double s1x = 0, s1y = 0, s1z = 0, s2x = 0, s2y = 0, s2z = 0;
+    double sxx = 0, sxy = 0, sxz = 0, syx = 0, syy = 0, syz = 0, szx = 0, szy = 0, szz = 0;
+    for (int i = 0; i < n; i++) {
+        double c1x = (double)x1[i], c1y = (double)y1[i], c1z = (double)z1[i];
+        double c2x = (double)x2[i], c2y = (double)y2[i], c2z = (double)z2[i];
+        s1x += c1x; s1y += c1y; s1z += c1z;
+        s2x += c2x; s2y += c2y; s2z += c2z;
+        sxx += c1x * c2x; sxy += c1x * c2y; sxz += c1x * c2z;
+        syx += c1y * c2x; syy += c1y * c2y; syz += c1y * c2z;
+        szx += c1z * c2x; szy += c1z * c2y; szz += c1z * c2z;
+    }
+    S->s1x = s1x; S->s1y = s1y; S->s1z = s1z;
+    S->s2x = s2x; S->s2y = s2y; S->s2z = s2z;
+    S->sxx = sxx; S->sxy = sxy; S->sxz = sxz;
+    S->syx = syx; S->syy = syy; S->syz = syz;
+    S->szx = szx; S->szy = szy; S->szz = szz;
+}
+
+static inline void tmf_u3b_mode1_idx(const float *x1, const float *y1, const float *z1,
+                                     const float *x2, const float *y2, const float *z2,
+                                     const int *idx, int cnt, double u[3][3], double t[3])
+{
+    tmf_u3b_sums S;
+    double rms;
+    if (cnt >= 1) u3b_sums_idx_f(x1, y1, z1, x2, y2, z2, idx, cnt, &S);
+    else memset(&S, 0, sizeof(S));
+    tmf_u3b_finish(&S, cnt, 1, 0.0, &rms, u, t);
+}
+
+static inline void tmf_u3b_mode1_soa(const float *x1, const float *y1, const float *z1,
+                                     const float *x2, const float *y2, const float *z2,
+                                     int n, double u[3][3], double t[3])
+{
+    tmf_u3b_sums S;
+    double rms;
+    if (n >= 1) u3b_sums_soa_f(x1, y1, z1, x2, y2, z2, n, &S);
+    else memset(&S, 0, sizeof(S));
+    tmf_u3b_finish(&S, n, 1, 0.0, &rms, u, t);
+}
+
+static inline void rotx_dist2_dispatch(const double u[3][3], const double t[3],
+                                       const float *x1, const float *y1, const float *z1,
+                                       const float *x2, const float *y2, const float *z2,
+                                       int n, float rc,
+                                       float *xt, float *yt, float *zt,
+                                       float *dis2_out, float *inv_out)
+{
+    if (tmf_isa_level < 0) tmf_isa_level = tmf_detect_isa();
+#if defined(__x86_64__)
+    if (tmf_isa_level == 3) {
+        tmf_rotx_dist2_avx512(u, t, x1, y1, z1, x2, y2, z2, n, rc, xt, yt, zt, dis2_out, inv_out);
+        return;
+    }
+    if (tmf_isa_level == 2) {
+        tmf_rotx_dist2_avx2(u, t, x1, y1, z1, x2, y2, z2, n, rc, xt, yt, zt, dis2_out, inv_out);
+        return;
+    }
+#endif
+    for (int i = 0; i < n; i++) {
+        double x = (double)x1[i], y = (double)y1[i], z = (double)z1[i];
+        float xx = (float)(((u[0][0] * x + u[0][1] * y) + t[0]) + u[0][2] * z);
+        float yy = (float)(((u[1][0] * x + u[1][1] * y) + t[1]) + u[1][2] * z);
+        float zz = (float)(((u[2][0] * x + u[2][1] * y) + t[2]) + u[2][2] * z);
+        if (xt) { xt[i] = xx; yt[i] = yy; zt[i] = zz; }
+        float ex = xx - x2[i], ey = yy - y2[i], ez = zz - z2[i];
+        float d2 = (ex * ex + ey * ey) + ez * ez;
+        if (dis2_out) dis2_out[i] = d2;
+        if (inv_out) inv_out[i] = 1.0f / (d2 * rc + 1.0f);
+    }
 }
 
 void tmf_u3b(const double *x, const double *y, int n, int mode, double *rms,
@@ -206,20 +309,25 @@ static inline float dist2f(float ax, float ay, float az, float bx, float by, flo
 /* ------------------------------------------------------------------------ */
 /* TMscore engine: score_fun8 / score_fun                                    */
 /* ------------------------------------------------------------------------ */
-static void score_fun8(tmf_ws *w)
+static void rot_and_score_fun8(tmf_ws *w, double u[3][3], double t[3])
 {
     float d_tmp = w->d;
     float d_tmp2 = d_tmp * d_tmp;
     float d82 = w->d8 * w->d8;
     float rc = 1.0f / (w->d0s * w->d0s);
     int n_ali = w->n_ali;
+    float *dis2 = w->dis2;
+    float *inv = w->inv_buf;
+    rotx_dist2_dispatch(u, t, w->xa + 1, w->ya + 1, w->za + 1,
+                        w->xb + 1, w->yb + 1, w->zb + 1,
+                        n_ali, rc, NULL, NULL, NULL, dis2 + 1, inv + 1);
     for (;;) {
         int n_cut = 0;
         float score_sum = 0.0f;
         for (int k = 1; k <= n_ali; k++) {
-            float dis2 = dist2f(w->xt[k], w->yt[k], w->zt[k], w->xb[k], w->yb[k], w->zb[k]);
-            if (dis2 < d_tmp2) w->i_ali[++n_cut] = k;
-            if (dis2 <= d82) score_sum = score_sum + 1.0f / (dis2 * rc + 1.0f);
+            float d2 = dis2[k];
+            if (d2 < d_tmp2) w->i_ali[++n_cut] = k;
+            score_sum = score_sum + ((d2 <= d82) ? inv[k] : 0.0f);
         }
         if (n_cut < 3 && n_ali > 3) {
             d_tmp = d_tmp + 0.5f;
@@ -232,19 +340,23 @@ static void score_fun8(tmf_ws *w)
     }
 }
 
-static void score_fun(tmf_ws *w)
+static void rot_and_score_fun(tmf_ws *w, double u[3][3], double t[3])
 {
     float d_tmp = w->d;
     float d_tmp2 = d_tmp * d_tmp;
     float rc = 1.0f / (w->d0s * w->d0s);
     int n_ali = w->n_ali;
+    float *dis2 = w->dis2;
+    float *inv = w->inv_buf;
+    rotx_dist2_dispatch(u, t, w->xa + 1, w->ya + 1, w->za + 1,
+                        w->xb + 1, w->yb + 1, w->zb + 1,
+                        n_ali, rc, NULL, NULL, NULL, dis2 + 1, inv + 1);
     for (;;) {
         int n_cut = 0;
         float score_sum = 0.0f;
         for (int k = 1; k <= n_ali; k++) {
-            float dis2 = dist2f(w->xt[k], w->yt[k], w->zt[k], w->xb[k], w->yb[k], w->zb[k]);
-            if (dis2 < d_tmp2) w->i_ali[++n_cut] = k;
-            score_sum = score_sum + 1.0f / (dis2 * rc + 1.0f);
+            if (dis2[k] < d_tmp2) w->i_ali[++n_cut] = k;
+            score_sum = score_sum + inv[k];
         }
         if (n_cut < 3 && n_ali > 3) {
             d_tmp = d_tmp + 0.5f;
@@ -372,9 +484,9 @@ done_ini:;
 
     double score_max = -1.0;
     int ka0 = 0;
-    double u[3][3], t[3], rms;
+    double u[3][3], t[3];
     int *k_ali = w->k_ali, *k_ali0 = w->k_ali0, *i_ali = w->i_ali;
-    void (*sfun)(tmf_ws *) = (kind == 2) ? score_fun : score_fun8;
+    void (*sfun)(tmf_ws *, double[3][3], double[3]) = (kind == 2) ? rot_and_score_fun : rot_and_score_fun8;
     /* the memo relies on ordered scores; 0/0 (empty chain) yields NaN */
     int use_memo = L2 > 0 && !getenv_nomemo();
     if (use_memo) {
@@ -398,13 +510,12 @@ done_ini:;
         }
         for (int i_shift = 1; i_shift <= n_shift; i_shift++) {
             int iL = w->iL0[i_shift];
-            int ka = 0;
-            for (int q = 1; q <= L_init; q++) k_ali[ka++] = iL + q - 1;
-            load_pairs(w, k_ali, ka);
-            tmf_u3b(w->r1, w->r2, ka, 1, &rms, u, t);
-            rotate_model(w, u, t);
+            int ka = L_init;
+            for (int q = 0; q < L_init; q++) k_ali[q] = iL + q;
+            tmf_u3b_mode1_soa(w->xa + iL, w->ya + iL, w->za + iL,
+                              w->xb + iL, w->yb + iL, w->zb + iL, ka, u, t);
             w->d = d0_search - 1.0f;
-            sfun(w);
+            sfun(w, u, t);
             if (!(score_max >= w->score_v)) { /* as compiled: NaN replaces */
                 score_max = w->score_v;
                 ka0 = ka;
@@ -412,32 +523,24 @@ done_ini:;
             }
             w->d = d0_search + 1.0f;
             for (int it = 1; it <= n_it; it++) {
-                ka = 0;
-                for (int q = 1; q <= w->n_cut; q++) k_ali[ka++] = i_ali[q];
+                ka = w->n_cut;
+                memcpy(k_ali, i_ali + 1, sizeof(int) * (size_t)ka);
                 if (use_memo && memo_visit(w, k_ali, ka, it)) break;
-                load_pairs(w, k_ali, ka);
-                tmf_u3b(w->r1, w->r2, ka, 1, &rms, u, t);
-                rotate_model(w, u, t);
-                sfun(w);
+                tmf_u3b_mode1_idx(w->xa, w->ya, w->za, w->xb, w->yb, w->zb, k_ali, ka, u, t);
+                sfun(w, u, t);
                 if (!(score_max >= w->score_v)) { /* as compiled: NaN replaces */
                     score_max = w->score_v;
                     ka0 = ka;
                     memcpy(k_ali0, k_ali, sizeof(int) * (size_t)ka);
                 }
                 if (it == n_it) break;
-                if (w->n_cut == ka) {
-                    int neq = 0;
-                    for (int q = 1; q <= w->n_cut; q++)
-                        if (i_ali[q] == k_ali[q - 1]) neq++;
-                    if (w->n_cut == neq) break;
-                }
+                if (w->n_cut == ka && !memcmp(i_ali + 1, k_ali, sizeof(int) * (size_t)ka)) break;
             }
         }
     }
 
     if (kind != 2 || rot_out) {
-        load_pairs(w, k_ali0, ka0);
-        tmf_u3b(w->r1, w->r2, ka0, 1, &rms, u, t);
+        tmf_u3b_mode1_idx(w->xa, w->ya, w->za, w->xb, w->yb, w->zb, k_ali0, ka0, u, t);
         memcpy(w->u, u, sizeof(u));
         memcpy(w->t, t, sizeof(t));
         for (int j = 1; j <= L1; j++) {
@@ -457,8 +560,6 @@ done_ini:;
 /* ------------------------------------------------------------------------ */
 /* DP                                                                        */
 /* ------------------------------------------------------------------------ */
-static int tmf_isa_level = -1;
-static int tmf_detect_isa(void);
 
 /* Scalar reference DP (same cell arithmetic as the SIMD kernels). */
 static void dp_scalar(const tmf_dp_args *a)
@@ -560,82 +661,110 @@ static inline float gl_sum4(const float *dis2, int n, float rc)
     return s;
 }
 
+static inline void gl_u3b_filtered(const tmf_ws *w, int n_al, float d002t,
+                                   double u[3][3], double t[3])
+{
+    double rms;
+    for (;;) {
+        double s1x = 0, s1y = 0, s1z = 0, s2x = 0, s2y = 0, s2z = 0;
+        double sxx = 0, sxy = 0, sxz = 0, syx = 0, syy = 0, syz = 0, szx = 0, szy = 0, szz = 0;
+        int cnt = 0;
+        for (int i = 1; i <= n_al; i++) {
+            if (w->dis2[i] <= d002t) {
+                double c1x = (double)w->xo1[i], c1y = (double)w->yo1[i], c1z = (double)w->zo1[i];
+                double c2x = (double)w->xo2[i], c2y = (double)w->yo2[i], c2z = (double)w->zo2[i];
+                s1x += c1x; s1y += c1y; s1z += c1z;
+                s2x += c2x; s2y += c2y; s2z += c2z;
+                sxx += c1x * c2x; sxy += c1x * c2y; sxz += c1x * c2z;
+                syx += c1y * c2x; syy += c1y * c2y; syz += c1y * c2z;
+                szx += c1z * c2x; szy += c1z * c2y; szz += c1z * c2z;
+                cnt++;
+            }
+        }
+        if (cnt < 3 && n_al > 3) { d002t = d002t + 0.5f; continue; }
+        tmf_u3b_sums S = {s1x, s1y, s1z, s2x, s2y, s2z, sxx, sxy, sxz, syx, syy, syz, szx, szy, szz};
+        tmf_u3b_finish(&S, cnt, 1, 0.0, &rms, u, t);
+        return;
+    }
+}
+
+static inline float gl_sum4_inv(const float *inv, int n)
+{
+    if (n < 4) {
+        float s = 0.0f;
+        for (int i = 1; i <= n; i++) s = s + inv[i];
+        return s;
+    }
+    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+    int nv = n / 4;
+    for (int b = 0; b < nv; b++) {
+        int i = 1 + 4 * b;
+        v0 = v0 + inv[i];
+        v1 = v1 + inv[i + 1];
+        v2 = v2 + inv[i + 2];
+        v3 = v3 + inv[i + 3];
+    }
+    float s = (v0 + v2) + (v1 + v3);
+    for (int i = 4 * nv + 1; i <= n; i++) s = s + inv[i];
+    return s;
+}
+
 static float get_GL(tmf_ws *w)
 {
     int n_al = 0;
-    double *r1 = w->r1, *r2 = w->r2;
+    double s1x = 0, s1y = 0, s1z = 0, s2x = 0, s2y = 0, s2z = 0;
+    double sxx = 0, sxy = 0, sxz = 0, syx = 0, syy = 0, syz = 0, szx = 0, szy = 0, szz = 0;
     for (int j = 1; j <= w->n2; j++) {
         int i = w->invmap[j];
         if (i > 0) {
             n_al++;
-            w->xo1[n_al] = w->x1[i]; w->yo1[n_al] = w->y1[i]; w->zo1[n_al] = w->z1[i];
-            w->xo2[n_al] = w->x2[j]; w->yo2[n_al] = w->y2[j]; w->zo2[n_al] = w->z2[j];
-            int k = n_al - 1;
-            r1[3 * k] = w->x1[i]; r1[3 * k + 1] = w->y1[i]; r1[3 * k + 2] = w->z1[i];
-            r2[3 * k] = w->x2[j]; r2[3 * k + 1] = w->y2[j]; r2[3 * k + 2] = w->z2[j];
+            float x1 = w->x1[i], y1 = w->y1[i], z1 = w->z1[i];
+            float x2 = w->x2[j], y2 = w->y2[j], z2 = w->z2[j];
+            w->xo1[n_al] = x1; w->yo1[n_al] = y1; w->zo1[n_al] = z1;
+            w->xo2[n_al] = x2; w->yo2[n_al] = y2; w->zo2[n_al] = z2;
+            double c1x = (double)x1, c1y = (double)y1, c1z = (double)z1;
+            double c2x = (double)x2, c2y = (double)y2, c2z = (double)z2;
+            s1x += c1x; s1y += c1y; s1z += c1z;
+            s2x += c2x; s2y += c2y; s2z += c2z;
+            sxx += c1x * c2x; sxy += c1x * c2y; sxz += c1x * c2z;
+            syx += c1y * c2x; syy += c1y * c2y; syz += c1y * c2z;
+            szx += c1z * c2x; szy += c1z * c2y; szz += c1z * c2z;
         }
     }
     double u[3][3], t[3], rms;
-    tmf_u3b(r1, r2, n_al, 1, &rms, u, t);
+    tmf_u3b_sums S = {s1x, s1y, s1z, s2x, s2y, s2z, sxx, sxy, sxz, syx, syy, syz, szx, szy, szz};
+    tmf_u3b_finish(&S, n_al, 1, 0.0, &rms, u, t);
     float rc = 1.0f / (w->d0 * w->d0);
+    rotx_dist2_dispatch(u, t, w->xo1 + 1, w->yo1 + 1, w->zo1 + 1,
+                        w->xo2 + 1, w->yo2 + 1, w->zo2 + 1,
+                        n_al, rc, NULL, NULL, NULL, w->dis2 + 1, w->inv_buf + 1);
     float GL = 0.0f;
-    for (int i = 1; i <= n_al; i++) {
-        float xx = rotx(u, t, 0, w->xo1[i], w->yo1[i], w->zo1[i]);
-        float yy = rotx(u, t, 1, w->xo1[i], w->yo1[i], w->zo1[i]);
-        float zz = rotx(u, t, 2, w->xo1[i], w->yo1[i], w->zo1[i]);
-        w->dis2[i] = dist2f(xx, yy, zz, w->xo2[i], w->yo2[i], w->zo2[i]);
-        GL = GL + 1.0f / (w->dis2[i] * rc + 1.0f);
-    }
-    float d002t = w->d002;
-    int j;
-    for (;;) {
-        j = 0;
-        for (int i = 1; i <= n_al; i++) {
-            if (w->dis2[i] <= d002t) {
-                r1[3 * j] = w->xo1[i]; r1[3 * j + 1] = w->yo1[i]; r1[3 * j + 2] = w->zo1[i];
-                r2[3 * j] = w->xo2[i]; r2[3 * j + 1] = w->yo2[i]; r2[3 * j + 2] = w->zo2[i];
-                j++;
-            }
-        }
-        if (j < 3 && n_al > 3) { d002t = d002t + 0.5f; continue; }
-        break;
-    }
-    tmf_u3b(r1, r2, j, 1, &rms, u, t);
-    for (int i = 1; i <= n_al; i++) {
-        float xx = rotx(u, t, 0, w->xo1[i], w->yo1[i], w->zo1[i]);
-        float yy = rotx(u, t, 1, w->xo1[i], w->yo1[i], w->zo1[i]);
-        float zz = rotx(u, t, 2, w->xo1[i], w->yo1[i], w->zo1[i]);
-        w->dis2[i] = dist2f(xx, yy, zz, w->xo2[i], w->yo2[i], w->zo2[i]);
-    }
-    float G2 = gl_sum4(w->dis2, n_al, rc);
-    d002t = w->d002 + 1.0f;
-    for (;;) {
-        j = 0;
-        for (int i = 1; i <= n_al; i++) {
-            if (w->dis2[i] <= d002t) {
-                r1[3 * j] = w->xo1[i]; r1[3 * j + 1] = w->yo1[i]; r1[3 * j + 2] = w->zo1[i];
-                r2[3 * j] = w->xo2[i]; r2[3 * j + 1] = w->yo2[i]; r2[3 * j + 2] = w->zo2[i];
-                j++;
-            }
-        }
-        if (j < 3 && n_al > 3) { d002t = d002t + 0.5f; continue; }
-        break;
-    }
-    tmf_u3b(r1, r2, j, 1, &rms, u, t);
+    for (int i = 1; i <= n_al; i++) GL = GL + w->inv_buf[i];
+
+    gl_u3b_filtered(w, n_al, w->d002, u, t);
+    rotx_dist2_dispatch(u, t, w->xo1 + 1, w->yo1 + 1, w->zo1 + 1,
+                        w->xo2 + 1, w->yo2 + 1, w->zo2 + 1,
+                        n_al, rc, NULL, NULL, NULL, w->dis2 + 1, w->inv_buf + 1);
+    float G2 = gl_sum4_inv(w->inv_buf, n_al);
+
+    gl_u3b_filtered(w, n_al, w->d002 + 1.0f, u, t);
     /* the reference's scalar remainder of this loop sums (dy2+dz2)+dx2 */
     int nvec = n_al >= 4 ? (n_al / 4) * 4 : 0;
-    for (int i = 1; i <= n_al; i++) {
+    if (nvec > 0) {
+        rotx_dist2_dispatch(u, t, w->xo1 + 1, w->yo1 + 1, w->zo1 + 1,
+                            w->xo2 + 1, w->yo2 + 1, w->zo2 + 1,
+                            nvec, rc, NULL, NULL, NULL, w->dis2 + 1, w->inv_buf + 1);
+    }
+    for (int i = nvec + 1; i <= n_al; i++) {
         float xx = rotx(u, t, 0, w->xo1[i], w->yo1[i], w->zo1[i]);
         float yy = rotx(u, t, 1, w->xo1[i], w->yo1[i], w->zo1[i]);
         float zz = rotx(u, t, 2, w->xo1[i], w->yo1[i], w->zo1[i]);
-        if (i <= nvec) {
-            w->dis2[i] = dist2f(xx, yy, zz, w->xo2[i], w->yo2[i], w->zo2[i]);
-        } else {
-            float dx = xx - w->xo2[i], dy = yy - w->yo2[i], dz = zz - w->zo2[i];
-            w->dis2[i] = (dy * dy + dz * dz) + dx * dx;
-        }
+        float dx = xx - w->xo2[i], dy = yy - w->yo2[i], dz = zz - w->zo2[i];
+        float d2 = (dy * dy + dz * dz) + dx * dx;
+        w->dis2[i] = d2;
+        w->inv_buf[i] = 1.0f / (d2 * rc + 1.0f);
     }
-    float G3 = gl_sum4(w->dis2, n_al, rc);
+    float G3 = gl_sum4_inv(w->inv_buf, n_al);
     if (G2 > GL) GL = G2;
     if (G3 > GL) GL = G3;
     return GL;
@@ -693,18 +822,25 @@ static void get_score(tmf_ws *w)
 
 static void get_score1(tmf_ws *w)
 {
+    double s1x = 0, s1y = 0, s1z = 0, s2x = 0, s2y = 0, s2z = 0;
+    double sxx = 0, sxy = 0, sxz = 0, syx = 0, syy = 0, syz = 0, szx = 0, szy = 0, szz = 0;
     int n_al = 0;
-    double *r1 = w->r1, *r2 = w->r2;
     for (int j = 1; j <= w->n2; j++) {
         int i = w->invmap[j];
         if (i > 0) {
-            int k = n_al++;
-            r1[3 * k] = w->x1[i]; r1[3 * k + 1] = w->y1[i]; r1[3 * k + 2] = w->z1[i];
-            r2[3 * k] = w->x2[j]; r2[3 * k + 1] = w->y2[j]; r2[3 * k + 2] = w->z2[j];
+            double c1x = (double)w->x1[i], c1y = (double)w->y1[i], c1z = (double)w->z1[i];
+            double c2x = (double)w->x2[j], c2y = (double)w->y2[j], c2z = (double)w->z2[j];
+            s1x += c1x; s1y += c1y; s1z += c1z;
+            s2x += c2x; s2y += c2y; s2z += c2z;
+            sxx += c1x * c2x; sxy += c1x * c2y; sxz += c1x * c2z;
+            syx += c1y * c2x; syy += c1y * c2y; syz += c1y * c2z;
+            szx += c1z * c2x; szy += c1z * c2y; szz += c1z * c2z;
+            n_al++;
         }
     }
     double u[3][3], t[3], rms;
-    tmf_u3b(r1, r2, n_al, 1, &rms, u, t);
+    tmf_u3b_sums S = {s1x, s1y, s1z, s2x, s2y, s2z, sxx, sxy, sxz, syx, syy, syz, szx, szy, szz};
+    tmf_u3b_finish(&S, n_al, 1, 0.0, &rms, u, t);
     float d01 = w->d0 + 1.5f;
     if (d01 < w->d0_min) d01 = w->d0_min;
     float d02 = d01 * d01;
@@ -926,19 +1062,14 @@ static void get_initial5(tmf_ws *w, int fast)
     int n_frag[2] = {20, 100};
     if (n_frag[0] > aL / 3) n_frag[0] = aL / 3;
     if (n_frag[1] > aL / 2) n_frag[1] = aL / 2;
-    double *r1 = w->r1, *r2 = w->r2;
     for (int i_frag = 0; i_frag < 2; i_frag++) {
         int nf = n_frag[i_frag];
         int m1 = n1s - nf + 1, m2 = n2s - nf + 1;
         for (int ii = 1; ii <= m1; ii += n_jump1) {
             for (int jj = 1; jj <= m2; jj += n_jump2) {
-                for (int k = 1; k <= nf; k++) {
-                    int iii = ii + k - 1, jjj = jj + k - 1;
-                    r1[3 * (k - 1)] = w->x1[iii]; r1[3 * (k - 1) + 1] = w->y1[iii]; r1[3 * (k - 1) + 2] = w->z1[iii];
-                    r2[3 * (k - 1)] = w->x2[jjj]; r2[3 * (k - 1) + 1] = w->y2[jjj]; r2[3 * (k - 1) + 2] = w->z2[jjj];
-                }
-                double u[3][3], t[3], rms;
-                tmf_u3b(r1, r2, nf, 1, &rms, u, t);
+                double u[3][3], t[3];
+                tmf_u3b_mode1_soa(w->x1 + ii, w->y1 + ii, w->z1 + ii,
+                                  w->x2 + jj, w->y2 + jj, w->z2 + jj, nf, u, t);
                 fill_score(w, u, t, d02);
                 dp(w);
                 float GL = get_GL(w);

@@ -16,6 +16,7 @@
 #if TMF_ISA == 2
 #define W 8
 #define FN tmf_dp_avx2
+#define FN_ROTX tmf_rotx_dist2_avx2
 typedef __m256 vf;
 typedef __m256 vm;                   /* lane mask as all-ones float */
 #define VZERO() _mm256_setzero_ps()
@@ -55,6 +56,7 @@ static inline vf gather_scores(const float *base, int stride, unsigned valid)
 #else
 #define W 16
 #define FN tmf_dp_avx512
+#define FN_ROTX tmf_rotx_dist2_avx512
 typedef __m512 vf;
 typedef __mmask16 vm;
 #define VZERO() _mm512_setzero_ps()
@@ -172,72 +174,167 @@ void FN(const tmf_dp_args *a)
             lastv[g] = 0.0f; lastd[g] = 0;
         }
         const int T = n1 + W - 1 + (ng - 1) * W;
-        for (int t = 1; t <= T; t++) {
-            /* left boundary for each block at this iteration (row s of the
-             * column just left of the block) */
-            float inv[G];
-            unsigned ind[G];
-            for (int g = 0; g < ng; g++) {
-                int s = t - g * W;
-                if (g == 0) {
-                    inv[0] = (s >= 1 && s < n1 + 3 * W) ? pv[s] : 0.0f;
-                    ind[0] = (s >= 1 && s < n1 + 3 * W) ? pd[s] : 0;
-                } else {
-                    inv[g] = lastv[g - 1];
-                    ind[g] = lastd[g - 1];
+        if (a->implicit) {
+            const int steady_lo = G * W;
+            const int steady_hi = n1;
+            const int can_steady = (ng == G) && (steady_lo <= steady_hi);
+            for (int t = 1; t <= T; ) {
+                if (can_steady && t >= steady_lo && t <= steady_hi) {
+                    /* Hot steady-state: all G blocks active, W <= s <= n1, no boundary checks. */
+                    for (; t <= steady_hi; t++) {
+                        vf S[G];
+                        for (int g = 0; g < G; g++) {
+                            const int s = t - g * W;
+                            const int p = n1 + W - s;
+                            vf dx = VSUB(VLOAD(rx + p), X2[g]);
+                            vf dy = VSUB(VLOAD(ry + p), Y2[g]);
+                            vf dz = VSUB(VLOAD(rz + p), Z2[g]);
+                            vf dd = VADD(VADD(VMUL(dx, dx), VMUL(dy, dy)), VMUL(dz, dz));
+                            S[g] = VDIV(one, VADD(VMUL(dd, vrc), one));
+                        }
+                        float inv0 = pv[t];
+                        unsigned ind0 = pd[t];
+                        float nlastv[G];
+                        unsigned nlastd[G];
+                        for (int g = 0; g < G; g++) {
+                            const int s = t - g * W;
+                            const float iv = (g == 0) ? inv0 : lastv[g - 1];
+                            const unsigned id = (g == 0) ? ind0 : lastd[g - 1];
+                            vf L2 = L1[g];
+                            L1[g] = VSHIFT_IN(P1[g], iv);
+                            vm L1d = MSHIFT_IN(P1d[g], id);
+                            vf D = VADD(L2, S[g]);
+                            vf H = BLEND(P1d[g], P1[g], VADD(P1[g], vgap));
+                            vf V = BLEND(L1d, L1[g], VADD(L1[g], vgap));
+                            vm path = MAND(VGE(D, H), VGE(D, V));
+                            vm vge = VGE(V, H);
+                            vf val = BLEND(path, BLEND(vge, H, V), D);
+                            put_bits(db[g] + (size_t)s * BYTES_PER_STEP, MBITS(path));
+                            put_bits(vbb[g] + (size_t)s * BYTES_PER_STEP, MBITS(vge));
+                            P1[g] = val;
+                            P1d[g] = path;
+                            nlastv[g] = LANE_LAST(val);
+                            nlastd[g] = MLANE_LAST(path);
+                        }
+                        for (int g = 0; g < G; g++) {
+                            lastv[g] = nlastv[g];
+                            lastd[g] = nlastd[g];
+                        }
+                        const int il = t - (G - 1) * W - (W - 1);
+                        nv[il] = nlastv[G - 1];
+                        nd[il] = (uint8_t)nlastd[G - 1];
+                    }
+                    continue;
                 }
-            }
-            for (int g = 0; g < ng; g++) {
-                const int s = t - g * W;
-                if (s < 1 || s >= n1 + W) continue;
-                const int b = b0 + g;
-                vf L2 = L1[g];
-                L1[g] = VSHIFT_IN(P1[g], inv[g]);
-                vm L1d = MSHIFT_IN(P1d[g], ind[g]);
-                vf S;
-                if (a->implicit) {
+                float inv[G];
+                unsigned ind[G];
+                for (int g = 0; g < ng; g++) {
+                    int s = t - g * W;
+                    if (g == 0) {
+                        inv[0] = (s >= 1 && s < n1 + 3 * W) ? pv[s] : 0.0f;
+                        ind[0] = (s >= 1 && s < n1 + 3 * W) ? pd[s] : 0;
+                    } else {
+                        inv[g] = lastv[g - 1];
+                        ind[g] = lastd[g - 1];
+                    }
+                }
+                for (int g = 0; g < ng; g++) {
+                    const int s = t - g * W;
+                    if (s < 1 || s >= n1 + W) continue;
+                    vf L2 = L1[g];
+                    L1[g] = VSHIFT_IN(P1[g], inv[g]);
+                    vm L1d = MSHIFT_IN(P1d[g], ind[g]);
                     int p = n1 + W - s;
                     vf dx = VSUB(VLOAD(rx + p), X2[g]);
                     vf dy = VSUB(VLOAD(ry + p), Y2[g]);
                     vf dz = VSUB(VLOAD(rz + p), Z2[g]);
                     vf dd = VADD(VADD(VMUL(dx, dx), VMUL(dy, dy)), VMUL(dz, dz));
-                    S = VDIV(one, VADD(VMUL(dd, vrc), one));
-                } else {
+                    vf S = VDIV(one, VADD(VMUL(dd, vrc), one));
+                    vf D = VADD(L2, S);
+                    vf H = BLEND(P1d[g], P1[g], VADD(P1[g], vgap));
+                    vf V = BLEND(L1d, L1[g], VADD(L1[g], vgap));
+                    vm path = MAND(VGE(D, H), VGE(D, V));
+                    vm vge = VGE(V, H);
+                    vf val = BLEND(path, BLEND(vge, H, V), D);
+                    if (s < W) {
+                        unsigned act = (1u << s) - 1u;
+                        vm am = MFROMBITS(act);
+                        val = BLEND(am, VZERO(), val);
+                        path = MAND(path, am);
+                    }
+                    put_bits(db[g] + (size_t)s * BYTES_PER_STEP, MBITS(path));
+                    put_bits(vbb[g] + (size_t)s * BYTES_PER_STEP, MBITS(vge));
+                    P1[g] = val;
+                    P1d[g] = path;
+                    LASTV[g] = val;
+                }
+                for (int g = 0; g < ng; g++) {
+                    int s = t - g * W;
+                    if (s < 1 || s >= n1 + W) { lastv[g] = 0.0f; lastd[g] = 0; continue; }
+                    lastv[g] = LANE_LAST(LASTV[g]);
+                    lastd[g] = MLANE_LAST(P1d[g]);
+                    if (g == ng - 1) {
+                        int il = s - (W - 1);
+                        if (il >= 1 && il <= n1) { nv[il] = lastv[g]; nd[il] = (uint8_t)lastd[g]; }
+                    }
+                }
+                t++;
+            }
+        } else {
+            for (int t = 1; t <= T; t++) {
+                float inv[G];
+                unsigned ind[G];
+                for (int g = 0; g < ng; g++) {
+                    int s = t - g * W;
+                    if (g == 0) {
+                        inv[0] = (s >= 1 && s < n1 + 3 * W) ? pv[s] : 0.0f;
+                        ind[0] = (s >= 1 && s < n1 + 3 * W) ? pd[s] : 0;
+                    } else {
+                        inv[g] = lastv[g - 1];
+                        ind[g] = lastd[g - 1];
+                    }
+                }
+                for (int g = 0; g < ng; g++) {
+                    const int s = t - g * W;
+                    if (s < 1 || s >= n1 + W) continue;
+                    const int b = b0 + g;
+                    vf L2 = L1[g];
+                    L1[g] = VSHIFT_IN(P1[g], inv[g]);
+                    vm L1d = MSHIFT_IN(P1d[g], ind[g]);
                     unsigned valid = 0;
                     for (int k = 0; k < W; k++) {
                         int i = s - k;
                         if (i >= 1 && i <= n1) valid |= 1u << k;
                     }
                     valid &= colvalid[g];
-                    S = gather_scores(a->score + (size_t)(1 + b * W) * (size_t)(n1 + 1) + (size_t)s, n1, valid);
+                    vf S = gather_scores(a->score + (size_t)(1 + b * W) * (size_t)(n1 + 1) + (size_t)s, n1, valid);
+                    vf D = VADD(L2, S);
+                    vf H = BLEND(P1d[g], P1[g], VADD(P1[g], vgap));
+                    vf V = BLEND(L1d, L1[g], VADD(L1[g], vgap));
+                    vm path = MAND(VGE(D, H), VGE(D, V));
+                    vm vge = VGE(V, H);
+                    vf val = BLEND(path, BLEND(vge, H, V), D);
+                    if (s < W) {
+                        unsigned act = (1u << s) - 1u;
+                        vm am = MFROMBITS(act);
+                        val = BLEND(am, VZERO(), val);
+                        path = MAND(path, am);
+                    }
+                    put_bits(db[g] + (size_t)s * BYTES_PER_STEP, MBITS(path));
+                    put_bits(vbb[g] + (size_t)s * BYTES_PER_STEP, MBITS(vge));
+                    P1[g] = val;
+                    P1d[g] = path;
+                    LASTV[g] = val;
                 }
-                vf D = VADD(L2, S);
-                vf H = BLEND(P1d[g], P1[g], VADD(P1[g], vgap));
-                vf V = BLEND(L1d, L1[g], VADD(L1[g], vgap));
-                vm path = MAND(VGE(D, H), VGE(D, V));
-                vm vge = VGE(V, H);
-                vf val = BLEND(path, BLEND(vge, H, V), D);
-                if (s < W) {
-                    unsigned act = (1u << s) - 1u;
-                    vm am = MFROMBITS(act);
-                    val = BLEND(am, VZERO(), val);
-                    path = MAND(path, am);
-                }
-                put_bits(db[g] + (size_t)s * BYTES_PER_STEP, MBITS(path));
-                put_bits(vbb[g] + (size_t)s * BYTES_PER_STEP, MBITS(vge));
-                P1[g] = val;
-                P1d[g] = path;
-                LASTV[g] = val;
-            }
-            /* publish last-lane outputs for the next iteration */
-            for (int g = 0; g < ng; g++) {
-                int s = t - g * W;
-                if (s < 1 || s >= n1 + W) { lastv[g] = 0.0f; lastd[g] = 0; continue; }
-                lastv[g] = LANE_LAST(LASTV[g]);
-                lastd[g] = MLANE_LAST(P1d[g]);
-                if (g == ng - 1) {
-                    int il = s - (W - 1);
-                    if (il >= 1 && il <= n1) { nv[il] = lastv[g]; nd[il] = (uint8_t)lastd[g]; }
+                for (int g = 0; g < ng; g++) {
+                    int s = t - g * W;
+                    if (s < 1 || s >= n1 + W) { lastv[g] = 0.0f; lastd[g] = 0; continue; }
+                    lastv[g] = LANE_LAST(LASTV[g]);
+                    lastd[g] = MLANE_LAST(P1d[g]);
+                    if (g == ng - 1) {
+                        int il = s - (W - 1);
+                        if (il >= 1 && il <= n1) { nv[il] = lastv[g]; nd[il] = (uint8_t)lastd[g]; }
+                    }
                 }
             }
         }
@@ -261,6 +358,147 @@ void FN(const tmf_dp_args *a)
         } else {
             i--;
         }
+    }
+}
+
+void FN_ROTX(const double u[3][3], const double t[3],
+             const float *x1, const float *y1, const float *z1,
+             const float *x2, const float *y2, const float *z2,
+             int n, float rc,
+             float *xt, float *yt, float *zt,
+             float *dis2_out, float *inv_out)
+{
+    const double u00 = u[0][0], u01 = u[0][1], u02 = u[0][2], t0 = t[0];
+    const double u10 = u[1][0], u11 = u[1][1], u12 = u[1][2], t1 = t[1];
+    const double u20 = u[2][0], u21 = u[2][1], u22 = u[2][2], t2 = t[2];
+    int i = 0;
+
+#if TMF_ISA == 3
+    const __m512d vu00 = _mm512_set1_pd(u00), vu01 = _mm512_set1_pd(u01), vu02 = _mm512_set1_pd(u02), vt0 = _mm512_set1_pd(t0);
+    const __m512d vu10 = _mm512_set1_pd(u10), vu11 = _mm512_set1_pd(u11), vu12 = _mm512_set1_pd(u12), vt1 = _mm512_set1_pd(t1);
+    const __m512d vu20 = _mm512_set1_pd(u20), vu21 = _mm512_set1_pd(u21), vu22 = _mm512_set1_pd(u22), vt2 = _mm512_set1_pd(t2);
+    const __m512 vrc16 = _mm512_set1_ps(rc);
+    const __m512 vone16 = _mm512_set1_ps(1.0f);
+    for (; i + 16 <= n; i += 16) {
+        __m512d dx0 = _mm512_cvtps_pd(_mm256_loadu_ps(x1 + i));
+        __m512d dy0 = _mm512_cvtps_pd(_mm256_loadu_ps(y1 + i));
+        __m512d dz0 = _mm512_cvtps_pd(_mm256_loadu_ps(z1 + i));
+        __m256 xx0 = _mm512_cvtpd_ps(_mm512_add_pd(_mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(vu00, dx0), _mm512_mul_pd(vu01, dy0)), vt0), _mm512_mul_pd(vu02, dz0)));
+        __m256 yy0 = _mm512_cvtpd_ps(_mm512_add_pd(_mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(vu10, dx0), _mm512_mul_pd(vu11, dy0)), vt1), _mm512_mul_pd(vu12, dz0)));
+        __m256 zz0 = _mm512_cvtpd_ps(_mm512_add_pd(_mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(vu20, dx0), _mm512_mul_pd(vu21, dy0)), vt2), _mm512_mul_pd(vu22, dz0)));
+
+        __m512d dx1 = _mm512_cvtps_pd(_mm256_loadu_ps(x1 + i + 8));
+        __m512d dy1 = _mm512_cvtps_pd(_mm256_loadu_ps(y1 + i + 8));
+        __m512d dz1 = _mm512_cvtps_pd(_mm256_loadu_ps(z1 + i + 8));
+        __m256 xx1 = _mm512_cvtpd_ps(_mm512_add_pd(_mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(vu00, dx1), _mm512_mul_pd(vu01, dy1)), vt0), _mm512_mul_pd(vu02, dz1)));
+        __m256 yy1 = _mm512_cvtpd_ps(_mm512_add_pd(_mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(vu10, dx1), _mm512_mul_pd(vu11, dy1)), vt1), _mm512_mul_pd(vu12, dz1)));
+        __m256 zz1 = _mm512_cvtpd_ps(_mm512_add_pd(_mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(vu20, dx1), _mm512_mul_pd(vu21, dy1)), vt2), _mm512_mul_pd(vu22, dz1)));
+
+        __m512 xx = _mm512_insertf32x8(_mm512_castps256_ps512(xx0), xx1, 1);
+        __m512 yy = _mm512_insertf32x8(_mm512_castps256_ps512(yy0), yy1, 1);
+        __m512 zz = _mm512_insertf32x8(_mm512_castps256_ps512(zz0), zz1, 1);
+        if (xt) {
+            _mm512_storeu_ps(xt + i, xx);
+            _mm512_storeu_ps(yt + i, yy);
+            _mm512_storeu_ps(zt + i, zz);
+        }
+        __m512 ex = _mm512_sub_ps(xx, _mm512_loadu_ps(x2 + i));
+        __m512 ey = _mm512_sub_ps(yy, _mm512_loadu_ps(y2 + i));
+        __m512 ez = _mm512_sub_ps(zz, _mm512_loadu_ps(z2 + i));
+        __m512 d2 = _mm512_add_ps(_mm512_add_ps(_mm512_mul_ps(ex, ex), _mm512_mul_ps(ey, ey)), _mm512_mul_ps(ez, ez));
+        if (dis2_out) _mm512_storeu_ps(dis2_out + i, d2);
+        if (inv_out) _mm512_storeu_ps(inv_out + i, _mm512_div_ps(vone16, _mm512_add_ps(_mm512_mul_ps(d2, vrc16), vone16)));
+    }
+    const __m256 vrc = _mm256_set1_ps(rc);
+    const __m256 vone = _mm256_set1_ps(1.0f);
+    for (; i + 8 <= n; i += 8) {
+        __m512d dx = _mm512_cvtps_pd(_mm256_loadu_ps(x1 + i));
+        __m512d dy = _mm512_cvtps_pd(_mm256_loadu_ps(y1 + i));
+        __m512d dz = _mm512_cvtps_pd(_mm256_loadu_ps(z1 + i));
+        __m256 xx = _mm512_cvtpd_ps(_mm512_add_pd(_mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(vu00, dx), _mm512_mul_pd(vu01, dy)), vt0), _mm512_mul_pd(vu02, dz)));
+        __m256 yy = _mm512_cvtpd_ps(_mm512_add_pd(_mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(vu10, dx), _mm512_mul_pd(vu11, dy)), vt1), _mm512_mul_pd(vu12, dz)));
+        __m256 zz = _mm512_cvtpd_ps(_mm512_add_pd(_mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(vu20, dx), _mm512_mul_pd(vu21, dy)), vt2), _mm512_mul_pd(vu22, dz)));
+        if (xt) {
+            _mm256_storeu_ps(xt + i, xx);
+            _mm256_storeu_ps(yt + i, yy);
+            _mm256_storeu_ps(zt + i, zz);
+        }
+        __m256 ex = _mm256_sub_ps(xx, _mm256_loadu_ps(x2 + i));
+        __m256 ey = _mm256_sub_ps(yy, _mm256_loadu_ps(y2 + i));
+        __m256 ez = _mm256_sub_ps(zz, _mm256_loadu_ps(z2 + i));
+        __m256 d2 = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(ex, ex), _mm256_mul_ps(ey, ey)), _mm256_mul_ps(ez, ez));
+        if (dis2_out) _mm256_storeu_ps(dis2_out + i, d2);
+        if (inv_out) _mm256_storeu_ps(inv_out + i, _mm256_div_ps(vone, _mm256_add_ps(_mm256_mul_ps(d2, vrc), vone)));
+    }
+#else
+    const __m256d vu00 = _mm256_set1_pd(u00), vu01 = _mm256_set1_pd(u01), vu02 = _mm256_set1_pd(u02), vt0 = _mm256_set1_pd(t0);
+    const __m256d vu10 = _mm256_set1_pd(u10), vu11 = _mm256_set1_pd(u11), vu12 = _mm256_set1_pd(u12), vt1 = _mm256_set1_pd(t1);
+    const __m256d vu20 = _mm256_set1_pd(u20), vu21 = _mm256_set1_pd(u21), vu22 = _mm256_set1_pd(u22), vt2 = _mm256_set1_pd(t2);
+    const __m256 vrc8 = _mm256_set1_ps(rc);
+    const __m256 vone8 = _mm256_set1_ps(1.0f);
+    for (; i + 8 <= n; i += 8) {
+        __m256d dx0 = _mm256_cvtps_pd(_mm_loadu_ps(x1 + i));
+        __m256d dy0 = _mm256_cvtps_pd(_mm_loadu_ps(y1 + i));
+        __m256d dz0 = _mm256_cvtps_pd(_mm_loadu_ps(z1 + i));
+        __m128 xx0 = _mm256_cvtpd_ps(_mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vu00, dx0), _mm256_mul_pd(vu01, dy0)), vt0), _mm256_mul_pd(vu02, dz0)));
+        __m128 yy0 = _mm256_cvtpd_ps(_mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vu10, dx0), _mm256_mul_pd(vu11, dy0)), vt1), _mm256_mul_pd(vu12, dz0)));
+        __m128 zz0 = _mm256_cvtpd_ps(_mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vu20, dx0), _mm256_mul_pd(vu21, dy0)), vt2), _mm256_mul_pd(vu22, dz0)));
+
+        __m256d dx1 = _mm256_cvtps_pd(_mm_loadu_ps(x1 + i + 4));
+        __m256d dy1 = _mm256_cvtps_pd(_mm_loadu_ps(y1 + i + 4));
+        __m256d dz1 = _mm256_cvtps_pd(_mm_loadu_ps(z1 + i + 4));
+        __m128 xx1 = _mm256_cvtpd_ps(_mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vu00, dx1), _mm256_mul_pd(vu01, dy1)), vt0), _mm256_mul_pd(vu02, dz1)));
+        __m128 yy1 = _mm256_cvtpd_ps(_mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vu10, dx1), _mm256_mul_pd(vu11, dy1)), vt1), _mm256_mul_pd(vu12, dz1)));
+        __m128 zz1 = _mm256_cvtpd_ps(_mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vu20, dx1), _mm256_mul_pd(vu21, dy1)), vt2), _mm256_mul_pd(vu22, dz1)));
+
+        __m256 xx = _mm256_insertf128_ps(_mm256_castps128_ps256(xx0), xx1, 1);
+        __m256 yy = _mm256_insertf128_ps(_mm256_castps128_ps256(yy0), yy1, 1);
+        __m256 zz = _mm256_insertf128_ps(_mm256_castps128_ps256(zz0), zz1, 1);
+        if (xt) {
+            _mm256_storeu_ps(xt + i, xx);
+            _mm256_storeu_ps(yt + i, yy);
+            _mm256_storeu_ps(zt + i, zz);
+        }
+        __m256 ex = _mm256_sub_ps(xx, _mm256_loadu_ps(x2 + i));
+        __m256 ey = _mm256_sub_ps(yy, _mm256_loadu_ps(y2 + i));
+        __m256 ez = _mm256_sub_ps(zz, _mm256_loadu_ps(z2 + i));
+        __m256 d2 = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(ex, ex), _mm256_mul_ps(ey, ey)), _mm256_mul_ps(ez, ez));
+        if (dis2_out) _mm256_storeu_ps(dis2_out + i, d2);
+        if (inv_out) _mm256_storeu_ps(inv_out + i, _mm256_div_ps(vone8, _mm256_add_ps(_mm256_mul_ps(d2, vrc8), vone8)));
+    }
+    const __m128 vrc = _mm_set1_ps(rc);
+    const __m128 vone = _mm_set1_ps(1.0f);
+    for (; i + 4 <= n; i += 4) {
+        __m256d dx = _mm256_cvtps_pd(_mm_loadu_ps(x1 + i));
+        __m256d dy = _mm256_cvtps_pd(_mm_loadu_ps(y1 + i));
+        __m256d dz = _mm256_cvtps_pd(_mm_loadu_ps(z1 + i));
+        __m128 xx = _mm256_cvtpd_ps(_mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vu00, dx), _mm256_mul_pd(vu01, dy)), vt0), _mm256_mul_pd(vu02, dz)));
+        __m128 yy = _mm256_cvtpd_ps(_mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vu10, dx), _mm256_mul_pd(vu11, dy)), vt1), _mm256_mul_pd(vu12, dz)));
+        __m128 zz = _mm256_cvtpd_ps(_mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vu20, dx), _mm256_mul_pd(vu21, dy)), vt2), _mm256_mul_pd(vu22, dz)));
+        if (xt) {
+            _mm_storeu_ps(xt + i, xx);
+            _mm_storeu_ps(yt + i, yy);
+            _mm_storeu_ps(zt + i, zz);
+        }
+        __m128 ex = _mm_sub_ps(xx, _mm_loadu_ps(x2 + i));
+        __m128 ey = _mm_sub_ps(yy, _mm_loadu_ps(y2 + i));
+        __m128 ez = _mm_sub_ps(zz, _mm_loadu_ps(z2 + i));
+        __m128 d2 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(ex, ex), _mm_mul_ps(ey, ey)), _mm_mul_ps(ez, ez));
+        if (dis2_out) _mm_storeu_ps(dis2_out + i, d2);
+        if (inv_out) _mm_storeu_ps(inv_out + i, _mm_div_ps(vone, _mm_add_ps(_mm_mul_ps(d2, vrc), vone)));
+    }
+#endif
+
+    for (; i < n; i++) {
+        double x = (double)x1[i], y = (double)y1[i], z = (double)z1[i];
+        float xx = (float)(((u00 * x + u01 * y) + t0) + u02 * z);
+        float yy = (float)(((u10 * x + u11 * y) + t1) + u12 * z);
+        float zz = (float)(((u20 * x + u21 * y) + t2) + u22 * z);
+        if (xt) { xt[i] = xx; yt[i] = yy; zt[i] = zz; }
+        float ex = xx - x2[i], ey = yy - y2[i], ez = zz - z2[i];
+        float d2 = (ex * ex + ey * ey) + ez * ez;
+        if (dis2_out) dis2_out[i] = d2;
+        if (inv_out) inv_out[i] = 1.0f / (d2 * rc + 1.0f);
     }
 }
 

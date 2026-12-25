@@ -83,6 +83,24 @@ core in one process. For a matched-core comparison, upstream launched 128 at a
 time with `xargs -P 128` took 3.37 s (1-vs-1000) and 22.78 s (all-vs-all), so
 `tmalign-fast` is 2.1–2.2× faster than that as well.
 
+### v0.2.0 vs v0.1.0 (CPU, AVX2, 32-core EPYC)
+
+Measured on AlphaFold DB models spanning 60–217 residues (`all-vs-all 32` = 496 pairs,
+`1-vs-200` = 217-residue query vs 200 targets). All outputs matched `v0.1.0` byte for byte.
+
+| Workload | Threads | Speedup | Time v0.1.0 → v0.2.0 | Peak RSS v0.1.0 → v0.2.0 | Parity |
+|---|---|---|---|---|---|
+| pairwise (149 × 217) | 1 | **2.0×** | 0.02 s → 0.01 s | 3.0 MB → 2.0 MB | byte-identical |
+| all-vs-all 32 (496 pairs) | 1 | **1.27×** | 3.73 s → 2.94 s | 6.0 MB → 5.0 MB | byte-identical |
+| all-vs-all 32 (496 pairs) | 8 | **1.31×** | 0.51 s → 0.39 s | 15.0 MB → 3.0 MB | byte-identical |
+| all-vs-all 32 (496 pairs) | 16 | **1.38×** | 0.29 s → 0.21 s | 30.0 MB → 3.0 MB | byte-identical |
+| 1-vs-200 | 1 | **1.32×** | 2.48 s → 1.88 s | 5.0 MB → 3.0 MB | byte-identical |
+| 1-vs-200 | 8 | **1.36×** | 0.34 s → 0.25 s | 15.0 MB → 2.0 MB | byte-identical |
+| 1-vs-200 | 16 | **1.43×** | 0.20 s → 0.14 s | 24.0 MB → 2.0 MB | byte-identical |
+| outfmt 2 all-vs-all 32 | 16 | **1.38×** | 0.29 s → 0.21 s | 31.0 MB → 2.0 MB | byte-identical |
+
+Key v0.2.0 changes: fused SIMD rotation + squared distance + reciprocal scoring (8-wide AVX2 / 16-wide AVX-512 with strict IEEE rounding, no FMA), direct SoA/indexed `u3b` sums without `r1`/`r2` packing, specialized implicit wavefront DP steady-state loop with overlapped divisions, right-sized SIMD `dp_bits` and trajectory memo buffers, zero-allocation PDB/mmCIF slice parsing, and lock-free batch worker collection.
+
 ## Drop-in usage
 
 ```sh

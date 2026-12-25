@@ -162,6 +162,7 @@ fn report_opts(c: &Cli) -> ReportOpts {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render(out: &mut String, fmt: i32, n1: &str, n2: &str, a: &Chain, b: &Chain, r: &PairResult, ro: &ReportOpts) {
     match fmt {
         1 => output::report_outfmt1(out, n1, n2, a, b, r, ro),
@@ -292,26 +293,39 @@ pub struct Batch {
 fn load_structures(paths: &[(String, String, Option<String>)], threads: usize) -> Vec<Option<Arc<Chain>>> {
     let n = paths.len();
     let next = AtomicUsize::new(0);
-    let mut slots: Vec<Option<Arc<Chain>>> = vec![None; n];
-    let results: Vec<std::sync::Mutex<Option<Arc<Chain>>>> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+    let nt = threads.min(n.max(1));
+    let mut per_thread: Vec<Vec<(usize, Option<Arc<Chain>>)>> = Vec::with_capacity(nt);
     std::thread::scope(|s| {
-        for _ in 0..threads.min(n.max(1)) {
-            s.spawn(|| loop {
-                let k = next.fetch_add(1, Ordering::Relaxed);
-                if k >= n {
-                    break;
-                }
-                let (path, _name, sel) = &paths[k];
-                match structure::read_chain(path, sel.as_deref()) {
-                    Ok(c) if c.n >= 5 => *results[k].lock().unwrap() = Some(Arc::new(c)),
-                    Ok(_) => eprintln!("Warning! Sequence is too short (<5 residues): {}", path),
-                    Err(e) => eprintln!("Warning! Cannot parse file: {} ({})", path, e),
-                }
-            });
+        let handles: Vec<_> = (0..nt)
+            .map(|_| {
+                let next = &next;
+                s.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let k = next.fetch_add(1, Ordering::Relaxed);
+                        if k >= n {
+                            break;
+                        }
+                        let (path, _name, sel) = &paths[k];
+                        match structure::read_chain(path, sel.as_deref()) {
+                            Ok(c) if c.n >= 5 => local.push((k, Some(Arc::new(c)))),
+                            Ok(_) => eprintln!("Warning! Sequence is too short (<5 residues): {}", path),
+                            Err(e) => eprintln!("Warning! Cannot parse file: {} ({})", path, e),
+                        }
+                    }
+                    local
+                })
+            })
+            .collect();
+        for h in handles {
+            per_thread.push(h.join().unwrap());
         }
     });
-    for (k, m) in results.into_iter().enumerate() {
-        slots[k] = m.into_inner().unwrap();
+    let mut slots: Vec<Option<Arc<Chain>>> = vec![None; n];
+    for local in per_thread {
+        for (k, v) in local {
+            slots[k] = v;
+        }
     }
     slots
 }
@@ -463,52 +477,83 @@ fn cpu_align_chunk(
 ) -> Vec<Option<PairResult>> {
     let n = chunk.len();
     let next = AtomicUsize::new(0);
-    let slots: Vec<std::sync::Mutex<Option<PairResult>>> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
     let nt = threads.min(n).max(1);
+    let mut per_thread: Vec<Vec<(usize, PairResult)>> = Vec::with_capacity(nt);
     std::thread::scope(|s| {
-        for ws in workspaces.iter().take(nt) {
-            let next = &next;
-            let slots = &slots;
-            s.spawn(move || {
-                let ws = ws.lock().unwrap();
-                loop {
-                    let k = next.fetch_add(1, Ordering::Relaxed);
-                    if k >= n {
-                        break;
+        let handles: Vec<_> = workspaces
+            .iter()
+            .take(nt)
+            .map(|ws| {
+                let next = &next;
+                s.spawn(move || {
+                    let ws = ws.lock().unwrap();
+                    let mut local = Vec::with_capacity(n.div_ceil(nt));
+                    loop {
+                        let k = next.fetch_add(1, Ordering::Relaxed);
+                        if k >= n {
+                            break;
+                        }
+                        let (i, j) = chunk[k];
+                        let a = batch.chains[i as usize].as_ref().unwrap();
+                        let b = batch.chains[j as usize].as_ref().unwrap();
+                        let r = align::align(&ws, a, b, opts, None);
+                        local.push((k, r));
                     }
-                    let (i, j) = chunk[k];
-                    let a = batch.chains[i as usize].as_ref().unwrap();
-                    let b = batch.chains[j as usize].as_ref().unwrap();
-                    let r = align::align(&ws, a, b, opts, None);
-                    *slots[k].lock().unwrap() = Some(r);
-                }
-            });
+                    local
+                })
+            })
+            .collect();
+        for h in handles {
+            per_thread.push(h.join().unwrap());
         }
     });
-    slots.into_iter().map(|m| m.into_inner().unwrap()).collect()
+    let mut slots: Vec<Option<PairResult>> = vec![None; n];
+    for local in per_thread {
+        for (k, r) in local {
+            slots[k] = Some(r);
+        }
+    }
+    slots
 }
 
 fn render_chunk(batch: &Batch, chunk: &[(u32, u32)], results: &[Option<PairResult>], fmt: i32, ro: &ReportOpts, threads: usize) -> Vec<String> {
     let n = chunk.len();
     let next = AtomicUsize::new(0);
-    let slots: Vec<std::sync::Mutex<String>> = (0..n).map(|_| std::sync::Mutex::new(String::new())).collect();
+    let nt = threads.min(n).max(1);
+    let mut per_thread: Vec<Vec<(usize, String)>> = Vec::with_capacity(nt);
     std::thread::scope(|s| {
-        for _ in 0..threads.min(n).max(1) {
-            s.spawn(|| loop {
-                let k = next.fetch_add(1, Ordering::Relaxed);
-                if k >= n {
-                    break;
-                }
-                let (i, j) = chunk[k];
-                let a = batch.chains[i as usize].as_ref().unwrap();
-                let b = batch.chains[j as usize].as_ref().unwrap();
-                let mut out = String::new();
-                if let Some(r) = &results[k] {
-                    render(&mut out, fmt, &batch.names[i as usize], &batch.names[j as usize], a, b, r, ro);
-                }
-                *slots[k].lock().unwrap() = out;
-            });
+        let handles: Vec<_> = (0..nt)
+            .map(|_| {
+                let next = &next;
+                s.spawn(move || {
+                    let mut local = Vec::with_capacity(n.div_ceil(nt));
+                    loop {
+                        let k = next.fetch_add(1, Ordering::Relaxed);
+                        if k >= n {
+                            break;
+                        }
+                        let (i, j) = chunk[k];
+                        let a = batch.chains[i as usize].as_ref().unwrap();
+                        let b = batch.chains[j as usize].as_ref().unwrap();
+                        let mut out = String::with_capacity(if fmt == 2 { 128 } else { 1536 });
+                        if let Some(r) = &results[k] {
+                            render(&mut out, fmt, &batch.names[i as usize], &batch.names[j as usize], a, b, r, ro);
+                        }
+                        local.push((k, out));
+                    }
+                    local
+                })
+            })
+            .collect();
+        for h in handles {
+            per_thread.push(h.join().unwrap());
         }
     });
-    slots.into_iter().map(|m| m.into_inner().unwrap()).collect()
+    let mut slots: Vec<String> = vec![String::new(); n];
+    for local in per_thread {
+        for (k, out) in local {
+            slots[k] = out;
+        }
+    }
+    slots
 }

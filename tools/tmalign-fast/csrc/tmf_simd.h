@@ -26,4 +26,21 @@ typedef struct {
 void tmf_dp_avx2(const tmf_dp_args *a);
 void tmf_dp_avx512(const tmf_dp_args *a);
 
+/* Fused rotation + squared distance (+ optional reciprocal TM term) over
+ * n contiguous 0-based residues. Strictly IEEE-rounded, no FMA.
+ * xt/yt/zt and inv_out may be NULL. */
+void tmf_rotx_dist2_avx2(const double u[3][3], const double t[3],
+                         const float *x1, const float *y1, const float *z1,
+                         const float *x2, const float *y2, const float *z2,
+                         int n, float rc,
+                         float *xt, float *yt, float *zt,
+                         float *dis2_out, float *inv_out);
+
+void tmf_rotx_dist2_avx512(const double u[3][3], const double t[3],
+                           const float *x1, const float *y1, const float *z1,
+                           const float *x2, const float *y2, const float *z2,
+                           int n, float rc,
+                           float *xt, float *yt, float *zt,
+                           float *dis2_out, float *inv_out);
+
 #endif

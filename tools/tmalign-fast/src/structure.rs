@@ -67,10 +67,6 @@ fn col(s: &[u8], i: usize) -> u8 {
     }
 }
 
-fn field(s: &[u8], a: usize, b: usize) -> Vec<u8> {
-    (a..b).map(|i| col(s, i)).collect()
-}
-
 #[inline]
 fn starts(s: &[u8], p: &[u8]) -> bool {
     s.len() >= p.len() && &s[..p.len()] == p
@@ -196,34 +192,206 @@ pub fn split_lines(data: &[u8], maxlen: usize) -> Vec<Vec<u8>> {
     v
 }
 
-/// Reference format detection: first list-directed token of each record.
-pub fn detect_format(lines: &[Vec<u8>]) -> u8 {
-    for l in lines {
-        let tok = match first_token(l) {
-            Some(t) => t,
-            None => continue,
-        };
-        if starts(&tok, b"HEADER") || starts(&tok, b"ATOM") || starts(&tok, b"REMARK") {
-            return 1;
+#[inline]
+fn field_slice(s: &[u8], a: usize, b: usize) -> &[u8] {
+    if a >= s.len() {
+        &[]
+    } else if b >= s.len() {
+        &s[a..]
+    } else {
+        &s[a..b]
+    }
+}
+
+/// Fast zero-alloc first whitespace/comma token inside a byte slice.
+#[inline]
+fn first_token_slice(s: &[u8]) -> Option<&[u8]> {
+    let n = s.len();
+    let mut i = 0;
+    while i < n && matches!(s[i], b' ' | b'\t' | b',' | b'\r' | b'\n') {
+        i += 1;
+    }
+    if i >= n || s[i] == b'/' {
+        return None;
+    }
+    if s[i] == b'\'' || s[i] == b'"' {
+        let q = s[i];
+        i += 1;
+        let st = i;
+        while i < n && s[i] != q {
+            i += 1;
         }
-        if starts(&tok, b"data") || starts(&tok, b"#") || starts(&tok, b"loop_") {
-            return 2;
+        return Some(&s[st..i]);
+    }
+    let st = i;
+    while i < n && !matches!(s[i], b' ' | b'\t' | b',' | b'/' | b'\r' | b'\n') {
+        i += 1;
+    }
+    Some(&s[st..i])
+}
+
+/// Fast zero-alloc Fortran Iw integer read (blanks ignored).
+#[inline]
+fn fmt_int_fast(f: &[u8]) -> i32 {
+    let mut neg = false;
+    let mut val: i32 = 0;
+    let mut seen_digit = false;
+    for &c in f {
+        if c == b' ' {
+            continue;
+        }
+        if !seen_digit && c == b'-' {
+            neg = true;
+        } else if !seen_digit && c == b'+' {
+            neg = false;
+        } else if c.is_ascii_digit() {
+            seen_digit = true;
+            val = val.wrapping_mul(10).wrapping_add((c - b'0') as i32);
+        } else {
+            return fmt_int(f);
         }
     }
-    0
+    if neg { -val } else { val }
+}
+
+/// Fast zero-alloc Fortran Fw.3 read for standard PDB decimal coordinates.
+/// Falls back to exact str::parse::<f32>() for exponents or non-standard text.
+#[inline]
+fn fmt_f3_fast(f: &[u8]) -> f32 {
+    let mut neg = false;
+    let mut seen_sign = false;
+    let mut seen_dot = false;
+    let mut seen_digit = false;
+    let mut frac_digits = 0u32;
+    let mut mant: u64 = 0;
+    let mut ndigits = 0u32;
+    for &c in f {
+        if c == b' ' {
+            continue;
+        }
+        if !seen_digit && !seen_dot && !seen_sign && (c == b'-' || c == b'+') {
+            neg = c == b'-';
+            seen_sign = true;
+        } else if c == b'.' && !seen_dot {
+            seen_dot = true;
+        } else if c.is_ascii_digit() {
+            seen_digit = true;
+            ndigits += 1;
+            if ndigits > 15 {
+                return fmt_f3(f);
+            }
+            mant = mant * 10 + (c - b'0') as u64;
+            if seen_dot {
+                frac_digits += 1;
+            }
+        } else {
+            return fmt_f3(f);
+        }
+    }
+    if !seen_digit {
+        return 0.0;
+    }
+    if !seen_dot {
+        frac_digits = 3;
+    }
+    // Parse exact decimal string via stack buffer for guaranteed IEEE rounding
+    // identical to strtof (zero heap allocation).
+    if frac_digits == 3 && mant <= 999_999_999 {
+        let mut buf = [0u8; 20];
+        let mut pos = 0usize;
+        if neg {
+            buf[pos] = b'-';
+            pos += 1;
+        }
+        let ip = mant / 1000;
+        let fp = mant % 1000;
+        let mut tmp = [0u8; 10];
+        let mut tlen = 0usize;
+        let mut v = ip;
+        if v == 0 {
+            tmp[0] = b'0';
+            tlen = 1;
+        } else {
+            while v > 0 {
+                tmp[tlen] = b'0' + (v % 10) as u8;
+                v /= 10;
+                tlen += 1;
+            }
+        }
+        for k in (0..tlen).rev() {
+            buf[pos] = tmp[k];
+            pos += 1;
+        }
+        buf[pos] = b'.';
+        buf[pos + 1] = b'0' + ((fp / 100) % 10) as u8;
+        buf[pos + 2] = b'0' + ((fp / 10) % 10) as u8;
+        buf[pos + 3] = b'0' + (fp % 10) as u8;
+        pos += 4;
+        if let Ok(s) = std::str::from_utf8(&buf[..pos]) {
+            if let Ok(x) = s.parse::<f32>() {
+                return x;
+            }
+        }
+    }
+    fmt_f3(f)
+}
+
+/// Fast zero-alloc token splitter into byte spans (start, end).
+#[inline]
+fn ld_token_spans(s: &[u8], out: &mut Vec<(usize, usize)>) {
+    out.clear();
+    let mut i = 0;
+    let n = s.len();
+    while i < n {
+        let c = s[i];
+        if c == b' ' || c == b'\t' || c == b',' || c == b'\r' || c == b'\n' {
+            i += 1;
+            continue;
+        }
+        if c == b'/' {
+            break;
+        }
+        if c == b'\'' || c == b'"' {
+            let q = c;
+            i += 1;
+            let st = i;
+            while i < n {
+                if s[i] == q {
+                    if i + 1 < n && s[i + 1] == q {
+                        // Doubled quote escape: fall back to owning parser if encountered
+                        out.clear();
+                        return;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            out.push((st, i));
+            if i < n {
+                i += 1;
+            }
+            continue;
+        }
+        let st = i;
+        while i < n && !matches!(s[i], b' ' | b'\t' | b',' | b'/' | b'\r' | b'\n') {
+            i += 1;
+        }
+        out.push((st, i));
+    }
 }
 
 /// Read the CA trace of `path`. `chain_sel` restricts reading to one chain ID
 /// (extension; the reference always takes the first chain).
 pub fn read_chain(path: &str, chain_sel: Option<&str>) -> Result<Chain, String> {
-    let lines = read_lines(path)?;
-    let iform = detect_format(&lines);
+    let data = fs::read(path).map_err(|e| format!("Cannot open file: {} ({})", path, e))?;
+    let iform = detect_format_bytes(&data);
     let mut c = match iform {
-        1 => read_ca_pdb(&lines, chain_sel),
-        2 => read_ca_cif(&lines, chain_sel),
+        1 => read_ca_pdb_bytes(&data, chain_sel),
+        2 => read_ca_cif_bytes(&data, chain_sel),
         _ => return Err(format!("error: file must in PDB or mmCIF format! {}", path)),
     };
     c.iform = iform;
+    c.seq.reserve(c.n);
     for i in 1..=c.n {
         let s = one_letter(&c.resn[i]);
         c.seq.push(s);
@@ -231,24 +399,45 @@ pub fn read_chain(path: &str, chain_sel: Option<&str>) -> Result<Chain, String> 
     Ok(c)
 }
 
-fn read_ca_pdb(lines: &[Vec<u8>], chain_sel: Option<&str>) -> Chain {
+#[inline]
+fn line_iter(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let trimmed = data.strip_suffix(b"\n").unwrap_or(data);
+    trimmed.split(|&c| c == b'\n').map(|l| if l.len() > 500 { &l[..500] } else { l })
+}
+
+fn detect_format_bytes(data: &[u8]) -> u8 {
+    for l in line_iter(data) {
+        let tok = match first_token_slice(l) {
+            Some(t) => t,
+            None => continue,
+        };
+        if starts(tok, b"HEADER") || starts(tok, b"ATOM") || starts(tok, b"REMARK") {
+            return 1;
+        }
+        if starts(tok, b"data") || starts(tok, b"#") || starts(tok, b"loop_") {
+            return 2;
+        }
+    }
+    0
+}
+
+fn read_ca_pdb_bytes(data: &[u8], chain_sel: Option<&str>) -> Chain {
     let mut c = Chain::new();
     let mut seen: HashSet<(i32, u8)> = HashSet::new();
     let sel: Option<u8> = chain_sel.and_then(|s| s.bytes().next());
     let mut i = 0usize;
-    for s in lines {
+    for s in line_iter(data) {
         if i > 0 && (starts(s, b"TER") || starts(s, b"MOD") || starts(s, b"END")) {
             break;
         }
         if !starts(s, b"ATOM") {
             continue;
         }
-        let du4 = match first_token(&field(s, 12, 16)) {
+        let du4 = match first_token_slice(field_slice(s, 12, 16)) {
             Some(t) => t,
             None => continue,
         };
-        let du4: Vec<u8> = du4.into_iter().take(2).collect();
-        if du4 != b"CA" {
+        if du4.len() < 2 || du4[0] != b'C' || du4[1] != b'A' {
             continue;
         }
         if let Some(cs) = sel {
@@ -258,19 +447,19 @@ fn read_ca_pdb(lines: &[Vec<u8>], chain_sel: Option<&str>) -> Chain {
         }
         let du1 = col(s, 26);
         if col(s, 16) != b' ' {
-            let i8 = first_token(&field(s, 22, 26)).map(|t| ld_int(&t)).unwrap_or(0);
+            let i8 = first_token_slice(field_slice(s, 22, 26)).map(ld_int).unwrap_or(0);
             if seen.contains(&(i8, du1)) {
                 continue;
             }
         }
         i += 1;
         let resn = [col(s, 17), col(s, 18), col(s, 19)];
-        let mm = fmt_int(&field(s, 22, 26));
-        c.x.push(fmt_f3(&field(s, 30, 38)));
-        c.y.push(fmt_f3(&field(s, 38, 46)));
-        c.z.push(fmt_f3(&field(s, 46, 54)));
+        let mm = fmt_int_fast(field_slice(s, 22, 26));
+        c.x.push(fmt_f3_fast(field_slice(s, 30, 38)));
+        c.y.push(fmt_f3_fast(field_slice(s, 38, 46)));
+        c.z.push(fmt_f3_fast(field_slice(s, 46, 54)));
         c.resi.push(mm);
-        c.ins.push(col(s, 26));
+        c.ins.push(du1);
         c.chid.push([col(s, 21), b' ']);
         c.resn.push(resn);
         if i == 1 {
@@ -285,6 +474,122 @@ fn read_ca_pdb(lines: &[Vec<u8>], chain_sel: Option<&str>) -> Chain {
     c.n = i;
     c
 }
+
+#[inline]
+fn get_span<'a>(s: &'a [u8], spans: &[(usize, usize)], k: usize) -> &'a [u8] {
+    if k >= 1 && k <= spans.len() {
+        let (a, b) = spans[k - 1];
+        &s[a..b]
+    } else {
+        b""
+    }
+}
+
+fn read_ca_cif_bytes(data: &[u8], chain_sel: Option<&str>) -> Chain {
+    let mut c = Chain::new();
+    let mut cc = CifCols::default();
+    let mut n_in = 0usize;
+    let mut seen: HashSet<(i32, u8)> = HashSet::new();
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(32);
+    let mut i = 0usize;
+    let (mut last_ch, mut last_ent, mut last_mn) = (Vec::new(), Vec::new(), Vec::new());
+    for s in line_iter(data) {
+        if i > 0 && (starts(s, b"#") || starts(s, b"loop_") || starts(s, b"HETATM")) {
+            break;
+        }
+        if starts(s, b"_atom_site.") {
+            n_in += 1;
+            cif_header(s, n_in, &mut cc);
+        }
+        if !starts(s, b"ATOM") {
+            continue;
+        }
+        ld_token_spans(s, &mut spans);
+        let owned_toks;
+        let (atom, ch, ent, mn, alt, resi_b, ins_b, x_b, y_b, z_b, res_b) = if !spans.is_empty() {
+            (
+                get_span(s, &spans, cc.atom),
+                get_span(s, &spans, cc.ch),
+                get_span(s, &spans, cc.ent),
+                get_span(s, &spans, cc.mn),
+                get_span(s, &spans, cc.alt),
+                get_span(s, &spans, cc.resi),
+                get_span(s, &spans, cc.ins),
+                get_span(s, &spans, cc.x),
+                get_span(s, &spans, cc.y),
+                get_span(s, &spans, cc.z),
+                get_span(s, &spans, cc.res),
+            )
+        } else {
+            owned_toks = ld_tokens(s);
+            (
+                get_tok(&owned_toks, cc.atom),
+                get_tok(&owned_toks, cc.ch),
+                get_tok(&owned_toks, cc.ent),
+                get_tok(&owned_toks, cc.mn),
+                get_tok(&owned_toks, cc.alt),
+                get_tok(&owned_toks, cc.resi),
+                get_tok(&owned_toks, cc.ins),
+                get_tok(&owned_toks, cc.x),
+                get_tok(&owned_toks, cc.y),
+                get_tok(&owned_toks, cc.z),
+                get_tok(&owned_toks, cc.res),
+            )
+        };
+        if !tok_eq(atom, b"CA") {
+            continue;
+        }
+        if let Some(cs) = chain_sel {
+            if !tok_eq(ch, cs.as_bytes()) {
+                continue;
+            }
+        }
+        if i > 0 {
+            if cc.mn > 1 && !tok_eq(mn, &last_mn) {
+                break;
+            }
+            if !tok_eq(ch, &last_ch) {
+                break;
+            }
+            if !tok_eq(ent, &last_ent) {
+                break;
+            }
+        }
+        let du1 = first_char(ins_b);
+        if !tok_eq(alt, b".") {
+            let i8 = ld_int(resi_b);
+            if seen.contains(&(i8, du1)) {
+                continue;
+            }
+        }
+        i += 1;
+        last_ch.clear(); last_ch.extend_from_slice(ch);
+        last_ent.clear(); last_ent.extend_from_slice(ent);
+        last_mn.clear(); last_mn.extend_from_slice(mn);
+        c.x.push(ld_real(x_b));
+        c.y.push(ld_real(y_b));
+        c.z.push(ld_real(z_b));
+        let mm = ld_int(resi_b);
+        c.resi.push(mm);
+        let mut ins = du1;
+        if ins == b'?' {
+            ins = b' ';
+        }
+        c.ins.push(ins);
+        c.resn.push([col(res_b, 0), col(res_b, 1), col(res_b, 2)]);
+        c.chid.push([col(&last_ch, 0), col(&last_ch, 1)]);
+        if i == 1 {
+            c.chain_label = String::from_utf8_lossy(&last_ch).into_owned();
+        }
+        seen.insert((mm, du1));
+        if i >= NMAX {
+            break;
+        }
+    }
+    c.n = i;
+    c
+}
+
 
 fn tok_eq(a: &[u8], b: &[u8]) -> bool {
     // Fortran character comparison: trailing blanks are insignificant
@@ -351,79 +656,6 @@ fn first_char(t: &[u8]) -> u8 {
     }
 }
 
-fn read_ca_cif(lines: &[Vec<u8>], chain_sel: Option<&str>) -> Chain {
-    let mut c = Chain::new();
-    let mut cc = CifCols::default();
-    let mut n_in = 0usize;
-    let mut seen: HashSet<(i32, u8)> = HashSet::new();
-    let mut i = 0usize;
-    let (mut last_ch, mut last_ent, mut last_mn) = (Vec::new(), Vec::new(), Vec::new());
-    for s in lines {
-        if i > 0 && (starts(s, b"#") || starts(s, b"loop_") || starts(s, b"HETATM")) {
-            break;
-        }
-        if starts(s, b"_atom_site.") {
-            n_in += 1;
-            cif_header(s, n_in, &mut cc);
-        }
-        if !starts(s, b"ATOM") {
-            continue;
-        }
-        let t = ld_tokens(s);
-        if !tok_eq(get_tok(&t, cc.atom), b"CA") {
-            continue;
-        }
-        if let Some(cs) = chain_sel {
-            if !tok_eq(get_tok(&t, cc.ch), cs.as_bytes()) {
-                continue;
-            }
-        }
-        if i > 0 {
-            if cc.mn > 1 && !tok_eq(get_tok(&t, cc.mn), &last_mn) {
-                break;
-            }
-            if !tok_eq(get_tok(&t, cc.ch), &last_ch) {
-                break;
-            }
-            if !tok_eq(get_tok(&t, cc.ent), &last_ent) {
-                break;
-            }
-        }
-        let du1 = first_char(get_tok(&t, cc.ins));
-        if !tok_eq(get_tok(&t, cc.alt), b".") {
-            let i8 = ld_int(get_tok(&t, cc.resi));
-            if seen.contains(&(i8, du1)) {
-                continue;
-            }
-        }
-        i += 1;
-        last_ch = get_tok(&t, cc.ch).to_vec();
-        last_ent = get_tok(&t, cc.ent).to_vec();
-        last_mn = get_tok(&t, cc.mn).to_vec();
-        c.x.push(ld_real(get_tok(&t, cc.x)));
-        c.y.push(ld_real(get_tok(&t, cc.y)));
-        c.z.push(ld_real(get_tok(&t, cc.z)));
-        let mm = ld_int(get_tok(&t, cc.resi));
-        c.resi.push(mm);
-        let mut ins = first_char(get_tok(&t, cc.ins));
-        if ins == b'?' {
-            ins = b' ';
-        }
-        c.ins.push(ins);
-        let r = get_tok(&t, cc.res);
-        c.resn.push([col(r, 0), col(r, 1), col(r, 2)]);
-        c.chid.push([col(&last_ch, 0), col(&last_ch, 1)]);
-        if i == 1 {
-            c.chain_label = String::from_utf8_lossy(&last_ch).into_owned();
-        }
-        seen.insert((mm, du1));
-        if i >= NMAX {
-            break;
-        }
-    }
-    c.n = i;
-    c
-}
 
 /// Read a -i / -I alignment file (FASTA-like, two records).
 pub fn read_user_alignment(path: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
