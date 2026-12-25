@@ -4,30 +4,39 @@ use std::path::Path;
 
 use crate::alignment::{Alignment, Format};
 
+type ParsedAlignment = (Vec<String>, Vec<String>, Vec<Vec<u8>>);
+
 pub fn load_alignment(path: Option<&Path>) -> Result<Alignment, String> {
-    let (raw, filename) = match path {
+    let (raw_bytes, filename) = match path {
         Some(p) => {
-            let content = fs::read_to_string(p)
-                .map_err(|e| format!("cannot read '{}': {e}", p.display()))?;
+            let content =
+                fs::read(p).map_err(|e| format!("cannot read '{}': {e}", p.display()))?;
             (content, p.to_string_lossy().to_string())
         }
         None => {
-            let mut content = String::new();
+            let mut content = Vec::new();
             io::stdin()
-                .read_to_string(&mut content)
+                .read_to_end(&mut content)
                 .map_err(|e| format!("cannot read stdin: {e}"))?;
             (content, "stdin".to_string())
         }
     };
 
-    let fmt = detect_format(&raw)?;
+    let fmt = detect_format_bytes(&raw_bytes)?;
     let (seq_names, seq_headers, sequences) = match fmt {
-        Format::Fasta => parse_fasta(&raw)?,
-        Format::Nbrf => parse_nbrf(&raw)?,
-        Format::Clustal => parse_clustal(&raw)?,
-        Format::Nexus => parse_nexus(&raw)?,
-        Format::Mega => parse_mega(&raw)?,
-        Format::Phylip | Format::Phylip32 | Format::PhylipPaml => parse_phylip(&raw)?,
+        Format::Fasta => parse_fasta_bytes(&raw_bytes)?,
+        _ => {
+            let raw = std::str::from_utf8(&raw_bytes)
+                .map_err(|e| format!("input alignment is not valid UTF-8: {e}"))?;
+            match fmt {
+                Format::Nbrf => parse_nbrf(raw)?,
+                Format::Clustal => parse_clustal(raw)?,
+                Format::Nexus => parse_nexus(raw)?,
+                Format::Mega => parse_mega(raw)?,
+                Format::Phylip | Format::Phylip32 | Format::PhylipPaml => parse_phylip(raw)?,
+                Format::Fasta => unreachable!(),
+            }
+        }
     };
 
     if seq_names.is_empty() {
@@ -61,14 +70,34 @@ pub fn load_alignment(path: Option<&Path>) -> Result<Alignment, String> {
     })
 }
 
-fn detect_format(raw: &str) -> Result<Format, String> {
-    let first_non_empty = raw
-        .lines()
-        .map(str::trim)
+fn trim_ascii_bytes(mut s: &[u8]) -> &[u8] {
+    while let Some(&b) = s.first() {
+        if b.is_ascii_whitespace() {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = s.last() {
+        if b.is_ascii_whitespace() {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn detect_format_bytes(raw: &[u8]) -> Result<Format, String> {
+    let first_line = raw
+        .split(|&b| b == b'\n')
+        .map(trim_ascii_bytes)
         .find(|l| !l.is_empty())
         .ok_or_else(|| "empty alignment input".to_string())?;
 
-    let upper = first_non_empty.to_ascii_uppercase();
+    let first_str = std::str::from_utf8(first_line)
+        .map_err(|_| "unrecognized input alignment format".to_string())?;
+    let upper = first_str.to_ascii_uppercase();
     if upper.starts_with("CLUSTAL")
         || upper.starts_with("MUSCLE")
         || upper.starts_with("PROBCONS")
@@ -82,9 +111,9 @@ fn detect_format(raw: &str) -> Result<Format, String> {
     if upper.starts_with("#MEGA") {
         return Ok(Format::Mega);
     }
-    if first_non_empty.starts_with('>') {
-        if first_non_empty.len() >= 4
-            && first_non_empty.as_bytes()[3] == b';'
+    if first_str.starts_with('>') {
+        if first_str.len() >= 4
+            && first_str.as_bytes()[3] == b';'
             && matches!(
                 &upper[1..3],
                 "P1" | "F1" | "DL" | "DC" | "RL" | "RC" | "N1" | "N3"
@@ -95,44 +124,72 @@ fn detect_format(raw: &str) -> Result<Format, String> {
         return Ok(Format::Fasta);
     }
 
-    let toks: Vec<&str> = first_non_empty.split_whitespace().collect();
-    if toks.len() >= 2
-        && toks[0].parse::<usize>().is_ok()
-        && toks[1].parse::<usize>().is_ok()
-    {
+    let toks: Vec<&str> = first_str.split_whitespace().collect();
+    if toks.len() >= 2 && toks[0].parse::<usize>().is_ok() && toks[1].parse::<usize>().is_ok() {
         return Ok(Format::Phylip);
     }
 
     Err("unrecognized input alignment format".to_string())
 }
 
-fn parse_fasta(raw: &str) -> Result<(Vec<String>, Vec<String>, Vec<Vec<u8>>), String> {
+fn parse_fasta_bytes(raw: &[u8]) -> Result<ParsedAlignment, String> {
     let mut names = Vec::new();
     let mut headers = Vec::new();
     let mut seqs: Vec<Vec<u8>> = Vec::new();
+    let mut seq_cap = 0usize;
 
-    for line in raw.lines() {
-        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-        let stripped = trimmed.trim_start();
+    for raw_line in raw.split(|&b| b == b'\n') {
+        let trimmed_end = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let mut stripped = trimmed_end;
+        while let Some(&b) = stripped.first() {
+            if b.is_ascii_whitespace() {
+                stripped = &stripped[1..];
+            } else {
+                break;
+            }
+        }
         if stripped.is_empty() {
             continue;
         }
-        if let Some(after_gt) = stripped.strip_prefix('>') {
-            let raw_hdr = trimmed.strip_prefix('>').unwrap_or(after_gt).to_string();
+        if let Some(after_gt) = stripped.strip_prefix(b">") {
+            if seq_cap == 0 && !seqs.is_empty() {
+                seq_cap = seqs[0].len();
+            }
+            let raw_hdr_bytes = trimmed_end.strip_prefix(b">").unwrap_or(after_gt);
+            let raw_hdr = String::from_utf8_lossy(raw_hdr_bytes).into_owned();
             headers.push(raw_hdr);
+
             // trimAl tokenizes FASTA sequence names on " \t\n,:".
-            let name_tok = after_gt
-                .trim_start_matches(|c: char| c == ' ' || c == '\t' || c == ',' || c == ':')
-                .split(|c: char| c == ' ' || c == '\t' || c == ',' || c == ':')
-                .next()
-                .unwrap_or("")
-                .to_string();
-            names.push(name_tok);
-            seqs.push(Vec::new());
+            let mut tok = after_gt;
+            while let Some(&b) = tok.first() {
+                if matches!(b, b' ' | b'\t' | b',' | b':') {
+                    tok = &tok[1..];
+                } else {
+                    break;
+                }
+            }
+            let name_end = tok
+                .iter()
+                .position(|&b| matches!(b, b' ' | b'\t' | b',' | b':'))
+                .unwrap_or(tok.len());
+            names.push(String::from_utf8_lossy(&tok[..name_end]).into_owned());
+            seqs.push(Vec::with_capacity(seq_cap));
         } else if let Some(cur) = seqs.last_mut() {
-            for b in stripped.bytes() {
-                if !b.is_ascii_whitespace() {
-                    cur.push(b);
+            let mut line = stripped;
+            while let Some(&b) = line.last() {
+                if b.is_ascii_whitespace() {
+                    line = &line[..line.len() - 1];
+                } else {
+                    break;
+                }
+            }
+            if !line.iter().any(|b| b.is_ascii_whitespace()) {
+                cur.extend_from_slice(line);
+            } else {
+                for &b in line {
+                    if !b.is_ascii_whitespace() {
+                        cur.push(b);
+                    }
                 }
             }
         }
@@ -141,7 +198,7 @@ fn parse_fasta(raw: &str) -> Result<(Vec<String>, Vec<String>, Vec<Vec<u8>>), St
     Ok((names, headers, seqs))
 }
 
-fn parse_nbrf(raw: &str) -> Result<(Vec<String>, Vec<String>, Vec<Vec<u8>>), String> {
+fn parse_nbrf(raw: &str) -> Result<ParsedAlignment, String> {
     let mut names = Vec::new();
     let mut headers = Vec::new();
     let mut seqs: Vec<Vec<u8>> = Vec::new();
@@ -178,7 +235,7 @@ fn parse_nbrf(raw: &str) -> Result<(Vec<String>, Vec<String>, Vec<Vec<u8>>), Str
     Ok((names, headers, seqs))
 }
 
-fn parse_clustal(raw: &str) -> Result<(Vec<String>, Vec<String>, Vec<Vec<u8>>), String> {
+fn parse_clustal(raw: &str) -> Result<ParsedAlignment, String> {
     let mut names: Vec<String> = Vec::new();
     let mut seqs: Vec<Vec<u8>> = Vec::new();
     let mut lines = raw.lines();
@@ -213,7 +270,7 @@ fn parse_clustal(raw: &str) -> Result<(Vec<String>, Vec<String>, Vec<Vec<u8>>), 
     Ok((names, headers, seqs))
 }
 
-fn parse_phylip(raw: &str) -> Result<(Vec<String>, Vec<String>, Vec<Vec<u8>>), String> {
+fn parse_phylip(raw: &str) -> Result<ParsedAlignment, String> {
     let mut lines = raw.lines().filter(|l| !l.trim().is_empty());
     let header = lines
         .next()
@@ -290,12 +347,12 @@ fn parse_phylip(raw: &str) -> Result<(Vec<String>, Vec<String>, Vec<Vec<u8>>), S
             idx += 1;
         }
         while idx < remaining.len() {
-            for s in 0..n_seqs {
+            for seq in seqs.iter_mut().take(n_seqs) {
                 if idx >= remaining.len() {
                     break;
                 }
                 for t in remaining[idx].split_whitespace() {
-                    seqs[s].extend_from_slice(t.as_bytes());
+                    seq.extend_from_slice(t.as_bytes());
                 }
                 idx += 1;
             }
@@ -306,7 +363,7 @@ fn parse_phylip(raw: &str) -> Result<(Vec<String>, Vec<String>, Vec<Vec<u8>>), S
     Ok((names, headers, seqs))
 }
 
-fn parse_nexus(raw: &str) -> Result<(Vec<String>, Vec<String>, Vec<Vec<u8>>), String> {
+fn parse_nexus(raw: &str) -> Result<ParsedAlignment, String> {
     let mut in_matrix = false;
     let mut names: Vec<String> = Vec::new();
     let mut seqs: Vec<Vec<u8>> = Vec::new();
@@ -351,7 +408,7 @@ fn parse_nexus(raw: &str) -> Result<(Vec<String>, Vec<String>, Vec<Vec<u8>>), St
     Ok((names, headers, seqs))
 }
 
-fn parse_mega(raw: &str) -> Result<(Vec<String>, Vec<String>, Vec<Vec<u8>>), String> {
+fn parse_mega(raw: &str) -> Result<ParsedAlignment, String> {
     let mut names: Vec<String> = Vec::new();
     let mut seqs: Vec<Vec<u8>> = Vec::new();
     let mut first_line = true;
@@ -447,25 +504,34 @@ fn write_fasta<W: Write>(
     out.write_all(&buf)
 }
 
+fn write_padded_name(buf: &mut Vec<u8>, name: &str, pad_w: usize) {
+    let nb = name.as_bytes();
+    buf.extend_from_slice(nb);
+    if nb.len() < pad_w {
+        buf.resize(buf.len() + (pad_w - nb.len()), b' ');
+    }
+}
+
 fn write_clustal<W: Write>(aln: &Alignment, out: &mut W) -> io::Result<()> {
     let max_name = aln.seq_names.iter().map(|s| s.len()).max().unwrap_or(0);
     let pad_w = max_name + 5;
-    writeln!(out, "CLUSTAL multiple sequence alignment")?;
-    writeln!(out)?;
     let l = aln.n_cols();
+    let n = aln.n_seqs();
+    let n_blocks = l.div_ceil(60);
+    let mut buf = Vec::with_capacity(64 + n_blocks * (n * (pad_w + 61) + 2));
+    buf.extend_from_slice(b"CLUSTAL multiple sequence alignment\n\n");
     let mut pos = 0;
     while pos < l {
         let end = (pos + 60).min(l);
-        for i in 0..aln.n_seqs() {
-            write!(out, "{:<width$}", aln.seq_names[i], width = pad_w)?;
-            out.write_all(&aln.sequences[i][pos..end])?;
-            writeln!(out)?;
+        for (name, seq) in aln.seq_names.iter().zip(aln.sequences.iter()) {
+            write_padded_name(&mut buf, name, pad_w);
+            buf.extend_from_slice(&seq[pos..end]);
+            buf.push(b'\n');
         }
-        writeln!(out)?;
-        writeln!(out)?;
+        buf.extend_from_slice(b"\n\n");
         pos = end;
     }
-    Ok(())
+    out.write_all(&buf)
 }
 
 fn write_phylip<W: Write>(aln: &Alignment, short_names: bool, out: &mut W) -> io::Result<()> {
@@ -475,31 +541,32 @@ fn write_phylip<W: Write>(aln: &Alignment, short_names: bool, out: &mut W) -> io
     let max_name = names.iter().map(|s| s.len()).max().unwrap_or(0);
     let pad_w = max_name + 3;
     let l = aln.n_cols();
+    let n = aln.n_seqs();
+    let mut buf = Vec::with_capacity(32 + n * (pad_w + l + l / 20 + 8));
 
-    writeln!(out, " {} {}", aln.n_seqs(), l)?;
+    writeln!(buf, " {n} {l}")?;
     let first_end = l.min(60);
-    for i in 0..aln.n_seqs() {
-        write!(out, "{:<width$}", names[i], width = pad_w)?;
-        out.write_all(&aln.sequences[i][0..first_end])?;
-        writeln!(out)?;
+    for (name, seq) in names.iter().zip(aln.sequences.iter()) {
+        write_padded_name(&mut buf, name, pad_w);
+        buf.extend_from_slice(&seq[0..first_end]);
+        buf.push(b'\n');
     }
-    writeln!(out)?;
+    buf.push(b'\n');
 
     let mut pos = first_end;
     while pos < l {
         let end = (pos + 60).min(l);
-        for i in 0..aln.n_seqs() {
-            out.write_all(&aln.sequences[i][pos..end])?;
-            writeln!(out)?;
+        for seq in &aln.sequences {
+            buf.extend_from_slice(&seq[pos..end]);
+            buf.push(b'\n');
         }
-        writeln!(out)?;
-        writeln!(out)?;
+        buf.extend_from_slice(b"\n\n");
         pos = end;
     }
     if first_end == l {
-        writeln!(out)?;
+        buf.push(b'\n');
     }
-    Ok(())
+    out.write_all(&buf)
 }
 
 fn write_phylip_paml<W: Write>(aln: &Alignment, short_names: bool, out: &mut W) -> io::Result<()> {
@@ -508,13 +575,15 @@ fn write_phylip_paml<W: Write>(aln: &Alignment, short_names: bool, out: &mut W) 
         .collect();
     let max_name = names.iter().map(|s| s.len()).max().unwrap_or(0);
     let pad_w = max_name + 3;
-    writeln!(out, " {} {}", aln.n_seqs(), aln.n_cols())?;
-    for i in 0..aln.n_seqs() {
-        write!(out, "{:<width$}", names[i], width = pad_w)?;
-        out.write_all(&aln.sequences[i])?;
-        writeln!(out)?;
+    let mut buf = Vec::with_capacity(32 + aln.n_seqs() * (pad_w + aln.n_cols() + 1));
+    writeln!(buf, " {} {}", aln.n_seqs(), aln.n_cols())?;
+    for (name, seq) in names.iter().zip(aln.sequences.iter()) {
+        write_padded_name(&mut buf, name, pad_w);
+        buf.extend_from_slice(seq);
+        buf.push(b'\n');
     }
-    writeln!(out)
+    buf.push(b'\n');
+    out.write_all(&buf)
 }
 
 fn write_phylip32<W: Write>(aln: &Alignment, short_names: bool, out: &mut W) -> io::Result<()> {
@@ -524,33 +593,33 @@ fn write_phylip32<W: Write>(aln: &Alignment, short_names: bool, out: &mut W) -> 
     let max_name = names.iter().map(|s| s.len()).max().unwrap_or(0);
     let pad_w = max_name + 3;
     let l = aln.n_cols();
+    let mut buf = Vec::with_capacity(32 + aln.n_seqs() * (pad_w + l + l / 5 + 8));
 
-    writeln!(out, " {} {}", aln.n_seqs(), l)?;
-    for i in 0..aln.n_seqs() {
-        let seq = &aln.sequences[i];
+    writeln!(buf, " {} {}", aln.n_seqs(), l)?;
+    for (name, seq) in names.iter().zip(aln.sequences.iter()) {
         let mut pos = 0;
         let mut first_line = true;
         while pos < l {
             if first_line {
-                write!(out, "{:<width$}", names[i], width = pad_w)?;
+                write_padded_name(&mut buf, name, pad_w);
                 first_line = false;
             } else {
-                write!(out, "{:<width$}", "", width = pad_w)?;
+                buf.resize(buf.len() + pad_w, b' ');
             }
             let line_end = (pos + 50).min(l);
             let mut p = pos;
             while p < line_end {
                 let g_end = (p + 10).min(line_end);
-                out.write_all(&seq[p..g_end])?;
-                out.write_all(b" ")?;
+                buf.extend_from_slice(&seq[p..g_end]);
+                buf.push(b' ');
                 p = g_end;
             }
-            writeln!(out)?;
+            buf.push(b'\n');
             pos = line_end;
         }
-        writeln!(out)?;
+        buf.push(b'\n');
     }
-    Ok(())
+    out.write_all(&buf)
 }
 
 fn write_nexus<W: Write>(aln: &Alignment, out: &mut W) -> io::Result<()> {
@@ -728,17 +797,17 @@ pub fn write_html_summary<P: AsRef<Path>>(
     while pos < n_cols {
         let end = (pos + block).min(n_cols);
         writeln!(f)?;
-        for i in 0..n_seqs {
-            let cls = if sel_seq[i] { "sel" } else { "nsel" };
+        for (i, &is_sel_seq) in sel_seq.iter().enumerate().take(n_seqs) {
+            let cls = if is_sel_seq { "sel" } else { "nsel" };
             write!(
                 f,
                 "<span class={cls}>{:<width$}</span>  ",
                 orig.seq_names[i],
                 width = max_name + 2
             )?;
-            for c in pos..end {
+            for (c, &is_sel_col) in sel_col.iter().enumerate().take(end).skip(pos) {
                 let ch = orig.sequences[i][c] as char;
-                if sel_seq[i] && sel_col[c] {
+                if is_sel_seq && is_sel_col {
                     write!(f, "<span class=sel>{ch}</span>")?;
                 } else {
                     write!(f, "{ch}")?;

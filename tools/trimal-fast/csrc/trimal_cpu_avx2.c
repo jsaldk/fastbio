@@ -169,40 +169,112 @@ void trimal_accum_rows_f64_avx2(
 
 void trimal_accum_rows_f32_avx2(
     const float *w_mat,
-    size_t n_seqs,
+    size_t row_stride,
+    size_t col_len,
     const uint32_t *row_ids,
     size_t n_rows,
-    float *acc_out)
+    float *acc_out,
+    int overwrite)
 {
     size_t r = 0;
-    for (; r + 4 <= n_rows; r += 4) {
-        const float *p0 = w_mat + (size_t)row_ids[r + 0] * n_seqs;
-        const float *p1 = w_mat + (size_t)row_ids[r + 1] * n_seqs;
-        const float *p2 = w_mat + (size_t)row_ids[r + 2] * n_seqs;
-        const float *p3 = w_mat + (size_t)row_ids[r + 3] * n_seqs;
+    int first = overwrite;
+
+    for (; r + 8 <= n_rows; r += 8) {
+        const float *p0 = w_mat + (size_t)row_ids[r + 0] * row_stride;
+        const float *p1 = w_mat + (size_t)row_ids[r + 1] * row_stride;
+        const float *p2 = w_mat + (size_t)row_ids[r + 2] * row_stride;
+        const float *p3 = w_mat + (size_t)row_ids[r + 3] * row_stride;
+        const float *p4 = w_mat + (size_t)row_ids[r + 4] * row_stride;
+        const float *p5 = w_mat + (size_t)row_ids[r + 5] * row_stride;
+        const float *p6 = w_mat + (size_t)row_ids[r + 6] * row_stride;
+        const float *p7 = w_mat + (size_t)row_ids[r + 7] * row_stride;
         size_t k = 0;
-        for (; k + 8 <= n_seqs; k += 8) {
-            __m256 acc = _mm256_loadu_ps(acc_out + k);
-            acc = _mm256_add_ps(acc, _mm256_loadu_ps(p0 + k));
-            acc = _mm256_add_ps(acc, _mm256_loadu_ps(p1 + k));
-            acc = _mm256_add_ps(acc, _mm256_loadu_ps(p2 + k));
-            acc = _mm256_add_ps(acc, _mm256_loadu_ps(p3 + k));
-            _mm256_storeu_ps(acc_out + k, acc);
-        }
-        for (; k < n_seqs; k++) {
-            acc_out[k] += p0[k] + p1[k] + p2[k] + p3[k];
+        if (first) {
+            for (; k + 8 <= col_len; k += 8) {
+                __m256 a0 = _mm256_add_ps(_mm256_loadu_ps(p0 + k), _mm256_loadu_ps(p1 + k));
+                __m256 a1 = _mm256_add_ps(_mm256_loadu_ps(p2 + k), _mm256_loadu_ps(p3 + k));
+                __m256 a2 = _mm256_add_ps(_mm256_loadu_ps(p4 + k), _mm256_loadu_ps(p5 + k));
+                __m256 a3 = _mm256_add_ps(_mm256_loadu_ps(p6 + k), _mm256_loadu_ps(p7 + k));
+                __m256 s01 = _mm256_add_ps(a0, a1);
+                __m256 s23 = _mm256_add_ps(a2, a3);
+                _mm256_storeu_ps(acc_out + k, _mm256_add_ps(s01, s23));
+            }
+            for (; k < col_len; k++) {
+                acc_out[k] = (p0[k] + p1[k]) + (p2[k] + p3[k]) + (p4[k] + p5[k]) + (p6[k] + p7[k]);
+            }
+            first = 0;
+        } else {
+            for (; k + 8 <= col_len; k += 8) {
+                __m256 acc = _mm256_loadu_ps(acc_out + k);
+                __m256 a0 = _mm256_add_ps(_mm256_loadu_ps(p0 + k), _mm256_loadu_ps(p1 + k));
+                __m256 a1 = _mm256_add_ps(_mm256_loadu_ps(p2 + k), _mm256_loadu_ps(p3 + k));
+                __m256 a2 = _mm256_add_ps(_mm256_loadu_ps(p4 + k), _mm256_loadu_ps(p5 + k));
+                __m256 a3 = _mm256_add_ps(_mm256_loadu_ps(p6 + k), _mm256_loadu_ps(p7 + k));
+                __m256 s01 = _mm256_add_ps(a0, a1);
+                __m256 s23 = _mm256_add_ps(a2, a3);
+                _mm256_storeu_ps(acc_out + k, _mm256_add_ps(acc, _mm256_add_ps(s01, s23)));
+            }
+            for (; k < col_len; k++) {
+                acc_out[k] += (p0[k] + p1[k]) + (p2[k] + p3[k]) + (p4[k] + p5[k]) + (p6[k] + p7[k]);
+            }
         }
     }
-    for (; r < n_rows; r++) {
-        const float *p0 = w_mat + (size_t)row_ids[r] * n_seqs;
+
+    for (; r + 4 <= n_rows; r += 4) {
+        const float *p0 = w_mat + (size_t)row_ids[r + 0] * row_stride;
+        const float *p1 = w_mat + (size_t)row_ids[r + 1] * row_stride;
+        const float *p2 = w_mat + (size_t)row_ids[r + 2] * row_stride;
+        const float *p3 = w_mat + (size_t)row_ids[r + 3] * row_stride;
         size_t k = 0;
-        for (; k + 8 <= n_seqs; k += 8) {
-            __m256 acc = _mm256_loadu_ps(acc_out + k);
-            acc = _mm256_add_ps(acc, _mm256_loadu_ps(p0 + k));
-            _mm256_storeu_ps(acc_out + k, acc);
+        if (first) {
+            for (; k + 8 <= col_len; k += 8) {
+                __m256 a0 = _mm256_add_ps(_mm256_loadu_ps(p0 + k), _mm256_loadu_ps(p1 + k));
+                __m256 a1 = _mm256_add_ps(_mm256_loadu_ps(p2 + k), _mm256_loadu_ps(p3 + k));
+                _mm256_storeu_ps(acc_out + k, _mm256_add_ps(a0, a1));
+            }
+            for (; k < col_len; k++) {
+                acc_out[k] = (p0[k] + p1[k]) + (p2[k] + p3[k]);
+            }
+            first = 0;
+        } else {
+            for (; k + 8 <= col_len; k += 8) {
+                __m256 acc = _mm256_loadu_ps(acc_out + k);
+                __m256 a0 = _mm256_add_ps(_mm256_loadu_ps(p0 + k), _mm256_loadu_ps(p1 + k));
+                __m256 a1 = _mm256_add_ps(_mm256_loadu_ps(p2 + k), _mm256_loadu_ps(p3 + k));
+                _mm256_storeu_ps(acc_out + k, _mm256_add_ps(acc, _mm256_add_ps(a0, a1)));
+            }
+            for (; k < col_len; k++) {
+                acc_out[k] += (p0[k] + p1[k]) + (p2[k] + p3[k]);
+            }
         }
-        for (; k < n_seqs; k++) {
-            acc_out[k] += p0[k];
+    }
+
+    for (; r < n_rows; r++) {
+        const float *p0 = w_mat + (size_t)row_ids[r] * row_stride;
+        size_t k = 0;
+        if (first) {
+            for (; k + 8 <= col_len; k += 8) {
+                _mm256_storeu_ps(acc_out + k, _mm256_loadu_ps(p0 + k));
+            }
+            for (; k < col_len; k++) {
+                acc_out[k] = p0[k];
+            }
+            first = 0;
+        } else {
+            for (; k + 8 <= col_len; k += 8) {
+                __m256 acc = _mm256_loadu_ps(acc_out + k);
+                acc = _mm256_add_ps(acc, _mm256_loadu_ps(p0 + k));
+                _mm256_storeu_ps(acc_out + k, acc);
+            }
+            for (; k < col_len; k++) {
+                acc_out[k] += p0[k];
+            }
+        }
+    }
+
+    if (first) {
+        for (size_t k = 0; k < col_len; k++) {
+            acc_out[k] = 0.0f;
         }
     }
 }

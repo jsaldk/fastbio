@@ -18,10 +18,12 @@ extern "C" {
 
     fn trimal_accum_rows_f32(
         w_mat: *const f32,
-        n_seqs: usize,
+        row_stride: usize,
+        col_len: usize,
         row_ids: *const u32,
         n_rows: usize,
         acc_out: *mut f32,
+        overwrite: libc::c_int,
     );
 }
 
@@ -61,7 +63,7 @@ fn mirror_upper_to_lower(mat: &mut [f32], n: usize, use_par: bool) {
     if n <= 1 {
         return;
     }
-    let n_tiles = (n + TILE - 1) / TILE;
+    let n_tiles = n.div_ceil(TILE);
     // Lower-triangle tiles have tile_r >= tile_c; diagonal tiles mirror in-place,
     // off-diagonal tiles (tile_r > tile_c) read strictly from upper triangle (tile_c, tile_r)
     // and write strictly to lower triangle (tile_r, tile_c), so tiles are disjoint!
@@ -250,8 +252,88 @@ pub fn compute_pairwise_identities(aln: &Alignment, need_ident: bool) -> Pairwis
     }
 }
 
+/// Build a compact column-major residue-code matrix (`l * n` bytes) via
+/// cache-friendly row-major tiles, fusing undefined-symbol detection.
+/// Encoding: `255` = gap/indeterminate, `0..num_syms` = defined symbol, `num_syms` = unknown valid symbol.
+fn build_col_codes(
+    aln: &Alignment,
+    sim_mat: &SimilarityMatrix,
+    indet: u8,
+    use_par: bool,
+) -> (Vec<u8>, [bool; 256]) {
+    let n = aln.n_seqs();
+    let l = aln.n_cols();
+    let unk = sim_mat.num_syms as u8;
+    let mut lut = [unk; 256];
+    for (b, &code) in sim_mat.byte_to_idx.iter().enumerate() {
+        if code >= 0 {
+            lut[b] = code as u8;
+        }
+    }
+    lut[b'-' as usize] = 255;
+    lut[indet as usize] = 255;
+
+    let mut col_codes = vec![0u8; l * n];
+    const COL_TILE: usize = 64;
+    let n_tiles = l.div_ceil(COL_TILE);
+
+    let warned = if use_par && l >= 64 {
+        col_codes
+            .par_chunks_mut(COL_TILE * n)
+            .enumerate()
+            .fold(
+                || [false; 256],
+                |mut w, (tile_idx, tile_buf)| {
+                    let c0 = tile_idx * COL_TILE;
+                    let c_len = (l - c0).min(COL_TILE);
+                    for (seq_i, seq) in aln.sequences.iter().enumerate() {
+                        let src = &seq[c0..c0 + c_len];
+                        for (dc, &b) in src.iter().enumerate() {
+                            let code = lut[b as usize];
+                            if code == unk {
+                                w[b as usize] = true;
+                            }
+                            tile_buf[dc * n + seq_i] = code;
+                        }
+                    }
+                    w
+                },
+            )
+            .reduce(
+                || [false; 256],
+                |mut a, b| {
+                    for i in 0..256 {
+                        a[i] |= b[i];
+                    }
+                    a
+                },
+            )
+    } else {
+        let mut w = [false; 256];
+        for tile_idx in 0..n_tiles {
+            let c0 = tile_idx * COL_TILE;
+            let c_len = (l - c0).min(COL_TILE);
+            let tile_base = c0 * n;
+            for (seq_i, seq) in aln.sequences.iter().enumerate() {
+                let src = &seq[c0..c0 + c_len];
+                for (dc, &b) in src.iter().enumerate() {
+                    let code = lut[b as usize];
+                    if code == unk {
+                        w[b as usize] = true;
+                    }
+                    col_codes[tile_base + dc * n + seq_i] = code;
+                }
+            }
+        }
+        w
+    };
+
+    (col_codes, warned)
+}
+
 /// Computes per-column `(Q, MDK)` vectors using algebraic residue-group reformulation,
-/// majority-group complement elimination, and AVX-512/AVX2 f32 row-accumulation kernels.
+/// majority-group complement elimination, column-major residue-code packing, and
+/// 8-row-unrolled AVX-512/AVX2 f32 row-accumulation kernels.
 pub fn compute_column_similarities(
     aln: &Alignment,
     sim_mat: &SimilarityMatrix,
@@ -264,31 +346,29 @@ pub fn compute_column_similarities(
     let n_groups = sim_mat.num_syms + 1;
     let unk_slot = sim_mat.num_syms;
 
-    // Emit concise O(N * L) warning for undefined non-gap/non-indet symbols (never O(L * N^2)).
-    let mut warned = [false; 256];
-    for seq in &aln.sequences {
-        for &b in seq {
-            if b != b'-' && b != indet && sim_mat.byte_to_idx[b as usize] < 0 && !warned[b as usize]
-            {
-                warned[b as usize] = true;
-                if b.is_ascii_alphabetic() {
-                    eprintln!(
-                        "Error: the symbol '{}' accesing the matrix is not defined in this object",
-                        b as char
-                    );
-                } else {
-                    eprintln!("Error: the symbol '{}' is incorrect", b as char);
-                }
-            }
-        }
-    }
-
     let w_mat = &ident.weight;
     let row_sums = &ident.row_sums;
     let total_w = ident.total_weight;
     let use_par = n * l >= 40_000 && n >= 128;
 
-    let compute_col = |groups: &mut Vec<Vec<u32>>,
+    let (col_codes, warned) = build_col_codes(aln, sim_mat, indet, use_par);
+
+    // Emit concise warning for undefined non-gap/non-indet symbols in deterministic byte order.
+    for (byte_val, &seen) in warned.iter().enumerate() {
+        if seen {
+            let b = byte_val as u8;
+            if b.is_ascii_alphabetic() {
+                eprintln!(
+                    "Error: the symbol '{}' accesing the matrix is not defined in this object",
+                    b as char
+                );
+            } else {
+                eprintln!("Error: the symbol '{}' is incorrect", b as char);
+            }
+        }
+    }
+
+    let compute_col = |groups: &mut [Vec<u32>],
                        excl: &mut Vec<u32>,
                        acc: &mut Vec<f32>,
                        active: &mut Vec<usize>,
@@ -305,14 +385,12 @@ pub fn compute_column_similarities(
         }
         excl.clear();
 
-        for seq_i in 0..n {
-            let b = aln.sequences[seq_i][col];
-            if b == b'-' || b == indet {
+        let col_slice = &col_codes[col * n..(col + 1) * n];
+        for (seq_i, &code) in col_slice.iter().enumerate() {
+            if code == 255 {
                 excl.push(seq_i as u32);
             } else {
-                let code = sim_mat.byte_to_idx[b as usize];
-                let slot = if code >= 0 { code as usize } else { unk_slot };
-                groups[slot].push(seq_i as u32);
+                groups[code as usize].push(seq_i as u32);
             }
         }
 
@@ -354,32 +432,36 @@ pub fn compute_column_similarities(
                 }
                 s
             } else {
-                acc.fill(0.0);
                 unsafe {
                     trimal_accum_rows_f32(
                         w_mat.as_ptr(),
                         n,
+                        n,
                         excl.as_ptr(),
                         n_excl,
                         acc.as_mut_ptr(),
+                        1,
                     );
                 }
                 0.5 * excl.iter().map(|&i| acc[i as usize] as f64).sum::<f64>()
             };
             total_w - excl_row_sum + excl_internal
         } else {
-            acc.fill(0.0);
+            let mut first = 1;
             for &slot in active.iter() {
                 let g = &groups[slot];
                 unsafe {
                     trimal_accum_rows_f32(
                         w_mat.as_ptr(),
                         n,
+                        n,
                         g.as_ptr(),
                         g.len(),
                         acc.as_mut_ptr(),
+                        first,
                     );
                 }
+                first = 0;
             }
             let mut sum_valid = 0.0f64;
             for &slot in active.iter() {
@@ -407,8 +489,8 @@ pub fn compute_column_similarities(
                     for &e in excl.iter() {
                         non_max += w_mat[r_off + e as usize] as f64;
                     }
-                    for bi in 0..(k_act - 1) {
-                        for &j in &groups[active[bi]] {
+                    for &sb in &active[..(k_act - 1)] {
+                        for &j in &groups[sb] {
                             non_max += w_mat[r_off + j as usize] as f64;
                         }
                     }
@@ -416,8 +498,7 @@ pub fn compute_column_similarities(
                 }
                 num += d_a_max * sum_a_max;
 
-                for bi in (ai + 1)..(k_act - 1) {
-                    let sb = active[bi];
+                for &sb in &active[(ai + 1)..(k_act - 1)] {
                     let gb = &groups[sb];
                     let d_ab = sim_mat.dist(sa, sb) as f64;
                     let mut s_ab = 0.0f64;
@@ -434,11 +515,11 @@ pub fn compute_column_similarities(
                     let mut s_uu = 0.0f64;
                     for x in 0..ga.len() {
                         let r_off = ga[x] as usize * n;
-                        for y in (x + 1)..ga.len() {
-                            s_uu += w_mat[r_off + ga[y] as usize] as f64;
+                        for &y in &ga[(x + 1)..] {
+                            s_uu += w_mat[r_off + y as usize] as f64;
                         }
                     }
-                    num += (-1.0f64) * s_uu;
+                    num += -s_uu;
                 }
             }
             if max_slot == unk_slot && s_max.len() > 1 {
@@ -449,54 +530,55 @@ pub fn compute_column_similarities(
                     for &e in excl.iter() {
                         non_max += w_mat[r_off + e as usize] as f64;
                     }
-                    for bi in 0..(k_act - 1) {
-                        for &j in &groups[active[bi]] {
+                    for &sb in &active[..(k_act - 1)] {
+                        for &j in &groups[sb] {
                             non_max += w_mat[r_off + j as usize] as f64;
                         }
                     }
                     s_uu += row_sums[i as usize] - non_max;
                 }
-                num += (-0.5f64) * s_uu;
+                num += -0.5 * s_uu;
             }
         } else {
             let k_act = active.len();
             for ai in 0..(k_act - 1) {
                 let sa = active[ai];
                 let ga = &groups[sa];
-                acc.fill(0.0);
                 unsafe {
                     trimal_accum_rows_f32(
                         w_mat.as_ptr(),
                         n,
+                        n,
                         ga.as_ptr(),
                         ga.len(),
                         acc.as_mut_ptr(),
+                        1,
                     );
                 }
-                for bi in (ai + 1)..k_act {
-                    let sb = active[bi];
+                for &sb in &active[(ai + 1)..k_act] {
                     let d_ab = sim_mat.dist(sa, sb) as f64;
                     let s_ab: f64 = groups[sb].iter().map(|&j| acc[j as usize] as f64).sum();
                     num += d_ab * s_ab;
                 }
                 if sa == unk_slot && ga.len() > 1 {
                     let s_uu: f64 = 0.5 * ga.iter().map(|&j| acc[j as usize] as f64).sum::<f64>();
-                    num += (-1.0f64) * s_uu;
+                    num += -s_uu;
                 }
             }
             if max_slot == unk_slot && s_max.len() > 1 {
-                acc.fill(0.0);
                 unsafe {
                     trimal_accum_rows_f32(
                         w_mat.as_ptr(),
                         n,
+                        n,
                         s_max.as_ptr(),
                         s_max.len(),
                         acc.as_mut_ptr(),
+                        1,
                     );
                 }
                 let s_uu: f64 = 0.5 * s_max.iter().map(|&j| acc[j as usize] as f64).sum::<f64>();
-                num += (-1.0f64) * s_uu;
+                num += -s_uu;
             }
         }
 
@@ -512,14 +594,33 @@ pub fn compute_column_similarities(
         (q, mdk)
     };
 
+    // When w_mat exceeds typical L3 slice capacity (> 16 MB, i.e. n > 2048),
+    // compute column similarities in symmetric upper-triangle L3 tiles (B x B <= 4 MB)
+    // so every column reuses the same L3-resident weight tile instead of streaming from DRAM.
+    if n > 2048 && use_par {
+        return compute_column_similarities_tiled(
+            n,
+            l,
+            &col_codes,
+            sim_mat,
+            w_mat,
+            gaps_window,
+            n_groups,
+            unk_slot,
+        );
+    }
+
+    let group_cap = (n / n_groups.max(1)).max(16);
     let results: Vec<(f32, f32)> = if use_par {
         (0..l)
             .into_par_iter()
             .map_init(
                 || {
                     (
-                        (0..n_groups).map(|_| Vec::new()).collect::<Vec<_>>(),
-                        Vec::new(),
+                        (0..n_groups)
+                            .map(|_| Vec::with_capacity(group_cap))
+                            .collect::<Vec<_>>(),
+                        Vec::with_capacity(group_cap),
                         vec![0.0f32; n],
                         Vec::with_capacity(n_groups),
                     )
@@ -528,8 +629,10 @@ pub fn compute_column_similarities(
             )
             .collect()
     } else {
-        let mut groups: Vec<Vec<u32>> = (0..n_groups).map(|_| Vec::new()).collect();
-        let mut excl: Vec<u32> = Vec::new();
+        let mut groups: Vec<Vec<u32>> = (0..n_groups)
+            .map(|_| Vec::with_capacity(group_cap))
+            .collect();
+        let mut excl: Vec<u32> = Vec::with_capacity(group_cap);
         let mut acc: Vec<f32> = vec![0.0f32; n];
         let mut active: Vec<usize> = Vec::with_capacity(n_groups);
         (0..l)
@@ -543,5 +646,214 @@ pub fn compute_column_similarities(
         q_vec.push(q);
         mdk_vec.push(m);
     }
+    (q_vec, mdk_vec)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_column_similarities_tiled(
+    n: usize,
+    l: usize,
+    col_codes: &[u8],
+    sim_mat: &SimilarityMatrix,
+    w_mat: &[f32],
+    gaps_window: Option<&[i32]>,
+    n_groups: usize,
+    unk_slot: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    const TILE: usize = 1024;
+    let mut q_vec = vec![0.0f32; l];
+    let mut mdk_vec = vec![0.0f32; l];
+
+    // Identify columns that actually need similarity computation.
+    let mut active_cols: Vec<usize> = Vec::with_capacity(l);
+    for col in 0..l {
+        if let Some(gw) = gaps_window {
+            if (gw[col] as f32 / n as f32) >= 0.8f32 {
+                continue;
+            }
+        }
+        let col_slice = &col_codes[col * n..(col + 1) * n];
+        let mut n_valid = 0usize;
+        let mut first_sym = 255u8;
+        let mut all_same = true;
+        for &code in col_slice {
+            if code != 255 {
+                n_valid += 1;
+                if first_sym == 255 {
+                    first_sym = code;
+                } else if code != first_sym {
+                    all_same = false;
+                }
+            }
+        }
+        if n_valid <= 1 || (all_same && first_sym as usize != unk_slot) {
+            mdk_vec[col] = 1.0f32;
+            continue;
+        }
+        active_cols.push(col);
+    }
+
+    if active_cols.is_empty() {
+        return (q_vec, mdk_vec);
+    }
+
+    let n_act = active_cols.len();
+    let mut num_acc = vec![0.0f64; n_act];
+    let mut den_acc = vec![0.0f64; n_act];
+    let n_blocks = n.div_ceil(TILE);
+    let group_cap = (TILE / n_groups.max(1)).max(16);
+
+    for br in 0..n_blocks {
+        let r0 = br * TILE;
+        let r1 = (r0 + TILE).min(n);
+        for bc in br..n_blocks {
+            let c0 = bc * TILE;
+            let c1 = (c0 + TILE).min(n);
+            let c_len = c1 - c0;
+            let tile_base = &w_mat[c0..];
+            let is_diag = br == bc;
+
+            let tile_res: Vec<(f64, f64)> = active_cols
+                .par_iter()
+                .map_init(
+                    || {
+                        (
+                            (0..n_groups)
+                                .map(|_| Vec::with_capacity(group_cap))
+                                .collect::<Vec<_>>(),
+                            (0..n_groups)
+                                .map(|_| Vec::with_capacity(group_cap))
+                                .collect::<Vec<_>>(),
+                            vec![0.0f32; c_len],
+                            Vec::with_capacity(n_groups),
+                            Vec::with_capacity(n_groups),
+                        )
+                    },
+                    |(gr, gc, acc, act_r, act_c), &col| {
+                        let col_slice = &col_codes[col * n..(col + 1) * n];
+                        for g in gr.iter_mut() {
+                            g.clear();
+                        }
+                        act_r.clear();
+                        for (seq_i, &code) in col_slice.iter().enumerate().take(r1).skip(r0) {
+                            if code != 255 {
+                                gr[code as usize].push(seq_i as u32);
+                            }
+                        }
+                        for (slot, g) in gr.iter().enumerate() {
+                            if !g.is_empty() {
+                                act_r.push(slot);
+                            }
+                        }
+                        if act_r.is_empty() {
+                            return (0.0f64, 0.0f64);
+                        }
+
+                        let mut num = 0.0f64;
+                        let mut den = 0.0f64;
+
+                        if is_diag {
+                            let k_act = act_r.len();
+                            for ai in 0..k_act {
+                                let sa = act_r[ai];
+                                let ga = &gr[sa];
+                                unsafe {
+                                    trimal_accum_rows_f32(
+                                        tile_base.as_ptr(),
+                                        n,
+                                        c_len,
+                                        ga.as_ptr(),
+                                        ga.len(),
+                                        acc.as_mut_ptr(),
+                                        1,
+                                    );
+                                }
+                                let s_aa: f64 = 0.5
+                                    * ga.iter()
+                                        .map(|&j| acc[j as usize - c0] as f64)
+                                        .sum::<f64>();
+                                den += s_aa;
+                                if sa == unk_slot && ga.len() > 1 {
+                                    num -= s_aa;
+                                }
+                                for &sb in &act_r[(ai + 1)..k_act] {
+                                    let s_ab: f64 = gr[sb]
+                                        .iter()
+                                        .map(|&j| acc[j as usize - c0] as f64)
+                                        .sum();
+                                    den += s_ab;
+                                    num += sim_mat.dist(sa, sb) as f64 * s_ab;
+                                }
+                            }
+                        } else {
+                            for g in gc.iter_mut() {
+                                g.clear();
+                            }
+                            act_c.clear();
+                            for (seq_j, &code) in col_slice.iter().enumerate().take(c1).skip(c0) {
+                                if code != 255 {
+                                    gc[code as usize].push((seq_j - c0) as u32);
+                                }
+                            }
+                            for (slot, g) in gc.iter().enumerate() {
+                                if !g.is_empty() {
+                                    act_c.push(slot);
+                                }
+                            }
+                            if act_c.is_empty() {
+                                return (0.0f64, 0.0f64);
+                            }
+                            for &sa in act_r.iter() {
+                                let ga = &gr[sa];
+                                unsafe {
+                                    trimal_accum_rows_f32(
+                                        tile_base.as_ptr(),
+                                        n,
+                                        c_len,
+                                        ga.as_ptr(),
+                                        ga.len(),
+                                        acc.as_mut_ptr(),
+                                        1,
+                                    );
+                                }
+                                for &sb in act_c.iter() {
+                                    let s_ab: f64 =
+                                        gc[sb].iter().map(|&j| acc[j as usize] as f64).sum();
+                                    den += s_ab;
+                                    if sa != sb {
+                                        num += sim_mat.dist(sa, sb) as f64 * s_ab;
+                                    } else if sa == unk_slot {
+                                        num -= s_ab;
+                                    }
+                                }
+                            }
+                        }
+                        (num, den)
+                    },
+                )
+                .collect();
+
+            for (i, (num, den)) in tile_res.into_iter().enumerate() {
+                num_acc[i] += num;
+                den_acc[i] += den;
+            }
+        }
+    }
+
+    for (i, &col) in active_cols.iter().enumerate() {
+        let den = den_acc[i];
+        let q = if den == 0.0 {
+            0.0f32
+        } else {
+            (num_acc[i] as f32) / (den as f32)
+        };
+        let mut mdk = (-(q as f64)).exp() as f32;
+        if mdk > 1.0 {
+            mdk = 1.0;
+        }
+        q_vec[col] = q;
+        mdk_vec[col] = mdk;
+    }
+
     (q_vec, mdk_vec)
 }

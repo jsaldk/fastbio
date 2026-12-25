@@ -22,18 +22,14 @@ fn remove_smaller_blocks(keep_cols: &mut [bool], block_size: usize) {
             block += 1;
         } else {
             if block < block_size {
-                for j in pos..=i {
-                    keep_cols[j] = false;
-                }
+                keep_cols[pos..=i].fill(false);
             }
             pos = i + 1;
             block = 0;
         }
     }
     if block < block_size {
-        for j in pos..l {
-            keep_cols[j] = false;
-        }
+        keep_cols[pos..l].fill(false);
     }
 }
 
@@ -48,67 +44,69 @@ fn apply_terminal_only(keep_cols: &mut [bool], gaps_window: &[i32]) {
         right -= 1;
     }
     if left < right {
-        for c in left..right {
-            keep_cols[c] = true;
-        }
+        keep_cols[left..right].fill(true);
     }
+}
+
+struct FinalizeSpec<'a> {
+    flip_cols: bool,
+    flip_seqs: bool,
+    gaps_window: Option<&'a [i32]>,
+    apply_block_and_terminal: bool,
 }
 
 fn finalize_alignment(
     aln: &Alignment,
     mut keep_seqs: Vec<bool>,
     mut keep_cols: Vec<bool>,
-    flip_cols: bool,
-    flip_seqs: bool,
     opts: TrimOptions,
-    gaps_window: Option<&[i32]>,
-    apply_block_and_terminal: bool,
+    spec: FinalizeSpec<'_>,
 ) -> Alignment {
-    if apply_block_and_terminal {
+    if spec.apply_block_and_terminal {
         if let Some(bs) = opts.block_size {
             remove_smaller_blocks(&mut keep_cols, bs);
         }
         if opts.terminal_only {
-            if let Some(gw) = gaps_window {
+            if let Some(gw) = spec.gaps_window {
                 apply_terminal_only(&mut keep_cols, gw);
             }
         }
     }
 
     if opts.complementary {
-        if flip_cols {
+        if spec.flip_cols {
             for k in &mut keep_cols {
                 *k = !*k;
             }
         }
-        if flip_seqs {
+        if spec.flip_seqs {
             for k in &mut keep_seqs {
                 *k = !*k;
             }
         }
     }
 
-    // Remove all-gap columns and all-gap sequences, emitting upstream-identical stderr warnings.
+    // Remove all-gap columns and all-gap sequences using sequential row-major passes.
     let n_seqs = aln.n_seqs();
     let n_cols = aln.n_cols();
     let mut warnings = false;
 
-    for c in 0..n_cols {
-        if !keep_cols[c] {
+    let mut col_non_gaps = vec![0usize; n_cols];
+    let mut kept_seq_count = 0usize;
+    for (s, &ks) in keep_seqs.iter().enumerate() {
+        if !ks {
             continue;
         }
-        let mut valid = 0usize;
-        let mut gaps = 0usize;
-        for s in 0..n_seqs {
-            if !keep_seqs[s] {
-                continue;
+        kept_seq_count += 1;
+        for (c, &b) in aln.sequences[s].iter().enumerate() {
+            if b != b'-' {
+                col_non_gaps[c] += 1;
             }
-            if aln.sequences[s][c] == b'-' {
-                gaps += 1;
-            }
-            valid += 1;
         }
-        if gaps == valid {
+    }
+
+    for c in 0..n_cols {
+        if keep_cols[c] && (kept_seq_count == 0 || col_non_gaps[c] == 0) {
             if !warnings {
                 eprintln!();
                 warnings = true;
@@ -118,22 +116,37 @@ fn finalize_alignment(
         }
     }
 
-    for s in 0..n_seqs {
-        if !keep_seqs[s] {
+    let mut col_runs: Vec<(usize, usize)> = Vec::new();
+    let mut c = 0usize;
+    let mut kept_col_count = 0usize;
+    while c < n_cols {
+        if keep_cols[c] {
+            let start = c;
+            while c < n_cols && keep_cols[c] {
+                c += 1;
+            }
+            kept_col_count += c - start;
+            col_runs.push((start, c));
+        } else {
+            c += 1;
+        }
+    }
+
+    for (s, ks) in keep_seqs.iter_mut().enumerate().take(n_seqs) {
+        if !*ks {
             continue;
         }
-        let mut valid = 0usize;
-        let mut gaps = 0usize;
-        for c in 0..n_cols {
-            if !keep_cols[c] {
-                continue;
+        let seq = &aln.sequences[s];
+        let mut has_non_gap = false;
+        'scan: for &(start, end) in &col_runs {
+            for &b in &seq[start..end] {
+                if b != b'-' {
+                    has_non_gap = true;
+                    break 'scan;
+                }
             }
-            if aln.sequences[s][c] == b'-' {
-                gaps += 1;
-            }
-            valid += 1;
         }
-        if gaps == valid {
+        if kept_col_count == 0 || !has_non_gap {
             if !warnings {
                 eprintln!();
                 warnings = true;
@@ -148,7 +161,7 @@ fn finalize_alignment(
                     "WARNING: Removing sequence '{}' composed only by gaps",
                     aln.seq_names[s]
                 );
-                keep_seqs[s] = false;
+                *ks = false;
             }
         }
     }
@@ -247,11 +260,13 @@ pub fn clean_by_gaps(
         aln,
         vec![true; aln.n_seqs()],
         keep_cols,
-        true,
-        false,
         opts,
-        Some(gw),
-        true,
+        FinalizeSpec {
+            flip_cols: true,
+            flip_seqs: false,
+            gaps_window: Some(gw),
+            apply_block_and_terminal: true,
+        },
     )
 }
 
@@ -306,11 +321,13 @@ pub fn clean_conservation(
         aln,
         vec![true; aln.n_seqs()],
         keep_cols,
-        true,
-        false,
         opts,
-        Some(&gap_stats.gaps_window),
-        true,
+        FinalizeSpec {
+            flip_cols: true,
+            flip_seqs: false,
+            gaps_window: Some(&gap_stats.gaps_window),
+            apply_block_and_terminal: true,
+        },
     )
 }
 
@@ -357,11 +374,13 @@ pub fn clean_combined(
         aln,
         vec![true; aln.n_seqs()],
         keep_cols,
-        true,
-        false,
         opts,
-        Some(gw),
-        true,
+        FinalizeSpec {
+            flip_cols: true,
+            flip_seqs: false,
+            gaps_window: Some(gw),
+            apply_block_and_terminal: true,
+        },
     )
 }
 
@@ -460,11 +479,13 @@ pub fn clean_strict(
         aln,
         vec![true; aln.n_seqs()],
         keep_cols,
-        true,
-        false,
         strict_opts,
-        Some(gw),
-        true,
+        FinalizeSpec {
+            flip_cols: true,
+            flip_seqs: false,
+            gaps_window: Some(gw),
+            apply_block_and_terminal: true,
+        },
     )
 }
 
@@ -527,15 +548,17 @@ pub fn clean_spurious_seq(
         aln,
         keep_seqs,
         vec![true; l],
-        false,
-        true,
         opts,
-        None,
-        false,
+        FinalizeSpec {
+            flip_cols: false,
+            flip_seqs: true,
+            gaps_window: None,
+            apply_block_and_terminal: false,
+        },
     );
 
-    // Upstream runs cleanNoAllGaps(false) immediately after cleanSpuriousSeq.
-    if step1.n_seqs() == 0 || step1.n_cols() == 0 {
+    // When not complementary, finalize_alignment already stripped all-gap columns and sequences.
+    if !opts.complementary || step1.n_seqs() == 0 || step1.n_cols() == 0 {
         return step1;
     }
     let gs2 = GapStats::compute(&step1);
@@ -566,11 +589,13 @@ pub fn remove_columns(
         aln,
         vec![true; aln.n_seqs()],
         keep_cols,
-        true,
-        false,
         opts,
-        None,
-        false,
+        FinalizeSpec {
+            flip_cols: true,
+            flip_seqs: false,
+            gaps_window: None,
+            apply_block_and_terminal: false,
+        },
     )
 }
 
@@ -591,13 +616,15 @@ pub fn remove_sequences(
         aln,
         keep_seqs,
         vec![true; aln.n_cols()],
-        false,
-        true,
         opts,
-        None,
-        false,
+        FinalizeSpec {
+            flip_cols: false,
+            flip_seqs: true,
+            gaps_window: None,
+            apply_block_and_terminal: false,
+        },
     );
-    if step1.n_seqs() == 0 || step1.n_cols() == 0 {
+    if !opts.complementary || step1.n_seqs() == 0 || step1.n_cols() == 0 {
         return step1;
     }
     let gs2 = GapStats::compute(&step1);

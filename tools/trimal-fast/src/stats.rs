@@ -1,5 +1,7 @@
 use std::io::Write;
 
+use rayon::prelude::*;
+
 use crate::alignment::Alignment;
 use crate::matrix::SimilarityMatrix;
 use crate::simd::PairwiseIdentities;
@@ -64,20 +66,48 @@ impl GapStats {
         let n_seqs = aln.n_seqs();
         let n_cols = aln.n_cols();
         let indet = aln.seq_type.indet_byte();
+        let use_par = n_seqs * n_cols >= 40_000 && n_seqs >= 128;
 
-        let mut gaps_in_col = vec![0i32; n_cols];
-        let mut indets_in_col = vec![0i32; n_cols];
-
-        // Row-major traversal is sequential in memory and auto-vectorizes cleanly.
-        for seq in &aln.sequences {
-            for (c, &b) in seq.iter().enumerate() {
-                if b == b'-' {
-                    gaps_in_col[c] += 1;
-                } else if b == indet {
-                    indets_in_col[c] += 1;
+        let (gaps_in_col, indets_in_col) = if use_par {
+            aln.sequences
+                .par_iter()
+                .fold(
+                    || (vec![0i32; n_cols], vec![0i32; n_cols]),
+                    |(mut gaps, mut indets), seq| {
+                        for (c, &b) in seq.iter().enumerate() {
+                            if b == b'-' {
+                                gaps[c] += 1;
+                            } else if b == indet {
+                                indets[c] += 1;
+                            }
+                        }
+                        (gaps, indets)
+                    },
+                )
+                .reduce(
+                    || (vec![0i32; n_cols], vec![0i32; n_cols]),
+                    |(mut g1, mut i1), (g2, i2)| {
+                        for c in 0..n_cols {
+                            g1[c] += g2[c];
+                            i1[c] += i2[c];
+                        }
+                        (g1, i1)
+                    },
+                )
+        } else {
+            let mut gaps_in_col = vec![0i32; n_cols];
+            let mut indets_in_col = vec![0i32; n_cols];
+            for seq in &aln.sequences {
+                for (c, &b) in seq.iter().enumerate() {
+                    if b == b'-' {
+                        gaps_in_col[c] += 1;
+                    } else if b == indet {
+                        indets_in_col[c] += 1;
+                    }
                 }
             }
-        }
+            (gaps_in_col, indets_in_col)
+        };
 
         let mut num_cols_with_gaps = vec![0i32; n_seqs + 1];
         let mut max_gaps = 0i32;
@@ -449,23 +479,49 @@ pub fn select_method(ident: &PairwiseIdentities) -> AutoMethod {
         return AutoMethod::Gappyout;
     }
 
+    let inv_n_minus_1 = 1.0f32 / (n - 1) as f32;
+    let row_stats: Vec<(f32, f32)> = if n >= 256 {
+        (0..n)
+            .into_par_iter()
+            .map(|i| {
+                let mut mx = 0.0f32;
+                let mut avg = 0.0f32;
+                for j in 0..n {
+                    if i != j {
+                        let v = ident.get_ident(i, j);
+                        if mx < v {
+                            mx = v;
+                        }
+                        avg += v;
+                    }
+                }
+                (avg * inv_n_minus_1, mx)
+            })
+            .collect()
+    } else {
+        (0..n)
+            .map(|i| {
+                let mut mx = 0.0f32;
+                let mut avg = 0.0f32;
+                for j in 0..n {
+                    if i != j {
+                        let v = ident.get_ident(i, j);
+                        if mx < v {
+                            mx = v;
+                        }
+                        avg += v;
+                    }
+                }
+                (avg * inv_n_minus_1, mx)
+            })
+            .collect()
+    };
+
     let mut avg_seq = 0.0f32;
     let mut max_seq = 0.0f32;
-
-    for i in 0..n {
-        let mut mx = 0.0f32;
-        let mut avg = 0.0f32;
-        for j in 0..n {
-            if i != j {
-                let v = ident.get_ident(i, j);
-                if mx < v {
-                    mx = v;
-                }
-                avg += v;
-            }
-        }
-        avg_seq += avg / (n - 1) as f32;
-        max_seq += mx;
+    for (a, m) in row_stats {
+        avg_seq += a;
+        max_seq += m;
     }
 
     avg_seq /= n as f32;
@@ -475,9 +531,7 @@ pub fn select_method(ident: &PairwiseIdentities) -> AutoMethod {
         AutoMethod::Gappyout
     } else if avg_seq <= 0.38 {
         AutoMethod::Strict
-    } else if n <= 20 {
-        AutoMethod::Gappyout
-    } else if max_seq >= 0.5 && max_seq <= 0.65 {
+    } else if n <= 20 || (0.5..=0.65).contains(&max_seq) {
         AutoMethod::Gappyout
     } else {
         AutoMethod::Strict
@@ -494,7 +548,7 @@ pub fn print_sident<W: Write>(
     let mut avg_seq = 0.0f32;
     let mut max_avg_seq = 0.0f32;
 
-    for i in 0..n {
+    for (i, slot) in maxs.iter_mut().enumerate().take(n) {
         let mut mx = 0.0f32;
         let mut avg = 0.0f32;
         let mut pos = i;
@@ -512,7 +566,7 @@ pub fn print_sident<W: Write>(
             avg_seq += avg / (n - 1) as f32;
         }
         max_avg_seq += mx;
-        maxs[i] = (mx, pos);
+        *slot = (mx, pos);
     }
     if n > 0 {
         avg_seq /= n as f32;
@@ -569,13 +623,13 @@ pub fn print_sident<W: Write>(
         out,
         "## Identity for most similar pair-wise sequences matrix"
     )?;
-    for i in 0..n {
+    for (i, &(mx, pos)) in maxs.iter().enumerate().take(n) {
         writeln!(
             out,
             "{:<width$}\t{:<5.4}\t{}",
             aln.seq_names[i],
-            maxs[i].0,
-            aln.seq_names[maxs[i].1],
+            mx,
+            aln.seq_names[pos],
             width = max_long_name + 2
         )?;
     }

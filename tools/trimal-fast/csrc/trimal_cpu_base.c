@@ -99,14 +99,28 @@ static void trimal_accum_rows_f64_scalar(
 
 static void trimal_accum_rows_f32_scalar(
     const float *w_mat,
-    size_t n_seqs,
+    size_t row_stride,
+    size_t col_len,
     const uint32_t *row_ids,
     size_t n_rows,
-    float *acc_out)
+    float *acc_out,
+    int overwrite)
 {
-    for (size_t r = 0; r < n_rows; r++) {
-        const float *row = w_mat + (size_t)row_ids[r] * n_seqs;
-        for (size_t k = 0; k < n_seqs; k++) {
+    if (n_rows == 0) {
+        if (overwrite) {
+            memset(acc_out, 0, col_len * sizeof(float));
+        }
+        return;
+    }
+    size_t r = 0;
+    if (overwrite) {
+        const float *row0 = w_mat + (size_t)row_ids[0] * row_stride;
+        memcpy(acc_out, row0, col_len * sizeof(float));
+        r = 1;
+    }
+    for (; r < n_rows; r++) {
+        const float *row = w_mat + (size_t)row_ids[r] * row_stride;
+        for (size_t k = 0; k < col_len; k++) {
             acc_out[k] += row[k];
         }
     }
@@ -159,22 +173,24 @@ void trimal_accum_rows_f64(
 
 void trimal_accum_rows_f32(
     const float *w_mat,
-    size_t n_seqs,
+    size_t row_stride,
+    size_t col_len,
     const uint32_t *row_ids,
     size_t n_rows,
-    float *acc_out)
+    float *acc_out,
+    int overwrite)
 {
     int lvl = trimal_simd_level();
 #if defined(__x86_64__) || defined(_M_X64)
     if (lvl == TRIMAL_SIMD_AVX512) {
-        trimal_accum_rows_f32_avx512(w_mat, n_seqs, row_ids, n_rows, acc_out);
+        trimal_accum_rows_f32_avx512(w_mat, row_stride, col_len, row_ids, n_rows, acc_out, overwrite);
         return;
     }
     if (lvl == TRIMAL_SIMD_AVX2) {
-        trimal_accum_rows_f32_avx2(w_mat, n_seqs, row_ids, n_rows, acc_out);
+        trimal_accum_rows_f32_avx2(w_mat, row_stride, col_len, row_ids, n_rows, acc_out, overwrite);
         return;
     }
 #endif
     (void)lvl;
-    trimal_accum_rows_f32_scalar(w_mat, n_seqs, row_ids, n_rows, acc_out);
+    trimal_accum_rows_f32_scalar(w_mat, row_stride, col_len, row_ids, n_rows, acc_out, overwrite);
 }

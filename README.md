@@ -446,9 +446,9 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>100% bit-exact vs v0.1 &amp; upstream (1t=16t)</sub></td>
     </tr>
     <tr>
-      <td><b><a href="tools/trimal-fast/README.md">trimal-fast</a></b><br><sub>trimAl v1.4.rev15 · <a href="https://github.com/inab/trimal">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btp348">Paper</a></sub></td>
+      <td><b><a href="tools/trimal-fast/README.md">trimal-fast</a></b><br><sub>trimAl v1.4.rev15 (v0.2.0) · <a href="https://github.com/inab/trimal">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btp348">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-17-411x.svg" alt="17-411x"><br><sub>105–170× <code>-automated1</code> · 363–411× <code>-resoverlap</code></sub></td>
+      <td><img height="20" src="assets/badges/cpu-17-411x.svg" alt="17-411x"><br><sub>105–170× <code>-automated1</code> · +2.59× vs v0.1 (<code>colsim</code> 4.3×)</sub></td>
       <td><sub>16.1s → <b>0.11s</b> (hemo4188) · 6.52s → <b>0.038s</b> (long1000)</sub></td>
       <td><sub>138M → <b>67M</b> RAM (0 VRAM)</sub></td>
       <td><sub>100% MD5 byte-identical (12 fmts, 1t=16t)</sub></td>

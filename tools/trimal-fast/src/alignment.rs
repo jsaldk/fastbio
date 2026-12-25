@@ -147,17 +147,30 @@ impl Alignment {
     }
 
     pub fn subset(&self, keep_seqs: &[bool], keep_cols: &[bool]) -> Alignment {
-        let kept_col_indices: Vec<usize> = keep_cols
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &k)| if k { Some(i) } else { None })
-            .collect();
-        let new_n_cols = kept_col_indices.len();
+        // Coalesce kept columns into contiguous runs for slice memcpy.
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut new_col_map: Vec<usize> = Vec::with_capacity(keep_cols.len());
+        let mut c = 0usize;
+        while c < keep_cols.len() {
+            if keep_cols[c] {
+                let start = c;
+                while c < keep_cols.len() && keep_cols[c] {
+                    new_col_map.push(self.col_map[c]);
+                    c += 1;
+                }
+                runs.push((start, c));
+            } else {
+                c += 1;
+            }
+        }
+        let new_n_cols = new_col_map.len();
+        let all_cols = new_n_cols == self.n_cols;
 
-        let mut new_names = Vec::new();
-        let mut new_headers = Vec::new();
-        let mut new_seqs = Vec::new();
-        let mut new_seq_map = Vec::new();
+        let kept_seq_count = keep_seqs.iter().filter(|&&k| k).count();
+        let mut new_names = Vec::with_capacity(kept_seq_count);
+        let mut new_headers = Vec::with_capacity(kept_seq_count);
+        let mut new_seqs = Vec::with_capacity(kept_seq_count);
+        let mut new_seq_map = Vec::with_capacity(kept_seq_count);
 
         for (i, &ks) in keep_seqs.iter().enumerate() {
             if !ks {
@@ -165,16 +178,18 @@ impl Alignment {
             }
             new_names.push(self.seq_names[i].clone());
             new_headers.push(self.seq_headers[i].clone());
-            let mut row = Vec::with_capacity(new_n_cols);
             let src = &self.sequences[i];
-            for &c in &kept_col_indices {
-                row.push(src[c]);
+            if all_cols {
+                new_seqs.push(src.clone());
+            } else {
+                let mut row = Vec::with_capacity(new_n_cols);
+                for &(start, end) in &runs {
+                    row.extend_from_slice(&src[start..end]);
+                }
+                new_seqs.push(row);
             }
-            new_seqs.push(row);
             new_seq_map.push(self.seq_map[i]);
         }
-
-        let new_col_map: Vec<usize> = kept_col_indices.iter().map(|&c| self.col_map[c]).collect();
 
         Alignment {
             filename: self.filename.clone(),

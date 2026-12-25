@@ -22,7 +22,8 @@ fn main() {
         Ok(Action::Version) => print_version(),
         Ok(Action::Info) => {
             println!(
-                "trimal-fast 0.1.0 (trimAl v1.4.rev15 compatible)\nsimd: {}\nrayon_threads: {}",
+                "trimal-fast {} (trimAl v1.4.rev15 compatible)\nsimd: {}\nrayon_threads: {}",
+                env!("CARGO_PKG_VERSION"),
                 simd_name(),
                 rayon::current_num_threads()
             );
@@ -150,7 +151,7 @@ fn run(cfg: Config) -> Result<(), String> {
         .count();
     let mut stats_printed = 0usize;
     let stdout = io::stdout();
-    let mut out_lock = BufWriter::new(stdout.lock());
+    let mut out_lock = BufWriter::with_capacity(256 * 1024, stdout.lock());
 
     if cfg.sgc {
         st.gap_stats()
@@ -306,7 +307,7 @@ fn run(cfg: Config) -> Result<(), String> {
         } else {
             let f = File::create(out_path)
                 .map_err(|e| format!("cannot create '{}': {e}", out_path.display()))?;
-            let mut bw = BufWriter::new(f);
+            let mut bw = BufWriter::with_capacity(256 * 1024, f);
             write_alignment(&final_aln, out_fmt, cfg.short_names, cfg.keep_header, &mut bw)
                 .map_err(|e| e.to_string())?;
         }

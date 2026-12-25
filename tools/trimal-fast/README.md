@@ -36,12 +36,39 @@ hemo4188 (4188 x 391)   -resoverlap 0.75 -seqoverlap 80 363.2x / 411.0x     12.5
 
 On a 5,000-sequence x 2,026-column alignment (`long5000`), `trimal-fast -automated1 -threads 16` completes in **0.82 s** using **113 MB** RAM (0 VRAM).
 
+### `v0.1.0 -> v0.2.0` optimization delta (matched CPU, AVX2 path)
+
+Measured on the same AMD EPYC 7452 host (best of 3 runs, peak RSS, exact output MD5 verified against `v0.1.0` across all 51 runs):
+
+```text
+Synthetic MSA (seqs x cols)  Mode                            T    v0.1.0 -> v0.2.0      Speedup   RSS v0.1.0 -> v0.2.0   Parity
+---------------------------  ------------------------------  ---  --------------------  --------  ---------------------  ---------------
+prot_1000x500  (1000 x 500)  -automated1                     16   0.0168 s -> 0.0153 s    1.09x    3.0 MB ->  3.0 MB     identical (MD5)
+prot_1000x500  (1000 x 500)  -resoverlap 0.75 -seqoverlap 80  1   0.0154 s -> 0.0108 s    1.42x    4.0 MB ->  3.0 MB     identical (MD5)
+prot_2000x1000 (2000 x 1000) -automated1                     16   0.0663 s -> 0.0525 s    1.26x   16.4 MB -> 16.4 MB     identical (MD5)
+prot_2000x1000 (2000 x 1000) -automated1 -phylip             16   0.0621 s -> 0.0500 s    1.24x   16.5 MB -> 17.4 MB     identical (MD5)
+prot_2000x1000 (2000 x 1000) -strict                         16   0.0572 s -> 0.0475 s    1.21x   17.5 MB -> 18.4 MB     identical (MD5)
+prot_2000x1000 (2000 x 1000) -gt 0.5                          8   0.0303 s -> 0.0226 s    1.34x    7.5 MB ->  7.4 MB     identical (MD5)
+prot_2000x1000 (2000 x 1000) -resoverlap 0.75 -seqoverlap 80  1   0.0523 s -> 0.0292 s    1.79x   10.5 MB ->  8.4 MB     identical (MD5)
+prot_4000x500  (4000 x 500)  -automated1                      1   0.8392 s -> 0.6219 s    1.35x   68.8 MB -> 68.7 MB     identical (MD5)
+prot_4000x500  (4000 x 500)  -automated1                      8   0.2416 s -> 0.1241 s    1.95x   65.8 MB -> 65.7 MB     identical (MD5)
+prot_4000x500  (4000 x 500)  -automated1                     16   0.2128 s -> 0.0821 s    2.59x   63.8 MB -> 61.7 MB     identical (MD5)
+prot_4000x500  (4000 x 500)  -strict                         16   0.1896 s -> 0.0849 s    2.23x   63.8 MB -> 64.7 MB     identical (MD5)
+prot_4000x500  (4000 x 500)  -gt 0.5                          8   0.0332 s -> 0.0238 s    1.40x    8.8 MB ->  8.7 MB     identical (MD5)
+prot_4000x500  (4000 x 500)  -resoverlap 0.75 -seqoverlap 80  1   0.0549 s -> 0.0309 s    1.78x   11.8 MB ->  8.7 MB     identical (MD5)
+dna_2000x1500  (2000 x 1500) -automated1                      8   0.0713 s -> 0.0500 s    1.42x   26.4 MB -> 25.4 MB     identical (MD5)
+dna_2000x1500  (2000 x 1500) -strict                         16   0.0743 s -> 0.0558 s    1.33x   22.4 MB -> 22.4 MB     identical (MD5)
+dna_2000x1500  (2000 x 1500) -gt 0.5                         16   0.0464 s -> 0.0338 s    1.37x   14.4 MB -> 13.4 MB     identical (MD5)
+dna_2000x1500  (2000 x 1500) -resoverlap 0.75 -seqoverlap 80 16   0.0798 s -> 0.0462 s    1.73x   18.4 MB -> 14.4 MB     identical (MD5)
+```
+
 ### Why it is faster
 
 1. **Single-pass SIMD pairwise identity (`AVX-512` / `AVX2`):** upstream computes pairwise sequence identities twice during `-automated1` using scalar character-by-character loops (`O(N^2 * L)`). `trimal-fast` packs sequences into 64-byte-padded arrays and compares 32 columns/op (AVX2) or 64 columns/op (AVX-512) with 4-way target unrolling, computing the distance weight matrix once and storing half the memory.
 2. **Algebraic residue-group similarity (`-strict`, `-strictplus`, `-automated1`, `-st`):** instead of scanning all `N*(N-1)/2` sequence pairs for every column, `trimal-fast` skips columns with `>= 80%` gaps in `O(1)`, groups sequences by residue code, skips all same-residue pairs (`dist = 0`), eliminates the majority residue group via precomputed row sums, and accumulates minority rows with contiguous SIMD vector adds (`vaddps`) across Rayon worker threads.
 3. **Exact `O(N * L)` sequence overlap (`-resoverlap` / `-seqoverlap`):** upstream compares every sequence pair at every column (`O(N^2 * L)`). Because overlap depends only on a 3-class partition per column (valid residue, gap `-`, indeterminate `X`/`N`), `trimal-fast` counts the 3 classes once per column in `O(N * L)` — up to **411x faster** with identical output.
 4. **Cache-blocked parallel transpose & zero-overhead small-input path:** large symmetric matrices are mirrored via 64x64 cache tiles to avoid TLB thrashing; small alignments (`N * L < 40,000`) run directly on the main thread without thread-pool startup overhead.
+5. **`v0.2.0` L3-tiled similarity, 8-row SIMD accumulation, and fast I/O:** for large alignments (`N > 2,048`, where the `f32` weight matrix exceeds typical L3 slice capacity), `compute_column_similarities` switches to symmetric upper-triangle `1024 x 1024` (`<= 4 MB`) L3-resident tiles so all active columns reuse the same cached tile (4.3x faster column-similarity phase on 4,000-sequence MSAs at 16 threads). Both AVX-512 and AVX2 row-accumulation kernels use 8-row unrolling with overwrite-first initialization (no redundant `acc.fill(0.0)`), unaligned loads/stores only, and pre-transposed contiguous column-major residue-code arrays. FASTA input uses raw byte slicing with `extend_from_slice`, output formatters buffer into pre-sized byte vectors, `finalize_alignment` counts gaps row-major, `Alignment::subset` coalesces contiguous column runs, and `clean_spurious_seq` / `remove_sequences` skip the redundant second all-gap pass when `-complementary` is not set.
 
 ---
 
