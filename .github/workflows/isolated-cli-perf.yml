@@ -1,0 +1,67 @@
+name: Check CLI options and replay workloads
+on:
+  push:
+    branches: ['validation/cli-perf-dec26']
+permissions:
+  contents: read
+jobs:
+  launcher:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      CARGO_NET_OFFLINE: 'true'
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: aea5c6690bf099a437f97f38743a5002b6924fd6
+          sparse-checkout: |
+            cli
+            assurance
+          persist-credentials: false
+      - name: Test every featured launcher
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path cli/Cargo.toml --offline -- --nocapture
+  codecs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      CARGO_NET_OFFLINE: 'true'
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: aea5c6690bf099a437f97f38743a5002b6924fd6
+          sparse-checkout: |
+            cli
+            assurance
+          persist-credentials: false
+      - name: Run isolated CPU comparison
+        run: |
+          set -euo pipefail
+          source_at() {
+              local dir=$1 repo=$2 sha=$3
+              git init -q "$dir"
+              git -C "$dir" fetch --quiet --depth=1 --no-tags "https://github.com/$repo.git" "$sha"
+              test "$(git -C "$dir" rev-parse FETCH_HEAD)" = "$sha"
+              git -C "$dir" checkout -q --detach FETCH_HEAD
+          }
+          
+          source_at pigz madler/pigz fe4894f57739e3039a2ffc2a2a360d35e19bacbe
+          gcc -O3 -DNOZOPFLI pigz/{pigz,yarn,try}.c -o "$PWD/pigz-cli" -lz -lpthread -lm
+          ./pigz-cli --version
+          source_at quick mxmlnkn/librapidarchive 25b1d9b6dc2d69f1d9805ce8d6708e592ea6fb4e
+          git -C quick submodule update --init --depth=1 --jobs=3
+          use_isal=OFF
+          if command -v nasm; then use_isal=ON; fi
+          echo "use_isal=$use_isal"
+          cmake -S quick -B build -DLIBRAPIDARCHIVE_BUILD_TESTS=OFF -DLIBRAPIDARCHIVE_USE_SYSTEM_ZLIB=ON -DLIBRAPIDARCHIVE_WITH_ISAL=$use_isal -DLIBRAPIDARCHIVE_WITH_BZIP2_COMPRESSION=OFF -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel 2 --target rapidgzip
+          rapid=$(find build -type f -name rapidgzip -executable | head -1)
+          "$rapid" --version
+          find quick/src -type f \( -name '*.cpp' -o -name '*.c' -o -name '*.h' -o -name '*.hpp' \) -print0 | LC_ALL=C sort -z | xargs -0 cat >source.txt
+          wc -c source.txt
+          ./pigz-cli -nc -p 4 source.txt >source.gz
+          "$rapid" -d --verify -P 4 -c source.gz | cmp - source.txt
+          sha256sum source.txt
