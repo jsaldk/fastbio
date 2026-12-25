@@ -403,11 +403,13 @@ fn read_u32_vec<R: Read>(r: &mut R, n: usize) -> Result<Vec<u32>, String> {
     Ok(out)
 }
 
+type EbwtLoadResult = (FmIndex, Vec<String>, Vec<u32>, Vec<RefFragment>);
+
 fn load_ebwt_pair(
     path1: &str,
     path2: &str,
     expect_rev: bool,
-) -> Result<(FmIndex, Vec<String>, Vec<u32>, Vec<RefFragment>), String> {
+) -> Result<EbwtLoadResult, String> {
     let f1 = File::open(path1).map_err(|e| format!("cannot open {path1}: {e}"))?;
     let mut r1 = BufReader::with_capacity(1 << 20, f1);
 
@@ -445,25 +447,31 @@ fn load_ebwt_pair(
 
     let bwt_len = len + 1;
     let side_bwt_len = 192u32;
-    let num_sides = ((bwt_len + side_bwt_len - 1) / side_bwt_len) as usize;
-    let mut raw_ebwt = vec![0u8; num_sides * 64];
-    r1.read_exact(&mut raw_ebwt)
-        .map_err(|e| format!("{path1}: failed reading ebwt: {e}"))?;
-
+    let num_sides = bwt_len.div_ceil(side_bwt_len) as usize;
     let mut sides = Vec::with_capacity(num_sides);
-    for s in 0..num_sides {
-        let base = s * 64;
-        let mut words = [0u64; 6];
-        for w in 0..6 {
-            let o = base + w * 8;
-            words[w] = u64::from_le_bytes(raw_ebwt[o..o + 8].try_into().unwrap());
+    const CHUNK_SIDES: usize = 1024;
+    let mut chunk_buf = vec![0u8; CHUNK_SIDES * 64];
+    let mut rem_sides = num_sides;
+    while rem_sides > 0 {
+        let take = rem_sides.min(CHUNK_SIDES);
+        let bytes = &mut chunk_buf[..take * 64];
+        r1.read_exact(bytes)
+            .map_err(|e| format!("{path1}: failed reading ebwt: {e}"))?;
+        for s in 0..take {
+            let base = s * 64;
+            let mut words = [0u64; 6];
+            for (w, slot) in words.iter_mut().enumerate() {
+                let o = base + w * 8;
+                *slot = u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap());
+            }
+            let mut occ = [0u32; 4];
+            for (c, slot) in occ.iter_mut().enumerate() {
+                let o = base + 48 + c * 4;
+                *slot = u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+            }
+            sides.push(BwtSide { words, occ });
         }
-        let mut occ = [0u32; 4];
-        for c in 0..4 {
-            let o = base + 48 + c * 4;
-            occ[c] = u32::from_le_bytes(raw_ebwt[o..o + 4].try_into().unwrap());
-        }
-        sides.push(BwtSide { words, occ });
+        rem_sides -= take;
     }
 
     let z_off = read_u32_le(&mut r1)?;
@@ -509,7 +517,7 @@ fn load_ebwt_pair(
         return Err(format!("{path2}: corrupt header (one={one2})"));
     }
     let step = 1u32 << off_rate;
-    let offs_len = ((bwt_len + step - 1) / step) as usize;
+    let offs_len = bwt_len.div_ceil(step) as usize;
     let offs = read_u32_vec(&mut r2, offs_len)?;
 
     let fm = FmIndex {
@@ -546,7 +554,7 @@ fn load_reference(
         .map_err(|e| format!("{path3}: failed reading records: {e}"))?;
 
     let mut f4 = File::open(path4).map_err(|e| format!("cannot open {path4}: {e}"))?;
-    let mut packed = Vec::with_capacity((joined_len + 3) / 4);
+    let mut packed = Vec::with_capacity(joined_len.div_ceil(4));
     f4.read_to_end(&mut packed)
         .map_err(|e| format!("{path4}: failed reading packed ref: {e}"))?;
 

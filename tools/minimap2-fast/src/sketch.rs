@@ -23,6 +23,7 @@ pub struct Minimizer {
 
 /// Extract canonical (w, k) minimizers from a 0..4 encoded DNA sequence (`A=0,C=1,G=2,T=3,N=4`).
 /// Deterministic, O(N) time using a ring buffer sliding window.
+/// Zero heap allocations when `w <= 64` (and `k <= 32` for HPC).
 pub fn sketch_nt4(seq: &[u8], k: usize, w: usize, hpc: bool, out: &mut Vec<Minimizer>) {
     out.clear();
     if seq.len() < k || k == 0 || w == 0 {
@@ -35,15 +36,34 @@ pub fn sketch_nt4(seq: &[u8], k: usize, w: usize, hpc: bool, out: &mut Vec<Minim
     let mut kmer_r: u64 = 0;
     let mut l: usize = 0;
 
-    // Ring buffer of size w holding (hash, pos, span, strand)
-    let mut buf: Vec<(u64, u32, u8, u8)> = vec![(u64::MAX, 0, 0, 0); w];
+    // Use stack storage for standard window sizes (w <= 64) to avoid per-read heap allocs.
+    const SENTINEL: (u64, u32, u8, u8) = (u64::MAX, 0, 0, 0);
+    let mut stack_buf = [SENTINEL; 64];
+    let mut heap_buf: Vec<(u64, u32, u8, u8)> = Vec::new();
+    let buf: &mut [(u64, u32, u8, u8)] = if w <= 64 {
+        &mut stack_buf[..w]
+    } else {
+        heap_buf.resize(w, SENTINEL);
+        &mut heap_buf[..w]
+    };
     let mut buf_pos: usize = 0;
     let mut min_pos: usize = 0;
-    let mut min_val: (u64, u32, u8, u8) = (u64::MAX, 0, 0, 0);
+    let mut min_val: (u64, u32, u8, u8) = SENTINEL;
     let mut filled: usize = 0;
 
     // For HPC mode, keep a ring of the last k base positions to compute span
-    let mut hpc_pos_ring: Vec<u32> = if hpc { vec![0u32; k] } else { Vec::new() };
+    let mut hpc_stack = [0u32; 32];
+    let mut hpc_heap: Vec<u32> = Vec::new();
+    let hpc_pos_ring: &mut [u32] = if hpc {
+        if k <= 32 {
+            &mut hpc_stack[..k]
+        } else {
+            hpc_heap.resize(k, 0u32);
+            &mut hpc_heap[..k]
+        }
+    } else {
+        &mut []
+    };
     let mut hpc_idx: usize = 0;
     let mut prev_c: u8 = 255;
 
@@ -57,10 +77,8 @@ pub fn sketch_nt4(seq: &[u8], k: usize, w: usize, hpc: bool, out: &mut Vec<Minim
             filled = 0;
             buf_pos = 0;
             min_pos = 0;
-            min_val = (u64::MAX, 0, 0, 0);
-            for slot in buf.iter_mut() {
-                *slot = (u64::MAX, 0, 0, 0);
-            }
+            min_val = SENTINEL;
+            buf.fill(SENTINEL);
             continue;
         }
         if hpc {
@@ -104,13 +122,21 @@ pub fn sketch_nt4(seq: &[u8], k: usize, w: usize, hpc: bool, out: &mut Vec<Minim
 
         if filled == w {
             // First full window: find minimum (rightmost on tie, matching minimap2)
-            min_val = (u64::MAX, 0, 0, 0);
+            min_val = SENTINEL;
             min_pos = 0;
-            for j in 0..w {
-                let idx = (buf_pos + 1 + j) % w;
-                if buf[idx].0 <= min_val.0 {
-                    min_val = buf[idx];
+            let mut idx = buf_pos + 1;
+            if idx == w {
+                idx = 0;
+            }
+            for _ in 0..w {
+                let slot = buf[idx];
+                if slot.0 <= min_val.0 {
+                    min_val = slot;
                     min_pos = idx;
+                }
+                idx += 1;
+                if idx == w {
+                    idx = 0;
                 }
             }
             if min_val.0 != u64::MAX {
@@ -136,12 +162,20 @@ pub fn sketch_nt4(seq: &[u8], k: usize, w: usize, hpc: bool, out: &mut Vec<Minim
                 }
             } else if buf_pos == min_pos {
                 // Old minimum just fell out of window: rescan window
-                min_val = (u64::MAX, 0, 0, 0);
-                for j in 0..w {
-                    let idx = (buf_pos + 1 + j) % w;
-                    if buf[idx].0 <= min_val.0 {
-                        min_val = buf[idx];
+                min_val = SENTINEL;
+                let mut idx = buf_pos + 1;
+                if idx == w {
+                    idx = 0;
+                }
+                for _ in 0..w {
+                    let slot = buf[idx];
+                    if slot.0 <= min_val.0 {
+                        min_val = slot;
                         min_pos = idx;
+                    }
+                    idx += 1;
+                    if idx == w {
+                        idx = 0;
                     }
                 }
                 if min_val.0 != u64::MAX {
@@ -163,10 +197,10 @@ pub fn sketch_nt4(seq: &[u8], k: usize, w: usize, hpc: bool, out: &mut Vec<Minim
 
     // If the entire valid span had fewer than w k-mers (e.g. very short sequence), emit best k-mer
     if filled > 0 && filled < w {
-        let mut best = (u64::MAX, 0u32, 0u8, 0u8);
-        for j in 0..filled {
-            if buf[j].0 <= best.0 {
-                best = buf[j];
+        let mut best = SENTINEL;
+        for &slot in buf.iter().take(filled) {
+            if slot.0 <= best.0 {
+                best = slot;
             }
         }
         if best.0 != u64::MAX {

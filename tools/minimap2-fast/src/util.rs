@@ -80,8 +80,8 @@ where
                     break;
                 }
                 let end = (start + chunk).min(len);
-                for i in start..end {
-                    let val = f_ref(i, &items[i]);
+                for (i, item) in items.iter().enumerate().take(end).skip(start) {
+                    let val = f_ref(i, item);
                     unsafe {
                         *p.0.add(i) = Some(val);
                     }

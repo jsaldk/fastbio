@@ -218,7 +218,7 @@ fn usage_main() {
     eprintln!("         mem           BWA-MEM algorithm");
     eprintln!("         version       print version number");
     eprintln!();
-    eprintln!("Extra:   --device auto|cuda|cpu   select the compute device for `mem` [auto]");
+    eprintln!("Extra:   --device cpu|cuda|gpu|auto   select the compute device for `mem` [cpu]");
     eprintln!("         --info                   print CPU/GPU dispatch information and exit");
     eprintln!();
 }
@@ -227,7 +227,7 @@ fn main() {
     prof::init();
     let args: Vec<String> = std::env::args().collect();
     // pull out long options
-    let mut device = Device::Auto;
+    let mut device: Option<Device> = None;
     let mut info = false;
     let mut rest: Vec<String> = Vec::new();
     let mut i = 1;
@@ -236,20 +236,24 @@ fn main() {
         if a == "--info" {
             info = true;
         } else if a == "--device" && i + 1 < args.len() {
-            device = parse_device(&args[i + 1]);
+            device = Some(parse_device(&args[i + 1]));
             i += 1;
         } else if let Some(v) = a.strip_prefix("--device=") {
-            device = parse_device(v);
+            device = Some(parse_device(v));
         } else {
             rest.push(a.clone());
         }
         i += 1;
     }
-    if let Ok(v) = std::env::var("BWAMEM_FAST_DEVICE") {
-        if device == Device::Auto {
-            device = parse_device(&v);
+    let device = device.unwrap_or_else(|| {
+        if let Ok(v) = std::env::var("BWAMEM_FAST_DEVICE") {
+            parse_device(&v)
+        } else if std::env::var("BWAMEM_FAST_GPU").map(|v| matches!(v.as_str(), "1" | "true" | "yes")).unwrap_or(false) {
+            Device::Cuda
+        } else {
+            Device::Cpu
         }
-    }
+    });
     if info {
         print_info(device);
         if rest.is_empty() {
@@ -296,7 +300,7 @@ fn parse_device(s: &str) -> Device {
         "cpu" => Device::Cpu,
         "auto" => Device::Auto,
         _ => {
-            eprintln!("[E::main] unknown --device '{}' (auto|cuda|cpu)", s);
+            eprintln!("[E::main] unknown --device '{}' (cpu|cuda|gpu|auto)", s);
             std::process::exit(1);
         }
     }
@@ -926,6 +930,6 @@ fn mem_usage(opt: &MemOpt) {
     eprintln!("                     (4 sigma from the mean if absent) and min of the insert size distribution.");
     eprintln!("                     FR orientation only. [inferred]");
     eprintln!();
-    eprintln!("Extra (bwamem-fast): --device auto|cuda|cpu [auto]   --info");
+    eprintln!("Extra (bwamem-fast): --device cpu|cuda|gpu|auto [cpu]   --info");
     eprintln!();
 }

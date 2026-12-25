@@ -233,7 +233,7 @@ pub fn bseq_read(chunk_size: i64, ks1: &mut KSeq, ks2: Option<&mut KSeq>) -> Vec
         if ks1.read() < 0 {
             break;
         }
-        if let Some(k2) = ks2.as_deref_mut() {
+        if let Some(k2) = &mut ks2 {
             if k2.read() < 0 {
                 eprintln!("[W::bseq_read] the 2nd file has fewer sequences.");
                 break;
@@ -242,7 +242,7 @@ pub fn bseq_read(chunk_size: i64, ks1: &mut KSeq, ks2: Option<&mut KSeq>) -> Vec
         let r = ks1.to_rec(true);
         size += r.seq.len() as i64;
         seqs.push(r);
-        if let Some(k2) = ks2.as_deref_mut() {
+        if let Some(k2) = &mut ks2 {
             let r = k2.to_rec(true);
             size += r.seq.len() as i64;
             seqs.push(r);
@@ -252,7 +252,7 @@ pub fn bseq_read(chunk_size: i64, ks1: &mut KSeq, ks2: Option<&mut KSeq>) -> Vec
         }
     }
     if size == 0 {
-        if let Some(k2) = ks2.as_deref_mut() {
+        if let Some(k2) = ks2 {
             if k2.read() >= 0 {
                 eprintln!("[W::bseq_read] the 1st file has fewer sequences.");
             }

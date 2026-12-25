@@ -262,7 +262,7 @@ impl Default for BuildConfig {
 }
 
 pub enum Command {
-    Align(AlignConfig),
+    Align(Box<AlignConfig>),
     Build(BuildConfig),
     Version,
     Info,
@@ -294,8 +294,10 @@ fn parse_pair_i32(s: &str, name: &str) -> Result<(i32, i32), String> {
 }
 
 pub fn parse_align_args(args: &[String], full_cmdline: String) -> Result<Command, String> {
-    let mut cfg = AlignConfig::default();
-    cfg.cmdline = full_cmdline;
+    let mut cfg = AlignConfig {
+        cmdline: full_cmdline,
+        ..Default::default()
+    };
     let mut i = 0;
 
     let apply_preset = |cfg: &mut AlignConfig, name: &str| {
@@ -578,7 +580,7 @@ pub fn parse_align_args(args: &[String], full_cmdline: String) -> Result<Command
     if !cfg.mates1.is_empty() && cfg.mates1.len() != cfg.mates2.len() {
         return Err("number of -1 and -2 mate files must match".to_string());
     }
-    Ok(Command::Align(cfg))
+    Ok(Command::Align(Box::new(cfg)))
 }
 
 pub fn parse_build_args(args: &[String]) -> Result<Command, String> {
@@ -636,7 +638,7 @@ pub fn parse_build_args(args: &[String]) -> Result<Command, String> {
 
 pub fn print_align_help() {
     eprintln!(
-        "bowtie2-fast 0.1.0 (Bowtie 2 v2.4.2 compatible clean-room Rust + C SIMD)\n\
+        "bowtie2-fast 0.2.0 (Bowtie 2 v2.4.2 compatible clean-room Rust + C SIMD)\n\
 Usage:\n\
   bowtie2 [options]* -x <bt2-idx> {{-1 <m1> -2 <m2> | -U <r> | --interleaved <i>}} [-S <sam>]\n\
   bowtie2-build [options]* <reference_in> <bt2_base>\n\

@@ -360,6 +360,7 @@ fn format_unaligned_record(
     buf.push(b'\n');
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn format_se_sam(
     buf: &mut Vec<u8>,
     idx: &Bt2Index,

@@ -15,9 +15,12 @@ pub mod util;
 
 use align::{align_chains_batch_flat, chains_to_unaligned_hits, AlignedHit};
 use chain::{
-    collect_anchors_for_query_buf, extract_and_classify_chains, extract_and_classify_chains_slice,
-    run_chain_dp_batch, select_best_sr_pair, Chain, QueryAnchors,
+    collect_anchors_for_query_buf, extract_and_classify_chains_buf,
+    extract_and_classify_chains_slice, select_best_sr_pair, Chain, ChainExtractScratch,
+    QueryAnchors,
 };
+#[cfg(test)]
+use chain::{extract_and_classify_chains, run_chain_dp_batch};
 use cli::{Config, VERSION_STR};
 use fastx::{read_fastx_store, FastxStore, NT4_TABLE};
 use format::{
@@ -134,8 +137,9 @@ pub fn run_pipeline(cfg: &Config) -> Result<(), String> {
             gb.info.sms,
             gb.info.lib_path.display()
         );
-        if !idx.hpc && idx.w <= 32 {
-            if gb
+        if !idx.hpc
+            && idx.w <= 32
+            && gb
                 .upload_index(
                     &idx.ht_keys,
                     &idx.ht_vals,
@@ -144,9 +148,8 @@ pub fn run_pipeline(cfg: &Config) -> Result<(), String> {
                     idx.w as i32,
                 )
                 .is_ok()
-            {
-                gpu_idx_uploaded = true;
-            }
+        {
+            gpu_idx_uploaded = true;
         }
     } else {
         eprintln!(
@@ -173,7 +176,11 @@ pub fn run_pipeline(cfg: &Config) -> Result<(), String> {
     }
 
     let need_align = cfg.out_sam || cfg.out_cigar || cfg.cs_mode != cli::CsMode::None;
-    let batch_bp_cap = cfg.minibatch_bases.min(40_000_000).max(2_000_000) as usize;
+    let batch_bp_cap = if gpu.is_some() {
+        cfg.minibatch_bases.clamp(2_000_000, 40_000_000) as usize
+    } else {
+        cfg.minibatch_bases.clamp(2_000_000, 8_000_000) as usize
+    };
 
     if cfg.sr_mode && cfg.queries.len() == 2 {
         let (r1_res, r2_res) = std::thread::scope(|s| {
@@ -309,7 +316,84 @@ fn seed_and_chain_to_chains(
         }
     }
 
-    // CPU worker-local sketching + seeding (or HPC map-pb with GPU chaining DP)
+    // Zero-churn CPU path: each worker fuses sketch -> seed -> sort -> chain DP -> extract
+    // using thread-local reusable buffers (eliminates ~900k per-read Vec allocs on SR PE!).
+    if gpu.is_none() {
+        let params = Mm2ChainParams {
+            max_dist_x: cfg.max_gap_ref,
+            max_dist_y: cfg.max_gap,
+            bw: cfg.bw,
+            max_iter: cfg.max_chain_iter,
+            avg_span_num: idx_k,
+        };
+        let mut chains_batch: Vec<Vec<Chain>> = (0..b_len).map(|_| Vec::new()).collect();
+        let ch_ptr = chains_batch.as_mut_ptr() as usize;
+        let t = n_threads.max(1).min(b_len.max(1));
+        let next = AtomicUsize::new(0);
+        let chunk = 64usize;
+
+        std::thread::scope(|s| {
+            for _ in 0..t {
+                let next_ref = &next;
+                s.spawn(move || {
+                    let mut mins: Vec<Minimizer> = Vec::with_capacity(256);
+                    let mut raw: Vec<(u64, i32, i32, i32)> = Vec::with_capacity(512);
+                    let mut qa = QueryAnchors::default();
+                    let mut f: Vec<i32> = Vec::with_capacity(256);
+                    let mut p: Vec<i32> = Vec::with_capacity(256);
+                    let mut ex_scratch = ChainExtractScratch::default();
+                    loop {
+                        let start = next_ref.fetch_add(chunk, Ordering::Relaxed);
+                        if start >= b_len {
+                            break;
+                        }
+                        let end = (start + chunk).min(b_len);
+                        for i in start..end {
+                            let nt4 = &q_nt4_flat[q_offs[i] as usize..q_offs[i + 1] as usize];
+                            collect_anchors_for_query_buf(idx, nt4, &mut mins, &mut raw, &mut qa);
+                            let n = qa.x.len();
+                            if n == 0 {
+                                continue;
+                            }
+                            if f.len() < n {
+                                f.resize(n, 0);
+                                p.resize(n, -1);
+                            }
+                            simd::chain_dp_dispatched(
+                                &qa.rid_rev,
+                                &qa.x,
+                                &qa.y,
+                                &qa.w,
+                                &params,
+                                &mut f[..n],
+                                &mut p[..n],
+                            );
+                            let chains = extract_and_classify_chains_buf(
+                                &qa.rid_rev,
+                                &qa.x,
+                                &qa.y,
+                                &qa.w,
+                                &f[..n],
+                                &p[..n],
+                                nt4.len() as i32,
+                                cfg,
+                                idx_k,
+                                &mut ex_scratch,
+                            );
+                            if !chains.is_empty() {
+                                unsafe {
+                                    *(ch_ptr as *mut Vec<Chain>).add(i) = chains;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        return Ok(chains_batch);
+    }
+
+    // HPC map-pb (or small batch) with GPU chaining DP
     let mut q_anc: Vec<QueryAnchors> = (0..b_len).map(|_| QueryAnchors::default()).collect();
     let anc_ptr = q_anc.as_mut_ptr() as usize;
     let t = n_threads.max(1).min(b_len.max(1));
@@ -341,10 +425,10 @@ fn seed_and_chain_to_chains(
         }
     });
 
-    let (all_f, all_p) = run_chain_dp_batch(&q_anc, cfg, idx_k, gpu, n_threads)?;
+    let (all_f, all_p) = chain::run_chain_dp_batch(&q_anc, cfg, idx_k, gpu, n_threads)?;
     let chains_batch: Vec<Vec<Chain>> = par_map(&q_anc, 64, n_threads, |i, qa| {
         let qlen = (q_offs[i + 1] - q_offs[i]) as i32;
-        extract_and_classify_chains(qa, &all_f[i], &all_p[i], qlen, cfg, idx_k)
+        chain::extract_and_classify_chains(qa, &all_f[i], &all_p[i], qlen, cfg, idx_k)
     });
     Ok(chains_batch)
 }
@@ -405,12 +489,12 @@ fn process_single_end(
             let hi = (lo + FMT_CHUNK).min(b_len);
             let mut s = String::with_capacity((hi - lo) * 256);
             let mut scratch = SamScratch::default();
-            for i in lo..hi {
+            for (i, hits) in hits_batch.iter().enumerate().take(hi).skip(lo) {
                 let rec_idx = start + i;
                 if cfg.out_sam {
-                    format_sam_se(&mut s, reads, rec_idx, &hits_batch[i], idx, cfg, rg_id, &mut scratch);
+                    format_sam_se(&mut s, reads, rec_idx, hits, idx, cfg, rg_id, &mut scratch);
                 } else {
-                    format_paf_read(&mut s, reads.name(rec_idx), reads.seq(rec_idx).len(), &hits_batch[i], idx);
+                    format_paf_read(&mut s, reads.name(rec_idx), reads.seq(rec_idx).len(), hits, idx);
                 }
             }
             s
@@ -694,11 +778,11 @@ mod tests {
             let qlen = 15 + (rng.next() as usize % 220);
             let mut t_raw = rng.seq(qlen + 40);
             let mut q_raw = t_raw[5..5 + qlen].to_vec();
-            for pos in 0..q_raw.len() {
-                if rng.next() % 13 == 0 {
-                    q_raw[pos] = rng.base();
-                } else if rng.next() % 97 == 0 {
-                    q_raw[pos] = b'N';
+            for b in &mut q_raw {
+                if rng.next().is_multiple_of(13) {
+                    *b = rng.base();
+                } else if rng.next().is_multiple_of(97) {
+                    *b = b'N';
                 }
             }
             if trial % 3 == 0 && q_raw.len() > 40 {

@@ -179,6 +179,7 @@ pub fn chain_dp_dispatched(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn chain_dp_with_isa(
     isa: i32,
     rid_rev: &[u64],

@@ -234,7 +234,7 @@ fn cmp_suffix_dollar_gt_t(text: &[u8], a: usize, b: usize, mut off: usize) -> st
 /// padded at the end with `3` (T) so any 32-base or 10-base slice extracts in 2 instructions.
 fn build_packed_2bit_be(text: &[u8]) -> Vec<u64> {
     let n = text.len();
-    let n_words = (n + 31) / 32 + 2;
+    let n_words = n.div_ceil(32) + 2;
     let mut words = vec![u64::MAX; n_words]; // filled with 11 (T=3)
     let mut w_idx = 0usize;
     let mut i = 0usize;
@@ -349,7 +349,7 @@ fn build_sa_parallel(text: &[u8], packed: &[u64], threads: usize) -> Vec<u32> {
     // Pass 3: in parallel across threads, refine each coarse bucket into 256 L1-sized sub-buckets
     // (on bases 4..8) and sort each sub-bucket by its 32-bp packed u64 key (bases 8..40)!
     let n_threads = threads.clamp(1, 32);
-    let per_thread = (COARSE + n_threads - 1) / n_threads;
+    let per_thread = COARSE.div_ceil(n_threads);
 
     let mut slices: Vec<(usize, usize, &mut [u32])> = Vec::with_capacity(n_threads);
     let mut rem = sa.as_mut_slice();
@@ -485,6 +485,7 @@ fn write_u32_le<W: Write>(w: &mut W, v: u32) -> Result<(), String> {
         .map_err(|e| format!("write error: {e}"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_and_write_ebwt(
     text: &[u8],
     parsed: &ParsedRef,
@@ -503,7 +504,7 @@ fn build_and_write_ebwt(
     let line_rate: u32 = 6;
     let lines_per_side: u32 = 2;
     let side_bwt_len: usize = 192;
-    let num_sides = (bwt_len + side_bwt_len - 1) / side_bwt_len;
+    let num_sides = bwt_len.div_ceil(side_bwt_len);
 
     // Build BWT sides (64 bytes each), z_off, fchr, and sampled SA offs
     let mut ebwt_bytes = vec![0u8; num_sides * 64];
@@ -511,21 +512,24 @@ fn build_and_write_ebwt(
     let mut z_off = 0u32;
 
     let step = 1usize << off_rate;
-    let offs_len = (bwt_len + step - 1) / step;
+    let offs_len = bwt_len.div_ceil(step);
     let mut offs = Vec::with_capacity(offs_len);
 
     for side in 0..num_sides {
         let base = side * 64;
-        for c in 0..4 {
+        for (c, &cnt) in counts.iter().enumerate() {
             let o = base + 48 + c * 4;
-            ebwt_bytes[o..o + 4].copy_from_slice(&counts[c].to_le_bytes());
+            ebwt_bytes[o..o + 4].copy_from_slice(&cnt.to_le_bytes());
         }
         let row_start = side * side_bwt_len;
         let row_end = (row_start + side_bwt_len).min(bwt_len);
-        for row in row_start..row_end {
-            let sa_val = sa[row] as usize;
+        let mut pack_byte = 0u8;
+        let mut pack_shift = 0u32;
+        let mut byte_idx = base;
+        for (row, &sa_u32) in sa.iter().enumerate().take(row_end).skip(row_start) {
+            let sa_val = sa_u32 as usize;
             if (row & (step - 1)) == 0 {
-                offs.push(sa_val as u32);
+                offs.push(sa_u32);
             }
             let bwt_c = if sa_val == 0 {
                 z_off = row as u32;
@@ -533,11 +537,20 @@ fn build_and_write_ebwt(
             } else {
                 unsafe { *text.get_unchecked(sa_val - 1) }
             };
-            let j = row - row_start;
             if bwt_c < 4 {
                 counts[bwt_c as usize] += 1;
-                ebwt_bytes[base + (j >> 2)] |= bwt_c << ((j & 3) * 2);
+                pack_byte |= bwt_c << pack_shift;
             }
+            pack_shift += 2;
+            if pack_shift == 8 {
+                ebwt_bytes[byte_idx] = pack_byte;
+                byte_idx += 1;
+                pack_byte = 0;
+                pack_shift = 0;
+            }
+        }
+        if pack_shift != 0 {
+            ebwt_bytes[byte_idx] = pack_byte;
         }
     }
 
@@ -674,6 +687,15 @@ fn build_and_write_ebwt(
     let f2 = File::create(path2).map_err(|e| format!("cannot create {path2}: {e}"))?;
     let mut w2 = BufWriter::with_capacity(1 << 20, f2);
     write_u32_le(&mut w2, 1)?;
+    #[cfg(target_endian = "little")]
+    {
+        let offs_bytes = unsafe {
+            std::slice::from_raw_parts(offs.as_ptr() as *const u8, offs.len() * 4)
+        };
+        w2.write_all(offs_bytes)
+            .map_err(|e| format!("write error: {e}"))?;
+    }
+    #[cfg(not(target_endian = "little"))]
     for &o in &offs {
         write_u32_le(&mut w2, o)?;
     }
@@ -698,9 +720,18 @@ fn write_ref_files(parsed: &ParsedRef, prefix: &str) -> Result<(), String> {
     let p4 = format!("{prefix}.4.bt2");
     let f4 = File::create(&p4).map_err(|e| format!("cannot create {p4}: {e}"))?;
     let mut w4 = BufWriter::with_capacity(1 << 20, f4);
-    let mut packed = vec![0u8; (parsed.joined.len() + 3) / 4];
-    for (i, &b) in parsed.joined.iter().enumerate() {
-        packed[i >> 2] |= b << ((i & 3) * 2);
+    let mut packed = Vec::with_capacity(parsed.joined.len().div_ceil(4));
+    let mut chunks = parsed.joined.chunks_exact(4);
+    for c in &mut chunks {
+        packed.push(c[0] | (c[1] << 2) | (c[2] << 4) | (c[3] << 6));
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut b = 0u8;
+        for (j, &v) in rem.iter().enumerate() {
+            b |= v << (j * 2);
+        }
+        packed.push(b);
     }
     w4.write_all(&packed)
         .map_err(|e| format!("write error: {e}"))?;

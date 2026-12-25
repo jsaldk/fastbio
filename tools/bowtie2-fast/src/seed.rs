@@ -20,6 +20,7 @@ impl SeedHitRange {
 
 /// Interleaved batched exact backward search over `seeds` (up to 32 at a time)
 /// with `_mm_prefetch` hiding L3/DRAM latency AND early-stop when `hi - lo <= 1`.
+#[allow(clippy::too_many_arguments)]
 pub fn search_seeds_batched(
     fm: &FmIndex,
     seq_fw: &[u8],
@@ -162,6 +163,7 @@ pub fn search_seeds_batched(
 }
 
 /// 1-mismatch seed search (`-N 1`) using pigeonhole split.
+#[allow(clippy::too_many_arguments)]
 pub fn search_seeds_1mm(
     fwd: &FmIndex,
     rev: Option<&FmIndex>,

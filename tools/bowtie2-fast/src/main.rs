@@ -79,15 +79,13 @@ fn process_work_item(
             let mut buf = Vec::with_capacity((raw.len() * 5) / 4 + 4096);
             let mut st = AlignStats::default();
             let mut rid = start_read_id;
-            let mut count = 0usize;
-            for (name, seq, qual) in FastqSliceIter::new(&raw) {
+            for (count, (name, seq, qual)) in FastqSliceIter::new(&raw).enumerate() {
                 if count >= max_take {
                     break;
                 }
                 let res = align_se_slices(idx, cfg, rid, seq, qual, sc);
                 format_se_sam(&mut buf, idx, cfg, name, seq, qual, &res, &mut st);
                 rid += 1;
-                count += 1;
             }
             (chunk_id, buf, st)
         }
@@ -585,13 +583,13 @@ fn main() {
     let res = match cmd {
         Command::Version => {
             println!(
-                "bowtie2-fast 0.1.0 (Bowtie 2 version 2.4.2 compatible, SIMD: {})",
+                "bowtie2-fast 0.2.0 (Bowtie 2 version 2.4.2 compatible, SIMD: {})",
                 simd::simd_level_name()
             );
             Ok(())
         }
         Command::Info => {
-            println!("bowtie2-fast 0.1.0");
+            println!("bowtie2-fast 0.2.0");
             println!("simd_level: {}", simd::simd_level_name());
             println!("compatible_upstream: Bowtie 2 v2.4.2");
             Ok(())

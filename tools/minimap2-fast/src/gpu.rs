@@ -483,6 +483,7 @@ impl GpuBackend {
         Ok((offsets, dedup_lens, rid_rev, x, y, w, out_f, out_p))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn chain_dp_batch(
         &self,
         offsets: &[u32],
@@ -536,6 +537,7 @@ impl GpuBackend {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn ksw2_extd2_batch(
         &self,
         q_pool: &[u8],

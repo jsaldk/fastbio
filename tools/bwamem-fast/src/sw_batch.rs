@@ -846,7 +846,7 @@ pub fn align2_batch(jobs: &[Job], mat: &[i8; 25], o_del: i32, e_del: i32, o_ins:
     let mut rt: Vec<Vec<u8>> = Vec::new();
     for (k, j) in jobs.iter().enumerate() {
         let r = &out[k];
-        if (j.xtra & KSW_XSTART) == 0 || ((j.xtra & KSW_XSUBO) != 0 && r.score < (j.xtra & 0xffff)) || r.qe + 1 <= 0 {
+        if (j.xtra & KSW_XSTART) == 0 || ((j.xtra & KSW_XSUBO) != 0 && r.score < (j.xtra & 0xffff)) || r.qe < 0 {
             continue;
         }
         let qe = ((r.qe + 1) as usize).min(j.q.len());

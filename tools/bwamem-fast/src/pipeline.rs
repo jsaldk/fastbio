@@ -12,6 +12,7 @@ unsafe impl<T> Send for SyncPtr<T> {}
 unsafe impl<T> Sync for SyncPtr<T> {}
 impl<T> SyncPtr<T> {
     #[inline]
+    #[allow(clippy::mut_from_ref)]
     unsafe fn at(&self, i: usize) -> &mut T {
         &mut *self.0.add(i)
     }
@@ -169,7 +170,7 @@ impl<'a> Engine<'a> {
                     let _t = crate::prof::Timer::new(8);
                     let lo = c * CH;
                     let hi = (lo + CH).min(np);
-                    let mut pairs: Vec<(u64, [&Read; 2], [Vec<AlnReg>; 2], [Vec<u8>; 2])> = (lo..hi)
+                    let mut pairs: Vec<pair::PairTask<'_>> = (lo..hi)
                         .map(|i| {
                             let s0 = &*sp.at(i << 1);
                             let s1 = &*sp.at(i << 1 | 1);
@@ -202,7 +203,7 @@ impl<'a> Engine<'a> {
     }
 
     /// step 1 of the pipeline (handles smart pairing).
-    pub fn process_batch(&mut self, opt: &MemOpt, n_processed: i64, seqs: &mut Vec<Read>, pes0: Option<&[PeStat; 4]>) {
+    pub fn process_batch(&mut self, opt: &MemOpt, n_processed: i64, seqs: &mut [Read], pes0: Option<&[PeStat; 4]>) {
         if opt.flag & MEM_F_SMARTPE != 0 {
             // bseq_classify
             let n = seqs.len();

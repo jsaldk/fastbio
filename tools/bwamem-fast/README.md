@@ -50,6 +50,14 @@ Only seeding runs on the GPU. Chaining, banded Smith-Waterman extension, pairing
 still run on the CPU, so GPU mode beats CPU mode only when the host CPU is weak. Moving extension
 onto the GPU is the next step toward larger GPU gains.
 
+## What's new in 0.2.0
+
+- Zero compiler and Clippy warnings (`cargo clippy --all-targets -- -D warnings` clean).
+- `bwt::occ4_2` computes same-block occurrence counts incrementally (`count4_range`) instead of recounting from block offset 0.
+- `mem::aln2sam` borrows alignment records and reserves output capacity instead of cloning `cigar`/`md`/`xa` buffers per read; `mem::kputw` uses a stack buffer instead of allocating a `Vec<u8>` per integer; `mem::gen_cigar2` borrows forward-strand queries without copying.
+- CPU is the default (`--device cpu`, 0 MiB VRAM, zero `libcuda` loads); CUDA is opt-in via `--device cuda` / `--device gpu` (or `BWAMEM_FAST_GPU=1`).
+- Verified on a synthetic 10 Mbp multi-contig reference with 200k simulated PE150 read pairs (`-t 16 -K 10000000`, AMD EPYC 7452, CPU mode) vs BWA 0.7.17-r1188: `index` **1.94x** (7.42 s → 3.83 s, byte-identical `.amb .ann .bwt .pac .sa`), single-end **5.95x** (5.24 s → 0.88 s, 153 → 148 MiB RSS, bit-exact), paired-end **4.66x** (7.87 s → 1.69 s, 187 → 179 MiB RSS, bit-exact).
+
 ## Drop-in usage
 
 The command line is the same as `bwa`. Use `wrappers/bwa` as a drop-in `bwa`.
@@ -63,7 +71,7 @@ bwamem-fast mem -t 16 ref.fa reads.fq > out.sam
 bwamem-fast mem -t 16 -R '@RG\tID:s1\tSM:s1' ref.fa r1.fq.gz r2.fq.gz > out.sam
 
 # extra options
-bwamem-fast mem --device auto|cuda|cpu ...   # default auto: GPU if usable, else CPU
+bwamem-fast mem --device cpu|cuda|gpu|auto ...   # default cpu; pass cuda/gpu or BWAMEM_FAST_GPU=1 to opt into GPU
 bwamem-fast --info                           # show CPU SIMD level and GPU/CUDA library found
 CUDA_VISIBLE_DEVICES="" bwamem-fast mem ...  # force the CPU path
 ```

@@ -62,14 +62,14 @@ pub struct WorkerScratch {
 impl WorkerScratch {
     pub fn new(cfg: &AlignConfig) -> Self {
         let mut qual_lut = [cfg.mp_max as u8; 128];
-        for q_ascii in 0..128usize {
+        for (q_ascii, slot) in qual_lut.iter_mut().enumerate() {
             let phred = if cfg.ignore_quals {
                 30i32
             } else {
                 (q_ascii as i32 - 33).clamp(0, 40)
             };
             let pen = cfg.mp_min + ((cfg.mp_max - cfg.mp_min) * phred) / 40;
-            qual_lut[q_ascii] = pen.clamp(0, 127) as u8;
+            *slot = pen.clamp(0, 127) as u8;
         }
         Self {
             qual_lut,
@@ -86,6 +86,57 @@ impl WorkerScratch {
             seed_hits2: Vec::with_capacity(64),
             tb_buf: Vec::with_capacity(512 * 32),
             seen: Vec::with_capacity(64),
+        }
+    }
+
+    #[inline]
+    fn encode_one_strand(
+        qual_lut: &[u8; 128],
+        seq_ascii: &[u8],
+        qual_ascii: &[u8],
+        is_rc: bool,
+        out_seq: &mut Vec<u8>,
+        out_qpen: &mut Vec<u8>,
+    ) {
+        let n = seq_ascii.len();
+        out_seq.clear();
+        out_qpen.clear();
+        out_seq.reserve(n);
+        out_qpen.reserve(n);
+        const FW_LUT: [u8; 256] = {
+            let mut t = [4u8; 256];
+            t[b'A' as usize] = 0;
+            t[b'a' as usize] = 0;
+            t[b'C' as usize] = 1;
+            t[b'c' as usize] = 1;
+            t[b'G' as usize] = 2;
+            t[b'g' as usize] = 2;
+            t[b'T' as usize] = 3;
+            t[b't' as usize] = 3;
+            t
+        };
+        const RC_LUT: [u8; 256] = {
+            let mut t = [4u8; 256];
+            t[b'A' as usize] = 3;
+            t[b'a' as usize] = 3;
+            t[b'C' as usize] = 2;
+            t[b'c' as usize] = 2;
+            t[b'G' as usize] = 1;
+            t[b'g' as usize] = 1;
+            t[b'T' as usize] = 0;
+            t[b't' as usize] = 0;
+            t
+        };
+        if !is_rc {
+            for i in 0..n {
+                out_seq.push(FW_LUT[seq_ascii[i] as usize]);
+                out_qpen.push(qual_lut[(qual_ascii[i] & 0x7F) as usize]);
+            }
+        } else {
+            for i in (0..n).rev() {
+                out_seq.push(RC_LUT[seq_ascii[i] as usize]);
+                out_qpen.push(qual_lut[(qual_ascii[i] & 0x7F) as usize]);
+            }
         }
     }
 
@@ -323,10 +374,10 @@ fn eval_candidate(
         ref_win = &idx.flat_ref[flat_start..flat_start + win_len];
     } else {
         stack_win = vec![5u8; win_len];
-        for j in 0..win_len {
+        for (j, slot) in stack_win.iter_mut().enumerate().take(win_len) {
             let rp = win_start_signed + j as i64;
             if rp >= 0 && (rp as usize) < clen {
-                stack_win[j] = contig[rp as usize];
+                *slot = contig[rp as usize];
             }
         }
         ref_win = &stack_win;
@@ -414,9 +465,10 @@ fn hit_matches_seed_exact(
     if start + seed_len > contig.len() {
         return false;
     }
-    &contig[start..start + seed_len] == &read[seed_off..seed_off + seed_len]
+    contig[start..start + seed_len] == read[seed_off..seed_off + seed_len]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_alignment(
     idx: &Bt2Index,
     cfg: &AlignConfig,
@@ -712,8 +764,7 @@ fn align_single_core(
 
     let mut collapsed_anchor: Option<(bool, usize, usize)> = None;
 
-    for sh_idx in 0..seed_hits.len() {
-        let sh = seed_hits[sh_idx];
+    for &sh in seed_hits.iter() {
         let cnt = sh.count();
         if cnt == 0 {
             continue;
@@ -1049,13 +1100,6 @@ fn rescue_mate_in_window(
     max_ns_mate: usize,
     tb_buf: &mut Vec<u8>,
 ) -> Option<CandHit> {
-    let mlen = mate_fw.len();
-    if mlen < 16 {
-        return None;
-    }
-    let contig = idx.contig_slice(anc.ref_idx);
-    let clen = contig.len();
-
     let mate_is_rc = match cfg.orient {
         MateOrient::Fr | MateOrient::Rf => !anc.is_rc,
         MateOrient::Ff => anc.is_rc,
@@ -1065,6 +1109,12 @@ fn rescue_mate_in_window(
     } else {
         (mate_fw, mate_qpen_fw)
     };
+    let mlen = read.len();
+    if mlen < 16 {
+        return None;
+    }
+    let contig = idx.contig_slice(anc.ref_idx);
+    let clen = contig.len();
 
     let anc_p = anc.ref_pos as i64;
     let anc_e = (anc.ref_pos + anc.ref_consumed) as i64;
@@ -1136,8 +1186,8 @@ fn rescue_mate_in_window(
             continue;
         }
         let nhits = find_16mer_window(hay, needle, &mut hit_pos);
-        for h in 0..nhits {
-            let approx_start = (win_lo as i64 + hit_pos[h] as i64) - poff as i64;
+        for &hp in hit_pos.iter().take(nhits) {
+            let approx_start = (win_lo as i64 + hp as i64) - poff as i64;
             if tried[..n_tried]
                 .iter()
                 .any(|&t| (t - approx_start).abs() <= dpad_i64.max(8))
@@ -1182,6 +1232,7 @@ fn rescue_mate_in_window(
     best
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn align_pe_slices(
     idx: &Bt2Index,
     cfg: &AlignConfig,
@@ -1201,18 +1252,9 @@ pub fn align_pe_slices(
         &mut sc.fw_qpen,
         &mut sc.rc_qpen,
     );
-    WorkerScratch::encode_read(
-        &sc.qual_lut,
-        seq2,
-        qual2,
-        &mut sc.fw_seq2,
-        &mut sc.rc_seq2,
-        &mut sc.fw_qpen2,
-        &mut sc.rc_qpen2,
-    );
 
     let len1 = sc.fw_seq.len();
-    let len2 = sc.fw_seq2.len();
+    let len2 = seq2.len();
     let min1 = cfg.score_min.eval_i32_trunc(len1);
     let min2 = cfg.score_min.eval_i32_trunc(len2);
     let max_ns1 = cfg.n_ceil.eval_usize_floor(len1, 0);
@@ -1221,7 +1263,7 @@ pub fn align_pe_slices(
     let perf2 = if cfg.local { (len2 as i32) * cfg.ma } else { 0 };
 
     // Step 1: Align Mate 1 (uses 3-anchor fast-path automatically!)
-    let cands1 = align_single_core(
+    let mut cands1 = align_single_core(
         idx,
         cfg,
         &sc.fw_seq,
@@ -1237,9 +1279,35 @@ pub fn align_pe_slices(
     );
 
     // FAST PATH: Mate 1 is unique AND Mate 2 rescues cleanly in the L1-cached concordant window!
+    // Only encode the single expected strand of Mate 2 unless rescue misses.
     let clean1 = if cfg.local { perf1 - 18 } else { -18 };
     let clean2 = if cfg.local { perf2 - 18 } else { -18 };
-    if cands1.len() == 1 && cands1[0].score >= clean1 {
+    let mut encoded_m2_strand: Option<bool> = None;
+    if cands1.len() == 1 && cands1[0].score >= clean1 && len2 >= 16 {
+        let mate_is_rc = match cfg.orient {
+            MateOrient::Fr | MateOrient::Rf => !cands1[0].is_rc,
+            MateOrient::Ff => cands1[0].is_rc,
+        };
+        if mate_is_rc {
+            WorkerScratch::encode_one_strand(
+                &sc.qual_lut,
+                seq2,
+                qual2,
+                true,
+                &mut sc.rc_seq2,
+                &mut sc.rc_qpen2,
+            );
+        } else {
+            WorkerScratch::encode_one_strand(
+                &sc.qual_lut,
+                seq2,
+                qual2,
+                false,
+                &mut sc.fw_seq2,
+                &mut sc.fw_qpen2,
+            );
+        }
+        encoded_m2_strand = Some(mate_is_rc);
         if let Some(m2) = rescue_mate_in_window(
             idx,
             cfg,
@@ -1254,8 +1322,9 @@ pub fn align_pe_slices(
             &mut sc.tb_buf,
         ) {
             if m2.score >= clean2 {
+                let c1 = cands1.swap_remove(0);
                 let mapq = calc_mapq_pe(
-                    cands1[0].score + m2.score,
+                    c1.score + m2.score,
                     None,
                     min1 + min2,
                     perf1 + perf2,
@@ -1263,7 +1332,7 @@ pub fn align_pe_slices(
                 );
                 let mut a1 = finalize_alignment(
                     idx, cfg, &sc.fw_seq, &sc.fw_qpen, &sc.rc_seq, &sc.rc_qpen,
-                    cands1[0].clone(), None, min1, perf1, max_ns1, &mut sc.tb_buf,
+                    c1, None, min1, perf1, max_ns1, &mut sc.tb_buf,
                 );
                 let mut a2 = finalize_alignment(
                     idx, cfg, &sc.fw_seq2, &sc.fw_qpen2, &sc.rc_seq2, &sc.rc_qpen2,
@@ -1282,6 +1351,35 @@ pub fn align_pe_slices(
                 };
             }
         }
+    }
+
+    // General path: finish encoding Mate 2 (only the missing strand if already half-encoded)
+    match encoded_m2_strand {
+        Some(true) => WorkerScratch::encode_one_strand(
+            &sc.qual_lut,
+            seq2,
+            qual2,
+            false,
+            &mut sc.fw_seq2,
+            &mut sc.fw_qpen2,
+        ),
+        Some(false) => WorkerScratch::encode_one_strand(
+            &sc.qual_lut,
+            seq2,
+            qual2,
+            true,
+            &mut sc.rc_seq2,
+            &mut sc.rc_qpen2,
+        ),
+        None => WorkerScratch::encode_read(
+            &sc.qual_lut,
+            seq2,
+            qual2,
+            &mut sc.fw_seq2,
+            &mut sc.rc_seq2,
+            &mut sc.fw_qpen2,
+            &mut sc.rc_qpen2,
+        ),
     }
 
     // General path: also seed Mate 2

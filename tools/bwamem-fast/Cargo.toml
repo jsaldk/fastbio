@@ -1,6 +1,6 @@
 [package]
 name = "bwamem-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Native Rust + SIMD + CUDA drop-in reimplementation of BWA-MEM 0.7.17 (index + mem)"

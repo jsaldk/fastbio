@@ -728,29 +728,7 @@ pub struct GenCigar {
 
 #[inline]
 fn kputw(v: i64, s: &mut Vec<u8>) {
-    let mut buf = itoa_buf(v);
-    s.append(&mut buf);
-}
-
-fn itoa_buf(v: i64) -> Vec<u8> {
-    let mut b = [0u8; 24];
-    let neg = v < 0;
-    let mut u = if neg { (v as i128).unsigned_abs() as u128 } else { v as u128 };
-    let mut i = b.len();
-    if u == 0 {
-        i -= 1;
-        b[i] = b'0';
-    }
-    while u > 0 {
-        i -= 1;
-        b[i] = b'0' + (u % 10) as u8;
-        u /= 10;
-    }
-    if neg {
-        i -= 1;
-        b[i] = b'-';
-    }
-    b[i..].to_vec()
+    put_int(s, v);
 }
 
 #[inline]
@@ -798,11 +776,15 @@ pub fn gen_cigar2(
         aux.tmp = rseq;
         return Some(GenCigar { cigar: vec![], score: 0, nm: -1, md: vec![] });
     }
-    let mut query = query_in.to_vec();
-    if rb >= l_pac {
-        query.reverse();
+    let mut q_rev: Vec<u8>;
+    let query: &[u8] = if rb >= l_pac {
+        q_rev = query_in.to_vec();
+        q_rev.reverse();
         rseq.reverse();
-    }
+        &q_rev
+    } else {
+        query_in
+    };
     let mut cigar: Vec<u32> = Vec::new();
     let score;
     if l_query as i64 == re - rb && w_ == 0 {
@@ -822,7 +804,7 @@ pub fn gen_cigar2(
         w = w.min(w_);
         let min_w = (rlen as i32 - l_query).abs() + 3;
         w = w.max(min_w);
-        score = ksw::global2(&mut aux.ksw, &query, &rseq, mat, opt.o_del, opt.e_del, opt.o_ins, opt.e_ins, w, &mut cigar);
+        score = ksw::global2(&mut aux.ksw, query, &rseq, mat, opt.o_del, opt.e_del, opt.o_ins, opt.e_ins, w, &mut cigar);
         if !want_cigar {
             cigar.clear();
         }
@@ -833,9 +815,9 @@ pub fn gen_cigar2(
         let int2base: &[u8; 5] = if rb < l_pac { b"ACGTN" } else { b"TGCAN" };
         let (mut x, mut y, mut u, mut n_mm, mut n_gap) = (0usize, 0usize, 0i64, 0, 0);
         let nc = cigar.len();
-        for k in 0..nc {
-            let op = cigar[k] & 0xf;
-            let len = (cigar[k] >> 4) as usize;
+        for (k, &ck) in cigar.iter().enumerate() {
+            let op = ck & 0xf;
+            let len = (ck >> 4) as usize;
             if op == 0 {
                 for i in 0..len {
                     if query[x + i] != rseq[y + i] {
@@ -1109,12 +1091,7 @@ pub fn approx_mapq_se(opt: &MemOpt, a: &AlnReg) -> i32 {
     if a.sub_n > 0 {
         mapq -= (4.343 * ((a.sub_n + 1) as f64).ln() + 0.499) as i32;
     }
-    if mapq > 60 {
-        mapq = 60;
-    }
-    if mapq < 0 {
-        mapq = 0;
-    }
+    mapq = mapq.clamp(0, 60);
     (mapq as f64 * (1.0 - a.frac_rep as f64) + 0.499) as i32
 }
 
@@ -1312,80 +1289,84 @@ fn add_cigar(opt: &MemOpt, p: &Aln, n_cigar: usize, s: &mut Vec<u8>, which: usiz
 pub fn aln2sam(ctx: &Ctx, out: &mut Vec<u8>, r: &Read, list: &[Aln], which: usize, m_: Option<&Aln>) {
     let opt = ctx.opt;
     let bns = ctx.bns;
-    let mut p = list[which].clone();
+    let p = &list[which];
+    let mut p_flag = p.flag;
+    let mut p_rid = p.rid;
+    let mut p_pos = p.pos;
+    let mut p_is_rev = p.is_rev;
     let mut p_ncig = p.cigar.len();
-    let mut m: Option<Aln> = m_.cloned();
-    let mut m_ncig = m.as_ref().map(|x| x.cigar.len()).unwrap_or(0);
-    p.flag |= if m.is_some() { 0x1 } else { 0 };
-    p.flag |= if p.rid < 0 { 0x4 } else { 0 };
-    p.flag |= if m.as_ref().map(|x| x.rid < 0).unwrap_or(false) { 0x8 } else { 0 };
-    if p.rid < 0 {
-        if let Some(mm) = m.as_ref() {
+    let m = m_;
+    let mut m_rid = m.map(|x| x.rid).unwrap_or(-1);
+    let mut m_pos = m.map(|x| x.pos).unwrap_or(0);
+    let mut m_is_rev = m.map(|x| x.is_rev).unwrap_or(false);
+    let mut m_ncig = m.map(|x| x.cigar.len()).unwrap_or(0);
+    p_flag |= if m.is_some() { 0x1 } else { 0 };
+    p_flag |= if p_rid < 0 { 0x4 } else { 0 };
+    p_flag |= if m.map(|x| x.rid < 0).unwrap_or(false) { 0x8 } else { 0 };
+    if p_rid < 0 {
+        if let Some(mm) = m {
             if mm.rid >= 0 {
-                p.rid = mm.rid;
-                p.pos = mm.pos;
-                p.is_rev = mm.is_rev;
+                p_rid = mm.rid;
+                p_pos = mm.pos;
+                p_is_rev = mm.is_rev;
                 p_ncig = 0;
             }
         }
     }
-    if let Some(mm) = m.as_mut() {
-        if mm.rid < 0 && p.rid >= 0 {
-            mm.rid = p.rid;
-            mm.pos = p.pos;
-            mm.is_rev = p.is_rev;
-            m_ncig = 0;
-        }
+    if m.is_some() && m_rid < 0 && p_rid >= 0 {
+        m_rid = p_rid;
+        m_pos = p_pos;
+        m_is_rev = p_is_rev;
+        m_ncig = 0;
     }
-    p.flag |= if p.is_rev { 0x10 } else { 0 };
-    p.flag |= if m.as_ref().map(|x| x.is_rev).unwrap_or(false) { 0x20 } else { 0 };
+    p_flag |= if p_is_rev { 0x10 } else { 0 };
+    p_flag |= if m.is_some() && m_is_rev { 0x20 } else { 0 };
 
     out.extend_from_slice(&r.name);
     out.push(b'\t');
-    put_int(out, ((p.flag & 0xffff) | if p.flag & 0x10000 != 0 { 0x100 } else { 0 }) as i64);
+    put_int(out, ((p_flag & 0xffff) | if p_flag & 0x10000 != 0 { 0x100 } else { 0 }) as i64);
     out.push(b'\t');
-    if p.rid >= 0 {
-        out.extend_from_slice(bns.anns[p.rid as usize].name.as_bytes());
+    if p_rid >= 0 {
+        out.extend_from_slice(bns.anns[p_rid as usize].name.as_bytes());
         out.push(b'\t');
-        put_int(out, p.pos + 1);
+        put_int(out, p_pos + 1);
         out.push(b'\t');
         put_int(out, p.mapq as i64);
         out.push(b'\t');
-        add_cigar(opt, &p, p_ncig, out, which);
+        add_cigar(opt, p, p_ncig, out, which);
     } else {
         out.extend_from_slice(b"*\t0\t0\t*");
     }
     out.push(b'\t');
-    match m.as_ref() {
-        Some(mm) if mm.rid >= 0 => {
-            if p.rid == mm.rid {
-                out.push(b'=');
-            } else {
-                out.extend_from_slice(bns.anns[mm.rid as usize].name.as_bytes());
-            }
-            out.push(b'\t');
-            put_int(out, mm.pos + 1);
-            out.push(b'\t');
-            if p.rid == mm.rid {
-                let p0 = p.pos + if p.is_rev { get_rlen(&p.cigar[..p_ncig]) - 1 } else { 0 };
-                let p1 = mm.pos + if mm.is_rev { get_rlen(&mm.cigar[..m_ncig]) - 1 } else { 0 };
-                if m_ncig == 0 || p_ncig == 0 {
-                    out.push(b'0');
-                } else {
-                    let d = if p0 > p1 { 1 } else if p0 < p1 { -1 } else { 0 };
-                    put_int(out, -(p0 - p1 + d));
-                }
-            } else {
-                out.push(b'0');
-            }
+    if let Some(mm) = m.filter(|_| m_rid >= 0) {
+        if p_rid == m_rid {
+            out.push(b'=');
+        } else {
+            out.extend_from_slice(bns.anns[m_rid as usize].name.as_bytes());
         }
-        _ => out.extend_from_slice(b"*\t0\t0"),
+        out.push(b'\t');
+        put_int(out, m_pos + 1);
+        out.push(b'\t');
+        if p_rid == m_rid {
+            let p0 = p_pos + if p_is_rev { get_rlen(&p.cigar[..p_ncig]) - 1 } else { 0 };
+            let p1 = m_pos + if m_is_rev { get_rlen(&mm.cigar[..m_ncig]) - 1 } else { 0 };
+            if m_ncig == 0 || p_ncig == 0 {
+                out.push(b'0');
+            } else {
+                let d = if p0 > p1 { 1 } else if p0 < p1 { -1 } else { 0 };
+                put_int(out, -(p0 - p1 + d));
+            }
+        } else {
+            out.push(b'0');
+        }
+    } else {
+        out.extend_from_slice(b"*\t0\t0");
     }
     out.push(b'\t');
     let l_seq = r.seq.len();
-    if p.flag & 0x100 != 0 {
+    if p_flag & 0x100 != 0 {
         out.extend_from_slice(b"*\t*");
-    } else if !p.is_rev {
+    } else if !p_is_rev {
         let (mut qb, mut qe) = (0usize, l_seq);
         if p_ncig > 0 && which != 0 && opt.flag & MEM_F_SOFTCLIP == 0 && !p.is_alt {
             let c0 = p.cigar[0];
@@ -1398,6 +1379,7 @@ pub fn aln2sam(ctx: &Ctx, out: &mut Vec<u8>, r: &Read, list: &[Aln], which: usiz
             }
         }
         const FWD: &[u8; 6] = b"ACGTN\0";
+        out.reserve(qe - qb + 1 + r.qual.as_ref().map(|q| q.len()).unwrap_or(1));
         for &c in &r.seq[qb..qe] {
             out.push(FWD[(c as usize).min(5)]);
         }
@@ -1419,6 +1401,7 @@ pub fn aln2sam(ctx: &Ctx, out: &mut Vec<u8>, r: &Read, list: &[Aln], which: usiz
             }
         }
         const REV: &[u8; 6] = b"TGCAN\0";
+        out.reserve(qe - qb + 1 + r.qual.as_ref().map(|q| q.len()).unwrap_or(1));
         for &c in r.seq[qb..qe].iter().rev() {
             out.push(REV[(c as usize).min(5)]);
         }
@@ -1434,7 +1417,7 @@ pub fn aln2sam(ctx: &Ctx, out: &mut Vec<u8>, r: &Read, list: &[Aln], which: usiz
         out.extend_from_slice(b"\tMD:Z:");
         out.extend_from_slice(&p.md);
     }
-    if let Some(mm) = m.as_ref() {
+    if let Some(mm) = m {
         if m_ncig > 0 {
             out.extend_from_slice(b"\tMC:Z:");
             add_cigar(opt, mm, m_ncig, out, which);
@@ -1452,7 +1435,7 @@ pub fn aln2sam(ctx: &Ctx, out: &mut Vec<u8>, r: &Read, list: &[Aln], which: usiz
         out.extend_from_slice(b"\tRG:Z:");
         out.extend_from_slice(ctx.rg_id);
     }
-    if p.flag & 0x100 == 0 {
+    if p_flag & 0x100 == 0 {
         let n = list.len();
         let mut i = 0;
         while i < n {
@@ -1496,9 +1479,9 @@ pub fn aln2sam(ctx: &Ctx, out: &mut Vec<u8>, r: &Read, list: &[Aln], which: usiz
         out.push(b'\t');
         out.extend_from_slice(c);
     }
-    if opt.flag & MEM_F_REF_HDR != 0 && p.rid >= 0 && !bns.anns[p.rid as usize].anno.is_empty() {
+    if opt.flag & MEM_F_REF_HDR != 0 && p_rid >= 0 && !bns.anns[p_rid as usize].anno.is_empty() {
         out.extend_from_slice(b"\tXR:Z:");
-        for &b in bns.anns[p.rid as usize].anno.as_bytes() {
+        for &b in bns.anns[p_rid as usize].anno.as_bytes() {
             out.push(if b == b'\t' { b' ' } else { b });
         }
     }
@@ -1679,7 +1662,7 @@ fn align1_after_smem(ctx: &Ctx, seq: &[u8], mem: &[Intv], sa_pre: Option<&[u64]>
 
 #[allow(dead_code)]
 fn _unused() {
-    let _ = itoa_buf(0);
+    let _ = kputw;
     let mut v = vec![];
     kputw(0, &mut v);
 }

@@ -395,10 +395,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-2-5-2-7x.svg" alt="2.5-2.7x"><br><sub>24 thr vs <code>bwa mem</code> 0.7.17 · AVX2 / AVX-512BW</sub></td>
-      <td><sub>30.0s → <b>12.1s</b> (500k PE pairs, GRCh38, 24 thr)</sub></td>
-      <td><sub>6.26G → <b>6.59G</b> RAM (0 VRAM)</sub></td>
-      <td><sub>100% byte-identical SAM (SE + PE)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-2-5-2-7x.svg" alt="2.5-2.7x"><br><sub>5.95× SE · 4.66× PE (16t, 10Mb) · 1.94× <code>index</code> · CPU default · v0.2.0</sub></td>
+      <td><sub>5.24s → <b>0.88s</b> (SE) · 7.87s → <b>1.69s</b> (PE)</sub></td>
+      <td><sub>153M → <b>148M</b> SE · 187M → <b>179M</b> PE (0 VRAM)</sub></td>
+      <td><sub>100% byte-identical SAM + 5/5 index files</sub></td>
     </tr>
     <tr>
       <td rowspan="2"><b><a href="tools/fpocket-fast/README.md">fpocket-fast</a></b><br><sub>fpocket 4.0 · <a href="https://github.com/Discngine/fpocket">Code</a> · <a href="https://doi.org/10.1186/1471-2105-10-168">Paper</a></sub></td>
@@ -488,10 +488,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><b><a href="tools/bowtie2-fast/README.md">bowtie2-fast</a></b><br><sub>Bowtie 2 v2.4.2 · <a href="https://github.com/BenLangmead/bowtie2">Code</a> · <a href="https://doi.org/10.1038/nmeth.1923">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-5-4-11-3x.svg" alt="5.4-11.3x"><br><sub>11.3× PE 1t · 9.8× PE 16t · 8.2× <code>--local</code> · 8.0× build</sub></td>
-      <td><sub>50.6s → <b>4.48s</b> (200k PE, 1t) · 4.94s → <b>0.50s</b> (16t)</sub></td>
-      <td><sub>137M → <b>60M</b> RAM (−56%, 0 VRAM)</sub></td>
-      <td><sub>99.99–100% parity · 100% std <code>.bt2</code> interop</sub></td>
+      <td><img height="20" src="assets/badges/cpu-5-4-11-3x.svg" alt="5.4-11.3x"><br><sub>6.53× <code>build</code> (2.43× v0.1) · 6.09× PE 1t · 4.05× SE 1t · v0.2.0</sub></td>
+      <td><sub>2.18s → <b>0.33s</b> (<code>build</code> 16t) · 45.9s → <b>7.53s</b> (PE 1t)</sub></td>
+      <td><sub>143M → <b>57M</b> PE (0 VRAM)</sub></td>
+      <td><sub>99.97–100% map% · bit-exact vs v0.1.0</sub></td>
     </tr>
     <tr>
       <td><b><a href="tools/mcl-fast/README.md">mcl-fast</a></b><br><sub>MCL 14-137 · <a href="https://micans.org/mcl/">Code</a> · <a href="https://doi.org/10.1137/040608635">Paper</a></sub></td>
@@ -749,10 +749,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/minimap2-fast/README.md">minimap2-fast</a></b><br><sub>minimap2 2.17 · <a href="https://github.com/lh3/minimap2">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/bty191">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-1-1-2-0x.svg" alt="1.1-2.0x"><br><sub>1.95× <code>asm5</code> · 1.86× <code>map-hifi</code> · 1.46× <code>map-ont</code> · beats stock all 7 presets (16t, default CPU)</sub></td>
-      <td><sub>1.10s → <b>0.59s</b> (HiFi) · 1.84s → <b>1.26s</b> (ONT)</sub></td>
-      <td><sub>99–596M RAM (674 KB bin, 0 VRAM)</sub></td>
-      <td><sub>100.00% map+strand · 1t=16t exact</sub></td>
+      <td><img height="20" src="assets/badges/cpu-1-1-2-0x.svg" alt="1.1-2.0x"><br><sub>1.86× <code>asm5</code> · 1.76× <code>ont</code> PAF · 1.31× <code>ont -c</code> · 1.02× <code>sr</code> PE · v0.2.0</sub></td>
+      <td><sub>0.81s → <b>0.46s</b> (ONT PAF) · 2.24s → <b>1.73s</b> (<code>sr</code>)</sub></td>
+      <td><sub>620M → <b>259M</b> ONT <code>-c</code> (−58%, 0 VRAM)</sub></td>
+      <td><sub>97.5–98.5% / 100% strand · bit-exact vs v0.1</sub></td>
     </tr>
     <tr>
       <td><sub>🟠 <b>GPU</b></sub></td>

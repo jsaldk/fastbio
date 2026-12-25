@@ -163,6 +163,7 @@ impl MinimizerIndex {
         Self::build_from_encoded(contigs, ref_seq, k, w, hpc, occ_frac, max_occ_override, n_threads)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_from_encoded(
         contigs: Vec<ContigMeta>,
         ref_seq: Vec<u8>,
@@ -217,33 +218,55 @@ impl MinimizerIndex {
             }
         }
 
-        // 256 radix buckets protected by per-bucket mutexes (low contention: collected per task)
+        // 256 radix buckets protected by per-bucket mutexes. Each worker thread reuses
+        // its own local bucket vectors and flushes once when finished (zero per-task allocs!).
         let buckets: Vec<Mutex<Vec<(u64, u64)>>> =
             (0..256).map(|_| Mutex::new(Vec::new())).collect();
+        let next_task = std::sync::atomic::AtomicUsize::new(0);
+        let t_workers = n_threads.max(1).min(tasks.len().max(1));
 
-        par_for(tasks.len(), 1, n_threads, |ti| {
-            let t = &tasks[ti];
-            let m = &contigs[t.rid as usize];
-            let slice =
-                &ref_seq[m.seq_off as usize + t.start..m.seq_off as usize + t.end];
-            let mut mins: Vec<Minimizer> = Vec::new();
-            sketch_nt4(slice, k, w, hpc, &mut mins);
+        std::thread::scope(|s| {
+            for _ in 0..t_workers {
+                let next_ref = &next_task;
+                let tasks_ref = &tasks;
+                let contigs_ref = &contigs;
+                let ref_seq_ref = &ref_seq;
+                let buckets_ref = &buckets;
+                s.spawn(move || {
+                    let mut mins: Vec<Minimizer> = Vec::new();
+                    let mut local: Vec<Vec<(u64, u64)>> = (0..256).map(|_| Vec::new()).collect();
+                    loop {
+                        let ti = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if ti >= tasks_ref.len() {
+                            break;
+                        }
+                        let t = &tasks_ref[ti];
+                        let m = &contigs_ref[t.rid as usize];
+                        let slice =
+                            &ref_seq_ref[m.seq_off as usize + t.start..m.seq_off as usize + t.end];
+                        sketch_nt4(slice, k, w, hpc, &mut mins);
 
-            let mut local: Vec<Vec<(u64, u64)>> = (0..256).map(|_| Vec::new()).collect();
-            for mn in mins {
-                let abs_pos = t.start + mn.pos as usize;
-                if t.keep_from > 0 && abs_pos < t.keep_from {
-                    continue;
-                }
-                let val = Self::pack_val(t.rid, abs_pos as u32, mn.strand);
-                let b = (mn.hash & 255) as usize;
-                local[b].push((mn.hash, val));
-            }
-            for b in 0..256 {
-                if !local[b].is_empty() {
-                    let mut g = buckets[b].lock().unwrap();
-                    g.extend_from_slice(&local[b]);
-                }
+                        for mn in mins.iter() {
+                            let abs_pos = t.start + mn.pos as usize;
+                            if t.keep_from > 0 && abs_pos < t.keep_from {
+                                continue;
+                            }
+                            let val = Self::pack_val(t.rid, abs_pos as u32, mn.strand);
+                            let b = (mn.hash & 255) as usize;
+                            local[b].push((mn.hash, val));
+                        }
+                    }
+                    for (b, lv) in local.iter_mut().enumerate() {
+                        if !lv.is_empty() {
+                            let mut g = buckets_ref[b].lock().unwrap();
+                            if g.is_empty() {
+                                std::mem::swap(&mut *g, lv);
+                            } else {
+                                g.extend_from_slice(lv);
+                            }
+                        }
+                    }
+                });
             }
         });
 
@@ -275,9 +298,16 @@ impl MinimizerIndex {
             *bucket_freqs[b].lock().unwrap() = freqs;
         });
 
+        let mut total_pos_est = 0usize;
         let mut all_freqs: Vec<u32> = Vec::new();
         for bf in bucket_freqs {
-            all_freqs.extend_from_slice(&bf.into_inner().unwrap());
+            let f = bf.into_inner().unwrap();
+            for &c in &f {
+                if c > 1 {
+                    total_pos_est += c as usize;
+                }
+            }
+            all_freqs.extend_from_slice(&f);
         }
         let n_distinct = all_freqs.len();
 
@@ -293,6 +323,7 @@ impl MinimizerIndex {
             // Floor at 50 to avoid filtering valid low-copy repeats on small genomes
             all_freqs[idx].max(50)
         };
+        drop(all_freqs);
 
         // Allocate flat open-addressing hash table (load factor <= 0.5 for fast probing)
         let mut cap = 1024usize;
@@ -302,10 +333,9 @@ impl MinimizerIndex {
         let ht_mask = cap - 1;
         let mut ht_keys = vec![u64::MAX; cap];
         let mut ht_vals = vec![0u64; cap];
-        let mut positions: Vec<u64> = Vec::new();
+        let mut positions: Vec<u64> = Vec::with_capacity(total_pos_est.min(bucket_vecs.iter().map(|v| v.len()).sum::<usize>()));
 
-        for b in 0..256 {
-            let v = &bucket_vecs[b];
+        for v in &mut bucket_vecs {
             let mut i = 0;
             while i < v.len() {
                 let h = v[i].0;
@@ -332,6 +362,8 @@ impl MinimizerIndex {
                 }
                 i = j;
             }
+            // Free bucket memory as soon as it is inserted into the table.
+            *v = Vec::new();
         }
 
         Self {

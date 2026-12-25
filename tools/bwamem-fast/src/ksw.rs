@@ -338,7 +338,7 @@ fn qinit(size: usize, query: &[u8], mat: &[i8; 25]) -> Kswq {
     let qlen = query.len();
     let size = if size > 1 { 2 } else { 1 };
     let p = 8 * (3 - size);
-    let slen = (qlen + p - 1) / p;
+    let slen = qlen.div_ceil(p);
     let zero = unsafe { _mm_setzero_si128() };
     let mut q = Kswq {
         qlen,
@@ -354,12 +354,12 @@ fn qinit(size: usize, query: &[u8], mat: &[i8; 25]) -> Kswq {
     };
     let mut shift: u8 = 127;
     let mut mdiff: u8 = 0;
-    for a in 0..m * m {
-        if mat[a] < shift as i8 {
-            shift = mat[a] as u8;
+    for &ma in &mat[..m * m] {
+        if ma < shift as i8 {
+            shift = ma as u8;
         }
-        if mat[a] > mdiff as i8 {
-            mdiff = mat[a] as u8;
+        if ma > mdiff as i8 {
+            mdiff = ma as u8;
         }
     }
     q.max = mdiff;
@@ -434,11 +434,10 @@ unsafe fn ksw_u8(q: &mut Kswq, target: &[u8], o_del: i32, e_del: i32, o_ins: i32
     let mut h0p: *mut __m128i = q.h0.as_mut_ptr();
     let mut h1p: *mut __m128i = q.h1.as_mut_ptr();
     let ep = q.e.as_mut_ptr();
-    let tlen = target.len();
-    for i in 0..tlen {
+    for (i, &ti) in target.iter().enumerate() {
         let mut f = zero;
         let mut max = zero;
-        let s = q.qp.as_ptr().add(target[i] as usize * slen);
+        let s = q.qp.as_ptr().add(ti as usize * slen);
         let mut h = *h0p.add(slen - 1);
         h = _mm_slli_si128(h, 1);
         for j in 0..slen {
@@ -499,8 +498,8 @@ unsafe fn ksw_u8(q: &mut Kswq, target: &[u8], o_del: i32, e_del: i32, o_ins: i32
         let mut max = -1i32;
         let qlen = slen * 16;
         let t = std::slice::from_raw_parts(q.hmax.as_ptr() as *const u8, qlen);
-        for i in 0..qlen {
-            let v = t[i] as i32;
+        for (i, &tv) in t.iter().enumerate() {
+            let v = tv as i32;
             if v > max {
                 max = v;
                 r.qe = (i / 16 + i % 16 * slen) as i32;
@@ -549,11 +548,10 @@ unsafe fn ksw_i16(q: &mut Kswq, target: &[u8], o_del: i32, e_del: i32, o_ins: i3
     let mut h0p: *mut __m128i = q.h0.as_mut_ptr();
     let mut h1p: *mut __m128i = q.h1.as_mut_ptr();
     let ep = q.e.as_mut_ptr();
-    let tlen = target.len();
-    for i in 0..tlen {
+    for (i, &ti) in target.iter().enumerate() {
         let mut f = zero;
         let mut max = zero;
-        let s = q.qp.as_ptr().add(target[i] as usize * slen);
+        let s = q.qp.as_ptr().add(ti as usize * slen);
         let mut h = *h0p.add(slen - 1);
         h = _mm_slli_si128(h, 2);
         for j in 0..slen {
@@ -613,8 +611,8 @@ unsafe fn ksw_i16(q: &mut Kswq, target: &[u8], o_del: i32, e_del: i32, o_ins: i3
         let qlen = slen * 8;
         let t = std::slice::from_raw_parts(q.hmax.as_ptr() as *const u16, qlen);
         r.qe = -1;
-        for i in 0..qlen {
-            let v = t[i] as i32;
+        for (i, &tv) in t.iter().enumerate() {
+            let v = tv as i32;
             if v > max {
                 max = v;
                 r.qe = (i / 8 + i % 8 * slen) as i32;
@@ -710,7 +708,7 @@ fn align2_with(pass: PassFn, query: &[u8], target: &[u8], mat: &[i8; 25], o_del:
     if (xtra & KSW_XSTART) == 0 || ((xtra & KSW_XSUBO) != 0 && r.score < (xtra & 0xffff)) {
         return r;
     }
-    if r.qe + 1 <= 0 {
+    if r.qe < 0 {
         return r;
     }
     // reverse query[0..=qe] and target[0..=te]
@@ -1212,6 +1210,7 @@ mod simd_tests {
     }
 
     fn pass_with(l: Simd) -> PassFn {
+        #[allow(clippy::too_many_arguments)]
         fn p2(size: usize, q: &[u8], t: &[u8], m: &[i8; 25], a: i32, b: i32, c: i32, d: i32, x: i32) -> KswR {
             let nlen = q.len().div_ceil(if size == 1 { 16 } else { 8 }) * if size == 1 { 16 } else { 8 };
             let mut v = Vec::new();
@@ -1223,6 +1222,7 @@ mod simd_tests {
                 }
             }
         }
+        #[allow(clippy::too_many_arguments)]
         fn p5(size: usize, q: &[u8], t: &[u8], m: &[i8; 25], a: i32, b: i32, c: i32, d: i32, x: i32) -> KswR {
             let nlen = q.len().div_ceil(if size == 1 { 16 } else { 8 }) * if size == 1 { 16 } else { 8 };
             let mut v = Vec::new();

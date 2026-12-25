@@ -247,8 +247,8 @@ fn matesw(ctx: &Ctx, pes: &[PeStat; 4], a: &AlnReg, ms: &[u8], ma: &mut Vec<AlnR
     let mut rid: i32 = i32::MIN; // uninitialised upstream; never equal to a real rid before first fetch
     let mut rev: Vec<u8> = Vec::new();
     let mut refseq = std::mem::take(&mut aux.rseq);
-    for r in 0..4 {
-        if skip[r] {
+    for (r, &sk) in skip.iter().enumerate() {
+        if sk {
             continue;
         }
         let is_rev = (r >> 1) != (r & 1);
@@ -312,9 +312,8 @@ fn mem_pair(ctx: &Ctx, pes: &[PeStat; 4], a: &[Vec<AlnReg>; 2], id: u64, n_pri: 
     let opt = ctx.opt;
     let l_pac = ctx.bns.l_pac;
     let mut v: Vec<(u64, u64)> = Vec::new();
-    for r in 0..2 {
-        for i in 0..n_pri[r] {
-            let e = &a[r][i];
+    for (r, ar) in a.iter().enumerate() {
+        for (i, e) in ar.iter().enumerate().take(n_pri[r]) {
             let mut x = if e.rb < l_pac { e.rb } else { (l_pac << 1) - 1 - e.rb } as u64;
             x = (e.rid as u64) << 32 | (x.wrapping_sub(ctx.bns.anns[e.rid as usize].offset as u64));
             let y = (e.score as u64) << 32 | ((i as u64) << 2) | (((e.rb >= l_pac) as u64) << 1) | r as u64;
@@ -326,13 +325,13 @@ fn mem_pair(ctx: &Ctx, pes: &[PeStat; 4], a: &[Vec<AlnReg>; 2], id: u64, n_pri: 
     let mut u: Vec<(u64, u64)> = Vec::new();
     let idi = id as i32;
     let idsh = (idi.wrapping_shl(8)) as i64 as u64;
-    for i in 0..v.len() {
+    for (i, &(vi0, vi1)) in v.iter().enumerate() {
         for r in 0..2u64 {
-            let dir = (r << 1 | (v[i].1 >> 1 & 1)) as usize;
+            let dir = (r << 1 | (vi1 >> 1 & 1)) as usize;
             if pes[dir].failed {
                 continue;
             }
-            let which = (r << 1 | ((v[i].1 & 1) ^ 1)) as usize;
+            let which = (r << 1 | ((vi1 & 1) ^ 1)) as usize;
             if y[which] < 0 {
                 continue;
             }
@@ -343,7 +342,7 @@ fn mem_pair(ctx: &Ctx, pes: &[PeStat; 4], a: &[Vec<AlnReg>; 2], id: u64, n_pri: 
                     k -= 1;
                     continue;
                 }
-                let dist = v[i].0 as i64 - v[ku].0 as i64;
+                let dist = vi0 as i64 - v[ku].0 as i64;
                 if dist > pes[dir].high as i64 {
                     break;
                 }
@@ -352,7 +351,7 @@ fn mem_pair(ctx: &Ctx, pes: &[PeStat; 4], a: &[Vec<AlnReg>; 2], id: u64, n_pri: 
                     continue;
                 }
                 let ns = (dist as f64 - pes[dir].avg) / pes[dir].std;
-                let mut q = (((v[i].1 >> 32) + (v[ku].1 >> 32)) as f64
+                let mut q = (((vi1 >> 32) + (v[ku].1 >> 32)) as f64
                     + 0.721 * (2.0 * c_erfc(ns.abs() * std::f64::consts::FRAC_1_SQRT_2)).ln() * opt.a as f64
                     + 0.499) as i32;
                 if q < 0 {
@@ -399,6 +398,7 @@ fn raw_mapq(diff: i32, a: i32) -> i32 {
 }
 
 /// mem_sam_pe: writes SAM for both ends into out0/out1.
+#[allow(clippy::too_many_arguments)]
 pub fn sam_pe(
     ctx: &Ctx,
     pes: &[PeStat; 4],
@@ -461,12 +461,7 @@ pub fn sam_pe(
                 if n_sub > 0 {
                     q_pe -= (4.343 * ((n_sub + 1) as f64).ln() + 0.499) as i32;
                 }
-                if q_pe < 0 {
-                    q_pe = 0;
-                }
-                if q_pe > 60 {
-                    q_pe = 60;
-                }
+                q_pe = q_pe.clamp(0, 60);
                 q_pe = (q_pe as f64 * (1.0 - 0.5 * (a[0][0].frac_rep as f64 + a[1][0].frac_rep as f64)) + 0.499) as i32;
                 let mut q_se = [0i32; 2];
                 if o > score_un {
@@ -479,8 +474,8 @@ pub fn sam_pe(
                         }
                         q_se[i] = approx_mapq_se(opt, &a[i][zi]);
                     }
-                    for i in 0..2 {
-                        q_se[i] = if q_se[i] > q_pe { q_se[i] } else if q_pe < q_se[i] + 40 { q_pe } else { q_se[i] + 40 };
+                    for q in &mut q_se {
+                        *q = if *q > q_pe { *q } else if q_pe < *q + 40 { q_pe } else { *q + 40 };
                     }
                     extra_flag |= 2;
                     for i in 0..2 {
@@ -609,8 +604,8 @@ fn mate_candidates(ctx: &Ctx, pes: &[PeStat; 4], s: [&Read; 2], a: &[Vec<AlnReg>
                 break;
             }
             let skip = mate_skip(ctx, pes, x, &a[1 - i]);
-            for r in 0..4 {
-                if !skip[r] {
+            for (r, &sk) in skip.iter().enumerate() {
+                if !sk {
                     f(i as u8, j, r as u8, x, &s[1 - i].seq);
                 }
             }
@@ -619,9 +614,11 @@ fn mate_candidates(ctx: &Ctx, pes: &[PeStat; 4], s: [&Read; 2], a: &[Vec<AlnReg>
     }
 }
 
+pub type PairTask<'a> = (u64, [&'a Read; 2], [Vec<AlnReg>; 2], [Vec<u8>; 2]);
+
 /// mem_sam_pe over a chunk of pairs with batched (inter-task SIMD) mate rescue.
 /// `pairs[k]` = (id, reads, regions, outputs).
-pub fn sam_pe_chunk(ctx: &Ctx, pes: &[PeStat; 4], pairs: &mut [(u64, [&Read; 2], [Vec<AlnReg>; 2], [Vec<u8>; 2])], aux: &mut Aux) {
+pub fn sam_pe_chunk(ctx: &Ctx, pes: &[PeStat; 4], pairs: &mut [PairTask<'_>], aux: &mut Aux) {
     let opt = ctx.opt;
     struct Pend {
         pair: u32,

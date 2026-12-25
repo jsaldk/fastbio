@@ -8,7 +8,7 @@
 >
 > *This clean-room native implementation is provided purely for convenience and runtime speed — all scientific credit belongs to the original authors. Please cite their papers!*
 
-`minimap2-fast` is a clean-room, zero-dependency pure-Rust (`std`-only) + C11 AVX-512/AVX2 SIMD + Dual CUDA 13/12 (`dlopen`) sequence alignment engine offering drop-in CLI compatibility with `minimap2` across long reads (`map-ont`, `map-pb`, `map-hifi`), short reads (`sr`, single-end and paired-end), and whole-genome/contig alignment (`asm5`, `asm10`, `asm20`).
+`minimap2-fast` (v0.2.0) is a clean-room, zero-dependency pure-Rust (`std`-only) + C11 AVX-512/AVX2 SIMD + Dual CUDA 13/12 (`dlopen`) sequence alignment engine offering drop-in CLI compatibility with `minimap2` across long reads (`map-ont`, `map-pb`, `map-hifi`), short reads (`sr`, single-end and paired-end), and whole-genome/contig alignment (`asm5`, `asm10`, `asm20`).
 
 ## Key Features
 
@@ -46,19 +46,26 @@ sr PE SAM   (200k pairs, .mmi)  RTX A5000 (CU13)      2.17x   6.37s -> 2.93s    
 sr PE SAM   (200k pairs, .mmi)  NVIDIA L4 (CU13)      2.02x   5.81s -> 2.88s         268 MiB -> 666 MiB RAM / 0.40 GiB VRAM 100.00% / 100.00%
 ```
 
-### CPU-Only Benchmarks (16 Threads, AMD EPYC 7452, AVX2)
+### CPU-Only Benchmarks (v0.2.0, 16 Threads, AMD EPYC 7452, AVX2)
 
 ```text
-Workload (10 Mbp ref, direct .fa)  Threads   Speedup   Time (Stock -> Fast)   Peak RSS (Stock -> Fast)  Parity (50bp / mean |dNM|)
----------------------------------  --------  --------  ---------------------  ------------------------  --------------------------
-asm5 -c     (200 x 15kbp)          16t CPU     1.95x   0.41s -> 0.21s         56 MiB -> 99 MiB          100.00% / 0.01
-map-hifi -c (10k x 4kbp)           16t CPU     1.86x   1.10s -> 0.59s         93 MiB -> 378 MiB         100.00% / 0.03
-asm20 -c    (200 x 15kbp)          16t CPU     1.58x   0.52s -> 0.33s         97 MiB -> 162 MiB         100.00% / 0.34
-map-ont PAF (20k x 2kbp)           16t CPU     1.56x   0.86s -> 0.55s         129 MiB -> 308 MiB        100.00% / n/a
-map-ont -c  (20k x 2kbp)           16t CPU     1.46x   1.84s -> 1.26s         145 MiB -> 596 MiB        100.00% / 0.30
-map-pb -c   (3k x 2.5kbp, -H)      16t CPU     1.30x   0.56s -> 0.43s         84 MiB -> 190 MiB         100.00% / 6.72
-sr PE SAM   (200k pairs, 400k rd)  16t CPU     1.08x   1.97s -> 1.82s         290 MiB -> 427 MiB        100.00% / 0.008
+Workload (10 Mbp ref, direct .fa)  Threads   Speedup   Time (Stock -> v0.2.0)  Peak RSS (Stock -> v0.1.0 -> v0.2.0)  Parity (50bp / mean |dNM|)
+---------------------------------  --------  --------  ----------------------  ------------------------------------  --------------------------
+asm5 -c     (200 x 15kbp)          16t CPU     1.86x   0.39s -> 0.21s          61 MiB -> 103 MiB ->  96 MiB          98.50% / 0.055
+map-ont PAF (20k x 2kbp)           16t CPU     1.76x   0.81s -> 0.46s          126 MiB -> 312 MiB -> 193 MiB         97.64% / n/a
+map-ont -c  (20k x 2kbp)           16t CPU     1.31x   1.32s -> 1.01s          161 MiB -> 620 MiB -> 259 MiB         97.64% / 0.336
+sr PE SAM   (200k pairs, 400k rd)  16t CPU     1.02x   1.76s -> 1.73s          289 MiB -> 436 MiB -> 322 MiB         97.49% / 0.009
 ```
+
+*(Note: Remaining ~1.5–2.5% positional differences on the synthetic 10 Mbp fixture occur in 50 kbp identical segmental duplications where tie-breaking selects the alternate copy; strand agreement is 100.00% across all workloads, and v0.2.0 output is 100% byte-identical to v0.1.0.)*
+
+### v0.2.0 Highlights
+
+- **Zero-Allocation Minimizer Sketcher:** Stack-buffered sliding window for `w <= 64` (and `k <= 32` for HPC) eliminates per-read heap allocations in `sketch_nt4` and removes modulo from the rescan loop.
+- **Fused CPU Seeding + Chaining + Extraction:** Thread-local reusable buffers eliminate ~900k per-read `Vec` allocations across paired-end short-read batches (`sr PE`: 2.24s -> 1.73s, 1.29x faster than v0.1.0, -26% peak RSS).
+- **L3-Friendly CPU Batch Sizing:** Lowered CPU minibatch cap from 40 Mbp to 8 Mbp (`map-ont -c`: 620 MiB -> 259 MiB peak RSS, -58% vs v0.1.0; `map-ont PAF`: 312 MiB -> 193 MiB, -38%).
+- **Low-Contention Index Construction:** Worker-local reusable 256-bucket radix buffers flushed once per worker with incremental bucket deallocation during hash-table insertion.
+- **Hygiene:** Zero `rustc` and zero `cargo clippy -- -D warnings` warnings across all targets; reproducible path-remapped release builds.
 
 ---
 

@@ -66,13 +66,13 @@ fn read_fasta(path: &str) -> std::io::Result<(Vec<u8>, Vec<Ann>, Vec<Hole>)> {
 
 fn write_pac(path: &str, fwd: &[u8]) -> std::io::Result<()> {
     let l = fwd.len();
-    let mut pac = vec![0u8; l / 4 + (l % 4 != 0) as usize];
+    let mut pac = vec![0u8; l / 4 + (!l.is_multiple_of(4)) as usize];
     for (i, &c) in fwd.iter().enumerate() {
         pac[i >> 2] |= c << ((!i & 3) << 1);
     }
     let mut f = BufWriter::new(File::create(path)?);
     f.write_all(&pac)?;
-    if l % 4 == 0 {
+    if l.is_multiple_of(4) {
         f.write_all(&[0])?;
     }
     f.write_all(&[(l % 4) as u8])?;
@@ -130,20 +130,20 @@ fn write_bwt_sa<I: Idx>(prefix: &str, text: &[u8]) -> std::io::Result<()> {
     let mut primary = 0u64;
     let mut word = 0usize;
     let mut i = 0usize; // index into the BWT without the '$' row
-    for r in 0..=n {
-        let s = sa[r].to_usize();
+    for (r, &sar) in sa.iter().enumerate() {
+        let s = sar.to_usize();
         if s == 0 {
             primary = r as u64;
             continue;
         }
-        if i % OCC_INTERVAL == 0 {
+        if i.is_multiple_of(OCC_INTERVAL) {
             for c in 0..4 {
                 buf[k + 2 * c] = cnt[c] as u32;
                 buf[k + 2 * c + 1] = (cnt[c] >> 32) as u32;
             }
             k += 8;
         }
-        if i % 16 == 0 {
+        if i.is_multiple_of(16) {
             word = k;
             k += 1;
         }
@@ -160,8 +160,8 @@ fn write_bwt_sa<I: Idx>(prefix: &str, text: &[u8]) -> std::io::Result<()> {
     {
         let mut f = BufWriter::new(File::create(format!("{}.bwt", prefix))?);
         put_u64(&mut f, primary)?;
-        for c in 1..5 {
-            put_u64(&mut f, l2[c])?;
+        for &lc in &l2[1..5] {
+            put_u64(&mut f, lc)?;
         }
         for w in &buf {
             f.write_all(&w.to_le_bytes())?;
@@ -174,8 +174,8 @@ fn write_bwt_sa<I: Idx>(prefix: &str, text: &[u8]) -> std::io::Result<()> {
     let n_sa = (n + SA_INTV) / SA_INTV;
     let mut f = BufWriter::new(File::create(format!("{}.sa", prefix))?);
     put_u64(&mut f, primary)?;
-    for c in 1..5 {
-        put_u64(&mut f, l2[c])?;
+    for &lc in &l2[1..5] {
+        put_u64(&mut f, lc)?;
     }
     put_u64(&mut f, SA_INTV as u64)?;
     put_u64(&mut f, n as u64)?;

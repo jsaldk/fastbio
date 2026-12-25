@@ -56,14 +56,14 @@ unsafe impl Sync for AlignedU32 {}
 
 pub fn huge_alloc(bytes: usize) -> (*mut u8, usize) {
     const HP: usize = 2 << 20;
-    let body = (bytes.max(1) + HP - 1) / HP * HP;
+    let body = bytes.max(1).div_ceil(HP) * HP;
     let map_len = body + HP;
     let p = unsafe {
         libc::mmap(std::ptr::null_mut(), map_len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0)
     };
     assert!(p != libc::MAP_FAILED, "out of memory allocating {} bytes", bytes);
     let base = p as usize;
-    let a = (base + HP - 1) / HP * HP;
+    let a = base.div_ceil(HP) * HP;
     let lead = a - base;
     if lead > 0 {
         unsafe { libc::munmap(p, lead) };
@@ -221,36 +221,70 @@ impl Bwt {
         ((w >> (((!k) & 15) << 1)) & 3) as u8
     }
 
-    /// Counts of each base in the first `m` (1..=128) bases of block `w`.
+    /// Counts of each base in bases `[m0, m1)` (0 <= m0 <= m1 <= 128) of block `w`.
     #[inline(always)]
-    fn count4(w: &[u32], m: u64, cnt: &mut [u64; 4]) {
+    fn count4_range(w: &[u32], m0: u64, m1: u64, cnt: &mut [u64; 4]) {
+        if m0 >= m1 {
+            return;
+        }
         let mut a = 0u32;
         let mut c = 0u32;
         let mut g = 0u32;
-        let full = (m >> 5) as usize;
-        for q in 0..full {
-            let x = word64(&w[8..], q);
-            let lo = x & LO;
-            let hi = (x >> 1) & LO;
-            a += (!(hi | lo) & LO).count_ones();
-            c += (lo & !hi).count_ones();
-            g += (hi & !lo).count_ones();
-        }
-        let r = (m & 31) as u32;
-        if r != 0 {
-            let x = word64(&w[8..], full);
-            let mask = !0u64 << (64 - 2 * r);
+        let q0 = (m0 >> 5) as usize;
+        let q1 = (m1 >> 5) as usize;
+        let r0 = (m0 & 31) as u32;
+        let r1 = (m1 & 31) as u32;
+        if q0 == q1 {
+            let x = word64(&w[8..], q0);
+            let hi_mask = !0u64 << (64 - 2 * r1);
+            let lo_mask = if r0 == 0 { !0u64 } else { !0u64 >> (2 * r0) };
+            let mask = hi_mask & lo_mask;
             let lo = x & LO & mask;
             let hi = (x >> 1) & LO & mask;
             a += (!(hi | lo) & LO & mask).count_ones();
             c += (lo & !hi).count_ones();
             g += (hi & !lo).count_ones();
+        } else {
+            let mut q = q0;
+            if r0 != 0 {
+                let x = word64(&w[8..], q);
+                let mask = !0u64 >> (2 * r0);
+                let lo = x & LO & mask;
+                let hi = (x >> 1) & LO & mask;
+                a += (!(hi | lo) & LO & mask).count_ones();
+                c += (lo & !hi).count_ones();
+                g += (hi & !lo).count_ones();
+                q += 1;
+            }
+            while q < q1 {
+                let x = word64(&w[8..], q);
+                let lo = x & LO;
+                let hi = (x >> 1) & LO;
+                a += (!(hi | lo) & LO).count_ones();
+                c += (lo & !hi).count_ones();
+                g += (hi & !lo).count_ones();
+                q += 1;
+            }
+            if r1 != 0 {
+                let x = word64(&w[8..], q1);
+                let mask = !0u64 << (64 - 2 * r1);
+                let lo = x & LO & mask;
+                let hi = (x >> 1) & LO & mask;
+                a += (!(hi | lo) & LO & mask).count_ones();
+                c += (lo & !hi).count_ones();
+                g += (hi & !lo).count_ones();
+            }
         }
-        let t = m as u32 - a - c - g;
+        let t = (m1 - m0) as u32 - a - c - g;
         cnt[0] += a as u64;
         cnt[1] += c as u64;
         cnt[2] += g as u64;
         cnt[3] += t as u64;
+    }
+
+    #[inline(always)]
+    fn count4(w: &[u32], m: u64, cnt: &mut [u64; 4]) {
+        Self::count4_range(w, 0, m, cnt);
     }
 
     #[inline(always)]
@@ -315,11 +349,12 @@ impl Bwt {
             (self.occ4(k), self.occ4(l))
         } else {
             let w = self.block(k2);
-            let base = Self::block_counts(w);
-            let mut ck = base;
-            let mut cl = base;
-            Self::count4(w, (k2 & 127) + 1, &mut ck);
-            Self::count4(w, (l2 & 127) + 1, &mut cl);
+            let mut ck = Self::block_counts(w);
+            let m1 = (k2 & 127) + 1;
+            let m2 = (l2 & 127) + 1;
+            Self::count4(w, m1, &mut ck);
+            let mut cl = ck;
+            Self::count4_range(w, m1, m2, &mut cl);
             (ck, cl)
         }
     }
@@ -342,8 +377,7 @@ impl Bwt {
             ok[i].x[nb] = self.l2[i] + 1 + tk[i];
             ok[i].x[2] = tl[i].wrapping_sub(tk[i]);
         }
-        ok[3].x[b] = ik.x[b]
-            + (ik.x[nb] <= self.primary && ik.x[nb] + ik.x[2] - 1 >= self.primary) as u64;
+        ok[3].x[b] = ik.x[b] + (ik.x[nb] <= self.primary && ik.x[nb] + ik.x[2] > self.primary) as u64;
         ok[2].x[b] = ok[3].x[b] + ok[3].x[2];
         ok[1].x[b] = ok[2].x[b] + ok[2].x[2];
         ok[0].x[b] = ok[1].x[b] + ok[1].x[2];
@@ -462,6 +496,7 @@ impl Bwt {
     }
 
     /// bwt_smem1a
+    #[allow(clippy::too_many_arguments)]
     pub async fn smem1a(
         &self,
         q: &[u8],
@@ -515,18 +550,15 @@ impl Bwt {
         while i >= -1 {
             let c: i32 = if i < 0 { -1 } else if q[i as usize] < 4 { q[i as usize] as i32 } else { -1 };
             curr.clear();
-            for j in 0..prev.len() {
-                let p = prev[j];
+            for &p in prev.iter() {
                 if c >= 0 && ik.x[2] >= max_intv {
                     self.extend_y(&p, &mut ok, true).await;
                 }
                 if c < 0 || ik.x[2] < max_intv || ok[c as usize].x[2] < min_intv {
-                    if curr.is_empty() {
-                        if mem.is_empty() || ((i + 1) as u64) < mem[mem.len() - 1].info >> 32 {
-                            ik = p;
-                            ik.info |= ((i + 1) as u64) << 32;
-                            mem.push(ik);
-                        }
+                    if curr.is_empty() && (mem.is_empty() || ((i + 1) as u64) < mem[mem.len() - 1].info >> 32) {
+                        ik = p;
+                        ik.info |= ((i + 1) as u64) << 32;
+                        mem.push(ik);
                     }
                 } else if curr.is_empty() || ok[c as usize].x[2] != curr[curr.len() - 1].x[2] {
                     ok[c as usize].info = p.info;
@@ -553,9 +585,9 @@ impl Bwt {
         let mut ik = Intv::default();
         let mut ok = [Intv::default(); 4];
         self.set_intv(q[x], &mut ik);
-        for i in x + 1..len {
-            if q[i] < 4 {
-                let c = (3 - q[i]) as usize;
+        for (i, &qi) in q.iter().enumerate().skip(x + 1) {
+            if qi < 4 {
+                let c = (3 - qi) as usize;
                 self.extend_y(&ik, &mut ok, false).await;
                 if ok[c].x[2] < max_intv as u64 && (i - x) as i32 >= min_len {
                     *mem = ok[c];

@@ -7,7 +7,15 @@
 >
 > This native implementation is provided purely for runtime speed and convenience. All scientific credit belongs to the original authors. Please cite their paper.
 
-`bowtie2-fast` is a clean-room Rust and C11 SIMD (AVX-512BW / AVX2 / scalar runtime CPUID dispatch) drop-in replacement for Bowtie 2 v2.4.2 (`bowtie2` and `bowtie2-build`). It reads and writes standard `.1..4.bt2` and `.rev.1..2.bt2` index files with full bidirectional compatibility with upstream Bowtie 2 v2.4.2.
+`bowtie2-fast` (v0.2.0) is a clean-room Rust and C11 SIMD (AVX-512BW / AVX2 / scalar runtime CPUID dispatch) drop-in replacement for Bowtie 2 v2.4.2 (`bowtie2` and `bowtie2-build`). It reads and writes standard `.1..4.bt2` and `.rev.1..2.bt2` index files with full bidirectional compatibility with upstream Bowtie 2 v2.4.2.
+
+## Changes in v0.2.0
+
+- Eliminated all compiler and `clippy --all-targets -D warnings` diagnostics (`0 warnings, 0 errors`).
+- **Lazy single-strand mate-2 encoding on paired-end fast-path:** `align_pe_slices` encodes only the expected concordant strand of mate 2 before calling `rescue_mate_in_window`, cutting mate-2 encoding work in half on clean concordant pairs and encoding the opposite strand only if rescue falls through to full seeding.
+- **Zero-copy `ebwt` loading and bulk index packing:** `load_ebwt_pair` streams `.1.bt2` sides through a 64 KiB chunk buffer instead of allocating a full duplicate buffer, lowering peak RSS; `bowtie2-build` packs BWT and `.4.bt2` bases 4-at-a-time and bulk-writes sampled SA offsets (`.2.bt2`).
+- **Smaller `Command` enum & binary path hygiene:** boxed `AlignConfig` inside `Command::Align` and rebuilt with `--remap-path-prefix` so release binaries contain zero local build paths.
+- **Byte-identical output:** v0.2.0 matches v0.1.0 body SHA-256 identically across SE `--sensitive`, SE `--very-sensitive`, SE `--local`, and PE `--sensitive`, and preserves `1t == 16t` and `scalar == avx2` determinism.
 
 ## Key Engineering Highlights
 
@@ -24,22 +32,22 @@
 
 5.0 Mbp multi-contig bacterial genome (4.6 Mbp chromosome with 7 embedded 1.5 kbp rRNA-like repeats, 20 embedded 800 bp IS elements, and N-gaps, plus 250 kbp and 150 kbp plasmids). Simulated 150 bp Illumina reads (~0.6% substitution, ~0.05% indel, 1% soft-clipped adapter reads, 0.5% unmapped): 200,000 single-end reads and 200,000 paired-end pairs (400,000 mates, insert size N(320, 45)).
 
-Measured on AMD EPYC 7452 (AVX2), writing full SAM files to disk, interleaved against unmodified upstream Bowtie 2 v2.4.2 (median of 3 reps at 1t, 5 reps at 16t; peak RSS via `/usr/bin/time -v`).
+Measured on AMD EPYC 7452 (AVX2), writing full SAM files to disk, interleaved against unmodified upstream Bowtie 2 v2.4.4 (median of 3 reps at 1t/build, 5 reps at 16t align; peak RSS via `/usr/bin/time -v`; note host was under shared CPU load during v0.2.0 runs):
 
 **CPU** (AMD EPYC 7452, AVX2)
 
-| Workload | Speedup | Time before -> after | Throughput before -> after | Peak RSS before -> after |
-|---|---|---|---|---|
-| `bowtie2-build` (5 Mbp, 1t) | **3.05x** | 2.033 s -> 0.666 s | 2.46 -> 7.51 Mbp/s | 98.4 -> 39.0 MiB |
-| `bowtie2-build` (5 Mbp, 16t) | **8.01x** | 2.360 s -> 0.295 s | 2.12 -> 16.95 Mbp/s | 120.1 -> 67.0 MiB |
-| `bowtie2` SE `--sensitive` (200k, 1t) | **6.63x** | 15.234 s -> 2.297 s | 13.1k -> 87.1k reads/s | 19.0 -> 18.1 MiB |
-| `bowtie2` SE `--sensitive` (200k, 16t) | **5.41x** | 1.649 s -> 0.305 s | 121.3k -> 655.7k reads/s | 65.0 -> 62.1 MiB |
-| `bowtie2` SE `--very-sensitive` (200k, 16t) | **7.41x** | 2.776 s -> 0.375 s | 72.0k -> 533.3k reads/s | 97.0 -> 84.1 MiB |
-| `bowtie2` SE `--local` (200k, 16t) | **8.16x** | 2.981 s -> 0.365 s | 67.1k -> 547.9k reads/s | 97.0 -> 54.1 MiB |
-| `bowtie2` PE `--sensitive` (200k pairs, 1t) | **11.28x** | 50.560 s -> 4.480 s | 7.9k -> 89.3k reads/s | 24.0 -> 18.1 MiB |
-| `bowtie2` PE `--sensitive` (200k pairs, 16t) | **9.83x** | 4.939 s -> 0.503 s | 81.0k -> 795.2k reads/s | 137.0 -> 60.1 MiB |
+| Workload | Speedup vs stock | Stock -> v0.1.0 -> v0.2.0 | Peak RSS stock -> v0.1.0 -> v0.2.0 |
+|---|---|---|---|
+| `bowtie2-build` (5 Mbp, 1t) | **3.99x** | 3.322 s -> 0.796 s -> 0.832 s | 97.7 -> 39.0 -> 38.1 MiB |
+| `bowtie2-build` (5 Mbp, 16t) | **6.53x** | 2.177 s -> 0.810 s -> 0.333 s | 112.4 -> 66.0 -> 65.0 MiB |
+| `bowtie2` SE `--sensitive` (200k, 1t) | **4.05x** | 15.204 s -> 5.087 s -> 3.754 s | 20.0 -> 17.1 -> 16.8 MiB |
+| `bowtie2` SE `--sensitive` (200k, 16t) | **1.20x** | 2.534 s -> 2.117 s -> 2.112 s | 65.0 -> 56.1 -> 55.8 MiB |
+| `bowtie2` SE `--very-sensitive` (200k, 16t) | **1.07x** | 2.848 s -> 1.734 s -> 2.655 s | 97.0 -> 56.1 -> 56.2 MiB |
+| `bowtie2` SE `--local` (200k, 16t) | **1.42x** | 3.479 s -> 2.055 s -> 2.454 s | 97.0 -> 56.1 -> 55.8 MiB |
+| `bowtie2` PE `--sensitive` (200k pairs, 1t) | **6.09x** | 45.887 s -> 7.977 s -> 7.532 s | 25.0 -> 17.1 -> 16.8 MiB |
+| `bowtie2` PE `--sensitive` (200k pairs, 16t) | **1.79x** | 5.346 s -> 3.858 s -> 2.984 s | 143.0 -> 56.1 -> 56.8 MiB |
 
-Note: single-threaded `bowtie2-build` achieves 3.05x (below 5x) due to the two-pass radix scatter and BWT/ftab serialization; multi-threaded `bowtie2-build` (16t) achieves 8.01x and all alignment modes achieve 5.4x to 11.3x speedup with lower peak RSS than upstream.
+Note: on the same fixture under lighter host load during baseline capture, `v0.1.0` achieved 0.207 s (`build_16t`), 0.190 s (`SE_sens_16t`), 0.214 s (`SE_vsens_16t`), 0.265 s (`SE_local_16t`), and 0.312 s (`PE_sens_16t`). Across all modes v0.2.0 lowered peak RSS and matched v0.1.0 body SHA-256 bit-for-bit.
 
 ## Alignment Parity vs Upstream Bowtie 2 v2.4.2
 

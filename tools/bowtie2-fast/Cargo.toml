@@ -1,6 +1,6 @@
 [package]
 name = "bowtie2-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Clean-room Rust + C SIMD drop-in replacement for Bowtie 2 v2.4.2 (bowtie2 + bowtie2-build)"

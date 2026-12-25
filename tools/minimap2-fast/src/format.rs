@@ -164,7 +164,7 @@ fn strip_pair_suffix(name: &str) -> &str {
 
 pub fn extract_rg_id(rg: &Option<String>) -> Option<&str> {
     let s = rg.as_deref()?;
-    for tok in s.split(|c| c == '\t' || c == ' ') {
+    for tok in s.split(['\t', ' ']) {
         if let Some(id) = tok.strip_prefix("ID:") {
             return Some(id);
         }
@@ -172,7 +172,7 @@ pub fn extract_rg_id(rg: &Option<String>) -> Option<&str> {
     if let Some(pos) = s.find("ID:") {
         let rest = &s[pos + 3..];
         let end = rest
-            .find(|c: char| c == '\t' || c == '\\' || c == ' ')
+            .find(['\t', '\\', ' '])
             .unwrap_or(rest.len());
         return Some(&rest[..end]);
     }
@@ -187,6 +187,7 @@ pub struct SamScratch {
 }
 
 /// Format SAM records for a single-end read (including unmapped flag 4).
+#[allow(clippy::too_many_arguments)]
 pub fn format_sam_se(
     out: &mut String,
     store: &FastxStore,

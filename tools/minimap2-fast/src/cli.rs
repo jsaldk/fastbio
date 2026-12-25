@@ -3,7 +3,7 @@
 use crate::util::parse_si_u64;
 use std::path::PathBuf;
 
-pub const VERSION_STR: &str = "0.1.0 (minimap2-compatible)";
+pub const VERSION_STR: &str = "0.2.0 (minimap2-compatible)";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceMode {
@@ -398,8 +398,10 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
         return Ok(CliAction::Help);
     }
 
-    let mut cfg = Config::default();
-    cfg.cmdline = args.join(" ");
+    let mut cfg = Config {
+        cmdline: args.join(" "),
+        ..Default::default()
+    };
 
     // Pass 1: find -x preset (minimap2 always applies -x before other flags), -h/--help, --version
     let mut i = 1usize;
@@ -502,9 +504,7 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 cfg.gpu_id = v
                     .parse()
                     .map_err(|_| format!("[ERROR] invalid --gpu index '{}'", v))?;
-            } else if a == "--sr" {
-                cfg.sr_mode = true;
-            } else if a == "--frag=yes" {
+            } else if a == "--sr" || a == "--frag=yes" {
                 cfg.sr_mode = true;
             } else if a == "--frag=no" {
                 cfg.sr_mode = false;

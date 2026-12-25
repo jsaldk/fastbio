@@ -138,6 +138,16 @@ pub fn collect_anchors_for_query(
     collect_anchors_for_query_buf(idx, q_nt4, mins_buf, &mut raw, out);
 }
 
+pub type ChainDpBatchResult = (Vec<Vec<i32>>, Vec<Vec<i32>>);
+
+/// Reusable scratch buffers for zero-allocation chain extraction across reads.
+#[derive(Default)]
+pub struct ChainExtractScratch {
+    pub cands: Vec<(i32, usize)>,
+    pub used: Vec<bool>,
+    pub trace: Vec<usize>,
+}
+
 /// Run batched chaining DP across `batch_anchors` using GPU (if active and large enough)
 /// or parallel CPU SIMD (100% bit-exact!). Returns `(out_f, out_p)` per read.
 pub fn run_chain_dp_batch(
@@ -146,7 +156,7 @@ pub fn run_chain_dp_batch(
     idx_k: i32,
     gpu: Option<&GpuBackend>,
     n_threads: usize,
-) -> Result<(Vec<Vec<i32>>, Vec<Vec<i32>>), String> {
+) -> Result<ChainDpBatchResult, String> {
     let n_reads = batch_anchors.len();
     let params = Mm2ChainParams {
         max_dist_x: cfg.max_gap_ref,
@@ -263,6 +273,23 @@ pub fn extract_and_classify_chains_slice(
     cfg: &Config,
     idx_k: i32,
 ) -> Vec<Chain> {
+    let mut scratch = ChainExtractScratch::default();
+    extract_and_classify_chains_buf(rid_rev, ax, ay, aw, f, p, qlen, cfg, idx_k, &mut scratch)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn extract_and_classify_chains_buf(
+    rid_rev: &[u64],
+    ax: &[i32],
+    ay: &[i32],
+    aw: &[i32],
+    f: &[i32],
+    p: &[i32],
+    qlen: i32,
+    cfg: &Config,
+    idx_k: i32,
+    scratch: &mut ChainExtractScratch,
+) -> Vec<Chain> {
     let n = ax.len();
     if n == 0 {
         return Vec::new();
@@ -272,24 +299,30 @@ pub fn extract_and_classify_chains_slice(
     let min_cnt = cfg.min_cnt;
 
     // Collect candidate chain endpoints with score >= min_sc
-    let mut cands: Vec<(i32, usize)> = Vec::new();
-    for i in 0..n {
-        if f[i] >= min_sc {
-            cands.push((f[i], i));
+    scratch.cands.clear();
+    for (i, &fi) in f.iter().enumerate().take(n) {
+        if fi >= min_sc {
+            scratch.cands.push((fi, i));
         }
     }
-    if cands.is_empty() {
+    if scratch.cands.is_empty() {
         return Vec::new();
     }
 
     // Deterministic descending order by (score, index)
-    cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    if scratch.cands.len() > 1 {
+        scratch.cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    }
 
-    let mut used = vec![false; n];
+    if scratch.used.len() < n {
+        scratch.used.resize(n, false);
+    }
+    scratch.used[..n].fill(false);
+    let used = &mut scratch.used[..n];
+    let trace = &mut scratch.trace;
     let mut chains: Vec<Chain> = Vec::new();
-    let mut trace: Vec<usize> = Vec::new();
 
-    for &(_sc, end_idx) in &cands {
+    for &(_sc, end_idx) in &scratch.cands {
         if used[end_idx] {
             continue;
         }
@@ -336,7 +369,7 @@ pub fn extract_and_classify_chains_slice(
             continue;
         }
 
-        for &idx in &trace {
+        for &idx in trace.iter() {
             used[idx] = true;
         }
 
@@ -349,7 +382,7 @@ pub fn extract_and_classify_chains_slice(
         let mut match_bases = 0i32;
         let mut prev_t_end = -1i32;
         let mut prev_q_end = -1i32;
-        for &ai in &trace {
+        for &ai in trace.iter() {
             let t_end = ax[ai] + 1;
             let q_end = ay[ai] + 1;
             let sp = aw[ai];
@@ -516,8 +549,8 @@ pub fn compute_chain_mapq(is_primary: bool, s1: i32, s2: i32, cnt: i32, sub_n: i
 /// Selects the highest-scoring concordant pair (same contig, opposite strands, FR orientation
 /// within `cfg.max_frag_len`), updating primary selection and combined fragment scores.
 pub fn select_best_sr_pair(
-    c1: &mut Vec<Chain>,
-    c2: &mut Vec<Chain>,
+    c1: &mut [Chain],
+    c2: &mut [Chain],
     max_frag_len: i32,
 ) -> Option<(usize, usize, i32)> {
     if c1.is_empty() || c2.is_empty() {

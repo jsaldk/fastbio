@@ -545,7 +545,7 @@ pub fn align_chains_batch_flat(
 
         let (q_orient_start, q_orient_end, t_start, t_end, full_cigar) =
             if let Some(t0) = plan.full_ungapped_t0 {
-                (0i32, qlen, t0 as i32, t0 as i32 + qlen, vec![((qlen as u32) << 4) | 0])
+                (0i32, qlen, t0 as i32, t0 as i32 + qlen, vec![(qlen as u32) << 4])
             } else {
                 let mut full_cigar: Vec<u32> = Vec::with_capacity(32);
                 let plan_anchors: &[(i32, i32, i32)] = match plan.hpc_anchors {
@@ -560,7 +560,7 @@ pub fn align_chains_batch_flat(
                 let (qs_o, ts_o) = match plan.left_seg {
                     SegAction::None => (q_cur, t_cur),
                     SegAction::ExactM(mlen) => {
-                        push_cigar(&mut full_cigar, ((mlen as u32) << 4) | 0);
+                        push_cigar(&mut full_cigar, (mlen as u32) << 4);
                         (q_cur - mlen as i32, t_cur - mlen as i32)
                     }
                     SegAction::Task(tid) => {
@@ -578,7 +578,7 @@ pub fn align_chains_batch_flat(
                 };
 
                 if f_rigid > 0 {
-                    push_cigar(&mut full_cigar, ((f_rigid as u32) << 4) | 0);
+                    push_cigar(&mut full_cigar, (f_rigid as u32) << 4);
                 }
                 q_cur = first.1;
                 t_cur = first.0;
@@ -592,7 +592,7 @@ pub fn align_chains_batch_flat(
                     match plan.gap_segs[g] {
                         SegAction::None => {}
                         SegAction::ExactM(mlen) => {
-                            push_cigar(&mut full_cigar, ((mlen as u32) << 4) | 0);
+                            push_cigar(&mut full_cigar, (mlen as u32) << 4);
                             q_cur += mlen as i32;
                             t_cur += mlen as i32;
                         }
@@ -613,15 +613,15 @@ pub fn align_chains_batch_flat(
                     if dq_rem > 0 && dt_rem > 0 {
                         let m = dq_rem.min(dt_rem);
                         if dq_rem == dt_rem {
-                            push_cigar(&mut full_cigar, ((m as u32) << 4) | 0);
+                            push_cigar(&mut full_cigar, (m as u32) << 4);
                         } else if nq_start < q_cur && dt_rem > dq_rem {
                             push_cigar(&mut full_cigar, (((dt_rem - dq_rem) as u32) << 4) | 2);
-                            push_cigar(&mut full_cigar, ((dq_rem as u32) << 4) | 0);
+                            push_cigar(&mut full_cigar, (dq_rem as u32) << 4);
                         } else if nt_start < t_cur && dq_rem > dt_rem {
                             push_cigar(&mut full_cigar, (((dq_rem - dt_rem) as u32) << 4) | 1);
-                            push_cigar(&mut full_cigar, ((dt_rem as u32) << 4) | 0);
+                            push_cigar(&mut full_cigar, (dt_rem as u32) << 4);
                         } else {
-                            push_cigar(&mut full_cigar, ((m as u32) << 4) | 0);
+                            push_cigar(&mut full_cigar, (m as u32) << 4);
                             if dq_rem > m {
                                 push_cigar(&mut full_cigar, (((dq_rem - m) as u32) << 4) | 1);
                             } else if dt_rem > m {
@@ -642,7 +642,7 @@ pub fn align_chains_batch_flat(
                 let (qe_o, te_o) = match plan.right_seg {
                     SegAction::None => (q_cur, t_cur),
                     SegAction::ExactM(mlen) => {
-                        push_cigar(&mut full_cigar, ((mlen as u32) << 4) | 0);
+                        push_cigar(&mut full_cigar, (mlen as u32) << 4);
                         (q_cur + mlen as i32, t_cur + mlen as i32)
                     }
                     SegAction::Task(tid) => {
@@ -770,9 +770,9 @@ fn run_cpu_tasks(
                         break;
                     }
                     let end = (start + chunk).min(n);
-                    for idx in start..end {
+                    for &tid in task_ids.iter().take(end).skip(start) {
                         exec_one_cpu_task(
-                            task_ids[idx],
+                            tid,
                             q_pool,
                             t_pool,
                             tasks,
