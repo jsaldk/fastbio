@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: f6bb0b0e7fefc6e51641e1248dc88757cf6893c5
+          ref: 71d15e7c724cf5c5c5b5af44636e06832812ae31
           sparse-checkout: |
             tools/fastgz
             tools/seqtk-fast
@@ -86,4 +86,6 @@ jobs:
               cargo build --offline --release --locked --manifest-path "$manifest"
               cargo test --offline --locked --manifest-path "$manifest" -- --test-threads=1
           done
+          python3 -B assurance/cli_edges/replay.py --controls
+          python3 -B assurance/cli_edges/replay.py --seqtk-fast "$CARGO_TARGET_DIR/release/seqtk-fast"
           python3 -B assurance/cli_edges/check.py --bin "$CARGO_TARGET_DIR/release"
