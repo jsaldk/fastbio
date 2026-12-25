@@ -456,11 +456,6 @@ fn inflate_member_into(
 
     let mut in_pos = 0usize;
     loop {
-        if let Some(limit) = max_out {
-            if out.len() - out_start > limit {
-                return Err(io::Error::other("member exceeds speculative output cap"));
-            }
-        }
         let before_in = decompress.total_in();
         let before_out = decompress.total_out();
         if out.len() == out.capacity() {
@@ -477,6 +472,13 @@ fn inflate_member_into(
         let status = decompress
             .decompress_vec(&payload[in_pos..], out, FlushDecompress::None)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        // A single call can finish a member in a large recycled buffer.
+        // Check before accepting StreamEnd as well as before any retry.
+        if let Some(limit) = max_out {
+            if out.len() - out_start > limit {
+                return Err(io::Error::other("member exceeds speculative output cap"));
+            }
+        }
         let consumed = (decompress.total_in() - before_in) as usize;
         let produced = (decompress.total_out() - before_out) as usize;
         in_pos += consumed;
@@ -1311,6 +1313,8 @@ pub fn decompress_stream_auto<R: Read + Send, W: Write>(
 
         // Dispatch block 0 first, then stream subsequent blocks.
         let cancelled_r = &cancelled;
+        // Keep ownership of any read-ahead bytes for the mixed-member fallback.
+        let reader = &mut br;
         let reader_handle = s.spawn(move || -> io::Result<Option<(u64, Vec<u8>)>> {
             if work_tx.send((0, first_buf)).is_err() {
                 return Ok(None);
@@ -1326,7 +1330,7 @@ pub fn decompress_stream_auto<R: Read + Send, W: Write>(
                 let mut in_buf = in_free_rx
                     .try_recv()
                     .unwrap_or_else(|_| Vec::with_capacity(BGZF_MAX_MEMBER_SIZE));
-                match try_read_bgzf_block(&mut br, &mut in_buf)? {
+                match try_read_bgzf_block(reader, &mut in_buf)? {
                     None => break,
                     Some((false, _)) => {
                         // Mid-stream non-BGZF concatenated member: drain workers then stream tail.
@@ -1380,6 +1384,9 @@ pub fn decompress_stream_auto<R: Read + Send, W: Write>(
         drop(res_rx);
 
         match reader_handle.join() {
+            Ok(Ok(Some((seq, _)))) if seq != next_seq => {
+                read_err = Some(io::Error::other("incomplete BGZF prefix before gzip tail"));
+            }
             Ok(Ok(tail)) => fallback_prefix = tail,
             Ok(Err(e)) => read_err = Some(e),
             Err(_) => read_err = Some(io::Error::other("BGZF reader thread panicked")),
@@ -1392,14 +1399,10 @@ pub fn decompress_stream_auto<R: Read + Send, W: Write>(
     if let Some(e) = read_err {
         return Err(e);
     }
-    if let Some((_tail_seq, prefix)) = fallback_prefix {
-        // Rare mixed BGZF + ordinary gzip tail: return explicit error if we don't hold the reader.
-        if !prefix.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "non-BGZF member encountered mid-stream in parallel BGZF mode; retry with -p 1",
-            ));
-        }
+    if let Some((_, prefix)) = fallback_prefix {
+        // Restore the consumed header, then continue from the same buffered reader.
+        let writer = bw.into_inner().map_err(|e| e.into_error())?;
+        return decompress_stream_single(io::Cursor::new(prefix).chain(br), writer);
     }
     bw.flush()
 }
@@ -1674,6 +1677,27 @@ mod tests {
     }
 
     #[test]
+    fn t9_speculative_limit_includes_final_inflate() {
+        let limit = MAX_SPECULATIVE_MEMBER_OUT;
+        let mut compressor = Compress::new(Compression::new(1), false);
+        let mut decoder = Decompress::new(false);
+        let mut out = Vec::with_capacity(limit * 2);
+        let data = vec![b'X'; limit + 1];
+        for n in [limit, limit + 1] {
+            let mut member = Vec::new();
+            compress_gzip_member(&mut compressor, 1, &data[..n], &mut member).unwrap();
+            out.clear();
+            let result = inflate_member_into(&mut decoder, &member, &mut out, Some(limit));
+            if n == limit {
+                assert_eq!(result.unwrap(), member.len());
+                assert_eq!(out.as_slice(), &data[..n]);
+            } else {
+                assert_eq!(result.unwrap_err().to_string(), "member exceeds speculative output cap");
+            }
+        }
+    }
+
+    #[test]
     fn t9_oversized_member_and_false_positive_magic() {
         // Member 1: payload contains false-positive gzip magic bytes (1f 8b 08 00 ...).
         let mut m1 = sample_fastq(1_000);
@@ -1692,6 +1716,34 @@ mod tests {
         assert_eq!(dec.len(), m1.len() + m2.len());
         assert_eq!(&dec[..m1.len()], &m1[..]);
         assert_eq!(&dec[m1.len()..], &m2[..]);
+    }
+
+    #[test]
+    fn t10_mixed_stream_preserves_read_ahead_and_checks_tail() {
+        let mut c = Compress::new(Compression::new(1), false);
+        let mut mixed = Vec::new();
+        compress_bgzf_members(&mut c, 1, b"before-", &mut mixed).unwrap();
+        mixed.extend_from_slice(&BGZF_EOF_BLOCK);
+        compress_gzip_member(&mut c, 1, b"middle-", &mut mixed).unwrap();
+        compress_bgzf_members(&mut c, 1, b"after-", &mut mixed).unwrap();
+        compress_gzip_member(&mut c, 1, b"tail", &mut mixed).unwrap();
+
+        // Exercise both split headers and a tail entirely in the read-ahead buffer.
+        for max_frag in [3, mixed.len()] {
+            let input = FragmentedReader { data: &mixed, pos: 0, max_frag };
+            let mut out = Vec::new();
+            decompress_stream_auto(input, &mut out, DecompressConfig { threads: 4 }).unwrap();
+            assert_eq!(out, b"before-middle-after-tail");
+        }
+
+        let cfg = DecompressConfig { threads: 4 };
+        let truncated = &mixed[..mixed.len() - 1];
+        let err = decompress_stream_auto(truncated, io::sink(), cfg).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        let crc = mixed.len() - GZIP_TRAILER_LEN;
+        mixed[crc] ^= 1;
+        let err = decompress_stream_auto(&mixed[..], io::sink(), cfg).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
