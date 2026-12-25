@@ -20,10 +20,10 @@ fn from_ncbieaa(id: u32, name: &'static str, ncbieaa: &str) -> GeneticCode {
     // NCBI order: 0=T, 1=C, 2=A, 3=G -> map from ACGT (A=0,C=1,G=2,T=3) to TCAG index
     const ACGT_TO_TCAG: [usize; 4] = [2, 1, 3, 0];
     let mut table = [AA_X; 64];
-    for b0 in 0..4 {
-        for b1 in 0..4 {
-            for b2 in 0..4 {
-                let tcag_idx = ACGT_TO_TCAG[b0] * 16 + ACGT_TO_TCAG[b1] * 4 + ACGT_TO_TCAG[b2];
+    for (b0, &t0) in ACGT_TO_TCAG.iter().enumerate() {
+        for (b1, &t1) in ACGT_TO_TCAG.iter().enumerate() {
+            for (b2, &t2) in ACGT_TO_TCAG.iter().enumerate() {
+                let tcag_idx = t0 * 16 + t1 * 4 + t2;
                 let acgt_idx = (b0 << 4) | (b1 << 2) | b2;
                 table[acgt_idx] = ascii_to_aa(bytes[tcag_idx]);
             }

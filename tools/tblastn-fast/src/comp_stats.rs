@@ -41,12 +41,11 @@ fn solve_compositional_lambda(
 ) -> Option<f64> {
     let mut bins = [0.0_f64; SCORE_BINS];
     let mut expected = 0.0_f64;
-    for i in 0..NUM_STD_AA {
-        let pi = p[i];
+    for (i, &pi) in p.iter().enumerate().take(NUM_STD_AA) {
         let row = i * crate::alphabet::ALPHABET_SIZE;
-        for j in 0..NUM_STD_AA {
+        for (j, &qj) in q.iter().enumerate().take(NUM_STD_AA) {
             let s = matrix.scores[row + j] as i32;
-            let w = pi * q[j];
+            let w = pi * qj;
             expected += w * (s as f64);
             let idx = (s - SCORE_MIN).clamp(0, (SCORE_BINS - 1) as i32) as usize;
             bins[idx] += w;
@@ -60,10 +59,10 @@ fn solve_compositional_lambda(
     let mut active_s = [0.0_f64; SCORE_BINS];
     let mut active_w = [0.0_f64; SCORE_BINS];
     let mut n_active = 0usize;
-    for idx in 0..SCORE_BINS {
-        if bins[idx] > 0.0 {
+    for (idx, &bw) in bins.iter().enumerate().take(SCORE_BINS) {
+        if bw > 0.0 {
             active_s[n_active] = (idx as i32 + SCORE_MIN) as f64;
-            active_w[n_active] = bins[idx];
+            active_w[n_active] = bw;
             n_active += 1;
         }
     }

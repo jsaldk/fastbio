@@ -26,10 +26,10 @@ static int detect_isa(void) {
 }
 
 int tblastn_simd_active_isa(void) {
-    int isa = __atomic_load_n(&g_isa, __ATOMIC_RELAXED);
+    int isa = __atomic_load_n(&g_isa, __ATOMIC_ACQUIRE);
     if (isa < 0) {
         isa = detect_isa();
-        __atomic_store_n(&g_isa, isa, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_isa, isa, __ATOMIC_RELEASE);
     }
     return isa;
 }

@@ -764,7 +764,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/tblastn-fast/README.md">tblastn-fast</a></b><br><sub>NCBI BLAST+ 2.9.0 (<code>tblastn</code>/<code>blastx</code>) · <a href="https://blast.ncbi.nlm.nih.gov/">Code</a> · <a href="https://doi.org/10.1186/1471-2105-10-421">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-2-4-4-5x.svg" alt="2.4-4.5x"><br><sub>4.53× <code>tblastn</code> (500q × 37.9M) · 3.70× <code>blastx</code> 50k · 2.41× 575k (16t, default CPU)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-2-4-4-5x.svg" alt="2.4-4.5x"><br><sub>4.53× <code>tblastn</code> (500q × 37.9M) · 3.70× <code>blastx</code> 50k · 2.41× 575k (16t, default CPU) · v0.2.0: <code>blastx</code> 8t s3 1.49× / tot 1.06× vs v0.1.0</sub></td>
       <td><sub>21.3s → <b>4.69s</b> (<code>tblastn</code>) · 27.8s → <b>7.53s</b> (<code>blastx</code>)</sub></td>
       <td><sub>0.20G → <b>0.28G</b> RAM (0 VRAM)</sub></td>
       <td><sub>98.5–99.6% recall · r=0.996–0.998 · 100% frame</sub></td>
@@ -1109,7 +1109,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/tblastx-fast/README.md">tblastx-fast</a></b><br><sub>NCBI BLAST+ 2.9.0 (<code>tblastx</code> 6-frame vs 6-frame) · <a href="https://blast.ncbi.nlm.nih.gov/">Code</a> · <a href="https://doi.org/10.1186/1471-2105-10-421">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-2-5-3-3x.svg" alt="2.5-3.3x"><br><sub>3.32× <code>q50×s2000</code> · 2.85× <code>-seg no</code> · 2.46× 38Mb genome (16t, default CPU)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-2-5-3-3x.svg" alt="2.5-3.3x"><br><sub>3.32× <code>q50×s2000</code> · 2.85× <code>-seg no</code> · 2.46× 38Mb genome (16t, default CPU) · v0.2.0: 1.12× <code>s2000</code> (1t) · 1.10× <code>s4000</code> (8t) vs v0.1.0</sub></td>
       <td><sub>1.03s → <b>0.31s</b> (<code>s2000</code>) · 10.45s → <b>4.24s</b> (38Mb)</sub></td>
       <td><sub>17.4M → <b>5.1M</b> RAM (−3.4×, 0 VRAM)</sub></td>
       <td><sub>100.00% pair rec (r=0.9994–1.0) · v4/v5 DB</sub></td>

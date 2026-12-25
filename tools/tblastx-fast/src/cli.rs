@@ -390,7 +390,7 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
             "-window_size" => {
                 let s = next_val(&mut i, a)?;
                 let v = s.parse::<i32>().map_err(|_| format!("Invalid -window_size '{s}'"))?;
-                if v < 0 || v > 1024 {
+                if !(0..=1024).contains(&v) {
                     return Err(format!("-window_size must be in 0..=1024 (got '{s}')"));
                 }
                 cfg.window_size = Some(v);

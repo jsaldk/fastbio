@@ -238,11 +238,11 @@ fn inflate(data: &[u8], out: &mut Vec<u8>) -> Result<usize, String> {
                             }
                             17 => {
                                 let rep = br.read_bits(3)? as usize + 3;
-                                for _ in 0..rep { lengths.push(0); }
+                                lengths.extend(std::iter::repeat_n(0, rep));
                             }
                             18 => {
                                 let rep = br.read_bits(7)? as usize + 11;
-                                for _ in 0..rep { lengths.push(0); }
+                                lengths.extend(std::iter::repeat_n(0, rep));
                             }
                             _ => return Err("invalid code length symbol".into()),
                         }

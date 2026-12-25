@@ -66,6 +66,7 @@ pub fn parse_fasta_bytes(bytes: &[u8], is_nucl: bool, source_name: &str) -> Resu
                     "{source_name}: malformed FASTA (sequence data before '>' header)"
                 ));
             }
+            cur_seq.reserve(line.len());
             for &b in line {
                 if b.is_ascii_whitespace() {
                     continue;

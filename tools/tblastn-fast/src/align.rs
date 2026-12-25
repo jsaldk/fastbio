@@ -1,7 +1,7 @@
 //! Exact affine-gap X-drop Smith-Waterman alignment and traceback with zero-allocation
 //! reusable thread-local scratch buffers.
 
-use crate::alphabet::aa_to_ascii;
+use crate::alphabet::{aa_to_ascii, ALPHABET_SIZE};
 use crate::matrix::ScoreMatrix;
 
 const NEG_INF: i32 = -1_000_000_000;
@@ -40,8 +40,11 @@ pub struct AlignScratch {
     tb_buf: Vec<u8>,
     row_jlo: Vec<usize>,
     row_off: Vec<usize>,
+    left_ops: Vec<EditOp>,
+    right_ops: Vec<EditOp>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn half_traceback(
     q: &[u8],
     seed_q: usize,
@@ -98,6 +101,7 @@ fn half_traceback(
 
     for i in 1..=q_len {
         let qa = if dir > 0 { q[seed_q + i - 1] } else { q[seed_q - i] };
+        let mrow = &matrix.scores[(qa as usize) * ALPHABET_SIZE..];
         let prev_lo = j_lo;
         let prev_hi = j_hi;
 
@@ -154,13 +158,13 @@ fn half_traceback(
             };
 
             let sa = if dir > 0 { s[seed_s + j - 1] } else { s[seed_s - j] };
-            let diag_h = if j - 1 >= prev_lo && j - 1 <= prev_hi {
+            let diag_h = if j > prev_lo && j - 1 <= prev_hi {
                 sc.h_prev[j - 1 - prev_lo]
             } else {
                 NEG_INF
             };
             let d_val = if diag_h > NEG_INF / 2 {
-                diag_h + matrix.score(qa, sa)
+                diag_h + (mrow[sa as usize] as i32)
             } else {
                 NEG_INF
             };
@@ -292,14 +296,18 @@ pub fn align_gapped_traceback_with_scratch(
     x_drop_final: i32,
     sc: &mut AlignScratch,
 ) -> AlignmentResult {
-    let mut left_ops = Vec::new();
-    let mut right_ops = Vec::new();
+    let mut left_ops = std::mem::take(&mut sc.left_ops);
+    let mut right_ops = std::mem::take(&mut sc.right_ops);
     let (l_score, l_q, l_s) =
         half_traceback(q, seed_q, s, seed_s, -1, matrix, x_drop_final, sc, &mut left_ops);
     let (r_score, r_q, r_s) =
         half_traceback(q, seed_q, s, seed_s, 1, matrix, x_drop_final, sc, &mut right_ops);
 
-    left_ops.extend_from_slice(&right_ops);
+    let mut ops = Vec::with_capacity(left_ops.len() + right_ops.len());
+    ops.extend_from_slice(&left_ops);
+    ops.extend_from_slice(&right_ops);
+    sc.left_ops = left_ops;
+    sc.right_ops = right_ops;
 
     let q_start = seed_q - l_q;
     let q_end = seed_q + r_q;
@@ -315,7 +323,7 @@ pub fn align_gapped_traceback_with_scratch(
     let mut gaps = 0usize;
     let mut prev_op = EditOp::Match;
 
-    for &op in &left_ops {
+    for &op in &ops {
         match op {
             EditOp::Match => {
                 let qa = q[qi];
@@ -356,13 +364,13 @@ pub fn align_gapped_traceback_with_scratch(
         q_end,
         s_start,
         s_end,
-        align_len: left_ops.len(),
+        align_len: ops.len(),
         nident,
         mismatch,
         gapopen,
         gaps,
         positive,
-        ops: left_ops,
+        ops,
     }
 }
 

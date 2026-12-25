@@ -628,11 +628,11 @@ fn run_stage1_cpu(
 
     // Parallel SIMD conversion of subj_concat -> subj_a10
     let mut subj_a10 = vec![0u8; n];
-    let n_conv = num_threads.min(16).max(1);
+    let n_conv = num_threads.clamp(1, 16);
     if n_conv == 1 || n < 65536 {
         simd::convert_a10(subj_concat, &mut subj_a10);
     } else {
-        let chunk = (n + n_conv - 1) / n_conv;
+        let chunk = n.div_ceil(n_conv);
         let dst_ptr = subj_a10.as_mut_ptr() as usize;
         std::thread::scope(|scope| {
             for t in 0..n_conv {
@@ -651,20 +651,18 @@ fn run_stage1_cpu(
         });
     }
 
-    // Build fine-grained (seed_idx, pos_begin, pos_end) work units for balanced work-stealing
-    let mut tasks: Vec<(usize, u32, u32)> = Vec::new();
-    for (si, st) in q_pool.seeds.iter().enumerate() {
-        let span = st.span as usize;
-        if n < span {
-            continue;
+    // Build fine-grained (pos_begin, pos_end) blocks grouped so each thread scans
+    // all seeds against the same L2-hot slice of subj_a10 + subj_concat.
+    let mut tasks: Vec<(u32, u32)> = Vec::new();
+    let max_span = q_pool.seeds.iter().map(|s| s.span).max().unwrap_or(6) as usize;
+    let mut p = 0u32;
+    let total_pos = n as u32;
+    while p < total_pos {
+        let pe = (p + CPU_SCAN_BLOCK).min(total_pos);
+        if (p as usize) + max_span <= n || q_pool.seeds.iter().any(|s| (p as usize) + (s.span as usize) <= n) {
+            tasks.push((p, pe));
         }
-        let pos_limit = (n - span + 1) as u32;
-        let mut p = 0u32;
-        while p < pos_limit {
-            let pe = (p + CPU_SCAN_BLOCK).min(pos_limit);
-            tasks.push((si, p, pe));
-            p = pe;
-        }
+        p = pe;
     }
     if tasks.is_empty() {
         return;
@@ -673,26 +671,36 @@ fn run_stage1_cpu(
     let n_workers = num_threads.min(tasks.len()).max(1);
     if n_workers == 1 {
         let mut buf = Vec::new();
-        for &(si, pb, pe) in &tasks {
-            let st = &q_pool.seeds[si];
-            simd::scan_spaced_seed(
-                subj_concat,
-                &subj_a10,
-                pb,
-                pe,
-                &st.mask,
-                &q_pool.concat_seq,
-                &q_pool.pos_to_unit,
-                &q_pool.unit_cutoffs,
-                &st.bitset,
-                &st.offsets,
-                &st.entries,
-                matrix_scores,
-                seed_score_min,
-                x_drop_ungap,
-                &mut buf,
-            );
-            out_hits.extend_from_slice(&buf);
+        for &(pb, pe) in &tasks {
+            for st in &q_pool.seeds {
+                let span = st.span as usize;
+                if n < span {
+                    continue;
+                }
+                let pos_limit = (n - span + 1) as u32;
+                let end = pe.min(pos_limit);
+                if pb >= end {
+                    continue;
+                }
+                simd::scan_spaced_seed(
+                    subj_concat,
+                    &subj_a10,
+                    pb,
+                    end,
+                    &st.mask,
+                    &q_pool.concat_seq,
+                    &q_pool.pos_to_unit,
+                    &q_pool.unit_cutoffs,
+                    &st.bitset,
+                    &st.offsets,
+                    &st.entries,
+                    matrix_scores,
+                    seed_score_min,
+                    x_drop_ungap,
+                    &mut buf,
+                );
+                out_hits.extend_from_slice(&buf);
+            }
         }
         return;
     }
@@ -712,26 +720,36 @@ fn run_stage1_cpu(
                     if ti >= tasks_ref.len() {
                         break;
                     }
-                    let (si, pb, pe) = tasks_ref[ti];
-                    let st = &q_pool.seeds[si];
-                    simd::scan_spaced_seed(
-                        subj_concat,
-                        subj_a10_ref,
-                        pb,
-                        pe,
-                        &st.mask,
-                        &q_pool.concat_seq,
-                        &q_pool.pos_to_unit,
-                        &q_pool.unit_cutoffs,
-                        &st.bitset,
-                        &st.offsets,
-                        &st.entries,
-                        matrix_scores,
-                        seed_score_min,
-                        x_drop_ungap,
-                        &mut buf,
-                    );
-                    slot.extend_from_slice(&buf);
+                    let (pb, pe) = tasks_ref[ti];
+                    for st in &q_pool.seeds {
+                        let span = st.span as usize;
+                        if n < span {
+                            continue;
+                        }
+                        let pos_limit = (n - span + 1) as u32;
+                        let end = pe.min(pos_limit);
+                        if pb >= end {
+                            continue;
+                        }
+                        simd::scan_spaced_seed(
+                            subj_concat,
+                            subj_a10_ref,
+                            pb,
+                            end,
+                            &st.mask,
+                            &q_pool.concat_seq,
+                            &q_pool.pos_to_unit,
+                            &q_pool.unit_cutoffs,
+                            &st.bitset,
+                            &st.offsets,
+                            &st.entries,
+                            matrix_scores,
+                            seed_score_min,
+                            x_drop_ungap,
+                            &mut buf,
+                        );
+                        slot.extend_from_slice(&buf);
+                    }
                 }
             });
         }
@@ -825,11 +843,11 @@ fn map_raw_hits(
         out
     };
 
-    let n_workers = num_threads.min(16).max(1);
+    let n_workers = num_threads.clamp(1, 16);
     if n_workers == 1 || raw_hits.len() < 32768 {
         return map_slice(raw_hits);
     }
-    let chunk = (raw_hits.len() + n_workers - 1) / n_workers;
+    let chunk = raw_hits.len().div_ceil(n_workers);
     let mut parts: Vec<Vec<CandidateSeed>> = vec![Vec::new(); n_workers];
     std::thread::scope(|scope| {
         for (t, slot) in parts.iter_mut().enumerate() {
@@ -1155,12 +1173,16 @@ fn run_stage3_traceback(
                 let mut hdr_cache: HashMap<u32, (String, String)> = HashMap::new();
                 let mut scratch = AlignScratch::default();
                 let mut seen_subjs: HashSet<u32> = HashSet::new();
+                type TracedSpanMap = HashMap<(u32, u32), Vec<(usize, usize, usize, usize)>>;
+                let mut traced_spans: TracedSpanMap = HashMap::new();
+                let mut cands: Vec<(CandidateSeed, i32)> = Vec::new();
                 loop {
                     let q_idx = next_ref.fetch_add(1, Ordering::Relaxed);
                     if q_idx >= orig_queries.len() {
                         break;
                     }
-                    let mut cands = by_q_ref[q_idx].clone();
+                    cands.clear();
+                    cands.extend_from_slice(&by_q_ref[q_idx]);
                     if cands.is_empty() {
                         continue;
                     }
@@ -1175,10 +1197,9 @@ fn run_stage3_traceback(
                     let oq = &orig_queries[q_idx];
                     let mut q_hsps: Vec<FinalHsp> = Vec::new();
                     seen_subjs.clear();
-                    let mut traced_spans: HashMap<(u32, u32), Vec<(usize, usize, usize, usize)>> =
-                        HashMap::new();
+                    traced_spans.clear();
 
-                    for (seed, _) in cands {
+                    for &(seed, _) in &cands {
                         let su = &subj_units[seed.s_unit as usize];
                         if !seen_subjs.contains(&su.orig_oid) {
                             if seen_subjs.len() >= max_targets_tb {

@@ -36,6 +36,28 @@ Benchmarked head-to-head against unmodified NCBI BLAST+ 2.9.0 `tblastn` and `bla
 
 \* In `blastx` with `-max_target_seqs 50`, >80% of pair differences against stock `blastx` occur on queries with >50 homologs swapping near rank #50 under composition-based score adjustment; true non-truncated recall on 575k Swiss-Prot is 98.5%+, with 100.00% exact frame/strand agreement and 99.80% coordinate overlap (`>= 80%`).
 
+### v0.1.0 → v0.2.0 CPU Optimizations & Measurements (Default `--device cpu`, 0 MiB VRAM — AMD EPYC 7452, AVX2)
+
+v0.2.0 adds:
+- SIMD masked bitset gather (`_mm256_mask_i32gather_epi32` / `_mm512_mask_i32gather_epi32`) with bitmask lane skipping (`__builtin_ctz`) and balanced-tree base-10 seed hashing in `csrc/simd_avx2.c` and `csrc/simd_avx512.c`.
+- 32-byte padded scoring matrix stride (`<< 5`) and hoisted symmetric row pointers `r0..r5` inside spaced-seed pre-filtering and ungapped X-drop extension.
+- AVX-512 reverse-strand (`frame < 0`) validation using strictly unaligned `_mm512_maskz_loadu_epi8` loads.
+- Stage 2 gapped X-drop fast no-mask path, hoisted `cutoff = best - x_drop_gap`, split forward/reverse pointer loops, and `restrict` qualifiers in `csrc/simd_scalar.c`.
+- Acquire/release atomic ISA cache in `csrc/simd_dispatch.c`.
+- L2-friendly Stage 1 task grouping (all seeds scanned per `subj_a10` block), Stage 3 `AlignScratch` op-buffer reuse and hoisted `traced_spans`/`cands` buffers, shared `counts`/`write_ptr` buffers in `QueryPool::build`, and FASTA line capacity pre-reservation.
+
+Measured median-of-3 wall time and peak RSS (`tblastn` 100q/500q vs 37.9 Mbp *A. oryzae* RIB40 genome via `-subject`; `blastx` 500 DNA vs 14,069 *A. niger* proteins via v4 `.pin/.phr/.psq`, `-evalue 1e-5 -max_target_seqs 50`):
+
+| Workload | v0.1.0 Time (s) | v0.2.0 Time (s) | Speedup | v0.1.0 RSS (MB) | v0.2.0 RSS (MB) | Parity vs v0.1.0 |
+|---|---:|---:|---:|---:|---:|---|
+| `tblastn` 100q (1t) | 11.965 | 11.273 | **1.06x** | 214.1 | 209.8 | EXACT |
+| `tblastn` 100q (8t) | 2.133 | 2.191 | 0.97x | 220.1 | 213.5 | EXACT |
+| `tblastn` 100q (16t) | 1.415 | 1.381 | **1.02x** | 218.2 | 213.1 | EXACT |
+| `tblastn` 500q (16t) | 4.758 | 4.553 | **1.04x** | 300.1 | 302.5 | EXACT |
+| `blastx` 500q (1t) | 37.672 | 37.656 | 1.00x | 171.9 | 170.1 | EXACT |
+| `blastx` 500q (8t) | 5.647 | 5.327 | **1.06x** | 199.2 | 198.3 | EXACT |
+| `blastx` 500q (16t) | 3.505 | 3.455 | **1.01x** | 199.7 | 199.5 | EXACT |
+
 ### GPU Mode (Opt-In `--device gpu` / `--gpu 1`, Dual CUDA 13 & CUDA 12)
 
 Measured on Slurm GPU shards (each shard has 1 allocated host CPU core for Stage 3 traceback; Stage 1+2 GPU kernel time shown in parentheses). Output is 100% byte-identical (`sha256sum`) to CPU 1t/16t on every GPU and CUDA version.

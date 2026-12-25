@@ -118,20 +118,26 @@ void tblastn_avx2_convert_a10(const uint8_t *src_aa, uint32_t len, uint8_t *dst_
     }
 }
 
+static inline void avx2_pack_matrix_32(const int8_t * restrict matrix_26x26, int8_t m32[TBLASTN_ALPHA_SIZE * 32]) {
+    for (int r = 0; r < TBLASTN_ALPHA_SIZE; ++r) {
+        memcpy(m32 + (r << 5), matrix_26x26 + r * TBLASTN_ALPHA_SIZE, TBLASTN_ALPHA_SIZE);
+    }
+}
+
 static inline void avx2_ungapped_extend_spaced(
-    const uint8_t *q_concat,
-    uint32_t       q_pos,
-    const uint8_t *s_concat,
-    uint32_t       s_pos,
-    const int8_t  *matrix,
-    int32_t        x_drop,
-    int32_t       *out_score,
-    uint32_t      *out_q_start,
-    uint32_t      *out_q_end,
-    uint32_t      *out_s_start,
-    uint32_t      *out_s_end
+    const uint8_t * restrict q_concat,
+    uint32_t                 q_pos,
+    const uint8_t * restrict s_concat,
+    uint32_t                 s_pos,
+    const int8_t  * restrict m32,
+    int32_t                  x_drop,
+    int32_t       * restrict out_score,
+    uint32_t      * restrict out_q_start,
+    uint32_t      * restrict out_q_end,
+    uint32_t      * restrict out_s_start,
+    uint32_t      * restrict out_s_end
 ) {
-    int32_t score = (int32_t)matrix[(int)q_concat[q_pos] * TBLASTN_ALPHA_SIZE + (int)s_concat[s_pos]];
+    int32_t score = (int32_t)m32[((int)q_concat[q_pos] << 5) + (int)s_concat[s_pos]];
     int32_t best = score;
     int32_t best_left = 0;
 
@@ -142,7 +148,7 @@ static inline void avx2_ungapped_extend_spaced(
             uint8_t qa = q_concat[(int32_t)q_pos - k];
             uint8_t sa = s_concat[(int32_t)s_pos - k];
             if (qa == TBLASTN_SENTINEL || sa == TBLASTN_SENTINEL) break;
-            cur += (int32_t)matrix[(int)qa * TBLASTN_ALPHA_SIZE + (int)sa];
+            cur += (int32_t)m32[((int)qa << 5) + (int)sa];
             if (cur > best) {
                 best = cur;
                 best_left = k;
@@ -161,7 +167,7 @@ static inline void avx2_ungapped_extend_spaced(
             uint8_t qa = q_concat[q_pos + (uint32_t)r];
             uint8_t sa = s_concat[s_pos + (uint32_t)r];
             if (qa == TBLASTN_SENTINEL || sa == TBLASTN_SENTINEL) break;
-            cur += (int32_t)matrix[(int)qa * TBLASTN_ALPHA_SIZE + (int)sa];
+            cur += (int32_t)m32[((int)qa << 5) + (int)sa];
             if (cur > best) {
                 best = cur;
                 best_right = r + 1;
@@ -180,30 +186,37 @@ static inline void avx2_ungapped_extend_spaced(
 }
 
 uint32_t tblastn_avx2_scan_spaced_seed(
-    const uint8_t  *subj_concat,
-    const uint8_t  *subj_a10,
-    uint32_t        pos_begin,
-    uint32_t        pos_end,
-    const uint8_t   mask[6],
-    const uint8_t  *q_concat,
-    const uint32_t *q_pos_to_unit,
-    const int32_t  *q_unit_cutoffs,
-    const uint32_t *seed_bitset,
-    const uint32_t *seed_offsets,
-    const uint32_t *seed_entries,
-    const int8_t   *matrix_26x26,
-    int32_t         seed_score_min,
-    int32_t         x_drop_ungap,
-    SimdRawHit     *out_hits,
-    uint32_t        max_hits
+    const uint8_t  * restrict subj_concat,
+    const uint8_t  * restrict subj_a10,
+    uint32_t                  pos_begin,
+    uint32_t                  pos_end,
+    const uint8_t             mask[6],
+    const uint8_t  * restrict q_concat,
+    const uint32_t * restrict q_pos_to_unit,
+    const int32_t  * restrict q_unit_cutoffs,
+    const uint32_t * restrict seed_bitset,
+    const uint32_t * restrict seed_offsets,
+    const uint32_t * restrict seed_entries,
+    const int8_t   * restrict matrix_26x26,
+    int32_t                   seed_score_min,
+    int32_t                   x_drop_ungap,
+    SimdRawHit     * restrict out_hits,
+    uint32_t                  max_hits
 ) {
     uint32_t m0 = mask[0], m1 = mask[1], m2 = mask[2];
     uint32_t m3 = mask[3], m4 = mask[4], m5 = mask[5];
     uint32_t hit_count = 0;
 
-    const __m256i v_9   = _mm256_set1_epi32(9);
-    const __m256i v_10  = _mm256_set1_epi32(10);
-    const __m256i v_inv = _mm256_set1_epi32(-1);
+    int8_t m32[TBLASTN_ALPHA_SIZE * 32];
+    avx2_pack_matrix_32(matrix_26x26, m32);
+
+    const __m256i v_9     = _mm256_set1_epi32(9);
+    const __m256i v_10    = _mm256_set1_epi32(10);
+    const __m256i v_100   = _mm256_set1_epi32(100);
+    const __m256i v_10000 = _mm256_set1_epi32(10000);
+    const __m256i v_31    = _mm256_set1_epi32(31);
+    const __m256i v_one   = _mm256_set1_epi32(1);
+    const __m256i v_zero  = _mm256_setzero_si256();
     int32_t kbuf[8];
 
     uint32_t s_pos = pos_begin;
@@ -221,45 +234,58 @@ uint32_t tblastn_avx2_scan_spaced_seed(
                 _mm256_or_si256(_mm256_cmpgt_epi32(a2, v_9), _mm256_cmpgt_epi32(a3, v_9)),
                 _mm256_or_si256(_mm256_cmpgt_epi32(a4, v_9), _mm256_cmpgt_epi32(a5, v_9))));
 
-        __m256i k = _mm256_add_epi32(_mm256_mullo_epi32(a0, v_10), a1);
-        k = _mm256_add_epi32(_mm256_mullo_epi32(k, v_10), a2);
-        k = _mm256_add_epi32(_mm256_mullo_epi32(k, v_10), a3);
-        k = _mm256_add_epi32(_mm256_mullo_epi32(k, v_10), a4);
-        k = _mm256_add_epi32(_mm256_mullo_epi32(k, v_10), a5);
-        k = _mm256_blendv_epi8(k, v_inv, bad);
-        _mm256_storeu_si256((__m256i *)kbuf, k);
+        __m256i valid = _mm256_andnot_si256(bad, _mm256_set1_epi32(-1));
+        if (_mm256_testz_si256(valid, valid)) continue;
 
-        for (uint32_t lane = 0; lane < 8; ++lane) {
-            int32_t kv = kbuf[lane];
-            if (kv < 0) continue;
-            uint32_t ku = (uint32_t)kv;
-            if (((seed_bitset[ku >> 5] >> (ku & 31u)) & 1u) == 0u) continue;
+        /* Balanced tree multiply to cut serial latency vs 5x chained mullo by 10 */
+        __m256i p01 = _mm256_add_epi32(_mm256_mullo_epi32(a0, v_10), a1);
+        __m256i p23 = _mm256_add_epi32(_mm256_mullo_epi32(a2, v_10), a3);
+        __m256i p45 = _mm256_add_epi32(_mm256_mullo_epi32(a4, v_10), a5);
+        __m256i k = _mm256_add_epi32(
+            _mm256_add_epi32(_mm256_mullo_epi32(p01, v_10000), _mm256_mullo_epi32(p23, v_100)),
+            p45);
+        __m256i k_safe = _mm256_and_si256(k, valid);
+        __m256i word_idx = _mm256_srli_epi32(k_safe, 5);
+        __m256i bit_pos  = _mm256_and_si256(k_safe, v_31);
+        __m256i words = _mm256_mask_i32gather_epi32(
+            v_zero, (const int *)seed_bitset, word_idx, valid, 4);
+        __m256i hits = _mm256_and_si256(_mm256_srlv_epi32(words, bit_pos), v_one);
+        uint32_t hit_mask = (uint32_t)_mm256_movemask_ps(
+            _mm256_castsi256_ps(_mm256_cmpeq_epi32(hits, v_one)));
+        if (hit_mask == 0u) continue;
+
+        _mm256_storeu_si256((__m256i *)kbuf, k_safe);
+
+        while (hit_mask != 0u) {
+            uint32_t lane = (uint32_t)__builtin_ctz(hit_mask);
+            hit_mask &= hit_mask - 1u;
+            uint32_t ku = (uint32_t)kbuf[lane];
 
             uint32_t sp = s_pos + lane;
             uint32_t beg = seed_offsets[ku];
             uint32_t end = seed_offsets[ku + 1u];
-            int s0 = (int)subj_concat[sp + m0];
-            int s1 = (int)subj_concat[sp + m1];
-            int s2 = (int)subj_concat[sp + m2];
-            int s3 = (int)subj_concat[sp + m3];
-            int s4 = (int)subj_concat[sp + m4];
-            int s5 = (int)subj_concat[sp + m5];
+            const int8_t *r0 = m32 + ((int)subj_concat[sp + m0] << 5);
+            const int8_t *r1 = m32 + ((int)subj_concat[sp + m1] << 5);
+            const int8_t *r2 = m32 + ((int)subj_concat[sp + m2] << 5);
+            const int8_t *r3 = m32 + ((int)subj_concat[sp + m3] << 5);
+            const int8_t *r4 = m32 + ((int)subj_concat[sp + m4] << 5);
+            const int8_t *r5 = m32 + ((int)subj_concat[sp + m5] << 5);
 
             for (uint32_t idx = beg; idx < end; ++idx) {
                 uint32_t q_pos = seed_entries[idx];
-                int32_t s6 = (int32_t)matrix_26x26[(int)q_concat[q_pos + m0] * TBLASTN_ALPHA_SIZE + s0]
-                           + (int32_t)matrix_26x26[(int)q_concat[q_pos + m1] * TBLASTN_ALPHA_SIZE + s1]
-                           + (int32_t)matrix_26x26[(int)q_concat[q_pos + m2] * TBLASTN_ALPHA_SIZE + s2]
-                           + (int32_t)matrix_26x26[(int)q_concat[q_pos + m3] * TBLASTN_ALPHA_SIZE + s3]
-                           + (int32_t)matrix_26x26[(int)q_concat[q_pos + m4] * TBLASTN_ALPHA_SIZE + s4]
-                           + (int32_t)matrix_26x26[(int)q_concat[q_pos + m5] * TBLASTN_ALPHA_SIZE + s5];
+                int32_t s6 = (int32_t)r0[q_concat[q_pos + m0]]
+                           + (int32_t)r1[q_concat[q_pos + m1]]
+                           + (int32_t)r2[q_concat[q_pos + m2]]
+                           + (int32_t)r3[q_concat[q_pos + m3]]
+                           + (int32_t)r4[q_concat[q_pos + m4]]
+                           + (int32_t)r5[q_concat[q_pos + m5]];
                 if (s6 < seed_score_min) continue;
 
                 int32_t u_score;
                 uint32_t qs, qe, ss, se;
                 avx2_ungapped_extend_spaced(
                     q_concat, q_pos, subj_concat, sp,
-                    matrix_26x26, x_drop_ungap,
+                    m32, x_drop_ungap,
                     &u_score, &qs, &qe, &ss, &se);
                 uint32_t qu = q_pos_to_unit[q_pos];
                 if (u_score >= q_unit_cutoffs[qu]) {

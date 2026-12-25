@@ -65,12 +65,13 @@ pub struct Config {
     pub show_info: bool,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum CliAction {
     Run(Config),
     PrintAndExit(String),
 }
 
-pub const VERSION_STR: &str = "0.1.0";
+pub const VERSION_STR: &str = "0.2.0";
 
 fn help_text(mode: Mode) -> String {
     let name = mode.cli_name();
@@ -257,7 +258,7 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
             "-word_size" => {
                 let v = need_val(arg, &mut idx)?;
                 word_size = v.parse().map_err(|_| format!("Invalid -word_size '{v}'"))?;
-                if word_size < 2 || word_size > 7 {
+                if !(2..=7).contains(&word_size) {
                     return Err(format!("Unsupported -word_size '{word_size}' (supported: 2..7)"));
                 }
             }

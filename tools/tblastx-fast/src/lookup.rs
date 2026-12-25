@@ -46,6 +46,7 @@ impl QueryIndex {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     pub fn build(
         frame_inputs: Vec<(u32, i8, Vec<u8>, Vec<u8>, Vec<u8>)>,
         mat: &ScoreMatrix,
@@ -59,7 +60,7 @@ impl QueryIndex {
             ));
         }
         let table_size: usize = if word_size == 3 { 8000 } else { 400 };
-        let bitset_words: usize = (table_size + 31) / 32;
+        let bitset_words: usize = table_size.div_ceil(32);
 
         let mut q_concat = Vec::new();
         let mut q_seed_concat = Vec::new();
@@ -133,12 +134,12 @@ impl QueryIndex {
 
         // Precompute per-AA max row score for fast neighborhood pruning
         let mut max_row = [-128i32; NUM_STD_AA];
-        for a in 0..NUM_STD_AA {
+        for (a, slot) in max_row.iter_mut().enumerate().take(NUM_STD_AA) {
             let mut m = -128i32;
             for b in 0..NUM_STD_AA {
                 m = m.max(mat.score(a as u8, b as u8));
             }
-            max_row[a] = m;
+            *slot = m;
         }
 
         let mut nbr_cache: Vec<Option<Vec<u16>>> = vec![None; table_size];

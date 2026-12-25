@@ -24,14 +24,17 @@ fn main() -> ExitCode {
     }
 
     if cfg.show_version {
-        println!("tblastx: 2.9.0+ (tblastx-fast 0.1.0)");
+        println!("tblastx: 2.9.0+ (tblastx-fast {})", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
 
     if cfg.show_info {
         let det = simd::detect_level();
         let act = simd::active_level();
-        println!("tblastx-fast 0.1.0 (NCBI BLAST+ 2.9.0 tblastx drop-in)");
+        println!(
+            "tblastx-fast {} (NCBI BLAST+ 2.9.0 tblastx drop-in)",
+            env!("CARGO_PKG_VERSION")
+        );
         println!(
             "CPU SIMD: detected={} active={}",
             simd::level_name(det),

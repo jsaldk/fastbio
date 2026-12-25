@@ -4,6 +4,7 @@
 
 static int g_simd_override = -1;
 static int g_simd_detected = -1;
+static int g_simd_active_cached = -1;
 
 #if defined(__x86_64__) || defined(_M_X64)
 static void cpuid_ex(uint32_t leaf, uint32_t subleaf,
@@ -67,24 +68,37 @@ int tblastx_simd_detect(void) {
 #endif
 
 void tblastx_simd_set_override(int level) {
+    int ov;
     if (level < 0) {
-        g_simd_override = -1;
+        ov = -1;
     } else {
         int hw = tblastx_simd_detect();
-        g_simd_override = (level <= hw) ? level : hw;
+        ov = (level <= hw) ? level : hw;
     }
+    __atomic_store_n(&g_simd_override, ov, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_simd_active_cached, -1, __ATOMIC_RELEASE);
 }
 
 int tblastx_simd_active(void) {
-    if (g_simd_override >= 0) return g_simd_override;
-    const char *env = getenv("TBLASTX_FAST_SIMD");
-    if (env && env[0]) {
+    int cached = __atomic_load_n(&g_simd_active_cached, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cached >= 0, 1)) return cached;
+
+    int ov = __atomic_load_n(&g_simd_override, __ATOMIC_ACQUIRE);
+    int res;
+    if (ov >= 0) {
+        res = ov;
+    } else {
         int hw = tblastx_simd_detect();
-        if (strcmp(env, "scalar") == 0) return TBLASTX_SIMD_SCALAR;
-        if (strcmp(env, "avx2") == 0) return hw >= TBLASTX_SIMD_AVX2 ? TBLASTX_SIMD_AVX2 : hw;
-        if (strcmp(env, "avx512") == 0) return hw >= TBLASTX_SIMD_AVX512 ? TBLASTX_SIMD_AVX512 : hw;
+        res = hw;
+        const char *env = getenv("TBLASTX_FAST_SIMD");
+        if (env && env[0]) {
+            if (strcmp(env, "scalar") == 0) res = TBLASTX_SIMD_SCALAR;
+            else if (strcmp(env, "avx2") == 0) res = hw >= TBLASTX_SIMD_AVX2 ? TBLASTX_SIMD_AVX2 : hw;
+            else if (strcmp(env, "avx512") == 0) res = hw >= TBLASTX_SIMD_AVX512 ? TBLASTX_SIMD_AVX512 : hw;
+        }
     }
-    return tblastx_simd_detect();
+    __atomic_store_n(&g_simd_active_cached, res, __ATOMIC_RELEASE);
+    return res;
 }
 
 const char *tblastx_simd_name(int level) {

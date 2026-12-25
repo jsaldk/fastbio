@@ -9,7 +9,7 @@ use crate::alphabet::{AA_SENTINEL, ALPHABET_SIZE};
 /// Number of buckets for weight-6 seeds in the 10-letter reduced alphabet (`10^6`).
 pub const SEED_BUCKETS: usize = 1_000_000;
 /// Number of `u32` words in the 1,000,000-bit presence bitset (125 KB).
-pub const BITSET_WORDS: usize = (SEED_BUCKETS + 31) / 32;
+pub const BITSET_WORDS: usize = SEED_BUCKETS.div_ceil(32);
 /// Sentinel code for non-standard / masked / stop residues in the reduced alphabet.
 pub const A10_INVALID: u8 = 10;
 
@@ -140,9 +140,11 @@ impl QueryPool {
             })
             .collect();
 
+        let mut counts = vec![0u32; SEED_BUCKETS];
+        let mut write_ptr = vec![0u32; SEED_BUCKETS];
         let seeds = masks
             .iter()
-            .map(|&mask| build_seed_table(&q_a10, mask))
+            .map(|&mask| build_seed_table(&q_a10, mask, &mut counts, &mut write_ptr))
             .collect();
 
         Self {
@@ -156,7 +158,12 @@ impl QueryPool {
     }
 }
 
-fn build_seed_table(q_a10: &[u8], mask: [u8; 6]) -> SeedTable {
+fn build_seed_table(
+    q_a10: &[u8],
+    mask: [u8; 6],
+    counts: &mut [u32],
+    write_ptr: &mut [u32],
+) -> SeedTable {
     let span = (mask[5] as usize) + 1;
     let m0 = mask[0] as usize;
     let m1 = mask[1] as usize;
@@ -165,7 +172,7 @@ fn build_seed_table(q_a10: &[u8], mask: [u8; 6]) -> SeedTable {
     let m4 = mask[4] as usize;
     let m5 = mask[5] as usize;
 
-    let mut counts = vec![0u32; SEED_BUCKETS];
+    counts.fill(0);
     let n = q_a10.len();
     if n >= span {
         for pos in 0..=(n - span) {
@@ -176,11 +183,9 @@ fn build_seed_table(q_a10: &[u8], mask: [u8; 6]) -> SeedTable {
             let a4 = q_a10[pos + m4];
             let a5 = q_a10[pos + m5];
             if a0 < 10 && a1 < 10 && a2 < 10 && a3 < 10 && a4 < 10 && a5 < 10 {
-                let k = ((((a0 as usize * 10 + a1 as usize) * 10 + a2 as usize) * 10 + a3 as usize)
-                    * 10
-                    + a4 as usize)
-                    * 10
-                    + a5 as usize;
+                let k = (a0 as usize * 10 + a1 as usize) * 10000
+                    + (a2 as usize * 10 + a3 as usize) * 100
+                    + (a4 as usize * 10 + a5 as usize);
                 counts[k] += 1;
             }
         }
@@ -191,6 +196,7 @@ fn build_seed_table(q_a10: &[u8], mask: [u8; 6]) -> SeedTable {
     let mut acc = 0u32;
     for k in 0..SEED_BUCKETS {
         offsets[k] = acc;
+        write_ptr[k] = acc;
         let c = counts[k];
         if c > 0 {
             bitset[k >> 5] |= 1u32 << (k & 31);
@@ -199,7 +205,6 @@ fn build_seed_table(q_a10: &[u8], mask: [u8; 6]) -> SeedTable {
     }
     offsets[SEED_BUCKETS] = acc;
 
-    let mut write_ptr = offsets[..SEED_BUCKETS].to_vec();
     let mut entries = vec![0u32; acc as usize];
     if n >= span {
         for pos in 0..=(n - span) {
@@ -210,11 +215,9 @@ fn build_seed_table(q_a10: &[u8], mask: [u8; 6]) -> SeedTable {
             let a4 = q_a10[pos + m4];
             let a5 = q_a10[pos + m5];
             if a0 < 10 && a1 < 10 && a2 < 10 && a3 < 10 && a4 < 10 && a5 < 10 {
-                let k = ((((a0 as usize * 10 + a1 as usize) * 10 + a2 as usize) * 10 + a3 as usize)
-                    * 10
-                    + a4 as usize)
-                    * 10
-                    + a5 as usize;
+                let k = (a0 as usize * 10 + a1 as usize) * 10000
+                    + (a2 as usize * 10 + a3 as usize) * 100
+                    + (a4 as usize * 10 + a5 as usize);
                 let wp = &mut write_ptr[k];
                 entries[*wp as usize] = pos as u32;
                 *wp += 1;
@@ -242,7 +245,7 @@ mod tests {
             .iter()
             .map(|&c| ascii_to_aa(c))
             .collect();
-        let pool = QueryPool::build(&[seq.clone()], &[seq], &[30], &SPACED_SEEDS_4);
+        let pool = QueryPool::build(std::slice::from_ref(&seq), std::slice::from_ref(&seq), &[30], &SPACED_SEEDS_4);
         assert_eq!(pool.seeds.len(), 4);
         for st in &pool.seeds {
             assert!(st.entries.len() >= 25);

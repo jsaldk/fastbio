@@ -92,11 +92,15 @@ struct QueryStats {
 fn materialize_hsp(
     raw: &RawHsp,
     q_idx: &QueryIndex,
+    q_stats: &[QueryStats],
     s_frame: i8,
     s_aa: &[u8],
     mat: &ScoreMatrix,
 ) -> Option<(u32, ScoredHsp)> {
     let qf = q_idx.find_frame(raw.q_start)?;
+    if raw.score < q_stats[qf.q_idx as usize].min_raw {
+        return None;
+    }
     if raw.q_end > qf.concat_start + qf.len {
         return None;
     }
@@ -147,6 +151,7 @@ fn materialize_hsp(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_pair_hsps(
     q_idx: usize,
     q_nt_len: usize,
@@ -515,12 +520,9 @@ fn run_cpu_scan(
 
                         for raw in &raw_hsps {
                             if let Some((qi, hsp)) =
-                                materialize_hsp(raw, q_index, s_frame, &s_aa, mat)
+                                materialize_hsp(raw, q_index, q_stats, s_frame, &s_aa, mat)
                             {
-                                let qui = qi as usize;
-                                if hsp.raw_score >= q_stats[qui].min_raw {
-                                    local_hsps.push((qui, s_idx as u32, s_nt_len, hsp));
-                                }
+                                local_hsps.push((qi as usize, s_idx as u32, s_nt_len, hsp));
                             }
                         }
                     }
@@ -641,12 +643,9 @@ fn run_cpu_scan(
 
                             for raw in &raw_hsps {
                                 if let Some((qi, hsp)) =
-                                    materialize_hsp(raw, q_index, s_frame, &s_aa, mat)
+                                    materialize_hsp(raw, q_index, q_stats, s_frame, &s_aa, mat)
                                 {
-                                    let qui = qi as usize;
-                                    if hsp.raw_score >= q_stats[qui].min_raw {
-                                        pair_map.entry(qui).or_default().push(hsp);
-                                    }
+                                    pair_map.entry(qi as usize).or_default().push(hsp);
                                 }
                             }
                         }
@@ -814,14 +813,11 @@ fn run_gpu_scan(
         for raw in &raw_hsps {
             let sf = &s_frames_info[raw.s_frame_idx as usize];
             let s_slice = &s_concat[sf.s_off..sf.s_off + sf.s_len];
-            if let Some((qi, hsp)) = materialize_hsp(raw, q_index, sf.s_frame, s_slice, mat) {
-                let qui = qi as usize;
-                if hsp.raw_score >= q_stats[qui].min_raw {
-                    let entry = grouped
-                        .entry((qui, sf.s_idx))
-                        .or_insert_with(|| (sf.s_nt_len, Vec::new()));
-                    entry.1.push(hsp);
-                }
+            if let Some((qi, hsp)) = materialize_hsp(raw, q_index, q_stats, sf.s_frame, s_slice, mat) {
+                let entry = grouped
+                    .entry((qi as usize, sf.s_idx))
+                    .or_insert_with(|| (sf.s_nt_len, Vec::new()));
+                entry.1.push(hsp);
             }
         }
 

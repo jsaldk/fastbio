@@ -112,6 +112,26 @@ size_t tblastx_encode_words_avx512(
         }
         return n;
     }
+    if (word_size == 2) {
+        const __m512i v20 = _mm512_set1_epi16(20);
+        const __m512i v_inv = _mm512_set1_epi16((int16_t)0xFFFF);
+        size_t i = 0;
+        for (; i + 32 <= n; i += 32) {
+            __m512i a = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i *)(s_seq + i)));
+            __m512i b = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i *)(s_seq + i + 1)));
+            __mmask32 bad = _mm512_cmpge_epu16_mask(a, v20) | _mm512_cmpge_epu16_mask(b, v20);
+            __m512i code = _mm512_add_epi16(_mm512_mullo_epi16(a, v20), b);
+            __m512i res = _mm512_mask_mov_epi16(code, bad, v_inv);
+            _mm512_storeu_si512((void *)(out_words + i), res);
+        }
+        for (; i < n; ++i) {
+            uint8_t a = s_seq[i], b = s_seq[i + 1];
+            out_words[i] = (a < 20u && b < 20u)
+                ? (uint16_t)((uint32_t)a * 20u + (uint32_t)b)
+                : 0xFFFFu;
+        }
+        return n;
+    }
     return tblastx_encode_words_scalar(s_seq, s_len, word_size, out_words);
 }
 
@@ -233,21 +253,55 @@ uint32_t tblastx_scan_superblock_avx512(
 
         uint32_t bs = s_pos + base;
         uint32_t bs_sh = bs << 1;
+        uint32_t thresh = (bs - win_u) << 1;
 
-        for (uint32_t k = off_s; k < off_e; ++k) {
-            if (k + 6u < off_e) {
-                uint32_t dp = (s_pos - (uint32_t)entries[k + 6u]) & TBLASTX_CPU_DIAG_MASK;
-                __builtin_prefetch(&diag_buf[dp], 1, 1);
-            }
+        uint32_t k = off_s;
+        uint32_t pf_limit = (off_e > 12u) ? (off_e - 12u) : 0u;
+        for (; k < pf_limit; ++k) {
+            uint32_t dp = (s_pos - (uint32_t)entries[k + 12u]) & TBLASTX_CPU_DIAG_MASK;
+            __builtin_prefetch(&diag_buf[dp], 1, 3);
             uint32_t q_local = (uint32_t)entries[k];
             uint32_t d = (s_pos - q_local) & TBLASTX_CPU_DIAG_MASK;
             uint32_t prev = diag_buf[d];
+            if (__builtin_expect(prev < thresh, 1)) {
+                diag_buf[d] = bs_sh;
+                continue;
+            }
             uint32_t prev_pos = prev >> 1;
-            if (__builtin_expect((prev & 1u) == 0u, 1)) {
+            if ((prev & 1u) == 0u) {
                 uint32_t dist = bs - prev_pos;
-                if (__builtin_expect(dist > win_u, 1)) {
-                    diag_buf[d] = bs_sh;
-                } else if (dist >= wsize_u) {
+                if (dist >= wsize_u) {
+                    int32_t ext_end_s = (int32_t)s_pos;
+                    int32_t prev_s = (int32_t)(prev_pos - base);
+                    int connected = extend_ungapped_avx512(
+                        q_concat, (int32_t)q_concat_len,
+                        s_seq, (int32_t)s_len,
+                        (int32_t)(q_base + q_local), (int32_t)s_pos,
+                        (int32_t)word_size, prev_s, xdrop_raw, min_score,
+                        mat26x26, s_frame_idx, &ext_end_s,
+                        out_hsps, max_hsps, &count);
+                    if (connected) {
+                        diag_buf[d] = (((uint32_t)ext_end_s + base) << 1) | 1u;
+                    } else {
+                        diag_buf[d] = bs_sh;
+                    }
+                }
+            } else if (bs > prev_pos) {
+                diag_buf[d] = bs_sh;
+            }
+        }
+        for (; k < off_e; ++k) {
+            uint32_t q_local = (uint32_t)entries[k];
+            uint32_t d = (s_pos - q_local) & TBLASTX_CPU_DIAG_MASK;
+            uint32_t prev = diag_buf[d];
+            if (__builtin_expect(prev < thresh, 1)) {
+                diag_buf[d] = bs_sh;
+                continue;
+            }
+            uint32_t prev_pos = prev >> 1;
+            if ((prev & 1u) == 0u) {
+                uint32_t dist = bs - prev_pos;
+                if (dist >= wsize_u) {
                     int32_t ext_end_s = (int32_t)s_pos;
                     int32_t prev_s = (int32_t)(prev_pos - base);
                     int connected = extend_ungapped_avx512(

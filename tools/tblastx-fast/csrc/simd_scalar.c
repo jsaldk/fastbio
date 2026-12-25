@@ -215,17 +215,20 @@ uint32_t tblastx_scan_superblock_scalar(
             if (off_s == off_e) continue;
             uint32_t bs = s_pos + base;
             uint32_t bs_sh = bs << 1;
+            uint32_t thresh = (bs - win_u) << 1;
 
             for (uint32_t k = off_s; k < off_e; ++k) {
                 uint32_t q_local = (uint32_t)entries[k];
                 uint32_t d = (s_pos - q_local) & TBLASTX_CPU_DIAG_MASK;
                 uint32_t prev = diag_buf[d];
+                if (__builtin_expect(prev < thresh, 1)) {
+                    diag_buf[d] = bs_sh;
+                    continue;
+                }
                 uint32_t prev_pos = prev >> 1;
-                if (__builtin_expect((prev & 1u) == 0u, 1)) {
+                if ((prev & 1u) == 0u) {
                     uint32_t dist = bs - prev_pos;
-                    if (__builtin_expect(dist > win_u, 1)) {
-                        diag_buf[d] = bs_sh;
-                    } else if (dist >= wsize_u) {
+                    if (dist >= wsize_u) {
                         int32_t ext_end_s = (int32_t)s_pos;
                         int32_t prev_s = (int32_t)(prev_pos - base);
                         int connected = extend_ungapped_common(

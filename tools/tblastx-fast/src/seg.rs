@@ -109,8 +109,8 @@ fn trim_segment(seq: &[u8], lo: usize, hi: usize, min_len: usize, lnf: &LnFact) 
     for a in lo..=(hi + 1 - min_l) {
         let mut counts = [0u32; NUM_STD_AA];
         let mut valid = 0usize;
-        for b in a..=hi {
-            let aa = seq[b] as usize;
+        for (b, &res) in seq.iter().enumerate().take(hi + 1).skip(a) {
+            let aa = res as usize;
             if aa < NUM_STD_AA {
                 counts[aa] += 1;
                 valid += 1;
@@ -144,8 +144,8 @@ pub fn seg_mask(seq: &[u8], params: SegParams) -> Vec<u8> {
     let mut counts = [0u32; NUM_STD_AA];
     let mut valid = 0u32;
 
-    for i in 0..w {
-        let a = seq[i] as usize;
+    for &res in seq.iter().take(w) {
+        let a = res as usize;
         if a < NUM_STD_AA {
             counts[a] += 1;
             valid += 1;
@@ -178,7 +178,7 @@ pub fn seg_mask(seq: &[u8], params: SegParams) -> Vec<u8> {
         };
     }
 
-    let lnf = LnFact::new(n.min(512).max(32));
+    let lnf = LnFact::new(n.clamp(32, 512));
     let mut segs: Vec<(usize, usize)> = Vec::new();
     let mut left_limit = 0usize;
 

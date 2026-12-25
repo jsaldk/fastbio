@@ -39,6 +39,19 @@ Benchmarked head-to-head against unmodified NCBI BLAST+ 2.9.0 `tblastx` (`-evalu
 | `q20 vs 37.9 Mbp genome` (16t, default) | 4.31 s | 1.95 s | **2.21x** | 189.6 MB → 294.9 MB | 98.21% / 91.44% / 97.32% / `r=0.9981` |
 | `q50 vs 37.9 Mbp genome` (16t, default) | 10.45 s | 4.24 s | **2.46x** | 219.7 MB → 356.4 MB | 98.18% / 89.17% / 97.41% / `r=0.9990` |
 
+### CPU Mode v0.1.0 → v0.2.0 Upgrade (Default `--device cpu`, 0 MiB VRAM — x86-64 AVX2, Median of 3 Runs)
+
+`v0.2.0` adds an atomic cached SIMD dispatch level (eliminating per-call `getenv` overhead), a single-compare algebraic window threshold fast path in the two-hit diagonal ring scan, a branchless `k + 12` write-intent prefetch loop (`T0`), AVX2/AVX-512 `word_size == 2` word encoding, and `min_raw` hoisting prior to HSP sequence materialization.
+
+| Workload | Threads | v0.1.0 | v0.2.0 | Speedup (v0.1→v0.2) | Peak RSS (v0.1→v0.2) | Parity |
+|---|---|---|---|---|---|---|
+| `q50 vs s2000_v4` | 1t | 3.16 s | 2.83 s | **1.12x** (-10.4%) | 8.0 MB → 8.0 MB | byte-exact |
+| `q50 vs s2000_v4` | 8t | 0.49 s | 0.45 s | **1.09x** (-8.2%) | 5.0 MB → 5.0 MB | byte-exact |
+| `q50 vs s2000_v4` | 16t | 0.27 s | 0.25 s | **1.08x** (-7.4%) | 5.0 MB → 5.0 MB | byte-exact |
+| `q50 vs s4000_v4` | 1t | 6.26 s | 5.62 s | **1.11x** (-10.2%) | 10.0 MB → 10.0 MB | byte-exact |
+| `q50 vs s4000_v4` | 8t | 0.85 s | 0.77 s | **1.10x** (-9.4%) | 6.0 MB → 5.0 MB | byte-exact |
+| `q50 vs s4000_v4` | 16t | 0.47 s | 0.43 s | **1.09x** (-8.5%) | 5.0 MB → 5.0 MB | byte-exact |
+
 ### GPU Mode (Opt-In `--device gpu` / `--gpu 1`, Dual CUDA 13 & CUDA 12)
 
 Measured on single-CPU-core GPU shards (1 host CPU core for translation & post-processing). Output is **100% byte-identical (`sha256sum`)** to CPU 1t/16t across every GPU and CUDA toolkit version.

@@ -175,15 +175,15 @@ pub fn compute_evalues_and_filter(
         let mut loci: Vec<(usize, usize)> = Vec::new();
         let mut l_start = 0usize;
         let mut max_s_end = spans[0].3;
-        for j in 1..ng {
-            if spans[j].2 > max_s_end + locus_split_nt {
+        for (j, span) in spans.iter().enumerate().take(ng).skip(1) {
+            if span.2 > max_s_end + locus_split_nt {
                 if j - l_start >= 2 {
                     loci.push((l_start, j));
                 }
                 l_start = j;
-                max_s_end = spans[j].3;
+                max_s_end = span.3;
             } else {
-                max_s_end = max_s_end.max(spans[j].3);
+                max_s_end = max_s_end.max(span.3);
             }
         }
         if ng - l_start >= 2 {
