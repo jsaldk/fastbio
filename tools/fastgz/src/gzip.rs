@@ -139,6 +139,16 @@ fn parse_gzip_header(data: &[u8]) -> Option<GzipHeader> {
     })
 }
 
+fn block_alloc_error(_: std::collections::TryReserveError) -> io::Error {
+    io::ErrorKind::OutOfMemory.into()
+}
+
+fn block_buffer(capacity: usize) -> io::Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(capacity).map_err(block_alloc_error)?;
+    Ok(buffer)
+}
+
 /// Compress `input` as one RFC 1952 gzip member appended to `out`.
 /// Reuses `compressor` and `out` buffer to avoid per-chunk heap churn.
 fn compress_gzip_member(
@@ -147,11 +157,13 @@ fn compress_gzip_member(
     input: &[u8],
     out: &mut Vec<u8>,
 ) -> io::Result<()> {
+    out.try_reserve(BGZF_HEADER_LEN).map_err(block_alloc_error)?;
     let xfl = xfl_for_level(level);
     out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, xfl, 0xff]);
     deflate_raw_into(compressor, input, out)?;
     let crc = crc32fast::hash(input);
     let isize = input.len() as u32;
+    out.try_reserve(GZIP_TRAILER_LEN).map_err(block_alloc_error)?;
     out.extend_from_slice(&crc.to_le_bytes());
     out.extend_from_slice(&isize.to_le_bytes());
     Ok(())
@@ -166,6 +178,7 @@ fn compress_bgzf_members(
     out: &mut Vec<u8>,
 ) -> io::Result<()> {
     let start = out.len();
+    out.try_reserve(BGZF_HEADER_LEN).map_err(block_alloc_error)?;
     let xfl = xfl_for_level(level);
     out.extend_from_slice(&[
         0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, xfl, 0xff, 0x06, 0x00, b'B', b'C', 0x02,
@@ -174,6 +187,7 @@ fn compress_bgzf_members(
     deflate_raw_into(compressor, input, out)?;
     let crc = crc32fast::hash(input);
     let isize = input.len() as u32;
+    out.try_reserve(GZIP_TRAILER_LEN).map_err(block_alloc_error)?;
     out.extend_from_slice(&crc.to_le_bytes());
     out.extend_from_slice(&isize.to_le_bytes());
 
@@ -204,14 +218,14 @@ fn deflate_raw_into(compressor: &mut Compress, input: &[u8], out: &mut Vec<u8>) 
     compressor.reset();
     let needed = input.len() + 64;
     if out.capacity() - out.len() < needed {
-        out.reserve(needed);
+        out.try_reserve(needed).map_err(block_alloc_error)?;
     }
     let mut in_pos = 0;
     loop {
         let before_in = compressor.total_in();
         let before_out = compressor.total_out();
         if out.len() == out.capacity() {
-            out.reserve((input.len() / 2).max(4096));
+            out.try_reserve((input.len() / 2).max(4096)).map_err(block_alloc_error)?;
         }
         let status = compressor
             .compress_vec(&input[in_pos..], out, FlushCompress::Finish)
@@ -224,7 +238,7 @@ fn deflate_raw_into(compressor: &mut Compress, input: &[u8], out: &mut Vec<u8>) 
             Status::Ok => continue,
             Status::BufError => {
                 if consumed == 0 && produced == 0 {
-                    out.reserve(out.capacity().max(4096));
+                    out.try_reserve(out.capacity().max(4096)).map_err(block_alloc_error)?;
                 }
             }
         }
@@ -233,6 +247,7 @@ fn deflate_raw_into(compressor: &mut Compress, input: &[u8], out: &mut Vec<u8>) 
 
 fn read_chunk(reader: &mut impl Read, buf: &mut Vec<u8>, target: usize) -> io::Result<usize> {
     if buf.len() < target {
+        buf.try_reserve_exact(target - buf.len()).map_err(block_alloc_error)?;
         buf.resize(target, 0);
     }
     let mut total = 0;
@@ -303,12 +318,16 @@ pub fn compress_stream<R: Read + Send, W: Write>(
     } else {
         cfg.block_size.max(1024)
     };
+    let output_size = block_size
+        .checked_add(BGZF_HEADER_LEN + GZIP_TRAILER_LEN + 64)
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "block size too large"))?;
     let threads = workers(cfg.threads, true);
 
     if threads == 1 {
         let mut compressor = Compress::new(Compression::new(cfg.level), false);
-        let mut in_buf = Vec::with_capacity(block_size);
-        let mut out_buf = Vec::with_capacity(block_size + BGZF_HEADER_LEN + GZIP_TRAILER_LEN + 64);
+        let mut in_buf = block_buffer(block_size)?;
+        let mut out_buf = block_buffer(output_size)?;
         let mut any = false;
         loop {
             let n = read_chunk(&mut reader, &mut in_buf, block_size)?;
@@ -340,10 +359,8 @@ pub fn compress_stream<R: Read + Send, W: Write>(
     let (res_tx, res_rx) = chan::bounded::<io::Result<(u64, Vec<u8>)>>(threads * 2);
 
     for _ in 0..pool_size {
-        let _ = in_free_tx.send(Vec::with_capacity(block_size));
-        let _ = out_free_tx.send(Vec::with_capacity(
-            block_size + BGZF_HEADER_LEN + GZIP_TRAILER_LEN + 64,
-        ));
+        let _ = in_free_tx.send(block_buffer(block_size)?);
+        let _ = out_free_tx.send(block_buffer(output_size)?);
         let _ = slot_tx.send(());
     }
 
@@ -366,9 +383,17 @@ pub fn compress_stream<R: Read + Send, W: Write>(
                         let _ = in_free_tx.try_send(in_buf);
                         break;
                     }
-                    let mut out_buf = out_free_rx.try_recv().unwrap_or_else(|_| {
-                        Vec::with_capacity(block_size + BGZF_HEADER_LEN + GZIP_TRAILER_LEN + 64)
-                    });
+                    let mut out_buf = match out_free_rx.try_recv() {
+                        Ok(buf) => buf,
+                        Err(_) => match block_buffer(output_size) {
+                            Ok(buf) => buf,
+                            Err(e) => {
+                                cancelled.store(true, Ordering::Release);
+                                let _ = res_tx.send(Err(e));
+                                break;
+                            }
+                        },
+                    };
                     out_buf.clear();
                     let res = if cfg.bgzf {
                         compress_bgzf_members(&mut compressor, cfg.level, &in_buf, &mut out_buf)
@@ -409,9 +434,10 @@ pub fn compress_stream<R: Read + Send, W: Write>(
                 if cancelled_r.load(Ordering::Acquire) {
                     break;
                 }
-                let mut in_buf = in_free_rx
-                    .try_recv()
-                    .unwrap_or_else(|_| Vec::with_capacity(block_size));
+                let mut in_buf = match in_free_rx.try_recv() {
+                    Ok(buf) => buf,
+                    Err(_) => block_buffer(block_size)?,
+                };
                 let n = read_chunk(&mut reader, &mut in_buf, block_size)?;
                 if n == 0 {
                     break;
@@ -1567,6 +1593,19 @@ mod tests {
             out.push(b'\n');
         }
         out
+    }
+
+    #[test]
+    fn oversized_blocks_are_rejected_before_output() {
+        for threads in [1, 4, 24] {
+            for block_size in [usize::MAX, isize::MAX as usize] {
+                let mut out = Vec::new();
+                let cfg = CompressConfig { level: 1, threads, block_size, bgzf: false };
+                let error = compress_stream(io::empty(), &mut out, cfg).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+                assert!(out.is_empty());
+            }
+        }
     }
 
     #[test]
