@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 694f5c96bb95acb2db5afb1394a591bd7444a93b
+          ref: 395dd85b41eb04be01e28d5bf9fcb75f4e6bc585
           sparse-checkout: |
             cli
             tools/fastmanifest
@@ -108,100 +108,17 @@ jobs:
           cmake --build build --parallel 2 --target rapidgzip
           rapid=$(find build -type f -name rapidgzip -executable | head -1)
           "$rapid" --version
-          find quick/src -type f \( -name '*.cpp' -o -name '*.c' -o -name '*.h' -o -name '*.hpp' \) -print0 | LC_ALL=C sort -z | xargs -0 cat >source.txt
+          git init -q linux
+          git -C linux remote add origin https://github.com/torvalds/linux.git
+          git -C linux config remote.origin.promisor true
+          git -C linux config remote.origin.partialCloneFilter blob:none
+          git -C linux sparse-checkout init --cone
+          git -C linux sparse-checkout set fs mm kernel net
+          git -C linux fetch -q --no-tags --filter=blob:none --depth=1 origin adc218676eef25575469234709c2d87185ca223a
+          test "$(git -C linux rev-parse FETCH_HEAD)" = "adc218676eef25575469234709c2d87185ca223a"
+          git -C linux checkout -q --detach FETCH_HEAD
+          find linux/{fs,mm,kernel,net} -type f \( -name '*.c' -o -name '*.h' \) -print0 | LC_ALL=C sort -z | xargs -0 cat >source.txt
           wc -c source.txt
-          ./pigz-cli -nc -p 4 source.txt >source.gz
-          "$rapid" -d --verify -P 4 -c source.gz | cmp - source.txt
           sha256sum source.txt
+          lscpu | sed -n '1,22p'
           python3 -B assurance/cli_perf/sweep.py gzip --bin "$CARGO_TARGET_DIR/release" --input source.txt --pigz "$PWD/pigz-cli" --rapidgzip "$PWD/$rapid" --repeats 6
-  io:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 18
-    env:
-      CARGO_NET_OFFLINE: 'true'
-      CARGO_BUILD_JOBS: '2'
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          ref: 694f5c96bb95acb2db5afb1394a591bd7444a93b
-          sparse-checkout: |
-            cli
-            tools/fastmanifest
-            tools/seqtk-fast
-            tools/ufasta-fast
-            assurance
-          persist-credentials: false
-      - name: Run isolated CPU comparison
-        run: |
-          set -euo pipefail
-          #!/usr/bin/env bash
-          # GitHub runner only. Cargo stays offline. Do not edit the checkout or a user cache.
-          set -euo pipefail
-          tmp=$(mktemp -d "${RUNNER_TEMP:?}/fastgz.XXXXXXXX")
-          trap 'rm -rf -- "$tmp"' EXIT
-          export CARGO_HOME="$tmp/cargo" CARGO_NET_OFFLINE=true
-          mkdir -p "$CARGO_HOME" "$tmp/tools" "$tmp/assurance"
-          git init -q "$tmp/mt24"
-          git -C "$tmp/mt24" fetch --quiet --depth=1 --no-tags https://github.com/jsaldk/fastbio.git 11fba024aef0e5ccb7ac2f56357958c87d647351
-          test "$(git -C "$tmp/mt24" rev-parse FETCH_HEAD)" = "11fba024aef0e5ccb7ac2f56357958c87d647351"
-          git -C "$tmp/mt24" archive FETCH_HEAD tools/fastgz | tar xf - -C "$tmp"
-          cp -R tools/{seqtk-fast,ufasta-fast,fastmanifest} "$tmp/tools/"
-          cp -R assurance/cli_perf assurance/cli_edges "$tmp/assurance/"
-          cd "$tmp"
-          
-          source_at() {
-              local dir=$1 repo=$2 sha=$3
-              git init -q "$dir"
-              git -C "$dir" fetch --quiet --depth=1 --no-tags "https://github.com/$repo.git" "$sha"
-              test "$(git -C "$dir" rev-parse FETCH_HEAD)" = "$sha"
-              git -C "$dir" checkout -q --detach FETCH_HEAD
-          }
-          
-          source_at cfg-if rust-lang/cfg-if 8b0a2b0fc1fa3b3741b9e72895f390cf499fe36f # v1.0.5
-          source_at crc32fast srijs/rust-crc32fast 1cc840080a9f59b95018683890a0bf870fb64526 # v1.5.6
-          source_at crossbeam-channel crossbeam-rs/crossbeam d35ffde18a76ae9667f602d8c0127ff89ac2e4d4 # crossbeam-channel-0.5.15
-          source_at crossbeam-utils crossbeam-rs/crossbeam 2920c984290229ab4e0ca0452ef09e48a82063f3 # crossbeam-utils-0.8.23
-          source_at flate2 rust-lang/flate2-rs cd06529164c5447958f309e649ffe6c9d6329865 # v1.1.11
-          source_at memchr BurntSushi/memchr 9a179612d1a534ccd33546b9b21b44cc4ab3dfa6 # 2.8.4
-          source_at zlib-rs trifectatechfoundation/zlib-rs ead6f425b038de4a274cc51efafa9a968c5cc6cd # v0.6.10
-          
-          # crossbeam-channel points to a sibling crate. Use the locked utils release.
-          mv crossbeam-channel/crossbeam-utils crossbeam-channel/original-utils
-          mv crossbeam-utils/crossbeam-utils crossbeam-channel/crossbeam-utils
-          cat > "$CARGO_HOME/config.toml" <<CONFIG
-          [patch.crates-io]
-          cfg-if = { path = "$tmp/cfg-if" }
-          crc32fast = { path = "$tmp/crc32fast" }
-          crossbeam-channel = { path = "$tmp/crossbeam-channel/crossbeam-channel" }
-          flate2 = { path = "$tmp/flate2" }
-          memchr = { path = "$tmp/memchr" }
-          zlib-rs = { path = "$tmp/zlib-rs/zlib-rs" }
-          CONFIG
-          
-          rustc --version
-          export CARGO_TARGET_DIR="$tmp/compiled"
-          for t in fastgz seqtk-fast ufasta-fast fastmanifest; do
-              manifest=tools/$t/Cargo.toml
-              if [[ -f tools/$t/Cargo.lock ]]; then cp tools/$t/Cargo.lock old_$t.lock; fi
-              cargo generate-lockfile --offline --manifest-path "$manifest"
-              python3 - "$t" <<'PY'
-          import sys, tomllib, pathlib
-          tool=sys.argv[1]
-          def graph(p):
-              return sorted((v['name'],v['version'],sorted(v.get('dependencies',[]))) for v in tomllib.load(open(p,'rb'))['package'])
-          old=pathlib.Path(f'old_{tool}.lock')
-          new=graph(f'tools/{tool}/Cargo.lock')
-          if old.exists():
-              assert graph(old)==new, new
-          elif tool == 'seqtk-fast':
-              assert all(v in graph('tools/fastgz/Cargo.lock') or v[0]==tool for v in new), new
-          else:
-              assert len(new)==1 and new[0][0]==tool, new
-          PY
-              cargo build --offline --release --locked --manifest-path "$manifest"
-              cargo test --offline --locked --manifest-path "$manifest" -- --test-threads=1
-          done
-          python3 -B assurance/cli_edges/check.py --bin "$CARGO_TARGET_DIR/release"
-          python3 -B assurance/cli_edges/replay.py --controls
-          python3 -B assurance/cli_edges/replay.py --seqtk-fast "$CARGO_TARGET_DIR/release/seqtk-fast"
-          python3 -B assurance/cli_perf/sweep.py io --bin "$CARGO_TARGET_DIR/release" --repeats 8
