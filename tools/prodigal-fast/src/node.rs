@@ -260,74 +260,78 @@ pub fn intergenic_mod(n1: &Node, n2: &Node, st_wt: f64) -> f64 {
 
 pub fn record_overlapping_starts(nod: &mut [Node], tinf: &Training, flag: i32) {
     let nn = nod.len() as i32;
+    let st_wt = tinf.st_wt;
     for i in 0..nn as usize {
         nod[i].star_ptr = [-1; 3];
         if nod[i].ntype != STOP || nod[i].edge == 1 {
             continue;
         }
-        let ni = nod[i];
-        if ni.strand == 1 {
+        let ni_ndx = nod[i].ndx;
+        let ni_strand = nod[i].strand;
+        if ni_strand == 1 {
             let mut max_sc = -100.0f64;
+            let mut sp = [-1i32; 3];
             let mut j = i as i32 + 3;
             while j >= 0 {
                 let ju = j as usize;
-                if j >= nn || nod[ju].ndx > ni.ndx + 2 {
+                if j >= nn || nod[ju].ndx > ni_ndx + 2 {
                     j -= 1;
                     continue;
                 }
-                if nod[ju].ndx + MAX_SAM_OVLP < ni.ndx {
+                if nod[ju].ndx + MAX_SAM_OVLP < ni_ndx {
                     break;
                 }
-                let nj = nod[ju];
-                if nj.strand == 1 && nj.ntype != STOP {
-                    if nj.stop_val <= ni.ndx {
+                if nod[ju].strand == 1 && nod[ju].ntype != STOP {
+                    if nod[ju].stop_val <= ni_ndx {
                         j -= 1;
                         continue;
                     }
-                    let fr = (nj.ndx % 3) as usize;
-                    if flag == 0 && nod[i].star_ptr[fr] == -1 {
-                        nod[i].star_ptr[fr] = j;
+                    let fr = (nod[ju].ndx % 3) as usize;
+                    if flag == 0 && sp[fr] == -1 {
+                        sp[fr] = j;
                     } else if flag == 1 {
-                        let v = nj.cscore + nj.sscore + intergenic_mod(&ni, &nj, tinf.st_wt);
+                        let v = nod[ju].cscore + nod[ju].sscore + intergenic_mod(&nod[i], &nod[ju], st_wt);
                         if v > max_sc {
-                            nod[i].star_ptr[fr] = j;
-                            max_sc = nj.cscore + nj.sscore + intergenic_mod(&ni, &nj, tinf.st_wt);
+                            sp[fr] = j;
+                            max_sc = v;
                         }
                     }
                 }
                 j -= 1;
             }
+            nod[i].star_ptr = sp;
         } else {
             let mut max_sc = -100.0f64;
+            let mut sp = [-1i32; 3];
             let mut j = i as i32 - 3;
             while j < nn {
-                if j < 0 || nod[j as usize].ndx < ni.ndx - 2 {
+                if j < 0 || nod[j as usize].ndx < ni_ndx - 2 {
                     j += 1;
                     continue;
                 }
                 let ju = j as usize;
-                if nod[ju].ndx - MAX_SAM_OVLP > ni.ndx {
+                if nod[ju].ndx - MAX_SAM_OVLP > ni_ndx {
                     break;
                 }
-                let nj = nod[ju];
-                if nj.strand == -1 && nj.ntype != STOP {
-                    if nj.stop_val >= ni.ndx {
+                if nod[ju].strand == -1 && nod[ju].ntype != STOP {
+                    if nod[ju].stop_val >= ni_ndx {
                         j += 1;
                         continue;
                     }
-                    let fr = (nj.ndx % 3) as usize;
-                    if flag == 0 && nod[i].star_ptr[fr] == -1 {
-                        nod[i].star_ptr[fr] = j;
+                    let fr = (nod[ju].ndx % 3) as usize;
+                    if flag == 0 && sp[fr] == -1 {
+                        sp[fr] = j;
                     } else if flag == 1 {
-                        let v = nj.cscore + nj.sscore + intergenic_mod(&nj, &ni, tinf.st_wt);
+                        let v = nod[ju].cscore + nod[ju].sscore + intergenic_mod(&nod[ju], &nod[i], st_wt);
                         if v > max_sc {
-                            nod[i].star_ptr[fr] = j;
-                            max_sc = nj.cscore + nj.sscore + intergenic_mod(&nj, &ni, tinf.st_wt);
+                            sp[fr] = j;
+                            max_sc = v;
                         }
                     }
                 }
                 j += 1;
             }
+            nod[i].star_ptr = sp;
         }
     }
 }

@@ -11,6 +11,14 @@ pub fn f(prec: i32, x: f64) -> String {
     String::from_utf8_lossy(&buf[..n]).into_owned()
 }
 
+/// Append printf("%.{prec}f", x) directly into `out` without allocating a String.
+#[inline]
+pub fn push_into(out: &mut Vec<u8>, prec: i32, x: f64) {
+    let mut buf = [0u8; 400];
+    let n = fmt_into(&mut buf, prec, x);
+    out.extend_from_slice(&buf[..n]);
+}
+
 #[inline]
 pub fn fmt_into(buf: &mut [u8; 400], prec: i32, x: f64) -> usize {
     // fast path: common small finite values are formatted with an exact

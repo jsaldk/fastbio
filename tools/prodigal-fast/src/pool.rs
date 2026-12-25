@@ -11,11 +11,18 @@ pub fn default_threads() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
 }
 
-/// Run `f(i)` for i in 0..n using up to `threads` workers, collecting results in order.
-pub fn par_map<T: Send, F: Fn(usize) -> T + Sync>(n: usize, threads: usize, f: F) -> Vec<T> {
+/// Run `f(scratch, i)` for i in 0..n using up to `threads` workers, giving each
+/// worker one reusable scratch state created by `init`. Collects results in order.
+pub fn par_map_scratch<S, T, I, F>(n: usize, threads: usize, init: I, f: F) -> Vec<T>
+where
+    T: Send,
+    I: Fn() -> S + Sync,
+    F: Fn(&mut S, usize) -> T + Sync,
+{
     let threads = threads.max(1).min(n.max(1));
     if threads <= 1 || n <= 1 {
-        return (0..n).map(f).collect();
+        let mut sc = init();
+        return (0..n).map(|i| f(&mut sc, i)).collect();
     }
     let next = AtomicUsize::new(0);
     let mut slots: Vec<Option<T>> = (0..n).map(|_| None).collect();
@@ -23,20 +30,29 @@ pub fn par_map<T: Send, F: Fn(usize) -> T + Sync>(n: usize, threads: usize, f: F
     std::thread::scope(|s| {
         for _ in 0..threads {
             let next = &next;
+            let init = &init;
             let f = &f;
             let sp = &slot_ptr;
-            s.spawn(move || loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                if i >= n {
-                    break;
+            s.spawn(move || {
+                let mut sc = init();
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    let v = f(&mut sc, i);
+                    // SAFETY: each index is claimed by exactly one worker.
+                    unsafe { *sp.0.add(i) = Some(v) };
                 }
-                let v = f(i);
-                // SAFETY: each index is claimed by exactly one worker.
-                unsafe { *sp.0.add(i) = Some(v) };
             });
         }
     });
     slots.into_iter().map(|o| o.unwrap()).collect()
+}
+
+/// Run `f(i)` for i in 0..n using up to `threads` workers, collecting results in order.
+pub fn par_map<T: Send, F: Fn(usize) -> T + Sync>(n: usize, threads: usize, f: F) -> Vec<T> {
+    par_map_scratch(n, threads, || (), |_, i| f(i))
 }
 
 struct SendPtr<T>(*mut T);

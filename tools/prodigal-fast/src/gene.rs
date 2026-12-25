@@ -247,10 +247,14 @@ pub fn record_gene_data(genes: &mut [Gene], nod: &[Node], tinf: &Training, sctr:
         let sndx = g.stop_ndx as usize;
         let n = &nod[ndx];
         let s = &nod[sndx];
-        let partial_left = ((n.edge == 1 && n.strand == 1) || (s.edge == 1 && n.strand == -1)) as i32;
-        let partial_right = ((s.edge == 1 && n.strand == 1) || (n.edge == 1 && n.strand == -1)) as i32;
+        let partial_left = ((n.edge == 1 && n.strand == 1) || (s.edge == 1 && n.strand == -1)) as u8;
+        let partial_right = ((s.edge == 1 && n.strand == 1) || (n.edge == 1 && n.strand == -1)) as u8;
         let st_type = if n.edge == 1 { 3 } else { n.ntype as usize };
-        let mut gd = format!(
+        let gd = &mut g.gene_data;
+        gd.clear();
+        gd.reserve(96);
+        let _ = write!(
+            gd,
             "ID={}_{};partial={}{};start_type={};",
             sctr,
             i + 1,
@@ -259,25 +263,31 @@ pub fn record_gene_data(genes: &mut [Gene], nod: &[Node], tinf: &Training, sctr:
             TYPE_STRING[st_type]
         );
         let (m, sp, _) = rbs_desc(n, tinf);
-        gd.push_str("rbs_motif=");
-        gd.push_str(&m);
-        gd.push_str(";rbs_spacer=");
-        gd.push_str(&sp);
-        gd.push_str(";gc_cont=");
-        gd.push_str(&cfmt::f(3, n.gc_cont));
+        gd.extend_from_slice(b"rbs_motif=");
+        gd.extend_from_slice(m.as_bytes());
+        gd.extend_from_slice(b";rbs_spacer=");
+        gd.extend_from_slice(sp.as_bytes());
+        gd.extend_from_slice(b";gc_cont=");
+        cfmt::push_into(gd, 3, n.gc_cont);
         let conf = calculate_confidence(n.cscore + n.sscore, tinf.st_wt);
-        let sd = format!(
-            "conf={};score={};cscore={};sscore={};rscore={};uscore={};tscore={};",
-            cfmt::f(2, conf),
-            cfmt::f(2, n.cscore + n.sscore),
-            cfmt::f(2, n.cscore),
-            cfmt::f(2, n.sscore),
-            cfmt::f(2, n.rscore),
-            cfmt::f(2, n.uscore),
-            cfmt::f(2, n.tscore)
-        );
-        g.gene_data = gd.into_bytes();
-        g.score_data = sd.into_bytes();
+        let sd = &mut g.score_data;
+        sd.clear();
+        sd.reserve(96);
+        sd.extend_from_slice(b"conf=");
+        cfmt::push_into(sd, 2, conf);
+        sd.extend_from_slice(b";score=");
+        cfmt::push_into(sd, 2, n.cscore + n.sscore);
+        sd.extend_from_slice(b";cscore=");
+        cfmt::push_into(sd, 2, n.cscore);
+        sd.extend_from_slice(b";sscore=");
+        cfmt::push_into(sd, 2, n.sscore);
+        sd.extend_from_slice(b";rscore=");
+        cfmt::push_into(sd, 2, n.rscore);
+        sd.extend_from_slice(b";uscore=");
+        cfmt::push_into(sd, 2, n.uscore);
+        sd.extend_from_slice(b";tscore=");
+        cfmt::push_into(sd, 2, n.tscore);
+        sd.push(b';');
     }
 }
 

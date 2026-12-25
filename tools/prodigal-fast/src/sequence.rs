@@ -866,47 +866,38 @@ pub fn max_fr(n1: i32, n2: i32, n3: i32) -> i32 {
 
 /// calc_most_gc_frame port.
 pub fn calc_most_gc_frame(seq: &[u8], slen: usize) -> Vec<i32> {
-    let n = slen as i64;
     let mut fwd = vec![0i32; slen];
     let mut bwd = vec![0i32; slen];
     let mut tot = vec![0i32; slen];
     let mut gp = vec![-1i32; slen];
-    for i in 0..3i64 {
-        let mut j = i;
-        while j < n {
-            let ju = j as usize;
-            if j < 3 {
-                fwd[ju] = is_gc(seq, ju);
-            } else {
-                fwd[ju] = fwd[ju - 3] + is_gc(seq, ju);
-            }
-            let b = (n - j - 1) as usize;
-            if j < 3 {
-                bwd[b] = is_gc(seq, b);
-            } else {
-                bwd[b] = bwd[b + 3] + is_gc(seq, b);
-            }
-            j += 1;
-        }
+    let init = slen.min(3);
+    for j in 0..init {
+        fwd[j] = is_gc(seq, j);
+        let b = slen - j - 1;
+        bwd[b] = is_gc(seq, b);
     }
-    let half = (WINDOW / 2) as i64;
-    for i in 0..n {
-        let iu = i as usize;
-        tot[iu] = fwd[iu] + bwd[iu] - is_gc(seq, iu);
-        if i - half >= 0 {
-            tot[iu] -= fwd[(i - half) as usize];
-        }
-        if i + half < n {
-            tot[iu] -= bwd[(i + half) as usize];
-        }
+    for j in 3..slen {
+        fwd[j] = fwd[j - 3] + is_gc(seq, j);
+        let b = slen - j - 1;
+        bwd[b] = bwd[b + 3] + is_gc(seq, b);
     }
-    let mut i = 0i64;
-    while i < n - 2 {
-        let iu = i as usize;
-        let win = max_fr(tot[iu], tot[iu + 1], tot[iu + 2]);
-        for j in 0..3 {
-            gp[iu + j] = win;
+    let half = (WINDOW / 2) as usize;
+    for i in 0..slen {
+        let mut t = fwd[i] + bwd[i] - is_gc(seq, i);
+        if i >= half {
+            t -= fwd[i - half];
         }
+        if i + half < slen {
+            t -= bwd[i + half];
+        }
+        tot[i] = t;
+    }
+    let mut i = 0usize;
+    while i + 2 < slen {
+        let win = max_fr(tot[i], tot[i + 1], tot[i + 2]);
+        gp[i] = win;
+        gp[i + 1] = win;
+        gp[i + 2] = win;
         i += 3;
     }
     gp
@@ -914,17 +905,25 @@ pub fn calc_most_gc_frame(seq: &[u8], slen: usize) -> Vec<i32> {
 
 /// calc_mer_bg port for len=6 (both strands).
 pub fn calc_mer_bg6(seq: &[u8], rseq: &[u8], slen: usize, bg: &mut [f64; 4096]) {
-    let mut counts = vec![0i32; 4096];
+    let mut counts = [0i32; 4096];
     let mut glob: i32 = 0;
     if slen >= 6 {
-        for i in 0..(slen - 6 + 1) {
-            counts[mer6(seq, i)] += 1;
-            counts[mer6(rseq, i)] += 1;
+        let mut hf = mer6(seq, 0);
+        let mut hr = mer6(rseq, 0);
+        counts[hf] += 1;
+        counts[hr] += 1;
+        glob += 2;
+        for i in 1..(slen - 5) {
+            hf = (hf >> 2) | ((seq[i + 5] as usize) << 10);
+            hr = (hr >> 2) | ((rseq[i + 5] as usize) << 10);
+            counts[hf] += 1;
+            counts[hr] += 1;
             glob += 2;
         }
     }
+    let g = glob as f64;
     for i in 0..4096 {
-        bg[i] = (counts[i] as f64 * 1.0) / (glob as f64 * 1.0);
+        bg[i] = (counts[i] as f64) / g;
     }
 }
 

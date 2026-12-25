@@ -86,6 +86,21 @@ How to read these numbers:
   path, 16 Mbp on the GPU path, `PF_BATCH_MB` to change) and their
   precomputed tables, trading RAM for speed.
 
+### v0.2.0 vs v0.1.0 (CPU, AMD EPYC 7452 AVX2, `--device cpu`, median of 3 runs)
+
+| Input | Mode | Threads | Time v0.1.0 → v0.2.0 | Speedup | RAM v0.1.0 → v0.2.0 | Parity |
+|---|---|---|---|---|---|---|
+| Synthetic bacterial genome (5.0 Mbp) | single | 1 | 1.18 s → 1.14 s | **1.04x** | 132.8 MB → 132.9 MB | bit-exact (`cmp` gff/faa/fna) |
+| Synthetic bacterial genome (5.0 Mbp) | single | 16 | 0.84 s → 0.85 s | **1.00x** (profile 0.74 s → 0.71 s) | 130.2 MB → 130.2 MB | bit-exact (`cmp` gff/faa/fna) |
+| Synthetic metagenome (2,145 contigs, 20.0 Mbp) | meta | 1 | 5.08 s → 4.92 s | **1.03x** | 127.0 MB → 126.5 MB | bit-exact (`cmp` gff/faa/fna) |
+| Synthetic metagenome (2,145 contigs, 20.0 Mbp) | meta | 16 | 0.85 s → 0.85 s | **1.00x** (best 0.68 s → 0.65 s) | 155.1 MB → 154.1 MB | bit-exact (`cmp` gff/faa/fna) |
+
+Key v0.2.0 changes (all bit-exact vs Prodigal v2.6.3 and v0.1.0):
+* Hoisted reusable `EvalScratch` / `DpScratch` across metagenomic models and contigs via `pool::par_map_scratch` (meta `copy/reset`: 230.6 ms → 13.0 ms, **17.8x**).
+* Compact `dprog_lite_score` / `record_overlapping_starts_lite` avoiding 176-byte `Node` copies during model scoring, stack-allocated `dist_table`, and `OnceLock`-cached `PF_CHECK_DEQUE` / `PF_CHECK_LITE` env checks.
+* Single-pass linear `calc_most_gc_frame` (`train: gc frame+bias`: 113.3 ms → 93.5 ms, **1.21x**), stack/rolling `calc_mer_bg6` (`train: dicodon+coding`: 45.6 ms → 35.9 ms, **1.27x**), rolling `hexf`/`hexr` and clone-free `edge_siblings_pair` in `Group::build`, and allocation-free `cfmt::push_into` in `record_gene_data`.
+* Zero aligned user-buffer ZMM ops, pure CPU default, ELF path-remapped release build.
+
 ## Drop-In Usage
 
 The command line is upstream's, unchanged:

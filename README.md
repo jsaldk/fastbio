@@ -281,7 +281,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>Byte-identical output</sub></td>
     </tr>
     <tr>
-      <td rowspan="2"><b><a href="tools/prodigal-fast/README.md">prodigal-fast</a></b><br><sub>Prodigal v2.6.3 · <a href="https://github.com/hyattpd/Prodigal">Code</a> · <a href="https://doi.org/10.1186/1471-2105-11-119">Paper</a></sub></td>
+      <td rowspan="2"><b><a href="tools/prodigal-fast/README.md">prodigal-fast</a></b><br><sub>Prodigal v2.6.3 (v0.2.0) · <a href="https://github.com/hyattpd/Prodigal">Code</a> · <a href="https://doi.org/10.1186/1471-2105-11-119">Paper</a></sub></td>
       <td><sub>🟠 <b>GPU</b></sub></td>
       <td><img height="20" src="assets/badges/gpu-146-302x.svg" alt="146-302x"><br><sub>meta mode vs Prodigal 2.6.3 (RTX A5000)</sub></td>
       <td><sub>5853s → <b>19.4s</b> (679 Mbp, 16 thr)</sub></td>
@@ -290,7 +290,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-6-701x.svg" alt="6-701x"><br><sub>1 genome 6-46x · meta 25-701x (1-64 thr)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-6-701x.svg" alt="6-701x"><br><sub>1 genome 6-46× · meta 25-701× · 17.8× meta reset (v0.2)</sub></td>
       <td><sub>4847s → <b>6.91s</b> (679 Mbp meta, 64 thr)</sub></td>
       <td><sub>58M → <b>1.9G</b> RAM (0 VRAM)</sub></td>
       <td><sub>Identical gbk/faa/fna</sub></td>

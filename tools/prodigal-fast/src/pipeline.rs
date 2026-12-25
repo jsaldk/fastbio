@@ -296,32 +296,44 @@ fn ups_terms(seq: &[u8], start: i32) -> (u8, [u8; 32]) {
     (count as u8, t)
 }
 
-/// The edge-sibling scan of score_start_node, done literally once per edge
-/// state. Forward starts look at earlier nodes (already processed, so their
-/// edge flag may have been set by step 3); reverse starts at later ones.
-fn edge_siblings(nodes: &[Node], slen: i32, closed: bool) -> Vec<bool> {
+/// The edge-sibling scan of score_start_node for both fresh (edge == 1) and
+/// boundary-converted edge states, without cloning the node array.
+fn edge_siblings_pair(nodes: &[Node], slen: i32, closed: bool) -> [Vec<bool>; 2] {
     let nn = nodes.len();
-    let after = |n: &Node| -> bool {
-        n.edge == 1
-            || (n.ntype != STOP && !closed && ((n.ndx <= 2 && n.strand == 1) || (n.ndx >= slen - 3 && n.strand == -1)))
+    let is_bound = |n: &Node| -> bool {
+        n.ntype != STOP && !closed && ((n.ndx <= 2 && n.strand == 1) || (n.ndx >= slen - 3 && n.strand == -1))
     };
-    // edge nodes are rare (sequence boundaries only): check against them
-    let fwd_edges: Vec<usize> = (0..nn.min(500)).filter(|&j| after(&nodes[j])).collect();
-    let lo = nn.saturating_sub(501);
-    let rev_edges: Vec<usize> = (lo..nn).filter(|&j| nodes[j].edge == 1).collect();
-    let mut out = vec![false; nn];
-    for i in 0..nn {
+    let is_edge1 = |n: &Node| -> bool { n.edge == 1 || is_bound(n) };
+    let fwd_lim = nn.min(500);
+    let rev_lo = nn.saturating_sub(501);
+    let fwd_edges0: Vec<usize> = (0..fwd_lim).filter(|&j| is_edge1(&nodes[j])).collect();
+    let rev_edges0: Vec<usize> = (rev_lo..nn).filter(|&j| nodes[j].edge == 1).collect();
+    let mut sib0 = vec![false; nn];
+    for i in 0..fwd_lim {
         let n = &nodes[i];
-        if n.ntype == STOP {
-            continue;
-        }
-        if i < 500 && n.strand == 1 {
-            out[i] = fwd_edges.iter().any(|&j| j < i && nodes[j].stop_val == n.stop_val);
-        } else if (i as i64) >= nn as i64 - 500 && n.strand == -1 {
-            out[i] = rev_edges.iter().any(|&j| j > i && nodes[j].stop_val == n.stop_val);
+        if n.ntype != STOP && n.strand == 1 {
+            sib0[i] = fwd_edges0.iter().any(|&j| j < i && nodes[j].stop_val == n.stop_val);
         }
     }
-    out
+    let rev_start = nn.saturating_sub(500);
+    for i in rev_start..nn {
+        let n = &nodes[i];
+        if n.ntype != STOP && n.strand == -1 && !(i < 500 && n.strand == 1) {
+            sib0[i] = rev_edges0.iter().any(|&j| j > i && nodes[j].stop_val == n.stop_val);
+        }
+    }
+    if closed {
+        return [sib0.clone(), sib0];
+    }
+    let rev_edges1: Vec<usize> = (rev_lo..nn).filter(|&j| is_edge1(&nodes[j])).collect();
+    let mut sib1 = sib0.clone();
+    for i in rev_start..nn {
+        let n = &nodes[i];
+        if n.ntype != STOP && n.strand == -1 {
+            sib1[i] = rev_edges1.iter().any(|&j| j > i && nodes[j].stop_val == n.stop_val);
+        }
+    }
+    [sib0, sib1]
 }
 
 fn lite_nodes(nodes: &[Node], enc: &EncSeq, tt: i32, closed: bool, sib0: &[bool], sib1: &[bool]) -> Vec<crate::mscore::Lite> {
@@ -379,8 +391,22 @@ impl Group {
         let slen = enc.slen as i32;
         let sl = enc.slen;
         let _p = crate::pool::prof::a(10);
-        let hexf: Vec<u16> = (0..sl).map(|j| mer6(&enc.seq, j) as u16).collect();
-        let hexr: Vec<u16> = (0..sl).map(|j| mer6(&enc.rseq, sl - 1 - j) as u16).collect();
+        let mut hexf = vec![0u16; sl];
+        let mut hexr = vec![0u16; sl];
+        if sl > 0 {
+            let mut hf = mer6(&enc.seq, 0);
+            hexf[0] = hf as u16;
+            for j in 1..sl {
+                hf = (hf >> 2) | ((enc.seq[j + 5] as usize) << 10);
+                hexf[j] = hf as u16;
+            }
+            let mut hr = mer6(&enc.rseq, 0);
+            hexr[sl - 1] = hr as u16;
+            for p in 1..sl {
+                hr = (hr >> 2) | ((enc.rseq[p + 5] as usize) << 10);
+                hexr[sl - 1 - p] = hr as u16;
+            }
+        }
         drop(_p);
         let _p = crate::pool::prof::a(10);
         let mut mask_off = Vec::with_capacity(nodes.len() + 1);
@@ -448,17 +474,10 @@ impl Group {
         }
         drop(_p);
         let _p = crate::pool::prof::a(12);
-        let sib0 = edge_siblings(&nodes, slen, closed);
-        let sib1 = if closed {
-            sib0.clone()
-        } else {
-            let mut cn = nodes.clone();
-            convert_edges(&mut cn, slen, closed);
-            edge_siblings(&cn, slen, closed)
-        };
+        let sib = edge_siblings_pair(&nodes, slen, closed);
         let plan = crate::dpfast::DpPlan::new(&nodes);
         let chains = CodingChains::new(&nodes, &hexf, &hexr);
-        let lite = lite_nodes(&nodes, enc, tt, closed, &sib0, &sib1);
+        let lite = lite_nodes(&nodes, enc, tt, closed, &sib[0], &sib[1]);
         let frames = crate::mscore::FrameLists::new(&lite);
         Group {
             chains,
@@ -470,7 +489,7 @@ impl Group {
             ups_ids,
             ups_idx,
             ups_part,
-            sib: [sib0, sib1],
+            sib,
             plan,
             lite,
             frames,
@@ -514,17 +533,21 @@ impl Group {
         }
     }
 
-    /// Upstream-composition scores of every eligible start for one model.
-    fn ups_scores(&self, tinf: &Training, nn: usize) -> Vec<f64> {
+    /// Upstream-composition scores of every eligible start for one model,
+    /// reusing caller-owned `ups` and `blk` scratch buffers.
+    fn ups_scores_into(&self, tinf: &Training, nn: usize, ups: &mut Vec<f64>, blk: &mut Vec<f64>) {
         let mut w = [0.0f64; 128];
         for c in 0..32 {
             for b in 0..4 {
                 w[c * 4 + b] = 0.4 * tinf.st_wt * tinf.ups_comp[c][b];
             }
         }
-        let mut ups = vec![0.0f64; nn];
-        let mut blk = vec![0.0f64; self.ups_idx.len() / 32];
-        crate::simd::ups_sum(&self.ups_idx, &w, &mut blk);
+        ups.clear();
+        ups.resize(nn, 0.0);
+        let nblk_out = self.ups_idx.len() / 32;
+        blk.clear();
+        blk.resize(nblk_out, 0.0);
+        crate::simd::ups_sum(&self.ups_idx, &w, blk);
         for (r, &k) in self.ups_ids.iter().enumerate() {
             ups[k as usize] = blk[r];
         }
@@ -535,12 +558,19 @@ impl Group {
             }
             ups[k as usize] = u;
         }
+    }
+
+    /// Upstream-composition scores of every eligible start for one model.
+    fn ups_scores(&self, tinf: &Training, nn: usize) -> Vec<f64> {
+        let mut ups = Vec::new();
+        let mut blk = Vec::new();
+        self.ups_scores_into(tinf, nn, &mut ups, &mut blk);
         ups
     }
 
-    /// score_nodes for one model on compact arrays (see mscore.rs).
+    /// score_nodes for one model on compact arrays (see mscore.rs), reusing scratch buffers.
     #[allow(clippy::too_many_arguments)]
-    pub fn score_lite(
+    pub fn score_lite_scratch(
         &self,
         conv: bool,
         tinf: &Training,
@@ -549,6 +579,8 @@ impl Group {
         rank: &[u8; 28],
         raw: Option<&[f64]>,
         out: &mut crate::mscore::Scores,
+        ups: &mut Vec<f64>,
+        blk: &mut Vec<f64>,
     ) {
         use crate::mscore::*;
         use crate::pool::prof::a;
@@ -581,7 +613,7 @@ impl Group {
             }
         }
         let _a = a(3);
-        let ups = self.ups_scores(tinf, nn);
+        self.ups_scores_into(tinf, nn, ups, blk);
         let Scores { cscore, sscore, rscore, uscore, tscore, rbs, mot, edge } = out;
         for k in 0..nn {
             start_node_lite(
@@ -597,6 +629,23 @@ impl Group {
                 (&mut sscore[k], &mut rscore[k], &mut uscore[k], &mut tscore[k], &mut edge[k]),
             );
         }
+    }
+
+    /// score_nodes for one model on compact arrays (see mscore.rs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn score_lite(
+        &self,
+        conv: bool,
+        tinf: &Training,
+        lf: &LenFactor,
+        closed: bool,
+        rank: &[u8; 28],
+        raw: Option<&[f64]>,
+        out: &mut crate::mscore::Scores,
+    ) {
+        let mut ups = Vec::new();
+        let mut blk = Vec::new();
+        self.score_lite_scratch(conv, tinf, lf, closed, rank, raw, out, &mut ups, &mut blk);
     }
 
     fn motif(&self, k: usize, tinf: &Training, n: &mut Node) {
@@ -674,16 +723,134 @@ impl Group {
     }
 }
 
+/// Reusable scratch state hoisted across metagenomic models and contigs.
+#[derive(Default)]
+pub struct EvalScratch {
+    pub sc: crate::mscore::Scores,
+    pub nodes: Vec<Node>,
+    pub ups: Vec<f64>,
+    pub blk: Vec<f64>,
+    pub raw: Vec<f64>,
+    pub dp: crate::dpfast::DpScratch,
+}
+
+#[inline]
+fn check_lite() -> bool {
+    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var_os("PF_CHECK_LITE").is_some())
+}
+
+/// Raw coding sums (raw_coding_score pass 1) of up to 8 models at once, into `out`.
+pub fn raw_multi_into(grp: &Group, mm: &MetaModels, mids: &[i32], out: &mut Vec<f64>) {
+    let nn = grp.nodes.len();
+    out.clear();
+    out.resize(nn * mids.len(), 0.0);
+    let _a = crate::pool::prof::a(1);
+    grp.chains.run_multi(&mm.dc_all, mids, out, nn);
+}
+
 /// Raw coding sums (raw_coding_score pass 1) of up to 8 models at once.
 pub fn raw_multi(grp: &Group, mm: &MetaModels, mids: &[i32]) -> Vec<f64> {
-    let nn = grp.nodes.len();
-    let mut out = vec![0.0f64; nn * mids.len()];
-    let _a = crate::pool::prof::a(1);
-    grp.chains.run_multi(&mm.dc_all, mids, &mut out, nn);
+    let mut out = Vec::new();
+    raw_multi_into(grp, mm, mids, &mut out);
     out
 }
 
+/// Evaluate only the path score for one metagenomic model, using compact
+/// struct-of-arrays DP state (avoids copying/resetting 176-byte Nodes).
+#[allow(clippy::too_many_arguments)]
+pub fn meta_eval_score(
+    enc: &EncSeq,
+    grp: &Group,
+    converted: bool,
+    tinf: &Training,
+    lf: &LenFactor,
+    rank: &[u8; 28],
+    closed: bool,
+    raw: Option<&[f64]>,
+    scratch: &mut EvalScratch,
+) -> f64 {
+    use crate::pool::prof::a;
+    grp.score_lite_scratch(converted, tinf, lf, closed, rank, raw, &mut scratch.sc, &mut scratch.ups, &mut scratch.blk);
+    let score = {
+        let _a = a(4);
+        let nn = grp.lite.len();
+        scratch.dp.star_ptr.clear();
+        scratch.dp.star_ptr.resize(nn, [-1; 3]);
+        crate::dpfast::record_overlapping_starts_lite(&grp.lite, &scratch.sc, tinf.st_wt, &mut scratch.dp.star_ptr);
+        drop(_a);
+        let _b = a(8);
+        crate::dpfast::dprog_lite_score(&grp.lite, &scratch.sc, tinf.st_wt, &grp.plan, &mut scratch.dp)
+    };
+    if check_lite() {
+        let mut nodes = grp.nodes.clone();
+        reset_node_scores(&mut nodes);
+        scratch.sc.apply(&mut nodes);
+        record_overlapping_starts(&mut nodes, tinf, 1);
+        let ipath = crate::dpfast::dprog_with(&mut nodes, tinf, 1, &grp.plan);
+        let ref_sc = if ipath >= 0 { nodes[ipath as usize].score } else { 0.0 };
+        assert!(score.to_bits() == ref_sc.to_bits(), "dp_lite mismatch: {score} vs {ref_sc}");
+        let mut n2 = grp.nodes.clone();
+        if converted {
+            convert_edges(&mut n2, enc.slen as i32, closed);
+        }
+        reset_node_scores(&mut n2);
+        grp.score(enc, &mut n2, converted, tinf, lf, closed, rank);
+        for k in 0..n2.len() {
+            assert!(n2[k].cscore.to_bits() == scratch.sc.cscore[k].to_bits(), "lite cscore mismatch at node {k}");
+        }
+    }
+    score
+}
+
+/// Run one metagenomic model reusing `scratch`; leaves the evaluated node state in `scratch.nodes`.
+#[allow(clippy::too_many_arguments)]
+pub fn meta_eval_into(
+    enc: &EncSeq,
+    grp: &Group,
+    converted: bool,
+    tinf: &Training,
+    lf: &LenFactor,
+    rank: &[u8; 28],
+    closed: bool,
+    raw: Option<&[f64]>,
+    scratch: &mut EvalScratch,
+) -> (f64, i32) {
+    use crate::pool::prof::a;
+    grp.score_lite_scratch(converted, tinf, lf, closed, rank, raw, &mut scratch.sc, &mut scratch.ups, &mut scratch.blk);
+    {
+        let _a = a(6);
+        scratch.nodes.clear();
+        scratch.nodes.extend_from_slice(&grp.nodes);
+        reset_node_scores(&mut scratch.nodes);
+        scratch.sc.apply(&mut scratch.nodes);
+    }
+    if check_lite() {
+        let mut n2 = grp.nodes.clone();
+        if converted {
+            convert_edges(&mut n2, enc.slen as i32, closed);
+        }
+        reset_node_scores(&mut n2);
+        grp.score(enc, &mut n2, converted, tinf, lf, closed, rank);
+        for k in 0..n2.len() {
+            assert!(n2[k] == scratch.nodes[k], "lite mismatch at node {k}: {:?} vs {:?}", n2[k], scratch.nodes[k]);
+        }
+    }
+    let ipath = {
+        let _a = a(4);
+        record_overlapping_starts(&mut scratch.nodes, tinf, 1);
+        drop(_a);
+        let _b = a(8);
+        crate::dpfast::dprog_with_scratch(&mut scratch.nodes, tinf, 1, &grp.plan, &mut scratch.dp)
+    };
+    // upstream reads nodes[ipath].score; for ipath == -1 that is nodes[-1],
+    // which aliases the prev_size word of glibc's mmapped chunk header (0).
+    let sc = if ipath >= 0 { scratch.nodes[ipath as usize].score } else { 0.0 };
+    (sc, ipath)
+}
+
 /// Run one metagenomic model on a sequence: returns (path score, ipath, nodes).
+#[allow(clippy::too_many_arguments)]
 pub fn meta_eval(
     enc: &EncSeq,
     grp: &Group,
@@ -694,38 +861,9 @@ pub fn meta_eval(
     closed: bool,
     raw: Option<&[f64]>,
 ) -> (f64, i32, Vec<Node>) {
-    use crate::pool::prof::a;
-    let mut sc = crate::mscore::Scores::default();
-    grp.score_lite(converted, tinf, lf, closed, rank, raw, &mut sc);
-    let mut nodes = {
-        let _a = a(6);
-        let mut nodes = grp.nodes.clone();
-        reset_node_scores(&mut nodes);
-        sc.apply(&mut nodes);
-        nodes
-    };
-    if std::env::var_os("PF_CHECK_LITE").is_some() {
-        let mut n2 = grp.nodes.clone();
-        if converted {
-            convert_edges(&mut n2, enc.slen as i32, closed);
-        }
-        reset_node_scores(&mut n2);
-        grp.score(enc, &mut n2, converted, tinf, lf, closed, rank);
-        for k in 0..n2.len() {
-            assert!(n2[k] == nodes[k], "lite mismatch at node {k}: {:?} vs {:?}", n2[k], nodes[k]);
-        }
-    }
-    let ipath = {
-        let _a = a(4);
-        record_overlapping_starts(&mut nodes, tinf, 1);
-        drop(_a);
-        let _b = a(8);
-        crate::dpfast::dprog_with(&mut nodes, tinf, 1, &grp.plan)
-    };
-    // upstream reads nodes[ipath].score; for ipath == -1 that is nodes[-1],
-    // which aliases the prev_size word of glibc's mmapped chunk header (0).
-    let sc = if ipath >= 0 { nodes[ipath as usize].score } else { 0.0 };
-    (sc, ipath, nodes)
+    let mut scratch = EvalScratch::default();
+    let (sc, ipath) = meta_eval_into(enc, grp, converted, tinf, lf, rank, closed, raw, &mut scratch);
+    (sc, ipath, scratch.nodes)
 }
 
 /// Finish a metagenomic sequence given the winning model.

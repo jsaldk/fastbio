@@ -5,7 +5,6 @@
 //! Large sequences: models evaluated in parallel, the first-maximum winner is
 //! picked in model order and re-evaluated once to rebuild its node state.
 
-use crate::node::*;
 use crate::pipeline::*;
 use crate::sequence::*;
 
@@ -48,7 +47,9 @@ fn build_groups(enc: &EncSeq, rec: &Record, plan: &[(usize, bool)], mm: &MetaMod
     fresh
 }
 
-/// Evaluate the models of one lane batch; calls `f(plan index, result)`.
+/// Evaluate the models of one lane batch, reusing `scratch`.
+/// Calls `f(plan index, path_score)`.
+#[allow(clippy::too_many_arguments)]
 fn eval_batch(
     enc: &EncSeq,
     grp: &Group,
@@ -56,38 +57,70 @@ fn eval_batch(
     r: std::ops::Range<usize>,
     mm: &MetaModels,
     opt: &Options,
-    mut f: impl FnMut(usize, (f64, i32, Vec<Node>)),
+    scratch: &mut EvalScratch,
+    mut f: impl FnMut(usize, f64),
 ) {
-    let mids: Vec<i32> = plan[r.clone()].iter().map(|&(m, _)| m as i32).collect();
-    let raw = raw_multi(grp, mm, &mids);
+    let mut mids = [0i32; 8];
+    let nm = r.len();
+    for (b, q) in r.clone().enumerate() {
+        mids[b] = plan[q].0 as i32;
+    }
+    raw_multi_into(grp, mm, &mids[..nm], &mut scratch.raw);
     let nn = grp.nodes.len();
+    let raw = std::mem::take(&mut scratch.raw);
     for (b, q) in r.enumerate() {
         let (m, converted) = plan[q];
-        let res = meta_eval(enc, grp, converted, &mm.bins[m].tinf, &mm.lf[m], &mm.rank[m], opt.closed, Some(&raw[b * nn..(b + 1) * nn]));
-        f(q, res);
+        let sc = meta_eval_score(
+            enc,
+            grp,
+            converted,
+            &mm.bins[m].tinf,
+            &mm.lf[m],
+            &mm.rank[m],
+            opt.closed,
+            Some(&raw[b * nn..(b + 1) * nn]),
+            scratch,
+        );
+        f(q, sc);
     }
+    scratch.raw = raw;
 }
 
 /// Upstream's per-sequence loop (running best in model order), run on one
 /// thread.
-fn meta_seq_sequential(rec: &Record, mm: &MetaModels, opt: &Options, sinks: &Sinks) -> SeqOut {
+fn meta_seq_sequential(rec: &Record, mm: &MetaModels, opt: &Options, sinks: &Sinks, scratch: &mut EvalScratch) -> SeqOut {
     let enc = EncSeq::new(rec.seq.clone(), rec.useq.clone());
     let plan = meta_plan(rec.gc, mm);
     let fresh = build_groups(&enc, rec, &plan, mm, opt);
     let mut max_score = -100.0f64;
-    let mut best: Option<(usize, i32, Vec<Node>)> = None;
+    let mut wq = usize::MAX;
     for r in lane_batches(&plan, mm, 8) {
         let grp = fresh[group_of(mm, plan[r.start].0)].as_ref().unwrap();
-        eval_batch(&enc, grp, &plan, r, mm, opt, |q, (sc, ipath, nodes)| {
+        eval_batch(&enc, grp, &plan, r, mm, opt, scratch, |q, sc| {
             if sc > max_score {
                 max_score = sc;
-                best = Some((plan[q].0, ipath, nodes));
+                wq = q;
             }
         });
     }
-    let (winner, ipath, mut nodes) = best.expect("no metagenomic bin within GC range");
+    assert!(wq != usize::MAX, "no metagenomic bin within GC range");
+    let (winner, converted) = plan[wq];
     let grp = fresh[group_of(mm, winner)].as_ref().unwrap();
-    meta_finish(rec, &enc, mm, winner, grp, &mut nodes, ipath, opt, sinks)
+    let (_sc, ipath) = meta_eval_into(
+        &enc,
+        grp,
+        converted,
+        &mm.bins[winner].tinf,
+        &mm.lf[winner],
+        &mm.rank[winner],
+        opt.closed,
+        None,
+        scratch,
+    );
+    let mut win_nodes = std::mem::take(&mut scratch.nodes);
+    let out = meta_finish(rec, &enc, mm, winner, grp, &mut win_nodes, ipath, opt, sinks);
+    scratch.nodes = win_nodes;
+    out
 }
 
 /// Large sequences: lane batches evaluated in parallel, the first maximum in
@@ -99,11 +132,11 @@ fn meta_seq_parallel(rec: &Record, mm: &MetaModels, opt: &Options, sinks: &Sinks
     // enough batches to occupy every thread, SIMD-wide when possible
     let width = plan.len().div_ceil(opt.threads.max(1)).clamp(1, 8);
     let bat = lane_batches(&plan, mm, width);
-    let per = crate::pool::par_map(bat.len(), opt.threads, |k| {
+    let per = crate::pool::par_map_scratch(bat.len(), opt.threads, EvalScratch::default, |scratch, k| {
         let r = bat[k].clone();
         let grp = fresh[group_of(mm, plan[r.start].0)].as_ref().unwrap();
         let mut v = Vec::new();
-        eval_batch(&enc, grp, &plan, r, mm, opt, |q, (sc, _, _)| v.push((q, sc)));
+        eval_batch(&enc, grp, &plan, r, mm, opt, scratch, |q, sc| v.push((q, sc)));
         v
     });
     let mut scores = vec![0.0f64; plan.len()];
@@ -150,7 +183,9 @@ fn run_meta_cpu(batch: &[Record], idx: &[usize], mm: &MetaModels, opt: &Options,
     }
     let mut order: Vec<usize> = idx.iter().copied().filter(|&k| !big(k)).collect();
     order.sort_by_key(|&k| std::cmp::Reverse(batch[k].seq.len()));
-    let res = crate::pool::par_map(order.len(), opt.threads, |q| meta_seq_sequential(&batch[order[q]], mm, opt, sinks));
+    let res = crate::pool::par_map_scratch(order.len(), opt.threads, EvalScratch::default, |scratch, q| {
+        meta_seq_sequential(&batch[order[q]], mm, opt, sinks, scratch)
+    });
     outs.extend(order.into_iter().zip(res));
     outs
 }
