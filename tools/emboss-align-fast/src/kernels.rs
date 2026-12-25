@@ -74,39 +74,64 @@ impl Query {
 }
 
 /// Profile `[row][x][lane]` of scaled scores; padding columns score 0.
-pub fn build_profile(q: &Query, bs: &[&[u8]], lanes: usize, maxlenb: usize) -> Vec<i32> {
+/// Iterates sequentially over output (`row`, `x`, `lane`) to avoid strided writes.
+pub fn build_profile_into(q: &Query, bs: &[&[u8]], lanes: usize, maxlenb: usize, prof: &mut Vec<i32>) {
     let nrows = q.rows.len();
-    let mut prof = vec![0i32; nrows * maxlenb * lanes];
+    let w = maxlenb * lanes;
+    let total = nrows * w;
+    prof.clear();
+    prof.resize(total, 0);
     for r in 0..nrows {
         let row = &q.rows[r];
-        let base = r * maxlenb * lanes;
-        for (l, b) in bs.iter().enumerate() {
-            for (x, &c) in b.iter().enumerate() {
-                prof[base + x * lanes + l] = row[c as usize];
+        let base = r * w;
+        for x in 0..maxlenb {
+            let off = base + x * lanes;
+            for (l, b) in bs.iter().enumerate() {
+                if x < b.len() {
+                    prof[off + l] = row[b[x] as usize];
+                }
             }
         }
     }
+}
+
+pub fn build_profile(q: &Query, bs: &[&[u8]], lanes: usize, maxlenb: usize) -> Vec<i32> {
+    let mut prof = Vec::new();
+    build_profile_into(q, bs, lanes, maxlenb, &mut prof);
     prof
 }
 
 /// 16-bit profile for the narrow kernels (values proven to fit by the caller).
-pub fn build_profile16(q: &Query, bs: &[&[u8]], lanes: usize, maxlenb: usize) -> Vec<i16> {
+/// Iterates sequentially over output (`row`, `x`, `lane`) to avoid strided writes.
+pub fn build_profile16_into(q: &Query, bs: &[&[u8]], lanes: usize, maxlenb: usize, prof: &mut Vec<i16>) {
     let nrows = q.rows.len();
-    let mut prof = vec![0i16; nrows * maxlenb * lanes];
+    let w = maxlenb * lanes;
+    let total = nrows * w;
+    prof.clear();
+    prof.resize(total, 0);
     for r in 0..nrows {
         let row = &q.rows[r];
-        let base = r * maxlenb * lanes;
-        for (l, b) in bs.iter().enumerate() {
-            for (x, &c) in b.iter().enumerate() {
-                prof[base + x * lanes + l] = row[c as usize] as i16;
+        let base = r * w;
+        for x in 0..maxlenb {
+            let off = base + x * lanes;
+            for (l, b) in bs.iter().enumerate() {
+                if x < b.len() {
+                    prof[off + l] = row[b[x] as usize] as i16;
+                }
             }
         }
     }
+}
+
+pub fn build_profile16(q: &Query, bs: &[&[u8]], lanes: usize, maxlenb: usize) -> Vec<i16> {
+    let mut prof = Vec::new();
+    build_profile16_into(q, bs, lanes, maxlenb, &mut prof);
     prof
 }
 
 // ---------------------------------------------------------------- needle
 
+#[derive(Default)]
 pub struct NeedleBorders {
     /// [y][3][lane]: M, IX, IY of column 0
     pub col0: Vec<i32>,
@@ -114,16 +139,26 @@ pub struct NeedleBorders {
     pub row0: Vec<i32>,
 }
 
-pub fn needle_borders(q: &Query, bs: &[&[u8]], lanes: usize, maxlenb: usize, p: &IntParams, trace: &mut [u8]) -> NeedleBorders {
+#[allow(clippy::too_many_arguments)]
+pub fn needle_borders_into(
+    q: &Query, bs: &[&[u8]], lanes: usize, maxlenb: usize, p: &IntParams,
+    trace: &mut [u8], nb: &mut NeedleBorders, scratch: &mut Vec<i32>,
+) {
     let lena = q.codes.len();
-    let mut col0 = vec![0i32; lena * 3 * lanes];
-    let mut row0 = vec![0i32; maxlenb * 3 * lanes];
+    nb.col0.clear();
+    nb.col0.resize(lena * 3 * lanes, 0);
+    nb.row0.clear();
+    nb.row0.resize(maxlenb * 3 * lanes, 0);
+    let sn = 3 * lena + 3 * maxlenb;
+    scratch.resize(sn, 0);
+    let (cols, rows) = scratch.split_at_mut(3 * lena);
+    let (cm, rest) = cols.split_at_mut(lena);
+    let (cx, cy) = rest.split_at_mut(lena);
+    let (rm, rest) = rows.split_at_mut(maxlenb);
+    let (rx, ry) = rest.split_at_mut(maxlenb);
     let (go, ge, ego, ege) = (p.go, p.ge, p.ego, p.ege);
     for (l, b) in bs.iter().enumerate() {
         let lenb = b.len();
-        let mut cm = vec![0i32; lena];
-        let mut cx = vec![0i32; lena];
-        let mut cy = vec![0i32; lena];
         cm[0] = q.s(0, b[0]);
         cx[0] = -ego - go;
         cy[0] = -ego - go;
@@ -133,9 +168,6 @@ pub fn needle_borders(q: &Query, bs: &[&[u8]], lanes: usize, maxlenb: usize, p: 
             cx[y] = -ego - y as i32 * ege - go;
         }
         cx[lena - 1] += go - ego;
-        let mut rm = vec![0i32; lenb];
-        let mut rx = vec![0i32; lenb];
-        let mut ry = vec![0i32; lenb];
         rm[0] = cm[0];
         rx[0] = cx[0];
         ry[0] = cy[0];
@@ -147,14 +179,14 @@ pub fn needle_borders(q: &Query, bs: &[&[u8]], lanes: usize, maxlenb: usize, p: 
         ry[lenb - 1] += go - ego;
         cy[0] = ry[0];
         for y in 0..lena {
-            col0[(y * 3) * lanes + l] = cm[y];
-            col0[(y * 3 + 1) * lanes + l] = cx[y];
-            col0[(y * 3 + 2) * lanes + l] = cy[y];
+            nb.col0[(y * 3) * lanes + l] = cm[y];
+            nb.col0[(y * 3 + 1) * lanes + l] = cx[y];
+            nb.col0[(y * 3 + 2) * lanes + l] = cy[y];
         }
         for x in 0..lenb {
-            row0[(x * 3) * lanes + l] = rm[x];
-            row0[(x * 3 + 1) * lanes + l] = rx[x];
-            row0[(x * 3 + 2) * lanes + l] = ry[x];
+            nb.row0[(x * 3) * lanes + l] = rm[x];
+            nb.row0[(x * 3 + 1) * lanes + l] = rx[x];
+            nb.row0[(x * 3 + 2) * lanes + l] = ry[x];
         }
         let bits = |m: i32, ix: i32, iy: i32| -> u8 {
             let mut t = 0u8;
@@ -187,11 +219,18 @@ pub fn needle_borders(q: &Query, bs: &[&[u8]], lanes: usize, maxlenb: usize, p: 
             trace[(y * maxlenb) * lanes + l] = t;
         }
     }
-    NeedleBorders { col0, row0 }
+}
+
+pub fn needle_borders(q: &Query, bs: &[&[u8]], lanes: usize, maxlenb: usize, p: &IntParams, trace: &mut [u8]) -> NeedleBorders {
+    let mut nb = NeedleBorders::default();
+    let mut scratch = Vec::new();
+    needle_borders_into(q, bs, lanes, maxlenb, p, trace, &mut nb, &mut scratch);
+    nb
 }
 
 /// Portable inner-cell kernel (any lane count). Fills trace for y>=1, x>=1
 /// and returns M, IX, IY at (lena-1, lenb_l-1) for each lane.
+#[allow(clippy::too_many_arguments)]
 pub fn needle_inner_scalar(
     q: &Query,
     prof: &[i32],
@@ -341,6 +380,7 @@ pub fn needle_traceback(trace: &[u8], lanes: usize, lane: usize, maxlenb: usize,
 
 // ---------------------------------------------------------------- water
 
+#[derive(Default)]
 pub struct WaterBorders {
     /// [y][lane] H of column 0, compass of column 0, maxa after column 0
     pub col_h: Vec<i32>,
@@ -356,22 +396,26 @@ pub struct WaterBorders {
     pub best_x: Vec<i32>,
 }
 
-pub fn water_borders(q: &Query, bs: &[&[u8]], lanes: usize, maxlenb: usize, p: &IntParams) -> WaterBorders {
+#[allow(clippy::too_many_arguments)]
+pub fn water_borders_into(
+    q: &Query, bs: &[&[u8]], lanes: usize, maxlenb: usize, p: &IntParams,
+    wb: &mut WaterBorders, scratch_i32: &mut Vec<i32>, scratch_u8: &mut Vec<u8>,
+) {
     let lena = q.codes.len();
     let (go, ge) = (p.go, p.ge);
-    let mut wb = WaterBorders {
-        col_h: vec![0; lena * lanes],
-        col_c: vec![0; lena * lanes],
-        maxa0: vec![0; lena * lanes],
-        row_h: vec![0; maxlenb * lanes],
-        row_c: vec![0; maxlenb * lanes],
-        best: vec![NEG_INF; lanes],
-        best_y: vec![0; lanes],
-        best_x: vec![0; lanes],
-    };
+    wb.col_h.clear(); wb.col_h.resize(lena * lanes, 0);
+    wb.col_c.clear(); wb.col_c.resize(lena * lanes, 0);
+    wb.maxa0.clear(); wb.maxa0.resize(lena * lanes, 0);
+    wb.row_h.clear(); wb.row_h.resize(maxlenb * lanes, 0);
+    wb.row_c.clear(); wb.row_c.resize(maxlenb * lanes, 0);
+    wb.best.clear(); wb.best.resize(lanes, NEG_INF);
+    wb.best_y.clear(); wb.best_y.resize(lanes, 0);
+    wb.best_x.clear(); wb.best_x.resize(lanes, 0);
+    scratch_i32.resize(lena + maxlenb, 0);
+    scratch_u8.resize(lena + maxlenb, 0);
+    let (ch, rh) = scratch_i32.split_at_mut(lena);
+    let (cc, rc) = scratch_u8.split_at_mut(lena);
     for (l, b) in bs.iter().enumerate() {
-        let mut ch = vec![0i32; lena];
-        let mut cc = vec![0u8; lena];
         for i in 0..lena {
             let result = q.s(i, b[0]);
             let fnew = if i == 0 { 0 } else { ch[i - 1] - if cc[i - 1] == W_DOWN { ge } else { go } };
@@ -389,8 +433,6 @@ pub fn water_borders(q: &Query, bs: &[&[u8]], lanes: usize, maxlenb: usize, p: &
             wb.maxa0[i * lanes + l] = ma;
         }
         let lenb = b.len();
-        let mut rh = vec![0i32; lenb];
-        let mut rc = vec![0u8; lenb];
         for j in 0..lenb {
             let result = q.s(0, b[j]);
             let fnew = if j == 0 { 0 } else { rh[j - 1] - if rc[j - 1] == W_LEFT { ge } else { go } };
@@ -421,11 +463,19 @@ pub fn water_borders(q: &Query, bs: &[&[u8]], lanes: usize, maxlenb: usize, p: &
             }
         }
     }
+}
+
+pub fn water_borders(q: &Query, bs: &[&[u8]], lanes: usize, maxlenb: usize, p: &IntParams) -> WaterBorders {
+    let mut wb = WaterBorders::default();
+    let mut si = Vec::new();
+    let mut su = Vec::new();
+    water_borders_into(q, bs, lanes, maxlenb, p, &mut wb, &mut si, &mut su);
     wb
 }
 
 /// Portable inner-cell kernel. Returns per-lane `ret` (max pre-clamp score
 /// over inner cells, NEG_INF if none) and updates best/best_y/best_x.
+#[allow(clippy::too_many_arguments)]
 pub fn water_inner_scalar(
     q: &Query,
     prof: &[i32],

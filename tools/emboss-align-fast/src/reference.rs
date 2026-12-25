@@ -15,6 +15,7 @@ pub fn fpeq_f32(a: f32, b: f32) -> bool {
 
 /// `embAlignPathCalcWithEndGapPenalties` + `embAlignWalkNWMatrixUsingCompass`.
 /// `a`/`b` are matrix codes. Returns the alignment ops in forward order.
+#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 pub fn needle(
     a: &[u8],
     b: &[u8],

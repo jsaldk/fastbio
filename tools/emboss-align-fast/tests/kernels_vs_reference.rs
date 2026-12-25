@@ -65,6 +65,7 @@ fn isas() -> Vec<Isa> {
     v
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check(program: Program, mname: &str, alpha: &[u8], go: f32, ge: f32, endweight: bool, eo: f32, ee: f32, seed: u64, expect_exact: bool) {
     let mat = Matrix::load(mname).unwrap();
     let params = AlignParams {
@@ -170,7 +171,7 @@ fn fpeq_threshold_is_32() {
         let v = k as f32 / 64.0;
         assert_eq!(fpeq_f32(v, v), v.abs() < 32.0, "value {}", v);
     }
-    assert!(U_FEPS > 0.0);
+    const { assert!(U_FEPS > 0.0); }
 }
 
 /// Long, high-scoring pairs exceed the 16-bit range proof and must fall back

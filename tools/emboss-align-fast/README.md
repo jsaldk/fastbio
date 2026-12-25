@@ -26,6 +26,19 @@ Query: one 357-aa protein (UniRef50). Database: public UniRef50 proteins, mean l
 
 On the 27,546-pair job, needle goes from 91 Mcells/s and 322 alignments/s to 13.6 Gcells/s and 48,300 alignments/s. CPUs with AVX-512 use 32 lanes of 16 bits instead of 16. Forcing `EAF_SIMD=avx2` or `scalar` gives identical output.
 
+### v0.2.0 CPU upgrade (v0.1.0 → v0.2.0, AMD EPYC 7452 AVX2, median of 3 runs)
+
+Workload: 1 × 5,000 synthetic proteins (357-aa query, ~790-aa mean length), `-gapopen 9 -gapextend 2 -nobrief --device cpu`. Changes in v0.2.0: unaligned ZMM loads/stores across all AVX-512 kernels (0 aligned user-buffer ops), single-row in-place DP buffers (2× smaller needle / 1.5× smaller water working set), interior-vs-tail column loop split, reusable per-thread scratch buffers (profile, borders, trace, DP work), sequential-write profile layout, and allocation-free report formatting.
+
+| program | threads | v0.1.0 wall (peak RSS) | v0.2.0 wall (peak RSS) | speedup | parity |
+|---|---:|---:|---:|---:|---|
+| needle | 1 | 1.19 s (52.2 MB) | 1.17 s (51.0 MB) | 1.02× | byte-exact |
+| needle | 8 | 0.45 s (78.0 MB) | 0.42 s (90.0 MB) | 1.07× | byte-exact |
+| needle | 16 | 0.43 s (141.0 MB) | 0.35 s (152.0 MB) | 1.23× | byte-exact |
+| water | 1 | 0.75 s (24.0 MB) | 0.69 s (25.0 MB) | 1.09× | byte-exact |
+| water | 8 | 0.15 s (77.0 MB) | 0.14 s (82.0 MB) | 1.07× | byte-exact |
+| water | 16 | 0.16 s (132.2 MB) | 0.12 s (143.0 MB) | 1.33× | byte-exact |
+
 ### GPU: NVIDIA RTX A5000 (1 CPU core allotted), EMBOSS on the same node
 
 | workload | EMBOSS | fast `--device cuda` | speedup | kernel throughput | peak VRAM / host RAM EMBOSS → fast |

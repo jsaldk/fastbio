@@ -1,6 +1,6 @@
 [package]
 name = "emboss-align-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "GPL-2.0-or-later"
 description = "Exact drop-in replacement for EMBOSS 6.6.0 needle and water (Needleman-Wunsch / Smith-Waterman) with SIMD and CUDA"

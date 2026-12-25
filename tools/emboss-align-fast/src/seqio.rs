@@ -131,10 +131,7 @@ pub fn is_seqversion(s: &[u8]) -> Option<Vec<u8>> {
     if is_alpha(s[i]) {
         acc.push(s[i]);
         i += 1;
-        if i < s.len() && is_alpha(s[i]) {
-            acc.push(s[i]);
-            i += 1;
-        } else if i < s.len() && s[i] == b'_' {
+        if i < s.len() && (is_alpha(s[i]) || s[i] == b'_') {
             acc.push(s[i]);
             i += 1;
         }

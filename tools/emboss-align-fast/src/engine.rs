@@ -8,7 +8,7 @@ use std::sync::{Condvar, Mutex, OnceLock};
 
 use crate::align::Aln;
 use crate::gpu::Gpu;
-use crate::kernels::{self, IntParams, Query};
+use crate::kernels::{self, IntParams, NeedleBorders, Query, WaterBorders};
 use crate::matrix::{is_multiple, Matrix};
 use crate::reference;
 use crate::report::Program;
@@ -205,28 +205,33 @@ impl<'m> Engine<'m> {
         let nthreads = self.threads.min(units.len()).max(1);
         std::thread::scope(|sc| {
             for _ in 0..nthreads {
-                sc.spawn(|| loop {
-                    let u = next.fetch_add(1, Ordering::Relaxed);
-                    if u >= units.len() {
-                        break;
-                    }
-                    let Unit { isa, wide, ref idx } = units[u];
-                    let local: Vec<(usize, Aln)> = if idx[0] == usize::MAX {
-                        let k = idx[1];
-                        vec![(k, self.reference_one(a, bs[k]))]
-                    } else {
-                        let l = if wide {
-                            isa.lanes16().unwrap()
-                        } else if idx.len() == 1 && isa == Isa::Scalar {
-                            1
+                sc.spawn(|| {
+                    let mut scratch = BatchScratch::default();
+                    let mut local: Vec<(usize, Aln)> = Vec::new();
+                    loop {
+                        let u = next.fetch_add(1, Ordering::Relaxed);
+                        if u >= units.len() {
+                            break;
+                        }
+                        let Unit { isa, wide, ref idx } = units[u];
+                        local.clear();
+                        if idx[0] == usize::MAX {
+                            let k = idx[1];
+                            local.push((k, self.reference_one(a, bs[k])));
                         } else {
-                            isa.lanes()
-                        };
-                        let need = lena * bs[idx[0]].len() * l;
-                        let _g = mem.acquire(need);
-                        self.run_batch(isa, wide, l, &q, bs, idx, &p)
-                    };
-                    out.lock().unwrap().extend(local);
+                            let l = if wide {
+                                isa.lanes16().unwrap()
+                            } else if idx.len() == 1 && isa == Isa::Scalar {
+                                1
+                            } else {
+                                isa.lanes()
+                            };
+                            let need = lena * bs[idx[0]].len() * l;
+                            let _g = mem.acquire(need);
+                            self.run_batch(isa, wide, l, &q, bs, idx, &p, &mut scratch, &mut local);
+                        }
+                        out.lock().unwrap().extend(local.drain(..));
+                    }
                 });
             }
         });
@@ -237,68 +242,122 @@ impl<'m> Engine<'m> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_batch(&self, isa: Isa, wide: bool, lanes: usize, q: &Query, bs: &[&[u8]], idx: &[usize], p: &IntParams) -> Vec<(usize, Aln)> {
+    fn run_batch(
+        &self, isa: Isa, wide: bool, lanes: usize, q: &Query, bs: &[&[u8]], idx: &[usize],
+        p: &IntParams, sc: &mut BatchScratch, out: &mut Vec<(usize, Aln)>,
+    ) {
         let pad: &[u8] = &[0u8];
-        let mut lane_b: Vec<&[u8]> = idx.iter().map(|&k| bs[k]).collect();
+        let mut lane_b: Vec<&[u8]> = Vec::with_capacity(lanes);
+        for &k in idx {
+            lane_b.push(bs[k]);
+        }
         while lane_b.len() < lanes {
             lane_b.push(pad);
         }
         let maxlenb = lane_b.iter().map(|b| b.len()).max().unwrap();
-        let lenb: Vec<i32> = lane_b.iter().map(|b| b.len() as i32).collect();
+        sc.lenb.clear();
+        for b in &lane_b {
+            sc.lenb.push(b.len() as i32);
+        }
         let t0 = std::time::Instant::now();
-        let (prof, prof16) = if wide {
-            (Vec::new(), kernels::build_profile16(q, &lane_b, lanes, maxlenb))
+        if wide {
+            kernels::build_profile16_into(q, &lane_b, lanes, maxlenb, &mut sc.prof16);
         } else {
-            (kernels::build_profile(q, &lane_b, lanes, maxlenb), Vec::new())
-        };
+            kernels::build_profile_into(q, &lane_b, lanes, maxlenb, &mut sc.prof);
+        }
         let lena = q.codes.len();
-        let mut trace = vec![0u8; lena * maxlenb * lanes];
-        let mut out = Vec::with_capacity(idx.len());
+        let tlen = lena * maxlenb * lanes;
+        // Every interior cell (y >= 1, x >= 1) is overwritten unconditionally;
+        // needle_borders explicitly writes row 0 and col 0.
+        if sc.trace.len() < tlen {
+            sc.trace.resize(tlen, 0);
+        }
+        let trace = &mut sc.trace[..tlen];
         match self.params.program {
             Program::Needle => {
-                let nb = kernels::needle_borders(q, &lane_b, lanes, maxlenb, p, &mut trace);
-                let fin = if wide {
-                    simd::needle_inner16(isa, q, &prof16, &lenb, maxlenb, &nb, p, &mut trace)
+                kernels::needle_borders_into(q, &lane_b, lanes, maxlenb, p, trace, &mut sc.nb, &mut sc.border_i32);
+                if wide {
+                    simd::needle_inner16_into(
+                        isa, q, &sc.prof16, &sc.lenb, maxlenb, &sc.nb, p, trace,
+                        &mut sc.fin, &mut sc.col0_16, &mut sc.row0_16, &mut sc.dp_work,
+                    );
                 } else if isa == Isa::Scalar {
-                    kernels::needle_inner_scalar(q, &prof, &lenb, lanes, maxlenb, &nb, p, &mut trace)
+                    let v = kernels::needle_inner_scalar(q, &sc.prof, &sc.lenb, lanes, maxlenb, &sc.nb, p, trace);
+                    sc.fin.clear();
+                    for row in v {
+                        sc.fin.extend_from_slice(&row);
+                    }
                 } else {
-                    simd::needle_inner(isa, q, &prof, &lenb, maxlenb, &nb, p, &mut trace)
-                };
+                    simd::needle_inner_into(
+                        isa, q, &sc.prof, &sc.lenb, maxlenb, &sc.nb, p, trace,
+                        &mut sc.fin, &mut sc.dp_work,
+                    );
+                }
                 let t1 = std::time::Instant::now();
                 prof_add(0, (t1 - t0).as_nanos() as u64);
                 for (l, &k) in idx.iter().enumerate() {
                     let lb = bs[k].len();
                     let f = if lena == 1 {
                         let x = lb - 1;
-                        [nb.row0[(x * 3) * lanes + l], nb.row0[(x * 3 + 1) * lanes + l], nb.row0[(x * 3 + 2) * lanes + l]]
+                        [sc.nb.row0[(x * 3) * lanes + l], sc.nb.row0[(x * 3 + 1) * lanes + l], sc.nb.row0[(x * 3 + 2) * lanes + l]]
                     } else if lb == 1 {
                         let y = lena - 1;
-                        [nb.col0[(y * 3) * lanes + l], nb.col0[(y * 3 + 1) * lanes + l], nb.col0[(y * 3 + 2) * lanes + l]]
+                        [sc.nb.col0[(y * 3) * lanes + l], sc.nb.col0[(y * 3 + 1) * lanes + l], sc.nb.col0[(y * 3 + 2) * lanes + l]]
                     } else {
-                        fin[l]
+                        [sc.fin[l * 3], sc.fin[l * 3 + 1], sc.fin[l * 3 + 2]]
                     };
-                    let ops = kernels::needle_traceback(&trace, lanes, l, maxlenb, lena, lb);
+                    let ops = kernels::needle_traceback(trace, lanes, l, maxlenb, lena, lb);
                     out.push((k, kernels::finish_needle(kernels::needle_score(f), p, ops)));
                 }
                 prof_add(1, t1.elapsed().as_nanos() as u64);
             }
             Program::Water => {
-                let mut wb = kernels::water_borders(q, &lane_b, lanes, maxlenb, p);
-                let ret = if wide {
-                    simd::water_inner16(isa, q, &prof16, &lenb, maxlenb, &mut wb, p, &mut trace)
+                kernels::water_borders_into(q, &lane_b, lanes, maxlenb, p, &mut sc.wb, &mut sc.border_i32, &mut sc.border_u8);
+                if wide {
+                    simd::water_inner16_into(
+                        isa, q, &sc.prof16, &sc.lenb, maxlenb, &mut sc.wb, p, trace,
+                        &mut sc.ret, &mut sc.row_h16, &mut sc.col_h16, &mut sc.maxa0_16, &mut sc.dp_work,
+                    );
                 } else if isa == Isa::Scalar {
-                    kernels::water_inner_scalar(q, &prof, &lenb, lanes, maxlenb, &mut wb, p, &mut trace)
+                    let v = kernels::water_inner_scalar(q, &sc.prof, &sc.lenb, lanes, maxlenb, &mut sc.wb, p, trace);
+                    sc.ret.clear();
+                    sc.ret.extend_from_slice(&v);
                 } else {
-                    simd::water_inner(isa, q, &prof, &lenb, maxlenb, &mut wb, p, &mut trace)
-                };
-                for (l, &k) in idx.iter().enumerate() {
-                    let (s1, s2, ops) = kernels::water_traceback(&trace, lanes, l, maxlenb, lena, &wb, p);
-                    out.push((k, kernels::finish_water(ret[l], p, s1, s2, ops)));
+                    simd::water_inner_into(
+                        isa, q, &sc.prof, &sc.lenb, maxlenb, &mut sc.wb, p, trace,
+                        &mut sc.ret, &mut sc.dp_work,
+                    );
                 }
+                let t1 = std::time::Instant::now();
+                prof_add(0, (t1 - t0).as_nanos() as u64);
+                for (l, &k) in idx.iter().enumerate() {
+                    let (s1, s2, ops) = kernels::water_traceback(trace, lanes, l, maxlenb, lena, &sc.wb, p);
+                    out.push((k, kernels::finish_water(sc.ret[l], p, s1, s2, ops)));
+                }
+                prof_add(1, t1.elapsed().as_nanos() as u64);
             }
         }
-        out
     }
+}
+
+#[derive(Default)]
+struct BatchScratch {
+    prof: Vec<i32>,
+    prof16: Vec<i16>,
+    trace: Vec<u8>,
+    lenb: Vec<i32>,
+    nb: NeedleBorders,
+    wb: WaterBorders,
+    col0_16: Vec<i16>,
+    row0_16: Vec<i16>,
+    row_h16: Vec<i16>,
+    col_h16: Vec<i16>,
+    maxa0_16: Vec<i16>,
+    dp_work: Vec<u8>,
+    fin: Vec<i32>,
+    ret: Vec<i32>,
+    border_i32: Vec<i32>,
+    border_u8: Vec<u8>,
 }
 
 struct Unit {

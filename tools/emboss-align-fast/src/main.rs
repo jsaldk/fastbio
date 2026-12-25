@@ -218,8 +218,9 @@ fn format_parallel(
             let lo = t * per;
             let hi = ((t + 1) * per).min(n);
             sc.spawn(move || {
+                let mut rsc = report::ReportScratch::default();
                 for k in lo..hi {
-                    report::write_alignment(part, ctx, &a.name, &bs[k].name, &a.seq, &bs[k].seq, &alns[k]);
+                    report::write_alignment_into(part, ctx, &a.name, &bs[k].name, &a.seq, &bs[k].seq, &alns[k], &mut rsc);
                 }
             });
         }

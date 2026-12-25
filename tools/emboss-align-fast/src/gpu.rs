@@ -147,7 +147,7 @@ impl Gpu {
         }
     }
 
-    fn open_one(path: &PathBuf) -> Result<Gpu, String> {
+    fn open_one(path: &std::path::Path) -> Result<Gpu, String> {
         let c = CString::new(path.to_string_lossy().as_bytes()).unwrap();
         let h = unsafe { dlopen(c.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
         if h.is_null() {
@@ -173,7 +173,7 @@ impl Gpu {
                 .and_then(|v| v.parse::<i64>().ok())
                 .map(|mb| mb << 20)
                 .unwrap_or(0);
-            Ok(Gpu { path: path.clone(), info, f_align, f_err, mem_budget })
+            Ok(Gpu { path: path.to_path_buf(), info, f_align, f_err, mem_budget })
         }
     }
 
