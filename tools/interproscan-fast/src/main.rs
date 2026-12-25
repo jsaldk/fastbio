@@ -20,6 +20,79 @@ use fasta::{chunk_indices, read_fasta, SequenceRecord};
 use manifest::{json_escape, ReleaseManifest};
 
 const VERSION: &str = "0.1.0";
+const MAX_CPU_BUDGET: usize = 24;
+
+fn parse_slurm_cpus(val: Option<&str>) -> Option<usize> {
+    let s = val?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    s.parse::<usize>().ok().filter(|&n| n > 0)
+}
+
+fn parse_cgroup_cpu_max(content: &str) -> Option<usize> {
+    let mut parts = content.split_whitespace();
+    let quota_str = parts.next()?;
+    if quota_str == "max" {
+        return None;
+    }
+    let period_str = parts.next()?;
+    let quota = quota_str.parse::<u64>().ok()?;
+    let period = period_str.parse::<u64>().ok()?;
+    if quota == 0 || period == 0 {
+        return None;
+    }
+    Some((quota.div_ceil(period) as usize).max(1))
+}
+
+fn parse_cgroup_v1_quota(quota_str: &str, period_str: &str) -> Option<usize> {
+    let quota = quota_str.trim().parse::<i64>().ok()?;
+    let period = period_str.trim().parse::<i64>().ok()?;
+    if quota <= 0 || period <= 0 {
+        return None;
+    }
+    Some(((quota as u64).div_ceil(period as u64) as usize).max(1))
+}
+
+fn detect_cgroup_cpus() -> Option<usize> {
+    if let Ok(content) = fs::read_to_string("/sys/fs/cgroup/cpu.max") {
+        if let Some(n) = parse_cgroup_cpu_max(&content) {
+            return Some(n);
+        }
+    }
+    let quota = fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").ok()?;
+    let period = fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_period_us").ok()?;
+    parse_cgroup_v1_quota(&quota, &period)
+}
+
+fn compute_cpu_budget(
+    available_parallelism: Option<usize>,
+    slurm_cpus: Option<usize>,
+    cgroup_cpus: Option<usize>,
+) -> usize {
+    let mut budget = MAX_CPU_BUDGET;
+    for limit in [available_parallelism, slurm_cpus, cgroup_cpus].into_iter().flatten() {
+        if limit > 0 {
+            budget = budget.min(limit);
+        }
+    }
+    budget.max(1)
+}
+
+fn detect_cpu_budget() -> usize {
+    let available = thread::available_parallelism().ok().map(|n| n.get());
+    let slurm = parse_slurm_cpus(std::env::var("SLURM_CPUS_PER_TASK").ok().as_deref());
+    let cgroup = detect_cgroup_cpus();
+    compute_cpu_budget(available, slurm, cgroup)
+}
+
+fn plan_concurrency(requested_jobs: usize, requested_threads: usize, budget: usize) -> (usize, usize) {
+    let budget = budget.max(1);
+    let jobs = requested_jobs.max(1).min(budget);
+    let max_threads_per_job = (budget / jobs).max(1);
+    let threads = requested_threads.max(1).min(max_threads_per_job);
+    (jobs, threads)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DevicePref {
@@ -534,9 +607,12 @@ fn execute_run(cfg: &RunConfig) -> Result<bool, String> {
         }
     }
 
+    let budget = detect_cpu_budget();
+    let (planned_jobs, planned_threads) = plan_concurrency(cfg.jobs, cfg.threads, budget);
+
     let stats_mutex = Mutex::new(member_stats);
     let next_task = AtomicUsize::new(0);
-    let n_workers = cfg.jobs.min(pending_batches.len().max(1)).max(1);
+    let n_workers = planned_jobs.min(pending_batches.len().max(1)).max(1);
     let pid = std::process::id();
     let cache_hits_after: Mutex<BTreeMap<(usize, String), Vec<MatchHit>>> =
         Mutex::new(BTreeMap::new());
@@ -558,7 +634,7 @@ fn execute_run(cfg: &RunConfig) -> Result<bool, String> {
                     member,
                     &manifest.install_root,
                     &batch_seqs,
-                    cfg.threads,
+                    planned_threads,
                     &work_dir,
                     &tag,
                     cfg.dry_run,
@@ -662,6 +738,8 @@ fn execute_run(cfg: &RunConfig) -> Result<bool, String> {
             stats_path,
             &manifest,
             cfg,
+            planned_jobs,
+            planned_threads,
             effective_device,
             seqs.len(),
             rows.len(),
@@ -759,6 +837,8 @@ fn write_stats_json(
     path: &Path,
     manifest: &ReleaseManifest,
     cfg: &RunConfig,
+    planned_jobs: usize,
+    planned_threads: usize,
     effective_device: &str,
     sequences: usize,
     total_rows: usize,
@@ -777,8 +857,8 @@ fn write_stats_json(
     ));
     s.push_str(&format!("  \"effective_device\": \"{effective_device}\",\n"));
     s.push_str(&format!("  \"dry_run\": {},\n", cfg.dry_run));
-    s.push_str(&format!("  \"jobs\": {},\n", cfg.jobs));
-    s.push_str(&format!("  \"threads\": {},\n", cfg.threads));
+    s.push_str(&format!("  \"jobs\": {planned_jobs},\n"));
+    s.push_str(&format!("  \"threads\": {planned_threads},\n"));
     s.push_str(&format!("  \"batch_size\": {},\n", cfg.batch_size));
     s.push_str(&format!("  \"sequences\": {sequences},\n"));
     s.push_str(&format!("  \"total_matches\": {total_rows},\n"));
@@ -1053,5 +1133,39 @@ mod tests {
         assert!(stats_mut.contains("\"cache_misses\":1"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn budget_splits_threads_across_jobs_and_honors_lower_limits() {
+        assert_eq!(plan_concurrency(2, 8, 8), (2, 4));
+        assert_eq!(plan_concurrency(2, 24, 8), (2, 4));
+        assert_eq!(plan_concurrency(4, 8, 24), (4, 6));
+        assert_eq!(plan_concurrency(32, 4, 24), (24, 1));
+        assert_eq!(plan_concurrency(2, 2, 24), (2, 2));
+        assert_eq!(plan_concurrency(1, 1, 24), (1, 1));
+        assert_eq!(plan_concurrency(3, 10, 8), (3, 2));
+    }
+
+    #[test]
+    fn budget_parses_slurm_and_cgroup_limits() {
+        assert_eq!(compute_cpu_budget(Some(64), None, None), 24);
+        assert_eq!(compute_cpu_budget(Some(16), Some(8), Some(12)), 8);
+        assert_eq!(compute_cpu_budget(Some(64), Some(32), Some(6)), 6);
+        assert_eq!(compute_cpu_budget(None, None, None), 24);
+
+        assert_eq!(parse_slurm_cpus(Some("8")), Some(8));
+        assert_eq!(parse_slurm_cpus(Some(" 12 \n")), Some(12));
+        assert_eq!(parse_slurm_cpus(Some("0")), None);
+        assert_eq!(parse_slurm_cpus(Some("bad")), None);
+        assert_eq!(parse_slurm_cpus(None), None);
+
+        assert_eq!(parse_cgroup_cpu_max("800000 100000\n"), Some(8));
+        assert_eq!(parse_cgroup_cpu_max("250000 100000\n"), Some(3));
+        assert_eq!(parse_cgroup_cpu_max("max 100000\n"), None);
+        assert_eq!(parse_cgroup_cpu_max("0 100000\n"), None);
+
+        assert_eq!(parse_cgroup_v1_quota("400000\n", "100000\n"), Some(4));
+        assert_eq!(parse_cgroup_v1_quota("-1\n", "100000\n"), None);
+        assert_eq!(parse_cgroup_v1_quota("100000\n", "0\n"), None);
     }
 }
