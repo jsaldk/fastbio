@@ -4,26 +4,53 @@ on:
     branches: ['validation/fastbio-dec25-cap-search']
 permissions:
   contents: read
+env:
+  CARGO_NET_OFFLINE: 'true'
+  CARGO_BUILD_JOBS: '2'
+  CARGO_PROFILE_TEST_OPT_LEVEL: '2'
 jobs:
-  fastgz:
+  foldseek:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: bb768fb8a909d109dd9d987436a5a12012e2fa22
+          ref: ff8521ea3f1dec99f95c900194ba588fa482e3a8
+          sparse-checkout: tools/foldseek-fast
+          persist-credentials: false
+      - run: cargo test --offline --manifest-path tools/foldseek-fast/Cargo.toml -- --test-threads=1
+  mmseqs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: f73d46295273383054479d3a7fdd1bf2ac170b99
+          sparse-checkout: tools/mmseqs-fast
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: c3b4dce630378168b7e9882c4d2e22cbd02205aa
-          sparse-checkout: assurance/fastgz
-          path: checked
+          repository: rust-lang/cc-rs
+          ref: 9eb04d23fd1289713d97ec204460b193c40e68de
+          path: cc
           persist-credentials: false
-      - name: Pinned offline build, unit, integration, budget and CLI parity checks
-        env:
-          CARGO_NET_OFFLINE: 'true'
-          CARGO_BUILD_JOBS: '2'
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: comex/rust-shlex
+          ref: 653936e120cdd0a8d1b4f0837e2cce0f347da4c0
+          path: shlex
+          persist-credentials: false
+      - name: Check pinned dependency versions and test
         run: |
-          cp -R checked/assurance .
-          sed -i '/^cargo build .*--release$/a python3 -B tools/fastgz/check_thread_budget.py tools/fastgz/target/release/fastgz' assurance/fastgz/native-ci.sh
-          bash assurance/fastgz/native-ci.sh
+          mkdir -p .cargo
+          printf '[patch.crates-io]\ncc={path="%s/cc"}\nshlex={path="%s/shlex"}\n' "$PWD" "$PWD" >.cargo/config.toml
+          cd tools/mmseqs-fast
+          cp Cargo.lock original.lock
+          cargo generate-lockfile --offline
+          python3 - <<'PY'
+          import tomllib
+          def graph(p):
+              return sorted((v['name'],v['version'],sorted(v.get('dependencies',[]))) for v in tomllib.load(open(p,'rb'))['package'])
+          assert graph('original.lock') == graph('Cargo.lock')
+          PY
+          cargo test --offline --locked -- --test-threads=1
