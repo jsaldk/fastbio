@@ -2,6 +2,42 @@
 
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+const SIMD_UNINIT: u8 = 0;
+const SIMD_SCALAR: u8 = 1;
+const SIMD_SSE2: u8 = 2;
+const SIMD_AVX2: u8 = 3;
+const SIMD_AVX512: u8 = 4;
+
+static SIMD_LEVEL: AtomicU8 = AtomicU8::new(SIMD_UNINIT);
+
+#[inline(always)]
+fn simd_level() -> u8 {
+    let v = SIMD_LEVEL.load(Ordering::Relaxed);
+    if v != SIMD_UNINIT {
+        return v;
+    }
+    init_simd_level()
+}
+
+#[cold]
+fn init_simd_level() -> u8 {
+    #[cfg(target_arch = "x86_64")]
+    let lvl = if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") {
+        SIMD_AVX512
+    } else if is_x86_feature_detected!("avx2") {
+        SIMD_AVX2
+    } else if is_x86_feature_detected!("sse2") {
+        SIMD_SSE2
+    } else {
+        SIMD_SCALAR
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let lvl = SIMD_SCALAR;
+    SIMD_LEVEL.store(lvl, Ordering::Relaxed);
+    lvl
+}
 
 /// ASCII IUPAC complement lookup table (preserves case for revcomp output).
 pub const COMPLEMENT_LUT: [u8; 256] = {
@@ -102,6 +138,75 @@ pub fn normalized_dna_eq(a: &[u8], b: &[u8]) -> bool {
         .all(|(&x, &y)| NORM_DNA_LUT[x as usize] == NORM_DNA_LUT[y as usize])
 }
 
+/// Returns `true` if `src` is already normalized (no lowercase ASCII `a..=z` and no `'U'`).
+#[inline]
+pub fn is_already_normalized_dna(src: &[u8]) -> bool {
+    let len = src.len();
+    #[cfg(target_arch = "x86_64")]
+    {
+        let lvl = simd_level();
+        if lvl == SIMD_AVX512 && len >= 64 {
+            return unsafe { is_norm_avx512(src.as_ptr(), len) };
+        }
+        if lvl >= SIMD_AVX2 && len >= 32 {
+            return unsafe { is_norm_avx2(src.as_ptr(), len) };
+        }
+    }
+    src.iter().all(|&b| !b.is_ascii_lowercase() && b != b'U')
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn is_norm_avx2(src: *const u8, len: usize) -> bool {
+    let v_a = _mm256_set1_epi8((b'a' as i8).wrapping_sub(1));
+    let v_z = _mm256_set1_epi8((b'z' as i8).wrapping_add(1));
+    let v_u = _mm256_set1_epi8(b'U' as i8);
+    let mut i = 0;
+    while i + 32 <= len {
+        let x = _mm256_loadu_si256(src.add(i) as *const __m256i);
+        let is_lower = _mm256_and_si256(_mm256_cmpgt_epi8(x, v_a), _mm256_cmpgt_epi8(v_z, x));
+        let is_u = _mm256_cmpeq_epi8(x, v_u);
+        if _mm256_movemask_epi8(_mm256_or_si256(is_lower, is_u)) != 0 {
+            return false;
+        }
+        i += 32;
+    }
+    while i < len {
+        let b = *src.add(i);
+        if b.is_ascii_lowercase() || b == b'U' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw")]
+unsafe fn is_norm_avx512(src: *const u8, len: usize) -> bool {
+    let v_a = _mm512_set1_epi8(b'a' as i8);
+    let v_z = _mm512_set1_epi8(b'z' as i8);
+    let v_u = _mm512_set1_epi8(b'U' as i8);
+    let mut i = 0;
+    while i + 64 <= len {
+        let x = _mm512_loadu_si512(src.add(i) as *const _);
+        let is_lower = _mm512_cmpge_epu8_mask(x, v_a) & _mm512_cmple_epu8_mask(x, v_z);
+        let is_u = _mm512_cmpeq_epi8_mask(x, v_u);
+        if (is_lower | is_u) != 0 {
+            return false;
+        }
+        i += 64;
+    }
+    while i < len {
+        let b = *src.add(i);
+        if b.is_ascii_lowercase() || b == b'U' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Normalize DNA into `dst` (uppercase, U->T). Uses AVX-512BW / AVX2 when available.
 #[inline]
 pub fn normalize_dna_into(src: &[u8], dst: &mut Vec<u8>) {
@@ -111,14 +216,15 @@ pub fn normalize_dna_into(src: &[u8], dst: &mut Vec<u8>) {
     let dst_ptr = dst.spare_capacity_mut().as_mut_ptr() as *mut u8;
     #[cfg(target_arch = "x86_64")]
     {
-        if len >= 64 && is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") {
+        let lvl = simd_level();
+        if len >= 64 && lvl == SIMD_AVX512 {
             unsafe {
                 normalize_dna_avx512(src.as_ptr(), dst_ptr, len);
                 dst.set_len(len);
             }
             return;
         }
-        if len >= 32 && is_x86_feature_detected!("avx2") {
+        if len >= 32 && lvl >= SIMD_AVX2 {
             unsafe {
                 normalize_dna_avx2(src.as_ptr(), dst_ptr, len);
                 dst.set_len(len);
@@ -195,7 +301,7 @@ pub fn revcomp_into(src: &[u8], dst: &mut Vec<u8>) {
     let dst_ptr = dst.spare_capacity_mut().as_mut_ptr() as *mut u8;
     #[cfg(target_arch = "x86_64")]
     {
-        if len >= 32 && is_x86_feature_detected!("avx2") {
+        if len >= 32 && simd_level() >= SIMD_AVX2 {
             unsafe {
                 if revcomp_avx2_acgtn(src.as_ptr(), dst_ptr, len) {
                     dst.set_len(len);
@@ -279,10 +385,11 @@ pub fn count_ns(seq: &[u8]) -> usize {
     let len = seq.len();
     #[cfg(target_arch = "x86_64")]
     {
-        if len >= 64 && is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") {
+        let lvl = simd_level();
+        if len >= 64 && lvl == SIMD_AVX512 {
             return unsafe { count_ns_avx512(seq.as_ptr(), len) };
         }
-        if len >= 32 && is_x86_feature_detected!("avx2") {
+        if len >= 32 && lvl >= SIMD_AVX2 {
             return unsafe { count_ns_avx2(seq.as_ptr(), len) };
         }
     }
@@ -345,13 +452,41 @@ pub fn count_mismatches_bounded(a: &[u8], b: &[u8], max_diffs: usize) -> usize {
     let len = a.len();
     #[cfg(target_arch = "x86_64")]
     {
-        if len >= 64 && is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") {
+        let lvl = simd_level();
+        // Fast early reject on first 16/32 bytes when max_diffs is tight (common in fastq_mergepairs)
+        if len >= 32 && max_diffs < 20 && lvl >= SIMD_AVX2 {
+            let head_diffs = unsafe { count_mismatches_avx2_one(a.as_ptr(), b.as_ptr()) };
+            if head_diffs > max_diffs {
+                return head_diffs;
+            }
+            if len >= 64 && lvl == SIMD_AVX512 {
+                return head_diffs
+                    + unsafe {
+                        count_mismatches_avx512(
+                            a.as_ptr().add(32),
+                            b.as_ptr().add(32),
+                            len - 32,
+                            max_diffs - head_diffs,
+                        )
+                    };
+            }
+            return head_diffs
+                + unsafe {
+                    count_mismatches_avx2(
+                        a.as_ptr().add(32),
+                        b.as_ptr().add(32),
+                        len - 32,
+                        max_diffs - head_diffs,
+                    )
+                };
+        }
+        if len >= 64 && lvl == SIMD_AVX512 {
             return unsafe { count_mismatches_avx512(a.as_ptr(), b.as_ptr(), len, max_diffs) };
         }
-        if len >= 32 && is_x86_feature_detected!("avx2") {
+        if len >= 32 && lvl >= SIMD_AVX2 {
             return unsafe { count_mismatches_avx2(a.as_ptr(), b.as_ptr(), len, max_diffs) };
         }
-        if len >= 16 {
+        if len >= 16 && lvl >= SIMD_SSE2 {
             return unsafe { count_mismatches_sse2(a.as_ptr(), b.as_ptr(), len, max_diffs) };
         }
     }
@@ -399,6 +534,18 @@ unsafe fn count_mismatches_sse2(
         i += 1;
     }
     diffs
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn count_mismatches_avx2_one(a: *const u8, b: *const u8) -> usize {
+    let mask_up = _mm256_set1_epi8(!0x20u8 as i8);
+    let va = _mm256_and_si256(_mm256_loadu_si256(a as *const __m256i), mask_up);
+    let vb = _mm256_and_si256(_mm256_loadu_si256(b as *const __m256i), mask_up);
+    let eq = _mm256_cmpeq_epi8(va, vb);
+    let mm = !(_mm256_movemask_epi8(eq) as u32);
+    mm.count_ones() as usize
 }
 
 #[cfg(target_arch = "x86_64")]

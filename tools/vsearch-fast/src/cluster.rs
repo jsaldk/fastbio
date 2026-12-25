@@ -5,7 +5,7 @@
 
 use crate::align::{passes_align_filters, AlignParams, AlignResult, AlignWorkspace, CigarOp};
 use crate::cli::{MaskMethod, Options, Strand};
-use crate::dust::apply_mask;
+use crate::dust::DustWorkspace;
 use crate::index::{KmerExtractor, VoteScratch};
 use crate::io::{
     extract_sample_annotation, load_sequences, open_output, strip_size_from_label, write_fasta_seq,
@@ -145,14 +145,19 @@ pub fn run_cluster(path: &str, order: ClusterOrder, opts: &Options) -> Result<()
     let seq_kmers_fwd: Vec<Vec<u32>> = (0..n)
         .into_par_iter()
         .map_init(
-            || KmerExtractor::new(k),
-            |ext, i| {
+            || (KmerExtractor::new(k), DustWorkspace::new(), Vec::<u8>::with_capacity(512)),
+            |(ext, dust_ws, mask_buf), i| {
                 let mut v = Vec::with_capacity(norm_seqs[i].len());
                 if opts.qmask == MaskMethod::None {
                     ext.extract_unique(&norm_seqs[i], &mut v);
+                } else if opts.qmask == MaskMethod::Dust {
+                    mask_buf.clear();
+                    mask_buf.extend_from_slice(&norm_seqs[i]);
+                    dust_ws.mask_normalized_inplace(mask_buf, opts.hardmask);
+                    ext.extract_unique(mask_buf, &mut v);
                 } else {
-                    let masked = apply_mask(ds.seq(i), opts.qmask, opts.hardmask);
-                    ext.extract_unique(&masked, &mut v);
+                    dust_ws.apply_mask_into(ds.seq(i), opts.qmask, opts.hardmask, mask_buf);
+                    ext.extract_unique(mask_buf, &mut v);
                 }
                 v
             },
@@ -163,14 +168,26 @@ pub fn run_cluster(path: &str, order: ClusterOrder, opts: &Options) -> Result<()
         (0..n)
             .into_par_iter()
             .map_init(
-                || (KmerExtractor::new(k), Vec::<u8>::with_capacity(512)),
-                |(ext, mrc), i| {
+                || {
+                    (
+                        KmerExtractor::new(k),
+                        DustWorkspace::new(),
+                        Vec::<u8>::with_capacity(512),
+                        Vec::<u8>::with_capacity(512),
+                    )
+                },
+                |(ext, dust_ws, mask_buf, mrc), i| {
                     let mut v = Vec::with_capacity(norm_seqs[i].len());
                     if opts.qmask == MaskMethod::None {
                         revcomp_into(&norm_seqs[i], mrc);
+                    } else if opts.qmask == MaskMethod::Dust {
+                        mask_buf.clear();
+                        mask_buf.extend_from_slice(&norm_seqs[i]);
+                        dust_ws.mask_normalized_inplace(mask_buf, opts.hardmask);
+                        revcomp_into(mask_buf, mrc);
                     } else {
-                        let masked = apply_mask(ds.seq(i), opts.qmask, opts.hardmask);
-                        revcomp_into(&masked, mrc);
+                        dust_ws.apply_mask_into(ds.seq(i), opts.qmask, opts.hardmask, mask_buf);
+                        revcomp_into(mask_buf, mrc);
                     }
                     ext.extract_unique(mrc, &mut v);
                     v
@@ -199,7 +216,15 @@ pub fn run_cluster(path: &str, order: ClusterOrder, opts: &Options) -> Result<()
     };
 
     // Dynamic inverted k-mer index over centroids + O(1) exact-centroid hash table
-    let mut postings: Vec<Vec<u32>> = vec![Vec::new(); num_kmers];
+    let mut postings: Vec<Vec<u32>> = if k <= 8 && n >= 10_000 {
+        let mut p = Vec::with_capacity(num_kmers);
+        for _ in 0..num_kmers {
+            p.push(Vec::with_capacity(32));
+        }
+        p
+    } else {
+        vec![Vec::new(); num_kmers]
+    };
     let mut exact_map: FxHashMap<u64, Vec<usize>> =
         FxHashMap::with_capacity_and_hasher(1024, Default::default());
     let mut clusters: Vec<Cluster> = Vec::new();
@@ -210,7 +235,7 @@ pub fn run_cluster(path: &str, order: ClusterOrder, opts: &Options) -> Result<()
     // Precompute normalized sequence hashes in parallel
     let seq_hashes: Vec<u64> = norm_seqs.par_iter().map(|s| hash_seq(s)).collect();
 
-    // Scratch for Phase B sequential reconciliation (tail-only voting over new batch centroids!)
+    // Scratch for Phase B sequential reconciliation (L2-resident intra-batch inverted list!)
     let mut ws_seq = AlignWorkspace::new();
     let mut scratch_seq = VoteScratch::new(1024);
     let mut cands_seq: Vec<(u32, u16)> = Vec::with_capacity(256);
@@ -218,6 +243,15 @@ pub fn run_cluster(path: &str, order: ClusterOrder, opts: &Options) -> Result<()
     let mut intra_counts: Vec<u16> = vec![0u16; 1024];
     let mut intra_touched: Vec<usize> = Vec::with_capacity(256);
     let mut intra_cands: Vec<(usize, u16, bool)> = Vec::with_capacity(256);
+    let use_intra_head = k <= 10;
+    let mut intra_head: Vec<u32> = if use_intra_head {
+        vec![u32::MAX; num_kmers]
+    } else {
+        Vec::new()
+    };
+    let mut intra_nodes: Vec<(u32, u32)> = Vec::with_capacity(if use_intra_head { 16384 } else { 0 }); // (rel_cid, next_node)
+    let mut intra_touched_km: Vec<u32> = Vec::with_capacity(if use_intra_head { 16384 } else { 0 });
+    let mut batch_new_sidx: Vec<(usize, u32)> = Vec::with_capacity(512); // (sidx, new_cid)
 
     // Fixed deterministic batch schedule (independent of thread count -> 1t == 16t byte-exact!)
     let mut pos = 0usize;
@@ -355,18 +389,34 @@ pub fn run_cluster(path: &str, order: ClusterOrder, opts: &Options) -> Result<()
                     let eff_min_f = opts.minwordmatches.min(q_km_fwd.len()).max(1) as u16;
                     intra_cands.clear();
 
-                    for &km in q_km_fwd {
-                        let list = &postings[km as usize];
-                        for &cid in list.iter().rev() {
-                            if cid < num_c_before_u32 {
-                                break;
+                    if use_intra_head {
+                        for &km in q_km_fwd {
+                            let mut node = intra_head[km as usize];
+                            while node != u32::MAX {
+                                let (rel_u32, next) = intra_nodes[node as usize];
+                                let rel = rel_u32 as usize;
+                                let c = intra_counts[rel];
+                                if c == 0 {
+                                    intra_touched.push(rel);
+                                }
+                                intra_counts[rel] = c.saturating_add(1);
+                                node = next;
                             }
-                            let rel = (cid - num_c_before_u32) as usize;
-                            let c = intra_counts[rel];
-                            if c == 0 {
-                                intra_touched.push(rel);
+                        }
+                    } else {
+                        for &km in q_km_fwd {
+                            let list = &postings[km as usize];
+                            for &cid in list.iter().rev() {
+                                if cid < num_c_before_u32 {
+                                    break;
+                                }
+                                let rel = (cid - num_c_before_u32) as usize;
+                                let c = intra_counts[rel];
+                                if c == 0 {
+                                    intra_touched.push(rel);
+                                }
+                                intra_counts[rel] = c.saturating_add(1);
                             }
-                            intra_counts[rel] = c.saturating_add(1);
                         }
                     }
                     for &rel in &intra_touched {
@@ -381,18 +431,34 @@ pub fn run_cluster(path: &str, order: ClusterOrder, opts: &Options) -> Result<()
                     if opts.strand == Strand::Both {
                         let q_km_rev = &seq_kmers_rev[sidx];
                         let eff_min_r = opts.minwordmatches.min(q_km_rev.len()).max(1) as u16;
-                        for &km in q_km_rev {
-                            let list = &postings[km as usize];
-                            for &cid in list.iter().rev() {
-                                if cid < num_c_before_u32 {
-                                    break;
+                        if use_intra_head {
+                            for &km in q_km_rev {
+                                let mut node = intra_head[km as usize];
+                                while node != u32::MAX {
+                                    let (rel_u32, next) = intra_nodes[node as usize];
+                                    let rel = rel_u32 as usize;
+                                    let c = intra_counts[rel];
+                                    if c == 0 {
+                                        intra_touched.push(rel);
+                                    }
+                                    intra_counts[rel] = c.saturating_add(1);
+                                    node = next;
                                 }
-                                let rel = (cid - num_c_before_u32) as usize;
-                                let c = intra_counts[rel];
-                                if c == 0 {
-                                    intra_touched.push(rel);
+                            }
+                        } else {
+                            for &km in q_km_rev {
+                                let list = &postings[km as usize];
+                                for &cid in list.iter().rev() {
+                                    if cid < num_c_before_u32 {
+                                        break;
+                                    }
+                                    let rel = (cid - num_c_before_u32) as usize;
+                                    let c = intra_counts[rel];
+                                    if c == 0 {
+                                        intra_touched.push(rel);
+                                    }
+                                    intra_counts[rel] = c.saturating_add(1);
                                 }
-                                intra_counts[rel] = c.saturating_add(1);
                             }
                         }
                         for &rel in &intra_touched {
@@ -465,12 +531,41 @@ pub fn run_cluster(path: &str, order: ClusterOrder, opts: &Options) -> Result<()
                 });
                 centroid_seq_ids.push(sidx);
                 exact_map.entry(seq_hashes[sidx]).or_default().push(new_cid);
-                for &km in &seq_kmers_fwd[sidx] {
-                    postings[km as usize].push(new_cid as u32);
+                if use_intra_head {
+                    let rel_u32 = num_new_in_batch as u32;
+                    for &km in &seq_kmers_fwd[sidx] {
+                        let prev = intra_head[km as usize];
+                        if prev == u32::MAX {
+                            intra_touched_km.push(km);
+                        }
+                        let node_idx = intra_nodes.len() as u32;
+                        intra_nodes.push((rel_u32, prev));
+                        intra_head[km as usize] = node_idx;
+                    }
+                    batch_new_sidx.push((sidx, new_cid as u32));
+                } else {
+                    for &km in &seq_kmers_fwd[sidx] {
+                        postings[km as usize].push(new_cid as u32);
+                    }
                 }
                 num_new_in_batch += 1;
                 uc_events.push((new_cid, None));
             }
+        }
+
+        // Flush intra-batch new centroids into shared `postings` once and sparse-reset `intra_head`.
+        if use_intra_head && !batch_new_sidx.is_empty() {
+            for &(sidx, cid_u32) in &batch_new_sidx {
+                for &km in &seq_kmers_fwd[sidx] {
+                    postings[km as usize].push(cid_u32);
+                }
+            }
+            for &km in &intra_touched_km {
+                intra_head[km as usize] = u32::MAX;
+            }
+            intra_touched_km.clear();
+            intra_nodes.clear();
+            batch_new_sidx.clear();
         }
 
         pos = end;

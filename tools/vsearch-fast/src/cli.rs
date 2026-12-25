@@ -1,6 +1,6 @@
 use std::env;
 
-pub const VERSION_STR: &str = "vsearch-fast v0.2.0 (VSEARCH 2.21.1 CLI-compatible, pure-Rust SIMD + Rayon + zlib-rs)";
+pub const VERSION_STR: &str = "vsearch-fast v0.3.0 (VSEARCH 2.21.1 CLI-compatible, pure-Rust SIMD + Rayon + zlib-rs)";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {

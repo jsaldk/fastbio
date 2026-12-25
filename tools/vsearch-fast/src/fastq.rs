@@ -241,7 +241,15 @@ pub fn run_fastq_filter(path: &str, allow_fasta: bool, opts: &Options) -> Result
     let mut w_fa_dr = opts.fastaout_discarded_rev.as_deref().map(open_output).transpose()?;
     let mut w_fq_dr = opts.fastqout_discarded_rev.as_deref().map(open_output).transpose()?;
 
-    const MACRO_BATCH: usize = 32_768;
+    let plain_header = !relabeling
+        && !opts.xsize
+        && !opts.xee
+        && !opts.sizeout
+        && !opts.eeout
+        && !opts.fastq_eeout
+        && opts.label_suffix.is_none();
+
+    const MACRO_BATCH: usize = 8_192;
     let mut batch_base = 0usize;
     while batch_base < n {
         let batch_end = (batch_base + MACRO_BATCH).min(n);
@@ -308,17 +316,21 @@ pub fn run_fastq_filter(path: &str, allow_fasta: bool, opts: &Options) -> Result
                         }
                         if need_fq {
                             co.fq_pass.push(b'@');
-                            write_formatted_header(
-                                &mut co.fq_pass,
-                                ds.header_raw(idx),
-                                s_slice,
-                                ord,
-                                ds.records[idx].size,
-                                Some(ee),
-                                opts,
-                                false,
-                                false,
-                            );
+                            if plain_header {
+                                co.fq_pass.extend_from_slice(ds.header_raw(idx));
+                            } else {
+                                write_formatted_header(
+                                    &mut co.fq_pass,
+                                    ds.header_raw(idx),
+                                    s_slice,
+                                    ord,
+                                    ds.records[idx].size,
+                                    Some(ee),
+                                    opts,
+                                    false,
+                                    false,
+                                );
+                            }
                             co.fq_pass.push(b'\n');
                             co.fq_pass.extend_from_slice(s_slice);
                             co.fq_pass.extend_from_slice(b"\n+\n");
@@ -579,7 +591,18 @@ pub fn run_fastq_mergepairs(fwd_path: &str, opts: &Options) -> Result<(), String
     let mut w_nm_fa_f = opts.fastaout_notmerged_fwd.as_deref().map(open_output).transpose()?;
     let mut w_nm_fa_r = opts.fastaout_notmerged_rev.as_deref().map(open_output).transpose()?;
 
-    const MACRO_BATCH: usize = 32_768;
+    let plain_header = opts.relabel.is_none()
+        && !opts.relabel_self
+        && !opts.relabel_md5
+        && !opts.relabel_sha1
+        && !opts.xsize
+        && !opts.xee
+        && !opts.sizeout
+        && !opts.eeout
+        && !opts.fastq_eeout
+        && opts.label_suffix.is_none();
+
+    const MACRO_BATCH: usize = 8_192;
     let mut batch_base = 0usize;
     while batch_base < n {
         let batch_end = (batch_base + MACRO_BATCH).min(n);
@@ -593,7 +616,6 @@ pub fn run_fastq_mergepairs(fwd_path: &str, opts: &Options) -> Result<(), String
                 let end = (start + chunk_sz).min(batch_end);
                 let mut co = MergeChunkOut::default();
                 let mut r2_rc_seq = Vec::with_capacity(512);
-                let mut r2_rc_qual = Vec::with_capacity(512);
                 let mut merged_seq = Vec::with_capacity(1024);
                 let mut merged_qual = Vec::with_capacity(1024);
                 let mut ee_line = String::with_capacity(64);
@@ -626,8 +648,6 @@ pub fn run_fastq_mergepairs(fwd_path: &str, opts: &Options) -> Result<(), String
                         let q2 = &raw_q2[..len2];
 
                         revcomp_into(s2, &mut r2_rc_seq);
-                        r2_rc_qual.clear();
-                        r2_rc_qual.extend(q2.iter().rev().copied());
 
                         let d_min: isize = if allow_stagger {
                             -((len2 - min_ovlen) as isize)
@@ -679,8 +699,8 @@ pub fn run_fastq_mergepairs(fwd_path: &str, opts: &Options) -> Result<(), String
                                 let b1 = s1[s1_start + k] & !0x20;
                                 let b2 = r2_rc_seq[s2_start + k] & !0x20;
                                 let qi1 = (q1[s1_start + k] as i32 - ascii_in).clamp(0, 63) as usize;
-                                let qi2 =
-                                    (r2_rc_qual[s2_start + k] as i32 - ascii_in).clamp(0, 63) as usize;
+                                let qi2 = (q2[len2 - 1 - (s2_start + k)] as i32 - ascii_in)
+                                    .clamp(0, 63) as usize;
                                 if b1 == b2 && b1 != b'N' {
                                     ee_ov += qtables.match_p[qi1][qi2];
                                 } else {
@@ -742,8 +762,8 @@ pub fn run_fastq_mergepairs(fwd_path: &str, opts: &Options) -> Result<(), String
                                 let b1 = s1[s1_start + k];
                                 let b2 = r2_rc_seq[s2_start + k];
                                 let qi1 = (q1[s1_start + k] as i32 - ascii_in).clamp(0, 63) as usize;
-                                let qi2 =
-                                    (r2_rc_qual[s2_start + k] as i32 - ascii_in).clamp(0, 63) as usize;
+                                let qi2 = (q2[len2 - 1 - (s2_start + k)] as i32 - ascii_in)
+                                    .clamp(0, 63) as usize;
                                 ee_fwd_tot += qtables.p_err[qi1];
                                 ee_rev_tot += qtables.p_err[qi2];
 
@@ -784,7 +804,7 @@ pub fn run_fastq_mergepairs(fwd_path: &str, opts: &Options) -> Result<(), String
                                 let r_start = s2_start + ov;
                                 for k in r_start..len2 {
                                     let b = r2_rc_seq[k];
-                                    let qv = (r2_rc_qual[k] as i32 - ascii_in).clamp(0, 63);
+                                    let qv = (q2[len2 - 1 - k] as i32 - ascii_in).clamp(0, 63);
                                     ee_rev_tot += qtables.p_err[qv as usize];
                                     merged_seq.push(b);
                                     if (b & !0x20) == b'N' {
@@ -824,17 +844,21 @@ pub fn run_fastq_mergepairs(fwd_path: &str, opts: &Options) -> Result<(), String
                                 merged_ok = true;
                                 if need_fq {
                                     co.fq.push(b'@');
-                                    write_formatted_header(
-                                        &mut co.fq,
-                                        fds.header_raw(idx),
-                                        &merged_seq,
-                                        idx + 1,
-                                        1,
-                                        Some(merged_ee),
-                                        opts,
-                                        false,
-                                        false,
-                                    );
+                                    if plain_header {
+                                        co.fq.extend_from_slice(fds.header_raw(idx));
+                                    } else {
+                                        write_formatted_header(
+                                            &mut co.fq,
+                                            fds.header_raw(idx),
+                                            &merged_seq,
+                                            idx + 1,
+                                            1,
+                                            Some(merged_ee),
+                                            opts,
+                                            false,
+                                            false,
+                                        );
+                                    }
                                     co.fq.push(b'\n');
                                     co.fq.extend_from_slice(&merged_seq);
                                     co.fq.extend_from_slice(b"\n+\n");

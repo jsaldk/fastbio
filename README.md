@@ -703,7 +703,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><b><a href="tools/vsearch-fast/README.md">vsearch-fast</a></b><br><sub>VSEARCH 2.21.1 · <a href="https://github.com/torognes/vsearch">Code</a> · <a href="https://doi.org/10.7717/peerj.2584">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-6-0-62-8x.svg" alt="6.0-62.8x"><br><sub>5.84× <code>usearch_global</code> · 2.24× <code>cluster_size</code> (2.51× v0.1) · v0.2.0</sub></td>
+      <td><img height="20" src="assets/badges/cpu-6-0-62-8x.svg" alt="6.0-62.8x"><br><sub>12.2× <code>usearch_global</code> 1t · 2.52× <code>derep</code> 16t · v0.3.0: 1.54× <code>usearch_global</code> (1t) / 1.36× (16t) · 1.30× <code>derep</code> (8t) · 1.14× <code>cluster_fast</code> vs v0.2.0</sub></td>
       <td><sub>15.6s → <b>9.09s</b> (1t) · 2.97s → <b>1.32s</b> (16t)</sub></td>
       <td><sub>34–154M RAM (zero <code>libz</code>, 0 VRAM)</sub></td>
       <td><sub>8/8 SHA-256 bit-exact vs v0.1.0 (1t=16t)</sub></td>

@@ -4,7 +4,7 @@
 
 use crate::align::{passes_align_filters, AlignParams, AlignResult, AlignWorkspace, CigarOp};
 use crate::cli::{MaskMethod, Options, Strand};
-use crate::dust::apply_mask;
+use crate::dust::{apply_mask, DustWorkspace};
 use crate::index::{CsrKmerIndex, KmerExtractor, VoteScratch};
 use crate::io::{
     extract_sample_annotation, load_sequences, open_output, strip_size_from_label, write_fasta_seq,
@@ -116,16 +116,18 @@ pub fn emit_search_outputs(
     // --blast6out
     if let Some(ref p) = opts.blast6out {
         let mut w = open_output(p)?;
-        let mut line = String::with_capacity(256);
+        let mut buf = String::with_capacity(512 * 1024);
         let mut ibuf = itoa::Buffer::new();
         for (qidx, hits) in results.iter().enumerate() {
             let qlbl = String::from_utf8_lossy(qds.label(qidx, opts.notrunclabels));
             if hits.is_empty() {
                 if opts.output_no_hits {
-                    line.clear();
-                    let _ = writeln!(line, "{}\t*\t0.0\t0\t0\t0\t0\t0\t0\t0\t-1\t0", qlbl);
-                    w.write_all(line.as_bytes())
-                        .map_err(|e| format!("Write error on '{}': {}", p, e))?;
+                    let _ = writeln!(buf, "{}\t*\t0.0\t0\t0\t0\t0\t0\t0\t0\t-1\t0", qlbl);
+                    if buf.len() >= 512 * 1024 {
+                        w.write_all(buf.as_bytes())
+                            .map_err(|e| format!("Write error on '{}': {}", p, e))?;
+                        buf.clear();
+                    }
                 }
                 continue;
             }
@@ -133,26 +135,32 @@ pub fn emit_search_outputs(
                 let tlbl = String::from_utf8_lossy(db.label(hit.target_idx, opts.notrunclabels));
                 let a = &hit.aln;
                 let (qlo, qhi) = if hit.is_rev { (a.qlen, 1) } else { (1, a.qlen) };
-                line.clear();
-                line.push_str(&qlbl);
-                line.push('\t');
-                line.push_str(&tlbl);
-                let _ = write!(line, "\t{:.1}\t", a.identity_pct(opts.iddef));
-                line.push_str(ibuf.format(a.internal_cols()));
-                line.push('\t');
-                line.push_str(ibuf.format(a.mismatches));
-                line.push('\t');
-                line.push_str(ibuf.format(a.internal_indels));
-                line.push('\t');
-                line.push_str(ibuf.format(qlo));
-                line.push('\t');
-                line.push_str(ibuf.format(qhi));
-                line.push_str("\t1\t");
-                line.push_str(ibuf.format(a.tlen));
-                line.push_str("\t-1\t0\n");
-                w.write_all(line.as_bytes())
-                    .map_err(|e| format!("Write error on '{}': {}", p, e))?;
+                buf.push_str(&qlbl);
+                buf.push('\t');
+                buf.push_str(&tlbl);
+                let _ = write!(buf, "\t{:.1}\t", a.identity_pct(opts.iddef));
+                buf.push_str(ibuf.format(a.internal_cols()));
+                buf.push('\t');
+                buf.push_str(ibuf.format(a.mismatches));
+                buf.push('\t');
+                buf.push_str(ibuf.format(a.internal_indels));
+                buf.push('\t');
+                buf.push_str(ibuf.format(qlo));
+                buf.push('\t');
+                buf.push_str(ibuf.format(qhi));
+                buf.push_str("\t1\t");
+                buf.push_str(ibuf.format(a.tlen));
+                buf.push_str("\t-1\t0\n");
+                if buf.len() >= 512 * 1024 {
+                    w.write_all(buf.as_bytes())
+                        .map_err(|e| format!("Write error on '{}': {}", p, e))?;
+                    buf.clear();
+                }
             }
+        }
+        if !buf.is_empty() {
+            w.write_all(buf.as_bytes())
+                .map_err(|e| format!("Write error on '{}': {}", p, e))?;
         }
         w.flush()
             .map_err(|e| format!("Flush error on '{}': {}", p, e))?;
@@ -550,12 +558,18 @@ pub fn run_usearch_global(query_path: &str, opts: &Options) -> Result<(), String
         })
         .collect();
 
-    let db_masked: Vec<Vec<u8>> = (0..db.len())
-        .into_par_iter()
-        .map(|i| apply_mask(db.seq(i), opts.dbmask, opts.hardmask))
-        .collect();
+    let db_masked_owned: Vec<Vec<u8>>;
+    let db_masked: &[Vec<u8>] = if opts.dbmask == MaskMethod::None {
+        &db_norm
+    } else {
+        db_masked_owned = (0..db.len())
+            .into_par_iter()
+            .map(|i| apply_mask(db.seq(i), opts.dbmask, opts.hardmask))
+            .collect();
+        &db_masked_owned
+    };
 
-    let index = CsrKmerIndex::build(&db_masked, opts.wordlength);
+    let index = CsrKmerIndex::build(db_masked, opts.wordlength);
     let params = AlignParams::from_options(opts);
 
     // Optional O(1) exact-match fast-path when maxaccepts == 1 and no self/maxid/top_hits_only restrictions
@@ -603,6 +617,7 @@ pub fn run_usearch_global(query_path: &str, opts: &Options) -> Result<(), String
                     KmerExtractor::new(opts.wordlength),
                     VoteScratch::new(db.len()),
                     AlignWorkspace::new(),
+                    DustWorkspace::new(),
                     Vec::<u32>::with_capacity(512),
                     Vec::<(u32, u16)>::with_capacity(256),
                     Vec::<u8>::with_capacity(512),
@@ -611,7 +626,7 @@ pub fn run_usearch_global(query_path: &str, opts: &Options) -> Result<(), String
                     Vec::<u8>::with_capacity(512),
                 )
             },
-            |(ext, scratch, ws, q_kmers, cands, q_norm, q_rc, q_mask_buf, q_mask_rc_buf), qidx| {
+            |(ext, scratch, ws, dust_ws, q_kmers, cands, q_norm, q_rc, q_mask_buf, q_mask_rc_buf), qidx| {
                 let raw_q = qds.seq(qidx);
                 let qlbl = qds.label(qidx, opts.notrunclabels);
                 normalize_dna_into(raw_q, q_norm);
@@ -677,7 +692,7 @@ pub fn run_usearch_global(query_path: &str, opts: &Options) -> Result<(), String
                 let q_masked: &[u8] = if opts.qmask == MaskMethod::None {
                     q_norm.as_slice()
                 } else {
-                    *q_mask_buf = apply_mask(raw_q, opts.qmask, opts.hardmask);
+                    dust_ws.apply_mask_into(raw_q, opts.qmask, opts.hardmask, q_mask_buf);
                     q_mask_buf.as_slice()
                 };
 

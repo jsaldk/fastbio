@@ -8,7 +8,8 @@ use crate::io::{
     write_formatted_header, SeqDataset, SeqFormat,
 };
 use crate::simd::{
-    build_phred_ee_lut, normalize_dna_into, normalized_dna_eq, revcomp_normalized_into,
+    build_phred_ee_lut, is_already_normalized_dna, normalize_dna_into, normalized_dna_eq,
+    revcomp_normalized_into,
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHasher};
@@ -49,10 +50,14 @@ fn canonical_norm(
     fwd_buf: &mut Vec<u8>,
     rc_buf: &mut Vec<u8>,
 ) -> (u64, bool) {
-    normalize_dna_into(raw_seq, fwd_buf);
     if strand == Strand::Plus {
+        if is_already_normalized_dna(raw_seq) {
+            return (hash_bytes_fx(raw_seq), false);
+        }
+        normalize_dna_into(raw_seq, fwd_buf);
         return (hash_bytes_fx(fwd_buf), false);
     }
+    normalize_dna_into(raw_seq, fwd_buf);
     revcomp_normalized_into(fwd_buf, rc_buf);
     if rc_buf.as_slice() < fwd_buf.as_slice() {
         (hash_bytes_fx(rc_buf), true)
@@ -128,15 +133,17 @@ fn run_exact_derep_groups(
         })
         .collect();
 
-    // Parallel per-shard grouping (zero lock contention!)
+    // Parallel per-shard grouping (zero lock contention, zero per-unique Vec heap allocs!)
     let mut groups: Vec<DerepGroup> = (0..NUM_SHARDS)
         .into_par_iter()
         .flat_map_iter(|s| {
             let total_cap: usize = per_chunk_shards.iter().map(|c| c[s].len()).sum();
-            // Map hash -> list of group indices inside this shard (handles hash collisions cleanly)
-            let mut map: FxHashMap<u64, Vec<usize>> =
-                FxHashMap::with_capacity_and_hasher(total_cap / 2 + 16, Default::default());
-            let mut shard_groups: Vec<DerepGroup> = Vec::with_capacity(total_cap / 2 + 16);
+            let est_groups = total_cap / 2 + 16;
+            // Open-addressed hash -> head group index inside this shard; collisions chained via `next_in_bucket`.
+            let mut map: FxHashMap<u64, u32> =
+                FxHashMap::with_capacity_and_hasher(est_groups, Default::default());
+            let mut next_in_bucket: Vec<u32> = Vec::with_capacity(est_groups);
+            let mut shard_groups: Vec<DerepGroup> = Vec::with_capacity(est_groups);
             let mut buf_a = Vec::with_capacity(512);
             let mut buf_b = Vec::with_capacity(512);
 
@@ -144,21 +151,25 @@ fn run_exact_derep_groups(
             for chunk in &per_chunk_shards {
                 for &item in &chunk[s] {
                     let seq_size = ds.records[item.seq_idx as usize].size;
-                    let entry = map.entry(item.hash).or_default();
                     let mut matched_gid: Option<usize> = None;
-                    for &gid in entry.iter() {
-                        let g = &shard_groups[gid];
-                        if seqs_equal_canonical(
-                            ds,
-                            g.rep_idx as usize,
-                            g.rep_is_rev,
-                            item.seq_idx as usize,
-                            item.is_rev,
-                            &mut buf_a,
-                            &mut buf_b,
-                        ) {
-                            matched_gid = Some(gid);
-                            break;
+                    let head = map.get(&item.hash).copied();
+                    if let Some(mut cur) = head {
+                        while cur != u32::MAX {
+                            let gid = cur as usize;
+                            let g = &shard_groups[gid];
+                            if seqs_equal_canonical(
+                                ds,
+                                g.rep_idx as usize,
+                                g.rep_is_rev,
+                                item.seq_idx as usize,
+                                item.is_rev,
+                                &mut buf_a,
+                                &mut buf_b,
+                            ) {
+                                matched_gid = Some(gid);
+                                break;
+                            }
+                            cur = next_in_bucket[gid];
                         }
                     }
                     if let Some(gid) = matched_gid {
@@ -169,8 +180,9 @@ fn run_exact_derep_groups(
                             g.members.push((item.seq_idx, rel_rev));
                         }
                     } else {
-                        let gid = shard_groups.len();
-                        entry.push(gid);
+                        let gid = shard_groups.len() as u32;
+                        next_in_bucket.push(head.unwrap_or(u32::MAX));
+                        map.insert(item.hash, gid);
                         shard_groups.push(DerepGroup {
                             rep_idx: item.seq_idx,
                             rep_is_rev: item.is_rev,
