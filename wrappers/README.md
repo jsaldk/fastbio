@@ -22,16 +22,8 @@ These lightweight, portable shims expose the **exact command-line syntax of the 
 | `wrappers/mkdssp` | `mkdssp -i 1crn.pdb -o 1crn.dssp` (identical to DSSP 2.0.4; also `-i <dir\|list> -o <dir> [--threads N] [--device auto\|cuda\|cpu]`) | `dssp-fast` (`mkdssp-fast`) |
 | `wrappers/TMalign` | `TMalign a.pdb b.pdb [-a T] [-L N] [-d D] [-m matrix.txt]` (identical to TM-align 20190822; also `-dir <dir> list`, `-dir2 <dir> list` batch, `--threads N`, `--device auto\|cuda\|cpu`) | `tmalign-fast` |
 | `wrappers/foldseek-lolalign` | `foldseek-lolalign easy-search query.pdb targets/ res.m8 tmp --alignment-type 3 [--exhaustive-search 1 -e inf] [--lolalign-multidomain 0\|1] [--threads N] [--device auto\|cuda\|cpu]` (identical rows to Foldseek LoL-align; other commands / alignment types go to `$FOLDSEEK_BIN`, default `foldseek`) | `lolalign-fast` |
-| `wrappers/bwa` | `bwa index ref.fa` and `bwa mem -t 16 [-R RG] ref.fa r1.fq.gz [r2.fq.gz] > out.sam` (identical SAM and index files to BWA 0.7.17; also `--device auto\|cuda\|cpu`, `--info`) | `bwamem-fast` |
 
-<details>
-<summary>Additional wrappers</summary>
-
-| Wrapper | Upstream CLI Syntax Supported | Underlying `fastbio` Binary |
-| :--- | :--- | :--- |
-| `wrappers/grasp` | `grasp predict ...` | `grasp-fast` |
-
-</details>
+[Additional wrappers](../ADDITIONAL.md#additional-wrappers)
 
 ## Accelerated Python / PyTorch Drop-In Runners
 

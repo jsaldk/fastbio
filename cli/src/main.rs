@@ -2647,6 +2647,18 @@ fn catalog(show_all: bool) -> impl Iterator<Item = &'static ToolSpec> {
         "bcftools-fast",
         "cdbfasta-fast",
         "varscan-fast",
+        "fastp-fast",
+        "bbduk-fast",
+        "bwamem-fast",
+        "bowtie2-fast",
+        "snap-fast",
+        "samtools-fast",
+        "bamtools-fast",
+        "abyss-fast",
+        "canu-fast",
+        "sga-fast",
+        "kallisto-fast",
+        "cuffdiff-fast",
     ];
     TOOLS
         .iter()

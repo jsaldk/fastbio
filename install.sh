@@ -52,6 +52,8 @@ list_tools() {
       minimap2-fast|star-fast|bowtie1-fast|gmap-fast|cufflinks-fast) continue ;;
       aragorn-fast|barrnap-fast|glimmer3-fast|fimo-fast|minced-fast|pilercr-fast|gffread-fast) continue ;;
       picard-fast|bedops-fast|bcftools-fast|cdbfasta-fast|varscan-fast) continue ;;
+      fastp-fast|bbduk-fast|bwamem-fast|bowtie2-fast|snap-fast|samtools-fast|bamtools-fast) continue ;;
+      abyss-fast|canu-fast|sga-fast|kallisto-fast|cuffdiff-fast) continue ;;
     esac
     printf '%s\n' "$tool"
   done
@@ -83,7 +85,6 @@ Tools (short alias or full name, ordered by popularity):
   dssp | mkdssp | dssp-fast    DSSP 2.0.4 secondary structure (mkdssp)
   tmalign | TMalign | tmalign-fast  TM-align 20190822 structure alignment
   lolalign | foldseek-lolalign | lolalign-fast  LoL-align (foldseek --alignment-type 3)
-  bwa | bwamem | bwamem-fast   BWA-MEM 0.7.17 short-read mapper (bwa mem / bwa index)
   fpocket | fpocket-fast       fpocket 4.0 protein pocket detection
   cdhit | cd-hit | cdhit-fast  CD-HIT 4.8.1 sequence clustering (cd-hit / cd-hit-est / 2d)
   clustalo | clustalo-fast     Clustal Omega 1.2.4 multiple sequence alignment
@@ -91,17 +92,12 @@ Tools (short alias or full name, ordered by popularity):
   freesasa | freesasa-fast     FreeSASA 2.2.1 Lee-Richards & Shrake-Rupley SASA
   bedtools | bedtools-fast     BEDTools 2.31.1 genomic interval arithmetic (13 subcmds)
   infernal | cmsearch | cmscan | infernal-fast  Infernal 1.1.2 RNA covariance model search
-  bowtie2 | bowtie2-build | bowtie2-fast  Bowtie 2 v2.4.2 gapped read aligner & .bt2 builder
   mash | mash-fast             Mash 2.1 SIMD MinHash sketch/dist/triangle/screen/paste/info
   fastani | fastANI | fastani-fast  FastANI 1.33 SIMD winnowed-MinHash whole-genome ANI (zero GSL)
   seqtk | seqtk-fast           seqtk 1.1 SIMD FASTA/FASTQ toolkit (17 subcommands, .gz)
-  fastp | fastp-fast           fastp 0.23.1 SIMD all-in-one FASTQ QC/trim/merge + zlib-rs
-  kallisto | kallisto-fast     kallisto 0.43.0 SIMD RNA-seq pseudoalignment & EM (zero HDF5)
   clustalw | clustalw2 | clustalw-fast  ClustalW 2.1 SIMD + MT progressive MSA (7 formats)
-  samtools | samtools-fast     samtools 1.7 SIMD + parallel zlib-rs BGZF SAM/BAM/BAI (11 subcmds)
   mmseqs | mmseqs-fast         MMseqs2 18-8cc5c SIMD + CUDA easy-linclust/cluster/search
   blastp | blastp-fast         NCBI BLAST+ 2.9.0 byte-exact protein search (SIMD + CUDA 13/12)
-  bbduk | bbduk.sh | bbduk-fast  BBTools 38.94 BBDuk SIMD adapter/quality/PhiX trimmer (.fq/.gz)
   kaiju | mkbwt | mkfmi | kaiju-fast  Kaiju SIMD taxonomic read classifier & 8-tool FM-index suite
   seqkit | seqkit-fast         SeqKit v2.8.0 SIMD FASTA/FASTQ toolkit (16 subcommands, zlib-rs)
   foldmason | foldmason-fast   FoldMason 3Di+AA multiple protein structure aligner (easy-msa/structuremsa)
@@ -128,12 +124,6 @@ Tools (short alias or full name, ordered by popularity):
   psipred | psipass2 | seq2mtx | chkparse | psipred-fast  PSIPRED v4.0 secondary structure predictor (zero weights, SIMD + CUDA 13/12)
   deltablast | deltablast-fast  NCBI BLAST+ 2.9.0 domain-enhanced protein search (SIMD + CUDA 13/12)
   blastfmt | convert2blastmask | blast_formatter | blastfmt-fast  BLAST+ 2.9.0 mask/archive formatter (SIMD + CUDA 13/12)
-  abyss | ABYSS | abyss-fast   ABySS v1.5.2 de Bruijn graph assembler (SIMD + CUDA 13/12)
-  canu | canu-fast             Canu v1.4 long-read assembly pipeline (SIMD + CUDA 13/12)
-  cuffdiff | cuffquant | cuffnorm | cuffdiff-fast  Cufflinks v2.2.1 differential expression suite (SIMD + CUDA 13/12)
-  sga | sga-fast               SGA v0.10.13 string graph assembler (SIMD + CUDA 13/12)
-  bamtools | bamtools-fast     BamTools v2.3.0 BAM toolkit (SIMD + CUDA 13/12)
-  snap | snap-fast             SNAP v1.0beta.17 hash-table short-read aligner (SIMD + CUDA 13/12)
   hmmbuild | hmmalign | hmmemit | hmmbuild-fast  HMMER 3.4 profile builder, aligner & emitter (SIMD + CUDA 13/12)
   gcta | gcta64 | gcta-fast    GCTA v1.93.2 beta GRM, PCA & MLMA (SIMD + CUDA 13/12)
   phmmer | nhmmscan | hmmfetch | hmmstat | makehmmerdb | phmmer-fast  HMMER 3.4 search & profile utils (SIMD + CUDA 13/12)

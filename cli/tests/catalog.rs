@@ -27,8 +27,16 @@ fn catalog_visibility_does_not_change_direct_lookup() {
     assert!(visible.is_subset(&full));
     assert!(visible.contains("mmseqs-fast") && visible.contains("foldseek-fast"));
     let additional = &full - &visible;
-    assert_eq!(additional.len(), 40);
+    assert_eq!(additional.len(), 52);
     assert!(additional.contains("jet2-fast") && additional.contains("bowtie1-fast"));
+
+    for name in [
+        "fastp-fast", "bbduk-fast", "bwamem-fast", "bowtie2-fast", "snap-fast",
+        "samtools-fast", "bamtools-fast", "kallisto-fast", "cuffdiff-fast",
+        "abyss-fast", "canu-fast", "sga-fast",
+    ] {
+        assert!(additional.contains(name), "{name} should be available only by request");
+    }
 
     for cmd in ["help", "info", "bench", "doctor"] {
         let default = fastbio(&[cmd]);
@@ -57,12 +65,14 @@ fn installer_visibility_matches_the_cli() {
     let featured = names(&default);
     assert_eq!(&names(&all) - &featured, &names(&cli_all) - &names(&cli));
     let readme = std::fs::read_to_string("../README.md").unwrap();
-    let (native, rest) = readme.split_once("\n## Python runners\n").unwrap();
-    let additional = rest.split_once("\n## Additional tools\n").unwrap().1;
-    let (additional, _) = additional.split_once("\n## Install a Single Tool\n").unwrap();
+    let additional = std::fs::read_to_string("../ADDITIONAL.md").unwrap();
+    assert!(readme.starts_with("# fastbio\n\n> **All credit belongs to the original authors"));
+    for page in [&readme, &additional] {
+        assert!(!page.contains("<details"));
+    }
     for name in names(&all) {
-        let link = format!("(tools/{name}/README.md)");
-        assert_eq!(native.contains(&link), featured.contains(name), "{name}");
+        let link = format!("href=\"tools/{name}/README.md\"");
+        assert_eq!(readme.contains(&link), featured.contains(name), "{name}");
         assert_eq!(additional.contains(&link), !featured.contains(name), "{name}");
         assert_eq!(help.contains(name), featured.contains(name), "{name}");
     }

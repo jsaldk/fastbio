@@ -93,7 +93,7 @@ mcl-fast proteins.abc --abc -I 2.5 -P 10000 -S 1200 -R 1600 -pct 90 --force-conn
 mcl-fast --info
 ```
 
-The portable wrapper [`wrappers/mcl`](wrappers/mcl) lets existing pipelines (OrthoFinder, TribeMCL, custom scripts) invoke `mcl ...` unchanged.
+The portable wrapper [`wrappers/mcl`](wrappers/mcl) lets existing pipelines (TribeMCL, custom scripts) invoke `mcl ...` unchanged.
 
 **Environment:**
 - `MCL_FAST_SIMD=avx512|avx2|scalar` overrides runtime CPUID SIMD dispatch.
