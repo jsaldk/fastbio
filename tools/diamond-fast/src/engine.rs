@@ -524,9 +524,8 @@ fn traceback_and_format_gpu(
 
     let mut host_scratch = Vec::new();
     let mut out = Vec::with_capacity(nq);
-    for lq in 0..nq {
+    for (lq, &(lo, hi)) in q_ranges.iter().enumerate().take(nq) {
         let gqid = q_start + lq;
-        let (lo, hi) = q_ranges[lq];
         if lo == hi {
             out.push((0, String::new()));
             continue;

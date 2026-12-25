@@ -213,8 +213,8 @@ fn matrix_info_init(info: &mut BlastMatrixInfo, setup: &QuerySetup, scale: f64, 
     info.ungapped_lambda = setup.kbp_ideal.lambda / scale;
     let (ratios, _) = freq_ratios::matrix_freq_ratios(matrix_name)
         .ok_or_else(|| format!("s_GetStartFreqRatios: unknown matrix {matrix_name}"))?;
-    for i in 0..BLASTAA_SIZE {
-        info.start_freq_ratios[i].copy_from_slice(&ratios[i]);
+    for (i, row) in ratios.iter().enumerate().take(BLASTAA_SIZE) {
+        info.start_freq_ratios[i].copy_from_slice(row);
     }
     let cols = info.cols;
     let lambda = info.ungapped_lambda;
@@ -630,7 +630,7 @@ impl<'a> RedoAlignCallbacks for KappaCallbacks<'a> {
             .collect();
         let mut sbuf = self.subject.to_vec();
         if compo_adjust_mode != ECompoAdjustModes::NoCompositionBasedStats {
-            let maybe = subject_maybe_biased.as_ref().map_or(true, |b| **b);
+            let maybe = subject_maybe_biased.as_ref().is_none_or(|b| **b);
             if maybe
                 && (!should_test_identical || !test_near_identical(&sbuf, &qbuf, q_range.begin, query_words, align))
             {
@@ -988,7 +988,7 @@ fn finish_subject(
         best_evalue = hsp_list.best_evalue;
         best_score = hsp_list.hsps[0].score;
     }
-    if !(best_evalue <= ctx.expect) {
+    if best_evalue > ctx.expect || best_evalue.is_nan() {
         return None;
     }
     for hsp in hsp_list.hsps.iter_mut() {

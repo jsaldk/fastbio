@@ -217,10 +217,10 @@ fn s_add_neighboring_words(
     adds: &mut Vec<(u32, u32)>,
 ) {
     let mut row_max = [0i32; AA_SIZE];
-    for i in 0..AA_SIZE {
-        row_max[i] = matrix[i][0];
-        for j in 1..AA_SIZE {
-            row_max[i] = row_max[i].max(matrix[i][j]);
+    for (i, row) in matrix.iter().enumerate().take(AA_SIZE) {
+        row_max[i] = row[0];
+        for &val in row.iter().take(AA_SIZE).skip(1) {
+            row_max[i] = row_max[i].max(val);
         }
     }
 
@@ -314,8 +314,8 @@ fn s_add_word_hits_core(
     let row = &matrix[qc];
 
     if current_pos == wordsize - 1 {
-        for i in 0..AA_SIZE {
-            if score + row[i] >= threshold {
+        for (i, &val) in row.iter().enumerate().take(AA_SIZE) {
+            if score + val >= threshold {
                 subject_word[current_pos] = i as u8;
                 let index = compute_table_index(wordsize, charsize, &subject_word[..]);
                 for &o in offset_list {
@@ -326,8 +326,8 @@ fn s_add_word_hits_core(
         return;
     }
 
-    for i in 0..AA_SIZE {
-        if score + row[i] >= threshold {
+    for (i, &val) in row.iter().enumerate().take(AA_SIZE) {
+        if score + val >= threshold {
             subject_word[current_pos] = i as u8;
             s_add_word_hits_core(
                 matrix,
@@ -338,7 +338,7 @@ fn s_add_word_hits_core(
                 wordsize,
                 charsize,
                 threshold,
-                score + row[i],
+                score + val,
                 current_pos + 1,
                 adds,
             );
@@ -352,13 +352,11 @@ mod tests {
 
     fn toy_matrix() -> ScoreMatrix {
         let mut m = [[-1i32; AA_SIZE]; AA_SIZE];
-        for i in 0..AA_SIZE {
-            m[0][i] = -32768;
-            m[i][0] = -32768;
+        for (i, row) in m.iter_mut().enumerate().take(AA_SIZE) {
+            row[i] = 5;
+            row[0] = -32768;
         }
-        for i in 1..AA_SIZE {
-            m[i][i] = 5;
-        }
+        m[0].fill(-32768);
         m
     }
 

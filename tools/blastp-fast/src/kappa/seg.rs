@@ -6,10 +6,12 @@ use super::seg_lnfact::LNFACT;
 
 const FENCE_SENTRY: u8 = 201;
 const ALPHASIZE: usize = 20;
+#[allow(clippy::excessive_precision)]
 const LN20: f64 = 2.9957322735539909;
 const LN2: f64 = std::f64::consts::LN_2;
 const MASK_RESIDUE: u8 = 21;
 
+#[allow(clippy::approx_constant)]
 const LOG_WIN10: [f64; 11] = [
     0.0,
     -2.30258509,

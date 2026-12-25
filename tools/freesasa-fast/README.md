@@ -11,10 +11,10 @@ Clean-room, zero-dependency Rust + C11 SIMD (AVX-512F / AVX2+FMA / scalar) nativ
 ## Highlights
 
 - **Exact drop-in algorithms & classifiers:**
-  - **Lee & Richards** (`-L`, default `n_slices = 20`, `probe = 1.4 Å`) with 8/16-wide SIMD neighbor culling, turn-normalized zero-bias arc union, minimax SIMD `atan2`/`acos`, and exact 64-sector angular coverage early exit.
+  - **Lee & Richards** (`-L`, default `n_slices = 20`, `probe = 1.4 Å`) with 3-tier distance-ordered 8/16-wide SIMD neighbor culling, algebraic half-plane slice filtering, turn-normalized minimax SIMD `atan2`/`acos`, and an exact subtractive exposed-interval list for zero-sort burial early exit.
   - **Shrake & Rupley** (`-S`, default `n_points = 100`, `probe = 1.4 Å`) with exact Golden Section spiral points, 32-wide SIMD dot-product occlusion, and exact `f64` borderline verification (zero flipped points).
   - Standard **ProtOr** (default), **NACCESS**, and **OONS** atomic radii, polar/apolar & mainchain/sidechain classes, tripeptide RSA reference values, and 89-element VdW fallback radii.
-- **Zero external dependencies:** Zero Cargo crate dependencies; stripped native binary (`~571 KB`) and C ABI shared library (`libfreesasa_fast.so`, `~462 KB`) link only against `libc`, `libm`, and `libgcc_s`.
+- **Zero external dependencies:** Zero Cargo crate dependencies; stripped native binary (`~589 KB`) and C ABI shared library (`libfreesasa_fast.so`, `~469 KB`) link only against `libc`, `libm`, and `libgcc_s`.
 - **Portable runtime CPUID dispatch:** Compiled for baseline x86-64 with per-function `avx2,fma` and `avx512f` targets (automatically falls back to scalar on any architecture).
 - **Lock-free multi-threading:** Scales across atoms on single large structures (`-t N`) and across structures in batch mode (`-F <list>` or multiple PDB inputs).
 - **Drop-in CLI + C ABI:** Supports `-L`, `-S`, `-p/--probe-radius`, `-n/--resolution`, `-t/--n-threads`, `-c/--classifier`, `--format=log|res|seq|pdb|rsa|json|tsv`, `-H/--hetatm`, `-Y/--hydrogen`, `-M/--join-models`, `-m/--separate-models`, `-C/--separate-chains`, `-g/--chain-groups`, `-o/--output`, `-F/--file-list`, `--info`, and `--version`.
@@ -85,28 +85,28 @@ Worst (10)    17,548                   4.71e-08     4.83e-04                    
 - All 10 structures also pass Polar/Apolar and per-residue SASA parity (`max_abs_err < 1e-3 Å²` for LR; `< 5e-7 Å²` JSON rounding floor / exact `f64` bit parity for SR).
 - Additional parity verified for `--classifier=naccess`, `--classifier=oons`, `--hetatm`, and `--hydrogen`.
 
-## Benchmarks (CPU, AMD EPYC 7452, AVX2+FMA, 0 VRAM)
+## Benchmarks (v0.2.0, CPU, AMD EPYC 7452, AVX2+FMA, 0 VRAM)
 
-Reference oracle: FreeSASA `2.2.1` (Python/C bindings). Because FreeSASA 2.2.1's `n-threads > 1` option segfaults on multi-threaded `calc()` in the reference build, multi-worker batch baselines use matched Python `ProcessPoolExecutor` workers running single-threaded FreeSASA.
+Reference oracle: FreeSASA `2.2.1` (Python/C bindings, single-threaded baseline from the v0.1.0 benchmark suite). Because FreeSASA 2.2.1's `n-threads > 1` option segfaults on multi-threaded `calc()` in the reference build, multi-worker batch baselines use matched Python `ProcessPoolExecutor` workers running single-threaded FreeSASA.
 
 ```text
-Workload                                 Threads   FreeSASA 2.2.1   freesasa-fast   Speedup   Peak RSS (Before -> After)
---------------------------------------   -------   --------------   -------------   -------   --------------------------
-Single PDB 1brs (4,638 atoms), LR n=20   1t        170.5 ms (calc)   27.2 ms         6.3x     27.6 MB ->  2.0 MB
-Single PDB 1brs (4,638 atoms), LR n=20   8t        170.5 ms (1t)*     4.15 ms       41.1x     -
-Single PDB 1brs (4,638 atoms), LR n=20   16t       170.5 ms (1t)*     2.68 ms       63.6x     -
-Single PDB 1brs (4,638 atoms), SR n=100  1t         31.9 ms (calc)    6.26 ms        5.1x     -
-Single PDB 1brs (4,638 atoms), SR n=100  8t         31.9 ms (1t)*     1.32 ms       24.3x     -
-Single PDB 1brs (4,638 atoms), SR n=100  16t        31.9 ms (1t)*     1.17 ms       27.4x     -
-100-PDB batch (175,480 atoms), LR n=20   1t vs 1t    6.594 s          1.096 s        6.0x     28.7 MB ->  3.1 MB
-100-PDB batch (175,480 atoms), LR n=20   8t vs 8w    1.027 s          0.164 s        6.3x     (40.3x vs 1t; 8.2 MB RSS)
-100-PDB batch (175,480 atoms), LR n=20   16t vs 16w  0.658 s          0.103 s        6.4x     (64.2x vs 1t)
-100-PDB batch (175,480 atoms), SR n=100  1t vs 1t    1.572 s          0.296 s        5.3x     -
-100-PDB batch (175,480 atoms), SR n=100  8t vs 8w    0.288 s          0.045 s        6.4x     (34.7x vs 1t)
-100-PDB batch (175,480 atoms), SR n=100  16t vs 16w  0.204 s          0.036 s        5.7x     (44.1x vs 1t)
+Workload (1brs, 4,638 atoms)            Threads   v0.1.0 (CLI)   v0.2.0 (CLI)   v0.2.0 (calc_pdb)   Speedup vs v0.1.0   Peak RSS
+-------------------------------------   -------   ------------   ------------   -----------------   -----------------   --------
+Single PDB 1brs, LR n=20                1t          31.61 ms       24.54 ms       20.74 ms            1.29x (1.34x lib)    2.0 MB
+Single PDB 1brs, LR n=20                8t           9.08 ms        8.67 ms        4.27 ms            1.05x                2.0 MB
+Single PDB 1brs, LR n=20                16t          8.16 ms        7.40 ms        3.27 ms            1.10x                2.0 MB
+Single PDB 1brs, SR n=100               1t          10.96 ms       10.61 ms        7.13 ms            1.03x                2.0 MB
+Single PDB 1brs, SR n=100               8t           6.59 ms        6.34 ms        2.36 ms            1.04x                2.0 MB
+Single PDB 1brs, SR n=100               16t          6.82 ms        6.56 ms        2.38 ms            1.04x                2.0 MB
+100-PDB batch (274,440 atoms), LR n=20  1t        1658.87 ms     1241.69 ms       -                   1.34x                3.0 MB
+100-PDB batch (274,440 atoms), LR n=20  8t         228.11 ms      172.66 ms       -                   1.32x               10.0 MB
+100-PDB batch (274,440 atoms), LR n=20  16t        129.07 ms       99.53 ms       -                   1.30x               14.0 MB
+100-PDB batch (274,440 atoms), SR n=100 1t         438.26 ms      424.89 ms       -                   1.03x                3.0 MB
+100-PDB batch (274,440 atoms), SR n=100 8t          66.43 ms       64.54 ms       -                   1.03x               10.0 MB
+100-PDB batch (274,440 atoms), SR n=100 16t         45.35 ms       42.63 ms       -                   1.06x               15.0 MB
 ```
 
-`*` Single-PDB multi-thread speedup is reported relative to single-threaded FreeSASA 2.2.1 because upstream `n-threads > 1` segfaulted on this workload. End-to-end single-PDB parse+calc (`1brs`, `1t`) is `180.6 ms -> 28.2 ms` (`6.4x` LR) and `41.5 ms -> 7.28 ms` (`5.7x` SR); CLI wall time including process startup is `30.8 ms` (`1t`) / `6.69 ms` (`16t`) for LR and `10.7 ms` (`1t`) / `5.25 ms` (`8t`) for SR.
+Relative to single-threaded FreeSASA `2.2.1` end-to-end parse+calc on `1brs` (`180.6 ms` LR, `41.5 ms` SR), `freesasa-fast v0.2.0` `calc_pdb` achieves **`8.7x` (LR, `1t`)** and **`55.2x` (LR, `16t`)**, and **`5.8x` (SR, `1t`)** and **`17.4x` (SR, `16t`)** with `2.0 MB` peak RSS (vs `27.6 MB` FreeSASA). All 100-PDB batch measurements above repeat five public wwPDB crystal structures (`1brs`, `1qys`, `1tim`, `5caj`, `6mrr`, `274,440` heavy atoms total).
 
 ## License
 

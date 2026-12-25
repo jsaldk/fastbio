@@ -318,7 +318,7 @@ impl TargetDb {
         let titles_len = read_u64(bytes, 112) as usize;
 
         let check = |off: usize, len: usize| -> Result<(), String> {
-            if off.checked_add(len).map_or(true, |end| end > file_len) {
+            if off.checked_add(len).is_none_or(|end| end > file_len) {
                 Err(format!("corrupt/truncated DMDF section in {}", path.display()))
             } else {
                 Ok(())

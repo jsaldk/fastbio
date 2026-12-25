@@ -292,12 +292,12 @@ fn advance_replay(
                     let mut pending = Vec::new();
                     let mut c2 = cursor;
                     let mut scan_end = hits.len();
-                    for j in *index..hits.len() {
+                    for (j, hj) in hits.iter().enumerate().skip(*index) {
                         if results.contains_at(&mut c2, j, *restricted) {
                             continue;
                         }
                         if j > *index {
-                            let uj = hits[j].ungapped.unwrap();
+                            let uj = hj.ungapped.unwrap();
                             let tj = TreeHsp {
                                 q_off: uj.q_start,
                                 q_end: uj.q_start + uj.length,
@@ -638,9 +638,9 @@ impl<'g> GpuEngine<'g> {
             }
             drop(hits);
             let mut huge_queries: Vec<(usize, Vec<InitHit>)> = Vec::new();
-            for qi in 0..nq {
-                if threads > 1 && buckets[qi].len() >= 131_072 {
-                    huge_queries.push((qi, std::mem::take(&mut buckets[qi])));
+            for (qi, bucket) in buckets.iter_mut().enumerate().take(nq) {
+                if threads > 1 && bucket.len() >= 131_072 {
+                    huge_queries.push((qi, std::mem::take(bucket)));
                 }
             }
             let per_q_groups: Vec<Mutex<Vec<HitGroup>>> = (0..nq).map(|_| Mutex::new(Vec::new())).collect();
@@ -758,8 +758,7 @@ impl<'g> GpuEngine<'g> {
                     if k >= groups.len() {
                         break;
                     }
-                    for gi in k..(k + 64).min(groups.len()) {
-                        let g = &groups[gi];
+                    for (gi, g) in groups.iter().enumerate().take((k + 64).min(groups.len())).skip(k) {
                         let srch = &searchers[g.query];
                         let w = ws[g.query].get_or_insert_with(|| srch.new_workspace());
                         let subject = subjects.seq(g.oid);
@@ -887,6 +886,7 @@ impl<'g> GpuEngine<'g> {
             }
             drop(wave_tasks);
 
+            #[allow(clippy::type_complexity)]
             let slots: Vec<Mutex<Option<(PendingGroup, Vec<usize>)>>> =
                 active.into_iter().map(|p| Mutex::new(Some(p))).collect();
             let next_a = AtomicUsize::new(0);
@@ -992,7 +992,7 @@ impl<'g> GpuEngine<'g> {
             let query_off = qbytes.len();
             qbytes.extend_from_slice(&s.query);
             qbytes.push(0);
-            while qbytes.len() % 4 != 0 {
+            while !qbytes.len().is_multiple_of(4) {
                 qbytes.push(0);
             }
             descs.push(QueryDesc {

@@ -87,6 +87,10 @@ impl AlnRows {
         self.query.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.query.is_empty()
+    }
+
     /// Port of CAlignFormatUtil::GetAlignLengths: (length, gap columns, gap openings).
     pub fn lengths(&self) -> (i32, i32, i32) {
         let mut len = 0;

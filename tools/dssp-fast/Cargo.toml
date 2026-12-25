@@ -1,6 +1,6 @@
 [package]
 name = "dssp-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "BSL-1.0"
 description = "Bit-exact, zero-dependency Rust + C SIMD + CUDA reimplementation of DSSP 2.0.4 (mkdssp)"

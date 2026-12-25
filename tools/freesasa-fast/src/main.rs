@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[derive(Default)]
 struct CliConfig {
     params: Parameters,
     parse_opts: ParseOptions,
@@ -25,25 +26,6 @@ struct CliConfig {
     show_help: bool,
     show_version: bool,
     show_info: bool,
-}
-
-impl Default for CliConfig {
-    fn default() -> Self {
-        Self {
-            params: Parameters::default(),
-            parse_opts: ParseOptions::default(),
-            formats: Vec::new(),
-            output_path: None,
-            file_list: None,
-            inputs: Vec::new(),
-            resolution_set: false,
-            json_atoms: false,
-            no_log: false,
-            show_help: false,
-            show_version: false,
-            show_info: false,
-        }
-    }
 }
 
 fn print_help() {
@@ -185,7 +167,7 @@ fn parse_args() -> Result<CliConfig, String> {
             }
             "-c" | "--config-file" | "--classifier" => {
                 let v = take_val(&mut i, flag, inline_val)?;
-                let kind = ClassifierKind::from_str(&v).ok_or_else(|| {
+                let kind = ClassifierKind::parse(&v).ok_or_else(|| {
                     format!(
                         "unsupported classifier '{}' (expected protor, naccess, or oons)",
                         v
@@ -241,7 +223,7 @@ fn parse_args() -> Result<CliConfig, String> {
             "-f" | "--format" => {
                 let v = take_val(&mut i, flag, inline_val)?;
                 for part in v.split(',') {
-                    let fmt = OutputFormat::from_str(part).ok_or_else(|| {
+                    let fmt = OutputFormat::parse(part).ok_or_else(|| {
                         format!(
                             "unknown format '{}' (expected log, res, seq, pdb, rsa, json, or tsv)",
                             part
@@ -283,7 +265,7 @@ fn parse_args() -> Result<CliConfig, String> {
                 // Accepted for FreeSASA CLI compatibility
                 if flag == "--radii" {
                     let v = take_val(&mut i, flag, inline_val)?;
-                    let kind = ClassifierKind::from_str(&v).ok_or_else(|| {
+                    let kind = ClassifierKind::parse(&v).ok_or_else(|| {
                         format!("unsupported radii set '{}' (protor, naccess, oons)", v)
                     })?;
                     cfg.parse_opts.classifier = kind;

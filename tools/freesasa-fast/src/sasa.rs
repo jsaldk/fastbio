@@ -253,7 +253,7 @@ pub fn calc_coords(
                     );
                 }
             } else {
-                let workers = n_threads.min((n + 63) / 64);
+                let workers = n_threads.min(n.div_ceil(64));
                 let next_idx = AtomicUsize::new(0);
                 let out_ptr = sorted_areas.as_mut_ptr() as usize;
                 let chunk = 64usize;
@@ -310,7 +310,7 @@ pub fn calc_coords(
                     );
                 }
             } else {
-                let workers = n_threads.min((n + 63) / 64);
+                let workers = n_threads.min(n.div_ceil(64));
                 let next_idx = AtomicUsize::new(0);
                 let out_ptr = sorted_areas.as_mut_ptr() as usize;
                 let chunk = 64usize;
@@ -415,8 +415,12 @@ pub fn calc_structure(
         let mut polar = 0.0;
         let mut apolar = 0.0;
 
-        for i in r.first_atom..r.last_atom {
-            let a = atom_areas[i];
+        for (i, &a) in atom_areas
+            .iter()
+            .enumerate()
+            .take(r.last_atom)
+            .skip(r.first_atom)
+        {
             let m = &structure.atoms[i];
             total += a;
             if m.is_mainchain {

@@ -9,13 +9,11 @@ use std::cmp::Ordering;
 
 fn simple_matrix() -> ScoreMatrix {
     let mut m = [[-4i32; 28]; 28];
-    for i in 0..28 {
-        m[0][i] = -32768;
-        m[i][0] = -32768;
+    for (i, row) in m.iter_mut().enumerate() {
+        row[i] = 5;
+        row[0] = -32768;
     }
-    for i in 1..28 {
-        m[i][i] = 5;
-    }
+    m[0].fill(-32768);
     m
 }
 
@@ -90,8 +88,10 @@ fn interval_tree_containment() {
 
 #[test]
 fn purge_common_endpoints_keeps_best() {
-    let mut l = HspList::default();
-    l.hsps = vec![hsp(30, (0, 10), (0, 10)), hsp(40, (0, 12), (0, 12)), hsp(35, (5, 12), (5, 12)), hsp(20, (50, 60), (50, 60))];
+    let mut l = HspList {
+        hsps: vec![hsp(30, (0, 10), (0, 10)), hsp(40, (0, 12), (0, 12)), hsp(35, (5, 12), (5, 12)), hsp(20, (50, 60), (50, 60))],
+        ..Default::default()
+    };
     let n = hsp_list_purge_hsps_with_common_endpoints(&mut l);
     assert_eq!(n, 2);
     let scores: Vec<i32> = l.hsps.iter().map(|h| h.score).collect();

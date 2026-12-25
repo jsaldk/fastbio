@@ -31,6 +31,7 @@ fn reference_ungapped_hsps_are_initial_hits() {
     let tsv = std::fs::read_to_string(refdir.join("k20_ungap.tsv")).unwrap();
     let m = blosum62();
 
+    #[allow(clippy::type_complexity)]
     let mut wanted: HashMap<(String, usize), Vec<(i32, i32, i32, i32, i32)>> = HashMap::new();
     for line in tsv.lines() {
         let f: Vec<&str> = line.split('\t').collect();

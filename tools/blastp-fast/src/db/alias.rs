@@ -158,7 +158,7 @@ fn read_alias(path: &Path, stack: &mut Vec<PathBuf>) -> Result<AliasNode, String
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let (k, v) = match line.find(|c: char| c == ' ' || c == '\t') {
+        let (k, v) = match line.find([' ', '\t']) {
             Some(i) => (&line[..i], line[i..].trim()),
             None => (line, ""),
         };

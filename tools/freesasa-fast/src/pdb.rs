@@ -390,7 +390,7 @@ pub fn parse_pdb_bytes(
 
         let is_atom = rec == b"ATOM  ";
         let is_hetatm = rec == b"HETATM";
-        if !is_atom && !(is_hetatm && opts.hetatm) {
+        if !(is_atom || is_hetatm && opts.hetatm) {
             continue;
         }
         if len < 54 {

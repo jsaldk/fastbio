@@ -65,11 +65,9 @@ pub fn wrap_flat(s: &[u8], width: usize) -> Vec<Vec<u8>> {
             pos2 += 1;
             column += 1;
         }
-        if best_score != Score::Newline && column <= width {
-            if best_pos != Some(len) {
-                best_pos = Some(len);
-                has_backspace = true;
-            }
+        if best_score != Score::Newline && column <= width && best_pos != Some(len) {
+            best_pos = Some(len);
+            has_backspace = true;
         }
         let best = best_pos.expect("NStr::Wrap: no break position");
         let mut line: Vec<u8> = Vec::new();

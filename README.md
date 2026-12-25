@@ -350,9 +350,9 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-16-27x.svg" alt="16-27x"><br><sub>vs mkdssp 2.0.4 (16 thr) · 1 thr 1.7–2.2×</sub></td>
-      <td><sub>84.3s → <b>3.20s</b> (1,393 PDB, 16 thr)</sub></td>
-      <td><sub>14M/proc → <b>453M</b> RAM (0 VRAM)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-16-27x.svg" alt="16-27x"><br><sub>vs mkdssp 2.0.4 (16t) · v0.2.0 +17% wall / −14% acc</sub></td>
+      <td><sub>0.21s → <b>0.18s</b> (250 PDB, 16t) · 2.89s → <b>2.55s</b> (1t)</sub></td>
+      <td><sub>14M/proc → <b>5.0M</b> RAM (0 VRAM)</sub></td>
       <td><sub>100% byte-identical (SS, H-bond, ACC)</sub></td>
     </tr>
     <tr>
@@ -464,10 +464,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><b><a href="tools/freesasa-fast/README.md">freesasa-fast</a></b><br><sub>FreeSASA 2.2.1 · <a href="https://github.com/mittinatten/freesasa">Code</a> · <a href="https://doi.org/10.12688/f1000research.7931.1">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-5-1-64-2x.svg" alt="5.1-64.2x"><br><sub>6.0–6.4× matched (1–16t) · 64.2× LR / 44.1× SR vs 1t</sub></td>
-      <td><sub>6.59s → <b>0.103s</b> (100p LR, 16t) · 171ms → <b>2.68ms</b> (1brs)</sub></td>
-      <td><sub>28M → <b>2.0M</b> RAM (0 VRAM)</sub></td>
-      <td><sub>10/10 exact (LR ≤4.7e-8 rel · SR ≤8.8e-11, 0 flips)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-5-1-64-2x.svg" alt="5.1-64.2x"><br><sub>55.2× 1brs LR · 1.34× v0.1 100p LR (1t) · 1.30× 16t · v0.2.0</sub></td>
+      <td><sub>1.66s → <b>1.24s</b> (100p 1t) · 129ms → <b>99.5ms</b> (16t)</sub></td>
+      <td><sub>28M → <b>2–14M</b> RAM (0 VRAM)</sub></td>
+      <td><sub>SR 0.0 diff · LR rel 5.6e-8 · 1t=16t exact</sub></td>
     </tr>
     <tr>
       <td><b><a href="tools/bedtools-fast/README.md">bedtools-fast</a></b><br><sub>BEDTools v2.31.1 · <a href="https://github.com/arq5x/bedtools2">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btq033">Paper</a></sub></td>
@@ -607,10 +607,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-1-1-2-4x.svg" alt="1.1-2.4x"><br><sub>2.4× 500q (16t) · 1.25× 100q (16t, AVX2/AVX-512)</sub></td>
-      <td><sub>840s → <b>350s</b> (500q, 16t) · 21.0s → <b>16.7s</b> (100q)</sub></td>
-      <td><sub>0.28G → <b>0.35G</b> (100q) · 0.95G → <b>1.48G</b> (0 VRAM)</sub></td>
-      <td><sub>100% byte-identical <code>cmp</code> (1t=16t=GPU)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-1-1-2-4x.svg" alt="1.1-2.4x"><br><sub>1.42× 500q (8t, 20k) · 1.04× <code>outfmt 0</code> vs v0.1 · v0.2.0</sub></td>
+      <td><sub>20.77s → <b>14.66s</b> (500q, 8t) · <b>1.67s</b> (100q, 16t)</sub></td>
+      <td><sub>45M (500q) · 27.5M → <b>25.5M</b> (1t, 0 VRAM)</sub></td>
+      <td><sub>100% byte-identical <code>cmp</code> (1t=16t=stock)</sub></td>
     </tr>
     <tr>
       <td><b><a href="tools/bbduk-fast/README.md">bbduk-fast</a></b><br><sub>BBTools BBDuk 38.94 · <a href="https://sourceforge.net/projects/bbmap/">Code</a> · <a href="https://doi.org/10.1371/journal.pone.0185056">Paper</a></sub></td>
@@ -719,10 +719,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/diamond-fast/README.md">diamond-fast</a></b><br><sub>DIAMOND 2.1.24 · <a href="https://github.com/bbuchfink/diamond">Code</a> · <a href="https://doi.org/10.1038/s41592-021-01101-x">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-1-7-4-0x.svg" alt="1.7-4.0x"><br><sub>4.00× <code>--sensitive</code> · 1.66× default (500q × 575k Swiss-Prot 16t, default CPU)</sub></td>
-      <td><sub>35.2s → <b>8.79s</b> (<code>--sensitive</code>) · 6.65s → <b>4.01s</b></sub></td>
-      <td><sub>1023M → <b>318–432M</b> (−2.5×, 0 VRAM)</sub></td>
-      <td><sub>100% recall (495/495) · r=0.9948 · 1t=16t</sub></td>
+      <td><img height="20" src="assets/badges/cpu-1-7-4-0x.svg" alt="1.7-4.0x"><br><sub>1.58× <code>--sensitive</code> (2.69× v0.1, seed 3.09×) · 1.55× default (16t, v0.2.0)</sub></td>
+      <td><sub>14.1s → <b>8.94s</b> (<code>--sens</code>) · 5.30s → <b>3.42s</b> (def)</sub></td>
+      <td><sub>1152M → <b>587M</b> <code>makedb</code> (−49%, 0 VRAM)</sub></td>
+      <td><sub>100% SHA-256 bit-exact vs v0.1.0</sub></td>
     </tr>
     <tr>
       <td><sub>🟠 <b>GPU</b></sub></td>

@@ -107,7 +107,10 @@ pub fn traceback_parallel(
     let ctxs: Vec<KappaCtx> = kq.iter().map(KappaCtx::new).collect::<Result<_, _>>()?;
     let cbs = queries[0].0.comp_based_stats;
     let stream = kappa::batch_stream_order(prelim, cbs);
-    let pool: Mutex<Vec<KappaWork>> = Mutex::new(Vec::new());
+    let mut worker_pool: Vec<Option<KappaWork>> = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        worker_pool.push(None);
+    }
     let mut merger = BatchMerger::new(&kq);
     // The working matrix blastp carries from match to match, replayed in stream order.
     let mut seq_work = KappaWork::new(&ctxs)?;
@@ -118,20 +121,61 @@ pub fn traceback_parallel(
     while pos < stream.len() {
         let end = (pos + chunk).min(stream.len());
         let todo: Vec<usize> = (pos..end).filter(|&i| !merger.terminated(stream[i].1.best_evalue)).collect();
-        let outs: Vec<Result<RedoResult, String>> = par_map(todo.len(), threads, |k| {
-            let (qi, l) = &stream[todo[k]];
-            let mut w = match pool.lock().unwrap().pop() {
-                Some(w) => w,
-                None => KappaWork::new(&ctxs)?,
-            };
-            let r = kappa::redo_subject(&ctxs[*qi], *qi, &mut w, subjects.subject(l.oid), l);
-            pool.lock().unwrap().push(w);
-            r
-        });
+        let ntodo = todo.len();
+        let nw = threads.min(ntodo);
+        let outs: Vec<Result<RedoResult, String>> = if nw <= 1 {
+            let w = worker_pool[0].get_or_insert_with(|| KappaWork::new(&ctxs).expect("KappaWork"));
+            todo.iter()
+                .map(|&idx| {
+                    let (qi, l) = &stream[idx];
+                    kappa::redo_subject(&ctxs[*qi], *qi, w, subjects.subject(l.oid), l)
+                })
+                .collect()
+        } else {
+            let next = AtomicUsize::new(0);
+            let slots: Vec<Mutex<Option<Result<RedoResult, String>>>> = (0..ntodo).map(|_| Mutex::new(None)).collect();
+            let ws_slice = &mut worker_pool[..nw];
+            std::thread::scope(|sc| {
+                for slot_w in ws_slice.iter_mut() {
+                    let next = &next;
+                    let slots = &slots;
+                    let todo = &todo;
+                    let ctxs = &ctxs;
+                    let stream = &stream;
+                    sc.spawn(move || {
+                        let w = match slot_w {
+                            Some(w) => w,
+                            None => match KappaWork::new(ctxs) {
+                                Ok(w) => slot_w.insert(w),
+                                Err(e) => {
+                                    loop {
+                                        let k = next.fetch_add(1, Ordering::Relaxed);
+                                        if k >= todo.len() {
+                                            break;
+                                        }
+                                        *slots[k].lock().unwrap() = Some(Err(e.clone()));
+                                    }
+                                    return;
+                                }
+                            },
+                        };
+                        loop {
+                            let k = next.fetch_add(1, Ordering::Relaxed);
+                            if k >= todo.len() {
+                                break;
+                            }
+                            let (qi, l) = &stream[todo[k]];
+                            let r = kappa::redo_subject(&ctxs[*qi], *qi, w, subjects.subject(l.oid), l);
+                            *slots[k].lock().unwrap() = Some(r);
+                        }
+                    });
+                }
+            });
+            slots.into_iter().map(|m| m.into_inner().unwrap().expect("slot filled")).collect()
+        };
         let mut it = todo.iter().zip(outs);
         let mut next = it.next();
-        for i in pos..end {
-            let (qi, l) = &stream[i];
+        for (i, (qi, l)) in stream.iter().enumerate().take(end).skip(pos) {
             let computed = match &next {
                 Some((&j, _)) if j == i => {
                     let (_, r) = next.take().unwrap();

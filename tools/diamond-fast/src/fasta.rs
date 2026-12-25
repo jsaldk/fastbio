@@ -183,8 +183,139 @@ pub fn parse_fasta_bytes(data: &[u8]) -> Result<SeqSet, String> {
 }
 
 pub fn load_fasta(path: &Path) -> Result<SeqSet, String> {
-    let raw = read_file_maybe_gz(path)?;
-    parse_fasta_bytes(&raw)
+    use std::io::{BufRead, BufReader};
+
+    let mut f = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    let meta_len = f.metadata().map(|m| m.len() as usize).unwrap_or(0);
+    let mut magic = [0u8; 2];
+    let n = f
+        .read(&mut magic)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if n >= 2 && magic[0] == 0x1F && magic[1] == 0x8B {
+        let mut raw = Vec::with_capacity(meta_len);
+        raw.extend_from_slice(&magic[..n]);
+        f.read_to_end(&mut raw)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let data = gunzip(&raw).map_err(|e| format!("failed to decompress {}: {e}", path.display()))?;
+        return parse_fasta_bytes(&data);
+    }
+
+    // Stream plain FASTA directly into SeqSet to avoid holding a second full-file copy in RAM.
+    use std::io::{Seek, SeekFrom};
+    f.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("failed to seek {}: {e}", path.display()))?;
+    let mut reader = BufReader::with_capacity(4 * 1024 * 1024, f);
+    let approx_seqs = (meta_len / 400).max(64);
+    let mut seqs = Vec::with_capacity(meta_len.saturating_sub(meta_len / 8) + 64);
+    seqs.push(AA_SENTINEL);
+    let mut offsets = Vec::with_capacity(approx_seqs);
+    let mut lengths = Vec::with_capacity(approx_seqs);
+    let mut ids = Vec::with_capacity(approx_seqs * 20);
+    let mut id_offsets = Vec::with_capacity(approx_seqs + 1);
+    id_offsets.push(0u64);
+    let mut titles = Vec::with_capacity(approx_seqs * 64);
+    let mut title_offsets = Vec::with_capacity(approx_seqs + 1);
+    title_offsets.push(0u64);
+
+    let mut total_letters = 0u64;
+    let mut max_len = 0u32;
+    let mut line = Vec::with_capacity(1024);
+    let mut in_seq = false;
+    let mut seq_start = 0u64;
+
+    loop {
+        line.clear();
+        let bytes_read = reader
+            .read_until(b'\n', &mut line)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        if bytes_read == 0 {
+            break;
+        }
+        let mut s = line.as_slice();
+        if !in_seq {
+            if s.len() >= 3 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF {
+                s = &s[3..];
+            }
+            let mut k = 0;
+            while k < s.len() && s[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k == s.len() {
+                continue;
+            }
+            s = &s[k..];
+            if s[0] != b'>' {
+                return Err("malformed FASTA input: expected '>' at start of first record".into());
+            }
+        }
+        if s[0] == b'>' {
+            if in_seq {
+                let len = (seqs.len() as u64 - seq_start) as u32;
+                lengths.push(len);
+                total_letters += len as u64;
+                if len > max_len {
+                    max_len = len;
+                }
+                seqs.push(AA_SENTINEL);
+            }
+            let mut end = s.len();
+            if end > 0 && s[end - 1] == b'\n' {
+                end -= 1;
+            }
+            if end > 0 && s[end - 1] == b'\r' {
+                end -= 1;
+            }
+            let mut t_start = 1;
+            while t_start < end && (s[t_start] == b' ' || s[t_start] == b'\t') {
+                t_start += 1;
+            }
+            let title_bytes = &s[t_start..end];
+            let mut id_end = t_start;
+            while id_end < end && !s[id_end].is_ascii_whitespace() {
+                id_end += 1;
+            }
+            let id_bytes = &s[t_start..id_end];
+            if id_bytes.is_empty() {
+                return Err("malformed FASTA header with empty sequence ID".into());
+            }
+            ids.extend_from_slice(id_bytes);
+            id_offsets.push(ids.len() as u64);
+            titles.extend_from_slice(title_bytes);
+            title_offsets.push(titles.len() as u64);
+            seq_start = seqs.len() as u64;
+            offsets.push(seq_start);
+            in_seq = true;
+        } else {
+            for &b in s {
+                if b > b' ' {
+                    seqs.push(ASCII_TO_AA[b as usize]);
+                }
+            }
+        }
+    }
+
+    if !in_seq {
+        return Err("empty FASTA input".into());
+    }
+    let len = (seqs.len() as u64 - seq_start) as u32;
+    lengths.push(len);
+    total_letters += len as u64;
+    if len > max_len {
+        max_len = len;
+    }
+    seqs.push(AA_SENTINEL);
+
+    Ok(SeqSet {
+        seqs,
+        offsets,
+        lengths,
+        ids,
+        id_offsets,
+        titles,
+        title_offsets,
+        total_letters,
+        max_len,
+    })
 }
 
 /// Fast deterministic low-complexity soft-masker (SEG/tantan-inspired sliding entropy + short
@@ -246,11 +377,43 @@ fn mask_one_seq(s: &mut [u8]) {
             let mut best = 0i32;
             let mut best_start = p;
             let mut best_end = p;
-            for i in p..len {
+            let mut i = p;
+            while i < len {
+                if cur == 0 {
+                    // Exact 8-byte SWAR skip: jump over non-matching spans with zero mispredicts.
+                    while i + 8 <= len {
+                        let w1 = u64::from_le_bytes(red[i..i + 8].try_into().unwrap());
+                        let w2 = u64::from_le_bytes(red[i - p..i - p + 8].try_into().unwrap());
+                        let diff = w1 ^ w2;
+                        let eq_mask = diff.wrapping_sub(0x0101_0101_0101_0101)
+                            & !diff
+                            & 0x8080_8080_8080_8080;
+                        if eq_mask == 0 {
+                            i += 8;
+                        } else {
+                            let off = (eq_mask.trailing_zeros() >> 3) as usize;
+                            i += off;
+                            break;
+                        }
+                    }
+                    if i >= len {
+                        break;
+                    }
+                    let a = red[i];
+                    if a == red[i - p] && a < AA_RED_INVALID {
+                        cur = 3;
+                        best = 3;
+                        start = i;
+                        best_start = i;
+                        best_end = i;
+                    }
+                    i += 1;
+                    continue;
+                }
                 let a = red[i];
-                let b = red[i - p];
-                let sc = if a < AA_RED_INVALID && a == b { 3 } else { -2 };
-                if cur + sc <= 0 {
+                let sc = if a == red[i - p] && a < AA_RED_INVALID { 3 } else { -2 };
+                cur += sc;
+                if cur <= 0 {
                     if best >= 58 {
                         let m_lo = best_start.saturating_sub(p);
                         for x in &mut s[m_lo..=best_end] {
@@ -259,15 +422,12 @@ fn mask_one_seq(s: &mut [u8]) {
                     }
                     cur = 0;
                     best = 0;
-                    start = i + 1;
-                } else {
-                    cur += sc;
-                    if cur > best {
-                        best = cur;
-                        best_start = start;
-                        best_end = i;
-                    }
+                } else if cur > best {
+                    best = cur;
+                    best_start = start;
+                    best_end = i;
                 }
+                i += 1;
             }
             if best >= 58 {
                 let m_lo = best_start.saturating_sub(p);
@@ -281,8 +441,8 @@ fn mask_one_seq(s: &mut [u8]) {
     // 3. Sliding-window low compositional complexity (<= 3 distinct residues in 12-mer)
     let mut counts = [0u8; 25];
     let mut distinct = 0u32;
-    for i in 0..WIN {
-        let c = (s[i] & AA_CODE_MASK) as usize;
+    for &b in s.iter().take(WIN) {
+        let c = (b & AA_CODE_MASK) as usize;
         if c < 24 {
             if counts[c] == 0 {
                 distinct += 1;
@@ -334,7 +494,7 @@ pub fn soft_mask_low_complexity_parallel(
         return;
     }
     let nw = threads.min(n);
-    let chunk = (n + nw - 1) / nw;
+    let chunk = n.div_ceil(nw);
     let base_ptr = seqs.as_mut_ptr() as usize;
     std::thread::scope(|sc| {
         for t in 0..nw {

@@ -98,14 +98,15 @@ impl Matrix {
         const C: usize = 3;
         const GAP: usize = 0;
         let mut s = [[BLAST_SCORE_MIN; AA_SIZE]; AA_SIZE];
-        for i in 0..AA_SIZE {
-            for j in 0..AA_SIZE {
+        for (i, row) in s.iter_mut().enumerate() {
+            for (j, cell) in row.iter_mut().enumerate() {
                 if i == U || i == O || i == GAP || j == U || j == O || j == GAP {
                     continue;
                 }
-                s[i][j] = packed_score(psm, i, j);
+                *cell = packed_score(psm, i, j);
             }
         }
+        #[allow(clippy::needless_range_loop)]
         for i in 0..AA_SIZE {
             s[U][i] = s[C][i];
             s[i][U] = s[i][C];

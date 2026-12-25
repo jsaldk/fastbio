@@ -67,6 +67,7 @@ extern "C" {
 
 /// append candidates from sorted atoms [s, e) to the scratch arrays (capacity reserved by caller)
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub fn gather(k: Kernel, a: [f64; 3], ra1: f64, p: &crate::surface::Prepared, s: usize, e: usize, sc: &mut crate::surface::Scratch, n: usize) -> usize {
     let f: GatherFn = match k {
         Kernel::Scalar => dssp_gather_scalar,

@@ -138,7 +138,7 @@ pub struct KaParams {
     pub gap_extend: i32,
 }
 
-pub const LN2: f64 = 0.69314718055994530941723212145818;
+pub const LN2: f64 = std::f64::consts::LN_2;
 
 impl KaParams {
     pub fn blosum62(gap_open: i32, gap_extend: i32) -> Self {
@@ -324,8 +324,8 @@ pub fn compute_query_bias(q: &[u8], mat32: &[i8; 32 * 32], enabled: bool) -> Vec
     let mut hist = [0i32; 22];
     let mut cnt = 0i32;
     let init_hi = (HALF_WIN + 1).min(n);
-    for j in 0..init_hi {
-        let c = (q[j] & AA_CODE_MASK) as usize;
+    for &b in q.iter().take(init_hi) {
+        let c = (b & AA_CODE_MASK) as usize;
         if c < 22 {
             hist[c] += 1;
             cnt += 1;

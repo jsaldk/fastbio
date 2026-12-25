@@ -105,10 +105,11 @@ impl QuerySeedIndex {
             }
         }
 
-        // Pick bloom word count (power of 2) so ~1-2 keys/word (<= 2 MB/shape, L2/L3-hot).
-        let bloom_words_per_shape = (batch_letters.max(2048))
+        // Pick bloom word count (power of 2, ~22 bits/key -> 0.2% FP) so all shapes stay L3-resident.
+        let bloom_words_per_shape = (batch_letters / 4)
+            .max(2048)
             .next_power_of_two()
-            .clamp(2048, 1 << 18);
+            .clamp(2048, 1 << 17);
         let bloom_mask = (bloom_words_per_shape - 1) as u32;
         // Pick CSR bucket count (power of 2) ~1x batch_letters (<= 4 MB/shape).
         let buckets_per_shape = (batch_letters.max(4096))
@@ -119,7 +120,7 @@ impl QuerySeedIndex {
         // Build each shape in parallel (completely deterministic: shapes are independent!).
         let num_shapes = shapes.len();
         let n_workers = threads.max(1).min(num_shapes.max(1));
-        let built: Vec<(ShapeDesc, Vec<u64>, Vec<u32>, Vec<u64>, Vec<u64>)> = if n_workers <= 1 {
+        let built: Vec<BuiltShape> = if n_workers <= 1 {
             shapes
                 .iter()
                 .map(|sh| {
@@ -198,6 +199,8 @@ impl QuerySeedIndex {
     }
 }
 
+type BuiltShape = (ShapeDesc, Vec<u64>, Vec<u32>, Vec<u64>, Vec<u64>);
+
 #[allow(clippy::too_many_arguments)]
 fn build_one_shape(
     sh: &SeedShape,
@@ -208,7 +211,7 @@ fn build_one_shape(
     bloom_mask: u32,
     buckets_len: usize,
     bucket_mask: u32,
-) -> (ShapeDesc, Vec<u64>, Vec<u32>, Vec<u64>, Vec<u64>) {
+) -> BuiltShape {
     let span = sh.span as usize;
     let weight = sh.weight as usize;
 

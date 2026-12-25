@@ -324,7 +324,9 @@ pub fn cell_free_dots<F: FnMut(usize, u32)>(p: &Prepared, c: usize, sc: &mut Scr
         let a = [p.xs[s], p.ys[s], p.zs[s]];
         let ca = p.class[s] as usize;
         let n = crate::simd::gather(kern, a, d.radius[ca], &nbv, 0, total, sc, 0);
-        nearest_first(sc, n, 4);
+        if kern == crate::simd::Kernel::Scalar {
+            nearest_first(sc, n, 4);
+        }
         let v = crate::simd::count_free3(kern, d, ca, sc, n);
         put(p.orig[s] as usize, v);
     }
@@ -345,8 +347,8 @@ pub fn residue_acc(atoms: &AtomSet, free: &[u32], r: usize) -> f64 {
     let e = atoms.res_off[r + 1] as usize;
     let mut acc = atom_surface(0, free[s]) + atom_surface(1, free[s + 1]) + atom_surface(2, free[s + 2])
         + atom_surface(3, free[s + 3]);
-    for k in s + 4..e {
-        acc += atom_surface(4, free[k]);
+    for &f in &free[s + 4..e] {
+        acc += atom_surface(4, f);
     }
     acc
 }

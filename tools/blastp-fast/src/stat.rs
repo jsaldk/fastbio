@@ -5,7 +5,7 @@ use crate::alphabet::AA_SIZE;
 use crate::matrix::{Matrix, BLAST_SCORE_MAX, BLAST_SCORE_MIN};
 
 /// `NCBIMATH_LN2`.
-pub const NCBIMATH_LN2: f64 = 0.69314718055994530941723212145818;
+pub const NCBIMATH_LN2: f64 = std::f64::consts::LN_2;
 
 /// `BLAST_SCORE_RANGE_MAX`.
 const BLAST_SCORE_RANGE_MAX: i32 = BLAST_SCORE_MAX - BLAST_SCORE_MIN;
@@ -203,11 +203,11 @@ pub fn score_freq_calc(matrix: &Matrix, rfp1: &ResFreq, rfp2: &ResFreq) -> Score
         score_avg: 0.0,
         sprob0: vec![0.0; range],
     };
-    for i in 0..AA_SIZE {
-        for j in 0..AA_SIZE {
+    for (i, r1) in rfp1.iter().enumerate().take(AA_SIZE) {
+        for (j, r2) in rfp2.iter().enumerate().take(AA_SIZE) {
             let score = matrix.s[i][j];
             if score >= matrix.loscore {
-                *sfp.sprob_mut(score) += rfp1[i] * rfp2[j];
+                *sfp.sprob_mut(score) += r1 * r2;
             }
         }
     }
@@ -227,7 +227,7 @@ pub fn score_freq_calc(matrix: &Matrix, rfp1: &ResFreq, rfp2: &ResFreq) -> Score
     sfp.obs_min = obs_min;
     sfp.obs_max = obs_max;
     let mut score_avg = 0.0;
-    if score_sum > 0.0001 || score_sum < -0.0001 {
+    if !(-0.0001..=0.0001).contains(&score_sum) {
         for score in obs_min..=obs_max {
             *sfp.sprob_mut(score) /= score_sum;
             score_avg += score as f64 * sfp.sprob(score);
@@ -428,6 +428,7 @@ fn karlin_lh_to_k(sfp: &ScoreFreq, lambda: f64, h: f64) -> f64 {
 }
 
 /// Port of `NlmKarlinLambdaNR`; `probs(i)` is `probs[i]` for low <= i <= high.
+#[allow(clippy::too_many_arguments)]
 fn nlm_karlin_lambda_nr(
     sfp: &ScoreFreq,
     d: i32,
@@ -997,6 +998,7 @@ fn erf_impl(z: f64, invert: bool) -> f64 {
     }
     let mut invert = invert;
     let mut result;
+    #[allow(clippy::excessive_precision)]
     if z < 0.5 {
         if z < 1e-10 {
             if z == 0.0 {
@@ -1276,6 +1278,7 @@ mod x87 {
     }
 
     /// exp(y) as a double-double (relative error far below 2^-64) for -800 < y < 0.
+    #[allow(clippy::excessive_precision, clippy::approx_constant)]
     fn dd_exp(y: f64) -> ((f64, f64), i32) {
         const LN2: (f64, f64) = (6.93147180559945286227e-01, 2.31904681384629955842e-17);
         let k = (y / LN2.0).round();

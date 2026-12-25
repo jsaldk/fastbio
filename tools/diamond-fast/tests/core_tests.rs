@@ -118,15 +118,15 @@ fn test_simd_and_traceback_bit_exact_parity() {
     let qset: SeqSet = parse_fasta_bytes(fasta.as_bytes()).unwrap();
 
     let mut tfasta = String::new();
-    for s in 0..16 {
+    for (s, base_seq) in base_seqs.iter().enumerate().take(16) {
         let mut seq = Vec::new();
         // Prefix flank
         let pre = (next_u64() % 35) as usize;
         for _ in 0..pre {
             seq.push(aa[(next_u64() % 20) as usize]);
         }
-        // Mutate + insert + delete relative to base_seqs[s]
-        for &c in &base_seqs[s] {
+        // Mutate + insert + delete relative to base_seq
+        for &c in base_seq {
             let r = next_u64() % 20;
             if r == 0 {
                 continue; // deletion

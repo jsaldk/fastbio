@@ -12,7 +12,7 @@ use crate::stat::{karlin_s_to_e_simple, spouge_s_to_e, GumbelBlk, KarlinBlk};
 use crate::types::{EditOp, Hsp, HspList};
 
 /// NCBIMATH_LN2 (ncbi_math.h).
-pub const NCBIMATH_LN2: f64 = 0.693_147_180_559_945_309_417_232_121_458_18;
+pub const NCBIMATH_LN2: f64 = std::f64::consts::LN_2;
 
 #[inline]
 fn blast_cmp<T: PartialOrd>(a: T, b: T) -> Ordering {
@@ -197,13 +197,13 @@ pub fn hsp_list_get_bit_scores_kbp(hsp_list: &mut HspList, kbp: &KarlinBlk) {
 
 /// Port of Blast_HSPListReapByEvalue (blast_hits.c); `cutoff` = `hit_options->expect_value`.
 pub fn hsp_list_reap_by_evalue(hsp_list: &mut HspList, cutoff: f64) {
-    hsp_list.hsps.retain(|h| !(h.evalue > cutoff));
+    hsp_list.hsps.retain(|h| h.evalue <= cutoff || h.evalue.is_nan());
 }
 
 /// Port of s_Blast_HSPListReapByPrelimEvalue (blast_engine.c); `prelim_evalue` =
 /// `hit_params->prelim_evalue`.
 pub fn hsp_list_reap_by_prelim_evalue(hsp_list: &mut HspList, prelim_evalue: f64) {
-    hsp_list.hsps.retain(|h| !(h.evalue > prelim_evalue));
+    hsp_list.hsps.retain(|h| h.evalue <= prelim_evalue || h.evalue.is_nan());
 }
 
 /// Port of Blast_HSPListReapByRawScore (blast_hits.c).
@@ -330,9 +330,7 @@ pub fn hsp_test(hsp: &Hsp, percent_identity: f64, min_hit_length: i32, align_len
 fn heapify<T, F: Fn(&T, &T) -> Ordering>(arr: &mut [T], mut base: usize, lim: usize, last: usize, compar: &F) {
     let mut left_son = 2 * base + 1;
     while base <= lim {
-        let large_son = if left_son == last {
-            left_son
-        } else if compar(&arr[left_son], &arr[left_son + 1]) != Ordering::Less {
+        let large_son = if left_son == last || compar(&arr[left_son], &arr[left_son + 1]) != Ordering::Less {
             left_son
         } else {
             left_son + 1

@@ -10,7 +10,7 @@ use crate::engine::{run_blastp, DeviceMode, SearchConfig};
 use crate::scoring::Sensitivity;
 use crate::simd;
 
-pub const VERSION_STR: &str = "diamond-fast 0.1.0 (DIAMOND 2.1.24 compatible drop-in)";
+pub const VERSION_STR: &str = "diamond-fast 0.2.0 (DIAMOND 2.1.24 compatible drop-in)";
 
 fn print_help() {
     println!(

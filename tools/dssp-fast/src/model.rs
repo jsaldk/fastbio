@@ -340,7 +340,7 @@ impl Builder {
         let mut number = res_number as i32;
         if let Some(p) = prev {
             // ValidDistance: Distance(prev C, N) <= kMaxPeptideBondLength
-            if !(dist(&p.c, &n) <= 2.5) {
+            if matches!(dist(&p.c, &n).partial_cmp(&2.5), None | Some(std::cmp::Ordering::Greater)) {
                 self.chain_breaks += 1;
                 number = (res_number.wrapping_add(1) as u16) as i32;
             }

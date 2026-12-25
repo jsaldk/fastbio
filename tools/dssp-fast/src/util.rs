@@ -295,14 +295,13 @@ mod tests {
     #[test]
     fn frac_table_matches_division() {
         let mut div = 10.0f64;
-        for k in 0..40 {
-            for d in 0..10 {
+        for (k, row) in FRAC.iter().enumerate() {
+            for (d, &val) in row.iter().enumerate() {
                 let q = d as f64 / div;
-                if k < FRAC_N {
-                    assert_eq!(FRAC[k][d].to_bits(), q.to_bits());
-                }
+                assert_eq!(val.to_bits(), q.to_bits());
             }
             div *= 10.0;
+            let _ = k;
         }
         assert_eq!(parse_float(b" -12.3456789012345678901234567890123456789").unwrap().to_bits(), {
             let mut r = 12.0f64;

@@ -512,6 +512,7 @@ pub fn adjust_subject_range(subject_offset: i32, subject_length: i32, query_offs
 
 /// Port of s_BlastProtGappedAlignment (blast_gapalign.c), in-frame score-only path. `q_off`,
 /// `s_off` is the start point (`init_hsp->offsets.qs_offsets`).
+#[allow(clippy::too_many_arguments)]
 pub fn prot_gapped_alignment(
     aligner: &mut GapAligner,
     query: &[u8],
@@ -595,6 +596,7 @@ const RESTRICTED_MULT: f64 = 0.68;
 /// subject. `init_hsps` must be sorted by Blast_InitHitListSortByScore and carry ungapped
 /// data. New HSPs (score-only, no edit script) are appended to `hsp_list` in NCBI order.
 /// Returns the number of gapped extensions performed (`gapped_stats->extensions`).
+#[allow(clippy::too_many_arguments)]
 pub fn get_gapped_score(
     aligner: &mut GapAligner,
     tree: &mut IntervalTree,

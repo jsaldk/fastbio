@@ -9,7 +9,7 @@
 
 ## What it is
 
-`blastp-fast` is a drop-in reimplementation of NCBI BLAST+ 2.9.0 `blastp` in Rust + C11 SIMD
+`blastp-fast` (v0.2.0) is a drop-in reimplementation of NCBI BLAST+ 2.9.0 `blastp` in Rust + C11 SIMD
 (runtime-dispatched AVX-512 / AVX2 / scalar), with dual CUDA 13 and CUDA 12 backends loaded at
 run time via `dlopen`. It reads FASTA queries and native BLAST protein databases
 (`.pin/.phr/.psq`, memory-mapped) or a `-subject` FASTA, and writes the same `-outfmt 6/7/10`
@@ -127,6 +127,10 @@ cargo test --release
 
 `scripts/stage_dist.sh` assembles `bin/`, `lib/`, `include/`, `wrappers/`, `LICENSE`, `README.md`,
 and `SHA256SUMS`. The C ABI of the CUDA backend is in `include/blastp_fast_cuda.h`.
+
+## Changelog
+
+* **v0.2.0:** Increased default CPU multi-query group cap (`DEFAULT_GROUP_RESIDUES`) from 8,152 to 16,344 so a standard 10,000-residue query batch scans the database once per batch (32 KB `uint16_t` diagonal table); skipped per-subject cutoff vector refills when database word cutoffs are fixed; reused `KappaWork` per worker across parallel composition-based traceback chunks; resolved all compiler and clippy warnings (`0 warnings, 0 errors` with `--all-targets -- -D warnings`).
 
 ## License
 

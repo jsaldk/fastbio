@@ -156,3 +156,15 @@ CPU results identical.
   is a valid gzip file written without compression.
 - Batch mode, `--device`, `--threads`, `--output-format` and `--info` are
   additions.
+
+## Changes in 0.2.0
+
+- Fused 4-bucket distance-ordered candidate gather (`<2.5 A`, `2.5-3.5 A`,
+  `3.5-4.5 A`, `>=4.5 A`) in the AVX2/AVX-512 accessibility kernels, removing
+  the separate selection-sort pass so buried atoms terminate earlier.
+- Lazy 8-wide float angular-cull batches with provably conservative margins
+  (eliminating the fixed `CULL_MAX` stack limit and fallback to scalar for
+  dense neighborhoods) while keeping exact double-precision fallback on every
+  ambiguous dot test.
+- Zero `cargo clippy --all-targets` warnings (added `# Safety` docs for C API,
+  cleaned type aliases and comparisons).

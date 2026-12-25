@@ -41,6 +41,10 @@ pub extern "C" fn dssp_fast_version() -> *const c_char {
 /// Same as the command line `mkdssp-fast -i input -o output`: a single file,
 /// or a directory / list file in batch mode (output is then a directory).
 /// Returns 0 on success, 1 on error (message in err), 2 if some batch inputs failed.
+///
+/// # Safety
+/// `input` and `output` must be valid, NUL-terminated C strings. If `err` is
+/// non-null, it must be writable for at least `err_len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn dssp_fast_run(
     input: *const c_char,
@@ -100,6 +104,11 @@ pub unsafe extern "C" fn dssp_fast_run(
 /// In-memory: structure text (PDB or mmCIF, optionally gzip) -> DSSP or
 /// mmCIF output in a buffer allocated here (release with dssp_fast_free).
 /// `name` (may be NULL) is used for the format sniffing and mmCIF entry id.
+///
+/// # Safety
+/// `data` must be readable for `len` bytes. `out` and `out_len` must be valid,
+/// writable pointers. If `name` is non-null, it must be a valid NUL-terminated
+/// C string. If `err` is non-null, it must be writable for `err_len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn dssp_fast_compute(
     data: *const u8,
@@ -149,6 +158,10 @@ pub unsafe extern "C" fn dssp_fast_compute(
 }
 
 /// Release a buffer returned by dssp_fast_compute.
+///
+/// # Safety
+/// If `p` is non-null, `(p, len)` must come from a prior `dssp_fast_compute`
+/// call and must not be freed more than once.
 #[no_mangle]
 pub unsafe extern "C" fn dssp_fast_free(p: *mut u8, len: usize) {
     if !p.is_null() {

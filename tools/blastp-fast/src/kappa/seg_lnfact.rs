@@ -1,4 +1,5 @@
 //! `lnfact` table of blast_seg.c (natural log of n!, n = 0..10000), verbatim.
+#![allow(clippy::approx_constant)]
 
 pub static LNFACT: [f64; 10001] = [
     0.000000,

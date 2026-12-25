@@ -267,8 +267,9 @@ pub fn read_cif(data: &[u8]) -> Result<Protein> {
     let mut atom_flat: Vec<(&[u8], bool)> = Vec::new();
     let mut atom_tags: Vec<&[u8]> = Vec::new();
     // key-value (non-loop) _struct_conn / _entity blocks form a single row
-    let mut kv_conn: (Vec<&[u8]>, Vec<(&[u8], bool)>) = (Vec::new(), Vec::new());
-    let mut kv_entity: (Vec<&[u8]>, Vec<(&[u8], bool)>) = (Vec::new(), Vec::new());
+    type KvBlock<'a> = (Vec<&'a [u8]>, Vec<(&'a [u8], bool)>);
+    let mut kv_conn: KvBlock<'_> = (Vec::new(), Vec::new());
+    let mut kv_entity: KvBlock<'_> = (Vec::new(), Vec::new());
 
     loop {
         let t = match pending.take().or_else(|| lx.next()) {

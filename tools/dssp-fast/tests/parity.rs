@@ -19,7 +19,7 @@ fn assert_same_output(got: &[u8], want: &[u8], what: &str) {
     let cut = |l: &[u8]| -> Vec<u8> {
         let s = String::from_utf8_lossy(l).to_string();
         match s.find("DATE=") {
-            Some(k) => s[..k].as_bytes().to_vec(),
+            Some(k) => s.as_bytes()[..k].to_vec(),
             None => s.into_bytes(),
         }
     };

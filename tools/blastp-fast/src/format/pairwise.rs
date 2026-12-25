@@ -372,16 +372,16 @@ fn write_hsp(out: &mut Vec<u8>, params: &PairwiseParams, hsp: &Hsp, query: &[u8]
     let mut matches = 0;
     let mut positives = 0;
     let mut middle = rows.subject.clone();
-    for i in 0..rows.len() {
+    for (i, slot) in middle.iter_mut().enumerate().take(rows.len()) {
         let (a, b) = (rows.query[i], rows.subject[i]);
         if a == b {
-            middle[i] = b;
+            *slot = b;
             matches += 1;
         } else if params.matrix.get(a, b) > 0 {
             positives += 1;
-            middle[i] = b'+';
+            *slot = b'+';
         } else {
-            middle[i] = b' ';
+            *slot = b' ';
         }
     }
     let (_, gaps, _) = rows.lengths();

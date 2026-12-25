@@ -273,12 +273,10 @@ impl Tabular {
         if self.commented {
             self.write_header(out, ctx, query, result);
         }
-        let mut subjects_seen = 0usize;
-        for hl in &result.hits {
+        for (subjects_seen, hl) in result.hits.iter().enumerate() {
             if subjects_seen >= ctx.hitlist_size {
                 break;
             }
-            subjects_seen += 1;
             self.write_subject(out, ctx, query, hl)?;
         }
         Ok(())

@@ -257,6 +257,7 @@ impl PrelimSearcher {
         self.finish_subject_with(ws, oid, subject, c, None)
     }
 
+    #[allow(clippy::type_complexity)]
     fn finish_subject_with(
         &self,
         ws: &mut Workspace,

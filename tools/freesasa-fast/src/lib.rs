@@ -44,6 +44,13 @@ pub extern "C" fn freesasa_fast_isa_name() -> *const c_char {
 /// - `out_total`: optional pointer to receive total SASA (may be NULL)
 ///
 /// Returns `0` on success, non-zero on invalid arguments.
+///
+/// # Safety
+///
+/// - `xyz` must be valid for reads of `3 * n_atoms` `f64` elements when `n_atoms > 0`.
+/// - `radii` must be valid for reads of `n_atoms` `f64` elements when `n_atoms > 0`.
+/// - `out_atom_areas`, if non-null, must be valid for writes of `n_atoms` `f64` elements.
+/// - `out_total`, if non-null, must be valid for writes of one `f64`.
 #[no_mangle]
 pub unsafe extern "C" fn freesasa_fast_calc_coord(
     n_atoms: usize,
@@ -132,6 +139,11 @@ pub struct FreeSasaSummary {
 /// - `classifier`: `0` = ProtOr, `1` = NACCESS, `2` = OONS
 /// - `algorithm`: `0` = Lee & Richards, `1` = Shrake & Rupley
 /// - `hetatm`, `hydrogen`: `0` = false, non-zero = true
+///
+/// # Safety
+///
+/// - `pdb_path` must be a valid NUL-terminated C string.
+/// - `out_summary` must be a valid non-null pointer aligned for `FreeSasaSummary`.
 #[no_mangle]
 pub unsafe extern "C" fn freesasa_fast_calc_pdb(
     pdb_path: *const c_char,

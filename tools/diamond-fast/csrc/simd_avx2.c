@@ -116,93 +116,125 @@ void df_scan_targets_avx2(
             uint8_t o0 = sh->offsets[0], o1 = sh->offsets[1], o2 = sh->offsets[2], o3 = sh->offsets[3];
             uint8_t o4 = sh->offsets[4], o5 = sh->offsets[5], o6 = sh->offsets[6], o7 = sh->offsets[7];
             uint8_t o8 = sh->offsets[8], o9 = sh->offsets[9];
-            for (uint32_t pos = 0; pos < lim; pos++) {
-                const uint8_t* p = tred + pos;
-                uint64_t key = 0;
-                uint8_t bad = 0;
-                if (weight == 9u) {
-                    uint8_t c0 = p[o0], c1 = p[o1], c2 = p[o2], c3 = p[o3], c4 = p[o4];
-                    uint8_t c5 = p[o5], c6 = p[o6], c7 = p[o7], c8 = p[o8];
-                    bad = (c0 >= 13u) | (c1 >= 13u) | (c2 >= 13u) | (c3 >= 13u) | (c4 >= 13u)
-                        | (c5 >= 13u) | (c6 >= 13u) | (c7 >= 13u) | (c8 >= 13u);
-                    key = ((uint64_t)c0 << 32) | ((uint64_t)c1 << 28) | ((uint64_t)c2 << 24)
-                        | ((uint64_t)c3 << 20) | ((uint64_t)c4 << 16) | ((uint64_t)c5 << 12)
-                        | ((uint64_t)c6 << 8)  | ((uint64_t)c7 << 4)  | (uint64_t)c8;
-                } else if (weight == 8u) {
-                    uint8_t c0 = p[o0], c1 = p[o1], c2 = p[o2], c3 = p[o3];
-                    uint8_t c4 = p[o4], c5 = p[o5], c6 = p[o6], c7 = p[o7];
-                    bad = (c0 >= 13u) | (c1 >= 13u) | (c2 >= 13u) | (c3 >= 13u)
-                        | (c4 >= 13u) | (c5 >= 13u) | (c6 >= 13u) | (c7 >= 13u);
-                    key = ((uint64_t)c0 << 28) | ((uint64_t)c1 << 24) | ((uint64_t)c2 << 20)
-                        | ((uint64_t)c3 << 16) | ((uint64_t)c4 << 12) | ((uint64_t)c5 << 8)
-                        | ((uint64_t)c6 << 4)  | (uint64_t)c7;
-                } else if (weight == 10u) {
-                    uint8_t c0 = p[o0], c1 = p[o1], c2 = p[o2], c3 = p[o3], c4 = p[o4];
-                    uint8_t c5 = p[o5], c6 = p[o6], c7 = p[o7], c8 = p[o8], c9 = p[o9];
-                    bad = (c0 >= 13u) | (c1 >= 13u) | (c2 >= 13u) | (c3 >= 13u) | (c4 >= 13u)
-                        | (c5 >= 13u) | (c6 >= 13u) | (c7 >= 13u) | (c8 >= 13u) | (c9 >= 13u);
-                    key = ((uint64_t)c0 << 36) | ((uint64_t)c1 << 32) | ((uint64_t)c2 << 28)
-                        | ((uint64_t)c3 << 24) | ((uint64_t)c4 << 20) | ((uint64_t)c5 << 16)
-                        | ((uint64_t)c6 << 12) | ((uint64_t)c7 << 8)  | ((uint64_t)c8 << 4)
-                        | (uint64_t)c9;
-                } else {
-                    for (uint32_t w = 0; w < weight; w++) {
-                        uint8_t c = p[sh->offsets[w]];
-                        bad |= (c >= 13u);
-                        key = (key << 4) | (uint64_t)c;
+
+            /* Software-pipelined bloom prefetch ring buffer (overlaps 16 independent L2/L3 loads). */
+            enum { PF = 16 };
+            uint64_t pf_key[PF];
+            uint64_t pf_h[PF];
+            uint64_t pf_bm[PF];
+            uint32_t pf_widx[PF];
+            uint32_t pf_pos[PF];
+            uint32_t pf_head = 0, pf_count = 0;
+
+            for (uint32_t pos = 0; pos <= lim; pos++) {
+                if (pos < lim) {
+                    const uint8_t* p = tred + pos;
+                    uint64_t key = 0;
+                    uint8_t bad = 0;
+                    if (weight == 9u) {
+                        uint8_t c0 = p[o0], c1 = p[o1], c2 = p[o2], c3 = p[o3], c4 = p[o4];
+                        uint8_t c5 = p[o5], c6 = p[o6], c7 = p[o7], c8 = p[o8];
+                        bad = (c0 >= 13u) | (c1 >= 13u) | (c2 >= 13u) | (c3 >= 13u) | (c4 >= 13u)
+                            | (c5 >= 13u) | (c6 >= 13u) | (c7 >= 13u) | (c8 >= 13u);
+                        key = ((uint64_t)c0 << 32) | ((uint64_t)c1 << 28) | ((uint64_t)c2 << 24)
+                            | ((uint64_t)c3 << 20) | ((uint64_t)c4 << 16) | ((uint64_t)c5 << 12)
+                            | ((uint64_t)c6 << 8)  | ((uint64_t)c7 << 4)  | (uint64_t)c8;
+                    } else if (weight == 8u) {
+                        uint8_t c0 = p[o0], c1 = p[o1], c2 = p[o2], c3 = p[o3];
+                        uint8_t c4 = p[o4], c5 = p[o5], c6 = p[o6], c7 = p[o7];
+                        bad = (c0 >= 13u) | (c1 >= 13u) | (c2 >= 13u) | (c3 >= 13u)
+                            | (c4 >= 13u) | (c5 >= 13u) | (c6 >= 13u) | (c7 >= 13u);
+                        key = ((uint64_t)c0 << 28) | ((uint64_t)c1 << 24) | ((uint64_t)c2 << 20)
+                            | ((uint64_t)c3 << 16) | ((uint64_t)c4 << 12) | ((uint64_t)c5 << 8)
+                            | ((uint64_t)c6 << 4)  | (uint64_t)c7;
+                    } else if (weight == 10u) {
+                        uint8_t c0 = p[o0], c1 = p[o1], c2 = p[o2], c3 = p[o3], c4 = p[o4];
+                        uint8_t c5 = p[o5], c6 = p[o6], c7 = p[o7], c8 = p[o8], c9 = p[o9];
+                        bad = (c0 >= 13u) | (c1 >= 13u) | (c2 >= 13u) | (c3 >= 13u) | (c4 >= 13u)
+                            | (c5 >= 13u) | (c6 >= 13u) | (c7 >= 13u) | (c8 >= 13u) | (c9 >= 13u);
+                        key = ((uint64_t)c0 << 36) | ((uint64_t)c1 << 32) | ((uint64_t)c2 << 28)
+                            | ((uint64_t)c3 << 24) | ((uint64_t)c4 << 20) | ((uint64_t)c5 << 16)
+                            | ((uint64_t)c6 << 12) | ((uint64_t)c7 << 8)  | ((uint64_t)c8 << 4)
+                            | (uint64_t)c9;
+                    } else {
+                        for (uint32_t w = 0; w < weight; w++) {
+                            uint8_t c = p[sh->offsets[w]];
+                            bad |= (c >= 13u);
+                            key = (key << 4) | (uint64_t)c;
+                        }
+                    }
+                    if (!bad) {
+                        uint64_t h = df_mix64(key);
+                        uint32_t widx = (uint32_t)((h >> 39) & bmask_w);
+                        uint64_t bm = (1ULL << (h & 63u))
+                                    | (1ULL << ((h >> 6) & 63u))
+                                    | (1ULL << ((h >> 12) & 63u));
+                        __builtin_prefetch(&bloom[widx], 0, 3);
+                        uint32_t slot = (pf_head + pf_count) & (PF - 1);
+                        pf_key[slot] = key;
+                        pf_h[slot] = h;
+                        pf_bm[slot] = bm;
+                        pf_widx[slot] = widx;
+                        pf_pos[slot] = pos;
+                        pf_count++;
                     }
                 }
-                if (bad) continue;
 
-                uint64_t h = df_mix64(key);
-                uint32_t widx = (uint32_t)((h >> 39) & bmask_w);
-                uint64_t bm = (1ULL << (h & 63u))
-                            | (1ULL << ((h >> 6) & 63u))
-                            | (1ULL << ((h >> 12) & 63u));
-                if ((bloom[widx] & bm) != bm) continue;
+                while (pf_count >= PF || (pos == lim && pf_count > 0)) {
+                    uint32_t slot = pf_head;
+                    pf_head = (pf_head + 1) & (PF - 1);
+                    pf_count--;
 
-                uint32_t bkt = (uint32_t)((h >> 18) & bucket_mask);
-                uint32_t lo = bstarts[bkt];
-                uint32_t hi = bstarts[bkt + 1];
-                uint8_t prev_tred = (pos > 0) ? tred[pos - 1] : 13u;
+                    uint32_t widx = pf_widx[slot];
+                    uint64_t bm = pf_bm[slot];
+                    if ((bloom[widx] & bm) != bm) continue;
 
-                for (uint32_t e = lo; e < hi; e++) {
-                    if (ekeys[e] != key) continue;
-                    uint64_t val = evals[e];
-                    uint32_t qid = (uint32_t)(val >> 32);
-                    uint32_t qpos = (uint32_t)(val & 0xFFFFFFFFu);
-                    uint64_t qoff = ctx->q_offsets[qid];
-                    if (qpos > 0 && prev_tred < 13u && ctx->q_red[qoff + qpos - 1] == prev_tred) {
-                        continue;
-                    }
-                    int32_t sc = df_ungapped_xdrop(
-                        ctx->q_seqs + qoff,
-                        (int32_t)ctx->q_lengths[qid],
-                        (int32_t)qpos,
-                        tseq,
-                        (int32_t)tlen,
-                        (int32_t)pos,
-                        ctx->mat32,
-                        ctx->xdrop_ungap);
-                    if (sc >= ctx->ungapped_cutoff) {
-                        int32_t diag = (int32_t)qpos - (int32_t)pos;
-                        uint64_t pk = df_pack_sd_avx2(sc, diag);
-                        if (seen_epoch[qid] != epoch) {
-                            seen_epoch[qid] = epoch;
-                            best_pk[qid] = pk;
-                            if (sc >= strong_cut) {
-                                d_lo_arr[qid] = diag;
-                                d_hi_arr[qid] = diag;
+                    uint64_t key = pf_key[slot];
+                    uint64_t h = pf_h[slot];
+                    uint32_t qpos_t = pf_pos[slot];
+                    uint32_t bkt = (uint32_t)((h >> 18) & bucket_mask);
+                    uint32_t lo = bstarts[bkt];
+                    uint32_t hi = bstarts[bkt + 1];
+                    uint8_t prev_tred = (qpos_t > 0) ? tred[qpos_t - 1] : 13u;
+
+                    for (uint32_t e = lo; e < hi; e++) {
+                        if (ekeys[e] != key) continue;
+                        uint64_t val = evals[e];
+                        uint32_t qid = (uint32_t)(val >> 32);
+                        uint32_t qpos = (uint32_t)(val & 0xFFFFFFFFu);
+                        uint64_t qoff = ctx->q_offsets[qid];
+                        if (qpos > 0 && prev_tred < 13u && ctx->q_red[qoff + qpos - 1] == prev_tred) {
+                            continue;
+                        }
+                        int32_t sc = df_ungapped_xdrop(
+                            ctx->q_seqs + qoff,
+                            (int32_t)ctx->q_lengths[qid],
+                            (int32_t)qpos,
+                            tseq,
+                            (int32_t)tlen,
+                            (int32_t)qpos_t,
+                            ctx->mat32,
+                            ctx->xdrop_ungap);
+                        if (sc >= ctx->ungapped_cutoff) {
+                            int32_t diag = (int32_t)qpos - (int32_t)qpos_t;
+                            uint64_t pk = df_pack_sd_avx2(sc, diag);
+                            if (seen_epoch[qid] != epoch) {
+                                seen_epoch[qid] = epoch;
+                                best_pk[qid] = pk;
+                                if (sc >= strong_cut) {
+                                    d_lo_arr[qid] = diag;
+                                    d_hi_arr[qid] = diag;
+                                } else {
+                                    d_lo_arr[qid] = INT32_MAX;
+                                    d_hi_arr[qid] = INT32_MIN;
+                                }
+                                touched[n_touched++] = qid;
                             } else {
-                                d_lo_arr[qid] = INT32_MAX;
-                                d_hi_arr[qid] = INT32_MIN;
-                            }
-                            touched[n_touched++] = qid;
-                        } else {
-                            if (pk > best_pk[qid]) best_pk[qid] = pk;
-                            if (sc >= strong_cut) {
-                                if (diag < d_lo_arr[qid]) d_lo_arr[qid] = diag;
-                                if (diag > d_hi_arr[qid]) d_hi_arr[qid] = diag;
+                                if (pk > best_pk[qid]) best_pk[qid] = pk;
+                                if (sc >= strong_cut) {
+                                    if (diag < d_lo_arr[qid]) d_lo_arr[qid] = diag;
+                                    if (diag > d_hi_arr[qid]) d_hi_arr[qid] = diag;
+                                }
                             }
                         }
                     }

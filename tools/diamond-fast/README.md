@@ -9,11 +9,12 @@
 
 ## What it is
 
-`diamond-fast` is a clean-room native Rust + C11 SIMD (runtime-dispatched AVX-512 / AVX2 / scalar) + dual CUDA 13 / CUDA 12 (`dlopen`) drop-in acceleration of **DIAMOND 2.1.24** `makedb` and `blastp`. It links only `libc`, `libm`, and `libgcc_s` with zero external Rust crates and zero link-time CUDA dependencies.
+`diamond-fast` (v0.2.0) is a clean-room native Rust + C11 SIMD (runtime-dispatched AVX-512 / AVX2 / scalar) + dual CUDA 13 / CUDA 12 (`dlopen`) drop-in acceleration of **DIAMOND 2.1.24** `makedb` and `blastp`. It links only `libc`, `libm`, and `libgcc_s` with zero external Rust crates and zero link-time CUDA dependencies.
 
 Key architectural elements:
 
-- **Balanced 13-letter reduced alphabet & spaced seeds:** Multi-shape spaced seeds (weight 8–9, 3–16 shapes depending on `--fast` through `--ultra-sensitive`) indexed per query batch into L2/L3-resident blocked 3-bit Bloom filters and radix-sorted CSR posting tables, eliminating multi-gigabyte target sorting on search.
+- **Balanced 13-letter reduced alphabet & spaced seeds:** Multi-shape spaced seeds (weight 8–9, 3–16 shapes depending on `--fast` through `--ultra-sensitive`) indexed per query batch into compact L3-resident blocked 3-bit Bloom filters (~22 bits/key, 0.2% FP) and radix-sorted CSR posting tables, with software-pipelined bloom prefetching (`PF=16`) in C11 AVX2/AVX-512 kernels to hide L2/L3 latency.
+- **Streaming plain-FASTA loader & SWAR tandem-repeat masking:** `makedb` streams plain FASTA directly without buffering a full duplicate file copy in RAM and accelerates tantan-style tandem-repeat masking (periods 4..48) with exact 8-byte SWAR zero-byte scanning, producing byte-identical `.dmnd` output with 49% lower peak RSS.
 - **Per-target associative deduplication & left-maximal filtering:** Both CPU SIMD (`csrc/`) and GPU CUDA (`cuda/`) kernels apply an exact left-maximal filter and associative per-target `(max_score, min_diag, max_diag)` merge in L1/shared memory, slashing raw candidate volume by >50x while keeping CPU and GPU bit-for-bit identical.
 - **Dual CUDA 13 & CUDA 12 GPU backend (`dlopen`):** Dynamically loads `libdiamond_fast_cuda.so` (CUDA 13, `sm_75`..`sm_120` + `compute_120` PTX) or `libdiamond_fast_cuda_cu12.so` (CUDA 12, `sm_75`..`sm_90` + `compute_90` PTX). Runs Stage 1 seeding + ungapped X-drop, Stage 2 warp-cooperative 32-bit prefix-max banded affine-gap Smith-Waterman (up to band half-width 256), and Stage 3 GPU alignment traceback stats directly on device with automatic CPU fallback (`--device auto` or `CUDA_VISIBLE_DEVICES=""`).
 - **Clean-room `.dmnd` (`DMDF0001`) + direct FASTA(`.gz`):** `diamond-fast makedb` writes a 64-byte-aligned zero-copy `mmap` binary database (`DMDF0001` format). `diamond-fast blastp` reads either `diamond-fast` `.dmnd` databases or plain/gzipped FASTA files directly via `-d <targets.faa[.gz]>`.
@@ -53,6 +54,16 @@ makedb (575,748 seqs, 209M aa)         16t       4.08s            3.82s         
 blastp default                         1t        56.87s           29.19s        1.95x     1016 MB -> 314 MB         1t=16t=GPU exact
 blastp default                         16t       6.65s            4.01s         1.66x     966 MB -> 318 MB          1t=16t=GPU exact
 blastp --sensitive                     16t       35.17s           8.79s         4.00x     1023 MB -> 432 MB         16t=GPU exact
+```
+
+### v0.2.0 CPU Upgrade (AMD EPYC 7452, AVX2 SIMD, 150,000 UniRef50 long targets / 567.9M aa)
+
+```text
+Workload (500q x 150k, 16t)            Stock     v0.1.0    v0.2.0    vs v0.1.0   vs Stock   RSS (Stock -> v0.1.0 -> v0.2.0)   Parity
+-----------------------------------------------------------------------------------------------------------------------------------------------
+makedb (tantan masking)                5.46s     13.71s    9.53s     1.44x       0.57x      745 MB -> 1152 MB -> 587 MB       DMND byte-exact
+blastp default                         5.30s     4.47s     3.42s     1.31x       1.55x      831 MB -> 681 MB -> 696 MB        SHA-256 exact
+blastp --sensitive                     14.12s    24.03s    8.94s     2.69x       1.58x      1005 MB -> 760 MB -> 786 MB       SHA-256 exact
 ```
 
 ## Verified Parity & Determinism

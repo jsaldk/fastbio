@@ -42,17 +42,18 @@ pub fn blosum62() -> ScoreMatrix {
     let mut m = [[i16::MIN as i32; AA_SIZE]; AA_SIZE];
     let idx = |r: usize| SYMBOLS.iter().position(|&s| code(s) == r);
     let (u, o, gap, x, c) = (code(b'U'), code(b'O'), 0usize, code(b'X'), code(b'C'));
-    for i in 0..AA_SIZE {
-        for j in 0..AA_SIZE {
+    for (i, row) in m.iter_mut().enumerate().take(AA_SIZE) {
+        for (j, cell) in row.iter_mut().enumerate().take(AA_SIZE) {
             if [u, o, gap].contains(&i) || [u, o, gap].contains(&j) {
                 continue;
             }
-            m[i][j] = match (idx(i), idx(j)) {
+            *cell = match (idx(i), idx(j)) {
                 (Some(a), Some(b)) => BLOSUM62[a * 25 + b],
                 _ => -4,
             };
         }
     }
+    #[allow(clippy::needless_range_loop)]
     for i in 0..AA_SIZE {
         m[u][i] = m[c][i];
         m[i][u] = m[i][c];

@@ -30,9 +30,9 @@ use crate::ungapped::{init_hitlist_sort_by_score, UngappedCutoffs};
 
 const INT4_MAX: i32 = i32::MAX;
 /// Largest concatenated group length (members plus one separator each) such that the
-/// compact 16-bit diagonal array (next power of two >= length + window) is 8192 entries (16 KB,
-/// fitting in half of L1d) for window 40.
-const DEFAULT_GROUP_RESIDUES: usize = 8152;
+/// compact 16-bit diagonal array (next power of two >= length + window) is 16384 entries (32 KB,
+/// keeping an entire 10k-residue default query batch in a single DB scan) for window 40.
+const DEFAULT_GROUP_RESIDUES: usize = 16344;
 const SUBJECT_CHUNK: usize = 512;
 
 /// The combined lookup table of a group of queries.
@@ -159,9 +159,7 @@ impl QueryGroup {
                 }
                 if cnt <= 3 {
                     let mut inline_qc = [0u16; 3];
-                    for j in 0..cnt {
-                        inline_qc[j] = entries_u16[a + j];
-                    }
+                    inline_qc[..cnt].copy_from_slice(&entries_u16[a..a + cnt]);
                     sb[cell] = BpSmallCell { count: cnt as u16, inline_qc };
                 } else {
                     let off = ovf.len() as u32;
@@ -209,13 +207,24 @@ struct GroupScratch {
     qlens: Vec<i32>,
     x_dropoffs: Vec<i32>,
     cutoff_scores: Vec<i32>,
+    all_fixed: bool,
 }
 
 impl GroupScratch {
-    fn new(g: &QueryGroup, searchers: &[PrelimSearcher], window: i32) -> GroupScratch {
+    fn new(g: &QueryGroup, searchers: &[PrelimSearcher], fixed: &[Option<UngappedCutoffs>], window: i32) -> GroupScratch {
         let n = g.members.len();
         let qseqs = g.members.iter().map(|&m| searchers[m].query.as_ptr()).collect();
         let qlens = g.members.iter().map(|&m| searchers[m].query.len() as i32).collect();
+        let mut x_dropoffs = Vec::with_capacity(n);
+        let mut cutoff_scores = Vec::with_capacity(n);
+        let all_fixed = g.members.iter().all(|&m| fixed[m].is_some());
+        if all_fixed {
+            for &m in &g.members {
+                let cut = fixed[m].unwrap();
+                x_dropoffs.push(cut.x_dropoff);
+                cutoff_scores.push(cut.cutoff_score);
+            }
+        }
         GroupScratch {
             diag16: vec![0; g.diag_len],
             offset16: window,
@@ -226,8 +235,9 @@ impl GroupScratch {
             ws: (0..n).map(|_| None).collect(),
             qseqs,
             qlens,
-            x_dropoffs: Vec::with_capacity(n),
-            cutoff_scores: Vec::with_capacity(n),
+            x_dropoffs,
+            cutoff_scores,
+            all_fixed,
         }
     }
 
@@ -377,16 +387,18 @@ pub fn prelim_groups(searchers: &[PrelimSearcher], subjects: &(dyn SubjectSource
             let gi = item / chunks;
             let c = item % chunks;
             let g = &groups[gi];
-            let sc = scratch[gi].get_or_insert_with(|| GroupScratch::new(g, searchers, window));
+            let sc = scratch[gi].get_or_insert_with(|| GroupScratch::new(g, searchers, &fixed, window));
             for oid in c * SUBJECT_CHUNK..((c + 1) * SUBJECT_CHUNK).min(n) {
                 let subject = subjects.seq(oid as u32);
                 assert!(subject.len() <= MAX_DBSEQ_LEN, "subject longer than MAX_DBSEQ_LEN needs chunking, which is not ported");
-                sc.x_dropoffs.clear();
-                sc.cutoff_scores.clear();
-                for &m in &g.members {
-                    let cut = fixed[m].unwrap_or_else(|| searchers[m].word_cutoffs(subject.len()));
-                    sc.x_dropoffs.push(cut.x_dropoff);
-                    sc.cutoff_scores.push(cut.cutoff_score);
+                if !sc.all_fixed {
+                    sc.x_dropoffs.clear();
+                    sc.cutoff_scores.clear();
+                    for &m in &g.members {
+                        let cut = fixed[m].unwrap_or_else(|| searchers[m].word_cutoffs(subject.len()));
+                        sc.x_dropoffs.push(cut.x_dropoff);
+                        sc.cutoff_scores.push(cut.cutoff_score);
+                    }
                 }
                 two_hit_group(g, searchers, matrix8.as_ref(), matrix, subject, sc);
                 let touched = std::mem::take(&mut sc.touched);

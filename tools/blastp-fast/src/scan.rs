@@ -96,8 +96,8 @@ mod tests {
 
     fn toy() -> AaLookup {
         let mut m = [[-1i32; AA_SIZE]; AA_SIZE];
-        for i in 1..AA_SIZE {
-            m[i][i] = 5;
+        for (i, row) in m.iter_mut().enumerate().take(AA_SIZE).skip(1) {
+            row[i] = 5;
         }
         AaLookup::new(&m, &[1, 2, 3, 4], &[(0, 3)], 3, 15).unwrap()
     }
