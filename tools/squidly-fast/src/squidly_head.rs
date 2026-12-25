@@ -1,4 +1,6 @@
-use crate::esm2::{squidly_cpu_init, squidly_cpu_matvec_add, squidly_cpu_sgemm_nt};
+use crate::esm2::{
+    squidly_cpu_dot_f32, squidly_cpu_init, squidly_cpu_matvec_add, squidly_cpu_sgemm_nt,
+};
 use crate::weights::{SquidlyMemberOffsets, SquidlyWeights};
 use rayon::prelude::*;
 use serde::Serialize;
@@ -16,11 +18,31 @@ pub struct SquidlyPrediction {
     pub member_probs: Vec<Vec<f32>>,
 }
 
+struct LstmScratch {
+    x_gates: Vec<f32>,
+    h_prev: Vec<f32>,
+    c_prev: Vec<f32>,
+    gates: Vec<f32>,
+}
+
+impl LstmScratch {
+    fn new(t_len: usize, hidden: usize) -> Self {
+        let g4 = 4 * hidden;
+        Self {
+            x_gates: vec![0.0f32; t_len * g4],
+            h_prev: vec![0.0f32; hidden],
+            c_prev: vec![0.0f32; hidden],
+            gates: vec![0.0f32; g4],
+        }
+    }
+}
+
 #[inline]
 fn sigmoid_f32(x: f32) -> f32 {
     1.0f32 / (1.0f32 + (-x).exp())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_lstm_dir(
     x: &[f32],       // [T, in_dim]
     t_len: usize,
@@ -33,9 +55,12 @@ fn run_lstm_dir(
     reverse: bool,
     out_buf: &mut [f32], // [T, 2*H]
     out_offset: usize,   // 0 for fwd, H for rev
+    scratch: &mut LstmScratch,
 ) {
     let g4 = 4 * hidden;
-    let mut x_gates = vec![0.0f32; t_len * g4];
+    if x_valid_len < t_len {
+        scratch.x_gates[x_valid_len * g4..t_len * g4].fill(0.0);
+    }
     if x_valid_len > 0 {
         unsafe {
             squidly_cpu_sgemm_nt(
@@ -46,43 +71,42 @@ fn run_lstm_dir(
                 in_dim as c_int,
                 w_ih.as_ptr(),
                 in_dim as c_int,
-                x_gates.as_mut_ptr(),
+                scratch.x_gates.as_mut_ptr(),
                 g4 as c_int,
             );
         }
     }
 
-    let mut h_prev = vec![0.0f32; hidden];
-    let mut c_prev = vec![0.0f32; hidden];
-    let mut gates = vec![0.0f32; g4];
+    scratch.h_prev.fill(0.0);
+    scratch.c_prev.fill(0.0);
 
     for step in 0..t_len {
         let t = if reverse { t_len - 1 - step } else { step };
-        let xg = &x_gates[t * g4..(t + 1) * g4];
+        let xg = &scratch.x_gates[t * g4..(t + 1) * g4];
 
         unsafe {
             squidly_cpu_matvec_add(
                 g4 as c_int,
                 hidden as c_int,
                 w_hh.as_ptr(),
-                h_prev.as_ptr(),
+                scratch.h_prev.as_ptr(),
                 xg.as_ptr(),
                 bias.as_ptr(),
-                gates.as_mut_ptr(),
+                scratch.gates.as_mut_ptr(),
             );
         }
 
         let out_row = &mut out_buf[t * (2 * hidden) + out_offset..t * (2 * hidden) + out_offset + hidden];
-        for j in 0..hidden {
-            let i_g = sigmoid_f32(gates[j]);
-            let f_g = sigmoid_f32(gates[hidden + j]);
-            let c_cand = gates[2 * hidden + j].tanh();
-            let o_g = sigmoid_f32(gates[3 * hidden + j]);
-            let c_new = f_g * c_prev[j] + i_g * c_cand;
+        for (j, out_val) in out_row.iter_mut().enumerate().take(hidden) {
+            let i_g = sigmoid_f32(scratch.gates[j]);
+            let f_g = sigmoid_f32(scratch.gates[hidden + j]);
+            let c_cand = scratch.gates[2 * hidden + j].tanh();
+            let o_g = sigmoid_f32(scratch.gates[3 * hidden + j]);
+            let c_new = f_g * scratch.c_prev[j] + i_g * c_cand;
             let h_new = o_g * c_new.tanh();
-            c_prev[j] = c_new;
-            h_prev[j] = h_new;
-            out_row[j] = h_new;
+            scratch.c_prev[j] = c_new;
+            scratch.h_prev[j] = h_new;
+            *out_val = h_new;
         }
     }
 }
@@ -177,6 +201,7 @@ fn predict_single_member(
 
     // 2. ProteinLSTM: 2-layer bidirectional LSTM (hidden=128) over [1024, 128]
     let g4 = 4 * h_lstm;
+    let mut scratch = LstmScratch::new(pad_len, h_lstm);
     let mut l0_out = vec![0.0f32; pad_len * (2 * h_lstm)];
     run_lstm_dir(
         &cr_padded,
@@ -190,6 +215,7 @@ fn predict_single_member(
         false,
         &mut l0_out,
         0,
+        &mut scratch,
     );
     run_lstm_dir(
         &cr_padded,
@@ -203,6 +229,7 @@ fn predict_single_member(
         true,
         &mut l0_out,
         h_lstm,
+        &mut scratch,
     );
 
     let mut l1_out = vec![0.0f32; pad_len * (2 * h_lstm)];
@@ -218,6 +245,7 @@ fn predict_single_member(
         false,
         &mut l1_out,
         0,
+        &mut scratch,
     );
     run_lstm_dir(
         &l0_out,
@@ -231,6 +259,7 @@ fn predict_single_member(
         true,
         &mut l1_out,
         h_lstm,
+        &mut scratch,
     );
 
     // 3. hidden2out(256 -> 1) + sigmoid, sliced to [:eff_len]
@@ -239,10 +268,7 @@ fn predict_single_member(
     let mut probs = vec![0.0f32; eff_len];
     for t in 0..eff_len {
         let row = &l1_out[t * (2 * h_lstm)..(t + 1) * (2 * h_lstm)];
-        let mut dot = out_b;
-        for j in 0..(2 * h_lstm) {
-            dot += row[j] * out_w[j];
-        }
+        let dot = out_b + unsafe { squidly_cpu_dot_f32((2 * h_lstm) as c_int, row.as_ptr(), out_w.as_ptr()) };
         probs[t] = sigmoid_f32(dot);
     }
     probs
@@ -275,13 +301,13 @@ pub fn predict_ensemble(
 
     for j in 0..eff_len {
         let mut sum = 0.0f64;
-        for m in 0..member_probs.len() {
-            sum += member_probs[m][j] as f64 + eps;
+        for mp in &member_probs {
+            sum += mp[j] as f64 + eps;
         }
         let mean = sum / n_m;
         let mut var_acc = 0.0f64;
-        for m in 0..member_probs.len() {
-            let d = (member_probs[m][j] as f64 + eps) - mean;
+        for mp in &member_probs {
+            let d = (mp[j] as f64 + eps) - mean;
             var_acc += d * d;
         }
         let var = var_acc / n_m;

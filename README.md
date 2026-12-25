@@ -245,7 +245,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/neutral-cpu-fallback.svg" alt="CPU fallback"><br><sub>8 thr (OpenBLAS)</sub></td>
+      <td><img height="20" src="assets/badges/neutral-cpu-fallback.svg" alt="CPU fallback"><br><sub>8 thr (OpenBLAS) · v0.2.0: 5.59× ESM2 / 5.42× e2e (8t) · 4.24× (16t) vs v0.1.0</sub></td>
       <td><sub><b>7.05s</b> ESM2 + 0.06s heads</sub></td>
       <td><sub>0 VRAM (OpenBLAS)</sub></td>
       <td><sub>Exact FP32 path</sub></td>

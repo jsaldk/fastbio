@@ -13,6 +13,13 @@ static inline float hsum256_ps(__m256 v) {
     return _mm_cvtss_f32(s);
 }
 
+__attribute__((target("avx2,f16c")))
+static inline float f16_to_f32_scalar_avx2(uint16_t h) {
+    __m128i vi = _mm_cvtsi32_si128((int)h);
+    __m128 vf = _mm_cvtph_ps(vi);
+    return _mm_cvtss_f32(vf);
+}
+
 void squidly_cpu_avx2_sgemm_nt(
     int M, int N, int K,
     const float *A, int lda,
@@ -132,4 +139,107 @@ void squidly_cpu_avx2_matvec_add(
         for (; k < K; ++k) s += wr[k] * h[k];
         out[r] = xg[r] + bias[r] + s;
     }
+}
+
+__attribute__((target("avx2,f16c")))
+void squidly_cpu_avx2_f16_to_f32(const uint16_t *src, float *dst, size_t n) {
+    size_t i = 0;
+    for (; i + 7 < n; i += 8) {
+        __m128i h8 = _mm_loadu_si128((const __m128i *)(src + i));
+        __m256 f8 = _mm256_cvtph_ps(h8);
+        _mm256_storeu_ps(dst + i, f8);
+    }
+    for (; i < n; ++i) {
+        dst[i] = f16_to_f32_scalar_avx2(src[i]);
+    }
+}
+
+__attribute__((target("avx2,fma,f16c")))
+void squidly_cpu_avx2_gemm_f16_nt_rows(
+    int M, int n_start, int n_end, int K,
+    const float *A, int lda,
+    const uint16_t *B_f16, int ldb,
+    float *C, int ldc,
+    const float *bias
+) {
+    for (int n = n_start; n < n_end; ++n) {
+        const uint16_t *br = B_f16 + (size_t)n * ldb;
+        float bv = bias ? bias[n] : 0.0f;
+        int m = 0;
+        for (; m + 3 < M; m += 4) {
+            const float *a0 = A + (size_t)(m + 0) * lda;
+            const float *a1 = A + (size_t)(m + 1) * lda;
+            const float *a2 = A + (size_t)(m + 2) * lda;
+            const float *a3 = A + (size_t)(m + 3) * lda;
+            __m256 acc0 = _mm256_setzero_ps();
+            __m256 acc1 = _mm256_setzero_ps();
+            __m256 acc2 = _mm256_setzero_ps();
+            __m256 acc3 = _mm256_setzero_ps();
+            int k = 0;
+            for (; k + 7 < K; k += 8) {
+                __m256 w = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(br + k)));
+                acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a0 + k), w, acc0);
+                acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a1 + k), w, acc1);
+                acc2 = _mm256_fmadd_ps(_mm256_loadu_ps(a2 + k), w, acc2);
+                acc3 = _mm256_fmadd_ps(_mm256_loadu_ps(a3 + k), w, acc3);
+            }
+            float s0 = hsum256_ps(acc0);
+            float s1 = hsum256_ps(acc1);
+            float s2 = hsum256_ps(acc2);
+            float s3 = hsum256_ps(acc3);
+            for (; k < K; ++k) {
+                float w = f16_to_f32_scalar_avx2(br[k]);
+                s0 += a0[k] * w;
+                s1 += a1[k] * w;
+                s2 += a2[k] * w;
+                s3 += a3[k] * w;
+            }
+            C[(size_t)(m + 0) * ldc + n] = bv + s0;
+            C[(size_t)(m + 1) * ldc + n] = bv + s1;
+            C[(size_t)(m + 2) * ldc + n] = bv + s2;
+            C[(size_t)(m + 3) * ldc + n] = bv + s3;
+        }
+        for (; m < M; ++m) {
+            const float *am = A + (size_t)m * lda;
+            __m256 acc = _mm256_setzero_ps();
+            int k = 0;
+            for (; k + 7 < K; k += 8) {
+                __m256 w = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(br + k)));
+                acc = _mm256_fmadd_ps(_mm256_loadu_ps(am + k), w, acc);
+            }
+            float s = hsum256_ps(acc);
+            for (; k < K; ++k) {
+                s += am[k] * f16_to_f32_scalar_avx2(br[k]);
+            }
+            C[(size_t)m * ldc + n] = bv + s;
+        }
+    }
+}
+
+float squidly_cpu_avx2_dot_f32(int K, const float *a, const float *b) {
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    int k = 0;
+    for (; k + 15 < K; k += 16) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + k), _mm256_loadu_ps(b + k), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + k + 8), _mm256_loadu_ps(b + k + 8), acc1);
+    }
+    acc0 = _mm256_add_ps(acc0, acc1);
+    for (; k + 7 < K; k += 8) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + k), _mm256_loadu_ps(b + k), acc0);
+    }
+    float s = hsum256_ps(acc0);
+    for (; k < K; ++k) s += a[k] * b[k];
+    return s;
+}
+
+void squidly_cpu_avx2_axpy_f32(int K, float alpha, const float *x, float *y) {
+    __m256 av = _mm256_set1_ps(alpha);
+    int k = 0;
+    for (; k + 7 < K; k += 8) {
+        __m256 yv = _mm256_loadu_ps(y + k);
+        yv = _mm256_fmadd_ps(av, _mm256_loadu_ps(x + k), yv);
+        _mm256_storeu_ps(y + k, yv);
+    }
+    for (; k < K; ++k) y[k] += alpha * x[k];
 }

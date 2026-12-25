@@ -6,10 +6,11 @@ fn main() {
     println!("cargo:rerun-if-changed=csrc/squidly_cpu_kernels.h");
     println!("cargo:rerun-if-changed=csrc/squidly_cpu_kernels.c");
     println!("cargo:rerun-if-changed=csrc/squidly_cpu_avx2.c");
+    println!("cargo:rerun-if-changed=csrc/squidly_cpu_avx512.c");
     println!("cargo:rerun-if-changed=csrc/esm2_cuda.h");
     println!("cargo:rerun-if-changed=csrc/esm2_cuda.cu");
 
-    // 1. Portable CPU kernels (runtime dlopen of OpenBLAS if present + CPUID AVX2 dispatch)
+    // 1. Portable CPU kernels (runtime dlopen of OpenBLAS if present + atomic CPUID dispatch)
     cc::Build::new()
         .file("csrc/squidly_cpu_kernels.c")
         .include("csrc")
@@ -17,7 +18,7 @@ fn main() {
         .flag_if_supported("-fno-math-errno")
         .compile("squidly_cpu_kernels");
 
-    // 1b. Isolated AVX2+FMA FP32 SGEMM & LSTM matvec kernels (runtime CPUID gated)
+    // 1b. Isolated AVX2+FMA FP32/FP16 kernels (runtime CPUID gated)
     cc::Build::new()
         .file("csrc/squidly_cpu_avx2.c")
         .include("csrc")
@@ -26,6 +27,17 @@ fn main() {
         .flag("-mfma")
         .flag_if_supported("-fno-math-errno")
         .compile("squidly_cpu_avx2");
+
+    // 1c. Isolated AVX-512F FP32/FP16 kernels (runtime CPUID gated, unaligned ZMM only)
+    cc::Build::new()
+        .file("csrc/squidly_cpu_avx512.c")
+        .include("csrc")
+        .opt_level(3)
+        .flag("-mavx512f")
+        .flag("-mavx512dq")
+        .flag("-mfma")
+        .flag_if_supported("-fno-math-errno")
+        .compile("squidly_cpu_avx512");
 
     // Zero external runtime deps on main binary: only libdl + libm
     println!("cargo:rustc-link-lib=dylib=dl");

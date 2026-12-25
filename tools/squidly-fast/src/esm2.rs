@@ -80,6 +80,8 @@ pub fn tokenize_esm2(seq: &str) -> Vec<i32> {
 
 extern "C" {
     pub fn squidly_cpu_init() -> c_int;
+    pub fn squidly_cpu_isa_level() -> c_int;
+    pub fn squidly_cpu_set_isa_override(mode: c_int);
     pub fn squidly_cpu_sgemm_nt(
         m: c_int,
         n: c_int,
@@ -103,6 +105,19 @@ extern "C" {
         c: *mut f32,
         ldc: c_int,
     );
+    pub fn squidly_cpu_gemm_f16_nt_rows(
+        m: c_int,
+        n_start: c_int,
+        n_end: c_int,
+        k: c_int,
+        a: *const f32,
+        lda: c_int,
+        b_f16: *const u16,
+        ldb: c_int,
+        c: *mut f32,
+        ldc: c_int,
+        bias: *const f32,
+    );
     pub fn squidly_cpu_matvec_add(
         r: c_int,
         k: c_int,
@@ -112,6 +127,8 @@ extern "C" {
         bias: *const f32,
         out: *mut f32,
     );
+    pub fn squidly_cpu_dot_f32(k: c_int, a: *const f32, b: *const f32) -> f32;
+    pub fn squidly_cpu_axpy_f32(k: c_int, alpha: f32, x: *const f32, y: *mut f32);
     pub fn squidly_cpu_f16_to_f32(src: *const u16, dst: *mut f32, n: usize);
     pub fn squidly_cpu_gelu_erf_inplace(x: *mut f32, n: usize);
 }
@@ -372,29 +389,113 @@ impl Drop for CudaEsm2Engine {
     }
 }
 
-/// Pure Rust + C CPU fallback for ESM2 (uses OpenBLAS if dlopen'd, else portable C SGEMM)
+/// Pure Rust + C CPU fallback for ESM2 (fused FP16 GEMM + SIMD attention + rayon parallelism)
+#[derive(Copy, Clone)]
+struct SyncMutPtr(*mut f32);
+unsafe impl Send for SyncMutPtr {}
+unsafe impl Sync for SyncMutPtr {}
+
+fn gemm_f16_nt_parallel(
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f32],
+    b_f16: &[u16],
+    c: &mut [f32],
+    bias: &[f32],
+) {
+    use rayon::prelude::*;
+    const N_CHUNK: usize = 64;
+    let n_chunks = n.div_ceil(N_CHUNK);
+    if rayon::current_num_threads() <= 1 || n_chunks <= 1 {
+        unsafe {
+            squidly_cpu_gemm_f16_nt_rows(
+                m as c_int,
+                0,
+                n as c_int,
+                k as c_int,
+                a.as_ptr(),
+                k as c_int,
+                b_f16.as_ptr(),
+                k as c_int,
+                c.as_mut_ptr(),
+                n as c_int,
+                bias.as_ptr(),
+            );
+        }
+        return;
+    }
+    let c_ptr = SyncMutPtr(c.as_mut_ptr());
+    (0..n_chunks).into_par_iter().for_each(|ci| {
+        let n_start = ci * N_CHUNK;
+        let n_end = (n_start + N_CHUNK).min(n);
+        let c_raw = c_ptr;
+        unsafe {
+            squidly_cpu_gemm_f16_nt_rows(
+                m as c_int,
+                n_start as c_int,
+                n_end as c_int,
+                k as c_int,
+                a.as_ptr(),
+                k as c_int,
+                b_f16.as_ptr(),
+                k as c_int,
+                c_raw.0,
+                n as c_int,
+                bias.as_ptr(),
+            );
+        }
+    });
+}
+
+fn gelu_erf_parallel(x: &mut [f32]) {
+    use rayon::prelude::*;
+    if rayon::current_num_threads() <= 1 || x.len() < 8192 {
+        unsafe { squidly_cpu_gelu_erf_inplace(x.as_mut_ptr(), x.len()) };
+        return;
+    }
+    let chunk = (x.len() / (rayon::current_num_threads() * 2)).max(4096);
+    x.par_chunks_mut(chunk).for_each(|slice| unsafe {
+        squidly_cpu_gelu_erf_inplace(slice.as_mut_ptr(), slice.len());
+    });
+}
+
+fn isa_label(lvl: c_int) -> &'static str {
+    match lvl {
+        2 => "AVX-512F",
+        1 => "AVX2+FMA",
+        _ => "scalar",
+    }
+}
+
 pub struct CpuEsm2Engine<'a> {
     weights: &'a Esm2Weights,
     has_openblas: bool,
+    isa: c_int,
 }
 
 impl<'a> CpuEsm2Engine<'a> {
     pub fn new(weights: &'a Esm2Weights) -> Self {
         let has_openblas = unsafe { squidly_cpu_init() != 0 };
-        Self { weights, has_openblas }
+        let isa = unsafe { squidly_cpu_isa_level() };
+        Self { weights, has_openblas, isa }
     }
 
     pub fn backend_desc(&self) -> String {
         if self.has_openblas {
-            "CPU (OpenBLAS dlopen FP32)".to_string()
+            format!("CPU ({} + OpenBLAS dlopen FP32)", isa_label(self.isa))
         } else {
-            "CPU (portable C FP32)".to_string()
+            format!("CPU ({} FP32/FP16)", isa_label(self.isa))
         }
     }
 
     pub fn encode_single(&self, token_ids: &[i32]) -> Vec<f32> {
+        self.encode_batch(&[token_ids])
+    }
+
+    pub fn encode_batch(&self, seq_tokens: &[&[i32]]) -> Vec<f32> {
+        use rayon::prelude::*;
         let cfg = &self.weights.cfg;
-        let t_len = token_ids.len();
         let d = cfg.d_model;
         let h = cfg.num_heads;
         let hd = cfg.head_dim;
@@ -403,33 +504,45 @@ impl<'a> CpuEsm2Engine<'a> {
         let eps = cfg.ln_eps;
         let q_scale = 1.0f32 / (hd as f32).sqrt();
 
-        let embed = self.weights.f32_slice(self.weights.embed_off, cfg.vocab_size * d);
-        let mask_cnt = token_ids.iter().filter(|&&id| id == 32).count();
-        let sc = if cfg.token_dropout && t_len > 0 {
-            (1.0f32 - 0.15 * 0.8) / (1.0f32 - (mask_cnt as f32 / t_len as f32))
-        } else {
-            1.0f32
-        };
+        let mut cu_seqlens = Vec::with_capacity(seq_tokens.len() + 1);
+        cu_seqlens.push(0usize);
+        let mut max_seq_len = 0usize;
+        for toks in seq_tokens {
+            max_seq_len = max_seq_len.max(toks.len());
+            cu_seqlens.push(cu_seqlens.last().copied().unwrap() + toks.len());
+        }
+        let t_total = *cu_seqlens.last().unwrap();
 
-        let mut x = vec![0.0f32; t_len * d];
-        for (t, &id) in token_ids.iter().enumerate() {
-            if cfg.token_dropout && id == 32 {
-                continue;
-            }
-            let src = &embed[(id as usize) * d..(id as usize + 1) * d];
-            let dst = &mut x[t * d..(t + 1) * d];
-            for j in 0..d {
-                dst[j] = src[j] * sc;
+        let embed = self.weights.f32_slice(self.weights.embed_off, cfg.vocab_size * d);
+        let mut x = vec![0.0f32; t_total * d];
+        for (si, toks) in seq_tokens.iter().enumerate() {
+            let s0 = cu_seqlens[si];
+            let s_len = toks.len();
+            let mask_cnt = toks.iter().filter(|&&id| id == 32).count();
+            let sc = if cfg.token_dropout && s_len > 0 {
+                (1.0f32 - 0.15 * 0.8) / (1.0f32 - (mask_cnt as f32 / s_len as f32))
+            } else {
+                1.0f32
+            };
+            for (t, &id) in toks.iter().enumerate() {
+                if cfg.token_dropout && id == 32 {
+                    continue;
+                }
+                let src = &embed[(id as usize) * d..(id as usize + 1) * d];
+                let dst = &mut x[(s0 + t) * d..(s0 + t + 1) * d];
+                for j in 0..d {
+                    dst[j] = src[j] * sc;
+                }
             }
         }
 
-        // Precompute RoPE tables for this sequence length
-        let mut rope_cos = vec![0.0f32; t_len * half_d];
-        let mut rope_sin = vec![0.0f32; t_len * half_d];
+        // Precompute RoPE tables once up to max_seq_len
+        let mut rope_cos = vec![0.0f32; max_seq_len * half_d];
+        let mut rope_sin = vec![0.0f32; max_seq_len * half_d];
         let inv_freq: Vec<f64> = (0..half_d)
             .map(|i| 1.0 / 10000.0f64.powf((2 * i) as f64 / hd as f64))
             .collect();
-        for pos in 0..t_len {
+        for pos in 0..max_seq_len {
             for i in 0..half_d {
                 let ang = pos as f64 * inv_freq[i];
                 rope_cos[pos * half_d + i] = ang.cos() as f32;
@@ -437,133 +550,194 @@ impl<'a> CpuEsm2Engine<'a> {
             }
         }
 
-        let mut norm = vec![0.0f32; t_len * d];
-        let mut qkv = vec![0.0f32; t_len * 3 * d];
-        let mut attn_out = vec![0.0f32; t_len * d];
-        let mut delta = vec![0.0f32; t_len * d];
-        let mut ffn = vec![0.0f32; t_len * d_ff];
-        let mut w_buf = vec![0.0f32; (3 * d * d).max(d_ff * d)];
+        let mut norm = vec![0.0f32; t_total * d];
+        let mut qkv = vec![0.0f32; t_total * 3 * d];
+        let mut attn_out = vec![0.0f32; t_total * d];
+        let mut delta = vec![0.0f32; t_total * d];
+        let mut ffn = vec![0.0f32; t_total * d_ff];
+        let mut w_buf = if cfg.weight_dtype == 1 {
+            Vec::new()
+        } else {
+            vec![0.0f32; (3 * d * d).max(d_ff * d)]
+        };
 
         let layernorm = |src: &[f32], w: &[f32], b: &[f32], dst: &mut [f32]| {
-            for t in 0..t_len {
-                let row = &src[t * d..(t + 1) * d];
-                let out = &mut dst[t * d..(t + 1) * d];
-                let mean = row.iter().copied().sum::<f32>() / d as f32;
-                let var = row.iter().map(|&v| { let diff = v - mean; diff * diff }).sum::<f32>() / d as f32;
-                let inv_std = 1.0f32 / (var + eps).sqrt();
-                for j in 0..d {
-                    out[j] = (row[j] - mean) * inv_std * w[j] + b[j];
+            if rayon::current_num_threads() <= 1 || t_total < 8 {
+                for t in 0..t_total {
+                    let row = &src[t * d..(t + 1) * d];
+                    let out = &mut dst[t * d..(t + 1) * d];
+                    let mean = row.iter().copied().sum::<f32>() / d as f32;
+                    let var = row.iter().map(|&v| { let diff = v - mean; diff * diff }).sum::<f32>() / d as f32;
+                    let inv_std = 1.0f32 / (var + eps).sqrt();
+                    for j in 0..d {
+                        out[j] = (row[j] - mean) * inv_std * w[j] + b[j];
+                    }
+                }
+            } else {
+                dst.par_chunks_mut(d).enumerate().for_each(|(t, out)| {
+                    let row = &src[t * d..(t + 1) * d];
+                    let mean = row.iter().copied().sum::<f32>() / d as f32;
+                    let var = row.iter().map(|&v| { let diff = v - mean; diff * diff }).sum::<f32>() / d as f32;
+                    let inv_std = 1.0f32 / (var + eps).sqrt();
+                    for j in 0..d {
+                        out[j] = (row[j] - mean) * inv_std * w[j] + b[j];
+                    }
+                });
+            }
+        };
+
+        let linear_nt_bias = |m: usize, n: usize, k: usize, a: &[f32], w_off: usize, bias: &[f32], c: &mut [f32], w_buf: &mut [f32]| {
+            if cfg.weight_dtype == 1 {
+                let b_f16 = self.weights.u16_slice(w_off, n * k);
+                gemm_f16_nt_parallel(m, n, k, a, b_f16, c, bias);
+            } else {
+                let src = self.weights.f32_slice(w_off, n * k);
+                w_buf[..n * k].copy_from_slice(src);
+                unsafe {
+                    squidly_cpu_sgemm_nt(
+                        m as c_int, n as c_int, k as c_int,
+                        a.as_ptr(), k as c_int,
+                        w_buf.as_ptr(), k as c_int,
+                        c.as_mut_ptr(), n as c_int,
+                    );
+                }
+                for t in 0..m {
+                    let row = &mut c[t * n..(t + 1) * n];
+                    for j in 0..n {
+                        row[j] += bias[j];
+                    }
                 }
             }
         };
 
-        let load_w = |off: usize, n_elems: usize, buf: &mut [f32]| {
-            if cfg.weight_dtype == 1 {
-                let src = self.weights.u16_slice(off, n_elems);
-                unsafe { squidly_cpu_f16_to_f32(src.as_ptr(), buf.as_mut_ptr(), n_elems) };
-            } else {
-                let src = self.weights.f32_slice(off, n_elems);
-                buf[..n_elems].copy_from_slice(src);
-            }
-        };
+        let n_seqs = seq_tokens.len();
+        let n_tasks = n_seqs * h;
+        let use_par_attn = rayon::current_num_threads() > 1 && n_tasks > 1;
+        let mut seq_scores = if use_par_attn { Vec::new() } else { vec![0.0f32; max_seq_len] };
 
         for lw in &self.weights.layers {
             let attn_ln_w = self.weights.f32_slice(lw.attn_ln_w, d);
             let attn_ln_b = self.weights.f32_slice(lw.attn_ln_b, d);
             layernorm(&x, attn_ln_w, attn_ln_b, &mut norm);
 
-            // QKV GEMM
-            load_w(lw.qkv_w, 3 * d * d, &mut w_buf);
-            unsafe {
-                squidly_cpu_sgemm_nt(
-                    t_len as c_int, (3 * d) as c_int, d as c_int,
-                    norm.as_ptr(), d as c_int,
-                    w_buf.as_ptr(), d as c_int,
-                    qkv.as_mut_ptr(), (3 * d) as c_int,
-                );
-            }
-
-            // Bias + Q scale + RoPE
+            // QKV GEMM + bias fused (no w_buf when FP16)
             let qkv_b = self.weights.f32_slice(lw.qkv_b, 3 * d);
-            for t in 0..t_len {
-                let row = &mut qkv[t * 3 * d..(t + 1) * 3 * d];
-                let c_row = &rope_cos[t * half_d..(t + 1) * half_d];
-                let s_row = &rope_sin[t * half_d..(t + 1) * half_d];
-                for hi in 0..h {
-                    for di in 0..half_d {
-                        let i0 = hi * hd + di;
-                        let i1 = i0 + half_d;
-                        let cv = c_row[di];
-                        let sv = s_row[di];
+            linear_nt_bias(t_total, 3 * d, d, &norm, lw.qkv_w, qkv_b, &mut qkv, &mut w_buf);
 
-                        let q0 = (row[i0] + qkv_b[i0]) * q_scale;
-                        let q1 = (row[i1] + qkv_b[i1]) * q_scale;
-                        row[i0] = q0 * cv - q1 * sv;
-                        row[i1] = q1 * cv + q0 * sv;
+            // Q scale + RoPE per sequence
+            for si in 0..n_seqs {
+                let s0 = cu_seqlens[si];
+                let s_len = cu_seqlens[si + 1] - s0;
+                for pos in 0..s_len {
+                    let row = &mut qkv[(s0 + pos) * 3 * d..(s0 + pos + 1) * 3 * d];
+                    let c_row = &rope_cos[pos * half_d..(pos + 1) * half_d];
+                    let s_row = &rope_sin[pos * half_d..(pos + 1) * half_d];
+                    for hi in 0..h {
+                        for di in 0..half_d {
+                            let i0 = hi * hd + di;
+                            let i1 = i0 + half_d;
+                            let cv = c_row[di];
+                            let sv = s_row[di];
 
-                        let k0 = row[d + i0] + qkv_b[d + i0];
-                        let k1 = row[d + i1] + qkv_b[d + i1];
-                        row[d + i0] = k0 * cv - k1 * sv;
-                        row[d + i1] = k1 * cv + k0 * sv;
+                            let q0 = row[i0] * q_scale;
+                            let q1 = row[i1] * q_scale;
+                            row[i0] = q0 * cv - q1 * sv;
+                            row[i1] = q1 * cv + q0 * sv;
 
-                        row[2 * d + i0] += qkv_b[2 * d + i0];
-                        row[2 * d + i1] += qkv_b[2 * d + i1];
-                    }
-                }
-            }
-
-            // Multi-head attention
-            let mut scores = vec![0.0f32; t_len];
-            for hi in 0..h {
-                let h_off = hi * hd;
-                for qi in 0..t_len {
-                    let q_vec = &qkv[qi * 3 * d + h_off..qi * 3 * d + h_off + hd];
-                    let mut max_s = f32::NEG_INFINITY;
-                    for ki in 0..t_len {
-                        let k_vec = &qkv[ki * 3 * d + d + h_off..ki * 3 * d + d + h_off + hd];
-                        let mut dot = 0.0f32;
-                        for di in 0..hd {
-                            dot += q_vec[di] * k_vec[di];
-                        }
-                        scores[ki] = dot;
-                        if dot > max_s {
-                            max_s = dot;
-                        }
-                    }
-                    let mut sum_e = 0.0f32;
-                    for ki in 0..t_len {
-                        let e = (scores[ki] - max_s).exp();
-                        scores[ki] = e;
-                        sum_e += e;
-                    }
-                    let inv_sum = 1.0f32 / sum_e;
-                    let o_vec = &mut attn_out[qi * d + h_off..qi * d + h_off + hd];
-                    o_vec.fill(0.0);
-                    for ki in 0..t_len {
-                        let p = scores[ki] * inv_sum;
-                        let v_vec = &qkv[ki * 3 * d + 2 * d + h_off..ki * 3 * d + 2 * d + h_off + hd];
-                        for di in 0..hd {
-                            o_vec[di] += p * v_vec[di];
+                            let k0 = row[d + i0];
+                            let k1 = row[d + i1];
+                            row[d + i0] = k0 * cv - k1 * sv;
+                            row[d + i1] = k1 * cv + k0 * sv;
                         }
                     }
                 }
             }
 
-            // O projection + residual
-            load_w(lw.o_w, d * d, &mut w_buf);
-            unsafe {
-                squidly_cpu_sgemm_nt(
-                    t_len as c_int, d as c_int, d as c_int,
-                    attn_out.as_ptr(), d as c_int,
-                    w_buf.as_ptr(), d as c_int,
-                    delta.as_mut_ptr(), d as c_int,
-                );
+            // Multi-head attention (per sequence, SIMD dot + axpy)
+            if use_par_attn {
+                let attn_ptr = SyncMutPtr(attn_out.as_mut_ptr());
+                let qkv_ref = &qkv;
+                let cu_ref = &cu_seqlens;
+                (0..n_tasks).into_par_iter().for_each(|task| {
+                    let si = task / h;
+                    let hi = task % h;
+                    let s0 = cu_ref[si];
+                    let s_len = cu_ref[si + 1] - s0;
+                    let h_off = hi * hd;
+                    let mut scores = vec![0.0f32; s_len];
+                    let o_base = attn_ptr;
+                    for qi in 0..s_len {
+                        let q_ptr = unsafe { qkv_ref.as_ptr().add((s0 + qi) * 3 * d + h_off) };
+                        let mut max_s = f32::NEG_INFINITY;
+                        for (ki, score) in scores.iter_mut().enumerate().take(s_len) {
+                            let k_ptr = unsafe { qkv_ref.as_ptr().add((s0 + ki) * 3 * d + d + h_off) };
+                            let dot = unsafe { squidly_cpu_dot_f32(hd as c_int, q_ptr, k_ptr) };
+                            *score = dot;
+                            if dot > max_s {
+                                max_s = dot;
+                            }
+                        }
+                        let mut sum_e = 0.0f32;
+                        for score in scores.iter_mut().take(s_len) {
+                            let e = (*score - max_s).exp();
+                            *score = e;
+                            sum_e += e;
+                        }
+                        let inv_sum = 1.0f32 / sum_e;
+                        let o_ptr = unsafe { o_base.0.add((s0 + qi) * d + h_off) };
+                        unsafe {
+                            let o_slice = std::slice::from_raw_parts_mut(o_ptr, hd);
+                            o_slice.fill(0.0);
+                            for (ki, &score) in scores.iter().enumerate().take(s_len) {
+                                let p = score * inv_sum;
+                                let v_ptr = qkv_ref.as_ptr().add((s0 + ki) * 3 * d + 2 * d + h_off);
+                                squidly_cpu_axpy_f32(hd as c_int, p, v_ptr, o_ptr);
+                            }
+                        }
+                    }
+                });
+            } else {
+                for si in 0..n_seqs {
+                    let s0 = cu_seqlens[si];
+                    let s_len = cu_seqlens[si + 1] - s0;
+                    for hi in 0..h {
+                        let h_off = hi * hd;
+                        for qi in 0..s_len {
+                            let q_ptr = unsafe { qkv.as_ptr().add((s0 + qi) * 3 * d + h_off) };
+                            let mut max_s = f32::NEG_INFINITY;
+                            for (ki, score) in seq_scores.iter_mut().enumerate().take(s_len) {
+                                let k_ptr = unsafe { qkv.as_ptr().add((s0 + ki) * 3 * d + d + h_off) };
+                                let dot = unsafe { squidly_cpu_dot_f32(hd as c_int, q_ptr, k_ptr) };
+                                *score = dot;
+                                if dot > max_s {
+                                    max_s = dot;
+                                }
+                            }
+                            let mut sum_e = 0.0f32;
+                            for score in seq_scores.iter_mut().take(s_len) {
+                                let e = (*score - max_s).exp();
+                                *score = e;
+                                sum_e += e;
+                            }
+                            let inv_sum = 1.0f32 / sum_e;
+                            let o_slice = &mut attn_out[(s0 + qi) * d + h_off..(s0 + qi) * d + h_off + hd];
+                            o_slice.fill(0.0);
+                            let o_ptr = o_slice.as_mut_ptr();
+                            for (ki, &score) in seq_scores.iter().enumerate().take(s_len) {
+                                let p = score * inv_sum;
+                                let v_ptr = unsafe { qkv.as_ptr().add((s0 + ki) * 3 * d + 2 * d + h_off) };
+                                unsafe { squidly_cpu_axpy_f32(hd as c_int, p, v_ptr, o_ptr) };
+                            }
+                        }
+                    }
+                }
             }
+
+            // O projection + bias + residual
             let o_b = self.weights.f32_slice(lw.o_b, d);
-            for t in 0..t_len {
-                for j in 0..d {
-                    x[t * d + j] += delta[t * d + j] + o_b[j];
-                }
+            linear_nt_bias(t_total, d, d, &attn_out, lw.o_w, o_b, &mut delta, &mut w_buf);
+            for i in 0..x.len() {
+                x[i] += delta[i];
             }
 
             // FFN LayerNorm
@@ -572,39 +746,15 @@ impl<'a> CpuEsm2Engine<'a> {
             layernorm(&x, ffn_ln_w, ffn_ln_b, &mut norm);
 
             // FC1 + bias + exact erf GELU
-            load_w(lw.fc1_w, d_ff * d, &mut w_buf);
-            unsafe {
-                squidly_cpu_sgemm_nt(
-                    t_len as c_int, d_ff as c_int, d as c_int,
-                    norm.as_ptr(), d as c_int,
-                    w_buf.as_ptr(), d as c_int,
-                    ffn.as_mut_ptr(), d_ff as c_int,
-                );
-            }
             let fc1_b = self.weights.f32_slice(lw.fc1_b, d_ff);
-            for t in 0..t_len {
-                let row = &mut ffn[t * d_ff..(t + 1) * d_ff];
-                for j in 0..d_ff {
-                    row[j] += fc1_b[j];
-                }
-            }
-            unsafe { squidly_cpu_gelu_erf_inplace(ffn.as_mut_ptr(), t_len * d_ff) };
+            linear_nt_bias(t_total, d_ff, d, &norm, lw.fc1_w, fc1_b, &mut ffn, &mut w_buf);
+            gelu_erf_parallel(&mut ffn);
 
             // FC2 + bias + residual
-            load_w(lw.fc2_w, d * d_ff, &mut w_buf);
-            unsafe {
-                squidly_cpu_sgemm_nt(
-                    t_len as c_int, d as c_int, d_ff as c_int,
-                    ffn.as_ptr(), d_ff as c_int,
-                    w_buf.as_ptr(), d_ff as c_int,
-                    delta.as_mut_ptr(), d as c_int,
-                );
-            }
             let fc2_b = self.weights.f32_slice(lw.fc2_b, d);
-            for t in 0..t_len {
-                for j in 0..d {
-                    x[t * d + j] += delta[t * d + j] + fc2_b[j];
-                }
+            linear_nt_bias(t_total, d, d_ff, &ffn, lw.fc2_w, fc2_b, &mut delta, &mut w_buf);
+            for i in 0..x.len() {
+                x[i] += delta[i];
             }
         }
 
@@ -679,11 +829,20 @@ impl<'a> Esm2Engine<'a> {
 
         match self {
             Self::Cpu(cpu) => {
+                if tokenized.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let refs: Vec<&[i32]> = tokenized.iter().map(|v| v.as_slice()).collect();
+                let full = cpu.encode_batch(&refs);
                 let mut results = Vec::with_capacity(seqs.len());
+                let mut offset = 0usize;
                 for toks in &tokenized {
-                    let full = cpu.encode_single(toks);
-                    let res_len = toks.len().saturating_sub(2);
-                    results.push(full[d..(res_len + 1) * d].to_vec());
+                    let tlen = toks.len();
+                    let res_len = tlen.saturating_sub(2);
+                    let start = (offset + 1) * d;
+                    let end = (offset + 1 + res_len) * d;
+                    results.push(full[start..end].to_vec());
+                    offset += tlen;
                 }
                 Ok(results)
             }
