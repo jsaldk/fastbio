@@ -43,6 +43,11 @@ impl PartTable {
         }
     }
 
+    #[inline]
+    fn is_empty_alloc(&self) -> bool {
+        self.keys.is_empty()
+    }
+
     fn ensure_init(&mut self, min_cap: usize) {
         if !self.keys.is_empty() {
             return;
@@ -56,7 +61,7 @@ impl PartTable {
 
     #[inline(always)]
     fn hash_slot(&self, key: u64) -> usize {
-        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> self.shift) as usize & self.mask
+        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> self.shift) as usize
     }
 
     #[cold]
@@ -70,8 +75,7 @@ impl PartTable {
         for i in 0..self.keys.len() {
             let k = unsafe { *self.keys.get_unchecked(i) };
             if k != EMPTY_KEY {
-                let mut slot =
-                    (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> new_shift) as usize & new_mask;
+                let mut slot = (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> new_shift) as usize;
                 while unsafe { *new_keys.get_unchecked(slot) } != EMPTY_KEY {
                     slot = (slot + 1) & new_mask;
                 }
@@ -441,7 +445,7 @@ fn flush_wave_into_tables(
                         continue;
                     }
                     let mut tbl = tables[p].lock().unwrap();
-                    if !only_existing && tbl.keys.is_empty() {
+                    if !only_existing && tbl.is_empty_alloc() {
                         let init = (incoming / 2).clamp(1024, 1 << 18);
                         tbl.ensure_init(init);
                     }
@@ -653,7 +657,7 @@ fn run_count_cpu_partitioned(
         .map(|_| (0..NUM_PARTS).map(|_| Vec::new()).collect())
         .collect();
 
-    // Wave size: ~64 MiB raw input per wave (~32–64M k-mers = ~256–512 MiB peak staging)
+    // Wave size: ~64 MiB raw input per wave (~32-64M k-mers; fewer wave barriers & better flush batching)
     let wave_bytes: usize = 64 * 1024 * 1024;
 
     for src in sources {
@@ -683,7 +687,7 @@ fn run_count_cpu_partitioned(
                             let fmt_copy = *fmt;
                             handles.push(s.spawn(move || {
                                 let mut state = JfKmerState::default();
-                                let mut tmp = Vec::with_capacity(65536);
+                                let mut tmp = Vec::with_capacity(16384);
                                 loop {
                                     let ci = next_ref.fetch_add(1, Ordering::Relaxed);
                                     if ci >= chunks_ref.len() {

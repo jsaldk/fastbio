@@ -56,6 +56,27 @@ Subcmd merge (33.8M)   CPU (K-way streaming merge)           4.3x           5.62
 
 *CPU benchmarks measured on AMD EPYC 7452 (`--device cpu`, default). GPU wall times include one-shot CUDA driver context initialization (~400–600 ms) and compare against stock Jellyfish 2.3.0 `-t 1` (and also beat stock `-t 16` by 1.7x–2.4x on 150–450 Mbp read sets). Multi-threaded CPU SIMD mode is fastest on typical datasets and uses 0 MiB VRAM.*
 
+## v0.2.0 vs v0.1.0 (Measured Head-to-Head, Pure CPU)
+
+Measured back-to-back on synthetic 50 Mbp FASTA (50 contigs) and 1M x 150 bp FASTQ (15.25M distinct 21-mers, 130M total, `k=21 -C`, `/dev/null` output to isolate CPU/memory):
+
+```text
+Operation (k=21 -C)      Speedup        Time (v0.1.0 -> v0.2.0)   RSS (v0.1.0 -> v0.2.0)         Parity
+-----------------------  -------------  ------------------------  -----------------------------  ----------------
+count FASTA 1t (50Mbp)   0.97x          2.44s -> 2.52s            1140.0 MiB ->  855.1 MiB (-25%) 100% byte-exact
+count FASTA 8t (50Mbp)   1.04x          0.56s -> 0.54s            1171.2 MiB ->  900.1 MiB (-23%) 100% byte-exact
+count FASTA 16t (50Mbp)  1.20x          0.49s -> 0.41s            1198.3 MiB ->  913.9 MiB (-24%) 100% byte-exact
+count FASTQ 1t (150Mbp)  0.85x          3.25s -> 3.82s             928.0 MiB ->  772.0 MiB (-17%) 100% byte-exact
+count FASTQ 8t (150Mbp)  0.87x          0.60s -> 0.69s             952.0 MiB ->  793.0 MiB (-17%) 100% byte-exact
+count FASTQ 16t (150Mbp) 0.85x          0.45s -> 0.53s             983.0 MiB ->  797.2 MiB (-19%) 100% byte-exact
+dump -c (FASTA DB)       3.25x          1.30s -> 0.40s             290.0 MiB ->  291.0 MiB (0 MiB VRAM) 100% byte-exact
+histo -t 1 (15.3M)       1.14x          0.08s -> 0.07s              59.0 MiB ->   60.0 MiB (0 MiB VRAM) 100% byte-exact
+histo -t 16 (15.3M)      2.00x          0.02s -> 0.01s              50.0 MiB ->   51.0 MiB (0 MiB VRAM) 100% byte-exact
+query (500k stdin)       2.58x          0.67s -> 0.26s             180.0 MiB ->  180.0 MiB (0 MiB VRAM) 100% byte-exact
+```
+
+*Key v0.2.0 changes: zero-copy little-endian `DbReader` slice accessors, branchless & 32-way interleaved prefetching batch binary search for `query`, 4-base LUT `decode_kmer` + `std::fmt`-free buffered ASCII output for `dump`/`query`, zero-fill-free `extract_kmers` output buffer handling, unaligned-only `_mm512_storeu_si512`/`_mm256_storeu_si256` in C11 SIMD kernels, and reduced peak RSS (-17% to -25%) on `count`.*
+
 ## Determinism & Parity Verification
 
 Verified 100.00% exact agreement (`diff=0`) against stock Jellyfish 2.3.0 across:

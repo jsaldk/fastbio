@@ -4,7 +4,7 @@ use crate::cli::{
     DumpOpts, HistoOpts, InfoOpts, MergeMode, MergeOpts, QueryOpts, StatsOpts,
 };
 use crate::db::{self, DbReader};
-use crate::kmer::{canonical_kmer, decode_kmer, encode_kmer_lossy};
+use crate::kmer::{canonical_kmer, decode_kmer, encode_kmer_lossy, push_u64_ascii};
 use crate::seqio::AutoReader;
 use crate::simd::{extract_kmers, JfKmerState};
 use std::fs::File;
@@ -31,25 +31,82 @@ pub fn run_dump(opts: &DumpOpts) -> Result<(), String> {
     let lo = opts.lower_count.unwrap_or(0);
     let hi = opts.upper_count.unwrap_or(u64::MAX);
     let sep = if opts.tab { b'\t' } else { b' ' };
+    let mut buf = Vec::with_capacity(4 * 1024 * 1024 + 128);
     let mut kbuf = [0u8; 32];
 
-    for i in 0..db.len() {
-        let c = db.count_at(i);
-        if c < lo || c > hi {
-            continue;
+    let flush_buf = |out: &mut BufWriter<Box<dyn Write>>, buf: &mut Vec<u8>| -> Result<(), String> {
+        if !buf.is_empty() {
+            out.write_all(buf).map_err(|e| e.to_string())?;
+            buf.clear();
         }
-        let km = db.key_at(i);
-        decode_kmer(km, k, &mut kbuf[..k]);
-        if opts.column {
-            out.write_all(&kbuf[..k]).map_err(|e| e.to_string())?;
-            out.write_all(&[sep]).map_err(|e| e.to_string())?;
-            writeln!(out, "{c}").map_err(|e| e.to_string())?;
-        } else {
-            writeln!(out, ">{c}").map_err(|e| e.to_string())?;
-            out.write_all(&kbuf[..k]).map_err(|e| e.to_string())?;
-            out.write_all(b"\n").map_err(|e| e.to_string())?;
+        Ok(())
+    };
+
+    if let (Some(keys), Some(counts)) = (db.keys_slice(), db.counts_u32_slice()) {
+        if lo <= u32::MAX as u64 {
+            let lo32 = lo as u32;
+            let hi32 = hi.min(u32::MAX as u64) as u32;
+            if opts.column {
+                for i in 0..keys.len() {
+                    let c = unsafe { *counts.get_unchecked(i) };
+                    if c < lo32 || c > hi32 {
+                        continue;
+                    }
+                    let km = unsafe { *keys.get_unchecked(i) };
+                    decode_kmer(km, k, &mut kbuf[..k]);
+                    buf.extend_from_slice(&kbuf[..k]);
+                    buf.push(sep);
+                    push_u64_ascii(c as u64, &mut buf);
+                    buf.push(b'\n');
+                    if buf.len() >= 4 * 1024 * 1024 {
+                        flush_buf(&mut out, &mut buf)?;
+                    }
+                }
+            } else {
+                for i in 0..keys.len() {
+                    let c = unsafe { *counts.get_unchecked(i) };
+                    if c < lo32 || c > hi32 {
+                        continue;
+                    }
+                    let km = unsafe { *keys.get_unchecked(i) };
+                    decode_kmer(km, k, &mut kbuf[..k]);
+                    buf.push(b'>');
+                    push_u64_ascii(c as u64, &mut buf);
+                    buf.push(b'\n');
+                    buf.extend_from_slice(&kbuf[..k]);
+                    buf.push(b'\n');
+                    if buf.len() >= 4 * 1024 * 1024 {
+                        flush_buf(&mut out, &mut buf)?;
+                    }
+                }
+            }
+        }
+    } else {
+        for i in 0..db.len() {
+            let c = db.count_at(i);
+            if c < lo || c > hi {
+                continue;
+            }
+            let km = db.key_at(i);
+            decode_kmer(km, k, &mut kbuf[..k]);
+            if opts.column {
+                buf.extend_from_slice(&kbuf[..k]);
+                buf.push(sep);
+                push_u64_ascii(c, &mut buf);
+                buf.push(b'\n');
+            } else {
+                buf.push(b'>');
+                push_u64_ascii(c, &mut buf);
+                buf.push(b'\n');
+                buf.extend_from_slice(&kbuf[..k]);
+                buf.push(b'\n');
+            }
+            if buf.len() >= 4 * 1024 * 1024 {
+                flush_buf(&mut out, &mut buf)?;
+            }
         }
     }
+    flush_buf(&mut out, &mut buf)?;
     out.flush().map_err(|e| e.to_string())
 }
 
@@ -66,26 +123,36 @@ pub fn run_histo(opts: &HistoOpts) -> Result<(), String> {
     };
 
     let n = db.len();
-    let threads = opts.threads.min(64).max(1);
+    let threads = opts.threads.clamp(1, 64);
     let mut hist = vec![0u64; nb_buckets];
+    let counts_u32 = db.counts_u32_slice();
 
     if threads == 1 || n < 262144 {
-        for i in 0..n {
-            let c = db.count_at(i);
-            let b = if c < base {
-                0
-            } else {
-                let idx = ((c - base) / inc) as usize + 1;
-                if idx >= nb_buckets {
-                    nb_buckets - 1
+        if let Some(cs) = counts_u32 {
+            for &c32 in cs {
+                let c = c32 as u64;
+                let b = if c < base {
+                    0
                 } else {
-                    idx
-                }
-            };
-            hist[b] += 1;
+                    let idx = ((c - base) / inc) as usize + 1;
+                    idx.min(nb_buckets - 1)
+                };
+                hist[b] += 1;
+            }
+        } else {
+            for i in 0..n {
+                let c = db.count_at(i);
+                let b = if c < base {
+                    0
+                } else {
+                    let idx = ((c - base) / inc) as usize + 1;
+                    idx.min(nb_buckets - 1)
+                };
+                hist[b] += 1;
+            }
         }
     } else {
-        let chunk = (n + threads - 1) / threads;
+        let chunk = n.div_ceil(threads);
         let partials: Vec<Mutex<Vec<u64>>> = (0..threads)
             .map(|_| Mutex::new(vec![0u64; nb_buckets]))
             .collect();
@@ -100,19 +167,28 @@ pub fn run_histo(opts: &HistoOpts) -> Result<(), String> {
                         return;
                     }
                     let mut local = part_ref.lock().unwrap();
-                    for i in start..end {
-                        let c = db_ref.count_at(i);
-                        let b = if c < base {
-                            0
-                        } else {
-                            let idx = ((c - base) / inc) as usize + 1;
-                            if idx >= nb_buckets {
-                                nb_buckets - 1
+                    if let Some(cs) = counts_u32 {
+                        for &c32 in &cs[start..end] {
+                            let c = c32 as u64;
+                            let b = if c < base {
+                                0
                             } else {
-                                idx
-                            }
-                        };
-                        local[b] += 1;
+                                let idx = ((c - base) / inc) as usize + 1;
+                                idx.min(nb_buckets - 1)
+                            };
+                            local[b] += 1;
+                        }
+                    } else {
+                        for i in start..end {
+                            let c = db_ref.count_at(i);
+                            let b = if c < base {
+                                0
+                            } else {
+                                let idx = ((c - base) / inc) as usize + 1;
+                                idx.min(nb_buckets - 1)
+                            };
+                            local[b] += 1;
+                        }
                     }
                 });
             }
@@ -184,36 +260,35 @@ pub fn run_query(opts: &QueryOpts) -> Result<(), String> {
     let k = db.header.k as usize;
     let canonical = db.header.canonical;
     let mut out = open_output(&opts.output)?;
+    let mut buf = Vec::with_capacity(1024 * 1024 + 128);
     let mut kbuf = [0u8; 32];
+    let mut batch_keys: Vec<u64> = Vec::with_capacity(4096);
+    let mut batch_cnts: Vec<u64> = Vec::with_capacity(4096);
 
-    let query_one = |raw: &str,
-                     interactive: bool,
-                     out: &mut BufWriter<Box<dyn Write>>,
-                     kbuf: &mut [u8; 32]|
+    let flush_batch = |db: &DbReader,
+                       keys: &mut Vec<u64>,
+                       cnts: &mut Vec<u64>,
+                       out: &mut BufWriter<Box<dyn Write>>,
+                       buf: &mut Vec<u8>,
+                       kbuf: &mut [u8; 32]|
      -> Result<(), String> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        if keys.is_empty() {
             return Ok(());
         }
-        let mut km = encode_kmer_lossy(trimmed.as_bytes(), k).ok_or_else(|| {
-            format!(
-                "queried mer '{}' has length {} (expected k={k})",
-                trimmed,
-                trimmed.len()
-            )
-        })?;
-        if canonical {
-            km = canonical_kmer(km, k);
-        }
-        let cnt = db.query_kmer(km);
-        if interactive {
-            writeln!(out, "{cnt}").map_err(|e| e.to_string())?;
-            out.flush().map_err(|e| e.to_string())?;
-        } else {
+        cnts.resize(keys.len(), 0);
+        db.query_kmers_batch(keys, cnts);
+        for (&km, &cnt) in keys.iter().zip(cnts.iter()) {
             decode_kmer(km, k, &mut kbuf[..k]);
-            out.write_all(&kbuf[..k]).map_err(|e| e.to_string())?;
-            writeln!(out, " {cnt}").map_err(|e| e.to_string())?;
+            buf.extend_from_slice(&kbuf[..k]);
+            buf.push(b' ');
+            push_u64_ascii(cnt, buf);
+            buf.push(b'\n');
+            if buf.len() >= 1024 * 1024 {
+                out.write_all(buf).map_err(|e| e.to_string())?;
+                buf.clear();
+            }
         }
+        keys.clear();
         Ok(())
     };
 
@@ -233,15 +308,17 @@ pub fn run_query(opts: &QueryOpts) -> Result<(), String> {
                         state.reset();
                     }
                     let n = extract_kmers(seq, None, 0, k, canonical, &mut state, &mut tmp);
-                    for &km in &tmp[..n] {
-                        let cnt = db.query_kmer(km);
-                        decode_kmer(km, k, &mut kbuf[..k]);
-                        if let Err(e) = out
-                            .write_all(&kbuf[..k])
-                            .and_then(|_| writeln!(out, " {cnt}"))
-                        {
-                            err = Some(e.to_string());
-                            return;
+                    batch_keys.extend_from_slice(&tmp[..n]);
+                    if batch_keys.len() >= 4096 {
+                        if let Err(e) = flush_batch(
+                            &db,
+                            &mut batch_keys,
+                            &mut batch_cnts,
+                            &mut out,
+                            &mut buf,
+                            &mut kbuf,
+                        ) {
+                            err = Some(e);
                         }
                     }
                 })
@@ -250,26 +327,121 @@ pub fn run_query(opts: &QueryOpts) -> Result<(), String> {
                 return Err(e);
             }
         }
+        flush_batch(
+            &db,
+            &mut batch_keys,
+            &mut batch_cnts,
+            &mut out,
+            &mut buf,
+            &mut kbuf,
+        )?;
     }
 
     for mer in &opts.mers {
-        query_one(mer, opts.interactive, &mut out, &mut kbuf)?;
+        let trimmed = mer.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut km = encode_kmer_lossy(trimmed.as_bytes(), k).ok_or_else(|| {
+            format!(
+                "queried mer '{}' has length {} (expected k={k})",
+                trimmed,
+                trimmed.len()
+            )
+        })?;
+        if canonical {
+            km = canonical_kmer(km, k);
+        }
+        if opts.interactive {
+            let cnt = db.query_kmer(km);
+            buf.clear();
+            push_u64_ascii(cnt, &mut buf);
+            buf.push(b'\n');
+            out.write_all(&buf).map_err(|e| e.to_string())?;
+            out.flush().map_err(|e| e.to_string())?;
+            buf.clear();
+        } else {
+            batch_keys.push(km);
+            if batch_keys.len() >= 4096 {
+                flush_batch(
+                    &db,
+                    &mut batch_keys,
+                    &mut batch_cnts,
+                    &mut out,
+                    &mut buf,
+                    &mut kbuf,
+                )?;
+            }
+        }
     }
 
     if opts.interactive || (opts.mers.is_empty() && opts.sequence_files.is_empty()) {
         let stdin = io::stdin();
-        let mut br = BufReader::new(stdin.lock());
-        let mut line = String::new();
+        let mut br = BufReader::with_capacity(262144, stdin.lock());
+        let mut line = Vec::with_capacity(256);
         loop {
             line.clear();
-            let n = br.read_line(&mut line).map_err(|e| e.to_string())?;
+            let n = br.read_until(b'\n', &mut line).map_err(|e| e.to_string())?;
             if n == 0 {
                 break;
             }
-            query_one(&line, opts.interactive, &mut out, &mut kbuf)?;
+            let mut start = 0usize;
+            let mut end = line.len();
+            while start < end && line[start].is_ascii_whitespace() {
+                start += 1;
+            }
+            while end > start && line[end - 1].is_ascii_whitespace() {
+                end -= 1;
+            }
+            let trimmed = &line[start..end];
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut km = encode_kmer_lossy(trimmed, k).ok_or_else(|| {
+                format!(
+                    "queried mer '{}' has length {} (expected k={k})",
+                    String::from_utf8_lossy(trimmed),
+                    trimmed.len()
+                )
+            })?;
+            if canonical {
+                km = canonical_kmer(km, k);
+            }
+            if opts.interactive {
+                let cnt = db.query_kmer(km);
+                buf.clear();
+                push_u64_ascii(cnt, &mut buf);
+                buf.push(b'\n');
+                out.write_all(&buf).map_err(|e| e.to_string())?;
+                out.flush().map_err(|e| e.to_string())?;
+                buf.clear();
+            } else {
+                batch_keys.push(km);
+                if batch_keys.len() >= 4096 {
+                    flush_batch(
+                        &db,
+                        &mut batch_keys,
+                        &mut batch_cnts,
+                        &mut out,
+                        &mut buf,
+                        &mut kbuf,
+                    )?;
+                }
+            }
         }
     }
 
+    flush_batch(
+        &db,
+        &mut batch_keys,
+        &mut batch_cnts,
+        &mut out,
+        &mut buf,
+        &mut kbuf,
+    )?;
+    if !buf.is_empty() {
+        out.write_all(&buf).map_err(|e| e.to_string())?;
+    }
     out.flush().map_err(|e| e.to_string())
 }
 

@@ -987,9 +987,9 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>11-way CPU=CU13=CU12 byte-exact</sub></td>
     </tr>
     <tr>
-      <td rowspan="2"><b><a href="tools/jellyfish-fast/README.md">jellyfish-fast</a></b><br><sub>Jellyfish 2.3.0 (<code>count</code>/<code>dump</code>/<code>histo</code>/<code>stats</code>/<code>query</code>/<code>merge</code>) · <a href="https://github.com/gmarcais/Jellyfish">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btr011">Paper</a></sub></td>
+      <td rowspan="2"><b><a href="tools/jellyfish-fast/README.md">jellyfish-fast</a></b><br><sub>Jellyfish 2.3.0 (v0.2.0) · <a href="https://github.com/gmarcais/Jellyfish">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btr011">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-6-5-10-9x.svg" alt="6.5-10.9x"><br><sub>10.9× 1t / 6.5× 16t FASTQ 450Mbp <code>k=21 -C</code> · &gt;100× <code>stats</code> · 48× <code>histo</code> (default CPU)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-6-5-10-9x.svg" alt="6.5-10.9x"><br><sub>10.9× 1t / 6.5× 16t FASTQ · +3.25× <code>dump</code> · +2.58× <code>query</code> (v0.2)</sub></td>
       <td><sub>83.9s → <b>8.28s</b> (1t) · 8.94s → <b>1.37s</b> (16t)</sub></td>
       <td><sub>681 KB bin (0 VRAM)</sub></td>
       <td><sub>100.00% exact vs Jellyfish 2.3.0 (<code>diff=0</code>)</sub></td>

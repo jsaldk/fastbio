@@ -73,18 +73,81 @@ pub fn canonical_kmer(kmer: u64, k: usize) -> u64 {
     }
 }
 
+const fn build_decode4_lut() -> [[u8; 4]; 256] {
+    let bases = [b'A', b'C', b'G', b'T'];
+    let mut lut = [[b'A'; 4]; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        lut[i] = [
+            bases[(i >> 6) & 3],
+            bases[(i >> 4) & 3],
+            bases[(i >> 2) & 3],
+            bases[i & 3],
+        ];
+        i += 1;
+    }
+    lut
+}
+
+static DECODE4_LUT: [[u8; 4]; 256] = build_decode4_lut();
+
 /// Decode a 2-bit encoded k-mer into `buf[0..k]`.
 #[inline]
 pub fn decode_kmer(kmer: u64, k: usize, buf: &mut [u8]) {
     debug_assert!(buf.len() >= k);
-    for i in 0..k {
+    let mut i = 0usize;
+    while i + 4 <= k {
+        let shift = 2 * (k - 4 - i);
+        let idx = ((kmer >> shift) & 0xFF) as usize;
+        let q = DECODE4_LUT[idx];
+        unsafe {
+            *buf.get_unchecked_mut(i) = q[0];
+            *buf.get_unchecked_mut(i + 1) = q[1];
+            *buf.get_unchecked_mut(i + 2) = q[2];
+            *buf.get_unchecked_mut(i + 3) = q[3];
+        }
+        i += 4;
+    }
+    while i < k {
         let shift = 2 * (k - 1 - i);
-        buf[i] = bits_to_base(kmer >> shift);
+        unsafe {
+            *buf.get_unchecked_mut(i) = bits_to_base(kmer >> shift);
+        }
+        i += 1;
     }
 }
 
+/// Append decimal ASCII representation of `v` into `out` without `std::fmt`.
+#[inline(always)]
+pub fn push_u64_ascii(mut v: u64, out: &mut Vec<u8>) {
+    if v < 10 {
+        out.push(b'0' + (v as u8));
+        return;
+    }
+    let mut tmp = [0u8; 20];
+    let mut pos = 20usize;
+    while v >= 100 {
+        let rem = (v % 100) as usize;
+        v /= 100;
+        pos -= 2;
+        tmp[pos] = b'0' + (rem / 10) as u8;
+        tmp[pos + 1] = b'0' + (rem % 10) as u8;
+    }
+    if v >= 10 {
+        let rem = v as usize;
+        pos -= 2;
+        tmp[pos] = b'0' + (rem / 10) as u8;
+        tmp[pos + 1] = b'0' + (rem % 10) as u8;
+    } else {
+        pos -= 1;
+        tmp[pos] = b'0' + (v as u8);
+    }
+    out.extend_from_slice(&tmp[pos..]);
+}
+
 /// Fast SoA LSD 8-bit radix sort of `(keys: Vec<u64>, counts: Vec<u32>)` by ascending key.
-/// Histogram passes touch only `keys` (8B/entry) and move 12B/entry instead of 16B.
+/// Computes all pass histograms in a single scan over `keys` (cutting DRAM read traffic)
+/// and moves 12B/entry instead of 16B.
 pub fn radix_sort_soa_u32(keys: &mut Vec<u64>, counts: &mut Vec<u32>, bits: u32) {
     let n = keys.len();
     debug_assert_eq!(n, counts.len());
@@ -104,7 +167,7 @@ pub fn radix_sort_soa_u32(keys: &mut Vec<u64>, counts: &mut Vec<u32>, bits: u32)
         }
         return;
     }
-    let passes = ((bits + 7) / 8).clamp(1, 8);
+    let passes = bits.div_ceil(8).clamp(1, 8) as usize;
     let mut sk = vec![0u64; n];
     let mut sc = vec![0u32; n];
     let mut src_is_orig = true;
@@ -116,7 +179,7 @@ pub fn radix_sort_soa_u32(keys: &mut Vec<u64>, counts: &mut Vec<u32>, bits: u32)
         for &k in ksrc {
             hist[((k >> shift) & 0xFF) as usize] += 1;
         }
-        if hist.iter().any(|&c| c == n) {
+        if hist.contains(&n) {
             continue;
         }
         let mut off = [0usize; 256];
@@ -169,7 +232,7 @@ pub fn radix_sort_pairs(items: &mut Vec<(u64, u64)>, bits: u32) {
         items.sort_unstable_by_key(|&(k, _)| k);
         return;
     }
-    let passes = ((bits + 7) / 8).clamp(1, 8);
+    let passes = bits.div_ceil(8).clamp(1, 8);
     let mut scratch = vec![(0u64, 0u64); n];
     let mut src_is_items = true;
 
@@ -181,7 +244,7 @@ pub fn radix_sort_pairs(items: &mut Vec<(u64, u64)>, bits: u32) {
             counts[((k >> shift) & 0xFF) as usize] += 1;
         }
         // Skip pass if all keys fall in a single bucket
-        if counts.iter().any(|&c| c == n) {
+        if counts.contains(&n) {
             continue;
         }
         let mut offsets = [0usize; 256];

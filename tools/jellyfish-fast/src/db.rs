@@ -463,6 +463,66 @@ impl DbReader {
         self.header.distinct == 0
     }
 
+    /// Zero-copy little-endian keys slice (when aligned, which mmap always guarantees).
+    #[cfg(target_endian = "little")]
+    #[inline]
+    pub fn keys_slice(&self) -> Option<&[u64]> {
+        let b = self.mmap.as_bytes();
+        let ptr = unsafe { b.as_ptr().add(self.keys_offset) };
+        if (ptr as usize) & (std::mem::align_of::<u64>() - 1) != 0 {
+            return None;
+        }
+        Some(unsafe { std::slice::from_raw_parts(ptr as *const u64, self.len()) })
+    }
+
+    #[cfg(not(target_endian = "little"))]
+    #[inline]
+    pub fn keys_slice(&self) -> Option<&[u64]> {
+        None
+    }
+
+    /// Zero-copy little-endian u32 counts slice when database uses 32-bit counts.
+    #[cfg(target_endian = "little")]
+    #[inline]
+    pub fn counts_u32_slice(&self) -> Option<&[u32]> {
+        if self.header.counts_u64 {
+            return None;
+        }
+        let b = self.mmap.as_bytes();
+        let ptr = unsafe { b.as_ptr().add(self.counts_offset) };
+        if (ptr as usize) & (std::mem::align_of::<u32>() - 1) != 0 {
+            return None;
+        }
+        Some(unsafe { std::slice::from_raw_parts(ptr as *const u32, self.len()) })
+    }
+
+    #[cfg(not(target_endian = "little"))]
+    #[inline]
+    pub fn counts_u32_slice(&self) -> Option<&[u32]> {
+        None
+    }
+
+    /// Zero-copy little-endian u64 counts slice when database uses 64-bit counts.
+    #[cfg(target_endian = "little")]
+    #[inline]
+    pub fn counts_u64_slice(&self) -> Option<&[u64]> {
+        if !self.header.counts_u64 {
+            return None;
+        }
+        let b = self.mmap.as_bytes();
+        let ptr = unsafe { b.as_ptr().add(self.counts_offset) };
+        if (ptr as usize) & (std::mem::align_of::<u64>() - 1) != 0 {
+            return None;
+        }
+        Some(unsafe { std::slice::from_raw_parts(ptr as *const u64, self.len()) })
+    }
+
+    #[cfg(not(target_endian = "little"))]
+    #[inline]
+    pub fn counts_u64_slice(&self) -> Option<&[u64]> {
+        None
+    }
+
     #[inline]
     pub fn key_at(&self, idx: usize) -> u64 {
         let off = self.keys_offset + idx * 8;
@@ -482,9 +542,32 @@ impl DbReader {
         }
     }
 
-    /// O(log N) binary search for `kmer`. Returns `0` if absent.
+    /// O(log N) branchless binary search for `kmer`. Returns `0` if absent.
     #[inline]
     pub fn query_kmer(&self, target: u64) -> u64 {
+        if let Some(keys) = self.keys_slice() {
+            let mut size = keys.len();
+            if size == 0 {
+                return 0;
+            }
+            let mut base = 0usize;
+            while size > 1 {
+                let half = size >> 1;
+                let mid = base + half;
+                let k = unsafe { *keys.get_unchecked(mid) };
+                if k <= target {
+                    base = mid;
+                }
+                size -= half;
+            }
+            if unsafe { *keys.get_unchecked(base) } == target {
+                if let Some(c32) = self.counts_u32_slice() {
+                    return (unsafe { *c32.get_unchecked(base) }) as u64;
+                }
+                return self.count_at(base);
+            }
+            return 0;
+        }
         let mut lo = 0usize;
         let mut hi = self.len();
         while lo < hi {
@@ -499,5 +582,76 @@ impl DbReader {
             }
         }
         0
+    }
+
+    /// Interleaved prefetching batch binary search for up to `BATCH` queries.
+    /// Overlaps DRAM latency across queries for huge speedups on L3-exceeding DBs.
+    pub fn query_kmers_batch(&self, targets: &[u64], out_counts: &mut [u64]) {
+        debug_assert_eq!(targets.len(), out_counts.len());
+        let n = targets.len();
+        if n == 0 {
+            return;
+        }
+        let Some(keys) = self.keys_slice() else {
+            for i in 0..n {
+                out_counts[i] = self.query_kmer(targets[i]);
+            }
+            return;
+        };
+        let total = keys.len();
+        if total == 0 {
+            out_counts.fill(0);
+            return;
+        }
+        let mut bases = [0usize; 32];
+        let mut i = 0usize;
+        while i < n {
+            let b = (n - i).min(32);
+            for j in 0..b {
+                bases[j] = 0;
+            }
+            let mut size = total;
+            while size > 1 {
+                let half = size >> 1;
+                #[cfg(target_arch = "x86_64")]
+                for j in 0..b {
+                    let mid = bases[j] + half;
+                    unsafe {
+                        std::arch::x86_64::_mm_prefetch(
+                            keys.as_ptr().add(mid) as *const i8,
+                            std::arch::x86_64::_MM_HINT_T0,
+                        );
+                    }
+                }
+                for j in 0..b {
+                    let mid = bases[j] + half;
+                    let k = unsafe { *keys.get_unchecked(mid) };
+                    if k <= targets[i + j] {
+                        bases[j] = mid;
+                    }
+                }
+                size -= half;
+            }
+            if let Some(c32) = self.counts_u32_slice() {
+                for j in 0..b {
+                    let idx = bases[j];
+                    out_counts[i + j] = if unsafe { *keys.get_unchecked(idx) } == targets[i + j] {
+                        (unsafe { *c32.get_unchecked(idx) }) as u64
+                    } else {
+                        0
+                    };
+                }
+            } else {
+                for j in 0..b {
+                    let idx = bases[j];
+                    out_counts[i + j] = if unsafe { *keys.get_unchecked(idx) } == targets[i + j] {
+                        self.count_at(idx)
+                    } else {
+                        0
+                    };
+                }
+            }
+            i += b;
+        }
     }
 }

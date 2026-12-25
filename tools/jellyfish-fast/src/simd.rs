@@ -94,13 +94,15 @@ pub fn extract_kmers(
     } else {
         seq.len()
     };
-    out.resize(len, 0);
+    if out.capacity() < len {
+        out.reserve(len - out.len());
+    }
     let q_ptr = match qual {
         Some(q) if min_qual > 0 => q.as_ptr(),
         _ => std::ptr::null(),
     };
-    let n = unsafe {
-        jf_extract_kmers(
+    unsafe {
+        let written = jf_extract_kmers(
             seq.as_ptr(),
             q_ptr,
             len,
@@ -109,8 +111,8 @@ pub fn extract_kmers(
             if canonical { 1 } else { 0 },
             state as *mut JfKmerState,
             out.as_mut_ptr(),
-        )
-    };
-    out.truncate(n);
-    n
+        );
+        out.set_len(written);
+        written
+    }
 }

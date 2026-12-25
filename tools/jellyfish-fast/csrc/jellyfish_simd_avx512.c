@@ -53,7 +53,7 @@ size_t jf_extract_kmers_avx512(const uint8_t *seq,
         __m512i vcode = _mm512_mask_blend_epi8(mC, v_zero, v_1);
         vcode = _mm512_mask_blend_epi8(mG, vcode, v_2);
         vcode = _mm512_mask_blend_epi8(mT, vcode, v_3);
-        _mm512_store_si512((void *)codes, vcode);
+        _mm512_storeu_si512((void *)codes, vcode);
 
         if (vmask == ~0ULL) {
             if (run + 1 >= uk) {

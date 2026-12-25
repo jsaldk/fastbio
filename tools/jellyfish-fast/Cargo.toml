@@ -1,6 +1,6 @@
 [package]
 name = "jellyfish-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Clean-room pure-Rust + C11 SIMD + optional dual CUDA 13/12 acceleration of Jellyfish 2.3.0 k-mer counter"

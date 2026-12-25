@@ -52,7 +52,7 @@ size_t jf_extract_kmers_avx2(const uint8_t *seq,
         __m256i b0 = _mm256_and_si256(_mm256_or_si256(eqC, eqT), v_1);
         __m256i b1 = _mm256_and_si256(_mm256_or_si256(eqG, eqT), v_2);
         __m256i vcode = _mm256_or_si256(b0, b1);
-        _mm256_store_si256((__m256i *)codes, vcode);
+        _mm256_storeu_si256((__m256i *)codes, vcode);
 
         uint32_t vmask = (uint32_t)_mm256_movemask_epi8(valid);
         if (vmask == 0xFFFFFFFFu) {

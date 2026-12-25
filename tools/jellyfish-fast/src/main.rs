@@ -10,7 +10,7 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         Command::Version => {
-            println!("jellyfish-fast 0.1.0 (Jellyfish 2.3.0 compatible)");
+            println!("jellyfish-fast {} (Jellyfish 2.3.0 compatible)", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         Command::Count(opts) => {
