@@ -53,7 +53,7 @@ impl WeightPack {
                 dims.push(read_u32_le(&mut r)?);
             }
             let nbytes = read_u64_le(&mut r)? as usize;
-            if nbytes % 4 != 0 {
+            if !nbytes.is_multiple_of(4) {
                 return Err(format!("tensor {name} byte size {nbytes} not multiple of 4"));
             }
             let nfloats = nbytes / 4;

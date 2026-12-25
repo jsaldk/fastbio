@@ -9,25 +9,53 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-/* =========================================================================
- * Runtime CPUID SIMD Dispatch
- * ========================================================================= */
-static int g_simd_level = -1; /* 0=scalar, 1=avx2, 2=avx512 */
+#define AM3D_F (64 * 64 * 33)
+#define AM3D_PACKED_B_FLOATS (256 * 128)
 
-static void init_simd_level(void) {
-    if (g_simd_level >= 0) return;
+/* =========================================================================
+ * Thread-Safe Runtime CPUID SIMD Dispatch (with optional AM3D_FORCE_SIMD)
+ * ========================================================================= */
+static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
+static int g_simd_level = 0; /* 0=scalar, 1=avx2, 2=avx512 */
+static float g_tw_re[64];
+static float g_tw_im[64];
+
+static void am3d_global_init(void) {
 #if defined(__x86_64__) || defined(_M_X64)
     __builtin_cpu_init();
+    int hw_level = 0;
     if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("fma")) {
-        g_simd_level = 2;
+        hw_level = 2;
     } else if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) {
-        g_simd_level = 1;
+        hw_level = 1;
+    }
+    const char* force = getenv("AM3D_FORCE_SIMD");
+    if (force && force[0] != '\0') {
+        if (strcmp(force, "scalar") == 0) g_simd_level = 0;
+        else if (strcmp(force, "avx2") == 0 && hw_level >= 1) g_simd_level = 1;
+        else if (strcmp(force, "avx512") == 0 && hw_level >= 2) g_simd_level = 2;
+        else g_simd_level = hw_level;
     } else {
-        g_simd_level = 0;
+        g_simd_level = hw_level;
     }
 #else
     g_simd_level = 0;
 #endif
+
+    for (int k = 0; k < 64; ++k) {
+        double ang = -2.0 * M_PI * (double)k / 64.0;
+        g_tw_re[k] = (float)cos(ang);
+        g_tw_im[k] = (float)sin(ang);
+    }
+}
+
+static inline void ensure_init(void) {
+    pthread_once(&g_init_once, am3d_global_init);
+}
+
+int am3d_cpu_simd_level(void) {
+    ensure_init();
+    return g_simd_level;
 }
 
 static void sgemm_scalar(
@@ -52,24 +80,26 @@ static void sgemm_scalar(
     }
 }
 
-static void sgemm_dispatch(
+static void sgemm_dispatch_p(
     int M, int N, int K,
     const float* A, int lda,
     const float* B, int ldb,
     float* C, int ldc,
-    int accumulate
+    int accumulate,
+    float* packed_b
 ) {
-    init_simd_level();
+    ensure_init();
 #if defined(__x86_64__) || defined(_M_X64)
     if (g_simd_level == 2) {
-        am3d_sgemm_avx512(M, N, K, A, lda, B, ldb, C, ldc, accumulate);
+        am3d_sgemm_avx512_p(M, N, K, A, lda, B, ldb, C, ldc, accumulate, packed_b);
         return;
     }
     if (g_simd_level == 1) {
-        am3d_sgemm_avx2(M, N, K, A, lda, B, ldb, C, ldc, accumulate);
+        am3d_sgemm_avx2_p(M, N, K, A, lda, B, ldb, C, ldc, accumulate, packed_b);
         return;
     }
 #endif
+    (void)packed_b;
     sgemm_scalar(M, N, K, A, lda, B, ldb, C, ldc, accumulate);
 }
 
@@ -94,7 +124,7 @@ static void cgemv_f_scalar(const float* W_hat, const float* X_hat, float* Y_hat,
 }
 
 static void cgemv_f_dispatch(const float* W_hat, const float* X_hat, float* Y_hat, int F) {
-    init_simd_level();
+    ensure_init();
 #if defined(__x86_64__) || defined(_M_X64)
     if (g_simd_level == 2) {
         am3d_cgemv_f_avx512(W_hat, X_hat, Y_hat, F);
@@ -118,23 +148,7 @@ static const uint8_t BITREV64[64] = {
      3, 35, 19, 51, 11, 43, 27, 59,  7, 39, 23, 55, 15, 47, 31, 63
 };
 
-static float g_tw_re[64];
-static float g_tw_im[64];
-static int g_tw_init = 0;
-
-static void init_twiddles64(void) {
-    if (g_tw_init) return;
-    for (int k = 0; k < 64; ++k) {
-        double ang = -2.0 * M_PI * (double)k / 64.0;
-        g_tw_re[k] = (float)cos(ang);
-        g_tw_im[k] = (float)sin(ang);
-    }
-    g_tw_init = 1;
-}
-
-/* In-place 64-point radix-2 FFT. dir = +1 (forward, exp(-i2pi*k/N)), -1 (inverse, exp(+i2pi*k/N)) */
 static inline void fft64_1d(float* re, float* im, int dir) {
-    /* Bit-reversal */
     for (int i = 0; i < 64; ++i) {
         int j = BITREV64[i];
         if (i < j) {
@@ -142,7 +156,7 @@ static inline void fft64_1d(float* re, float* im, int dir) {
             float ti = im[i]; im[i] = im[j]; im[j] = ti;
         }
     }
-    float sign = (dir > 0) ? 1.0f : -1.0f;
+    const float sign = (dir > 0) ? 1.0f : -1.0f;
     for (int len = 2; len <= 64; len <<= 1) {
         int half = len >> 1;
         int step = 64 / len;
@@ -164,17 +178,21 @@ static inline void fft64_1d(float* re, float* im, int dir) {
     }
 }
 
-/* Pruned 3D R2C FFT: input vol[32][32][32] real -> output spec[64][64][33][2] complex (re, im) */
-static void fft3d_r2c_32_to_64(const float* vol32, float* spec_out) {
-    /* Stage 1: W axis (only d in 0..31, h in 0..31 are nonzero) -> tmp1[32][32][33][2] */
-    float* tmp1 = (float*)malloc((size_t)32 * 32 * 33 * 2 * sizeof(float));
+/* Pruned 3D R2C FFT using caller-owned tmp1[32*32*33*2] and tmp2[32*64*33*2]. */
+static void fft3d_r2c_32_to_64_s(
+    const float* vol32,
+    float* spec_out,
+    float* tmp1,
+    float* tmp2
+) {
     float re[64], im[64];
 
     for (int d = 0; d < 32; ++d) {
         for (int h = 0; h < 32; ++h) {
             const float* row = vol32 + ((size_t)d * 32 + h) * 32;
-            for (int w = 0; w < 32; ++w) { re[w] = row[w]; im[w] = 0.0f; }
-            for (int w = 32; w < 64; ++w) { re[w] = 0.0f; im[w] = 0.0f; }
+            memcpy(re, row, 32 * sizeof(float));
+            memset(re + 32, 0, 32 * sizeof(float));
+            memset(im, 0, 64 * sizeof(float));
             fft64_1d(re, im, +1);
             float* dst = tmp1 + ((size_t)d * 32 + h) * 33 * 2;
             for (int w = 0; w < 33; ++w) {
@@ -184,15 +202,14 @@ static void fft3d_r2c_32_to_64(const float* vol32, float* spec_out) {
         }
     }
 
-    /* Stage 2: H axis (only d in 0..31 are nonzero) -> tmp2[32][64][33][2] */
-    float* tmp2 = (float*)malloc((size_t)32 * 64 * 33 * 2 * sizeof(float));
     for (int d = 0; d < 32; ++d) {
         for (int w = 0; w < 33; ++w) {
             for (int h = 0; h < 32; ++h) {
                 const float* src = tmp1 + (((size_t)d * 32 + h) * 33 + w) * 2;
                 re[h] = src[0]; im[h] = src[1];
             }
-            for (int h = 32; h < 64; ++h) { re[h] = 0.0f; im[h] = 0.0f; }
+            memset(re + 32, 0, 32 * sizeof(float));
+            memset(im + 32, 0, 32 * sizeof(float));
             fft64_1d(re, im, +1);
             for (int h = 0; h < 64; ++h) {
                 float* dst = tmp2 + (((size_t)d * 64 + h) * 33 + w) * 2;
@@ -200,16 +217,15 @@ static void fft3d_r2c_32_to_64(const float* vol32, float* spec_out) {
             }
         }
     }
-    free(tmp1);
 
-    /* Stage 3: D axis (all h in 0..63, w in 0..32) -> spec_out[64][64][33][2] */
     for (int h = 0; h < 64; ++h) {
         for (int w = 0; w < 33; ++w) {
             for (int d = 0; d < 32; ++d) {
                 const float* src = tmp2 + (((size_t)d * 64 + h) * 33 + w) * 2;
                 re[d] = src[0]; im[d] = src[1];
             }
-            for (int d = 32; d < 64; ++d) { re[d] = 0.0f; im[d] = 0.0f; }
+            memset(re + 32, 0, 32 * sizeof(float));
+            memset(im + 32, 0, 32 * sizeof(float));
             fft64_1d(re, im, +1);
             for (int d = 0; d < 64; ++d) {
                 float* dst = spec_out + (((size_t)d * 64 + h) * 33 + w) * 2;
@@ -217,17 +233,19 @@ static void fft3d_r2c_32_to_64(const float* vol32, float* spec_out) {
             }
         }
     }
-    free(tmp2);
 }
 
-/* Pruned 3D C2R IFFT: input spec[64][64][33][2] -> cropped vol_out[32][32][32] at [16..48]^3,
- * plus bias and ReLU. */
-static void ifft3d_c2r_64_to_32_crop_relu(const float* spec_in, float* vol_out, float bias) {
+/* Pruned 3D C2R IFFT using caller-owned tmp1[32*64*33*2] and tmp2[32*32*33*2]. */
+static void ifft3d_c2r_64_to_32_crop_relu_s(
+    const float* spec_in,
+    float* vol_out,
+    float bias,
+    float* tmp1,
+    float* tmp2
+) {
     const float inv_n = 1.0f / (64.0f * 64.0f * 64.0f);
     float re[64], im[64];
 
-    /* Stage 1: D axis -> keep d in 16..47 -> tmp1[32][64][33][2] */
-    float* tmp1 = (float*)malloc((size_t)32 * 64 * 33 * 2 * sizeof(float));
     for (int h = 0; h < 64; ++h) {
         for (int w = 0; w < 33; ++w) {
             for (int d = 0; d < 64; ++d) {
@@ -242,8 +260,6 @@ static void ifft3d_c2r_64_to_32_crop_relu(const float* spec_in, float* vol_out, 
         }
     }
 
-    /* Stage 2: H axis (d in 0..31) -> keep h in 16..47 -> tmp2[32][32][33][2] */
-    float* tmp2 = (float*)malloc((size_t)32 * 32 * 33 * 2 * sizeof(float));
     for (int d = 0; d < 32; ++d) {
         for (int w = 0; w < 33; ++w) {
             for (int h = 0; h < 64; ++h) {
@@ -257,9 +273,7 @@ static void ifft3d_c2r_64_to_32_crop_relu(const float* spec_in, float* vol_out, 
             }
         }
     }
-    free(tmp1);
 
-    /* Stage 3: W axis (Hermitian symmetry) -> keep w in 16..47, scale, +bias, ReLU */
     for (int d = 0; d < 32; ++d) {
         for (int h = 0; h < 32; ++h) {
             const float* src = tmp2 + ((size_t)d * 32 + h) * 33 * 2;
@@ -279,16 +293,64 @@ static void ifft3d_c2r_64_to_32_crop_relu(const float* spec_in, float* vol_out, 
             }
         }
     }
-    free(tmp2);
+}
+
+/* =========================================================================
+ * Reusable Per-Thread Scratch Workspace (zero malloc/free per box or FFT)
+ * ========================================================================= */
+typedef struct {
+    float* bufA;        /* 200 * 32768 = 25.0 MiB */
+    float* bufB;        /* 200 * 32768 = 25.0 MiB */
+    float* tmp_big1;    /* max(out_d_major=200*32768, x_hat=AM3D_F*80) = 41.25 MiB */
+    float* tmp_big2;    /* max(col_buf=200*36*1024, y_hat=AM3D_F*64)   = 33.0 MiB */
+    float* spec;        /* AM3D_F * 2 = 1.03 MiB */
+    float* fft_tmp1;    /* 32 * 64 * 33 * 2 = 0.52 MiB */
+    float* fft_tmp2;    /* 32 * 64 * 33 * 2 = 0.52 MiB */
+    float* packed_b;    /* 256 * 128 = 0.125 MiB */
+} Am3dCpuScratch;
+
+void* am3d_cpu_scratch_create(void) {
+    ensure_init();
+    Am3dCpuScratch* s = (Am3dCpuScratch*)calloc(1, sizeof(Am3dCpuScratch));
+    if (!s) return NULL;
+    s->bufA     = (float*)malloc((size_t)200 * 32768 * sizeof(float));
+    s->bufB     = (float*)malloc((size_t)200 * 32768 * sizeof(float));
+    size_t sz1 = (size_t)AM3D_F * 40 * 2;
+    if (sz1 < (size_t)200 * 32768) sz1 = (size_t)200 * 32768;
+    size_t sz2 = (size_t)AM3D_F * 32 * 2;
+    if (sz2 < (size_t)200 * 36 * 1024) sz2 = (size_t)200 * 36 * 1024;
+    s->tmp_big1 = (float*)malloc(sz1 * sizeof(float));
+    s->tmp_big2 = (float*)malloc(sz2 * sizeof(float));
+    s->spec     = (float*)malloc((size_t)AM3D_F * 2 * sizeof(float));
+    s->fft_tmp1 = (float*)malloc((size_t)32 * 64 * 33 * 2 * sizeof(float));
+    s->fft_tmp2 = (float*)malloc((size_t)32 * 64 * 33 * 2 * sizeof(float));
+    s->packed_b = (float*)malloc((size_t)AM3D_PACKED_B_FLOATS * sizeof(float));
+    if (!s->bufA || !s->bufB || !s->tmp_big1 || !s->tmp_big2 ||
+        !s->spec || !s->fft_tmp1 || !s->fft_tmp2 || !s->packed_b) {
+        am3d_cpu_scratch_destroy(s);
+        return NULL;
+    }
+    return s;
+}
+
+void am3d_cpu_scratch_destroy(void* sp) {
+    if (!sp) return;
+    Am3dCpuScratch* s = (Am3dCpuScratch*)sp;
+    free(s->bufA);
+    free(s->bufB);
+    free(s->tmp_big1);
+    free(s->tmp_big2);
+    free(s->spec);
+    free(s->fft_tmp1);
+    free(s->fft_tmp2);
+    free(s->packed_b);
+    free(s);
 }
 
 /* =========================================================================
  * LocationModel CPU Context (precomputed conv5 W_hat + repacked conv1..4,6..7)
  * ========================================================================= */
-#define AM3D_F (64 * 64 * 33)
-
 typedef struct {
-    /* Repacked weights for kd-sliced conv3d: [6][C_out][C_in * 36] */
     float* w1_kd; float b1[40];
     float* w2_kd; float b2[80];
     float* w3_kd; float b3[200];
@@ -298,7 +360,6 @@ typedef struct {
     float* w7_kd; float b7[1];
 } Am3dCpuLocCtx;
 
-/* Repack weight [C_out, C_in, 6, 6, 6] -> [6][C_out][C_in * 36] */
 static float* repack_k6_kd(const float* w, int c_out, int c_in) {
     size_t plane = (size_t)c_out * c_in * 36;
     float* dst = (float*)malloc(6 * plane * sizeof(float));
@@ -325,7 +386,9 @@ typedef struct {
 static void* precomp_w5_worker(void* argp) {
     W5PrecompArg* a = (W5PrecompArg*)argp;
     float* flipped = (float*)malloc(32 * 32 * 32 * sizeof(float));
-    float* spec = (float*)malloc((size_t)AM3D_F * 2 * sizeof(float));
+    float* spec    = (float*)malloc((size_t)AM3D_F * 2 * sizeof(float));
+    float* tmp1    = (float*)malloc((size_t)32 * 64 * 33 * 2 * sizeof(float));
+    float* tmp2    = (float*)malloc((size_t)32 * 64 * 33 * 2 * sizeof(float));
 
     for (int oc = a->oc_start; oc < a->oc_end; ++oc) {
         for (int ic = 0; ic < 40; ++ic) {
@@ -337,7 +400,7 @@ static void* precomp_w5_worker(void* argp) {
                     for (int w = 0; w < 32; ++w) drow[w] = srow[31 - w];
                 }
             }
-            fft3d_r2c_32_to_64(flipped, spec);
+            fft3d_r2c_32_to_64_s(flipped, spec, tmp1, tmp2);
             for (int f = 0; f < AM3D_F; ++f) {
                 float* dst = a->w5_hat + (((size_t)f * 32 + oc) * 40 + ic) * 2;
                 dst[0] = spec[2 * f + 0];
@@ -347,12 +410,13 @@ static void* precomp_w5_worker(void* argp) {
     }
     free(flipped);
     free(spec);
+    free(tmp1);
+    free(tmp2);
     return NULL;
 }
 
 void* am3d_cpu_loc_create(const Am3dLocationWeights* w, int num_threads) {
-    init_simd_level();
-    init_twiddles64();
+    ensure_init();
 
     Am3dCpuLocCtx* ctx = (Am3dCpuLocCtx*)calloc(1, sizeof(Am3dCpuLocCtx));
     ctx->w1_kd = repack_k6_kd(w->conv1_w, 40, 8);   memcpy(ctx->b1, w->conv1_b, 40 * sizeof(float));
@@ -367,7 +431,6 @@ void* am3d_cpu_loc_create(const Am3dLocationWeights* w, int num_threads) {
 
     if (num_threads < 1) num_threads = 1;
     if (num_threads > 16) num_threads = 16;
-    if (num_threads > 32) num_threads = 32;
 
     if (num_threads == 1) {
         W5PrecompArg a = { w->conv5_w, ctx->w5_hat, 0, 32 };
@@ -406,69 +469,80 @@ void am3d_cpu_loc_destroy(void* ctxp) {
 }
 
 /* Conv3d k=6 padding="same" (pad_left=2, pad_right=3) on 32x32x32 volume.
- * act: 0=none, 1=relu, 2=sigmoid.
- * Processes 1 D-slice at a time (N=1024) using kd-loop (6 calls to 2D im2col + SGEMM). */
-static void conv3d_same_k6_32(
+ * Input-slice-outer loop: builds 2D im2col(in[:, id, :, :]) ONCE per input slice
+ * instead of 6 times, using branch-free memcpy rows, and writes into D-major
+ * out_d_major[32, c_out, 1024] before transposing with bias + activation. */
+static void conv3d_same_k6_32_s(
     const float* in, int c_in,
     const float* w_kd, const float* bias, int c_out,
-    float* out, float* col_buf, float* out_slice,
+    float* out, float* col_buf, float* out_d_major, float* packed_b,
     int act
 ) {
     const int K2d = c_in * 36;
     const size_t w_plane = (size_t)c_out * K2d;
+    const size_t d_stride = (size_t)c_out * 1024;
+    uint8_t d_touched[32];
+    memset(d_touched, 0, sizeof(d_touched));
 
-    for (int d = 0; d < 32; ++d) {
-        int accum = 0;
-        for (int kd = 0; kd < 6; ++kd) {
-            int id = d + kd - 2;
-            if (id < 0 || id >= 32) continue;
+    for (int id = 0; id < 32; ++id) {
+        /* Build 2D im2col ONCE for input slice id: col_buf[c_in * 36, 1024] */
+        for (int ic = 0; ic < c_in; ++ic) {
+            const float* in_sl = in + ((size_t)ic * 32 + id) * 1024;
+            for (int kh = 0; kh < 6; ++kh) {
+                const int h_shift = kh - 2;
+                for (int kw = 0; kw < 6; ++kw) {
+                    const int w_shift = kw - 2;
+                    float* col_row = col_buf + ((size_t)(ic * 36 + kh * 6 + kw)) * 1024;
+                    const int pad_l = (w_shift < 0) ? -w_shift : 0;
+                    const int pad_r = (w_shift > 0) ?  w_shift : 0;
+                    const int copy_n = 32 - pad_l - pad_r;
+                    const int src_off = (w_shift > 0) ? w_shift : 0;
 
-            /* 2D im2col for input slice id: col_buf[c_in * 36, 1024] */
-            for (int ic = 0; ic < c_in; ++ic) {
-                const float* in_sl = in + ((size_t)ic * 32 + id) * 1024;
-                for (int kh = 0; kh < 6; ++kh) {
-                    for (int kw = 0; kw < 6; ++kw) {
-                        float* col_row = col_buf + ((size_t)(ic * 36 + kh * 6 + kw)) * 1024;
-                        for (int h = 0; h < 32; ++h) {
-                            int ih = h + kh - 2;
-                            float* cr = col_row + h * 32;
-                            if (ih < 0 || ih >= 32) {
-                                memset(cr, 0, 32 * sizeof(float));
-                            } else {
-                                const float* ir = in_sl + ih * 32;
-                                int shift = kw - 2;
-                                for (int w = 0; w < 32; ++w) {
-                                    int iw = w + shift;
-                                    cr[w] = (iw >= 0 && iw < 32) ? ir[iw] : 0.0f;
-                                }
-                            }
+                    for (int h = 0; h < 32; ++h) {
+                        const int ih = h + h_shift;
+                        float* cr = col_row + h * 32;
+                        if (ih < 0 || ih >= 32) {
+                            memset(cr, 0, 32 * sizeof(float));
+                        } else {
+                            const float* ir = in_sl + ih * 32;
+                            if (pad_l > 0) memset(cr, 0, (size_t)pad_l * sizeof(float));
+                            memcpy(cr + pad_l, ir + src_off, (size_t)copy_n * sizeof(float));
+                            if (pad_r > 0) memset(cr + pad_l + copy_n, 0, (size_t)pad_r * sizeof(float));
                         }
                     }
                 }
             }
+        }
 
-            sgemm_dispatch(
+        /* Apply this input slice to every valid output slice d = id + 2 - kd */
+        for (int kd = 0; kd < 6; ++kd) {
+            const int d = id + 2 - kd;
+            if (d < 0 || d >= 32) continue;
+            sgemm_dispatch_p(
                 c_out, 1024, K2d,
                 w_kd + (size_t)kd * w_plane, K2d,
                 col_buf, 1024,
-                out_slice, 1024,
-                accum
+                out_d_major + (size_t)d * d_stride, 1024,
+                d_touched[d],
+                packed_b
             );
-            accum = 1;
+            d_touched[d] = 1;
         }
+    }
 
-        /* Write out_slice[c_out, 1024] -> out[oc, d, 32, 32] with bias + activation */
+    /* Transpose out_d_major[d, oc, 1024] -> out[oc, d, 1024] with bias + activation */
+    for (int d = 0; d < 32; ++d) {
+        const float* d_base = out_d_major + (size_t)d * d_stride;
+        const int touched = d_touched[d];
         for (int oc = 0; oc < c_out; ++oc) {
-            const float* src = out_slice + (size_t)oc * 1024;
+            const float* src = d_base + (size_t)oc * 1024;
             float* dst = out + ((size_t)oc * 32 + d) * 1024;
-            float b = bias[oc];
-            if (!accum) {
-                for (int i = 0; i < 1024; ++i) {
-                    float v = b;
-                    if (act == 1) v = (v > 0.0f) ? v : 0.0f;
-                    else if (act == 2) v = 1.0f / (1.0f + expf(-v));
-                    dst[i] = v;
-                }
+            const float b = bias[oc];
+            if (!touched) {
+                float v = b;
+                if (act == 1) v = (v > 0.0f) ? v : 0.0f;
+                else if (act == 2) v = 1.0f / (1.0f + expf(-v));
+                for (int i = 0; i < 1024; ++i) dst[i] = v;
             } else if (act == 1) {
                 for (int i = 0; i < 1024; ++i) {
                     float v = src[i] + b;
@@ -486,32 +560,33 @@ static void conv3d_same_k6_32(
     }
 }
 
-void am3d_cpu_loc_forward_box(const void* ctxp, const float* input_box, float* output_box) {
+void am3d_cpu_loc_forward_box_scratch(
+    const void* ctxp,
+    void* scratchp,
+    const float* input_box,
+    float* output_box
+) {
     const Am3dCpuLocCtx* ctx = (const Am3dCpuLocCtx*)ctxp;
+    Am3dCpuScratch* s = (Am3dCpuScratch*)scratchp;
 
-    /* Ping-pong feature buffers: max channels = 200 (200 * 32768 * 4 = 25 MiB) */
-    float* bufA = (float*)malloc((size_t)200 * 32768 * sizeof(float));
-    float* bufB = (float*)malloc((size_t)200 * 32768 * sizeof(float));
-    /* Max col_buf: conv4 has c_in=200 -> 200 * 36 * 1024 * 4 = 28.1 MiB */
-    float* col_buf = (float*)malloc((size_t)200 * 36 * 1024 * sizeof(float));
-    float* out_slice = (float*)malloc((size_t)200 * 1024 * sizeof(float));
+    float* bufA = s->bufA;
+    float* bufB = s->bufB;
+    float* out_d_major = s->tmp_big1;
+    float* col_buf = s->tmp_big2;
+    float* packed_b = s->packed_b;
 
-    /* conv1: 8 -> 40 */
-    conv3d_same_k6_32(input_box, 8, ctx->w1_kd, ctx->b1, 40, bufA, col_buf, out_slice, 1);
-    /* conv2: 40 -> 80 */
-    conv3d_same_k6_32(bufA, 40, ctx->w2_kd, ctx->b2, 80, bufB, col_buf, out_slice, 1);
-    /* conv3: 80 -> 200 */
-    conv3d_same_k6_32(bufB, 80, ctx->w3_kd, ctx->b3, 200, bufA, col_buf, out_slice, 1);
-    /* conv4: 200 -> 40 */
-    conv3d_same_k6_32(bufA, 200, ctx->w4_kd, ctx->b4, 40, bufB, col_buf, out_slice, 1);
+    conv3d_same_k6_32_s(input_box, 8, ctx->w1_kd, ctx->b1, 40, bufA, col_buf, out_d_major, packed_b, 1);
+    conv3d_same_k6_32_s(bufA, 40, ctx->w2_kd, ctx->b2, 80, bufB, col_buf, out_d_major, packed_b, 1);
+    conv3d_same_k6_32_s(bufB, 80, ctx->w3_kd, ctx->b3, 200, bufA, col_buf, out_d_major, packed_b, 1);
+    conv3d_same_k6_32_s(bufA, 200, ctx->w4_kd, ctx->b4, 40, bufB, col_buf, out_d_major, packed_b, 1);
 
-    /* conv5: 40 -> 32 via pruned 64^3 3D FFT */
-    float* x_hat = (float*)malloc((size_t)AM3D_F * 40 * 2 * sizeof(float));
-    float* y_hat = (float*)malloc((size_t)AM3D_F * 32 * 2 * sizeof(float));
-    float* spec  = (float*)malloc((size_t)AM3D_F * 2 * sizeof(float));
+    /* conv5: 40 -> 32 via pruned 64^3 3D FFT (aliases tmp_big1/tmp_big2) */
+    float* x_hat = s->tmp_big1;
+    float* y_hat = s->tmp_big2;
+    float* spec  = s->spec;
 
     for (int ic = 0; ic < 40; ++ic) {
-        fft3d_r2c_32_to_64(bufB + (size_t)ic * 32768, spec);
+        fft3d_r2c_32_to_64_s(bufB + (size_t)ic * 32768, spec, s->fft_tmp1, s->fft_tmp2);
         for (int f = 0; f < AM3D_F; ++f) {
             x_hat[((size_t)f * 40 + ic) * 2 + 0] = spec[2 * f + 0];
             x_hat[((size_t)f * 40 + ic) * 2 + 1] = spec[2 * f + 1];
@@ -525,21 +600,18 @@ void am3d_cpu_loc_forward_box(const void* ctxp, const float* input_box, float* o
             spec[2 * f + 0] = y_hat[((size_t)f * 32 + oc) * 2 + 0];
             spec[2 * f + 1] = y_hat[((size_t)f * 32 + oc) * 2 + 1];
         }
-        ifft3d_c2r_64_to_32_crop_relu(spec, bufA + (size_t)oc * 32768, ctx->b5[oc]);
+        ifft3d_c2r_64_to_32_crop_relu_s(spec, bufA + (size_t)oc * 32768, ctx->b5[oc], s->fft_tmp1, s->fft_tmp2);
     }
-    free(x_hat);
-    free(y_hat);
-    free(spec);
 
-    /* conv6: 32 -> 16 */
-    conv3d_same_k6_32(bufA, 32, ctx->w6_kd, ctx->b6, 16, bufB, col_buf, out_slice, 1);
-    /* conv7: 16 -> 1 + sigmoid */
-    conv3d_same_k6_32(bufB, 16, ctx->w7_kd, ctx->b7, 1, output_box, col_buf, out_slice, 2);
+    conv3d_same_k6_32_s(bufA, 32, ctx->w6_kd, ctx->b6, 16, bufB, col_buf, out_d_major, packed_b, 1);
+    conv3d_same_k6_32_s(bufB, 16, ctx->w7_kd, ctx->b7, 1, output_box, col_buf, out_d_major, packed_b, 2);
+}
 
-    free(bufA);
-    free(bufB);
-    free(col_buf);
-    free(out_slice);
+void am3d_cpu_loc_forward_box(const void* ctxp, const float* input_box, float* output_box) {
+    void* s = am3d_cpu_scratch_create();
+    if (!s) return;
+    am3d_cpu_loc_forward_box_scratch(ctxp, s, input_box, output_box);
+    am3d_cpu_scratch_destroy(s);
 }
 
 /* =========================================================================
@@ -548,12 +620,11 @@ void am3d_cpu_loc_forward_box(const void* ctxp, const float* input_box, float* o
 static void conv3d_valid_k4(
     const float* in, int c_in, int S,
     const float* w, const float* bias, int c_out,
-    float* out, int apply_lrelu
+    float* out, float* col, float* packed_b, int apply_lrelu
 ) {
     int So = S - 3;
     int N = So * So * So;
     int K = c_in * 64;
-    float* col = (float*)malloc((size_t)K * N * sizeof(float));
 
     int idx = 0;
     for (int d = 0; d < So; ++d) {
@@ -579,8 +650,7 @@ static void conv3d_valid_k4(
         }
     }
 
-    sgemm_dispatch(c_out, N, K, w, K, col, N, out, N, 0);
-    free(col);
+    sgemm_dispatch_p(c_out, N, K, w, K, col, N, out, N, 0, packed_b);
 
     for (int oc = 0; oc < c_out; ++oc) {
         float* row = out + (size_t)oc * N;
@@ -646,38 +716,39 @@ void am3d_cpu_id_forward_site(
     float* out_id6,
     float* out_geo7
 ) {
-    /* 32 -> 29 -> 26 -> pool 13 -> 10 -> 7 -> 4 */
+    ensure_init();
     float* b1 = (float*)malloc((size_t)60  * 29 * 29 * 29 * sizeof(float));
     float* b2 = (float*)malloc((size_t)100 * 26 * 26 * 26 * sizeof(float));
     float* b3 = (float*)malloc((size_t)100 * 13 * 13 * 13 * sizeof(float));
     float* b4 = (float*)malloc((size_t)80  * 10 * 10 * 10 * sizeof(float));
     float* b5 = (float*)malloc((size_t)30  *  7 *  7 *  7 * sizeof(float));
     float* b6 = (float*)malloc((size_t)20  *  4 *  4 *  4 * sizeof(float));
+    /* Largest col: conv2 has K=60*64=3840, N=26^3=17576 -> ~270 MiB? Wait: 3840*17576 */
+    float* col = (float*)malloc((size_t)60 * 64 * 26 * 26 * 26 * sizeof(float));
+    float* packed_b = (float*)malloc((size_t)AM3D_PACKED_B_FLOATS * sizeof(float));
 
-    conv3d_valid_k4(input_box, 8, 32, w->conv1_w, w->conv1_b, 60, b1, 1);
-    /* ConvID2 has max_pool3d BEFORE LeakyReLU! */
-    conv3d_valid_k4(b1, 60, 29, w->conv2_w, w->conv2_b, 100, b2, 0);
+    conv3d_valid_k4(input_box, 8, 32, w->conv1_w, w->conv1_b, 60, b1, col, packed_b, 1);
+    conv3d_valid_k4(b1, 60, 29, w->conv2_w, w->conv2_b, 100, b2, col, packed_b, 0);
     maxpool3d_2_lrelu(b2, 100, 26, b3);
-    conv3d_valid_k4(b3, 100, 13, w->conv4_w, w->conv4_b, 80, b4, 1);
-    conv3d_valid_k4(b4, 80, 10, w->conv5_w, w->conv5_b, 30, b5, 1);
-    conv3d_valid_k4(b5, 30, 7, w->conv6_w, w->conv6_b, 20, b6, 1);
+    conv3d_valid_k4(b3, 100, 13, w->conv4_w, w->conv4_b, 80, b4, col, packed_b, 1);
+    conv3d_valid_k4(b4, 80, 10, w->conv5_w, w->conv5_b, 30, b5, col, packed_b, 1);
+    conv3d_valid_k4(b5, 30, 7, w->conv6_w, w->conv6_b, 20, b6, col, packed_b, 1);
 
     float fp[1281];
     memcpy(fp, b6, 1280 * sizeof(float));
     fp[1280] = prob;
 
     float h1[250], h2[100];
-    /* Identity head */
     linear_layer(fp, 1281, w->fc1_id_w, w->fc1_id_b, h1, 250, 1);
     linear_layer(h1, 250,  w->fc2_id_w, w->fc2_id_b, h2, 100, 1);
     linear_layer(h2, 100,  w->fc3_id_w, w->fc3_id_b, out_id6, 6, 0);
     softmax_inplace(out_id6, 6);
 
-    /* Geometry head */
     linear_layer(fp, 1281, w->fc1_geo_w, w->fc1_geo_b, h1, 250, 1);
     linear_layer(h1, 250,  w->fc2_geo_w, w->fc2_geo_b, h2, 100, 1);
     linear_layer(h2, 100,  w->fc3_geo_w, w->fc3_geo_b, out_geo7, 7, 0);
     softmax_inplace(out_geo7, 7);
 
     free(b1); free(b2); free(b3); free(b4); free(b5); free(b6);
+    free(col); free(packed_b);
 }

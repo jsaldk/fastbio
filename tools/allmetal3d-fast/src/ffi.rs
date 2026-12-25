@@ -28,9 +28,17 @@ pub struct Am3dIdentityWeights {
 }
 
 extern "C" {
+    pub fn am3d_cpu_simd_level() -> c_int;
     pub fn am3d_cpu_loc_create(w: *const Am3dLocationWeights, num_threads: c_int) -> *mut c_void;
     pub fn am3d_cpu_loc_destroy(ctx: *mut c_void);
-    pub fn am3d_cpu_loc_forward_box(ctx: *const c_void, input_box: *const f32, output_box: *mut f32);
+    pub fn am3d_cpu_scratch_create() -> *mut c_void;
+    pub fn am3d_cpu_scratch_destroy(scratch: *mut c_void);
+    pub fn am3d_cpu_loc_forward_box_scratch(
+        ctx: *const c_void,
+        scratch: *mut c_void,
+        input_box: *const f32,
+        output_box: *mut f32,
+    );
     pub fn am3d_cpu_id_forward_site(
         w: *const Am3dIdentityWeights,
         input_box: *const f32,

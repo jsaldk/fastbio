@@ -35,13 +35,19 @@ typedef struct {
 /* CPU SIMD dispatch helpers (internal) */
 void am3d_sgemm_avx2(int M, int N, int K, const float* A, int lda, const float* B, int ldb, float* C, int ldc, int accumulate);
 void am3d_sgemm_avx512(int M, int N, int K, const float* A, int lda, const float* B, int ldb, float* C, int ldc, int accumulate);
+void am3d_sgemm_avx2_p(int M, int N, int K, const float* A, int lda, const float* B, int ldb, float* C, int ldc, int accumulate, float* packed_b);
+void am3d_sgemm_avx512_p(int M, int N, int K, const float* A, int lda, const float* B, int ldb, float* C, int ldc, int accumulate, float* packed_b);
 void am3d_cgemv_f_avx2(const float* W_hat, const float* X_hat, float* Y_hat, int F);
 void am3d_cgemv_f_avx512(const float* W_hat, const float* X_hat, float* Y_hat, int F);
 
 /* CPU backend public API */
+int   am3d_cpu_simd_level(void); /* 0=scalar, 1=avx2, 2=avx512 */
 void* am3d_cpu_loc_create(const Am3dLocationWeights* w, int num_threads);
 void  am3d_cpu_loc_destroy(void* ctx);
+void* am3d_cpu_scratch_create(void);
+void  am3d_cpu_scratch_destroy(void* scratch);
 void  am3d_cpu_loc_forward_box(const void* ctx, const float* input_box, float* output_box);
+void  am3d_cpu_loc_forward_box_scratch(const void* ctx, void* scratch, const float* input_box, float* output_box);
 void  am3d_cpu_id_forward_site(const Am3dIdentityWeights* w, const float* input_box, float prob, float* out_id6, float* out_geo7);
 
 /* CUDA backend public API (loaded via dlopen) */

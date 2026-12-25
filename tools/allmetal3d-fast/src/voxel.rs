@@ -109,7 +109,7 @@ pub fn voxelize_boxes_parallel(prot: &Protein, centers: &[[f32; 3]], num_threads
         return all_voxels;
     }
 
-    let chunk_boxes = (n + nt - 1) / nt;
+    let chunk_boxes = n.div_ceil(nt);
     thread::scope(|s| {
         for (t, slice) in all_voxels.chunks_mut(chunk_boxes * BOX_FLOATS).enumerate() {
             let start = t * chunk_boxes;

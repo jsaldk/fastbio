@@ -5,8 +5,9 @@ mod voxel;
 mod weights;
 
 use ffi::{
-    am3d_cpu_id_forward_site, am3d_cpu_loc_create, am3d_cpu_loc_destroy, am3d_cpu_loc_forward_box,
-    try_load_cuda, Am3dIdentityWeights, Am3dLocationWeights, CudaLib,
+    am3d_cpu_id_forward_site, am3d_cpu_loc_create, am3d_cpu_loc_destroy,
+    am3d_cpu_loc_forward_box_scratch, am3d_cpu_scratch_create, am3d_cpu_scratch_destroy,
+    am3d_cpu_simd_level, try_load_cuda, Am3dIdentityWeights, Am3dLocationWeights, CudaLib,
 };
 use pdb::load_structure;
 use postproc::{
@@ -18,6 +19,7 @@ use std::ffi::c_void;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Instant;
 use voxel::{voxelize_boxes_parallel, BOX_FLOATS, BOX_VOXELS};
@@ -74,7 +76,7 @@ fn default_weights_dir() -> PathBuf {
 
 fn print_usage() {
     eprintln!(
-        "allmetal3d-fast 0.1.0 — Standalone native AllMetal3D 0.7.3 (Rust + C SIMD + dual CUDA 13/12)
+        "allmetal3d-fast 0.2.0 — Standalone native AllMetal3D 0.7.3 (Rust + C SIMD + dual CUDA 13/12)
 
 USAGE:
   allmetal3d-fast predict <pdb_or_dir> -o <out_dir> [OPTIONS]
@@ -310,23 +312,30 @@ impl LocRunner {
             return Ok(out);
         }
 
-        // CPU: parallelize across boxes with std::thread::scope
+        // CPU: dynamic work-stealing across boxes with per-thread reusable scratch
         let nt = threads.max(1).min(n_boxes);
         let ctx_addr = self.ctx as usize;
-        let chunk_boxes = (n_boxes + nt - 1) / nt;
+        let out_addr = out.as_mut_ptr() as usize;
+        let next_idx = AtomicUsize::new(0);
         thread::scope(|s| {
-            for (t, out_chunk) in out.chunks_mut(chunk_boxes * BOX_VOXELS).enumerate() {
-                let start = t * chunk_boxes;
-                let count = out_chunk.len() / BOX_VOXELS;
+            for _ in 0..nt {
+                let next_ref = &next_idx;
                 s.spawn(move || {
                     let ctx_ptr = ctx_addr as *const c_void;
-                    for j in 0..count {
-                        let in_sl = &input_boxes[(start + j) * BOX_FLOATS..(start + j + 1) * BOX_FLOATS];
-                        let out_sl = &mut out_chunk[j * BOX_VOXELS..(j + 1) * BOX_VOXELS];
+                    let scratch = unsafe { am3d_cpu_scratch_create() };
+                    assert!(!scratch.is_null(), "failed to allocate CPU scratch workspace");
+                    loop {
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= n_boxes {
+                            break;
+                        }
+                        let in_ptr = input_boxes[idx * BOX_FLOATS..].as_ptr();
+                        let out_ptr = unsafe { (out_addr as *mut f32).add(idx * BOX_VOXELS) };
                         unsafe {
-                            am3d_cpu_loc_forward_box(ctx_ptr, in_sl.as_ptr(), out_sl.as_mut_ptr());
+                            am3d_cpu_loc_forward_box_scratch(ctx_ptr, scratch, in_ptr, out_ptr);
                         }
                     }
+                    unsafe { am3d_cpu_scratch_destroy(scratch) };
                 });
             }
         });
@@ -409,7 +418,12 @@ fn run() -> Result<(), String> {
             cu.so_path
         );
     } else {
-        eprintln!("[allmetal3d-fast] backend=CPU (threads={})", args.threads);
+        let simd_name = match unsafe { am3d_cpu_simd_level() } {
+            2 => "AVX-512",
+            1 => "AVX2",
+            _ => "scalar",
+        };
+        eprintln!("[allmetal3d-fast] backend=CPU (simd={simd_name}, threads={})", args.threads);
     }
 
     let t_load = Instant::now();
@@ -613,5 +627,76 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("ERROR: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pdb::{compute_channel_mask, Atom, Protein};
+    use voxel::voxelize_box;
+
+    #[test]
+    fn test_simd_level_and_scratch_roundtrip() {
+        let lvl = unsafe { am3d_cpu_simd_level() };
+        assert!((0..=2).contains(&lvl));
+        let s = unsafe { am3d_cpu_scratch_create() };
+        assert!(!s.is_null());
+        unsafe { am3d_cpu_scratch_destroy(s) };
+    }
+
+    #[test]
+    fn test_channel_mask_his_ne2() {
+        let m = compute_channel_mask("HIS", "NE2", "N");
+        // ch 1 (aromatic), ch 2 (metalcoord), ch 3 (hbondacc), ch 5 (positive), ch 7 (occupancy)
+        assert_eq!(m, (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5) | (1 << 7));
+    }
+
+    #[test]
+    fn test_voxelize_box_occupancy_and_channels() {
+        let prot = Protein {
+            atoms: vec![Atom {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                name: "NE2".to_string(),
+                resname: "HIS".to_string(),
+                chain: "A".to_string(),
+                resid: 10,
+                element: "N".to_string(),
+                vdw_radius: 1.55,
+                chan_mask: compute_channel_mask("HIS", "NE2", "N"),
+            }],
+        };
+        let mut out = vec![0.0f32; BOX_FLOATS];
+        voxelize_box(&prot, [0.0, 0.0, 0.0], &mut out);
+        // center voxel (16, 16, 16) is at (0, 0, 0) -> occupancy == 1.0
+        let vidx = (16 * 32 + 16) * 32 + 16;
+        assert_eq!(out[BOX_VOXELS + vidx], 1.0);
+        assert_eq!(out[2 * BOX_VOXELS + vidx], 1.0);
+        assert_eq!(out[3 * BOX_VOXELS + vidx], 1.0);
+        assert_eq!(out[5 * BOX_VOXELS + vidx], 1.0);
+        assert_eq!(out[7 * BOX_VOXELS + vidx], 1.0);
+        // hydrophobic (ch 0) and negative (ch 6) remain zero
+        assert_eq!(out[vidx], 0.0);
+        assert_eq!(out[6 * BOX_VOXELS + vidx], 0.0);
+    }
+
+    #[test]
+    fn test_non_neighbor_and_site_clustering() {
+        // Matches upstream helpersNew.py (i != j skip keeps j == i on that pass)
+        let coords = vec![[0.0, 0.0, 0.0], [12.0, 0.0, 0.0], [3.0, 0.0, 0.0]];
+        let sel = find_non_neighbor_coordinates(&coords, 8.0);
+        assert_eq!(sel.len(), 2);
+        assert_eq!(sel[0], [0.0, 0.0, 0.0]);
+        assert_eq!(sel[1], [12.0, 0.0, 0.0]);
+
+        let mut box_out = vec![0.0f32; BOX_VOXELS];
+        let vidx = (16 * 32 + 16) * 32 + 16;
+        box_out[vidx] = 0.9;
+        let grid = aggregate_probability_grid(&[[0.0, 0.0, 0.0]], &box_out);
+        let sites = find_unique_sites(&grid, 0.25, 7.0);
+        assert_eq!(sites.len(), 1);
+        assert!((sites[0].max_prob - 0.9).abs() < 1e-6);
     }
 }
