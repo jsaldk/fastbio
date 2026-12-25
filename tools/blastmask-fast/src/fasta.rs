@@ -1,6 +1,7 @@
 //! Fast contiguous-arena FASTA parser with optional transparent gzip support.
 
 use crate::gzip;
+use crate::simd::{self, SimdLevel};
 use std::fs::File;
 use std::io::{self, Read};
 
@@ -72,18 +73,17 @@ pub fn parse_fasta(data: &[u8]) -> FastaArena {
     let mut seq_offsets = Vec::with_capacity(est_seqs);
     let mut seq_lens = Vec::with_capacity(est_seqs);
 
+    let simd_level = SimdLevel::detect();
     let mut pos = 0usize;
     let n = data.len();
     let mut in_record = false;
     let mut cur_seq_start = 0usize;
 
     while pos < n {
-        // Find end of current line
+        // SIMD AVX-512/AVX2 newline scan
         let line_start = pos;
-        let mut line_end = pos;
-        while line_end < n && data[line_end] != b'\n' {
-            line_end += 1;
-        }
+        let rel = simd::find_newline(&data[line_start..], simd_level);
+        let line_end = line_start + rel;
         pos = if line_end < n { line_end + 1 } else { n };
 
         let mut end = line_end;

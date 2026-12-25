@@ -38,6 +38,39 @@ struct Perfect {
     l: u32, // finish - start (number of triplets minus 1)
 }
 
+/// Reusable per-thread scratch buffers to eliminate per-sequence heap allocations in SDUST.
+pub struct DustScratch {
+    dna: Vec<u8>,
+    tri: Vec<u8>,
+    p_list: Vec<Perfect>,
+    p_scratch: Vec<Perfect>,
+}
+
+impl DustScratch {
+    pub fn new() -> Self {
+        Self {
+            dna: Vec::with_capacity(4096),
+            tri: Vec::with_capacity(4096),
+            p_list: Vec::with_capacity(128),
+            p_scratch: Vec::with_capacity(128),
+        }
+    }
+}
+
+impl Default for DustScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[inline]
+fn resize_uninit_u8(buf: &mut Vec<u8>, len: usize) {
+    if buf.len() < len {
+        buf.reserve(len - buf.len());
+    }
+    unsafe { buf.set_len(len); }
+}
+
 /// Mask a single ASCII DNA sequence using exact SDUST Algorithm 1.
 /// Handles multi-threading inside long chromosomes (`len >= 131072` when `threads > 1`)
 /// via exact overlapped tiling with mathematically identical `-linker` merging.
@@ -47,32 +80,62 @@ pub fn mask_dna_sequence(
     simd_level: SimdLevel,
     threads: usize,
 ) -> Vec<(u32, u32)> {
+    let mut scratch = DustScratch::new();
+    mask_dna_sequence_with_scratch(seq, params, simd_level, threads, &mut scratch)
+}
+
+/// Mask a single ASCII DNA sequence reusing `scratch` buffers across sequences.
+pub fn mask_dna_sequence_with_scratch(
+    seq: &[u8],
+    params: DustParams,
+    simd_level: SimdLevel,
+    threads: usize,
+    scratch: &mut DustScratch,
+) -> Vec<(u32, u32)> {
     let len = seq.len();
     if len < 3 {
         return Vec::new();
     }
 
     // Step 1: SIMD-encode DNA to {0,1,2,3} with sentinel 4 for N/'-'.
-    let mut dna = vec![0u8; len];
-    let has_n = simd::encode_dna(seq, &mut dna, simd_level);
+    resize_uninit_u8(&mut scratch.dna, len);
+    let dna = &mut scratch.dna[..len];
+    let has_n = simd::encode_dna(seq, dna, simd_level);
 
     // If sequence has any `N` / `-`, split out hard-gap runs (> window N's) which are masked
     // verbatim without `-linker` merging, and replace isolated/short N's deterministically.
     if has_n {
-        return mask_dna_with_ns(&mut dna, params, simd_level);
+        return mask_dna_with_ns(
+            dna,
+            params,
+            simd_level,
+            threads,
+            &mut scratch.tri,
+            &mut scratch.p_list,
+            &mut scratch.p_scratch,
+        );
     }
 
     // Step 2: SIMD-pack 6-bit triplets.
     let n_tri = len - 2;
-    let mut tri = vec![0u8; n_tri];
-    simd::pack_triplets(&dna, &mut tri, simd_level);
+    resize_uninit_u8(&mut scratch.tri, n_tri);
+    let tri = &mut scratch.tri[..n_tri];
+    simd::pack_triplets(dna, tri, simd_level);
 
     // Parallel chunked SDUST for long contigs when threads > 1
     if threads > 1 && n_tri >= 131_072 {
-        mask_triplets_parallel(&tri, params, threads)
+        mask_triplets_parallel(tri, params, threads)
     } else {
         let mut raw = Vec::new();
-        sdust_range(&tri, 0, n_tri, params, &mut raw);
+        sdust_range_with_scratch(
+            tri,
+            0,
+            n_tri,
+            params,
+            &mut scratch.p_list,
+            &mut scratch.p_scratch,
+            &mut raw,
+        );
         merge_intervals(&mut raw, params.linker as u32);
         raw
     }
@@ -83,6 +146,10 @@ fn mask_dna_with_ns(
     dna: &mut [u8],
     params: DustParams,
     simd_level: SimdLevel,
+    threads: usize,
+    tri_buf: &mut Vec<u8>,
+    p_list: &mut Vec<Perfect>,
+    p_scratch: &mut Vec<Perfect>,
 ) -> Vec<(u32, u32)> {
     let len = dna.len();
     let w = params.window;
@@ -115,10 +182,14 @@ fn mask_dna_with_ns(
 
     if hard_gaps.is_empty() {
         let n_tri = len - 2;
-        let mut tri = vec![0u8; n_tri];
-        simd::pack_triplets(dna, &mut tri, simd_level);
+        resize_uninit_u8(tri_buf, n_tri);
+        let tri = &mut tri_buf[..n_tri];
+        simd::pack_triplets(dna, tri, simd_level);
+        if threads > 1 && n_tri >= 131_072 {
+            return mask_triplets_parallel(tri, params, threads);
+        }
         let mut out = Vec::new();
-        sdust_range(&tri, 0, n_tri, params, &mut out);
+        sdust_range_with_scratch(tri, 0, n_tri, params, p_list, p_scratch, &mut out);
         merge_intervals(&mut out, params.linker as u32);
         return out;
     }
@@ -129,11 +200,18 @@ fn mask_dna_with_ns(
     for &(gs, ge) in &hard_gaps {
         if gs > seg_start && gs - seg_start >= 3 {
             let seg = &dna[seg_start..gs];
-            let mut tri = vec![0u8; seg.len() - 2];
-            simd::pack_triplets(seg, &mut tri, simd_level);
-            let mut local = Vec::new();
-            sdust_range(&tri, 0, tri.len(), params, &mut local);
-            merge_intervals(&mut local, params.linker as u32);
+            let n_tri = seg.len() - 2;
+            resize_uninit_u8(tri_buf, n_tri);
+            let tri = &mut tri_buf[..n_tri];
+            simd::pack_triplets(seg, tri, simd_level);
+            let local = if threads > 1 && n_tri >= 131_072 {
+                mask_triplets_parallel(tri, params, threads)
+            } else {
+                let mut v = Vec::new();
+                sdust_range_with_scratch(tri, 0, n_tri, params, p_list, p_scratch, &mut v);
+                merge_intervals(&mut v, params.linker as u32);
+                v
+            };
             let off = seg_start as u32;
             for (a, b) in local {
                 result.push((a + off, b + off));
@@ -144,11 +222,18 @@ fn mask_dna_with_ns(
     }
     if len > seg_start && len - seg_start >= 3 {
         let seg = &dna[seg_start..len];
-        let mut tri = vec![0u8; seg.len() - 2];
-        simd::pack_triplets(seg, &mut tri, simd_level);
-        let mut local = Vec::new();
-        sdust_range(&tri, 0, tri.len(), params, &mut local);
-        merge_intervals(&mut local, params.linker as u32);
+        let n_tri = seg.len() - 2;
+        resize_uninit_u8(tri_buf, n_tri);
+        let tri = &mut tri_buf[..n_tri];
+        simd::pack_triplets(seg, tri, simd_level);
+        let local = if threads > 1 && n_tri >= 131_072 {
+            mask_triplets_parallel(tri, params, threads)
+        } else {
+            let mut v = Vec::new();
+            sdust_range_with_scratch(tri, 0, n_tri, params, p_list, p_scratch, &mut v);
+            merge_intervals(&mut v, params.linker as u32);
+            v
+        };
         let off = seg_start as u32;
         for (a, b) in local {
             result.push((a + off, b + off));
@@ -185,7 +270,7 @@ pub fn mask_triplets_parallel(
         return raw;
     }
 
-    let chunk_size = (n_tri + n_chunks - 1) / n_chunks;
+    let chunk_size = n_tri.div_ceil(n_chunks);
     let mut per_chunk: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_chunks];
 
     std::thread::scope(|s| {
@@ -220,6 +305,21 @@ pub fn sdust_range(
     params: DustParams,
     out: &mut Vec<(u32, u32)>,
 ) {
+    let cap = params.window.saturating_sub(2).min(128);
+    let mut p_list: Vec<Perfect> = Vec::with_capacity(cap);
+    let mut p_scratch: Vec<Perfect> = Vec::with_capacity(cap);
+    sdust_range_with_scratch(tri, emit_start, emit_end, params, &mut p_list, &mut p_scratch, out);
+}
+
+fn sdust_range_with_scratch(
+    tri: &[u8],
+    emit_start: usize,
+    emit_end: usize,
+    params: DustParams,
+    p_list: &mut Vec<Perfect>,
+    p_scratch: &mut Vec<Perfect>,
+    out: &mut Vec<(u32, u32)>,
+) {
     let n_tri = tri.len();
     if emit_start >= emit_end || n_tri < 2 || params.window < 3 {
         return;
@@ -239,10 +339,8 @@ pub fn sdust_range(
     let mut w_start: usize = run_start;
     let mut l_pos: usize = run_start;
 
-    // Perfect intervals `P`, maintained sorted by `start` DESCENDING (head = largest start).
-    // Maximum size is bounded by `w_tri` (<= 1024; typically <= 62).
-    let mut p_list: Vec<Perfect> = Vec::with_capacity(w_tri.min(128));
-    let mut p_scratch: Vec<Perfect> = Vec::with_capacity(w_tri.min(128));
+    p_list.clear();
+    p_scratch.clear();
 
     let save_at = |target_start: u32, p_list: &mut Vec<Perfect>, out: &mut Vec<(u32, u32)>| {
         // Since `p_list` is sorted by `start` descending, entries with `start == target_start`
@@ -272,7 +370,9 @@ pub fn sdust_range(
     for t in run_start..run_end {
         // 1. Shift window left boundary if window already holds `w_tri` triplets.
         if t - w_start >= w_tri {
-            save_at(w_start as u32, &mut p_list, out);
+            if !p_list.is_empty() {
+                save_at(w_start as u32, p_list, out);
+            }
             let old_tri = tri[w_start] as usize;
             let cw = c_w[old_tri] - 1;
             c_w[old_tri] = cw;
@@ -398,14 +498,14 @@ pub fn sdust_range(
 
         if inserted_any {
             p_scratch.extend_from_slice(&p_list[prev_emit_idx..]);
-            std::mem::swap(&mut p_list, &mut p_scratch);
+            std::mem::swap(p_list, p_scratch);
         }
     }
 
     // 5. Flush all remaining perfect intervals in `p_list` from smallest `start` upward.
     while !p_list.is_empty() {
         let s = p_list.last().unwrap().start;
-        save_at(s, &mut p_list, out);
+        save_at(s, p_list, out);
     }
 }
 

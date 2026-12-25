@@ -166,3 +166,19 @@ size_t blastmask_find_next_trigger_avx2(const double *h, size_t n, size_t start,
     }
     return n;
 }
+
+size_t blastmask_find_newline_avx2(const uint8_t *src, size_t len) {
+    const __m256i v_nl = _mm256_set1_epi8('\n');
+    size_t i = 0;
+    for (; i + 32 <= len; i += 32) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(src + i));
+        int mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_nl));
+        if (mask != 0) {
+            return i + (size_t)__builtin_ctz((unsigned int)mask);
+        }
+    }
+    for (; i < len; i++) {
+        if (src[i] == '\n') return i;
+    }
+    return len;
+}

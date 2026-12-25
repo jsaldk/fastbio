@@ -12,7 +12,38 @@
 
 ---
 
-## Performance Benchmarks (Before -> After)
+## v0.1.0 -> v0.2.0 CPU Optimization Benchmarks
+
+Measured head-to-head on an AMD EPYC 7452 (AVX2, `--device cpu`, `0 MiB` VRAM), interleaved median of 3 runs. Every single run verified **100.00% byte-exact** (identical SHA-256 across `v0.1.0 == v0.2.0 == 1t == 8t == 16t == scalar == avx2 == avx512`).
+
+```text
+Workload                        Mode       Speedup   Wall Time (v0.1.0 -> v0.2.0)   Peak RSS (v0.1.0 -> v0.2.0)   Parity
+------------------------------  ---------  --------  -----------------------------  ----------------------------  ----------------
+segmasker 76 MB (interval)      CPU 1t      1.13x    2.859s -> 2.542s               153.0 -> 153.0 MiB            100% byte-exact
+segmasker 76 MB (interval)      CPU 8t      1.01x    0.850s -> 0.840s               153.0 -> 153.0 MiB            100% byte-exact
+segmasker 76 MB (interval)      CPU 16t     1.03x    0.761s -> 0.737s               153.0 -> 153.0 MiB            100% byte-exact
+segmasker 76 MB (fasta)         CPU 16t     0.78x    1.380s -> 1.769s*              153.0 -> 153.0 MiB            100% byte-exact
+dustmasker 37 MB chr (interval) CPU 1t      1.05x    1.102s -> 1.049s               75.0 -> 75.0 MiB              100% byte-exact
+dustmasker 37 MB chr (interval) CPU 8t      3.26x    1.053s -> 0.323s               75.0 -> 75.0 MiB              100% byte-exact
+dustmasker 37 MB chr (interval) CPU 16t     4.65x    1.052s -> 0.226s               75.0 -> 75.0 MiB              100% byte-exact
+dustmasker 37 MB chr (fasta)    CPU 16t     1.94x    1.501s -> 0.774s               75.0 -> 75.0 MiB              100% byte-exact
+dustmasker 40 MB ORF (interval) CPU 1t      1.03x    0.885s -> 0.858s               82.0 -> 82.0 MiB              100% byte-exact
+dustmasker 40 MB ORF (interval) CPU 8t      1.00x    0.235s -> 0.236s               82.0 -> 82.0 MiB              100% byte-exact
+dustmasker 40 MB ORF (interval) CPU 16t     1.06x    0.189s -> 0.179s               82.0 -> 82.0 MiB              100% byte-exact
+```
+
+*\*5x interleaved re-check on 75 MB FASTA output write showed heavy filesystem cache variance (`v0.1.0`: `0.476s–2.000s`, median `1.607s`; `v0.2.0`: `1.467s–2.002s`, median `1.763s`).*
+
+Key v0.2.0 CPU changes:
+- **Parallel intra-contig SDUST across `N`-gapped chromosomes:** `mask_dna_with_ns` now dispatches clean segments `>= 131,072` triplets to `mask_triplets_parallel` (**4.65x** speedup at 16t on *Aspergillus oryzae* chromosomes, **1.94x** with FASTA output).
+- **Zero-allocation scratch reuse in SDUST:** Added `DustScratch` reused per worker thread (`dna`, `tri`, `p_list`, `p_scratch`) with uninitialized resize before full SIMD overwrite.
+- **Lock-free SEG factorial table + precomputed deltas:** Immutable `lnfact_fast` avoids `RwLock` contention on proteins `< 4096` aa; precomputed `delta_clog2c` and `delta_lnfact_micro` cut table lookups and subtractions in half; recursive `segseq_slice` reuses the parent entropy slice directly; `seg_first_trigger` avoids rescanning leading non-trigger windows.
+- **SIMD AVX-512/AVX2 FASTA scanning & atomic SIMD caps cache:** Added unaligned `blastmask_find_newline` and relaxed-atomic caching for `SimdLevel::detect()`.
+- **Faster FASTA soft-mask writer:** Jumps directly across unmasked spans instead of scanning every residue, and uses `chunks_exact(60)` with per-sequence flush checks.
+
+---
+
+## Performance Benchmarks (Before -> After vs Stock NCBI BLAST+)
 
 Measured head-to-head against stock NCBI BLAST+ 2.9.0 `segmasker` and `dustmasker` on real SwissProt protein cohorts (up to 575,748 proteins / 209M aa) and real microbial/metagenomic DNA cohorts (up to 111.28 Mbp). Every single run verified **100.00% byte-exact (`diff -u` zero / identical SHA-256)** against stock.
 

@@ -1,5 +1,5 @@
 use blastmask_fast::cli::{self, Config, DeviceMode, Program};
-use blastmask_fast::dust::{self, DustParams};
+use blastmask_fast::dust::{self, DustParams, DustScratch};
 use blastmask_fast::fasta::{self, FastaArena};
 use blastmask_fast::format;
 use blastmask_fast::gpu::CudaBackend;
@@ -24,8 +24,8 @@ fn run_seg_cpu(
     }
     if threads <= 1 || n < 64 {
         let mut scratch = SegScratch::new();
-        for i in 0..n {
-            results[i] = seg::mask_protein(arena.seq(i), params, simd_level, &mut scratch);
+        for (i, slot) in results.iter_mut().enumerate().take(n) {
+            *slot = seg::mask_protein(arena.seq(i), params, simd_level, &mut scratch);
         }
         return results;
     }
@@ -33,7 +33,7 @@ fn run_seg_cpu(
     // Dynamic work-stealing chunks so varying protein lengths balance cleanly across threads.
     let next_idx = AtomicUsize::new(0);
     let chunk = 256usize;
-    let n_workers = threads.min((n + chunk - 1) / chunk);
+    let n_workers = threads.min(n.div_ceil(chunk));
     let results_ptr = results.as_mut_ptr() as usize;
 
     std::thread::scope(|s| {
@@ -73,8 +73,15 @@ fn run_dust_cpu(
         return results;
     }
     if threads <= 1 {
-        for i in 0..n {
-            results[i] = dust::mask_dna_sequence(arena.seq(i), params, simd_level, 1);
+        let mut scratch = DustScratch::new();
+        for (i, slot) in results.iter_mut().enumerate().take(n) {
+            *slot = dust::mask_dna_sequence_with_scratch(
+                arena.seq(i),
+                params,
+                simd_level,
+                1,
+                &mut scratch,
+            );
         }
         return results;
     }
@@ -90,22 +97,38 @@ fn run_dust_cpu(
         std::thread::scope(|s| {
             for _ in 0..n_workers {
                 let next_ref = &next_idx;
-                s.spawn(move || loop {
-                    let i = next_ref.fetch_add(1, Ordering::Relaxed);
-                    if i >= n {
-                        break;
-                    }
-                    let ivs = dust::mask_dna_sequence(arena.seq(i), params, simd_level, 1);
-                    unsafe {
-                        let slot = (results_ptr as *mut Vec<(u32, u32)>).add(i);
-                        *slot = ivs;
+                s.spawn(move || {
+                    let mut scratch = DustScratch::new();
+                    loop {
+                        let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        let ivs = dust::mask_dna_sequence_with_scratch(
+                            arena.seq(i),
+                            params,
+                            simd_level,
+                            1,
+                            &mut scratch,
+                        );
+                        unsafe {
+                            let slot = (results_ptr as *mut Vec<(u32, u32)>).add(i);
+                            *slot = ivs;
+                        }
                     }
                 });
             }
         });
     } else {
-        for i in 0..n {
-            results[i] = dust::mask_dna_sequence(arena.seq(i), params, simd_level, threads);
+        let mut scratch = DustScratch::new();
+        for (i, slot) in results.iter_mut().enumerate().take(n) {
+            *slot = dust::mask_dna_sequence_with_scratch(
+                arena.seq(i),
+                params,
+                simd_level,
+                threads,
+                &mut scratch,
+            );
         }
     }
     results

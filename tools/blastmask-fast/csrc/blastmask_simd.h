@@ -55,25 +55,33 @@ void blastmask_normalize_upper_avx2(const uint8_t *src, uint8_t *dst, size_t len
 void blastmask_normalize_upper_avx512(const uint8_t *src, uint8_t *dst, size_t len, int mode);
 
 /*
- * Fast-path scan of encoded AA sequence for any window of length `window`
+ * Fast-path scan of encoded AA sequence for the first window of length `window`
  * that could trigger SEG (entropy <= locut + 1e-9, bogus <= 2).
- * Returns 1 if any candidate trigger exists, 0 if guaranteed zero masks.
+ * Returns the first candidate window index, or `len - window + 1` if guaranteed zero masks.
  */
-int blastmask_seg_has_trigger(
+size_t blastmask_seg_has_trigger(
     const uint8_t *aa,
     size_t len,
     uint32_t window,
-    const double *clog2c,
+    const double *delta_clog2c,
     const double *thresh_lo,
     int level
 );
-int blastmask_seg_has_trigger_scalar(
+size_t blastmask_seg_has_trigger_scalar(
     const uint8_t *aa,
     size_t len,
     uint32_t window,
-    const double *clog2c,
+    const double *delta_clog2c,
     const double *thresh_lo
 );
+
+/*
+ * Find offset of first '\n' byte in src[0..len). Returns len if not found.
+ */
+size_t blastmask_find_newline(const uint8_t *src, size_t len, int level);
+size_t blastmask_find_newline_scalar(const uint8_t *src, size_t len);
+size_t blastmask_find_newline_avx2(const uint8_t *src, size_t len);
+size_t blastmask_find_newline_avx512(const uint8_t *src, size_t len);
 
 /*
  * Scan H[0..n) for first index >= start with (H[i] >= 0.0 && H[i] <= locut).

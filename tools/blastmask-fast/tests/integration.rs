@@ -78,9 +78,9 @@ fn test_dust_known_intervals_and_parallel_equivalence() {
     let mut big = Vec::with_capacity(200_000);
     let mut x = 0x12345678u32;
     for i in 0..200_000 {
-        if (i >= 49_950 && i < 50_150) || (i >= 131_000 && i < 131_300) {
+        if (49_950..50_150).contains(&i) || (131_000..131_300).contains(&i) {
             big.push(b'A');
-        } else if i >= 99_900 && i < 100_100 {
+        } else if (99_900..100_100).contains(&i) {
             big.push(if (i & 1) == 0 { b'C' } else { b'A' });
         } else {
             x = x.wrapping_mul(1664525).wrapping_add(1013904223);

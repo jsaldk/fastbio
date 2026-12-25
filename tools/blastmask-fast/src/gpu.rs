@@ -212,7 +212,7 @@ impl CudaBackend {
         locut: f64,
         hicut: f64,
     ) -> Result<Vec<(u32, u32, u32)>, String> {
-        let mut cap: usize = (seq_lens.len() * 2).max(65_536).min(32_000_000);
+        let mut cap: usize = (seq_lens.len() * 2).clamp(65_536, 32_000_000);
         loop {
             let mut out_sid = vec![0u32; cap];
             let mut out_from = vec![0u32; cap];
@@ -259,7 +259,7 @@ impl CudaBackend {
         window: usize,
         level: usize,
     ) -> Result<Vec<(u32, u32, u32)>, String> {
-        let mut cap: usize = (flat_ascii.len() / 64).max(65_536).min(32_000_000);
+        let mut cap: usize = (flat_ascii.len() / 64).clamp(65_536, 32_000_000);
         loop {
             let mut out_sid = vec![0u32; cap];
             let mut out_from = vec![0u32; cap];

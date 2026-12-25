@@ -10,6 +10,7 @@ const ALPHASIZE: usize = 20;
 const LN_ALPHASIZE: f64 = 2.995732273553991; // ln(20)
 const MAX_BOGUS: u32 = 2;
 const MAX_TRIM: usize = 50;
+const LNFACT_FAST_MAX: usize = 4096;
 
 /// Precomputed SEG lookup tables shared across threads.
 pub struct SegParams {
@@ -19,29 +20,37 @@ pub struct SegParams {
     pub downset: usize,
     pub upset: usize,
     pub clog2c: Vec<f64>,
+    pub delta_clog2c: Vec<f64>,
     pub thresh_lo: Vec<f64>,
     pub lnfact_micro: [i64; 101],
+    pub delta_lnfact_micro: [i64; 101],
+    lnfact_fast: Vec<f64>,
     lnfact_cache: RwLock<Vec<f64>>,
 }
 
 impl SegParams {
     pub fn new(window: usize, locut: f64, hicut: f64) -> Self {
-        let downset = (window + 1) / 2 - 1;
-        let upset = window - (window + 1) / 2;
+        let downset = window.div_ceil(2) - 1;
+        let upset = window - window.div_ceil(2);
         let mut clog2c = vec![0.0_f64; window + 1];
-        for c in 1..=window {
+        for (c, slot) in clog2c.iter_mut().enumerate().skip(1) {
             let cf = c as f64;
-            clog2c[c] = cf * cf.log2();
+            *slot = cf * cf.log2();
+        }
+        let mut delta_clog2c = vec![0.0_f64; window + 1];
+        for c in 0..window {
+            delta_clog2c[c] = clog2c[c + 1] - clog2c[c];
         }
         // Fast-path threshold with conservative 1e-9 slack so no borderline window is missed.
         let mut thresh_lo = vec![0.0_f64; window + 1];
-        for v in 1..=window {
+        for (v, slot) in thresh_lo.iter_mut().enumerate().skip(1) {
             let vf = v as f64;
-            thresh_lo[v] = vf * (vf.log2() - locut) - 1e-9;
+            *slot = vf * (vf.log2() - locut) - 1e-9;
         }
-        let init_n = 4096.max(window + 64);
+        let init_n = LNFACT_FAST_MAX.max(window + 64);
         let mut lnfact = vec![0.0_f64; init_n + 1];
         let mut lnfact_micro = [0i64; 101];
+        let mut delta_lnfact_micro = [0i64; 101];
         let mut acc = 0.0_f64;
         for k in 1..=init_n {
             acc += (k as f64).ln();
@@ -54,6 +63,10 @@ impl SegParams {
                 lnfact[k] = acc;
             }
         }
+        for k in 0..100 {
+            delta_lnfact_micro[k] = lnfact_micro[k + 1] - lnfact_micro[k];
+        }
+        let lnfact_fast = lnfact.clone();
         Self {
             window,
             locut,
@@ -61,17 +74,20 @@ impl SegParams {
             downset,
             upset,
             clog2c,
+            delta_clog2c,
             thresh_lo,
             lnfact_micro,
+            delta_lnfact_micro,
+            lnfact_fast,
             lnfact_cache: RwLock::new(lnfact),
         }
     }
 
-    pub fn ensure_lnfact(&self, max_n: usize) -> Vec<f64> {
+    pub fn ensure_lnfact(&self, max_n: usize) {
         {
             let r = self.lnfact_cache.read().unwrap();
             if max_n < r.len() {
-                return Vec::new(); // signal caller to use cached slice
+                return;
             }
         }
         let mut w = self.lnfact_cache.write().unwrap();
@@ -83,7 +99,6 @@ impl SegParams {
                 w[k] = w[k - 1] + (k as f64).ln();
             }
         }
-        Vec::new()
     }
 }
 
@@ -116,43 +131,80 @@ pub fn mask_protein(
     scratch: &mut SegScratch,
 ) -> Vec<(u32, u32)> {
     let len = seq.len();
-    if len < params.window {
+    let w = params.window;
+    if len < w {
         return Vec::new();
     }
-    scratch.encoded.resize(len, 0);
+    if scratch.encoded.len() < len {
+        scratch.encoded.reserve(len - scratch.encoded.len());
+    }
+    unsafe { scratch.encoded.set_len(len); }
     simd::encode_aa(seq, &mut scratch.encoded, simd_level);
 
     // O(L) fast-path check: skip sequences with guaranteed zero triggers.
-    if !simd::seg_has_trigger(
+    let n_win = len - w + 1;
+    let first_trig = simd::seg_first_trigger(
         &scratch.encoded,
-        params.window as u32,
-        &params.clog2c,
+        w as u32,
+        &params.delta_clog2c,
         &params.thresh_lo,
         simd_level,
-    ) {
+    );
+    if first_trig >= n_win {
         return Vec::new();
     }
 
-    let mut out = Vec::new();
-    let _ = params.ensure_lnfact(len);
-    let lnfact_guard = params.lnfact_cache.read().unwrap();
-    let lnfact = lnfact_guard.as_slice();
-
-    // Clone slice reference via split borrow on scratch
+    if scratch.ent.len() < n_win {
+        scratch.ent.reserve(n_win - scratch.ent.len());
+    }
+    unsafe { scratch.ent.set_len(n_win); }
     let aa = scratch.encoded.as_slice();
-    segseq_slice(aa, 0, len, params, simd_level, lnfact, &mut scratch.ent, &mut out);
+    let ent_slice = &mut scratch.ent[..n_win];
+    compute_window_entropies(aa, w, &params.clog2c, &params.delta_clog2c, ent_slice);
+
+    let mut out = Vec::new();
+    if len < params.lnfact_fast.len() {
+        // Lock-free fast path covering >99.99% of proteins.
+        segseq_slice(
+            aa,
+            0,
+            len,
+            first_trig,
+            params,
+            simd_level,
+            params.lnfact_fast.as_slice(),
+            ent_slice,
+            &mut out,
+        );
+    } else {
+        params.ensure_lnfact(len);
+        let lnfact_guard = params.lnfact_cache.read().unwrap();
+        segseq_slice(
+            aa,
+            0,
+            len,
+            first_trig,
+            params,
+            simd_level,
+            lnfact_guard.as_slice(),
+            ent_slice,
+            &mut out,
+        );
+    }
     out
 }
 
-/// Core SEG routine on encoded slice `aa[offset .. offset + len]`.
+/// Core SEG routine on encoded slice `aa[offset .. offset + len]` reusing precomputed `ent_buf`.
+#[allow(clippy::too_many_arguments)]
 fn segseq_slice(
     aa: &[u8],
     offset: usize,
     len: usize,
+    start_i: usize,
     params: &SegParams,
     simd_level: SimdLevel,
     lnfact: &[f64],
-    ent_buf: &mut Vec<f64>,
+    ent_buf: &[f64],
     out: &mut Vec<(u32, u32)>,
 ) {
     let w = params.window;
@@ -161,16 +213,12 @@ fn segseq_slice(
     }
     let sub = &aa[offset..offset + len];
     let n_win = len - w + 1;
-    ent_buf.resize(n_win, -1.0);
-    compute_window_entropies(sub, w, &params.clog2c, ent_buf);
-
     let downset = params.downset;
-    let upset = params.upset;
     let locut = params.locut;
     let hicut = params.hicut;
 
-    let mut lowlim: usize = 0; // in window-index space [0 .. n_win)
-    let mut i: usize = 0;
+    let mut lowlim: usize = 0;
+    let mut i: usize = start_i;
 
     while i < n_win {
         let trig = simd::find_next_trigger(ent_buf, i, locut, simd_level);
@@ -197,29 +245,30 @@ fn segseq_slice(
         // Convert window indices [loi ..= hii] to residue coordinates inside `sub`:
         let raw_left = loi;
         let raw_right = hii + w - 1;
-        let (trim_l, trim_r) = trim_segment(sub, raw_left, raw_right, lnfact, &params.lnfact_micro);
-
-        // If the trimmed segment ends strictly before the trigger center, resume scanning after it;
-        // if trimming left a substantial prefix before `trim_l`, recurse on that prefix.
-        let left_center = trim_l.saturating_add(downset);
-        let right_center = trim_r.saturating_sub(upset);
+        let (trim_l, trim_r) = trim_segment(
+            sub,
+            raw_left,
+            raw_right,
+            lnfact,
+            &params.lnfact_micro,
+            &params.delta_lnfact_micro,
+        );
 
         if trim_l > raw_left && trim_l > lowlim + downset {
-            // Check if there was a region before `trim_l` inside [lowlim ..] that was skipped.
-            // Classic SEG checks `if (leftend > lowlim)` on center coordinates:
-            // Wait: if `leftend > lowlim`, recurse on `[lowlim .. leftend - 1]`.
             let rec_start = lowlim;
             let rec_end = trim_l; // exclusive
             if rec_end > rec_start && (rec_end - rec_start) >= w {
-                let mut rec_ent = Vec::new();
+                let rec_len = rec_end - rec_start;
+                let rec_nwin = rec_len - w + 1;
                 segseq_slice(
                     aa,
                     offset + rec_start,
-                    rec_end - rec_start,
+                    rec_len,
+                    0,
                     params,
                     simd_level,
                     lnfact,
-                    &mut rec_ent,
+                    &ent_buf[rec_start..rec_start + rec_nwin],
                     out,
                 );
             }
@@ -227,10 +276,6 @@ fn segseq_slice(
 
         out.push(((offset + trim_l) as u32, (offset + trim_r) as u32));
 
-        // Advance `i` and `lowlim` in window-start coordinates per Wootton & Federhen (1993):
-        // In center coordinates: i_c = min(hii_c, trim_r + downset); lowlim_c = i_c + 1.
-        // Converting to window-start coordinates (w = c - downset): next = min(hii, trim_r) + 1.
-        let _ = (left_center, right_center);
         let next_pos = hii.min(trim_r) + 1;
         lowlim = next_pos;
         i = next_pos;
@@ -240,7 +285,13 @@ fn segseq_slice(
 /// Compute exact Shannon entropy for every window `[i .. i + w)` in `sub`.
 /// Windows with `bogus > MAX_BOGUS` or `valid == 0` receive `-1.0`.
 #[inline]
-fn compute_window_entropies(sub: &[u8], w: usize, clog2c: &[f64], ent: &mut [f64]) {
+fn compute_window_entropies(
+    sub: &[u8],
+    w: usize,
+    clog2c: &[f64],
+    delta_clog2c: &[f64],
+    ent: &mut [f64],
+) {
     let mut counts = [0u32; 21];
     let mut sum_cl = 0.0_f64;
 
@@ -249,7 +300,7 @@ fn compute_window_entropies(sub: &[u8], w: usize, clog2c: &[f64], ent: &mut [f64
         let c = counts[idx];
         counts[idx] = c + 1;
         if idx < ALPHASIZE {
-            sum_cl += clog2c[(c + 1) as usize] - clog2c[c as usize];
+            sum_cl += delta_clog2c[c as usize];
         }
     }
 
@@ -274,12 +325,12 @@ fn compute_window_entropies(sub: &[u8], w: usize, clog2c: &[f64], ent: &mut [f64
             let co = counts[out_a];
             counts[out_a] = co - 1;
             if out_a < ALPHASIZE {
-                sum_cl += clog2c[(co - 1) as usize] - clog2c[co as usize];
+                sum_cl -= delta_clog2c[(co - 1) as usize];
             }
             let ci = counts[in_a];
             counts[in_a] = ci + 1;
             if in_a < ALPHASIZE {
-                sum_cl += clog2c[(ci + 1) as usize] - clog2c[ci as usize];
+                sum_cl += delta_clog2c[ci as usize];
             }
         }
         // Periodically recompute exact sum_cl every 256 steps to guarantee zero FP drift
@@ -357,6 +408,7 @@ fn trim_segment(
     raw_right: usize,
     lnfact: &[f64],
     lnfact_micro: &[i64; 101],
+    delta_micro: &[i64; 101],
 ) -> (usize, usize) {
     let seg = &sub[raw_left..=raw_right];
     let seg_len = seg.len();
@@ -392,13 +444,13 @@ fn trim_segment(
                 counts[idx] = old_c + 1;
                 if idx < ALPHASIZE {
                     let new_c = old_c + 1;
-                    perm_denom += lnfact_micro[new_c as usize] - lnfact_micro[old_c as usize];
+                    perm_denom += delta_micro[old_c as usize];
                     let mo = mult[old_c as usize];
                     mult[old_c as usize] = mo - 1;
-                    ass_denom += lnfact_micro[(mo - 1) as usize] - lnfact_micro[mo as usize];
+                    ass_denom -= delta_micro[(mo - 1) as usize];
                     let mn = mult[new_c as usize];
                     mult[new_c as usize] = mn + 1;
-                    ass_denom += lnfact_micro[(mn + 1) as usize] - lnfact_micro[mn as usize];
+                    ass_denom += delta_micro[mn as usize];
                 }
             }
 
@@ -415,25 +467,25 @@ fn trim_segment(
                     counts[out_a] = old_c - 1;
                     if out_a < ALPHASIZE {
                         let new_c = old_c - 1;
-                        perm_denom += lnfact_micro[new_c as usize] - lnfact_micro[old_c as usize];
+                        perm_denom -= delta_micro[new_c as usize];
                         let mo = mult[old_c as usize];
                         mult[old_c as usize] = mo - 1;
-                        ass_denom += lnfact_micro[(mo - 1) as usize] - lnfact_micro[mo as usize];
+                        ass_denom -= delta_micro[(mo - 1) as usize];
                         let mn = mult[new_c as usize];
                         mult[new_c as usize] = mn + 1;
-                        ass_denom += lnfact_micro[(mn + 1) as usize] - lnfact_micro[mn as usize];
+                        ass_denom += delta_micro[mn as usize];
                     }
                     let old_c = counts[in_a];
                     counts[in_a] = old_c + 1;
                     if in_a < ALPHASIZE {
                         let new_c = old_c + 1;
-                        perm_denom += lnfact_micro[new_c as usize] - lnfact_micro[old_c as usize];
+                        perm_denom += delta_micro[old_c as usize];
                         let mo = mult[old_c as usize];
                         mult[old_c as usize] = mo - 1;
-                        ass_denom += lnfact_micro[(mo - 1) as usize] - lnfact_micro[mo as usize];
+                        ass_denom -= delta_micro[(mo - 1) as usize];
                         let mn = mult[new_c as usize];
                         mult[new_c as usize] = mn + 1;
-                        ass_denom += lnfact_micro[(mn + 1) as usize] - lnfact_micro[mn as usize];
+                        ass_denom += delta_micro[mn as usize];
                     }
                 }
                 let denom = perm_denom + ass_denom;

@@ -153,3 +153,19 @@ size_t blastmask_find_next_trigger_avx512(const double *h, size_t n, size_t star
     }
     return n;
 }
+
+size_t blastmask_find_newline_avx512(const uint8_t *src, size_t len) {
+    const __m512i v_nl = _mm512_set1_epi8('\n');
+    size_t i = 0;
+    for (; i + 64 <= len; i += 64) {
+        __m512i v = _mm512_loadu_si512((const void *)(src + i));
+        __mmask64 m = _mm512_cmpeq_epi8_mask(v, v_nl);
+        if (m != 0ULL) {
+            return i + (size_t)__builtin_ctzll((unsigned long long)m);
+        }
+    }
+    for (; i < len; i++) {
+        if (src[i] == '\n') return i;
+    }
+    return len;
+}

@@ -81,10 +81,10 @@ fn write_interval<W: Write>(
     cfg: &Config,
 ) -> io::Result<()> {
     let mut buf = Vec::with_capacity(1 << 20);
-    for idx in 0..arena.len() {
+    for (idx, ivs) in masks.iter().enumerate().take(arena.len()) {
         write_header(&mut buf, arena.header(idx), cfg.parse_seqids, cfg.program)?;
         buf.push(b'\n');
-        for &(from, to) in &masks[idx] {
+        for &(from, to) in ivs {
             push_u32(&mut buf, from);
             buf.extend_from_slice(b" - ");
             push_u32(&mut buf, to);
@@ -112,51 +112,56 @@ fn write_fasta<W: Write>(
     let mut seq_buf = Vec::with_capacity(4096);
     let mut out_buf = Vec::with_capacity(1 << 20);
 
-    for idx in 0..arena.len() {
+    for (idx, ivs) in masks.iter().enumerate().take(arena.len()) {
         write_header(&mut out_buf, arena.header(idx), cfg.parse_seqids, cfg.program)?;
         out_buf.push(b'\n');
 
         let seq = arena.seq(idx);
         let len = seq.len();
-        seq_buf.resize(len, 0);
+        if seq_buf.len() < len {
+            seq_buf.reserve(len - seq_buf.len());
+        }
+        unsafe { seq_buf.set_len(len); }
         simd::normalize_upper(seq, &mut seq_buf, is_dna, simd_level);
 
         // Lowercase masked ranges using exact BLAST+ streaming interval cursor semantics
-        // (matching CMaskWriterFasta even when SEG emits overlapping or out-of-order intervals).
-        let ivs = &masks[idx];
-        if !ivs.is_empty() {
-            let mut it = 0usize;
-            for pos in 0..len {
-                if it < ivs.len() {
-                    let (from, to) = (ivs[it].0 as usize, ivs[it].1 as usize);
-                    if pos > to {
-                        it += 1;
-                    } else if pos >= from {
-                        let b = &mut seq_buf[pos];
+        // (matching CMaskWriterFasta even when SEG emits overlapping or out-of-order intervals),
+        // jumping directly across unmasked spans instead of scanning every residue.
+        if !ivs.is_empty() && len > 0 {
+            let mut pos = 0usize;
+            for &(from_u32, to_u32) in ivs {
+                if pos >= len {
+                    break;
+                }
+                let from = from_u32 as usize;
+                let to = to_u32 as usize;
+                if pos > to {
+                    pos += 1;
+                    continue;
+                }
+                let start = from.max(pos);
+                let end = to.min(len - 1);
+                if start <= end {
+                    for b in &mut seq_buf[start..=end] {
                         if *b >= b'A' && *b <= b'Z' {
                             *b += 32;
                         }
-                        if pos == to {
-                            it += 1;
-                        }
                     }
-                } else {
-                    break;
                 }
+                pos = to.saturating_add(1);
             }
         }
 
         // Emit 60-character wrapped lines
-        let mut p = 0usize;
-        while p < len {
-            let end = (p + 60).min(len);
-            out_buf.extend_from_slice(&seq_buf[p..end]);
+        let mut chunks = seq_buf.chunks_exact(60);
+        for line in &mut chunks {
+            out_buf.extend_from_slice(line);
             out_buf.push(b'\n');
-            p = end;
-            if out_buf.len() >= (1 << 19) {
-                w.write_all(&out_buf)?;
-                out_buf.clear();
-            }
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            out_buf.extend_from_slice(rem);
+            out_buf.push(b'\n');
         }
         if out_buf.len() >= (1 << 19) {
             w.write_all(&out_buf)?;
@@ -176,12 +181,12 @@ fn write_acclist<W: Write>(
     cfg: &Config,
 ) -> io::Result<()> {
     let mut buf = Vec::with_capacity(1 << 20);
-    for idx in 0..arena.len() {
-        if masks[idx].is_empty() {
+    for (idx, ivs) in masks.iter().enumerate().take(arena.len()) {
+        if ivs.is_empty() {
             continue;
         }
         let hdr = arena.header(idx);
-        for &(from, to) in &masks[idx] {
+        for &(from, to) in ivs {
             write_header(&mut buf, hdr, cfg.parse_seqids, cfg.program)?;
             buf.push(b'\t');
             push_u32(&mut buf, from);
@@ -277,8 +282,7 @@ fn write_seqloc_asn1<W: Write>(
     cfg: &Config,
 ) -> io::Result<()> {
     let _ = cfg;
-    for idx in 0..arena.len() {
-        let ivs = &masks[idx];
+    for (idx, ivs) in masks.iter().enumerate().take(arena.len()) {
         if ivs.is_empty() {
             continue;
         }

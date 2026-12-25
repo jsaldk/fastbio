@@ -1094,7 +1094,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/blastmask-fast/README.md">blastmask-fast</a></b><br><sub>NCBI BLAST+ 2.9.0 (<code>segmasker</code> &amp; <code>dustmasker</code>) · <a href="https://blast.ncbi.nlm.nih.gov/">Code</a> · <a href="https://doi.org/10.1089/cmb.2006.13.1028">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-26-0-50-8x.svg" alt="26.0-50.8x"><br><sub>36.7× <code>segmasker</code> 575k SwissProt (50.8× <code>-w 15</code>) · 26.0× <code>dustmasker</code> 111M (16t)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-26-0-50-8x.svg" alt="26.0-50.8x"><br><sub>36.7× <code>segmasker</code> 575k SwissProt (50.8× <code>-w 15</code>) · 26.0× <code>dustmasker</code> 111M (16t) · v0.2.0: 4.65× chr dust (16t) · 1.94× dust FA (16t) vs v0.1.0</sub></td>
       <td><sub>55.35s → <b>1.51s</b> (575k) · 16.64s → <b>0.64s</b> (111M)</sub></td>
       <td><sub>Pure CPU (0 VRAM)</sub></td>
       <td><sub>100.00% BYTE-EXACT (<code>diff=0</code>) vs BLAST+ 2.9.0</sub></td>

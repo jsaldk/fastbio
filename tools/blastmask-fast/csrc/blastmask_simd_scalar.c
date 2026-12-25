@@ -1,4 +1,5 @@
 #include "blastmask_simd.h"
+#include <string.h>
 
 /* Standard 20 AA alphabet (0..19), 20 = non-standard/bogus. */
 static const uint8_t AA_TABLE[256] = {
@@ -83,14 +84,15 @@ void blastmask_normalize_upper_scalar(const uint8_t *src, uint8_t *dst, size_t l
     }
 }
 
-int blastmask_seg_has_trigger_scalar(
+size_t blastmask_seg_has_trigger_scalar(
     const uint8_t *aa,
     size_t len,
     uint32_t window,
-    const double *clog2c,
+    const double *delta_clog2c,
     const double *thresh_lo
 ) {
     if (window == 0 || len < (size_t)window) return 0;
+    size_t n_win = len - (size_t)window + 1;
     uint32_t counts[21];
     for (int k = 0; k < 21; k++) counts[k] = 0;
 
@@ -100,7 +102,7 @@ int blastmask_seg_has_trigger_scalar(
         uint32_t c = counts[a];
         counts[a] = c + 1;
         if (a < 20) {
-            sum_cl += clog2c[c + 1] - clog2c[c];
+            sum_cl += delta_clog2c[c];
         }
     }
 
@@ -108,11 +110,10 @@ int blastmask_seg_has_trigger_scalar(
     if (bogus <= 2u && window > bogus) {
         uint32_t valid = window - bogus;
         if (sum_cl >= thresh_lo[valid]) {
-            return 1;
+            return 0;
         }
     }
 
-    size_t n_win = len - (size_t)window + 1;
     for (size_t i = 1; i < n_win; i++) {
         uint8_t out_a = aa[i - 1];
         uint8_t in_a = aa[i + (size_t)window - 1];
@@ -120,23 +121,28 @@ int blastmask_seg_has_trigger_scalar(
             uint32_t co = counts[out_a];
             counts[out_a] = co - 1;
             if (out_a < 20) {
-                sum_cl += clog2c[co - 1] - clog2c[co];
+                sum_cl -= delta_clog2c[co - 1];
             }
             uint32_t ci = counts[in_a];
             counts[in_a] = ci + 1;
             if (in_a < 20) {
-                sum_cl += clog2c[ci + 1] - clog2c[ci];
+                sum_cl += delta_clog2c[ci];
             }
         }
         bogus = counts[20];
         if (bogus <= 2u && window > bogus) {
             uint32_t valid = window - bogus;
             if (sum_cl >= thresh_lo[valid]) {
-                return 1;
+                return i;
             }
         }
     }
-    return 0;
+    return n_win;
+}
+
+size_t blastmask_find_newline_scalar(const uint8_t *src, size_t len) {
+    const uint8_t *p = (const uint8_t *)memchr(src, '\n', len);
+    return p ? (size_t)(p - src) : len;
 }
 
 size_t blastmask_find_next_trigger_scalar(const double *h, size_t n, size_t start, double locut) {

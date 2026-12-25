@@ -362,7 +362,7 @@ pub fn help_text(program: Program) -> String {
              \x20   [-window integer_value] [-locut float_value] [-hicut float_value]\n\
              \x20   [-parse_seqids] [-version] [-version-full]\n\
              \x20   [-t|--threads N] [--device cpu|gpu|auto] [--gpu 0|1] [--simd auto|avx512|avx2|scalar]\n\n\
-             DESCRIPTION\n  blastmask-fast v0.1.0 — Low complexity protein masker (Wootton & Federhen 1993 SEG)\n"
+             DESCRIPTION\n  blastmask-fast v0.2.0 — Low complexity protein masker (Wootton & Federhen 1993 SEG)\n"
                 .to_string()
         }
         Program::Dustmasker => {
@@ -371,7 +371,7 @@ pub fn help_text(program: Program) -> String {
              \x20   [-window window_size] [-level level] [-linker linker]\n\
              \x20   [-parse_seqids] [-version] [-version-full]\n\
              \x20   [-t|--threads N] [--device cpu|gpu|auto] [--gpu 0|1] [--simd auto|avx512|avx2|scalar]\n\n\
-             DESCRIPTION\n  blastmask-fast v0.1.0 — Low complexity DNA masker (Morgulis et al. 2006 SDUST)\n"
+             DESCRIPTION\n  blastmask-fast v0.2.0 — Low complexity DNA masker (Morgulis et al. 2006 SDUST)\n"
                 .to_string()
         }
     }
@@ -379,7 +379,7 @@ pub fn help_text(program: Program) -> String {
 
 pub fn version_text(program: Program) -> String {
     match program {
-        Program::Segmasker => "segmasker: 1.0.0 (blastmask-fast 0.1.0)\n".to_string(),
-        Program::Dustmasker => "dustmasker: 1.0.0 (blastmask-fast 0.1.0)\n".to_string(),
+        Program::Segmasker => "segmasker: 1.0.0 (blastmask-fast 0.2.0)\n".to_string(),
+        Program::Dustmasker => "dustmasker: 1.0.0 (blastmask-fast 0.2.0)\n".to_string(),
     }
 }

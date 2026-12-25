@@ -1,6 +1,9 @@
 //! Safe Rust wrapper around the C11 AVX-512 / AVX2 / scalar SIMD kernels.
 
 use std::os::raw::c_int;
+use std::sync::atomic::{AtomicI32, Ordering};
+
+static SIMD_LEVEL_CACHE: AtomicI32 = AtomicI32::new(-1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SimdLevel {
@@ -10,8 +13,17 @@ pub enum SimdLevel {
 }
 
 impl SimdLevel {
+    #[inline]
     pub fn detect() -> Self {
-        match unsafe { blastmask_simd_detect() } {
+        let cached = SIMD_LEVEL_CACHE.load(Ordering::Relaxed);
+        let raw = if cached >= 0 {
+            cached
+        } else {
+            let v = unsafe { blastmask_simd_detect() };
+            SIMD_LEVEL_CACHE.store(v, Ordering::Relaxed);
+            v
+        };
+        match raw {
             2 => SimdLevel::Avx512,
             1 => SimdLevel::Avx2,
             _ => SimdLevel::Scalar,
@@ -59,10 +71,10 @@ extern "C" {
         aa: *const u8,
         len: usize,
         window: u32,
-        clog2c: *const f64,
+        delta_clog2c: *const f64,
         thresh_lo: *const f64,
         level: c_int,
-    ) -> c_int;
+    ) -> usize;
     fn blastmask_find_next_trigger(
         h: *const f64,
         n: usize,
@@ -70,6 +82,7 @@ extern "C" {
         locut: f64,
         level: c_int,
     ) -> usize;
+    fn blastmask_find_newline(src: *const u8, len: usize, level: c_int) -> usize;
 }
 
 #[inline]
@@ -123,25 +136,25 @@ pub fn normalize_upper(src: &[u8], dst: &mut [u8], is_dna: bool, level: SimdLeve
 }
 
 #[inline]
-pub fn seg_has_trigger(
+pub fn seg_first_trigger(
     aa: &[u8],
     window: u32,
-    clog2c: &[f64],
+    delta_clog2c: &[f64],
     thresh_lo: &[f64],
     level: SimdLevel,
-) -> bool {
+) -> usize {
     if aa.len() < window as usize {
-        return false;
+        return 0;
     }
     unsafe {
         blastmask_seg_has_trigger(
             aa.as_ptr(),
             aa.len(),
             window,
-            clog2c.as_ptr(),
+            delta_clog2c.as_ptr(),
             thresh_lo.as_ptr(),
             level as c_int,
-        ) != 0
+        )
     }
 }
 
@@ -153,4 +166,12 @@ pub fn find_next_trigger(h: &[f64], start: usize, locut: f64, level: SimdLevel) 
     unsafe {
         blastmask_find_next_trigger(h.as_ptr(), h.len(), start, locut, level as c_int)
     }
+}
+
+#[inline]
+pub fn find_newline(src: &[u8], level: SimdLevel) -> usize {
+    if src.is_empty() {
+        return 0;
+    }
+    unsafe { blastmask_find_newline(src.as_ptr(), src.len(), level as c_int) }
 }
