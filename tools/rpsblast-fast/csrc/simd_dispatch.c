@@ -3,6 +3,7 @@
 
 static _Atomic int32_t g_simd_mode = RPS_SIMD_AUTO;
 static _Atomic int32_t g_detected_mode = 0;
+static _Atomic int32_t g_effective_mode = 0;
 
 int32_t rps_simd_detect(void) {
     int32_t cached = atomic_load_explicit(&g_detected_mode, memory_order_relaxed);
@@ -23,20 +24,25 @@ int32_t rps_simd_detect(void) {
 }
 
 void rps_simd_set_mode(int32_t mode) {
+    int32_t hw = rps_simd_detect();
     if (mode == RPS_SIMD_AUTO) {
         atomic_store_explicit(&g_simd_mode, RPS_SIMD_AUTO, memory_order_relaxed);
+        atomic_store_explicit(&g_effective_mode, hw, memory_order_relaxed);
         return;
     }
-    int32_t hw = rps_simd_detect();
     if (mode > hw) mode = hw;
     if (mode < RPS_SIMD_SCALAR) mode = RPS_SIMD_SCALAR;
     atomic_store_explicit(&g_simd_mode, mode, memory_order_relaxed);
+    atomic_store_explicit(&g_effective_mode, mode, memory_order_relaxed);
 }
 
 int32_t rps_simd_get_mode(void) {
+    int32_t eff = atomic_load_explicit(&g_effective_mode, memory_order_relaxed);
+    if (eff != 0) return eff;
     int32_t m = atomic_load_explicit(&g_simd_mode, memory_order_relaxed);
-    if (m == RPS_SIMD_AUTO) return rps_simd_detect();
-    return m;
+    eff = (m == RPS_SIMD_AUTO) ? rps_simd_detect() : m;
+    atomic_store_explicit(&g_effective_mode, eff, memory_order_relaxed);
+    return eff;
 }
 
 const char *rps_simd_mode_name(int32_t mode) {

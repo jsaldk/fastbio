@@ -195,9 +195,11 @@ pub fn blosum62_table() -> [[i32; AA_SIZE]; AA_SIZE] {
         [-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4, 1], // *
     ];
     let mut t = [[-1i32; AA_SIZE]; AA_SIZE];
-    for i in 0..AA_SIZE {
-        t[i][0] = -32768;
-        t[0][i] = -32768;
+    for (i, row) in t.iter_mut().enumerate().take(AA_SIZE) {
+        row[0] = -32768;
+        if i == 0 {
+            row.fill(-32768);
+        }
     }
     for (ri, &rc) in ORDER.iter().enumerate() {
         let a = ascii_to_ncbistdaa(rc) as usize;
@@ -214,6 +216,7 @@ pub fn blosum62_table() -> [[i32; AA_SIZE]; AA_SIZE] {
     let u_idx = ascii_to_ncbistdaa(b'U') as usize;
     let o_idx = ascii_to_ncbistdaa(b'O') as usize;
     let j_idx = ascii_to_ncbistdaa(b'J') as usize;
+    #[allow(clippy::needless_range_loop)]
     for x in 1..AA_SIZE {
         t[u_idx][x] = t[c_idx][x];
         t[x][u_idx] = t[x][c_idx];

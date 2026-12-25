@@ -137,9 +137,7 @@ fn format_evalue(ev: f64) -> String {
     if ev == 0.0 || ev < 1e-180 {
         return "0.0".to_string();
     }
-    if ev < 1e-4 {
-        format!("{ev:.2e}")
-    } else if ev < 0.01 {
+    if ev < 0.01 {
         format!("{ev:.2e}")
     } else if ev < 0.1 {
         format!("{ev:.3}")

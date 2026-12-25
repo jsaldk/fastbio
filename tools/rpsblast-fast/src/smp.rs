@@ -463,10 +463,10 @@ pub fn scores_from_freq_ratios(
     let len = seq_stdaa.len();
     let mut out = vec![-1i32; len * AA_SIZE];
 
-    for c in 0..len {
+    for (c, &aa) in seq_stdaa.iter().enumerate().take(len) {
         let base = c * AA_SIZE;
         out[base] = -32768;
-        let cons = (seq_stdaa[c] as usize).min(AA_SIZE - 1);
+        let cons = (aa as usize).min(AA_SIZE - 1);
         for a in 1..AA_SIZE {
             let fr = freq_ratios[base + a];
             if fr > 0.0 {

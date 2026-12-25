@@ -6,6 +6,7 @@ use crate::matrix::KarlinParams;
 
 /// Exact Altschul & Gish / NCBI BLAST+ iterative length adjustment.
 /// Matches `Effective search space used` of stock `rpsblast` and `rpstblastn`.
+#[allow(clippy::too_many_arguments)]
 pub fn compute_length_adjustment(
     query_len: i64,
     db_len: i64,
@@ -263,8 +264,7 @@ pub fn comp_based_scale_ratio(
         let mut n_bins = 0usize;
         let lo = (min_s + HIST_OFF).max(0) as usize;
         let hi = (max_s + HIST_OFF).min((HIST_LEN - 1) as i32) as usize;
-        for idx in lo..=hi {
-            let w = hist[idx];
+        for (idx, &w) in hist.iter().enumerate().take(hi + 1).skip(lo) {
             if w > 0.0 {
                 let sv = ((idx as i32 - HIST_OFF) as f64) * inv_scale;
                 bins[n_bins] = (sv, w);

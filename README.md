@@ -1139,7 +1139,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/rpsblast-fast/README.md">rpsblast-fast</a></b><br><sub>NCBI BLAST+ 2.9.0 (<code>rpsblast</code> / <code>rpstblastn</code> / <code>makeprofiledb</code>) · <a href="https://blast.ncbi.nlm.nih.gov/">Code</a> · <a href="https://doi.org/10.1186/1471-2105-10-421">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-12-3-15-8x.svg" alt="12.3-15.8x"><br><sub>15.8× <code>rpsblast</code> 2k · 15.6× 10k · 12.3× <code>rpstblastn</code> 6-frame (16t, default CPU)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-12-3-15-8x.svg" alt="12.3-15.8x"><br><sub>15.8× <code>rpsblast</code> 2k · 15.6× 10k · 12.3× <code>rpstblastn</code> 6-frame (16t, default CPU) · v0.2.0: 1.17× <code>rpstblastn</code> (8t/16t) · 1.11× 5k (16t) vs v0.1.0</sub></td>
       <td><sub>55.30s → <b>3.54s</b> (10k) · 11.08s → <b>0.90s</b> (<code>rpstblastn</code>)</sub></td>
       <td><sub>56M → <b>82M</b> RAM (0 VRAM)</sub></td>
       <td><sub>97.5–99.2% rec (r=0.996–1.0) · <code>makeprofiledb</code> 100% exact</sub></td>

@@ -36,6 +36,24 @@ rpstblastn (500 DNA x 200 prof) GPU A5000 (CU12/13) 9.31x   11.08s  ->  1.19s   
 makeprofiledb (200 profiles)    CPU 16t (EPYC)      2.72x    0.87s  ->  0.32s   44.0 MiB -> 68.0 MiB / 0 MiB    100% byte-exact stock interop (726/726)
 ```
 
+### v0.2.0 CPU Optimization Delta (v0.1.0 -> v0.2.0)
+
+Measured on AMD EPYC 7452 (AVX2, pure CPU `--device cpu`, `0 MiB` VRAM, 0 `libcuda` loads), 200 real protein PSSM profiles (`51,409` columns) against 2,000 proteins (`817,070` aa), 5,000 proteins, and 500 DNA coding sequences (6-frame translated), `-evalue 1e-5`, `-outfmt 6`, median of 3 runs:
+
+```text
+Workload                        Threads   Speedup   v0.1.0 -> v0.2.0   Peak RSS (v0.1.0 -> v0.2.0)   Parity (SHA-256)
+------------------------------------------------------------------------------------------------------------------------
+rpsblast (2k prot x 200 prof)   1t         1.08x    6.799s -> 6.283s   34.7 MiB -> 34.7 MiB          EXACT (2c536cedcb0e9555)
+rpsblast (2k prot x 200 prof)   8t         1.08x    1.037s -> 0.957s   42.7 MiB -> 42.7 MiB          EXACT (2c536cedcb0e9555)
+rpsblast (2k prot x 200 prof)   16t        1.09x    0.571s -> 0.525s   44.7 MiB -> 44.7 MiB          EXACT (2c536cedcb0e9555)
+rpsblast (5k prot x 200 prof)   16t        1.11x    1.241s -> 1.114s   46.7 MiB -> 46.7 MiB          EXACT (8dd157b1b3ce4903)
+rpstblastn (500 DNA x 200 prof) 1t         1.12x    6.359s -> 5.695s   34.7 MiB -> 34.7 MiB          EXACT (328ecdf10c0b836d)
+rpstblastn (500 DNA x 200 prof) 8t         1.17x    1.036s -> 0.889s   42.7 MiB -> 42.7 MiB          EXACT (328ecdf10c0b836d)
+rpstblastn (500 DNA x 200 prof) 16t        1.17x    0.568s -> 0.486s   44.7 MiB -> 44.7 MiB          EXACT (328ecdf10c0b836d)
+```
+
+Key v0.2.0 changes: 8 KB `u16` diagonal ring buffer (halving L1d footprint vs `i32[4096]`), single-branch miss-path diagonal check, next-key L1 prefetching, flattened per-tile 3-mer key buffer with `TILE_SIZE = 32` for better 8–16t balance, hoisted per-worker `TraceScratch` eliminating per-row/per-HSP traceback allocations, dead-code removal in `best_seed_anchor`/`is_duplicate_hsp`, and single-atomic effective SIMD mode cache.
+
 ---
 
 ## Drop-In Usage

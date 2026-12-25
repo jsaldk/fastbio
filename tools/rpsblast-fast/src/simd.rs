@@ -83,6 +83,7 @@ pub fn detect_simd_mode() -> i32 {
     unsafe { rps_simd_detect() }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn ungapped_xdrop_batch(
     qseq: &[u8],
     pssm: &[i32],

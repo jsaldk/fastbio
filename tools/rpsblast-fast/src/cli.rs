@@ -109,7 +109,9 @@ fn parse_search_cli(program: ProgramMode, args: &[String]) -> Result<CliAction, 
             "-version" | "--version" => {
                 let name = if is_tblastn { "rpstblastn" } else { "rpsblast" };
                 return Ok(CliAction::PrintAndExit(format!(
-                    "{name}: 2.9.0+ (rpsblast-fast v0.1.0)\n Package: blast 2.9.0, clean-room rpsblast-fast v0.1.0\n"
+                    "{name}: 2.9.0+ (rpsblast-fast v{})\n Package: blast 2.9.0, clean-room rpsblast-fast v{}\n",
+                    env!("CARGO_PKG_VERSION"),
+                    env!("CARGO_PKG_VERSION")
                 )));
             }
             "-query" => {
@@ -402,7 +404,11 @@ fn parse_makeprofiledb_cli(args: &[String]) -> Result<CliAction, String> {
             }
             "-version" | "--version" => {
                 return Ok(CliAction::PrintAndExit(
-                    "makeprofiledb: 2.9.0+ (rpsblast-fast v0.1.0)\n Package: blast 2.9.0, clean-room rpsblast-fast v0.1.0\n".to_string(),
+                    format!(
+                        "makeprofiledb: 2.9.0+ (rpsblast-fast v{})\n Package: blast 2.9.0, clean-room rpsblast-fast v{}\n",
+                        env!("CARGO_PKG_VERSION"),
+                        env!("CARGO_PKG_VERSION")
+                    ),
                 ));
             }
             "-in" => {

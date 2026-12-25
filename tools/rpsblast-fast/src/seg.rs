@@ -101,7 +101,7 @@ pub fn seg_mask(seq: &[u8], cfg: SegConfig) -> Vec<bool> {
                 l -= 1;
             }
             let mut r = i;
-            while r + 1 <= n - w && ent[r + 1] <= cfg.hicut {
+            while r < n - w && ent[r + 1] <= cfg.hicut {
                 r += 1;
             }
             for m in &mut masked[l..r + w] {

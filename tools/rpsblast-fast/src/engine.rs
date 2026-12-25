@@ -536,10 +536,10 @@ fn seed_units_cpu(
     }
 
     // Tile queries into batches of 32 units, iterating chunks on the outer loop of each batch
-    // so chunk.offsets (128 KB) + chunk.hits_local_u16 (~250 KB) + chunk PSSM (~400 KB)
-    // remain 100% hot in L2 cache across all 32 queries!
-    const TILE_SIZE: usize = 64;
-    let n_tiles = (n + TILE_SIZE - 1) / TILE_SIZE;
+    // so chunk.offsets (128 KB) + chunk.hits_local_u16 + chunk PSSM remain hot in L2 cache
+    // while keeping ample work units for 8-16 thread load balancing.
+    const TILE_SIZE: usize = 32;
+    let n_tiles = n.div_ceil(TILE_SIZE);
     let workers = num_threads.max(1).min(n_tiles);
     let tile_slots: Vec<std::sync::Mutex<Vec<Vec<UngapTrigger>>>> =
         (0..n_tiles).map(|_| std::sync::Mutex::new(Vec::new())).collect();
@@ -550,9 +550,10 @@ fn seed_units_cpu(
             let slots_ref = &tile_slots;
             let counter = &next_tile;
             s.spawn(move || {
-                let mut diag_ring = [-1i32; DIAG_RING_SIZE];
+                // 8 KB u16 diagonal ring buffer (half the L1d footprint of i32[4096]).
+                let mut diag_ring = [0u16; DIAG_RING_SIZE];
                 let mut diag_large: Vec<i32> = Vec::new();
-                let mut base_offset = 0i32;
+                let mut base_offset = window_size.max(0) + 16;
 
                 let mut b_qpos: Vec<i32> = Vec::with_capacity(64);
                 let mut b_dbpos: Vec<i32> = Vec::with_capacity(64);
@@ -561,7 +562,9 @@ fn seed_units_cpu(
                 let mut b_pid: Vec<u32> = Vec::with_capacity(64);
                 let mut b_dslot: Vec<usize> = Vec::with_capacity(64);
                 let mut b_out: Vec<RpsUngapResult> = Vec::with_capacity(64);
-                let mut q_keys_tile: Vec<Vec<u16>> = Vec::with_capacity(TILE_SIZE);
+                // Flattened 3-mer key buffer across the tile (zero per-query heap allocs).
+                let mut tile_keys: Vec<u16> = Vec::with_capacity(TILE_SIZE * 512);
+                let mut tile_key_off: Vec<usize> = Vec::with_capacity(TILE_SIZE + 1);
 
                 loop {
                     let ti = counter.fetch_add(1, AtomicOrd::Relaxed);
@@ -572,24 +575,22 @@ fn seed_units_cpu(
                     let u_end = (u_start + TILE_SIZE).min(n);
                     let tlen = u_end - u_start;
 
-                    // Precompute 3-mer keys once per query in the tile (fits in L1)
-                    q_keys_tile.clear();
-                    for ui in u_start..u_end {
-                        let qseq = &units[ui].aa_seed;
-                        if qseq.len() < 3 {
-                            q_keys_tile.push(Vec::new());
-                        } else {
-                            let mut keys = Vec::with_capacity(qseq.len() - 2);
+                    tile_keys.clear();
+                    tile_key_off.clear();
+                    tile_key_off.push(0);
+                    for u in &units[u_start..u_end] {
+                        let qseq = &u.aa_seed;
+                        if qseq.len() >= 3 {
                             let mut a0 = (qseq[0] as u16) & 31;
                             let mut a1 = (qseq[1] as u16) & 31;
                             for &b in &qseq[2..] {
                                 let a2 = (b as u16) & 31;
-                                keys.push((a0 << 10) | (a1 << 5) | a2);
+                                tile_keys.push((a0 << 10) | (a1 << 5) | a2);
                                 a0 = a1;
                                 a1 = a2;
                             }
-                            q_keys_tile.push(keys);
                         }
+                        tile_key_off.push(tile_keys.len());
                     }
 
                     let mut local_trigs: Vec<Vec<UngapTrigger>> = vec![Vec::new(); tlen];
@@ -598,37 +599,62 @@ fn seed_units_cpu(
                     for chunk in &lookup.chunks {
                         if chunk.ring_safe && window_size <= 95 {
                             for li in 0..tlen {
-                                let keys = &q_keys_tile[li];
-                                if keys.is_empty() {
+                                let kb = tile_key_off[li];
+                                let ke = tile_key_off[li + 1];
+                                if kb == ke {
                                     continue;
                                 }
+                                let keys = &tile_keys[kb..ke];
                                 let u = &units[u_start + li];
-                                seed_one_chunk_ring(
-                                    db,
-                                    chunk,
-                                    &u.aa_seed,
-                                    keys,
-                                    u.ungap_cutoff,
-                                    window_size,
-                                    xdrop_ungap,
-                                    &mut diag_ring,
-                                    &mut base_offset,
-                                    &mut b_qpos,
-                                    &mut b_dbpos,
-                                    &mut b_ps,
-                                    &mut b_pe,
-                                    &mut b_pid,
-                                    &mut b_dslot,
-                                    &mut b_out,
-                                    &mut local_trigs[li],
-                                );
+                                if u.aa_seed.len() <= 32000 {
+                                    seed_one_chunk_ring(
+                                        db,
+                                        chunk,
+                                        &u.aa_seed,
+                                        keys,
+                                        u.ungap_cutoff,
+                                        window_size,
+                                        xdrop_ungap,
+                                        &mut diag_ring,
+                                        &mut base_offset,
+                                        &mut b_qpos,
+                                        &mut b_dbpos,
+                                        &mut b_ps,
+                                        &mut b_pe,
+                                        &mut b_pid,
+                                        &mut b_dslot,
+                                        &mut b_out,
+                                        &mut local_trigs[li],
+                                    );
+                                } else {
+                                    seed_one_chunk_large(
+                                        db,
+                                        chunk,
+                                        &u.aa_seed,
+                                        keys,
+                                        u.ungap_cutoff,
+                                        window_size,
+                                        xdrop_ungap,
+                                        &mut diag_large,
+                                        &mut b_qpos,
+                                        &mut b_dbpos,
+                                        &mut b_ps,
+                                        &mut b_pe,
+                                        &mut b_pid,
+                                        &mut b_dslot,
+                                        &mut b_out,
+                                        &mut local_trigs[li],
+                                    );
+                                }
                             }
                         } else {
                             for li in 0..tlen {
-                                let keys = &q_keys_tile[li];
-                                if keys.is_empty() {
+                                let kb = tile_key_off[li];
+                                let ke = tile_key_off[li + 1];
+                                if kb == ke {
                                     continue;
                                 }
+                                let keys = &tile_keys[kb..ke];
                                 let u = &units[u_start + li];
                                 seed_one_chunk_large(
                                     db,
@@ -743,7 +769,7 @@ fn seed_one_chunk_ring(
     cutoff: i32,
     window_size: i32,
     xdrop_ungap: i32,
-    diag_ring: &mut [i32; DIAG_RING_SIZE],
+    diag_ring: &mut [u16; DIAG_RING_SIZE],
     base_offset: &mut i32,
     b_qpos: &mut Vec<i32>,
     b_dbpos: &mut Vec<i32>,
@@ -755,24 +781,40 @@ fn seed_one_chunk_ring(
     out_trigs: &mut Vec<UngapTrigger>,
 ) {
     let qlen = qseq.len() as i32;
-    if *base_offset > 1_800_000_000 - qlen - window_size - 64 {
-        diag_ring.fill(-1);
-        *base_offset = 0;
+    let guard = window_size.max(0) + 16;
+    if *base_offset > 65000 - qlen - window_size - 64 {
+        diag_ring.fill(0);
+        *base_offset = guard;
     }
     let q_origin = *base_offset;
-    *base_offset += qlen + window_size + 16;
+    *base_offset += qlen + guard;
 
     let c_start = chunk.col_start;
     let lut_off = &chunk.offsets;
     let lut_hits_u16 = &chunk.hits_local_u16;
     let prof_off = &db.prof_offsets;
     let c2p = &db.col_to_prof;
-    let win_span = (window_size - 3).max(0) as u32;
+    let n_keys = q_keys.len();
 
-    for (k_idx, &key) in q_keys.iter().enumerate() {
-        let key_u = key as usize;
+    for k_idx in 0..n_keys {
+        let key_u = unsafe { *q_keys.get_unchecked(k_idx) } as usize;
         let h_beg = unsafe { *lut_off.get_unchecked(key_u) } as usize;
         let h_end = unsafe { *lut_off.get_unchecked(key_u + 1) } as usize;
+
+        #[cfg(target_arch = "x86_64")]
+        if k_idx + 1 < n_keys {
+            let next_key = unsafe { *q_keys.get_unchecked(k_idx + 1) } as usize;
+            let next_beg = unsafe { *lut_off.get_unchecked(next_key) } as usize;
+            if next_beg < lut_hits_u16.len() {
+                unsafe {
+                    std::arch::x86_64::_mm_prefetch(
+                        lut_hits_u16.as_ptr().add(next_beg) as *const i8,
+                        std::arch::x86_64::_MM_HINT_T0,
+                    );
+                }
+            }
+        }
+
         if h_beg == h_end {
             continue;
         }
@@ -781,6 +823,8 @@ fn seed_one_chunk_ring(
         let qi_i32 = qi as i32;
         let qi_u32 = qi as u32;
         let vq = q_origin + qi_i32;
+        let vq_u16 = vq as u16;
+        let hits = unsafe { lut_hits_u16.get_unchecked(h_beg..h_end) };
 
         if window_size == 0 {
             b_qpos.clear();
@@ -789,18 +833,18 @@ fn seed_one_chunk_ring(
             b_pe.clear();
             b_pid.clear();
             b_dslot.clear();
-            for &db_loc_u16 in &lut_hits_u16[h_beg..h_end] {
+            for &db_loc_u16 in hits {
                 let db_local = db_loc_u16 as u32;
                 let dslot = (db_local.wrapping_sub(qi_u32) as usize) & (DIAG_RING_SIZE - 1);
-                if diag_ring[dslot] >= vq {
+                if (unsafe { *diag_ring.get_unchecked(dslot) } as i32) >= vq {
                     continue;
                 }
                 let db_pos = c_start + db_local;
-                let pid = c2p[db_pos as usize];
+                let pid = unsafe { *c2p.get_unchecked(db_pos as usize) };
                 b_qpos.push(qi_i32);
                 b_dbpos.push(db_pos as i32);
-                b_ps.push(prof_off[pid as usize] as i32);
-                b_pe.push(prof_off[pid as usize + 1] as i32 - 1);
+                b_ps.push(unsafe { *prof_off.get_unchecked(pid as usize) } as i32);
+                b_pe.push(unsafe { *prof_off.get_unchecked(pid as usize + 1) } as i32 - 1);
                 b_pid.push(pid);
                 b_dslot.push(dslot);
             }
@@ -810,13 +854,15 @@ fn seed_one_chunk_ring(
             );
         } else {
             let mut n_trig = 0usize;
-            for &db_loc_u16 in &lut_hits_u16[h_beg..h_end] {
+            for &db_loc_u16 in hits {
                 let db_local = db_loc_u16 as u32;
                 let dslot = (db_local.wrapping_sub(qi_u32) as usize) & (DIAG_RING_SIZE - 1);
-                let prev = unsafe { *diag_ring.get_unchecked(dslot) };
+                let prev = unsafe { *diag_ring.get_unchecked(dslot) } as i32;
                 let diff = vq - prev;
-                if prev >= q_origin {
-                    if (diff as u32).wrapping_sub(3) <= win_span {
+                // Because q_origin advances by qlen + window_size + 16, every entry from
+                // an earlier query satisfies diff > window_size.
+                if diff <= window_size {
+                    if diff >= 3 {
                         if n_trig == 0 {
                             b_qpos.clear();
                             b_dbpos.clear();
@@ -834,13 +880,10 @@ fn seed_one_chunk_ring(
                         b_pid.push(pid);
                         b_dslot.push(dslot);
                         n_trig += 1;
-                        continue;
                     }
-                    if diff < 3 {
-                        continue;
-                    }
+                    continue;
                 }
-                unsafe { *diag_ring.get_unchecked_mut(dslot) = vq };
+                unsafe { *diag_ring.get_unchecked_mut(dslot) = vq_u16 };
             }
             if n_trig > 0 {
                 flush_ungap_batch(
@@ -852,7 +895,7 @@ fn seed_one_chunk_ring(
     }
 }
 
-#[inline]
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn flush_ungap_batch(
     qseq: &[u8],
@@ -860,7 +903,7 @@ fn flush_ungap_batch(
     cutoff: i32,
     xdrop_ungap: i32,
     q_origin: i32,
-    diag_ring: &mut [i32; DIAG_RING_SIZE],
+    diag_ring: &mut [u16; DIAG_RING_SIZE],
     b_qpos: &[i32],
     b_dbpos: &[i32],
     b_ps: &[i32],
@@ -876,15 +919,23 @@ fn flush_ungap_batch(
     }
     if n < 8 {
         for i in 0..n {
-            let r = ungapped_xdrop_one(qseq, pssm, b_qpos[i], b_dbpos[i], b_ps[i], b_pe[i], xdrop_ungap);
-            diag_ring[b_dslot[i]] = q_origin + r.q_end;
+            let r = ungapped_xdrop_one(
+                qseq,
+                pssm,
+                unsafe { *b_qpos.get_unchecked(i) },
+                unsafe { *b_dbpos.get_unchecked(i) },
+                unsafe { *b_ps.get_unchecked(i) },
+                unsafe { *b_pe.get_unchecked(i) },
+                xdrop_ungap,
+            );
+            unsafe { *diag_ring.get_unchecked_mut(*b_dslot.get_unchecked(i)) = (q_origin + r.q_end) as u16 };
             if r.score >= cutoff {
                 out_trigs.push(UngapTrigger {
-                    prof_id: b_pid[i],
+                    prof_id: unsafe { *b_pid.get_unchecked(i) },
                     q_start: r.q_start,
                     q_end: r.q_end,
-                    s_start: r.s_start - b_ps[i],
-                    s_end: r.s_end - b_ps[i],
+                    s_start: r.s_start - unsafe { *b_ps.get_unchecked(i) },
+                    s_end: r.s_end - unsafe { *b_ps.get_unchecked(i) },
                     score: r.score,
                 });
             }
@@ -895,15 +946,15 @@ fn flush_ungap_batch(
         }
         ungapped_xdrop_batch(qseq, pssm, b_qpos, b_dbpos, b_ps, b_pe, xdrop_ungap, &mut b_out[..n]);
         for i in 0..n {
-            let r = b_out[i];
-            diag_ring[b_dslot[i]] = q_origin + r.q_end;
+            let r = unsafe { *b_out.get_unchecked(i) };
+            unsafe { *diag_ring.get_unchecked_mut(*b_dslot.get_unchecked(i)) = (q_origin + r.q_end) as u16 };
             if r.score >= cutoff {
                 out_trigs.push(UngapTrigger {
-                    prof_id: b_pid[i],
+                    prof_id: unsafe { *b_pid.get_unchecked(i) },
                     q_start: r.q_start,
                     q_end: r.q_end,
-                    s_start: r.s_start - b_ps[i],
-                    s_end: r.s_end - b_ps[i],
+                    s_start: r.s_start - unsafe { *b_ps.get_unchecked(i) },
+                    s_end: r.s_end - unsafe { *b_ps.get_unchecked(i) },
                     score: r.score,
                 });
             }
@@ -1068,6 +1119,7 @@ fn extend_units_parallel(
             let counter = &next_idx;
             s.spawn(move || {
                 let mut scratch = GappedScratch::new(1024);
+                let mut trace_scratch = TraceScratch::new(1024);
                 let mut rescaled_buf: Vec<i32> = Vec::new();
                 loop {
                     let ui = counter.fetch_add(1, AtomicOrd::Relaxed);
@@ -1242,6 +1294,7 @@ fn extend_units_parallel(
                                 gap_open_scaled,
                                 gap_ext_scaled,
                                 xdrop_gap_final,
+                                &mut trace_scratch,
                             );
                             if aln.length == 0 {
                                 continue;
@@ -1305,34 +1358,16 @@ fn extend_units_parallel(
     slots.into_iter().map(|m| m.into_inner().unwrap()).collect()
 }
 
-/// Pick the peak-score prefix boundary within an ungapped hit to serve as gapped alignment anchor.
+/// Pick the midpoint of an ungapped hit to serve as gapped alignment anchor.
+#[inline]
 fn best_seed_anchor(
-    qseq: &[u8],
-    prof_pssm: &[i32],
+    _qseq: &[u8],
+    _prof_pssm: &[i32],
     q_start: i32,
     q_end: i32,
     s_start: i32,
 ) -> (i32, i32) {
     let len = (q_end - q_start + 1).max(1);
-    let mut best_val = i32::MIN;
-    let mut best_k = len / 2;
-    let mut acc = 0i32;
-    let mut running_min = 0i32;
-    for k in 0..len {
-        let q = (q_start + k) as usize;
-        let s = (s_start + k) as usize;
-        let sc = prof_pssm[s * AA_SIZE + qseq[q] as usize];
-        acc += sc;
-        if acc - running_min > best_val {
-            best_val = acc - running_min;
-            best_k = k + 1;
-        }
-        if acc < running_min {
-            running_min = acc;
-        }
-    }
-    // Anchor at midpoint of the ungapped hit (safe & centered so both backward & forward cover full hit)
-    let _ = best_k;
     let mid = len / 2;
     (q_start + mid, s_start + mid)
 }
@@ -1424,6 +1459,37 @@ struct TraceResult {
     sseq_aln: Vec<u8>,
 }
 
+struct TraceScratch {
+    prev_h: Vec<i32>,
+    curr_h: Vec<i32>,
+    prev_e: Vec<i32>,
+    curr_e: Vec<i32>,
+    row_jlo: Vec<usize>,
+    row_jhi: Vec<usize>,
+    row_off: Vec<usize>,
+    tb_data: Vec<u8>,
+    b_ops: Vec<u8>,
+    f_ops: Vec<u8>,
+}
+
+impl TraceScratch {
+    fn new(cap: usize) -> Self {
+        let n = cap.max(128);
+        Self {
+            prev_h: Vec::with_capacity(n),
+            curr_h: Vec::with_capacity(n),
+            prev_e: Vec::with_capacity(n),
+            curr_e: Vec::with_capacity(n),
+            row_jlo: Vec::with_capacity(n),
+            row_jhi: Vec::with_capacity(n),
+            row_off: Vec::with_capacity(n),
+            tb_data: Vec::with_capacity(n * 32),
+            b_ops: Vec::with_capacity(n),
+            f_ops: Vec::with_capacity(n),
+        }
+    }
+}
+
 /// Exact affine-gap PSSM X-drop traceback (forward + backward from anchor `(q_seed, s_seed)`).
 /// Uses compact per-row banded traceback arrays for O(L * band) memory & time.
 #[allow(clippy::too_many_arguments)]
@@ -1437,16 +1503,21 @@ fn gapped_xdrop_traceback(
     gap_open: i32,
     gap_extend: i32,
     xdrop: i32,
+    scratch: &mut TraceScratch,
 ) -> TraceResult {
-    let (b_score, b_ops, b_q, b_s) = xdrop_trace_one_dir(
-        qseq, prof_pssm, slen, q_seed, s_seed, false, gap_open, gap_extend, xdrop,
+    let mut b_ops = std::mem::take(&mut scratch.b_ops);
+    let mut f_ops = std::mem::take(&mut scratch.f_ops);
+    let (b_score, b_q, b_s) = xdrop_trace_one_dir(
+        qseq, prof_pssm, slen, q_seed, s_seed, false, gap_open, gap_extend, xdrop, scratch, &mut b_ops,
     );
-    let (f_score, f_ops, f_q, _f_s) = xdrop_trace_one_dir(
-        qseq, prof_pssm, slen, q_seed, s_seed, true, gap_open, gap_extend, xdrop,
+    let (f_score, f_q, _f_s) = xdrop_trace_one_dir(
+        qseq, prof_pssm, slen, q_seed, s_seed, true, gap_open, gap_extend, xdrop, scratch, &mut f_ops,
     );
 
     let total_score = b_score + f_score;
     if b_q == 0 && f_q == 0 {
+        scratch.b_ops = b_ops;
+        scratch.f_ops = f_ops;
         return TraceResult {
             score: 0,
             q_start0: 0,
@@ -1538,6 +1609,9 @@ fn gapped_xdrop_traceback(
         prev_op = op;
     }
 
+    scratch.b_ops = b_ops;
+    scratch.f_ops = f_ops;
+
     let q_end0 = qc.saturating_sub(1);
     let s_end0 = sc.saturating_sub(1);
 
@@ -1575,24 +1649,41 @@ fn xdrop_trace_one_dir(
     gap_open: i32,
     gap_extend: i32,
     xdrop: i32,
-) -> (i32, Vec<u8>, usize, usize) {
+    scratch: &mut TraceScratch,
+    ops: &mut Vec<u8>,
+) -> (i32, usize, usize) {
     const NEG_INF: i32 = -1_000_000_000;
+    ops.clear();
     let max_i = if forward { qseq.len() - q_seed } else { q_seed };
     let max_j = if forward { slen - s_seed } else { s_seed };
     if max_i == 0 || max_j == 0 {
-        return (0, Vec::new(), 0, 0);
+        return (0, 0, 0);
     }
 
     let gap_oe = gap_open + gap_extend;
-    let mut prev_h = vec![NEG_INF; max_j + 2];
-    let mut curr_h = vec![NEG_INF; max_j + 2];
-    let mut prev_e = vec![NEG_INF; max_j + 2];
-    let mut curr_e = vec![NEG_INF; max_j + 2];
+    let need = max_j + 2;
+    scratch.prev_h.clear();
+    scratch.prev_h.resize(need, NEG_INF);
+    scratch.curr_h.clear();
+    scratch.curr_h.resize(need, NEG_INF);
+    scratch.prev_e.clear();
+    scratch.prev_e.resize(need, NEG_INF);
+    scratch.curr_e.clear();
+    scratch.curr_e.resize(need, NEG_INF);
 
-    let mut row_jlo: Vec<usize> = Vec::with_capacity(max_i + 1);
-    let mut row_jhi: Vec<usize> = Vec::with_capacity(max_i + 1);
-    let mut row_off: Vec<usize> = Vec::with_capacity(max_i + 1);
-    let mut tb_data: Vec<u8> = Vec::with_capacity((max_i + 1) * 32);
+    let prev_h = &mut scratch.prev_h;
+    let curr_h = &mut scratch.curr_h;
+    let prev_e = &mut scratch.prev_e;
+    let curr_e = &mut scratch.curr_e;
+    let row_jlo = &mut scratch.row_jlo;
+    let row_jhi = &mut scratch.row_jhi;
+    let row_off = &mut scratch.row_off;
+    let tb_data = &mut scratch.tb_data;
+
+    row_jlo.clear();
+    row_jhi.clear();
+    row_off.clear();
+    tb_data.clear();
 
     // Row 0
     prev_h[0] = 0;
@@ -1601,12 +1692,12 @@ fn xdrop_trace_one_dir(
     row_jlo.push(0);
     row_off.push(0);
     tb_data.push(0);
-    for j in 1..=max_j {
+    for (j, slot) in prev_h.iter_mut().enumerate().take(max_j + 1).skip(1) {
         let v = -(gap_open + gap_extend * j as i32);
         if v < -xdrop {
             break;
         }
-        prev_h[j] = v;
+        *slot = v;
         j_hi = j;
         tb_data.push(if j == 1 { 2 } else { 2 | 8 });
     }
@@ -1628,7 +1719,6 @@ fn xdrop_trace_one_dir(
 
         let row_start = tb_data.len();
         let mut row_tmp_jlo = j_lo;
-        let mut row_bytes: Vec<u8> = Vec::with_capacity((j_hi - j_lo + 16).min(max_j + 1));
 
         let mut j_start = j_lo;
         if j_start == 0 {
@@ -1642,12 +1732,12 @@ fn xdrop_trace_one_dir(
                 next_j_lo = 0;
                 next_j_hi = 0;
                 any_valid = true;
-                row_bytes.push(if i == 1 { 1 } else { 1 | 4 });
+                tb_data.push(if i == 1 { 1 } else { 1 | 4 });
             } else {
                 curr_h[0] = NEG_INF;
                 curr_e[0] = NEG_INF;
                 f_val = NEG_INF;
-                row_bytes.push(0);
+                tb_data.push(0);
             }
             j_start = 1;
         }
@@ -1656,7 +1746,7 @@ fn xdrop_trace_one_dir(
         let mut thresh = best_score - xdrop;
 
         for j in j_start..=max_j {
-            let h_diag = if j - 1 >= j_lo && j - 1 <= j_hi {
+            let h_diag = if j > j_lo && j - 1 <= j_hi {
                 prev_h[j - 1]
             } else {
                 NEG_INF
@@ -1704,10 +1794,8 @@ fn xdrop_trace_one_dir(
             if h < thresh {
                 curr_h[j] = NEG_INF;
                 curr_e[j] = NEG_INF;
-                if any_valid {
-                    row_bytes.push(cell_code);
-                } else if j_lo == 0 && j == 1 {
-                    row_bytes.push(cell_code);
+                if any_valid || (j_lo == 0 && j == 1) {
+                    tb_data.push(cell_code);
                 }
                 if f_val > NEG_INF / 2 {
                     f_val -= gap_extend;
@@ -1724,10 +1812,10 @@ fn xdrop_trace_one_dir(
             } else {
                 if !any_valid {
                     row_tmp_jlo = j;
-                    row_bytes.clear();
+                    tb_data.truncate(row_start);
                     any_valid = true;
                 }
-                row_bytes.push(cell_code);
+                tb_data.push(cell_code);
                 curr_h[j] = h;
                 curr_e[j] = e_val;
                 if h > best_score {
@@ -1757,29 +1845,29 @@ fn xdrop_trace_one_dir(
         }
 
         if !any_valid {
+            tb_data.truncate(row_start);
             break;
         }
 
-        // Trim trailing dead cells in row_bytes past next_j_hi
+        // Trim trailing dead cells past next_j_hi
         let keep = next_j_hi - row_tmp_jlo + 1;
-        row_bytes.truncate(keep);
+        tb_data.truncate(row_start + keep);
         row_jlo.push(row_tmp_jlo);
         row_jhi.push(next_j_hi);
         row_off.push(row_start);
-        tb_data.extend_from_slice(&row_bytes);
 
-        std::mem::swap(&mut prev_h, &mut curr_h);
-        std::mem::swap(&mut prev_e, &mut curr_e);
+        std::mem::swap(prev_h, curr_h);
+        std::mem::swap(prev_e, curr_e);
         j_lo = next_j_lo;
         j_hi = next_j_hi;
     }
 
     if best_score <= 0 || (best_i == 0 && best_j == 0) {
-        return (0, Vec::new(), 0, 0);
+        return (0, 0, 0);
     }
 
     // Backtrack from (best_i, best_j) to (0, 0)
-    let mut ops = Vec::with_capacity(best_i + best_j);
+    ops.reserve(best_i + best_j);
     let mut ci = best_i;
     let mut cj = best_j;
     let mut state = 0u8; // 0 = H, 1 = E (gap in subject), 2 = F (gap in query)
@@ -1844,7 +1932,7 @@ fn xdrop_trace_one_dir(
     if forward {
         ops.reverse();
     }
-    (best_score, ops, best_i, best_j)
+    (best_score, best_i, best_j)
 }
 
 fn is_duplicate_hsp(existing: &[Hsp], cand: &Hsp) -> bool {
@@ -1859,12 +1947,9 @@ fn is_duplicate_hsp(existing: &[Hsp], cand: &Hsp) -> bool {
         }
         let (eq0, eq1) = (e.qstart.min(e.qend), e.qstart.max(e.qend));
         let (es0, es1) = (e.sstart.min(e.send), e.sstart.max(e.send));
-        let ov_q = eq1.min(cq1).saturating_sub(eq0.max(cq0) - 1).min(cq_len);
-        let ov_s = es1.min(cs1).saturating_sub(es0.max(cs0) - 1).min(cs_len);
         if eq0 <= cq1 && cq0 <= eq1 && es0 <= cs1 && cs0 <= es1 {
             let q_ov = eq1.min(cq1) - eq0.max(cq0) + 1;
             let s_ov = es1.min(cs1) - es0.max(cs0) + 1;
-            let _ = (ov_q, ov_s);
             if q_ov * 2 >= cq_len && s_ov * 2 >= cs_len {
                 return true;
             }

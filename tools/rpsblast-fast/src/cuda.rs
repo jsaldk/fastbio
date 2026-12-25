@@ -183,9 +183,9 @@ impl CudaBackend {
                     lib_handle: handle,
                     lib_path: path_str,
                     device_name: dev_name,
-                    fn_db_upload: unsafe { std::mem::transmute(p_up) },
-                    fn_db_free: unsafe { std::mem::transmute(p_free) },
-                    fn_search_batch: unsafe { std::mem::transmute(p_search) },
+                    fn_db_upload: unsafe { std::mem::transmute::<*mut c_void, FnDbUpload>(p_up) },
+                    fn_db_free: unsafe { std::mem::transmute::<*mut c_void, FnDbFree>(p_free) },
+                    fn_search_batch: unsafe { std::mem::transmute::<*mut c_void, FnSearchBatch>(p_search) },
                 });
             }
             unsafe { dlclose(handle) };
