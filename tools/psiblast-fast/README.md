@@ -26,7 +26,26 @@
 
 Benchmarked on real enzyme protein queries against 50k Swiss-Prot (18.4M residues) and full 575,748-sequence Swiss-Prot (209.0M residues), comparing stock NCBI BLAST+ 2.9.0 `psiblast` (`16` threads) against `psiblast-fast` in **Pure-CPU default mode (`16` threads, 0 MiB VRAM)** and **opt-in GPU mode (`--device gpu`)**.
 
-### Pure-CPU Mode (Default — 0 MiB VRAM, 16 Threads)
+### Pure-CPU v0.1.0 -> v0.2.0 (Default — 0 MiB VRAM, Median of 3 Runs)
+
+Measured on a 30,484-sequence fungal/bacterial protein BLAST DB (12.6M residues) with 20 and 100 real protein queries (`-num_iterations 1` and `3`, `-outfmt 6`) on an x86-64 AVX2 CPU node:
+
+| Workload (`30.5k` protein DB) | Threads | v0.1.0 | v0.2.0 | Speedup | Peak RSS (v0.1.0 -> v0.2.0) | Parity |
+|---|---:|---:|---:|---:|---:|---:|
+| 20 queries, 1 iter | 1t | 9.940s | **9.760s** | **1.02x** | 44.9 -> 43.9 MB | EXACT |
+| 20 queries, 1 iter | 8t | 1.640s | **0.930s** | **1.76x** | 39.0 -> 38.0 MB | EXACT |
+| 20 queries, 1 iter | 16t | 1.240s | **0.480s** | **2.58x** | 37.0 -> 39.0 MB | EXACT |
+| 20 queries, 3 iters | 1t | 32.790s | **31.960s** | **1.03x** | 70.2 -> 72.0 MB | EXACT |
+| 20 queries, 3 iters | 8t | 5.740s | **3.420s** | **1.68x** | 63.5 -> 65.6 MB | EXACT |
+| 20 queries, 3 iters | 16t | 5.090s | **1.930s** | **2.64x** | 59.8 -> 62.5 MB | EXACT |
+| 100 queries, 1 iter | 8t | 4.000s | **3.880s** | **1.03x** | 68.0 -> 74.0 MB | EXACT |
+| 100 queries, 1 iter | 16t | 2.290s | **2.080s** | **1.10x** | 67.0 -> 67.0 MB | EXACT |
+| 100 queries, 3 iters | 8t | 14.790s | **14.120s** | **1.05x** | 148.3 -> 165.2 MB | EXACT |
+| 100 queries, 3 iters | 16t | 8.660s | **7.900s** | **1.10x** | 146.8 -> 158.4 MB | EXACT |
+
+Key v0.2.0 CPU changes: flat cross-query LPT work-stealing for Stage 2 and Stage 3 (eliminates multi-query tail stragglers), zero-`memmove` traceback row offset indexing in C11, AVX2 lane-permute diagonal shift with hoisted loop constants and branchless split tail, AVX-512 register-only lane-15 extraction (removing 64-byte stack spill), and accurate `overflow_u16` capacity sizing in group Stage 1. All output is byte-identical across `v0.1.0 == v0.2.0 == 1t == 8t == 16t == scalar == avx2 == avx512`.
+
+### Pure-CPU Mode vs Stock `psiblast 2.9.0` (0 MiB VRAM, 16 Threads)
 
 | Workload (Swiss-Prot) | Stock `psiblast 2.9.0` (16t) | `psiblast-fast` CPU (16t) | Speedup | Peak RAM (Stock -> Fast) | VRAM |
 |---|---:|---:|---:|---:|---:|

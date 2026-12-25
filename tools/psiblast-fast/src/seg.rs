@@ -49,8 +49,8 @@ pub fn seg_mask(seq: &[u8], params: SegParams) -> Vec<u8> {
     let mut counts = [0u32; NUM_STD_AA];
     let mut valid = 0u32;
 
-    for i in 0..w {
-        let a = seq[i] as usize;
+    for &sb in seq.iter().take(w) {
+        let a = sb as usize;
         if a < NUM_STD_AA {
             counts[a] += 1;
             valid += 1;

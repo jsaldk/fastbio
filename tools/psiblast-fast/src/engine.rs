@@ -31,6 +31,8 @@ enum TargetMeta {
 }
 
 /// Persistent decoded protein target database shared across ALL queries and ALL iterations.
+type CandSubject = (u32, i32, Vec<(i32, u32, u32)>);
+
 struct TargetDb {
     label: String,
     meta: TargetMeta,
@@ -151,7 +153,7 @@ fn decode_psq_parallel(raw: &[u8], dst: &mut [u8], num_threads: usize) {
         return;
     }
     let threads = num_threads.min(32);
-    let chunk_size = ((n + threads - 1) / threads + 63) & !63;
+    let chunk_size = (n.div_ceil(threads) + 63) & !63;
     std::thread::scope(|s| {
         let mut src_rem = raw;
         let mut dst_rem = dst;
@@ -175,7 +177,7 @@ fn build_balanced_chunks(subj_lens: &[u32], target_chunks: usize) -> Vec<u32> {
     }
     let total: u64 = subj_lens.iter().map(|&l| l as u64 + 16).sum();
     let k = target_chunks.min(n).max(1);
-    let per_chunk = (total + k as u64 - 1) / k as u64;
+    let per_chunk = total.div_ceil(k as u64);
     let mut bounds = Vec::with_capacity(k + 1);
     bounds.push(0u32);
     let mut acc = 0u64;
@@ -364,72 +366,16 @@ pub fn run(cfg: &Config) -> Result<(), String> {
                 &mut per_active_hits,
             );
 
-            // Stage 2 + Stage 3 + PSSM update per active query (parallel across queries if many,
-            // or inner-parallel per query if few!)
-            let finish_one = |pos: usize, raw_hits: Vec<RawHit>| -> Result<(usize, Vec<SubjectHit>), String> {
-                let qi = active_indices[pos];
-                let job = &jobs[qi];
-                let pssm = &states[qi].cur_pssm;
-                let inner_threads = if active_indices.len() >= cfg.num_threads {
-                    1
-                } else {
-                    (cfg.num_threads / active_indices.len()).max(1)
-                };
-                let hits = finish_stage2_and_stage3(
-                    job,
-                    pssm,
-                    raw_hits,
-                    &target_db,
-                    &matrix,
-                    cfg,
-                    inner_threads,
-                    None,
-                )?;
-                Ok((pos, hits))
-            };
-
-            let round_results: Vec<Vec<SubjectHit>> = if cfg.num_threads <= 1 || active_indices.len() == 1 {
-                let mut out = Vec::with_capacity(active_indices.len());
-                for (pos, rh) in per_active_hits.into_iter().enumerate() {
-                    out.push(finish_one(pos, rh)?.1);
-                }
-                out
-            } else {
-                let workers = cfg.num_threads.min(active_indices.len());
-                let next_pos = AtomicUsize::new(0);
-                let hits_slots: Vec<std::sync::Mutex<Option<Vec<RawHit>>>> = per_active_hits
-                    .into_iter()
-                    .map(|v| std::sync::Mutex::new(Some(v)))
-                    .collect();
-                let res_slots: Vec<std::sync::Mutex<Option<Result<Vec<SubjectHit>, String>>>> =
-                    (0..active_indices.len())
-                        .map(|_| std::sync::Mutex::new(None))
-                        .collect();
-
-                std::thread::scope(|scope| {
-                    for _ in 0..workers {
-                        let next_ref = &next_pos;
-                        let h_ref = &hits_slots;
-                        let r_ref = &res_slots;
-                        let finish_ref = &finish_one;
-                        scope.spawn(move || loop {
-                            let pos = next_ref.fetch_add(1, Ordering::Relaxed);
-                            if pos >= h_ref.len() {
-                                break;
-                            }
-                            let rh = h_ref[pos].lock().unwrap().take().unwrap_or_default();
-                            let r = finish_ref(pos, rh).map(|(_, v)| v);
-                            *r_ref[pos].lock().unwrap() = Some(r);
-                        });
-                    }
-                });
-
-                let mut out = Vec::with_capacity(active_indices.len());
-                for slot in res_slots {
-                    out.push(slot.into_inner().unwrap().unwrap()?);
-                }
-                out
-            };
+            // Stage 2 + Stage 3 with flat cross-query work-stealing (eliminates straggler tail)
+            let round_results: Vec<Vec<SubjectHit>> = finish_stage2_and_stage3_batch(
+                &jobs,
+                &states,
+                &active_indices,
+                per_active_hits,
+                &target_db,
+                &matrix,
+                cfg,
+            )?;
 
             // Update PSSM & convergence per active query
             for (pos, subj_hits) in round_results.into_iter().enumerate() {
@@ -706,12 +652,13 @@ fn run_cpu_group_stage1(
         }
 
         // Build combined 32 KB direct-cell table (`(m << 12) | q_pos`) + compact overflow_u16
+        let grp_ent: usize = grp.iter().map(|&pos| lookups[pos].entries.len()).sum();
         let mut cell_8000 = vec![0u32; NUM_KMER_BUCKETS];
-        let mut overflow_u16: Vec<u16> = Vec::with_capacity(cur_ent.max(1024));
+        let mut overflow_u16: Vec<u16> = Vec::with_capacity(grp_ent.max(1024));
         let mut bucket_tmp: Vec<u16> = Vec::with_capacity(32);
         let mut overflow_ok = true;
 
-        for c in 0..NUM_KMER_BUCKETS {
+        for (c, cell_slot) in cell_8000.iter_mut().enumerate() {
             bucket_tmp.clear();
             for (m, &pos) in grp.iter().enumerate() {
                 let lk = &lookups[pos];
@@ -727,10 +674,10 @@ fn run_cpu_group_stage1(
             match bucket_tmp.len() {
                 0 => {}
                 1 => {
-                    cell_8000[c] = (bucket_tmp[0] as u32) + 1;
+                    *cell_slot = (bucket_tmp[0] as u32) + 1;
                 }
                 2 => {
-                    cell_8000[c] = 0x8000_0000u32
+                    *cell_slot = 0x8000_0000u32
                         | ((bucket_tmp[1] as u32) << 15)
                         | (bucket_tmp[0] as u32);
                 }
@@ -740,7 +687,7 @@ fn run_cpu_group_stage1(
                         overflow_ok = false;
                         break;
                     }
-                    cell_8000[c] =
+                    *cell_slot =
                         0xC000_0000u32 | ((cnt as u32) << 16) | (ov_beg as u32);
                     overflow_u16.extend_from_slice(&bucket_tmp);
                 }
@@ -1331,7 +1278,7 @@ fn finish_stage2_and_stage3(
         }
     } else {
         let workers = num_threads.min(gap_tasks.len());
-        let chunk_sz = (gap_tasks.len() + workers - 1) / workers;
+        let chunk_sz = gap_tasks.len().div_ceil(workers);
         let tasks_ref = &gap_tasks;
         let pssm_scores = &pssm.scores;
         let q_len = pssm.q_len;
@@ -1380,7 +1327,7 @@ fn finish_stage2_and_stage3(
     }
 
     // Group surviving Stage-2 seeds by subject OID
-    let mut cand_subjects: Vec<(u32, i32, Vec<(i32, u32, u32)>)> = Vec::new();
+    let mut cand_subjects: Vec<CandSubject> = Vec::new();
     let mut k = 0usize;
     while k < gap_tasks.len() {
         let oid = gap_tasks[k].subj_oid;
@@ -1645,4 +1592,490 @@ fn finish_stage2_and_stage3(
     }
 
     Ok(results)
+}
+
+/// Cross-query flat work-stealing Stage 2 & Stage 3 batch executor for Pure-CPU multi-query runs.
+/// Eliminates tail-latency stragglers (15 cores idle waiting for 1 heavy query) while keeping
+/// 100% byte-exact deterministic output identical to single-query and 1-thread execution.
+#[allow(clippy::too_many_arguments)]
+fn finish_stage2_and_stage3_batch(
+    jobs: &[QueryJob],
+    states: &[QueryState],
+    active_indices: &[usize],
+    mut per_active_hits: Vec<Vec<RawHit>>,
+    target_db: &TargetDb,
+    matrix: &ScoreMatrix,
+    cfg: &Config,
+) -> Result<Vec<Vec<SubjectHit>>, String> {
+    let n_active = active_indices.len();
+    if cfg.num_threads <= 1 || n_active <= 1 {
+        let mut out = Vec::with_capacity(n_active);
+        for (pos, raw_hits) in per_active_hits.into_iter().enumerate() {
+            let qi = active_indices[pos];
+            out.push(finish_stage2_and_stage3(
+                &jobs[qi],
+                &states[qi].cur_pssm,
+                raw_hits,
+                target_db,
+                matrix,
+                cfg,
+                cfg.num_threads,
+                None,
+            )?);
+        }
+        return Ok(out);
+    }
+
+    let eff_db_len = cfg.dbsize.unwrap_or(target_db.total_length);
+    let x_drop_gap =
+        (cfg.xdrop_gap * std::f64::consts::LN_2 / matrix.gapped.lambda).floor() as i32;
+    let x_drop_gap_final =
+        (cfg.xdrop_gap_final * std::f64::consts::LN_2 / matrix.gapped.lambda).floor() as i32;
+    let max_cands = (cfg.max_target_seqs + 80).max(560);
+    let max_hsps = cfg.max_hsps.unwrap_or(6);
+    let avail_cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let num_threads = cfg.num_threads.min(avail_cpus).max(1);
+
+    // Phase A: deterministic sort + seed dedup per active query
+    struct QStage2Meta {
+        search_space: f64,
+        gapped_cutoff: i32,
+        gap_tasks: Vec<GapTask>,
+        gap_scores: Vec<std::sync::atomic::AtomicI32>,
+    }
+
+    let mut metas: Vec<QStage2Meta> = Vec::with_capacity(n_active);
+    let mut gap_work: Vec<(usize, usize, usize)> = Vec::new();
+    const GAP_CHUNK: usize = 128;
+
+    for (pos, raw_hits) in per_active_hits.iter_mut().enumerate() {
+        let qi = active_indices[pos];
+        let pssm = &states[qi].cur_pssm;
+        let search_space = if let Some(sp) = cfg.searchsp {
+            sp as f64
+        } else {
+            let (_, _, sp) = matrix.effective_search_space(
+                pssm.q_len as i64,
+                eff_db_len,
+                target_db.num_seqs as i64,
+            );
+            sp
+        };
+        let gapped_cutoff = matrix.gapped_cutoff(search_space, cfg.evalue);
+
+        if raw_hits.is_empty() {
+            metas.push(QStage2Meta {
+                search_space,
+                gapped_cutoff,
+                gap_tasks: Vec::new(),
+                gap_scores: Vec::new(),
+            });
+            continue;
+        }
+
+        raw_hits.sort_unstable_by(|a, b| {
+            a.subj_oid
+                .cmp(&b.subj_oid)
+                .then(b.score.cmp(&a.score))
+                .then(a.q_start.cmp(&b.q_start))
+                .then(a.s_start.cmp(&b.s_start))
+                .then(a.q_end.cmp(&b.q_end))
+                .then(a.s_end.cmp(&b.s_end))
+        });
+
+        let mut gap_tasks: Vec<GapTask> = Vec::with_capacity(raw_hits.len().min(65536));
+        let mut i = 0usize;
+        while i < raw_hits.len() {
+            let oid = raw_hits[i].subj_oid;
+            let mut j = i + 1;
+            while j < raw_hits.len() && raw_hits[j].subj_oid == oid {
+                j += 1;
+            }
+            let s_off = target_db.subj_offsets[oid as usize];
+            let s_len = target_db.subj_lens[oid as usize];
+
+            let mut kept: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(6);
+            for h in &raw_hits[i..j] {
+                let overlaps = kept.iter().any(|&(qs, qe, ss, se)| {
+                    h.seed_q >= qs && h.seed_q < qe && h.seed_s >= ss && h.seed_s < se
+                });
+                if !overlaps {
+                    kept.push((h.q_start, h.q_end, h.s_start, h.s_end));
+                    gap_tasks.push(GapTask {
+                        subj_oid: oid,
+                        s_off,
+                        s_len,
+                        seed_q: h.seed_q,
+                        seed_s: h.seed_s,
+                        cutoff: gapped_cutoff,
+                        _pad0: 0,
+                        _pad1: 0,
+                    });
+                    if kept.len() >= 6 {
+                        break;
+                    }
+                }
+            }
+            i = j;
+        }
+        raw_hits.clear();
+
+        let n_tasks = gap_tasks.len();
+        let mut gap_scores = Vec::with_capacity(n_tasks);
+        for _ in 0..n_tasks {
+            gap_scores.push(std::sync::atomic::AtomicI32::new(0));
+        }
+        let mut s = 0usize;
+        while s < n_tasks {
+            let e = (s + GAP_CHUNK).min(n_tasks);
+            gap_work.push((pos, s, e));
+            s = e;
+        }
+        metas.push(QStage2Meta {
+            search_space,
+            gapped_cutoff,
+            gap_tasks,
+            gap_scores,
+        });
+    }
+
+    // Schedule heavy queries first (LPT) so large task lists finish early.
+    gap_work.sort_by_key(|&(pos, _, _)| std::cmp::Reverse(metas[pos].gap_tasks.len()));
+
+    // Phase B: ONE flat work-stealing Stage-2 scope across ALL active queries
+    if !gap_work.is_empty() {
+        let workers = num_threads.min(gap_work.len());
+        let next_w = AtomicUsize::new(0);
+        let work_ref = &gap_work;
+        let metas_ref = &metas;
+        let go = matrix.gap_open;
+        let ge = matrix.gap_extend;
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let next_ref = &next_w;
+                scope.spawn(move || {
+                    let mut sh = Vec::new();
+                    let mut se = Vec::new();
+                    loop {
+                        let w_idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if w_idx >= work_ref.len() {
+                            break;
+                        }
+                        let (pos, beg, end) = work_ref[w_idx];
+                        let qi = active_indices[pos];
+                        let pssm = &states[qi].cur_pssm;
+                        let m = &metas_ref[pos];
+                        for idx in beg..end {
+                            let t = &m.gap_tasks[idx];
+                            let s_seq = target_db.seq_slice(t.subj_oid);
+                            let l = simd::pssm_gapped_half(
+                                &pssm.scores,
+                                pssm.q_len,
+                                t.seed_q as usize,
+                                s_seq,
+                                t.seed_s as usize,
+                                -1,
+                                go,
+                                ge,
+                                x_drop_gap,
+                                &mut sh,
+                                &mut se,
+                            );
+                            let r = simd::pssm_gapped_half(
+                                &pssm.scores,
+                                pssm.q_len,
+                                t.seed_q as usize,
+                                s_seq,
+                                t.seed_s as usize,
+                                1,
+                                go,
+                                ge,
+                                x_drop_gap,
+                                &mut sh,
+                                &mut se,
+                            );
+                            m.gap_scores[idx].store(l + r, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    // Phase C: group surviving Stage-2 seeds into per-query candidate subjects + build CBS caches
+    struct QStage3Meta {
+        cand_subjects: Vec<CandSubject>,
+        cbs_cache: PssmCompCache,
+        search_space: f64,
+        gapped_cutoff: i32,
+    }
+    struct RawSubjTrace {
+        subj_oid: u32,
+        best_evalue: f64,
+        best_bitscore: f64,
+        qcovs: usize,
+        hsps: Vec<(f64, f64, AlignmentResult)>,
+    }
+
+    let mut s3_metas: Vec<QStage3Meta> = Vec::with_capacity(n_active);
+    let mut trace_work: Vec<(usize, usize, usize)> = Vec::new();
+    const TRACE_CHUNK: usize = 16;
+
+    for (pos, m) in metas.into_iter().enumerate() {
+        let mut cand_subjects: Vec<CandSubject> = Vec::new();
+        let mut k = 0usize;
+        while k < m.gap_tasks.len() {
+            let oid = m.gap_tasks[k].subj_oid;
+            let mut best_sc = i32::MIN;
+            let mut seeds: Vec<(i32, u32, u32)> = Vec::new();
+            while k < m.gap_tasks.len() && m.gap_tasks[k].subj_oid == oid {
+                let sc = m.gap_scores[k].load(Ordering::Relaxed);
+                if sc >= m.gapped_cutoff {
+                    if sc > best_sc {
+                        best_sc = sc;
+                    }
+                    seeds.push((sc, m.gap_tasks[k].seed_q, m.gap_tasks[k].seed_s));
+                }
+                k += 1;
+            }
+            if !seeds.is_empty() {
+                seeds.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+                cand_subjects.push((oid, best_sc, seeds));
+            }
+        }
+        cand_subjects.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        if cand_subjects.len() > max_cands {
+            cand_subjects.truncate(max_cands);
+        }
+
+        let qi = active_indices[pos];
+        let cbs_cache = PssmCompCache::build(&states[qi].cur_pssm, matrix);
+        let n_cands = cand_subjects.len();
+        let mut s = 0usize;
+        while s < n_cands {
+            let e = (s + TRACE_CHUNK).min(n_cands);
+            trace_work.push((pos, s, e));
+            s = e;
+        }
+        s3_metas.push(QStage3Meta {
+            cand_subjects,
+            cbs_cache,
+            search_space: m.search_space,
+            gapped_cutoff: m.gapped_cutoff,
+        });
+    }
+
+    trace_work.sort_by_key(|&(pos, _, _)| std::cmp::Reverse(s3_metas[pos].cand_subjects.len()));
+
+    // Phase D: ONE flat work-stealing Stage-3 traceback scope across ALL active queries
+    let mut per_q_traced: Vec<Vec<RawSubjTrace>> = (0..n_active).map(|_| Vec::new()).collect();
+    if !trace_work.is_empty() {
+        let workers = num_threads.min(trace_work.len());
+        let next_w = AtomicUsize::new(0);
+        let mut per_worker: Vec<Vec<(usize, RawSubjTrace)>> =
+            (0..workers).map(|_| Vec::new()).collect();
+        let work_ref = &trace_work;
+        let s3_ref = &s3_metas;
+
+        std::thread::scope(|scope| {
+            for slot in &mut per_worker {
+                let next_ref = &next_w;
+                scope.spawn(move || {
+                    let mut sc = AlignScratch::default();
+                    loop {
+                        let w_idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if w_idx >= work_ref.len() {
+                            break;
+                        }
+                        let (pos, beg, end) = work_ref[w_idx];
+                        let qi = active_indices[pos];
+                        let pssm = &states[qi].cur_pssm;
+                        let sm = &s3_ref[pos];
+
+                        for idx in beg..end {
+                            let (oid, _, ref seeds) = sm.cand_subjects[idx];
+                            let s_seq = target_db.seq_slice(oid);
+                            let mut raw_hsps: Vec<(f64, f64, AlignmentResult)> = Vec::new();
+                            for (s_idx, &(s_sc, seed_q, seed_s)) in seeds.iter().enumerate() {
+                                if s_idx > 0 && s_sc < sm.gapped_cutoff + 8 {
+                                    break;
+                                }
+                                let sq = seed_q as usize;
+                                let ss = seed_s as usize;
+                                let already_covered = raw_hsps.iter().any(|(_, _, a)| {
+                                    sq >= a.q_start && sq < a.q_end && ss >= a.s_start && ss < a.s_end
+                                });
+                                if already_covered {
+                                    continue;
+                                }
+                                let aln = align_pssm_traceback_with_scratch(
+                                    pssm,
+                                    s_seq,
+                                    sq,
+                                    ss,
+                                    matrix.gap_open,
+                                    matrix.gap_extend,
+                                    x_drop_gap_final,
+                                    &mut sc,
+                                );
+                                if aln.align_len == 0 {
+                                    continue;
+                                }
+                                let dup = raw_hsps.iter().any(|(_, _, prev)| {
+                                    let q_ov = aln.q_end.min(prev.q_end).saturating_sub(aln.q_start.max(prev.q_start));
+                                    let s_ov = aln.s_end.min(prev.s_end).saturating_sub(aln.s_start.max(prev.s_start));
+                                    let q_min = (aln.q_end - aln.q_start).min(prev.q_end - prev.q_start).max(1);
+                                    let s_min = (aln.s_end - aln.s_start).min(prev.s_end - prev.s_start).max(1);
+                                    q_ov * 2 >= q_min && s_ov * 2 >= s_min
+                                });
+                                if dup {
+                                    continue;
+                                }
+                                let qcovhsp_f = 100.0 * ((aln.q_end - aln.q_start) as f64) / (pssm.q_len.max(1) as f64);
+                                if qcovhsp_f < cfg.qcov_hsp_perc {
+                                    continue;
+                                }
+                                let (bitscore, evalue) = sm.cbs_cache.score(
+                                    aln.raw_score,
+                                    s_seq,
+                                    matrix,
+                                    sm.search_space,
+                                    cfg.comp_based_stats,
+                                );
+                                if evalue <= cfg.evalue {
+                                    raw_hsps.push((evalue, bitscore, aln));
+                                }
+                            }
+                            if raw_hsps.is_empty() {
+                                continue;
+                            }
+                            raw_hsps.sort_by(|a, b| {
+                                a.0.total_cmp(&b.0)
+                                    .then(b.1.total_cmp(&a.1))
+                                    .then(a.2.q_start.cmp(&b.2.q_start))
+                                    .then(a.2.s_start.cmp(&b.2.s_start))
+                            });
+                            if raw_hsps.len() > max_hsps {
+                                raw_hsps.truncate(max_hsps);
+                            }
+                            let mut intervals: Vec<(usize, usize)> =
+                                raw_hsps.iter().map(|(_, _, a)| (a.q_start, a.q_end)).collect();
+                            intervals.sort_unstable();
+                            let mut covered = 0usize;
+                            let mut cur_s = 0usize;
+                            let mut cur_e = 0usize;
+                            for (s, e) in intervals {
+                                if s > cur_e {
+                                    covered += cur_e - cur_s;
+                                    cur_s = s;
+                                    cur_e = e;
+                                } else if e > cur_e {
+                                    cur_e = e;
+                                }
+                            }
+                            covered += cur_e - cur_s;
+                            let qcovs =
+                                ((covered as f64 * 100.0) / (pssm.q_len.max(1) as f64)).round() as usize;
+
+                            slot.push((
+                                pos,
+                                RawSubjTrace {
+                                    subj_oid: oid,
+                                    best_evalue: raw_hsps[0].0,
+                                    best_bitscore: raw_hsps[0].1,
+                                    qcovs,
+                                    hsps: raw_hsps,
+                                },
+                            ));
+                        }
+                    }
+                });
+            }
+        });
+
+        for wv in per_worker {
+            for (pos, tr) in wv {
+                per_q_traced[pos].push(tr);
+            }
+        }
+    }
+
+    // Phase E: deterministic sort + lazy `.phr` materialization per active query
+    let mut out = Vec::with_capacity(n_active);
+    for (pos, mut traced) in per_q_traced.into_iter().enumerate() {
+        let qi = active_indices[pos];
+        let job = &jobs[qi];
+        let pssm = &states[qi].cur_pssm;
+        traced.sort_by(|a, b| {
+            a.best_evalue
+                .total_cmp(&b.best_evalue)
+                .then(b.best_bitscore.total_cmp(&a.best_bitscore))
+                .then(a.subj_oid.cmp(&b.subj_oid))
+        });
+        if traced.len() > cfg.max_target_seqs {
+            traced.truncate(cfg.max_target_seqs);
+        }
+        let mut results = Vec::with_capacity(traced.len());
+        for tr in traced {
+            let s_seq = target_db.seq_slice(tr.subj_oid);
+            let (sseqid, stitle) = target_db.header_id_and_title(tr.subj_oid);
+            let mut hsps = Vec::with_capacity(tr.hsps.len());
+            for (evalue, bitscore, aln) in tr.hsps {
+                let pident = if aln.align_len > 0 {
+                    100.0 * (aln.nident as f64) / (aln.align_len as f64)
+                } else {
+                    0.0
+                };
+                let qcovhsp =
+                    (((aln.q_end - aln.q_start) as f64 * 100.0) / (pssm.q_len.max(1) as f64))
+                        .round() as usize;
+                let (btop, qseq, sseq) = format_btop_and_seqs(
+                    &job.seq,
+                    s_seq,
+                    &aln,
+                    cfg.outfmt.need_btop,
+                    cfg.outfmt.need_seqs,
+                );
+                let fh = FinalHsp {
+                    qseqid: job.id.clone(),
+                    qtitle: job.title.clone(),
+                    sseqid: sseqid.clone(),
+                    stitle: stitle.clone(),
+                    pident,
+                    length: aln.align_len,
+                    nident: aln.nident,
+                    positive: aln.positive,
+                    mismatch: aln.mismatch,
+                    gapopen: aln.gapopen,
+                    gaps: aln.gaps,
+                    qstart: aln.q_start + 1,
+                    qend: aln.q_end,
+                    sstart: aln.s_start + 1,
+                    send: aln.s_end,
+                    evalue,
+                    bitscore,
+                    score: aln.raw_score,
+                    qlen: pssm.q_len,
+                    slen: s_seq.len(),
+                    qcovs: tr.qcovs,
+                    qcovhsp,
+                    btop,
+                    qseq,
+                    sseq,
+                    subj_oid: tr.subj_oid,
+                };
+                hsps.push((fh, aln));
+            }
+            results.push(SubjectHit {
+                subj_oid: tr.subj_oid,
+                best_evalue: tr.best_evalue,
+                hsps,
+            });
+        }
+        out.push(results);
+    }
+
+    Ok(out)
 }

@@ -854,7 +854,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/psiblast-fast/README.md">psiblast-fast</a></b><br><sub>NCBI BLAST+ 2.9.0 (<code>psiblast</code>) · <a href="https://blast.ncbi.nlm.nih.gov/">Code</a> · <a href="https://doi.org/10.1093/nar/25.17.3389">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-2-5-3-6x.svg" alt="2.5-3.6x"><br><sub>3.61× R1 / 2.93× R3 (50k) · 3.06× R3 (100q × 575k Swiss-Prot 16t, default CPU)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-2-5-3-6x.svg" alt="2.5-3.6x"><br><sub>3.61× R1 / 2.93× R3 (50k) · 3.06× R3 (100q × 575k Swiss-Prot 16t, default CPU) · v0.2.0: 2.64× q20 R3 / 2.58× R1 (16t) vs v0.1.0</sub></td>
       <td><sub>169.8s → <b>55.4s</b> (100q R3) · 13.7s → <b>3.8s</b> (50k R1)</sub></td>
       <td><sub>747 KB bin (valid <code>-out_ascii_pssm</code>, 0 VRAM)</sub></td>
       <td><sub>98.6–99.7% R1 (r=0.998+) · 91.4% R3 · 1t=16t</sub></td>

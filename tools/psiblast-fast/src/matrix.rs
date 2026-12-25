@@ -164,8 +164,8 @@ fn build_matrix(
             sum += v;
         }
         let inv = 1.0 / sum;
-        for b in 0..NUM_STD_AA {
-            cond_target[a][b] *= inv;
+        for ct in cond_target[a].iter_mut().take(NUM_STD_AA) {
+            *ct *= inv;
         }
     }
 

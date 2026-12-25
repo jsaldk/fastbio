@@ -1515,17 +1515,16 @@ int32_t psiblast_c_pssm_half_traceback(
 
         int32_t trim_start = first_ok - prev_lo;
         int32_t trim_len   = last_ok - first_ok + 1;
-        if (trim_start == 0) {
-            int32_t *th = g_tb.h_prev; g_tb.h_prev = g_tb.h_cur; g_tb.h_cur = th;
-            int32_t *te = g_tb.e_prev; g_tb.e_prev = g_tb.e_cur; g_tb.e_cur = te;
-        } else {
-            memcpy(h_prev, h_cur + trim_start, (size_t)trim_len * sizeof(int32_t));
-            memcpy(e_prev, e_cur + trim_start, (size_t)trim_len * sizeof(int32_t));
-            memmove(tb_row, tb_row + trim_start, (size_t)trim_len);
+        int32_t *th = g_tb.h_prev; g_tb.h_prev = g_tb.h_cur; g_tb.h_cur = th;
+        int32_t *te = g_tb.e_prev; g_tb.e_prev = g_tb.e_cur; g_tb.e_cur = te;
+        if (trim_start > 0) {
+            memmove(g_tb.h_prev, g_tb.h_prev + trim_start, (size_t)trim_len * sizeof(int32_t));
+            memmove(g_tb.e_prev, g_tb.e_prev + trim_start, (size_t)trim_len * sizeof(int32_t));
         }
+        /* Eliminate tb_row memmove completely by recording offset directly at trim_start! */
         g_tb.row_jlo[i] = (size_t)first_ok;
-        g_tb.row_off[i] = tb_len;
-        tb_len += (size_t)trim_len;
+        g_tb.row_off[i] = tb_len + (size_t)trim_start;
+        tb_len += (size_t)cur_len;
         j_lo = first_ok;
         j_hi = last_ok;
     }

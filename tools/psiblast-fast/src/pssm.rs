@@ -55,8 +55,8 @@ impl Pssm {
         for i in 0..q_len {
             let qa = query_seq[i] as usize;
             let dst = &mut scores[i * PSSM_STRIDE..(i + 1) * PSSM_STRIDE];
-            for j in 0..26 {
-                dst[j] = matrix.scores[qa * 26 + j];
+            for (j, slot) in dst.iter_mut().enumerate().take(26) {
+                *slot = matrix.scores[qa * 26 + j];
             }
             dst[AA_SENTINEL as usize] = -128;
         }
@@ -227,11 +227,11 @@ impl Pssm {
             let qch = aa_to_ascii(self.query_seq[i]) as char;
             write!(f, "{:5} {}  ", i + 1, qch).map_err(|e| e.to_string())?;
             let row = &self.scores[i * PSSM_STRIDE..];
-            for a in 0..NUM_STD_AA {
+            for (a, &rv) in row.iter().enumerate().take(NUM_STD_AA) {
                 if a > 0 {
                     write!(f, " ").map_err(|e| e.to_string())?;
                 }
-                write!(f, "{:3}", row[a]).map_err(|e| e.to_string())?;
+                write!(f, "{:3}", rv).map_err(|e| e.to_string())?;
             }
             write!(f, "  ").map_err(|e| e.to_string())?;
             for a in 0..NUM_STD_AA {
@@ -323,10 +323,12 @@ fn is_redundant_row(candidate: &[u8], existing: &[Vec<u8>], max_id: f64) -> bool
             }
         }
         // Only purge if overlap covers nearly all of the candidate's aligned residues
-        if mismatches <= max_mismatch && overlap * 100 >= cand_aligned * 95 && overlap > 0 {
-            if (identical as f64) / (overlap as f64) >= max_id {
-                return true;
-            }
+        if mismatches <= max_mismatch
+            && overlap * 100 >= cand_aligned * 95
+            && overlap > 0
+            && (identical as f64) / (overlap as f64) >= max_id
+        {
+            return true;
         }
     }
     false
@@ -501,7 +503,7 @@ fn build_pssm_from_msa_rows(
 
         // Domain-level mean distinct standard amino acids (Altschul 1997 / Schaffer 2001):
         // linear alpha_c = (R_avg - 1) * ng_frac matches NCBI BLAST+ 2.9.0 PSSM scaling closely.
-        let min_depth = ((m_cnt + 1) / 2).max(2) as u32;
+        let min_depth = m_cnt.div_ceil(2).max(2) as u32;
         let mut sum_d = 0.0_f64;
         let mut n_d = 0usize;
         for k in 0..q_len {
@@ -519,8 +521,7 @@ fn build_pssm_from_msa_rows(
 
         // Data-dependent pseudocount frequencies g_b = sum_a f_a * T(b | a)
         let mut g_pseudo = [0.0_f64; NUM_STD_AA];
-        for a in 0..NUM_STD_AA {
-            let fa = f_obs[a];
+        for (a, &fa) in f_obs.iter().enumerate().take(NUM_STD_AA) {
             if fa > 0.0 {
                 let row_t = &matrix.cond_target[a];
                 for b in 0..NUM_STD_AA {
@@ -537,8 +538,8 @@ fn build_pssm_from_msa_rows(
             q_sum += target_probs[c][b];
         }
         let inv_q = 1.0 / q_sum;
-        for b in 0..NUM_STD_AA {
-            target_probs[c][b] *= inv_q;
+        for tp in target_probs[c].iter_mut().take(NUM_STD_AA) {
+            *tp *= inv_q;
         }
         rel_weight[c] = alpha_c / denom;
     }
@@ -699,10 +700,10 @@ pub fn compute_pssm_ungapped_lambda(scores: &[i8], q_len: usize, fallback: f64) 
     let mut act_s = [0.0_f64; BINS];
     let mut act_w = [0.0_f64; BINS];
     let mut n_act = 0usize;
-    for idx in 0..BINS {
-        if hist[idx] > 0.0 {
+    for (idx, &hv) in hist.iter().enumerate().take(BINS) {
+        if hv > 0.0 {
             act_s[n_act] = (idx as i32 + MIN_S) as f64;
-            act_w[n_act] = hist[idx];
+            act_w[n_act] = hv;
             n_act += 1;
         }
     }

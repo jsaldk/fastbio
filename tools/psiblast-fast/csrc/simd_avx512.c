@@ -144,13 +144,6 @@ int32_t psiblast_avx512_pssm_gapped_half(
         int32_t last_ok = -1;
         int32_t row_max = best;
 
-        int32_t pad_end = prev_hi + 17;
-        if (pad_end > s_rem + 16) pad_end = s_rem + 16;
-        for (int32_t p = prev_hi + 1; p <= pad_end; ++p) {
-            scratch_h[p] = PSIBLAST_NEG_INF;
-            scratch_e[p] = PSIBLAST_NEG_INF;
-        }
-
         int32_t j = prev_lo;
         if (j == 0) {
             int32_t old_h0 = scratch_h[0];
@@ -204,7 +197,7 @@ int32_t psiblast_avx512_pssm_gapped_half(
             __m512i h0        = _mm512_max_epi32(d_val, e_val);
 
             __mmask16 ok_mask = _mm512_cmpge_epi32_mask(h0, v_cut);
-            if (ok_mask == 0xFFFF) {
+            if (__builtin_expect(ok_mask == 0xFFFF, 1)) {
                 __m512i h0_sub = _mm512_sub_epi32(h0, v_goe);
                 __m512i h0_sh1 = _mm512_permutexvar_epi32(idx_sh1, h0_sub);
                 __m512i x = _mm512_add_epi32(h0_sh1, v_kg);
@@ -223,11 +216,10 @@ int32_t psiblast_avx512_pssm_gapped_half(
                 _mm512_storeu_si512((void *)(scratch_e + j), e_val);
                 v_rmax = _mm512_max_epi32(v_rmax, h_val);
 
-                int32_t f_arr[16];
-                _mm512_storeu_si512((void *)f_arr, f_vec);
-                int32_t h_last = scratch_h[j + 15];
+                int32_t h_last = _mm_extract_epi32(_mm512_extracti32x4_epi32(h_val, 3), 3);
+                int32_t f_last = _mm_extract_epi32(_mm512_extracti32x4_epi32(f_vec, 3), 3);
                 int32_t f_open = h_last - g_oe;
-                int32_t f_ext  = f_arr[15] - gap_extend;
+                int32_t f_ext  = f_last - gap_extend;
                 f = (f_ext > f_open) ? f_ext : f_open;
 
                 if (first_ok > j) first_ok = j;
@@ -261,10 +253,10 @@ int32_t psiblast_avx512_pssm_gapped_half(
 
         row_max = _mm512_reduce_max_epi32(v_rmax);
 
-        for (; j <= s_rem; ++j) {
-            if (j > prev_hi + 1 && f < row_cutoff) break;
-            int32_t old_h = (j >= prev_lo && j <= prev_hi) ? scratch_h[j] : PSIBLAST_NEG_INF;
-            int32_t old_e = (j >= prev_lo && j <= prev_hi) ? scratch_e[j] : PSIBLAST_NEG_INF;
+        int32_t j_mid_end = (prev_hi < s_rem) ? prev_hi : s_rem;
+        for (; j <= j_mid_end; ++j) {
+            int32_t old_h = scratch_h[j];
+            int32_t old_e = scratch_e[j];
             int32_t e_open = old_h - g_oe;
             int32_t e_ext  = old_e - gap_extend;
             int32_t e_val  = (e_ext > e_open) ? e_ext : e_open;
@@ -291,7 +283,33 @@ int32_t psiblast_avx512_pssm_gapped_half(
                 scratch_h[j] = PSIBLAST_NEG_INF;
                 scratch_e[j] = PSIBLAST_NEG_INF;
                 f = PSIBLAST_NEG_INF;
-                if (j > prev_hi) break;
+            }
+        }
+        for (; j <= s_rem; ++j) {
+            if (j > prev_hi + 1 && f < row_cutoff) break;
+            uint8_t sa = (dir > 0) ? s_seq[seed_s + j - 1] : s_seq[seed_s - j];
+            int32_t d_val = (prev_diag_h > PSIBLAST_NEG_INF / 2)
+                          ? (prev_diag_h + (int32_t)row[sa])
+                          : PSIBLAST_NEG_INF;
+            prev_diag_h = PSIBLAST_NEG_INF;
+            int32_t e_val = PSIBLAST_NEG_INF - g_oe;
+            int32_t h_val = (d_val >= e_val) ? d_val : e_val;
+            if (f > h_val) h_val = f;
+
+            if (h_val >= row_cutoff) {
+                scratch_h[j] = h_val;
+                scratch_e[j] = e_val;
+                if (h_val > row_max) row_max = h_val;
+                int32_t f_open = h_val - g_oe;
+                int32_t f_ext  = f - gap_extend;
+                f = (f_ext > f_open) ? f_ext : f_open;
+                if (first_ok > j) first_ok = j;
+                last_ok = j;
+            } else {
+                scratch_h[j] = PSIBLAST_NEG_INF;
+                scratch_e[j] = PSIBLAST_NEG_INF;
+                f = PSIBLAST_NEG_INF;
+                break;
             }
         }
 
