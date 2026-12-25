@@ -6,6 +6,13 @@
 use crate::kernels::{self, AvgArgs, PdArgs};
 use crate::pool;
 use crate::types::*;
+use std::cell::RefCell;
+
+thread_local! {
+    static PD_OFFS: RefCell<Vec<[usize; 3]>> = const { RefCell::new(Vec::new()) };
+    static PD_W: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+    static PD_PC: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+}
 
 /// Positions per parallel chunk.
 const CHUNK: usize = 128;
@@ -33,9 +40,10 @@ fn has_vec(w: f64, c: u8) -> bool {
 }
 
 /// Vector index of p1/p2 (and optionally of an output profile) at each chunk start.
-fn prefix(p1: &Profile, p2: &Profile, out: Option<(&[f64], &[u8])>, np: usize) -> Vec<[usize; 3]> {
+fn prefix_into(p1: &Profile, p2: &Profile, out: Option<(&[f64], &[u8])>, np: usize, offs: &mut Vec<[usize; 3]>) {
     let n_chunks = (np + CHUNK - 1) / CHUNK;
-    let mut offs = Vec::with_capacity(n_chunks + 1);
+    offs.clear();
+    offs.reserve(n_chunks + 1);
     let (mut a, mut b, mut o) = (0usize, 0usize, 0usize);
     for c in 0..n_chunks {
         offs.push([a, b, o]);
@@ -49,7 +57,6 @@ fn prefix(p1: &Profile, p2: &Profile, out: Option<(&[f64], &[u8])>, np: usize) -
         }
     }
     offs.push([a, b, o]);
-    offs
 }
 
 fn pd_args(p1: &Profile, p2: &Profile, dmat: Option<&DistanceMatrix>, nc: usize) -> PdArgs {
@@ -77,11 +84,18 @@ pub fn profile_dist_sums(p1: &Profile, p2: &Profile, np: usize, dmat: Option<&Di
     let g = pd_args(p1, p2, dmat, nc);
     let (mut top, mut denom) = (0.0f64, 0.0f64);
     if (nc == MAXCODES || np >= MIN_PAR_POS_NT) && np >= MIN_PAR_POS && pool::n_threads() > 1 {
-        let offs = prefix(p1, p2, None, np);
+        let mut offs = PD_OFFS.with(|b| std::mem::take(&mut *b.borrow_mut()));
+        let mut w = PD_W.with(|b| std::mem::take(&mut *b.borrow_mut()));
+        let mut pc = PD_PC.with(|b| std::mem::take(&mut *b.borrow_mut()));
+        prefix_into(p1, p2, None, np, &mut offs);
         let n_chunks = offs.len() - 1;
         assert!(offs[n_chunks][0] == p1.n_vectors as usize && offs[n_chunks][1] == p2.n_vectors as usize);
-        let mut w = vec![0.0f64; np];
-        let mut pc = vec![0.0f64; np];
+        w.clear();
+        w.reserve(np);
+        unsafe { w.set_len(np) };
+        pc.clear();
+        pc.reserve(np);
+        unsafe { pc.set_len(np) };
         let (pw, pp) = (SyncPtr(w.as_mut_ptr()), SyncPtr(pc.as_mut_ptr()));
         let gp = SyncPtr(&g as *const PdArgs as *mut PdArgs);
         pool::par_blocks(n_chunks, &|c| {
@@ -94,6 +108,9 @@ pub fn profile_dist_sums(p1: &Profile, p2: &Profile, np: usize, dmat: Option<&Di
             unsafe { kernels::ft_pd_pieces(&h, start as i32, end as i32, pw.at(start), pp.at(start), used.as_mut_ptr()) };
         });
         unsafe { kernels::ft_pd_fold(np as i32, w.as_ptr(), pc.as_ptr(), &mut top, &mut denom) };
+        PD_OFFS.with(|b| *b.borrow_mut() = offs);
+        PD_W.with(|b| *b.borrow_mut() = w);
+        PD_PC.with(|b| *b.borrow_mut() = pc);
     } else {
         let mut used = [0i64; 2];
         unsafe { kernels::ft_profile_dist(&g, np as i32, &mut top, &mut denom, used.as_mut_ptr()) };
@@ -122,7 +139,8 @@ pub fn average_vectors(p1: &Profile, p2: &Profile, out: &mut Profile, np: usize,
         tol: F_POST_TOTAL_TOLERANCE,
     };
     if (nc == MAXCODES || np >= MIN_PAR_POS_NT) && np >= MIN_PAR_POS && pool::n_threads() > 1 {
-        let offs = prefix(p1, p2, Some((&out.weights, &out.codes)), np);
+        let mut offs = PD_OFFS.with(|b| std::mem::take(&mut *b.borrow_mut()));
+        prefix_into(p1, p2, Some((&out.weights, &out.codes)), np, &mut offs);
         let n_chunks = offs.len() - 1;
         assert!(offs[n_chunks] == [p1.n_vectors as usize, p2.n_vectors as usize, out.n_vectors as usize]);
         let gp = SyncPtr(&g as *const AvgArgs as *mut AvgArgs);
@@ -136,6 +154,7 @@ pub fn average_vectors(p1: &Profile, p2: &Profile, out: &mut Profile, np: usize,
             let mut used = [0i64; 3];
             unsafe { kernels::ft_avg_vectors(&h, start as i32, end as i32, used.as_mut_ptr()) };
         });
+        PD_OFFS.with(|b| *b.borrow_mut() = offs);
     } else {
         let mut used = [0i64; 3];
         unsafe { kernels::ft_avg_vectors(&g, 0, np as i32, used.as_mut_ptr()) };

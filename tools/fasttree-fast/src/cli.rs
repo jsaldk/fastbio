@@ -148,7 +148,7 @@ pub fn main_entry(args: Vec<String>) -> i32 {
     let mut gtrfreq = [0.25f64; 4];
     let mut b_quote = false;
     let mut out_file: Option<String> = None;
-    let mut device = Device::Auto;
+    let mut device = Device::Cpu;
     let mut show_info = false;
     let mut gpu_selftest: Option<usize> = None;
 

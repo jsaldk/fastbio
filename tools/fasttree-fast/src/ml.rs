@@ -120,6 +120,37 @@ pub fn posterior_profile(p1: &Profile, p2: &Profile, len1: f64, len2: f64, trans
     let mut i_freq1: usize = 0;
     let mut i_freq2: usize = 0;
 
+    let nr = rates.n_rate_categories as usize;
+    if crate::accel::fast_paths() && nr <= N_DEFAULT_RATE_CATS as usize {
+        let mut ee1 = [0.0f64; MAXCODES * N_DEFAULT_RATE_CATS as usize];
+        let mut ee2 = [0.0f64; MAXCODES * N_DEFAULT_RATE_CATS as usize];
+        match transmat {
+            Some(tm) if n_codes == 20 && o.exact_ml => {
+                fill_exp_eigen_rates(len1, tm, rates, 20, &mut ee1[..20 * nr]);
+                fill_exp_eigen_rates(len2, tm, rates, 20, &mut ee2[..20 * nr]);
+                return crate::fastml::posterior_profile_aa(p1, p2, len1, len2, tm, rates, n_pos, n_constraints,
+                                                           &ee1[..20 * nr], &ee2[..20 * nr]);
+            }
+            Some(tm) if n_codes == 4 => {
+                fill_exp_eigen_rates(len1, tm, rates, 4, &mut ee1[..4 * nr]);
+                fill_exp_eigen_rates(len2, tm, rates, 4, &mut ee2[..4 * nr]);
+                return crate::fastml::posterior_profile_nt_mat(p1, p2, tm, rates, n_pos, n_constraints,
+                                                               &ee1[..4 * nr], &ee2[..4 * nr]);
+            }
+            None => {
+                assert!(n_codes == 4);
+                let mut ps1 = [0.0f64; N_DEFAULT_RATE_CATS as usize];
+                let mut pd1 = [0.0f64; N_DEFAULT_RATE_CATS as usize];
+                let mut ps2 = [0.0f64; N_DEFAULT_RATE_CATS as usize];
+                let mut pd2 = [0.0f64; N_DEFAULT_RATE_CATS as usize];
+                fill_p_same_diff(len1, rates, &mut ps1[..nr], &mut pd1[..nr]);
+                fill_p_same_diff(len2, rates, &mut ps2[..nr], &mut pd2[..nr]);
+                return crate::fastml::posterior_profile_jc(p1, p2, rates, n_pos, n_constraints,
+                                                           &ps1[..nr], &pd1[..nr], &ps2[..nr], &pd2[..nr]);
+            }
+            _ => {}
+        }
+    }
     let (expeigen_rates1, expeigen_rates2) = match transmat {
         Some(tm) => (exp_eigen_rates(len1, tm, rates), exp_eigen_rates(len2, tm, rates)),
         None => (Vec::new(), Vec::new()),
@@ -484,6 +515,31 @@ pub fn posterior_profile(p1: &Profile, p2: &Profile, len1: f64, len2: f64, trans
     })
 }
 
+#[inline(always)]
+fn fill_p_same_diff(length: f64, rates: &Rates, p_same: &mut [f64], p_diff: &mut [f64]) {
+    let n = rates.n_rate_categories as usize;
+    for i_rate in 0..n {
+        let ps = 0.25 + 0.75 * ((-4.0 / 3.0) * (length * rates.rates[i_rate]).abs()).exp();
+        p_same[i_rate] = ps;
+        p_diff[i_rate] = (1.0 - ps) / 3.0;
+    }
+}
+
+#[inline(always)]
+fn fill_exp_eigen_rates(length: f64, transmat: &TransMat, rates: &Rates, n_codes: usize, expeigen: &mut [f64]) {
+    let n = rates.n_rate_categories as usize;
+    for i_rate in 0..n {
+        let mut rel_len = length * rates.rates[i_rate];
+        if rel_len < ML_MIN_REL_BRANCH_LENGTH {
+            rel_len = ML_MIN_REL_BRANCH_LENGTH;
+        }
+        let row = &mut expeigen[i_rate * n_codes..i_rate * n_codes + n_codes];
+        for j in 0..n_codes {
+            row[j] = (rel_len * transmat.eigenval[j]).exp();
+        }
+    }
+}
+
 pub fn p_same_vector(length: f64, rates: &Rates) -> Vec<f64> {
     let n = rates.n_rate_categories as usize;
     let mut p_same = vec![0.0f64; n];
@@ -573,21 +629,39 @@ pub fn pair_log_lk(p_a: &Profile, p_b: &Profile, length: f64, n_pos: i32, transm
     let mut loglk = 0.0f64; /* stores underflow of lk during the loop over positions */
     assert!(rates.n_rate_categories > 0);
     let np = n_pos as usize;
+    let nr = rates.n_rate_categories as usize;
+    if crate::accel::fast_paths() {
+        return match transmat {
+            Some(tm) => {
+                if nr <= N_DEFAULT_RATE_CATS as usize {
+                    let mut ee = [0.0f64; MAXCODES * N_DEFAULT_RATE_CATS as usize];
+                    let slice = &mut ee[..n_codes * nr];
+                    fill_exp_eigen_rates(length, tm, rates, n_codes, slice);
+                    crate::fastml::pair_log_lk_mat(p_a, p_b, n_pos, tm, rates, slice, site_likelihoods)
+                } else {
+                    let expeigen_rates = exp_eigen_rates(length, tm, rates);
+                    crate::fastml::pair_log_lk_mat(p_a, p_b, n_pos, tm, rates, &expeigen_rates, site_likelihoods)
+                }
+            }
+            None => {
+                assert!(n_codes == 4);
+                if nr <= N_DEFAULT_RATE_CATS as usize {
+                    let mut ps = [0.0f64; N_DEFAULT_RATE_CATS as usize];
+                    let mut pd = [0.0f64; N_DEFAULT_RATE_CATS as usize];
+                    fill_p_same_diff(length, rates, &mut ps[..nr], &mut pd[..nr]);
+                    crate::fastml::pair_log_lk_jc(p_a, p_b, n_pos, rates, &ps[..nr], &pd[..nr], site_likelihoods)
+                } else {
+                    let p_same = p_same_vector(length, rates);
+                    let p_diff = p_diff_vector(&p_same, rates);
+                    crate::fastml::pair_log_lk_jc(p_a, p_b, n_pos, rates, &p_same, &p_diff, site_likelihoods)
+                }
+            }
+        };
+    }
     let expeigen_rates = match transmat {
         Some(tm) => exp_eigen_rates(length, tm, rates),
         None => Vec::new(),
     };
-    if crate::accel::fast_paths() {
-        return match transmat {
-            Some(tm) => crate::fastml::pair_log_lk_mat(p_a, p_b, n_pos, tm, rates, &expeigen_rates, site_likelihoods),
-            None => {
-                assert!(n_codes == 4);
-                let p_same = p_same_vector(length, rates);
-                let p_diff = p_diff_vector(&p_same, rates);
-                crate::fastml::pair_log_lk_jc(p_a, p_b, n_pos, rates, &p_same, &p_diff, site_likelihoods)
-            }
-        };
-    }
 
     match transmat {
         None => {

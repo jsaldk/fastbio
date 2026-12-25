@@ -305,7 +305,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-1-7-4-1x.svg" alt="1.7-4.1x"><br><sub>1 thr 1.7-2.1x · 16 thr 2.5-4.1x</sub></td>
+      <td><img height="20" src="assets/badges/cpu-1-7-4-1x.svg" alt="1.7-4.1x"><br><sub>v0.3.0: 1.56× JC 16t · 1.32× GTR+G 16t · 1.23× LG 16t (−49% spin) vs v0.2.0</sub></td>
       <td><sub>41.2s → <b>10.2s</b> (380 × 1887, 16 thr)</sub></td>
       <td><sub>75M → <b>81M</b> RAM (0 VRAM)</sub></td>
       <td><sub>Identical tree</sub></td>

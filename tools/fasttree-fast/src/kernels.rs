@@ -66,13 +66,58 @@ pub struct JcArgs {
     pub ratecat: *const u32,
 }
 
+#[repr(C)]
+pub struct PostMatArgs {
+    pub w1: *const f64,
+    pub w2: *const f64,
+    pub c1: *const u8,
+    pub c2: *const u8,
+    pub v1: *const f64,
+    pub v2: *const f64,
+    pub wo: *mut f64,
+    pub co: *mut u8,
+    pub vo: *mut f64,
+    pub ratecat: *const u32,
+    pub expeigen1: *const f64,
+    pub expeigen2: *const f64,
+    pub code_freq: *const f64,
+    pub statinv: *const f64,
+    pub eigeninv_t: *const f64,
+    pub cf_t: *const f64,
+    pub ei_t: *const f64,
+    pub tol: f64,
+}
+
+#[repr(C)]
+pub struct PostJcArgs {
+    pub w1: *const f64,
+    pub w2: *const f64,
+    pub c1: *const u8,
+    pub c2: *const u8,
+    pub v1: *const f64,
+    pub v2: *const f64,
+    pub wo: *mut f64,
+    pub co: *mut u8,
+    pub vo: *mut f64,
+    pub ratecat: *const u32,
+    pub psame1: *const f64,
+    pub pdiff1: *const f64,
+    pub psame2: *const f64,
+    pub pdiff2: *const f64,
+}
+
 extern "C" {
     pub fn ft_lk_jc_range(g: *const JcArgs, start: c_int, end: c_int, lk_out: *mut f64, site_lk: *mut f64) -> i64;
+    pub fn ft_lk_jc_serial(g: *const JcArgs, start: c_int, end: c_int, site_lk: *mut f64, used_out: *mut i64) -> f64;
     pub fn ft_pd_pieces(g: *const PdArgs, start: c_int, end: c_int, wout: *mut f64, pout: *mut f64, used: *mut i64);
     pub fn ft_pd_fold(n: c_int, w: *const f64, p: *const f64, top: *mut f64, denom: *mut f64);
     pub fn ft_profile_dist(g: *const PdArgs, n: c_int, top: *mut f64, denom: *mut f64, used: *mut i64);
     pub fn ft_avg_vectors(g: *const AvgArgs, start: c_int, end: c_int, used: *mut i64);
     pub fn ft_lk_mat_range(g: *const LkArgs, start: c_int, end: c_int, lk_out: *mut f64, site_lk: *mut f64) -> i64;
+    pub fn ft_lk_mat_serial(g: *const LkArgs, start: c_int, end: c_int, site_lk: *mut f64, used_out: *mut i64) -> f64;
+    pub fn ft_post_aa_range(g: *const PostMatArgs, start: c_int, end: c_int, used: *mut i64) -> c_int;
+    pub fn ft_post_nt_mat_range(g: *const PostMatArgs, start: c_int, end: c_int, used: *mut i64) -> c_int;
+    pub fn ft_post_jc_range(g: *const PostJcArgs, start: c_int, end: c_int, used: *mut i64);
     fn ft_simd_detect() -> c_int;
     fn ft_simd_set(level: c_int) -> c_int;
     fn ft_simd_level() -> c_int;

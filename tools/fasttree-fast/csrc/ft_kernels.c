@@ -188,17 +188,17 @@ static int post_aa_avx512(int n, const double *fm1, const double *fm2,
     v1 = _mm512_maskz_mov_pd(_mm512_cmp_pd_mask(v1, zero, _CMP_GE_OQ), v1);
     v2 = _mm256_and_pd(v2, _mm256_cmp_pd(v2, zero4, _CMP_GE_OQ));
     double fPost[NC + 4] __attribute__((aligned(64)));
-    _mm512_store_pd(fPost + 0, v0);
-    _mm512_store_pd(fPost + 8, v1);
-    _mm256_store_pd(fPost + 16, v2);
+    _mm512_storeu_pd(fPost + 0, v0);
+    _mm512_storeu_pd(fPost + 8, v1);
+    _mm256_storeu_pd(fPost + 16, v2);
     double tot = 0.0;
     for (int j = 0; j < NC; j++) tot += fPost[j];
     if (!(tot > tol)) return p + 1;
     double invs = 1.0 / tot;
     __m512d inv = _mm512_set1_pd(invs);
-    _mm512_store_pd(fPost + 0, _mm512_mul_pd(v0, inv));
-    _mm512_store_pd(fPost + 8, _mm512_mul_pd(v1, inv));
-    _mm256_store_pd(fPost + 16, _mm256_mul_pd(v2, _mm512_castpd512_pd256(inv)));
+    _mm512_storeu_pd(fPost + 0, _mm512_mul_pd(v0, inv));
+    _mm512_storeu_pd(fPost + 8, _mm512_mul_pd(v1, inv));
+    _mm256_storeu_pd(fPost + 16, _mm256_mul_pd(v2, _mm512_castpd512_pd256(inv)));
     __m512d r0 = zero, r1 = zero;
     __m256d r2 = zero4;
     for (int k = 0; k < NC; k++) {
@@ -317,8 +317,23 @@ static inline void transpose4(__m256d *r0, __m256d *r1, __m256d *r2, __m256d *r3
   *r3 = _mm256_permute2f128_pd(t1, t3, 0x31); /* a3 b3 c3 d3 */
 }
 
-__attribute__((target("avx2")))
-static void lk4_avx2(int nc, const double *const *e, const double *const *a, const double *const *b, double *out) {
+__attribute__((target("avx2"), always_inline))
+static inline void lk4_avx2_4(const double *const *e, const double *const *a, const double *const *b, double *out) {
+  __m256d p0 = _mm256_mul_pd(_mm256_mul_pd(_mm256_loadu_pd(e[0]), _mm256_loadu_pd(a[0])), _mm256_loadu_pd(b[0]));
+  __m256d p1 = _mm256_mul_pd(_mm256_mul_pd(_mm256_loadu_pd(e[1]), _mm256_loadu_pd(a[1])), _mm256_loadu_pd(b[1]));
+  __m256d p2 = _mm256_mul_pd(_mm256_mul_pd(_mm256_loadu_pd(e[2]), _mm256_loadu_pd(a[2])), _mm256_loadu_pd(b[2]));
+  __m256d p3 = _mm256_mul_pd(_mm256_mul_pd(_mm256_loadu_pd(e[3]), _mm256_loadu_pd(a[3])), _mm256_loadu_pd(b[3]));
+  transpose4(&p0, &p1, &p2, &p3);
+  __m256d acc = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(p0, p1), p2), p3);
+  _mm256_storeu_pd(out, acc);
+}
+
+__attribute__((target("avx2"), always_inline))
+static inline void lk4_avx2(int nc, const double *const *e, const double *const *a, const double *const *b, double *out) {
+  if (nc == 4) {
+    lk4_avx2_4(e, a, b, out);
+    return;
+  }
   __m256d acc = _mm256_setzero_pd();
   for (int j = 0; j < nc; j += 4) {
     __m256d p0 = _mm256_mul_pd(_mm256_mul_pd(_mm256_loadu_pd(e[0] + j), _mm256_loadu_pd(a[0] + j)), _mm256_loadu_pd(b[0] + j));
@@ -333,26 +348,17 @@ static void lk4_avx2(int nc, const double *const *e, const double *const *a, con
   }
   _mm256_storeu_pd(out, acc);
 }
-#endif
 
-/* Process positions [start, end). Returns the number of vectors consumed from
-   A (low 32 bits) and B (high 32 bits) so the caller can check them. */
-FT_CLONES
-long long ft_lk_mat_range(const ft_lk_args *g, int start, int end, double *lk_out, double *site_lk) {
+__attribute__((target("avx2")))
+static long long lk_mat_range_avx2(const ft_lk_args *g, int start, int end, double *lk_out, double *site_lk) {
   const int nc = g->nc;
   const double *fgap = g->code_freq + 127 * 20;
   long long iva = 0, ivb = 0;
-  /* group buffers */
   const double *pe[4], *pa[4], *pb[4];
   int pos[4];
   double mixa[4][20], mixb[4][20];
   double res[4];
   int ng = 0;
-#if FT_X86
-  const int use_simd = ft_simd_level() >= 1;
-#else
-  const int use_simd = 0;
-#endif
   for (int i = start; i < end; i++) {
     double wa = g->wa[i], wb = g->wb[i];
     unsigned char ca = g->ca[i], cb = g->cb[i];
@@ -379,11 +385,7 @@ long long ft_lk_mat_range(const ft_lk_args *g, int start, int end, double *lk_ou
     pos[ng] = i;
     ng++;
     if (ng == 4) {
-#if FT_X86
-      if (use_simd) lk4_avx2(nc, pe, pa, pb, res);
-      else
-#endif
-        for (int k = 0; k < 4; k++) res[k] = lk_scalar(nc, pe[k], pa[k], pb[k]);
+      lk4_avx2(nc, pe, pa, pb, res);
       for (int k = 0; k < 4; k++) {
         lk_out[pos[k]] = res[k];
         if (site_lk) site_lk[pos[k]] *= res[k];
@@ -397,6 +399,158 @@ long long ft_lk_mat_range(const ft_lk_args *g, int start, int end, double *lk_ou
     if (site_lk) site_lk[pos[k]] *= r;
   }
   return iva | (ivb << 32);
+}
+
+__attribute__((target("avx2")))
+static double lk_mat_serial_avx2(const ft_lk_args *g, int start, int end, double *site_lk, long long *used_out) {
+  const int nc = g->nc;
+  const double *fgap = g->code_freq + 127 * 20;
+  long long iva = 0, ivb = 0;
+  const double *pe[4], *pa[4], *pb[4];
+  int pos[4];
+  double mixa[4][20], mixb[4][20];
+  double lkb[256];
+  int nl = 0;
+  int ng = 0;
+  double lk = 1.0, loglk = 0.0;
+  for (int i = start; i < end; i++) {
+    double wa = g->wa[i], wb = g->wb[i];
+    unsigned char ca = g->ca[i], cb = g->cb[i];
+    if (wa == 0.0 && wb == 0.0 && ca == 127 && cb == 127) continue;
+    const double *fa, *fb;
+    if (wa > 0.0 && ca == 127) fa = g->va + (iva++) * nc;
+    else fa = g->code_freq + (size_t)ca * 20;
+    if (wa > 0.0 && wa < 1.0) {
+      for (int j = 0; j < nc; j++) mixa[ng][j] = wa * fa[j] + (1.0 - wa) * fgap[j];
+      fa = mixa[ng];
+    }
+    if (wb > 0.0 && cb == 127) fb = g->vb + (ivb++) * nc;
+    else fb = g->code_freq + (size_t)cb * 20;
+    if (wb > 0.0 && wb < 1.0) {
+      for (int j = 0; j < nc; j++) mixb[ng][j] = wb * fb[j] + (1.0 - wb) * fgap[j];
+      fb = mixb[ng];
+    }
+    pe[ng] = g->expeigen + (size_t)g->ratecat[i] * nc;
+    pa[ng] = fa;
+    pb[ng] = fb;
+    pos[ng] = i;
+    ng++;
+    if (ng == 4) {
+      lk4_avx2(nc, pe, pa, pb, lkb + nl);
+      if (site_lk) {
+        for (int k = 0; k < 4; k++) site_lk[pos[k]] *= lkb[nl + k];
+      }
+      nl += 4;
+      ng = 0;
+      if (nl == 256) {
+        for (int k = 0; k < 256; k++) {
+          double l = lkb[k];
+          if (!(l > 0.0)) return __builtin_nan("");
+          lk *= l;
+          while (lk < 1.0e-4) { lk *= 1.0e4; loglk -= 9.21034037197618; }
+          while (lk > 1.0e4)  { lk *= 1.0e-4; loglk += 9.21034037197618; }
+        }
+        nl = 0;
+      }
+    }
+  }
+  for (int k = 0; k < ng; k++) {
+    double l = lk_scalar(nc, pe[k], pa[k], pb[k]);
+    lkb[nl++] = l;
+    if (site_lk) site_lk[pos[k]] *= l;
+  }
+  for (int k = 0; k < nl; k++) {
+    double l = lkb[k];
+    if (!(l > 0.0)) return __builtin_nan("");
+    lk *= l;
+    while (lk < 1.0e-4) { lk *= 1.0e4; loglk -= 9.21034037197618; }
+    while (lk > 1.0e4)  { lk *= 1.0e-4; loglk += 9.21034037197618; }
+  }
+  *used_out = iva | (ivb << 32);
+  return loglk + __builtin_log(lk);
+}
+#endif
+
+static long long lk_mat_range_scalar(const ft_lk_args *g, int start, int end, double *lk_out, double *site_lk) {
+  const int nc = g->nc;
+  const double *fgap = g->code_freq + 127 * 20;
+  long long iva = 0, ivb = 0;
+  double mixa[20], mixb[20];
+  for (int i = start; i < end; i++) {
+    double wa = g->wa[i], wb = g->wb[i];
+    unsigned char ca = g->ca[i], cb = g->cb[i];
+    if (wa == 0.0 && wb == 0.0 && ca == 127 && cb == 127) {
+      lk_out[i] = __builtin_nan("");
+      continue;
+    }
+    const double *fa, *fb;
+    if (wa > 0.0 && ca == 127) fa = g->va + (iva++) * nc;
+    else fa = g->code_freq + (size_t)ca * 20;
+    if (wa > 0.0 && wa < 1.0) {
+      for (int j = 0; j < nc; j++) mixa[j] = wa * fa[j] + (1.0 - wa) * fgap[j];
+      fa = mixa;
+    }
+    if (wb > 0.0 && cb == 127) fb = g->vb + (ivb++) * nc;
+    else fb = g->code_freq + (size_t)cb * 20;
+    if (wb > 0.0 && wb < 1.0) {
+      for (int j = 0; j < nc; j++) mixb[j] = wb * fb[j] + (1.0 - wb) * fgap[j];
+      fb = mixb;
+    }
+    double r = lk_scalar(nc, g->expeigen + (size_t)g->ratecat[i] * nc, fa, fb);
+    lk_out[i] = r;
+    if (site_lk) site_lk[i] *= r;
+  }
+  return iva | (ivb << 32);
+}
+
+static double lk_mat_serial_scalar(const ft_lk_args *g, int start, int end, double *site_lk, long long *used_out) {
+  const int nc = g->nc;
+  const double *fgap = g->code_freq + 127 * 20;
+  long long iva = 0, ivb = 0;
+  double mixa[20], mixb[20];
+  double lk = 1.0, loglk = 0.0;
+  for (int i = start; i < end; i++) {
+    double wa = g->wa[i], wb = g->wb[i];
+    unsigned char ca = g->ca[i], cb = g->cb[i];
+    if (wa == 0.0 && wb == 0.0 && ca == 127 && cb == 127) continue;
+    const double *fa, *fb;
+    if (wa > 0.0 && ca == 127) fa = g->va + (iva++) * nc;
+    else fa = g->code_freq + (size_t)ca * 20;
+    if (wa > 0.0 && wa < 1.0) {
+      for (int j = 0; j < nc; j++) mixa[j] = wa * fa[j] + (1.0 - wa) * fgap[j];
+      fa = mixa;
+    }
+    if (wb > 0.0 && cb == 127) fb = g->vb + (ivb++) * nc;
+    else fb = g->code_freq + (size_t)cb * 20;
+    if (wb > 0.0 && wb < 1.0) {
+      for (int j = 0; j < nc; j++) mixb[j] = wb * fb[j] + (1.0 - wb) * fgap[j];
+      fb = mixb;
+    }
+    double l = lk_scalar(nc, g->expeigen + (size_t)g->ratecat[i] * nc, fa, fb);
+    if (!(l > 0.0)) return __builtin_nan("");
+    lk *= l;
+    while (lk < 1.0e-4) { lk *= 1.0e4; loglk -= 9.21034037197618; }
+    while (lk > 1.0e4)  { lk *= 1.0e-4; loglk += 9.21034037197618; }
+    if (site_lk) site_lk[i] *= l;
+  }
+  *used_out = iva | (ivb << 32);
+  return loglk + __builtin_log(lk);
+}
+
+/* Process positions [start, end). Returns the number of vectors consumed from
+   A (low 32 bits) and B (high 32 bits) so the caller can check them. */
+long long ft_lk_mat_range(const ft_lk_args *g, int start, int end, double *lk_out, double *site_lk) {
+#if FT_X86
+  if (ft_simd_level() >= 1) return lk_mat_range_avx2(g, start, end, lk_out, site_lk);
+#endif
+  return lk_mat_range_scalar(g, start, end, lk_out, site_lk);
+}
+
+double ft_lk_mat_serial(const ft_lk_args *g, int start, int end, double *site_lk, long long *used_out) {
+#if FT_X86
+  if (ft_simd_level() >= 1) return lk_mat_serial_avx2(g, start, end, site_lk, used_out);
+#endif
+  return lk_mat_serial_scalar(g, start, end, site_lk, used_out);
 }
 
 /* ======================================================================== */
@@ -436,8 +590,8 @@ static inline double pd_dot_scalar(int nc, const double *a, const double *b, con
 }
 
 #if FT_X86
-__attribute__((target("avx2")))
-static void pd_dot4_avx2(int nc, const double *const *a, const double *const *b, const double *e, double *out) {
+__attribute__((target("avx2"), always_inline))
+static inline void pd_dot4_avx2(int nc, const double *const *a, const double *const *b, const double *e, double *out) {
   __m256d acc;
   if (e) {
     acc = _mm256_setzero_pd();
@@ -471,11 +625,9 @@ static void pd_dot4_avx2(int nc, const double *const *a, const double *const *b,
 }
 #endif
 
-/* Pieces for positions [start,end): wout[i-start] = w1*w2 (or 0 if the
-   position does not contribute), pout[i-start] = piece.
-   used[0..1] = vectors consumed from p1 / p2. */
-FT_CLONES
-void ft_pd_pieces(const ft_pd_args *g, int start, int end, double *wout, double *pout, long long *used) {
+#if FT_X86
+__attribute__((target("avx2")))
+static void pd_pieces_avx2(const ft_pd_args *g, int start, int end, double *wout, double *pout, long long *used) {
   const int nc = g->nc;
   const double *e = g->dist ? g->eigenval : NULL;
   long long iv1 = 0, iv2 = 0;
@@ -483,11 +635,6 @@ void ft_pd_pieces(const ft_pd_args *g, int start, int end, double *wout, double 
   int gi[4];
   int ng = 0;
   double res[4];
-#if FT_X86
-  const int use_simd = ft_simd_level() >= 1;
-#else
-  const int use_simd = 0;
-#endif
   for (int i = start; i < end; i++) {
     const double w1 = g->w1[i], w2 = g->w2[i];
     const unsigned c1 = g->c1[i], c2 = g->c2[i];
@@ -510,7 +657,7 @@ void ft_pd_pieces(const ft_pd_args *g, int start, int end, double *wout, double 
         const double *a = f1 ? f1 : g->code_freq + c1 * 20;
         const double *b = f2 ? f2 : g->code_freq + c2 * 20;
         ga[ng] = a; gb[ng] = b; gi[ng] = k; ng++;
-        piece = 0.0; /* filled by the group */
+        piece = 0.0;
       }
     } else {
       if (c1 != 127) {
@@ -525,11 +672,7 @@ void ft_pd_pieces(const ft_pd_args *g, int start, int end, double *wout, double 
     }
     pout[k] = piece;
     if (ng == 4) {
-#if FT_X86
-      if (use_simd) pd_dot4_avx2(nc, ga, gb, e, res);
-      else
-#endif
-        for (int q = 0; q < 4; q++) res[q] = pd_dot_scalar(nc, ga[q], gb[q], e);
+      pd_dot4_avx2(nc, ga, gb, e, res);
       for (int q = 0; q < 4; q++) pout[gi[q]] = res[q];
       ng = 0;
     }
@@ -537,6 +680,61 @@ void ft_pd_pieces(const ft_pd_args *g, int start, int end, double *wout, double 
   for (int q = 0; q < ng; q++) pout[gi[q]] = pd_dot_scalar(nc, ga[q], gb[q], e);
   used[0] = iv1;
   used[1] = iv2;
+}
+#endif
+
+static void pd_pieces_scalar(const ft_pd_args *g, int start, int end, double *wout, double *pout, long long *used) {
+  const int nc = g->nc;
+  const double *e = g->dist ? g->eigenval : NULL;
+  long long iv1 = 0, iv2 = 0;
+  for (int i = start; i < end; i++) {
+    const double w1 = g->w1[i], w2 = g->w2[i];
+    const unsigned c1 = g->c1[i], c2 = g->c2[i];
+    const double *f1 = NULL, *f2 = NULL;
+    if (w1 > 0.0 && c1 == 127) f1 = g->v1 + (iv1++) * nc;
+    if (w2 > 0.0 && c2 == 127) f2 = g->v2 + (iv2++) * nc;
+    const int k = i - start;
+    if (!(w1 > 0.0 && w2 > 0.0)) {
+      wout[k] = 0.0;
+      continue;
+    }
+    wout[k] = w1 * w2;
+    double piece;
+    if (g->dist) {
+      if (c1 != 127 && c2 != 127) piece = g->dist[c1 * 20 + c2];
+      else if (g->cd2 && c1 != 127) piece = g->cd2[(size_t)i * nc + c1];
+      else {
+        const double *a = f1 ? f1 : g->code_freq + c1 * 20;
+        const double *b = f2 ? f2 : g->code_freq + c2 * 20;
+        piece = pd_dot_scalar(nc, a, b, e);
+      }
+    } else {
+      if (c1 != 127) {
+        if (c2 != 127) piece = (c1 == c2) ? 0.0 : 1.0;
+        else piece = 1.0 - f2[c1];
+      } else if (c2 != 127) {
+        piece = 1.0 - f1[c2];
+      } else {
+        piece = pd_dot_scalar(nc, f1, f2, e);
+      }
+    }
+    pout[k] = piece;
+  }
+  used[0] = iv1;
+  used[1] = iv2;
+}
+
+/* Pieces for positions [start,end): wout[i-start] = w1*w2 (or 0 if the
+   position does not contribute), pout[i-start] = piece.
+   used[0..1] = vectors consumed from p1 / p2. */
+void ft_pd_pieces(const ft_pd_args *g, int start, int end, double *wout, double *pout, long long *used) {
+#if FT_X86
+  if (ft_simd_level() >= 1) {
+    pd_pieces_avx2(g, start, end, wout, pout, used);
+    return;
+  }
+#endif
+  pd_pieces_scalar(g, start, end, wout, pout, used);
 }
 
 /* Sequential fold (upstream order). */
@@ -615,8 +813,8 @@ static inline double avg_total_scalar(const double *f, const double *et, int nc)
 }
 
 #if FT_X86
-__attribute__((target("avx2")))
-static void avg_total4_avx2(int nc, double *const *f, const double *et, double *out) {
+__attribute__((target("avx2"), always_inline))
+static inline void avg_total4_avx2(int nc, double *const *f, const double *et, double *out) {
   __m256d acc = _mm256_setzero_pd();
   for (int j = 0; j < nc; j += 4) {
     __m256d p0 = _mm256_loadu_pd(f[0] + j), p1 = _mm256_loadu_pd(f[1] + j),
@@ -636,19 +834,15 @@ static void avg_total4_avx2(int nc, double *const *f, const double *et, double *
 }
 #endif
 
-FT_CLONES
-void ft_avg_vectors(const ft_avg_args *g, int start, int end, long long *used) {
+#if FT_X86
+__attribute__((target("avx2")))
+static void avg_vectors_avx2(const ft_avg_args *g, int start, int end, long long *used) {
   const int nc = g->nc;
   long long iv1 = 0, iv2 = 0, ivo = 0;
   const double w1f = g->bw, w2f = 1.0 - g->bw;
   double *grp[4];
   int ng = 0;
   double res[4];
-#if FT_X86
-  const int use_simd = ft_simd_level() >= 1;
-#else
-  const int use_simd = 0;
-#endif
   for (int i = start; i < end; i++) {
     const double w1 = g->w1[i], w2 = g->w2[i];
     const unsigned c1 = g->c1[i], c2 = g->c2[i];
@@ -672,11 +866,7 @@ void ft_avg_vectors(const ft_avg_args *g, int start, int end, long long *used) {
     }
     grp[ng++] = f;
     if (ng == 4) {
-#if FT_X86
-      if (use_simd) avg_total4_avx2(nc, grp, g->eigentot, res);
-      else
-#endif
-        for (int q = 0; q < 4; q++) res[q] = avg_total_scalar(grp[q], g->eigentot, nc);
+      avg_total4_avx2(nc, grp, g->eigentot, res);
       for (int q = 0; q < 4; q++) avg_finish(grp[q], res[q], g);
       ng = 0;
     }
@@ -685,6 +875,49 @@ void ft_avg_vectors(const ft_avg_args *g, int start, int end, long long *used) {
   used[0] = iv1;
   used[1] = iv2;
   used[2] = ivo;
+}
+#endif
+
+static void avg_vectors_scalar(const ft_avg_args *g, int start, int end, long long *used) {
+  const int nc = g->nc;
+  long long iv1 = 0, iv2 = 0, ivo = 0;
+  const double w1f = g->bw, w2f = 1.0 - g->bw;
+  for (int i = start; i < end; i++) {
+    const double w1 = g->w1[i], w2 = g->w2[i];
+    const unsigned c1 = g->c1[i], c2 = g->c2[i];
+    const double *f1 = NULL, *f2 = NULL;
+    if (w1 > 0.0 && c1 == 127) f1 = g->v1 + (iv1++) * nc;
+    if (w2 > 0.0 && c2 == 127) f2 = g->v2 + (iv2++) * nc;
+    if (!(g->wo[i] > 0.0 && g->co[i] == 127)) continue;
+    double *f = g->vo + (ivo++) * nc;
+    for (int k = 0; k < nc; k++) f[k] = 0.0;
+    if (w1 > 0.0) {
+      double w = w1 * w1f;
+      if (f1) add_mult(f, f1, w, nc);
+      else if (g->code_freq) add_mult(f, g->code_freq + c1 * 20, w, nc);
+      else f[c1] += w;
+    }
+    if (w2 > 0.0) {
+      double w = w2 * w2f;
+      if (f2) add_mult(f, f2, w, nc);
+      else if (g->code_freq) add_mult(f, g->code_freq + c2 * 20, w, nc);
+      else f[c2] += w;
+    }
+    avg_finish(f, avg_total_scalar(f, g->eigentot, nc), g);
+  }
+  used[0] = iv1;
+  used[1] = iv2;
+  used[2] = ivo;
+}
+
+void ft_avg_vectors(const ft_avg_args *g, int start, int end, long long *used) {
+#if FT_X86
+  if (ft_simd_level() >= 1) {
+    avg_vectors_avx2(g, start, end, used);
+    return;
+  }
+#endif
+  avg_vectors_scalar(g, start, end, used);
 }
 
 /* ======================================================================== */
@@ -705,9 +938,9 @@ static inline double jc_vv(const double *fa, const double *fb, double ps, double
 }
 
 #if FT_X86
-__attribute__((target("avx2")))
-static void jc_vv4_avx2(const double *const *fa, const double *const *fb, const double *ps,
-                        const double *pd, double *out) {
+__attribute__((target("avx2"), always_inline))
+static inline void jc_vv4_avx2(const double *const *fa, const double *const *fb, const double *ps,
+                               const double *pd, double *out) {
   __m256d a0 = _mm256_loadu_pd(fa[0]), a1 = _mm256_loadu_pd(fa[1]), a2 = _mm256_loadu_pd(fa[2]), a3 = _mm256_loadu_pd(fa[3]);
   __m256d b0 = _mm256_loadu_pd(fb[0]), b1 = _mm256_loadu_pd(fb[1]), b2 = _mm256_loadu_pd(fb[2]), b3 = _mm256_loadu_pd(fb[3]);
   transpose4(&a0, &a1, &a2, &a3);
@@ -722,20 +955,14 @@ static void jc_vv4_avx2(const double *const *fa, const double *const *fb, const 
 #undef JCSTEP
   _mm256_storeu_pd(out, acc);
 }
-#endif
 
-FT_CLONES
-long long ft_lk_jc_range(const ft_jc_args *g, int start, int end, double *lk_out, double *site_lk) {
+__attribute__((target("avx2")))
+static long long lk_jc_range_avx2(const ft_jc_args *g, int start, int end, double *lk_out, double *site_lk) {
   long long iva = 0, ivb = 0;
   const double *ga[4], *gb[4];
   double gps[4], gpd[4], res[4];
   int gpos[4];
   int ng = 0;
-#if FT_X86
-  const int use_simd = ft_simd_level() >= 1;
-#else
-  const int use_simd = 0;
-#endif
   for (int i = start; i < end; i++) {
     const double wa = g->wa[i], wb = g->wb[i];
     const unsigned ca = g->ca[i], cb = g->cb[i];
@@ -748,11 +975,7 @@ long long ft_lk_jc_range(const ft_jc_args *g, int start, int end, double *lk_out
     if (fa && fb) {
       ga[ng] = fa; gb[ng] = fb; gps[ng] = ps; gpd[ng] = pd; gpos[ng] = i; ng++;
       if (ng == 4) {
-#if FT_X86
-        if (use_simd) jc_vv4_avx2(ga, gb, gps, gpd, res);
-        else
-#endif
-          for (int q = 0; q < 4; q++) res[q] = jc_vv(ga[q], gb[q], gps[q], gpd[q]);
+        jc_vv4_avx2(ga, gb, gps, gpd, res);
         for (int q = 0; q < 4; q++) {
           lk_out[gpos[q]] = res[q];
           if (site_lk) site_lk[gpos[q]] *= res[q];
@@ -778,4 +1001,658 @@ long long ft_lk_jc_range(const ft_jc_args *g, int start, int end, double *lk_out
     if (site_lk) site_lk[gpos[q]] *= v;
   }
   return iva | (ivb << 32);
+}
+
+__attribute__((target("avx2")))
+static double lk_jc_serial_avx2(const ft_jc_args *g, int start, int end, double *site_lk, long long *used_out) {
+  long long iva = 0, ivb = 0;
+  double lk = 1.0, loglk = 0.0;
+  double lkb[256];
+  for (int blk = start; blk < end; blk += 256) {
+    int bend = blk + 256 < end ? blk + 256 : end;
+    int bn = bend - blk;
+    const double *ga[4], *gb[4];
+    double gps[4], gpd[4], res[4];
+    int gpos[4];
+    int ng = 0;
+    for (int i = blk; i < bend; i++) {
+      const double wa = g->wa[i], wb = g->wb[i];
+      const unsigned ca = g->ca[i], cb = g->cb[i];
+      const unsigned r = g->ratecat[i];
+      const double ps = g->psame[r], pd = g->pdiff[r];
+      const double *fa = NULL, *fb = NULL;
+      if (wa > 0.0 && ca == 127) fa = g->va + (iva++) * 4;
+      if (wb > 0.0 && cb == 127) fb = g->vb + (ivb++) * 4;
+      double v;
+      if (fa && fb) {
+        ga[ng] = fa; gb[ng] = fb; gps[ng] = ps; gpd[ng] = pd; gpos[ng] = i - blk; ng++;
+        if (ng == 4) {
+          jc_vv4_avx2(ga, gb, gps, gpd, res);
+          for (int q = 0; q < 4; q++) {
+            lkb[gpos[q]] = res[q];
+            if (site_lk) site_lk[blk + gpos[q]] *= res[q];
+          }
+          ng = 0;
+        }
+        continue;
+      } else if (!fa && !fb) {
+        if (ca == 127 || cb == 127) v = 0.25;
+        else if (ca == cb) v = ps * wa * wb + 0.25 * (1.0 - wa * wb);
+        else v = pd * wa * wb + 0.25 * (1.0 - wa * wb);
+      } else if (!fa) {
+        v = (ca == 127) ? 0.25 : wa * (pd + fb[ca] * (ps - pd)) + (1.0 - wa) * 0.25;
+      } else {
+        v = (cb == 127) ? 0.25 : wb * (pd + fa[cb] * (ps - pd)) + (1.0 - wb) * 0.25;
+      }
+      lkb[i - blk] = v;
+      if (site_lk) site_lk[i] *= v;
+    }
+    for (int q = 0; q < ng; q++) {
+      double v = jc_vv(ga[q], gb[q], gps[q], gpd[q]);
+      lkb[gpos[q]] = v;
+      if (site_lk) site_lk[blk + gpos[q]] *= v;
+    }
+    for (int k = 0; k < bn; k++) {
+      double l = lkb[k];
+      if (!(l > 0.0)) return __builtin_nan("");
+      lk *= l;
+      while (lk < 1.0e-4) { lk *= 1.0e4; loglk -= 9.21034037197618; }
+    }
+  }
+  *used_out = iva | (ivb << 32);
+  return loglk + __builtin_log(lk);
+}
+#endif
+
+static long long lk_jc_range_scalar(const ft_jc_args *g, int start, int end, double *lk_out, double *site_lk) {
+  long long iva = 0, ivb = 0;
+  for (int i = start; i < end; i++) {
+    const double wa = g->wa[i], wb = g->wb[i];
+    const unsigned ca = g->ca[i], cb = g->cb[i];
+    const unsigned r = g->ratecat[i];
+    const double ps = g->psame[r], pd = g->pdiff[r];
+    const double *fa = NULL, *fb = NULL;
+    if (wa > 0.0 && ca == 127) fa = g->va + (iva++) * 4;
+    if (wb > 0.0 && cb == 127) fb = g->vb + (ivb++) * 4;
+    double lk;
+    if (fa && fb) lk = jc_vv(fa, fb, ps, pd);
+    else if (!fa && !fb) {
+      if (ca == 127 || cb == 127) lk = 0.25;
+      else if (ca == cb) lk = ps * wa * wb + 0.25 * (1.0 - wa * wb);
+      else lk = pd * wa * wb + 0.25 * (1.0 - wa * wb);
+    } else if (!fa) {
+      lk = (ca == 127) ? 0.25 : wa * (pd + fb[ca] * (ps - pd)) + (1.0 - wa) * 0.25;
+    } else {
+      lk = (cb == 127) ? 0.25 : wb * (pd + fa[cb] * (ps - pd)) + (1.0 - wb) * 0.25;
+    }
+    lk_out[i] = lk;
+    if (site_lk) site_lk[i] *= lk;
+  }
+  return iva | (ivb << 32);
+}
+
+static double lk_jc_serial_scalar(const ft_jc_args *g, int start, int end, double *site_lk, long long *used_out) {
+  long long iva = 0, ivb = 0;
+  double lk = 1.0, loglk = 0.0;
+  for (int i = start; i < end; i++) {
+    const double wa = g->wa[i], wb = g->wb[i];
+    const unsigned ca = g->ca[i], cb = g->cb[i];
+    const unsigned r = g->ratecat[i];
+    const double ps = g->psame[r], pd = g->pdiff[r];
+    const double *fa = NULL, *fb = NULL;
+    if (wa > 0.0 && ca == 127) fa = g->va + (iva++) * 4;
+    if (wb > 0.0 && cb == 127) fb = g->vb + (ivb++) * 4;
+    double l;
+    if (fa && fb) l = jc_vv(fa, fb, ps, pd);
+    else if (!fa && !fb) {
+      if (ca == 127 || cb == 127) l = 0.25;
+      else if (ca == cb) l = ps * wa * wb + 0.25 * (1.0 - wa * wb);
+      else l = pd * wa * wb + 0.25 * (1.0 - wa * wb);
+    } else if (!fa) {
+      l = (ca == 127) ? 0.25 : wa * (pd + fb[ca] * (ps - pd)) + (1.0 - wa) * 0.25;
+    } else {
+      l = (cb == 127) ? 0.25 : wb * (pd + fa[cb] * (ps - pd)) + (1.0 - wb) * 0.25;
+    }
+    if (!(l > 0.0)) return __builtin_nan("");
+    lk *= l;
+    while (lk < 1.0e-4) { lk *= 1.0e4; loglk -= 9.21034037197618; }
+    if (site_lk) site_lk[i] *= l;
+  }
+  *used_out = iva | (ivb << 32);
+  return loglk + __builtin_log(lk);
+}
+
+long long ft_lk_jc_range(const ft_jc_args *g, int start, int end, double *lk_out, double *site_lk) {
+#if FT_X86
+  if (ft_simd_level() >= 1) return lk_jc_range_avx2(g, start, end, lk_out, site_lk);
+#endif
+  return lk_jc_range_scalar(g, start, end, lk_out, site_lk);
+}
+
+double ft_lk_jc_serial(const ft_jc_args *g, int start, int end, double *site_lk, long long *used_out) {
+#if FT_X86
+  if (ft_simd_level() >= 1) return lk_jc_serial_avx2(g, start, end, site_lk, used_out);
+#endif
+  return lk_jc_serial_scalar(g, start, end, site_lk, used_out);
+}
+
+/* ======================================================================== */
+/* Fused PosteriorProfile kernels (AA exact, NT matrix, JC)                   */
+/* ======================================================================== */
+typedef struct {
+  const double *w1, *w2;
+  const unsigned char *c1, *c2;
+  const double *v1, *v2;       /* at first vector of the range */
+  double *wo;
+  unsigned char *co;
+  double *vo;                  /* at first output vector of the range */
+  const unsigned int *ratecat;
+  const double *expeigen1;     /* [nRateCats][nc] */
+  const double *expeigen2;     /* [nRateCats][nc] */
+  const double *code_freq;     /* [128][20] */
+  const double *statinv;       /* [20] */
+  const double *eigeninv_t;    /* [4][20] (only NT mat) */
+  const double *cf_t;          /* 20xLD (only AA) */
+  const double *ei_t;          /* 20xLD (only AA) */
+  double tol;
+} ft_post_mat_args;
+
+typedef struct {
+  const double *w1, *w2;
+  const unsigned char *c1, *c2;
+  const double *v1, *v2;
+  double *wo;
+  unsigned char *co;
+  double *vo;
+  const unsigned int *ratecat;
+  const double *psame1, *pdiff1;
+  const double *psame2, *pdiff2;
+} ft_post_jc_args;
+
+static int post_aa_range_scalar(const ft_post_mat_args *g, int start, int end, long long *used) {
+  const double *fgap = g->code_freq + 127 * 20;
+  long long iv1 = 0, iv2 = 0, ivo = 0;
+  double f1mix[20], f2mix[20], fm1[20], fm2[20];
+  for (int i = start; i < end; i++) {
+    double w1 = g->w1[i], w2 = g->w2[i];
+    unsigned char c1 = g->c1[i], c2 = g->c2[i];
+    if (c1 == 127 && c2 == 127 && w1 == 0.0 && w2 == 0.0) {
+      g->wo[i] = 0.0;
+      continue;
+    }
+    const unsigned int r = g->ratecat[i];
+    const double *e1 = g->expeigen1 + (size_t)r * 20;
+    const double *e2 = g->expeigen2 + (size_t)r * 20;
+    const double *f1, *f2;
+    if (w1 > 0.0 && c1 == 127) f1 = g->v1 + (iv1++) * 20;
+    else {
+      const double *base = g->code_freq + (size_t)c1 * 20;
+      if (w1 > 0.0 && w1 < 1.0) {
+        for (int j = 0; j < 20; j++) f1mix[j] = w1 * base[j] + (1.0 - w1) * fgap[j];
+        f1 = f1mix;
+      } else f1 = base;
+    }
+    if (w2 > 0.0 && c2 == 127) f2 = g->v2 + (iv2++) * 20;
+    else {
+      const double *base = g->code_freq + (size_t)c2 * 20;
+      if (w2 > 0.0 && w2 < 1.0) {
+        for (int j = 0; j < 20; j++) f2mix[j] = w2 * base[j] + (1.0 - w2) * fgap[j];
+        f2 = f2mix;
+      } else f2 = base;
+    }
+    for (int j = 0; j < 20; j++) {
+      fm1[j] = f1[j] * e1[j];
+      fm2[j] = f2[j] * e2[j];
+    }
+    int fail = post_aa_scalar(1, fm1, fm2, g->cf_t, g->statinv, g->ei_t, g->tol, g->vo + ivo * 20);
+    if (fail) return i + 1;
+    ivo++;
+  }
+  used[0] = iv1;
+  used[1] = iv2;
+  used[2] = ivo;
+  return 0;
+}
+
+#if FT_X86
+#define POST_AA_BATCH 64
+__attribute__((target("avx2")))
+static int post_aa_range_avx2(const ft_post_mat_args *g, int start, int end, long long *used) {
+  const double *fgap = g->code_freq + 127 * 20;
+  long long iv1 = 0, iv2 = 0, ivo = 0;
+  double fm1[POST_AA_BATCH * NC] __attribute__((aligned(32)));
+  double fm2[POST_AA_BATCH * NC] __attribute__((aligned(32)));
+  double f1mix[NC], f2mix[NC];
+  int first_pos[POST_AA_BATCH];
+  int nb = 0;
+  for (int i = start; i < end; i++) {
+    double w1 = g->w1[i], w2 = g->w2[i];
+    unsigned char c1 = g->c1[i], c2 = g->c2[i];
+    if (c1 == 127 && c2 == 127 && w1 == 0.0 && w2 == 0.0) {
+      g->wo[i] = 0.0;
+      continue;
+    }
+    const unsigned int r = g->ratecat[i];
+    const double *e1 = g->expeigen1 + (size_t)r * NC;
+    const double *e2 = g->expeigen2 + (size_t)r * NC;
+    const double *f1, *f2;
+    if (w1 > 0.0 && c1 == 127) f1 = g->v1 + (iv1++) * NC;
+    else {
+      const double *base = g->code_freq + (size_t)c1 * NC;
+      if (w1 > 0.0 && w1 < 1.0) {
+        for (int j = 0; j < NC; j++) f1mix[j] = w1 * base[j] + (1.0 - w1) * fgap[j];
+        f1 = f1mix;
+      } else f1 = base;
+    }
+    if (w2 > 0.0 && c2 == 127) f2 = g->v2 + (iv2++) * NC;
+    else {
+      const double *base = g->code_freq + (size_t)c2 * NC;
+      if (w2 > 0.0 && w2 < 1.0) {
+        for (int j = 0; j < NC; j++) f2mix[j] = w2 * base[j] + (1.0 - w2) * fgap[j];
+        f2 = f2mix;
+      } else f2 = base;
+    }
+    double *r1 = fm1 + nb * NC;
+    double *r2 = fm2 + nb * NC;
+    for (int j = 0; j < NC; j += 4) {
+      _mm256_store_pd(r1 + j, _mm256_mul_pd(_mm256_loadu_pd(f1 + j), _mm256_loadu_pd(e1 + j)));
+      _mm256_store_pd(r2 + j, _mm256_mul_pd(_mm256_loadu_pd(f2 + j), _mm256_loadu_pd(e2 + j)));
+    }
+    first_pos[nb++] = i;
+    if (nb == POST_AA_BATCH) {
+      int fail = post_aa_avx2(nb, fm1, fm2, g->cf_t, g->statinv, g->ei_t, g->tol, g->vo + ivo * NC);
+      if (fail) return first_pos[fail - 1] + 1;
+      ivo += nb;
+      nb = 0;
+    }
+  }
+  if (nb > 0) {
+    int fail = post_aa_avx2(nb, fm1, fm2, g->cf_t, g->statinv, g->ei_t, g->tol, g->vo + ivo * NC);
+    if (fail) return first_pos[fail - 1] + 1;
+    ivo += nb;
+  }
+  used[0] = iv1;
+  used[1] = iv2;
+  used[2] = ivo;
+  return 0;
+}
+
+__attribute__((target("avx512f")))
+static int post_aa_range_avx512(const ft_post_mat_args *g, int start, int end, long long *used) {
+  const double *fgap = g->code_freq + 127 * 20;
+  long long iv1 = 0, iv2 = 0, ivo = 0;
+  double fm1[POST_AA_BATCH * NC + 4] __attribute__((aligned(64)));
+  double fm2[POST_AA_BATCH * NC + 4] __attribute__((aligned(64)));
+  double f1mix[NC], f2mix[NC];
+  int first_pos[POST_AA_BATCH];
+  int nb = 0;
+  for (int i = start; i < end; i++) {
+    double w1 = g->w1[i], w2 = g->w2[i];
+    unsigned char c1 = g->c1[i], c2 = g->c2[i];
+    if (c1 == 127 && c2 == 127 && w1 == 0.0 && w2 == 0.0) {
+      g->wo[i] = 0.0;
+      continue;
+    }
+    const unsigned int r = g->ratecat[i];
+    const double *e1 = g->expeigen1 + (size_t)r * NC;
+    const double *e2 = g->expeigen2 + (size_t)r * NC;
+    const double *f1, *f2;
+    if (w1 > 0.0 && c1 == 127) f1 = g->v1 + (iv1++) * NC;
+    else {
+      const double *base = g->code_freq + (size_t)c1 * NC;
+      if (w1 > 0.0 && w1 < 1.0) {
+        for (int j = 0; j < NC; j++) f1mix[j] = w1 * base[j] + (1.0 - w1) * fgap[j];
+        f1 = f1mix;
+      } else f1 = base;
+    }
+    if (w2 > 0.0 && c2 == 127) f2 = g->v2 + (iv2++) * NC;
+    else {
+      const double *base = g->code_freq + (size_t)c2 * NC;
+      if (w2 > 0.0 && w2 < 1.0) {
+        for (int j = 0; j < NC; j++) f2mix[j] = w2 * base[j] + (1.0 - w2) * fgap[j];
+        f2 = f2mix;
+      } else f2 = base;
+    }
+    double *r1 = fm1 + nb * NC;
+    double *r2 = fm2 + nb * NC;
+    _mm512_storeu_pd(r1 + 0, _mm512_mul_pd(_mm512_loadu_pd(f1 + 0), _mm512_loadu_pd(e1 + 0)));
+    _mm512_storeu_pd(r1 + 8, _mm512_mul_pd(_mm512_loadu_pd(f1 + 8), _mm512_loadu_pd(e1 + 8)));
+    _mm256_storeu_pd(r1 + 16, _mm256_mul_pd(_mm256_loadu_pd(f1 + 16), _mm256_loadu_pd(e1 + 16)));
+    _mm512_storeu_pd(r2 + 0, _mm512_mul_pd(_mm512_loadu_pd(f2 + 0), _mm512_loadu_pd(e2 + 0)));
+    _mm512_storeu_pd(r2 + 8, _mm512_mul_pd(_mm512_loadu_pd(f2 + 8), _mm512_loadu_pd(e2 + 8)));
+    _mm256_storeu_pd(r2 + 16, _mm256_mul_pd(_mm256_loadu_pd(f2 + 16), _mm256_loadu_pd(e2 + 16)));
+    first_pos[nb++] = i;
+    if (nb == POST_AA_BATCH) {
+      int fail = post_aa_avx512(nb, fm1, fm2, g->cf_t, g->statinv, g->ei_t, g->tol, g->vo + ivo * NC);
+      if (fail) return first_pos[fail - 1] + 1;
+      ivo += nb;
+      nb = 0;
+    }
+  }
+  if (nb > 0) {
+    int fail = post_aa_avx512(nb, fm1, fm2, g->cf_t, g->statinv, g->ei_t, g->tol, g->vo + ivo * NC);
+    if (fail) return first_pos[fail - 1] + 1;
+    ivo += nb;
+  }
+  used[0] = iv1;
+  used[1] = iv2;
+  used[2] = ivo;
+  return 0;
+}
+#endif
+
+int ft_post_aa_range(const ft_post_mat_args *g, int start, int end, long long *used) {
+#if FT_X86
+  switch (ft_simd_level()) {
+  case 2: return post_aa_range_avx512(g, start, end, used);
+  case 1: return post_aa_range_avx2(g, start, end, used);
+  default: break;
+  }
+#endif
+  return post_aa_range_scalar(g, start, end, used);
+}
+
+/* ------------------------------------------------------------------------ */
+/* NT matrix posterior (4 states, exact upstream order)                       */
+/* ------------------------------------------------------------------------ */
+static int post_nt_mat_range_scalar(const ft_post_mat_args *g, int start, int end, long long *used) {
+  const double *fgap = g->code_freq + 127 * 20;
+  long long iv1 = 0, iv2 = 0, ivo = 0;
+  double f1mix[4], f2mix[4], fm1[4], fm2[4], fp[4];
+  for (int i = start; i < end; i++) {
+    double w1 = g->w1[i], w2 = g->w2[i];
+    unsigned char c1 = g->c1[i], c2 = g->c2[i];
+    if (c1 == 127 && c2 == 127 && w1 == 0.0 && w2 == 0.0) {
+      g->wo[i] = 0.0;
+      continue;
+    }
+    const unsigned int r = g->ratecat[i];
+    const double *e1 = g->expeigen1 + (size_t)r * 4;
+    const double *e2 = g->expeigen2 + (size_t)r * 4;
+    const double *f1, *f2;
+    if (w1 > 0.0 && c1 == 127) f1 = g->v1 + (iv1++) * 4;
+    else {
+      const double *base = g->code_freq + (size_t)c1 * 20;
+      if (w1 > 0.0 && w1 < 1.0) {
+        for (int j = 0; j < 4; j++) f1mix[j] = w1 * base[j] + (1.0 - w1) * fgap[j];
+        f1 = f1mix;
+      } else f1 = base;
+    }
+    if (w2 > 0.0 && c2 == 127) f2 = g->v2 + (iv2++) * 4;
+    else {
+      const double *base = g->code_freq + (size_t)c2 * 20;
+      if (w2 > 0.0 && w2 < 1.0) {
+        for (int j = 0; j < 4; j++) f2mix[j] = w2 * base[j] + (1.0 - w2) * fgap[j];
+        f2 = f2mix;
+      } else f2 = base;
+    }
+    for (int j = 0; j < 4; j++) {
+      fm1[j] = f1[j] * e1[j];
+      fm2[j] = f2[j] * e2[j];
+    }
+    for (int j = 0; j < 4; j++) {
+      const double *cfj = g->code_freq + j * 20;
+      double o1 = 0.0, o2 = 0.0;
+      for (int k = 0; k < 4; k++) {
+        o1 += fm1[k] * cfj[k];
+        o2 += fm2[k] * cfj[k];
+      }
+      fp[j] = o1 * o2 * g->statinv[j];
+    }
+    double tot = ((fp[0] + fp[1]) + fp[2]) + fp[3];
+    if (!(tot > g->tol)) return i + 1;
+    double inv = 1.0 / tot;
+    for (int j = 0; j < 4; j++) fp[j] *= inv;
+    double *o = g->vo + (ivo++) * 4;
+    for (int j = 0; j < 4; j++) {
+      double s = 0.0;
+      for (int k = 0; k < 4; k++) s += fp[k] * g->eigeninv_t[k * 20 + j];
+      o[j] = s;
+    }
+  }
+  used[0] = iv1;
+  used[1] = iv2;
+  used[2] = ivo;
+  return 0;
+}
+
+#if FT_X86
+__attribute__((target("avx2")))
+static int post_nt_mat_range_avx2(const ft_post_mat_args *g, int start, int end, long long *used) {
+  const double *fgap = g->code_freq + 127 * 20;
+  const __m256d fg = _mm256_loadu_pd(fgap);
+  const __m256d one = _mm256_set1_pd(1.0);
+  const __m256d cf0 = _mm256_loadu_pd(g->code_freq + 0 * 20);
+  const __m256d cf1 = _mm256_loadu_pd(g->code_freq + 1 * 20);
+  const __m256d cf2 = _mm256_loadu_pd(g->code_freq + 2 * 20);
+  const __m256d cf3 = _mm256_loadu_pd(g->code_freq + 3 * 20);
+  /* Transposed code_freq[j][k]: row k holds [cf[0][k], cf[1][k], cf[2][k], cf[3][k]] */
+  __m256d ct0 = cf0, ct1 = cf1, ct2 = cf2, ct3 = cf3;
+  transpose4(&ct0, &ct1, &ct2, &ct3);
+  const __m256d si = _mm256_loadu_pd(g->statinv);
+  const __m256d eit0 = _mm256_loadu_pd(g->eigeninv_t + 0 * 20);
+  const __m256d eit1 = _mm256_loadu_pd(g->eigeninv_t + 1 * 20);
+  const __m256d eit2 = _mm256_loadu_pd(g->eigeninv_t + 2 * 20);
+  const __m256d eit3 = _mm256_loadu_pd(g->eigeninv_t + 3 * 20);
+  long long iv1 = 0, iv2 = 0, ivo = 0;
+  for (int i = start; i < end; i++) {
+    double w1 = g->w1[i], w2 = g->w2[i];
+    unsigned char c1 = g->c1[i], c2 = g->c2[i];
+    if (c1 == 127 && c2 == 127 && w1 == 0.0 && w2 == 0.0) {
+      g->wo[i] = 0.0;
+      continue;
+    }
+    const unsigned int r = g->ratecat[i];
+    __m256d e1 = _mm256_loadu_pd(g->expeigen1 + (size_t)r * 4);
+    __m256d e2 = _mm256_loadu_pd(g->expeigen2 + (size_t)r * 4);
+    __m256d f1, f2;
+    if (w1 > 0.0 && c1 == 127) {
+      f1 = _mm256_loadu_pd(g->v1 + (iv1++) * 4);
+    } else {
+      f1 = _mm256_loadu_pd(g->code_freq + (size_t)c1 * 20);
+      if (w1 > 0.0 && w1 < 1.0) {
+        __m256d vw = _mm256_set1_pd(w1);
+        f1 = _mm256_add_pd(_mm256_mul_pd(vw, f1), _mm256_mul_pd(_mm256_sub_pd(one, vw), fg));
+      }
+    }
+    if (w2 > 0.0 && c2 == 127) {
+      f2 = _mm256_loadu_pd(g->v2 + (iv2++) * 4);
+    } else {
+      f2 = _mm256_loadu_pd(g->code_freq + (size_t)c2 * 20);
+      if (w2 > 0.0 && w2 < 1.0) {
+        __m256d vw = _mm256_set1_pd(w2);
+        f2 = _mm256_add_pd(_mm256_mul_pd(vw, f2), _mm256_mul_pd(_mm256_sub_pd(one, vw), fg));
+      }
+    }
+    __m256d fm1 = _mm256_mul_pd(f1, e1);
+    __m256d fm2 = _mm256_mul_pd(f2, e2);
+    __m256d o1 = _mm256_mul_pd(_mm256_permute4x64_pd(fm1, 0x00), ct0);
+    __m256d o2 = _mm256_mul_pd(_mm256_permute4x64_pd(fm2, 0x00), ct0);
+    o1 = _mm256_add_pd(o1, _mm256_mul_pd(_mm256_permute4x64_pd(fm1, 0x55), ct1));
+    o2 = _mm256_add_pd(o2, _mm256_mul_pd(_mm256_permute4x64_pd(fm2, 0x55), ct1));
+    o1 = _mm256_add_pd(o1, _mm256_mul_pd(_mm256_permute4x64_pd(fm1, 0xAA), ct2));
+    o2 = _mm256_add_pd(o2, _mm256_mul_pd(_mm256_permute4x64_pd(fm2, 0xAA), ct2));
+    o1 = _mm256_add_pd(o1, _mm256_mul_pd(_mm256_permute4x64_pd(fm1, 0xFF), ct3));
+    o2 = _mm256_add_pd(o2, _mm256_mul_pd(_mm256_permute4x64_pd(fm2, 0xFF), ct3));
+    __m256d fpv = _mm256_mul_pd(_mm256_mul_pd(o1, o2), si);
+    __m256d fp0 = _mm256_permute4x64_pd(fpv, 0x00);
+    __m256d fp1 = _mm256_permute4x64_pd(fpv, 0x55);
+    __m256d fp2 = _mm256_permute4x64_pd(fpv, 0xAA);
+    __m256d fp3 = _mm256_permute4x64_pd(fpv, 0xFF);
+    __m256d totv = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(fp0, fp1), fp2), fp3);
+    double tot = _mm256_cvtsd_f64(totv);
+    if (!(tot > g->tol)) return i + 1;
+    __m256d inv = _mm256_set1_pd(1.0 / tot);
+    __m256d fpn = _mm256_mul_pd(fpv, inv);
+    __m256d out = _mm256_mul_pd(_mm256_permute4x64_pd(fpn, 0x00), eit0);
+    out = _mm256_add_pd(out, _mm256_mul_pd(_mm256_permute4x64_pd(fpn, 0x55), eit1));
+    out = _mm256_add_pd(out, _mm256_mul_pd(_mm256_permute4x64_pd(fpn, 0xAA), eit2));
+    out = _mm256_add_pd(out, _mm256_mul_pd(_mm256_permute4x64_pd(fpn, 0xFF), eit3));
+    _mm256_storeu_pd(g->vo + (ivo++) * 4, out);
+  }
+  used[0] = iv1;
+  used[1] = iv2;
+  used[2] = ivo;
+  return 0;
+}
+#endif
+
+int ft_post_nt_mat_range(const ft_post_mat_args *g, int start, int end, long long *used) {
+#if FT_X86
+  if (ft_simd_level() >= 1) return post_nt_mat_range_avx2(g, start, end, used);
+#endif
+  return post_nt_mat_range_scalar(g, start, end, used);
+}
+
+/* ------------------------------------------------------------------------ */
+/* JC posterior (4 states, exact upstream order)                              */
+/* ------------------------------------------------------------------------ */
+static inline void jc_post_one(const double *f1, const double *f2, double ps1, double pd1,
+                               double ps2, double pd2, double *out) {
+  double f[4];
+  double lk = 0.0;
+  for (int j = 0; j < 4; j++) {
+    f[j] = (f1[j] * ps1 + (1.0 - f1[j]) * pd1) * (f2[j] * ps2 + (1.0 - f2[j]) * pd2);
+    lk += f[j];
+  }
+  double inv = 1.0 / lk;
+  for (int j = 0; j < 4; j++) out[j] = f[j] * inv;
+}
+
+static void post_jc_range_scalar(const ft_post_jc_args *g, int start, int end, long long *used) {
+  long long iv1 = 0, iv2 = 0, ivo = 0;
+  double mix1[4], mix2[4];
+  for (int i = start; i < end; i++) {
+    const unsigned int r = g->ratecat[i];
+    const double w1 = g->w1[i], w2 = g->w2[i];
+    const unsigned char c1 = g->c1[i], c2 = g->c2[i];
+    const double *f1 = (w1 > 0.0 && c1 == 127) ? (g->v1 + (iv1++) * 4) : NULL;
+    const double *f2 = (w2 > 0.0 && c2 == 127) ? (g->v2 + (iv2++) * 4) : NULL;
+    const double ps1 = g->psame1[r], pd1 = g->pdiff1[r];
+    const double ps2 = g->psame2[r], pd2 = g->pdiff2[r];
+    if (!f1 && !f2) {
+      if (c1 == 127 && c2 == 127) {
+        g->co[i] = 127;
+        g->wo[i] = 0.0;
+        continue;
+      } else if (c1 == 127) {
+        g->co[i] = c2;
+        g->wo[i] = w2 * (ps2 - pd2);
+        continue;
+      } else if (c2 == 127) {
+        g->co[i] = c1;
+        g->wo[i] = w1 * (ps1 - pd1);
+        continue;
+      } else if (c1 == c2) {
+        double f12c = (w1 * ps1 + (1.0 - w1) * 0.25) * (w2 * ps2 + (1.0 - w2) * 0.25);
+        double f12o = (w1 * pd1 + (1.0 - w1) * 0.25) * (w2 * pd2 + (1.0 - w2) * 0.25);
+        double pcode = f12c / (f12c + 3.0 * f12o);
+        double w = (pcode - 0.25) * 4.0 / 3.0;
+        if (w < 1e-6) w = 1e-6;
+        g->co[i] = c1;
+        g->wo[i] = w;
+        continue;
+      }
+    }
+    if (!f1) {
+      double b = (1.0 - w1) * 0.25;
+      for (int j = 0; j < 4; j++) mix1[j] = b;
+      if (c1 != 127) mix1[c1] += w1;
+      f1 = mix1;
+    }
+    if (!f2) {
+      double b = (1.0 - w2) * 0.25;
+      for (int j = 0; j < 4; j++) mix2[j] = b;
+      if (c2 != 127) mix2[c2] += w2;
+      f2 = mix2;
+    }
+    g->co[i] = 127;
+    g->wo[i] = 1.0;
+    jc_post_one(f1, f2, ps1, pd1, ps2, pd2, g->vo + (ivo++) * 4);
+  }
+  used[0] = iv1;
+  used[1] = iv2;
+  used[2] = ivo;
+}
+
+#if FT_X86
+__attribute__((target("avx2")))
+static void post_jc_range_avx2(const ft_post_jc_args *g, int start, int end, long long *used) {
+  const __m256d one = _mm256_set1_pd(1.0);
+  long long iv1 = 0, iv2 = 0, ivo = 0;
+  double mix1[4], mix2[4];
+  for (int i = start; i < end; i++) {
+    const unsigned int r = g->ratecat[i];
+    const double w1 = g->w1[i], w2 = g->w2[i];
+    const unsigned char c1 = g->c1[i], c2 = g->c2[i];
+    const double *f1 = (w1 > 0.0 && c1 == 127) ? (g->v1 + (iv1++) * 4) : NULL;
+    const double *f2 = (w2 > 0.0 && c2 == 127) ? (g->v2 + (iv2++) * 4) : NULL;
+    const double ps1 = g->psame1[r], pd1 = g->pdiff1[r];
+    const double ps2 = g->psame2[r], pd2 = g->pdiff2[r];
+    if (!f1 && !f2) {
+      if (c1 == 127 && c2 == 127) {
+        g->co[i] = 127;
+        g->wo[i] = 0.0;
+        continue;
+      } else if (c1 == 127) {
+        g->co[i] = c2;
+        g->wo[i] = w2 * (ps2 - pd2);
+        continue;
+      } else if (c2 == 127) {
+        g->co[i] = c1;
+        g->wo[i] = w1 * (ps1 - pd1);
+        continue;
+      } else if (c1 == c2) {
+        double f12c = (w1 * ps1 + (1.0 - w1) * 0.25) * (w2 * ps2 + (1.0 - w2) * 0.25);
+        double f12o = (w1 * pd1 + (1.0 - w1) * 0.25) * (w2 * pd2 + (1.0 - w2) * 0.25);
+        double pcode = f12c / (f12c + 3.0 * f12o);
+        double w = (pcode - 0.25) * 4.0 / 3.0;
+        if (w < 1e-6) w = 1e-6;
+        g->co[i] = c1;
+        g->wo[i] = w;
+        continue;
+      }
+    }
+    if (!f1) {
+      double b = (1.0 - w1) * 0.25;
+      for (int j = 0; j < 4; j++) mix1[j] = b;
+      if (c1 != 127) mix1[c1] += w1;
+      f1 = mix1;
+    }
+    if (!f2) {
+      double b = (1.0 - w2) * 0.25;
+      for (int j = 0; j < 4; j++) mix2[j] = b;
+      if (c2 != 127) mix2[c2] += w2;
+      f2 = mix2;
+    }
+    g->co[i] = 127;
+    g->wo[i] = 1.0;
+    __m256d a = _mm256_loadu_pd(f1), b = _mm256_loadu_pd(f2);
+    __m256d vps1 = _mm256_set1_pd(ps1), vpd1 = _mm256_set1_pd(pd1);
+    __m256d vps2 = _mm256_set1_pd(ps2), vpd2 = _mm256_set1_pd(pd2);
+    __m256d t1 = _mm256_add_pd(_mm256_mul_pd(a, vps1), _mm256_mul_pd(_mm256_sub_pd(one, a), vpd1));
+    __m256d t2 = _mm256_add_pd(_mm256_mul_pd(b, vps2), _mm256_mul_pd(_mm256_sub_pd(one, b), vpd2));
+    __m256d fv = _mm256_mul_pd(t1, t2);
+    __m256d f0 = _mm256_permute4x64_pd(fv, 0x00);
+    __m256d f1v = _mm256_permute4x64_pd(fv, 0x55);
+    __m256d f2v = _mm256_permute4x64_pd(fv, 0xAA);
+    __m256d f3v = _mm256_permute4x64_pd(fv, 0xFF);
+    double lk = _mm256_cvtsd_f64(_mm256_add_pd(_mm256_add_pd(_mm256_add_pd(f0, f1v), f2v), f3v));
+    __m256d inv = _mm256_set1_pd(1.0 / lk);
+    _mm256_storeu_pd(g->vo + (ivo++) * 4, _mm256_mul_pd(fv, inv));
+  }
+  used[0] = iv1;
+  used[1] = iv2;
+  used[2] = ivo;
+}
+#endif
+
+void ft_post_jc_range(const ft_post_jc_args *g, int start, int end, long long *used) {
+#if FT_X86
+  if (ft_simd_level() >= 1) {
+    post_jc_range_avx2(g, start, end, used);
+    return;
+  }
+#endif
+  post_jc_range_scalar(g, start, end, used);
 }

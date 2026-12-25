@@ -16,12 +16,15 @@ use crate::types::*;
 use std::cell::RefCell;
 use std::sync::Arc;
 
-/// Positions per protein posterior kernel call (stack buffers).
-const BLOCK: usize = 64;
 /// Below this many positions everything runs on the calling thread.
-const MIN_PAR_POS: usize = 192;
+const MIN_PAR_POS_AA: usize = 256;
+const MIN_PAR_POS_NT: usize = 4096;
 /// Minimum positions per parallel task.
 const MIN_TASK_POS: usize = 64;
+
+thread_local! {
+    static OFFS_BUF: RefCell<Vec<[usize; 3]>> = const { RefCell::new(Vec::new()) };
+}
 
 #[derive(Clone, Copy)]
 struct SyncPtr<T>(*mut T);
@@ -73,15 +76,17 @@ fn has_vec(w: f64, c: u8) -> bool {
 /// at `start`; `out_vec(w1, c1, w2, c2)` says whether a position produces an
 /// output vector. Each job returns how many output vectors it wrote; the total
 /// is returned.
-fn drive(p1: &Profile, p2: &Profile, np: usize, out_vec: &(dyn Fn(f64, u8, f64, u8) -> bool + Sync),
+fn drive(p1: &Profile, p2: &Profile, np: usize, min_par: usize, out_vec: &(dyn Fn(f64, u8, f64, u8) -> bool + Sync),
          job: &(dyn Fn(usize, usize, [usize; 3]) -> usize + Sync)) -> usize {
     let nt = pool::n_threads();
-    if np < MIN_PAR_POS || nt <= 1 {
+    if np < min_par || nt <= 1 {
         return job(0, np, [0, 0, 0]);
     }
     let n_tasks = nt.min(np / MIN_TASK_POS).max(1);
     let len = (np + n_tasks - 1) / n_tasks;
-    let mut offs: Vec<[usize; 3]> = Vec::with_capacity(n_tasks + 1);
+    let mut offs = OFFS_BUF.with(|b| std::mem::take(&mut *b.borrow_mut()));
+    offs.clear();
+    offs.reserve(n_tasks + 1);
     let (mut a, mut b, mut o) = (0usize, 0usize, 0usize);
     let (w1, c1, w2, c2) = (&p1.weights[..np], &p1.codes[..np], &p2.weights[..np], &p2.codes[..np]);
     for t in 0..n_tasks {
@@ -102,7 +107,9 @@ fn drive(p1: &Profile, p2: &Profile, np: usize, out_vec: &(dyn Fn(f64, u8, f64, 
             debug_assert!(n == offs[t + 1][2] - offs[t][2]);
         }
     });
-    offs[n_tasks][2]
+    let total = offs[n_tasks][2];
+    OFFS_BUF.with(|b| *b.borrow_mut() = offs);
+    total
 }
 
 #[inline(always)]
@@ -141,87 +148,41 @@ pub fn posterior_profile_aa(p1: &Profile, p2: &Profile, len1: f64, len2: f64, tm
     let mut out_codes: Vec<u8> = vec![NOCODE; np];
     let mut out_weights: Vec<f64> = vec![1.0; np];
     let mut out_vectors: Vec<f64> = out_buffer(p1, p2, np, 20, &not_gapgap);
-    let pw = SyncPtr(out_weights.as_mut_ptr());
-    let pv = SyncPtr(out_vectors.as_mut_ptr());
-    let f_gap: &[f64; MAXCODES] = &tm.code_freq[NOCODE as usize];
-    let fail = std::sync::atomic::AtomicUsize::new(usize::MAX);
-
-    let job = |start: usize, end: usize, iv: [usize; 3]| -> usize {
-        let [mut iv1, mut iv2, mut ivout] = iv;
-        let ivout_start = ivout;
-        let mut fm1 = [0.0f64; BLOCK * 20];
-        let mut fm2 = [0.0f64; BLOCK * 20];
-        let mut f1mix = [0.0f64; 20];
-        let mut f2mix = [0.0f64; 20];
-        let mut n = 0usize;
-        let mut first_pos = [0usize; BLOCK];
-        let flush = |n: &mut usize, first_pos: &[usize; BLOCK], fm1: &[f64], fm2: &[f64], ivout: &mut usize| {
-            if *n > 0 {
-                let fout = unsafe { std::slice::from_raw_parts_mut(pv.at(*ivout * 20), *n * 20) };
-                if let Err(k) = kernels::post_aa_batch(&mats, *n, fm1, fm2, F_POST_TOTAL_TOLERANCE, fout) {
-                    fail.fetch_min(first_pos[k], std::sync::atomic::Ordering::Relaxed);
-                }
-                *ivout += *n;
-                *n = 0;
-            }
-        };
-        for i in start..end {
-            let (w1, c1, w2, c2) = (p1.weights[i], p1.codes[i], p2.weights[i], p2.codes[i]);
-            if c1 == NOCODE && c2 == NOCODE && w1 == 0.0 && w2 == 0.0 {
-                unsafe { *pw.at(i) = 0.0 };
-                continue;
-            }
-            let i_rate = rates.ratecat[i] as usize;
-            let e1 = &expeigen1[i_rate * 20..i_rate * 20 + 20];
-            let e2 = &expeigen2[i_rate * 20..i_rate * 20 + 20];
-            let f1: &[f64] = if has_vec(w1, c1) {
-                let s = &p1.vectors[iv1 * 20..iv1 * 20 + 20];
-                iv1 += 1;
-                s
-            } else {
-                let base = &tm.code_freq[c1 as usize];
-                if w1 > 0.0 && w1 < 1.0 {
-                    for j in 0..20 {
-                        f1mix[j] = w1 * base[j] + (1.0 - w1) * f_gap[j];
-                    }
-                    &f1mix
-                } else {
-                    base
-                }
-            };
-            let f2: &[f64] = if has_vec(w2, c2) {
-                let s = &p2.vectors[iv2 * 20..iv2 * 20 + 20];
-                iv2 += 1;
-                s
-            } else {
-                let base = &tm.code_freq[c2 as usize];
-                if w2 > 0.0 && w2 < 1.0 {
-                    for j in 0..20 {
-                        f2mix[j] = w2 * base[j] + (1.0 - w2) * f_gap[j];
-                    }
-                    &f2mix
-                } else {
-                    base
-                }
-            };
-            let r1 = &mut fm1[n * 20..n * 20 + 20];
-            for j in 0..20 {
-                r1[j] = f1[j] * e1[j];
-            }
-            let r2 = &mut fm2[n * 20..n * 20 + 20];
-            for j in 0..20 {
-                r2[j] = f2[j] * e2[j];
-            }
-            first_pos[n] = i;
-            n += 1;
-            if n == BLOCK {
-                flush(&mut n, &first_pos, &fm1, &fm2, &mut ivout);
-            }
-        }
-        flush(&mut n, &first_pos, &fm1, &fm2, &mut ivout);
-        ivout - ivout_start
+    let args = kernels::PostMatArgs {
+        w1: p1.weights.as_ptr(),
+        w2: p2.weights.as_ptr(),
+        c1: p1.codes.as_ptr(),
+        c2: p2.codes.as_ptr(),
+        v1: p1.vectors.as_ptr(),
+        v2: p2.vectors.as_ptr(),
+        wo: out_weights.as_mut_ptr(),
+        co: out_codes.as_mut_ptr(),
+        vo: out_vectors.as_mut_ptr(),
+        ratecat: rates.ratecat.as_ptr(),
+        expeigen1: expeigen1.as_ptr(),
+        expeigen2: expeigen2.as_ptr(),
+        code_freq: tm.code_freq.as_ptr() as *const f64,
+        statinv: mats.statinv.as_ptr(),
+        eigeninv_t: std::ptr::null(),
+        cf_t: mats.cf_t.as_ptr(),
+        ei_t: mats.ei_t.as_ptr(),
+        tol: F_POST_TOTAL_TOLERANCE,
     };
-    let n_vec_out = drive(p1, p2, np, &not_gapgap, &job);
+    let args_ref = SyncPtr(&args as *const kernels::PostMatArgs as *mut kernels::PostMatArgs);
+    let fail = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    let job = |start: usize, end: usize, iv: [usize; 3]| -> usize {
+        let mut g = unsafe { std::ptr::read(args_ref.at(0)) };
+        g.v1 = unsafe { g.v1.add(iv[0] * 20) };
+        g.v2 = unsafe { g.v2.add(iv[1] * 20) };
+        g.vo = unsafe { g.vo.add(iv[2] * 20) };
+        let mut used = [0i64; 3];
+        let rc = unsafe { kernels::ft_post_aa_range(&g, start as i32, end as i32, used.as_mut_ptr()) };
+        if rc != 0 {
+            fail.fetch_min((rc - 1) as usize, std::sync::atomic::Ordering::Relaxed);
+        }
+        used[2] as usize
+    };
+    let n_vec_out = drive(p1, p2, np, MIN_PAR_POS_AA, &not_gapgap, &job);
     let out_vectors = exact(out_vectors, n_vec_out * 20);
     let f = fail.load(std::sync::atomic::Ordering::Relaxed);
     assert!(f == usize::MAX, "fPostTot > fPostTotalTolerance (position {})", f);
@@ -236,7 +197,6 @@ pub fn posterior_profile_aa(p1: &Profile, p2: &Profile, len1: f64, len2: f64, tm
     counters::add(&counters::N_PROFILE_FREQ_ALLOC, n_vec_out as i64);
     counters::add(&counters::N_PROFILE_FREQ_AVOID, (np - n_vec_out) as i64);
     counters::inc(&counters::N_POSTERIOR_COMPUTE);
-    let _ = &mut out_codes;
     Arc::new(Profile {
         weights: out_weights,
         codes: out_codes,
@@ -284,11 +244,8 @@ pub fn pair_log_lk_mat(p_a: &Profile, p_b: &Profile, n_pos: i32, tm: &TransMat, 
                        expeigen_rates: &[f64], site_likelihoods: Option<&mut [f64]>) -> f64 {
     let nc = opts().n_codes;
     let np = n_pos as usize;
-    let mut buf = LK_BUF.with(|b| std::mem::take(&mut *b.borrow_mut()));
-    buf.clear();
-    buf.reserve(np);
-    unsafe { buf.set_len(np) }; /* every slot is written by the kernel */
     let site_ptr = site_likelihoods.map(|s| s.as_mut_ptr()).unwrap_or(std::ptr::null_mut());
+    assert!(rates.ratecat.len() >= np && p_a.weights.len() >= np && p_b.weights.len() >= np);
     let args = kernels::LkArgs {
         nc: nc as i32,
         wa: p_a.weights.as_ptr(),
@@ -301,7 +258,19 @@ pub fn pair_log_lk_mat(p_a: &Profile, p_b: &Profile, n_pos: i32, tm: &TransMat, 
         expeigen: expeigen_rates.as_ptr(),
         ratecat: rates.ratecat.as_ptr(),
     };
-    assert!(rates.ratecat.len() >= np && p_a.weights.len() >= np && p_b.weights.len() >= np);
+    let min_par = if nc == MAXCODES { MIN_PAR_POS_AA } else { MIN_PAR_POS_NT };
+    if np < min_par || pool::n_threads() <= 1 {
+        let mut used = 0i64;
+        let r = unsafe { kernels::ft_lk_mat_serial(&args, 0, np as i32, site_ptr, &mut used) };
+        assert!(!r.is_nan(), "lkAB > 0");
+        assert!((used & 0xffff_ffff) as i32 == p_a.n_vectors && (used >> 32) as i32 == p_b.n_vectors);
+        counters::inc(&counters::N_LK_COMPUTE);
+        return r;
+    }
+    let mut buf = LK_BUF.with(|b| std::mem::take(&mut *b.borrow_mut()));
+    buf.clear();
+    buf.reserve(np);
+    unsafe { buf.set_len(np) }; /* every slot is written by the kernel */
     let pl = SyncPtr(buf.as_mut_ptr());
     let ps = SyncPtr(site_ptr);
     let args_ref = SyncPtr(&args as *const kernels::LkArgs as *mut kernels::LkArgs);
@@ -315,7 +284,7 @@ pub fn pair_log_lk_mat(p_a: &Profile, p_b: &Profile, n_pos: i32, tm: &TransMat, 
         }
         0
     };
-    drive(p_a, p_b, np, &|_, _, _, _| false, &job);
+    drive(p_a, p_b, np, min_par, &|_, _, _, _| false, &job);
     let r = fold_lk(&buf, false);
     LK_BUF.with(|b| *b.borrow_mut() = buf);
     counters::inc(&counters::N_LK_COMPUTE);
@@ -328,10 +297,6 @@ pub fn pair_log_lk_mat(p_a: &Profile, p_b: &Profile, n_pos: i32, tm: &TransMat, 
 pub fn pair_log_lk_jc(p_a: &Profile, p_b: &Profile, n_pos: i32, rates: &Rates, p_same: &[f64], p_diff: &[f64],
                       site_likelihoods: Option<&mut [f64]>) -> f64 {
     let np = n_pos as usize;
-    let mut buf = LK_BUF.with(|b| std::mem::take(&mut *b.borrow_mut()));
-    buf.clear();
-    buf.reserve(np);
-    unsafe { buf.set_len(np) }; /* every slot is written below */
     let site_ptr = site_likelihoods.map(|s| s.as_mut_ptr()).unwrap_or(std::ptr::null_mut());
     assert!(rates.ratecat.len() >= np && p_a.weights.len() >= np && p_b.weights.len() >= np);
     let args = kernels::JcArgs {
@@ -345,6 +310,18 @@ pub fn pair_log_lk_jc(p_a: &Profile, p_b: &Profile, n_pos: i32, rates: &Rates, p
         pdiff: p_diff.as_ptr(),
         ratecat: rates.ratecat.as_ptr(),
     };
+    if np < MIN_PAR_POS_NT || pool::n_threads() <= 1 {
+        let mut used = 0i64;
+        let r = unsafe { kernels::ft_lk_jc_serial(&args, 0, np as i32, site_ptr, &mut used) };
+        assert!(!r.is_nan(), "lkAB > 0");
+        assert!((used & 0xffff_ffff) as i32 == p_a.n_vectors && (used >> 32) as i32 == p_b.n_vectors);
+        counters::inc(&counters::N_LK_COMPUTE);
+        return r;
+    }
+    let mut buf = LK_BUF.with(|b| std::mem::take(&mut *b.borrow_mut()));
+    buf.clear();
+    buf.reserve(np);
+    unsafe { buf.set_len(np) }; /* every slot is written below */
     let pl = SyncPtr(buf.as_mut_ptr());
     let ps = SyncPtr(site_ptr);
     let args_ref = SyncPtr(&args as *const kernels::JcArgs as *mut kernels::JcArgs);
@@ -358,7 +335,7 @@ pub fn pair_log_lk_jc(p_a: &Profile, p_b: &Profile, n_pos: i32, rates: &Rates, p
         }
         0
     };
-    drive(p_a, p_b, np, &|_, _, _, _| false, &job);
+    drive(p_a, p_b, np, MIN_PAR_POS_NT, &|_, _, _, _| false, &job);
     let r = fold_lk(&buf, true);
     LK_BUF.with(|b| *b.borrow_mut() = buf);
     counters::inc(&counters::N_LK_COMPUTE);
@@ -371,88 +348,46 @@ pub fn pair_log_lk_jc(p_a: &Profile, p_b: &Profile, n_pos: i32, rates: &Rates, p
 pub fn posterior_profile_nt_mat(p1: &Profile, p2: &Profile, tm: &TransMat, rates: &Rates, n_pos: i32,
                                 n_constraints: i32, expeigen1: &[f64], expeigen2: &[f64]) -> ProfileRef {
     let np = n_pos as usize;
-    let out_codes: Vec<u8> = vec![NOCODE; np];
+    let mut out_codes: Vec<u8> = vec![NOCODE; np];
     let mut out_weights: Vec<f64> = vec![1.0; np];
     let mut out_vectors: Vec<f64> = out_buffer(p1, p2, np, 4, &not_gapgap);
-    let pw = SyncPtr(out_weights.as_mut_ptr());
-    let pv = SyncPtr(out_vectors.as_mut_ptr());
-    let f_gap: &[f64; MAXCODES] = &tm.code_freq[NOCODE as usize];
-    let job = |start: usize, end: usize, iv: [usize; 3]| -> usize {
-        let [mut iv1, mut iv2, mut ivo] = iv;
-        let ivo_start = ivo;
-        let mut f1mix = [0.0f64; 4];
-        let mut f2mix = [0.0f64; 4];
-        for i in start..end {
-            let (w1, c1, w2, c2) = (p1.weights[i], p1.codes[i], p2.weights[i], p2.codes[i]);
-            if c1 == NOCODE && c2 == NOCODE && w1 == 0.0 && w2 == 0.0 {
-                unsafe { *pw.at(i) = 0.0 };
-                continue;
-            }
-            let i_rate = rates.ratecat[i] as usize;
-            let e1 = &expeigen1[i_rate * 4..i_rate * 4 + 4];
-            let e2 = &expeigen2[i_rate * 4..i_rate * 4 + 4];
-            let f1: &[f64] = if has_vec(w1, c1) {
-                let s = &p1.vectors[iv1 * 4..iv1 * 4 + 4];
-                iv1 += 1;
-                s
-            } else {
-                let base = &tm.code_freq[c1 as usize][..4];
-                if w1 > 0.0 && w1 < 1.0 {
-                    for j in 0..4 {
-                        f1mix[j] = w1 * base[j] + (1.0 - w1) * f_gap[j];
-                    }
-                    &f1mix
-                } else {
-                    base
-                }
-            };
-            let f2: &[f64] = if has_vec(w2, c2) {
-                let s = &p2.vectors[iv2 * 4..iv2 * 4 + 4];
-                iv2 += 1;
-                s
-            } else {
-                let base = &tm.code_freq[c2 as usize][..4];
-                if w2 > 0.0 && w2 < 1.0 {
-                    for j in 0..4 {
-                        f2mix[j] = w2 * base[j] + (1.0 - w2) * f_gap[j];
-                    }
-                    &f2mix
-                } else {
-                    base
-                }
-            };
-            let mut f_mult1 = [0.0f64; 4];
-            let mut f_mult2 = [0.0f64; 4];
-            for j in 0..4 {
-                f_mult1[j] = f1[j] * e1[j];
-                f_mult2[j] = f2[j] * e2[j];
-            }
-            let mut f_post = [0.0f64; 4];
-            for j in 0..4 {
-                let mut out1 = 0.0f64;
-                let mut out2 = 0.0f64;
-                for k in 0..4 {
-                    out1 += f_mult1[k] * tm.code_freq[j][k];
-                    out2 += f_mult2[k] * tm.code_freq[j][k];
-                }
-                f_post[j] = out1 * out2 * tm.statinv[j];
-            }
-            let mut f_post_tot = 0.0f64;
-            for j in 0..4 {
-                f_post_tot += f_post[j];
-            }
-            assert!(f_post_tot > F_POST_TOTAL_TOLERANCE, "fPostTot > fPostTotalTolerance");
-            let f_post_inv = 1.0 / f_post_tot;
-            for j in 0..4 {
-                f_post[j] *= f_post_inv;
-            }
-            let fout = unsafe { std::slice::from_raw_parts_mut(pv.at(ivo * 4), 4) };
-            ivo += 1;
-            crate::vecops::matrixt_by_vector4(&tm.eigeninv_t[..4], &f_post, fout);
-        }
-        ivo - ivo_start
+    let args = kernels::PostMatArgs {
+        w1: p1.weights.as_ptr(),
+        w2: p2.weights.as_ptr(),
+        c1: p1.codes.as_ptr(),
+        c2: p2.codes.as_ptr(),
+        v1: p1.vectors.as_ptr(),
+        v2: p2.vectors.as_ptr(),
+        wo: out_weights.as_mut_ptr(),
+        co: out_codes.as_mut_ptr(),
+        vo: out_vectors.as_mut_ptr(),
+        ratecat: rates.ratecat.as_ptr(),
+        expeigen1: expeigen1.as_ptr(),
+        expeigen2: expeigen2.as_ptr(),
+        code_freq: tm.code_freq.as_ptr() as *const f64,
+        statinv: tm.statinv.as_ptr(),
+        eigeninv_t: tm.eigeninv_t.as_ptr() as *const f64,
+        cf_t: std::ptr::null(),
+        ei_t: std::ptr::null(),
+        tol: F_POST_TOTAL_TOLERANCE,
     };
-    let n_vec_out = drive(p1, p2, np, &not_gapgap, &job);
+    let args_ref = SyncPtr(&args as *const kernels::PostMatArgs as *mut kernels::PostMatArgs);
+    let fail = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    let job = |start: usize, end: usize, iv: [usize; 3]| -> usize {
+        let mut g = unsafe { std::ptr::read(args_ref.at(0)) };
+        g.v1 = unsafe { g.v1.add(iv[0] * 4) };
+        g.v2 = unsafe { g.v2.add(iv[1] * 4) };
+        g.vo = unsafe { g.vo.add(iv[2] * 4) };
+        let mut used = [0i64; 3];
+        let rc = unsafe { kernels::ft_post_nt_mat_range(&g, start as i32, end as i32, used.as_mut_ptr()) };
+        if rc != 0 {
+            fail.fetch_min((rc - 1) as usize, std::sync::atomic::Ordering::Relaxed);
+        }
+        used[2] as usize
+    };
+    let n_vec_out = drive(p1, p2, np, MIN_PAR_POS_NT, &not_gapgap, &job);
+    let f = fail.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(f == usize::MAX, "fPostTot > fPostTotalTolerance (position {})", f);
     let out_vectors = exact(out_vectors, n_vec_out * 4);
     finish_profile(p1, p2, np, n_constraints, out_codes, out_weights, out_vectors, n_vec_out)
 }
@@ -486,6 +421,37 @@ pub fn posterior_profile_jc(p1: &Profile, p2: &Profile, rates: &Rates, n_pos: i3
         !simple
     };
     let mut out_vectors: Vec<f64> = out_buffer(p1, p2, np, 4, &out_vec);
+    if verbose <= 1 {
+        let args = kernels::PostJcArgs {
+            w1: p1.weights.as_ptr(),
+            w2: p2.weights.as_ptr(),
+            c1: p1.codes.as_ptr(),
+            c2: p2.codes.as_ptr(),
+            v1: p1.vectors.as_ptr(),
+            v2: p2.vectors.as_ptr(),
+            wo: out_weights.as_mut_ptr(),
+            co: out_codes.as_mut_ptr(),
+            vo: out_vectors.as_mut_ptr(),
+            ratecat: rates.ratecat.as_ptr(),
+            psame1: p_same1.as_ptr(),
+            pdiff1: p_diff1.as_ptr(),
+            psame2: p_same2.as_ptr(),
+            pdiff2: p_diff2.as_ptr(),
+        };
+        let args_ref = SyncPtr(&args as *const kernels::PostJcArgs as *mut kernels::PostJcArgs);
+        let job = |start: usize, end: usize, iv: [usize; 3]| -> usize {
+            let mut g = unsafe { std::ptr::read(args_ref.at(0)) };
+            g.v1 = unsafe { g.v1.add(iv[0] * 4) };
+            g.v2 = unsafe { g.v2.add(iv[1] * 4) };
+            g.vo = unsafe { g.vo.add(iv[2] * 4) };
+            let mut used = [0i64; 3];
+            unsafe { kernels::ft_post_jc_range(&g, start as i32, end as i32, used.as_mut_ptr()) };
+            used[2] as usize
+        };
+        let n_vec_out = drive(p1, p2, np, MIN_PAR_POS_NT, &out_vec, &job);
+        let out_vectors = exact(out_vectors, n_vec_out * 4);
+        return finish_profile(p1, p2, np, n_constraints, out_codes, out_weights, out_vectors, n_vec_out);
+    }
     let pc = SyncPtr(out_codes.as_mut_ptr());
     let pw = SyncPtr(out_weights.as_mut_ptr());
     let pv = SyncPtr(out_vectors.as_mut_ptr());
@@ -590,7 +556,7 @@ pub fn posterior_profile_jc(p1: &Profile, p2: &Profile, rates: &Rates, n_pos: i3
         }
         ivo - ivo_start
     };
-    let n_vec_out = drive(p1, p2, np, &out_vec, &job);
+    let n_vec_out = drive(p1, p2, np, MIN_PAR_POS_NT, &out_vec, &job);
     let out_vectors = exact(out_vectors, n_vec_out * 4);
     finish_profile(p1, p2, np, n_constraints, out_codes, out_weights, out_vectors, n_vec_out)
 }

@@ -21,7 +21,7 @@
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, Thread};
 
 
@@ -59,7 +59,7 @@ struct Shared {
     slots: Vec<Slot>,
     epoch: AtomicUsize,
     shutdown: AtomicBool,
-    threads: Mutex<Vec<Thread>>,
+    threads: OnceLock<Vec<Thread>>,
     sleeping: Vec<AtomicBool>,
 }
 
@@ -107,7 +107,7 @@ thread_local! {
 
 /// Jobs forked from inside a job at this depth or deeper run serially.
 const MAX_DEPTH: u32 = 2;
-const SPIN_WORKER: u32 = 20_000;
+const SPIN_WORKER: u32 = 2_000;
 
 impl Pool {
     pub fn new(n_threads: usize) -> Pool {
@@ -122,17 +122,19 @@ impl Pool {
                 .collect(),
             epoch: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
-            threads: Mutex::new(Vec::new()),
+            threads: OnceLock::new(),
             sleeping: (0..n_workers).map(|_| AtomicBool::new(false)).collect(),
         });
+        let mut threads = Vec::with_capacity(n_workers);
         for w in 0..n_workers {
             let sh = shared.clone();
             let h = thread::Builder::new()
                 .name(format!("ft-worker-{}", w))
                 .spawn(move || worker_loop(sh, w))
                 .expect("cannot spawn worker thread");
-            shared.threads.lock().unwrap().push(h.thread().clone());
+            threads.push(h.thread().clone());
         }
+        let _ = shared.threads.set(threads);
         Pool { shared, n_workers }
     }
 
@@ -170,16 +172,17 @@ impl Pool {
         let jp = &job as *const Job as *mut Job<'static>;
         slot.job.store(jp, Ordering::SeqCst);
         sh.epoch.fetch_add(1, Ordering::SeqCst);
+        let threads = sh.threads.get();
         let mut want = (n_chunks - 1).min(self.n_workers);
-        for w in 0..self.n_workers {
-            if want == 0 {
-                break;
-            }
-            if sh.sleeping[w].load(Ordering::Relaxed) {
-                if let Some(t) = sh.threads.lock().unwrap().get(w) {
-                    t.unpark();
+        if let Some(threads) = threads {
+            for w in 0..self.n_workers {
+                if want == 0 {
+                    break;
                 }
-                want -= 1;
+                if sh.sleeping[w].load(Ordering::Relaxed) {
+                    threads[w].unpark();
+                    want -= 1;
+                }
             }
         }
         DEPTH.with(|c| c.set(depth + 1));
@@ -241,8 +244,10 @@ fn worker_loop(sh: Arc<Shared>, w: usize) {
 impl Drop for Pool {
     fn drop(&mut self) {
         self.shared.shutdown.store(true, Ordering::Release);
-        for t in self.shared.threads.lock().unwrap().iter() {
-            t.unpark();
+        if let Some(threads) = self.shared.threads.get() {
+            for t in threads.iter() {
+                t.unpark();
+            }
         }
     }
 }

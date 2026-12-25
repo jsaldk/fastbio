@@ -1,4 +1,4 @@
-# fasttree-fast
+# fasttree-fast (v0.3.0)
 
 > **Original Tool:** [FastTree 2.1.8 / FastTreeMP 2.1.8](http://www.microbesonline.org/fasttree/)
 > **Original Authors:** Morgan N. Price, Paramvir S. Dehal, Adam P. Arkin (Lawrence Berkeley National Lab)
@@ -37,6 +37,47 @@ Where the time goes:
 **Speed targets.** Each greedy join, NNI and SPR move depends on earlier moves. Measure
 the independent bootstrap workload and whole inference separately before attributing
 any speedup to the new offload.
+
+## v0.3.0 Pure-CPU Release
+
+Default mode is now pure CPU (`--device cpu`, 0 VRAM, no `libcuda` loaded). Opt-in CUDA 13/12
+support remains available via `--device auto` or `--device cuda`.
+
+Key changes from v0.2.0:
+* Fused C SIMD posterior kernels (`ft_post_aa_range`, `ft_post_nt_mat_range`, `ft_post_jc_range`)
+  with batched AA `fm1`/`fm2` prep to avoid store-to-load forwarding stalls and
+  `_mm256_permute4x64_pd` in-register reductions for 4-state posteriors.
+* Dedicated `__attribute__((target("avx2")))` wrappers with inlined 4x4 helpers, `nc == 4`
+  specialization, and L1-resident `lkb[256]` block folding (`ft_lk_mat_serial`, `ft_lk_jc_serial`).
+* Zero-allocation hot paths: thread-local prefix/scratch buffers in `fastml`/`fastme` and stack
+  rate arrays in `ml`.
+* Thread-pool contention fix: immutable `OnceLock<Vec<Thread>>` (no fork-path mutex), tuned
+  worker spin (`SPIN_WORKER = 2000`), and separate NT/AA parallel thresholds (`4096` / `256`).
+* All AVX-512 loads/stores use unaligned intrinsics (`_mm512_loadu_pd`/`_mm512_storeu_pd`).
+
+### v0.2.0 → v0.3.0 (AMD EPYC 7452, AVX2, pure CPU `--device cpu`)
+
+Synthetic phylogenetic MSAs (`nt_400x2000`, `aa_400x600`, `aa_1200x400`), wall time from
+`/usr/bin/time -v`. All 15/15 v0.3.0 runs are byte-identical to v0.2.0 (1t = 8t = 16t), and
+all stock-comparable runs are byte-identical to serial upstream FastTree 2.1.8.
+
+| Dataset | Threads | Stock | v0.2.0 | v0.3.0 | vs v0.2.0 | vs Stock | Peak RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| nt 400 x 2000, `-nt` (JC) | 1 | 15.845 s | 13.996 s | 14.130 s | 0.99x | 1.12x | 37.0 MiB |
+| nt 400 x 2000, `-nt` (JC) | 8 | 12.206 s | 15.055 s | 10.776 s | **1.40x** | 1.13x | 36.9 MiB |
+| nt 400 x 2000, `-nt` (JC) | 16 | 12.281 s | 16.815 s | 10.787 s | **1.56x** | 1.14x | 35.3 MiB |
+| nt 400 x 2000, `-nt -gtr -gamma` | 1 | 22.491 s | 21.144 s | 18.564 s | **1.14x** | 1.21x | 53.2 MiB |
+| nt 400 x 2000, `-nt -gtr -gamma` | 8 | 18.379 s | 17.299 s | 14.653 s | **1.18x** | 1.25x | 53.0 MiB |
+| nt 400 x 2000, `-nt -gtr -gamma` | 16 | 18.294 s | 17.590 s | 13.301 s | **1.32x** | 1.38x | 46.8 MiB |
+| aa 400 x 600, `-wag` | 1 | 28.019 s | 12.541 s | 11.626 s | **1.08x** | **2.41x** | 55.9 MiB |
+| aa 400 x 600, `-wag` | 8 | 20.269 s | 9.404 s | 8.103 s | **1.16x** | **2.50x** | 58.0 MiB |
+| aa 400 x 600, `-wag` | 16 | 19.826 s | 9.288 s | 8.863 s | **1.05x** | **2.24x** | 54.8 MiB |
+| aa 400 x 600, `-lg` | 1 | — | 12.943 s | 12.274 s | **1.05x** | — | 53.0 MiB |
+| aa 400 x 600, `-lg` | 8 | — | 9.666 s | 8.071 s | **1.20x** | — | 55.0 MiB |
+| aa 400 x 600, `-lg` | 16 | — | 9.944 s | 8.057 s | **1.23x** | — | 56.8 MiB |
+| aa 1200 x 400, `-wag` | 1 | — | 26.209 s | 24.843 s | **1.05x** | — | 103.9 MiB |
+| aa 1200 x 400, `-wag` | 8 | — | 22.673 s | 19.808 s | **1.14x** | — | 105.9 MiB |
+| aa 1200 x 400, `-wag` | 16 | — | 23.037 s | 20.853 s | **1.10x** | — | 103.8 MiB |
 
 ## Speed and memory (Before → After)
 
@@ -99,9 +140,9 @@ OMP_NUM_THREADS=16 wrappers/FastTreeMP -nt alignment.fa > tree.nwk
 
 # extensions
 fasttree-fast --info                    # version, CPU SIMD level, GPU library/device
-fasttree-fast --device cpu ...          # never touch a GPU
+fasttree-fast --device cpu ...          # default: pure CPU, never touch a GPU
 fasttree-fast --device cuda ...         # require a GPU (exit 1 if none)
-fasttree-fast --device auto ...         # default: GPU for the top-hits scan when >= 1000 sequences, else CPU
+fasttree-fast --device auto ...         # opt-in: GPU for top-hits scan when >= 1000 sequences, else CPU
 fasttree-fast -threads 8 ... | --cpu 8  # thread count (also OMP_NUM_THREADS); capped at the CPUs this process may use
 ```
 

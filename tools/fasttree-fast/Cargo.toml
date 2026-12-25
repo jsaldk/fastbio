@@ -1,6 +1,6 @@
 [package]
 name = "fasttree-fast"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "GPL-2.0-or-later"
 description = "Native Rust + C SIMD + CUDA re-implementation of FastTree 2.1.8 (Price, Dehal & Arkin) with drop-in CLI"
