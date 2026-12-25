@@ -16,7 +16,7 @@ fn scratch_dir(name: &str) -> PathBuf {
 
 #[test]
 fn test_exact_log_exp_precision() {
-    for &x in &[1e-200, 1e-50, 1e-6, 0.25, 0.7071, 1.0, 1.4142, 2.0, 10.0, 1e100] {
+    for &x in &[1e-200, 1e-50, 1e-6, 0.25, 0.707_123, 1.0, 1.414_321, 2.0, 10.0, 1e100] {
         let l1 = exact_log(x);
         let l2 = x.ln();
         let rel = (l1 - l2).abs() / l2.abs().max(1.0);

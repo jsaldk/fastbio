@@ -13,6 +13,27 @@ By default (`--device cpu`), `raxml-fast` runs purely on CPU with **0 MiB VRAM**
 
 ---
 
+## What's New in v0.2.0
+
+- **Work-Aware Thread Pool (`run_indexed_min`):** Caps active worker threads based on workload granularity so small DNA/AA dispatches avoid condvar barrier overhead (eliminating the `-T 16` regression on medium DNA alignments: `1.812s -> 1.512s`, **1.20×** faster on `50×2000 GTRGAMMA -T 16`).
+- **Reusable Per-Thread `WorkerScratch`:** Eliminates per-node and per-candidate heap allocations (`p1`/`p2`, tip tables, SPR midpoint CLVs, spectral `Z`, and chunk reduction buffers) across CLV evaluation, NNI, lazy SPR screening, and parallel level sweeps.
+- **AVX-512 / AVX2 Kernel Hygiene:** Added `s += 4` register tiling for `S = 20` in `raxml_spr_screen_avx512` and guarded derivative stores in `raxml_spec_eval_{avx2,avx512}` when `compute_derivs == 0`. Strictly unaligned ZMM loads/stores (`_mm512_loadu_pd` / `_mm512_storeu_pd`) everywhere and zero `libcuda` loads in default CPU mode.
+
+### v0.1.0 -> v0.2.0 CPU Before/After (Exact SHA-256 Parity)
+
+```text
+Workload                        v0.1.0    v0.2.0    Speedup   RSS (v0.1.0 -> v0.2.0)   Parity
+------------------------------  --------  --------  --------  -----------------------  ------
+-f d  DNA  50x2000   -T 1        1.772s    1.723s     1.03x    38.0 ->  38.0 MiB       EXACT
+-f d  DNA  50x2000   -T 8        1.545s    1.499s     1.03x    38.0 ->  38.0 MiB       EXACT
+-f d  DNA  50x2000   -T 16       1.812s    1.512s     1.20x    37.7 ->  37.7 MiB       EXACT
+-f d  DNA 100x2000   -T 16       4.534s    4.496s     1.01x    79.6 ->  79.6 MiB       EXACT
+-f d  AA   50x1000   -T 1        6.986s    6.871s     1.02x    94.8 ->  94.8 MiB       EXACT
+-f d  AA   50x1000   -T 16       2.926s    2.895s     1.01x    92.7 ->  93.5 MiB       EXACT
+```
+
+---
+
 ## Performance & Memory Summary (vs RAxML 8.2.12 `raxmlHPC-PTHREADS-AVX`)
 
 Benchmarked on simulated phylogenies (`50×2000` and `100×2000` DNA `GTRGAMMA`; `30×600`, `50×1000`, and `100×1500` Protein `PROTGAMMALG`), comparing stock `raxmlHPC-PTHREADS-AVX -T 16` against `raxml-fast` in **CPU (default, `-T 16`, 0 MiB VRAM)** and **GPU (opt-in `--device gpu`, NVIDIA H100 shard)** modes:

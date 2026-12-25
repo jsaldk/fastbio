@@ -897,9 +897,9 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>CPU=CU13=CU12 exact (L40/A5000/H100)</sub></td>
     </tr>
     <tr>
-      <td rowspan="2"><b><a href="tools/raxml-fast/README.md">raxml-fast</a></b><br><sub>RAxML 8.2.12 (<code>raxmlHPC</code> ML + rapid bootstrap) · <a href="https://github.com/stamatak/standard-RAxML">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btu033">Paper</a></sub></td>
+      <td rowspan="2"><b><a href="tools/raxml-fast/README.md">raxml-fast</a></b><br><sub>RAxML 8.2.12 (v0.2.0) · <a href="https://github.com/stamatak/standard-RAxML">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btu033">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-14-8-27-1x.svg" alt="14.8-27.1x"><br><sub>25.5–27.1× <code>-f a</code> AA N=100 · 23.4× DNA · 14.8× <code>-f d</code> AA (16t, default CPU)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-14-8-27-1x.svg" alt="14.8-27.1x"><br><sub>25.5–27.1× <code>-f a</code> AA · 23.4× DNA · +1.20× DNA 16t (v0.2)</sub></td>
       <td><sub>242.0s → <b>9.50s</b> (AA <code>-f a</code>) · 86.4s → <b>5.84s</b> (<code>-f d</code>)</sub></td>
       <td><sub>Pure CPU (0 VRAM)</sub></td>
       <td><sub>8/8 <code>-f e</code> models |ΔlnL|≤0.0014 · RF=0 · r≥0.99995</sub></td>

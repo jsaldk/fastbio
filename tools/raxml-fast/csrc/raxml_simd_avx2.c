@@ -501,10 +501,14 @@ void raxml_spec_eval_avx2(
                     vl = _mm256_add_pd(vl, lr);
                 }
             }
-            double sl[4], sd1[4], sd2[4];
+            double sl[4];
+            double sd1[4] = {0.0, 0.0, 0.0, 0.0};
+            double sd2[4] = {0.0, 0.0, 0.0, 0.0};
             _mm256_storeu_pd(sl, _mm256_mul_pd(vl, vinvr));
-            _mm256_storeu_pd(sd1, _mm256_mul_pd(vd1, vinvr));
-            _mm256_storeu_pd(sd2, _mm256_mul_pd(vd2, vinvr));
+            if (compute_derivs) {
+                _mm256_storeu_pd(sd1, _mm256_mul_pd(vd1, vinvr));
+                _mm256_storeu_pd(sd2, _mm256_mul_pd(vd2, vinvr));
+            }
             for (int32_t lane = 0; lane < 4; lane++) {
                 int32_t pp = p + lane;
                 raxml_site_combine(

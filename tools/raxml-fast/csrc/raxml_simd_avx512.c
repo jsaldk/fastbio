@@ -445,10 +445,14 @@ void raxml_spec_eval_avx512(
                     vl = _mm512_add_pd(vl, lr);
                 }
             }
-            double sl[8], sd1[8], sd2[8];
+            double sl[8];
+            double sd1[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            double sd2[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
             _mm512_storeu_pd(sl, _mm512_mul_pd(vl, vinvr));
-            _mm512_storeu_pd(sd1, _mm512_mul_pd(vd1, vinvr));
-            _mm512_storeu_pd(sd2, _mm512_mul_pd(vd2, vinvr));
+            if (compute_derivs) {
+                _mm512_storeu_pd(sd1, _mm512_mul_pd(vd1, vinvr));
+                _mm512_storeu_pd(sd2, _mm512_mul_pd(vd2, vinvr));
+            }
             for (int32_t lane = 0; lane < 8; lane++) {
                 int32_t pp = p + lane;
                 raxml_site_combine(
@@ -588,36 +592,71 @@ void raxml_spr_screen_avx512(
                 if (!is_tip_a) for (int32_t j = 0; j < S; j++) av[j] = _mm512_loadu_pd(clv_a + (r * S + j) * stride + p);
                 if (!is_tip_b) for (int32_t j = 0; j < S; j++) bv[j] = _mm512_loadu_pd(clv_b + (r * S + j) * stride + p);
                 __m512d vlr = vzero;
-                for (int32_t s = 0; s < S; s++) {
-                    int32_t k = r * S + s;
-                    __m512d lv, rv;
-                    if (is_tip_a) {
-                        lv = _mm512_set_pd(ta[7][k], ta[6][k], ta[5][k], ta[4][k], ta[3][k], ta[2][k], ta[1][k], ta[0][k]);
-                    } else {
-                        const double *row = pm + s * S;
-                        if (S == 4) {
+                if (S == 4) {
+                    for (int32_t s = 0; s < 4; s++) {
+                        int32_t k = r * 4 + s;
+                        __m512d lv, rv;
+                        if (is_tip_a) {
+                            lv = _mm512_set_pd(ta[7][k], ta[6][k], ta[5][k], ta[4][k], ta[3][k], ta[2][k], ta[1][k], ta[0][k]);
+                        } else {
+                            const double *row = pm + s * 4;
                             lv = _mm512_add_pd(
                                 _mm512_add_pd(_mm512_mul_pd(_mm512_set1_pd(row[0]), av[0]), _mm512_mul_pd(_mm512_set1_pd(row[1]), av[1])),
                                 _mm512_add_pd(_mm512_mul_pd(_mm512_set1_pd(row[2]), av[2]), _mm512_mul_pd(_mm512_set1_pd(row[3]), av[3])));
-                        } else {
-                            lv = vzero;
-                            for (int32_t j = 0; j < 20; j++) lv = _mm512_add_pd(lv, _mm512_mul_pd(_mm512_set1_pd(row[j]), av[j]));
                         }
-                    }
-                    if (is_tip_b) {
-                        rv = _mm512_set_pd(tb[7][k], tb[6][k], tb[5][k], tb[4][k], tb[3][k], tb[2][k], tb[1][k], tb[0][k]);
-                    } else {
-                        const double *row = pm + s * S;
-                        if (S == 4) {
+                        if (is_tip_b) {
+                            rv = _mm512_set_pd(tb[7][k], tb[6][k], tb[5][k], tb[4][k], tb[3][k], tb[2][k], tb[1][k], tb[0][k]);
+                        } else {
+                            const double *row = pm + s * 4;
                             rv = _mm512_add_pd(
                                 _mm512_add_pd(_mm512_mul_pd(_mm512_set1_pd(row[0]), bv[0]), _mm512_mul_pd(_mm512_set1_pd(row[1]), bv[1])),
                                 _mm512_add_pd(_mm512_mul_pd(_mm512_set1_pd(row[2]), bv[2]), _mm512_mul_pd(_mm512_set1_pd(row[3]), bv[3])));
-                        } else {
-                            rv = vzero;
-                            for (int32_t j = 0; j < 20; j++) rv = _mm512_add_pd(rv, _mm512_mul_pd(_mm512_set1_pd(row[j]), bv[j]));
                         }
+                        vlr = _mm512_add_pd(vlr, _mm512_mul_pd(_mm512_loadu_pd(qs_buf + k * stride + p), _mm512_mul_pd(lv, rv)));
                     }
-                    vlr = _mm512_add_pd(vlr, _mm512_mul_pd(_mm512_loadu_pd(qs_buf + k * stride + p), _mm512_mul_pd(lv, rv)));
+                } else {
+                    for (int32_t s = 0; s < 20; s += 4) {
+                        const double *r0 = pm + (s + 0) * 20;
+                        const double *r1 = pm + (s + 1) * 20;
+                        const double *r2 = pm + (s + 2) * 20;
+                        const double *r3 = pm + (s + 3) * 20;
+                        __m512d lv0, lv1, lv2, lv3, rv0, rv1, rv2, rv3;
+                        int32_t k0 = r * 20 + s;
+                        if (is_tip_a) {
+                            lv0 = _mm512_set_pd(ta[7][k0+0], ta[6][k0+0], ta[5][k0+0], ta[4][k0+0], ta[3][k0+0], ta[2][k0+0], ta[1][k0+0], ta[0][k0+0]);
+                            lv1 = _mm512_set_pd(ta[7][k0+1], ta[6][k0+1], ta[5][k0+1], ta[4][k0+1], ta[3][k0+1], ta[2][k0+1], ta[1][k0+1], ta[0][k0+1]);
+                            lv2 = _mm512_set_pd(ta[7][k0+2], ta[6][k0+2], ta[5][k0+2], ta[4][k0+2], ta[3][k0+2], ta[2][k0+2], ta[1][k0+2], ta[0][k0+2]);
+                            lv3 = _mm512_set_pd(ta[7][k0+3], ta[6][k0+3], ta[5][k0+3], ta[4][k0+3], ta[3][k0+3], ta[2][k0+3], ta[1][k0+3], ta[0][k0+3]);
+                        } else {
+                            lv0 = vzero; lv1 = vzero; lv2 = vzero; lv3 = vzero;
+                            for (int32_t j = 0; j < 20; j++) {
+                                __m512d a = av[j];
+                                lv0 = _mm512_add_pd(lv0, _mm512_mul_pd(_mm512_set1_pd(r0[j]), a));
+                                lv1 = _mm512_add_pd(lv1, _mm512_mul_pd(_mm512_set1_pd(r1[j]), a));
+                                lv2 = _mm512_add_pd(lv2, _mm512_mul_pd(_mm512_set1_pd(r2[j]), a));
+                                lv3 = _mm512_add_pd(lv3, _mm512_mul_pd(_mm512_set1_pd(r3[j]), a));
+                            }
+                        }
+                        if (is_tip_b) {
+                            rv0 = _mm512_set_pd(tb[7][k0+0], tb[6][k0+0], tb[5][k0+0], tb[4][k0+0], tb[3][k0+0], tb[2][k0+0], tb[1][k0+0], tb[0][k0+0]);
+                            rv1 = _mm512_set_pd(tb[7][k0+1], tb[6][k0+1], tb[5][k0+1], tb[4][k0+1], tb[3][k0+1], tb[2][k0+1], tb[1][k0+1], tb[0][k0+1]);
+                            rv2 = _mm512_set_pd(tb[7][k0+2], tb[6][k0+2], tb[5][k0+2], tb[4][k0+2], tb[3][k0+2], tb[2][k0+2], tb[1][k0+2], tb[0][k0+2]);
+                            rv3 = _mm512_set_pd(tb[7][k0+3], tb[6][k0+3], tb[5][k0+3], tb[4][k0+3], tb[3][k0+3], tb[2][k0+3], tb[1][k0+3], tb[0][k0+3]);
+                        } else {
+                            rv0 = vzero; rv1 = vzero; rv2 = vzero; rv3 = vzero;
+                            for (int32_t j = 0; j < 20; j++) {
+                                __m512d b = bv[j];
+                                rv0 = _mm512_add_pd(rv0, _mm512_mul_pd(_mm512_set1_pd(r0[j]), b));
+                                rv1 = _mm512_add_pd(rv1, _mm512_mul_pd(_mm512_set1_pd(r1[j]), b));
+                                rv2 = _mm512_add_pd(rv2, _mm512_mul_pd(_mm512_set1_pd(r2[j]), b));
+                                rv3 = _mm512_add_pd(rv3, _mm512_mul_pd(_mm512_set1_pd(r3[j]), b));
+                            }
+                        }
+                        vlr = _mm512_add_pd(vlr, _mm512_mul_pd(_mm512_loadu_pd(qs_buf + (k0+0) * stride + p), _mm512_mul_pd(lv0, rv0)));
+                        vlr = _mm512_add_pd(vlr, _mm512_mul_pd(_mm512_loadu_pd(qs_buf + (k0+1) * stride + p), _mm512_mul_pd(lv1, rv1)));
+                        vlr = _mm512_add_pd(vlr, _mm512_mul_pd(_mm512_loadu_pd(qs_buf + (k0+2) * stride + p), _mm512_mul_pd(lv2, rv2)));
+                        vlr = _mm512_add_pd(vlr, _mm512_mul_pd(_mm512_loadu_pd(qs_buf + (k0+3) * stride + p), _mm512_mul_pd(lv3, rv3)));
+                    }
                 }
                 vlsum = _mm512_add_pd(vlsum, vlr);
             }

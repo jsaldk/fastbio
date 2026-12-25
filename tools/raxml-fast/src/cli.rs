@@ -61,12 +61,12 @@ pub struct CliConfig {
     pub show_version: bool,
 }
 
-pub const VERSION_BANNER: &str = "\n\nThis is raxml-fast version 0.1.0 (RAxML 8.2.12 drop-in compatible).\n";
+pub const VERSION_BANNER: &str = "\n\nThis is raxml-fast version 0.2.0 (RAxML 8.2.12 drop-in compatible).\n";
 
 pub fn print_help() {
     println!(
         r#"
-raxml-fast 0.1.0 — Clean-room pure-Rust + C11 AVX-512/AVX2 SIMD + dual CUDA 13/12 GPU
+raxml-fast 0.2.0 — Clean-room pure-Rust + C11 AVX-512/AVX2 SIMD + dual CUDA 13/12 GPU
 drop-in replacement for RAxML 8.2.12 (Randomized Axelerated Maximum Likelihood).
 
 Usage:

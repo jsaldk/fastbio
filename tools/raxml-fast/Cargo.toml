@@ -1,6 +1,6 @@
 [package]
 name = "raxml-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Clean-room pure-Rust + C11 AVX-512/AVX2 SIMD + dual CUDA 13/12 GPU maximum-likelihood phylogenetic inference engine drop-in compatible with RAxML 8.2.12"
 license = "MIT"

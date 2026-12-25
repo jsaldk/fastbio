@@ -1,7 +1,6 @@
 //! Std-only zero-allocation scoped thread pool with condvar synchronization
 //! (zero heap allocations per dispatch, zero busy-spinning -> safe under `taskset -c 0 -T 8`).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -89,16 +88,29 @@ impl ThreadPool {
         self.n_threads
     }
 
-    /// Execute `f(idx)` for `idx in 0..n_tasks` in parallel with ZERO heap allocations!
-    /// Caller thread executes chunk 0 while `n_chunks - 1` workers run chunks `1..n_chunks`.
+    /// Execute `f(idx)` for `idx in 0..n_tasks` in parallel with ZERO heap allocations.
+    /// Caps active workers by `min_per_thread` so tiny dispatches never wake idle workers.
+    #[inline]
     pub fn run_indexed<F>(&self, n_tasks: usize, f: F)
+    where
+        F: Fn(usize) + Sync,
+    {
+        self.run_indexed_min(n_tasks, 1, f);
+    }
+
+    /// Execute `f(idx)` for `idx in 0..n_tasks` using at most `n_tasks / min_per_thread` threads.
+    /// Caller thread executes chunk 0 while `n_chunks - 1` workers run chunks `1..n_chunks`.
+    pub fn run_indexed_min<F>(&self, n_tasks: usize, min_per_thread: usize, f: F)
     where
         F: Fn(usize) + Sync,
     {
         if n_tasks == 0 {
             return;
         }
-        if self.n_threads <= 1 || n_tasks == 1 {
+        let min_pt = min_per_thread.max(1);
+        let max_chunks = (n_tasks / min_pt).max(1);
+        let n_chunks = self.n_threads.min(n_tasks).min(max_chunks);
+        if n_chunks <= 1 {
             for i in 0..n_tasks {
                 f(i);
             }
@@ -112,10 +124,8 @@ impl ThreadPool {
             }
         }
 
-        let n_chunks = self.n_threads.min(n_tasks);
         let fn_ptr = trampoline::<F> as *const () as usize;
         let ctx_ptr = (&f as *const F) as usize;
-        let _ = AtomicUsize::new(0).load(Ordering::Relaxed);
 
         {
             let (lock, cv_work, _) = &*self.shared;

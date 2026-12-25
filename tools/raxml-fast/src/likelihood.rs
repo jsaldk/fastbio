@@ -1,6 +1,8 @@
 //! Exact Felsenstein pruning, directional CLVs, spectral branch Newton-Raphson derivatives,
 //! and bit-exact CPU (scalar/AVX2/AVX-512, 1t/Nt) + optional GPU offload engine.
 
+use std::cell::RefCell;
+
 use crate::alignment::Alignment;
 use crate::gpu::{
     GpuBackend, GpuBranchTask, GpuClvTask, GpuQsTask, GpuSession, GpuSprCand, GpuSprScreenTask,
@@ -11,6 +13,50 @@ use crate::simd::{self, SimdLevel};
 use crate::tree::{Tree, MAX_BL, MIN_BL};
 
 pub const CHUNK_SIZE: usize = 64;
+
+/// Reusable per-thread workspace eliminating hot-loop heap allocations across CLV, NNI, and SPR paths.
+#[derive(Default)]
+pub(crate) struct WorkerScratch {
+    pub p1: Vec<f64>,
+    pub p2: Vec<f64>,
+    pub tbl1: Vec<f64>,
+    pub tbl2: Vec<f64>,
+    pub mid_clv: Vec<f64>,
+    pub mid_sc: Vec<i32>,
+    pub z_loc: Vec<f64>,
+    pub zs_loc: Vec<i32>,
+    pub c_lnl: Vec<f64>,
+    pub c_dl: Vec<f64>,
+    pub c_d2l: Vec<f64>,
+}
+
+impl WorkerScratch {
+    #[inline]
+    pub fn ensure_len_f64(v: &mut Vec<f64>, len: usize) {
+        if v.len() < len {
+            v.resize(len, 0.0);
+        }
+    }
+
+    #[inline]
+    pub fn ensure_len_i32(v: &mut Vec<i32>, len: usize) {
+        if v.len() < len {
+            v.resize(len, 0);
+        }
+    }
+}
+
+thread_local! {
+    static WORKER_SCRATCH: RefCell<WorkerScratch> = RefCell::new(WorkerScratch::default());
+}
+
+#[inline]
+pub(crate) fn with_worker_scratch<R, F: FnOnce(&mut WorkerScratch) -> R>(f: F) -> R {
+    WORKER_SCRATCH.with(|cell| {
+        let mut ws = cell.borrow_mut();
+        f(&mut ws)
+    })
+}
 
 /// Holds pre-allocated directional CLVs (`3*(N-2)` slots + 1 scratch slot) and spectral workspace
 /// for a single tree evaluation on CPU, with optional GPU mirror session.
@@ -397,121 +443,147 @@ impl<'a> LikelihoodEngine<'a> {
         let simd_lvl = self.simd;
         let n_codes = model.spec.data_type.n_tip_codes();
         let clv_len = r * s * stride;
-        let clv_ptrs: Vec<usize> = self.clvs.iter().map(|v| v.as_ptr() as usize).collect();
-        let sc_ptrs: Vec<usize> = self.scales.iter().map(|v| v.as_ptr() as usize).collect();
+        let p_len = r * s * s;
+        let tbl_len = n_codes * r * s;
+        let clv_base = self.clvs.as_ptr() as usize;
+        let sc_base = self.scales.as_ptr() as usize;
         let aln = self.aln;
 
-        pool.run_indexed(lvl.len(), |idx| {
+        pool.run_indexed_min(lvl.len(), 1, |idx| {
             let (curr, par, c1, e1, c2, e2) = lvl[idx];
             let out_slot = tree.clv_slot(curr, par);
             let bl1 = tree.edges[e1].len;
             let bl2 = tree.edges[e2].len;
-            let mut p1 = vec![0.0f64; r * s * s];
-            let mut p2 = vec![0.0f64; r * s * s];
-            model.transition_matrices(bl1, &mut p1);
-            model.transition_matrices(bl2, &mut p2);
-            let out_clv =
-                unsafe { std::slice::from_raw_parts_mut(clv_ptrs[out_slot] as *mut f64, clv_len) };
-            let out_sc =
-                unsafe { std::slice::from_raw_parts_mut(sc_ptrs[out_slot] as *mut i32, stride) };
-            match (tree.is_tip(c1), tree.is_tip(c2)) {
-                (true, true) => {
-                    let mut tbl1 = vec![0.0f64; n_codes * r * s];
-                    let mut tbl2 = vec![0.0f64; n_codes * r * s];
-                    model.build_tip_table(&p1, &mut tbl1);
-                    model.build_tip_table(&p2, &mut tbl2);
-                    simd::clv_tt(
-                        simd_lvl,
-                        s,
-                        r,
-                        0,
-                        n_pat,
-                        stride,
-                        &aln.tip_seqs[c1],
-                        &aln.tip_seqs[c2],
-                        &tbl1,
-                        &tbl2,
-                        out_clv,
-                        out_sc,
-                    );
+            let clvs_ref = unsafe { &*(clv_base as *const Vec<f64>) };
+            let _ = clvs_ref;
+            let out_clv = unsafe {
+                let v = (clv_base as *const Vec<f64>).add(out_slot);
+                std::slice::from_raw_parts_mut((*v).as_ptr() as *mut f64, clv_len)
+            };
+            let out_sc = unsafe {
+                let v = (sc_base as *const Vec<i32>).add(out_slot);
+                std::slice::from_raw_parts_mut((*v).as_ptr() as *mut i32, stride)
+            };
+            with_worker_scratch(|ws| {
+                WorkerScratch::ensure_len_f64(&mut ws.p1, p_len);
+                WorkerScratch::ensure_len_f64(&mut ws.p2, p_len);
+                model.transition_matrices(bl1, &mut ws.p1[..p_len]);
+                model.transition_matrices(bl2, &mut ws.p2[..p_len]);
+                match (tree.is_tip(c1), tree.is_tip(c2)) {
+                    (true, true) => {
+                        WorkerScratch::ensure_len_f64(&mut ws.tbl1, tbl_len);
+                        WorkerScratch::ensure_len_f64(&mut ws.tbl2, tbl_len);
+                        model.build_tip_table(&ws.p1[..p_len], &mut ws.tbl1[..tbl_len]);
+                        model.build_tip_table(&ws.p2[..p_len], &mut ws.tbl2[..tbl_len]);
+                        simd::clv_tt(
+                            simd_lvl,
+                            s,
+                            r,
+                            0,
+                            n_pat,
+                            stride,
+                            &aln.tip_seqs[c1],
+                            &aln.tip_seqs[c2],
+                            &ws.tbl1[..tbl_len],
+                            &ws.tbl2[..tbl_len],
+                            out_clv,
+                            out_sc,
+                        );
+                    }
+                    (true, false) => {
+                        WorkerScratch::ensure_len_f64(&mut ws.tbl1, tbl_len);
+                        model.build_tip_table(&ws.p1[..p_len], &mut ws.tbl1[..tbl_len]);
+                        let slot2 = tree.clv_slot(c2, curr);
+                        let clv2 = unsafe {
+                            let v = (clv_base as *const Vec<f64>).add(slot2);
+                            std::slice::from_raw_parts((*v).as_ptr(), clv_len)
+                        };
+                        let sc2 = unsafe {
+                            let v = (sc_base as *const Vec<i32>).add(slot2);
+                            std::slice::from_raw_parts((*v).as_ptr(), stride)
+                        };
+                        simd::clv_ti(
+                            simd_lvl,
+                            s,
+                            r,
+                            0,
+                            n_pat,
+                            stride,
+                            &aln.tip_seqs[c1],
+                            &ws.tbl1[..tbl_len],
+                            clv2,
+                            sc2,
+                            &ws.p2[..p_len],
+                            out_clv,
+                            out_sc,
+                        );
+                    }
+                    (false, true) => {
+                        WorkerScratch::ensure_len_f64(&mut ws.tbl2, tbl_len);
+                        model.build_tip_table(&ws.p2[..p_len], &mut ws.tbl2[..tbl_len]);
+                        let slot1 = tree.clv_slot(c1, curr);
+                        let clv1 = unsafe {
+                            let v = (clv_base as *const Vec<f64>).add(slot1);
+                            std::slice::from_raw_parts((*v).as_ptr(), clv_len)
+                        };
+                        let sc1 = unsafe {
+                            let v = (sc_base as *const Vec<i32>).add(slot1);
+                            std::slice::from_raw_parts((*v).as_ptr(), stride)
+                        };
+                        simd::clv_ti(
+                            simd_lvl,
+                            s,
+                            r,
+                            0,
+                            n_pat,
+                            stride,
+                            &aln.tip_seqs[c2],
+                            &ws.tbl2[..tbl_len],
+                            clv1,
+                            sc1,
+                            &ws.p1[..p_len],
+                            out_clv,
+                            out_sc,
+                        );
+                    }
+                    (false, false) => {
+                        let slot1 = tree.clv_slot(c1, curr);
+                        let slot2 = tree.clv_slot(c2, curr);
+                        let clv1 = unsafe {
+                            let v = (clv_base as *const Vec<f64>).add(slot1);
+                            std::slice::from_raw_parts((*v).as_ptr(), clv_len)
+                        };
+                        let sc1 = unsafe {
+                            let v = (sc_base as *const Vec<i32>).add(slot1);
+                            std::slice::from_raw_parts((*v).as_ptr(), stride)
+                        };
+                        let clv2 = unsafe {
+                            let v = (clv_base as *const Vec<f64>).add(slot2);
+                            std::slice::from_raw_parts((*v).as_ptr(), clv_len)
+                        };
+                        let sc2 = unsafe {
+                            let v = (sc_base as *const Vec<i32>).add(slot2);
+                            std::slice::from_raw_parts((*v).as_ptr(), stride)
+                        };
+                        simd::clv_ii(
+                            simd_lvl,
+                            s,
+                            r,
+                            0,
+                            n_pat,
+                            stride,
+                            clv1,
+                            sc1,
+                            &ws.p1[..p_len],
+                            clv2,
+                            sc2,
+                            &ws.p2[..p_len],
+                            out_clv,
+                            out_sc,
+                        );
+                    }
                 }
-                (true, false) => {
-                    let mut tbl1 = vec![0.0f64; n_codes * r * s];
-                    model.build_tip_table(&p1, &mut tbl1);
-                    let slot2 = tree.clv_slot(c2, curr);
-                    let clv2 =
-                        unsafe { std::slice::from_raw_parts(clv_ptrs[slot2] as *const f64, clv_len) };
-                    let sc2 =
-                        unsafe { std::slice::from_raw_parts(sc_ptrs[slot2] as *const i32, stride) };
-                    simd::clv_ti(
-                        simd_lvl,
-                        s,
-                        r,
-                        0,
-                        n_pat,
-                        stride,
-                        &aln.tip_seqs[c1],
-                        &tbl1,
-                        clv2,
-                        sc2,
-                        &p2,
-                        out_clv,
-                        out_sc,
-                    );
-                }
-                (false, true) => {
-                    let mut tbl2 = vec![0.0f64; n_codes * r * s];
-                    model.build_tip_table(&p2, &mut tbl2);
-                    let slot1 = tree.clv_slot(c1, curr);
-                    let clv1 =
-                        unsafe { std::slice::from_raw_parts(clv_ptrs[slot1] as *const f64, clv_len) };
-                    let sc1 =
-                        unsafe { std::slice::from_raw_parts(sc_ptrs[slot1] as *const i32, stride) };
-                    simd::clv_ti(
-                        simd_lvl,
-                        s,
-                        r,
-                        0,
-                        n_pat,
-                        stride,
-                        &aln.tip_seqs[c2],
-                        &tbl2,
-                        clv1,
-                        sc1,
-                        &p1,
-                        out_clv,
-                        out_sc,
-                    );
-                }
-                (false, false) => {
-                    let slot1 = tree.clv_slot(c1, curr);
-                    let slot2 = tree.clv_slot(c2, curr);
-                    let clv1 =
-                        unsafe { std::slice::from_raw_parts(clv_ptrs[slot1] as *const f64, clv_len) };
-                    let sc1 =
-                        unsafe { std::slice::from_raw_parts(sc_ptrs[slot1] as *const i32, stride) };
-                    let clv2 =
-                        unsafe { std::slice::from_raw_parts(clv_ptrs[slot2] as *const f64, clv_len) };
-                    let sc2 =
-                        unsafe { std::slice::from_raw_parts(sc_ptrs[slot2] as *const i32, stride) };
-                    simd::clv_ii(
-                        simd_lvl,
-                        s,
-                        r,
-                        0,
-                        n_pat,
-                        stride,
-                        clv1,
-                        sc1,
-                        &p1,
-                        clv2,
-                        sc2,
-                        &p2,
-                        out_clv,
-                        out_sc,
-                    );
-                }
-            }
+            });
         });
     }
 
@@ -539,116 +611,143 @@ impl<'a> LikelihoodEngine<'a> {
         let bl1 = tree.edges[e1].len;
         let bl2 = tree.edges[e2].len;
 
-        let mut p1 = vec![0.0f64; r * s * s];
-        let mut p2 = vec![0.0f64; r * s * s];
-        model.transition_matrices(bl1, &mut p1);
-        model.transition_matrices(bl2, &mut p2);
-
-        let n_codes = model.spec.data_type.n_tip_codes();
+        let p_len = r * s * s;
+        let tbl_len = model.spec.data_type.n_tip_codes() * r * s;
         let n_chunks = self.n_chunks;
+        // Work-aware chunk threshold: avoid waking idle workers for small DNA/AA nodes
+        let min_chunks_per_thread = if s <= 4 {
+            (16 / r).max(4)
+        } else {
+            (4 / r).max(1)
+        };
 
         // Disjoint raw pointers for `out_clv` and `out_scale` vs read-only child CLVs
         let out_clv_ptr = self.clvs[out_slot].as_mut_ptr() as usize;
         let out_sc_ptr = self.scales[out_slot].as_mut_ptr() as usize;
         let clv_len = r * s * stride;
 
-        match (t1, t2) {
-            (true, true) => {
-                let mut tbl1 = vec![0.0f64; n_codes * r * s];
-                let mut tbl2 = vec![0.0f64; n_codes * r * s];
-                model.build_tip_table(&p1, &mut tbl1);
-                model.build_tip_table(&p2, &mut tbl2);
-                let tip1 = &self.aln.tip_seqs[c1];
-                let tip2 = &self.aln.tip_seqs[c2];
-                pool.run_indexed(n_chunks, |c| {
-                    let ps = c * CHUNK_SIZE;
-                    let pe = (ps + CHUNK_SIZE).min(n_pat);
-                    let out_clv =
-                        unsafe { std::slice::from_raw_parts_mut(out_clv_ptr as *mut f64, clv_len) };
-                    let out_sc =
-                        unsafe { std::slice::from_raw_parts_mut(out_sc_ptr as *mut i32, stride) };
-                    simd::clv_tt(
-                        simd_lvl, s, r, ps, pe, stride, tip1, tip2, &tbl1, &tbl2, out_clv, out_sc,
-                    );
-                });
+        with_worker_scratch(|ws| {
+            WorkerScratch::ensure_len_f64(&mut ws.p1, p_len);
+            WorkerScratch::ensure_len_f64(&mut ws.p2, p_len);
+            model.transition_matrices(bl1, &mut ws.p1[..p_len]);
+            model.transition_matrices(bl2, &mut ws.p2[..p_len]);
+            let p1 = &ws.p1[..p_len];
+            let p2 = &ws.p2[..p_len];
+
+            match (t1, t2) {
+                (true, true) => {
+                    WorkerScratch::ensure_len_f64(&mut ws.tbl1, tbl_len);
+                    WorkerScratch::ensure_len_f64(&mut ws.tbl2, tbl_len);
+                    model.build_tip_table(p1, &mut ws.tbl1[..tbl_len]);
+                    model.build_tip_table(p2, &mut ws.tbl2[..tbl_len]);
+                    let tbl1 = &ws.tbl1[..tbl_len];
+                    let tbl2 = &ws.tbl2[..tbl_len];
+                    let tip1 = &self.aln.tip_seqs[c1];
+                    let tip2 = &self.aln.tip_seqs[c2];
+                    pool.run_indexed_min(n_chunks, min_chunks_per_thread, |c| {
+                        let ps = c * CHUNK_SIZE;
+                        let pe = (ps + CHUNK_SIZE).min(n_pat);
+                        let out_clv = unsafe {
+                            std::slice::from_raw_parts_mut(out_clv_ptr as *mut f64, clv_len)
+                        };
+                        let out_sc = unsafe {
+                            std::slice::from_raw_parts_mut(out_sc_ptr as *mut i32, stride)
+                        };
+                        simd::clv_tt(
+                            simd_lvl, s, r, ps, pe, stride, tip1, tip2, tbl1, tbl2, out_clv, out_sc,
+                        );
+                    });
+                }
+                (true, false) => {
+                    WorkerScratch::ensure_len_f64(&mut ws.tbl1, tbl_len);
+                    model.build_tip_table(p1, &mut ws.tbl1[..tbl_len]);
+                    let tbl1 = &ws.tbl1[..tbl_len];
+                    let tip1 = &self.aln.tip_seqs[c1];
+                    let slot2 = tree.clv_slot(c2, curr);
+                    debug_assert_ne!(slot2, out_slot);
+                    let clv2_ptr = self.clvs[slot2].as_ptr() as usize;
+                    let sc2_ptr = self.scales[slot2].as_ptr() as usize;
+                    pool.run_indexed_min(n_chunks, min_chunks_per_thread, |c| {
+                        let ps = c * CHUNK_SIZE;
+                        let pe = (ps + CHUNK_SIZE).min(n_pat);
+                        let clv2 =
+                            unsafe { std::slice::from_raw_parts(clv2_ptr as *const f64, clv_len) };
+                        let sc2 =
+                            unsafe { std::slice::from_raw_parts(sc2_ptr as *const i32, stride) };
+                        let out_clv = unsafe {
+                            std::slice::from_raw_parts_mut(out_clv_ptr as *mut f64, clv_len)
+                        };
+                        let out_sc = unsafe {
+                            std::slice::from_raw_parts_mut(out_sc_ptr as *mut i32, stride)
+                        };
+                        simd::clv_ti(
+                            simd_lvl, s, r, ps, pe, stride, tip1, tbl1, clv2, sc2, p2, out_clv,
+                            out_sc,
+                        );
+                    });
+                }
+                (false, true) => {
+                    WorkerScratch::ensure_len_f64(&mut ws.tbl2, tbl_len);
+                    model.build_tip_table(p2, &mut ws.tbl2[..tbl_len]);
+                    let tbl2 = &ws.tbl2[..tbl_len];
+                    let tip2 = &self.aln.tip_seqs[c2];
+                    let slot1 = tree.clv_slot(c1, curr);
+                    debug_assert_ne!(slot1, out_slot);
+                    let clv1_ptr = self.clvs[slot1].as_ptr() as usize;
+                    let sc1_ptr = self.scales[slot1].as_ptr() as usize;
+                    pool.run_indexed_min(n_chunks, min_chunks_per_thread, |c| {
+                        let ps = c * CHUNK_SIZE;
+                        let pe = (ps + CHUNK_SIZE).min(n_pat);
+                        let clv1 =
+                            unsafe { std::slice::from_raw_parts(clv1_ptr as *const f64, clv_len) };
+                        let sc1 =
+                            unsafe { std::slice::from_raw_parts(sc1_ptr as *const i32, stride) };
+                        let out_clv = unsafe {
+                            std::slice::from_raw_parts_mut(out_clv_ptr as *mut f64, clv_len)
+                        };
+                        let out_sc = unsafe {
+                            std::slice::from_raw_parts_mut(out_sc_ptr as *mut i32, stride)
+                        };
+                        simd::clv_ti(
+                            simd_lvl, s, r, ps, pe, stride, tip2, tbl2, clv1, sc1, p1, out_clv,
+                            out_sc,
+                        );
+                    });
+                }
+                (false, false) => {
+                    let slot1 = tree.clv_slot(c1, curr);
+                    let slot2 = tree.clv_slot(c2, curr);
+                    debug_assert_ne!(slot1, out_slot);
+                    debug_assert_ne!(slot2, out_slot);
+                    let clv1_ptr = self.clvs[slot1].as_ptr() as usize;
+                    let sc1_ptr = self.scales[slot1].as_ptr() as usize;
+                    let clv2_ptr = self.clvs[slot2].as_ptr() as usize;
+                    let sc2_ptr = self.scales[slot2].as_ptr() as usize;
+                    pool.run_indexed_min(n_chunks, min_chunks_per_thread, |c| {
+                        let ps = c * CHUNK_SIZE;
+                        let pe = (ps + CHUNK_SIZE).min(n_pat);
+                        let clv1 =
+                            unsafe { std::slice::from_raw_parts(clv1_ptr as *const f64, clv_len) };
+                        let sc1 =
+                            unsafe { std::slice::from_raw_parts(sc1_ptr as *const i32, stride) };
+                        let clv2 =
+                            unsafe { std::slice::from_raw_parts(clv2_ptr as *const f64, clv_len) };
+                        let sc2 =
+                            unsafe { std::slice::from_raw_parts(sc2_ptr as *const i32, stride) };
+                        let out_clv = unsafe {
+                            std::slice::from_raw_parts_mut(out_clv_ptr as *mut f64, clv_len)
+                        };
+                        let out_sc = unsafe {
+                            std::slice::from_raw_parts_mut(out_sc_ptr as *mut i32, stride)
+                        };
+                        simd::clv_ii(
+                            simd_lvl, s, r, ps, pe, stride, clv1, sc1, p1, clv2, sc2, p2, out_clv,
+                            out_sc,
+                        );
+                    });
+                }
             }
-            (true, false) => {
-                let mut tbl1 = vec![0.0f64; n_codes * r * s];
-                model.build_tip_table(&p1, &mut tbl1);
-                let tip1 = &self.aln.tip_seqs[c1];
-                let slot2 = tree.clv_slot(c2, curr);
-                debug_assert_ne!(slot2, out_slot);
-                let clv2_ptr = self.clvs[slot2].as_ptr() as usize;
-                let sc2_ptr = self.scales[slot2].as_ptr() as usize;
-                pool.run_indexed(n_chunks, |c| {
-                    let ps = c * CHUNK_SIZE;
-                    let pe = (ps + CHUNK_SIZE).min(n_pat);
-                    let clv2 =
-                        unsafe { std::slice::from_raw_parts(clv2_ptr as *const f64, clv_len) };
-                    let sc2 = unsafe { std::slice::from_raw_parts(sc2_ptr as *const i32, stride) };
-                    let out_clv =
-                        unsafe { std::slice::from_raw_parts_mut(out_clv_ptr as *mut f64, clv_len) };
-                    let out_sc =
-                        unsafe { std::slice::from_raw_parts_mut(out_sc_ptr as *mut i32, stride) };
-                    simd::clv_ti(
-                        simd_lvl, s, r, ps, pe, stride, tip1, &tbl1, clv2, sc2, &p2, out_clv,
-                        out_sc,
-                    );
-                });
-            }
-            (false, true) => {
-                let mut tbl2 = vec![0.0f64; n_codes * r * s];
-                model.build_tip_table(&p2, &mut tbl2);
-                let tip2 = &self.aln.tip_seqs[c2];
-                let slot1 = tree.clv_slot(c1, curr);
-                debug_assert_ne!(slot1, out_slot);
-                let clv1_ptr = self.clvs[slot1].as_ptr() as usize;
-                let sc1_ptr = self.scales[slot1].as_ptr() as usize;
-                pool.run_indexed(n_chunks, |c| {
-                    let ps = c * CHUNK_SIZE;
-                    let pe = (ps + CHUNK_SIZE).min(n_pat);
-                    let clv1 =
-                        unsafe { std::slice::from_raw_parts(clv1_ptr as *const f64, clv_len) };
-                    let sc1 = unsafe { std::slice::from_raw_parts(sc1_ptr as *const i32, stride) };
-                    let out_clv =
-                        unsafe { std::slice::from_raw_parts_mut(out_clv_ptr as *mut f64, clv_len) };
-                    let out_sc =
-                        unsafe { std::slice::from_raw_parts_mut(out_sc_ptr as *mut i32, stride) };
-                    simd::clv_ti(
-                        simd_lvl, s, r, ps, pe, stride, tip2, &tbl2, clv1, sc1, &p1, out_clv,
-                        out_sc,
-                    );
-                });
-            }
-            (false, false) => {
-                let slot1 = tree.clv_slot(c1, curr);
-                let slot2 = tree.clv_slot(c2, curr);
-                debug_assert_ne!(slot1, out_slot);
-                debug_assert_ne!(slot2, out_slot);
-                let clv1_ptr = self.clvs[slot1].as_ptr() as usize;
-                let sc1_ptr = self.scales[slot1].as_ptr() as usize;
-                let clv2_ptr = self.clvs[slot2].as_ptr() as usize;
-                let sc2_ptr = self.scales[slot2].as_ptr() as usize;
-                pool.run_indexed(n_chunks, |c| {
-                    let ps = c * CHUNK_SIZE;
-                    let pe = (ps + CHUNK_SIZE).min(n_pat);
-                    let clv1 =
-                        unsafe { std::slice::from_raw_parts(clv1_ptr as *const f64, clv_len) };
-                    let sc1 = unsafe { std::slice::from_raw_parts(sc1_ptr as *const i32, stride) };
-                    let clv2 =
-                        unsafe { std::slice::from_raw_parts(clv2_ptr as *const f64, clv_len) };
-                    let sc2 = unsafe { std::slice::from_raw_parts(sc2_ptr as *const i32, stride) };
-                    let out_clv =
-                        unsafe { std::slice::from_raw_parts_mut(out_clv_ptr as *mut f64, clv_len) };
-                    let out_sc =
-                        unsafe { std::slice::from_raw_parts_mut(out_sc_ptr as *mut i32, stride) };
-                    simd::clv_ii(
-                        simd_lvl, s, r, ps, pe, stride, clv1, sc1, &p1, clv2, sc2, &p2, out_clv,
-                        out_sc,
-                    );
-                });
-            }
-        }
+        });
     }
 
     /// Evaluate exact tree log-likelihood at edge `eid` (updating required directional views).
@@ -745,13 +844,18 @@ impl<'a> LikelihoodEngine<'a> {
         let z_ptr = self.z_buf.as_mut_ptr() as usize;
         let zs_ptr = self.z_scale.as_mut_ptr() as usize;
 
-        let use_mt = pool.num_threads() > 1 && n_chunks * s * r >= 256;
+        let min_chunks = if s <= 4 {
+            (16 / r).max(4)
+        } else {
+            1
+        };
+        let use_mt = pool.num_threads() > 1 && n_chunks >= min_chunks;
         if is_tip_l {
             let tip = &self.aln.tip_seqs[idx_l];
             let clv_r = &self.clvs[slot_r];
             let sc_r = &self.scales[slot_r];
             if use_mt {
-                pool.run_indexed(n_chunks, |c| {
+                pool.run_indexed_min(n_chunks, min_chunks, |c| {
                     let ps = c * CHUNK_SIZE;
                     let pe = (ps + CHUNK_SIZE).min(n_pat);
                     let out_z =
@@ -797,7 +901,7 @@ impl<'a> LikelihoodEngine<'a> {
             let clv_r = &self.clvs[slot_r];
             let sc_r = &self.scales[slot_r];
             if use_mt {
-                pool.run_indexed(n_chunks, |c| {
+                pool.run_indexed_min(n_chunks, min_chunks, |c| {
                     let ps = c * CHUNK_SIZE;
                     let pe = (ps + CHUNK_SIZE).min(n_pat);
                     let out_z =
@@ -868,7 +972,8 @@ impl<'a> LikelihoodEngine<'a> {
         let invar_pi = &self.invar_pi;
         let pinv = model.pinv;
 
-        if pool.num_threads() <= 1 || n_chunks * s * r < 256 {
+        let min_chunks = if s <= 4 { 16 } else { 2 };
+        if pool.num_threads() <= 1 || n_chunks < min_chunks {
             simd::spec_eval(
                 simd_lvl,
                 s,
@@ -890,7 +995,7 @@ impl<'a> LikelihoodEngine<'a> {
                 &mut self.chunk_d2l,
             );
         } else {
-            pool.run_indexed(n_chunks, |c| {
+            pool.run_indexed_min(n_chunks, min_chunks, |c| {
                 let ps = c * CHUNK_SIZE;
                 let pe = (ps + CHUNK_SIZE).min(n_pat);
                 let clnl =
@@ -1086,155 +1191,169 @@ impl<'a> LikelihoodEngine<'a> {
             let weights = &self.weights;
             let invar_pi = &self.invar_pi;
             let pinv = model.pinv;
+            let p_len = r * s * s;
+            let tbl_len = n_codes * r * s;
 
-            pool.run_indexed(target_eids.len(), |ci| {
+            let min_cand = if s <= 4 { 4 } else { 1 };
+        pool.run_indexed_min(target_eids.len(), min_cand, |ci| {
                 let teid = target_eids[ci];
                 let te = tree.edges[teid];
                 let t_half = (te.len * 0.5).clamp(MIN_BL, MAX_BL);
-                let mut p_half = vec![0.0f64; r * s * s];
-                model.transition_matrices(t_half, &mut p_half);
-                let mut mid_clv = vec![0.0f64; clv_len];
-                let mut mid_sc = vec![0i32; stride];
+                let (opt_t, opt_lnl) = with_worker_scratch(|ws| {
+                    WorkerScratch::ensure_len_f64(&mut ws.p1, p_len);
+                    WorkerScratch::ensure_len_f64(&mut ws.mid_clv, clv_len);
+                    WorkerScratch::ensure_len_i32(&mut ws.mid_sc, stride);
+                    WorkerScratch::ensure_len_f64(&mut ws.z_loc, clv_len);
+                    WorkerScratch::ensure_len_i32(&mut ws.zs_loc, stride);
+                    WorkerScratch::ensure_len_f64(&mut ws.c_lnl, n_chunks);
+                    WorkerScratch::ensure_len_f64(&mut ws.c_dl, n_chunks);
+                    WorkerScratch::ensure_len_f64(&mut ws.c_d2l, n_chunks);
 
-                let ta = tree.is_tip(te.u);
-                let tb = tree.is_tip(te.v);
-                match (ta, tb) {
-                    (true, true) => {
-                        let mut tbl = vec![0.0f64; n_codes * r * s];
-                        model.build_tip_table(&p_half, &mut tbl);
-                        simd::clv_tt(
-                            simd_lvl,
-                            s,
-                            r,
-                            0,
-                            n_pat,
-                            stride,
-                            &aln.tip_seqs[te.u],
-                            &aln.tip_seqs[te.v],
-                            &tbl,
-                            &tbl,
-                            &mut mid_clv,
-                            &mut mid_sc,
-                        );
-                    }
-                    (true, false) => {
-                        let mut tbl = vec![0.0f64; n_codes * r * s];
-                        model.build_tip_table(&p_half, &mut tbl);
-                        let sb = tree.clv_slot(te.v, te.u);
-                        simd::clv_ti(
-                            simd_lvl,
-                            s,
-                            r,
-                            0,
-                            n_pat,
-                            stride,
-                            &aln.tip_seqs[te.u],
-                            &tbl,
-                            &clvs[sb],
-                            &scales[sb],
-                            &p_half,
-                            &mut mid_clv,
-                            &mut mid_sc,
-                        );
-                    }
-                    (false, true) => {
-                        let mut tbl = vec![0.0f64; n_codes * r * s];
-                        model.build_tip_table(&p_half, &mut tbl);
-                        let sa = tree.clv_slot(te.u, te.v);
-                        simd::clv_ti(
-                            simd_lvl,
-                            s,
-                            r,
-                            0,
-                            n_pat,
-                            stride,
-                            &aln.tip_seqs[te.v],
-                            &tbl,
-                            &clvs[sa],
-                            &scales[sa],
-                            &p_half,
-                            &mut mid_clv,
-                            &mut mid_sc,
-                        );
-                    }
-                    (false, false) => {
-                        let sa = tree.clv_slot(te.u, te.v);
-                        let sb = tree.clv_slot(te.v, te.u);
-                        simd::clv_ii(
-                            simd_lvl,
-                            s,
-                            r,
-                            0,
-                            n_pat,
-                            stride,
-                            &clvs[sa],
-                            &scales[sa],
-                            &p_half,
-                            &clvs[sb],
-                            &scales[sb],
-                            &p_half,
-                            &mut mid_clv,
-                            &mut mid_sc,
-                        );
-                    }
-                }
+                    let p_half = &mut ws.p1[..p_len];
+                    model.transition_matrices(t_half, p_half);
+                    let mid_clv = &mut ws.mid_clv[..clv_len];
+                    let mid_sc = &mut ws.mid_sc[..stride];
 
-                let mut z_loc = vec![0.0f64; clv_len];
-                let mut zs_loc = vec![0i32; stride];
-                if is_tip_s {
-                    simd::spec_ti(
+                    let ta = tree.is_tip(te.u);
+                    let tb = tree.is_tip(te.v);
+                    match (ta, tb) {
+                        (true, true) => {
+                            WorkerScratch::ensure_len_f64(&mut ws.tbl1, tbl_len);
+                            let tbl = &mut ws.tbl1[..tbl_len];
+                            model.build_tip_table(p_half, tbl);
+                            simd::clv_tt(
+                                simd_lvl,
+                                s,
+                                r,
+                                0,
+                                n_pat,
+                                stride,
+                                &aln.tip_seqs[te.u],
+                                &aln.tip_seqs[te.v],
+                                tbl,
+                                tbl,
+                                mid_clv,
+                                mid_sc,
+                            );
+                        }
+                        (true, false) => {
+                            WorkerScratch::ensure_len_f64(&mut ws.tbl1, tbl_len);
+                            let tbl = &mut ws.tbl1[..tbl_len];
+                            model.build_tip_table(p_half, tbl);
+                            let sb = tree.clv_slot(te.v, te.u);
+                            simd::clv_ti(
+                                simd_lvl,
+                                s,
+                                r,
+                                0,
+                                n_pat,
+                                stride,
+                                &aln.tip_seqs[te.u],
+                                tbl,
+                                &clvs[sb],
+                                &scales[sb],
+                                p_half,
+                                mid_clv,
+                                mid_sc,
+                            );
+                        }
+                        (false, true) => {
+                            WorkerScratch::ensure_len_f64(&mut ws.tbl1, tbl_len);
+                            let tbl = &mut ws.tbl1[..tbl_len];
+                            model.build_tip_table(p_half, tbl);
+                            let sa = tree.clv_slot(te.u, te.v);
+                            simd::clv_ti(
+                                simd_lvl,
+                                s,
+                                r,
+                                0,
+                                n_pat,
+                                stride,
+                                &aln.tip_seqs[te.v],
+                                tbl,
+                                &clvs[sa],
+                                &scales[sa],
+                                p_half,
+                                mid_clv,
+                                mid_sc,
+                            );
+                        }
+                        (false, false) => {
+                            let sa = tree.clv_slot(te.u, te.v);
+                            let sb = tree.clv_slot(te.v, te.u);
+                            simd::clv_ii(
+                                simd_lvl,
+                                s,
+                                r,
+                                0,
+                                n_pat,
+                                stride,
+                                &clvs[sa],
+                                &scales[sa],
+                                p_half,
+                                &clvs[sb],
+                                &scales[sb],
+                                p_half,
+                                mid_clv,
+                                mid_sc,
+                            );
+                        }
+                    }
+
+                    let z_loc = &mut ws.z_loc[..clv_len];
+                    let zs_loc = &mut ws.zs_loc[..stride];
+                    if is_tip_s {
+                        simd::spec_ti(
+                            simd_lvl,
+                            s,
+                            r,
+                            0,
+                            n_pat,
+                            stride,
+                            &aln.tip_seqs[idx_s],
+                            &model.w_tip,
+                            mid_clv,
+                            mid_sc,
+                            &model.w_mat,
+                            z_loc,
+                            zs_loc,
+                        );
+                    } else {
+                        simd::spec_ii(
+                            simd_lvl,
+                            s,
+                            r,
+                            0,
+                            n_pat,
+                            stride,
+                            &clvs[idx_s],
+                            &scales[idx_s],
+                            mid_clv,
+                            mid_sc,
+                            &model.w_mat,
+                            z_loc,
+                            zs_loc,
+                        );
+                    }
+
+                    nr_optimize_local(
                         simd_lvl,
-                        s,
-                        r,
-                        0,
+                        model,
                         n_pat,
                         stride,
-                        &aln.tip_seqs[idx_s],
-                        &model.w_tip,
-                        &mid_clv,
-                        &mid_sc,
-                        &model.w_mat,
-                        &mut z_loc,
-                        &mut zs_loc,
-                    );
-                } else {
-                    simd::spec_ii(
-                        simd_lvl,
-                        s,
-                        r,
-                        0,
-                        n_pat,
-                        stride,
-                        &clvs[idx_s],
-                        &scales[idx_s],
-                        &mid_clv,
-                        &mid_sc,
-                        &model.w_mat,
-                        &mut z_loc,
-                        &mut zs_loc,
-                    );
-                }
-
-                let mut c_lnl = vec![0.0f64; n_chunks];
-                let mut c_dl = vec![0.0f64; n_chunks];
-                let mut c_d2l = vec![0.0f64; n_chunks];
-                let (opt_t, opt_lnl) = nr_optimize_local(
-                    simd_lvl,
-                    model,
-                    n_pat,
-                    stride,
-                    n_chunks,
-                    &z_loc,
-                    &zs_loc,
-                    weights,
-                    invar_pi,
-                    pinv,
-                    t_s_init,
-                    nr_iters,
-                    &mut c_lnl,
-                    &mut c_dl,
-                    &mut c_d2l,
-                );
+                        n_chunks,
+                        z_loc,
+                        zs_loc,
+                        weights,
+                        invar_pi,
+                        pinv,
+                        t_s_init,
+                        nr_iters,
+                        &mut ws.c_lnl[..n_chunks],
+                        &mut ws.c_dl[..n_chunks],
+                        &mut ws.c_d2l[..n_chunks],
+                    )
+                });
                 unsafe {
                     *(res_ptr as *mut (usize, f64, f64)).add(ci) = (teid, opt_t, opt_lnl);
                 }
@@ -1481,132 +1600,161 @@ impl<'a> LikelihoodEngine<'a> {
         let simd_lvl = self.simd;
         let n_codes = model.spec.data_type.n_tip_codes();
         let clv_len = r * s * stride;
-        let clv_ptrs: Vec<usize> = self.clvs.iter().map(|v| v.as_ptr() as usize).collect();
-        let sc_ptrs: Vec<usize> = self.scales.iter().map(|v| v.as_ptr() as usize).collect();
+        let p_len = r * s * s;
+        let tbl_len = n_codes * r * s;
+        let clv_base = self.clvs.as_ptr() as usize;
+        let sc_base = self.scales.as_ptr() as usize;
         let aln = self.aln;
 
         let pair_specs = [
             (s0, x1, x1_away, bl_x1, x2, x2_away, bl_x2),
             (s1, y1, y1_away, bl_y1, y2, y2_away, bl_y2),
         ];
-        pool.run_indexed(2, |pi| {
+        pool.run_indexed_min(2, 1, |pi| {
             let (out_slot, c1, c1_away, bl1, c2, c2_away, bl2) = pair_specs[pi];
-            let mut p1 = vec![0.0f64; r * s * s];
-            let mut p2 = vec![0.0f64; r * s * s];
-            model.transition_matrices(bl1, &mut p1);
-            model.transition_matrices(bl2, &mut p2);
-            let out_clv =
-                unsafe { std::slice::from_raw_parts_mut(clv_ptrs[out_slot] as *mut f64, clv_len) };
-            let out_sc =
-                unsafe { std::slice::from_raw_parts_mut(sc_ptrs[out_slot] as *mut i32, stride) };
-            match (tree.is_tip(c1), tree.is_tip(c2)) {
-                (true, true) => {
-                    let mut tbl1 = vec![0.0f64; n_codes * r * s];
-                    let mut tbl2 = vec![0.0f64; n_codes * r * s];
-                    model.build_tip_table(&p1, &mut tbl1);
-                    model.build_tip_table(&p2, &mut tbl2);
-                    simd::clv_tt(
-                        simd_lvl,
-                        s,
-                        r,
-                        0,
-                        n_pat,
-                        stride,
-                        &aln.tip_seqs[c1],
-                        &aln.tip_seqs[c2],
-                        &tbl1,
-                        &tbl2,
-                        out_clv,
-                        out_sc,
-                    );
+            let out_clv = unsafe {
+                let v = (clv_base as *const Vec<f64>).add(out_slot);
+                std::slice::from_raw_parts_mut((*v).as_ptr() as *mut f64, clv_len)
+            };
+            let out_sc = unsafe {
+                let v = (sc_base as *const Vec<i32>).add(out_slot);
+                std::slice::from_raw_parts_mut((*v).as_ptr() as *mut i32, stride)
+            };
+            with_worker_scratch(|ws| {
+                WorkerScratch::ensure_len_f64(&mut ws.p1, p_len);
+                WorkerScratch::ensure_len_f64(&mut ws.p2, p_len);
+                model.transition_matrices(bl1, &mut ws.p1[..p_len]);
+                model.transition_matrices(bl2, &mut ws.p2[..p_len]);
+                match (tree.is_tip(c1), tree.is_tip(c2)) {
+                    (true, true) => {
+                        WorkerScratch::ensure_len_f64(&mut ws.tbl1, tbl_len);
+                        WorkerScratch::ensure_len_f64(&mut ws.tbl2, tbl_len);
+                        model.build_tip_table(&ws.p1[..p_len], &mut ws.tbl1[..tbl_len]);
+                        model.build_tip_table(&ws.p2[..p_len], &mut ws.tbl2[..tbl_len]);
+                        simd::clv_tt(
+                            simd_lvl,
+                            s,
+                            r,
+                            0,
+                            n_pat,
+                            stride,
+                            &aln.tip_seqs[c1],
+                            &aln.tip_seqs[c2],
+                            &ws.tbl1[..tbl_len],
+                            &ws.tbl2[..tbl_len],
+                            out_clv,
+                            out_sc,
+                        );
+                    }
+                    (true, false) => {
+                        WorkerScratch::ensure_len_f64(&mut ws.tbl1, tbl_len);
+                        model.build_tip_table(&ws.p1[..p_len], &mut ws.tbl1[..tbl_len]);
+                        let sl2 = tree.clv_slot(c2, c2_away);
+                        let clv2 = unsafe {
+                            let v = (clv_base as *const Vec<f64>).add(sl2);
+                            std::slice::from_raw_parts((*v).as_ptr(), clv_len)
+                        };
+                        let sc2 = unsafe {
+                            let v = (sc_base as *const Vec<i32>).add(sl2);
+                            std::slice::from_raw_parts((*v).as_ptr(), stride)
+                        };
+                        simd::clv_ti(
+                            simd_lvl,
+                            s,
+                            r,
+                            0,
+                            n_pat,
+                            stride,
+                            &aln.tip_seqs[c1],
+                            &ws.tbl1[..tbl_len],
+                            clv2,
+                            sc2,
+                            &ws.p2[..p_len],
+                            out_clv,
+                            out_sc,
+                        );
+                    }
+                    (false, true) => {
+                        WorkerScratch::ensure_len_f64(&mut ws.tbl2, tbl_len);
+                        model.build_tip_table(&ws.p2[..p_len], &mut ws.tbl2[..tbl_len]);
+                        let sl1 = tree.clv_slot(c1, c1_away);
+                        let clv1 = unsafe {
+                            let v = (clv_base as *const Vec<f64>).add(sl1);
+                            std::slice::from_raw_parts((*v).as_ptr(), clv_len)
+                        };
+                        let sc1 = unsafe {
+                            let v = (sc_base as *const Vec<i32>).add(sl1);
+                            std::slice::from_raw_parts((*v).as_ptr(), stride)
+                        };
+                        simd::clv_ti(
+                            simd_lvl,
+                            s,
+                            r,
+                            0,
+                            n_pat,
+                            stride,
+                            &aln.tip_seqs[c2],
+                            &ws.tbl2[..tbl_len],
+                            clv1,
+                            sc1,
+                            &ws.p1[..p_len],
+                            out_clv,
+                            out_sc,
+                        );
+                    }
+                    (false, false) => {
+                        let sl1 = tree.clv_slot(c1, c1_away);
+                        let sl2 = tree.clv_slot(c2, c2_away);
+                        let clv1 = unsafe {
+                            let v = (clv_base as *const Vec<f64>).add(sl1);
+                            std::slice::from_raw_parts((*v).as_ptr(), clv_len)
+                        };
+                        let sc1 = unsafe {
+                            let v = (sc_base as *const Vec<i32>).add(sl1);
+                            std::slice::from_raw_parts((*v).as_ptr(), stride)
+                        };
+                        let clv2 = unsafe {
+                            let v = (clv_base as *const Vec<f64>).add(sl2);
+                            std::slice::from_raw_parts((*v).as_ptr(), clv_len)
+                        };
+                        let sc2 = unsafe {
+                            let v = (sc_base as *const Vec<i32>).add(sl2);
+                            std::slice::from_raw_parts((*v).as_ptr(), stride)
+                        };
+                        simd::clv_ii(
+                            simd_lvl,
+                            s,
+                            r,
+                            0,
+                            n_pat,
+                            stride,
+                            clv1,
+                            sc1,
+                            &ws.p1[..p_len],
+                            clv2,
+                            sc2,
+                            &ws.p2[..p_len],
+                            out_clv,
+                            out_sc,
+                        );
+                    }
                 }
-                (true, false) => {
-                    let mut tbl1 = vec![0.0f64; n_codes * r * s];
-                    model.build_tip_table(&p1, &mut tbl1);
-                    let sl2 = tree.clv_slot(c2, c2_away);
-                    let clv2 =
-                        unsafe { std::slice::from_raw_parts(clv_ptrs[sl2] as *const f64, clv_len) };
-                    let sc2 =
-                        unsafe { std::slice::from_raw_parts(sc_ptrs[sl2] as *const i32, stride) };
-                    simd::clv_ti(
-                        simd_lvl,
-                        s,
-                        r,
-                        0,
-                        n_pat,
-                        stride,
-                        &aln.tip_seqs[c1],
-                        &tbl1,
-                        clv2,
-                        sc2,
-                        &p2,
-                        out_clv,
-                        out_sc,
-                    );
-                }
-                (false, true) => {
-                    let mut tbl2 = vec![0.0f64; n_codes * r * s];
-                    model.build_tip_table(&p2, &mut tbl2);
-                    let sl1 = tree.clv_slot(c1, c1_away);
-                    let clv1 =
-                        unsafe { std::slice::from_raw_parts(clv_ptrs[sl1] as *const f64, clv_len) };
-                    let sc1 =
-                        unsafe { std::slice::from_raw_parts(sc_ptrs[sl1] as *const i32, stride) };
-                    simd::clv_ti(
-                        simd_lvl,
-                        s,
-                        r,
-                        0,
-                        n_pat,
-                        stride,
-                        &aln.tip_seqs[c2],
-                        &tbl2,
-                        clv1,
-                        sc1,
-                        &p1,
-                        out_clv,
-                        out_sc,
-                    );
-                }
-                (false, false) => {
-                    let sl1 = tree.clv_slot(c1, c1_away);
-                    let sl2 = tree.clv_slot(c2, c2_away);
-                    let clv1 =
-                        unsafe { std::slice::from_raw_parts(clv_ptrs[sl1] as *const f64, clv_len) };
-                    let sc1 =
-                        unsafe { std::slice::from_raw_parts(sc_ptrs[sl1] as *const i32, stride) };
-                    let clv2 =
-                        unsafe { std::slice::from_raw_parts(clv_ptrs[sl2] as *const f64, clv_len) };
-                    let sc2 =
-                        unsafe { std::slice::from_raw_parts(sc_ptrs[sl2] as *const i32, stride) };
-                    simd::clv_ii(
-                        simd_lvl,
-                        s,
-                        r,
-                        0,
-                        n_pat,
-                        stride,
-                        clv1,
-                        sc1,
-                        &p1,
-                        clv2,
-                        sc2,
-                        &p2,
-                        out_clv,
-                        out_sc,
-                    );
-                }
-            }
+            });
         });
 
         let z_ptr = self.z_buf.as_mut_ptr() as usize;
         let zs_ptr = self.z_scale.as_mut_ptr() as usize;
         let n_chunks = self.n_chunks;
+        let min_chunks = if s <= 4 {
+            (16 / r).max(4)
+        } else {
+            1
+        };
         let clv_l = &self.clvs[s0];
         let sc_l = &self.scales[s0];
         let clv_r = &self.clvs[s1];
         let sc_r = &self.scales[s1];
-        pool.run_indexed(n_chunks, |c| {
+        pool.run_indexed_min(n_chunks, min_chunks, |c| {
             let ps = c * CHUNK_SIZE;
             let pe = (ps + CHUNK_SIZE).min(n_pat);
             let out_z = unsafe { std::slice::from_raw_parts_mut(z_ptr as *mut f64, clv_len) };
@@ -1706,38 +1854,50 @@ impl<'a> LikelihoodEngine<'a> {
         let n_chunks = self.n_chunks;
         let clv_len = r * s * stride;
 
-        let mut p_s = vec![0.0f64; r * s * s];
-        model.transition_matrices(t_s, &mut p_s);
-        if is_tip_s {
-            let mut tbl_s = vec![0.0f64; n_codes * r * s];
-            model.build_tip_table(&p_s, &mut tbl_s);
-            simd::build_qs_tip(
-                s,
-                r,
-                0,
-                n_pat,
-                stride,
-                &self.aln.tip_seqs[idx_s],
-                &tbl_s,
-                &model.pi,
-                &mut self.scratch_clv,
-                &mut self.scratch_scale,
-            );
+        let p_len = r * s * s;
+        let tbl_len = n_codes * r * s;
+        let min_chunks = if s <= 4 {
+            (16 / r).max(4)
         } else {
-            let qs_ptr = self.scratch_clv.as_mut_ptr() as usize;
-            let qsc_ptr = self.scratch_scale.as_mut_ptr() as usize;
-            let clv_s = &self.clvs[idx_s];
-            let sc_s = &self.scales[idx_s];
-            pool.run_indexed(n_chunks, |c| {
-                let ps = c * CHUNK_SIZE;
-                let pe = (ps + CHUNK_SIZE).min(n_pat);
-                let oqs = unsafe { std::slice::from_raw_parts_mut(qs_ptr as *mut f64, clv_len) };
-                let osc = unsafe { std::slice::from_raw_parts_mut(qsc_ptr as *mut i32, stride) };
-                simd::build_qs_inn(
-                    simd_lvl, s, r, ps, pe, stride, clv_s, sc_s, &p_s, &model.pi, oqs, osc,
+            1
+        };
+
+        with_worker_scratch(|ws| {
+            WorkerScratch::ensure_len_f64(&mut ws.p1, p_len);
+            let p_s = &mut ws.p1[..p_len];
+            model.transition_matrices(t_s, p_s);
+            if is_tip_s {
+                WorkerScratch::ensure_len_f64(&mut ws.tbl1, tbl_len);
+                let tbl_s = &mut ws.tbl1[..tbl_len];
+                model.build_tip_table(p_s, tbl_s);
+                simd::build_qs_tip(
+                    s,
+                    r,
+                    0,
+                    n_pat,
+                    stride,
+                    &self.aln.tip_seqs[idx_s],
+                    tbl_s,
+                    &model.pi,
+                    &mut self.scratch_clv,
+                    &mut self.scratch_scale,
                 );
-            });
-        }
+            } else {
+                let qs_ptr = self.scratch_clv.as_mut_ptr() as usize;
+                let qsc_ptr = self.scratch_scale.as_mut_ptr() as usize;
+                let clv_s = &self.clvs[idx_s];
+                let sc_s = &self.scales[idx_s];
+                pool.run_indexed_min(n_chunks, min_chunks, |c| {
+                    let ps = c * CHUNK_SIZE;
+                    let pe = (ps + CHUNK_SIZE).min(n_pat);
+                    let oqs = unsafe { std::slice::from_raw_parts_mut(qs_ptr as *mut f64, clv_len) };
+                    let osc = unsafe { std::slice::from_raw_parts_mut(qsc_ptr as *mut i32, stride) };
+                    simd::build_qs_inn(
+                        simd_lvl, s, r, ps, pe, stride, clv_s, sc_s, p_s, &model.pi, oqs, osc,
+                    );
+                });
+            }
+        });
 
         let mut results = vec![(0usize, 0.0f64); target_eids.len()];
         let res_ptr = results.as_mut_ptr() as usize;
@@ -1754,63 +1914,68 @@ impl<'a> LikelihoodEngine<'a> {
         let dummy_f64: &[f64] = &[];
         let dummy_i32: &[i32] = &[];
 
-        pool.run_indexed(target_eids.len(), |ci| {
+        let min_cand = if s <= 4 { 4 } else { 1 };
+        pool.run_indexed_min(target_eids.len(), min_cand, |ci| {
             let teid = target_eids[ci];
             let te = tree.edges[teid];
             let t_half = (te.len * 0.5).clamp(MIN_BL, MAX_BL);
-            let mut p_half = vec![0.0f64; r * s * s];
-            model.transition_matrices(t_half, &mut p_half);
-            let ta = tree.is_tip(te.u);
-            let tb = tree.is_tip(te.v);
-            let mut tbl_half = if ta || tb {
-                let mut t = vec![0.0f64; n_codes * r * s];
-                model.build_tip_table(&p_half, &mut t);
-                t
-            } else {
-                Vec::new()
-            };
-            let (tip_a, clv_a, sc_a) = if ta {
-                (aln.tip_seqs[te.u].as_slice(), dummy_f64, dummy_i32)
-            } else {
-                let sl = tree.clv_slot(te.u, te.v);
-                (dummy_u8, clvs[sl].as_slice(), scales[sl].as_slice())
-            };
-            let (tip_b, clv_b, sc_b) = if tb {
-                (aln.tip_seqs[te.v].as_slice(), dummy_f64, dummy_i32)
-            } else {
-                let sl = tree.clv_slot(te.v, te.u);
-                (dummy_u8, clvs[sl].as_slice(), scales[sl].as_slice())
-            };
-            let mut c_lnl = vec![0.0f64; n_chunks];
-            simd::spr_screen(
-                simd_lvl,
-                s,
-                r,
-                0,
-                n_pat,
-                stride,
-                ta,
-                tip_a,
-                clv_a,
-                sc_a,
-                tb,
-                tip_b,
-                clv_b,
-                sc_b,
-                &p_half,
-                &tbl_half,
-                qs_buf,
-                qs_sc,
-                weights,
-                invar_pi,
-                pinv,
-                &mut c_lnl,
-            );
-            let _ = &mut tbl_half;
-            let mut total = 0.0;
-            for c in 0..n_chunks {
-                total += c_lnl[c];
-            }
+            let total = with_worker_scratch(|ws| {
+                WorkerScratch::ensure_len_f64(&mut ws.p1, p_len);
+                WorkerScratch::ensure_len_f64(&mut ws.c_lnl, n_chunks);
+                let p_half = &mut ws.p1[..p_len];
+                model.transition_matrices(t_half, p_half);
+                let ta = tree.is_tip(te.u);
+                let tb = tree.is_tip(te.v);
+                let tbl_half: &[f64] = if ta || tb {
+                    WorkerScratch::ensure_len_f64(&mut ws.tbl1, tbl_len);
+                    model.build_tip_table(p_half, &mut ws.tbl1[..tbl_len]);
+                    &ws.tbl1[..tbl_len]
+                } else {
+                    dummy_f64
+                };
+                let (tip_a, clv_a, sc_a) = if ta {
+                    (aln.tip_seqs[te.u].as_slice(), dummy_f64, dummy_i32)
+                } else {
+                    let sl = tree.clv_slot(te.u, te.v);
+                    (dummy_u8, clvs[sl].as_slice(), scales[sl].as_slice())
+                };
+                let (tip_b, clv_b, sc_b) = if tb {
+                    (aln.tip_seqs[te.v].as_slice(), dummy_f64, dummy_i32)
+                } else {
+                    let sl = tree.clv_slot(te.v, te.u);
+                    (dummy_u8, clvs[sl].as_slice(), scales[sl].as_slice())
+                };
+                let c_lnl = &mut ws.c_lnl[..n_chunks];
+                simd::spr_screen(
+                    simd_lvl,
+                    s,
+                    r,
+                    0,
+                    n_pat,
+                    stride,
+                    ta,
+                    tip_a,
+                    clv_a,
+                    sc_a,
+                    tb,
+                    tip_b,
+                    clv_b,
+                    sc_b,
+                    p_half,
+                    tbl_half,
+                    qs_buf,
+                    qs_sc,
+                    weights,
+                    invar_pi,
+                    pinv,
+                    c_lnl,
+                );
+                let mut sum = 0.0;
+                for c in 0..n_chunks {
+                    sum += c_lnl[c];
+                }
+                sum
+            });
             unsafe {
                 *(res_ptr as *mut (usize, f64)).add(ci) = (teid, total);
             }
