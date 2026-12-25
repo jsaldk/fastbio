@@ -248,12 +248,12 @@ fn run_single_file(cli: &Cli, path_str: &str) -> io::Result<()> {
     if path_str == "-" {
         let stdin = io::stdin();
         if cli.test {
-            return gzip::decompress_stream_single(stdin.lock(), io::sink());
+            return gzip::decompress_stream_auto(stdin, io::sink(), dec_cfg);
         }
         let stdout = io::stdout();
         let out = stdout.lock();
         return if cli.decompress {
-            gzip::decompress_stream_single(stdin.lock(), out)
+            gzip::decompress_stream_auto(stdin, out, dec_cfg)
         } else {
             gzip::compress_stream(stdin, out, comp_cfg)
         };

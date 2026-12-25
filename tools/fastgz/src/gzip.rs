@@ -2,7 +2,7 @@ use crossbeam_channel as chan;
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
 pub const DEFAULT_BLOCK_SIZE: usize = 1 << 20; // 1 MiB uncompressed per member
@@ -14,6 +14,7 @@ const GZIP_TRAILER_LEN: usize = 8;
 const BGZF_MAX_MEMBER_SIZE: usize = 65_536;
 const PARALLEL_MMAP_READ_LIMIT: u64 = 512 * 1024 * 1024; // 512 MiB
 const MIN_PARALLEL_SCAN_SIZE: usize = 128 * 1024; // 128 KiB
+const MAX_SPECULATIVE_MEMBER_OUT: usize = 16 * 1024 * 1024; // 16 MiB cap before streaming fallback
 
 /// Standard 28-byte BGZF empty EOF marker block (RFC 1952 + SAM/BAM spec).
 pub const BGZF_EOF_BLOCK: [u8; 28] = [
@@ -221,35 +222,22 @@ fn deflate_raw_into(compressor: &mut Compress, input: &[u8], out: &mut Vec<u8>) 
 }
 
 fn read_chunk(reader: &mut impl Read, buf: &mut Vec<u8>, target: usize) -> io::Result<usize> {
-    buf.clear();
-    if buf.capacity() < target {
-        buf.reserve(target - buf.capacity());
+    if buf.len() < target {
+        buf.resize(target, 0);
     }
     let mut total = 0;
     while total < target {
-        let spare = buf.spare_capacity_mut();
-        let n = (target - total).min(spare.len());
-        // Safety: we only pass initialized slice via read into a temporary resized region.
-        let prev = buf.len();
-        buf.resize(prev + n, 0);
-        match reader.read(&mut buf[prev..prev + n]) {
-            Ok(0) => {
-                buf.truncate(prev);
-                break;
-            }
-            Ok(got) => {
-                buf.truncate(prev + got);
-                total += got;
-            }
-            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {
-                buf.truncate(prev);
-            }
+        match reader.read(&mut buf[total..target]) {
+            Ok(0) => break,
+            Ok(got) => total += got,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => {
-                buf.truncate(prev);
+                buf.truncate(total);
                 return Err(e);
             }
         }
     }
+    buf.truncate(total);
     Ok(total)
 }
 
@@ -296,6 +284,7 @@ pub fn compress_stream<R: Read + Send, W: Write>(
     let pool_size = threads * 2 + 2;
     let (in_free_tx, in_free_rx) = chan::bounded::<Vec<u8>>(pool_size);
     let (out_free_tx, out_free_rx) = chan::bounded::<Vec<u8>>(pool_size);
+    let (slot_tx, slot_rx) = chan::bounded::<()>(pool_size);
     let (work_tx, work_rx) = chan::bounded::<(u64, Vec<u8>)>(threads * 2);
     let (res_tx, res_rx) = chan::bounded::<io::Result<(u64, Vec<u8>)>>(threads * 2);
 
@@ -304,8 +293,10 @@ pub fn compress_stream<R: Read + Send, W: Write>(
         let _ = out_free_tx.send(Vec::with_capacity(
             block_size + BGZF_HEADER_LEN + GZIP_TRAILER_LEN + 64,
         ));
+        let _ = slot_tx.send(());
     }
 
+    let cancelled = AtomicBool::new(false);
     let mut read_err: Option<io::Error> = None;
     let mut write_err: Option<io::Error> = None;
     let mut wrote_any = false;
@@ -316,9 +307,14 @@ pub fn compress_stream<R: Read + Send, W: Write>(
             let res_tx = res_tx.clone();
             let in_free_tx = in_free_tx.clone();
             let out_free_rx = out_free_rx.clone();
+            let cancelled = &cancelled;
             s.spawn(move || {
                 let mut compressor = Compress::new(Compression::new(cfg.level), false);
                 while let Ok((seq, in_buf)) = work_rx.recv() {
+                    if cancelled.load(Ordering::Acquire) {
+                        let _ = in_free_tx.try_send(in_buf);
+                        break;
+                    }
                     let mut out_buf = out_free_rx.try_recv().unwrap_or_else(|_| {
                         Vec::with_capacity(block_size + BGZF_HEADER_LEN + GZIP_TRAILER_LEN + 64)
                     });
@@ -331,11 +327,14 @@ pub fn compress_stream<R: Read + Send, W: Write>(
                     let _ = in_free_tx.try_send(in_buf);
                     match res {
                         Ok(()) => {
-                            if res_tx.send(Ok((seq, out_buf))).is_err() {
+                            if cancelled.load(Ordering::Acquire)
+                                || res_tx.send(Ok((seq, out_buf))).is_err()
+                            {
                                 break;
                             }
                         }
                         Err(e) => {
+                            cancelled.store(true, Ordering::Release);
                             let _ = res_tx.send(Err(e));
                             break;
                         }
@@ -348,18 +347,25 @@ pub fn compress_stream<R: Read + Send, W: Write>(
         drop(in_free_tx);
         drop(out_free_rx);
 
-        // Reader thread
+        // Reader thread: gated by slot_rx so pending + in-flight chunks <= pool_size.
+        let cancelled_r = &cancelled;
         let reader_handle = s.spawn(move || -> io::Result<u64> {
             let mut seq = 0u64;
             loop {
+                if cancelled_r.load(Ordering::Acquire) || slot_rx.recv().is_err() {
+                    break;
+                }
+                if cancelled_r.load(Ordering::Acquire) {
+                    break;
+                }
                 let mut in_buf = in_free_rx
-                    .recv()
+                    .try_recv()
                     .unwrap_or_else(|_| Vec::with_capacity(block_size));
                 let n = read_chunk(&mut reader, &mut in_buf, block_size)?;
                 if n == 0 {
                     break;
                 }
-                if work_tx.send((seq, in_buf)).is_err() {
+                if cancelled_r.load(Ordering::Acquire) || work_tx.send((seq, in_buf)).is_err() {
                     break;
                 }
                 seq += 1;
@@ -368,7 +374,7 @@ pub fn compress_stream<R: Read + Send, W: Write>(
             Ok(seq)
         });
 
-        // Writer loop on current thread
+        // Writer loop on current thread: releases a slot only after bytes are written.
         let mut next_seq = 0u64;
         let mut pending: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
         while let Ok(msg) = res_rx.recv() {
@@ -378,10 +384,12 @@ pub fn compress_stream<R: Read + Send, W: Write>(
                     while let Some(buf) = pending.remove(&next_seq) {
                         wrote_any = true;
                         if let Err(e) = bw.write_all(&buf) {
+                            cancelled.store(true, Ordering::Release);
                             write_err = Some(e);
                             break;
                         }
                         let _ = out_free_tx.try_send(buf);
+                        let _ = slot_tx.try_send(());
                         next_seq += 1;
                     }
                     if write_err.is_some() {
@@ -389,11 +397,14 @@ pub fn compress_stream<R: Read + Send, W: Write>(
                     }
                 }
                 Err(e) => {
+                    cancelled.store(true, Ordering::Release);
                     write_err = Some(e);
                     break;
                 }
             }
         }
+        cancelled.store(true, Ordering::Release);
+        drop(slot_tx);
         drop(out_free_tx);
         drop(res_rx);
 
@@ -420,10 +431,12 @@ pub fn compress_stream<R: Read + Send, W: Write>(
 
 /// Inflate a single RFC 1952 gzip member from the start of `data` into `out` (appended).
 /// Verifies CRC-32 and ISIZE trailer. Returns total bytes consumed from `data`.
+/// `max_out` bounds per-member output growth (used by speculative parallel decoding).
 fn inflate_member_into(
     decompress: &mut Decompress,
     data: &[u8],
     out: &mut Vec<u8>,
+    max_out: Option<usize>,
 ) -> io::Result<usize> {
     let hdr = parse_gzip_header(data)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid gzip header"))?;
@@ -431,17 +444,35 @@ fn inflate_member_into(
     decompress.reset(false);
 
     let out_start = out.len();
-    let est = data.len().saturating_mul(4).max(65_536);
-    if out.capacity() - out.len() < est {
-        out.reserve(est);
+    // T9: cap initial reservation instead of multiplying entire remaining file by 4.
+    let init_cap = if hdr.bsize.is_some() {
+        BGZF_MAX_BLOCK_SIZE
+    } else {
+        data.len().saturating_mul(2).clamp(65_536, DEFAULT_BLOCK_SIZE)
+    };
+    if out.capacity() - out.len() < init_cap {
+        out.reserve(init_cap);
     }
 
     let mut in_pos = 0usize;
     loop {
+        if let Some(limit) = max_out {
+            if out.len() - out_start > limit {
+                return Err(io::Error::other("member exceeds speculative output cap"));
+            }
+        }
         let before_in = decompress.total_in();
         let before_out = decompress.total_out();
         if out.len() == out.capacity() {
-            out.reserve((out.capacity()).max(65_536));
+            let grow = (out.capacity() - out_start).clamp(65_536, 4 * 1024 * 1024);
+            let grow = match max_out {
+                Some(limit) => grow.min(limit.saturating_add(65_536).saturating_sub(out.len() - out_start)),
+                None => grow,
+            };
+            if grow == 0 {
+                return Err(io::Error::other("member exceeds speculative output cap"));
+            }
+            out.reserve(grow);
         }
         let status = decompress
             .decompress_vec(&payload[in_pos..], out, FlushDecompress::None)
@@ -459,7 +490,8 @@ fn inflate_member_into(
                             "truncated gzip stream",
                         ));
                     }
-                    out.reserve(out.capacity().max(65_536));
+                    let grow = (out.capacity() - out_start).clamp(65_536, 4 * 1024 * 1024);
+                    out.reserve(grow);
                 }
             }
             Status::BufError => {
@@ -470,7 +502,8 @@ fn inflate_member_into(
                     ));
                 }
                 if produced == 0 {
-                    out.reserve(out.capacity().max(65_536));
+                    let grow = (out.capacity() - out_start).clamp(65_536, 4 * 1024 * 1024);
+                    out.reserve(grow);
                 }
             }
         }
@@ -789,7 +822,12 @@ fn decompress_bgzf_parallel<W: Write>(
                         .try_recv()
                         .unwrap_or_else(|_| Vec::with_capacity(BGZF_MAX_BLOCK_SIZE));
                     out_buf.clear();
-                    let res = inflate_member_into(&mut decompress, &data[start..end], &mut out_buf)
+                    let res = inflate_member_into(
+                        &mut decompress,
+                        &data[start..end],
+                        &mut out_buf,
+                        Some(BGZF_MAX_MEMBER_SIZE),
+                    )
                         .and_then(|consumed| {
                             if consumed != end - start {
                                 Err(io::Error::new(
@@ -906,9 +944,13 @@ fn decompress_multimember_parallel<W: Write>(
                         .try_recv()
                         .unwrap_or_else(|_| Vec::with_capacity(DEFAULT_BLOCK_SIZE));
                     out_buf.clear();
-                    // Only attempt speculative inflate up to end of buffer; false positives fail fast.
-                    let outcome = match inflate_member_into(&mut decompress, &data[pos..], &mut out_buf)
-                    {
+                    // T9: cap per-member speculative inflate; oversized members fall back to streaming.
+                    let outcome = match inflate_member_into(
+                        &mut decompress,
+                        &data[pos..],
+                        &mut out_buf,
+                        Some(MAX_SPECULATIVE_MEMBER_OUT),
+                    ) {
                         Ok(consumed) => Some((consumed, out_buf)),
                         Err(_) => {
                             out_buf.clear();
@@ -952,6 +994,7 @@ fn decompress_multimember_parallel<W: Write>(
                             &mut fallback_dec,
                             &data[expected_pos..],
                             &mut fallback_buf,
+                            None,
                         ) {
                             Ok(consumed) => {
                                 if let Err(e) = bw.write_all(&fallback_buf) {
@@ -988,24 +1031,13 @@ fn decompress_multimember_parallel<W: Write>(
                         let _ = out_free_tx.try_send(buf);
                     }
                     None => {
-                        // Should not happen on a valid member at expected_pos.
-                        fallback_buf.clear();
-                        match inflate_member_into(
-                            &mut fallback_dec,
-                            &data[expected_pos..],
-                            &mut fallback_buf,
-                        ) {
-                            Ok(consumed) => {
-                                if let Err(e) = bw.write_all(&fallback_buf) {
-                                    write_err = Some(e);
-                                    break;
-                                }
-                                expected_pos += consumed;
-                            }
-                            Err(e) => {
-                                write_err = Some(e);
-                                break;
-                            }
+                        // Oversized member (> MAX_SPECULATIVE_MEMBER_OUT) or missed boundary:
+                        // stream directly from expected_pos with bounded memory.
+                        if let Err(e) =
+                            decompress_single_member_streaming(data, &mut expected_pos, &mut bw, &mut fallback_dec)
+                        {
+                            write_err = Some(e);
+                            break;
                         }
                     }
                 }
@@ -1020,23 +1052,11 @@ fn decompress_multimember_parallel<W: Write>(
 
         if write_err.is_none() {
             while expected_pos < data.len() {
-                fallback_buf.clear();
-                match inflate_member_into(
-                    &mut fallback_dec,
-                    &data[expected_pos..],
-                    &mut fallback_buf,
-                ) {
-                    Ok(consumed) => {
-                        if let Err(e) = bw.write_all(&fallback_buf) {
-                            write_err = Some(e);
-                            break;
-                        }
-                        expected_pos += consumed;
-                    }
-                    Err(e) => {
-                        write_err = Some(e);
-                        break;
-                    }
+                if let Err(e) =
+                    decompress_single_member_streaming(data, &mut expected_pos, &mut bw, &mut fallback_dec)
+                {
+                    write_err = Some(e);
+                    break;
                 }
             }
         }
@@ -1044,6 +1064,342 @@ fn decompress_multimember_parallel<W: Write>(
 
     if let Some(e) = write_err {
         return Err(e);
+    }
+    bw.flush()
+}
+
+/// Stream a single RFC 1952 gzip member from `data[*pos..]` with bounded 256 KiB output buffer.
+fn decompress_single_member_streaming<W: Write>(
+    data: &[u8],
+    pos: &mut usize,
+    writer: &mut W,
+    decompress: &mut Decompress,
+) -> io::Result<()> {
+    let slice = &data[*pos..];
+    let hdr = parse_gzip_header(slice)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid gzip header"))?;
+    let payload = &slice[hdr.payload_offset..];
+    decompress.reset(false);
+    let mut out_buf = [0u8; IO_BUF_SIZE];
+    let mut hasher = crc32fast::Hasher::new();
+    let mut isize_acc: u32 = 0;
+    let mut in_pos = 0usize;
+
+    loop {
+        let before_in = decompress.total_in();
+        let before_out = decompress.total_out();
+        let status = decompress
+            .decompress(&payload[in_pos..], &mut out_buf, FlushDecompress::None)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let consumed = (decompress.total_in() - before_in) as usize;
+        let produced = (decompress.total_out() - before_out) as usize;
+        in_pos += consumed;
+        if produced > 0 {
+            let chunk = &out_buf[..produced];
+            hasher.update(chunk);
+            isize_acc = isize_acc.wrapping_add(produced as u32);
+            writer.write_all(chunk)?;
+        }
+        match status {
+            Status::StreamEnd => break,
+            Status::Ok | Status::BufError => {
+                if consumed == 0 && produced == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated gzip stream",
+                    ));
+                }
+            }
+        }
+    }
+
+    let trailer_pos = hdr.payload_offset + in_pos;
+    if trailer_pos + GZIP_TRAILER_LEN > slice.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated gzip trailer",
+        ));
+    }
+    let expected_crc = u32::from_le_bytes([
+        slice[trailer_pos],
+        slice[trailer_pos + 1],
+        slice[trailer_pos + 2],
+        slice[trailer_pos + 3],
+    ]);
+    let expected_isize = u32::from_le_bytes([
+        slice[trailer_pos + 4],
+        slice[trailer_pos + 5],
+        slice[trailer_pos + 6],
+        slice[trailer_pos + 7],
+    ]);
+    if hasher.finalize() != expected_crc || isize_acc != expected_isize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "gzip CRC-32 or ISIZE mismatch",
+        ));
+    }
+    *pos += trailer_pos + GZIP_TRAILER_LEN;
+    Ok(())
+}
+
+/// Read an exact BGZF header (if present) and return `(bsize, header_bytes)`.
+/// If the stream is valid EOF before any bytes, returns `Ok(None)`.
+/// If bytes are not a valid BGZF BC-header, returns `Ok(Some((None, prefix)))` so caller can fall back.
+fn try_read_bgzf_block(
+    r: &mut impl Read,
+    buf: &mut Vec<u8>,
+) -> io::Result<Option<(bool, usize)>> {
+    let mut hdr = [0u8; GZIP_HEADER_LEN];
+    if !read_exact_or_eof(r, &mut hdr)? {
+        return Ok(None);
+    }
+    buf.clear();
+    buf.extend_from_slice(&hdr);
+    if hdr[0] != 0x1f || hdr[1] != 0x8b || hdr[2] != 0x08 || (hdr[3] & 0xe0) != 0 {
+        return Ok(Some((false, buf.len())));
+    }
+    if (hdr[3] & 0x04) == 0 {
+        // No FEXTRA -> ordinary gzip stream.
+        return Ok(Some((false, buf.len())));
+    }
+    // Peek FEXTRA header: need XLEN (2) + SI1/SI2/SLEN/BSIZE-1 (6) for standard 18-byte BGZF.
+    let mut extra_hdr = [0u8; 8];
+    let got = read_up_to(r, &mut extra_hdr)?;
+    buf.extend_from_slice(&extra_hdr[..got]);
+    if got < 8 {
+        return Ok(Some((false, buf.len())));
+    }
+    let xlen = u16::from_le_bytes([extra_hdr[0], extra_hdr[1]]);
+    if xlen != 6 || extra_hdr[2] != b'B' || extra_hdr[3] != b'C' || extra_hdr[4] != 2 || extra_hdr[5] != 0 {
+        return Ok(Some((false, buf.len())));
+    }
+    let bsize = (u16::from_le_bytes([extra_hdr[6], extra_hdr[7]]) as usize) + 1;
+    if !(BGZF_HEADER_LEN + GZIP_TRAILER_LEN..=BGZF_MAX_MEMBER_SIZE).contains(&bsize) {
+        return Ok(Some((false, buf.len())));
+    }
+    let rem = bsize - BGZF_HEADER_LEN;
+    let start = buf.len();
+    buf.resize(start + rem, 0);
+    if let Err(e) = r.read_exact(&mut buf[start..start + rem]) {
+        buf.truncate(start);
+        return Err(e);
+    }
+    Ok(Some((true, bsize)))
+}
+
+fn read_up_to(r: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match r.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+/// T10: Bounded parallel BGZF streaming decoder for pipes and files >512 MiB.
+/// Handles concatenated BGZF streams (multiple EOF marker blocks), ordered writes,
+/// strict backpressure, immediate error propagation, and clean fallback for non-BGZF gzip.
+pub fn decompress_stream_auto<R: Read + Send, W: Write>(
+    reader: R,
+    writer: W,
+    cfg: DecompressConfig,
+) -> io::Result<()> {
+    let threads = cfg.threads.max(1);
+    if threads == 1 {
+        return decompress_stream_single(reader, writer);
+    }
+
+    let mut br = BufReader::with_capacity(IO_BUF_SIZE, reader);
+    let mut first_buf = Vec::with_capacity(BGZF_MAX_MEMBER_SIZE);
+    match try_read_bgzf_block(&mut br, &mut first_buf)? {
+        None => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "empty gzip input",
+            ));
+        }
+        Some((false, _)) => {
+            // Not BGZF: seamlessly chain the prefix bytes into single-stream inflate.
+            let chained = io::Cursor::new(first_buf).chain(br);
+            return decompress_stream_single(chained, writer);
+        }
+        Some((true, _)) => {}
+    }
+
+    let mut bw = BufWriter::with_capacity(IO_BUF_SIZE, writer);
+    let pool_size = threads * 2 + 2;
+    let (in_free_tx, in_free_rx) = chan::bounded::<Vec<u8>>(pool_size);
+    let (out_free_tx, out_free_rx) = chan::bounded::<Vec<u8>>(pool_size);
+    let (slot_tx, slot_rx) = chan::bounded::<()>(pool_size);
+    let (work_tx, work_rx) = chan::bounded::<(u64, Vec<u8>)>(threads * 2);
+    let (res_tx, res_rx) = chan::bounded::<io::Result<(u64, Vec<u8>)>>(threads * 2);
+
+    for _ in 0..pool_size {
+        let _ = in_free_tx.send(Vec::with_capacity(BGZF_MAX_MEMBER_SIZE));
+        let _ = out_free_tx.send(Vec::with_capacity(BGZF_MAX_BLOCK_SIZE));
+        let _ = slot_tx.send(());
+    }
+
+    // Consume one slot for block 0 already read.
+    let _ = slot_rx.recv();
+    let cancelled = AtomicBool::new(false);
+    let mut read_err: Option<io::Error> = None;
+    let mut write_err: Option<io::Error> = None;
+    let mut fallback_prefix: Option<(u64, Vec<u8>)> = None;
+
+    thread::scope(|s| {
+        for _ in 0..threads {
+            let work_rx = work_rx.clone();
+            let res_tx = res_tx.clone();
+            let in_free_tx = in_free_tx.clone();
+            let out_free_rx = out_free_rx.clone();
+            let cancelled = &cancelled;
+            s.spawn(move || {
+                let mut decompress = Decompress::new(false);
+                while let Ok((seq, in_buf)) = work_rx.recv() {
+                    if cancelled.load(Ordering::Acquire) {
+                        let _ = in_free_tx.try_send(in_buf);
+                        break;
+                    }
+                    let mut out_buf = out_free_rx
+                        .try_recv()
+                        .unwrap_or_else(|_| Vec::with_capacity(BGZF_MAX_BLOCK_SIZE));
+                    out_buf.clear();
+                    let block_len = in_buf.len();
+                    let res = inflate_member_into(
+                        &mut decompress,
+                        &in_buf,
+                        &mut out_buf,
+                        Some(BGZF_MAX_MEMBER_SIZE),
+                    )
+                    .and_then(|consumed| {
+                        if consumed != block_len {
+                            Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "BGZF member length mismatch",
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    });
+                    let _ = in_free_tx.try_send(in_buf);
+                    match res {
+                        Ok(()) => {
+                            if cancelled.load(Ordering::Acquire)
+                                || res_tx.send(Ok((seq, out_buf))).is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            cancelled.store(true, Ordering::Release);
+                            let _ = res_tx.send(Err(e));
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+        drop(work_rx);
+        drop(res_tx);
+        drop(in_free_tx);
+        drop(out_free_rx);
+
+        // Dispatch block 0 first, then stream subsequent blocks.
+        let cancelled_r = &cancelled;
+        let reader_handle = s.spawn(move || -> io::Result<Option<(u64, Vec<u8>)>> {
+            if work_tx.send((0, first_buf)).is_err() {
+                return Ok(None);
+            }
+            let mut seq = 1u64;
+            loop {
+                if cancelled_r.load(Ordering::Acquire) || slot_rx.recv().is_err() {
+                    break;
+                }
+                if cancelled_r.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut in_buf = in_free_rx
+                    .try_recv()
+                    .unwrap_or_else(|_| Vec::with_capacity(BGZF_MAX_MEMBER_SIZE));
+                match try_read_bgzf_block(&mut br, &mut in_buf)? {
+                    None => break,
+                    Some((false, _)) => {
+                        // Mid-stream non-BGZF concatenated member: drain workers then stream tail.
+                        drop(work_tx);
+                        return Ok(Some((seq, in_buf)));
+                    }
+                    Some((true, _)) => {
+                        if cancelled_r.load(Ordering::Acquire)
+                            || work_tx.send((seq, in_buf)).is_err()
+                        {
+                            break;
+                        }
+                        seq += 1;
+                    }
+                }
+            }
+            drop(work_tx);
+            Ok(None)
+        });
+
+        let mut next_seq = 0u64;
+        let mut pending: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+        while let Ok(msg) = res_rx.recv() {
+            match msg {
+                Ok((seq, out_buf)) => {
+                    pending.insert(seq, out_buf);
+                    while let Some(buf) = pending.remove(&next_seq) {
+                        if let Err(e) = bw.write_all(&buf) {
+                            cancelled.store(true, Ordering::Release);
+                            write_err = Some(e);
+                            break;
+                        }
+                        let _ = out_free_tx.try_send(buf);
+                        let _ = slot_tx.try_send(());
+                        next_seq += 1;
+                    }
+                    if write_err.is_some() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    cancelled.store(true, Ordering::Release);
+                    write_err = Some(e);
+                    break;
+                }
+            }
+        }
+        cancelled.store(true, Ordering::Release);
+        drop(slot_tx);
+        drop(out_free_tx);
+        drop(res_rx);
+
+        match reader_handle.join() {
+            Ok(Ok(tail)) => fallback_prefix = tail,
+            Ok(Err(e)) => read_err = Some(e),
+            Err(_) => read_err = Some(io::Error::other("BGZF reader thread panicked")),
+        }
+    });
+
+    if let Some(e) = write_err {
+        return Err(e);
+    }
+    if let Some(e) = read_err {
+        return Err(e);
+    }
+    if let Some((_tail_seq, prefix)) = fallback_prefix {
+        // Rare mixed BGZF + ordinary gzip tail: return explicit error if we don't hold the reader.
+        if !prefix.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "non-BGZF member encountered mid-stream in parallel BGZF mode; retry with -p 1",
+            ));
+        }
     }
     bw.flush()
 }
@@ -1058,6 +1414,8 @@ pub fn decompress_file<W: Write>(
         let mut data = Vec::with_capacity(meta.len() as usize);
         file.read_to_end(&mut data)?;
         decompress_bytes(&data, writer, cfg)
+    } else if cfg.threads > 1 {
+        decompress_stream_auto(file, writer, cfg)
     } else {
         decompress_stream_single(file, writer)
     }
@@ -1243,5 +1601,158 @@ mod tests {
         let mut dec2 = Vec::new();
         decompress_bytes(&gz, &mut dec2, DecompressConfig { threads: 8 }).unwrap();
         assert_eq!(dec2, raw);
+    }
+
+    struct FragmentedReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        max_frag: usize,
+    }
+    impl<'a> Read for FragmentedReader<'a> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let rem = self.data.len() - self.pos;
+            if rem == 0 {
+                return Ok(0);
+            }
+            let take = rem.min(buf.len()).min(self.max_frag);
+            buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+            self.pos += take;
+            Ok(take)
+        }
+    }
+
+    #[test]
+    fn t5_read_chunk_fragmented_and_partial_eof() {
+        let data: Vec<u8> = (0..(1024 * 1024 + 333)).map(|i| (i * 31) as u8).collect();
+        let mut r = FragmentedReader {
+            data: &data,
+            pos: 0,
+            max_frag: 128,
+        };
+        let mut buf = Vec::new();
+        let mut out = Vec::new();
+        loop {
+            let n = read_chunk(&mut r, &mut buf, 256 * 1024).unwrap();
+            if n == 0 {
+                break;
+            }
+            assert_eq!(buf.len(), n);
+            out.extend_from_slice(&buf);
+        }
+        assert_eq!(out, data);
+    }
+
+    struct FailAfterOneWrite(usize);
+    impl Write for FailAfterOneWrite {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.0 == 0 {
+                self.0 = 1;
+                Ok(buf.len().min(64))
+            } else {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed stdout"))
+            }
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn t6_broken_pipe_exits_cleanly() {
+        let raw = sample_fastq(20_000);
+        let res = compress_stream(
+            io::Cursor::new(&raw),
+            FailAfterOneWrite(0),
+            CompressConfig {
+                level: 6,
+                threads: 4,
+                block_size: 64 * 1024,
+                bgzf: false,
+            },
+        );
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn t9_oversized_member_and_false_positive_magic() {
+        // Member 1: payload contains false-positive gzip magic bytes (1f 8b 08 00 ...).
+        let mut m1 = sample_fastq(1_000);
+        m1.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 0xff]);
+        m1.extend_from_slice(&sample_fastq(1_000));
+        // Member 2: > 16 MiB uncompressed (exceeds MAX_SPECULATIVE_MEMBER_OUT) -> streaming fallback.
+        let m2 = vec![b'A'; 18 * 1024 * 1024];
+
+        let mut gz = Vec::new();
+        let mut c = Compress::new(Compression::new(1), false);
+        compress_gzip_member(&mut c, 1, &m1, &mut gz).unwrap();
+        compress_gzip_member(&mut c, 1, &m2, &mut gz).unwrap();
+
+        let mut dec = Vec::new();
+        decompress_bytes(&gz, &mut dec, DecompressConfig { threads: 4 }).unwrap();
+        assert_eq!(dec.len(), m1.len() + m2.len());
+        assert_eq!(&dec[..m1.len()], &m1[..]);
+        assert_eq!(&dec[m1.len()..], &m2[..]);
+    }
+
+    #[test]
+    fn t10_bgzf_streaming_concat_and_non_bgzf_fallback() {
+        let a = sample_fastq(2_000);
+        let b = sample_fastq(1_500);
+        let mut concat_bgzf = Vec::new();
+        compress_stream(
+            io::Cursor::new(&a),
+            &mut concat_bgzf,
+            CompressConfig {
+                level: 6,
+                threads: 4,
+                block_size: BGZF_MAX_BLOCK_SIZE,
+                bgzf: true,
+            },
+        )
+        .unwrap();
+        compress_stream(
+            io::Cursor::new(&b),
+            &mut concat_bgzf,
+            CompressConfig {
+                level: 6,
+                threads: 4,
+                block_size: BGZF_MAX_BLOCK_SIZE,
+                bgzf: true,
+            },
+        )
+        .unwrap();
+
+        let mut dec_bgzf = Vec::new();
+        decompress_stream_auto(
+            io::Cursor::new(&concat_bgzf),
+            &mut dec_bgzf,
+            DecompressConfig { threads: 4 },
+        )
+        .unwrap();
+        assert_eq!(dec_bgzf.len(), a.len() + b.len());
+        assert_eq!(&dec_bgzf[..a.len()], &a[..]);
+        assert_eq!(&dec_bgzf[a.len()..], &b[..]);
+
+        // Ordinary gzip fallback through decompress_stream_auto.
+        let mut plain_gz = Vec::new();
+        compress_stream(
+            io::Cursor::new(&a),
+            &mut plain_gz,
+            CompressConfig {
+                level: 6,
+                threads: 2,
+                block_size: 128 * 1024,
+                bgzf: false,
+            },
+        )
+        .unwrap();
+        let mut dec_gz = Vec::new();
+        decompress_stream_auto(
+            io::Cursor::new(&plain_gz),
+            &mut dec_gz,
+            DecompressConfig { threads: 4 },
+        )
+        .unwrap();
+        assert_eq!(dec_gz, a);
     }
 }
