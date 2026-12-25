@@ -1,0 +1,24 @@
+[package]
+name = "fastgz"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Parallel RFC 1952 gzip and BGZF compressor/decompressor built on pure-Rust zlib-rs"
+
+[[bin]]
+name = "fastgz"
+path = "src/main.rs"
+
+[dependencies]
+crossbeam-channel = "0.5.15"
+crc32fast = "1.5.6"
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+memchr = "2.8.4"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = true
