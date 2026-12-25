@@ -9,7 +9,10 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use components::{parse_qualified_set, qualification_signature, resolve_components, DeviceRequest};
+use components::{
+    parse_qualified_set, plan_thread_budget, qualification_signature, resolve_components,
+    DeviceRequest,
+};
 use manifest::{json_escape, validate_manifest_file, PipelineKind};
 use smoke::run_smoke;
 
@@ -34,6 +37,8 @@ OPTIONS:
   --allow-fastbio <LIST>  Comma-separated qualified components (prodigal,hmmer,diamond,fastani,mash|all|none)
   --bin-dir <DIR>         Directory containing FastBio binaries to inspect
   --device <cpu|gpu|auto> Compute device request (default: cpu; pure-CPU build falls back safely)
+  --threads <N>           Total CPU thread budget cap (default: min(24, host, SLURM, cgroup))
+  --jobs <N>              Concurrent job slots sharing the thread budget (default: 1)
   --checkpoint-dir <DIR>  Optional directory to test atomic checkpoint/resume persistence in smoke
   --json                  Emit machine-readable JSON output
   -V, --version           Print version and exit
@@ -149,6 +154,8 @@ fn cmd_inspect_components(args: &[String]) -> ExitCode {
     let mut allow_spec = "none".to_string();
     let mut bin_dir: Option<PathBuf> = None;
     let mut device = DeviceRequest::Cpu;
+    let mut requested_threads: Option<usize> = None;
+    let mut requested_jobs: Option<usize> = None;
     let mut json = false;
 
     let mut i = 0;
@@ -184,6 +191,34 @@ fn cmd_inspect_components(args: &[String]) -> ExitCode {
                     }
                 }
             }
+            "--threads" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("error: --threads requires a positive integer");
+                    return ExitCode::from(2);
+                };
+                match val.parse::<usize>() {
+                    Ok(n) if n > 0 => requested_threads = Some(n),
+                    _ => {
+                        eprintln!("error: invalid --threads '{val}' (expected positive integer)");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--jobs" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("error: --jobs requires a positive integer");
+                    return ExitCode::from(2);
+                };
+                match val.parse::<usize>() {
+                    Ok(n) if n > 0 => requested_jobs = Some(n),
+                    _ => {
+                        eprintln!("error: invalid --jobs '{val}' (expected positive integer)");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "--json" => json = true,
             other => {
                 eprintln!("error: unknown option '{other}'");
@@ -201,6 +236,7 @@ fn cmd_inspect_components(args: &[String]) -> ExitCode {
         }
     };
     let (active_device, dev_note) = device.resolve_cpu_only();
+    let budget = plan_thread_budget(requested_threads, requested_jobs);
     let rows = resolve_components(&qualified, bin_dir.as_deref());
     let sig = qualification_signature(&qualified);
 
@@ -223,14 +259,20 @@ fn cmd_inspect_components(args: &[String]) -> ExitCode {
             .map(|n| format!("\"{}\"", json_escape(n)))
             .unwrap_or_else(|| "null".to_string());
         println!(
-            "{{\"device\":\"{}\",\"device_note\":{},\"qualification_sig\":\"{}\",\"components\":[{}]}}",
+            "{{\"device\":\"{}\",\"device_note\":{},\"qualification_sig\":\"{}\",\"threads_budget\":{},\"jobs\":{},\"threads_per_job\":{},\"components\":[{}]}}",
             active_device,
             note_json,
             json_escape(&sig),
+            budget.total_threads,
+            budget.jobs,
+            budget.threads_per_job,
             items.join(",")
         );
     } else {
-        println!("device={active_device} qualification_sig={sig}");
+        println!(
+            "device={active_device} qualification_sig={sig} threads_budget={} jobs={} threads_per_job={}",
+            budget.total_threads, budget.jobs, budget.threads_per_job
+        );
         if let Some(n) = dev_note {
             println!("device_note={n}");
         }
