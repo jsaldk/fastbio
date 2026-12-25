@@ -344,6 +344,7 @@ impl CudaEngine {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn search_batch(
         &mut self,
         molecules: &[Molecule],
@@ -500,8 +501,8 @@ impl CudaEngine {
                     ro.swap(0, min_pos);
                     let r0 = ro[0] as usize;
                     let mut scores = [0.0f32; 8];
-                    for d in 1..dim {
-                        let rd = ro[d] as usize;
+                    for &rd_u8 in ro.iter().take(dim).skip(1) {
+                        let rd = rd_u8 as usize;
                         let (_, _, dmax) = prepared_lib.inter_bounds(pt, r0, rd);
                         scores[rd] = (counts[rd] as f32) * dmax;
                     }

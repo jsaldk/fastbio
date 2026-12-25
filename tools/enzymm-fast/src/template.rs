@@ -432,7 +432,7 @@ impl ModelEnsemble {
             .iter()
             .filter(|m| m.predict(rmsd, orientation))
             .count();
-        Some(votes >= (list.len() + 1) / 2)
+        Some(votes >= list.len().div_ceil(2))
     }
 }
 
@@ -881,10 +881,9 @@ fn extract_ec_tokens(s: &str, out: &mut Vec<String>) {
                         && seg.as_bytes()[0] == b'n'
                         && seg.as_bytes()[1..].iter().all(|c| c.is_ascii_digit()))
             })
+            && !out.iter().any(|x| x == p)
         {
-            if !out.iter().any(|x| x == p) {
-                out.push(p.to_string());
-            }
+            out.push(p.to_string());
         }
     }
 }
@@ -899,10 +898,9 @@ fn extract_cath_tokens(s: &str, out: &mut Vec<String>) {
             && segs[1..]
                 .iter()
                 .all(|seg| *seg == "-" || (!seg.is_empty() && seg.bytes().all(|c| c.is_ascii_digit())))
+            && !out.iter().any(|x| x == p)
         {
-            if !out.iter().any(|x| x == p) {
-                out.push(p.to_string());
-            }
+            out.push(p.to_string());
         }
     }
 }
@@ -991,7 +989,7 @@ pub fn parse_template_str(
         }
     }
 
-    if atoms.is_empty() || atoms.len() % 3 != 0 {
+    if atoms.is_empty() || !atoms.len().is_multiple_of(3) {
         bail!("Template atom count {} is not a positive multiple of 3", atoms.len());
     }
 

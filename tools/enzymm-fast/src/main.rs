@@ -177,7 +177,7 @@ fn collect_input_paths(inputs: &[PathBuf], lists: &[PathBuf]) -> Result<Vec<Path
 }
 
 fn load_pockets_map(
-    pockets_path: &PathBuf,
+    pockets_path: &std::path::Path,
     molecules: &[enzymm_fast::pdb::Molecule],
 ) -> Result<FxHashMap<String, PocketResidues>> {
     let mut map = FxHashMap::default();

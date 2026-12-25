@@ -16,7 +16,19 @@ Benchmarked on 165–825 public PDB/AlphaFold DB structures searched against all
 | **GPU** | NVIDIA H200 CU13 (165 str) | **596.0x** vs 1t · **40.8x** vs 64t | `392.49 s` (1t) / `26.81 s` (64t) -> `0.66 s` kernel | `0 -> 1.56 GiB` VRAM | `251 struct/s` (`1.70M q/s`) | `411/411` (`0.000000` A/logE/deg) |
 | **GPU** | NVIDIA A40 CU12 (165 str) | **389.3x** vs 1t · **26.7x** vs 64t | `392.49 s` (1t) / `26.81 s` (64t) -> `1.01 s` kernel | `0 -> ~1.6 GiB` VRAM | `164 struct/s` | `411/411` bit-exact |
 | **CPU** | EPYC AVX2+FMA (64t, `.ezm`) | **299.7x** vs 1t · **20.5x** vs 64t | `392.49 s` (1t) / `26.81 s` (64t) -> `1.31 s` wall | `n/r -> ~256 MB` RAM (`0.00 GiB` VRAM) | `126 struct/s` | `411/411` bit-exact |
-| **CPU** | EPYC AVX2+FMA (1t) | **23.1x** vs 1t · **1.58x** vs 64t | `392.49 s` (1t) / `26.81 s` (64t) -> `17.0 s` wall | `n/r -> ~256 MB` RAM (`0.00 GiB` VRAM) | `9.7 struct/s` | `411/411` bit-exact |
+| **CPU** | EPYC AVX2+FMA (1t, v0.1.0) | **23.1x** vs 1t · **1.58x** vs 64t | `392.49 s` (1t) / `26.81 s` (64t) -> `17.0 s` wall | `n/r -> ~256 MB` RAM (`0.00 GiB` VRAM) | `9.7 struct/s` | `411/411` bit-exact |
+
+### v0.1.0 -> v0.2.0 CPU Update (165 PDB/AFDB/mmCIF Structures, 6,778 Templates)
+
+Measured on Dual AMD EPYC 7452 (AVX2+FMA, median of 3 runs, `--device cpu`, `0` MiB VRAM, `411/411` exact match parity).
+
+| Threads | v0.1.0 Search | v0.2.0 Search | Search Speedup | v0.1.0 Wall | v0.2.0 Wall | Peak RSS (Before -> After) | Parity |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **1t** | `15.688 s` | `13.696 s` | **1.15x** | `16.63 s` | `14.67 s` | `775.5 -> 785.2 MiB` | `411/411` exact |
+| **8t** | `2.279 s` | `2.171 s` | **1.05x** | `2.59 s` | `2.50 s` | `770.0 -> 781.7 MiB` | `411/411` exact |
+| **16t** | `1.354 s` | `1.435 s` (`min 1.322 s`) | `0.94x` (noise-limited) | `1.62 s` | `1.74 s` (`min 1.61 s`) | `766.2 -> 776.5 MiB` | `411/411` exact |
+
+Key v0.2.0 changes: lock-free atomic CPU SIMD capability cache, 3-pair diagonal `(0,0)+(1,1)+(2,2)` SIMD filtering in AVX2 and unaligned AVX-512F kernels, precomputed exact FP64 upper-triangle squared-distance bounds (zero `sqrt` in inner verification), zero-allocation residue counting during structure parsing, `clear+reserve` buffer reuse in DFS, and direct unit tests verifying `scalar == avx2 == avx512`.
 
 ## Drop-In Usage
 

@@ -60,6 +60,20 @@ int enzymm_filter_triplets_indexed(
 );
 
 /* Internal ISA-specific implementations */
+int enzymm_filter_triplets_soa_scalar(
+    const float *ax, const float *ay, const float *az,
+    int32_t a_res_seq, uint16_t a_chain, int chain_mode,
+    int n,
+    const float *bx0, const float *by0, const float *bz0,
+    const float *bx1, const float *by1, const float *bz1,
+    const float *bx2, const float *by2, const float *bz2,
+    const int32_t *b_res_seq,
+    const uint16_t *b_chain,
+    const float *lo2_9,
+    const float *hi2_9,
+    uint32_t *out_idx
+);
+
 int enzymm_filter_triplets_soa_avx2(
     const float *ax, const float *ay, const float *az,
     int32_t a_res_seq, uint16_t a_chain, int chain_mode,

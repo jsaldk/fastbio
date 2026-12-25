@@ -1,11 +1,12 @@
 #include "enzymm_cpu_kernels.h"
 
+#define ENZYMM_CPU_INITED (1u << 31)
 static uint32_t g_cpu_caps = 0;
-static int g_cpu_inited = 0;
 
 uint32_t enzymm_cpu_init(void) {
-    if (g_cpu_inited) {
-        return g_cpu_caps;
+    uint32_t cur = __atomic_load_n(&g_cpu_caps, __ATOMIC_ACQUIRE);
+    if (__builtin_expect((cur & ENZYMM_CPU_INITED) != 0, 1)) {
+        return cur & ~ENZYMM_CPU_INITED;
     }
     uint32_t caps = 0;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
@@ -17,8 +18,7 @@ uint32_t enzymm_cpu_init(void) {
         caps |= ENZYMM_CPU_AVX512F;
     }
 #endif
-    g_cpu_caps = caps;
-    g_cpu_inited = 1;
+    __atomic_store_n(&g_cpu_caps, caps | ENZYMM_CPU_INITED, __ATOMIC_RELEASE);
     return caps;
 }
 
@@ -42,10 +42,18 @@ static inline int check_one(
         if (b_chain[j] == a_chain) return 0;
     }
     float dx, dy, dz, d2;
-    /* (0, 0) */
+    /* Check diagonal pairs first (more independent than intra-residue neighbors) */
     dx = ax[0] - bx0[j]; dy = ay[0] - by0[j]; dz = az[0] - bz0[j];
     d2 = dx * dx + dy * dy + dz * dz;
     if (d2 < lo2_9[0] || d2 > hi2_9[0]) return 0;
+    /* (1, 1) */
+    dx = ax[1] - bx1[j]; dy = ay[1] - by1[j]; dz = az[1] - bz1[j];
+    d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 < lo2_9[4] || d2 > hi2_9[4]) return 0;
+    /* (2, 2) */
+    dx = ax[2] - bx2[j]; dy = ay[2] - by2[j]; dz = az[2] - bz2[j];
+    d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 < lo2_9[8] || d2 > hi2_9[8]) return 0;
     /* (0, 1) */
     dx = ax[0] - bx1[j]; dy = ay[0] - by1[j]; dz = az[0] - bz1[j];
     d2 = dx * dx + dy * dy + dz * dz;
@@ -58,10 +66,6 @@ static inline int check_one(
     dx = ax[1] - bx0[j]; dy = ay[1] - by0[j]; dz = az[1] - bz0[j];
     d2 = dx * dx + dy * dy + dz * dz;
     if (d2 < lo2_9[3] || d2 > hi2_9[3]) return 0;
-    /* (1, 1) */
-    dx = ax[1] - bx1[j]; dy = ay[1] - by1[j]; dz = az[1] - bz1[j];
-    d2 = dx * dx + dy * dy + dz * dz;
-    if (d2 < lo2_9[4] || d2 > hi2_9[4]) return 0;
     /* (1, 2) */
     dx = ax[1] - bx2[j]; dy = ay[1] - by2[j]; dz = az[1] - bz2[j];
     d2 = dx * dx + dy * dy + dz * dz;
@@ -74,14 +78,10 @@ static inline int check_one(
     dx = ax[2] - bx1[j]; dy = ay[2] - by1[j]; dz = az[2] - bz1[j];
     d2 = dx * dx + dy * dy + dz * dz;
     if (d2 < lo2_9[7] || d2 > hi2_9[7]) return 0;
-    /* (2, 2) */
-    dx = ax[2] - bx2[j]; dy = ay[2] - by2[j]; dz = az[2] - bz2[j];
-    d2 = dx * dx + dy * dy + dz * dz;
-    if (d2 < lo2_9[8] || d2 > hi2_9[8]) return 0;
     return 1;
 }
 
-static int filter_soa_scalar(
+int enzymm_filter_triplets_soa_scalar(
     const float *ax, const float *ay, const float *az,
     int32_t a_res_seq, uint16_t a_chain, int chain_mode,
     int n,
@@ -118,22 +118,27 @@ int enzymm_filter_triplets_soa(
     const float *hi2_9,
     uint32_t *out_idx
 ) {
-    if (!g_cpu_inited) enzymm_cpu_init();
-    if (n >= 16 && (g_cpu_caps & ENZYMM_CPU_AVX512F)) {
+    uint32_t caps = __atomic_load_n(&g_cpu_caps, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!(caps & ENZYMM_CPU_INITED), 0)) {
+        caps = enzymm_cpu_init();
+    } else {
+        caps &= ~ENZYMM_CPU_INITED;
+    }
+    if (n >= 16 && (caps & ENZYMM_CPU_AVX512F)) {
         return enzymm_filter_triplets_soa_avx512f(
             ax, ay, az, a_res_seq, a_chain, chain_mode, n,
             bx0, by0, bz0, bx1, by1, bz1, bx2, by2, bz2,
             b_res_seq, b_chain, lo2_9, hi2_9, out_idx
         );
     }
-    if (n >= 8 && (g_cpu_caps & ENZYMM_CPU_AVX2)) {
+    if (n >= 8 && (caps & ENZYMM_CPU_AVX2)) {
         return enzymm_filter_triplets_soa_avx2(
             ax, ay, az, a_res_seq, a_chain, chain_mode, n,
             bx0, by0, bz0, bx1, by1, bz1, bx2, by2, bz2,
             b_res_seq, b_chain, lo2_9, hi2_9, out_idx
         );
     }
-    return filter_soa_scalar(
+    return enzymm_filter_triplets_soa_scalar(
         ax, ay, az, a_res_seq, a_chain, chain_mode, n,
         bx0, by0, bz0, bx1, by1, bz1, bx2, by2, bz2,
         b_res_seq, b_chain, lo2_9, hi2_9, out_idx

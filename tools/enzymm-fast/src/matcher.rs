@@ -156,6 +156,8 @@ pub struct PreparedTemplate {
     pub dir_pair_base: u32,
     /// Offset into `PreparedLibrary::lo2_upper` / `hi2_upper` / `dmax00_upper` of length `dim*(dim-1)/2` (for GPU).
     pub upper_pair_base: u32,
+    /// Offset into `PreparedLibrary::lo2_exact` / `hi2_exact` of length `(3*dim)*(3*dim-1)/2`.
+    pub exact_pair_base: u32,
     /// Compact template atom coordinates (exact FP64, only `3*dim` valid).
     pub coords: [[f64; 3]; 24],
     pub dist_weight: [f64; 24],
@@ -175,6 +177,9 @@ pub struct PreparedLibrary {
     pub lo2_upper: Vec<[f32; 9]>,
     pub hi2_upper: Vec<[f32; 9]>,
     pub dmax00_upper: Vec<f32>,
+    /// Precomputed exact FP64 upper-triangle squared-distance bounds for all `m*(m-1)/2` atom pairs.
+    pub lo2_exact: Vec<f64>,
+    pub hi2_exact: Vec<f64>,
 }
 
 /// Exact PyJess `TessAtom_match` atom name rule.
@@ -231,6 +236,8 @@ struct BuiltTplTemp {
     lo2_upper: Vec<[f32; 9]>,
     hi2_upper: Vec<[f32; 9]>,
     dmax00_upper: Vec<f32>,
+    lo2_exact: Vec<f64>,
+    hi2_exact: Vec<f64>,
 }
 
 impl PreparedLibrary {
@@ -381,6 +388,29 @@ impl PreparedLibrary {
                     }
                 }
 
+                let m_atoms = dim * 3;
+                let n_exact = m_atoms * (m_atoms - 1) / 2;
+                let mut lo2_exact = Vec::with_capacity(n_exact);
+                let mut hi2_exact = Vec::with_capacity(n_exact);
+                let dc = params.distance;
+                let mdd = params.max_dynamic_distance;
+                for i in 0..m_atoms {
+                    let ti = coords[i];
+                    let wi = dist_weight[i];
+                    for j in (i + 1)..m_atoms {
+                        let tj = coords[j];
+                        let dtx = ti[0] - tj[0];
+                        let dty = ti[1] - tj[1];
+                        let dtz = ti[2] - tj[2];
+                        let dt = (dtx * dtx + dty * dty + dtz * dtz).sqrt();
+                        let tol = (dc + wi + dist_weight[j]).min(mdd);
+                        let dlo = (dt - tol).max(0.0);
+                        let dhi = dt + tol;
+                        lo2_exact.push(dlo * dlo);
+                        hi2_exact.push(dhi * dhi);
+                    }
+                }
+
                 BuiltTplTemp {
                     pt: PreparedTemplate {
                         tpl_idx,
@@ -391,6 +421,7 @@ impl PreparedLibrary {
                         res_chain,
                         dir_pair_base: 0,
                         upper_pair_base: 0,
+                        exact_pair_base: 0,
                         coords,
                         dist_weight,
                         lo2_intra_f32,
@@ -405,18 +436,23 @@ impl PreparedLibrary {
                     lo2_upper,
                     hi2_upper,
                     dmax00_upper,
+                    lo2_exact,
+                    hi2_exact,
                 }
             })
             .collect();
 
         let total_dir: usize = built.iter().map(|b| b.lo2_dir.len()).sum();
         let total_up: usize = built.iter().map(|b| b.lo2_upper.len()).sum();
+        let total_ex: usize = built.iter().map(|b| b.lo2_exact.len()).sum();
         let mut lo2_dir = Vec::with_capacity(total_dir);
         let mut hi2_dir = Vec::with_capacity(total_dir);
         let mut dmax00_dir = Vec::with_capacity(total_dir);
         let mut lo2_upper = Vec::with_capacity(total_up);
         let mut hi2_upper = Vec::with_capacity(total_up);
         let mut dmax00_upper = Vec::with_capacity(total_up);
+        let mut lo2_exact = Vec::with_capacity(total_ex);
+        let mut hi2_exact = Vec::with_capacity(total_ex);
 
         let mut spec_map: FxHashMap<ResidueSpecKey, u16> = FxHashMap::default();
         let mut specs: Vec<ResidueSpec> = Vec::with_capacity(256);
@@ -425,12 +461,15 @@ impl PreparedLibrary {
         for mut item in built {
             item.pt.dir_pair_base = lo2_dir.len() as u32;
             item.pt.upper_pair_base = lo2_upper.len() as u32;
+            item.pt.exact_pair_base = lo2_exact.len() as u32;
             lo2_dir.extend_from_slice(&item.lo2_dir);
             hi2_dir.extend_from_slice(&item.hi2_dir);
             dmax00_dir.extend_from_slice(&item.dmax00_dir);
             lo2_upper.extend_from_slice(&item.lo2_upper);
             hi2_upper.extend_from_slice(&item.hi2_upper);
             dmax00_upper.extend_from_slice(&item.dmax00_upper);
+            lo2_exact.extend_from_slice(&item.lo2_exact);
+            hi2_exact.extend_from_slice(&item.hi2_exact);
 
             for (r, key) in item.keys.into_iter().enumerate() {
                 let lo = item.intra_lo_d[r];
@@ -475,6 +514,8 @@ impl PreparedLibrary {
             lo2_upper,
             hi2_upper,
             dmax00_upper,
+            lo2_exact,
+            hi2_exact,
         }
     }
 
@@ -785,34 +826,28 @@ fn chain_mode_for_pair(
 #[inline]
 fn verify_complete_and_score(
     mol: &Molecule,
+    lib: &PreparedLibrary,
     ptpl: &PreparedTemplate,
     placed_atoms: &[u32; 24],
     best_rmsd: &mut f64,
     best_atoms: &mut [u32; 24],
 ) {
     let m = ptpl.dim * 3;
-    let dc = ptpl.params.distance;
-    let mdd = ptpl.params.max_dynamic_distance;
+    let base = ptpl.exact_pair_base as usize;
+    let lo2 = &lib.lo2_exact[base..];
+    let hi2 = &lib.hi2_exact[base..];
 
-    // Exact FP64 pairwise distance verification across ALL M*(M-1)/2 pairs
+    // Exact FP64 pairwise squared-distance verification using precomputed bounds (zero sqrt).
+    let mut pidx = 0usize;
     for i in 0..m {
         let ai = &mol.atoms[placed_atoms[i] as usize];
-        let wi = ptpl.dist_weight[i];
-        let ti = ptpl.coords[i];
-        for j in (i + 1)..m {
-            let aj = &mol.atoms[placed_atoms[j] as usize];
-            let tj = ptpl.coords[j];
-            let dtx = ti[0] - tj[0];
-            let dty = ti[1] - tj[1];
-            let dtz = ti[2] - tj[2];
-            let dt = (dtx * dtx + dty * dty + dtz * dtz).sqrt();
-            let tol = (dc + wi + ptpl.dist_weight[j]).min(mdd);
-            let dlo = (dt - tol).max(0.0);
-            let dhi = dt + tol;
+        for &aj_idx in placed_atoms.iter().take(m).skip(i + 1) {
+            let aj = &mol.atoms[aj_idx as usize];
             let dq2 = dist2_f64(ai, aj);
-            if dq2 < dlo * dlo || dq2 > dhi * dhi {
+            if dq2 < lo2[pidx] || dq2 > hi2[pidx] {
                 return;
             }
+            pidx += 1;
         }
     }
 
@@ -857,8 +892,7 @@ pub fn search_one_template_cached(
     let r0 = order[0];
     // Order remaining residues by expected x0-window / shell cost relative to r0
     let mut scores = [0.0f32; 8];
-    for d in 1..dim {
-        let rd = order[d];
+    for &rd in order.iter().take(dim).skip(1) {
         let (_, _, dmax) = lib.inter_bounds(ptpl, r0, rd);
         scores[rd] = (counts[rd] as f32) * dmax;
     }
@@ -991,7 +1025,7 @@ pub fn search_one_template_cached(
                 placed_atoms[3 * r1] = s1.a0[i1];
                 placed_atoms[3 * r1 + 1] = s1.a1[i1];
                 placed_atoms[3 * r1 + 2] = s1.a2[i1];
-                verify_complete_and_score(mol, ptpl, &placed_atoms, &mut best_rmsd, &mut best_atoms);
+                verify_complete_and_score(mol, lib, ptpl, &placed_atoms, &mut best_rmsd, &mut best_atoms);
             }
             continue;
         }
@@ -1047,7 +1081,7 @@ fn dfs_forward_check_cached(
             placed_atoms[3 * rd] = sd.a0[idx];
             placed_atoms[3 * rd + 1] = sd.a1[idx];
             placed_atoms[3 * rd + 2] = sd.a2[idx];
-            verify_complete_and_score(mol, ptpl, placed_atoms, best_rmsd, best_atoms);
+            verify_complete_and_score(mol, lib, ptpl, placed_atoms, best_rmsd, best_atoms);
         }
         return;
     }
@@ -1073,10 +1107,11 @@ fn dfs_forward_check_cached(
             let (prev_slice, curr_slice) = scratch.depth_cands.split_at_mut(depth);
             let in_buf = &prev_slice[depth - 1][next_d];
             let out_buf = &mut curr_slice[0][next_d];
-            out_buf.resize(n_in, 0);
+            out_buf.clear();
+            out_buf.reserve(n_in);
             let sb = &cache.by_spec[ptpl.res_spec_id[rn] as usize];
             let kept = unsafe {
-                enzymm_filter_triplets_indexed(
+                let k = enzymm_filter_triplets_indexed(
                     ax.as_ptr(),
                     ay.as_ptr(),
                     az.as_ptr(),
@@ -1099,9 +1134,10 @@ fn dfs_forward_check_cached(
                     lo_9.as_ptr(),
                     hi_9.as_ptr(),
                     out_buf.as_mut_ptr(),
-                )
-            } as usize;
-            out_buf.truncate(kept);
+                ) as usize;
+                out_buf.set_len(k);
+                k
+            };
             if kept == 0 {
                 any_empty = true;
                 break;
@@ -1172,12 +1208,12 @@ pub fn evaluate_raw_hit(
 
     for (r_idx, tr) in tpl.residues.iter().enumerate() {
         let mut tq = [[0.0f64; 3]; 3];
-        for p in 0..3 {
+        for (p, tq_p) in tq.iter_mut().enumerate() {
             let a = &mol.atoms[raw.atom_indices[3 * r_idx + p] as usize];
             if a.chain_id != first_chain {
                 query_multimeric = true;
             }
-            tq[p] = sup.transform_query_to_tpl([a.x, a.y, a.z]);
+            *tq_p = sup.transform_query_to_tpl([a.x, a.y, a.z]);
         }
         let a0 = &mol.atoms[raw.atom_indices[3 * r_idx] as usize];
         matched_residues.push((
@@ -1339,7 +1375,7 @@ pub fn run_cpu_search(
             .map(|(mol, cache)| {
                 let mut all_matches: Vec<EvaluatedMatch> = Vec::new();
                 for (_sz, group) in &size_groups {
-                    let raw_hits: Vec<RawHit> = if molecules.len() < n_threads {
+                    let raw_hits: Vec<(RawHit, f64)> = if molecules.len() < n_threads {
                         group
                             .par_chunks(32)
                             .flat_map_iter(|chunk| {
@@ -1355,6 +1391,7 @@ pub fn run_cpu_search(
                                             ignore_chain,
                                             &mut sc,
                                         )
+                                        .map(|rh| (rh, pt.params.distance))
                                     })
                                     .collect::<Vec<_>>()
                             })
@@ -1372,20 +1409,14 @@ pub fn run_cpu_search(
                                     ignore_chain,
                                     &mut sc,
                                 )
+                                .map(|rh| (rh, pt.params.distance))
                             })
                             .collect()
                     };
                     let evaluated: Vec<EvaluatedMatch> = raw_hits
                         .iter()
-                        .map(|rh| {
-                            let pt = lib.templates.iter().find(|p| p.tpl_idx == rh.tpl_idx).unwrap();
-                            evaluate_raw_hit(
-                                mol,
-                                &templates[rh.tpl_idx],
-                                rh,
-                                pt.params.distance,
-                                ensemble,
-                            )
+                        .map(|(rh, dist)| {
+                            evaluate_raw_hit(mol, &templates[rh.tpl_idx], rh, *dist, ensemble)
                         })
                         .collect();
                     let finalized = finalize_molecule_matches(templates, evaluated, filter_matches);
@@ -1405,7 +1436,7 @@ pub fn run_cpu_search(
     // Always parallelize across (molecule, template_chunk) sorted by largest molecules first!
     // Prevents any single huge multimer (e.g. 50k-atom 1BXR) from straggling on 1 core at 32t/64t.
     let chunk_size = 64usize;
-    let n_chunks = (lib.templates.len() + chunk_size - 1) / chunk_size;
+    let n_chunks = lib.templates.len().div_ceil(chunk_size);
     let mut mol_order: Vec<usize> = (0..molecules.len()).collect();
     mol_order.sort_unstable_by(|&a, &b| molecules[b].atoms.len().cmp(&molecules[a].atoms.len()));
 
@@ -1448,4 +1479,178 @@ pub fn run_cpu_search(
         .into_par_iter()
         .map(|evals| finalize_molecule_matches(templates, evals, filter_matches))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    extern "C" {
+        fn enzymm_filter_triplets_soa_scalar(
+            ax: *const f32,
+            ay: *const f32,
+            az: *const f32,
+            a_res_seq: i32,
+            a_chain: u16,
+            chain_mode: i32,
+            n: i32,
+            bx0: *const f32,
+            by0: *const f32,
+            bz0: *const f32,
+            bx1: *const f32,
+            by1: *const f32,
+            bz1: *const f32,
+            bx2: *const f32,
+            by2: *const f32,
+            bz2: *const f32,
+            b_res_seq: *const i32,
+            b_chain: *const u16,
+            lo2_9: *const f32,
+            hi2_9: *const f32,
+            out_idx: *mut u32,
+        ) -> i32;
+
+        fn enzymm_filter_triplets_soa_avx2(
+            ax: *const f32,
+            ay: *const f32,
+            az: *const f32,
+            a_res_seq: i32,
+            a_chain: u16,
+            chain_mode: i32,
+            n: i32,
+            bx0: *const f32,
+            by0: *const f32,
+            bz0: *const f32,
+            bx1: *const f32,
+            by1: *const f32,
+            bz1: *const f32,
+            bx2: *const f32,
+            by2: *const f32,
+            bz2: *const f32,
+            b_res_seq: *const i32,
+            b_chain: *const u16,
+            lo2_9: *const f32,
+            hi2_9: *const f32,
+            out_idx: *mut u32,
+        ) -> i32;
+
+        fn enzymm_filter_triplets_soa_avx512f(
+            ax: *const f32,
+            ay: *const f32,
+            az: *const f32,
+            a_res_seq: i32,
+            a_chain: u16,
+            chain_mode: i32,
+            n: i32,
+            bx0: *const f32,
+            by0: *const f32,
+            bz0: *const f32,
+            bx1: *const f32,
+            by1: *const f32,
+            bz1: *const f32,
+            bx2: *const f32,
+            by2: *const f32,
+            bz2: *const f32,
+            b_res_seq: *const i32,
+            b_chain: *const u16,
+            lo2_9: *const f32,
+            hi2_9: *const f32,
+            out_idx: *mut u32,
+        ) -> i32;
+    }
+
+    #[test]
+    fn test_triplet_filter_isa_parity() {
+        let caps = cpu_caps();
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_f32 = |lo: f32, hi: f32| -> f32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
+            lo + (hi - lo) * u
+        };
+
+        let ax = [0.5f32, 1.8, -0.7];
+        let ay = [-0.2f32, 0.9, 1.4];
+        let az = [0.1f32, -0.4, 2.0];
+        let lo2_9 = [1.0f32, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let hi2_9 = [36.0f32, 36.0, 36.0, 36.0, 36.0, 36.0, 36.0, 36.0, 36.0];
+
+        let max_n = 65usize;
+        let mut bx0 = vec![0.0f32; max_n];
+        let mut by0 = vec![0.0f32; max_n];
+        let mut bz0 = vec![0.0f32; max_n];
+        let mut bx1 = vec![0.0f32; max_n];
+        let mut by1 = vec![0.0f32; max_n];
+        let mut bz1 = vec![0.0f32; max_n];
+        let mut bx2 = vec![0.0f32; max_n];
+        let mut by2 = vec![0.0f32; max_n];
+        let mut bz2 = vec![0.0f32; max_n];
+        let mut b_res = vec![0i32; max_n];
+        let mut b_ch = vec![0u16; max_n];
+
+        for i in 0..max_n {
+            bx0[i] = next_f32(-5.0, 5.0);
+            by0[i] = next_f32(-5.0, 5.0);
+            bz0[i] = next_f32(-5.0, 5.0);
+            bx1[i] = next_f32(-5.0, 5.0);
+            by1[i] = next_f32(-5.0, 5.0);
+            bz1[i] = next_f32(-5.0, 5.0);
+            bx2[i] = next_f32(-5.0, 5.0);
+            by2[i] = next_f32(-5.0, 5.0);
+            bz2[i] = next_f32(-5.0, 5.0);
+            b_res[i] = (i % 7) as i32;
+            b_ch[i] = (i % 2) as u16;
+        }
+
+        let mut out_s = vec![0u32; max_n];
+        let mut out_a2 = vec![0u32; max_n];
+        let mut out_a5 = vec![0u32; max_n];
+
+        for chain_mode in 0..3 {
+            for n in 0..=max_n {
+                let ns = unsafe {
+                    enzymm_filter_triplets_soa_scalar(
+                        ax.as_ptr(), ay.as_ptr(), az.as_ptr(),
+                        3, 1, chain_mode, n as i32,
+                        bx0.as_ptr(), by0.as_ptr(), bz0.as_ptr(),
+                        bx1.as_ptr(), by1.as_ptr(), bz1.as_ptr(),
+                        bx2.as_ptr(), by2.as_ptr(), bz2.as_ptr(),
+                        b_res.as_ptr(), b_ch.as_ptr(),
+                        lo2_9.as_ptr(), hi2_9.as_ptr(),
+                        out_s.as_mut_ptr(),
+                    ) as usize
+                };
+                if caps & ENZYMM_CPU_AVX2 != 0 {
+                    let na2 = unsafe {
+                        enzymm_filter_triplets_soa_avx2(
+                            ax.as_ptr(), ay.as_ptr(), az.as_ptr(),
+                            3, 1, chain_mode, n as i32,
+                            bx0.as_ptr(), by0.as_ptr(), bz0.as_ptr(),
+                            bx1.as_ptr(), by1.as_ptr(), bz1.as_ptr(),
+                            bx2.as_ptr(), by2.as_ptr(), bz2.as_ptr(),
+                            b_res.as_ptr(), b_ch.as_ptr(),
+                            lo2_9.as_ptr(), hi2_9.as_ptr(),
+                            out_a2.as_mut_ptr(),
+                        ) as usize
+                    };
+                    assert_eq!(&out_s[..ns], &out_a2[..na2], "avx2 mismatch cm={chain_mode} n={n}");
+                }
+                if caps & ENZYMM_CPU_AVX512F != 0 {
+                    let na5 = unsafe {
+                        enzymm_filter_triplets_soa_avx512f(
+                            ax.as_ptr(), ay.as_ptr(), az.as_ptr(),
+                            3, 1, chain_mode, n as i32,
+                            bx0.as_ptr(), by0.as_ptr(), bz0.as_ptr(),
+                            bx1.as_ptr(), by1.as_ptr(), bz1.as_ptr(),
+                            bx2.as_ptr(), by2.as_ptr(), bz2.as_ptr(),
+                            b_res.as_ptr(), b_ch.as_ptr(),
+                            lo2_9.as_ptr(), hi2_9.as_ptr(),
+                            out_a5.as_mut_ptr(),
+                        ) as usize
+                    };
+                    assert_eq!(&out_s[..ns], &out_a5[..na5], "avx512 mismatch cm={chain_mode} n={n}");
+                }
+            }
+        }
+    }
 }

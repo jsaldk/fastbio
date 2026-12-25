@@ -135,16 +135,23 @@ pub fn kabsch_rmsd_only(q: &[[f64; 3]], t: &[[f64; 3]]) -> f64 {
                 k[p][r] = 0.0;
                 k[r][p] = 0.0;
 
-                for j in 0..4 {
+                for (j, row) in k.iter_mut().enumerate() {
                     if j == p || j == r {
                         continue;
                     }
-                    let akp = k[j][p];
-                    let akq = k[j][r];
-                    k[j][p] = c * akp - s * akq;
-                    k[p][j] = k[j][p];
-                    k[j][r] = s * akp + c * akq;
-                    k[r][j] = k[j][r];
+                    let akp = row[p];
+                    let akq = row[r];
+                    row[p] = c * akp - s * akq;
+                    row[r] = s * akp + c * akq;
+                }
+                let kp_vals = [k[0][p], k[1][p], k[2][p], k[3][p]];
+                let kr_vals = [k[0][r], k[1][r], k[2][r], k[3][r]];
+                let (lo, hi) = k.split_at_mut(r);
+                for (j, (kp, kr)) in lo[p].iter_mut().zip(hi[0].iter_mut()).enumerate() {
+                    if j != p && j != r {
+                        *kp = kp_vals[j];
+                        *kr = kr_vals[j];
+                    }
                 }
             }
         }
@@ -271,9 +278,9 @@ pub fn kabsch_superpose(q: &[[f64; 3]], t: &[[f64; 3]]) -> Superposition {
 
     let mut best_col = 0usize;
     let mut lmax = k[0][0];
-    for c in 1..4 {
-        if k[c][c] > lmax {
-            lmax = k[c][c];
+    for (c, row) in k.iter().enumerate().skip(1) {
+        if row[c] > lmax {
+            lmax = row[c];
             best_col = c;
         }
     }

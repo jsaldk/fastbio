@@ -174,6 +174,10 @@ impl EnzymmEngine {
 /// C ABI entry point for Python ctypes / C callers (`libenzymm_fast.so`).
 /// Runs enzymm-fast on a list of structure paths and writes standard EnzyMM TSV to `out_tsv`.
 /// Returns number of matches written (>= 0) on success, or -1 on error.
+///
+/// # Safety
+/// `file_paths` must point to `n_files` valid, null-terminated C strings, and `out_tsv` must be a
+/// valid, null-terminated C string. If non-null, `pack_or_tpl_dir` must be a valid C string.
 #[no_mangle]
 pub unsafe extern "C" fn enzymm_fast_run_tsv(
     n_files: c_int,

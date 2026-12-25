@@ -42,6 +42,58 @@ pub fn resname_to_aa_id(res: &[u8; 3]) -> u8 {
 /// Note: in EnzyMM 0.3.1 `utils.py` line 161, `"CSS" "CSO"` is implicitly concatenated to `"CSSCSO"`,
 /// while all other 3-letter codes match directly. We check both exact parity and standard codes.
 #[inline]
+pub fn is_counted_amino_acid_raw(res: &[u8; 3]) -> bool {
+    matches!(
+        res,
+        b"ALA"
+            | b"ARG"
+            | b"ASN"
+            | b"ASP"
+            | b"CYS"
+            | b"GLN"
+            | b"GLU"
+            | b"GLY"
+            | b"HIS"
+            | b"ILE"
+            | b"LEU"
+            | b"LYS"
+            | b"MET"
+            | b"PHE"
+            | b"PRO"
+            | b"SER"
+            | b"THR"
+            | b"TRP"
+            | b"TYR"
+            | b"VAL"
+            | b"ASX"
+            | b"GLX"
+            | b"LLP"
+            | b"TPQ"
+            | b"SEC"
+            | b"PYL"
+            | b"KCX"
+            | b"NEP"
+            | b"FGP"
+            | b"UNK"
+            | b"MSE"
+            | b"SEP"
+            | b"SMC"
+            | b"TPO"
+            | b"PTR"
+            | b"HYP"
+            | b"CME"
+            | b"CSD"
+            | b"PCA"
+            | b"MLY"
+            | b"DAL"
+            | b"DAR"
+            | b"DSG"
+            | b"ORN"
+            | b"PTM"
+    )
+}
+
+#[inline]
 pub fn is_counted_amino_acid(res_trimmed: &str) -> bool {
     matches!(
         res_trimmed,
@@ -264,8 +316,7 @@ impl Molecule {
     pub fn from_atoms(id: String, path: String, atoms: Vec<Atom>) -> Self {
         let mut counted_res_seqs: FxHashSet<i32> = FxHashSet::default();
         for a in &atoms {
-            let rn = decode_res_name(&a.res_name);
-            if is_counted_amino_acid(&rn) {
+            if is_counted_amino_acid_raw(&a.res_name) {
                 counted_res_seqs.insert(a.res_seq);
             }
         }
@@ -469,10 +520,8 @@ fn parse_pdb_bytes(
                     }
                 }
             }
-        } else if line.starts_with(b"ENDMDL") {
-            if !ignore_endmdl {
-                break;
-            }
+        } else if line.starts_with(b"ENDMDL") && !ignore_endmdl {
+            break;
         }
     }
 
