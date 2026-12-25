@@ -56,6 +56,30 @@ Workload                 Model    Threads   Stock -> Fast        Speedup   Host 
 50 taxa x 2000 AA (-te)  LG+G4    1t          2.15s ->  2.11s     1.02x    51 MiB ->  50 MiB
 ```
 
+### v0.1.0 -> v0.2.0 CPU Upgrade (`--device cpu`, AVX2+FMA, AMD EPYC 7452)
+
+Key v0.2.0 changes: L1d-tiled `c`-outer pruning and eigen-projection loops for protein (`M=20`) with branchless internal-internal fast paths, work-aware `min_per_thread` scaling to prevent oversubscription on DNA and small alignments, zero-alloc CLV copy and O(1) slot swap on NNI-2 moves, cached invariant-site likelihoods across non-frequency model updates, and longer adaptive spin in the persistent worker pool. All 5 workloads produce byte-identical `.treefile` outputs (`v0.1.0 == v0.2.0` and `1t == 16t`).
+
+```text
+Workload                 Model    Threads   v0.1.0 -> v0.2.0     Speedup   Host RAM (Before->After)
+-----------------------------------------------------------------------------------------------------
+24 taxa x 1200 DNA (-ML) GTR+G4   1t         0.69s -> 0.69s      1.00x     6.0 MiB ->   6.0 MiB
+24 taxa x 1200 DNA (-ML) GTR+G4   8t         1.03s -> 0.69s      1.49x     6.0 MiB ->   6.0 MiB
+24 taxa x 1200 DNA (-ML) GTR+G4   16t        1.56s -> 0.75s      2.08x     6.0 MiB ->   6.0 MiB
+50 taxa x 3000 DNA (-te) GTR+G4   1t         2.66s -> 2.68s      0.99x    22.0 MiB ->  22.0 MiB
+50 taxa x 3000 DNA (-te) GTR+G4   8t         2.28s -> 2.19s      1.04x    22.0 MiB ->  22.0 MiB
+50 taxa x 3000 DNA (-te) GTR+G4   16t        2.99s -> 2.56s      1.17x    22.0 MiB ->  22.0 MiB
+50 taxa x 2000 AA  (-te) LG+G4    1t         2.55s -> 2.37s      1.08x    65.0 MiB ->  65.0 MiB
+50 taxa x 2000 AA  (-te) LG+G4    8t         1.84s -> 1.46s      1.26x    64.0 MiB ->  64.0 MiB
+50 taxa x 2000 AA  (-te) LG+G4    16t        1.89s -> 1.54s      1.23x    64.0 MiB ->  64.0 MiB
+100 taxa x 4000 AA (-te) LG+G4    1t         9.19s -> 8.18s      1.12x   254.0 MiB -> 254.0 MiB
+100 taxa x 4000 AA (-te) LG+G4    8t         4.62s -> 4.11s      1.12x   252.0 MiB -> 252.0 MiB
+100 taxa x 4000 AA (-te) LG+G4    16t        4.69s -> 4.55s      1.03x   252.0 MiB -> 252.0 MiB
+50 taxa x 2000 AA  (-ML) LG+G4    1t         7.49s -> 6.95s      1.08x    67.0 MiB ->  66.0 MiB
+50 taxa x 2000 AA  (-ML) LG+G4    8t         5.10s -> 4.86s      1.05x    65.0 MiB ->  64.0 MiB
+50 taxa x 2000 AA  (-ML) LG+G4    16t        5.42s -> 5.13s      1.06x    65.0 MiB ->  64.0 MiB
+```
+
 ---
 
 ## Numerical Parity & Determinism

@@ -59,7 +59,7 @@ impl ThreadPool {
                         if sh.shutdown.load(Ordering::Acquire) {
                             return;
                         }
-                        if spins < 256 {
+                        if spins < 1024 {
                             spins += 1;
                             std::hint::spin_loop();
                         } else {
@@ -160,7 +160,7 @@ impl ThreadPool {
         let target = nw - 1;
         let mut spins = 0u32;
         while self.inner.done_workers.load(Ordering::Acquire) < target {
-            if spins < 256 {
+            if spins < 1024 {
                 spins += 1;
                 std::hint::spin_loop();
             } else {

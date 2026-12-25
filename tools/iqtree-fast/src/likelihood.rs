@@ -118,6 +118,7 @@ pub struct TreeEvaluator<'a> {
     oriented_toward: Vec<Option<usize>>,
 
     invar_lh: Vec<f64>,
+    cached_pi: Vec<f64>,
     pt_l: Vec<f64>,
     pt_r: Vec<f64>,
     pt0: Vec<f64>,
@@ -256,6 +257,7 @@ impl<'a> TreeEvaluator<'a> {
             backend,
             oriented_toward: vec![None; n_internal],
             invar_lh,
+            cached_pi: model.pi.clone(),
             pt_l: vec![0.0; kmm],
             pt_r: vec![0.0; kmm],
             pt0: vec![0.0; kmm],
@@ -277,7 +279,10 @@ impl<'a> TreeEvaluator<'a> {
     }
 
     pub fn update_model(&mut self, model: &SubstModel) -> Result<(), String> {
-        self.invar_lh = self.aln.invar_likelihoods(&model.pi);
+        if model.spec.has_invar && self.cached_pi != model.pi {
+            self.invar_lh = self.aln.invar_likelihoods(&model.pi);
+            self.cached_pi.copy_from_slice(&model.pi);
+        }
         if let Some(ref mut g) = self.gpu {
             g.set_model(
                 &model.u,
@@ -358,15 +363,48 @@ impl<'a> TreeEvaluator<'a> {
     }
 
     pub fn copy_clv_slot(&mut self, dst: usize, src: usize) -> Result<(), String> {
+        if dst == src {
+            return Ok(());
+        }
         if let Some(ref mut g) = self.gpu {
             g.copy_slot(dst, src)?;
+        } else if dst < src {
+            let (lo, hi) = self.cpu_clv.split_at_mut(src);
+            lo[dst].copy_from_slice(&hi[0]);
+            let (lo_e, hi_e) = self.cpu_exp.split_at_mut(src);
+            lo_e[dst].copy_from_slice(&hi_e[0]);
         } else {
-            let src_clv = self.cpu_clv[src].clone();
-            self.cpu_clv[dst].copy_from_slice(&src_clv);
-            let src_exp = self.cpu_exp[src].clone();
-            self.cpu_exp[dst].copy_from_slice(&src_exp);
+            let (lo, hi) = self.cpu_clv.split_at_mut(dst);
+            hi[0].copy_from_slice(&lo[src]);
+            let (lo_e, hi_e) = self.cpu_exp.split_at_mut(dst);
+            hi_e[0].copy_from_slice(&lo_e[src]);
         }
         Ok(())
+    }
+
+    pub fn swap_clv_slot(&mut self, a: usize, b: usize) -> Result<(), String> {
+        if a == b {
+            return Ok(());
+        }
+        if let Some(ref mut g) = self.gpu {
+            g.copy_slot(a, b)?;
+        } else {
+            self.cpu_clv.swap(a, b);
+            self.cpu_exp.swap(a, b);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn heavy_min_per_thread(&self) -> usize {
+        let work_per_site = (self.k * self.m * self.m).max(1);
+        (131_072 / work_per_site).max(128)
+    }
+
+    #[inline]
+    fn eigen_min_per_thread(&self) -> usize {
+        let work_per_site = (self.k * self.m).max(1);
+        (65_536 / work_per_site).max(512)
     }
 
     fn slot_ptrs(&self, slot: NodeSlot) -> (usize, usize, usize, usize) {
@@ -457,7 +495,7 @@ impl<'a> TreeEvaluator<'a> {
         }
 
         if let Some(ref pool) = self.pool {
-            pool.parallel_for(self.s, 64, &ctx, worker);
+            pool.parallel_for(self.s, self.heavy_min_per_thread(), &ctx, worker);
         } else {
             worker(&ctx, 0, self.s);
         }
@@ -569,7 +607,7 @@ impl<'a> TreeEvaluator<'a> {
         }
 
         if let Some(ref pool) = self.pool {
-            pool.parallel_for(self.s, 64, &ctx, worker);
+            pool.parallel_for(self.s, self.heavy_min_per_thread(), &ctx, worker);
         } else {
             worker(&ctx, 0, self.s);
         }
@@ -623,7 +661,7 @@ impl<'a> TreeEvaluator<'a> {
         }
 
         if let Some(ref pool) = self.pool {
-            pool.parallel_for(self.s, 64, &ctx, worker);
+            pool.parallel_for(self.s, self.heavy_min_per_thread(), &ctx, worker);
         } else {
             worker(&ctx, 0, self.s);
         }
@@ -687,7 +725,7 @@ impl<'a> TreeEvaluator<'a> {
         }
 
         if let Some(ref pool) = self.pool {
-            pool.parallel_for(self.s, 128, &ctx, worker);
+            pool.parallel_for(self.s, self.eigen_min_per_thread(), &ctx, worker);
         } else {
             worker(&ctx, 0, self.s);
         }

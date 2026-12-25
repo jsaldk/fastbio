@@ -161,8 +161,8 @@ pub fn nni_sweep(
             let slot_v = tree.internal_slot(v);
             tree.apply_nni(u, v, b, d);
             tree.set_edge_len(u, v, t2);
-            eval.copy_clv_slot(slot_u, s0)?;
-            eval.copy_clv_slot(slot_v, s1)?;
+            eval.swap_clv_slot(slot_u, s0)?;
+            eval.swap_clv_slot(slot_v, s1)?;
             eval.set_oriented(u, v);
             eval.set_oriented(v, u);
             swaps += 1;

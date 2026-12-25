@@ -1,6 +1,6 @@
 [package]
 name = "iqtree-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Clean-room pure-Rust + C11 AVX-512/AVX2 SIMD + dual CUDA 13/12 GPU maximum-likelihood phylogenetic inference engine compatible with IQ-TREE"
 license = "GPL-2.0-only"

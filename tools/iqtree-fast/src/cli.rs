@@ -80,10 +80,10 @@ impl Default for CliArgs {
     }
 }
 
-pub const VERSION_STR: &str = "iqtree-fast 0.1.0";
+pub const VERSION_STR: &str = "iqtree-fast 0.2.0";
 
 pub fn usage_text() -> &'static str {
-    "iqtree-fast 0.1.0 — Clean-room Rust + AVX-512/AVX2 SIMD + Dual CUDA 13/12 ML Phylogenetics\n\
+    "iqtree-fast 0.2.0 — Clean-room Rust + AVX-512/AVX2 SIMD + Dual CUDA 13/12 ML Phylogenetics\n\
      Drop-in accelerated CLI compatible with core IQ-TREE workflows.\n\n\
      Usage:\n\
        iqtree-fast -s <alignment> [OPTIONS]\n\n\
@@ -303,13 +303,13 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
             }
             "-p" | "-q" | "-sp" | "-spp" | "-S" => {
                 return Err(format!(
-                    "Unsupported partitioned analysis option '{}': iqtree-fast v0.1.0 supports single-alignment models only",
+                    "Unsupported partitioned analysis option '{}': iqtree-fast v0.2.0 supports single-alignment models only",
                     a
                 ));
             }
             "-g" | "-z" | "-con" | "-asr" | "-lmap" | "-b" | "-bo" | "-bc" => {
                 return Err(format!(
-                    "Unsupported option '{}' in iqtree-fast v0.1.0",
+                    "Unsupported option '{}' in iqtree-fast v0.2.0",
                     a
                 ));
             }

@@ -149,7 +149,7 @@ pub fn parse_model_request(spec: &str, seq_type: SeqType) -> Result<ModelRequest
     }
     if up.contains('{') || up.contains('}') || up.starts_with("MIX") || up.starts_with("FMIX") {
         return Err(format!(
-            "Unsupported mixture or parameterized model '{}' in iqtree-fast v0.1.0",
+            "Unsupported mixture or parameterized model '{}' in iqtree-fast v0.2.0",
             spec
         ));
     }
@@ -220,7 +220,7 @@ pub fn parse_model_request(spec: &str, seq_type: SeqType) -> Result<ModelRequest
             freq_mode = FreqMode::ModelBuiltIn;
         } else if m.starts_with('R') {
             return Err(format!(
-                "Unsupported FreeRate modifier '+{}' in iqtree-fast v0.1.0 (use +G4 or +I+G4)",
+                "Unsupported FreeRate modifier '+{}' in iqtree-fast v0.2.0 (use +G4 or +I+G4)",
                 raw_mod
             ));
         } else {

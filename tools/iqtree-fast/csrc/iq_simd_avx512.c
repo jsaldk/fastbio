@@ -80,45 +80,77 @@ void iq_prune_avx512(
     const __m512d su5 = _mm512_set1_pd(IQ_SCALE_UP);
     const __m256d su2 = _mm256_set1_pd(IQ_SCALE_UP);
 
-    for (int32_t s = s_start; s < s_end; ++s) {
-        uint8_t stl = tip_st_l ? tip_st_l[s] : 255;
-        uint32_t mkl = tip_mk_l ? tip_mk_l[s] : 0xFFFFFu;
-        uint8_t str = tip_st_r ? tip_st_r[s] : 255;
-        uint32_t mkr = tip_mk_r ? tip_mk_r[s] : 0xFFFFFu;
-        __m512d vmax5 = _mm512_setzero_pd();
-        __m256d vmax2 = _mm256_setzero_pd();
+    for (int32_t s0 = s_start; s0 < s_end; s0 += 64) {
+        int32_t s1 = s0 + 64;
+        if (s1 > s_end) s1 = s_end;
+        int32_t n = s1 - s0;
+        double site_max[64];
+        for (int32_t i = 0; i < n; ++i) site_max[i] = 0.0;
         for (int32_t c = 0; c < k; ++c) {
-            const double *cl = clv_l ? (clv_l + (size_t)c * stride_c + (size_t)s * 20u) : NULL;
-            const double *cr = clv_r ? (clv_r + (size_t)c * stride_c + (size_t)s * 20u) : NULL;
-            __m512d vl0, vl1, vr0, vr1;
-            __m256d vl2, vr2;
-            child_vec_avx512_20(pt_l + (size_t)c * mat_stride, cl, stl, mkl, &vl0, &vl1, &vl2);
-            child_vec_avx512_20(pt_r + (size_t)c * mat_stride, cr, str, mkr, &vr0, &vr1, &vr2);
-            __m512d p0 = _mm512_mul_pd(vl0, vr0);
-            __m512d p1 = _mm512_mul_pd(vl1, vr1);
-            __m256d p2 = _mm256_mul_pd(vl2, vr2);
-            double *dst = clv_out + (size_t)c * stride_c + (size_t)s * 20u;
-            _mm512_storeu_pd(dst + 0, p0);
-            _mm512_storeu_pd(dst + 8, p1);
-            _mm256_storeu_pd(dst + 16, p2);
-            vmax5 = _mm512_max_pd(vmax5, _mm512_max_pd(p0, p1));
-            vmax2 = _mm256_max_pd(vmax2, p2);
-        }
-        double max_v = _mm512_reduce_max_pd(vmax5);
-        double max_v2 = hmax_256(vmax2);
-        if (max_v2 > max_v) max_v = max_v2;
-        int32_t e = (exp_l ? exp_l[s] : 0) + (exp_r ? exp_r[s] : 0);
-        while (max_v > 0.0 && max_v < IQ_SCALE_THRESH) {
-            for (int32_t c = 0; c < k; ++c) {
-                double *dst = clv_out + (size_t)c * stride_c + (size_t)s * 20u;
-                _mm512_storeu_pd(dst + 0, _mm512_mul_pd(_mm512_loadu_pd(dst + 0), su5));
-                _mm512_storeu_pd(dst + 8, _mm512_mul_pd(_mm512_loadu_pd(dst + 8), su5));
-                _mm256_storeu_pd(dst + 16, _mm256_mul_pd(_mm256_loadu_pd(dst + 16), su2));
+            const double *ptl_c = pt_l + (size_t)c * mat_stride;
+            const double *ptr_c = pt_r + (size_t)c * mat_stride;
+            const double *cl_base = clv_l ? (clv_l + (size_t)c * stride_c) : NULL;
+            const double *cr_base = clv_r ? (clv_r + (size_t)c * stride_c) : NULL;
+            double *out_base = clv_out + (size_t)c * stride_c;
+            if (cl_base != NULL && cr_base != NULL) {
+                for (int32_t s = s0; s < s1; ++s) {
+                    const double *cl = cl_base + (size_t)s * 20u;
+                    const double *cr = cr_base + (size_t)s * 20u;
+                    __m512d vl0, vl1, vr0, vr1;
+                    __m256d vl2, vr2;
+                    child_vec_avx512_20(ptl_c, cl, 255, 0xFFFFFu, &vl0, &vl1, &vl2);
+                    child_vec_avx512_20(ptr_c, cr, 255, 0xFFFFFu, &vr0, &vr1, &vr2);
+                    __m512d p0 = _mm512_mul_pd(vl0, vr0);
+                    __m512d p1 = _mm512_mul_pd(vl1, vr1);
+                    __m256d p2 = _mm256_mul_pd(vl2, vr2);
+                    double *dst = out_base + (size_t)s * 20u;
+                    _mm512_storeu_pd(dst + 0, p0);
+                    _mm512_storeu_pd(dst + 8, p1);
+                    _mm256_storeu_pd(dst + 16, p2);
+                    double mv = _mm512_reduce_max_pd(_mm512_max_pd(p0, p1));
+                    double mv2 = hmax_256(p2);
+                    if (mv2 > mv) mv = mv2;
+                    if (mv > site_max[s - s0]) site_max[s - s0] = mv;
+                }
+            } else for (int32_t s = s0; s < s1; ++s) {
+                uint8_t stl = tip_st_l ? tip_st_l[s] : 255;
+                uint32_t mkl = tip_mk_l ? tip_mk_l[s] : 0xFFFFFu;
+                uint8_t str = tip_st_r ? tip_st_r[s] : 255;
+                uint32_t mkr = tip_mk_r ? tip_mk_r[s] : 0xFFFFFu;
+                const double *cl = cl_base ? (cl_base + (size_t)s * 20u) : NULL;
+                const double *cr = cr_base ? (cr_base + (size_t)s * 20u) : NULL;
+                __m512d vl0, vl1, vr0, vr1;
+                __m256d vl2, vr2;
+                child_vec_avx512_20(ptl_c, cl, stl, mkl, &vl0, &vl1, &vl2);
+                child_vec_avx512_20(ptr_c, cr, str, mkr, &vr0, &vr1, &vr2);
+                __m512d p0 = _mm512_mul_pd(vl0, vr0);
+                __m512d p1 = _mm512_mul_pd(vl1, vr1);
+                __m256d p2 = _mm256_mul_pd(vl2, vr2);
+                double *dst = out_base + (size_t)s * 20u;
+                _mm512_storeu_pd(dst + 0, p0);
+                _mm512_storeu_pd(dst + 8, p1);
+                _mm256_storeu_pd(dst + 16, p2);
+                double mv = _mm512_reduce_max_pd(_mm512_max_pd(p0, p1));
+                double mv2 = hmax_256(p2);
+                if (mv2 > mv) mv = mv2;
+                if (mv > site_max[s - s0]) site_max[s - s0] = mv;
             }
-            max_v *= IQ_SCALE_UP;
-            e += 1;
         }
-        exp_out[s] = e;
+        for (int32_t s = s0; s < s1; ++s) {
+            double max_v = site_max[s - s0];
+            int32_t e = (exp_l ? exp_l[s] : 0) + (exp_r ? exp_r[s] : 0);
+            while (max_v > 0.0 && max_v < IQ_SCALE_THRESH) {
+                for (int32_t c = 0; c < k; ++c) {
+                    double *dst = clv_out + (size_t)c * stride_c + (size_t)s * 20u;
+                    _mm512_storeu_pd(dst + 0, _mm512_mul_pd(_mm512_loadu_pd(dst + 0), su5));
+                    _mm512_storeu_pd(dst + 8, _mm512_mul_pd(_mm512_loadu_pd(dst + 8), su5));
+                    _mm256_storeu_pd(dst + 16, _mm256_mul_pd(_mm256_loadu_pd(dst + 16), su2));
+                }
+                max_v *= IQ_SCALE_UP;
+                e += 1;
+            }
+            exp_out[s] = e;
+        }
     }
 }
 
@@ -254,80 +286,122 @@ void iq_branch_prep_avx512(
     const size_t stride_c = (size_t)s_total * 20u;
     const size_t km = (size_t)k * 20u;
     for (int32_t s = s_start; s < s_end; ++s) {
-        uint8_t stl = tip_st_l ? tip_st_l[s] : 255;
-        uint32_t mkl = tip_mk_l ? tip_mk_l[s] : 0xFFFFFu;
-        uint8_t str = tip_st_r ? tip_st_r[s] : 255;
-        uint32_t mkr = tip_mk_r ? tip_mk_r[s] : 0xFFFFFu;
         edge_exp[s] = (exp_l ? exp_l[s] : 0) + (exp_r ? exp_r[s] : 0);
+    }
+    for (int32_t s0 = s_start; s0 < s_end; s0 += 64) {
+        int32_t s1 = s0 + 64;
+        if (s1 > s_end) s1 = s_end;
         for (int32_t c = 0; c < k; ++c) {
-            const double *cl = clv_l ? (clv_l + (size_t)c * stride_c + (size_t)s * 20u) : NULL;
-            const double *cr = clv_r ? (clv_r + (size_t)c * stride_c + (size_t)s * 20u) : NULL;
-            __m512d vl0, vl1, vr0, vr1;
-            __m256d vl2, vr2;
-            if (cl != NULL) {
-                __m512d c0_5 = _mm512_set1_pd(cl[0]);
-                __m256d c0_2 = _mm256_set1_pd(cl[0]);
-                vl0 = _mm512_mul_pd(c0_5, _mm512_loadu_pd(pi_u + 0));
-                vl1 = _mm512_mul_pd(c0_5, _mm512_loadu_pd(pi_u + 8));
-                vl2 = _mm256_mul_pd(c0_2, _mm256_loadu_pd(pi_u + 16));
-                for (int i = 1; i < 20; ++i) {
-                    __m512d ci5 = _mm512_set1_pd(cl[i]);
-                    __m256d ci2 = _mm256_set1_pd(cl[i]);
-                    const double *row = pi_u + (size_t)i * 20u;
-                    vl0 = _mm512_fmadd_pd(ci5, _mm512_loadu_pd(row + 0), vl0);
-                    vl1 = _mm512_fmadd_pd(ci5, _mm512_loadu_pd(row + 8), vl1);
-                    vl2 = _mm256_fmadd_pd(ci2, _mm256_loadu_pd(row + 16), vl2);
+            const double *cl_base = clv_l ? (clv_l + (size_t)c * stride_c) : NULL;
+            const double *cr_base = clv_r ? (clv_r + (size_t)c * stride_c) : NULL;
+            size_t ec_off = (size_t)c * 20u;
+            if (cl_base != NULL && cr_base != NULL) {
+                for (int32_t s = s0; s < s1; ++s) {
+                    const double *cl = cl_base + (size_t)s * 20u;
+                    const double *cr = cr_base + (size_t)s * 20u;
+                    __m512d c0l_5 = _mm512_set1_pd(cl[0]);
+                    __m256d c0l_2 = _mm256_set1_pd(cl[0]);
+                    __m512d c0r_5 = _mm512_set1_pd(cr[0]);
+                    __m256d c0r_2 = _mm256_set1_pd(cr[0]);
+                    __m512d vl0 = _mm512_mul_pd(c0l_5, _mm512_loadu_pd(pi_u + 0));
+                    __m512d vl1 = _mm512_mul_pd(c0l_5, _mm512_loadu_pd(pi_u + 8));
+                    __m256d vl2 = _mm256_mul_pd(c0l_2, _mm256_loadu_pd(pi_u + 16));
+                    __m512d vr0 = _mm512_mul_pd(c0r_5, _mm512_loadu_pd(uinv_t + 0));
+                    __m512d vr1 = _mm512_mul_pd(c0r_5, _mm512_loadu_pd(uinv_t + 8));
+                    __m256d vr2 = _mm256_mul_pd(c0r_2, _mm256_loadu_pd(uinv_t + 16));
+                    for (int i = 1; i < 20; ++i) {
+                        __m512d cil5 = _mm512_set1_pd(cl[i]);
+                        __m256d cil2 = _mm256_set1_pd(cl[i]);
+                        __m512d cir5 = _mm512_set1_pd(cr[i]);
+                        __m256d cir2 = _mm256_set1_pd(cr[i]);
+                        const double *rl = pi_u + (size_t)i * 20u;
+                        const double *rr = uinv_t + (size_t)i * 20u;
+                        vl0 = _mm512_fmadd_pd(cil5, _mm512_loadu_pd(rl + 0), vl0);
+                        vl1 = _mm512_fmadd_pd(cil5, _mm512_loadu_pd(rl + 8), vl1);
+                        vl2 = _mm256_fmadd_pd(cil2, _mm256_loadu_pd(rl + 16), vl2);
+                        vr0 = _mm512_fmadd_pd(cir5, _mm512_loadu_pd(rr + 0), vr0);
+                        vr1 = _mm512_fmadd_pd(cir5, _mm512_loadu_pd(rr + 8), vr1);
+                        vr2 = _mm256_fmadd_pd(cir2, _mm256_loadu_pd(rr + 16), vr2);
+                    }
+                    double *dst = eigen_c + (size_t)s * km + ec_off;
+                    _mm512_storeu_pd(dst + 0, _mm512_mul_pd(vl0, vr0));
+                    _mm512_storeu_pd(dst + 8, _mm512_mul_pd(vl1, vr1));
+                    _mm256_storeu_pd(dst + 16, _mm256_mul_pd(vl2, vr2));
                 }
-            } else if (stl < 20u) {
-                const double *row = pi_u + (size_t)stl * 20u;
-                vl0 = _mm512_loadu_pd(row + 0);
-                vl1 = _mm512_loadu_pd(row + 8);
-                vl2 = _mm256_loadu_pd(row + 16);
-            } else {
-                vl0 = _mm512_setzero_pd(); vl1 = _mm512_setzero_pd(); vl2 = _mm256_setzero_pd();
-                uint32_t mk = mkl & 0xFFFFFu;
-                for (int i = 0; i < 20; ++i)
-                    if ((mk >> i) & 1u) {
+            } else for (int32_t s = s0; s < s1; ++s) {
+                uint8_t stl = tip_st_l ? tip_st_l[s] : 255;
+                uint32_t mkl = tip_mk_l ? tip_mk_l[s] : 0xFFFFFu;
+                uint8_t str = tip_st_r ? tip_st_r[s] : 255;
+                uint32_t mkr = tip_mk_r ? tip_mk_r[s] : 0xFFFFFu;
+                const double *cl = cl_base ? (cl_base + (size_t)s * 20u) : NULL;
+                const double *cr = cr_base ? (cr_base + (size_t)s * 20u) : NULL;
+                __m512d vl0, vl1, vr0, vr1;
+                __m256d vl2, vr2;
+                if (cl != NULL) {
+                    __m512d c0_5 = _mm512_set1_pd(cl[0]);
+                    __m256d c0_2 = _mm256_set1_pd(cl[0]);
+                    vl0 = _mm512_mul_pd(c0_5, _mm512_loadu_pd(pi_u + 0));
+                    vl1 = _mm512_mul_pd(c0_5, _mm512_loadu_pd(pi_u + 8));
+                    vl2 = _mm256_mul_pd(c0_2, _mm256_loadu_pd(pi_u + 16));
+                    for (int i = 1; i < 20; ++i) {
+                        __m512d ci5 = _mm512_set1_pd(cl[i]);
+                        __m256d ci2 = _mm256_set1_pd(cl[i]);
                         const double *row = pi_u + (size_t)i * 20u;
-                        vl0 = _mm512_add_pd(vl0, _mm512_loadu_pd(row + 0));
-                        vl1 = _mm512_add_pd(vl1, _mm512_loadu_pd(row + 8));
-                        vl2 = _mm256_add_pd(vl2, _mm256_loadu_pd(row + 16));
+                        vl0 = _mm512_fmadd_pd(ci5, _mm512_loadu_pd(row + 0), vl0);
+                        vl1 = _mm512_fmadd_pd(ci5, _mm512_loadu_pd(row + 8), vl1);
+                        vl2 = _mm256_fmadd_pd(ci2, _mm256_loadu_pd(row + 16), vl2);
                     }
-            }
-            if (cr != NULL) {
-                __m512d c0_5 = _mm512_set1_pd(cr[0]);
-                __m256d c0_2 = _mm256_set1_pd(cr[0]);
-                vr0 = _mm512_mul_pd(c0_5, _mm512_loadu_pd(uinv_t + 0));
-                vr1 = _mm512_mul_pd(c0_5, _mm512_loadu_pd(uinv_t + 8));
-                vr2 = _mm256_mul_pd(c0_2, _mm256_loadu_pd(uinv_t + 16));
-                for (int j = 1; j < 20; ++j) {
-                    __m512d cj5 = _mm512_set1_pd(cr[j]);
-                    __m256d cj2 = _mm256_set1_pd(cr[j]);
-                    const double *row = uinv_t + (size_t)j * 20u;
-                    vr0 = _mm512_fmadd_pd(cj5, _mm512_loadu_pd(row + 0), vr0);
-                    vr1 = _mm512_fmadd_pd(cj5, _mm512_loadu_pd(row + 8), vr1);
-                    vr2 = _mm256_fmadd_pd(cj2, _mm256_loadu_pd(row + 16), vr2);
+                } else if (stl < 20u) {
+                    const double *row = pi_u + (size_t)stl * 20u;
+                    vl0 = _mm512_loadu_pd(row + 0);
+                    vl1 = _mm512_loadu_pd(row + 8);
+                    vl2 = _mm256_loadu_pd(row + 16);
+                } else {
+                    vl0 = _mm512_setzero_pd(); vl1 = _mm512_setzero_pd(); vl2 = _mm256_setzero_pd();
+                    uint32_t mk = mkl & 0xFFFFFu;
+                    for (int i = 0; i < 20; ++i)
+                        if ((mk >> i) & 1u) {
+                            const double *row = pi_u + (size_t)i * 20u;
+                            vl0 = _mm512_add_pd(vl0, _mm512_loadu_pd(row + 0));
+                            vl1 = _mm512_add_pd(vl1, _mm512_loadu_pd(row + 8));
+                            vl2 = _mm256_add_pd(vl2, _mm256_loadu_pd(row + 16));
+                        }
                 }
-            } else if (str < 20u) {
-                const double *row = uinv_t + (size_t)str * 20u;
-                vr0 = _mm512_loadu_pd(row + 0);
-                vr1 = _mm512_loadu_pd(row + 8);
-                vr2 = _mm256_loadu_pd(row + 16);
-            } else {
-                vr0 = _mm512_setzero_pd(); vr1 = _mm512_setzero_pd(); vr2 = _mm256_setzero_pd();
-                uint32_t mk = mkr & 0xFFFFFu;
-                for (int j = 0; j < 20; ++j)
-                    if ((mk >> j) & 1u) {
+                if (cr != NULL) {
+                    __m512d c0_5 = _mm512_set1_pd(cr[0]);
+                    __m256d c0_2 = _mm256_set1_pd(cr[0]);
+                    vr0 = _mm512_mul_pd(c0_5, _mm512_loadu_pd(uinv_t + 0));
+                    vr1 = _mm512_mul_pd(c0_5, _mm512_loadu_pd(uinv_t + 8));
+                    vr2 = _mm256_mul_pd(c0_2, _mm256_loadu_pd(uinv_t + 16));
+                    for (int j = 1; j < 20; ++j) {
+                        __m512d cj5 = _mm512_set1_pd(cr[j]);
+                        __m256d cj2 = _mm256_set1_pd(cr[j]);
                         const double *row = uinv_t + (size_t)j * 20u;
-                        vr0 = _mm512_add_pd(vr0, _mm512_loadu_pd(row + 0));
-                        vr1 = _mm512_add_pd(vr1, _mm512_loadu_pd(row + 8));
-                        vr2 = _mm256_add_pd(vr2, _mm256_loadu_pd(row + 16));
+                        vr0 = _mm512_fmadd_pd(cj5, _mm512_loadu_pd(row + 0), vr0);
+                        vr1 = _mm512_fmadd_pd(cj5, _mm512_loadu_pd(row + 8), vr1);
+                        vr2 = _mm256_fmadd_pd(cj2, _mm256_loadu_pd(row + 16), vr2);
                     }
+                } else if (str < 20u) {
+                    const double *row = uinv_t + (size_t)str * 20u;
+                    vr0 = _mm512_loadu_pd(row + 0);
+                    vr1 = _mm512_loadu_pd(row + 8);
+                    vr2 = _mm256_loadu_pd(row + 16);
+                } else {
+                    vr0 = _mm512_setzero_pd(); vr1 = _mm512_setzero_pd(); vr2 = _mm256_setzero_pd();
+                    uint32_t mk = mkr & 0xFFFFFu;
+                    for (int j = 0; j < 20; ++j)
+                        if ((mk >> j) & 1u) {
+                            const double *row = uinv_t + (size_t)j * 20u;
+                            vr0 = _mm512_add_pd(vr0, _mm512_loadu_pd(row + 0));
+                            vr1 = _mm512_add_pd(vr1, _mm512_loadu_pd(row + 8));
+                            vr2 = _mm256_add_pd(vr2, _mm256_loadu_pd(row + 16));
+                        }
+                }
+                double *dst = eigen_c + (size_t)s * km + ec_off;
+                _mm512_storeu_pd(dst + 0, _mm512_mul_pd(vl0, vr0));
+                _mm512_storeu_pd(dst + 8, _mm512_mul_pd(vl1, vr1));
+                _mm256_storeu_pd(dst + 16, _mm256_mul_pd(vl2, vr2));
             }
-            double *dst = eigen_c + (size_t)s * km + (size_t)c * 20u;
-            _mm512_storeu_pd(dst + 0, _mm512_mul_pd(vl0, vr0));
-            _mm512_storeu_pd(dst + 8, _mm512_mul_pd(vl1, vr1));
-            _mm256_storeu_pd(dst + 16, _mm256_mul_pd(vl2, vr2));
         }
     }
 }

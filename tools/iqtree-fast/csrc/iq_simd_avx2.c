@@ -140,38 +140,73 @@ void iq_prune_avx2(
             exp_out[s] = e;
         }
     } else {
-        for (int32_t s = s_start; s < s_end; ++s) {
-            uint8_t stl = tip_st_l ? tip_st_l[s] : 255;
-            uint32_t mkl = tip_mk_l ? tip_mk_l[s] : 0xFFFFFu;
-            uint8_t str = tip_st_r ? tip_st_r[s] : 255;
-            uint32_t mkr = tip_mk_r ? tip_mk_r[s] : 0xFFFFFu;
-            __m256d vmax = _mm256_setzero_pd();
+        for (int32_t s0 = s_start; s0 < s_end; s0 += 64) {
+            int32_t s1 = s0 + 64;
+            if (s1 > s_end) s1 = s_end;
+            int32_t n = s1 - s0;
+            double site_max[64];
+            for (int32_t i = 0; i < n; ++i) site_max[i] = 0.0;
             for (int32_t c = 0; c < k; ++c) {
-                const double *cl = clv_l ? (clv_l + (size_t)c * stride_c + (size_t)s * 20u) : NULL;
-                const double *cr = clv_r ? (clv_r + (size_t)c * stride_c + (size_t)s * 20u) : NULL;
-                __m256d vl[5], vr[5];
-                child_vec_avx2_20(pt_l + (size_t)c * mat_stride, cl, stl, mkl, vl);
-                child_vec_avx2_20(pt_r + (size_t)c * mat_stride, cr, str, mkr, vr);
-                double *dst = clv_out + (size_t)c * stride_c + (size_t)s * 20u;
-                for (int b = 0; b < 5; ++b) {
-                    __m256d p = _mm256_mul_pd(vl[b], vr[b]);
-                    _mm256_storeu_pd(dst + b * 4, p);
-                    vmax = _mm256_max_pd(vmax, p);
-                }
-            }
-            double max_v = hmax_avx2(vmax);
-            int32_t e = (exp_l ? exp_l[s] : 0) + (exp_r ? exp_r[s] : 0);
-            while (max_v > 0.0 && max_v < IQ_SCALE_THRESH) {
-                for (int32_t c = 0; c < k; ++c) {
-                    double *dst = clv_out + (size_t)c * stride_c + (size_t)s * 20u;
-                    for (int b = 0; b < 5; ++b) {
-                        _mm256_storeu_pd(dst + b * 4, _mm256_mul_pd(_mm256_loadu_pd(dst + b * 4), scale_up));
+                const double *ptl_c = pt_l + (size_t)c * mat_stride;
+                const double *ptr_c = pt_r + (size_t)c * mat_stride;
+                const double *cl_base = clv_l ? (clv_l + (size_t)c * stride_c) : NULL;
+                const double *cr_base = clv_r ? (clv_r + (size_t)c * stride_c) : NULL;
+                double *out_base = clv_out + (size_t)c * stride_c;
+                if (cl_base != NULL && cr_base != NULL) {
+                    for (int32_t s = s0; s < s1; ++s) {
+                        const double *cl = cl_base + (size_t)s * 20u;
+                        const double *cr = cr_base + (size_t)s * 20u;
+                        __m256d vl[5], vr[5];
+                        child_vec_avx2_20(ptl_c, cl, 255, 0xFFFFFu, vl);
+                        child_vec_avx2_20(ptr_c, cr, 255, 0xFFFFFu, vr);
+                        double *dst = out_base + (size_t)s * 20u;
+                        __m256d vmax = _mm256_setzero_pd();
+                        for (int b = 0; b < 5; ++b) {
+                            __m256d p = _mm256_mul_pd(vl[b], vr[b]);
+                            _mm256_storeu_pd(dst + b * 4, p);
+                            vmax = _mm256_max_pd(vmax, p);
+                        }
+                        double mv = hmax_avx2(vmax);
+                        if (mv > site_max[s - s0]) site_max[s - s0] = mv;
+                    }
+                } else {
+                    for (int32_t s = s0; s < s1; ++s) {
+                        uint8_t stl = tip_st_l ? tip_st_l[s] : 255;
+                        uint32_t mkl = tip_mk_l ? tip_mk_l[s] : 0xFFFFFu;
+                        uint8_t str = tip_st_r ? tip_st_r[s] : 255;
+                        uint32_t mkr = tip_mk_r ? tip_mk_r[s] : 0xFFFFFu;
+                        const double *cl = cl_base ? (cl_base + (size_t)s * 20u) : NULL;
+                        const double *cr = cr_base ? (cr_base + (size_t)s * 20u) : NULL;
+                        __m256d vl[5], vr[5];
+                        child_vec_avx2_20(ptl_c, cl, stl, mkl, vl);
+                        child_vec_avx2_20(ptr_c, cr, str, mkr, vr);
+                        double *dst = out_base + (size_t)s * 20u;
+                        __m256d vmax = _mm256_setzero_pd();
+                        for (int b = 0; b < 5; ++b) {
+                            __m256d p = _mm256_mul_pd(vl[b], vr[b]);
+                            _mm256_storeu_pd(dst + b * 4, p);
+                            vmax = _mm256_max_pd(vmax, p);
+                        }
+                        double mv = hmax_avx2(vmax);
+                        if (mv > site_max[s - s0]) site_max[s - s0] = mv;
                     }
                 }
-                max_v *= IQ_SCALE_UP;
-                e += 1;
             }
-            exp_out[s] = e;
+            for (int32_t s = s0; s < s1; ++s) {
+                double max_v = site_max[s - s0];
+                int32_t e = (exp_l ? exp_l[s] : 0) + (exp_r ? exp_r[s] : 0);
+                while (max_v > 0.0 && max_v < IQ_SCALE_THRESH) {
+                    for (int32_t c = 0; c < k; ++c) {
+                        double *dst = clv_out + (size_t)c * stride_c + (size_t)s * 20u;
+                        for (int b = 0; b < 5; ++b) {
+                            _mm256_storeu_pd(dst + b * 4, _mm256_mul_pd(_mm256_loadu_pd(dst + b * 4), scale_up));
+                        }
+                    }
+                    max_v *= IQ_SCALE_UP;
+                    e += 1;
+                }
+                exp_out[s] = e;
+            }
         }
     }
 }
@@ -408,57 +443,90 @@ void iq_branch_prep_avx2(
         }
     } else {
         for (int32_t s = s_start; s < s_end; ++s) {
-            uint8_t stl = tip_st_l ? tip_st_l[s] : 255;
-            uint32_t mkl = tip_mk_l ? tip_mk_l[s] : 0xFFFFFu;
-            uint8_t str = tip_st_r ? tip_st_r[s] : 255;
-            uint32_t mkr = tip_mk_r ? tip_mk_r[s] : 0xFFFFFu;
             edge_exp[s] = (exp_l ? exp_l[s] : 0) + (exp_r ? exp_r[s] : 0);
+        }
+        for (int32_t s0 = s_start; s0 < s_end; s0 += 64) {
+            int32_t s1 = s0 + 64;
+            if (s1 > s_end) s1 = s_end;
             for (int32_t c = 0; c < k; ++c) {
-                const double *cl = clv_l ? (clv_l + (size_t)c * stride_c + (size_t)s * 20u) : NULL;
-                const double *cr = clv_r ? (clv_r + (size_t)c * stride_c + (size_t)s * 20u) : NULL;
-                __m256d vl[5], vr[5];
-                if (cl != NULL) {
-                    __m256d c0 = _mm256_set1_pd(cl[0]);
-                    for (int b = 0; b < 5; ++b) vl[b] = _mm256_mul_pd(c0, _mm256_loadu_pd(pi_u + b * 4));
-                    for (int i = 1; i < 20; ++i) {
-                        __m256d ci = _mm256_set1_pd(cl[i]);
-                        const double *row = pi_u + (size_t)i * 20u;
-                        for (int b = 0; b < 5; ++b) vl[b] = _mm256_fmadd_pd(ci, _mm256_loadu_pd(row + b * 4), vl[b]);
+                const double *cl_base = clv_l ? (clv_l + (size_t)c * stride_c) : NULL;
+                const double *cr_base = clv_r ? (clv_r + (size_t)c * stride_c) : NULL;
+                size_t ec_off = (size_t)c * 20u;
+                if (cl_base != NULL && cr_base != NULL) {
+                    for (int32_t s = s0; s < s1; ++s) {
+                        const double *cl = cl_base + (size_t)s * 20u;
+                        const double *cr = cr_base + (size_t)s * 20u;
+                        __m256d vl[5], vr[5];
+                        __m256d c0l = _mm256_set1_pd(cl[0]);
+                        __m256d c0r = _mm256_set1_pd(cr[0]);
+                        for (int b = 0; b < 5; ++b) {
+                            vl[b] = _mm256_mul_pd(c0l, _mm256_loadu_pd(pi_u + b * 4));
+                            vr[b] = _mm256_mul_pd(c0r, _mm256_loadu_pd(uinv_t + b * 4));
+                        }
+                        for (int i = 1; i < 20; ++i) {
+                            __m256d cil = _mm256_set1_pd(cl[i]);
+                            __m256d cir = _mm256_set1_pd(cr[i]);
+                            const double *rl = pi_u + (size_t)i * 20u;
+                            const double *rr = uinv_t + (size_t)i * 20u;
+                            for (int b = 0; b < 5; ++b) {
+                                vl[b] = _mm256_fmadd_pd(cil, _mm256_loadu_pd(rl + b * 4), vl[b]);
+                                vr[b] = _mm256_fmadd_pd(cir, _mm256_loadu_pd(rr + b * 4), vr[b]);
+                            }
+                        }
+                        double *dst = eigen_c + (size_t)s * km + ec_off;
+                        for (int b = 0; b < 5; ++b) _mm256_storeu_pd(dst + b * 4, _mm256_mul_pd(vl[b], vr[b]));
                     }
-                } else if (stl < 20u) {
-                    const double *row = pi_u + (size_t)stl * 20u;
-                    for (int b = 0; b < 5; ++b) vl[b] = _mm256_loadu_pd(row + b * 4);
-                } else {
-                    for (int b = 0; b < 5; ++b) vl[b] = _mm256_setzero_pd();
-                    uint32_t mk = mkl & 0xFFFFFu;
-                    for (int i = 0; i < 20; ++i)
-                        if ((mk >> i) & 1u) {
+                } else for (int32_t s = s0; s < s1; ++s) {
+                    uint8_t stl = tip_st_l ? tip_st_l[s] : 255;
+                    uint32_t mkl = tip_mk_l ? tip_mk_l[s] : 0xFFFFFu;
+                    uint8_t str = tip_st_r ? tip_st_r[s] : 255;
+                    uint32_t mkr = tip_mk_r ? tip_mk_r[s] : 0xFFFFFu;
+                    const double *cl = cl_base ? (cl_base + (size_t)s * 20u) : NULL;
+                    const double *cr = cr_base ? (cr_base + (size_t)s * 20u) : NULL;
+                    __m256d vl[5], vr[5];
+                    if (cl != NULL) {
+                        __m256d c0 = _mm256_set1_pd(cl[0]);
+                        for (int b = 0; b < 5; ++b) vl[b] = _mm256_mul_pd(c0, _mm256_loadu_pd(pi_u + b * 4));
+                        for (int i = 1; i < 20; ++i) {
+                            __m256d ci = _mm256_set1_pd(cl[i]);
                             const double *row = pi_u + (size_t)i * 20u;
-                            for (int b = 0; b < 5; ++b) vl[b] = _mm256_add_pd(vl[b], _mm256_loadu_pd(row + b * 4));
+                            for (int b = 0; b < 5; ++b) vl[b] = _mm256_fmadd_pd(ci, _mm256_loadu_pd(row + b * 4), vl[b]);
                         }
-                }
-                if (cr != NULL) {
-                    __m256d c0 = _mm256_set1_pd(cr[0]);
-                    for (int b = 0; b < 5; ++b) vr[b] = _mm256_mul_pd(c0, _mm256_loadu_pd(uinv_t + b * 4));
-                    for (int j = 1; j < 20; ++j) {
-                        __m256d cj = _mm256_set1_pd(cr[j]);
-                        const double *row = uinv_t + (size_t)j * 20u;
-                        for (int b = 0; b < 5; ++b) vr[b] = _mm256_fmadd_pd(cj, _mm256_loadu_pd(row + b * 4), vr[b]);
+                    } else if (stl < 20u) {
+                        const double *row = pi_u + (size_t)stl * 20u;
+                        for (int b = 0; b < 5; ++b) vl[b] = _mm256_loadu_pd(row + b * 4);
+                    } else {
+                        for (int b = 0; b < 5; ++b) vl[b] = _mm256_setzero_pd();
+                        uint32_t mk = mkl & 0xFFFFFu;
+                        for (int i = 0; i < 20; ++i)
+                            if ((mk >> i) & 1u) {
+                                const double *row = pi_u + (size_t)i * 20u;
+                                for (int b = 0; b < 5; ++b) vl[b] = _mm256_add_pd(vl[b], _mm256_loadu_pd(row + b * 4));
+                            }
                     }
-                } else if (str < 20u) {
-                    const double *row = uinv_t + (size_t)str * 20u;
-                    for (int b = 0; b < 5; ++b) vr[b] = _mm256_loadu_pd(row + b * 4);
-                } else {
-                    for (int b = 0; b < 5; ++b) vr[b] = _mm256_setzero_pd();
-                    uint32_t mk = mkr & 0xFFFFFu;
-                    for (int j = 0; j < 20; ++j)
-                        if ((mk >> j) & 1u) {
+                    if (cr != NULL) {
+                        __m256d c0 = _mm256_set1_pd(cr[0]);
+                        for (int b = 0; b < 5; ++b) vr[b] = _mm256_mul_pd(c0, _mm256_loadu_pd(uinv_t + b * 4));
+                        for (int j = 1; j < 20; ++j) {
+                            __m256d cj = _mm256_set1_pd(cr[j]);
                             const double *row = uinv_t + (size_t)j * 20u;
-                            for (int b = 0; b < 5; ++b) vr[b] = _mm256_add_pd(vr[b], _mm256_loadu_pd(row + b * 4));
+                            for (int b = 0; b < 5; ++b) vr[b] = _mm256_fmadd_pd(cj, _mm256_loadu_pd(row + b * 4), vr[b]);
                         }
+                    } else if (str < 20u) {
+                        const double *row = uinv_t + (size_t)str * 20u;
+                        for (int b = 0; b < 5; ++b) vr[b] = _mm256_loadu_pd(row + b * 4);
+                    } else {
+                        for (int b = 0; b < 5; ++b) vr[b] = _mm256_setzero_pd();
+                        uint32_t mk = mkr & 0xFFFFFu;
+                        for (int j = 0; j < 20; ++j)
+                            if ((mk >> j) & 1u) {
+                                const double *row = uinv_t + (size_t)j * 20u;
+                                for (int b = 0; b < 5; ++b) vr[b] = _mm256_add_pd(vr[b], _mm256_loadu_pd(row + b * 4));
+                            }
+                    }
+                    double *dst = eigen_c + (size_t)s * km + ec_off;
+                    for (int b = 0; b < 5; ++b) _mm256_storeu_pd(dst + b * 4, _mm256_mul_pd(vl[b], vr[b]));
                 }
-                double *dst = eigen_c + (size_t)s * km + (size_t)c * 20u;
-                for (int b = 0; b < 5; ++b) _mm256_storeu_pd(dst + b * 4, _mm256_mul_pd(vl[b], vr[b]));
             }
         }
     }

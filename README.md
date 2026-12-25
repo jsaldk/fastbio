@@ -732,9 +732,9 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>CPU=CU13=CU12 exact (L40/L4/A5000)</sub></td>
     </tr>
     <tr>
-      <td rowspan="2"><b><a href="tools/iqtree-fast/README.md">iqtree-fast</a></b><br><sub>IQ-TREE 1.6.2 · <a href="https://github.com/iqtree/iqtree2">Code</a> · <a href="https://doi.org/10.1093/molbev/msaa015">Paper</a></sub></td>
+      <td rowspan="2"><b><a href="tools/iqtree-fast/README.md">iqtree-fast</a></b><br><sub>IQ-TREE 1.6.2 (v0.2.0) · <a href="https://github.com/iqtree/iqtree2">Code</a> · <a href="https://doi.org/10.1093/molbev/msaa015">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-6-5-23-2x.svg" alt="6.5-23.2x"><br><sub>23.2× vs 1t / 6.5× vs 16t (<code>50×2000 LG+G4</code> ML, default CPU)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-6-5-23-2x.svg" alt="6.5-23.2x"><br><sub>23.2× vs 1t / 6.5× vs 16t · +1.26–2.08× vs v0.1</sub></td>
       <td><sub>198.4s → <b>8.55s</b> (1t) · 42.5s → <b>6.56s</b> (16t)</sub></td>
       <td><sub>54M → <b>50M</b> (0 VRAM)</sub></td>
       <td><sub>11/11 DNA+AA exact <code>lnL</code> · RF=0</sub></td>
