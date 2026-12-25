@@ -1,0 +1,12 @@
+[package]
+name = "rdkit-fast"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency Rust accelerator for bulk Morgan circular fingerprints, POPCNT Tanimoto similarity matrices, and deterministic top-k nearest-neighbor search."
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
