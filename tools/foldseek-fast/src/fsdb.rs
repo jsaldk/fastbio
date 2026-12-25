@@ -4,7 +4,7 @@
 use crate::matrix::build_aa2num;
 use crate::structure::{collect_input_files, read_structure_file, EncodedChain, ParseOpts};
 use std::fs::File;
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 pub const DBTYPE_AMINO_ACIDS: u32 = 0;
@@ -250,13 +250,18 @@ fn parse_u64_bytes(b: &[u8]) -> Option<usize> {
         if !c.is_ascii_digit() {
             return None;
         }
-        v = v.wrapping_mul(10).wrapping_add((c - b'0') as usize);
+        v = v.checked_mul(10)?.checked_add((c - b'0') as usize)?;
     }
     Some(v)
 }
 
 pub fn read_raw(path: &str) -> Result<RawDb, String> {
     let data = read_data_files(path)?;
+    let index = read_index(path, data.len())?;
+    Ok(RawDb { data, index })
+}
+
+fn read_index(path: &str, data_len: usize) -> Result<Vec<(u32, usize, usize)>, String> {
     let idx_bytes = std::fs::read(format!("{path}.index"))
         .map_err(|e| format!("cannot read {path}.index: {e}"))?;
     let mut index = Vec::with_capacity(idx_bytes.len() / 16 + 16);
@@ -299,7 +304,7 @@ pub fn read_raw(path: &str) -> Result<RawDb, String> {
             .ok_or_else(|| format!("{path}.index line {ln}: malformed"))?;
         let len = parse_u64_bytes(&line[t2 + 1..])
             .ok_or_else(|| format!("{path}.index line {ln}: malformed"))?;
-        if off + len > data.len() {
+        if off > data_len || len > data_len - off {
             return Err(format!("{path}.index line {ln}: entry exceeds data size"));
         }
         if !index.is_empty() && key < prev_key {
@@ -311,7 +316,81 @@ pub fn read_raw(path: &str) -> Result<RawDb, String> {
     if !sorted {
         index.sort_by_key(|e| e.0);
     }
-    Ok(RawDb { data, index })
+    Ok(index)
+}
+
+/// Opt in only for distinct, on-disk targets with a single coordinate file.
+/// The prefilter uses AA and 3Di only. Shards retain the usual reader.
+pub fn defer_target_ca(path: &str) -> bool {
+    std::env::var("FOLDSEEK_FAST_SPARSE_CA").as_deref() == Ok("1")
+        && is_foldseek_db(path)
+        && Path::new(&format!("{path}_ca")).is_file()
+        && Path::new(&format!("{path}_ca.index")).is_file()
+}
+
+/// Attach coordinates for the union of prefilter candidates, before any
+/// parallel alignment. Entry indices stay fixed. All read errors propagate.
+/// The caller must pass the complete set of target indices used by alignment.
+pub fn load_target_ca(
+    db: &mut StructDb,
+    path: &str,
+    targets: impl Iterator<Item = usize>,
+) -> Result<(), String> {
+    let ca = format!("{path}_ca");
+    let mut file = File::open(&ca).map_err(|e| format!("cannot open {ca}: {e}"))?;
+    let size = file.metadata().map_err(|e| format!("cannot stat {ca}: {e}"))?.len();
+    let size = usize::try_from(size).map_err(|_| format!("{ca}: file too large"))?;
+    let index = read_index(&ca, size)?;
+    let mut wanted = vec![false; db.n()];
+    for i in targets {
+        *wanted.get_mut(i).ok_or_else(|| format!("{ca}: invalid target {i}"))? = true;
+    }
+    let mut selected = 0usize;
+    for (i, &(_, _, len)) in index.iter().take(db.n()).enumerate() {
+        if wanted[i] {
+            selected = selected.saturating_add(len);
+        }
+    }
+    // A dense candidate set favors sequential I/O. This is a trial threshold.
+    let sparse = selected <= size / 8;
+    let mut slices = vec![(0, 0); db.n()];
+    let mut data = Vec::new();
+    if sparse {
+        let mut ranges = Vec::new();
+        for (i, &(key, off, len)) in index.iter().take(db.n()).enumerate() {
+            if wanted[i] && key == db.keys[i] && len != 0 {
+                ranges.push((off, len, i));
+            }
+        }
+        ranges.sort_unstable();
+        data.reserve_exact(selected);
+        let mut cursor = 0;
+        for (off, len, i) in ranges {
+            let start = data.len();
+            data.resize(start + len, 0);
+            if cursor != off {
+                file.seek(SeekFrom::Start(off as u64)).map_err(|e| format!("seek {ca}: {e}"))?;
+            }
+            file.read_exact(&mut data[start..]).map_err(|e| format!("read {ca} at {off}: {e}"))?;
+            cursor = off + len;
+            slices[i] = (start, len - usize::from(data[start + len - 1] == 0));
+        }
+    } else {
+        data.resize(size, 0);
+        file.read_exact(&mut data).map_err(|e| format!("read {ca}: {e}"))?;
+        for (i, &(key, off, len)) in index.iter().take(db.n()).enumerate() {
+            if key == db.keys[i] && len != 0 {
+                slices[i] = (off, len - usize::from(data[off + len - 1] == 0));
+            }
+        }
+    }
+    if crate::util::prof_enabled() {
+        eprintln!("[PROF] target CA sparse={sparse} payload_bytes={} file_bytes={size}", data.len());
+    }
+    db.ca_raw = data;
+    db.ca_slice = slices;
+    db.has_ca = true;
+    Ok(())
 }
 
 /// Decode Foldseek `_ca` entry into a reusable buffer (diff-encoded i32+i16*1000 or plain f32x3).
@@ -714,4 +793,50 @@ pub fn write_foldseek_db(path: &str, db: &StructDb, coord_store_mode: u8, write_
         let _ = writeln!(src, "{i}\t{stem}");
     }
     std::fs::write(format!("{path}.source"), src).map_err(|e| format!("write {path}.source: {e}"))
+}
+
+#[cfg(test)]
+mod sparse_ca_tests {
+    use super::*;
+
+    #[test]
+    fn subset_matches_eager_bytes_and_rejects_bad_ranges() {
+        let dir = std::env::temp_dir().join(format!("fsf_ca_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("db");
+        let path = base.to_str().unwrap();
+        let ca = format!("{path}_ca");
+        let mut db = StructDb::empty();
+        db.keys = (0..32).collect();
+        db.len = vec![3; 32];
+        let mut writer = DbWriter::create(&ca, DBTYPE_CA_ALPHA).unwrap();
+        // Physical order differs from key order. Include both coordinate formats.
+        for k in (0..32).rev() {
+            let mut payload = Vec::new();
+            encode_ca(&[[k as f32, 1.0, 2.0]; 3], 1 + (k % 2) as u8, &mut payload);
+            writer.write(k, &payload).unwrap();
+        }
+        writer.close().unwrap();
+        let raw = read_raw(&ca).unwrap();
+        load_target_ca(&mut db, path, [3, 29, 3].into_iter()).unwrap();
+        assert_eq!(db.ca_raw.len(), raw.index[3].2 + raw.index[29].2);
+        for i in [3, 29] {
+            let (o, n) = db.ca_slice[i];
+            assert_eq!(&db.ca_raw[o..o + n], raw.entry(i));
+        }
+        assert_eq!(db.ca_slice[0], (0, 0));
+        load_target_ca(&mut db, path, 0..32).unwrap();
+        assert_eq!(db.ca_raw, raw.data);
+        for i in 0..32 {
+            let mut actual = Vec::new();
+            db.decode_ca_into(i, &mut actual);
+            assert_eq!(actual, decode_ca(raw.entry(i), 3));
+        }
+        load_target_ca(&mut db, path, std::iter::empty()).unwrap();
+        assert!(db.ca_raw.is_empty());
+        assert!(load_target_ca(&mut db, path, std::iter::once(32)).is_err());
+        std::fs::write(format!("{ca}.index"), b"0\t1\t99999999\n").unwrap();
+        assert!(load_target_ca(&mut db, path, std::iter::once(0)).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

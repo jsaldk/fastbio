@@ -1,7 +1,7 @@
 use foldseek_fast::align::align_hits;
 use foldseek_fast::cli::{parse_args, usage_main, Command, VERSION};
 use foldseek_fast::cluster::{run_clustering, write_cluster_db, write_easy_cluster_outputs};
-use foldseek_fast::fsdb::{is_foldseek_db, load_structures, load_structures_opts, read_foldseek_db_opts, write_foldseek_db};
+use foldseek_fast::fsdb::{defer_target_ca, load_target_ca, is_foldseek_db, load_structures, load_structures_opts, read_foldseek_db_opts, write_foldseek_db};
 use foldseek_fast::output::{read_aln_db, write_aln_db, write_m8};
 use foldseek_fast::prefilter::run_prefilter;
 use foldseek_fast::util::effective_threads;
@@ -38,18 +38,23 @@ fn run() -> Result<(), String> {
             let qdb = load_structures_opts(&cfg.query_inputs, cfg.parse_opts, need_ca, threads)?;
             let t_q = t0.elapsed();
             let same_path = cfg.query_inputs.len() == 1 && cfg.query_inputs[0] == cfg.target_input;
-            let tdb_owned;
-            let tdb = if same_path {
+            let defer = need_ca && !same_path && defer_target_ca(&cfg.target_input);
+            let mut tdb_owned = if same_path {
                 cfg.pref.same_db = true;
                 cfg.align.same_db = true;
-                &qdb
+                None
             } else {
-                tdb_owned = load_structures_opts(&[cfg.target_input.clone()], cfg.parse_opts, need_ca, threads)?;
-                &tdb_owned
+                Some(load_structures_opts(&[cfg.target_input.clone()], cfg.parse_opts, need_ca && !defer, threads)?)
             };
             let t_load = t0.elapsed();
-            let pref = run_prefilter(&qdb, tdb, &cfg.pref)?;
+            let pref = run_prefilter(&qdb, tdb_owned.as_ref().unwrap_or(&qdb), &cfg.pref)?;
             let t_pref = t0.elapsed();
+            if let Some(target) = tdb_owned.as_mut().filter(|_| defer) {
+                let targets = pref.iter().flatten().map(|hit| hit.target as usize);
+                load_target_ca(target, &cfg.target_input, targets)?;
+            }
+            let tdb = tdb_owned.as_ref().unwrap_or(&qdb);
+            let t_coords = t0.elapsed();
             let alns = align_hits(&qdb, tdb, &pref, &cfg.align)?;
             let t_aln = t0.elapsed();
             write_m8(&cfg.out_path, &qdb, tdb, &alns, cfg.format_mode, &cfg.format_cols)?;
@@ -58,13 +63,14 @@ fn run() -> Result<(), String> {
                 let npref: usize = pref.iter().map(|v| v.len()).sum();
                 let naln: usize = alns.iter().map(|v| v.len()).sum();
                 eprintln!(
-                    "[PROF] easy-search total={:.3}s qload={:.3}s tload={:.3}s pref={:.3}s(hits={}) aln={:.3}s(hits={}) write={:.3}s",
+                    "[PROF] easy-search total={:.3}s qload={:.3}s tload={:.3}s pref={:.3}s(hits={}) coords={:.3}s aln={:.3}s(hits={}) write={:.3}s",
                     t_end.as_secs_f64(),
                     t_q.as_secs_f64(),
                     (t_load - t_q).as_secs_f64(),
                     (t_pref - t_load).as_secs_f64(),
                     npref,
-                    (t_aln - t_pref).as_secs_f64(),
+                    (t_coords - t_pref).as_secs_f64(),
+                    (t_aln - t_coords).as_secs_f64(),
                     naln,
                     (t_end - t_aln).as_secs_f64()
                 );
@@ -101,16 +107,20 @@ fn run() -> Result<(), String> {
                 || cfg.align.alignment_type == 1;
             let qdb = read_foldseek_db_opts(&qpath, need_ca, threads)?;
             let same_path = qpath == cfg.target_input;
-            let tdb_owned;
-            let tdb = if same_path {
+            let defer = need_ca && !same_path && defer_target_ca(&cfg.target_input);
+            let mut tdb_owned = if same_path {
                 cfg.pref.same_db = true;
                 cfg.align.same_db = true;
-                &qdb
+                None
             } else {
-                tdb_owned = read_foldseek_db_opts(&cfg.target_input, need_ca, threads)?;
-                &tdb_owned
+                Some(read_foldseek_db_opts(&cfg.target_input, need_ca && !defer, threads)?)
             };
-            let pref = run_prefilter(&qdb, tdb, &cfg.pref)?;
+            let pref = run_prefilter(&qdb, tdb_owned.as_ref().unwrap_or(&qdb), &cfg.pref)?;
+            if let Some(target) = tdb_owned.as_mut().filter(|_| defer) {
+                let targets = pref.iter().flatten().map(|hit| hit.target as usize);
+                load_target_ca(target, &cfg.target_input, targets)?;
+            }
+            let tdb = tdb_owned.as_ref().unwrap_or(&qdb);
             let alns = align_hits(&qdb, tdb, &pref, &cfg.align)?;
             write_aln_db(&cfg.out_path, &qdb, tdb, &alns, cfg.add_backtrace)?;
             if cfg.verbosity >= 3 {
