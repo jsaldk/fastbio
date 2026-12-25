@@ -1,0 +1,161 @@
+use ips6_postproc::index::{build_index, format_lookup_json, IndexReader};
+use std::path::Path;
+use std::process::ExitCode;
+
+fn print_usage() {
+    eprintln!(
+        "ips6-postproc {version}
+Zero-dependency InterProScan v6 ADD_XREFS indexer/lookup and REPRESENTATIVE_LOCATIONS prototype.
+
+USAGE:
+  ips6-postproc index <entries.json> <out.idx>
+  ips6-postproc lookup <out.idx> <acc>...
+  ips6-postproc --version
+  ips6-postproc --help",
+        version = env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn run() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        print_usage();
+        return Err("missing subcommand".to_string());
+    }
+
+    match args[1].as_str() {
+        "--help" | "-h" => {
+            print_usage();
+            Ok(())
+        }
+        "--version" | "-V" => {
+            println!("ips6-postproc {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        "index" => {
+            if args.len() != 4 {
+                print_usage();
+                return Err("index requires <entries.json> <out.idx>".to_string());
+            }
+            let stats = build_index(Path::new(&args[2]), Path::new(&args[3]))?;
+            let ratio = if stats.input_bytes > 0 {
+                (stats.output_bytes as f64 / stats.input_bytes as f64) * 100.0
+            } else {
+                0.0
+            };
+            eprintln!(
+                "indexed {} entries: {} -> {} bytes ({:.1}%), dbs={}, types={}, rep_types={}",
+                stats.entry_count,
+                stats.input_bytes,
+                stats.output_bytes,
+                ratio,
+                stats.db_count,
+                stats.type_count,
+                stats.rep_type_count
+            );
+            Ok(())
+        }
+        "lookup" => {
+            if args.len() < 4 {
+                print_usage();
+                return Err("lookup requires <out.idx> <acc>...".to_string());
+            }
+            let mut reader = IndexReader::open(Path::new(&args[2]))?;
+            let mut results = Vec::with_capacity(args.len() - 3);
+            for acc in &args[3..] {
+                let entry = reader.lookup(acc)?;
+                results.push((acc.clone(), entry));
+            }
+            println!("{}", format_lookup_json(&results));
+            Ok(())
+        }
+        other => {
+            print_usage();
+            Err(format!("unknown subcommand '{}'", other))
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {}", err);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ips6_postproc::index::{build_index_from_bytes, IndexReader};
+    use std::path::PathBuf;
+
+    fn temp_idx_path(name: &str) -> PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!("ips6_postproc_{}_{}.idx", name, std::process::id()));
+        p
+    }
+
+    #[test]
+    fn roundtrip_index_and_lookup() {
+        let sample = br#"{
+  "IPR000001": {
+    "name": "Kringle",
+    "description": "Kringle domain\nwith \"quotes\" and \u00e9",
+    "type": "Domain",
+    "integrated": null,
+    "representative": {"type": "domain", "index": 0},
+    "database": "InterPro"
+  },
+  "ANF00015": {
+    "name": "Spurious_ORF_15",
+    "description": "tRNA translation",
+    "type": "Region",
+    "integrated": null,
+    "representative": {"type": null, "index": 0},
+    "database": "AntiFam"
+  },
+  "PF00001": {
+    "name": "7tm_1",
+    "description": "7 transmembrane receptor",
+    "type": "Family",
+    "integrated": "IPR000276",
+    "representative": {"type": "family", "index": 2},
+    "database": "Pfam"
+  }
+}"#;
+        let idx_path = temp_idx_path("roundtrip");
+        let stats = build_index_from_bytes(sample, &idx_path).expect("build_index failed");
+        assert_eq!(stats.entry_count, 3);
+        assert_eq!(stats.db_count, 3);
+        assert_eq!(stats.type_count, 3);
+        assert_eq!(stats.rep_type_count, 2);
+
+        let mut reader = IndexReader::open(&idx_path).expect("open failed");
+        let anf = reader.lookup("ANF00015").unwrap().unwrap();
+        assert_eq!(anf.name.as_deref(), Some("Spurious_ORF_15"));
+        assert_eq!(anf.description.as_deref(), Some("tRNA translation"));
+        assert_eq!(anf.entry_type.as_deref(), Some("Region"));
+        assert_eq!(anf.integrated, None);
+        assert_eq!(anf.representative_type, None);
+        assert_eq!(anf.representative_index, 0);
+        assert_eq!(anf.database.as_deref(), Some("AntiFam"));
+
+        let ipr = reader.lookup("IPR000001").unwrap().unwrap();
+        assert_eq!(
+            ipr.description.as_deref(),
+            Some("Kringle domain\nwith \"quotes\" and \u{00e9}")
+        );
+        assert_eq!(ipr.representative_type.as_deref(), Some("domain"));
+
+        let pf = reader.lookup("PF00001").unwrap().unwrap();
+        assert_eq!(pf.integrated.as_deref(), Some("IPR000276"));
+        assert_eq!(pf.representative_type.as_deref(), Some("family"));
+        assert_eq!(pf.representative_index, 2);
+
+        assert!(reader.lookup("DOES_NOT_EXIST").unwrap().is_none());
+
+        let _ = std::fs::remove_file(&idx_path);
+    }
+}

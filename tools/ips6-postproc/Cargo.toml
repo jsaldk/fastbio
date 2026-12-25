@@ -1,0 +1,18 @@
+[package]
+name = "ips6-postproc"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency Rust prototype for InterProScan v6 ADD_XREFS indexing/lookup and REPRESENTATIVE_LOCATIONS selection"
+
+[[bin]]
+name = "ips6-postproc"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = true
