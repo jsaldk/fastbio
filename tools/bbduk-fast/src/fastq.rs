@@ -184,9 +184,13 @@ impl SeqReader {
     }
 
     /// Zero-per-read-allocation raw FASTQ chunk reader using unconditional SIMD memchr(b'\n').
-    /// Copies up to `max_records` complete 4-line FASTQ records into one contiguous `Vec<u8>`.
-    pub fn read_raw_fastq_chunk(&mut self, max_records: usize) -> Result<RawFastqChunk, String> {
-        let mut out = Vec::with_capacity((max_records * 340).min(2 * 1024 * 1024));
+    /// Copies up to `max_records` complete 4-line FASTQ records into the provided reusable `Vec<u8>`.
+    pub fn read_raw_fastq_chunk_into(
+        &mut self,
+        max_records: usize,
+        mut out: Vec<u8>,
+    ) -> Result<RawFastqChunk, String> {
+        out.clear();
         let mut count = 0usize;
         let mut lines_in_rec = 0usize;
 

@@ -230,6 +230,7 @@ impl Default for Config {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum CliAction {
     Run(Config),
     Help,
@@ -888,7 +889,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliAction, 
 
 pub fn print_help() {
     eprintln!(
-        "bbduk-fast v0.1.0 (clean-room Rust + C11 SIMD acceleration of BBDuk / BBTools 38.94)\n\
+        "bbduk-fast v0.2.0 (clean-room Rust + C11 SIMD acceleration of BBDuk / BBTools 38.94)\n\
          \n\
          Usage: bbduk.sh in=<file> [in2=<file>] out=<file> [out2=<file>] [ref=<a.fa,b.fa>] [options]\n\
          \n\

@@ -615,7 +615,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><b><a href="tools/bbduk-fast/README.md">bbduk-fast</a></b><br><sub>BBTools BBDuk 38.94 · <a href="https://sourceforge.net/projects/bbmap/">Code</a> · <a href="https://doi.org/10.1371/journal.pone.0185056">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-3-6-5-2x.svg" alt="3.6-5.2x"><br><sub>5.2× 1M PE adapt+qtrim (16t; 8–22× on 30k) · 4.7× PhiX</sub></td>
+      <td><img height="20" src="assets/badges/cpu-3-6-5-2x.svg" alt="3.6-5.2x"><br><sub>5.2× 1M PE adapt+qtrim (16t; 8–22× on 30k) · 4.7× PhiX · v0.2.0: −13.5% PhiX / −7.3% PE CPU (8t) · −22% qtrim RSS vs v0.1.0</sub></td>
       <td><sub>3.43s → <b>0.66s</b> (1M PE, 16t) · 11.2s → <b>2.39s</b> (PhiX, 1t)</sub></td>
       <td><sub>711M → <b>115M</b> (−6.2×) · 367M → <b>5M</b> (1t, −73×)</sub></td>
       <td><sub>100% byte-exact <code>cmp</code> (23/23 verified, 1t=16t)</sub></td>

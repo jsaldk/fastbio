@@ -11,7 +11,7 @@ use crate::trim::{
     ReadView,
 };
 use flate2::write::GzEncoder;
-use flate2::Compression;
+use flate2::{Compress, Compression, Crc, FlushCompress, Status};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -19,6 +19,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+
+type RecycledBufs = (Option<Vec<u8>>, Option<Vec<u8>>);
 
 const CHUNK_RECORDS: usize = 2048;
 
@@ -297,18 +299,68 @@ impl OutStream {
     }
 }
 
-fn compress_member(data: &[u8], ziplevel: u32) -> Result<Vec<u8>, String> {
+const GZIP_HEADER: [u8; 10] = [0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff];
+
+struct GzMemberCompressor {
+    compress: Compress,
+    crc: Crc,
+}
+
+impl GzMemberCompressor {
+    fn new(ziplevel: u32) -> Self {
+        Self {
+            compress: Compress::new(Compression::new(ziplevel), false),
+            crc: Crc::new(),
+        }
+    }
+
+    fn compress_into(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+        out.clear();
+        if data.is_empty() {
+            return Ok(());
+        }
+        let est = (data.len() / 2 + 64).max(128);
+        if out.capacity() < est {
+            out.reserve(est - out.capacity());
+        }
+        out.extend_from_slice(&GZIP_HEADER);
+        self.compress.reset();
+        self.crc.reset();
+        self.crc.update(data);
+
+        let mut in_pos = 0usize;
+        loop {
+            let before_in = self.compress.total_in() as usize;
+            let status = self
+                .compress
+                .compress_vec(&data[in_pos..], out, FlushCompress::Finish)
+                .map_err(|e| format!("Gzip compression error: {}", e))?;
+            in_pos += (self.compress.total_in() as usize) - before_in;
+            match status {
+                Status::StreamEnd => break,
+                Status::Ok | Status::BufError => {
+                    if out.capacity() == out.len() {
+                        out.reserve(out.len().max(4096));
+                    }
+                }
+            }
+        }
+        out.extend_from_slice(&self.crc.sum().to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        Ok(())
+    }
+}
+
+fn compress_member_with(
+    comp: &mut GzMemberCompressor,
+    data: &[u8],
+) -> Result<Vec<u8>, String> {
     if data.is_empty() {
         return Ok(Vec::new());
     }
-    let mut enc = GzEncoder::new(
-        Vec::with_capacity(data.len() / 2 + 64),
-        Compression::new(ziplevel),
-    );
-    enc.write_all(data)
-        .map_err(|e| format!("Gzip compression error: {}", e))?;
-    enc.finish()
-        .map_err(|e| format!("Gzip finish error: {}", e))
+    let mut out = Vec::with_capacity(data.len() / 2 + 64);
+    comp.compress_into(data, &mut out)?;
+    Ok(out)
 }
 
 #[inline]
@@ -393,7 +445,7 @@ impl<'a> WorkerCtx<'a> {
         qout_offset: u8,
     ) -> Self {
         let trim_e = phred_to_prob_error(cfg.trimq as f64) as f32;
-        let nprob = (trim_e * 1.1f32).min(1.0f32).max(0.75f32);
+        let nprob = (trim_e * 1.1f32).clamp(0.75f32, 1.0f32);
         let fast_min_q = compute_fast_min_q(&tables.prob_error, trim_e);
         let do_kmer_trimming = table.stored_kmers > 0 && cfg.ktrim != KtrimMode::None;
         let do_kmer_filtering = table.stored_kmers > 0 && cfg.ktrim == KtrimMode::None;
@@ -590,8 +642,7 @@ impl<'a> WorkerCtx<'a> {
         let mut found = 0u32;
         let pad = self.cfg.trim_pad;
         let bases = r.bases();
-        for i in start..stop {
-            let b = bases[i];
+        for (i, &b) in bases.iter().enumerate().take(stop).skip(start) {
             let x = crate::kmer::base_to_num0(b);
             let x2 = crate::kmer::base_to_comp0(b);
             kmer = ((kmer << 2) | x) & self.table.mask;
@@ -713,6 +764,7 @@ impl<'a> WorkerCtx<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn process_pair_views(
         &mut self,
         mut r1: ReadView<'_>,
@@ -1254,25 +1306,26 @@ impl<'a> WorkerCtx<'a> {
         }
 
         // 8. Entropy filtering
-        if !remove && self.entropy_tracker.is_some() {
-            let r1_fail = !self.is_discarded(&r1)
-                && !self.entropy_tracker.as_mut().unwrap().passes(r1.bases());
-            if r1_fail {
-                self.set_discarded(&mut r1);
-            }
-            if let Some(ref mut r2m) = r2 {
-                let r2_fail = !self.is_discarded(r2m)
-                    && !self.entropy_tracker.as_mut().unwrap().passes(r2m.bases());
-                if r2_fail {
-                    self.set_discarded(r2m);
+        if !remove {
+            if let Some(mut tracker) = self.entropy_tracker.take() {
+                let r1_fail = !self.is_discarded(&r1) && !tracker.passes(r1.bases());
+                if r1_fail {
+                    self.set_discarded(&mut r1);
                 }
-            }
-            if self.should_remove(&r1, r2.as_ref()) {
-                stats.bases_efiltered +=
-                    (r1.len() + r2.as_ref().map(|r| r.len()).unwrap_or(0)) as u64;
-                stats.reads_efiltered += pair_count;
-                remove = true;
-                send_to_bad = true;
+                if let Some(ref mut r2m) = r2 {
+                    let r2_fail = !self.is_discarded(r2m) && !tracker.passes(r2m.bases());
+                    if r2_fail {
+                        self.set_discarded(r2m);
+                    }
+                }
+                self.entropy_tracker = Some(tracker);
+                if self.should_remove(&r1, r2.as_ref()) {
+                    stats.bases_efiltered +=
+                        (r1.len() + r2.as_ref().map(|r| r.len()).unwrap_or(0)) as u64;
+                    stats.reads_efiltered += pair_count;
+                    remove = true;
+                    send_to_bad = true;
+                }
             }
         }
 
@@ -1379,6 +1432,7 @@ impl<'a> WorkerCtx<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn process_payload(
         &mut self,
         payload: InputPayload,
@@ -1391,7 +1445,7 @@ impl<'a> WorkerCtx<'a> {
         outm1: &mut Vec<u8>,
         outm2: &mut Vec<u8>,
         outs: &mut Vec<u8>,
-    ) -> Result<(), String> {
+    ) -> Result<RecycledBufs, String> {
         match payload {
             InputPayload::FastqRaw {
                 mut buf1,
@@ -1430,7 +1484,7 @@ impl<'a> WorkerCtx<'a> {
                     self.spans1 = spans1;
                     self.spans2 = spans2;
                 } else if interleaved {
-                    if self.spans1.len() % 2 != 0 {
+                    if !self.spans1.len().is_multiple_of(2) {
                         return Err("Interleaved input has an odd number of reads".to_string());
                     }
                     let n_pairs = (self.spans1.len() / 2).min(max_pairs);
@@ -1466,8 +1520,8 @@ impl<'a> WorkerCtx<'a> {
                 } else {
                     let n = self.spans1.len().min(max_pairs);
                     let spans1 = std::mem::take(&mut self.spans1);
-                    for i in 0..n {
-                        let v1 = view_from_span(&mut buf1, spans1[i]);
+                    for &sp in spans1.iter().take(n) {
+                        let v1 = view_from_span(&mut buf1, sp);
                         self.process_pair_views(
                             v1,
                             None,
@@ -1482,6 +1536,7 @@ impl<'a> WorkerCtx<'a> {
                     }
                     self.spans1 = spans1;
                 }
+                Ok((Some(buf1), buf2))
             }
             InputPayload::Records { mut r1, mut r2 } => {
                 if let Some(ref mut v2) = r2 {
@@ -1516,9 +1571,9 @@ impl<'a> WorkerCtx<'a> {
                         );
                     }
                 }
+                Ok((None, None))
             }
         }
-        Ok(())
     }
 }
 
@@ -1560,9 +1615,15 @@ pub fn run_pipeline(cfg: &Config, table: Arc<KmerTable>) -> Result<RunStats, Str
         } else {
             CHUNK_RECORDS
         };
-        let c1 = reader1.read_raw_fastq_chunk(req1)?;
+        let c1 = reader1.read_raw_fastq_chunk_into(
+            req1,
+            Vec::with_capacity((req1 * 340).min(2 * 1024 * 1024)),
+        )?;
         let c2 = if let Some(ref mut r2) = reader2 {
-            let x = r2.read_raw_fastq_chunk(CHUNK_RECORDS)?;
+            let x = r2.read_raw_fastq_chunk_into(
+                CHUNK_RECORDS,
+                Vec::with_capacity((CHUNK_RECORDS * 340).min(2 * 1024 * 1024)),
+            )?;
             if x.count != c1.count {
                 return Err(format!(
                     "Paired input files have mismatched read counts ({} vs {})",
@@ -1740,6 +1801,17 @@ pub fn run_pipeline(cfg: &Config, table: Arc<KmerTable>) -> Result<RunStats, Str
         let mut b_outm1 = Vec::new();
         let mut b_outm2 = Vec::new();
         let mut b_outs = Vec::new();
+        let mut gz_comp = if spec.out1_gz
+            || spec.out2_gz
+            || spec.outm1_gz
+            || spec.outm2_gz
+            || spec.outs_gz
+        {
+            Some(GzMemberCompressor::new(cfg.ziplevel))
+        } else {
+            None
+        };
+        let mut gz_buf = Vec::new();
 
         let mut cur_payload = first_payload;
         let mut cur_pairs = first_pairs;
@@ -1767,7 +1839,7 @@ pub fn run_pipeline(cfg: &Config, table: Arc<KmerTable>) -> Result<RunStats, Str
             b_outm2.clear();
             b_outs.clear();
 
-            ctx.process_payload(
+            let (recycled_b1, recycled_b2) = ctx.process_payload(
                 cur_payload,
                 &in1_label,
                 &in2_label,
@@ -1782,40 +1854,40 @@ pub fn run_pipeline(cfg: &Config, table: Arc<KmerTable>) -> Result<RunStats, Str
 
             if let Some(ref mut s) = out1_stream {
                 if spec.out1_gz {
-                    let gz = compress_member(&b_out1, cfg.ziplevel)?;
-                    s.write_chunk(&gz)?;
+                    gz_comp.as_mut().unwrap().compress_into(&b_out1, &mut gz_buf)?;
+                    s.write_chunk(&gz_buf)?;
                 } else {
                     s.write_chunk(&b_out1)?;
                 }
             }
             if let Some(ref mut s) = out2_stream {
                 if spec.out2_gz {
-                    let gz = compress_member(&b_out2, cfg.ziplevel)?;
-                    s.write_chunk(&gz)?;
+                    gz_comp.as_mut().unwrap().compress_into(&b_out2, &mut gz_buf)?;
+                    s.write_chunk(&gz_buf)?;
                 } else {
                     s.write_chunk(&b_out2)?;
                 }
             }
             if let Some(ref mut s) = outm1_stream {
                 if spec.outm1_gz {
-                    let gz = compress_member(&b_outm1, cfg.ziplevel)?;
-                    s.write_chunk(&gz)?;
+                    gz_comp.as_mut().unwrap().compress_into(&b_outm1, &mut gz_buf)?;
+                    s.write_chunk(&gz_buf)?;
                 } else {
                     s.write_chunk(&b_outm1)?;
                 }
             }
             if let Some(ref mut s) = outm2_stream {
                 if spec.outm2_gz {
-                    let gz = compress_member(&b_outm2, cfg.ziplevel)?;
-                    s.write_chunk(&gz)?;
+                    gz_comp.as_mut().unwrap().compress_into(&b_outm2, &mut gz_buf)?;
+                    s.write_chunk(&gz_buf)?;
                 } else {
                     s.write_chunk(&b_outm2)?;
                 }
             }
             if let Some(ref mut s) = outs_stream {
                 if spec.outs_gz {
-                    let gz = compress_member(&b_outs, cfg.ziplevel)?;
-                    s.write_chunk(&gz)?;
+                    gz_comp.as_mut().unwrap().compress_into(&b_outs, &mut gz_buf)?;
+                    s.write_chunk(&gz_buf)?;
                 } else {
                     s.write_chunk(&b_outs)?;
                 }
@@ -1831,9 +1903,15 @@ pub fn run_pipeline(cfg: &Config, table: Arc<KmerTable>) -> Result<RunStats, Str
                 } else {
                     CHUNK_RECORDS
                 };
-                let c1 = reader1.read_raw_fastq_chunk(req1)?;
+                let c1 = reader1.read_raw_fastq_chunk_into(
+                    req1,
+                    recycled_b1.unwrap_or_else(|| Vec::with_capacity((req1 * 340).min(2 * 1024 * 1024))),
+                )?;
                 let c2 = if let Some(ref mut r2) = reader2 {
-                    let x = r2.read_raw_fastq_chunk(CHUNK_RECORDS)?;
+                    let x = r2.read_raw_fastq_chunk_into(
+                        CHUNK_RECORDS,
+                        recycled_b2.unwrap_or_else(|| Vec::with_capacity((CHUNK_RECORDS * 340).min(2 * 1024 * 1024))),
+                    )?;
                     if x.count != c1.count {
                         return Err(format!(
                             "Paired input files have mismatched read counts ({} vs {})",
@@ -1919,7 +1997,7 @@ pub fn run_pipeline(cfg: &Config, table: Arc<KmerTable>) -> Result<RunStats, Str
     // Multi-threaded deadlock-free pipeline with parallel PE reader, buffer recycling (zero steady-state mmap/munmap), ordered writer
     let in_q = Arc::new(BoundedQueue::<InputChunk>::new(threads + 4));
     let out_q = Arc::new(BoundedQueue::<OutputChunk>::new(threads + 4));
-    let buf_pool = Arc::new(BoundedQueue::<Vec<u8>>::new(threads * 3 + 8));
+    let buf_pool = Arc::new(BoundedQueue::<Vec<u8>>::new(threads * 3 + 6));
     let r2_q: Option<Arc<BoundedQueue<Result<RawFastqChunk, String>>>> =
         if fastq_fast_path && reader2.is_some() {
             Some(Arc::new(BoundedQueue::new(6)))
@@ -1951,9 +2029,13 @@ pub fn run_pipeline(cfg: &Config, table: Arc<KmerTable>) -> Result<RunStats, Str
     // Optional parallel reader2 thread for paired-end FASTQ (2x faster .fq.gz decompression!)
     let r2_handle = if let (Some(q), Some(mut r2)) = (r2_q.clone(), reader2.take()) {
         let abort_r2 = Arc::clone(&abort);
+        let pool_r2 = Arc::clone(&buf_pool);
         Some(thread::spawn(move || {
             while !abort_r2.load(Ordering::Acquire) {
-                match r2.read_raw_fastq_chunk(CHUNK_RECORDS) {
+                let buf = pool_r2
+                    .try_pop()
+                    .unwrap_or_else(|| Vec::with_capacity((CHUNK_RECORDS * 340).min(2 * 1024 * 1024)));
+                match r2.read_raw_fastq_chunk_into(CHUNK_RECORDS, buf) {
                     Ok(chunk) => {
                         let empty = chunk.count == 0;
                         if q.push(Ok(chunk)).is_err() || empty {
@@ -2072,6 +2154,16 @@ pub fn run_pipeline(cfg: &Config, table: Arc<KmerTable>) -> Result<RunStats, Str
             let mut b_outm1 = Vec::new();
             let mut b_outm2 = Vec::new();
             let mut b_outs = Vec::new();
+            let mut gz_comp = if spec.out1_gz
+                || spec.out2_gz
+                || spec.outm1_gz
+                || spec.outm2_gz
+                || spec.outs_gz
+            {
+                Some(GzMemberCompressor::new(cfg_w.ziplevel))
+            } else {
+                None
+            };
 
             while let Some(chunk) = in_q.pop() {
                 if abort.load(Ordering::Acquire) {
@@ -2093,7 +2185,7 @@ pub fn run_pipeline(cfg: &Config, table: Arc<KmerTable>) -> Result<RunStats, Str
                 b_outm2.clear();
                 b_outs.clear();
 
-                if let Err(e) = ctx.process_payload(
+                let (rec1, rec2) = match ctx.process_payload(
                     chunk.payload,
                     &l1,
                     &l2,
@@ -2105,36 +2197,50 @@ pub fn run_pipeline(cfg: &Config, table: Arc<KmerTable>) -> Result<RunStats, Str
                     &mut b_outm2,
                     &mut b_outs,
                 ) {
-                    record_error(e, &first_err, &abort, &in_q, &out_q, &r2_q);
-                    break;
+                    Ok(v) => v,
+                    Err(e) => {
+                        record_error(e, &first_err, &abort, &in_q, &out_q, &r2_q);
+                        break;
+                    }
+                };
+                if let Some(mut b) = rec1 {
+                    if b.capacity() >= 128 * 1024 {
+                        b.clear();
+                        buf_pool.try_push(b);
+                    }
+                }
+                if let Some(mut b) = rec2 {
+                    if b.capacity() >= 128 * 1024 {
+                        b.clear();
+                        buf_pool.try_push(b);
+                    }
                 }
 
-                let zl = cfg_w.ziplevel;
                 let oc_res = (|| -> Result<OutputChunk, String> {
                     Ok(OutputChunk {
                         id: chunk.id,
                         out1: if spec.out1_gz {
-                            compress_member(&b_out1, zl)?
+                            compress_member_with(gz_comp.as_mut().unwrap(), &b_out1)?
                         } else {
                             std::mem::take(&mut b_out1)
                         },
                         out2: if spec.out2_gz {
-                            compress_member(&b_out2, zl)?
+                            compress_member_with(gz_comp.as_mut().unwrap(), &b_out2)?
                         } else {
                             std::mem::take(&mut b_out2)
                         },
                         outm1: if spec.outm1_gz {
-                            compress_member(&b_outm1, zl)?
+                            compress_member_with(gz_comp.as_mut().unwrap(), &b_outm1)?
                         } else {
                             std::mem::take(&mut b_outm1)
                         },
                         outm2: if spec.outm2_gz {
-                            compress_member(&b_outm2, zl)?
+                            compress_member_with(gz_comp.as_mut().unwrap(), &b_outm2)?
                         } else {
                             std::mem::take(&mut b_outm2)
                         },
                         outs: if spec.outs_gz {
-                            compress_member(&b_outs, zl)?
+                            compress_member_with(gz_comp.as_mut().unwrap(), &b_outs)?
                         } else {
                             std::mem::take(&mut b_outs)
                         },
@@ -2199,7 +2305,12 @@ pub fn run_pipeline(cfg: &Config, table: Arc<KmerTable>) -> Result<RunStats, Str
             } else {
                 CHUNK_RECORDS
             };
-            let c1 = match reader1.read_raw_fastq_chunk(req1) {
+            let c1 = match reader1.read_raw_fastq_chunk_into(
+                req1,
+                buf_pool
+                    .try_pop()
+                    .unwrap_or_else(|| Vec::with_capacity((req1 * 340).min(2 * 1024 * 1024))),
+            ) {
                 Ok(v) => v,
                 Err(e) => {
                     record_error(e, &first_err, &abort, &in_q, &out_q, &r2_q);

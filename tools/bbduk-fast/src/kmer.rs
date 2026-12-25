@@ -191,7 +191,9 @@ impl KmerTable {
             .saturating_mul(mult_main)
             .saturating_add(est_short_kmers.saturating_mul(mult_short))
             .max(64);
-        let init_cap = (est_total.saturating_mul(2)).next_power_of_two().min(1 << 26).max(1024);
+        let init_cap = (est_total.saturating_mul(2))
+            .next_power_of_two()
+            .clamp(1024, 1 << 26);
 
         let mut table = Self {
             bloom: Vec::new(),
@@ -381,12 +383,13 @@ impl KmerTable {
     }
 
     fn build_bloom(&mut self) {
-        // Keep Bloom filter L2-cache resident (<= 512 KiB for typical adapter/PhiX tables <= 600K keys)
-        let raw_blocks = ((self.stored_kmers.max(64) * 8) / 64)
+        // 16 bits/key with 4 hash bits per 64-bit block (~0.24% FP rate, ~19x fewer L3/DRAM table misses
+        // than the old 8-bits/2-hash filter). Cap at 1 MiB for <= 600K keys (fits in L2/L3 cache).
+        let raw_blocks = ((self.stored_kmers.max(64) * 16) / 64)
             .next_power_of_two()
             .max(64);
         let blocks = if self.stored_kmers <= 600_000 {
-            raw_blocks.min(65_536) // <= 512 KiB (fits inside per-core L2 cache)
+            raw_blocks.min(131_072) // <= 1 MiB
         } else {
             raw_blocks
         };
@@ -396,7 +399,10 @@ impl KmerTable {
             if k != EMPTY_KEY {
                 let h = mix64(k);
                 let block = (h & bloom_mask) as usize;
-                let bmask = (1u64 << ((h >> 32) & 63)) | (1u64 << ((h >> 38) & 63));
+                let bmask = (1u64 << ((h >> 32) & 63))
+                    | (1u64 << ((h >> 38) & 63))
+                    | (1u64 << ((h >> 44) & 63))
+                    | (1u64 << ((h >> 50) & 63));
                 bloom[block] |= bmask;
             }
         }
@@ -432,7 +438,10 @@ impl KmerTable {
             return 0;
         }
         let h = mix64(key);
-        let bmask = (1u64 << ((h >> 32) & 63)) | (1u64 << ((h >> 38) & 63));
+        let bmask = (1u64 << ((h >> 32) & 63))
+            | (1u64 << ((h >> 38) & 63))
+            | (1u64 << ((h >> 44) & 63))
+            | (1u64 << ((h >> 50) & 63));
         if (self.bloom[(h & self.bloom_mask) as usize] & bmask) != bmask {
             return 0;
         }
@@ -451,7 +460,7 @@ impl KmerTable {
 
     #[inline]
     pub fn get_value(&self, kmer: u64, rkmer: u64, len: usize, qpos: usize, qhdist: usize) -> u32 {
-        if self.qskip > 1 && (qpos % self.qskip != 0) {
+        if self.qskip > 1 && !qpos.is_multiple_of(self.qskip) {
             return 0;
         }
         let key = self.to_value(kmer, rkmer, len);
@@ -499,8 +508,7 @@ impl KmerTable {
         let mut kmer = 0u64;
         let mut rkmer = 0u64;
         let mut len = 0usize;
-        for i in start..stop {
-            let b = bases[i];
+        for (i, &b) in bases.iter().enumerate().take(stop).skip(start) {
             let x = base_to_num0(b);
             let x2 = base_to_comp0(b);
             kmer = ((kmer << 2) | x) & self.mask;
@@ -549,8 +557,7 @@ impl KmerTable {
             let mut rkmer = 0u64;
             let mut len = 0usize;
             let lim = self.k.min(stop);
-            for i in start..lim {
-                let b = bases[i];
+            for (i, &b) in bases.iter().enumerate().take(lim).skip(start) {
                 let x = base_to_num0(b);
                 let x2 = base_to_comp0(b);
                 kmer = ((kmer << 2) | x) & self.mask;
@@ -623,8 +630,7 @@ impl KmerTable {
         let mut kmer = 0u64;
         let mut rkmer = 0u64;
         let mut len = 0usize;
-        for i in start..stop {
-            let b = bases[i];
+        for (i, &b) in bases.iter().enumerate().take(stop).skip(start) {
             let x = base_to_num0(b);
             let x2 = base_to_comp0(b);
             kmer = ((kmer << 2) | x) & self.mask;

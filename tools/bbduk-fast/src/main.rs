@@ -265,12 +265,12 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(CliAction::Version) => {
-            println!("bbduk-fast 0.1.0 (BBDuk 38.94 compatible)");
+            println!("bbduk-fast 0.2.0 (BBDuk 38.94 compatible)");
             ExitCode::SUCCESS
         }
         Ok(CliAction::Info) => {
             println!(
-                "bbduk-fast 0.1.0 | simd={} (level={}) | backend=rust+c11+zlib-rs",
+                "bbduk-fast 0.2.0 | simd={} (level={}) | backend=rust+c11+zlib-rs",
                 simd::simd_name(),
                 simd::simd_level()
             );

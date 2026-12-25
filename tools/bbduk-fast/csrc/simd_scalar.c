@@ -59,7 +59,10 @@ static inline uint64_t bbduk_mix64(uint64_t x) {
 }
 
 static inline uint32_t bbduk_table_lookup(const BbdukKmerTableView *tbl, uint64_t key, uint64_t h) {
-    const uint64_t bmask = (1ULL << ((h >> 32) & 63U)) | (1ULL << ((h >> 38) & 63U));
+    const uint64_t bmask = (1ULL << ((h >> 32) & 63U))
+                         | (1ULL << ((h >> 38) & 63U))
+                         | (1ULL << ((h >> 44) & 63U))
+                         | (1ULL << ((h >> 50) & 63U));
     if ((tbl->bloom[h & tbl->bloom_mask] & bmask) != bmask) {
         return 0;
     }

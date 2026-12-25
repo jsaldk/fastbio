@@ -1,6 +1,21 @@
 use crate::kmer::{base_to_num0, is_defined_base};
 use crate::simd::{self, BbdukOverlapParams};
 
+const IS_DEFINED_LUT: [bool; 256] = {
+    let mut t = [false; 256];
+    t[b'A' as usize] = true;
+    t[b'C' as usize] = true;
+    t[b'G' as usize] = true;
+    t[b'T' as usize] = true;
+    t[b'U' as usize] = true;
+    t[b'a' as usize] = true;
+    t[b'c' as usize] = true;
+    t[b'g' as usize] = true;
+    t[b't' as usize] = true;
+    t[b'u' as usize] = true;
+    t
+};
+
 pub struct QualityTables {
     pub prob_error: [f32; 128],
     pub sum_095: Vec<f32>,
@@ -9,8 +24,8 @@ pub struct QualityTables {
 impl QualityTables {
     pub fn new() -> Self {
         let mut prob_error = [0.0f32; 128];
-        for i in 0..128 {
-            prob_error[i] = 10.0f64.powf(-0.1 * (i as f64)) as f32;
+        for (i, slot) in prob_error.iter_mut().enumerate() {
+            *slot = 10.0f64.powf(-0.1 * (i as f64)) as f32;
         }
         prob_error[0] = 0.75f32;
         prob_error[1] = 0.7f32;
@@ -52,8 +67,8 @@ pub fn prob_error_to_phred_double(prob: f64) -> f64 {
 }
 
 pub fn compute_fast_min_q(prob_error: &[f32; 128], avg_error_rate: f32) -> u8 {
-    for q in 1..128usize {
-        if prob_error[q] < avg_error_rate {
+    for (q, &pe) in prob_error.iter().enumerate().skip(1) {
+        if pe < avg_error_rate {
             return q as u8;
         }
     }
@@ -142,11 +157,17 @@ impl<'a> ReadView<'a> {
             max_bases.min(quals.len())
         };
         let mut sum = 0.0f32;
-        for i in 0..limit {
-            let d = is_defined_base(bases[i]);
-            if d || count_undefined {
+        if count_undefined {
+            for i in 0..limit {
+                let d = IS_DEFINED_LUT[bases[i] as usize];
                 let q = if d { quals[i] } else { 0 };
-                sum += tables.prob_error[(q as usize).min(127)];
+                sum += tables.prob_error[(q as usize) & 127];
+            }
+        } else {
+            for i in 0..limit {
+                if IS_DEFINED_LUT[bases[i] as usize] {
+                    sum += tables.prob_error[(quals[i] as usize) & 127];
+                }
             }
         }
         sum
@@ -380,9 +401,9 @@ impl EntropyTracker {
         let mask = kmer_space - 1;
         let mut entropy_table = vec![0.0f64; window_kmers + 2];
         let mult = 1.0f64 / (window_kmers as f64);
-        for i in 1..entropy_table.len() {
+        for (i, slot) in entropy_table.iter_mut().enumerate().skip(1) {
             let pk = (i as f64) * mult;
-            entropy_table[i] = pk * pk.ln();
+            *slot = pk * pk.ln();
         }
         let entropy_mult = -1.0f64 / (window_kmers as f64).ln();
         Self {
