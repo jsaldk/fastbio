@@ -1249,7 +1249,8 @@ pub fn decompress_stream_auto<R: Read + Send, W: Write>(
     let cancelled = AtomicBool::new(false);
     let mut read_err: Option<io::Error> = None;
     let mut write_err: Option<io::Error> = None;
-    let mut fallback_prefix: Option<(u64, Vec<u8>)> = None;
+    type MixedTail<T> = (BufReader<T>, u64, Vec<u8>);
+    let mut fallback_tail: Option<MixedTail<R>> = None;
 
     thread::scope(|s| {
         for _ in 0..threads {
@@ -1311,7 +1312,7 @@ pub fn decompress_stream_auto<R: Read + Send, W: Write>(
 
         // Dispatch block 0 first, then stream subsequent blocks.
         let cancelled_r = &cancelled;
-        let reader_handle = s.spawn(move || -> io::Result<Option<(u64, Vec<u8>)>> {
+        let reader_handle = s.spawn(move || -> io::Result<Option<MixedTail<R>>> {
             if work_tx.send((0, first_buf)).is_err() {
                 return Ok(None);
             }
@@ -1331,7 +1332,7 @@ pub fn decompress_stream_auto<R: Read + Send, W: Write>(
                     Some((false, _)) => {
                         // Mid-stream non-BGZF concatenated member: drain workers then stream tail.
                         drop(work_tx);
-                        return Ok(Some((seq, in_buf)));
+                        return Ok(Some((br, seq, in_buf)));
                     }
                     Some((true, _)) => {
                         if cancelled_r.load(Ordering::Acquire)
@@ -1380,7 +1381,7 @@ pub fn decompress_stream_auto<R: Read + Send, W: Write>(
         drop(res_rx);
 
         match reader_handle.join() {
-            Ok(Ok(tail)) => fallback_prefix = tail,
+            Ok(Ok(tail)) => fallback_tail = tail,
             Ok(Err(e)) => read_err = Some(e),
             Err(_) => read_err = Some(io::Error::other("BGZF reader thread panicked")),
         }
@@ -1392,14 +1393,11 @@ pub fn decompress_stream_auto<R: Read + Send, W: Write>(
     if let Some(e) = read_err {
         return Err(e);
     }
-    if let Some((_tail_seq, prefix)) = fallback_prefix {
-        // Rare mixed BGZF + ordinary gzip tail: return explicit error if we don't hold the reader.
-        if !prefix.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "non-BGZF member encountered mid-stream in parallel BGZF mode; retry with -p 1",
-            ));
-        }
+    if let Some((br, _tail_seq, prefix)) = fallback_tail {
+        // Mixed BGZF prefix + ordinary gzip tail: flush ordered BGZF output and stream remainder.
+        bw.flush()?;
+        let chained = io::Cursor::new(prefix).chain(br);
+        return decompress_stream_single(chained, bw);
     }
     bw.flush()
 }
@@ -1754,5 +1752,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(dec_gz, a);
+
+        // Mixed BGZF prefix followed immediately by ordinary gzip tail.
+        let mut mixed = Vec::new();
+        compress_stream(
+            io::Cursor::new(&a),
+            &mut mixed,
+            CompressConfig {
+                level: 6,
+                threads: 2,
+                block_size: BGZF_MAX_BLOCK_SIZE,
+                bgzf: true,
+            },
+        )
+        .unwrap();
+        mixed.extend_from_slice(&plain_gz);
+        let mut dec_mixed = Vec::new();
+        decompress_stream_auto(
+            io::Cursor::new(&mixed),
+            &mut dec_mixed,
+            DecompressConfig { threads: 4 },
+        )
+        .unwrap();
+        assert_eq!(dec_mixed.len(), a.len() * 2);
+        assert_eq!(&dec_mixed[..a.len()], &a[..]);
+        assert_eq!(&dec_mixed[a.len()..], &a[..]);
     }
 }

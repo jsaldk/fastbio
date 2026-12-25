@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_AUTO_THREADS: usize = 24;
 
 struct Cli {
     decompress: bool,
@@ -17,14 +18,79 @@ struct Cli {
     bgzf: bool,
     level: u32,
     threads: usize,
+    auto_threads: bool,
     block_size: Option<usize>,
     files: Vec<String>,
 }
 
-fn default_threads() -> usize {
-    std::thread::available_parallelism()
+fn cgroup_cpu_limit() -> Option<usize> {
+    // cgroup v2: "<quota|max> <period>"
+    if let Ok(s) = fs::read_to_string("/sys/fs/cgroup/cpu.max") {
+        let mut parts = s.split_whitespace();
+        if let (Some(q), Some(p)) = (parts.next(), parts.next()) {
+            if q != "max" {
+                if let (Ok(quota), Ok(period)) = (q.parse::<u64>(), p.parse::<u64>()) {
+                    if quota > 0 && period > 0 {
+                        return Some(quota.div_ceil(period).max(1) as usize);
+                    }
+                }
+            }
+        }
+    }
+    // cgroup v1: cpu.cfs_quota_us / cpu.cfs_period_us
+    if let (Ok(qs), Ok(ps)) = (
+        fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"),
+        fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_period_us"),
+    ) {
+        if let (Ok(quota), Ok(period)) = (qs.trim().parse::<i64>(), ps.trim().parse::<i64>()) {
+            if quota > 0 && period > 0 {
+                return Some(((quota as u64).div_ceil(period as u64)).max(1) as usize);
+            }
+        }
+    }
+    None
+}
+
+fn available_job_cpus() -> usize {
+    let mut cap = std::thread::available_parallelism()
         .map(|n| n.get())
-        .unwrap_or(1)
+        .unwrap_or(1);
+    if let Ok(v) = env::var("SLURM_CPUS_PER_TASK") {
+        if let Ok(n) = v.trim().parse::<usize>() {
+            if n > 0 {
+                cap = cap.min(n);
+            }
+        }
+    }
+    if let Some(cg) = cgroup_cpu_limit() {
+        cap = cap.min(cg);
+    }
+    cap.max(1)
+}
+
+fn default_threads() -> usize {
+    available_job_cpus().min(MAX_AUTO_THREADS)
+}
+
+/// Workload-aware auto thread sizing: small inputs stay 1t; larger inputs scale
+/// with independent block count, capped at min(24, job-available CPUs).
+/// Explicit manual `-p N` (auto_mode == false) is always honored as requested.
+fn effective_threads_for_size(
+    requested: usize,
+    auto_mode: bool,
+    input_len: u64,
+    block_size: usize,
+) -> usize {
+    if !auto_mode {
+        return requested.max(1);
+    }
+    let cap = default_threads();
+    if input_len <= 256 * 1024 {
+        return 1;
+    }
+    let bs = block_size.max(1) as u64;
+    let blocks = input_len.div_ceil(bs).max(1) as usize;
+    blocks.clamp(1, cap)
 }
 
 fn print_help() {
@@ -81,6 +147,7 @@ fn parse_args() -> Result<Cli, String> {
         bgzf: false,
         level: 6,
         threads: default_threads(),
+        auto_threads: true,
         block_size: None,
         files: Vec::new(),
     };
@@ -127,6 +194,7 @@ fn parse_args() -> Result<Cli, String> {
                     .parse()
                     .map_err(|_| format!("invalid thread count '{v}'"))?;
                 cli.threads = if n == 0 { default_threads() } else { n };
+                cli.auto_threads = n == 0;
             }
             "--block-size" => {
                 i += 1;
@@ -141,6 +209,7 @@ fn parse_args() -> Result<Cli, String> {
                     .parse()
                     .map_err(|_| format!("invalid thread count '{v}'"))?;
                 cli.threads = if n == 0 { default_threads() } else { n };
+                cli.auto_threads = n == 0;
             }
             s if s.starts_with("--block-size=") => {
                 let v = &s["--block-size=".len()..];
@@ -188,6 +257,7 @@ fn parse_args() -> Result<Cli, String> {
                                 .parse()
                                 .map_err(|_| format!("invalid thread count '{v}'"))?;
                             cli.threads = if n == 0 { default_threads() } else { n };
+                            cli.auto_threads = n == 0;
                             break;
                         }
                         'b' => {
@@ -261,6 +331,25 @@ fn run_single_file(cli: &Cli, path_str: &str) -> io::Result<()> {
 
     let in_path = Path::new(path_str);
     let mut in_file = File::open(in_path)?;
+    let eff_block_size = comp_cfg.block_size;
+    let file_len = in_file.metadata().map(|m| m.len()).unwrap_or(0);
+    let eff_threads = effective_threads_for_size(
+        cli.threads,
+        cli.auto_threads,
+        file_len,
+        if cli.decompress {
+            gzip::BGZF_MAX_BLOCK_SIZE
+        } else {
+            eff_block_size
+        },
+    );
+    let comp_cfg = gzip::CompressConfig {
+        threads: eff_threads,
+        ..comp_cfg
+    };
+    let dec_cfg = gzip::DecompressConfig {
+        threads: eff_threads,
+    };
 
     if cli.test {
         return gzip::decompress_file(&mut in_file, io::sink(), dec_cfg);
@@ -333,5 +422,26 @@ fn main() {
     }
     if had_error {
         process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mt24_auto_thread_sizing_bounds() {
+        // Tiny input stays single-threaded in auto mode.
+        assert_eq!(effective_threads_for_size(24, true, 0, 1 << 20), 1);
+        assert_eq!(effective_threads_for_size(24, true, 64 * 1024, 1 << 20), 1);
+        assert_eq!(effective_threads_for_size(24, true, 256 * 1024, 1 << 20), 1);
+        // Manual override is always honored.
+        assert_eq!(effective_threads_for_size(3, false, 100 << 20, 1 << 20), 3);
+        assert_eq!(effective_threads_for_size(1, false, 100 << 20, 1 << 20), 1);
+        // default_threads() never exceeds MAX_AUTO_THREADS (24).
+        assert!(default_threads() >= 1 && default_threads() <= MAX_AUTO_THREADS);
+        // Multi-GB auto never exceeds default_threads().
+        let eff = effective_threads_for_size(24, true, 4u64 << 30, 1 << 20);
+        assert!(eff >= 1 && eff <= default_threads());
     }
 }
