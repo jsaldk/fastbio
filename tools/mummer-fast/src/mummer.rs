@@ -125,7 +125,7 @@ pub fn find_matches(
     let chunk_size = if n_pos < 32_768 || num_threads == 1 {
         n_pos
     } else {
-        ((n_pos + num_threads * 4 - 1) / (num_threads * 4)).max(16_384)
+        n_pos.div_ceil(num_threads * 4).max(16_384)
     };
 
     let chunks: Vec<Vec<RawMatch>> = (0..n_pos)
@@ -242,14 +242,15 @@ fn find_matches_range(
             MatchMode::MumReference | MatchMode::Mum => {
                 let lcp_lo = idx.lcp[best_p] as usize;
                 let lcp_hi = idx.lcp[best_p + 1] as usize;
-                if lcp_lo < best_l && lcp_hi < best_l {
-                    if q == 0 || idx.bwt[best_p] != prev_q {
-                        out.push(RawMatch {
-                            ref_global_pos: idx.sa[best_p],
-                            qry_pos: q as u32,
-                            len: best_l as u32,
-                        });
-                    }
+                if lcp_lo < best_l
+                    && lcp_hi < best_l
+                    && (q == 0 || idx.bwt[best_p] != prev_q)
+                {
+                    out.push(RawMatch {
+                        ref_global_pos: idx.sa[best_p],
+                        qry_pos: q as u32,
+                        len: best_l as u32,
+                    });
                 }
             }
             MatchMode::MaxMatch => {
@@ -376,7 +377,7 @@ fn filter_mum_unique_in_query(matches: &mut Vec<RawMatch>) {
 
 pub fn print_help() {
     println!(
-        "mummer (mummer-fast v0.1.0)\n\
+        "mummer (mummer-fast v0.2.0)\n\
          Find maximal exact matches (MEMs/MUMs) between reference and query FASTA files.\n\n\
          Usage: mummer [options] <reference-file> <query-file> [query-file ...]\n\n\
          Options:\n\
@@ -547,6 +548,29 @@ pub fn run(args: &[String]) -> Result<(), String> {
     out.flush().map_err(|e| e.to_string())
 }
 
+#[inline]
+fn push_u64_right(buf: &mut Vec<u8>, v: u64, width: usize) {
+    let mut tmp = [b' '; 20];
+    let mut i = 20;
+    let mut x = v;
+    if x == 0 {
+        i -= 1;
+        tmp[i] = b'0';
+    } else {
+        while x > 0 {
+            i -= 1;
+            tmp[i] = b'0' + (x % 10) as u8;
+            x /= 10;
+        }
+    }
+    let digits = 20 - i;
+    if digits < width {
+        let pad = width - digits;
+        buf.resize(buf.len() + pad, b' ');
+    }
+    buf.extend_from_slice(&tmp[i..]);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_matches<W: Write>(
     out: &mut W,
@@ -560,36 +584,45 @@ fn write_matches<W: Write>(
     show_seq: bool,
 ) -> Result<(), String> {
     let id_w = ref_idx.max_id_len;
+    let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
     for m in matches {
         let (cid, local_r0) = ref_idx.locate(m.ref_global_pos as usize);
-        let rpos = local_r0 + 1;
+        let rpos = (local_r0 + 1) as u64;
         let qpos = if is_rev && rev_coords_forward {
-            qlen - m.qry_pos as usize
+            (qlen - m.qry_pos as usize) as u64
         } else {
-            m.qry_pos as usize + 1
+            (m.qry_pos as usize + 1) as u64
         };
         if use_4col {
-            writeln!(
-                out,
-                "  {:<width$}{:>10}{:>10}{:>10}",
-                ref_idx.contig_ids[cid],
-                rpos,
-                qpos,
-                m.len,
-                width = id_w
-            )
-            .map_err(|e| e.to_string())?;
+            let id_bytes = ref_idx.contig_ids[cid].as_bytes();
+            buf.extend_from_slice(b"  ");
+            buf.extend_from_slice(id_bytes);
+            if id_bytes.len() < id_w {
+                buf.resize(buf.len() + (id_w - id_bytes.len()), b' ');
+            }
+            push_u64_right(&mut buf, rpos, 10);
+            push_u64_right(&mut buf, qpos, 10);
+            push_u64_right(&mut buf, m.len as u64, 10);
+            buf.push(b'\n');
         } else {
-            writeln!(out, "{:>8}{:>10}{:>10}", rpos, qpos, m.len)
-                .map_err(|e| e.to_string())?;
+            push_u64_right(&mut buf, rpos, 8);
+            push_u64_right(&mut buf, qpos, 10);
+            push_u64_right(&mut buf, m.len as u64, 10);
+            buf.push(b'\n');
         }
         if show_seq {
             let qs = m.qry_pos as usize;
             let qe = qs + m.len as usize;
-            out.write_all(&q_seq_oriented[qs..qe])
-                .map_err(|e| e.to_string())?;
-            out.write_all(b"\n").map_err(|e| e.to_string())?;
+            buf.extend_from_slice(&q_seq_oriented[qs..qe]);
+            buf.push(b'\n');
         }
+        if buf.len() >= 60 * 1024 {
+            out.write_all(&buf).map_err(|e| e.to_string())?;
+            buf.clear();
+        }
+    }
+    if !buf.is_empty() {
+        out.write_all(&buf).map_err(|e| e.to_string())?;
     }
     Ok(())
 }

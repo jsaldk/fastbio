@@ -3,6 +3,7 @@ use memchr::memchr;
 extern "C" {
     fn mf_simd_level() -> i32;
     fn mf_lcp_extend(a: *const u8, b: *const u8, max_len: usize) -> usize;
+    fn mf_lcp_extend_rev(a: *const u8, b: *const u8, max_len: usize) -> usize;
     fn mf_count_mismatches(a: *const u8, b: *const u8, len: usize) -> usize;
     fn mf_revcomp(src: *const u8, dst: *mut u8, len: usize);
     fn mf_to_lower(src: *const u8, dst: *mut u8, len: usize);
@@ -34,10 +35,37 @@ pub fn simd_level_name() -> &'static str {
 #[inline]
 pub fn lcp_extend(a: &[u8], b: &[u8]) -> usize {
     let max_len = a.len().min(b.len());
+    if max_len == 0 || unsafe { *a.get_unchecked(0) != *b.get_unchecked(0) } {
+        return 0;
+    }
+    if max_len == 1 {
+        return 1;
+    }
+    1 + unsafe { mf_lcp_extend(a.as_ptr().add(1), b.as_ptr().add(1), max_len - 1) }
+}
+
+/// Longest common suffix length between `a` and `b` using runtime SIMD dispatch.
+#[inline]
+pub fn lcp_extend_rev(a: &[u8], b: &[u8]) -> usize {
+    let max_len = a.len().min(b.len());
     if max_len == 0 {
         return 0;
     }
-    unsafe { mf_lcp_extend(a.as_ptr(), b.as_ptr(), max_len) }
+    let a_last = a.len() - 1;
+    let b_last = b.len() - 1;
+    if unsafe { *a.get_unchecked(a_last) != *b.get_unchecked(b_last) } {
+        return 0;
+    }
+    if max_len == 1 {
+        return 1;
+    }
+    1 + unsafe {
+        mf_lcp_extend_rev(
+            a.as_ptr().add(a_last - 1),
+            b.as_ptr().add(b_last - 1),
+            max_len - 1,
+        )
+    }
 }
 
 #[inline]

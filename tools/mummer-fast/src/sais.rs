@@ -26,15 +26,40 @@ pub struct SuffixIndex {
     pub has_bloom16: bool,
 }
 
+static ACGT_LUT: [u8; 256] = {
+    let mut t = [4u8; 256];
+    t[b'a' as usize] = 0;
+    t[b'c' as usize] = 1;
+    t[b'g' as usize] = 2;
+    t[b't' as usize] = 3;
+    t
+};
+
+static BUCKET3_LUT: [u8; 256] = {
+    let mut t = [7u8; 256];
+    let mut i = 0usize;
+    while i <= 96 {
+        t[i] = 0;
+        i += 1;
+    }
+    t[b'a' as usize] = 1;
+    t[b'b' as usize] = 2;
+    t[b'c' as usize] = 3;
+    t[100] = 4;
+    t[101] = 4;
+    t[102] = 4;
+    t[b'g' as usize] = 5;
+    i = 104;
+    while i <= 115 {
+        t[i] = 6;
+        i += 1;
+    }
+    t
+};
+
 #[inline(always)]
 pub fn acgt_code(b: u8) -> u8 {
-    match b {
-        b'a' => 0,
-        b'c' => 1,
-        b'g' => 2,
-        b't' => 3,
-        _ => 4,
-    }
+    ACGT_LUT[b as usize]
 }
 
 #[inline(always)]
@@ -44,7 +69,7 @@ pub fn encode_kmer(slice: &[u8], k: usize) -> Option<usize> {
     }
     let mut code = 0usize;
     for &b in &slice[..k] {
-        let c = acgt_code(b);
+        let c = ACGT_LUT[b as usize];
         if c >= 4 {
             return None;
         }
@@ -61,19 +86,10 @@ fn bloom16_hashes(kmer16: u32) -> (usize, usize) {
 }
 
 /// Strictly order-preserving 3-bit bucket code for any byte `b`:
-/// `a < b` => `BUCKET3[a] <= BUCKET3[b]`, isolating `a`, `c`, `g`, `t` into distinct codes.
+/// `a < b` => `BUCKET3_LUT[a] <= BUCKET3_LUT[b]`, isolating `a`, `c`, `g`, `t` into distinct codes.
 #[inline(always)]
 fn bucket3(b: u8) -> usize {
-    match b {
-        0..=96 => 0,    // < 'a'
-        b'a' => 1,      // 97
-        b'b' => 2,      // 98
-        b'c' => 3,      // 99
-        100..=102 => 4, // 'd'..'f'
-        b'g' => 5,      // 103
-        104..=115 => 6, // 'h'..'s'
-        _ => 7,         // >= 't' (116..=255)
-    }
+    BUCKET3_LUT[b as usize] as usize
 }
 
 #[inline(always)]
@@ -106,25 +122,11 @@ fn build_sa_parallel(text: &[u8]) -> Vec<u32> {
 
     const NUM_BKTS: usize = 32_768; // 8^5
     let num_threads = rayon::current_num_threads().max(1);
-    let chunk_size = ((n + num_threads - 1) / num_threads).max(32_768);
-
-    // Helper: 5-byte order-preserving bucket index for suffix starting at `pos`
-    #[inline(always)]
-    fn bkt5(text: &[u8], pos: usize) -> usize {
-        let n = text.len();
-        let b0 = bucket3(text[pos]);
-        let b1 = if pos + 1 < n { bucket3(text[pos + 1]) } else { 0 };
-        let b2 = if pos + 2 < n { bucket3(text[pos + 2]) } else { 0 };
-        let b3 = if pos + 3 < n { bucket3(text[pos + 3]) } else { 0 };
-        let b4 = if pos + 4 < n { bucket3(text[pos + 4]) } else { 0 };
-        (b0 << 12) | (b1 << 9) | (b2 << 6) | (b3 << 3) | b4
-    }
+    let chunk_size = n.div_ceil(num_threads).max(32_768);
 
     // Check whether a bucket code has any ambiguous 3-bit digit (0, 4, 6, 7 -> can map >1 byte value).
     // If all 5 digits are in {1, 2, 3, 5} (a, b, c, g), bytes 0..5 are uniquely fixed, so we can
     // start comparing at byte offset 5; otherwise start at offset 0.
-    // Note: 't' shares digit 7 with >'t' (u..z), so if text only has <= 't' we could also optimize,
-    // but starting at offset 0 for digit-7 buckets only costs 1 extra u64 load and is 100% general!
     #[inline(always)]
     fn bucket_fixed_prefix(bkt: usize) -> usize {
         for shift in (0..15).step_by(3) {
@@ -136,15 +138,27 @@ fn build_sa_parallel(text: &[u8]) -> Vec<u32> {
         5
     }
 
-    // Phase 1: Parallel histogram per chunk
+    // Phase 1: Parallel histogram per chunk using rolling 15-bit 5-byte code
     let chunk_starts: Vec<usize> = (0..n).step_by(chunk_size).collect();
     let per_chunk_counts: Vec<Vec<u32>> = chunk_starts
         .par_iter()
         .map(|&start| {
             let end = (start + chunk_size).min(n);
             let mut cnt = vec![0u32; NUM_BKTS];
-            for pos in start..end {
-                cnt[bkt5(text, pos)] += 1;
+            let mut code = 0usize;
+            for k in 0..4 {
+                let b = if start + k < n { bucket3(text[start + k]) } else { 0 };
+                code = (code << 3) | b;
+            }
+            let safe_end = end.min(n.saturating_sub(4));
+            for pos in start..safe_end {
+                code = ((code << 3) | bucket3(unsafe { *text.get_unchecked(pos + 4) })) & 0x7FFF;
+                unsafe { *cnt.get_unchecked_mut(code) += 1 };
+            }
+            for pos in safe_end.max(start)..end {
+                let b4 = if pos + 4 < n { bucket3(text[pos + 4]) } else { 0 };
+                code = ((code << 3) | b4) & 0x7FFF;
+                cnt[code] += 1;
             }
             cnt
         })
@@ -170,17 +184,17 @@ fn build_sa_parallel(text: &[u8]) -> Vec<u32> {
         return sais_u8(text);
     }
 
-    // Build per-chunk offsets so each chunk scatters directly into disjoint regions of `sa`
-    let mut chunk_bkt_offs: Vec<Vec<usize>> = vec![vec![0usize; NUM_BKTS]; chunk_starts.len()];
+    // Build per-chunk offsets as u32 (half the memory traffic of usize, L2-friendly)
+    let mut chunk_bkt_offs: Vec<Vec<u32>> = vec![vec![0u32; NUM_BKTS]; chunk_starts.len()];
     for b in 0..NUM_BKTS {
-        let mut off = bkt_offsets[b];
-        for ci in 0..chunk_starts.len() {
+        let mut off = bkt_offsets[b] as u32;
+        for (ci, counts) in per_chunk_counts.iter().enumerate() {
             chunk_bkt_offs[ci][b] = off;
-            off += per_chunk_counts[ci][b] as usize;
+            off += counts[b];
         }
     }
 
-    // Phase 2: Parallel scatter into `sa` (each chunk writes disjoint slices)
+    // Phase 2: Parallel scatter into `sa` using rolling 15-bit code (disjoint writes)
     let mut sa = vec![0u32; n];
     let sa_addr = sa.as_mut_ptr() as usize;
     chunk_starts
@@ -189,17 +203,32 @@ fn build_sa_parallel(text: &[u8]) -> Vec<u32> {
         .for_each(|(&start, mut offs)| {
             let end = (start + chunk_size).min(n);
             let ptr = sa_addr as *mut u32;
-            for pos in start..end {
-                let b = bkt5(text, pos);
-                let dst = offs[b];
-                offs[b] = dst + 1;
+            let mut code = 0usize;
+            for k in 0..4 {
+                let b = if start + k < n { bucket3(text[start + k]) } else { 0 };
+                code = (code << 3) | b;
+            }
+            let safe_end = end.min(n.saturating_sub(4));
+            for pos in start..safe_end {
+                code = ((code << 3) | bucket3(unsafe { *text.get_unchecked(pos + 4) })) & 0x7FFF;
+                let dst = unsafe { *offs.get_unchecked(code) } as usize;
+                unsafe {
+                    *offs.get_unchecked_mut(code) = (dst + 1) as u32;
+                    *ptr.add(dst) = pos as u32;
+                }
+            }
+            for pos in safe_end.max(start)..end {
+                let b4 = if pos + 4 < n { bucket3(text[pos + 4]) } else { 0 };
+                code = ((code << 3) | b4) & 0x7FFF;
+                let dst = offs[code] as usize;
+                offs[code] = (dst + 1) as u32;
                 unsafe {
                     *ptr.add(dst) = pos as u32;
                 }
             }
         });
 
-    // Phase 3: Parallel sort within each non-trivial bucket using 8-byte key sort + recursive refinement
+    // Phase 3: Parallel sort within each non-trivial bucket with hoisted per-thread scratch buffer
     let non_empty: Vec<(usize, usize, usize)> = (0..NUM_BKTS)
         .filter_map(|b| {
             let lo = bkt_offsets[b];
@@ -213,26 +242,31 @@ fn build_sa_parallel(text: &[u8]) -> Vec<u32> {
         .collect();
 
     let fallback_triggered = std::sync::atomic::AtomicBool::new(false);
-    non_empty.par_iter().for_each(|&(b, lo, hi)| {
-        if fallback_triggered.load(std::sync::atomic::Ordering::Relaxed) {
-            return;
-        }
-        let len = hi - lo;
-        let base_off = bucket_fixed_prefix(b);
-        let ptr = sa_addr as *mut u32;
-        let slice = unsafe { std::slice::from_raw_parts_mut(ptr.add(lo), len) };
-        let mut pairs: Vec<(u64, u32)> = slice
-            .iter()
-            .map(|&p| (load_u64_be(text, p as usize + base_off), p))
-            .collect();
-        if !sort_bucket_msd(&mut pairs, text, base_off + 8, 0) {
-            fallback_triggered.store(true, std::sync::atomic::Ordering::Relaxed);
-            return;
-        }
-        for (dst, &(_, p)) in slice.iter_mut().zip(pairs.iter()) {
-            *dst = p;
-        }
-    });
+    non_empty.par_iter().for_each_init(
+        || Vec::<(u64, u32)>::with_capacity(512),
+        |pairs, &(b, lo, hi)| {
+            if fallback_triggered.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            let len = hi - lo;
+            let base_off = bucket_fixed_prefix(b);
+            let ptr = sa_addr as *mut u32;
+            let slice = unsafe { std::slice::from_raw_parts_mut(ptr.add(lo), len) };
+            pairs.clear();
+            pairs.extend(
+                slice
+                    .iter()
+                    .map(|&p| (load_u64_be(text, p as usize + base_off), p)),
+            );
+            if !sort_bucket_msd(pairs, text, base_off + 8, 0) {
+                fallback_triggered.store(true, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+            for (dst, &(_, p)) in slice.iter_mut().zip(pairs.iter()) {
+                *dst = p;
+            }
+        },
+    );
 
     if fallback_triggered.load(std::sync::atomic::Ordering::Relaxed) {
         return sais_u8(text);
@@ -313,14 +347,13 @@ impl SuffixIndex {
         let mut isa = vec![0u32; n];
         let isa_addr = isa.as_mut_ptr() as usize;
         let num_threads = rayon::current_num_threads().max(1);
-        let sa_chunk = ((n + num_threads - 1) / num_threads).max(65_536);
+        let sa_chunk = n.div_ceil(num_threads).max(65_536);
         (0..n).into_par_iter().step_by(sa_chunk).for_each(|start| {
             let end = (start + sa_chunk).min(n);
             let ptr = isa_addr as *mut u32;
-            for rank in start..end {
-                let pos = sa[rank] as usize;
+            for (rank, &pos) in sa.iter().enumerate().take(end).skip(start) {
                 unsafe {
-                    *ptr.add(pos) = rank as u32;
+                    *ptr.add(pos as usize) = rank as u32;
                 }
             }
         });
@@ -341,7 +374,7 @@ impl SuffixIndex {
         let mut lcp = vec![0u32; n + 1];
         if n > 1 {
             let lcp_addr = lcp.as_mut_ptr() as usize;
-            let chunk_size = ((n + num_threads - 1) / num_threads).max(65_536);
+            let chunk_size = n.div_ceil(num_threads).max(65_536);
             (0..n).into_par_iter().step_by(chunk_size).for_each(|start| {
                 let end = (start + chunk_size).min(n);
                 let lcp_ptr = lcp_addr as *mut u32;
@@ -362,14 +395,13 @@ impl SuffixIndex {
                     unsafe {
                         *lcp_ptr.add(rank) = h as u32;
                     }
-                    if h > 0 {
-                        h -= 1;
-                    }
+                    h = h.saturating_sub(1);
                 }
             });
         }
 
         // Build k-mer SA bucket table (k=10 for >= 256kb -> 8 MiB, k=8 for smaller -> 512 KiB).
+        // Uses LCP array to skip ~80% of random text[] reads when lcp[i] >= kmer_k.
         let kmer_k = if n >= 262_144 { 10 } else { 8 };
         let num_buckets = 1usize << (2 * kmer_k);
         let mut kmer_buckets = vec![(0u32, 0u32); num_buckets];
@@ -382,8 +414,11 @@ impl SuffixIndex {
                 let mut runs: Vec<(usize, u32, u32)> = Vec::new();
                 let mut cur_code: usize = usize::MAX;
                 let mut cur_lo: u32 = 0;
-                for i in start..end {
-                    let p = sa[i] as usize;
+                for (i, &sa_pos) in sa.iter().enumerate().take(end).skip(start) {
+                    if cur_code != usize::MAX && (lcp[i] as usize) >= kmer_k {
+                        continue;
+                    }
+                    let p = sa_pos as usize;
                     let code = if p + kmer_k <= n {
                         encode_kmer(&text[p..p + kmer_k], kmer_k)
                     } else {
@@ -426,28 +461,37 @@ impl SuffixIndex {
             }
         }
 
-        // Build 4 MiB 16-mer Bloom filter for refs >= 64 kb (zero overhead on tiny inputs)
+        // Build 4 MiB 16-mer Bloom filter for refs >= 64 kb using test-and-set to avoid
+        // redundant cross-core cache-line exclusive ownership traffic.
         let has_bloom16 = n >= 65_536;
         let bloom16 = if has_bloom16 {
             use std::sync::atomic::{AtomicU64, Ordering};
             let atomic_bits: Vec<AtomicU64> = (0..BLOOM16_WORDS)
                 .map(|_| AtomicU64::new(0))
                 .collect();
-            let b_chunk = ((n + num_threads - 1) / num_threads).max(65_536);
+            let b_chunk = n.div_ceil(num_threads).max(65_536);
             (0..n).into_par_iter().step_by(b_chunk).for_each(|start| {
                 // Overlap by 15 bases at end of chunk so no 16-mer crossing a chunk boundary is missed
                 let end = (start + b_chunk + 15).min(n);
                 let mut w: u32 = 0;
                 let mut run: usize = 0;
                 for &b in &text[start..end] {
-                    let c = acgt_code(b);
+                    let c = ACGT_LUT[b as usize];
                     if c < 4 {
                         w = (w << 2) | (c as u32);
                         run += 1;
                         if run >= 16 {
                             let (h1, h2) = bloom16_hashes(w);
-                            atomic_bits[h1 >> 6].fetch_or(1u64 << (h1 & 63), Ordering::Relaxed);
-                            atomic_bits[h2 >> 6].fetch_or(1u64 << (h2 & 63), Ordering::Relaxed);
+                            let idx1 = h1 >> 6;
+                            let m1 = 1u64 << (h1 & 63);
+                            if (atomic_bits[idx1].load(Ordering::Relaxed) & m1) == 0 {
+                                atomic_bits[idx1].fetch_or(m1, Ordering::Relaxed);
+                            }
+                            let idx2 = h2 >> 6;
+                            let m2 = 1u64 << (h2 & 63);
+                            if (atomic_bits[idx2].load(Ordering::Relaxed) & m2) == 0 {
+                                atomic_bits[idx2].fetch_or(m2, Ordering::Relaxed);
+                            }
                         }
                     } else {
                         run = 0;
@@ -622,9 +666,9 @@ fn sais_u8_rec(s: &[u8], sa: &mut [i32], k: usize) {
 
     sa.fill(-1);
     get_bkt_ends(&mut bkt);
-    for i in 1..n {
+    for (i, &c_val) in s.iter().enumerate().take(n).skip(1) {
         if is_lms(&t, i) {
-            let c = s[i] as usize;
+            let c = c_val as usize;
             bkt[c] -= 1;
             sa[bkt[c]] = i as i32;
         }
@@ -782,9 +826,9 @@ fn sais_i32_rec(s: &[i32], sa: &mut [i32], k: usize) {
 
     sa.fill(-1);
     set_ends(&mut bkt);
-    for i in 1..n {
+    for (i, &c_val) in s.iter().enumerate().take(n).skip(1) {
         if is_lms(&t, i) {
-            let c = s[i] as usize;
+            let c = c_val as usize;
             bkt[c] -= 1;
             sa[bkt[c]] = i as i32;
         }

@@ -46,7 +46,7 @@ impl Default for ShowCoordsOpts {
 
 pub fn print_help() {
     println!(
-        "show-coords (mummer-fast v0.1.0)\n\
+        "show-coords (mummer-fast v0.2.0)\n\
          Display alignment coordinate tables from a MUMmer .delta file.\n\n\
          Usage: show-coords [options] <deltafile>\n\n\
          Options:\n\

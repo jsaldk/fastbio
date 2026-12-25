@@ -272,13 +272,17 @@ static void mf_tolower_avx2(const uint8_t *src, uint8_t *dst, size_t len) {
     size_t i = 0;
     const __m256i vA = _mm256_set1_epi8('A' - 128);
     const __m256i vZ = _mm256_set1_epi8('Z' - 128);
+    const __m256i vA_m1 = _mm256_set1_epi8('A' - 129);
+    const __m256i vZ_p1 = _mm256_set1_epi8('Z' - 127);
     const __m256i v128 = _mm256_set1_epi8((char)-128);
     const __m256i v32 = _mm256_set1_epi8(32);
+    (void)vA;
+    (void)vZ;
     while (i + 32 <= len) {
         __m256i v = _mm256_loadu_si256((const __m256i *)(src + i));
         __m256i shifted = _mm256_sub_epi8(v, v128);
-        __m256i geA = _mm256_cmpgt_epi8(shifted, _mm256_sub_epi8(vA, _mm256_set1_epi8(1)));
-        __m256i leZ = _mm256_cmpgt_epi8(_mm256_add_epi8(vZ, _mm256_set1_epi8(1)), shifted);
+        __m256i geA = _mm256_cmpgt_epi8(shifted, vA_m1);
+        __m256i leZ = _mm256_cmpgt_epi8(vZ_p1, shifted);
         __m256i mask = _mm256_and_si256(geA, leZ);
         __m256i out = _mm256_add_epi8(v, _mm256_and_si256(mask, v32));
         _mm256_storeu_si256((__m256i *)(dst + i), out);
@@ -308,13 +312,17 @@ static void mf_toupper_avx2(const uint8_t *src, uint8_t *dst, size_t len) {
     size_t i = 0;
     const __m256i va = _mm256_set1_epi8('a' - 128);
     const __m256i vz = _mm256_set1_epi8('z' - 128);
+    const __m256i va_m1 = _mm256_set1_epi8('a' - 129);
+    const __m256i vz_p1 = _mm256_set1_epi8('z' - 127);
     const __m256i v128 = _mm256_set1_epi8((char)-128);
     const __m256i v32 = _mm256_set1_epi8(32);
+    (void)va;
+    (void)vz;
     while (i + 32 <= len) {
         __m256i v = _mm256_loadu_si256((const __m256i *)(src + i));
         __m256i shifted = _mm256_sub_epi8(v, v128);
-        __m256i gea = _mm256_cmpgt_epi8(shifted, _mm256_sub_epi8(va, _mm256_set1_epi8(1)));
-        __m256i lez = _mm256_cmpgt_epi8(_mm256_add_epi8(vz, _mm256_set1_epi8(1)), shifted);
+        __m256i gea = _mm256_cmpgt_epi8(shifted, va_m1);
+        __m256i lez = _mm256_cmpgt_epi8(vz_p1, shifted);
         __m256i mask = _mm256_and_si256(gea, lez);
         __m256i out = _mm256_sub_epi8(v, _mm256_and_si256(mask, v32));
         _mm256_storeu_si256((__m256i *)(dst + i), out);

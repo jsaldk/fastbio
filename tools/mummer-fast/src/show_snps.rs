@@ -1,4 +1,4 @@
-use crate::delta::{read_delta, DeltaAlignment, DeltaFile};
+use crate::delta::{push_i64, push_u64, read_delta, DeltaAlignment, DeltaFile};
 use crate::fasta::{read_fasta, SeqCase};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -40,7 +40,7 @@ impl Default for ShowSnpsOpts {
 
 pub fn print_help() {
     println!(
-        "show-snps (mummer-fast v0.1.0)\n\
+        "show-snps (mummer-fast v0.2.0)\n\
          Report SNPs and indels from a MUMmer .delta file and original FASTA sequences.\n\n\
          Usage: show-snps [options] <deltafile>\n\n\
          Options:\n\
@@ -143,36 +143,33 @@ pub fn parse_args(args: &[String]) -> Result<Option<ShowSnpsOpts>, String> {
     Ok(Some(opts))
 }
 
-#[inline(always)]
-fn iupac_mask(b: u8) -> u8 {
-    match b {
-        b'A' => 0b0001,
-        b'C' => 0b0010,
-        b'G' => 0b0100,
-        b'T' | b'U' => 0b1000,
-        b'M' => 0b0011,
-        b'R' => 0b0101,
-        b'W' => 0b1001,
-        b'S' => 0b0110,
-        b'Y' => 0b1010,
-        b'K' => 0b1100,
-        b'V' => 0b0111,
-        b'H' => 0b1011,
-        b'D' => 0b1101,
-        b'B' => 0b1110,
-        b'N' => 0b1111,
-        _ => 0,
-    }
-}
+static IUPAC_MASK: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[b'A' as usize] = 0b0001;
+    t[b'C' as usize] = 0b0010;
+    t[b'G' as usize] = 0b0100;
+    t[b'T' as usize] = 0b1000;
+    t[b'U' as usize] = 0b1000;
+    t[b'M' as usize] = 0b0011;
+    t[b'R' as usize] = 0b0101;
+    t[b'W' as usize] = 0b1001;
+    t[b'S' as usize] = 0b0110;
+    t[b'Y' as usize] = 0b1010;
+    t[b'K' as usize] = 0b1100;
+    t[b'V' as usize] = 0b0111;
+    t[b'H' as usize] = 0b1011;
+    t[b'D' as usize] = 0b1101;
+    t[b'B' as usize] = 0b1110;
+    t[b'N' as usize] = 0b1111;
+    t
+};
 
 #[inline(always)]
 fn bases_match(a: u8, b: u8) -> bool {
     if a == b {
         return true;
     }
-    let ma = iupac_mask(a);
-    let mb = iupac_mask(b);
-    (ma & mb) != 0
+    (IUPAC_MASK[a as usize] & IUPAC_MASK[b as usize]) != 0
 }
 
 #[inline(always)]
@@ -262,7 +259,7 @@ fn read_coords_filter_stdin() -> Result<FxHashSet<CoordsFilterKey>, String> {
             continue;
         };
         // Last two non-tag tokens are ref_id, qry_id (handle optional -o annotation `[...]`)
-        let end = if toks.last().map_or(false, |t| t.starts_with('[') && t.ends_with(']')) {
+        let end = if toks.last().is_some_and(|t| t.starts_with('[') && t.ends_with(']')) {
             toks.len() - 1
         } else {
             toks.len()
@@ -325,10 +322,80 @@ pub fn run(args: &[String]) -> Result<(), String> {
         qry_by_id.insert(q.id.clone(), i);
     }
 
-    // Build alignment tasks and per-sequence coverage arrays for [R] and [Q] overlap counts.
+    // Build alignment tasks and compact per-sequence coverage arrays for [R] and [Q] overlap counts.
     // Note: [R] and [Q] count ALL alignments in the delta file (even when -S filters output!).
-    let mut ref_diff: Vec<Vec<i32>> = vec![Vec::new(); ref_recs.len()];
-    let mut qry_diff: Vec<Vec<i32>> = vec![Vec::new(); qry_recs.len()];
+    // Use i16 when total alignment count <= 32,767 (halves RSS & doubles prefix-sum throughput).
+    let total_alns: usize = delta.records.iter().map(|r| r.aligns.len()).sum();
+    let use_i16 = total_alns <= (i16::MAX as usize);
+    enum CovVec {
+        I16(Vec<i16>),
+        I32(Vec<i32>),
+    }
+    impl CovVec {
+        fn empty() -> Self {
+            CovVec::I16(Vec::new())
+        }
+        fn is_empty(&self) -> bool {
+            match self {
+                CovVec::I16(v) => v.is_empty(),
+                CovVec::I32(v) => v.is_empty(),
+            }
+        }
+        fn len(&self) -> usize {
+            match self {
+                CovVec::I16(v) => v.len(),
+                CovVec::I32(v) => v.len(),
+            }
+        }
+        fn init_zeros(&mut self, len: usize, use_i16: bool) {
+            *self = if use_i16 {
+                CovVec::I16(vec![0i16; len])
+            } else {
+                CovVec::I32(vec![0i32; len])
+            };
+        }
+        #[inline]
+        fn add_range(&mut self, lo: usize, hi: usize) {
+            match self {
+                CovVec::I16(v) => {
+                    v[lo] += 1;
+                    v[hi + 1] -= 1;
+                }
+                CovVec::I32(v) => {
+                    v[lo] += 1;
+                    v[hi + 1] -= 1;
+                }
+            }
+        }
+        fn prefix_sum(&mut self) {
+            match self {
+                CovVec::I16(v) => {
+                    let mut acc = 0i16;
+                    for x in v.iter_mut().skip(1) {
+                        acc += *x;
+                        *x = acc.max(0);
+                    }
+                }
+                CovVec::I32(v) => {
+                    let mut acc = 0i32;
+                    for x in v.iter_mut().skip(1) {
+                        acc += *x;
+                        *x = acc.max(0);
+                    }
+                }
+            }
+        }
+        #[inline]
+        fn get_u32(&self, idx: usize) -> u32 {
+            match self {
+                CovVec::I16(v) => v[idx] as u32,
+                CovVec::I32(v) => v[idx] as u32,
+            }
+        }
+    }
+
+    let mut ref_diff: Vec<CovVec> = (0..ref_recs.len()).map(|_| CovVec::empty()).collect();
+    let mut qry_diff: Vec<CovVec> = (0..qry_recs.len()).map(|_| CovVec::empty()).collect();
     let mut tasks: Vec<AlnTask> = Vec::new();
     let mut aln_order = 0usize;
 
@@ -341,10 +408,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
         })?;
 
         if ref_diff[r_idx].is_empty() {
-            ref_diff[r_idx] = vec![0i32; ref_recs[r_idx].seq.len() + 2];
+            ref_diff[r_idx].init_zeros(ref_recs[r_idx].seq.len() + 2, use_i16);
         }
         if qry_diff[q_idx].is_empty() {
-            qry_diff[q_idx] = vec![0i32; qry_recs[q_idx].seq.len() + 2];
+            qry_diff[q_idx].init_zeros(qry_recs[q_idx].seq.len() + 2, use_i16);
         }
 
         for aln in &rec.aligns {
@@ -353,12 +420,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
             let lo_q = aln.lo_q() as usize;
             let hi_q = aln.hi_q() as usize;
             if hi_r < ref_diff[r_idx].len() - 1 {
-                ref_diff[r_idx][lo_r] += 1;
-                ref_diff[r_idx][hi_r + 1] -= 1;
+                ref_diff[r_idx].add_range(lo_r, hi_r);
             }
             if hi_q < qry_diff[q_idx].len() - 1 {
-                qry_diff[q_idx][lo_q] += 1;
-                qry_diff[q_idx][hi_q + 1] -= 1;
+                qry_diff[q_idx].add_range(lo_q, hi_q);
             }
 
             let included = match &stdin_filter {
@@ -387,20 +452,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
 
     // In-place prefix-sum coverage arrays in parallel (halves peak RSS)
-    ref_diff.par_iter_mut().for_each(|d| {
-        let mut acc = 0i32;
-        for v in d.iter_mut().skip(1) {
-            acc += *v;
-            *v = acc.max(0);
-        }
-    });
-    qry_diff.par_iter_mut().for_each(|d| {
-        let mut acc = 0i32;
-        for v in d.iter_mut().skip(1) {
-            acc += *v;
-            *v = acc.max(0);
-        }
-    });
+    ref_diff.par_iter_mut().for_each(|d| d.prefix_sum());
+    qry_diff.par_iter_mut().for_each(|d| d.prefix_sum());
     let ref_cov = ref_diff;
     let qry_cov = qry_diff;
 
@@ -408,12 +461,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let per_task: Vec<Vec<SnpItem>> = tasks
         .par_iter()
         .map(|task| {
+            let rc = &ref_cov[task.ref_idx];
+            let qc = &qry_cov[task.qry_idx];
             extract_snps_for_aln(
                 task,
                 &ref_recs[task.ref_idx].seq,
                 &qry_recs[task.qry_idx].seq,
-                &ref_cov[task.ref_idx],
-                &qry_cov[task.qry_idx],
+                &|idx| rc.get_u32(idx),
+                &|idx| qc.get_u32(idx),
                 &opts,
             )
         })
@@ -454,14 +509,18 @@ pub fn run(args: &[String]) -> Result<(), String> {
     out.flush().map_err(|e| e.to_string())
 }
 
-fn extract_snps_for_aln(
+fn extract_snps_for_aln<FR, FQ>(
     task: &AlnTask,
     rseq: &[u8],
     qseq: &[u8],
-    rcov: &[i32],
-    qcov: &[i32],
+    rcov: &FR,
+    qcov: &FQ,
     opts: &ShowSnpsOpts,
-) -> Vec<SnpItem> {
+) -> Vec<SnpItem>
+where
+    FR: Fn(usize) -> u32,
+    FQ: Fn(usize) -> u32,
+{
     let aln = task.aln;
     let q_rev = aln.s_q > aln.e_q;
     let q_step: i64 = if q_rev { -1 } else { 1 };
@@ -538,8 +597,8 @@ fn extract_snps_for_aln(
             continue;
         }
 
-        let ov_r = (rcov[p1 as usize] as u32).saturating_sub(1);
-        let ov_q = (qcov[p2 as usize] as u32).saturating_sub(1);
+        let ov_r = rcov(p1 as usize).saturating_sub(1);
+        let ov_q = qcov(p2 as usize).saturating_sub(1);
         if opts.no_ambig && (ov_r > 0 || ov_q > 0) {
             continue;
         }
@@ -752,33 +811,59 @@ fn write_snps<W: Write>(
         }
     }
 
+    let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
     for s in snps {
-        let rid = &ref_recs[s.ref_idx].id;
-        let qid = &qry_recs[s.qry_idx].id;
-        let rc = s.r_base as char;
-        let qc = s.q_base as char;
+        let rid = ref_recs[s.ref_idx].id.as_bytes();
+        let qid = qry_recs[s.qry_idx].id.as_bytes();
 
         if opts.tab_delim {
-            write!(
-                out,
-                "{}\t{}\t{}\t{}\t{}\t{}",
-                s.p1, rc, qc, s.p2, s.buff, s.dist
-            )
-            .map_err(|e| e.to_string())?;
+            push_i64(&mut buf, s.p1);
+            buf.push(b'\t');
+            buf.push(s.r_base);
+            buf.push(b'\t');
+            buf.push(s.q_base);
+            buf.push(b'\t');
+            push_i64(&mut buf, s.p2);
+            buf.push(b'\t');
+            push_i64(&mut buf, s.buff);
+            buf.push(b'\t');
+            push_i64(&mut buf, s.dist);
             if !opts.no_ambig {
-                write!(out, "\t{}\t{}", s.ov_r, s.ov_q).map_err(|e| e.to_string())?;
+                buf.push(b'\t');
+                push_u64(&mut buf, s.ov_r as u64);
+                buf.push(b'\t');
+                push_u64(&mut buf, s.ov_q as u64);
             }
             if opts.show_len {
-                write!(out, "\t{}\t{}", s.len_r, s.len_q).map_err(|e| e.to_string())?;
+                buf.push(b'\t');
+                push_i64(&mut buf, s.len_r);
+                buf.push(b'\t');
+                push_i64(&mut buf, s.len_q);
             }
             if opts.context > 0 {
-                let cr = std::str::from_utf8(&s.ctx_r).unwrap_or("");
-                let cq = std::str::from_utf8(&s.ctx_q).unwrap_or("");
-                write!(out, "\t{}\t{}", cr, cq).map_err(|e| e.to_string())?;
+                buf.push(b'\t');
+                buf.extend_from_slice(&s.ctx_r);
+                buf.push(b'\t');
+                buf.extend_from_slice(&s.ctx_q);
             }
-            writeln!(out, "\t{}\t{}\t{}\t{}", s.frm_r, s.frm_q, rid, qid)
-                .map_err(|e| e.to_string())?;
+            buf.push(b'\t');
+            push_i64(&mut buf, s.frm_r as i64);
+            buf.push(b'\t');
+            push_i64(&mut buf, s.frm_q as i64);
+            buf.push(b'\t');
+            buf.extend_from_slice(rid);
+            buf.push(b'\t');
+            buf.extend_from_slice(qid);
+            buf.push(b'\n');
+            if buf.len() >= 60 * 1024 {
+                out.write_all(&buf).map_err(|e| e.to_string())?;
+                buf.clear();
+            }
         } else {
+            let rc = s.r_base as char;
+            let qc = s.q_base as char;
+            let rid_s = &ref_recs[s.ref_idx].id;
+            let qid_s = &qry_recs[s.qry_idx].id;
             write!(
                 out,
                 "{:>8}   {} {}   {:<8}  | {:>8} {:>8}  |",
@@ -797,9 +882,12 @@ fn write_snps<W: Write>(
                 write!(out, "  {:>w$}  {:>w$}  |", cr, cq, w = ctx_w)
                     .map_err(|e| e.to_string())?;
             }
-            writeln!(out, " {:>2} {:>2}  {}\t{}", s.frm_r, s.frm_q, rid, qid)
+            writeln!(out, " {:>2} {:>2}  {}\t{}", s.frm_r, s.frm_q, rid_s, qid_s)
                 .map_err(|e| e.to_string())?;
         }
+    }
+    if !buf.is_empty() {
+        out.write_all(&buf).map_err(|e| e.to_string())?;
     }
 
     Ok(())

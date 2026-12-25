@@ -21,7 +21,7 @@ pub struct DeltaFilterOpts {
 
 pub fn print_help() {
     println!(
-        "delta-filter (mummer-fast v0.1.0)\n\
+        "delta-filter (mummer-fast v0.2.0)\n\
          Filter a MUMmer .delta alignment file by identity, length, uniqueness, and LIS.\n\n\
          Usage: delta-filter [options] <deltafile>\n\n\
          Options:\n\

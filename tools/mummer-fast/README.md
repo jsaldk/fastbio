@@ -1,14 +1,15 @@
 # mummer-fast
 
-`mummer-fast` v0.1.0 is a clean-room Rust + C11 SIMD (runtime AVX-512 / AVX2 / scalar dispatch) + Rayon multi-threaded drop-in replacement for MUMmer 3.22 (`mummer`, `nucmer` 3.07, `delta-filter`, `show-coords`, and `show-snps`).
+`mummer-fast` v0.2.0 is a clean-room Rust + C11 SIMD (runtime AVX-512 / AVX2 / scalar dispatch) + Rayon multi-threaded drop-in replacement for MUMmer 3.22 (`mummer`, `nucmer` 3.07, `delta-filter`, `show-coords`, and `show-snps`).
 
-It ships as a single stripped multi-call ELF binary (~935 KiB, linking only `libc`, `libgcc_s`, and `ld-linux`) with zero Perl runtime dependencies and identical upstream CLI syntax via `argv[0]` symlink dispatch or explicit subcommand invocation.
+It ships as a single stripped multi-call ELF binary (~946 KiB, linking only `libc`, `libgcc_s`, and `ld-linux`) with zero Perl runtime dependencies and identical upstream CLI syntax via `argv[0]` symlink dispatch or explicit subcommand invocation.
 
 ## Highlights
 
 - **Single native pipeline for `nucmer`**: replaces `prenuc + mummer + mgaps + postnuc` Perl/C++ chaining with one parallel Rust + C11 SIMD executable emitting standard MUMmer 3 `.delta` files with full bidirectional interoperability.
-- **Parallel suffix index + 16-mer Bloom prefilter**: 5-byte order-preserving MSD radix partitioning with parallel 8-byte key refinement (linear-time SA-IS fallback for extreme tandem repeats), parallel Kasai LCP, BWT, 10-mer SA bucket table, and an L3-resident 4 MiB 16-mer Bloom filter for rapid rejection of non-matching query windows.
-- **Runtime SIMD dispatch (`csrc/simd_kernels.c`)**: AVX-512, AVX2, and portable scalar kernels for LCP extension, mismatch counting, reverse-complement, ASCII case conversion, and banded affine-gap alignment rows, plus unconditional SIMD `memchr` newline scanning for FASTA and `.delta` parsing.
+- **Parallel suffix index + 16-mer Bloom prefilter**: rolling 15-bit order-preserving 5-byte MSD radix partitioning with branchless LUTs, `u32` scatter cursors, hoisted per-thread bucket sort scratch buffers (SA-IS fallback for extreme tandem repeats), parallel Kasai LCP, BWT, LCP-accelerated 10-mer SA bucket table, and an L3-resident 4 MiB 16-mer Bloom filter built with cache-line-friendly test-and-set.
+- **Runtime SIMD dispatch (`csrc/simd_kernels.c`)**: AVX-512, AVX2, and portable scalar kernels (unaligned loads/stores only) for forward and reverse LCP extension, mismatch counting, reverse-complement, ASCII case conversion, and banded affine-gap alignment rows, plus inline first-byte fast-path checks and SIMD `memchr` newline scanning for FASTA and `.delta` parsing.
+- **Hoisted DP scratch & raw-byte output**: reusable `GapScratch` buffers across `nucmer` gap/extension alignment, compact `i16`/`i32` coverage arrays in `show-snps`, and buffered raw-byte integer formatting for `.delta`, `mummer`, and `show-snps -T` output.
 - **Strict determinism**: `-t 1` and `-t 16` produce byte-exact identical MD5 hashes across `nucmer`, `mummer`, `delta-filter`, `show-coords`, and `show-snps`.
 
 ## Supported Commands & CLI Dispatch
@@ -39,6 +40,29 @@ show-snps -ClrT      |     0.413s |    0.162s |     0.149s |        2.55x |     
 ```
 
 Note: `delta-filter` and `show-coords` run single-threaded without initializing a thread pool; on this 9-block `.delta` file, runtime is dominated by ~5 ms process startup.
+
+### v0.1.0 -> v0.2.0 Optimization Results (CPU, 5 Mb Synthetic Microbial Pair)
+
+Measured as median of 3 runs on a 128-thread AMD EPYC 7452 Linux host (5.00 Mb reference vs 5.00 Mb query, 5 contigs, 1% SNPs, 0.1% indels, 400 kb inversion, contig translocation, shared 1.5 kb / 1.0 kb IS repeats). Wall-clock time and Peak RSS via `/usr/bin/time -v`.
+
+```text
+Command               |  v0.1.0 |  v0.2.0 | Speedup | Peak RSS (v0.1 -> v0.2) | Parity
+----------------------+---------+---------+---------+-------------------------+-------
+nucmer (1t)           |  2.510s |  2.520s |   1.00x |  105.0 -> 106.0 MiB     | EXACT
+nucmer (8t)           |  0.540s |  0.470s |   1.15x |  105.0 -> 106.0 MiB     | EXACT
+nucmer (16t)          |  0.400s |  0.310s |   1.29x |  104.2 -> 108.2 MiB     | EXACT
+nucmer --maxmatch 1t  |  2.470s |  2.160s |   1.14x |  105.0 -> 106.0 MiB     | EXACT
+nucmer --maxmatch 8t  |  0.470s |  0.460s |   1.02x |  105.0 -> 107.0 MiB     | EXACT
+nucmer --maxmatch 16t |  0.380s |  0.350s |   1.09x |  105.2 -> 108.2 MiB     | EXACT
+mummer -mum -b -c 1t  |  2.470s |  2.210s |   1.12x |  100.0 -> 101.0 MiB     | EXACT
+mummer -mum -b -c 8t  |  0.630s |  0.550s |   1.15x |  106.0 -> 109.0 MiB     | EXACT
+mummer -mum -b -c 16t |  0.410s |  0.310s |   1.32x |  101.2 -> 103.2 MiB     | EXACT
+delta-filter -1       |  0.000s |  0.000s |       - |    1.0 ->   2.0 MiB     | EXACT
+show-coords -rclT     |  0.000s |  0.000s |       - |    1.0 ->   2.0 MiB     | EXACT
+show-snps -ClrT 1t    |  0.120s |  0.080s |   1.50x |   64.1 ->  45.1 MiB     | EXACT
+show-snps -ClrT 8t    |  0.100s |  0.060s |   1.67x |   64.2 ->  46.2 MiB     | EXACT
+show-snps -ClrT 16t   |  0.110s |  0.060s |   1.83x |   65.2 ->  44.2 MiB     | EXACT
+```
 
 ## Parity Verification vs MUMmer 3.22
 

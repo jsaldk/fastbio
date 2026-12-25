@@ -661,9 +661,9 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>100% byte-exact <code>cmp</code> (64/67 verified, 1t=16t)</sub></td>
     </tr>
     <tr>
-      <td><b><a href="tools/mummer-fast/README.md">mummer-fast</a></b><br><sub>MUMmer 3.22 / NUCmer 3.07 (5 tools) · <a href="https://github.com/mummer4/mummer">Code</a> · <a href="https://doi.org/10.1186/gb-2004-5-2-r12">Paper</a></sub></td>
+      <td><b><a href="tools/mummer-fast/README.md">mummer-fast</a></b><br><sub>MUMmer 3.22 / NUCmer 3.07 (5 tools, v0.2.0) · <a href="https://github.com/mummer4/mummer">Code</a> · <a href="https://doi.org/10.1186/gb-2004-5-2-r12">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-14-4-18-7x.svg" alt="14.4-18.7x"><br><sub>18.7× <code>nucmer</code> · 15.4× <code>--maxmatch</code> · 14.4× <code>mummer</code> (16t)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-14-4-18-7x.svg" alt="14.4-18.7x"><br><sub>18.7× <code>nucmer</code> (+1.29× v0.2) · +1.83× <code>show-snps</code> · +1.32× <code>mummer</code></sub></td>
       <td><sub>10.3s → <b>0.55s</b> (5 Mb <code>nucmer</code>) · 8.94s → <b>0.62s</b> (<code>mummer</code>)</sub></td>
       <td><sub>82M → <b>106–111M</b> (16t parallel SA, 0 VRAM)</sub></td>
       <td><sub>38/38 byte-exact · 100% SNPs · bidir <code>.delta</code></sub></td>

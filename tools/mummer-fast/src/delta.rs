@@ -295,25 +295,85 @@ pub fn parse_delta_bytes(data: &[u8], label: &str) -> Result<DeltaFile, String> 
     })
 }
 
+#[inline]
+pub fn push_u64(buf: &mut Vec<u8>, mut v: u64) {
+    if v == 0 {
+        buf.push(b'0');
+        return;
+    }
+    let mut tmp = [0u8; 20];
+    let mut i = 20;
+    while v > 0 {
+        i -= 1;
+        tmp[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    buf.extend_from_slice(&tmp[i..]);
+}
+
+#[inline]
+pub fn push_i64(buf: &mut Vec<u8>, v: i64) {
+    if v < 0 {
+        buf.push(b'-');
+        push_u64(buf, v.unsigned_abs());
+    } else {
+        push_u64(buf, v as u64);
+    }
+}
+
 pub fn write_delta<W: Write>(delta: &DeltaFile, out: &mut W) -> std::io::Result<()> {
-    writeln!(out, "{} {}", delta.ref_path, delta.qry_path)?;
-    writeln!(out, "{}", delta.data_type)?;
+    let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+    buf.extend_from_slice(delta.ref_path.as_bytes());
+    buf.push(b' ');
+    buf.extend_from_slice(delta.qry_path.as_bytes());
+    buf.push(b'\n');
+    buf.extend_from_slice(delta.data_type.as_bytes());
+    buf.push(b'\n');
     for rec in &delta.records {
         if rec.aligns.is_empty() {
             continue;
         }
-        writeln!(out, ">{} {} {} {}", rec.ref_id, rec.qry_id, rec.ref_len, rec.qry_len)?;
+        buf.push(b'>');
+        buf.extend_from_slice(rec.ref_id.as_bytes());
+        buf.push(b' ');
+        buf.extend_from_slice(rec.qry_id.as_bytes());
+        buf.push(b' ');
+        push_i64(&mut buf, rec.ref_len);
+        buf.push(b' ');
+        push_i64(&mut buf, rec.qry_len);
+        buf.push(b'\n');
         for aln in &rec.aligns {
-            writeln!(
-                out,
-                "{} {} {} {} {} {} {}",
-                aln.s_r, aln.e_r, aln.s_q, aln.e_q, aln.errors, aln.sim_errors, aln.non_alpha
-            )?;
+            push_i64(&mut buf, aln.s_r);
+            buf.push(b' ');
+            push_i64(&mut buf, aln.e_r);
+            buf.push(b' ');
+            push_i64(&mut buf, aln.s_q);
+            buf.push(b' ');
+            push_i64(&mut buf, aln.e_q);
+            buf.push(b' ');
+            push_i64(&mut buf, aln.errors);
+            buf.push(b' ');
+            push_i64(&mut buf, aln.sim_errors);
+            buf.push(b' ');
+            push_i64(&mut buf, aln.non_alpha);
+            buf.push(b'\n');
             for &d in &aln.deltas {
-                writeln!(out, "{}", d)?;
+                push_i64(&mut buf, d);
+                buf.push(b'\n');
+                if buf.len() >= 60 * 1024 {
+                    out.write_all(&buf)?;
+                    buf.clear();
+                }
             }
-            writeln!(out, "0")?;
+            buf.extend_from_slice(b"0\n");
+            if buf.len() >= 60 * 1024 {
+                out.write_all(&buf)?;
+                buf.clear();
+            }
         }
+    }
+    if !buf.is_empty() {
+        out.write_all(&buf)?;
     }
     Ok(())
 }

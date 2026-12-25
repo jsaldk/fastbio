@@ -12,7 +12,7 @@ use std::env;
 use std::path::Path;
 use std::process;
 
-const VERSION: &str = "0.1.0";
+const VERSION: &str = "0.2.0";
 
 fn print_top_help() {
     println!(
@@ -80,7 +80,7 @@ fn main() {
             let is_base_mummer_fast = Path::new(argv0)
                 .file_name()
                 .and_then(|s| s.to_str())
-                .map_or(false, |b| b == "mummer-fast" || b == "mummer_fast");
+                .is_some_and(|b| b == "mummer-fast" || b == "mummer_fast");
             if is_base_mummer_fast {
                 match argv.get(1).map(|s| s.as_str()) {
                     None | Some("-h") | Some("--help") | Some("-help") => {
@@ -210,6 +210,11 @@ mod tests {
         let a = b"acgtacgtacgtacgtacgtacgtacgtacgtacgtacgtacgtacgtacgtacgtacgtacgtXXXX";
         let b = b"acgtacgtacgtacgtacgtacgtacgtacgtacgtacgtacgtacgtacgtacgtacgtacgtYYYY";
         assert_eq!(simd::lcp_extend(a, b), 64);
+        let ar = b"XXXXacgtacgtacgtacgtacgtacgtacgtacgtacgtacgtacgtacgtacgtacgtacgtacgt";
+        let br = b"YYYYacgtacgtacgtacgtacgtacgtacgtacgtacgtacgtacgtacgtacgtacgtacgtacgt";
+        assert_eq!(simd::lcp_extend_rev(ar, br), 64);
+        assert_eq!(simd::lcp_extend_rev(b"abc", b"xyz"), 0);
+        assert_eq!(simd::lcp_extend_rev(b"abc", b"abc"), 3);
         assert_eq!(simd::count_mismatches(a, b), 4);
         let rc = simd::revcomp(b"ACGTacgtNN");
         assert_eq!(&rc, b"NNacgtACGT");

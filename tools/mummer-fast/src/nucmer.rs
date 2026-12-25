@@ -2,7 +2,7 @@ use crate::delta::{write_delta, DeltaAlignment, DeltaFile, DeltaRecord};
 use crate::fasta::{read_fasta, SeqCase};
 use crate::mummer::{find_matches, sanitize_query, MatchMode, RawMatch, RefIndex};
 use crate::show_coords::{write_coords, ShowCoordsOpts};
-use crate::simd::{banded_row, count_mismatches, lcp_extend, revcomp};
+use crate::simd::{banded_row, count_mismatches, lcp_extend, lcp_extend_rev, revcomp};
 use rayon::prelude::*;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -59,7 +59,7 @@ impl Default for NucmerOpts {
 
 pub fn print_help() {
     println!(
-        "nucmer (mummer-fast v0.1.0)\n\
+        "nucmer (mummer-fast v0.2.0)\n\
          Native multi-threaded nucleotide aligner emitting MUMmer 3 .delta alignments.\n\n\
          Usage: nucmer [options] <Reference> <Query>\n\n\
          Options:\n\
@@ -88,7 +88,7 @@ pub fn print_help() {
     );
 }
 
-fn split_opt_val<'a>(arg: &'a str) -> (&'a str, Option<&'a str>) {
+fn split_opt_val(arg: &str) -> (&str, Option<&str>) {
     if let Some(eq) = arg.find('=') {
         (&arg[..eq], Some(&arg[eq + 1..]))
     } else {
@@ -122,7 +122,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<NucmerOpts>, String> {
                 return Ok(None);
             }
             "-V" | "--version" | "-version" => {
-                println!("nucmer (mummer-fast v0.1.0, MUMmer 3.22 / NUCmer 3.07 compatible)");
+                println!("nucmer (mummer-fast v0.2.0, MUMmer 3.22 / NUCmer 3.07 compatible)");
                 return Ok(None);
             }
             "--mum" | "-mum" => opts.mode = MatchMode::Mum,
@@ -342,17 +342,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
         bridged_clusters.extend(v);
     }
 
-    // Stage 3: Extend all clusters in parallel (and parallelize inter-anchor gaps inside large clusters)
+    // Stage 3: Extend all clusters in parallel with hoisted per-thread DP scratch buffers
     let extended_per_cluster: Vec<(usize, usize, Vec<DeltaAlignment>)> = bridged_clusters
         .par_iter()
-        .map(|cl| {
+        .map_init(GapScratch::default, |scratch, cl| {
             let rseq = &ref_recs[cl.ref_idx].seq;
             let qseq = if cl.is_rev {
                 &qry_rcs[cl.qry_idx]
             } else {
                 &qry_recs[cl.qry_idx].seq
             };
-            let alns = extend_cluster(cl, rseq, qseq, &opts);
+            let alns = extend_cluster(cl, rseq, qseq, &opts, scratch);
             (cl.ref_idx, cl.qry_idx, alns)
         })
         .collect();
@@ -678,6 +678,7 @@ fn bridge_collinear_clusters(
     });
 
     let mut merged: Vec<Cluster> = Vec::with_capacity(clusters.len());
+    let mut scratch = GapScratch::default();
     for cl in clusters {
         let mut did_merge = false;
         if let Some(prev) = merged.last_mut() {
@@ -690,15 +691,22 @@ fn bridge_collinear_clusters(
                 let r_gap = c_first.r0 - pr_e;
                 let q_gap = c_first.q0 - pq_e;
                 let diff = r_gap.abs_diff(q_gap);
-                if r_gap <= 65_536 && q_gap <= 65_536 && diff <= opts.breaklen {
-                    if matches!(
-                        align_gap(&rseq[pr_e..c_first.r0], &qseq[pq_e..c_first.q0], opts.breaklen),
+                if r_gap <= 65_536
+                    && q_gap <= 65_536
+                    && diff <= opts.breaklen
+                    && matches!(
+                        align_gap(
+                            &rseq[pr_e..c_first.r0],
+                            &qseq[pq_e..c_first.q0],
+                            opts.breaklen,
+                            &mut scratch,
+                        ),
                         GapResult::Connected(_)
-                    ) {
-                        prev.anchors.extend(cl.anchors.iter().copied());
-                        prev.cov_len += cl.cov_len;
-                        did_merge = true;
-                    }
+                    )
+                {
+                    prev.anchors.extend(cl.anchors.iter().copied());
+                    prev.cov_len += cl.cov_len;
+                    did_merge = true;
                 }
             }
         }
@@ -778,11 +786,10 @@ fn remove_shadowed_alignments(alns: Vec<DeltaAlignment>) -> Vec<DeltaAlignment> 
                 && aj.hi_r() >= ai.hi_r()
                 && aj.lo_q() <= ai.lo_q()
                 && aj.hi_q() >= ai.hi_q()
+                && len_j >= len_i
             {
-                if len_j >= len_i {
-                    keep[i] = false;
-                    break;
-                }
+                keep[i] = false;
+                break;
             }
         }
     }
@@ -817,12 +824,33 @@ fn normalize_anchors(anchors: &[Anchor]) -> Vec<Anchor> {
     out
 }
 
+#[derive(Default)]
+struct GapScratch {
+    j_starts: Vec<usize>,
+    j_lens: Vec<usize>,
+    row_offsets: Vec<usize>,
+    tb: Vec<u8>,
+    prev_h: Vec<i32>,
+    prev_e: Vec<i32>,
+    cur_h: Vec<i32>,
+    cur_e: Vec<i32>,
+    ph_buf: Vec<i32>,
+    pe_buf: Vec<i32>,
+    r_rev: Vec<u8>,
+    q_rev: Vec<u8>,
+}
+
 enum GapResult {
     Connected(Vec<EditOp>),
     Split,
 }
 
-fn align_gap(r_sub: &[u8], q_sub: &[u8], breaklen: usize) -> GapResult {
+fn align_gap(
+    r_sub: &[u8],
+    q_sub: &[u8],
+    breaklen: usize,
+    scratch: &mut GapScratch,
+) -> GapResult {
     let rl_orig = r_sub.len();
     let ql_orig = q_sub.len();
 
@@ -849,15 +877,11 @@ fn align_gap(r_sub: &[u8], q_sub: &[u8], breaklen: usize) -> GapResult {
         return GapResult::Connected(vec![EditOp::MatchOrSub]);
     }
 
-    // Strip exact matching prefix & suffix (turns most indel gaps into O(1) zero-DP!)
+    // Strip exact matching prefix & suffix using SIMD (turns most indel gaps into O(1) zero-DP!)
     let pref = lcp_extend(r_sub, q_sub);
     let r_mid0 = &r_sub[pref..];
     let q_mid0 = &q_sub[pref..];
-    let mut suff = 0usize;
-    let max_suff = r_mid0.len().min(q_mid0.len());
-    while suff < max_suff && r_mid0[r_mid0.len() - 1 - suff] == q_mid0[q_mid0.len() - 1 - suff] {
-        suff += 1;
-    }
+    let suff = lcp_extend_rev(r_mid0, q_mid0);
     let r_sub = &r_mid0[..r_mid0.len() - suff];
     let q_sub = &q_mid0[..q_mid0.len() - suff];
     let rl = r_sub.len();
@@ -915,31 +939,48 @@ fn align_gap(r_sub: &[u8], q_sub: &[u8], breaklen: usize) -> GapResult {
 
     let j_width = 2 * band_half + 1;
     // DP over i = 0..=rl, j in [j_lo(i), j_hi(i)] relative to diagonal center = (i * ql) / rl
-    let mut j_starts = vec![0usize; rl + 1];
-    let mut j_lens = vec![0usize; rl + 1];
+    scratch.j_starts.resize(rl + 1, 0);
+    scratch.j_lens.resize(rl + 1, 0);
+    scratch.row_offsets.resize(rl + 1, 0);
     let mut total_cells = 0usize;
 
     for i in 0..=rl {
         let center = if rl == 0 { 0 } else { (i * ql) / rl };
         let j_lo = center.saturating_sub(band_half);
         let j_hi = (center + band_half).min(ql);
-        j_starts[i] = j_lo;
-        j_lens[i] = j_hi - j_lo + 1;
-        total_cells += j_lens[i];
+        let jlen = j_hi - j_lo + 1;
+        scratch.j_starts[i] = j_lo;
+        scratch.j_lens[i] = jlen;
+        scratch.row_offsets[i] = total_cells;
+        total_cells += jlen;
     }
 
-    let mut tb = vec![0u8; total_cells];
-    let mut row_offsets = vec![0usize; rl + 1];
-    let mut off = 0usize;
-    for i in 0..=rl {
-        row_offsets[i] = off;
-        off += j_lens[i];
-    }
+    scratch.tb.clear();
+    scratch.tb.resize(total_cells, 0);
 
-    let mut prev_h = vec![NEG_INF; ql + 2];
-    let mut prev_e = vec![NEG_INF; ql + 2];
-    let mut cur_h = vec![NEG_INF; j_width + 2];
-    let mut cur_e = vec![NEG_INF; j_width + 2];
+    scratch.prev_h.clear();
+    scratch.prev_h.resize(ql + 2, NEG_INF);
+    scratch.prev_e.clear();
+    scratch.prev_e.resize(ql + 2, NEG_INF);
+    scratch.cur_h.clear();
+    scratch.cur_h.resize(j_width + 2, NEG_INF);
+    scratch.cur_e.clear();
+    scratch.cur_e.resize(j_width + 2, NEG_INF);
+    scratch.ph_buf.clear();
+    scratch.ph_buf.resize(j_width + 2, NEG_INF);
+    scratch.pe_buf.clear();
+    scratch.pe_buf.resize(j_width + 2, NEG_INF);
+
+    let j_starts = &scratch.j_starts;
+    let j_lens = &scratch.j_lens;
+    let row_offsets = &scratch.row_offsets;
+    let tb = &mut scratch.tb;
+    let prev_h = &mut scratch.prev_h;
+    let prev_e = &mut scratch.prev_e;
+    let cur_h = &mut scratch.cur_h;
+    let cur_e = &mut scratch.cur_e;
+    let ph_buf = &mut scratch.ph_buf;
+    let pe_buf = &mut scratch.pe_buf;
 
     // Row 0 initialization
     prev_h[0] = 0;
@@ -950,10 +991,6 @@ fn align_gap(r_sub: &[u8], q_sub: &[u8], breaklen: usize) -> GapResult {
 
     let xdrop = (breaklen as i32) * 7;
     let mut max_seen = 0i32;
-
-    // Buffers for prev_h / prev_e aligned to current row's [j_lo - 1 .. j_hi]
-    let mut ph_buf = vec![NEG_INF; j_width + 2];
-    let mut pe_buf = vec![NEG_INF; j_width + 2];
 
     for i in 1..=rl {
         let j_lo = j_starts[i];
@@ -1097,6 +1134,7 @@ fn extend_end_xdrop(
     q_slice: &[u8],
     breaklen: usize,
     optimize: bool,
+    scratch: &mut GapScratch,
 ) -> (usize, usize, Vec<EditOp>) {
     if r_slice.is_empty() || q_slice.is_empty() || breaklen == 0 {
         return (0, 0, Vec::new());
@@ -1115,19 +1153,36 @@ fn extend_end_xdrop(
     let max_steps = r_rem.len().min(q_rem.len() + breaklen).min(16_384);
     let max_q = q_rem.len().min(max_steps + breaklen).min(16_384);
     let band_half = (breaklen / 2 + 16).min(160);
-
-    let mut j_starts: Vec<usize> = Vec::with_capacity(max_steps + 1);
-    let mut j_lens: Vec<usize> = Vec::with_capacity(max_steps + 1);
-    let mut row_offsets: Vec<usize> = Vec::with_capacity(max_steps + 1);
-    let mut tb: Vec<u8> = Vec::new();
-
-    let mut prev_h = vec![NEG_INF; max_q + 2];
-    let mut prev_e = vec![NEG_INF; max_q + 2];
     let j_width = 2 * band_half + 2;
-    let mut cur_h = vec![NEG_INF; j_width + 2];
-    let mut cur_e = vec![NEG_INF; j_width + 2];
-    let mut ph_buf = vec![NEG_INF; j_width + 2];
-    let mut pe_buf = vec![NEG_INF; j_width + 2];
+
+    scratch.j_starts.clear();
+    scratch.j_lens.clear();
+    scratch.row_offsets.clear();
+    scratch.tb.clear();
+
+    scratch.prev_h.clear();
+    scratch.prev_h.resize(max_q + 2, NEG_INF);
+    scratch.prev_e.clear();
+    scratch.prev_e.resize(max_q + 2, NEG_INF);
+    scratch.cur_h.clear();
+    scratch.cur_h.resize(j_width + 2, NEG_INF);
+    scratch.cur_e.clear();
+    scratch.cur_e.resize(j_width + 2, NEG_INF);
+    scratch.ph_buf.clear();
+    scratch.ph_buf.resize(j_width + 2, NEG_INF);
+    scratch.pe_buf.clear();
+    scratch.pe_buf.resize(j_width + 2, NEG_INF);
+
+    let j_starts = &mut scratch.j_starts;
+    let j_lens = &mut scratch.j_lens;
+    let row_offsets = &mut scratch.row_offsets;
+    let tb = &mut scratch.tb;
+    let prev_h = &mut scratch.prev_h;
+    let prev_e = &mut scratch.prev_e;
+    let cur_h = &mut scratch.cur_h;
+    let cur_e = &mut scratch.cur_e;
+    let ph_buf = &mut scratch.ph_buf;
+    let pe_buf = &mut scratch.pe_buf;
 
     // Row 0
     let j0_len = (band_half + 1).min(max_q + 1);
@@ -1324,6 +1379,7 @@ fn extend_cluster(
     rseq: &[u8],
     qseq: &[u8],
     opts: &NucmerOpts,
+    scratch: &mut GapScratch,
 ) -> Vec<DeltaAlignment> {
     let anchors = normalize_anchors(&cl.anchors);
     if anchors.is_empty() {
@@ -1335,10 +1391,15 @@ fn extend_cluster(
     let gap_results: Vec<GapResult> = if n_gaps >= 256 {
         (0..n_gaps)
             .into_par_iter()
-            .map(|k| {
+            .map_init(GapScratch::default, |sc, k| {
                 let a = anchors[k];
                 let b = anchors[k + 1];
-                align_gap(&rseq[a.r0 + a.len..b.r0], &qseq[a.q0 + a.len..b.q0], opts.breaklen)
+                align_gap(
+                    &rseq[a.r0 + a.len..b.r0],
+                    &qseq[a.q0 + a.len..b.q0],
+                    opts.breaklen,
+                    sc,
+                )
             })
             .collect()
     } else {
@@ -1346,7 +1407,12 @@ fn extend_cluster(
             .map(|k| {
                 let a = anchors[k];
                 let b = anchors[k + 1];
-                align_gap(&rseq[a.r0 + a.len..b.r0], &qseq[a.q0 + a.len..b.q0], opts.breaklen)
+                align_gap(
+                    &rseq[a.r0 + a.len..b.r0],
+                    &qseq[a.q0 + a.len..b.q0],
+                    opts.breaklen,
+                    scratch,
+                )
             })
             .collect()
     };
@@ -1373,17 +1439,16 @@ fn extend_cluster(
         let (left_r, left_q, left_ops) = if opts.extend && first_a.r0 > 0 && first_a.q0 > 0 {
             let max_left = (first_a.r0.min(first_a.q0 + opts.breaklen)).min(16_384);
             let max_left_q = (first_a.q0.min(first_a.r0 + opts.breaklen)).min(16_384);
-            let r_rev: Vec<u8> = rseq[first_a.r0 - max_left..first_a.r0]
-                .iter()
-                .rev()
-                .copied()
-                .collect();
-            let q_rev: Vec<u8> = qseq[first_a.q0 - max_left_q..first_a.q0]
-                .iter()
-                .rev()
-                .copied()
-                .collect();
-            let (lr, lq, mut ops) = extend_end_xdrop(&r_rev, &q_rev, opts.breaklen, opts.optimize);
+            let mut r_rev = std::mem::take(&mut scratch.r_rev);
+            let mut q_rev = std::mem::take(&mut scratch.q_rev);
+            r_rev.clear();
+            r_rev.extend(rseq[first_a.r0 - max_left..first_a.r0].iter().rev().copied());
+            q_rev.clear();
+            q_rev.extend(qseq[first_a.q0 - max_left_q..first_a.q0].iter().rev().copied());
+            let (lr, lq, mut ops) =
+                extend_end_xdrop(&r_rev, &q_rev, opts.breaklen, opts.optimize, scratch);
+            scratch.r_rev = r_rev;
+            scratch.q_rev = q_rev;
             ops.reverse();
             (lr, lq, ops)
         } else {
@@ -1400,6 +1465,7 @@ fn extend_cluster(
                     &qseq[last_q_end..],
                     opts.breaklen,
                     opts.optimize,
+                    scratch,
                 )
             } else {
                 (0, 0, Vec::new())
@@ -1417,6 +1483,7 @@ fn extend_cluster(
         let mut q_cur = q0_start;
         let mut step: i64 = 1;
 
+        #[allow(clippy::too_many_arguments)]
         fn apply_ops(
             ops: &[EditOp],
             rseq: &[u8],
