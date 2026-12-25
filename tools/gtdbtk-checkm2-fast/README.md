@@ -61,3 +61,15 @@ cargo test --release --offline
 ```
 
 For reproducible path-clean release builds, set `--remap-path-prefix` via `RUSTFLAGS` to replace the local source directory prefix with `/build`.
+
+## Component parity and timing receipts
+
+Measured on a 128-core Linux x86_64 host (3-run median wall time, CPU-only mode) using three deterministic 1 Mbp synthetic bacterial genomes (GC 40%, 50%, 65%; 3,407 total predicted genes: 1,022 / 1,008 / 1,377) and the GTDB-Tk `r214` marker HMM sets (`Pfam-A.hmm`, 16 profiles; `tigrfam.hmm`, 152 profiles).
+
+| Component | Workload | Stock (1t) | Stock (8t) | FastBio (1t) | FastBio (8t) | Speedup | Parity |
+| --- | --- | ---: | ---: | ---: | ---: | --- | --- |
+| `prodigal-fast 0.3.0` vs Prodigal `V2.6.3` | 3 x 1 Mbp (`-p single -f gff -q`, 3,407 genes) | 5.984 s | n/a | 0.758 s | 0.579 s | **7.90x** (1t) / **10.33x** (8t vs 1t) | Byte-exact `cmp` on `.faa` and `.gff` (1t & 8t) |
+| `hmmer-fast 0.3.0` vs HMMER `3.3.2` (`hmmsearch`) | GTDB-Tk `r214` `Pfam-A.hmm` (16 profiles x 3,407 proteins, `-E 10 --domtblout`) | 0.165 s | 0.215 s | 0.115 s | 0.064 s | **1.44x** (1t) / **3.34x** (8t) | Byte-exact non-comment `--domtblout` (1/1 rows; 1t & 8t) |
+| `hmmer-fast 0.3.0` vs HMMER `3.3.2` (`hmmsearch`) | GTDB-Tk `r214` `tigrfam.hmm` (152 profiles x 3,407 proteins, `-E 10 --domtblout`) | 1.967 s | 1.771 s | 1.117 s | 0.465 s | **1.76x** (1t) / **3.81x** (8t) | Byte-exact non-comment `--domtblout` (4/4 rows; 1t & 8t) |
+
+Note: synthetic ORFs produce only weak random hits at `-E 10` (0 hits at `E <= 1e-3`); full real-genome GTDB-Tk `r214` marker aggregation and CheckM2 end-to-end validation remain gated on production reference packages.
