@@ -67,7 +67,15 @@ def run_matrix(name, arms, expected, raw_bytes, root, repeats, *, compressed=Fal
              median_ms=round(median/1e6, 3), min_ms=round(min(times)/1e6, 3),
              max_ms=round(max(times)/1e6, 3), mb_s=round(raw_bytes*1000/median, 3),
              argv=list(map(str, arms[key][:-1])))
-    return samples
+    return {key: (statistics.median(samples[key]), sizes[key][0]) for key in arms}
+
+
+def within_budget(results, percent):
+    # Integer arithmetic avoids rounding a one-byte violation into the limit.
+    reference = results['p6'][1]
+    eligible = (key for key, (_, size) in results.items()
+                if key.startswith('f') and 100*size <= (100+percent)*reference)
+    return min(eligible, key=lambda key: (results[key], key), default=None)
 
 
 def codec(args, root):
@@ -82,12 +90,28 @@ def codec(args, root):
     for level, block in ((1, '256K'), (1, '1M'), (1, '4M'), (3, '1M'), (4, '1M'),
                          (6, '256K'), (6, '1M'), (6, '4M')):
         variants[f'f{level}-{block}'] = [f'-{level}', '-p', p, '-b', block]
+    if args.balanced:
+        variants = {'auto': [], 'f1-1M': ['-1', '-p', p, '-b', '1M']}
+        for level in (2, 3, 4, 5, 6):
+            for block in ('256K', '512K', '1M'):
+                variants[f'f{level}-{block}'] = [f'-{level}', '-p', p, '-b', block]
     encoders = {key: [fast, '-c', *flags, source] for key, flags in variants.items()}
     for level in (1, 6):
         encoders[f'p{level}'] = [args.pigz, '-n', '-c', '-p', p, f'-{level}', source]
-    files = ('p6', 'f1-1M', 'f6-1M')
-    run_matrix('encode', encoders, truth, raw_bytes, root, args.repeats,
-               compressed=True, keep=files)
+    files = ['p6', 'f1-1M', 'f6-1M']
+    measured = run_matrix('encode', encoders, truth, raw_bytes, root, args.repeats,
+                          compressed=True, keep=files)
+    selected = within_budget(measured, args.size_budget)
+    if selected and selected not in files:
+        # Keep only three wire formats in the general sweep. Recreate the winner
+        # outside timing and independently verify it before any reader uses it.
+        archive = root / (selected+'.gz')
+        with archive.open('wb') as out:
+            subprocess.run(encoders[selected], check=True, stdout=out, stdin=subprocess.DEVNULL,
+                           timeout=300)
+        if archive.stat().st_size != measured[selected][1] or digest(archive, True) != truth:
+            raise ValueError('recreated archive changed')
+        files.append(selected)
     for key in files:
         archive = root / (key+'.gz')
         decoders = {'fast-auto': [fast, '-d', '-c', archive],
@@ -100,6 +124,14 @@ def codec(args, root):
         run_matrix('decode-'+key, decoders, truth, raw_bytes, root, args.repeats)
     if check_size_change(source) != identity or digest(source) != truth:
         raise ValueError('input changed during measurement')
+    if selected:
+        ns, size = measured[selected]
+        base_ns, base_size = measured['p6']
+        emit('CHOICE', arm=selected, flags=encoders[selected][1:-1],
+             budget_pct=args.size_budget, vs_pigz6=round(base_ns/ns, 4),
+             size_delta_pct=round(100*(size/base_size-1), 3))
+    else:
+        emit('CHOICE', arm=None, budget_pct=args.size_budget)
 
 
 def io_cases(args, root):
@@ -148,10 +180,15 @@ def main():
     parser.add_argument('--input', type=Path, help='immutable regular file for gzip mode')
     parser.add_argument('--pigz', default='pigz')
     parser.add_argument('--rapidgzip', help='optional decoder executable with --verify support')
+    parser.add_argument('--balanced', action='store_true', help='denser gzip level and block sweep')
+    parser.add_argument('--size-budget', type=int, default=15, help='max percent over pigz -6 size')
     parser.add_argument('--threads', type=int, default=4)
     parser.add_argument('--repeats', type=int, default=6)
     parser.add_argument('--scratch', type=Path)
     args = parser.parse_args()
+    args.bin = args.bin.resolve(strict=True)
+    if args.size_budget < 0:
+        parser.error('size budget must be nonnegative')
     if args.repeats < 2 or args.repeats % 2:
         parser.error('use an even number of measured rounds, minimum 2')
     if args.mode == 'gzip' and (not args.input or not args.input.is_file() or not args.input.stat().st_size):
