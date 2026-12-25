@@ -277,6 +277,7 @@ fn format_aligned_record(
     yt: &[u8],
     omit_seq: bool,
 ) {
+    buf.reserve(name.len() + seq.len() + qual.len() + 128);
     buf.extend_from_slice(name);
     buf.push(b'\t');
     push_u64(buf, flag as u64);
@@ -287,7 +288,7 @@ fn format_aligned_record(
     buf.push(b'\t');
     push_u64(buf, aln.mapq as u64);
     buf.push(b'\t');
-    push_cigar(buf, &aln.cigar);
+    push_cigar(buf, aln.cigar.as_slice());
     buf.push(b'\t');
     buf.extend_from_slice(rnext);
     buf.push(b'\t');

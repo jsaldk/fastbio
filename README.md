@@ -488,7 +488,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><b><a href="tools/bowtie2-fast/README.md">bowtie2-fast</a></b><br><sub>Bowtie 2 v2.4.2 · <a href="https://github.com/BenLangmead/bowtie2">Code</a> · <a href="https://doi.org/10.1038/nmeth.1923">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-5-4-11-3x.svg" alt="5.4-11.3x"><br><sub>6.53× <code>build</code> (2.43× v0.1) · 6.09× PE 1t · 4.05× SE 1t · v0.2.0</sub></td>
+      <td><img height="20" src="assets/badges/cpu-5-4-11-3x.svg" alt="5.4-11.3x"><br><sub>6.53× <code>build</code> (2.43× v0.1) · 6.09× PE 1t · 4.05× SE 1t · v0.3.0: 1.17× local / 1.10× PE (8t) · −24% PE RSS vs v0.2.0</sub></td>
       <td><sub>2.18s → <b>0.33s</b> (<code>build</code> 16t) · 45.9s → <b>7.53s</b> (PE 1t)</sub></td>
       <td><sub>143M → <b>57M</b> PE (0 VRAM)</sub></td>
       <td><sub>99.97–100% map% · bit-exact vs v0.1.0</sub></td>

@@ -7,7 +7,33 @@
 >
 > This native implementation is provided purely for runtime speed and convenience. All scientific credit belongs to the original authors. Please cite their paper.
 
-`bowtie2-fast` (v0.2.0) is a clean-room Rust and C11 SIMD (AVX-512BW / AVX2 / scalar runtime CPUID dispatch) drop-in replacement for Bowtie 2 v2.4.2 (`bowtie2` and `bowtie2-build`). It reads and writes standard `.1..4.bt2` and `.rev.1..2.bt2` index files with full bidirectional compatibility with upstream Bowtie 2 v2.4.2.
+`bowtie2-fast` (v0.3.0) is a clean-room Rust and C11 SIMD (AVX-512BW / AVX2 / scalar runtime CPUID dispatch) drop-in replacement for Bowtie 2 v2.4.2 (`bowtie2` and `bowtie2-build`). It reads and writes standard `.1..4.bt2` and `.rev.1..2.bt2` index files with full bidirectional compatibility with upstream Bowtie 2 v2.4.2.
+
+## Changes in v0.3.0
+
+- **Zero-allocation alignment records & direct SE fast-path:** replaced per-alignment heap-allocated `Vec<CigarOp>` and `String` MD tags with inline-first `CigarBuf` / `MdBuf` small buffers, and hoisted the unique ungapped fast-path directly into `align_se_slices` (with `try_fastpath: false` on fallback so `align_single_core` never runs it twice).
+- **3rd-anchor fast-path rescue:** `try_unique_ungapped_fastpath` now checks anchor 2 (`rlen - seed_len`) when both anchor 0 and anchor 1 return zero hits on both strands, proving uniqueness with zero additional FM-index searches.
+- **Exact `--local` single-mismatch fast-path inside `eval_candidate`:** avoids banded Gotoh DP when a unique single mismatch sits beyond `mp_max / ma + 1` bases from either read end (while keeping the `try_unique_ungapped_fastpath` uniqueness guard unchanged for byte-exact parity with v0.2.0).
+- **Precomputed BWT sentinel offset & slice-based encoding:** stored `z_side` / `z_rem` on `FmIndex`, factored `count_in_side`, switched `encode_one_strand` / `encode_read` to pre-resized slice writes, and added a single `buf.reserve(...)` per SAM record.
+- **Recycled pipeline output buffers & bounded queue depth:** lowered `max_in_flight` from `3 * threads` to `2 * threads` and added a `free_bufs` pool on the ordered writer queue, cutting 16-thread peak RSS by 17–24% and reusing output memory across chunks.
+- **Byte-identical output:** v0.3.0 matches v0.2.0 body SHA-256 identically across SE `--sensitive`, SE `--very-sensitive`, SE `--local`, and PE `--sensitive`, and preserves `1t == 8t == 16t == scalar == avx2` determinism.
+
+### v0.2.0 -> v0.3.0 Measured CPU & RSS (AMD EPYC 7452, AVX2, `-S /dev/null`, interleaved median of 3)
+
+| Workload | Speedup vs v0.2.0 | Wall v0.2.0 -> v0.3.0 | User v0.2.0 -> v0.3.0 | Peak RSS v0.2.0 -> v0.3.0 |
+|---|---|---|---|---|
+| `bowtie2` SE `--sensitive` (200k, 1t) | **1.05x** | 2.070 s -> 1.970 s | 2.040 s -> 1.940 s | 16.8 -> 17.2 MiB |
+| `bowtie2` SE `--sensitive` (200k, 8t) | **1.10x** | 0.330 s -> 0.300 s | 2.400 s -> 2.240 s | 36.2 -> 30.8 MiB |
+| `bowtie2` SE `--sensitive` (200k, 16t) | **0.95x** | 0.190 s -> 0.200 s | 2.500 s -> 2.500 s | 56.2 -> 46.8 MiB |
+| `bowtie2` SE `--very-sensitive` (200k, 1t) | **1.04x** | 2.270 s -> 2.180 s | 2.250 s -> 2.140 s | 16.8 -> 17.2 MiB |
+| `bowtie2` SE `--very-sensitive` (200k, 16t) | **1.00x** | 0.210 s -> 0.210 s | 2.780 s -> 2.600 s | 55.2 -> 43.8 MiB |
+| `bowtie2` SE `--local` (200k, 1t) | **1.15x** | 3.260 s -> 2.830 s | 3.230 s -> 2.800 s | 17.2 -> 16.8 MiB |
+| `bowtie2` SE `--local` (200k, 16t) | **1.17x** | 0.280 s -> 0.240 s | 3.800 s -> 3.340 s | 55.8 -> 43.8 MiB |
+| `bowtie2` PE `--sensitive` (200k pairs, 1t) | **1.07x** | 3.640 s -> 3.410 s | 3.590 s -> 3.370 s | 16.8 -> 16.8 MiB |
+| `bowtie2` PE `--sensitive` (200k pairs, 8t) | **1.10x** | 0.540 s -> 0.490 s | 4.100 s -> 3.710 s | 36.2 -> 29.2 MiB |
+| `bowtie2` PE `--sensitive` (200k pairs, 16t) | **1.00x** | 0.300 s -> 0.300 s | 4.320 s -> 4.200 s | 54.8 -> 41.8 MiB |
+| `bowtie2` PE `.fq.gz` `--sensitive` (200k pairs, 1t) | **1.03x** | 3.900 s -> 3.780 s | 3.870 s -> 3.750 s | 19.2 -> 18.8 MiB |
+| `bowtie2` PE `.fq.gz` `--sensitive` (200k pairs, 16t) | **0.89x** | 0.480 s -> 0.540 s | 4.430 s -> 4.490 s | 30.2 -> 26.8 MiB |
 
 ## Changes in v0.2.0
 

@@ -155,36 +155,161 @@ pub struct CigarOp {
     pub len: u32,
 }
 
+#[derive(Debug, Clone)]
+pub enum CigarBuf {
+    Inline { len: u8, ops: [CigarOp; 4] },
+    Heap(Vec<CigarOp>),
+}
+
+impl CigarBuf {
+    #[inline(always)]
+    pub fn single(op: CigarOp) -> Self {
+        Self::Inline {
+            len: 1,
+            ops: [op, op, op, op],
+        }
+    }
+
+    #[inline(always)]
+    pub fn new() -> Self {
+        Self::Inline {
+            len: 0,
+            ops: [CigarOp { op: b'M', len: 0 }; 4],
+        }
+    }
+
+    #[inline(always)]
+    pub fn push(&mut self, op: CigarOp) {
+        match self {
+            Self::Inline { len, ops } => {
+                if (*len as usize) < ops.len() {
+                    ops[*len as usize] = op;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(8);
+                    v.extend_from_slice(&ops[..*len as usize]);
+                    v.push(op);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(op),
+        }
+    }
+
+    #[inline(always)]
+    pub fn last_mut(&mut self) -> Option<&mut CigarOp> {
+        match self {
+            Self::Inline { len, ops } => {
+                if *len > 0 {
+                    Some(&mut ops[*len as usize - 1])
+                } else {
+                    None
+                }
+            }
+            Self::Heap(v) => v.last_mut(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn as_slice(&self) -> &[CigarOp] {
+        match self {
+            Self::Inline { len, ops } => &ops[..*len as usize],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum MdBuf {
+    Inline { len: u8, buf: [u8; 23] },
+    Heap(Vec<u8>),
+}
+
+impl MdBuf {
+    #[inline(always)]
+    pub fn new() -> Self {
+        Self::Inline {
+            len: 0,
+            buf: [0u8; 23],
+        }
+    }
+
+    #[inline(always)]
+    pub fn push_byte(&mut self, b: u8) {
+        match self {
+            Self::Inline { len, buf } => {
+                if (*len as usize) < buf.len() {
+                    buf[*len as usize] = b;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(48);
+                    v.extend_from_slice(&buf[..*len as usize]);
+                    v.push(b);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(b),
+        }
+    }
+
+    #[inline(always)]
+    pub fn push_u32(&mut self, mut v: u32) {
+        if v == 0 {
+            self.push_byte(b'0');
+            return;
+        }
+        let mut tmp = [0u8; 10];
+        let mut n = 0;
+        while v > 0 {
+            tmp[n] = b'0' + (v % 10) as u8;
+            v /= 10;
+            n += 1;
+        }
+        while n > 0 {
+            n -= 1;
+            self.push_byte(tmp[n]);
+        }
+    }
+
+    #[inline(always)]
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, buf } => &buf[..*len as usize],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct TracedAlignment {
     pub ref_start: usize, // 0-based offset inside ref_win
     pub ref_consumed: usize,
     pub score: i32,
-    pub cigar: Vec<CigarOp>,
+    pub cigar: CigarBuf,
     pub xm: i32,
     pub xo: i32,
     pub xg: i32,
     pub xn: i32,
     pub nm: i32,
-    pub md: String,
+    pub md: MdBuf,
 }
 
 const BASE_CHAR: [u8; 6] = [b'A', b'C', b'G', b'T', b'N', b'N'];
 
-/// Ultra-fast zero-scan TracedAlignment for exact 0-MM / 0-N ungapped hits.
+/// Ultra-fast zero-alloc TracedAlignment for exact 0-MM / 0-N ungapped hits.
 #[inline]
 pub fn trace_exact_fast(len: usize, score: i32, xeq: bool) -> TracedAlignment {
-    let mut md = String::with_capacity(6);
-    write_u32(&mut md, len as u32);
+    let mut md = MdBuf::new();
+    md.push_u32(len as u32);
     TracedAlignment {
         ref_start: 0,
         ref_consumed: len,
         score,
-        cigar: vec![CigarOp {
+        cigar: CigarBuf::single(CigarOp {
             op: if xeq { b'=' } else { b'M' },
             len: len as u32,
-        }],
+        }),
         xm: 0,
         xo: 0,
         xg: 0,
@@ -194,7 +319,7 @@ pub fn trace_exact_fast(len: usize, score: i32, xeq: bool) -> TracedAlignment {
     }
 }
 
-/// Build ungapped TracedAlignment (fast path: zero DP, zero traceback buffer).
+/// Build ungapped TracedAlignment (fast path: zero DP, zero traceback buffer, zero heap allocs on common reads).
 pub fn trace_ungapped(
     read: &[u8],
     ref_slice: &[u8],
@@ -205,7 +330,7 @@ pub fn trace_ungapped(
     let len = read.len();
     let mut xm = 0i32;
     let mut xn = 0i32;
-    let mut md = String::with_capacity(16);
+    let mut md = MdBuf::new();
     let mut run = 0u32;
 
     for i in 0..len {
@@ -213,21 +338,21 @@ pub fn trace_ungapped(
         let fb = ref_slice[i];
         if (rb | fb) >= 4 {
             xn += 1;
-            write_u32(&mut md, run);
-            md.push(BASE_CHAR[fb.min(4) as usize] as char);
+            md.push_u32(run);
+            md.push_byte(BASE_CHAR[fb.min(4) as usize]);
             run = 0;
         } else if rb == fb {
             run += 1;
         } else {
             xm += 1;
-            write_u32(&mut md, run);
-            md.push(BASE_CHAR[fb as usize] as char);
+            md.push_u32(run);
+            md.push_byte(BASE_CHAR[fb as usize]);
             run = 0;
         }
     }
-    write_u32(&mut md, run);
+    md.push_u32(run);
 
-    let mut cigar = Vec::with_capacity(4);
+    let mut cigar = CigarBuf::new();
     if !xeq {
         cigar.push(CigarOp {
             op: b'M',
@@ -274,25 +399,6 @@ pub fn trace_ungapped(
         xn,
         nm: xm + xn,
         md,
-    }
-}
-
-#[inline]
-fn write_u32(s: &mut String, mut v: u32) {
-    if v == 0 {
-        s.push('0');
-        return;
-    }
-    let mut buf = [0u8; 10];
-    let mut n = 0;
-    while v > 0 {
-        buf[n] = b'0' + (v % 10) as u8;
-        v /= 10;
-        n += 1;
-    }
-    while n > 0 {
-        n -= 1;
-        s.push(buf[n] as char);
     }
 }
 
@@ -427,7 +533,7 @@ fn traceback_dp32(
     rev_ops.reverse();
 
     // Compress CIGAR and compute XM, XO, XG, XN, NM, MD in one forward pass
-    let mut cigar: Vec<CigarOp> = Vec::with_capacity(8);
+    let mut cigar = CigarBuf::new();
     if start_read > 0 {
         cigar.push(CigarOp {
             op: b'S',
@@ -441,7 +547,7 @@ fn traceback_dp32(
     let mut xo = 0i32;
     let mut xg = 0i32;
     let mut xn = 0i32;
-    let mut md = String::with_capacity(24);
+    let mut md = MdBuf::new();
     let mut md_match_run = 0u32;
     let mut in_del = false;
     let mut prev_gap: u8 = 0;
@@ -457,8 +563,8 @@ fn traceback_dp32(
                 f_pos += 1;
                 if (rb | fb) >= 4 {
                     xn += 1;
-                    write_u32(&mut md, md_match_run);
-                    md.push(BASE_CHAR[fb.min(4) as usize] as char);
+                    md.push_u32(md_match_run);
+                    md.push_byte(BASE_CHAR[fb.min(4) as usize]);
                     md_match_run = 0;
                     if xeq { b'X' } else { b'M' }
                 } else if rb == fb {
@@ -466,8 +572,8 @@ fn traceback_dp32(
                     if xeq { b'=' } else { b'M' }
                 } else {
                     xm += 1;
-                    write_u32(&mut md, md_match_run);
-                    md.push(BASE_CHAR[fb as usize] as char);
+                    md.push_u32(md_match_run);
+                    md.push_byte(BASE_CHAR[fb as usize]);
                     md_match_run = 0;
                     if xeq { b'X' } else { b'M' }
                 }
@@ -484,8 +590,8 @@ fn traceback_dp32(
             }
             b'D' => {
                 if !in_del {
-                    write_u32(&mut md, md_match_run);
-                    md.push('^');
+                    md.push_u32(md_match_run);
+                    md.push_byte(b'^');
                     md_match_run = 0;
                     in_del = true;
                 }
@@ -495,7 +601,7 @@ fn traceback_dp32(
                 }
                 xg += 1;
                 let fb = ref_win[f_pos];
-                md.push(BASE_CHAR[fb.min(4) as usize] as char);
+                md.push_byte(BASE_CHAR[fb.min(4) as usize]);
                 f_pos += 1;
                 b'D'
             }
@@ -509,7 +615,7 @@ fn traceback_dp32(
         }
         cigar.push(CigarOp { op: cig_op, len: 1 });
     }
-    write_u32(&mut md, md_match_run);
+    md.push_u32(md_match_run);
 
     if end_read_excl < read_len {
         cigar.push(CigarOp {

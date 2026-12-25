@@ -2,8 +2,8 @@ use crate::cli::{AlignConfig, MateOrient, ReportMode};
 use crate::index::Bt2Index;
 use crate::seed::{compute_seed_offsets, search_seeds_1mm, search_seeds_batched, SeedHitRange};
 use crate::simd::{
-    find_16mer_window, run_banded_dp, trace_ungapped, ungapped_score, CigarOp, TracedAlignment,
-    BT2_NEG_INF,
+    find_16mer_window, run_banded_dp, trace_exact_fast, trace_ungapped, ungapped_score, CigarBuf,
+    MdBuf, TracedAlignment, BT2_NEG_INF,
 };
 
 #[derive(Debug, Clone)]
@@ -15,13 +15,13 @@ pub struct Alignment {
     pub score: i32,
     pub second_score: Option<i32>,
     pub mapq: u8,
-    pub cigar: Vec<CigarOp>,
+    pub cigar: CigarBuf,
     pub xm: i32,
     pub xo: i32,
     pub xg: i32,
     pub xn: i32,
     pub nm: i32,
-    pub md: String,
+    pub md: MdBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -99,10 +99,8 @@ impl WorkerScratch {
         out_qpen: &mut Vec<u8>,
     ) {
         let n = seq_ascii.len();
-        out_seq.clear();
-        out_qpen.clear();
-        out_seq.reserve(n);
-        out_qpen.reserve(n);
+        out_seq.resize(n, 0);
+        out_qpen.resize(n, 0);
         const FW_LUT: [u8; 256] = {
             let mut t = [4u8; 256];
             t[b'A' as usize] = 0;
@@ -128,14 +126,22 @@ impl WorkerScratch {
             t
         };
         if !is_rc {
-            for i in 0..n {
-                out_seq.push(FW_LUT[seq_ascii[i] as usize]);
-                out_qpen.push(qual_lut[(qual_ascii[i] & 0x7F) as usize]);
+            for ((dst_s, dst_q), (&sb, &qb)) in out_seq
+                .iter_mut()
+                .zip(out_qpen.iter_mut())
+                .zip(seq_ascii.iter().zip(qual_ascii.iter()))
+            {
+                *dst_s = FW_LUT[sb as usize];
+                *dst_q = qual_lut[(qb & 0x7F) as usize];
             }
         } else {
-            for i in (0..n).rev() {
-                out_seq.push(RC_LUT[seq_ascii[i] as usize]);
-                out_qpen.push(qual_lut[(qual_ascii[i] & 0x7F) as usize]);
+            for ((dst_s, dst_q), (&sb, &qb)) in out_seq
+                .iter_mut()
+                .zip(out_qpen.iter_mut())
+                .zip(seq_ascii.iter().rev().zip(qual_ascii.iter().rev()))
+            {
+                *dst_s = RC_LUT[sb as usize];
+                *dst_q = qual_lut[(qb & 0x7F) as usize];
             }
         }
     }
@@ -151,14 +157,10 @@ impl WorkerScratch {
         rc_qpen: &mut Vec<u8>,
     ) {
         let n = seq_ascii.len();
-        fw_seq.clear();
-        rc_seq.clear();
-        fw_qpen.clear();
-        rc_qpen.clear();
-        fw_seq.reserve(n);
-        rc_seq.reserve(n);
-        fw_qpen.reserve(n);
-        rc_qpen.reserve(n);
+        fw_seq.resize(n, 0);
+        rc_seq.resize(n, 0);
+        fw_qpen.resize(n, 0);
+        rc_qpen.resize(n, 0);
 
         const BASE_LUT: [u8; 256] = {
             let mut t = [4u8; 256];
@@ -172,16 +174,16 @@ impl WorkerScratch {
             t[b't' as usize] = 3;
             t
         };
-        for i in 0..n {
-            let b = BASE_LUT[seq_ascii[i] as usize];
-            fw_seq.push(b);
-            let q = (qual_ascii[i] & 0x7F) as usize;
-            fw_qpen.push(qual_lut[q]);
-        }
-        for i in (0..n).rev() {
-            let b = unsafe { *fw_seq.get_unchecked(i) };
-            rc_seq.push(if b < 4 { 3 - b } else { 4 });
-            rc_qpen.push(unsafe { *fw_qpen.get_unchecked(i) });
+        for (i, (&sb, &qb)) in seq_ascii.iter().zip(qual_ascii.iter()).enumerate() {
+            let b = BASE_LUT[sb as usize];
+            let qp = qual_lut[(qb & 0x7F) as usize];
+            let ri = n - 1 - i;
+            unsafe {
+                *fw_seq.get_unchecked_mut(i) = b;
+                *fw_qpen.get_unchecked_mut(i) = qp;
+                *rc_seq.get_unchecked_mut(ri) = if b < 4 { 3 - b } else { 4 };
+                *rc_qpen.get_unchecked_mut(ri) = qp;
+            }
         }
     }
 }
@@ -332,7 +334,9 @@ fn eval_candidate(
             uscore > -min_gap_pen
                 || (umm <= 3 && unc == 0 && isolated_mismatches_only(read, ref_slice, cfg.gbar.max(6)))
         } else {
+            let local_1mm_margin = ((cfg.mp_max / cfg.ma.max(1)) as usize + 1).max(4);
             (umm == 0 && unc == 0)
+                || (umm == 1 && unc == 0 && isolated_mismatches_only(read, ref_slice, local_1mm_margin))
                 || (umm <= 3 && unc == 0 && isolated_mismatches_only(read, ref_slice, 12))
         };
 
@@ -341,7 +345,11 @@ fn eval_candidate(
                 return None;
             }
             let traced = if need_trace {
-                Some(trace_ungapped(read, ref_slice, 0, uscore, cfg.xeq))
+                if umm == 0 && unc == 0 {
+                    Some(trace_exact_fast(rlen, uscore, cfg.xeq))
+                } else {
+                    Some(trace_ungapped(read, ref_slice, 0, uscore, cfg.xeq))
+                }
             } else {
                 None
             };
@@ -584,8 +592,10 @@ fn try_unique_ungapped_fastpath(
     let anchors = [o0, o1, o2];
     let min_gap_pen = (cfg.rdg_open + cfg.rdg_ext).min(cfg.rfg_open + cfg.rfg_ext);
 
-    // Try anchor 0 (FW then RC), then anchor 1 (FW then RC) in case a 1-MM fell in anchor 0.
-    for &anc_idx in &[0usize, 1usize] {
+    // Try anchor 0 (FW then RC), then anchor 1, then anchor 2 (FW then RC).
+    // Reaching anchor k guarantees all earlier anchors returned 0 hits on both strands
+    // (any repetitive anchor with hi - lo > 1 returns None immediately).
+    for &anc_idx in &[0usize, 1usize, 2usize] {
         let off = anchors[anc_idx];
         for &is_rc in &[false, true] {
             if (!is_rc && cfg.nofw) || (is_rc && cfg.norc) {
@@ -693,6 +703,7 @@ fn align_single_core(
     seen: &mut Vec<(bool, usize, i64)>,
     tb_buf: &mut Vec<u8>,
     max_collect: usize,
+    try_fastpath: bool,
 ) -> Vec<CandHit> {
     let rlen = fw_seq.len();
     if rlen == 0 {
@@ -708,10 +719,12 @@ fn align_single_core(
     let seed_len = cfg.seed_len.min(rlen).max(4);
 
     // Fast-path for unique clean reads (~85-95% of Illumina reads!)
-    if let Some(hit) = try_unique_ungapped_fastpath(
-        idx, cfg, fw_seq, rc_seq, fw_qpen, rc_qpen, seed_len, min_score, max_ns,
-    ) {
-        return vec![hit];
+    if try_fastpath {
+        if let Some(hit) = try_unique_ungapped_fastpath(
+            idx, cfg, fw_seq, rc_seq, fw_qpen, rc_qpen, seed_len, min_score, max_ns,
+        ) {
+            return vec![hit];
+        }
     }
 
     let ival = cfg.seed_ival.eval_usize_floor(rlen, 1);
@@ -905,6 +918,35 @@ pub fn align_se_slices(
     let min_score = cfg.score_min.eval_i32_trunc(rlen);
     let max_ns = cfg.n_ceil.eval_usize_floor(rlen, 0);
     let perfect_score = if cfg.local { (rlen as i32) * cfg.ma } else { 0 };
+
+    // Fast-path directly in align_se_slices to avoid allocating Vec<CandHit> on unique clean reads
+    if rlen > 0 && sc.fw_seq.iter().filter(|&&b| b >= 4).count() <= max_ns {
+        let seed_len = cfg.seed_len.min(rlen).max(4);
+        if let Some(hit) = try_unique_ungapped_fastpath(
+            idx, cfg, &sc.fw_seq, &sc.rc_seq, &sc.fw_qpen, &sc.rc_qpen, seed_len, min_score, max_ns,
+        ) {
+            let aln = finalize_alignment(
+                idx,
+                cfg,
+                &sc.fw_seq,
+                &sc.fw_qpen,
+                &sc.rc_seq,
+                &sc.rc_qpen,
+                hit,
+                None,
+                min_score,
+                perfect_score,
+                max_ns,
+                &mut sc.tb_buf,
+            );
+            return SeResult {
+                best: Some(aln),
+                extras: Vec::new(),
+                aligned_multi: false,
+            };
+        }
+    }
+
     let max_collect = match cfg.report_mode {
         ReportMode::Default => 8,
         ReportMode::K(k) => k.max(4),
@@ -924,6 +966,7 @@ pub fn align_se_slices(
         &mut sc.seen,
         &mut sc.tb_buf,
         max_collect,
+        false,
     );
 
     if cands.is_empty() {
@@ -1276,6 +1319,7 @@ pub fn align_pe_slices(
         &mut sc.seen,
         &mut sc.tb_buf,
         16,
+        true,
     );
 
     // FAST PATH: Mate 1 is unique AND Mate 2 rescues cleanly in the L1-cached concordant window!
@@ -1396,6 +1440,7 @@ pub fn align_pe_slices(
         &mut sc.seen,
         &mut sc.tb_buf,
         16,
+        true,
     );
 
     let mut pairs: Vec<(i32, CandHit, CandHit)> = Vec::with_capacity(8);

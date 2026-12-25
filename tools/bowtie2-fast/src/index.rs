@@ -35,11 +35,42 @@ pub struct FmIndex {
     pub off_rate: u32,
     pub ftab_chars: u32,
     pub z_off: u32,
+    pub z_side: usize,
+    pub z_rem: usize,
     pub fchr: [u32; 5],
     pub sides: Vec<BwtSide>,
     pub ftab: Vec<u32>,
     pub eftab: Vec<u32>,
     pub offs: Vec<u32>,
+}
+
+const XOR_MASKS: [u64; 4] = [
+    0xFFFF_FFFF_FFFF_FFFFu64, // A (00) ^ 11 = 11
+    0xAAAA_AAAA_AAAA_AAAAu64, // C (01) ^ 10 = 11
+    0x5555_5555_5555_5555u64, // G (10) ^ 01 = 11
+    0x0000_0000_0000_0000u64, // T (11) ^ 00 = 11
+];
+
+#[inline(always)]
+fn count_in_side(side: &BwtSide, c: u8, rem: usize) -> u32 {
+    let mut cnt = side.occ[c as usize];
+    if rem > 0 {
+        let xmask = XOR_MASKS[c as usize];
+        let full_words = rem >> 5;
+        let tail_bases = rem & 31;
+        let mut i = 0;
+        while i < full_words {
+            let w = unsafe { *side.words.get_unchecked(i) } ^ xmask;
+            cnt += (w & (w >> 1) & 0x5555_5555_5555_5555u64).count_ones();
+            i += 1;
+        }
+        if tail_bases > 0 {
+            let w = unsafe { *side.words.get_unchecked(full_words) } ^ xmask;
+            let bit_mask = (1u64 << (tail_bases * 2)) - 1;
+            cnt += (w & (w >> 1) & 0x5555_5555_5555_5555u64 & bit_mask).count_ones();
+        }
+    }
+    cnt
 }
 
 impl FmIndex {
@@ -49,38 +80,10 @@ impl FmIndex {
         let side_idx = (pos / 192) as usize;
         let rem = (pos % 192) as usize;
         let side = unsafe { self.sides.get_unchecked(side_idx) };
-        let mut cnt = side.occ[c as usize];
-
-        if rem > 0 {
-            // XOR with xor_mask turns matching 2-bit pairs into `11`.
-            const XOR_MASKS: [u64; 4] = [
-                0xFFFF_FFFF_FFFF_FFFFu64, // A (00) ^ 11 = 11
-                0xAAAA_AAAA_AAAA_AAAAu64, // C (01) ^ 10 = 11
-                0x5555_5555_5555_5555u64, // G (10) ^ 01 = 11
-                0x0000_0000_0000_0000u64, // T (11) ^ 00 = 11
-            ];
-            let xmask = XOR_MASKS[c as usize];
-            let full_words = rem >> 5; // / 32
-            let tail_bases = rem & 31;
-
-            let mut i = 0;
-            while i < full_words {
-                let w = side.words[i] ^ xmask;
-                let m = w & (w >> 1) & 0x5555_5555_5555_5555u64;
-                cnt += m.count_ones();
-                i += 1;
-            }
-            if tail_bases > 0 {
-                let w = side.words[full_words] ^ xmask;
-                let bit_mask = (1u64 << (tail_bases * 2)) - 1;
-                let m = w & (w >> 1) & 0x5555_5555_5555_5555u64 & bit_mask;
-                cnt += m.count_ones();
-            }
-
-            // `$` is stored as `00` (A) at z_off and must not be counted in A's rank.
-            if c == 0 && (self.z_off / 192) as usize == side_idx && (self.z_off % 192) < rem as u32 {
-                cnt -= 1;
-            }
+        let mut cnt = count_in_side(side, c, rem);
+        // `$` is stored as `00` (A) at z_off and must not be counted in A's rank.
+        if c == 0 && self.z_side == side_idx && self.z_rem < rem {
+            cnt -= 1;
         }
         cnt
     }
@@ -148,31 +151,9 @@ impl FmIndex {
         if bc != c {
             return None;
         }
-        let mut cnt = side.occ[c as usize];
-        if rem > 0 {
-            const XOR_MASKS: [u64; 4] = [
-                0xFFFF_FFFF_FFFF_FFFFu64,
-                0xAAAA_AAAA_AAAA_AAAAu64,
-                0x5555_5555_5555_5555u64,
-                0x0000_0000_0000_0000u64,
-            ];
-            let xmask = XOR_MASKS[c as usize];
-            let full_words = rem >> 5;
-            let tail_bases = rem & 31;
-            let mut i = 0;
-            while i < full_words {
-                let w = side.words[i] ^ xmask;
-                cnt += (w & (w >> 1) & 0x5555_5555_5555_5555u64).count_ones();
-                i += 1;
-            }
-            if tail_bases > 0 {
-                let w = side.words[full_words] ^ xmask;
-                let bit_mask = (1u64 << (tail_bases * 2)) - 1;
-                cnt += (w & (w >> 1) & 0x5555_5555_5555_5555u64 & bit_mask).count_ones();
-            }
-            if c == 0 && (self.z_off / 192) as usize == side_idx && (self.z_off % 192) < rem as u32 {
-                cnt -= 1;
-            }
+        let mut cnt = count_in_side(side, c, rem);
+        if c == 0 && self.z_side == side_idx && self.z_rem < rem {
+            cnt -= 1;
         }
         Some(self.fchr[c as usize] + cnt)
     }
@@ -276,32 +257,9 @@ impl FmIndex {
         let rem = (pos % 192) as usize;
         let side = unsafe { self.sides.get_unchecked(side_idx) };
         let c = ((side.words[rem >> 5] >> ((rem & 31) * 2)) & 3) as u8;
-        let mut cnt = side.occ[c as usize];
-
-        if rem > 0 {
-            const XOR_MASKS: [u64; 4] = [
-                0xFFFF_FFFF_FFFF_FFFFu64,
-                0xAAAA_AAAA_AAAA_AAAAu64,
-                0x5555_5555_5555_5555u64,
-                0x0000_0000_0000_0000u64,
-            ];
-            let xmask = XOR_MASKS[c as usize];
-            let full_words = rem >> 5;
-            let tail_bases = rem & 31;
-            let mut i = 0;
-            while i < full_words {
-                let w = side.words[i] ^ xmask;
-                cnt += (w & (w >> 1) & 0x5555_5555_5555_5555u64).count_ones();
-                i += 1;
-            }
-            if tail_bases > 0 {
-                let w = side.words[full_words] ^ xmask;
-                let bit_mask = (1u64 << (tail_bases * 2)) - 1;
-                cnt += (w & (w >> 1) & 0x5555_5555_5555_5555u64 & bit_mask).count_ones();
-            }
-            if c == 0 && (self.z_off / 192) as usize == side_idx && (self.z_off % 192) < rem as u32 {
-                cnt -= 1;
-            }
+        let mut cnt = count_in_side(side, c, rem);
+        if c == 0 && self.z_side == side_idx && self.z_rem < rem {
+            cnt -= 1;
         }
         Some(self.fchr[c as usize] + cnt)
     }
@@ -526,6 +484,8 @@ fn load_ebwt_pair(
         off_rate,
         ftab_chars,
         z_off,
+        z_side: (z_off / 192) as usize,
+        z_rem: (z_off % 192) as usize,
         fchr,
         sides,
         ftab,

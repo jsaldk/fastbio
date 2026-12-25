@@ -51,6 +51,7 @@ struct WorkQueue {
 
 struct OutQueue {
     ready: BTreeMap<usize, (Vec<u8>, AlignStats)>,
+    free_bufs: Vec<Vec<u8>>,
     done: bool,
 }
 
@@ -68,7 +69,9 @@ fn process_work_item(
     idx: &Bt2Index,
     cfg: &AlignConfig,
     sc: &mut WorkerScratch,
+    mut buf: Vec<u8>,
 ) -> (usize, Vec<u8>, AlignStats) {
+    buf.clear();
     match item {
         WorkItem::SeRaw {
             chunk_id,
@@ -76,7 +79,7 @@ fn process_work_item(
             raw,
             max_take,
         } => {
-            let mut buf = Vec::with_capacity((raw.len() * 5) / 4 + 4096);
+            buf.reserve((raw.len() * 5) / 4 + 4096);
             let mut st = AlignStats::default();
             let mut rid = start_read_id;
             for (count, (name, seq, qual)) in FastqSliceIter::new(&raw).enumerate() {
@@ -96,7 +99,7 @@ fn process_work_item(
             raw2,
             max_take,
         } => {
-            let mut buf = Vec::with_capacity(((raw1.len() + raw2.len()) * 5) / 4 + 4096);
+            buf.reserve(((raw1.len() + raw2.len()) * 5) / 4 + 4096);
             let mut st = AlignStats {
                 is_paired: true,
                 ..Default::default()
@@ -117,7 +120,7 @@ fn process_work_item(
             (chunk_id, buf, st)
         }
         WorkItem::SeRecs { chunk_id, recs } => {
-            let mut buf = Vec::with_capacity(recs.len() * 320);
+            buf.reserve(recs.len() * 320);
             let mut st = AlignStats::default();
             for rec in &recs {
                 let res = align_se_slices(idx, cfg, rec.id, &rec.seq, &rec.qual, sc);
@@ -126,7 +129,7 @@ fn process_work_item(
             (chunk_id, buf, st)
         }
         WorkItem::PeRecs { chunk_id, pairs } => {
-            let mut buf = Vec::with_capacity(pairs.len() * 640);
+            buf.reserve(pairs.len() * 640);
             let mut st = AlignStats {
                 is_paired: true,
                 ..Default::default()
@@ -169,6 +172,7 @@ fn run_align(cfg: &AlignConfig) -> Result<(), String> {
             is_paired: is_pe,
             ..Default::default()
         };
+        let mut reusable_buf = Vec::with_capacity(1 << 20);
         if !is_pe {
             let mut br = FastqBlockReader::new(cfg.unpaired.clone())?;
             let mut read_id = 0u64;
@@ -181,20 +185,20 @@ fn run_align(cfg: &AlignConfig) -> Result<(), String> {
                 if take == 0 {
                     break;
                 }
-                let (_, buf, st) = process_work_item(
-                    WorkItem::SeRaw {
-                        chunk_id: 0,
-                        start_read_id: read_id,
-                        raw,
-                        max_take: take,
-                    },
-                    &idx,
-                    cfg,
-                    &mut sc,
-                );
+                reusable_buf.clear();
+                let mut st = AlignStats::default();
+                let mut rid = read_id;
+                for (count, (name, seq, qual)) in FastqSliceIter::new(&raw).enumerate() {
+                    if count >= take {
+                        break;
+                    }
+                    let res = align_se_slices(&idx, cfg, rid, seq, qual, &mut sc);
+                    format_se_sam(&mut reusable_buf, &idx, cfg, name, seq, qual, &res, &mut st);
+                    rid += 1;
+                }
                 total_stats.merge(&st);
                 out_writer
-                    .write_all(&buf)
+                    .write_all(&reusable_buf)
                     .map_err(|e| format!("SAM write error: {e}"))?;
                 read_id += take as u64;
                 processed += take;
@@ -221,21 +225,27 @@ fn run_align(cfg: &AlignConfig) -> Result<(), String> {
                 if take == 0 {
                     break;
                 }
-                let (_, buf, st) = process_work_item(
-                    WorkItem::PeRaw {
-                        chunk_id: 0,
-                        start_pair_id: pair_id,
-                        raw1,
-                        raw2,
-                        max_take: take,
-                    },
-                    &idx,
-                    cfg,
-                    &mut sc,
-                );
+                reusable_buf.clear();
+                let mut st = AlignStats {
+                    is_paired: true,
+                    ..Default::default()
+                };
+                let mut pid = pair_id;
+                let mut count = 0usize;
+                let mut it1 = FastqSliceIter::new(&raw1);
+                let mut it2 = FastqSliceIter::new(&raw2);
+                while count < take {
+                    let (Some((n1, s1, q1)), Some((n2, s2, q2))) = (it1.next(), it2.next()) else {
+                        break;
+                    };
+                    let res = align_pe_slices(&idx, cfg, pid, s1, q1, s2, q2, &mut sc);
+                    format_pe_sam(&mut reusable_buf, &idx, cfg, n1, s1, q1, n2, s2, q2, &res, &mut st);
+                    pid += 1;
+                    count += 1;
+                }
                 total_stats.merge(&st);
                 out_writer
-                    .write_all(&buf)
+                    .write_all(&reusable_buf)
                     .map_err(|e| format!("SAM write error: {e}"))?;
                 pair_id += take as u64;
                 processed += take;
@@ -265,14 +275,15 @@ fn run_align(cfg: &AlignConfig) -> Result<(), String> {
         Condvar::new(),
         Condvar::new(),
     );
+    let max_in_flight = (n_threads * 2).max(4);
     let out_q = (
         Mutex::new(OutQueue {
             ready: BTreeMap::new(),
+            free_bufs: Vec::with_capacity(max_in_flight),
             done: false,
         }),
         Condvar::new(),
     );
-    let max_in_flight = (n_threads * 3).max(8);
 
     let idx_ref = &idx;
     let in_q_ref = &in_q;
@@ -305,6 +316,10 @@ fn run_align(cfg: &AlignConfig) -> Result<(), String> {
                         out_writer
                             .write_all(&buf)
                             .map_err(|e| format!("SAM write error: {e}"))?;
+                        let mut og = out_q_ref.0.lock().unwrap();
+                        if og.free_bufs.len() < max_in_flight {
+                            og.free_bufs.push(buf);
+                        }
                         next_chunk += 1;
                     }
                     None => break,
@@ -338,7 +353,14 @@ fn run_align(cfg: &AlignConfig) -> Result<(), String> {
                     let Some(item) = job else {
                         break;
                     };
-                    let (chunk_id, buf, st) = process_work_item(item, idx_ref, cfg, &mut sc);
+                    let buf = out_q_ref
+                        .0
+                        .lock()
+                        .unwrap()
+                        .free_bufs
+                        .pop()
+                        .unwrap_or_default();
+                    let (chunk_id, buf, st) = process_work_item(item, idx_ref, cfg, &mut sc, buf);
                     let mut og = out_q_ref.0.lock().unwrap();
                     og.ready.insert(chunk_id, (buf, st));
                     out_q_ref.1.notify_one();
@@ -583,13 +605,13 @@ fn main() {
     let res = match cmd {
         Command::Version => {
             println!(
-                "bowtie2-fast 0.2.0 (Bowtie 2 version 2.4.2 compatible, SIMD: {})",
+                "bowtie2-fast 0.3.0 (Bowtie 2 version 2.4.2 compatible, SIMD: {})",
                 simd::simd_level_name()
             );
             Ok(())
         }
         Command::Info => {
-            println!("bowtie2-fast 0.2.0");
+            println!("bowtie2-fast 0.3.0");
             println!("simd_level: {}", simd::simd_level_name());
             println!("compatible_upstream: Bowtie 2 v2.4.2");
             Ok(())
