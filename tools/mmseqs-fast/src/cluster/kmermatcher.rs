@@ -284,6 +284,7 @@ fn byte_cutoff_keeps_threshold_ties() {
 
 /// Extract selected k-mers for one sequence into `emit(kmer, pos)`.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sequence_kmers_fast<F: FnMut(u64, u32)>(
     raw: &[u8],
     red: &ReducedAlphabet,
@@ -343,8 +344,8 @@ pub(crate) fn sequence_kmers_fast<F: FnMut(u64, u32)>(
                 .wrapping_add(c_in as u64);
             if c_in == x_code {
                 bad = k;
-            } else if bad > 0 {
-                bad -= 1;
+            } else {
+                bad = bad.saturating_sub(1);
             }
             if bad == 0 {
                 let h = xxh64_u64(idx, shift) as u16;
@@ -497,6 +498,7 @@ pub fn kmermatcher(db: &SeqDb, kp: &KmerParams, threads: usize) -> Vec<Vec<PrefH
 }
 
 /// Run the k-mer matcher with optional GPU extraction (`device`: `"auto"`, `"gpu"`, `"cpu"`).
+#[allow(clippy::uninit_vec, clippy::needless_range_loop)]
 pub fn kmermatcher_device(db: &SeqDb, kp: &KmerParams, threads: usize, device: &str) -> Vec<Vec<PrefHit>> {
     let n = db.n();
     if n == 0 {
@@ -516,8 +518,8 @@ pub fn kmermatcher_device(db: &SeqDb, kp: &KmerParams, threads: usize, device: &
     let base = (red.size - 1) as u64;
     let pow_km1 = base.wrapping_pow((kp.kmer_size.saturating_sub(1)) as u32);
     let mut mul_top = [0u64; 32];
-    for c in 0..32 {
-        mul_top[c] = (c as u64).wrapping_mul(pow_km1);
+    for (c, mt) in mul_top.iter_mut().enumerate() {
+        *mt = (c as u64).wrapping_mul(pow_km1);
     }
 
     // Choose 8-bit MSD bucket shift matching the active bit width of regular k-mers.
@@ -948,8 +950,8 @@ fn kmermatcher_wide(db: &SeqDb, kp: &KmerParams, threads: usize) -> Vec<Vec<Pref
     let base = (red.size - 1) as u64;
     let pow_km1 = base.wrapping_pow((kp.kmer_size.saturating_sub(1)) as u32);
     let mut mul_top = [0u64; 32];
-    for c in 0..32 {
-        mul_top[c] = (c as u64).wrapping_mul(pow_km1);
+    for (c, mt) in mul_top.iter_mut().enumerate() {
+        *mt = (c as u64).wrapping_mul(pow_km1);
     }
     let threads = effective_threads(threads);
     let parts: Vec<Vec<KpWide>> = crate::util::par_map(n.div_ceil(1024), threads, 1, |_, c| {
@@ -1041,8 +1043,8 @@ mod tests {
         let all: Vec<u8> = (0u8..=255).collect();
         let mut dst = vec![0u8; 256];
         translate_aa_simd(&all, &mut dst, &lut27, &red.aa2num);
-        for b in 0..256 {
-            assert_eq!(dst[b], red.aa2num[b], "mismatch at byte {b:#x} ({:?})", b as u8 as char);
+        for (b, &d) in dst.iter().enumerate() {
+            assert_eq!(d, red.aa2num[b], "mismatch at byte {b:#x} ({:?})", b as u8 as char);
         }
     }
 }

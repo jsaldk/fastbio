@@ -33,6 +33,8 @@ const MAXSEQDIS: usize = 10238;
 
 /// Templates per GPU launch in pass 1 (CPU preparation of the next chunk overlaps the launch).
 const GPU_CHUNK: usize = 1024;
+/// Templates per CPU chunk in pass 1 (bounds peak RSS on large hhsearch databases).
+const CPU_CHUNK: usize = 512;
 /// `--device auto` uses the GPU for a pass-1 block above this many DP cells per CPU worker
 /// (about 0.25 s of AVX2 work per worker).
 const AUTO_GPU_CELLS_PER_WORKER: f64 = 2.0e7;
@@ -256,7 +258,7 @@ impl<'a> Search<'a> {
             let (ts, lpb) = self.load_prepared(q, blk, false, RUNNER_WG);
             t_load += t0.elapsed().as_secs_f64();
             let t0 = Instant::now();
-            let kts: Vec<KTemplate> = ts.iter().map(KTemplate::from_hmm).collect();
+            let kts: Vec<KTemplate> = util::par_map(ts.len(), 16, |k| KTemplate::from_hmm(&ts[k]));
             let views: Vec<_> = kts.iter().map(|k| k.view()).collect();
             let outs = pass1::run(qprof, &views, dp, None);
             t_dp += t0.elapsed().as_secs_f64();
@@ -318,7 +320,13 @@ impl<'a> Search<'a> {
         for alignment in 0..par.altali {
             let all = to_align.len();
             let early = alignment == 0 && par.early_stopping_filter;
-            let block = if early { EARLY_STOP_BLOCK } else { all };
+            let block = if early {
+                EARLY_STOP_BLOCK
+            } else if alignment == 0 && !self.gpu_pipeline(q.l, &to_align[..all]) {
+                CPU_CHUNK
+            } else {
+                all
+            };
             let mut start = 0usize;
             while start < all {
                 let size = (all - start).min(block);
@@ -340,15 +348,47 @@ impl<'a> Search<'a> {
                     let t0 = Instant::now();
                     let smin = par.smin;
                     let altali = par.altali;
-                    let items: Vec<std::sync::Mutex<Option<(Hmm, crate::viterbi_simd::VitOut)>>> =
-                        ts.into_iter().zip(outs).map(|x| std::sync::Mutex::new(Some(x))).collect();
-                    let built: Vec<(Hit, Option<Hmm>)> = util::par_map(blk.len(), 8, |k| {
-                        let (t, vo) = items[k].lock().unwrap().take().unwrap();
-                        let id = blk[k];
-                        let hit = viterbi::hit_from_vitout(par, q, &t, id, &self.entries[id].name, vo);
-                        let keep = altali > 1 && hit.score > smin;
-                        (hit, if keep { Some(t) } else { None })
-                    });
+                    let mut pairs: Vec<(Hmm, crate::viterbi_simd::VitOut)> = ts.into_iter().zip(outs).collect();
+                    let mut built: Vec<(Hit, Option<Hmm>)> = Vec::with_capacity(blk.len());
+                    if util::workers() <= 1 || blk.len() < 8 {
+                        for (k, (t, vo)) in pairs.into_iter().enumerate() {
+                            let id = blk[k];
+                            let hit = viterbi::hit_from_vitout(par, q, &t, id, &self.entries[id].name, vo);
+                            let keep = altali > 1 && hit.score > smin;
+                            built.push((hit, if keep { Some(t) } else { None }));
+                        }
+                    } else {
+                        let entries = &self.entries;
+                        let blk_ref = &blk;
+                        let chunks: Vec<Vec<(Hit, Option<Hmm>)>> = {
+                            let chunk = pairs.len().div_ceil(util::workers()).max(8);
+                            std::thread::scope(|sc| {
+                                let hs: Vec<_> = pairs
+                                    .chunks_mut(chunk)
+                                    .enumerate()
+                                    .map(|(ci, ch)| {
+                                        let base = ci * chunk;
+                                        sc.spawn(move || {
+                                            ch.iter_mut()
+                                                .enumerate()
+                                                .map(|(j, (t, vo))| {
+                                                    let id = blk_ref[base + j];
+                                                    let vo = std::mem::take(vo);
+                                                    let hit = viterbi::hit_from_vitout(par, q, t, id, &entries[id].name, vo);
+                                                    let keep = altali > 1 && hit.score > smin;
+                                                    (hit, if keep { Some(std::mem::replace(t, Hmm::with_len(0))) } else { None })
+                                                })
+                                                .collect()
+                                        })
+                                    })
+                                    .collect();
+                                hs.into_iter().map(|h| h.join().expect("worker thread panicked")).collect()
+                            })
+                        };
+                        for c in chunks {
+                            built.extend(c);
+                        }
+                    }
                     self.timing.add("viterbi pass 1: backtrace scores", t0);
                     built
                 } else {
@@ -404,6 +444,88 @@ impl<'a> Search<'a> {
             self.pb = pb;
         }
         ret
+    }
+
+    /// Parallel MAC realignment: groups hits by entry name (matching upstream order and `pb`
+    /// propagation for `.hhm` entries), then realigns each group concurrently with a per-worker
+    /// `PosteriorWorkspace`.
+    fn realign_parallel(&mut self) {
+        posterior::prepare_query(&mut self.q);
+        let selected = posterior::select_for_realign(&self.par, self.q.l, &self.hitlist);
+        let mut by_name: std::collections::BTreeMap<String, Vec<usize>> = std::collections::BTreeMap::new();
+        for k in selected {
+            by_name.entry(self.hitlist.hits[k].entry_name.clone()).or_default().push(k);
+        }
+        let mut groups: Vec<(Vec<usize>, [f32; 20])> = Vec::with_capacity(by_name.len());
+        let mut pb = self.pb;
+        for (_, mut g) in by_name {
+            g.sort_by_key(|&k| self.hitlist.hits[k].irep);
+            let pb_before = pb;
+            let id = self.hitlist.hits[g[0]].entry;
+            if self.entries[id].e.kind == DbKind::Hhm {
+                hhm::read_hhm_null_pb(self.entry_data(id), &mut pb);
+            }
+            groups.push((g, pb_before));
+        }
+        let ng = groups.len();
+        if ng > 0 {
+            let par = &self.par;
+            let q = &self.q;
+            let m = &self.m;
+            let entries = &self.entries;
+            let dbs = &self.dbs;
+            let nw = util::workers().min(ng).max(1);
+            let group_hits: Vec<Vec<Hit>> = groups
+                .iter()
+                .map(|(g, _)| g.iter().map(|&k| self.hitlist.hits[k].clone()).collect())
+                .collect();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let out: std::sync::Mutex<Vec<Option<Vec<Hit>>>> = std::sync::Mutex::new((0..ng).map(|_| None).collect());
+            let work = || {
+                let mut ws = posterior::PosteriorWorkspace::default();
+                let mut local: Vec<(usize, Vec<Hit>)> = Vec::new();
+                loop {
+                    let gi = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if gi >= ng {
+                        break;
+                    }
+                    let mut hits = group_hits[gi].clone();
+                    let mut g_pb = groups[gi].1;
+                    let id = hits[0].entry;
+                    let ent = &entries[id];
+                    let data = dbs[ent.db].entry_data(&ent.e);
+                    let (mut t, fmt) = hhm::template_from_entry(par, data, &ent.name, par.wg, &mut g_pb, m);
+                    pseudo::prepare_template_hmm(par, q, &mut t, fmt, true, m, &g_pb);
+                    let mut excluded: Vec<(Vec<i32>, Vec<i32>)> = Vec::new();
+                    for hit in &mut hits {
+                        posterior::realign(par, q, &mut t, hit, &excluded, &mut ws);
+                        excluded.push((hit.alt_i.clone(), hit.alt_j.clone()));
+                    }
+                    local.push((gi, hits));
+                }
+                let mut o = out.lock().unwrap();
+                for (gi, hits) in local {
+                    o[gi] = Some(hits);
+                }
+            };
+            if nw == 1 {
+                work();
+            } else {
+                std::thread::scope(|sc| {
+                    for _ in 0..nw {
+                        sc.spawn(work);
+                    }
+                });
+            }
+            let done = out.into_inner().unwrap();
+            for ((g, _), hits_opt) in groups.into_iter().zip(done) {
+                for (k, h) in g.into_iter().zip(hits_opt.expect("realign group missing")) {
+                    self.hitlist.hits[k] = h;
+                }
+            }
+        }
+        self.pb = pb;
+        posterior::delete_short_alignments(&self.par, &mut self.hitlist, MINCOLS_REALIGN);
     }
 
     /// `HHblits::add_hits_to_hitlist`
@@ -589,15 +711,7 @@ impl<'a> Search<'a> {
             }
             if self.par.realign {
                 let t0 = Instant::now();
-                let mut q = std::mem::replace(&mut self.q, Hmm::with_len(0));
-                let mut list = std::mem::replace(&mut self.hitlist, HitList::new());
-                let par = self.par.clone();
-                {
-                    let mut provider = PbTemplates { s: self };
-                    posterior::perform_realign(&par, &mut q, &mut list, &mut provider, MINCOLS_REALIGN);
-                }
-                self.q = q;
-                self.hitlist = list;
+                self.realign_parallel();
                 self.timing.add("MAC realign", t0);
             }
             let need_ali = round < self.par.num_rounds
@@ -945,12 +1059,20 @@ pub fn cli_main() -> i32 {
             Some("hhblits") => (Some(Mode::HHblits), argv[1..].to_vec()),
             Some("hhsearch") => (Some(Mode::HHsearch), argv[1..].to_vec()),
             Some("--info") | Some("info") => (None, vec![]),
+            Some("--version") | Some("-V") => {
+                println!("hhsuite-fast {} (HH-suite 3.3.0 hhsearch/hhblits drop-in)", env!("CARGO_PKG_VERSION"));
+                return 0;
+            }
             _ => {
-                eprintln!("usage: {prog} hhsearch|hhblits <upstream options>   |   {prog} --info");
+                eprintln!("usage: {prog} hhsearch|hhblits <upstream options>   |   {prog} --info   |   {prog} --version");
                 return 1;
             }
         }
     };
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("hhsuite-fast {} (HH-suite 3.3.0 hhsearch/hhblits drop-in)", env!("CARGO_PKG_VERSION"));
+        return 0;
+    }
     if args.iter().any(|a| a == "--info") || mode.is_none() {
         print_info();
         return 0;

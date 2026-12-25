@@ -94,7 +94,7 @@ fn run_cpu(q: &QProfile, ts: &[TView], dp: DpParams) -> Vec<VitOut> {
     } else {
         std::thread::scope(|sc| {
             for _ in 0..nw {
-                sc.spawn(&work);
+                sc.spawn(work);
             }
         });
     }

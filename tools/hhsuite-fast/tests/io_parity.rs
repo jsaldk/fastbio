@@ -50,6 +50,7 @@ fn ffindex_parse_lookup_and_data() {
     assert_eq!(db.data(db.entry_by_name("c").unwrap()), b"CC\0");
     assert_eq!(db.entry_index_by_name("a"), Some(0));
     assert!(db.entry_by_name("d").is_none());
+    drop(db);
     std::fs::remove_dir_all(&d).unwrap();
 }
 

@@ -27,7 +27,7 @@ pub struct Evaluer {
     db_res: f64,
 }
 
-const PI: f64 = 3.1415926535897932384626433832795;
+const PI: f64 = std::f64::consts::PI;
 
 extern "C" {
     fn erfc(x: f64) -> f64;
@@ -46,6 +46,7 @@ impl Evaluer {
             );
         }
         // {lambda, K, a1, b1, a2, b2, alpha1, beta1, alpha2, beta2, sigma, tau}
+        #[allow(clippy::excessive_precision)]
         let p = [
             0.27359865037097330642,
             0.044620920658722244834,

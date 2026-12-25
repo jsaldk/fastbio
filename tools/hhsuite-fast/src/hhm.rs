@@ -627,6 +627,29 @@ pub fn write_hhm(q: &Hmm, par: &Parameters, argv: &[String], pb: &[f32; 20], dat
     out
 }
 
+/// Extract just the `NULL` background frequencies from an `.hhm` entry (mirrors `read_hhm`).
+pub fn read_hhm_null_pb(data: &[u8], pb: &mut [f32; 20]) {
+    let mut end = data.len();
+    while end > 0 && data[end - 1] == 0 {
+        end -= 1;
+    }
+    for line in lines(&data[..end]) {
+        if line.len() >= 4 && &line[..4] == b"NULL" {
+            let mut c = Cur::new(line, 4);
+            for &a in S2A.iter() {
+                if !c.ok() {
+                    break;
+                }
+                pb[a] = prob_entry(c.strinta());
+            }
+            return;
+        }
+        if line.len() >= 3 && &line[..3] == b"HMM" {
+            return;
+        }
+    }
+}
+
 /// Port of `ReadQueryFile`: read an HHM or A3M/A2M/FASTA query from `infile`.
 /// `maxseqdis` is the display capacity of the query HMM (MAXSEQDIS for hhsearch /
 /// hhblits, `-seq` for hhmake). `pb` is overwritten if the query is an HHM.

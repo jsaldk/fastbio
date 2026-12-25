@@ -83,6 +83,7 @@ pub fn best_width() -> usize {
 }
 
 /// Align up to `width` templates (width 16 needs AVX-512F, 8 needs AVX2).
+#[allow(clippy::too_many_arguments)]
 pub fn align_batch(q: &QProfile, ts: &[TView], local: bool, shift: f32, pen_q: f32, pen_t: f32, width: usize, ws: &mut Workspace) -> Vec<VitOut> {
     assert!(!ts.is_empty() && ts.len() <= width);
     let lmax = ts.iter().map(|t| t.l).max().unwrap();
@@ -104,13 +105,13 @@ pub fn align_batch(q: &QProfile, ts: &[TView], local: bool, shift: f32, pen_q: f
     }
     ws.row.resize(rows * 5 * w, 0.0);
     ws.bt.resize((q.lq + 1) * rows * w, 0);
-    let mut score = vec![0f32; w];
-    let mut i2 = vec![0i32; w];
-    let mut j2 = vec![0i32; w];
+    let mut score = [0f32; 16];
+    let mut i2 = [0i32; 16];
+    let mut j2 = [0i32; 16];
     unsafe {
         match w {
-            16 => dp_avx512(q, lmax, local, shift, pen_q, pen_t, ws, &mut score, &mut i2, &mut j2),
-            8 => dp_avx2(q, lmax, local, shift, pen_q, pen_t, ws, &mut score, &mut i2, &mut j2),
+            16 => dp_avx512(q, lmax, local, shift, pen_q, pen_t, ws, &mut score[..w], &mut i2[..w], &mut j2[..w]),
+            8 => dp_avx2(q, lmax, local, shift, pen_q, pen_t, ws, &mut score[..w], &mut i2[..w], &mut j2[..w]),
             _ => panic!("align_batch: unsupported width {w}"),
         }
     }
@@ -179,6 +180,7 @@ macro_rules! dp_kernel {
      log2: $log2:ident, store_bytes: |$bp:ident, $bv:ident| $sbe:expr,
      storei: $storei:path) => {
         #[target_feature(enable = $feat)]
+        #[allow(clippy::too_many_arguments)]
         unsafe fn $name(q: &QProfile, lmax: usize, local: bool, shift: f32, pen_q: f32, pen_t: f32, ws: &mut Workspace,
                         score_out: &mut [f32], i2_out: &mut [i32], j2_out: &mut [i32]) {
             const W: usize = $W;
@@ -346,6 +348,7 @@ macro_rules! dp_kernel {
 }
 
 #[target_feature(enable = "avx512f")]
+#[allow(clippy::excessive_precision)]
 unsafe fn log2f4_512(x: __m512) -> __m512 {
     let i = _mm512_castps_si512(x);
     let e = _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_srli_epi32(_mm512_and_si512(i, _mm512_set1_epi32(0x7F80_0000)), 23), _mm512_set1_epi32(127)));
@@ -358,6 +361,7 @@ unsafe fn log2f4_512(x: __m512) -> __m512 {
 }
 
 #[target_feature(enable = "avx2")]
+#[allow(clippy::excessive_precision)]
 unsafe fn log2f4_256(x: __m256) -> __m256 {
     let i = _mm256_castps_si256(x);
     let e = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_srli_epi32(_mm256_and_si256(i, _mm256_set1_epi32(0x7F80_0000)), 23), _mm256_set1_epi32(127)));
@@ -382,8 +386,8 @@ dp_kernel!(dp_avx512, "avx512f", 16, __m512, __m512i,
 unsafe fn store_bytes8(p: *mut u8, v: __m256i) {
     let mut tmp = [0i32; 8];
     _mm256_storeu_si256(tmp.as_mut_ptr() as *mut __m256i, v);
-    for k in 0..8 {
-        *p.add(k) = tmp[k] as u8;
+    for (k, &v) in tmp.iter().enumerate() {
+        *p.add(k) = v as u8;
     }
 }
 

@@ -346,6 +346,7 @@ impl GlibcRand {
     }
 
     /// `rand()`: next value in 0..=RAND_MAX.
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> i32 {
         let v = (self.state[self.f] as u32).wrapping_add(self.state[self.r] as u32);
         self.state[self.f] = v as i32;

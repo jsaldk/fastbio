@@ -61,8 +61,7 @@ fn load_case(name: &str) -> Case {
     let cmdline = cmd.lines().find(|l| l.starts_with("Command")).unwrap().to_string();
     let db = cmdline.split_whitespace().skip_while(|w| *w != "-d").nth(1).unwrap().to_string();
     let blits = name.starts_with("blits_");
-    let mut par = Parameters::default();
-    par.threads = 1;
+    let mut par = Parameters { threads: 1, ..Default::default() };
     let cs219 = read_ffindex(&data_dir().join(format!("{db}_cs219.ffindex")));
     par.dbsize = cs219.len() as i32;
     let order: Vec<(String, i32)> = if blits {

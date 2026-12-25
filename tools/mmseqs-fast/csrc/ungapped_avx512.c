@@ -46,11 +46,11 @@ static inline int hmax_u8(__m512i v) {
             const __m512i *p = prof + (size_t)t[j] * WW;                                   \
             __m512i S = shl1(H[WW - 1]);                                                   \
             for (int i = WW - 1; i > 0; i--) {                                             \
-                __m512i x = _mm512_subs_epu8(_mm512_adds_epu8(H[i - 1], _mm512_load_si512(p + i)), vb); \
+                __m512i x = _mm512_subs_epu8(_mm512_adds_epu8(H[i - 1], _mm512_loadu_si512(p + i)), vb); \
                 H[i] = x;                                                                  \
                 M = _mm512_max_epu8(M, x);                                                 \
             }                                                                              \
-            __m512i x = _mm512_subs_epu8(_mm512_adds_epu8(S, _mm512_load_si512(p)), vb);   \
+            __m512i x = _mm512_subs_epu8(_mm512_adds_epu8(S, _mm512_loadu_si512(p)), vb);   \
             H[0] = x;                                                                      \
             M = _mm512_max_epu8(M, x);                                                     \
         }                                                                                  \
@@ -73,20 +73,22 @@ DEF_FIXED(14)
 DEF_FIXED(15)
 DEF_FIXED(16)
 
-static int score_generic(const __m512i *prof, int W, __m512i vb, const uint8_t *t, int n, __m512i *a, __m512i *b) {
+typedef __m512i m512u __attribute__((__aligned__(1), __may_alias__));
+
+static int score_generic(const __m512i *prof, int W, __m512i vb, const uint8_t *t, int n, uint8_t *a, uint8_t *b) {
     __m512i M = _mm512_setzero_si512();
-    __m512i *cur = a, *prev = b;
-    memset(cur, 0, (size_t)W * sizeof(__m512i));
-    memset(prev, 0, (size_t)W * sizeof(__m512i));
+    uint8_t *cur = a, *prev = b;
+    memset(cur, 0, (size_t)W * 64);
+    memset(prev, 0, (size_t)W * 64);
     for (int j = 0; j < n; j++) {
         const __m512i *p = prof + (size_t)t[j] * W;
-        __m512i S = shl1(_mm512_load_si512(cur + W - 1));
-        __m512i *tmp = prev; prev = cur; cur = tmp;
+        __m512i S = shl1(_mm512_loadu_si512((const m512u *)(cur + (size_t)(W - 1) * 64)));
+        uint8_t *tmp = prev; prev = cur; cur = tmp;
         for (int i = 0; i < W; i++) {
-            S = _mm512_subs_epu8(_mm512_adds_epu8(S, _mm512_load_si512(p + i)), vb);
-            _mm512_store_si512(cur + i, S);
+            S = _mm512_subs_epu8(_mm512_adds_epu8(S, _mm512_loadu_si512((const m512u *)(p + i))), vb);
+            _mm512_storeu_si512((m512u *)(cur + (size_t)i * 64), S);
             M = _mm512_max_epu8(M, S);
-            S = _mm512_load_si512(prev + i);
+            S = _mm512_loadu_si512((const m512u *)(prev + (size_t)i * 64));
         }
     }
     return hmax_u8(M);
@@ -115,8 +117,8 @@ int mmsf_ungapped_score_avx512(const uint8_t *prof_raw, int len, uint8_t bias, c
     case 15: return score_w15(prof, vb, t, n);
     case 16: return score_w16(prof, vb, t, n);
     default: {
-        __m512i *a = (__m512i *)align64(work);
-        return score_generic(prof, W, vb, t, n, a, a + W);
+        uint8_t *a = align64(work);
+        return score_generic(prof, W, vb, t, n, a, a + (size_t)W * 64);
     }
     }
 }

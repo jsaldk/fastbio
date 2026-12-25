@@ -85,6 +85,7 @@ impl SimdKernel {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     unsafe fn run_byte(&self, db: *const u8, db_len: i32, rev: i32, prof: *const u8, qlen: i32, go: i32, ge: i32, bias: i32, terminate: i32, ws: *mut u8) -> CEnd {
         if self.avx512 {
             mmsf_sw_byte_avx512(db, db_len, rev, prof, qlen, go, ge, bias, terminate, ws)
@@ -94,6 +95,7 @@ impl SimdKernel {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     unsafe fn run_word(&self, db: *const u8, db_len: i32, rev: i32, prof: *const i16, qlen: i32, go: i32, ge: i32, terminate: i32, ws: *mut u8) -> CEnd {
         if self.avx512 {
             mmsf_sw_word_avx512(db, db_len, rev, prof, qlen, go, ge, terminate, ws)

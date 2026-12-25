@@ -61,12 +61,15 @@ pub struct PrefStep {
     pub diag_score: bool,
 }
 
+type PrefilterFn<'a> = dyn Fn(&SeqDb, &Params, PrefStep) -> Vec<Vec<PrefHit>> + Sync + 'a;
+type AlignFn<'a> = dyn Fn(&SeqDb, &[Vec<PrefHit>], &Params) -> Vec<Vec<AlnRec>> + Sync + 'a;
+
 /// Search engines used by the workflows (injectable for tests and GPU back ends).
 pub struct Engines<'a> {
     /// all-vs-all prefilter of a set against itself (same DB)
-    pub prefilter: &'a (dyn Fn(&SeqDb, &Params, PrefStep) -> Vec<Vec<PrefHit>> + Sync),
+    pub prefilter: &'a PrefilterFn<'a>,
     /// align a set against itself (same DB), hits in upstream output order
-    pub align: &'a (dyn Fn(&SeqDb, &[Vec<PrefHit>], &Params) -> Vec<Vec<AlnRec>> + Sync),
+    pub align: &'a AlignFn<'a>,
 }
 
 /// Upstream `--max-iterations` default (connected-component depth).

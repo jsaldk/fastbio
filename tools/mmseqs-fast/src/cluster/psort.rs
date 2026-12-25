@@ -3,6 +3,7 @@
 
 use crate::util::{par_for, SendPtr};
 
+#[allow(clippy::uninit_vec)]
 pub fn par_sort_by_key<T, K, F>(v: &mut Vec<T>, threads: usize, key: F)
 where
     T: Copy + Send + Sync,

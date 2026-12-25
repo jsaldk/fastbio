@@ -108,15 +108,19 @@ short runs (`easy-linsearch` and `easy-search` mode 0 with few alignment pairs),
 stays on CPU SIMD to avoid ~0.3 s CUDA context startup overhead; `--device gpu` forces GPU
 alignment and produces byte-identical output.
 
-### Key Acceleration Techniques (v0.2.0)
+### Key Acceleration Techniques (v0.3.0)
 
+- **Compact `ExtMatrix` CSR storage** (`prefilter/kmer.rs`): stores only non-negative VTML80 3-mer scores with a bit-exact on-demand fallback for negative cutoffs, cutting prefilter peak RSS by **~210 MB (-31% to -34%)** on `easy-search` mode 0 and `easy-cluster`
+- **L3-resident 1-bit k-mer occupancy bitset** (`prefilter/index.rs`, `prefilter/matcher.rs`): skips 86–96% of empty 6-mer `offsets` probes before DRAM lookup, delivering **1.93x** faster `easy-cluster` step-2 prefilter search (**1.49x** end-to-end) and **1.35x** faster `easy-search` mode-0 prefilter search
 - **SIMD FASTA + parallel permutation** (`fasta_avx2/avx512.c`, `seqdb.rs`)
 - **Single-pass 256-MSD L2-resident k-mer index** (`prefilter/index.rs`, zero atomics, zero sort pass)
 - **Prefetched double-hit k-mer matcher + 8-way AVX2 diagonal scorer** (`prefilter/matcher.rs`, `diag_avx2.c`)
 - **Exact AVX2+FMA tantan repeat masking** (`tantan_avx2.c`) with masked-database reuse across cascaded clustering steps
 - **Exact AVX-512 / AVX2 row-SIMD banded Gotoh Smith-Waterman** (`banded_avx512.c`, `banded_avx2.c`), 6.5–7x faster than scalar banded SW
+- **Unaligned AVX-512 ungapped loads/stores** (`ungapped_avx512.c`): zero aligned ZMM user-buffer ops
 - **Overlapped CPU + CUDA 13/12 striped Smith-Waterman** (`sw_avx512/avx2.c`, `cuda/linclust.cu`) with descending-length pair scheduling and IEEE-754 FMA composition bias
 - **Linear-time k-mer search** (`linsearch.rs`): L2-resident 1-bit Bloom filter + L3-resident hash table over the smaller database, streaming the larger database in parallel with SIMD rescoring and SW alignment
+- **Zero compiler/clippy warnings** across all targets (`cargo clippy --all-targets`)
 
 ## Parity (vs MMseqs2 18-8cc5c, same inputs and parameters)
 

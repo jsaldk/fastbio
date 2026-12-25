@@ -27,6 +27,7 @@ pub const LANES_WORD: usize = 16;
 
 /// Scalar reference pass. `lin[aa * qlen + p]` = substitution score of query position `p`
 /// against residue `aa`; `db` scanned forward (`rev == false`) or from `db.len()-1` down to 0.
+#[allow(clippy::too_many_arguments)]
 pub fn sw_scalar_flat(
     lin: &[i16],
     qlen: usize,
@@ -89,6 +90,7 @@ pub fn sw_scalar_flat(
 }
 
 /// Convenience wrapper for callers/tests with `Vec<Vec<i16>>` profiles.
+#[allow(clippy::too_many_arguments)]
 pub fn sw_scalar(
     lin: &[Vec<i16>],
     qlen: usize,
@@ -346,6 +348,7 @@ pub fn has_coverage(cov_thr: f32, cov_mode: u8, qcov: f32, tcov: f32) -> bool {
 pub trait PassKernel {
     fn fwd_byte(&mut self, qp: &mut QueryProfile, db: &[u8], go: i32, ge: i32) -> Option<SwEnd>;
     fn fwd_word(&mut self, qp: &mut QueryProfile, db: &[u8], go: i32, ge: i32) -> SwEnd;
+    #[allow(clippy::too_many_arguments)]
     fn rev(&mut self, qp: &mut QueryProfile, db: &[u8], q_end: usize, db_end: usize, word: bool, go: i32, ge: i32, terminate: i32) -> SwEnd;
 }
 
@@ -624,6 +627,7 @@ pub fn score_identical(qp: &QueryProfile, db: &[u8], ev: &Evaluer, mode: u32, bt
 }
 
 /// `scoreIdentical` without building any `QueryProfile` (used for self-only queries).
+#[allow(clippy::too_many_arguments)]
 pub fn score_identical_raw(
     seq: &[u8],
     m: &SubMatrix,

@@ -34,8 +34,8 @@ fn main() {
         t[2] += t0.elapsed().as_secs_f64();
         let t0 = Instant::now();
         let mut h = Hmm::with_len(0);
-        let mut pbx = pb;
-        ali.frequencies_and_transitions(&mut h, true, &par, MAXSEQDIS, &mut pbx, &m.sim);
+        let pbx = pb;
+        ali.frequencies_and_transitions(&mut h, true, &par, MAXSEQDIS, &pbx, &m.sim);
         t[3] += t0.elapsed().as_secs_f64();
         nseq += ali.n_in;
         ncols += h.l;

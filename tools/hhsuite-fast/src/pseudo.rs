@@ -1,3 +1,4 @@
+#![allow(clippy::needless_range_loop)]
 //! Transition / amino-acid pseudocounts, background frequencies and the null model
 //! (port of the `HMM` methods in hhhmm.cpp and of `PrepareQueryHMM` / `PrepareTemplateHMM`
 //! in hhfunc.cpp), plus the hhblits prefilter query profile (`q_tmp` in `HHblits::run`).

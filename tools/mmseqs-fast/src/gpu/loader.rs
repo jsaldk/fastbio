@@ -100,7 +100,7 @@ unsafe fn sym<T: Copy>(h: *mut c_void, name: &str) -> Result<T, String> {
     Ok(std::mem::transmute_copy::<*mut c_void, T>(&p))
 }
 
-unsafe fn open_shim(path: &PathBuf) -> Result<Shim, String> {
+unsafe fn open_shim(path: &std::path::Path) -> Result<Shim, String> {
     let c = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| "bad shim path".to_string())?;
     let h = dlopen(c.as_ptr(), RTLD_NOW);
     if h.is_null() {
@@ -155,6 +155,7 @@ fn candidates() -> Vec<PathBuf> {
 }
 
 /// Outcome of probing for a GPU: a ready shim, or the reason there is none.
+#[allow(clippy::large_enum_variant)]
 pub enum Probe {
     Ready(Shim, GpuInfo),
     NoGpu(String),

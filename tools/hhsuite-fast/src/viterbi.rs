@@ -55,6 +55,7 @@ fn maxps(a: f32, b: f32) -> f32 {
 
 /// `log2f4` (hhutil-inl.h): degree-4 minimax polynomial log2 used by the SIMD Viterbi.
 #[inline(always)]
+#[allow(clippy::excessive_precision)]
 pub fn log2f4(x: f32) -> f32 {
     let i = x.to_bits();
     let e = (((i & 0x7F80_0000) >> 23) as i32 - 127) as f32;
@@ -327,9 +328,9 @@ pub fn score_for_backtrace(q: &Hmm, t: &Hmm, bt: &Backtrace, alignment_score: f3
     let n = bt.nsteps as usize;
     let mut s = vec![0.0f32; n + 1];
     let score_ss = 0.0f32;
-    for step in 1..=n {
+    for (step, slot) in s.iter_mut().enumerate().skip(1) {
         if bt.states[step] == MM {
-            s[step] = score_col(&q.p[bt.i[step] as usize], &t.p[bt.j[step] as usize]);
+            *slot = score_col(&q.p[bt.i[step] as usize], &t.p[bt.j[step] as usize]);
         }
     }
     let mut score = alignment_score;

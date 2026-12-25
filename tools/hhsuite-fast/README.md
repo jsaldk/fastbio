@@ -7,13 +7,15 @@
 >
 > This native implementation is provided purely for convenience and runtime speed — all scientific credit belongs to the original authors 🙏. Please cite their paper!
 
-`hhsuite-fast` is a single native binary that re-implements HH-suite 3.3.0 `hhsearch` and
+`hhsuite-fast` v0.2.0 is a single native binary that re-implements HH-suite 3.3.0 `hhsearch` and
 `hhblits`. It takes the same command line, reads the same databases (`.hhm`, `.a3m`,
 ffindex `_a3m`/`_hhm`/`_cs219`), and writes the same `.hhr` and `-oa3m` files. On the
 same machine, the output is **byte-identical** to upstream: hit ranking, scores, E-values,
 P-values, Prob%, alignments and the merged A3M.
 
-It is written in Rust with AVX-512/AVX2 kernels chosen at run time. The first Viterbi pass can
+It is written in Rust with AVX-512/AVX2 kernels chosen at run time, parallel MAC realignment
+across `-cpu` workers (preserving exact per-group order and `pb` state), and chunked CPU
+pass-1 processing to bound peak memory on large databases. The first Viterbi pass can
 also run on an NVIDIA GPU through a CUDA backend that is loaded at run time (CUDA 13 or 12).
 Without a GPU, or with `CUDA_VISIBLE_DEVICES=""`, it uses the CPU kernels and gives the same output.
 
@@ -88,6 +90,7 @@ bin/hhblits  -i query.a3m -d /path/to/uniclust -n 3 -o out.hhr -oa3m out.a3m -cp
 bin/hhsuite-fast hhsearch -i query.hhm -d db -o out.hhr --device cuda
 bin/hhsuite-fast hhblits  -i query.a3m -d db -o out.hhr --device cpu
 
+bin/hhsuite-fast --version       # print version
 bin/hhsuite-fast --info          # CPU SIMD level, CUDA backend found
 ```
 

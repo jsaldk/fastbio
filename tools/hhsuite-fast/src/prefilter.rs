@@ -122,7 +122,7 @@ impl StripedProfile {
     /// Stripe a dense profile `dense[a * lq + j]` (220 states incl. ANY) over `lanes` lanes.
     pub fn new(dense: &[u8], lq: usize, lanes: usize, pad: u8) -> StripedProfile {
         assert_eq!(dense.len(), (CS219_SIZE + 1) * lq, "dense profile size");
-        let w = (lq + lanes - 1) / lanes;
+        let w = lq.div_ceil(lanes);
         let mut qc = vec![pad; (CS219_SIZE + 1) * w * lanes];
         for a in 0..=CS219_SIZE {
             for i in 0..w {
@@ -316,14 +316,12 @@ impl Prefilter {
         let mut first_prefilter: Vec<(i32, usize)> = pre1_raw.iter().enumerate().map(|(n, &s)| (s, n)).collect();
         std_sort(&mut first_prefilter, |a, b| a < b);
         first_prefilter.reverse();
-        let mut count = 0usize;
         let mut cut = first_prefilter.len();
-        for (k, &(s, _)) in first_prefilter.iter().enumerate() {
+        for (count, &(s, _)) in first_prefilter.iter().enumerate() {
             if count >= par.min_prefilter_hits as usize && s <= par.preprefilter_smax_thresh {
-                cut = k;
+                cut = count;
                 break;
             }
-            count += 1;
         }
         first_prefilter.truncate(cut);
 
@@ -350,14 +348,12 @@ impl Prefilter {
         // comparePair takes std::pair<int, int>: each pair<double, int> is converted, so the
         // E-value is truncated to int before comparing (evalue < coarse thresh, no overflow).
         std_sort(&mut hits, |a, b| (a.0 as i32, a.1) < (b.0 as i32, b.1));
-        let mut count = 0usize;
         let mut cut = hits.len();
-        for (k, &(e, _)) in hits.iter().enumerate() {
+        for (count, &(e, _)) in hits.iter().enumerate() {
             if count >= par.min_prefilter_hits as usize && e > par.prefilter_evalue_thresh {
-                cut = k;
+                cut = count;
                 break;
             }
-            count += 1;
         }
         hits.truncate(cut);
 
@@ -411,7 +407,7 @@ fn parallel_fill<F: Fn(usize, &mut [i32]) + Sync>(out: &mut [i32], threads: usiz
         f(0, out);
         return;
     }
-    let chunk = (out.len() + threads - 1) / threads;
+    let chunk = out.len().div_ceil(threads);
     std::thread::scope(|s| {
         for (c, part) in out.chunks_mut(chunk).enumerate() {
             let f = &f;
@@ -917,6 +913,7 @@ fn adjust_heap<T: Clone, F: FnMut(&T, &T) -> bool>(v: &mut [T], mut hole: usize,
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
 

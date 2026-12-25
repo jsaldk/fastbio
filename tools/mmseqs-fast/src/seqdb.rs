@@ -648,7 +648,7 @@ mod tests {
         }
         let db = SeqDb::parse_fasta(fa.as_bytes(), &m).unwrap().createdb_shuffled();
         for i in 0..n {
-            let key: usize = (0..i % 32).map(|s| (n - s + 31) / 32).sum::<usize>() + i / 32;
+            let key: usize = (0..i % 32).map(|s| (n - s).div_ceil(32)).sum::<usize>() + i / 32;
             assert_eq!(db.header(key), format!("s{i}"));
         }
     }

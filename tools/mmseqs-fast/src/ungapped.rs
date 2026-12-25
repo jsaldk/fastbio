@@ -399,9 +399,7 @@ mod tests {
         let m = prefilter_matrix();
         let fasta = b">q1\nMKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVV\n>q2\nWWWWCCCC\n>t1\nMKTAYIAKQRQISFVKSHFSRQ\n>t2\nmktayiakqrqisfvkshfsrq\n>t3\nGLIEVQAPILSRVGDGTQDNLSG\n";
         let db = SeqDb::parse_fasta(fasta, &m).unwrap();
-        let mut p = Params::default();
-        p.threads = 2;
-        p.device = "cpu".into();
+        let mut p = Params { threads: 2, device: "cpu".into(), ..Params::default() };
         let r = ungapped_prefilter(&db, &db, &p, true);
         assert_eq!(r.len(), 5);
         // lower-case target is masked to X: only the identity pair survives for t2

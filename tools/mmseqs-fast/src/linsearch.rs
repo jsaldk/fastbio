@@ -144,6 +144,7 @@ impl SmallKmerIndex {
 }
 
 /// Extract all selected k-mers from `db` in parallel into a flat `Vec<SmallOcc>`.
+#[allow(clippy::too_many_arguments)]
 fn extract_all_kmers(
     db: &SeqDb,
     red: &ReducedAlphabet,
@@ -206,8 +207,8 @@ pub fn linsearch_prefilter(q: &SeqDb, t: &SeqDb, p: &Params) -> Vec<Vec<PrefHit>
     let base = (red.size - 1) as u64;
     let pow_km1 = base.wrapping_pow((kp.kmer_size.saturating_sub(1)) as u32);
     let mut mul_top = [0u64; 32];
-    for c in 0..32 {
-        mul_top[c] = (c as u64).wrapping_mul(pow_km1);
+    for (c, mt) in mul_top.iter_mut().enumerate() {
+        *mt = (c as u64).wrapping_mul(pow_km1);
     }
 
     // Index the smaller DB in an L2/L3-resident Bloom+hash table and stream the larger DB against it.

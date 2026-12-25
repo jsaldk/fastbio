@@ -33,12 +33,12 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
   </thead>
   <tbody>
     <tr>
-      <td rowspan="2"><b><a href="tools/mmseqs-fast/README.md">mmseqs-fast</a></b><br><sub>MMseqs2 18-8cc5c (v0.2.1) · <a href="https://github.com/soedinglab/MMseqs2">Code</a> · <a href="https://doi.org/10.1038/s41467-018-04964-5">Paper</a></sub></td>
+      <td rowspan="2"><b><a href="tools/mmseqs-fast/README.md">mmseqs-fast</a></b><br><sub>MMseqs2 18-8cc5c (v0.3.0) · <a href="https://github.com/soedinglab/MMseqs2">Code</a> · <a href="https://doi.org/10.1038/s41467-018-04964-5">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-2-9-9-8x.svg" alt="2.9-9.8x"><br><sub>9.4–9.8× <code>linclust</code> · 3.9× <code>linsearch</code> · 3.5× <code>cluster</code> · 2.9–3.0× <code>search</code> (default CPU)</sub></td>
-      <td><sub>7.31s → <b>0.75s</b> (344k <code>linclust</code>) · <code>sp100k</code> <code>linsearch</code> 3.9×</sub></td>
-      <td><sub>386M → <b>447M</b> (344k, 0 VRAM)</sub></td>
-      <td><sub>32/32 CPU + 8/8 GPU · 2,301/2,301 exact</sub></td>
+      <td><img height="20" src="assets/badges/cpu-2-9-9-8x.svg" alt="2.9-9.8x"><br><sub>9.4–9.8× <code>linclust</code> · 3.9× <code>linsearch</code> · 1.37× <code>easy-cluster</code> (<code>pref2</code> 1.93×) vs v0.2</sub></td>
+      <td><sub>7.31s → <b>0.75s</b> (344k <code>linclust</code>) · 3.08s → <b>2.25s</b> (<code>easy-cluster</code>)</sub></td>
+      <td><sub>618M → <b>407M</b> (−34% v0.2, 0 VRAM)</sub></td>
+      <td><sub>32/32 CPU + 8/8 GPU · 31/31 tests · bit-exact</sub></td>
     </tr>
     <tr>
       <td><sub>🟠 <b>GPU</b></sub></td>
@@ -78,11 +78,11 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>CPU=CU13=CU12 exact (IEEE-754 LDDT)</sub></td>
     </tr>
     <tr>
-      <td rowspan="2"><b><a href="tools/hhsuite-fast/README.md">hhsuite-fast</a></b><br><sub>HH-suite 3.3.0 (<code>hhblits</code>/<code>hhsearch</code>) · <a href="https://github.com/soedinglab/hh-suite">Code</a> · <a href="https://doi.org/10.1186/s12859-019-3019-7">Paper</a></sub></td>
+      <td rowspan="2"><b><a href="tools/hhsuite-fast/README.md">hhsuite-fast</a></b><br><sub>HH-suite 3.3.0 (v0.2.0) · <a href="https://github.com/soedinglab/hh-suite">Code</a> · <a href="https://doi.org/10.1186/s12859-019-3019-7">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-2-5-6-4x.svg" alt="2.5-6.4x"><br><sub>5.5–6.4× <code>hhblits -n 2</code> · 4.1–5.0× <code>hhsearch</code> (400p; 2.5–3.3× 6k DB, default CPU)</sub></td>
-      <td><sub>3.18s → <b>0.50s</b> (<code>hhblits</code>) · 27.8s → <b>8.3s</b> (6k DB)</sub></td>
-      <td><sub>868M → <b>28M</b> (−31×, 0 VRAM)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-2-5-6-4x.svg" alt="2.5-6.4x"><br><sub>4.74× <code>hhsearch</code> 16t / 3.06× <code>hhblits -n 2</code> vs v0.1 · 2.92× / 2.29× vs stock 3.3.0</sub></td>
+      <td><sub>2.14s → <b>0.45s</b> (<code>hhsearch</code> 16t) · 2.49s → <b>0.81s</b> (<code>hhblits</code> 16t)</sub></td>
+      <td><sub>673M → <b>66M</b> (−10×, 0 VRAM)</sub></td>
       <td><sub>100% byte-exact <code>.hhr</code> + <code>-oa3m</code></sub></td>
     </tr>
     <tr>

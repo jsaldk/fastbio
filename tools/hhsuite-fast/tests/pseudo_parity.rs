@@ -67,7 +67,7 @@ fn query_seq(case: &Path) -> Option<Vec<u8>> {
     let mut cands = vec![case.join("q_seq.dump")];
     let w2 =
         PathBuf::from(std::env::var("HHSF_HARNESS_W2").unwrap_or_else(|_| "/var/tmp/hhsuite-fast/harness-w2".into()));
-    let q = name.splitn(2, '_').nth(1).unwrap_or("");
+    let q = name.split_once('_').map(|x| x.1).unwrap_or("");
     let q = q.strip_prefix("n1_").or_else(|| q.strip_prefix("n2_")).unwrap_or(q);
     if name.starts_with("hhm_") {
         cands.push(w2.join(format!("hhm_{q}/q_seq.dump")));

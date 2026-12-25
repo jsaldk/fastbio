@@ -54,7 +54,7 @@ struct Consts {
 }
 
 fn first_repeat_offset_prob(mult: f64, max: i32) -> f64 {
-    if mult < 1.0 || mult > 1.0 {
+    if mult != 1.0 {
         (1.0 - mult) / (1.0 - mult.powf(max as f64))
     } else {
         1.0 / max as f64

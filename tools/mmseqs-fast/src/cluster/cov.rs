@@ -41,10 +41,15 @@ pub struct GaplessEvalue {
     log_k: f64,
 }
 
+#[allow(clippy::excessive_precision)]
 const LAMBDA: f64 = 0.3207378152604042354;
+#[allow(clippy::excessive_precision)]
 const K: f64 = 0.13904657125294345166;
+#[allow(clippy::excessive_precision)]
 const A: f64 = 0.76221128839920349041;
+#[allow(clippy::excessive_precision)]
 const ALPHA: f64 = 4.5269915477182944841;
+#[allow(clippy::excessive_precision)]
 const SIGMA: f64 = 4.5269915477182944841;
 
 impl GaplessEvalue {

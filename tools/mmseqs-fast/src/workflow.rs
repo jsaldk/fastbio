@@ -52,7 +52,7 @@ pub fn read_inputs_threads(paths: &[String], m: &SubMatrix, shuffle: bool, threa
     let mut file_of = Vec::new();
     for (fi, p) in paths.iter().enumerate() {
         let db = mmdb::read_any_threads(p, m, threads)?;
-        file_of.extend(std::iter::repeat(fi as u32).take(db.n()));
+        file_of.extend(std::iter::repeat_n(fi as u32, db.n()));
         all = Some(match all {
             None => db,
             Some(mut a) => {
@@ -354,8 +354,8 @@ pub fn createdb(args: &[String]) {
     }
     let m = SubMatrix::blosum62(2.0, 0.0);
     let inputs = &pos[..pos.len() - 1];
-    let shuffle = !(parsed.set.iter().any(|o| o == "--shuffle") && args.windows(2).any(|w| w[0] == "--shuffle" && w[1] == "0"))
-        && !args.windows(2).any(|w| w[0] == "--createdb-mode" && w[1] == "1");
+    let shuffle = !(args.windows(2).any(|w| w[0] == "--createdb-mode" && w[1] == "1")
+        || parsed.set.iter().any(|o| o == "--shuffle") && args.windows(2).any(|w| w[0] == "--shuffle" && w[1] == "0"));
     let (db, file_of) = read_inputs(inputs, &m, shuffle).unwrap_or_else(|e| die(e));
     mmdb::write_seq_db(&pos[pos.len() - 1], &db, &file_of, inputs).unwrap_or_else(|e| die(e));
 }

@@ -688,7 +688,7 @@ impl<'a> FullAlignment<'a> {
                 put(out, b"\n");
             }
             // query sequences
-            for k in 0..qa.n {
+            for (k, lq_k) in lq.iter_mut().enumerate().take(qa.n) {
                 if qa.is(k, qa.nss_dssp)
                     || qa.is(k, qa.nsa_dssp)
                     || qa.is(k, qa.nss_pred)
@@ -698,13 +698,13 @@ impl<'a> FullAlignment<'a> {
                     continue;
                 }
                 name_field(out, b"Q ", &qa.sname[k]);
-                put(out, format!(" {:4} ", lq[k]).as_bytes());
+                put(out, format!(" {:4} ", *lq_k).as_bytes());
                 for h in hh..he {
                     let c = qa.s[k][h];
                     out.push(c);
-                    lq[k] = lq[k].wrapping_add(word_chr(c) as u16);
+                    *lq_k = lq_k.wrapping_add(word_chr(c) as u16);
                 }
-                put(out, format!(" {:4} ({})\n", lq[k] as i32 - 1, qa.lres[k][qa.l + 1]).as_bytes());
+                put(out, format!(" {:4} ({})\n", *lq_k as i32 - 1, qa.lres[k][qa.l + 1]).as_bytes());
             }
             // query consensus
             if par.showcons && qa.ncons >= 0 {
@@ -745,7 +745,7 @@ impl<'a> FullAlignment<'a> {
                 put(out, format!(" {:4} ({})\n", jt - 1, ta.l).as_bytes());
             }
             // template sequences
-            for k in 0..ta.n {
+            for (k, lt_k) in lt.iter_mut().enumerate().take(ta.n) {
                 if ta.is(k, ta.nss_dssp)
                     || ta.is(k, ta.nsa_dssp)
                     || ta.is(k, ta.nss_pred)
@@ -755,13 +755,13 @@ impl<'a> FullAlignment<'a> {
                     continue;
                 }
                 name_field(out, b"T ", &ta.sname[k]);
-                put(out, format!(" {:4} ", lt[k]).as_bytes());
+                put(out, format!(" {:4} ", *lt_k).as_bytes());
                 for h in hh..he {
                     let c = ta.s[k][h];
                     out.push(c);
-                    lt[k] = lt[k].wrapping_add(word_chr(c) as u16);
+                    *lt_k = lt_k.wrapping_add(word_chr(c) as u16);
                 }
-                put(out, format!(" {:4} ({})\n", lt[k] as i32 - 1, ta.lres[k][ta.l + 1]).as_bytes());
+                put(out, format!(" {:4} ({})\n", *lt_k as i32 - 1, ta.lres[k][ta.l + 1]).as_bytes());
             }
             // template secondary structure rows
             for k in 0..ta.n {

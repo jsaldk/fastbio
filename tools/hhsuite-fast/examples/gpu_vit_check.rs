@@ -15,8 +15,7 @@ fn main() {
         first.entry(h.name.clone()).or_insert(k);
     }
     let simd_tr = |tr: &[f32; 7]| -> [f32; 7] {
-        let m = [tr[4], tr[1], tr[0], tr[2], tr[5], tr[6], tr[3]];
-        m
+        [tr[4], tr[1], tr[0], tr[2], tr[5], tr[6], tr[3]]
     };
     let mut q_p = Vec::new();
     let mut q_tr = Vec::new();

@@ -75,6 +75,7 @@ pub fn set_log2_reference(r: Log2Reference) {
     LOG2_REFERENCE.store(r == Log2Reference::SourceBuild, Ordering::Relaxed);
 }
 
+#[allow(clippy::approx_constant)] // upstream HH-suite literal constant; exact table hash tested
 fn build_log2(site: Log2Site) -> Log2Tables {
     let logf = site == Log2Site::Alignment && LOG2_REFERENCE.load(Ordering::Relaxed);
     let mut lg2 = [0f32; 1025];
@@ -135,6 +136,7 @@ pub fn fast_log2(x: f32) -> f32 {
 
 /// `safe_log2`: `1.442695041 * log(x)` in double precision from a float argument (`logf`).
 #[inline]
+#[allow(clippy::approx_constant)] // upstream HH-suite literal constant
 pub fn safe_log2(x: f32) -> f32 {
     if x <= 0.0 {
         -100000.0
@@ -185,6 +187,7 @@ pub fn iround(x: f64) -> i32 {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
     #[test]

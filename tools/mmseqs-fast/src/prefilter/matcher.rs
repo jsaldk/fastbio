@@ -65,6 +65,10 @@ pub struct Workspace<'a> {
     diag_cnt: Vec<u8>,
     diag_match: Vec<u32>,
     touched_diags: Vec<u16>,
+    s0_buf: Vec<i16>,
+    i0_buf: Vec<u16>,
+    s1_buf: Vec<i16>,
+    i1_buf: Vec<u16>,
     pub out: Vec<Hit>,
 }
 
@@ -87,6 +91,10 @@ impl<'a> Workspace<'a> {
             diag_cnt: if idx.diag_score { vec![0u8; 65536] } else { Vec::new() },
             diag_match: if idx.diag_score { vec![0u32; 65536 * DIAG_BIN] } else { Vec::new() },
             touched_diags: Vec::with_capacity(256),
+            s0_buf: Vec::new(),
+            i0_buf: Vec::new(),
+            s1_buf: Vec::new(),
+            i1_buf: Vec::new(),
             out: Vec::new(),
         }
     }
@@ -140,9 +148,7 @@ impl<'a> Workspace<'a> {
                     }
                     for &(id, _) in &self.bin_tmp {
                         let slot = unsafe { self.dup.get_unchecked_mut((id >> bin_bits) as usize) };
-                        if *slot < 255 {
-                            *slot += 1;
-                        }
+                        *slot = slot.saturating_add(1);
                     }
                     for &(id, diag) in &self.bin_tmp {
                         let slot = unsafe { self.dup.get_unchecked_mut((id >> bin_bits) as usize) };
@@ -271,11 +277,11 @@ impl<'a> Workspace<'a> {
         self.profile.clear();
         self.profile.resize(q.len() * ALPH, 0);
         let m = &self.idx.ungapped_mat;
-        for pos in 0..q.len() {
+        for (pos, &qb) in q.iter().enumerate() {
             let b = self.bias[pos];
             let v = if b < 0.0 { (b / 4.0) as f64 - 0.5 } else { (b / 4.0) as f64 + 0.5 };
             let corr = (v as f32) as i8;
-            let row = &m.sub[q[pos] as usize];
+            let row = &m.sub[qb as usize];
             let dst = &mut self.profile[pos * ALPH..(pos + 1) * ALPH];
             for i in 0..ALPH {
                 dst[i] = (row[i] as i32 + corr as i32) as i8;
@@ -359,10 +365,10 @@ impl<'a> Workspace<'a> {
         let min_dist = Self::dist_from_diag(diag) as u32;
         if n == DIAG_BIN {
             let mut lanes = [(0usize, 0usize); DIAG_BIN];
-            for k in 0..DIAG_BIN {
+            for (k, lane) in lanes.iter_mut().enumerate() {
                 let fi = self.diag_match[base + k] as usize;
                 let len = lookup.get(self.found[fi].id as usize).len();
-                lanes[k] = (if len >= LONG { 0 } else { len }, k);
+                *lane = (if len >= LONG { 0 } else { len }, k);
             }
             lanes.sort_by_key(|l| l.0);
             if self.avx2 {
@@ -370,7 +376,7 @@ impl<'a> Workspace<'a> {
                 let mut ptrs = [std::ptr::null::<u8>(); DIAG_BIN];
                 let mut lens = [0i32; DIAG_BIN];
                 let prof_off = if sdiag >= 0 { min_dist as usize } else { 0 };
-                let valid_diag = (sdiag >= 0 && min_dist < qlen) || sdiag < 0;
+                let valid_diag = sdiag < 0 || min_dist < qlen;
                 if valid_diag {
                     for slot in 0..DIAG_BIN {
                         let (tlen_z, k) = lanes[slot];
@@ -412,8 +418,7 @@ impl<'a> Workspace<'a> {
                     return;
                 }
             }
-            for slot in 0..DIAG_BIN {
-                let (len, k) = lanes[slot];
+            for (slot, &(len, k)) in lanes.iter().enumerate() {
                 let fk = self.diag_match[base + k] as usize;
                 let score = if len == 0 { 0 } else { self.single(lookup.get(self.found[fk].id as usize), sdiag, min_dist) };
                 self.found[fk].count = score.min(255) as u8;
@@ -525,26 +530,45 @@ impl<'a> Workspace<'a> {
     #[inline]
     fn scatter_kmer_batch(&mut self, kms: &[u32], i_u16: u16, num_matches: &mut usize, overflow_hit_count: &mut usize) -> bool {
         let offsets = &self.idx.table.offsets;
+        let nonempty = &self.idx.table.nonempty;
         let entries_all = &self.idx.table.entries;
         let n = kms.len();
+        let mut hits_km = [0u32; 32];
+        let mut nh = 0usize;
+        if !nonempty.is_empty() {
+            for &km in &kms[..n] {
+                let km_u = km as usize;
+                let word = unsafe { *nonempty.get_unchecked(km_u >> 6) };
+                if (word >> (km_u & 63)) & 1 != 0 {
+                    hits_km[nh] = km;
+                    nh += 1;
+                }
+            }
+            if nh == 0 {
+                return true;
+            }
+        } else {
+            hits_km[..n].copy_from_slice(&kms[..n]);
+            nh = n;
+        }
         // Software-prefetch offsets 8 ahead to overlap DRAM misses (MLP on 256 MB offsets table).
         #[cfg(target_arch = "x86_64")]
         unsafe {
-            let p_lim = n.min(8);
+            let p_lim = nh.min(8);
             for m in 0..p_lim {
-                std::arch::x86_64::_mm_prefetch(offsets.as_ptr().add(*kms.get_unchecked(m) as usize) as *const i8, std::arch::x86_64::_MM_HINT_T0);
+                std::arch::x86_64::_mm_prefetch(offsets.as_ptr().add(*hits_km.get_unchecked(m) as usize) as *const i8, std::arch::x86_64::_MM_HINT_T0);
             }
         }
         let mut spans: [(u32, u32); 32] = [(0, 0); 32];
         let mut n_nonempty = 0usize;
-        for m in 0..n {
+        for m in 0..nh {
             #[cfg(target_arch = "x86_64")]
-            if m + 8 < n {
+            if m + 8 < nh {
                 unsafe {
-                    std::arch::x86_64::_mm_prefetch(offsets.as_ptr().add(*kms.get_unchecked(m + 8) as usize) as *const i8, std::arch::x86_64::_MM_HINT_T0);
+                    std::arch::x86_64::_mm_prefetch(offsets.as_ptr().add(*hits_km.get_unchecked(m + 8) as usize) as *const i8, std::arch::x86_64::_MM_HINT_T0);
                 }
             }
-            let km = unsafe { *kms.get_unchecked(m) } as usize;
+            let km = unsafe { *hits_km.get_unchecked(m) } as usize;
             let a = unsafe { *offsets.get_unchecked(km) };
             let b = unsafe { *offsets.get_unchecked(km + 1) };
             if b > a {
@@ -558,8 +582,7 @@ impl<'a> Workspace<'a> {
         }
         let max_db_matches = self.idx.max_db_matches;
         let mask = self.idx.bin_count as u32 - 1;
-        for idx_s in 0..n_nonempty {
-            let (a, b) = spans[idx_s];
+        for &(a, b) in &spans[..n_nonempty] {
             let s = (b - a) as usize;
             if *num_matches + s >= max_db_matches {
                 self.flush_overflow(overflow_hit_count);
@@ -626,12 +649,20 @@ impl<'a> Workspace<'a> {
                     // Direct 3+3 similar-kmer generation -> 32-way prefetched bin scatter.
                     let k0 = kmer[0] as usize + 20 * (kmer[1] as usize + 20 * kmer[2] as usize);
                     let k1 = kmer[3] as usize + 20 * (kmer[4] as usize + 20 * kmer[5] as usize);
-                    let (s0, i0) = idx.three.row(k0);
-                    let (s1, i1) = idx.three.row(k1);
-                    let cutoff1 = thr.wrapping_sub(s1[0]);
+                    let s0_max = idx.three.highest(k0);
+                    let s1_max = idx.three.highest(k1);
+                    let cutoff1 = thr.wrapping_sub(s1_max);
+                    let cutoff2_min = (thr as i32 - s0_max as i32) as i16;
+                    let mut s0_buf = std::mem::take(&mut self.s0_buf);
+                    let mut i0_buf = std::mem::take(&mut self.i0_buf);
+                    let mut s1_buf = std::mem::take(&mut self.s1_buf);
+                    let mut i1_buf = std::mem::take(&mut self.i1_buf);
+                    let (s0, i0) = idx.three.row_for_cutoff(k0, cutoff1, &mut s0_buf, &mut i0_buf);
+                    let (s1, i1) = idx.three.row_for_cutoff(k1, cutoff2_min, &mut s1_buf, &mut i1_buf);
                     let mut gen_cnt = 0usize;
                     let mut nb = 0usize;
-                    for p in 0..s0.len() {
+                    let mut overflowed = false;
+                    'k6: for p in 0..s0.len() {
                         let sp = s0[p];
                         if sp < cutoff1 {
                             break;
@@ -647,7 +678,8 @@ impl<'a> Workspace<'a> {
                             nb += 1;
                             if nb == 32 {
                                 if !self.scatter_kmer_batch(&kbatch[..32], i_u16, &mut num_matches, &mut overflow_hit_count) {
-                                    break 'outer;
+                                    overflowed = true;
+                                    break 'k6;
                                 }
                                 nb = 0;
                             }
@@ -656,7 +688,14 @@ impl<'a> Workspace<'a> {
                             break;
                         }
                     }
-                    if nb > 0 && !self.scatter_kmer_batch(&kbatch[..nb], i_u16, &mut num_matches, &mut overflow_hit_count) {
+                    if !overflowed && nb > 0 && !self.scatter_kmer_batch(&kbatch[..nb], i_u16, &mut num_matches, &mut overflow_hit_count) {
+                        overflowed = true;
+                    }
+                    self.s0_buf = s0_buf;
+                    self.i0_buf = i0_buf;
+                    self.s1_buf = s1_buf;
+                    self.i1_buf = i1_buf;
+                    if overflowed {
                         break 'outer;
                     }
                 } else {
@@ -774,7 +813,7 @@ impl<'a> Workspace<'a> {
 
     fn rescore(&self, q: &[u8], list: &mut [Cr]) -> (usize, i32) {
         let self_score = if self.qlen >= LONG { self.long_score(q, 0) } else { self.single(q, 0, 0) };
-        let max_self = (self_score - 255).max(1).min(65535);
+        let max_self = (self_score - 255).clamp(1, 65535);
         let flt = max_self as f32;
         let mut n = 0;
         while n < list.len() && list[n].count as u32 >= 255 {
@@ -800,7 +839,7 @@ impl<'a> Workspace<'a> {
             if self.idx.diag_score {
                 if rescale != 0 {
                     score = (255u32 + (e.count as u32 * rescale as u32) / 255) as i32;
-                } else if e.count >= 255 {
+                } else if e.count == 255 {
                     score = self.score_cr(e.id, e.diag);
                 }
             }

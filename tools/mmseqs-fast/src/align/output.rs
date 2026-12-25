@@ -76,7 +76,7 @@ fn parse_num<T: std::str::FromStr>(s: &str, what: &str) -> Result<T, String> {
 
 /// `Matcher::parseAlignmentRecord` for one line (no ORF columns).
 pub fn parse_result_line(line: &str, target: u32, ev: &Evaluer) -> Result<AlnHit, String> {
-    let cols: Vec<&str> = line.split(|c| c == '\t' || c == ' ').filter(|s| !s.is_empty()).collect();
+    let cols: Vec<&str> = line.split(['\t', ' ']).filter(|s| !s.is_empty()).collect();
     if cols.len() != 10 && cols.len() != 11 {
         return Err(format!("unsupported alignment record with {} columns: {line}", cols.len()));
     }

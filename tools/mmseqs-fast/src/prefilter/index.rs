@@ -22,6 +22,8 @@ pub struct Entry {
 pub struct KmerTable {
     /// `offsets[k]..offsets[k+1]` indexes `entries` for k-mer k.
     pub offsets: Vec<u32>,
+    /// Optional L3-resident 1-bit-per-kmer occupancy bitset (8 MB for k=6).
+    pub nonempty: Vec<u64>,
     pub entries: Vec<Entry>,
     pub masked_residues: usize,
 }
@@ -39,6 +41,7 @@ impl Lookup {
     }
 
     /// Build a sub-lookup by gathering keys `keys` from an already-masked `Lookup`.
+    #[allow(clippy::uninit_vec)]
     pub fn gather(&self, keys: &[u32], threads: usize) -> Lookup {
         let m = keys.len();
         let mut off = Vec::with_capacity(m + 1);
@@ -75,6 +78,7 @@ pub struct MaskOpts<'a> {
 }
 
 /// Masks a copy of every target; returns the lookup and the number of masked residues.
+#[allow(clippy::uninit_vec)]
 pub fn build_lookup(t: &SeqDb, m: &MaskOpts, threads: usize) -> (Lookup, usize) {
     let n = t.n();
     let mut off = Vec::with_capacity(n + 1);
@@ -200,6 +204,7 @@ fn pack_rec(seq: u32, pos: u16, km_lo: u32) -> u64 {
     ((seq as u64) << 34) | ((pos as u64) << 18) | (km_lo as u64)
 }
 
+#[allow(clippy::too_many_arguments, clippy::uninit_vec)]
 pub fn build_table(lookup: &Lookup, n: usize, k: usize, pat: &[usize], span: usize, thr: i32, diag: &[i8; ALPH], threads: usize) -> KmerTable {
     let tsize = pow20(k);
     let threads = threads.max(1).min(n.max(1));
@@ -245,10 +250,10 @@ pub fn build_table(lookup: &Lookup, n: usize, k: usize, pat: &[usize], span: usi
         // Compute prefix sums of bucket totals -> exact entry slice [b_off[b]..b_off[b+1]] per bucket.
         let mut b_off = vec![0usize; nb + 1];
         let mut total = 0usize;
-        for b in 0..nb {
-            b_off[b] = total;
-            for t in 0..threads {
-                total += t_buckets[t][b].len();
+        for (b, bo) in b_off.iter_mut().enumerate().take(nb) {
+            *bo = total;
+            for tb in &t_buckets {
+                total += tb[b].len();
             }
         }
         b_off[nb] = total;
@@ -259,12 +264,15 @@ pub fn build_table(lookup: &Lookup, n: usize, k: usize, pat: &[usize], span: usi
         unsafe { offsets.set_len(tsize + 1) };
         offsets[tsize] = total as u32;
 
+        let mut nonempty: Vec<u64> = if k == 6 { vec![0u64; tsize.div_ceil(64)] } else { Vec::new() };
+
         let mut entries: Vec<Entry> = Vec::with_capacity(total);
         // SAFETY: every entry 0..total is written once below.
         unsafe { entries.set_len(total) };
 
         let op = SendPtr(offsets.as_mut_ptr());
         let ep = SendPtr(entries.as_mut_ptr());
+        let np = SendPtr(nonempty.as_mut_ptr());
         let tb_ref = &t_buckets;
         let bo_ref = &b_off;
 
@@ -275,6 +283,7 @@ pub fn build_table(lookup: &Lookup, n: usize, k: usize, pat: &[usize], span: usi
             for _ in 0..threads {
                 let op = &op;
                 let ep = &ep;
+                let np = &np;
                 let next_b = &next_b;
                 s.spawn(move || {
                     let mut cnt = vec![0u32; blen];
@@ -294,21 +303,27 @@ pub fn build_table(lookup: &Lookup, n: usize, k: usize, pat: &[usize], span: usi
                             continue;
                         }
                         cnt[..km_cnt].fill(0);
-                        for t in 0..threads {
-                            for &r in &tb_ref[t][b] {
+                        for tb in tb_ref {
+                            for &r in &tb[b] {
                                 cnt[(r & bmask as u64) as usize] += 1;
                             }
                         }
                         let mut sum = base_entry;
                         let off_slice = unsafe { std::slice::from_raw_parts_mut(op.0.add(km_base), km_cnt) };
-                        for i in 0..km_cnt {
-                            let c = cnt[i];
+                        let set_ne = k == 6;
+                        for (i, c_ref) in cnt[..km_cnt].iter_mut().enumerate() {
+                            let c = *c_ref;
                             off_slice[i] = sum;
-                            cnt[i] = sum;
+                            *c_ref = sum;
                             sum += c;
+                            if set_ne && c != 0 {
+                                let km = km_base + i;
+                                // Note: km_base is a multiple of 2^18 (multiple of 64), so buckets never share a u64 word!
+                                unsafe { *np.0.add(km >> 6) |= 1u64 << (km & 63) };
+                            }
                         }
-                        for t in 0..threads {
-                            for &r in &tb_ref[t][b] {
+                        for tb in tb_ref {
+                            for &r in &tb[b] {
                                 let lo = (r & bmask as u64) as usize;
                                 let slot = cnt[lo] as usize;
                                 cnt[lo] = (slot + 1) as u32;
@@ -323,7 +338,7 @@ pub fn build_table(lookup: &Lookup, n: usize, k: usize, pat: &[usize], span: usi
             }
         });
         drop(t_buckets);
-        return KmerTable { offsets, entries, masked_residues: 0 };
+        return KmerTable { offsets, nonempty, entries, masked_residues: 0 };
     }
 
     // Fallback for k == 7 or n >= 2^30 (rare): single-pass flat collection + atomic scatter.
@@ -391,7 +406,7 @@ pub fn build_table(lookup: &Lookup, n: usize, k: usize, pat: &[usize], span: usi
             }
         }
     });
-    KmerTable { offsets, entries, masked_residues: 0 }
+    KmerTable { offsets, nonempty: Vec::new(), entries, masked_residues: 0 }
 }
 
 impl KmerTable {

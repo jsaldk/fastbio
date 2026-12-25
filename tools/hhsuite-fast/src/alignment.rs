@@ -1,3 +1,4 @@
+#![allow(clippy::needless_range_loop, clippy::same_item_push)]
 //! A3M / A2M / FASTA multiple-sequence-alignment handling (port of `class Alignment`,
 //! hhalignment.cpp, HH-suite 3.3.0).
 //!

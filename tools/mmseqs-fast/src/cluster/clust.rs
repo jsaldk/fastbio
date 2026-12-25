@@ -383,9 +383,9 @@ pub fn seq_id_score(seq_id: f32) -> u16 {
     static LUT: std::sync::OnceLock<[u16; 1001]> = std::sync::OnceLock::new();
     let lut = LUT.get_or_init(|| {
         let mut t = [0u16; 1001];
-        for k in 0..1000usize {
+        for (k, slot) in t.iter_mut().enumerate().take(1000) {
             let s = format!("0.{k:03}");
-            t[k] = (s.parse::<f64>().unwrap() * 1000.0) as u16;
+            *slot = (s.parse::<f64>().unwrap() * 1000.0) as u16;
         }
         t[1000] = 1000;
         t

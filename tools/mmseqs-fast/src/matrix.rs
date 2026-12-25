@@ -37,9 +37,9 @@ fn build_aa2num(header: &[u8]) -> [u8; 256] {
     }
     let xi = base[b'X' as usize];
     let mut m = [xi; 256];
-    for letter in 0..255usize {
+    for (letter, slot) in m.iter_mut().enumerate().take(255) {
         let up = (letter as u8).to_ascii_uppercase();
-        m[letter] = match up {
+        *slot = match up {
             b'A' | b'T' | b'G' | b'C' | b'D' | b'E' | b'F' | b'H' | b'I' | b'K' | b'L' | b'M' | b'N'
             | b'P' | b'Q' | b'R' | b'S' | b'V' | b'W' | b'Y' | b'X' => base[up as usize],
             b'J' => base[b'L' as usize],
@@ -147,10 +147,10 @@ impl SubMatrix {
             }
             sum -= row[seq[i as usize] as usize] as i32;
             // C++: float d = sum; d /= -1.0 * (float)wlen;  (division promoted to double)
-            let mut d = ((sum as f32) as f64 / (-1.0 * wlen as f64)) as f32;
-            for a in 0..ALPH {
+            let mut d = ((sum as f32) as f64 / -(wlen as f64)) as f32;
+            for (a, &p) in self.p_back.iter().enumerate() {
                 // float += double * float: evaluated in double; upstream build contracts it to an FMA
-                d = self.p_back[a].mul_add(row[a] as f64, d as f64) as f32;
+                d = p.mul_add(row[a] as f64, d as f64) as f32;
             }
             out.push(scale * d);
         }

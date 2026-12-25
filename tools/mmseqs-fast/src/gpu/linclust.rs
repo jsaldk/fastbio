@@ -130,8 +130,8 @@ pub(crate) fn run_kmer_extract(
     let base = (red.size - 1) as u64;
     let pow_km1 = base.wrapping_pow((kp.kmer_size.saturating_sub(1)) as u32);
     let mut mul_top = [0u64; 32];
-    for c in 0..32 {
-        mul_top[c] = (c as u64).wrapping_mul(pow_km1);
+    for (c, mt) in mul_top.iter_mut().enumerate() {
+        *mt = (c as u64).wrapping_mul(pow_km1);
     }
 
     let d_raw = g.upload(&db.raw)?;
@@ -537,6 +537,7 @@ pub(crate) fn run_align_subset(
             }
         });
 
+        #[allow(clippy::type_complexity)]
         let gpu_out: Result<(Vec<SwEndOut>, Vec<SwEndOut>, Vec<f64>, Vec<bool>, Vec<i16>, Vec<i8>, usize, f64, f64, f64, f64), String> = (|| {
             let d_enc = g.upload(&enc_packed)?;
             let d_off = g.upload(&seq_off)?;
@@ -1161,6 +1162,7 @@ pub(crate) fn run_align_all(
             }
         });
 
+        #[allow(clippy::type_complexity)]
         let gpu_out: Result<(Vec<SwEndOut>, Vec<SwEndOut>, Vec<f64>, Vec<bool>, Vec<i16>, Vec<i8>, usize, f64, f64, f64, f64), String> = (|| {
             let d_enc = g.upload(&enc_packed)?;
             let d_off = g.upload(&seq_off)?;

@@ -1,3 +1,4 @@
+#![allow(clippy::needless_range_loop)]
 //! Substitution matrices and background frequencies (port of hhmatrices.{h,cpp}).
 //! Tables are transcribed verbatim from HH-suite 3.3.0 (GPL-3.0).
 

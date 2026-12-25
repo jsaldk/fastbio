@@ -377,8 +377,7 @@ impl CrfEngine {
         let end = (i + center + 1).min(len);
         for (ii, j) in (beg..end).zip(beg + center - i..) {
             let col = &counts[ii];
-            for a in 0..NAA {
-                let c = col[a];
+            for (a, &c) in col.iter().enumerate() {
                 let w = &self.ctx[(j * NAA + a) * size..(j * NAA + a + 1) * size];
                 for (s, &wk) in scores.iter_mut().zip(w) {
                     *s += wk * c;
@@ -387,7 +386,7 @@ impl CrfEngine {
         }
         let mut max = -f64::MAX;
         for (s, &b) in scores.iter_mut().zip(&self.bias) {
-            *s = b + *s;
+            *s += b;
             if *s > max {
                 max = *s;
             }
@@ -519,7 +518,7 @@ mod tests {
         assert_eq!(e.size, 4000);
         assert_eq!(e.wlen, 13);
         assert_eq!(e.bias[0], -10.777338);
-        assert_eq!(e.ctx[(0 * NAA + 0) * e.size], -1.873);
+        assert_eq!(e.ctx[0], -1.873);
         for k in 0..e.size {
             let s: f64 = e.pc[k * NAA..(k + 1) * NAA].iter().sum();
             assert!((s - 1.0).abs() < 1e-9);

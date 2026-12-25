@@ -376,7 +376,7 @@ fn backward(
 
 /// Port of `PosteriorDecoder::macAlgorithm` (local): maximise the summed posterior minus `mact`
 /// per aligned pair. Writes predecessor states into bits 0-2 of `cells`; returns (i2, j2).
-fn mac(p_mm: &[f32], cells: &mut [u8], lq: usize, lt: usize, mact: f32, s_prev: &mut Vec<f32>, s_curr: &mut Vec<f32>) -> (i32, i32) {
+fn mac(p_mm: &[f32], cells: &mut [u8], lq: usize, lt: usize, mact: f32, s_prev: &mut [f32], s_curr: &mut [f32]) -> (i32, i32) {
     let w = lt + 1;
     let set_state = |c: &mut u8, v: u8| *c = (*c & 0xF8) | v;
     for v in s_prev.iter_mut() {
@@ -621,10 +621,10 @@ pub fn premerge(
     }
 }
 
-/// First half of `HHblits::perform_realign`: select hits by the -e/-E/-p/-b/-B/-z/-Z/-realign_max
-/// rules and the memory limit, then MAC-realign them.
-pub fn realign_selected(par: &Parameters, q: &mut Hmm, list: &mut HitList, templates: &mut dyn RealignTemplates) {
-    let lmax_mem = lmaxmem(par, q.l);
+/// Select hit indices for MAC realignment using the -e/-E/-p/-b/-B/-z/-Z/-realign_max rules
+/// and the `-maxmem` limit.
+pub fn select_for_realign(par: &Parameters, q_l: usize, list: &HitList) -> Vec<usize> {
+    let lmax_mem = lmaxmem(par, q_l);
     let bz = par.big_b.max(par.big_z);
     let small_bz = par.b.max(par.z);
     let mut selected = Vec::new();
@@ -650,6 +650,13 @@ pub fn realign_selected(par: &Parameters, q: &mut Hmm, list: &mut HitList, templ
         selected.push(k);
         n_realignments += 1;
     }
+    selected
+}
+
+/// First half of `HHblits::perform_realign`: select hits by the -e/-E/-p/-b/-B/-z/-Z/-realign_max
+/// rules and the memory limit, then MAC-realign them.
+pub fn realign_selected(par: &Parameters, q: &mut Hmm, list: &mut HitList, templates: &mut dyn RealignTemplates) {
+    let selected = select_for_realign(par, q.l, list);
     let mut ws = PosteriorWorkspace::default();
     execute_computation(par, q, list, &selected, templates, &mut ws);
 }

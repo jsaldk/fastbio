@@ -113,7 +113,7 @@ impl FFindexDatabase {
         });
         let size = data.len as u64;
         for e in &entries {
-            if e.offset.checked_add(e.length).map_or(true, |end| end > size) {
+            if e.offset.checked_add(e.length).is_none_or(|end| end > size) {
                 panic!(
                     "{index_filename}: entry {} (offset {}, length {}) exceeds {data_filename} ({size} bytes)",
                     String::from_utf8_lossy(&idx[e.name_start..e.name_start + e.name_len as usize]),

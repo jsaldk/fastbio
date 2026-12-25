@@ -70,8 +70,8 @@ fn mutual_information(p: &Mat, size: usize) -> f64 {
     let mut back = [0f64; ALPH];
     for i in 0..size {
         let mut s = 0f64;
-        for j in 0..size {
-            s += p[i][j];
+        for &pv in &p[i][..size] {
+            s += pv;
         }
         back[i] = s;
     }
@@ -111,9 +111,7 @@ fn couple_bases(input: &Mat, size: usize, b1: usize, b2: usize) -> Mat {
             out[i][j] = temp[i + 1][j];
         }
     }
-    for j in 0..size {
-        out[size - 1][j] = 0.0;
-    }
+    out[size - 1][..size].fill(0.0);
     out
 }
 

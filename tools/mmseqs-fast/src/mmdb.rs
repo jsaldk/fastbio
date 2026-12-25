@@ -178,10 +178,10 @@ pub fn write_seq_db(path: &str, db: &SeqDb, file_of_entry: &[u32], sources: &[St
     let mut hw = DbWriter::create(&format!("{path}_h"), DBTYPE_GENERIC_DB)?;
     let mut lookup = String::new();
     use std::fmt::Write as _;
-    for i in 0..db.n() {
+    for (i, &foe) in file_of_entry.iter().enumerate().take(db.n()) {
         w.write_terminated(i as u32, db.raw_seq(i), b"\n\0")?;
         hw.write_terminated(i as u32, db.header_bytes(i), b"\n\0")?;
-        let _ = writeln!(lookup, "{}\t{}\t{}", i, db.id(i), file_of_entry[i]);
+        let _ = writeln!(lookup, "{}\t{}\t{}", i, db.id(i), foe);
     }
     w.close()?;
     hw.close()?;

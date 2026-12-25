@@ -50,7 +50,7 @@ pub struct AlnHit {
 }
 
 /// Alignment options that `Params` does not carry.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct AlignOpts {
     /// `--add-self-matches`.
     pub include_identity: bool,
@@ -58,12 +58,6 @@ pub struct AlignOpts {
     pub db_res_count: Option<u64>,
     /// Force the scalar reference kernel (testing).
     pub force_scalar: bool,
-}
-
-impl Default for AlignOpts {
-    fn default() -> Self {
-        AlignOpts { include_identity: false, db_res_count: None, force_scalar: false }
-    }
 }
 
 /// `Matcher::result_t` in full precision (before the text round trip).
@@ -138,7 +132,7 @@ pub(crate) fn compute_seq_id(mode: u8, ids: i32, qlen: i32, tlen: i32, aln_len: 
 pub(crate) fn estimate_seq_id(score: u16, ql: u32, tl: u32) -> f32 {
     let q = score as f32 / ql.max(tl) as f32;
     let e = (q as f64 * 0.1656 + 0.1141) as f32;
-    e.min(1.0).max(0.0)
+    e.clamp(0.0, 1.0)
 }
 
 /// `Matcher::computeAlnLength`.
@@ -153,9 +147,9 @@ pub(crate) fn fast_seq_id_f32(seq_id: f32) -> f32 {
     static LUT: OnceLock<[f32; 1001]> = OnceLock::new();
     let lut = LUT.get_or_init(|| {
         let mut t = [0f32; 1001];
-        for k in 0..1000usize {
+        for (k, slot) in t.iter_mut().enumerate().take(1000) {
             let s = format!("0.{k:03}");
-            t[k] = s.parse::<f64>().unwrap() as f32;
+            *slot = s.parse::<f64>().unwrap() as f32;
         }
         t[1000] = 1.0f32;
         t
@@ -609,8 +603,8 @@ pub fn align_subset_for_clust(
 
     if threads <= 1 {
         let mut mt = Matcher::new(&m, &ev, p, use_simd);
-        for i in 0..n {
-            out[i] = run_one(&mut mt, i);
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = run_one(&mut mt, i);
         }
         return out;
     }
@@ -667,13 +661,12 @@ pub fn align_subset_for_clust(
     let active_ref = &active;
     let t_secs: Vec<std::sync::Mutex<f64>> = (0..threads).map(|_| std::sync::Mutex::new(0.0)).collect();
     std::thread::scope(|s| {
-        for tid in 0..threads {
+        for t_slot in &t_secs {
             let next = &next;
             let out_ptr = &out_ptr;
             let m = &m;
             let ev = &ev;
             let run_one = &run_one;
-            let t_slot = &t_secs[tid];
             s.spawn(move || {
                 let ts = std::time::Instant::now();
                 let mut mt = Matcher::new(m, ev, p, use_simd);
@@ -685,8 +678,8 @@ pub fn align_subset_for_clust(
                         break;
                     }
                     let end = (start + chunk).min(na);
-                    for j in start..end {
-                        let i = active_ref[j].1 as usize;
+                    for &(_, i_u32) in &active_ref[start..end] {
+                        let i = i_u32 as usize;
                         let v = run_one(&mut mt, i);
                         // SAFETY: disjoint indices written once.
                         unsafe { *out_ptr.0.add(i) = v };
