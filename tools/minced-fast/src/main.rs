@@ -28,8 +28,8 @@ fn detect_single_contig_parallel(seq: &[u8], params: CrtParams, threads: usize) 
     }
 
     // Partition [0, valid_excl) into stride-aligned chunks, scan in parallel, merge in order.
-    let total_strides = (valid_excl + step - 1) / step;
-    let strides_per_thread = (total_strides + n_threads - 1) / n_threads;
+    let total_strides = valid_excl.div_ceil(step);
+    let strides_per_thread = total_strides.div_ceil(n_threads);
     let mut part_hits: Vec<Vec<u32>> = vec![Vec::new(); n_threads];
 
     std::thread::scope(|s| {
@@ -74,13 +74,13 @@ fn run_cpu_parallel(store: &FastaStore, params: CrtParams, threads: usize) -> Ve
 
     let n_threads = threads.max(1).min(n);
     if n_threads == 1 {
-        let mut scratch = Vec::new();
+        let mut scratch = simd::SeedScratch::default();
         return (0..n)
             .map(|idx| {
                 let m = &store.records[idx];
                 let seq = store.seq(idx);
                 let t0 = Instant::now();
-                let arrays = crt::detect_contig_cpu(seq, params, &mut scratch);
+                let arrays = crt::detect_contig_cpu_scratch(seq, params, &mut scratch);
                 let elapsed_ms = t0.elapsed().as_millis();
                 SeqCrisprResult {
                     seq_id: m.id.clone(),
@@ -109,7 +109,7 @@ fn run_cpu_parallel(store: &FastaStore, params: CrtParams, threads: usize) -> Ve
         for _ in 0..n_threads {
             let next_ref = &next_idx;
             s.spawn(move || {
-                let mut scratch = Vec::new();
+                let mut scratch = simd::SeedScratch::default();
                 loop {
                     let pos = next_ref.fetch_add(1, Ordering::Relaxed);
                     if pos >= n {
@@ -119,7 +119,7 @@ fn run_cpu_parallel(store: &FastaStore, params: CrtParams, threads: usize) -> Ve
                     let m = &store.records[idx];
                     let seq = store.seq(idx);
                     let t0 = Instant::now();
-                    let arrays = crt::detect_contig_cpu(seq, params, &mut scratch);
+                    let arrays = crt::detect_contig_cpu_scratch(seq, params, &mut scratch);
                     let elapsed_ms = t0.elapsed().as_millis();
                     let out = SeqCrisprResult {
                         seq_id: m.id.clone(),
@@ -191,12 +191,12 @@ fn run_gpu_hybrid(
 
         let mut ranges: Vec<(usize, usize)> = vec![(0, 0); batch_n];
         let mut cur = 0usize;
-        for c in 0..batch_n {
+        for (c, range_slot) in ranges.iter_mut().enumerate().take(batch_n) {
             let start = cur;
             while cur < sorted_hits.len() && sorted_hits[cur].0 as usize == c {
                 cur += 1;
             }
-            ranges[c] = (start, cur);
+            *range_slot = (start, cur);
         }
 
         let gpu_ms = t_batch.elapsed().as_millis();
@@ -204,11 +204,10 @@ fn run_gpu_hybrid(
 
         if n_threads == 1 {
             let mut pos_buf = Vec::new();
-            for c in 0..batch_n {
+            for (c, &(hs, he)) in ranges.iter().enumerate().take(batch_n) {
                 let idx = batch_start + c;
                 let m = &store.records[idx];
                 let seq = store.seq(idx);
-                let (hs, he) = ranges[c];
                 pos_buf.clear();
                 pos_buf.extend(sorted_hits[hs..he].iter().map(|&(_, p)| p));
                 let t0 = Instant::now();

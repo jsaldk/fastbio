@@ -1,6 +1,6 @@
 [package]
 name = "minced-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Clean-room pure-Rust + C11 AVX-512/AVX2 SIMD + optional dual CUDA 13/12 CRISPR array detector drop-in compatible with MinCED 0.4.2"
 license = "MIT"

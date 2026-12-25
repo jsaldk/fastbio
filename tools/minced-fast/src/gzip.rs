@@ -171,15 +171,11 @@ fn read_dynamic_tables(br: &mut BitReader<'_>) -> io::Result<(HuffTable, HuffTab
             }
             17 => {
                 let rep = br.read_bits(3)? as usize + 3;
-                for _ in 0..rep {
-                    lens.push(0);
-                }
+                lens.resize(lens.len() + rep, 0);
             }
             18 => {
                 let rep = br.read_bits(7)? as usize + 11;
-                for _ in 0..rep {
-                    lens.push(0);
-                }
+                lens.resize(lens.len() + rep, 0);
             }
             _ => {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid code length symbol"));

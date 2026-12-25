@@ -90,7 +90,7 @@ fn test_all_n_rejected() {
     seq.extend_from_slice(&rep);
     seq.extend_from_slice(&sp2);
     seq.extend_from_slice(&rep);
-    seq.extend_from_slice(&vec![b'T'; 100]);
+    seq.extend_from_slice(&[b'T'; 100]);
 
     let mut buf = Vec::new();
     let res = crt::detect_contig_cpu(&seq, default_params(), &mut buf);

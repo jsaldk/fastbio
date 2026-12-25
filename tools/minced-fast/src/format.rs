@@ -188,7 +188,7 @@ pub fn derive_spacers_path(base: &Path) -> PathBuf {
     let s = base.to_string_lossy();
     if let Some(dot) = s.rfind('.') {
         let slash = s.rfind('/');
-        if slash.map_or(true, |sl| dot > sl) {
+        if slash.is_none_or(|sl| dot > sl) {
             return PathBuf::from(format!("{}_spacers.fa", &s[..dot]));
         }
     }

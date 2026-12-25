@@ -37,8 +37,17 @@ pub fn active_simd_name() -> &'static str {
     }
 }
 
-/// Scan a stride-aligned subrange `[start_pos, end_pos_excl)` of `seq` using C11 SIMD.
-pub fn scan_contig_range(
+/// Reusable per-thread buffers for Phase 1 seed scanning.
+#[derive(Default)]
+pub struct SeedScratch {
+    pub seeds: Vec<u32>,
+    pub chunk_buf: Vec<u32>,
+}
+
+/// Scan a stride-aligned subrange `[start_pos, end_pos_excl)` of `seq` using C11 SIMD,
+/// reusing `chunk_buf` across calls to avoid per-contig heap allocations.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_contig_range_scratch(
     seq: &[u8],
     start_pos: usize,
     end_pos_excl: usize,
@@ -47,6 +56,7 @@ pub fn scan_contig_range(
     d_min: usize,
     d_max: usize,
     out: &mut Vec<u32>,
+    chunk_buf: &mut Vec<u32>,
 ) {
     out.clear();
     if seq.len() < d_min + k || step == 0 {
@@ -58,7 +68,9 @@ pub fn scan_contig_range(
     }
     const CHUNK_BASES: usize = 65536;
     let max_chunk_hits = CHUNK_BASES / step + 2;
-    let mut chunk_buf = vec![0u32; max_chunk_hits];
+    if chunk_buf.len() < max_chunk_hits {
+        chunk_buf.resize(max_chunk_hits, 0);
+    }
 
     let mut pos = start_pos;
     while pos < valid_excl {
@@ -85,6 +97,22 @@ pub fn scan_contig_range(
         let last_i = pos + ((end - 1 - pos) / step) * step;
         pos = last_i + step;
     }
+}
+
+/// Scan a stride-aligned subrange `[start_pos, end_pos_excl)` of `seq` using C11 SIMD.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_contig_range(
+    seq: &[u8],
+    start_pos: usize,
+    end_pos_excl: usize,
+    k: usize,
+    step: usize,
+    d_min: usize,
+    d_max: usize,
+    out: &mut Vec<u32>,
+) {
+    let mut chunk_buf = Vec::new();
+    scan_contig_range_scratch(seq, start_pos, end_pos_excl, k, step, d_min, d_max, out, &mut chunk_buf);
 }
 
 /// Scan entire contig sequence using C11 AVX-512/AVX2/scalar SIMD kernel, returning

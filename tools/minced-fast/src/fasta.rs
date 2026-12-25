@@ -85,8 +85,26 @@ pub fn read_fasta_store(path: &Path) -> io::Result<FastaStore> {
     Ok(parse_fasta_in_place(bytes))
 }
 
-/// Compact FASTA sequences in-place inside `buf` using libc SIMD `memchr` + single-pass copy,
-/// followed by parallelized uppercase normalization when large.
+/// Copy and uppercase ASCII lowercase letters in-place inside `buf`.
+/// Handles overlapping `dst <= src` ranges in a single forward L1-hot pass.
+#[inline]
+fn compact_and_upper(buf: &mut [u8], src: usize, dst: usize, len: usize) {
+    if dst == src {
+        for b in &mut buf[src..src + len] {
+            b.make_ascii_uppercase();
+        }
+    } else {
+        // SAFETY: `dst < src` always during compaction, so forward copy is overlap-safe.
+        let mut i = 0usize;
+        while i < len {
+            buf[dst + i] = buf[src + i].to_ascii_uppercase();
+            i += 1;
+        }
+    }
+}
+
+/// Compact FASTA sequences in-place inside `buf` using libc SIMD `memchr` with fused
+/// single-pass copy + uppercase normalization (eliminating a second full-buffer sweep).
 pub fn parse_fasta_in_place(mut buf: Vec<u8>) -> FastaStore {
     let n = buf.len();
     let mut records: Vec<FastaMeta> = Vec::new();
@@ -129,9 +147,7 @@ pub fn parse_fasta_in_place(mut buf: Vec<u8>) -> FastaStore {
             cur_start = write_pos;
         } else if cur_id.is_some() {
             let len = eff_end - line_start;
-            if write_pos != line_start {
-                buf.copy_within(line_start..eff_end, write_pos);
-            }
+            compact_and_upper(&mut buf, line_start, write_pos, len);
             write_pos += len;
         }
     }
@@ -145,14 +161,6 @@ pub fn parse_fasta_in_place(mut buf: Vec<u8>) -> FastaStore {
     }
 
     buf.truncate(write_pos);
-
-    // Strip any rare internal whitespace if present, and uppercase in a tight loop.
-    // Checking quickly in 1 pass: uppercase a..z in-place (auto-vectorized by LLVM).
-    for b in &mut buf {
-        if *b >= b'a' && *b <= b'z' {
-            *b -= 32;
-        }
-    }
 
     FastaStore { buf, records }
 }

@@ -2,7 +2,7 @@ use std::env;
 use std::path::PathBuf;
 
 pub const VERSION: &str = "0.4.2";
-pub const FAST_VERSION: &str = "0.1.0";
+pub const FAST_VERSION: &str = "0.2.0";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceMode {

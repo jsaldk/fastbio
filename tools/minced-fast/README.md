@@ -37,6 +37,23 @@ Metagenome 111.3Mbp   GPU opt-in (NVIDIA L40, CU13 / CU12)   9.7x     7.016s -> 
 
 *CPU benchmarks run on AMD EPYC 7452 (`--device cpu`, default). GPU wall times include one-shot CUDA driver context initialization (~350 ms). For typical single-genome and metagenome runs, default multi-threaded CPU SIMD mode is fastest and uses 0 MiB VRAM.*
 
+## v0.2.0 Optimizations (Before -> After vs v0.1.0)
+
+`v0.2.0` upgrades the direct-sequence AVX2 and AVX-512BW k-mer scanners to full exact `k`-byte SIMD comparisons with balanced reduction trees (unaligned loads only, zero survivor branch loops, zero scalar `kmer_eq` calls on false positives), fuses FASTA in-place compaction with uppercase normalization in a single L1-hot pass, hoists per-thread SIMD chunk scratch buffers across contigs, and specializes `k == 8` exact comparisons in Phase 2 using unaligned `u64` loads.
+
+Measured head-to-head (interleaved 5-run min / median, synthetic bacterial genomes with planted CRISPR arrays; 4 arrays in 3.0 Mbp single genome, 50 arrays across 100 contigs in 111.4 Mbp metagenome):
+
+```text
+Dataset               Mode                        Speedup (min / med)  Time min (v0.1.0 -> v0.2.0)  Time med (v0.1.0 -> v0.2.0)  RSS (v0.1.0 -> v0.2.0)       Parity
+--------------------  --------------------------  -------------------  ---------------------------  ---------------------------  ---------------------------  ----------------
+Single genome 3.0Mbp  CPU 1t  (default, AVX2)     1.30x / 1.29x        0.0131s -> 0.0101s           0.0143s -> 0.0111s             4.0 MiB ->   4.0 MiB       100% byte-exact
+Single genome 3.0Mbp  CPU 8t  (default, AVX2)     1.09x / 1.12x        0.0100s -> 0.0092s           0.0108s -> 0.0096s             4.0 MiB ->   4.0 MiB       100% byte-exact
+Single genome 3.0Mbp  CPU 16t (default, AVX2)     1.17x / 1.21x        0.0114s -> 0.0098s           0.0120s -> 0.0099s             4.0 MiB ->   4.0 MiB       100% byte-exact
+Metagenome 111.4Mbp   CPU 1t  (default, AVX2)     1.43x / 1.53x        0.3708s -> 0.2597s           0.4082s -> 0.2668s           107.0 MiB -> 107.0 MiB       100% byte-exact
+Metagenome 111.4Mbp   CPU 8t  (default, AVX2)     1.22x / 1.21x        0.1918s -> 0.1573s           0.1990s -> 0.1643s           107.0 MiB -> 107.0 MiB       100% byte-exact
+Metagenome 111.4Mbp   CPU 16t (default, AVX2)     1.16x / 1.17x        0.1751s -> 0.1509s           0.1788s -> 0.1527s           107.0 MiB -> 107.0 MiB       100% byte-exact
+```
+
 ## Determinism & Parity Verification
 
 Verified 100% byte-for-byte identical `.txt` (excluding the timing footer line), `.gff`, `-gffFull`, and `_spacers.fa` outputs across:

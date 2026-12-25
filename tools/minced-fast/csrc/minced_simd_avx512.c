@@ -9,6 +9,11 @@ static const uint8_t IS_BAD_BASE[256] = {
 };
 
 static inline int is_valid_kmer(const uint8_t *p, uint32_t k) {
+    if (k == 8u) {
+        uint8_t bad = IS_BAD_BASE[p[0]] | IS_BAD_BASE[p[1]] | IS_BAD_BASE[p[2]] | IS_BAD_BASE[p[3]]
+                    | IS_BAD_BASE[p[4]] | IS_BAD_BASE[p[5]] | IS_BAD_BASE[p[6]] | IS_BAD_BASE[p[7]];
+        return bad == 0;
+    }
     uint8_t bad = 0;
     for (uint32_t t = 0; t < k; t++) {
         bad |= IS_BAD_BASE[p[t]];
@@ -26,10 +31,34 @@ static inline int kmer_eq(const uint8_t *a, const uint8_t *b, uint32_t k) {
     return memcmp(a, b, k) == 0;
 }
 
+static inline __mmask64 match_exact_k_avx512(
+    const uint8_t *w, const __m512i *vp, uint32_t k, __mmask64 init_mask
+) {
+    __mmask64 m = _mm512_mask_cmpeq_epi8_mask(init_mask, _mm512_loadu_si512((const void *)w), vp[0]);
+    for (uint32_t t = 1; t < k; t++) {
+        m = _mm512_mask_cmpeq_epi8_mask(m, _mm512_loadu_si512((const void *)(w + t)), vp[t]);
+    }
+    return m;
+}
+
+static inline __mmask64 match_exact_8_avx512(
+    const uint8_t *w, const __m512i *vp, __mmask64 init_mask
+) {
+    __mmask64 m = _mm512_mask_cmpeq_epi8_mask(init_mask, _mm512_loadu_si512((const void *)(w + 0)), vp[0]);
+    m = _mm512_mask_cmpeq_epi8_mask(m, _mm512_loadu_si512((const void *)(w + 1)), vp[1]);
+    m = _mm512_mask_cmpeq_epi8_mask(m, _mm512_loadu_si512((const void *)(w + 2)), vp[2]);
+    m = _mm512_mask_cmpeq_epi8_mask(m, _mm512_loadu_si512((const void *)(w + 3)), vp[3]);
+    m = _mm512_mask_cmpeq_epi8_mask(m, _mm512_loadu_si512((const void *)(w + 4)), vp[4]);
+    m = _mm512_mask_cmpeq_epi8_mask(m, _mm512_loadu_si512((const void *)(w + 5)), vp[5]);
+    m = _mm512_mask_cmpeq_epi8_mask(m, _mm512_loadu_si512((const void *)(w + 6)), vp[6]);
+    m = _mm512_mask_cmpeq_epi8_mask(m, _mm512_loadu_si512((const void *)(w + 7)), vp[7]);
+    return m;
+}
+
 /*
- * Direct-sequence AVX-512BW lag-window k-mer repeat-pair scanner:
- * Scans up to 64 lag positions in a SINGLE vector mask operation (default 49-bp window
- * finishes in ONE single iteration per stride position!).
+ * Direct-sequence AVX-512BW exact k-mer repeat-pair scanner:
+ * Scans up to 64 lag positions using a single chained mask register (unaligned loads only),
+ * eliminating false-positive survivor loops and scalar kmer_eq calls.
  */
 size_t minced_simd_scan_chunk_avx512(
     const uint8_t *seq,
@@ -56,39 +85,28 @@ size_t minced_simd_scan_chunk_avx512(
         : 0u;
     const size_t vec_excl = (end_pos_excl < safe_vec_end) ? end_pos_excl : safe_vec_end;
 
-    const uint32_t o1 = 2u;
-    const uint32_t o2 = k - 3u;
-    const uint32_t o3 = k - 1u;
     size_t out_n = 0;
-
     size_t i = start_pos;
+
     if (win_len <= 64u) {
         const __mmask64 win_mask = (win_len == 64u) ? ~0ULL : ((1ULL << win_len) - 1ULL);
         for (; i < vec_excl; i += (size_t)step) {
             const uint8_t *p = seq + i;
             if (!is_valid_kmer(p, k)) continue;
 
-            __m512i v0 = _mm512_set1_epi8((char)p[0]);
-            __m512i v1 = _mm512_set1_epi8((char)p[o1]);
-            __m512i v2 = _mm512_set1_epi8((char)p[o2]);
-            __m512i v3 = _mm512_set1_epi8((char)p[o3]);
+            __m512i vp[9];
+            for (uint32_t t = 0; t < k; t++) {
+                vp[t] = _mm512_set1_epi8((char)p[t]);
+            }
 
             const uint8_t *w = p + (size_t)d_min;
-            __mmask64 m = _mm512_mask_cmpeq_epi8_mask(win_mask, _mm512_loadu_si512((const void *)w), v0);
-            m = _mm512_mask_cmpeq_epi8_mask(m, _mm512_loadu_si512((const void *)(w + o1)), v1);
-            m = _mm512_mask_cmpeq_epi8_mask(m, _mm512_loadu_si512((const void *)(w + o2)), v2);
-            m = _mm512_mask_cmpeq_epi8_mask(m, _mm512_loadu_si512((const void *)(w + o3)), v3);
-
-            uint64_t bits = (uint64_t)m;
-            while (bits != 0ULL) {
-                int tz = __builtin_ctzll(bits);
-                if (kmer_eq(p, w + (size_t)tz, k)) {
-                    if (out_n < out_cap) {
-                        out_pos[out_n++] = (uint32_t)i;
-                    }
-                    break;
+            __mmask64 m = (k == 8u)
+                ? match_exact_8_avx512(w, vp, win_mask)
+                : match_exact_k_avx512(w, vp, k, win_mask);
+            if (__builtin_expect((uint64_t)m != 0ULL, 0)) {
+                if (out_n < out_cap) {
+                    out_pos[out_n++] = (uint32_t)i;
                 }
-                bits &= bits - 1ULL;
             }
         }
     } else {
@@ -97,44 +115,28 @@ size_t minced_simd_scan_chunk_avx512(
             const uint8_t *p = seq + i;
             if (!is_valid_kmer(p, k)) continue;
 
-            __m512i v0 = _mm512_set1_epi8((char)p[0]);
-            __m512i v1 = _mm512_set1_epi8((char)p[o1]);
-            __m512i v2 = _mm512_set1_epi8((char)p[o2]);
-            __m512i v3 = _mm512_set1_epi8((char)p[o3]);
+            __m512i vp[9];
+            for (uint32_t t = 0; t < k; t++) {
+                vp[t] = _mm512_set1_epi8((char)p[t]);
+            }
 
             const uint8_t *base = p + (size_t)d_min;
             int found = 0;
             for (size_t off = 0; off < last_off; off += 64u) {
-                const uint8_t *w = base + off;
-                __mmask64 m = _mm512_cmpeq_epi8_mask(_mm512_loadu_si512((const void *)w), v0);
-                m = _mm512_mask_cmpeq_epi8_mask(m, _mm512_loadu_si512((const void *)(w + o1)), v1);
-                m = _mm512_mask_cmpeq_epi8_mask(m, _mm512_loadu_si512((const void *)(w + o2)), v2);
-                m = _mm512_mask_cmpeq_epi8_mask(m, _mm512_loadu_si512((const void *)(w + o3)), v3);
-                uint64_t bits = (uint64_t)m;
-                while (bits != 0ULL) {
-                    int tz = __builtin_ctzll(bits);
-                    if (kmer_eq(p, w + (size_t)tz, k)) {
-                        found = 1;
-                        break;
-                    }
-                    bits &= bits - 1ULL;
+                __mmask64 m = (k == 8u)
+                    ? match_exact_8_avx512(base + off, vp, ~0ULL)
+                    : match_exact_k_avx512(base + off, vp, k, ~0ULL);
+                if (__builtin_expect((uint64_t)m != 0ULL, 0)) {
+                    found = 1;
+                    break;
                 }
-                if (found) break;
             }
             if (!found) {
-                const uint8_t *w = base + last_off;
-                __mmask64 m = _mm512_cmpeq_epi8_mask(_mm512_loadu_si512((const void *)w), v0);
-                m = _mm512_mask_cmpeq_epi8_mask(m, _mm512_loadu_si512((const void *)(w + o1)), v1);
-                m = _mm512_mask_cmpeq_epi8_mask(m, _mm512_loadu_si512((const void *)(w + o2)), v2);
-                m = _mm512_mask_cmpeq_epi8_mask(m, _mm512_loadu_si512((const void *)(w + o3)), v3);
-                uint64_t bits = (uint64_t)m;
-                while (bits != 0ULL) {
-                    int tz = __builtin_ctzll(bits);
-                    if (kmer_eq(p, w + (size_t)tz, k)) {
-                        found = 1;
-                        break;
-                    }
-                    bits &= bits - 1ULL;
+                __mmask64 m = (k == 8u)
+                    ? match_exact_8_avx512(base + last_off, vp, ~0ULL)
+                    : match_exact_k_avx512(base + last_off, vp, k, ~0ULL);
+                if (__builtin_expect((uint64_t)m != 0ULL, 0)) {
+                    found = 1;
                 }
             }
             if (found && out_n < out_cap) {

@@ -175,6 +175,7 @@ impl CudaBackend {
         Err(last_err)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn scan_batch(
         &self,
         flat_seq: &[u8],
@@ -185,7 +186,7 @@ impl CudaBackend {
         d_min: usize,
         d_max: usize,
     ) -> Result<Vec<(u32, u32)>, String> {
-        let mut cap: usize = (flat_seq.len() / 256).max(65536).min(16_000_000);
+        let mut cap: usize = (flat_seq.len() / 256).clamp(65536, 16_000_000);
         loop {
             let mut out_cids = vec![0u32; cap];
             let mut out_pos = vec![0u32; cap];

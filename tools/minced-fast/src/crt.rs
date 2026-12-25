@@ -112,12 +112,11 @@ pub fn levenshtein_distance(a: &[u8], b: &[u8]) -> usize {
     if n < 256 {
         let mut prev = [0u16; 256];
         let mut curr = [0u16; 256];
-        for j in 0..=n {
-            prev[j] = j as u16;
+        for (j, slot) in prev.iter_mut().enumerate().take(n + 1) {
+            *slot = j as u16;
         }
-        for i in 0..m {
+        for (i, &ca) in a.iter().enumerate().take(m) {
             curr[0] = (i + 1) as u16;
-            let ca = a[i];
             for j in 0..n {
                 let cost = u16::from(ca != b[j]);
                 let del = prev[j + 1] + 1;
@@ -131,9 +130,8 @@ pub fn levenshtein_distance(a: &[u8], b: &[u8]) -> usize {
     } else {
         let mut prev: Vec<usize> = (0..=n).collect();
         let mut curr = vec![0usize; n + 1];
-        for i in 0..m {
+        for (i, &ca) in a.iter().enumerate().take(m) {
             curr[0] = i + 1;
-            let ca = a[i];
             for j in 0..n {
                 let cost = usize::from(ca != b[j]);
                 let del = prev[j + 1] + 1;
@@ -292,6 +290,12 @@ fn extend_and_trim_edges(seq: &[u8], positions: &mut Vec<usize>, repeat_len: &mu
     }
 }
 
+#[inline(always)]
+fn read_u64_unaligned(seq: &[u8], pos: usize) -> u64 {
+    let bytes: [u8; 8] = seq[pos..pos + 8].try_into().unwrap();
+    u64::from_ne_bytes(bytes)
+}
+
 /// Find exact k-mer match to `pat` in `seq[win_s..=win_e]`, closest to `preferred`.
 #[inline]
 fn find_exact_kmer(
@@ -304,6 +308,22 @@ fn find_exact_kmer(
     let k = pat.len();
     let mut best_pos: Option<usize> = None;
     let mut best_dist = usize::MAX;
+    if k == 8 {
+        let pat_u64 = u64::from_ne_bytes(pat.try_into().unwrap());
+        for pos in win_s..=win_e {
+            if read_u64_unaligned(seq, pos) == pat_u64 {
+                let dist = pos.abs_diff(preferred);
+                if dist < best_dist {
+                    best_dist = dist;
+                    best_pos = Some(pos);
+                    if dist == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        return best_pos;
+    }
     for pos in win_s..=win_e {
         if &seq[pos..pos + k] == pat {
             let dist = pos.abs_diff(preferred);
@@ -649,11 +669,21 @@ pub fn detect_from_seeds(
             break;
         }
         let pat = &seq[i..i + k];
+        let pat_u64 = if k == 8 {
+            u64::from_ne_bytes(pat.try_into().unwrap())
+        } else {
+            0
+        };
         let j_end = (i + d_max).min(n - k);
 
         let mut accepted = false;
         for j in (i + d_min)..=j_end {
-            if &seq[j..j + k] != pat {
+            let eq = if k == 8 {
+                read_u64_unaligned(seq, j) == pat_u64
+            } else {
+                &seq[j..j + k] == pat
+            };
+            if !eq {
                 continue;
             }
             positions.clear();
@@ -733,6 +763,26 @@ pub fn detect_from_seeds(
     }
 
     arrays
+}
+
+/// Full CPU detection for a single contig reusing both seed and chunk scratch buffers.
+pub fn detect_contig_cpu_scratch(
+    seq: &[u8],
+    params: CrtParams,
+    scratch: &mut simd::SeedScratch,
+) -> Vec<CrisprArray> {
+    simd::scan_contig_range_scratch(
+        seq,
+        0,
+        seq.len(),
+        params.search_wl,
+        params.step(),
+        params.d_min(),
+        params.d_max(),
+        &mut scratch.seeds,
+        &mut scratch.chunk_buf,
+    );
+    detect_from_seeds(seq, &scratch.seeds, params)
 }
 
 /// Full CPU detection for a single contig (Phase 1 SIMD + Phase 2 deterministic verification).

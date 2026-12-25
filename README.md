@@ -927,9 +927,9 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>10-way CPU=CU13=CU12 byte-exact</sub></td>
     </tr>
     <tr>
-      <td rowspan="2"><b><a href="tools/minced-fast/README.md">minced-fast</a></b><br><sub>MinCED 0.4.2 (CRISPR array finder, zero JVM) · <a href="https://github.com/ctSkennerton/minced">Code</a> · <a href="https://doi.org/10.1186/1471-2105-8-209">Paper</a></sub></td>
+      <td rowspan="2"><b><a href="tools/minced-fast/README.md">minced-fast</a></b><br><sub>MinCED 0.4.2 (v0.2.0) · <a href="https://github.com/ctSkennerton/minced">Code</a> · <a href="https://doi.org/10.1186/1471-2105-8-209">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-19-9-38-5x.svg" alt="19.9-38.5x"><br><sub>38.5× 111.3 Mbp metagenome (16t) · 22.1× 2.9 Mbp genome (zero JVM, default CPU)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-19-9-38-5x.svg" alt="19.9-38.5x"><br><sub>38.5× 111M (+1.53× 1t / +1.17× 16t v0.2) · 22.1× 2.9M</sub></td>
       <td><sub>7.02s → <b>0.18s</b> (111M 16t) · 0.62s → <b>0.028s</b> (2.9M)</sub></td>
       <td><sub>1.41G → <b>108M</b> RAM (−13×, 0 VRAM)</sub></td>
       <td><sub>100% byte-exact vs Java MinCED (7 genomes + 111M)</sub></td>
