@@ -425,10 +425,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     </tr>
     <tr>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-4-2x-geomean.svg" alt="4.2x geomean"><br><sub>5–19.1× at c90/95 (32t) · 12.4× geomean vs 1t</sub></td>
-      <td><sub>26.3s → <b>1.82s</b> (sp100k c90, 32t)</sub></td>
-      <td><sub>0 VRAM (AVX-512 / AVX2)</sub></td>
-      <td><sub>Byte-identical .fa &amp; .clstr (all 4 tools)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-4-2x-geomean.svg" alt="4.2x geomean"><br><sub>15.0× <code>p20k_c90</code> · 9.7× <code>d20k_c95</code> (1.27× v0.1) · v0.2.0</sub></td>
+      <td><sub>3.46s → <b>0.23s</b> (<code>p20k</code>) · 7.06s → <b>0.73s</b> (<code>d20k</code>)</sub></td>
+      <td><sub>385M → <b>247M</b> (<code>c90</code>) · 191M → <b>83M</b> (0 VRAM)</sub></td>
+      <td><sub>5/5 byte-identical vs stock <code>-T 1</code></sub></td>
     </tr>
     <tr>
       <td rowspan="2"><b><a href="tools/clustalo-fast/README.md">clustalo-fast</a></b><br><sub>Clustal Omega v1.2.4 · <a href="http://www.clustal.org/omega/">Code</a> · <a href="https://doi.org/10.1038/msb.2011.75">Paper</a></sub></td>
@@ -703,10 +703,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><b><a href="tools/vsearch-fast/README.md">vsearch-fast</a></b><br><sub>VSEARCH 2.21.1 · <a href="https://github.com/torognes/vsearch">Code</a> · <a href="https://doi.org/10.7717/peerj.2584">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-6-0-62-8x.svg" alt="6.0-62.8x"><br><sub>62.8× <code>search_exact</code> (1t) · 38.5× <code>fastx_uniques</code> · 18.5× <code>fastq_filter</code> (16t)</sub></td>
-      <td><sub>6.16s → <b>0.16s</b> (<code>uniques</code>) · 5.14s → <b>0.08s</b> (<code>exact</code> 1t)</sub></td>
-      <td><sub>17–197M RAM (zero <code>libz</code>/<code>libstdc++</code>, 0 VRAM)</sub></td>
-      <td><sub>22/22 byte-exact · <code>max_qdiff=0</code> · 1t=16t</sub></td>
+      <td><img height="20" src="assets/badges/cpu-6-0-62-8x.svg" alt="6.0-62.8x"><br><sub>5.84× <code>usearch_global</code> · 2.24× <code>cluster_size</code> (2.51× v0.1) · v0.2.0</sub></td>
+      <td><sub>15.6s → <b>9.09s</b> (1t) · 2.97s → <b>1.32s</b> (16t)</sub></td>
+      <td><sub>34–154M RAM (zero <code>libz</code>, 0 VRAM)</sub></td>
+      <td><sub>8/8 SHA-256 bit-exact vs v0.1.0 (1t=16t)</sub></td>
     </tr>
     <tr>
       <td><b><a href="tools/glimmer3-fast/README.md">glimmer3-fast</a></b><br><sub>Glimmer 3.02 (5 tools) · <a href="https://ccb.jhu.edu/software/glimmer/">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btm009">Paper</a></sub></td>

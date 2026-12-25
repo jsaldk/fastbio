@@ -43,7 +43,7 @@ fn write_file(path: &str, data: &[u8]) -> Result<(), String> {
 }
 
 /// Representatives' raw records in input order. `reps`: db indices.
-pub fn write_reps(db: &Db, reps: &mut Vec<usize>, path: &str) -> Result<(), String> {
+pub fn write_reps(db: &Db, reps: &mut [usize], path: &str) -> Result<(), String> {
     reps.sort_unstable();
     let mut out = Vec::with_capacity(reps.iter().map(|&i| db.recs[i].raw.1 as usize).sum());
     for &i in reps.iter() {
@@ -86,8 +86,8 @@ pub fn write_clstr_1d(db: &Db, st: &[SeqState], nclusters: usize, f: &Fmt, out_p
     let n = st.len();
     if backup {
         let mut out = Vec::new();
-        for i in 0..n {
-            print_info(&mut out, f, st[i].cid as i64, db.len(i), db.ident(i), &st[i]);
+        for (i, s) in st.iter().enumerate().take(n) {
+            print_info(&mut out, f, s.cid as i64, db.len(i), db.ident(i), s);
         }
         write_file(&format!("{}.bak.clstr", out_path), &out)?;
     }

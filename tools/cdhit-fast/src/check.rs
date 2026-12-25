@@ -385,24 +385,127 @@ impl Worker {
             }
             let rest = aan_no - j0 as i32 + 1;
             let can_add = rest >= min;
+            if !can_add && seen.is_empty() {
+                break;
+            }
             table.chain(h, |seg| {
-                npost += (seg.len() / 2) as u64;
-                for pr in seg.chunks_exact(2) {
-                    let r = pr[0];
-                    if r >= limit {
-                        return false;
-                    }
-                    let rc = pr[1];
-                    let c = if rc < qc { rc } else { qc };
-                    let a = unsafe { acc.get_unchecked_mut(r as usize) };
-                    if *a == 0 {
-                        if !can_add {
-                            continue;
-                        }
-                        seen.push((r, j0));
-                    }
-                    *a += c;
+                let n = seg.len() / 2;
+                if n == 0 {
+                    return true;
                 }
+                let first_r = unsafe { *seg.get_unchecked(0) };
+                if first_r >= limit {
+                    return false;
+                }
+                let last_r = unsafe { *seg.get_unchecked(2 * (n - 1)) };
+                let full = last_r < limit;
+                let mut cnt = 0u64;
+                if can_add {
+                    if qc == 1 {
+                        if full {
+                            for idx in 0..n {
+                                let r = unsafe { *seg.get_unchecked(2 * idx) };
+                                let a = unsafe { acc.get_unchecked_mut(r as usize) };
+                                if *a == 0 {
+                                    seen.push((r, j0));
+                                }
+                                *a += 1;
+                            }
+                            cnt = n as u64;
+                        } else {
+                            for idx in 0..n {
+                                let r = unsafe { *seg.get_unchecked(2 * idx) };
+                                if r >= limit {
+                                    npost += cnt;
+                                    return false;
+                                }
+                                cnt += 1;
+                                let a = unsafe { acc.get_unchecked_mut(r as usize) };
+                                if *a == 0 {
+                                    seen.push((r, j0));
+                                }
+                                *a += 1;
+                            }
+                        }
+                    } else if full {
+                        for idx in 0..n {
+                            let r = unsafe { *seg.get_unchecked(2 * idx) };
+                            let rc = unsafe { *seg.get_unchecked(2 * idx + 1) };
+                            let c = if rc < qc { rc } else { qc };
+                            let a = unsafe { acc.get_unchecked_mut(r as usize) };
+                            if *a == 0 {
+                                seen.push((r, j0));
+                            }
+                            *a += c;
+                        }
+                        cnt = n as u64;
+                    } else {
+                        for idx in 0..n {
+                            let r = unsafe { *seg.get_unchecked(2 * idx) };
+                            if r >= limit {
+                                npost += cnt;
+                                return false;
+                            }
+                            cnt += 1;
+                            let rc = unsafe { *seg.get_unchecked(2 * idx + 1) };
+                            let c = if rc < qc { rc } else { qc };
+                            let a = unsafe { acc.get_unchecked_mut(r as usize) };
+                            if *a == 0 {
+                                seen.push((r, j0));
+                            }
+                            *a += c;
+                        }
+                    }
+                } else if qc == 1 {
+                    if full {
+                        for idx in 0..n {
+                            let r = unsafe { *seg.get_unchecked(2 * idx) };
+                            let a = unsafe { acc.get_unchecked_mut(r as usize) };
+                            if *a != 0 {
+                                *a += 1;
+                            }
+                        }
+                        cnt = n as u64;
+                    } else {
+                        for idx in 0..n {
+                            let r = unsafe { *seg.get_unchecked(2 * idx) };
+                            if r >= limit {
+                                npost += cnt;
+                                return false;
+                            }
+                            cnt += 1;
+                            let a = unsafe { acc.get_unchecked_mut(r as usize) };
+                            if *a != 0 {
+                                *a += 1;
+                            }
+                        }
+                    }
+                } else if full {
+                    for idx in 0..n {
+                        let r = unsafe { *seg.get_unchecked(2 * idx) };
+                        let a = unsafe { acc.get_unchecked_mut(r as usize) };
+                        if *a != 0 {
+                            let rc = unsafe { *seg.get_unchecked(2 * idx + 1) };
+                            *a += if rc < qc { rc } else { qc };
+                        }
+                    }
+                    cnt = n as u64;
+                } else {
+                    for idx in 0..n {
+                        let r = unsafe { *seg.get_unchecked(2 * idx) };
+                        if r >= limit {
+                            npost += cnt;
+                            return false;
+                        }
+                        cnt += 1;
+                        let a = unsafe { acc.get_unchecked_mut(r as usize) };
+                        if *a != 0 {
+                            let rc = unsafe { *seg.get_unchecked(2 * idx + 1) };
+                            *a += if rc < qc { rc } else { qc };
+                        }
+                    }
+                }
+                npost += cnt;
                 true
             });
         }
@@ -567,7 +670,7 @@ pub fn better_g1_est(h: &Hit, cur: &Option<Hit>) -> bool {
 /// always smaller than any representative of the current table).
 #[inline]
 pub fn est_ok(ident: f32, ident0: f32) -> bool {
-    !(ident < ident0) && !(((ident - ident0) as f64).abs() < 1e-9)
+    ident >= ident0 && ((ident - ident0) as f64).abs() >= 1e-9
 }
 
 pub struct Query<'a> {
@@ -611,7 +714,7 @@ where
                 res.a = Some(h);
                 break;
             }
-            let ok = if ctx.est { est_ok(ident, q.ident0) } else { !(ident <= q.ident0) };
+            let ok = if ctx.est { est_ok(ident, q.ident0) } else { ident > q.ident0 };
             if !ok {
                 continue;
             }

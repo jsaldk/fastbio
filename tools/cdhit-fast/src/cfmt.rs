@@ -35,7 +35,7 @@ pub fn c_atoll(s: &str) -> i64 {
 /// printf("%.2f", v) appended to `out`.
 pub fn push_f2(out: &mut Vec<u8>, v: f64) {
     let mut buf = [0u8; 64];
-    let n = unsafe { snprintf(buf.as_mut_ptr() as *mut c_char, buf.len(), b"%.2f\0".as_ptr() as *const c_char, v) };
+    let n = unsafe { snprintf(buf.as_mut_ptr() as *mut c_char, buf.len(), c"%.2f".as_ptr() as *const c_char, v) };
     out.extend_from_slice(&buf[..n as usize]);
 }
 

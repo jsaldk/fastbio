@@ -78,8 +78,8 @@ impl DenseTable {
     pub fn remap(&mut self, remap: &[u32]) {
         let st = self.stride;
         let mut w = 0usize;
-        for l in 0..self.n {
-            if remap[l] != u32::MAX {
+        for (l, &r) in remap.iter().enumerate().take(self.n) {
+            if r != u32::MAX {
                 if w != l {
                     self.rows.copy_within(l * st..(l + 1) * st, w * st);
                 }

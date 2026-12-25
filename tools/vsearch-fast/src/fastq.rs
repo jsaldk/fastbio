@@ -49,11 +49,8 @@ fn eval_filter_read(
     if is_fastq && end > start {
         if let Some(tq) = opts.fastq_truncqual {
             let min_ascii = (tq + opts.fastq_ascii).clamp(0, 255) as u8;
-            for i in start..end {
-                if qual[i] <= min_ascii {
-                    end = i;
-                    break;
-                }
+            if let Some(pos) = qual[start..end].iter().position(|&q| q <= min_ascii) {
+                end = start + pos;
             }
         }
     }
@@ -287,7 +284,7 @@ pub fn run_fastq_filter(path: &str, allow_fasta: bool, opts: &Options) -> Result
                         )
                     });
 
-                    let both_pass = f_ok && res_r.map_or(true, |x| x.0);
+                    let both_pass = f_ok && res_r.is_none_or(|x| x.0);
                     let ord = pass_ordinals.as_ref().map_or(idx + 1, |v| v[idx]);
                     let s_slice = &seq[s..e];
                     let q_slice = if is_fastq { &qual[s..e] } else { &[] };
@@ -501,7 +498,7 @@ pub fn run_fastq_filter(path: &str, allow_fasta: bool, opts: &Options) -> Result
         batch_base = batch_end;
     }
 
-    for w in [
+    for writer in [
         &mut w_fa,
         &mut w_fq,
         &mut w_fa_d,
@@ -510,10 +507,11 @@ pub fn run_fastq_filter(path: &str, allow_fasta: bool, opts: &Options) -> Result
         &mut w_fq_r,
         &mut w_fa_dr,
         &mut w_fq_dr,
-    ] {
-        if let Some(ref mut writer) = w {
-            writer.flush().map_err(|e| format!("Flush error: {}", e))?;
-        }
+    ]
+    .into_iter()
+    .flatten()
+    {
+        writer.flush().map_err(|e| format!("Flush error: {}", e))?;
     }
 
     Ok(())
@@ -611,17 +609,11 @@ pub fn run_fastq_mergepairs(fwd_path: &str, opts: &Options) -> Result<(), String
 
                     if let Some(tq) = opts.fastq_truncqual {
                         let min_a = (tq + ascii_in).clamp(0, 255) as u8;
-                        for i in 0..len1 {
-                            if raw_q1[i] <= min_a {
-                                len1 = i;
-                                break;
-                            }
+                        if let Some(pos) = raw_q1[..len1].iter().position(|&q| q <= min_a) {
+                            len1 = pos;
                         }
-                        for i in 0..len2 {
-                            if raw_q2[i] <= min_a {
-                                len2 = i;
-                                break;
-                            }
+                        if let Some(pos) = raw_q2[..len2].iter().position(|&q| q <= min_a) {
+                            len2 = pos;
                         }
                     }
 
@@ -955,7 +947,7 @@ pub fn run_fastq_mergepairs(fwd_path: &str, opts: &Options) -> Result<(), String
         batch_base = batch_end;
     }
 
-    for w in [
+    for writer in [
         &mut w_fq,
         &mut w_fa,
         &mut w_ee,
@@ -963,10 +955,11 @@ pub fn run_fastq_mergepairs(fwd_path: &str, opts: &Options) -> Result<(), String
         &mut w_nm_fq_r,
         &mut w_nm_fa_f,
         &mut w_nm_fa_r,
-    ] {
-        if let Some(ref mut writer) = w {
-            writer.flush().map_err(|e| format!("Flush error: {}", e))?;
-        }
+    ]
+    .into_iter()
+    .flatten()
+    {
+        writer.flush().map_err(|e| format!("Flush error: {}", e))?;
     }
 
     Ok(())
@@ -1419,7 +1412,7 @@ pub fn run_fastx_subsample(path: &str, opts: &Options) -> Result<(), String> {
         // Abundance-weighted without-replacement sampling via sequential hypergeometric/reservoir
         let mut remaining_mass = total_mass;
         let mut remaining_need = target_k;
-        for idx in 0..n {
+        for (idx, slot) in kept_counts.iter_mut().enumerate().take(n) {
             let sz = ds.records[idx].size as usize;
             let mut take = 0u64;
             for _ in 0..sz {
@@ -1432,7 +1425,7 @@ pub fn run_fastx_subsample(path: &str, opts: &Options) -> Result<(), String> {
                 }
                 remaining_mass -= 1;
             }
-            kept_counts[idx] = take;
+            *slot = take;
         }
     }
 
@@ -1443,10 +1436,9 @@ pub fn run_fastx_subsample(path: &str, opts: &Options) -> Result<(), String> {
     let mut kept_ord = 0usize;
     let mut disc_ord = 0usize;
 
-    for idx in 0..n {
+    for (idx, &k) in kept_counts.iter().enumerate().take(n) {
         let seq = ds.seq(idx);
         let qual = ds.qual(idx);
-        let k = kept_counts[idx];
         let orig = ds.records[idx].size;
 
         if k > 0 {

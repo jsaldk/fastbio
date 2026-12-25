@@ -189,6 +189,7 @@ pub struct AlignWorkspace {
     e_row: Vec<i32>,
     /// Traceback matrix packed: 1 byte per cell (bits 0..2: H dir, bit 2: E ext, bit 3: F ext)
     tb: Vec<u8>,
+    ops_rev: Vec<u8>,
 }
 
 const NEG_INF: i32 = -1_000_000_000;
@@ -200,6 +201,7 @@ impl AlignWorkspace {
             h_curr: Vec::with_capacity(1024),
             e_row: Vec::with_capacity(1024),
             tb: Vec::with_capacity(1024 * 64),
+            ops_rev: Vec::with_capacity(1024),
         }
     }
 
@@ -374,15 +376,21 @@ impl AlignWorkspace {
             }
         }
 
-        // Fast path 3: adaptive banded affine-gap NW for long/similar sequences
+        // Fast path 3: two-tier adaptive banded affine-gap NW for long/similar sequences
         let len_diff = m.abs_diff(n);
         if m > 48 && n > 48 && len_diff < m.min(n) / 2 {
-            // Compute tight band half-width based on expected max indels
-            let max_edits = (((1.0 - min_id.clamp(0.5, 0.999)) * (m.max(n) as f64)).ceil() as usize)
-                .clamp(12, 64);
-            let band = (len_diff + max_edits + 8).min(m.max(n));
-            if band * 2 + 1 < n {
-                if let Some(res) = self.align_banded(q, t, params, band) {
+            let max_edits =
+                (((1.0 - min_id.clamp(0.5, 0.999)) * (m.max(n) as f64)).ceil() as usize)
+                    .clamp(4, 64);
+            let tight_band = (len_diff + max_edits).clamp(6, 24).min(m.max(n));
+            if tight_band * 2 + 1 < n {
+                if let Some(res) = self.align_banded(q, t, params, tight_band) {
+                    return res;
+                }
+            }
+            let wide_band = (len_diff + max_edits.max(12) + 8).min(m.max(n));
+            if wide_band > tight_band && wide_band * 2 + 1 < n {
+                if let Some(res) = self.align_banded(q, t, params, wide_band) {
                     return res;
                 }
             }
@@ -414,15 +422,16 @@ impl AlignWorkspace {
         let rows = m + 1;
 
         self.h_prev.clear();
-        self.h_prev.resize(width, NEG_INF);
+        self.h_prev.resize(width + 1, NEG_INF);
         self.h_curr.clear();
-        self.h_curr.resize(width, NEG_INF);
+        self.h_curr.resize(width + 1, NEG_INF);
         self.e_row.clear();
-        self.e_row.resize(width, NEG_INF);
+        self.e_row.resize(width + 1, NEG_INF);
 
         let tb_size = rows * width;
-        self.tb.clear();
-        self.tb.resize(tb_size, 0);
+        if self.tb.len() < tb_size {
+            self.tb.resize(tb_size, 0);
+        }
 
         let match_s = p.match_score;
         let mism_s = p.mismatch_score;
@@ -437,90 +446,182 @@ impl AlignWorkspace {
         let k0 = (-min_d) as usize;
         self.h_prev[k0] = 0;
         self.e_row[k0] = NEG_INF;
-        for j in 1..=(n.min(band)) {
+        let j0_hi = n.min(band);
+        for j in 1..=j0_hi {
             let k = (j as isize - min_d) as usize;
             self.h_prev[k] = -(go_l + ((j - 1) as i32) * ge_l);
             self.e_row[k] = NEG_INF;
             self.tb[k] = 2; // I (from left)
         }
 
+        let tb_ptr = self.tb.as_mut_ptr();
+        let t_ptr = t.as_ptr();
         for i in 1..=m {
             let qi = q[i - 1];
             let j_lo = ((i as isize + min_d).max(0)) as usize;
             let j_hi = ((i as isize + max_d).min(n as isize)) as usize;
             let row_off = i * width;
 
-            let mut f_val = NEG_INF; // F = horizontal gap (I: target base aligned to gap in query)
             let gap_open_h = if i == m { go_r } else { go_i };
             let gap_ext_h = if i == m { ge_r } else { ge_i };
 
-            for j in j_lo..=j_hi {
-                let k = (j as isize - i as isize - min_d) as usize;
-                let mut tb_byte = 0u8;
+            let mut f_val = NEG_INF;
+            let k_base = -((i as isize) + min_d);
+            let h_prev_ptr = self.h_prev.as_ptr();
+            let h_curr_ptr = self.h_curr.as_mut_ptr();
+            let e_ptr = self.e_row.as_mut_ptr();
 
-                if j == 0 {
-                    // Column 0: terminal gap in query -> D (from above)
-                    let val = -(go_l + ((i - 1) as i32) * ge_l);
-                    self.h_curr[k] = val;
-                    self.e_row[k] = val;
-                    self.tb[row_off + k] = 1; // D
-                    f_val = NEG_INF;
-                    continue;
+            let inner_lo = if j_lo == 0 {
+                // Column 0: terminal gap in query -> D (from above)
+                let k = k_base as usize;
+                let val = -(go_l + ((i - 1) as i32) * ge_l);
+                unsafe {
+                    *h_curr_ptr.add(k) = val;
+                    *e_ptr.add(k) = val;
+                    *tb_ptr.add(row_off + k) = 1; // D
                 }
+                1
+            } else {
+                j_lo
+            };
 
-                // Vertical gap E (D: query base aligned to gap in target; comes from (i-1, j) which is at band index k+1 in prev row)
-                let e_val = if k + 1 < width {
-                    let gap_open_v = if j == n { go_r } else { go_i };
-                    let gap_ext_v = if j == n { ge_r } else { ge_i };
-                    let open = self.h_prev[k + 1] - gap_open_v;
-                    let ext = self.e_row[k + 1] - gap_ext_v;
-                    if ext >= open {
-                        tb_byte |= 4; // E extended
-                        ext
-                    } else {
-                        open
+            let inner_hi = if j_hi == n { n } else { j_hi + 1 };
+
+            // First cell of inner range (no horizontal F from left if inner_lo == j_lo)
+            let mut j = inner_lo;
+            if j < inner_hi {
+                let k = (j as isize + k_base) as usize;
+                unsafe {
+                    let prev_h_k = *h_prev_ptr.add(k);
+                    let prev_h_k1 = *h_prev_ptr.add(k + 1);
+                    let prev_e_k1 = *e_ptr.add(k + 1);
+
+                    let open_v = prev_h_k1 - go_i;
+                    let ext_v = prev_e_k1 - ge_i;
+                    let e_ext = ext_v >= open_v;
+                    let e_val = if e_ext { ext_v } else { open_v };
+                    *e_ptr.add(k) = e_val;
+
+                    let mut tb_byte = if e_ext { 4u8 } else { 0u8 };
+
+                    if j > j_lo {
+                        let open_h = *h_curr_ptr.add(k - 1) - gap_open_h;
+                        let ext_h = f_val - gap_ext_h;
+                        if ext_h >= open_h {
+                            tb_byte |= 8;
+                            f_val = ext_h;
+                        } else {
+                            f_val = open_h;
+                        }
                     }
-                } else {
-                    NEG_INF
-                };
-                self.e_row[k] = e_val;
 
-                // Horizontal gap F (I: target base aligned to gap in query; comes from (i, j-1) which is at k-1 in curr row)
-                if j > j_lo {
-                    let open = self.h_curr[k - 1] - gap_open_h;
-                    let ext = f_val - gap_ext_h;
-                    if ext >= open {
-                        tb_byte |= 8; // F extended
-                        f_val = ext;
-                    } else {
-                        f_val = open;
+                    let sub = if qi == *t_ptr.add(j - 1) { match_s } else { mism_s };
+                    let mut best = prev_h_k + sub;
+                    let mut dir = 0u8;
+                    if e_val > best {
+                        best = e_val;
+                        dir = 1;
                     }
-                } else {
-                    f_val = NEG_INF;
+                    if f_val > best {
+                        best = f_val;
+                        dir = 2;
+                    }
+                    *h_curr_ptr.add(k) = best;
+                    *tb_ptr.add(row_off + k) = tb_byte | dir;
                 }
-
-                // Diagonal M: from (i-1, j-1) which is at band index `k` in prev row
-                let sub = if qi == t[j - 1] { match_s } else { mism_s };
-                let diag = self.h_prev[k] + sub;
-
-                let mut best = diag;
-                let mut dir = 0u8; // 0=M, 1=D(E), 2=I(F)
-                if e_val > best {
-                    best = e_val;
-                    dir = 1;
-                }
-                if f_val > best {
-                    best = f_val;
-                    dir = 2;
-                }
-
-                self.h_curr[k] = best;
-                self.tb[row_off + k] = tb_byte | dir;
+                j += 1;
             }
 
-            // Reset unused prev slots? Just swap and reset outside cells only if needed
+            // Branchless interior loop: j > j_lo, j > 0, j < n, k + 1 < width (sentinel at width)
+            let mut k = (j as isize + k_base) as usize;
+            let mut prev_h = if j > 0 {
+                unsafe { *h_curr_ptr.add(k - 1) }
+            } else {
+                NEG_INF
+            };
+            while j < inner_hi {
+                unsafe {
+                    let prev_h_k = *h_prev_ptr.add(k);
+                    let prev_h_k1 = *h_prev_ptr.add(k + 1);
+                    let prev_e_k1 = *e_ptr.add(k + 1);
+
+                    let open_v = prev_h_k1 - go_i;
+                    let ext_v = prev_e_k1 - ge_i;
+                    let e_ext = ext_v >= open_v;
+                    let e_val = if e_ext { ext_v } else { open_v };
+                    *e_ptr.add(k) = e_val;
+
+                    let open_h = prev_h - gap_open_h;
+                    let ext_h = f_val - gap_ext_h;
+                    let f_ext = ext_h >= open_h;
+                    f_val = if f_ext { ext_h } else { open_h };
+
+                    let sub = if qi == *t_ptr.add(j - 1) { match_s } else { mism_s };
+                    let mut best = prev_h_k + sub;
+                    let mut dir = 0u8;
+                    if e_val > best {
+                        best = e_val;
+                        dir = 1;
+                    }
+                    if f_val > best {
+                        best = f_val;
+                        dir = 2;
+                    }
+                    *h_curr_ptr.add(k) = best;
+                    prev_h = best;
+                    *tb_ptr.add(row_off + k) = ((e_ext as u8) << 2) | ((f_ext as u8) << 3) | dir;
+                }
+                j += 1;
+                k += 1;
+            }
+
+            // Right boundary cell j == n (uses go_r / ge_r for vertical gap E)
+            if j_hi == n {
+                let k = (n as isize + k_base) as usize;
+                unsafe {
+                    let prev_h_k = *h_prev_ptr.add(k);
+                    let prev_h_k1 = *h_prev_ptr.add(k + 1);
+                    let prev_e_k1 = *e_ptr.add(k + 1);
+
+                    let open_v = prev_h_k1 - go_r;
+                    let ext_v = prev_e_k1 - ge_r;
+                    let e_ext = ext_v >= open_v;
+                    let e_val = if e_ext { ext_v } else { open_v };
+                    *e_ptr.add(k) = e_val;
+
+                    let mut tb_byte = if e_ext { 4u8 } else { 0u8 };
+                    if n > j_lo {
+                        let open_h = prev_h - gap_open_h;
+                        let ext_h = f_val - gap_ext_h;
+                        if ext_h >= open_h {
+                            tb_byte |= 8;
+                            f_val = ext_h;
+                        } else {
+                            f_val = open_h;
+                        }
+                    }
+
+                    let sub = if qi == *t_ptr.add(n - 1) { match_s } else { mism_s };
+                    let mut best = prev_h_k + sub;
+                    let mut dir = 0u8;
+                    if e_val > best {
+                        best = e_val;
+                        dir = 1;
+                    }
+                    if f_val > best {
+                        best = f_val;
+                        dir = 2;
+                    }
+                    *h_curr_ptr.add(k) = best;
+                    *tb_ptr.add(row_off + k) = tb_byte | dir;
+                }
+                if k + 1 < width {
+                    self.h_curr[k + 1] = NEG_INF;
+                    self.e_row[k + 1] = NEG_INF;
+                }
+            }
+
             std::mem::swap(&mut self.h_prev, &mut self.h_curr);
-            self.h_curr.fill(NEG_INF);
         }
 
         let end_k = (n as isize - m as isize - min_d) as usize;
@@ -530,7 +631,9 @@ impl AlignWorkspace {
         let mut i = m;
         let mut j = n;
         let mut state = 0u8; // 0=H, 1=E(D), 2=F(I)
-        let mut ops_rev: Vec<u8> = Vec::with_capacity(m + n);
+        self.ops_rev.clear();
+        self.ops_rev.reserve(m + n);
+        let ops_rev = &mut self.ops_rev;
 
         while i > 0 || j > 0 {
             let d = j as isize - i as isize;
@@ -579,7 +682,7 @@ impl AlignWorkspace {
             }
         }
 
-        Some(build_align_result(q, t, final_score, &ops_rev))
+        Some(build_align_result(q, t, final_score, ops_rev))
     }
 
     /// Exact full affine-gap Needleman-Wunsch with terminal vs internal gap penalties.
@@ -596,8 +699,9 @@ impl AlignWorkspace {
         self.e_row.resize(cols, NEG_INF);
 
         let tb_size = (m + 1) * cols;
-        self.tb.clear();
-        self.tb.resize(tb_size, 0);
+        if self.tb.len() < tb_size {
+            self.tb.resize(tb_size, 0);
+        }
 
         let match_s = p.match_score;
         let mism_s = p.mismatch_score;
@@ -681,7 +785,9 @@ impl AlignWorkspace {
         let mut i = m;
         let mut j = n;
         let mut state = 0u8;
-        let mut ops_rev: Vec<u8> = Vec::with_capacity(m + n);
+        self.ops_rev.clear();
+        self.ops_rev.reserve(m + n);
+        let ops_rev = &mut self.ops_rev;
 
         while i > 0 || j > 0 {
             let cell = self.tb[i * cols + j];
@@ -719,7 +825,7 @@ impl AlignWorkspace {
             }
         }
 
-        build_align_result(q, t, final_score, &ops_rev)
+        build_align_result(q, t, final_score, ops_rev)
     }
 }
 
@@ -755,8 +861,8 @@ fn build_align_result(q: &[u8], t: &[u8], score: i32, ops_rev: &[u8]) -> AlignRe
     let mut ti = 0usize;
 
     for (idx, &op) in cigar.iter().enumerate() {
-        let is_left_term = first_m.map_or(true, |fm| idx < fm);
-        let is_right_term = last_m.map_or(false, |lm| idx > lm);
+        let is_left_term = first_m.is_none_or(|fm| idx < fm);
+        let is_right_term = last_m.is_some_and(|lm| idx > lm);
         let is_term = is_left_term || is_right_term;
 
         match op {

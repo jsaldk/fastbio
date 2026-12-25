@@ -21,7 +21,7 @@ pub fn apply_mask(raw_seq: &[u8], method: MaskMethod, hardmask: bool) -> Vec<u8>
         MaskMethod::Soft => {
             let mut out = Vec::with_capacity(n);
             for &b in raw_seq {
-                if b >= b'a' && b <= b'z' {
+                if b.is_ascii_lowercase() {
                     if hardmask {
                         out.push(b'N');
                     } else if b == b'u' {
@@ -79,29 +79,25 @@ pub fn dust_mask_inplace(seq: &mut [u8], hardmask: bool) {
         let max_t = w_end - 2;
 
         // Forward and reverse prefix scoring inside window (classic DUST wo1)
-        let mut best_score_10 = 0usize;
+        let mut best_score_10 = SCORE_THRESHOLD;
         let mut best_start = 0usize;
         let mut best_end = 0usize;
 
         for s in w_start..max_t {
             counts.fill(0);
             let mut sum_pairs = 0usize;
-            for t in s..max_t {
-                let code = triplets[t] as usize;
+            for (offset, &raw_code) in triplets[s..max_t].iter().enumerate() {
+                let code = raw_code as usize;
                 if code < 64 {
                     let c = counts[code] as usize;
                     sum_pairs += c;
                     counts[code] = (c + 1) as u16;
                 }
-                let l = t - s + 1;
-                if l >= 4 {
-                    // score = sum_pairs / l; scaled by 10 -> sum_pairs * 10 / l
-                    let sc = (sum_pairs * 10) / l;
-                    if sc > best_score_10 {
-                        best_score_10 = sc;
-                        best_start = s;
-                        best_end = t + 3;
-                    }
+                let l = offset + 1;
+                if l >= 4 && sum_pairs * 10 >= (best_score_10 + 1) * l {
+                    best_score_10 = (sum_pairs * 10) / l;
+                    best_start = s;
+                    best_end = s + offset + 3;
                 }
             }
         }

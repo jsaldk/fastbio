@@ -9,6 +9,7 @@
 //!   2. every window sequence is compared against the earlier window sequences that could
 //!      still become representatives (parallel, speculative);
 //!   3. a cheap sequential pass replays CD-HIT's decisions using those pair results.
+//!
 //! Pair outcomes never depend on clustering state, so the replay is exact.
 
 use crate::check::{better_g1_aa, better_g1_est, est_ok, scan_table, Ctx, Hit, Pre, Query, Stats, TableRes, Worker, DEAD, PENDING, PRE};
@@ -113,12 +114,7 @@ pub fn limits(o: &Options, mi: &MemInput, min_len: i64, typical_len: i64) -> Res
         let frac = max_sequences as f64 / max_entries as f64;
         max_entries = (o.max_memory - mem_need) / 8;
         max_sequences = (max_entries as f64 * frac) as u64;
-        if max_sequences < MAX_TABLE_SEQ / 100 {
-            max_sequences = MAX_TABLE_SEQ / 100;
-        }
-        if max_sequences > MAX_TABLE_SEQ {
-            max_sequences = MAX_TABLE_SEQ;
-        }
+        max_sequences = max_sequences.clamp(MAX_TABLE_SEQ / 100, MAX_TABLE_SEQ);
     }
     if !o.quiet {
         println!("Table limit with the given memory limit:");
@@ -319,8 +315,8 @@ impl<'g> Block<'g> {
         let mut seq = Vec::with_capacity(n as usize);
         let mut class = Vec::with_capacity(n as usize);
         let mut cid = Vec::with_capacity(n as usize);
-        for l in 0..self.seq.len() {
-            if remap[l] != u32::MAX {
+        for (l, &r) in remap.iter().enumerate().take(self.seq.len()) {
+            if r != u32::MAX {
                 seq.push(self.seq[l]);
                 class.push(self.class[l]);
                 cid.push(self.cid[l]);
@@ -772,9 +768,9 @@ impl<'a> Engine<'a> {
                         break;
                     }
                 }
-                for k in decided..ids.len() {
+                for (k, wl) in wls.iter().enumerate().take(ids.len()).skip(decided) {
                     blk.class[first as usize + k] = DEAD;
-                    blk.dead_postings += npost(&wls[k]) as usize;
+                    blk.dead_postings += npost(wl) as usize;
                 }
                 let fresh = blk.fresh();
                 if blk.dead_postings > blk.size() / 2 + 1_000_000 || fresh > (blk.size() - fresh) / 3 + 4_000_000 {
@@ -808,7 +804,7 @@ impl<'a> Engine<'a> {
                 ids.push(j);
             }
             let minred = ctx.min_red(last_len);
-            ids.retain(|&j| !(self.s.len(j) < minred));
+            ids.retain(|&j| self.s.len(j) >= minred);
             for part in ids.chunks(16384) {
                 let part: Vec<usize> = part.to_vec();
                 let wls = self.encode_all(&part);
@@ -874,7 +870,7 @@ impl<'a> Engine<'a> {
                 if est_ok(h.ident, ident0) && better_g1_est(h, &best) {
                     best = Some(*h);
                 }
-            } else if !(h.ident <= ident0) && better_g1_aa(h, &best) {
+            } else if h.ident > ident0 && better_g1_aa(h, &best) {
                 best = Some(*h);
             }
         }

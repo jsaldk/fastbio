@@ -4,7 +4,7 @@
 //! `1t == 16t` byte-exact MD5 determinism with massive multi-core speedup!
 
 use crate::align::{passes_align_filters, AlignParams, AlignResult, AlignWorkspace, CigarOp};
-use crate::cli::{Options, Strand};
+use crate::cli::{MaskMethod, Options, Strand};
 use crate::dust::apply_mask;
 use crate::index::{KmerExtractor, VoteScratch};
 use crate::io::{
@@ -147,9 +147,13 @@ pub fn run_cluster(path: &str, order: ClusterOrder, opts: &Options) -> Result<()
         .map_init(
             || KmerExtractor::new(k),
             |ext, i| {
-                let masked = apply_mask(ds.seq(i), opts.qmask, opts.hardmask);
-                let mut v = Vec::with_capacity(masked.len());
-                ext.extract_unique(&masked, &mut v);
+                let mut v = Vec::with_capacity(norm_seqs[i].len());
+                if opts.qmask == MaskMethod::None {
+                    ext.extract_unique(&norm_seqs[i], &mut v);
+                } else {
+                    let masked = apply_mask(ds.seq(i), opts.qmask, opts.hardmask);
+                    ext.extract_unique(&masked, &mut v);
+                }
                 v
             },
         )
@@ -159,13 +163,16 @@ pub fn run_cluster(path: &str, order: ClusterOrder, opts: &Options) -> Result<()
         (0..n)
             .into_par_iter()
             .map_init(
-                || KmerExtractor::new(k),
-                |ext, i| {
-                    let masked = apply_mask(ds.seq(i), opts.qmask, opts.hardmask);
-                    let mut mrc = Vec::with_capacity(masked.len());
-                    revcomp_into(&masked, &mut mrc);
-                    let mut v = Vec::with_capacity(mrc.len());
-                    ext.extract_unique(&mrc, &mut v);
+                || (KmerExtractor::new(k), Vec::<u8>::with_capacity(512)),
+                |(ext, mrc), i| {
+                    let mut v = Vec::with_capacity(norm_seqs[i].len());
+                    if opts.qmask == MaskMethod::None {
+                        revcomp_into(&norm_seqs[i], mrc);
+                    } else {
+                        let masked = apply_mask(ds.seq(i), opts.qmask, opts.hardmask);
+                        revcomp_into(&masked, mrc);
+                    }
+                    ext.extract_unique(mrc, &mut v);
                     v
                 },
             )
@@ -210,6 +217,7 @@ pub fn run_cluster(path: &str, order: ClusterOrder, opts: &Options) -> Result<()
     let mut rc_buf_seq = Vec::with_capacity(512);
     let mut intra_counts: Vec<u16> = vec![0u16; 1024];
     let mut intra_touched: Vec<usize> = Vec::with_capacity(256);
+    let mut intra_cands: Vec<(usize, u16, bool)> = Vec::with_capacity(256);
 
     // Fixed deterministic batch schedule (independent of thread count -> 1t == 16t byte-exact!)
     let mut pos = 0usize;
@@ -323,7 +331,7 @@ pub fn run_cluster(path: &str, order: ClusterOrder, opts: &Options) -> Result<()
             let mut chosen = phase_a[bi].best_hit.clone();
 
             // Check against any new centroids created earlier in THIS batch (skip if already 100% exact!)
-            let already_exact = chosen.as_ref().map_or(false, |c| c.1 == u16::MAX);
+            let already_exact = chosen.as_ref().is_some_and(|c| c.1 == u16::MAX);
             if !already_exact && num_new_in_batch > 0 {
                 // First check exact match against newly added centroids via exact_map!
                 if let Some(hit) = lookup_exact_centroid(
@@ -345,7 +353,7 @@ pub fn run_cluster(path: &str, order: ClusterOrder, opts: &Options) -> Result<()
                     let q_fwd = &norm_seqs[sidx];
                     let q_km_fwd = &seq_kmers_fwd[sidx];
                     let eff_min_f = opts.minwordmatches.min(q_km_fwd.len()).max(1) as u16;
-                    let mut intra_cands: Vec<(usize, u16, bool)> = Vec::new();
+                    intra_cands.clear();
 
                     for &km in q_km_fwd {
                         let list = &postings[km as usize];
@@ -402,7 +410,7 @@ pub fn run_cluster(path: &str, order: ClusterOrder, opts: &Options) -> Result<()
                             .sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                         let prev_shared = chosen.as_ref().map_or(0, |c| c.1);
 
-                        for (ncid, shared, is_rev) in intra_cands {
+                        for (ncid, shared, is_rev) in intra_cands.iter().copied() {
                             if chosen.is_some() && shared <= prev_shared {
                                 break;
                             }
@@ -693,7 +701,7 @@ fn build_consensus(ds: &SeqDataset, cluster: &Cluster, opts: &Options) -> Vec<u8
         let mut ti = 0usize;
 
         for (ci, &op) in m.aln.cigar.iter().enumerate() {
-            let is_term = first_m.map_or(true, |fm| ci < fm) || last_m.map_or(false, |lm| ci > lm);
+            let is_term = first_m.is_none_or(|fm| ci < fm) || last_m.is_some_and(|lm| ci > lm);
             match op {
                 CigarOp::M(len) => {
                     let l = len as usize;
@@ -740,9 +748,9 @@ fn build_consensus(ds: &SeqDataset, cluster: &Cluster, opts: &Options) -> Vec<u8
     for col in &col_counts {
         let mut best_b = 0usize;
         let mut best_cnt = col[0];
-        for b in 1..5 {
-            if col[b] > best_cnt {
-                best_cnt = col[b];
+        for (b, &cnt) in col.iter().enumerate().skip(1) {
+            if cnt > best_cnt {
+                best_cnt = cnt;
                 best_b = b;
             }
         }
@@ -859,7 +867,7 @@ fn emit_cluster_outputs(
     // --uc
     if let Some(ref p) = opts.uc {
         let mut w = open_output(p)?;
-        let mut line = String::with_capacity(256);
+        let mut buf = String::with_capacity(1 << 20);
 
         // Emit S and H lines in exact arrival order (matches stock VSEARCH UC format)
         for &(cid, maybe_midx) in uc_events {
@@ -868,17 +876,13 @@ fn emit_cluster_outputs(
             match maybe_midx {
                 None => {
                     let c_len = ds.seq(cl.centroid_seq_idx).len();
-                    line.clear();
-                    let _ = writeln!(line, "S\t{}\t{}\t*\t*\t*\t*\t*\t{}\t*", cid, c_len, c_lbl);
-                    w.write_all(line.as_bytes())
-                        .map_err(|e| format!("Write error on '{}': {}", p, e))?;
+                    let _ = writeln!(buf, "S\t{}\t{}\t*\t*\t*\t*\t*\t{}\t*", cid, c_len, c_lbl);
                 }
                 Some(midx) => {
                     let m = &cl.members[midx];
                     let m_lbl = String::from_utf8_lossy(ds.label(m.seq_idx, opts.notrunclabels));
-                    line.clear();
                     let _ = writeln!(
-                        line,
+                        buf,
                         "H\t{}\t{}\t{:.1}\t{}\t0\t0\t{}\t{}\t{}",
                         cid,
                         m.aln.qlen,
@@ -888,22 +892,31 @@ fn emit_cluster_outputs(
                         m_lbl,
                         c_lbl
                     );
-                    w.write_all(line.as_bytes())
-                        .map_err(|e| format!("Write error on '{}': {}", p, e))?;
                 }
+            }
+            if buf.len() >= 512 * 1024 {
+                w.write_all(buf.as_bytes())
+                    .map_err(|e| format!("Write error on '{}': {}", p, e))?;
+                buf.clear();
             }
         }
 
         // Emit C lines
         for (cid, cl) in clusters.iter().enumerate() {
             let c_lbl = String::from_utf8_lossy(ds.label(cl.centroid_seq_idx, opts.notrunclabels));
-            line.clear();
             let _ = writeln!(
-                line,
+                buf,
                 "C\t{}\t{}\t*\t*\t*\t*\t*\t{}\t*",
                 cid, cl.total_size, c_lbl
             );
-            w.write_all(line.as_bytes())
+            if buf.len() >= 512 * 1024 {
+                w.write_all(buf.as_bytes())
+                    .map_err(|e| format!("Write error on '{}': {}", p, e))?;
+                buf.clear();
+            }
+        }
+        if !buf.is_empty() {
+            w.write_all(buf.as_bytes())
                 .map_err(|e| format!("Write error on '{}': {}", p, e))?;
         }
         w.flush()

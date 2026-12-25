@@ -43,8 +43,8 @@ pub fn run(ctx: &Ctx, naa: usize, s1: &Sorted, s2: &Sorted, lim: &Limits, worker
         let last_len = s1.len(m - 1);
         // db2 sequences to check, honoring CD-HIT's early break on the length bound
         let mut ids: Vec<usize> = Vec::new();
-        for j in 0..m2 {
-            if st2[j].redundant {
+        for (j, st) in st2.iter().enumerate().take(m2) {
+            if st.redundant {
                 continue;
             }
             if last_len > ctx.len_upper_bound(s2.len(j)) {

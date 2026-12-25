@@ -88,32 +88,49 @@ pub const DNA_2BIT_ANY: [u8; 256] = {
     t
 };
 
+/// Fast zero-copy normalized DNA equality check (uppercase, U->T).
+#[inline]
+pub fn normalized_dna_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    a.iter()
+        .zip(b.iter())
+        .all(|(&x, &y)| NORM_DNA_LUT[x as usize] == NORM_DNA_LUT[y as usize])
+}
+
 /// Normalize DNA into `dst` (uppercase, U->T). Uses AVX-512BW / AVX2 when available.
 #[inline]
 pub fn normalize_dna_into(src: &[u8], dst: &mut Vec<u8>) {
-    dst.clear();
-    dst.reserve(src.len());
     let len = src.len();
-    unsafe {
-        dst.set_len(len);
-    }
+    dst.clear();
+    dst.reserve(len);
+    let dst_ptr = dst.spare_capacity_mut().as_mut_ptr() as *mut u8;
     #[cfg(target_arch = "x86_64")]
     {
         if len >= 64 && is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") {
             unsafe {
-                normalize_dna_avx512(src.as_ptr(), dst.as_mut_ptr(), len);
+                normalize_dna_avx512(src.as_ptr(), dst_ptr, len);
+                dst.set_len(len);
             }
             return;
         }
         if len >= 32 && is_x86_feature_detected!("avx2") {
             unsafe {
-                normalize_dna_avx2(src.as_ptr(), dst.as_mut_ptr(), len);
+                normalize_dna_avx2(src.as_ptr(), dst_ptr, len);
+                dst.set_len(len);
             }
             return;
         }
     }
-    for (d, &s) in dst.iter_mut().zip(src.iter()) {
-        *d = NORM_DNA_LUT[s as usize];
+    unsafe {
+        for (i, &s) in src.iter().enumerate() {
+            dst_ptr.add(i).write(NORM_DNA_LUT[s as usize]);
+        }
+        dst.set_len(len);
     }
 }
 
@@ -175,21 +192,23 @@ pub fn revcomp_into(src: &[u8], dst: &mut Vec<u8>) {
     let len = src.len();
     dst.clear();
     dst.reserve(len);
-    unsafe {
-        dst.set_len(len);
-    }
+    let dst_ptr = dst.spare_capacity_mut().as_mut_ptr() as *mut u8;
     #[cfg(target_arch = "x86_64")]
     {
         if len >= 32 && is_x86_feature_detected!("avx2") {
             unsafe {
-                if revcomp_avx2_acgtn(src.as_ptr(), dst.as_mut_ptr(), len) {
+                if revcomp_avx2_acgtn(src.as_ptr(), dst_ptr, len) {
+                    dst.set_len(len);
                     return;
                 }
             }
         }
     }
-    for (i, &b) in src.iter().rev().enumerate() {
-        dst[i] = COMPLEMENT_LUT[b as usize];
+    unsafe {
+        for (i, &b) in src.iter().rev().enumerate() {
+            dst_ptr.add(i).write(COMPLEMENT_LUT[b as usize]);
+        }
+        dst.set_len(len);
     }
 }
 
@@ -452,9 +471,9 @@ unsafe fn count_mismatches_avx512(
 /// Build a 256-entry Phred error probability lookup table for a given ASCII offset.
 pub fn build_phred_ee_lut(ascii_offset: i32) -> [f64; 256] {
     let mut lut = [0.0f64; 256];
-    for c in 0..256usize {
+    for (c, slot) in lut.iter_mut().enumerate() {
         let q = (c as i32 - ascii_offset).max(0);
-        lut[c] = 10.0f64.powf(-(q as f64) / 10.0);
+        *slot = 10.0f64.powf(-(q as f64) / 10.0);
     }
     lut
 }
@@ -493,8 +512,8 @@ pub struct MergeQualTables {
 impl MergeQualTables {
     pub fn new(qminout: i32, qmaxout: i32, asciiout: i32) -> Self {
         let mut p_err = [0.0f64; 64];
-        for q in 0..64 {
-            p_err[q] = 10.0f64.powf(-(q as f64) / 10.0);
+        for (q, slot) in p_err.iter_mut().enumerate() {
+            *slot = 10.0f64.powf(-(q as f64) / 10.0);
         }
         let mut match_q = [[0u8; 64]; 64];
         let mut mismatch_q = [[0u8; 64]; 64];

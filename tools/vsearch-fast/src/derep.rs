@@ -7,7 +7,9 @@ use crate::io::{
     load_sequences, open_output, strip_size_from_label, truncate_label, write_fasta_seq,
     write_formatted_header, SeqDataset, SeqFormat,
 };
-use crate::simd::{build_phred_ee_lut, normalize_dna_into, revcomp_normalized_into};
+use crate::simd::{
+    build_phred_ee_lut, normalize_dna_into, normalized_dna_eq, revcomp_normalized_into,
+};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHasher};
 use std::cmp::Ordering;
@@ -74,6 +76,9 @@ fn seqs_equal_canonical(
     let sb = ds.seq(idx_b);
     if sa.len() != sb.len() {
         return false;
+    }
+    if !rev_a && !rev_b {
+        return normalized_dna_eq(sa, sb);
     }
     if rev_a {
         revcomp_normalized_into(sa, buf_a);
@@ -713,7 +718,7 @@ pub fn run_rereplicate(path: &str, opts: &Options) -> Result<(), String> {
                     || opts.relabel_md5
                     || opts.relabel_sha1;
 
-                for idx in start..end {
+                for (idx, &base_ord) in prefix.iter().enumerate().take(end).skip(start) {
                     let copies = ds.records[idx].size as usize;
                     if copies == 0 {
                         continue;
@@ -738,7 +743,7 @@ pub fn run_rereplicate(path: &str, opts: &Options) -> Result<(), String> {
                             &mut single_rec,
                             hdr,
                             seq,
-                            prefix[idx] + 1,
+                            base_ord + 1,
                             1,
                             None,
                             opts,
@@ -751,7 +756,6 @@ pub fn run_rereplicate(path: &str, opts: &Options) -> Result<(), String> {
                             out.extend_from_slice(&single_rec);
                         }
                     } else {
-                        let base_ord = prefix[idx];
                         for c in 0..copies {
                             out.push(b'>');
                             write_formatted_header(

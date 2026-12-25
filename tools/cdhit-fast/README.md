@@ -174,3 +174,11 @@ Install layout: `bin/cdhit-fast`, `lib/libcdhit_fast_cuda.so`, `lib/libcdhit_fas
 All inputs are public: random samples of UniProtKB/Swiss-Prot (20k and 100k proteins),
 UniRef50 (100k proteins) and proGenomes3 genes (50k), drawn with `bench/make_dataset.py`.
 Cases and flags are listed in `bench/cases.tsv`.
+
+## Changes in v0.2.0
+
+- Added `--version` / `-V` flag printing `cdhit-fast 0.2.0`.
+- Added compact `u32` packed `(diag, diag2)` diagonal-test fast path (`diag_test_u32`) with single-lookup `aap_span` table and `j == 1` fast path when window sums fit in 16 bits.
+- Specialized `Worker::count` for `qc == 1`, batched segment `limit` checks outside the inner loop, and added early exit when no candidates can reach `min`.
+- Reused radix-sort scratch buffer in `Encoder`, replaced `Mutex` buckets in `WordTable::add_many` with lock-free slice writes, and resolved all compiler/clippy warnings (`0 warnings, 0 errors`).
+- Preserved byte-exact cluster parity, pure CPU default (`0` CUDA library loads), and runtime-dispatched SIMD kernels.

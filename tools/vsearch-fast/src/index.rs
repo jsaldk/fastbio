@@ -16,7 +16,7 @@ pub struct KmerExtractor {
 impl KmerExtractor {
     pub fn new(k: usize) -> Self {
         let num_kmers = 1usize << (2 * k);
-        let bitset_len = if k <= 10 { (num_kmers + 63) / 64 } else { 0 };
+        let bitset_len = if k <= 10 { num_kmers.div_ceil(64) } else { 0 };
         Self {
             k,
             mask: num_kmers - 1,

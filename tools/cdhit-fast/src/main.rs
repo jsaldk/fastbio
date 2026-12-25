@@ -141,6 +141,9 @@ fn real_main() {
                 } else if args[1] == "--info" {
                     print_info();
                     return;
+                } else if args[1] == "--version" || args[1] == "-V" {
+                    println!("cdhit-fast {}", env!("CARGO_PKG_VERSION"));
+                    return;
                 } else {
                     (Prog::Aa, args[1..].to_vec(), argv0.clone())
                 }
@@ -157,6 +160,10 @@ fn real_main() {
         }
         print!("{}", options::usage(prog, &shown));
         std::process::exit(1);
+    }
+    if o.version {
+        println!("cdhit-fast {}", env!("CARGO_PKG_VERSION"));
+        return;
     }
     if o.info {
         print_info();
@@ -376,16 +383,9 @@ mod sprof {
             .and_then(|l| usize::from_str_radix(l.split('-').next().unwrap(), 16).ok())
             .unwrap_or(0);
         let mut s = String::new();
-        for i in 0..n {
-            let v = unsafe { BUF[i] };
-            let v = if v >= base { v - base } else { v };
+        for &raw in unsafe { BUF[..n].iter() } {
+            let v = if raw >= base { raw - base } else { raw };
             s.push_str(&format!("{:x}\n", v));
-        }
-        let _ = std::fs::write(path, s);
-        return;
-        #[allow(unreachable_code)]
-        for i in 0..n {
-            s.push_str(&format!("{:x}\n", unsafe { BUF[i] }));
         }
         let _ = std::fs::write(path, s);
     }

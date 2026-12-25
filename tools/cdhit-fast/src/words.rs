@@ -15,6 +15,7 @@ pub struct Encoder {
     pub naa: usize,
     pub pow: [i64; 13],
     pub est: bool,
+    src: Vec<u32>,
     tmp: Vec<u32>,
     hist: Vec<u32>,
 }
@@ -26,7 +27,7 @@ impl Encoder {
         for k in 1..13 {
             pow[k] = pow[k - 1] * base;
         }
-        Encoder { naa, pow, est, tmp: Vec::new(), hist: Vec::new() }
+        Encoder { naa, pow, est, src: Vec::new(), tmp: Vec::new(), hist: Vec::new() }
     }
 
     pub fn naan(&self) -> usize {
@@ -60,8 +61,8 @@ impl Encoder {
         if self.est {
             // words containing a base >= 4 become -1
             let mut last_bad: isize = -1_000_000;
-            for j in 0..len {
-                if s[j] >= 4 {
+            for (j, &ch) in s.iter().enumerate().take(len) {
+                if ch >= 4 {
                     last_bad = j as isize;
                 }
                 if j + 1 >= naa {
@@ -90,15 +91,17 @@ impl Encoder {
         }
         // LSD radix sort on (code + 1) as u32, 11-bit digits
         let n = v.len();
+        self.src.clear();
+        self.src.reserve(n);
+        self.src.extend(v.iter().map(|&c| (c + 1) as u32));
         self.tmp.resize(n, 0);
         let maxv = self.pow[self.naa] as u64 + 1;
-        let mut src: Vec<u32> = v.iter().map(|&c| (c + 1) as u32).collect();
         let bits = 64 - maxv.leading_zeros();
         let mut shift = 0;
         self.hist.resize(2048, 0);
         while shift < bits {
             self.hist.iter_mut().for_each(|h| *h = 0);
-            for &x in &src {
+            for &x in &self.src {
                 self.hist[((x >> shift) & 2047) as usize] += 1;
             }
             let mut sum = 0;
@@ -107,15 +110,15 @@ impl Encoder {
                 *h = sum;
                 sum += t;
             }
-            for &x in &src {
+            for &x in &self.src {
                 let d = ((x >> shift) & 2047) as usize;
                 self.tmp[self.hist[d] as usize] = x;
                 self.hist[d] += 1;
             }
-            std::mem::swap(&mut src, &mut self.tmp);
+            std::mem::swap(&mut self.src, &mut self.tmp);
             shift += 11;
         }
-        for (o, &x) in v.iter_mut().zip(src.iter()) {
+        for (o, &x) in v.iter_mut().zip(self.src.iter()) {
             *o = x as i32 - 1;
         }
     }
@@ -234,7 +237,7 @@ impl<T> SendPtr<T> {
 impl WordTable {
     pub fn new(naan: usize) -> WordTable {
         let mut arenas: Vec<Arena> = (0..NARENA).map(|_| Arena::default()).collect();
-        let lo = |a: usize| ((a as u64 * naan as u64 + NARENA as u64 - 1) / NARENA as u64) as usize;
+        let lo = |a: usize| (a as u64 * naan as u64).div_ceil(NARENA as u64) as usize;
         for (a, ar) in arenas.iter_mut().enumerate() {
             ar.lo = lo(a);
             ar.hi = lo(a + 1).min(naan);
@@ -259,7 +262,7 @@ impl WordTable {
         let next = std::sync::atomic::AtomicUsize::new(0);
         let arenas = SendPtr(self.arenas.as_mut_ptr());
         let kept = std::sync::atomic::AtomicUsize::new(0);
-        crate::par::par_threads(threads.min(NARENA).max(1), &|_tid: usize| loop {
+        crate::par::par_threads(threads.clamp(1, NARENA), &|_tid: usize| loop {
             let a = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if a >= NARENA {
                 break;
@@ -370,7 +373,7 @@ impl WordTable {
 
     #[inline(always)]
     fn bref(a: usize, off: usize) -> u32 {
-        debug_assert!(off % 8 == 0 && (off / 8) as u32 <= OFF_MASK);
+        debug_assert!(off.is_multiple_of(8) && (off / 8) as u32 <= OFF_MASK);
         ((a as u32) << OFF_BITS) | (off / 8) as u32
     }
 
@@ -443,15 +446,16 @@ impl WordTable {
         }
         // 1. scatter (word, rep, cnt) by arena, per chunk of reps (keeps rep order)
         let nchunk = threads.min(reps.len());
-        let per = (reps.len() + nchunk - 1) / nchunk;
+        let per = reps.len().div_ceil(nchunk);
         let me = &*self;
-        let slots: Vec<std::sync::Mutex<Vec<Vec<(u32, u32, u32)>>>> = (0..nchunk).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+        type BucketList = Vec<Vec<(u32, u32, u32)>>;
+        let mut slots: Vec<BucketList> = (0..nchunk).map(|_| Vec::new()).collect();
+        let slotsp = SendPtr(slots.as_mut_ptr());
         crate::par::par_threads(nchunk, &|c: usize| {
-            let mut b: Vec<Vec<(u32, u32, u32)>> = (0..NARENA).map(|_| Vec::new()).collect();
+            let mut b: BucketList = (0..NARENA).map(|_| Vec::new()).collect();
             let lo = c * per;
             let hi = ((c + 1) * per).min(reps.len());
-            for k in lo..hi {
-                let wl = reps[k];
+            for (k, wl) in reps.iter().enumerate().take(hi).skip(lo) {
                 for (j, &cn) in wl.counts.iter().enumerate() {
                     let w = wl.codes[j];
                     if cn != 0 && w >= 0 {
@@ -459,9 +463,9 @@ impl WordTable {
                     }
                 }
             }
-            *slots[c].lock().unwrap() = b;
+            unsafe { *slotsp.get().add(c) = b };
         });
-        let buckets: Vec<Vec<Vec<(u32, u32, u32)>>> = slots.into_iter().map(|m| m.into_inner().unwrap()).collect();
+        let buckets = slots;
         let total: usize = buckets.iter().map(|b| b.iter().map(|v| v.len()).sum::<usize>()).sum();
         // 2. each arena inserted by one thread
         let next = std::sync::atomic::AtomicUsize::new(0);

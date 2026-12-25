@@ -3,7 +3,7 @@
 //! `--dbmatched`, `--dbnotmatched`, and `--otutabout`.
 
 use crate::align::{passes_align_filters, AlignParams, AlignResult, AlignWorkspace, CigarOp};
-use crate::cli::{Options, Strand};
+use crate::cli::{MaskMethod, Options, Strand};
 use crate::dust::apply_mask;
 use crate::index::{CsrKmerIndex, KmerExtractor, VoteScratch};
 use crate::io::{
@@ -77,7 +77,7 @@ fn format_userfield(
         }),
         "qilo" => out.push_str(ibuf.format(aln.left_term_q + 1)),
         "qihi" => out.push_str(ibuf.format(aln.qlen.saturating_sub(aln.right_term_q))),
-        "tlo" => out.push_str("1"),
+        "tlo" => out.push('1'),
         "thi" => out.push_str(ibuf.format(aln.tlen)),
         "tilo" => out.push_str(ibuf.format(aln.left_term_t + 1)),
         "tihi" => out.push_str(ibuf.format(aln.tlen.saturating_sub(aln.right_term_t))),
@@ -90,7 +90,7 @@ fn format_userfield(
             let _ = write!(out, "{:.1}", aln.tcov_pct());
         }
         "evalue" => out.push_str("-1"),
-        "bits" => out.push_str("0"),
+        "bits" => out.push('0'),
         "raw" => out.push_str(ibuf.format(aln.score)),
         "caln" | "aln" => out.push_str(&aln.format_cigar(false)),
         "qstrand" => out.push(if hit.is_rev { '-' } else { '+' }),
@@ -296,8 +296,7 @@ pub fn emit_search_outputs(
         };
         let mut buf = Vec::with_capacity(1024);
         let mut ibuf = itoa::Buffer::new();
-        for tid in 0..db.len() {
-            let cnt = db_hits[tid];
+        for (tid, &cnt) in db_hits.iter().enumerate().take(db.len()) {
             let target_w = if cnt > 0 { &mut w_m } else { &mut w_nm };
             if let Some(ref mut w) = target_w {
                 buf.clear();
@@ -608,9 +607,11 @@ pub fn run_usearch_global(query_path: &str, opts: &Options) -> Result<(), String
                     Vec::<(u32, u16)>::with_capacity(256),
                     Vec::<u8>::with_capacity(512),
                     Vec::<u8>::with_capacity(512),
+                    Vec::<u8>::with_capacity(512),
+                    Vec::<u8>::with_capacity(512),
                 )
             },
-            |(ext, scratch, ws, q_kmers, cands, q_norm, q_rc), qidx| {
+            |(ext, scratch, ws, q_kmers, cands, q_norm, q_rc, q_mask_buf, q_mask_rc_buf), qidx| {
                 let raw_q = qds.seq(qidx);
                 let qlbl = qds.label(qidx, opts.notrunclabels);
                 normalize_dna_into(raw_q, q_norm);
@@ -673,24 +674,31 @@ pub fn run_usearch_global(query_path: &str, opts: &Options) -> Result<(), String
                     }
                 }
 
-                let q_masked = apply_mask(raw_q, opts.qmask, opts.hardmask);
+                let q_masked: &[u8] = if opts.qmask == MaskMethod::None {
+                    q_norm.as_slice()
+                } else {
+                    *q_mask_buf = apply_mask(raw_q, opts.qmask, opts.hardmask);
+                    q_mask_buf.as_slice()
+                };
 
                 let mut all_hits: Vec<SearchHit> = Vec::new();
                 let strands = if opts.strand == Strand::Both { 2 } else { 1 };
 
                 for s_idx in 0..strands {
                     let is_rev = s_idx == 1;
-                    let (cur_norm, cur_masked_owned);
+                    let cur_norm: &[u8];
                     let cur_masked: &[u8] = if !is_rev {
                         cur_norm = q_norm.as_slice();
-                        &q_masked
+                        q_masked
                     } else {
                         revcomp_normalized_into(q_norm, q_rc);
                         cur_norm = q_rc.as_slice();
-                        let mut mrc = Vec::with_capacity(q_masked.len());
-                        crate::simd::revcomp_into(&q_masked, &mut mrc);
-                        cur_masked_owned = mrc;
-                        &cur_masked_owned
+                        if opts.qmask == MaskMethod::None {
+                            cur_norm
+                        } else {
+                            crate::simd::revcomp_into(q_masked, q_mask_rc_buf);
+                            q_mask_rc_buf.as_slice()
+                        }
                     };
 
                     ext.extract_unique(cur_masked, q_kmers);

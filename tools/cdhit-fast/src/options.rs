@@ -68,6 +68,7 @@ pub struct Options {
     // cdhit-fast extensions
     pub device: Device,
     pub info: bool,
+    pub version: bool,
     pub quiet: bool,
 }
 
@@ -118,6 +119,7 @@ impl Options {
             mask: Vec::new(),
             device: std::env::var("CDHIT_FAST_DEVICE").ok().and_then(|v| parse_device(&v)).unwrap_or(Device::Auto),
             info: false,
+            version: false,
             quiet: false,
         }
     }
@@ -247,6 +249,8 @@ impl Options {
                 i += 1;
             } else if a == "--info" {
                 self.info = true;
+            } else if a == "--version" || a == "-V" {
+                self.version = true;
             } else if a == "--quiet" {
                 self.quiet = true;
             } else {
@@ -254,7 +258,7 @@ impl Options {
             }
             i += 1;
         }
-        if self.info && rest.is_empty() {
+        if (self.info || self.version) && rest.is_empty() {
             return Ok(());
         }
         let mut i = 0;

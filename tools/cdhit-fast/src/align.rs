@@ -56,12 +56,17 @@ impl Scoring {
     fn from_lower(tri: &[i32], n: usize, gap: i32, ext: i32) -> Scoring {
         let mut m = [[0i32; 23]; 23];
         let mut k = 0;
-        for i in 0..n {
-            for j in 0..=i {
+        for (i, row) in m.iter_mut().enumerate().take(n) {
+            for item in row.iter_mut().take(i + 1) {
                 let v = (MAX_SEQ as i32) * tri[k];
-                m[i][j] = v;
-                m[j][i] = v;
+                *item = v;
                 k += 1;
+            }
+        }
+        for i in 0..n {
+            let (top, bot) = m.split_at_mut(i);
+            for (j, upper) in top.iter_mut().enumerate() {
+                upper[i] = bot[0][j];
             }
         }
         Scoring { matrix: m, gap: MAX_SEQ as i32 * gap, ext_gap: MAX_SEQ as i32 * ext }
@@ -102,13 +107,15 @@ impl Scoring {
 pub struct QueryAap {
     pub taap: Vec<u32>,
     pub aap_begin: Vec<u32>,
+    /// Packed (begin as u64) | ((count as u64) << 32) for single-lookup access.
+    pub aap_span: Vec<u64>,
     pub aap_list: Vec<u32>,
 }
 
 impl QueryAap {
     pub fn new(est: bool) -> QueryAap {
         let m = if est { 256 } else { 441 };
-        QueryAap { taap: vec![0; m], aap_begin: vec![0; m], aap_list: Vec::new() }
+        QueryAap { taap: vec![0; m], aap_begin: vec![0; m], aap_span: vec![0; m], aap_list: Vec::new() }
     }
     /// ComputeAAP (protein dipeptides) / ComputeAAP2 (nucleotide 4-mers without N).
     pub fn compute(&mut self, s: &[u8], est: bool) {
@@ -123,8 +130,10 @@ impl QueryAap {
             }
             let mut mm = 0;
             for k in 0..441 {
+                let cnt = self.taap[k];
                 self.aap_begin[k] = mm;
-                mm += self.taap[k];
+                self.aap_span[k] = (mm as u64) | ((cnt as u64) << 32);
+                mm += cnt;
                 self.taap[k] = 0;
             }
             for j in 0..len1 {
@@ -143,8 +152,10 @@ impl QueryAap {
             }
             let mut mm = 0;
             for k in 0..256 {
+                let cnt = self.taap[k];
                 self.aap_begin[k] = mm;
-                mm += self.taap[k];
+                self.aap_span[k] = (mm as u64) | ((cnt as u64) << 32);
+                mm += cnt;
                 self.taap[k] = 0;
             }
             for j in 0..len1 {
@@ -171,6 +182,8 @@ pub struct Scratch {
     pub diag2: Vec<i32>,
     /// packed accumulator: low 32 bits diag, high 32 bits diag2 (one RMW per hit)
     pub dpk: Vec<u64>,
+    /// compact 16+16 packed accumulator when window sum cannot overflow u16
+    pub dpk32: Vec<u32>,
     pub score: Vec<i64>,
     pub back: Vec<u8>,
     pub seqbuf: Vec<u8>,
@@ -178,7 +191,7 @@ pub struct Scratch {
 
 impl Scratch {
     pub fn new() -> Scratch {
-        Scratch { diag: Vec::new(), diag2: Vec::new(), dpk: Vec::new(), score: Vec::new(), back: Vec::new(), seqbuf: Vec::new() }
+        Scratch { diag: Vec::new(), diag2: Vec::new(), dpk: Vec::new(), dpk32: Vec::new(), score: Vec::new(), back: Vec::new(), seqbuf: Vec::new() }
     }
 }
 
@@ -289,6 +302,10 @@ pub fn diag_test(
 ) -> DiagOut {
     let len2 = rep.len() as i32;
     let nall = (len1 + len2 - 1) as usize;
+    let max_cpx = if est { 4u64 } else { 2u64 };
+    if (band_width.max(0) as u64) * max_cpx * (len1.min(len2).max(0) as u64) < u16::MAX as u64 {
+        return diag_test_u32(est, rep, len1, q, sc, band_width, required_aa1, cluster_thd);
+    }
     if sc.diag.len() < nall + 1 {
         sc.diag.resize(nall + 1, 0);
         sc.diag2.resize(nall + 1, 0);
@@ -302,18 +319,23 @@ pub fn diag_test(
     dpk.fill(0);
     if !est {
         let len22 = (len2 - 1).max(0) as usize;
-        let mut i1 = (len1 - 1) as usize;
-        for i in 0..len22 {
-            let c22 = rep[i] as usize * 21 + rep[i + 1] as usize;
-            let inc = 1u64 | ((1 + (rep[i] != rep[i + 1]) as u64) << 32);
-            let j = q.taap[c22] as usize;
-            if j != 0 {
-                let m = q.aap_begin[c22] as usize;
-                for &p in &q.aap_list[m..m + j] {
-                    unsafe { *dpk.get_unchecked_mut(i1 - p as usize) += inc };
+        if len22 > 0 {
+            let mut i1 = (len1 - 1) as usize;
+            let mut r0 = rep[0] as usize;
+            for i in 0..len22 {
+                let r1 = unsafe { *rep.get_unchecked(i + 1) } as usize;
+                let c22 = r0 * 21 + r1;
+                let j = unsafe { *q.taap.get_unchecked(c22) } as usize;
+                if j != 0 {
+                    let inc = 1u64 | ((1 + (r0 != r1) as u64) << 32);
+                    let m = unsafe { *q.aap_begin.get_unchecked(c22) } as usize;
+                    for &p in unsafe { q.aap_list.get_unchecked(m..m + j) } {
+                        unsafe { *dpk.get_unchecked_mut(i1 - p as usize) += inc };
+                    }
                 }
+                r0 = r1;
+                i1 += 1;
             }
-            i1 += 1;
         }
     } else {
         let len22 = (len2 - 3).max(0) as usize;
@@ -340,10 +362,149 @@ pub fn diag_test(
     let lo = |v: u64| v as u32 as i32;
     let hi = |v: u64| (v >> 32) as u32 as i32;
     let nall = nall as i32;
-    let band_b = if required_aa1 - 1 >= 0 { required_aa1 - 1 } else { 0 };
+    let band_b = if required_aa1 > 0 { required_aa1 - 1 } else { 0 };
     let band_e = nall - band_b;
     let band_m = if band_b + band_width - 1 < band_e { band_b + band_width - 1 } else { band_e };
     let mut best = 0u64;
+    let mut max_diag2 = 0i32;
+    let mut imax_diag = 0i32;
+    let mut i = band_b;
+    while i <= band_m {
+        let v = dpk[i as usize];
+        best = best.wrapping_add(v);
+        if hi(v) > max_diag2 {
+            max_diag2 = hi(v);
+            imax_diag = i;
+        }
+        i += 1;
+    }
+    let mut best_score = lo(best);
+    let mut best_score2 = hi(best);
+    let mut from = band_b;
+    let mut end = band_m;
+    let mut score = best;
+    let mut k = from as usize;
+    let mut j = (band_m + 1) as usize;
+    let be = band_e.max(0) as usize;
+    while j < be {
+        let vj = dpk[j];
+        score = score.wrapping_add(vj).wrapping_sub(dpk[k]);
+        let score2 = hi(score);
+        if score2 > best_score2 {
+            from = k as i32 + 1;
+            end = j as i32;
+            best_score = lo(score);
+            best_score2 = score2;
+            if hi(vj) > max_diag2 {
+                max_diag2 = hi(vj);
+                imax_diag = j as i32;
+            }
+        }
+        j += 1;
+        k += 1;
+    }
+    let diag = |x: i32| lo(dpk[x as usize]);
+    let mut mlen = imax_diag;
+    if imax_diag > len1 {
+        mlen = nall - imax_diag;
+    }
+    let emax = ((1.0 - cluster_thd) * mlen as f64) as i32 + 1;
+    let mut j = from;
+    while j < imax_diag {
+        if (imax_diag - j) > emax || diag(j) < 1 {
+            best_score -= diag(j);
+            from += 1;
+        } else {
+            break;
+        }
+        j += 1;
+    }
+    let mut j = end;
+    while j > imax_diag {
+        if (j - imax_diag) > emax || diag(j) < 1 {
+            best_score -= diag(j);
+            end -= 1;
+        } else {
+            break;
+        }
+        j -= 1;
+    }
+    DiagOut { best_sum: best_score, band_left: from - len1 + 1, band_right: end - len1 + 1, band_center: imax_diag - len1 + 1 }
+}
+
+/// Compact u32-packed (diag: u16 | diag2: u16 << 16) variant of [`diag_test`].
+/// Caller guarantees window sums cannot overflow u16.
+#[allow(clippy::too_many_arguments)]
+fn diag_test_u32(
+    est: bool,
+    rep: &[u8],
+    len1: i32,
+    q: &QueryAap,
+    sc: &mut Scratch,
+    band_width: i32,
+    required_aa1: i32,
+    cluster_thd: f64,
+) -> DiagOut {
+    let len2 = rep.len() as i32;
+    let nall = (len1 + len2 - 1) as usize;
+    if sc.dpk32.len() < nall + 1 {
+        sc.dpk32.resize(nall + 1, 0);
+    }
+    let dpk = &mut sc.dpk32[..nall + 1];
+    dpk.fill(0);
+    if !est {
+        let len22 = (len2 - 1).max(0) as usize;
+        if len22 > 0 {
+            let mut i1 = (len1 - 1) as usize;
+            let mut r0 = rep[0] as usize;
+            for i in 0..len22 {
+                let r1 = unsafe { *rep.get_unchecked(i + 1) } as usize;
+                let sp = unsafe { *q.aap_span.get_unchecked(r0 * 21 + r1) };
+                let j = (sp >> 32) as usize;
+                if j != 0 {
+                    let inc = 1u32 | ((1 + (r0 != r1) as u32) << 16);
+                    let m = sp as u32 as usize;
+                    if j == 1 {
+                        let p = unsafe { *q.aap_list.get_unchecked(m) } as usize;
+                        unsafe { *dpk.get_unchecked_mut(i1 - p) += inc };
+                    } else {
+                        for &p in unsafe { q.aap_list.get_unchecked(m..m + j) } {
+                            unsafe { *dpk.get_unchecked_mut(i1 - p as usize) += inc };
+                        }
+                    }
+                }
+                r0 = r1;
+                i1 += 1;
+            }
+        }
+    } else {
+        let len22 = (len2 - 3).max(0) as usize;
+        let mut i1 = (len1 - 1) as usize;
+        for i in 0..len22 {
+            let (c0, c1, c2, c3) = (rep[i], rep[i + 1], rep[i + 2], rep[i + 3]);
+            if c0 < 4 && c1 < 4 && c2 < 4 && c3 < 4 {
+                let c22 = c0 as usize * 64 + c1 as usize * 16 + c2 as usize * 4 + c3 as usize;
+                let j = q.taap[c22] as usize;
+                if j != 0 {
+                    let cpx = 1 + (c0 != c1) as u32 + (c1 != c2) as u32 + (c2 != c3) as u32;
+                    let inc = 1u32 | (cpx << 16);
+                    let m = q.aap_begin[c22] as usize;
+                    for &p in &q.aap_list[m..m + j] {
+                        unsafe { *dpk.get_unchecked_mut(i1 - p as usize) += inc };
+                    }
+                }
+            }
+            i1 += 1;
+        }
+    }
+    let dpk = &sc.dpk32[..];
+    let lo = |v: u32| (v & 0xffff) as i32;
+    let hi = |v: u32| (v >> 16) as i32;
+    let nall = nall as i32;
+    let band_b = if required_aa1 > 0 { required_aa1 - 1 } else { 0 };
+    let band_e = nall - band_b;
+    let band_m = if band_b + band_width - 1 < band_e { band_b + band_width - 1 } else { band_e };
+    let mut best = 0u32;
     let mut max_diag2 = 0i32;
     let mut imax_diag = 0i32;
     let mut i = band_b;
