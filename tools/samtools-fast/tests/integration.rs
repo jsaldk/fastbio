@@ -38,7 +38,7 @@ fn test_version_and_info() {
     let out = Command::new(bin_path()).arg("--version").output().unwrap();
     assert!(out.status.success());
     let s = String::from_utf8_lossy(&out.stdout);
-    assert!(s.contains("samtools 1.7 (samtools-fast 0.2.0)"));
+    assert!(s.contains(concat!("samtools 1.7 (samtools-fast ", env!("CARGO_PKG_VERSION"), ")")));
 
     let info = Command::new(bin_path()).arg("--info").output().unwrap();
     assert!(info.status.success());

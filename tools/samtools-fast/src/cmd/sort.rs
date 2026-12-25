@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use rayon::prelude::*;
 
 use crate::bam::{strnum_cmp, BamHeader, BamReader, BamRecRef};
-use crate::bgzf::{compress_bgzf_block, BgzfWriter, BGZF_BLOCK_SIZE, BGZF_EOF_BLOCK};
+use crate::bgzf::{compress_bgzf_block, compress_bgzf_block_into, BgzfWriter, BGZF_BLOCK_SIZE, BGZF_EOF_BLOCK};
 use crate::io_util::{init_thread_pool, AlignmentInput};
 use crate::sam::format_bam_to_sam;
 
@@ -379,22 +379,22 @@ where
         block_ranges.push((b_start, n_entries));
     }
 
-    let compress_range = |start_i: usize, end_i: usize| -> io::Result<Vec<u8>> {
-        let mut raw_blk = Vec::with_capacity(BGZF_BLOCK_SIZE);
+    let compress_range = |start_i: usize, end_i: usize, raw_blk: &mut Vec<u8>, out: &mut Vec<u8>| -> io::Result<()> {
+        raw_blk.clear();
         for idx in start_i..end_i {
             let (off, len) = get_off_len(idx);
             raw_blk.extend_from_slice(&len.to_le_bytes());
             raw_blk.extend_from_slice(&slab[off as usize..off as usize + len as usize]);
         }
+        out.clear();
         if raw_blk.len() <= BGZF_BLOCK_SIZE {
-            compress_bgzf_block(&raw_blk, comp_level)
+            compress_bgzf_block_into(raw_blk, comp_level, out)
         } else {
             // Single oversized record (>65280 bytes): split across BGZF blocks
-            let mut out = Vec::new();
             for ch in raw_blk.chunks(BGZF_BLOCK_SIZE) {
-                out.extend_from_slice(&compress_bgzf_block(ch, comp_level)?);
+                compress_bgzf_block_into(ch, comp_level, out)?;
             }
-            Ok(out)
+            Ok(())
         }
     };
 
@@ -403,16 +403,25 @@ where
         for batch in block_ranges.chunks(batch_sz) {
             let compressed: io::Result<Vec<Vec<u8>>> = batch
                 .par_iter()
-                .map(|&(s, e)| compress_range(s, e))
+                .map_init(
+                    || Vec::with_capacity(BGZF_BLOCK_SIZE),
+                    |raw_blk, &(s, e)| {
+                        let mut out = Vec::with_capacity(BGZF_BLOCK_SIZE / 2 + 64);
+                        compress_range(s, e, raw_blk, &mut out)?;
+                        Ok(out)
+                    },
+                )
                 .collect();
             for blk in compressed? {
                 w.write_all(&blk)?;
             }
         }
     } else {
+        let mut raw_blk = Vec::with_capacity(BGZF_BLOCK_SIZE);
+        let mut comp_blk = Vec::with_capacity(BGZF_BLOCK_SIZE / 2 + 64);
         for &(s, e) in &block_ranges {
-            let blk = compress_range(s, e)?;
-            w.write_all(&blk)?;
+            compress_range(s, e, &mut raw_blk, &mut comp_blk)?;
+            w.write_all(&comp_blk)?;
         }
     }
 

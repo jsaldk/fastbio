@@ -592,7 +592,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><b><a href="tools/samtools-fast/README.md">samtools-fast</a></b><br><sub>samtools 1.7 · <a href="https://github.com/samtools/samtools">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btp352">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-5-2-15-9x.svg" alt="5.2-15.9x"><br><sub>55.0× <code>faidx</code> · 15.8× <code>depth</code> · 1.71× <code>index</code> · 1.46× <code>fastq</code> · v0.2.0</sub></td>
+      <td><img height="20" src="assets/badges/cpu-5-2-15-9x.svg" alt="5.2-15.9x"><br><sub>55.0× <code>faidx</code> · 15.8× <code>depth</code> · 1.71× <code>index</code> · 1.46× <code>fastq</code> · v0.3.0: 1.45× <code>depth</code> (8t) / 1.42× (16t) · 1.20× <code>index</code> (16t) vs v0.2.0</sub></td>
       <td><sub>0.55s → <b>0.01s</b> (<code>faidx</code>) · 4.43s → <b>0.28s</b> (<code>depth</code>)</sub></td>
       <td><sub>166M → <b>37M</b> <code>view -b</code> (−4.5×) · <b>6M</b> <code>faidx</code> (0 VRAM)</sub></td>
       <td><sub>100% byte-exact · <code>quickcheck</code> + <code>--simd</code></sub></td>

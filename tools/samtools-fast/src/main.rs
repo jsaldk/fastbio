@@ -10,12 +10,12 @@ mod simd;
 use std::process;
 
 fn print_version() {
-    println!("samtools 1.7 (samtools-fast 0.2.0)");
+    println!("samtools 1.7 (samtools-fast {})", env!("CARGO_PKG_VERSION"));
     println!("Using pure-Rust zlib-rs parallel BGZF + C11 SIMD ({})", simd::backend_name());
 }
 
 fn print_help() {
-    eprintln!("Program: samtools (samtools-fast 0.2.0, drop-in for samtools 1.7)");
+    eprintln!("Program: samtools (samtools-fast {}, drop-in for samtools 1.7)", env!("CARGO_PKG_VERSION"));
     eprintln!("Usage:   samtools <command> [options]");
     eprintln!();
     eprintln!("Commands:");
@@ -101,7 +101,7 @@ fn main() {
             Ok(0)
         }
         "--info" => {
-            println!("samtools-fast 0.2.0 (samtools 1.7 drop-in)");
+            println!("samtools-fast {} (samtools 1.7 drop-in)", env!("CARGO_PKG_VERSION"));
             println!("device: cpu");
             println!("simd_backend: {}", simd::backend_name());
             println!("bgzf_engine: zlib-rs (parallel block-level)");

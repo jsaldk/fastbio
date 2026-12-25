@@ -11,7 +11,7 @@ Clean-room, zero-dependency Rust + C11 SIMD (`AVX-512` / `AVX2` / scalar runtime
 
 ## Highlights
 
-- **Version:** `0.2.0` (eliminates all clippy warnings/errors, adds `--simd {auto,avx512,avx2,scalar}` and `--device cpu` global flags, streams `view -b` SAM->BAM and `faidx` indexing with bounded buffers for **3.5x–4.7x lower peak RSS**, and uses zero-fill-free `spare_capacity_mut()` SIMD append helpers).
+- **Version:** `0.3.0` (pipelines `depth` BGZF decompression via `rayon::join` double-buffering, adds a single-CIGAR-op `DepthRing` fast path and pre-reserved direct buffer formatting in `depth`, adds zero-allocation `compress_bgzf_block_into` with reusable scratch buffers across `bgzf`/`sort`/`view`, and derives `--version`/`--info`/`--help` versions from `Cargo.toml`).
 - **Up to 15.9x faster** matched multi-threaded (and up to **11.9x faster** single-threaded) across 800,400-read 150 bp paired-end BAM and 50 Mbp FASTA benchmarks — with **100% exact 0-byte MD5 parity** verified against unmodified `samtools 1.7` across all 11 subcommands.
 - **100% Bidirectional BAM/BAI Interoperability:** BAM and `.bai` files written by `samtools-fast` pass `samtools quickcheck`, `samtools idxstats`, and `samtools view <region>` in stock `samtools 1.7` identically, and vice versa.
 - **Zero external runtime dependencies:** dynamically links only standard C runtime libraries (`libc`, `libm`, `libgcc_s`). Parallel block-level BGZF decompression and compression are built in using pure-Rust `zlib-rs` + hardware-accelerated `crc32fast`.
@@ -54,6 +54,30 @@ idxstats (BAI)      |  0.005s |  0.006s |  0.97x |       - |       - |      - | 
 ```
 
 Note on `depth (default)` at 16t: upstream `samtools 1.7 depth` does not parallelize BGZF decoding, whereas `samtools-fast depth -@ 15` accelerates BGZF decompression in parallel while running an O(1)-span ring-buffer coverage sweep with an incremental ASCII decimal counter.
+
+## v0.2.0 -> v0.3.0 Performance Delta
+
+Measured on an AMD EPYC 7452 (AVX2 backend, pure CPU, 0 MiB VRAM), interleaved median of **5 runs** per side writing stdout/output to `/dev/null` on a 500,000-read 150 bp paired-end BAM (`22 MB` sorted / `65 MB` unsorted / `181 MB` SAM, 16 chromosomes), with 0-byte MD5 parity verified across `auto`, `scalar`, and `avx2` at `1t`, `8t`, and `16t`:
+
+```text
+Workload | Thr | v0.2.0 wall (cpu)   | v0.3.0 wall (cpu)   | Wall Spd | CPU Spd
+---------+-----+---------------------+---------------------+----------+--------
+depth    | 1t  | 0.650s (0.640s cpu) | 0.540s (0.530s cpu) |    1.20x |   1.21x
+depth    | 8t  | 0.550s (0.780s cpu) | 0.380s (0.640s cpu) |    1.45x |   1.22x
+depth    | 16t | 0.540s (0.810s cpu) | 0.380s (0.710s cpu) |    1.42x |   1.14x
+view_s2b | 1t  | 2.650s (2.640s cpu) | 2.650s (2.640s cpu) |    1.00x |   1.00x
+view_s2b | 8t  | 0.450s (2.740s cpu) | 0.460s (2.760s cpu) |    0.98x |   0.99x
+view_s2b | 16t | 0.340s (3.450s cpu) | 0.340s (3.340s cpu) |    1.00x |   1.03x
+sort     | 1t  | 1.630s (1.630s cpu) | 1.620s (1.610s cpu) |    1.01x |   1.01x
+sort     | 8t  | 0.300s (1.810s cpu) | 0.300s (1.870s cpu) |    1.00x |   0.97x
+sort     | 16t | 0.250s (2.180s cpu) | 0.250s (2.170s cpu) |    1.00x |   1.00x
+flagstat | 16t | 0.040s (0.320s cpu) | 0.040s (0.310s cpu) |    1.00x |   1.03x
+index    | 16t | 0.060s (0.350s cpu) | 0.050s (0.350s cpu) |    1.20x |   1.00x
+view_b2s | 16t | 0.080s (0.550s cpu) | 0.090s (0.590s cpu) |    0.89x |   0.93x
+fastq    | 16t | 0.130s (0.910s cpu) | 0.130s (0.890s cpu) |    1.00x |   1.02x
+```
+
+`view_s2b` and `sort` are bound by pure-Rust `zlib-rs` deflate (~85%+ of user CPU at level 6); `depth` improves **1.20x–1.45x** wall-clock (**1.14x–1.22x** CPU) from pipelined BGZF overlap, single-op CIGAR fast path, and direct pre-reserved buffer emission.
 
 ## Architecture
 

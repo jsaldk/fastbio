@@ -94,22 +94,48 @@ impl DepthRing {
         if rpos < 0 || n_cigar == 0 {
             return;
         }
-        let rend = rec.end_pos();
-        if rend <= rpos {
-            return;
-        }
-        let needed = (rend - self.cur_pos.min(rpos)).max(0) as usize;
-        if needed + 4 > self.mask + 1 {
-            self.ensure_span(needed);
-        }
-        if rend > self.max_span_end {
-            self.max_span_end = rend;
-        }
-
         let cigar_base = rec.cigar_offset();
-        let mask = self.mask;
 
         if self.use_diff {
+            if n_cigar == 1 {
+                let op_len = u32::from_le_bytes([
+                    rec.raw[cigar_base],
+                    rec.raw[cigar_base + 1],
+                    rec.raw[cigar_base + 2],
+                    rec.raw[cigar_base + 3],
+                ]);
+                let len = (op_len >> 4) as i32;
+                let op = op_len & 0x0F;
+                if (op == 0 || op == 7 || op == 8) && len > 0 {
+                    let rend = rpos + len;
+                    let needed = (rend - self.cur_pos.min(rpos)).max(0) as usize;
+                    if needed + 4 > self.mask + 1 {
+                        self.ensure_span(needed);
+                    }
+                    if rend > self.max_span_end {
+                        self.max_span_end = rend;
+                    }
+                    if rend > self.cur_pos {
+                        let mask = self.mask;
+                        let adj_beg = rpos.max(self.cur_pos);
+                        self.ring_diff[(adj_beg as usize) & mask] += 1;
+                        self.ring_diff[(rend as usize) & mask] -= 1;
+                    }
+                }
+                return;
+            }
+            let rend = rec.end_pos();
+            if rend <= rpos {
+                return;
+            }
+            let needed = (rend - self.cur_pos.min(rpos)).max(0) as usize;
+            if needed + 4 > self.mask + 1 {
+                self.ensure_span(needed);
+            }
+            if rend > self.max_span_end {
+                self.max_span_end = rend;
+            }
+            let mask = self.mask;
             let mut ref_p = rpos;
             for i in 0..n_cigar {
                 let off = cigar_base + i * 4;
@@ -141,6 +167,18 @@ impl DepthRing {
                 }
             }
         } else {
+            let rend = rec.end_pos();
+            if rend <= rpos {
+                return;
+            }
+            let needed = (rend - self.cur_pos.min(rpos)).max(0) as usize;
+            if needed + 4 > self.mask + 1 {
+                self.ensure_span(needed);
+            }
+            if rend > self.max_span_end {
+                self.max_span_end = rend;
+            }
+            let mask = self.mask;
             let qual = rec.qual();
             let has_qual = !qual.is_empty() && qual[0] != 0xFF;
             let min_q = self.min_baseq;
@@ -493,12 +531,12 @@ pub fn run(args: &[String]) -> io::Result<()> {
         c.advance_peek()?;
     }
 
-    // Fast path for single BAM without BED/region (direct StdoutLock writes — zero double buffering!)
+    // Fast path for single BAM without BED/region (direct 1 MB stdout chunk writes, pipelined BGZF)
     if cursors.len() == 1 && bed.is_none() && region_filter.is_none() {
-        let mut stdout_lock = io::stdout().lock();
+        let mut stdout = io::stdout();
         let mut line_buf = Vec::with_capacity(2 * 1024 * 1024);
-        run_single_bam_fast(&mut cursors[0], &hdr, all_mode, &mut stdout_lock, &mut line_buf)?;
-        return stdout_lock.flush();
+        run_single_bam_fast(&mut cursors[0], &hdr, all_mode, &mut stdout, &mut line_buf)?;
+        return stdout.flush();
     }
 
     let mut out = BufWriter::with_capacity(2 * 1024 * 1024, io::stdout().lock());
@@ -630,7 +668,7 @@ fn run_single_bam_fast(
     cursor: &mut BamDepthCursor,
     hdr: &BamHeader,
     all_mode: u8,
-    out: &mut io::StdoutLock<'_>,
+    out: &mut io::Stdout,
     line_buf: &mut Vec<u8>,
 ) -> io::Result<()> {
     let mut ibuf = itoa::Buffer::new();
@@ -648,7 +686,7 @@ fn run_single_bam_fast(
         emit_zeros: bool,
         line_buf: &mut Vec<u8>,
         ibuf: &mut itoa::Buffer,
-        out: &mut io::StdoutLock<'_>,
+        out: &mut io::Stdout,
     ) -> io::Result<()> {
         if ring.cur_pos >= until_pos {
             return Ok(());
@@ -678,43 +716,71 @@ fn run_single_bam_fast(
             until_pos.min(ring.max_span_end)
         };
         let rlen = rname.len();
+        let max_line = rlen + 32;
+        let flush_thresh = 1024 * 1024;
+        if line_buf.capacity() < flush_thresh + max_line {
+            line_buf.reserve(flush_thresh + max_line - line_buf.len());
+        }
 
+        let rname_ptr = rname.as_ptr();
         while ring.cur_pos < stop {
-            let d = ring.pop_cur();
-            line_buf.reserve(rlen + 28);
-            line_buf.extend_from_slice(rname);
-            line_buf.push(b'\t');
-            line_buf.extend_from_slice(&pos_ascii[pos_start..12]);
-            line_buf.push(b'\t');
-            if d < 10 {
-                line_buf.push(b'0' + d as u8);
-            } else if d < 100 {
-                line_buf.push(b'0' + (d / 10) as u8);
-                line_buf.push(b'0' + (d % 10) as u8);
-            } else {
-                line_buf.extend_from_slice(ibuf.format(d).as_bytes());
-            }
-            line_buf.push(b'\n');
-
-            // Increment ASCII decimal counter in-place
-            let mut k = 11usize;
-            loop {
-                if pos_ascii[k] < b'9' {
-                    pos_ascii[k] += 1;
-                    break;
-                }
-                pos_ascii[k] = b'0';
-                if k == pos_start {
-                    pos_start -= 1;
-                    pos_ascii[pos_start] = b'1';
-                    break;
-                }
-                k -= 1;
-            }
-
-            if line_buf.len() >= 1024 * 1024 {
+            let mut cur_len = line_buf.len();
+            if cur_len >= flush_thresh {
                 out.write_all(line_buf)?;
                 line_buf.clear();
+                cur_len = 0;
+            }
+            let avail_lines = (line_buf.capacity() - cur_len) / max_line;
+            let batch_end = stop.min(ring.cur_pos.saturating_add(avail_lines.max(1) as i32));
+            let base_ptr = line_buf.as_mut_ptr();
+            while ring.cur_pos < batch_end {
+                let d = ring.pop_cur();
+                let pos_len = 12 - pos_start;
+                unsafe {
+                    let mut p = base_ptr.add(cur_len);
+                    std::ptr::copy_nonoverlapping(rname_ptr, p, rlen);
+                    p = p.add(rlen);
+                    *p = b'\t';
+                    p = p.add(1);
+                    std::ptr::copy_nonoverlapping(pos_ascii.as_ptr().add(pos_start), p, pos_len);
+                    p = p.add(pos_len);
+                    *p = b'\t';
+                    p = p.add(1);
+                    if d < 10 {
+                        *p = b'0' + d as u8;
+                        p = p.add(1);
+                    } else if d < 100 {
+                        *p = b'0' + (d / 10) as u8;
+                        *p.add(1) = b'0' + (d % 10) as u8;
+                        p = p.add(2);
+                    } else {
+                        let s = ibuf.format(d).as_bytes();
+                        std::ptr::copy_nonoverlapping(s.as_ptr(), p, s.len());
+                        p = p.add(s.len());
+                    }
+                    *p = b'\n';
+                    p = p.add(1);
+                    cur_len = p.offset_from(base_ptr) as usize;
+                }
+
+                // Increment ASCII decimal counter in-place
+                let mut k = 11usize;
+                loop {
+                    if pos_ascii[k] < b'9' {
+                        pos_ascii[k] += 1;
+                        break;
+                    }
+                    pos_ascii[k] = b'0';
+                    if k == pos_start {
+                        pos_start -= 1;
+                        pos_ascii[pos_start] = b'1';
+                        break;
+                    }
+                    k -= 1;
+                }
+            }
+            unsafe {
+                line_buf.set_len(cur_len);
             }
         }
         if ring.cur_pos < until_pos {
@@ -732,7 +798,7 @@ fn run_single_bam_fast(
         all_mode: u8,
         line_buf: &mut Vec<u8>,
         ibuf: &mut itoa::Buffer,
-        out: &mut io::StdoutLock<'_>,
+        out: &mut io::Stdout,
     ) -> io::Result<()> {
         if tid < 0 {
             return Ok(());
@@ -752,7 +818,7 @@ fn run_single_bam_fast(
         hdr: &BamHeader,
         line_buf: &mut Vec<u8>,
         ibuf: &mut itoa::Buffer,
-        out: &mut io::StdoutLock<'_>,
+        out: &mut io::Stdout,
     ) -> io::Result<()> {
         for t in from_tid..to_tid {
             let rname = hdr.refs[t as usize].0.as_bytes();
@@ -771,14 +837,7 @@ fn run_single_bam_fast(
         Ok(())
     }
 
-    let handle_rec = |rec: BamRecRef<'_>,
-                      ring: &mut DepthRing,
-                      cur_tid: &mut i32,
-                      cur_ref_len: &mut i32,
-                      line_buf: &mut Vec<u8>,
-                      ibuf: &mut itoa::Buffer,
-                      out: &mut io::StdoutLock<'_>|
-     -> io::Result<()> {
+    let mut handle_rec = |rec: BamRecRef<'_>| -> io::Result<()> {
         if (rec.flag() & DEPTH_DEFAULT_EXCL) != 0 {
             return Ok(());
         }
@@ -793,48 +852,29 @@ fn run_single_bam_fast(
         if tid < 0 || pos < 0 || (tid as usize) >= n_ref {
             return Ok(());
         }
-        if tid != *cur_tid {
-            finish_tid(ring, *cur_tid, hdr, *cur_ref_len, all_mode, line_buf, ibuf, out)?;
+        if tid != cur_tid {
+            finish_tid(&mut cursor.ring, cur_tid, hdr, cur_ref_len, all_mode, line_buf, &mut ibuf, out)?;
             if all_mode >= 2 {
-                emit_empty_tids(*cur_tid + 1, tid, hdr, line_buf, ibuf, out)?;
+                emit_empty_tids(cur_tid + 1, tid, hdr, line_buf, &mut ibuf, out)?;
             }
-            *cur_tid = tid;
-            *cur_ref_len = hdr.refs[tid as usize].1 as i32;
-            ring.reset(0);
+            cur_tid = tid;
+            cur_ref_len = hdr.refs[tid as usize].1 as i32;
+            cursor.ring.reset(0);
         }
-        if pos > ring.cur_pos {
+        if pos > cursor.ring.cur_pos {
             let rname = hdr.refs[tid as usize].0.as_bytes();
-            let until = pos.min(*cur_ref_len);
-            emit_positions(ring, rname, until, all_mode >= 1, line_buf, ibuf, out)?;
+            let until = pos.min(cur_ref_len);
+            emit_positions(&mut cursor.ring, rname, until, all_mode >= 1, line_buf, &mut ibuf, out)?;
         }
-        ring.add_read(rec);
+        cursor.ring.add_read(rec);
         Ok(())
     };
 
     if let Some(first_raw) = cursor.peek_rec.take() {
-        let rec = BamRecRef::from_validated(&first_raw);
-        handle_rec(
-            rec,
-            &mut cursor.ring,
-            &mut cur_tid,
-            &mut cur_ref_len,
-            line_buf,
-            &mut ibuf,
-            out,
-        )?;
+        handle_rec(BamRecRef::from_validated(&first_raw))?;
     }
 
-    while let Some(rec) = cursor.reader.next_record()? {
-        handle_rec(
-            rec,
-            &mut cursor.ring,
-            &mut cur_tid,
-            &mut cur_ref_len,
-            line_buf,
-            &mut ibuf,
-            out,
-        )?;
-    }
+    cursor.reader.for_each_record_pipelined(handle_rec)?;
 
     finish_tid(&mut cursor.ring, cur_tid, hdr, cur_ref_len, all_mode, line_buf, &mut ibuf, out)?;
     if all_mode >= 2 {

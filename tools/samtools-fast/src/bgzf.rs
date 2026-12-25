@@ -240,14 +240,15 @@ pub fn decompress_bgzf_into(block: &[u8], meta: BgzfBlockMeta, dst: &mut [u8]) -
     Ok(())
 }
 
-/// Compress a chunk (<= BGZF_BLOCK_SIZE bytes) into a complete RFC 1952 BGZF block.
-pub fn compress_bgzf_block(data: &[u8], level: u32) -> io::Result<Vec<u8>> {
+/// Compress a chunk (<= BGZF_BLOCK_SIZE bytes) and append the complete RFC 1952 BGZF block to `out`.
+pub fn compress_bgzf_block_into(data: &[u8], level: u32, out: &mut Vec<u8>) -> io::Result<()> {
     debug_assert!(data.len() <= BGZF_BLOCK_SIZE);
     let crc = crc32fast::hash(data);
     let isize_u32 = data.len() as u32;
 
     if level == 0 {
-        return Ok(encode_stored_bgzf_block(data, crc, isize_u32));
+        encode_stored_bgzf_block_into(data, crc, isize_u32, out);
+        return Ok(());
     }
 
     TL_COMP_BUF.with(|buf_cell| {
@@ -274,27 +275,39 @@ pub fn compress_bgzf_block(data: &[u8], level: u32) -> io::Result<Vec<u8>> {
 
         let clen = match compressed_len {
             Some(n) if 18 + n + 8 <= BGZF_MAX_BLOCK_SIZE => n,
-            _ => return Ok(encode_stored_bgzf_block(data, crc, isize_u32)),
+            _ => {
+                encode_stored_bgzf_block_into(data, crc, isize_u32, out);
+                return Ok(());
+            }
         };
 
         let total_size = 18 + clen + 8;
         write_bgzf_header_and_trailer(&mut scratch, total_size, crc, isize_u32);
-        Ok(scratch[..total_size].to_vec())
+        out.extend_from_slice(&scratch[..total_size]);
+        Ok(())
     })
 }
 
-fn encode_stored_bgzf_block(data: &[u8], crc: u32, isize_u32: u32) -> Vec<u8> {
+/// Compress a chunk (<= BGZF_BLOCK_SIZE bytes) into a complete RFC 1952 BGZF block.
+pub fn compress_bgzf_block(data: &[u8], level: u32) -> io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(data.len().min(BGZF_BLOCK_SIZE) / 2 + 64);
+    compress_bgzf_block_into(data, level, &mut out)?;
+    Ok(out)
+}
+
+fn encode_stored_bgzf_block_into(data: &[u8], crc: u32, isize_u32: u32, out: &mut Vec<u8>) {
     let len = data.len() as u16;
     let nlen = !len;
     let clen = 5 + data.len();
     let total_size = 18 + clen + 8;
-    let mut out = vec![0u8; total_size];
-    out[18] = 0x01;
-    out[19..21].copy_from_slice(&len.to_le_bytes());
-    out[21..23].copy_from_slice(&nlen.to_le_bytes());
-    out[23..23 + data.len()].copy_from_slice(data);
-    write_bgzf_header_and_trailer(&mut out, total_size, crc, isize_u32);
-    out
+    let start = out.len();
+    out.resize(start + total_size, 0);
+    let blk = &mut out[start..start + total_size];
+    blk[18] = 0x01;
+    blk[19..21].copy_from_slice(&len.to_le_bytes());
+    blk[21..23].copy_from_slice(&nlen.to_le_bytes());
+    blk[23..23 + data.len()].copy_from_slice(data);
+    write_bgzf_header_and_trailer(blk, total_size, crc, isize_u32);
 }
 
 #[inline]
@@ -370,6 +383,7 @@ pub struct BgzfReader {
     /// File byte offset corresponding to `comp_buf[comp_pos]`.
     coffset: u64,
     eof_reached: bool,
+    metas_buf: Vec<BgzfBlockMeta>,
 }
 
 impl BgzfReader {
@@ -439,6 +453,7 @@ impl BgzfReader {
             comp_len,
             coffset: 0,
             eof_reached,
+            metas_buf: Vec::with_capacity(batch_blocks),
         })
     }
 
@@ -549,16 +564,16 @@ impl BgzfReader {
         }
 
         // Scan up to `limit` complete BGZF blocks inside `comp_buf`
-        let mut metas: Vec<BgzfBlockMeta> = Vec::with_capacity(limit);
+        self.metas_buf.clear();
         let mut total_uncomp: usize = 0;
 
-        while metas.len() < limit {
+        while self.metas_buf.len() < limit {
             let avail = self.comp_len - self.comp_pos;
             if avail == 0 {
                 break;
             }
             if avail < 18 {
-                if !self.eof_reached && metas.is_empty() {
+                if !self.eof_reached && self.metas_buf.is_empty() {
                     self.refill_comp_buf(BGZF_MAX_BLOCK_SIZE)?;
                     if self.comp_len - self.comp_pos < 18 {
                         return Err(io::Error::new(
@@ -586,7 +601,7 @@ impl BgzfReader {
             }
             let xlen = u16::from_le_bytes([slice[10], slice[11]]) as usize;
             if 12 + xlen > slice.len() {
-                if !self.eof_reached && metas.is_empty() {
+                if !self.eof_reached && self.metas_buf.is_empty() {
                     self.refill_comp_buf(BGZF_MAX_BLOCK_SIZE)?;
                     continue;
                 }
@@ -620,7 +635,7 @@ impl BgzfReader {
             };
 
             if bsize > slice.len() {
-                if !self.eof_reached && metas.is_empty() {
+                if !self.eof_reached && self.metas_buf.is_empty() {
                     self.refill_comp_buf(bsize.max(BGZF_MAX_BLOCK_SIZE))?;
                     if self.comp_len - self.comp_pos < bsize {
                         return Err(io::Error::new(
@@ -652,10 +667,10 @@ impl BgzfReader {
             total_uncomp += meta.isize;
             self.comp_pos += meta.block_size;
             self.coffset += meta.block_size as u64;
-            metas.push(meta);
+            self.metas_buf.push(meta);
         }
 
-        if metas.is_empty() {
+        if self.metas_buf.is_empty() {
             batch.slab.truncate(prefix_len);
             return Ok(false);
         }
@@ -669,10 +684,11 @@ impl BgzfReader {
         }
 
         let cbuf: &[u8] = &self.comp_buf;
+        let metas: &[BgzfBlockMeta] = &self.metas_buf;
         if self.threads > 1 && metas.len() >= 4 {
             let mut out_slices: Vec<&mut [u8]> = Vec::with_capacity(metas.len());
             let mut rem = &mut batch.slab[prefix_len..];
-            for meta in &metas {
+            for meta in metas {
                 let (head, tail) = rem.split_at_mut(meta.isize);
                 out_slices.push(head);
                 rem = tail;
@@ -689,7 +705,7 @@ impl BgzfReader {
                 })?;
         } else {
             let mut off = prefix_len;
-            for meta in &metas {
+            for meta in metas {
                 decompress_bgzf_into(
                     &cbuf[meta.buf_offset..meta.buf_offset + meta.block_size],
                     *meta,
@@ -811,7 +827,8 @@ fn compress_and_write_slice_to<W: Write>(
         }
     } else {
         for chunk in data.chunks(BGZF_BLOCK_SIZE) {
-            let blk = compress_bgzf_block(chunk, level)?;
+            let mut blk = Vec::with_capacity(BGZF_BLOCK_SIZE / 2 + 64);
+            compress_bgzf_block_into(chunk, level, &mut blk)?;
             inner.write_all(&blk)?;
         }
     }

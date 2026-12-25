@@ -5,7 +5,7 @@ use rayon::prelude::*;
 
 use crate::bai::{find_bai_path, BaiIndex};
 use crate::bam::{BamHeader, BamReader, BamRecRef};
-use crate::bgzf::{compress_bgzf_block, BgzfWriter, BGZF_BLOCK_SIZE, BGZF_EOF_BLOCK};
+use crate::bgzf::{compress_bgzf_block, compress_bgzf_block_into, BgzfWriter, BGZF_BLOCK_SIZE, BGZF_EOF_BLOCK};
 use crate::io_util::{init_thread_pool, split_newline_chunks, AlignmentInput};
 use crate::region::{parse_region, BedIntervals, Region};
 use crate::sam::{format_bam_to_sam, parse_sam_line_to_bam};
@@ -348,11 +348,11 @@ pub fn run(args: &[String]) -> io::Result<()> {
                         if raw_block.len() >= BGZF_BLOCK_SIZE {
                             let mut off = 0;
                             while off + BGZF_BLOCK_SIZE <= raw_block.len() {
-                                let blk = compress_bgzf_block(
+                                compress_bgzf_block_into(
                                     &raw_block[off..off + BGZF_BLOCK_SIZE],
                                     comp_level,
+                                    &mut comp_out,
                                 )?;
-                                comp_out.extend_from_slice(&blk);
                                 off += BGZF_BLOCK_SIZE;
                             }
                             let rem = raw_block.len() - off;
@@ -363,8 +363,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
                         }
                     }
                     if !raw_block.is_empty() {
-                        let blk = compress_bgzf_block(&raw_block, comp_level)?;
-                        comp_out.extend_from_slice(&blk);
+                        compress_bgzf_block_into(&raw_block, comp_level, &mut comp_out)?;
                     }
                     Ok(comp_out)
                 };
@@ -811,11 +810,11 @@ fn stream_sam_to_bam<R: Read>(
             if raw_block.len() >= BGZF_BLOCK_SIZE {
                 let mut off = 0;
                 while off + BGZF_BLOCK_SIZE <= raw_block.len() {
-                    let blk = compress_bgzf_block(
+                    compress_bgzf_block_into(
                         &raw_block[off..off + BGZF_BLOCK_SIZE],
                         comp_level,
+                        &mut comp_out,
                     )?;
-                    comp_out.extend_from_slice(&blk);
                     off += BGZF_BLOCK_SIZE;
                 }
                 let rem = raw_block.len() - off;
@@ -826,8 +825,7 @@ fn stream_sam_to_bam<R: Read>(
             }
         }
         if !raw_block.is_empty() {
-            let blk = compress_bgzf_block(&raw_block, comp_level)?;
-            comp_out.extend_from_slice(&blk);
+            compress_bgzf_block_into(&raw_block, comp_level, &mut comp_out)?;
         }
         Ok(comp_out)
     };
