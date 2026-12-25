@@ -4,8 +4,10 @@ use crate::cli::{DeviceMode, KmcOpts};
 use crate::cuda_dl::CudaBackend;
 use crate::db::{self, SortedBucket128, SortedBucket64, NUM_BUCKETS};
 use crate::kmer::{
-    radix_sort_soa_u128_u32, radix_sort_soa_u128_u64, radix_sort_soa_u64_u32,
-    radix_sort_soa_u64_u64, WideKmerState,
+    radix_sort_soa_u128_u32_with_scratch, radix_sort_soa_u128_u64_with_scratch,
+    radix_sort_soa_u64_u32, radix_sort_soa_u64_u32_with_scratch,
+    radix_sort_soa_u64_u64_with_scratch, RadixScratchU128U32, RadixScratchU128U64,
+    RadixScratchU64U32, RadixScratchU64U64, WideKmerState,
 };
 use crate::seqio::{
     detect_format, fasta_lookback_bases, is_gzip_magic, parse_fasta_slice, parse_fastq_slice,
@@ -61,7 +63,7 @@ impl PartTable64 {
 
     #[inline(always)]
     fn hash_slot(&self, key: u64) -> usize {
-        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> self.shift) as usize & self.mask
+        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> self.shift) as usize
     }
 
     #[cold]
@@ -75,8 +77,7 @@ impl PartTable64 {
         for i in 0..self.keys.len() {
             let k = unsafe { *self.keys.get_unchecked(i) };
             if k != EMPTY_KEY64 {
-                let mut slot =
-                    (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> new_shift) as usize & new_mask;
+                let mut slot = (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> new_shift) as usize;
                 while unsafe { *new_keys.get_unchecked(slot) } != EMPTY_KEY64 {
                     slot = (slot + 1) & new_mask;
                 }
@@ -136,13 +137,13 @@ impl PartTable64 {
         }
     }
 
-    fn insert_slice(&mut self, kmers: &[u64]) {
+    fn insert_slice(&mut self, kmers: &[u64], init_hint: usize) {
         let n = kmers.len();
         if n == 0 {
             return;
         }
         if self.keys.is_empty() {
-            let init = (n / 2).clamp(1024, 1 << 17);
+            let init = init_hint.max(n * 2).clamp(1024, 1 << 18);
             self.ensure_init(init);
         }
         const PREFETCH_DIST: usize = 8;
@@ -195,6 +196,8 @@ impl PartTable64 {
         max_count: u64,
         max_counter: u64,
         sort_bits: u32,
+        sc32: &mut RadixScratchU64U32,
+        sc64: &mut RadixScratchU64U64,
     ) -> (SortedBucket64, CountStats) {
         if self.len == 0 || self.keys.is_empty() {
             self.keys = Vec::new();
@@ -237,7 +240,7 @@ impl PartTable64 {
             }
             self.keys = Vec::new();
             self.counts = Vec::new();
-            radix_sort_soa_u64_u32(&mut out_k, &mut out_c, sort_bits);
+            radix_sort_soa_u64_u32_with_scratch(&mut out_k, &mut out_c, sort_bits, sc32);
             (
                 SortedBucket64 {
                     keys: out_k,
@@ -281,7 +284,7 @@ impl PartTable64 {
             self.counts = Vec::new();
             self.overflow = HashMap::new();
             if any_over_u32 {
-                radix_sort_soa_u64_u64(&mut out_k, &mut out_c64, sort_bits);
+                radix_sort_soa_u64_u64_with_scratch(&mut out_k, &mut out_c64, sort_bits, sc64);
                 (
                     SortedBucket64 {
                         keys: out_k,
@@ -296,7 +299,7 @@ impl PartTable64 {
                 )
             } else {
                 let mut out_c32: Vec<u32> = out_c64.into_iter().map(|v| v as u32).collect();
-                radix_sort_soa_u64_u32(&mut out_k, &mut out_c32, sort_bits);
+                radix_sort_soa_u64_u32_with_scratch(&mut out_k, &mut out_c32, sort_bits, sc32);
                 (
                     SortedBucket64 {
                         keys: out_k,
@@ -353,7 +356,7 @@ impl PartTable128 {
         let lo = key as u64;
         let hi = (key >> 64) as u64;
         let h = (lo ^ hi.wrapping_mul(0xBF58_476D_1CE4_E5B9)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        (h >> self.shift) as usize & self.mask
+        (h >> self.shift) as usize
     }
 
     #[cold]
@@ -365,19 +368,21 @@ impl PartTable128 {
         let mut new_counts = vec![0u32; new_cap];
 
         for i in 0..self.keys.len() {
-            let c = self.counts[i];
+            let c = unsafe { *self.counts.get_unchecked(i) };
             if c != 0 {
-                let k = self.keys[i];
+                let k = unsafe { *self.keys.get_unchecked(i) };
                 let lo = k as u64;
                 let hi = (k >> 64) as u64;
                 let h =
                     (lo ^ hi.wrapping_mul(0xBF58_476D_1CE4_E5B9)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-                let mut slot = (h >> new_shift) as usize & new_mask;
-                while new_counts[slot] != 0 {
+                let mut slot = (h >> new_shift) as usize;
+                while unsafe { *new_counts.get_unchecked(slot) } != 0 {
                     slot = (slot + 1) & new_mask;
                 }
-                new_keys[slot] = k;
-                new_counts[slot] = c;
+                unsafe {
+                    *new_keys.get_unchecked_mut(slot) = k;
+                    *new_counts.get_unchecked_mut(slot) = c;
+                }
             }
         }
         self.keys = new_keys;
@@ -386,22 +391,42 @@ impl PartTable128 {
         self.shift = new_shift;
     }
 
-    fn insert_slice(&mut self, kmers: &[u128]) {
-        if kmers.is_empty() {
+    fn insert_slice(&mut self, kmers: &[u128], init_hint: usize) {
+        let n = kmers.len();
+        if n == 0 {
             return;
         }
         if self.keys.is_empty() {
-            let init = (kmers.len() / 2).clamp(1024, 1 << 16);
+            let init = init_hint.max(n * 2).clamp(1024, 1 << 17);
             self.ensure_init(init);
         }
+        const PREFETCH_DIST: usize = 8;
         let mut grow_limit = (self.keys.len() * 6) / 10;
-        for &key in kmers {
+        for i in 0..n {
+            #[cfg(target_arch = "x86_64")]
+            if i + PREFETCH_DIST < n {
+                let pk = unsafe { *kmers.get_unchecked(i + PREFETCH_DIST) };
+                let pslot = self.hash_slot(pk);
+                unsafe {
+                    std::arch::x86_64::_mm_prefetch(
+                        self.keys.as_ptr().add(pslot) as *const i8,
+                        std::arch::x86_64::_MM_HINT_T0,
+                    );
+                    std::arch::x86_64::_mm_prefetch(
+                        self.counts.as_ptr().add(pslot) as *const i8,
+                        std::arch::x86_64::_MM_HINT_T0,
+                    );
+                }
+            }
+            let key = unsafe { *kmers.get_unchecked(i) };
             let mut slot = self.hash_slot(key);
             loop {
-                let c = self.counts[slot];
+                let c = unsafe { *self.counts.get_unchecked(slot) };
                 if c == 0 {
-                    self.keys[slot] = key;
-                    self.counts[slot] = 1;
+                    unsafe {
+                        *self.keys.get_unchecked_mut(slot) = key;
+                        *self.counts.get_unchecked_mut(slot) = 1;
+                    }
                     self.len += 1;
                     if self.len >= grow_limit {
                         self.grow(self.keys.len() * 2);
@@ -409,13 +434,17 @@ impl PartTable128 {
                     }
                     break;
                 }
-                if self.keys[slot] == key {
+                if unsafe { *self.keys.get_unchecked(slot) } == key {
                     if c < u32::MAX - 1 {
-                        self.counts[slot] = c + 1;
+                        unsafe {
+                            *self.counts.get_unchecked_mut(slot) = c + 1;
+                        }
                     } else if c == u32::MAX {
                         *self.overflow.entry(key).or_insert(u32::MAX as u64) += 1;
                     } else {
-                        self.counts[slot] = u32::MAX;
+                        unsafe {
+                            *self.counts.get_unchecked_mut(slot) = u32::MAX;
+                        }
                         self.overflow.insert(key, c as u64 + 1);
                     }
                     break;
@@ -431,6 +460,8 @@ impl PartTable128 {
         max_count: u64,
         max_counter: u64,
         sort_bits: u32,
+        sc32: &mut RadixScratchU128U32,
+        sc64: &mut RadixScratchU128U64,
     ) -> (SortedBucket128, CountStats) {
         if self.len == 0 || self.keys.is_empty() {
             self.keys = Vec::new();
@@ -454,9 +485,9 @@ impl PartTable128 {
         let mut any_over_u32 = false;
 
         for i in 0..self.keys.len() {
-            let c_raw = self.counts[i];
+            let c_raw = unsafe { *self.counts.get_unchecked(i) };
             if c_raw != 0 {
-                let k = self.keys[i];
+                let k = unsafe { *self.keys.get_unchecked(i) };
                 let c = if c_raw == u32::MAX {
                     self.overflow.get(&k).copied().unwrap_or(u32::MAX as u64)
                 } else {
@@ -482,7 +513,7 @@ impl PartTable128 {
         self.overflow = HashMap::new();
 
         if any_over_u32 {
-            radix_sort_soa_u128_u64(&mut out_k, &mut out_c64, sort_bits);
+            radix_sort_soa_u128_u64_with_scratch(&mut out_k, &mut out_c64, sort_bits, sc64);
             (
                 SortedBucket128 {
                     keys: out_k,
@@ -497,7 +528,7 @@ impl PartTable128 {
             )
         } else {
             let mut out_c32: Vec<u32> = out_c64.into_iter().map(|v| v as u32).collect();
-            radix_sort_soa_u128_u32(&mut out_k, &mut out_c32, sort_bits);
+            radix_sort_soa_u128_u32_with_scratch(&mut out_k, &mut out_c32, sort_bits, sc32);
             (
                 SortedBucket128 {
                     keys: out_k,
@@ -537,6 +568,84 @@ fn scatter_u128(kmers: &[u128], part_shift: u32, buckets: &mut [Vec<u128>]) {
     for &km in kmers {
         let p = part_index_u128(km, part_shift);
         unsafe { buckets.get_unchecked_mut(p) }.push(km);
+    }
+}
+
+fn flush_wave_u64(
+    thread_buckets: &mut [Vec<Vec<u64>>],
+    tables: &[Mutex<PartTable64>],
+    threads: usize,
+    init_hint: usize,
+) {
+    let next_part = AtomicUsize::new(0);
+    let n_workers = threads.clamp(1, NUM_BUCKETS);
+    std::thread::scope(|s| {
+        for _ in 0..n_workers {
+            s.spawn(|| loop {
+                let p = next_part.fetch_add(1, Ordering::Relaxed);
+                if p >= NUM_BUCKETS {
+                    break;
+                }
+                let incoming: usize = thread_buckets.iter().map(|tb| tb[p].len()).sum();
+                if incoming == 0 {
+                    continue;
+                }
+                let mut tbl = tables[p].lock().unwrap();
+                if tbl.keys.is_empty() {
+                    let init = init_hint.max(incoming / 2).clamp(1024, 1 << 18);
+                    tbl.ensure_init(init);
+                }
+                for tb in thread_buckets.iter() {
+                    if !tb[p].is_empty() {
+                        tbl.insert_slice(&tb[p], init_hint);
+                    }
+                }
+            });
+        }
+    });
+    for tb in thread_buckets.iter_mut() {
+        for b in tb.iter_mut() {
+            b.clear();
+        }
+    }
+}
+
+fn flush_wave_u128(
+    thread_buckets: &mut [Vec<Vec<u128>>],
+    tables: &[Mutex<PartTable128>],
+    threads: usize,
+    init_hint: usize,
+) {
+    let next_part = AtomicUsize::new(0);
+    let n_workers = threads.clamp(1, NUM_BUCKETS);
+    std::thread::scope(|s| {
+        for _ in 0..n_workers {
+            s.spawn(|| loop {
+                let p = next_part.fetch_add(1, Ordering::Relaxed);
+                if p >= NUM_BUCKETS {
+                    break;
+                }
+                let incoming: usize = thread_buckets.iter().map(|tb| tb[p].len()).sum();
+                if incoming == 0 {
+                    continue;
+                }
+                let mut tbl = tables[p].lock().unwrap();
+                if tbl.keys.is_empty() {
+                    let init = init_hint.max(incoming / 2).clamp(1024, 1 << 17);
+                    tbl.ensure_init(init);
+                }
+                for tb in thread_buckets.iter() {
+                    if !tb[p].is_empty() {
+                        tbl.insert_slice(&tb[p], init_hint);
+                    }
+                }
+            });
+        }
+    });
+    for tb in thread_buckets.iter_mut() {
+        for b in tb.iter_mut() {
+            b.clear();
+        }
     }
 }
 
@@ -586,82 +695,6 @@ fn open_inputs(paths: &[String], expected_fmt: SeqFormat) -> Result<(Vec<InputSo
         }
     }
     Ok((sources, total_bytes))
-}
-
-fn flush_wave_u64(
-    thread_buckets: &mut [Vec<Vec<u64>>],
-    tables: &[Mutex<PartTable64>],
-    threads: usize,
-) {
-    let next_part = AtomicUsize::new(0);
-    let n_workers = threads.min(NUM_BUCKETS).max(1);
-    std::thread::scope(|s| {
-        for _ in 0..n_workers {
-            s.spawn(|| loop {
-                let p = next_part.fetch_add(1, Ordering::Relaxed);
-                if p >= NUM_BUCKETS {
-                    break;
-                }
-                let incoming: usize = thread_buckets.iter().map(|tb| tb[p].len()).sum();
-                if incoming == 0 {
-                    continue;
-                }
-                let mut tbl = tables[p].lock().unwrap();
-                if tbl.keys.is_empty() {
-                    let init = (incoming / 2).clamp(1024, 1 << 18);
-                    tbl.ensure_init(init);
-                }
-                for tb in thread_buckets.iter() {
-                    if !tb[p].is_empty() {
-                        tbl.insert_slice(&tb[p]);
-                    }
-                }
-            });
-        }
-    });
-    for tb in thread_buckets.iter_mut() {
-        for b in tb.iter_mut() {
-            b.clear();
-        }
-    }
-}
-
-fn flush_wave_u128(
-    thread_buckets: &mut [Vec<Vec<u128>>],
-    tables: &[Mutex<PartTable128>],
-    threads: usize,
-) {
-    let next_part = AtomicUsize::new(0);
-    let n_workers = threads.min(NUM_BUCKETS).max(1);
-    std::thread::scope(|s| {
-        for _ in 0..n_workers {
-            s.spawn(|| loop {
-                let p = next_part.fetch_add(1, Ordering::Relaxed);
-                if p >= NUM_BUCKETS {
-                    break;
-                }
-                let incoming: usize = thread_buckets.iter().map(|tb| tb[p].len()).sum();
-                if incoming == 0 {
-                    continue;
-                }
-                let mut tbl = tables[p].lock().unwrap();
-                if tbl.keys.is_empty() {
-                    let init = (incoming / 2).clamp(1024, 1 << 17);
-                    tbl.ensure_init(init);
-                }
-                for tb in thread_buckets.iter() {
-                    if !tb[p].is_empty() {
-                        tbl.insert_slice(&tb[p]);
-                    }
-                }
-            });
-        }
-    });
-    for tb in thread_buckets.iter_mut() {
-        for b in tb.iter_mut() {
-            b.clear();
-        }
-    }
 }
 
 /// Fast direct-addressed CPU counter for `k <= 10` (`<= 4^10 = 1,048,576` slots).
@@ -820,12 +853,19 @@ fn run_cpu_direct(
 fn run_cpu_partitioned_u64(
     opts: &KmcOpts,
     sources: &[InputSource],
+    total_bytes: u64,
 ) -> Result<(Vec<SortedBucket64>, CountStats), String> {
     let k = opts.k;
     let canonical = opts.canonical;
     let threads = opts.threads;
     let part_shift = (2 * k).saturating_sub(8) as u32;
     let sort_bits = part_shift;
+    let divisor = if opts.format == SeqFormat::Fastq {
+        1600u64
+    } else {
+        800u64
+    };
+    let init_hint = ((total_bytes / divisor) as usize).clamp(4096, 1 << 17);
 
     let tables: Vec<Mutex<PartTable64>> = (0..NUM_BUCKETS)
         .map(|_| Mutex::new(PartTable64::empty()))
@@ -835,13 +875,17 @@ fn run_cpu_partitioned_u64(
         .map(|_| (0..NUM_BUCKETS).map(|_| Vec::new()).collect())
         .collect();
 
-    let wave_bytes: usize = 64 * 1024 * 1024;
+    let wave_bytes: usize = if opts.format == SeqFormat::Fastq {
+        64 * 1024 * 1024
+    } else {
+        16 * 1024 * 1024
+    };
 
     for src in sources {
         match src {
             InputSource::Mmap { mmap, fmt } => {
                 let data = mmap.as_bytes();
-                let n_waves = ((data.len() + wave_bytes - 1) / wave_bytes).max(1);
+                let n_waves = data.len().div_ceil(wave_bytes).max(1);
                 let macro_chunks = match fmt {
                     SeqFormat::Fasta => split_fasta_chunks(data, n_waves),
                     SeqFormat::Fastq => split_fastq_chunks(data, n_waves),
@@ -912,7 +956,7 @@ fn run_cpu_partitioned_u64(
                         }
                     });
 
-                    flush_wave_u64(&mut thread_buckets[..n_workers], &tables, threads);
+                    flush_wave_u64(&mut thread_buckets[..n_workers], &tables, threads, init_hint);
                 }
             }
             InputSource::Stream(path) => {
@@ -921,7 +965,7 @@ fn run_cpu_partitioned_u64(
                 let mut state = KmcKmerState::default();
                 let mut tmp = Vec::with_capacity(65536);
                 let mut buffered = 0usize;
-                let flush_limit = 16_000_000usize;
+                let flush_limit = 8_000_000usize;
 
                 reader
                     .read_all_sequences(opts.format, |seq, is_new| {
@@ -932,14 +976,14 @@ fn run_cpu_partitioned_u64(
                         scatter_u64(&tmp[..n], part_shift, &mut thread_buckets[0]);
                         buffered += n;
                         if buffered >= flush_limit {
-                            flush_wave_u64(&mut thread_buckets[..1], &tables, threads);
+                            flush_wave_u64(&mut thread_buckets[..1], &tables, threads, init_hint);
                             buffered = 0;
                         }
                     })
                     .map_err(|e| format!("failed reading '{path}': {e}"))?;
 
                 if buffered > 0 {
-                    flush_wave_u64(&mut thread_buckets[..1], &tables, threads);
+                    flush_wave_u64(&mut thread_buckets[..1], &tables, threads, init_hint);
                 }
             }
         }
@@ -954,23 +998,34 @@ fn run_cpu_partitioned_u64(
     let total_below = AtomicU64::new(0);
     let total_above = AtomicU64::new(0);
     let total_km = AtomicU64::new(0);
-    let n_workers = threads.min(NUM_BUCKETS).max(1);
+    let n_workers = threads.clamp(1, NUM_BUCKETS);
 
     std::thread::scope(|s| {
         for _ in 0..n_workers {
-            s.spawn(|| loop {
-                let p = next_part.fetch_add(1, Ordering::Relaxed);
-                if p >= NUM_BUCKETS {
-                    break;
+            s.spawn(|| {
+                let mut sc32 = RadixScratchU64U32::default();
+                let mut sc64 = RadixScratchU64U64::default();
+                loop {
+                    let p = next_part.fetch_add(1, Ordering::Relaxed);
+                    if p >= NUM_BUCKETS {
+                        break;
+                    }
+                    let (sorted, st) = {
+                        let mut tbl = tables[p].lock().unwrap();
+                        tbl.drain_sorted(
+                            opts.min_count,
+                            opts.max_count,
+                            opts.max_counter,
+                            sort_bits,
+                            &mut sc32,
+                            &mut sc64,
+                        )
+                    };
+                    total_below.fetch_add(st.below_min, Ordering::Relaxed);
+                    total_above.fetch_add(st.above_max, Ordering::Relaxed);
+                    total_km.fetch_add(st.total_kmers, Ordering::Relaxed);
+                    *results[p].lock().unwrap() = sorted;
                 }
-                let (sorted, st) = {
-                    let mut tbl = tables[p].lock().unwrap();
-                    tbl.drain_sorted(opts.min_count, opts.max_count, opts.max_counter, sort_bits)
-                };
-                total_below.fetch_add(st.below_min, Ordering::Relaxed);
-                total_above.fetch_add(st.above_max, Ordering::Relaxed);
-                total_km.fetch_add(st.total_kmers, Ordering::Relaxed);
-                *results[p].lock().unwrap() = sorted;
             });
         }
     });
@@ -992,12 +1047,19 @@ fn run_cpu_partitioned_u64(
 fn run_cpu_partitioned_u128(
     opts: &KmcOpts,
     sources: &[InputSource],
+    total_bytes: u64,
 ) -> Result<(Vec<SortedBucket128>, CountStats), String> {
     let k = opts.k;
     let canonical = opts.canonical;
     let threads = opts.threads;
     let part_shift = (2 * k).saturating_sub(8) as u32;
     let sort_bits = part_shift;
+    let divisor = if opts.format == SeqFormat::Fastq {
+        1600u64
+    } else {
+        800u64
+    };
+    let init_hint = ((total_bytes / divisor) as usize).clamp(4096, 1 << 16);
 
     let tables: Vec<Mutex<PartTable128>> = (0..NUM_BUCKETS)
         .map(|_| Mutex::new(PartTable128::empty()))
@@ -1007,13 +1069,17 @@ fn run_cpu_partitioned_u128(
         .map(|_| (0..NUM_BUCKETS).map(|_| Vec::new()).collect())
         .collect();
 
-    let wave_bytes: usize = 32 * 1024 * 1024;
+    let wave_bytes: usize = if opts.format == SeqFormat::Fastq {
+        64 * 1024 * 1024
+    } else {
+        16 * 1024 * 1024
+    };
 
     for src in sources {
         match src {
             InputSource::Mmap { mmap, fmt } => {
                 let data = mmap.as_bytes();
-                let n_waves = ((data.len() + wave_bytes - 1) / wave_bytes).max(1);
+                let n_waves = data.len().div_ceil(wave_bytes).max(1);
                 let macro_chunks = match fmt {
                     SeqFormat::Fasta => split_fasta_chunks(data, n_waves),
                     SeqFormat::Fastq => split_fastq_chunks(data, n_waves),
@@ -1078,7 +1144,7 @@ fn run_cpu_partitioned_u128(
                         }
                     });
 
-                    flush_wave_u128(&mut thread_buckets[..n_workers], &tables, threads);
+                    flush_wave_u128(&mut thread_buckets[..n_workers], &tables, threads, init_hint);
                 }
             }
             InputSource::Stream(path) => {
@@ -1087,7 +1153,7 @@ fn run_cpu_partitioned_u128(
                 let mut state = WideKmerState::default();
                 let mut tmp = Vec::with_capacity(65536);
                 let mut buffered = 0usize;
-                let flush_limit = 8_000_000usize;
+                let flush_limit = 4_000_000usize;
 
                 reader
                     .read_all_sequences(opts.format, |seq, is_new| {
@@ -1098,14 +1164,14 @@ fn run_cpu_partitioned_u128(
                         scatter_u128(&tmp[..n], part_shift, &mut thread_buckets[0]);
                         buffered += n;
                         if buffered >= flush_limit {
-                            flush_wave_u128(&mut thread_buckets[..1], &tables, threads);
+                            flush_wave_u128(&mut thread_buckets[..1], &tables, threads, init_hint);
                             buffered = 0;
                         }
                     })
                     .map_err(|e| format!("failed reading '{path}': {e}"))?;
 
                 if buffered > 0 {
-                    flush_wave_u128(&mut thread_buckets[..1], &tables, threads);
+                    flush_wave_u128(&mut thread_buckets[..1], &tables, threads, init_hint);
                 }
             }
         }
@@ -1120,23 +1186,34 @@ fn run_cpu_partitioned_u128(
     let total_below = AtomicU64::new(0);
     let total_above = AtomicU64::new(0);
     let total_km = AtomicU64::new(0);
-    let n_workers = threads.min(NUM_BUCKETS).max(1);
+    let n_workers = threads.clamp(1, NUM_BUCKETS);
 
     std::thread::scope(|s| {
         for _ in 0..n_workers {
-            s.spawn(|| loop {
-                let p = next_part.fetch_add(1, Ordering::Relaxed);
-                if p >= NUM_BUCKETS {
-                    break;
+            s.spawn(|| {
+                let mut sc32 = RadixScratchU128U32::default();
+                let mut sc64 = RadixScratchU128U64::default();
+                loop {
+                    let p = next_part.fetch_add(1, Ordering::Relaxed);
+                    if p >= NUM_BUCKETS {
+                        break;
+                    }
+                    let (sorted, st) = {
+                        let mut tbl = tables[p].lock().unwrap();
+                        tbl.drain_sorted(
+                            opts.min_count,
+                            opts.max_count,
+                            opts.max_counter,
+                            sort_bits,
+                            &mut sc32,
+                            &mut sc64,
+                        )
+                    };
+                    total_below.fetch_add(st.below_min, Ordering::Relaxed);
+                    total_above.fetch_add(st.above_max, Ordering::Relaxed);
+                    total_km.fetch_add(st.total_kmers, Ordering::Relaxed);
+                    *results[p].lock().unwrap() = sorted;
                 }
-                let (sorted, st) = {
-                    let mut tbl = tables[p].lock().unwrap();
-                    tbl.drain_sorted(opts.min_count, opts.max_count, opts.max_counter, sort_bits)
-                };
-                total_below.fetch_add(st.below_min, Ordering::Relaxed);
-                total_above.fetch_add(st.above_max, Ordering::Relaxed);
-                total_km.fetch_add(st.total_kmers, Ordering::Relaxed);
-                *results[p].lock().unwrap() = sorted;
             });
         }
     });
@@ -1524,24 +1601,30 @@ fn run_gpu_u64(
 
         std::thread::scope(|s| {
             for _ in 0..nw {
-                s.spawn(|| loop {
-                    let p = next_p.fetch_add(1, Ordering::Relaxed);
-                    if p >= NUM_BUCKETS {
-                        break;
+                s.spawn(|| {
+                    let mut sc32 = RadixScratchU64U32::default();
+                    let mut sc64 = RadixScratchU64U64::default();
+                    loop {
+                        let p = next_p.fetch_add(1, Ordering::Relaxed);
+                        if p >= NUM_BUCKETS {
+                            break;
+                        }
+                        let (sorted, st) = {
+                            let mut tbl = tables[p].lock().unwrap();
+                            tbl.drain_sorted(
+                                opts.min_count,
+                                opts.max_count,
+                                opts.max_counter,
+                                sort_bits,
+                                &mut sc32,
+                                &mut sc64,
+                            )
+                        };
+                        total_below.fetch_add(st.below_min, Ordering::Relaxed);
+                        total_above.fetch_add(st.above_max, Ordering::Relaxed);
+                        total_km.fetch_add(st.total_kmers, Ordering::Relaxed);
+                        *results[p].lock().unwrap() = sorted;
                     }
-                    let (sorted, st) = {
-                        let mut tbl = tables[p].lock().unwrap();
-                        tbl.drain_sorted(
-                            opts.min_count,
-                            opts.max_count,
-                            opts.max_counter,
-                            sort_bits,
-                        )
-                    };
-                    total_below.fetch_add(st.below_min, Ordering::Relaxed);
-                    total_above.fetch_add(st.above_max, Ordering::Relaxed);
-                    total_km.fetch_add(st.total_kmers, Ordering::Relaxed);
-                    *results[p].lock().unwrap() = sorted;
                 });
             }
         });
@@ -1587,7 +1670,7 @@ pub fn run_kmc(opts: &KmcOpts) -> Result<(), String> {
         } else if opts.k <= 10 {
             run_cpu_direct(opts, &sources)?
         } else {
-            run_cpu_partitioned_u64(opts, &sources)?
+            run_cpu_partitioned_u64(opts, &sources, total_bytes)?
         };
 
         let meta = db::write_db_u64(
@@ -1626,7 +1709,7 @@ pub fn run_kmc(opts: &KmcOpts) -> Result<(), String> {
                 opts.k
             ));
         }
-        let (buckets, stats) = run_cpu_partitioned_u128(opts, &sources)?;
+        let (buckets, stats) = run_cpu_partitioned_u128(opts, &sources, total_bytes)?;
         let meta = db::write_db_u128(
             &opts.output_prefix,
             opts.k,

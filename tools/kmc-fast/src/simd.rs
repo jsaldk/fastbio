@@ -86,7 +86,8 @@ pub fn extract_kmers(
         return 0;
     }
     let len = seq.len();
-    out.resize(len, 0);
+    out.clear();
+    out.reserve(len);
     let n = unsafe {
         kmc_extract_kmers(
             seq.as_ptr(),
@@ -97,6 +98,6 @@ pub fn extract_kmers(
             out.as_mut_ptr(),
         )
     };
-    out.truncate(n);
+    unsafe { out.set_len(n) };
     n
 }

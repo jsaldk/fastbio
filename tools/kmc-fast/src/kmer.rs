@@ -1,5 +1,6 @@
 //! 2-bit DNA k-mer encoding/decoding (`A=0, C=1, G=2, T=3`) for both `k <= 31` (`u64`)
-//! and `32 <= k <= 64` (`u128`), plus fast 4-base LUT decoding and SoA LSD radix sort.
+//! and `32 <= k <= 64` (`u128`), plus fast 4-base LUT decoding, 2-digit ASCII formatting,
+//! and single-pass-histogram SoA LSD radix sort with reusable scratch buffers.
 
 /// 4-base lookup table: each byte `0..256` encodes 4 DNA bases (MSB-first 2-bit pairs).
 pub const QUAD_LUT: [[u8; 4]; 256] = {
@@ -13,6 +14,18 @@ pub const QUAD_LUT: [[u8; 4]; 256] = {
             BASES[(i >> 2) & 3],
             BASES[i & 3],
         ];
+        i += 1;
+    }
+    lut
+};
+
+/// 2-digit decimal lookup table for fast integer formatting (2 digits per division).
+const DIGITS2: [u8; 200] = {
+    let mut lut = [0u8; 200];
+    let mut i = 0usize;
+    while i < 100 {
+        lut[i * 2] = b'0' + (i / 10) as u8;
+        lut[i * 2 + 1] = b'0' + (i % 10) as u8;
         i += 1;
     }
     lut
@@ -48,11 +61,7 @@ pub fn decode_kmer_u64(kmer: u64, k: usize, buf: &mut [u8]) {
     while rem >= 4 {
         rem -= 4;
         let byte = ((kmer >> (rem * 2)) & 0xFF) as usize;
-        let q = QUAD_LUT[byte];
-        buf[out_pos] = q[0];
-        buf[out_pos + 1] = q[1];
-        buf[out_pos + 2] = q[2];
-        buf[out_pos + 3] = q[3];
+        buf[out_pos..out_pos + 4].copy_from_slice(&QUAD_LUT[byte]);
         out_pos += 4;
     }
     while rem > 0 {
@@ -71,11 +80,7 @@ pub fn decode_kmer_u128(kmer: u128, k: usize, buf: &mut [u8]) {
     while rem >= 4 {
         rem -= 4;
         let byte = ((kmer >> (rem * 2)) & 0xFF) as usize;
-        let q = QUAD_LUT[byte];
-        buf[out_pos] = q[0];
-        buf[out_pos + 1] = q[1];
-        buf[out_pos + 2] = q[2];
-        buf[out_pos + 3] = q[3];
+        buf[out_pos..out_pos + 4].copy_from_slice(&QUAD_LUT[byte]);
         out_pos += 4;
     }
     while rem > 0 {
@@ -85,25 +90,83 @@ pub fn decode_kmer_u128(kmer: u128, k: usize, buf: &mut [u8]) {
     }
 }
 
-/// Fast decimal integer formatting into `out` (returns slice length written).
+/// Fast 2-digits-at-a-time decimal integer formatting into `out`.
 #[inline(always)]
 pub fn write_u64_ascii(mut v: u64, out: &mut Vec<u8>) {
     if v < 10 {
         out.push(b'0' + v as u8);
         return;
     }
+    if v < 100 {
+        let i = (v as usize) * 2;
+        out.push(DIGITS2[i]);
+        out.push(DIGITS2[i + 1]);
+        return;
+    }
     let mut tmp = [0u8; 20];
     let mut idx = 20usize;
-    while v > 0 {
+    while v >= 100 {
+        let r = ((v % 100) as usize) * 2;
+        v /= 100;
+        idx -= 2;
+        tmp[idx] = DIGITS2[r];
+        tmp[idx + 1] = DIGITS2[r + 1];
+    }
+    if v < 10 {
         idx -= 1;
-        tmp[idx] = b'0' + (v % 10) as u8;
-        v /= 10;
+        tmp[idx] = b'0' + v as u8;
+    } else {
+        let r = (v as usize) * 2;
+        idx -= 2;
+        tmp[idx] = DIGITS2[r];
+        tmp[idx + 1] = DIGITS2[r + 1];
     }
     out.extend_from_slice(&tmp[idx..]);
 }
 
-/// Fast SoA LSD 8-bit radix sort of `(keys: Vec<u64>, counts: Vec<u32>)` by ascending key.
-pub fn radix_sort_soa_u64_u32(keys: &mut Vec<u64>, counts: &mut Vec<u32>, bits: u32) {
+/// Reusable per-worker scratch buffers for SoA LSD radix sort.
+#[derive(Default)]
+pub struct RadixScratchU64U32 {
+    keys: Vec<u64>,
+    counts: Vec<u32>,
+}
+
+#[derive(Default)]
+pub struct RadixScratchU64U64 {
+    keys: Vec<u64>,
+    counts: Vec<u64>,
+}
+
+#[derive(Default)]
+pub struct RadixScratchU128U32 {
+    keys: Vec<u128>,
+    counts: Vec<u32>,
+}
+
+#[derive(Default)]
+pub struct RadixScratchU128U64 {
+    keys: Vec<u128>,
+    counts: Vec<u64>,
+}
+
+#[inline(always)]
+fn prefix_sums(hist: &[usize; 256]) -> [usize; 256] {
+    let mut off = [0usize; 256];
+    let mut sum = 0usize;
+    for b in 0..256 {
+        off[b] = sum;
+        sum += hist[b];
+    }
+    off
+}
+
+/// Fast SoA LSD 8-bit radix sort of `(keys, counts)` using hoisted `scratch` and single-pass histograms.
+pub fn radix_sort_soa_u64_u32_with_scratch(
+    keys: &mut Vec<u64>,
+    counts: &mut Vec<u32>,
+    bits: u32,
+    scratch: &mut RadixScratchU64U32,
+) {
     let n = keys.len();
     debug_assert_eq!(n, counts.len());
     if n <= 1 {
@@ -122,27 +185,30 @@ pub fn radix_sort_soa_u64_u32(keys: &mut Vec<u64>, counts: &mut Vec<u32>, bits: 
         }
         return;
     }
-    let passes = ((bits + 7) / 8).clamp(1, 8);
-    let mut sk = vec![0u64; n];
-    let mut sc = vec![0u32; n];
-    let mut src_is_orig = true;
-
-    for pass in 0..passes {
-        let shift = pass * 8;
-        let mut hist = [0usize; 256];
-        let ksrc: &[u64] = if src_is_orig { keys } else { &sk };
-        for &k in ksrc {
-            hist[((k >> shift) & 0xFF) as usize] += 1;
+    let passes = bits.div_ceil(8).clamp(1, 8) as usize;
+    let mut hists = [[0usize; 256]; 8];
+    for &k in keys.iter() {
+        for (p, h) in hists.iter_mut().enumerate().take(passes) {
+            h[((k >> (p * 8)) & 0xFF) as usize] += 1;
         }
+    }
+
+    scratch.keys.clear();
+    scratch.keys.reserve(n);
+    scratch.counts.clear();
+    scratch.counts.reserve(n);
+    unsafe {
+        scratch.keys.set_len(n);
+        scratch.counts.set_len(n);
+    }
+
+    let mut src_is_orig = true;
+    for (pass, hist) in hists.iter().enumerate().take(passes) {
         if hist.iter().any(|&c| c == n) {
             continue;
         }
-        let mut off = [0usize; 256];
-        let mut sum = 0usize;
-        for b in 0..256 {
-            off[b] = sum;
-            sum += hist[b];
-        }
+        let shift = pass * 8;
+        let mut off = prefix_sums(hist);
         if src_is_orig {
             for i in 0..n {
                 let k = unsafe { *keys.get_unchecked(i) };
@@ -151,14 +217,14 @@ pub fn radix_sort_soa_u64_u32(keys: &mut Vec<u64>, counts: &mut Vec<u32>, bits: 
                 let d = off[b];
                 off[b] = d + 1;
                 unsafe {
-                    *sk.get_unchecked_mut(d) = k;
-                    *sc.get_unchecked_mut(d) = c;
+                    *scratch.keys.get_unchecked_mut(d) = k;
+                    *scratch.counts.get_unchecked_mut(d) = c;
                 }
             }
         } else {
             for i in 0..n {
-                let k = unsafe { *sk.get_unchecked(i) };
-                let c = unsafe { *sc.get_unchecked(i) };
+                let k = unsafe { *scratch.keys.get_unchecked(i) };
+                let c = unsafe { *scratch.counts.get_unchecked(i) };
                 let b = ((k >> shift) & 0xFF) as usize;
                 let d = off[b];
                 off[b] = d + 1;
@@ -172,13 +238,24 @@ pub fn radix_sort_soa_u64_u32(keys: &mut Vec<u64>, counts: &mut Vec<u32>, bits: 
     }
 
     if !src_is_orig {
-        std::mem::swap(keys, &mut sk);
-        std::mem::swap(counts, &mut sc);
+        std::mem::swap(keys, &mut scratch.keys);
+        std::mem::swap(counts, &mut scratch.counts);
     }
 }
 
-/// Fast SoA LSD 8-bit radix sort of `(keys: Vec<u64>, counts: Vec<u64>)`.
-pub fn radix_sort_soa_u64_u64(keys: &mut Vec<u64>, counts: &mut Vec<u64>, bits: u32) {
+/// Fast SoA LSD 8-bit radix sort of `(keys: Vec<u64>, counts: Vec<u32>)` by ascending key.
+pub fn radix_sort_soa_u64_u32(keys: &mut Vec<u64>, counts: &mut Vec<u32>, bits: u32) {
+    let mut scratch = RadixScratchU64U32::default();
+    radix_sort_soa_u64_u32_with_scratch(keys, counts, bits, &mut scratch);
+}
+
+/// Fast SoA LSD 8-bit radix sort of `(keys, counts: u64)` with hoisted scratch.
+pub fn radix_sort_soa_u64_u64_with_scratch(
+    keys: &mut Vec<u64>,
+    counts: &mut Vec<u64>,
+    bits: u32,
+    scratch: &mut RadixScratchU64U64,
+) {
     let n = keys.len();
     debug_assert_eq!(n, counts.len());
     if n <= 1 {
@@ -197,27 +274,30 @@ pub fn radix_sort_soa_u64_u64(keys: &mut Vec<u64>, counts: &mut Vec<u64>, bits: 
         }
         return;
     }
-    let passes = ((bits + 7) / 8).clamp(1, 8);
-    let mut sk = vec![0u64; n];
-    let mut sc = vec![0u64; n];
-    let mut src_is_orig = true;
-
-    for pass in 0..passes {
-        let shift = pass * 8;
-        let mut hist = [0usize; 256];
-        let ksrc: &[u64] = if src_is_orig { keys } else { &sk };
-        for &k in ksrc {
-            hist[((k >> shift) & 0xFF) as usize] += 1;
+    let passes = bits.div_ceil(8).clamp(1, 8) as usize;
+    let mut hists = [[0usize; 256]; 8];
+    for &k in keys.iter() {
+        for (p, h) in hists.iter_mut().enumerate().take(passes) {
+            h[((k >> (p * 8)) & 0xFF) as usize] += 1;
         }
+    }
+
+    scratch.keys.clear();
+    scratch.keys.reserve(n);
+    scratch.counts.clear();
+    scratch.counts.reserve(n);
+    unsafe {
+        scratch.keys.set_len(n);
+        scratch.counts.set_len(n);
+    }
+
+    let mut src_is_orig = true;
+    for (pass, hist) in hists.iter().enumerate().take(passes) {
         if hist.iter().any(|&c| c == n) {
             continue;
         }
-        let mut off = [0usize; 256];
-        let mut sum = 0usize;
-        for b in 0..256 {
-            off[b] = sum;
-            sum += hist[b];
-        }
+        let shift = pass * 8;
+        let mut off = prefix_sums(hist);
         if src_is_orig {
             for i in 0..n {
                 let k = unsafe { *keys.get_unchecked(i) };
@@ -226,14 +306,14 @@ pub fn radix_sort_soa_u64_u64(keys: &mut Vec<u64>, counts: &mut Vec<u64>, bits: 
                 let d = off[b];
                 off[b] = d + 1;
                 unsafe {
-                    *sk.get_unchecked_mut(d) = k;
-                    *sc.get_unchecked_mut(d) = c;
+                    *scratch.keys.get_unchecked_mut(d) = k;
+                    *scratch.counts.get_unchecked_mut(d) = c;
                 }
             }
         } else {
             for i in 0..n {
-                let k = unsafe { *sk.get_unchecked(i) };
-                let c = unsafe { *sc.get_unchecked(i) };
+                let k = unsafe { *scratch.keys.get_unchecked(i) };
+                let c = unsafe { *scratch.counts.get_unchecked(i) };
                 let b = ((k >> shift) & 0xFF) as usize;
                 let d = off[b];
                 off[b] = d + 1;
@@ -247,13 +327,24 @@ pub fn radix_sort_soa_u64_u64(keys: &mut Vec<u64>, counts: &mut Vec<u64>, bits: 
     }
 
     if !src_is_orig {
-        std::mem::swap(keys, &mut sk);
-        std::mem::swap(counts, &mut sc);
+        std::mem::swap(keys, &mut scratch.keys);
+        std::mem::swap(counts, &mut scratch.counts);
     }
 }
 
-/// Fast SoA LSD 8-bit radix sort of `(keys: Vec<u128>, counts: Vec<u32>)`.
-pub fn radix_sort_soa_u128_u32(keys: &mut Vec<u128>, counts: &mut Vec<u32>, bits: u32) {
+/// Fast SoA LSD 8-bit radix sort of `(keys: Vec<u64>, counts: Vec<u64>)`.
+pub fn radix_sort_soa_u64_u64(keys: &mut Vec<u64>, counts: &mut Vec<u64>, bits: u32) {
+    let mut scratch = RadixScratchU64U64::default();
+    radix_sort_soa_u64_u64_with_scratch(keys, counts, bits, &mut scratch);
+}
+
+/// Fast SoA LSD 8-bit radix sort of `(keys: u128, counts: u32)` with hoisted scratch.
+pub fn radix_sort_soa_u128_u32_with_scratch(
+    keys: &mut Vec<u128>,
+    counts: &mut Vec<u32>,
+    bits: u32,
+    scratch: &mut RadixScratchU128U32,
+) {
     let n = keys.len();
     debug_assert_eq!(n, counts.len());
     if n <= 1 {
@@ -272,27 +363,30 @@ pub fn radix_sort_soa_u128_u32(keys: &mut Vec<u128>, counts: &mut Vec<u32>, bits
         }
         return;
     }
-    let passes = ((bits + 7) / 8).clamp(1, 16);
-    let mut sk = vec![0u128; n];
-    let mut sc = vec![0u32; n];
-    let mut src_is_orig = true;
-
-    for pass in 0..passes {
-        let shift = pass * 8;
-        let mut hist = [0usize; 256];
-        let ksrc: &[u128] = if src_is_orig { keys } else { &sk };
-        for &k in ksrc {
-            hist[((k >> shift) & 0xFF) as usize] += 1;
+    let passes = bits.div_ceil(8).clamp(1, 16) as usize;
+    let mut hists = [[0usize; 256]; 16];
+    for &k in keys.iter() {
+        for (p, h) in hists.iter_mut().enumerate().take(passes) {
+            h[((k >> (p * 8)) & 0xFF) as usize] += 1;
         }
+    }
+
+    scratch.keys.clear();
+    scratch.keys.reserve(n);
+    scratch.counts.clear();
+    scratch.counts.reserve(n);
+    unsafe {
+        scratch.keys.set_len(n);
+        scratch.counts.set_len(n);
+    }
+
+    let mut src_is_orig = true;
+    for (pass, hist) in hists.iter().enumerate().take(passes) {
         if hist.iter().any(|&c| c == n) {
             continue;
         }
-        let mut off = [0usize; 256];
-        let mut sum = 0usize;
-        for b in 0..256 {
-            off[b] = sum;
-            sum += hist[b];
-        }
+        let shift = pass * 8;
+        let mut off = prefix_sums(hist);
         if src_is_orig {
             for i in 0..n {
                 let k = unsafe { *keys.get_unchecked(i) };
@@ -301,14 +395,14 @@ pub fn radix_sort_soa_u128_u32(keys: &mut Vec<u128>, counts: &mut Vec<u32>, bits
                 let d = off[b];
                 off[b] = d + 1;
                 unsafe {
-                    *sk.get_unchecked_mut(d) = k;
-                    *sc.get_unchecked_mut(d) = c;
+                    *scratch.keys.get_unchecked_mut(d) = k;
+                    *scratch.counts.get_unchecked_mut(d) = c;
                 }
             }
         } else {
             for i in 0..n {
-                let k = unsafe { *sk.get_unchecked(i) };
-                let c = unsafe { *sc.get_unchecked(i) };
+                let k = unsafe { *scratch.keys.get_unchecked(i) };
+                let c = unsafe { *scratch.counts.get_unchecked(i) };
                 let b = ((k >> shift) & 0xFF) as usize;
                 let d = off[b];
                 off[b] = d + 1;
@@ -322,68 +416,104 @@ pub fn radix_sort_soa_u128_u32(keys: &mut Vec<u128>, counts: &mut Vec<u32>, bits
     }
 
     if !src_is_orig {
-        std::mem::swap(keys, &mut sk);
-        std::mem::swap(counts, &mut sc);
+        std::mem::swap(keys, &mut scratch.keys);
+        std::mem::swap(counts, &mut scratch.counts);
     }
 }
 
-/// Fast SoA LSD 8-bit radix sort of `(keys: Vec<u128>, counts: Vec<u64>)`.
-pub fn radix_sort_soa_u128_u64(keys: &mut Vec<u128>, counts: &mut Vec<u64>, bits: u32) {
+/// Fast SoA LSD 8-bit radix sort of `(keys: Vec<u128>, counts: Vec<u32>)`.
+pub fn radix_sort_soa_u128_u32(keys: &mut Vec<u128>, counts: &mut Vec<u32>, bits: u32) {
+    let mut scratch = RadixScratchU128U32::default();
+    radix_sort_soa_u128_u32_with_scratch(keys, counts, bits, &mut scratch);
+}
+
+/// Fast SoA LSD 8-bit radix sort of `(keys: u128, counts: u64)` with hoisted scratch.
+pub fn radix_sort_soa_u128_u64_with_scratch(
+    keys: &mut Vec<u128>,
+    counts: &mut Vec<u64>,
+    bits: u32,
+    scratch: &mut RadixScratchU128U64,
+) {
     let n = keys.len();
     debug_assert_eq!(n, counts.len());
     if n <= 1 {
         return;
     }
-    let mut pairs: Vec<(u128, u64)> = keys
-        .iter()
-        .copied()
-        .zip(counts.iter().copied())
-        .collect();
-    if n <= 512 {
+    if n <= 256 {
+        let mut pairs: Vec<(u128, u64)> = keys
+            .iter()
+            .copied()
+            .zip(counts.iter().copied())
+            .collect();
         pairs.sort_unstable_by_key(|&(k, _)| k);
-    } else {
-        let passes = ((bits + 7) / 8).clamp(1, 16);
-        let mut scratch = vec![(0u128, 0u64); n];
-        let mut src_is_orig = true;
-        for pass in 0..passes {
-            let shift = pass * 8;
-            let mut hist = [0usize; 256];
-            let src = if src_is_orig { &pairs } else { &scratch };
-            for &(k, _) in src {
-                hist[((k >> shift) & 0xFF) as usize] += 1;
-            }
-            if hist.iter().any(|&c| c == n) {
-                continue;
-            }
-            let mut off = [0usize; 256];
-            let mut sum = 0usize;
-            for b in 0..256 {
-                off[b] = sum;
-                sum += hist[b];
-            }
-            if src_is_orig {
-                for &e in &pairs {
-                    let b = ((e.0 >> shift) & 0xFF) as usize;
-                    scratch[off[b]] = e;
-                    off[b] += 1;
-                }
-            } else {
-                for &e in &scratch {
-                    let b = ((e.0 >> shift) & 0xFF) as usize;
-                    pairs[off[b]] = e;
-                    off[b] += 1;
-                }
-            }
-            src_is_orig = !src_is_orig;
+        for (i, (k, c)) in pairs.into_iter().enumerate() {
+            keys[i] = k;
+            counts[i] = c;
         }
-        if !src_is_orig {
-            std::mem::swap(&mut pairs, &mut scratch);
+        return;
+    }
+    let passes = bits.div_ceil(8).clamp(1, 16) as usize;
+    let mut hists = [[0usize; 256]; 16];
+    for &k in keys.iter() {
+        for (p, h) in hists.iter_mut().enumerate().take(passes) {
+            h[((k >> (p * 8)) & 0xFF) as usize] += 1;
         }
     }
-    for (i, (k, c)) in pairs.into_iter().enumerate() {
-        keys[i] = k;
-        counts[i] = c;
+
+    scratch.keys.clear();
+    scratch.keys.reserve(n);
+    scratch.counts.clear();
+    scratch.counts.reserve(n);
+    unsafe {
+        scratch.keys.set_len(n);
+        scratch.counts.set_len(n);
     }
+
+    let mut src_is_orig = true;
+    for (pass, hist) in hists.iter().enumerate().take(passes) {
+        if hist.iter().any(|&c| c == n) {
+            continue;
+        }
+        let shift = pass * 8;
+        let mut off = prefix_sums(hist);
+        if src_is_orig {
+            for i in 0..n {
+                let k = unsafe { *keys.get_unchecked(i) };
+                let c = unsafe { *counts.get_unchecked(i) };
+                let b = ((k >> shift) & 0xFF) as usize;
+                let d = off[b];
+                off[b] = d + 1;
+                unsafe {
+                    *scratch.keys.get_unchecked_mut(d) = k;
+                    *scratch.counts.get_unchecked_mut(d) = c;
+                }
+            }
+        } else {
+            for i in 0..n {
+                let k = unsafe { *scratch.keys.get_unchecked(i) };
+                let c = unsafe { *scratch.counts.get_unchecked(i) };
+                let b = ((k >> shift) & 0xFF) as usize;
+                let d = off[b];
+                off[b] = d + 1;
+                unsafe {
+                    *keys.get_unchecked_mut(d) = k;
+                    *counts.get_unchecked_mut(d) = c;
+                }
+            }
+        }
+        src_is_orig = !src_is_orig;
+    }
+
+    if !src_is_orig {
+        std::mem::swap(keys, &mut scratch.keys);
+        std::mem::swap(counts, &mut scratch.counts);
+    }
+}
+
+/// Fast SoA LSD 8-bit radix sort of `(keys: Vec<u128>, counts: Vec<u64>)`.
+pub fn radix_sort_soa_u128_u64(keys: &mut Vec<u128>, counts: &mut Vec<u64>, bits: u32) {
+    let mut scratch = RadixScratchU128U64::default();
+    radix_sort_soa_u128_u64_with_scratch(keys, counts, bits, &mut scratch);
 }
 
 /// Rolling 2-bit k-mer extractor state for wide k-mers (`32 <= k <= 64`).
@@ -481,6 +611,16 @@ mod tests {
         let mut buf35 = [0u8; 35];
         decode_kmer_u128(v128, 35, &mut buf35);
         assert_eq!(&buf35, s35);
+    }
+
+    #[test]
+    fn write_u64_ascii_roundtrip() {
+        let mut buf = Vec::new();
+        for v in [0u64, 1, 9, 10, 42, 99, 100, 255, 1000, 1234567890, u64::MAX] {
+            buf.clear();
+            write_u64_ascii(v, &mut buf);
+            assert_eq!(std::str::from_utf8(&buf).unwrap(), v.to_string());
+        }
     }
 
     #[test]

@@ -1062,9 +1062,9 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>24/24 CPU=L40=A5000 CU13=CU12 exact</sub></td>
     </tr>
     <tr>
-      <td rowspan="2"><b><a href="tools/kmc-fast/README.md">kmc-fast</a></b><br><sub>KMC 3.0.0 (<code>kmc</code>/<code>kmc_dump</code>/<code>kmc_tools</code> k-mer counting &amp; set ops) · <a href="https://github.com/refresh-bio/KMC">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btx304">Paper</a></sub></td>
+      <td rowspan="2"><b><a href="tools/kmc-fast/README.md">kmc-fast</a></b><br><sub>KMC 3.0.0 (v0.2.0) · <a href="https://github.com/refresh-bio/KMC">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btx304">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-4-9-42-6x.svg" alt="4.9-42.6x"><br><sub>42.6× <i>Aquifex</i> · 7.9× 150M / 4.9× 450M FASTQ · 26× <code>histogram</code> · 15.3× <code>intersect</code> (16t)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-4-9-42-6x.svg" alt="4.9-42.6x"><br><sub>42.6× <i>Aquifex</i> · +3.50× <code>kmc_dump</code> 16t · −58% RSS (v0.2)</sub></td>
       <td><sub>2.13s → <b>0.05s</b> (<i>Aquifex</i>) · 4.15s → <b>0.85s</b> (450M)</sub></td>
       <td><sub>728 KB bin (zero disk spill, 0 VRAM)</sub></td>
       <td><sub>100.00% exact (<code>diff=0</code>) across 30 cases + 5 subtools</sub></td>

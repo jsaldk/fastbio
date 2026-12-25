@@ -221,7 +221,7 @@ fn detect_entry_from_argv0(argv0: &str) -> ToolEntry {
 fn help_text(entry: ToolEntry) -> String {
     match entry {
         ToolEntry::Kmc => "\
-kmc-fast 0.1.0 (KMC 3.0.0 drop-in k-mer counter)
+kmc-fast 0.2.0 (KMC 3.0.0 drop-in k-mer counter)
 Usage:
   kmc [options] <input_file_name|@input_file_names> <output_file_name> <working_directory>
 
@@ -243,7 +243,7 @@ Options:
   --tool kmc|kmc_dump|kmc_tools"
             .into(),
         ToolEntry::KmcDump => "\
-kmc_dump (kmc-fast 0.1.0)
+kmc_dump (kmc-fast 0.2.0)
 Usage:
   kmc_dump [options] <kmc_database> <output_file>
 
@@ -253,7 +253,7 @@ Options:
   -t<value>     threads (default: CPU count)"
             .into(),
         ToolEntry::KmcTools => "\
-kmc_tools (kmc-fast 0.1.0)
+kmc_tools (kmc-fast 0.2.0)
 Usage:
   kmc_tools [global_opts] simple <db1> [opts] <db2> [opts] <op> <out> [opts] ...
   kmc_tools [global_opts] transform <db> [opts] <op> [op_opts] <out> [out_opts] ...
@@ -328,7 +328,7 @@ pub fn parse_and_dispatch(raw_args: &[String]) -> Result<Dispatch, String> {
         return Ok(Dispatch::Help(help_text(entry)));
     }
     if args.len() == 1 && matches!(args[0].as_str(), "-V" | "--version") {
-        return Ok(Dispatch::Version("kmc-fast 0.1.0 (KMC 3.0.0 compatible)".into()));
+        return Ok(Dispatch::Version("kmc-fast 0.2.0 (KMC 3.0.0 compatible)".into()));
     }
 
     match entry {
@@ -384,7 +384,7 @@ fn parse_kmc(args: &[String]) -> Result<Dispatch, String> {
         if a == "-h" || a == "--help" {
             return Ok(Dispatch::Help(help_text(ToolEntry::Kmc)));
         } else if a == "-V" || a == "--version" {
-            return Ok(Dispatch::Version("kmc-fast 0.1.0".into()));
+            return Ok(Dispatch::Version("kmc-fast 0.2.0".into()));
         } else if a == "-v" {
             verbose = true;
         } else if a == "-b" {

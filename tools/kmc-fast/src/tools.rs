@@ -124,30 +124,50 @@ fn dump_db_to_file(
             }
         }
     } else {
-        // Wave-based parallel formatting across `nw` buckets at a time (keeps RAM bounded!)
-        let mut wave_bufs: Vec<Vec<u8>> = (0..nw).map(|_| Vec::new()).collect();
+        // Chunk buckets into large waves (~5M k-mers/wave) to keep thread spawns minimal & RAM bounded
+        let target_wave_kmers = 5_000_000usize;
+        let buckets_per_wave = if db.meta.distinct_kmers as usize <= target_wave_kmers {
+            NUM_BUCKETS
+        } else {
+            let waves = (db.meta.distinct_kmers as usize).div_ceil(target_wave_kmers);
+            NUM_BUCKETS.div_ceil(waves).max(nw)
+        };
         let mut base = 0usize;
         while base < NUM_BUCKETS {
-            let count = (NUM_BUCKETS - base).min(nw);
+            let wave_end = (base + buckets_per_wave).min(NUM_BUCKETS);
+            let wave_len = wave_end - base;
+            let n_workers = nw.min(wave_len);
+            let per_w = wave_len.div_ceil(n_workers);
+            let mut worker_bufs: Vec<Vec<u8>> = (0..n_workers).map(|_| Vec::new()).collect();
             std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(count);
-                for (off, buf) in wave_bufs[..count].iter_mut().enumerate() {
-                    let b_idx = base + off;
+                let mut handles = Vec::with_capacity(n_workers);
+                for (wi, buf) in worker_bufs.iter_mut().enumerate() {
+                    let b_start = base + wi * per_w;
+                    let b_end = (b_start + per_w).min(wave_end);
                     handles.push(s.spawn(move || {
-                        format_bucket_dump(db, b_idx, lo, hi, buf);
+                        if b_start >= b_end {
+                            return;
+                        }
+                        let mut tmp = Vec::new();
+                        for b_idx in b_start..b_end {
+                            format_bucket_dump(db, b_idx, lo, hi, &mut tmp);
+                            if !tmp.is_empty() {
+                                buf.extend_from_slice(&tmp);
+                            }
+                        }
                     }));
                 }
                 for h in handles {
                     h.join().unwrap();
                 }
             });
-            for buf in &wave_bufs[..count] {
+            for buf in &worker_bufs {
                 if !buf.is_empty() {
                     w.write_all(buf)
                         .map_err(|e| format!("write error '{output_file}': {e}"))?;
                 }
             }
-            base += count;
+            base = wave_end;
         }
     }
 

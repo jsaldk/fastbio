@@ -124,6 +124,31 @@ pub fn detect_format(bytes: &[u8]) -> Option<SeqFormat> {
     None
 }
 
+/// Fast portable 8-byte SWAR newline search starting at `start`. Returns `data.len()` if not found.
+#[inline(always)]
+fn find_nl(data: &[u8], start: usize) -> usize {
+    const LO_BYTES: u64 = 0x0101_0101_0101_0101;
+    const HI_BYTES: u64 = 0x8080_8080_8080_8080;
+    const NL_MASK: u64 = 0x0A0A_0A0A_0A0A_0A0A;
+
+    let mut pos = start;
+    let len = data.len();
+    let ptr = data.as_ptr();
+    while pos + 8 <= len {
+        let word = unsafe { (ptr.add(pos) as *const u64).read_unaligned() };
+        let x = word ^ NL_MASK;
+        let has_zero = x.wrapping_sub(LO_BYTES) & !x & HI_BYTES;
+        if has_zero != 0 {
+            return pos + (has_zero.trailing_zeros() >> 3) as usize;
+        }
+        pos += 8;
+    }
+    while pos < len && unsafe { *ptr.add(pos) } != b'\n' {
+        pos += 1;
+    }
+    pos
+}
+
 /// Split an uncompressed FASTA buffer into up to `n_chunks` byte ranges on line boundaries.
 pub fn split_fasta_chunks(data: &[u8], n_chunks: usize) -> Vec<(usize, usize)> {
     if data.is_empty() {
@@ -141,10 +166,7 @@ pub fn split_fasta_chunks(data: &[u8], n_chunks: usize) -> Vec<(usize, usize)> {
         if target <= *bounds.last().unwrap() {
             continue;
         }
-        let mut pos = target;
-        while pos < data.len() && data[pos] != b'\n' {
-            pos += 1;
-        }
+        let pos = find_nl(data, target);
         if pos + 1 < data.len() {
             let line_start = pos + 1;
             if line_start > *bounds.last().unwrap() {
@@ -213,10 +235,7 @@ fn line_slice(data: &[u8], start: usize) -> Option<(&[u8], usize)> {
     if start >= data.len() {
         return None;
     }
-    let mut end = start;
-    while end < data.len() && data[end] != b'\n' {
-        end += 1;
-    }
+    let end = find_nl(data, start);
     let next = if end < data.len() { end + 1 } else { end };
     let trim_end = if end > start && data[end - 1] == b'\r' {
         end - 1
@@ -352,16 +371,13 @@ pub fn split_fastq_chunks(data: &[u8], n_chunks: usize) -> Vec<(usize, usize)> {
 #[inline]
 pub fn parse_fasta_slice(data: &[u8], mut on_seq: impl FnMut(&[u8], bool)) {
     let mut pos = 0usize;
+    let len = data.len();
     let mut pending_new = false;
-    while pos < data.len() {
+    while pos < len {
         let start = pos;
-        while pos < data.len() && data[pos] != b'\n' {
-            pos += 1;
-        }
-        let mut end = pos;
-        if pos < data.len() {
-            pos += 1;
-        }
+        let nl = find_nl(data, pos);
+        let mut end = nl;
+        pos = if nl < len { nl + 1 } else { len };
         if end > start && data[end - 1] == b'\r' {
             end -= 1;
         }
@@ -391,42 +407,28 @@ pub fn parse_fastq_slice(data: &[u8], mut on_seq: impl FnMut(&[u8])) {
         if pos >= len {
             break;
         }
-        while pos < len && data[pos] != b'\n' {
-            pos += 1;
-        }
-        if pos >= len {
+        let nl1 = find_nl(data, pos);
+        if nl1 >= len {
             break;
         }
-        pos += 1;
+        pos = nl1 + 1;
 
         // Line 2: sequence
         let seq_start = pos;
-        while pos < len && data[pos] != b'\n' {
-            pos += 1;
-        }
-        let mut seq_end = pos;
-        if pos < len {
-            pos += 1;
-        }
+        let nl2 = find_nl(data, pos);
+        let mut seq_end = nl2;
+        pos = if nl2 < len { nl2 + 1 } else { len };
         if seq_end > seq_start && data[seq_end - 1] == b'\r' {
             seq_end -= 1;
         }
 
         // Line 3: +
-        while pos < len && data[pos] != b'\n' {
-            pos += 1;
-        }
-        if pos < len {
-            pos += 1;
-        }
+        let nl3 = find_nl(data, pos);
+        pos = if nl3 < len { nl3 + 1 } else { len };
 
         // Line 4: quality (skip)
-        while pos < len && data[pos] != b'\n' {
-            pos += 1;
-        }
-        if pos < len {
-            pos += 1;
-        }
+        let nl4 = find_nl(data, pos);
+        pos = if nl4 < len { nl4 + 1 } else { len };
 
         if seq_end > seq_start {
             on_seq(&data[seq_start..seq_end]);

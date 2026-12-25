@@ -25,6 +25,26 @@
 - **`<prefix>.kmc_pre` (2,136 bytes):** 80-byte little-endian header (magic `KMCF`, version `1`, `k`, canonical/width flags, `min_count`, `max_count`, `max_counter`, `distinct_kmers`, `total_kmers`, `below_min`, `above_max`) plus a 257-entry cumulative 256-bucket prefix offset table. No timestamps or volatile metadata are stored, ensuring identical SHA-256 checksums across thread counts, SIMD ISAs, and CPU/GPU backends.
 - **`<prefix>.kmc_suf`:** 16-byte header (`KMCS`) followed by strictly ascending 2-bit k-mer keys (`u64` for `k <= 31`, `u128` for `32 <= k <= 64`) and contiguous counts (`u32` or `u64`). Because k-mers are already globally lexicographically sorted, `kmc_dump` matches stock `kmc_tools transform <db> dump -s` 100% byte-for-byte, `histogram` scans counts without decoding keys, and `kmc_tools simple` executes a parallel 256-bucket `O(N + M)` two-pointer sorted merge.
 
+## v0.2.0 Optimizations (Before -> After vs v0.1.0)
+
+`v0.2.0` adds zero-fill-free SIMD extraction (`clear`/`reserve`/`set_len`), single-pass multi-byte histogram SoA LSD radix sorting with hoisted per-worker scratch buffers, 2-digit decimal LUT formatting, 32-bit quad-base decoding, portable 8-byte SWAR newline scanning, hoisted `canonical` branches in C11 AVX2/AVX-512 kernels, 8-ahead software prefetching for wide `k=32..64` hash tables, format-aware wave sizing (`16 MiB` FASTA / `64 MiB` FASTQ) with input-size table pre-sizing, and coarse-wave parallel `kmc_dump`.
+
+Measured interleaved (best of 2) on synthetic DNA benchmarks (50.5 MB FASTA with 3.96M distinct `-ci2` 25-mers and 3.96M distinct 35-mers; 187.7 MB FASTQ with 11.79M distinct `-ci2` 25-mers; `kmc_dump` to `/dev/null`), pure CPU default (`--device cpu`, 0 MiB VRAM):
+
+```text
+Benchmark          Mode      Speedup (CPU / Wall)   Time v0.1.0 -> v0.2.0 (CPU | Wall)      RSS v0.1.0 -> v0.2.0          Parity
+-----------------  --------  ---------------------  --------------------------------------  ----------------------------  ----------------
+FASTA k=25 (50MB)  CPU 1t    1.31x / 1.13x          1.41s -> 1.08s | 2.56s -> 2.27s         855.0 MiB -> 366.0 MiB        100% bit-exact
+FASTA k=25 (50MB)  CPU 8t    1.00x / 0.89x          1.85s -> 1.85s | 1.13s -> 1.27s         879.0 MiB -> 387.0 MiB        100% bit-exact
+FASTA k=25 (50MB)  CPU 16t   1.19x / 1.04x          2.46s -> 2.07s | 2.28s -> 2.20s         904.0 MiB -> 379.0 MiB        100% bit-exact
+FASTQ k=25 (188MB) CPU 1t    1.12x / 0.95x          2.74s -> 2.45s | 4.75s -> 5.02s         829.0 MiB -> 912.0 MiB        100% bit-exact
+FASTQ k=25 (188MB) CPU 16t   0.79x / 1.16x          3.31s -> 4.19s | 2.61s -> 2.25s         898.0 MiB -> 978.0 MiB        100% bit-exact
+FASTA k=35 (50MB)  CPU 1t    1.03x / 0.99x          2.34s -> 2.27s | 3.49s -> 3.52s         785.0 MiB -> 635.0 MiB        100% bit-exact
+FASTA k=35 (50MB)  CPU 16t   0.95x / 1.32x          3.75s -> 3.96s | 1.91s -> 1.45s         835.0 MiB -> 698.0 MiB        100% bit-exact
+kmc_dump (3.96M)   CPU 1t    1.43x / 1.43x          0.10s -> 0.07s | 0.10s -> 0.07s          51.0 MiB ->  51.0 MiB        100% byte-exact
+kmc_dump (3.96M)   CPU 16t   5.74x / 3.50x          1.09s -> 0.19s | 0.14s -> 0.04s          33.0 MiB -> 154.0 MiB        100% byte-exact
+```
+
 ## Benchmarks (Before -> After vs Stock KMC 3.0.0)
 
 Measured head-to-head against unmodified KMC 3.0.0 (`k=25`, `-cs255`, canonical default, node-local scratch I/O) on real microbial genomes, a 111.3 Mbp metagenome FASTA, and 1M / 3M x 150 bp FASTQ read cohorts:
