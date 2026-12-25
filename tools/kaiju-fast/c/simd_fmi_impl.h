@@ -157,6 +157,58 @@ static inline void kaiju_bitset6_prefetch(const KaijuFastFmi *f, const uint8_t *
     __builtin_prefetch(&f->bitset6[idx >> 3], 0, 1);
 }
 
+static inline int kaiju_bitset6_and_lut_at_j(const KaijuFastFmi *f, const uint8_t *seq,
+                                             int32_t j, int32_t L,
+                                             uint64_t *si0, uint64_t *si1, int *used_lut) {
+    const uint8_t *s2l = f->sym2lut;
+    uint8_t v0 = s2l[seq[j]];
+    uint8_t v1 = s2l[seq[j - 1]];
+    uint8_t v2 = s2l[seq[j - 2]];
+    uint8_t v3 = s2l[seq[j - 3]];
+    uint8_t v4 = s2l[seq[j - 4]];
+    uint8_t v5 = s2l[seq[j - 5]];
+    if (((v0 | v1 | v2 | v3 | v4 | v5) & 0x80U) != 0U) {
+        *used_lut = 0;
+        return 1;
+    }
+    uint32_t idx5 = ((((uint32_t)v0 * 20U + v1) * 20U + v2) * 20U + v3) * 20U + v4;
+    uint32_t idx6 = idx5 * 20U + v5;
+    if (((f->bitset6[idx6 >> 3] >> (idx6 & 7U)) & 1U) == 0U) {
+        return 0;
+    }
+    const uint32_t lut_k = f->lut_k;
+    if (lut_k == 5U && L > 5) {
+        if (f->lut32 != NULL) {
+            *si0 = (uint64_t)f->lut32[(size_t)idx5 * 2U];
+            *si1 = (uint64_t)f->lut32[(size_t)idx5 * 2U + 1U];
+            *used_lut = 1;
+            return 1;
+        }
+        if (f->lut64 != NULL) {
+            *si0 = f->lut64[(size_t)idx5 * 2U];
+            *si1 = f->lut64[(size_t)idx5 * 2U + 1U];
+            *used_lut = 1;
+            return 1;
+        }
+    } else if (lut_k == 4U && L > 4) {
+        uint32_t idx4 = (((uint32_t)v0 * 20U + v1) * 20U + v2) * 20U + v3;
+        if (f->lut32 != NULL) {
+            *si0 = (uint64_t)f->lut32[(size_t)idx4 * 2U];
+            *si1 = (uint64_t)f->lut32[(size_t)idx4 * 2U + 1U];
+            *used_lut = 1;
+            return 1;
+        }
+        if (f->lut64 != NULL) {
+            *si0 = f->lut64[(size_t)idx4 * 2U];
+            *si1 = f->lut64[(size_t)idx4 * 2U + 1U];
+            *used_lut = 1;
+            return 1;
+        }
+    }
+    *used_lut = 0;
+    return 1;
+}
+
 static inline int kaiju_lut_lookup(const KaijuFastFmi *f, const uint8_t *seq, int32_t j,
                                    uint64_t *si0, uint64_t *si1) {
     const uint32_t k = f->lut_k;
@@ -455,6 +507,10 @@ size_t KAIJU_FN(_fmi_greedy_exact)(const KaijuFastFmi *f, const uint8_t *seq,
     }
 
     for (int32_t j = len - 1; j >= L - 1; ) {
+        uint64_t si0 = 0, si1 = 0;
+        int32_t i;
+        int used_lut = 0;
+
         if (bs6 != NULL && L >= 7) {
             int32_t p = j - L + 6;
             int32_t next_p = p - (L - 5);
@@ -472,16 +528,19 @@ size_t KAIJU_FN(_fmi_greedy_exact)(const KaijuFastFmi *f, const uint8_t *seq,
                     continue;
                 }
             }
-            if (!kaiju_bitset6_maybe_present(f, seq, j)) {
+            if (!kaiju_bitset6_and_lut_at_j(f, seq, j, L, &si0, &si1, &used_lut)) {
                 --j;
                 continue;
             }
         }
 
-        uint64_t si0, si1;
-        int32_t i;
-
-        if (lut_k > 0U && L > (int32_t)lut_k && kaiju_lut_lookup(f, seq, j, &si0, &si1)) {
+        if (used_lut) {
+            if (si0 >= si1) {
+                --j;
+                continue;
+            }
+            i = j - (int32_t)lut_k + 1;
+        } else if (lut_k > 0U && L > (int32_t)lut_k && kaiju_lut_lookup(f, seq, j, &si0, &si1)) {
             if (si0 >= si1) {
                 --j;
                 continue;
@@ -555,6 +614,10 @@ size_t KAIJU_FN(_fmi_max_matches)(const KaijuFastFmi *f, const uint8_t *seq,
         if (count == 0 && j < stop_j_if_empty) {
             break;
         }
+        uint64_t si0 = 0, si1 = 0;
+        int32_t i;
+        int used_lut = 0;
+
         if (bs6 != NULL && L >= 7) {
             int32_t req_left = j - L + 1;
             if (cur_qi - 1 < req_left) {
@@ -572,16 +635,19 @@ size_t KAIJU_FN(_fmi_max_matches)(const KaijuFastFmi *f, const uint8_t *seq,
                 j = p - 1;
                 continue;
             }
-            if (!kaiju_bitset6_maybe_present(f, seq, j)) {
+            if (!kaiju_bitset6_and_lut_at_j(f, seq, j, L, &si0, &si1, &used_lut)) {
                 --j;
                 continue;
             }
         }
 
-        uint64_t si0, si1;
-        int32_t i;
-
-        if (lut_k > 0U && L > (int32_t)lut_k && kaiju_lut_lookup(f, seq, j, &si0, &si1)) {
+        if (used_lut) {
+            if (si0 >= si1) {
+                --j;
+                continue;
+            }
+            i = j - (int32_t)lut_k + 1;
+        } else if (lut_k > 0U && L > (int32_t)lut_k && kaiju_lut_lookup(f, seq, j, &si0, &si1)) {
             if (si0 >= si1) {
                 --j;
                 continue;

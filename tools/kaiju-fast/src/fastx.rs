@@ -5,10 +5,10 @@
 // Never uses speculative fixed-length newline skips (safe on variable-length reads,
 // L -> L-2 transitions, and quality lines starting with '+' / Q=10).
 
-use flate2::read::MultiGzDecoder;
+use flate2::bufread::MultiGzDecoder;
 use memchr::memchr;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 const READ_BUF_SIZE: usize = 2 * 1024 * 1024; // 2 MiB chunked buffered reads
@@ -46,7 +46,10 @@ impl FastxReader {
         file.seek(SeekFrom::Start(0))
             .map_err(|e| format!("Error seeking {}: {}", path.display(), e))?;
         let inner: Box<dyn Read + Send> = if is_gzip {
-            Box::new(MultiGzDecoder::new(file))
+            Box::new(MultiGzDecoder::new(BufReader::with_capacity(
+                READ_BUF_SIZE,
+                file,
+            )))
         } else {
             Box::new(file)
         };
@@ -222,14 +225,67 @@ impl FastxReader {
         }
     }
 
-    /// Read next FASTA or FASTQ record into `(name, seq)`.
-    /// Strips non-ASCII-alpha bytes from `seq` (matching stock Kaiju `strip()`).
-    pub fn next_record(
+    /// Read next FASTA or FASTQ record and append directly into `name_dst` / `seq_dst`.
+    /// Fast path parses directly from the 2 MiB internal buffer (zero intermediate copies).
+    pub fn next_record_append(
         &mut self,
-        name_out: &mut Vec<u8>,
-        seq_out: &mut Vec<u8>,
+        name_dst: &mut Vec<u8>,
+        seq_dst: &mut Vec<u8>,
         line_scratch: &mut Vec<u8>,
     ) -> Result<bool, String> {
+        // Fast path for contiguous FASTQ record inside self.buf (handles >99.9% of Illumina reads)
+        if self.format == FastxFormat::Fastq {
+            while self.pos < self.filled && self.buf[self.pos] == b'\n' {
+                self.pos += 1;
+            }
+            if self.pos < self.filled && self.buf[self.pos] == b'@' {
+                let avail = &self.buf[self.pos..self.filled];
+                if let Some(nl1) = memchr(b'\n', avail) {
+                    let after1 = &avail[nl1 + 1..];
+                    if let Some(nl2) = memchr(b'\n', after1) {
+                        let after2 = &after1[nl2 + 1..];
+                        if let Some(nl3) = memchr(b'\n', after2) {
+                            let after3 = &after2[nl3 + 1..];
+                            if let Some(nl4) = memchr(b'\n', after3) {
+                                let hdr_end = if nl1 > 0 && avail[nl1 - 1] == b'\r' {
+                                    nl1 - 1
+                                } else {
+                                    nl1
+                                };
+                                let seq_end = if nl2 > 0 && after1[nl2 - 1] == b'\r' {
+                                    nl2 - 1
+                                } else {
+                                    nl2
+                                };
+                                let qual_end = if nl4 > 0 && after3[nl4 - 1] == b'\r' {
+                                    nl4 - 1
+                                } else {
+                                    nl4
+                                };
+                                if after2.first() != Some(&b'+') {
+                                    return Err(format!(
+                                        "Malformed FASTQ record in {}: expected '+' separator line.",
+                                        self.filename
+                                    ));
+                                }
+                                if qual_end != seq_end {
+                                    return Err(format!(
+                                        "Malformed/truncated FASTQ record in {}: quality length ({}) != sequence length ({}).",
+                                        self.filename, qual_end, seq_end
+                                    ));
+                                }
+                                extract_name_append(&avail[1..hdr_end], self.paired_trim, name_dst);
+                                append_alpha_only(&after1[..seq_end], seq_dst);
+                                self.pos += nl1 + 1 + nl2 + 1 + nl3 + 1 + nl4 + 1;
+                                self.seen_any_record = true;
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Skip blank lines between records (matching stock `if (line.length() == 0) continue;`)
         loop {
             if !self.next_line_into(line_scratch)? {
@@ -261,7 +317,7 @@ impl FastxReader {
                         self.filename
                     ));
                 }
-                extract_name(&line_scratch[1..], self.paired_trim, name_out);
+                extract_name_append(&line_scratch[1..], self.paired_trim, name_dst);
 
                 // Line 2: sequence
                 if !self.next_line_into(line_scratch)? {
@@ -271,7 +327,7 @@ impl FastxReader {
                     ));
                 }
                 let raw_seq_len = line_scratch.len();
-                strip_non_alpha_into(line_scratch, seq_out);
+                append_alpha_only(line_scratch, seq_dst);
 
                 // Line 3: '+' separator
                 let (plus_first, _) = self.skip_line_checked()?.ok_or_else(|| {
@@ -311,8 +367,7 @@ impl FastxReader {
                         self.filename
                     ));
                 }
-                extract_name(&line_scratch[1..], self.paired_trim, name_out);
-                seq_out.clear();
+                extract_name_append(&line_scratch[1..], self.paired_trim, name_dst);
 
                 while let Some(b) = self.peek_byte()? {
                     if b == b'>' {
@@ -321,7 +376,7 @@ impl FastxReader {
                     if !self.next_line_into(line_scratch)? {
                         break;
                     }
-                    append_alpha_only(line_scratch, seq_out);
+                    append_alpha_only(line_scratch, seq_dst);
                 }
 
                 self.seen_any_record = true;
@@ -330,11 +385,24 @@ impl FastxReader {
             FastxFormat::Unknown => unreachable!(),
         }
     }
+
+    /// Read next FASTA or FASTQ record into `(name, seq)`.
+    /// Strips non-ASCII-alpha bytes from `seq` (matching stock Kaiju `strip()`).
+    #[cfg(test)]
+    pub fn next_record(
+        &mut self,
+        name_out: &mut Vec<u8>,
+        seq_out: &mut Vec<u8>,
+        line_scratch: &mut Vec<u8>,
+    ) -> Result<bool, String> {
+        name_out.clear();
+        seq_out.clear();
+        self.next_record_append(name_out, seq_out, line_scratch)
+    }
 }
 
 #[inline]
-fn extract_name(raw: &[u8], paired_trim: bool, out: &mut Vec<u8>) {
-    out.clear();
+fn extract_name_append(raw: &[u8], paired_trim: bool, out: &mut Vec<u8>) {
     if paired_trim {
         let mut end = raw.len();
         for (i, &b) in raw.iter().enumerate() {
@@ -346,22 +414,6 @@ fn extract_name(raw: &[u8], paired_trim: bool, out: &mut Vec<u8>) {
         out.extend_from_slice(&raw[..end]);
     } else {
         out.extend_from_slice(raw);
-    }
-}
-
-#[inline]
-fn strip_non_alpha_into(src: &[u8], dst: &mut Vec<u8>) {
-    dst.clear();
-    // Fast path: check if all bytes are ASCII alphabetic (99.99% of reads).
-    if src.iter().all(|b| b.is_ascii_alphabetic()) {
-        dst.extend_from_slice(src);
-    } else {
-        dst.reserve(src.len());
-        for &b in src {
-            if b.is_ascii_alphabetic() {
-                dst.push(b);
-            }
-        }
     }
 }
 

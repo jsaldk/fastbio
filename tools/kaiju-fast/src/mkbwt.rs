@@ -37,8 +37,8 @@ fn resolve_alphabet(spec: &str, term: u8) -> Vec<u8> {
 
 fn dna_complement_table(alphabet: &[u8], trans: &[u8; 128]) -> [u8; 128] {
     let mut rev = [0u8; 128];
-    for i in 0..128 {
-        rev[i] = i as u8;
+    for (i, slot) in rev.iter_mut().enumerate() {
+        *slot = i as u8;
     }
     for (idx, &ch) in alphabet.iter().enumerate() {
         let comp = match ch {
@@ -71,7 +71,7 @@ fn bits_needed(k: usize) -> u32 {
     if k == 0 {
         0
     } else {
-        (usize::BITS - k.leading_zeros()) as u32
+        usize::BITS - k.leading_zeros()
     }
 }
 
@@ -379,7 +379,7 @@ pub fn run_mkbwt(args: &MkbwtArgs) -> Result<(), String> {
 
     // Parallel per-chunk histogram of prefix buckets
     let n_chunks = (args.n_threads.max(1) * 4).min(nseq.max(1));
-    let seqs_per_chunk = (nseq + n_chunks - 1) / n_chunks;
+    let seqs_per_chunk = nseq.div_ceil(n_chunks);
     let (total_counts, chunk_cursors) = pool.install(|| {
         let local_counts: Vec<Vec<usize>> = (0..n_chunks)
             .into_par_iter()
@@ -387,9 +387,9 @@ pub fn run_mkbwt(args: &MkbwtArgs) -> Result<(), String> {
                 let s0 = cid * seqs_per_chunk;
                 let s1 = (s0 + seqs_per_chunk).min(nseq);
                 let mut counts = vec![0usize; nbuckets];
-                for si in s0..s1 {
-                    let st = seqs[si].start;
-                    let ln = seqs[si].len;
+                for seq in seqs.iter().take(s1).skip(s0) {
+                    let st = seq.start;
+                    let ln = seq.len;
                     if wlen == 3 {
                         for off in 0..ln {
                             let p = st + off;
@@ -442,9 +442,9 @@ pub fn run_mkbwt(args: &MkbwtArgs) -> Result<(), String> {
                 let s0 = cid * seqs_per_chunk;
                 let s1 = (s0 + seqs_per_chunk).min(nseq);
                 let ptr = sa_ptr as *mut u32;
-                for si in s0..s1 {
-                    let st = seqs[si].start;
-                    let ln = seqs[si].len;
+                for seq in seqs.iter().take(s1).skip(s0) {
+                    let st = seq.start;
+                    let ln = seq.len;
                     if wlen == 3 {
                         for off in 0..ln {
                             let p = st + off;
@@ -472,8 +472,7 @@ pub fn run_mkbwt(args: &MkbwtArgs) -> Result<(), String> {
 
             let mut slices: Vec<(usize, &mut [u32])> = Vec::with_capacity(nbuckets);
             let mut rest = sa_all.as_mut_slice();
-            for b in 0..nbuckets {
-                let cnt = total_counts[b];
+            for (b, &cnt) in total_counts.iter().enumerate().take(nbuckets) {
                 let (head, tail) = rest.split_at_mut(cnt);
                 rest = tail;
                 if cnt > 1 {
@@ -591,9 +590,9 @@ pub fn run_mkbwt(args: &MkbwtArgs) -> Result<(), String> {
                 let s0 = cid * seqs_per_chunk;
                 let s1 = (s0 + seqs_per_chunk).min(nseq);
                 let ptr = sa_ptr as *mut u64;
-                for si in s0..s1 {
-                    let st = seqs[si].start;
-                    let ln = seqs[si].len;
+                for seq in seqs.iter().take(s1).skip(s0) {
+                    let st = seq.start;
+                    let ln = seq.len;
                     if wlen == 3 {
                         for off in 0..ln {
                             let p = st + off;
@@ -621,8 +620,7 @@ pub fn run_mkbwt(args: &MkbwtArgs) -> Result<(), String> {
 
             let mut slices: Vec<(usize, &mut [u64])> = Vec::with_capacity(nbuckets);
             let mut rest = sa_all.as_mut_slice();
-            for b in 0..nbuckets {
-                let cnt = total_counts[b];
+            for (b, &cnt) in total_counts.iter().enumerate().take(nbuckets) {
                 let (head, tail) = rest.split_at_mut(cnt);
                 rest = tail;
                 if cnt > 1 {

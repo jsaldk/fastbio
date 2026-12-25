@@ -236,7 +236,8 @@ impl Taxonomy {
                 .num_threads(nt)
                 .build()
                 .map_err(|e| format!("Taxonomy thread pool error: {}", e))?;
-            let results: Result<Vec<(Vec<(u64, u64)>, u64)>, String> = pool.install(|| {
+            type NodeChunk = (Vec<(u64, u64)>, u64);
+            let results: Result<Vec<NodeChunk>, String> = pool.install(|| {
                 bounds
                     .windows(2)
                     .collect::<Vec<_>>()
@@ -655,7 +656,7 @@ pub struct NeededTaxonSet {
 
 impl NeededTaxonSet {
     pub fn new(dense_limit: usize) -> Self {
-        let words = (dense_limit + 63) / 64;
+        let words = dense_limit.div_ceil(64);
         Self {
             bits: vec![0u64; words],
             sparse: FxHashSet::default(),

@@ -225,9 +225,9 @@ pub fn build_translation_table(alphabet: &[u8], case_sens: bool) -> [u8; 128] {
     };
     let mut tab = [0xFFu8; 128];
     tab[0] = 0;
-    for i in 1..128usize {
+    for (i, slot) in tab.iter_mut().enumerate().skip(1) {
         if (i as u8).is_ascii_alphabetic() {
-            tab[i] = dummy;
+            *slot = dummy;
         }
     }
     if !case_sens {
@@ -333,12 +333,10 @@ impl KaijuIndex {
         if sa_len != bwt_len_i
             || sa_nseq_i != nseq_i
             || ncheck_i < 0
-            || chpt_exp_i < 0
-            || chpt_exp_i > 30
+            || !(0..=30).contains(&chpt_exp_i)
             || nbytes_i <= 0
             || nbytes_i > 8
-            || pbits_i < 0
-            || pbits_i > 62
+            || !(0..=62).contains(&pbits_i)
         {
             return Err(format!(
                 "Invalid SA header in {}: sa_len={}, ncheck={}, chpt_exp={}, nbytes={}, pbits={}",
@@ -468,8 +466,8 @@ impl KaijuIndex {
                     a
                 ));
             }
-            for k in (lo as usize)..(hi as usize) {
-                lcode[k] = a as u8;
+            for slot in &mut lcode[(lo as usize)..(hi as usize)] {
+                *slot = a as u8;
             }
         }
 
@@ -840,8 +838,8 @@ fn fill_superblock(
                 blk.bwt_lo[j] = sym;
                 acc[sym as usize] += 1;
             }
-            for c in 0..alen {
-                blk.occ_mid[c] = acc[c] as u16;
+            for (slot, &val) in blk.occ_mid.iter_mut().zip(&acc).take(alen) {
+                *slot = val as u16;
             }
             for c in alen..MAX_FAST_ALEN {
                 blk.occ_mid[c] = 0;
@@ -862,8 +860,8 @@ fn fill_superblock(
                     blk.bwt_lo[j] = 0xFF;
                 }
             }
-            for c in 0..alen {
-                blk.occ_mid[c] = acc[c] as u16;
+            for (slot, &val) in blk.occ_mid.iter_mut().zip(&acc).take(alen) {
+                *slot = val as u16;
             }
             for c in alen..MAX_FAST_ALEN {
                 blk.occ_mid[c] = 0;
@@ -885,15 +883,7 @@ fn fill_superblock(
     }
 }
 
-fn finalize_fast_fmi(
-    blocks: Vec<KaijuBlock128>,
-    super_counts: Vec<[u64; MAX_FAST_ALEN]>,
-    bwtlen: usize,
-    alen: usize,
-    alphabet: &[u8],
-    trans: &[u8; 128],
-    parallel: bool,
-) -> (
+type FastFmiParts = (
     Vec<KaijuBlock128>,
     Vec<u64>,
     Vec<u64>,
@@ -903,12 +893,22 @@ fn finalize_fast_fmi(
     [u8; 256],
     u32,
     u32,
-) {
+);
+
+fn finalize_fast_fmi(
+    blocks: Vec<KaijuBlock128>,
+    super_counts: Vec<[u64; MAX_FAST_ALEN]>,
+    bwtlen: usize,
+    alen: usize,
+    alphabet: &[u8],
+    trans: &[u8; 128],
+    parallel: bool,
+) -> FastFmiParts {
     let n_super = super_counts.len();
     let mut total = [0u64; MAX_FAST_ALEN];
-    for s in 0..n_super {
+    for sc in &super_counts {
         for c in 0..alen {
-            total[c] += super_counts[s][c];
+            total[c] += sc[c];
         }
     }
     let mut c_starts = vec![0u64; alen + 1];
@@ -918,14 +918,12 @@ fn finalize_fast_fmi(
 
     let mut super_occ = vec![0u64; n_super * MAX_FAST_ALEN];
     let mut running = [0u64; MAX_FAST_ALEN];
-    for c in 0..alen {
-        running[c] = c_starts[c];
-    }
-    for s in 0..n_super {
+    running[..alen].copy_from_slice(&c_starts[..alen]);
+    for (s, sc) in super_counts.iter().enumerate() {
         let row = &mut super_occ[s * MAX_FAST_ALEN..(s + 1) * MAX_FAST_ALEN];
+        row[..alen].copy_from_slice(&running[..alen]);
         for c in 0..alen {
-            row[c] = running[c];
-            running[c] += super_counts[s][c];
+            running[c] += sc[c];
         }
     }
 
@@ -1069,9 +1067,9 @@ fn finalize_fast_fmi(
         } else {
             lut64.as_ptr() as usize
         };
-        // For medium/large DBs (>= 2M residues), also populate 5-mer LUT (25.6 MB for u32)
-        // in the SAME pass at near-zero extra startup cost! Eliminates ~70% of Phase-1 LF steps!
-        let upgrade_lut5 = bwtlen >= 2_000_000 && use_u32;
+        // Keep 4-mer LUT (1.28 MB) + 6-mer bitset (8 MB) L3-resident for medium DBs (<20M residues),
+        // avoiding the 25.6 MB 5-mer LUT cache-thrash and saving ~24 MiB RSS.
+        let upgrade_lut5 = bwtlen >= 20_000_000 && use_u32;
         if upgrade_lut5 {
             let mut lut5_32 = vec![0u32; 3_200_000 * 2];
             if parallel {
@@ -1168,17 +1166,7 @@ fn build_fast_fmi_serial(
     alen: usize,
     alphabet: &[u8],
     trans: &[u8; 128],
-) -> (
-    Vec<KaijuBlock128>,
-    Vec<u64>,
-    Vec<u64>,
-    Vec<u32>,
-    Vec<u64>,
-    Vec<u8>,
-    [u8; 256],
-    u32,
-    u32,
-) {
+) -> FastFmiParts {
     let bwtlen = raw_bwt.len();
     let n_blocks = (bwtlen >> 7) + 1;
     let n_super = (bwtlen >> 16) + 1;
@@ -1200,17 +1188,7 @@ fn build_fast_fmi_parallel(
     alen: usize,
     alphabet: &[u8],
     trans: &[u8; 128],
-) -> (
-    Vec<KaijuBlock128>,
-    Vec<u64>,
-    Vec<u64>,
-    Vec<u32>,
-    Vec<u64>,
-    Vec<u8>,
-    [u8; 256],
-    u32,
-    u32,
-) {
+) -> FastFmiParts {
     let bwtlen = raw_bwt.len();
     let n_blocks = (bwtlen >> 7) + 1;
     let n_super = (bwtlen >> 16) + 1;
@@ -1475,11 +1453,11 @@ mod tests {
         let bwtlen = 500usize;
         let mut raw_bwt = vec![0u8; bwtlen];
         let mut lcode = [0u8; 256];
-        for a in 0..alen {
-            lcode[a] = a as u8;
+        for (a, slot) in lcode.iter_mut().enumerate().take(alen) {
+            *slot = a as u8;
         }
-        for i in 0..bwtlen {
-            raw_bwt[i] = ((i * 7 + 3) % alen) as u8;
+        for (i, slot) in raw_bwt.iter_mut().enumerate().take(bwtlen) {
+            *slot = ((i * 7 + 3) % alen) as u8;
         }
         let alphabet = b"*ACDEFGHIKLMNPQRSTVWYX";
         let trans = build_translation_table(alphabet, false);
@@ -1500,13 +1478,11 @@ mod tests {
         };
 
         let mut naive = vec![0u64; alen];
-        for c in 0..alen {
-            naive[c] = c_starts[c];
-        }
+        naive[..alen].copy_from_slice(&c_starts[..alen]);
         for k in 0..=bwtlen {
-            for c in 0..alen {
+            for (c, &exp) in naive.iter().enumerate().take(alen) {
                 let got = unsafe { kaiju_fmi_occ(&cf, c as u8, k as u64) };
-                assert_eq!(got, naive[c], "mismatch at k={}, c={}", k, c);
+                assert_eq!(got, exp, "mismatch at k={}, c={}", k, c);
             }
             if k < bwtlen {
                 naive[raw_bwt[k] as usize] += 1;

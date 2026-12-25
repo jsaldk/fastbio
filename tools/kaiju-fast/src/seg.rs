@@ -13,7 +13,7 @@ const SEG_HICUT: f64 = 2.5;
 const SEG_MAXTRIM: usize = 50;
 const SEG_MAXBOGUS: i32 = 2;
 const ALPHASIZE: usize = 20;
-const LN_20: f64 = 2.9957322735539909;
+const LN_20: f64 = 2.995_732_273_553_991;
 const LN_2: f64 = std::f64::consts::LN_2;
 
 const LNFACT_TAB_LEN: usize = 10001;
@@ -69,8 +69,8 @@ const ENT12_TERMS: [f64; 13] = [
     2.0 * -2.584962500721156,
     3.0 * -2.0,
     4.0 * -1.584962500721156,
-    5.0 * -1.2630344058337938,
-    6.0 * -1.0,
+    5.0 * -1.263_034_405_833_794,
+    -6.0,
     7.0 * -0.7776075786635524,
     8.0 * -0.5849625007211562,
     9.0 * -0.4150374992788438,
@@ -344,8 +344,8 @@ fn trim_fast_nobogus(tabs: &LnFactTables, seq: &[u8], leftend: &mut usize, right
         full_sum_sv += i64_tab[c as usize];
     }
     let mut full_sum_cls: i64 = 0;
-    for k in 0..=slen {
-        let cc = full_cc[k] as usize;
+    for &cc_val in full_cc.iter().take(slen + 1) {
+        let cc = cc_val as usize;
         if cc != 0 {
             full_sum_cls += i64_tab[cc];
         }
@@ -500,7 +500,7 @@ fn find_high(i: usize, limit: usize, h: &[f64]) -> usize {
 #[inline]
 fn fill_seq_entropy(seq: &[u8], h: &mut [f64]) {
     let slen = seq.len();
-    let downset = (SEG_WINDOW + 1) / 2 - 1; // 5
+    let downset = SEG_WINDOW.div_ceil(2) - 1; // 5
     let upset = SEG_WINDOW - downset; // 7
     let first = downset;
     let last = slen - upset;
@@ -515,9 +515,9 @@ fn fill_seq_entropy(seq: &[u8], h: &mut [f64]) {
         }
     }
 
-    for i in first..=last {
+    for (i, h_slot) in h.iter_mut().enumerate().take(last + 1).skip(first) {
         if bogus > SEG_MAXBOGUS {
-            h[i] = -1.0;
+            *h_slot = -1.0;
         } else {
             let total = (SEG_WINDOW as i32) - bogus;
             if total == 12 {
@@ -527,9 +527,9 @@ fn fill_seq_entropy(seq: &[u8], h: &mut [f64]) {
                         ent += ENT12_TERMS[cnt as usize];
                     }
                 }
-                h[i] = (ent / 12.0).abs();
+                *h_slot = (ent / 12.0).abs();
             } else if total == 0 {
-                h[i] = 0.0;
+                *h_slot = 0.0;
             } else {
                 let tf = total as f64;
                 let mut ent = 0.0f64;
@@ -539,7 +539,7 @@ fn fill_seq_entropy(seq: &[u8], h: &mut [f64]) {
                         ent += v * (v / tf).ln() / LN_2;
                     }
                 }
-                h[i] = (ent / tf).abs();
+                *h_slot = (ent / tf).abs();
             }
         }
         if i < last {
@@ -571,7 +571,7 @@ fn seg_seq_rec(
     if SEG_WINDOW > slen {
         return;
     }
-    let downset = (SEG_WINDOW + 1) / 2 - 1;
+    let downset = SEG_WINDOW.div_ceil(2) - 1;
     let upset = SEG_WINDOW - downset;
     let first = downset;
     let last = slen - upset;

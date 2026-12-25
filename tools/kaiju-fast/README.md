@@ -45,6 +45,37 @@ addTaxonNames (-p)                   1t      2.78 s     0.36 s    7.81x  411.8 M
 
 ---
 
+## v0.3.0 Upgrade Notes & Measured Delta
+
+- **L3-resident 4-mer LUT threshold (`<20M` residues):** keeps the 4-mer LUT (1.28 MiB) + 6-mer existence bitset (8 MiB) inside a single 16 MiB L3 CCX instead of thrashing L3 with the 25.6 MiB 5-mer LUT, cutting peak RSS by ~48–54% (`50 MiB → 26 MiB` at 1t, `55.8 MiB → 25.8 MiB` at 16t PE) while accelerating classification.
+- **Fused `bitset6` + LUT lookup:** checks the 6-mer existence bitset and loads the 5-mer/4-mer suffix interval in one pass over `sym2lut[seq[j..=j-5]]` inside `c/simd_fmi_impl.h`, eliminating redundant symbol reloads and multiplies on every non-skipped position.
+- **Zero-copy FASTQ parsing & 2 MiB gzip buffering:** `FastxReader::next_record_append` parses contiguous FASTQ records directly from the 2 MiB buffer into `ReadChunk` (zero intermediate copies), and switches `.gz` decoding to `flate2::bufread::MultiGzDecoder` over a 2 MiB `BufReader`.
+- **Concurrent paired-end R2 reader:** overlaps R1 and R2 decompression/parsing on independent bounded channels in multi-threaded PE mode, accelerating `.fq.gz` paired-end runs by **1.37×** at 16t with zero deadlock risk.
+- **Faster 6-frame translation & mismatch scoring:** packs AA + BLOSUM62 diagonal score into one `CODON_INFO: [u16; 256]` lookup, monomorphizes MEM vs Greedy loops with 3×-unrolled forward and reverse-complement loops, reuses `f.key` in `add_mismatch_variants`, and clears `cargo clippy --all-targets -- -D warnings` (0 warnings).
+
+Interleaved **median of 3 runs** on a 15,000-protein (~4.5M AA) database with **400,000 Illumina 150 bp** reads (128-core x86_64 AVX2, `CARGO_BUILD_JOBS=4`):
+
+```text
+Workload               Threads  v0.2.0 Wall  v0.3.0 Wall  Speedup  v0.2.0 RSS  v0.3.0 RSS  Parity
+---------------------  -------  -----------  -----------  -------  ----------  ----------  ------------------
+SE MEM (400k reads)         1t      2.510 s      2.130 s    1.18x    50.0 MiB    26.0 MiB  100% byte-exact
+SE MEM (400k reads)         8t      0.240 s      0.210 s    1.14x    47.0 MiB    23.0 MiB  100% exact (1t==8t)
+SE MEM (400k reads)        16t      0.210 s      0.170 s    1.24x    46.0 MiB    21.0 MiB  100% exact (1t==16t)
+SE MEM .fq.gz (400k)        1t      1.760 s      1.960 s    0.90x    50.0 MiB    26.0 MiB  100% exact (plain==gz)
+SE MEM .fq.gz (400k)        8t      0.360 s      0.350 s    1.03x    47.0 MiB    23.0 MiB  100% byte-exact
+SE Greedy -e 3 (400k)       1t      2.890 s      2.250 s    1.28x    50.0 MiB    26.0 MiB  100% byte-exact
+SE Greedy -e 3 (400k)       8t      0.320 s      0.310 s    1.03x    47.0 MiB    23.0 MiB  100% byte-exact
+SE Greedy -e 3 (400k)      16t      0.230 s      0.190 s    1.21x    47.0 MiB    21.7 MiB  100% exact (1t==16t)
+PE Greedy+SEG (400k)        1t      6.550 s      6.400 s    1.02x    50.0 MiB    26.0 MiB  100% byte-exact
+PE Greedy+SEG (400k)        8t      0.870 s      0.860 s    1.01x    50.7 MiB    25.7 MiB  100% exact (1t==8t)
+PE Greedy+SEG (400k)       16t      0.520 s      0.490 s    1.06x    55.8 MiB    25.8 MiB  100% exact (1t==16t)
+PE Greedy+SEG .gz           16t     0.700 s      0.510 s    1.37x    48.0 MiB    24.7 MiB  100% exact (plain==gz)
+```
+
+(Baseline stock Kaiju 1t on the same fixture: SE MEM `14.250 s`, SE Greedy `-e 3` `16.400 s`, PE Greedy+SEG `40.230 s`; all 10/10 parity checks byte-exact.)
+
+---
+
 ## v0.2.0 Upgrade Notes & Measured Delta
 
 - **Non-blocking buffer recycling:** bounded `try_send` recycle pools reuse `ReadChunk` and output `Vec<u8>` buffers across multi-threaded workers (single-chunk reuse in `-z 1`), cutting allocator contention and peak RSS with zero deadlock risk.

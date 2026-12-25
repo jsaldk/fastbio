@@ -128,7 +128,7 @@ pub fn run_mkfmi(args: &MkfmiArgs) -> Result<(), String> {
         .map_err(|e| format!("mkfmi: thread pool error: {}", e))?;
 
     // 3. Parallel pass over superblocks (size 65536 = 256 blocks of 256) to compute index1, index2, and totals
-    let n_super_chunks = (bwtlen + SIZE1 - 1) / SIZE1;
+    let n_super_chunks = bwtlen.div_ceil(SIZE1);
     let mut index2 = vec![0u16; n2 * alen];
     let mut super_totals = vec![vec![0u64; alen]; n_super_chunks];
 
@@ -161,8 +161,8 @@ pub fn run_mkfmi(args: &MkfmiArgs) -> Result<(), String> {
                                     unsafe { *ptr.add(r2 * alen + a) = 0; }
                                 }
                             } else {
-                                for a in 0..alen {
-                                    unsafe { *ptr.add(r2 * alen + a) = rel[a] as u16; }
+                                for (a, &val) in rel.iter().enumerate().take(alen) {
+                                    unsafe { *ptr.add(r2 * alen + a) = val as u16; }
                                 }
                             }
                         }

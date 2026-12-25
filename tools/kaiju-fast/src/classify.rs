@@ -316,24 +316,6 @@ impl ReadChunk {
     fn len(&self) -> usize {
         self.name_offs.len() - 1
     }
-
-    #[inline]
-    fn push_se(&mut self, name: &[u8], seq1: &[u8]) {
-        self.names.extend_from_slice(name);
-        self.name_offs.push(self.names.len() as u32);
-        self.seqs1.extend_from_slice(seq1);
-        self.seq1_offs.push(self.seqs1.len() as u32);
-    }
-
-    #[inline]
-    fn push_pe(&mut self, name: &[u8], seq1: &[u8], seq2: &[u8]) {
-        self.names.extend_from_slice(name);
-        self.name_offs.push(self.names.len() as u32);
-        self.seqs1.extend_from_slice(seq1);
-        self.seq1_offs.push(self.seqs1.len() as u32);
-        self.seqs2.extend_from_slice(seq2);
-        self.seq2_offs.push(self.seqs2.len() as u32);
-    }
 }
 
 // ============================================================================
@@ -348,7 +330,19 @@ const LCA_CACHE_BITS: usize = 11; // 2048 entries = 32 KB per worker (L1/L2 resi
 const LCA_CACHE_SIZE: usize = 1 << LCA_CACHE_BITS;
 const LCA_CACHE_MASK: usize = LCA_CACHE_SIZE - 1;
 
-/// Lookup BLOSUM62 diagonal score directly by ASCII byte (0 for non-AA).
+/// Combined codon lookup: low byte = ASCII amino acid (or b'*'), high byte = BLOSUM62 diagonal score.
+/// Eliminates the dependent second table lookup `BLOSUM62_DIAG_ASCII[aa]` in the 6-frame inner loop.
+const CODON_INFO: [u16; 256] = {
+    let mut t = [0u16; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let aa = CODON_TO_AA[i];
+        let sc = BLOSUM62_DIAG_ASCII[aa as usize];
+        t[i] = (aa as u16) | ((sc as u16) << 8);
+        i += 1;
+    }
+    t
+};
 const BLOSUM62_DIAG_ASCII: [u32; 256] = {
     let mut t = [0u32; 256];
     t[b'A' as usize] = 4;
@@ -463,8 +457,22 @@ impl WorkerState {
         self.best_match_score = 0;
     }
 
-    /// Fast 3x-unrolled 6-frame translation with incremental BLOSUM62 score (zero modulo, zero second pass).
+    #[inline]
     fn extract_dna_fragments(&mut self, dna: &[u8], cfg: &ClassifyConfig) {
+        if cfg.mode == SearchMode::GreedyBlosum {
+            self.extract_dna_fragments_impl::<true>(dna, cfg);
+        } else {
+            self.extract_dna_fragments_impl::<false>(dna, cfg);
+        }
+    }
+
+    /// Monomorphized 3x-unrolled 6-frame translation with combined CODON_INFO table (1 load per codon)
+    /// and direct unchecked writes into pre-reserved frame buffers (zero capacity branch per codon).
+    fn extract_dna_fragments_impl<const IS_GREEDY: bool>(
+        &mut self,
+        dna: &[u8],
+        cfg: &ClassifyConfig,
+    ) {
         let n = dna.len();
         if n < 3 {
             return;
@@ -480,34 +488,40 @@ impl WorkerState {
             );
         }
 
-        let is_greedy = cfg.mode == SearchMode::GreedyBlosum;
         let min_len = cfg.min_fragment_length;
         let min_score = cfg.min_score;
-
-        // Forward 3 frames
+        let n_codons = n - 2;
+        let cap = n / 3 + 2;
         for f in &mut self.frames {
             f.clear();
+            if f.capacity() < cap {
+                f.reserve(cap - f.capacity());
+            }
         }
         let mut fscores = [0u32; 3];
-        let n_codons = n - 2;
-        let fwd = self.fwd_2bit.as_ptr();
-        let mut pos = 0usize;
-        while pos + 3 <= n_codons {
-            for fidx in 0..3usize {
-                let p = pos + fidx;
-                let code = unsafe {
-                    ((*fwd.add(p) as usize) << 4)
-                        | ((*fwd.add(p + 1) as usize) << 2)
-                        | (*fwd.add(p + 2) as usize)
-                } & 0xFF;
-                let aa = CODON_TO_AA[code];
+        let mut flens = [0usize; 3];
+        let fptrs = [
+            self.frames[0].as_mut_ptr(),
+            self.frames[1].as_mut_ptr(),
+            self.frames[2].as_mut_ptr(),
+        ];
+
+        // Helper macro to emit one codon into frame buffer `fidx`
+        macro_rules! push_codon {
+            ($fidx:expr, $code:expr) => {{
+                let fi = $fidx;
+                let info = CODON_INFO[$code & 0xFF];
+                let aa = info as u8;
                 if aa == b'*' {
-                    let flen = self.frames[fidx].len();
+                    let flen = flens[fi];
                     if flen >= min_len {
-                        let key = if is_greedy { fscores[fidx] } else { flen as u32 };
-                        if !is_greedy || key >= min_score {
+                        let key = if IS_GREEDY { fscores[fi] } else { flen as u32 };
+                        if !IS_GREEDY || key >= min_score {
                             let off = self.frag_pool.len() as u32;
-                            self.frag_pool.extend_from_slice(&self.frames[fidx]);
+                            unsafe {
+                                self.frag_pool
+                                    .extend_from_slice(std::slice::from_raw_parts(fptrs[fi], flen));
+                            }
                             let order = Reverse(self.next_seq_no);
                             self.next_seq_no += 1;
                             self.frag_heap.push(FragEntry {
@@ -524,15 +538,67 @@ impl WorkerState {
                             });
                         }
                     }
-                    self.frames[fidx].clear();
-                    fscores[fidx] = 0;
+                    flens[fi] = 0;
+                    fscores[fi] = 0;
                 } else {
-                    self.frames[fidx].push(aa);
-                    if is_greedy {
-                        fscores[fidx] += BLOSUM62_DIAG_ASCII[aa as usize];
+                    let fl = flens[fi];
+                    unsafe {
+                        *fptrs[fi].add(fl) = aa;
+                    }
+                    flens[fi] = fl + 1;
+                    if IS_GREEDY {
+                        fscores[fi] += (info >> 8) as u32;
                     }
                 }
-            }
+            }};
+        }
+
+        macro_rules! flush_frames {
+            () => {{
+                for fi in 0..3usize {
+                    let flen = flens[fi];
+                    if flen >= min_len {
+                        let key = if IS_GREEDY { fscores[fi] } else { flen as u32 };
+                        if !IS_GREEDY || key >= min_score {
+                            let off = self.frag_pool.len() as u32;
+                            unsafe {
+                                self.frag_pool
+                                    .extend_from_slice(std::slice::from_raw_parts(fptrs[fi], flen));
+                            }
+                            let order = Reverse(self.next_seq_no);
+                            self.next_seq_no += 1;
+                            self.frag_heap.push(FragEntry {
+                                key,
+                                order,
+                                pool_off: off,
+                                pool_len: flen as u32,
+                                num_mm: 0,
+                                seg_checked: false,
+                                diff: 0,
+                                si0: 0,
+                                si1: 0,
+                                matchlen: 0,
+                            });
+                        }
+                    }
+                    flens[fi] = 0;
+                    fscores[fi] = 0;
+                }
+            }};
+        }
+
+        // Forward 3 frames (3x unrolled)
+        let fwd = self.fwd_2bit.as_ptr();
+        let mut pos = 0usize;
+        while pos + 3 <= n_codons {
+            let b0 = unsafe { *fwd.add(pos) as usize };
+            let b1 = unsafe { *fwd.add(pos + 1) as usize };
+            let b2 = unsafe { *fwd.add(pos + 2) as usize };
+            let b3 = unsafe { *fwd.add(pos + 3) as usize };
+            let b4 = unsafe { *fwd.add(pos + 4) as usize };
+            push_codon!(0, (b0 << 4) | (b1 << 2) | b2);
+            push_codon!(1, (b1 << 4) | (b2 << 2) | b3);
+            push_codon!(2, (b2 << 4) | (b3 << 2) | b4);
             pos += 3;
         }
         let mut fidx = 0usize;
@@ -541,138 +607,44 @@ impl WorkerState {
                 ((*fwd.add(pos) as usize) << 4)
                     | ((*fwd.add(pos + 1) as usize) << 2)
                     | (*fwd.add(pos + 2) as usize)
-            } & 0xFF;
-            let aa = CODON_TO_AA[code];
-            if aa == b'*' {
-                let flen = self.frames[fidx].len();
-                if flen >= min_len {
-                    let key = if is_greedy { fscores[fidx] } else { flen as u32 };
-                    if !is_greedy || key >= min_score {
-                        let off = self.frag_pool.len() as u32;
-                        self.frag_pool.extend_from_slice(&self.frames[fidx]);
-                        let order = Reverse(self.next_seq_no);
-                        self.next_seq_no += 1;
-                        self.frag_heap.push(FragEntry {
-                            key,
-                            order,
-                            pool_off: off,
-                            pool_len: flen as u32,
-                            num_mm: 0,
-                            seg_checked: false,
-                            diff: 0,
-                            si0: 0,
-                            si1: 0,
-                            matchlen: 0,
-                        });
-                    }
-                }
-                self.frames[fidx].clear();
-                fscores[fidx] = 0;
-            } else {
-                self.frames[fidx].push(aa);
-                if is_greedy {
-                    fscores[fidx] += BLOSUM62_DIAG_ASCII[aa as usize];
-                }
-            }
+            };
+            push_codon!(fidx, code);
             pos += 1;
             fidx += 1;
         }
-        for i in 0..3 {
-            let flen = self.frames[i].len();
-            if flen >= min_len {
-                let key = if is_greedy { fscores[i] } else { flen as u32 };
-                if !is_greedy || key >= min_score {
-                    let off = self.frag_pool.len() as u32;
-                    self.frag_pool.extend_from_slice(&self.frames[i]);
-                    let order = Reverse(self.next_seq_no);
-                    self.next_seq_no += 1;
-                    self.frag_heap.push(FragEntry {
-                        key,
-                        order,
-                        pool_off: off,
-                        pool_len: flen as u32,
-                        num_mm: 0,
-                        seg_checked: false,
-                        diff: 0,
-                        si0: 0,
-                        si1: 0,
-                        matchlen: 0,
-                    });
-                }
-            }
-            self.frames[i].clear();
-            fscores[i] = 0;
-        }
+        flush_frames!();
 
-        // Reverse complement 3 frames (descending pos = n_codons-1 down to 0, zero modulo!)
+        // Reverse complement 3 frames (peel head until rpos % 3 == 0, then 3x unrolled, exact frame parity!)
         let rc = self.rc_2bit.as_ptr();
         let mut rpos = n_codons;
-        let mut rfidx = (n_codons - 1) % 3;
-        while rpos > 0 {
+        let rem = rpos % 3;
+        if rem == 2 {
+            rpos -= 2;
+            let b3 = unsafe { *rc.add(rpos + 3) as usize };
+            let b2 = unsafe { *rc.add(rpos + 2) as usize };
+            let b1 = unsafe { *rc.add(rpos + 1) as usize };
+            let b0 = unsafe { *rc.add(rpos) as usize };
+            push_codon!(1, (b3 << 4) | (b2 << 2) | b1);
+            push_codon!(0, (b2 << 4) | (b1 << 2) | b0);
+        } else if rem == 1 {
             rpos -= 1;
-            let code = unsafe {
-                ((*rc.add(rpos + 2) as usize) << 4)
-                    | ((*rc.add(rpos + 1) as usize) << 2)
-                    | (*rc.add(rpos) as usize)
-            } & 0xFF;
-            let aa = CODON_TO_AA[code];
-            if aa == b'*' {
-                let flen = self.frames[rfidx].len();
-                if flen >= min_len {
-                    let key = if is_greedy { fscores[rfidx] } else { flen as u32 };
-                    if !is_greedy || key >= min_score {
-                        let off = self.frag_pool.len() as u32;
-                        self.frag_pool.extend_from_slice(&self.frames[rfidx]);
-                        let order = Reverse(self.next_seq_no);
-                        self.next_seq_no += 1;
-                        self.frag_heap.push(FragEntry {
-                            key,
-                            order,
-                            pool_off: off,
-                            pool_len: flen as u32,
-                            num_mm: 0,
-                            seg_checked: false,
-                            diff: 0,
-                            si0: 0,
-                            si1: 0,
-                            matchlen: 0,
-                        });
-                    }
-                }
-                self.frames[rfidx].clear();
-                fscores[rfidx] = 0;
-            } else {
-                self.frames[rfidx].push(aa);
-                if is_greedy {
-                    fscores[rfidx] += BLOSUM62_DIAG_ASCII[aa as usize];
-                }
-            }
-            rfidx = if rfidx == 0 { 2 } else { rfidx - 1 };
+            let b2 = unsafe { *rc.add(rpos + 2) as usize };
+            let b1 = unsafe { *rc.add(rpos + 1) as usize };
+            let b0 = unsafe { *rc.add(rpos) as usize };
+            push_codon!(0, (b2 << 4) | (b1 << 2) | b0);
         }
-        for i in 0..3 {
-            let flen = self.frames[i].len();
-            if flen >= min_len {
-                let key = if is_greedy { fscores[i] } else { flen as u32 };
-                if !is_greedy || key >= min_score {
-                    let off = self.frag_pool.len() as u32;
-                    self.frag_pool.extend_from_slice(&self.frames[i]);
-                    let order = Reverse(self.next_seq_no);
-                    self.next_seq_no += 1;
-                    self.frag_heap.push(FragEntry {
-                        key,
-                        order,
-                        pool_off: off,
-                        pool_len: flen as u32,
-                        num_mm: 0,
-                        seg_checked: false,
-                        diff: 0,
-                        si0: 0,
-                        si1: 0,
-                        matchlen: 0,
-                    });
-                }
-            }
+        while rpos >= 3 {
+            rpos -= 3;
+            let b4 = unsafe { *rc.add(rpos + 4) as usize };
+            let b3 = unsafe { *rc.add(rpos + 3) as usize };
+            let b2 = unsafe { *rc.add(rpos + 2) as usize };
+            let b1 = unsafe { *rc.add(rpos + 1) as usize };
+            let b0 = unsafe { *rc.add(rpos) as usize };
+            push_codon!(2, (b4 << 4) | (b3 << 2) | b2);
+            push_codon!(1, (b3 << 4) | (b2 << 2) | b1);
+            push_codon!(0, (b2 << 4) | (b1 << 2) | b0);
         }
+        flush_frames!();
     }
 
     fn extract_protein_fragments(&mut self, prot: &[u8], cfg: &ClassifyConfig) {
@@ -889,8 +861,12 @@ impl WorkerState {
         if orig_aa >= 20 {
             return;
         }
-        let base_score = calc_score(&self.frag_pool[orig_off..orig_off + new_len], f.diff) as i32
-            - (BLOSUM62_DIAG[orig_aa] as i32);
+        let frag_score = if new_len == orig_len {
+            f.key as i32
+        } else {
+            calc_score(&self.frag_pool[orig_off..orig_off + new_len], f.diff) as i32
+        };
+        let base_score = frag_score - (BLOSUM62_DIAG[orig_aa] as i32);
         let min_thresh = (self.best_match_score.max(cfg.min_score)) as i32;
 
         let si0 = si.start;
@@ -1216,6 +1192,7 @@ impl WorkerState {
         (self.best_match_score, !self.best_matches_si.is_empty())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn classify_read_into(
         &mut self,
         name: &[u8],
@@ -1706,6 +1683,7 @@ pub fn run_classify(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_next_chunk(
     reader1: &mut FastxReader,
     reader2: Option<&mut FastxReader>,
@@ -1713,21 +1691,20 @@ fn read_next_chunk(
     chunk_id: u64,
     in1_path: &Path,
     in2_path: Option<&Path>,
-    name1: &mut Vec<u8>,
-    seq1: &mut Vec<u8>,
     name2: &mut Vec<u8>,
-    seq2: &mut Vec<u8>,
     line_scratch: &mut Vec<u8>,
 ) -> Result<bool, String> {
     chunk.clear(chunk_id);
     let mut r2_opt = reader2;
 
     for _ in 0..CHUNK_READS {
-        let got1 = reader1.next_record(name1, seq1, line_scratch)?;
+        let name_start = chunk.names.len();
+        let got1 = reader1.next_record_append(&mut chunk.names, &mut chunk.seqs1, line_scratch)?;
         if !got1 {
             // Check if file2 has extra reads (matches stock Kaiju warning)
             if let Some(ref mut r2) = r2_opt {
-                if r2.next_record(name2, seq2, line_scratch)? {
+                name2.clear();
+                if r2.next_record_append(name2, &mut chunk.seqs2, line_scratch)? {
                     if let Some(p2) = in2_path {
                         eprintln!(
                             "Warning: File {} has more reads then file {}",
@@ -1739,8 +1716,11 @@ fn read_next_chunk(
             }
             break;
         }
+        chunk.name_offs.push(chunk.names.len() as u32);
+        chunk.seq1_offs.push(chunk.seqs1.len() as u32);
         if let Some(ref mut r2) = r2_opt {
-            let got2 = r2.next_record(name2, seq2, line_scratch)?;
+            name2.clear();
+            let got2 = r2.next_record_append(name2, &mut chunk.seqs2, line_scratch)?;
             if !got2 {
                 return Err(format!(
                     "Error: File {} contains more reads then file {}",
@@ -1748,20 +1728,19 @@ fn read_next_chunk(
                     in2_path.unwrap().display()
                 ));
             }
-            if name1 != name2 {
+            if &chunk.names[name_start..] != name2.as_slice() {
                 return Err(
                     "Error: Read names are not identical between the two input files. Probably reads are not in the same order in both files.".to_string()
                 );
             }
-            chunk.push_pe(name1, seq1, seq2);
-        } else {
-            chunk.push_se(name1, seq1);
+            chunk.seq2_offs.push(chunk.seqs2.len() as u32);
         }
     }
 
     Ok(chunk.len() > 0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_single_threaded(
     reader1: &mut FastxReader,
     mut reader2: Option<&mut FastxReader>,
@@ -1773,10 +1752,7 @@ fn run_single_threaded(
     cfg: &ClassifyConfig,
 ) -> Result<(), String> {
     let mut state = WorkerState::new();
-    let mut name1 = Vec::with_capacity(128);
-    let mut seq1 = Vec::with_capacity(512);
     let mut name2 = Vec::with_capacity(128);
-    let mut seq2 = Vec::with_capacity(512);
     let mut line_scratch = Vec::with_capacity(512);
     let mut out_buf = Vec::with_capacity(1 << 18);
     let mut chunk = ReadChunk::new(0, reader2.is_some());
@@ -1789,10 +1765,7 @@ fn run_single_threaded(
         chunk_id,
         in1_path,
         in2_path,
-        &mut name1,
-        &mut seq1,
         &mut name2,
-        &mut seq2,
         &mut line_scratch,
     )? {
         chunk_id += 1;
@@ -1823,9 +1796,48 @@ fn record_error(abort: &AtomicBool, err_slot: &Mutex<Option<String>>, msg: Strin
     }
 }
 
+struct R2Batch {
+    names: Vec<u8>,
+    name_offs: Vec<u32>,
+    seqs: Vec<u8>,
+    seq_offs: Vec<u32>,
+}
+
+impl R2Batch {
+    fn new() -> Self {
+        let mut b = Self {
+            names: Vec::with_capacity(CHUNK_READS * 32),
+            name_offs: Vec::with_capacity(CHUNK_READS + 1),
+            seqs: Vec::with_capacity(CHUNK_READS * 160),
+            seq_offs: Vec::with_capacity(CHUNK_READS + 1),
+        };
+        b.name_offs.push(0);
+        b.seq_offs.push(0);
+        b
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.names.clear();
+        self.name_offs.clear();
+        self.name_offs.push(0);
+        self.seqs.clear();
+        self.seq_offs.clear();
+        self.seq_offs.push(0);
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.name_offs.len() - 1
+    }
+}
+
+type OutChunk = (u64, Vec<u8>);
+
+#[allow(clippy::too_many_arguments)]
 fn run_multi_threaded(
     mut reader1: FastxReader,
-    mut reader2: Option<FastxReader>,
+    reader2: Option<FastxReader>,
     mut writer: Box<dyn Write + Send>,
     in1_path: &Path,
     in2_path: Option<&Path>,
@@ -1836,7 +1848,7 @@ fn run_multi_threaded(
     let paired = reader2.is_some();
     let cap = (cfg.num_threads * 4).clamp(8, 64);
     let (work_tx, work_rx): (Sender<ReadChunk>, Receiver<ReadChunk>) = bounded(cap);
-    let (out_tx, out_rx): (Sender<(u64, Vec<u8>)>, Receiver<(u64, Vec<u8>)>) = bounded(cap);
+    let (out_tx, out_rx): (Sender<OutChunk>, Receiver<OutChunk>) = bounded(cap);
     // Non-blocking recycle pools eliminate per-chunk heap churn with zero deadlock risk.
     let (free_chunk_tx, free_chunk_rx): (Sender<ReadChunk>, Receiver<ReadChunk>) = bounded(cap + 2);
     let (free_buf_tx, free_buf_rx): (Sender<Vec<u8>>, Receiver<Vec<u8>>) = bounded(cap + 2);
@@ -1845,6 +1857,45 @@ fn run_multi_threaded(
     let first_err: Mutex<Option<String>> = Mutex::new(None);
 
     std::thread::scope(|scope| {
+        // 0. Optional concurrent R2 reader thread for PE mode (overlaps R1/R2 .gz inflate & parsing)
+        let r2_channels = reader2.map(|mut r2| {
+            let (r2_tx, r2_rx): (Sender<R2Batch>, Receiver<R2Batch>) = bounded(6);
+            let (r2_free_tx, r2_free_rx): (Sender<R2Batch>, Receiver<R2Batch>) = bounded(8);
+            let abort_r2 = &abort;
+            let err_r2 = &first_err;
+            scope.spawn(move || {
+                let mut scratch = Vec::with_capacity(512);
+                loop {
+                    if abort_r2.load(AtomicOrdering::Acquire) {
+                        break;
+                    }
+                    let mut batch = r2_free_rx.try_recv().unwrap_or_else(|_| R2Batch::new());
+                    batch.clear();
+                    for _ in 0..CHUNK_READS {
+                        match r2.next_record_append(&mut batch.names, &mut batch.seqs, &mut scratch)
+                        {
+                            Ok(true) => {
+                                batch.name_offs.push(batch.names.len() as u32);
+                                batch.seq_offs.push(batch.seqs.len() as u32);
+                            }
+                            Ok(false) => break,
+                            Err(msg) => {
+                                record_error(abort_r2, err_r2, msg);
+                                return;
+                            }
+                        }
+                    }
+                    if batch.len() == 0 {
+                        break;
+                    }
+                    if r2_tx.send(batch).is_err() {
+                        break;
+                    }
+                }
+            });
+            (r2_rx, r2_free_tx)
+        });
+
         // 1. Writer thread: owns out_rx exclusively. On write error, drops out_rx + sets abort.
         let abort_ref = &abort;
         let err_ref = &first_err;
@@ -1920,12 +1971,10 @@ fn run_multi_threaded(
 
         // 3. Reader runs on main thread inside scope, owning work_tx exclusively.
         // Any error drops work_tx immediately, unblocking all workers cleanly!
-        let mut name1 = Vec::with_capacity(128);
-        let mut seq1 = Vec::with_capacity(512);
-        let mut name2 = Vec::with_capacity(128);
-        let mut seq2 = Vec::with_capacity(512);
         let mut line_scratch = Vec::with_capacity(512);
         let mut chunk_id: u64 = 0;
+        let mut r2_cur: Option<R2Batch> = None;
+        let mut r2_idx: usize = 0;
 
         loop {
             if abort.load(AtomicOrdering::Acquire) {
@@ -1934,32 +1983,123 @@ fn run_multi_threaded(
             let mut chunk = free_chunk_rx
                 .try_recv()
                 .unwrap_or_else(|_| ReadChunk::new(chunk_id, paired));
-            match read_next_chunk(
-                &mut reader1,
-                reader2.as_mut(),
-                &mut chunk,
-                chunk_id,
-                in1_path,
-                in2_path,
-                &mut name1,
-                &mut seq1,
-                &mut name2,
-                &mut seq2,
-                &mut line_scratch,
-            ) {
-                Ok(true) => {
-                    chunk_id += 1;
-                    if work_tx.send(chunk).is_err() {
+
+            if let Some((ref r2_rx, ref r2_free_tx)) = r2_channels {
+                chunk.clear(chunk_id);
+                let mut read_err: Option<String> = None;
+                for _ in 0..CHUNK_READS {
+                    let name_start = chunk.names.len();
+                    match reader1.next_record_append(
+                        &mut chunk.names,
+                        &mut chunk.seqs1,
+                        &mut line_scratch,
+                    ) {
+                        Ok(true) => {
+                            chunk.name_offs.push(chunk.names.len() as u32);
+                            chunk.seq1_offs.push(chunk.seqs1.len() as u32);
+                        }
+                        Ok(false) => {
+                            let has_more_r2 = if let Some(ref b) = r2_cur {
+                                r2_idx < b.len()
+                            } else {
+                                r2_rx.recv().is_ok()
+                            };
+                            if has_more_r2 {
+                                if let Some(p2) = in2_path {
+                                    eprintln!(
+                                        "Warning: File {} has more reads then file {}",
+                                        p2.display(),
+                                        in1_path.display()
+                                    );
+                                }
+                            }
+                            break;
+                        }
+                        Err(msg) => {
+                            read_err = Some(msg);
+                            break;
+                        }
+                    }
+
+                    // Fetch matching R2 record from concurrent R2Batch stream
+                    let mut got_r2 = false;
+                    loop {
+                        if let Some(ref b) = r2_cur {
+                            if r2_idx < b.len() {
+                                got_r2 = true;
+                                break;
+                            }
+                        }
+                        if let Some(old) = r2_cur.take() {
+                            let _ = r2_free_tx.try_send(old);
+                        }
+                        match r2_rx.recv() {
+                            Ok(next_b) => {
+                                r2_cur = Some(next_b);
+                                r2_idx = 0;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if !got_r2 {
+                        read_err = Some(format!(
+                            "Error: File {} contains more reads then file {}",
+                            in1_path.display(),
+                            in2_path.unwrap().display()
+                        ));
                         break;
                     }
+                    let b = r2_cur.as_ref().unwrap();
+                    let n2 = &b.names[b.name_offs[r2_idx] as usize..b.name_offs[r2_idx + 1] as usize];
+                    if &chunk.names[name_start..] != n2 {
+                        read_err = Some(
+                            "Error: Read names are not identical between the two input files. Probably reads are not in the same order in both files.".to_string(),
+                        );
+                        break;
+                    }
+                    let s2 = &b.seqs[b.seq_offs[r2_idx] as usize..b.seq_offs[r2_idx + 1] as usize];
+                    chunk.seqs2.extend_from_slice(s2);
+                    chunk.seq2_offs.push(chunk.seqs2.len() as u32);
+                    r2_idx += 1;
                 }
-                Ok(false) => break,
-                Err(msg) => {
+                if let Some(msg) = read_err {
                     record_error(&abort, &first_err, msg);
                     break;
                 }
+                if chunk.len() == 0 {
+                    break;
+                }
+                chunk_id += 1;
+                if work_tx.send(chunk).is_err() {
+                    break;
+                }
+            } else {
+                let mut name2 = Vec::new();
+                match read_next_chunk(
+                    &mut reader1,
+                    None,
+                    &mut chunk,
+                    chunk_id,
+                    in1_path,
+                    in2_path,
+                    &mut name2,
+                    &mut line_scratch,
+                ) {
+                    Ok(true) => {
+                        chunk_id += 1;
+                        if work_tx.send(chunk).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(false) => break,
+                    Err(msg) => {
+                        record_error(&abort, &first_err, msg);
+                        break;
+                    }
+                }
             }
         }
+        drop(r2_channels);
         // Unconditionally close work_tx BEFORE scope joins workers & writer!
         drop(work_tx);
     });
