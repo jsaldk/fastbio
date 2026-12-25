@@ -1,7 +1,7 @@
 use crate::cli::Strand;
 use crate::index::KallistoIndex;
 use crate::io::{BoundedQueue, FastqReader, QueueCloseGuard, ReadBatch};
-use crate::kmer::{canon_from_enc, kmer_from_enc, revcomp_kmer};
+use crate::kmer::{canon_from_enc, kmer_from_enc, kmer_from_enc_clean, revcomp_kmer};
 use crate::simd::{encode_2bit, intersect_u32, probe_batch, EMPTY_KEY, MISS_CONTIG};
 use std::collections::HashMap;
 use std::io;
@@ -43,6 +43,7 @@ struct WorkerState {
 
     enc_buf: Vec<u8>,
     enc_offsets: Vec<usize>,
+    read_clean: Vec<bool>,
     first_pos: Vec<u32>,
     first_kmers: Vec<u64>,
     first_sense: Vec<u8>,
@@ -66,8 +67,9 @@ impl WorkerState {
             dynamic_ecs: HashMap::new(),
             fld: vec![0u64; MAX_FRAG_LEN],
             obs_bias_hex: [0u64; 4096],
-            enc_buf: Vec::with_capacity(MINI_BATCH * 2 * 256),
+            enc_buf: vec![0u8; MINI_BATCH * 2 * 256],
             enc_offsets: Vec::with_capacity(MINI_BATCH * 2 + 1),
+            read_clean: Vec::with_capacity(MINI_BATCH * 2),
             first_pos: Vec::with_capacity(MINI_BATCH * 2),
             first_kmers: Vec::with_capacity(MINI_BATCH * 2),
             first_sense: Vec::with_capacity(MINI_BATCH * 2),
@@ -141,6 +143,41 @@ fn find_first_kmer(enc: &[u8], k: u32) -> Option<(u32, u64, u8)> {
 }
 
 #[inline(always)]
+fn find_first_kmer_clean(enc: &[u8], k: u32) -> Option<(u32, u64, u8)> {
+    let k_usize = k as usize;
+    if enc.len() < k_usize {
+        return None;
+    }
+    let fwd = kmer_from_enc_clean(unsafe { enc.get_unchecked(..k_usize) });
+    let rev = revcomp_kmer(fwd, k);
+    if fwd <= rev {
+        Some((0, fwd, 1))
+    } else {
+        Some((0, rev, 0))
+    }
+}
+
+#[inline(always)]
+fn kmer_matches_contig_clean(
+    index: &KallistoIndex,
+    enc: &[u8],
+    rpos: usize,
+    seq_base_offset: u64,
+    cpos: u32,
+    k: u32,
+    read_on_contig_fwd: bool,
+) -> bool {
+    let k_usize = k as usize;
+    let read_fwd = kmer_from_enc_clean(unsafe { enc.get_unchecked(rpos..rpos + k_usize) });
+    let contig_fwd = index.get_contig_kmer_fwd(seq_base_offset + cpos as u64, k);
+    if read_on_contig_fwd {
+        read_fwd == contig_fwd
+    } else {
+        revcomp_kmer(read_fwd, k) == contig_fwd
+    }
+}
+
+#[inline(always)]
 fn kmer_matches_contig(
     index: &KallistoIndex,
     enc: &[u8],
@@ -162,9 +199,11 @@ fn kmer_matches_contig(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn align_single_read(
     index: &KallistoIndex,
     enc: &[u8],
+    is_clean: bool,
     first_pos: u32,
     first_sense: u8,
     first_contig: u32,
@@ -180,9 +219,15 @@ fn align_single_read(
     }
     let last_kmer_pos = len - k_usize;
     let contigs = index.contigs();
+    let mask = (1u64 << (2 * k)) - 1;
+    let rev_shift = 2 * (k - 1);
 
     let mut pos = first_pos as usize;
     let mut use_preprobed = true;
+    // Rolling forward/revcomp k-mer cache valid when `roll_pos == pos` (clean reads only).
+    let mut roll_pos = usize::MAX;
+    let mut roll_fwd = 0u64;
+    let mut roll_rev = 0u64;
 
     while pos <= last_kmer_pos {
         let hit_opt = if use_preprobed {
@@ -197,6 +242,25 @@ fn align_single_read(
             } else {
                 None
             }
+        } else if is_clean {
+            if roll_pos + 1 == pos {
+                let b = unsafe { *enc.get_unchecked(pos + k_usize - 1) } as u64;
+                roll_fwd = ((roll_fwd << 2) | b) & mask;
+                roll_rev = (roll_rev >> 2) | ((b ^ 3) << rev_shift);
+                roll_pos = pos;
+            } else {
+                roll_fwd = kmer_from_enc_clean(unsafe { enc.get_unchecked(pos..pos + k_usize) });
+                roll_rev = revcomp_kmer(roll_fwd, k);
+                roll_pos = pos;
+            }
+            let (canon, r_sense) = if roll_fwd <= roll_rev {
+                (roll_fwd, true)
+            } else {
+                (roll_rev, false)
+            };
+            index
+                .lookup_kmer(canon)
+                .map(|(cid, cpos, c_sense)| (cid, cpos, c_sense, r_sense))
         } else if let Some((canon, r_sense)) = canon_from_enc(&enc[pos..pos + k_usize], k) {
             index
                 .lookup_kmer(canon)
@@ -236,8 +300,6 @@ fn align_single_read(
         let jump = rem_contig.min(rem_read);
 
         if jump > 0 {
-            // Verify every k-spaced checkpoint up to `jump` in-contig (zero extra hash lookups)
-            // so no interior mutation gap > 0 bp can slip past the k-jump.
             let mut all_match = true;
             let mut verified = 0usize;
             let mut chk = k_usize.min(jump);
@@ -248,15 +310,28 @@ fn align_single_read(
                 } else {
                     cpos - chk as u32
                 };
-                if !kmer_matches_contig(
-                    index,
-                    enc,
-                    chk_rpos,
-                    meta.seq_base_offset,
-                    chk_cpos,
-                    k,
-                    read_on_contig_fwd,
-                ) {
+                let ok = if is_clean {
+                    kmer_matches_contig_clean(
+                        index,
+                        enc,
+                        chk_rpos,
+                        meta.seq_base_offset,
+                        chk_cpos,
+                        k,
+                        read_on_contig_fwd,
+                    )
+                } else {
+                    kmer_matches_contig(
+                        index,
+                        enc,
+                        chk_rpos,
+                        meta.seq_base_offset,
+                        chk_cpos,
+                        k,
+                        read_on_contig_fwd,
+                    )
+                };
+                if !ok {
                     all_match = false;
                     break;
                 }
@@ -273,7 +348,7 @@ fn align_single_read(
             let mut step = verified + 1;
             while step < jump {
                 let r_base = unsafe { *enc.get_unchecked(pos + k_usize - 1 + step) };
-                if r_base >= 4 {
+                if !is_clean && r_base >= 4 {
                     break;
                 }
                 let c_base = if read_on_contig_fwd {
@@ -432,15 +507,20 @@ fn process_se_batch(
     while base < n_reads {
         let m = (n_reads - base).min(MINI_BATCH);
 
-        state.enc_buf.clear();
+        let mut enc_len = 0usize;
         state.enc_offsets.clear();
         state.enc_offsets.push(0);
+        state.read_clean.clear();
         for j in 0..m {
             let seq = batch.seq(base + j);
-            let old_len = state.enc_buf.len();
-            state.enc_buf.resize(old_len + seq.len(), 0);
-            encode_2bit(seq, &mut state.enc_buf[old_len..]);
-            state.enc_offsets.push(state.enc_buf.len());
+            let need = enc_len + seq.len();
+            if state.enc_buf.len() < need {
+                state.enc_buf.resize(need, 0);
+            }
+            let inv = encode_2bit(seq, &mut state.enc_buf[enc_len..need]);
+            state.read_clean.push(inv == 0);
+            enc_len = need;
+            state.enc_offsets.push(enc_len);
         }
 
         state.first_pos.clear();
@@ -448,7 +528,12 @@ fn process_se_batch(
         state.first_sense.clear();
         for j in 0..m {
             let enc = &state.enc_buf[state.enc_offsets[j]..state.enc_offsets[j + 1]];
-            if let Some((pos, canon, sense)) = find_first_kmer(enc, k) {
+            let fk = if state.read_clean[j] {
+                find_first_kmer_clean(enc, k)
+            } else {
+                find_first_kmer(enc, k)
+            };
+            if let Some((pos, canon, sense)) = fk {
                 state.first_pos.push(pos);
                 state.first_kmers.push(canon);
                 state.first_sense.push(sense);
@@ -473,6 +558,7 @@ fn process_se_batch(
             align_single_read(
                 index,
                 enc,
+                state.read_clean[j],
                 state.first_pos[j],
                 state.first_sense[j],
                 state.first_contig[j],
@@ -496,14 +582,16 @@ fn process_se_batch(
                 let first_hit = state.hits1[0];
                 if let Some(ec_id) = static_ec_opt {
                     let sl = index.ec_slice(ec_id);
-                    let all_ok = sl.iter().all(|&tx| se_tx_in_bounds(index, first_hit, tx, fl_b));
-                    if !all_ok {
-                        state.ec_buf_a.clear();
-                        for &tx in sl {
-                            if se_tx_in_bounds(index, first_hit, tx, fl_b) {
-                                state.ec_buf_a.push(tx);
-                            }
+                    state.ec_buf_a.clear();
+                    let mut dropped = false;
+                    for &tx in sl {
+                        if se_tx_in_bounds(index, first_hit, tx, fl_b) {
+                            state.ec_buf_a.push(tx);
+                        } else {
+                            dropped = true;
                         }
+                    }
+                    if dropped {
                         if state.ec_buf_a.is_empty() {
                             continue;
                         }
@@ -562,7 +650,11 @@ fn process_se_batch(
                 state.n_unique += 1;
             } else {
                 state.n_pseudoaligned += 1;
-                *state.dynamic_ecs.entry(state.ec_buf_a.clone()).or_insert(0) += 1;
+                if let Some(cnt) = state.dynamic_ecs.get_mut(&state.ec_buf_a) {
+                    *cnt += 1;
+                } else {
+                    state.dynamic_ecs.insert(state.ec_buf_a.clone(), 1);
+                }
             }
         }
         base += m;
@@ -587,21 +679,30 @@ fn process_pe_batch(
         let m = (n_pairs - base).min(MINI_BATCH);
         let m2 = m * 2;
 
-        state.enc_buf.clear();
+        let mut enc_len = 0usize;
         state.enc_offsets.clear();
         state.enc_offsets.push(0);
+        state.read_clean.clear();
         for j in 0..m {
             let s1 = b1.seq(base + j);
-            let o1 = state.enc_buf.len();
-            state.enc_buf.resize(o1 + s1.len(), 0);
-            encode_2bit(s1, &mut state.enc_buf[o1..]);
-            state.enc_offsets.push(state.enc_buf.len());
+            let n1 = enc_len + s1.len();
+            if state.enc_buf.len() < n1 {
+                state.enc_buf.resize(n1, 0);
+            }
+            let inv1 = encode_2bit(s1, &mut state.enc_buf[enc_len..n1]);
+            state.read_clean.push(inv1 == 0);
+            enc_len = n1;
+            state.enc_offsets.push(enc_len);
 
             let s2 = b2.seq(base + j);
-            let o2 = state.enc_buf.len();
-            state.enc_buf.resize(o2 + s2.len(), 0);
-            encode_2bit(s2, &mut state.enc_buf[o2..]);
-            state.enc_offsets.push(state.enc_buf.len());
+            let n2 = enc_len + s2.len();
+            if state.enc_buf.len() < n2 {
+                state.enc_buf.resize(n2, 0);
+            }
+            let inv2 = encode_2bit(s2, &mut state.enc_buf[enc_len..n2]);
+            state.read_clean.push(inv2 == 0);
+            enc_len = n2;
+            state.enc_offsets.push(enc_len);
         }
 
         state.first_pos.clear();
@@ -609,7 +710,12 @@ fn process_pe_batch(
         state.first_sense.clear();
         for idx in 0..m2 {
             let enc = &state.enc_buf[state.enc_offsets[idx]..state.enc_offsets[idx + 1]];
-            if let Some((pos, canon, sense)) = find_first_kmer(enc, k) {
+            let fk = if state.read_clean[idx] {
+                find_first_kmer_clean(enc, k)
+            } else {
+                find_first_kmer(enc, k)
+            };
+            if let Some((pos, canon, sense)) = fk {
                 state.first_pos.push(pos);
                 state.first_kmers.push(canon);
                 state.first_sense.push(sense);
@@ -638,6 +744,7 @@ fn process_pe_batch(
             align_single_read(
                 index,
                 enc1,
+                state.read_clean[i1],
                 state.first_pos[i1],
                 state.first_sense[i1],
                 state.first_contig[i1],
@@ -647,6 +754,7 @@ fn process_pe_batch(
             align_single_read(
                 index,
                 enc2,
+                state.read_clean[i2],
                 state.first_pos[i2],
                 state.first_sense[i2],
                 state.first_contig[i2],
@@ -813,7 +921,11 @@ fn process_pe_batch(
                 state.n_unique += 1;
             } else {
                 state.n_pseudoaligned += 1;
-                *state.dynamic_ecs.entry(state.ec_buf_a.clone()).or_insert(0) += 1;
+                if let Some(cnt) = state.dynamic_ecs.get_mut(&state.ec_buf_a) {
+                    *cnt += 1;
+                } else {
+                    state.dynamic_ecs.insert(state.ec_buf_a.clone(), 1);
+                }
             }
         }
         base += m;

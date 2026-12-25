@@ -574,9 +574,9 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>100% exact SHA-256 · both-failed <code>--failed_out</code></sub></td>
     </tr>
     <tr>
-      <td><b><a href="tools/kallisto-fast/README.md">kallisto-fast</a></b><br><sub>kallisto v0.43.0 · <a href="https://github.com/pachterlab/kallisto">Code</a> · <a href="https://doi.org/10.1038/nbt.3519">Paper</a></sub></td>
+      <td><b><a href="tools/kallisto-fast/README.md">kallisto-fast</a></b><br><sub>kallisto v0.43.0 (v0.2.0) · <a href="https://github.com/pachterlab/kallisto">Code</a> · <a href="https://doi.org/10.1038/nbt.3519">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-5-5-9-9x.svg" alt="5.5-9.9x"><br><sub>9.9× SE · 6.7× PE · 6.3× PE <code>.gz</code> · 6.6× <code>index</code> (16t)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-5-5-9-9x.svg" alt="5.5-9.9x"><br><sub>9.9× SE · 6.7× PE · +1.44× SE / +1.32× PE 16t (v0.2)</sub></td>
       <td><sub>1.73s → <b>0.26s</b> (500k PE) · 25.7s → <b>3.89s</b> (<code>index</code>)</sub></td>
       <td><sub>548M → <b>269M</b> RAM (−51%, 0 VRAM)</sub></td>
       <td><sub>100% pseudoaligned (r=0.9999998, 1t=16t)</sub></td>

@@ -698,11 +698,8 @@ impl ShardTable {
     }
 
     #[inline(always)]
-    fn insert_occ(&mut self, rec: ShardRec) {
-        if (self.len + 1) * 4 >= self.entries.len() * 3 {
-            self.grow();
-        }
-        let mut idx = (hash64(rec.kmer) as usize) & self.mask;
+    fn insert_occ_hashed(&mut self, rec: ShardRec, h: u64) {
+        let mut idx = (h as usize) & self.mask;
         loop {
             let e = unsafe { self.entries.get_unchecked_mut(idx) };
             if e.key == rec.kmer {
@@ -732,6 +729,52 @@ impl ShardTable {
                 return;
             }
             idx = (idx + 1) & self.mask;
+        }
+    }
+
+    #[inline]
+    fn insert_occ_batch(&mut self, recs: &[ShardRec]) {
+        if recs.is_empty() {
+            return;
+        }
+        const PREFETCH_DIST: usize = 16;
+        let mut hashes = [0u64; 64];
+        let mut pos = 0usize;
+        while pos < recs.len() {
+            let m = (recs.len() - pos).min(64);
+            let chunk = &recs[pos..pos + m];
+            if (self.len + m) * 4 >= self.entries.len() * 3 {
+                self.grow();
+            }
+            let mask = self.mask;
+            for (j, r) in chunk.iter().enumerate() {
+                hashes[j] = hash64(r.kmer);
+            }
+            let prime = m.min(PREFETCH_DIST);
+            for &h in hashes.iter().take(prime) {
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    let slot_idx = (h as usize) & mask;
+                    std::arch::x86_64::_mm_prefetch(
+                        self.entries.as_ptr().add(slot_idx) as *const i8,
+                        std::arch::x86_64::_MM_HINT_T0,
+                    );
+                }
+            }
+            for j in 0..m {
+                if j + PREFETCH_DIST < m {
+                    #[cfg(target_arch = "x86_64")]
+                    unsafe {
+                        let slot_idx = (hashes[j + PREFETCH_DIST] as usize) & mask;
+                        std::arch::x86_64::_mm_prefetch(
+                            self.entries.as_ptr().add(slot_idx) as *const i8,
+                            std::arch::x86_64::_MM_HINT_T0,
+                        );
+                    }
+                }
+                self.insert_occ_hashed(chunk[j], hashes[j]);
+            }
+            pos += m;
         }
     }
 
@@ -896,22 +939,21 @@ pub fn build_index(args: &IndexArgs) -> io::Result<KallistoIndex> {
             wave_bases += enc.len();
             if wave_bases >= wave_base_limit {
                 for s in 0..NUM_SHARDS {
-                    for &rec in &buckets[s] {
-                        shards[s].insert_occ(rec);
-                    }
+                    shards[s].insert_occ_batch(&buckets[s]);
                     buckets[s].clear();
                 }
                 wave_bases = 0;
             }
         }
         for s in 0..NUM_SHARDS {
-            for &rec in &buckets[s] {
-                shards[s].insert_occ(rec);
-            }
+            shards[s].insert_occ_batch(&buckets[s]);
             buckets[s].clear();
         }
     } else {
         let wave_base_limit: usize = 4_000_000;
+        let mut worker_buckets_pool: Vec<[Vec<ShardRec>; NUM_SHARDS]> = (0..threads)
+            .map(|_| std::array::from_fn(|_| Vec::new()))
+            .collect();
         let mut t_start = 0usize;
         while t_start < num_targets {
             let mut t_end = t_start;
@@ -923,7 +965,7 @@ pub fn build_index(args: &IndexArgs) -> io::Result<KallistoIndex> {
 
             let n_tx_wave = t_end - t_start;
             let n_workers = threads.min(n_tx_wave).max(1);
-            let target_per_worker = (w_bases + n_workers - 1) / n_workers;
+            let target_per_worker = w_bases.div_ceil(n_workers);
             let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(n_workers);
             let mut cur = t_start;
             for w in 0..n_workers {
@@ -941,24 +983,26 @@ pub fn build_index(args: &IndexArgs) -> io::Result<KallistoIndex> {
             }
 
             let enc_ref = &enc_seqs;
-            let worker_buckets: Vec<[Vec<ShardRec>; NUM_SHARDS]> = thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(n_workers);
-                for &(rs, re) in &ranges {
-                    handles.push(scope.spawn(move || {
-                        let mut buckets: [Vec<ShardRec>; NUM_SHARDS] =
-                            std::array::from_fn(|_| Vec::new());
-                        for tx_id in rs..re {
-                            extract_tx_into_shards(&enc_ref[tx_id], tx_id as u32, k, &mut buckets);
+            thread::scope(|scope| {
+                for (buckets, &(rs, re)) in worker_buckets_pool
+                    .iter_mut()
+                    .take(n_workers)
+                    .zip(ranges.iter())
+                {
+                    scope.spawn(move || {
+                        for b in buckets.iter_mut() {
+                            b.clear();
                         }
-                        buckets
-                    }));
+                        for (tx_id, enc) in enc_ref.iter().enumerate().take(re).skip(rs) {
+                            extract_tx_into_shards(enc, tx_id as u32, k, buckets);
+                        }
+                    });
                 }
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
             });
 
             let shard_workers = threads.min(NUM_SHARDS);
-            let shards_per_worker = (NUM_SHARDS + shard_workers - 1) / shard_workers;
-            let wb_ref = &worker_buckets;
+            let shards_per_worker = NUM_SHARDS.div_ceil(shard_workers);
+            let wb_ref = &worker_buckets_pool[..n_workers];
             thread::scope(|scope| {
                 let mut rem = shards.as_mut_slice();
                 let mut s_offset = 0usize;
@@ -972,9 +1016,7 @@ pub fn build_index(args: &IndexArgs) -> io::Result<KallistoIndex> {
                         for (local_i, shard_tbl) in chunk.iter_mut().enumerate() {
                             let s = base_s + local_i;
                             for wb in wb_ref {
-                                for &rec in &wb[s] {
-                                    shard_tbl.insert_occ(rec);
-                                }
+                                shard_tbl.insert_occ_batch(&wb[s]);
                             }
                         }
                     });
@@ -1062,7 +1104,7 @@ pub fn build_index(args: &IndexArgs) -> io::Result<KallistoIndex> {
                         (i as u32).saturating_sub(back)
                     };
                     let list = &mut contig_tx_lists[cid as usize];
-                    if list.last().map_or(true, |x| x.tx_id != tx_id) {
+                    if list.last().is_none_or(|x| x.tx_id != tx_id) {
                         list.push(ContigTxOcc::new(tx_id, occ_pos, dir_fwd));
                     }
                     i += 1;
@@ -1180,37 +1222,48 @@ pub fn build_index(args: &IndexArgs) -> io::Result<KallistoIndex> {
     } else {
         ((num_kmers as usize).saturating_mul(3) / 2).max(64)
     };
-    let mut kmer_table = vec![KfastSlot::empty(); table_cap];
+    let mut kmer_table: Vec<KfastSlot> = Vec::with_capacity(table_cap);
     let cap_u64 = table_cap as u64;
 
     if table_cap > 0 {
         // Partition bounds `[bounds[p], bounds[p+1])` where every key in shard `p`
         // hashes via `fast_range(hash64(key), cap)` strictly inside `[bounds[p], bounds[p+1])`.
         let mut bounds = [0usize; NUM_SHARDS + 1];
-        for p in 0..=NUM_SHARDS {
-            bounds[p] = (((p as u128) * (table_cap as u128)) >> 6) as usize;
+        for (p, b) in bounds.iter_mut().enumerate() {
+            *b = (((p as u128) * (table_cap as u128)) >> 6) as usize;
         }
         bounds[NUM_SHARDS] = table_cap;
 
         let n_workers = threads.min(NUM_SHARDS);
-        let shards_per_worker = (NUM_SHARDS + n_workers - 1) / n_workers;
+        let shards_per_worker = NUM_SHARDS.div_ceil(n_workers);
 
         let overflows: Vec<Vec<KfastSlot>> = thread::scope(|scope| {
             let mut handles = Vec::with_capacity(n_workers);
-            let mut tbl_rem = kmer_table.as_mut_slice();
+            let mut tbl_rem: &mut [std::mem::MaybeUninit<KfastSlot>] =
+                &mut kmer_table.spare_capacity_mut()[..table_cap];
             let mut sh_iter = shards.drain(..);
             let mut p_cur = 0usize;
 
             while p_cur < NUM_SHARDS {
                 let p_end = (p_cur + shards_per_worker).min(NUM_SHARDS);
                 let slice_len = bounds[p_end] - bounds[p_cur];
-                let (tbl_chunk, rest) = tbl_rem.split_at_mut(slice_len);
+                let (tbl_chunk_uninit, rest) = tbl_rem.split_at_mut(slice_len);
                 tbl_rem = rest;
                 let base_off = bounds[p_cur];
                 let my_shards: Vec<ShardTable> = sh_iter.by_ref().take(p_end - p_cur).collect();
                 p_cur = p_end;
 
                 handles.push(scope.spawn(move || {
+                    for slot in tbl_chunk_uninit.iter_mut() {
+                        slot.write(KfastSlot::empty());
+                    }
+                    // SAFETY: Every element of `tbl_chunk_uninit` was just initialized above.
+                    let tbl_chunk = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            tbl_chunk_uninit.as_mut_ptr() as *mut KfastSlot,
+                            tbl_chunk_uninit.len(),
+                        )
+                    };
                     let mut ovf = Vec::new();
                     let chunk_len = tbl_chunk.len();
                     for sh in my_shards {
@@ -1239,6 +1292,10 @@ pub fn build_index(args: &IndexArgs) -> io::Result<KallistoIndex> {
             }
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
+        // SAFETY: All disjoint slices covering `0..table_cap` were initialized by workers above.
+        unsafe {
+            kmer_table.set_len(table_cap);
+        }
 
         for ovf_vec in overflows {
             for slot in ovf_vec {

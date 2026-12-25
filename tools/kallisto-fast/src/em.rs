@@ -32,18 +32,18 @@ pub fn compute_fld_pmf(
         let sigma = sd.unwrap_or(20.0).max(1e-6);
         let inv_2var = 0.5 / (sigma * sigma);
         let mut sum = 0.0f64;
-        for l in 1..MAX_FRAG_LEN {
+        for (l, p) in pmf.iter_mut().enumerate().take(MAX_FRAG_LEN).skip(1) {
             let d = (l as f64) - mean;
             let w = (-d * d * inv_2var).exp();
-            pmf[l] = w;
+            *p = w;
             sum += w;
         }
         if sum > 0.0 {
             let inv = 1.0 / sum;
             let mut mean_out = 0.0;
-            for l in 1..MAX_FRAG_LEN {
-                pmf[l] *= inv;
-                mean_out += (l as f64) * pmf[l];
+            for (l, p) in pmf.iter_mut().enumerate().take(MAX_FRAG_LEN).skip(1) {
+                *p *= inv;
+                mean_out += (l as f64) * *p;
             }
             return (pmf, mean_out);
         }
@@ -412,17 +412,32 @@ impl CompactEm {
                     let end = unsafe { *self.ec_offsets.get_unchecked(e_global + 1) };
                     let slice = unsafe { self.ec_local_txs.get_unchecked(s..end) };
 
-                    let mut denom = 0.0f64;
-                    for &ti in slice {
-                        denom += unsafe { *p_c.get_unchecked(ti as usize) };
-                    }
-                    if denom > 0.0 {
-                        let scale = cnt / denom;
-                        for &ti in slice {
-                            let idx = ti as usize;
+                    if slice.len() == 2 {
+                        let i0 = unsafe { *slice.get_unchecked(0) } as usize;
+                        let i1 = unsafe { *slice.get_unchecked(1) } as usize;
+                        let p0 = unsafe { *p_c.get_unchecked(i0) };
+                        let p1 = unsafe { *p_c.get_unchecked(i1) };
+                        let denom = p0 + p1;
+                        if denom > 0.0 {
+                            let scale = cnt / denom;
                             unsafe {
-                                *next_alpha.get_unchecked_mut(idx) +=
-                                    *p_c.get_unchecked(idx) * scale;
+                                *next_alpha.get_unchecked_mut(i0) += p0 * scale;
+                                *next_alpha.get_unchecked_mut(i1) += p1 * scale;
+                            }
+                        }
+                    } else {
+                        let mut denom = 0.0f64;
+                        for &ti in slice {
+                            denom += unsafe { *p_c.get_unchecked(ti as usize) };
+                        }
+                        if denom > 0.0 {
+                            let scale = cnt / denom;
+                            for &ti in slice {
+                                let idx = ti as usize;
+                                unsafe {
+                                    *next_alpha.get_unchecked_mut(idx) +=
+                                        *p_c.get_unchecked(idx) * scale;
+                                }
                             }
                         }
                     }
@@ -458,9 +473,11 @@ impl CompactEm {
                 max_rounds = rounds;
             }
 
-            for i in 0..m {
-                let gi = self.comp_txs[comp.tx_start + i] as usize;
-                out_counts[gi] = alpha[i];
+            for (i, &gi_u32) in self.comp_txs[comp.tx_start..comp.tx_start + m]
+                .iter()
+                .enumerate()
+            {
+                out_counts[gi_u32 as usize] = alpha[i];
             }
         }
 
@@ -487,9 +504,7 @@ pub fn counts_to_tpm(counts: &[f64], eff_lens: &[f64]) -> Vec<f64> {
             *r *= scale;
         }
     } else {
-        for r in &mut rho {
-            *r = 0.0;
-        }
+        rho.fill(0.0);
     }
     rho
 }
@@ -590,6 +605,12 @@ fn sample_binomial(rng: &mut Rng64, n: u64, p: f64) -> u64 {
         let log_n_fact = ln_gamma((n + 1) as f64);
         let log_p = pp.ln();
         let log_q = q.ln();
+        let mf = m as f64;
+        let log_prob_m = log_n_fact
+            - ln_gamma(mf + 1.0)
+            - ln_gamma((n_i64 - m) as f64 + 1.0)
+            + mf * log_p
+            + ((n_i64 - m) as f64) * log_q;
 
         loop {
             let u = rng.next_f64() * p4;
@@ -627,12 +648,6 @@ fn sample_binomial(rng: &mut Rng64, n: u64, p: f64) -> u64 {
                     - ln_gamma((n_i64 - y) as f64 + 1.0)
                     + yf * log_p
                     + ((n_i64 - y) as f64) * log_q;
-                let mf = m as f64;
-                let log_prob_m = log_n_fact
-                    - ln_gamma(mf + 1.0)
-                    - ln_gamma((n_i64 - m) as f64 + 1.0)
-                    + mf * log_p
-                    + ((n_i64 - m) as f64) * log_q;
                 if v.ln() <= log_prob_y - log_prob_m {
                     break y as u64;
                 }
@@ -652,12 +667,6 @@ fn sample_binomial(rng: &mut Rng64, n: u64, p: f64) -> u64 {
                     - ln_gamma((n_i64 - y) as f64 + 1.0)
                     + yf * log_p
                     + ((n_i64 - y) as f64) * log_q;
-                let mf = m as f64;
-                let log_prob_m = log_n_fact
-                    - ln_gamma(mf + 1.0)
-                    - ln_gamma((n_i64 - m) as f64 + 1.0)
-                    + mf * log_p
-                    + ((n_i64 - m) as f64) * log_q;
                 if lv <= log_prob_y - log_prob_m {
                     break y as u64;
                 }
@@ -668,6 +677,7 @@ fn sample_binomial(rng: &mut Rng64, n: u64, p: f64) -> u64 {
     if flip { n - res } else { res }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_quantification_and_write_bootstraps(
     index: &KallistoIndex,
     pseudo: &PseudoResult,
@@ -732,7 +742,7 @@ pub fn run_quantification_and_write_bootstraps(
         let total_reads: u64 = pseudo.n_pseudoaligned;
         let total_f = total_reads as f64;
         let n_workers = threads.max(1).min(n_bootstraps);
-        let chunk_sz = (n_bootstraps + n_workers - 1) / n_workers;
+        let chunk_sz = n_bootstraps.div_ceil(n_workers);
 
         let eff_ref = &eff_lens;
         let inv_ref = &inv_eff;
@@ -753,6 +763,7 @@ pub fn run_quantification_and_write_bootstraps(
                     let mut bs_uniq = vec![0.0f64; num_targets];
                     let mut bs_multi = vec![0.0f64; compact_ref.multi_counts.len()];
                     let mut bc = Vec::with_capacity(num_targets);
+                    let mut tsv_buf = Vec::with_capacity(num_targets * 48);
 
                     for b_idx in start_b..end_b {
                         let mut rng = Rng64::from_seed(seed, b_idx as u64);
@@ -787,9 +798,13 @@ pub fn run_quantification_and_write_bootstraps(
                         let btpm = counts_to_tpm(&bc, eff_ref);
 
                         let bs_path = out_dir.join(format!("bs_abundance_{}.tsv", b_idx));
-                        if let Err(e) =
-                            crate::output::write_abundance_tsv_prefixed(&bs_path, prefix_ref, &bc, &btpm)
-                        {
+                        if let Err(e) = crate::output::write_abundance_tsv_prefixed_buf(
+                            &bs_path,
+                            prefix_ref,
+                            &bc,
+                            &btpm,
+                            &mut tsv_buf,
+                        ) {
                             let mut g = err_ref.lock().unwrap_or_else(|x| x.into_inner());
                             if g.is_none() {
                                 *g = Some(e);

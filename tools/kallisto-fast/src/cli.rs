@@ -258,7 +258,7 @@ fn parse_index(args: &[String]) -> Result<Command, String> {
     }
 
     let index_path = index_path.ok_or_else(|| "Error: -i/--index is required".to_string())?;
-    if k == 0 || k > 31 || k % 2 == 0 {
+    if k == 0 || k > 31 || k.is_multiple_of(2) {
         return Err(format!(
             "Error: k-mer size must be an odd integer in [1, 31], got {}",
             k
@@ -375,7 +375,7 @@ fn parse_quant(args: &[String], raw_call: String) -> Result<Command, String> {
         if fragment_length.unwrap() <= 0.0 || sd.unwrap() <= 0.0 {
             return Err("Error: fragment-length and sd must be positive".to_string());
         }
-    } else if fastq_files.len() % 2 != 0 {
+    } else if !fastq_files.len().is_multiple_of(2) {
         return Err(
             "Error: paired-end mode requires an even number of FASTQ files (use --single for SE)"
                 .to_string(),
@@ -466,7 +466,7 @@ fn parse_pseudo(args: &[String], raw_call: String) -> Result<Command, String> {
     if fastq_files.is_empty() {
         return Err("Error: at least one FASTQ file is required".to_string());
     }
-    if !single && fastq_files.len() % 2 != 0 {
+    if !single && !fastq_files.len().is_multiple_of(2) {
         return Err(
             "Error: paired-end mode requires an even number of FASTQ files (use --single for SE)"
                 .to_string(),

@@ -6,17 +6,15 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
-/// Zero-allocation formatter matching C++ `std::ostream` default 6-sig-fig general format.
 #[inline]
-fn write_g6<W: Write>(w: &mut W, v: f64) -> io::Result<()> {
+fn fmt_g6_stack(v: f64, stack: &mut [u8; 40]) -> &[u8] {
     if !v.is_finite() || v == 0.0 {
-        return w.write_all(b"0");
+        return b"0";
     }
-    let mut stack = [0u8; 40];
     let abs = v.abs();
     let len = {
         let mut cur = io::Cursor::new(&mut stack[..]);
-        if abs >= 1e6 || abs < 1e-4 {
+        if !(1e-4..1e6).contains(&abs) {
             let _ = write!(cur, "{:.5e}", v);
         } else {
             let dec: usize = if abs >= 1e5 {
@@ -53,7 +51,19 @@ fn write_g6<W: Write>(w: &mut W, v: f64) -> io::Result<()> {
             s = &s[..s.len() - 1];
         }
     }
-    w.write_all(s)
+    s
+}
+
+#[inline]
+fn fmt_g6_into(buf: &mut Vec<u8>, v: f64) {
+    let mut stack = [0u8; 40];
+    buf.extend_from_slice(fmt_g6_stack(v, &mut stack));
+}
+
+#[inline]
+fn write_g6<W: Write>(w: &mut W, v: f64) -> io::Result<()> {
+    let mut stack = [0u8; 40];
+    w.write_all(fmt_g6_stack(v, &mut stack))
 }
 
 /// Pre-formatted `target_id\tlength\teff_length\t` prefixes for fast bootstrap TSV emission.
@@ -78,30 +88,33 @@ pub fn build_abundance_prefixes(index: &KallistoIndex, eff_lens: &[f64]) -> Abun
     AbundancePrefixes { data, offsets }
 }
 
-pub fn write_abundance_tsv_prefixed(
+pub fn write_abundance_tsv_prefixed_buf(
     path: &Path,
     prefixes: &AbundancePrefixes,
     est_counts: &[f64],
     tpm: &[f64],
+    out_buf: &mut Vec<u8>,
 ) -> io::Result<()> {
-    let f = File::create(path)?;
-    let mut w = BufWriter::with_capacity(512 * 1024, f);
-    w.write_all(b"target_id\tlength\teff_length\test_counts\ttpm\n")?;
+    out_buf.clear();
+    out_buf.extend_from_slice(b"target_id\tlength\teff_length\test_counts\ttpm\n");
     let n = est_counts.len();
     for i in 0..n {
         let s = prefixes.offsets[i] as usize;
         let e = prefixes.offsets[i + 1] as usize;
-        w.write_all(&prefixes.data[s..e])?;
-        if est_counts[i] == 0.0 && tpm[i] == 0.0 {
-            w.write_all(b"0\t0\n")?;
+        out_buf.extend_from_slice(&prefixes.data[s..e]);
+        let ec = est_counts[i];
+        let tp = tpm[i];
+        if ec == 0.0 && tp == 0.0 {
+            out_buf.extend_from_slice(b"0\t0\n");
         } else {
-            write_g6(&mut w, est_counts[i])?;
-            w.write_all(b"\t")?;
-            write_g6(&mut w, tpm[i])?;
-            w.write_all(b"\n")?;
+            fmt_g6_into(out_buf, ec);
+            out_buf.push(b'\t');
+            fmt_g6_into(out_buf, tp);
+            out_buf.push(b'\n');
         }
     }
-    w.flush()?;
+    let mut f = File::create(path)?;
+    f.write_all(out_buf)?;
     Ok(())
 }
 

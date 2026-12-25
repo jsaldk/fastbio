@@ -36,6 +36,27 @@ quant SE .fq.gz (16t)   | CPU  |  1.98s           |  0.36s        |  5.50x  | 54
 quant PE -b 100 (16t)   | CPU  |  4.06s           |  1.44s        |  2.82x  | 548.0 MiB -> 285.0 MiB
 ```
 
+### v0.1.0 -> v0.2.0 Upgrade (CPU, x86_64 AVX2, 15,000 transcripts / 500,000 reads)
+
+v0.2.0 adds word-packed `PackedDna` writes, hoisted per-wave index shard buckets, software-prefetched shard insertion, parallel `kmer_table` initialization, zero-memset reused per-worker 2-bit read buffers, clean-read rolling `(fwd, rev)` k-mer updates, zero-allocation dynamic-EC map hits, single-pass plain FASTQ reading (no double buffering), hoisted BTPE `log_prob_m`, 2-transcript EC specialization in EM, and worker-reused bootstrap TSV output buffers. All 12/12 index, SE/PE (`-t 1`, `-t 16`, `.fq.gz`), and bootstrap outputs match v0.1.0 byte-for-byte.
+
+```text
+Workload                | Mode | v0.1.0 (wall / user) | v0.2.0 (wall / user) | Wall / User Speedup | Peak RSS (v0.1.0 -> v0.2.0)
+------------------------+------+----------------------+----------------------+---------------------+----------------------------
+index (1t)              | CPU  |  7.66s / 2.58s       |  7.82s / 2.20s       | 0.98x / 1.17x       | 914.2 MiB -> 914.0 MiB
+index (8t)              | CPU  |  8.15s / 3.25s       |  8.05s / 3.03s       | 1.01x / 1.07x       | 983.5 MiB -> 981.6 MiB
+index (16t)             | CPU  |  9.65s / 3.67s       |  8.18s / 3.44s       | 1.18x / 1.07x       | 980.5 MiB -> 981.5 MiB
+quant PE plain (1t)     | CPU  |  1.65s / 1.46s       |  1.43s / 1.23s       | 1.15x / 1.19x       | 234.0 MiB -> 234.0 MiB
+quant PE plain (8t)     | CPU  |  0.42s / 2.26s       |  0.38s / 1.88s       | 1.11x / 1.20x       | 246.0 MiB -> 245.0 MiB
+quant PE plain (16t)    | CPU  |  0.33s / 2.08s       |  0.25s / 2.45s       | 1.32x / 0.85x       | 257.0 MiB -> 258.0 MiB
+quant PE .fq.gz (16t)   | CPU  |  0.39s / 2.61s       |  0.41s / 2.32s       | 0.95x / 1.12x       | 244.0 MiB -> 243.0 MiB
+quant SE plain (1t)     | CPU  |  1.35s / 1.18s       |  1.02s / 0.85s       | 1.32x / 1.39x       | 234.9 MiB -> 233.0 MiB
+quant SE plain (8t)     | CPU  |  0.28s / 1.08s       |  0.26s / 0.92s       | 1.08x / 1.17x       | 236.0 MiB -> 235.0 MiB
+quant SE plain (16t)    | CPU  |  0.23s / 1.17s       |  0.16s / 0.91s       | 1.44x / 1.29x       | 233.0 MiB -> 233.0 MiB
+quant SE .fq.gz (16t)   | CPU  |  0.37s / 1.25s       |  0.36s / 1.15s       | 1.03x / 1.09x       | 234.0 MiB -> 233.0 MiB
+quant PE -b 100 (16t)   | CPU  |  2.48s / 7.45s       |  2.27s / 7.10s       | 1.09x / 1.05x       | 259.0 MiB -> 260.0 MiB
+```
+
 ### Numerical & Alignment Parity vs kallisto v0.43.0
 
 ```text

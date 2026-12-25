@@ -40,6 +40,16 @@ pub fn revcomp_kmer(mut fwd: u64, k: u32) -> u64 {
     fwd >> (64 - 2 * k)
 }
 
+/// Compute forward k-mer from a slice of `k` already-2bit-encoded valid bytes (`0..4`).
+#[inline(always)]
+pub fn kmer_from_enc_clean(enc: &[u8]) -> u64 {
+    let mut fwd = 0u64;
+    for &b in enc {
+        fwd = (fwd << 2) | (b as u64);
+    }
+    fwd
+}
+
 /// Compute forward k-mer from a slice of `k` already-2bit-encoded bytes (`0..4`).
 /// Returns `None` if any byte is `>= 4`.
 #[inline(always)]
@@ -76,7 +86,7 @@ pub struct PackedDna {
 
 impl PackedDna {
     pub fn with_capacity_bases(bases: usize) -> Self {
-        let n_words = (bases + 31) / 32 + 2;
+        let n_words = bases.div_ceil(32) + 2;
         Self {
             words: Vec::with_capacity(n_words),
             n_bases: 0,
@@ -87,17 +97,53 @@ impl PackedDna {
     pub fn append_enc(&mut self, enc: &[u8]) -> u64 {
         let start = self.n_bases;
         let new_total = start + enc.len() as u64;
-        let need_words = ((new_total + 31) / 32) as usize + 1; // +1 sentinel word for branchless read
+        let need_words = new_total.div_ceil(32) as usize + 1; // +1 sentinel word for branchless read
         if self.words.len() < need_words {
             self.words.resize(need_words, 0);
         }
         let mut idx = start;
-        for &b in enc {
+        let mut i = 0usize;
+        let n = enc.len();
+
+        // Unaligned prefix until 32-base word boundary
+        let prefix = ((32 - (idx & 31)) & 31) as usize;
+        if prefix > 0 {
+            let take = prefix.min(n);
             let w = (idx >> 5) as usize;
-            let shift = 62 - ((idx & 31) << 1);
-            self.words[w] |= ((b & 3) as u64) << shift;
-            idx += 1;
+            let mut acc = self.words[w];
+            let mut shift = 62 - ((idx & 31) << 1);
+            for &b in &enc[..take] {
+                acc |= ((b & 3) as u64) << shift;
+                shift = shift.saturating_sub(2);
+            }
+            self.words[w] = acc;
+            idx += take as u64;
+            i += take;
         }
+
+        // Full 32-base words: accumulate in register, single store per word
+        let mut w = (idx >> 5) as usize;
+        while i + 32 <= n {
+            let chunk = &enc[i..i + 32];
+            let mut word = 0u64;
+            for &b in chunk {
+                word = (word << 2) | ((b & 3) as u64);
+            }
+            self.words[w] = word;
+            w += 1;
+            i += 32;
+        }
+
+        // Trailing partial word
+        if i < n {
+            let rem = n - i;
+            let mut word = 0u64;
+            for &b in &enc[i..n] {
+                word = (word << 2) | ((b & 3) as u64);
+            }
+            self.words[w] |= word << (64 - 2 * rem);
+        }
+
         self.n_bases = new_total;
         start
     }

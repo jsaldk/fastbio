@@ -13,11 +13,11 @@ pub fn open_maybe_gz(path: &Path) -> io::Result<Box<dyn Read + Send>> {
     let n = file.read(&mut magic)?;
     drop(file);
     let file = File::open(path)?;
-    let buffered = BufReader::with_capacity(256 * 1024, file);
     if n == 2 && magic == [0x1f, 0x8b] {
+        let buffered = BufReader::with_capacity(256 * 1024, file);
         Ok(Box::new(MultiGzDecoder::new(buffered)))
     } else {
-        Ok(Box::new(buffered))
+        Ok(Box::new(file))
     }
 }
 
