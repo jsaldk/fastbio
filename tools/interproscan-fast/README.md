@@ -72,6 +72,27 @@ warm                 0           96              0                 0         0  
 
 Cold and warm TSV outputs matched byte-for-byte. Cache footprint: 84 entries (20,804 bytes).
 
+## Pfam 33.1 Adapter Parity & Cold/Warm Benchmark
+
+Measured on 10 public InterProScan sample protein sequences (4,997 aa total, 6 from `test_proteins.fasta` and 4 from `test_all_appl.fasta`) against Pfam 33.1 (`pfam_a.hmm`, `--cut_ga --noali --cpu 4`) using `interproscan-fast run --threads 4 --batch-size 500 --jobs 1` with `hmmer-fast 0.3.0` (`hmmer-fast-hmmsearch`) versus stock HMMER 3.3 `hmmsearch`.
+
+```text
+Run / Tool                         Wall (ms)   Cache Hits/Misses   Batches   Matches
+-------------------------------------------------------------------------------------
+interproscan-fast (cold)              15,649               0/10         1        21
+interproscan-fast (warm)                   5              10/0          0        21
+direct hmmsearch (hmmer-fast 0.3.0)   14,752                n/a       n/a        21
+direct hmmsearch (stock HMMER 3.3)    14,119                n/a       n/a        21
+```
+
+Parity checks:
+
+- Cold vs warm `interproscan-fast` TSV output: exact byte-for-byte match (3,116 bytes, 22 lines including header).
+- `interproscan-fast` TSV vs direct `hmmer-fast` `--domtblout`: exact match on all 21 hits `(seq_id, signature, start, end, score, evalue)`.
+- `hmmer-fast 0.3.0` vs stock HMMER 3.3 `--domtblout`: 21/21 exact domain overlap (`only_fast=0`, `only_stock=0`), `max_score_diff=0.000`, `max_env_diff=0`, `max_ali_diff=0`, `max_eval_ratio=1.0000`.
+- Cache footprint: 10 entries (2,887 bytes).
+- Note: on a 10-sequence query against the full 1.46 GB Pfam 33.1 HMM file, cold runtime is dominated by database load time (`hmmer-fast` 14.8 s vs stock 14.1 s); warm-cache reruns skip the scan entirely (15,649 ms -> 5 ms).
+
 ## Safety & Offline Guarantee
 
 - No HTTP clients, sockets, or remote lookup calls.
