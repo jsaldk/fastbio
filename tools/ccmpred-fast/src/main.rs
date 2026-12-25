@@ -11,7 +11,7 @@ mod msa;
 use std::env;
 use std::process;
 
-const VERSION: &str = "0.1.0";
+const VERSION: &str = "0.2.0";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DeviceMode {

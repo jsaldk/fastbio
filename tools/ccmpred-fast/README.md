@@ -39,6 +39,27 @@ Measured head-to-head against stock CCMpred on real protein MSAs spanning `L = 7
 | `1b70_dom` (320 x 1,108) | CPU (16 threads) | **17.4x** | `40.35s -> 2.32s` | `1,104 MiB -> 908 MiB` RAM (`0 MiB` VRAM) | `r = 0.99657`, `rho = 0.99494`, top-`L/5` `95.3%` |
 | `1b70_dom` (320 x 1,108) | GPU (RTX A5000 vs Stock CPU 16t / GPU) | **25.1x / 1.6x** | `40.35s / 2.53s -> 1.61s` | `432 -> 272 MiB` RAM, `860 MiB` VRAM | `r = 0.99657` vs Stock, `r = 1.0000000000` vs CPU |
 
+### v0.1.0 -> v0.2.0 CPU Upgrade
+
+Measured on AMD EPYC 7452 (AVX2) with synthetic protein MSAs (`-n 50/30/20`, pure CPU, `0 MiB` VRAM, zero CUDA loads):
+
+| Alignment (L x N) | Threads | Speedup | Time (`v0.1.0 -> v0.2.0`) | Peak RSS (`v0.1.0 -> v0.2.0`) | Parity vs `v0.1.0` |
+|---|---|---:|---|---|---|
+| `100 x 400` (`n=50`) | 1t | **1.13x** | `1.404s -> 1.247s` | `90.0 -> 90.0 MiB` | `100%` byte-exact |
+| `100 x 400` (`n=50`) | 16t | **1.23x** | `0.301s -> 0.244s` | `86.0 -> 81.0 MiB` | `100%` byte-exact (`1t == 16t`) |
+| `150 x 1,500` (`n=30`) | 1t | **1.36x** | `7.292s -> 5.361s` | `202.0 -> 203.0 MiB` | `100%` byte-exact |
+| `150 x 1,500` (`n=30`) | 8t | **1.20x** | `1.183s -> 0.982s` | `199.0 -> 199.0 MiB` | `100%` byte-exact (`1t == 16t`) |
+| `200 x 2,000` (`n=20`) | 1t | **1.21x** | `9.571s -> 7.912s` | `359.0 -> 359.0 MiB` | `100%` byte-exact |
+| `200 x 2,000` (`n=20`) | 8t | **1.23x** | `1.676s -> 1.362s` | `356.0 -> 357.0 MiB` | `100%` byte-exact |
+| `200 x 2,000` (`n=20`) | 16t | **1.23x** | `1.148s -> 0.937s` | `356.0 -> 354.0 MiB` | `100%` byte-exact (`1t == 16t`) |
+
+Key `v0.2.0` optimizations (strict IEEE-754 `-ffp-contract=off -fno-fast-math`, unaligned SIMD loads/stores only):
+- Bit-identical vectorized `fast_exp_neg_pd8` (AVX-512) and `fast_exp_neg_pd4` (AVX2) in softmax (2.34x faster softmax microbenchmark).
+- Forward `jtile=32` with 2-sequence register unrolling and branch-free `j != site` splitting.
+- 4-way register-blocked sequence reweighting (loads each target row once per 4 query rows).
+- Cached `g_norm_sq` across Fletcher-Reeves CG iterations (removes one full parallel dot product per iteration).
+- Zero `cargo clippy --all-targets` warnings.
+
 Notes:
 - On modern Linux hosts without legacy `libncurses.so.5`, stock prebuilt CCMpred fails to launch (`rc = 127`), whereas `ccmpred-fast` links only `libc`, `libm`, and `libgcc_s` and runs cleanly on both CPU and GPU.
 - Multi-flag parity on `1atzA`: default (`r = 0.99968`), `-A` no-APC (`r = 0.99988`), `-R` renorm (`r = 0.99968`), `-l 0.1` (`r = 0.99995`), `-w 0.62` (`r = 0.99993`), `-n 100` (`r = 0.99968`).

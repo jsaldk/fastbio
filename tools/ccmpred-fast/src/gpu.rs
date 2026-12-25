@@ -131,8 +131,8 @@ impl GpuEngine {
                 errors.push(format!("{}: {}", path.display(), last_dlerror()));
                 continue;
             }
-            let probe = unsafe { dlsym(h, b"ccmc_probe\0".as_ptr() as *const c_char) };
-            let run = unsafe { dlsym(h, b"ccmc_run\0".as_ptr() as *const c_char) };
+            let probe = unsafe { dlsym(h, c"ccmc_probe".as_ptr() as *const c_char) };
+            let run = unsafe { dlsym(h, c"ccmc_run".as_ptr() as *const c_char) };
             if probe.is_null() || run.is_null() {
                 errors.push(format!("{}: missing CUDA ABI symbols", path.display()));
                 unsafe { dlclose(h) };

@@ -1002,9 +1002,9 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>100% bit-exact <code>.jf</code> SHA256 (CPU=CU13=CU12)</sub></td>
     </tr>
     <tr>
-      <td rowspan="2"><b><a href="tools/ccmpred-fast/README.md">ccmpred-fast</a></b><br><sub>CCMpred (PLM protein coevolutionary contacts) · <a href="https://github.com/soedinglab/CCMpred">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btu500">Paper</a></sub></td>
+      <td rowspan="2"><b><a href="tools/ccmpred-fast/README.md">ccmpred-fast</a></b><br><sub>CCMpred (v0.2.0) · <a href="https://github.com/soedinglab/CCMpred">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btu500">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-13-9-19-2x.svg" alt="13.9-19.2x"><br><sub>19.2× <code>1atzA</code> · 17.4× <code>1b70</code> · 15.0× <code>2onk</code> · 13.9× <code>dhfr</code> (16t, default CPU)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-13-9-19-2x.svg" alt="13.9-19.2x"><br><sub>19.2× <code>1atzA</code> · 17.4× <code>1b70</code> · +1.36× 150×1500 / +1.23× 200×2000 (v0.2)</sub></td>
       <td><sub>40.4s → <b>2.32s</b> (<code>1b70</code>) · 9.22s → <b>0.48s</b> (<code>1atzA</code>)</sub></td>
       <td><sub>1.1G → <b>908M</b> RAM (0 VRAM, zero <code>libncurses5</code>)</sub></td>
       <td><sub>r=0.996–0.99995 · L/5=100% (<code>1atzA</code>/<code>dhfr</code>)</sub></td>

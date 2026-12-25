@@ -46,6 +46,74 @@ static inline double fast_exp_neg(double x) {
     return p * scale;
 }
 
+#if CCM_ISA == 3
+/* Bit-identical 8-lane double exp(x) for x <= 0 (strict IEEE-754, zero FMA). */
+static inline __m512d fast_exp_neg_pd8(__m512d x) {
+    const __m512d vmin    = _mm512_set1_pd(-700.0);
+    const __m512d inv_ln2 = _mm512_set1_pd(1.44269504088896340736);
+    const __m512d ln2_hi  = _mm512_set1_pd(6.93147180369123816490e-01);
+    const __m512d ln2_lo  = _mm512_set1_pd(1.90821492927058770002e-10);
+    const __m512d half    = _mm512_set1_pd(0.5);
+    const __m512d one     = _mm512_set1_pd(1.0);
+    const __m512d c3      = _mm512_set1_pd(1.66666666666666657e-1);
+    const __m512d c4      = _mm512_set1_pd(4.16666666666666644e-2);
+    const __m512d c5      = _mm512_set1_pd(8.33333333333333322e-3);
+    const __m512d c6      = _mm512_set1_pd(1.38888888888888894e-3);
+    const __m512d c7      = _mm512_set1_pd(1.98412698412698413e-4);
+
+    __mmask8 mask_ok = _mm512_cmp_pd_mask(x, vmin, _CMP_GE_OQ);
+    __m512d x_cl = _mm512_max_pd(x, vmin);
+    __m512d kf = _mm512_roundscale_pd(_mm512_add_pd(_mm512_mul_pd(x_cl, inv_ln2), half),
+                                      _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+    __m512d r = _mm512_sub_pd(_mm512_sub_pd(x_cl, _mm512_mul_pd(kf, ln2_hi)),
+                              _mm512_mul_pd(kf, ln2_lo));
+    __m512d p = _mm512_add_pd(c6, _mm512_mul_pd(r, c7));
+    p = _mm512_add_pd(c5, _mm512_mul_pd(r, p));
+    p = _mm512_add_pd(c4, _mm512_mul_pd(r, p));
+    p = _mm512_add_pd(c3, _mm512_mul_pd(r, p));
+    p = _mm512_add_pd(half, _mm512_mul_pd(r, p));
+    p = _mm512_add_pd(one, _mm512_mul_pd(r, p));
+    p = _mm512_add_pd(one, _mm512_mul_pd(r, p));
+    __m512i k64 = _mm512_cvttpd_epi64(kf);
+    __m512i bits = _mm512_slli_epi64(_mm512_add_epi64(k64, _mm512_set1_epi64(1023)), 52);
+    __m512d scale = _mm512_castsi512_pd(bits);
+    return _mm512_maskz_mul_pd(mask_ok, p, scale);
+}
+#elif CCM_ISA == 2
+/* Bit-identical 4-lane double exp(x) for x <= 0 (strict IEEE-754, zero FMA). */
+static inline __m256d fast_exp_neg_pd4(__m256d x) {
+    const __m256d vmin    = _mm256_set1_pd(-700.0);
+    const __m256d inv_ln2 = _mm256_set1_pd(1.44269504088896340736);
+    const __m256d ln2_hi  = _mm256_set1_pd(6.93147180369123816490e-01);
+    const __m256d ln2_lo  = _mm256_set1_pd(1.90821492927058770002e-10);
+    const __m256d half    = _mm256_set1_pd(0.5);
+    const __m256d one     = _mm256_set1_pd(1.0);
+    const __m256d c3      = _mm256_set1_pd(1.66666666666666657e-1);
+    const __m256d c4      = _mm256_set1_pd(4.16666666666666644e-2);
+    const __m256d c5      = _mm256_set1_pd(8.33333333333333322e-3);
+    const __m256d c6      = _mm256_set1_pd(1.38888888888888894e-3);
+    const __m256d c7      = _mm256_set1_pd(1.98412698412698413e-4);
+
+    __m256d mask_ok = _mm256_cmp_pd(x, vmin, _CMP_GE_OQ);
+    __m256d x_cl = _mm256_max_pd(x, vmin);
+    __m256d kf = _mm256_floor_pd(_mm256_add_pd(_mm256_mul_pd(x_cl, inv_ln2), half));
+    __m256d r = _mm256_sub_pd(_mm256_sub_pd(x_cl, _mm256_mul_pd(kf, ln2_hi)),
+                              _mm256_mul_pd(kf, ln2_lo));
+    __m256d p = _mm256_add_pd(c6, _mm256_mul_pd(r, c7));
+    p = _mm256_add_pd(c5, _mm256_mul_pd(r, p));
+    p = _mm256_add_pd(c4, _mm256_mul_pd(r, p));
+    p = _mm256_add_pd(c3, _mm256_mul_pd(r, p));
+    p = _mm256_add_pd(half, _mm256_mul_pd(r, p));
+    p = _mm256_add_pd(one, _mm256_mul_pd(r, p));
+    p = _mm256_add_pd(one, _mm256_mul_pd(r, p));
+    __m128i ki = _mm256_cvttpd_epi32(kf);
+    __m256i k64 = _mm256_cvtepi32_epi64(ki);
+    __m256i bits = _mm256_slli_epi64(_mm256_add_epi64(k64, _mm256_set1_epi64x(1023)), 52);
+    __m256d scale = _mm256_castsi256_pd(bits);
+    return _mm256_and_pd(_mm256_mul_pd(p, scale), mask_ok);
+}
+#endif
+
 /* Sequence identity count between two 64-byte-padded rows. */
 static inline int32_t row_eq_count(
     const uint8_t *a,
@@ -89,7 +157,69 @@ void CCM_FN(ccm_reweight_block)(
     int32_t        min_id,
     uint32_t      *counts_out
 ) {
-    for (int32_t m = n_start; m < n_end; ++m) {
+    int32_t m = n_start;
+    for (; m + 3 < n_end; m += 4) {
+        const uint8_t *r0 = seqs_pad + (size_t)m * (size_t)l_pad;
+        const uint8_t *r1 = r0 + (size_t)l_pad;
+        const uint8_t *r2 = r1 + (size_t)l_pad;
+        const uint8_t *r3 = r2 + (size_t)l_pad;
+        uint32_t c0 = 1u, c1 = 1u, c2 = 1u, c3 = 1u;
+
+        if (row_eq_count(r0, r1, l_pad, tail_zeros) >= min_id) { c0++; c1++; }
+        if (row_eq_count(r0, r2, l_pad, tail_zeros) >= min_id) { c0++; c2++; }
+        if (row_eq_count(r0, r3, l_pad, tail_zeros) >= min_id) { c0++; c3++; }
+        if (row_eq_count(r1, r2, l_pad, tail_zeros) >= min_id) { c1++; c2++; }
+        if (row_eq_count(r1, r3, l_pad, tail_zeros) >= min_id) { c1++; c3++; }
+        if (row_eq_count(r2, r3, l_pad, tail_zeros) >= min_id) { c2++; c3++; }
+
+        for (int32_t n = m + 4; n < nrow; ++n) {
+            const uint8_t *rn = seqs_pad + (size_t)n * (size_t)l_pad;
+            uint32_t inc = 0u;
+#if CCM_ISA == 3
+            int32_t e0 = 0, e1 = 0, e2 = 0, e3 = 0;
+            for (int32_t k = 0; k < l_pad; k += 64) {
+                __m512i vn = _mm512_loadu_si512((const void *)(rn + k));
+                e0 += __builtin_popcountll((unsigned long long)_mm512_cmpeq_epi8_mask(_mm512_loadu_si512((const void *)(r0 + k)), vn));
+                e1 += __builtin_popcountll((unsigned long long)_mm512_cmpeq_epi8_mask(_mm512_loadu_si512((const void *)(r1 + k)), vn));
+                e2 += __builtin_popcountll((unsigned long long)_mm512_cmpeq_epi8_mask(_mm512_loadu_si512((const void *)(r2 + k)), vn));
+                e3 += __builtin_popcountll((unsigned long long)_mm512_cmpeq_epi8_mask(_mm512_loadu_si512((const void *)(r3 + k)), vn));
+            }
+            if (e0 - tail_zeros >= min_id) { c0++; inc++; }
+            if (e1 - tail_zeros >= min_id) { c1++; inc++; }
+            if (e2 - tail_zeros >= min_id) { c2++; inc++; }
+            if (e3 - tail_zeros >= min_id) { c3++; inc++; }
+#elif CCM_ISA == 2
+            int32_t e0 = 0, e1 = 0, e2 = 0, e3 = 0;
+            for (int32_t k = 0; k < l_pad; k += 64) {
+                __m256i vn0 = _mm256_loadu_si256((const __m256i *)(rn + k));
+                __m256i vn1 = _mm256_loadu_si256((const __m256i *)(rn + k + 32));
+                e0 += __builtin_popcount((uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(r0 + k)), vn0)))
+                    + __builtin_popcount((uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(r0 + k + 32)), vn1)));
+                e1 += __builtin_popcount((uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(r1 + k)), vn0)))
+                    + __builtin_popcount((uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(r1 + k + 32)), vn1)));
+                e2 += __builtin_popcount((uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(r2 + k)), vn0)))
+                    + __builtin_popcount((uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(r2 + k + 32)), vn1)));
+                e3 += __builtin_popcount((uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(r3 + k)), vn0)))
+                    + __builtin_popcount((uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(r3 + k + 32)), vn1)));
+            }
+            if (e0 - tail_zeros >= min_id) { c0++; inc++; }
+            if (e1 - tail_zeros >= min_id) { c1++; inc++; }
+            if (e2 - tail_zeros >= min_id) { c2++; inc++; }
+            if (e3 - tail_zeros >= min_id) { c3++; inc++; }
+#else
+            if (row_eq_count(r0, rn, l_pad, tail_zeros) >= min_id) { c0++; inc++; }
+            if (row_eq_count(r1, rn, l_pad, tail_zeros) >= min_id) { c1++; inc++; }
+            if (row_eq_count(r2, rn, l_pad, tail_zeros) >= min_id) { c2++; inc++; }
+            if (row_eq_count(r3, rn, l_pad, tail_zeros) >= min_id) { c3++; inc++; }
+#endif
+            counts_out[n] += inc;
+        }
+        counts_out[m]     += c0;
+        counts_out[m + 1] += c1;
+        counts_out[m + 2] += c2;
+        counts_out[m + 3] += c3;
+    }
+    for (; m < n_end; ++m) {
         const uint8_t *rm = seqs_pad + (size_t)m * (size_t)l_pad;
         uint32_t cm = 1u;
         for (int32_t n = m + 1; n < nrow; ++n) {
@@ -103,18 +233,123 @@ void CCM_FN(ccm_reweight_block)(
     }
 }
 
-/* Forward pass for a single sequence n over j in [j0, j1), skipping site.
- * Holds all 21 states in registers across the entire j-tile! */
-static inline void fwd_seq_jtile(
-    float         *z_io,
-    const uint8_t *xr,
-    const float   *e_site_t,
+/* Forward pass for 2 sequences in parallel over j in [j0, j1) with all 21
+ * states held in registers and j != site hoisted out of the inner loop.
+ * Uses unaligned loadu/storeu because 24-float rows are 32B-aligned, not 64B-aligned. */
+static inline void fwd_seq2_jtile(
+    float         * __restrict__ za,
+    float         * __restrict__ zb,
+    const uint8_t * __restrict__ xra,
+    const uint8_t * __restrict__ xrb,
+    const float   * __restrict__ e_site_t,
     int32_t        site,
     int32_t        j0,
     int32_t        j1
 ) {
 #if CCM_ISA == 3
-    /* 24-float rows are 96 bytes (32B-aligned, not 64B-aligned), so use unaligned loadu/storeu. */
+    __m512 a0 = _mm512_loadu_ps(za);
+    __m256 a1 = _mm256_loadu_ps(za + 16);
+    __m512 b0 = _mm512_loadu_ps(zb);
+    __m256 b1 = _mm256_loadu_ps(zb + 16);
+    if (site >= j0 && site < j1) {
+        for (int32_t j = j0; j < site; ++j) {
+            const float *ea = e_site_t + ((size_t)j * 21u + (size_t)xra[j]) * 24u;
+            const float *eb = e_site_t + ((size_t)j * 21u + (size_t)xrb[j]) * 24u;
+            a0 = _mm512_add_ps(a0, _mm512_loadu_ps(ea));
+            a1 = _mm256_add_ps(a1, _mm256_loadu_ps(ea + 16));
+            b0 = _mm512_add_ps(b0, _mm512_loadu_ps(eb));
+            b1 = _mm256_add_ps(b1, _mm256_loadu_ps(eb + 16));
+        }
+        for (int32_t j = site + 1; j < j1; ++j) {
+            const float *ea = e_site_t + ((size_t)j * 21u + (size_t)xra[j]) * 24u;
+            const float *eb = e_site_t + ((size_t)j * 21u + (size_t)xrb[j]) * 24u;
+            a0 = _mm512_add_ps(a0, _mm512_loadu_ps(ea));
+            a1 = _mm256_add_ps(a1, _mm256_loadu_ps(ea + 16));
+            b0 = _mm512_add_ps(b0, _mm512_loadu_ps(eb));
+            b1 = _mm256_add_ps(b1, _mm256_loadu_ps(eb + 16));
+        }
+    } else {
+        for (int32_t j = j0; j < j1; ++j) {
+            const float *ea = e_site_t + ((size_t)j * 21u + (size_t)xra[j]) * 24u;
+            const float *eb = e_site_t + ((size_t)j * 21u + (size_t)xrb[j]) * 24u;
+            a0 = _mm512_add_ps(a0, _mm512_loadu_ps(ea));
+            a1 = _mm256_add_ps(a1, _mm256_loadu_ps(ea + 16));
+            b0 = _mm512_add_ps(b0, _mm512_loadu_ps(eb));
+            b1 = _mm256_add_ps(b1, _mm256_loadu_ps(eb + 16));
+        }
+    }
+    _mm512_storeu_ps(za, a0);
+    _mm256_storeu_ps(za + 16, a1);
+    _mm512_storeu_ps(zb, b0);
+    _mm256_storeu_ps(zb + 16, b1);
+#elif CCM_ISA == 2
+    __m256 a0 = _mm256_loadu_ps(za);
+    __m256 a1 = _mm256_loadu_ps(za + 8);
+    __m256 a2 = _mm256_loadu_ps(za + 16);
+    __m256 b0 = _mm256_loadu_ps(zb);
+    __m256 b1 = _mm256_loadu_ps(zb + 8);
+    __m256 b2 = _mm256_loadu_ps(zb + 16);
+    if (site >= j0 && site < j1) {
+        for (int32_t j = j0; j < site; ++j) {
+            const float *ea = e_site_t + ((size_t)j * 21u + (size_t)xra[j]) * 24u;
+            const float *eb = e_site_t + ((size_t)j * 21u + (size_t)xrb[j]) * 24u;
+            a0 = _mm256_add_ps(a0, _mm256_loadu_ps(ea));
+            a1 = _mm256_add_ps(a1, _mm256_loadu_ps(ea + 8));
+            a2 = _mm256_add_ps(a2, _mm256_loadu_ps(ea + 16));
+            b0 = _mm256_add_ps(b0, _mm256_loadu_ps(eb));
+            b1 = _mm256_add_ps(b1, _mm256_loadu_ps(eb + 8));
+            b2 = _mm256_add_ps(b2, _mm256_loadu_ps(eb + 16));
+        }
+        for (int32_t j = site + 1; j < j1; ++j) {
+            const float *ea = e_site_t + ((size_t)j * 21u + (size_t)xra[j]) * 24u;
+            const float *eb = e_site_t + ((size_t)j * 21u + (size_t)xrb[j]) * 24u;
+            a0 = _mm256_add_ps(a0, _mm256_loadu_ps(ea));
+            a1 = _mm256_add_ps(a1, _mm256_loadu_ps(ea + 8));
+            a2 = _mm256_add_ps(a2, _mm256_loadu_ps(ea + 16));
+            b0 = _mm256_add_ps(b0, _mm256_loadu_ps(eb));
+            b1 = _mm256_add_ps(b1, _mm256_loadu_ps(eb + 8));
+            b2 = _mm256_add_ps(b2, _mm256_loadu_ps(eb + 16));
+        }
+    } else {
+        for (int32_t j = j0; j < j1; ++j) {
+            const float *ea = e_site_t + ((size_t)j * 21u + (size_t)xra[j]) * 24u;
+            const float *eb = e_site_t + ((size_t)j * 21u + (size_t)xrb[j]) * 24u;
+            a0 = _mm256_add_ps(a0, _mm256_loadu_ps(ea));
+            a1 = _mm256_add_ps(a1, _mm256_loadu_ps(ea + 8));
+            a2 = _mm256_add_ps(a2, _mm256_loadu_ps(ea + 16));
+            b0 = _mm256_add_ps(b0, _mm256_loadu_ps(eb));
+            b1 = _mm256_add_ps(b1, _mm256_loadu_ps(eb + 8));
+            b2 = _mm256_add_ps(b2, _mm256_loadu_ps(eb + 16));
+        }
+    }
+    _mm256_storeu_ps(za, a0);
+    _mm256_storeu_ps(za + 8, a1);
+    _mm256_storeu_ps(za + 16, a2);
+    _mm256_storeu_ps(zb, b0);
+    _mm256_storeu_ps(zb + 8, b1);
+    _mm256_storeu_ps(zb + 16, b2);
+#else
+    for (int32_t j = j0; j < j1; ++j) {
+        if (j == site) continue;
+        const float *ea = e_site_t + ((size_t)j * 21u + (size_t)xra[j]) * 24u;
+        const float *eb = e_site_t + ((size_t)j * 21u + (size_t)xrb[j]) * 24u;
+        for (int a = 0; a < 21; ++a) {
+            za[a] += ea[a];
+            zb[a] += eb[a];
+        }
+    }
+#endif
+}
+
+static inline void fwd_seq_jtile(
+    float         * __restrict__ z_io,
+    const uint8_t * __restrict__ xr,
+    const float   * __restrict__ e_site_t,
+    int32_t        site,
+    int32_t        j0,
+    int32_t        j1
+) {
+#if CCM_ISA == 3
     __m512 z0 = _mm512_loadu_ps(z_io);
     __m256 z1 = _mm256_loadu_ps(z_io + 16);
     for (int32_t j = j0; j < j1; ++j) {
@@ -152,9 +387,9 @@ static inline void fwd_seq_jtile(
 
 /* CSR backward reduction for a single (j, b) bucket: register-resident accumulator! */
 static inline void bwd_bucket_reduce(
-    float         *dst,
-    const float   *diff_buf,
-    const int32_t *idx_list,
+    float         * __restrict__ dst,
+    const float   * __restrict__ diff_buf,
+    const int32_t * __restrict__ idx_list,
     int32_t        p0,
     int32_t        p1
 ) {
@@ -194,7 +429,7 @@ static inline void bwd_bucket_reduce(
 #endif
 }
 
-#define CCM_JTILE 16
+#define CCM_JTILE 32
 
 double CCM_FN(ccm_site_fg)(
     int32_t        site,
@@ -218,16 +453,28 @@ double CCM_FN(ccm_site_fg)(
     double nll_site = 0.0;
     const uint8_t *xi_col = x_col + (size_t)site * (size_t)nrow;
 
-    /* 1. Forward pass: initialize diff_buf[n] = v_site_pad, then tile j in L1-hot blocks of 16.
-     * Note: when ncol <= 160, e_site_t fits in L2 (<= 320 KiB), so tiling by 16 keeps e_site_t
-     * in L1 AND diff_buf in L2 for blazing throughput with exact j = 0..ncol-1 reduction order. */
+    /* 1. Forward pass: initialize diff_buf[n] = v_site_pad, then tile j in blocks of 32
+     * with 2-sequence unrolling for ILP and j != site hoisted out of the inner loop. */
     for (int32_t n = 0; n < nrow; ++n) {
         memcpy(diff_buf + (size_t)n * 24u, v_site_pad, 24u * sizeof(float));
     }
     for (int32_t j0 = 0; j0 < ncol; j0 += CCM_JTILE) {
         int32_t j1 = j0 + CCM_JTILE;
         if (j1 > ncol) j1 = ncol;
-        for (int32_t n = 0; n < nrow; ++n) {
+        int32_t n = 0;
+        for (; n + 1 < nrow; n += 2) {
+            fwd_seq2_jtile(
+                diff_buf + (size_t)n * 24u,
+                diff_buf + (size_t)(n + 1) * 24u,
+                x_row + (size_t)n * (size_t)ncol,
+                x_row + (size_t)(n + 1) * (size_t)ncol,
+                e_site_t,
+                site,
+                j0,
+                j1
+            );
+        }
+        if (n < nrow) {
             fwd_seq_jtile(
                 diff_buf + (size_t)n * 24u,
                 x_row + (size_t)n * (size_t)ncol,
@@ -239,21 +486,41 @@ double CCM_FN(ccm_site_fg)(
         }
     }
 
-    /* 2. Softmax + NLL + gv + in-place diff[n][0..21]. */
+    /* 2. Vectorized Softmax + NLL + gv + in-place diff[n][0..21] (bit-exact with scalar). */
     for (int32_t n = 0; n < nrow; ++n) {
         float *zn = diff_buf + (size_t)n * 24u;
         float mx = zn[0];
         for (int a = 1; a < 21; ++a) {
             if (zn[a] > mx) mx = zn[a];
         }
-        double ex[21];
+        double ex[24];
         double Z = 0.0;
         double dmx = (double)mx;
+#if CCM_ISA == 3
+        __m512d vdmx = _mm512_set1_pd(dmx);
+        _mm512_storeu_pd(ex + 0,  fast_exp_neg_pd8(_mm512_sub_pd(_mm512_cvtps_pd(_mm256_loadu_ps(zn + 0)),  vdmx)));
+        _mm512_storeu_pd(ex + 8,  fast_exp_neg_pd8(_mm512_sub_pd(_mm512_cvtps_pd(_mm256_loadu_ps(zn + 8)),  vdmx)));
+        _mm512_storeu_pd(ex + 16, fast_exp_neg_pd8(_mm512_sub_pd(_mm512_cvtps_pd(_mm256_loadu_ps(zn + 16)), vdmx)));
+        for (int a = 0; a < 21; ++a) {
+            Z += ex[a];
+        }
+#elif CCM_ISA == 2
+        __m256d vdmx = _mm256_set1_pd(dmx);
+        for (int a = 0; a < 20; a += 4) {
+            __m256d zv = _mm256_cvtps_pd(_mm_loadu_ps(zn + a));
+            _mm256_storeu_pd(ex + a, fast_exp_neg_pd4(_mm256_sub_pd(zv, vdmx)));
+        }
+        ex[20] = fast_exp_neg((double)zn[20] - dmx);
+        for (int a = 0; a < 21; ++a) {
+            Z += ex[a];
+        }
+#else
         for (int a = 0; a < 21; ++a) {
             double e = fast_exp_neg((double)zn[a] - dmx);
             ex[a] = e;
             Z += e;
         }
+#endif
         uint8_t xi = xi_col[n];
         double wk = (double)weights[n];
         double lse = dmx + log(Z);

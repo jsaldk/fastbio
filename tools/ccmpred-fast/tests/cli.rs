@@ -229,14 +229,14 @@ fn determinism_and_format_equivalence() {
     assert_eq!(rows.len(), 12);
     let mut mn = f64::INFINITY;
     let mut mx = f64::NEG_INFINITY;
-    for i in 0..12 {
-        assert_eq!(rows[i].len(), 12);
-        assert_eq!(rows[i][i], 0.0);
-        for j in 0..12 {
-            assert!((rows[i][j] - rows[j][i]).abs() < 1e-12);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row.len(), 12);
+        assert_eq!(row[i], 0.0);
+        for (j, &val) in row.iter().enumerate() {
+            assert!((val - rows[j][i]).abs() < 1e-12);
             if i != j {
-                mn = mn.min(rows[i][j]);
-                mx = mx.max(rows[i][j]);
+                mn = mn.min(val);
+                mx = mx.max(val);
             }
         }
     }

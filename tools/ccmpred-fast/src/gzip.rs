@@ -209,10 +209,10 @@ fn inflate_dynamic(br: &mut BitReader<'_>, out: &mut Vec<u8>) -> Result<(), Stri
             for _ in 0..rep { lens.push(prev); }
         } else if sym == 17 {
             let rep = br.read_bits(3)? as usize + 3;
-            for _ in 0..rep { lens.push(0); }
+            lens.resize(lens.len() + rep, 0);
         } else if sym == 18 {
             let rep = br.read_bits(7)? as usize + 11;
-            for _ in 0..rep { lens.push(0); }
+            lens.resize(lens.len() + rep, 0);
         } else {
             return Err("invalid code-length symbol".to_string());
         }

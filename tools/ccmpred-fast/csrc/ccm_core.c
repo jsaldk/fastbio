@@ -870,7 +870,8 @@ int32_t ccm_cpu_run(
     if (params->max_iter > 0) {
         update_cg_dir_par(&pool, d, g, 0.0, n_total);
         const double c1 = 1e-4;
-        double dnorm = sqrt(full_dot_par(&pool, d, d, n_v, n_total, partials));
+        double g_norm_sq = full_dot_par(&pool, g, g, n_v, n_total, partials);
+        double dnorm = sqrt(g_norm_sq);
         double step = (dnorm > 0.0) ? (1.0 / dnorm) : 1e-4;
 
         for (int32_t it = 1; it <= params->max_iter; ++it) {
@@ -879,7 +880,7 @@ int32_t ccm_cpu_run(
                 update_cg_dir_par(&pool, d, g, 0.0, n_total);
                 dg0 = full_dot_par(&pool, d, g, n_v, n_total, partials);
                 if (dg0 >= 0.0) break;
-                dnorm = sqrt(full_dot_par(&pool, d, d, n_v, n_total, partials));
+                dnorm = sqrt(g_norm_sq);
                 step = (dnorm > 0.0) ? (1.0 / dnorm) : 1e-4;
             }
 
@@ -909,10 +910,11 @@ int32_t ccm_cpu_run(
             x = x_try;
             x_try = x_old;
 
-            /* Fletcher-Reeves CG update under full symmetric norm. */
-            double g_old_sq = full_dot_par(&pool, g, g, n_v, n_total, partials);
+            /* Fletcher-Reeves CG update under full symmetric norm (reuse cached g_norm_sq). */
+            double g_old_sq = g_norm_sq;
             double g_new_sq = full_dot_par(&pool, g_prev, g_prev, n_v, n_total, partials);
             double beta = (g_old_sq > 0.0) ? (g_new_sq / g_old_sq) : 0.0;
+            g_norm_sq = g_new_sq;
 
             float *g_tmp = g;
             g = g_prev;
