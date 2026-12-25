@@ -1,6 +1,6 @@
 [package]
 name = "infernal-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "BSD-3-Clause"
 description = "Clean-room Rust + C SIMD (AVX-512 / AVX2 + scalar) native accelerator for Infernal 1.1.2 cmsearch and cmscan"

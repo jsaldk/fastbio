@@ -136,29 +136,32 @@ float ifast_p7_forward_avx2(
                 prev_i = cur_ip;
                 prev_d = dp[q];
             }
-            /* Seed stripe-boundary carry from mc[Q-1] and dc[Q-1] in 1-2 sweeps */
+            /* Seed stripe-boundary carry from mc[Q-1] and dc[Q-1]; skip propagation when negligible */
             __m256 m_wrap = shift_left_1f_avx2(mc[Q - 1]);
             __m256 carry = _mm256_fmadd_ps(m_wrap, _mm256_loadu_ps(prof->tp_md),
                                            _mm256_mul_ps(shift_left_1f_avx2(dc[Q - 1]), _mm256_loadu_ps(prof->tp_dd)));
-            dc[0] = _mm256_add_ps(dc[0], carry);
-            for (int pass = 0; pass < 2; ++pass) {
-                int reached_end = 1;
-                int32_t q_start = (pass == 0) ? 1 : 0;
-                for (int32_t q = q_start; q < Q; ++q) {
-                    size_t off = (size_t)q * 8u;
-                    __m256 add_d = _mm256_mul_ps(carry, _mm256_loadu_ps(prof->tp_dd + off));
-                    __m256 new_d = _mm256_add_ps(dc[q], add_d);
-                    __m256 thr = _mm256_mul_ps(new_d, v_carry_eps);
-                    int mask = _mm256_movemask_ps(_mm256_cmp_ps(add_d, thr, _CMP_GT_OQ));
-                    dc[q] = new_d;
-                    carry = add_d;
-                    if (mask == 0) {
-                        reached_end = 0;
-                        break;
+            __m256 d0_new = _mm256_add_ps(dc[0], carry);
+            dc[0] = d0_new;
+            if (_mm256_movemask_ps(_mm256_cmp_ps(carry, _mm256_mul_ps(d0_new, v_carry_eps), _CMP_GT_OQ)) != 0) {
+                for (int pass = 0; pass < 2; ++pass) {
+                    int reached_end = 1;
+                    int32_t q_start = (pass == 0) ? 1 : 0;
+                    for (int32_t q = q_start; q < Q; ++q) {
+                        size_t off = (size_t)q * 8u;
+                        __m256 add_d = _mm256_mul_ps(carry, _mm256_loadu_ps(prof->tp_dd + off));
+                        __m256 new_d = _mm256_add_ps(dc[q], add_d);
+                        __m256 thr = _mm256_mul_ps(new_d, v_carry_eps);
+                        int mask = _mm256_movemask_ps(_mm256_cmp_ps(add_d, thr, _CMP_GT_OQ));
+                        dc[q] = new_d;
+                        carry = add_d;
+                        if (mask == 0) {
+                            reached_end = 0;
+                            break;
+                        }
                     }
+                    if (!reached_end) break;
+                    carry = shift_left_1f_avx2(carry);
                 }
-                if (!reached_end) break;
-                carry = shift_left_1f_avx2(carry);
             }
         } else {
             for (int32_t q = 0; q < Q; ++q) {
@@ -258,9 +261,9 @@ float ifast_p7_forward_avx2(
                 ox[0] = xE; ox[1] = xN; ox[2] = xJ; ox[3] = xB; ox[4] = xC;
             }
         } else {
-            /* Fast score-only path: rescale every 16th row or when magnitude leaves [1e-12, 1e12] */
+            /* Fast score-only path: rescale every 32nd row or when magnitude leaves [1e-12, 1e12] */
             float mag = xE + xN + xJ + xB + xC;
-            if ((i & 15u) == 0u || mag > 1.0e12f || mag < 1.0e-12f) {
+            if ((i & 31u) == 0u || mag > 1.0e12f || mag < 1.0e-12f) {
                 __m256 svec = _mm256_setzero_ps();
                 for (int32_t q = 0; q < Q; ++q) {
                     svec = _mm256_add_ps(svec, _mm256_add_ps(mc[q], _mm256_add_ps(ic[q], dc[q])));

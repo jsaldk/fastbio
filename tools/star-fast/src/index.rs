@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -275,8 +275,6 @@ impl GenomeIndex {
             }
         }
         let best_lo = a;
-
-        a = best_lo;
         b = hi;
         while a < b {
             let mid = a + ((b - a) >> 1);
@@ -293,6 +291,7 @@ impl GenomeIndex {
 
     /// Collect MMP seeds on both forward and RC strands with the exact same stepping
     /// schedule as GPU `kernel_seed_batch` in `cuda/star_fast_cuda.cu`.
+    #[allow(clippy::too_many_arguments)]
     pub fn collect_mmp_seeds(
         &self,
         q_fwd: &[u8],
@@ -478,9 +477,7 @@ fn sort_bucket(genome: &[u8], slice: &mut [u32], depth: usize) {
             ])
         } else {
             let mut arr = [SENTINEL; 8];
-            for i in 0..rem {
-                arr[i] = genome[idx + i];
-            }
+            arr[..rem].copy_from_slice(&genome[idx..idx + rem]);
             u64::from_be_bytes(arr)
         }
     }
@@ -573,7 +570,7 @@ pub fn build_and_save_index(cfg: &Config) -> Result<GenomeIndex, String> {
 
     // Parallel count of coarse buckets over genome chunks
     let g_len = genome.len();
-    let chunk_size = (g_len + n_threads - 1) / n_threads;
+    let chunk_size = g_len.div_ceil(n_threads);
     let mut thread_coarse_counts: Vec<[u32; 256]> = vec![[0u32; 256]; n_threads];
 
     std::thread::scope(|s| {
@@ -592,14 +589,13 @@ pub fn build_and_save_index(cfg: &Config) -> Result<GenomeIndex, String> {
                 let mut code = 0usize;
                 // Warm up k-1 bases before `start`? Better: scan from `start` through `scan_end + k - 1`
                 let limit = (scan_end + k - 1).min(g_len);
-                for pos in start..limit {
-                    let b = g_ref[pos];
+                for (pos, &b) in g_ref.iter().enumerate().take(limit).skip(start) {
                     if b < 4 {
                         code = ((code << 2) | (b as usize)) & mask;
                         valid_run += 1;
                         if valid_run >= k {
                             let suf = pos + 1 - k;
-                            if suf >= start && suf < scan_end && (sparse_d == 1 || suf % sparse_d == 0) {
+                            if suf >= start && suf < scan_end && (sparse_d == 1 || suf.is_multiple_of(sparse_d)) {
                                 counts[code >> coarse_shift] += 1;
                             }
                         }
@@ -622,8 +618,8 @@ pub fn build_and_save_index(cfg: &Config) -> Result<GenomeIndex, String> {
     let mut total_sa = 0u32;
     for c in 0..256 {
         let mut sum = 0u32;
-        for tid in 0..n_threads {
-            sum += thread_coarse_counts[tid][c];
+        for tc in thread_coarse_counts.iter().take(n_threads) {
+            sum += tc[c];
         }
         coarse_total[c] = sum;
         coarse_offsets[c] = total_sa;
@@ -643,8 +639,8 @@ pub fn build_and_save_index(cfg: &Config) -> Result<GenomeIndex, String> {
     let mut thread_write_off = vec![[0usize; 256]; n_threads];
     for c in 0..256 {
         let mut off = 0usize;
-        for tid in 0..n_threads {
-            thread_write_off[tid][c] = off;
+        for (tid, two) in thread_write_off.iter_mut().enumerate().take(n_threads) {
+            two[c] = off;
             off += thread_coarse_counts[tid][c] as usize;
         }
     }
@@ -655,10 +651,10 @@ pub fn build_and_save_index(cfg: &Config) -> Result<GenomeIndex, String> {
     let fine_mask = fine_per_coarse - 1;
 
     std::thread::scope(|s| {
-        for tid in 0..n_threads {
+        for (tid, two) in thread_write_off.iter().enumerate().take(n_threads) {
             let start = tid * chunk_size;
             let end = (start + chunk_size).min(g_len);
-            let mut w_off = thread_write_off[tid];
+            let mut w_off = *two;
             let g_ref = &genome;
             let p_ptrs = &pos_ptrs;
             let f_ptrs = &fine_ptrs;
@@ -670,14 +666,13 @@ pub fn build_and_save_index(cfg: &Config) -> Result<GenomeIndex, String> {
                 let limit = (scan_end + k - 1).min(g_len);
                 let mut valid_run = 0usize;
                 let mut code = 0usize;
-                for pos in start..limit {
-                    let b = g_ref[pos];
+                for (pos, &b) in g_ref.iter().enumerate().take(limit).skip(start) {
                     if b < 4 {
                         code = ((code << 2) | (b as usize)) & mask;
                         valid_run += 1;
                         if valid_run >= k {
                             let suf = pos + 1 - k;
-                            if suf >= start && suf < scan_end && (sparse_d == 1 || suf % sparse_d == 0) {
+                            if suf >= start && suf < scan_end && (sparse_d == 1 || suf.is_multiple_of(sparse_d)) {
                                 let c = code >> coarse_shift;
                                 let idx = w_off[c];
                                 w_off[c] = idx + 1;
@@ -749,8 +744,8 @@ pub fn build_and_save_index(cfg: &Config) -> Result<GenomeIndex, String> {
 
                     // Sort each fine bucket deterministically
                     let mut cur = base_sa as usize;
-                    for f in 0..fine_per_coarse {
-                        let cnt = fine_counts[f] as usize;
+                    for &cnt_u32 in fine_counts.iter().take(fine_per_coarse) {
+                        let cnt = cnt_u32 as usize;
                         if cnt > 1 {
                             let sl = unsafe {
                                 std::slice::from_raw_parts_mut(
@@ -905,43 +900,40 @@ fn save_index(idx: &GenomeIndex, dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-struct SliceReader<'a> {
-    data: &'a [u8],
-    pos: usize,
+struct BinReader<R: Read> {
+    r: R,
 }
 
-impl<'a> SliceReader<'a> {
-    fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], String> {
-        if self.pos + n > self.data.len() {
-            return Err("truncated star_fast.idx file".into());
-        }
-        let s = &self.data[self.pos..self.pos + n];
-        self.pos += n;
-        Ok(s)
+impl<R: Read> BinReader<R> {
+    fn read_exact_buf(&mut self, buf: &mut [u8]) -> Result<(), String> {
+        self.r
+            .read_exact(buf)
+            .map_err(|e| format!("corrupt or truncated star_fast.idx file: {e}"))
     }
 
     fn read_u8(&mut self) -> Result<u8, String> {
-        Ok(self.read_bytes(1)?[0])
+        let mut b = [0u8; 1];
+        self.read_exact_buf(&mut b)?;
+        Ok(b[0])
     }
 
     fn read_u32(&mut self) -> Result<u32, String> {
-        let b = self.read_bytes(4)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        let mut b = [0u8; 4];
+        self.read_exact_buf(&mut b)?;
+        Ok(u32::from_le_bytes(b))
     }
 
     fn read_u64(&mut self) -> Result<u64, String> {
-        let b = self.read_bytes(8)?;
-        Ok(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
+        let mut b = [0u8; 8];
+        self.read_exact_buf(&mut b)?;
+        Ok(u64::from_le_bytes(b))
     }
 
     fn read_str(&mut self) -> Result<String, String> {
         let len = self.read_u32()? as usize;
-        let b = self.read_bytes(len)?;
-        std::str::from_utf8(b)
-            .map(|s| s.to_string())
-            .map_err(|_| "corrupt UTF-8 string in star_fast.idx".into())
+        let mut b = vec![0u8; len];
+        self.read_exact_buf(&mut b)?;
+        String::from_utf8(b).map_err(|_| "corrupt UTF-8 string in star_fast.idx".into())
     }
 }
 
@@ -953,11 +945,14 @@ pub fn load_index(dir: &Path) -> Result<GenomeIndex, String> {
             idx_path.display()
         ));
     }
-    let raw = fs::read(&idx_path)
-        .map_err(|e| format!("failed to read '{}': {e}", idx_path.display()))?;
-    let mut r = SliceReader { data: &raw, pos: 0 };
-    let magic = r.read_bytes(8)?;
-    if magic != IDX_MAGIC {
+    let f = File::open(&idx_path)
+        .map_err(|e| format!("failed to open '{}': {e}", idx_path.display()))?;
+    let mut r = BinReader {
+        r: BufReader::with_capacity(1 << 20, f),
+    };
+    let mut magic = [0u8; 8];
+    r.read_exact_buf(&mut magic)?;
+    if &magic != IDX_MAGIC {
         return Err(format!("invalid index magic in '{}'", idx_path.display()));
     }
     let version = r.read_u32()?;
@@ -978,24 +973,21 @@ pub fn load_index(dir: &Path) -> Result<GenomeIndex, String> {
     }
 
     let g_len = r.read_u64()? as usize;
-    let genome = r.read_bytes(g_len)?.to_vec();
+    let mut genome = vec![0u8; g_len];
+    r.read_exact_buf(&mut genome)?;
 
     let sa_len = r.read_u64()? as usize;
-    let sa_raw = r.read_bytes(sa_len * 4)?;
     let mut sa = vec![0u32; sa_len];
     unsafe {
-        std::ptr::copy_nonoverlapping(sa_raw.as_ptr(), sa.as_mut_ptr() as *mut u8, sa_len * 4);
+        let dst = std::slice::from_raw_parts_mut(sa.as_mut_ptr() as *mut u8, sa_len * 4);
+        r.read_exact_buf(dst)?;
     }
 
     let sai_len = r.read_u64()? as usize;
-    let sai_raw = r.read_bytes(sai_len * 4)?;
     let mut sa_index = vec![0u32; sai_len];
     unsafe {
-        std::ptr::copy_nonoverlapping(
-            sai_raw.as_ptr(),
-            sa_index.as_mut_ptr() as *mut u8,
-            sai_len * 4,
-        );
+        let dst = std::slice::from_raw_parts_mut(sa_index.as_mut_ptr() as *mut u8, sai_len * 4);
+        r.read_exact_buf(dst)?;
     }
 
     let n_sjs = r.read_u32()? as usize;

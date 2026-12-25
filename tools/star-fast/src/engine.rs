@@ -96,7 +96,7 @@ fn run_align_reads(cfg: &Config) -> Result<(), String> {
 
     let mut log_out = String::new();
     log_out.push_str(&format!(
-        "star-fast 0.1.0 (STAR 2.7.1a drop-in)\ncommand: {}\nSIMD ISA: {}\n",
+        "star-fast 0.2.0 (STAR 2.7.1a drop-in)\ncommand: {}\nSIMD ISA: {}\n",
         cfg.raw_cmdline,
         simd::isa_name()
     ));
@@ -442,6 +442,8 @@ fn execute_mapping_pass(
     let mut total_accum = ChunkAccum::new(idx.genes.len());
     let mut read_counter = 0u64;
     let n_threads = cfg.run_thread_n.max(1);
+    let mut worker_accums: Vec<ChunkAccum> =
+        (0..n_threads).map(|_| ChunkAccum::new(idx.genes.len())).collect();
 
     let mut batch1: Vec<ReadRecord> = Vec::with_capacity(BATCH_SIZE);
     let mut batch2: Vec<ReadRecord> = Vec::with_capacity(if is_pe { BATCH_SIZE } else { 0 });
@@ -449,6 +451,8 @@ fn execute_mapping_pass(
     // Reusable GPU batch buffers
     let mut gpu_seeds_buf: Vec<CudaSeed> = Vec::new();
     let mut gpu_counts_buf: Vec<u16> = Vec::new();
+    let mut rc1: Vec<Vec<u8>> = Vec::new();
+    let mut rc2: Vec<Vec<u8>> = Vec::new();
 
     loop {
         batch1.clear();
@@ -462,20 +466,59 @@ fn execute_mapping_pass(
         if target == 0 {
             break;
         }
-        for _ in 0..target {
-            match r1.next_record()? {
-                Some(rec1) => {
-                    if let Some(ref mut rdr2) = r2 {
-                        let rec2 = rdr2
-                            .next_record()?
-                            .ok_or_else(|| "paired-end R2 file ended before R1".to_string())?;
-                        batch1.push(rec1);
-                        batch2.push(rec2);
-                    } else {
-                        batch1.push(rec1);
+        if let Some(ref mut rdr2) = r2 {
+            if n_threads >= 2 {
+                let (res1, res2) = std::thread::scope(|s| {
+                    let b1 = &mut batch1;
+                    let b2 = &mut batch2;
+                    let h1 = s.spawn(|| -> Result<(), String> {
+                        for _ in 0..target {
+                            match r1.next_record()? {
+                                Some(rec) => b1.push(rec),
+                                None => break,
+                            }
+                        }
+                        Ok(())
+                    });
+                    let h2 = s.spawn(|| -> Result<(), String> {
+                        for _ in 0..target {
+                            match rdr2.next_record()? {
+                                Some(rec) => b2.push(rec),
+                                None => break,
+                            }
+                        }
+                        Ok(())
+                    });
+                    (h1.join().unwrap(), h2.join().unwrap())
+                });
+                res1?;
+                res2?;
+                if batch2.len() < batch1.len() {
+                    return Err("paired-end R2 file ended before R1".to_string());
+                }
+                if batch2.len() > batch1.len() {
+                    batch2.truncate(batch1.len());
+                }
+            } else {
+                for _ in 0..target {
+                    match r1.next_record()? {
+                        Some(rec1) => {
+                            let rec2 = rdr2
+                                .next_record()?
+                                .ok_or_else(|| "paired-end R2 file ended before R1".to_string())?;
+                            batch1.push(rec1);
+                            batch2.push(rec2);
+                        }
+                        None => break,
                     }
                 }
-                None => break,
+            }
+        } else {
+            for _ in 0..target {
+                match r1.next_record()? {
+                    Some(rec1) => batch1.push(rec1),
+                    None => break,
+                }
             }
         }
         if batch1.is_empty() {
@@ -486,15 +529,15 @@ fn execute_mapping_pass(
         let base_order = read_counter;
         read_counter += batch_n as u64;
 
-        // Precompute RC sequences for the batch (in parallel!)
-        let mut rc1: Vec<Vec<u8>> = vec![Vec::new(); batch_n];
-        let mut rc2: Vec<Vec<u8>> = vec![Vec::new(); if is_pe { batch_n } else { 0 }];
-
         // Optional GPU batch seeding for all reads (and both mates if PE) in one kernel launch!
         let mut gpu_seeds_ready = false;
         let mut mate2_seed_offset = 0usize;
 
         if let Some(ref mut gpu) = cuda {
+            rc1.resize_with(batch_n, Vec::new);
+            if is_pe {
+                rc2.resize_with(batch_n, Vec::new);
+            }
             // Compute RC and pack flat arrays
             let total_mates = if is_pe { batch_n * 2 } else { batch_n };
             let total_bases: usize = batch1.iter().map(|r| r.seq_enc.len()).sum::<usize>()
@@ -540,12 +583,10 @@ fn execute_mapping_pass(
         // Parallel chunked alignment + SAM formatting (maintaining 100% deterministic input order!)
         let use_sam_text_fastpath = matches!(sink, AlignSink::SamUnsorted(_));
         let sub_chunks = (n_threads * 4).min(batch_n).max(1);
-        let sub_size = (batch_n + sub_chunks - 1) / sub_chunks;
+        let sub_size = batch_n.div_ceil(sub_chunks);
 
         let mut chunk_sam_texts: Vec<String> = vec![String::new(); sub_chunks];
         let mut chunk_records: Vec<Vec<AlignRecord>> = vec![Vec::new(); sub_chunks];
-        let mut chunk_accums: Vec<ChunkAccum> =
-            (0..sub_chunks).map(|_| ChunkAccum::new(idx.genes.len())).collect();
         let mut chunk_unm1: Vec<String> = vec![String::new(); sub_chunks];
         let mut chunk_unm2: Vec<String> = vec![String::new(); sub_chunks];
 
@@ -557,22 +598,23 @@ fn execute_mapping_pass(
         let gseeds_ref = &gpu_seeds_buf;
         let gcounts_ref = &gpu_counts_buf;
 
-        // Safe disjoint mutable access to chunk output slots via raw pointers
+        // Safe disjoint mutable access to chunk output slots & per-worker accumulators via raw pointers
         let sam_ptr = chunk_sam_texts.as_mut_ptr() as usize;
         let rec_ptr = chunk_records.as_mut_ptr() as usize;
-        let acc_ptr = chunk_accums.as_mut_ptr() as usize;
+        let wacc_ptr = worker_accums.as_mut_ptr() as usize;
         let u1_ptr = chunk_unm1.as_mut_ptr() as usize;
         let u2_ptr = chunk_unm2.as_mut_ptr() as usize;
 
         std::thread::scope(|s| {
             let nc_ref = &next_chunk;
-            for _ in 0..n_threads.min(sub_chunks) {
+            for tid in 0..n_threads.min(sub_chunks) {
                 s.spawn(move || {
                     let mut local_rc1 = Vec::with_capacity(256);
                     let mut local_rc2 = Vec::with_capacity(256);
                     let mut local_seeds1 = Vec::with_capacity(MAX_SEEDS_PER_READ);
                     let mut local_seeds2 = Vec::with_capacity(MAX_SEEDS_PER_READ);
                     let mut local_recs = Vec::with_capacity(16);
+                    let acc = unsafe { &mut *(wacc_ptr as *mut ChunkAccum).add(tid) };
 
                     loop {
                         let cid = nc_ref.fetch_add(1, Ordering::Relaxed);
@@ -584,7 +626,6 @@ fn execute_mapping_pass(
                         if lo >= hi {
                             continue;
                         }
-                        let acc = unsafe { &mut *(acc_ptr as *mut ChunkAccum).add(cid) };
                         let sam_out = unsafe { &mut *(sam_ptr as *mut String).add(cid) };
                         let rec_out = unsafe { &mut *(rec_ptr as *mut Vec<AlignRecord>).add(cid) };
                         let u1_out = unsafe { &mut *(u1_ptr as *mut String).add(cid) };
@@ -713,7 +754,7 @@ fn execute_mapping_pass(
                                             format_sam_record(idx, cfg, ar, sam_out);
                                         }
                                     } else {
-                                        rec_out.extend(local_recs.drain(..));
+                                        rec_out.append(&mut local_recs);
                                     }
                                 }
                             }
@@ -723,12 +764,8 @@ fn execute_mapping_pass(
             }
         });
 
-        // Merge chunk accumulators & emit outputs in exact deterministic chunk order 0..sub_chunks
+        // Emit outputs in exact deterministic chunk order 0..sub_chunks
         for cid in 0..sub_chunks {
-            total_accum.merge(std::mem::replace(
-                &mut chunk_accums[cid],
-                ChunkAccum::new(0),
-            ));
             if emit_output {
                 if use_sam_text_fastpath {
                     sink.write_sam_text(&chunk_sam_texts[cid])?;
@@ -750,6 +787,10 @@ fn execute_mapping_pass(
                 }
             }
         }
+    }
+
+    for wa in worker_accums {
+        total_accum.merge(wa);
     }
 
     if emit_output {

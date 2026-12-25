@@ -1,6 +1,8 @@
 #include "simd_kernels.h"
 #include <immintrin.h>
 #include <math.h>
+#include <stdint.h>
+#include <string.h>
 
 /* Fast vectorized 2^(-x) for x in [0, 24], accurate to ~1e-5 relative error */
 static inline __m256 fast_exp2_neg_avx2(__m256 x) {
@@ -111,6 +113,35 @@ static inline void cm_cyk_relax_inline_avx2(float* dst, const float* src, float 
     }
 }
 
+/* Fast scalar 2^(-x) and log2(1+t) matching the AVX2 polynomial for narrow band tails */
+static inline float fast_exp2_neg_scalar(float x) {
+    if (x < 0.0f) x = 0.0f;
+    if (x > 24.0f) x = 24.0f;
+    float nx = -x;
+    float kf = floorf(nx);
+    float f = nx - kf;
+    float p = 0.0018775767f;
+    p = fmaf(p, f, 0.0089893397f);
+    p = fmaf(p, f, 0.055826318f);
+    p = fmaf(p, f, 0.24015362f);
+    p = fmaf(p, f, 0.69315308f);
+    p = fmaf(p, f, 1.0f);
+    int32_t ki = ((int32_t)kf + 127) << 23;
+    float pow2k;
+    memcpy(&pow2k, &ki, sizeof(float));
+    return p * pow2k;
+}
+
+static inline float fast_log2_1p_scalar(float t) {
+    float z = t / (2.0f + t);
+    float z2 = z * z;
+    float p = 1.0f / 7.0f;
+    p = fmaf(p, z2, 1.0f / 5.0f);
+    p = fmaf(p, z2, 1.0f / 3.0f);
+    p = fmaf(p, z2, 1.0f);
+    return 2.8853900817779268f * z * p;
+}
+
 static inline void cm_inside_relax_inline_avx2(float* dst, const float* src, float add_val, size_t n) {
     const __m256 v_add = _mm256_set1_ps(add_val);
     const __m256 v_cut = _mm256_set1_ps(24.0f);
@@ -136,7 +167,7 @@ static inline void cm_inside_relax_inline_avx2(float* dst, const float* src, flo
         float b = src[i] + add_val;
         float hi = (a >= b) ? a : b;
         float diff = fabsf(a - b);
-        dst[i] = (diff >= 24.0f) ? hi : (hi + log2f(1.0f + exp2f(-diff)));
+        dst[i] = (diff >= 24.0f) ? hi : (hi + fast_log2_1p_scalar(fast_exp2_neg_scalar(diff)));
     }
 }
 
@@ -145,6 +176,11 @@ static inline void cm_add_const_inline_avx2(float* dst, float val, size_t n) {
     size_t i = 0;
     for (; i + 8 <= n; i += 8) {
         _mm256_storeu_ps(dst + i, _mm256_add_ps(_mm256_loadu_ps(dst + i), v));
+    }
+    if (i + 4 <= n) {
+        __m128 v4 = _mm256_castps256_ps128(v);
+        _mm_storeu_ps(dst + i, _mm_add_ps(_mm_loadu_ps(dst + i), v4));
+        i += 4;
     }
     for (; i < n; ++i) dst[i] += val;
 }

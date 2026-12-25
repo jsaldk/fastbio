@@ -3,7 +3,7 @@
 use std::fmt::Write as FmtWrite;
 use std::io::{self, Write};
 
-use crate::align::{compute_md_tag, format_cigar, star_mapq, AlignmentHit, CigarOp, MateAlign};
+use crate::align::{compute_md_tag, star_mapq, write_cigar_into, AlignmentHit, CigarOp, MateAlign};
 use crate::cli::{Config, SamSort};
 use crate::gzip::BgzfWriter;
 use crate::index::GenomeIndex;
@@ -333,11 +333,6 @@ pub fn format_sam_record(idx: &GenomeIndex, cfg: &Config, rec: &AlignRecord, buf
         "*"
     };
     let pos1 = if rec.pos0 >= 0 { rec.pos0 + 1 } else { 0 };
-    let cigar_s = if rec.cigar.is_empty() {
-        "*".to_string()
-    } else {
-        format_cigar(&rec.cigar)
-    };
     let rnext = if rec.rnext_idx < 0 {
         "*"
     } else if rec.rnext_idx == rec.chr_idx {
@@ -355,8 +350,18 @@ pub fn format_sam_record(idx: &GenomeIndex, cfg: &Config, rec: &AlignRecord, buf
 
     let _ = write!(
         buf,
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-        rec.qname, rec.flag, rname, pos1, rec.mapq, cigar_s, rnext, pnext1, rec.tlen, seq_s, qual_s
+        "{}\t{}\t{}\t{}\t{}\t",
+        rec.qname, rec.flag, rname, pos1, rec.mapq
+    );
+    if rec.cigar.is_empty() {
+        buf.push('*');
+    } else {
+        write_cigar_into(buf, &rec.cigar);
+    }
+    let _ = write!(
+        buf,
+        "\t{}\t{}\t{}\t{}\t{}",
+        rnext, pnext1, rec.tlen, seq_s, qual_s
     );
 
     if (rec.flag & 4) == 0 {
@@ -464,7 +469,7 @@ fn reg2bin(beg: i32, end: i32) -> u16 {
     } else if (beg >> 23) == (end >> 23) {
         (((1 << 6) - 1) / 7 + (beg >> 23)) as u16
     } else if (beg >> 26) == (end >> 26) {
-        (((1 << 3) - 1) / 7 + (beg >> 26)) as u16
+        (1 + (beg >> 26)) as u16
     } else {
         0
     }

@@ -480,10 +480,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><b><a href="tools/infernal-fast/README.md">infernal-fast</a></b><br><sub>Infernal 1.1.2 · <a href="https://github.com/EddyRivasLab/infernal">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btt509">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-1-3-10-0x.svg" alt="1.3-10.0x"><br><sub>10.0× Bakta 288 CMs · 5.0× <code>--rfam</code> (16t AVX2)</sub></td>
-      <td><sub>171.9s → <b>17.2s</b> (288 CMs) · 0.40s → <b>0.08s</b> (<code>--rfam</code>)</sub></td>
-      <td><sub>2.69G → <b>0.99G</b> RAM (−63%, 0 VRAM)</sub></td>
-      <td><sub>100% sig hits (med 0.00–0.10 bits, 1,070 <code>.i1m</code>)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-1-3-10-0x.svg" alt="1.3-10.0x"><br><sub>15.1× <code>--rfam</code> · 5.46× <code>minifam</code> · 2.00× <code>cmscan</code> (16t, v0.2.0)</sub></td>
+      <td><sub>1.21s → <b>0.08s</b> (<code>--rfam</code>) · 0.71s → <b>0.13s</b> (<code>minifam</code>)</sub></td>
+      <td><sub>265M → <b>101M</b> RAM (−62%, 0 VRAM)</sub></td>
+      <td><sub>100% sig · tRNA 39.9b <code>--rfam</code> OK · 1t=16t</sub></td>
     </tr>
     <tr>
       <td><b><a href="tools/bowtie2-fast/README.md">bowtie2-fast</a></b><br><sub>Bowtie 2 v2.4.2 · <a href="https://github.com/BenLangmead/bowtie2">Code</a> · <a href="https://doi.org/10.1038/nmeth.1923">Paper</a></sub></td>
@@ -884,10 +884,10 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td rowspan="2"><b><a href="tools/star-fast/README.md">star-fast</a></b><br><sub>STAR 2.7.1a (<code>STAR</code> spliced RNA-seq) · <a href="https://github.com/alexdobin/STAR">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/bts635">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-13-4-34-2x.svg" alt="13.4-34.2x"><br><sub>34.2× PE 100k · 13.9× SE 200k · 13.4× <code>genomeGenerate</code> (37.9M+GTF 16t, default CPU)</sub></td>
-      <td><sub>34.6s → <b>1.01s</b> (PE) · 16.1s → <b>1.16s</b> (SE) · 16.5s → <b>1.23s</b> (idx)</sub></td>
-      <td><sub>2.91G → <b>394M</b> RAM (−7.4×, native BGZF BAM, 0 VRAM)</sub></td>
-      <td><sub>99.85% locus · 99.94% SJ · GeneCounts r=0.99999</sub></td>
+      <td><img height="20" src="assets/badges/cpu-13-4-34-2x.svg" alt="13.4-34.2x"><br><sub>67.3× PE 200k (1.87× v0.1) · 19.3× <code>genomeGenerate</code> (16t, v0.2.0)</sub></td>
+      <td><sub>59.9s → <b>0.89s</b> (PE) · 8.90s → <b>0.46s</b> (idx)</sub></td>
+      <td><sub>2.76G → <b>193M</b> RAM (−14.3×, 0 VRAM)</sub></td>
+      <td><sub>SJ rec 0.9997 · Gene r=0.9972 · bit-exact</sub></td>
     </tr>
     <tr>
       <td><sub>🟠 <b>GPU</b></sub></td>

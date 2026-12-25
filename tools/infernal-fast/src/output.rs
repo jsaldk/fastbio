@@ -16,7 +16,7 @@ pub fn format_evalue(ev: f64) -> String {
     }
     // Infernal uses %9.2g formatting
     let abs = ev.abs();
-    if abs >= 1e-4 && abs < 1e4 {
+    if (1e-4..1e4).contains(&abs) {
         let s = format!("{:.2}", ev);
         // Match C `%.2g` precision for readability
         if abs >= 10.0 {
@@ -30,8 +30,6 @@ pub fn format_evalue(ev: f64) -> String {
         }
     } else {
         format!("{:.1e}", ev)
-            .replace("e-0", "e-0")
-            .replace("e+", "e+")
     }
 }
 
@@ -57,7 +55,7 @@ pub fn write_main_output<W: Write>(
         RunMode::CmSearch => "search CM(s) against a sequence database",
         RunMode::CmScan => "search sequence(s) against a CM database",
     };
-    writeln!(w, "# {} :: {} (infernal-fast 0.1.0)", prog, desc_line)?;
+    writeln!(w, "# {} :: {} (infernal-fast 0.2.0)", prog, desc_line)?;
     writeln!(w, "# INFERNAL 1.1.2 compatible clean-room SIMD accelerator")?;
     writeln!(w, "# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -")?;
     match cfg.mode {
@@ -253,7 +251,7 @@ pub fn write_tblout<W: Write>(
         RunMode::CmScan => "SCAN",
     };
     writeln!(w, "#")?;
-    writeln!(w, "# Program:         {} (infernal-fast 0.1.0)", prog)?;
+    writeln!(w, "# Program:         {} (infernal-fast 0.2.0)", prog)?;
     writeln!(w, "# Version:         1.1.2-compatible")?;
     writeln!(w, "# Pipeline mode:   {}", pmode)?;
     match cfg.mode {

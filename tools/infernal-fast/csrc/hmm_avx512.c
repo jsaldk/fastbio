@@ -123,25 +123,28 @@ float ifast_p7_forward_avx512(
             __m512 m_wrap = shift_left_1f_avx512(mc[Q - 1], 0.0f);
             __m512 carry = _mm512_fmadd_ps(m_wrap, _mm512_loadu_ps(prof->tp_md),
                                            _mm512_mul_ps(shift_left_1f_avx512(dc[Q - 1], 0.0f), _mm512_loadu_ps(prof->tp_dd)));
-            dc[0] = _mm512_add_ps(dc[0], carry);
-            for (int pass = 0; pass < 2; ++pass) {
-                int reached_end = 1;
-                int32_t q_start = (pass == 0) ? 1 : 0;
-                for (int32_t q = q_start; q < Q; ++q) {
-                    size_t off = (size_t)q * 16u;
-                    __m512 add_d = _mm512_mul_ps(carry, _mm512_loadu_ps(prof->tp_dd + off));
-                    __m512 new_d = _mm512_add_ps(dc[q], add_d);
-                    __m512 thr = _mm512_mul_ps(new_d, v_carry_eps);
-                    __mmask16 mask = _mm512_cmp_ps_mask(add_d, thr, _CMP_GT_OQ);
-                    dc[q] = new_d;
-                    carry = add_d;
-                    if (mask == 0) {
-                        reached_end = 0;
-                        break;
+            __m512 d0_new = _mm512_add_ps(dc[0], carry);
+            dc[0] = d0_new;
+            if (_mm512_cmp_ps_mask(carry, _mm512_mul_ps(d0_new, v_carry_eps), _CMP_GT_OQ) != 0) {
+                for (int pass = 0; pass < 2; ++pass) {
+                    int reached_end = 1;
+                    int32_t q_start = (pass == 0) ? 1 : 0;
+                    for (int32_t q = q_start; q < Q; ++q) {
+                        size_t off = (size_t)q * 16u;
+                        __m512 add_d = _mm512_mul_ps(carry, _mm512_loadu_ps(prof->tp_dd + off));
+                        __m512 new_d = _mm512_add_ps(dc[q], add_d);
+                        __m512 thr = _mm512_mul_ps(new_d, v_carry_eps);
+                        __mmask16 mask = _mm512_cmp_ps_mask(add_d, thr, _CMP_GT_OQ);
+                        dc[q] = new_d;
+                        carry = add_d;
+                        if (mask == 0) {
+                            reached_end = 0;
+                            break;
+                        }
                     }
+                    if (!reached_end) break;
+                    carry = shift_left_1f_avx512(carry, 0.0f);
                 }
-                if (!reached_end) break;
-                carry = shift_left_1f_avx512(carry, 0.0f);
             }
         } else {
             for (int32_t q = 0; q < Q; ++q) {
@@ -586,17 +589,17 @@ float ifast_p7_viterbi_avx512(
 
         for (int32_t q = 0; q < Q; ++q) {
             size_t off = (size_t)q * 16u;
-            __m512 m_in = _mm512_add_ps(v_xB, _mm512_load_ps(l_bm + off));
-            m_in = _mm512_max_ps(m_in, _mm512_add_ps(prev_m, _mm512_load_ps(l_mm + off)));
-            m_in = _mm512_max_ps(m_in, _mm512_add_ps(prev_i, _mm512_load_ps(l_im + off)));
-            m_in = _mm512_max_ps(m_in, _mm512_add_ps(prev_d, _mm512_load_ps(l_dm + off)));
-            mc[q] = _mm512_add_ps(m_in, _mm512_load_ps(em + off));
+            __m512 m_in = _mm512_add_ps(v_xB, _mm512_loadu_ps(l_bm + off));
+            m_in = _mm512_max_ps(m_in, _mm512_add_ps(prev_m, _mm512_loadu_ps(l_mm + off)));
+            m_in = _mm512_max_ps(m_in, _mm512_add_ps(prev_i, _mm512_loadu_ps(l_im + off)));
+            m_in = _mm512_max_ps(m_in, _mm512_add_ps(prev_d, _mm512_loadu_ps(l_dm + off)));
+            mc[q] = _mm512_add_ps(m_in, _mm512_loadu_ps(em + off));
 
-            __m512 i_in = _mm512_max_ps(_mm512_add_ps(mp[q], _mm512_load_ps(l_mi + off)),
-                                        _mm512_add_ps(ip[q], _mm512_load_ps(l_ii + off)));
-            ic[q] = _mm512_add_ps(i_in, _mm512_load_ps(ei + off));
+            __m512 i_in = _mm512_max_ps(_mm512_add_ps(mp[q], _mm512_loadu_ps(l_mi + off)),
+                                        _mm512_add_ps(ip[q], _mm512_loadu_ps(l_ii + off)));
+            ic[q] = _mm512_add_ps(i_in, _mm512_loadu_ps(ei + off));
 
-            v_emax = _mm512_max_ps(v_emax, _mm512_add_ps(mc[q], _mm512_load_ps(l_me + off)));
+            v_emax = _mm512_max_ps(v_emax, _mm512_add_ps(mc[q], _mm512_loadu_ps(l_me + off)));
             prev_m = mp[q]; prev_i = ip[q]; prev_d = d_p[q];
         }
 
@@ -604,8 +607,8 @@ float ifast_p7_viterbi_avx512(
         __m512 d_prev = v_neginf;
         for (int32_t q = 0; q < Q; ++q) {
             size_t off = (size_t)q * 16u;
-            dc[q] = _mm512_max_ps(_mm512_add_ps(m_prev, _mm512_load_ps(l_md + off)),
-                                  _mm512_add_ps(d_prev, _mm512_load_ps(l_dd + off)));
+            dc[q] = _mm512_max_ps(_mm512_add_ps(m_prev, _mm512_loadu_ps(l_md + off)),
+                                  _mm512_add_ps(d_prev, _mm512_loadu_ps(l_dd + off)));
             d_prev = dc[q]; m_prev = mc[q];
         }
         for (int pass = 0; pass < 15; ++pass) {
@@ -613,7 +616,7 @@ float ifast_p7_viterbi_avx512(
             int changed = 0;
             for (int32_t q = 0; q < Q; ++q) {
                 size_t off = (size_t)q * 16u;
-                __m512 cand = _mm512_add_ps(carry, _mm512_load_ps(l_dd + off));
+                __m512 cand = _mm512_add_ps(carry, _mm512_loadu_ps(l_dd + off));
                 __mmask16 mask = _mm512_cmp_ps_mask(cand, dc[q], _CMP_GT_OQ);
                 if (mask == 0) {
                     if (q > 0 || pass > 0) break;

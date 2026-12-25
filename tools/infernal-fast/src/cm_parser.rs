@@ -210,11 +210,11 @@ pub fn parse_i1m_binary(buf: &[u8]) -> io::Result<Vec<CmModel>> {
         let mut t_prob = vec![[0.0f32; 6]; m];
         let mut e_prob = vec![[0.0f32; 16]; m];
         for v in 0..m {
-            for x in 0..6 {
-                t_prob[v][x] = cur.read_f32()?;
+            for val in &mut t_prob[v] {
+                *val = cur.read_f32()?;
             }
-            for x in 0..16 {
-                e_prob[v][x] = cur.read_f32()?;
+            for val in &mut e_prob[v] {
+                *val = cur.read_f32()?;
             }
         }
 
@@ -256,8 +256,8 @@ pub fn parse_i1m_binary(buf: &[u8]) -> io::Result<Vec<CmModel>> {
         let _cksum = cur.read_u32()?;
 
         let mut null = [0.25f32; 4];
-        for a in 0..4 {
-            null[a] = cur.read_f32()?;
+        for val in &mut null {
+            *val = cur.read_f32()?;
         }
 
         let ga = if flags & 0x0010 != 0 {
@@ -286,8 +286,8 @@ pub fn parse_i1m_binary(buf: &[u8]) -> io::Result<Vec<CmModel>> {
 
         let stats = if flags & 0x1000 != 0 {
             let mut arr = [ExpTailStats::default(); 4];
-            for mode in 0..4 {
-                arr[mode] = ExpTailStats {
+            for slot in &mut arr {
+                *slot = ExpTailStats {
                     lambda: cur.read_f64()?,
                     mu_extrap: cur.read_f64()?,
                     mu_orig: cur.read_f64()?,
@@ -381,21 +381,21 @@ fn parse_p7_hmm_binary(cur: &mut BinCursor<'_>) -> io::Result<Plan7Hmm> {
     }
 
     let mut mat = vec![[0.25f32; 4]; hm + 1];
-    for k in 1..=hm {
-        for a in 0..4 {
-            mat[k][a] = cur.read_f32()?;
+    for row in mat.iter_mut().skip(1) {
+        for val in row {
+            *val = cur.read_f32()?;
         }
     }
     let mut ins = vec![[0.25f32; 4]; hm + 1];
-    for k in 0..=hm {
-        for a in 0..4 {
-            ins[k][a] = cur.read_f32()?;
+    for row in &mut ins {
+        for val in row {
+            *val = cur.read_f32()?;
         }
     }
     let mut t = vec![[0.0f32; 7]; hm + 1];
-    for k in 0..=hm {
-        for j in 0..7 {
-            t[k][j] = cur.read_f32()?;
+    for row in &mut t {
+        for val in row {
+            *val = cur.read_f32()?;
         }
     }
 
@@ -441,17 +441,17 @@ fn parse_p7_hmm_binary(cur: &mut BinCursor<'_>) -> io::Result<Plan7Hmm> {
     }
     let _checksum = cur.read_u32()?;
     let mut evparam = [0.0f32; 6];
-    for x in 0..6 {
-        evparam[x] = cur.read_f32()?;
+    for val in &mut evparam {
+        *val = cur.read_f32()?;
     }
     let mut _cutoff = [0.0f32; 6];
-    for x in 0..6 {
-        _cutoff[x] = cur.read_f32()?;
+    for val in &mut _cutoff {
+        *val = cur.read_f32()?;
     }
     let mut compo = [0.25f32; 4];
     if hflags & 0x10000 != 0 {
-        for a in 0..4 {
-            compo[a] = cur.read_f32()?;
+        for val in &mut compo {
+            *val = cur.read_f32()?;
         }
     }
 
@@ -581,10 +581,10 @@ fn parse_one_cm_ascii(lines: &[&str], start: usize) -> io::Result<(CmModel, usiz
             "N3OMEGA" => n3omega = parts.next().unwrap_or("1.52588e-5").parse().unwrap_or(1.52588e-5),
             "ELSELF" => el_selfsc = parts.next().unwrap_or("-0.08926734").parse().unwrap_or(-0.08926734),
             "NULL" => {
-                for a in 0..4 {
+                for val in &mut null {
                     if let Some(tok) = parts.next() {
                         let bits: f32 = tok.parse().unwrap_or(0.0);
-                        null[a] = 0.25 * 2.0f32.powf(bits);
+                        *val = 0.25 * 2.0f32.powf(bits);
                     }
                 }
             }
@@ -656,7 +656,7 @@ fn parse_one_cm_ascii(lines: &[&str], start: usize) -> io::Result<(CmModel, usiz
                 let mut parts = inner.split_whitespace();
                 if let (Some(nt_s), Some(nid_s)) = (parts.next(), parts.next()) {
                     let nid: usize = nid_s.parse().unwrap_or(0);
-                    let nt = NodeType::from_str(nt_s).ok_or_else(|| {
+                    let nt = NodeType::parse(nt_s).ok_or_else(|| {
                         io::Error::new(io::ErrorKind::InvalidData, format!("bad node {}", nt_s))
                     })?;
                     cur_node = nid;
@@ -672,7 +672,7 @@ fn parse_one_cm_ascii(lines: &[&str], start: usize) -> io::Result<(CmModel, usiz
         if toks.len() < 10 {
             continue;
         }
-        let st = StateType::from_str(toks[0]).ok_or_else(|| {
+        let st = StateType::parse(toks[0]).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, format!("bad state {}", toks[0]))
         })?;
         let v: usize = toks[1].parse().unwrap_or(0);
@@ -694,9 +694,9 @@ fn parse_one_cm_ascii(lines: &[&str], start: usize) -> io::Result<(CmModel, usiz
         let mut pos = 10usize;
         if st != StateType::B && st != StateType::E {
             let nt = cnum[v].max(0) as usize;
-            for x in 0..nt.min(6) {
+            for val in t_prob[v].iter_mut().take(nt.min(6)) {
                 if pos < toks.len() {
-                    t_prob[v][x] = parse_bit_to_prob(toks[pos])?;
+                    *val = parse_bit_to_prob(toks[pos])?;
                     pos += 1;
                 }
             }

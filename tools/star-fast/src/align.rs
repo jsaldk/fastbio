@@ -3,7 +3,7 @@
 //! junction boundary optimization, short-overhang SJ rescue, local/end-to-end
 //! SIMD extension, paired-end concordant stitching, and STAR scoring/filtering.
 
-use std::collections::HashSet;
+use std::fmt::Write as FmtWrite;
 
 use crate::cli::{AlignEndsType, Config, FilterIntronMotifs, SamStrandField};
 use crate::cuda::CudaSeed;
@@ -24,7 +24,7 @@ pub enum CigarOp {
 impl CigarOp {
     pub fn to_bam_word(self) -> u32 {
         match self {
-            CigarOp::M(n) => (n << 4) | 0,
+            CigarOp::M(n) => n << 4,
             CigarOp::I(n) => (n << 4) | 1,
             CigarOp::D(n) => (n << 4) | 2,
             CigarOp::N(n) => (n << 4) | 3,
@@ -169,9 +169,8 @@ pub fn compute_md_tag(idx: &GenomeIndex, mate: &MateAlign, q_oriented: &[u8]) ->
                 g_pos += n as usize;
             }
             CigarOp::D(n) => {
-                md.push_str(&match_run.to_string());
+                let _ = write!(md, "{match_run}^");
                 match_run = 0;
-                md.push('^');
                 for k in 0..n as usize {
                     let rb = idx.genome[chr_off + g_pos + k];
                     md.push(decode_base(rb) as char);
@@ -185,7 +184,7 @@ pub fn compute_md_tag(idx: &GenomeIndex, mate: &MateAlign, q_oriented: &[u8]) ->
                     if qb < 4 && rb < 4 && qb == rb {
                         match_run += 1;
                     } else {
-                        md.push_str(&match_run.to_string());
+                        let _ = write!(md, "{match_run}");
                         match_run = 0;
                         md.push(decode_base(rb) as char);
                     }
@@ -195,37 +194,29 @@ pub fn compute_md_tag(idx: &GenomeIndex, mate: &MateAlign, q_oriented: &[u8]) ->
             }
         }
     }
-    md.push_str(&match_run.to_string());
+    let _ = write!(md, "{match_run}");
     md
+}
+
+/// Write CIGAR operations directly into `s` without allocating an intermediate String.
+#[inline]
+pub fn write_cigar_into(s: &mut String, cigar: &[CigarOp]) {
+    for &op in cigar {
+        let (n, ch) = match op {
+            CigarOp::M(n) => (n, 'M'),
+            CigarOp::I(n) => (n, 'I'),
+            CigarOp::D(n) => (n, 'D'),
+            CigarOp::N(n) => (n, 'N'),
+            CigarOp::S(n) => (n, 'S'),
+        };
+        let _ = write!(s, "{n}{ch}");
+    }
 }
 
 /// Format CIGAR operations into standard SAM CIGAR string.
 pub fn format_cigar(cigar: &[CigarOp]) -> String {
     let mut s = String::with_capacity(cigar.len() * 4);
-    for &op in cigar {
-        match op {
-            CigarOp::M(n) => {
-                s.push_str(&n.to_string());
-                s.push('M');
-            }
-            CigarOp::I(n) => {
-                s.push_str(&n.to_string());
-                s.push('I');
-            }
-            CigarOp::D(n) => {
-                s.push_str(&n.to_string());
-                s.push('D');
-            }
-            CigarOp::N(n) => {
-                s.push_str(&n.to_string());
-                s.push('N');
-            }
-            CigarOp::S(n) => {
-                s.push_str(&n.to_string());
-                s.push('S');
-            }
-        }
-    }
+    write_cigar_into(&mut s, cigar);
     s
 }
 
@@ -459,19 +450,19 @@ fn evaluate_bridge(
             let in_sjdb = idx.sj_map.contains_key(&(a.chr_idx, donor, acceptor));
 
             // Check motif filter early
-            if !annotated && motif == 0 {
-                if cfg.out_filter_intron_motifs != FilterIntronMotifs::None
-                    || cfg.out_sam_strand_field == SamStrandField::IntronMotif
-                {
-                    continue;
-                }
+            if !annotated
+                && motif == 0
+                && (cfg.out_filter_intron_motifs != FilterIntronMotifs::None
+                    || cfg.out_sam_strand_field == SamStrandField::IntronMotif)
+            {
+                continue;
             }
-            if annotated && motif == 0 {
-                if cfg.out_filter_intron_motifs == FilterIntronMotifs::RemoveNoncanonical
-                    || cfg.out_sam_strand_field == SamStrandField::IntronMotif
-                {
-                    continue;
-                }
+            if annotated
+                && motif == 0
+                && (cfg.out_filter_intron_motifs == FilterIntronMotifs::RemoveNoncanonical
+                    || cfg.out_sam_strand_field == SamStrandField::IntronMotif)
+            {
+                continue;
             }
 
             // Compute match/mismatch delta across split_q
@@ -711,7 +702,7 @@ fn finalize_chain(
                     }
                     let cand_sc = ext_sc + adj + motif_penalty(cfg, motif, e.annotated);
                     if cand_sc > ungap_sc
-                        && best_sj_5p.map_or(true, |b| cand_sc > b.0)
+                        && best_sj_5p.is_none_or(|b| cand_sc > b.0)
                     {
                         best_sj_5p = Some((cand_sc, sq, ext_l, e.start, motif, st, e.annotated));
                         let _ = e.end;
@@ -762,7 +753,8 @@ fn finalize_chain(
                 )
             };
 
-            let mut best_sj_3p: Option<(i32, u32, u32, u32, u32, u8, u8, bool)> = None;
+            type Sj3pCand = (i32, u32, u32, u32, u32, u8, u8, bool);
+            let mut best_sj_3p: Option<Sj3pCand> = None;
             let don_list = &idx.sj_by_donor[chr_idx as usize];
             if !don_list.is_empty() && rem_q >= cfg.align_sjdb_overhang_min {
                 let search_lo = ge.saturating_sub(16).max(gs + 1);
@@ -817,7 +809,7 @@ fn finalize_chain(
                     }
                     let cand_sc = ext_sc + adj + motif_penalty(cfg, motif, e.annotated);
                     if cand_sc > ungap_sc
-                        && best_sj_3p.map_or(true, |b| cand_sc > b.0)
+                        && best_sj_3p.is_none_or(|b| cand_sc > b.0)
                     {
                         best_sj_3p =
                             Some((cand_sc, sq, ext_l, e.start, e.end, motif, st, e.annotated));
@@ -1045,7 +1037,7 @@ fn try_single_anchor_indel_rescue(
                         if let Some(ma) =
                             finalize_chain(idx, cfg, q, &[anc, b], &[br], extend_5p, extend_3p)
                         {
-                            if best.as_ref().map_or(true, |x| ma.score > x.score) {
+                            if best.as_ref().is_none_or(|x| ma.score > x.score) {
                                 best = Some(ma);
                             }
                         }
@@ -1075,7 +1067,7 @@ fn try_single_anchor_indel_rescue(
                             if let Some(ma) =
                                 finalize_chain(idx, cfg, q, &[anc, b], &[br], extend_5p, extend_3p)
                             {
-                                if best.as_ref().map_or(true, |x| ma.score > x.score) {
+                                if best.as_ref().is_none_or(|x| ma.score > x.score) {
                                     best = Some(ma);
                                 }
                             }
@@ -1111,7 +1103,7 @@ fn try_single_anchor_indel_rescue(
                         if let Some(ma) =
                             finalize_chain(idx, cfg, q, &[a, anc], &[br], extend_5p, extend_3p)
                         {
-                            if best.as_ref().map_or(true, |x| ma.score > x.score) {
+                            if best.as_ref().is_none_or(|x| ma.score > x.score) {
                                 best = Some(ma);
                             }
                         }
@@ -1139,7 +1131,7 @@ fn try_single_anchor_indel_rescue(
                         if let Some(ma) =
                             finalize_chain(idx, cfg, q, &[a, anc], &[br], extend_5p, extend_3p)
                         {
-                            if best.as_ref().map_or(true, |x| ma.score > x.score) {
+                            if best.as_ref().is_none_or(|x| ma.score > x.score) {
                                 best = Some(ma);
                             }
                         }
@@ -1260,7 +1252,7 @@ pub fn align_mate_from_seeds(
         return cands;
     }
     let min_ok_score = (cfg.out_filter_score_min_over_lread * qlen as f64) as i32;
-    if cands.first().map_or(false, |c| c.score >= min_ok_score) {
+    if cands.first().is_some_and(|c| c.score >= min_ok_score) {
         return cands;
     }
     align_mate_tier(idx, cfg, q_fwd, q_rc, seeds, max_intron, extend_5p, extend_3p, None)
@@ -1468,10 +1460,10 @@ fn align_mate_tier(
         let mut order: Vec<usize> = (0..nw).collect();
         order.sort_unstable_by(|&a, &b| dp_score[b].cmp(&dp_score[a]).then_with(|| a.cmp(&b)));
 
-        let mut used_in_win: HashSet<usize> = HashSet::new();
+        let mut used_in_win = vec![false; nw];
         let mut tried = 0usize;
         for end_i in order {
-            if used_in_win.contains(&end_i) {
+            if used_in_win[end_i] {
                 continue;
             }
             let mut chain_idx = Vec::new();
@@ -1479,7 +1471,7 @@ fn align_mate_tier(
             let mut cur = end_i;
             loop {
                 chain_idx.push(cur);
-                used_in_win.insert(cur);
+                used_in_win[cur] = true;
                 if let Some((prev, br)) = dp_prev[cur] {
                     chain_br.push(br);
                     cur = prev;
@@ -1539,6 +1531,7 @@ fn align_mate_tier(
     candidates
 }
 
+#[allow(clippy::too_many_arguments)]
 fn passes_filters(
     cfg: &Config,
     score: i32,
@@ -1546,7 +1539,8 @@ fn passes_filters(
     mismatches: u32,
     mapped_len: u32,
     lread: u32,
-    sjs: &[AlignSj],
+    sjs1: &[AlignSj],
+    sjs2: &[AlignSj],
 ) -> Result<(), UnmappedReason> {
     if mismatches > cfg.out_filter_mismatch_nmax {
         return Err(UnmappedReason::TooManyMismatches);
@@ -1573,7 +1567,7 @@ fn passes_filters(
         return Err(UnmappedReason::TooShort);
     }
     if cfg.out_sam_strand_field == SamStrandField::IntronMotif {
-        for sj in sjs {
+        for sj in sjs1.iter().chain(sjs2.iter()) {
             if sj.motif == 0 {
                 return Err(UnmappedReason::Other);
             }
@@ -1621,6 +1615,7 @@ pub fn align_se_from_seeds(
             m.mapped_len,
             qlen,
             &m.sjs,
+            &[],
         ) {
             Ok(()) => {
                 if m.score > best_score {
@@ -1761,10 +1756,6 @@ pub fn align_pe_from_seeds(
             let total_mm = m1.mismatches + m2.mismatches;
             let total_mapped = m1.mapped_len + m2.mapped_len;
 
-            let mut all_sjs = Vec::with_capacity(m1.sjs.len() + m2.sjs.len());
-            all_sjs.extend_from_slice(&m1.sjs);
-            all_sjs.extend_from_slice(&m2.sjs);
-
             match passes_filters(
                 cfg,
                 pair_score,
@@ -1772,7 +1763,8 @@ pub fn align_pe_from_seeds(
                 total_mm,
                 total_mapped,
                 lread,
-                &all_sjs,
+                &m1.sjs,
+                &m2.sjs,
             ) {
                 Ok(()) => {
                     pairs.push(AlignmentHit {

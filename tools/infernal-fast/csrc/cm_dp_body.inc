@@ -27,19 +27,6 @@ static inline float CM_LOG2_SUM_EXP_S(float a, float b) {
 #define CM_ST_B   8
 #define CM_NEG_INF (-1.0e30f)
 
-static inline ifast_row_band_t cm_get_row(
-    const ifast_cm_bands_t* bands,
-    int32_t v,
-    int32_t j
-) {
-    int32_t jm = bands->jmin[v];
-    if (j < jm || j > bands->jmax[v]) {
-        ifast_row_band_t empty = { 0u, 1u, 0u };
-        return empty;
-    }
-    return bands->rows[bands->state_row_base[v] + (uint32_t)(j - jm)];
-}
-
 static void cm_dp_cyk_impl(
     const ifast_cm_dp_model_t* cm,
     const ifast_cm_bands_t* bands,
@@ -152,6 +139,25 @@ static void cm_dp_cyk_impl(
         const float* esc_s_v = cm->esc_singlet + (size_t)v * 5u;
         const float* esc_pr_v = cm->esc_pair_r + (size_t)v * 25u;
 
+        int32_t n_act = 0;
+        float act_tsc[6];
+        int32_t act_jmin[6];
+        int32_t act_jmax[6];
+        uint32_t act_base[6];
+        for (int32_t x = start_x; x < cn && n_act < 6; ++x) {
+            int32_t y = cf + x;
+            float tsc = tsc_v[x] + extra_t_shift;
+            if (tsc <= CM_NEG_INF * 0.5f || y >= M) continue;
+            int32_t y_jm = bands->jmin[y];
+            int32_t y_jx = bands->jmax[y];
+            if (y_jm > y_jx) continue;
+            act_tsc[n_act] = tsc;
+            act_jmin[n_act] = y_jm;
+            act_jmax[n_act] = y_jx;
+            act_base[n_act] = bands->state_row_base[y];
+            n_act++;
+        }
+
         int32_t j0 = (jmin > j_shift) ? jmin : j_shift;
         for (int32_t j = j0; j <= jmax; ++j) {
             ifast_row_band_t dst = bands->rows[v_base + (uint32_t)(j - jmin)];
@@ -173,11 +179,9 @@ static void cm_dp_cyk_impl(
                 }
             }
 
-            for (int32_t x = start_x; x < cn; ++x) {
-                int32_t y = cf + x;
-                float tsc = tsc_v[x] + extra_t_shift;
-                if (tsc <= CM_NEG_INF * 0.5f || y >= M) continue;
-                ifast_row_band_t y_row = cm_get_row(bands, y, j_child);
+            for (int32_t ax = 0; ax < n_act; ++ax) {
+                if (j_child < act_jmin[ax] || j_child > act_jmax[ax]) continue;
+                ifast_row_band_t y_row = bands->rows[act_base[ax] + (uint32_t)(j_child - act_jmin[ax])];
                 if (y_row.dlo > y_row.dhi) continue;
                 int32_t y_dlo = (int32_t)y_row.dlo;
                 int32_t y_dhi = (int32_t)y_row.dhi;
@@ -188,7 +192,7 @@ static void cm_dp_cyk_impl(
                 CM_RELAX_CYK(
                     dst_base + (d_start - dlo),
                     alpha + y_row.off + (d_start - d_shift - y_dlo),
-                    tsc,
+                    act_tsc[ax],
                     count
                 );
             }
@@ -390,6 +394,25 @@ static void cm_dp_inside_impl(
         const float* esc_s_v = cm->esc_singlet + (size_t)v * 5u;
         const float* esc_pr_v = cm->esc_pair_r + (size_t)v * 25u;
 
+        int32_t n_act = 0;
+        float act_tsc[6];
+        int32_t act_jmin[6];
+        int32_t act_jmax[6];
+        uint32_t act_base[6];
+        for (int32_t x = start_x; x < cn && n_act < 6; ++x) {
+            int32_t y = cf + x;
+            float tsc = tsc_v[x] + extra_t_shift;
+            if (tsc <= CM_NEG_INF * 0.5f || y >= M) continue;
+            int32_t y_jm = bands->jmin[y];
+            int32_t y_jx = bands->jmax[y];
+            if (y_jm > y_jx) continue;
+            act_tsc[n_act] = tsc;
+            act_jmin[n_act] = y_jm;
+            act_jmax[n_act] = y_jx;
+            act_base[n_act] = bands->state_row_base[y];
+            n_act++;
+        }
+
         int32_t j0 = (jmin > j_shift) ? jmin : j_shift;
         for (int32_t j = j0; j <= jmax; ++j) {
             ifast_row_band_t dst = bands->rows[v_base + (uint32_t)(j - jmin)];
@@ -411,11 +434,9 @@ static void cm_dp_inside_impl(
                 }
             }
 
-            for (int32_t x = start_x; x < cn; ++x) {
-                int32_t y = cf + x;
-                float tsc = tsc_v[x] + extra_t_shift;
-                if (tsc <= CM_NEG_INF * 0.5f || y >= M) continue;
-                ifast_row_band_t y_row = cm_get_row(bands, y, j_child);
+            for (int32_t ax = 0; ax < n_act; ++ax) {
+                if (j_child < act_jmin[ax] || j_child > act_jmax[ax]) continue;
+                ifast_row_band_t y_row = bands->rows[act_base[ax] + (uint32_t)(j_child - act_jmin[ax])];
                 if (y_row.dlo > y_row.dhi) continue;
                 int32_t y_dlo = (int32_t)y_row.dlo;
                 int32_t y_dhi = (int32_t)y_row.dhi;
@@ -425,7 +446,7 @@ static void cm_dp_inside_impl(
                 CM_RELAX_INSIDE(
                     dst_base + (d_start - dlo),
                     alpha + y_row.off + (d_start - d_shift - y_dlo),
-                    tsc,
+                    act_tsc[ax],
                     (size_t)(d_end - d_start + 1)
                 );
             }

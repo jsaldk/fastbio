@@ -236,16 +236,36 @@ impl StateBands {
     }
 }
 
+/// Options controlling CM envelope scoring and Pass-2 truncated scans.
+#[derive(Debug, Clone, Copy)]
+pub struct CmScoreOpts {
+    pub glocal: bool,
+    pub cyk_only: bool,
+    pub use_qdb_only: bool,
+    pub nonull3: bool,
+    pub cyk_thresh: f32,
+    pub min_report_score: f32,
+    pub device: ComputeDevice,
+}
+
 /// Reusable DP buffer + band table for CM CYK / Inside (zero heap allocations per envelope).
 pub struct CmScratch {
     pub alpha: Vec<f32>,
+    pub trunc: Vec<f32>,
     bands: StateBands,
+}
+
+impl Default for CmScratch {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CmScratch {
     pub fn new() -> Self {
         Self {
             alpha: Vec::new(),
+            trunc: Vec::new(),
             bands: StateBands::new(),
         }
     }
@@ -598,17 +618,12 @@ fn extract_non_overlapping_root_hits(
 }
 
 /// Score a candidate envelope with banded CM CYK filter (`cyk_thresh`), followed by
-/// banded CM Inside (unless `cyk_only`) + CYK traceback + NULL3 bias.
+/// banded CM Inside (unless `opts.cyk_only`) + CYK traceback + NULL3 bias.
 pub fn score_envelope_cm(
     cm: &CmModel,
     strand_seq: &[u8],
     env: &CandidateEnvelope,
-    glocal: bool,
-    cyk_only: bool,
-    use_qdb_only: bool,
-    nonull3: bool,
-    cyk_thresh: f32,
-    device: ComputeDevice,
+    opts: &CmScoreOpts,
     scratch: &mut CmScratch,
 ) -> (Vec<CmHit>, bool) {
     let env_seq = &strand_seq[env.start..=env.end];
@@ -617,17 +632,22 @@ pub fn score_envelope_cm(
         return (Vec::new(), false);
     }
 
-    scratch
-        .bands
-        .rebuild(cm, env_len, &env.col_min, &env.col_max, glocal, use_qdb_only);
+    scratch.bands.rebuild(
+        cm,
+        env_len,
+        &env.col_min,
+        &env.col_max,
+        opts.glocal,
+        opts.use_qdb_only,
+    );
 
-    let (cyk_best, _, _) = run_banded_cm_dp::<false>(cm, env_seq, glocal, device, scratch);
-    if cyk_best < cyk_thresh {
+    let (cyk_best, _, _) = run_banded_cm_dp::<false>(cm, env_seq, opts.glocal, opts.device, scratch);
+    if cyk_best < opts.cyk_thresh {
         return (Vec::new(), false);
     }
 
     let cyk_hits =
-        extract_non_overlapping_root_hits(&scratch.bands, &scratch.alpha, env_len, cyk_thresh);
+        extract_non_overlapping_root_hits(&scratch.bands, &scratch.alpha, env_len, opts.cyk_thresh);
     if cyk_hits.is_empty() {
         return (Vec::new(), false);
     }
@@ -640,7 +660,7 @@ pub fn score_envelope_cm(
             env_seq,
             &scratch.bands,
             &scratch.alpha,
-            glocal,
+            opts.glocal,
             cyk_j,
             cyk_d,
         );
@@ -648,12 +668,12 @@ pub fn score_envelope_cm(
     }
 
     let mut out = Vec::with_capacity(bounds_list.len());
-    if cyk_only {
+    if opts.cyk_only {
         for (mdl_from, mdl_to, raw_sc, hit_i, hit_j) in bounds_list {
             let abs_start = env.start + hit_i - 1;
             let abs_end = env.start + hit_j - 1;
             let subseq = &strand_seq[abs_start..=abs_end];
-            let bias = if nonull3 {
+            let bias = if opts.nonull3 {
                 0.0
             } else {
                 null3_bias_bits(subseq, cm.null, cm.n3omega)
@@ -672,12 +692,12 @@ pub fn score_envelope_cm(
             });
         }
     } else {
-        let _ = run_banded_cm_dp::<true>(cm, env_seq, glocal, device, scratch);
+        let _ = run_banded_cm_dp::<true>(cm, env_seq, opts.glocal, opts.device, scratch);
         let ins_hits = extract_non_overlapping_root_hits(
             &scratch.bands,
             &scratch.alpha,
             env_len,
-            cyk_thresh - 5.0,
+            opts.cyk_thresh - 5.0,
         );
         for (mdl_from, mdl_to, cyk_sc, cyk_i, cyk_j) in bounds_list {
             let (raw_sc, hit_i, hit_j) = ins_hits
@@ -688,7 +708,7 @@ pub fn score_envelope_cm(
             let abs_start = env.start + hit_i - 1;
             let abs_end = env.start + hit_j - 1;
             let subseq = &strand_seq[abs_start..=abs_end];
-            let bias = if nonull3 {
+            let bias = if opts.nonull3 {
                 0.0
             } else {
                 null3_bias_bits(subseq, cm.null, cm.n3omega)
@@ -715,13 +735,9 @@ pub fn score_envelope_cm(
 pub fn scan_truncated_termini(
     cm: &CmModel,
     strand_seq: &[u8],
-    glocal: bool,
-    cyk_only: bool,
-    nonull3: bool,
-    min_report_score: f32,
+    opts: &CmScoreOpts,
     hint_5p: Option<&TerminalHint>,
     hint_3p: Option<&TerminalHint>,
-    device: ComputeDevice,
     scratch: &mut CmScratch,
 ) -> Vec<CmHit> {
     let seq_len = strand_seq.len();
@@ -729,31 +745,7 @@ pub fn scan_truncated_termini(
         return Vec::new();
     }
     let mut hits = Vec::new();
-
-    let mut mp_left_sc = vec![[0.0f32; 5]; cm.m];
-    let mut mp_right_sc = vec![[0.0f32; 5]; cm.m];
-    for v in 0..cm.m {
-        if cm.sttype[v] == StateType::MP {
-            for a in 0..4 {
-                let mut sum_l = 0.0f32;
-                let mut sum_r = 0.0f32;
-                for b in 0..4 {
-                    sum_l += cm.e_prob[v][a * 4 + b];
-                    sum_r += cm.e_prob[v][b * 4 + a];
-                }
-                mp_left_sc[v][a] = if sum_l > 0.0 {
-                    (sum_l / cm.null[a]).log2()
-                } else {
-                    NEG_INF
-                };
-                mp_right_sc[v][a] = if sum_r > 0.0 {
-                    (sum_r / cm.null[a]).log2()
-                } else {
-                    NEG_INF
-                };
-            }
-        }
-    }
+    let cache = cm.dp_cache();
 
     if let Some(h5) = hint_5p {
         let w5 = h5.eff_len.min(cm.w).min(seq_len);
@@ -761,14 +753,9 @@ pub fn scan_truncated_termini(
             if let Some(hit) = run_5p_trunc_dp(
                 cm,
                 &strand_seq[..w5],
-                &mp_right_sc,
-                &h5.col_min,
-                &h5.col_max,
-                glocal,
-                cyk_only,
-                nonull3,
-                min_report_score,
-                device,
+                &cache.mp_right_sc,
+                h5,
+                opts,
                 scratch,
             ) {
                 hits.push(hit);
@@ -783,14 +770,9 @@ pub fn scan_truncated_termini(
             if let Some(mut hit) = run_3p_trunc_dp(
                 cm,
                 &strand_seq[off_3p..],
-                &mp_left_sc,
-                &h3.col_min,
-                &h3.col_max,
-                glocal,
-                cyk_only,
-                nonull3,
-                min_report_score,
-                device,
+                &cache.mp_left_sc,
+                h3,
+                opts,
                 scratch,
             ) {
                 hit.seq_start += off_3p;
@@ -807,17 +789,14 @@ fn run_5p_trunc_dp(
     cm: &CmModel,
     seq: &[u8],
     mp_right_sc: &[[f32; 5]],
-    col_min: &[u16],
-    col_max: &[u16],
-    glocal: bool,
-    cyk_only: bool,
-    nonull3: bool,
-    min_score: f32,
-    device: ComputeDevice,
+    hint: &TerminalHint,
+    opts: &CmScoreOpts,
     scratch: &mut CmScratch,
 ) -> Option<CmHit> {
     let l = seq.len();
     let m = cm.m;
+    let col_min = &hint.col_min;
+    let col_max = &hint.col_max;
     // Use HMM-banded non-truncated subtrees from the 5'-anchored local-entry/glocal-exit HMM!
     let use_qdb_only = col_min.len() <= cm.clen;
     scratch
@@ -826,11 +805,15 @@ fn run_5p_trunc_dp(
     // Pass-2 truncated scan only reads complete subtrees v >= 1; skip v=0 (ROOT_S) + begin_targets.
     scratch.bands.jmin[0] = 1;
     scratch.bands.jmax[0] = 0;
-    let _ = run_banded_cm_dp::<false>(cm, seq, glocal, device, scratch);
-    let run_trunc_scan = |bands: &StateBands, full: &[f32], seq_s: &[u8], use_inside: bool| -> (f32, usize) {
+    let _ = run_banded_cm_dp::<false>(cm, seq, opts.glocal, opts.device, scratch);
+    let run_trunc_scan = |bands: &StateBands, full: &[f32], trunc: &mut Vec<f32>, seq_s: &[u8], use_inside: bool| -> (f32, usize) {
         let ls = seq_s.len();
         let w_row = ls + 1;
-        let mut trunc = vec![NEG_INF; m * w_row];
+        let need = m * w_row;
+        if trunc.len() < need {
+            trunc.resize(need, NEG_INF);
+        }
+        trunc[..need].fill(NEG_INF);
         let combine = |a: f32, b: f32| -> f32 {
             if use_inside {
                 log2_sum_exp(a, b)
@@ -870,10 +853,7 @@ fn run_5p_trunc_dp(
             let cn = cm.cnum[v].max(0) as usize;
             let emits_right = matches!(st, StateType::MP | StateType::MR | StateType::IR);
             let j_shift = if emits_right { 1usize } else { 0usize };
-            for j in 0..=ls {
-                if j < j_shift {
-                    continue;
-                }
+            for j in j_shift..=ls {
                 let jc = j - j_shift;
                 let mut best = NEG_INF;
                 let start_x = if st == StateType::IL { 1 } else { 0 };
@@ -913,8 +893,8 @@ fn run_5p_trunc_dp(
         let trunc_pen = -((cm.clen.max(2)) as f32).log2();
         let mut best_sc = NEG_INF;
         let mut best_j = 0usize;
-        for j in 10..=ls {
-            let sc = trunc[j] + trunc_pen;
+        for (j, &tv) in trunc.iter().enumerate().take(ls + 1).skip(10) {
+            let sc = tv + trunc_pen;
             if sc > best_sc {
                 best_sc = sc;
                 best_j = j;
@@ -923,11 +903,11 @@ fn run_5p_trunc_dp(
         (best_sc, best_j)
     };
 
-    let (cyk_sc, cyk_j) = run_trunc_scan(&scratch.bands, &scratch.alpha, seq, false);
-    if cyk_j == 0 || cyk_sc < min_score - 4.0 {
+    let (cyk_sc, cyk_j) = run_trunc_scan(&scratch.bands, &scratch.alpha, &mut scratch.trunc, seq, false);
+    if cyk_j == 0 || cyk_sc < opts.min_report_score - 4.0 {
         return None;
     }
-    let (best_sc, best_j) = if cyk_only {
+    let (best_sc, best_j) = if opts.cyk_only {
         (cyk_sc, cyk_j)
     } else {
         let ins_l = (cyk_j + 12).min(l);
@@ -937,21 +917,21 @@ fn run_5p_trunc_dp(
             .rebuild(cm, ins_l, col_min, col_max, true, use_qdb_only);
         scratch.bands.jmin[0] = 1;
         scratch.bands.jmax[0] = 0;
-        let _ = run_banded_cm_dp::<true>(cm, ins_seq, glocal, device, scratch);
-        run_trunc_scan(&scratch.bands, &scratch.alpha, ins_seq, true)
+        let _ = run_banded_cm_dp::<true>(cm, ins_seq, opts.glocal, opts.device, scratch);
+        run_trunc_scan(&scratch.bands, &scratch.alpha, &mut scratch.trunc, ins_seq, true)
     };
-    if best_j == 0 || best_sc < min_score {
+    if best_j == 0 || best_sc < opts.min_report_score {
         return None;
     }
 
     let subseq = &seq[..best_j];
-    let bias = if nonull3 {
+    let bias = if opts.nonull3 {
         0.0
     } else {
         null3_bias_bits(subseq, cm.null, cm.n3omega)
     };
     let final_sc = best_sc - bias;
-    if final_sc < min_score {
+    if final_sc < opts.min_report_score {
         return None;
     }
 
@@ -974,17 +954,14 @@ fn run_3p_trunc_dp(
     cm: &CmModel,
     seq: &[u8],
     mp_left_sc: &[[f32; 5]],
-    col_min: &[u16],
-    col_max: &[u16],
-    glocal: bool,
-    cyk_only: bool,
-    nonull3: bool,
-    min_score: f32,
-    device: ComputeDevice,
+    hint: &TerminalHint,
+    opts: &CmScoreOpts,
     scratch: &mut CmScratch,
 ) -> Option<CmHit> {
     let l = seq.len();
     let m = cm.m;
+    let col_min = &hint.col_min;
+    let col_max = &hint.col_max;
     let use_qdb_only = col_min.len() <= cm.clen;
     scratch
         .bands
@@ -992,11 +969,15 @@ fn run_3p_trunc_dp(
     // Pass-2 truncated scan only reads complete subtrees v >= 1; skip v=0 (ROOT_S) + begin_targets.
     scratch.bands.jmin[0] = 1;
     scratch.bands.jmax[0] = 0;
-    let _ = run_banded_cm_dp::<false>(cm, seq, glocal, device, scratch);
-    let run_trunc_scan = |bands: &StateBands, full: &[f32], seq_s: &[u8], use_inside: bool| -> (f32, usize) {
+    let _ = run_banded_cm_dp::<false>(cm, seq, opts.glocal, opts.device, scratch);
+    let run_trunc_scan = |bands: &StateBands, full: &[f32], trunc: &mut Vec<f32>, seq_s: &[u8], use_inside: bool| -> (f32, usize) {
         let ls = seq_s.len();
         let w_row = ls + 1;
-        let mut trunc = vec![NEG_INF; m * w_row];
+        let need = m * w_row;
+        if trunc.len() < need {
+            trunc.resize(need, NEG_INF);
+        }
+        trunc[..need].fill(NEG_INF);
         let combine = |a: f32, b: f32| -> f32 {
             if use_inside {
                 log2_sum_exp(a, b)
@@ -1014,20 +995,40 @@ fn run_3p_trunc_dp(
             if st == StateType::B {
                 let l_st = cm.cfirst[v] as usize;
                 let r_st = cm.cnum[v] as usize;
+                let l_jmin = bands.jmin[l_st];
+                let l_jmax = bands.jmax[l_st];
+                let l_base = bands.state_row_base[l_st] as usize;
+                let ls_i = ls as i32;
+                let k_hi_bound = if ls_i >= l_jmin {
+                    (ls_i - l_jmin) as usize
+                } else {
+                    0
+                };
+                let k_lo_bound = if ls_i > l_jmax {
+                    (ls_i - l_jmax) as usize
+                } else {
+                    0
+                };
                 for d in 0..=ls {
                     let mut best = trunc[l_st * w_row + d];
-                    for k in 0..=d {
-                        let dl = d - k;
-                        let jl = ls - k;
-                        let l_row = bands.get_row(l_st, jl);
-                        if l_row.dlo <= l_row.dhi
-                            && dl >= l_row.dlo as usize
-                            && dl <= l_row.dhi as usize
-                        {
-                            let lv = full[l_row.off as usize + (dl - l_row.dlo as usize)];
+                    let k_end = d.min(k_hi_bound);
+                    if k_lo_bound <= k_end && l_jmin <= l_jmax {
+                        for k in k_lo_bound..=k_end {
                             let rv = trunc[r_st * w_row + k];
-                            if lv > NEG_INF * 0.5 && rv > NEG_INF * 0.5 {
-                                best = combine(best, lv + rv);
+                            if rv <= NEG_INF * 0.5 {
+                                continue;
+                            }
+                            let jl_i = ls_i - k as i32;
+                            let l_row = bands.rows[l_base + (jl_i - l_jmin) as usize];
+                            let dl = d - k;
+                            if l_row.dlo <= l_row.dhi
+                                && dl >= l_row.dlo as usize
+                                && dl <= l_row.dhi as usize
+                            {
+                                let lv = full[l_row.off as usize + (dl - l_row.dlo as usize)];
+                                if lv > NEG_INF * 0.5 {
+                                    best = combine(best, lv + rv);
+                                }
                             }
                         }
                     }
@@ -1039,10 +1040,7 @@ fn run_3p_trunc_dp(
             let cn = cm.cnum[v].max(0) as usize;
             let emits_left = matches!(st, StateType::MP | StateType::ML | StateType::IL);
             let d_shift = if emits_left { 1usize } else { 0usize };
-            for d in 0..=ls {
-                if d < d_shift {
-                    continue;
-                }
+            for d in d_shift..=ls {
                 let dc = d - d_shift;
                 let mut best = NEG_INF;
                 let start_x = if st == StateType::IR { 1 } else { 0 };
@@ -1082,8 +1080,8 @@ fn run_3p_trunc_dp(
         let trunc_pen = -((cm.clen.max(2)) as f32).log2();
         let mut best_sc = NEG_INF;
         let mut best_d = 0usize;
-        for d in 10..=ls {
-            let sc = trunc[d] + trunc_pen;
+        for (d, &tv) in trunc.iter().enumerate().take(ls + 1).skip(10) {
+            let sc = tv + trunc_pen;
             if sc > best_sc {
                 best_sc = sc;
                 best_d = d;
@@ -1092,11 +1090,11 @@ fn run_3p_trunc_dp(
         (best_sc, best_d)
     };
 
-    let (cyk_sc, cyk_d) = run_trunc_scan(&scratch.bands, &scratch.alpha, seq, false);
-    if cyk_d == 0 || cyk_sc < min_score - 4.0 {
+    let (cyk_sc, cyk_d) = run_trunc_scan(&scratch.bands, &scratch.alpha, &mut scratch.trunc, seq, false);
+    if cyk_d == 0 || cyk_sc < opts.min_report_score - 4.0 {
         return None;
     }
-    let (best_sc, best_d) = if cyk_only {
+    let (best_sc, best_d) = if opts.cyk_only {
         (cyk_sc, cyk_d)
     } else {
         let ins_l = (cyk_d + 12).min(l);
@@ -1106,22 +1104,22 @@ fn run_3p_trunc_dp(
             .rebuild(cm, ins_l, col_min, col_max, true, use_qdb_only);
         scratch.bands.jmin[0] = 1;
         scratch.bands.jmax[0] = 0;
-        let _ = run_banded_cm_dp::<true>(cm, ins_seq, glocal, device, scratch);
-        run_trunc_scan(&scratch.bands, &scratch.alpha, ins_seq, true)
+        let _ = run_banded_cm_dp::<true>(cm, ins_seq, opts.glocal, opts.device, scratch);
+        run_trunc_scan(&scratch.bands, &scratch.alpha, &mut scratch.trunc, ins_seq, true)
     };
-    if best_d == 0 || best_sc < min_score {
+    if best_d == 0 || best_sc < opts.min_report_score {
         return None;
     }
 
     let start_idx = l - best_d;
     let subseq = &seq[start_idx..l];
-    let bias = if nonull3 {
+    let bias = if opts.nonull3 {
         0.0
     } else {
         null3_bias_bits(subseq, cm.null, cm.n3omega)
     };
     let final_sc = best_sc - bias;
-    if final_sc < min_score {
+    if final_sc < opts.min_report_score {
         return None;
     }
 

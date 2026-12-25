@@ -6,7 +6,9 @@ use std::time::Instant;
 
 use crate::alphabet::reverse_complement;
 use crate::cli::{CliConfig, CutoffMode, RunMode};
-use crate::cm_dp::{scan_truncated_termini, score_envelope_cm, CmHit, CmScratch, TruncMode};
+use crate::cm_dp::{
+    scan_truncated_termini, score_envelope_cm, CmHit, CmScoreOpts, CmScratch, TruncMode,
+};
 use crate::cm_model::CmModel;
 use crate::fasta::Sequence;
 use crate::ffi::ComputeDevice;
@@ -152,11 +154,11 @@ pub fn run_pipeline(
     };
 
     let mut work: Vec<WorkUnit> = Vec::new();
-    for mi in 0..n_models {
-        let cm_w = models[mi].w.max(64);
+    for (mi, cm) in models.iter().enumerate() {
+        let cm_w = cm.w.max(64);
         let overlap = (cm_w * 2).max(256);
-        for si in 0..n_seqs {
-            let slen = seqs[si].len();
+        for (si, seq_obj) in seqs.iter().enumerate() {
+            let slen = seq_obj.len();
             if slen == 0 {
                 continue;
             }
@@ -328,6 +330,16 @@ pub fn run_pipeline(
                         );
                     }
 
+                    let cm_opts = CmScoreOpts {
+                        glocal: cfg.glocal,
+                        cyk_only: cfg.cyk,
+                        use_qdb_only,
+                        nonull3: cfg.nonull3,
+                        cyk_thresh,
+                        min_report_score: report_floor,
+                        device,
+                    };
+
                     // 2. Score envelopes with CM CYK + Inside (or report HMM directly if --hmmonly)
                     if cfg.hmmonly {
                         for env in &envelopes {
@@ -356,18 +368,8 @@ pub fn run_pipeline(
                     } else {
                         let t_cm = Instant::now();
                         for env in &envelopes {
-                            let (env_hits, passed_cyk) = score_envelope_cm(
-                                cm,
-                                slice,
-                                env,
-                                cfg.glocal,
-                                cfg.cyk,
-                                use_qdb_only,
-                                cfg.nonull3,
-                                cyk_thresh,
-                                device,
-                                &mut cm_scratch,
-                            );
+                            let (env_hits, passed_cyk) =
+                                score_envelope_cm(cm, slice, env, &cm_opts, &mut cm_scratch);
                             if passed_cyk {
                                 wout.stats[q_idx].cyk_passed += 1;
                             }
@@ -416,13 +418,9 @@ pub fn run_pipeline(
                             let trunc_hits = scan_truncated_termini(
                                 cm,
                                 full_strand,
-                                cfg.glocal,
-                                cfg.cyk,
-                                cfg.nonull3,
-                                report_floor,
+                                &cm_opts,
                                 hint_5p.as_ref(),
                                 hint_3p.as_ref(),
-                                device,
                                 &mut cm_scratch,
                             );
                             for th in trunc_hits {
@@ -451,8 +449,8 @@ pub fn run_pipeline(
         if wms > worker_max_ms {
             worker_max_ms = wms;
         }
-        for q in 0..n_queries {
-            query_stats[q].add_assign(&wout.stats[q]);
+        for (qs, ws) in query_stats.iter_mut().zip(wout.stats.iter()) {
+            qs.add_assign(ws);
         }
         for item in wout.hits {
             let q = match cfg.mode {
@@ -508,11 +506,16 @@ pub fn run_pipeline(
     let mut results = Vec::with_capacity(n_queries);
     for q in 0..n_queries {
         let mut raw = std::mem::take(&mut grouped_hits[q]);
-        // Sort descending by score before per-(model, seq, strand) overlap removal
+        // Sort descending by score before per-(model, seq, strand) overlap removal (deterministic tie-break)
         raw.sort_by(|a, b| {
             b.3.score
                 .partial_cmp(&a.3.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.seq_start.cmp(&b.3.seq_start))
+                .then_with(|| a.3.seq_end.cmp(&b.3.seq_end))
         });
 
         // Deduplicate overlapping hits for the SAME (model_idx, seq_idx, bottom_strand)
@@ -620,7 +623,7 @@ pub fn run_pipeline(
             });
         }
 
-        // Sort final hits: E-value ascending, then score descending
+        // Sort final hits: E-value ascending, score descending, then deterministic coordinates
         resolved.sort_by(|a, b| {
             a.evalue
                 .partial_cmp(&b.evalue)
@@ -630,6 +633,11 @@ pub fn run_pipeline(
                         .partial_cmp(&a.score)
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
+                .then_with(|| a.model_idx.cmp(&b.model_idx))
+                .then_with(|| a.seq_idx.cmp(&b.seq_idx))
+                .then_with(|| a.strand.cmp(&b.strand))
+                .then_with(|| a.seq_from.cmp(&b.seq_from))
+                .then_with(|| a.seq_to.cmp(&b.seq_to))
         });
 
         // For cmscan, mark cross-model overlaps ('^' for best-scoring in overlap, '=' for lower-scoring)

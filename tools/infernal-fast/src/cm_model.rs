@@ -35,7 +35,7 @@ impl StateType {
         }
     }
 
-    pub fn from_str(s: &str) -> Option<Self> {
+    pub fn parse(s: &str) -> Option<Self> {
         match s {
             "D" => Some(Self::D),
             "MP" => Some(Self::MP),
@@ -80,7 +80,7 @@ impl NodeType {
         }
     }
 
-    pub fn from_str(s: &str) -> Option<Self> {
+    pub fn parse(s: &str) -> Option<Self> {
         match s {
             "BIF" => Some(Self::Bif),
             "MATP" => Some(Self::MatP),
@@ -177,6 +177,8 @@ use std::sync::OnceLock;
 #[derive(Debug, Clone)]
 pub struct CmDpCache {
     pub esc_pair_r: Vec<[f32; 25]>,
+    pub mp_left_sc: Vec<[f32; 5]>,
+    pub mp_right_sc: Vec<[f32; 5]>,
     pub begin_v: Vec<i32>,
     pub begin_sc: Vec<f32>,
 }
@@ -251,17 +253,37 @@ pub struct CmModel {
 }
 
 impl CmModel {
-    /// Lazily build and return the flat C-SIMD DP tables (`esc_pair_r`, `begin_v`, `begin_sc`).
+    /// Lazily build and return the flat C-SIMD DP tables (`esc_pair_r`, `mp_left_sc`, `mp_right_sc`, `begin_v`, `begin_sc`).
     #[inline]
     pub fn dp_cache(&self) -> &CmDpCache {
         self.dp_cache.get_or_init(|| {
             let mut esc_pair_r = vec![[0.0f32; 25]; self.m];
-            for v in 0..self.m {
+            let mut mp_left_sc = vec![[0.0f32; 5]; self.m];
+            let mut mp_right_sc = vec![[0.0f32; 5]; self.m];
+            for (v, pair_r) in esc_pair_r.iter_mut().enumerate() {
                 if self.sttype[v] == StateType::MP {
                     for a in 0..5 {
                         for b in 0..5 {
-                            esc_pair_r[v][b * 5 + a] = self.esc_pair[v][a * 5 + b];
+                            pair_r[b * 5 + a] = self.esc_pair[v][a * 5 + b];
                         }
+                    }
+                    for a in 0..4 {
+                        let mut sum_l = 0.0f32;
+                        let mut sum_r = 0.0f32;
+                        for b in 0..4 {
+                            sum_l += self.e_prob[v][a * 4 + b];
+                            sum_r += self.e_prob[v][b * 4 + a];
+                        }
+                        mp_left_sc[v][a] = if sum_l > 0.0 {
+                            (sum_l / self.null[a]).log2()
+                        } else {
+                            NEG_INF
+                        };
+                        mp_right_sc[v][a] = if sum_r > 0.0 {
+                            (sum_r / self.null[a]).log2()
+                        } else {
+                            NEG_INF
+                        };
                     }
                 }
             }
@@ -269,6 +291,8 @@ impl CmModel {
             let begin_sc: Vec<f32> = self.begin_targets.iter().map(|&(_, sc)| sc).collect();
             CmDpCache {
                 esc_pair_r,
+                mp_left_sc,
+                mp_right_sc,
                 begin_v,
                 begin_sc,
             }
@@ -394,8 +418,8 @@ impl CmModel {
         if n_begins > 0 && self.pbegin > 0.0 {
             let pb = self.pbegin / n_begins as f32;
             let pb_sc = pb.log2();
-            for v in 0..m {
-                if is_begin_target[v] {
+            for (v, &is_tgt) in is_begin_target.iter().enumerate() {
+                if is_tgt {
                     self.beginsc[v] = pb_sc;
                     m_targets.push((v, pb_sc));
                 }
@@ -427,8 +451,8 @@ impl CmModel {
         if n_ends > 0 && self.pend > 0.0 {
             let pe = self.pend / n_ends as f32;
             let pe_sc = pe.log2();
-            for v in 0..m {
-                if is_end_source[v] {
+            for (v, &is_src) in is_end_source.iter().enumerate() {
+                if is_src {
                     self.endsc[v] = pe_sc;
                 }
             }

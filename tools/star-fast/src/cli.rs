@@ -268,7 +268,7 @@ impl Default for Config {
 }
 
 pub enum CliAction {
-    Run(Config),
+    Run(Box<Config>),
     PrintVersion,
     PrintHelp,
 }
@@ -299,8 +299,10 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
     if args.len() <= 1 {
         return Ok(CliAction::PrintHelp);
     }
-    let mut cfg = Config::default();
-    cfg.raw_cmdline = args.join(" ");
+    let mut cfg = Config {
+        raw_cmdline: args.join(" "),
+        ..Config::default()
+    };
 
     let mut i = 1usize;
     while i < args.len() {
@@ -743,11 +745,11 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
         }
     }
 
-    Ok(CliAction::Run(cfg))
+    Ok(CliAction::Run(Box::new(cfg)))
 }
 
 pub fn help_text() -> &'static str {
-    "star-fast 0.1.0 (STAR 2.7.1a drop-in compatible)\n\
+    "star-fast 0.2.0 (STAR 2.7.1a drop-in compatible)\n\
      Usage:\n\
        star-fast --runMode genomeGenerate --genomeDir <dir> --genomeFastaFiles <ref.fa> [--sjdbGTFfile <genes.gtf>] [--runThreadN N]\n\
        star-fast --runMode alignReads --genomeDir <dir> --readFilesIn <R1.fq> [R2.fq] [--outFileNamePrefix <pref>] [--runThreadN N]\n\

@@ -226,6 +226,12 @@ pub struct HmmScratch {
     pub post_e: Vec<f32>,
 }
 
+impl Default for HmmScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl HmmScratch {
     pub fn new() -> Self {
         Self {
@@ -683,10 +689,8 @@ pub fn run_hmm_filter(
             // Already have clean UNIHIT glocal posteriors for this short window!
             let env = build_tight_envelope(
                 ws,
-                1,
                 wlen,
                 m,
-                w_cm,
                 &scratch.post_m,
                 gfwd_bits,
                 n2_bias,
@@ -760,10 +764,8 @@ pub fn run_hmm_filter(
                 }
                 let env = build_tight_envelope(
                     ws + rs - 1,
-                    1,
                     slen,
                     m,
-                    w_cm,
                     &scratch.post_m,
                     u_bits,
                     u_bias,
@@ -838,10 +840,7 @@ fn segment_window_spans(
         let mut res_p = vec![0.0f32; wlen + 1];
         for i in 1..=wlen {
             let row = &post_m[i * stride..(i + 1) * stride];
-            let mut s = 0.0f32;
-            for k in 1..=m {
-                s += row[k];
-            }
+            let s: f32 = row.iter().skip(1).take(m).sum();
             res_p[i] = s;
         }
         let mut i = 1usize;
@@ -877,7 +876,7 @@ fn segment_window_spans(
     let max_reg = (w_cm + 80).max(180);
     let mut final_regions: Vec<(usize, usize)> = Vec::with_capacity(regions.len());
     for (rs, re) in regions {
-        if re - rs + 1 <= max_reg {
+        if re - rs < max_reg {
             final_regions.push((rs, re));
         } else {
             let step = (max_reg / 2).max(w_cm / 2).max(64);
@@ -901,16 +900,15 @@ fn segment_window_spans(
 /// false-positive noise envelopes stay strictly O(M * B^2) (< 1 ms).
 fn build_tight_envelope(
     abs_start: usize,
-    rs: usize,
-    re: usize,
+    env_len: usize,
     m: usize,
-    _w_cm: usize,
     post_m: &[f32],
     hmm_score: f32,
     hmm_bias: f32,
 ) -> CandidateEnvelope {
+    let rs = 1usize;
+    let re = env_len;
     let stride = m + 1;
-    let env_len = re - rs + 1;
     let mut col_min = vec![0u16; m + 1];
     let mut col_max = vec![0u16; m + 1];
 
@@ -1027,6 +1025,7 @@ pub struct TerminalHint {
 /// to gate Pass-2 truncated CM search and tighten the terminal window length `eff_len`:
 ///   - 5'-truncated (`is_5p == true`):  anchored at seq pos 1 (`N->N = 0, N->B = 1`), local M_k.
 ///   - 3'-truncated (`is_5p == false`): anchored at seq pos L (`C->C = 0, C->T = 1`), local M_k.
+///
 /// Using local entry+exit anchored at the terminus keeps `eff_len` tightly focused on the
 /// terminal hit (even across large internal CM deletions) so QDB Pass-2 DP stays tiny & exact.
 pub fn terminal_hmm_hint(

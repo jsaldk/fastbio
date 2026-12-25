@@ -7,27 +7,36 @@ use std::process::{Child, Command, Stdio};
 
 use crate::gzip;
 
+const ENC_LUT: [u8; 256] = {
+    let mut t = [4u8; 256];
+    t[b'A' as usize] = 0;
+    t[b'a' as usize] = 0;
+    t[b'C' as usize] = 1;
+    t[b'c' as usize] = 1;
+    t[b'G' as usize] = 2;
+    t[b'g' as usize] = 2;
+    t[b'T' as usize] = 3;
+    t[b't' as usize] = 3;
+    t[b'U' as usize] = 3;
+    t[b'u' as usize] = 3;
+    t
+};
+
+const DEC_LUT: [u8; 5] = [b'A', b'C', b'G', b'T', b'N'];
+
 /// Encode ASCII DNA base to 0=A, 1=C, 2=G, 3=T, 4=N/other.
 #[inline]
 pub fn encode_base(b: u8) -> u8 {
-    match b {
-        b'A' | b'a' => 0,
-        b'C' | b'c' => 1,
-        b'G' | b'g' => 2,
-        b'T' | b't' | b'U' | b'u' => 3,
-        _ => 4,
-    }
+    ENC_LUT[b as usize]
 }
 
 /// Decode 0..=4 back to uppercase ASCII DNA base.
 #[inline]
 pub fn decode_base(b: u8) -> u8 {
-    match b {
-        0 => b'A',
-        1 => b'C',
-        2 => b'G',
-        3 => b'T',
-        _ => b'N',
+    if b < 5 {
+        DEC_LUT[b as usize]
+    } else {
+        b'N'
     }
 }
 
@@ -162,6 +171,9 @@ impl Drop for InputSource {
 /// Streaming FASTQ/FASTA reader supporting plain files, transparent built-in gzip, and `--readFilesCommand`.
 pub struct FastxReader {
     src: InputSource,
+    hdr_buf: Vec<u8>,
+    seq_buf: Vec<u8>,
+    qual_buf: Vec<u8>,
     line_buf: Vec<u8>,
     pending_header: Option<Vec<u8>>,
     name_sep: String,
@@ -244,6 +256,9 @@ impl FastxReader {
 
         Ok(Self {
             src,
+            hdr_buf: Vec::with_capacity(256),
+            seq_buf: Vec::with_capacity(512),
+            qual_buf: Vec::with_capacity(512),
             line_buf: Vec::with_capacity(512),
             pending_header: None,
             name_sep: name_sep.to_string(),
@@ -254,37 +269,38 @@ impl FastxReader {
     }
 
     pub fn next_record(&mut self) -> Result<Option<ReadRecord>, String> {
-        let header = if let Some(h) = self.pending_header.take() {
-            h
+        if let Some(h) = self.pending_header.take() {
+            self.hdr_buf = h;
         } else {
             loop {
                 let n = self
                     .src
-                    .read_line_bytes(&mut self.line_buf)
+                    .read_line_bytes(&mut self.hdr_buf)
                     .map_err(|e| format!("read I/O error: {e}"))?;
                 if n == 0 {
                     return Ok(None);
                 }
-                if !self.line_buf.is_empty() {
-                    break self.line_buf.clone();
+                if !self.hdr_buf.is_empty() {
+                    break;
                 }
             }
-        };
+        }
 
-        if header[0] == b'@' {
+        if self.hdr_buf[0] == b'@' {
             // FASTQ
-            let raw_name = std::str::from_utf8(&header[1..])
-                .map_err(|_| "non-UTF8 FASTQ read name".to_string())?;
-            let name = clean_read_name(raw_name, &self.name_sep);
+            let name = {
+                let raw_name = std::str::from_utf8(&self.hdr_buf[1..])
+                    .map_err(|_| "non-UTF8 FASTQ read name".to_string())?;
+                clean_read_name(raw_name, &self.name_sep)
+            };
 
             let n_seq = self
                 .src
-                .read_line_bytes(&mut self.line_buf)
+                .read_line_bytes(&mut self.seq_buf)
                 .map_err(|e| format!("FASTQ seq I/O error: {e}"))?;
             if n_seq == 0 {
                 return Err(format!("truncated FASTQ record for '{name}'"));
             }
-            let seq_raw = self.line_buf.clone();
 
             let n_plus = self
                 .src
@@ -296,20 +312,21 @@ impl FastxReader {
 
             let n_qual = self
                 .src
-                .read_line_bytes(&mut self.line_buf)
+                .read_line_bytes(&mut self.qual_buf)
                 .map_err(|e| format!("FASTQ qual I/O error: {e}"))?;
             if n_qual == 0 {
                 return Err(format!("truncated FASTQ qual line for '{name}'"));
             }
-            let qual_raw = self.line_buf.clone();
 
-            Ok(Some(self.finalize_record(name, seq_raw, qual_raw)))
-        } else if header[0] == b'>' {
+            Ok(Some(self.finalize_record_from_bufs(name, true)))
+        } else if self.hdr_buf[0] == b'>' {
             // FASTA
-            let raw_name = std::str::from_utf8(&header[1..])
-                .map_err(|_| "non-UTF8 FASTA read name".to_string())?;
-            let name = clean_read_name(raw_name, &self.name_sep);
-            let mut seq_raw = Vec::with_capacity(256);
+            let name = {
+                let raw_name = std::str::from_utf8(&self.hdr_buf[1..])
+                    .map_err(|_| "non-UTF8 FASTA read name".to_string())?;
+                clean_read_name(raw_name, &self.name_sep)
+            };
+            self.seq_buf.clear();
             loop {
                 let n = self
                     .src
@@ -325,23 +342,22 @@ impl FastxReader {
                     self.pending_header = Some(self.line_buf.clone());
                     break;
                 }
-                seq_raw.extend_from_slice(&self.line_buf);
+                self.seq_buf.extend_from_slice(&self.line_buf);
             }
-            let qual_raw = vec![b'*'; 0];
-            Ok(Some(self.finalize_record(name, seq_raw, qual_raw)))
+            Ok(Some(self.finalize_record_from_bufs(name, false)))
         } else {
             Err(format!(
                 "invalid FASTQ/FASTA header byte 0x{:02x} (expected '@' or '>')",
-                header[0]
+                self.hdr_buf[0]
             ))
         }
     }
 
-    fn finalize_record(&self, name: String, seq_raw: Vec<u8>, qual_raw: Vec<u8>) -> ReadRecord {
-        let len = seq_raw.len();
+    fn finalize_record_from_bufs(&self, name: String, has_qual: bool) -> ReadRecord {
+        let len = self.seq_buf.len();
         let start = self.clip5p.min(len);
         let end = len.saturating_sub(self.clip3p).max(start);
-        let slice = &seq_raw[start..end];
+        let slice = &self.seq_buf[start..end];
         let mut seq_ascii = Vec::with_capacity(slice.len());
         let mut seq_enc = Vec::with_capacity(slice.len());
         for &b in slice {
@@ -349,8 +365,8 @@ impl FastxReader {
             seq_enc.push(enc);
             seq_ascii.push(decode_base(enc));
         }
-        let qual = if qual_raw.len() == len {
-            let mut q = qual_raw[start..end].to_vec();
+        let qual = if has_qual && self.qual_buf.len() == len {
+            let mut q = self.qual_buf[start..end].to_vec();
             if self.qs_add != 0 {
                 for qb in &mut q {
                     let v = (*qb as i32 + self.qs_add).clamp(33, 126);

@@ -16,10 +16,10 @@ fn make_synthetic_hmm(m: usize) -> Plan7Hmm {
     let mut t = vec![[0.95, 0.025, 0.025, 0.7, 0.3, 0.7, 0.3]; m + 1];
     t[0] = [0.97, 0.015, 0.015, 0.7, 0.3, 1.0, 0.0];
     t[m] = [0.97, 0.03, 0.0, 0.7, 0.3, 1.0, 0.0];
-    for k in 1..=m {
+    for (k, row) in mat.iter_mut().enumerate().skip(1) {
         let dom = (k - 1) % 4;
-        for a in 0..4 {
-            mat[k][a] = if a == dom { 0.85 } else { 0.05 };
+        for (a, val) in row.iter_mut().enumerate() {
+            *val = if a == dom { 0.85 } else { 0.05 };
         }
     }
     Plan7Hmm {
@@ -132,7 +132,7 @@ fn test_p7_forward_backward_viterbi_simd_vs_scalar() {
     let hmm = make_synthetic_hmm(72);
     let null = [0.25; 4];
 
-    let mut seq = vec![0u8; 140];
+    let mut seq = [0u8; 140];
     for (i, b) in seq.iter_mut().enumerate() {
         *b = ((i * 5 + 1) % 4) as u8;
     }

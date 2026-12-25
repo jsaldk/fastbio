@@ -9,7 +9,7 @@
 
 ## Overview
 
-`star-fast` v0.1.0 is a clean-room, zero-dependency pure-Rust (`std`-only) + C11 AVX-512/AVX2/scalar SIMD + optional runtime-loaded (`dlopen`) dual CUDA 13 / CUDA 12 drop-in acceleration of **STAR 2.7.1a**.
+`star-fast` v0.2.0 is a clean-room, zero-dependency pure-Rust (`std`-only) + C11 AVX-512/AVX2/scalar SIMD + optional runtime-loaded (`dlopen`) dual CUDA 13 / CUDA 12 drop-in acceleration of **STAR 2.7.1a**.
 
 - **Pure CPU by default (`--device cpu`, `0 MiB` VRAM):** Never calls `dlopen` on any CUDA or NVIDIA library unless GPU execution is explicitly requested via `--device gpu`, `--gpu 1`, or `--device auto`.
 - **Zero external runtime dependencies:** The `star-fast` binary links only `libc.so.6`, `libm.so.6`, and `libgcc_s.so.1` (includes built-in pure-Rust RFC 1952/1951 GZIP decompression and native BGZF BAM writer). Optional CUDA shared libraries (`libstar_fast_cuda.so` and `libstar_fast_cuda_cu12.so`) link only `libc.so.6`.

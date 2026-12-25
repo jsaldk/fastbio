@@ -59,6 +59,8 @@ fn read_text_maybe_gz(path: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("non-UTF8 text in '{}'", path.display()))
 }
 
+type ExonIntervalMap = HashMap<String, (u32, u8, Vec<(u32, u32)>)>;
+
 pub fn parse_gtf_annotations(
     gtf_path: &Path,
     chr_to_idx: &HashMap<String, u32>,
@@ -69,10 +71,10 @@ pub fn parse_gtf_annotations(
     let text = read_text_maybe_gz(gtf_path)?;
 
     // transcript_id -> (chr_idx, strand, Vec<(start0, end0)>)
-    let mut tx_exons: HashMap<String, (u32, u8, Vec<(u32, u32)>)> = HashMap::new();
+    let mut tx_exons: ExonIntervalMap = HashMap::new();
     // Preserve gene appearance order matching STAR's ReadsPerGene.out.tab!
     let mut gene_order: Vec<String> = Vec::new();
-    let mut gene_map: HashMap<String, (u32, u8, Vec<(u32, u32)>)> = HashMap::new();
+    let mut gene_map: ExonIntervalMap = HashMap::new();
 
     for line in text.lines() {
         if line.is_empty() || line.starts_with('#') {

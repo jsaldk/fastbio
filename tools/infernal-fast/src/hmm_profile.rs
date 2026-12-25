@@ -21,12 +21,12 @@ impl SsvProfile {
     pub fn build(hmm: &Plan7Hmm, null: [f32; 4], device: ComputeDevice) -> Self {
         let m = hmm.m;
         let width = device.ssv_width();
-        let q_vecs = (m + width - 1) / width;
+        let q_vecs = m.div_ceil(width);
         let scale_bits = 3.0f32; // 1/3 bit resolution, matches HMMER3 u8 scaling
 
         let mut emit_bits = vec![[0.0f32; 5]; m];
         let mut max_emit_bits = 0.0f32;
-        for k in 0..m {
+        for (k, row) in emit_bits.iter_mut().enumerate() {
             let mut n_avg = 0.0f32;
             for a in 0..4 {
                 let p = hmm.mat[k + 1][a];
@@ -35,13 +35,13 @@ impl SsvProfile {
                 } else {
                     -20.0
                 };
-                emit_bits[k][a] = sc;
+                row[a] = sc;
                 if sc > max_emit_bits {
                     max_emit_bits = sc;
                 }
                 n_avg += null[a] * sc.max(-20.0);
             }
-            emit_bits[k][4] = n_avg;
+            row[4] = n_avg;
         }
 
         let bias_b = (max_emit_bits * scale_bits).ceil().clamp(1.0, 40.0) as u8;
@@ -50,7 +50,7 @@ impl SsvProfile {
         let stride = q_vecs * width;
         let mut rbv = vec![255u8; 5 * stride];
 
-        for sym in 0..5 {
+        for (sym, _) in (0..5).enumerate() {
             let base = sym * stride;
             for q in 0..q_vecs {
                 for lane in 0..width {
@@ -125,7 +125,7 @@ impl P7F32Profile {
     pub fn build(hmm: &Plan7Hmm, null: [f32; 4], device: ComputeDevice, glocal: bool) -> Self {
         let m = hmm.m;
         let width = device.f32_width();
-        let q_vecs = (m + width - 1) / width;
+        let q_vecs = m.div_ceil(width);
         let stride = q_vecs * width;
 
         let mut tp_mm = vec![0.0f32; stride];
@@ -160,16 +160,14 @@ impl P7F32Profile {
             let norm = (p_m1 + p_d1).max(1e-30);
             bm_prob[0] = p_m1 / norm;
             let mut d_chain = p_d1 / norm;
-            for k in 1..m {
+            for (k, bmp) in bm_prob.iter_mut().enumerate().skip(1) {
                 // D_k -> M_{k+1} is hmm.t[k][5], D_k -> D_{k+1} is hmm.t[k][6]
-                bm_prob[k] = d_chain * hmm.t[k][5];
+                *bmp = d_chain * hmm.t[k][5];
                 d_chain *= hmm.t[k][6];
             }
         } else {
             let p_local = 2.0 / ((m as f32) * ((m + 1) as f32));
-            for k in 0..m {
-                bm_prob[k] = p_local;
-            }
+            bm_prob.fill(p_local);
         }
 
         // Fill striped arrays: state k (0-based -> HMM state k+1) lives at (q = k % q_vecs, lane = k / q_vecs)
@@ -334,7 +332,7 @@ impl P7I16Profile {
     pub fn build(hmm: &Plan7Hmm, null: [f32; 4], device: ComputeDevice) -> Self {
         let m = hmm.m;
         let width = device.i16_width();
-        let q_vecs = (m + width - 1) / width;
+        let q_vecs = m.div_ceil(width);
         let stride = q_vecs * width;
         let scale_nats = 250.0f32;
         const NEG_I16: i16 = -32000;

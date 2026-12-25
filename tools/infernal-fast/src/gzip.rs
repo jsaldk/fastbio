@@ -285,15 +285,11 @@ pub fn decompress_gzip<R: Read>(reader: R) -> io::Result<Vec<u8>> {
                                 }
                                 17 => {
                                     let rep = br.read_bits(3)? as usize + 3;
-                                    for _ in 0..rep {
-                                        lens.push(0);
-                                    }
+                                    lens.extend(std::iter::repeat_n(0, rep));
                                 }
                                 18 => {
                                     let rep = br.read_bits(7)? as usize + 11;
-                                    for _ in 0..rep {
-                                        lens.push(0);
-                                    }
+                                    lens.extend(std::iter::repeat_n(0, rep));
                                 }
                                 _ => {
                                     return Err(io::Error::new(

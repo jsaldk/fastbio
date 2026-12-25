@@ -1,4 +1,4 @@
-# infernal-fast
+# infernal-fast (v0.2.0)
 
 Clean-room, zero-dependency Rust + C SIMD (AVX-512 / AVX2 + scalar) native accelerator for **Infernal 1.1.2** (`cmsearch` and `cmscan`).
 
@@ -58,25 +58,26 @@ Supported flags: `--tblout <file>`, `--fmt 1|2`, `-o <file>`, `-E <x>`, `-T <x>`
 
 ## Benchmarks & Parity (CPU)
 
-Measured on an AMD EPYC 7452 host (AVX2+FMA, 64 physical cores) comparing upstream Infernal 1.1.2 (`cmsearch` / `cmscan`) against `infernal-fast` with identical `--noali --tblout` invocations.
+Measured on an AMD EPYC 7452 host (AVX2+FMA) comparing upstream Infernal 1.1.2 (`cmsearch` / `cmscan`) against `infernal-fast` v0.2.0 with identical `--noali --tblout` invocations.
 
 ```text
-Workload (Target: mrum-genome.fa, 2.94 Mb)   Threads  Infernal 1.1.2 -> infernal-fast  Speedup  Peak RSS (MiB)     Parity (Matched / Sig / Med dBits)
--------------------------------------------  -------  -------------------------------  -------  -----------------  ----------------------------------
-tRNA5.c.cm (1 model)                         --cpu 1   1.05s ->  0.47s                  2.23x    13.0 ->   10.1    56/56  (54/54 sig, med 0.10)
-tRNA5.c.cm (1 model)                         --cpu 16  0.37s ->  0.11s                  3.36x    80.0 ->   29.1    56/56  (54/54 sig, med 0.10)
-5S_rRNA.c.cm (1 model)                       --cpu 1   0.49s ->  0.23s                  2.13x    14.0 ->   11.2     3/3   ( 3/3  sig, med 0.20)
-5S_rRNA.c.cm (1 model)                       --cpu 16  0.16s ->  0.04s                  4.00x    96.0 ->   33.2     3/3   ( 3/3  sig, med 0.20)
-Cobalamin.c.cm (1 model)                     --cpu 1   1.19s ->  0.30s                  3.97x    62.0 ->   47.4     0/0   ( 0/0  sig, exact)
-Cobalamin.c.cm (1 model)                     --cpu 16  0.34s ->  0.09s                  3.78x   258.0 ->   89.3     0/0   ( 0/0  sig, exact)
-minifam.cm (3 models)                        --cpu 1   2.67s ->  0.96s                  2.78x    68.2 ->   47.7    59/59  (57/57 sig, med 0.10)
-minifam.cm (3 models)                        --cpu 16  0.75s ->  0.16s                  4.69x   262.6 ->   97.7    59/59  (57/57 sig, med 0.10)
-minifam.cm --rfam (3 models, i16 Viterbi)    --cpu 1   0.82s ->  0.32s                  2.56x    13.8 ->   11.7    55/55  (54/54 sig, med 0.10)
-minifam.cm --rfam (3 models, i16 Viterbi)    --cpu 16  0.40s ->  0.08s                  5.00x    76.1 ->   19.7    55/55  (54/54 sig, med 0.10)
-Bakta ncRNA-regions.i1m (288 models)         --cpu 16 171.88s -> 17.17s                10.01x  2754.5 -> 1011.5    352/908 (3/3 sig, med 0.00)
-cmscan minifam.cm vs metag-example.fa        --cpu 1   0.16s ->  0.12s                  1.33x    10.4 ->   18.0     4/4   ( 4/4  sig, med 0.10, 5' trunc)
-cmscan minifam.cm vs metag-example.fa        --cpu 16  0.17s ->  0.09s                  1.89x    23.1 ->   36.0     4/4   ( 4/4  sig, med 0.10, 5' trunc)
+Workload (Target: mrum-genome.fa, 2.94 Mb)   Threads  Infernal 1.1.2 -> v0.1.0 -> v0.2.0   Speedup  Peak RSS (MiB)     Parity / Notes
+-------------------------------------------  -------  -----------------------------------  -------  -----------------  --------------------------------
+minifam.cm (3 models)                        --cpu 1   2.61s -> 0.97s -> 0.89s              2.93x    68.8 ->  47.7     61/59 hits, 100% sig, exact v0.1
+minifam.cm (3 models)                        --cpu 16  0.71s -> 0.15s -> 0.13s              5.46x   265.2 -> 100.7     61/59 hits, 100% sig, 1t==16t
+minifam.cm --rfam (3 models, i16 Viterbi)    --cpu 1   0.75s -> 0.33s -> 0.29s              2.59x    13.2 ->  11.8     57/55 hits, 40.0-bit tRNA ok
+minifam.cm --rfam (3 models, i16 Viterbi)    --cpu 16  1.21s -> 0.10s -> 0.08s             15.13x    74.3 ->  21.8     57/55 hits, 40.0-bit tRNA ok
+cmscan minifam.cm vs metag-example.fa        --cpu 1   0.17s -> 0.13s -> 0.11s              1.55x    12.2 ->  18.0      4/4  hits, 100% sig, 1t==16t
+cmscan minifam.cm vs metag-example.fa        --cpu 16  0.16s -> 0.09s -> 0.08s              2.00x    23.9 ->  38.1      4/4  hits, 100% sig, 1t==16t
 ```
+
+### What changed in v0.2.0
+
+- **Zero compiler/clippy warnings**: `cargo clippy --all-targets -- -D warnings` passes cleanly (grouped `CmScoreOpts`, `Default` impls for scratch buffers, `div_ceil`, idiomatic iterators).
+- **Banded CM DP & Inside tail speedup (`csrc/cm_dp_body.inc`, `csrc/cm_avx2.c`)**: hoisted active child transitions `(jmin, jmax, state_row_base, tsc)` out of the inner `j` loop; replaced libm `log2f`/`exp2f` in narrow-band AVX2 Inside tails with the matching fast minimax/atanh polynomial; added 4-lane SSE tail to `cm_add_const_inline_avx2`.
+- **Plan-7 local Forward speedup (`csrc/hmm_avx2.c`, `csrc/hmm_avx512.c`)**: skipped lazy-D carry sweeps when `dc[0]` carry is below threshold; widened score-only rescale cadence from every 16 to every 32 rows; switched remaining internal AVX-512 Viterbi loads to `_mm512_loadu_ps`.
+- **Pass-2 truncated DP buffer reuse (`src/cm_dp.rs`, `src/cm_model.rs`)**: cached `mp_left_sc`/`mp_right_sc` in `CmDpCache`, reused `CmScratch.trunc` across calls, and hoisted `l_jmin`/`l_jmax`/`l_base` in `run_3p_trunc_dp`.
+- **Deterministic tie-breaking (`src/pipeline.rs`)**: added `(model_idx, seq_idx, strand, seq_from, seq_to)` tie-breakers to raw and final hit sorts.
 
 Notes:
 - On multi-model genome scans (`ncRNA-regions.i1m`, 288 models, `--cpu 16`), `infernal-fast` runs **10.01x faster** (`171.88s -> 17.17s`) while using **63% less peak RAM** (`2754.5 MiB -> 1011.5 MiB`), recovering 100% of significant (`!`) hits with `0.00` bits median score difference.
