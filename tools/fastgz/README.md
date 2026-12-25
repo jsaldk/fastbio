@@ -106,6 +106,44 @@ Under shared-host load, 50 MiB BGZF decompression is small enough that `-p 1` ma
 - **Format detection & indexing:** `htsfile` identifies `fastgz --bgzf` output as BGZF-compressed data; `tabix -p vcf` indexes a `fastgz --bgzf` VCF and returns exact region hits (`chr1:500-700`, 3/3 records); `bcftools-fast view -H` reads all 99/99 records.
 - **Fail-closed error handling:** both `-t` and `-dc` exit non-zero (`1`) on truncated BGZF, bad-CRC BGZF, truncated multi-member gzip, and bad-CRC multi-member gzip inputs.
 
+## Compression-Level Sweep & Multi-Chromosome `tabix` Parity
+
+Measured on a 128-core Linux x86_64 host (local NVMe scratch, 50.00 MiB synthetic Illumina-like FASTQ, 1 cold + 2 warm runs, `/usr/bin/time` max RSS; throughput uses best warm time relative to uncompressed 50.00 MiB). `htslib 1.3.2` `bgzip` has no compression-level flag and always compresses at its fixed default (level 6). Bidirectional SHA-256 decompress parity checked with `fastgz -dc -p 16`, `gzip -dc`, and `bgzip -dc` (via stdin for `.bgzf` outputs because `bgzip 1.3.2` ignores non-`.gz` suffixes on positional arguments).
+
+### Level Sweep (`1`, `6`, `9`)
+
+```
+Tool                         Cold      Warm    MB/s     Size   Ratio    RSS   Parity
+gzip -1 (1t)               0.910s    1.122s    44.6   20.06M  0.401    1.0M  OK
+pigz -1 -p 16              0.059s    0.256s   194.9   20.08M  0.402    6.0M  OK
+fastgz -1 -p 16            0.059s    0.295s   169.3   27.41M  0.548   54.0M  OK
+fastgz -1 --bgzf -p 16     0.044s    0.299s   167.3   27.82M  0.556    6.0M  OK
+gzip -6 (1t)               3.437s    3.626s    13.8   13.87M  0.277    1.0M  OK
+pigz -6 -p 16              0.190s    0.353s   141.8   13.89M  0.278    6.0M  OK
+bgzip 1.3.2 -@ 16 (def=6)  0.519s    0.524s    95.4   14.77M  0.295   64.0M  OK
+fastgz -6 -p 16            0.082s    0.230s   217.1   13.86M  0.277   43.0M  OK
+fastgz -6 --bgzf -p 16     0.058s    0.220s   227.5   14.63M  0.293    6.0M  OK
+gzip -9 (1t)               5.029s    5.181s     9.7   13.69M  0.274    1.0M  OK
+pigz -9 -p 16              0.278s    0.435s   114.9   13.71M  0.274    6.0M  OK
+fastgz -9 -p 16            0.266s    0.478s   104.5   13.80M  0.276   42.0M  OK
+fastgz -9 --bgzf -p 16     0.176s    0.375s   133.5   14.71M  0.294    6.0M  OK
+```
+
+At default level 6 on the shared host, `fastgz -6 --bgzf -p 16` is 2.4x faster than `bgzip 1.3.2 -@ 16` (10.7x lower RSS, slightly smaller output: 14.63M vs 14.77M) and 1.6x faster than `pigz -6 -p 16`. At level 1, `zlib-rs` produces a larger stream than `gzip`/`pigz` (27.41M vs 20.06M), whereas levels 6 and 9 match `gzip`/`pigz` ratios within 0.002.
+
+### Multi-Chromosome `tabix` Random-Access Parity
+
+A sorted 5,000-record synthetic VCFv4.2 (`chr1`..`chr5`, 1,000 records each, positions `100..100000` step `100`) was compressed with `bgzip 1.3.2` and `fastgz -6 --bgzf -p 16`, checked with `htsfile` (detected as `VCF version 4.2 BGZF-compressed variant calling data`), verified byte-exact on full bidirectional decompress (`bgzip -dc` and `fastgz -dc -p 16`), and indexed with `tabix -p vcf`:
+
+```
+Region              bgzip 1.3.2              fastgz --bgzf            Parity
+chr1:100-1500       15 (3f241c27d557)        15 (3f241c27d557)        OK
+chr2:20000-25000    51 (e4120762afe8)        51 (e4120762afe8)        OK
+chr3:50000-50500     6 (53d03b501dce)         6 (53d03b501dce)        OK
+chr4:75000-80000    51 (5a4617ff81cd)        51 (5a4617ff81cd)        OK
+chr5:99000-100000   11 (52075de4ffcb)        11 (52075de4ffcb)        OK
+```
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
