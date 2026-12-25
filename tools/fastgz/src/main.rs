@@ -2,12 +2,11 @@ mod gzip;
 
 use std::env;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const MAX_AUTO_THREADS: usize = 24;
 
 struct Cli {
     decompress: bool,
@@ -18,7 +17,6 @@ struct Cli {
     bgzf: bool,
     level: u32,
     threads: usize,
-    auto_threads: bool,
     block_size: Option<usize>,
     files: Vec<String>,
 }
@@ -31,7 +29,7 @@ fn cgroup_cpu_limit() -> Option<usize> {
             if q != "max" {
                 if let (Ok(quota), Ok(period)) = (q.parse::<u64>(), p.parse::<u64>()) {
                     if quota > 0 && period > 0 {
-                        return Some(quota.div_ceil(period).max(1) as usize);
+                        return Some((quota / period).max(1) as usize);
                     }
                 }
             }
@@ -44,7 +42,7 @@ fn cgroup_cpu_limit() -> Option<usize> {
     ) {
         if let (Ok(quota), Ok(period)) = (qs.trim().parse::<i64>(), ps.trim().parse::<i64>()) {
             if quota > 0 && period > 0 {
-                return Some(((quota as u64).div_ceil(period as u64)).max(1) as usize);
+                return Some((quota / period).max(1) as usize);
             }
         }
     }
@@ -68,29 +66,26 @@ fn available_job_cpus() -> usize {
     cap.max(1)
 }
 
-fn default_threads() -> usize {
-    available_job_cpus().min(MAX_AUTO_THREADS)
+/// Zero selects automatic sizing. All other values can only lower the budget.
+fn thread_budget(requested: usize, available: usize) -> usize {
+    let cap = available.clamp(1, gzip::MAX_THREADS);
+    if requested == 0 {
+        cap
+    } else {
+        requested.min(cap)
+    }
 }
 
-/// Workload-aware auto thread sizing: small inputs stay 1t; larger inputs scale
-/// with independent block count, capped at min(24, job-available CPUs).
-/// Explicit manual `-p N` (auto_mode == false) is always honored as requested.
-fn effective_threads_for_size(
-    requested: usize,
-    auto_mode: bool,
-    input_len: u64,
-    block_size: usize,
-) -> usize {
-    if !auto_mode {
-        return requested.max(1);
-    }
-    let cap = default_threads();
-    if input_len <= 256 * 1024 {
+/// Scale automatic jobs by useful work, allowing room for the reader and writer.
+fn effective_threads_for_size(budget: usize, input_len: u64, block_size: usize) -> usize {
+    if input_len <= gzip::TINY_INPUT {
         return 1;
     }
-    let bs = block_size.max(1) as u64;
-    let blocks = input_len.div_ceil(bs).max(1) as usize;
-    blocks.clamp(1, cap)
+    let blocks = input_len.div_ceil(block_size.max(1) as u64);
+    if blocks <= 1 {
+        return 1;
+    }
+    blocks.saturating_add(2).min(budget as u64) as usize
 }
 
 fn print_help() {
@@ -105,7 +100,7 @@ Options:
   -c, --stdout             Write on standard output, keep original files
   -k, --keep               Keep (don't delete) input files
   -f, --force              Force overwrite of output file
-  -p, --threads N          Number of worker threads (default: auto / 0=auto)
+  -p, --threads N          Total thread limit including I/O (0=auto, max 24)
   -1..-9                   Compression level (default: 6)
       --fast               Compress faster (-1)
       --best               Compress better (-9)
@@ -146,8 +141,7 @@ fn parse_args() -> Result<Cli, String> {
         force: false,
         bgzf: false,
         level: 6,
-        threads: default_threads(),
-        auto_threads: true,
+        threads: 0,
         block_size: None,
         files: Vec::new(),
     };
@@ -193,8 +187,7 @@ fn parse_args() -> Result<Cli, String> {
                 let n: usize = v
                     .parse()
                     .map_err(|_| format!("invalid thread count '{v}'"))?;
-                cli.threads = if n == 0 { default_threads() } else { n };
-                cli.auto_threads = n == 0;
+                cli.threads = n;
             }
             "--block-size" => {
                 i += 1;
@@ -208,8 +201,7 @@ fn parse_args() -> Result<Cli, String> {
                 let n: usize = v
                     .parse()
                     .map_err(|_| format!("invalid thread count '{v}'"))?;
-                cli.threads = if n == 0 { default_threads() } else { n };
-                cli.auto_threads = n == 0;
+                cli.threads = n;
             }
             s if s.starts_with("--block-size=") => {
                 let v = &s["--block-size=".len()..];
@@ -256,8 +248,7 @@ fn parse_args() -> Result<Cli, String> {
                             let n: usize = v
                                 .parse()
                                 .map_err(|_| format!("invalid thread count '{v}'"))?;
-                            cli.threads = if n == 0 { default_threads() } else { n };
-                            cli.auto_threads = n == 0;
+                            cli.threads = n;
                             break;
                         }
                         'b' => {
@@ -301,55 +292,56 @@ fn output_path_for_decompress(input: &Path) -> Result<PathBuf, String> {
 }
 
 fn run_single_file(cli: &Cli, path_str: &str) -> io::Result<()> {
-    let comp_cfg = gzip::CompressConfig {
+    let budget = thread_budget(cli.threads, available_job_cpus());
+    let auto = cli.threads == 0;
+    let block_size = if cli.bgzf {
+        cli.block_size
+            .unwrap_or(gzip::BGZF_MAX_BLOCK_SIZE)
+            .clamp(1, gzip::BGZF_MAX_BLOCK_SIZE)
+    } else {
+        cli.block_size.unwrap_or(gzip::DEFAULT_BLOCK_SIZE).max(1024)
+    };
+    let mut comp_cfg = gzip::CompressConfig {
         level: cli.level,
-        threads: cli.threads,
-        block_size: cli.block_size.unwrap_or(if cli.bgzf {
-            gzip::BGZF_MAX_BLOCK_SIZE
-        } else {
-            gzip::DEFAULT_BLOCK_SIZE
-        }),
+        threads: budget,
+        block_size,
         bgzf: cli.bgzf,
     };
-    let dec_cfg = gzip::DecompressConfig {
-        threads: cli.threads,
-    };
+    let mut dec_cfg = gzip::DecompressConfig { threads: budget };
 
     if path_str == "-" {
-        let stdin = io::stdin();
+        let mut stdin = io::stdin();
         if cli.test {
-            return gzip::decompress_stream_auto(stdin, io::sink(), dec_cfg);
+            return gzip::decompress_pipe(stdin, io::sink(), dec_cfg, auto);
         }
         let stdout = io::stdout();
         let out = stdout.lock();
-        return if cli.decompress {
-            gzip::decompress_stream_auto(stdin, out, dec_cfg)
-        } else {
-            gzip::compress_stream(stdin, out, comp_cfg)
-        };
+        if cli.decompress {
+            return gzip::decompress_pipe(stdin, out, dec_cfg, auto);
+        }
+        if auto && budget > 3 {
+            // Probe at most 256 KiB + 1 and replay the bytes exactly once.
+            let mut prefix = Vec::new();
+            stdin.by_ref().take(gzip::TINY_INPUT + 1).read_to_end(&mut prefix)?;
+            if prefix.len() as u64 <= gzip::TINY_INPUT {
+                comp_cfg.threads = 1;
+            }
+            return gzip::compress_stream(io::Cursor::new(prefix).chain(stdin), out, comp_cfg);
+        }
+        return gzip::compress_stream(stdin, out, comp_cfg);
     }
 
     let in_path = Path::new(path_str);
     let mut in_file = File::open(in_path)?;
-    let eff_block_size = comp_cfg.block_size;
-    let file_len = in_file.metadata().map(|m| m.len()).unwrap_or(0);
-    let eff_threads = effective_threads_for_size(
-        cli.threads,
-        cli.auto_threads,
-        file_len,
+    let meta = in_file.metadata()?;
+    if auto && meta.is_file() {
+        let len = meta.len();
         if cli.decompress {
-            gzip::BGZF_MAX_BLOCK_SIZE
+            dec_cfg.threads = effective_threads_for_size(budget, len, gzip::BGZF_MAX_BLOCK_SIZE);
         } else {
-            eff_block_size
-        },
-    );
-    let comp_cfg = gzip::CompressConfig {
-        threads: eff_threads,
-        ..comp_cfg
-    };
-    let dec_cfg = gzip::DecompressConfig {
-        threads: eff_threads,
-    };
+            comp_cfg.threads = effective_threads_for_size(budget, len, block_size);
+        }
+    }
 
     if cli.test {
         return gzip::decompress_file(&mut in_file, io::sink(), dec_cfg);
@@ -430,18 +422,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mt24_budget_includes_manual_overrides() {
+        for available in [0, 1, 2, 4, 6, 16, 24, 128] {
+            for request in [0, 1, 2, 3, 4, 16, 24, 64, usize::MAX] {
+                let cap = available.clamp(1, 24);
+                let actual = thread_budget(request, available);
+                assert_eq!(actual, if request == 0 { cap } else { request.min(cap) });
+            }
+        }
+    }
+
+    #[test]
     fn mt24_auto_thread_sizing_bounds() {
-        // Tiny input stays single-threaded in auto mode.
-        assert_eq!(effective_threads_for_size(24, true, 0, 1 << 20), 1);
-        assert_eq!(effective_threads_for_size(24, true, 64 * 1024, 1 << 20), 1);
-        assert_eq!(effective_threads_for_size(24, true, 256 * 1024, 1 << 20), 1);
-        // Manual override is always honored.
-        assert_eq!(effective_threads_for_size(3, false, 100 << 20, 1 << 20), 3);
-        assert_eq!(effective_threads_for_size(1, false, 100 << 20, 1 << 20), 1);
-        // default_threads() never exceeds MAX_AUTO_THREADS (24).
-        assert!(default_threads() >= 1 && default_threads() <= MAX_AUTO_THREADS);
-        // Multi-GB auto never exceeds default_threads().
-        let eff = effective_threads_for_size(24, true, 4u64 << 30, 1 << 20);
-        assert!(eff >= 1 && eff <= default_threads());
+        for size in [0, 64 * 1024, 256 * 1024, 256 * 1024 + 1, 1 << 20] {
+            assert_eq!(effective_threads_for_size(24, size, 1 << 20), 1);
+        }
+        assert_eq!(effective_threads_for_size(24, 256 * 1024, 1024), 1);
+        assert_eq!(effective_threads_for_size(24, 2 << 20, 1 << 20), 4);
+        assert_eq!(effective_threads_for_size(6, 4u64 << 30, 1 << 20), 6);
+        assert_eq!(effective_threads_for_size(24, u64::MAX, 1), 24);
     }
 }
