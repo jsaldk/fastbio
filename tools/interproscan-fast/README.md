@@ -135,6 +135,47 @@ Parity checks:
 - Cache footprint: 10 entries (167,814 bytes).
 - Note: raw HMMER3 stage is slightly faster than stock on this 5.0 GB DB (`hmmer-fast` 52.9 s vs stock 54.5 s); warm-cache reruns skip the scan entirely (55,776 ms -> 8 ms, 6,972×). Gene3D remains marked `requires-postprocess` until `cath-resolve-hits` is wired in.
 
+## Additional Member DB Inventory & Tranche 4 Parity
+
+Read-only inventory of InterProScan `5.48-83.0` member databases and local binaries (excluding already-benchmarked Pfam `33.1`, TIGRFAM `15.0`, and Gene3D `4.2.0`):
+
+```text
+Member        Version    Format / Size                 Local Binary Status                 HMMER3 Runnable
+-----------------------------------------------------------------------------------------------------------
+SFLD          4          HMMER3/f, 50 MB (299 hmm)     sfld_postprocess present            yes (pressed .h3*)
+HAMAP         2020_05    HMMER3/f, 356 MB (2,346 hmm)  hamap.prf + profiles present        yes (pressed .h3*)
+PIRSF         3.10       HMMER3/f, 581 MB (3,283 hmm)  pirsf.pl + PIRSF.pm present         yes (pressed .h3*)
+SUPERFAMILY   1.75       HMMER3/b, 1.2 GB (15,438 hmm) superfamily/1.75 scripts present    yes (pressed .h3*)
+PANTHER       15.0       HMMER3, 28 GB                 panther_score.py present            yes (pressed .h3*)
+SMART         7.1        HMMER2.0, 70 MB (+37 MB bin)  hmmer2/2.3.2 present                no (HMMER2 format)
+CDD           3.18       RPS-BLAST DB, 1.8 GB          rpsblast + rpsbproc present         no (RPS-BLAST)
+PRINTS        42.0       kdat/pval, 118 MB             fingerPRINTScan present             no (PRINTS)
+ProSite       2019_11    prosite.dat, 46 MB            pfsearchV3/pfscanV3/ps_scan.pl      no (profiles)
+Phobius       1.01       data dir empty                bin dir empty (missing licensed)    no
+SignalP       4.1        no data dir                   bin dir empty (missing licensed)    no
+TMHMM         2.0c       data dir empty                bin dir empty (missing licensed)    no
+```
+
+`mobidb` `2.0` and `ncoils` `2.2.1` binaries are also present without separate `data/` directories; `FunFam` is not present in `5.48-83.0`.
+
+Parity, cold/warm scaling, and peak RSS were measured on 11 unique public InterProScan sample protein sequences (5,228 aa total: 6 from `test_proteins.fasta` and 5 from `test_all_appl.fasta`) using `interproscan-fast run --threads 4 --batch-size 500 --jobs 1` with `hmmer-fast 0.3.0` (`hmmer-fast-hmmsearch`) versus stock HMMER 3.3 `hmmsearch` (raw HMMER3 stage prior to member-specific postprocessing):
+
+```text
+Member (flags)             Cold (ms)  Cold RSS  Warm (ms)  Warm RSS  Speedup  Fast (ms/MB)   Stock (ms/MB)  Hits  Parity
+------------------------------------------------------------------------------------------------------------------------
+SFLD 4 (--cut_ga)                520   21.0 MB          4    2.0 MB     130x     528 / 22.0     346 / 10.0     1   1/1 exact
+HAMAP 2020_05 (--noali)        3,906   40.4 MB          5    1.0 MB     781x   3,981 / 38.3   3,163 / 23.6    84  84/84 exact
+PIRSF 3.10 (--noali)           6,418   70.2 MB          4    2.0 MB   1,605x   6,326 / 70.2   4,576 / 41.1    61  61/61 exact
+```
+
+Parity details (all 3 member DBs):
+
+- Cold vs warm `interproscan-fast` TSV output: exact byte-for-byte match (SFLD: 242 bytes / 2 lines; HAMAP: 12,450 bytes / 85 lines; PIRSF: 8,905 bytes / 62 lines).
+- `interproscan-fast` TSV vs direct `hmmer-fast` `--domtblout`: exact match on all hits `(seq_id, signature, env_from, env_to, dom_score, i-Evalue)`.
+- `hmmer-fast 0.3.0` vs stock HMMER 3.3 `--domtblout`: `only_fast=0`, `only_stock=0`, `max_score_diff=0.000`, `max_ali_diff=0`, `max_eval_ratio=1.0000`.
+- Cache footprint (11 entries each): SFLD 1,947 bytes; HAMAP 6,303 bytes; PIRSF 5,223 bytes.
+- Verification: `cargo clippy --all-targets --offline -- -D warnings` passed (0 warnings) and `cargo test --release --offline` passed (11/11).
+
 ## Safety & Offline Guarantee
 
 - No HTTP clients, sockets, or remote lookup calls.
