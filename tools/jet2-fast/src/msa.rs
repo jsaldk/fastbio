@@ -88,14 +88,13 @@ pub fn read_msa(path: &Path, max_homologs: usize) -> Result<Msa, String> {
         .map_err(|e| format!("failed to open MSA {}: {}", path.display(), e))?;
     let mut reader = BufReader::with_capacity(1 << 20, file);
 
-    let mut line = String::with_capacity(512);
+    let mut line_buf: Vec<u8> = Vec::with_capacity(512);
     let mut cur_name = String::new();
     let mut cur_seq: Vec<u8> = Vec::with_capacity(512);
     let mut in_record = false;
     let mut record_count = 0usize;
     let max_records = max_homologs.saturating_add(1);
 
-    let mut raw_query: Vec<u8> = Vec::new();
     let mut query: Vec<u8> = Vec::new();
     let mut aln_len = 0usize;
     let mut is_a2m_strip = false;
@@ -112,7 +111,6 @@ pub fn read_msa(path: &Path, max_homologs: usize) -> Result<Msa, String> {
             // Query record: detect whether lowercase / '.' stripping is needed.
             let has_lower_or_dot = raw.iter().any(|&b| b.is_ascii_lowercase() || b == b'.');
             is_a2m_strip = has_lower_or_dot;
-            raw_query.extend_from_slice(raw);
             if is_a2m_strip {
                 query = raw
                     .iter()
@@ -179,18 +177,26 @@ pub fn read_msa(path: &Path, max_homologs: usize) -> Result<Msa, String> {
     };
 
     loop {
-        line.clear();
+        line_buf.clear();
         let n = reader
-            .read_line(&mut line)
+            .read_until(b'\n', &mut line_buf)
             .map_err(|e| format!("I/O error reading {}: {}", path.display(), e))?;
         if n == 0 {
             break;
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        let mut s = 0usize;
+        let mut e = line_buf.len();
+        while s < e && line_buf[s].is_ascii_whitespace() {
+            s += 1;
+        }
+        while e > s && line_buf[e - 1].is_ascii_whitespace() {
+            e -= 1;
+        }
+        if s == e {
             continue;
         }
-        if trimmed.starts_with('>') {
+        let trimmed = &line_buf[s..e];
+        if trimmed[0] == b'>' {
             if in_record {
                 flush_record(record_count, &cur_name, &mut cur_seq)?;
                 if record_count >= max_records {
@@ -203,14 +209,20 @@ pub fn read_msa(path: &Path, max_homologs: usize) -> Result<Msa, String> {
                 in_record = false;
                 break;
             }
-            cur_name = extract_name(trimmed);
+            let hdr = std::str::from_utf8(trimmed)
+                .map_err(|err| format!("invalid UTF-8 header in {}: {}", path.display(), err))?;
+            cur_name = extract_name(hdr);
             cur_seq.clear();
             in_record = true;
         } else if in_record {
-            for &b in trimmed.as_bytes() {
-                if !b.is_ascii_whitespace() {
-                    cur_seq.push(b);
+            if trimmed.iter().any(|b| b.is_ascii_whitespace()) {
+                for &b in trimmed {
+                    if !b.is_ascii_whitespace() {
+                        cur_seq.push(b);
+                    }
                 }
+            } else {
+                cur_seq.extend_from_slice(trimmed);
             }
         } else {
             return Err(format!("bad FASTA format in {}: data before '>' header", path.display()));
@@ -272,7 +284,8 @@ pub fn filter_and_bin(msa: &Msa, min_id: u8, max_id: u8) -> [Vec<usize>; 4] {
 
     // Step 2: duplicate name deduplication (highest identity wins; on tie keep later?
     // Match Blast.java: if seqI.identity > seqJ.identity drop J, else drop I).
-    let mut best_by_name: HashMap<&str, usize> = HashMap::with_capacity(unique_idxs.len());
+    let mut best_by_name: HashMap<&str, usize, FxBuildHasher> =
+        HashMap::with_capacity_and_hasher(unique_idxs.len(), FxBuildHasher::default());
     let mut alive: Vec<bool> = vec![true; unique_idxs.len()];
     for (pos, &idx) in unique_idxs.iter().enumerate() {
         let name = msa.names[idx].as_str();

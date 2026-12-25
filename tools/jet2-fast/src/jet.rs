@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::matrices::{MATRICES, RESIDUE_CODE3, RESIDUE_PC, RESIDUE_PC_MAX};
 use crate::msa::Msa;
@@ -112,8 +113,8 @@ fn calc_partition_numbers(pool_sizes: [usize; 4], num_ali: usize, factor: f64) -
 
     let base = num_ali / 4;
     let mut nbs = [base; 4];
-    for i in 0..(num_ali - base * 4) {
-        nbs[i] += 1;
+    for nb in nbs.iter_mut().take(num_ali - base * 4) {
+        *nb += 1;
     }
 
     let mut nb: isize = -1;
@@ -155,10 +156,10 @@ fn calc_partition_numbers(pool_sizes: [usize; 4], num_ali: usize, factor: f64) -
             let dest = nb as usize;
             nbs[pk] = nbs[pk].saturating_sub(1);
             nbs[dest] += 1;
-            if ((nbs[pk] as f64 * factor) as usize) > pool_sizes[pk] {
-                if !find_next(&mut nb, k, &nbs) {
-                    stop = true;
-                }
+            if ((nbs[pk] as f64 * factor) as usize) > pool_sizes[pk]
+                && !find_next(&mut nb, k, &nbs)
+            {
+                stop = true;
             }
         }
         if stop {
@@ -190,8 +191,8 @@ fn select_partition(pool_sizes: [usize; 4], num_ali: usize) -> [usize; 4] {
 
 fn sample<'a>(
     msa: &'a Msa,
-    bins: &[Vec<usize>; 4],
     local: &mut [Vec<usize>; 4],
+    swaps: &mut Vec<(usize, usize)>,
     part: [usize; 4],
     mut rng: Rng,
     rows: &mut Vec<&'a [u8]>,
@@ -199,14 +200,24 @@ fn sample<'a>(
     rows.clear();
     rows.push(&msa.query);
     for b in 0..4 {
-        if part[b] == 0 {
+        let take = part[b];
+        if take == 0 {
             continue;
         }
-        // Restore the original order before each independent draw.
-        local[b].copy_from_slice(&bins[b]);
-        rng.partial_shuffle(&mut local[b], part[b]);
-        for &idx in &local[b][..part[b]] {
+        // Sparse undo-log Fisher-Yates: O(take) instead of copying the entire bin.
+        let slice = &mut local[b];
+        let n = slice.len();
+        swaps.clear();
+        for i in 0..take.min(n) {
+            let j = i + rng.next_usize(n - i);
+            slice.swap(i, j);
+            swaps.push((i, j));
+        }
+        for &idx in &slice[..take] {
             rows.push(msa.homolog(idx));
+        }
+        for &(i, j) in swaps.iter().rev() {
+            slice.swap(i, j);
         }
     }
 }
@@ -244,13 +255,7 @@ fn run_jet_impl<const CUDA: bool>(
         ));
     }
 
-    let mut num_ali = (total_filtered as f64).sqrt().floor() as usize;
-    if num_ali < 10 {
-        num_ali = 10;
-    }
-    if num_ali > 50 {
-        num_ali = 50;
-    }
+    let mut num_ali = ((total_filtered as f64).sqrt().floor() as usize).clamp(10, 50);
     let mut num_multi = num_ali;
     if total_filtered < (num_ali as f64 * 1.2) as usize {
         if total_filtered >= 10 {
@@ -281,13 +286,14 @@ fn run_jet_impl<const CUDA: bool>(
     #[cfg(feature = "cuda")]
     let batch = if CUDA {
         let mut packed = crate::cuda::Batch::new(n_tasks, max_sample_seqs, msa.aln_len)?;
-        let mut local = std::array::from_fn(|b| {
-            if selected_partition[b] > 0 { vec![0; bins[b].len()] } else { Vec::new() }
+        let mut local: [Vec<usize>; 4] = std::array::from_fn(|b| {
+            if selected_partition[b] > 0 { bins[b].clone() } else { Vec::new() }
         });
+        let mut swaps = Vec::with_capacity(max_sample_seqs);
         let mut rows = Vec::with_capacity(max_sample_seqs);
         for id in 0..n_tasks {
             let rng = Rng::for_tree(cfg.seed, id / num_multi, id % num_multi);
-            sample(msa, &bins, &mut local, selected_partition, rng, &mut rows);
+            sample(msa, &mut local, &mut swaps, selected_partition, rng, &mut rows);
             for row in &rows {
                 packed.rows.extend_from_slice(row);
             }
@@ -305,32 +311,36 @@ fn run_jet_impl<const CUDA: bool>(
     let batch = batch.as_ref();
 
     // Score every (iter, tree) task independently with its own RNG for strict determinism.
-    // Store result per task index `iter * num_multi + tree` so reduction order is fixed.
+    // Atomic work-stealing balances uneven tasks; results are placed by exact `task_id`
+    // so reduction order is strictly fixed.
     let mut task_depths: Vec<Option<Vec<f64>>> = vec![None; n_tasks];
-    let chunk_size = (n_tasks + n_threads - 1) / n_threads;
+    let next_task = AtomicUsize::new(0);
 
-    std::thread::scope(|scope| {
+    let worker_results: Vec<Vec<(usize, Vec<f64>)>> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(n_threads);
-        for (tid, out_chunk) in task_depths.chunks_mut(chunk_size).enumerate() {
-            let start_task = tid * chunk_size;
+        for _ in 0..n_threads {
             let bins_ref = &bins;
             let part = selected_partition;
             let cfg_ref = cfg;
+            let next_ref = &next_task;
             handles.push(scope.spawn(move || {
                 let mut scratch = TreeScratch::new(max_sample_seqs, msa.aln_len, &msa.query_cols);
-                // Packed CUDA rows have already been sampled. Only CPU workers
-                // need scratch space for the nonempty partitions they draw.
                 let mut local_bins: [Vec<usize>; 4] = std::array::from_fn(|b| {
                     if batch.is_none() && part[b] > 0 {
-                        vec![0; bins_ref[b].len()]
+                        bins_ref[b].clone()
                     } else {
                         Vec::new()
                     }
                 });
+                let mut swaps: Vec<(usize, usize)> = Vec::with_capacity(max_sample_seqs);
                 let mut sample_refs: Vec<&[u8]> = Vec::with_capacity(max_sample_seqs);
+                let mut done: Vec<(usize, Vec<f64>)> = Vec::new();
 
-                for (local_i, slot) in out_chunk.iter_mut().enumerate() {
-                    let task_id = start_task + local_i;
+                loop {
+                    let task_id = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if task_id >= n_tasks {
+                        break;
+                    }
                     let first_pairs = if let Some(batch) = batch {
                         sample_refs.clear();
                         let (rows, scores) = batch.tree(task_id);
@@ -338,7 +348,7 @@ fn run_jet_impl<const CUDA: bool>(
                         Some(scores)
                     } else {
                         let rng = Rng::for_tree(cfg_ref.seed, task_id / num_multi, task_id % num_multi);
-                        sample(msa, bins_ref, &mut local_bins, part, rng, &mut sample_refs);
+                        sample(msa, &mut local_bins, &mut swaps, part, rng, &mut sample_refs);
                         None
                     };
 
@@ -358,15 +368,19 @@ fn run_jet_impl<const CUDA: bool>(
                         }
                     }
                     if ok {
-                        *slot = Some(depth);
+                        done.push((task_id, depth));
                     }
                 }
+                done
             }));
         }
-        for h in handles {
-            h.join().expect("worker thread panicked");
-        }
+        handles.into_iter().map(|h| h.join().expect("worker thread panicked")).collect()
     });
+    for list in worker_results {
+        for (task_id, depth) in list {
+            task_depths[task_id] = Some(depth);
+        }
+    }
 
     // Aggregate deterministically in exact tree order `0..num_multi`.
     let mut traces = Vec::with_capacity(n_iter);
@@ -529,8 +543,8 @@ pub fn write_jet_res(path: &Path, res: &JetResult, chain: &str) -> Result<(), St
     writeln!(w).map_err(|e| e.to_string())?;
 
     for r in 0..n_rows {
-        for c in 0..n_cols {
-            write!(w, "{:<width$}", cols[c][r], width = widths[c]).map_err(|e| e.to_string())?;
+        for (col, &width) in cols.iter().zip(&widths) {
+            write!(w, "{:<width$}", col[r], width = width).map_err(|e| e.to_string())?;
         }
         writeln!(w).map_err(|e| e.to_string())?;
     }

@@ -183,3 +183,52 @@ fn cli_parity_file_and_warm_repeat() {
         assert_eq!(actual, &value.to_bits().to_le_bytes());
     }
 }
+
+#[test]
+fn simd_pair_scoring_exact_parity_over_chunk_boundary() {
+    use jet2_fast::matrices::{BLOSUM62, GAP_IDX, GONNET};
+    use jet2_fast::simd::{score_pairs_batch_i32, transpose_seqs, MatI8, BATCH_STRIDE};
+
+    let m = 51usize;
+    let aln_len = 2055usize; // Crosses CHUNK=2000 flush boundary.
+    let mut seqs = Vec::with_capacity(m * aln_len);
+    let mut state = 0x1234_5678_9abc_def0_u64;
+    for _ in 0..(m * aln_len) {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let r = ((state >> 33) % 25) as u8; // Covers 0..=24 including GAP/EXT.
+        seqs.push(r);
+    }
+    let mut seqs_t = Vec::new();
+    transpose_seqs(&seqs, m, aln_len, &mut seqs_t);
+
+    for sm in [&BLOSUM62, &GONNET] {
+        let mat_i8 = MatI8::from_i32(&sm.scores_i32);
+        let mut got_sc = vec![0i32; m * BATCH_STRIDE];
+        let mut got_al = vec![0u32; m * BATCH_STRIDE];
+        score_pairs_batch_i32(
+            &seqs,
+            &seqs_t,
+            m,
+            aln_len,
+            (&sm.scores_i32, &mat_i8),
+            &mut got_sc,
+            &mut got_al,
+        );
+        for i in 0..m {
+            let si = &seqs[i * aln_len..(i + 1) * aln_len];
+            for j in (i + 1)..m {
+                let sj = &seqs[j * aln_len..(j + 1) * aln_len];
+                let mut ref_sc = 0i32;
+                let mut ref_al = 0u32;
+                for (&a, &b) in si.iter().zip(sj.iter()) {
+                    if a < GAP_IDX && b < GAP_IDX {
+                        ref_sc += sm.scores_i32[(a as usize) * 24 + (b as usize)];
+                        ref_al += 1;
+                    }
+                }
+                assert_eq!(got_sc[i * BATCH_STRIDE + j], ref_sc, "{} pair ({},{})", sm.name, i, j);
+                assert_eq!(got_al[i * BATCH_STRIDE + j], ref_al, "{} al ({},{})", sm.name, i, j);
+            }
+        }
+    }
+}

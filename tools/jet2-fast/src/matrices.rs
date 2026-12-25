@@ -21,38 +21,35 @@ pub const RESIDUE_PC: [f64; 25] = [
 
 pub const RESIDUE_PC_MAX: f64 = 2.21;
 
+/// Branchless lookup table mapping ASCII byte to internal residue index (0..25).
+const fn build_aa_lut() -> [u8; 256] {
+    let mut lut = [UNK_IDX; 256];
+    let pairs: &[(u8, u8)] = &[
+        (b'W', 0), (b'I', 1), (b'F', 2), (b'L', 3), (b'C', 4),
+        (b'M', 5), (b'V', 6), (b'Y', 7), (b'P', 8), (b'A', 9),
+        (b'T', 10), (b'H', 11), (b'G', 12), (b'S', 13), (b'Q', 14),
+        (b'N', 15), (b'E', 16), (b'D', 17), (b'K', 18), (b'R', 19),
+        (b'B', 20), (b'Z', 21), (b'X', 22), (b'-', GAP_IDX), (b'.', EXT_IDX),
+    ];
+    let mut i = 0;
+    while i < pairs.len() {
+        let (ch, idx) = pairs[i];
+        lut[ch as usize] = idx;
+        if ch >= b'A' && ch <= b'Z' {
+            lut[(ch + 32) as usize] = idx;
+        }
+        i += 1;
+    }
+    lut
+}
+
+pub const AA_LUT: [u8; 256] = build_aa_lut();
+
 /// Map an ASCII residue byte to its internal residue index (0..25).
 /// Unknown symbols map to `UNK_IDX` (22).
-#[inline]
+#[inline(always)]
 pub fn aa_to_idx(b: u8) -> u8 {
-    match b.to_ascii_uppercase() {
-        b'W' => 0,
-        b'I' => 1,
-        b'F' => 2,
-        b'L' => 3,
-        b'C' => 4,
-        b'M' => 5,
-        b'V' => 6,
-        b'Y' => 7,
-        b'P' => 8,
-        b'A' => 9,
-        b'T' => 10,
-        b'H' => 11,
-        b'G' => 12,
-        b'S' => 13,
-        b'Q' => 14,
-        b'N' => 15,
-        b'E' => 16,
-        b'D' => 17,
-        b'K' => 18,
-        b'R' => 19,
-        b'B' => 20,
-        b'Z' => 21,
-        b'X' => 22,
-        b'-' => GAP_IDX,
-        b'.' => EXT_IDX,
-        _ => UNK_IDX,
-    }
+    AA_LUT[b as usize]
 }
 
 /// Substitution matrix with its expected random pair score.
@@ -186,6 +183,7 @@ pub const GONNET: SubMatrix = SubMatrix {
     ],
 };
 
+#[allow(clippy::approx_constant)]
 pub const HSDM: SubMatrix = SubMatrix {
     name: "hsdm",
     expected: -0.3665,
@@ -246,4 +244,5 @@ pub const HSDM: SubMatrix = SubMatrix {
 };
 
 /// Default fallback matrix order used for tree construction.
+#[allow(clippy::large_const_arrays)]
 pub const MATRICES: [SubMatrix; 3] = [BLOSUM62, GONNET, HSDM];

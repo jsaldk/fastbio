@@ -82,6 +82,31 @@ and a positive device pair count. JSON lines include raw times, medians and the
 No hardware speedup has been established. Short runs may be dominated by CUDA
 initialization and the remaining CPU phases.
 
+## Benchmarks (CPU, v0.1.0 -> v0.2.0)
+
+v0.2.0 adds:
+- Transposed column-major SIMD batch pair scoring (`avx512`, `avx2`, and `scalar` runtime dispatch via atomic capability cache; unaligned ZMM loads/stores only) for BLOSUM62 and GONNET integer substitution matrices.
+- Sparse undo-log Fisher-Yates stratified sampling (`O(part[b])` per draw instead of copying entire identity bins).
+- Reusable `TreeScratch` buffers (eliminating per-tree heap allocations for NJ distance matrices and active lists) and word-batched backtrace bitset accumulation.
+- Atomic work-stealing across worker threads with deterministic task-index reduction.
+- Raw-byte FASTA/A2M reader, branchless 256-entry `AA_LUT` encoding, and `FxHasher` name deduplication.
+
+Median of 3 runs on a 32-core x86_64 AVX2 CPU (`--seed 0`, pure CPU default, 0 MiB VRAM, 0 `libcuda` loads):
+
+| Workload | Threads | v0.1.0 s | v0.2.0 s | Speedup | Peak RSS v0.1.0 -> v0.2.0 | Parity |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `2k_L250_i20` (2,000 seqs, L=250, `--n-iter 20`) | 1 | 0.510 | 0.260 | **1.96x** | 4.0 -> 4.0 MiB | byte-identical |
+| `2k_L250_i20` | 8 | 0.050 | 0.030 | **1.67x** | 3.0 -> 3.0 MiB | byte-identical |
+| `2k_L250_i20` | 16 | 0.060 | 0.040 | **1.50x** | 3.0 -> 3.0 MiB | byte-identical |
+| `10k_L320_i50` (10,000 seqs, L=320, `--n-iter 50 --max-load 2000000`) | 1 | 1.730 | 0.910 | **1.90x** | 12.0 -> 12.0 MiB | byte-identical |
+| `10k_L320_i50` | 8 | 0.260 | 0.140 | **1.86x** | 7.0 -> 14.0 MiB | byte-identical |
+| `10k_L320_i50` | 16 | 0.180 | 0.120 | **1.50x** | 7.0 -> 7.0 MiB | byte-identical |
+| `5k_L500a2m_i20` (5,000 seqs, L=500 A2M, `--n-iter 20`) | 1 | 0.270 | 0.160 | **1.69x** | 7.0 -> 7.0 MiB | byte-identical |
+| `5k_L500a2m_i20` | 8 | 0.060 | 0.040 | **1.50x** | 5.0 -> 5.0 MiB | byte-identical |
+| `5k_L500a2m_i20` | 16 | 0.040 | 0.030 | **1.33x** | 5.0 -> 5.0 MiB | byte-identical |
+
+All modes are byte-for-byte identical across `v0.1.0 == v0.2.0 == 1t == 8t == 16t == scalar == avx2 == avx512`.
+
 ## Benchmarks (CPU, 8 threads, `--n-iter 2 --n-seqs 20000`)
 
 Measured against upstream Java `JET2` + `MUSCLE v3.7`, both feeding `gemme-fast` (`--device cpu -t 8`):

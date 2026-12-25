@@ -1,6 +1,10 @@
 //! Distance matrix, exact Neighbor-Joining, midpoint rooting, and bitset ET scoring.
 
-use crate::matrices::{SubMatrix, EXT_IDX, GAP_IDX, UNK_IDX};
+use crate::matrices::{SubMatrix, BLOSUM62, EXT_IDX, GAP_IDX, GONNET, UNK_IDX};
+use crate::simd::{score_pairs_batch_i32, transpose_seqs, MatI8, BATCH_STRIDE};
+
+const BLOSUM62_I8: MatI8 = MatI8::from_i32(&BLOSUM62.scores_i32);
+const GONNET_I8: MatI8 = MatI8::from_i32(&GONNET.scores_i32);
 
 /// Reusable scratch buffers for scoring one sampled tree with zero repeated heap churn.
 pub struct TreeScratch {
@@ -8,10 +12,20 @@ pub struct TreeScratch {
     n_words: usize,
     /// Sample sequences with leading/trailing GAP converted to EXT (`n_seq * aln_len`).
     seqs: Vec<u8>,
+    /// Transposed column-major sample sequences for SIMD pair scoring (`aln_len * 64`).
+    seqs_t: Vec<u8>,
+    /// Batched integer substitution score sums (`n_seq * 64`).
+    pair_scores: Vec<i32>,
+    /// Batched aligned column counts (`n_seq * 64`).
+    pair_aligned: Vec<u32>,
     /// Per-sequence self scores.
     self_scores: Vec<f64>,
     /// Dense symmetric distance matrix (`n_seq * n_seq`), NaN denotes invalid distance.
     dist: Vec<f64>,
+    /// Reusable compact distance matrix for NJ (`max_nodes * max_nodes`).
+    nj_dist: Vec<f64>,
+    /// Reusable active node index list for NJ agglomeration.
+    nj_active: Vec<usize>,
     /// Active sequence indices during invalid-sequence pruning and NJ agglomeration.
     active: Vec<usize>,
     /// Row sums for active nodes in NJ.
@@ -44,7 +58,7 @@ pub struct TreeScratch {
 
 impl TreeScratch {
     pub fn new(max_seqs: usize, aln_len: usize, query_cols: &[usize]) -> Self {
-        let n_words = (aln_len + 63) / 64;
+        let n_words = aln_len.div_ceil(64);
         let max_nodes = 2 * max_seqs;
         let mut ref_mask = vec![0u64; n_words];
         for &col in query_cols {
@@ -54,8 +68,13 @@ impl TreeScratch {
             aln_len,
             n_words,
             seqs: Vec::with_capacity(max_seqs * aln_len),
+            seqs_t: Vec::with_capacity(aln_len * BATCH_STRIDE),
+            pair_scores: Vec::with_capacity(max_seqs * BATCH_STRIDE),
+            pair_aligned: Vec::with_capacity(max_seqs * BATCH_STRIDE),
             self_scores: Vec::with_capacity(max_seqs),
             dist: Vec::with_capacity(max_seqs * max_seqs),
+            nj_dist: Vec::with_capacity(max_nodes * max_nodes),
+            nj_active: Vec::with_capacity(max_seqs),
             active: Vec::with_capacity(max_seqs),
             row_sum: Vec::with_capacity(max_nodes),
             left: Vec::with_capacity(max_nodes),
@@ -166,32 +185,77 @@ impl TreeScratch {
         self.dist.clear();
         self.dist.resize(m_init * m_init, 0.0);
         let expected = sm.expected;
-        let mut pair = 0;
-        for i in 0..m_init {
-            let si = &self.seqs[i * l..(i + 1) * l];
-            let self_i = self.self_scores[i];
-            for j in (i + 1)..m_init {
-                let sj = &self.seqs[j * l..(j + 1) * l];
-                let (score, aligned_len) = if let Some(scores) = pairs {
-                    let [sum, n] = scores[pair];
-                    pair += 1;
-                    (f64::from(sum), n as usize)
-                } else if sm.is_int {
-                    pair_score_i32(si, sj, &sm.scores_i32)
-                } else {
-                    pair_score_f64(si, sj, &sm.scores)
-                };
-                let score_min = aligned_len as f64 * expected;
-                let score_max = 0.5 * (self_i + self.self_scores[j]);
-                let score_diff = score_max - score_min;
-                let score_eff = score - score_min;
-                let d = if score_eff < 1e-6 || score_diff <= 0.0 {
-                    f64::NAN
-                } else {
-                    -(score_eff / score_diff).ln()
-                };
-                self.dist[i * m_init + j] = d;
-                self.dist[j * m_init + i] = d;
+        let simd_mat = if pairs.is_none() && sm.is_int && m_init <= BATCH_STRIDE {
+            match sm.name {
+                "blosum62" => Some(&BLOSUM62_I8),
+                "gonnet" => Some(&GONNET_I8),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(mat_i8) = simd_mat {
+            transpose_seqs(&self.seqs, m_init, l, &mut self.seqs_t);
+            self.pair_scores.clear();
+            self.pair_scores.resize(m_init * BATCH_STRIDE, 0);
+            self.pair_aligned.clear();
+            self.pair_aligned.resize(m_init * BATCH_STRIDE, 0);
+            score_pairs_batch_i32(
+                &self.seqs,
+                &self.seqs_t,
+                m_init,
+                l,
+                (&sm.scores_i32, mat_i8),
+                &mut self.pair_scores,
+                &mut self.pair_aligned,
+            );
+            for i in 0..m_init {
+                let self_i = self.self_scores[i];
+                let row_out = i * BATCH_STRIDE;
+                for j in (i + 1)..m_init {
+                    let score = self.pair_scores[row_out + j] as f64;
+                    let aligned_len = self.pair_aligned[row_out + j] as usize;
+                    let score_min = aligned_len as f64 * expected;
+                    let score_max = 0.5 * (self_i + self.self_scores[j]);
+                    let score_diff = score_max - score_min;
+                    let score_eff = score - score_min;
+                    let d = if score_eff < 1e-6 || score_diff <= 0.0 {
+                        f64::NAN
+                    } else {
+                        -(score_eff / score_diff).ln()
+                    };
+                    self.dist[i * m_init + j] = d;
+                    self.dist[j * m_init + i] = d;
+                }
+            }
+        } else {
+            let mut pair = 0;
+            for i in 0..m_init {
+                let si = &self.seqs[i * l..(i + 1) * l];
+                let self_i = self.self_scores[i];
+                for j in (i + 1)..m_init {
+                    let sj = &self.seqs[j * l..(j + 1) * l];
+                    let (score, aligned_len) = if let Some(scores) = pairs {
+                        let [sum, n] = scores[pair];
+                        pair += 1;
+                        (f64::from(sum), n as usize)
+                    } else if sm.is_int {
+                        pair_score_i32(si, sj, &sm.scores_i32)
+                    } else {
+                        pair_score_f64(si, sj, &sm.scores)
+                    };
+                    let score_min = aligned_len as f64 * expected;
+                    let score_max = 0.5 * (self_i + self.self_scores[j]);
+                    let score_diff = score_max - score_min;
+                    let score_eff = score - score_min;
+                    let d = if score_eff < 1e-6 || score_diff <= 0.0 {
+                        f64::NAN
+                    } else {
+                        -(score_eff / score_diff).ln()
+                    };
+                    self.dist[i * m_init + j] = d;
+                    self.dist[j * m_init + i] = d;
+                }
             }
         }
 
@@ -248,7 +312,9 @@ impl TreeScratch {
 
         // Build compact m x m distance matrix for NJ (max size 2*m - 1 for internal nodes).
         let max_nodes = 2 * m - 1;
-        let mut nj_dist = vec![0.0f64; max_nodes * max_nodes];
+        self.nj_dist.clear();
+        self.nj_dist.resize(max_nodes * max_nodes, 0.0);
+        let nj_dist = &mut self.nj_dist;
         for (i, &si) in self.active.iter().enumerate() {
             for (j, &sj) in self.active.iter().enumerate() {
                 nj_dist[i * max_nodes + j] = self.dist[si * m_init + sj];
@@ -271,7 +337,9 @@ impl TreeScratch {
         }
 
         // NJ agglomeration using active node indices.
-        let mut nj_active: Vec<usize> = (0..m).collect();
+        self.nj_active.clear();
+        self.nj_active.extend(0..m);
+        let nj_active = &mut self.nj_active;
         self.row_sum.clear();
         self.row_sum.resize(max_nodes, 0.0);
         let mut next_node = m;
@@ -279,10 +347,10 @@ impl TreeScratch {
         while nj_active.len() > 1 {
             let n = nj_active.len();
             // Compute exact row sums over currently active nodes.
-            for &u in &nj_active {
+            for &u in nj_active.iter() {
                 let row = u * max_nodes;
                 let mut s = 0.0f64;
-                for &v in &nj_active {
+                for &v in nj_active.iter() {
                     s += nj_dist[row + v];
                 }
                 self.row_sum[u] = s;
@@ -298,8 +366,7 @@ impl TreeScratch {
                 let u = nj_active[i];
                 let ru = self.row_sum[u];
                 let row = u * max_nodes;
-                for j in (i + 1)..n {
-                    let v = nj_active[j];
+                for (j, &v) in nj_active.iter().enumerate().take(n).skip(i + 1) {
                     let d = nj_dist[row + v];
                     let q = nf * d - ru - self.row_sum[v];
                     if q < min_q || (d < best_d && (min_q - q).abs() < 1e-7) {
@@ -333,7 +400,7 @@ impl TreeScratch {
             nj_active.remove(best_i);
 
             // Compute distances from w to remaining active nodes (lambda = 0.5).
-            for &k in &nj_active {
+            for &k in nj_active.iter() {
                 let dk = 0.5 * nj_dist[u * max_nodes + k]
                     + 0.5 * nj_dist[v * max_nodes + k]
                     - 0.5 * vl
@@ -386,8 +453,8 @@ impl TreeScratch {
         // Seed traced with root conserved residues.
         {
             let rc = &self.conserved[root * l..(root + 1) * l];
-            for k in 0..l {
-                if rc[k] != u8::MAX {
+            for (k, &val) in rc.iter().enumerate().take(l) {
+                if val != u8::MAX {
                     self.traced[k >> 6] |= 1u64 << (k & 63);
                 }
             }
@@ -444,8 +511,7 @@ impl TreeScratch {
         self.seen_twice.fill(0);
         for &node in &self.partition {
             let bt = &self.backtrace[node * nw..(node + 1) * nw];
-            for w in 0..nw {
-                let b = bt[w];
+            for (w, &b) in bt.iter().enumerate().take(nw) {
                 self.seen_twice[w] |= self.seen_once[w] & b;
                 self.seen_once[w] |= b;
             }
@@ -482,20 +548,38 @@ impl TreeScratch {
 
         let aln_len = self.aln_len;
         let nw = self.n_words;
-        // Borrow disjoint ranges via indices.
-        for k in 0..aln_len {
-            let lc = self.conserved[l_child * aln_len + k];
-            let rc = self.conserved[r_child * aln_len + k];
-            if lc == rc && lc != u8::MAX {
-                self.conserved[node * aln_len + k] = lc;
-            } else {
-                self.conserved[node * aln_len + k] = u8::MAX;
-                if lc != u8::MAX {
-                    self.backtrace[l_child * nw + (k >> 6)] |= 1u64 << (k & 63);
+        let l_base = l_child * aln_len;
+        let r_base = r_child * aln_len;
+        let n_base = node * aln_len;
+        let bt_l_base = l_child * nw;
+        let bt_r_base = r_child * nw;
+        // Process 64 positions per word so backtrace bits accumulate in registers.
+        for w in 0..nw {
+            let start = w << 6;
+            let end = (start + 64).min(aln_len);
+            let mut bt_l = 0u64;
+            let mut bt_r = 0u64;
+            for k in start..end {
+                let lc = self.conserved[l_base + k];
+                let rc = self.conserved[r_base + k];
+                if lc == rc && lc != u8::MAX {
+                    self.conserved[n_base + k] = lc;
+                } else {
+                    self.conserved[n_base + k] = u8::MAX;
+                    let bit = 1u64 << (k - start);
+                    if lc != u8::MAX {
+                        bt_l |= bit;
+                    }
+                    if rc != u8::MAX {
+                        bt_r |= bit;
+                    }
                 }
-                if rc != u8::MAX {
-                    self.backtrace[r_child * nw + (k >> 6)] |= 1u64 << (k & 63);
-                }
+            }
+            if bt_l != 0 {
+                self.backtrace[bt_l_base + w] |= bt_l;
+            }
+            if bt_r != 0 {
+                self.backtrace[bt_r_base + w] |= bt_r;
             }
         }
     }

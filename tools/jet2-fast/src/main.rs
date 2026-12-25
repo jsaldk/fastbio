@@ -9,7 +9,7 @@ use jet2_fast::msa::{filter_and_bin, read_msa};
 
 fn print_usage() {
     eprintln!(
-        "jet2-fast 0.1.0 — Pure Rust deterministic JET2 evolutionary trace engine\n\n\
+        "jet2-fast 0.2.0 — Pure Rust deterministic JET2 evolutionary trace engine\n\n\
          USAGE:\n\
          \x20 jet2-fast --ali <msa.fasta> -o <prot_jet.res> [OPTIONS]\n\n\
          OPTIONS:\n\
@@ -94,7 +94,7 @@ fn run() -> Result<(), String> {
                 return Ok(());
             }
             "-v" | "--version" => {
-                println!("jet2-fast 0.1.0");
+                println!("jet2-fast 0.2.0");
                 return Ok(());
             }
             "--ali" | "-f" => {

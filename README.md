@@ -170,7 +170,7 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
     <tr>
       <td><b><a href="tools/jet2-fast/README.md">jet2-fast</a></b><br><sub>JET2 (2015) · <a href="http://www.lcqb.upmc.fr/JET2/">Code</a> · <a href="https://doi.org/10.1371/journal.pcbi.1004580">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-2738-5166x.svg" alt="2738-5166x"><br><sub>vs Java JET2+MUSCLE v3 (8 thr)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-2738-5166x.svg" alt="2738-5166x"><br><sub>vs Java JET2+MUSCLE v3 (8 thr) · v0.2.0: 1.96× 2k / 1.90× 10k (1t) · 1.86× (8t) vs v0.1.0</sub></td>
       <td><sub>124–155s → <b>0.03–0.05s</b></sub></td>
       <td><sub>858–963M → <b>8–11M</b> RAM</sub></td>
       <td><sub>GEMME Sp 0.995–0.998 (OXDA 0.958, DMS+)</sub></td>
