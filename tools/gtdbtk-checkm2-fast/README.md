@@ -73,3 +73,7 @@ Measured on a 128-core Linux x86_64 host (3-run median wall time, CPU-only mode)
 | `hmmer-fast 0.3.0` vs HMMER `3.3.2` (`hmmsearch`) | GTDB-Tk `r214` `tigrfam.hmm` (152 profiles x 3,407 proteins, `-E 10 --domtblout`) | 1.967 s | 1.771 s | 1.117 s | 0.465 s | **1.76x** (1t) / **3.81x** (8t) | Byte-exact non-comment `--domtblout` (4/4 rows; 1t & 8t) |
 
 Note: synthetic ORFs produce only weak random hits at `-E 10` (0 hits at `E <= 1e-3`); full real-genome GTDB-Tk `r214` marker aggregation and CheckM2 end-to-end validation remain gated on production reference packages.
+
+## Hardening verification
+
+Release tests cover atomic checkpoint resume without overwriting valid outputs, rejection of corrupted or truncated manifests and version drift with non-zero exit codes, and clean removal of temporary checkpoint files (`cargo clippy --all-targets --offline -- -D warnings` clean; `cargo test --release --offline`: 9 unit + 3 CLI resilience integration tests passed).

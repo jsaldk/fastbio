@@ -94,3 +94,83 @@ fn sanitize_id(id: &str) -> String {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_test_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "gtdbtk_checkm2_fast_{label}_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create test dir");
+        dir
+    }
+
+    #[test]
+    fn atomic_resume_skips_completed_without_overwrite_and_leaves_no_tmp() {
+        let root = unique_test_dir("ckpt_resume");
+        let key = CheckpointKey::from_hashes(
+            PipelineKind::CheckM2,
+            "bin_A",
+            "input-hash-1".to_string(),
+            "manifest-hash-1",
+            "prodigal,hmmer",
+        );
+
+        assert!(!is_completed(&root, &key));
+        record_completed(&root, &key, "initial-summary").expect("record initial checkpoint");
+        assert!(is_completed(&root, &key));
+
+        if !is_completed(&root, &key) {
+            record_completed(&root, &key, "overwrite-summary").expect("should be skipped");
+        }
+
+        let target = key.marker_path(&root);
+        let body = fs::read_to_string(&target).expect("read checkpoint");
+        assert!(body.contains("SUMMARY=initial-summary"));
+        assert!(!body.contains("overwrite-summary"));
+
+        let entries: Vec<String> = fs::read_dir(target.parent().expect("parent"))
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["bin_A.ckpt".to_string()]);
+
+        let drifted = CheckpointKey::from_hashes(
+            PipelineKind::CheckM2,
+            "bin_A",
+            "input-hash-1".to_string(),
+            "manifest-hash-2",
+            "prodigal,hmmer",
+        );
+        assert!(!is_completed(&root, &drifted));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupted_checkpoint_is_treated_as_incomplete() {
+        let root = unique_test_dir("ckpt_corrupt");
+        let key = CheckpointKey::from_hashes(
+            PipelineKind::GtdbTk,
+            "bin_B",
+            "input-hash-b".to_string(),
+            "manifest-hash-b",
+            "none",
+        );
+        let target = key.marker_path(&root);
+        fs::create_dir_all(target.parent().expect("parent")).expect("mkdir");
+        fs::write(&target, "DIGEST=truncated\n").expect("write corrupt ckpt");
+
+        assert!(!is_completed(&root, &key));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
