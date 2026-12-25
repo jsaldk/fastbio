@@ -133,6 +133,7 @@ pub fn detect_isa() -> Isa {
 extern "C" {
     fn mmsf_ungapped_profile_avx2(lin: *const u8, len: i32, bias: u8, out: *mut u8);
     fn mmsf_ungapped_score_avx2(prof: *const u8, len: i32, bias: u8, t: *const u8, tlen: i32, work: *mut u8) -> i32;
+    fn mmsf_ungapped_pair_w2_avx512(raw: *const u8, bias: u8, x: *const u8, nx: usize, y: *const u8, ny: usize) -> u32;
     fn mmsf_ungapped_profile_avx512(lin: *const u8, len: i32, bias: u8, out: *mut u8);
     fn mmsf_ungapped_score_avx512(prof: *const u8, len: i32, bias: u8, t: *const u8, tlen: i32, work: *mut u8) -> i32;
 }
@@ -170,6 +171,19 @@ impl<'a> Scorer<'a> {
             }
         }
         Scorer { isa, p, striped, work }
+    }
+
+    #[inline]
+    fn score_pair_w2(&self, x: &[u8], y: &[u8]) -> (i32, i32) {
+        assert!(self.isa == Isa::Avx512 && (65..=128).contains(&self.p.len));
+        // SAFETY: this scorer has the two-vector striped profile. Both targets
+        // use the same validated residue codes and length bounds as score().
+        let pair = unsafe {
+            mmsf_ungapped_pair_w2_avx512(
+                self.striped.as_ptr(), self.p.bias, x.as_ptr(), x.len(), y.as_ptr(), y.len(),
+            )
+        };
+        ((pair & 255) as i32, (pair >> 8) as i32)
     }
 
     #[inline]
@@ -296,18 +310,33 @@ pub fn ungapped_prefilter_cpu_isa(q: &SeqDb, t: &SeqDb, p: &Params, same_db: boo
         let ql = qs.len() as f32;
         let mut hits = Vec::new();
         let tend = ((b + 1) * bsize).min(nt);
-        for ti in b * bsize..tend {
-            let tl = t.len[ti];
-            if !can_be_covered(p.cov, p.cov_mode, ql, tl as f32) {
-                continue;
-            }
+        let codes = |ti: usize| {
             let o = t.off[ti];
-            let score = sc.score(&tcodes[o..o + tl as usize]);
+            &tcodes[o..o + t.len[ti] as usize]
+        };
+        let mut collect = |ti: usize, score: i32| {
             if accept_hit(score, qi, ti, same_db, p.min_ungapped_score) {
                 hits.push(PrefHit { target: ti as u32, score, diag: 0 });
                 if hits.len() >= 4 * p.max_seqs.max(64) {
                     keep_top(&mut hits, p.max_seqs);
                 }
+            }
+        };
+        let eligible = |ti: usize| can_be_covered(p.cov, p.cov_mode, ql, t.len[ti] as f32);
+        let mut targets = (b * bsize..tend).filter(|&ti| eligible(ti));
+        if isa == Isa::Avx512 && (65..=128).contains(&qs.len()) {
+            while let Some(i) = targets.next() {
+                if let Some(j) = targets.next() {
+                    let (x, y) = sc.score_pair_w2(codes(i), codes(j));
+                    collect(i, x);
+                    collect(j, y);
+                } else {
+                    collect(i, sc.score(codes(i)));
+                }
+            }
+        } else {
+            for i in targets {
+                collect(i, sc.score(codes(i)));
             }
         }
         keep_top(&mut hits, p.max_seqs);
@@ -392,6 +421,29 @@ mod tests {
         let prof = UngappedProfile::new(&a, &m, true, 1.0);
         let mut sc = Scorer::new(&prof, detect_isa());
         assert_eq!(sc.score(&a), prof.cap as i32);
+    }
+
+    #[test]
+    fn paired_w2_matches_single_target_in_both_orders() {
+        if detect_isa() != Isa::Avx512 {
+            return;
+        }
+        let m = prefilter_matrix();
+        let mut rng = Rng(12345);
+        for len in [65, 66, 96, 127, 128] {
+            let q = rng.seq(len);
+            for bias in [false, true] {
+                let p = UngappedProfile::new(&q, &m, bias, 1.0);
+                let mut sc = Scorer::new(&p, Isa::Avx512);
+                for n in [0, 1, 64, 96, 128, 450] {
+                    let x = rng.seq(n);
+                    let a = sc.score(&q);
+                    let b = sc.score(&x);
+                    assert_eq!(sc.score_pair_w2(&q, &x), (a, b));
+                    assert_eq!(sc.score_pair_w2(&x, &q), (b, a));
+                }
+            }
+        }
     }
 
     #[test]
