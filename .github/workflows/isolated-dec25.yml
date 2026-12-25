@@ -9,124 +9,61 @@ env:
   CARGO_BUILD_JOBS: '2'
   CARGO_PROFILE_TEST_OPT_LEVEL: '2'
 jobs:
-  mmseqs:
+  runner:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 8da531bd0931e9bed689c19a6800f759844cf46d
-          sparse-checkout: tools/mmseqs-fast
+          ref: 14ee2f70e2fe8d138e730806c446416414d0f8c8
+          sparse-checkout: tools/interproscan-fast
           path: base
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 21b0290f4bc9c0a2ef774073cc66f05c436e9553
-          sparse-checkout: tools/mmseqs-fast
+          ref: bb60de6ad449a13256aa4fd7170a071a9bd387fe
+          sparse-checkout: tools/interproscan-fast
           path: patch
           persist-credentials: false
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          repository: rust-lang/cc-rs
-          ref: 9eb04d23fd1289713d97ec204460b193c40e68de
-          path: cc
-          persist-credentials: false
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          repository: comex/rust-shlex
-          ref: 653936e120cdd0a8d1b4f0837e2cce0f347da4c0
-          path: shlex
-          persist-credentials: false
-      - name: Check pinned dependency versions and test
+      - name: Test release isolation and compile matched binaries
         run: |
-          mkdir -p .cargo
-          printf '[patch.crates-io]\ncc={path="%s/cc"}\nshlex={path="%s/shlex"}\n' "$PWD" "$PWD" >.cargo/config.toml
-      - name: Build matched releases
+          cargo test --offline --locked --manifest-path patch/tools/interproscan-fast/Cargo.toml -- --test-threads=1
+          for dir in base patch; do
+            cargo build --offline --locked --release --manifest-path "$dir/tools/interproscan-fast/Cargo.toml"
+          done
+      - name: Compare offline cache only with a simulated adapter
         run: |
-          echo "cpus=$(nproc)"
-          lscpu | head -25
-          rustc --version
-          build_tool() (
-              cd "$1/tools/mmseqs-fast"
-              cp Cargo.lock original.lock
-              cargo generate-lockfile --offline
-              python3 - <<'PY'
-          import tomllib
-          def graph(p):
-              return sorted((v['name'],v['version'],sorted(v.get('dependencies',[]))) for v in tomllib.load(open(p,'rb'))['package'])
-          assert graph('original.lock') == graph('Cargo.lock')
-          PY
-              cargo build --offline --locked --release
-          )
-          build_tool base &
-          pid=$!
-          build_tool patch
-          wait "$pid"
-      - name: Compare end-to-end CLI warm medians and exact output
-        run: |
-          python3 - mmseqs <<'PY'
+          python3 - <<'PY'
           from pathlib import Path
-          import math, os, random, struct, time, sys, subprocess, hashlib, statistics
-          tool=sys.argv[1]
-          n=32768 if tool=='foldseek' else 32768
-          length=160 if tool=='foldseek' else 60
+          import random,time,statistics,subprocess,json
+          exe=Path('fixture.sh')
+          exe.write_text('''#!/bin/sh
+          set -eu
+          [ "$1" = "--domtblout" ]
+          out="$2"
+          for last in "$@"; do :; done
+          awk '/^>/ {print substr($1,2) " - 120 FakeDom PF99999.1 100 1e-20 80.0 0.0 1 1 1e-21 1e-20 79.5 0.0 1 100 5 105 5 105 0.99 Fake domain"}' "$last" > "$out"
+          ''')
+          exe.chmod(0o755)
+          Path('manifest.tsv').write_text(f"interproscan_version\t5.48-83.0\ninstall_root\t{Path.cwd()}\nPfam\ttrue\thmmer-fast-hmmsearch\t33.1\tdummy.hmm\t{exe.absolute()}\t--cut_ga\t500\tadapter-ready\n")
           rng=random.Random(65279)
-          def seq():
-              return bytes(rng.choices(b'ACDEFGHIKLMNPQRSTVWY', k=length))
-          aa=[seq() for _ in range(n)]
-          ss=[seq() for _ in range(n)]
-          def fixture(name,count):
-              if tool=='mmseqs':
-                  Path(name).write_bytes(b''.join(b'>'+str(i).encode()+b'\n'+aa[i]+b'\n' for i in range(count)))
-                  return
-              xyz=b''.join(struct.pack('<f',f(i)) for f in (lambda i:i*0.9, lambda i:2*math.cos(i),lambda i:2*math.sin(i)) for i in range(length))
-              for suffix,kind,func in [('',0,lambda i:aa[i]+b'\n'),('_ss',0,lambda i:ss[i]+b'\n'),('_h',12,lambda i:b'id'+str(i).encode()+b'\n'),('_ca',101,lambda i:xyz)]:
-                  path=name+suffix
-                  Path(path+'.dbtype').write_bytes(struct.pack('<I',kind))
-                  with open(path,'wb') as f,open(path+'.index','w') as idx:
-                      for i in range(count):
-                          v=func(i)+b'\0'
-                          idx.write(f'{i}\t{f.tell()}\t{len(v)}\n')
-                          f.write(v)
-          fixture('target', n)
-          for count in ([1,32] if tool=='mmseqs' else [2]):
-              fixture('query',count)
+          records=[bytes(rng.choices(b'ACDEFGHIKLMNPQRSTVWY', k=120)) for i in range(5000)]
+          for unique in (5000, 250):
+              Path('inputs.fa').write_bytes(b''.join(b'>id'+str(i).encode()+b'\n'+records[i%unique]+b'\n' for i in range(5000)))
               ref=None
               samples={'base':[],'patch':[]}
               for r in range(12):
                   for state in (['base','patch'] if r%2==0 else ['patch','base']):
-                      out=Path('hits'+str(r)+state+str(count))
-                      cmd=[f'./{state}/tools/{tool}-fast/target/release/{tool}-fast','easy-search','query','target',str(out),'tmp'+out.name,'--threads','4','--device','cpu','--prefilter-mode','1','--max-seqs','64']
-                      if tool=='foldseek':
-                          cmd+=['--format-output','query,target,bits,evalue,alntmscore,qtmscore,ttmscore,lddt,cigar']
-                      env=dict(os.environ)
-                      if tool=='foldseek':
-                          env['FOLDSEEK_FAST_PROFILE']='1'
-                          if state=='patch': env['FOLDSEEK_FAST_SPARSE_CA']='1'
+                      out=Path(state+'.tsv')
+                      cmd=[f'./{state}/tools/interproscan-fast/target/release/interproscan-fast','run','--manifest','manifest.tsv','-i','inputs.fa','-o',str(out),'--cache-dir',f'cache-{unique}-{state}','--stats-json','stats.json','--threads','1','--jobs','1']
                       start=time.perf_counter()
-                      p=subprocess.run(cmd,capture_output=True,env=env)
+                      subprocess.run(cmd,check=True)
                       ms=(time.perf_counter()-start)*1000
-                      if r==0 or p.returncode: print('LOG',p.stderr.decode()[-1500:],flush=True)
-                      p.check_returncode()
                       data=out.read_bytes()
-                      assert len(data)>0 and (ref is None or ref==data), (state,len(data))
+                      assert len(data.splitlines())==5001 and (ref is None or ref==data), (state,len(data))
                       ref=data
-                      if r: samples[state].append(round(ms,3))
-              print('SYNTH',tool,'queries',count,'targets',n,'len',length,'hits',len(ref.splitlines()),'sha',hashlib.sha256(ref).hexdigest(),'ms',samples,'medians',[statistics.median(v) for v in samples.values()],'speedup',statistics.median(samples['base'])/statistics.median(samples['patch']),flush=True)
+                      if r:
+                          assert '"cache_hits":5000' in Path('stats.json').read_text()
+                          samples[state].append(round(ms,3))
+              print('SYNTH cache-only',unique,'unique of 5000','ms',samples,'medians',[statistics.median(v) for v in samples.values()],'speedup',statistics.median(samples['base'])/statistics.median(samples['patch']),flush=True)
           PY
-      - name: Run patched tests
-        if: always()
-        run: |
-          cd patch/tools/mmseqs-fast
-          # Original fixtures are absent in the public tree. Make a deterministic 60-row substitute.
-          mkdir -p tests/fixtures
-          python3 - <<'PY'
-          import gzip,random,pathlib
-          rng=random.Random(65279)
-          fa=b''.join(b'>test'+str(i).encode()+b'\n'+bytes(rng.choices(b'ACDEFGHIKLMNPQRSTVWY', k=96))+b'\n' for i in range(60))
-          d=pathlib.Path('tests/fixtures')
-          (d/'synth.fasta').write_bytes(fa)
-          (d/'synth.fasta.gz').write_bytes(gzip.compress(fa,compresslevel=6,mtime=0))
-          (d/'synth_stored.fasta.gz').write_bytes(gzip.compress(fa,compresslevel=0,mtime=0))
-          PY
-          cargo test --offline --locked -- --test-threads=1
