@@ -20,7 +20,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if cfg.show_version {
-        println!("pear-fast v0.1.0");
+        println!("pear-fast v0.2.0");
         return ExitCode::SUCCESS;
     }
     if let Err(e) = run(&cfg) {

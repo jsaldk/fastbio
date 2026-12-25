@@ -44,10 +44,10 @@ fn write_fq(path: &PathBuf, recs: &[(&str, &str, &str)]) {
 fn test_basic_overlap_and_quality_merge() {
     let dir = temp_dir("basic");
     let frag = "ACGTACGTACGTTAGCTAGCTAGCATGCATGCATGCATGCTAGCTAGCTAGCATCGATCGATCGATCGATCGTAGCTAGCTAGCATGCATGCATGCATGC";
-    let mut r1: Vec<u8> = frag[..70].as_bytes().to_vec();
-    let mut r2_rc: Vec<u8> = frag[30..].as_bytes().to_vec();
-    let mut q1 = vec![35u8; 70];
-    let mut q2_rc = vec![35u8; 70];
+    let mut r1: Vec<u8> = frag.as_bytes()[..70].to_vec();
+    let mut r2_rc: Vec<u8> = frag.as_bytes()[30..].to_vec();
+    let mut q1 = [35u8; 70];
+    let mut q2_rc = [35u8; 70];
 
     // Match 10+15=25
     q1[30] = 10;

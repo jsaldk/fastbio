@@ -1,21 +1,23 @@
 //! Pure-Rust, zero-dependency streaming RFC 1952 (gzip) + RFC 1951 (deflate)
-//! decompressor with multi-member support (including BGZF) and CRC32/ISIZE checks.
+//! decompressor with multi-member support (including BGZF), slicing-by-8 CRC32,
+//! fast Huffman lookup, bulk back-reference copies, and CRC32/ISIZE checks.
 
 use std::fs::File;
-use std::io::{self, BufReader, Read};
+use std::io::{self, Read};
 use std::path::Path;
 
 const MAX_BITS: usize = 15;
-const FAST_BITS: usize = 9;
+const FAST_BITS: usize = 10;
 const FAST_MASK: usize = (1 << FAST_BITS) - 1;
 const WINDOW_SIZE: usize = 32768;
 const WINDOW_MASK: usize = WINDOW_SIZE - 1;
+const OUT_CHUNK: usize = 131_072;
 
-static CRC32_TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+static CRC32_SLICE8: std::sync::OnceLock<[[u32; 256]; 8]> = std::sync::OnceLock::new();
 
-fn crc32_table() -> &'static [u32; 256] {
-    CRC32_TABLE.get_or_init(|| {
-        let mut t = [0u32; 256];
+fn crc32_tables() -> &'static [[u32; 256]; 8] {
+    CRC32_SLICE8.get_or_init(|| {
+        let mut t = [[0u32; 256]; 8];
         for i in 0..256u32 {
             let mut c = i;
             for _ in 0..8 {
@@ -25,17 +27,36 @@ fn crc32_table() -> &'static [u32; 256] {
                     c >>= 1;
                 }
             }
-            t[i as usize] = c;
+            t[0][i as usize] = c;
+        }
+        for s in 1..8 {
+            for i in 0..256 {
+                let prev = t[s - 1][i];
+                t[s][i] = (prev >> 8) ^ t[0][(prev & 0xFF) as usize];
+            }
         }
         t
     })
 }
 
 fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
-    let tbl = crc32_table();
+    let t = crc32_tables();
     crc = !crc;
-    for &b in data {
-        crc = tbl[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+    let mut chunks = data.chunks_exact(8);
+    for c in &mut chunks {
+        let lo = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) ^ crc;
+        let hi = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+        crc = t[7][(lo & 0xFF) as usize]
+            ^ t[6][((lo >> 8) & 0xFF) as usize]
+            ^ t[5][((lo >> 16) & 0xFF) as usize]
+            ^ t[4][(lo >> 24) as usize]
+            ^ t[3][(hi & 0xFF) as usize]
+            ^ t[2][((hi >> 8) & 0xFF) as usize]
+            ^ t[1][((hi >> 16) & 0xFF) as usize]
+            ^ t[0][(hi >> 24) as usize];
+    }
+    for &b in chunks.remainder() {
+        crc = t[0][((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
 }
@@ -96,7 +117,6 @@ impl HuffTable {
                 for j in 0..cnt {
                     let sym = symbols[(sym_idx + j) as usize] as u32;
                     let c = code + j;
-                    // Reverse lowest b bits for LSB-first lookup
                     let rev = reverse_bits(c, b);
                     let entry = ((b as u32) << 16) | sym;
                     let step = 1usize << b;
@@ -144,7 +164,7 @@ impl<R: Read> BitReader<R> {
     fn new(inner: R) -> Self {
         Self {
             inner,
-            buf: vec![0u8; 131_072],
+            buf: vec![0u8; 262_144],
             pos: 0,
             len: 0,
             bit_buf: 0,
@@ -154,6 +174,14 @@ impl<R: Read> BitReader<R> {
 
     #[inline(always)]
     fn refill(&mut self) -> io::Result<()> {
+        if self.pos + 8 <= self.len {
+            let chunk = u64::from_le_bytes(self.buf[self.pos..self.pos + 8].try_into().unwrap());
+            let bytes = ((63 - self.bit_cnt) >> 3) as usize;
+            self.bit_buf |= chunk << self.bit_cnt;
+            self.pos += bytes;
+            self.bit_cnt += (bytes as u32) << 3;
+            return Ok(());
+        }
         while self.bit_cnt <= 56 {
             if self.pos >= self.len {
                 self.pos = 0;
@@ -313,7 +341,8 @@ enum State {
     NeedHeader,
     NeedBlock,
     Stored { remaining: usize },
-    Huffman { lit: HuffTable, dist: HuffTable },
+    HuffmanFixed,
+    HuffmanDynamic,
     CheckTrailer,
     Eof,
 }
@@ -330,6 +359,9 @@ pub struct GzipDecoder<R: Read> {
     isize_mod: u32,
     fixed_lit: HuffTable,
     fixed_dist: HuffTable,
+    dyn_lit: Option<HuffTable>,
+    dyn_dist: Option<HuffTable>,
+    lens_scratch: Vec<u8>,
 }
 
 impl<R: Read> GzipDecoder<R> {
@@ -341,12 +373,15 @@ impl<R: Read> GzipDecoder<R> {
             is_final_block: false,
             window: [0u8; WINDOW_SIZE],
             win_pos: 0,
-            out_buf: Vec::with_capacity(262_144),
+            out_buf: Vec::with_capacity(OUT_CHUNK + 512),
             out_pos: 0,
             crc: 0,
             isize_mod: 0,
             fixed_lit,
             fixed_dist,
+            dyn_lit: None,
+            dyn_dist: None,
+            lens_scratch: Vec::with_capacity(320),
         }
     }
 
@@ -355,6 +390,42 @@ impl<R: Read> GzipDecoder<R> {
         self.window[self.win_pos] = b;
         self.win_pos = (self.win_pos + 1) & WINDOW_MASK;
         self.out_buf.push(b);
+    }
+
+    #[inline(always)]
+    fn emit_match(&mut self, distance: usize, length: usize) {
+        let out_start = self.out_buf.len();
+        if distance <= out_start {
+            // Fast path: match lies completely inside current out_buf chunk!
+            self.out_buf.reserve(length);
+            if distance >= length {
+                let src = out_start - distance;
+                self.out_buf.extend_from_within(src..src + length);
+            } else {
+                for _ in 0..length {
+                    let b = self.out_buf[self.out_buf.len() - distance];
+                    self.out_buf.push(b);
+                }
+            }
+            // Mirror emitted bytes into sliding window
+            let slice = &self.out_buf[out_start..];
+            let first = (WINDOW_SIZE - self.win_pos).min(slice.len());
+            self.window[self.win_pos..self.win_pos + first].copy_from_slice(&slice[..first]);
+            if first < slice.len() {
+                let rem = slice.len() - first;
+                self.window[..rem].copy_from_slice(&slice[first..]);
+                self.win_pos = rem;
+            } else {
+                self.win_pos = (self.win_pos + first) & WINDOW_MASK;
+            }
+            return;
+        }
+        // General sliding-window fallback
+        for _ in 0..length {
+            let src = self.win_pos.wrapping_sub(distance) & WINDOW_MASK;
+            let b = self.window[src];
+            self.emit_byte(b);
+        }
     }
 
     fn read_gzip_header(&mut self) -> io::Result<bool> {
@@ -375,8 +446,13 @@ impl<R: Read> GzipDecoder<R> {
             let mut xlen_b = [0u8; 2];
             self.br.read_exact_aligned(&mut xlen_b)?;
             let xlen = u16::from_le_bytes(xlen_b) as usize;
-            let mut skip = vec![0u8; xlen];
-            self.br.read_exact_aligned(&mut skip)?;
+            let mut skip = [0u8; 64];
+            let mut rem = xlen;
+            while rem > 0 {
+                let take = rem.min(skip.len());
+                self.br.read_exact_aligned(&mut skip[..take])?;
+                rem -= take;
+            }
         }
         if (flg & 0x08) != 0 {
             loop {
@@ -407,7 +483,7 @@ impl<R: Read> GzipDecoder<R> {
         Ok(true)
     }
 
-    fn read_dynamic_tables(&mut self) -> io::Result<(HuffTable, HuffTable)> {
+    fn read_dynamic_tables(&mut self) -> io::Result<()> {
         let hlit = self.br.read_bits(5)? as usize + 257;
         let hdist = self.br.read_bits(5)? as usize + 1;
         let hclen = self.br.read_bits(4)? as usize + 4;
@@ -423,13 +499,14 @@ impl<R: Read> GzipDecoder<R> {
         }
         let cl_tbl = HuffTable::build(&cl_lens)?;
         let total = hlit + hdist;
-        let mut lens = vec![0u8; total];
+        self.lens_scratch.clear();
+        self.lens_scratch.resize(total, 0);
         let mut idx = 0usize;
         while idx < total {
             let sym = self.br.decode_huff(&cl_tbl)?;
             match sym {
                 0..=15 => {
-                    lens[idx] = sym as u8;
+                    self.lens_scratch[idx] = sym as u8;
                     idx += 1;
                 }
                 16 => {
@@ -440,14 +517,14 @@ impl<R: Read> GzipDecoder<R> {
                         ));
                     }
                     let rep = self.br.read_bits(2)? as usize + 3;
-                    let prev = lens[idx - 1];
+                    let prev = self.lens_scratch[idx - 1];
                     if idx + rep > total {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "Huffman length overflow",
                         ));
                     }
-                    lens[idx..idx + rep].fill(prev);
+                    self.lens_scratch[idx..idx + rep].fill(prev);
                     idx += rep;
                 }
                 17 => {
@@ -458,7 +535,7 @@ impl<R: Read> GzipDecoder<R> {
                             "Huffman length overflow",
                         ));
                     }
-                    lens[idx..idx + rep].fill(0);
+                    self.lens_scratch[idx..idx + rep].fill(0);
                     idx += rep;
                 }
                 18 => {
@@ -469,7 +546,7 @@ impl<R: Read> GzipDecoder<R> {
                             "Huffman length overflow",
                         ));
                     }
-                    lens[idx..idx + rep].fill(0);
+                    self.lens_scratch[idx..idx + rep].fill(0);
                     idx += rep;
                 }
                 _ => {
@@ -480,23 +557,65 @@ impl<R: Read> GzipDecoder<R> {
                 }
             }
         }
-        let lit = HuffTable::build(&lens[..hlit])?;
-        let dist = HuffTable::build(&lens[hlit..])?;
-        Ok((lit, dist))
+        self.dyn_lit = Some(HuffTable::build(&self.lens_scratch[..hlit])?);
+        self.dyn_dist = Some(HuffTable::build(&self.lens_scratch[hlit..])?);
+        Ok(())
+    }
+
+    fn decode_huffman_loop(&mut self, use_fixed: bool) -> io::Result<bool> {
+        let mut block_done = false;
+        while self.out_buf.len() < OUT_CHUNK {
+            let sym = if use_fixed {
+                self.br.decode_huff(&self.fixed_lit)?
+            } else {
+                self.br.decode_huff(self.dyn_lit.as_ref().unwrap())?
+            };
+            if sym < 256 {
+                self.emit_byte(sym as u8);
+            } else if sym == 256 {
+                block_done = true;
+                break;
+            } else if sym <= 285 {
+                let li = (sym - 257) as usize;
+                let length = LEN_BASE[li] as usize + self.br.read_bits(LEN_EXTRA[li])? as usize;
+                let dsym = if use_fixed {
+                    self.br.decode_huff(&self.fixed_dist)? as usize
+                } else {
+                    self.br.decode_huff(self.dyn_dist.as_ref().unwrap())? as usize
+                };
+                if dsym >= 30 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid deflate distance symbol",
+                    ));
+                }
+                let distance =
+                    DIST_BASE[dsym] as usize + self.br.read_bits(DIST_EXTRA[dsym])? as usize;
+                if distance == 0 || distance > WINDOW_SIZE {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid deflate match distance",
+                    ));
+                }
+                self.emit_match(distance, length);
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid deflate length symbol",
+                ));
+            }
+        }
+        Ok(block_done)
     }
 
     fn fill_output(&mut self) -> io::Result<()> {
         self.out_buf.clear();
         self.out_pos = 0;
 
-        while self.out_buf.len() < 131_072 {
+        while self.out_buf.len() < OUT_CHUNK {
             let start_len = self.out_buf.len();
-            let cur = std::mem::replace(&mut self.state, State::Eof);
-            match cur {
-                State::Eof => {
-                    self.state = State::Eof;
-                    break;
-                }
+            match self.state {
+                State::Eof => break,
                 State::NeedHeader => {
                     if self.read_gzip_header()? {
                         self.state = State::NeedBlock;
@@ -525,14 +644,11 @@ impl<R: Read> GzipDecoder<R> {
                             };
                         }
                         1 => {
-                            self.state = State::Huffman {
-                                lit: self.fixed_lit.clone(),
-                                dist: self.fixed_dist.clone(),
-                            };
+                            self.state = State::HuffmanFixed;
                         }
                         2 => {
-                            let (lit, dist) = self.read_dynamic_tables()?;
-                            self.state = State::Huffman { lit, dist };
+                            self.read_dynamic_tables()?;
+                            self.state = State::HuffmanDynamic;
                         }
                         _ => {
                             return Err(io::Error::new(
@@ -543,11 +659,20 @@ impl<R: Read> GzipDecoder<R> {
                     }
                 }
                 State::Stored { mut remaining } => {
-                    let take = remaining.min(131_072);
-                    let mut tmp = vec![0u8; take];
-                    self.br.read_exact_aligned(&mut tmp)?;
-                    for &b in &tmp {
-                        self.emit_byte(b);
+                    let take = remaining.min(OUT_CHUNK - self.out_buf.len());
+                    let out_start = self.out_buf.len();
+                    self.out_buf.resize(out_start + take, 0);
+                    self.br
+                        .read_exact_aligned(&mut self.out_buf[out_start..out_start + take])?;
+                    let slice = &self.out_buf[out_start..out_start + take];
+                    let first = (WINDOW_SIZE - self.win_pos).min(slice.len());
+                    self.window[self.win_pos..self.win_pos + first].copy_from_slice(&slice[..first]);
+                    if first < slice.len() {
+                        let rem = slice.len() - first;
+                        self.window[..rem].copy_from_slice(&slice[first..]);
+                        self.win_pos = rem;
+                    } else {
+                        self.win_pos = (self.win_pos + first) & WINDOW_MASK;
                     }
                     remaining -= take;
                     if remaining == 0 {
@@ -560,54 +685,22 @@ impl<R: Read> GzipDecoder<R> {
                         self.state = State::Stored { remaining };
                     }
                 }
-                State::Huffman { lit, dist } => {
-                    let mut block_done = false;
-                    while self.out_buf.len() < 131_072 {
-                        let sym = self.br.decode_huff(&lit)?;
-                        if sym < 256 {
-                            self.emit_byte(sym as u8);
-                        } else if sym == 256 {
-                            block_done = true;
-                            break;
-                        } else if sym <= 285 {
-                            let li = (sym - 257) as usize;
-                            let length =
-                                LEN_BASE[li] as usize + self.br.read_bits(LEN_EXTRA[li])? as usize;
-                            let dsym = self.br.decode_huff(&dist)? as usize;
-                            if dsym >= 30 {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "invalid deflate distance symbol",
-                                ));
-                            }
-                            let distance = DIST_BASE[dsym] as usize
-                                + self.br.read_bits(DIST_EXTRA[dsym])? as usize;
-                            if distance == 0 || distance > WINDOW_SIZE {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "invalid deflate match distance",
-                                ));
-                            }
-                            for _ in 0..length {
-                                let src = (self.win_pos.wrapping_sub(distance)) & WINDOW_MASK;
-                                let b = self.window[src];
-                                self.emit_byte(b);
-                            }
-                        } else {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "invalid deflate length symbol",
-                            ));
-                        }
-                    }
-                    if block_done {
+                State::HuffmanFixed => {
+                    if self.decode_huffman_loop(true)? {
                         self.state = if self.is_final_block {
                             State::CheckTrailer
                         } else {
                             State::NeedBlock
                         };
-                    } else {
-                        self.state = State::Huffman { lit, dist };
+                    }
+                }
+                State::HuffmanDynamic => {
+                    if self.decode_huffman_loop(false)? {
+                        self.state = if self.is_final_block {
+                            State::CheckTrailer
+                        } else {
+                            State::NeedBlock
+                        };
                     }
                 }
                 State::CheckTrailer => {
@@ -653,8 +746,8 @@ impl<R: Read> Read for GzipDecoder<R> {
 }
 
 pub enum MaybeGzipReader {
-    Plain(BufReader<File>),
-    Gzip(BufReader<GzipDecoder<File>>),
+    Plain(File),
+    Gzip(Box<GzipDecoder<File>>),
 }
 
 impl MaybeGzipReader {
@@ -664,12 +757,9 @@ impl MaybeGzipReader {
         let n = f.read(&mut magic)?;
         let f2 = File::open(path)?;
         if n == 2 && magic == [0x1F, 0x8B] {
-            Ok(Self::Gzip(BufReader::with_capacity(
-                262_144,
-                GzipDecoder::new(f2),
-            )))
+            Ok(Self::Gzip(Box::new(GzipDecoder::new(f2))))
         } else {
-            Ok(Self::Plain(BufReader::with_capacity(262_144, f2)))
+            Ok(Self::Plain(f2))
         }
     }
 }

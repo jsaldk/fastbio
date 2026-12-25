@@ -957,9 +957,9 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>CPU=CU13=CU12 byte-exact (L40/A5000/A40)</sub></td>
     </tr>
     <tr>
-      <td rowspan="2"><b><a href="tools/pear-fast/README.md">pear-fast</a></b><br><sub>PEAR v0.9.2 (paired-end read merger) · <a href="https://cme.h-its.org/exelixis/web/software/pear/">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btt593">Paper</a></sub></td>
+      <td rowspan="2"><b><a href="tools/pear-fast/README.md">pear-fast</a></b><br><sub>PEAR v0.9.2 (v0.2.0) · <a href="https://cme.h-its.org/exelixis/web/software/pear/">Code</a> · <a href="https://doi.org/10.1093/bioinformatics/btt593">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-9-2-30-3x.svg" alt="9.2-30.3x"><br><sub>30.3× 1t / 14.6× 16t (100k PE 250bp) · 22.4× 1t / 9.2× 16t (200k PE 150bp, default CPU)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-9-2-30-3x.svg" alt="9.2-30.3x"><br><sub>30.3× 1t (+2.02× <code>.fq.gz</code> / +2.01× plain v0.2) · +1.40× 16t</sub></td>
       <td><sub>5.42s → <b>0.37s</b> (100k 16t) · 77.0s → <b>2.54s</b> (1t)</sub></td>
       <td><sub>114M → <b>19M</b> RAM 1t (0 VRAM)</sub></td>
       <td><sub>100.00% byte-exact SHA256 vs PEAR 0.9.2 (100k PE250)</sub></td>

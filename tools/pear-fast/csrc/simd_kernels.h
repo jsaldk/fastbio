@@ -59,6 +59,16 @@ void pear_simd_count_bases_scalar(const uint8_t *seq, size_t len, uint64_t count
 void pear_simd_count_bases_avx2(const uint8_t *seq, size_t len, uint64_t counts[5]);
 void pear_simd_count_bases_avx512(const uint8_t *seq, size_t len, uint64_t counts[5]);
 
+void pear_simd_align_pair_scalar(const uint8_t *r1_seq, const uint8_t *r1_qual, uint32_t n,
+                                 const uint8_t *r2_seq, const uint8_t *r2_qual, uint32_t m,
+                                 const PearAlignConfig *cfg, PearAlignResult *out);
+void pear_simd_align_pair_avx2(const uint8_t *r1_seq, const uint8_t *r1_qual, uint32_t n,
+                               const uint8_t *r2_seq, const uint8_t *r2_qual, uint32_t m,
+                               const PearAlignConfig *cfg, PearAlignResult *out);
+void pear_simd_align_pair_avx512(const uint8_t *r1_seq, const uint8_t *r1_qual, uint32_t n,
+                                 const uint8_t *r2_seq, const uint8_t *r2_qual, uint32_t m,
+                                 const PearAlignConfig *cfg, PearAlignResult *out);
+
 /* Align a single read pair (R1 and already reverse-complemented R2_rc, encoded 0..3/0x80, qual 0..95) */
 void pear_simd_align_pair(const uint8_t *r1_seq, const uint8_t *r1_qual, uint32_t n,
                           const uint8_t *r2_seq, const uint8_t *r2_qual, uint32_t m,

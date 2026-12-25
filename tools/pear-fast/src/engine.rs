@@ -31,7 +31,7 @@ fn format_commas(n: u64) -> String {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (idx, &b) in bytes.iter().enumerate() {
-        if idx > 0 && (bytes.len() - idx) % 3 == 0 {
+        if idx > 0 && (bytes.len() - idx).is_multiple_of(3) {
             out.push(',');
         }
         out.push(b as char);
@@ -242,7 +242,7 @@ pub fn run(cfg: &Config) -> Result<RunSummary, String> {
                 discarded += worker_outs[0].discarded_cnt;
                 unassembled += worker_outs[0].unassembled_cnt;
             } else {
-                let chunk = (n1 + n_threads - 1) / n_threads;
+                let chunk = n1.div_ceil(n_threads);
                 let pg_ref: &PackedGpuBatch = pg;
                 std::thread::scope(|s| {
                     for (tid, wout) in worker_outs.iter_mut().enumerate() {
@@ -269,7 +269,7 @@ pub fn run(cfg: &Config) -> Result<RunSummary, String> {
             discarded += worker_outs[0].discarded_cnt;
             unassembled += worker_outs[0].unassembled_cnt;
         } else {
-            let chunk = (n1 + n_threads - 1) / n_threads;
+            let chunk = n1.div_ceil(n_threads);
             let aln_cfg_ref = &aln_cfg;
             std::thread::scope(|s| {
                 for (tid, wout) in worker_outs.iter_mut().enumerate() {
@@ -367,7 +367,7 @@ fn print_summary(cfg: &Config, s: &RunSummary) {
     let pct_disc = (s.discarded as f64) * 100.0 / denom;
     let pct_un = (s.unassembled as f64) * 100.0 / denom;
 
-    println!("pear-fast v0.1.0 (PEAR v0.9.2 compatible)");
+    println!("pear-fast v0.2.0 (PEAR v0.9.2 compatible)");
     println!();
     println!("Citation - PEAR: a fast and accurate Illumina Paired-End reAd mergeR");
     println!("Zhang et al (2014) Bioinformatics 30(5): 614-620 | doi:10.1093/bioinformatics/btt593");

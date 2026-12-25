@@ -2,9 +2,11 @@
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#include <limits.h>
+#include <stdlib.h>
 
-void pear_simd_count_match_n_avx512(const uint8_t *a, const uint8_t *b, size_t len,
-                                    uint32_t *out_matches, uint32_t *out_n) {
+static inline void count_match_n_avx512_inline(const uint8_t *a, const uint8_t *b, size_t len,
+                                               uint32_t *out_matches, uint32_t *out_n) {
     uint32_t m = 0;
     uint32_t n = 0;
     size_t i = 0;
@@ -16,8 +18,7 @@ void pear_simd_count_match_n_avx512(const uint8_t *a, const uint8_t *b, size_t l
         __m512i vor = _mm512_or_si512(va, vb);
         __mmask64 nbits = _mm512_test_epi8_mask(vor, nflag);
         __mmask64 eqbits = _mm512_cmpeq_epi8_mask(va, vb);
-        __mmask64 mbits = eqbits & ~nbits;
-        m += (uint32_t)__builtin_popcountll((unsigned long long)mbits);
+        m += (uint32_t)__builtin_popcountll((unsigned long long)(eqbits & ~nbits));
         n += (uint32_t)__builtin_popcountll((unsigned long long)nbits);
     }
 
@@ -28,13 +29,69 @@ void pear_simd_count_match_n_avx512(const uint8_t *a, const uint8_t *b, size_t l
         __m512i vor = _mm512_or_si512(va, vb);
         __mmask64 nbits = _mm512_mask_test_epi8_mask(tail, vor, nflag);
         __mmask64 eqbits = _mm512_mask_cmpeq_epi8_mask(tail, va, vb);
-        __mmask64 mbits = eqbits & ~nbits;
-        m += (uint32_t)__builtin_popcountll((unsigned long long)mbits);
+        m += (uint32_t)__builtin_popcountll((unsigned long long)(eqbits & ~nbits));
         n += (uint32_t)__builtin_popcountll((unsigned long long)nbits);
     }
 
     *out_matches = m;
     *out_n = n;
+}
+
+static inline uint32_t count_match_no_n_avx512_inline(const uint8_t *a, const uint8_t *b, size_t len) {
+    uint32_t m = 0;
+    size_t i = 0;
+
+    for (; i + 64 <= len; i += 64) {
+        __m512i va = _mm512_loadu_si512((const void *)(a + i));
+        __m512i vb = _mm512_loadu_si512((const void *)(b + i));
+        __mmask64 eqbits = _mm512_cmpeq_epi8_mask(va, vb);
+        m += (uint32_t)__builtin_popcountll((unsigned long long)eqbits);
+    }
+
+    if (i < len) {
+        __mmask64 tail = (len - i >= 64) ? ~0ULL : ((1ULL << (len - i)) - 1ULL);
+        __m512i va = _mm512_maskz_loadu_epi8(tail, (const void *)(a + i));
+        __m512i vb = _mm512_maskz_loadu_epi8(tail, (const void *)(b + i));
+        __mmask64 eqbits = _mm512_mask_cmpeq_epi8_mask(tail, va, vb);
+        m += (uint32_t)__builtin_popcountll((unsigned long long)eqbits);
+    }
+
+    return m;
+}
+
+static inline int has_n_avx512_inline(const uint8_t *seq, size_t len) {
+    const __m512i nflag = _mm512_set1_epi8((char)0x80);
+    __m512i acc = _mm512_setzero_si512();
+    size_t i = 0;
+    for (; i + 64 <= len; i += 64) {
+        acc = _mm512_or_si512(acc, _mm512_loadu_si512((const void *)(seq + i)));
+    }
+    if (i < len) {
+        __mmask64 tail = (len - i >= 64) ? ~0ULL : ((1ULL << (len - i)) - 1ULL);
+        acc = _mm512_or_si512(acc, _mm512_maskz_loadu_epi8(tail, (const void *)(seq + i)));
+    }
+    return _mm512_test_epi8_mask(acc, nflag) != 0;
+}
+
+static inline uint32_t count_lowq_avx512_inline(const uint8_t *q, size_t len) {
+    const __m512i v15 = _mm512_set1_epi8(15);
+    uint32_t cnt = 0;
+    size_t i = 0;
+    for (; i + 64 <= len; i += 64) {
+        __m512i v = _mm512_loadu_si512((const void *)(q + i));
+        cnt += (uint32_t)__builtin_popcountll((unsigned long long)_mm512_cmplt_epu8_mask(v, v15));
+    }
+    if (i < len) {
+        __mmask64 tail = (len - i >= 64) ? ~0ULL : ((1ULL << (len - i)) - 1ULL);
+        __m512i v = _mm512_maskz_loadu_epi8(tail, (const void *)(q + i));
+        cnt += (uint32_t)__builtin_popcountll((unsigned long long)_mm512_mask_cmplt_epu8_mask(tail, v, v15));
+    }
+    return cnt;
+}
+
+void pear_simd_count_match_n_avx512(const uint8_t *a, const uint8_t *b, size_t len,
+                                    uint32_t *out_matches, uint32_t *out_n) {
+    count_match_n_avx512_inline(a, b, len, out_matches, out_n);
 }
 
 void pear_simd_count_bases_avx512(const uint8_t *seq, size_t len, uint64_t counts[5]) {
@@ -65,4 +122,11 @@ void pear_simd_count_bases_avx512(const uint8_t *seq, size_t len, uint64_t count
         pear_simd_count_bases_scalar(seq + i, len - i, counts);
     }
 }
+
+#define PEAR_ALIGN_FN pear_simd_align_pair_avx512
+#define PEAR_COUNT_MATCH_N_FN count_match_n_avx512_inline
+#define PEAR_COUNT_MATCH_NO_N_FN count_match_no_n_avx512_inline
+#define PEAR_COUNT_LOWQ_FN count_lowq_avx512_inline
+#define PEAR_HAS_N_FN has_n_avx512_inline
+#include "simd_align_impl.h"
 #endif

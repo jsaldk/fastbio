@@ -5,16 +5,54 @@ use crate::cli::Config;
 use crate::fastq::FastqBatch;
 use crate::simd::{align_pair_simd, PearAlignConfigC, PearAlignResult};
 
+const fn make_enc_lut() -> [u8; 256] {
+    let mut t = [0x80u8; 256];
+    t[b'A' as usize] = 0;
+    t[b'a' as usize] = 0;
+    t[b'C' as usize] = 1;
+    t[b'c' as usize] = 1;
+    t[b'G' as usize] = 2;
+    t[b'g' as usize] = 2;
+    t[b'T' as usize] = 3;
+    t[b't' as usize] = 3;
+    t
+}
+
+const fn make_comp_enc_lut() -> [u8; 256] {
+    let mut t = [0x80u8; 256];
+    t[b'A' as usize] = 3;
+    t[b'a' as usize] = 3;
+    t[b'C' as usize] = 2;
+    t[b'c' as usize] = 2;
+    t[b'G' as usize] = 1;
+    t[b'g' as usize] = 1;
+    t[b'T' as usize] = 0;
+    t[b't' as usize] = 0;
+    t
+}
+
+const fn make_comp_ascii_lut() -> [u8; 256] {
+    let mut t = [b'N'; 256];
+    t[b'A' as usize] = b'T';
+    t[b'a' as usize] = b'T';
+    t[b'C' as usize] = b'G';
+    t[b'c' as usize] = b'G';
+    t[b'G' as usize] = b'C';
+    t[b'g' as usize] = b'C';
+    t[b'T' as usize] = b'A';
+    t[b't' as usize] = b'A';
+    t
+}
+
+static ENC_LUT: [u8; 256] = make_enc_lut();
+static COMP_ENC_LUT: [u8; 256] = make_comp_enc_lut();
+static COMP_ASCII_LUT: [u8; 256] = make_comp_ascii_lut();
+static DEC_LUT: [u8; 4] = [b'A', b'C', b'G', b'T'];
+
 /// Encode ASCII nucleotide into internal 0/1/2/3/0x80 code (A=0, C=1, G=2, T=3, N=0x80).
 #[inline(always)]
 pub fn encode_base(b: u8) -> u8 {
-    match b {
-        b'A' | b'a' => 0,
-        b'C' | b'c' => 1,
-        b'G' | b'g' => 2,
-        b'T' | b't' => 3,
-        _ => 0x80,
-    }
+    ENC_LUT[b as usize]
 }
 
 /// Complement of an encoded base (A<->T, C<->G, N->N).
@@ -30,25 +68,17 @@ pub fn comp_encoded(b: u8) -> u8 {
 /// Decode internal base code back to uppercase ASCII.
 #[inline(always)]
 pub fn decode_base(b: u8) -> u8 {
-    match b {
-        0 => b'A',
-        1 => b'C',
-        2 => b'G',
-        3 => b'T',
-        _ => b'N',
+    if b < 4 {
+        DEC_LUT[b as usize]
+    } else {
+        b'N'
     }
 }
 
 /// ASCII complement for raw FASTQ sequence bytes.
 #[inline(always)]
 pub fn comp_ascii(b: u8) -> u8 {
-    match b {
-        b'A' | b'a' => b'T',
-        b'C' | b'c' => b'G',
-        b'G' | b'g' => b'C',
-        b'T' | b't' => b'A',
-        _ => b'N',
-    }
+    COMP_ASCII_LUT[b as usize]
 }
 
 /// Quality trimming per PEAR specification:
@@ -82,7 +112,6 @@ fn exceeds_uncalled(n_cnt: usize, total_len: usize, max_u: f64) -> bool {
     (n_cnt as f64 / total_len as f64) > max_u
 }
 
-#[derive(Default)]
 pub struct WorkerOutputs {
     pub assembled_buf: Vec<u8>,
     pub unassembled_fwd_buf: Vec<u8>,
@@ -91,6 +120,31 @@ pub struct WorkerOutputs {
     pub assembled_cnt: u64,
     pub unassembled_cnt: u64,
     pub discarded_cnt: u64,
+    // Recycled per-worker scratch buffers (zero per-batch allocations)
+    r1_enc: Vec<u8>,
+    r1_q: Vec<u8>,
+    r2_rc_enc: Vec<u8>,
+    r2_rc_q: Vec<u8>,
+    merge_qual: Vec<u8>,
+}
+
+impl Default for WorkerOutputs {
+    fn default() -> Self {
+        Self {
+            assembled_buf: Vec::new(),
+            unassembled_fwd_buf: Vec::new(),
+            unassembled_rev_buf: Vec::new(),
+            discarded_buf: Vec::new(),
+            assembled_cnt: 0,
+            unassembled_cnt: 0,
+            discarded_cnt: 0,
+            r1_enc: Vec::with_capacity(512),
+            r1_q: Vec::with_capacity(512),
+            r2_rc_enc: Vec::with_capacity(512),
+            r2_rc_q: Vec::with_capacity(512),
+            merge_qual: Vec::with_capacity(512),
+        }
+    }
 }
 
 impl WorkerOutputs {
@@ -106,6 +160,15 @@ impl WorkerOutputs {
 }
 
 #[inline(always)]
+fn append_qual_clamped(dst: &mut Vec<u8>, qual: &[u8], max_byte: u8) {
+    if max_byte >= b'~' || !qual.iter().any(|&qb| qb > max_byte) {
+        dst.extend_from_slice(qual);
+    } else {
+        dst.extend(qual.iter().map(|&qb| qb.min(max_byte)));
+    }
+}
+
+#[inline(always)]
 fn append_record_fwd(
     dst: &mut Vec<u8>,
     hdr: &[u8],
@@ -114,14 +177,13 @@ fn append_record_fwd(
     phred_base: u8,
     max_q: u8,
 ) {
+    dst.reserve(hdr.len() + seq.len() + qual.len() + 5);
     dst.extend_from_slice(hdr);
     dst.push(b'\n');
     dst.extend_from_slice(seq);
     dst.extend_from_slice(b"\n+\n");
     let max_byte = phred_base.saturating_add(max_q);
-    for &qb in qual {
-        dst.push(qb.min(max_byte));
-    }
+    append_qual_clamped(dst, qual, max_byte);
     dst.push(b'\n');
 }
 
@@ -135,22 +197,21 @@ fn append_record_rev(
     phred_base: u8,
     max_q: u8,
 ) {
+    dst.reserve(hdr.len() + seq.len() + qual.len() + 5);
     dst.extend_from_slice(hdr);
     dst.push(b'\n');
     let max_byte = phred_base.saturating_add(max_q);
     if keep_original {
         dst.extend_from_slice(seq);
         dst.extend_from_slice(b"\n+\n");
-        for &qb in qual {
-            dst.push(qb.min(max_byte));
-        }
+        append_qual_clamped(dst, qual, max_byte);
     } else {
-        for &b in seq.iter().rev() {
-            dst.push(comp_ascii(b));
-        }
+        dst.extend(seq.iter().rev().map(|&b| COMP_ASCII_LUT[b as usize]));
         dst.extend_from_slice(b"\n+\n");
-        for &qb in qual.iter().rev() {
-            dst.push(qb.min(max_byte));
+        if max_byte >= b'~' || !qual.iter().any(|&qb| qb > max_byte) {
+            dst.extend(qual.iter().rev().copied());
+        } else {
+            dst.extend(qual.iter().rev().map(|&qb| qb.min(max_byte)));
         }
     }
     dst.push(b'\n');
@@ -172,7 +233,6 @@ pub fn finalize_pair(
     r2_rc_q: &[u8],
     trim_failed: bool,
     aln: PearAlignResult,
-    merge_seq_scratch: &mut Vec<u8>,
     merge_qual_scratch: &mut Vec<u8>,
     out: &mut WorkerOutputs,
 ) {
@@ -211,10 +271,17 @@ pub fn finalize_pair(
         let ovl = aln.best_ovl as usize;
         let n = r1_enc.len();
         let m = r2_rc_enc.len();
+        let alen = if pos2 == 0 { pos1 + ovl + (m - ovl) } else { ovl };
 
-        merge_seq_scratch.clear();
+        let start_len = out.assembled_buf.len();
+        out.assembled_buf.reserve(hdr1.len() + alen + alen + 5);
+        out.assembled_buf.extend_from_slice(hdr1);
+        out.assembled_buf.push(b'\n');
+
         merge_qual_scratch.clear();
+        merge_qual_scratch.reserve(alen);
         let mut n_cnt = 0usize;
+        let phred = cfg.phred_base;
 
         // Normal overlap (pos2 == 0): left flank R1[0..pos1] + overlap + right flank R2_rc[ovl..m]
         // Read-through (pos1 == 0 && pos2 > 0): ONLY overlap insert [0..ovl]
@@ -224,8 +291,8 @@ pub fn finalize_pair(
                 if (b & 0x80) != 0 {
                     n_cnt += 1;
                 }
-                merge_seq_scratch.push(decode_base(b));
-                merge_qual_scratch.push(cfg.phred_base + r1_q[i].min(max_q));
+                out.assembled_buf.push(decode_base(b));
+                merge_qual_scratch.push(phred + r1_q[i].min(max_q));
             }
         }
 
@@ -237,8 +304,7 @@ pub fn finalize_pair(
 
             let (out_b, out_q) = if ((a | b) & 0x80) == 0 {
                 if a == b {
-                    let sum_q = qa.saturating_add(qb).min(max_q);
-                    (a, sum_q)
+                    (a, qa.saturating_add(qb).min(max_q))
                 } else if qa > qb {
                     (a, qa.min(max_q))
                 } else {
@@ -252,8 +318,8 @@ pub fn finalize_pair(
                 n_cnt += 1;
                 (0x80, qa.min(qb).min(max_q))
             };
-            merge_seq_scratch.push(decode_base(out_b));
-            merge_qual_scratch.push(cfg.phred_base + out_q);
+            out.assembled_buf.push(decode_base(out_b));
+            merge_qual_scratch.push(phred + out_q);
         }
 
         if pos2 == 0 {
@@ -262,19 +328,19 @@ pub fn finalize_pair(
                 if (b & 0x80) != 0 {
                     n_cnt += 1;
                 }
-                merge_seq_scratch.push(decode_base(b));
-                merge_qual_scratch.push(cfg.phred_base + r2_rc_q[i].min(max_q));
+                out.assembled_buf.push(decode_base(b));
+                merge_qual_scratch.push(phred + r2_rc_q[i].min(max_q));
             }
         }
 
-        let alen = merge_seq_scratch.len();
         if exceeds_uncalled(n_cnt, alen, cfg.max_uncalled_base) {
+            out.assembled_buf.truncate(start_len);
             append_record_fwd(
                 &mut out.discarded_buf,
                 hdr1,
                 &raw_seq1[..n],
                 &raw_qual1[..n],
-                cfg.phred_base,
+                phred,
                 max_q,
             );
             append_record_rev(
@@ -283,14 +349,11 @@ pub fn finalize_pair(
                 &raw_seq2[..m],
                 &raw_qual2[..m],
                 cfg.keep_original,
-                cfg.phred_base,
+                phred,
                 max_q,
             );
             out.discarded_cnt += 1;
         } else {
-            out.assembled_buf.extend_from_slice(hdr1);
-            out.assembled_buf.push(b'\n');
-            out.assembled_buf.extend_from_slice(merge_seq_scratch);
             out.assembled_buf.extend_from_slice(b"\n+\n");
             out.assembled_buf.extend_from_slice(merge_qual_scratch);
             out.assembled_buf.push(b'\n');
@@ -362,12 +425,11 @@ pub fn process_slice_cpu(
     out: &mut WorkerOutputs,
 ) {
     out.clear();
-    let mut r1_enc = Vec::with_capacity(512);
-    let mut r1_q = Vec::with_capacity(512);
-    let mut r2_rc_enc = Vec::with_capacity(512);
-    let mut r2_rc_q = Vec::with_capacity(512);
-    let mut merge_seq = Vec::with_capacity(512);
-    let mut merge_qual = Vec::with_capacity(512);
+    let mut r1_enc = std::mem::take(&mut out.r1_enc);
+    let mut r1_q = std::mem::take(&mut out.r1_q);
+    let mut r2_rc_enc = std::mem::take(&mut out.r2_rc_enc);
+    let mut r2_rc_q = std::mem::take(&mut out.r2_rc_q);
+    let mut merge_qual = std::mem::take(&mut out.merge_qual);
 
     let phred = cfg.phred_base;
     let q_thresh = cfg.quality_threshold;
@@ -391,14 +453,19 @@ pub fn process_slice_cpu(
         let aln = if trim_failed {
             PearAlignResult::default()
         } else {
-            for k in 0..t1 {
-                r1_enc.push(encode_base(s1[k]));
-                r1_q.push(q1[k].saturating_sub(phred).min(93));
-            }
-            for k in (0..t2).rev() {
-                r2_rc_enc.push(comp_encoded(encode_base(s2[k])));
-                r2_rc_q.push(q2[k].saturating_sub(phred).min(93));
-            }
+            r1_enc.reserve(t1);
+            r1_q.reserve(t1);
+            r2_rc_enc.reserve(t2);
+            r2_rc_q.reserve(t2);
+            r1_enc.extend(s1[..t1].iter().map(|&b| ENC_LUT[b as usize]));
+            r1_q.extend(q1[..t1].iter().map(|&q| q.saturating_sub(phred).min(93)));
+            r2_rc_enc.extend(s2[..t2].iter().rev().map(|&b| COMP_ENC_LUT[b as usize]));
+            r2_rc_q.extend(
+                q2[..t2]
+                    .iter()
+                    .rev()
+                    .map(|&q| q.saturating_sub(phred).min(93)),
+            );
             align_pair_simd(&r1_enc, &r1_q, &r2_rc_enc, &r2_rc_q, aln_cfg)
         };
 
@@ -416,11 +483,16 @@ pub fn process_slice_cpu(
             &r2_rc_q,
             trim_failed,
             aln,
-            &mut merge_seq,
             &mut merge_qual,
             out,
         );
     }
+
+    out.r1_enc = r1_enc;
+    out.r1_q = r1_q;
+    out.r2_rc_enc = r2_rc_enc;
+    out.r2_rc_q = r2_rc_q;
+    out.merge_qual = merge_qual;
 }
 
 /// Packed GPU input buffers prepared from a FastqBatch.
@@ -490,14 +562,18 @@ impl PackedGpuBatch {
             } else {
                 self.r1_len.push(t1 as u32);
                 self.r2_len.push(t2 as u32);
-                for k in 0..t1 {
-                    self.r1_seq.push(encode_base(s1[k]));
-                    self.r1_qual.push(q1[k].saturating_sub(phred).min(93));
-                }
-                for k in (0..t2).rev() {
-                    self.r2_seq.push(comp_encoded(encode_base(s2[k])));
-                    self.r2_qual.push(q2[k].saturating_sub(phred).min(93));
-                }
+                self.r1_seq
+                    .extend(s1[..t1].iter().map(|&b| ENC_LUT[b as usize]));
+                self.r1_qual
+                    .extend(q1[..t1].iter().map(|&q| q.saturating_sub(phred).min(93)));
+                self.r2_seq
+                    .extend(s2[..t2].iter().rev().map(|&b| COMP_ENC_LUT[b as usize]));
+                self.r2_qual.extend(
+                    q2[..t2]
+                        .iter()
+                        .rev()
+                        .map(|&q| q.saturating_sub(phred).min(93)),
+                );
             }
         }
     }
@@ -514,8 +590,7 @@ pub fn finalize_slice_gpu(
     out: &mut WorkerOutputs,
 ) {
     out.clear();
-    let mut merge_seq = Vec::with_capacity(512);
-    let mut merge_qual = Vec::with_capacity(512);
+    let mut merge_qual = std::mem::take(&mut out.merge_qual);
 
     for i in start..end {
         let failed = packed.trim_failed[i] != 0;
@@ -538,9 +613,10 @@ pub fn finalize_slice_gpu(
             &packed.r2_qual[o2..o2 + l2],
             failed,
             packed.results[i],
-            &mut merge_seq,
             &mut merge_qual,
             out,
         );
     }
+
+    out.merge_qual = merge_qual;
 }

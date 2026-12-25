@@ -87,7 +87,7 @@ impl Default for Config {
 
 pub fn help_text() -> &'static str {
     "\
-pear-fast v0.1.0 (clean-room accelerated drop-in for PEAR v0.9.2)
+pear-fast v0.2.0 (clean-room accelerated drop-in for PEAR v0.9.2)
 
 Usage: pear-fast <options>
 Standard (mandatory):

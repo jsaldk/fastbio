@@ -31,6 +31,7 @@ fn main() {
 
     for f in [
         "csrc/simd_kernels.h",
+        "csrc/simd_align_impl.h",
         "csrc/simd_dispatch.c",
         "csrc/simd_scalar.c",
         "csrc/simd_avx2.c",

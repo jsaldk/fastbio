@@ -18,10 +18,31 @@ Measured head-to-head against stock PEAR v0.9.2 on realistic synthetic Illumina 
 ```text
 Dataset            Mode                Speedup   Wall Time (Before -> After)   Peak RSS (Before -> After)   Parity vs Stock PEAR
 -----------------  ------------------  --------  ----------------------------  ---------------------------  ----------------------------------------
-200k PE 150bp      CPU 1 thread         22.4x    56.61s -> 2.53s               160 MiB -> 13 MiB            99.9995% calls, 100.00% seq/qual match
-200k PE 150bp      CPU 16 threads        9.2x     4.06s -> 0.44s               160 MiB -> 73 MiB            99.9995% calls, 100.00% seq/qual match
-100k PE 250bp      CPU 1 thread         30.3x    77.01s -> 2.54s               114 MiB -> 19 MiB            100.0000% byte-exact SHA256 match
-100k PE 250bp      CPU 16 threads       14.6x     5.42s -> 0.37s               114 MiB -> 117 MiB           100.0000% byte-exact SHA256 match
+200k PE 150bp      CPU 1 thread         38.8x    56.61s -> 1.46s               160 MiB -> 13 MiB            99.9995% calls, 100.00% seq/qual match
+200k PE 150bp      CPU 16 threads       11.3x     4.06s -> 0.36s               160 MiB -> 77 MiB            99.9995% calls, 100.00% seq/qual match
+100k PE 250bp      CPU 1 thread         66.4x    77.01s -> 1.16s               114 MiB -> 19 MiB            100.0000% byte-exact SHA256 match
+100k PE 250bp      CPU 16 threads       18.1x     5.42s -> 0.30s               114 MiB -> 124 MiB           100.0000% byte-exact SHA256 match
+```
+
+### v0.1.0 -> v0.2.0 Upgrade (Same CPU, Back-to-Back)
+
+Inlined per-ISA alignment dispatch (removing ~280 indirect calls per pair), zero-`N` SIMD fast path (unaligned loads only), 256-byte encoding/complement LUTs, recycled worker scratch buffers, zero-copy FASTQ line scanning without double buffering, and slicing-by-8 CRC32 + bulk back-reference deflate decoding:
+
+```text
+Dataset               Threads   Speedup   Wall Time (v0.1.0 -> v0.2.0)   Peak RSS (v0.1.0 -> v0.2.0)   Parity vs v0.1.0
+--------------------  --------  --------  -----------------------------  ----------------------------  ----------------
+200k PE 150bp (.fq)      1       1.92x    2.80s -> 1.46s                 13.0 MiB -> 13.0 MiB          100% SHA256 exact
+200k PE 150bp (.fq)      8       1.05x    0.58s -> 0.55s                 39.0 MiB -> 41.0 MiB          100% SHA256 exact
+200k PE 150bp (.fq)     16       1.25x    0.45s -> 0.36s                 74.0 MiB -> 77.0 MiB          100% SHA256 exact
+200k PE 150bp (.gz)      1       2.02x    6.05s -> 2.99s                 13.0 MiB -> 14.0 MiB          100% SHA256 exact
+200k PE 150bp (.gz)      8       1.45x    1.73s -> 1.19s                 40.0 MiB -> 42.0 MiB          100% SHA256 exact
+200k PE 150bp (.gz)     16       1.40x    1.60s -> 1.14s                 75.0 MiB -> 79.0 MiB          100% SHA256 exact
+100k PE 250bp (.fq)      1       2.01x    2.33s -> 1.16s                 19.0 MiB -> 19.0 MiB          100% SHA256 exact
+100k PE 250bp (.fq)      8       1.35x    0.46s -> 0.34s                 63.0 MiB -> 65.0 MiB          100% SHA256 exact
+100k PE 250bp (.fq)     16       1.13x    0.34s -> 0.30s                121.0 MiB -> 124.0 MiB         100% SHA256 exact
+100k PE 250bp (.gz)      1       1.76x    4.23s -> 2.40s                 20.0 MiB -> 19.0 MiB          100% SHA256 exact
+100k PE 250bp (.gz)      8       1.44x    1.43s -> 0.99s                 64.0 MiB -> 69.0 MiB          100% SHA256 exact
+100k PE 250bp (.gz)     16       1.40x    1.30s -> 0.93s                124.0 MiB -> 126.0 MiB         100% SHA256 exact
 ```
 
 ### Opt-In GPU (`--device gpu`, Dual CUDA 13 & CUDA 12 `dlopen`)

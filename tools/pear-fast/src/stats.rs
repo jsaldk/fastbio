@@ -90,15 +90,13 @@ impl PearTables {
         let mut noq_mismatch_lut = [-(SCORE_SCALE as i32); LUT_SIZE];
 
         let mut errs = [0.0f64; LUT_DIM];
-        for q in 0..LUT_DIM {
-            errs[q] = 10.0f64.powf(-(q as f64) / 10.0).min(1.0);
+        for (q, err) in errs.iter_mut().enumerate() {
+            *err = 10.0f64.powf(-(q as f64) / 10.0).min(1.0);
         }
 
-        for q1 in 0..LUT_DIM {
-            let e1 = errs[q1];
+        for (q1, &e1) in errs.iter().enumerate() {
             let c1 = 1.0 - e1;
-            for q2 in 0..LUT_DIM {
-                let e2 = errs[q2];
+            for (q2, &e2) in errs.iter().enumerate() {
                 let c2 = 1.0 - e2;
                 let idx = q1 * LUT_DIM + q2;
 
@@ -150,13 +148,13 @@ impl PearTables {
                 }
                 oes_crit_scaled[0] = (cur_k as i64) * SCORE_SCALE;
                 oes_crit_scaled[1] = (cur_k as i64) * SCORE_SCALE;
-                for l_min in 2..CRIT_TABLE_LEN {
+                for (l_min, slot) in oes_crit_scaled.iter_mut().enumerate().skip(2) {
                     while cur_k > 1
                         && oes_p_value_with_lfact(l_min, p_match, cur_k - 1, &lfact) <= p_value
                     {
                         cur_k -= 1;
                     }
-                    oes_crit_scaled[l_min] = (cur_k as i64) * SCORE_SCALE;
+                    *slot = (cur_k as i64) * SCORE_SCALE;
                 }
             }
         }
