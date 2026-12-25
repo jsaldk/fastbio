@@ -42,6 +42,27 @@ stress   236.5k   91.55 s             0.226 s           405x      1.05M seq/s   
   the Xeon machine. The GPU end-to-end time is dominated by context creation either way.
 * Single runs on shared nodes show the order of magnitude, not a tight confidence interval.
 
+### v0.1.0 → v0.2.0 CPU Optimization
+
+v0.2.0 replaces the two-pass CPU column statistics with a fused single-pass row-chunked loop
+(eliminating `pid`, `dist_trace`, `is_cons`, and intermediate `cnt` allocations, sentinel-padding
+`min2` to remove the gap branch, and caching CPU SIMD capabilities atomically), and switches FASTA
+parsing to a streaming 1 MiB raw-byte single-pass 256-byte LUT scanner.
+
+Measured on a 64-core AMD EPYC 7452 (AVX2, `--device cpu --verbose`, median of 5 runs; internal
+stage timings avoid fork/exec noise on short runs; byte-exact SHA-256 parity across all 9 output
+tables):
+
+```text
+Input               Threads   Total (v0.1.0 -> v0.2.0)     Read (v0.1.0 -> v0.2.0)      Stats (v0.1.0 -> v0.2.0)     Peak RSS
+aliBLAT  14.8k      1         0.089 s -> 0.072 s (1.24x)   0.016 s -> 0.008 s (2.00x)   0.017 s -> 0.010 s (1.70x)   6.0 -> 6.0 MiB
+aliBLAT  14.8k      8         0.067 s -> 0.060 s (1.12x)   0.016 s -> 0.007 s (2.29x)   0.006 s -> 0.004 s (1.50x)   6.0 -> 6.0 MiB
+aliBLAT  14.8k      16        0.032 s -> 0.021 s (1.52x)   0.016 s -> 0.008 s (2.00x)   0.007 s -> 0.004 s (1.75x)   6.0 -> 6.0 MiB
+stress   236.5k     1         0.517 s -> 0.307 s (1.68x)   0.187 s -> 0.098 s (1.91x)   0.261 s -> 0.162 s (1.61x)   65.0 -> 62.0 MiB
+stress   236.5k     8         0.269 s -> 0.135 s (1.99x)   0.186 s -> 0.100 s (1.86x)   0.064 s -> 0.024 s (2.67x)   62.0 -> 62.0 MiB
+stress   236.5k     16        0.262 s -> 0.124 s (2.11x)   0.187 s -> 0.098 s (1.91x)   0.060 s -> 0.014 s (4.29x)   62.0 -> 62.0 MiB
+```
+
 ## Parity
 
 * **GPU == CPU, byte for byte.** All 9 output tables are identical (`cmp`) between the CPU path,

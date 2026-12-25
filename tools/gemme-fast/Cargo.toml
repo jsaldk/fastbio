@@ -1,6 +1,6 @@
 [package]
 name = "gemme-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Pure Rust + SIMD clean-room acceleration of GEMME (Global Epistasis Model for predicting Mutational Effects) with exact numerical parity"
 license = "MIT"

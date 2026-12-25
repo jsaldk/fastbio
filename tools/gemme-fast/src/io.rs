@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 
-use crate::tables::{aa_to_idx, AA, GAP_IDX};
+use crate::tables::{aa_to_idx, AA, AA_PARSE_LUT, GAP_IDX, WS_IDX};
 
 /// Parsed MSA in flat row-major layout (`n_seqs * npos` bytes, values `0..=19` for AA, `20` for gap).
 pub struct Alignment {
@@ -28,58 +28,125 @@ pub fn extract_prot_name(header: &str) -> String {
 }
 
 /// Read FASTA MSA matching `seqinr::read.alignment(aliFile, format="fasta")` + `ali[!ali %in% aa] = "-"`.
+/// Uses a streaming 1 MiB raw byte buffer and 256-byte LUT with no UTF-8 validation overhead.
 pub fn read_fasta_alignment(path: &Path) -> Result<Alignment, String> {
     let file = File::open(path)
         .map_err(|e| format!("failed to open alignment {}: {}", path.display(), e))?;
+    let file_len = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
     let mut reader = BufReader::with_capacity(1 << 20, file);
 
-    let mut line = String::with_capacity(256);
     let mut prot = String::new();
-    let mut data: Vec<u8> = Vec::with_capacity(1 << 20);
+    let mut data: Vec<u8> = Vec::with_capacity(file_len.max(1 << 16));
+    let mut header_buf: Vec<u8> = Vec::with_capacity(256);
+    let mut in_header = false;
+    let mut line_start = true;
+    let mut started = false;
     let mut n_seqs = 0usize;
     let mut npos = 0usize;
     let mut cur_len = 0usize;
-    let mut started = false;
+
+    let finalize_header = |hdr: &[u8], prot: &mut String, started: &mut bool| {
+        if !*started {
+            let s = String::from_utf8_lossy(hdr);
+            *prot = extract_prot_name(s.trim());
+            *started = true;
+        }
+    };
 
     loop {
-        line.clear();
-        let n = reader
-            .read_line(&mut line)
+        let buf = reader
+            .fill_buf()
             .map_err(|e| format!("I/O error reading {}: {}", path.display(), e))?;
-        if n == 0 {
+        if buf.is_empty() {
             break;
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed.starts_with('>') {
-            if !started {
-                prot = extract_prot_name(trimmed);
-                started = true;
-            } else {
-                if n_seqs == 1 {
-                    npos = cur_len;
-                } else if cur_len != npos {
-                    return Err(format!(
-                        "inconsistent alignment length at sequence {}: expected {}, got {}",
-                        n_seqs, npos, cur_len
-                    ));
+        let buf_len = buf.len();
+        let mut idx = 0usize;
+
+        while idx < buf_len {
+            if in_header {
+                if let Some(rel) = buf[idx..].iter().position(|&b| b == b'\n') {
+                    if !started {
+                        header_buf.extend_from_slice(&buf[idx..idx + rel]);
+                        finalize_header(&header_buf, &mut prot, &mut started);
+                        header_buf.clear();
+                    }
+                    in_header = false;
+                    line_start = true;
+                    idx += rel + 1;
+                } else {
+                    if !started {
+                        header_buf.extend_from_slice(&buf[idx..]);
+                    }
+                    idx = buf_len;
                 }
+                continue;
             }
-            n_seqs += 1;
-            cur_len = 0;
-        } else {
-            if !started {
-                return Err(format!("bad FASTA format in {}: missing '>' header", path.display()));
-            }
-            for &b in trimmed.as_bytes() {
-                if !b.is_ascii_whitespace() {
-                    data.push(aa_to_idx(b));
-                    cur_len += 1;
+
+            if line_start {
+                let b = buf[idx];
+                if b == b'>' {
+                    if started {
+                        if n_seqs == 1 {
+                            npos = cur_len;
+                        } else if cur_len != npos {
+                            return Err(format!(
+                                "inconsistent alignment length at sequence {}: expected {}, got {}",
+                                n_seqs, npos, cur_len
+                            ));
+                        }
+                    }
+                    n_seqs += 1;
+                    cur_len = 0;
+                    in_header = true;
+                    line_start = false;
+                    idx += 1;
+                    continue;
                 }
+                if b == b'\n' || b == b'\r' || b == b' ' || b == b'\t' {
+                    idx += 1;
+                    continue;
+                }
+                if !started {
+                    return Err(format!("bad FASTA format in {}: missing '>' header", path.display()));
+                }
+                line_start = false;
+            }
+
+            // Single-pass scan over sequence bytes using 256-byte LUT (no separate newline pre-scan).
+            let seg = &buf[idx..];
+            let old_len = data.len();
+            data.reserve(seg.len());
+            let mut written = 0usize;
+            let mut consumed = seg.len();
+            let mut hit_nl = false;
+            unsafe {
+                let dst = data.as_mut_ptr().add(old_len);
+                for (k, &b) in seg.iter().enumerate() {
+                    let v = *AA_PARSE_LUT.get_unchecked(b as usize);
+                    if v != WS_IDX {
+                        *dst.add(written) = v;
+                        written += 1;
+                    } else if b == b'\n' {
+                        consumed = k + 1;
+                        hit_nl = true;
+                        break;
+                    }
+                }
+                data.set_len(old_len + written);
+            }
+            cur_len += written;
+            idx += consumed;
+            if hit_nl {
+                line_start = true;
             }
         }
+
+        reader.consume(buf_len);
+    }
+
+    if in_header && !started {
+        finalize_header(&header_buf, &mut prot, &mut started);
     }
 
     if !started || n_seqs == 0 {

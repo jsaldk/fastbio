@@ -8,32 +8,54 @@ pub const AA: [u8; 20] = [
 ];
 
 pub const GAP_IDX: u8 = 20;
+pub const WS_IDX: u8 = 0xFF;
+
+/// Build 256-byte LUT mapping ASCII byte (case-insensitive) to `0..20`, `GAP_IDX`, or `WS_IDX`.
+const fn build_aa_parse_lut() -> [u8; 256] {
+    let mut lut = [GAP_IDX; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        lut[i] = match b {
+            b' ' | b'\t' | b'\r' | b'\n' | b'\x0b' | b'\x0c' => WS_IDX,
+            b'a' | b'A' => 0,
+            b'c' | b'C' => 1,
+            b'd' | b'D' => 2,
+            b'e' | b'E' => 3,
+            b'f' | b'F' => 4,
+            b'g' | b'G' => 5,
+            b'h' | b'H' => 6,
+            b'i' | b'I' => 7,
+            b'k' | b'K' => 8,
+            b'l' | b'L' => 9,
+            b'm' | b'M' => 10,
+            b'n' | b'N' => 11,
+            b'p' | b'P' => 12,
+            b'q' | b'Q' => 13,
+            b'r' | b'R' => 14,
+            b's' | b'S' => 15,
+            b't' | b'T' => 16,
+            b'v' | b'V' => 17,
+            b'w' | b'W' => 18,
+            b'y' | b'Y' => 19,
+            _ => GAP_IDX,
+        };
+        i += 1;
+    }
+    lut
+}
+
+/// 256-byte lookup table: standard AA -> `0..20`, ASCII whitespace -> `WS_IDX` (255), else `GAP_IDX` (20).
+pub const AA_PARSE_LUT: [u8; 256] = build_aa_parse_lut();
 
 /// Map ASCII byte (case-insensitive) to 0..20 (`AA` order), or `GAP_IDX` (20) for gaps/other.
 #[inline(always)]
 pub fn aa_to_idx(b: u8) -> u8 {
-    match b.to_ascii_lowercase() {
-        b'a' => 0,
-        b'c' => 1,
-        b'd' => 2,
-        b'e' => 3,
-        b'f' => 4,
-        b'g' => 5,
-        b'h' => 6,
-        b'i' => 7,
-        b'k' => 8,
-        b'l' => 9,
-        b'm' => 10,
-        b'n' => 11,
-        b'p' => 12,
-        b'q' => 13,
-        b'r' => 14,
-        b's' => 15,
-        b't' => 16,
-        b'v' => 17,
-        b'w' => 18,
-        b'y' => 19,
-        _ => GAP_IDX,
+    let v = AA_PARSE_LUT[b as usize];
+    if v == WS_IDX {
+        GAP_IDX
+    } else {
+        v
     }
 }
 

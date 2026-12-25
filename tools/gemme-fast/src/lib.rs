@@ -73,7 +73,7 @@ mod tests {
         let v_combi = rm.norm_pred_combi_vec.as_ref().unwrap();
         let g = aa_to_idx(b'G') as usize;
         assert!((v_combi[0] - m1[g * npos + 4]).abs() < 1e-12);
-        assert!((v_combi[1] - (m1[g * npos + 0] + m1[g * npos + 4])).abs() < 1e-12);
+        assert!((v_combi[1] - (m1[g * npos] + m1[g * npos + 4])).abs() < 1e-12);
         assert_eq!(aa_to_idx(b'-'), GAP_IDX);
     }
 
@@ -93,9 +93,9 @@ mod tests {
                 data.extend_from_slice(&prev);
                 continue;
             }
-            for j in 0..npos {
+            for &q in &query {
                 let r = next() % 100;
-                data.push(if r < 60 { query[j] } else if r < 70 { GAP_IDX } else { (next() % 20) as u8 });
+                data.push(if r < 60 { q } else if r < 70 { GAP_IDX } else { (next() % 20) as u8 });
             }
         }
         let trace: Vec<f64> = (0..npos).map(|_| (next() % 1000) as f64 / 97.0).collect();

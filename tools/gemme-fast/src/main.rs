@@ -12,9 +12,11 @@ use gemme_fast::io::{
 };
 use gemme_fast::tables::ReducedAlphabet;
 
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 fn print_usage() {
     eprintln!(
-        "gemme-fast 0.1.0 — Pure Rust + SIMD GEMME prediction engine\n\n\
+        "gemme-fast {VERSION} — Pure Rust + SIMD GEMME prediction engine\n\n\
          USAGE:\n\
          \x20 gemme-fast --ali <ali.fasta> --jet-res <prot_jet.res> [OPTIONS]\n\
          \x20 gemme-fast --compute-pred <prot> <ali.fasta> <TRUE|FALSE> <mutFile|none> [-t N]\n\n\
@@ -108,7 +110,7 @@ fn run() -> Result<(), String> {
                 return Ok(());
             }
             "-v" | "--version" => {
-                println!("gemme-fast 0.1.0");
+                println!("gemme-fast {VERSION}");
                 return Ok(());
             }
             "--compute-pred" => {
