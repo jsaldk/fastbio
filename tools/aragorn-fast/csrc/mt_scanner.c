@@ -514,8 +514,27 @@ void af_find_mt_trna(
   mt_trna_loop *dhit = (mt_trna_loop *)malloc((mtND+1)*sizeof(mt_trna_loop));
   mt_trna_tloop *thit = (mt_trna_tloop *)malloc((mtNTH+1)*sizeof(mt_trna_tloop));
   mt_trna_astem *ahit = (mt_trna_astem *)malloc((mtNA+1)*sizeof(mt_trna_astem));
+  int *d_next = (int *)malloc((mtND+1)*sizeof(int));
+  int *t_next = (int *)malloc((mtNTH+1)*sizeof(int));
+  int *gc_pref = (int *)malloc((lseq + 1)*sizeof(int));
+  int d_head[36];
+  int t_head[64];
+  uint64_t d_c_mask[6];
+  int _db, _dp1, _dp2, _dp3;
   mt_cds cdshit[1] = {{NULL, NULL, 0}}; (void)cdshit;
-  if (!dhit || !thit || !ahit) { free(dhit); free(thit); free(ahit); return; }
+  if (!dhit || !thit || !ahit || !d_next || !t_next || !gc_pref) {
+    free(dhit); free(thit); free(ahit); free(d_next); free(t_next); free(gc_pref);
+    return;
+  }
+  {
+    int acc = 0;
+    gc_pref[0] = 0;
+    for (size_t gi = 0; gi < lseq; gi++) {
+      uint8_t b = seq[gi];
+      acc += ((b == Cytosine) || (b == Guanine));
+      gc_pref[gi + 1] = acc;
+    }
+  }
   af_mt_gene_t te = { 0 };
   te.astem1 = 7; te.astem2 = 7; te.aatail = 1; te.spacer1 = 2; te.spacer2 = 1;
   te.dstem = 4; te.dloop = 7; te.cstem = 5; te.cloop = 7; te.var = 5;
@@ -1322,33 +1341,49 @@ void af_find_mt_trna(
   /* mt_DRLmaxlength must match a darm */
 
   for (i = 3; i <= 30; i++) dposmap[i] = 0;
+  for (i = 0; i < 36; i++) d_head[i] = -1;
   sf = sc - mt_DRLmaxlength - 1;
   sld = sf;
   if (ndh > 0)
    { s = dhit[0].pos;
-     for (nd = 0; nd < ndh; nd++)
+     for (nd = ndh - 1; nd >= 0; nd--)
       { se = dhit[nd].pos;
         if (se < s) s = se;
 	i = (int)(sc - se);
+	if ((unsigned)i < 36u) { d_next[nd] = d_head[i]; d_head[i] = nd; }
 	if (dposmap[++i] < 1) dposmap[i] = 1;
 	dposmap[++i] = 2;
 	if (dposmap[++i] < 1) dposmap[i] = 1; }
      s -= 4;
      if (s < sf) sf = s; }
+  for (nc = 0; nc < nch; nc++) {
+    const uint8_t *_cp = chit[nc].pos;
+    uint64_t _m = 0;
+    for (nd = 0; nd < ndh; nd++) {
+      int _sp2 = (int)(_cp - dhit[nd].pos) - (2 * dhit[nd].stem + dhit[nd].loop);
+      if ((unsigned)_sp2 <= 2u) {
+        int _off = (int)(sc - dhit[nd].pos);
+        if ((unsigned)_off < 36u) _m |= (1ULL << (_off + 4));
+      }
+    }
+    d_c_mask[nc] = _m;
+  }
 	
   /* build tarm exclusion map */
   /* 3' astems further from carm than */
   /* mt_TVRLmaxlength must match a tarm */
 
   for (i = 17; i <= 62; i++) tendmap[i] = 0;
+  for (i = 0; i < 64; i++) t_head[i] = -1;
   s2 = sc + mt_TVRLmaxlength + 17;
   sle = s2;
   if (nth > 0)
    { s = thit[0].end;
-     for (nt = 0; nt < nth; nt++)
+     for (nt = nth - 1; nt >= 0; nt--)
       { se = thit[nt].end;
 	    if (se > s) s = se;
 	    i = (int)(se - sc);
+	    if ((unsigned)i < 64u) { t_next[nt] = t_head[i]; t_head[i] = nt; }
 	    bondtype = thit[nt].bondtype;
 	    if (tendmap[i])
          { if (bondtype < tendmap[i]) tendmap[i] = bondtype; }
@@ -1496,15 +1531,11 @@ void af_find_mt_trna(
         abondtype = ahit[na].bondtype;
 	agcat = ((abondtype >> 4) + abondtype) & 0xf;
 
-  /* GC content */
+  /* GC content via O(1) prefix sum */
 
-    s = apos1;
 	aend2 = apos2 + astem;
 	nbase = (int)(aend2 - apos1) + 1;
-	igc = 0;
-	while (s <= aend2)
-         { k = *s++;
-           if (k >= Cytosine) if (k <= Guanine) igc++; }
+	igc = gc_pref[(aend2 - seq) + 1] - gc_pref[apos1 - seq];
         gcv = 10.0*(double)igc/(double)nbase;
 	if (gcv < 1.0)
          { if (gcv < 0.55) continue;
@@ -1631,10 +1662,11 @@ void af_find_mt_trna(
 
         NOST2:
            energy = 94.0 + ec + eas;
-           nd = -1;
            ndi = -1;
            ed = -INACTIVE;
-           while (++nd < ndh)
+           { int _d_off2 = (int)(sc - (aend1 + 2));
+             int _d_cur = (((unsigned)_d_off2 < 36u) && (d_c_mask[nc] & (1ULL << (_d_off2 + 4)))) ? d_head[_d_off2] : -1;
+             for (nd = _d_cur; nd >= 0; nd = d_next[nd])
             { dpos = dhit[nd].pos;
               spacer1 = (int)(dpos - aend1);
               if (spacer1 != 2) continue;
@@ -1765,7 +1797,7 @@ void af_find_mt_trna(
               if (e > ed)
                { ed = e;
                  ndi = nd;
-	         ti = k; }}
+	         ti = k; }}}
       if (ndi < 0) goto TVN;
       energy += ed;
       dpos = dhit[ndi].pos;
@@ -2133,13 +2165,13 @@ void af_find_mt_trna(
 
   /* choose tarm */
 
-           nt = -1;
            nti = -1;
            et = -INACTIVE;
-           while (++nt < nth)
+           { int _t_off_na = (int)(apos2 - sc);
+             int _t_cur = ((unsigned)_t_off_na < 64u) ? t_head[_t_off_na] : -1;
+             for (nt = _t_cur; nt >= 0; nt = t_next[nt])
             { tl = thit[nt].loop;
               if (tl > 11) continue;
-	      if (thit[nt].end != apos2) continue;
               tpos = thit[nt].pos;
               tstem = thit[nt].stem;
 
@@ -2215,7 +2247,7 @@ void af_find_mt_trna(
               if (e > et)
                { et = e;
                  nti = nt;
-                 tc = k; }}
+                 tc = k; }}}
 
         if (nti < 0) goto DN;
            energy += et;
@@ -2571,14 +2603,27 @@ void af_find_mt_trna(
        DN:
        if (dloop < 10) continue;
 
+  /* pre-check whether any darm has spacer1 in {1,2,3} and spacer2 in {1,2}, and any tarm ends at apos2 */
+
+       { int _t_off_na = (int)(apos2 - sc);
+         if ((unsigned)_t_off_na >= 64u || t_head[_t_off_na] < 0) continue; }
+       _db = (int)(sc - aend1);
+       if (_db < -1 || _db > 38) continue;
+       { uint64_t _dm = (d_c_mask[nc] >> (_db + 1)) & 7u;
+         if (_dm == 0) continue;
+         _dp1 = ((_dm & 4u) && (unsigned)(_db - 1) < 36u) ? d_head[_db - 1] : -1;
+         _dp2 = ((_dm & 2u) && (unsigned)(_db - 2) < 36u) ? d_head[_db - 2] : -1;
+         _dp3 = ((_dm & 1u) && (unsigned)(_db - 3) < 36u) ? d_head[_db - 3] : -1; }
+       if ((_dp1 < 0) && (_dp2 < 0) && (_dp3 < 0)) continue;
+
   /* choose tarm */
 
-          nt = -1;
           nti = -1;
           et = -INACTIVE;
-          while (++nt < nth)
+          { int _t_off_na = (int)(apos2 - sc);
+            int _t_cur = ((unsigned)_t_off_na < 64u) ? t_head[_t_off_na] : -1;
+            for (nt = _t_cur; nt >= 0; nt = t_next[nt])
 	   { tend = thit[nt].end;
-             if (tend != apos2) continue;
              e = thit[nt].energy;
 	     tpos = thit[nt].pos;
              tstem = thit[nt].stem;
@@ -2631,7 +2676,7 @@ void af_find_mt_trna(
                    e -= 3.0; }}
              if (e > et)
               { et = e;
-                nti = nt; }}
+                nti = nt; }}}
 
           if (nti < 0) continue;
           tpos = thit[nti].pos;
@@ -2645,13 +2690,19 @@ void af_find_mt_trna(
 	  ti = (int)(((bondtype >> 16) & 0xf) + ((bondtype >> 12) & 0xf) +
                ((bondtype >> 8) & 0xf));
 
-  /* choose darm */
+  /* choose darm (3-way ascending-nd merge over spacer1 in {1,2,3}) */
 
-          nd = -1;
           ndi = -1;
           ed = -INACTIVE;
-          while (++nd < ndh)
-           { dl = dhit[nd].loop;
+          while ((_dp1 >= 0) || (_dp2 >= 0) || (_dp3 >= 0))
+           { nd = 0x7fffffff;
+             if ((unsigned)_dp1 < (unsigned)nd) nd = _dp1;
+             if ((unsigned)_dp2 < (unsigned)nd) nd = _dp2;
+             if ((unsigned)_dp3 < (unsigned)nd) nd = _dp3;
+             if (nd == _dp1) _dp1 = d_next[_dp1];
+             else if (nd == _dp2) _dp2 = d_next[_dp2];
+             else _dp3 = d_next[_dp3];
+             dl = dhit[nd].loop;
              dstem = dhit[nd].stem;
              darm = 2*dstem + dl;
              dpos = dhit[nd].pos;
@@ -3591,6 +3642,9 @@ void af_find_mt_trna(
   free(dhit);
   free(thit);
   free(ahit);
+  free(d_next);
+  free(t_next);
+  free(gc_pref);
 }
 
 

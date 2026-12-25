@@ -550,9 +550,9 @@ Every tool in `fastbio` compiles to a single zero-dependency native binary (`ldd
       <td><sub>48/48 exact MD5 across all 17 subcommands (1t=16t)</sub></td>
     </tr>
     <tr>
-      <td><b><a href="tools/aragorn-fast/README.md">aragorn-fast</a></b><br><sub>ARAGORN v1.2.36 · <a href="http://www.ansikte.se/ARAGORN/">Code</a> · <a href="https://doi.org/10.1093/nar/gkh152">Paper</a></sub></td>
+      <td><b><a href="tools/aragorn-fast/README.md">aragorn-fast</a></b><br><sub>ARAGORN v1.2.36 (v0.2.0) · <a href="http://www.ansikte.se/ARAGORN/">Code</a> · <a href="https://doi.org/10.1093/nar/gkh152">Paper</a></sub></td>
       <td><sub>🟢 <b>CPU</b></sub></td>
-      <td><img height="20" src="assets/badges/cpu-16-9-69-9x.svg" alt="16.9-69.9x"><br><sub>69.9× introns · 43.8× E. coli · 40.3× 63M meta (16t; 5–6× 1t)</sub></td>
+      <td><img height="20" src="assets/badges/cpu-16-9-69-9x.svg" alt="16.9-69.9x"><br><sub>69.9× introns · +1.33× bact / +1.28× <code>-mt</code> (v0.2)</sub></td>
       <td><sub>22.2s → <b>0.55s</b> (63M meta) · 5.59s → <b>0.08s</b> (archaea <code>-i</code>)</sub></td>
       <td><sub>2M → <b>7–73M</b> RAM (0 VRAM)</sub></td>
       <td><sub>36/36 exact 0B diff (Prokka <code>-w</code>, <code>-q</code>, <code>-mt</code>, 1t=16t)</sub></td>

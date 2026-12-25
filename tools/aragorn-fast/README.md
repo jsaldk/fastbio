@@ -42,6 +42,38 @@ Human mtDNA x200 3.3 Mbp (-mt -w)     CPU 16t  16.9x  177.14s -> 10.51s         
 
 ---
 
+## v0.2.0 Improvements (CPU, v0.1.0 -> v0.2.0)
+
+Key optimizations in `v0.2.0` (exact 0-byte output difference vs `v0.1.0` and `1t == 16t` determinism):
+
+1. **O(1) mitochondrial D-arm/T-arm bucket indexing & spacer bitmask (`csrc/mt_scanner.c`):** Replaces repeated linear scans over `thit`/`dhit` with ascending-index bucket lists (`t_head`/`d_head`) and a 64-bit `d_c_mask` pre-filter covering `spacer1 in {1,2,3}` and `spacer2 in {0,1,2}`.
+2. **O(1) mitochondrial GC prefix sum (`csrc/mt_scanner.c`):** Replaces per-`ahit` byte loops with a single window-level `gc_pref` prefix sum.
+3. **Single-pass FASTA sequence encoding (`src/fasta.rs`):** Detects `>` and `LOCUS` record delimiters inline via existing `BASE_MAP` sentinel codes instead of three passes per line.
+4. **Unaligned-only ZMM loads (`csrc/kernels_avx512.c`):** Uses `_mm512_loadu_si512` everywhere (zero aligned `_mm512_load_*`/`_mm512_store_*` ops).
+
+Measured on a 32-core AMD EPYC 7452 (AVX2) against `aragorn-fast v0.1.0` on synthetic bacterial, archaeal, yeast, metagenome, and mitochondrial genomes:
+
+```
+Dataset / Mode                        Mode     Speedup   v0.1.0 -> v0.2.0     RSS v0.1.0 -> v0.2.0   Parity
+-------------------------------------------------------------------------------------------------------------
+Bacterial 4.7 Mbp (-l -gc11 -w)       CPU 1t     1.04x     0.28s -> 0.27s     11.0 MB -> 11.0 MB     0 B diff
+Bacterial 4.7 Mbp (-l -gc11 -w)       CPU 8t     1.20x     0.06s -> 0.05s     11.0 MB -> 11.0 MB     0 B diff
+Bacterial 4.7 Mbp (-l -gc11 -w)       CPU 16t    1.33x     0.04s -> 0.03s     11.0 MB -> 11.0 MB     0 B diff
+Bacterial 4.7 Mbp (-l -gc11 -t -w)    CPU 1t     1.06x     0.18s -> 0.17s     11.0 MB -> 11.0 MB     0 B diff
+Archaea 2.3 Mbp (-l -gc11 -t -i -w)   CPU 16t    1.00x     0.09s -> 0.09s      6.0 MB ->  6.0 MB     0 B diff
+Yeast 12.2 Mbp 16c (-l -gc11 -w)      CPU 1t     1.03x     0.63s -> 0.61s     26.0 MB -> 26.0 MB     0 B diff
+Yeast 12.2 Mbp 16c (-l -gc11 -w)      CPU 16t    1.25x     0.10s -> 0.08s     26.0 MB -> 26.0 MB     0 B diff
+Metagenome 20 Mbp 20c (-l -gc11 -w)   CPU 1t     1.03x     1.23s -> 1.20s     41.0 MB -> 41.0 MB     0 B diff
+Metagenome 20 Mbp 20c (-l -gc11 -w)   CPU 8t     1.14x     0.24s -> 0.21s     41.0 MB -> 41.0 MB     0 B diff
+Metagenome 20 Mbp 20c (-l -gc11 -w)   CPU 16t    1.21x     0.17s -> 0.14s     41.0 MB -> 41.0 MB     0 B diff
+mtDNA 0.5 Mbp 30c (-mt -w)            CPU 1t     1.27x    25.19s -> 19.82s     3.0 MB ->  4.0 MB     0 B diff
+mtDNA 0.5 Mbp 30c (-mt -w)            CPU 8t     1.28x     3.46s ->  2.71s     3.0 MB ->  3.0 MB     0 B diff
+mtDNA 0.5 Mbp 30c (-mt -w)            CPU 16t    1.28x     1.79s ->  1.40s     3.0 MB ->  3.0 MB     0 B diff
+mtDNA 0.5 Mbp 30c (-mtmam -w)         CPU 16t    1.25x     1.63s ->  1.30s     3.0 MB ->  3.0 MB     0 B diff
+```
+
+---
+
 ## Drop-In Usage
 
 `aragorn-fast` (and the portable drop-in `wrappers/aragorn` script) accepts the exact ARAGORN v1.2.36 command-line syntax, plus optional `--threads N` (or `ARAGORN_THREADS=N`), `.gz` inputs, and `-` for stdin:

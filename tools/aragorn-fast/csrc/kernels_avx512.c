@@ -23,7 +23,7 @@ static inline __m512i make_lut512_6(uint8_t a, uint8_t c, uint8_t g, uint8_t t) 
 }
 
 static inline __m512i make_pair_lut512(uint8_t base) {
-    return _mm512_load_si512((const void *)PAIR_LUT_64[base < 6 ? base : 5]);
+    return _mm512_loadu_si512((const void *)PAIR_LUT_64[base < 6 ? base : 5]);
 }
 
 void af_revcomp_avx512(const uint8_t *src, uint8_t *dst, size_t n) {

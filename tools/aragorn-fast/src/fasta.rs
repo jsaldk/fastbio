@@ -225,21 +225,10 @@ impl SequenceReader {
             if !self.next_line(&mut line)? {
                 break;
             }
-            if let Some(gt_pos) = line.iter().position(|&b| b == b'>') {
-                if gt_pos > 0 {
-                    encode_fasta_line(&line[..gt_pos], &mut bases, &mut ngc);
-                }
-                self.pending_line = Some(line[gt_pos..].to_vec());
+            if let Some(split_pos) = encode_fasta_line_until_delim(&line, &mut bases, &mut ngc) {
+                self.pending_line = Some(line[split_pos..].to_vec());
                 break;
             }
-            if let Some(lpos) = find_locus_token(&line) {
-                if lpos > 0 {
-                    encode_fasta_line(&line[..lpos], &mut bases, &mut ngc);
-                }
-                self.pending_line = Some(line[lpos..].to_vec());
-                break;
-            }
-            encode_fasta_line(&line, &mut bases, &mut ngc);
         }
 
         if bases.is_empty() {
@@ -458,14 +447,26 @@ fn starts_with_locus(s: &[u8]) -> bool {
     s.len() >= 5 && s[..5].eq_ignore_ascii_case(b"LOCUS")
 }
 
-fn find_locus_token(line: &[u8]) -> Option<usize> {
-    if line.len() < 5 {
-        return None;
-    }
-    for i in 0..=line.len() - 5 {
-        if (line[i] == b'L' || line[i] == b'l') && line[i..i + 5].eq_ignore_ascii_case(b"LOCUS") {
+#[inline]
+fn encode_fasta_line_until_delim(line: &[u8], bases: &mut Vec<u8>, ngc: &mut usize) -> Option<usize> {
+    bases.reserve(line.len());
+    let mut i = 0usize;
+    while i < line.len() {
+        let code = BASE_MAP[line[i] as usize];
+        if code >= 0 {
+            let u = code as u8;
+            if u == BASE_C || u == BASE_G {
+                *ngc += 1;
+            }
+            bases.push(u);
+        } else if code == MAP_GT
+            || (code == MAP_L
+                && i + 5 <= line.len()
+                && line[i..i + 5].eq_ignore_ascii_case(b"LOCUS"))
+        {
             return Some(i);
         }
+        i += 1;
     }
     None
 }

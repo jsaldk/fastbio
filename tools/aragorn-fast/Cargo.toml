@@ -1,6 +1,6 @@
 [package]
 name = "aragorn-fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "GPL-2.0-only"
 description = "Clean-room, multithreaded Rust + C11 SIMD reimplementation of ARAGORN v1.2.36 for tRNA, mtRNA, and tmRNA detection"
