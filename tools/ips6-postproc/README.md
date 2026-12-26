@@ -9,7 +9,8 @@ Zero-dependency, pure-`std` Rust prototype (MIT) for InterProScan v6 `ADD_XREFS`
 - **`xref-lookup <interpro_dir> <ipr_acc>...`**: loads `databases.json`, `goterms.json`, `goterms.ipr.json`, `pathways.json`, and `pathways.ipr.json`, resolves GO categories (`P`/`C`/`F`) and pathway databases (`t`/`w`/`k`/`r`), and emits JSON arrays of `{accession, goXRefs, pathwayXRefs}` objects matching `ProcessXrefs.groovy`.
 - **`add-xrefs <matches.json> <entries.idx|-> <interpro_dir|-> <out.json> [--go] [--pathways] [--panther-paint <dir|->]`**: end-to-end enrichment matching `ProcessXrefs.groovy` (signature/entry metadata, library version backfill + `PIRSR` override, optional GO/pathway xrefs, optional PANTHER paint annotations, `InterPro-N` skip, and no-match sequence preservation) using the cached `IPS6IDX1` index (or automatic `entries.json` fallback when absent) and streaming `BufWriter` JSON output.
 - **`add-xrefs-dir <input_dir> <interpro_dir|-> <panther_paint_dir|-> <add_go_terms> <add_pathways> <output_dir> [--entries-idx <path|->]`**: Nextflow-compatible directory-walk mode matching `bin/add-xrefs.groovy` positional arguments. Recursively collects `*.json` files in deterministic relative-path order, writes `1.json`, `2.json`, ... with `BufWriter`, shares entry/xref/paint caches across the batch, supports `interpro_dir == "-"` (PANTHER-only mode without InterPro metadata), and falls back to reading `entries.json` directly when `entries.idx` is absent.
-- **`ips6_postproc::repr`**: unit-tested exact maximum-coverage independent set solver for `REPRESENTATIVE_LOCATIONS` (`max_locations_per_group = 20`, `overlap_threshold = 0.3`, tie-break preferring `representative_rank == 0`, then lower rank sum, then parsimony).
+- **`repr-locations <matches.json> <out.json>`**: selects representative locations per sequence using the exact maximum-coverage independent set solver (`max_locations_per_group = 20`, `overlap_threshold = 0.3`, tie-break preferring `representative_rank == 0`, then lower rank sum, then parsimony), skipping `InterPro-N` and preserving no-match sequences.
+- **`repr-locations-dir <input_dir> <output_dir>`**: Nextflow-compatible directory-walk mode matching `bin/select-repr-locations.groovy` positional arguments. Recursively collects `*.json` files in deterministic relative-path order and writes `1.json`, `2.json`, ... with `BufWriter`.
 
 ## Build and Test
 
@@ -19,7 +20,7 @@ cargo test --release --offline
 cargo build --release --offline
 ```
 
-Output binary: `target/release/ips6-postproc` (519 KB stripped, LTO enabled, zero external crates).
+Output binary: `target/release/ips6-postproc` (579,792 bytes stripped, LTO enabled, zero external crates). Test suite: 19/19 passing (18 lib + 1 bin).
 
 ## Usage
 
@@ -41,6 +42,10 @@ ips6-postproc add-xrefs-dir inputs/ interpro/109.0 paint/ true true outputs/ --e
 
 # PANTHER-only mode without InterPro metadata
 ips6-postproc add-xrefs-dir inputs/ - paint/ false false outputs/
+
+# Select representative locations (single file or Nextflow directory-walk mode)
+ips6-postproc repr-locations enriched.json out.json
+ips6-postproc repr-locations-dir inputs/ outputs/
 ```
 
 ## Measured Benchmarks (InterPro 109.0 `entries.json`)
@@ -99,6 +104,29 @@ add-xrefs-dir (interpro_dir = "-")      -              -            10/10 output
 ```
 
 Parity vs `combined-with-xrefs.json.gz`: `seq_same=True`, `go_ref=1040` / `go_out=1040`, `entry_acc_same=2214/2216` (fixture uses older InterPro database versions: HAMAP `2025_01` vs `2026_01`, NCBIFAM `18.0` vs `19.0`, PROSITE `2025_01` vs `2026_01`, Pfam `38.1` vs `38.2`, and omits pathway xrefs).
+
+## Tranche 5-6: `REPRESENTATIVE_LOCATIONS` and Nextflow 26.04.3 End-to-End Smoke
+
+Environment: Linux x86_64 (128 CPUs), Nextflow `26.04.3` offline, InterPro `109.0`, Java 17, Apptainer `1.2.5`. Input: InterProScan `6.0.3.0` bundled `tests/data/combined/combined.json.gz` (101 sequences, 2,216 matches) + `tests/data/panther/paint.tar.gz` (63 paint files) + `tests/data/sequences/faa.db` (exercised directly through `ADD_XREFS -> REPRESENTATIVE_LOCATIONS -> WRITE_JSON / WRITE_TSV / WRITE_GFF3`).
+
+Stock ran the exact upstream `modules/add_xrefs` and `modules/representative_locations` inside `interpro-groovy-4.0.27-1.img` (Apptainer + JVM/Groovy); the drop-in override replaced only those two processes with host `ips6-postproc add-xrefs-dir --entries-idx` and `ips6-postproc repr-locations-dir`.
+
+```text
+Process                   Mode            Duration   Realtime   Peak RSS    Peak VMem   Speedup (RT)  RSS Ratio
+------------------------  --------------  ---------  ---------  ----------  ----------  ------------  ---------
+ADD_XREFS (1)             Stock (Groovy)  8.6 s      6.8 s      1.4 GB      46.1 GB     1.0x          1.0x
+ADD_XREFS (1)             ips6-postproc   778 ms     614 ms     105.5 MB    111.2 MB    11.1x         13.6x lower
+REPRESENTATIVE_LOCATIONS  Stock (Groovy)  15.7 s     14.0 s     1.8 GB      44.2 GB     1.0x          1.0x
+REPRESENTATIVE_LOCATIONS  ips6-postproc   577 ms     453 ms     138.9 MB    145.0 MB    30.9x         13.3x lower
+Combined postproc         Stock (Groovy)  24.3 s     20.8 s     1.8 GB      46.1 GB     1.0x          1.0x
+Combined postproc         ips6-postproc   1.36 s     1.07 s     138.9 MB    145.0 MB    19.5x         13.3x lower
+```
+
+Output parity (stock vs `ips6-postproc`, exact same byte sizes across all three formats):
+
+- **`out.tsv`**: `16,692,480` B, 3,939/3,939 lines, **byte-for-byte identical**.
+- **`out.json`**: `53,076,814` B, **100/101 sequences identical**; 1 sequence (`sp|P27918|PROP_HUMAN`, len 469) differed on a single `representative` flag tie-break (`G3DSA:2.20.100.10` `Homologous_superfamily` 63-134 vs `PS50092` `Repeat` 77-134, both `representativeInfo: null`).
+- **`out.gff3`**: `699,256` B, **5,339/5,341 lines identical**; only the corresponding 2 `representative=` lines on `sp|P27918|PROP_HUMAN` swapped.
 
 ## License
 
