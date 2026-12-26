@@ -39,6 +39,28 @@ class ExplorerTests(unittest.TestCase):
         self.assertEqual(result["rows"][0]["symbol"], "[unknown] 0xabc")
         self.assertEqual(result["bins"][0], 1)
 
+    def test_nested_image_and_symbol(self):
+        self.assertEqual(explorer.split_image("fn (a) (/opt/build (release)/lib.so)"),
+                         ("fn (a)", "/opt/build (release)/lib.so"))
+        with self.assertRaises(ValueError):
+            explorer.split_image("broken (lib (a)) extra)")
+
+    def test_count_completed_trials_once_per_catalog_tool(self):
+        paths = []
+        for i, (tool, status, pairs) in enumerate([
+            ("mmseqs-fast", "no win", 8), ("mmseqs-fast", "eligible", 8),
+            ("catpred-fast", "variant parity mismatch", 8), ("jet2-fast", "no win", 7),
+            ("openmm-opt", "eligible", 8),
+        ]):
+            path = self.root / str(i)
+            path.write_text(json.dumps(dict(tool=tool, kind="profile", summary={"pairs_requested": 8},
+                                            rows=[{"status": status, "pairs": pairs}])))
+            paths.append(path)
+        data = explorer.assemble(paths, [])
+        self.assertEqual(data["timed_tools"], ["mmseqs-fast"])
+        self.assertEqual(data["catalog_count"], sum(g in ("Native", "Python", "Additional")
+                                                   for g in data["tools"].values()))
+
     def test_malformed_and_empty_samples(self):
         path = self.root / "input.txt"
         for text in ("", "time,ip\n", "1.20: bc test (a)\nmissing\n"):

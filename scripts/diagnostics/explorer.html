@@ -42,6 +42,7 @@ strong,.ok{color:var(--accent)}.warn{color:#ffc580}
 <header>FASTBIO <span>LOCAL REPORT</span></header>
 <h1>Execution explorer</h1>
 <p id="progress"></p>
+<p id="timing"></p>
 <div class="controls">
 <label>Tool<select id="tool"></select></label>
 <label>Evidence<select id="run"></select></label>
@@ -155,6 +156,7 @@ function change(){
 }
 const names=Object.keys(data.tools), seen=Object.keys(data.reports);
 $("progress").textContent=seen.length+" of "+names.length+" tools with evidence · "+(names.length-seen.length)+" unreported";
+$("timing").textContent=data.timed_tools.length+" of "+data.catalog_count+" catalog tools with completed paired trials · Verify workloads separately";
 for(const group of ["With reports","Native","Python","Additional","Opt-in","Other"]){
   const items=group==="With reports"?seen.sort():names.filter(n=>!data.reports[n]&&data.tools[n]===group);
   if(!items.length) continue;

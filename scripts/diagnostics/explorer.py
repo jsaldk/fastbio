@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 REPORTS = ("coverage", "divergence", "profile")
-SAMPLE = re.compile(r"\s*(\d+\.\d+):\s+((?:0x)?[a-fA-F0-9]+)\s+(.+)\s+\((.*)\)\s*$")
+SAMPLE = re.compile(r"\s*(\d+\.\d+):\s+((?:0x)?[a-fA-F0-9]+)\s+(.+)\s*$")
 
 
 def catalog(root=ROOT):
@@ -34,6 +34,19 @@ def catalog(root=ROOT):
     return tools
 
 
+def split_image(value):
+    """Split the balanced final DSO field, preserving parentheses on either side."""
+    if value.endswith(")"):
+        depth = 0
+        for index in range(len(value) - 1, -1, -1):
+            depth += (value[index] == ")") - (value[index] == "(")
+            if depth == 0:
+                if index > 0 and value[index - 1].isspace() and value[:index].strip():
+                    return value[:index].strip(), value[index + 1:-1]
+                break
+    raise ValueError(f"expected a final parenthesized image in {value!r}")
+
+
 def samples(path):
     """Parse perf script -F time,ip,sym,dso. Keep distinct DSOs and symbols."""
     with path.open(encoding="utf-8") as stream:
@@ -43,8 +56,9 @@ def samples(path):
             match = SAMPLE.fullmatch(line)
             if not match:
                 raise ValueError(f"{path}:{i}: expected perf script -F time,ip,sym,dso")
-            time, ip, symbol, dso = match.groups()
-            yield float(time), (dso, symbol.strip() if symbol.strip() != "[unknown]" else f"[unknown] {ip}")
+            time, ip, value = match.groups()
+            symbol, dso = split_image(value.rstrip())
+            yield float(time), (dso, symbol if symbol != "[unknown]" else f"[unknown] {ip}")
 
 
 def timeline(path, limit=48, bins=32):
@@ -91,6 +105,17 @@ def report(path):
     return item.get("tool"), {k: item[k] for k in ("kind", "summary", "rows")}
 
 
+def completed_profile(item):
+    """Only count entire trial reports. Input and executable provenance need separate review."""
+    if item["kind"] != "profile" or not item["rows"]:
+        return False
+    count = item["summary"].get("pairs_requested")
+    return (type(count) is int and count >= 4 and count % 2 == 0
+            and not item["summary"].get("invalid_baseline")
+            and all(row.get("status") in ("eligible", "no win") and row.get("pairs") == count
+                    for row in item["rows"]))
+
+
 def assemble(paths, traces):
     tools = catalog()
     reports = {}
@@ -110,7 +135,9 @@ def assemble(paths, traces):
             raise ValueError("--samples expects TOOL=PATH")
         path = Path(filename)
         add(tool, path, timeline(path))
-    return dict(tools=tools, reports=reports)
+    listed = [name for name, group in tools.items() if group in ("Native", "Python", "Additional")]
+    timed = [name for name in listed if any(map(completed_profile, reports.get(name, [])))]
+    return dict(tools=tools, reports=reports, catalog_count=len(listed), timed_tools=timed)
 
 
 def render(data):
@@ -136,10 +163,11 @@ def main():
                 dest.write(html)
         if args.inventory:
             fields = ("samples", *REPORTS)
-            print("tool", "group", *fields, sep="\t")
+            print("tool", "group", *fields, "completed_profiles", sep="\t")
             for tool, group in data["tools"].items():
                 counts = Counter(x["kind"] for x in data["reports"].get(tool, []))
-                print(tool, group, *(counts[k] for k in fields), sep="\t")
+                complete = sum(map(completed_profile, data["reports"].get(tool, [])))
+                print(tool, group, *(counts[k] for k in fields), complete, sep="\t")
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
 

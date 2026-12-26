@@ -50,6 +50,9 @@ python3 -m unittest discover -s scripts/diagnostics -p test_explorer.py
 ```
 
 Repeat `--samples` for independent recordings. Each report is selectable.
-A nonzero inventory cell counts supplied reports, including failed comparisons.
-A zero means evidence was not supplied. The inventory never counts a report
-as a passing test or assumes every backend ran.
+Kind columns count supplied reports, including failed comparisons. The
+completed_profiles column requires a full set of timing pairs with valid
+output checks for every variant. The headline counts each catalog tool once,
+even if several runs completed. Opt-in and standalone tools stay separate.
+A fixture can also complete, so verify workload provenance before reporting
+real benchmark coverage. A zero does not establish a failure.
