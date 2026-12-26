@@ -7,6 +7,7 @@ Zero-dependency, pure-`std` Rust prototype (MIT) for InterProScan v6 `LOAD_SEQUE
 - **`index <entries.json> <out.idx>`**: parses InterPro `entries.json` (uniform 6-field objects) into a compact binary index (`IPS6IDX1`) with interned `database`, `type`, and `representative.type` tables, deduplicated `integrated` strings, and a lexicographically sorted 32-byte record array.
 - **`lookup <out.idx> <acc>...`**: performs on-disk `O(log N)` binary search over the sorted record array without loading the JSON or string pool into memory, emitting JSON matching the `entries.json` entry schema (`null` for missing accessions).
 - **`xref-lookup <interpro_dir> <ipr_acc>...`**: loads `databases.json`, `goterms.json`, `goterms.ipr.json`, `pathways.json`, and `pathways.ipr.json`, resolves GO categories (`P`/`C`/`F`) and pathway databases (`t`/`w`/`k`/`r`), and emits JSON arrays of `{accession, goXRefs, pathwayXRefs}` objects matching `ProcessXrefs.groovy`.
+- **`combine-matches <output_dir> <input.json|dir>... [--chunk-size <N>]`**: replaces InterProScan v6 `COMBINE_MATCHES` (`ProcessCombine.groovy`). Merges per-member match JSON files keyed by sequence MD5 (`seqMd5 -> { modelAcc -> match }`), sorts `seqMd5` keys lexicographically, preserves first-seen model key order with last-write-wins overwrite on duplicate `(seqMd5, modelAcc)` pairs (matching `LinkedHashMap.putAll`), skips empty `{}` files (emitting `{}` to `1.json` when all inputs are empty to satisfy `arity: '1..*'`), and writes chunked `1.json`, `2.json`, ... via `BufWriter` (default `--chunk-size 1000`, `0` for single-file output).
 - **`add-xrefs <matches.json> <entries.idx|-> <interpro_dir|-> <out.json> [--go] [--pathways] [--panther-paint <dir|->]`**: end-to-end enrichment matching `ProcessXrefs.groovy` (signature/entry metadata, library version backfill + `PIRSR` override, optional GO/pathway xrefs, optional PANTHER paint annotations, `InterPro-N` skip, and no-match sequence preservation) using the cached `IPS6IDX1` index (or automatic `entries.json` fallback when absent) and streaming `BufWriter` JSON output.
 - **`add-xrefs-dir <input_dir> <interpro_dir|-> <panther_paint_dir|-> <add_go_terms> <add_pathways> <output_dir> [--entries-idx <path|->]`**: Nextflow-compatible directory-walk mode matching `bin/add-xrefs.groovy` positional arguments. Recursively collects `*.json` files in deterministic relative-path order, writes `1.json`, `2.json`, ... with `BufWriter`, shares entry/xref/paint caches across the batch, supports `interpro_dir == "-"` (PANTHER-only mode without InterPro metadata), and falls back to reading `entries.json` directly when `entries.idx` is absent.
 - **`repr-locations <matches.json> <out.json>`**: selects representative locations per sequence using the exact maximum-coverage independent set solver (`max_locations_per_group = 20`, `overlap_threshold = 0.3`, tie-break preferring `representative_rank == 0`, then lower rank sum, then parsimony), skipping `InterPro-N` and preserving no-match sequences.
@@ -25,7 +26,7 @@ cargo test --release --offline
 cargo build --release --offline
 ```
 
-Output binary: `target/release/ips6-postproc` (882,768 bytes, LTO enabled, zero external crates). Test suite: 31/31 passing (30 lib + 1 bin).
+Output binary: `target/release/ips6-postproc` (899,848 bytes, LTO enabled, zero external crates). Test suite: 36/36 passing (35 lib + 1 bin).
 
 ## Usage
 
@@ -38,6 +39,9 @@ ips6-postproc lookup entries.idx ANF00015 IPR000001
 
 # Resolve GO and pathway xrefs for InterPro accessions
 ips6-postproc xref-lookup interpro/109.0 IPR000003 IPR000023 IPR999999
+
+# Combine per-member match JSON files into sorted chunks (matches ProcessCombine.groovy)
+ips6-postproc combine-matches combined/ shards/ --chunk-size 1000
 
 # Enrich a combined matches JSON file end-to-end
 ips6-postproc add-xrefs matches.json entries.idx interpro/109.0 out.json --go --pathways --panther-paint paint/
@@ -244,6 +248,19 @@ WRITE_JSON                write-json           1.2 s      550 ms    2.2x      14
 `*` Measured via standalone `/usr/bin/time`; Nextflow polled `0` because the 16 ms subprocess exited before sampling.
 
 See [`nextflow_ips6_postproc.config`](nextflow_ips6_postproc.config) for generic Nextflow CLI templates covering all six stages.
+
+## Tranche 12: `COMBINE_MATCHES` (`ProcessCombine.groovy`)
+
+Split InterProScan `6.0.3.0` `tests/data/combined/combined.json.gz` (101 sequences, 2,216 matches) into 18 per-library JSON shards plus 1 empty `{}` shard and recombined on Linux x86_64 (median of 5 runs via `/usr/bin/time`):
+
+```text
+Mode                             Wall Time   Peak RSS    Parity
+-------------------------------  ----------  ----------  ----------------------------------------------------
+Python ProcessCombine mirror     129.8 ms    33.2 MiB    baseline (3,321,446 bytes)
+ips6-postproc combine-matches    67.3 ms     24.0 MiB    byte-exact vs Python mirror, JSON-exact vs original
+```
+
+Speedup: `1.93x` wall, `1.38x` RSS reduction. Chunked mode (`--chunk-size 25`) also matched the Python mirror byte-for-byte across all 5 output files (`1.json` through `5.json`, 25+25+25+25+1 = 101 sequences).
 
 ## License
 

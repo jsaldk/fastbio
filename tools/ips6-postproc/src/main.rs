@@ -1,4 +1,5 @@
 use ips6_postproc::add_xrefs::{run_add_xrefs, run_add_xrefs_dir, AddXRefsOptions};
+use ips6_postproc::combine::run_combine_matches;
 use ips6_postproc::index::{build_index, format_lookup_json, IndexReader};
 use ips6_postproc::repr::{run_repr_locations, run_repr_locations_dir};
 use ips6_postproc::seqdb::{load_sequences, LoadSequencesOptions};
@@ -18,6 +19,7 @@ USAGE:
   ips6-postproc index <entries.json> <out.idx>
   ips6-postproc lookup <out.idx> <acc>...
   ips6-postproc xref-lookup <interpro_dir> <ipr_acc>...
+  ips6-postproc combine-matches <output_dir> <input.json|dir>... [--chunk-size <N>]
   ips6-postproc add-xrefs <matches.json> <entries.idx|-> <interpro_dir|-> <out.json> [--go] [--pathways] [--panther-paint <dir|->]
   ips6-postproc add-xrefs-dir <input_dir> <interpro_dir|-> <panther_paint_dir|-> <add_go_terms> <add_pathways> <output_dir> [--entries-idx <path|->]
   ips6-postproc repr-locations <matches.json> <out.json>
@@ -112,6 +114,48 @@ fn run() -> Result<(), String> {
                 results.push(db.lookup(acc)?);
             }
             println!("{}", format_xrefs_json(&results));
+            Ok(())
+        }
+        "combine-matches" => {
+            let mut chunk_size = 1000usize;
+            let mut positional: Vec<String> = Vec::new();
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--chunk-size" => {
+                        i += 1;
+                        if i >= args.len() {
+                            return Err("--chunk-size requires an integer".to_string());
+                        }
+                        chunk_size = args[i]
+                            .parse::<usize>()
+                            .map_err(|e| format!("invalid --chunk-size '{}': {}", args[i], e))?;
+                    }
+                    flag if flag.starts_with("--") => {
+                        return Err(format!("unknown combine-matches option '{}'", flag));
+                    }
+                    val => positional.push(val.to_string()),
+                }
+                i += 1;
+            }
+            if positional.len() < 2 {
+                print_usage();
+                return Err(
+                    "combine-matches requires <output_dir> <input.json|dir>...".to_string(),
+                );
+            }
+            let output_dir = Path::new(&positional[0]);
+            let inputs: Vec<PathBuf> = positional[1..].iter().map(PathBuf::from).collect();
+            let stats = run_combine_matches(&inputs, output_dir, chunk_size)?;
+            eprintln!(
+                "combine-matches: files={} (empty={}), seqs={}, matches={}, overwritten={}, out_files={}",
+                stats.files,
+                stats.empty_files,
+                stats.sequences,
+                stats.matches,
+                stats.duplicate_keys_overwritten,
+                stats.output_files
+            );
             Ok(())
         }
         "add-xrefs" => {
