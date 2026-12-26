@@ -69,6 +69,8 @@ for i, seq in enumerate(Path(arg('-i')).read_text().splitlines()[1::2]):
                          ENZO_PROTT5_EXACT="1", ENZO_PROTT5_NATIVE="1", ENZO_PROTT5_EXACT_RUNTIME="A",
                          ENZO_PROTT5_CACHE_DIR=str(self.root), ENZO_PROTT5_NATIVE_MAX_TOKENS="5000")
         env.start()
+        os.environ.pop("CATAPRO_CUDA_LIB", None)
+        os.environ.pop("ENZO_PROTT5_EXACT_LIBS", None)
         self.addCleanup(env.stop)
 
     def calls(self):
@@ -102,6 +104,29 @@ for i, seq in enumerate(Path(arg('-i')).read_text().splitlines()[1::2]):
         os.environ["ENZO_PROTT5_NATIVE_MAX_TOKENS"] = "2048"
         compute()
         self.assertEqual(self.calls(), 7)
+
+    def test_companion_identity(self):
+        runner = load_runner(RUNNERS[0])
+
+        def key():
+            return runner._exact_recipe(self.bin, self.weights, 5000, "A", "test", ["A"])
+
+        original = key()
+        lib = self.root / "libcatapro_cuda_cu12.so"
+        lib.write_bytes(b"first")
+        first = key()
+        self.assertNotEqual(first, original)
+        lib.write_bytes(b"other")
+        self.assertNotEqual(first, key())
+        plugin = self.root / "custom.so"
+        plugin.write_bytes(b"plugin")
+        for variable in ("CATAPRO_CUDA_LIB", "ENZO_PROTT5_EXACT_LIBS"):
+            previous = key()
+            with patch.dict(os.environ, {variable: str(plugin)}):
+                self.assertNotEqual(previous, key())
+        with patch.dict(os.environ, {"ENZO_PROTT5_EXACT_LIBS": str(self.root / "absent")}):
+            with self.assertRaises(FileNotFoundError):
+                key()
 
     def test_malformed_and_truncated_cache(self):
         ref = run(RUNNERS[0], ["A"])["A"]

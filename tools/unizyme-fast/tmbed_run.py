@@ -569,13 +569,39 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _companion_digests(binary):
+    """Fingerprint installed CataPro candidates without loading shared objects.
+
+    The native loader may fall through from CUDA 13 to CUDA 12. Hash all
+    candidates in search order, including optional deployment-specific paths.
+    """
+    base = Path(binary).resolve().parent
+    dirs = [base, base.parent, Path.home() / ".local/share/fastbio/catapro-fast/lib"]
+    if "LD_LIBRARY_PATH" in os.environ:
+        dirs.extend(Path(p) for p in os.environ["LD_LIBRARY_PATH"].split(os.pathsep))
+    names = ("libcatapro_cuda.so", "libcatapro_cuda_cu12.so", "libcatapro_fast.so")
+    candidates = []
+    override = os.environ.get("CATAPRO_CUDA_LIB")
+    if override:
+        # A bare soname is searched via the system loader. Require a specific
+        # path for unambiguous resolution in exact mode.
+        if not Path(override).is_absolute():
+            raise ValueError("use an absolute CATAPRO_CUDA_LIB in exact mode")
+        candidates.append(Path(override))
+    candidates.extend(d / name for d in dirs for name in names if (d / name).is_file())
+    candidates.extend(Path(p) for p in os.environ.get("ENZO_PROTT5_EXACT_LIBS", "").split(os.pathsep) if p)
+    paths = dict.fromkeys(p.resolve(strict=True) for p in candidates)
+    return [(str(p), _sha256_file(p)) for p in paths]
+
+
 def _exact_recipe(binary, weights, max_tokens, runtime, device, inputs):
     # Include the ordered request. Filtering individual hits changes batch shapes
     # and can change fp16 rounding in the remaining rows.
     import json
 
-    recipe = ["native-v1", "cuda", "auto", "fp16", EMBEDDING_DIM, max_tokens,
-              _sha256_file(Path(binary)), _sha256_file(weights), runtime, device, inputs]
+    recipe = ["native-v2", "cuda", "auto", "fp16", EMBEDDING_DIM, max_tokens,
+              _sha256_file(Path(binary)), _sha256_file(weights), _companion_digests(binary),
+              runtime, device, inputs]
     return hashlib.sha256(json.dumps(recipe, separators=(",", ":")).encode()).hexdigest()
 
 

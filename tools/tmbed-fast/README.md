@@ -39,7 +39,17 @@ and `ENZO_PROTT5_EXACT_RUNTIME` (a fixed deployment identifier covering the CUDA
 driver, libraries and numerical settings). Keep binaries and weights immutable
 during a run. Change the runtime identifier whenever those settings change.
 
-Each lookup hashes the encoder executable and weights. The key also includes GPU
+Each lookup hashes the full executable and weights, including on warm hits.
+It also hashes the absolute `CATAPRO_CUDA_LIB` override and installed
+`libcatapro_cuda.so`, `libcatapro_cuda_cu12.so` and `libcatapro_fast.so` files
+beside the executable, one directory above, under the user installation's
+`lib` directory and on `LD_LIBRARY_PATH`. Include other candidates (for example
+a compiled-in CUDA build path) in the colon-separated `ENZO_PROTT5_EXACT_LIBS`
+file list. Missing declared files fail the lookup. Pin and hash any remaining
+loader dependencies into `ENZO_PROTT5_EXACT_RUNTIME` for both environments.
+Discovery cannot identify every library selected by the system loader.
+
+The key also includes GPU
 type, precision, token budget and ordered, deduplicated encoder inputs. A change
 in batch composition can affect rounding, so partial overlap gets a fresh forward
 pass. Concurrent misses for one key share a writer. Reads check length, finiteness
@@ -49,6 +59,8 @@ Use a scratch directory with sufficient space and clean it up after all users ex
 
 For a comparison, set the three binary, weight and runtime variables above. Run
 from the repository root with local paths, replacing the example paths below.
+Run with the TMbed and Light Attention interpreter. Pass
+`--unizyme-python /path/to/venv/bin/python` for a separate UniZyme installation.
 The harness freezes one FASTA and checks every output against its ordered IDs.
 It requires the complete TSV schema, finite numeric values and identical output
 bytes per tool. Use unique IDs. To allow known exclusions, prepare a JSON file

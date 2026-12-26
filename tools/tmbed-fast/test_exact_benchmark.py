@@ -22,7 +22,7 @@ class BenchmarkTest(unittest.TestCase):
         self.root = Path(work.name)
         self.fasta = self.root / "panel.fa"
         self.fasta.write_text(">a description\nXXX\n>b\nYYY\n")
-        self.argv = ["bench", "--scratch", str(self.root)]
+        self.argv = ["bench", "--scratch", str(self.root), "--unizyme-python", "/other/venv/python"]
         for runner, _, _ in bench.TOOLS.values():
             self.argv.extend(["--command", json.dumps([runner, "--fasta", str(self.fasta)])])
         self.rows = {"tmbed": "a\tSoluble\t0\t0\t\nb\tSoluble\t0\t0\t\n",
@@ -34,6 +34,7 @@ class BenchmarkTest(unittest.TestCase):
     def fake_run(self, argv, **kwargs):
         out = Path(argv[argv.index("--out") + 1])
         tool, phase = out.stem.split("-")
+        self.assertEqual(argv[0], "/other/venv/python" if tool == "unizyme" else sys.executable)
         header = bench.TOOLS[tool][1].replace(" ", "\t")
         body = self.rows[tool]
         if self.drift and phase == "self_replay":

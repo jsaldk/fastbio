@@ -50,7 +50,7 @@ def validate(out, tool, expected):
                 raise ValueError(f"{tool} invalid prediction at row {i + 1}")
 
 
-def measure(tool, phase, command, folder, expected):
+def measure(tool, phase, command, folder, expected, python):
     label = f"{tool}-{phase}"
     out = folder / (label + ".tsv")
     env = os.environ.copy()
@@ -58,7 +58,7 @@ def measure(tool, phase, command, folder, expected):
     env.pop("ENZO_PROTT5_EXACT", None)
     if phase != "reference":
         env.update(ENZO_PROTT5_EXACT="1", ENZO_PROTT5_CACHE_DIR=str(folder / "cache"))
-    args = [sys.executable, *command, "--out", str(out)]
+    args = [python, *command, "--out", str(out)]
     if tool != "light":
         args.extend(["--work", str(folder / label)])
     start = time.perf_counter()
@@ -84,6 +84,7 @@ def measure(tool, phase, command, folder, expected):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scratch", type=Path, required=True)
+    parser.add_argument("--unizyme-python", default=sys.executable, help="optional UniZyme interpreter")
     parser.add_argument("--command", action="append", required=True,
                         help="TMbed then Light Attention then optional UniZyme as JSON arrays")
     parser.add_argument("--exclusions", type=Path, help="frozen JSON dictionary of tool to ID to reason")
@@ -118,8 +119,9 @@ def main():
         digest = hashlib.sha256(panel).hexdigest()
         for tool, command, expected in jobs:
             command[command.index("--fasta") + 1] = str(frozen)
+            python = args.unizyme_python if tool == "unizyme" else sys.executable
             for phase in ("reference", "cold" if tool == "tmbed" else "cross_tool", "self_replay"):
-                result, measurement = measure(tool, phase, command, folder, expected)
+                result, measurement = measure(tool, phase, command, folder, expected, python)
                 measurement.update(panel_sha256=digest, excluded=len(excluded.get(tool, {})))
                 if phase == "reference":
                     ref = result
