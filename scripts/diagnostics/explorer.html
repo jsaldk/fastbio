@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>FastBio · Execution explorer</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;--line:#2c4148;--accent:#76edc2;--muted:#a2b9c3}
+body{margin:0;background:#0b141a;color:#edf6f6;font:15px/1.5 system-ui,sans-serif}
+main{width:min(920px,100%);margin:auto;padding:28px 16px 70px}
+header,.bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+header{color:var(--accent);font-weight:600;letter-spacing:.1em;font-size:12px}
+h1{font-size:clamp(26px,5vw,36px);letter-spacing:-.04em;margin:12px 0 2px}
+h2{font-size:20px;margin:0}
+p,small,dt,label{color:var(--muted)}
+p{margin:6px 0 14px}
+select,input,button{accent-color:var(--accent);font:inherit;color:inherit;max-width:100%}
+select,button{background:#17262e;border:1px solid #3c5159;border-radius:9px;padding:10px;min-height:44px}
+select{display:block;width:100%;margin-top:5px}
+button{cursor:pointer}
+button:hover,button[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}
+.controls{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr));gap:12px;margin:18px 0}
+label{font-size:13px;min-width:0}select{font-size:16px;color:#efffff}
+section,article,.card{border:1px solid var(--line);border-radius:14px;padding:16px;background:#111e26;margin-top:12px;overflow-wrap:anywhere}
+article{background:#0d1920;padding:12px}
+dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,130px),1fr));gap:12px;margin:14px 0 0}
+dd{font:600 16px/1.4 ui-monospace,monospace;margin:3px 0 0}
+dt{font-size:12px}
+article dd{font-size:14px;font-weight:400}
+strong,.ok{color:var(--accent)}.warn{color:#ffc580}
+.track{display:flex;gap:2px;height:24px;margin:8px 0}
+.track i{flex:1;background:var(--accent);border-radius:2px;min-width:0}
+.track i.mark{outline:2px solid #fff}
+.symbol{margin:14px 0 0;display:block;width:100%;text-align:left;background:transparent;overflow-wrap:anywhere}
+.symbol b{display:block;font-size:14px}
+#seek{width:100%;margin:12px 0}
+#tabs{display:flex;gap:6px;flex-wrap:wrap;margin:15px 0}
+#tabs button{flex:1;font-size:14px;min-width:100px}
+</style>
+<main>
+<header>FASTBIO <span>LOCAL REPORT</span></header>
+<h1>Execution explorer</h1>
+<p id="progress"></p>
+<div class="controls">
+<label>Tool<select id="tool"></select></label>
+<label>Evidence<select id="run"></select></label>
+</div>
+<nav id="tabs" aria-label="Report type"></nav>
+<div id="view"></div>
+</main>
+<script>
+"use strict";
+const data=/*REPORT_DATA*/;
+const titles={samples:"CPU samples",divergence:"Parity",coverage:"Coverage",profile:"Trials"};
+const $=id=>document.getElementById(id);
+function el(parent,tag,text,cls){
+  const node=document.createElement(tag);
+  if(text!==undefined) node.textContent=text;
+  if(cls) node.className=cls;
+  parent.append(node);
+  return node;
+}
+function fields(parent,record){
+  const list=el(parent,"dl");
+  for(const [key,value] of Object.entries(record)){
+    const pair=el(list,"div");
+    el(pair,"dt",key.replaceAll("_"," "));
+    el(pair,"dd",value===null?"—":String(value),
+       key==="match"?(value?"ok":"warn"):"");
+  }
+}
+function drawSamples(panel,report){
+  el(panel,"p","Columns span equal time intervals. Brighter cells have more samples relative to the busiest interval in that row. Select a symbol to inspect its share.");
+  const bar=el(panel,"div",undefined,"bar");
+  const reset=el(bar,"button","Full run");
+  const marker=el(bar,"strong");
+  const slider=el(panel,"input");
+  slider.type="range";slider.id="seek";slider.min=0;slider.max=report.bins.length;
+  slider.setAttribute("aria-label","Inspect interval, zero for full run");
+  const detail=el(panel,"div",undefined,"card");
+  let chosen=report.rows[0];
+  const buttons=report.rows.map(row=>{
+    const btn=el(panel,"button",undefined,"symbol");
+    el(btn,"b",row.symbol);
+    const track=el(btn,"span",undefined,"track");
+    const max=Math.max(...row.bins,1);
+    row.bins.forEach((value,j)=>{
+      const block=el(track,"i");
+      block.style.opacity=String(.09+.91*Math.sqrt(value/max));
+      block.title="Interval "+(j+1)+" · "+value+" samples";
+    });
+    const text=el(btn,"small");
+    btn.onclick=()=>{chosen=row;update();detail.scrollIntoView({block:"nearest"})};
+    return {btn,track,text,row};
+  });
+  function update(){
+    const i=Number(slider.value)-1;
+    const total=i<0?report.summary.samples:report.bins[i];
+    marker.textContent=(i<0?"All intervals":"Interval "+(i+1)+" / "+report.bins.length)+" · "+total+" samples";
+    detail.replaceChildren();
+    el(detail,"b",chosen.symbol);
+    el(detail,"p",chosen.image);
+    const count=i<0?chosen.count:chosen.bins[i];
+    el(detail,"strong",total?count+" samples · "+(100*count/total).toFixed(1)+"%":"No samples in this interval");
+    for(const {btn,track,text,row} of buttons){
+      btn.setAttribute("aria-pressed",String(chosen===row));
+      Array.from(track.children).forEach((node,j)=>node.classList.toggle("mark",i===j));
+      text.textContent=row.image+" · "+(i<0?row.count:row.bins[i])+" samples";
+    }
+  }
+  slider.oninput=update;
+  reset.onclick=()=>{slider.value=0;update()};
+  slider.value=0;update();
+}
+function render(){
+  const tool=$("tool").value, runs=data.reports[tool]||[];
+  const view=$("view"), tabs=$("tabs");
+  view.replaceChildren();tabs.replaceChildren();
+  if(!runs.length){
+    el(view,"div","No evidence supplied for "+tool+". No pass or failure inferred.","card");
+    return;
+  }
+  const current=runs[Number($("run").value)];
+  for(const kind of Object.keys(titles)){
+    const index=runs.findIndex(r=>r.kind===kind);
+    if(index<0)continue;
+    const btn=el(tabs,"button",titles[kind]);
+    btn.setAttribute("aria-pressed",String(current.kind===kind));
+    btn.onclick=()=>{$("run").value=index;render()};
+  }
+  const card=el(view,"section");
+  el(card,"small",current.label);
+  el(card,"h2",titles[current.kind]);
+  fields(card,current.summary);
+  if(current.kind==="samples"){
+    drawSamples(el(view,"section"),current);
+    return;
+  }
+  if(current.kind==="divergence")el(view,"p","Candidate counts show where a pair was observed. Only matched reference snapshots establish a stage difference.");
+  if(current.kind==="coverage")el(view,"p","Remaining gaps assume the selected cases are added. Zero recorded branches may mean no branch instrumentation.");
+  if(current.kind==="profile")el(view,"p","Speedup uses paired wall times. Check output parity and workload coverage before adopting a variant.");
+  for(const row of current.rows){
+    const block=el(view,"article");
+    if(row.query!==undefined)el(block,"strong",row.query+" → "+row.target);
+    fields(block,row);
+  }
+}
+function change(){
+  const runs=data.reports[$("tool").value]||[], select=$("run");
+  select.replaceChildren();select.disabled=!runs.length;
+  if(!runs.length)el(select,"option","No report");
+  runs.forEach((r,i)=>{el(select,"option",titles[r.kind]+" · "+r.label).value=i});
+  render();
+}
+const names=Object.keys(data.tools), seen=Object.keys(data.reports);
+$("progress").textContent=seen.length+" of "+names.length+" tools with evidence · "+(names.length-seen.length)+" unreported";
+for(const group of ["With reports","Native","Python","Additional","Opt-in","Other"]){
+  const items=group==="With reports"?seen.sort():names.filter(n=>!data.reports[n]&&data.tools[n]===group);
+  if(!items.length) continue;
+  const section=el($("tool"),"optgroup");section.label=group;
+  for(const name of items)el(section,"option",name).value=name;
+}
+if(seen.includes("mmseqs-fast")) $("tool").value="mmseqs-fast";
+$("tool").onchange=change;$("run").onchange=render;change();
+</script>
+</html>
