@@ -599,10 +599,43 @@ def _exact_recipe(binary, weights, max_tokens, runtime, device, inputs):
     # and can change fp16 rounding in the remaining rows.
     import json
 
-    recipe = ["native-v2", "cuda", "auto", "fp16", EMBEDDING_DIM, max_tokens,
+    controls = [os.environ.get(name) for name in (
+        "CATAPRO_CUDA_MAX_TOKENS", "CATAPRO_DISABLE_GRAPHS", "CATAPRO_DISABLE_AUTOTUNE",
+        "CUBLAS_WORKSPACE_CONFIG", "NVIDIA_TF32_OVERRIDE")]
+    recipe = ["native-v3", controls, "cuda", "auto", "fp16", EMBEDDING_DIM, max_tokens,
               _sha256_file(Path(binary)), _sha256_file(weights), _companion_digests(binary),
               runtime, device, inputs]
     return hashlib.sha256(json.dumps(recipe, separators=(",", ":")).encode()).hexdigest()
+
+
+def _audit_rows(inputs, table):
+    """Distinguish a changed order, a changed input set and changed FP16 values."""
+    if os.environ.get("ENZO_PROTT5_AUDIT") == "1":
+        ordered = hashlib.sha256()
+        unordered = hashlib.sha256()
+        values = hashlib.sha256()
+        for seq in inputs:
+            ordered.update(hashlib.sha256(seq.encode()).digest())
+        for seq in sorted(inputs):
+            key = hashlib.sha256(seq.encode()).digest()
+            unordered.update(key)
+            values.update(key)
+            values.update(table[seq].contiguous().numpy())
+        warn(f"audit inputs={ordered.hexdigest()} unordered={unordered.hexdigest()} "
+             f"embeddings={values.hexdigest()}")
+    return table
+
+
+def _check_native_mode(stderr):
+    if os.environ.get("CATAPRO_DISABLE_AUTOTUNE") == "1":
+        if "[catapro-fast] autotune=off bucket=" not in stderr:
+            raise RuntimeError("native library did not confirm disabled autotuning")
+    if "FP16 overflow detected" in stderr:
+        raise RuntimeError("native encoder retried with a different precision")
+    if os.environ.get("ENZO_PROTT5_AUDIT") == "1":
+        label = next((line.split("backend=", 1)[1].split()[0] for line in stderr.splitlines()
+                      if line.startswith("[catapro-fast embed] backend=")), "unreported")
+        warn(f"audit_backend={label}")
 
 
 def _read_exact(path, key, inputs):
@@ -738,6 +771,8 @@ def _embed_missing_native(
         t_inf = time.perf_counter() - t_inf0
         if proc.returncode != 0:
             raise subprocess.CalledProcessError(proc.returncode, cmd, proc.stdout, proc.stderr)
+        if use_gpu and (weights is not None or os.environ.get("ENZO_PROTT5_AUDIT") == "1"):
+            _check_native_mode(proc.stderr)
         for i, seq in enumerate(missing):
             npy_path = out_dir / f"s{i}.npy"
             if not npy_path.is_file():
@@ -782,7 +817,7 @@ def embed_all(
         binary = _native_prott5_bin()
         if cache is None or binary is None or use_gpu is False or not torch.cuda.is_available():
             raise ValueError("exact mode requires a cache directory, catapro-fast and CUDA")
-        return _exact_native(inputs, cache.root, binary)
+        return _audit_rows(inputs, _exact_native(inputs, cache.root, binary))
 
     table = {}
     if cache is not None and inputs:
@@ -814,7 +849,7 @@ def embed_all(
         try:
             native_table = _embed_missing_native(missing, native_bin, gpu, cache, threads=threads)
             table.update(native_table)
-            return table
+            return _audit_rows(inputs, table)
         except (OSError, subprocess.CalledProcessError, ValueError, FileNotFoundError) as exc:
             native_failed = True
             detail = ""
