@@ -33,6 +33,10 @@ python3 tests/test_standalone_mmseqs.py \
   --sidecar release/lib/libmmseqs_fast_cuda.so \
   --sidecar release/lib/libmmseqs_fast_cuda_cu12.so \
   --archive mmseqs-fast-linux-x86_64.tar.gz --tag v3.5.19
+
+# Repeat the length and thread matrix with a 128 MiB address-space limit.
+prlimit --as=134217728 --core=0 -- python3 tests/test_standalone_mmseqs.py \
+  release/bin/mmseqs-fast dist/standalone/mmseqs-fast-linux-x86_64 --stress
 ```
 
 For other tools use `scripts/bench_standalone.py RELEASE CANDIDATE CASES.json` with the same options. Supply each shipped sidecar once. The harness compares exit status, both streams and file hashes in clean working directories, alternating order. A case can specify UTF-8 `files`, binary `files_hex`, `stdin`, an expected `exit` and a device `mode`. Strict comparison flags variable timings or path diagnostics for inspection.

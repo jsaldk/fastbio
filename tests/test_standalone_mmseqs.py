@@ -28,13 +28,24 @@ def cases():
     return result
 
 
+def stress_cases():
+    # Keep memory and thread bounds small enough for a shared CI host.
+    for size in (1, 100000, 1000000):
+        for threads in ("0", "1", "4", "bad"):
+            yield {"name": f"length={size} threads={threads}",
+                   "args": ["createdb", "in", "out", "--threads", threads],
+                   "files": {"in": ">x\n" + "X" * size + "\n"},
+                   "exit": int(threads == "bad")}
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("release")
     parser.add_argument("standalone")
+    parser.add_argument("--stress", action="store_true", help="12 additional length and thread checks")
     args, extra = parser.parse_known_args()
     script = Path(__file__).resolve().parents[1] / "scripts/bench_standalone.py"
     with tempfile.TemporaryDirectory() as tmp:
         suite = Path(tmp) / "cases.json"
-        suite.write_text(json.dumps(cases()))
+        suite.write_text(json.dumps(list(stress_cases()) if args.stress else cases()))
         raise SystemExit(subprocess.call([sys.executable, script, args.release, args.standalone, suite, *extra]))
