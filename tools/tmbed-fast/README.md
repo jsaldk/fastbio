@@ -49,9 +49,19 @@ Use a scratch directory with sufficient space and clean it up after all users ex
 
 For a comparison, set the three binary, weight and runtime variables above. Run
 from the repository root with local paths, replacing the example paths below.
-The harness supplies fresh cache and work directories. It times each full command,
-requires nonempty output, and fails on any changed TSV byte or missing repeat hit.
-Include all records and check coverage against the expected input IDs separately.
+The harness freezes one FASTA and checks every output against its ordered IDs.
+It requires the complete TSV schema, finite numeric values and identical output
+bytes per tool. Use unique IDs. To allow known exclusions, prepare a JSON file
+before running and pass `--exclusions exclusions.json`. For example,
+`{"unizyme":{"example_id":"missing structure"}}` excludes one row from UniZyme
+only. Omitted tools have no exclusions. The tool names are `tmbed`, `light` and
+`unizyme`. Every included tool must produce at least one result.
+
+The timed runs separate uncached reference, cold population, cross-tool access
+and self-replay. TMbed must populate the fresh cache. Light Attention must hit
+that entry on its first cached invocation. UniZyme is optional and may miss on
+its first call if structure filtering changes the batch. All self-replays must
+hit. The report includes observed hits, misses, row and exclusion counts.
 
 ```bash
 python tools/tmbed-fast/bench_exact_cache.py --scratch /var/tmp \
