@@ -7,4 +7,5 @@ pub mod seqdb;
 pub mod write_gff3;
 pub mod write_json;
 pub mod write_tsv;
+pub mod write_xml;
 pub mod xrefs;

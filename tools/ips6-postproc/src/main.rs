@@ -6,6 +6,7 @@ use ips6_postproc::seqdb::{load_sequences, LoadSequencesOptions};
 use ips6_postproc::write_gff3::{run_write_gff3, WriteGff3Options};
 use ips6_postproc::write_json::{run_write_json, WriteJsonOptions};
 use ips6_postproc::write_tsv::{run_write_tsv, WriteTsvOptions};
+use ips6_postproc::write_xml::{run_write_xml, WriteXmlOptions};
 use ips6_postproc::xrefs::{format_xrefs_json, XRefDb};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -28,6 +29,7 @@ USAGE:
   ips6-postproc write-tsv <seq.db> <out.tsv> <matches.json>... [--nucleic] [--date <dd-MM-yyyy>]
   ips6-postproc write-gff3 <seq.db> <out.gff3> <matches.json>... [--nucleic] [--interproscan-version <ver>] [--interpro-version <ver>]
   ips6-postproc write-json <seq.db> <out.json> <matches.json>... [--nucleic] [--interproscan-version <ver>] [--interpro-version <ver>] [--jsonlines]
+  ips6-postproc write-xml <seq.db> <out.xml> <matches.json>... [--nucleic] [--interproscan-version <ver>] [--interpro-version <ver>]
   ips6-postproc --version
   ips6-postproc --help",
         version = env!("CARGO_PKG_VERSION")
@@ -463,6 +465,50 @@ fn run() -> Result<(), String> {
             let stats = run_write_json(&inputs, seq_db_path, out_path, &opts)?;
             eprintln!(
                 "write-json: files={}, seqs={}, matches={}",
+                stats.files, stats.sequences, stats.matches
+            );
+            Ok(())
+        }
+        "write-xml" => {
+            let mut opts = WriteXmlOptions::default();
+            let mut positional: Vec<String> = Vec::new();
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--nucleic" => opts.nucleic = true,
+                    "--interproscan-version" => {
+                        i += 1;
+                        if i >= args.len() {
+                            return Err("--interproscan-version requires a string".to_string());
+                        }
+                        opts.interproscan_version = args[i].clone();
+                    }
+                    "--interpro-version" => {
+                        i += 1;
+                        if i >= args.len() {
+                            return Err("--interpro-version requires a string".to_string());
+                        }
+                        opts.interpro_version = args[i].clone();
+                    }
+                    flag if flag.starts_with("--") => {
+                        return Err(format!("unknown write-xml option '{}'", flag));
+                    }
+                    val => positional.push(val.to_string()),
+                }
+                i += 1;
+            }
+            if positional.len() < 3 {
+                print_usage();
+                return Err(
+                    "write-xml requires <seq.db> <out.xml> <matches.json>...".to_string(),
+                );
+            }
+            let seq_db_path = Path::new(&positional[0]);
+            let out_path = Path::new(&positional[1]);
+            let inputs: Vec<PathBuf> = positional[2..].iter().map(PathBuf::from).collect();
+            let stats = run_write_xml(&inputs, seq_db_path, out_path, &opts)?;
+            eprintln!(
+                "write-xml: files={}, seqs={}, matches={}",
                 stats.files, stats.sequences, stats.matches
             );
             Ok(())

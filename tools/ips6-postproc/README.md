@@ -16,7 +16,8 @@ Zero-dependency, pure-`std` Rust prototype (MIT) for InterProScan v6 `LOAD_SEQUE
 - **`write-tsv <seq.db> <out.tsv> <matches.json>... [--nucleic] [--date <dd-MM-yyyy>]`**: replaces InterProScan v6 `ProcessOutputTSV.groovy` (`WRITE_TSV`). Queries sequence IDs and trimmed lengths read-only via the host `sqlite3` CLI (no `SeqDB.createCopy`), preserves exact JSON key/number lexemes and insertion order (matching Java `Double.toString()`), handles per-library scoring rules, InterPro + PANTHER GO terms, pathway xrefs, `--nucleic` ORF joins, and no-match sequences.
 - **`write-gff3 <seq.db> <out.gff3> <matches.json>... [--nucleic] [--interproscan-version <ver>] [--interpro-version <ver>]`**: replaces InterProScan v6 `ProcessOutputGFF3.groovy` (`WRITE_GFF3`). Queries sequences read-only via the host `sqlite3` CLI (no `SeqDB.createCopy`), emits exact GFF3 headers, `##sequence-region` lines, per-library SO feature types, Groovy-truth scoring (`null`/`0.0` -> `.`), `SignalP` `Mode`/`Organism`, `InterPro-N` dual `Dbxref`, deduplicated `Ontology_term`, `representative=`, `--nucleic` CDS + strand coordinates, no-match sequences, and streamed 60-char-wrapped `##FASTA` footer (including blank line on exact multiples of 60).
 - **`write-json <seq.db> <out.json> <matches.json>... [--nucleic] [--interproscan-version <ver>] [--interpro-version <ver>] [--jsonlines]`**: replaces InterProScan v6 `ProcessOutputJSON.groovy` (`WRITE_JSON`). Queries sequences read-only via the host `sqlite3` CLI (no `SeqDB.createCopy`), implements all 25 per-application schemas and `Location.getHmmBounds` mappings, preserves raw JSON number lexemes and insertion order, supports `--nucleic` ORF nesting and no-match sequences, and matches both Jackson 2.x `DefaultPrettyPrinter` (with `indentArraysWith(SYSTEM_LINEFEED_INSTANCE)`) and compact `--jsonlines` byte-for-byte.
-- **`nextflow_ips6_postproc.config`**: generic Nextflow configuration and CLI mapping templates for wiring all six non-member InterProScan `6.0.3.0` stages (`LOAD_SEQUENCES`, `ADD_XREFS`, `REPRESENTATIVE_LOCATIONS`, `WRITE_TSV`, `WRITE_GFF3`, `WRITE_JSON`) to `ips6-postproc`.
+- **`write-xml <seq.db> <out.xml> <matches.json>... [--nucleic] [--interproscan-version <ver>] [--interpro-version <ver>]`**: replaces InterProScan v6 `ProcessOutputXML.groovy` (`WRITE_XML`). Queries sequences read-only via the host `sqlite3` CLI (no `SeqDB.createCopy`), implements all 25 per-application schemas and `Location.getHmmBounds` mappings, matches Woodstox/Jackson 2.x `DefaultXmlPrettyPrinter` formatting (`<?xml version='1.0' encoding='UTF-8'?>`, 2-space indent, `<tag/>` empty elements, literal `>` inside double-quoted attributes), supports PANTHER `treegrafter` GO xrefs, InterPro GO/pathway xrefs, sites, alignments, `--nucleic` ORF nesting, and no-match sequences byte-for-byte.
+- **`nextflow_ips6_postproc.config`**: generic Nextflow configuration and CLI mapping templates for wiring non-member InterProScan `6.0.3.0` stages (`LOAD_SEQUENCES`, `ADD_XREFS`, `REPRESENTATIVE_LOCATIONS`, `WRITE_TSV`, `WRITE_GFF3`, `WRITE_JSON`, `WRITE_XML`) to `ips6-postproc`.
 
 ## Build and Test
 
@@ -26,7 +27,7 @@ cargo test --release --offline
 cargo build --release --offline
 ```
 
-Output binary: `target/release/ips6-postproc` (899,848 bytes, LTO enabled, zero external crates). Test suite: 36/36 passing (35 lib + 1 bin).
+Output binary: `target/release/ips6-postproc` (967,112 bytes, LTO enabled, zero external crates). Test suite: 39/39 passing (38 lib + 1 bin).
 
 ## Usage
 
@@ -73,6 +74,10 @@ ips6-postproc write-gff3 sequences.db out.gff3 matches.json --nucleic --interpro
 ips6-postproc write-json sequences.db out.json matches.json --interproscan-version 6.0.3.0 --interpro-version 109.0
 ips6-postproc write-json sequences.db out.jsonl matches.json --interproscan-version 6.0.3.0 --interpro-version 109.0 --jsonlines
 ips6-postproc write-json sequences.db out.json matches.json --nucleic --interproscan-version 6.0.3.0 --interpro-version 109.0
+
+# Write XML output directly from combined/enriched JSON + seq.db (matches ProcessOutputXML.groovy)
+ips6-postproc write-xml sequences.db out.xml matches.json --interproscan-version 6.0.3.0 --interpro-version 109.0
+ips6-postproc write-xml sequences.db out.xml matches.json --nucleic --interproscan-version 6.0.3.0 --interpro-version 109.0
 ```
 
 ## Measured Benchmarks (InterPro 109.0 `entries.json`)
@@ -261,6 +266,21 @@ ips6-postproc combine-matches    67.3 ms     24.0 MiB    byte-exact vs Python mi
 ```
 
 Speedup: `1.93x` wall, `1.38x` RSS reduction. Chunked mode (`--chunk-size 25`) also matched the Python mirror byte-for-byte across all 5 output files (`1.json` through `5.json`, 25+25+25+25+1 = 101 sequences).
+
+## Tranche 13: `WRITE_XML` (`ProcessOutputXML.groovy`)
+
+Isolated Nextflow `26.04.3` parity and trace check (Java 17, offline) using `interproscan-6.0.3.0/tests/data/combined/combined.json.gz` enriched via `ips6-postproc add-xrefs-dir` + `repr-locations-dir` with InterPro `109.0`, `tests/data/panther/paint.tar.gz`, and `tests/data/sequences/faa.db` (101 sequences, 2,216 matches), closing **8/8** non-member InterProScan `6.0.3.0` stages:
+
+```text
+Process           Mode                 Duration   Realtime   Peak RSS     Notes
+----------------  -------------------  ---------  ---------  -----------  ---------------------------------------
+WRITE_XML         Stock (in-JVM exec)  2.5 s      2.5 s      - (in-JVM)   29,381,160 bytes (baseline)
+WRITE_XML_FAST    ips6-postproc        561 ms     447 ms     159 MB       5.6x faster RT, 4.5x faster duration
+```
+
+Standalone `/usr/bin/time` for `ips6-postproc write-xml`: `real=0.44s`, `user=0.28s`, `sys=0.15s`, `maxrss=173056KiB` (`169.0 MiB`).
+
+Parity verification (`stock.xml` vs `fast_nf.xml` vs `fast_cli.xml`): **byte-for-byte identical** (`29,381,160` bytes, SHA-256 `712e559fb87da58e41698cfaf74259cc5d7d530808b11f85840a566b3b267791`).
 
 ## License
 
