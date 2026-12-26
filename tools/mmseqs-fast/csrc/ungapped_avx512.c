@@ -122,3 +122,32 @@ int mmsf_ungapped_score_avx512(const uint8_t *prof_raw, int len, uint8_t bias, c
     }
     }
 }
+
+// For one-vector queries the next iteration depends on a whole-register shift.
+// Interleave two eligible targets to hide part of that dependency chain.
+static inline __m512i advance_w1(__m512i h, const __m512i *p, __m512i bias) {
+    return _mm512_subs_epu8(_mm512_adds_epu8(shl1(h), _mm512_load_si512(p)), bias);
+}
+
+uint32_t mmsf_ungapped_pair_w1_avx512(const uint8_t *raw, uint8_t bias,
+                                      const uint8_t *x, size_t nx, const uint8_t *y, size_t ny) {
+    const __m512i *prof = (const __m512i *)align64((uint8_t *)raw);
+    const __m512i vb = _mm512_set1_epi8((char)bias);
+    __m512i a = _mm512_setzero_si512(), b = a, ma = a, mb = a;
+    size_t i = 0, common = nx < ny ? nx : ny;
+    for (; i < common; ++i) {
+        a = advance_w1(a, prof + x[i], vb);
+        b = advance_w1(b, prof + y[i], vb);
+        ma = _mm512_max_epu8(ma, a);
+        mb = _mm512_max_epu8(mb, b);
+    }
+    for (size_t j = i; j < nx; ++j) {
+        a = advance_w1(a, prof + x[j], vb);
+        ma = _mm512_max_epu8(ma, a);
+    }
+    for (size_t j = i; j < ny; ++j) {
+        b = advance_w1(b, prof + y[j], vb);
+        mb = _mm512_max_epu8(mb, b);
+    }
+    return (uint32_t)hmax_u8(ma) | ((uint32_t)hmax_u8(mb) << 8);
+}

@@ -134,10 +134,6 @@ pub(super) fn run(g: &Gpu, q: &SeqDb, t: &SeqDb, p: &Params, same_db: bool) -> R
     let per_query = nt + kseq as usize * 5 + 64;
     let budget = (free / 3).min(4usize << 30);
     let bmax = (budget / per_query).clamp(1, 65535);
-    let d_scores = g.alloc(bmax * nt)?;
-    let d_okey = g.alloc(bmax * kseq.max(1) as usize * 4)?;
-    let d_oscore = g.alloc(bmax * kseq.max(1) as usize)?;
-    let d_ocount = g.alloc(bmax * 4)?;
     let mut d_bnd = None;
 
     let mut groups: Vec<Vec<usize>> = vec![Vec::new(); KS.len()];
@@ -161,17 +157,25 @@ pub(super) fn run(g: &Gpu, q: &SeqDb, t: &SeqDb, p: &Params, same_db: bool) -> R
         batches.push((k, tiles, vec![qi]));
     }
 
+    // bmax limits batch formation. Only allocate rows that a launch will use.
+    let rows = batches.iter().map(|(_, _, qs)| qs.len()).max().unwrap_or(1);
+    debug_assert!(rows <= bmax);
+    let d_scores = g.alloc(rows * nt)?;
+    let d_okey = g.alloc(rows * kseq.max(1) as usize * 4)?;
+    let d_oscore = g.alloc(rows * kseq.max(1) as usize)?;
+    let d_ocount = g.alloc(rows * 4)?;
+
     let mut kernel_ns = 0u64;
     let sms = g.info.sms.max(1) as usize;
     for (k, tiles, qs) in batches {
         let b = qs.len();
-        let profs: Vec<(Vec<i8>, u8)> = crate::util::par_map(b, threads, 4, |_, i| {
+        let profs: Vec<(Vec<u8>, u8)> = crate::util::par_map(b, threads, 4, |_, i| {
             let seq = q.seq(qs[i]);
             let pr = UngappedProfile::new(seq, &m, p.comp_bias_corr, p.comp_bias_corr_scale);
-            let s: Vec<i8> = pr.lin.iter().map(|&v| (v as i32 - pr.bias as i32) as i8).collect();
-            (s, pr.cap)
+            (unbias(pr.lin, pr.bias), pr.cap)
         });
-        let mut qprof: Vec<i8> = Vec::new();
+        let bytes: usize = profs.iter().map(|(s, _)| s.len()).sum();
+        let mut qprof = Vec::with_capacity(bytes + 1);
         let mut qoff: Vec<u64> = Vec::with_capacity(b);
         let mut qcap: Vec<u8> = Vec::with_capacity(b);
         for (s, cap) in &profs {
@@ -251,4 +255,29 @@ pub(super) fn run(g: &Gpu, q: &SeqDb, t: &SeqDb, p: &Params, same_db: bool) -> R
     }
     LAST_KERNEL_NS.store(kernel_ns, Ordering::Relaxed);
     Ok(out)
+}
+
+// CUDA consumes signed byte scores. Subtract modulo 256 to preserve their
+// two's-complement representation while reusing the original profile allocation.
+fn unbias(mut scores: Vec<u8>, bias: u8) -> Vec<u8> {
+    for v in &mut scores {
+        *v = v.wrapping_sub(bias);
+    }
+    scores
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn device_profile_bytes_match_signed_conversion() {
+        for bias in 0..=u8::MAX {
+            let scores: Vec<u8> = (0..=u8::MAX).collect();
+            let original = scores.as_ptr();
+            let actual = super::unbias(scores, bias);
+            assert_eq!(original, actual.as_ptr());
+            for (v, &byte) in actual.iter().enumerate() {
+                assert_eq!(byte as i8, (v as i32 - bias as i32) as i8);
+            }
+        }
+    }
 }
