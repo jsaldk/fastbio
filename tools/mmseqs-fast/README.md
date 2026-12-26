@@ -39,6 +39,11 @@ engages automatically for Smith-Waterman alignment when `>= 80,000` non-self pai
 CPU SIMD path runs. As upstream does, `easy-search` and `easy-linsearch` turn on backtraces
 (`-a`) automatically when `--format-output` asks for `cigar`, `qaln`, `taln` or `ppos`.
 
+Linear search (`easy-linsearch` and `linsearch`) keeps all prefilter candidates
+by default. Use `--max-seqs 300` to restore the previous limit per query.
+Removing the limit can increase memory and alignment time on repetitive inputs.
+The default for ordinary `search` and `easy-search` remains 300.
+
 ### Unsupported options
 
 These options are rejected up front: `mmseqs-fast` prints `Error: ...` on stderr and exits

@@ -118,6 +118,9 @@ impl Params {
     pub fn easy_linsearch() -> Self {
         Params {
             alignment_mode: 3,
+            // Stock kmersearch has no per-query top-300 cutoff. A positive
+            // --max-seqs can still opt into the previous FastBio limit.
+            max_seqs: 0,
             spaced_kmer: false,
             mask: false,
             kmer_size: 0,
