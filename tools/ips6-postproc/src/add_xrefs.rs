@@ -368,7 +368,7 @@ fn apply_add_xrefs_with_caches(
     Ok(stats)
 }
 
-fn write_json_file(output_path: &Path, value: &JsonValue) -> Result<(), String> {
+pub(crate) fn write_json_file(output_path: &Path, value: &JsonValue) -> Result<(), String> {
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)

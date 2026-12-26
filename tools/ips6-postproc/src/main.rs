@@ -1,5 +1,6 @@
 use ips6_postproc::add_xrefs::{run_add_xrefs, run_add_xrefs_dir, AddXRefsOptions};
 use ips6_postproc::index::{build_index, format_lookup_json, IndexReader};
+use ips6_postproc::repr::{run_repr_locations, run_repr_locations_dir};
 use ips6_postproc::xrefs::{format_xrefs_json, XRefDb};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -15,6 +16,8 @@ USAGE:
   ips6-postproc xref-lookup <interpro_dir> <ipr_acc>...
   ips6-postproc add-xrefs <matches.json> <entries.idx|-> <interpro_dir|-> <out.json> [--go] [--pathways] [--panther-paint <dir|->]
   ips6-postproc add-xrefs-dir <input_dir> <interpro_dir|-> <panther_paint_dir|-> <add_go_terms> <add_pathways> <output_dir> [--entries-idx <path|->]
+  ips6-postproc repr-locations <matches.json> <out.json>
+  ips6-postproc repr-locations-dir <input_dir> <output_dir>
   ips6-postproc --version
   ips6-postproc --help",
         version = env!("CARGO_PKG_VERSION")
@@ -205,6 +208,39 @@ fn run() -> Result<(), String> {
                 stats.enriched_entries,
                 stats.go_xrefs_added,
                 stats.pathway_xrefs_added
+            );
+            Ok(())
+        }
+        "repr-locations" => {
+            if args.len() != 4 {
+                print_usage();
+                return Err("repr-locations requires <matches.json> <out.json>".to_string());
+            }
+            let stats = run_repr_locations(Path::new(&args[2]), Path::new(&args[3]))?;
+            eprintln!(
+                "repr-locations: seqs={}, candidates={}, groups={}, repr={}, skipped_interpro_n={}",
+                stats.sequences,
+                stats.candidate_locations,
+                stats.groups,
+                stats.representative_locations,
+                stats.skipped_interpro_n
+            );
+            Ok(())
+        }
+        "repr-locations-dir" => {
+            if args.len() != 4 {
+                print_usage();
+                return Err("repr-locations-dir requires <input_dir> <output_dir>".to_string());
+            }
+            let stats = run_repr_locations_dir(Path::new(&args[2]), Path::new(&args[3]))?;
+            eprintln!(
+                "repr-locations-dir: files={}, seqs={}, candidates={}, groups={}, repr={}, skipped_interpro_n={}",
+                stats.files,
+                stats.sequences,
+                stats.candidate_locations,
+                stats.groups,
+                stats.representative_locations,
+                stats.skipped_interpro_n
             );
             Ok(())
         }
