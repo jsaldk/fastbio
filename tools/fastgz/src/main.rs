@@ -15,6 +15,8 @@ struct Cli {
     keep: bool,
     force: bool,
     bgzf: bool,
+    parallel_large: bool,
+    rapidgzip: bool,
     level: u32,
     threads: usize,
     block_size: Option<usize>,
@@ -104,6 +106,9 @@ Options:
   -1..-9                   Compression level (default: 6)
       --fast               Compress faster (-1)
       --best               Compress better (-9)
+      --balanced           Level 4, default 1 MiB gzip members
+      --parallel-large     Experimental bounded parallel large-member gzip read
+      --rapidgzip          Experimental external verified decoder (regular files, -dc or -t)
       --bgzf               Compress using BGZF (64 KiB blocked gzip with BC header)
   -b, --block-size SIZE    Uncompressed block size (e.g. 1M, 256K, 65280)
   -q, --quiet              Suppress warnings
@@ -140,6 +145,8 @@ fn parse_args() -> Result<Cli, String> {
         keep: false,
         force: false,
         bgzf: false,
+        parallel_large: false,
+        rapidgzip: false,
         level: 6,
         threads: 0,
         block_size: None,
@@ -178,6 +185,9 @@ fn parse_args() -> Result<Cli, String> {
             "--bgzf" => cli.bgzf = true,
             "--fast" => cli.level = 1,
             "--best" => cli.level = 9,
+            "--balanced" => cli.level = 4,
+            "--parallel-large" => cli.parallel_large = true,
+            "--rapidgzip" => cli.rapidgzip = true,
             "--quiet" => {}
             "--threads" => {
                 i += 1;
@@ -273,6 +283,15 @@ fn parse_args() -> Result<Cli, String> {
         i += 1;
     }
 
+    if (cli.parallel_large || cli.rapidgzip) && !cli.decompress {
+        return Err("decoder options require -d or -t".to_string());
+    }
+    if cli.parallel_large && cli.rapidgzip {
+        return Err("choose one decoder option".to_string());
+    }
+    if cli.rapidgzip && !(cli.stdout || cli.test) {
+        return Err("--rapidgzip requires -dc or -t (no automatic file replacement)".to_string());
+    }
     Ok(cli)
 }
 
@@ -291,8 +310,62 @@ fn output_path_for_decompress(input: &Path) -> Result<PathBuf, String> {
     Err(format!("{s}: unknown suffix -- ignored"))
 }
 
+fn decode_file<W: Write>(
+    file: &mut File,
+    writer: W,
+    cfg: gzip::DecompressConfig,
+    parallel_large: bool,
+) -> io::Result<()> {
+    if parallel_large {
+        gzip::decompress_file_large_members(file, writer, cfg)
+    } else {
+        gzip::decompress_file(file, writer, cfg)
+    }
+}
+
+/// Optional comparison/acceleration backend: the upstream executable must be
+/// installed explicitly. It is never invoked by default. The conservative
+/// worker request leaves room for the caller and upstream helper threads.
+/// Actual aggregate thread peaks require qualification for the installed build.
+fn run_rapidgzip(cli: &Cli, path_str: &str, budget: usize) -> io::Result<()> {
+    if path_str == "-" {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput,
+            "--rapidgzip requires a regular seekable input file"));
+    }
+    let input = File::open(path_str)?;
+    if !input.metadata()?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput,
+            "--rapidgzip requires a regular seekable input file"));
+    }
+    if budget < 6 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput,
+            "--rapidgzip requires a thread budget of at least 6; use the native decoder otherwise"));
+    }
+    // Reserve room for two possible worker pools and control/I/O helpers.
+    let requested = (budget - 4) / 2;
+    let stdout = if cli.test {
+        process::Stdio::null()
+    } else {
+        process::Stdio::inherit()
+    };
+    let status = process::Command::new("rapidgzip")
+        .args(["-d", "-c", "-f", "--verify", "-P"])
+        .arg(requested.to_string())
+        .stdin(process::Stdio::from(input))
+        .stdout(stdout)
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("rapidgzip failed ({status})")))
+    }
+}
+
 fn run_single_file(cli: &Cli, path_str: &str) -> io::Result<()> {
     let budget = thread_budget(cli.threads, available_job_cpus());
+    if cli.rapidgzip {
+        return run_rapidgzip(cli, path_str, budget);
+    }
     let auto = cli.threads == 0;
     let block_size = if cli.bgzf {
         cli.block_size
@@ -310,6 +383,10 @@ fn run_single_file(cli: &Cli, path_str: &str) -> io::Result<()> {
     let mut dec_cfg = gzip::DecompressConfig { threads: budget };
 
     if path_str == "-" {
+        if cli.parallel_large {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                "--parallel-large requires a regular seekable input file"));
+        }
         let stdin = io::stdin();
         if cli.test {
             return gzip::decompress_pipe(stdin, io::sink(), dec_cfg, auto);
@@ -334,15 +411,19 @@ fn run_single_file(cli: &Cli, path_str: &str) -> io::Result<()> {
         }
     }
 
+    if cli.parallel_large && !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput,
+            "--parallel-large requires a regular seekable input file"));
+    }
     if cli.test {
-        return gzip::decompress_file(&mut in_file, io::sink(), dec_cfg);
+        return decode_file(&mut in_file, io::sink(), dec_cfg, cli.parallel_large);
     }
 
     if cli.stdout {
         let stdout = io::stdout();
         let out = stdout.lock();
         return if cli.decompress {
-            gzip::decompress_file(&mut in_file, out, dec_cfg)
+            decode_file(&mut in_file, out, dec_cfg, cli.parallel_large)
         } else {
             gzip::compress_stream(in_file, out, comp_cfg)
         };
@@ -364,7 +445,7 @@ fn run_single_file(cli: &Cli, path_str: &str) -> io::Result<()> {
 
     let mut out_file = File::create(&out_path)?;
     let res = if cli.decompress {
-        gzip::decompress_file(&mut in_file, &mut out_file, dec_cfg)
+        decode_file(&mut in_file, &mut out_file, dec_cfg, cli.parallel_large)
     } else {
         gzip::compress_stream(in_file, &mut out_file, comp_cfg)
     };

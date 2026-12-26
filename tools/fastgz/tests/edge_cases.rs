@@ -252,3 +252,39 @@ fn concatenated_multimember_gzip_roundtrip_and_interop() {
         );
     }
 }
+
+#[test]
+fn balanced_is_level_four_and_respects_explicit_block_size() {
+    let raw: Vec<u8> = (0..220_000).map(|i| (i % 251) as u8).collect();
+    for block in ["1M", "256K"] {
+        let balanced = run_fastgz(&["-c", "--balanced", "-b", block, "-p1"], &raw);
+        let explicit = run_fastgz(&["-c", "-4", "-b", block, "-p1"], &raw);
+        assert_eq!(balanced, explicit);
+        assert_eq!(run_fastgz(&["-dc"], &balanced), raw);
+    }
+    // A later explicit level wins, like the existing --fast/--best switches.
+    let balanced_then_nine = run_fastgz(&["-c", "--balanced", "-9"], &raw);
+    assert_eq!(balanced_then_nine, run_fastgz(&["-c", "-9"], &raw));
+}
+
+#[test]
+fn experimental_decoder_options_require_valid_mode_and_budget() {
+    for args in [
+        vec!["--parallel-large"],
+        vec!["--rapidgzip"],
+        vec!["-dc", "--rapidgzip", "--parallel-large"],
+        vec!["-d", "--rapidgzip", "missing.gz"],
+        vec!["-dc", "--parallel-large"],
+        vec!["-dc", "--rapidgzip"],
+    ] {
+        let status = Command::new(BIN).args(args).stdin(Stdio::null())
+            .stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap();
+        assert!(!status.success());
+    }
+    let dir = TempDir::new("rapidgzip_budget");
+    let file = dir.file("sample.gz");
+    fs::write(&file, run_fastgz(&["-c"], b"test")).unwrap();
+    let status = Command::new(BIN).args(["-dc", "--rapidgzip", "-p1"])
+        .arg(&file).stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap();
+    assert!(!status.success());
+}
