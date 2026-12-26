@@ -245,7 +245,7 @@ fn query_nucleic_data(db_path: &Path, protein_md5s: &[&str]) -> Result<NucleicGf
     })
 }
 
-fn parse_esl_coords(desc: &str) -> Result<(i64, i64, &'static str), String> {
+pub(crate) fn parse_esl_coords(desc: &str) -> Result<(i64, i64, &'static str), String> {
     let rest = desc
         .strip_prefix("source=")
         .ok_or_else(|| format!("ORF description missing source=: {}", desc))?;

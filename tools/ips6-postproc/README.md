@@ -14,6 +14,8 @@ Zero-dependency, pure-`std` Rust prototype (MIT) for InterProScan v6 `LOAD_SEQUE
 - **`load-sequences <input.fasta> <out.db> [--nucleic] [--translated] [--validate] [--split-dir <dir>] [--batch-size <N>]`**: replaces InterProScan v6 `SeqDB.groovy` (`LOAD_SEQUENCES`, `LOAD_ORFS`, `SPLIT_FASTA`) and `FastaFile.validate` (`VALIDATE_FASTA`). Computes RFC 1321 uppercase MD5 digests in pure Rust, streams single-transaction SQL (`BEGIN IMMEDIATE; ... COMMIT;`) directly into the host `sqlite3` CLI using the exact 6-table + 1-index upstream schema, writes atomically via a sibling temp file, optionally validates protein/nucleic IUPAC alphabets, optionally populates `PROTEIN_TO_NUCLEOTIDE` for `esl-translate` headers, and optionally emits 60-char-wrapped `input.<n>.fasta` chunks.
 - **`write-tsv <seq.db> <out.tsv> <matches.json>... [--nucleic] [--date <dd-MM-yyyy>]`**: replaces InterProScan v6 `ProcessOutputTSV.groovy` (`WRITE_TSV`). Queries sequence IDs and trimmed lengths read-only via the host `sqlite3` CLI (no `SeqDB.createCopy`), preserves exact JSON key/number lexemes and insertion order (matching Java `Double.toString()`), handles per-library scoring rules, InterPro + PANTHER GO terms, pathway xrefs, `--nucleic` ORF joins, and no-match sequences.
 - **`write-gff3 <seq.db> <out.gff3> <matches.json>... [--nucleic] [--interproscan-version <ver>] [--interpro-version <ver>]`**: replaces InterProScan v6 `ProcessOutputGFF3.groovy` (`WRITE_GFF3`). Queries sequences read-only via the host `sqlite3` CLI (no `SeqDB.createCopy`), emits exact GFF3 headers, `##sequence-region` lines, per-library SO feature types, Groovy-truth scoring (`null`/`0.0` -> `.`), `SignalP` `Mode`/`Organism`, `InterPro-N` dual `Dbxref`, deduplicated `Ontology_term`, `representative=`, `--nucleic` CDS + strand coordinates, no-match sequences, and streamed 60-char-wrapped `##FASTA` footer (including blank line on exact multiples of 60).
+- **`write-json <seq.db> <out.json> <matches.json>... [--nucleic] [--interproscan-version <ver>] [--interpro-version <ver>] [--jsonlines]`**: replaces InterProScan v6 `ProcessOutputJSON.groovy` (`WRITE_JSON`). Queries sequences read-only via the host `sqlite3` CLI (no `SeqDB.createCopy`), implements all 25 per-application schemas and `Location.getHmmBounds` mappings, preserves raw JSON number lexemes and insertion order, supports `--nucleic` ORF nesting and no-match sequences, and matches both Jackson 2.x `DefaultPrettyPrinter` (with `indentArraysWith(SYSTEM_LINEFEED_INSTANCE)`) and compact `--jsonlines` byte-for-byte.
+- **`nextflow_ips6_postproc.config`**: generic Nextflow configuration and CLI mapping templates for wiring all six non-member InterProScan `6.0.3.0` stages (`LOAD_SEQUENCES`, `ADD_XREFS`, `REPRESENTATIVE_LOCATIONS`, `WRITE_TSV`, `WRITE_GFF3`, `WRITE_JSON`) to `ips6-postproc`.
 
 ## Build and Test
 
@@ -23,7 +25,7 @@ cargo test --release --offline
 cargo build --release --offline
 ```
 
-Output binary: `target/release/ips6-postproc` (816,600 bytes stripped, LTO enabled, zero external crates). Test suite: 29/29 passing (28 lib + 1 bin).
+Output binary: `target/release/ips6-postproc` (882,768 bytes, LTO enabled, zero external crates). Test suite: 31/31 passing (30 lib + 1 bin).
 
 ## Usage
 
@@ -62,6 +64,11 @@ ips6-postproc write-tsv sequences.db out.tsv matches.json --nucleic --date 26-12
 # Write GFF3 output directly from combined/enriched JSON + seq.db (matches ProcessOutputGFF3.groovy)
 ips6-postproc write-gff3 sequences.db out.gff3 matches.json --interproscan-version 6.0.3.0 --interpro-version 109.0
 ips6-postproc write-gff3 sequences.db out.gff3 matches.json --nucleic --interproscan-version 6.0.3.0 --interpro-version 109.0
+
+# Write JSON or JSONLines output directly from combined/enriched JSON + seq.db (matches ProcessOutputJSON.groovy)
+ips6-postproc write-json sequences.db out.json matches.json --interproscan-version 6.0.3.0 --interpro-version 109.0
+ips6-postproc write-json sequences.db out.jsonl matches.json --interproscan-version 6.0.3.0 --interpro-version 109.0 --jsonlines
+ips6-postproc write-json sequences.db out.json matches.json --nucleic --interproscan-version 6.0.3.0 --interpro-version 109.0
 ```
 
 ## Measured Benchmarks (InterPro 109.0 `entries.json`)
@@ -170,7 +177,7 @@ Parity verification (stock Nextflow vs `ips6-postproc` vs upstream `tests/data/s
 
 All three `modules/write_output/main.nf` processes (`WRITE_TSV`, `WRITE_GFF3`, `WRITE_JSON`) run as Nextflow `executor 'local'` in-JVM `exec:` blocks that call `SeqDB.createCopy` and process JSON via Jackson + `sqlite-jdbc` (so Nextflow traces report `native_id = -` and `-` for `peak_rss`).
 
-Isolated Nextflow `26.04.3` parity and trace check on `green-clustering` (Java 17, offline) using `interproscan-6.0.3.0/tests/data/combined/combined.json.gz` enriched via `ips6-postproc add-xrefs-dir` + `repr-locations-dir` with InterPro `109.0`, `tests/data/panther/paint.tar.gz`, and `tests/data/sequences/faa.db` (101 sequences, 3,939 TSV rows):
+Isolated Nextflow `26.04.3` parity and trace check on Linux x86_64 (128 CPUs, Java 17, offline) using `interproscan-6.0.3.0/tests/data/combined/combined.json.gz` enriched via `ips6-postproc add-xrefs-dir` + `repr-locations-dir` with InterPro `109.0`, `tests/data/panther/paint.tar.gz`, and `tests/data/sequences/faa.db` (101 sequences, 3,939 TSV rows):
 
 ```text
 Process           Mode                 Duration   Realtime   Peak RSS     Notes
@@ -187,7 +194,7 @@ Parity verification (`stock.tsv` vs `out_fast.tsv` vs standalone `ips6-postproc 
 
 ## Tranche 9: `WRITE_GFF3` (`ProcessOutputGFF3.groovy`)
 
-Isolated Nextflow `26.04.3` parity and trace check on `green-clustering` (Java 17, offline) using `interproscan-6.0.3.0/tests/data/combined/combined.json.gz` enriched via `ips6-postproc add-xrefs-dir` + `repr-locations-dir` with InterPro `109.0`, `tests/data/panther/paint.tar.gz`, and `tests/data/sequences/faa.db` (103 sequence headers, 3,939 features, 5,341 lines):
+Isolated Nextflow `26.04.3` parity and trace check on Linux x86_64 (128 CPUs, Java 17, offline) using `interproscan-6.0.3.0/tests/data/combined/combined.json.gz` enriched via `ips6-postproc add-xrefs-dir` + `repr-locations-dir` with InterPro `109.0`, `tests/data/panther/paint.tar.gz`, and `tests/data/sequences/faa.db` (103 sequence headers, 3,939 features, 5,341 lines):
 
 ```text
 Process           Mode                 Duration   Realtime   Peak RSS     Notes
@@ -199,6 +206,44 @@ WRITE_GFF3_FAST   ips6-postproc        589 ms     397 ms     142.5 MB     5.8x f
 Standalone `/usr/bin/time` for `ips6-postproc write-gff3`: `real=0.38s`, `user=0.23s`, `sys=0.14s`, `maxrss=173056KiB` (`169.0 MiB`).
 
 Parity verification (`stock.gff3` vs `fast_nf.gff3` vs `fast_cli.gff3`): **byte-for-byte identical** (`699,256` bytes, `5,341` lines, SHA-256 `061ce2d75f61d0bf50b665433d698544f70429b9af31e52613dd01f817b057cb`).
+
+## Tranche 10-11: `WRITE_JSON` (`ProcessOutputJSON.groovy`) and 6/6 Summary
+
+Isolated Nextflow `26.04.3` parity and trace check (Java 17, offline) using `interproscan-6.0.3.0/tests/data/combined/combined.json.gz` enriched via `ips6-postproc add-xrefs-dir` + `repr-locations-dir` with InterPro `109.0`, `tests/data/panther/paint.tar.gz`, and `tests/data/sequences/faa.db` (101 sequences, 2,216 matches):
+
+```text
+Process           Mode                 Duration   Realtime   Peak RSS     Notes
+----------------  -------------------  ---------  ---------  -----------  ---------------------------------------
+WRITE_JSON        Stock (in-JVM exec)  1.3 s      1.2 s      - (in-JVM)   53,076,814 bytes (baseline)
+WRITE_JSON_FAST   ips6-postproc        685 ms     550 ms     143.3 MB     2.2x faster RT, 1.9x faster duration
+```
+
+Standalone `/usr/bin/time` for `ips6-postproc write-json`:
+
+- Pretty JSON: `real=0.51s`, `user=0.34s`, `sys=0.17s`, `maxrss=174080KiB` (`170.0 MiB`).
+- JSONLines (`--jsonlines`): `real=0.46s`, `user=0.28s`, `sys=0.18s`, `maxrss=174080KiB` (`170.0 MiB`).
+
+Parity verification:
+
+- **Pretty JSON** (`stock.json` vs `fast_nf.json` vs `fast_cli.json`): **byte-for-byte identical** (`53,076,814` bytes, SHA-256 `6662d97ba20c84425331025c68ed0df685c1cda19c5b8c78d15b231938d6962e`).
+- **JSONLines** (`stock.jsonl` vs `fast_cli.jsonl`): **byte-for-byte identical** (`26,151,576` bytes, SHA-256 `215be8ea8b958deb072bfb547c566582fb7215c5a6bc930516ef1d3142ad82e6`).
+
+### Complete 6-Stage Non-Member Summary (InterProScan `6.0.3.0`)
+
+```text
+Stage                     Subcommand           Stock RT   Fast RT   Speedup   Peak RSS     Parity
+------------------------  -------------------  ---------  --------  --------  -----------  ---------------------------------
+LOAD_SEQUENCES + SPLIT    load-sequences       1.21 s     16 ms     75.0x     3.0 MiB*     Exact 5-table DB + byte-exact fa
+ADD_XREFS                 add-xrefs-dir        6.8 s      614 ms    11.1x     105.5 MB     100% GO/entry parity vs stock
+REPRESENTATIVE_LOCATIONS  repr-locations-dir   14.0 s     453 ms    30.9x     138.9 MB     100/101 seqs (1 tie-break swap)
+WRITE_TSV                 write-tsv            3.2 s      463 ms    6.9x      141.2 MB     Byte-exact (16,692,480 B)
+WRITE_GFF3                write-gff3           2.3 s      397 ms    5.8x      142.5 MB     Byte-exact (699,256 B)
+WRITE_JSON                write-json           1.2 s      550 ms    2.2x      143.3 MB     Byte-exact pretty & jsonlines
+```
+
+`*` Measured via standalone `/usr/bin/time`; Nextflow polled `0` because the 16 ms subprocess exited before sampling.
+
+See [`nextflow_ips6_postproc.config`](nextflow_ips6_postproc.config) for generic Nextflow CLI templates covering all six stages.
 
 ## License
 

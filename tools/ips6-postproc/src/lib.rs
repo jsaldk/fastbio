@@ -4,5 +4,6 @@ pub mod json;
 pub mod repr;
 pub mod seqdb;
 pub mod write_gff3;
+pub mod write_json;
 pub mod write_tsv;
 pub mod xrefs;
