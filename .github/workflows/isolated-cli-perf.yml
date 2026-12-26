@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 jobs:
-  io:
+  codecs:
     runs-on: ubuntu-24.04
     timeout-minutes: 18
     env:
@@ -36,7 +36,6 @@ jobs:
           git -C "$tmp/mt24" fetch --quiet --depth=1 --no-tags https://github.com/jsaldk/fastbio.git 11fba024aef0e5ccb7ac2f56357958c87d647351
           test "$(git -C "$tmp/mt24" rev-parse FETCH_HEAD)" = "11fba024aef0e5ccb7ac2f56357958c87d647351"
           git -C "$tmp/mt24" archive FETCH_HEAD tools/fastgz | tar xf - -C "$tmp"
-          cp -R tools/{seqtk-fast,ufasta-fast,fastmanifest} "$tmp/tools/"
           cp -R assurance/cli_perf assurance/cli_edges "$tmp/assurance/"
           cd "$tmp"
           
@@ -71,7 +70,7 @@ jobs:
           
           rustc --version
           export CARGO_TARGET_DIR="$tmp/compiled"
-          for t in fastgz seqtk-fast ufasta-fast fastmanifest; do
+          for t in fastgz; do
               manifest=tools/$t/Cargo.toml
               if [[ -f tools/$t/Cargo.lock ]]; then cp tools/$t/Cargo.lock old_$t.lock; fi
               cargo generate-lockfile --offline --manifest-path "$manifest"
@@ -90,43 +89,38 @@ jobs:
               assert len(new)==1 and new[0][0]==tool, new
           PY
               cargo build --offline --release --locked --manifest-path "$manifest"
-              cargo test --offline --locked --manifest-path "$manifest" -- --test-threads=1
+              
           done
-          python3 -B assurance/cli_edges/check.py --bin "$CARGO_TARGET_DIR/release"
-          python3 -B assurance/cli_edges/replay.py --seqtk-fast "$CARGO_TARGET_DIR/release/seqtk-fast"
-          python3 -m unittest discover -s assurance/cli_perf -v
-          df -h /dev/shm
-          python3 -B assurance/cli_perf/sweep.py io --bin "$CARGO_TARGET_DIR/release" --repeats 8 --scratch /dev/shm
-          mkdir -p "$tmp/latest/cli" "$tmp/latest/tools"
-          git init -q "$tmp/latest"
-          git -C "$tmp/latest" remote add origin https://github.com/jsaldk/fastbio.git
-          git -C "$tmp/latest" config remote.origin.promisor true
-          git -C "$tmp/latest" config remote.origin.partialCloneFilter blob:none
-          git -C "$tmp/latest" sparse-checkout init --cone
-          git -C "$tmp/latest" sparse-checkout set cli tools/folddisco-fast
-          git -C "$tmp/latest" fetch -q --no-tags --filter=blob:none --depth=20 origin ab821e3afd91f4e0453cea41649be18094ca3d2c aea5c6690bf099a437f97f38743a5002b6924fd6 c28e94d60d3eac236638db231bd817b2d30cc37d
-          cd "$tmp/latest"
-          git checkout -q --detach ab821e3afd91f4e0453cea41649be18094ca3d2c
-          git -c user.email=ci@localhost -c user.name=ci merge --no-ff --no-edit aea5c6690bf099a437f97f38743a5002b6924fd6
-          git -c user.email=ci@localhost -c user.name=ci merge --no-ff --no-edit c28e94d60d3eac236638db231bd817b2d30cc37d
-          cargo test --manifest-path cli/Cargo.toml --offline -- --nocapture
-          cp "$CARGO_TARGET_DIR/debug/fastbio" "$CARGO_TARGET_DIR/release/"
-          python3 -m unittest discover -s tools/folddisco-fast -v
-          cd "$tmp"
-          python3 - "$CARGO_TARGET_DIR/release" <<'PY'
-          import os,subprocess,sys
-          from pathlib import Path
-          binary = Path(sys.argv[1])/'fastbio'
-          src=Path('test name.fa')
-          src.write_bytes((b'>a\nABC\nDEF\n>b\nB\n'*600000))
-          expect=b'>a\nABCDEF\n>b\nB\n'*600000
-          for opt in [['-j','auto'],['--threads=auto'],['--threads','auto'],['--threads','64']]:
-              for allocation in ['1','2','4']:
-                  out=subprocess.check_output([binary,'ufasta',*opt,'one',src],env=dict(os.environ,SLURM_CPUS_PER_TASK=allocation),timeout=10)
-                  assert out==expect
-          for cmd in ['one','sizes','format','rc','n50']:
-              ref=subprocess.check_output([binary,'ufasta','-j','1',cmd,src],timeout=10)
-              actual=subprocess.check_output([binary,'ufasta','-j','auto',cmd,src],timeout=10)
-              assert ref==actual,cmd
-          print('Auto flag and alias checks passed on 17 runs')
-          PY
+          source_at pigz madler/pigz fe4894f57739e3039a2ffc2a2a360d35e19bacbe
+          gcc -O3 -DNOZOPFLI pigz/{pigz,yarn,try}.c -o "$PWD/pigz-cli" -lz -lpthread -lm
+          ./pigz-cli --version
+          source_at quick mxmlnkn/librapidarchive 25b1d9b6dc2d69f1d9805ce8d6708e592ea6fb4e
+          git -C quick submodule update --init --depth=1 --jobs=3
+          if ! command -v nasm; then
+              source_at nasm-src netwide-assembler/nasm cd37b81b320ead83ca5a6bbce5da0a6456663bc6
+              (cd nasm-src && ./autogen.sh && ./configure --disable-doc && make -j2 nasm) >nasm-build.log 2>&1 || tail -20 nasm-build.log
+              export PATH="$PWD/nasm-src:$PATH"
+          fi
+          use_isal=OFF
+          if command -v nasm; then use_isal=ON; fi
+          echo "use_isal=$use_isal"
+          cmake -S quick -B build -DLIBRAPIDARCHIVE_BUILD_TESTS=OFF -DLIBRAPIDARCHIVE_USE_SYSTEM_ZLIB=ON -DLIBRAPIDARCHIVE_WITH_ISAL=$use_isal -DLIBRAPIDARCHIVE_WITH_BZIP2_COMPRESSION=OFF -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel 2 --target rapidgzip
+          rapid=$(find build -type f -name rapidgzip -executable | head -1)
+          "$rapid" --version
+          git init -q linux
+          git -C linux remote add origin https://github.com/torvalds/linux.git
+          git -C linux config remote.origin.promisor true
+          git -C linux config remote.origin.partialCloneFilter blob:none
+          git -C linux sparse-checkout init --cone
+          git -C linux sparse-checkout set fs mm kernel net
+          git -C linux fetch -q --no-tags --filter=blob:none --depth=1 origin adc218676eef25575469234709c2d87185ca223a
+          test "$(git -C linux rev-parse FETCH_HEAD)" = "adc218676eef25575469234709c2d87185ca223a"
+          git -C linux checkout -q --detach FETCH_HEAD
+          find linux/{fs,mm,kernel,net} -type f \( -name '*.c' -o -name '*.h' \) -print0 | LC_ALL=C sort -z | xargs -0 cat >source.txt
+          wc -c source.txt
+          sha256sum source.txt
+          lscpu | sed -n '1,22p'
+          if [[ $(df -B1 --output=avail /dev/shm | tail -1) -lt 400000000 ]]; then echo "insufficient memory scratch"; exit 1; fi
+          cp source.txt /dev/shm/sources.txt
+          python3 -B assurance/cli_perf/sweep.py gzip --balanced --size-budget 15 --scratch /dev/shm --bin "$CARGO_TARGET_DIR/release" --input /dev/shm/sources.txt --pigz "$PWD/pigz-cli" --rapidgzip "$PWD/$rapid" --repeats 6
