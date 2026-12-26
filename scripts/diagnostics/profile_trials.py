@@ -1,5 +1,7 @@
 """Parity-gated paired trials for local executable variants on Linux."""
 import argparse
+from contextlib import contextmanager
+import ctypes
 import hashlib
 import json
 import math
@@ -29,8 +31,46 @@ def digest(path):
     return h.hexdigest()
 
 
+@contextmanager
+def reap_orphans():
+    """Make this Linux runner responsible for unjoined workers, even in a container."""
+    set_subreaper, get_subreaper = 36, 37  # linux/prctl.h
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    def prctl(option, arg):
+        if libc.prctl(option, arg, 0, 0, 0) < 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+
+    previous = ctypes.c_int()
+    prctl(get_subreaper, ctypes.byref(previous))
+    if not previous.value:
+        prctl(set_subreaper, 1)
+    try:
+        yield
+    finally:
+        if not previous.value:
+            prctl(set_subreaper, 0)
+
+
+def stop_workers(group):
+    """Called after the leader was reaped. Only its workers can still be in this group."""
+    try:
+        os.killpg(group, signal.SIGKILL)
+    except ProcessLookupError:
+        return False
+    # Descendants are adopted as their parents exit. Reap only this trial's group.
+    while True:
+        try:
+            os.waitpid(-group, 0)
+        except ChildProcessError:
+            break
+    return True
+
+
+@reap_orphans()
 def measure(command, cwd, stdout, limit):
-    """wait4 measures each process separately, unlike RUSAGE_CHILDREN."""
+    """Collect wall time and CPU accounting for one invocation."""
     expired = threading.Event()
 
     def cancel():
@@ -51,15 +91,22 @@ def measure(command, cwd, stdout, limit):
         proc.returncode = os.waitstatus_to_exitcode(status)
     finally:
         timer.cancel()
-        timer.join()
+        if timer.ident is not None:
+            timer.join()
         if proc.returncode is None:
             cancel()
             proc.wait()
+        survivors = stop_workers(proc.pid)
     if expired.is_set() or elapsed > 1000 * limit:
         raise TrialError("timeout")
     if proc.returncode:
-        raise TrialError(f"exit {proc.returncode}")
-    return elapsed, usage.ru_maxrss
+        suffix = " with unjoined workers" if survivors else ""
+        raise TrialError(f"exit {proc.returncode}{suffix}")
+    if survivors:
+        raise TrialError("unjoined workers")
+    user, system = usage.ru_utime * 1000, usage.ru_stime * 1000
+    return dict(ms=elapsed, kib=usage.ru_maxrss, user_ms=user, system_ms=system,
+                effective_cores=(user + system) / elapsed)
 
 
 def read_counters(path):
@@ -86,7 +133,7 @@ def run(exe, args, deadline, perf=None):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TrialError("budget exhausted")
-            ms, rss = measure(command, work, stream, min(args.timeout, remaining))
+            metrics = measure(command, work, stream, min(args.timeout, remaining))
         outputs = [work / p for p in args.file] or [stdout]
         hashes = []
         for output in outputs:
@@ -95,7 +142,7 @@ def run(exe, args, deadline, perf=None):
             if not args.allow_empty and not output.stat().st_size:
                 raise TrialError("empty output")
             hashes.append(digest(output))
-        return hashes, ms, rss, read_counters(stats) if perf else {}
+        return hashes, metrics, read_counters(stats) if perf else {}
 
 
 def summarize(pairs, threshold):
@@ -106,7 +153,12 @@ def summarize(pairs, threshold):
               and all(statistics.median(ratios[i::2]) > 1 for i in (0, 1)))
     row = {"speedup": round(speed, 5), "wins": wins}
     for prefix in ("base", "variant"):
-        row[prefix + "_ms"] = round(statistics.median(p[prefix + "_ms"] for p in pairs), 3)
+        for field in ("_ms", "_user_ms", "_system_ms"):
+            key = prefix + field
+            row[key] = round(statistics.median(p[key] for p in pairs), 3)
+        cpu = sum(p[prefix + "_user_ms"] + p[prefix + "_system_ms"] for p in pairs)
+        wall = sum(p[prefix + "_ms"] for p in pairs)
+        row[prefix + "_effective_cores"] = round(cpu / wall, 4)
         row[prefix + "_peak_kib"] = max(p[prefix + "_kib"] for p in pairs)
     row["status"] = "eligible" if passes else "no win"
     return row
@@ -151,6 +203,11 @@ def compare(args):
     result = {"kind": "profile", "tool": args.tool, "summary": summary, "rows": [],
               "samples": {}, "base_sha256": digest(args.baseline), "variants": {},
               "argv": args.argv, "files": args.file}
+    try:
+        result["inherited_affinity"] = sorted(os.sched_getaffinity(0))
+        summary["affinity_cpus"] = len(result["inherited_affinity"])
+    except (AttributeError, OSError):
+        summary["affinity_cpus"] = None
     expected = None
     base_failed = False
     for name, variant in args.candidate:
@@ -169,12 +226,12 @@ def compare(args):
             for i in range(-args.warmups, args.pairs):
                 sample = {"order": "BA" if i > 0 and i % 2 else "AB"}
                 for side in (reversed(engines) if sample["order"] == "BA" else engines):
-                    hashes, ms, rss, _ = run(engines[side], args, deadline)
+                    hashes, metrics, _ = run(engines[side], args, deadline)
                     if expected is None:
                         expected = result["output_sha256"] = hashes
                     if hashes != expected:
                         raise TrialError("parity mismatch")
-                    sample[side + "_ms"], sample[side + "_kib"] = ms, rss
+                    sample.update({side + "_" + key: value for key, value in metrics.items()})
                 if i >= 0:
                     pairs.append(sample)
                     row["pairs"] = len(pairs)
@@ -182,7 +239,7 @@ def compare(args):
                 row["perf"] = "unavailable"
             if perf:
                 for side, exe in engines.items():
-                    hashes, _, _, counters = run(exe, args, deadline, perf)
+                    hashes, _, counters = run(exe, args, deadline, perf)
                     if hashes != expected:
                         raise TrialError("perf parity mismatch")
                     for event, count in counters.items():

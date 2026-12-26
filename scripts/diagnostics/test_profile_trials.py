@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -37,6 +38,23 @@ class Trials(unittest.TestCase):
         self.assertEqual(row["perf"], "unavailable")
         self.assertGreater(row["variant_peak_kib"], 0)
         self.assertEqual(row["bytes"], self.reference.stat().st_size)
+        affinity = sorted(os.sched_getaffinity(0))
+        self.assertEqual(data["summary"]["affinity_cpus"], len(affinity))
+        self.assertEqual(data["inherited_affinity"], affinity)
+        for sample in data["samples"]["same"]:
+            for side in ("base", "variant"):
+                cpu = sample[side + "_user_ms"] + sample[side + "_system_ms"]
+                self.assertGreater(cpu, 0)
+                self.assertAlmostEqual(sample[side + "_effective_cores"], cpu / sample[side + "_ms"])
+
+    def test_cpu_averages_are_wall_weighted_and_do_not_decide_winners(self):
+        pairs = [dict(base_ms=t, variant_ms=t, base_kib=1, variant_kib=1,
+                      base_user_ms=6, base_system_ms=2, variant_user_ms=1, variant_system_ms=0)
+                 for t in (1, 3, 1, 3)]
+        row = trials.summarize(pairs, 1.05)
+        self.assertEqual(row["base_effective_cores"], 4)
+        self.assertEqual(row["variant_effective_cores"], 0.5)
+        self.assertEqual(row["status"], "no win")
 
     def test_mismatch_and_exit_cannot_win(self):
         wrong = self.binary("wrong", "print('off')")
@@ -70,9 +88,34 @@ flag.touch()
         data = self.compare("--candidate", f"slow={slow}", "--timeout", "0.5", status=1)
         self.assertIn("timeout", data["rows"][0]["status"])
 
+    def test_unjoined_workers_invalidate_and_are_reaped(self):
+        commands = ["raise SystemExit(0)", "raise SystemExit(4)", "time.sleep(20)"]
+        options = ["--timeout", "1"]
+        for n, command in enumerate(commands):
+            exe = self.binary(f"worker{n}", f"""
+import subprocess, sys, time
+from pathlib import Path
+worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"])
+Path({str(self.root / f'pid{n}')!r}).write_text(str(worker.pid))
+print("ok", flush=True)
+{command}
+""")
+            options.extend(["--candidate", f"bad{n}={exe}"])
+        data = self.compare(*options, status=1)
+        self.assertEqual([r["status"] for r in data["rows"]],
+                         ["variant unjoined workers", "variant exit 4 with unjoined workers",
+                          "variant timeout"])
+        self.assertIsNone(data["summary"]["winner"])
+        for n in range(len(commands)):
+            pid = int((self.root / f"pid{n}").read_text())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+
     def test_order_bias_and_threshold(self):
         def status(times):
-            pairs = [dict(base_ms=10, variant_ms=t, variant_kib=1, base_kib=1) for t in times]
+            pairs = [dict(base_ms=10, variant_ms=t, variant_kib=1, base_kib=1,
+                          base_user_ms=1, base_system_ms=0, variant_user_ms=1, variant_system_ms=0)
+                     for t in times]
             return trials.summarize(pairs, 1.05)["status"]
         self.assertEqual(status([8] * 4), "eligible")
         self.assertEqual(status([9.9] * 4), "no win")
@@ -94,6 +137,13 @@ flag.touch()
         stats = self.root / "stats"
         stats.write_text("33;;cycles;123;100.00;;\n<not supported>;;instructions;\n")
         self.assertEqual(trials.read_counters(stats), {"cycles": 33})
+
+    def test_denied_perf_keeps_wall_trials(self):
+        denied = self.binary("denied", "raise SystemExit(255)")
+        with patch.object(trials.shutil, "which", return_value=str(denied)):
+            data = self.compare("--candidate", f"same={self.reference}", "--perf")
+        self.assertEqual(data["rows"][0]["perf"], "unavailable")
+        self.assertEqual(data["rows"][0]["pairs"], 4)
 
 
 if __name__ == "__main__":
