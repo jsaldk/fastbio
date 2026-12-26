@@ -81,3 +81,29 @@ python tools/tmbed-fast/bench_exact_cache.py --scratch /var/tmp \
   --command '["tools/light-attention-fast/localisation_run.py","--fasta","panel.fa","--model-dir","model","--checkpoint","head.pt"]' \
   --command '["tools/unizyme-fast/unizyme_run.py","--fasta","panel.fa","--unizyme","uz","--structures","structures"]'
 ```
+
+### Diagnose prediction differences
+
+Each tool also runs twice without the cache in fresh processes. A mismatch on
+`uncached_repeat` fails qualification even when both cached results agree.
+Compare `vs_reference` with `vs_first_cached` for counts of label, numeric,
+formatting and signed zero changes. Missing, additional, duplicate or reordered
+IDs fail before numeric comparison. No numeric tolerance is used.
+
+The harness sets `ENZO_PROTT5_AUDIT=1`. When the runners emit an audit,
+`audit_equal` compares the ordered inputs, unordered inputs and embedding hashes
+with the first uncached process. `vs_tmbed_audit` checks each tool's first
+cached invocation against TMbed. Equal unordered inputs with different ordered
+inputs explain a distinct batch key. Matching embeddings with unequal TSVs
+narrow the investigation to downstream computation or serialization.
+
+Use `--private-dir /private/path/new-run` to retain local TSVs and stderr in a
+new owner-only directory. The default keeps no raw files after exit. Keep
+these files private. Logs can contain input identifiers and paths.
+
+For a separate diagnostic, rebuild the native CUDA companion with support for
+`CATAPRO_DISABLE_AUTOTUNE` and rerun with `CATAPRO_DISABLE_AUTOTUNE=1` in a
+new directory. This compares two runs with the same modified algorithm
+selection. To qualify against the original baseline, also compare every
+modified output with the original uncached TSV byte for byte. Agreement
+within the diagnostic alone cannot establish that equivalence.
