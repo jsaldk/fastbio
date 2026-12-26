@@ -17,7 +17,10 @@ use std::fs;
 use std::path::Path;
 
 pub const DEFAULT_MAX_LOCATIONS_PER_GROUP: usize = 20;
-pub const DEFAULT_OVERLAP_THRESHOLD: f64 = 0.3;
+/// Matches stock `ProcessReprLocations.groovy:26` (`float locationOverlapThreshold = 0.3`),
+/// which widens in IEEE 754 to `0.30000001192092895508` so exact `0.3` ratios (e.g. `15 / 50`)
+/// do not conflict.
+pub const DEFAULT_OVERLAP_THRESHOLD: f64 = 0.3_f32 as f64;
 pub const REPRESENTATIVE_TYPES: [&str; 2] = ["family", "domain"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -873,5 +876,25 @@ mod tests {
         assert_eq!(*rep, JsonValue::Bool(true));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_f32_threshold_matches_groovy_prop_human_boundary() {
+        // PROP_HUMAN (B4732C84566A025E076BFD87B5F746D0) Group 0:
+        // 4hqnA01 (63-134, len 72, rank 5) vs PF18487 (28-77, len 50, rank 0)
+        // overlap = 15 / 50 = 0.3 exact, which is < float32(0.3) (0.30000001192092895508).
+        let locs = vec![
+            loc("4hqnA01", 63, 134, 5),
+            loc("PS50092", 77, 134, 2),
+            loc("0040648", 77, 132, 6),
+            loc("SM00209", 80, 134, 3),
+            loc("PF00090", 81, 132, 0),
+            loc("PF18487", 28, 77, 0),
+        ];
+        assert!(!conflicts(&locs[0], &locs[5], DEFAULT_OVERLAP_THRESHOLD));
+        assert!(conflicts(&locs[0], &locs[5], 0.3_f64));
+        let got = select_representative_locations(&locs, 20, DEFAULT_OVERLAP_THRESHOLD);
+        let ids: Vec<&str> = got.iter().map(|l| l.id.as_str()).collect();
+        assert_eq!(ids, vec!["PF18487", "4hqnA01"]);
     }
 }
