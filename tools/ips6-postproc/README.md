@@ -12,6 +12,7 @@ Zero-dependency, pure-`std` Rust prototype (MIT) for InterProScan v6 `LOAD_SEQUE
 - **`repr-locations <matches.json> <out.json>`**: selects representative locations per sequence using the exact maximum-coverage independent set solver (`max_locations_per_group = 20`, `overlap_threshold = 0.3`, tie-break preferring `representative_rank == 0`, then lower rank sum, then parsimony), skipping `InterPro-N` and preserving no-match sequences.
 - **`repr-locations-dir <input_dir> <output_dir>`**: Nextflow-compatible directory-walk mode matching `bin/select-repr-locations.groovy` positional arguments. Recursively collects `*.json` files in deterministic relative-path order and writes `1.json`, `2.json`, ... with `BufWriter`.
 - **`load-sequences <input.fasta> <out.db> [--nucleic] [--translated] [--validate] [--split-dir <dir>] [--batch-size <N>]`**: replaces InterProScan v6 `SeqDB.groovy` (`LOAD_SEQUENCES`, `LOAD_ORFS`, `SPLIT_FASTA`) and `FastaFile.validate` (`VALIDATE_FASTA`). Computes RFC 1321 uppercase MD5 digests in pure Rust, streams single-transaction SQL (`BEGIN IMMEDIATE; ... COMMIT;`) directly into the host `sqlite3` CLI using the exact 6-table + 1-index upstream schema, writes atomically via a sibling temp file, optionally validates protein/nucleic IUPAC alphabets, optionally populates `PROTEIN_TO_NUCLEOTIDE` for `esl-translate` headers, and optionally emits 60-char-wrapped `input.<n>.fasta` chunks.
+- **`write-tsv <seq.db> <out.tsv> <matches.json>... [--nucleic] [--date <dd-MM-yyyy>]`**: replaces InterProScan v6 `ProcessOutputTSV.groovy` (`WRITE_TSV`). Queries sequence IDs and trimmed lengths read-only via the host `sqlite3` CLI (no `SeqDB.createCopy`), preserves exact JSON key/number lexemes and insertion order (matching Java `Double.toString()`), handles per-library scoring rules, InterPro + PANTHER GO terms, pathway xrefs, `--nucleic` ORF joins, and no-match sequences.
 
 ## Build and Test
 
@@ -21,7 +22,7 @@ cargo test --release --offline
 cargo build --release --offline
 ```
 
-Output binary: `target/release/ips6-postproc` (692,648 bytes stripped, LTO enabled, zero external crates). Test suite: 24/24 passing (23 lib + 1 bin).
+Output binary: `target/release/ips6-postproc` (743,640 bytes stripped, LTO enabled, zero external crates). Test suite: 26/26 passing (25 lib + 1 bin).
 
 ## Usage
 
@@ -52,6 +53,10 @@ ips6-postproc repr-locations-dir inputs/ outputs/
 ips6-postproc load-sequences assets/test.faa sequences.db --validate --split-dir chunks/ --batch-size 1000
 ips6-postproc load-sequences assets/test.fna sequences.db --nucleic --validate
 ips6-postproc load-sequences translated.fasta sequences.db --translated --split-dir chunks/ --batch-size 1000
+
+# Write TSV output directly from combined/enriched JSON + seq.db (matches ProcessOutputTSV.groovy)
+ips6-postproc write-tsv sequences.db out.tsv matches.json
+ips6-postproc write-tsv sequences.db out.tsv matches.json --nucleic --date 26-12-2026
 ```
 
 ## Measured Benchmarks (InterPro 109.0 `entries.json`)
@@ -155,6 +160,25 @@ Parity verification (stock Nextflow vs `ips6-postproc` vs upstream `tests/data/s
 
 - All 5 SQLite tables match row-for-row: `PROTEIN_SEQUENCE` (101), `PROTEIN` (103), `NUCLEOTIDE_SEQUENCE` (0), `NUCLEOTIDE` (0), `PROTEIN_TO_NUCLEOTIDE` (0).
 - `input.1.fasta` is **byte-for-byte identical** (`71,118` bytes) to both stock Nextflow output and upstream `tests/data/sequences/input.1.fasta`.
+
+## Tranche 8: `WRITE_TSV` (`ProcessOutputTSV.groovy`)
+
+All three `modules/write_output/main.nf` processes (`WRITE_TSV`, `WRITE_GFF3`, `WRITE_JSON`) run as Nextflow `executor 'local'` in-JVM `exec:` blocks that call `SeqDB.createCopy` and process JSON via Jackson + `sqlite-jdbc` (so Nextflow traces report `native_id = -` and `-` for `peak_rss`).
+
+Isolated Nextflow `26.04.3` parity and trace check on `green-clustering` (Java 17, offline) using `interproscan-6.0.3.0/tests/data/combined/combined.json.gz` enriched via `ips6-postproc add-xrefs-dir` + `repr-locations-dir` with InterPro `109.0`, `tests/data/panther/paint.tar.gz`, and `tests/data/sequences/faa.db` (101 sequences, 3,939 TSV rows):
+
+```text
+Process           Mode                 Duration   Realtime   Peak RSS     Notes
+----------------  -------------------  ---------  ---------  -----------  ---------------------------------------
+WRITE_TSV         Stock (in-JVM exec)  3.2 s      3.2 s      - (in-JVM)   16,692,480 bytes (baseline)
+WRITE_TSV_FAST    ips6-postproc        592 ms     463 ms     141.2 MB     6.9x faster RT, 5.4x faster duration
+WRITE_GFF3        Stock (in-JVM exec)  2.9 s      2.8 s      - (in-JVM)   699,256 bytes
+WRITE_JSON        Stock (in-JVM exec)  1.6 s      1.5 s      - (in-JVM)   53,076,814 bytes
+```
+
+Standalone `/usr/bin/time` for `ips6-postproc write-tsv`: `real=0.41s`, `user=0.27s`, `sys=0.14s`, `maxrss=172032KiB` (`168.0 MiB`).
+
+Parity verification (`stock.tsv` vs `out_fast.tsv` vs standalone `ips6-postproc write-tsv`): **byte-for-byte identical** (`16,692,480` bytes, `3,939` lines).
 
 ## License
 

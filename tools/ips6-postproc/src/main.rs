@@ -2,6 +2,7 @@ use ips6_postproc::add_xrefs::{run_add_xrefs, run_add_xrefs_dir, AddXRefsOptions
 use ips6_postproc::index::{build_index, format_lookup_json, IndexReader};
 use ips6_postproc::repr::{run_repr_locations, run_repr_locations_dir};
 use ips6_postproc::seqdb::{load_sequences, LoadSequencesOptions};
+use ips6_postproc::write_tsv::{run_write_tsv, WriteTsvOptions};
 use ips6_postproc::xrefs::{format_xrefs_json, XRefDb};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -20,6 +21,7 @@ USAGE:
   ips6-postproc repr-locations <matches.json> <out.json>
   ips6-postproc repr-locations-dir <input_dir> <output_dir>
   ips6-postproc load-sequences <input.fasta> <out.db> [--nucleic] [--translated] [--validate] [--split-dir <dir>] [--batch-size <N>]
+  ips6-postproc write-tsv <seq.db> <out.tsv> <matches.json>... [--nucleic] [--date <dd-MM-yyyy>]
   ips6-postproc --version
   ips6-postproc --help",
         version = env!("CARGO_PKG_VERSION")
@@ -288,6 +290,43 @@ fn run() -> Result<(), String> {
             eprintln!(
                 "load-sequences: records={}, unique={}, p2n={}, split_files={}",
                 stats.records, stats.unique_sequences, stats.p2n_links, stats.split_files
+            );
+            Ok(())
+        }
+        "write-tsv" => {
+            let mut opts = WriteTsvOptions::default();
+            let mut positional: Vec<String> = Vec::new();
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--nucleic" => opts.nucleic = true,
+                    "--date" => {
+                        i += 1;
+                        if i >= args.len() {
+                            return Err("--date requires a dd-MM-yyyy string".to_string());
+                        }
+                        opts.date = Some(args[i].clone());
+                    }
+                    flag if flag.starts_with("--") => {
+                        return Err(format!("unknown write-tsv option '{}'", flag));
+                    }
+                    val => positional.push(val.to_string()),
+                }
+                i += 1;
+            }
+            if positional.len() < 3 {
+                print_usage();
+                return Err(
+                    "write-tsv requires <seq.db> <out.tsv> <matches.json>...".to_string(),
+                );
+            }
+            let seq_db_path = Path::new(&positional[0]);
+            let out_path = Path::new(&positional[1]);
+            let inputs: Vec<PathBuf> = positional[2..].iter().map(PathBuf::from).collect();
+            let stats = run_write_tsv(&inputs, seq_db_path, out_path, &opts)?;
+            eprintln!(
+                "write-tsv: files={}, seqs={}, rows={}",
+                stats.files, stats.sequences, stats.rows
             );
             Ok(())
         }
