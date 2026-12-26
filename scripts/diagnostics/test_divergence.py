@@ -105,7 +105,8 @@ class DivergenceTest(unittest.TestCase):
         fields = ["candidate_prefilter", "candidate_aligned", "candidate_retained"]
         self.assertNotIn(fields[0], data["rows"][1])
         self.assertEqual([[r[k] for k in fields] for r in data["rows"][-2:]], [[2, 1, 1], [1, 0, 0]])
-        self.assertEqual(data["rows"][2]["missing_pair_trace_patterns"], {"100": 1})
+        self.assertEqual(data["rows"][2]["missing_trace_100"], 1)
+        self.assertEqual(data["rows"][2]["missing_trace_111"], 0)
         self.assertEqual(data["rows"][-1]["first_absent"], "final")
         with (self.root / "all.tsv").open() as src:
             rows = list(csv.DictReader(src, delimiter="\t"))
@@ -120,8 +121,9 @@ class DivergenceTest(unittest.TestCase):
                 "".join(f"q{i}\tt{i}\n" for i, mask in enumerate(labels) if mask[col] == "1"))
         ref = "".join(map(hit, range(len(labels)))) + hit(0)
         data = self.compare(1, *self.stage("out", "m8", ref, ""), "--trace-dir", ".")
-        self.assertEqual(data["rows"][0]["missing_pair_trace_patterns"],
-                         {"000": 2, "100": 1, "110": 1, "111": 1, "010": 1, "001": 1})
+        row = data["rows"][0]
+        self.assertEqual([row[f"missing_trace_{i:03b}"] for i in range(8)], [2, 1, 1, 0, 1, 0, 1, 1])
+        self.assertFalse(any(isinstance(v, (dict, list)) for r in data["rows"] for v in r.values()))
 
     def test_trace_required_files_and_collision_even_without_misses(self):
         stage = self.stage("final", "m8", hit(1), hit(1)) + ["--trace-dir", "."]
@@ -137,7 +139,8 @@ class DivergenceTest(unittest.TestCase):
         self.compare(2, *stage, "--missing", "alias")
         self.assertEqual(retained.read_text(), "q1\tt1\n")
         self.compare(2, *self.stage("x", "pairs", "", ""), "--trace-dir", ".")
-        self.assertEqual(self.compare(0, *stage)["rows"][0]["missing_pair_trace_patterns"], {})
+        row = self.compare(0, *stage)["rows"][0]
+        self.assertEqual(sum(row[f"missing_trace_{i:03b}"] for i in range(8)), 0)
 
     def test_binary_chunk_boundary_and_text_prefix(self):
         prefix = b"x" * (1 << 20)

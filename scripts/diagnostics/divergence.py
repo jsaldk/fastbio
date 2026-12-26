@@ -105,7 +105,11 @@ def compare_hits(stage, deficits, absences, details, replay, traces, final):
                   candidate_duplicates=matched_rows + totals["extra"] - len(right))
     totals["match"] = not any(totals[k] for k in ("changed", "missing", "extra"))
     if final and traces:
-        totals["missing_pair_trace_patterns"] = dict(sorted(trace_patterns.items()))
+        # Keep report rows flat for the offline viewer. Include unusual paths
+        # too, so inconsistent snapshots are visible rather than discarded.
+        for i in range(8):
+            pattern = f"{i:03b}"
+            totals[f"missing_trace_{pattern}"] = trace_patterns[pattern]
     return totals, examples
 
 

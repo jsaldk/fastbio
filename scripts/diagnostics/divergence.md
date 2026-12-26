@@ -68,7 +68,7 @@ candidate's row counts in `candidate_prefilter`, `candidate_aligned` and
 before shortening them for display. Missing files and malformed rows fail the
 comparison. Use a fresh directory from the same run.
 
-The final JSON stage includes `missing_pair_trace_patterns` for all distinct
+The final JSON stage includes `missing_trace_000` through `missing_trace_111` for distinct
 pairs absent from the candidate output. The three digits indicate presence
 at prefilter, alignment and retention, in that order. For example, `000`
 means the candidate never reported the pair and `110` narrows inspection
