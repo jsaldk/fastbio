@@ -2,6 +2,7 @@ pub mod add_xrefs;
 pub mod combine;
 pub mod index;
 pub mod json;
+pub mod parse_hmmer;
 pub mod repr;
 pub mod seqdb;
 pub mod write_gff3;

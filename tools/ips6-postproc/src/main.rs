@@ -1,6 +1,7 @@
 use ips6_postproc::add_xrefs::{run_add_xrefs, run_add_xrefs_dir, AddXRefsOptions};
 use ips6_postproc::combine::run_combine_matches;
 use ips6_postproc::index::{build_index, format_lookup_json, IndexReader};
+use ips6_postproc::parse_hmmer::{run_parse_hmmer, HmmerLibrary, ParseHmmerOptions};
 use ips6_postproc::repr::{run_repr_locations, run_repr_locations_dir};
 use ips6_postproc::seqdb::{load_sequences, LoadSequencesOptions};
 use ips6_postproc::write_gff3::{run_write_gff3, WriteGff3Options};
@@ -20,6 +21,7 @@ USAGE:
   ips6-postproc index <entries.json> <out.idx>
   ips6-postproc lookup <out.idx> <acc>...
   ips6-postproc xref-lookup <interpro_dir> <ipr_acc>...
+  ips6-postproc parse-hmmer <domtblout> <library> <out.json> [--library-version <ver>] [--min-length <N>]
   ips6-postproc combine-matches <output_dir> <input.json|dir>... [--chunk-size <N>]
   ips6-postproc add-xrefs <matches.json> <entries.idx|-> <interpro_dir|-> <out.json> [--go] [--pathways] [--panther-paint <dir|->]
   ips6-postproc add-xrefs-dir <input_dir> <interpro_dir|-> <panther_paint_dir|-> <add_go_terms> <add_pathways> <output_dir> [--entries-idx <path|->]
@@ -116,6 +118,55 @@ fn run() -> Result<(), String> {
                 results.push(db.lookup(acc)?);
             }
             println!("{}", format_xrefs_json(&results));
+            Ok(())
+        }
+        "parse-hmmer" => {
+            if args.len() < 5 {
+                print_usage();
+                return Err(
+                    "parse-hmmer requires <domtblout> <library> <out.json>".to_string(),
+                );
+            }
+            let domtblout_path = Path::new(&args[2]);
+            let library = HmmerLibrary::parse(&args[3])?;
+            let out_path = Path::new(&args[4]);
+            let mut opts = ParseHmmerOptions::new(library);
+            let mut i = 5;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--library-version" => {
+                        i += 1;
+                        if i >= args.len() {
+                            return Err("--library-version requires a string".to_string());
+                        }
+                        opts.library_version = Some(args[i].clone());
+                    }
+                    "--min-length" => {
+                        i += 1;
+                        if i >= args.len() {
+                            return Err("--min-length requires an integer".to_string());
+                        }
+                        opts.min_length = args[i]
+                            .parse::<usize>()
+                            .map_err(|e| format!("invalid --min-length '{}': {}", args[i], e))?;
+                    }
+                    flag => {
+                        return Err(format!("unknown parse-hmmer option '{}'", flag));
+                    }
+                }
+                i += 1;
+            }
+            let stats = run_parse_hmmer(domtblout_path, out_path, &opts)?;
+            eprintln!(
+                "parse-hmmer ({}): lines={}, comments={}, seqs={}, matches={}, locs={}, filtered={}",
+                opts.library.canonical_name(),
+                stats.lines,
+                stats.comment_lines,
+                stats.sequences,
+                stats.matches,
+                stats.locations,
+                stats.filtered_locations
+            );
             Ok(())
         }
         "combine-matches" => {

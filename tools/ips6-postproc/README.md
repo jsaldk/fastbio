@@ -7,6 +7,7 @@ Zero-dependency, pure-`std` Rust prototype (MIT) for InterProScan v6 `LOAD_SEQUE
 - **`index <entries.json> <out.idx>`**: parses InterPro `entries.json` (uniform 6-field objects) into a compact binary index (`IPS6IDX1`) with interned `database`, `type`, and `representative.type` tables, deduplicated `integrated` strings, and a lexicographically sorted 32-byte record array.
 - **`lookup <out.idx> <acc>...`**: performs on-disk `O(log N)` binary search over the sorted record array without loading the JSON or string pool into memory, emitting JSON matching the `entries.json` entry schema (`null` for missing accessions).
 - **`xref-lookup <interpro_dir> <ipr_acc>...`**: loads `databases.json`, `goterms.json`, `goterms.ipr.json`, `pathways.json`, and `pathways.ipr.json`, resolves GO categories (`P`/`C`/`F`) and pathway databases (`t`/`w`/`k`/`r`), and emits JSON arrays of `{accession, goXRefs, pathwayXRefs}` objects matching `ProcessXrefs.groovy`.
+- **`parse-hmmer <domtblout> <library> <out.json> [--library-version <ver>] [--min-length <N>]`**: unified HMMER3 `--domtblout` parser emitting InterProScan v6 match JSON (`seqMd5 -> { modelAcc -> match }`) for `Pfam`, `NCBIFAM`, `AntiFam`, and `SFLD`. Strips `.version` suffixes for `Pfam`/`NCBIFAM` (matching `PARSE_PFAM`/`PARSE_NCBIFAM`), computes `hmmBounds` (`[]`, `[.`, `.]`, `..`) from `hmmStart`/`hmmEnd`/`hmmLength`, normalizes numeric lexemes, sorts `seqMd5` keys lexicographically, and feeds directly into `combine-matches -> add-xrefs-dir -> repr-locations-dir -> write-{tsv,gff3,json,xml}`. Note: stock `HMMER3.groovy` parses text `hmmsearch.out` (including `queryAlignment`/`targetAlignment` and `!`/`?` inclusion flags), which `--domtblout` omits.
 - **`combine-matches <output_dir> <input.json|dir>... [--chunk-size <N>]`**: replaces InterProScan v6 `COMBINE_MATCHES` (`ProcessCombine.groovy`). Merges per-member match JSON files keyed by sequence MD5 (`seqMd5 -> { modelAcc -> match }`), sorts `seqMd5` keys lexicographically, preserves first-seen model key order with last-write-wins overwrite on duplicate `(seqMd5, modelAcc)` pairs (matching `LinkedHashMap.putAll`), skips empty `{}` files (emitting `{}` to `1.json` when all inputs are empty to satisfy `arity: '1..*'`), and writes chunked `1.json`, `2.json`, ... via `BufWriter` (default `--chunk-size 1000`, `0` for single-file output).
 - **`add-xrefs <matches.json> <entries.idx|-> <interpro_dir|-> <out.json> [--go] [--pathways] [--panther-paint <dir|->]`**: end-to-end enrichment matching `ProcessXrefs.groovy` (signature/entry metadata, library version backfill + `PIRSR` override, optional GO/pathway xrefs, optional PANTHER paint annotations, `InterPro-N` skip, and no-match sequence preservation) using the cached `IPS6IDX1` index (or automatic `entries.json` fallback when absent) and streaming `BufWriter` JSON output.
 - **`add-xrefs-dir <input_dir> <interpro_dir|-> <panther_paint_dir|-> <add_go_terms> <add_pathways> <output_dir> [--entries-idx <path|->]`**: Nextflow-compatible directory-walk mode matching `bin/add-xrefs.groovy` positional arguments. Recursively collects `*.json` files in deterministic relative-path order, writes `1.json`, `2.json`, ... with `BufWriter`, shares entry/xref/paint caches across the batch, supports `interpro_dir == "-"` (PANTHER-only mode without InterPro metadata), and falls back to reading `entries.json` directly when `entries.idx` is absent.
@@ -27,7 +28,7 @@ cargo test --release --offline
 cargo build --release --offline
 ```
 
-Output binary: `target/release/ips6-postproc` (967,112 bytes, LTO enabled, zero external crates). Test suite: 39/39 passing (38 lib + 1 bin).
+Output binary: `target/release/ips6-postproc` (996,080 bytes, LTO enabled, zero external crates). Test suite: 44/44 passing (43 lib + 1 bin).
 
 ## Usage
 
@@ -40,6 +41,10 @@ ips6-postproc lookup entries.idx ANF00015 IPR000001
 
 # Resolve GO and pathway xrefs for InterPro accessions
 ips6-postproc xref-lookup interpro/109.0 IPR000003 IPR000023 IPR999999
+
+# Parse HMMER3 --domtblout for Pfam, NCBIFAM, AntiFam, or SFLD into IPS6 JSON
+ips6-postproc parse-hmmer pfam.domtblout Pfam pfam.json
+ips6-postproc parse-hmmer ncbifam.domtblout NCBIFAM ncbifam.json --library-version 19.0
 
 # Combine per-member match JSON files into sorted chunks (matches ProcessCombine.groovy)
 ips6-postproc combine-matches combined/ shards/ --chunk-size 1000
@@ -281,6 +286,22 @@ WRITE_XML_FAST    ips6-postproc        561 ms     447 ms     159 MB       5.6x f
 Standalone `/usr/bin/time` for `ips6-postproc write-xml`: `real=0.44s`, `user=0.28s`, `sys=0.15s`, `maxrss=173056KiB` (`169.0 MiB`).
 
 Parity verification (`stock.xml` vs `fast_nf.xml` vs `fast_cli.xml`): **byte-for-byte identical** (`29,381,160` bytes, SHA-256 `712e559fb87da58e41698cfaf74259cc5d7d530808b11f85840a566b3b267791`).
+
+## Tranche 14: `parse-hmmer` (`Pfam`, `NCBIFAM`, `AntiFam`, `SFLD` `--domtblout`)
+
+Stock InterProScan `6.0.3.0` (`HMMER3.groovy`) parses text `hmmsearch.out` for all four libraries (with `SEARCH_SFLD` also writing `--domtblout` for `sfld_postprocess`). `ips6-postproc parse-hmmer` parses HMMER3 `--domtblout` directly into exact InterProScan v6 match JSON using zero external crates, computing `hmmBounds` (`[]`, `[.`, `.]`, `..`) from HMM coordinates and length.
+
+Smoke test on Linux x86_64 (`assets/test.faa`, 103 records / 101 unique MD5s, Pfam 33.1 `--cut_ga`, 519 `--domtblout` lines, 98 seqs / 256 matches / 506 domain locations):
+
+```text
+Mode                             Wall Time   Peak RSS    Parity
+-------------------------------  ----------  ----------  ----------------------------------------------------
+Python domtblout mirror          50 ms       11.0 MiB    baseline
+ips6-postproc parse-hmmer        <10 ms      3.0 MiB     EXACT JSON vs mirror; 256/256 vs pfam.out coords
+```
+
+- Cross-check against stock `tests/data/sfld/hmmsearch.tab` vs `sfld.json`: `55/55` leaf `SFLDF*` matches exact (non-leaf `SFLDS*`/`SFLDG*` differences reflect `PARSE_SFLD` hierarchy promotion).
+- Full end-to-end pipe confirmed with zero errors: `parse-hmmer -> combine-matches -> add-xrefs-dir -> repr-locations-dir -> write-{tsv,gff3,json,xml}` (510 TSV rows, 510 GFF3 features, 98 seqs / 256 matches in JSON and XML).
 
 ## License
 
