@@ -2,7 +2,7 @@
 //!
 //! Starting from the BLOSUM62 joint probabilities, the two letters whose merge keeps the
 //! highest mutual information are merged until `reduced_size` letters (incl. X) remain.
-//! Only the letter mapping is needed by the k-mer matcher.
+//! Linear search can also reuse the coupled probabilities for repeat masking.
 
 use crate::matrix::{SubMatrix, ALPH, BLOSUM62_OUT, NUM2AA};
 
@@ -63,7 +63,22 @@ fn blosum62_prob() -> [[f64; ALPH]; ALPH] {
     prob
 }
 
-type Mat = [[f64; ALPH]; ALPH];
+pub(crate) type Mat = [[f64; ALPH]; ALPH];
+
+/// Keep the SIMD stride of the original matrix. X and padding have zero odds.
+fn reduced_ratios(prob: &Mat, letters: usize) -> Mat {
+    let mut background = [0.0; ALPH];
+    for (b, row) in background.iter_mut().zip(prob).take(letters) {
+        *b = row[..letters].iter().sum::<f64>();
+    }
+    let mut ratios = [[0.0; ALPH]; ALPH];
+    for i in 0..letters {
+        for j in 0..letters {
+            ratios[i][j] = prob[i][j] / (background[i] * background[j]);
+        }
+    }
+    ratios
+}
 
 /// `BaseMatrix::generateSubMatrix` (double, containsX = false) followed by mutual information.
 fn mutual_information(p: &Mat, size: usize) -> f64 {
@@ -118,11 +133,18 @@ fn couple_bases(input: &Mat, size: usize, b1: usize, b2: usize) -> Mat {
 impl ReducedAlphabet {
     /// `reduced_size` counts X (upstream `--alph-size`). 21 means the full alphabet.
     pub fn blosum62(reduced_size: usize) -> ReducedAlphabet {
+        Self::build(reduced_size, None)
+    }
+
+    pub(crate) fn build(reduced_size: usize, ratios: Option<&mut Mat>) -> ReducedAlphabet {
         let full = SubMatrix::blosum62(2.0, 0.0);
         assert!((2..=ALPH).contains(&reduced_size), "--alph-size must be in 2..=21 for amino acids (got {reduced_size})");
         let mut full2red = [0u8; ALPH];
         let num2aa: Vec<u8>;
         if reduced_size == ALPH {
+            if let Some(out) = ratios {
+                *out = crate::prefilter::tantan::likelihood_ratios(&full, BLOSUM62_OUT);
+            }
             for (i, v) in full2red.iter_mut().enumerate() {
                 *v = i as u8;
             }
@@ -162,6 +184,9 @@ impl ReducedAlphabet {
                         prob[i][j] = coupled[i][j];
                     }
                 }
+            }
+            if let Some(out) = ratios {
+                *out = reduced_ratios(&prob, reduced_size - 1);
             }
             for c in 0..ALPH {
                 let rep = group[c];

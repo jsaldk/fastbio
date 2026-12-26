@@ -125,8 +125,14 @@ fn check_supported(p: &Params, m: Module) -> Result<(), String> {
             if p.kmer_size > 30 {
                 return Err(format!("-k {} is not supported for linsearch (0 = auto, or <= 30)", p.kmer_size));
             }
-            if p.mask {
-                return Err("--mask 1 is not supported for linsearch (use --mask 0)".into());
+            if p.spaced_kmer && (1..4).contains(&p.kmer_size) {
+                return Err("spaced linsearch needs -k 0 (auto) or 4..30".into());
+            }
+            if p.mask_lower_case {
+                return Err("--mask-lower-case 1 is not supported for linsearch".into());
+            }
+            if !(0.0..=1.0).contains(&p.mask_prob) {
+                return Err("--mask-prob must be between 0 and 1".into());
             }
         }
         Module::Linclust => {
