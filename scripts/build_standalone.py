@@ -32,8 +32,6 @@ def inventory():
 
 def inspect_tool(src):
     """Return one reviewed CUDA locator and its accepted library names, or CPU-only."""
-    if not any(src.rglob("*.cu")):
-        return None, []
     if src.name == "jet2-fast":
         return Path("src/cuda.rs"), ["libjet2_pairs.so"]
     if src.name in SPECIAL:
@@ -47,8 +45,12 @@ def inspect_tool(src):
         names = sorted(set(SHIM.findall(code)))
         if src.name == "snap-fast":
             names = sorted(set(SHIM.findall((src / "csrc/snap_simd_dispatch.c").read_text())))
-        if names and LOOKUP.search(code):
+        if names:
             matches.append((path, names))
+    # A sparse checkout can omit kernels but retain a CUDA-capable loader.
+    # Conversely never silently downgrade an unfamiliar kernel tree to CPU.
+    if not matches and not any(p for p in src.rglob("*.cu") if "target" not in p.relative_to(src).parts):
+        return None, []
     if len(matches) != 1 or len(LOOKUP.findall((src / matches[0][0]).read_text())) != 1:
         raise ValueError(f"{src.name}: expected exactly one CUDA loader lookup, review before packaging")
     return matches[0]
@@ -61,10 +63,9 @@ def validate_elf(path, library):
             or header[18:20] != b"\x3e\x00" or header[16:18] not in (b"\x02\x00", b"\x03\x00")
             or (library and header[16:18] != b"\x03\x00")):
         raise ValueError(f"{path}: expected an x86-64 ELF")
-    dynamic = subprocess.check_output(["readelf", "-dW", path], text=True, env=dict(os.environ, LC_ALL="C"))
+    dynamic = subprocess.check_output(["readelf", "-ldW", path], text=True, env=dict(os.environ, LC_ALL="C"))
     if library:
-        if "DYN" not in subprocess.check_output(["readelf", "-h", path], text=True,
-                                                env=dict(os.environ, LC_ALL="C")) or " PIE" in dynamic:
+        if "DYNAMIC" not in dynamic or "INTERP" in dynamic or " PIE" in dynamic:
             raise ValueError(f"{path}: expected a shared object")
     elif re.search(r'NEEDED.*\[lib(?:\w*_cuda|jet2_pairs|cu(?:da|blas|fft|rand|solver|sparse)|nvrtc)', dynamic):
         raise ValueError(f"{path}: direct CUDA dependency would break CPU fallback")
@@ -148,6 +149,8 @@ def main():
     if not tools or set(args.tools) - tools.keys():
         parser.error("missing tool source, use --list to inspect this checkout")
     output = args.out.resolve()
+    if any(output.is_relative_to(src) for src in tools.values()):
+        parser.error("--out must be outside the tool sources")
     try:
         for name in dict.fromkeys(args.tools or tools):
             src = tools[name]

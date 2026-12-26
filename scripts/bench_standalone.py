@@ -42,19 +42,35 @@ def timed_out(signum, frame):
 
 def run(exe, case, timeout):
     mode = case.get("mode", "cpu")
-    env = {k: v for k, v in os.environ.items() if not k.endswith("_CUDA_LIB")}
+    overrides = ("_CUDA_LIB", "_CUDA_DIR", "_CUDA_SO", "_FAST_LIB_DIR",
+                 "_CUDA_CU12_SO", "_CUDA_CU13_SO", "_CUDA_CU12_PATH", "_CUDA_CU13_PATH")
+    env = {k: v for k, v in os.environ.items()
+           if not k.endswith(overrides) and k != "LD_PRELOAD"}
+    # Keep system CUDA runtime paths, but never borrow FastBio shims from them.
+    if "LD_LIBRARY_PATH" in env:
+        paths = (Path(p) for p in env["LD_LIBRARY_PATH"].split(":") if p)
+        env["LD_LIBRARY_PATH"] = ":".join(str(p) for p in paths if p.is_absolute()
+                                         and not any(p.glob("lib*_cuda*.so"))
+                                         and not (p / "libjet2_pairs.so").exists())
     if mode == "cpu":
         env["CUDA_VISIBLE_DEVICES"] = ""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
+        env["HOME"] = str(root)
+        env["TMPDIR"] = str(root)
         cwd = root / "work"
         cwd.mkdir()
-        for rel, data in case.get("files", {}).items():
+        fixtures = {k: v.encode() for k, v in case.get("files", {}).items()}
+        for key, value in case.get("files_hex", {}).items():
+            if key in fixtures:
+                raise ValueError("duplicate fixture")
+            fixtures[key] = bytes.fromhex(value)
+        for rel, data in fixtures.items():
             if Path(rel).is_absolute() or ".." in Path(rel).parts:
                 raise ValueError(f"fixture outside work directory: {rel}")
             path = cwd / rel
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data.encode())
+            path.write_bytes(data)
         out, err = root / "out", root / "err"
         data = case.get("stdin", "").encode()
         with out.open("wb") as stdout, err.open("wb") as stderr:
@@ -114,6 +130,9 @@ def compare(exes, case, repeat, timeout):
                 return dict(result, error=f"{key} run {i + 1}: mismatch in {', '.join(fields)}",
                             observed=outputs)
     result["pass"] = True
+    result["first_seconds"] = {key: values[0] for key, values in samples.items()}
+    if repeat > 1:
+        result["repeat_median_seconds"] = {key: median(values[1:]) for key, values in samples.items()}
     result["median_seconds"] = {key: median(values) for key, values in samples.items()}
     if not case.get("exit", 0):
         result["speedup"] = median(samples["release"]) / median(samples["standalone"])
@@ -141,6 +160,7 @@ def benchmark(args):
         exes = {"release": args.release.absolute(), "standalone": isolated}
         results = [compare(exes, c, args.repeat, args.timeout) for c in cases]
     return {"tag": args.tag, "cases_sha256": hashlib.sha256(raw_cases).hexdigest(),
+            "release_archive": describe(args.archive) if args.archive else None,
             "release": release, "sidecars": shims, "standalone": standalone,
             "release_total_bytes": release["bytes"] + sum(s["bytes"] for s in shims),
             "cases": results, "pass": all(r["pass"] for r in results)}
@@ -153,6 +173,7 @@ def main():
     parser.add_argument("cases", type=Path)
     parser.add_argument("--sidecar", type=Path, action="append", default=[], help="release shim (repeatable)")
     parser.add_argument("--tag")
+    parser.add_argument("--archive", type=Path, help="original release tarball, for download size")
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--timeout", type=float, default=60, help="seconds per execution")
     args = parser.parse_args()
