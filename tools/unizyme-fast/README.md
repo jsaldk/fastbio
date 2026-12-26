@@ -28,3 +28,18 @@ python3 tools/unizyme-fast/unizyme_run.py \
 ## Requirements & Notes
 
 Self-contained directory (bundles `uz_gpufeat.py` and `tmbed_run.py`). Requires `torch`, `torch_geometric`, and upstream UniZyme checkpoints.
+
+### Optional diagnostics
+
+Set `UZ_AUDIT=1` for hashes on stderr of features in input order, actual model
+parameters and buffers (including values absent from the checkpoint), executed
+batch boundaries, per-head outputs, final row order and structure confidence.
+Use the [shared benchmark](../tmbed-fast/README.md#diagnose-prediction-differences)
+with `--private-dir` to retain each process's stderr. Compare uncached repeats
+first. Matching inputs and state with changing outputs point to the forward
+pass. Hashing adds synchronization and time.
+
+For a separate CLI diagnostic, set `UZ_DETERMINISTIC=1` and
+`CUBLAS_WORKSPACE_CONFIG=:4096:8` before launch. PyTorch will raise for
+known unsupported nondeterministic operations. Third-party kernels may still
+vary. This does not seed omitted parameters or change the prediction gate.
