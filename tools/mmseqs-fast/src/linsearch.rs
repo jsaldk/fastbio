@@ -25,6 +25,8 @@ use crate::params::Params;
 use crate::prefilter::PrefHit;
 use crate::seqdb::SeqDb;
 use crate::util::{effective_threads, par_for, SendPtr};
+use std::io::{self, BufWriter, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -371,10 +373,45 @@ fn invert_cigar(bt: &[u8]) -> Vec<u8> {
 /// Full `linsearch` / `easy-linsearch` pipeline: linear k-mer prefilter + exact striped SW
 /// (CPU AVX-512/AVX2 or GPU CUDA 13/12 when `--device gpu` or `--device auto` with enough pairs).
 pub fn run_linsearch(q: &SeqDb, t: &SeqDb, p: &Params, same_db: bool, log: &crate::workflow::Log) -> Vec<Vec<AlnHit>> {
+    run_linsearch_traced(q, t, p, same_db, log, None).expect("disabled tracing performs no I/O")
+}
+
+/// Stream stage snapshots without sorting, deduplicating or copying the hit vectors.
+fn write_pairs<H>(
+    path: &Path,
+    q: &SeqDb,
+    t: &SeqDb,
+    groups: &[Vec<H>],
+    indices: impl Fn(usize, &H) -> (usize, usize),
+) -> io::Result<()> {
+    let mut out = BufWriter::new(std::fs::File::create_new(path)?);
+    for (i, hits) in groups.iter().enumerate() {
+        for hit in hits {
+            let (qi, ti) = indices(i, hit);
+            writeln!(out, "{}\t{}", q.id(qi), t.id(ti))?;
+        }
+    }
+    out.flush()
+}
+
+pub(crate) fn run_linsearch_traced(
+    q: &SeqDb,
+    t: &SeqDb,
+    p: &Params,
+    same_db: bool,
+    log: &crate::workflow::Log,
+    trace: Option<&Path>,
+) -> io::Result<Vec<Vec<AlnHit>>> {
+    if let Some(dir) = trace {
+        std::fs::create_dir(dir)?;
+    }
     let t0 = Instant::now();
     let pref = linsearch_prefilter(q, t, p);
     let cand_pairs: usize = pref.iter().map(|v| v.len()).sum();
     log.info(&format!("linsearch prefilter: {} candidate pairs in {:.3}s", cand_pairs, t0.elapsed().as_secs_f64()));
+    if let Some(dir) = trace {
+        write_pairs(&dir.join("prefilter.tsv"), q, t, &pref, |qi, h| (qi, h.target as usize))?;
+    }
 
     let t1 = Instant::now();
     let res = if p.result_direction == 1 && !same_db {
@@ -406,6 +443,10 @@ pub fn run_linsearch(q: &SeqDb, t: &SeqDb, p: &Params, same_db: bool, log: &crat
             m => m,
         };
         let rev_aln = align_with_device(t, q, &rev_pref, &rp, false, &AlignOpts::default());
+        if let Some(dir) = trace {
+            // Before swapresults, rows are indexed by target and h.target identifies the query.
+            write_pairs(&dir.join("aligned.tsv"), q, t, &rev_aln, |ti, h| (h.target as usize, ti))?;
+        }
         // Swap back to query-centric, recompute E-value against target DB residues, filter & sort.
         let ev_t = Evaluer::new("blosum62.out", p.gap_open, p.gap_extend, t.total_residues().max(1) as u64);
         let mut out: Vec<Vec<AlnHit>> = vec![Vec::new(); q.n()];
@@ -457,11 +498,18 @@ pub fn run_linsearch(q: &SeqDb, t: &SeqDb, p: &Params, same_db: bool, log: &crat
         }
         out
     } else {
-        align_with_device(q, t, &pref, p, same_db, &AlignOpts::default())
+        let aligned = align_with_device(q, t, &pref, p, same_db, &AlignOpts::default());
+        if let Some(dir) = trace {
+            write_pairs(&dir.join("aligned.tsv"), q, t, &aligned, |qi, h| (qi, h.target as usize))?;
+        }
+        aligned
     };
     let nhits: usize = res.iter().map(|v| v.len()).sum();
     log.info(&format!("linsearch align: {} hits in {:.3}s", nhits, t1.elapsed().as_secs_f64()));
-    res
+    if let Some(dir) = trace {
+        write_pairs(&dir.join("retained.tsv"), q, t, &res, |qi, h| (qi, h.target as usize))?;
+    }
+    Ok(res)
 }
 
 /// Return true when `align_with_device` will dispatch to CUDA GPU for `total_pairs`.
@@ -495,13 +543,42 @@ mod tests {
     use super::*;
     use crate::matrix::SubMatrix;
 
-    #[test]
-    fn linsearch_finds_exact_and_homolog_deterministic() {
+    fn example_dbs() -> (SeqDb, SeqDb) {
         let m = SubMatrix::blosum62(2.0, 0.0);
         let qfa = b">q1\nMKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQTLGQHDFSAGEGLYTHMKALRPDEDRLSPLHSVYVDQWDWERVMGDGERQFSTLKSTVEAIWAGIKATEAAVSEEFGLAPFLPDQIHFVHSQELLSRYPDLDAKGRERAIAKDLGAVFLVGIGGKLSDGHRHDVRAPDYDDWSTPSELGHAGLNGDILVWNPVLEDAFELSSMGIRVDADTLKHQLALTGDEDRLELEWHQALLRGEMPQTIGGGIGQSRLTMLLLQLPHIGQVQCGVWPAACRESVPALL\n";
         let tfa = b">t1\nMKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQTLGQHDFSAGEGLYTHMKALRPDEDRLSPLHSVYVDQWDWERVMGDGERQFSTLKSTVEAIWAGIKATEAAVSEEFGLAPFLPDQIHFVHSQELLSRYPDLDAKGRERAIAKDLGAVFLVGIGGKLSDGHRHDVRAPDYDDWSTPSELGHAGLNGDILVWNPVLEDAFELSSMGIRVDADTLKHQLALTGDEDRLELEWHQALLRGEMPQTIGGGIGQSRLTMLLLQLPHIGQVQCGVWPAACRESVPALL\n>t2\nWWWWPPPPGGGGCCCCHHHHWWWWPPPPGGGGCCCCHHHHWWWWPPPPGGGGCCCCHHHH\n";
         let q = SeqDb::parse_fasta(qfa, &m).unwrap();
         let t = SeqDb::parse_fasta(tfa, &m).unwrap();
+        (q, t)
+    }
+
+    #[test]
+    fn trace_normalizes_both_directions_and_refuses_reuse() -> io::Result<()> {
+        let (q, t) = example_dbs();
+        let t = t.permuted(&[1, 0]); // The exact match has distinct query and target indices.
+        let log = crate::workflow::Log::new(0);
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        for direction in [0, 1] {
+            let p = Params {
+                threads: 1, device: "cpu".into(), result_direction: direction, ..Params::easy_linsearch()
+            };
+            let dir = std::env::temp_dir().join(format!("linsearch-{}-{nonce}-{direction}", std::process::id()));
+            let result = run_linsearch_traced(&q, &t, &p, false, &log, Some(&dir))?;
+            assert_eq!(result, run_linsearch(&q, &t, &p, false, &log));
+            for stage in ["prefilter.tsv", "aligned.tsv", "retained.tsv"] {
+                let data = std::fs::read_to_string(dir.join(stage))?;
+                assert!(data.lines().any(|pair| pair == "q1\tt1"), "{stage}: {data}");
+            }
+            let err = run_linsearch_traced(&q, &t, &p, false, &log, Some(&dir)).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+            std::fs::remove_dir_all(dir)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn linsearch_finds_exact_and_homolog_deterministic() {
+        let (q, t) = example_dbs();
         let log = crate::workflow::Log::new(0);
         let p1 = Params { threads: 1, device: "cpu".into(), ..Params::easy_linsearch() };
         let p4 = Params { threads: 4, device: "cpu".into(), ..Params::easy_linsearch() };
