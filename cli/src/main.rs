@@ -883,6 +883,27 @@ const TOOLS: &[ToolSpec] = &[
         ],
     },
     ToolSpec {
+        name: "ufasta-fast",
+        bin: "ufasta-fast",
+        alias: "ufasta",
+        dir: "tools/ufasta-fast",
+        cuda_so: "",
+        cuda_cu_file: "",
+        cuda_libs: &[],
+        upstream: "ufasta 0.0.3 (FASTA utilities)",
+        summary: "FASTA manipulation with runtime CPU dispatch and record-aligned file processing",
+        peak_throughput: "one 0.0356s on 98 MiB (16t)",
+        peak_speedup: "5.59x format / 3.11x sizes / 2.60x one (16t vs v0.1.0)",
+        exact_parity: "53/53 SHA-256 comparisons versus v0.1.0",
+        vram: "0.00 GiB (CPU-only)",
+        weights_hint: "No weights required",
+        cache_subdir: "ufasta-fast",
+        example_cmd: "fastbio ufasta --threads 4 one input.fa > output.fa",
+        benchmarks: &[
+            BenchRow { backend: "CPU one (16t, 98 MiB)", throughput: "0.0356s vs v0.1.0 0.0928s", speedup: "2.60x", parity: "exact SHA-256", vram: "0.00 GiB" },
+        ],
+    },
+    ToolSpec {
         name: "seqtk-fast",
         bin: "seqtk-fast",
         alias: "seqtk",
@@ -3213,7 +3234,7 @@ fn cmd_build(args: &[String]) -> i32 {
     0
 }
 
-fn cmd_exec_tool(tool_name: &str, passthrough: &[String]) -> i32 {
+fn cmd_exec_tool(tool_name: &str, passthrough: &[std::ffi::OsString]) -> i32 {
     let Some(t) = find_tool(tool_name) else {
         eprintln!("Unknown command or tool: `{tool_name}`");
         eprintln!("Run `fastbio help` or `fastbio list --all` to see available tools.");
@@ -3245,14 +3266,16 @@ fn cmd_exec_tool(tool_name: &str, passthrough: &[String]) -> i32 {
 }
 
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
+    // Paths after the selected tool are opaque platform strings.
+    let args: Vec<_> = env::args_os().skip(1).collect();
     if args.is_empty() {
         cmd_help(false);
         return;
     }
-    let arg = args.get(1).map(String::as_str);
+    let second = args.get(1).map(|s| s.to_string_lossy());
+    let arg = second.as_deref();
     let show_all = arg == Some("--all");
-    let code = match args[0].as_str() {
+    let code = match args[0].to_string_lossy().as_ref() {
         "-h" | "--help" | "help" => {
             cmd_help(show_all);
             0
@@ -3268,13 +3291,20 @@ fn main() {
         "bench" | "benchmarks" => cmd_bench(arg),
         "info" => cmd_info(arg),
         "doctor" => cmd_doctor(show_all),
-        "build" => cmd_build(&args[1..]),
+        "build" => {
+            let Ok(options) = args[1..].iter().cloned().map(|s| s.into_string())
+                .collect::<Result<Vec<_>, _>>() else {
+                eprintln!("Build options must be valid UTF-8");
+                process::exit(2);
+            };
+            cmd_build(&options)
+        }
         "run" => {
             if args.len() < 2 {
                 eprintln!("Usage: fastbio run <tool> [args...]");
                 2
             } else {
-                cmd_exec_tool(&args[1], &args[2..])
+                cmd_exec_tool(&args[1].to_string_lossy(), &args[2..])
             }
         }
         other => cmd_exec_tool(other, &args[1..]),
@@ -3290,7 +3320,7 @@ mod tests {
 
     #[test]
     fn test_catalog_and_aliases() {
-        assert_eq!(TOOLS.len(), 112);
+        assert_eq!(TOOLS.len(), 113);
         for (alias, full) in [
             ("muscle", "muscle-fast"),
             ("mafft", "mafft-fast"),
@@ -3329,6 +3359,7 @@ mod tests {
             ("mash", "mash-fast"),
             ("fastani", "fastani-fast"),
             ("seqtk", "seqtk-fast"),
+            ("ufasta", "ufasta-fast"),
             ("aragorn", "aragorn-fast"),
             ("barrnap", "barrnap-fast"),
             ("fastp", "fastp-fast"),

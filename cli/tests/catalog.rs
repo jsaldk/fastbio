@@ -63,7 +63,10 @@ fn installer_visibility_matches_the_cli() {
     let cli = fastbio(&["list"]);
     let cli_all = fastbio(&["list", "--all"]);
     let featured = names(&default);
-    assert_eq!(&names(&all) - &featured, &names(&cli_all) - &names(&cli));
+    // A comparison of set differences alone missed a featured installer
+    // entry missing from *both* launcher lists.
+    assert_eq!(featured, names(&cli));
+    assert_eq!(names(&all), names(&cli_all));
     let readme = std::fs::read_to_string("../README.md").unwrap();
     let additional = std::fs::read_to_string("../ADDITIONAL.md").unwrap();
     assert!(readme.starts_with("# fastbio\n\n> **All credit belongs to the original authors"));
@@ -78,4 +81,56 @@ fn installer_visibility_matches_the_cli() {
         assert_eq!(additional.contains(&link), !featured.contains(name), "{name}");
         assert_eq!(help.contains(name), featured.contains(name), "{name}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn featured_commands_forward_arguments_and_status() {
+    use std::ffi::OsStr;
+    use std::fs;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let path = std::env::temp_dir().join(format!("fastbio test {}", std::process::id()));
+    fs::create_dir(&path).unwrap();
+    let scratch = Scratch(path);
+    let launcher = scratch.0.join("fastbio");
+    fs::copy(env!("CARGO_BIN_EXE_fastbio"), &launcher).unwrap();
+    let listing = fastbio(&["list"]);
+    let featured = names(&listing);
+    assert!(featured.contains("ufasta-fast"));
+    let mut checked = BTreeSet::new();
+    for line in listing.lines() {
+        let mut cols = line.split_whitespace();
+        let Some(name) = cols.next() else { continue };
+        if !featured.contains(name) {
+            continue;
+        }
+        let alias = cols.next().unwrap();
+        let executable = if name == "dssp-fast" { "mkdssp-fast" } else { name };
+        let stub = scratch.0.join(executable);
+        fs::write(&stub, b"#!/bin/sh\nprintf '%s\\000' \"$@\"\nexit 23\n").unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
+        for prefix in [vec![alias], vec!["run", name]] {
+            let result = Command::new(&launcher)
+                .args(prefix)
+                .args(["--threads=4", "", "two words", "--", "-x", "$HOME*", "é"])
+                .arg(OsStr::from_bytes(b"input-\xff"))
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(23), "{name} {result:?}");
+            assert_eq!(result.stdout, b"--threads=4\0\0two words\0--\0-x\0$HOME*\0\xc3\xa9\0input-\xff\0");
+        }
+        fs::remove_file(stub).unwrap();
+        assert!(checked.insert(name));
+    }
+    assert_eq!(checked, featured);
+    eprintln!("Verified {} canonical names and {} aliases", checked.len(), checked.len());
 }
