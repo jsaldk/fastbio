@@ -255,16 +255,41 @@ pub fn parse_pathways_ipr_json(bytes: &[u8]) -> Result<HashMap<String, Vec<Strin
 
 impl XRefDb {
     pub fn load_from_dir(interpro_dir: &Path) -> Result<Self, String> {
+        Self::load_selective(interpro_dir, true, true, true)
+    }
+
+    pub fn load_selective(
+        interpro_dir: &Path,
+        need_go_terms: bool,
+        need_pathways: bool,
+        need_go_info: bool,
+    ) -> Result<Self, String> {
         let read = |name: &str| -> Result<Vec<u8>, String> {
             let path = interpro_dir.join(name);
             fs::read(&path).map_err(|e| format!("failed to read {}: {}", path.display(), e))
         };
 
         let databases = parse_databases_json(&read("databases.json")?)?;
-        let (go_version, go_terms) = parse_goterms_json(&read("goterms.json")?)?;
-        let ipr_to_go = parse_goterms_ipr_json(&read("goterms.ipr.json")?)?;
-        let pathways = parse_pathways_json(&read("pathways.json")?)?;
-        let ipr_to_pathways = parse_pathways_ipr_json(&read("pathways.ipr.json")?)?;
+        let (go_version, go_terms) = if need_go_terms || need_go_info {
+            parse_goterms_json(&read("goterms.json")?)?
+        } else {
+            (None, HashMap::new())
+        };
+        let ipr_to_go = if need_go_terms {
+            parse_goterms_ipr_json(&read("goterms.ipr.json")?)?
+        } else {
+            HashMap::new()
+        };
+        let pathways = if need_pathways {
+            parse_pathways_json(&read("pathways.json")?)?
+        } else {
+            HashMap::new()
+        };
+        let ipr_to_pathways = if need_pathways {
+            parse_pathways_ipr_json(&read("pathways.ipr.json")?)?
+        } else {
+            HashMap::new()
+        };
 
         Ok(Self {
             databases,

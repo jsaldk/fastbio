@@ -7,6 +7,7 @@ Zero-dependency, pure-`std` Rust prototype (MIT) for InterProScan v6 `ADD_XREFS`
 - **`index <entries.json> <out.idx>`**: parses InterPro `entries.json` (uniform 6-field objects) into a compact binary index (`IPS6IDX1`) with interned `database`, `type`, and `representative.type` tables, deduplicated `integrated` strings, and a lexicographically sorted 32-byte record array.
 - **`lookup <out.idx> <acc>...`**: performs on-disk `O(log N)` binary search over the sorted record array without loading the JSON or string pool into memory, emitting JSON matching the `entries.json` entry schema (`null` for missing accessions).
 - **`xref-lookup <interpro_dir> <ipr_acc>...`**: loads `databases.json`, `goterms.json`, `goterms.ipr.json`, `pathways.json`, and `pathways.ipr.json`, resolves GO categories (`P`/`C`/`F`) and pathway databases (`t`/`w`/`k`/`r`), and emits JSON arrays of `{accession, goXRefs, pathwayXRefs}` objects matching `ProcessXrefs.groovy`.
+- **`add-xrefs <matches.json> <entries.idx> <interpro_dir> <out.json> [--go] [--pathways] [--panther-paint <dir>]`**: end-to-end enrichment matching `ProcessXrefs.groovy` (signature/entry metadata, library version backfill + `PIRSR` override, optional GO/pathway xrefs, optional PANTHER paint annotations, `InterPro-N` skip, and no-match sequence preservation) using the cached `IPS6IDX1` index and selective xref loading.
 - **`ips6_postproc::repr`**: unit-tested exact maximum-coverage independent set solver for `REPRESENTATIVE_LOCATIONS` (`max_locations_per_group = 20`, `overlap_threshold = 0.3`, tie-break preferring `representative_rank == 0`, then lower rank sum, then parsimony).
 
 ## Build and Test
@@ -17,7 +18,7 @@ cargo test --release --offline
 cargo build --release --offline
 ```
 
-Output binary: `target/release/ips6-postproc` (432 KB stripped, LTO enabled, zero external crates).
+Output binary: `target/release/ips6-postproc` (476 KB stripped, LTO enabled, zero external crates).
 
 ## Usage
 
@@ -30,6 +31,9 @@ ips6-postproc lookup entries.idx ANF00015 IPR000001
 
 # Resolve GO and pathway xrefs for InterPro accessions
 ips6-postproc xref-lookup interpro/109.0 IPR000003 IPR000023 IPR999999
+
+# Enrich a combined matches JSON file end-to-end
+ips6-postproc add-xrefs matches.json entries.idx interpro/109.0 out.json --go --pathways --panther-paint paint/
 ```
 
 ## Measured Benchmarks (InterPro 109.0 `entries.json`)
@@ -60,6 +64,19 @@ Workload (20 IPR keys, 35 GO, 1,388 pathways)  Wall Time    Peak RSS    Output /
 ---------------------------------------------  -----------  ----------  ----------------------------------------
 ips6-postproc xref-lookup (median of 3)        0.17 s       67.8 MiB    20/20 exact JSON match vs Python
 Python json.load baseline (median of 3)        0.23 s       89.6 MiB    Full-file cold parse (1.35x slower)
+```
+
+## Tranche 3: End-to-End `add-xrefs` (InterPro 109.0 + `combined.json.gz`)
+
+Fixture: 103 sequences (101 real InterProScan v6 `tests/data/combined/combined.json.gz` sequences + 1 synthetic sequence with 3 Pfam hits carrying both GO and pathway xrefs + 1 no-match sequence `{}`), 2,219 matches, 1,935 enriched signatures, 1,159 InterPro entries, 1,047 entry GO xrefs, 250,299 pathway xrefs, and 317 PANTHER GO xrefs (63 paint files).
+
+```text
+Workload                                First Run    Warm Median    Peak RSS     Parity vs Python
+--------------------------------------  -----------  -------------  -----------  ----------------------------------
+Python ProcessXrefs (go+pathways+paint) 4.52 s       5.04 s         653.1 MiB    baseline (27,750,865 bytes)
+ips6-postproc add-xrefs (full)          0.64 s       1.12 s         231.2 MiB    exact canonical JSON match
+Python ProcessXrefs (entries+dbs only)  -            2.57 s         613.2 MiB    baseline (3,614,293 bytes)
+ips6-postproc add-xrefs (min)           -            0.17 s         32.0 MiB     exact canonical JSON match
 ```
 
 ## License

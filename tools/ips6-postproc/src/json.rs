@@ -309,3 +309,211 @@ pub fn write_opt_json_string(out: &mut String, s: Option<&str>) {
         None => out.push_str("null"),
     }
 }
+
+/// Ordered RFC 8259 JSON value that preserves raw number lexemes for exact round-tripping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JsonValue {
+    Null,
+    Bool(bool),
+    Number(String),
+    String(String),
+    Array(Vec<JsonValue>),
+    Object(Vec<(String, JsonValue)>),
+}
+
+impl JsonValue {
+    pub fn opt_string(s: Option<&str>) -> Self {
+        match s {
+            Some(val) => Self::String(val.to_string()),
+            None => Self::Null,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_object(&self) -> Option<&[(String, JsonValue)]> {
+        match self {
+            Self::Object(entries) => Some(entries.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_object_mut(&mut self) -> Option<&mut Vec<(String, JsonValue)>> {
+        match self {
+            Self::Object(entries) => Some(entries),
+            _ => None,
+        }
+    }
+
+    pub fn as_array(&self) -> Option<&[JsonValue]> {
+        match self {
+            Self::Array(items) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_array_mut(&mut self) -> Option<&mut Vec<JsonValue>> {
+        match self {
+            Self::Array(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&JsonValue> {
+        self.as_object()?
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v)
+    }
+
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut JsonValue> {
+        self.as_object_mut()?
+            .iter_mut()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v)
+    }
+
+    pub fn set(&mut self, key: &str, value: JsonValue) {
+        if let Some(entries) = self.as_object_mut() {
+            if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| k == key) {
+                *slot = value;
+            } else {
+                entries.push((key.to_string(), value));
+            }
+        }
+    }
+}
+
+/// Parses a single RFC 8259 JSON value and rejects trailing non-whitespace bytes.
+pub fn parse_json(bytes: &[u8]) -> Result<JsonValue> {
+    let mut cur = Cursor::new(bytes);
+    let value = cur.parse_value()?;
+    cur.skip_ws();
+    if let Some(b) = cur.peek() {
+        return Err(format!(
+            "trailing byte '{}' after JSON value at byte {}",
+            b as char, cur.pos
+        ));
+    }
+    Ok(value)
+}
+
+impl<'a> Cursor<'a> {
+    pub fn parse_value(&mut self) -> Result<JsonValue> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'n') => {
+                self.parse_null()?;
+                Ok(JsonValue::Null)
+            }
+            Some(b't') => {
+                if self.bytes[self.pos..].starts_with(b"true") {
+                    self.pos += 4;
+                    Ok(JsonValue::Bool(true))
+                } else {
+                    Err(format!("invalid literal at byte {}", self.pos))
+                }
+            }
+            Some(b'f') => {
+                if self.bytes[self.pos..].starts_with(b"false") {
+                    self.pos += 5;
+                    Ok(JsonValue::Bool(false))
+                } else {
+                    Err(format!("invalid literal at byte {}", self.pos))
+                }
+            }
+            Some(b'"') => {
+                let mut s = String::new();
+                self.parse_string_into(&mut s)?;
+                Ok(JsonValue::String(s))
+            }
+            Some(b'[') => {
+                self.pos += 1;
+                let mut items = Vec::new();
+                if self.eat_byte(b']') {
+                    return Ok(JsonValue::Array(items));
+                }
+                loop {
+                    items.push(self.parse_value()?);
+                    if self.eat_byte(b',') {
+                        continue;
+                    }
+                    self.expect_byte(b']')?;
+                    return Ok(JsonValue::Array(items));
+                }
+            }
+            Some(b'{') => {
+                self.pos += 1;
+                let mut entries = Vec::new();
+                if self.eat_byte(b'}') {
+                    return Ok(JsonValue::Object(entries));
+                }
+                let mut key = String::new();
+                loop {
+                    self.parse_string_into(&mut key)?;
+                    self.expect_byte(b':')?;
+                    let val = self.parse_value()?;
+                    entries.push((key.clone(), val));
+                    if self.eat_byte(b',') {
+                        continue;
+                    }
+                    self.expect_byte(b'}')?;
+                    return Ok(JsonValue::Object(entries));
+                }
+            }
+            Some(b'-') | Some(b'0'..=b'9') => {
+                let start = self.pos;
+                while let Some(b) = self.peek() {
+                    if matches!(b, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let raw = std::str::from_utf8(&self.bytes[start..self.pos])
+                    .map_err(|_| format!("invalid number bytes at {}", start))?;
+                Ok(JsonValue::Number(raw.to_string()))
+            }
+            Some(b) => Err(format!("unexpected byte '{}' at {}", b as char, self.pos)),
+            None => Err(format!("unexpected EOF at {}", self.pos)),
+        }
+    }
+}
+
+/// Serializes a [`JsonValue`] in compact RFC 8259 form.
+pub fn write_json(out: &mut String, value: &JsonValue) {
+    match value {
+        JsonValue::Null => out.push_str("null"),
+        JsonValue::Bool(true) => out.push_str("true"),
+        JsonValue::Bool(false) => out.push_str("false"),
+        JsonValue::Number(raw) => out.push_str(raw),
+        JsonValue::String(s) => write_json_string(out, s),
+        JsonValue::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_json(out, item);
+            }
+            out.push(']');
+        }
+        JsonValue::Object(entries) => {
+            out.push('{');
+            for (i, (k, v)) in entries.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_json_string(out, k);
+                out.push(':');
+                write_json(out, v);
+            }
+            out.push('}');
+        }
+    }
+}

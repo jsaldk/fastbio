@@ -1,6 +1,7 @@
+use ips6_postproc::add_xrefs::{run_add_xrefs, AddXRefsOptions};
 use ips6_postproc::index::{build_index, format_lookup_json, IndexReader};
 use ips6_postproc::xrefs::{format_xrefs_json, XRefDb};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 fn print_usage() {
@@ -12,6 +13,7 @@ USAGE:
   ips6-postproc index <entries.json> <out.idx>
   ips6-postproc lookup <out.idx> <acc>...
   ips6-postproc xref-lookup <interpro_dir> <ipr_acc>...
+  ips6-postproc add-xrefs <matches.json> <entries.idx> <interpro_dir> <out.json> [--go] [--pathways] [--panther-paint <dir>]
   ips6-postproc --version
   ips6-postproc --help",
         version = env!("CARGO_PKG_VERSION")
@@ -82,6 +84,53 @@ fn run() -> Result<(), String> {
                 results.push(db.lookup(acc)?);
             }
             println!("{}", format_xrefs_json(&results));
+            Ok(())
+        }
+        "add-xrefs" => {
+            if args.len() < 6 {
+                print_usage();
+                return Err(
+                    "add-xrefs requires <matches.json> <entries.idx> <interpro_dir> <out.json>"
+                        .to_string(),
+                );
+            }
+            let matches_path = Path::new(&args[2]);
+            let idx_path = Path::new(&args[3]);
+            let interpro_dir = Path::new(&args[4]);
+            let out_path = Path::new(&args[5]);
+            let mut opts = AddXRefsOptions::default();
+            let mut i = 6;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--go" => opts.add_go_terms = true,
+                    "--pathways" => opts.add_pathways = true,
+                    "--panther-paint" => {
+                        i += 1;
+                        if i >= args.len() {
+                            return Err("--panther-paint requires a directory path".to_string());
+                        }
+                        if args[i] != "-" {
+                            opts.panther_paint_dir = Some(PathBuf::from(&args[i]));
+                        }
+                    }
+                    flag => {
+                        return Err(format!("unknown add-xrefs option '{}'", flag));
+                    }
+                }
+                i += 1;
+            }
+            let stats = run_add_xrefs(matches_path, idx_path, interpro_dir, out_path, &opts)?;
+            eprintln!(
+                "add-xrefs: seqs={} (no_match={}), matches={} (skipped_interpro_n={}), sigs={}, entries={}, go={}, pathways={}",
+                stats.sequences,
+                stats.no_match_sequences,
+                stats.matches,
+                stats.skipped_interpro_n,
+                stats.enriched_signatures,
+                stats.enriched_entries,
+                stats.go_xrefs_added,
+                stats.pathway_xrefs_added
+            );
             Ok(())
         }
         other => {
