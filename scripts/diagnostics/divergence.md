@@ -8,17 +8,42 @@ agreement, 1 for differences with a report, and 2 for input or I/O errors.
 
 With existing default format-mode 0 outputs, start at the Python command
 and omit `--trace-dir trace-new` if no traces were captured.
-To produce a fresh pair, use matched inputs and options with the stock
-MMseqs2 binary and the FastBio binary on PATH.
+For a new controlled comparison, point `stock` at a verified upstream
+MMseqs2 18-8cc5c executable. A FastBio install can put its own `mmseqs`
+wrapper on PATH. Use a fresh directory, two plain FASTA files with no
+prebuilt index, and the same explicit seed matrix, spacing and masking on
+both sides. This is a new reference. Retain any historical reference and
+its original settings separately.
 
 ```sh
-mmseqs easy-linsearch queries.fa targets.fa stock.m8 tmp-stock --threads 16 --seed-sub-mat blosum62.out
+set -eu
+stock=/path/to/upstream/mmseqs
+fast=$(command -v mmseqs-fast)
+set -- --threads 16 --seed-sub-mat blosum62.out --spaced-kmer-mode 0 --mask 0
+printf '%s\n' "$@" > shared-options.txt
+sha256sum queries.fa targets.fa "$stock" "$fast" > inputs.sha256
+grep '^>' queries.fa > ordered-query-headers.txt
+"$stock" easy-linsearch queries.fa targets.fa stock.m8 tmp-stock "$@" >stock.log 2>&1
+test -s stock.m8
+sha256sum stock.m8 > reference.sha256
 FASTBIO_LINSEARCH_TRACE="$PWD/trace-new" \
-  mmseqs-fast easy-linsearch queries.fa targets.fa fast.m8 tmp-fast --threads 16 --seed-sub-mat blosum62.out
+  "$fast" easy-linsearch queries.fa targets.fa fast.m8 tmp-fast "$@" --device cpu >fast.log 2>&1
+sha256sum -c inputs.sha256
+sha256sum -c reference.sha256
+```
 
+Save both FASTA files or immutable input locations alongside the logs,
+checksums, exact commands, options and outputs. For a spaced-seed control,
+repeat in a separate directory with mode 1 on **both** commands. Compare
+all candidates for a given reference against the same saved stock output.
+A matching hit count alone cannot identify the original workload.
+
+```sh
+status=0
 python3 scripts/diagnostics/divergence.py --tool mmseqs-fast \
   --stage final m8 stock.m8 fast.m8 --out report.json \
-  --trace-dir trace-new --details all.tsv --missing missing.m8
+  --trace-dir trace-new --details all.tsv --missing missing.m8 || status=$?
+test "$status" -le 1 || exit "$status"
 cut -f1 missing.m8 | LC_ALL=C sort -u > replay-query-ids.txt
 ```
 
@@ -38,7 +63,12 @@ candidate's row counts in `candidate_prefilter`, `candidate_aligned` and
 before shortening them for display. Missing files and malformed rows fail the
 comparison. Use a fresh directory from the same run.
 
-Counts of `1 1 0` narrow inspection to retention in the candidate. A count of
+The final JSON stage includes `missing_pair_trace_patterns` for all distinct
+pairs absent from the candidate output. The three digits indicate presence
+at prefilter, alignment and retention, in that order. For example, `000`
+means the candidate never reported the pair and `110` narrows inspection
+to retention. This histogram excludes pairs still present with fewer copies.
+The TSV preserves counts at each step. A count of
 two means that the pair appeared twice. These are candidate observations only.
 They cannot establish when upstream and FastBio first diverged. That requires
 paired stage outputs as shown below.

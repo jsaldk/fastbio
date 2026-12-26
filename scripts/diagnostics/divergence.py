@@ -62,6 +62,7 @@ def compare_hits(stage, deficits, absences, details, replay, traces, final):
         for field, path in traces.items():
             membership[field] = Counter(k for k, _ in hit_rows(path, "pairs") if k in wanted)
     totals = dict(exact=0, changed=0, missing=0, extra=0)
+    trace_patterns = Counter()
     shared = 0
     examples = []
     for key in sorted(left.keys() | right.keys()):
@@ -87,6 +88,9 @@ def compare_hits(stage, deficits, absences, details, replay, traces, final):
                 for line in sorted(residual.elements())[changed:]:
                     replay.write(line + "\n")
         observed = {field: counts[key] for field, counts in membership.items()} if missing else {}
+        if observed and not b:
+            pattern = "".join("1" if count else "0" for count in observed.values())
+            trace_patterns[pattern] += 1
         if details:
             details.writerow([name, *key, exact, changed, missing, extra,
                               deficits.get(key), absences.get(key), *map(observed.get, traces)])
@@ -100,6 +104,8 @@ def compare_hits(stage, deficits, absences, details, replay, traces, final):
                   reference_duplicates=matched_rows + totals["missing"] - len(left),
                   candidate_duplicates=matched_rows + totals["extra"] - len(right))
     totals["match"] = not any(totals[k] for k in ("changed", "missing", "extra"))
+    if final and traces:
+        totals["missing_pair_trace_patterns"] = dict(sorted(trace_patterns.items()))
     return totals, examples
 
 

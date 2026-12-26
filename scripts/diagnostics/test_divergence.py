@@ -105,12 +105,23 @@ class DivergenceTest(unittest.TestCase):
         fields = ["candidate_prefilter", "candidate_aligned", "candidate_retained"]
         self.assertNotIn(fields[0], data["rows"][1])
         self.assertEqual([[r[k] for k in fields] for r in data["rows"][-2:]], [[2, 1, 1], [1, 0, 0]])
+        self.assertEqual(data["rows"][2]["missing_pair_trace_patterns"], {"100": 1})
         self.assertEqual(data["rows"][-1]["first_absent"], "final")
         with (self.root / "all.tsv").open() as src:
             rows = list(csv.DictReader(src, delimiter="\t"))
         self.assertEqual(rows[0][fields[0]], "")
         self.assertEqual(rows[-1]["query"], "q" + b)
         self.assertEqual(rows[-1][fields[0]], "1")
+
+    def test_trace_patterns_cover_all_missing_pairs_beyond_examples(self):
+        labels = ["000", "100", "110", "111", "010", "001", "000"]
+        for col, stage in enumerate(["prefilter", "aligned", "retained"]):
+            (self.root / (stage + ".tsv")).write_text(
+                "".join(f"q{i}\tt{i}\n" for i, mask in enumerate(labels) if mask[col] == "1"))
+        ref = "".join(map(hit, range(len(labels)))) + hit(0)
+        data = self.compare(1, *self.stage("out", "m8", ref, ""), "--trace-dir", ".")
+        self.assertEqual(data["rows"][0]["missing_pair_trace_patterns"],
+                         {"000": 2, "100": 1, "110": 1, "111": 1, "010": 1, "001": 1})
 
     def test_trace_required_files_and_collision_even_without_misses(self):
         stage = self.stage("final", "m8", hit(1), hit(1)) + ["--trace-dir", "."]
@@ -126,7 +137,7 @@ class DivergenceTest(unittest.TestCase):
         self.compare(2, *stage, "--missing", "alias")
         self.assertEqual(retained.read_text(), "q1\tt1\n")
         self.compare(2, *self.stage("x", "pairs", "", ""), "--trace-dir", ".")
-        self.compare(0, *stage)
+        self.assertEqual(self.compare(0, *stage)["rows"][0]["missing_pair_trace_patterns"], {})
 
     def test_binary_chunk_boundary_and_text_prefix(self):
         prefix = b"x" * (1 << 20)
