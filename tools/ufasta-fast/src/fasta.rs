@@ -79,6 +79,37 @@ pub fn writev_stdout(ptrs: &[*const u8], lens: &[usize]) -> io::Result<()> {
     }
 }
 
+// Allow one worker per 8 MiB of input, up to 23 workers plus the caller.
+// The record-aligned splitter can still return fewer ranges for long records.
+fn useful_workers(bytes: usize, available: usize) -> usize {
+    bytes.div_ceil(CHUNK_SIZE).clamp(1, available.clamp(1, 23))
+}
+
+pub fn workers_for_file(request: usize, bytes: usize) -> usize {
+    if request != 0 {
+        return request.min(23);
+    }
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    let allocation = std::env::var("SLURM_CPUS_PER_TASK")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(24);
+    useful_workers(bytes, cpus.min(allocation).saturating_sub(1))
+}
+
+#[cfg(test)]
+mod sizing_tests {
+    use super::*;
+    #[test]
+    fn auto_tracks_file_bytes_and_worker_limit() {
+        for (len, cap, expected) in [(0, 0, 1), (CHUNK_SIZE, 23, 1),
+            (CHUNK_SIZE + 1, 4, 2), (usize::MAX, 3, 3), (usize::MAX, 64, 23)] {
+            assert_eq!(useful_workers(len, cap), expected);
+        }
+    }
+}
+
 /// Partition `data` into up to `n_threads` non-empty byte ranges aligned on FASTA record boundaries.
 pub fn split_chunk_boundaries(data: &[u8], n_threads: usize) -> Vec<(usize, usize)> {
     let n = data.len();

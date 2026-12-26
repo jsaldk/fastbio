@@ -101,7 +101,7 @@ All 17 documented `seqtk 1.1` subcommands (plus `hrun` and `kfreq`) with drop-in
 - `subseq` (`-t`, `-l`)
 - `sample` (`-s`, `-2` — exact 64-bit Mersenne Twister `MT19937-64` parity)
 - `mergepe`, `dropse`, `rename`, `cutN`, `gc`, `hety`, `mutfa`, `mergefa`, `famask`, `randbase`, `listhet` (plus `hrun`, `kfreq`)
-- Optional thread control: `-@ <N>` (before or after subcommand) or `SEQTK_THREADS=<N>` (`0` = auto, `1` = strict single-thread).
+- Control workers with `-@ <N>` (before or after a supported subcommand) or `SEQTK_THREADS=<N>`. Use `0` for automatic selection and `1` for a single thread. Worker requests are capped at 23 for regular uncompressed files and 22 for streams, leaving room for the coordinator and stream reader. For smaller allocations, include those helper threads when choosing a count.
 
 ## Building & Drop-in Usage
 
