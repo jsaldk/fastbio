@@ -10,6 +10,7 @@ REPO="${FASTBIO_REPO:-jsaldk/fastbio}"
 PREFIX="${FASTBIO_PREFIX:-$HOME/.local}"
 VERSION="latest"
 FROM_SOURCE=0
+STANDALONE=0
 CPU_ONLY=0
 NO_WRAPPER=0
 TOOLS=()
@@ -133,6 +134,7 @@ Tools (short alias or full name, ordered by popularity):
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
   --source           Force sparse-checkout build from source (fetches ONLY tools/<tool>/)
+  --standalone       Install a checksum-verified Linux x86_64 executable only (no wrappers or libs)
   --cpu-only         When building from source, skip nvcc CUDA backend
   --version <TAG>    GitHub Release tag to download [default: latest]
   --no-wrapper       Do not install short upstream alias wrappers (e.g. famsa, mafft, muscle)
@@ -286,6 +288,7 @@ while [[ $# -gt 0 ]]; do
     --prefix)     PREFIX="$2"; shift 2 ;;
     --prefix=*)   PREFIX="${1#--prefix=}"; shift ;;
     --source)     FROM_SOURCE=1; shift ;;
+    --standalone) STANDALONE=1; shift ;;
     --cpu-only)   CPU_ONLY=1; shift ;;
     --version)    VERSION="$2"; shift 2 ;;
     --version=*)  VERSION="${1#--version=}"; shift ;;
@@ -306,18 +309,25 @@ fi
 
 BIN_DIR="$PREFIX/bin"
 LIB_DIR="$PREFIX/lib"
-mkdir -p "$BIN_DIR" "$LIB_DIR"
 
 AUTH_TOKEN="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 ARCH="$(uname -m)"
 
+if [[ "$STANDALONE" -eq 1 ]]; then
+  if [[ "$FROM_SOURCE" -eq 1 || "$CPU_ONLY" -eq 1 || "$OS" != linux || "$ARCH" != x86_64 ]]; then
+    echo "Error: --standalone requires a Linux x86_64 release without --source or --cpu-only." >&2
+    exit 2
+  fi
+else
+  mkdir -p "$BIN_DIR" "$LIB_DIR"
+fi
+
 TMPDIR="$(mktemp -d "${TMPDIR:-/tmp}/fastbio-install.XXXXXX")"
 trap 'rm -rf "$TMPDIR"' EXIT
 
 download_asset() {
-  local tool="$1"
-  local asset="${tool}-linux-x86_64.tar.gz"
+  local asset="$1"
   local out="$TMPDIR/$asset"
 
   if [[ -n "$AUTH_TOKEN" ]]; then
@@ -345,6 +355,40 @@ download_asset() {
     curl -fsSL "$url" -o "$out" 2>/dev/null && return 0
     return 1
   fi
+}
+
+install_standalone() {
+  local asset="$1-linux-x86_64" bin expected actual header stage
+  bin="$(tool_bin "$1")"
+  # Use one manifest for the entire invocation, even if latest changes mid-install.
+  if [[ ! -f "$TMPDIR/SHA256SUMS" ]] && ! download_asset SHA256SUMS; then
+    echo "Error: missing SHA256SUMS for $VERSION." >&2
+    exit 1
+  fi
+  expected="$(awk -v name="$asset" 'NF == 2 {sub(/^\*/, "", $2); sub(/^\.\//, "", $2); if ($2 == name) print $1}' "$TMPDIR/SHA256SUMS")"
+  if [[ ! "$expected" =~ ^[[:xdigit:]]{64}$ ]] || ! download_asset "$asset"; then
+    echo "Error: missing standalone asset or unique checksum for $asset in $VERSION." >&2
+    exit 1
+  fi
+  actual="$(sha256sum < "$TMPDIR/$asset")"
+  if [[ "${actual%% *}" != "${expected,,}" ]]; then
+    echo "Error: checksum mismatch for $asset." >&2
+    exit 1
+  fi
+  # ELF64, little-endian, executable or PIE, EM_X86_64, nonzero entry point.
+  header="$(od -An -v -tx1 -N64 "$TMPDIR/$asset" | tr -d '[:space:]')"
+  if [[ ${#header} -ne 128 || ${header:0:14} != 7f454c46020101 ||
+        ${header:32:8} != 0[23]003e00 || ${header:48:16} == 0000000000000000 ]]; then
+    echo "Error: expected a Linux x86_64 ELF executable for $asset." >&2
+    exit 1
+  fi
+  mkdir -p "$BIN_DIR"
+  stage="$(mktemp "$BIN_DIR/.$bin.XXXXXX")"
+  if ! install -m 0755 "$TMPDIR/$asset" "$stage" || ! mv -fT "$stage" "$BIN_DIR/$bin"; then
+    rm -f "$stage"
+    exit 1
+  fi
+  echo "  -> installed $BIN_DIR/$bin"
 }
 
 install_from_tarball() {
@@ -429,10 +473,14 @@ for req in "${TOOLS[@]}"; do
   fi
   tool="${resolved%%:*}"
   alias_name="${resolved##*:}"
+  if [[ "$STANDALONE" -eq 1 ]]; then
+    install_standalone "$tool"
+    continue
+  fi
   echo "==> Installing $tool (alias: $alias_name)..."
 
   if [[ "$FROM_SOURCE" -eq 0 && "$OS" == "linux" && "$ARCH" == "x86_64" ]]; then
-    if download_asset "$tool"; then
+    if download_asset "${tool}-linux-x86_64.tar.gz"; then
       install_from_tarball "$tool" "$alias_name"
       continue
     else

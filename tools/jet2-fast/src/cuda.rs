@@ -1,5 +1,51 @@
 //! Packed samples and scores in task order. The default binary links no CUDA code.
 
+// Only an explicit CUDA request should require the embedded library or its runtime.
+#[cfg(feature = "standalone-cuda")]
+type Pairs = unsafe extern "C" fn(*const u8, i32, i32, i32, *const i32, *mut i32) -> i32;
+
+#[cfg(feature = "standalone-cuda")]
+fn standalone_pairs() -> Result<Pairs, String> {
+    use std::ffi::{c_char, c_int, c_void, CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::OnceLock;
+
+    #[link(name = "dl")]
+    extern "C" {
+        fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlerror() -> *const c_char;
+        fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
+    }
+
+    static ENTRY: OnceLock<Result<Pairs, String>> = OnceLock::new();
+    ENTRY.get_or_init(|| {
+        let exe = include!(env!("FASTBIO_SHIM_LOCATOR"));
+        let path = exe.map_err(|e| e.to_string())?.with_file_name("libjet2_pairs.so");
+        let name = CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+        // SAFETY: the embedded shim exports the same versioned C ABI as the linked build.
+        // Keep the successful handle open for the lifetime of the cached entry point.
+        unsafe {
+            const RTLD_NOW: c_int = 2;
+            let handle = dlopen(name.as_ptr(), RTLD_NOW);
+            if handle.is_null() {
+                let error = dlerror();
+                return Err(if error.is_null() {
+                    "cannot load libjet2_pairs.so".into()
+                } else {
+                    CStr::from_ptr(error).to_string_lossy().into_owned()
+                });
+            }
+            let symbol = dlsym(handle, b"jet2_cuda_pairs_v1\0".as_ptr().cast());
+            if symbol.is_null() {
+                dlclose(handle);
+                return Err("libjet2_pairs.so lacks jet2_cuda_pairs_v1".into());
+            }
+            Ok(std::mem::transmute::<*mut c_void, Pairs>(symbol))
+        }
+    }).clone()
+}
+
 pub(crate) struct Batch {
     pub rows: Vec<u8>,
     pub scores: Vec<[i32; 2]>,
@@ -40,6 +86,7 @@ impl Batch {
     #[cfg(feature = "cuda")]
     pub fn score(&mut self) -> Result<(), String> {
         use crate::matrices::{GAP_IDX, MATRICES};
+        #[cfg(not(feature = "standalone-cuda"))]
         #[link(name = "jet2_pairs")]
         extern "C" {
             fn jet2_cuda_pairs_v1(
@@ -56,6 +103,8 @@ impl Batch {
         {
             return Err("incompatible CUDA batch or substitution matrix".into());
         }
+        #[cfg(feature = "standalone-cuda")]
+        let jet2_cuda_pairs_v1 = standalone_pairs()?;
         // SAFETY: new() bounds the dimensions and the checks above validate
         // both buffers. [i32; 2] is contiguous. The call is synchronous.
         let status = unsafe {
