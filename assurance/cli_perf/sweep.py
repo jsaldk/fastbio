@@ -151,6 +151,7 @@ def io_cases(args, root):
                 for offset in range(0, len(body), 79):
                     out.write(body[offset:offset+79] + b'\n')
         arms = {'seq-auto': [seqtk, 'seq', '-A', path],
+                'ufa-auto': [ufasta, '--threads', 'auto', 'one', path],
                 'ufa-scalar': [ufasta, '--simd', 'scalar', '--threads', '1', 'one', path]}
         for n in counts:
             arms[f'seq-{n}'] = [seqtk, '-@', str(n), 'seq', '-A', path]
