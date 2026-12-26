@@ -151,26 +151,40 @@ pub fn validate_fasta_alphabet(
     };
     let file = File::open(fasta_path)
         .map_err(|e| format!("failed to open {}: {}", fasta_path.display(), e))?;
-    let reader = BufReader::with_capacity(64 * 1024, file);
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line = String::new();
     let mut seq_id = String::new();
 
-    for line in reader.lines() {
-        let line = line.map_err(|e| format!("failed to read {}: {}", fasta_path.display(), e))?;
-        if let Some(rest) = line.strip_prefix('>') {
-            seq_id = rest.trim().to_string();
-        } else {
-            for b in line.bytes() {
-                if b.is_ascii_whitespace() {
-                    continue;
-                }
-                let upper = b.to_ascii_uppercase();
-                if !allowed.contains(&upper) {
-                    return Ok(Some(seq_id));
-                }
-            }
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("failed to read {}: {}", fasta_path.display(), e))?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if let Some(rest) = trimmed.strip_prefix('>') {
+            seq_id.clear();
+            seq_id.push_str(rest.trim());
+        } else if !first_invalid_byte_ok(trimmed.as_bytes(), allowed) {
+            return Ok(Some(seq_id));
         }
     }
     Ok(None)
+}
+
+#[inline]
+fn first_invalid_byte_ok(bytes: &[u8], allowed: &[u8]) -> bool {
+    for &b in bytes {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if !allowed.contains(&b.to_ascii_uppercase()) {
+            return false;
+        }
+    }
+    true
 }
 
 fn split_header(header: &str) -> (&str, &str) {
@@ -230,7 +244,7 @@ fn cleanup_sqlite_sidecars(path: &Path) {
 fn write_fasta_batch(
     output_dir: &Path,
     file_index: usize,
-    batch: &[(String, String)],
+    batch: &[(&str, &str)],
 ) -> Result<(), String> {
     let path = output_dir.join(format!("input.{}.fasta", file_index));
     let file = File::create(&path)
@@ -257,7 +271,7 @@ fn split_fasta_from_map(
     fs::create_dir_all(output_dir)
         .map_err(|e| format!("failed to create {}: {}", output_dir.display(), e))?;
     let mut file_index = 1usize;
-    let mut batch: Vec<(String, String)> = Vec::new();
+    let mut batch: Vec<(&str, &str)> = Vec::with_capacity(max_per_file);
     let mut current_md5: Option<&str> = None;
 
     for (md5, seq) in sequences {
@@ -268,7 +282,7 @@ fn split_fasta_from_map(
                 batch.clear();
             }
         }
-        batch.push((md5.clone(), seq.clone()));
+        batch.push((md5.as_str(), seq.as_str()));
         current_md5 = Some(md5.as_str());
     }
 
@@ -333,7 +347,11 @@ fn split_fasta_from_db_nucleic(
 
         if let Some(ref prev) = current_nt_md5 {
             if prev.as_str() != nt_md5 && batch.len() >= max_per_file {
-                write_fasta_batch(output_dir, file_index, &batch)?;
+                let refs: Vec<(&str, &str)> = batch
+                    .iter()
+                    .map(|(m, s)| (m.as_str(), s.as_str()))
+                    .collect();
+                write_fasta_batch(output_dir, file_index, &refs)?;
                 file_index += 1;
                 batch.clear();
                 seen_protein_md5s.clear();
@@ -346,7 +364,11 @@ fn split_fasta_from_db_nucleic(
     }
 
     if !batch.is_empty() {
-        write_fasta_batch(output_dir, file_index, &batch)?;
+        let refs: Vec<(&str, &str)> = batch
+            .iter()
+            .map(|(m, s)| (m.as_str(), s.as_str()))
+            .collect();
+        write_fasta_batch(output_dir, file_index, &refs)?;
         Ok(file_index)
     } else {
         Ok(file_index - 1)
@@ -394,15 +416,6 @@ pub fn load_sequences(
     out_db: &Path,
     opts: &LoadSequencesOptions,
 ) -> Result<LoadSequencesStats, String> {
-    if opts.validate {
-        if let Some(bad_id) = validate_fasta_alphabet(fasta_path, opts.is_nucleic)? {
-            return Err(format!(
-                "invalid character(s) found in input FASTA sequence '{}'",
-                bad_id
-            ));
-        }
-    }
-
     if let Some(parent) = out_db.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
@@ -463,8 +476,14 @@ pub fn load_sequences(
 
         let file = File::open(fasta_path)
             .map_err(|e| format!("failed to open {}: {}", fasta_path.display(), e))?;
-        let reader = BufReader::with_capacity(64 * 1024, file);
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let allowed = if opts.is_nucleic {
+            NUCLEIC_ALPHABET
+        } else {
+            PROTEIN_ALPHABET
+        };
 
+        let mut line = String::new();
         let mut current_header: Option<String> = None;
         let mut current_seq = String::new();
         let mut upper_buf = Vec::new();
@@ -479,10 +498,11 @@ pub fn load_sequences(
             upper_buf.extend(seq.bytes().map(|b| b.to_ascii_uppercase()));
             let md5 = md5_upper_hex(&upper_buf);
 
-            let is_new = seen_md5s.insert(md5.clone());
-            if is_new && keep_in_memory_seqs {
-                unique_seqs.insert(md5.clone(), seq.to_string());
-            }
+            let is_new = if keep_in_memory_seqs {
+                !unique_seqs.contains_key(&md5)
+            } else {
+                seen_md5s.insert(md5.clone())
+            };
 
             if is_new {
                 sql.write_all(b"INSERT OR IGNORE INTO ")
@@ -516,16 +536,25 @@ pub fn load_sequences(
                 nt_sequences
                     .entry(source_id.to_string())
                     .or_default()
-                    .insert(md5);
+                    .insert(md5.clone());
+            }
+
+            if is_new && keep_in_memory_seqs {
+                unique_seqs.insert(md5, seq.to_string());
             }
 
             records += 1;
             Ok(())
         };
 
-        for line in reader.lines() {
-            let line =
-                line.map_err(|e| format!("failed to read {}: {}", fasta_path.display(), e))?;
+        loop {
+            line.clear();
+            let n = reader
+                .read_line(&mut line)
+                .map_err(|e| format!("failed to read {}: {}", fasta_path.display(), e))?;
+            if n == 0 {
+                break;
+            }
             let trimmed = line.trim();
             if let Some(rest) = trimmed.strip_prefix('>') {
                 if let Some(prev_header) = current_header.take() {
@@ -534,6 +563,13 @@ pub fn load_sequences(
                 current_header = Some(rest.trim().to_string());
                 current_seq.clear();
             } else {
+                if opts.validate && !first_invalid_byte_ok(trimmed.as_bytes(), allowed) {
+                    let bad_id = current_header.as_deref().unwrap_or("");
+                    return Err(format!(
+                        "invalid character(s) found in input FASTA sequence '{}'",
+                        bad_id
+                    ));
+                }
                 current_seq.push_str(trimmed);
             }
         }
