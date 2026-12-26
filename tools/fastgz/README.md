@@ -22,6 +22,61 @@ On Linux, build with `cargo build --release` and run
 `python3 check_thread_budget.py target/release/fastgz` to sample live threads
 and verify round trips. The unit tests check the budget arithmetic independently.
 
+## Balanced compression and large ordinary gzip (experimental)
+
+The explicit **`--balanced`** flag selects level 4, with the usual 1 MiB
+ordinary gzip member size unless overridden by `-b`. A later explicit level
+flag takes precedence, just as with `--fast` and `--best`. The default remains
+level 6. BGZF retains its own format-specific block size.
+
+```sh
+fastgz --balanced -p16 -c input.txt > input.txt.gz
+fastgz -dc --parallel-large -p16 input.txt.gz > decoded.txt
+# Optional external rapidgzip 0.17.0, installed separately:
+fastgz -dc --rapidgzip -p16 input.txt.gz > decoded.txt
+```
+
+- **Native `--parallel-large`** targets ordinary concatenated gzip files
+  above the existing 512 MiB compressed threshold. It scans an 8 MiB
+  compressed window and probes ordered batches of candidate member starts;
+  only a contiguous chain with validated DEFLATE termination, CRC32 and ISIZE
+  is published. A wave has at most the existing worker budget; speculative
+  output acceptance is limited to 2 MiB per member. These are working-set
+  controls, not a measured hard RSS limit. Larger members, unusual headers,
+  BGZF and corruption retain the existing decoder behavior at a verified
+  boundary. Native single-member DEFLATE remains serial.
+- **Experimental `--rapidgzip`** is an explicit bridge for seekable ordinary
+  gzip files including single-member streams. It uses the separately
+  installed upstream executable, CRC verification enabled, and a deliberately
+  conservative worker count (at most `(budget - 4) / 2` workers). The native
+  default stays pure Rust. This path requires `-dc` or `-t` and a budget of
+  at least six threads. No implicit subprocess, source deletion, reused
+  index, or silent fallback after an external failure. Aggregate child
+  thread and memory peaks must be measured for the exact upstream version
+  before recommending it. It is a qualification path, not a verified hard
+  process-tree thread bound.
+- The [rapidgzip project](https://github.com/mxmlnkn/rapidgzip) uses
+  speculative DEFLATE block discovery and reconstruction of the preceding
+  32 KiB dictionary. For a future native arbitrary-single-member decoder,
+  compare that technique with checkpoints and an ordered CRC-combining
+  validator. The native implementation here only speculates at independent
+  gzip member boundaries. No copied upstream source.
+
+### Reproduce large-file benchmarks
+
+Use `bench_large_decode.py` with pinned baseline and candidate binaries and
+local, non-sensitive files (one traditional single-member and one independent
+multi-member gzip, ideally each >512 MiB compressed; include BGZF separately).
+The script records interleaved file-to-file and null-sink passes, SHA-256
+parity for actual file outputs, elapsed time, memory, process-tree thread
+samples, exact compressed/uncompressed bytes, and reference rapidgzip
+verified-decode timing. It also measures separately generated and reused
+rapidgzip indexes. It never uses a shared or preexisting index, replaces an
+original, or clears system page caches. Record warm/first-pass behavior
+separately. See `--help`. Retain the current release defaults until native
+qualification, corruption tests, actual peak thread counts and speed/RSS
+results are reviewed.
+
 ## Features
 
 - Drop-in gzip-compatible CLI (`-d`/`--decompress`, `-t`/`--test`, `-c`/`--stdout`, `-k`/`--keep`, `-f`/`--force`, `-p N`/`--threads N`, `-1..-9`, `--fast`, `--best`, `--bgzf`, `-b`/`--block-size`, `-q`/`--quiet`, `--version`, `--help`, files or stdin).

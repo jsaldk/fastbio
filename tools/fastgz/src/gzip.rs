@@ -1,7 +1,7 @@
 use crossbeam_channel as chan;
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
@@ -528,7 +528,7 @@ fn inflate_member_into(
         data.len().saturating_mul(2).clamp(65_536, DEFAULT_BLOCK_SIZE)
     };
     if out.capacity() - out.len() < init_cap {
-        out.reserve(init_cap);
+        out.try_reserve(init_cap).map_err(block_alloc_error)?;
     }
 
     let mut in_pos = 0usize;
@@ -544,7 +544,7 @@ fn inflate_member_into(
             if grow == 0 {
                 return Err(io::Error::other("member exceeds speculative output cap"));
             }
-            out.reserve(grow);
+            out.try_reserve(grow).map_err(block_alloc_error)?;
         }
         let status = decompress
             .decompress_vec(&payload[in_pos..], out, FlushDecompress::None)
@@ -569,7 +569,7 @@ fn inflate_member_into(
                         ));
                     }
                     let grow = (out.capacity() - out_start).clamp(65_536, 4 * 1024 * 1024);
-                    out.reserve(grow);
+                    out.try_reserve(grow).map_err(block_alloc_error)?;
                 }
             }
             Status::BufError => {
@@ -581,7 +581,7 @@ fn inflate_member_into(
                 }
                 if produced == 0 {
                     let grow = (out.capacity() - out_start).clamp(65_536, 4 * 1024 * 1024);
-                    out.reserve(grow);
+                    out.try_reserve(grow).map_err(block_alloc_error)?;
                 }
             }
         }
@@ -1495,6 +1495,153 @@ pub fn decompress_stream_auto<R: Read + Send, W: Write>(
     bw.flush()
 }
 
+// The window is a compressed-input budget, independent of file size.
+// Each speculative result is limited to 2 MiB of decoded data (the allocator
+// and codec can use additional space). Workers are joined before the next
+// batch, so speculative results cannot grow with file length.
+const LARGE_MEMBER_WINDOW: usize = 8 * 1024 * 1024;
+const LARGE_MEMBER_OUTPUT_LIMIT: usize = 2 * 1024 * 1024;
+const LARGE_CANDIDATE_LIMIT: usize = 4096;
+
+fn plain_member_header(data: &[u8]) -> bool {
+    data.starts_with(&[0x1f, 0x8b, 0x08, 0x00])
+}
+
+/// Probe candidate members in a bounded window. Only the contiguous prefix
+/// beginning at a trusted member boundary may be written. A candidate inside
+/// compressed payload is never committed, even if it happens to inflate.
+/// Optional headers, BGZF, incomplete/oversized members and malformed input
+/// are delegated back to the existing streaming decoder at that boundary.
+fn verified_large_prefix<W: Write>(
+    data: &[u8],
+    writer: &mut W,
+    threads: usize,
+) -> io::Result<usize> {
+    if !plain_member_header(data) {
+        return Ok(0);
+    }
+    let mut candidates = vec![0usize];
+    for off in memchr::memchr_iter(0x1f, &data[1..]) {
+        let pos = off + 1;
+        if plain_member_header(&data[pos..]) {
+            if candidates.len() >= LARGE_CANDIDATE_LIMIT {
+                // Very dense false positives or tiny members: preserve the
+                // known boundary and use the streaming reader.
+                return Ok(0);
+            }
+            candidates.push(pos);
+        }
+    }
+
+    let mut expected = 0usize;
+    let mut i = 0usize;
+    while i < candidates.len() && expected < data.len() {
+        while i < candidates.len() && candidates[i] < expected {
+            i += 1;
+        }
+        if candidates.get(i).copied() != Some(expected) {
+            break;
+        }
+        let end = (i + threads).min(candidates.len());
+        let batch = &candidates[i..end];
+        let results = thread::scope(|scope| -> io::Result<Vec<_>> {
+            let mut handles = Vec::with_capacity(batch.len());
+            for &pos in batch {
+                handles.push(thread::Builder::new().spawn_scoped(scope, move || {
+                    let mut decoder = Decompress::new(false);
+                    let mut out = Vec::new();
+                    inflate_member_into(
+                        &mut decoder,
+                        &data[pos..],
+                        &mut out,
+                        Some(LARGE_MEMBER_OUTPUT_LIMIT),
+                    )
+                    .map(|consumed| (consumed, out))
+                })?);
+            }
+            handles.into_iter().map(|h| {
+                h.join().map_err(|_| io::Error::other("gzip worker panicked"))
+            }).collect()
+        })?;
+        for (&pos, result) in batch.iter().zip(results) {
+            if pos < expected {
+                continue;
+            }
+            if pos != expected {
+                return Ok(expected);
+            }
+            let Ok((consumed, out)) = result else {
+                return Ok(expected);
+            };
+            // inflate_member_into verifies CRC32, ISIZE, stream end and
+            // trailer. Only a chain of verified extents is authoritative.
+            if consumed == 0 || consumed > data.len() - expected {
+                return Ok(expected);
+            }
+            writer.write_all(&out)?;
+            expected += consumed;
+        }
+        i = end;
+    }
+    Ok(expected)
+}
+
+fn decode_large_windows<W: Write>(
+    file: &mut std::fs::File,
+    writer: W,
+    threads: usize,
+    window: usize,
+    cfg: DecompressConfig,
+) -> io::Result<()> {
+    let mut buffer = block_buffer(window)?;
+    buffer.resize(window, 0);
+    let mut writer = BufWriter::with_capacity(IO_BUF_SIZE, writer);
+    let mut pos = file.stream_position()?;
+    loop {
+        file.seek(SeekFrom::Start(pos))?;
+        let n = read_up_to(file, &mut buffer)?;
+        if n == 0 {
+            return writer.flush();
+        }
+        let used = verified_large_prefix(&buffer[..n], &mut writer, threads)?;
+        if used == 0 {
+            // No speculative output has been written for this window. Start
+            // at the exact trusted boundary (e.g. a large single deflate
+            // member) and preserve the existing format/error behavior.
+            file.seek(SeekFrom::Start(pos))?;
+            return decompress_stream_auto(file, writer, cfg);
+        }
+        pos = pos.checked_add(used as u64).ok_or_else(||
+            io::Error::new(io::ErrorKind::InvalidData, "gzip offset overflow"))?;
+        // Reread only the uncommitted tail of the window. This avoids
+        // stitching together a guessed or partially verified member.
+    }
+}
+
+/// Opt-in accelerated large ordinary multi-member gzip. It is not a
+/// general single-member DEFLATE checkpoint decoder.
+pub fn decompress_file_large_members<W: Write>(
+    file: &mut std::fs::File,
+    writer: W,
+    cfg: DecompressConfig,
+) -> io::Result<()> {
+    let threads = workers(cfg.threads, false);
+    let meta = file.metadata()?;
+    if threads < 2 || !meta.is_file() || meta.len() <= PARALLEL_MMAP_READ_LIMIT {
+        return decompress_file(file, writer, cfg);
+    }
+    // Preserve the established BGZF streaming path and avoid loading any
+    // extra window for an optional-header file.
+    let pos = file.stream_position()?;
+    let mut header = [0u8; 4];
+    let n = read_up_to(file, &mut header)?;
+    file.seek(SeekFrom::Start(pos))?;
+    if n != header.len() || !plain_member_header(&header) {
+        return decompress_file(file, writer, cfg);
+    }
+    decode_large_windows(file, writer, threads, LARGE_MEMBER_WINDOW, cfg)
+}
+
 pub fn decompress_file<W: Write>(
     file: &mut std::fs::File,
     writer: W,
@@ -1517,6 +1664,46 @@ pub fn decompress_file<W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_window_commits_verified_prefix_only() {
+        let parts = [vec![b'A'; 70_000], vec![b'B'; 80_000], vec![b'C'; 90_000]];
+        let mut encoded = Vec::new();
+        let mut compressor = Compress::new(Compression::new(4), false);
+        let mut ends = Vec::new();
+        for part in &parts {
+            compress_gzip_member(&mut compressor, 4, part, &mut encoded).unwrap();
+            ends.push(encoded.len());
+        }
+        let mut out = Vec::new();
+        assert_eq!(verified_large_prefix(&encoded[..ends[1] + 5], &mut out, 3).unwrap(), ends[1]);
+        assert_eq!(out, parts[..2].concat());
+        let mut out = Vec::new();
+        assert_eq!(verified_large_prefix(&encoded, &mut out, 3).unwrap(), encoded.len());
+        assert_eq!(out, parts.concat());
+
+        // Corrupt second member's CRC. The first is accepted, but no bytes
+        // from the corrupted candidate or later member may be committed.
+        encoded[ends[1] - 8] ^= 1;
+        let mut out = Vec::new();
+        assert_eq!(verified_large_prefix(&encoded, &mut out, 3).unwrap(), ends[0]);
+        assert_eq!(out, parts[0]);
+        assert!(decompress_stream_single(&encoded[..], io::sink()).is_err());
+    }
+
+    #[test]
+    fn large_window_oversized_member_is_not_accepted() {
+        let raw = vec![b'Z'; LARGE_MEMBER_OUTPUT_LIMIT + 1];
+        let mut encoded = Vec::new();
+        let mut compressor = Compress::new(Compression::new(4), false);
+        compress_gzip_member(&mut compressor, 4, &raw, &mut encoded).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(verified_large_prefix(&encoded, &mut out, 4).unwrap(), 0);
+        assert!(out.is_empty());
+        decompress_stream_single(&encoded[..], &mut out).unwrap();
+        assert_eq!(out, raw);
+    }
+
 
     #[test]
     fn mt24_counts_the_writer_and_optional_reader() {
