@@ -1,6 +1,7 @@
 use ips6_postproc::add_xrefs::{run_add_xrefs, run_add_xrefs_dir, AddXRefsOptions};
 use ips6_postproc::index::{build_index, format_lookup_json, IndexReader};
 use ips6_postproc::repr::{run_repr_locations, run_repr_locations_dir};
+use ips6_postproc::seqdb::{load_sequences, LoadSequencesOptions};
 use ips6_postproc::xrefs::{format_xrefs_json, XRefDb};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -18,6 +19,7 @@ USAGE:
   ips6-postproc add-xrefs-dir <input_dir> <interpro_dir|-> <panther_paint_dir|-> <add_go_terms> <add_pathways> <output_dir> [--entries-idx <path|->]
   ips6-postproc repr-locations <matches.json> <out.json>
   ips6-postproc repr-locations-dir <input_dir> <output_dir>
+  ips6-postproc load-sequences <input.fasta> <out.db> [--nucleic] [--translated] [--validate] [--split-dir <dir>] [--batch-size <N>]
   ips6-postproc --version
   ips6-postproc --help",
         version = env!("CARGO_PKG_VERSION")
@@ -241,6 +243,51 @@ fn run() -> Result<(), String> {
                 stats.groups,
                 stats.representative_locations,
                 stats.skipped_interpro_n
+            );
+            Ok(())
+        }
+        "load-sequences" => {
+            if args.len() < 4 {
+                print_usage();
+                return Err("load-sequences requires <input.fasta> <out.db>".to_string());
+            }
+            let mut opts = LoadSequencesOptions::default();
+            let mut i = 4;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--nucleic" => opts.is_nucleic = true,
+                    "--translated" => opts.is_translated = true,
+                    "--validate" => opts.validate = true,
+                    "--split-dir" => {
+                        i += 1;
+                        if i >= args.len() {
+                            return Err("--split-dir requires a directory path".to_string());
+                        }
+                        opts.split_dir = Some(PathBuf::from(&args[i]));
+                    }
+                    "--batch-size" => {
+                        i += 1;
+                        if i >= args.len() {
+                            return Err("--batch-size requires an integer".to_string());
+                        }
+                        let n = args[i]
+                            .parse::<usize>()
+                            .map_err(|e| format!("invalid --batch-size '{}': {}", args[i], e))?;
+                        if n == 0 {
+                            return Err("--batch-size must be >= 1".to_string());
+                        }
+                        opts.batch_size = Some(n);
+                    }
+                    flag => {
+                        return Err(format!("unknown load-sequences option '{}'", flag));
+                    }
+                }
+                i += 1;
+            }
+            let stats = load_sequences(Path::new(&args[2]), Path::new(&args[3]), &opts)?;
+            eprintln!(
+                "load-sequences: records={}, unique={}, p2n={}, split_files={}",
+                stats.records, stats.unique_sequences, stats.p2n_links, stats.split_files
             );
             Ok(())
         }

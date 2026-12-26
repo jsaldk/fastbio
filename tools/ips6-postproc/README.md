@@ -1,6 +1,6 @@
 # ips6-postproc
 
-Zero-dependency, pure-`std` Rust prototype (MIT) for InterProScan v6 `ADD_XREFS` indexing/lookup and `REPRESENTATIVE_LOCATIONS` selection.
+Zero-dependency, pure-`std` Rust prototype (MIT) for InterProScan v6 `LOAD_SEQUENCES`, `ADD_XREFS` indexing/lookup, and `REPRESENTATIVE_LOCATIONS` selection.
 
 ## Scope
 
@@ -11,6 +11,7 @@ Zero-dependency, pure-`std` Rust prototype (MIT) for InterProScan v6 `ADD_XREFS`
 - **`add-xrefs-dir <input_dir> <interpro_dir|-> <panther_paint_dir|-> <add_go_terms> <add_pathways> <output_dir> [--entries-idx <path|->]`**: Nextflow-compatible directory-walk mode matching `bin/add-xrefs.groovy` positional arguments. Recursively collects `*.json` files in deterministic relative-path order, writes `1.json`, `2.json`, ... with `BufWriter`, shares entry/xref/paint caches across the batch, supports `interpro_dir == "-"` (PANTHER-only mode without InterPro metadata), and falls back to reading `entries.json` directly when `entries.idx` is absent.
 - **`repr-locations <matches.json> <out.json>`**: selects representative locations per sequence using the exact maximum-coverage independent set solver (`max_locations_per_group = 20`, `overlap_threshold = 0.3`, tie-break preferring `representative_rank == 0`, then lower rank sum, then parsimony), skipping `InterPro-N` and preserving no-match sequences.
 - **`repr-locations-dir <input_dir> <output_dir>`**: Nextflow-compatible directory-walk mode matching `bin/select-repr-locations.groovy` positional arguments. Recursively collects `*.json` files in deterministic relative-path order and writes `1.json`, `2.json`, ... with `BufWriter`.
+- **`load-sequences <input.fasta> <out.db> [--nucleic] [--translated] [--validate] [--split-dir <dir>] [--batch-size <N>]`**: replaces InterProScan v6 `SeqDB.groovy` (`LOAD_SEQUENCES`, `LOAD_ORFS`, `SPLIT_FASTA`) and `FastaFile.validate` (`VALIDATE_FASTA`). Computes RFC 1321 uppercase MD5 digests in pure Rust, streams single-transaction SQL (`BEGIN IMMEDIATE; ... COMMIT;`) directly into the host `sqlite3` CLI using the exact 6-table + 1-index upstream schema, writes atomically via a sibling temp file, optionally validates protein/nucleic IUPAC alphabets, optionally populates `PROTEIN_TO_NUCLEOTIDE` for `esl-translate` headers, and optionally emits 60-char-wrapped `input.<n>.fasta` chunks.
 
 ## Build and Test
 
@@ -20,7 +21,7 @@ cargo test --release --offline
 cargo build --release --offline
 ```
 
-Output binary: `target/release/ips6-postproc` (579,792 bytes stripped, LTO enabled, zero external crates). Test suite: 19/19 passing (18 lib + 1 bin).
+Output binary: `target/release/ips6-postproc` (692,648 bytes stripped, LTO enabled, zero external crates). Test suite: 24/24 passing (23 lib + 1 bin).
 
 ## Usage
 
@@ -46,6 +47,11 @@ ips6-postproc add-xrefs-dir inputs/ - paint/ false false outputs/
 # Select representative locations (single file or Nextflow directory-walk mode)
 ips6-postproc repr-locations enriched.json out.json
 ips6-postproc repr-locations-dir inputs/ outputs/
+
+# Validate, load sequences into SQLite (exact SeqDB.groovy schema), and split batches
+ips6-postproc load-sequences assets/test.faa sequences.db --validate --split-dir chunks/ --batch-size 1000
+ips6-postproc load-sequences assets/test.fna sequences.db --nucleic --validate
+ips6-postproc load-sequences translated.fasta sequences.db --translated --split-dir chunks/ --batch-size 1000
 ```
 
 ## Measured Benchmarks (InterPro 109.0 `entries.json`)
@@ -127,6 +133,28 @@ Output parity (stock vs `ips6-postproc`, exact same byte sizes across all three 
 - **`out.tsv`**: `16,692,480` B, 3,939/3,939 lines, **byte-for-byte identical**.
 - **`out.json`**: `53,076,814` B, **100/101 sequences identical**; 1 sequence (`sp|P27918|PROP_HUMAN`, len 469) differed on a single `representative` flag tie-break (`G3DSA:2.20.100.10` `Homologous_superfamily` 63-134 vs `PS50092` `Repeat` 77-134, both `representativeInfo: null`).
 - **`out.gff3`**: `699,256` B, **5,339/5,341 lines identical**; only the corresponding 2 `representative=` lines on `sp|P27918|PROP_HUMAN` swapped.
+
+## Tranche 7: `LOAD_SEQUENCES` (`SeqDB.groovy` + `FastaFile.validate`)
+
+Upstream `modules/prepare_sequences/main.nf` implements `LOAD_SEQUENCES`, `LOAD_ORFS`, `SPLIT_FASTA`, and `VALIDATE_FASTA` as Nextflow `exec:` blocks running in-process inside the Nextflow JVM via `groovy-sql-4.0.27.jar` and `sqlite-jdbc-3.49.1.0.jar` (so Nextflow traces report `native_id = -` and `-` for `peak_rss`). In the AntiFam smoke trace (`smoke_antifam_trace_20261225.tsv`), cold `LOAD_SEQUENCES` took 11.5 s realtime (11.6 s duration).
+
+`ips6-postproc load-sequences` stays pure-`std` zero-crate Rust by computing RFC 1321 MD5 digests, validating FASTA alphabets, and batching escaped SQL into the host `sqlite3` CLI inside a single transaction (exact 6-table + 1-index schema: `PROTEIN_SEQUENCE`, `PROTEIN`, `NUCLEOTIDE_SEQUENCE`, `NUCLEOTIDE`, `idx_nucleotide_id`, `PROTEIN_TO_NUCLEOTIDE`).
+
+Isolated Nextflow `26.04.3` parity and trace check on Linux x86_64 (128 CPUs) using `interproscan-6.0.3.0/assets/test.faa` (103 records, 101 unique MD5s, `batch_size = 1000`):
+
+```text
+Process                           Mode               Duration   Realtime   Peak RSS     Notes
+--------------------------------  -----------------  ---------  ---------  -----------  ---------------------------------------
+LOAD_SEQUENCES + SPLIT_FASTA      Stock (JVM exec)   1.27 s     1.21 s     - (in-JVM)   1.2 s + 6 ms realtime (warm)
+LOAD_SEQUENCES_FAST               ips6-postproc      274 ms     16 ms      3.0 MiB*     75.0x faster RT, 4.6x faster duration
+```
+
+`*` Nextflow polled `0` for `peak_rss` because the 16 ms subprocess exited before sampling; standalone `/usr/bin/time` measured `maxrss=3072 KiB` (`3.0 MiB`), `real=0.00 s`.
+
+Parity verification (stock Nextflow vs `ips6-postproc` vs upstream `tests/data/sequences/faa.db` and `input.1.fasta`):
+
+- All 5 SQLite tables match row-for-row: `PROTEIN_SEQUENCE` (101), `PROTEIN` (103), `NUCLEOTIDE_SEQUENCE` (0), `NUCLEOTIDE` (0), `PROTEIN_TO_NUCLEOTIDE` (0).
+- `input.1.fasta` is **byte-for-byte identical** (`71,118` bytes) to both stock Nextflow output and upstream `tests/data/sequences/input.1.fasta`.
 
 ## License
 
