@@ -517,3 +517,81 @@ pub fn write_json(out: &mut String, value: &JsonValue) {
         }
     }
 }
+
+/// Streams a JSON-quoted and escaped string directly to a writer.
+pub fn write_json_string_to<W: std::io::Write>(out: &mut W, s: &str) -> std::io::Result<()> {
+    out.write_all(b"\"")?;
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: &[u8] = match b {
+            b'"' => b"\\\"",
+            b'\\' => b"\\\\",
+            0x08 => b"\\b",
+            0x0C => b"\\f",
+            b'\n' => b"\\n",
+            b'\r' => b"\\r",
+            b'\t' => b"\\t",
+            c if c < 0x20 => {
+                if start < i {
+                    out.write_all(&bytes[start..i])?;
+                }
+                let hex = b"0123456789abcdef";
+                let esc = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    hex[(c >> 4) as usize],
+                    hex[(c & 0x0f) as usize],
+                ];
+                out.write_all(&esc)?;
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        if start < i {
+            out.write_all(&bytes[start..i])?;
+        }
+        out.write_all(esc)?;
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.write_all(&bytes[start..])?;
+    }
+    out.write_all(b"\"")
+}
+
+/// Streams a [`JsonValue`] in compact RFC 8259 form directly to a writer.
+pub fn write_json_to<W: std::io::Write>(out: &mut W, value: &JsonValue) -> std::io::Result<()> {
+    match value {
+        JsonValue::Null => out.write_all(b"null"),
+        JsonValue::Bool(true) => out.write_all(b"true"),
+        JsonValue::Bool(false) => out.write_all(b"false"),
+        JsonValue::Number(raw) => out.write_all(raw.as_bytes()),
+        JsonValue::String(s) => write_json_string_to(out, s),
+        JsonValue::Array(items) => {
+            out.write_all(b"[")?;
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.write_all(b",")?;
+                }
+                write_json_to(out, item)?;
+            }
+            out.write_all(b"]")
+        }
+        JsonValue::Object(entries) => {
+            out.write_all(b"{")?;
+            for (i, (k, v)) in entries.iter().enumerate() {
+                if i > 0 {
+                    out.write_all(b",")?;
+                }
+                write_json_string_to(out, k)?;
+                out.write_all(b":")?;
+                write_json_to(out, v)?;
+            }
+            out.write_all(b"}")
+        }
+    }
+}

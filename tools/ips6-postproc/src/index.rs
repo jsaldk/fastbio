@@ -589,6 +589,195 @@ fn lookup_intern(table: &[String], id: u16, field: &str) -> Result<Option<String
         .ok_or_else(|| format!("corrupt index: {} id {} out of range", field, id))
 }
 
+/// Entry lookup backend supporting a prebuilt `IPS6IDX1` file, an in-memory
+/// fallback parsed from `entries.json`, or no InterPro entries (`interpro_dir == "-"`).
+pub enum EntryIndex {
+    None,
+    File(IndexReader),
+    Memory(HashMap<String, Entry>),
+}
+
+impl EntryIndex {
+    pub fn lookup(&mut self, acc: &str) -> Result<Option<Entry>> {
+        match self {
+            Self::None => Ok(None),
+            Self::File(reader) => reader.lookup(acc),
+            Self::Memory(map) => Ok(map.get(acc).cloned()),
+        }
+    }
+
+    /// Resolves an entry index for `add-xrefs`:
+    /// - If `interpro_dir` is `None`, returns `EntryIndex::None`.
+    /// - If `idx_path` is supplied and exists as a file, opens it as `IPS6IDX1`.
+    /// - Otherwise checks `<interpro_dir>/entries.idx` (when `idx_path` is `None`).
+    /// - If no `.idx` exists, falls back to reading `<interpro_dir>/entries.json` into memory.
+    /// - Returns `EntryIndex::None` if neither file exists when `idx_path` is `None` (matching `ProcessXrefs.groovy`).
+    pub fn open_with_fallback(
+        idx_path: Option<&Path>,
+        interpro_dir: Option<&Path>,
+    ) -> Result<Self> {
+        let Some(ipr_dir) = interpro_dir else {
+            return Ok(Self::None);
+        };
+        if let Some(path) = idx_path {
+            if path.is_file() {
+                return Ok(Self::File(IndexReader::open(path)?));
+            }
+            let entries_json = ipr_dir.join("entries.json");
+            if entries_json.is_file() {
+                return Ok(Self::Memory(load_entries_json(&entries_json)?));
+            }
+            return Err(format!(
+                "entries index '{}' not found and '{}' is absent",
+                path.display(),
+                entries_json.display()
+            ));
+        }
+        let default_idx = ipr_dir.join("entries.idx");
+        if default_idx.is_file() {
+            return Ok(Self::File(IndexReader::open(&default_idx)?));
+        }
+        let entries_json = ipr_dir.join("entries.json");
+        if entries_json.is_file() {
+            return Ok(Self::Memory(load_entries_json(&entries_json)?));
+        }
+        Ok(Self::None)
+    }
+
+    pub fn mode_name(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::File(_) => "idx",
+            Self::Memory(_) => "entries.json",
+        }
+    }
+}
+
+/// Parses an InterPro `entries.json` file directly into memory for fallback lookups
+/// when no prebuilt `entries.idx` is present or writable.
+pub fn load_entries_json(input_path: &Path) -> Result<HashMap<String, Entry>> {
+    let raw = std::fs::read(input_path)
+        .map_err(|e| format!("failed to read {}: {}", input_path.display(), e))?;
+    parse_entries_json(&raw)
+}
+
+pub fn parse_entries_json(raw: &[u8]) -> Result<HashMap<String, Entry>> {
+    let mut cur = Cursor::new(raw);
+    let mut map = HashMap::with_capacity(raw.len() / 200);
+    let mut acc_buf = String::with_capacity(64);
+    let mut key_buf = String::with_capacity(32);
+    let mut val_buf = String::with_capacity(256);
+
+    cur.expect_byte(b'{')?;
+    cur.skip_ws();
+    if !cur.eat_byte(b'}') {
+        loop {
+            cur.parse_string_into(&mut acc_buf)?;
+            cur.expect_byte(b':')?;
+            cur.expect_byte(b'{')?;
+
+            let mut entry = Entry {
+                name: None,
+                description: None,
+                entry_type: None,
+                integrated: None,
+                representative_type: None,
+                representative_index: 0,
+                database: None,
+            };
+
+            cur.skip_ws();
+            if !cur.eat_byte(b'}') {
+                loop {
+                    cur.parse_string_into(&mut key_buf)?;
+                    cur.expect_byte(b':')?;
+                    match key_buf.as_str() {
+                        "name" => {
+                            if cur.parse_opt_string_into(&mut val_buf)? {
+                                entry.name = Some(val_buf.clone());
+                            }
+                        }
+                        "description" => {
+                            if cur.parse_opt_string_into(&mut val_buf)? {
+                                entry.description = Some(val_buf.clone());
+                            }
+                        }
+                        "type" => {
+                            if cur.parse_opt_string_into(&mut val_buf)? {
+                                entry.entry_type = Some(val_buf.clone());
+                            }
+                        }
+                        "integrated" => {
+                            if cur.parse_opt_string_into(&mut val_buf)? {
+                                entry.integrated = Some(val_buf.clone());
+                            }
+                        }
+                        "database" => {
+                            if cur.parse_opt_string_into(&mut val_buf)? {
+                                entry.database = Some(val_buf.clone());
+                            }
+                        }
+                        "representative" => {
+                            cur.skip_ws();
+                            if cur.peek() == Some(b'n') {
+                                cur.parse_null()?;
+                            } else {
+                                cur.expect_byte(b'{')?;
+                                cur.skip_ws();
+                                if !cur.eat_byte(b'}') {
+                                    let mut rkey = String::with_capacity(16);
+                                    loop {
+                                        cur.parse_string_into(&mut rkey)?;
+                                        cur.expect_byte(b':')?;
+                                        match rkey.as_str() {
+                                            "type" => {
+                                                if cur.parse_opt_string_into(&mut val_buf)? {
+                                                    entry.representative_type =
+                                                        Some(val_buf.clone());
+                                                }
+                                            }
+                                            "index" => {
+                                                let idx = cur.parse_u32()?;
+                                                entry.representative_index = u16::try_from(idx)
+                                                    .map_err(|_| {
+                                                        format!(
+                                                            "representative.index {} exceeds u16",
+                                                            idx
+                                                        )
+                                                    })?;
+                                            }
+                                            _ => cur.skip_value()?,
+                                        }
+                                        if cur.eat_byte(b',') {
+                                            continue;
+                                        }
+                                        cur.expect_byte(b'}')?;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        _ => cur.skip_value()?,
+                    }
+                    if cur.eat_byte(b',') {
+                        continue;
+                    }
+                    cur.expect_byte(b'}')?;
+                    break;
+                }
+            }
+
+            map.insert(acc_buf.clone(), entry);
+            if cur.eat_byte(b',') {
+                continue;
+            }
+            cur.expect_byte(b'}')?;
+            break;
+        }
+    }
+    Ok(map)
+}
+
 /// Formats a batch lookup result as a single JSON object.
 pub fn format_lookup_json(results: &[(String, Option<Entry>)]) -> String {
     let mut out = String::with_capacity(results.len() * 180 + 2);

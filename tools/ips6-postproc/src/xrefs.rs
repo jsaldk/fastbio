@@ -254,6 +254,17 @@ pub fn parse_pathways_ipr_json(bytes: &[u8]) -> Result<HashMap<String, Vec<Strin
 }
 
 impl XRefDb {
+    pub fn empty() -> Self {
+        Self {
+            databases: HashMap::new(),
+            go_version: None,
+            go_terms: HashMap::new(),
+            ipr_to_go: HashMap::new(),
+            pathways: HashMap::new(),
+            ipr_to_pathways: HashMap::new(),
+        }
+    }
+
     pub fn load_from_dir(interpro_dir: &Path) -> Result<Self, String> {
         Self::load_selective(interpro_dir, true, true, true)
     }

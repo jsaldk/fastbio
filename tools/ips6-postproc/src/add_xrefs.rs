@@ -1,10 +1,11 @@
 //! End-to-end InterProScan v6 `ADD_XREFS` enrichment matching `ProcessXrefs.groovy`.
 
-use crate::index::{Entry, IndexReader};
-use crate::json::{parse_json, write_json, JsonValue};
+use crate::index::{Entry, EntryIndex};
+use crate::json::{parse_json, write_json_to, JsonValue};
 use crate::xrefs::{map_go_category, map_pathway_database, XRefDb};
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default)]
@@ -16,6 +17,7 @@ pub struct AddXRefsOptions {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AddXRefsStats {
+    pub files: usize,
     pub sequences: usize,
     pub no_match_sequences: usize,
     pub matches: usize,
@@ -24,6 +26,20 @@ pub struct AddXRefsStats {
     pub enriched_entries: usize,
     pub go_xrefs_added: usize,
     pub pathway_xrefs_added: usize,
+}
+
+impl AddXRefsStats {
+    fn add_assign(&mut self, other: Self) {
+        self.files += other.files;
+        self.sequences += other.sequences;
+        self.no_match_sequences += other.no_match_sequences;
+        self.matches += other.matches;
+        self.skipped_interpro_n += other.skipped_interpro_n;
+        self.enriched_signatures += other.enriched_signatures;
+        self.enriched_entries += other.enriched_entries;
+        self.go_xrefs_added += other.go_xrefs_added;
+        self.pathway_xrefs_added += other.pathway_xrefs_added;
+    }
 }
 
 fn go_xref_to_json(name: &str, category: &str, id: &str) -> JsonValue {
@@ -47,7 +63,7 @@ fn pathway_xref_to_json(name: &str, database_name: &str, id: &str) -> JsonValue 
 }
 
 fn lookup_cached(
-    idx: &mut IndexReader,
+    idx: &mut EntryIndex,
     cache: &mut HashMap<String, Option<Entry>>,
     acc: &str,
 ) -> Result<Option<Entry>, String> {
@@ -94,20 +110,22 @@ fn update_panther_data(
             tg.set("subfamilyAccession", JsonValue::opt_string(subfamily_acc));
 
             if let Some(go_csv) = node_data.get(1).and_then(JsonValue::as_str) {
-                let mut new_gos = Vec::new();
-                for go_id in go_csv.split(',') {
-                    if let Some(term) = xrefs.go_terms.get(go_id) {
-                        let category = map_go_category(&term.category_code).map_err(|e| {
-                            format!("PANTHER '{}' GO term '{}': {}", signature_acc, go_id, e)
-                        })?;
-                        new_gos.push(go_xref_to_json(&term.name, category, go_id));
+                if !xrefs.go_terms.is_empty() {
+                    let mut new_gos = Vec::new();
+                    for go_id in go_csv.split(',') {
+                        if let Some(term) = xrefs.go_terms.get(go_id) {
+                            let category = map_go_category(&term.category_code).map_err(|e| {
+                                format!("PANTHER '{}' GO term '{}': {}", signature_acc, go_id, e)
+                            })?;
+                            new_gos.push(go_xref_to_json(&term.name, category, go_id));
+                        }
                     }
-                }
-                added_go = new_gos.len();
-                if let Some(go_arr) = tg.get_mut("goXRefs").and_then(JsonValue::as_array_mut) {
-                    go_arr.extend(new_gos);
-                } else {
-                    tg.set("goXRefs", JsonValue::Array(new_gos));
+                    added_go = new_gos.len();
+                    if let Some(go_arr) = tg.get_mut("goXRefs").and_then(JsonValue::as_array_mut) {
+                        go_arr.extend(new_gos);
+                    } else {
+                        tg.set("goXRefs", JsonValue::Array(new_gos));
+                    }
                 }
             }
 
@@ -132,17 +150,28 @@ fn update_panther_data(
 /// Applies `ProcessXrefs.groovy` enrichment in-place to a parsed matches JSON document.
 pub fn apply_add_xrefs(
     matches: &mut JsonValue,
-    idx: &mut IndexReader,
+    idx: &mut EntryIndex,
     xrefs: &XRefDb,
     opts: &AddXRefsOptions,
+) -> Result<AddXRefsStats, String> {
+    let mut entry_cache = HashMap::new();
+    let mut paint_cache = HashMap::new();
+    apply_add_xrefs_with_caches(matches, idx, xrefs, opts, &mut entry_cache, &mut paint_cache)
+}
+
+fn apply_add_xrefs_with_caches(
+    matches: &mut JsonValue,
+    idx: &mut EntryIndex,
+    xrefs: &XRefDb,
+    opts: &AddXRefsOptions,
+    entry_cache: &mut HashMap<String, Option<Entry>>,
+    paint_cache: &mut HashMap<String, JsonValue>,
 ) -> Result<AddXRefsStats, String> {
     let seq_map = matches
         .as_object_mut()
         .ok_or_else(|| "matches JSON root must be an object".to_string())?;
 
     let mut stats = AddXRefsStats::default();
-    let mut entry_cache: HashMap<String, Option<Entry>> = HashMap::new();
-    let mut paint_cache: HashMap<String, JsonValue> = HashMap::new();
 
     for (_seq_md5, seq_val) in seq_map.iter_mut() {
         stats.sequences += 1;
@@ -184,11 +213,11 @@ pub fn apply_add_xrefs(
                 .map(str::to_string);
 
             let sig_info = match sig_acc.as_deref() {
-                Some(acc) => match lookup_cached(idx, &mut entry_cache, acc)? {
+                Some(acc) => match lookup_cached(idx, entry_cache, acc)? {
                     Some(e) => Some(e),
-                    None => lookup_cached(idx, &mut entry_cache, model_acc)?,
+                    None => lookup_cached(idx, entry_cache, model_acc)?,
                 },
-                None => lookup_cached(idx, &mut entry_cache, model_acc)?,
+                None => lookup_cached(idx, entry_cache, model_acc)?,
             };
 
             let version_is_empty = match cur_version.as_deref() {
@@ -210,12 +239,13 @@ pub fn apply_add_xrefs(
                     slr.set("version", JsonValue::opt_string(db_ver));
                 }
             } else if library.as_deref() == Some("PIRSR") {
-                let pirsr_ver = xrefs.databases.get("PIRSR").map(String::as_str);
-                if let Some(slr) = match_obj
-                    .get_mut("signature")
-                    .and_then(|s| s.get_mut("signatureLibraryRelease"))
-                {
-                    slr.set("version", JsonValue::opt_string(pirsr_ver));
+                if let Some(pirsr_ver) = xrefs.databases.get("PIRSR").map(String::as_str) {
+                    if let Some(slr) = match_obj
+                        .get_mut("signature")
+                        .and_then(|s| s.get_mut("signatureLibraryRelease"))
+                    {
+                        slr.set("version", JsonValue::String(pirsr_ver.to_string()));
+                    }
                 }
             }
 
@@ -226,7 +256,7 @@ pub fn apply_add_xrefs(
                     stats.go_xrefs_added += update_panther_data(
                         match_obj,
                         paint_dir,
-                        &mut paint_cache,
+                        paint_cache,
                         acc,
                         sig_info.as_ref(),
                         xrefs,
@@ -249,7 +279,7 @@ pub fn apply_add_xrefs(
                 match_obj.set("representativeInfo", repr_val);
 
                 let entry_val = if let Some(ipr_acc) = info.integrated.as_deref() {
-                    let entry_info = lookup_cached(idx, &mut entry_cache, ipr_acc)?.ok_or_else(
+                    let entry_info = lookup_cached(idx, entry_cache, ipr_acc)?.ok_or_else(
                         || format!("integrated InterPro entry '{}' not found in index", ipr_acc),
                     )?;
                     stats.enriched_entries += 1;
@@ -338,40 +368,136 @@ pub fn apply_add_xrefs(
     Ok(stats)
 }
 
-/// Runs `add-xrefs` from file paths, writing enriched compact JSON to `output_path`.
-pub fn run_add_xrefs(
-    matches_path: &Path,
-    idx_path: &Path,
-    interpro_dir: &Path,
-    output_path: &Path,
-    opts: &AddXRefsOptions,
-) -> Result<AddXRefsStats, String> {
-    let raw_matches = fs::read(matches_path)
-        .map_err(|e| format!("failed to read {}: {}", matches_path.display(), e))?;
-    let mut matches = parse_json(&raw_matches)?;
-    let mut idx = IndexReader::open(idx_path)?;
-    let need_go_info = opts.add_go_terms || opts.panther_paint_dir.is_some();
-    let xrefs = XRefDb::load_selective(
-        interpro_dir,
-        opts.add_go_terms,
-        opts.add_pathways,
-        need_go_info,
-    )?;
-
-    let stats = apply_add_xrefs(&mut matches, &mut idx, &xrefs, opts)?;
-    let mut out = String::with_capacity(raw_matches.len() + stats.enriched_entries * 256);
-    write_json(&mut out, &matches);
-    out.push('\n');
-
+fn write_json_file(output_path: &Path, value: &JsonValue) -> Result<(), String> {
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create {}: {}", parent.display(), e))?;
         }
     }
-    fs::write(output_path, out.as_bytes())
+    let file = File::create(output_path)
+        .map_err(|e| format!("failed to create {}: {}", output_path.display(), e))?;
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
+    write_json_to(&mut writer, value)
         .map_err(|e| format!("failed to write {}: {}", output_path.display(), e))?;
+    writer
+        .write_all(b"\n")
+        .map_err(|e| format!("failed to write {}: {}", output_path.display(), e))?;
+    writer
+        .flush()
+        .map_err(|e| format!("failed to flush {}: {}", output_path.display(), e))
+}
+
+fn collect_json_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory {}: {}", dir.display(), e))?;
+    for entry in entries {
+        let entry = entry
+            .map_err(|e| format!("failed to read entry in {}: {}", dir.display(), e))?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_json_files_recursive(&path, out)?;
+        } else if path.is_file() {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if name.ends_with(".json") {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Recursively collects all `*.json` files under `input_dir`, sorted deterministically
+/// by path relative to `input_dir`.
+pub fn collect_json_files(input_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    if !input_dir.is_dir() {
+        return Err(format!("input directory '{}' does not exist", input_dir.display()));
+    }
+    let mut files = Vec::new();
+    collect_json_files_recursive(input_dir, &mut files)?;
+    files.sort_by(|a, b| {
+        let ra = a.strip_prefix(input_dir).unwrap_or(a);
+        let rb = b.strip_prefix(input_dir).unwrap_or(b);
+        ra.cmp(rb)
+    });
+    Ok(files)
+}
+
+fn load_resources(
+    idx_path: Option<&Path>,
+    interpro_dir: Option<&Path>,
+    opts: &AddXRefsOptions,
+) -> Result<(EntryIndex, XRefDb), String> {
+    let idx = EntryIndex::open_with_fallback(idx_path, interpro_dir)?;
+    let xrefs = match interpro_dir {
+        None => XRefDb::empty(),
+        Some(dir) => {
+            let need_go_info = opts.add_go_terms || opts.panther_paint_dir.is_some();
+            XRefDb::load_selective(dir, opts.add_go_terms, opts.add_pathways, need_go_info)?
+        }
+    };
+    Ok((idx, xrefs))
+}
+
+/// Runs `add-xrefs` on a single matches file, streaming compact JSON via `BufWriter`.
+pub fn run_add_xrefs(
+    matches_path: &Path,
+    idx_path: Option<&Path>,
+    interpro_dir: Option<&Path>,
+    output_path: &Path,
+    opts: &AddXRefsOptions,
+) -> Result<AddXRefsStats, String> {
+    let raw_matches = fs::read(matches_path)
+        .map_err(|e| format!("failed to read {}: {}", matches_path.display(), e))?;
+    let mut matches = parse_json(&raw_matches)?;
+    let (mut idx, xrefs) = load_resources(idx_path, interpro_dir, opts)?;
+    let mut stats = apply_add_xrefs(&mut matches, &mut idx, &xrefs, opts)?;
+    stats.files = 1;
+    write_json_file(output_path, &matches)?;
     Ok(stats)
+}
+
+/// Nextflow-compatible directory-walk mode matching `bin/add-xrefs.groovy`:
+/// recursively scans `input_dir` for `*.json` files in deterministic relative-path
+/// order and writes enriched outputs to `output_dir/1.json`, `2.json`, ... while
+/// sharing the entry index, xref DB, and lookup/paint caches across all files.
+pub fn run_add_xrefs_dir(
+    input_dir: &Path,
+    idx_path: Option<&Path>,
+    interpro_dir: Option<&Path>,
+    output_dir: &Path,
+    opts: &AddXRefsOptions,
+) -> Result<(AddXRefsStats, &'static str), String> {
+    let input_files = collect_json_files(input_dir)?;
+    fs::create_dir_all(output_dir)
+        .map_err(|e| format!("failed to create {}: {}", output_dir.display(), e))?;
+
+    let (mut idx, xrefs) = load_resources(idx_path, interpro_dir, opts)?;
+    let index_mode = idx.mode_name();
+    let mut entry_cache = HashMap::new();
+    let mut paint_cache = HashMap::new();
+    let mut total = AddXRefsStats::default();
+
+    for (i, in_path) in input_files.iter().enumerate() {
+        let raw_matches = fs::read(in_path)
+            .map_err(|e| format!("failed to read {}: {}", in_path.display(), e))?;
+        let mut matches = parse_json(&raw_matches)?;
+        let mut stats = apply_add_xrefs_with_caches(
+            &mut matches,
+            &mut idx,
+            &xrefs,
+            opts,
+            &mut entry_cache,
+            &mut paint_cache,
+        )?;
+        stats.files = 1;
+        let out_path = output_dir.join(format!("{}.json", i + 1));
+        write_json_file(&out_path, &matches)?;
+        total.add_assign(stats);
+    }
+
+    Ok((total, index_mode))
 }
 
 #[cfg(test)]
@@ -594,7 +720,9 @@ mod tests {
             add_pathways: true,
             panther_paint_dir: Some(paint_dir),
         };
-        let stats = run_add_xrefs(&matches_path, &idx_path, &dir, &out_path, &opts).unwrap();
+        let stats =
+            run_add_xrefs(&matches_path, Some(&idx_path), Some(&dir), &out_path, &opts).unwrap();
+        assert_eq!(stats.files, 1);
         assert_eq!(stats.sequences, 2);
         assert_eq!(stats.no_match_sequences, 1);
         assert_eq!(stats.matches, 5);
@@ -684,12 +812,13 @@ mod tests {
 
         let stats = run_add_xrefs(
             &matches_path,
-            &idx_path,
-            &dir,
+            Some(&idx_path),
+            Some(&dir),
             &out_path,
             &AddXRefsOptions::default(),
         )
         .unwrap();
+        assert_eq!(stats.files, 1);
         assert_eq!(stats.enriched_entries, 1);
         assert_eq!(stats.go_xrefs_added, 0);
         assert_eq!(stats.pathway_xrefs_added, 0);
@@ -706,6 +835,163 @@ mod tests {
             .unwrap();
         assert_eq!(entry.get("goXRefs"), Some(&JsonValue::Array(vec![])));
         assert_eq!(entry.get("pathwayXRefs"), Some(&JsonValue::Array(vec![])));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dir_walk_orders_deterministically_and_auto_falls_back_to_entries_json() {
+        let dir = temp_dir("dirwalk");
+        let ipr_dir = dir.join("ipr");
+        let in_dir = dir.join("inputs");
+        let sub_dir = in_dir.join("nested");
+        let out_dir = dir.join("outputs");
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::create_dir_all(&ipr_dir).unwrap();
+
+        fs::write(ipr_dir.join("databases.json"), br#"{"Pfam":"38.2"}"#).unwrap();
+        fs::write(
+            ipr_dir.join("goterms.json"),
+            br#"{"version":"2026-05-22","terms":{"GO:0001":["transport","P"]}}"#,
+        )
+        .unwrap();
+        fs::write(ipr_dir.join("goterms.ipr.json"), br#"{"IPR000100":["GO:0001"]}"#).unwrap();
+        fs::write(
+            ipr_dir.join("entries.json"),
+            br#"{
+                "PF00001":{"name":"Kinase_dom","description":"Kinase domain","type":"Domain","integrated":"IPR000100","representative":{"type":"domain","index":0},"database":"Pfam"},
+                "IPR000100":{"name":"Kinase_IPR","description":"Kinase InterPro entry","type":"Domain","integrated":null,"representative":{"type":"domain","index":0},"database":"InterPro"}
+            }"#,
+        )
+        .unwrap();
+
+        fs::write(in_dir.join("ignore.txt"), b"not json").unwrap();
+        fs::write(
+            in_dir.join("b.json"),
+            br#"{"seq_b":{"PF00001":{"modelAccession":"PF00001","signature":{"accession":"PF00001","name":null,"description":null,"type":null,"signatureLibraryRelease":{"library":"Pfam","version":null},"entry":null},"locations":[],"included":true,"representativeInfo":null,"source":"Pfam","treegrafter":null,"graphscan":null}}}"#,
+        )
+        .unwrap();
+        fs::write(in_dir.join("a.json"), br#"{"seq_a":{}}"#).unwrap();
+        fs::write(sub_dir.join("c.json"), br#"{"seq_c":{}}"#).unwrap();
+
+        let opts = AddXRefsOptions {
+            add_go_terms: true,
+            add_pathways: false,
+            panther_paint_dir: None,
+        };
+        let (stats, mode) = run_add_xrefs_dir(&in_dir, None, Some(&ipr_dir), &out_dir, &opts).unwrap();
+        assert_eq!(mode, "entries.json");
+        assert_eq!(stats.files, 3);
+        assert_eq!(stats.sequences, 3);
+        assert_eq!(stats.no_match_sequences, 2);
+        assert_eq!(stats.enriched_entries, 1);
+        assert_eq!(stats.go_xrefs_added, 1);
+
+        let o1 = parse_json(&fs::read(out_dir.join("1.json")).unwrap()).unwrap();
+        let o2 = parse_json(&fs::read(out_dir.join("2.json")).unwrap()).unwrap();
+        let o3 = parse_json(&fs::read(out_dir.join("3.json")).unwrap()).unwrap();
+        assert!(o1.get("seq_a").is_some());
+        assert!(o2.get("seq_b").is_some());
+        assert!(o3.get("seq_c").is_some());
+        assert!(!out_dir.join("4.json").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn panther_only_mode_without_interpro_dir_preserves_existing_fields() {
+        let dir = temp_dir("panther_only");
+        let in_dir = dir.join("inputs");
+        let out_dir = dir.join("outputs");
+        let paint_dir = dir.join("paint");
+        fs::create_dir_all(&in_dir).unwrap();
+        fs::create_dir_all(&paint_dir).unwrap();
+        fs::write(
+            paint_dir.join("PTHR10000.json"),
+            br#"{"AN12":["PTHR10000:SF3","GO:0002","PC00001","PTN001"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            in_dir.join("chunk.json"),
+            br#"{
+                "seq_p":{
+                    "PTHR10000":{
+                        "modelAccession":"PTHR10000",
+                        "signature":{
+                            "accession":"PTHR10000",
+                            "name":null,
+                            "description":null,
+                            "type":null,
+                            "signatureLibraryRelease":{"library":"PANTHER","version":"19.0"},
+                            "entry":null
+                        },
+                        "locations":[],
+                        "included":true,
+                        "representativeInfo":null,
+                        "source":"PANTHER",
+                        "treegrafter":{
+                            "ancestralNodeID":"AN12",
+                            "graftPoint":null,
+                            "subfamilyAccession":null,
+                            "subfamilyName":null,
+                            "subfamilyDescription":null,
+                            "proteinClass":null,
+                            "goXRefs":[{"name":"keep","databaseName":"GO","category":"MOLECULAR_FUNCTION","id":"GO:0000001"}]
+                        },
+                        "graphscan":null
+                    },
+                    "PIRSR001":{
+                        "modelAccession":"PIRSR001",
+                        "signature":{
+                            "accession":"PIRSR001",
+                            "name":"PIRSR001",
+                            "description":null,
+                            "type":"Region",
+                            "signatureLibraryRelease":{"library":"PIRSR","version":"keep_ver"},
+                            "entry":null
+                        },
+                        "locations":[],
+                        "included":true,
+                        "representativeInfo":null,
+                        "source":"PIRSR",
+                        "treegrafter":null,
+                        "graphscan":null
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let opts = AddXRefsOptions {
+            add_go_terms: false,
+            add_pathways: false,
+            panther_paint_dir: Some(paint_dir),
+        };
+        let (stats, mode) = run_add_xrefs_dir(&in_dir, None, None, &out_dir, &opts).unwrap();
+        assert_eq!(mode, "none");
+        assert_eq!(stats.files, 1);
+        assert_eq!(stats.enriched_signatures, 0);
+        assert_eq!(stats.go_xrefs_added, 0);
+
+        let out = parse_json(&fs::read(out_dir.join("1.json")).unwrap()).unwrap();
+        let tg = out.get("seq_p").unwrap().get("PTHR10000").unwrap().get("treegrafter").unwrap();
+        assert_eq!(tg.get("subfamilyAccession").and_then(JsonValue::as_str), Some("PTHR10000:SF3"));
+        assert_eq!(tg.get("proteinClass").and_then(JsonValue::as_str), Some("PC00001"));
+        assert_eq!(tg.get("graftPoint").and_then(JsonValue::as_str), Some("PTN001"));
+        assert_eq!(tg.get("goXRefs").unwrap().as_array().unwrap().len(), 1);
+
+        let pirsr_ver = out
+            .get("seq_p")
+            .unwrap()
+            .get("PIRSR001")
+            .unwrap()
+            .get("signature")
+            .unwrap()
+            .get("signatureLibraryRelease")
+            .unwrap()
+            .get("version")
+            .and_then(JsonValue::as_str);
+        assert_eq!(pirsr_ver, Some("keep_ver"));
 
         let _ = fs::remove_dir_all(&dir);
     }
