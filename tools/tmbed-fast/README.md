@@ -29,3 +29,33 @@ python3 tools/tmbed-fast/tmbed_run.py \
 ## Requirements & Notes
 
 Requires `torch`, `tmbed`, `transformers` (for PyTorch fallback), and optionally `catapro-fast` from this repository (`CATAPRO_FAST_BIN`).
+
+## Exact native cache (opt-in)
+
+TMbed, Light Attention and UniZyme can share a complete native embedding request.
+Set `ENZO_PROTT5_EXACT=1`, `ENZO_PROTT5_CACHE_DIR` (local disk with POSIX flock),
+`CATAPRO_FAST_BIN`, `CATAPRO_WEIGHTS_DIR` (containing `prot_t5_xl_u50.t5enc`)
+and `ENZO_PROTT5_EXACT_RUNTIME` (a fixed deployment identifier covering the CUDA
+driver, libraries and numerical settings). Keep binaries and weights immutable
+during a run. Change the runtime identifier whenever those settings change.
+
+Each lookup hashes the encoder executable and weights. The key also includes GPU
+type, precision, token budget and ordered, deduplicated encoder inputs. A change
+in batch composition can affect rounding, so partial overlap gets a fresh forward
+pass. Concurrent misses for one key share a writer. Reads check length, finiteness
+and a digest over the key and tensor bytes. Exact mode requires native CUDA and
+fails on encoder errors. Remove the opt-in flag to restore the usual cache.
+Use a scratch directory with sufficient space and clean it up after all users exit.
+
+For a comparison, set the three binary, weight and runtime variables above. Run
+from the repository root with local paths, replacing the example paths below.
+The harness supplies fresh cache and work directories. It times each full command,
+requires nonempty output, and fails on any changed TSV byte or missing repeat hit.
+Include all records and check coverage against the expected input IDs separately.
+
+```bash
+python tools/tmbed-fast/bench_exact_cache.py --scratch /var/tmp \
+  --command '["tools/tmbed-fast/tmbed_run.py","--fasta","panel.fa","--model-dir","model"]' \
+  --command '["tools/light-attention-fast/localisation_run.py","--fasta","panel.fa","--model-dir","model","--checkpoint","head.pt"]' \
+  --command '["tools/unizyme-fast/unizyme_run.py","--fasta","panel.fa","--unizyme","uz","--structures","structures"]'
+```
