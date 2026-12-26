@@ -24,7 +24,7 @@ struct SeqRow {
     length: usize,
 }
 
-fn sql_quote(s: &str) -> String {
+pub(crate) fn sql_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
     for ch in s.chars() {
@@ -38,7 +38,7 @@ fn sql_quote(s: &str) -> String {
     out
 }
 
-fn run_sqlite_query(db_path: &Path, sql: &str) -> Result<String, String> {
+pub(crate) fn run_sqlite_query(db_path: &Path, sql: &str) -> Result<String, String> {
     let mut child = Command::new("sqlite3")
         .arg("-readonly")
         .arg("-noheader")
