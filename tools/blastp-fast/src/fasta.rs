@@ -5,9 +5,6 @@
 use crate::alphabet::encode_residue;
 use crate::types::Query;
 
-/// kSeqLenThreshold2Guess (blast_input.hpp): shorter sequences are never type-guessed.
-const SEQ_LEN_THRESHOLD_2_GUESS: usize = 25;
-
 /// Result of reading a FASTA stream.
 #[derive(Debug, Default)]
 pub struct ParsedFasta {
@@ -152,50 +149,6 @@ fn parse_data_line(s: &[u8], line_no: usize, seq: &mut Vec<u8>, warnings: &mut V
     }
 }
 
-#[derive(PartialEq, Eq, Debug)]
-enum SeqType {
-    Nucleotide,
-    Protein,
-    Undefined,
-}
-
-/// Port of CFormatGuess::SequenceType with eST_Default strictness (falls through to strict).
-fn guess_sequence_type(s: &[u8]) -> SeqType {
-    let (mut main_nuc, mut ambig, mut bad_nuc, mut aa, mut exotic_aa, mut bad_aa) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
-    for &c in s {
-        let u = c.to_ascii_uppercase();
-        let is_main_nuc = b"ACGNTU".contains(&u) || c == b'-';
-        let is_ambig = b"BDHKMRSVWY".contains(&u);
-        let space_or_digit = is_space(c) || c.is_ascii_digit();
-        if is_main_nuc {
-            main_nuc += 1;
-        } else if is_ambig {
-            ambig += 1;
-        } else if !space_or_digit {
-            bad_nuc += 1;
-        }
-        let is_prot = b"ACDEFGHIKLMNPQRSTVWYBZX".contains(&u) || c == b'-' || c == b'*';
-        if is_prot {
-            aa += 1;
-        } else if c.is_ascii_alphabetic() {
-            exotic_aa += 1;
-        } else if !space_or_digit {
-            bad_aa += 1;
-        }
-    }
-    if bad_nuc + ambig <= main_nuc / 9 || (bad_nuc + ambig <= main_nuc / 3 && bad_nuc <= (main_nuc + ambig) / 19) {
-        return SeqType::Nucleotide;
-    } else if bad_aa + exotic_aa <= aa / 9 {
-        return SeqType::Protein;
-    }
-    if bad_nuc == 0 && ambig <= main_nuc / 3 {
-        return SeqType::Nucleotide;
-    } else if bad_aa == 0 && exotic_aa <= aa / 9 {
-        return SeqType::Protein;
-    }
-    SeqType::Undefined
-}
-
 /// Parse FASTA input the way blastp 2.9.0 reads `-query` / `-subject`. `id_prefix` is the local
 /// id prefix ("Query_" or "Subject_"); sequences without a title get id `<prefix><ordinal>`.
 pub fn parse_fasta(data: &[u8], id_prefix: &str) -> Result<ParsedFasta, String> {
@@ -246,12 +199,6 @@ pub fn parse_fasta(data: &[u8], id_prefix: &str) -> Result<ParsedFasta, String> 
             break;
         }
         ordinal += 1;
-        if raw.len() >= SEQ_LEN_THRESHOLD_2_GUESS {
-            let n = raw.len().min(4096);
-            if guess_sequence_type(&raw[..n]) == SeqType::Nucleotide {
-                return Err("Nucleotide FASTA provided for protein sequence".into());
-            }
-        }
         let id = match title.split(' ').next() {
             Some(t) if !t.is_empty() => t.to_string(),
             _ => format!("{}{}", id_prefix, ordinal),
@@ -297,8 +244,22 @@ mod tests {
     }
 
     #[test]
-    fn nucleotide_rejected_and_headerless() {
-        assert!(parse_fasta(b">x\nACGTACGTACGTACGTACGTACGTACGTAC\n", "Query_").is_err());
+    fn low_complexity_uniref50_proteins_accepted() {
+        let input = b">UniRef50_A0AA85J838\nTTSTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT\n>UniRef50_UPI001A799018\nSTTTTSTTTTSTTTTSTTTTSTTTTSTTTTSTTTTSTTTTST\n>UniRef50_J3M1E4\nGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGH\n>UniRef50_A0A9Q0DGU7\nCGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG\n";
+        let p = parse_fasta(input, "Query_").expect("valid UniRef50 low-complexity proteins must parse");
+        assert_eq!(p.queries.len(), 4);
+        assert_eq!(p.queries[0].id, "UniRef50_A0AA85J838");
+        assert_eq!(p.queries[0].seq.len(), 67);
+        assert_eq!(p.queries[1].seq.len(), 42);
+        assert_eq!(p.queries[2].seq.len(), 98);
+        assert_eq!(p.queries[3].seq.len(), 81);
+    }
+
+    #[test]
+    fn acgt_protein_and_headerless() {
+        let p = parse_fasta(b">x\nACGTACGTACGTACGTACGTACGTACGTAC\n", "Query_").unwrap();
+        assert_eq!(p.queries.len(), 1);
+        assert_eq!(p.queries[0].seq.len(), 30);
         let p = parse_fasta(b"MKVLAAGIV\n", "Query_").unwrap();
         assert_eq!(p.queries[0].id, "Query_1");
         assert!(parse_fasta(b"12345\n", "Query_").is_err());
