@@ -11,30 +11,35 @@ and omit `--trace-dir trace-new` if no traces were captured.
 For a new controlled comparison, point `stock` at a verified upstream
 MMseqs2 18-8cc5c executable. A FastBio install can put its own `mmseqs`
 wrapper on PATH. Use a fresh directory, two plain FASTA files with no
-prebuilt index, and the same explicit seed matrix, spacing and masking on
-both sides. This is a new reference. Retain any historical reference and
-its original settings separately.
+prebuilt index, and the same explicit seed matrix and masking on both
+sides. Stock 18-8cc5c `easy-linsearch` rejects the spacing flag. Verify
+that its new index uses spaced seeds in the verbose log before interpreting
+results. Specify that spacing on FastBio. This is a new unmasked control.
+Keep historical and masked reference outputs and settings separate.
 
 ```sh
 set -eu
 stock=/path/to/upstream/mmseqs
 fast=$(command -v mmseqs-fast)
-set -- --threads 16 --seed-sub-mat blosum62.out --spaced-kmer-mode 0 --mask 0
+set -- --threads 16 --seed-sub-mat blosum62.out --mask 0
 printf '%s\n' "$@" > shared-options.txt
+printf '%s\n' --spaced-kmer-mode 1 --max-seqs 0 --device cpu > fast-options.txt
 sha256sum queries.fa targets.fa "$stock" "$fast" > inputs.sha256
 grep '^>' queries.fa > ordered-query-headers.txt
 "$stock" easy-linsearch queries.fa targets.fa stock.m8 tmp-stock "$@" >stock.log 2>&1
 test -s stock.m8
 sha256sum stock.m8 > reference.sha256
 FASTBIO_LINSEARCH_TRACE="$PWD/trace-new" \
-  "$fast" easy-linsearch queries.fa targets.fa fast.m8 tmp-fast "$@" --device cpu >fast.log 2>&1
+  "$fast" easy-linsearch queries.fa targets.fa fast.m8 tmp-fast "$@" \
+  --spaced-kmer-mode 1 --max-seqs 0 --device cpu >fast.log 2>&1
 sha256sum -c inputs.sha256
 sha256sum -c reference.sha256
 ```
 
 Save both FASTA files or immutable input locations alongside the logs,
-checksums, exact commands, options and outputs. For a spaced-seed control,
-repeat in a separate directory with mode 1 on **both** commands. Compare
+checksums, exact commands, options and outputs. To isolate the candidate
+limit, repeat the FastBio command in a fresh directory with `--max-seqs 300`.
+Treat a rejected option as a failed run. Compare
 all candidates for a given reference against the same saved stock output.
 A matching hit count alone cannot identify the original workload.
 
