@@ -1,7 +1,6 @@
 name: Compare standalone command ports
 on:
-  push:
-    branches: [experiments/blood-commands]
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
