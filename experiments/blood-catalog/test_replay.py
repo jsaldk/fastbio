@@ -24,8 +24,10 @@ class Replay(unittest.TestCase):
         self.assertFalse((self.fixture / "b").exists())
 
     def test_catalog(self):
-        self.assertEqual(len(catalog()), 123)
-        self.assertEqual(sum("GPU" in r["devices"] for r in catalog()), 89)
+        self.assertEqual(len(catalog()), 127)
+        self.assertEqual({r["tool"] for r in catalog() if r["group"] == "Utility"},
+                         {"fastgz", "fastmanifest", "fastbio-audit"})
+        self.assertEqual(sum(r["devices"] == "CPU,GPU" for r in catalog()), 89)
 
     def test_failures(self):
         p = self.tools["blood"]

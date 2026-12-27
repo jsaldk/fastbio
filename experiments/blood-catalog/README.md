@@ -1,10 +1,12 @@
 # Standalone Blood trials across the FastBio catalog
 
-[All 123 tools](catalog.tsv) · [Three-way replay](replay.py) · [Conversion source](fastq/main.blood)
+[All 127 entries](catalog.tsv) · [Three-way replay](replay.py) · [Conversion source](fastq/main.blood)
 
 The two published tables at `262b2dc` contain 123 distinct tools. The build
 script lists 112. The tables also include ufasta and ten Python runners.
-89 tools list both CPU and GPU modes. Each row points to the original tool
+89 tools list both CPU and GPU modes. Four additional entries cover
+fastgz, fastmanifest, fastbio-audit and the opt-in OpenMM consumer.
+The transfer tools in #62 stay separate. Each row points to the original tool
 documentation. A row is an inventory entry, not evidence that a port exists.
 
 ## What runs today
@@ -58,7 +60,7 @@ representative performance are verified.
 
 ## Utility trials
 
-Two additional programs are separate from the catalog count. Both accept
+Two of the four additional entries have scoped command implementations here. Both accept
 immutable UTF-8 paths on Linux x86-64. Keep production binaries for all
 uncovered options, changing trees and other file types.
 
@@ -83,3 +85,16 @@ cd experiments/blood-catalog
 bash build-files.sh
 python3 -B verify_files.py --full
 ```
+
+[Utility timings](files-results.json) · [GitHub runner log](https://github.com/jsaldk/fastbio/actions/runs/52139007094)
+
+On one allowed CPU, all three arms matched the oracle on 12 manifests and
+32 non-ELF asset checks. Blood won 12/12 pairs in each timed fixture.
+
+| Synthetic case | Blood vs stock | Rust port vs stock |
+|---|---:|---:|
+| 522 files, mostly 8 KiB | 2.318× | 0.916× |
+| 7.5 MB asset, one pattern | 2.416× | 0.959× |
+
+The SHA-256 implementations differ. These results include library effects,
+startup and warm filesystem cache. They apply to the two command modes only.

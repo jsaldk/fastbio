@@ -34,8 +34,9 @@ def audit(repo):
     native = set(re.search(r'^ALL_TOOLS=\(([^)]*)\)', all_tools, re.M)[1].split())
     python = {r["tool"] for r in catalog() if r["group"].startswith("Python")}
     # ufasta is documented but outside build_all.sh on this revision.
-    if names != native | python | {"ufasta-fast"}:
-        raise ValueError(sorted(names ^ (native | python | {"ufasta-fast"})))
+    other = {"ufasta-fast", "fastgz", "fastmanifest", "fastbio-audit", "openmm-opt"}
+    if names != native | python | other:
+        raise ValueError(sorted(names ^ (native | python | other)))
     print(json.dumps(dict(total=len(names), in_build_all=len(native), python=len(python), separate=sorted(names-native-python))))
 
 

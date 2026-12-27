@@ -122,3 +122,7 @@ canu-fast	Assembly and RNA-seq	CPU,GPU	tools/canu-fast/README.md
 sga-fast	Assembly and RNA-seq	CPU,GPU	tools/sga-fast/README.md
 kallisto-fast	Assembly and RNA-seq	CPU	tools/kallisto-fast/README.md
 cuffdiff-fast	Assembly and RNA-seq	CPU,GPU	tools/cuffdiff-fast/README.md
+fastgz	Utility	CPU	tools/fastgz/README.md
+fastmanifest	Utility	CPU	tools/fastmanifest/README.md
+fastbio-audit	Utility	CPU	tools/fastbio-audit/README.md
+openmm-opt	Opt-in	GPU	tools/openmm-opt/README.md
