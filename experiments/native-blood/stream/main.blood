@@ -54,8 +54,17 @@ priv fn numbers(length: u64, start: u64, end: u64, mut out: std.bytes.Bytes) {
 priv fn format_batch(rows: [Row], header: bool, fd: std.os.Fd, base: u64,
                      data: [u8], mut out: std.bytes.Bytes)
     needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if rows.len() == 0 { return }
     if !header {
-        if out.len() + rows.len() * 63 > OUTPUT { flush(mut out)? }
+        let end = rows[rows.len() - 1].end
+        let bound: u64 = 63
+        // All three fields are bounded by the last end.
+        if end < 100000000 {
+            bound = 27
+        } else if end < 10000000000 {
+            bound = 33
+        }
+        if out.len() + rows.len() * bound > OUTPUT { flush(mut out)? }
         for r in rows { numbers(r.length, r.start, r.end, mut out) }
         return
     }
@@ -147,8 +156,11 @@ priv fn index_file(fd: std.os.Fd, header: bool)
             start = 0
             length = 0
         }
-        format_batch(rows.view_of(), header, fd, base, data, mut out)?
-        rows.clear()
+        // Numeric rows own their fields. Only names borrow this block.
+        if header && rows.len() > 0 {
+            format_batch(rows.view_of(), header, fd, base, data, mut out)?
+            rows.clear()
+        }
         bol = data[n - 1] == '\n'
         base += n
     }

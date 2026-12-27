@@ -144,6 +144,53 @@ _start:
     # Count LF in 64-byte spans and stop only on LF followed by '>'.
     # The synthetic LF+marker at the end forces a stop even for long lines.
     sub rbp, r14
+.ifdef LONG128
+    # Look at 128 body bytes and one byte of lookahead within the window.
+    # A span without LF cannot close the record. For wrapped bodies, count
+    # four LF masks together unless a possible next header needs resolving.
+    # Keep rbp biased by -cursor until the original .Lhit path unbiases it.
+.p2align 5
+.Lbulk:
+    lea rax, [r14+128]
+    cmp rax, r13
+    jae .Lspan
+    vpcmpeqb ymm0, ymm7, [r14]
+    vpcmpeqb ymm1, ymm7, [r14+32]
+    vpcmpeqb ymm2, ymm7, [r14+64]
+    vpcmpeqb ymm3, ymm7, [r14+96]
+    vpor ymm4, ymm0, ymm1
+    vpor ymm5, ymm2, ymm3
+    vpor ymm4, ymm4, ymm5
+    vpmovmskb eax, ymm4
+    test eax, eax
+    jz .Ladvance128
+    vpcmpeqb ymm11, ymm6, [r14+1]
+    vpcmpeqb ymm12, ymm6, [r14+33]
+    vpcmpeqb ymm13, ymm6, [r14+65]
+    vpcmpeqb ymm14, ymm6, [r14+97]
+    vpor ymm11, ymm11, ymm12
+    vpor ymm13, ymm13, ymm14
+    vpor ymm11, ymm11, ymm13
+    # Equal lane numbers in different vectors may give false positives.
+    # Recheck both halves in order on the original 64-byte path.
+    vptest ymm11, ymm4
+    jnz .Lspan
+    vpmovmskb eax, ymm0
+    vpmovmskb edx, ymm1
+    vpmovmskb ecx, ymm2
+    vpmovmskb edi, ymm3
+    popcnt eax, eax
+    popcnt edx, edx
+    popcnt ecx, ecx
+    popcnt edi, edi
+    add eax, edx
+    add ecx, edi
+    add eax, ecx
+    sub rbp, rax
+.Ladvance128:
+    add r14, 128
+    jmp .Lbulk
+.endif
 .p2align 5
 .Lspan:
     vpcmpeqb ymm0, ymm7, [r14]
@@ -154,7 +201,11 @@ _start:
     jnz .Lbreaks
 .Lnext:
     add r14, 64
+.ifdef LONG128
+    jmp .Lbulk
+.else
     jmp .Lspan
+.endif
 .Lbreaks:
     vpcmpeqb ymm2, ymm6, [r14+1]
     vpcmpeqb ymm3, ymm6, [r14+33]

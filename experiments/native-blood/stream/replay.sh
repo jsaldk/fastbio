@@ -62,6 +62,12 @@ if [[ $mode == asm ]]; then
     ld -z noexecstack -o "$bin/split37" "$tmp/split37.o" "$tmp/decimal.o"
     as --64 --defsym WINDOW=1 --defsym BLOCK=524288 "$here/stream.S" -o "$tmp/window.o"
     ld -z noexecstack -o "$bin/window" "$tmp/window.o" "$tmp/decimal.o"
+    if [[ " $* " == *" --long128 "* ]]; then
+        as --64 --defsym WINDOW=1 --defsym BLOCK=524288 --defsym LONG128=1 \
+            "$here/stream.S" -o "$tmp/long128.o"
+        ld -z noexecstack -o "$bin/long128" "$tmp/long128.o" "$tmp/decimal.o"
+        python3 -B "$here/fuzz.py" "$bin/long128"
+    fi
     if [[ ${1:-} != --all ]]; then
         python3 -B "$here/qualify.py" "$bin" "$dst" "$@"
         exit 0
@@ -70,6 +76,14 @@ fi
 export BLOOD_TOOLCHAIN=local BLOOD_CPU=x86-64-v3
 export BLOOD_CLANG=${BLOOD_CLANG:-clang-18}
 blood --version
+if [[ $mode == asm && " $* " == *" --long128 "* ]]; then
+    # Retain the pre-batching Blood executable as an independent control.
+    git -C "$top" archive 314709ed76ca773d2fc84fd76f19c291d8a80aa4 \
+        experiments/native-blood/stream/{main,package}.blood | tar -xf - -C "$tmp"
+    (cd "$tmp/experiments/native-blood/stream"
+     export HOME="$tmp" XDG_CACHE_HOME="$tmp/.cache"
+     blood build --release -o "$bin/stream73")
+fi
 for name in sizes bounded stream; do
     mkdir "$tmp/$name-src"
     cp "$here/../$name/"*.blood "$tmp/$name-src/"
@@ -79,6 +93,9 @@ for name in sizes bounded stream; do
      blood build --release -o "$bin/$name")
 done
 if [[ $mode == asm ]]; then
+    if [[ " $* " == *" --long128 "* ]]; then
+        python3 -B "$here/compare.py" "$bin" "$tmp/check.json" --check-only
+    fi
     python3 -B "$here/qualify.py" "$bin" "$dst" "$@"
 else
     python3 -B "$here/compare.py" "$bin" "$dst" "$@"
