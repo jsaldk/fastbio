@@ -13,12 +13,18 @@ jobs:
       matrix:
         include:
           - tool: trimmomatic
+            extra_url: https://raw.githubusercontent.com/ctglab/isoworm/bc7ec483ba62cf36dbb2a943517b01e4d2fca4a7/results/polyA/fastq/SRR14510134/SRR14510134_fastq_1_clean.fq
+            extra_digest: 5e498448a002f539149523d2ce2e5342ec031a48829d0c713924d782aa1fa5f3
             url: https://raw.githubusercontent.com/Infinidat/slimfastq/c6ed6697e61cd63da37bfcabc90d53bd054e080c/samples/tstc.fq
             digest: 9f777dd559215c758c5fb83e60be788cabd21543afdd0d91fe5a5e64814680a9
           - tool: gffread
+            extra_url: https://raw.githubusercontent.com/gpertea/gffread/05462cdb2bb6025f72a8d93c4797b24155962340/examples/transcripts.gtf
+            extra_digest: 2841ea807acd8734ac75df8833bb878138b7ab8000bc7e96e46db48af9deb1de
             url: https://raw.githubusercontent.com/openvax/gtfparse/ee9fb532937cbe0abd85780da286756373d08135/tests/data/B16.stringtie.head.gtf
             digest: 65cd4a377bc73681d302cc7aaa1b8356ff1dd0dfa22462e8b535fac809c47fc0
           - tool: mummer
+            extra_url: https://raw.githubusercontent.com/DangJem/ggchord/672488d47059da1bb9997193b58a3c39f7e3aac9/examples/genome-alignments/arabidopsis-first-pair.delta
+            extra_digest: a515610227107e93a6c0f39f3a4765de1d08f2cabfc709c319dcf3a5283ed227
             url: https://raw.githubusercontent.com/mschatz/galaxy-tools/0712d559e067748017e1d3b90e8e80e15c901975/tools/assemblytics/test-data/sample.delta
             digest: 11761da21fe71a269d99dc483ff56a0488a95cf5ee501a0b4cd86dd2a09c2d48
     env:
@@ -51,4 +57,6 @@ jobs:
           lscpu | grep 'Model name'
           curl -fsSL "${{ matrix.url }}" -o "$RUNNER_TEMP/input"
           echo "${{ matrix.digest }}  $RUNNER_TEMP/input" | sha256sum -c -
-          python3 experiments/blood-records/compare.py "${{ matrix.tool }}" "$RUNNER_TEMP/input"
+          curl -fsSL "${{ matrix.extra_url }}" -o "$RUNNER_TEMP/extra"
+          echo "${{ matrix.extra_digest }}  $RUNNER_TEMP/extra" | sha256sum -c -
+          python3 experiments/blood-records/compare.py "${{ matrix.tool }}" "$RUNNER_TEMP/input" --extra "$RUNNER_TEMP/extra"

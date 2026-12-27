@@ -41,12 +41,16 @@ def build(name, work):
     return digest((work / "original/Cargo.lock").read_bytes())
 
 
-def compare(work, name, source, repeat):
+def compare(work, name, source, repeat, alternate=False):
     data = source.read_bytes()
     if not data:
         raise ValueError("empty input")
     (work / "input").write_bytes(data)
     command, outputs = CASES[name]
+    if alternate:
+        command = {"trimmomatic": command.replace("MINLEN:1", "MINLEN:90"),
+                   "mummer": "delta-filter -l 3000 -i 96 input",
+                   "gffread": command}[name]
     def invoke(variant):
         for file in outputs:
             (work / file).unlink(missing_ok=True)
@@ -84,6 +88,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("name", choices=CASES)
     parser.add_argument("input", type=Path)
+    parser.add_argument("--extra", type=Path, help="second input with alternate filter settings")
     parser.add_argument("--repeat", type=int, default=3, help="cycles of all six orders")
     args = parser.parse_args()
     if args.repeat < 1:
@@ -93,3 +98,6 @@ if __name__ == "__main__":
         lock = build(args.name, work)
         os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
         print("RECORD", json.dumps(dict(lock=lock, **compare(work, args.name, args.input, args.repeat))))
+        if args.extra:
+            other = compare(work, args.name, args.extra, args.repeat, alternate=True)
+            print("RECORD", json.dumps(dict(lock=lock, **other)))
