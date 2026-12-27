@@ -35,6 +35,15 @@ def build(work):
             start = raw.index("pub fn collect_candidates_into(")
             end = raw.index("#[inline]\npub fn select_best_from_scored", start)
             src.write_text(raw[:start] + (HERE / "backport.rs").read_text() + "\n" + raw[end:])
+            main = crate / "src/main.rs"
+            raw = main.read_text()
+            marker = "            let mut sam_buf = Vec::with_capacity(512 << 10);"
+            if raw.count(marker) != 1:
+                raise RuntimeError("single CPU entry point changed")
+            raw = raw.replace(marker, "            let mut cache = align::Cache::new();\n" + marker)
+            start = raw.index("align_encoded_cpu(", raw.index(marker))
+            end = raw.index(";", start)
+            main.write_text(raw[:start] + "cache.get(rec.seq, || " + raw[start:end] + ")" + raw[end:])
         sp.run(["cargo", "build", "--release"], cwd=crate,
                env=dict(os.environ, CARGO_TARGET_DIR=str(work / "target")), check=True)
         shutil.copy2(work / "target/release/snap-fast", work / v)
@@ -66,7 +75,7 @@ def trial(work, reads, name, repeat=3):
         for label, x, y in zip(("sam", "stdout", "stderr"), expected[2:] + expected[:2],
                                result[2:] + result[:2], strict=True):
             if x != y:
-                mismatch = [(i, a.split(b"\t")[:6] + [a.split(b"\t")[-1]], b.split(b"\t")[:6] + [b.split(b"\t")[-1]]) for i, (a, b) in enumerate(
+                mismatch = [i for i, (a, b) in enumerate(
                     itertools.zip_longest(x.splitlines(), y.splitlines(), fillvalue=b"")) if a != b]
                 raise ValueError(f"{name} {v} {label}: {len(mismatch)} differences {mismatch[:3]!r}")
         return ns
@@ -79,6 +88,15 @@ def trial(work, reads, name, repeat=3):
             raise ValueError("orientation check did not exercise reverse output")
         print(f"Untimed {name}: {reverse} reverse rows verified")
         return
+    # Also verify #65's unmodified CLI and record each implementation's
+    # actual SIMD diagnostic. No header or payload filtering is allowed.
+    cmd = cmd.removesuffix(" --simd scalar")
+    automatic = {v: run(v)[1] for v in PROGRAMS}
+    if len({(stdout, sam) for stdout, _, sam in automatic.values()}) != 1:
+        raise ValueError(f"{name}: default-dispatch output mismatch")
+    auto = dict(command=cmd, sam_sha256=digest(automatic["stock"][2]),
+                stderr={v: result[1].decode() for v, result in automatic.items()})
+    cmd += " --simd scalar"
     trials = [{v: check(v) for v in order} for _ in range(repeat)
               for order in itertools.permutations(PROGRAMS)]
     ms = {v: statistics.median(row[v] for row in trials) / 1e6 for v in PROGRAMS}
@@ -88,7 +106,7 @@ def trial(work, reads, name, repeat=3):
                 with_indels=sum(b"D" in r[5] or b"I" in r[5] for r in mapped),
                 input_sha256=digest(reads), index_sha256=digest((work / "idx/snap_fast.idx").read_bytes()),
                 sam_bytes=len(expected[2]), sam_sha256=digest(expected[2]), stderr=expected[1].decode(),
-                median_ms=ms, speedup={v: ms["stock"] / ms[v] for v in PROGRAMS}, samples_ns=trials)
+                automatic_untimed=auto, median_ms=ms, speedup={v: ms["stock"] / ms[v] for v in PROGRAMS}, samples_ns=trials)
     print("RECORD", json.dumps(info), flush=True)
 
 

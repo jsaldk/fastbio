@@ -61,3 +61,24 @@ pub fn collect_candidates_into(
         if out.len() == 128 { break; }
     }
 }
+
+// Bounded to this single CPU stream. Verify every byte on collisions. The
+// SAM writer always receives the current name, sequence and quality fields.
+pub struct Cache(Vec<Option<(Vec<u8>, AlignResult)>>);
+
+impl Cache {
+    pub fn new() -> Self {
+        Self(vec![None; 512])
+    }
+
+    pub fn get(&mut self, seq: &[u8], score: impl FnOnce() -> AlignResult) -> AlignResult {
+        let hash = seq.iter().fold(0usize, |h, &b| h.wrapping_mul(131).wrapping_add(b as usize));
+        let slot = &mut self.0[hash & 511];
+        if let Some((key, result)) = slot.as_ref() {
+            if key.as_slice() == seq { return result.clone(); }
+        }
+        let result = score();
+        *slot = Some((seq.to_vec(), result.clone()));
+        result
+    }
+}
