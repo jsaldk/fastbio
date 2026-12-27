@@ -5,7 +5,13 @@
 
 use crate::fsdb::StructDb;
 use crate::matrix::{SubMatrix, ALPH};
-use crate::util::{detect_isa, effective_threads, par_for, par_map, Isa, SendPtr};
+#[cfg(feature = "asm-3di")]
+mod asm_3di;
+#[cfg(feature = "asm-3di")]
+use self::asm_3di::diagonal as diag_ungapped_score;
+#[cfg(not(feature = "asm-3di"))]
+use self::diag_reference as diag_ungapped_score;
+use crate::util::{effective_threads, par_for, par_map, Isa, SendPtr};
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicU32, Ordering as AOrd};
 use std::sync::Mutex;
@@ -205,7 +211,12 @@ impl<'a> UngappedScorer<'a> {
 
 pub fn ungapped_prefilter_cpu(q: &StructDb, t: &StructDb, p: &PrefParams) -> Vec<Vec<PrefHit>> {
     let m = SubMatrix::mat3di(2.0);
-    let isa = detect_isa();
+    #[cfg(not(feature = "asm-3di"))]
+    let isa = crate::util::detect_isa();
+    #[cfg(feature = "asm-3di")]
+    if crate::util::prof_enabled() {
+        eprintln!("[PROF]   CPU 3Di ungapped backend: asm-avx2");
+    }
     let nq = q.n();
     let nt = t.n();
     let threads = effective_threads(p.threads);
@@ -222,7 +233,10 @@ pub fn ungapped_prefilter_cpu(q: &StructDb, t: &StructDb, p: &PrefParams) -> Vec
         let b = task % nblocks;
         let qss = q.ss(qi);
         let prof = UngappedProfile::new(qss, &m, p.comp_bias_corr, p.comp_bias_corr_scale);
+        #[cfg(not(feature = "asm-3di"))]
         let mut sc = UngappedScorer::new(&prof, isa);
+        #[cfg(feature = "asm-3di")]
+        let mut sc = asm_3di::Scorer::new(&prof);
         let ql = qss.len() as f32;
         let mut hits = Vec::new();
         let tend = ((b + 1) * bsize).min(nt);
@@ -671,8 +685,9 @@ fn target_kmers(seq: &[u8], raw: &[u8], pat: &[usize], span: usize, out: &mut Ve
     out.dedup_by_key(|e| e.0);
 }
 
+#[cfg(any(not(feature = "asm-3di"), test))]
 #[inline]
-fn diag_ungapped_score(prof: &[i8], qlen: usize, t: &[u8], diag: i32) -> i32 {
+fn diag_reference(prof: &[i8], qlen: usize, t: &[u8], diag: i32) -> i32 {
     let tlen = t.len() as i32;
     let (qs, ts, len) = if diag >= 0 {
         let qs = diag as usize;
@@ -871,6 +886,10 @@ fn build_kmer_index(t: &StructDb, pat: &[usize], span: usize, tsize: usize, thre
 }
 
 pub fn kmer_prefilter_cpu(q: &StructDb, t: &StructDb, p: &PrefParams) -> Vec<Vec<PrefHit>> {
+    #[cfg(feature = "asm-3di")]
+    if crate::util::prof_enabled() && p.diag_score {
+        eprintln!("[PROF]   CPU 3Di diagonal backend: asm-x86_64");
+    }
     let nq = q.n();
     let nt = t.n();
     if nq == 0 || nt == 0 {
