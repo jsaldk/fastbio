@@ -1,5 +1,12 @@
 name: Native Blood comparison
 on:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: Which comparisons to run
+        type: choice
+        default: all
+        options: [all, standalone]
   push:
     branches: [bench/native-blood-ten]
     paths: ['experiments/native-blood/**/*.blood', 'experiments/native-blood/*.py', 'experiments/native-blood/*.rs', 'experiments/native-blood/top10.json', '.github/workflows/native-blood.yml']
@@ -12,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tool: [bowtie2, blastmask, trimmomatic, windowmasker, gffread, ufasta, sga, mummer, kaiju, snap, standalone]
+        tool: ${{ fromJSON(inputs.scope == 'all' && '["bowtie2","blastmask","trimmomatic","windowmasker","gffread","ufasta","sga","mummer","kaiju","snap","standalone"]' || '["standalone"]') }}
     env:
       BLOOD_TOOLCHAIN: local
       BLOOD_CLANG: clang-18
@@ -49,6 +56,7 @@ jobs:
           blood --version
           rustc --version
           lscpu | grep 'Model name'
+          python3 -B experiments/native-blood/test_runner.py
           python3 experiments/native-blood/batch.py
       - name: Check out the optional Rust control for sizes
         if: matrix.tool == 'standalone'
