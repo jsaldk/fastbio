@@ -1,0 +1,10 @@
+Package {
+    name: "transfer"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["open", "close", "statx", "renameat2", "linkat", "unlink", "fsync",
+                  "fchmod", "futimens", "flistxattr", "pread", "pwrite", "copy_file_range",
+                  "SHA256", "memcmp"]
+        linux: Link { libs: ["crypto"] }
+    }
+}
