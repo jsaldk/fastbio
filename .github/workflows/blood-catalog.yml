@@ -23,6 +23,8 @@ jobs:
             /README.md
             /install.sh
             /experiments/blood-catalog/
+            /tools/catapro-fast/csrc/catapro_cuda.cu
+            /tools/squidly-fast/csrc/esm2_cuda.cu
       - name: Audit the inventory and test exact comparison
         run: |
           python3 -B experiments/blood-catalog/verify.py --audit .
