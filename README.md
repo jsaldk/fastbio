@@ -3,7 +3,11 @@
 > **All credit belongs to the original authors 🙏**
 > `fastbio` is provided purely for **convenience and runtime speed**. Every algorithm, model architecture, trained checkpoint, database, and scientific breakthrough accelerated here was created by the amazing original authors and research groups credited below — **thank you** for building and sharing these open-science tools with the community! Please cite the original papers and follow each upstream project's license whenever you use these tools.
 
-**AI-accelerated native Rust, C, and CUDA rewrites of widely used bioinformatics and protein ML tools** — inspired by [**colabfold-cuda**](https://github.com/sokrypton/colabfold-cuda) by [Sergey Ovchinnikov](https://github.com/sokrypton), which sparked this effort by showing how far standalone, zero-bloat native ports can push scientific bioinformatics software.
+**FastBio accelerates bioinformatics and protein ML tools on CPUs and GPUs.** The project was inspired by [colabfold-cuda](https://github.com/sokrypton/colabfold-cuda) by [Sergey Ovchinnikov](https://github.com/sokrypton).
+
+**Handwritten assembly and CUDA** are the focus of our low-level optimization work. The [standalone CPU experiments](experiments/blood-catalog) implement selected commands entirely in x86-64 assembly, from Linux file I/O to the last output byte. The released tools still use Rust, C, SIMD and Python. Of the 71 featured tools, 60 have GPU results. CUDA kernels such as [CataPro attention](tools/catapro-fast/csrc/catapro_cuda.cu) already use Tensor Cores through WMMA.
+
+We compare each experimental command with the released FastBio binary, pure Blood and a Rust backport on the same input. A speedup counts only when the exit status, output streams and files match byte for byte. The benchmarks below describe the published tools.
 
 ## Speedups
 
