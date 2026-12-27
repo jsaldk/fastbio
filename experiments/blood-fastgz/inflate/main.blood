@@ -1,0 +1,88 @@
+/// Single-worker read-only gzip / BGZF file experiment on Linux x86-64.
+namespace unpack
+
+priv extern service Codec {
+    fn alloc() -> u64 = "libdeflate_alloc_decompressor"
+    fn release(handle: u64) = "libdeflate_free_decompressor"
+    fn inflate(handle: u64, src: [u8], mut dst: [u8], @ptr mut used: [u64], @ptr mut size: [u64]) -> i32 = "libdeflate_deflate_decompress_ex"
+    fn crc(seed: u32, data: [u8]) -> u32 = "libdeflate_crc32"
+}
+
+@derive(Copy)
+priv struct Bad {}
+
+priv fn start(src: [u8]) -> u64 fails { Bad } {
+    if src.len() < 18 || src[0] != 31 || src[1] != 139 || src[2] != 8 || src[3] >= 32 { fail Bad {} }
+    let flags = src[3]
+    let pos: u64 = 10
+    if (flags & 4) != 0 {
+        pos = 12 + src[10].to_u64() + 256 * src[11].to_u64()
+    }
+    let mask: u8 = 8
+    while mask <= 16 {
+        if (flags & mask) != 0 {
+            if pos >= src.len() { fail Bad {} }
+            pos = std.bytes.find_byte(src, pos, src.len(), 0) + 1
+        }
+        mask *= 2
+    }
+    // Match fastgz's serial reader, which skips FHCRC.
+    if (flags & 2) != 0 { pos += 2 }
+    if pos + 8 >= src.len() { fail Bad {} }
+    pos
+}
+
+priv fn word(src: [u8]) -> u32 {
+    src[0].to_u32() | (src[1].to_u32() << 8) | (src[2].to_u32() << 16) | (src[3].to_u32() << 24)
+}
+
+priv fn run(data: [u8], test_only: bool) needs { Codec, std.sys.Stdio } fails { Bad, std.sys.IoError } {
+    if data.len() == 0 { fail Bad {} }
+    let state = Codec.alloc()
+    if state == 0 { fail Bad {} }
+    defer Codec.release(state)
+    let out = Vec.filled<u8>(1048576, 0)
+    let used = Vec.filled<u64>(1, 0)
+    let size = Vec.filled<u64>(1, 0)
+    let pos: u64 = 0
+    while pos < data.len() {
+        pos += start(data[pos..])?
+        loop {
+            let code = Codec.inflate(state, data[pos..], mut out, mut used, mut size)
+            if code == 0 { break }
+            // LIBDEFLATE_INSUFFICIENT_SPACE. Never size allocations from ISIZE.
+            if code != 3 || out.len() >= 67108864 { fail Bad {} }
+            out = Vec.filled<u8>(out.len() * 2, 0)
+        }
+        if used[0] == 0 || used[0] > data.len() - pos - 8 || size[0] > out.len() { fail Bad {} }
+        pos += used[0]
+        if word(data[pos + 4..]) != size[0].to_u32() ||
+           word(data[pos..]) != Codec.crc(0, out[0..size[0]]) { fail Bad {} }
+        pos += 8
+        if !test_only { std.sys.Stdio.write_out(out[0..size[0]])? }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError } {
+    let a = std.os.args()
+    if a.len() != 4 || (a[0] != "-dc" && a[0] != "-t") || a[1] != "-p" || a[2] != "1" || a[3] == "-" { return 2 }
+    let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(a[3]))?
+    let status: u8 = provide { Codec } {
+        try {
+            run(file.view_of(), a[0] == "-t")?
+            0
+        } catch { Bad {} => { std.sys.Stdio.eprintln("invalid gzip stream or member exceeds 64 MiB")
+                1 }, e => { std.sys.Stdio.eprintln("output failed: $e")
+                1 } }
+    }
+    std.ReadMap.close(move file)?
+    status
+}
+
+test "little endian" {
+    assert word(b"0123") == 0x33323130
+}
+
+test "name and comment" {
+    assert start(b"\x1f\x8b\x08\x18......name\x00comment\x00..........")? == 23
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "unpack"
+    entry: "unpack.main"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["libdeflate_alloc_decompressor", "libdeflate_free_decompressor",
+                  "libdeflate_deflate_decompress_ex", "libdeflate_crc32"]
+        linux: Link { libs: ["deflate"] }
+    }
+}
