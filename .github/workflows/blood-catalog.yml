@@ -65,6 +65,8 @@ jobs:
       - name: Replay pinned real input against published v3.5.19
         working-directory: experiments/blood-catalog
         run: |
+          lscpu | grep "Model name"
+          rustc --version
           root="$PWD"
           cd "$RUNNER_TEMP"
           mkdir -p corpus

@@ -1,6 +1,6 @@
 # Standalone Blood trials for featured FastBio tools
 
-[71 featured tools](catalog.tsv) · [Three-way replay](replay.py) · [Conversion source](fastq/main.blood)
+[71 featured tools](catalog.tsv) · [Paired replay](replay.py) · [Conversion source](fastq/main.blood)
 
 Only the main [Speedups table](../../README.md#speedups) is in scope.
 It contains 61 native tools listed by `bash install.sh --list` and ten
@@ -36,6 +36,58 @@ tests per mode. The last line requires installed seqtk-fast and seqkit-fast.
 It compares 12 pairs per seed on one allowed CPU and checks every output
 against an independent oracle. It includes process startup and stdout.
 Passing the generated oracle alone does not establish a speedup.
+
+## Standalone assembly and Rust backport
+
+The [x86-64 source](fastq/convert.S) owns the Linux entry point, argument
+parsing, input mapping, SSE2 line scan, record checks and stdout writes.
+It has no compiler-generated code, libc or shared conversion routine.
+The [Rust backport](fastq/port.rs) follows the Blood parser. Both share
+the same two command profiles and limits as the Blood implementation.
+Use immutable regular files only. Output is staged before the first write.
+The assembly binary reserves virtual space equal to the input length.
+These implementations do not cover the rest of either CLI.
+
+Build in the experiment directory on Linux x86-64 with GNU binutils,
+Rust, Blood 0.0.24 and Python 3.11+. Set D to a private scratch directory.
+
+```bash
+set -eu
+(cd fastq && blood build -o "$D/convert")
+rustc --edition 2021 -O -C lto=fat -C codegen-units=1 fastq/port.rs -o "$D/convert-rust"
+as --64 fastq/convert.S -o "$D/convert.o"
+ld -z noexecstack -o "$D/convert-asm" "$D/convert.o"
+python3 -B replay.py --tool seqtk-fast --stock "$STOCK" --blood "$D/convert" \
+    --backport "$D/convert-rust" --asm "$D/convert-asm" --fixture "$FIXTURE" -- seq -A in.fq
+```
+
+For seqkit-fast use the matching stock binary and `fq2fa in.fq`. A four-way
+run shuffles all 24 orders twice. The stock reference, warmup and every
+timed call must agree. The [workflow](../../.github/workflows/blood-catalog.yml)
+pins the release assets and the real data fixture by SHA-256.
+`four.py` runs the two profiles independently. Limit claims to the tested
+input and command flags. Boundary tests are excluded from timings.
+
+### First real input
+
+[Raw trials](four-results.json) · [GitHub runner log](https://github.com/jsaldk/fastbio/actions/runs/52151797445) · [Input](https://github.com/ctglab/isoworm/blob/bc7ec483ba62cf36dbb2a943517b01e4d2fca4a7/results/polyA/fastq/SRR14510134/SRR14510134_fastq_1_clean.fq)
+
+Published FastBio v3.5.19, 846 records, 188,685 bytes, one allowed CPU.
+Both profiles passed all 48 timed rounds including all 24 launch orders
+twice. Stdout, stderr, status and resulting file tree matched in every
+invocation. The two profiles share one converter per candidate language.
+Paired median ratios above one favor the candidate.
+
+| Command | Pure Blood | Rust port | ASM |
+|---|---:|---:|---:|
+| seqtk-fast seq -A | 1.375× | 1.199× | 3.172× |
+| seqkit-fast fq2fa | 1.718× | 1.484× | 3.869× |
+
+The fastest runs took about 0.29 ms. Startup contributes materially to
+these measurements. All four peak RSS readings were 20,260 KiB, consistent
+with the Python launcher's high-water mark. No memory win is established.
+Do not extrapolate to sustained throughput, compression, wrapped input,
+other flags, or the complete applications.
 
 ## Check another implementation
 
@@ -76,7 +128,8 @@ The private plan is a JSON array with these required keys on every row.
   `fixture` giving an absolute readable directory, and `inputs` mapping
   every relative filename under it to its lowercase SHA-256.
 * `programs`, `sha256` and `commits`, three maps each keyed by
-  `stock`, `blood`, `backport`. Values are respectively the absolute
+  `stock`, `blood`, `backport` and optionally `asm`. For a four-way
+  comparison include `asm` in all three maps. Values are respectively the absolute
   executable paths, lowercase binary SHA-256 pins and full Git commit IDs.
   Pin dependencies, models and interpreters separately in the environment.
 * `argv`, the shared argument vector after the executable name. Refer to
