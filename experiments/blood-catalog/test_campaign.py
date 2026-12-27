@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from campaign import allocation, main, validate
 from replay import digest
+from reconcile import read_accounting, reconcile
 
 
 class Campaign(unittest.TestCase):
@@ -53,6 +54,26 @@ class Campaign(unittest.TestCase):
         self.assertEqual(len(result["samples_ns"]), 12)
         self.assertEqual(set(result["median_ms"]), set(self.row["programs"]))
         self.assertEqual(set(result["max_rss_kib"]), set(self.row["programs"]))
+
+    def test_accounting(self):
+        _, receipt = self.invoke()
+        log = self.plan.parent / "2_0.log"
+        log.write_text(json.dumps(receipt))
+        def report(text):
+            return reconcile(self.plan.read_bytes(), "2", log.parent, read_accounting(text, "2"))
+        ok = "2_0|COMPLETED|0:0|testnode|test"
+        self.assertEqual(report(ok)["exact_cases"], 1)
+        self.assertEqual(len(report(ok)["unplanned_tools"]), 70)
+        for text in ("", ok.replace("2_0", "1_0"), ok.replace("testnode", "other"),
+                     ok.replace("0:0", "1:0"), ok.replace("COMPLETED", "RUNNING")):
+            r = report(text)
+            self.assertEqual(r["exact_cases"], 0)
+            self.assertNotIn("speedup", r["cases"][0])
+        receipt["result"]["samples_ns"].pop()
+        log.write_text(json.dumps(receipt))
+        self.assertEqual(report(ok)["exact_cases"], 0)
+        log.unlink()
+        self.assertEqual(report(ok)["exact_cases"], 0)
 
     def test_wrong_input(self):
         (self.data / "a").write_bytes(b"drift")

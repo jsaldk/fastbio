@@ -108,3 +108,17 @@ process-tree or GPU memory. File comparisons cover paths, ordinary modes
 and bytes. They do not compare timestamps or transient writes. Success is
 limited to the stated command and input. Report missing commands, failed
 jobs and unavailable inputs separately.
+
+After submission, reconcile one array against the local accounting service.
+
+```bash
+python3 -B reconcile.py "$PLAN" "$ARRAY_ID" "$PRIVATE" > "$PRIVATE/report.json"
+```
+
+This checks Slurm state and exit code, task ID, node and partition against
+each log. It recalculates paired speedups and withholds them for absent or
+inconsistent evidence. An exact case counts once toward tool coverage even
+if the same tool has multiple exact cases. A tool with one passing case may
+still have failed or untested modes. Keep Slurm's original array logs and
+the plan unchanged. A log must contain one JSON receipt with original key
+order so execution order can be checked.
