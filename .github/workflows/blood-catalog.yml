@@ -93,7 +93,8 @@ jobs:
           gzip -dc sample.fq.gz > bigger/corpus/in.fq
           test "$(wc -l < bigger/corpus/in.fq)" = 200000
           wc -c bigger/corpus/in.fq
-          sha256sum sample.fq.gz bigger/corpus/in.fq
+          echo '3f50541fa9cf2bedc87e7b682ada0fccfdfcd6d27b9bb81f17be230ff140ebe7  sample.fq.gz' | sha256sum -c -
+          echo 'bb18785a193ad3f2dac1f21388625df9610304b99fc4b230df36314e25180fa6  bigger/corpus/in.fq' | sha256sum -c -
           for item in seqtk-fast seqkit-fast convert convert-rust convert-asm; do
             ln -s "$RUNNER_TEMP/$item" "bigger/$item"
           done
