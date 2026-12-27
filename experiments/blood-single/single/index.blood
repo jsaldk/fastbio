@@ -1,0 +1,107 @@
+// MIT, derived from snap-fast's v2 index reader. See ../LICENSE.
+namespace single
+
+@derive(Copy)
+struct Chrom { name: u64, size: u64, start: u64, len: u64 }
+
+struct Index { chroms: Vec<Chrom>, genome: u64, len: u64, slots: u64, cap: u64, extra: u64 }
+
+pub fn inspect(data: [u8]) -> Index {
+    assert data.len() >= 64 && data[0..8] == b"SNAPFAST"
+    assert std.bytes.load_u32_le(data, 8) == 2 && std.bytes.load_u32_le(data, 12) == 20
+    let n = std.bytes.load_u32_le(data, 16).to_u64()
+    let len = std.bytes.load_u64_le(data, 24)
+    let cap = std.bytes.load_u64_le(data, 32)
+    assert cap > 0 && cap <= data.len()/8 && len <= data.len() && n > 0
+    let chroms = Vec.new<Chrom>()
+    let p = 64u64
+    for i in 0u64..n {
+        let size = std.bytes.load_u32_le(data, p).to_u64()
+        let name = p+4
+        p = name+size
+        let a = std.bytes.load_u64_le(data, p)
+        let b = std.bytes.load_u64_le(data, p+8)
+        assert a <= len && b <= len-a
+        chroms.push(Chrom { name, size, start: a, len: b })
+        p += 16
+    }
+    let genome = (p+7)/8*8
+    let slots = (genome+len+7)/8*8
+    let extra = slots+8*cap
+    assert extra <= data.len() && (data.len()-extra)/4 == std.bytes.load_u64_le(data,40)
+    Index { chroms, genome, len, slots, cap, extra }
+}
+
+@overflow(wrap)
+priv fn seed_hash(x: u64) -> u64 {
+    let z = x * 0x9E3779B97F4A7C15u64
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31)
+}
+
+priv fn lookup(idx: Index, data: [u8], key: u64, offset: u64, strand: u64, mut votes: Vec<u64>) {
+    let h = seed_hash(key)
+    let slot = std.u64.mul_hi(h,idx.cap)
+    for probe in 0u64..idx.cap {
+        let word = std.bytes.load_u64_le(data, idx.slots+8*slot)
+        if word == std.u64.MAX { return }
+        if word >> 32 == h >> 32 {
+            let value = word & 0x7fffffffu64
+            if (word & 0x80000000u64) == 0 {
+                if value >= offset { votes.push(2*(value-offset)+strand) }
+            } else {
+                let start = idx.extra + 4*value
+                let count = std.bytes.load_u32_le(data,start).to_u64()
+                if count <= 300 {
+                    for i in 0u64..count {
+                        let pos = std.bytes.load_u32_le(data,start+4+i*4).to_u64()
+                        if pos >= offset { votes.push(2*(pos-offset)+strand) }
+                    }
+                }
+            }
+            return
+        }
+        slot += 1
+        if slot == idx.cap { slot = 0 }
+    }
+    assert false
+}
+
+// Sort packed (offset,strand) votes, then rank by descending count and ascending key.
+pub fn candidates(idx: Index, data: [u8], read: [u8], mut votes: Vec<u64>, mut rank: Vec<u64>) {
+    votes.clear()
+    rank.clear()
+    if read.len() < 50 { return }
+    let n = read.len()/20+1
+    if n < 4 { n = 4 }
+    if n > 10 { n = 10 }
+    for i in 0u64..n {
+        let off = i*(read.len()-20)/(n-1)
+        let f = 0u64
+        let r = 0u64
+        let ok = true
+        for j in 0u64..20u64 {
+            let b = read[off+j].to_u64()
+            if b >= 4 { ok = false; break }
+            f = (f << 2) | b
+            r |= (3-b) << (j*2)
+        }
+        if ok {
+            lookup(idx,data,f,off,0,mut votes)
+            lookup(idx,data,r,read.len()-off-20,1,mut votes)
+        }
+    }
+    votes.sort()
+    let p = 0u64
+    while p < votes.len() {
+        let a = p
+        while p < votes.len() && votes[p] == votes[a] { p += 1 }
+        rank.push(((65535-(p-a)) << 48) | votes[a])
+    }
+    rank.sort()
+}
+
+test "index lookup hash starts at zero" {
+    assert seed_hash(0) == 0
+}

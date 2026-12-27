@@ -1,0 +1,174 @@
+// MIT, based on the single-end CPU profile of snap-fast. See ../LICENSE.
+namespace single
+
+priv fn code(c: u8) -> u8 {
+    let v = c & 223
+    if v == 'A' { return 0 }
+    if v == 'C' { return 1 }
+    if v == 'G' { return 2 }
+    if v == 'T' { return 3 }
+    4
+}
+
+struct Scratch {
+    f: std.bytes.Bytes, r: std.bytes.Bytes, ops: std.bytes.Bytes,
+    votes: Vec<u64>, rank: Vec<u64>, taken: Vec<u64>
+}
+
+priv fn window(dna: [u8], pos: u64, n: u64) -> [u8] {
+    let a = if pos >= 14 { pos-14 } else { 0u64 }
+    let b = pos+n+14
+    if b > dna.len() { b = dna.len() }
+    dna[a..b]
+}
+
+priv fn align(idx: Index, data: [u8], seq: [u8], qual: [u8], mut s: Scratch, mut out: std.bytes.Bytes) -> bool {
+    assert seq.len() <= 484
+    s.f.clear()
+    s.r.clear()
+    for b in seq { s.f.push_byte(code(b)) }
+    for i in 0u64..seq.len() {
+        let c = s.f.byte(seq.len()-1-i)
+        s.r.push_byte(if c < 4 { 3-c } else { 4 })
+    }
+    candidates(idx,data,s.f,mut s.votes,mut s.rank)
+    let dna = data[idx.genome..idx.genome+idx.len]
+    let best = 15u64
+    let second = 15u64
+    let win = 0u64
+    s.taken.clear()
+    for item in s.rank {
+        let key = item & 0xFFFFFFFFFFFFu64
+        let pos = key >> 1
+        let near = false
+        for other in s.taken {
+            if (other & 1) == (key & 1) && other <= key+6 && key <= other+6 { near = true; break }
+        }
+        if near { continue }
+        if best <= 2 && item >> 48 == 65534 { break }
+        s.taken.push(key)
+        let limit = if best < 10 { best+4 } else { 14u64 }
+        let refs = window(dna,pos,seq.len())
+        let dist = if key & 1 == 0 { distance(refs,s.f,limit) } else { distance(refs,s.r,limit) }
+        if dist < best { second = best; best = dist; win = key }
+        else if dist < second { second = dist }
+        if s.taken.len() == 128 || second == 0 { break }
+    }
+    if best <= 14 {
+        let pos = win >> 1
+        let rc = (win & 1) == 1
+        s.ops.clear()
+        let refs = window(dna,pos,seq.len())
+        let trace = if rc { cigar(refs,s.r,best,mut s.ops) } else { cigar(refs,s.f,best,mut s.ops) }
+        let g = trace.start + (if pos >= 14 { pos-14 } else { 0u64 })
+        for c in idx.chroms {
+            if g < c.start || g >= c.start+c.len { continue }
+            if rc { out.push_bytes(b"\t16\t") } else { out.push_bytes(b"\t0\t") }
+            out.push_bytes(data[c.name..c.name+c.size])
+            out.push_byte('\t')
+            out.push_u64(g-c.start+1)
+            out.push_byte('\t')
+            let gap = second-best
+            out.push_u64(if gap >= 4 { 60 } else if gap == 3 { 50 } else if gap == 2 { 37 } else if gap == 1 { 23 } else { 0 })
+            out.push_byte('\t')
+            out.push_bytes(s.ops)
+            out.push_bytes(b"\t*\t0\t0\t")
+            if rc {
+                let alphabet: [u8] = b"ACGTN"
+                for i in 0u64..seq.len() { out.push_byte(alphabet[s.r.byte(i).to_u64()]) }
+                out.push_byte('\t')
+                for i in 0u64..seq.len() { out.push_byte(qual[seq.len()-1-i]) }
+            } else {
+                out.push_bytes(seq)
+                out.push_byte('\t')
+                out.push_bytes(qual)
+            }
+            out.push_bytes(b"\tNM:i:")
+            out.push_u64(trace.edits)
+            out.push_byte('\n')
+            return true
+        }
+    }
+    out.push_bytes(b"\t4\t*\t0\t0\t*\t*\t0\t0\t")
+    out.push_bytes(seq)
+    out.push_byte('\t')
+    out.push_bytes(qual)
+    out.push_byte('\n')
+    best <= 14
+}
+
+priv fn pct(n: u64, total: u64) -> str {
+    let v = 0u64
+    if total > 0 {
+        v = (n * 10000) / total
+        let r = (n * 10000) % total
+        if 2 * r > total || (2 * r == total && v % 2 == 1) { v += 1 }
+    }
+    let top = v / 100
+    let a = v / 10 % 10
+    let b = v % 10
+    "$top.$a$b"
+}
+
+priv fn line(src: [u8], mut p: u64) -> [u8] {
+    assert p < src.len()
+    let a = p
+    let b = std.bytes.find_byte(src,p,src.len(),'\n')
+    p = if b < src.len() { b+1 } else { b }
+    let end = if b > a && src[b-1] == '\r' { b-1 } else { b }
+    src[a..end]
+}
+
+priv fn arg(i: u64) -> str needs { std.sys.Env } { std.sys.Env.arg(i) ?? "" }
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    assert arg(0) == "single" && arg(3) == "-o" && arg(5) == "-t" && arg(6) == "1"
+    assert arg(7) == "--simd" && arg(8) == "scalar" && std.sys.Env.arg(9).is_none()
+    let path = std.text.concat(arg(1),"/snap_fast.idx")
+    assert path != arg(4) && arg(4) != arg(2)
+    let raw = std.sys.Fs.read(path)?
+    let data = raw.view_of()
+    let idx = inspect(data)
+    let fq = std.sys.Fs.read(arg(2))?
+    let src = fq.view_of()
+    let out = std.bytes.Bytes.with_capacity(src.len()+2048)
+    out.push_bytes(b"@HD\tVN:1.6\tSO:unsorted\n")
+    for c in idx.chroms {
+        out.push_bytes(b"@SQ\tSN:")
+        out.push_bytes(data[c.name..c.name+c.size])
+        out.push_bytes(b"\tLN:")
+        out.push_u64(c.len)
+        out.push_byte('\n')
+    }
+    out.push_bytes(b"@PG\tID:snap-fast\tPN:snap-fast\tVN:0.3.0\tCL:")
+    let exe = std.sys.Env.arg0_bytes() ?? std.bytes.Bytes.new()
+    out.push_bytes(exe)
+    for i in 0u64..9u64 {
+        out.push_byte(' ')
+        out.push_str(arg(i))
+    }
+    out.push_byte('\n')
+    let s = Scratch { f: std.bytes.Bytes.new(), r: std.bytes.Bytes.new(), ops: std.bytes.Bytes.new(),
+        votes: Vec.new<u64>(), rank: Vec.new<u64>(), taken: Vec.new<u64>() }
+    let p = 0u64
+    let count = 0u64
+    let kept = 0u64
+    while p < src.len() {
+        let name = line(src,mut p)
+        if name.len() == 0 { continue }
+        assert name[0] == '@'
+        let n = 1u64
+        while n < name.len() && name[n] != ' ' && name[n] != '\t' { n += 1 }
+        if n >= 3 && name[n-2] == '/' && (name[n-1] == '1' || name[n-1] == '2') { n -= 2 }
+        out.push_bytes(name[1..n])
+        let seq = line(src,mut p)
+        let plus = line(src,mut p)
+        let qual = line(src,mut p)
+        assert plus.len() > 0 && plus[0] == '+' && seq.len() == qual.len()
+        count += 1
+        if align(idx,data,seq,qual,mut s,mut out) { kept += 1 }
+    }
+    std.sys.Fs.write_atomic(arg(4),out)?
+    let share = pct(kept,count)
+    std.sys.Stdio.eprintln("[snap-fast] single: reads=$count mapped=$kept ($share%) simd=scalar threads=1 device=cpu")
+}
