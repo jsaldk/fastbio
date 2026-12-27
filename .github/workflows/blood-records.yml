@@ -1,7 +1,6 @@
 name: Three-way record comparisons
 on:
-  push:
-    branches: [experiments/blood-records]
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -43,10 +42,10 @@ jobs:
           cd "$RUNNER_TEMP"
           clang-18 --version
           f=blood-0.0.24-linux-x86_64.tar.gz
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.24/$f" -o "$f"
+          curl --retry 4 -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.24/$f" -o "$f"
           echo "e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94  $f" > SHA256SUMS
           sha256sum -c SHA256SUMS
-          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v0.0.24/tools/install/install.sh" -o install.sh
+          curl --retry 4 -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v0.0.24/tools/install/install.sh" -o install.sh
           echo '274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3  install.sh' | sha256sum -c -
           sh install.sh --version 0.0.24 --archive "$PWD/$f" --checksums "$PWD/SHA256SUMS" --root "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood/bin" >> "$GITHUB_PATH"
@@ -55,8 +54,8 @@ jobs:
           blood --version
           rustc --version
           lscpu | grep 'Model name'
-          curl -fsSL "${{ matrix.url }}" -o "$RUNNER_TEMP/input"
+          curl --retry 4 -fsSL "${{ matrix.url }}" -o "$RUNNER_TEMP/input"
           echo "${{ matrix.digest }}  $RUNNER_TEMP/input" | sha256sum -c -
-          curl -fsSL "${{ matrix.extra_url }}" -o "$RUNNER_TEMP/extra"
+          curl --retry 4 -fsSL "${{ matrix.extra_url }}" -o "$RUNNER_TEMP/extra"
           echo "${{ matrix.extra_digest }}  $RUNNER_TEMP/extra" | sha256sum -c -
           python3 experiments/blood-records/compare.py "${{ matrix.tool }}" "$RUNNER_TEMP/input" --extra "$RUNNER_TEMP/extra"
