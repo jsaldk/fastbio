@@ -94,6 +94,29 @@ def compare(work, path, repeats, extra=()):
     return result
 
 
+def readback(work, path):
+    """Use the stock reader on each builder's output outside timed runs."""
+    baseline = None
+    for role in ROLES:
+        with TemporaryDirectory(dir=work) as trial:
+            sp.run([work / role, "build", "--threads", "1", "-q", path, "index"],
+                   cwd=trial, check=True, timeout=600)
+            run = sp.run([work / "stock", "-x", "index", "--threads", "1", "-f",
+                          "-U", path, "--score-min", "L,0,0", "--no-hd", "--quiet"],
+                         cwd=trial, check=True, timeout=600, capture_output=True)
+            data = (run.stdout, run.stderr)
+            if baseline is None:
+                baseline = data
+            if data != baseline:
+                raise RuntimeError(f"stock reader mismatch after {role} build")
+    sam = baseline[0]
+    if not sam:
+        raise RuntimeError("empty SAM")
+    records = [r.split(b"\t") for r in sam.splitlines()]
+    return dict(records=len(records), mapped=sum(not int(r[1]) & 4 for r in records),
+                sha256=digest(sam), bytes=len(sam))
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, default=REPO / "tools/cdhit-fast/tests/data/dna150.fa")
@@ -115,6 +138,7 @@ def main():
             compare(work, f, 0, ["-q", "-t", "4", "-o", "2"])
         report["edge_cases"] = len(cases)
         report["real"] = compare(work, args.input.resolve(), args.blocks)
+        report["stock_reader"] = readback(work, args.input.resolve())
         with args.output.open("x") as f:
             print(json.dumps(report, indent=2), file=f)
         print("PARITY", json.dumps(report))
