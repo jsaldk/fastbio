@@ -2,6 +2,8 @@
 
 The optional [native package](native) builds six small-index files and runs a restricted single-end search. Its CLI, FASTA and FASTQ readers, suffix sorting, index serialization, FM search and SAM writer are written in Blood. It calls no alignment library or external command. The experiment leaves the production CLI and build unchanged.
 
+**Scope warning** — The default FASTQ command disagrees with stock on the observed-quality sample. See [the diagnostic results](#observed-fastq-qualities) before using it.
+
 ## Tested commands
 
 Use Linux x86-64-v3, Blood 0.0.24 and a compatible Clang. Build from the repository root.
@@ -18,6 +20,7 @@ With a compatible uncompressed single-end FASTQ file, use the argument order fro
 
 ```sh
 /tmp/btbuild -p 1 -x /tmp/idx -U in.fq -S out.sam
+/tmp/btbuild -p 1 -x /tmp/idx -U in.fq -S exact.sam --score-min L,0,0
 ```
 
 - **Build** accepts one uncompressed ASCII FASTA with at least one A/C/G/T base. It writes the forward and reverse transform and sample files, fragment records and packed reference. Supported options before the paths include `-q`, `-p 1`, `-t 1..12` and `-o 0..31`. The defaults use 10 prefix characters and an offset rate of 4. Each file is replaced atomically. Use a fresh prefix because the set of six files is not transactional.
@@ -46,22 +49,40 @@ The runner pins one logical CPU. Each profile warms all three binaries, then rep
 
 The real input is the full [dna150.fa](../../tools/cdhit-fast/tests/data/dna150.fa) fixture. The FASTA search uses those 150 sequences directly against their own index. FASTQ uses the same full records with assigned constant qualities. The two 2,000-read synthetic workloads separately reproduce the 75-base unpaired command from [#65](https://github.com/jsaldk/fastbio/pull/65), seeds 17 and 42. These tests demonstrate byte parity under perfect-match conditions. They do not measure sequencing-error handling or performance on an independent read set. `--input` can select another compatible clean reference with unique sequences.
 
-## Recorded run
+## Original five profiles
 
-[Raw measurements](receipt.json) · [Verification job](https://github.com/jsaldk/fastbio/actions/runs/52138181131/job/161220625658) · [Base commit](https://github.com/jsaldk/fastbio/commit/262b2dca8e17850554d390925573c661264e8fc5)
+[Raw measurements](receipt.json) · [Verification job](https://github.com/jsaldk/fastbio/actions/runs/52138814810/job/161222650005) · [First measurements](https://github.com/jsaldk/fastbio/blob/9bc0ab0032ef02eef33fa46e5da124b9808ed2a1/experiments/blood-bt2/receipt.json)
 
-Median wall time in milliseconds on one AMD EPYC 9V74 logical CPU, 12 trials per implementation and profile.
+Median wall time in milliseconds on one logical CPU, 12 trials per implementation and profile.
 
 | Input | Stock | Blood | Rust port |
 |---|---:|---:|---:|
-| Index build | 20.05 | 18.45 | 19.08 |
-| FASTA | 9.04 | 4.31 | 8.90 |
-| FASTQ, assigned qualities | 8.68 | 4.33 | 8.65 |
-| Synthetic, seed 17 | 9.94 | 6.12 | 10.16 |
-| Synthetic, seed 42 | 9.87 | 6.11 | 10.10 |
+| Build | 20.32 | 18.43 | 19.13 |
+| FASTA | 8.64 | 4.19 | 8.60 |
+| FASTQ, assigned qualities | 8.54 | 4.31 | 8.50 |
+| Synthetic, seed 17 | 9.31 | 6.00 | 9.80 |
+| Synthetic, seed 42 | 9.50 | 6.07 | 9.91 |
 
-All 60 measured triples matched byte for byte. The default build produced six files totaling 8,668,204 bytes. The two searches on the real fixture produced 325,022 and 333,435 SAM bytes. The original reader produced the same headerless SAM from all three sets of index files.
+All 60 measured triples on those five profiles matched byte for byte. The default build produced six files totaling 8,668,204 bytes. The two searches on the real fixture produced 325,022 and 333,435 SAM bytes. The original reader produced the same headerless SAM from all three sets of index files.
 
-The median paired stock/Blood ratios were 1.09× for the build, 2.08× for FASTA, 2.01× for assigned qualities and 1.63× and 1.62× for the synthetic inputs. The Rust port had little effect on search time. The Blood executable maps the forward index and reads only the components it needs, while the Rust backport retains the stock loader. For these short runs, loading and process startup materially affect the result. This comparison cannot isolate language performance.
+The Blood executable maps the forward index and reads only the components it needs, while the Rust backport retains the stock loader. For these short runs, loading and process startup materially affect the result. This comparison cannot isolate language performance.
 
 Additional checks cover six index edge cases, reverse and forward reads, varying qualities, missing reads, a contig boundary and four rejected FASTQ inputs. No generated indexes or reads are stored here.
+
+## Observed FASTQ qualities
+
+The supplementary [runner](measured_fastq.py) uses the [cleaned SRR14510134 FASTQ](https://github.com/ctglab/isoworm/blob/bc7ec483ba62cf36dbb2a943517b01e4d2fca4a7/results/polyA/fastq/SRR14510134/SRR14510134_fastq_1_clean.fq) pinned by revision and SHA-256. It builds a separate temporary reference with one numerically named contig per original read, including duplicates. All 846 records (83,659 bases) contribute to that index.
+
+The standalone command rejects the complete FASTQ. Before running any implementation, the script selects every read of at least 22 bases with exactly one full match across the two strands. This admits 139/846 records (16.4%). The remaining 707 comprise 706 with multiple exact matches and one below the minimum length. All selected records keep their original four FASTQ lines, including 139 observed quality strings (138 distinct). No qualities are assigned or adjusted.
+
+**The default FASTQ command fails byte parity.** On the same 139 eligible reads, Blood and the Rust backport agreed with each other, but 130 SAM rows differed from stock. MAPQ and optional tags differed in all 130. One also differed in reference name and position. Stderr differed too. All three commands preserved all 139 quality strings. The runner skips timing for mismatched commands. One exact hit does not exclude other inexact alignments under default scoring.
+
+With `--score-min L,0,0` appended to all three commands, the same 139 records and index matched byte for byte in all 12 timed triples. The median wall times were 13.08 ms for stock, 2.44 ms for Blood and 7.57 ms for the Rust backport. The separate six-file build comparison on all 846 sequences passed 12 triples at 40.56, 24.81 and 22.85 ms respectively. The exact-score result applies to this filtered self-search alone. It does not resolve the default score mismatch.
+
+[Diagnostic receipt](measured_fastq.json) · [Initial failure](https://github.com/jsaldk/fastbio/actions/runs/52138631566/job/161222059788) · [Both score settings](https://github.com/jsaldk/fastbio/actions/runs/52138814810/job/161222650207)
+
+To repeat the supplementary experiment with the same compiler environment, supply the pinned, unmodified FASTQ. The runner checks its SHA-256 before parsing and again at the end. The receipt includes separate status and output hashes for default and exact scoring. It reports the default command as a diagnostic even when exact-score checks succeed.
+
+```sh
+python3 experiments/blood-bt2/measured_fastq.py --fastq /path/to/SRR14510134_fastq_1_clean.fq --output /tmp/bt2-observed.json
+```

@@ -143,7 +143,7 @@ priv fn token_end(d: [u8], start: u64) -> u64 {
     p
 }
 
-priv fn exact_sam(d: [u8], samples: [u8], reads: Reference, qual: [u8], packed: [u8]) -> std.bytes.Bytes
+priv fn exact_sam(d: [u8], samples: [u8], reads: Reference, qual: [u8], packed: [u8], exact_score: bool) -> std.bytes.Bytes
     needs { std.sys.Env } {
     let t = layout(d)
     assert packed.len() == (t.n + 3) / 4
@@ -168,7 +168,8 @@ priv fn exact_sam(d: [u8], samples: [u8], reads: Reference, qual: [u8], packed: 
         sam.push_bytes(b"@PG\tID:bowtie2\tPN:bowtie2\tVN:2.4.2\tCL:\"")
         let arg0 = std.sys.Env.arg0_bytes() ?? std.bytes.Bytes.new()
         sam.push_bytes(arg0)
-        for i in 0u64..8 {
+        let argc = if exact_score { 10u64 } else { 8u64 }
+        for i in 0u64..argc {
             sam.push_byte(' ')
             sam.push_str(std.sys.Env.arg(i) ?? "")
         }
@@ -198,7 +199,7 @@ priv fn exact_sam(d: [u8], samples: [u8], reads: Reference, qual: [u8], packed: 
             let p = hit.pos
             // Stock MAPQ for one perfect hit is 23 under L,0,0 and 42
             // under the default negative minimum score.
-            if qual.len() > 0 { sam.push_str("\t$p\t42\t$len") }
+            if !exact_score { sam.push_str("\t$p\t42\t$len") }
             else { sam.push_str("\t$p\t23\t$len") }
             sam.push_bytes(b"M\t*\t0\t0\t")
         } else {
@@ -240,7 +241,7 @@ priv fn align() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
     let src = std.sys.Fs.read(path)?
     let reads = parse(src.view_of())
     let d = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("$prefix.1.bt2"))?
-    let sam = exact_sam(d.view_of(), samples.view_of(), reads, b"", packed.view_of())
+    let sam = exact_sam(d.view_of(), samples.view_of(), reads, b"", packed.view_of(), true)
     std.ReadMap.close(move d)?
     std.sys.Stdio.write_out(sam)?
 }
@@ -262,7 +263,12 @@ priv fn fastq() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
     assert prefix.len() > 0 && path.len() > 0 && output.len() > 0
     assert (std.sys.Env.arg(1) ?? "") == "1" && (std.sys.Env.arg(2) ?? "") == "-x"
     assert (std.sys.Env.arg(4) ?? "") == "-U" && (std.sys.Env.arg(6) ?? "") == "-S"
-    assert std.sys.Env.arg(8).is_none() && output != "-"
+    let exact_score = !std.sys.Env.arg(8).is_none()
+    if exact_score {
+        assert (std.sys.Env.arg(8) ?? "") == "--score-min" && (std.sys.Env.arg(9) ?? "") == "L,0,0"
+        assert std.sys.Env.arg(10).is_none()
+    }
+    assert output != "-"
     let samples = std.sys.Fs.read("$prefix.2.bt2")?
     let packed = std.sys.Fs.read("$prefix.4.bt2")?
     let src = std.sys.Fs.read(path)?
@@ -285,7 +291,7 @@ priv fn fastq() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
     }
     let reads = parse(fasta.view_of())
     let d = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("$prefix.1.bt2"))?
-    let sam = exact_sam(d.view_of(), samples.view_of(), reads, qual.view_of(), packed.view_of())
+    let sam = exact_sam(d.view_of(), samples.view_of(), reads, qual.view_of(), packed.view_of(), exact_score)
     std.ReadMap.close(move d)?
     std.sys.Fs.write_atomic(output, sam)?
     let n = reads.lengths.len() / 4
