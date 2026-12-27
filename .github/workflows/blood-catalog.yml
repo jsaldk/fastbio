@@ -53,14 +53,31 @@ jobs:
           blood test
           blood build -o "$RUNNER_TEMP/convert"
           python3 -B ../verify.py --blood "$RUNNER_TEMP/convert"
-      - name: Identify official stock conversion assets
+      - name: Build standalone x86-64 and Rust backport
+        working-directory: experiments/blood-catalog/fastq
         run: |
-          curl -fsSL --retry 2 https://api.github.com/repos/jsaldk/fastbio/releases/latest -o "$RUNNER_TEMP/release.json"
-          python3 - "$RUNNER_TEMP/release.json" <<'PY'
-          import json, sys
-          release = json.load(open(sys.argv[1]))
-          print("RELEASE", release["tag_name"])
-          for item in release["assets"]:
-              if item["name"].startswith(("seqkit-fast-", "seqtk-fast-")):
-                  print("ASSET", item["name"], item.get("digest"), item["size"])
-          PY
+          as --64 convert.S -o "$RUNNER_TEMP/convert.o"
+          ld -z noexecstack -o "$RUNNER_TEMP/convert-asm" "$RUNNER_TEMP/convert.o"
+          ! readelf -l "$RUNNER_TEMP/convert-asm" | grep -q INTERP
+          rustc --edition 2021 -O -C lto=fat -C codegen-units=1 port.rs -o "$RUNNER_TEMP/convert-rust"
+          python3 -B ../verify.py --blood "$RUNNER_TEMP/convert-asm"
+          python3 -B ../verify.py --blood "$RUNNER_TEMP/convert-rust"
+      - name: Replay pinned real input against published v3.5.19
+        working-directory: experiments/blood-catalog
+        run: |
+          root="$PWD"
+          cd "$RUNNER_TEMP"
+          mkdir -p corpus
+          curl --retry 3 -fsSL "https://raw.githubusercontent.com/ctglab/isoworm/bc7ec483ba62cf36dbb2a943517b01e4d2fca4a7/results/polyA/fastq/SRR14510134/SRR14510134_fastq_1_clean.fq" -o corpus/in.fq
+          echo "5e498448a002f539149523d2ce2e5342ec031a48829d0c713924d782aa1fa5f3  corpus/in.fq" | sha256sum -c -
+          for tool in seqtk-fast seqkit-fast; do
+            curl --retry 3 -fsSL "https://github.com/jsaldk/fastbio/releases/download/v3.5.19/$tool-linux-x86_64.tar.gz" -o "$tool.tar.gz"
+          done
+          echo '5387462fdc04fb17dd914e57a182c354a73b4e53d43e566c43d6b6fd9450df53  seqkit-fast.tar.gz' | sha256sum -c -
+          echo 'f8f92a0903abda5d165eefd67fb6f6aa8b854e342cbf3d4cab87cc0696f9b8cf  seqtk-fast.tar.gz' | sha256sum -c -
+          for tool in seqtk-fast seqkit-fast; do
+            mkdir "$tool"
+            tar -xzf "$tool.tar.gz" -C "$tool"
+            ls -l "$tool/bin"
+          done
+          python3 -B "$root/four.py" "$RUNNER_TEMP"
