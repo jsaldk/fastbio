@@ -15,6 +15,8 @@
 //!    `gpu_align_all`), supporting both `--result-direction 0` (query-centric) and `1`
 //!    (target-centric + `swapresults`, upstream default).
 
+pub(crate) mod stock;
+
 use crate::align::evalue::Evaluer;
 use crate::align::{self, AlignOpts, AlnHit};
 use crate::cluster::cov::can_be_covered;
@@ -155,6 +157,7 @@ fn extract_all_kmers(
     mul_top: &[u64; 32],
     kp: &KmerParams,
     mask: Option<(&Mat, f32)>,
+    hash_whole: bool,
     threads: usize,
 ) -> Vec<SmallOcc> {
     let n = db.n();
@@ -174,7 +177,7 @@ fn extract_all_kmers(
                 let mut scratch = ExtractScratch::new();
                 for id in lo..hi {
                     let raw = db.raw_seq(id);
-                    sequence_kmers_fast(raw, red, lut27, pat, contiguous, base, mul_top, kp, mask, &mut scratch, |kmer, pos| {
+                    sequence_kmers_fast(raw, red, lut27, pat, contiguous, base, mul_top, kp, mask, hash_whole, &mut scratch, |kmer, pos| {
                         buf.push(SmallOcc { kmer, id: id as u32, pos });
                     });
                 }
@@ -221,7 +224,7 @@ pub fn linsearch_prefilter(q: &SeqDb, t: &SeqDb, p: &Params) -> Vec<Vec<PrefHit>
     // Stock always indexes T. FastBio may index Q instead, but the mask
     // belongs to the logical database and must follow it in either case.
     let (small_mask, large_mask) = if index_q { (query_mask, mask) } else { (mask, query_mask) };
-    let small_occs = extract_all_kmers(small_db, &red, &lut27, &pat, contiguous, base, &mul_top, &kp, small_mask, threads);
+    let small_occs = extract_all_kmers(small_db, &red, &lut27, &pat, contiguous, base, &mul_top, &kp, small_mask, true, threads);
     let idx = SmallKmerIndex::build(small_occs);
     let t_idx = t0.elapsed().as_secs_f64();
 
@@ -252,7 +255,7 @@ pub fn linsearch_prefilter(q: &SeqDb, t: &SeqDb, p: &Params) -> Vec<Vec<PrefHit>
                     for lid in start..end {
                         let raw = large_db.raw_seq(lid);
                         let llen = raw.len() as f32;
-                        sequence_kmers_fast(raw, red, lut27, pat, contiguous, base, mul_top, kp, large_mask, &mut scratch, |kmer, lpos| {
+                        sequence_kmers_fast(raw, red, lut27, pat, contiguous, base, mul_top, kp, large_mask, true, &mut scratch, |kmer, lpos| {
                             let hits = idx.lookup(kmer);
                             if hits.is_empty() {
                                 return;
@@ -378,8 +381,17 @@ fn invert_cigar(bt: &[u8]) -> Vec<u8> {
 /// Full `linsearch` / `easy-linsearch` pipeline: linear k-mer prefilter + exact striped SW
 /// (CPU AVX-512/AVX2 or GPU CUDA 13/12 when `--device gpu` or `--device auto` with enough pairs).
 pub fn run_linsearch(q: &SeqDb, t: &SeqDb, p: &Params, same_db: bool, log: &crate::workflow::Log) -> Vec<Vec<AlnHit>> {
+    run_with_filter(q, t, p, same_db, log, None)
+}
+
+pub(crate) fn run_with_filter(
+    q: &SeqDb, t: &SeqDb, p: &Params, same_db: bool, log: &crate::workflow::Log, stock_cov_mode: Option<u8>,
+) -> Vec<Vec<AlnHit>> {
     let t0 = Instant::now();
-    let pref = linsearch_prefilter(q, t, p);
+    let pref = match stock_cov_mode {
+        Some(mode) => stock::prefilter(q, t, p, mode),
+        None => linsearch_prefilter(q, t, p),
+    };
     let cand_pairs: usize = pref.iter().map(|v| v.len()).sum();
     log.info(&format!("linsearch prefilter: {} candidate pairs in {:.3}s", cand_pairs, t0.elapsed().as_secs_f64()));
 
