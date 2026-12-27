@@ -127,6 +127,12 @@ def main():
                cwd=work, check=True)
         trial(work, data, "complete")
         trial(work, holdout, "held-out records")
+        # Keep the first complete occurrence of each held-out sequence.
+        groups = holdout.splitlines(keepends=True)
+        unique = {}
+        for i in range(0, len(groups), 4):
+            unique.setdefault(groups[i + 1], b"".join(groups[i:i + 4]))
+        trial(work, b"".join(unique.values()), "distinct held-out sequences")
         # A separate, untimed check for reversed SAM bases and quality order.
         flip = bytes.maketrans(b"ACGT", b"TGCA")
         alternate = holdout.splitlines()
