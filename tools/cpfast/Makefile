@@ -21,6 +21,7 @@ install: all
 
 test: all
 	python3 -B test_transfer.py -v
+	python3 -B test_qualify.py -v
 
 clean:
 	rm -f cpfast mvfast scpfast

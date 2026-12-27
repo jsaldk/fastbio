@@ -88,6 +88,8 @@ The mounted benchmark runs system `cp` and `mv` against their matching counterpa
 
 Fixtures use private temporary directories. The harness randomizes command order and records warm-cache median wall time including startup. Optional JSON preserves individual trials. Outside the timed interval, every run checks SHA-256 over relative paths, types, sizes and bytes, and verifies source retention or removal. For moves across filesystems, the timed `mvfast` operation includes its own mandatory verification and sync. No global cache flushes. Sweep stripe size and worker count on the actual mount. Both native offload and client caching can affect reported throughput.
 
+See [cross-node qualification](QUALIFICATION.md) for a plan-only default, push and pull controls, adaptive stream trials and a copy-only checkpoint recovery experiment.
+
 ## License
 
 MIT for this tool. The build links SHA-256 from the installed OpenSSL libcrypto archive. Follow the [OpenSSL license](https://openssl-library.org/source/license/) for the linked version when redistributing binaries.

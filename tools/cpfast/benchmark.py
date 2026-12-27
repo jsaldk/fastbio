@@ -12,6 +12,7 @@ import secrets
 import shlex
 import statistics
 import subprocess
+import sys
 import tempfile
 import time
 from collections import defaultdict
@@ -169,7 +170,11 @@ def benchmark(args, tree, count):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    if sys.argv[1:2] == ["qualify"]:
+        import qualify
+        return qualify.main(sys.argv[2:])
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     epilog="See benchmark.py qualify --help for cross-node trials.")
     parser.add_argument("--source-parent", type=Path, default=Path("/tmp"))
     parser.add_argument("--dest-parent", type=Path, default=Path("/tmp"))
     parser.add_argument("--host", help="push to [user@]SSH-alias under --dest-parent")
