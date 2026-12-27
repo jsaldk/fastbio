@@ -1,0 +1,9 @@
+/stock
+/port
+/native
+/native-pack
+/pack
+/unpack
+/reused
+/*.log
+/__pycache__/
