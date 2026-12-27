@@ -42,11 +42,10 @@ void run(Endpoint src, Endpoint dst, unsigned flags, unsigned jobs, bool stats, 
             require(!rel.empty() && *rel.begin() == "..", "destination inside source");
         }
         if (flags & Move) {
-            if (publish(src.path, dst.path, flags) == 0) {
+            if (publish(src.path, dst.path, root, flags, false)) {
                 if (stats) fprintf(stderr, "same-filesystem rename\n");
                 return;
             }
-            if (errno != EXDEV) check(-1, dst.path);
         }
     }
 
@@ -151,6 +150,7 @@ int main(int argc, char **argv) {
                        "      --move            delete source only after verified, synced transfer\n" :
                        "Use local paths, including mounted storage. For SSH use scpfast.\n"
                        "      --stripe-mib N    range size in MiB (1-256, default 8)\n"
+                       "      --reserve-dir     allow an empty placeholder in an exclusive parent\n"
                        "      --buffered        skip copy_file_range, use positional I/O\n");
                 return 0;
             } else if (arg == "-r" || arg == "-R" || arg == "--recursive") flags |= Recursive;
@@ -159,6 +159,7 @@ int main(int argc, char **argv) {
             else if (arg == "--sync") flags |= Sync;
             else if (arg == "--stats") stats = true;
             else if (ssh && arg == "--move") flags |= Move | Verify | Sync;
+            else if (!ssh && arg == "--reserve-dir") flags |= ReserveDir;
             else if (!ssh && arg == "--buffered") flags |= Buffered;
             else if (!ssh && arg == "--stripe-mib") {
                 require(++i < argc, "missing stripe size");

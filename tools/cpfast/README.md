@@ -28,6 +28,18 @@ mvfast --stats -j 4 /var/tmp/run-01 /mnt/shared/run-01
 - Copies try the kernel's `copy_file_range`, which can offload copies where supported. They fall back to positional reads and writes. Compare `--buffered` where native copy offload performs poorly. `--verify` implies positional I/O.
 - A same-filesystem move first tries an atomic rename, preserving the inode with no data transfer. A cross-filesystem move automatically enables `--verify` (SHA-256 per block with staged readback) and `--sync` (files and directories). Readback may hit the page cache. These flags are optional for copies. `--stats` reports workers, elapsed time and logical MiB/s, or the rename path.
 
+## Mounts without no-replace rename
+
+Try the default first. If `renameat2(RENAME_NOREPLACE)` returns `EINVAL`, `EOPNOTSUPP` or `ENOSYS`, a regular file can still be published atomically by hard-linking its private stage to the final name. This requires hard-link support and refuses any existing entry. A file move with that limitation takes the verified, synced copy path even on one filesystem. Allow space for a second copy. The same metadata limits as for cross-filesystem moves apply. A top-level symlink still requires no-replace rename. An I/O error or collision stops the operation.
+
+Directory fallback is **off by default**. On a mount lacking no-replace rename, pass `--reserve-dir` to a local command only when you have exclusive control of the destination parent throughout the operation. The example below copies into an existing private directory.
+
+```sh
+cpfast -r --reserve-dir results /mnt/shared/private/
+```
+
+The fallback reserves the final name using an exclusive `mkdir`, pins the directory, checks its identity and renames over the empty placeholder. Only an unchanged, empty reservation is eligible for cleanup on failure. The empty name is briefly visible and can survive termination or a failed identity check. Inspect it before retrying. POSIX rename has no atomic identity condition, so another writer replacing the placeholder between the check and rename could lose an empty directory. Do not opt in for a shared writable parent. The option never enables directory merges or allows replacing an existing reservation.
+
 ## Direct SSH transfers
 
 ```sh
@@ -42,7 +54,7 @@ Each worker uses one noninteractive OpenSSH session with the fixed command `scpf
 
 ## Failure behavior and scope
 
-Transfers stage a new file or tree in a private directory under the destination parent, check source identity and size, then publish by rename. The default requires filesystem support for atomic no-replace rename. A copied move waits for destination publication and sync before authorizing removal. It checks the source again, unlinks only recorded entries, and uses `rmdir` for directories.
+Transfers stage a new file or tree in a private directory under the destination parent, check source identity and size, then publish the staged result using the rules above. A copied move waits for destination publication and sync before authorizing removal. It checks the source again, unlinks only recorded entries, and uses `rmdir` for directories.
 
 Use stable, trusted directories and quiescent input. This is not a distributed transaction. Concurrent writers can race final checks. A failure before publication keeps the source. A disconnect after publication can leave two copies or an uncertain cleanup result. An error during cleanup can leave part of the original tree. Check both endpoints before retrying. A killed process may leave a private `.cpfast-*` directory. No resume, glob expansion, remote-to-remote mode or automatic cleanup of old stages is provided.
 
@@ -62,12 +74,17 @@ python3 tools/cpfast/benchmark.py --bin-dir dist/bin --source-parent /var/tmp \
     --dest-parent /mnt/shared --mib 1024 --files 0 --jobs 4 8 --repeat 5 \
     --fastcp "$HOME/bin/fastcp.sh" --json script-comparison.json
 
+# Compare a trusted two-argument executable. Keep its original symlink name.
+python3 tools/cpfast/benchmark.py --bin-dir dist/bin --source-parent /var/tmp \
+    --dest-parent /mnt/shared --mib 1024 --files 4096 --jobs 4 8 --repeat 5 \
+    --reserve-dir --fastcp-exec "$HOME/bin/fastcp" --json program-comparison.json
+
 # Optional direct SSH comparison, separate from mounted storage
 python3 tools/cpfast/benchmark.py --bin-dir dist/bin --host node-b \
     --source-parent /var/tmp --dest-parent /var/tmp --jobs 1 4 8 --repeat 5
 ```
 
-The mounted benchmark runs system `cp` and `mv` against their matching counterparts. To include trees in the optional script comparison, add `--fastcp-tree` only if the script accepts a directory source with two plain arguments. A requested missing script is an error. SSH mode compares `scp` with `scpfast` and requires Python 3 on both nodes and an SFTP-capable OpenSSH installation.
+The mounted benchmark runs system `cp` and `mv` against their matching counterparts. Choose either `--fastcp` for a Bash script or `--fastcp-exec` for an executable. The latter preserves the invocation name for programs which select a mode by name. Add `--fastcp-tree` only if the comparator accepts a directory source with two plain arguments. A missing comparator is an error. The benchmark passes `--reserve-dir` only for mounted trees inside its own private temporary directories, when requested. A move comparison between a rename and a copy has no speed ratio (JSON `null`). SSH mode compares `scp` with `scpfast` and requires Python 3 on both nodes and an SFTP-capable OpenSSH installation.
 
 Fixtures use private temporary directories. The harness randomizes command order and records warm-cache median wall time including startup. Optional JSON preserves individual trials. Outside the timed interval, every run checks SHA-256 over relative paths, types, sizes and bytes, and verifies source retention or removal. For moves across filesystems, the timed `mvfast` operation includes its own mandatory verification and sync. No global cache flushes. Sweep stripe size and worker count on the actual mount. Both native offload and client caching can affect reported throughput.
 

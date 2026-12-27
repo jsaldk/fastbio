@@ -88,17 +88,21 @@ def trial(args, src, expected, tool, j):
     original = src.stat()
     if tool == "fastcp.sh":
         cmd = ["bash", str(args.fastcp)]
+    elif tool == "fastcp-exec":
+        cmd = [str(args.fastcp_exec)]
     elif j:
         cmd = [str(args.bin_dir / tool), "-j", str(j)]
         if not args.host:
             cmd += ["--stripe-mib", str(args.stripe_mib)]
+            if args.reserve_dir and src.is_dir():
+                cmd.append("--reserve-dir")
             if args.buffered:
                 cmd.append("--buffered")
     else:
         cmd = [tool]
     if tool == "scp":
         cmd += ["-B", "-q"]
-    if src.is_dir() and not moving and tool != "fastcp.sh":
+    if src.is_dir() and not moving and tool not in ("fastcp.sh", "fastcp-exec"):
         cmd += ["-r"]
     with destination(args.host, args.dest_parent) as root:
         dst = root / "result"
@@ -109,7 +113,7 @@ def trial(args, src, expected, tool, j):
         if moving:
             if src.exists() or src.is_symlink():
                 raise RuntimeError(f"{tool} left source behind")
-        elif fingerprint(src) != expected:
+        elif not src.exists() or fingerprint(src) != expected:
             raise RuntimeError(f"{tool} altered source")
         if args.host:
             actual = remote(args.host, dst, inspect.getsource(fingerprint)
@@ -126,8 +130,8 @@ def benchmark(args, tree, count):
     size = count * 4096 / MIB if tree else count
     name = f"{count} × 4 KiB" if tree else f"{count} MiB file"
     jobs = [("scp", None)] if args.host else [("cp", None), ("mv", None)]
-    if args.fastcp is not None and (not tree or args.fastcp_tree):
-        jobs.append(("fastcp.sh", None))
+    if (args.fastcp or args.fastcp_exec) and (not tree or args.fastcp_tree):
+        jobs.append(("fastcp.sh" if args.fastcp else "fastcp-exec", None))
     tools = ("scpfast",) if args.host else ("cpfast", "mvfast")
     jobs += [(tool, j) for tool in tools for j in args.jobs]
     times = defaultdict(list)
@@ -154,10 +158,10 @@ def benchmark(args, tree, count):
         rate = "rename" if renamed else f"{size / seconds:,.1f} MiB/s"
         baseline = "scp" if args.host else "mv" if tool in ("mv", "mvfast") else "cp"
         ref = times.get((baseline, None, renamed))
-        if not ref:
-            raise RuntimeError(f"{label} transfer mode differs from {baseline}")
-        relative = statistics.median(ref) / seconds
-        print(f"  {label:<14} {seconds:8.4f} s   {rate:>16}   {relative:.3f}x vs {baseline}", flush=True)
+        # A file move may copy when only a no-replace rename is unsupported.
+        relative = statistics.median(ref) / seconds if ref else None
+        comparison = f"{relative:.3f}x vs {baseline}" if ref else "rename vs copy, no ratio"
+        print(f"  {label:<14} {seconds:8.4f} s   {rate:>16}   {comparison}", flush=True)
         rows.append(dict(workload=name, bytes=int(size*MIB), command=label, renamed=renamed,
                          samples_s=samples, median_s=seconds, reference=baseline,
                          ratio=relative, checked=True))
@@ -175,9 +179,13 @@ def main():
     parser.add_argument("--jobs", nargs="+", type=int, default=[1, 4, 8])
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--stripe-mib", type=int, default=8, help="local range size in MiB")
+    parser.add_argument("--reserve-dir", action="store_true",
+                        help="allow --reserve-dir inside private mounted benchmark directories")
     parser.add_argument("--buffered", action="store_true", help="force positional reads and writes")
-    parser.add_argument("--fastcp", type=Path, help="also time a trusted Bash script with SOURCE DEST")
-    parser.add_argument("--fastcp-tree", action="store_true", help="also send trees to --fastcp")
+    comparator = parser.add_mutually_exclusive_group()
+    comparator.add_argument("--fastcp-exec", type=Path, help="time a trusted executable with SOURCE DEST")
+    comparator.add_argument("--fastcp", type=Path, help="also time a trusted Bash script with SOURCE DEST")
+    parser.add_argument("--fastcp-tree", action="store_true", help="also send trees to the selected comparator")
     parser.add_argument("--json", type=Path, help="write raw timings to a new file")
     args = parser.parse_args()
     args.bin_dir = args.bin_dir.resolve()
@@ -187,16 +195,22 @@ def main():
         parser.error("use up to 64 workers and 1-256 MiB stripes")
     if len(set(args.jobs)) != len(args.jobs):
         parser.error("worker counts must be unique")
-    if args.fastcp_tree and args.fastcp is None:
-        parser.error("--fastcp-tree requires --fastcp")
-    if args.fastcp is not None:
-        args.fastcp = args.fastcp.expanduser().resolve()
-        if not args.fastcp.is_file():
-            parser.error("requested copy script missing")
+    if args.fastcp_tree and not (args.fastcp or args.fastcp_exec):
+        parser.error("--fastcp-tree requires --fastcp or --fastcp-exec")
+    if args.fastcp or args.fastcp_exec:
+        if args.fastcp:
+            args.fastcp = args.fastcp.expanduser().absolute()
+            if not args.fastcp.is_file():
+                parser.error("requested copy script missing")
+        else:
+            # Multi-call binaries may choose copy vs move based on argv[0].
+            args.fastcp_exec = args.fastcp_exec.expanduser().absolute()
+            if not args.fastcp_exec.is_file() or not os.access(args.fastcp_exec, os.X_OK):
+                parser.error("requested copy executable missing or not executable")
         if not args.mib and not args.fastcp_tree:
-            parser.error("enable the large file or --fastcp-tree to benchmark the script")
+            parser.error("enable the large file or --fastcp-tree to benchmark the comparator")
     if args.host is not None:
-        if args.fastcp or args.buffered or args.stripe_mib != 8:
+        if args.fastcp or args.fastcp_exec or args.buffered or args.reserve_dir or args.stripe_mib != 8:
             parser.error("use mounted paths for local flags or script comparison")
         if not re.fullmatch(r"(?:[\w.][\w.-]*@)?[\w.][\w.-]*", args.host, re.ASCII):
             parser.error("use a simple SSH alias, optionally prefixed by user@")
@@ -211,7 +225,8 @@ def main():
     if args.json:
         with args.json.open("x") as out:
             json.dump(dict(mode="ssh" if args.host else "mounted", stripe_mib=args.stripe_mib,
-                           buffered=args.buffered, repeats=args.repeat, seed=42, results=rows),
+                           buffered=args.buffered, reserve_dir=args.reserve_dir,
+                           repeats=args.repeat, seed=42, results=rows),
                       out, indent=2)
             out.write("\n")
 

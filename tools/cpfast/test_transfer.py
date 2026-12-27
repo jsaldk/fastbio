@@ -78,6 +78,163 @@ exec scpfast --serve
         self.assertEqual(p.returncode != 0, fail, (args, p.returncode, p.stdout))
         return p.stdout
 
+    @classmethod
+    def setUpClass(cls):
+        # Exercise only the child processes. Real I/O and publication except
+        # for the unsupported flag, selected errors and inserted competitors.
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.shim = Path(tmp.name) / "rename-errors.so"
+        subprocess.run(["g++", "-shared", "-fPIC", "-x", "c++", "-", "-o", cls.shim],
+                       check=True, text=True, input=r"""
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+static bool fault(const char *scenario) {
+    return !strcmp(getenv("RENAME_FAULT"), scenario);
+}
+extern "C" int renameat2(int fd, const char *from, int dir, const char *to,
+                          unsigned flags) {
+    if (!(flags & RENAME_NOREPLACE) || !getenv("RENAME_FAULT"))
+        return syscall(SYS_renameat2, fd, from, dir, to, flags);
+    bool staged = strstr(from, ".cpfast-");
+    if (!staged && (fault("cross") || fault("commit_failure"))) {
+        errno = EXDEV;
+        return -1;
+    }
+    if (fault("file_race") && staged) {
+        int f = openat(dir, to, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        if (f < 0 || write(f, "keep", 4) != 4) abort();
+        close(f);
+    }
+    if (fault("dir_race") && mkdirat(dir, to, 0700)) abort();
+    errno = fault("io") ? EIO : fault("enosys") ? ENOSYS :
+            fault("unsupported") ? EOPNOTSUPP : EINVAL;
+    return -1;
+}
+extern "C" int renameat(int fd, const char *from, int dir, const char *to) {
+    if (getenv("RENAME_FAULT")) {
+        if (fault("swap")) {
+            if (unlinkat(dir, to, AT_REMOVEDIR) || mkdirat(dir, to, 0700)) abort();
+            errno = EIO;
+            return -1;
+        }
+        if (fault("commit_failure") || fault("rename_failure")) {
+            errno = EIO;
+            return -1;
+        }
+    }
+    return syscall(SYS_renameat, fd, from, dir, to);
+}
+""")
+
+    def fault_case(self, mode, *args, fail=False):
+        env = dict(os.environ, LD_PRELOAD=str(self.shim), RENAME_FAULT=mode)
+        result = subprocess.run(args, env=env, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, int(fail), result.stderr)
+        self.assertFalse(list(self.root.glob(".cpfast-*")))
+        return result
+
+    def test_file_fallback_copy_and_move(self):
+        for fault in ("invalid", "unsupported", "enosys", "cross"):
+            with self.subTest(fault=fault):
+                self.src.write_bytes(b"published")
+                self.fault_case(fault, BIN / "cpfast", self.src, self.dst)
+                self.assertEqual(self.dst.read_bytes(), self.src.read_bytes())
+                self.assertEqual(self.dst.stat().st_nlink, 1)
+                self.dst.unlink()
+                out = self.fault_case(fault, BIN / "mvfast", "--stats", self.src, self.dst)
+                self.assertIn(b"SHA-256 verified", out.stderr)
+                self.assertFalse(self.src.exists())
+                self.assertEqual(self.dst.read_bytes(), b"published")
+                self.dst.unlink()
+
+    def test_file_publish_race_and_io_failure_keep_source(self):
+        self.src.write_bytes(b"source")
+        for tool in ("cpfast", "mvfast"):
+            self.fault_case("io", BIN / tool, self.src, self.dst, fail=True)
+            self.assertFalse(self.dst.exists())
+            self.fault_case("file_race", BIN / tool, self.src, self.dst, fail=True)
+            self.assertEqual(self.dst.read_bytes(), b"keep")
+            self.assertEqual(self.src.read_bytes(), b"source")
+            self.dst.unlink()
+
+    def test_directory_reservation_off_by_default(self):
+        self.src.mkdir()
+        (self.src / "child").write_text("data")
+        for tool in ("cpfast", "mvfast"):
+            result = self.fault_case("invalid", BIN / tool, "-r", "-f",
+                                     self.src, self.dst, fail=True)
+            self.assertIn(b"--reserve-dir", result.stderr)
+            self.assertFalse(self.dst.exists())
+            self.assertEqual((self.src / "child").read_text(), "data")
+        self.transfer("scpfast", "--reserve-dir", self.src, "peer.invalid:a", fail=True)
+
+    def test_directory_reservation_copy_and_move(self):
+        self.src.mkdir()
+        inode = self.src.stat().st_ino
+        (self.src / "child").write_text("ok")
+        for tool in ("cpfast", "mvfast"):
+            self.fault_case("invalid", BIN / tool, "-r", "--reserve-dir", self.src, self.dst)
+            self.assertEqual((self.dst / "child").read_text(), "ok")
+            self.assertEqual(self.src.exists(), tool == "cpfast")
+            if tool == "cpfast":
+                (self.dst / "child").unlink()
+                self.dst.rmdir()
+        self.assertEqual(self.dst.stat().st_ino, inode)
+        out = self.fault_case("cross", BIN / "mvfast", "--reserve-dir", "--stats", self.dst, self.src)
+        self.assertIn(b"SHA-256 verified", out.stderr)
+        self.assertFalse(self.dst.exists())
+        self.assertEqual((self.src / "child").read_text(), "ok")
+
+    def test_reservation_collision_and_cleanup(self):
+        self.src.mkdir()
+        (self.src / "child").write_text("retained")
+        for tool in ("cpfast", "mvfast"):
+            for fault in ("dir_race", "swap", "rename_failure", "commit_failure"):
+                with self.subTest(tool=tool, fault=fault):
+                    self.fault_case(fault, BIN / tool, "-r", "--reserve-dir",
+                                    self.src, self.dst, fail=True)
+                    self.assertEqual((self.src / "child").read_text(), "retained")
+                    if fault in ("dir_race", "swap"):
+                        self.assertEqual(list(self.dst.iterdir()), [])
+                        self.dst.rmdir()
+                    else:
+                        self.assertFalse(self.dst.exists())
+
+    def test_mounted_benchmark_preserves_executable_alias(self):
+        binary = self.root / "multicall"
+        binary.write_text('#!/bin/sh\ncase "$0" in */fastcp) exec cp -r -- "$1" "$2";; '
+                          '*) exec mv -- "$1" "$2";; esac\n')
+        binary.chmod(0o700)
+        alias = self.root / "fastcp"
+        alias.symlink_to(binary)
+        report = self.root / "report.json"
+        cmd = [sys.executable, "-B", BIN / "benchmark.py", "--source-parent", self.root,
+               "--dest-parent", self.root, "--mib", "1", "--files", "3", "--repeat", "1",
+               "--jobs", "2", "--fastcp-tree", "--reserve-dir", "--json", report,
+               "--fastcp-exec"]
+        self.fault_case("invalid", *cmd, alias)
+        result = json.loads(report.read_text())
+        self.assertTrue(result["reserve_dir"])
+        rows = result["results"]
+        self.assertEqual(sum(r["command"] == "fastcp-exec" for r in rows), 2)
+        self.assertEqual([r["command"] for r in rows if r["ratio"] is None], ["mvfast -j 2"])
+        report.unlink()
+        error = subprocess.run([*cmd, binary], capture_output=True, timeout=20)
+        self.assertIn(b"fastcp-exec altered source", error.stderr)
+        self.assertFalse(report.exists())
+        for args in ([alias, "--fastcp", alias], [self.root / "missing"]):
+            error = subprocess.run([*cmd, *args], capture_output=True, timeout=20)
+            self.assertEqual(error.returncode, 2, error.stderr)
+            self.assertFalse(report.exists())
+
     def test_automatic_stream_count(self):
         self.src.mkdir()
         for i in range(10):

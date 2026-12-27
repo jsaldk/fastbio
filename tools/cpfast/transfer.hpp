@@ -256,6 +256,7 @@ void serve() {
     w.expect(Wire::protocol);
     auto op = w.number();
     unsigned flags = w.number();
+    require(!(flags & ReserveDir), "directory reservation is local only");
     require(!(flags & Move) || ((flags & Verify) && (flags & Sync)), "unsafe move flags");
     Path path = w.text();
     if (op == ReadLane || op == WriteLane) {

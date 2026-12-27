@@ -5,7 +5,8 @@
 #include <unordered_set>
 
 constexpr u64 stripe = 8ULL << 20;
-enum Flag : unsigned { Recursive = 1, Move = 2, Force = 4, Verify = 8, Sync = 16, Buffered = 32 };
+enum Flag : unsigned { Recursive = 1, Move = 2, Force = 4, Verify = 8, Sync = 16, Buffered = 32,
+                       ReserveDir = 64 };
 
 struct Entry {
     string name; // Empty for the root. Children follow their parents.
@@ -148,9 +149,60 @@ void check_destination(const Entry &src, const Path &dst, unsigned flags) {
     } else if (errno != ENOENT) check(-1, dst);
 }
 
-int publish(const Path &from, const Path &to, unsigned flags) {
-    return renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(),
-                     flags & Force ? 0 : RENAME_NOREPLACE);
+// The caller of --reserve-dir guarantees exclusive control of this parent.
+// Keep both parent and reservation pinned. Never clean up a changed name or
+// recurse into a reservation. There is no POSIX conditional directory replace.
+int publish_reserved(const Path &from, const Path &to) {
+    File parent, slot;
+    auto dir = to.has_parent_path() ? to.parent_path() : Path(".");
+    auto name = to.filename();
+    parent.open_at(dir, O_PATH | O_DIRECTORY);
+    check(mkdirat(parent.fd, name.c_str(), 0700), to);
+    // If the slot cannot be identified, leave it for inspection.
+    slot.fd = openat(parent.fd, name.c_str(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    check(slot.fd, to);
+    struct stat saved{};
+    check(fstat(slot.fd, &saved), to);
+    auto ours = [&] {
+        struct stat now{};
+        return fstatat(parent.fd, name.c_str(), &now, AT_SYMLINK_NOFOLLOW) == 0 &&
+               S_ISDIR(now.st_mode) && now.st_dev == saved.st_dev && now.st_ino == saved.st_ino;
+    };
+    require(saved.st_uid == geteuid() && ours(), "directory reservation changed: " + to.string());
+    if (renameat(AT_FDCWD, from.c_str(), parent.fd, name.c_str()) == 0) return 0;
+    int error = errno;
+    require(ours(), "directory reservation changed: " + to.string());
+    check(unlinkat(parent.fd, name.c_str(), AT_REMOVEDIR), to);
+    errno = error;
+    return -1;
+}
+
+// A false return requests a verified, synced move via a private stage.
+// Never fall back on ambiguous I/O errors or an existing destination.
+bool publish(const Path &from, const Path &to, const Entry &root, unsigned flags,
+             bool staged) {
+    bool replace = (flags & Force) && root.file();
+    int rc = replace ? rename(from.c_str(), to.c_str())
+                     : renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE);
+    if (rc == 0) return true;
+    if (!staged && errno == EXDEV) return false;
+    if (replace || (errno != EINVAL && errno != EOPNOTSUPP && errno != ENOSYS))
+        check(-1, to);
+
+    if (root.dir()) {
+        require(flags & ReserveDir, "no-replace rename unsupported for " + to.string() +
+                " (use --reserve-dir only with exclusive control of the destination parent)");
+        if (publish_reserved(from, to) == 0) return true;
+        if (!staged && errno == EXDEV) return false;
+        check(-1, to);
+    }
+    require(root.file(), "no-replace rename unsupported for " + to.string());
+    if (!staged) return false;
+    // linkat is atomic and refuses *any* existing name. Only the private
+    // staging link is removed here. Source retirement follows destination sync.
+    check(linkat(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), 0), to);
+    check(unlink(from.c_str()), from);
+    return true;
 }
 
 void sync_directory(const Path &p) {
@@ -234,7 +286,7 @@ struct Stage {
             f.finish(p);
         }
         check_destination(tree.front(), dest, flags);
-        check(publish(root, dest, flags), dest);
+        publish(root, dest, tree.front(), flags, true);
         if (flags & Sync) sync_directory(parent);
     }
 };
