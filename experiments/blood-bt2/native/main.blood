@@ -312,6 +312,8 @@ priv fn build(r: Reference, prefix: str, reverse: bool, k: u64, rate: u64)
 
 pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    if (std.sys.Env.arg(0) ?? "") == "-x" { align()?; return }
+    if (std.sys.Env.arg(0) ?? "") == "-p" { fastq()?; return }
     assert (std.sys.Env.arg(0) ?? "") == "build"
     let pos = 1u64
     let k = 10u64

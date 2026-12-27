@@ -4,6 +4,7 @@ import hashlib
 from itertools import permutations
 import json
 import os
+import random
 from pathlib import Path
 import shutil
 import statistics
@@ -45,6 +46,17 @@ def build(work):
         build_sa_parallel(text, &packed, threads)
     };"""
             src.write_text(raw.replace(old, new) + "\n" + (HERE / "backport.rs").read_text())
+            align = root / "src/align.rs"
+            raw = align.read_text()
+            marker = "    // Fast-path directly in align_se_slices"
+            if raw.count(marker) != 1:
+                raise RuntimeError("unrecognized align call")
+            new = """    if !cfg.local && cfg.threads == 1 && !cfg.norc && !cfg.nofw
+        && matches!(cfg.report_mode, ReportMode::Default) {
+        return blood_exact(idx, cfg, &sc.fw_seq, &sc.rc_seq, min_score);
+    }
+"""
+            align.write_text(raw.replace(marker, new + marker) + "\n" + (HERE / "exact.rs").read_text())
         sp.run(["cargo", "build", "--release", "--locked", "--offline"],
                cwd=root, env=env, check=True)
         shutil.copy2(work / "target/release/bowtie2-fast", work / mode)
@@ -85,6 +97,11 @@ def compare(work, path, repeats, extra=()):
     result = dict(input_sha256=inputs, flags=list(extra), matched=True,
                   sha256={k: digest(v) for k, v in reference.items()},
                   bytes={k: len(v) for k, v in reference.items()}, ns=trials)
+    return timing(result)
+
+
+def timing(result):
+    trials = result["ns"]
     if trials:
         result["median_ms"] = {name: round(statistics.median(t[name] for t in trials) / 1e6, 4)
                                for name in ROLES}
@@ -117,6 +134,85 @@ def readback(work, path):
                 sha256=digest(sam), bytes=len(sam))
 
 
+def single_end(work, ref, reads, repeats, fastq):
+    # All three commands open exactly the same six stock-built components.
+    # Common argv[0] keeps the full @PG line comparable without rewriting it.
+    with TemporaryDirectory(dir=work) as trial:
+        folder = Path(trial)
+        sp.run([work / "stock", "build", "--threads", "1", "-q", ref, "idx"],
+               cwd=folder, check=True, timeout=600)
+        (folder / ("in.fq" if fastq else "in.fa")).write_bytes(reads)
+        cmd = ("-p 1 -x idx -U in.fq -S out.sam" if fastq else
+               "-x idx --threads 1 -f -U in.fa --score-min L,0,0 --no-hd --quiet")
+        baseline = None
+        artifacts = set(folder.iterdir())
+
+        def run(role):
+            nonlocal baseline
+            start = time.perf_counter_ns()
+            cp = sp.run(["bowtie2-fast", *cmd.split()], executable=work / role,
+                        cwd=folder, capture_output=True, timeout=600)
+            ns = time.perf_counter_ns() - start
+            if cp.returncode:
+                raise RuntimeError(f"{role} exit {cp.returncode}, stderr {cp.stderr[:400]!r}")
+            payload = dict(stdout=cp.stdout, stderr=cp.stderr)
+            if fastq:
+                output = folder / "out.sam"
+                payload["out.sam"] = output.read_bytes()
+                output.unlink()
+            if set(folder.iterdir()) != artifacts:
+                raise RuntimeError("unexpected aligner artifacts")
+            if baseline is None:
+                baseline = payload
+            for key, raw in payload.items():
+                if raw != baseline[key]:
+                    first = next((i for i, (a, b) in enumerate(zip(raw, baseline[key])) if a != b),
+                                 min(len(raw), len(baseline[key])))
+                    raise RuntimeError(f"{role} {key} mismatch at {first}: "
+                                       f"{digest(raw)} vs {digest(baseline[key])}")
+            return ns
+
+        for role in ROLES:
+            run(role)
+        ns = [{role: run(role) for role in order} for order in list(permutations(ROLES)) * repeats]
+        sam = baseline["out.sam" if fastq else "stdout"]
+        records = [r.split(b"\t") for r in sam.splitlines() if not r.startswith(b"@")]
+        if not records:
+            raise RuntimeError("no SAM records")
+        return timing(dict(command=cmd, reference_sha256=digest(ref.read_bytes()),
+                           input_sha256=digest(reads), matched=True, ns=ns,
+                           records=len(records), mapped=sum(not int(r[1]) & 4 for r in records),
+                           bytes={k: len(v) for k, v in baseline.items()},
+                           sha256={k: digest(v) for k, v in baseline.items()}))
+
+
+def fq(name, seq, qual=None):
+    if qual is None:
+        qual = b"I" * len(seq)
+    return b"@" + name + b"\n" + seq + b"\n+\n" + qual + b"\n"
+
+
+def real_inputs(work, source, repeats):
+    reads = source.read_bytes()
+    fastq = bytearray()
+    for entry in reads[1:].split(b"\n>"):
+        name, *seq = entry.splitlines()
+        fastq += fq(name, b"".join(seq))
+    return dict(fasta=single_end(work, source, reads, repeats, False),
+                assigned_qualities=single_end(work, source, fastq, repeats, True))
+
+
+def synthetic(work, seed, repeats):
+    # Reproduce the two unpaired workloads from the earlier command trial.
+    rng = random.Random(seed)
+    seq = "".join(rng.choices("ACGT", k=100_000)).encode()
+    ref = work / "ref.fa"
+    ref.write_bytes(b">r\n" + seq + b"\n")
+    reads = b"".join(fq(f"q{i}".encode(), seq[j:j+75]) for i in range(2000)
+                     for j in [rng.randrange(99900)])
+    return single_end(work, ref, reads, repeats, True)
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, default=REPO / "tools/cdhit-fast/tests/data/dna150.fa")
@@ -139,6 +235,8 @@ def main():
         report["edge_cases"] = len(cases)
         report["real"] = compare(work, args.input.resolve(), args.blocks)
         report["stock_reader"] = readback(work, args.input.resolve())
+        report["single_end"] = real_inputs(work, args.input.resolve(), args.blocks)
+        report["synthetic"] = {seed: synthetic(work, seed, args.blocks) for seed in (17, 42)}
         with args.output.open("x") as f:
             print(json.dumps(report, indent=2), file=f)
         print("PARITY", json.dumps(report))
