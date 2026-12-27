@@ -96,7 +96,10 @@ def prepare(root, mode, large=False):
             rows = [(c, int(a), int(b)) for c, a, b, *_ in
                     (line.split() for line in f if not line.startswith((b'#', b'track ', b'browser ')))]
         rows.sort(key=lambda t: t[:2])
-        print('SNP rows', len(rows), flush=True)
+        if len(rows) != 800000:
+            raise ValueError("unexpected SNP input")
+        print("SNP rows", len(rows), "zero", sum(a == b for _, a, b in rows),
+              "inverted", sum(a > b for _, a, b in rows), flush=True)
         return render(rows), merge_oracle(rows)
     if mode == "bed":
         # Convert 1-based inclusive GFF bounds to half-open BED. Preserve duplicates.
@@ -135,8 +138,11 @@ def main(root):
             reference = subprocess.run([stock, *args, name], cwd=d, capture_output=True,
                                        timeout=20, check=True)
             if not expected or reference.stdout != expected or reference.stderr:
-                raise ValueError((tool, "stock disagrees with oracle", reference.stderr[:120],
-                                  reference.stdout[:120], expected[:120]))
+                off = next((i for i, (a, b) in enumerate(zip(reference.stdout, expected))
+                            if a != b), min(len(reference.stdout), len(expected)))
+                span = slice(max(0, off - 40), off + 72)
+                raise ValueError((tool, "stock disagrees with oracle", off, reference.stderr[:120],
+                                  reference.stdout[span], expected[span]))
             result = run(tool, dict(stock=stock, **candidates), args+[name], fixture)
             result.update(source="snps.bed.gz" if large else ("hg19.gff" if mode == "bed" else "mm9.maf"),
                           argv=args+[name], input_bytes=len(payload),

@@ -1,0 +1,45 @@
+// One complete 16x8x16 FP16 x FP16 -> FP32 tile. One warp, one CTA.
+// The sole allocation contains A[16][16], BT[8][16], then D[16][8].
+.version 7.0
+.target sm_80
+.address_size 64
+
+.visible .entry tile(.param .u64 buffer)
+.reqntid 32, 1, 1
+{
+    .reg .u32 %lane, %group, %pair, %offset;
+    .reg .u64 %base, %ptr, %delta;
+    .reg .b32 %a<4>, %b<2>;
+    .reg .f32 %zero, %d<4>;
+
+    ld.param.u64 %base, [buffer];
+    cvta.to.global.u64 %base, %base;
+    mov.u32 %lane, %laneid;
+    shr.u32 %group, %lane, 2;
+    and.b32 %pair, %lane, 3;
+    shl.b32 %pair, %pair, 2;
+
+    // Four threads share a row. Each packed register holds two FP16s.
+    mad.lo.u32 %offset, %group, 32, %pair;
+    cvt.u64.u32 %delta, %offset;
+    add.u64 %ptr, %base, %delta;
+    ld.global.b32 %a0, [%ptr];
+    ld.global.b32 %a1, [%ptr+256];
+    ld.global.b32 %a2, [%ptr+16];
+    ld.global.b32 %a3, [%ptr+272];
+    ld.global.b32 %b0, [%ptr+512];
+    ld.global.b32 %b1, [%ptr+528];
+
+    mov.f32 %zero, 0f00000000;
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%d0,%d1,%d2,%d3}, {%a0,%a1,%a2,%a3}, {%b0,%b1},
+        {%zero,%zero,%zero,%zero};
+
+    // Each lane stores two neighboring columns in rows group and group+8.
+    add.u32 %offset, %offset, %pair;
+    cvt.u64.u32 %delta, %offset;
+    add.u64 %ptr, %base, %delta;
+    st.global.v2.f32 [%ptr+768], {%d0,%d1};
+    st.global.v2.f32 [%ptr+1024], {%d2,%d3};
+    ret;
+}
