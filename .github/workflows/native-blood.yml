@@ -2,7 +2,7 @@ name: Native Blood comparison
 on:
   push:
     branches: [bench/native-blood-ten]
-    paths: ['experiments/native-blood/**', '.github/workflows/native-blood.yml']
+    paths: ['experiments/native-blood/**/*.blood', 'experiments/native-blood/*.py', 'experiments/native-blood/*.rs', 'experiments/native-blood/top10.json', '.github/workflows/native-blood.yml']
 permissions:
   contents: read
 jobs:
@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tool: [bowtie2, blastmask, trimmomatic, windowmasker, gffread, ufasta, sga, mummer, kaiju, snap]
+        tool: [bowtie2, blastmask, trimmomatic, windowmasker, gffread, ufasta, sga, mummer, kaiju, snap, standalone]
     env:
       BLOOD_TOOLCHAIN: local
       BLOOD_CLANG: clang-18
@@ -22,7 +22,7 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: |
-            tools/${{ matrix.tool }}-fast
+            ${{ matrix.tool == 'standalone' && 'tools' || format('tools/{0}-fast', matrix.tool) }}
             experiments/native-blood
       - name: Verify and install the pinned toolchain in runner scratch
         run: |
@@ -37,8 +37,27 @@ jobs:
           sh install.sh --version 0.0.24 --archive "$PWD/$f" --checksums "$PWD/SHA256SUMS" --root "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood/bin" >> "$GITHUB_PATH"
       - name: Compare release commands
+        if: matrix.tool != 'standalone'
         run: |
           blood --version
           rustc --version
           lscpu | grep 'Model name'
           python3 experiments/native-blood/run.py "${{ matrix.tool }}"
+      - name: Compare native batches with each stock formatter
+        if: matrix.tool == 'standalone'
+        run: |
+          blood --version
+          rustc --version
+          lscpu | grep 'Model name'
+          python3 experiments/native-blood/batch.py
+      - name: Check out the optional Rust control for sizes
+        if: matrix.tool == 'standalone'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: 94c892b05030081758675853a1fde265c4715126
+          path: control
+          sparse-checkout: tools/ufasta-fast
+      - name: Compare a standalone Blood command with both Rust versions
+        if: matrix.tool == 'standalone'
+        run: python3 experiments/native-blood/sizes.py --packed control

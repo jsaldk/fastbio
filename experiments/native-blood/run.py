@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import random
 import re
 import shutil
 import statistics
@@ -108,6 +107,7 @@ def cli(name, work, seed, pairs):
     path.mkdir()
     setup, args, outputs = fixture(name, path, seed)
     argv = ["./" + name + "-fast", *args]
+    inputs = {f.name: sha(f.read_bytes()) for f in sorted(path.iterdir()) if f.is_file()}
     for step in setup:
         command([work / "rust", *step], path)
     env = dict(os.environ, LD_LIBRARY_PATH=str(work))
@@ -130,10 +130,10 @@ def cli(name, work, seed, pairs):
         diagnostics.add(sha(proc.stderr))
         return elapsed, payload
 
+    os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
     expected = invoke("rust")[1]
     compare(expected, invoke("blood")[1])
     rows = []
-    os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
     for i in range(pairs):
         row = {}
         for variant in (["rust", "blood"] if (i + seed) % 2 else ["blood", "rust"]):
@@ -141,7 +141,10 @@ def cli(name, work, seed, pairs):
             compare(expected, actual)
             row[variant] = elapsed
         rows.append(row)
+    if len(diagnostics) != 1:
+        raise ValueError("stderr varied between invocations")
     result = dict(name=name, seed=seed, coverage=True, stderr_variants=len(diagnostics),
+                  input_sha256=inputs, stderr_sha256=next(iter(diagnostics)),
                   output_bytes=list(map(len, expected)), sha256=list(map(sha, expected)), **summary(rows))
     print("CLI", json.dumps(result), flush=True)
 

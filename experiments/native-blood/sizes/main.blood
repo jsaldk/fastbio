@@ -1,0 +1,53 @@
+namespace sizes
+
+// One mapped file. Only the single-threaded "sizes -i" workload is implemented.
+priv fn render(data: [u8]) -> std.bytes.Bytes {
+    let n = data.len()
+    let out = std.bytes.Bytes.with_capacity(n / 2)
+    let pos = std.bytes.find_byte(data, 0, n, '>')
+    while pos < n && pos > 0 && data[pos - 1] != '\n' {
+        pos = std.bytes.find_byte(data, pos + 1, n, '>')
+    }
+    while pos < n {
+        let newline = std.bytes.find_byte(data, pos, n, '\n')
+        let start = if newline < n { newline + 1 } else { n }
+        let line = std.bytes.find_byte(data, start, n, '\n')
+        let end = if line < n { line + 1 } else { n }
+        let length = line - start
+        // A single line needs no second scan. Fall back for wrapped or empty records.
+        if start < n && data[start] == '>' {
+            length = 0
+            end = start
+        } else if end < n && data[end] != '>' {
+            let tail = end
+            end = std.bytes.find_byte(data, tail, n, '>')
+            while end < n && data[end - 1] != '\n' {
+                end = std.bytes.find_byte(data, end + 1, n, '>')
+            }
+            length += end - tail - std.bytes.count_byte(data[tail..end], '\n')
+        }
+        out.push_u64(length)
+        out.push_byte(' ')
+        out.push_u64(start)
+        out.push_byte(' ')
+        out.push_u64(end)
+        out.push_byte('\n')
+        pos = end
+    }
+    out
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
+    let input = std.sys.Env.arg(0) ?? ""
+    assert std.sys.Env.arg(1).is_none()
+    let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(input))?
+    let out = render(file.view_of())
+    std.ReadMap.close(move file)?
+    std.sys.Stdio.write_out(out)?
+}
+
+test "multiline, empty and missing last newline" {
+    assert render(b">a\nAB\nC\n>b\n>c\nX").to_str()? == "3 3 8\n0 11 11\n1 14 15\n"
+    assert render(b"").len() == 0
+    assert render(b">abc").to_str()? == "0 4 4\n"
+}
