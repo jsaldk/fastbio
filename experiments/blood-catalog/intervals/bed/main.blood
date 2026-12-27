@@ -1,0 +1,95 @@
+namespace bed
+
+@derive(Copy)
+priv struct BadRecord {}
+
+priv fn number(data: [u8], start: u64, end: u64) -> u64 fails { BadRecord } {
+    if start >= end || (data[start] == '0' && end - start != 1) { fail BadRecord {} }
+    let value: u64 = 0
+    let i = start
+    while i < end {
+        let c = data[i]
+        if c < '0' || c > '9' { fail BadRecord {} }
+        value = value * 10 + (c - '0').to_u64()
+        if value > 2147483647 { fail BadRecord {} }
+        i += 1
+    }
+    value
+}
+
+// Keep the original start prefix and the digit span of the farthest end.
+priv fn append(data: [u8], mut out: std.bytes.Bytes) fails { BadRecord } {
+    let n = data.len()
+    if n > 2147483647 { fail BadRecord {} }
+    let pos: u64 = 0
+    let chrom: u64 = 0
+    let prior: u64 = 0
+    let max_end: u64 = 0
+    let lo: u64 = 0
+    let hi: u64 = 0
+    while pos < n {
+        let tab = pos
+        let same = pos != 0
+        while tab < n && data[tab] != '\t' {
+            let c = data[tab]
+            if c < 33 || c > 126 { fail BadRecord {} }
+            if same {
+                let old = data[chrom + (tab - pos)]
+                if c < old { fail BadRecord {} }
+                same = c == old
+            }
+            tab += 1
+        }
+        if tab == n || tab == pos || (same && data[chrom + (tab - pos)] != '\t') {
+            fail BadRecord {}
+        }
+        let sep = std.bytes.find_byte(data, tab + 1, n, '\t')
+        if sep == n { fail BadRecord {} }
+        let stop = std.bytes.find_byte(data, sep + 1, n, '\n')
+        let start = number(data, tab + 1, sep)?
+        let end = number(data, sep + 1, stop)?
+        if start >= end || (same && start < prior) { fail BadRecord {} }
+        if !same || start > max_end {
+            if pos != 0 {
+                out.push_bytes(data[lo..hi])
+                out.push_byte('\n')
+            }
+            out.push_bytes(data[pos..sep + 1])
+            chrom = pos
+            max_end = 0
+        }
+        if end > max_end {
+            max_end = end
+            lo = sep + 1
+            hi = stop
+        }
+        prior = start
+        pos = stop + 1
+    }
+    if n != 0 {
+        out.push_bytes(data[lo..hi])
+        out.push_byte('\n')
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
+    let args = std.os.args()
+    if args.len() != 3 || args[0] != "merge" ||
+        args[1] != "-i" { return 2 }
+    let input = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[args.len() - 1]))?
+    let out = std.bytes.Bytes.with_capacity(input.view_of().len() / 2)
+    let valid = try {
+        append(input.view_of(), mut out)?
+        true
+    } catch { BadRecord {} => false }
+    std.ReadMap.close(move input)?
+    if !valid { return 1 }
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+test "nested and touching intervals, gap, prefix and final line" {
+    let out = std.bytes.Bytes.new()
+    append(b"a\t0\t10\na\t1\t3\na\t10\t14\na\t18\t20\naa\t1\t8", mut out)?
+    assert out.to_str()? == "a\t0\t14\na\t18\t20\naa\t1\t8\n"
+}

@@ -33,16 +33,22 @@ jobs:
           python3 -B experiments/blood-catalog/test_replay.py -v
           python3 -B experiments/blood-catalog/test_campaign.py -v
           bash -n experiments/blood-catalog/campaign.sbatch
-      - name: Fingerprint the next two references and source datasets
+      - name: Verify pinned references and interval source datasets
         run: |
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 3 "https://raw.githubusercontent.com/daler/pybedtools/efb8534c11ca6b45a6cd173ff3b3d1bf754e34a1/pybedtools/test/data/hg19.gff" -o hg19.gff
           curl -fsSL --retry 3 "https://raw.githubusercontent.com/biopython/biopython/a8186738bec5b9ef488a0e2b014f45f231c270a9/Tests/MAF/ucsc_mm9_chr10.maf" -o mm9.maf
           for tool in bedtools-fast blastfmt-fast; do
             curl -fsSL --retry 3 "https://github.com/jsaldk/fastbio/releases/download/v3.5.19/$tool-linux-x86_64.tar.gz" -o "$tool.tar.gz"
-            tar -tzf "$tool.tar.gz" | head -40
           done
-          sha256sum hg19.gff mm9.maf bedtools-fast.tar.gz blastfmt-fast.tar.gz | sed 's/^/PIN /'
+          echo '3824863e11eb0dcf39481b1569271edb6525d9aed982b5d19863ab90005aafee  hg19.gff' | sha256sum -c -
+          echo 'c6d2758ba9eee7614bf6bd1d1a8ad6484e838505e2436de75e46851cef55bcf2  mm9.maf' | sha256sum -c -
+          echo '1daa43a166b4a91cb694c07c81e68f6ab4ac01561a215eef93b21d6b6facbac9  bedtools-fast.tar.gz' | sha256sum -c -
+          echo '2d087e9787da465ae6846c939d3a7ccc4ceffbb5c17aecdc5054c43ff9e740ac  blastfmt-fast.tar.gz' | sha256sum -c -
+          for tool in bedtools-fast blastfmt-fast; do
+            mkdir "$tool"
+            tar -xzf "$tool.tar.gz" -C "$tool"
+          done
       - name: Verify and install the pinned toolchain in runner scratch
         run: |
           cd "$RUNNER_TEMP"
@@ -55,6 +61,10 @@ jobs:
           echo '274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3  install.sh' | sha256sum -c -
           sh install.sh --version 0.0.24 --archive "$PWD/$f" --checksums "$PWD/SHA256SUMS" --root "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood/bin" >> "$GITHUB_PATH"
+      - name: Compile the BED merge and mask interval commands
+        working-directory: experiments/blood-catalog/intervals
+        run: |
+          bash build.sh "$RUNNER_TEMP"
       - name: Compile and check native conversions
         working-directory: experiments/blood-catalog/fastq
         run: |

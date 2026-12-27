@@ -1,0 +1,5 @@
+Package {
+    name: "bed"
+    entry: "bed.main"
+    version: "0.1.0"
+}

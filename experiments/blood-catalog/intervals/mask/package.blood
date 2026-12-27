@@ -1,0 +1,5 @@
+Package {
+    name: "mask"
+    entry: "mask.main"
+    version: "0.1.0"
+}

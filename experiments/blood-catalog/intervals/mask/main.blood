@@ -1,0 +1,73 @@
+namespace mask
+
+@derive(Copy)
+priv struct BadRecord {}
+
+// Inclusive, zero-based interval coordinates restart at each header.
+priv fn emit(mut out: std.bytes.Bytes, first: u64, pos: u64) {
+    out.push_u64(first)
+    out.push_str(" - ")
+    out.push_u64(pos - 1)
+    out.push_byte('\n')
+}
+
+priv fn append(data: [u8], mut out: std.bytes.Bytes) fails { BadRecord } {
+    let n = data.len()
+    if n > 2147483647 { fail BadRecord {} }
+    let i: u64 = 0
+    while i < n {
+        if data[i] != '>' { fail BadRecord {} }
+        let header = std.bytes.find_byte(data, i + 1, n, '\n')
+        if header == i + 1 || header == n { fail BadRecord {} }
+        i = header + 1
+        let pos: u64 = 0
+        let first = n
+        while i < n && data[i] != '>' {
+            let c = data[i]
+            i += 1
+            if c != '\n' {
+                if c >= 'a' && c <= 'z' {
+                    if first == n { first = pos }
+                } else {
+                    if c < 'A' || c > 'Z' { fail BadRecord {} }
+                    if first != n {
+                        emit(mut out, first, pos)
+                        first = n
+                    }
+                }
+                pos += 1
+            }
+        }
+        if pos == 0 || (i < n && data[i - 1] != '\n') { fail BadRecord {} }
+        if first != n { emit(mut out, first, pos) }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
+    let args = std.os.args()
+    if args.len() != 10 || args[0] != "--program" ||
+        args[1] != "convert2blastmask" ||
+        args[2] != "-masking_algorithm" ||
+        args[3] != "dust" ||
+        args[4] != "-masking_options" ||
+        args[5] != "default" ||
+        args[6] != "-outfmt" ||
+        args[7] != "interval" ||
+        args[8] != "-in" { return 2 }
+    let input = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[args.len() - 1]))?
+    let out = std.bytes.Bytes.with_capacity(input.view_of().len() / 32)
+    let valid = try {
+        append(input.view_of(), mut out)?
+        true
+    } catch { BadRecord {} => false }
+    std.ReadMap.close(move input)?
+    if !valid { return 1 }
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+test "wraps and record resets" {
+    let out = std.bytes.Bytes.new()
+    append(b">x name\nTaa\nccT\n>Y\nx\n>Z\nAC\n>W\nNNnn", mut out)?
+    assert out.to_str()? == "1 - 4\n0 - 0\n2 - 3\n"
+}
