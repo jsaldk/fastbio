@@ -1,0 +1,902 @@
+{
+  "stock": "262b2dca8e17850554d390925573c661264e8fc5",
+  "runs": [
+    {
+      "run_id": 52138297570,
+      "job_id": 161221004874,
+      "commit": "acc5ffc23ef3d8f63212d72de29ede6bde743c26",
+      "cpu_model": "AMD EPYC 9V45 96-Core Processor",
+      "rustc": "rustc 1.100.1",
+      "clang": "clang version 18.1.3",
+      "blood": "0.0.24",
+      "cases": [
+        {
+          "tool": "snap-fast",
+          "case": "complete",
+          "command": "snap-fast single idx in.fq -o out.sam -t 1 --simd scalar",
+          "reads": 846,
+          "mapped": 838,
+          "reverse": 0,
+          "with_edits": 104,
+          "with_indels": 11,
+          "input_sha256": "5e498448a002f539149523d2ce2e5342ec031a48829d0c713924d782aa1fa5f3",
+          "index_sha256": "964ab4dc7b064d3d1f751a5fe5170c74face770821f297435f0d509661236414",
+          "sam_bytes": 238109,
+          "sam_sha256": "2d6cf3d9c7d0d380fdbb785bdd608a88409c96cff88c98655bc180d0c35adde4",
+          "stderr": "[snap-fast] single: reads=846 mapped=839 (99.17%) simd=scalar threads=1 device=cpu\n",
+          "median_ms": {
+            "stock": 27.9169625,
+            "blood": 31.0114495,
+            "backport": 26.5398665
+          },
+          "speedup": {
+            "stock": 1,
+            "blood": 0.9002146932861038,
+            "backport": 1.0518878269414054
+          },
+          "samples_ns": [
+            {
+              "stock": 27997074,
+              "blood": 31262900,
+              "backport": 26692993
+            },
+            {
+              "stock": 28405882,
+              "backport": 26682787,
+              "blood": 32748935
+            },
+            {
+              "blood": 31066713,
+              "stock": 27942932,
+              "backport": 26734285
+            },
+            {
+              "blood": 30782664,
+              "backport": 26256093,
+              "stock": 27641386
+            },
+            {
+              "backport": 26491548,
+              "stock": 27721107,
+              "blood": 32115568
+            },
+            {
+              "backport": 26621405,
+              "blood": 30729904,
+              "stock": 28075923
+            },
+            {
+              "stock": 27855660,
+              "blood": 30583773,
+              "backport": 26194700
+            },
+            {
+              "stock": 27786186,
+              "backport": 26340180,
+              "blood": 32039013
+            },
+            {
+              "blood": 30559867,
+              "stock": 27686865,
+              "backport": 26134589
+            },
+            {
+              "blood": 31981095,
+              "backport": 26194179,
+              "stock": 27757703
+            },
+            {
+              "backport": 26641885,
+              "stock": 27695679,
+              "blood": 31049217
+            },
+            {
+              "backport": 26206007,
+              "blood": 30820751,
+              "stock": 27982712
+            },
+            {
+              "stock": 28245740,
+              "blood": 30906511,
+              "backport": 26202051
+            },
+            {
+              "stock": 28155353,
+              "backport": 26588185,
+              "blood": 32511848
+            },
+            {
+              "blood": 31063629,
+              "stock": 27890993,
+              "backport": 26724070
+            },
+            {
+              "blood": 30604505,
+              "backport": 27294722,
+              "stock": 28798315
+            },
+            {
+              "backport": 30458024,
+              "stock": 29465052,
+              "blood": 30973682
+            },
+            {
+              "backport": 26199166,
+              "blood": 30738117,
+              "stock": 27356806
+            }
+          ]
+        },
+        {
+          "tool": "snap-fast",
+          "case": "held-out records",
+          "command": "snap-fast single idx in.fq -o out.sam -t 1 --simd scalar",
+          "reads": 423,
+          "mapped": 416,
+          "reverse": 0,
+          "with_edits": 93,
+          "with_indels": 11,
+          "input_sha256": "0b8ca2008ba7ee3a96d24848bf09903b433630fe21adbe2bcd2ccef87b3470f6",
+          "index_sha256": "964ab4dc7b064d3d1f751a5fe5170c74face770821f297435f0d509661236414",
+          "sam_bytes": 126211,
+          "sam_sha256": "19db039400b329b5a661be049e7ab42b32487286b600b730abdbb773f3dcdd3b",
+          "stderr": "[snap-fast] single: reads=423 mapped=417 (98.58%) simd=scalar threads=1 device=cpu\n",
+          "median_ms": {
+            "stock": 15.238754,
+            "blood": 16.8764385,
+            "backport": 14.462246
+          },
+          "speedup": {
+            "stock": 1,
+            "blood": 0.9029603017247982,
+            "backport": 1.0536920752143202
+          },
+          "samples_ns": [
+            {
+              "stock": 15382658,
+              "blood": 16979222,
+              "backport": 14547136
+            },
+            {
+              "stock": 15197920,
+              "backport": 14341365,
+              "blood": 16677155
+            },
+            {
+              "blood": 17332706,
+              "stock": 15013080,
+              "backport": 14281605
+            },
+            {
+              "blood": 16728062,
+              "backport": 14334835,
+              "stock": 15035985
+            },
+            {
+              "backport": 14143066,
+              "stock": 15256168,
+              "blood": 17402612
+            },
+            {
+              "backport": 14340854,
+              "blood": 16440217,
+              "stock": 14968914
+            },
+            {
+              "stock": 15054563,
+              "blood": 16578366,
+              "backport": 14428196
+            },
+            {
+              "stock": 15086311,
+              "backport": 14248445,
+              "blood": 16649944
+            },
+            {
+              "blood": 16614254,
+              "stock": 15200058,
+              "backport": 14498062
+            },
+            {
+              "blood": 16810877,
+              "backport": 14575562,
+              "stock": 15207819
+            },
+            {
+              "backport": 14420533,
+              "stock": 15273160,
+              "blood": 17127627
+            },
+            {
+              "backport": 15411214,
+              "blood": 17668874,
+              "stock": 16579489
+            },
+            {
+              "stock": 16199292,
+              "blood": 17988177,
+              "backport": 14697040
+            },
+            {
+              "stock": 15335667,
+              "backport": 14658811,
+              "blood": 17078871
+            },
+            {
+              "blood": 16659202,
+              "stock": 15221340,
+              "backport": 14436255
+            },
+            {
+              "blood": 17648041,
+              "backport": 14945443,
+              "stock": 15731078
+            },
+            {
+              "backport": 14623285,
+              "stock": 15391693,
+              "blood": 16942000
+            },
+            {
+              "backport": 14488237,
+              "blood": 16471462,
+              "stock": 15336788
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "run_id": 52138510409,
+      "job_id": 161221686934,
+      "commit": "36055d5fec88ec49c017b8f6a5fba0e9500a6c52",
+      "cpu_model": "AMD EPYC 9V45 96-Core Processor",
+      "rustc": "rustc 1.100.1",
+      "clang": "clang version 18.1.3",
+      "blood": "0.0.24",
+      "cases": [
+        {
+          "tool": "snap-fast",
+          "case": "complete",
+          "command": "snap-fast single idx in.fq -o out.sam -t 1 --simd scalar",
+          "reads": 846,
+          "mapped": 838,
+          "reverse": 0,
+          "with_edits": 104,
+          "with_indels": 11,
+          "input_sha256": "5e498448a002f539149523d2ce2e5342ec031a48829d0c713924d782aa1fa5f3",
+          "index_sha256": "964ab4dc7b064d3d1f751a5fe5170c74face770821f297435f0d509661236414",
+          "sam_bytes": 238109,
+          "sam_sha256": "2d6cf3d9c7d0d380fdbb785bdd608a88409c96cff88c98655bc180d0c35adde4",
+          "stderr": "[snap-fast] single: reads=846 mapped=839 (99.17%) simd=scalar threads=1 device=cpu\n",
+          "automatic_untimed": {
+            "command": "snap-fast single idx in.fq -o out.sam -t 1",
+            "sam_sha256": "7c24469b5d6746f75df4c1324dd7906891aa9f4b1692b040329099246f2d5eb2",
+            "stderr": {
+              "stock": "[snap-fast] single: reads=846 mapped=839 (99.17%) simd=avx512 threads=1 device=cpu\n",
+              "blood": "[snap-fast] single: reads=846 mapped=839 (99.17%) simd=scalar threads=1 device=cpu\n",
+              "backport": "[snap-fast] single: reads=846 mapped=839 (99.17%) simd=avx512 threads=1 device=cpu\n"
+            }
+          },
+          "median_ms": {
+            "stock": 24.134977,
+            "blood": 7.15304,
+            "backport": 6.506122
+          },
+          "speedup": {
+            "stock": 1,
+            "blood": 3.3740866820261037,
+            "backport": 3.7095795314013476
+          },
+          "samples_ns": [
+            {
+              "stock": 24119123,
+              "blood": 7137312,
+              "backport": 6525981
+            },
+            {
+              "stock": 24396366,
+              "backport": 6549016,
+              "blood": 7113596
+            },
+            {
+              "blood": 7303709,
+              "stock": 24324148,
+              "backport": 6510278
+            },
+            {
+              "blood": 7065705,
+              "backport": 6405502,
+              "stock": 24052394
+            },
+            {
+              "backport": 6934470,
+              "stock": 24136539,
+              "blood": 7160015
+            },
+            {
+              "backport": 6465652,
+              "blood": 6916453,
+              "stock": 24388844
+            },
+            {
+              "stock": 24037261,
+              "blood": 7413423,
+              "backport": 6512721
+            },
+            {
+              "stock": 24564236,
+              "backport": 6500914,
+              "blood": 7278412
+            },
+            {
+              "blood": 7249248,
+              "stock": 24204040,
+              "backport": 6586892
+            },
+            {
+              "blood": 7146065,
+              "backport": 6495436,
+              "stock": 24178732
+            },
+            {
+              "backport": 6505241,
+              "stock": 24041177,
+              "blood": 7171633
+            },
+            {
+              "backport": 6424160,
+              "blood": 7268436,
+              "stock": 24133415
+            },
+            {
+              "stock": 24254074,
+              "blood": 7292893,
+              "backport": 6507003
+            },
+            {
+              "stock": 23971473,
+              "backport": 6542446,
+              "blood": 7019306
+            },
+            {
+              "blood": 6937474,
+              "stock": 23741131,
+              "backport": 6524229
+            },
+            {
+              "blood": 7042400,
+              "backport": 6364041,
+              "stock": 24173494
+            },
+            {
+              "backport": 6484701,
+              "stock": 23850713,
+              "blood": 7288026
+            },
+            {
+              "backport": 6445932,
+              "blood": 6980868,
+              "stock": 23792036
+            }
+          ]
+        },
+        {
+          "tool": "snap-fast",
+          "case": "held-out records",
+          "command": "snap-fast single idx in.fq -o out.sam -t 1 --simd scalar",
+          "reads": 423,
+          "mapped": 416,
+          "reverse": 0,
+          "with_edits": 93,
+          "with_indels": 11,
+          "input_sha256": "0b8ca2008ba7ee3a96d24848bf09903b433630fe21adbe2bcd2ccef87b3470f6",
+          "index_sha256": "964ab4dc7b064d3d1f751a5fe5170c74face770821f297435f0d509661236414",
+          "sam_bytes": 126211,
+          "sam_sha256": "19db039400b329b5a661be049e7ab42b32487286b600b730abdbb773f3dcdd3b",
+          "stderr": "[snap-fast] single: reads=423 mapped=417 (98.58%) simd=scalar threads=1 device=cpu\n",
+          "automatic_untimed": {
+            "command": "snap-fast single idx in.fq -o out.sam -t 1",
+            "sam_sha256": "8ff2f9dba5689e694fa5050989fd2e7e4d7539721e8c682eb423b6454ab3b349",
+            "stderr": {
+              "stock": "[snap-fast] single: reads=423 mapped=417 (98.58%) simd=avx512 threads=1 device=cpu\n",
+              "blood": "[snap-fast] single: reads=423 mapped=417 (98.58%) simd=scalar threads=1 device=cpu\n",
+              "backport": "[snap-fast] single: reads=423 mapped=417 (98.58%) simd=avx512 threads=1 device=cpu\n"
+            }
+          },
+          "median_ms": {
+            "stock": 13.5425185,
+            "blood": 5.495233,
+            "backport": 5.171181
+          },
+          "speedup": {
+            "stock": 1,
+            "blood": 2.464412064056247,
+            "backport": 2.618844418712089
+          },
+          "samples_ns": [
+            {
+              "stock": 13871573,
+              "blood": 5499645,
+              "backport": 5066069
+            },
+            {
+              "stock": 13302255,
+              "backport": 5165317,
+              "blood": 5490821
+            },
+            {
+              "blood": 5378234,
+              "stock": 13499980,
+              "backport": 5216253
+            },
+            {
+              "blood": 5449319,
+              "backport": 5047852,
+              "stock": 13528052
+            },
+            {
+              "backport": 5177045,
+              "stock": 13556985,
+              "blood": 5661385
+            },
+            {
+              "backport": 5337684,
+              "blood": 5716887,
+              "stock": 13562684
+            },
+            {
+              "stock": 13742871,
+              "blood": 5663208,
+              "backport": 5363882
+            },
+            {
+              "stock": 13757233,
+              "backport": 5369140,
+              "blood": 5708895
+            },
+            {
+              "blood": 5670478,
+              "stock": 13694008,
+              "backport": 5481928
+            },
+            {
+              "blood": 5611791,
+              "backport": 5294068,
+              "stock": 13677805
+            },
+            {
+              "backport": 5337724,
+              "stock": 13701340,
+              "blood": 5665551
+            },
+            {
+              "backport": 5297032,
+              "blood": 5717919,
+              "stock": 13599688
+            },
+            {
+              "stock": 13264039,
+              "blood": 5395920,
+              "backport": 5038509
+            },
+            {
+              "stock": 13100515,
+              "backport": 5029345,
+              "blood": 5268971
+            },
+            {
+              "blood": 5231245,
+              "stock": 13130590,
+              "backport": 5079329
+            },
+            {
+              "blood": 5451082,
+              "backport": 4902796,
+              "stock": 13040376
+            },
+            {
+              "backport": 4963776,
+              "stock": 13160685,
+              "blood": 5340618
+            },
+            {
+              "backport": 4946641,
+              "blood": 5288940,
+              "stock": 13067757
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "run_id": 52138640308,
+      "job_id": 161222088260,
+      "commit": "62a9e9b1c96a07cda52a6b4bd561a3c42b3bc69c",
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "rustc": "rustc 1.100.1",
+      "clang": "clang version 18.1.3",
+      "blood": "0.0.24",
+      "cases": [
+        {
+          "tool": "snap-fast",
+          "case": "complete",
+          "command": "snap-fast single idx in.fq -o out.sam -t 1 --simd scalar",
+          "reads": 846,
+          "mapped": 838,
+          "reverse": 0,
+          "with_edits": 104,
+          "with_indels": 11,
+          "input_sha256": "5e498448a002f539149523d2ce2e5342ec031a48829d0c713924d782aa1fa5f3",
+          "index_sha256": "964ab4dc7b064d3d1f751a5fe5170c74face770821f297435f0d509661236414",
+          "sam_bytes": 238109,
+          "sam_sha256": "2d6cf3d9c7d0d380fdbb785bdd608a88409c96cff88c98655bc180d0c35adde4",
+          "stderr": "[snap-fast] single: reads=846 mapped=839 (99.17%) simd=scalar threads=1 device=cpu\n",
+          "automatic_untimed": {
+            "command": "snap-fast single idx in.fq -o out.sam -t 1",
+            "sam_sha256": "7c24469b5d6746f75df4c1324dd7906891aa9f4b1692b040329099246f2d5eb2",
+            "stderr": {
+              "stock": "[snap-fast] single: reads=846 mapped=839 (99.17%) simd=avx2 threads=1 device=cpu\n",
+              "blood": "[snap-fast] single: reads=846 mapped=839 (99.17%) simd=scalar threads=1 device=cpu\n",
+              "backport": "[snap-fast] single: reads=846 mapped=839 (99.17%) simd=avx2 threads=1 device=cpu\n"
+            }
+          },
+          "median_ms": {
+            "stock": 34.4387355,
+            "blood": 9.317107,
+            "backport": 8.0374625
+          },
+          "speedup": {
+            "stock": 1,
+            "blood": 3.696290651164573,
+            "backport": 4.284777129597805
+          },
+          "samples_ns": [
+            {
+              "stock": 34390365,
+              "blood": 9671052,
+              "backport": 8010628
+            },
+            {
+              "stock": 34600556,
+              "backport": 8026467,
+              "blood": 9302786
+            },
+            {
+              "blood": 9310199,
+              "stock": 34391888,
+              "backport": 8024113
+            },
+            {
+              "blood": 9278310,
+              "backport": 8015116,
+              "stock": 34578976
+            },
+            {
+              "backport": 8068506,
+              "stock": 34397949,
+              "blood": 9414003
+            },
+            {
+              "backport": 7999427,
+              "blood": 9324015,
+              "stock": 34493938
+            },
+            {
+              "stock": 34624181,
+              "blood": 9410195,
+              "backport": 8093191
+            },
+            {
+              "stock": 34482737,
+              "backport": 8050181,
+              "blood": 9281967
+            },
+            {
+              "blood": 9287837,
+              "stock": 34412747,
+              "backport": 8072623
+            },
+            {
+              "blood": 9299319,
+              "backport": 8029934,
+              "stock": 34405664
+            },
+            {
+              "backport": 8016639,
+              "stock": 34442523,
+              "blood": 9399455
+            },
+            {
+              "backport": 8044991,
+              "blood": 9381492,
+              "stock": 34485512
+            },
+            {
+              "stock": 34426903,
+              "blood": 9309248,
+              "backport": 8022349
+            },
+            {
+              "stock": 34426162,
+              "backport": 7989599,
+              "blood": 9305611
+            },
+            {
+              "blood": 9295832,
+              "stock": 34449976,
+              "backport": 8447642
+            },
+            {
+              "blood": 9471440,
+              "backport": 8068255,
+              "stock": 34645300
+            },
+            {
+              "backport": 8064568,
+              "stock": 34434948,
+              "blood": 9445813
+            },
+            {
+              "backport": 8048127,
+              "blood": 9531962,
+              "stock": 34375067
+            }
+          ]
+        },
+        {
+          "tool": "snap-fast",
+          "case": "held-out records",
+          "command": "snap-fast single idx in.fq -o out.sam -t 1 --simd scalar",
+          "reads": 423,
+          "mapped": 416,
+          "reverse": 0,
+          "with_edits": 93,
+          "with_indels": 11,
+          "input_sha256": "0b8ca2008ba7ee3a96d24848bf09903b433630fe21adbe2bcd2ccef87b3470f6",
+          "index_sha256": "964ab4dc7b064d3d1f751a5fe5170c74face770821f297435f0d509661236414",
+          "sam_bytes": 126211,
+          "sam_sha256": "19db039400b329b5a661be049e7ab42b32487286b600b730abdbb773f3dcdd3b",
+          "stderr": "[snap-fast] single: reads=423 mapped=417 (98.58%) simd=scalar threads=1 device=cpu\n",
+          "automatic_untimed": {
+            "command": "snap-fast single idx in.fq -o out.sam -t 1",
+            "sam_sha256": "8ff2f9dba5689e694fa5050989fd2e7e4d7539721e8c682eb423b6454ab3b349",
+            "stderr": {
+              "stock": "[snap-fast] single: reads=423 mapped=417 (98.58%) simd=avx2 threads=1 device=cpu\n",
+              "blood": "[snap-fast] single: reads=423 mapped=417 (98.58%) simd=scalar threads=1 device=cpu\n",
+              "backport": "[snap-fast] single: reads=423 mapped=417 (98.58%) simd=avx2 threads=1 device=cpu\n"
+            }
+          },
+          "median_ms": {
+            "stock": 18.614693,
+            "blood": 6.8535015,
+            "backport": 6.105337
+          },
+          "speedup": {
+            "stock": 1,
+            "blood": 2.7160850552086404,
+            "backport": 3.048921460027514
+          },
+          "samples_ns": [
+            {
+              "stock": 18772943,
+              "blood": 6851528,
+              "backport": 6097142
+            },
+            {
+              "stock": 18560607,
+              "backport": 6092934,
+              "blood": 6852890
+            },
+            {
+              "blood": 6843102,
+              "stock": 18656886,
+              "backport": 6078557
+            },
+            {
+              "blood": 6795372,
+              "backport": 6089838,
+              "stock": 18752354
+            },
+            {
+              "backport": 6124724,
+              "stock": 18562270,
+              "blood": 6840698
+            },
+            {
+              "backport": 6106018,
+              "blood": 6829597,
+              "stock": 18617564
+            },
+            {
+              "stock": 18569294,
+              "blood": 6861998,
+              "backport": 6177631
+            },
+            {
+              "stock": 18885332,
+              "backport": 6103694,
+              "blood": 6863410
+            },
+            {
+              "blood": 6849213,
+              "stock": 18755400,
+              "backport": 6104656
+            },
+            {
+              "blood": 6875663,
+              "backport": 6132157,
+              "stock": 18642700
+            },
+            {
+              "backport": 6107721,
+              "stock": 18717950,
+              "blood": 6960290
+            },
+            {
+              "backport": 6101500,
+              "blood": 6853331,
+              "stock": 18594530
+            },
+            {
+              "stock": 18475649,
+              "blood": 6853672,
+              "backport": 6110457
+            },
+            {
+              "stock": 18542213,
+              "backport": 6069991,
+              "blood": 6869471
+            },
+            {
+              "blood": 6831370,
+              "stock": 18611822,
+              "backport": 6108904
+            },
+            {
+              "blood": 6949069,
+              "backport": 6079219,
+              "stock": 18605480
+            },
+            {
+              "backport": 6119634,
+              "stock": 18549106,
+              "blood": 9665842
+            },
+            {
+              "backport": 6165650,
+              "blood": 6859653,
+              "stock": 18895892
+            }
+          ]
+        },
+        {
+          "tool": "snap-fast",
+          "case": "distinct held-out sequences",
+          "command": "snap-fast single idx in.fq -o out.sam -t 1 --simd scalar",
+          "reads": 155,
+          "mapped": 148,
+          "reverse": 0,
+          "with_edits": 79,
+          "with_indels": 9,
+          "input_sha256": "e41a71f37c1a3ffeeafb8c1a98cdf6f0b7587297426edbbc5488bb6c366e88d7",
+          "index_sha256": "964ab4dc7b064d3d1f751a5fe5170c74face770821f297435f0d509661236414",
+          "sam_bytes": 54827,
+          "sam_sha256": "df2f4c62af3bfb66ecf7a79f2cde93c7b66e9ef96e816710ffdf89ff7ad9191c",
+          "stderr": "[snap-fast] single: reads=155 mapped=149 (96.13%) simd=scalar threads=1 device=cpu\n",
+          "automatic_untimed": {
+            "command": "snap-fast single idx in.fq -o out.sam -t 1",
+            "sam_sha256": "00023e1336d1b86114ea449dd6e2884a5af0aa457ae6b164a432ffdc194e6de7",
+            "stderr": {
+              "stock": "[snap-fast] single: reads=155 mapped=149 (96.13%) simd=avx2 threads=1 device=cpu\n",
+              "blood": "[snap-fast] single: reads=155 mapped=149 (96.13%) simd=scalar threads=1 device=cpu\n",
+              "backport": "[snap-fast] single: reads=155 mapped=149 (96.13%) simd=avx2 threads=1 device=cpu\n"
+            }
+          },
+          "median_ms": {
+            "stock": 6.1030475,
+            "blood": 6.7693845,
+            "backport": 6.064992
+          },
+          "speedup": {
+            "stock": 1,
+            "blood": 0.9015660877292462,
+            "backport": 1.006274616685397
+          },
+          "samples_ns": [
+            {
+              "stock": 6021220,
+              "blood": 6593426,
+              "backport": 5907088
+            },
+            {
+              "stock": 5998158,
+              "backport": 5888783,
+              "blood": 6518116
+            },
+            {
+              "blood": 6504401,
+              "stock": 5934810,
+              "backport": 5916355
+            },
+            {
+              "blood": 6501856,
+              "backport": 5892090,
+              "stock": 5985674
+            },
+            {
+              "backport": 5938256,
+              "stock": 6089828,
+              "blood": 6759767
+            },
+            {
+              "backport": 6067116,
+              "blood": 6765998,
+              "stock": 6143979
+            },
+            {
+              "stock": 6141454,
+              "blood": 6813176,
+              "backport": 6200705
+            },
+            {
+              "stock": 6671222,
+              "backport": 6176129,
+              "blood": 6841568
+            },
+            {
+              "blood": 6804911,
+              "stock": 6402982,
+              "backport": 6328283
+            },
+            {
+              "blood": 6772771,
+              "backport": 6062868,
+              "stock": 6074881
+            },
+            {
+              "backport": 6027412,
+              "stock": 6086773,
+              "blood": 6747213
+            },
+            {
+              "backport": 6116799,
+              "blood": 6786347,
+              "stock": 6257831
+            },
+            {
+              "stock": 6234939,
+              "blood": 6870032,
+              "backport": 6249636
+            },
+            {
+              "stock": 6222225,
+              "backport": 6147326,
+              "blood": 6927158
+            },
+            {
+              "blood": 6847079,
+              "stock": 6314467,
+              "backport": 6311491
+            },
+            {
+              "blood": 6898354,
+              "backport": 6091691,
+              "stock": 6116267
+            },
+            {
+              "backport": 5974132,
+              "stock": 5992106,
+              "blood": 6578408
+            },
+            {
+              "backport": 5914853,
+              "blood": 6540919,
+              "stock": 5966308
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

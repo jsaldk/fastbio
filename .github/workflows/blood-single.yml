@@ -1,7 +1,6 @@
 name: Blood single comparison
 on:
-  push:
-    branches: [experiments/blood-single]
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
