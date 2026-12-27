@@ -1,7 +1,6 @@
 name: Blood overlap comparison
 on:
-  push:
-    branches: [experiments/blood-overlap]
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:

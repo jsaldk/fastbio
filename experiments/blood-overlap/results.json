@@ -1,0 +1,781 @@
+{
+  "stock": "262b2dca8e17850554d390925573c661264e8fc5",
+  "runs": [
+    {
+      "run_id": 52137154442,
+      "job_id": 161217337922,
+      "commit": "676c716bfaf0777e726d64413a4501109e03a7d1",
+      "cpu_model": "AMD EPYC 9V45 96-Core Processor",
+      "rustc": "rustc 1.100.1",
+      "clang": "clang version 18.1.3",
+      "blood": "0.0.24",
+      "cases": [
+        {
+          "cpu": 0,
+          "lock_sha256": "c8b68d88abbe895d5fd3b817ae76e298314e0faea69a076367ce2ea8de6faf69",
+          "tool": "sga-fast",
+          "command": "overlap -m 40 -t 1 input.fa",
+          "input_bytes": 183109,
+          "input_sha256": "41c2776b6c099461d00f3dc4ae8b0a03a4270510e3cc053fd2cc759da4dd850f",
+          "output_sha256": "13e885d4502efa42bca7d31f2fc1d13288dbc78e6008d6e8d5e87a33f9fafbdc",
+          "output_bytes": 79640,
+          "members_ht_vt_ed": [
+            [
+              1,
+              150,
+              0
+            ]
+          ],
+          "median_ms": {
+            "stock": 4.3538755,
+            "blood": 4.890035,
+            "backport": 3.944065
+          },
+          "speedup": {
+            "stock": 1,
+            "blood": 0.8903567152382345,
+            "backport": 1.1039056151457949
+          },
+          "samples_ns": [
+            {
+              "stock": 5215986,
+              "blood": 5462454,
+              "backport": 3945742
+            },
+            {
+              "stock": 4347071,
+              "backport": 3911081,
+              "blood": 4897592
+            },
+            {
+              "blood": 4887537,
+              "stock": 4347361,
+              "backport": 3981285
+            },
+            {
+              "blood": 4912573,
+              "backport": 3945612,
+              "stock": 4327912
+            },
+            {
+              "backport": 3936519,
+              "stock": 4373400,
+              "blood": 4850562
+            },
+            {
+              "backport": 3931962,
+              "blood": 5629632,
+              "stock": 4363986
+            },
+            {
+              "stock": 4338628,
+              "blood": 4897301,
+              "backport": 3943148
+            },
+            {
+              "stock": 4330085,
+              "backport": 3930910,
+              "blood": 4884132
+            },
+            {
+              "blood": 4898262,
+              "stock": 4345217,
+              "backport": 3971861
+            },
+            {
+              "blood": 4900406,
+              "backport": 4075666,
+              "stock": 4559407
+            },
+            {
+              "backport": 4052872,
+              "stock": 4370456,
+              "blood": 4877902
+            },
+            {
+              "backport": 3957240,
+              "blood": 4883820,
+              "stock": 4363044
+            },
+            {
+              "stock": 4331828,
+              "blood": 4887757,
+              "backport": 3934906
+            },
+            {
+              "stock": 4360390,
+              "backport": 3940685,
+              "blood": 4882338
+            },
+            {
+              "blood": 4881277,
+              "stock": 4327451,
+              "backport": 3937781
+            },
+            {
+              "blood": 4874316,
+              "backport": 3929378,
+              "stock": 4315073
+            },
+            {
+              "backport": 3944982,
+              "stock": 4367301,
+              "blood": 4903159
+            },
+            {
+              "backport": 3988717,
+              "blood": 4892313,
+              "stock": 4484916
+            }
+          ]
+        },
+        {
+          "cpu": 0,
+          "lock_sha256": "c8b68d88abbe895d5fd3b817ae76e298314e0faea69a076367ce2ea8de6faf69",
+          "tool": "sga-fast",
+          "command": "overlap -m 40 -t 1 input.fq",
+          "input_bytes": 188685,
+          "input_sha256": "5e498448a002f539149523d2ce2e5342ec031a48829d0c713924d782aa1fa5f3",
+          "output_sha256": "55ac36ceacf5af7b576d5c114368b420c465c95cca58377acc5316dde4886d6a",
+          "output_bytes": 216163,
+          "members_ht_vt_ed": [
+            [
+              1,
+              846,
+              0
+            ],
+            [
+              0,
+              0,
+              32768
+            ],
+            [
+              0,
+              0,
+              1793
+            ]
+          ],
+          "median_ms": {
+            "stock": 8.8931225,
+            "blood": 7.079284,
+            "backport": 9.4376695
+          },
+          "speedup": {
+            "stock": 1,
+            "blood": 1.2562177898216826,
+            "backport": 0.9423006919239968
+          },
+          "samples_ns": [
+            {
+              "stock": 8997102,
+              "blood": 7088628,
+              "backport": 9534534
+            },
+            {
+              "stock": 8898106,
+              "backport": 9904986,
+              "blood": 7426061
+            },
+            {
+              "blood": 7411158,
+              "stock": 9063131,
+              "backport": 9595796
+            },
+            {
+              "blood": 7040166,
+              "backport": 9374325,
+              "stock": 8890003
+            },
+            {
+              "backport": 9415477,
+              "stock": 8842903,
+              "blood": 7128817
+            },
+            {
+              "backport": 9436578,
+              "blood": 7414724,
+              "stock": 9090122
+            },
+            {
+              "stock": 11936875,
+              "blood": 7415144,
+              "backport": 9704107
+            },
+            {
+              "stock": 8985506,
+              "backport": 9451851,
+              "blood": 7170670
+            },
+            {
+              "blood": 7050371,
+              "stock": 8925166,
+              "backport": 9363229
+            },
+            {
+              "blood": 7069940,
+              "backport": 9306304,
+              "stock": 8842833
+            },
+            {
+              "backport": 9408296,
+              "stock": 8845437,
+              "blood": 7038383
+            },
+            {
+              "backport": 10234878,
+              "blood": 8063020,
+              "stock": 9525631
+            },
+            {
+              "stock": 8863744,
+              "blood": 7049329,
+              "backport": 9484380
+            },
+            {
+              "stock": 8833869,
+              "backport": 9438761,
+              "blood": 7049530
+            },
+            {
+              "blood": 7022088,
+              "stock": 8841090,
+              "backport": 9563237
+            },
+            {
+              "blood": 7108357,
+              "backport": 9422257,
+              "stock": 8894770
+            },
+            {
+              "backport": 9415898,
+              "stock": 8817425,
+              "blood": 7013186
+            },
+            {
+              "backport": 9189860,
+              "blood": 7010982,
+              "stock": 8891475
+            }
+          ]
+        },
+        {
+          "cpu": 0,
+          "lock_sha256": "c8b68d88abbe895d5fd3b817ae76e298314e0faea69a076367ce2ea8de6faf69",
+          "tool": "sga-fast",
+          "command": "overlap -m 15 -t 1 input.fq.gz",
+          "input_bytes": 22584,
+          "input_sha256": "24f0d96ade661c5ac4f852f067bbce53170c0d9c41d03993116a5fed86f1feeb",
+          "output_sha256": "c379f7f03ddb28a9086ac0fd2d34c774fc8022612ca6b052bebd94147c458123",
+          "output_bytes": 216392,
+          "members_ht_vt_ed": [
+            [
+              1,
+              846,
+              0
+            ],
+            [
+              0,
+              0,
+              32768
+            ],
+            [
+              0,
+              0,
+              1828
+            ]
+          ],
+          "median_ms": {
+            "stock": 9.1725645,
+            "blood": 7.3879185,
+            "backport": 9.7367605
+          },
+          "speedup": {
+            "stock": 1,
+            "blood": 1.2415627622313377,
+            "backport": 0.9420550603047081
+          },
+          "samples_ns": [
+            {
+              "stock": 9749765,
+              "blood": 7448314,
+              "backport": 9721052
+            },
+            {
+              "stock": 9071033,
+              "backport": 9783475,
+              "blood": 7339141
+            },
+            {
+              "blood": 7333132,
+              "stock": 9145033,
+              "backport": 9633331
+            },
+            {
+              "blood": 7463156,
+              "backport": 10359393,
+              "stock": 9297661
+            },
+            {
+              "backport": 9664207,
+              "stock": 9158514,
+              "blood": 7385420
+            },
+            {
+              "backport": 9619070,
+              "blood": 7383206,
+              "stock": 9085235
+            },
+            {
+              "stock": 9047118,
+              "blood": 7330418,
+              "backport": 9742484
+            },
+            {
+              "stock": 9033847,
+              "backport": 9731037,
+              "blood": 7445379
+            },
+            {
+              "blood": 7399972,
+              "stock": 9186615,
+              "backport": 10061718
+            },
+            {
+              "blood": 7759486,
+              "backport": 10238783,
+              "stock": 9628363
+            },
+            {
+              "backport": 10168398,
+              "stock": 9507463,
+              "blood": 7644625
+            },
+            {
+              "backport": 10089540,
+              "blood": 7576995,
+              "stock": 9429086
+            },
+            {
+              "stock": 9266844,
+              "blood": 7526920,
+              "backport": 9793309
+            },
+            {
+              "stock": 9206023,
+              "backport": 9687922,
+              "blood": 7330557
+            },
+            {
+              "blood": 7313853,
+              "stock": 9038653,
+              "backport": 9688612
+            },
+            {
+              "blood": 7295485,
+              "backport": 9647121,
+              "stock": 9023922
+            },
+            {
+              "backport": 10448024,
+              "stock": 9220445,
+              "blood": 7390417
+            },
+            {
+              "backport": 9688443,
+              "blood": 7323827,
+              "stock": 9136650
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "run_id": 52137342914,
+      "job_id": 161217939608,
+      "commit": "d16156f27a7b3eb9d5e57e2a4325a087c7d42b07",
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "rustc": "rustc 1.100.1",
+      "clang": "clang version 18.1.3",
+      "blood": "0.0.24",
+      "cases": [
+        {
+          "cpu": 0,
+          "lock_sha256": "c8b68d88abbe895d5fd3b817ae76e298314e0faea69a076367ce2ea8de6faf69",
+          "tool": "sga-fast",
+          "command": "overlap -m 40 -t 1 input.fa",
+          "input_bytes": 183109,
+          "input_sha256": "41c2776b6c099461d00f3dc4ae8b0a03a4270510e3cc053fd2cc759da4dd850f",
+          "output_sha256": "13e885d4502efa42bca7d31f2fc1d13288dbc78e6008d6e8d5e87a33f9fafbdc",
+          "output_bytes": 79640,
+          "members_ht_vt_ed": [
+            [
+              1,
+              150,
+              0
+            ]
+          ],
+          "median_ms": {
+            "stock": 5.7135385,
+            "blood": 6.41316,
+            "backport": 5.2012895
+          },
+          "speedup": {
+            "stock": 1,
+            "blood": 0.8909084601039113,
+            "backport": 1.0984850006906943
+          },
+          "samples_ns": [
+            {
+              "stock": 5683948,
+              "blood": 6381857,
+              "backport": 5173078
+            },
+            {
+              "stock": 5717870,
+              "backport": 5195348,
+              "blood": 6385454
+            },
+            {
+              "blood": 6386155,
+              "stock": 5736086,
+              "backport": 5189127
+            },
+            {
+              "blood": 6388429,
+              "backport": 5174190,
+              "stock": 5728441
+            },
+            {
+              "backport": 5179328,
+              "stock": 5687284,
+              "blood": 6417994
+            },
+            {
+              "backport": 5388568,
+              "blood": 6414938,
+              "stock": 5717910
+            },
+            {
+              "stock": 5705288,
+              "blood": 6393748,
+              "backport": 5228561
+            },
+            {
+              "stock": 5686342,
+              "backport": 5216618,
+              "blood": 6440726
+            },
+            {
+              "blood": 6484909,
+              "stock": 5712141,
+              "backport": 5201841
+            },
+            {
+              "blood": 6399209,
+              "backport": 5190910,
+              "stock": 5694829
+            },
+            {
+              "backport": 5223230,
+              "stock": 5718192,
+              "blood": 6425999
+            },
+            {
+              "backport": 5246404,
+              "blood": 6467146,
+              "stock": 5714936
+            },
+            {
+              "stock": 5688266,
+              "blood": 6528540,
+              "backport": 5414066
+            },
+            {
+              "stock": 5909006,
+              "backport": 5340449,
+              "blood": 6521537
+            },
+            {
+              "blood": 6411382,
+              "stock": 5834758,
+              "backport": 5233409
+            },
+            {
+              "blood": 6380675,
+              "backport": 5193435,
+              "stock": 5683948
+            },
+            {
+              "backport": 5200738,
+              "stock": 5660454,
+              "blood": 6401814
+            },
+            {
+              "backport": 5190659,
+              "blood": 6452958,
+              "stock": 5755682
+            }
+          ]
+        },
+        {
+          "cpu": 0,
+          "lock_sha256": "c8b68d88abbe895d5fd3b817ae76e298314e0faea69a076367ce2ea8de6faf69",
+          "tool": "sga-fast",
+          "command": "overlap -m 40 -t 1 input.fq",
+          "input_bytes": 188685,
+          "input_sha256": "5e498448a002f539149523d2ce2e5342ec031a48829d0c713924d782aa1fa5f3",
+          "output_sha256": "55ac36ceacf5af7b576d5c114368b420c465c95cca58377acc5316dde4886d6a",
+          "output_bytes": 216163,
+          "members_ht_vt_ed": [
+            [
+              1,
+              846,
+              0
+            ],
+            [
+              0,
+              0,
+              32768
+            ],
+            [
+              0,
+              0,
+              1793
+            ]
+          ],
+          "median_ms": {
+            "stock": 13.3028575,
+            "blood": 11.1035985,
+            "backport": 11.2603255
+          },
+          "speedup": {
+            "stock": 1,
+            "blood": 1.1980672301866822,
+            "backport": 1.181391914469968
+          },
+          "samples_ns": [
+            {
+              "stock": 13410868,
+              "blood": 11144019,
+              "backport": 11270264
+            },
+            {
+              "stock": 13296925,
+              "backport": 11256278,
+              "blood": 11127739
+            },
+            {
+              "blood": 11125905,
+              "stock": 13273071,
+              "backport": 11245999
+            },
+            {
+              "blood": 11098855,
+              "backport": 11253422,
+              "stock": 13304150
+            },
+            {
+              "backport": 11272688,
+              "stock": 13255127,
+              "blood": 11103994
+            },
+            {
+              "backport": 11209802,
+              "blood": 11005221,
+              "stock": 13301565
+            },
+            {
+              "stock": 13407351,
+              "blood": 11185596,
+              "backport": 11301262
+            },
+            {
+              "stock": 13311834,
+              "backport": 11264373,
+              "blood": 11042741
+            },
+            {
+              "blood": 11072166,
+              "stock": 13250970,
+              "backport": 11294329
+            },
+            {
+              "blood": 11156903,
+              "backport": 11207227,
+              "stock": 13322744
+            },
+            {
+              "backport": 11334895,
+              "stock": 13279263,
+              "blood": 11159298
+            },
+            {
+              "backport": 11280613,
+              "blood": 11051757,
+              "stock": 13258495
+            },
+            {
+              "stock": 13211797,
+              "blood": 11130344,
+              "backport": 11225951
+            },
+            {
+              "stock": 13372096,
+              "backport": 11204873,
+              "blood": 11070502
+            },
+            {
+              "blood": 11012775,
+              "stock": 13495095,
+              "backport": 11453445
+            },
+            {
+              "blood": 11124172,
+              "backport": 11193080,
+              "stock": 13314919
+            },
+            {
+              "backport": 11395337,
+              "stock": 13268072,
+              "blood": 11103203
+            },
+            {
+              "backport": 11113772,
+              "blood": 11044244,
+              "stock": 13322062
+            }
+          ]
+        },
+        {
+          "cpu": 0,
+          "lock_sha256": "c8b68d88abbe895d5fd3b817ae76e298314e0faea69a076367ce2ea8de6faf69",
+          "tool": "sga-fast",
+          "command": "overlap -m 15 -t 1 input.fq.gz",
+          "input_bytes": 22584,
+          "input_sha256": "24f0d96ade661c5ac4f852f067bbce53170c0d9c41d03993116a5fed86f1feeb",
+          "output_sha256": "c379f7f03ddb28a9086ac0fd2d34c774fc8022612ca6b052bebd94147c458123",
+          "output_bytes": 216392,
+          "members_ht_vt_ed": [
+            [
+              1,
+              846,
+              0
+            ],
+            [
+              0,
+              0,
+              32768
+            ],
+            [
+              0,
+              0,
+              1828
+            ]
+          ],
+          "median_ms": {
+            "stock": 13.4869845,
+            "blood": 11.63344,
+            "backport": 11.800651
+          },
+          "speedup": {
+            "stock": 1,
+            "blood": 1.1593290118829855,
+            "backport": 1.1429017348280193
+          },
+          "samples_ns": [
+            {
+              "stock": 13407011,
+              "blood": 11662153,
+              "backport": 11727075
+            },
+            {
+              "stock": 13433179,
+              "backport": 11737613,
+              "blood": 11567147
+            },
+            {
+              "blood": 11456020,
+              "stock": 13459279,
+              "backport": 11800150
+            },
+            {
+              "blood": 11546468,
+              "backport": 11760727,
+              "stock": 13466251
+            },
+            {
+              "backport": 11900707,
+              "stock": 13594530,
+              "blood": 11676981
+            },
+            {
+              "backport": 11804678,
+              "blood": 11660490,
+              "stock": 13707850
+            },
+            {
+              "stock": 13507718,
+              "blood": 11659108,
+              "backport": 11860824
+            },
+            {
+              "stock": 13773843,
+              "backport": 11957323,
+              "blood": 11689915
+            },
+            {
+              "blood": 11550435,
+              "stock": 13564784,
+              "backport": 11745759
+            },
+            {
+              "blood": 11458364,
+              "backport": 11698160,
+              "stock": 13417661
+            },
+            {
+              "backport": 11714150,
+              "stock": 13443088,
+              "blood": 11626337
+            },
+            {
+              "backport": 11748154,
+              "blood": 11521371,
+              "stock": 13521504
+            },
+            {
+              "stock": 13451804,
+              "blood": 11641365,
+              "backport": 11845604
+            },
+            {
+              "stock": 13420095,
+              "backport": 11801152,
+              "blood": 11686910
+            },
+            {
+              "blood": 11640543,
+              "stock": 13605210,
+              "backport": 11936654
+            },
+            {
+              "blood": 11763011,
+              "backport": 11818664,
+              "stock": 13565165
+            },
+            {
+              "backport": 11808096,
+              "stock": 13425756,
+              "blood": 11528926
+            },
+            {
+              "backport": 11733296,
+              "blood": 11478731,
+              "stock": 13512467
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
