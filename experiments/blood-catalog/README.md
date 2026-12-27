@@ -68,7 +68,30 @@ pins the release assets and the real data fixture by SHA-256.
 `four.py` runs the two profiles independently. Limit claims to the tested
 input and command flags. Boundary tests are excluded from timings.
 
-### First real input
+### Two real inputs with the vectorized Rust backport
+
+[Raw trials](four-sse2.json) · [GitHub runner](https://github.com/jsaldk/fastbio/actions/runs/52152279697) · [Second input](https://github.com/nf-core/test-datasets/blob/9dd6d014f560e182047992834a8d267214fbccd1/testdata/GSE110004/SRR6357070_1.fastq.gz)
+
+On one Intel Xeon 6975P-C core, all 192 four-way timed rounds matched
+the v3.5.19 release. Read the following as paired median speedups for
+converting uncompressed FASTQ to stdout. Decompression and input staging
+are outside timing. Both conversion commands use the same candidates.
+
+| Command and records | Pure Blood | Rust port | ASM |
+|---|---:|---:|---:|
+| seqtk-fast seq -A, 846 | 1.390× | 1.340× | 3.119× |
+| seqkit-fast fq2fa, 846 | 1.670× | 1.633× | 3.803× |
+| seqtk-fast seq -A, 50,000 | 1.051× | 1.063× | 1.117× |
+| seqkit-fast fq2fa, 50,000 | 1.172× | 1.200× | 1.247× |
+
+The second file contains 12,776,642 uncompressed bytes. Assembly won 46/48
+pairs on seqtk-fast and 48/48 on seqkit-fast for this input. The original
+[scalar Rust scan](https://github.com/jsaldk/fastbio/actions/runs/52152130332)
+trailed stock on this file at 0.691× and 0.719×. That run used a different
+CPU, so compare implementations within each run. These trials do not
+establish large-file throughput or a memory advantage.
+
+### First real input with the initial scalar Rust backport
 
 [Raw trials](four-results.json) · [GitHub runner log](https://github.com/jsaldk/fastbio/actions/runs/52151797445) · [Input](https://github.com/ctglab/isoworm/blob/bc7ec483ba62cf36dbb2a943517b01e4d2fca4a7/results/polyA/fastq/SRR14510134/SRR14510134_fastq_1_clean.fq)
 
@@ -101,7 +124,7 @@ python3 -B replay.py --tool seqtk-fast --stock "$STOCK" --blood "$BLOOD_BIN" \
     --backport "$PORT" --fixture "$FIXTURE" -- seq -A in.fq
 ```
 
-The default gives twelve rounds covering all six orders twice. The runner
+The three-way default gives twelve rounds covering all six orders twice. The runner
 checks every output file, relative name, ordinary mode, stdout, stderr,
 exit status and input state against a reference run before reporting
 any speed. A speedup above one favors the candidate. A matching isolated

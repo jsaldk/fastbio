@@ -1,0 +1,1370 @@
+{
+  "commit": "284c4ba6c631b815d4908a386cc6bdee6acc4991",
+  "workflow": "https://github.com/jsaldk/fastbio/actions/runs/52152279697",
+  "release": "v3.5.19",
+  "cpu": "Intel Xeon 6975P-C",
+  "inputs": [
+    {
+      "id": "SRR14510134",
+      "records": 846,
+      "bytes": 188685
+    },
+    {
+      "id": "SRR6357070_1",
+      "records": 50000,
+      "bytes": 12776642,
+      "source": "https://github.com/nf-core/test-datasets/blob/9dd6d014f560e182047992834a8d267214fbccd1/testdata/GSE110004/SRR6357070_1.fastq.gz"
+    }
+  ],
+  "note": "One CPU. Includes process startup. Peak RSS includes launcher high-water mark. No memory ranking.",
+  "results": [
+    {
+      "tool": "seqtk-fast",
+      "sha256": {
+        "stock": "d1c962b46e69d81320a38615e1a2ae7879baa45677eb9d5a73ee8ebe290b1eda",
+        "blood": "1fe3e1acad31ebda6a0f01cd2065925fa7638ab0cb1af5ccf364584749207745",
+        "backport": "f528a5fad68ef35c68495122ad41bbd708204b78259b8bb9cb195073bb8b4e9e",
+        "asm": "f57a652f972a9d930ab32ca32a22836a637f6bde600b8fa0fbacd36dfb4d29d6"
+      },
+      "inputs": {
+        "in.fq": [
+          33188,
+          "5e498448a002f539149523d2ce2e5342ec031a48829d0c713924d782aa1fa5f3"
+        ]
+      },
+      "outputs": {
+        "code": 0,
+        "streams": [
+          "60839cd3736049ca63518413a22232992cb431f6aebb62c9049cffeab2bd9efb",
+          "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        ],
+        "files": {
+          "in.fq": [
+            33188,
+            "5e498448a002f539149523d2ce2e5342ec031a48829d0c713924d782aa1fa5f3"
+          ]
+        }
+      },
+      "samples_ns": [
+        {
+          "backport": 690253,
+          "blood": 645099,
+          "asm": 282697,
+          "stock": 911399
+        },
+        {
+          "backport": 678924,
+          "stock": 909951,
+          "blood": 654298,
+          "asm": 303445
+        },
+        {
+          "blood": 623802,
+          "stock": 925476,
+          "asm": 289823,
+          "backport": 653418
+        },
+        {
+          "stock": 906696,
+          "backport": 678935,
+          "blood": 648542,
+          "asm": 289952
+        },
+        {
+          "stock": 899919,
+          "blood": 626147,
+          "asm": 282932,
+          "backport": 676882
+        },
+        {
+          "asm": 285326,
+          "backport": 654801,
+          "blood": 650782,
+          "stock": 862894
+        },
+        {
+          "asm": 315422,
+          "backport": 768325,
+          "blood": 844207,
+          "stock": 1224032
+        },
+        {
+          "stock": 1177542,
+          "blood": 825486,
+          "backport": 878712,
+          "asm": 405279
+        },
+        {
+          "blood": 848903,
+          "backport": 838984,
+          "asm": 366584,
+          "stock": 1188295
+        },
+        {
+          "backport": 857385,
+          "asm": 370244,
+          "stock": 1225285,
+          "blood": 904769
+        },
+        {
+          "blood": 842231,
+          "stock": 1170681,
+          "backport": 880254,
+          "asm": 398344
+        },
+        {
+          "blood": 893020,
+          "stock": 1207539,
+          "backport": 882117,
+          "asm": 408419
+        },
+        {
+          "blood": 863448,
+          "asm": 376456,
+          "stock": 1199467,
+          "backport": 875012
+        },
+        {
+          "backport": 933076,
+          "stock": 1197373,
+          "asm": 369735,
+          "blood": 852183
+        },
+        {
+          "backport": 930746,
+          "blood": 646227,
+          "stock": 908036,
+          "asm": 286783
+        },
+        {
+          "blood": 662113,
+          "stock": 910696,
+          "asm": 286422,
+          "backport": 671559
+        },
+        {
+          "backport": 659680,
+          "asm": 281744,
+          "blood": 650626,
+          "stock": 914726
+        },
+        {
+          "asm": 319619,
+          "blood": 646192,
+          "backport": 655933,
+          "stock": 886308
+        },
+        {
+          "blood": 656619,
+          "asm": 350785,
+          "backport": 686738,
+          "stock": 912238
+        },
+        {
+          "backport": 663482,
+          "stock": 918052,
+          "asm": 292966,
+          "blood": 670583
+        },
+        {
+          "stock": 882403,
+          "blood": 651540,
+          "backport": 652500,
+          "asm": 285412
+        },
+        {
+          "blood": 726235,
+          "asm": 289014,
+          "stock": 889524,
+          "backport": 686531
+        },
+        {
+          "asm": 286149,
+          "blood": 658526,
+          "stock": 890354,
+          "backport": 669135
+        },
+        {
+          "stock": 875663,
+          "asm": 311246,
+          "backport": 664087,
+          "blood": 644055
+        },
+        {
+          "stock": 951513,
+          "backport": 671400,
+          "asm": 312768,
+          "blood": 650747
+        },
+        {
+          "blood": 627118,
+          "backport": 685616,
+          "stock": 895603,
+          "asm": 285947
+        },
+        {
+          "stock": 954896,
+          "blood": 650173,
+          "asm": 303489,
+          "backport": 758091
+        },
+        {
+          "asm": 314771,
+          "backport": 682180,
+          "stock": 962629,
+          "blood": 624338
+        },
+        {
+          "asm": 284932,
+          "stock": 941836,
+          "backport": 672324,
+          "blood": 654050
+        },
+        {
+          "backport": 667572,
+          "blood": 662584,
+          "asm": 287023,
+          "stock": 894875
+        },
+        {
+          "asm": 282960,
+          "blood": 622556,
+          "stock": 883424,
+          "backport": 664868
+        },
+        {
+          "backport": 726127,
+          "stock": 880059,
+          "blood": 650799,
+          "asm": 279715
+        },
+        {
+          "backport": 667744,
+          "asm": 321254,
+          "stock": 930400,
+          "blood": 659411
+        },
+        {
+          "backport": 638592,
+          "asm": 284717,
+          "blood": 650641,
+          "stock": 859789
+        },
+        {
+          "stock": 913416,
+          "asm": 279618,
+          "blood": 648368,
+          "backport": 662898
+        },
+        {
+          "asm": 305187,
+          "stock": 895105,
+          "backport": 640565,
+          "blood": 650417
+        },
+        {
+          "stock": 883083,
+          "backport": 664133,
+          "asm": 282960,
+          "blood": 630435
+        },
+        {
+          "asm": 276489,
+          "blood": 651216,
+          "backport": 646836,
+          "stock": 895042
+        },
+        {
+          "blood": 622763,
+          "asm": 280650,
+          "backport": 674595,
+          "stock": 885487
+        },
+        {
+          "asm": 365888,
+          "stock": 899265,
+          "blood": 661518,
+          "backport": 644593
+        },
+        {
+          "blood": 653095,
+          "backport": 671814,
+          "asm": 282696,
+          "stock": 902132
+        },
+        {
+          "stock": 928268,
+          "asm": 318559,
+          "backport": 661562,
+          "blood": 732813
+        },
+        {
+          "stock": 898609,
+          "asm": 283286,
+          "blood": 668929,
+          "backport": 653989
+        },
+        {
+          "backport": 670241,
+          "blood": 697983,
+          "stock": 897721,
+          "asm": 289157
+        },
+        {
+          "blood": 621152,
+          "backport": 663574,
+          "stock": 862492,
+          "asm": 321177
+        },
+        {
+          "asm": 314315,
+          "backport": 675939,
+          "stock": 900539,
+          "blood": 634541
+        },
+        {
+          "asm": 286818,
+          "stock": 893215,
+          "blood": 627380,
+          "backport": 698418
+        },
+        {
+          "stock": 907370,
+          "backport": 681068,
+          "blood": 672191,
+          "asm": 312317
+        }
+      ],
+      "exact": true,
+      "median_ms": {
+        "stock": 0.907033,
+        "blood": 0.651378,
+        "backport": 0.672069,
+        "asm": 0.2898875
+      },
+      "max_rss_kib": {
+        "stock": 20364,
+        "blood": 20364,
+        "backport": 20364,
+        "asm": 20364
+      },
+      "speedup": {
+        "stock": 1,
+        "blood": 1.389635958951239,
+        "backport": 1.3403880746977261,
+        "asm": 3.119328621992616
+      }
+    },
+    {
+      "tool": "seqkit-fast",
+      "sha256": {
+        "stock": "91aa56029b4914f1c7cebbc6e1abc22baee83e8a1a38821ad8ac1e5cc2f2627b",
+        "blood": "1fe3e1acad31ebda6a0f01cd2065925fa7638ab0cb1af5ccf364584749207745",
+        "backport": "f528a5fad68ef35c68495122ad41bbd708204b78259b8bb9cb195073bb8b4e9e",
+        "asm": "f57a652f972a9d930ab32ca32a22836a637f6bde600b8fa0fbacd36dfb4d29d6"
+      },
+      "inputs": {
+        "in.fq": [
+          33188,
+          "5e498448a002f539149523d2ce2e5342ec031a48829d0c713924d782aa1fa5f3"
+        ]
+      },
+      "outputs": {
+        "code": 0,
+        "streams": [
+          "60839cd3736049ca63518413a22232992cb431f6aebb62c9049cffeab2bd9efb",
+          "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        ],
+        "files": {
+          "in.fq": [
+            33188,
+            "5e498448a002f539149523d2ce2e5342ec031a48829d0c713924d782aa1fa5f3"
+          ]
+        }
+      },
+      "samples_ns": [
+        {
+          "backport": 683468,
+          "blood": 716627,
+          "asm": 315448,
+          "stock": 1133644
+        },
+        {
+          "backport": 705458,
+          "stock": 1097601,
+          "blood": 628564,
+          "asm": 314702
+        },
+        {
+          "blood": 673011,
+          "stock": 1165426,
+          "asm": 296837,
+          "backport": 670108
+        },
+        {
+          "stock": 1122421,
+          "backport": 667438,
+          "blood": 624517,
+          "asm": 279830
+        },
+        {
+          "stock": 1103512,
+          "blood": 683495,
+          "asm": 298248,
+          "backport": 641766
+        },
+        {
+          "asm": 280105,
+          "backport": 669623,
+          "blood": 632005,
+          "stock": 1118215
+        },
+        {
+          "asm": 285460,
+          "backport": 687621,
+          "blood": 621870,
+          "stock": 1109076
+        },
+        {
+          "stock": 1101347,
+          "blood": 665038,
+          "backport": 685507,
+          "asm": 283183
+        },
+        {
+          "blood": 665883,
+          "backport": 680428,
+          "asm": 294604,
+          "stock": 1092159
+        },
+        {
+          "backport": 694187,
+          "asm": 310297,
+          "stock": 1099117,
+          "blood": 685661
+        },
+        {
+          "blood": 635542,
+          "stock": 1087561,
+          "backport": 668521,
+          "asm": 282105
+        },
+        {
+          "blood": 629939,
+          "stock": 1093620,
+          "backport": 673639,
+          "asm": 311433
+        },
+        {
+          "blood": 673947,
+          "asm": 284725,
+          "stock": 1132469,
+          "backport": 677227
+        },
+        {
+          "backport": 687730,
+          "stock": 1103038,
+          "asm": 289228,
+          "blood": 750172
+        },
+        {
+          "backport": 684474,
+          "blood": 653990,
+          "stock": 1070286,
+          "asm": 311201
+        },
+        {
+          "blood": 665561,
+          "stock": 1084399,
+          "asm": 282838,
+          "backport": 648547
+        },
+        {
+          "backport": 690176,
+          "asm": 281006,
+          "blood": 624726,
+          "stock": 1102848
+        },
+        {
+          "asm": 287703,
+          "blood": 708069,
+          "backport": 666407,
+          "stock": 1091709
+        },
+        {
+          "blood": 675051,
+          "asm": 281461,
+          "backport": 645908,
+          "stock": 1111253
+        },
+        {
+          "backport": 689868,
+          "stock": 1136443,
+          "asm": 320973,
+          "blood": 664186
+        },
+        {
+          "stock": 1098193,
+          "blood": 674546,
+          "backport": 671152,
+          "asm": 308262
+        },
+        {
+          "blood": 667088,
+          "asm": 376009,
+          "stock": 1115031,
+          "backport": 681287
+        },
+        {
+          "asm": 284451,
+          "blood": 663876,
+          "stock": 1080892,
+          "backport": 680213
+        },
+        {
+          "stock": 1088089,
+          "asm": 283284,
+          "backport": 663215,
+          "blood": 673039
+        },
+        {
+          "stock": 1069948,
+          "backport": 652276,
+          "asm": 284453,
+          "blood": 660545
+        },
+        {
+          "blood": 631805,
+          "backport": 748815,
+          "stock": 1101332,
+          "asm": 283881
+        },
+        {
+          "stock": 1068349,
+          "blood": 630581,
+          "asm": 284267,
+          "backport": 667204
+        },
+        {
+          "asm": 281062,
+          "backport": 638315,
+          "stock": 1092519,
+          "blood": 666473
+        },
+        {
+          "asm": 367280,
+          "stock": 1090659,
+          "backport": 677976,
+          "blood": 650281
+        },
+        {
+          "backport": 659928,
+          "blood": 627647,
+          "asm": 309545,
+          "stock": 1061414
+        },
+        {
+          "asm": 280624,
+          "blood": 661244,
+          "stock": 1069414,
+          "backport": 640453
+        },
+        {
+          "backport": 678711,
+          "stock": 1113137,
+          "blood": 645041,
+          "asm": 281783
+        },
+        {
+          "backport": 706725,
+          "asm": 279735,
+          "stock": 1087166,
+          "blood": 688159
+        },
+        {
+          "backport": 669676,
+          "asm": 317291,
+          "blood": 679230,
+          "stock": 1074604
+        },
+        {
+          "stock": 1168494,
+          "asm": 303587,
+          "blood": 663043,
+          "backport": 682492
+        },
+        {
+          "asm": 303477,
+          "stock": 1082477,
+          "backport": 648521,
+          "blood": 645019
+        },
+        {
+          "stock": 1120997,
+          "backport": 661867,
+          "asm": 283510,
+          "blood": 696380
+        },
+        {
+          "asm": 302532,
+          "blood": 619894,
+          "backport": 687785,
+          "stock": 1079903
+        },
+        {
+          "blood": 663890,
+          "asm": 275734,
+          "backport": 675176,
+          "stock": 1135244
+        },
+        {
+          "asm": 311961,
+          "stock": 1098709,
+          "blood": 676725,
+          "backport": 673957
+        },
+        {
+          "blood": 655841,
+          "backport": 638271,
+          "asm": 304598,
+          "stock": 1065522
+        },
+        {
+          "stock": 1067664,
+          "asm": 280901,
+          "backport": 683481,
+          "blood": 635661
+        },
+        {
+          "stock": 1064792,
+          "asm": 276605,
+          "blood": 643352,
+          "backport": 663754
+        },
+        {
+          "backport": 663402,
+          "blood": 657498,
+          "stock": 1128536,
+          "asm": 299941
+        },
+        {
+          "blood": 617729,
+          "backport": 716874,
+          "stock": 1075805,
+          "asm": 282783
+        },
+        {
+          "asm": 276036,
+          "backport": 668533,
+          "stock": 1077497,
+          "blood": 657888
+        },
+        {
+          "asm": 290387,
+          "stock": 1114058,
+          "blood": 647593,
+          "backport": 671625
+        },
+        {
+          "stock": 1062787,
+          "backport": 678936,
+          "blood": 637319,
+          "asm": 304880
+        }
+      ],
+      "exact": true,
+      "median_ms": {
+        "stock": 1.0956105,
+        "blood": 0.6608945,
+        "backport": 0.673798,
+        "asm": 0.2865815
+      },
+      "max_rss_kib": {
+        "stock": 20364,
+        "blood": 20364,
+        "backport": 20364,
+        "asm": 20364
+      },
+      "speedup": {
+        "stock": 1,
+        "blood": 1.6695402229260046,
+        "backport": 1.633258328865557,
+        "asm": 3.8026016580003352
+      }
+    },
+    {
+      "tool": "seqtk-fast",
+      "sha256": {
+        "stock": "d1c962b46e69d81320a38615e1a2ae7879baa45677eb9d5a73ee8ebe290b1eda",
+        "blood": "1fe3e1acad31ebda6a0f01cd2065925fa7638ab0cb1af5ccf364584749207745",
+        "backport": "f528a5fad68ef35c68495122ad41bbd708204b78259b8bb9cb195073bb8b4e9e",
+        "asm": "f57a652f972a9d930ab32ca32a22836a637f6bde600b8fa0fbacd36dfb4d29d6"
+      },
+      "inputs": {
+        "in.fq": [
+          33188,
+          "bb18785a193ad3f2dac1f21388625df9610304b99fc4b230df36314e25180fa6"
+        ]
+      },
+      "outputs": {
+        "code": 0,
+        "streams": [
+          "2094483fab1412fc7cb66c3b16dc6466871b850fc1145204dc5e4559b89f12e2",
+          "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        ],
+        "files": {
+          "in.fq": [
+            33188,
+            "bb18785a193ad3f2dac1f21388625df9610304b99fc4b230df36314e25180fa6"
+          ]
+        }
+      },
+      "samples_ns": [
+        {
+          "backport": 7029783,
+          "blood": 6834635,
+          "asm": 6282769,
+          "stock": 6886458
+        },
+        {
+          "backport": 6481989,
+          "stock": 6793514,
+          "blood": 6912648,
+          "asm": 7506474
+        },
+        {
+          "blood": 6363860,
+          "stock": 6699889,
+          "asm": 5895568,
+          "backport": 6109451
+        },
+        {
+          "stock": 6701647,
+          "backport": 6498369,
+          "blood": 6176702,
+          "asm": 5821323
+        },
+        {
+          "stock": 6574523,
+          "blood": 6018991,
+          "asm": 5556981,
+          "backport": 6605537
+        },
+        {
+          "asm": 6709345,
+          "backport": 7089876,
+          "blood": 7300779,
+          "stock": 7231218
+        },
+        {
+          "asm": 6677347,
+          "backport": 6580617,
+          "blood": 6614725,
+          "stock": 6946335
+        },
+        {
+          "stock": 6912447,
+          "blood": 6702723,
+          "backport": 6439368,
+          "asm": 6163843
+        },
+        {
+          "blood": 6549077,
+          "backport": 6330431,
+          "asm": 6115791,
+          "stock": 7005346
+        },
+        {
+          "backport": 6725750,
+          "asm": 6376797,
+          "stock": 7008750,
+          "blood": 6792765
+        },
+        {
+          "blood": 6686160,
+          "stock": 6825483,
+          "backport": 6612898,
+          "asm": 6473205
+        },
+        {
+          "blood": 6719824,
+          "stock": 6871561,
+          "backport": 6336332,
+          "asm": 5820067
+        },
+        {
+          "blood": 6068077,
+          "asm": 5731179,
+          "stock": 6517740,
+          "backport": 6164312
+        },
+        {
+          "backport": 6359249,
+          "stock": 6808202,
+          "asm": 6238395,
+          "blood": 6431120
+        },
+        {
+          "backport": 6666963,
+          "blood": 6511945,
+          "stock": 6724613,
+          "asm": 5940132
+        },
+        {
+          "blood": 6358912,
+          "stock": 6807319,
+          "asm": 6219571,
+          "backport": 6100372
+        },
+        {
+          "backport": 6242478,
+          "asm": 5893566,
+          "blood": 6367507,
+          "stock": 6864662
+        },
+        {
+          "asm": 6323623,
+          "blood": 6684232,
+          "backport": 6334288,
+          "stock": 6719461
+        },
+        {
+          "blood": 6232747,
+          "asm": 5809726,
+          "backport": 5783705,
+          "stock": 6511948
+        },
+        {
+          "backport": 5849101,
+          "stock": 6476680,
+          "asm": 5605530,
+          "blood": 5856724
+        },
+        {
+          "stock": 6407852,
+          "blood": 6280887,
+          "backport": 6026401,
+          "asm": 5597450
+        },
+        {
+          "blood": 6436198,
+          "asm": 6123264,
+          "stock": 6823281,
+          "backport": 6378287
+        },
+        {
+          "asm": 5812969,
+          "blood": 6084708,
+          "stock": 6749227,
+          "backport": 6356694
+        },
+        {
+          "stock": 6752861,
+          "asm": 6108742,
+          "backport": 6662930,
+          "blood": 6654246
+        },
+        {
+          "stock": 7025095,
+          "backport": 6971936,
+          "asm": 6330968,
+          "blood": 6947378
+        },
+        {
+          "blood": 6738696,
+          "backport": 6489748,
+          "stock": 6874497,
+          "asm": 6199266
+        },
+        {
+          "stock": 7077890,
+          "blood": 6775895,
+          "asm": 6204356,
+          "backport": 6393874
+        },
+        {
+          "asm": 5885347,
+          "backport": 6049349,
+          "stock": 6595469,
+          "blood": 5925324
+        },
+        {
+          "asm": 5634855,
+          "stock": 6439492,
+          "backport": 5800735,
+          "blood": 5735371
+        },
+        {
+          "backport": 5687740,
+          "blood": 5837873,
+          "asm": 6538058,
+          "stock": 7009890
+        },
+        {
+          "asm": 6117336,
+          "blood": 6436368,
+          "stock": 6724795,
+          "backport": 6647318
+        },
+        {
+          "backport": 6575002,
+          "stock": 6929992,
+          "blood": 6934439,
+          "asm": 6519269
+        },
+        {
+          "backport": 6831095,
+          "asm": 6326301,
+          "stock": 7115275,
+          "blood": 7209112
+        },
+        {
+          "backport": 6918145,
+          "asm": 6217673,
+          "blood": 6594186,
+          "stock": 6761530
+        },
+        {
+          "stock": 6435002,
+          "asm": 6207773,
+          "blood": 6128924,
+          "backport": 5815548
+        },
+        {
+          "asm": 5625001,
+          "stock": 6661575,
+          "backport": 6181261,
+          "blood": 6100522
+        },
+        {
+          "stock": 6643950,
+          "backport": 6463769,
+          "asm": 6018166,
+          "blood": 6383271
+        },
+        {
+          "asm": 6204978,
+          "blood": 6518638,
+          "backport": 6773610,
+          "stock": 6990394
+        },
+        {
+          "blood": 6830383,
+          "asm": 6145089,
+          "backport": 6809474,
+          "stock": 6942719
+        },
+        {
+          "asm": 6454334,
+          "stock": 7079046,
+          "blood": 6671254,
+          "backport": 6372056
+        },
+        {
+          "blood": 6679596,
+          "backport": 6420100,
+          "asm": 6285471,
+          "stock": 7067511
+        },
+        {
+          "stock": 6629214,
+          "asm": 6231501,
+          "backport": 6174783,
+          "blood": 5991306
+        },
+        {
+          "stock": 6575159,
+          "asm": 5753518,
+          "blood": 5989051,
+          "backport": 5922671
+        },
+        {
+          "backport": 5672482,
+          "blood": 5971510,
+          "stock": 7114443,
+          "asm": 6557092
+        },
+        {
+          "blood": 6584315,
+          "backport": 7420521,
+          "stock": 6896790,
+          "asm": 7258615
+        },
+        {
+          "asm": 5987646,
+          "backport": 6212877,
+          "stock": 6788393,
+          "blood": 6436392
+        },
+        {
+          "asm": 5928565,
+          "stock": 6594117,
+          "blood": 6102843,
+          "backport": 5896542
+        },
+        {
+          "stock": 6502156,
+          "backport": 6259048,
+          "blood": 6025076,
+          "asm": 5781071
+        }
+      ],
+      "exact": true,
+      "median_ms": {
+        "stock": 6.8004165,
+        "blood": 6.43638,
+        "backport": 6.3751715,
+        "asm": 6.154466
+      },
+      "max_rss_kib": {
+        "stock": 20256,
+        "blood": 21632,
+        "backport": 21844,
+        "asm": 20256
+      },
+      "speedup": {
+        "stock": 1,
+        "blood": 1.0514673965821002,
+        "backport": 1.0625238874720369,
+        "asm": 1.117490108606384
+      }
+    },
+    {
+      "tool": "seqkit-fast",
+      "sha256": {
+        "stock": "91aa56029b4914f1c7cebbc6e1abc22baee83e8a1a38821ad8ac1e5cc2f2627b",
+        "blood": "1fe3e1acad31ebda6a0f01cd2065925fa7638ab0cb1af5ccf364584749207745",
+        "backport": "f528a5fad68ef35c68495122ad41bbd708204b78259b8bb9cb195073bb8b4e9e",
+        "asm": "f57a652f972a9d930ab32ca32a22836a637f6bde600b8fa0fbacd36dfb4d29d6"
+      },
+      "inputs": {
+        "in.fq": [
+          33188,
+          "bb18785a193ad3f2dac1f21388625df9610304b99fc4b230df36314e25180fa6"
+        ]
+      },
+      "outputs": {
+        "code": 0,
+        "streams": [
+          "2094483fab1412fc7cb66c3b16dc6466871b850fc1145204dc5e4559b89f12e2",
+          "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        ],
+        "files": {
+          "in.fq": [
+            33188,
+            "bb18785a193ad3f2dac1f21388625df9610304b99fc4b230df36314e25180fa6"
+          ]
+        }
+      },
+      "samples_ns": [
+        {
+          "backport": 6005880,
+          "blood": 6297401,
+          "asm": 6033490,
+          "stock": 7647637
+        },
+        {
+          "backport": 6063180,
+          "stock": 7127786,
+          "blood": 6765992,
+          "asm": 6473971
+        },
+        {
+          "blood": 7029298,
+          "stock": 8221198,
+          "asm": 6659411,
+          "backport": 6669879
+        },
+        {
+          "stock": 7530045,
+          "backport": 6388323,
+          "blood": 6205965,
+          "asm": 6077655
+        },
+        {
+          "stock": 7588839,
+          "blood": 6657303,
+          "asm": 6116941,
+          "backport": 6328972
+        },
+        {
+          "asm": 6091806,
+          "backport": 6244754,
+          "blood": 6286986,
+          "stock": 7609012
+        },
+        {
+          "asm": 5950861,
+          "backport": 6278098,
+          "blood": 6581247,
+          "stock": 7709201
+        },
+        {
+          "stock": 7394110,
+          "blood": 6394110,
+          "backport": 6793314,
+          "asm": 6512677
+        },
+        {
+          "blood": 6977187,
+          "backport": 6119944,
+          "asm": 5518150,
+          "stock": 6772075
+        },
+        {
+          "backport": 5756927,
+          "asm": 5668746,
+          "stock": 7334451,
+          "blood": 6208800
+        },
+        {
+          "blood": 6154068,
+          "stock": 7299443,
+          "backport": 6136388,
+          "asm": 5522013
+        },
+        {
+          "blood": 5868368,
+          "stock": 7981774,
+          "backport": 6547004,
+          "asm": 5970257
+        },
+        {
+          "blood": 6307294,
+          "asm": 6190574,
+          "stock": 7970995,
+          "backport": 6565063
+        },
+        {
+          "backport": 6449393,
+          "stock": 7479468,
+          "asm": 6423015,
+          "blood": 6573078
+        },
+        {
+          "backport": 6185003,
+          "blood": 6254016,
+          "stock": 7928655,
+          "asm": 6183811
+        },
+        {
+          "blood": 6369749,
+          "stock": 7354730,
+          "asm": 6191305,
+          "backport": 6474271
+        },
+        {
+          "backport": 6103558,
+          "asm": 5819113,
+          "blood": 6394379,
+          "stock": 7653326
+        },
+        {
+          "asm": 5950769,
+          "blood": 6066425,
+          "backport": 5828087,
+          "stock": 7164753
+        },
+        {
+          "blood": 6255709,
+          "asm": 6209653,
+          "backport": 6365566,
+          "stock": 7997576
+        },
+        {
+          "backport": 6313462,
+          "stock": 7020289,
+          "asm": 5677309,
+          "blood": 5871534
+        },
+        {
+          "stock": 6999769,
+          "blood": 6181243,
+          "backport": 5903861,
+          "asm": 5608169
+        },
+        {
+          "blood": 5831389,
+          "asm": 5612454,
+          "stock": 7022911,
+          "backport": 6002958
+        },
+        {
+          "asm": 5436733,
+          "blood": 5770987,
+          "stock": 7107135,
+          "backport": 6257703
+        },
+        {
+          "stock": 7189884,
+          "asm": 5895655,
+          "backport": 6025209,
+          "blood": 6235636
+        },
+        {
+          "stock": 7687459,
+          "backport": 6150964,
+          "asm": 5645835,
+          "blood": 5932293
+        },
+        {
+          "blood": 5994933,
+          "backport": 5769281,
+          "stock": 7163350,
+          "asm": 5747836
+        },
+        {
+          "stock": 7445374,
+          "blood": 5914818,
+          "asm": 5657638,
+          "backport": 6156417
+        },
+        {
+          "asm": 5774997,
+          "backport": 6104779,
+          "stock": 7407411,
+          "blood": 6454059
+        },
+        {
+          "asm": 5911733,
+          "stock": 7459055,
+          "backport": 6448547,
+          "blood": 7137360
+        },
+        {
+          "backport": 6870325,
+          "blood": 6387487,
+          "asm": 5980129,
+          "stock": 7165010
+        },
+        {
+          "asm": 5639246,
+          "blood": 5887483,
+          "stock": 7469866,
+          "backport": 5903810
+        },
+        {
+          "backport": 5919622,
+          "stock": 6793892,
+          "blood": 6181051,
+          "asm": 5624907
+        },
+        {
+          "backport": 5669636,
+          "asm": 5857219,
+          "stock": 7927114,
+          "blood": 6283772
+        },
+        {
+          "backport": 6049143,
+          "asm": 6009092,
+          "blood": 6497602,
+          "stock": 7326275
+        },
+        {
+          "stock": 8151904,
+          "asm": 6554918,
+          "blood": 6456084,
+          "backport": 6083747
+        },
+        {
+          "asm": 5696785,
+          "stock": 7039519,
+          "backport": 5884645,
+          "blood": 6019995
+        },
+        {
+          "stock": 7404477,
+          "backport": 6390702,
+          "asm": 6048503,
+          "blood": 6383534
+        },
+        {
+          "asm": 6285196,
+          "blood": 6646906,
+          "backport": 6311391,
+          "stock": 7520035
+        },
+        {
+          "blood": 6775325,
+          "asm": 6258054,
+          "backport": 6182747,
+          "stock": 7538176
+        },
+        {
+          "asm": 6077477,
+          "stock": 7673227,
+          "blood": 6858379,
+          "backport": 6488007
+        },
+        {
+          "blood": 6930498,
+          "backport": 6465537,
+          "asm": 6148787,
+          "stock": 8204888
+        },
+        {
+          "stock": 6724939,
+          "asm": 6361644,
+          "backport": 6235009,
+          "blood": 6615496
+        },
+        {
+          "stock": 7627178,
+          "asm": 5976497,
+          "blood": 6502667,
+          "backport": 6544477
+        },
+        {
+          "backport": 6482748,
+          "blood": 6885981,
+          "stock": 7783212,
+          "asm": 6560193
+        },
+        {
+          "blood": 6822470,
+          "backport": 6349973,
+          "stock": 7537418,
+          "asm": 5841853
+        },
+        {
+          "asm": 5743614,
+          "backport": 5886356,
+          "stock": 6877769,
+          "blood": 5914326
+        },
+        {
+          "asm": 5845251,
+          "stock": 7318443,
+          "blood": 6194676,
+          "backport": 5886290
+        },
+        {
+          "stock": 7037244,
+          "backport": 5810846,
+          "blood": 5759458,
+          "asm": 5721914
+        }
+      ],
+      "exact": true,
+      "median_ms": {
+        "stock": 7.4522145,
+        "blood": 6.3023475,
+        "backport": 6.183875,
+        "asm": 5.960559
+      },
+      "max_rss_kib": {
+        "stock": 23676,
+        "blood": 21632,
+        "backport": 21844,
+        "asm": 20256
+      },
+      "speedup": {
+        "stock": 1,
+        "blood": 1.172159918732151,
+        "backport": 1.1998336339046543,
+        "asm": 1.2472035296455535
+      }
+    }
+  ]
+}
