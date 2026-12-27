@@ -11,6 +11,15 @@ Run on a CPU host with AVX2, Linux, Bash, GCC and G++, Clang and Clang++, matchi
 - TARGET is the approved full Swiss-Prot snapshot of 575,748 records. SEARCH_Q and LINEAR_Q contain 1,000 and 10,000 evaluation queries. TRAIN contains separate profile-training queries with hits in both modes. Use uncompressed FASTA. The script checks counts, fingerprints each file, rejects overlapping training IDs or sequences, and keeps both training and evaluation inputs fixed. Verify dataset provenance against your own hashes.
 - Select an approved CPU queue. Set EXCLUDE_HOST to a reserved hostname fragment. The execution guard checks host and allocation metadata before any build. Site-specific scheduler exclusions must also prevent placement on reserved hosts.
 
+If only TARGET and LINEAR_Q are available, derive a new, explicitly labelled evaluation split. This selects the first 1,000 complete records from LINEAR_Q for standard search and removes training records with matching IDs or normalized sequences anywhere in the 10,000 queries. Use a fresh directory and retain inputs.json. Use existing frozen splits directly when available.
+
+```bash
+d="$PWD/tools/mmseqs-fast/experiments/upstream"
+python3 -B "$d/stage.py" "$TARGET" "$LINEAR_Q" "$UPSTREAM/examples/QUERY.fasta" "$INPUTS"
+SEARCH_Q="$INPUTS/search.fa"
+TRAIN="$INPUTS/train.fa"
+```
+
 From the FastBio checkout containing these scripts, set the paths above and OUT. Prepare the Bash argument list once.
 
 ```bash

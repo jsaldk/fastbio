@@ -19,6 +19,7 @@ export OMP_NUM_THREADS="$threads" OMP_DYNAMIC=FALSE CUDA_VISIBLE_DEVICES="" LC_A
 unset RUNNER MMSEQS_NUM_THREADS FASTBIO_LINSEARCH_STOCK
 jobs=$((threads < 8 ? threads : 8))
 [[ $(git -C "$pr55" rev-parse HEAD) == bba6101bad902592d6f0c2ab4fe7b2be421fb232 ]]
+echo "b7ef6e0e33df5dd4fa9cf988cbd8b4988c11a3a1255d2c377f13e1bb40c157fb  $stock" | sha256sum --check -
 [[ $("$stock" version) == 8cc5ce367b5638c4306c2d7cfc652dd099a4643f ]]
 # The full replay needs the same snapshot and query counts as the recorded reference.
 python3 "$scripts/preflight.py" "$target" "$train" "$search_q" "$linear_q" "$out/inputs.json"
