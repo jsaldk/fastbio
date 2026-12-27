@@ -1,0 +1,5 @@
+Package {
+    name: "convert"
+    entry: "convert.main"
+    version: "0.1.0"
+}

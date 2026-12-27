@@ -1,0 +1,60 @@
+/// Single-file, unwrapped FASTQ conversion. No subprocesses.
+namespace convert
+
+@derive(Copy)
+priv struct BadRecord {}
+
+priv fn append(data: [u8], mut out: std.bytes.Bytes) fails { BadRecord } {
+    let n = data.len()
+    let pos: u64 = 0
+    while pos < n {
+        if data[pos] != '@' { fail BadRecord {} }
+        let header = std.bytes.find_byte(data, pos, n, '\n')
+        if header == n || header == pos + 1 || data[header - 1] == '\r' { fail BadRecord {} }
+        let start = header + 1
+        let end = std.bytes.find_byte(data, start, n, '\n')
+        if end == start || end + 1 >= n || data[end - 1] == '\r' || data[end + 1] != '+' {
+            fail BadRecord {}
+        }
+        let plus = std.bytes.find_byte(data, end + 1, n, '\n')
+        if plus == n { fail BadRecord {} }
+        let quality = plus + 1
+        let stop = std.bytes.find_byte(data, quality, n, '\n')
+        if stop - quality != end - start { fail BadRecord {} }
+        out.push_byte('>')
+        out.push_bytes(data[pos + 1..end + 1])
+        pos = if stop < n { stop + 1 } else { n }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
+    let args = std.os.args()
+    let kit = args.len() == 2 && args[0] == "fq2fa"
+    let tk = args.len() == 3 && args[0] == "seq" && args[1] == "-A"
+    if !kit && !tk { return 2 }
+    let input = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[args.len() - 1]))?
+    let out = std.bytes.Bytes.with_capacity(input.view_of().len() / 2)
+    let valid = try {
+        append(input.view_of(), mut out)?
+        true
+    } catch { BadRecord {} => false }
+    std.ReadMap.close(move input)?
+    if !valid { return 1 }
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+test "preserve names and boundaries" {
+    let out = std.bytes.Bytes.new()
+    append(b"@a b\nXYZ\n+a\n!@#\n@b\nQ\n+\n?", mut out)?
+    assert out.to_str()? == ">a b\nXYZ\n>b\nQ\n"
+}
+
+test "reject short quality" {
+    let out = std.bytes.Bytes.new()
+    let valid = try {
+        append(b"@x\nXY\n+\n!\n", mut out)?
+        true
+    } catch { BadRecord {} => false }
+    assert !valid
+}

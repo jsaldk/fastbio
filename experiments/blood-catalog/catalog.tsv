@@ -1,0 +1,124 @@
+tool	group	devices	source
+mmseqs-fast	Sequence search and clustering	CPU,GPU	tools/mmseqs-fast/README.md
+diamond-fast	Sequence search and clustering	CPU,GPU	tools/diamond-fast/README.md
+cdhit-fast	Sequence search and clustering	CPU,GPU	tools/cdhit-fast/README.md
+blastp-fast	Sequence search and clustering	CPU,GPU	tools/blastp-fast/README.md
+psiblast-fast	Sequence search and clustering	CPU,GPU	tools/psiblast-fast/README.md
+deltablast-fast	Sequence search and clustering	CPU,GPU	tools/deltablast-fast/README.md
+rpsblast-fast	Sequence search and clustering	CPU,GPU	tools/rpsblast-fast/README.md
+fasta3-fast	Sequence search and clustering	CPU,GPU	tools/fasta3-fast/README.md
+foldseek-fast	Structure search and alignment	CPU,GPU	tools/foldseek-fast/README.md
+foldmason-fast	Structure search and alignment	CPU,GPU	tools/foldmason-fast/README.md
+tmalign-fast	Structure search and alignment	CPU,GPU	tools/tmalign-fast/README.md
+usalign-fast	Structure search and alignment	CPU,GPU	tools/usalign-fast/README.md
+lolalign-fast	Structure search and alignment	CPU,GPU	tools/lolalign-fast/README.md
+catapro-fast	Enzymes and binding sites	CPU,GPU	tools/catapro-fast/README.md
+enzymm-fast	Enzymes and binding sites	CPU,GPU	tools/enzymm-fast/README.md
+squidly-fast	Enzymes and binding sites	CPU,GPU	tools/squidly-fast/README.md
+fpocket-fast	Enzymes and binding sites	CPU,GPU	tools/fpocket-fast/README.md
+allmetal3d-fast	Enzymes and binding sites	CPU,GPU	tools/allmetal3d-fast/README.md
+dssp-fast	Protein structure and energetics	CPU,GPU	tools/dssp-fast/README.md
+psipred-fast	Protein structure and energetics	CPU,GPU	tools/psipred-fast/README.md
+freesasa-fast	Protein structure and energetics	CPU	tools/freesasa-fast/README.md
+hbplus-fast	Protein structure and energetics	CPU,GPU	tools/hbplus-fast/README.md
+propka-fast	Protein structure and energetics	CPU	tools/propka-fast/README.md
+fieldtools-fast	Protein structure and energetics	CPU,GPU	tools/fieldtools-fast/README.md
+mafft-fast	Sequence alignment and trees	CPU,GPU	tools/mafft-fast/README.md
+muscle-fast	Sequence alignment and trees	CPU,GPU	tools/muscle-fast/README.md
+famsa-fast	Sequence alignment and trees	CPU,GPU	tools/famsa-fast/README.md
+clustalo-fast	Sequence alignment and trees	CPU,GPU	tools/clustalo-fast/README.md
+clustalw-fast	Sequence alignment and trees	CPU	tools/clustalw-fast/README.md
+emboss-align-fast	Sequence alignment and trees	CPU,GPU	tools/emboss-align-fast/README.md
+fasttree-fast	Sequence alignment and trees	CPU,GPU	tools/fasttree-fast/README.md
+hhsuite-fast	Profiles and coevolution	CPU,GPU	tools/hhsuite-fast/README.md
+hmmer-fast	Profiles and coevolution	CPU,GPU	tools/hmmer-fast/README.md
+jackhmmer-fast	Profiles and coevolution	CPU,GPU	tools/jackhmmer-fast/README.md
+phmmer-fast	Profiles and coevolution	CPU,GPU	tools/phmmer-fast/README.md
+hmmbuild-fast	Profiles and coevolution	CPU,GPU	tools/hmmbuild-fast/README.md
+nhmmer-fast	Profiles and coevolution	CPU,GPU	tools/nhmmer-fast/README.md
+plmc-cuda	Profiles and coevolution	CPU,GPU	tools/plmc-cuda/README.md
+gemme-fast	Profiles and coevolution	CPU,GPU	tools/gemme-fast/README.md
+ccmpred-fast	Profiles and coevolution	CPU,GPU	tools/ccmpred-fast/README.md
+tblastn-fast	Nucleotide search and BLAST databases	CPU,GPU	tools/tblastn-fast/README.md
+tblastx-fast	Nucleotide search and BLAST databases	CPU,GPU	tools/tblastx-fast/README.md
+blastn-fast	Nucleotide search and BLAST databases	CPU,GPU	tools/blastn-fast/README.md
+makeblastdb-fast	Nucleotide search and BLAST databases	CPU,GPU	tools/makeblastdb-fast/README.md
+blastmask-fast	Nucleotide search and BLAST databases	CPU,GPU	tools/blastmask-fast/README.md
+windowmasker-fast	Nucleotide search and BLAST databases	CPU,GPU	tools/windowmasker-fast/README.md
+blastfmt-fast	Nucleotide search and BLAST databases	CPU,GPU	tools/blastfmt-fast/README.md
+prodigal-fast	Metagenomics and gene prediction	CPU,GPU	tools/prodigal-fast/README.md
+kaiju-fast	Metagenomics and gene prediction	CPU	tools/kaiju-fast/README.md
+kraken2-fast	Metagenomics and gene prediction	CPU,GPU	tools/kraken2-fast/README.md
+metabat2-fast	Metagenomics and gene prediction	CPU,GPU	tools/metabat2-fast/README.md
+mash-fast	Metagenomics and gene prediction	CPU	tools/mash-fast/README.md
+fastani-fast	Metagenomics and gene prediction	CPU	tools/fastani-fast/README.md
+infernal-fast	RNA structure and annotation	CPU	tools/infernal-fast/README.md
+viennarna-fast	RNA structure and annotation	CPU,GPU	tools/viennarna-fast/README.md
+trnascan-fast	RNA structure and annotation	CPU,GPU	tools/trnascan-fast/README.md
+seqkit-fast	Sequence files and genome analysis	CPU	tools/seqkit-fast/README.md
+seqtk-fast	Sequence files and genome analysis	CPU	tools/seqtk-fast/README.md
+ufasta-fast	Sequence files and genome analysis	CPU	tools/ufasta-fast/README.md
+bedtools-fast	Sequence files and genome analysis	CPU	tools/bedtools-fast/README.md
+gcta-fast	Sequence files and genome analysis	CPU,GPU	tools/gcta-fast/README.md
+catpred-fast	Python · Enzyme kinetics and function	CPU,GPU	tools/catpred-fast/README.md
+proteinfertorch-fast	Python · Enzyme kinetics and function	CPU,GPU	tools/proteinfertorch-fast/README.md
+unizyme-fast	Python · Enzyme kinetics and function	CPU,GPU	tools/unizyme-fast/README.md
+netsolp-fast	Python · Protein properties and expression	CPU,GPU	tools/netsolp-fast/README.md
+ephod-fast	Python · Protein properties and expression	CPU,GPU	tools/ephod-fast/README.md
+monoyield-fast	Python · Protein properties and expression	CPU,GPU	tools/monoyield-fast/README.md
+seq2topt-fast	Python · Protein properties and expression	CPU,GPU	tools/seq2topt-fast/README.md
+canya-fast	Python · Protein properties and expression	CPU,GPU	tools/canya-fast/README.md
+tmbed-fast	Python · Membrane proteins and localization	CPU,GPU	tools/tmbed-fast/README.md
+light-attention-fast	Python · Membrane proteins and localization	CPU,GPU	tools/light-attention-fast/README.md
+jet2-fast	Protein interfaces and surfaces	CPU	tools/jet2-fast/README.md
+grasp-fast	Protein interfaces and surfaces	CPU,GPU	tools/grasp-fast/README.md
+msms-fast	Protein interfaces and surfaces	CPU,GPU	tools/msms-fast/README.md
+trimal-fast	Alignments, clustering and trees	CPU	tools/trimal-fast/README.md
+mcl-fast	Alignments, clustering and trees	CPU	tools/mcl-fast/README.md
+newick-utils-fast	Alignments, clustering and trees	CPU	tools/newick-utils-fast/README.md
+phylip-fast	Alignments, clustering and trees	CPU	tools/phylip-fast/README.md
+fastme-fast	Alignments, clustering and trees	CPU	tools/fastme-fast/README.md
+iqtree-fast	Alignments, clustering and trees	CPU,GPU	tools/iqtree-fast/README.md
+raxml-fast	Alignments, clustering and trees	CPU,GPU	tools/raxml-fast/README.md
+dialignt-fast	Alignments, clustering and trees	CPU,GPU	tools/dialignt-fast/README.md
+cutadapt-fast	Read quality and merging	CPU	tools/cutadapt-fast/README.md
+trimmomatic-fast	Read quality and merging	CPU	tools/trimmomatic-fast/README.md
+fastqc-fast	Read quality and merging	CPU	tools/fastqc-fast/README.md
+bbmerge-fast	Read quality and merging	CPU	tools/bbmerge-fast/README.md
+pear-fast	Read quality and merging	CPU,GPU	tools/pear-fast/README.md
+mummer-fast	Genome comparison and assembly	CPU	tools/mummer-fast/README.md
+vsearch-fast	Genome comparison and assembly	CPU	tools/vsearch-fast/README.md
+jellyfish-fast	Genome comparison and assembly	CPU,GPU	tools/jellyfish-fast/README.md
+kmc-fast	Genome comparison and assembly	CPU,GPU	tools/kmc-fast/README.md
+velvet-fast	Genome comparison and assembly	CPU,GPU	tools/velvet-fast/README.md
+idba-fast	Genome comparison and assembly	CPU,GPU	tools/idba-fast/README.md
+soapdenovo2-fast	Genome comparison and assembly	CPU,GPU	tools/soapdenovo2-fast/README.md
+minimap2-fast	Mapping and transcript assembly	CPU,GPU	tools/minimap2-fast/README.md
+star-fast	Mapping and transcript assembly	CPU,GPU	tools/star-fast/README.md
+bowtie1-fast	Mapping and transcript assembly	CPU,GPU	tools/bowtie1-fast/README.md
+gmap-fast	Mapping and transcript assembly	CPU,GPU	tools/gmap-fast/README.md
+cufflinks-fast	Mapping and transcript assembly	CPU,GPU	tools/cufflinks-fast/README.md
+aragorn-fast	Sequence features and annotation	CPU	tools/aragorn-fast/README.md
+barrnap-fast	Sequence features and annotation	CPU	tools/barrnap-fast/README.md
+glimmer3-fast	Sequence features and annotation	CPU	tools/glimmer3-fast/README.md
+fimo-fast	Sequence features and annotation	CPU,GPU	tools/fimo-fast/README.md
+minced-fast	Sequence features and annotation	CPU,GPU	tools/minced-fast/README.md
+pilercr-fast	Sequence features and annotation	CPU,GPU	tools/pilercr-fast/README.md
+gffread-fast	Sequence features and annotation	CPU,GPU	tools/gffread-fast/README.md
+picard-fast	Files, intervals and variants	CPU	tools/picard-fast/README.md
+bedops-fast	Files, intervals and variants	CPU	tools/bedops-fast/README.md
+bcftools-fast	Files, intervals and variants	CPU	tools/bcftools-fast/README.md
+cdbfasta-fast	Files, intervals and variants	CPU,GPU	tools/cdbfasta-fast/README.md
+varscan-fast	Files, intervals and variants	CPU,GPU	tools/varscan-fast/README.md
+fastp-fast	Read processing and mapping	CPU	tools/fastp-fast/README.md
+bbduk-fast	Read processing and mapping	CPU	tools/bbduk-fast/README.md
+bwamem-fast	Read processing and mapping	CPU,GPU	tools/bwamem-fast/README.md
+bowtie2-fast	Read processing and mapping	CPU	tools/bowtie2-fast/README.md
+snap-fast	Read processing and mapping	CPU,GPU	tools/snap-fast/README.md
+samtools-fast	Read processing and mapping	CPU	tools/samtools-fast/README.md
+bamtools-fast	Read processing and mapping	CPU,GPU	tools/bamtools-fast/README.md
+abyss-fast	Assembly and RNA-seq	CPU,GPU	tools/abyss-fast/README.md
+canu-fast	Assembly and RNA-seq	CPU,GPU	tools/canu-fast/README.md
+sga-fast	Assembly and RNA-seq	CPU,GPU	tools/sga-fast/README.md
+kallisto-fast	Assembly and RNA-seq	CPU	tools/kallisto-fast/README.md
+cuffdiff-fast	Assembly and RNA-seq	CPU,GPU	tools/cuffdiff-fast/README.md
