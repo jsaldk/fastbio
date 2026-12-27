@@ -49,6 +49,15 @@ fn main() {
         run(&mut c);
         objs.push(o);
     }
+    if env::var_os("CARGO_FEATURE_ASM_3DI").is_some() {
+        assert_eq!(env::var("CARGO_CFG_TARGET_OS").unwrap(), "linux");
+        assert_eq!(env::var("CARGO_CFG_TARGET_ARCH").unwrap(), "x86_64");
+        assert_eq!(env::var("CARGO_CFG_TARGET_POINTER_WIDTH").unwrap(), "64");
+        let o = out.join("ungapped_asm.o");
+        run(Command::new("as").args(["--64", "asm/ungapped.S", "-o"]).arg(&o));
+        objs.push(o);
+        println!("cargo:rerun-if-changed=asm/ungapped.S");
+    }
     let lib = out.join("libfsfastcore.a");
     let _ = std::fs::remove_file(&lib);
     run(Command::new("ar").arg("crs").arg(&lib).args(&objs));
