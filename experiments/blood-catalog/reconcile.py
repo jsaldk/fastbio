@@ -10,6 +10,7 @@ import statistics
 import subprocess
 
 from campaign import validate
+from replay import repetitions
 
 
 def read_accounting(text, array):
@@ -45,7 +46,7 @@ def verify_case(entry, record, pin, array, idx, accounting):
         raise ValueError("receipt parity or provenance mismatch")
     arms = set(entry["programs"])
     rows = result["samples_ns"]
-    if (Counter(tuple(row) for row in rows) != Counter(list(itertools.permutations(arms))*2)
+    if (Counter(tuple(row) for row in rows) != Counter(list(itertools.permutations(arms))*repetitions(arms))
             or any(type(t) is not int or t <= 0 for row in rows for t in row.values())):
         raise ValueError("incomplete or invalid paired trials")
     speed = {a: statistics.median(r["stock"]/r[a] for r in rows) for a in arms}
@@ -79,7 +80,8 @@ def reconcile(plan, array, logs, accounting):
         except (OSError, KeyError, TypeError, IndexError, ValueError, ArithmeticError) as err:
             line.update(status="invalid-receipt", reason=str(err))
     qualified = [r for r in results if r["status"] == "exact-case"]
-    return dict(four_way_tools=sorted({r["tool"] for r in qualified if "asm" in r["arms"]}),
+    return dict(asm_pair_tools=sorted({r["tool"] for r in qualified if r["arms"] == ["asm", "stock"]}),
+                four_way_tools=sorted({r["tool"] for r in qualified if len(r["arms"]) == 4}),
                 cases=results, unplanned_tools=missing, exact_cases=len(qualified),
                 tools_with_exact_cases=len({r["tool"] for r in qualified}))
 

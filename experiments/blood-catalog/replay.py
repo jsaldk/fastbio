@@ -74,12 +74,18 @@ def trial(binary, args, data, pristine, seconds):
         return elapsed, peak, dict(code=0, streams=outputs, files=snapshot(wd))
 
 
-def run(tool, programs, argv, fixture, cycles=2, seconds=120, *, pins=None, corpus=None):
+def repetitions(arms):
+    return 24 if set(arms) == {"stock", "asm"} else 2
+
+
+def run(tool, programs, argv, fixture, cycles=None, seconds=120, *, pins=None, corpus=None):
     if tool not in {r["tool"] for r in catalog()}:
         raise ValueError("tool missing from catalog")
     arms = {"stock", "blood", "backport"}
-    if set(programs) not in (arms, arms | {"asm"}):
-        raise ValueError("need stock, blood and backport")
+    if set(programs) not in ({"stock", "asm"}, arms, arms | {"asm"}):
+        raise ValueError("expected stock and ASM, or a complete legacy comparison")
+    if cycles is None:
+        cycles = repetitions(programs)
     if len(set(p.resolve() for p in programs.values())) != len(programs):
         raise ValueError("duplicate program path")
     if cycles < 1 or seconds < 1 or not fixture.is_dir():
@@ -129,16 +135,15 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--tool", required=True)
     p.add_argument("--stock", required=True, type=Path)
-    p.add_argument("--blood", required=True, type=Path)
-    p.add_argument("--backport", required=True, type=Path)
+    p.add_argument("--blood", type=Path)
+    p.add_argument("--backport", type=Path)
     p.add_argument("--asm", type=Path)
     p.add_argument("--fixture", required=True, type=Path)
-    p.add_argument("--cycles", type=int, default=2)
+    p.add_argument("--cycles", type=int)
     p.add_argument("--timeout", type=int, default=120)
     p.add_argument("argv", nargs=argparse.REMAINDER)
     a = p.parse_args()
-    programs = {k: getattr(a, k).resolve() for k in ("stock", "blood", "backport")}
-    if a.asm:
-        programs["asm"] = a.asm.resolve()
+    programs = {k: getattr(a, k).resolve() for k in ("stock", "asm", "blood", "backport")
+                if getattr(a, k) is not None}
     argv = a.argv[1:] if a.argv[:1] == ["--"] else a.argv
     print(json.dumps(run(a.tool, programs, argv, a.fixture, a.cycles, a.timeout)))

@@ -70,7 +70,7 @@ def measure(programs, argv, fixture, expected, repeats):
             if (p.returncode != 0 or p.stderr or hashlib.sha256(p.stdout).hexdigest() != expected):
                 raise ValueError(f"{arm} failed parity ({p.returncode})")
         samples.append(row)
-    return dict(paired_median=statistics.median(r["stock"]/r["blood"] for r in samples),
+    return dict(paired_median=statistics.median(r["stock"]/r["candidate"] for r in samples),
                 output_sha256=expected, samples_ns=samples)
 
 
@@ -78,13 +78,13 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--audit", type=Path)
     p.add_argument("--stock-dir", type=Path)
-    p.add_argument("--blood", type=Path)
+    p.add_argument("--candidate", "--blood", type=Path)
     args = p.parse_args()
     if args.audit:
         audit(args.audit)
-    if not args.blood:
+    if not args.candidate:
         if not args.audit:
-            p.error("specify --audit or --blood")
+            p.error("specify --audit or --candidate")
         raise SystemExit(0)
     if "puma" in (os.uname().nodename + os.getenv("SLURM_JOB_NODELIST", "")).lower():
         p.error("outside Puma only")
@@ -93,12 +93,12 @@ if __name__ == "__main__":
             src = Path(d) / "in.fq"
             for seed in range(32):
                 expected = fastq(src, seed + 1, seed)
-                result = subprocess.run([args.blood.resolve(), *argv, src], check=True, capture_output=True)
+                result = subprocess.run([args.candidate.resolve(), *argv, src], check=True, capture_output=True)
                 if result.stderr or hashlib.sha256(result.stdout).hexdigest() != expected:
                     raise ValueError("synthetic oracle mismatch")
             for bad in (b"@bad\n", b"@id\nXX\n+\n!\n", b"@x\nX\n-\n!\n"):
                 src.write_bytes(bad)
-                result = subprocess.run([args.blood.resolve(), *argv, src], capture_output=True)
+                result = subprocess.run([args.candidate.resolve(), *argv, src], capture_output=True)
                 if result.returncode != 1 or result.stdout:
                     raise ValueError("invalid input accepted")
             print(tool, "32 valid + 3 rejection cases passed")
@@ -107,5 +107,5 @@ if __name__ == "__main__":
                     os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
                 for seed in (100, 101):
                     expected = fastq(src, 200000, seed)
-                    pair = dict(stock=(args.stock_dir / tool).resolve(), blood=args.blood.resolve())
+                    pair = dict(stock=(args.stock_dir / tool).resolve(), candidate=args.candidate.resolve())
                     print(tool, seed, json.dumps(measure(pair, argv, src, expected, 6)))

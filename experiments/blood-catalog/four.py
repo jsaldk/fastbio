@@ -25,10 +25,12 @@ def check_bounds(binaries):
     print("CHECK 44 boundary and failure cases per candidate passed", flush=True)
 
 
-def main(root):
+def main(root, asm_only=False):
     os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
     os.environ.update(OMP_NUM_THREADS="1", RAYON_NUM_THREADS="1")
-    arms = dict(blood=root/"convert", backport=root/"convert-rust", asm=root/"convert-asm")
+    arms = dict(asm=root/"convert-asm")
+    if not asm_only:
+        arms.update(blood=root/"convert", backport=root/"convert-rust")
     check_bounds(arms.values())
     failed = []
     for tool, cmd in [("seqtk-fast", ["seq", "-A"]), ("seqkit-fast", ["fq2fa"])]:
@@ -45,4 +47,4 @@ def main(root):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]).resolve())
+    main(Path(sys.argv[1]).resolve(), "--asm-only" in sys.argv[2:])

@@ -1,4 +1,5 @@
-"""Independent byte oracles, failure checks and pinned, single-CPU four-way replay."""
+"""Independent byte oracles, failure checks and pinned, single-CPU ASM replay."""
+import gzip
 import json
 import os
 from pathlib import Path
@@ -89,7 +90,14 @@ def check(mode, programs, argv):
     print("CHECK", mode, len(cases)+3, "cases per candidate passed", flush=True)
 
 
-def prepare(root, mode):
+def prepare(root, mode, large=False):
+    if large:
+        with gzip.open(root/'snps.bed.gz', 'rb') as f:
+            rows = [(c, int(a), int(b)) for c, a, b, *_ in
+                    (line.split() for line in f if not line.startswith((b'#', b'track ', b'browser ')))]
+        rows.sort(key=lambda t: t[:2])
+        print('SNP rows', len(rows), flush=True)
+        return render(rows), merge_oracle(rows)
     if mode == "bed":
         # Convert 1-based inclusive GFF bounds to half-open BED. Preserve duplicates.
         rows = []
@@ -113,12 +121,14 @@ def prepare(root, mode):
 def main(root):
     os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
     os.environ.update(OMP_NUM_THREADS="1", RAYON_NUM_THREADS="1")
-    for mode, (tool, flags, name) in PROFILES.items():
+    for mode, large in (("bed", False), ("mask", False), ("bed", True)):
+        tool, flags, name = PROFILES[mode]
         args = flags.split()
-        candidates = dict(blood=root/mode, backport=root/(mode+"-rust"), asm=root/(mode+"-asm"))
-        check(mode, candidates, args)
+        candidates = dict(asm=root/(mode+"-asm"))
+        if not large:
+            check(mode, candidates, args)
         stock = root/tool/"bin"/tool
-        payload, expected = prepare(root, mode)
+        payload, expected = prepare(root, mode, large)
         with tempfile.TemporaryDirectory() as d:
             fixture = Path(d)
             (fixture/name).write_bytes(payload)
@@ -128,7 +138,8 @@ def main(root):
                 raise ValueError((tool, "stock disagrees with oracle", reference.stderr[:120],
                                   reference.stdout[:120], expected[:120]))
             result = run(tool, dict(stock=stock, **candidates), args+[name], fixture)
-            result.update(argv=args+[name], input_bytes=len(payload),
+            result.update(source="snps.bed.gz" if large else ("hg19.gff" if mode == "bed" else "mm9.maf"),
+                          argv=args+[name], input_bytes=len(payload),
                           output_lines=expected.count(b"\n"), output_bytes=len(expected))
             print("PROFILE", tool, result["output_lines"], result["speedup"], flush=True)
             print("INTERVAL", json.dumps(result, separators=(",", ":")), flush=True)

@@ -82,6 +82,28 @@ class Campaign(unittest.TestCase):
         self.assertIn("asm on stdout", failure["reason"])
         self.assertNotIn("result", failure)
 
+    def test_asm_pair(self):
+        for key in ("programs", "sha256", "commits"):
+            del self.row[key]["backport"]
+            self.row[key]["asm"] = self.row[key].pop("blood")
+        rc, receipt = self.invoke()
+        self.assertEqual(rc, 0)
+        rows = receipt["result"]["samples_ns"]
+        self.assertEqual(len(rows), 48)
+        self.assertEqual(sum(tuple(r) == ("asm", "stock") for r in rows), 24)
+        log = self.plan.parent / "2_0.log"
+        accounting = read_accounting("2_0|COMPLETED|0:0|testnode|test", "2")
+        def collect():
+            log.write_text(json.dumps(receipt))
+            return reconcile(self.plan.read_bytes(), "2", log.parent, accounting)
+        self.assertEqual(collect()["four_way_tools"], [])
+        self.assertEqual(collect()["asm_pair_tools"], ["seqkit-fast"])
+        rows.pop()
+        self.assertEqual(collect()["asm_pair_tools"], [])
+        del self.row["programs"]["asm"]
+        with self.assertRaises(ValueError):
+            validate([self.row])
+
     def test_accounting(self):
         _, receipt = self.invoke()
         log = self.plan.parent / "2_0.log"
