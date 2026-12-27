@@ -5,6 +5,8 @@
 
 **AI-accelerated native Rust, C, and CUDA rewrites of widely used bioinformatics and protein ML tools** — inspired by [**colabfold-cuda**](https://github.com/sokrypton/colabfold-cuda) by [Sergey Ovchinnikov](https://github.com/sokrypton), which sparked this effort by showing how far standalone, zero-bloat native ports can push scientific bioinformatics software.
 
+**[FastBio Open](challenges/README.md)** · Pick a tool and compete for a byte-identical speedup or a place on the speed–error Pareto front. [Agent instructions](challenges/start.txt)
+
 ## Speedups
 
 [Peak speedup chart](#peak-speedups) · [Install a tool](#install-a-single-tool) · [Additional tools](ADDITIONAL.md) · [Licenses](NOTICE.md)
