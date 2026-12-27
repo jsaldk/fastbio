@@ -55,3 +55,31 @@ helper, a wrapper invoking stock, or a single passing mode does not
 qualify a whole application. Compare equivalent work and thread budgets
 and retain the original implementation until full-command parity and
 representative performance are verified.
+
+## Utility trials
+
+Two additional programs are separate from the catalog count. Both accept
+immutable UTF-8 paths on Linux x86-64. Keep production binaries for all
+uncovered options, changing trees and other file types.
+
+* `manifest hash --threads 1 DIR` writes TSV on stdout, sorts bytewise,
+  skips symlinks, preserves escapes and rejects unreadable subdirectories.
+  Use an ordinary directory path without a final slash and modification
+  times representable as signed 64-bit Unix nanoseconds.
+* `audit --pattern WORD FILE` checks a single non-ELF asset, using one
+  printable ASCII token without whitespace, comma or pipe. The table,
+  first five samples and rejection status are checked. ELF files, folders,
+  default pattern sets, JSON and checksum-list validation are out of scope.
+  Do not substitute this mode for a release audit.
+
+The Blood implementations use standard-library SHA-256. The mapped Rust
+backport imports the repository's existing SHA-256 implementation. The
+verification script compares complete stdout, stderr and status with an
+independent Python oracle, then times 12 balanced rounds per workload on
+one CPU, including launch. It uses synthetic files only.
+
+```bash
+cd experiments/blood-catalog
+bash build-files.sh
+python3 -B verify_files.py --full
+```
