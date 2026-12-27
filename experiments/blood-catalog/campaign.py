@@ -30,7 +30,10 @@ def validate(rows):
             raise ValueError("identify real inputs")
         if not isinstance(r["argv"], list) or not all(isinstance(a, str) for a in r["argv"]):
             raise ValueError("expected an argument list")
-        if any(set(r[field]) != ARMS for field in ("programs", "sha256", "commits")):
+        arms = set(r["programs"])
+        if arms not in (ARMS, ARMS | {"asm"}):
+            raise ValueError("expected three-way or four-way comparison")
+        if any(set(r[field]) != arms for field in ("programs", "sha256", "commits")):
             raise ValueError("missing or unexpected arm")
         if not all(Path(p).is_absolute() for p in [r["fixture"], *r["programs"].values()]):
             raise ValueError("use absolute paths on the worker")

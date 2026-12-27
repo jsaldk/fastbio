@@ -9,7 +9,7 @@ import re
 import statistics
 import subprocess
 
-from campaign import ARMS, validate
+from campaign import validate
 
 
 def read_accounting(text, array):
@@ -43,15 +43,16 @@ def verify_case(entry, record, pin, array, idx, accounting):
             result["sha256"] != entry["sha256"] or result["outputs"]["code"] != 0 or
             {k: v[1] for k, v in result["inputs"].items() if v[1]} != entry["inputs"]):
         raise ValueError("receipt parity or provenance mismatch")
+    arms = set(entry["programs"])
     rows = result["samples_ns"]
-    if (Counter(tuple(row) for row in rows) != Counter(list(itertools.permutations(ARMS))*2)
+    if (Counter(tuple(row) for row in rows) != Counter(list(itertools.permutations(arms))*2)
             or any(type(t) is not int or t <= 0 for row in rows for t in row.values())):
         raise ValueError("incomplete or invalid paired trials")
-    speed = {a: statistics.median(r["stock"]/r[a] for r in rows) for a in ARMS}
+    speed = {a: statistics.median(r["stock"]/r[a] for r in rows) for a in arms}
     if speed != result["speedup"]:
         raise ValueError("speedup differs from raw samples")
     return dict(status="exact-case", speedup=speed,
-                median_ms={a: statistics.median(r[a] for r in rows)/1e6 for a in ARMS},
+                median_ms={a: statistics.median(r[a] for r in rows)/1e6 for a in arms},
                 peak_kib=result["max_rss_kib"])
 
 
@@ -74,10 +75,12 @@ def reconcile(plan, array, logs, accounting):
         try:
             record = json.loads((logs / (job+".log")).read_bytes())
             line.update(verify_case(entry, record, pin, array, i, accounting[i]))
+            line["arms"] = sorted(entry["programs"])
         except (OSError, KeyError, TypeError, IndexError, ValueError, ArithmeticError) as err:
             line.update(status="invalid-receipt", reason=str(err))
     qualified = [r for r in results if r["status"] == "exact-case"]
-    return dict(cases=results, unplanned_tools=missing, exact_cases=len(qualified),
+    return dict(four_way_tools=sorted({r["tool"] for r in qualified if "asm" in r["arms"]}),
+                cases=results, unplanned_tools=missing, exact_cases=len(qualified),
                 tools_with_exact_cases=len({r["tool"] for r in qualified}))
 
 

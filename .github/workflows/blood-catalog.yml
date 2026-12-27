@@ -53,3 +53,14 @@ jobs:
           blood test
           blood build -o "$RUNNER_TEMP/convert"
           python3 -B ../verify.py --blood "$RUNNER_TEMP/convert"
+      - name: Identify official stock conversion assets
+        run: |
+          curl -fsSL --retry 2 https://api.github.com/repos/jsaldk/fastbio/releases/latest -o "$RUNNER_TEMP/release.json"
+          python3 - "$RUNNER_TEMP/release.json" <<'PY'
+          import json, sys
+          release = json.load(open(sys.argv[1]))
+          print("RELEASE", release["tag_name"])
+          for item in release["assets"]:
+              if item["name"].startswith(("seqkit-fast-", "seqtk-fast-")):
+                  print("ASSET", item["name"], item.get("digest"), item["size"])
+          PY

@@ -55,6 +55,33 @@ class Campaign(unittest.TestCase):
         self.assertEqual(set(result["median_ms"]), set(self.row["programs"]))
         self.assertEqual(set(result["max_rss_kib"]), set(self.row["programs"]))
 
+    def test_four_way_and_missing_asm(self):
+        p = self.plan.parent / "asm"
+        p.write_text("#!/bin/sh\n# fourth test double\ncat a\n")
+        p.chmod(0o700)
+        self.row["programs"]["asm"] = str(p)
+        with self.assertRaises(ValueError):
+            validate([self.row])
+        self.row["sha256"]["asm"] = digest(p)
+        self.row["commits"]["asm"] = "b"*40
+        rc, receipt = self.invoke()
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(receipt["result"]["samples_ns"]), 48)
+        log = self.plan.parent / "2_0.log"
+        accounting = read_accounting("2_0|COMPLETED|0:0|testnode|test", "2")
+        def collect():
+            log.write_text(json.dumps(receipt))
+            return reconcile(self.plan.read_bytes(), "2", log.parent, accounting)
+        self.assertEqual(collect()["four_way_tools"], ["seqkit-fast"])
+        del receipt["result"]["samples_ns"][0]["asm"]
+        self.assertEqual(collect()["four_way_tools"], [])
+        p.write_text("#!/bin/sh\nprintf Test\n")
+        self.row["sha256"]["asm"] = digest(p)
+        rc, failure = self.invoke()
+        self.assertEqual(rc, 1)
+        self.assertIn("asm on stdout", failure["reason"])
+        self.assertNotIn("result", failure)
+
     def test_accounting(self):
         _, receipt = self.invoke()
         log = self.plan.parent / "2_0.log"
