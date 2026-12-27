@@ -27,3 +27,16 @@ bash asm/replay.sh "$QUERY" "$TARGET" "$OUT" 16 "$STOCK_FOLDSEEK"
 ```
 
 The script uses GNU time to record elapsed seconds and process peak RSS in KiB. Round zero warms the caches. Compute medians over rounds 1 to 4, using the same mode and thread count. The native and assembly builds swap order every round. A stock comparison uses the unmodified stock executable with the same search flags. The FastBio and stock defaults may produce different results. A byte mismatch against either reference or the fixed native warm-up exits 3. Row equality preserves duplicates and is diagnostic only. Retain the raw files and logs for any failed comparisons. Do not claim a parity-qualified speedup on a failing arm.
+
+## Standalone test inputs from real structure databases
+
+The following helper only prepares FASTAs for independent scorers. It reads uncompressed Foldseek _ss database files or numbered shards directly, retains _ss.index order and numeric keys, and omits the database terminator. It never writes to the source files. Keep lower-case mask marks for seed filtering. For an uppercase-only ungapped scorer, add --uppercase to both exports.
+
+```bash
+python3 -B asm/test_export_3di.py
+python3 -B asm/export_3di.py "${QUERY_DB}_ss" "$WORK/query.3di.fa"
+python3 -B asm/export_3di.py "${TARGET_DB}_ss" "$WORK/target.3di.fa"
+sha256sum "$WORK/query.3di.fa" "$WORK/target.3di.fa"
+```
+
+These files contain 3Di symbols, not amino-acid sequences. They are unsuitable as structural inputs to easy-search. The end-to-end replay still needs the actual structures or complete Foldseek database prefixes.
