@@ -19,12 +19,18 @@ PROFILES = {
 
 
 def merge_oracle(rows):
+    # Stock compares expanded insertion bounds, then restores the raw
+    # input for singleton groups. The first member fixes the group start.
     merged = []
+    active = None
     for chrom, start, end in rows:
-        if merged and merged[-1][0] == chrom and start <= merged[-1][2]:
-            merged[-1][2] = max(merged[-1][2], end)
+        left, right = (max(0, start-1), end+1) if start == end else (start, end)
+        if active and active[0] == chrom and left <= active[2]:
+            active = (chrom, active[1], max(active[2], right))
+            merged[-1] = active
         else:
-            merged.append([chrom, start, end])
+            active = (chrom, left, right)
+            merged.append((chrom, start, end))
     return render(merged)
 
 
@@ -59,6 +65,18 @@ def valid(mode):
             payload, expected = fasta(records, 1 + 7*i), mask_oracle(records)
         yield payload, expected
         yield payload[:-1], expected
+    if mode == "bed":
+        yield b"c\t0\t0\nc\t0\t0\nc\t9\t9\nc\t10\t10\nc\t19\t19", b"c\t0\t1\nc\t8\t11\nc\t19\t19\n"
+        yield (b"x\t10\t10\nx\t11\t12\nx\t17\t18\nx\t19\t19\n"
+               b"x\t2147483647\t2147483647\nx\t2147483647\t2147483647",
+               b"x\t9\t12\nx\t17\t20\nx\t2147483646\t2147483648\n")
+        for _ in range(10):
+            rows = []
+            for _ in range(150):
+                start = rng.randrange(2000)
+                rows.append((b"chr1", start, start+rng.choice([0, 0, 1, 2, 8])))
+            rows.sort(key=lambda t: t[:2])
+            yield render(rows), merge_oracle(rows)
     if mode == "mask":
         yield b">title\nAAAA\n", b""
 
@@ -66,7 +84,7 @@ def valid(mode):
 def check(mode, programs, argv):
     bad = {
         "bed": [b"c\t3\t5\nc\t2\t4", b"b\t0\t3\na\t1\t3", b"aa\t0\t2\na\t0\t2",
-                b"c\t0\t0", b"c\t1\t0", b"c\t1\t2\tx", b"c\t0\t2147483648", b"\t0\t1",
+                b"c\t1\t0", b"c\t1\t2\tx", b"c\t0\t2147483648", b"\t0\t1",
                 b"c\t01\t2", b"c\t0\t03", b"c\t-1\t1", b"c\t1\t2\r\n", b"c\t1\t",
                 b"c\t0\t1\nc\t2\t3\nbroken", b"x y\t0\t1", b"x\t1\t2\n\n"],
         "mask": [b"seq\nabc", b">\na", b">a\n", b">a", b">a\nA1\n", b">a\na>b\nz",
