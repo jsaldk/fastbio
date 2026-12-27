@@ -86,26 +86,36 @@ struct Match {
     pos: u64
 }
 
-priv fn search(d: [u8], samples: [u8], t: Layout, seq: [u8]) -> Match {
+priv fn search(d: [u8], samples: [u8], t: Layout, seq: [u8], packed: [u8]) -> Match {
     let found = Match { present: false, rev: false, contig: 0, pos: 0 }
     for strand in 0u64..2 {
         let lo = 0u64
         let hi = t.n + 1
+        let rest = seq.len()
         for i in 0u64..seq.len() {
-            if lo >= hi { break }
+            if lo + 1 >= hi { break }
+            rest -= 1
             let c = if strand == 0 { seq[seq.len() - 1 - i].to_u64() }
                     else { 3u64 - seq[i].to_u64() }
-            if hi == lo + 1 {
-                if lo == t.zero || symbol(d, t, lo) != c { hi = lo; break }
-                lo = lf(d, t, c, lo)
-                hi = lo + 1
-            } else {
-                lo = lf(d, t, c, lo)
-                hi = lf(d, t, c, hi)
-            }
+            lo = lf(d, t, c, lo)
+            hi = lf(d, t, c, hi)
         }
         for row in lo..hi {
-            let at = coordinate(d, samples, t, row)
+            // Once there is a single suffix, verify the remaining prefix
+            // against .4.bt2 directly. The fragment check still covers
+            // the entire read, including the portion verified by LF.
+            let joined = coordinate(d, samples, t, row)
+            if joined < rest { continue }
+            let at = joined - rest
+            let i = 0u64
+            while i < rest {
+                let v = (packed[(at + i) / 4].to_u64() >> (2 * ((at + i) % 4))) & 3
+                let c = if strand == 0 { seq[i].to_u64() }
+                        else { 3u64 - seq[seq.len() - 1 - i].to_u64() }
+                if c != v { break }
+                i += 1
+            }
+            if i != rest { continue }
             let left = 0u64
             let right = t.fragments
             while left + 1 < right {
@@ -133,9 +143,10 @@ priv fn token_end(d: [u8], start: u64) -> u64 {
     p
 }
 
-priv fn exact_sam(d: [u8], samples: [u8], reads: Reference, qual: [u8]) -> std.bytes.Bytes
+priv fn exact_sam(d: [u8], samples: [u8], reads: Reference, qual: [u8], packed: [u8]) -> std.bytes.Bytes
     needs { std.sys.Env } {
     let t = layout(d)
+    assert packed.len() == (t.n + 3) / 4
     assert get32(samples, 0) == 1 && samples.len() == 8 + 4 * (t.n >> t.step)
     let refs = Vec.new<u64>()
     let next = t.names
@@ -165,12 +176,15 @@ priv fn exact_sam(d: [u8], samples: [u8], reads: Reference, qual: [u8]) -> std.b
     }
     let names = reads.names.view_of()
     let seq = reads.seq.view_of()
+    let total = 0u64
+    for i in 0u64..reads.lengths.len()/4 { total += get32(reads.lengths.view_of(), 4 * i) }
+    assert total == seq.len()
     let name = 0u64
     let pos = 0u64
     for j in 0u64..reads.lengths.len()/4 {
         let len = get32(reads.lengths.view_of(), 4 * j)
         assert len > 0 && pos + len <= seq.len()
-        let hit = search(d, samples, t, seq[pos..pos+len])
+        let hit = search(d, samples, t, seq[pos..pos+len], packed)
         if qual.len() > 0 { assert hit.present }
         let end = token_end(names, name)
         if end >= name + 2 && names[end - 2] == '/' &&
@@ -212,7 +226,7 @@ priv fn exact_sam(d: [u8], samples: [u8], reads: Reference, qual: [u8]) -> std.b
 }
 
 priv fn align() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
-    fails { std.sys.IoError } {
+    fails { std.sys.IoError, std.os.Errno } {
     let prefix = std.sys.Env.arg(1) ?? ""
     let path = std.sys.Env.arg(6) ?? ""
     assert prefix.len() > 0 && path.len() > 0
@@ -221,11 +235,13 @@ priv fn align() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
     assert (std.sys.Env.arg(7) ?? "") == "--score-min" && (std.sys.Env.arg(8) ?? "") == "L,0,0"
     assert (std.sys.Env.arg(9) ?? "") == "--no-hd" && (std.sys.Env.arg(10) ?? "") == "--quiet"
     assert std.sys.Env.arg(11).is_none()
-    let d = std.sys.Fs.read("$prefix.1.bt2")?
     let samples = std.sys.Fs.read("$prefix.2.bt2")?
+    let packed = std.sys.Fs.read("$prefix.4.bt2")?
     let src = std.sys.Fs.read(path)?
     let reads = parse(src.view_of())
-    let sam = exact_sam(d.view_of(), samples.view_of(), reads, b"")
+    let d = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("$prefix.1.bt2"))?
+    let sam = exact_sam(d.view_of(), samples.view_of(), reads, b"", packed.view_of())
+    std.ReadMap.close(move d)?
     std.sys.Stdio.write_out(sam)?
 }
 
@@ -239,7 +255,7 @@ priv fn line_end(data: [u8], pos: u64) -> u64 {
 // Accept only four-line FASTQ records. Reuse the FASTA parser to encode
 // names, coordinates and uppercase bases consistently with the builder.
 priv fn fastq() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
-    fails { std.sys.IoError } {
+    fails { std.sys.IoError, std.os.Errno } {
     let prefix = std.sys.Env.arg(3) ?? ""
     let path = std.sys.Env.arg(5) ?? ""
     let output = std.sys.Env.arg(7) ?? ""
@@ -247,8 +263,8 @@ priv fn fastq() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
     assert (std.sys.Env.arg(1) ?? "") == "1" && (std.sys.Env.arg(2) ?? "") == "-x"
     assert (std.sys.Env.arg(4) ?? "") == "-U" && (std.sys.Env.arg(6) ?? "") == "-S"
     assert std.sys.Env.arg(8).is_none() && output != "-"
-    let d = std.sys.Fs.read("$prefix.1.bt2")?
     let samples = std.sys.Fs.read("$prefix.2.bt2")?
+    let packed = std.sys.Fs.read("$prefix.4.bt2")?
     let src = std.sys.Fs.read(path)?
     let data = src.view_of()
     let fasta = std.bytes.Bytes.new()
@@ -268,7 +284,9 @@ priv fn fastq() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
         pos = end + 1
     }
     let reads = parse(fasta.view_of())
-    let sam = exact_sam(d.view_of(), samples.view_of(), reads, qual.view_of())
+    let d = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("$prefix.1.bt2"))?
+    let sam = exact_sam(d.view_of(), samples.view_of(), reads, qual.view_of(), packed.view_of())
+    std.ReadMap.close(move d)?
     std.sys.Fs.write_atomic(output, sam)?
     let n = reads.lengths.len() / 4
     std.sys.Stdio.eprintln("$n reads; of these:")

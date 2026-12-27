@@ -27,7 +27,7 @@ def build(work):
     if version.split()[:2] != ["blood", "0.0.24"]:
         raise RuntimeError(f"expected Blood 0.0.24, got {version}")
     pkg = work / "native"
-    shutil.copytree(HERE / "native", pkg)
+    shutil.copytree(HERE / "native", pkg, ignore=shutil.ignore_patterns(".blood", "target"))
     sp.run(["blood", "test"], cwd=pkg, check=True)
     sp.run(["blood", "build", "--release", "-o", work / "blood"], cwd=pkg, check=True)
     root = work / "rust"
@@ -213,6 +213,33 @@ def synthetic(work, seed, repeats):
     return single_end(work, ref, reads, repeats, True)
 
 
+def reader_cases(work):
+    # Exercise nonzero offsets, a reverse hit, varying qualities, a missing
+    # read, and a match across two fragments that must be discarded.
+    rng = random.Random(7)
+    a, b = [bytes(rng.choices(b"ACGT", k=500)) for _ in range(2)]
+    ref = work / "edges.fa"
+    ref.write_bytes(b">a\n" + a + b"\n>b\n" + b + b"\n")
+    reverse = b[50:125][::-1].translate(bytes.maketrans(b"ACGT", b"TGCA"))
+    reads = fq(b"r1/1", a[16:91]) + fq(b"r2/2", reverse, bytes(range(39, 114)))
+    matches = single_end(work, ref, reads, 0, True)
+    misses = single_end(work, ref, b">no\n" + b"A" * 75 + b"\n>joined\n"
+                        + a[-40:] + b[:35] + b"\n", 0, False)
+    if matches["mapped"] != 2 or misses["mapped"] != 0:
+        raise RuntimeError("unexpected edge alignment count")
+    with TemporaryDirectory(dir=work) as trial:
+        folder = Path(trial)
+        ref.write_bytes(b">a\n" + a + b"\n>b\n" + a + b"\n")
+        sp.run([work / "blood", "build", "-q", ref, "idx"], cwd=folder, check=True)
+        for raw in [fq(b"r", a[:75]), fq(b"r", b[:75]), fq(b"r", b"N" * 75), reads[:-5]]:
+            (folder / "in.fq").write_bytes(raw)
+            cmd = "-p 1 -x idx -U in.fq -S out.sam".split()
+            cp = sp.run([work / "blood", *cmd], cwd=folder, capture_output=True, timeout=30)
+            if cp.returncode == 0 or (folder / "out.sam").exists():
+                raise RuntimeError("expected rejection before writing SAM")
+    return dict(reverse_and_forward=matches, absent_and_cross_fragment=misses, rejected=4)
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, default=REPO / "tools/cdhit-fast/tests/data/dna150.fa")
@@ -225,6 +252,11 @@ def main():
     with TemporaryDirectory() as tmp:
         work = Path(tmp)
         report = build(work)
+        report["source_sha256"] = {
+            str(f.relative_to(HERE)): digest(f.read_bytes()) for f in
+            [Path(__file__).resolve(), HERE / "backport.rs", HERE / "exact.rs",
+             *sorted((HERE / "native").glob("*.blood"))]
+        }
         os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
         cases = [b">x\nT", b">a\nNATNGNN\n>b\n", b">a name \r\nTTTTT\r\n>b\nTAGt\n",
                  b">x\n" + b"T" * 191, b">x\n" + b"A" * 192, b">x\n" + b"ACGT" * 49]
@@ -233,6 +265,7 @@ def main():
             f.write_bytes(raw)
             compare(work, f, 0, ["-q", "-t", "4", "-o", "2"])
         report["edge_cases"] = len(cases)
+        report["reader_cases"] = reader_cases(work)
         report["real"] = compare(work, args.input.resolve(), args.blocks)
         report["stock_reader"] = readback(work, args.input.resolve())
         report["single_end"] = real_inputs(work, args.input.resolve(), args.blocks)
