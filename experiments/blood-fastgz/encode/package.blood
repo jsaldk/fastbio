@@ -1,0 +1,9 @@
+Package {
+    name: "pack"
+    entry: "pack.main"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["read", "open", "close", "raw_new", "raw_free", "raw_encode"]
+        linux: Link { libs: ["rawcodec", "dl", "m", "pthread"] }
+    }
+}

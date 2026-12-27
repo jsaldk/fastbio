@@ -17,7 +17,7 @@ from inputs import invalid, stream, valid
 
 def invoke(exe, args, data=None):
     t = time.perf_counter_ns()
-    run = subprocess.run([exe, *args], input=data, capture_output=True, timeout=30)
+    run = subprocess.run([exe, *args], input=data, pipesize=8192 if data is not None else -1, capture_output=True, timeout=30)
     return run, time.perf_counter_ns() - t
 
 
@@ -35,7 +35,7 @@ def measure(arms, label, args, expected, data=None):
 
     for name in arms:
         trial(name)
-    orders = list(itertools.permutations(arms)) * 2
+    orders = list(itertools.permutations(arms)) * (2 if len(arms) == 3 else 1)
     random.Random(901).shuffle(orders)
     times = [{name: trial(name) for name in order} for order in orders]
     print(json.dumps(dict(case=label, digest=hashlib.sha256(expected).hexdigest(),
@@ -82,7 +82,7 @@ def decode(arms, path):
 if __name__ == "__main__":
     os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
     with tempfile.TemporaryDirectory() as d:
-        arms = {"blood": "./unpack"}
+        arms = {"blood": "./native", "blood_libdeflate": "./unpack"}
         if "--full" in sys.argv:
             arms.update(stock="./stock", backport="./port")
         decode(arms, Path(d)/"input.gz")

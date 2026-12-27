@@ -27,7 +27,9 @@ fn start(s: &[u8]) -> Option<usize> {
 }
 
 fn decode(mut s: &[u8], check: bool, codec: *mut c_void) -> Option<()> {
-    let mut out = vec![0; 1 << 20];
+    let hint = s.get(s.len().saturating_sub(4)..)?.try_into().ok().map(u32::from_le_bytes)? as usize;
+    let capacity = if (1048576..=16777216).contains(&hint) { hint } else { 1 << 20 };
+    let mut out = vec![0; capacity];
     let mut stdout = io::stdout().lock();
     while !s.is_empty() {
         s = &s[start(s)?..];
@@ -37,7 +39,7 @@ fn decode(mut s: &[u8], check: bool, codec: *mut c_void) -> Option<()> {
             match unsafe { libdeflate_deflate_decompress_ex(codec, s.as_ptr(), s.len(),
                     out.as_mut_ptr(), out.len(), &mut used, &mut size) } {
                 0 => break,
-                3 if out.len() < 64 << 20 => out = vec![0; out.len()*2],
+                3 if out.len() < 64 << 20 => out = vec![0; (out.len()*2).min(64 << 20)],
                 _ => return None,
             }
         }

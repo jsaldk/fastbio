@@ -1,0 +1,135 @@
+/// Single worker, read-only inputs. Blood owns all framing and I/O.
+namespace pack
+
+priv extern service Sys {
+    fn open(@ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "open"
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close"
+    fn read(fd: i32, mut data: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn alloc(level: u32) -> u64 = "raw_new"
+    fn release(handle: u64) = "raw_free"
+    fn encode(handle: u64, data: [u8], mut dst: [u8]) -> u64 = "raw_encode"
+}
+
+@derive(Copy)
+priv struct Bad {}
+
+priv fn put(mut b: [u8], value: u32) {
+    b[0] = (value & 255).to_u8()
+    b[1] = ((value >> 8) & 255).to_u8()
+    b[2] = ((value >> 16) & 255).to_u8()
+    b[3] = (value >> 24).to_u8()
+}
+
+priv fn fill(fd: i32, mut dst: [u8]) -> u64 needs { Sys } fails { std.os.Errno } {
+    let pos: u64 = 0
+    while pos < dst.len() {
+        let n = Sys.read(fd, mut dst[pos..]) catch {
+            std.os.Errno { code: 4 } => -1,
+            e => fail e,
+        }
+        if n == 0 { break }
+        if n > 0 { pos += n.to_u64() }
+    }
+    pos
+}
+
+priv fn header(mut out: [u8], level: u8, bg: bool) -> u64 {
+    out[0] = 31
+    out[1] = 139
+    out[2] = 8
+    out[3] = if bg { 4 } else { 0 }
+    put(mut out[4..8], 0)
+    out[8] = if level == 9 { 2 } else if level == 1 { 4 } else { 0 }
+    out[9] = 255
+    if !bg { return 10 }
+    out[10] = 6
+    out[11] = 0
+    out[12] = 'B'
+    out[13] = 'C'
+    out[14] = 2
+    out[15] = 0
+    18
+}
+
+priv fn stream(fd: i32, level: u8, bg: bool, block: u64, native: bool)
+    needs { Sys, std.sys.Stdio } fails { Bad, std.os.Errno, std.sys.IoError } {
+    let handle: u64 = if native { 0 } else { Sys.alloc(level.to_u32()) }
+    if !native && handle == 0 { fail Bad {} }
+    defer { if !native { Sys.release(handle) } }
+    let scratch = std.compress.deflate.CompressScratch.new()
+    let tmp = Vec.new<u8>()
+    let src = Vec.filled<u8>(block, 0)
+    let out = Vec.filled<u8>(block + block / 8 + 1024, 0)
+    let any = false
+    loop {
+        let n = fill(fd, mut src)?
+        if n == 0 {
+            if bg {
+                std.sys.Stdio.write_out(b"\x1f\x8b\x08\x04\x00\x00\x00\x00\x00\xff\x06\x00BC\x02\x00\x1b\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00")?
+            } else if !any {
+                std.sys.Stdio.write_out(b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00")?
+            }
+            break
+        }
+        any = true
+        let h = header(mut out, level, bg)
+        let size = if native {
+            tmp.truncate(0)
+            let len = std.compress.deflate.deflate_level_with_scratch_into(src[0..n], level, mut scratch, mut tmp)
+            if len > out.len() - h - 8 { fail Bad {} }
+            let i: u64 = 0
+            while i < len {
+                out[h + i] = tmp[i]
+                i += 1
+            }
+            len
+        } else {
+            Sys.encode(handle, src[0..n], mut out[h..])
+        }
+        let end = h + size
+        if size == 0 || end + 8 > out.len() || (bg && end + 8 > 65536) { fail Bad {} }
+        if bg {
+            out[16] = ((end + 7) & 255).to_u8()
+            out[17] = ((end + 7) >> 8).to_u8()
+        }
+        put(mut out[end..], std.hash.crc32(src[0..n]))
+        put(mut out[end + 4..], n.to_u32())
+        std.sys.Stdio.write_out(out[0..end + 8])?
+    }
+}
+
+pub fn cli(native: bool) -> u8 needs { Sys, std.sys.Stdio, std.sys.Env } {
+    let a = std.os.args()
+    if a.len() < 7 || a[0] != "-c" || a[1] != "-p" || a[2] != "1" || a[4] != "-b" { return 2 }
+    let flag = std.bytes.of_str(a[3])
+    if flag.len() != 2 || flag[0] != '-' || flag[1] < '1' || flag[1] > '9' { return 2 }
+    let bg = a[6] == "--bgzf"
+    let idx: u64 = if bg { 7 } else { 6 }
+    if a.len() != idx + 1 || (a[idx].starts_with("-") && a[idx] != "-") { return 2 }
+    let block = std.num.parse_u64(a[5]) catch { _ => { std.sys.Stdio.eprintln("invalid block size")
+        return 2 } }
+    if block < 1024 || block > 16777216 || (bg && block > 65280) { return 2 }
+    try {
+        let path = std.bytes.of_str(a[idx])
+        path.push(0)
+        let file = a[idx] != "-"
+        let fd: i32 = if file { Sys.open(path, 0)? } else { 0 }
+        stream(fd, flag[1] - '0', bg, block, native)?
+        if file { let _ = Sys.close(fd)? }
+        0
+    } catch {
+        Bad {} => { std.sys.Stdio.eprintln("DEFLATE failed")
+            1 },
+        _ => { std.sys.Stdio.eprintln("gzip I/O error")
+            1 },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    provide { Sys } { cli(false) }
+}
+
+namespace pack.native
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    provide { pack.Sys } { pack.cli(true) }
+}
