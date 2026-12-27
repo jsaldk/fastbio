@@ -12,7 +12,9 @@ use crate::matrix::{ALPH, X};
 use std::sync::OnceLock;
 
 extern "C" {
+    #[cfg_attr(feature = "asm-diag", link_name = "mmsf_diag_single_asm")]
     fn mmsf_diag_single_avx2(prof: *const i8, t: *const u8, len: i32) -> i32;
+    #[cfg_attr(feature = "asm-diag", link_name = "mmsf_diag_batch8_asm")]
     fn mmsf_diag_batch8_avx2(prof: *const i8, ptrs: *const *const u8, lens: *const i32, out: *mut u8);
 }
 
@@ -844,6 +846,78 @@ impl<'a> Workspace<'a> {
                 }
             }
             self.out.push(Hit { id: e.id, score, diag: e.diag });
+        }
+    }
+}
+
+#[cfg(all(test, feature = "asm-diag"))]
+mod asm_diag_tests {
+    use super::*;
+
+    fn reference(p: &[i8], t: &[u8]) -> i32 {
+        let (mut sum, mut best) = (0, 0);
+        for (row, &code) in p.chunks_exact(21).zip(t) {
+            sum = (sum + i32::from(row[code as usize])).max(0);
+            best = best.max(sum);
+        }
+        best
+    }
+
+    fn check(profile: &[i8], lanes: &[Vec<u8>; 8]) {
+        assert_eq!(ALPH, 21);
+        let mut ptrs = [std::ptr::null(); 8];
+        let mut lens = [0; 8];
+        let mut expected = [0; 8];
+        for (k, t) in lanes.iter().enumerate() {
+            assert!(t.len() * ALPH <= profile.len() && t.iter().all(|&x| x < 21));
+            if !t.is_empty() {
+                ptrs[k] = t.as_ptr();
+            }
+            lens[k] = i32::try_from(t.len()).unwrap();
+            let score = reference(profile, t);
+            // SAFETY: the profile and each nonempty lane satisfy the checked extents above.
+            let got = unsafe { mmsf_diag_single_avx2(profile.as_ptr(), ptrs[k], lens[k]) };
+            assert_eq!(got, score, "lane {k}");
+            expected[k] = score.min(255) as u8;
+        }
+        if has_avx2() {
+            let mut out = [0xa5; 10];
+            // SAFETY: eight validated lanes, eight bytes of writable space, and CPUID checked.
+            unsafe {
+                mmsf_diag_batch8_avx2(profile.as_ptr(), ptrs.as_ptr(), lens.as_ptr(), out[1..].as_mut_ptr());
+            }
+            assert_eq!(&out[1..9], &expected, "lengths {lens:?}");
+            assert_eq!((out[0], out[9]), (0xa5, 0xa5));
+        }
+    }
+
+    #[test]
+    fn transpose_boundaries_and_variable_tails() {
+        let mut seed = 0x92b0_e841u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        for n in (0..=96).chain([127, 128, 129, 511, 4097, 32767]) {
+            for spread in [0, 1, 7] {
+                let profile: Vec<i8> = (0..(n + 7 * spread) * ALPH)
+                    .map(|_| (next() % 15) as i8 - 8)
+                    .collect();
+                let lanes = std::array::from_fn(|k| {
+                    (0..n + k * spread).map(|_| next() % 21).collect()
+                });
+                check(&profile, &lanes);
+            }
+        }
+    }
+
+    #[test]
+    fn signed_extremes_saturation_and_null_pointers() {
+        for v in [i8::MIN, 0, 1, i8::MAX] {
+            for n in [0, 1, 7, 8, 9, 254, 255, 256, 4096] {
+                let lanes = std::array::from_fn(|i| vec![[0, 4, 5, 14, 15, 16, 19, 20][i]; n]);
+                check(&vec![v; n * ALPH], &lanes);
+            }
         }
     }
 }

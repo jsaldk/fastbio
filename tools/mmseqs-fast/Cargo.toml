@@ -13,6 +13,9 @@ path = "src/lib.rs"
 name = "mmseqs-fast"
 path = "src/main.rs"
 
+[features]
+asm-diag = []
+
 [dependencies]
 
 [build-dependencies]

@@ -208,9 +208,29 @@ impl ReverseFilter<'_> {
     }
 }
 
+#[cfg(feature = "asm-diag")]
+extern "C" {
+    fn mmsf_reverse_asm(
+        a: *const u8,
+        b: *const u8,
+        overlap: usize,
+        sub: *const [i16; 21],
+        start_len: *mut usize,
+    ) -> i32;
+}
+
 // Decode the low 16 bits of the diagonal as in DistanceCalculator. Reset on
 // zero score, retain the first maximum, and include both endpoints in coverage.
 fn best_run(a: &[u8], b: &[u8], diag: i16, mat: &SubMatrix) -> (i32, usize, usize, usize) {
+    best_run_impl::<{ cfg!(feature = "asm-diag") }>(a, b, diag, mat)
+}
+
+fn best_run_impl<const USE_ASM: bool>(
+    a: &[u8],
+    b: &[u8],
+    diag: i16,
+    mat: &SubMatrix,
+) -> (i32, usize, usize, usize) {
     let mut best = (0, 0, 0, 0);
     let low = diag as u16 as i64;
     let negative = (1..=1 + b.len() / 32768).map(|d| low - 65536 * d as i64);
@@ -219,6 +239,27 @@ fn best_run(a: &[u8], b: &[u8], diag: i16, mat: &SubMatrix) -> (i32, usize, usiz
         let ai = d.max(0) as usize;
         let bi = (-d).max(0) as usize;
         if ai >= a.len() || bi >= b.len() {
+            continue;
+        }
+        #[cfg(feature = "asm-diag")]
+        if USE_ASM {
+            let mut span = [0usize; 2];
+            let overlap = (a.len() - ai).min(b.len() - bi);
+            // SAFETY: both slices cover overlap. Assembly validates residue indices
+            // against the 21 x 21 matrix and writes exactly two machine words.
+            let score = unsafe {
+                mmsf_reverse_asm(
+                    a[ai..].as_ptr(),
+                    b[bi..].as_ptr(),
+                    overlap,
+                    mat.sub.as_ptr(),
+                    span.as_mut_ptr(),
+                )
+            };
+            assert!(score >= 0, "residue outside substitution matrix");
+            if score > best.0 {
+                best = (score, ai + span[0], bi + span[0], span[1]);
+            }
             continue;
         }
         let mut start = 0;
@@ -273,6 +314,27 @@ mod tests {
         assert_eq!((i, j, len), (offset as usize, 0, 90));
         let (_, i, j, len) = best_run(&short, &long, (-offset) as i16, &mat);
         assert_eq!((i, j, len), (0, offset as usize, 90));
+    }
+
+    #[cfg(feature = "asm-diag")]
+    #[test]
+    fn asm_reverse_tracks_first_peak_and_all_wrapped_diagonals() {
+        let mut mat = SubMatrix::blosum62(2., 0.);
+        let a: Vec<u8> = (0usize..131128).map(|i| ((i * 13 + i / 7) % 21) as u8).collect();
+        let b: Vec<u8> = (0usize..131131).map(|i| ((i * 3 + i / 5) % 21) as u8).collect();
+        for (na, nb) in [(0, 9), (1, 1), (64, 9), (65535, 32768), (131128, 131131)] {
+            for d in [i16::MIN, -257, -1, 0, 1, 257, i16::MAX] {
+                assert_eq!(
+                    best_run(&a[..na], &b[..nb], d, &mat),
+                    best_run_impl::<false>(&a[..na], &b[..nb], d, &mat),
+                    "a={na} b={nb} diagonal={d}"
+                );
+            }
+        }
+        mat.sub[0][0] = 4;
+        mat.sub[0][1] = -4;
+        assert_eq!(best_run(&[0; 3], &[0, 1, 0], 0, &mat), (4, 0, 0, 1));
+        assert_eq!(best_run(&[0; 4], &[0, 1, 0, 0], 0, &mat), (8, 2, 2, 2));
     }
 
     #[test]
