@@ -7,6 +7,12 @@ use std::path::Path;
 fn main() {
     println!("cargo:rerun-if-changed=csrc");
     println!("cargo:rerun-if-changed=build.rs");
+    if std::env::var_os("CARGO_FEATURE_ASM_DIAG").is_some() {
+        assert_eq!(std::env::var("CARGO_CFG_TARGET_ARCH").unwrap(), "x86_64");
+        assert_eq!(std::env::var("CARGO_CFG_TARGET_OS").unwrap(), "linux");
+        println!("cargo:rerun-if-changed=asm/diag.s");
+        cc::Build::new().file("asm/diag.s").compile("mmsf_diag_asm");
+    }
     let mut files: Vec<_> = std::fs::read_dir("csrc")
         .map(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).collect())
         .unwrap_or_default();
