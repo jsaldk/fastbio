@@ -320,6 +320,7 @@ fn find_exact_overlaps_cpu(
     out
 }
 
+#[cfg(not(feature = "blood-backport"))]
 #[inline(always)]
 fn push_usize(buf: &mut Vec<u8>, mut val: usize) {
     let mut tmp = [0u8; 20];
@@ -334,6 +335,28 @@ fn push_usize(buf: &mut Vec<u8>, mut val: usize) {
         val /= 10;
     }
     buf.extend_from_slice(&tmp[i..]);
+}
+
+#[cfg(feature = "blood-backport")]
+mod packed_decimal {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../shared/packed_decimal.rs"));
+}
+
+#[cfg(feature = "blood-backport")]
+#[inline(always)]
+fn push_usize(buf: &mut Vec<u8>, val: usize) {
+    packed_decimal::push_u64(buf, val as u64);
+}
+
+#[cfg(all(test, feature = "blood-backport"))]
+#[test]
+fn packed_output_matches_display() {
+    let mut bytes = vec![b'#'];
+    for n in [0, 9, 10, 99, 100, 99_999_999, 100_000_000, usize::MAX] {
+        bytes.truncate(1);
+        push_usize(&mut bytes, n);
+        assert_eq!(bytes, format!("#{n}").as_bytes());
+    }
 }
 
 #[inline]

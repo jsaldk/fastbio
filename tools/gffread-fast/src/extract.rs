@@ -17,6 +17,7 @@ use crate::simd;
 const FASTA_WRAP: usize = 70;
 const IO_BUF_CAP: usize = 1 << 20;
 
+#[cfg(not(feature = "blood-backport"))]
 #[inline]
 fn push_u32(buf: &mut Vec<u8>, mut v: u32) {
     if v == 0 {
@@ -33,6 +34,28 @@ fn push_u32(buf: &mut Vec<u8>, mut v: u32) {
     while n > 0 {
         n -= 1;
         buf.push(tmp[n]);
+    }
+}
+
+#[cfg(feature = "blood-backport")]
+mod packed_decimal {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../shared/packed_decimal.rs"));
+}
+
+#[cfg(feature = "blood-backport")]
+#[inline]
+fn push_u32(buf: &mut Vec<u8>, v: u32) {
+    packed_decimal::push_u64(buf, v as u64);
+}
+
+#[cfg(all(test, feature = "blood-backport"))]
+#[test]
+fn packed_output_matches_display() {
+    let mut bytes = vec![b'#'];
+    for n in [0, 9, 10, 99, 100, 99_999_999, 100_000_000, u32::MAX] {
+        bytes.truncate(1);
+        push_u32(&mut bytes, n);
+        assert_eq!(bytes, format!("#{n}").as_bytes());
     }
 }
 

@@ -9,6 +9,7 @@ thread_local! {
         RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
 }
 
+#[cfg(not(feature = "blood-backport"))]
 #[inline]
 pub fn push_u64(buf: &mut Vec<u8>, mut v: u64) {
     if v == 0 {
@@ -23,6 +24,28 @@ pub fn push_u64(buf: &mut Vec<u8>, mut v: u64) {
         v /= 10;
     }
     buf.extend_from_slice(&tmp[i..]);
+}
+
+#[cfg(feature = "blood-backport")]
+mod packed_decimal {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../shared/packed_decimal.rs"));
+}
+
+#[cfg(feature = "blood-backport")]
+#[inline]
+pub fn push_u64(buf: &mut Vec<u8>, v: u64) {
+    packed_decimal::push_u64(buf, v);
+}
+
+#[cfg(all(test, feature = "blood-backport"))]
+#[test]
+fn packed_output_matches_display() {
+    let mut bytes = vec![b'#'];
+    for n in [0, 9, 10, 99, 100, 99_999_999, 100_000_000, u64::MAX] {
+        bytes.truncate(1);
+        push_u64(&mut bytes, n);
+        assert_eq!(bytes, format!("#{n}").as_bytes());
+    }
 }
 
 #[inline]
