@@ -1,0 +1,183 @@
+namespace stream
+
+// Single immutable regular file. Offsets are absolute; only LF is excluded.
+priv const BLOCK: u64 = 262144
+priv const BATCH: u64 = 1024
+priv const OUTPUT: u64 = 131072
+
+priv struct Row { marker: u64, start: u64, end: u64, length: u64 }
+
+priv fn flush(mut out: std.bytes.Bytes) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if out.len() > 0 {
+        std.sys.Stdio.write_out(out)?
+        out.clear()
+    }
+}
+
+priv fn word_end(data: [u8], from: u64, stop: u64) -> u64 {
+    for i in from..stop {
+        let c = data[i]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' { return i }
+    }
+    stop
+}
+
+// At most one unfinished record crosses a block boundary. Revisit only
+// its first word, after the record ends. Never retain an unbounded header.
+priv fn old_word(fd: std.os.Fd, from: u64, stop: u64, mut out: std.bytes.Bytes)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let pos = from
+    let scratch = std.bytes.Bytes.with_capacity(8192)
+    while pos < stop {
+        scratch.clear()
+        let n = std.sys.Fs.read_at(fd, pos, if stop - pos > 8192 { 8192 } else { stop - pos }, mut scratch)?
+        if n == 0 { fail std.sys.IoError { kind: std.sys.IoKind.UnexpectedEof, path: "" } }
+        let size = word_end(scratch.view_of(), 0, n)
+        if out.len() + size + 64 > OUTPUT { flush(mut out)? }
+        out.push_bytes(scratch.view_range(0, size))
+        if size < n { break }
+        pos += n
+    }
+}
+
+priv fn numbers(length: u64, start: u64, end: u64, mut out: std.bytes.Bytes) {
+    out.push_u64(length)
+    out.push_byte(' ')
+    out.push_u64(start)
+    out.push_byte(' ')
+    out.push_u64(end)
+    out.push_byte('\n')
+}
+
+// A single call for up to BATCH complete records. The numeric-only path
+// needs at most 63 bytes per row, so one capacity check covers the batch.
+priv fn format_batch(rows: [Row], header: bool, fd: std.os.Fd, base: u64,
+                     data: [u8], mut out: std.bytes.Bytes)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !header {
+        if out.len() + rows.len() * 63 > OUTPUT { flush(mut out)? }
+        for r in rows { numbers(r.length, r.start, r.end, mut out) }
+        return
+    }
+    for r in rows {
+        let first = r.marker + 1
+        if first < base {
+            old_word(fd, first, r.start, mut out)?
+        } else {
+            let from = first - base
+            let stop = word_end(data, from, r.start - base)
+            if out.len() + (stop - from) + 64 > OUTPUT { flush(mut out)? }
+            if stop - from + 64 > OUTPUT {
+                std.sys.Stdio.write_out(data[from..stop])?
+            } else {
+                out.push_bytes(data[from..stop])
+            }
+        }
+        if out.len() + 64 > OUTPUT { flush(mut out)? }
+        out.push_byte(' ')
+        numbers(r.length, r.start, r.end, mut out)
+    }
+}
+
+priv fn next_header(data: [u8], from: u64, bol: bool) -> u64 {
+    let n = data.len()
+    let pos = std.bytes.find_byte(data, from, n, '>')
+    while pos < n {
+        if pos == 0 {
+            if bol { break }
+        } else if data[pos - 1] == '\n' { break }
+        pos = std.bytes.find_byte(data, pos + 1, n, '>')
+    }
+    pos
+}
+
+priv fn index_file(fd: std.os.Fd, header: bool)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let input = std.bytes.Bytes.with_capacity(BLOCK)
+    let out = std.bytes.Bytes.with_capacity(OUTPUT)
+    let rows: std.Vec<Row> = std.Vec.with_capacity(BATCH)
+    let base: u64 = 0
+    let bol = true
+    let active = false
+    let marker: u64 = 0
+    let start: u64 = 0
+    let length: u64 = 0
+    loop {
+        input.clear()
+        let n = std.sys.Fs.read_some_max(fd, mut input, BLOCK)?
+        if n == 0 { break }
+        let data = input.view_of()
+        let pos: u64 = 0
+        if !active {
+            pos = next_header(data, 0, bol)
+            if pos < n {
+                active = true
+                marker = base + pos
+                pos += 1
+            }
+        }
+        while pos < n {
+            // start == 0 means the header LF has not been seen yet.
+            if start == 0 {
+                let lf = std.bytes.find_byte(data, pos, n, '\n')
+                if lf == n { break }
+                pos = lf + 1
+                start = base + pos
+            }
+            // Fast path for a single body line. Consume wrapped tails in bulk.
+            if pos < n && !(data[pos] == '>' && (if pos == 0 { bol } else { data[pos - 1] == '\n' })) {
+                let lf = std.bytes.find_byte(data, pos, n, '\n')
+                length += lf - pos
+                if lf == n { break }
+                pos = lf + 1
+                if pos < n && data[pos] != '>' {
+                    let end = next_header(data, pos, bol)
+                    length += end - pos - std.bytes.count_byte(data[pos..end], '\n')
+                    pos = end
+                }
+            }
+            if pos == n { break }
+            rows.push(Row { marker: marker, start: start, end: base + pos, length: length })
+            if rows.len() == BATCH {
+                format_batch(rows.view_of(), header, fd, base, data, mut out)?
+                rows.clear()
+            }
+            marker = base + pos
+            pos += 1
+            start = 0
+            length = 0
+        }
+        format_batch(rows.view_of(), header, fd, base, data, mut out)?
+        rows.clear()
+        bol = data[n - 1] == '\n'
+        base += n
+    }
+    if active {
+        if start == 0 { start = base }
+        rows.push(Row { marker: marker, start: start, end: base, length: length })
+        format_batch(rows.view_of(), header, fd, base, b"", mut out)?
+    }
+    flush(mut out)?
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let mode = std.sys.Env.arg(0) ?? ""
+    assert mode == "-i" || mode == "-Hi"
+    let path = std.sys.Env.arg(1) ?? ""
+    assert path != "" && std.sys.Env.arg(2).is_none()
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close(move fd)?
+    index_file(fd, mode == "-Hi")?
+}
+
+test "beginning of block is not necessarily beginning of line" {
+    assert next_header(b">x\n>y", 0, false) == 3
+    assert next_header(b">x\n>y", 0, true) == 0
+    assert word_end(b"a\x00b\r", 0, 4) == 3
+}
+
+test "absolute offsets beyond 32 bits" {
+    let out = std.bytes.Bytes.new()
+    numbers(4294967296, 4294967300, 8589934596, mut out)
+    assert out.to_str()? == "4294967296 4294967300 8589934596\n"
+}

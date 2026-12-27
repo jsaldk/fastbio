@@ -1,0 +1,5 @@
+Package {
+    name: "stream"
+    version: "0.1.0"
+    entry: "stream.main"
+}
