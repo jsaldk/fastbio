@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import random
+import selectors
+import signal
 import shutil
 import statistics
 import subprocess
@@ -30,6 +32,34 @@ def snapshot(root):
     return result
 
 
+def timed(command, wd, stdout, stderr, seconds):
+    """Measure a direct Linux child. Keep digesting and staging outside timing."""
+    with selectors.DefaultSelector() as selector:
+        start = time.perf_counter_ns()
+        with subprocess.Popen(command, cwd=wd, stdin=subprocess.DEVNULL,
+                              stdout=stdout, stderr=stderr, start_new_session=True) as child:
+            try:
+                fd = os.pidfd_open(child.pid)
+                try:
+                    selector.register(fd, selectors.EVENT_READ)
+                    if not selector.select(seconds):
+                        raise subprocess.TimeoutExpired(command, seconds)
+                    _, status, usage = os.wait4(child.pid, 0)
+                    child.returncode = os.waitstatus_to_exitcode(status)
+                    elapsed = time.perf_counter_ns() - start
+                finally:
+                    os.close(fd)
+            finally:
+                if child.returncode is None:
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+        if child.returncode:
+            raise RuntimeError(f"{command[0].name} failed with code {child.returncode}")
+        return elapsed, usage.ru_maxrss
+
+
 def trial(binary, args, data, pristine, seconds):
     with tempfile.TemporaryDirectory() as d:
         wd = Path(d) / "case"
@@ -37,21 +67,18 @@ def trial(binary, args, data, pristine, seconds):
         if snapshot(wd) != pristine:
             raise RuntimeError("unstable input")
         with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
-            started = time.perf_counter_ns()
-            p = subprocess.run([binary, *args], cwd=wd, stdin=subprocess.DEVNULL,
-                               stdout=stdout, stderr=stderr, timeout=seconds)
-            elapsed = time.perf_counter_ns() - started
-            if p.returncode:
-                raise RuntimeError(f"{binary.name} failed with code {p.returncode}")
+            elapsed, peak = timed([binary, *args], wd, stdout, stderr, seconds)
             stdout.seek(0)
             stderr.seek(0)
             outputs = [hashlib.file_digest(f, "sha256").hexdigest() for f in (stdout, stderr)]
-        return elapsed, dict(code=p.returncode, streams=outputs, files=snapshot(wd))
+        return elapsed, peak, dict(code=0, streams=outputs, files=snapshot(wd))
 
 
-def run(tool, programs, argv, fixture, cycles=2, seconds=120):
+def run(tool, programs, argv, fixture, cycles=2, seconds=120, *, pins=None, corpus=None):
     if tool not in {r["tool"] for r in catalog()}:
         raise ValueError("tool missing from catalog")
+    if set(programs) != {"stock", "blood", "backport"}:
+        raise ValueError("need stock, blood and backport")
     if len(set(p.resolve() for p in programs.values())) != len(programs):
         raise ValueError("duplicate program path")
     if cycles < 1 or seconds < 1 or not fixture.is_dir():
@@ -60,25 +87,40 @@ def run(tool, programs, argv, fixture, cycles=2, seconds=120):
         raise ValueError("outside Puma only")
     pristine = snapshot(fixture)
     binaries = {name: digest(p) for name, p in programs.items()}
+    if pins is not None and binaries != pins:
+        raise ValueError("program pin mismatch")
+    if corpus is not None and {k: v[1] for k, v in pristine.items() if v[1]} != corpus:
+        raise ValueError("input pin mismatch")
     if len(set(binaries.values())) != len(binaries):
         raise ValueError("duplicate binary")
     orders = list(itertools.permutations(programs)) * cycles
     random.Random(65).shuffle(orders)
-    _, reference = trial(programs["stock"], argv, fixture, pristine, seconds)
-    samples = []
+    _, _, reference = trial(programs["stock"], argv, fixture, pristine, seconds)
+    samples, memory = [], []
     for order in [tuple(programs), *orders]:
-        row = {}
+        row, rss = {}, {}
         for arm in order:
-            elapsed, actual = trial(programs[arm], argv, fixture, pristine, seconds)
+            elapsed, rss[arm], actual = trial(programs[arm], argv, fixture, pristine, seconds)
             if actual != reference:
-                raise ValueError(f"parity failed for {arm}")
+                if actual["streams"] != reference["streams"]:
+                    where = "stdout" if actual["streams"][0] != reference["streams"][0] else "stderr"
+                else:
+                    where = next(p for p in sorted(actual["files"].keys() | reference["files"].keys())
+                                 if actual["files"].get(p) != reference["files"].get(p))
+                raise ValueError(f"parity failed for {arm} on {where}")
             row[arm] = elapsed
         samples.append(row)
+        memory.append(rss)
     samples = samples[1:]
+    if snapshot(fixture) != pristine:
+        raise ValueError("fixture changed")
     if binaries != {name: digest(p) for name, p in programs.items()}:
         raise ValueError("program changed")
     return dict(tool=tool, sha256=binaries, inputs=pristine, outputs=reference,
-                samples_ns=samples, exact=True, speedup={
+                samples_ns=samples, exact=True,
+                median_ms={k: statistics.median(r[k] for r in samples)/1e6 for k in programs},
+                max_rss_kib={k: max(r[k] for r in memory[1:]) for k in programs},
+                speedup={
                     k: statistics.median(r["stock"]/r[k] for r in samples) for k in programs})
 
 

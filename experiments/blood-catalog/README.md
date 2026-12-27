@@ -57,3 +57,54 @@ helper, a wrapper invoking stock, or a single passing mode does not
 qualify a whole application. Compare equivalent work and thread budgets
 and retain the original implementation until full-command parity and
 representative performance are verified.
+
+## Private real-data Slurm qualification
+
+Use an immutable checkout on Linux 5.3+ with Python 3.11+ and trusted,
+already built executables. Keep the case file and logs private. Each row
+describes one command on one approved real corpus. Use a separate array
+for each resource class. Only run implementations that have been reviewed
+for the selected command. Build the standalone Blood implementation first
+and then the Rust backport. The operator must independently verify source
+provenance, pure Blood implementation, data origin and actual workload
+coverage. SHA-256 checks establish that the reviewed bytes were used.
+
+The private plan is a JSON array with these required keys on every row.
+
+* `tool`, a name from catalog.tsv, and `case`, a per-tool unique label.
+* `data_kind` set to `real`, `source` naming the dataset and release,
+  `fixture` giving an absolute readable directory, and `inputs` mapping
+  every relative filename under it to its lowercase SHA-256.
+* `programs`, `sha256` and `commits`, three maps each keyed by
+  `stock`, `blood`, `backport`. Values are respectively the absolute
+  executable paths, lowercase binary SHA-256 pins and full Git commit IDs.
+  Pin dependencies, models and interpreters separately in the environment.
+* `argv`, the shared argument vector after the executable name. Refer to
+  files in the copied staging directory using relative paths. No shell
+  expansion occurs. Use a node-local TMPDIR outside the fixture, with room
+  for a full copy plus outputs, stdout and stderr. Stdin is closed.
+
+Run from experiments/blood-catalog. Use an approved partition that excludes
+Puma. Confirm the printed coverage and use one submission per ready plan.
+The scheduler command below is an example for single-core CPU cases.
+
+```bash
+set -eu
+umask 077
+python3 -B campaign.py "$PLAN" --check > "$PRIVATE/plan-check.json"
+cat "$PRIVATE/plan-check.json"
+pin=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["plan_sha256"])' "$PRIVATE/plan-check.json")
+indices=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["array"])' "$PRIVATE/plan-check.json")
+sbatch --parsable --partition="$CPU_PARTITION" --cpus-per-task=1 \
+    --array="$indices%1" --output="$PRIVATE/%A_%a.log" campaign.sbatch "$PLAN" "$pin"
+```
+
+Use absolute private paths. Verify submission and terminal state against
+Slurm accounting. The runner records the allocation reported by Slurm,
+checks every trial against stock and emits raw paired timings only after
+parity succeeds. Linux wait4 peak RSS is a per-process high-water mark,
+which can include launcher overhead and does not measure total concurrent
+process-tree or GPU memory. File comparisons cover paths, ordinary modes
+and bytes. They do not compare timestamps or transient writes. Success is
+limited to the stated command and input. Report missing commands, failed
+jobs and unavailable inputs separately.

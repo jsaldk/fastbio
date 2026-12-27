@@ -1,0 +1,102 @@
+"""Harness tests only. No Slurm submissions or campaign measurements."""
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from unittest.mock import patch
+
+from campaign import allocation, main, validate
+from replay import digest
+
+
+class Campaign(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.plan = root / "plan.json"
+        self.data = root / "data"
+        self.data.mkdir()
+        (self.data / "a").write_bytes(b"test")
+        scripts = {}
+        for arm in ("stock", "blood", "backport"):
+            p = root / arm
+            p.write_text(f"#!/bin/sh\n# {arm}\ncat a\n")
+            p.chmod(0o700)
+            scripts[arm] = str(p)
+        self.row = dict(tool="seqkit-fast", case="unit", data_kind="real",
+                        source="test-only", argv=[], fixture=str(self.data),
+                        inputs={"a": digest(self.data / "a")}, programs=scripts,
+                        sha256={k: digest(Path(p)) for k, p in scripts.items()},
+                        commits={k: "a"*40 for k in scripts})
+        self.env = dict(SLURM_JOB_ID="3", SLURM_ARRAY_JOB_ID="2", SLURM_ARRAY_TASK_ID="0",
+                        SLURM_JOB_NODELIST="testnode", SLURM_JOB_PARTITION="test")
+
+    def invoke(self, pin=None):
+        data = json.dumps([self.row]).encode()
+        self.plan.write_bytes(data)
+        args = ["campaign.py", str(self.plan), "--pin", pin or hashlib.sha256(data).hexdigest()]
+        log = io.StringIO()
+        with patch.dict(os.environ, self.env), patch("sys.argv", args), redirect_stdout(log):
+            rc = main()
+        return rc, json.loads(log.getvalue())
+
+    def test_exact_case(self):
+        rc, receipt = self.invoke()
+        self.assertEqual(rc, 0)
+        self.assertEqual(receipt["job"], "3")
+        result = receipt["result"]
+        self.assertEqual(len(result["samples_ns"]), 12)
+        self.assertEqual(set(result["median_ms"]), set(self.row["programs"]))
+        self.assertEqual(set(result["max_rss_kib"]), set(self.row["programs"]))
+
+    def test_wrong_input(self):
+        (self.data / "a").write_bytes(b"drift")
+        rc, receipt = self.invoke()
+        self.assertEqual(rc, 1)
+        self.assertIn("input pin", receipt["reason"])
+        self.assertNotIn("result", receipt)
+
+    def test_wrong_binary(self):
+        self.row["sha256"]["blood"] = "0"*64
+        rc, receipt = self.invoke()
+        self.assertEqual(rc, 1)
+        self.assertIn("program pin", receipt["reason"])
+
+    def test_wrong_output(self):
+        p = Path(self.row["programs"]["backport"])
+        p.write_text("#!/bin/sh\nprintf Test\n")
+        self.row["sha256"]["backport"] = digest(p)
+        rc, receipt = self.invoke()
+        self.assertEqual(rc, 1)
+        self.assertIn("stdout", receipt["reason"])
+        self.assertNotIn("result", receipt)
+
+    def test_plan_changed(self):
+        with self.assertRaisesRegex(ValueError, "plan changed"):
+            self.invoke("0"*64)
+
+    def test_incomplete_coverage(self):
+        self.assertEqual(len(validate([self.row])), 70)
+        for kwargs in ({"programs": {}}, {"tool": "unlisted"}, {"data_kind": "synthetic"},
+                       {"source": ""}, {"inputs": {}}):
+            with self.assertRaises(ValueError):
+                validate([dict(self.row, **kwargs)])
+        with self.assertRaises(ValueError):
+            validate([self.row, self.row])
+
+    def test_allocation(self):
+        for field in ("SLURM_JOB_NODELIST", "SLURM_JOB_PARTITION", "SLURM_JOB_ID"):
+            with self.assertRaises(ValueError):
+                allocation(dict(self.env, **{field:"PuMa01"}), "local")
+        for env, host in [({}, "local"), (self.env, "PUMA")]:
+            with self.assertRaises(ValueError):
+                allocation(env, host)
+
+
+if __name__ == "__main__":
+    unittest.main()

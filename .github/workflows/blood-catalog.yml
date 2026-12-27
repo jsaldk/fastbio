@@ -31,6 +31,8 @@ jobs:
         run: |
           python3 -B experiments/blood-catalog/verify.py --audit .
           python3 -B experiments/blood-catalog/test_replay.py -v
+          python3 -B experiments/blood-catalog/test_campaign.py -v
+          bash -n experiments/blood-catalog/campaign.sbatch
       - name: Verify and install the pinned toolchain in runner scratch
         run: |
           cd "$RUNNER_TEMP"
