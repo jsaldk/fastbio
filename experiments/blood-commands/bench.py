@@ -66,19 +66,26 @@ def benchmark(tool, source):
     with tempfile.TemporaryDirectory() as tmp:
         cwd = Path(tmp)
         extra = []
+        files = []
         if tool == "blastmask":
             args = ["--program", "dustmasker", "-in", source, "-t", "1"]
         elif tool == "windowmasker":
             run([stock, "-mk_counts", "-in", source, "-out", "hist", "-sformat", "ascii", "-t", "1"], cwd)
             extra = ["hist"]
             args = ["-ustat", "hist", "-in", source, "-t", "1"]
+        elif tool == "snap":
+            args = ["index", source, ".", "-t", "1", "--simd", "scalar"]
+            files = ["snap_fast.idx"]
+        elif tool == "kaiju":
+            args = ["mkbwt", "-n", "1", "-a", "DNA", "-o", "index", source]
+            files = ["index.bwt", "index.sa"]
         elif tool == "sga":
             args = ["preprocess", source]
         else:
             raise ValueError(tool)
         commands = {"stock": [stock,*args], "blood": [blood,tool,source,*extra],
                     "backport": [port,tool,source,*extra]}
-        compare(tool,commands,cwd)
+        compare(tool,commands,cwd,files)
 
 
 if __name__ == "__main__":

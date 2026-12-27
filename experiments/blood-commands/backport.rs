@@ -1,3 +1,4 @@
+mod indexes;
 use std::{io::{self,Write},fs,env};
 
 fn base(b:u8)->usize {
@@ -135,6 +136,11 @@ fn window(seq:&[u8], c:&Counts,out:&mut Vec<u8>){
 fn main(){
     let args:Vec<_>=env::args().collect();
     let mode=args[1].as_str();
+    if mode=="snap" || mode=="kaiju" {
+        assert_eq!(args.len(),3);
+        let data=fs::read(&args[2]).unwrap();
+        return if mode=="snap" {indexes::snap(&data)}else{indexes::kaiju(&data)};
+    }
     assert!(matches!(mode,"blastmask"|"windowmasker"|"sga"));
     assert_eq!(args.len(),if mode=="windowmasker"{4}else{3});
     let data=fs::read(&args[2]).unwrap();

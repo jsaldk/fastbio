@@ -63,6 +63,8 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.I
     let mode = std.sys.Env.arg(0) ?? ""
     let file = std.sys.Env.arg(1) ?? ""
     let data = std.sys.Fs.read(file)?
+    if mode == "snap" { assert std.sys.Env.arg(2).is_none(); snap(data.view_of())?; return }
+    if mode == "kaiju" { assert std.sys.Env.arg(2).is_none(); kaiju(data.view_of())?; return }
     assert mode == "windowmasker" || mode == "blastmask" || mode == "sga"
     let extra = std.sys.Env.arg(2) ?? ""
     assert std.sys.Env.arg(3).is_none()
