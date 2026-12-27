@@ -24,6 +24,7 @@ def digest(data):
 def build(work):
     package = work / "sgablood"
     shutil.copytree(HERE / "sgablood", package)
+    sp.run(["blood", "lint"], cwd=package, check=True)
     sp.run(["blood", "test"], cwd=package, check=True)
     sp.run(["blood", "build", "--release", "-o", work / "blood"], cwd=package, check=True)
     sp.run(["rustc", "--edition=2021", "-C", "overflow-checks=yes", "-O",
@@ -97,6 +98,25 @@ def compare(work, file, data, minimum, repeat):
                 speedup={v: ms["stock"] / ms[v] for v in VARIANTS}, samples_ns=rounds)
 
 
+def check_reverse_coordinates(work):
+    # A tiny text-only regression case, excluded from all timings.
+    fixture = (b">a comment\r\n" + b"A" * 16 + b"\r\n>b\r\n" + b"T" * 15 +
+               b"\r\n>ambig\r\n" + b"N" * 15 + b"\r\n")
+    (work / "toy.fa").write_bytes(fixture)
+    output = work / "toy.asqg.gz"
+    files = []
+    for v in VARIANTS:
+        output.unlink(missing_ok=True)
+        p = sp.run([work / v, "overlap", "--exact", "-x", "-m", "1", "toy.fa"],
+                   cwd=work, capture_output=True, timeout=10, check=True)
+        files.append((p.stdout, p.stderr, output.read_bytes()))
+    if len(set(files)) != 1:
+        raise ValueError("reverse coordinate test mismatch")
+    edges = [s for s in gzip.decompress(files[0][2]).splitlines() if s.startswith(b"ED\t")]
+    if edges != [b"ED\ta b 1 15 16 0 14 15 1 0", b"ED\ta b 0 14 16 0 14 15 1 0"]:
+        raise ValueError(f"reverse coordinates {edges!r}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fasta", type=Path)
@@ -110,6 +130,7 @@ def main():
         lock = build(work)
         cpu = min(os.sched_getaffinity(0))
         os.sched_setaffinity(0, {cpu})
+        check_reverse_coordinates(work)
         fq = args.fastq.read_bytes()
         for file, data, minimum in [("input.fa", args.fasta.read_bytes(), 40),
                                     ("input.fq", fq, 40),

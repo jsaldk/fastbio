@@ -7,6 +7,7 @@ struct Row {
     rev: std.bytes.Bytes
 }
 
+@derive(Copy)
 struct Edge { target: u64, mode: u64, start: u64 }
 
 priv fn line(data: [u8], mut at: u64) -> [u8] {

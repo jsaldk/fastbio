@@ -37,6 +37,6 @@ jobs:
           blood --version
           rustc --version
           lscpu | grep 'Model name'
-          curl --retry 4 -fsSL "https://raw.githubusercontent.com/ctglab/isoworm/bc7ec483ba62cf36dbb2a943517b01e4d2fca4a7/results/polyA/fastq/SRR14510134/SRR14510134_fastq_1_clean.fq" -o "$RUNNER_TEMP/input.fq"
+          curl --retry 7 --retry-max-time 120 -fsSL "https://raw.githubusercontent.com/ctglab/isoworm/bc7ec483ba62cf36dbb2a943517b01e4d2fca4a7/results/polyA/fastq/SRR14510134/SRR14510134_fastq_1_clean.fq" -o "$RUNNER_TEMP/input.fq"
           echo "5e498448a002f539149523d2ce2e5342ec031a48829d0c713924d782aa1fa5f3  $RUNNER_TEMP/input.fq" | sha256sum -c -
           python3 experiments/blood-overlap/compare.py tools/cdhit-fast/tests/data/dna150.fa "$RUNNER_TEMP/input.fq"

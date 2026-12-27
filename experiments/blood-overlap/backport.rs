@@ -5,12 +5,27 @@ mod gzip;
 #[path = "../../tools/sga-fast/src/seqio.rs"]
 mod seqio;
 
-use std::io::Write;
 use seqio::SeqRecord;
+use std::io::Write;
 
 fn bucket(data: &[u8], mask: usize) -> usize {
     let v = u64::from_le_bytes(data[..8].try_into().unwrap());
     (v.wrapping_mul(0x9e3779b97f4a7c15) >> 24) as usize & mask
+}
+
+// Match the Blood formatter's direct byte appends for the hot integer fields.
+#[inline]
+fn field(out: &mut Vec<u8>, mut number: usize) {
+    let mut buf = [0u8; 20];
+    let mut start = buf.len();
+    loop {
+        start -= 1;
+        buf[start] = b'0' + (number % 10) as u8;
+        number /= 10;
+        if number == 0 { break; }
+    }
+    out.push(b' ');
+    out.extend_from_slice(&buf[start..]);
 }
 
 fn overlap(rows: &[SeqRecord], path: &str, m: usize) -> Vec<u8> {
@@ -74,7 +89,10 @@ fn overlap(rows: &[SeqRecord], path: &str, m: usize) -> Vec<u8> {
             raw.extend_from_slice(&rows[q].id);
             raw.push(b' ');
             raw.extend_from_slice(&rows[target].id);
-            writeln!(raw, " {a} {b} {width} {c} {d} {other} {} 0", usize::from(mode != 0)).unwrap();
+            for value in [a, b, width, c, d, other] {
+                field(&mut raw, value);
+            }
+            raw.extend_from_slice(if mode == 0 { b" 0 0\n" } else { b" 1 0\n" });
             pending += 1;
             if pending == 32768 {
                 out.extend(gzip::compress_gzip_member(&raw));
@@ -100,6 +118,7 @@ fn main() {
             _ => { assert!(!s.starts_with('-') && file.is_empty()); file = s; }
         }
     }
+    assert!(!file.is_empty());
     let output = format!("{}.asqg.gz", seqio::default_prefix(&file));
     assert_ne!(file, output);
     let inputs = seqio::read_records(&file).unwrap();
