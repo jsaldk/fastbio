@@ -1,72 +1,98 @@
-# Standalone Blood trials for featured FastBio tools
+# Handwritten assembly trials for featured FastBio tools
 
-[71 featured tools](catalog.tsv) · [Paired replay](replay.py) · [Conversion source](fastq/main.blood)
+[71 eligible tools](catalog.tsv) · [Raw comparisons](asm-results.json) · [PTX example](tensor/README.md)
 
-Only the main [Speedups table](../../README.md#speedups) is in scope.
-It contains 61 native tools listed by `bash install.sh --list` and ten
-featured Python runners. The inventory includes only eligible tools.
-Replay checks the table before running a program. CI also verifies the
-native subset against the default installer listing. Each implementation
-still needs its own parity and performance evidence.
+New experiments compare standalone Linux x86-64 assembly with a released
+FastBio executable. The [Speedups table](../../README.md#speedups) sets
+the scope. CI checks the 61 native names against the default installer
+and the ten Python names against the table. The inventory records
+eligibility. Only the commands below have been tested here.
 
-## What runs today
+## Results on real data
 
-This directory implements two command modes with a shared native Blood
-converter. It reads a mapped, uncompressed file with four LF-delimited
-lines per record, a nonempty name, one nonempty sequence line, a plus
-line and an equally long quality line. Output is unwrapped. It does
-not parse general compressed, multiline or multi-input files. The
-output is buffered in memory. Keep the existing commands for other modes.
-The separate [ufasta sizes experiment](../native-blood/sizes/main.blood)
-has its own [three-way measurements](../native-blood/README.md).
+[GitHub Actions 52187299709](https://github.com/jsaldk/fastbio/actions/runs/52187299709) · FastBio v3.5.19 · one AMD EPYC 9V74 CPU
 
-From the repository root, run the following using Blood 0.0.24 and Python 3.11+.
+| Command and input | Stock ms | ASM ms | Paired gain |
+|---|---:|---:|---:|
+| BED merge · 4,302 genes | 1.325 | 0.427 | 3.09× |
+| Mask intervals · 270 rows | 0.954 | 0.316 | 3.01× |
+| BED merge · 800,000 variants | 59.774 | 32.066 | 1.86× |
+| Seqtk · 846 reads | 1.194 | 0.371 | 3.23× |
+| SeqKit · 846 reads | 1.470 | 0.372 | 3.98× |
+| Seqtk · 50,000 reads | 10.658 | 5.118 | 2.08× |
+| SeqKit · 50,000 reads | 9.616 | 5.184 | 1.84× |
 
-```bash
-cd experiments/blood-catalog
-python3 -B verify.py --audit ../..
-python3 -B test_replay.py -v
-(cd fastq && blood check && blood lint && blood test && blood build -o ../convert)
-python3 -B verify.py --blood ./convert
-python3 -B verify.py --blood ./convert --stock-dir ../../dist/bin
-```
+All 336 timed pairs matched byte for byte. The runner shuffles 24 pairs
+in each launch order per input and measures process start through exit,
+including stdout. Wall times are medians. Gains are the median of
+stock time divided by assembly time within each pair. The runner copies
+and fingerprints each fixture immediately before launch. These are
+warm-cache CPU trials. Small cases are sensitive to startup cost.
 
-The first conversion check uses 32 generated files and three rejection
-tests per mode. The last line requires installed seqtk-fast and seqkit-fast.
-It compares 12 pairs per seed on one allowed CPU and checks every output
-against an independent oracle. It includes process startup and stdout.
-Passing the generated oracle alone does not establish a speedup.
+The [previous run](https://github.com/jsaldk/fastbio/actions/runs/52187103726)
+on a different EPYC 9V45 returned 0.95× and 1.26× on the two 50,000-read
+commands. The earlier assembly staged the entire output. The current
+version retains validated spans and reuses a 128 KiB buffer. Host differences
+preclude attributing the entire change to buffering. Neither run measures
+GPU performance or qualifies a full application.
 
-## Standalone assembly and Rust backport
+## Build and replay
 
-The [x86-64 source](fastq/convert.S) owns the Linux entry point, argument
-parsing, input mapping, SSE2 line scan, record checks and stdout writes.
-It has no compiler-generated code, libc or shared conversion routine.
-The [Rust backport](fastq/port.rs) follows the Blood parser. Both share
-the same two command profiles and limits as the Blood implementation.
-Use immutable regular files only. Output is staged before the first write.
-The assembly binary reserves virtual space equal to the input length.
-These implementations do not cover the rest of either CLI.
-
-Build in the experiment directory on Linux x86-64 with GNU binutils,
-Rust, Blood 0.0.24 and Python 3.11+. Set D to a private scratch directory.
+Use GNU binutils on Linux x86-64, Python 3.11+ and a private scratch
+directory. From this directory, build the three standalone programs.
+They use Linux syscalls, without a dynamic loader or runtime library.
 
 ```bash
 set -eu
-(cd fastq && blood build -o "$D/convert")
-rustc --edition 2021 -O -C lto=fat -C codegen-units=1 fastq/port.rs -o "$D/convert-rust"
+bash intervals/build.sh "$D"
 as --64 fastq/convert.S -o "$D/convert.o"
 ld -z noexecstack -o "$D/convert-asm" "$D/convert.o"
-python3 -B replay.py --tool seqtk-fast --stock "$STOCK" --blood "$D/convert" \
-    --backport "$D/convert-rust" --asm "$D/convert-asm" --fixture "$FIXTURE" -- seq -A in.fq
+python3 -B verify.py --audit ../..
+python3 -B verify.py --candidate "$D/convert-asm"
+python3 -B replay.py --tool bedtools-fast --stock "$STOCK" --asm "$D/bed-asm" \
+    --fixture "$FIXTURE" -- merge -i in.bed
 ```
 
-For seqkit-fast use the matching stock binary and `fq2fa in.fq`. A four-way
-run shuffles all 24 orders twice. The stock reference, warmup and every
-timed call must agree. The [workflow](../../.github/workflows/blood-catalog.yml)
-pins the release assets and the real data fixture by SHA-256.
-`four.py` runs the two profiles independently. Limit claims to the tested
-input and command flags. Boundary tests are excluded from timings.
+All inputs must be immutable, local, uncompressed regular files. Unsupported
+flags and general invalid-input diagnostics are outside these profiles.
+For other commands keep the released executables.
+
+* [BEDTools merge](intervals/bed/command.S) accepts `merge -i in.bed`.
+  Use LF-separated BED3 with printable non-space chromosome names sorted
+  bytewise, then nondecreasing start. Use canonical decimal coordinates
+  from zero through 2,147,483,647. Overlapping and touching intervals
+  merge. For insertion points, use the expanded bounds for comparisons
+  and retain raw coordinates for a singleton. The large trial includes
+  all 1,564 zero-length records and emits 781,644 merged rows.
+* [BLAST mask formatting](intervals/mask/command.S) accepts the exact
+  `--program convert2blastmask -masking_algorithm dust -masking_options default -outfmt interval -in in.fa`
+  argument sequence. It prints inclusive lowercase spans in input order,
+  starting coordinates at zero for each record. Use nonempty headers
+  and sequences of ASCII letters, with wrapping at LF. This formats
+  existing masks and does not compute DUST. Both interval programs
+  limit input size to 2,147,483,647 bytes and stage output in memory.
+* [FASTQ conversion](fastq/convert.S) handles `seq -A in.fq` for seqtk-fast
+  and `fq2fa in.fq` for seqkit-fast. Each record must have four LF-delimited
+  lines, a nonempty name, nonempty sequence, plus line and quality string
+  of matching length. A final LF is optional. The converter keeps 16 bytes
+  of span metadata per record and validates the whole input before the
+  first write. Very long records bypass the buffer.
+
+[CI](../../.github/workflows/blood-catalog.yml) pins every download and
+runs the [interval checks](intervals.py) and [FASTQ checks](four.py).
+The BED cases project hg19 GFF gene boundaries and the first three SNP
+columns to sorted BED3. The FASTA case removes alignment gaps from UCSC
+mm9 chromosome 10 MAF rows, preserving case, strand and order. The FASTQ
+cases use SRR14510134 and SRR6357070_1. Staging and decompression occur
+outside timing. All comparisons use matching input files and arguments.
+
+## Earlier multi-language comparisons
+
+The [archived four-way run](https://github.com/jsaldk/fastbio/actions/runs/52186436371)
+compared the two original interval profiles before insertion-point support.
+See [that revision](https://github.com/jsaldk/fastbio/tree/2dc44d0e8890d8b756326c09531fddceb399a566/experiments/blood-catalog)
+for its exact build inputs. The following FASTQ results also predate
+the assembly buffer change. Use the linked revisions to reproduce them.
 
 ### Two real inputs with the vectorized Rust backport
 
@@ -112,37 +138,16 @@ with the Python launcher's high-water mark. No memory win is established.
 Do not extrapolate to sustained throughput, compression, wrapped input,
 other flags, or the complete applications.
 
-## Check another implementation
-
-Use a trusted executable for each arm. Supply an isolated, synthetic fixture
-directory and relative input and output arguments. Use only commands that
-write under the current directory. These tests are not a security sandbox.
-Keep private inputs and their results on the authorized host.
-
-```bash
-python3 -B replay.py --tool seqtk-fast --stock "$STOCK" --blood "$BLOOD_BIN" \
-    --backport "$PORT" --fixture "$FIXTURE" -- seq -A in.fq
-```
-
-The three-way default gives twelve rounds covering all six orders twice. The runner
-checks every output file, relative name, ordinary mode, stdout, stderr,
-exit status and input state against a reference run before reporting
-any speed. A speedup above one favors the candidate. A matching isolated
-helper, a wrapper invoking stock, or a single passing mode does not
-qualify a whole application. Compare equivalent work and thread budgets
-and retain the original implementation until full-command parity and
-representative performance are verified.
-
 ## Private real-data Slurm qualification
 
 Use an immutable checkout on Linux 5.3+ with Python 3.11+ and trusted,
 already built executables. Keep the case file and logs private. Each row
 describes one command on one approved real corpus. Use a separate array
 for each resource class. Only run implementations that have been reviewed
-for the selected command. Build the standalone Blood implementation first
-and then the Rust backport. The operator must independently verify source
-provenance, pure Blood implementation, data origin and actual workload
-coverage. SHA-256 checks establish that the reviewed bytes were used.
+for the selected command. Review the assembly source and binaries,
+data provenance and workload coverage before execution. Use only trusted
+programs that write within a private staging directory. This runner does
+not sandbox executables. SHA-256 checks establish that the reviewed bytes were used.
 
 The private plan is a JSON array with these required keys on every row.
 
@@ -151,8 +156,8 @@ The private plan is a JSON array with these required keys on every row.
   `fixture` giving an absolute readable directory, and `inputs` mapping
   every relative filename under it to its lowercase SHA-256.
 * `programs`, `sha256` and `commits`, three maps each keyed by
-  `stock`, `blood`, `backport` and optionally `asm`. For a four-way
-  comparison include `asm` in all three maps. Values are respectively the absolute
+  `stock` and `asm`. Older three- and four-way plans remain readable.
+  Values are respectively the absolute
   executable paths, lowercase binary SHA-256 pins and full Git commit IDs.
   Pin dependencies, models and interpreters separately in the environment.
 * `argv`, the shared argument vector after the executable name. Refer to

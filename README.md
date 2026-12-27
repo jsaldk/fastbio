@@ -5,9 +5,11 @@
 
 **FastBio accelerates bioinformatics and protein ML tools on CPUs and GPUs.** The project was inspired by [colabfold-cuda](https://github.com/sokrypton/colabfold-cuda) by [Sergey Ovchinnikov](https://github.com/sokrypton).
 
-**Handwritten assembly and CUDA** are the focus of our low-level optimization work. The [standalone CPU experiments](experiments/blood-catalog) implement selected commands entirely in x86-64 assembly, from Linux file I/O to the last output byte. The released tools still use Rust, C, SIMD and Python. Of the 71 featured tools, 60 have GPU results. CUDA kernels such as [CataPro attention](tools/catapro-fast/csrc/catapro_cuda.cu) already use Tensor Cores through WMMA.
+**Handwritten assembly and CUDA** are the focus of our low-level optimization work. The [CPU experiments](experiments/blood-catalog) implement selected commands entirely in x86-64 assembly, from Linux file I/O to the last output byte. We benchmark these paths directly against the released FastBio binaries and require byte-identical output, files and exit status.
 
-For new CPU experiments we go straight to handwritten assembly and compare each command with the released FastBio binary on the same input. A speedup counts only when the exit status, output streams and files match byte for byte. The benchmarks below describe the published tools.
+**60 of 71 featured tools have GPU results.** [CataPro attention](tools/catapro-fast/csrc/catapro_cuda.cu) uses Tensor Cores through CUDA WMMA. Our [direct PTX experiment](experiments/blood-catalog/tensor) pairs a handwritten Tensor Core kernel with an x86-64 assembly launcher that calls the CUDA driver.
+
+The benchmarks below describe the published tools, which also use Rust, C, SIMD and Python. [Experimental assembly results](experiments/blood-catalog#results-on-real-data) are reported separately.
 
 ## Speedups
 
