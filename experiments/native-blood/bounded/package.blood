@@ -1,0 +1,5 @@
+Package {
+    name: "bounded"
+    version: "0.1.0"
+    entry: "bounded.main"
+}
