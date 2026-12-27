@@ -9,6 +9,9 @@ description = "Parallel RFC 1952 gzip and BGZF compressor/decompressor built on 
 name = "fastgz"
 path = "src/main.rs"
 
+[features]
+reuse-input = []
+
 [dependencies]
 crossbeam-channel = "0.5.15"
 crc32fast = "1.5.6"
