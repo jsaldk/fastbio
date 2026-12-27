@@ -34,6 +34,7 @@ jobs:
       - name: Assemble host and verify PTX lowering to Tensor Core instructions
         working-directory: experiments/blood-catalog/tensor
         run: |
+          python3 -B compare/test_pair.py -v
           as --64 launch.S -o "$RUNNER_TEMP/launch.o"
           cc -std=c11 -O2 -Wall -Werror -fPIC -shared abi.c -o "$RUNNER_TEMP/libabi.so"
           cc -nostdlib -no-pie -Wl,-z,noexecstack -o "$RUNNER_TEMP/test-tile" "$RUNNER_TEMP/launch.o" "$RUNNER_TEMP/libabi.so"

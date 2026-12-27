@@ -98,6 +98,6 @@ def build(tool, out, sm):
         cu = out / (arm+".cu")
         cu.write_text(generate(tool, arm))
         subprocess.run(["nvcc", "-O3", "--shared", "-Xcompiler", "-fPIC",
-                        "-std=c++17", f"-arch=sm_{sm}", "-I", str(HERE),
+                        "-std=c++17", f"-arch=sm_{sm}", f"-DFB_AB_SM={sm}", "-I", str(HERE),
                         "-I", str((REPO/SOURCES[tool][0]).parent), str(cu),
                         "-o", str(out/(arm+".so")), "-lcublasLt", "-lcudart"], check=True)
