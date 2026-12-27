@@ -1,0 +1,19 @@
+namespace decimal
+
+// The caller supplies initialized, disjoint storage for a full u64.
+@export("fb_decimal")
+pub fn format(mut dst: [u8], x: u64) -> u64 {
+    if dst.len() < 20 { return 0 }
+    std.text.write_decimal(mut dst, 0, x)
+}
+
+test "extremes and a short buffer" {
+    let dst: [u8; 20] = [0u8; 20]
+    assert format(mut dst, 0) == 1
+    assert dst[0] == '0'
+    assert format(mut dst, std.u64.MAX) == 20
+    assert dst[0] == '1' && dst[19] == '5'
+    let tiny: [u8; 1] = [0u8; 1]
+    assert format(mut tiny, 9) == 0
+    assert tiny[0] == 0
+}
