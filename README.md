@@ -1058,6 +1058,10 @@ Every single-tool tarball includes the zero-dependency binary, dual CUDA 13/12 `
 
 ---
 
+## File transfers
+
+[**cpfast and mvfast**](tools/cpfast/README.md) copy or move files and directory trees locally or over parallel SSH connections. Run `./scripts/build_all.sh cpfast` to build both Linux commands. They are optional and leave the system `cp` and `mv` commands alone.
+
 ## Build the Full Suite
 
 ```bash
