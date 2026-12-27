@@ -1,5 +1,7 @@
 # One Tensor Core tile in assembly
 
+For real encoder and attention measurements see the [matched CUDA comparison](compare/README.md).
+
 [Device PTX](tile.ptx) · [Linux x86-64 host](launch.S) · [Test vectors](check.py)
 
 The kernel computes a single 16 × 8 output tile with inner dimension 16.

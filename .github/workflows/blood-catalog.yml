@@ -50,6 +50,7 @@ jobs:
             "$d/bin/nvdisasm" "$d/$arch.cubin" > "$d/$arch.sass"
             grep -F 'HMMA.' "$d/$arch.sass"
           done
+          echo '#include "compare/events.h"' | c++ -std=c++17 -DFB_AB_SM=80 -Werror=format -I"$d/include" -include cuda_runtime.h -x c++ -fsyntax-only -
           LD_LIBRARY_PATH="$d/lib:${LD_LIBRARY_PATH:-}" python3 -B compare/compile.py "$d"
       - name: Verify pinned references and interval source datasets
         run: |

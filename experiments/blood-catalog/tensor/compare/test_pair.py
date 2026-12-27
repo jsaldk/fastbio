@@ -20,6 +20,11 @@ class Tests(unittest.TestCase):
                 self.assertEqual(source.count("fb_direct_qk<"), int(arm != "wmma"))
                 self.assertEqual(source.count("wmma::mma_sync(c_frag"), int(arm != "ptx"))
                 self.assertEqual(source.count('asm volatile("trap;")'), int(arm == "audit"))
+            for arm in ARMS:
+                eager = generate(tool, arm, attention=True)
+                self.assertEqual(eager.count("fb_call->mark("), 2)
+                self.assertNotIn("if (eng->use_graphs)", eager)
+                self.assertIn("FbEvents events(eng->stream, eng->num_layers)", eager)
             with self.assertRaises(ValueError):
                 once(stock+stock, "events.stop();", "")
 
@@ -65,6 +70,9 @@ class Tests(unittest.TestCase):
         stats = summarize(rows, True)
         self.assertIsNone(stats["instrumented_wall_ms"])
         self.assertEqual(stats["encoder_cuda_event_ms"]["paired_speedup"], 2)
+        attention = summarize(rows, True, attention=True)
+        self.assertIsNone(attention["encoder_cuda_event_ms"])
+        self.assertEqual(attention["attention_cuda_event_ms"]["paired_speedup"], 2)
         for key in ("layout","sha256"):
             broken = copy.deepcopy(one)
             broken["calls"][0][key] = "changed"

@@ -95,7 +95,7 @@ def compare(base, candidate):
     return base["stderr"] == candidate["stderr"]
 
 
-def summarize(rows, strict):
+def summarize(rows, strict, attention=False):
     if len(rows) < 6 or len(rows) % 2:
         raise ValueError("need at least six balanced pairs")
     for i, pair in enumerate(rows):
@@ -108,8 +108,9 @@ def summarize(rows, strict):
         med["paired_speedup"] = statistics.median(r["wmma"][key]/r["ptx"][key] for r in rows)
         return med
     return dict(raw_cuda_and_files_exact=True, strict_streams_exact=strict,
-                encoder_cuda_event_ms=metric("device_ms"),
-                instrumented_wall_ms=metric("wall_ms") if strict else None)
+                encoder_cuda_event_ms=None if attention else metric("device_ms"),
+                attention_cuda_event_ms=metric("device_ms") if attention else None,
+                instrumented_wall_ms=metric("wall_ms") if strict and not attention else None)
 
 
 def allocation():
@@ -132,6 +133,7 @@ def main():
     p.add_argument("--source", required=True, help="private dataset and release identifier")
     p.add_argument("--sm", type=int, required=True)
     p.add_argument("--precision", choices=("fp16", "bf16"), default="fp16")
+    p.add_argument("--attention-only", action="store_true", help="time eager attention launches only")
     p.add_argument("--pairs", type=int, default=6)
     a = p.parse_args()
     if a.pairs < 6 or a.pairs % 2 or not a.source.strip():
@@ -148,7 +150,7 @@ def main():
         text=True).splitlines()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
-        build(a.tool, root, a.sm)
+        build(a.tool, root, a.sm, a.attention_only)
         info["libraries"] = {arm: digest(root/(arm+".so")) for arm in ARMS}
         def run(arm):
             return trial(root, a.tool, *paths, a.precision, arm)
@@ -164,7 +166,7 @@ def main():
             rows.append(pair)
         if hashes != [digest(p) for p in paths]:
             raise ValueError("binary, model or fixture changed")
-        print(json.dumps(dict(info, **summarize(rows, strict), samples=rows), allow_nan=False))
+        print(json.dumps(dict(info, **summarize(rows, strict, a.attention_only), samples=rows), allow_nan=False))
 
 
 if __name__ == "__main__":

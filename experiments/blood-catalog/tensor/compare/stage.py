@@ -53,7 +53,7 @@ DIRECT = """
 """
 
 
-def generate(tool, arm):
+def generate(tool, arm, attention=False):
     if arm not in ARMS:
         raise ValueError("unknown arm")
     src = pinned(tool)
@@ -69,12 +69,22 @@ def generate(tool, arm):
     prefix = "CATAPRO" if tool == "catapro" else "ESM2"
     dim = "eng->d_kv" if tool == "catapro" else "eng->head_dim"
     allowed = "dim == 64 || dim == 128" if tool == "catapro" else "dim == 64"
+    # Graph captures do not preserve host event boundaries. Only the
+    # attention diagnostic forces both variants onto eager launches.
+    layers = "0"
+    if attention:
+        layers = "eng->num_layers"
+        src = once(src, "    if (eng->use_graphs) {", "    if (false) {")
+        grid = "        dim3 attn_grid(bp.max_q_tiles, H);"
+        src = once(src, grid, grid+"\n        fb_call->mark(2*l);")
+        proj = "        s = bp.o_proj.run("
+        src = once(src, proj, "        fb_call->mark(2*l+1);\n"+proj)
     begin = f"""
     const int dim = {dim};
     const int dtype = eng->precision == {prefix}_PREC_FP16 ? 16 :
                       eng->precision == {prefix}_PREC_BF16 ? 17 : 0;
     if (!dtype || !({allowed}) || total_q_tiles < 1) abort();
-    FbEvents events(eng->stream);
+    FbEvents events(eng->stream, {layers});
 """
     anchor = "    if (chosen->graph_exec) {"
     src = once(src, anchor, begin+anchor)
@@ -91,12 +101,12 @@ def generate(tool, arm):
                 '#include <mma.h>\n#include <type_traits>\n#include "events.h"\n#include "qk.cuh"')
 
 
-def build(tool, out, sm):
+def build(tool, out, sm, attention=False):
     if sm < 80:
         raise ValueError("requires sm_80 or newer")
     for arm in ARMS:
         cu = out / (arm+".cu")
-        cu.write_text(generate(tool, arm))
+        cu.write_text(generate(tool, arm, attention))
         subprocess.run(["nvcc", "-O3", "--shared", "-Xcompiler", "-fPIC",
                         "-std=c++17", f"-arch=sm_{sm}", f"-DFB_AB_SM={sm}", "-I", str(HERE),
                         "-I", str((REPO/SOURCES[tool][0]).parent), str(cu),
