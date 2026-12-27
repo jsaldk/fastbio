@@ -1,0 +1,518 @@
+{
+  "blood": "blood 0.0.24 (store vintage #e480e909)",
+  "rust": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "cpu": "AMD EPYC 9V74 80-Core Processor",
+  "binaries": {
+    "stock": "25b69ef58ebb6ea7cc6cd821220beeb95e8302199b49190a1ad75b6f0dccd888",
+    "blood": "86843d76f16fa091f35c2372a3d1b50ac7b4e2570e80b68ea04f835445781ee5",
+    "backport": "9df20fbd6d9fa0ba8b17f755cdd173e4592512b6e6c233a94f8eb1e82dea8aac"
+  },
+  "source_sha256": {
+    "compare.py": "165d255ea087341751c7091cfc823e0c97050ff6cb56c85f8f44b75e5d599fb6",
+    "backport.rs": "cff35d5ee8ae7475351b5ec7c8c5b04be79143f0eb39b5470140dbbf5655949d",
+    "exact.rs": "7432827b5a3a17a557965c19f02342b304cd056e70b748f821a21f0f2cbf67df",
+    "native/exact.blood": "f2b9d7b28ed14ef8bf10bc9635fb329d8d13c3ca173c258935456e74a00f5719",
+    "native/main.blood": "f98b22cde479be5665b383b57e878b9efbd9b99951e3fe9fdbc3635b5521976c",
+    "native/package.blood": "91972a73acb2ddbd241545641bd67214cbfc8581ecc8e853873265cd2ac8d042"
+  },
+  "edge_cases": 6,
+  "reader_cases": {
+    "reverse_and_forward": {
+      "command": "-p 1 -x idx -U in.fq -S out.sam",
+      "reference_sha256": "65f0590010082320fc54511241a397a4099a851e307802c6b79b312f1eb0af5a",
+      "input_sha256": "fc05b27a035f1c872c9f067ac7577905c459814bb9a9a3198bda7aeb82c54dfd",
+      "matched": true,
+      "ns": [],
+      "records": 2,
+      "mapped": 2,
+      "bytes": {
+        "stdout": 0,
+        "stderr": 189,
+        "out.sam": 607
+      },
+      "sha256": {
+        "stdout": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stderr": "c6be59eb0f3e757e95031d474822791aa6237a7c0eb2fa51fb5c0189407beb9f",
+        "out.sam": "1edd1e8aa06fe784f35b79bb83e806de8809385439767c2ea9de7dbf5cbece92"
+      }
+    },
+    "absent_and_cross_fragment": {
+      "command": "-x idx --threads 1 -f -U in.fa --score-min L,0,0 --no-hd --quiet",
+      "reference_sha256": "65f0590010082320fc54511241a397a4099a851e307802c6b79b312f1eb0af5a",
+      "input_sha256": "4ffabec034e9cb55418f6fd3e7268a0190efac1f593a12466cbdb9e38ef008d9",
+      "matched": true,
+      "ns": [],
+      "records": 2,
+      "mapped": 0,
+      "bytes": {
+        "stdout": 362,
+        "stderr": 0
+      },
+      "sha256": {
+        "stdout": "62f290fa08bcfffc77a8b026bb846d2ecef6ecabb5d1b3627e9fc72bc09e779e",
+        "stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    "rejected": 4
+  },
+  "real": {
+    "input_sha256": "41c2776b6c099461d00f3dc4ae8b0a03a4270510e3cc053fd2cc759da4dd850f",
+    "flags": [],
+    "matched": true,
+    "sha256": {
+      "index.1.bt2": "6f858dca106a60be83bd5c24cd3eebc1c8aded21e0cddfef71adfc6b8fc99b22",
+      "index.2.bt2": "760d064471cd9689db9ec7b4dab904797f47b1ff539995c5c054246f68125ec6",
+      "index.3.bt2": "b3b4f6e4f505b00dff8b1c38182725400b6cb78ae455ed9c71e98e9109a6d8e9",
+      "index.4.bt2": "3ef74a2ba4708b48de83eb89f1f358eec9cd82becdb254ee8dfd7c0c0b3cdf03",
+      "index.rev.1.bt2": "d56d3a8a41ffcf0e028e166c600d7ca552cce644b55f88a1c282a1f5b398eeb0",
+      "index.rev.2.bt2": "c00168ae9f3b5e9a091bbb2dcd0ebe998f85056dc949e2616eb1e6a959a80eaa",
+      "stdout": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr": "e936bffdaaf5b78008f1715bbbd7601e9357dcbe36c54f9457de3ead78566ae2"
+    },
+    "bytes": {
+      "index.1.bt2": 4277025,
+      "index.2.bt2": 37600,
+      "index.3.bt2": 1358,
+      "index.4.bt2": 37596,
+      "index.rev.1.bt2": 4277025,
+      "index.rev.2.bt2": 37600,
+      "stdout": 0,
+      "stderr": 63
+    },
+    "ns": [
+      {
+        "stock": 20126030,
+        "blood": 18463837,
+        "backport": 19103558
+      },
+      {
+        "stock": 20161223,
+        "backport": 19130990,
+        "blood": 18505108
+      },
+      {
+        "blood": 18182799,
+        "stock": 20195314,
+        "backport": 19218750
+      },
+      {
+        "blood": 18572628,
+        "backport": 19062788,
+        "stock": 20110467
+      },
+      {
+        "backport": 19214203,
+        "stock": 19985651,
+        "blood": 18449545
+      },
+      {
+        "backport": 19060815,
+        "blood": 18450997,
+        "stock": 19966193
+      },
+      {
+        "stock": 20437725,
+        "blood": 18080236,
+        "backport": 18708160
+      },
+      {
+        "stock": 19986603,
+        "backport": 18715571,
+        "blood": 18151021
+      },
+      {
+        "blood": 18301595,
+        "stock": 19760786,
+        "backport": 18648702
+      },
+      {
+        "blood": 18333051,
+        "backport": 19036789,
+        "stock": 19768768
+      },
+      {
+        "backport": 19185721,
+        "stock": 20243946,
+        "blood": 18516905
+      },
+      {
+        "backport": 19187874,
+        "blood": 18448403,
+        "stock": 19874756
+      }
+    ],
+    "median_ms": {
+      "stock": 20.0485,
+      "blood": 18.449,
+      "backport": 19.0832
+    },
+    "stock_over_candidate": {
+      "blood": 1.0864,
+      "backport": 1.0537
+    }
+  },
+  "stock_reader": {
+    "records": 150,
+    "mapped": 150,
+    "sha256": "05b44d44b1ea78c038950db5912534e35478cd97f95235d8be143b1e92193c86",
+    "bytes": 325022
+  },
+  "single_end": {
+    "fasta": {
+      "command": "-x idx --threads 1 -f -U in.fa --score-min L,0,0 --no-hd --quiet",
+      "reference_sha256": "41c2776b6c099461d00f3dc4ae8b0a03a4270510e3cc053fd2cc759da4dd850f",
+      "input_sha256": "41c2776b6c099461d00f3dc4ae8b0a03a4270510e3cc053fd2cc759da4dd850f",
+      "matched": true,
+      "ns": [
+        {
+          "stock": 8992833,
+          "blood": 4313690,
+          "backport": 8656331
+        },
+        {
+          "stock": 8440370,
+          "backport": 8903189,
+          "blood": 4339948
+        },
+        {
+          "blood": 4148894,
+          "stock": 9089206,
+          "backport": 8828879
+        },
+        {
+          "blood": 4236565,
+          "backport": 8820456,
+          "stock": 8820576
+        },
+        {
+          "backport": 8713367,
+          "stock": 8875268,
+          "blood": 4314671
+        },
+        {
+          "backport": 8816961,
+          "blood": 4237946,
+          "stock": 9151639
+        },
+        {
+          "stock": 8777191,
+          "blood": 4248963,
+          "backport": 8891131
+        },
+        {
+          "stock": 8970890,
+          "backport": 9107633,
+          "blood": 4436913
+        },
+        {
+          "blood": 4261091,
+          "stock": 9345627,
+          "backport": 9220472
+        },
+        {
+          "blood": 4385005,
+          "backport": 9093071,
+          "stock": 9194432
+        },
+        {
+          "backport": 9339348,
+          "stock": 9462652,
+          "blood": 4442641
+        },
+        {
+          "backport": 9581308,
+          "blood": 4555559,
+          "stock": 9197918
+        }
+      ],
+      "records": 150,
+      "mapped": 150,
+      "bytes": {
+        "stdout": 325022,
+        "stderr": 0
+      },
+      "sha256": {
+        "stdout": "05b44d44b1ea78c038950db5912534e35478cd97f95235d8be143b1e92193c86",
+        "stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "median_ms": {
+        "stock": 9.041,
+        "blood": 4.3142,
+        "backport": 8.8972
+      },
+      "stock_over_candidate": {
+        "blood": 2.0834,
+        "backport": 1.0122
+      }
+    },
+    "assigned_qualities": {
+      "command": "-p 1 -x idx -U in.fq -S out.sam",
+      "reference_sha256": "41c2776b6c099461d00f3dc4ae8b0a03a4270510e3cc053fd2cc759da4dd850f",
+      "input_sha256": "a86c83394255bad7cf0242654a2281e4604ed48b3fce030e65d8e7c085f08834",
+      "matched": true,
+      "ns": [
+        {
+          "stock": 9016077,
+          "blood": 4477503,
+          "backport": 9040704
+        },
+        {
+          "stock": 8953725,
+          "backport": 8880015,
+          "blood": 4428129
+        },
+        {
+          "blood": 4395651,
+          "stock": 9140783,
+          "backport": 9622329
+        },
+        {
+          "blood": 4409702,
+          "backport": 8624514,
+          "stock": 8586598
+        },
+        {
+          "backport": 8610023,
+          "stock": 8663933,
+          "blood": 4334530
+        },
+        {
+          "backport": 8568111,
+          "blood": 4252749,
+          "stock": 8702791
+        },
+        {
+          "stock": 8475573,
+          "blood": 4327590,
+          "backport": 8768419
+        },
+        {
+          "stock": 8829260,
+          "backport": 8699175,
+          "blood": 4311005
+        },
+        {
+          "blood": 4111568,
+          "stock": 8414281,
+          "backport": 8349054
+        },
+        {
+          "blood": 4292698,
+          "backport": 8547029,
+          "stock": 8545616
+        },
+        {
+          "backport": 8361413,
+          "stock": 8436785,
+          "blood": 4286579
+        },
+        {
+          "backport": 8665575,
+          "blood": 4454489,
+          "stock": 8777652
+        }
+      ],
+      "records": 150,
+      "mapped": 150,
+      "bytes": {
+        "stdout": 0,
+        "stderr": 195,
+        "out.sam": 333435
+      },
+      "sha256": {
+        "stdout": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stderr": "dd3300e455287eab91dad7e6a20237ca2df6b7ddb9b063db6c380269c03ca30d",
+        "out.sam": "7591fc89e2116e07464ac042653c4c4b45195c8a0bf43e40fd9812d929d5ef78"
+      },
+      "median_ms": {
+        "stock": 8.6834,
+        "blood": 4.3311,
+        "backport": 8.645
+      },
+      "stock_over_candidate": {
+        "blood": 2.0062,
+        "backport": 1.007
+      }
+    }
+  },
+  "synthetic": {
+    "17": {
+      "command": "-p 1 -x idx -U in.fq -S out.sam",
+      "reference_sha256": "86a6f47650724778961c74235f8c4f2c496c450ab19a320e440547f6c95238df",
+      "input_sha256": "caf4620925f5751a461ab63b3a1658e4d346698e88e462fc40b0715106fc5411",
+      "matched": true,
+      "ns": [
+        {
+          "stock": 9961995,
+          "blood": 6124984,
+          "backport": 10332046
+        },
+        {
+          "stock": 9992700,
+          "backport": 10226929,
+          "blood": 6147899
+        },
+        {
+          "blood": 5926069,
+          "stock": 9774876,
+          "backport": 9871500
+        },
+        {
+          "blood": 6116873,
+          "backport": 10214300,
+          "stock": 10005689
+        },
+        {
+          "backport": 10156631,
+          "stock": 10088921,
+          "blood": 6116080
+        },
+        {
+          "backport": 10158337,
+          "blood": 6103278,
+          "stock": 9913667
+        },
+        {
+          "stock": 10414467,
+          "blood": 6228528,
+          "backport": 10519422
+        },
+        {
+          "stock": 9921611,
+          "backport": 10359865,
+          "blood": 6171312
+        },
+        {
+          "blood": 6155306,
+          "stock": 10307738,
+          "backport": 10084464
+        },
+        {
+          "blood": 6150928,
+          "backport": 10125693,
+          "stock": 9685366
+        },
+        {
+          "backport": 10070170,
+          "stock": 9858315,
+          "blood": 6122641
+        },
+        {
+          "backport": 10105248,
+          "blood": 6115950,
+          "stock": 9838102
+        }
+      ],
+      "records": 2000,
+      "mapped": 2000,
+      "bytes": {
+        "stdout": 0,
+        "stderr": 198,
+        "out.sam": 476783
+      },
+      "sha256": {
+        "stdout": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stderr": "0711a8b86fd5b30097ca71a879a6bb5c25f3358e3649cbfc63cdae9532a54f52",
+        "out.sam": "0ba022189f31cf93fd90e3d82982bf0c042533b08dcfde91cf63d8184a085a73"
+      },
+      "median_ms": {
+        "stock": 9.9418,
+        "blood": 6.1238,
+        "backport": 10.1575
+      },
+      "stock_over_candidate": {
+        "blood": 1.6259,
+        "backport": 0.978
+      }
+    },
+    "42": {
+      "command": "-p 1 -x idx -U in.fq -S out.sam",
+      "reference_sha256": "35e65e9208dfc70c37db18883faaabd6ceccfcfd6a6240b63f9affee39e39ec4",
+      "input_sha256": "4f7211665446e3966344b04ec7eeb4e848e9aca6f7084d8f7358b5fc748782bd",
+      "matched": true,
+      "ns": [
+        {
+          "stock": 10160531,
+          "blood": 6241570,
+          "backport": 10198114
+        },
+        {
+          "stock": 9860229,
+          "backport": 10119473,
+          "blood": 6078326
+        },
+        {
+          "blood": 6005464,
+          "stock": 9933591,
+          "backport": 10099289
+        },
+        {
+          "blood": 6120537,
+          "backport": 10147168,
+          "stock": 10111208
+        },
+        {
+          "backport": 10371354,
+          "stock": 9874402,
+          "blood": 6114147
+        },
+        {
+          "backport": 9904833,
+          "blood": 6096527,
+          "stock": 9978236
+        },
+        {
+          "stock": 9867501,
+          "blood": 6127179,
+          "backport": 9954626
+        },
+        {
+          "stock": 9761974,
+          "backport": 10088260,
+          "blood": 6085659
+        },
+        {
+          "blood": 5907050,
+          "stock": 9869994,
+          "backport": 10066313
+        },
+        {
+          "blood": 6091289,
+          "backport": 10039299,
+          "stock": 9714495
+        },
+        {
+          "backport": 10105459,
+          "stock": 9797273,
+          "blood": 6123712
+        },
+        {
+          "backport": 10137353,
+          "blood": 6130243,
+          "stock": 9929044
+        }
+      ],
+      "records": 2000,
+      "mapped": 2000,
+      "bytes": {
+        "stdout": 0,
+        "stderr": 198,
+        "out.sam": 476792
+      },
+      "sha256": {
+        "stdout": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stderr": "0711a8b86fd5b30097ca71a879a6bb5c25f3358e3649cbfc63cdae9532a54f52",
+        "out.sam": "162944ce89c465a96d15634fc7046c0f0a1ac116702f901912d7d77cf4beec47"
+      },
+      "median_ms": {
+        "stock": 9.8722,
+        "blood": 6.1053,
+        "backport": 10.1024
+      },
+      "stock_over_candidate": {
+        "blood": 1.6209,
+        "backport": 0.98
+      }
+    }
+  }
+}
