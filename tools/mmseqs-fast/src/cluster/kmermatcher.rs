@@ -300,6 +300,7 @@ pub(crate) fn sequence_kmers_fast<F: FnMut(u64, u32)>(
     mul_top: &[u64; 32],
     kp: &KmerParams,
     mask: Option<(&Mat, f32)>,
+    hash_whole: bool,
     scratch: &mut ExtractScratch,
     mut emit: F,
 ) {
@@ -319,7 +320,7 @@ pub(crate) fn sequence_kmers_fast<F: FnMut(u64, u32)>(
                 }
             }
         }
-    } else {
+    } else if hash_whole {
         // Preserve the clustering and unmasked fast paths.
         emit(xxh64_u64(seq_hash(&scratch.num), kp.hash_shift), 0);
     }
@@ -667,7 +668,7 @@ pub fn kmermatcher_device(db: &SeqDb, kp: &KmerParams, threads: usize, device: &
                         for id in start..end {
                             let raw = db.raw_seq(id);
                             let seq_len = raw.len() as u16;
-                            sequence_kmers_fast(raw, red, lut27, pat, contiguous, base, mul_top, kp, None, &mut scratch, |kmer, pos| {
+                            sequence_kmers_fast(raw, red, lut27, pat, contiguous, base, mul_top, kp, None, true, &mut scratch, |kmer, pos| {
                                 hist[kmer_bucket(kmer)] += 1;
                                 buf.push(KmerPos16 { kmer, id: id as u32, seq_len, pos: pos as u16 });
                             });
@@ -981,7 +982,7 @@ fn kmermatcher_wide(db: &SeqDb, kp: &KmerParams, threads: usize) -> Vec<Vec<Pref
         for id in c * 1024..((c + 1) * 1024).min(n) {
             let raw = db.raw_seq(id);
             let sl = raw.len() as i32;
-            sequence_kmers_fast(raw, &red, &lut27, &pat, contiguous, base, &mul_top, kp, None, &mut scratch, |kmer, pos| {
+            sequence_kmers_fast(raw, &red, &lut27, &pat, contiguous, base, &mul_top, kp, None, true, &mut scratch, |kmer, pos| {
                 out.push(KpWide { kmer, id: id as u32, seq_len: sl, pos: pos as i32 });
             });
         }

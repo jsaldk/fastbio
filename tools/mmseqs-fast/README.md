@@ -161,6 +161,24 @@ alignment and produces byte-identical output.
 
 Comparison scripts: `tools/compare_m8.py`, `tools/compare_clusters.py`.
 
+### Opt-in MMseqs2 18-8cc5c linear search
+
+```bash
+FASTBIO_LINSEARCH_STOCK=1 mmseqs-fast easy-linsearch query.fa target.fa result.m8 tmp \
+    --seed-sub-mat blosum62.out --threads 4
+```
+
+This experimental FASTA mode selects one target per seed using upstream's signed
+16-bit ordering. It excludes a query if any reverse ungapped hit passes the
+coverage and score filters. It requires the defaults `--result-direction 1` and
+`--max-seqs 0`. The query seed index grows with the query set. Leaving the variable
+unset or setting it to `0` preserves the usual behavior. DB-mode `linsearch` is unchanged.
+
+On the upstream example FASTAs, the four-thread CPU run matched the one-thread
+stock file byte for byte (279 rows). Multithreaded stock runs can reorder rows.
+Report complete-row agreement separately from byte equality. Full Swiss-Prot
+parity is unverified.
+
 ## Build
 
 ```bash

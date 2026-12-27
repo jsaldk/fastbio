@@ -209,6 +209,7 @@ pub fn easy_linsearch(args: &[String]) {
     let mut p = parsed.params;
     p.threads = crate::util::effective_threads(p.threads);
     check_supported(&p, Module::Linsearch).unwrap_or_else(|e| die(e));
+    let stock_mode = crate::linsearch::stock::mode(&p, &parsed.set).unwrap_or_else(|e| die(e));
     if p.device == "gpu" && crate::gpu::gpu_available().is_none() {
         die(format!(
             "--device gpu requested but no usable CUDA GPU was found ({})",
@@ -229,7 +230,7 @@ pub fn easy_linsearch(args: &[String]) {
     let (q, _) = read_inputs_threads(queries, &m, false, p.threads).unwrap_or_else(|e| die(e));
     let (t, _) = read_inputs_threads(std::slice::from_ref(target), &m, false, p.threads).unwrap_or_else(|e| die(e));
     log.info(&format!("read {} queries, {} targets ({} residues)", q.n(), t.n(), t.total_residues()));
-    let res = crate::linsearch::run_linsearch(&q, &t, &p, false, &log);
+    let res = crate::linsearch::run_with_filter(&q, &t, &p, false, &log, stock_mode);
     let t0 = Instant::now();
     let f = std::fs::File::create(out).unwrap_or_else(|e| die(format!("cannot create {out}: {e}")));
     let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
