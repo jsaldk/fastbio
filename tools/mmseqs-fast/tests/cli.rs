@@ -35,6 +35,14 @@ fn backtrace_columns_enable_backtrace() {
 }
 
 #[test]
+fn explicit_linear_mask_is_supported() {
+    let d = scratch("mask");
+    let fa = fixture("synth.fasta");
+    let o = run(&["easy-linsearch", &fa, &fa, &format!("{d}/mask.m8"), &format!("{d}/tmp"), "--mask", "1"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+#[test]
 fn unsupported_options_exit_1() {
     let d = scratch("unsupported");
     let fa = fixture("synth.fasta");
@@ -49,7 +57,7 @@ fn unsupported_options_exit_1() {
         &["easy-search", &fa, &fa, &out, &tmp, "--format-output", "query,taxid"],
         &["easy-linsearch", &fa, &fa, &out, &tmp, "--pick-n-sim-kmer", "2"],
         &["easy-linsearch", &fa, &fa, &out, &tmp, "--result-direction", "2"],
-        &["easy-linsearch", &fa, &fa, &out, &tmp, "--mask", "1"],
+        &["easy-linsearch", &fa, &fa, &out, &tmp, "--mask-lower-case", "1"],
     ];
     for args in cases {
         let o = run(args);
