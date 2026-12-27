@@ -125,6 +125,56 @@ exec scpfast --serve
                 self.transfer("cpfast", "-j", "4", "-f", self.src, self.dst)
                 self.assertTrue(self.dst.read_bytes() == data)
 
+    def test_partial_kernel_copy(self):
+        # Interpose only in the child. Perform an odd-sized short copy even on
+        # filesystems without kernel offload, then interrupt the remaining range.
+        shim = self.root / "partial.so"
+        subprocess.run(["g++", "-shared", "-fPIC", "-x", "c++", "-", "-o", shim],
+                       check=True, text=True, input=r"""
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <unistd.h>
+
+extern "C" ssize_t copy_file_range(int src, off64_t *r, int dst, off64_t *w,
+                                   size_t left, unsigned) {
+    static int call = 0;
+    constexpr size_t prefix = 8191, range = 1 << 20;
+    if (!r || !w || *r != *w) std::abort();
+    if (++call == 1) {
+        char bytes[prefix];
+        if (*r != 0 || left != range ||
+            pread(src, bytes, prefix, *r) != prefix ||
+            pwrite(dst, bytes, prefix, *w) != prefix) std::abort();
+        *r += prefix;
+        *w += prefix;
+        return prefix;
+    }
+    if (*r != prefix || left != range - prefix || call > 3) std::abort();
+    if (call == 2) { errno = EINTR; return -1; }
+    const char *fault = getenv("PARTIAL_COPY_FAULT");
+    fprintf(stderr, "partial copy fault: %s\n", fault);
+    if (!strcmp(fault, "zero")) return 0;
+    errno = !strcmp(fault, "EXDEV") ? EXDEV : EIO;
+    return -1;
+}
+""")
+        data = hashlib.shake_128(b"partial-copy").digest(2 * MIB + 37)
+        self.src.write_bytes(data)
+        for fault in ("zero", "EXDEV", "EIO"):
+            with self.subTest(fault=fault):
+                self.dst.write_bytes(b"original")
+                env = dict(os.environ, LD_PRELOAD=str(shim), PARTIAL_COPY_FAULT=fault)
+                result = subprocess.run([BIN / "cpfast", "-j1", "--stripe-mib", "1",
+                                         "-f", self.src, self.dst],
+                                        env=env, capture_output=True, timeout=20)
+                self.assertIn(f"partial copy fault: {fault}".encode(), result.stderr)
+                self.assertEqual(result.returncode, 1 if fault == "EIO" else 0, result.stderr)
+                self.assertEqual(self.dst.read_bytes(), b"original" if fault == "EIO" else data)
+                self.assertEqual(self.src.read_bytes(), data)
+                self.assertFalse(list(self.root.glob(".cpfast-*")))
+
     def test_collision_and_force(self):
         self.src.write_bytes(b"new")
         self.dst.write_bytes(b"old")
