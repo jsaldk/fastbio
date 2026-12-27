@@ -48,3 +48,22 @@ is outside timing, while built-in move verification and sync are timed.
 Ratios divide each reference median by the corresponding Blood median.
 System mv has a different verification policy. Do not extrapolate memory
 filesystem timings to network storage.
+
+## Three-way comparison
+
+Run `make check-three` here with rustc 1.74+ and Blood 0.0.24. Then run
+`python3 -B three.py --mib 64 256 --cycles 2` on a non-Puma host with
+two scratch filesystems. It exercises only generated regular files. Each
+cycle includes all six command orders, checking exit status, empty output,
+byte hash, length, mode, nanosecond mtime and source outcome before reporting
+any row. The main tests inject short I/O, corruption, sync failures, collisions
+and unprivileged publication under each implementation.
+
+* Rust is a new control with dynamic 2 MiB scheduling and 128 KiB buffered I/O.
+* Blood uses static quarters and up to 1 MiB per worker.
+* Backport is Rust with the Blood partitioning and block-size choices.
+
+All three try kernel copies and use verified positional I/O for copied moves.
+None replaces the C++ release command. JSON reports paired median speedups
+relative to the Rust control. One worker and four ranges are separate cells.
+Use the normal release benchmark for directory or SSH performance.
