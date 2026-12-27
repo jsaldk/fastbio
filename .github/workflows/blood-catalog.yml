@@ -65,6 +65,12 @@ jobs:
         working-directory: experiments/blood-catalog/intervals
         run: |
           bash build.sh "$RUNNER_TEMP"
+      - name: Test interval boundaries and run both four-way replays
+        working-directory: experiments/blood-catalog
+        run: |
+          lscpu | grep "Model name"
+          rustc --version
+          python3 -B intervals.py "$RUNNER_TEMP"
       - name: Compile and check native conversions
         working-directory: experiments/blood-catalog/fastq
         run: |
