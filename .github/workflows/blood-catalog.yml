@@ -47,6 +47,7 @@ jobs:
             "$d/bin/nvdisasm" "$d/$arch.cubin" > "$d/$arch.sass"
             grep -F 'HMMA.' "$d/$arch.sass"
           done
+          LD_LIBRARY_PATH="$d/lib:${LD_LIBRARY_PATH:-}" python3 -B compare/compile.py "$d"
       - name: Verify pinned references and interval source datasets
         run: |
           cd "$RUNNER_TEMP"
