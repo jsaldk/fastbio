@@ -13,6 +13,14 @@ def cases():
         # Put the next marker at each position in a vector, including
         # positions immediately before/after the full input block.
         yield b'>id\n' + b'A'*(262144-32+shift-5) + b'\n>next\r\nQ>\n'
+    # Last file page and successive window boundaries, with and without LF.
+    for boundary in (4096, 524288, 1048576):
+        for delta in (-2, -1, 0, 1, 2):
+            end = boundary + delta
+            yield b'>h\n' + b'A'*(end-3)
+            yield b'>' + b'x'*(end-1)
+            yield b'>a\n' + b'K'*(end-4) + b'\n>id\r\nB'
+            yield b'>a\n' + b'K'*(end-3) + b'>inline\n>next'
     for k in (0, 1, 15, 31, 32, 33, 8191, 8192, 8193, 131007, 131008,
               131009, 262143, 262144, 262145, 524289):
         yield b'>h\nA\n'*25000 + b'>' + b'A'*k + b'\ttext\nE\n>tail'

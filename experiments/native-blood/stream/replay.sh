@@ -60,6 +60,8 @@ if [[ $mode == asm ]]; then
     as --64 --defsym BLOCK=37 "$here/stream.S" -o "$tmp/split37.o"
     ld -z noexecstack -o "$bin/stream-asm" "$tmp/stream.o" "$tmp/decimal.o"
     ld -z noexecstack -o "$bin/split37" "$tmp/split37.o" "$tmp/decimal.o"
+    as --64 --defsym WINDOW=1 --defsym BLOCK=524288 "$here/stream.S" -o "$tmp/window.o"
+    ld -z noexecstack -o "$bin/window" "$tmp/window.o" "$tmp/decimal.o"
     if [[ ${1:-} != --all ]]; then
         python3 -B "$here/qualify.py" "$bin" "$dst" "$@"
         exit 0

@@ -7,6 +7,26 @@ output buffer and an 8 KiB first-word scratch area. It needs Linux x86-64-v3.
 The assembly interface is `stream-asm [-H] -i FILE`. The [Blood trial](main.blood)
 uses the same record semantics and is described below. Everything is opt-in.
 
+## Opt-in 512 KiB window
+
+[Real sample results, every program and mode](WINDOW.md) · [Raw data](window-runs.json)
+
+Add `--window` after the report path (after `--all` when used).
+This keeps the read build and #63 as controls. The new build replaces
+the same reserved page-aligned address range with successive private
+file mappings. An extra page accommodates the sentinel and vector tail.
+Cross-window identifiers use pread. The file must remain stable for the
+entire run. Truncation can cause SIGBUS. Use disk-backed sparse files
+for large.sh since accessing holes through mmap on tmpfs can allocate
+the entire backing file. Neither the installed tool nor its defaults change.
+
+`--sample-rss` adds three untimed, byte-checked /proc probes per arm.
+Request a second CPU for the observer when available. Timings use one CPU.
+`speed_vs_63` is the paired median of #63 time over that program's time.
+The legacy `speedup` field uses the read build as its denominator.
+`observed_peak_KiB` combines wait4, sampled VmHWM and smaps_rollup.
+Null means unavailable. An address-space limit alone does not measure RSS.
+
 ## Assembly measurements
 
 Two local runs on a shared AMD EPYC 9V74, one pinned logical CPU each, warm
@@ -69,8 +89,11 @@ git show 8c12c6693099531ad39d0b19b247ff2de7705fe5:experiments/x86_64/decimal/dec
 as --64 "$d/decimal.S" -o "$d/decimal.o"
 as --64 "$s/stream.S" -o "$d/stream.o"
 ld -z noexecstack -o "$d/stream-asm" "$d/stream.o" "$d/decimal.o"
+as --64 --defsym WINDOW=1 --defsym BLOCK=524288 "$s/stream.S" -o "$d/window.o"
+ld -z noexecstack -o "$d/window" "$d/window.o" "$d/decimal.o"
 bash "$s/large.sh" "$d/stream-asm" --asm
-python3 -B "$s/fuzz.py" "$d/stream-asm"
+bash "$s/large.sh" "$d/window" --asm
+python3 -B "$s/fuzz.py" "$d/stream-asm" "$d/window"
 ```
 
 For real data, submit from the root of the checkout on a non-Puma CPU
@@ -85,6 +108,15 @@ reports private. No upload or auto-submission is performed.
 ```bash
 sbatch --parsable --partition="$CPU_PARTITION" "$s/real.sbatch" \
   "$SHORT_FASTA" "$WRAPPED_FASTA" "$LONG_FASTA"
+```
+
+For all supported implementations including the window, use the following
+instead of the two-program submission. It requests one balanced cycle
+with supplemental memory probes. Blood and cached Rust builds are required.
+
+```bash
+sbatch --parsable --partition="$CPU_PARTITION" --cpus-per-task=2 \
+  "$s/real.sbatch" --all "$FULL_FASTA" "$LONG_FASTA" "$WRAPPED_FASTA"
 ```
 
 ## Assembly details

@@ -1,5 +1,6 @@
 # Linux x86-64-v3, one stable regular file. Link with #63 decimal/decimal.S.
-# Usage: stream-asm [-H] -i FILE. No libc, mmap or dynamic allocation.
+# Usage: stream-asm [-H] -i FILE. Default read(2), optional fixed mmap window.
+# WINDOW requires a stable regular file and Linux x86-64 4 KiB pages.
 .intel_syntax noprefix
 .ifndef BLOCK
 .set BLOCK, 262144
@@ -7,8 +8,18 @@
 .set OUT, 131072
 .set PIECE, 8192
 .section .bss
+.ifdef WINDOW
+.if (BLOCK < 4096) || (BLOCK % 4096) || (BLOCK > 524288)
+.error "WINDOW requires a page multiple between 4096 and 524288"
+.endif
+# MAP_FIXED replaces only this page-aligned reservation. One further private
+# page keeps the sentinel and the last unaligned vector inside the allocation.
+.balign 4096
+input: .skip BLOCK+4096
+.else
 .balign 64
 input: .skip BLOCK+128              # room for sentinel and final vector
+.endif
 .balign 64
 output: .skip OUT
 limit:
@@ -310,6 +321,32 @@ _start:
     add r12, r13
     lea r14, [rip+input]
     sub r12, r14
+.ifdef WINDOW
+    # r9 is a multiple of BLOCK before every nonempty mapping. Only the
+    # final block can be short. Its sentinel is private (copy on write).
+    lea r9, [r12+r14]
+    mov rsi, [rip+statbuf+48]
+    sub rsi, r9
+    js .Lerror
+    jz .Lmapped
+    cmp rsi, BLOCK
+    jbe .Lmap
+    mov esi, BLOCK
+.Lmap:
+    mov rdi, r14
+    mov eax, 9
+    mov edx, 3                      # PROT_READ | PROT_WRITE
+    mov r10d, 0x12                  # MAP_PRIVATE | MAP_FIXED
+    mov r8d, [rip+fd]
+    syscall
+    cmp rax, r14
+    jne .Lerror
+.Lmapped:
+    lea r13, [r14+rsi]
+    mov word ptr [r13], 0x3e0a
+    test rsi, rsi
+    ret
+.else
 .Lretry:
     xor eax, eax
     mov edi, [rip+fd]
@@ -323,6 +360,7 @@ _start:
     lea r13, [r14+rax]
     mov word ptr [r13], 0x3e0a
     ret
+.endif
 
 # Emit a word fragment of up to rdx bytes. Return r9d=1 at a delimiter.
 .Lword:

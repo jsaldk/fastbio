@@ -4,6 +4,7 @@ import tempfile
 import unittest
 
 import compare
+import qualify
 
 
 class HarnessTests(unittest.TestCase):
@@ -26,6 +27,14 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(s['stream']['MiB_s'], 500000000)
         self.assertEqual(s['stream']['median_peak_KiB'], 3)
         self.assertEqual(s['stream']['max_peak_KiB'], 5)
+
+    def test_window_paired_against_assembly(self):
+        rows = [dict(asm=[a, 4], window=[w, 1], **{'stream-asm': [1, 0]})
+                for a, w in [(10, 2), (1, 1), (9, 3)]]
+        stats = qualify.summary(rows, 1048576)
+        self.assertEqual(stats['window']['speed_vs_63'], 3)
+        self.assertEqual(stats['asm']['speed_vs_63'], 1)
+        self.assertEqual(stats['window']['speedup'], 2)
 
     def test_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
