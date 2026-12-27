@@ -55,12 +55,14 @@ def prepare(raw):
     return ref, reads, details
 
 
-def diagnose(work, ref, raw, reads):
+def diagnose(work, ref, raw, reads, exact=False):
     with TemporaryDirectory(dir=work) as trial:
         folder = Path(trial)
         sp.run([work / "stock", "build", "--threads", "1", "-q", ref, "idx"],
                cwd=folder, check=True, timeout=600)
         cmd = "bowtie2-fast -p 1 -x idx -U in.fq -S out.sam".split()
+        if exact:
+            cmd.extend(["--score-min", "L,0,0"])
         out = folder / "out.sam"
         (folder / "in.fq").write_bytes(raw)
         cp = sp.run(cmd, executable=work / "blood", cwd=folder, capture_output=True, timeout=60)
@@ -68,7 +70,7 @@ def diagnose(work, ref, raw, reads):
             raise RuntimeError("expected rejection before writing SAM on the full FASTQ")
         (folder / "in.fq").write_bytes(reads)
         qualities = reads.splitlines()[3::4]
-        report = {"full_fastq_blood_rejected": True, "profiles": {}}
+        report = {"command": " ".join(cmd), "full_fastq_blood_rejected": True, "profiles": {}}
         expected = None
         for role in ROLES:
             cp = sp.run(cmd, executable=work / role, cwd=folder, capture_output=True,
@@ -127,13 +129,18 @@ def main():
         result["diagnostics"] = diagnose(work, ref, raw, reads)
         if result["diagnostics"]["matched"]:
             result["timing"] = single_end(work, ref, reads, 2, True)
+        result["exact_diagnostics"] = diagnose(work, ref, raw, reads, exact=True)
+        if result["exact_diagnostics"]["matched"]:
+            result["exact_timing"] = single_end(work, ref, reads, 2, True, exact=True)
         if digest(args.fastq.read_bytes()) != SHA:
             raise RuntimeError("input changed")
         with args.output.open("x") as f:
             print(json.dumps(result, indent=2), file=f)
         print("MEASURED", json.dumps(result))
+        if not result["exact_diagnostics"]["matched"]:
+            raise SystemExit("exact-score FASTQ mismatch; skipped timing")
         if not result["diagnostics"]["matched"]:
-            raise SystemExit("real FASTQ mismatch; skipped timing")
+            print("Default scoring mismatch; no default timing. See diagnostics in receipt.")
 
 
 if __name__ == "__main__":

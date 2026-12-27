@@ -6,6 +6,10 @@ permissions:
   contents: read
 jobs:
   benchmark:
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [compare, measured_fastq]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
@@ -35,5 +39,9 @@ jobs:
       - name: Compare stock, Blood and Rust backport
         run: |
           cargo fetch --manifest-path tools/bowtie2-fast/Cargo.toml --locked
+          if [ "${{ matrix.profile }}" = "compare" ]; then
+            python3 experiments/blood-bt2/compare.py --output "$RUNNER_TEMP/receipt.json"
+            exit
+          fi
           curl --retry 5 -fsSL "https://raw.githubusercontent.com/ctglab/isoworm/bc7ec483ba62cf36dbb2a943517b01e4d2fca4a7/results/polyA/fastq/SRR14510134/SRR14510134_fastq_1_clean.fq" -o "$RUNNER_TEMP/in.fq"
           python3 experiments/blood-bt2/measured_fastq.py --fastq "$RUNNER_TEMP/in.fq" --output "$RUNNER_TEMP/receipt.json"

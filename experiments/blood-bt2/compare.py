@@ -134,7 +134,7 @@ def readback(work, path):
                 sha256=digest(sam), bytes=len(sam))
 
 
-def single_end(work, ref, reads, repeats, fastq):
+def single_end(work, ref, reads, repeats, fastq, exact=False):
     # All three commands open exactly the same six stock-built components.
     # Common argv[0] keeps the full @PG line comparable without rewriting it.
     with TemporaryDirectory(dir=work) as trial:
@@ -144,6 +144,8 @@ def single_end(work, ref, reads, repeats, fastq):
         (folder / ("in.fq" if fastq else "in.fa")).write_bytes(reads)
         cmd = ("-p 1 -x idx -U in.fq -S out.sam" if fastq else
                "-x idx --threads 1 -f -U in.fa --score-min L,0,0 --no-hd --quiet")
+        if fastq and exact:
+            cmd += " --score-min L,0,0"
         baseline = None
         artifacts = set(folder.iterdir())
 
