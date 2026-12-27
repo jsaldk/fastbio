@@ -12,7 +12,7 @@ from replay import run
 def check_bounds(binaries):
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp)/"test.fq"
-        for n in [1, 15, 16, 17, 31, 32, 33, 4095, 4096, 4097, 65537]:
+        for n in [1, 15, 16, 17, 31, 32, 33, 4095, 4096, 4097, 65537, 131062, 131063, 131064, 262150]:
             start = b"@id text\n" + b"N"*n + b"\n+id\n"
             expected = b">id text\n" + b"N"*n + b"\n"
             for payload, rc, result in [(b"!"*n, 0, expected), (b"!"*n + b"\n", 0, expected),
@@ -22,7 +22,16 @@ def check_bounds(binaries):
                     p = subprocess.run([exe, "fq2fa", path], capture_output=True, timeout=10)
                     if (p.returncode, p.stdout, p.stderr) != (rc, result, b""):
                         raise ValueError((exe.name, n, rc, p.returncode, len(p.stdout)))
-    print("CHECK 44 boundary and failure cases per candidate passed", flush=True)
+        for exe in binaries:
+            records = [b"a"*n for n in (71, 131063, 131064, 37, 300000, 65536, 65537)]
+            data = b"".join(b"@x\n"+r+b"\n+\n"+b"!"*len(r)+b"\n" for r in records)
+            target = b"".join(b">x\n"+r+b"\n" for r in records)
+            for extra, code, want in [(b"", 0, target), (b"@bad\n", 1, b"")]:
+                path.write_bytes(data+extra)
+                p = subprocess.run([exe, "seq", "-A", path], capture_output=True, timeout=10)
+                if (p.returncode, p.stdout, p.stderr) != (code, want, b""):
+                    raise ValueError((exe.name, "oversize record or late failure"))
+    print("CHECK 62 boundary and failure cases per candidate passed", flush=True)
 
 
 def main(root, asm_only=False):

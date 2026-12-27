@@ -33,6 +33,9 @@ jobs:
         working-directory: experiments/blood-catalog/tensor
         run: |
           as --64 launch.S -o "$RUNNER_TEMP/launch.o"
+          cc -std=c11 -O2 -Wall -Werror -fPIC -shared abi.c -o "$RUNNER_TEMP/libabi.so"
+          cc -nostdlib -no-pie -Wl,-z,noexecstack -o "$RUNNER_TEMP/test-tile" "$RUNNER_TEMP/launch.o" "$RUNNER_TEMP/libabi.so"
+          python3 -B check.py --abi-only "$RUNNER_TEMP/test-tile"
           d="$RUNNER_TEMP/cuda-tools"
           mkdir "$d"
           curl -fsSL --retry 3 'https://github.com/JuliaBinaryWrappers/CUDA_Compiler_jll.jl/releases/download/CUDA_Compiler-v0.6.8+0/CUDA_Compiler.v0.6.8.x86_64-linux-gnu-cuda+12.6.tar.gz' -o "$d/compilers.tar.gz"

@@ -1,5 +1,5 @@
 # Linux x86-64, GNU as. Standalone FASTQ to unwrapped FASTA.
-# Immutable regular input, a single output write loop after full validation.
+# Immutable regular input. Validate all records before emitting buffered output.
 .intel_syntax noprefix
 .section .rodata
 .balign 16
@@ -8,6 +8,9 @@ kit: .asciz "fq2fa"
 tk: .asciz "seq"
 flag: .asciz "-A"
 
+.section .bss
+.balign 64
+stage: .skip 131072
 .text
 .globl _start
 _start:
@@ -71,9 +74,10 @@ _start:
     mov edi, r8d
     mov eax, 3                    # close
     syscall
-    mov eax, 9                    # output length never exceeds input
+    # Each record consumes >=8 input bytes and one 16-byte span.
+    mov eax, 9
     xor edi, edi
-    mov rsi, rbx
+    lea rsi, [rbx+rbx]
     mov edx, 3
     mov r10d, 34
     mov r8, -1
@@ -81,8 +85,8 @@ _start:
     syscall
     test rax, rax
     js .bad
-    mov r14, rax                  # output base
-    mov r15, rax                  # output cursor
+    mov r14, rax                  # span base
+    mov r15, rax                  # span cursor
     movdqa xmm1, [rip+lf]
 .record:
     cmp r12, r13
@@ -128,14 +132,9 @@ _start:
     je .emit
     inc rdx
 .emit:
-    mov rdi, r15
-    mov al, 62
-    stosb
-    lea rsi, [r12+1]
-    mov rcx, r9
-    sub rcx, rsi
-    rep movsb
-    mov r15, rdi
+    mov [r15], r12
+    mov [r15+8], r9
+    add r15, 16
     mov r12, rdx
     jmp .record
 
@@ -167,9 +166,53 @@ _start:
     ret
 
 .publish:
-    mov rsi, r14
-    mov rdx, r15
-    sub rdx, r14
+    lea r12, [rip+stage]
+    mov rbp, r12
+    lea r13, [r12+131072]
+.span:
+    cmp r14, r15
+    je .finish
+    mov r8, [r14]
+    mov r9, [r14+8]
+    add r14, 16
+    mov rcx, r9
+    sub rcx, r8                   # number of output bytes
+    lea rax, [rbp+rcx]
+    cmp rax, r13
+    jbe .copy
+    call .flush
+    mov rcx, r9
+    sub rcx, r8
+    cmp rcx, 131072
+    ja .oversize
+.copy:
+    mov byte ptr [rbp], 62
+    lea rdi, [rbp+1]
+    lea rsi, [r8+1]
+    dec rcx
+    rep movsb
+    mov rbp, rdi
+    jmp .span
+.oversize:
+    # Very long record. Write its prefix, then the validated input span.
+    mov byte ptr [r12], 62
+    mov rsi, r12
+    mov edx, 1
+    call .write
+    lea rsi, [r8+1]
+    mov rdx, r9
+    sub rdx, rsi
+    call .write
+    jmp .span
+.finish:
+    call .flush
+    jmp .ok
+.flush:
+    mov rsi, r12
+    mov rdx, rbp
+    mov rbp, r12
+    sub rdx, rsi
+    jz .done
 .write:
     mov eax, 1
     mov edi, 1
@@ -181,6 +224,7 @@ _start:
     add rsi, rax
     sub rdx, rax
     jnz .write
+    ret
 .ok:
     xor edi, edi
     jmp .exit
