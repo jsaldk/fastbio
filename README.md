@@ -1085,6 +1085,8 @@ Drop-in compatibility wrappers matching the exact upstream flags live in [`wrapp
 
 ## Implementation trials
 
+For every published native tool and Python runner, **optimize speed and peak memory together**. Require byte-identical output before comparing performance. Report host RSS and accelerator memory separately, and flag any speed–memory tradeoff. [Benchmark criteria and paired runner](BENCHMARKING.md)
+
 Try [native Blood](experiments/native-blood/README.md) alongside Rust, C and CUDA for CPU work that can stay in a single program or process a full buffer per call. Compare with the current release command on identical inputs. Report standalone Blood, mixed builds and Rust ports separately. Blood is optional and stays outside the installer and release builds.
 
 ## Verification & License
