@@ -1,0 +1,1 @@
+268 full CLI cases per variant with byte parity, including 80 also checked against a separate Python ordering oracle. Variants: ['bloodcmp', 'blood', 'prefix', 'direct', 'back'].

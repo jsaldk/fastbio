@@ -1,0 +1,14 @@
+                    // A monotonic sample makes a full key pass unlikely to pay.
+                    // Always sort. Sampling only decides whether to cache ranks.
+                    let ranked = natural && matches!(mode, SortMode::Id | SortMode::Name)
+                        && usize::BITS == 64 && items.len() >= 2048 && {
+                            let (mut up, mut down) = (false, false);
+                            items.windows(2).take(64).any(|pair| {
+                                match natural_cmp(key(&pair[0]), key(&pair[1])) {
+                                    Ordering::Less => up = true,
+                                    Ordering::Greater => down = true,
+                                    Ordering::Equal => {}
+                                }
+                                up && down
+                            })
+                        };

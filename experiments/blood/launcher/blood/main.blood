@@ -1,0 +1,72 @@
+namespace launch
+
+priv fn is_kind(p: str, kind: std.sys.FileKind) -> bool needs { std.sys.Fs } {
+    let .Ok(s) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p)) else { return false }
+    s.kind == kind
+}
+
+priv fn file(dir: str, leaf: str) -> bool needs { std.sys.Fs } {
+    dir != "" && is_kind(std.path.join(dir, leaf), .File)
+}
+
+priv fn locate(bin: str, project: str, sibling: str, root: str, dist: str, dirs: Vec<str>) -> str needs { std.sys.Fs } {
+    if file(sibling, bin) { return sibling.clone() }
+    if file(dist, bin) { return dist.clone() }
+    if root != "" {
+        let target = std.path.join(std.path.join(root, project), "target/release")
+        if file(target, bin) { return target }
+    }
+    for i in 0..dirs.len() {
+        if file(dirs[i], bin) { return dirs[i].clone() }
+    }
+    ""
+}
+
+priv fn status(bin: str, project: str, lib: str, sibling: str, root: str, dist: str, dirs: Vec<str>) -> u8 needs { std.sys.Fs } {
+    let dir = locate(bin, project, sibling, root, dist, dirs)
+    if dir == "" { return 0 }
+    if lib == "" { return 1 }
+    let cu13 = lib.replace(".so", "_cu13.so")
+    let cu12 = lib.replace(".so", "_cu12.so")
+    for d in [dir.clone(), std.path.join(dir, "../lib"), dist.clone()] {
+        if file(d, lib) || file(d, cu13) || file(d, cu12) { return 2 }
+    }
+    1
+}
+
+@export("fb_inventory")
+pub fn inventory(rows: [u8], exe_dir: [u8], repo: [u8], paths: [u8], mut out: [u8]) -> u64 {
+    provide { std.sys.Host } {
+        let .Ok(text) = try std.text.from_utf8_slice(rows) else { return 0 }
+        let .Ok(sibling) = try std.text.from_utf8_slice(exe_dir) else { return 0 }
+        let .Ok(root) = try std.text.from_utf8_slice(repo) else { return 0 }
+        let .Ok(path) = try std.text.from_utf8_slice(paths) else { return 0 }
+        let dist = if root == "" { "" } else { std.path.join(root, "dist/bin") }
+        let dirs = Vec.new<str>()
+        let parsed = path.split(":")
+        for i in 0..parsed.len() {
+            let d = if parsed[i] == "" { "." } else { parsed[i].clone() }
+            if !dirs.contains(d) && is_kind(d, .Dir) { dirs.push(move d) }
+        }
+        let tools = text.lines()
+        if out.len() != tools.len() { return 0 }
+        for i in 0..tools.len() {
+            let cols = tools[i].split("\t")
+            if cols.len() != 3 { return 0 }
+            out[i] = status(cols[0], cols[1], cols[2], sibling, root, dist, dirs)
+        }
+        out.len()
+    }
+}
+
+test "missing, installed and CUDA statuses" {
+    provide { std.sys.MemFs } {
+        let paths = Vec.new<str>()
+        std.sys.Fs.make_dir_all("bin")?
+        assert status("demo","tools/demo","x.so","bin","","",paths) == 0
+        std.sys.write_text("bin/demo","")?
+        assert status("demo","tools/demo","x.so","bin","","",paths) == 1
+        std.sys.write_text("bin/x_cu12.so","")?
+        assert status("demo","tools/demo","x.so","bin","","",paths) == 2
+    }
+}

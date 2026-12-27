@@ -1,0 +1,24 @@
+short
+control vs original  1.157x  [1.145, 1.167]  27/30
+backport vs original  1.280x  [1.255, 1.297]  28/30
+backport vs control  1.112x  [1.096, 1.137]  24/30
+offsets
+control vs original  1.473x  [1.426, 1.493]  30/30
+backport vs original  1.531x  [1.515, 1.564]  29/30
+blood_literal vs original  0.943x  [0.913, 0.971]  5/30
+blood_std vs original  1.432x  [1.390, 1.469]  29/30
+backport vs control  1.040x  [1.019, 1.064]  23/30
+medium
+control vs original  1.096x  [1.074, 1.121]  27/30
+backport vs original  1.128x  [1.097, 1.144]  27/30
+backport vs control  1.023x  [0.991, 1.052]  18/30
+long
+control vs original  0.979x  [0.960, 1.019]  13/30
+backport vs original  0.988x  [0.965, 1.035]  13/30
+backport vs control  1.017x  [0.995, 1.042]  18/30
+full_range
+control vs original  1.493x  [1.418, 1.579]  30/30
+backport vs original  1.731x  [1.666, 1.754]  30/30
+blood_literal vs original  0.990x  [0.973, 1.016]  11/30
+blood_std vs original  2.251x  [2.203, 2.300]  30/30
+backport vs control  1.108x  [1.084, 1.152]  25/30

@@ -1,0 +1,45 @@
+namespace textbench
+
+// Input is a mode byte followed by u8-length-prefixed test fields.
+// ASCII-only for whitespace and lowercasing. Mode 4 tests arbitrary bytes.
+priv fn emit(mut dst: std.bytes.Bytes, field: [u8]) {
+    dst.push_u16_le(field.len().to_u16())
+    dst.push_bytes(field)
+}
+
+priv fn lower(mut dst: std.bytes.Bytes, field: [u8]) {
+    dst.push_u16_le(field.len().to_u16())
+    for c in field {
+        if c >= 65 && c <= 90 { dst.push_byte(c + 32) }
+        else { dst.push_byte(c) }
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let input = std.sys.Stdio.read_all_bytes(67108864)?
+    let source = input.view_of()
+    let mode = source[0]
+    let dst = std.bytes.Bytes.with_capacity(source.len() * 4)
+    let i = 1u64
+    let before = std.perf.now_ns()
+    while i < source.len() {
+        let n = source[i].to_u64()
+        i += 1
+        let a = source[i..i+n]
+        if mode == 0 { emit(mut dst, a.trim_ascii()) }
+        else if mode == 1 { emit(mut dst, a.trim_ascii_start()) }
+        else if mode == 2 { emit(mut dst, a.trim_ascii_end()) }
+        else if mode == 3 { lower(mut dst, a) }
+        else { emit(mut dst, std.text.from_utf8_lossy(a)) }
+        i += n
+    }
+    let elapsed = std.perf.now_ns() - before
+    std.sys.Stdio.eprintln("$elapsed")
+    std.sys.Stdio.write_out(dst)?
+}
+
+test "trim includes vertical tab" {
+    let src: [u8] = b"\tX\r"
+    assert src.trim_ascii().len() == 1
+    assert std.bytes.is_space(11)
+}

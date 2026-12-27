@@ -1,0 +1,6 @@
+Package {
+    name: "chunkbench"
+    ffi: Ffi {}
+    version: "0.1.0"
+    entry: "chunkbench.main"
+}

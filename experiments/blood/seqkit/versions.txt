@@ -1,0 +1,25 @@
+rustc 1.101.0 (4fe83d837 2026-12-22)
+binary: rustc
+commit-hash: 4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25
+commit-date: 2026-12-22
+host: x86_64-unknown-linux-gnu
+release: 1.101.0
+LLVM version: 23.1.8
+cargo 1.101.0 (6b5fa4792 2026-12-16)
+blood 0.0.24 (store vintage #e480e909)
+Debian clang version 19.1.7 (3+b1)
+Target: x86_64-pc-linux-gnu
+Thread model: posix
+
+gcc (Debian 14.2.0-19) 14.2.0
+Python 3.12.16
+model name	: AMD EPYC 9V74 80-Core Processor
+262b2dca8e17850554d390925573c661264e8fc5
+work/bin/back 2822528
+work/bin/blood 2822304
+work/bin/bloodcmp 2806304
+work/bin/combo 2816960
+work/bin/direct 2814624
+work/bin/orig 2821120
+work/bin/prefix 2821728
+work/libfb.so 92256

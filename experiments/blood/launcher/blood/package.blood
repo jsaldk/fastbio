@@ -1,0 +1,5 @@
+Package {
+    name: "launch"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["fb_inventory"] }
+}

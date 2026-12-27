@@ -1,0 +1,35 @@
+                if ok {
+                    let key = |it: &SpanItem| {
+                        let start = it.key_off as usize;
+                        &buf[start..start + it.key_len as usize]
+                    };
+                    // Skip common bytes only at a token boundary. In particular,
+                    // skipping the "1" in "10"/"100" would change numeric order
+                    // for some suffixes with different leading-zero counts.
+                    let ranked = natural && matches!(mode, SortMode::Id | SortMode::Name)
+                        && usize::BITS == 64 && items.len() >= 2048;
+                    let mut skip = 0;
+                    if ranked {
+                        let first = key(&items[0]);
+                        skip = first.len();
+                        for it in &items[1..] {
+                            let other = key(it);
+                            skip = skip.min(other.len());
+                            let mut i = 0;
+                            while i < skip && first[i] == other[i] {
+                                i += 1;
+                            }
+                            skip = i;
+                            if skip == 0 {
+                                break;
+                            }
+                        }
+                        while skip > 0 && first[skip - 1].is_ascii_digit() {
+                            skip -= 1;
+                        }
+                    }
+                    if ranked {
+                        for item in &mut items {
+                            item.num_key = natural_rank(&key(item)[skip..]) as usize;
+                        }
+                    }

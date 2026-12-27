@@ -1,0 +1,5 @@
+Package {
+    name: "natural"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["fb_compare", "fb_rank"] }
+}

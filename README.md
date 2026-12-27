@@ -1085,6 +1085,8 @@ Drop-in compatibility wrappers matching the exact upstream flags live in [`wrapp
 
 ## Verification & License
 
+[Experimental optimization strategy](experiments/blood/README.md) · Compare a Blood prototype and its Rust backport with a direct Rust optimization using paired timings and exact output checks.
+
 ```bash
 (cd cli && cargo test)
 for dir in tools/*; do (cd "$dir" && cargo test); done
