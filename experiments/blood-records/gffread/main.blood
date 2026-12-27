@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: MIT
+namespace gffread
+
+struct Part { start: u64, end: u64, phase: u8 }
+struct Tx {
+    seq: str
+    source: str
+    tid: str
+    gene: str
+    name: str
+    strand: u8
+    exons: Vec<Part>
+    cds: Vec<Part>
+}
+
+priv fn attr(data: [u8], key: [u8]) -> str fails { std.Malformed } {
+    let pos = 0u64
+    while pos < data.len() {
+        let end = std.bytes.find_byte(data, pos, data.len(), ';')
+        while pos < end && data[pos] <= 32 { pos += 1 }
+        if end - pos > key.len() && data[pos..pos + key.len()] == key && data[pos + key.len()] <= 32 {
+            pos += key.len()
+            while pos < end && data[pos] <= 32 { pos += 1 }
+            let last = end
+            while last > pos && data[last - 1] <= 32 { last -= 1 }
+            if last >= pos + 2 && data[pos] == '"' && data[last - 1] == '"' {
+                pos += 1
+                last -= 1
+            }
+            return std.bytes.to_str(data[pos..last])?
+        }
+        pos = end + 1
+    }
+    ""
+}
+
+priv fn sort_part(a: Part, b: Part) -> std.Ordering {
+    if a.start != b.start { return if a.start < b.start { .Less } else { .Greater } }
+    if a.end == b.end { return .Equal }
+    if a.end < b.end { .Less } else { .Greater }
+}
+
+priv fn sort_tx(a: Tx, b: Tx) -> std.Ordering {
+    if a.seq != b.seq { return std.text.cmp(a.seq, b.seq) }
+    if a.exons.len() == 0 { return if b.exons.len() == 0 { .Equal } else { .Greater } }
+    if b.exons.len() == 0 { return .Less }
+    if a.exons[0].start != b.exons[0].start {
+        return if a.exons[0].start < b.exons[0].start { .Less } else { .Greater }
+    }
+    let ae = a.exons[a.exons.len() - 1].end
+    let be = b.exons[b.exons.len() - 1].end
+    if ae != be { return if ae < be { .Less } else { .Greater } }
+    if a.strand != b.strand { return if a.strand < b.strand { .Less } else { .Greater } }
+    std.text.cmp(a.tid, b.tid)
+}
+
+priv fn format(mut out: std.bytes.Bytes, tx: Tx, p: Part, cds: bool) {
+    out.push_str(tx.seq)
+    out.push_byte('\t')
+    out.push_str(tx.source)
+    if cds { out.push_bytes(b"\tCDS\t") } else { out.push_bytes(b"\texon\t") }
+    out.push_u64(p.start)
+    out.push_byte('\t')
+    out.push_u64(p.end)
+    out.push_bytes(b"\t.\t")
+    out.push_byte(tx.strand)
+    out.push_byte('\t')
+    out.push_byte(if cds { p.phase } else { '.' })
+    out.push_bytes(b"\ttranscript_id \"")
+    out.push_str(tx.tid)
+    out.push_bytes(b"\"; gene_id \"")
+    if tx.gene == "" { out.push_str(tx.tid) } else { out.push_str(tx.gene) }
+    out.push_bytes(b"\";")
+    if tx.name != "" {
+        out.push_bytes(b" gene_name \"")
+        out.push_str(tx.name)
+        out.push_bytes(b"\";")
+    }
+    out.push_byte('\n')
+}
+
+priv fn convert(data: [u8]) -> std.bytes.Bytes fails { std.Malformed, std.Overflow } {
+    let table = std.Map.new<str, u64>()
+    let rows = Vec.new<Tx>()
+    let offset = 0u64
+    while offset < data.len() {
+        let stop = std.bytes.find_byte(data, offset, data.len(), '\n')
+        let line = data[offset..stop]
+        offset = stop + 1
+        if line.len() == 0 || line[0] == '#' { continue }
+        let k = [0u64; 9]
+        for j in 0u64..8u64 {
+            let at = std.bytes.find_byte(line, k[j], line.len(), '\t')
+            assert at < line.len()
+            k[j + 1] = at + 1
+        }
+        let kind = line[k[2]..k[3] - 1]
+        if kind != b"transcript" && kind != b"exon" && kind != b"CDS" { continue }
+        let attrs = line[k[8]..]
+        let tid = attr(attrs, b"transcript_id")?
+        assert tid != ""
+        let gid = attr(attrs, b"gene_id")?
+        let gn = attr(attrs, b"gene_name")?
+        let idx = table.lookup_str(tid) ?? rows.len()
+        if idx == rows.len() {
+            let seq = std.bytes.to_str(line[0..k[1] - 1])?
+            let source = std.bytes.to_str(line[k[1]..k[2] - 1])?
+            let strand = line[k[6]]
+            assert strand == '+' || strand == '-' || strand == '.'
+            table.insert(tid.clone(), idx)
+            rows.push(Tx { seq, source, tid, strand, gene: gid, name: gn, exons: Vec.new<Part>(), cds: Vec.new<Part>() })
+        } else {
+            if rows[idx].gene == "" { rows[idx].gene = gid }
+            if rows[idx].name == "" { rows[idx].name = gn }
+        }
+        if kind == b"transcript" { continue }
+        let start = std.text.parse_u64(std.bytes.to_str(line[k[3]..k[4] - 1])?)?
+        let end = std.text.parse_u64(std.bytes.to_str(line[k[4]..k[5] - 1])?)?
+        assert start > 0 && end >= start && end <= 4294967295u64
+        if kind == b"exon" {
+            rows[idx].exons.push(Part { start, end, phase: '.' })
+        } else {
+            rows[idx].cds.push(Part { start, end, phase: line[k[7]] })
+        }
+    }
+    for i in 0u64..rows.len() {
+        rows[i].cds.sort_by(|a, b| sort_part(a, b))
+        if rows[i].exons.len() == 0 {
+            for j in 0u64..rows[i].cds.len() {
+                let start = rows[i].cds[j].start
+                let end = rows[i].cds[j].end
+                rows[i].exons.push(Part { start, end, phase: '.' })
+            }
+        }
+        rows[i].exons.sort_by(|a, b| sort_part(a, b))
+    }
+    rows.sort_by(|a, b| sort_tx(a, b))
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    for tx in rows {
+        for p in tx.exons { format(mut out, tx, p, false) }
+        for p in tx.cds { format(mut out, tx, p, true) }
+    }
+    out
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let path = std.sys.Env.arg(0) ?? ""
+    assert (std.sys.Env.arg(1) ?? "") == "-T"
+    let output = std.sys.Env.arg(2) ?? ""
+    assert output == "" || output == "-o"
+    let name = std.sys.Env.arg(3) ?? "-"
+    assert std.sys.Env.arg(4).is_none() && path != name
+    let data = std.sys.Fs.read(path)?
+    let result = convert(data)?
+    if name == "-" { std.sys.Stdio.write_out(result)? }
+    else { std.sys.Fs.write_atomic(name, result)? }
+}
+
+test "single exon" {
+    let out = convert(b"x\ts\texon\t1\t42\t0\t-\t.\tgene_id \"g\"; transcript_id \"t\";\n")?
+    assert out.to_str()? == "x\ts\texon\t1\t42\t.\t-\t.\ttranscript_id \"t\"; gene_id \"g\";\n"
+}

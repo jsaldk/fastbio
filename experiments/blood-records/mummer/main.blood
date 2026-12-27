@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: MIT
+namespace mummer
+
+priv fn span(x: i64, y: i64) -> i64 {
+    if x >= y { x - y + 1 } else { y - x + 1 }
+}
+
+priv fn number(data: [u8]) -> i64 {
+    assert data.len() > 0
+    let neg = data[0] == '-'
+    let pos = if neg || data[0] == '+' { 1u64 } else { 0u64 }
+    assert pos < data.len()
+    let x = 0i64
+    while pos < data.len() {
+        let c = data[pos]
+        assert c >= '0' && c <= '9'
+        x = x * 10 + (c - '0').to_i64()
+        pos += 1
+    }
+    if neg { -x } else { x }
+}
+
+priv fn take(line: [u8], mut p: u64) -> [u8] {
+    while p < line.len() && line[p] <= 32 { p += 1 }
+    let start = p
+    while p < line.len() && line[p] > 32 { p += 1 }
+    line[start..p]
+}
+
+priv fn filter_delta(data: [u8], min_len: i64, min_id: f32) -> std.bytes.Bytes {
+    let output = std.bytes.Bytes.with_capacity(data.len())
+    let header = std.bytes.Bytes.new()
+    let block = std.bytes.Bytes.new()
+    let pos = 0u64
+    let lines = 0u64
+    let pending = false
+    let lr = 0i64
+    let lq = 0i64
+    let errors = 0i64
+    let gaps = 0i64
+    while pos < data.len() {
+        let end = std.bytes.find_byte(data, pos, data.len(), '\n')
+        let line = data[pos..end]
+        pos = end + 1
+        lines += 1
+        let p = 0u64
+        if lines <= 2 {
+            let item = take(line, mut p)
+            assert item.len() > 0
+            if lines == 2 { assert item == b"NUCMER" || item == b"PROMER" }
+            output.push_bytes(item)
+            if lines == 1 {
+                let other = take(line, mut p)
+                assert other.len() > 0
+                output.push_byte(' ')
+                output.push_bytes(other)
+            }
+            assert take(line, mut p).len() == 0
+            output.push_byte('\n')
+        } else if line.len() == 0 || line[0] == '\r' {
+            continue
+        } else if line[0] == '>' {
+            assert block.len() == 0
+            header.clear()
+            header.push_byte('>')
+            p = 1
+            for j in 0u64..4u64 {
+                let field = take(line, mut p)
+                assert field.len() > 0
+                if j != 0 { header.push_byte(' ') }
+                if j < 2 { header.push_bytes(field) }
+                else {
+                    let x = number(field)
+                    assert x > 0
+                    header.push_i64(x)
+                }
+            }
+            assert take(line, mut p).len() == 0
+            header.push_byte('\n')
+            pending = true
+        } else if block.len() == 0 {
+            assert header.len() > 0
+            let row = [0i64; 7]
+            for j in 0u64..7u64 {
+                row[j] = number(take(line, mut p))
+                if j > 0 { block.push_byte(' ') }
+                block.push_i64(row[j])
+            }
+            assert take(line, mut p).len() == 0
+            block.push_byte('\n')
+            lr = span(row[0], row[1])
+            lq = span(row[2], row[3])
+            errors = row[4]
+            gaps = 0
+        } else {
+            let d = number(take(line, mut p))
+            assert take(line, mut p).len() == 0
+            block.push_i64(d)
+            block.push_byte('\n')
+            if d < 0 { gaps += 1 }
+            if d == 0 {
+                let columns = lr + gaps
+                let score = (columns - errors).to_f32() / columns.to_f32() * 100.0f32
+                if lr >= min_len && lq >= min_len && score >= min_id {
+                    if pending {
+                        output.push_bytes(header)
+                        pending = false
+                    }
+                    output.push_bytes(block)
+                }
+                block.clear()
+            }
+        }
+    }
+    assert lines >= 2 && block.len() == 0
+    output
+}
+
+priv fn arg(i: u64) -> str needs { std.sys.Env } { std.sys.Env.arg(i) ?? "" }
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    assert arg(0) == "delta-filter"
+    let len = 0i64
+    let id = 0i64
+    let i = 1u64
+    while arg(i) == "-l" || arg(i) == "-i" {
+        let v = std.text.parse_i64(arg(i + 1))?
+        if arg(i) == "-l" { len = v } else { id = v }
+        i += 2
+    }
+    assert !arg(i).starts_with("-") && std.sys.Env.arg(i + 1).is_none()
+    let file = std.sys.Fs.read(arg(i))?
+    let result = filter_delta(file, len, id.to_f32())
+    std.sys.Stdio.write_out(result)?
+}
+
+test "drop empty record and include negative deltas in identity denominator" {
+    let data = b"r q\nNUCMER\n>x y 3 3\n1 2 2 1 1 1 0\n0\n>p q 3 3\n1 2 3 1 1 1 0\n-1\n0\n"
+    assert filter_delta(data, 2, 60.0f32).to_str()? == "r q\nNUCMER\n>p q 3 3\n1 2 3 1 1 1 0\n-1\n0\n"
+}

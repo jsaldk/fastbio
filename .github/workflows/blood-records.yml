@@ -1,0 +1,54 @@
+name: Three-way record comparisons
+on:
+  push:
+    branches: [experiments/blood-records]
+permissions:
+  contents: read
+jobs:
+  compare:
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tool: trimmomatic
+            url: https://raw.githubusercontent.com/Infinidat/slimfastq/c6ed6697e61cd63da37bfcabc90d53bd054e080c/samples/tstc.fq
+            digest: 9f777dd559215c758c5fb83e60be788cabd21543afdd0d91fe5a5e64814680a9
+          - tool: gffread
+            url: https://raw.githubusercontent.com/openvax/gtfparse/ee9fb532937cbe0abd85780da286756373d08135/tests/data/B16.stringtie.head.gtf
+            digest: 65cd4a377bc73681d302cc7aaa1b8356ff1dd0dfa22462e8b535fac809c47fc0
+          - tool: mummer
+            url: https://raw.githubusercontent.com/mschatz/galaxy-tools/0712d559e067748017e1d3b90e8e80e15c901975/tools/assemblytics/test-data/sample.delta
+            digest: 11761da21fe71a269d99dc483ff56a0488a95cf5ee501a0b4cd86dd2a09c2d48
+    env:
+      BLOOD_TOOLCHAIN: local
+      BLOOD_CLANG: clang-18
+      BLOOD_CPU: x86-64-v3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            tools/${{ matrix.tool }}-fast
+            experiments/blood-records
+      - name: Verify and install the pinned toolchain in runner scratch
+        run: |
+          cd "$RUNNER_TEMP"
+          clang-18 --version
+          f=blood-0.0.24-linux-x86_64.tar.gz
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.24/$f" -o "$f"
+          echo "e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94  $f" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v0.0.24/tools/install/install.sh" -o install.sh
+          echo '274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3  install.sh' | sha256sum -c -
+          sh install.sh --version 0.0.24 --archive "$PWD/$f" --checksums "$PWD/SHA256SUMS" --root "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood/bin" >> "$GITHUB_PATH"
+      - name: Time three native executables on a pinned upstream file
+        run: |
+          blood --version
+          rustc --version
+          lscpu | grep 'Model name'
+          curl -fsSL "${{ matrix.url }}" -o "$RUNNER_TEMP/input"
+          echo "${{ matrix.digest }}  $RUNNER_TEMP/input" | sha256sum -c -
+          python3 experiments/blood-records/compare.py "${{ matrix.tool }}" "$RUNNER_TEMP/input"

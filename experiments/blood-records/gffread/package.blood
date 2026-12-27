@@ -1,0 +1,5 @@
+Package {
+    name: "gffread"
+    version: "0.1.0"
+    entry: "gffread.main"
+}
