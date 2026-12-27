@@ -137,7 +137,13 @@ priv fn stage(input: i32, output: i32, parent: i32, name: [u8], src: [u8], s: Sn
     }
     check_source(src, s)?
     // AT_EMPTY_PATH publishes the open anonymous inode without replacement.
-    let _ = Linux.link(output, z(""), parent, name, 0x1000)?
+    // Older unprivileged kernels report ENOENT on AT_EMPTY_PATH.
+    // Follow only the kernel-owned descriptor link. Both calls refuse collisions.
+    let _ = Linux.link(output, z(""), parent, name, 0x1000) catch {
+        std.os.Errno { code: 2 } =>
+            Linux.link(-100, z("/proc/self/fd/$output"), parent, name, 0x400)?,
+        e => fail e,
+    }
     if moving { let _ = Linux.sync(parent)? }
     file
 }

@@ -8,7 +8,10 @@ import unittest
 
 BIN = Path(__file__).resolve().parent
 MIB = 1 << 20
-CP, MV = BIN / "cp-blood", BIN / "mv-blood"
+ARM = os.environ.get("CPFAST_ARM", "blood")
+if ARM not in ("blood", "rust", "backport"):
+    raise ValueError(ARM)
+CP, MV = BIN / f"cp-{ARM}", BIN / f"mv-{ARM}"
 
 
 class Blood(unittest.TestCase):
@@ -68,7 +71,15 @@ int fsync(int fd) {
     return real(fd);
 }
 int linkat(int fd, const char *path, int dir, const char *name, int flags) {
-    if (fault("race")) {
+    if (fault("linkio") && flags==AT_EMPTY_PATH) { errno=EIO; return -1; }
+    if (!strncmp(getenv("INJECT"),"empty",5)) {
+        if (flags==AT_EMPTY_PATH) { errno=ENOENT; return -1; }
+        if (fd!=AT_FDCWD || strncmp(path,"/proc/self/fd/",14) || flags!=AT_SYMLINK_FOLLOW) {
+            errno=EINVAL; return -1;
+        }
+        if (fault("empty-deny")) { errno=ENOENT; return -1; }
+    }
+    if (fault("race") || fault("empty-race")) {
         int f=openat(dir,name,O_CREAT|O_EXCL|O_WRONLY,0600);
         if (f>=0) { write(f,"won",3); close(f); }
     }
@@ -106,6 +117,23 @@ int linkat(int fd, const char *path, int dir, const char *name, int flags) {
         flags = ["-j4"] if parallel else []
         p = subprocess.run([tool, *flags, self.src, dest], capture_output=True, timeout=15, env=env)
         self.assertEqual(p.returncode, 1 if fail else 0, (fault, p.stderr))
+
+    def test_unprivileged_link(self):
+        for tool in (CP, MV):
+            dst = self.other()
+            self.invoke(tool, dst, "empty")
+            self.assertEqual(dst.read_bytes(), self.data)
+            self.assertEqual(self.src.exists(), tool == CP)
+
+    def test_link_failures_preserve_source(self):
+        for fault in ("empty-deny", "empty-race", "linkio"):
+            dst = self.other()
+            self.invoke(MV, dst, fault, fail=True)
+            self.assertEqual(self.src.read_bytes(), self.data)
+            if fault == "empty-race":
+                self.assertEqual(dst.read_bytes(), b"won")
+            else:
+                self.assertFalse(dst.exists())
 
     def test_exact_copy_and_metadata(self):
         for size in (0, 1, MIB - 1, MIB, len(self.data)):

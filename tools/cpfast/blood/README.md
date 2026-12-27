@@ -32,7 +32,8 @@ The runtime determines available parallelism.
   errors checking metadata. New files belong to the receiving account.
   Ordinary permissions and mtime are set. Ownership, ACLs and sparse layout
   are outside copy scope.
-* Copies and copied moves require O_TMPFILE and linkat with AT_EMPTY_PATH.
+* Copies and copied moves require O_TMPFILE and linkat. If AT_EMPTY_PATH returns ENOENT,
+  retry through the still-open `/proc/self/fd` entry using AT_SYMLINK_FOLLOW.
   A filesystem or kernel without support can reject the operation. The
   anonymous stage cannot replace an existing name. Copied moves sync the file
   before publication and directory afterwards, check output close and
