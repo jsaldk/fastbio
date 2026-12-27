@@ -61,17 +61,56 @@ priv fn fasta(mode: str, data: [u8], c: Counts) -> std.bytes.Bytes {
 
 pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let mode = std.sys.Env.arg(0) ?? ""
-    let file = std.sys.Env.arg(1) ?? ""
-    let data = std.sys.Fs.read(file)?
-    if mode == "snap" { assert std.sys.Env.arg(2).is_none(); snap(data.view_of())?; return }
-    if mode == "kaiju" { assert std.sys.Env.arg(2).is_none(); kaiju(data.view_of())?; return }
-    assert mode == "windowmasker" || mode == "blastmask" || mode == "sga"
-    let extra = std.sys.Env.arg(2) ?? ""
-    assert std.sys.Env.arg(3).is_none()
-    assert (mode == "windowmasker") == (extra.len() > 0)
-    let hist = if extra.len() > 0 { std.sys.Fs.read(extra)? } else { std.Vec.new<u8>() }
+    let a = std.sys.Env.arg(1) ?? ""
+    let b = std.sys.Env.arg(2) ?? ""
+    let c = std.sys.Env.arg(3) ?? ""
+    let d = std.sys.Env.arg(4) ?? ""
+    let e = std.sys.Env.arg(5) ?? ""
+    let f = std.sys.Env.arg(6) ?? ""
+    let g = std.sys.Env.arg(7) ?? ""
+    let h = std.sys.Env.arg(8) ?? ""
+    let i = std.sys.Env.arg(9) ?? ""
+    let j = std.sys.Env.arg(10) ?? ""
+    let k = std.sys.Env.arg(11) ?? ""
+    assert std.sys.Env.arg(12).is_none()
+    if mode == "snap" {
+        assert a == "index" && c == "." && d == "-t" && e == "1" && f == "--simd" && g == "scalar" && std.sys.Env.arg(8).is_none()
+        let data = std.sys.Fs.read(b)?
+        snap(data.view_of())?
+        return
+    }
+    if mode == "kaiju" {
+        if a == "kaijup" {
+            assert b == "-a" && c == "mem" && d == "-f" && f == "-i" && h == "-z" && i == "1" && j == "-o"
+            let data = std.sys.Fs.read(g)?
+            let db = std.sys.Fs.read(e)?
+            std.sys.Fs.write_atomic(k, proteins(data.view_of(), db.view_of()))?
+            return
+        }
+        assert a == "mkbwt" && b == "-n" && c == "1" && d == "-a" && e == "DNA" && f == "-o" && g == "index" && std.sys.Env.arg(9).is_none()
+        let data = std.sys.Fs.read(h)?
+        kaiju(data.view_of())?
+        return
+    }
+    if mode == "sga" {
+        assert a == "preprocess" && std.sys.Env.arg(3).is_none()
+        let data = std.sys.Fs.read(b)?
+        std.sys.Stdio.write_out(fasta(mode, data.view_of(), counts(b"")))?
+        return
+    }
+    assert (mode == "windowmasker" && a == "-ustat") || (mode == "blastmask" && a == "--program" && b == "dustmasker")
+    assert c == "-in" && std.sys.Env.arg(9).is_none()
+    let data = std.sys.Fs.read(d)?
+    let hist = if mode == "windowmasker" { std.sys.Fs.read(b)? } else { std.Vec.new<u8>() }
+    assert mode != "windowmasker" || hist.len() > 0
     let out = fasta(mode, data.view_of(), counts(hist.view_of()))
-    std.sys.Stdio.write_out(out)?
+    if e == "-out" {
+        assert g == "-t" && h == "1"
+        std.sys.Fs.write_atomic(f, out)?
+    } else {
+        assert e == "-t" && f == "1" && std.sys.Env.arg(7).is_none()
+        std.sys.Stdio.write_out(out)?
+    }
 }
 
 test "repeat and empty records" {

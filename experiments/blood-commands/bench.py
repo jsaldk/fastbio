@@ -56,7 +56,7 @@ def compare(tool, commands, cwd, files=()):
           hashes=list(map(digest, ref)), sizes=list(map(len, ref)), paired_ns=samples)), flush=True)
 
 
-def benchmark(tool, source):
+def benchmark(tool, source, reference=None):
     stock = Path(os.environ["STOCK"]).resolve()
     blood = Path(os.environ["BLOOD_BIN"]).resolve()
     port = Path(os.environ["BACKPORT"]).resolve()
@@ -65,14 +65,22 @@ def benchmark(tool, source):
     print("input", digest(source.read_bytes()), "binaries", *(digest(p.read_bytes()) for p in (stock,blood,port)))
     with tempfile.TemporaryDirectory() as tmp:
         cwd = Path(tmp)
-        extra = []
         files = []
         if tool == "blastmask":
             args = ["--program", "dustmasker", "-in", source, "-t", "1"]
         elif tool == "windowmasker":
             run([stock, "-mk_counts", "-in", source, "-out", "hist", "-sformat", "ascii", "-t", "1"], cwd)
-            extra = ["hist"]
             args = ["-ustat", "hist", "-in", source, "-t", "1"]
+        elif tool == "kaijup":
+            if reference is None:
+                raise ValueError("kaijup requires a reference FASTA")
+            print("reference", digest(reference.read_bytes()))
+            run([stock, "mkbwt", "-n", "1", "-a", "ACDEFGHIKLMNPQRSTVWY",
+                 "-o", "db", reference], cwd)
+            run([stock, "mkfmi", "db"], cwd)
+            print("db.fmi", digest((cwd / "db.fmi").read_bytes()))
+            args = ["kaijup", "-a", "mem", "-f", "db.fmi", "-i", source, "-z", "1", "-o", "out.txt"]
+            files = ["out.txt"]
         elif tool == "snap":
             args = ["index", source, ".", "-t", "1", "--simd", "scalar"]
             files = ["snap_fast.idx"]
@@ -83,11 +91,30 @@ def benchmark(tool, source):
             args = ["preprocess", source]
         else:
             raise ValueError(tool)
-        commands = {"stock": [stock,*args], "blood": [blood,tool,source,*extra],
-                    "backport": [port,tool,source,*extra]}
-        compare(tool,commands,cwd,files)
+        if tool in {"windowmasker", "blastmask"}:
+            args[-2:-2] = ["-out", "out.txt"]
+            files = ["out.txt"]
+        mode = "kaiju" if tool == "kaijup" else tool
+        commands = {"stock": [stock, *args], "blood": [blood, mode, *args],
+                    "backport": [port, mode, *args]}
+        compare(tool, commands, cwd, files)
 
 
 if __name__ == "__main__":
     os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
-    benchmark(sys.argv[1], Path(sys.argv[2]).resolve() if len(sys.argv)>2 else DNA)
+    tool, *paths = sys.argv[1:]
+    if paths:
+        benchmark(tool, *(Path(p).resolve() for p in paths))
+    elif tool == "kaijup":
+        sample = ROOT / "tools/clustalo-fast/tests/data/hemo100.fa"
+        rows = sample.read_bytes().split(b">")[1:]
+        assert len(rows) == 100
+        print("hemo100", digest(sample.read_bytes()))
+        with tempfile.TemporaryDirectory() as tmp:
+            ref, query = (Path(tmp) / s for s in ["ref.fa", "query.fa"])
+            for part, file in [(rows[:50], ref), (rows[50:], query)]:
+                file.write_bytes(b"".join(b">" + r for r in part))
+            benchmark(tool, query, ref)
+            benchmark(tool, sample, sample)
+    else:
+        benchmark(tool, DNA)

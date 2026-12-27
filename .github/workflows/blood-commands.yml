@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tool: [snap, kaiju]
+        tool: [blastmask, windowmasker, sga, snap, kaiju]
     env:
       BLOOD_TOOLCHAIN: local
       BLOOD_CLANG: clang-18
@@ -23,6 +23,7 @@ jobs:
           sparse-checkout: |
             tools/${{ matrix.tool }}-fast
             tools/cdhit-fast/tests/data
+            tools/clustalo-fast/tests/data
             experiments/blood-commands
       - name: Verify and install the pinned toolchain in runner scratch
         run: |
@@ -50,4 +51,9 @@ jobs:
           cd experiments/blood-commands
           (cd native && blood test && blood build --release -o "$BLOOD_BIN")
           rustc --edition 2021 -O backport.rs -o "$BACKPORT"
+          if [[ "$tool" == kaiju ]]; then
+            rustfmt --edition 2021 backport.rs
+            for src in *.rs; do sed "s/^/FMT-$src /" "$src"; done
+            python3 bench.py kaijup
+          fi
           python3 bench.py "$tool"

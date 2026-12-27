@@ -1,3 +1,4 @@
+mod protein;
 mod indexes;
 use std::{io::{self,Write},fs,env};
 
@@ -136,15 +137,23 @@ fn window(seq:&[u8], c:&Counts,out:&mut Vec<u8>){
 fn main(){
     let args:Vec<_>=env::args().collect();
     let mode=args[1].as_str();
-    if mode=="snap" || mode=="kaiju" {
-        assert_eq!(args.len(),3);
-        let data=fs::read(&args[2]).unwrap();
-        return if mode=="snap" {indexes::snap(&data)}else{indexes::kaiju(&data)};
-    }
-    assert!(matches!(mode,"blastmask"|"windowmasker"|"sga"));
-    assert_eq!(args.len(),if mode=="windowmasker"{4}else{3});
-    let data=fs::read(&args[2]).unwrap();
-    let c=if mode=="windowmasker"{counts(&fs::read_to_string(&args[3]).unwrap())}else{Counts::default()};
+    let tail: Vec<&str> = args[2..].iter().map(String::as_str).collect();
+    let (source, outpath, histogram) = match (mode, tail.as_slice()) {
+        ("snap", ["index",src,".","-t","1","--simd","scalar"]) => return indexes::snap(&fs::read(src).unwrap()),
+        ("kaiju", ["mkbwt","-n","1","-a","DNA","-o","index",src]) => return indexes::kaiju(&fs::read(src).unwrap()),
+        ("kaiju", ["kaijup","-a","mem","-f",db,"-i",src,"-z","1","-o",dest]) => {
+            let out=protein::proteins(&fs::read(src).unwrap(),&fs::read(db).unwrap());
+            return fs::write(dest,out).unwrap();
+        },
+        ("sga", ["preprocess",src]) => (src,None,None),
+        ("blastmask", ["--program","dustmasker","-in",src,"-t","1"]) => (src,None,None),
+        ("blastmask", ["--program","dustmasker","-in",src,"-out",file,"-t","1"]) => (src,Some(file),None),
+        ("windowmasker", ["-ustat",hist,"-in",src,"-t","1"]) => (src,None,Some(hist)),
+        ("windowmasker", ["-ustat",hist,"-in",src,"-out",file,"-t","1"]) => (src,Some(file),Some(hist)),
+        _ => panic!("unsupported command"),
+    };
+    let data=fs::read(source).unwrap();
+    let c=histogram.map(|path|{let h=fs::read_to_string(path).unwrap();assert!(!h.is_empty());counts(&h)}).unwrap_or_default();
     let mut out=Vec::new();
     let mut header=None;
     let mut seq=Vec::new();
@@ -169,5 +178,5 @@ fn main(){
         }
     }
     if let Some(h)=header {emit(h,&seq)}
-    io::stdout().write_all(&out).unwrap();
+    if let Some(file)=outpath {fs::write(file,out).unwrap()} else {io::stdout().write_all(&out).unwrap()}
 }
