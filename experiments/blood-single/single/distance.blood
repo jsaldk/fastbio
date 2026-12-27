@@ -131,6 +131,7 @@ pub fn distance(refs: [u8], read: [u8], k: u64) -> u64 {
 pub fn cigar(refs: [u8], read: [u8], d: u64, mut out: std.bytes.Bytes) -> Trace {
     if refs.len() >= read.len()+14 {
         let hd = hamming(refs[14..],read)
+        if hd > d { hd = d+1 }
         if hd <= 1 || hd == d {
             out.push_u64(read.len())
             out.push_byte('M')

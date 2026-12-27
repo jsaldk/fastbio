@@ -40,10 +40,9 @@ priv fn align(idx: Index, data: [u8], seq: [u8], qual: [u8], mut s: Scratch, mut
     for item in s.rank {
         let key = item & 0xFFFFFFFFFFFFu64
         let pos = key >> 1
-        let near = false
-        for other in s.taken {
-            if (other & 1) == (key & 1) && other <= key+6 && key <= other+6 { near = true; break }
-        }
+        let near = for other in s.taken {
+            if (other & 1) == (key & 1) && other <= key+6 && key <= other+6 { break true }
+        } else { false }
         if near { continue }
         if best <= 2 && item >> 48 == 65534 { break }
         s.taken.push(key)

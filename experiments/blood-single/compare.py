@@ -23,6 +23,7 @@ def digest(data):
 def build(work):
     package = work / "single"
     shutil.copytree(HERE / "single", package)
+    sp.run(["blood", "lint"], cwd=package, check=True)
     sp.run(["blood", "test"], cwd=package, check=True)
     sp.run(["blood", "build", "--release", "-o", work / "blood"], cwd=package, check=True)
     crate = work / "original"
@@ -39,7 +40,7 @@ def build(work):
         shutil.copy2(work / "target/release/snap-fast", work / v)
 
 
-def trial(work, reads, name):
+def trial(work, reads, name, repeat=3):
     (work / "in.fq").write_bytes(reads)
     output = work / "out.sam"
     cmd = "snap-fast single idx in.fq -o out.sam -t 1 --simd scalar"
@@ -65,14 +66,20 @@ def trial(work, reads, name):
         for label, x, y in zip(("sam", "stdout", "stderr"), expected[2:] + expected[:2],
                                result[2:] + result[:2], strict=True):
             if x != y:
-                mismatch = [(i, a[:110], b[:110]) for i, (a, b) in enumerate(
+                mismatch = [(i, a.split(b"\t")[:6] + [a.split(b"\t")[-1]], b.split(b"\t")[:6] + [b.split(b"\t")[-1]]) for i, (a, b) in enumerate(
                     itertools.zip_longest(x.splitlines(), y.splitlines(), fillvalue=b"")) if a != b]
                 raise ValueError(f"{name} {v} {label}: {len(mismatch)} differences {mismatch[:3]!r}")
         return ns
 
     for v in PROGRAMS:
         check(v)
-    trials = [{v: check(v) for v in order} for _ in range(3)
+    if not repeat:
+        reverse = sum(r[1] == b"16" for r in mapped)
+        if not reverse:
+            raise ValueError("orientation check did not exercise reverse output")
+        print(f"Untimed {name}: {reverse} reverse rows verified")
+        return
+    trials = [{v: check(v) for v in order} for _ in range(repeat)
               for order in itertools.permutations(PROGRAMS)]
     ms = {v: statistics.median(row[v] for row in trials) / 1e6 for v in PROGRAMS}
     info = dict(tool="snap-fast", case=name, command=cmd, reads=len(rows), mapped=len(mapped),
@@ -102,6 +109,13 @@ def main():
                cwd=work, check=True)
         trial(work, data, "complete")
         trial(work, holdout, "held-out records")
+        # A separate, untimed check for reversed SAM bases and quality order.
+        flip = bytes.maketrans(b"ACGT", b"TGCA")
+        alternate = holdout.splitlines()
+        for i in range(0, len(alternate), 4):
+            alternate[i + 1] = alternate[i + 1][::-1].translate(flip)
+            alternate[i + 3] = alternate[i + 3][::-1]
+        trial(work, b"\n".join(alternate) + b"\n", "orientation check", repeat=0)
 
 
 if __name__ == "__main__":

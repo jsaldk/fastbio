@@ -80,13 +80,12 @@ pub fn candidates(idx: Index, data: [u8], read: [u8], mut votes: Vec<u64>, mut r
         let off = i*(read.len()-20)/(n-1)
         let f = 0u64
         let r = 0u64
-        let ok = true
-        for j in 0u64..20u64 {
+        let ok = for j in 0u64..20u64 {
             let b = read[off+j].to_u64()
-            if b >= 4 { ok = false; break }
+            if b >= 4 { break false }
             f = (f << 2) | b
             r |= (3-b) << (j*2)
-        }
+        } else { true }
         if ok {
             lookup(idx,data,f,off,0,mut votes)
             lookup(idx,data,r,read.len()-off-20,1,mut votes)
