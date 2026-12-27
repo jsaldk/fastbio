@@ -28,3 +28,14 @@ make check
 The check needs an offline Rust toolchain, locked crate cache, the existing FastBio CPU build dependencies and Python 3. It builds separate reference executables using the original FastBio profile and scorer implementations with no assembly feature enabled. These are test programs only. The suite compares complete output bytes at thread counts up to 16, including cross-database, self, masked targets, vector tails, saturation, ties, multiple batches, a long query and output flushing. It rejects malformed FASTA. The Rust test programs are scoring references, not stock end-to-end speed baselines.
 
 Use one scheduler allocation and one process with local worker threads. For Slurm request one node, one task and the desired CPUs per task. For Grid Engine use a shared-memory PE confined to a single host. Pass the allocated CPU count to the command. No MPI or distributed sharding. Each worker uses a private profile and DP scratch. Up to 32 query rows share a byte per target per row, plus private input maps, record descriptors, output buffers and a top-hit array. Use the same input bytes, settings and CPU affinity for both runs. Compare with cmp before reporting timing, and preserve stderr, checksums and the scheduler receipt.
+
+## Paired timing after the checks pass
+
+Use Python 3.9+ on Linux. Set EXCLUDE_HOST to the reserved hostname fragment and exclude that host in the scheduler. Use fresh output directories. Provide a small typical-length query set first. Run long queries and extra structure sets separately.
+
+```bash
+python3 -B bench.py aa query.fa target.fa aa-results --threads 1 4 16
+python3 -B bench.py ss query.3di.fa target.3di.fa ss-results --threads 1 4 16
+```
+
+The test programs and the assembly binaries run sequentially with matching CPU affinity. For each thread count, both binaries warm up once and then alternate order for four measured pairs by default. Each invocation includes FASTA parsing, scoring, ranking and output. Every output, including each warm-up, must match the initial nonempty single-thread reference byte for byte. Any difference stops the comparison and keeps both files. The summary contains median elapsed seconds and paired ratios for this prefilter workload only. Report a win only with at least 75% of paired runs faster and a median ratio above one in both orders. The JSONL records contain Linux wait4 peak RSS in KiB. Null means unavailable. The test binary uses the FastBio CPU scoring library and a separate parser and sorter, so its timing is not a stock tool or full workflow result.
