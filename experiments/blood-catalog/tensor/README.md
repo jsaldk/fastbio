@@ -35,7 +35,7 @@ reduction order, followed by a byte comparison of the entire command.
 
 The CPU workflow assembles the host, links [a driver test double](abi.c)
 to exercise argument passing, error handling and I/O, and separately
-assembles PTX with CUDA 12.6 for sm_80 and sm_90. Disassembly must contain
-`HMMA` on both targets. The test double only copies a sentinel. It is
+assembles PTX with CUDA 12.6 for sm_80, sm_89 and sm_90. Disassembly must contain
+`HMMA` on all three targets. The test double only copies a sentinel. It is
 excluded from the actual executable and does not execute GPU arithmetic.
 This tile is an isolated example, outside the count of published tools.

@@ -88,7 +88,7 @@ __constant__ uint8_t c_rel_bucket[257];
     return shared
 
 
-for arch in ("sm_80", "sm_90"):
+for arch in ("sm_80", "sm_89", "sm_90"):
     asm = compile_source(source, arch, "qk")
     for symbol in ("test_64_0", "test_64_1", "test_128_0", "test_128_1"):
         if symbol not in asm:

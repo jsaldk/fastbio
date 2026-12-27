@@ -17,7 +17,7 @@ The [standalone tile](../README.md) is a separate device smoke test.
 Use one approved non-Puma Slurm GPU allocation, matching local CLI builds,
 staged model files, a representative real FASTA, nvcc, cuBLASLt,
 nvidia-smi and Python 3.11+. Set SM to the actual numeric architecture,
-such as 80 for A100 or 90 for H100. Use absolute paths and an empty
+such as 80 for A100, 89 for L4 or 90 for H100. Use absolute paths and an empty
 private result directory. Use a private local TMPDIR with enough space
 for the output tensors. No downloads or scheduler submission are performed
 by the runner.
@@ -73,5 +73,5 @@ Use `--pairs 12` to double the sample count.
   local paths and logs private.
 
 CI checks the harness and compiles the three attention variants with
-NVRTC on SM80 and SM90 for FP16 and BF16. GPU execution, profiling,
+NVRTC on SM80, SM89 and SM90 for FP16 and BF16. GPU execution, profiling,
 native library linking and real input parity require the allocated device.

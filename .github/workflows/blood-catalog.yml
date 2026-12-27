@@ -45,7 +45,7 @@ jobs:
           echo "7a9bf2c5bc3471a541b2605e55e69b812d9b1b36c802e31c5bc3d0599447265b  $d/compilers.tar.gz" | sha256sum -c -
           tar -xzf "$d/compilers.tar.gz" -C "$d"
           "$d/bin/ptxas" --version
-          for arch in sm_80 sm_90; do
+          for arch in sm_80 sm_89 sm_90; do
             "$d/bin/ptxas" -v -arch="$arch" tile.ptx -o "$d/$arch.cubin"
             "$d/bin/nvdisasm" "$d/$arch.cubin" > "$d/$arch.sass"
             grep -F 'HMMA.' "$d/$arch.sass"
