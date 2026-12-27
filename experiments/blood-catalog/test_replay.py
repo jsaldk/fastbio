@@ -24,10 +24,22 @@ class Replay(unittest.TestCase):
         self.assertFalse((self.fixture / "b").exists())
 
     def test_catalog(self):
-        self.assertEqual(len(catalog()), 127)
-        self.assertEqual({r["tool"] for r in catalog() if r["group"] == "Utility"},
-                         {"fastgz", "fastmanifest", "fastbio-audit"})
-        self.assertEqual(sum(r["devices"] == "CPU,GPU" for r in catalog()), 89)
+        rows = catalog()
+        self.assertEqual(len(rows), 71)
+        self.assertEqual(sum(r["group"].startswith("Python") for r in rows), 10)
+        self.assertEqual(sum(r["devices"] == "CPU,GPU" for r in rows), 60)
+
+    def test_nonfeatured_never_runs(self):
+        for tool in ("bowtie2-fast", "fastgz", "fastmanifest", "fastbio-audit", "openmm-opt"):
+            with self.subTest(tool=tool), self.assertRaisesRegex(ValueError, "missing from catalog"):
+                run(tool, {}, [], self.fixture, 1)
+
+    def test_removed_from_featured_table(self):
+        repo = self.fixture.parent
+        (repo / "README.md").write_text(
+            '## Project\n## Speedups\n## Other\n<a href="tools/seqtk-fast/README.md">tool</a>')
+        with self.assertRaisesRegex(ValueError, "featured Speedups"):
+            catalog(repo)
 
     def test_failures(self):
         p = self.tools["blood"]

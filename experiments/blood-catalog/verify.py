@@ -16,28 +16,30 @@ import time
 HERE = Path(__file__).resolve().parent
 
 
-def catalog():
-    with (HERE / 'catalog.tsv').open() as f:
-        rows = list(csv.DictReader(f, delimiter='\t'))
-    names = {r["tool"] for r in rows}
-    if not rows or len(names) != len(rows):
-        raise ValueError("empty or duplicate catalog")
+def catalog(repo=None):
+    """Refuse drift from the featured table before executing any candidate."""
+    root = HERE.parents[1] if repo is None else repo
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    section = readme.partition("\n## Speedups\n")[2].partition("\n## ")[0]
+    featured = re.findall(r'href="tools/([a-z0-9-]+)/README\.md"', section)
+    with (HERE / "catalog.tsv").open(encoding="utf-8") as f:
+        rows = list(csv.DictReader(f, delimiter="\t"))
+    names = [r["tool"] for r in rows]
+    if not featured or len(set(names)) != len(names) or sorted(names) != sorted(featured):
+        raise ValueError("catalog must match the featured Speedups table")
+    for row in rows:
+        if row["source"] != f'tools/{row["tool"]}/README.md':
+            raise ValueError("unexpected tool source")
     return rows
 
 
 def audit(repo):
-    names = {r["tool"] for r in catalog()}
-    for row in catalog():
-        if not (repo / row["source"]).is_file():
-            raise ValueError("missing source " + row["tool"])
-    all_tools = (repo / "scripts/build_all.sh").read_text()
-    native = set(re.search(r'^ALL_TOOLS=\(([^)]*)\)', all_tools, re.M)[1].split())
-    python = {r["tool"] for r in catalog() if r["group"].startswith("Python")}
-    # ufasta is documented but outside build_all.sh on this revision.
-    other = {"ufasta-fast", "fastgz", "fastmanifest", "fastbio-audit", "openmm-opt"}
-    if names != native | python | other:
-        raise ValueError(sorted(names ^ (native | python | other)))
-    print(json.dumps(dict(total=len(names), in_build_all=len(native), python=len(python), separate=sorted(names-native-python))))
+    rows = catalog(repo)
+    native = {r["tool"] for r in rows if not r["group"].startswith("Python")}
+    listing = subprocess.check_output(["bash", "install.sh", "--list"], cwd=repo, text=True)
+    if set(listing.splitlines()) != native:
+        raise ValueError("featured native tools differ from the default installer list")
+    print(json.dumps(dict(featured=len(rows), native=len(native), python=len(rows)-len(native))))
 
 
 def fastq(path, n, seed):

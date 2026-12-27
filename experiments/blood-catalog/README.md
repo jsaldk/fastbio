@@ -1,13 +1,13 @@
-# Standalone Blood trials across the FastBio catalog
+# Standalone Blood trials for featured FastBio tools
 
-[All 127 entries](catalog.tsv) · [Three-way replay](replay.py) · [Conversion source](fastq/main.blood)
+[71 featured tools](catalog.tsv) · [Three-way replay](replay.py) · [Conversion source](fastq/main.blood)
 
-The two published tables at `262b2dc` contain 123 distinct tools. The build
-script lists 112. The tables also include ufasta and ten Python runners.
-89 tools list both CPU and GPU modes. Four additional entries cover
-fastgz, fastmanifest, fastbio-audit and the opt-in OpenMM consumer.
-The transfer tools in #62 stay separate. Each row points to the original tool
-documentation. A row is an inventory entry, not evidence that a port exists.
+Only the main [Speedups table](../../README.md#speedups) is in scope.
+It contains 61 native tools listed by `bash install.sh --list` and ten
+featured Python runners. The inventory includes only eligible tools.
+Replay checks the table before running a program. CI also verifies the
+native subset against the default installer listing. Each implementation
+still needs its own parity and performance evidence.
 
 ## What runs today
 
@@ -57,44 +57,3 @@ helper, a wrapper invoking stock, or a single passing mode does not
 qualify a whole application. Compare equivalent work and thread budgets
 and retain the original implementation until full-command parity and
 representative performance are verified.
-
-## Utility trials
-
-Two of the four additional entries have scoped command implementations here. Both accept
-immutable UTF-8 paths on Linux x86-64. Keep production binaries for all
-uncovered options, changing trees and other file types.
-
-* `manifest hash --threads 1 DIR` writes TSV on stdout, sorts bytewise,
-  skips symlinks, preserves escapes and rejects unreadable subdirectories.
-  Use an ordinary directory path without a final slash and modification
-  times representable as signed 64-bit Unix nanoseconds.
-* `audit --pattern WORD FILE` checks a single non-ELF asset, using one
-  printable ASCII token without whitespace, comma or pipe. The table,
-  first five samples and rejection status are checked. ELF files, folders,
-  default pattern sets, JSON and checksum-list validation are out of scope.
-  Do not substitute this mode for a release audit.
-
-The Blood implementations use standard-library SHA-256. The mapped Rust
-backport imports the repository's existing SHA-256 implementation. The
-verification script compares complete stdout, stderr and status with an
-independent Python oracle, then times 12 balanced rounds per workload on
-one CPU, including launch. It uses synthetic files only.
-
-```bash
-cd experiments/blood-catalog
-bash build-files.sh
-python3 -B verify_files.py --full
-```
-
-[Utility timings](files-results.json) · [GitHub runner log](https://github.com/jsaldk/fastbio/actions/runs/52139007094)
-
-On one allowed CPU, all three arms matched the oracle on 12 manifests and
-32 non-ELF asset checks. Blood won 12/12 pairs in each timed fixture.
-
-| Synthetic case | Blood vs stock | Rust port vs stock |
-|---|---:|---:|
-| 522 files, mostly 8 KiB | 2.318× | 0.916× |
-| 7.5 MB asset, one pattern | 2.416× | 0.959× |
-
-The SHA-256 implementations differ. These results include library effects,
-startup and warm filesystem cache. They apply to the two command modes only.
