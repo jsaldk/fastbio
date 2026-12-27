@@ -1,0 +1,95 @@
+namespace standalone
+
+priv struct Counts {
+    k: u64,
+    low: u64,
+    high: u64,
+    extend: u64,
+    trigger: u64,
+    scores: std.Vec<u64>,
+}
+
+priv fn number(data: [u8], base: u64) -> u64 {
+    let v = 0u64
+    for b in data {
+        let d = if b >= 'a' { b - 'a' + 10 } else { b - '0' }
+        assert d.to_u64() < base
+        v = v * base + d.to_u64()
+    }
+    v
+}
+
+priv fn counts(data: [u8]) -> Counts {
+    let c = Counts { k: 0, low: 0, high: 0, extend: 0, trigger: 0, scores: std.Vec.new<u64>() }
+    let p = 0u64
+    while p < data.len() {
+        let e = std.bytes.find_byte(data, p, data.len(), '\n')
+        let line = data[p..e]
+        p = e + 1
+        if line.len() == 0 || line[0] == '#' { continue }
+        if c.k == 0 {
+            c.k = number(line, 10)
+            assert c.k > 0 && c.k <= 12
+            c.scores = std.Vec.filled(1u64 << (2 * c.k), 0u64)
+            continue
+        }
+        let sp = std.bytes.find_byte(line, 0, line.len(), ' ')
+        let key = line[0..sp]
+        let v = number(line[sp+1..], 10)
+        if key == b">t_low" { c.low = v }
+        else if key == b">t_high" { c.high = v }
+        else if key == b">t_extend" { c.extend = v }
+        else if key == b">t_threshold" { c.trigger = v }
+        else {
+            let code = number(key, 16)
+            let rc = 0u64
+            for i in 0u64..c.k { rc = rc * 4 + (3 ^ ((code >> (2*i)) & 3)) }
+            c.scores[code] = v
+            c.scores[rc] = v
+        }
+    }
+    if data.len() > 0 { assert c.k > 0 && c.high > 0 }
+    c
+}
+
+priv fn window(seq: [u8], c: Counts, mut out: std.bytes.Bytes) {
+    let mask = (1u64 << (2*c.k)) - 1
+    let clean = 0u64
+    let code = 0u64
+    let sum = 0u64
+    let ring: [u64; 5] = [0u64; 5]
+    let end = 0u64
+    let lo = 0u64
+    let hi = 0u64
+    let active = false
+    for pos in 0u64..seq.len() {
+        let b = base_id(seq[pos])
+        if b == 4 {
+            clean = 0
+            sum = 0
+            continue
+        }
+        clean += 1
+        code = ((code << 2) | b.to_u64()) & mask
+        if clean < c.k { continue }
+        let v = c.scores[code]
+        if v < c.low { v = (c.low + 1) / 2 }
+        else if v > c.high { v = c.high }
+        if clean >= c.k + 5 { sum -= ring[pos % 5] }
+        sum += v
+        ring[pos % 5] = v
+        if clean < c.k + 4 || sum < c.extend * 5 { continue }
+        let start = pos - (c.k + 3)
+        if active && start > end + 1 {
+            interval(mut out, lo, hi)
+            active = false
+        }
+        end = pos
+        if sum >= c.trigger * 5 {
+            if !active { lo = start }
+            hi = pos
+            active = true
+        }
+    }
+    if active { interval(mut out, lo, hi) }
+}
