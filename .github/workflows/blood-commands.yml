@@ -23,6 +23,7 @@ jobs:
           sparse-checkout: |
             tools/${{ matrix.tool }}-fast
             tools/cdhit-fast/tests/data
+            tools/mafft-fast/crates/mafft-core/tests/fixtures
             tools/clustalo-fast/tests/data
             experiments/blood-commands
       - name: Verify and install the pinned toolchain in runner scratch
@@ -52,8 +53,8 @@ jobs:
           (cd native && blood test && blood build --release -o "$BLOOD_BIN")
           rustc --edition 2021 -O backport.rs -o "$BACKPORT"
           if [[ "$tool" == kaiju ]]; then
-            rustfmt --edition 2021 backport.rs
-            for src in *.rs; do sed "s/^/FMT-$src /" "$src"; done
             python3 bench.py kaijup
           fi
           python3 bench.py "$tool"
+          python3 bench.py "$tool" ../../tools/mafft-fast/crates/mafft-core/tests/fixtures/iupac_16s_9.fa
+          if [[ "$tool" == blastmask ]]; then python3 verify.py; fi

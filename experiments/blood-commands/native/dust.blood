@@ -16,6 +16,8 @@ priv fn segment(seq: [u8], off: u64, mut out: std.bytes.Bytes) {
     let numer: [u64; 64] = [0u64; 64]
     let denom: [u64; 64] = [0u64; 64]
     let tri: [u64; 64] = [0u64; 64]
+    let previous: [u64; 256] = [0u64; 256]
+    let latest = 0u64
     let left = 0u64
     let pairs = 0u64
     let lo = 0u64
@@ -46,7 +48,16 @@ priv fn segment(seq: [u8], off: u64, mut out: std.bytes.Bytes) {
         tri[t & 63] = x
         pairs += count[x]
         count[x] += 1
-        if pairs < 9 || count[x] == 1 { continue }
+        // A qualifying suffix must contain a triplet at least five times.
+        // If every count is <=4 then pairs <= 1.5*length <= 2*(length-1)
+        // for length >=4, and shorter suffixes cannot pass either.
+        let k0 = x*4
+        if previous[k0] > latest { latest = previous[k0] }
+        previous[k0] = previous[k0+1]
+        previous[k0+1] = previous[k0+2]
+        previous[k0+2] = previous[k0+3]
+        previous[k0+3] = t+1
+        if count[x] == 1 || latest <= left || pairs <= 2*(t+1-latest) { continue }
         let bins: [u64; 64] = [0u64; 64]
         let top = 2u64
         let div = 1u64

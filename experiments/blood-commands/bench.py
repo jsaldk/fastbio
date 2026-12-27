@@ -28,7 +28,9 @@ def run(argv, cwd):
     return dt, (result.stdout, result.stderr)
 
 
-def compare(tool, commands, cwd, files=()):
+def compare(tool, commands, cwd, files, evidence):
+    initial = set(cwd.iterdir())
+    expected = initial | {cwd / name for name in files}
     ref = None
     samples = []
     orders = list(itertools.permutations(commands))
@@ -38,6 +40,8 @@ def compare(tool, commands, cwd, files=()):
             for f in files:
                 (cwd / f).unlink(missing_ok=True)
             row[variant], data = run(commands[variant], cwd)
+            if set(cwd.iterdir()) != expected:
+                raise ValueError(f"{variant} changed the expected file set")
             data += tuple((cwd / f).read_bytes() for f in files)
             if ref is None:
                 if not data[0] and not any(data[2:]):
@@ -52,17 +56,23 @@ def compare(tool, commands, cwd, files=()):
     samples = samples[1:]
     speeds = {k: round(statistics.median(r["stock"] / r[k] for r in samples), 5) for k in commands}
     times = {k: round(statistics.median(r[k] for r in samples) / 1e6, 5) for k in commands}
-    print("RESULT " + json.dumps(dict(tool=tool, median_ms=times, speed=speeds,
-          hashes=list(map(digest, ref)), sizes=list(map(len, ref)), paired_ns=samples)), flush=True)
+    record = dict(tool=tool, median_ms=times, speed=speeds, **evidence,
+                  exit_code=0, outputs=["stdout", "stderr", *files],
+                  hashes=list(map(digest, ref)), sizes=list(map(len, ref)), paired_ns=samples)
+    if tool == "kaijup":
+        record["hits"] = sum(line.startswith(b"C\t") for line in ref[2].splitlines())
+        record["queries"] = len(ref[2].splitlines())
+    print("RESULT " + json.dumps(record), flush=True)
 
 
 def benchmark(tool, source, reference=None):
     stock = Path(os.environ["STOCK"]).resolve()
     blood = Path(os.environ["BLOOD_BIN"]).resolve()
     port = Path(os.environ["BACKPORT"]).resolve()
-    if len({digest(p.read_bytes()) for p in (stock, blood, port)}) != 3:
+    hashes = [digest(p.read_bytes()) for p in (stock, blood, port)]
+    if len(set(hashes)) != 3:
         raise ValueError("expected three distinct binaries")
-    print("input", digest(source.read_bytes()), "binaries", *(digest(p.read_bytes()) for p in (stock,blood,port)))
+    evidence = dict(input_sha256=digest(source.read_bytes()), binaries=hashes)
     with tempfile.TemporaryDirectory() as tmp:
         cwd = Path(tmp)
         files = []
@@ -70,15 +80,16 @@ def benchmark(tool, source, reference=None):
             args = ["--program", "dustmasker", "-in", source, "-t", "1"]
         elif tool == "windowmasker":
             run([stock, "-mk_counts", "-in", source, "-out", "hist", "-sformat", "ascii", "-t", "1"], cwd)
+            evidence["histogram_sha256"] = digest((cwd / "hist").read_bytes())
             args = ["-ustat", "hist", "-in", source, "-t", "1"]
         elif tool == "kaijup":
             if reference is None:
                 raise ValueError("kaijup requires a reference FASTA")
-            print("reference", digest(reference.read_bytes()))
+            evidence["reference_sha256"] = digest(reference.read_bytes())
             run([stock, "mkbwt", "-n", "1", "-a", "ACDEFGHIKLMNPQRSTVWY",
                  "-o", "db", reference], cwd)
             run([stock, "mkfmi", "db"], cwd)
-            print("db.fmi", digest((cwd / "db.fmi").read_bytes()))
+            evidence["database_sha256"] = digest((cwd / "db.fmi").read_bytes())
             args = ["kaijup", "-a", "mem", "-f", "db.fmi", "-i", source, "-z", "1", "-o", "out.txt"]
             files = ["out.txt"]
         elif tool == "snap":
@@ -97,7 +108,7 @@ def benchmark(tool, source, reference=None):
         mode = "kaiju" if tool == "kaijup" else tool
         commands = {"stock": [stock, *args], "blood": [blood, mode, *args],
                     "backport": [port, mode, *args]}
-        compare(tool, commands, cwd, files)
+        compare(tool, commands, cwd, files, evidence)
 
 
 if __name__ == "__main__":
