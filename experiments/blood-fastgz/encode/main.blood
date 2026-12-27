@@ -51,6 +51,46 @@ priv fn header(mut out: [u8], level: u8, bg: bool) -> u64 {
     18
 }
 
+priv fn member(src: [u8], level: u8, bg: bool, native: bool, handle: u64,
+    mut out: [u8], mut tmp: Vec<u8>, mut scratch: std.compress.deflate.CompressScratch)
+    needs { Sys, std.sys.Stdio } fails { Bad, std.sys.IoError } {
+    let n = src.len()
+    let h = header(mut out, level, bg)
+    let size = if native {
+        tmp.truncate(0)
+        let len = std.compress.deflate.deflate_level_with_scratch_into(src[0..n], level, mut scratch, mut tmp)
+        if len > out.len() - h - 8 { fail Bad {} }
+        let i: u64 = 0
+        while i < len {
+            out[h + i] = tmp[i]
+            i += 1
+        }
+        len
+    } else {
+        Sys.encode(handle, src[0..n], mut out[h..])
+    }
+    let end = h + size
+    if size == 0 || end + 8 > out.len() {
+        std.sys.Stdio.eprintln("invalid DEFLATE payload length $size for $n bytes")
+        fail Bad {}
+    }
+    // Match fastgz's midpoint split before publishing an oversized member.
+    if bg && end + 8 > 65536 {
+        if n < 2 { fail Bad {} }
+        let mid = n / 2
+        member(src[0..mid], level, bg, native, handle, mut out, mut tmp, mut scratch)?
+        member(src[mid..], level, bg, native, handle, mut out, mut tmp, mut scratch)?
+        return
+    }
+    if bg {
+        out[16] = ((end + 7) & 255).to_u8()
+        out[17] = ((end + 7) >> 8).to_u8()
+    }
+    put(mut out[end..], std.hash.crc32(src[0..n]))
+    put(mut out[end + 4..], n.to_u32())
+    std.sys.Stdio.write_out(out[0..end + 8])?
+}
+
 priv fn stream(fd: i32, level: u8, bg: bool, block: u64, native: bool)
     needs { Sys, std.sys.Stdio } fails { Bad, std.os.Errno, std.sys.IoError } {
     let handle: u64 = if native { 0 } else { Sys.alloc(level.to_u32()) }
@@ -72,32 +112,7 @@ priv fn stream(fd: i32, level: u8, bg: bool, block: u64, native: bool)
             break
         }
         any = true
-        let h = header(mut out, level, bg)
-        let size = if native {
-            tmp.truncate(0)
-            let len = std.compress.deflate.deflate_level_with_scratch_into(src[0..n], level, mut scratch, mut tmp)
-            if len > out.len() - h - 8 { fail Bad {} }
-            let i: u64 = 0
-            while i < len {
-                out[h + i] = tmp[i]
-                i += 1
-            }
-            len
-        } else {
-            Sys.encode(handle, src[0..n], mut out[h..])
-        }
-        let end = h + size
-        if size == 0 || end + 8 > out.len() || (bg && end + 8 > 65536) {
-            std.sys.Stdio.eprintln("invalid DEFLATE payload length $size for $n bytes")
-            fail Bad {}
-        }
-        if bg {
-            out[16] = ((end + 7) & 255).to_u8()
-            out[17] = ((end + 7) >> 8).to_u8()
-        }
-        put(mut out[end..], std.hash.crc32(src[0..n]))
-        put(mut out[end + 4..], n.to_u32())
-        std.sys.Stdio.write_out(out[0..end + 8])?
+        member(src[0..n], level, bg, native, handle, mut out, mut tmp, mut scratch)?
     }
 }
 
