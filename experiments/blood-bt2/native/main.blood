@@ -1,0 +1,306 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace btbuild
+
+struct Reference {
+    seq: Vec<u8>
+    names: std.bytes.Bytes
+    lengths: std.bytes.Bytes
+    starts: std.bytes.Bytes
+    records: std.bytes.Bytes
+}
+
+priv fn space(c: u8) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 12 || c == 13
+}
+
+priv fn parse(src: [u8]) -> Reference {
+    let seq = Vec.new<u8>()
+    let names = std.bytes.Bytes.new()
+    let lengths = std.bytes.Bytes.new()
+    let starts = std.bytes.Bytes.new()
+    let records = std.bytes.Bytes.new()
+    let pos = 0u64
+    while pos < src.len() {
+        let end = std.bytes.find_byte(src, pos, src.len(), '\n')
+        let start = pos
+        pos = end + 1
+        if start == end || (end == start + 1 && src[start] == 13) { continue }
+        assert src[start] == '>'
+        let left = start + 1
+        let right = end
+        while left < right && space(src[left]) { left += 1 }
+        while right > left && space(src[right - 1]) { right -= 1 }
+        assert std.bytes.is_ascii(src[left..right])
+        names.push_bytes(src[left..right])
+        names.push_byte('\n')
+        let contig = lengths.len() / 4
+        let length = 0u64
+        let run = 0u64
+        let gap = 0u64
+        let first = 1u8
+        while pos < src.len() {
+            if src[pos] == '>' && src[pos - 1] == '\n' { break }
+            let c = src[pos]
+            pos += 1
+            if space(c) { continue }
+            let code = match c {
+                'a' | 'A' => 0u8,
+                'c' | 'C' => 1u8,
+                'g' | 'G' => 2u8,
+                't' | 'T' => 3u8,
+                _ => 4u8,
+            }
+            if code < 4 {
+                if run == 0 {
+                    starts.push_u32_le(seq.len().to_u32())
+                    starts.push_u32_le(contig.to_u32())
+                    starts.push_u32_le(length.to_u32())
+                }
+                seq.push(code)
+                run += 1
+            } else {
+                if run > 0 {
+                    records.push_u32_le(gap.to_u32())
+                    records.push_u32_le(run.to_u32())
+                    records.push_byte(first)
+                    gap = 0
+                    run = 0
+                    first = 0
+                }
+                gap += 1
+            }
+            length += 1
+        }
+        records.push_u32_le(gap.to_u32())
+        records.push_u32_le(run.to_u32())
+        records.push_byte(first)
+        lengths.push_u32_le(length.to_u32())
+    }
+    assert seq.len() > 0 && seq.len() < 4294967279
+    Reference { seq: move seq, names: move names, lengths: move lengths,
+                starts: move starts, records: move records }
+}
+
+// Sort cyclic shifts by doubling, with a unique highest terminal symbol.
+// Once prefixes are distinct the order is identical to suffix order.
+priv fn suffixes(text: [u8]) -> Vec<u64> {
+    let n = text.len() + 1
+    let size = if n < 5 { 5u64 } else { n }
+    let count = Vec.filled(size, 0u64)
+    let rank = Vec.filled(n, 4u64)
+    for i in 0u64..text.len() { rank[i] = text[i].to_u64() }
+    for i in 0u64..n { count[rank[i]] += 1 }
+    for i in 1u64..5 { count[i] += count[i - 1] }
+    let sa = Vec.filled(n, 0u64)
+    for p in 0u64..n {
+        let v = rank[p]
+        count[v] -= 1
+        sa[count[v]] = p
+    }
+    let width = 1u64
+    let next = Vec.filled(n, 0u64)
+    let classes = 5u64
+    while width < n {
+        for j in 0u64..classes { count[j] = 0 }
+        for i in 0u64..n {
+            let p = if sa[i] >= width { sa[i] - width } else { sa[i] + n - width }
+            next[i] = p
+            count[rank[p]] += 1
+        }
+        for i in 1u64..classes { count[i] += count[i - 1] }
+        let i = n
+        while i > 0 {
+            i -= 1
+            let p = next[i]
+            let v = rank[p]
+            count[v] -= 1
+            sa[count[v]] = p
+        }
+        classes = 1
+        next[sa[0]] = 0
+        for j in 1u64..n {
+            let a = sa[j - 1]
+            let b = sa[j]
+            let aa = if a + width >= n { a + width - n } else { a + width }
+            let bb = if b + width >= n { b + width - n } else { b + width }
+            if rank[a] != rank[b] || rank[aa] != rank[bb] { classes += 1 }
+            next[b] = classes - 1
+        }
+        if classes == n { break }
+        for j in 0u64..n { rank[j] = next[j] }
+        width *= 2
+    }
+    sa
+}
+
+priv fn key(text: [u8], start: u64, k: u64) -> u64 {
+    let code = 0u64
+    for i in start..start+k { code = code * 4 + text[i].to_u64() }
+    code
+}
+
+priv fn repeat_word(mut out: std.bytes.Bytes, value: u64, count: u64) {
+    let word = value | (value << 32)
+    for i in 0u64..count/2 { out.push_u64_le(word) }
+    if (count & 1) != 0 { out.push_u32_le(value.to_u32()) }
+}
+
+// Short suffixes occupy special intervals encoded by a complemented pointer.
+priv fn table(mut out: std.bytes.Bytes, text: [u8], sa: [u64], k: u64) {
+    let size = 1u64 << (2 * k)
+    let extra = Vec.filled(2 * k, 0u32)
+    let gaps = 0u64
+    let cursor = 0u64
+    let row = 0u64
+    while row < sa.len() {
+        if sa[row] + k <= text.len() {
+            let code = key(text, sa[row], k)
+            if code >= cursor {
+                repeat_word(mut out, row, code + 1 - cursor)
+                cursor = code + 1
+            }
+            row += 1
+        } else {
+            let lo = row
+            while row < sa.len() && sa[row] + k > text.len() { row += 1 }
+            let code = if row < sa.len() { key(text, sa[row], k) } else { size }
+            assert code >= cursor
+            repeat_word(mut out, lo, code - cursor)
+            out.push_u32_le(std.u32.MAX - gaps.to_u32())
+            extra[gaps * 2] = lo.to_u32()
+            extra[gaps * 2 + 1] = row.to_u32()
+            gaps += 1
+            cursor = code + 1
+        }
+    }
+    repeat_word(mut out, sa.len(), size + 1 - cursor)
+    for v in extra { out.push_u32_le(v) }
+}
+
+priv fn build(r: Reference, prefix: str, reverse: bool, k: u64, rate: u64)
+        needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = r.seq.view_of()
+    let sa = suffixes(text)
+    let samples = std.bytes.Bytes.new()
+    samples.push_u32_le(1)
+    let mask = (1u64 << rate) - 1
+    let out = std.bytes.Bytes.with_capacity((4u64 << (2 * k)) + text.len() + 65536)
+    out.push_u32_le(1)
+    out.push_u32_le(text.len().to_u32())
+    out.push_u32_le(6)
+    out.push_u32_le(2)
+    out.push_u32_le(rate.to_u32())
+    out.push_u32_le(k.to_u32())
+    out.push_u32_le(if reverse { std.u32.MAX - 4 } else { std.u32.MAX })
+    out.push_u32_le((r.lengths.len() / 4).to_u32())
+    out.push_bytes(r.lengths)
+    out.push_u32_le((r.starts.len() / 12).to_u32())
+    out.push_bytes(r.starts)
+    let count: [u32; 4] = [0u32; 4]
+    let zero = 0u64
+    let row = 0u64
+    while row < sa.len() {
+        let a = count[0]
+        let c = count[1]
+        let g = count[2]
+        let t = count[3]
+        for j in 0u64..48 {
+            let byte = 0u8
+            for lane in 0u64..4 {
+                if row < sa.len() {
+                    let p = sa[row]
+                    if (row & mask) == 0 { samples.push_u32_le(p.to_u32()) }
+                    if p == 0 { zero = row }
+                    else {
+                        let code = text[p - 1]
+                        count[code.to_u64()] += 1
+                        byte |= code << (lane * 2).to_u8()
+                    }
+                    row += 1
+                }
+            }
+            out.push_byte(byte)
+        }
+        out.push_u32_le(a)
+        out.push_u32_le(c)
+        out.push_u32_le(g)
+        out.push_u32_le(t)
+    }
+    out.push_u32_le(zero.to_u32())
+    let total = 0u32
+    out.push_u32_le(total)
+    for i in 0u64..4 { total += count[i]; out.push_u32_le(total) }
+    table(mut out, text, sa.view_of(), k)
+    out.push_bytes(r.names)
+    out.push_byte(0)
+    std.sys.Fs.write_atomic("$prefix.1.bt2", out)?
+    std.sys.Fs.write_atomic("$prefix.2.bt2", samples)?
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    assert (std.sys.Env.arg(0) ?? "") == "build"
+    let pos = 1u64
+    let k = 10u64
+    let rate = 4u64
+    let quiet = false
+    loop {
+        let arg = std.sys.Env.arg(pos) ?? ""
+        if arg == "-q" || arg == "--quiet" { quiet = true }
+        else if arg == "--threads" || arg == "-p" {
+            pos += 1
+            assert (std.sys.Env.arg(pos) ?? "") == "1"
+        } else if arg == "-t" || arg == "--ftabchars" {
+            pos += 1
+            k = std.text.parse_u64(std.sys.Env.arg(pos) ?? "")?
+        } else if arg == "-o" || arg == "--offrate" {
+            pos += 1
+            rate = std.text.parse_u64(std.sys.Env.arg(pos) ?? "")?
+        } else { break }
+        pos += 1
+    }
+    assert k > 0 && k <= 12 && rate <= 31
+    let path = std.sys.Env.arg(pos) ?? ""
+    let prefix = std.sys.Env.arg(pos + 1) ?? ""
+    assert path.len() > 0 && prefix.len() > 0 && std.sys.Env.arg(pos + 2).is_none()
+    let data = std.sys.Fs.read(path)?
+    let r = parse(data.view_of())
+    let records = std.bytes.Bytes.new()
+    records.push_u32_le(1)
+    records.push_u32_le((r.records.len() / 9).to_u32())
+    records.push_bytes(r.records)
+    let packed = std.bytes.Bytes.new()
+    let at = 0u64
+    while at < r.seq.len() {
+        let byte = 0u8
+        for lane in 0u64..4 {
+            if at < r.seq.len() {
+                byte |= r.seq[at] << (lane * 2).to_u8()
+                at += 1
+            }
+        }
+        packed.push_byte(byte)
+    }
+    std.sys.Fs.write_atomic("$prefix.3.bt2", records)?
+    std.sys.Fs.write_atomic("$prefix.4.bt2", packed)?
+    build(r, prefix, false, k, rate)?
+    r.seq.reverse()
+    build(r, "$prefix.rev", true, k, rate)?
+    if !quiet {
+        let n = r.lengths.len() / 4
+        let size = r.seq.len()
+        std.sys.Stdio.eprintln("Built Bowtie 2 index '$prefix' ($n contigs, $size non-N bases)")
+    }
+}
+
+test "terminal sorts last even on a repetitive suffix" {
+    let text: [u8; 4] = [3u8; 4]
+    let sa = suffixes(text)
+    for i in 0u64..5 { assert sa[i] == i }
+}
+
+test "split and empty records" {
+    let r = parse(b">A\nNATNGNN\n>B\n")
+    assert r.lengths.len() == 8
+    assert r.seq.len() == 3 && r.starts.len() == 24 && r.records.len() == 36
+}

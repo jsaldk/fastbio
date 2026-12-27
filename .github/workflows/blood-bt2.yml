@@ -1,0 +1,38 @@
+name: Check standalone index parity
+on:
+  push:
+    branches: [verify/blood-bt2]
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      BLOOD_TOOLCHAIN: local
+      BLOOD_CLANG: clang-18
+      BLOOD_CPU: x86-64-v3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            tools/bowtie2-fast
+            tools/cdhit-fast/tests/data
+            experiments/blood-bt2
+      - name: Verify and install the pinned toolchain in runner scratch
+        run: |
+          cd "$RUNNER_TEMP"
+          clang-18 --version
+          f=blood-0.0.24-linux-x86_64.tar.gz
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.24/$f" -o "$f"
+          echo "e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94  $f" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v0.0.24/tools/install/install.sh" -o install.sh
+          echo '274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3  install.sh' | sha256sum -c -
+          sh install.sh --version 0.0.24 --archive "$PWD/$f" --checksums "$PWD/SHA256SUMS" --root "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood/bin" >> "$GITHUB_PATH"
+      - name: Compare stock, Blood and Rust backport
+        run: |
+          cargo fetch --manifest-path tools/bowtie2-fast/Cargo.toml --locked
+          python3 experiments/blood-bt2/compare.py --output "$RUNNER_TEMP/receipt.json"
