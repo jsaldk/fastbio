@@ -57,3 +57,13 @@ Both workflows perform a separate one-thread stock check followed by a warm-up a
 Read each summary.json and results.jsonl. Every raw m8 file and command log is retained. The strict gate compares bytes against the fixed multithreaded stock warm-up and each round's stock output. A separate serial comparison diagnoses stock order instability. Duplicate-aware sorted 12-field rows diagnose order changes, missing pairs, changes and extras. Neither row equality nor serial equality overrides a byte failure. An exact match on one dataset says nothing about untested datasets.
 
 Exit 0 means every arm passed the byte gate. Exit 3 preserves the measurements and reports a parity failure after both workflows. Missing or malformed outputs, empty stock reference, allocation errors and failed processes abort. A failed arm has no qualified speedup. Run the tests from this directory with python3 -B -m unittest discover -v.
+
+## Diagnose changes in query order
+
+The native parallel writer can emit the same rows in different orders. To isolate that effect, run the following check separately on the same host after a replay. Set EXE to the official binary or either upstream rebuild, WORKFLOW and QUERY to the corresponding workflow and evaluation FASTA, and SERIAL to that workflow's one-thread stock hits.m8 under the -1 directory. Use an unused absolute directory for CHECK.
+
+```bash
+bash "$d/check-order.sh" "$EXE" "$WORKFLOW" "$QUERY" "$TARGET" 16 "$SERIAL" "$CHECK"
+```
+
+This repeats the threaded search and retains raw.m8. It copies the complete alignment database in query key order with createsubdb, then runs convertalis with one thread. The exporter only reads this run's own results. The check compares all raw and exported rows including duplicates before comparing ordered.m8 byte for byte with the untouched serial file. No results are repaired or discarded. A successful export only establishes equality for this additional output path. It leaves the benchmark verdict unchanged and earns no speedup. Allow scratch space for the retained intermediate database and external sorting during the check.
