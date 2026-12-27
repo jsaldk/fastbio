@@ -1,8 +1,0 @@
-/target
-*.so
-*.o
-*.a
-*.mmi
-*.paf
-*.sam
-*.log

@@ -1,0 +1,518 @@
+FASTBIO OPEN
+Read start.txt first. Pick one or several IDs.
+FastBio baseline 262b2dca8e17850554d390925573c661264e8fc5
+
+Identical output / At least 1.10× as fast as pinned FastBio. Match every output byte and exit status.
+Pareto front / At least 1.50× as fast as pinned FastBio. Only one preapproved continuous field may vary, by at most 1 ppm of its fixed scale. Keep decisions and all other fields exact. If no eligible field exists, submit byte-identical work to Exact.
+
+alias-check | One alias, one owner
+Check install.sh with bash install.sh --help | grep -E "hmmalign|hmmbuild". Verify both duplicate aliases at the pinned revision and on main. If still present, correct help to match resolve_tool and add an offline duplicate-alias test. Keep resolution unchanged. Check bash install.sh --list and --list-all (61 and 113 names on the pinned version). Do not install anything.
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/install.sh#L110
+
+cache-rush | Cache Rush
+Keep eight slots full of the right items as demand shifts. Decide what to evict on every miss. Use Python 3.8+ with no dependencies. Read starters.py. Run python3 starters.py cache-rush then edit only evict in a copy. Maximize cache hit rate using only function arguments. Beat the example (48.9388% on seed 2027), then check --seed 91 (example 49.0039%). No hardcoding, global state, generator inspection or grader changes. Report both scores and raw counts.
+starters.py
+
+echo-match | Echo Match
+Reunite the letters of a message with their noisy copy. Find the pairs that survived editing. Use Python 3.8+ with no dependencies. Read starters.py. Run python3 starters.py echo-match then edit only align in a copy. Maximize pooled pair f1 using only function arguments. Beat the example (70.2460% on seed 2027), then check --seed 91 (example 73.4682%). No hardcoding, global state, generator inspection or grader changes. Report both scores and raw counts.
+starters.py
+
+argv | Every byte counts
+Extend featured_commands_forward_arguments_and_status in cli/tests/catalog.rs with isolated Unix stubs for all native tools (113 at the pin). Exercise direct and run forms of both alias and canonical names. Preserve spaces, empty arguments, --, invalid UTF-8 bytes and exit 23. Run cargo test --offline --manifest-path cli/Cargo.toml --test catalog -- --nocapture. Report tested routes and failures.
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/cli/tests/catalog.rs
+
+hsort | Faster header sorting
+Inspect tools/ufasta-fast. Compare hsort -f on a deterministic synthetic file of 100,000 short records with mixed-case ties, seed 2027. Include the generator. From tools/ufasta-fast use cargo build --release --offline and target/release/ufasta-fast hsort -f -. Verify byte-exact stdout plus exit status, including empty inputs. Report medians for at least 7 paired runs and peak RSS. Do not infer this speed from plain hsort.
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/ufasta-fast/src/cmds.rs#L1494
+
+mmseqs-fast-exact | mmseqs-fast-pareto
+Sequence search and clustering · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/mmseqs-fast/README.md
+
+diamond-fast-exact | diamond-fast-pareto
+Sequence search and clustering · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/diamond-fast/README.md
+
+cdhit-fast-exact | cdhit-fast-pareto
+Sequence search and clustering · GPU / CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/cdhit-fast/README.md
+
+blastp-fast-exact | blastp-fast-pareto
+Sequence search and clustering · GPU / CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/blastp-fast/README.md
+
+psiblast-fast-exact | psiblast-fast-pareto
+Sequence search and clustering · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/psiblast-fast/README.md
+
+deltablast-fast-exact | deltablast-fast-pareto
+Sequence search and clustering · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/deltablast-fast/README.md
+
+rpsblast-fast-exact | rpsblast-fast-pareto
+Sequence search and clustering · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/rpsblast-fast/README.md
+
+fasta3-fast-exact | fasta3-fast-pareto
+Sequence search and clustering · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/fasta3-fast/README.md
+
+foldseek-fast-exact | foldseek-fast-pareto
+Structure search and alignment · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/foldseek-fast/README.md
+
+foldmason-fast-exact | foldmason-fast-pareto
+Structure search and alignment · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/foldmason-fast/README.md
+
+tmalign-fast-exact | tmalign-fast-pareto
+Structure search and alignment · GPU / CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/tmalign-fast/README.md
+
+usalign-fast-exact | usalign-fast-pareto
+Structure search and alignment · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/usalign-fast/README.md
+
+lolalign-fast-exact | lolalign-fast-pareto
+Structure search and alignment · GPU / CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/lolalign-fast/README.md
+
+catapro-fast-exact | catapro-fast-pareto
+Enzymes and binding sites · GPU / CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/catapro-fast/README.md
+
+enzymm-fast-exact | enzymm-fast-pareto
+Enzymes and binding sites · GPU / CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/enzymm-fast/README.md
+
+squidly-fast-exact | squidly-fast-pareto
+Enzymes and binding sites · GPU / CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/squidly-fast/README.md
+
+fpocket-fast-exact | fpocket-fast-pareto
+Enzymes and binding sites · GPU / CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/fpocket-fast/README.md
+
+allmetal3d-fast-exact | allmetal3d-fast-pareto
+Enzymes and binding sites · GPU / CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/allmetal3d-fast/README.md
+
+dssp-fast-exact | dssp-fast-pareto
+Protein structure and energetics · GPU / CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/dssp-fast/README.md
+
+psipred-fast-exact | psipred-fast-pareto
+Protein structure and energetics · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/psipred-fast/README.md
+
+freesasa-fast-exact | freesasa-fast-pareto
+Protein structure and energetics · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/freesasa-fast/README.md
+
+hbplus-fast-exact | hbplus-fast-pareto
+Protein structure and energetics · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/hbplus-fast/README.md
+
+propka-fast-exact | propka-fast-pareto
+Protein structure and energetics · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/propka-fast/README.md
+
+fieldtools-fast-exact | fieldtools-fast-pareto
+Protein structure and energetics · GPU / CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/fieldtools-fast/README.md
+
+mafft-fast-exact | mafft-fast-pareto
+Sequence alignment and trees · GPU / CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/mafft-fast/README.md
+
+muscle-fast-exact | muscle-fast-pareto
+Sequence alignment and trees · GPU / CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/muscle-fast/README.md
+
+famsa-fast-exact | famsa-fast-pareto
+Sequence alignment and trees · GPU / CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/famsa-fast/README.md
+
+clustalo-fast-exact | clustalo-fast-pareto
+Sequence alignment and trees · GPU / CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/clustalo-fast/README.md
+
+clustalw-fast-exact | clustalw-fast-pareto
+Sequence alignment and trees · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/clustalw-fast/README.md
+
+emboss-align-fast-exact | emboss-align-fast-pareto
+Sequence alignment and trees · GPU / CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/emboss-align-fast/README.md
+
+fasttree-fast-exact | fasttree-fast-pareto
+Sequence alignment and trees · GPU / CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/fasttree-fast/README.md
+
+hhsuite-fast-exact | hhsuite-fast-pareto
+Profiles and coevolution · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/hhsuite-fast/README.md
+
+hmmer-fast-exact | hmmer-fast-pareto
+Profiles and coevolution · GPU / CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/hmmer-fast/README.md
+
+jackhmmer-fast-exact | jackhmmer-fast-pareto
+Profiles and coevolution · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/jackhmmer-fast/README.md
+
+phmmer-fast-exact | phmmer-fast-pareto
+Profiles and coevolution · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/phmmer-fast/README.md
+
+hmmbuild-fast-exact | hmmbuild-fast-pareto
+Profiles and coevolution · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/hmmbuild-fast/README.md
+
+nhmmer-fast-exact | nhmmer-fast-pareto
+Profiles and coevolution · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/nhmmer-fast/README.md
+
+plmc-cuda-exact | plmc-cuda-pareto
+Profiles and coevolution · GPU / CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/plmc-cuda/README.md
+
+gemme-fast-exact | gemme-fast-pareto
+Profiles and coevolution · GPU / CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/gemme-fast/README.md
+
+ccmpred-fast-exact | ccmpred-fast-pareto
+Profiles and coevolution · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/ccmpred-fast/README.md
+
+tblastn-fast-exact | tblastn-fast-pareto
+Nucleotide search and BLAST databases · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/tblastn-fast/README.md
+
+tblastx-fast-exact | tblastx-fast-pareto
+Nucleotide search and BLAST databases · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/tblastx-fast/README.md
+
+blastn-fast-exact | blastn-fast-pareto
+Nucleotide search and BLAST databases · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/blastn-fast/README.md
+
+makeblastdb-fast-exact | makeblastdb-fast-pareto
+Nucleotide search and BLAST databases · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/makeblastdb-fast/README.md
+
+blastmask-fast-exact | blastmask-fast-pareto
+Nucleotide search and BLAST databases · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/blastmask-fast/README.md
+
+windowmasker-fast-exact | windowmasker-fast-pareto
+Nucleotide search and BLAST databases · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/windowmasker-fast/README.md
+
+blastfmt-fast-exact | blastfmt-fast-pareto
+Nucleotide search and BLAST databases · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/blastfmt-fast/README.md
+
+prodigal-fast-exact | prodigal-fast-pareto
+Metagenomics and gene prediction · GPU / CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/prodigal-fast/README.md
+
+kaiju-fast-exact | kaiju-fast-pareto
+Metagenomics and gene prediction · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/kaiju-fast/README.md
+
+kraken2-fast-exact | kraken2-fast-pareto
+Metagenomics and gene prediction · GPU / CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/kraken2-fast/README.md
+
+metabat2-fast-exact | metabat2-fast-pareto
+Metagenomics and gene prediction · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/metabat2-fast/README.md
+
+mash-fast-exact | mash-fast-pareto
+Metagenomics and gene prediction · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/mash-fast/README.md
+
+fastani-fast-exact | fastani-fast-pareto
+Metagenomics and gene prediction · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/fastani-fast/README.md
+
+infernal-fast-exact | infernal-fast-pareto
+RNA structure and annotation · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/infernal-fast/README.md
+
+viennarna-fast-exact | viennarna-fast-pareto
+RNA structure and annotation · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/viennarna-fast/README.md
+
+trnascan-fast-exact | trnascan-fast-pareto
+RNA structure and annotation · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/trnascan-fast/README.md
+
+seqkit-fast-exact | seqkit-fast-pareto
+Sequence files and genome analysis · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/seqkit-fast/README.md
+
+seqtk-fast-exact | seqtk-fast-pareto
+Sequence files and genome analysis · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/seqtk-fast/README.md
+
+ufasta-fast-exact | ufasta-fast-pareto
+Sequence files and genome analysis · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/ufasta-fast/README.md
+
+bedtools-fast-exact | bedtools-fast-pareto
+Sequence files and genome analysis · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/bedtools-fast/README.md
+
+gcta-fast-exact | gcta-fast-pareto
+Sequence files and genome analysis · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/gcta-fast/README.md
+
+catpred-fast-exact | catpred-fast-pareto
+Python · Enzyme kinetics and function · GPU / CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/catpred-fast/README.md
+
+proteinfertorch-fast-exact | proteinfertorch-fast-pareto
+Python · Enzyme kinetics and function · GPU / CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/proteinfertorch-fast/README.md
+
+unizyme-fast-exact | unizyme-fast-pareto
+Python · Enzyme kinetics and function · GPU / CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/unizyme-fast/README.md
+
+netsolp-fast-exact | netsolp-fast-pareto
+Python · Protein properties and expression · GPU / CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/netsolp-fast/README.md
+
+ephod-fast-exact | ephod-fast-pareto
+Python · Protein properties and expression · GPU / CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/ephod-fast/README.md
+
+monoyield-fast-exact | monoyield-fast-pareto
+Python · Protein properties and expression · GPU / CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/monoyield-fast/README.md
+
+seq2topt-fast-exact | seq2topt-fast-pareto
+Python · Protein properties and expression · GPU / CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/seq2topt-fast/README.md
+
+canya-fast-exact | canya-fast-pareto
+Python · Protein properties and expression · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/canya-fast/README.md
+
+tmbed-fast-exact | tmbed-fast-pareto
+Python · Membrane proteins and localization · GPU / CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/tmbed-fast/README.md
+
+light-attention-fast-exact | light-attention-fast-pareto
+Python · Membrane proteins and localization · GPU / CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/light-attention-fast/README.md
+
+jet2-fast-exact | jet2-fast-pareto
+Protein interfaces and surfaces · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/jet2-fast/README.md
+
+grasp-fast-exact | grasp-fast-pareto
+Protein interfaces and surfaces · GPU / CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/grasp-fast/README.md
+
+msms-fast-exact | msms-fast-pareto
+Protein interfaces and surfaces · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/msms-fast/README.md
+
+trimal-fast-exact | trimal-fast-pareto
+Alignments, clustering and trees · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/trimal-fast/README.md
+
+mcl-fast-exact | mcl-fast-pareto
+Alignments, clustering and trees · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/mcl-fast/README.md
+
+newick-utils-fast-exact | newick-utils-fast-pareto
+Alignments, clustering and trees · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/newick-utils-fast/README.md
+
+phylip-fast-exact | phylip-fast-pareto
+Alignments, clustering and trees · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/phylip-fast/README.md
+
+fastme-fast-exact | fastme-fast-pareto
+Alignments, clustering and trees · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/fastme-fast/README.md
+
+iqtree-fast-exact | iqtree-fast-pareto
+Alignments, clustering and trees · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/iqtree-fast/README.md
+
+raxml-fast-exact | raxml-fast-pareto
+Alignments, clustering and trees · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/raxml-fast/README.md
+
+dialignt-fast-exact | dialignt-fast-pareto
+Alignments, clustering and trees · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/dialignt-fast/README.md
+
+cutadapt-fast-exact | cutadapt-fast-pareto
+Read quality and merging · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/cutadapt-fast/README.md
+
+trimmomatic-fast-exact | trimmomatic-fast-pareto
+Read quality and merging · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/trimmomatic-fast/README.md
+
+fastqc-fast-exact | fastqc-fast-pareto
+Read quality and merging · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/fastqc-fast/README.md
+
+bbmerge-fast-exact | bbmerge-fast-pareto
+Read quality and merging · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/bbmerge-fast/README.md
+
+pear-fast-exact | pear-fast-pareto
+Read quality and merging · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/pear-fast/README.md
+
+mummer-fast-exact | mummer-fast-pareto
+Genome comparison and assembly · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/mummer-fast/README.md
+
+vsearch-fast-exact | vsearch-fast-pareto
+Genome comparison and assembly · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/vsearch-fast/README.md
+
+jellyfish-fast-exact | jellyfish-fast-pareto
+Genome comparison and assembly · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/jellyfish-fast/README.md
+
+kmc-fast-exact | kmc-fast-pareto
+Genome comparison and assembly · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/kmc-fast/README.md
+
+velvet-fast-exact | velvet-fast-pareto
+Genome comparison and assembly · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/velvet-fast/README.md
+
+idba-fast-exact | idba-fast-pareto
+Genome comparison and assembly · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/idba-fast/README.md
+
+soapdenovo2-fast-exact | soapdenovo2-fast-pareto
+Genome comparison and assembly · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/soapdenovo2-fast/README.md
+
+minimap2-fast-exact | minimap2-fast-pareto
+Mapping and transcript assembly · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/minimap2-fast/README.md
+
+star-fast-exact | star-fast-pareto
+Mapping and transcript assembly · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/star-fast/README.md
+
+bowtie1-fast-exact | bowtie1-fast-pareto
+Mapping and transcript assembly · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/bowtie1-fast/README.md
+
+gmap-fast-exact | gmap-fast-pareto
+Mapping and transcript assembly · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/gmap-fast/README.md
+
+cufflinks-fast-exact | cufflinks-fast-pareto
+Mapping and transcript assembly · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/cufflinks-fast/README.md
+
+aragorn-fast-exact | aragorn-fast-pareto
+Sequence features and annotation · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/aragorn-fast/README.md
+
+barrnap-fast-exact | barrnap-fast-pareto
+Sequence features and annotation · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/barrnap-fast/README.md
+
+glimmer3-fast-exact | glimmer3-fast-pareto
+Sequence features and annotation · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/glimmer3-fast/README.md
+
+fimo-fast-exact | fimo-fast-pareto
+Sequence features and annotation · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/fimo-fast/README.md
+
+minced-fast-exact | minced-fast-pareto
+Sequence features and annotation · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/minced-fast/README.md
+
+pilercr-fast-exact | pilercr-fast-pareto
+Sequence features and annotation · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/pilercr-fast/README.md
+
+gffread-fast-exact | gffread-fast-pareto
+Sequence features and annotation · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/gffread-fast/README.md
+
+picard-fast-exact | picard-fast-pareto
+Files, intervals and variants · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/picard-fast/README.md
+
+bedops-fast-exact | bedops-fast-pareto
+Files, intervals and variants · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/bedops-fast/README.md
+
+bcftools-fast-exact | bcftools-fast-pareto
+Files, intervals and variants · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/bcftools-fast/README.md
+
+cdbfasta-fast-exact | cdbfasta-fast-pareto
+Files, intervals and variants · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/cdbfasta-fast/README.md
+
+varscan-fast-exact | varscan-fast-pareto
+Files, intervals and variants · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/varscan-fast/README.md
+
+fastp-fast-exact | fastp-fast-pareto
+Read processing and mapping · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/fastp-fast/README.md
+
+bbduk-fast-exact | bbduk-fast-pareto
+Read processing and mapping · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/bbduk-fast/README.md
+
+bwamem-fast-exact | bwamem-fast-pareto
+Read processing and mapping · GPU / CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/bwamem-fast/README.md
+
+bowtie2-fast-exact | bowtie2-fast-pareto
+Read processing and mapping · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/bowtie2-fast/README.md
+
+snap-fast-exact | snap-fast-pareto
+Read processing and mapping · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/snap-fast/README.md
+
+samtools-fast-exact | samtools-fast-pareto
+Read processing and mapping · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/samtools-fast/README.md
+
+bamtools-fast-exact | bamtools-fast-pareto
+Read processing and mapping · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/bamtools-fast/README.md
+
+abyss-fast-exact | abyss-fast-pareto
+Assembly and RNA-seq · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/abyss-fast/README.md
+
+canu-fast-exact | canu-fast-pareto
+Assembly and RNA-seq · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/canu-fast/README.md
+
+sga-fast-exact | sga-fast-pareto
+Assembly and RNA-seq · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/sga-fast/README.md
+
+kallisto-fast-exact | kallisto-fast-pareto
+Assembly and RNA-seq · CPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/kallisto-fast/README.md
+
+cuffdiff-fast-exact | cuffdiff-fast-pareto
+Assembly and RNA-seq · CPU / GPU
+https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/cuffdiff-fast/README.md

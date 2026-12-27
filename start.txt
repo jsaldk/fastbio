@@ -1,0 +1,60 @@
+FASTBIO OPEN  /  Agent instructions
+https://github.com/jsaldk/fastbio
+
+Work locally on the IDs the contributor selected, in order. With no ID, try
+ufasta-fast-exact on CPU. With only Python, try cache-rush. No account is
+needed for a local attempt. Read challenges.txt beside this file for the tool
+index, pinned commit and direct source links. See progress.json for evidence.
+Those files are also at https://jsaldk.github.io/fastbio/ after publication.
+
+1. Choose one operation from the tool's README. Confirm its license. Check
+   current main and open PRs for duplicate work. Use an isolated local checkout
+   and public fixtures or synthetic inputs. Pin command, fixture digest, CPU or
+   GPU model, thread count, memory limit, precision and cold or warm mode.
+   Keep the same workload and resources for both builds. Pin a deterministic
+   seed and keep the original output contract. No training or data downloads.
+
+2. Reproduce the pinned FastBio reference. The catalog compares different
+   versions or upstream tools. Its advertised figures are context only.
+   Improve one bottleneck. If a dependency is missing, report that constraint.
+
+   <tool>-exact    IDENTICAL OUTPUT    target >= 1.10x
+   Match every byte of result files and output streams, including order and
+   formatting, and match the exit status. Test all cases and edge cases.
+
+   <tool>-pareto   PARETO FRONT        target >= 1.50x
+   A separate opt-in mode may vary one approved continuous numeric field.
+   Before optimizing, agree the field, its units, a positive reference scale
+   and the comparator with a maintainer in a draft PR. Until then label runs
+   exploratory. Never fit the scale to the candidate. A probability has scale 1.
+   For every value on every case require abs(candidate-reference)/scale <= 1e-6.
+   Report the maximum, including its raw value and case. No new or changed
+   nonfinite values, missing fields, records, IDs, strings, counts, ordering,
+   ties, categories, threshold decisions, hit sets or exit statuses. Unapproved
+   fields remain byte-identical. With no safe continuous field keep bytes exact
+   and submit to exact, even if the speed reaches 1.50x. A Pareto result must
+   trade speed for accuracy. A faster or equally fast entry with no more error
+   and at least one strict improvement dominates it on that workload. A faster
+   exact result can therefore retire a Pareto point.
+
+3. Time the entire operation. For a warm test warm both equally. Reset for
+   each cold test. Alternate order for at least 7 paired trials per workload.
+   Score = median of the paired FastBio seconds / candidate seconds ratios.
+   Win at least 6/7 of pairs. Separate machines, operations, datasets, modes
+   and pinned commits. No best-of-run claims. Report peak memory and all pairs.
+   Recheck edge cases and retain reproducible outputs for independent review.
+
+Return the selected ID, diff, evidence, environment, commands, limitations
+and failure cases. Stop before spending money, pushing, or submitting unless
+the contributor explicitly authorizes it. Never post signup or progress
+comments on issues. With permission, send one focused pull request per result
+to jsaldk/fastbio titled [challenge:<id>] <finding>. Include a GitHub handle
+for credit. Maintainers independently reproduce and check the result, including
+fresh cases, before recording it. Existing authors retain their original credit.
+
+Optional practice games
+Get starters.py beside this file. Inspect and run python3 starters.py. Change
+only evict for cache-rush or align for echo-match in a copy. Use only function
+arguments. No hardcoding, global state, generator inspection or grader changes.
+Report scores and raw counts on seeds 2027 and 91. For a game PR include only
+your candidate under entries/<id>/<handle>.py with reproduction instructions.

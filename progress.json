@@ -1,0 +1,3769 @@
+{
+  "date": "2026-12-27",
+  "revision": "262b2dca8e17850554d390925573c661264e8fc5",
+  "repo": "https://github.com/jsaldk/fastbio",
+  "pin": "262b2dca8e17850554d390925573c661264e8fc5",
+  "items": [
+    {
+      "id": "alias-check",
+      "kind": "task",
+      "title": "One alias, one owner",
+      "track": "Command line",
+      "device": "Bash",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/install.sh#L110",
+      "metric": "Conflicting aliases",
+      "current": "2",
+      "target": "0",
+      "summary": "Two shortcuts point to different tools in the installer help. Give each a single owner.",
+      "note": "The two disputed aliases are hmmbuild and hmmalign. The installer resolves both to hmmbuild-fast.",
+      "brief": "Check install.sh with bash install.sh --help | grep -E \"hmmalign|hmmbuild\". Verify both duplicate aliases at the pinned revision and on main. If still present, correct help to match resolve_tool and add an offline duplicate-alias test. Keep resolution unchanged. Check bash install.sh --list and --list-all (61 and 113 names on the pinned version). Do not install anything."
+    },
+    {
+      "id": "cache-rush",
+      "title": "Cache Rush",
+      "kind": "practice",
+      "track": "CPU practice",
+      "device": "Python 3",
+      "summary": "Keep eight slots full of the right items as demand shifts. Decide what to evict on every miss.",
+      "metric": "Cache hit rate",
+      "base": "46.2174%",
+      "current": "48.9388%",
+      "baseName": "FIFO",
+      "example": "Least recently used",
+      "raw": [
+        "7099/15360 hits",
+        "7517/15360 hits"
+      ],
+      "check": "46.2630% → 49.0039%",
+      "fn": "evict",
+      "brief": "Keep eight slots full of the right items as demand shifts. Decide what to evict on every miss. Use Python 3.8+ with no dependencies. Read starters.py. Run python3 starters.py cache-rush then edit only evict in a copy. Maximize cache hit rate using only function arguments. Beat the example (48.9388% on seed 2027), then check --seed 91 (example 49.0039%). No hardcoding, global state, generator inspection or grader changes. Report both scores and raw counts."
+    },
+    {
+      "id": "echo-match",
+      "title": "Echo Match",
+      "kind": "practice",
+      "track": "CPU practice",
+      "device": "Python 3",
+      "summary": "Reunite the letters of a message with their noisy copy. Find the pairs that survived editing.",
+      "metric": "Pooled pair F1",
+      "base": "29.8154%",
+      "current": "70.2460%",
+      "baseName": "Diagonal match",
+      "example": "Matching blocks",
+      "raw": [
+        "1058 correct, 1758 predicted, 5339 true",
+        "3513 correct, 4663 predicted, 5339 true"
+      ],
+      "check": "30.5951% → 73.4682%",
+      "fn": "align",
+      "brief": "Reunite the letters of a message with their noisy copy. Find the pairs that survived editing. Use Python 3.8+ with no dependencies. Read starters.py. Run python3 starters.py echo-match then edit only align in a copy. Maximize pooled pair f1 using only function arguments. Beat the example (70.2460% on seed 2027), then check --seed 91 (example 73.4682%). No hardcoding, global state, generator inspection or grader changes. Report both scores and raw counts."
+    },
+    {
+      "id": "argv",
+      "kind": "task",
+      "title": "Every byte counts",
+      "track": "Command line",
+      "device": "Rust · Unix",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/cli/tests/catalog.rs",
+      "metric": "Launcher paths",
+      "current": "122",
+      "target": "452",
+      "note": "Source coverage at the pinned revision. 61 tools × 2 routes today. Aim for 113 native tools × 4 routes. These counts describe the tests, not fresh passes.",
+      "summary": "Check all four ways of starting each native tool. Even an empty argument must survive.",
+      "brief": "Extend featured_commands_forward_arguments_and_status in cli/tests/catalog.rs with isolated Unix stubs for all native tools (113 at the pin). Exercise direct and run forms of both alias and canonical names. Preserve spaces, empty arguments, --, invalid UTF-8 bytes and exit 23. Run cargo test --offline --manifest-path cli/Cargo.toml --test catalog -- --nocapture. Report tested routes and failures."
+    },
+    {
+      "id": "hsort",
+      "kind": "task",
+      "title": "Faster header sorting",
+      "track": "File handling",
+      "device": "Rust · CPU",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/ufasta-fast/src/cmds.rs#L1494",
+      "metric": "Matched speedup",
+      "current": "Unmeasured",
+      "target": "≥1.10×",
+      "note": "The published hsort numbers do not establish an hsort -f baseline. Measure both builds locally.",
+      "summary": "Speed up case-insensitive sorting without changing the order of tied headers.",
+      "brief": "Inspect tools/ufasta-fast. Compare hsort -f on a deterministic synthetic file of 100,000 short records with mixed-case ties, seed 2027. Include the generator. From tools/ufasta-fast use cargo build --release --offline and target/release/ufasta-fast hsort -f -. Verify byte-exact stdout plus exit status, including empty inputs. Report medians for at least 7 paired runs and peak RSS. Do not infer this speed from plain hsort."
+    },
+    {
+      "id": "mmseqs-fast",
+      "title": "mmseqs-fast",
+      "track": "Sequence search and clustering",
+      "path": "tools/mmseqs-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "2.9–9.8×",
+          "note": "9.4–9.8× linclust · 3.9× linsearch · 1.37× easy-cluster (pref2 1.93×) vs v0.2",
+          "time": "7.31s → 0.75s (344k linclust) · 3.08s → 2.25s (easy-cluster)",
+          "memory": "618M → 407M (−34% v0.2, 0 VRAM)",
+          "parity": "32/32 CPU + 8/8 GPU · 31/31 tests · bit-exact"
+        },
+        {
+          "device": "GPU",
+          "speed": "5.9–20.9×",
+          "note": "20.9× search pref1 (L4/L40; 11.8× A5000) · 5.9–6.4× linclust · 3.1–3.9× cluster",
+          "time": "15.4s → 0.74s (L4 pref1) · 15.4s → 2.62s (linclust)",
+          "memory": "1.56G VRAM (--gpu 1 CUDA 13/12 dlopen)",
+          "parity": "CPU=CU13=CU12 exact · ARI=1.0"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/mmseqs-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "mmseqs-fast-exact",
+        "pareto": "mmseqs-fast-pareto"
+      }
+    },
+    {
+      "id": "diamond-fast",
+      "title": "diamond-fast",
+      "track": "Sequence search and clustering",
+      "path": "tools/diamond-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "1.7–4.0×",
+          "note": "1.58× --sensitive (2.69× v0.1, seed 3.09×) · 1.55× default (16t, v0.2.0) · v0.3.0: 1.36× --sens (8t) · 1.35× def (1t) · SW 2.34× vs v0.2.0",
+          "time": "14.1s → 8.94s (--sens) · 5.30s → 3.42s (def)",
+          "memory": "1152M → 587M makedb (−49%, 0 VRAM)",
+          "parity": "100% SHA-256 bit-exact vs v0.1.0"
+        },
+        {
+          "device": "GPU",
+          "speed": "5.7–15.4×",
+          "note": "15.36× --sensitive · 5.73× default vs 16t (49× vs 1t, L40; 11.7× L4; 9.9× A5000)",
+          "time": "35.2s → 2.29s (L40 --sens) · 6.65s → 1.16s",
+          "memory": "966–1023M → 496–632M + 0.57–0.68G VRAM",
+          "parity": "CPU=CU13=CU12 exact (L40/L4/A5000)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/diamond-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "diamond-fast-exact",
+        "pareto": "diamond-fast-pareto"
+      }
+    },
+    {
+      "id": "cdhit-fast",
+      "title": "cdhit-fast",
+      "track": "Sequence search and clustering",
+      "path": "tools/cdhit-fast/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": "7.6× geomean",
+          "note": "1.8–15.9× matched (12t, L40) · up to 100.8× vs 1t",
+          "time": "16.6s → 2.72s (sp100k c90 g1) · 9–16× at c50–70",
+          "memory": "4.5G VRAM (sp100k)",
+          "parity": "12/12 + 18/18 byte-identical (incl. 10k aa reps)"
+        },
+        {
+          "device": "CPU",
+          "speed": "4.2× geomean",
+          "note": "17.2× p_c90 · 8.6× d_c95 (16t, v0.3.0: 2.06× 1t / 1.27× 16t vs v0.2.0)",
+          "time": "3.46s → 0.23s (p20k) · 7.06s → 0.73s (d20k)",
+          "memory": "385M → 247M (c90) · 191M → 83M (0 VRAM)",
+          "parity": "5/5 byte-identical vs stock -T 1"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/cdhit-fast/README.md",
+      "device": "GPU / CPU",
+      "targets": {
+        "exact": "cdhit-fast-exact",
+        "pareto": "cdhit-fast-pareto"
+      }
+    },
+    {
+      "id": "blastp-fast",
+      "title": "blastp-fast",
+      "track": "Sequence search and clustering",
+      "path": "tools/blastp-fast/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": "4.7–52.4×",
+          "note": "4.7–4.9× 100q · 6.6× 500q (8.3× 44k-aa) · 52.4× RTX 5090",
+          "time": "36.3s → 7.38s (100q L40) · 1710s → 258s (500q)",
+          "memory": "0.35G → 0.84G RAM + 0.52G VRAM (−5.6×)",
+          "parity": "100% byte-identical cmp (34/34 verified)"
+        },
+        {
+          "device": "CPU",
+          "speed": "1.1–2.4×",
+          "note": "1.69× sprot100k (16t) · 1.58× (8t) · v0.3.0: 1.01–1.02× (−2M RSS) vs v0.2.0",
+          "time": "20.77s → 14.66s (500q, 8t) · 1.67s (100q, 16t)",
+          "memory": "45M (500q) · 27.5M → 25.5M (1t, 0 VRAM)",
+          "parity": "100% byte-identical cmp (1t=16t=stock)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/blastp-fast/README.md",
+      "device": "GPU / CPU",
+      "targets": {
+        "exact": "blastp-fast-exact",
+        "pareto": "blastp-fast-pareto"
+      }
+    },
+    {
+      "id": "psiblast-fast",
+      "title": "psiblast-fast",
+      "track": "Sequence search and clustering",
+      "path": "tools/psiblast-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "2.5–3.6×",
+          "note": "3.61× R1 / 2.93× R3 (50k) · 3.06× R3 (100q × 575k Swiss-Prot 16t, default CPU) · v0.2.0: 2.64× q20 R3 / 2.58× R1 (16t) vs v0.1.0",
+          "time": "169.8s → 55.4s (100q R3) · 13.7s → 3.8s (50k R1)",
+          "memory": "747 KB bin (valid -out_ascii_pssm, 0 VRAM)",
+          "parity": "98.6–99.7% R1 (r=0.998+) · 91.4% R3 · 1t=16t"
+        },
+        {
+          "device": "GPU",
+          "speed": "2.6×",
+          "note": "2.60× R3 L40 (100q × 575k Swiss-Prot; L4/L40/RTX PRO 6000 verified)",
+          "time": "169.8s → 65.3s (100q R3 L40)",
+          "memory": "~0.40G VRAM (--device gpu CUDA 13/12)",
+          "parity": "CPU=CU13=CU12 exact (v4/v5 DB & PSSM)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/psiblast-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "psiblast-fast-exact",
+        "pareto": "psiblast-fast-pareto"
+      }
+    },
+    {
+      "id": "deltablast-fast",
+      "title": "deltablast-fast",
+      "track": "Sequence search and clustering",
+      "path": "tools/deltablast-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "2.2–14.1×",
+          "note": "14.07× vs 1t / 2.84–3.46× vs 16t (100k DB) · 3.16× 2-iter · 2.19× 575k · v0.2.0: 1.43× 2-iter (16t) · 1.22× (8t) vs v0.1.0",
+          "time": "40.23s/8.11s → 2.86s (q50) · 69.00s → 19.95s (q500)",
+          "memory": "95M → 165M RAM (0 VRAM, AVX-512 / AVX2)",
+          "parity": "96.8–97.0% rec (r=0.995) · 98.1% domain rec"
+        },
+        {
+          "device": "GPU",
+          "speed": "2.8–2.9×",
+          "note": "2.93× L40 / 2.82× A5000 vs 1t (1-CPU Slurm cgroup)",
+          "time": "40.23s → 13.73s (L40) · 14.25s (A5000)",
+          "memory": "0.41–0.60G VRAM (--device gpu CUDA 13/12)",
+          "parity": "100% SHA-256 CPU=L40=A5000 CU13=CU12"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/deltablast-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "deltablast-fast-exact",
+        "pareto": "deltablast-fast-pareto"
+      }
+    },
+    {
+      "id": "rpsblast-fast",
+      "title": "rpsblast-fast",
+      "track": "Sequence search and clustering",
+      "path": "tools/rpsblast-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "12.3–15.8×",
+          "note": "15.8× rpsblast 2k · 15.6× 10k · 12.3× rpstblastn 6-frame (16t, default CPU) · v0.2.0: 1.17× rpstblastn (8t/16t) · 1.11× 5k (16t) vs v0.1.0",
+          "time": "55.30s → 3.54s (10k) · 11.08s → 0.90s (rpstblastn)",
+          "memory": "56M → 82M RAM (0 VRAM)",
+          "parity": "97.5–99.2% rec (r=0.996–1.0) · makeprofiledb 100% exact"
+        },
+        {
+          "device": "GPU",
+          "speed": "7.7–9.5×",
+          "note": "9.53× L40 10k · 9.47× L40 rpstblastn · 8.6–9.3× A5000",
+          "time": "55.30s → 5.80s (L40) · 11.08s → 1.17s (L40)",
+          "memory": "0.33–0.58G VRAM (--device gpu CUDA 13/12)",
+          "parity": "100% SHA-256 CPU=L40=A5000 CU13=CU12"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/rpsblast-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "rpsblast-fast-exact",
+        "pareto": "rpsblast-fast-pareto"
+      }
+    },
+    {
+      "id": "fasta3-fast",
+      "title": "fasta3-fast",
+      "track": "Sequence search and clustering",
+      "path": "tools/fasta3-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "14.8–330.5×",
+          "note": "330.5× vs 1t / 169.0× vs 16t ssearch (20×10k BL50) · 96.0× DNA -n · 14.8× fasta · v0.2.0: 1.41× DNA (16t) · 1.12× fasta (16t) vs v0.1.0",
+          "time": "241.0s → 0.73s (16t) · 48.8s → 0.51s (DNA -n)",
+          "memory": "18.5M RAM (0 VRAM)",
+          "parity": "100.00% exact raw SW (BL50/BL62/PAM250/DNA)"
+        },
+        {
+          "device": "GPU",
+          "speed": "76.1–83.4×",
+          "note": "83.4× A5000 · 82.9× A40 · 76.1× L40 vs 1t (exact SW 20×10k BL50)",
+          "time": "241.0s → 2.89s (A5000) · 2.91s (A40) · 3.17s (L40)",
+          "memory": "0.26–0.53G VRAM (--device gpu CUDA 13/12)",
+          "parity": "11-way CPU=CU13=CU12 byte-exact"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/fasta3-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "fasta3-fast-exact",
+        "pareto": "fasta3-fast-pareto"
+      }
+    },
+    {
+      "id": "foldseek-fast",
+      "title": "foldseek-fast",
+      "track": "Structure search and alignment",
+      "path": "tools/foldseek-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "2.3–12.5×",
+          "note": "15.0× cluster (1.76× v0.2) · 12.25× easy-cluster · 7.56× easy-search (8t)",
+          "time": "3.15s → 0.21s (cluster) · 1.21s → 0.16s (k-mer)",
+          "memory": "861M → 12M RAM (−72×, 0 VRAM)",
+          "parity": "100% SHA-256 bit-exact vs v0.2.0 (1t=8t=16t)"
+        },
+        {
+          "device": "GPU",
+          "speed": "8.0–23.9×",
+          "note": "23.9× vs stock / 9.7× vs v0.1 (195k CATH50) · 11.1× cluster -tm 0.5",
+          "time": "48.5s → 1.82–2.03s (L4/L40/A5000 ungapped)",
+          "memory": "0.52–0.76G VRAM (−8.3×, --gpu 1)",
+          "parity": "CPU=CU13=CU12 exact (incl. TM+LDDT+CIGAR)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/foldseek-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "foldseek-fast-exact",
+        "pareto": "foldseek-fast-pareto"
+      }
+    },
+    {
+      "id": "foldmason-fast",
+      "title": "foldmason-fast",
+      "track": "Structure search and alignment",
+      "path": "tools/foldmason-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "3.0–58.0×",
+          "note": "24.0× easy5 (3.0× v0.2) · 15.1× hom200 · 2.54× ref3 (16t, v0.3.0)",
+          "time": "0.24s → 0.01s (easy5) · 3.32s → 0.22s (hom200)",
+          "memory": "1124M → 5.0M RAM (−225×, 0 VRAM)",
+          "parity": "100% BYTE-EXACT vs v0.2.0 (1t=16t)"
+        },
+        {
+          "device": "GPU",
+          "speed": "7.6–14.3×",
+          "note": "13.7× L4 / 11.8× L40 (cath_800, 337 GCUPS) · 14.3× --refine-iters 5",
+          "time": "24.0s → 1.75s (L4) · 17.9s → 1.51s (L40)",
+          "memory": "643–1206M → 182M + 0.20–0.43G VRAM",
+          "parity": "CPU=CU13=CU12 exact (IEEE-754 LDDT)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/foldmason-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "foldmason-fast-exact",
+        "pareto": "foldmason-fast-pareto"
+      }
+    },
+    {
+      "id": "tmalign-fast",
+      "title": "tmalign-fast",
+      "track": "Structure search and alignment",
+      "path": "tools/tmalign-fast/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": "24–31×",
+          "note": "vs serial TMalign · FP64-bound (A5000)",
+          "time": "1415.7s → 45.3s (4,950 pairs, A5000)",
+          "memory": "26M → 155M RAM + 0.40G VRAM",
+          "parity": "4,950/4,950 byte-identical"
+        },
+        {
+          "device": "CPU",
+          "speed": "134–137×",
+          "note": "128 thr · +1.43× 1v200 / +1.38× ava32 (v0.2)",
+          "time": "1415.7s → 10.4s (4,950 pairs) · 0.20→0.14s (1v200)",
+          "memory": "30M → 3M ava32 (−10×, 0 VRAM)",
+          "parity": "100% byte-identical (TM, RMSD, alignment)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/tmalign-fast/README.md",
+      "device": "GPU / CPU",
+      "targets": {
+        "exact": "tmalign-fast-exact",
+        "pareto": "tmalign-fast-pareto"
+      }
+    },
+    {
+      "id": "usalign-fast",
+      "title": "usalign-fast",
+      "track": "Structure search and alignment",
+      "path": "tools/usalign-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "25.3–75.7×",
+          "note": "75.7× 100×100 (+1.29× v0.2, −45% RSS) · 25.3× multimer",
+          "time": "146.1s → 1.93s (4,950 pairs) · 9.68s → 0.13s (SCOPe)",
+          "memory": "2–9M RAM (651 KB bin, 0 VRAM)",
+          "parity": "r=0.9994 (|ΔTM|=0.00056) · exact Hungarian chains"
+        },
+        {
+          "device": "GPU",
+          "speed": "19.7–56.0×",
+          "note": "56.0× L40 · 41.3× A5000 · 31.8× A40 · 19.7× L4 (4,950 pairs, CUDA 13/12)",
+          "time": "146.1s → 2.61s (L40) · 3.54s (A5000)",
+          "memory": "180M RSS (--device gpu CUDA 13/12)",
+          "parity": "CPU=CU13=CU12 exact (L40/A5000/A40/L4)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/usalign-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "usalign-fast-exact",
+        "pareto": "usalign-fast-pareto"
+      }
+    },
+    {
+      "id": "lolalign-fast",
+      "title": "lolalign-fast",
+      "track": "Structure search and alignment",
+      "path": "tools/lolalign-fast/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": "1.7–2.7×",
+          "note": "vs Foldseek 16 thr (no upstream GPU) · A5000 / L4",
+          "time": "449.4s → 166.5s (250,000 pairs, A5000)",
+          "memory": "612M → 905M RAM + 14.0G VRAM",
+          "parity": "250,000/250,000 rows identical"
+        },
+        {
+          "device": "CPU",
+          "speed": "1.2–2.6×",
+          "note": "16 thr vs Foldseek --alignment-type 3 · 1 thr 1.17× · v0.2.0: 1.11× (1t) · 1.09× (8t/16t) vs v0.1.0",
+          "time": "449.4s → 363.1s (250,000 pairs, 16 thr)",
+          "memory": "612M → 704M RAM (0 VRAM)",
+          "parity": "100% row-identical (LoLscore, prob, alignment)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/lolalign-fast/README.md",
+      "device": "GPU / CPU",
+      "targets": {
+        "exact": "lolalign-fast-exact",
+        "pareto": "lolalign-fast-pareto"
+      }
+    },
+    {
+      "id": "catapro-fast",
+      "title": "catapro-fast",
+      "track": "Enzymes and binding sites",
+      "path": "tools/catapro-fast/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": "88.4× GPU",
+          "note": "461–3,537× vs CPU",
+          "time": "58.7s → 0.84s (256 pairs)",
+          "memory": "5.10G → 3.55G VRAM (−30%)",
+          "parity": "r = 0.99999996"
+        },
+        {
+          "device": "CPU",
+          "speed": "7.3–56×",
+          "note": "CPU · 1.8× Ref GPU · v0.2.0: −32% RSS (1t) · 1.19× AVX2 SIMD (1t) · 1.08× OpenBLAS (16t) vs v0.1.0",
+          "time": "5.97s (5) → 10.5s (64 pairs)",
+          "memory": "n/r → ~4G RAM (0 VRAM)",
+          "parity": "r = 1.000000 (FP32)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/catapro-fast/README.md",
+      "device": "GPU / CPU",
+      "targets": {
+        "exact": "catapro-fast-exact",
+        "pareto": "catapro-fast-pareto"
+      }
+    },
+    {
+      "id": "enzymm-fast",
+      "title": "enzymm-fast",
+      "track": "Enzymes and binding sites",
+      "path": "tools/enzymm-fast/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": "656×",
+          "note": "1 thr · 44.9× (64 thr)",
+          "time": "392s / 26.8s → 0.66s (165 PDB)",
+          "memory": "0 → 1.56G VRAM",
+          "parity": "411/411 bit-exact"
+        },
+        {
+          "device": "CPU",
+          "speed": "300×",
+          "note": "1 thr · 20.5× (64 thr) · v0.2.0: 1.15× search (1t) · 1.05× (8t) vs v0.1.0",
+          "time": "392s / 26.8s → 1.31s (64 thr)",
+          "memory": "n/r → ~256M RAM (0 VRAM)",
+          "parity": "411/411 bit-exact"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/enzymm-fast/README.md",
+      "device": "GPU / CPU",
+      "targets": {
+        "exact": "enzymm-fast-exact",
+        "pareto": "enzymm-fast-pareto"
+      }
+    },
+    {
+      "id": "squidly-fast",
+      "title": "squidly-fast",
+      "track": "Enzymes and binding sites",
+      "path": "tools/squidly-fast/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": "~53×",
+          "note": "e2e · 4.1× less VRAM",
+          "time": "132s (2) → 4.79s (4 seq)",
+          "memory": "~25G → 6.16G VRAM (−75%)",
+          "parity": "r = 0.99999985, 4/4"
+        },
+        {
+          "device": "CPU",
+          "speed": "CPU fallback",
+          "note": "8 thr (OpenBLAS) · v0.2.0: 5.59× ESM2 / 5.42× e2e (8t) · 4.24× (16t) vs v0.1.0",
+          "time": "7.05s ESM2 + 0.06s heads",
+          "memory": "0 VRAM (OpenBLAS)",
+          "parity": "Exact FP32 path"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/squidly-fast/README.md",
+      "device": "GPU / CPU",
+      "targets": {
+        "exact": "squidly-fast-exact",
+        "pareto": "squidly-fast-pareto"
+      }
+    },
+    {
+      "id": "fpocket-fast",
+      "title": "fpocket-fast",
+      "track": "Enzymes and binding sites",
+      "path": "tools/fpocket-fast/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": "132×",
+          "note": "150-PDB cohort (H200)",
+          "time": "425.1s → 3.23s (150 PDB)",
+          "memory": "592M VRAM",
+          "parity": "150/150 top pockets · 4,828/4,828 scores"
+        },
+        {
+          "device": "CPU",
+          "speed": "14.4–395×",
+          "note": "1 thr 14.4× · 16 thr 62× (20p) / 395× (150p)",
+          "time": "5.60s → 0.09s (20p, 16t) · 525.7s → 1.33s (150p)",
+          "memory": "0 VRAM (zero-Qhull)",
+          "parity": "Exact score & druggability vs fpocket 4.0"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/fpocket-fast/README.md",
+      "device": "GPU / CPU",
+      "targets": {
+        "exact": "fpocket-fast-exact",
+        "pareto": "fpocket-fast-pareto"
+      }
+    },
+    {
+      "id": "allmetal3d-fast",
+      "title": "allmetal3d-fast",
+      "track": "Enzymes and binding sites",
+      "path": "tools/allmetal3d-fast/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": "13.9×",
+          "note": "e2e (RTX 5090)",
+          "time": "169s → 12.1s (5 PDB, 246 box)",
+          "memory": "n/r → 2.41G VRAM (no cuFFT)",
+          "parity": "r = 1.0000 (<2.4e-6)"
+        },
+        {
+          "device": "CPU",
+          "speed": "56.6×",
+          "note": "vs PyTorch CPU · v0.2.0: 1.73× wall / 1.85× infer (16t) · 1.72× (8t) vs v0.1.0",
+          "time": "Upstream fails → 1.19 box/s",
+          "memory": "n/r → ~1G RAM (0 VRAM)",
+          "parity": "r = 1.0000 (2.2e-7)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/allmetal3d-fast/README.md",
+      "device": "GPU / CPU",
+      "targets": {
+        "exact": "allmetal3d-fast-exact",
+        "pareto": "allmetal3d-fast-pareto"
+      }
+    },
+    {
+      "id": "dssp-fast",
+      "title": "dssp-fast",
+      "track": "Protein structure and energetics",
+      "path": "tools/dssp-fast/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": "40–49×",
+          "note": "1,393 PDB · 16 thr (10–13× vs 16 parallel mkdssp)",
+          "time": "80.0s → 1.64s (1,393 PDB, A5000)",
+          "memory": "15M/proc → 571M RAM + 0.29G VRAM",
+          "parity": "1,346/1,346 byte-identical"
+        },
+        {
+          "device": "CPU",
+          "speed": "16–27×",
+          "note": "vs mkdssp 2.0.4 (16t) · v0.2.0 +17% wall / −14% acc",
+          "time": "0.21s → 0.18s (250 PDB, 16t) · 2.89s → 2.55s (1t)",
+          "memory": "14M/proc → 5.0M RAM (0 VRAM)",
+          "parity": "100% byte-identical (SS, H-bond, ACC)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/dssp-fast/README.md",
+      "device": "GPU / CPU",
+      "targets": {
+        "exact": "dssp-fast-exact",
+        "pareto": "dssp-fast-pareto"
+      }
+    },
+    {
+      "id": "psipred-fast",
+      "title": "psipred-fast",
+      "track": "Protein structure and energetics",
+      "path": "tools/psipred-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "27.5–526.5×",
+          "note": "526.5× 100-prot · 124× single 2,432aa · 27.5–48.5× single (16t, default CPU) · v0.2.0: 1.43× 100p / 1.18× 1000p (1t) · 1.12× (16t) vs v0.1.0",
+          "time": "68.45s → 0.13s (100p) · 3.72s → 0.03s (2432aa)",
+          "memory": "15M → 22M RAM (0 VRAM, 0 weights bundled)",
+          "parity": "100/100 BYTE-EXACT (Q3=1.0000, 0.000 diff)"
+        },
+        {
+          "device": "GPU",
+          "speed": "85.6–152.1×",
+          "note": "152.1× A5000 (100p) · 582k aa/s on 5k prot (2.36× faster than 16t CPU!)",
+          "time": "68.45s → 0.45s (100p) · 7.71s → 3.26s (5k A5k)",
+          "memory": "0.12–0.17G VRAM (--device gpu CUDA 13/12)",
+          "parity": "301,583/301,583 Q3=100% · CU13==CU12 exact"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/psipred-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "psipred-fast-exact",
+        "pareto": "psipred-fast-pareto"
+      }
+    },
+    {
+      "id": "freesasa-fast",
+      "title": "freesasa-fast",
+      "track": "Protein structure and energetics",
+      "path": "tools/freesasa-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "5.1–64.2×",
+          "note": "55.2× 1brs LR · 1.34× v0.1 100p LR (1t) · 1.30× 16t · v0.2.0",
+          "time": "1.66s → 1.24s (100p 1t) · 129ms → 99.5ms (16t)",
+          "memory": "28M → 2–14M RAM (0 VRAM)",
+          "parity": "SR 0.0 diff · LR rel 5.6e-8 · 1t=16t exact"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/freesasa-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "freesasa-fast-exact",
+        "pareto": "freesasa-fast-pareto"
+      }
+    },
+    {
+      "id": "hbplus-fast",
+      "title": "hbplus-fast",
+      "track": "Protein structure and energetics",
+      "path": "tools/hbplus-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "29.9–62.0×",
+          "note": "62.0× 200-PDB · +2.08× LARGE32 .nb2 · +1.75× .hb2 (v0.2)",
+          "time": "3.10s → 0.05s (200 PDB) · 0.98s → 0.03s (7ua3A)",
+          "memory": "18M → 11.2M RAM (0 VRAM, no static atom cap)",
+          "parity": "98.6–100% HB F1 (0.000 Å MAE) · 99.97–100% -N F1"
+        },
+        {
+          "device": "GPU",
+          "speed": "2.6–5.7×",
+          "note": "5.7× A5000 7ua3A -N · 2.6× 200-PDB batch (handles 2.09M contacts where stock crashes)",
+          "time": "3.18s → 0.56s (7ua3A -N A5000)",
+          "memory": "6–377M VRAM (--device gpu CUDA 13/12)",
+          "parity": "100% bit-exact CPU=L40=A5000 CU13=CU12"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/hbplus-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "hbplus-fast-exact",
+        "pareto": "hbplus-fast-pareto"
+      }
+    },
+    {
+      "id": "propka-fast",
+      "title": "propka-fast",
+      "track": "Protein structure and energetics",
+      "path": "tools/propka-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "29.5–956×",
+          "note": "104.7× 1brs cold · 1.20× v0.1 compute · 50p 16t −16% RSS · v0.2.0",
+          "time": "2.78s → 0.0265s (1brs) · 65.7ms → 61.8ms (50p, 16t)",
+          "memory": "32M → 6.1M (−12%) · 78M → 65M (50p, 0 VRAM)",
+          "parity": "5/5 + 50/50 byte-exact .pka (1t=16t)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/propka-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "propka-fast-exact",
+        "pareto": "propka-fast-pareto"
+      }
+    },
+    {
+      "id": "fieldtools-fast",
+      "title": "fieldtools-fast",
+      "track": "Protein structure and energetics",
+      "path": "tools/fieldtools-fast/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": "5.8–360× GPU",
+          "note": "vs Python · CUDA init bound",
+          "time": "5.14s / 425s → 0.88s / 1.18s (10 / 1000 frames)",
+          "memory": "105M / 1.2G → 119M / 1.0G RAM · 37–512 MiB VRAM",
+          "parity": "GPU == CPU byte-identical"
+        },
+        {
+          "device": "CPU",
+          "speed": "198–3033×",
+          "note": "vs Python (32 thr) · v0.2.0: 2.52× (1t, −39× RSS) · 2.07× (8t, −26× RSS) vs v0.1.0",
+          "time": "5.14s / 425s → 0.026s / 0.140s",
+          "memory": "105M / 1.2G → 18M / 1.0G RAM",
+          "parity": "max_abs 3.2e-12 (TIP4P FP64)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/fieldtools-fast/README.md",
+      "device": "GPU / CPU",
+      "targets": {
+        "exact": "fieldtools-fast-exact",
+        "pareto": "fieldtools-fast-pareto"
+      }
+    },
+    {
+      "id": "mafft-fast",
+      "title": "mafft-fast",
+      "track": "Sequence alignment and trees",
+      "path": "tools/mafft-fast/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": "77–189×",
+          "note": "DP · 4.6× e2e",
+          "time": "7.88s → 0.044s (L-INS-i DP)",
+          "memory": "0 → 0.51G VRAM (518M)",
+          "parity": "25/25 bit-exact"
+        },
+        {
+          "device": "CPU",
+          "speed": "2.8–5.3×",
+          "note": "vs C MAFFT (16 thr)",
+          "time": "2.70s → 0.66s (adeno L)",
+          "memory": "287M → 2.0M (FFT-NS-2)",
+          "parity": "25/25 bit-exact"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/mafft-fast/README.md",
+      "device": "GPU / CPU",
+      "targets": {
+        "exact": "mafft-fast-exact",
+        "pareto": "mafft-fast-pareto"
+      }
+    },
+    {
+      "id": "muscle-fast",
+      "title": "muscle-fast",
+      "track": "Sequence alignment and trees",
+      "path": "tools/muscle-fast/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": "150–763×",
+          "note": "1 thr · 17–88× (16 thr)",
+          "time": "61.8s → 0.70s (hemo 500)",
+          "memory": "866M → 380M + 0.52G VRAM",
+          "parity": "100% exact (5/7 MD5)"
+        },
+        {
+          "device": "CPU",
+          "speed": "3.5–5.9×",
+          "note": "vs MUSCLE 5.3 · v0.2.0 +67% 50x450 / −69–87% RSS",
+          "time": "1.57s → 0.94s (50×450, 16t) · 0.81s → 0.69s",
+          "memory": "507M → 67M (−87%) · 887M → 192M (−78%, 0 VRAM)",
+          "parity": "100% SHA-256 exact (1t=16t=v0.1.0)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/muscle-fast/README.md",
+      "device": "GPU / CPU",
+      "targets": {
+        "exact": "muscle-fast-exact",
+        "pareto": "muscle-fast-pareto"
+      }
+    },
+    {
+      "id": "famsa-fast",
+      "title": "famsa-fast",
+      "track": "Sequence alignment and trees",
+      "path": "tools/famsa-fast/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": "6.89× e2e",
+          "note": "42–348× tree",
+          "time": "22.7s → 3.29s (100k LRR)",
+          "memory": "0 → 0.34G VRAM (O(N))",
+          "parity": "16/16 bit-exact"
+        },
+        {
+          "device": "CPU",
+          "speed": "2.4–4.6×",
+          "note": "e2e (32 thr)",
+          "time": "22.7s → 9.54s (100k) · 4.23→2.06s (2k×500)",
+          "memory": "37M vs 372M (−9.9×, 0 VRAM)",
+          "parity": "100% bit-exact (1t=16t)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/famsa-fast/README.md",
+      "device": "GPU / CPU",
+      "targets": {
+        "exact": "famsa-fast-exact",
+        "pareto": "famsa-fast-pareto"
+      }
+    },
+    {
+      "id": "clustalo-fast",
+      "title": "clustalo-fast",
+      "track": "Sequence alignment and trees",
+      "path": "tools/clustalo-fast/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": "4.6–15.2×",
+          "note": "matched 16t (RTX 3070 Ti)",
+          "time": "85.3s → 5.60s (long1000) · 11.4s → 1.56s (hemo4188)",
+          "memory": "9–20M VRAM",
+          "parity": "CU13 == CU12 == CPU == upstream MD5"
+        },
+        {
+          "device": "CPU",
+          "speed": "10.2–28.3×",
+          "note": "matched 16t · +1.73–2.01× vs v0.1 (EPYC AVX2)",
+          "time": "439.5s → 15.5s (long5000) · 23.1→11.5s (1t)",
+          "memory": "350M → 302M RAM (0 VRAM)",
+          "parity": "100% bit-exact vs v0.1 & upstream (1t=16t)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/clustalo-fast/README.md",
+      "device": "GPU / CPU",
+      "targets": {
+        "exact": "clustalo-fast-exact",
+        "pareto": "clustalo-fast-pareto"
+      }
+    },
+    {
+      "id": "clustalw-fast",
+      "title": "clustalw-fast",
+      "track": "Sequence alignment and trees",
+      "path": "tools/clustalw-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "15.6–68.3×",
+          "note": "68.3× 300×300 · 60.6× 200×300 · 32× DNA/prot (16t; 4–5.5× 1t) · v0.2.0: 3.18× 50×200 · 1.39× UPGMA · 1.29× DNA (16t) vs v0.1.0",
+          "time": "56.6s → 0.83s (300×300) · 24.6s → 0.41s (200×300)",
+          "memory": "4M → 6–9M RAM (0 VRAM)",
+          "parity": "20/20 + 7/7 100% byte-identical (.aln & .dnd, 1t=16t)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/clustalw-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "clustalw-fast-exact",
+        "pareto": "clustalw-fast-pareto"
+      }
+    },
+    {
+      "id": "emboss-align-fast",
+      "title": "emboss-align-fast",
+      "track": "Sequence alignment and trees",
+      "path": "tools/emboss-align-fast/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": "37–157×",
+          "note": "needle/water vs EMBOSS 6.6 (RTX A5000)",
+          "time": "121.1s → 0.77s (water 1 × 27,546)",
+          "memory": "19M → 203M RAM + 4.0G VRAM",
+          "parity": "Byte-identical reports"
+        },
+        {
+          "device": "CPU",
+          "speed": "15–300×",
+          "note": "1 thr 15-36x · 16 thr 52-300x · v0.2.0: 1.33× water / 1.23× needle (16t) vs v0.1.0",
+          "time": "129.2s → 0.43s (water 1 × 27,546, 16 thr)",
+          "memory": "19M → 158M RAM (0 VRAM)",
+          "parity": "Byte-identical reports"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/emboss-align-fast/README.md",
+      "device": "GPU / CPU",
+      "targets": {
+        "exact": "emboss-align-fast-exact",
+        "pareto": "emboss-align-fast-pareto"
+      }
+    },
+    {
+      "id": "fasttree-fast",
+      "title": "fasttree-fast",
+      "track": "Sequence alignment and trees",
+      "path": "tools/fasttree-fast/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": "3.16×",
+          "note": "vs FastTreeMP-16 (RTX A5000)",
+          "time": "23.9 min → 7.6 min (14.6k × 860, 16 thr)",
+          "memory": "622M → 762M RAM + 286M VRAM",
+          "parity": "Identical tree"
+        },
+        {
+          "device": "CPU",
+          "speed": "1.7–4.1×",
+          "note": "v0.3.0: 1.56× JC 16t · 1.32× GTR+G 16t · 1.23× LG 16t (−49% spin) vs v0.2.0",
+          "time": "41.2s → 10.2s (380 × 1887, 16 thr)",
+          "memory": "75M → 81M RAM (0 VRAM)",
+          "parity": "Identical tree"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/fasttree-fast/README.md",
+      "device": "GPU / CPU",
+      "targets": {
+        "exact": "fasttree-fast-exact",
+        "pareto": "fasttree-fast-pareto"
+      }
+    },
+    {
+      "id": "hhsuite-fast",
+      "title": "hhsuite-fast",
+      "track": "Profiles and coevolution",
+      "path": "tools/hhsuite-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "2.5–6.4×",
+          "note": "10.8× hhblits -n 2 · 7.79× hhsearch (16t, v0.3.0: 1.57× / 1.33× 1t vs v0.2.0)",
+          "time": "2.31s → 0.30s (hhsearch 16t) · 4.36s → 0.41s (hhblits 16t)",
+          "memory": "673M → 66M (−10×, 0 VRAM)",
+          "parity": "100% byte-exact .hhr + -oa3m"
+        },
+        {
+          "device": "GPU",
+          "speed": "2.4–4.1×",
+          "note": "4.1× RTX 5090 hhblits · 2.4–3.3× A5000 6k DB (--device cuda)",
+          "time": "26.9s → 11.2s (6k hhsearch) · 33.4s → 10.1s",
+          "memory": "1127M → 264M + 0.21–0.65G VRAM",
+          "parity": "CPU=CU13=CU12=stock 3.3.0 exact"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/hhsuite-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "hhsuite-fast-exact",
+        "pareto": "hhsuite-fast-pareto"
+      }
+    },
+    {
+      "id": "hmmer-fast",
+      "title": "hmmer-fast",
+      "track": "Profiles and coevolution",
+      "path": "tools/hmmer-fast/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": "23.8–143×",
+          "note": "hmmsearch 23.8–39× · hmmscan 88–143× (L40 / A5000, 16 thr)",
+          "time": "1272s → 31.1s L40 / 53.4s A5000 · 720s → 4.3–8.2s scan",
+          "memory": "1159M → 748M RAM + 0.25–0.90G VRAM",
+          "parity": "CUDA 13 == CUDA 12 == CPU exact (34/34 verified)"
+        },
+        {
+          "device": "CPU",
+          "speed": "25.7–162×",
+          "note": "hmmsearch 25.7× · hmmscan 162× (EPYC AVX2, 16 thr)",
+          "time": "1215s → 47.3s search · 789s → 4.87s scan (16 thr)",
+          "memory": "978M → 380M search · 120M scan (0 VRAM)",
+          "parity": "15/15 files identical · 0 diff lines full-size"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/hmmer-fast/README.md",
+      "device": "GPU / CPU",
+      "targets": {
+        "exact": "hmmer-fast-exact",
+        "pareto": "hmmer-fast-pareto"
+      }
+    },
+    {
+      "id": "jackhmmer-fast",
+      "title": "jackhmmer-fast",
+      "track": "Profiles and coevolution",
+      "path": "tools/jackhmmer-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "4.7–6.9×",
+          "note": "6.85× phmmer (5.26–5.63× 16t) · 4.66–5.78× jackhmmer -N 3 (575k Swiss-Prot) · v0.2.0: 2.43× phmmer 575k / 1.90× -N 3 (16t) vs v0.1.0",
+          "time": "23.2s → 3.39–4.12s (phmmer) · 82.3s → 14.2s (-N 3)",
+          "memory": "186–405M → 387–509M RAM (0 VRAM)",
+          "parity": "31,307/31,307 exact phmmer · 98.95% -N 3"
+        },
+        {
+          "device": "GPU",
+          "speed": "3.4–9.1×",
+          "note": "9.09× phmmer L40 vs same-node stock (3.95× vs CPU) · L4/A5000 verified",
+          "time": "59.1s → 6.50s (L40 phmmer) · 25.9s (-N 3)",
+          "memory": "0.35–0.74G VRAM (--device gpu CUDA 13/12)",
+          "parity": "CPU=CU13=CU12 exact (14/14 configs)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/jackhmmer-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "jackhmmer-fast-exact",
+        "pareto": "jackhmmer-fast-pareto"
+      }
+    },
+    {
+      "id": "phmmer-fast",
+      "title": "phmmer-fast",
+      "track": "Profiles and coevolution",
+      "path": "tools/phmmer-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "4.0–46.7×",
+          "note": "46.7× phmmer (16t, null2) · 17.4× 1t · 4.0× nhmmscan · v0.3.0",
+          "time": "11.20s → 0.24s (phmmer) · 0.20s → 0.05s",
+          "memory": "28.7M → 6.0M RAM (0 VRAM)",
+          "parity": "FP -99.3% (19 vs 29 stk) · r=0.99970 · rec=100%"
+        },
+        {
+          "device": "GPU",
+          "speed": "0.1–0.3×",
+          "note": "0.34× phmmer · 0.07× nhmmscan vs 1t (init bound, CPU default)",
+          "time": "0.35s → 1.03s (A5000)",
+          "memory": "CUDA 13/12 (--device gpu)",
+          "parity": "100% SHA-256==CPU"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/phmmer-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "phmmer-fast-exact",
+        "pareto": "phmmer-fast-pareto"
+      }
+    },
+    {
+      "id": "hmmbuild-fast",
+      "title": "hmmbuild-fast",
+      "track": "Profiles and coevolution",
+      "path": "tools/hmmbuild-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "5.2–29.9×",
+          "note": "29.9× hmmalign 16t (5.17× 1t) · 11.4× build · 8.17× multi_50",
+          "time": "2.38s → 0.08s (16t) · 0.46s (1t)",
+          "memory": "8M → 3M RAM (0 VRAM)",
+          "parity": "hmmsearch r=0.999487 (199/199, 20/20)"
+        },
+        {
+          "device": "GPU",
+          "speed": "0.4–4.7×",
+          "note": "4.7× multi_50 vs 1t (A5000, ctx-init bound)",
+          "time": "4.46s → 0.94s (A5000)",
+          "memory": "CUDA 13/12 (--device gpu)",
+          "parity": "100% SHA-256==CPU"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/hmmbuild-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "hmmbuild-fast-exact",
+        "pareto": "hmmbuild-fast-pareto"
+      }
+    },
+    {
+      "id": "nhmmer-fast",
+      "title": "nhmmer-fast",
+      "track": "Profiles and coevolution",
+      "path": "tools/nhmmer-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "3.3–10.6×",
+          "note": "10.55× hmmalign DNA · 5.79× prot · 5.10× hmmbuild 1t · 3.33× nhmmer (16t) · v0.2.0: 1.21× 5-FASTA (16t) · 1.10× hmmbuild (8t) vs v0.1.0",
+          "time": "1.16s → 0.11s (hmmalign) · 6.19s → 1.86s (nhmmer)",
+          "memory": "70–190M RAM (bidir .hmm, 0 VRAM)",
+          "parity": "100% recall (r=0.9998) · 2,000/2,000 exact cols"
+        },
+        {
+          "device": "GPU",
+          "speed": "5.5–15.6×",
+          "note": "15.55× nhmmer L40 vs 1t stock (4.4–6.0× vs same-node CPU on L40/L4/A5000)",
+          "time": "60.4s → 3.88s (40 HMM × 37.9 Mbp L40)",
+          "memory": "0.34G VRAM (--device gpu CUDA 13/12)",
+          "parity": "CPU=CU13=CU12 exact (exact minus strand)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/nhmmer-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "nhmmer-fast-exact",
+        "pareto": "nhmmer-fast-pareto"
+      }
+    },
+    {
+      "id": "plmc-cuda",
+      "title": "plmc-cuda",
+      "track": "Profiles and coevolution",
+      "path": "tools/plmc-cuda/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": "321–491×",
+          "note": "1 thr · 67–102× (16 thr)",
+          "time": "178s / 37.1s → 0.55s (FP64)",
+          "memory": "0 → 0.5–2.0G VRAM",
+          "parity": "159/159, byte-exact"
+        },
+        {
+          "device": "CPU",
+          "speed": "29–49×",
+          "note": "1 thr · 6.1–10.3× (16 thr) · v0.2.0: 1.14× FP64 (1t) · 1.09× (8t) · 1.08× (16t) vs v0.1.0",
+          "time": "178s / 37.1s → 6.08s (64 thr)",
+          "memory": "n/r → 0.25–2G RAM (0 VRAM)",
+          "parity": "159/159, exact FP64"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/plmc-cuda/README.md",
+      "device": "GPU / CPU",
+      "targets": {
+        "exact": "plmc-cuda-exact",
+        "pareto": "plmc-cuda-pareto"
+      }
+    },
+    {
+      "id": "gemme-fast",
+      "title": "gemme-fast",
+      "track": "Profiles and coevolution",
+      "path": "tools/gemme-fast/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": "15.8–127× GPU",
+          "note": "vs R · CUDA init bound",
+          "time": "10.7s / 91.6s → 0.68s / 0.72s (14.8k / 236k seq)",
+          "memory": "373M / 3.8G → 107M / 164M RAM · 8–121 MiB VRAM",
+          "parity": "GPU == CPU byte-identical"
+        },
+        {
+          "device": "CPU",
+          "speed": "370–405×",
+          "note": "vs R (32 thr) · v0.2.0: 2.11× 236k (16t; stats 4.29×) · 1.52× 14.8k (16t) vs v0.1.0",
+          "time": "10.7s / 91.6s → 0.029s / 0.226s",
+          "memory": "373M / 3.8G → 5.5M / 63M RAM",
+          "parity": "max_abs 5.0e-14 vs R (FP64)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/gemme-fast/README.md",
+      "device": "GPU / CPU",
+      "targets": {
+        "exact": "gemme-fast-exact",
+        "pareto": "gemme-fast-pareto"
+      }
+    },
+    {
+      "id": "ccmpred-fast",
+      "title": "ccmpred-fast",
+      "track": "Profiles and coevolution",
+      "path": "tools/ccmpred-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "13.9–19.2×",
+          "note": "19.2× 1atzA · 17.4× 1b70 · +1.36× 150×1500 / +1.23× 200×2000 (v0.2)",
+          "time": "40.4s → 2.32s (1b70) · 9.22s → 0.48s (1atzA)",
+          "memory": "1.1G → 908M RAM (0 VRAM, zero libncurses5)",
+          "parity": "r=0.996–0.99995 · L/5=100% (1atzA/dhfr)"
+        },
+        {
+          "device": "GPU",
+          "speed": "21.0–30.3×",
+          "note": "30.3× vs CPU · 2.2–3.4× vs stock GPU (A5000/L40/A40)",
+          "time": "36.7s CPU / 2.63s GPU → 1.21s (A5000) · 6.28s → 1.87s (L40)",
+          "memory": "0.07–0.86G VRAM (-d 0 / --device gpu)",
+          "parity": "GPU vs CPU r=1.000000 · A5000=L40=A40 exact"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/ccmpred-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "ccmpred-fast-exact",
+        "pareto": "ccmpred-fast-pareto"
+      }
+    },
+    {
+      "id": "tblastn-fast",
+      "title": "tblastn-fast",
+      "track": "Nucleotide search and BLAST databases",
+      "path": "tools/tblastn-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "2.4–4.5×",
+          "note": "4.53× tblastn (500q × 37.9M) · 3.70× blastx 50k · 2.41× 575k (16t, default CPU) · v0.2.0: blastx 8t s3 1.49× / tot 1.06× vs v0.1.0",
+          "time": "21.3s → 4.69s (tblastn) · 27.8s → 7.53s (blastx)",
+          "memory": "0.20G → 0.28G RAM (0 VRAM)",
+          "parity": "98.5–99.6% recall · r=0.996–0.998 · 100% frame"
+        },
+        {
+          "device": "GPU",
+          "speed": "4.2–7.0×",
+          "note": "7.0× blastx 575k E2E (27–33× S1+2) · 4.2× tblastn 500q (L40/L4/A5000)",
+          "time": "210.3s → 30.0s (575k L40) · 21.3s → 5.04s (L4)",
+          "memory": "0.72–1.09G VRAM (--device gpu CUDA 13/12)",
+          "parity": "CPU=CU13=CU12 exact (13/13 configs)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/tblastn-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "tblastn-fast-exact",
+        "pareto": "tblastn-fast-pareto"
+      }
+    },
+    {
+      "id": "tblastx-fast",
+      "title": "tblastx-fast",
+      "track": "Nucleotide search and BLAST databases",
+      "path": "tools/tblastx-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "2.5–3.3×",
+          "note": "3.32× q50×s2000 · 2.85× -seg no · 2.46× 38Mb genome (16t, default CPU) · v0.2.0: 1.12× s2000 (1t) · 1.10× s4000 (8t) vs v0.1.0",
+          "time": "1.03s → 0.31s (s2000) · 10.45s → 4.24s (38Mb)",
+          "memory": "17.4M → 5.1M RAM (−3.4×, 0 VRAM)",
+          "parity": "100.00% pair rec (r=0.9994–1.0) · v4/v5 DB"
+        },
+        {
+          "device": "GPU",
+          "speed": "5.4–9.4×",
+          "note": "9.37× L40 · 8.48× A5000 vs 1t (1.88× vs 16t on 38Mb genome)",
+          "time": "21.46s 1t / 4.31s 16t → 2.29s (L40) · 2.53s (A5000)",
+          "memory": "0.23–0.45G VRAM (--device gpu CUDA 13/12)",
+          "parity": "12-way CPU=L40=A5000 CU13=CU12 exact"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/tblastx-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "tblastx-fast-exact",
+        "pareto": "tblastx-fast-pareto"
+      }
+    },
+    {
+      "id": "blastn-fast",
+      "title": "blastn-fast",
+      "track": "Nucleotide search and BLAST databases",
+      "path": "tools/blastn-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "2.1–6.2×",
+          "note": "6.16× blastn-short · 4.35× blastn · 3.89× megablast · 2.09× dc-megablast (16t) · v0.2.0: 2.06× megablast · 1.71× dc-megablast · 1.47× short (16t) vs v0.1.0",
+          "time": "11.2s → 1.81s (short) · 5.22s → 1.20s (blastn)",
+          "memory": "40M → 30M (short) · 180M blastn (0 VRAM)",
+          "parity": "99.92–100% recall · r=0.999+ · 100% strand"
+        },
+        {
+          "device": "GPU",
+          "speed": "6.6–21.4×",
+          "note": "21.4× blastn-short E2E (L4; 31–63× S1+2 across all 4 tasks)",
+          "time": "11.2s → 0.52s (L4 short) · 0.02–0.22s S1+2",
+          "memory": "0.24–0.54G VRAM (--device gpu CUDA 13/12)",
+          "parity": "CPU=CU13=CU12 exact (all 4 tasks)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/blastn-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "blastn-fast-exact",
+        "pareto": "blastn-fast-pareto"
+      }
+    },
+    {
+      "id": "makeblastdb-fast",
+      "title": "makeblastdb-fast",
+      "track": "Nucleotide search and BLAST databases",
+      "path": "tools/makeblastdb-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "11.3–31.4×",
+          "note": "31.4× blastdbcmd 200k · 24.2× -entry all · 17.5× makeblastdb 575k (16t) · v0.2.0: 1.57× default (1t) · 1.23× -parse_seqids / 200k (16t) vs v0.1.0",
+          "time": "11.04s → 0.63s (575k) · 5.34s → 0.17s (200k)",
+          "memory": "0 VRAM (AVX-512 / AVX2)",
+          "parity": "100.00% BIT-EXACT .phr/.psq/ISAM · stock blastp/n diff=0"
+        },
+        {
+          "device": "GPU",
+          "speed": "8.3–10.9×",
+          "note": "10.9× A5000 / 8.5× L40 575k · 9.7× -parse_seqids · 8.3× blastdbcmd",
+          "time": "11.04s → 1.01s (A5000) · 9.93s → 1.20s (A5000)",
+          "memory": "0.67–0.89G VRAM (--device gpu CUDA 13/12)",
+          "parity": "100.00% BIT-EXACT CPU=L40=A5000 CU13=CU12"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/makeblastdb-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "makeblastdb-fast-exact",
+        "pareto": "makeblastdb-fast-pareto"
+      }
+    },
+    {
+      "id": "blastmask-fast",
+      "title": "blastmask-fast",
+      "track": "Nucleotide search and BLAST databases",
+      "path": "tools/blastmask-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "26.0–50.8×",
+          "note": "36.7× segmasker 575k SwissProt (50.8× -w 15) · 26.0× dustmasker 111M (16t) · v0.2.0: 4.65× chr dust (16t) · 1.94× dust FA (16t) vs v0.1.0",
+          "time": "55.35s → 1.51s (575k) · 16.64s → 0.64s (111M)",
+          "memory": "Pure CPU (0 VRAM)",
+          "parity": "100.00% BYTE-EXACT (diff=0) vs BLAST+ 2.9.0"
+        },
+        {
+          "device": "GPU",
+          "speed": "16.6–30.2×",
+          "note": "30.2× A5000 segmasker 575k · 18.0× L40 / 16.6× A5000 dustmasker 111M",
+          "time": "55.35s → 1.83s (A5000) · 16.64s → 1.00s (A5000)",
+          "memory": "0.44–1.31G VRAM (--device gpu CUDA 13/12)",
+          "parity": "100.00% BYTE-EXACT Stock=CPU=CU13=CU12"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/blastmask-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "blastmask-fast-exact",
+        "pareto": "blastmask-fast-pareto"
+      }
+    },
+    {
+      "id": "windowmasker-fast",
+      "title": "windowmasker-fast",
+      "track": "Nucleotide search and BLAST databases",
+      "path": "tools/windowmasker-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "34.1–74.8×",
+          "note": "74.8× Pass 2 · 52.4× Pass 1 · 49.6× -dust (111M, 16t, default CPU) · v0.2.0: 1.52× L=10 (−61% RSS) · 1.28× L=12 (−22% RSS) vs v0.1.0",
+          "time": "41.90s → 0.56s (Pass 2) · 41.89s → 0.80s (Pass 1)",
+          "memory": "0 VRAM (AVX-512 / AVX2)",
+          "parity": "100.00% BYTE-EXACT (diff=0) · 5 genomes + bidir"
+        },
+        {
+          "device": "GPU",
+          "speed": "35.8–54.4×",
+          "note": "54.4× A5000 Pass 1 (beats 16t CPU!) · 39.1× L40 Pass 1 · 36.1× L40 Pass 2",
+          "time": "41.89s → 0.77s (A5000) · 41.90s → 1.16s (L40)",
+          "memory": "0.58G VRAM (--device gpu CUDA 13/12)",
+          "parity": "100.00% BYTE-EXACT Stock=CPU=CU13=CU12"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/windowmasker-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "windowmasker-fast-exact",
+        "pareto": "windowmasker-fast-pareto"
+      }
+    },
+    {
+      "id": "blastfmt-fast",
+      "title": "blastfmt-fast",
+      "track": "Nucleotide search and BLAST databases",
+      "path": "tools/blastfmt-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "15.5–53.7×",
+          "note": "53.7× sp100k ASN.1 · 30.0× DNA 50M · 16.0× blast_formatter (v0.2.0)",
+          "time": "1.61s → 0.03s (sp100k) · 0.32s → 0.02s (bf)",
+          "memory": "176M → 84M XML (−2.1×, 0 VRAM)",
+          "parity": "100% BYTE-EXACT (fixed 0xA7 BER tag)"
+        },
+        {
+          "device": "GPU",
+          "speed": "0.3–0.6× init-bound",
+          "note": "bit-exact opt-in (CUDA init bound on 0.13s 111M)",
+          "time": "1.41s → 2.19s (A5000)",
+          "memory": "CUDA 13/12 (CPU default faster)",
+          "parity": "100% SHA-256 CPU=L40=A5000 CU13=CU12"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/blastfmt-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "blastfmt-fast-exact",
+        "pareto": "blastfmt-fast-pareto"
+      }
+    },
+    {
+      "id": "prodigal-fast",
+      "title": "prodigal-fast",
+      "track": "Metagenomics and gene prediction",
+      "path": "tools/prodigal-fast/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": "146–302×",
+          "note": "meta mode vs Prodigal 2.6.3 (RTX A5000)",
+          "time": "5853s → 19.4s (679 Mbp, 16 thr)",
+          "memory": "65M → 4.6G RAM + 2.2G VRAM",
+          "parity": "md5 = upstream"
+        },
+        {
+          "device": "CPU",
+          "speed": "6–701×",
+          "note": "meta 399× (16t) · v0.3.0: 1.75× single 1t (−27% RSS) / 1.18× meta vs v0.2.0",
+          "time": "4847s → 6.91s (679 Mbp meta, 64 thr)",
+          "memory": "58M → 1.9G RAM (0 VRAM)",
+          "parity": "Identical gbk/faa/fna"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/prodigal-fast/README.md",
+      "device": "GPU / CPU",
+      "targets": {
+        "exact": "prodigal-fast-exact",
+        "pareto": "prodigal-fast-pareto"
+      }
+    },
+    {
+      "id": "kaiju-fast",
+      "title": "kaiju-fast",
+      "track": "Metagenomics and gene prediction",
+      "path": "tools/kaiju-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "6.2–24.9×",
+          "note": "v0.3.0: 1.37× PE .gz 16t · 1.28× SE Greedy 1t · −48–54% RSS vs v0.2.0",
+          "time": "4.39s → 0.63s (PE Greedy, 16t) · 3.02s → 0.38s (report)",
+          "memory": "412M → 17.2M (−24× report, 0 VRAM)",
+          "parity": "100% byte-exact (23/23 verified · bidir .fmi)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/kaiju-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "kaiju-fast-exact",
+        "pareto": "kaiju-fast-pareto"
+      }
+    },
+    {
+      "id": "kraken2-fast",
+      "title": "kraken2-fast",
+      "track": "Metagenomics and gene prediction",
+      "path": "tools/kraken2-fast/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": "3.7–8.8×",
+          "note": "vs Kraken 2 wall (RTX A5000)",
+          "time": "35.25s → 4.12s (16M reads, 4 thr)",
+          "memory": "8.13G → 1.30G RAM + 8.3G VRAM",
+          "parity": "Byte-identical output"
+        },
+        {
+          "device": "CPU",
+          "speed": "3.9–11.1×",
+          "note": "vs Kraken 2 wall · v0.3.0: 1.52× SE 1t / 1.36× PE 8t / 1.33× PE 16t (−16% RSS) vs v0.2.0",
+          "time": "6.89s → 0.62s (4M reads, 32 thr)",
+          "memory": "8.70G → 8.20G RAM (0 VRAM)",
+          "parity": "Byte-identical output"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/kraken2-fast/README.md",
+      "device": "GPU / CPU",
+      "targets": {
+        "exact": "kraken2-fast-exact",
+        "pareto": "kraken2-fast-pareto"
+      }
+    },
+    {
+      "id": "metabat2-fast",
+      "title": "metabat2-fast",
+      "track": "Metagenomics and gene prediction",
+      "path": "tools/metabat2-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "43.0–65.8×",
+          "note": "43.7× 25k contigs (16t) · 43.0× 10k (16t) · 65.8× (1t, default CPU) · v0.2.0: 1.61× gz / 1.60× TNF (8t) · 1.40× (16t) vs v0.1.0",
+          "time": "130.5s → 2.83s (25k 16t) · 32.9s → 0.77s (10k 16t)",
+          "memory": "589 KB bin (0 VRAM)",
+          "parity": "100% purity & completeness (ARI=1.000)"
+        },
+        {
+          "device": "GPU",
+          "speed": "56.2–63.4×",
+          "note": "63.4× L40 · 58.0× A5000 (25k contigs / 626M pairs; k-NN 0.49s)",
+          "time": "130.5s → 2.06s (L40) · 2.25s (A5000)",
+          "memory": "~0.11G VRAM (--device gpu CUDA 13/12)",
+          "parity": "10-way CPU=CU13=CU12 byte-exact"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/metabat2-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "metabat2-fast-exact",
+        "pareto": "metabat2-fast-pareto"
+      }
+    },
+    {
+      "id": "mash-fast",
+      "title": "mash-fast",
+      "track": "Metagenomics and gene prediction",
+      "path": "tools/mash-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "5.3–13.8×",
+          "note": "13.8× dist · 5.3–7.2× sketch · +1.07–1.19× vs v0.1",
+          "time": "3.33s → 0.24s (1M dist, 16t) · 12.3s → 0.24s (250M sketch)",
+          "memory": "24.5M → 6.0M screen (0 VRAM)",
+          "parity": "100% byte-exact · bidirectional .msh interop"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/mash-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "mash-fast-exact",
+        "pareto": "mash-fast-pareto"
+      }
+    },
+    {
+      "id": "fastani-fast",
+      "title": "fastani-fast",
+      "track": "Metagenomics and gene prediction",
+      "path": "tools/fastani-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "7.5–81.3×",
+          "note": "12.5× 16×16 · +1.18–1.38× vs v0.1 (sketch 1.62×)",
+          "time": "7.40s → 0.59s (16×16, 16t) · 48.0s → 6.44s (1t)",
+          "memory": "548M → 247M RAM (−55%, 0 VRAM)",
+          "parity": "156/156 exact pairs (mean |ΔANI| 0.020%, 1t=16t)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/fastani-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "fastani-fast-exact",
+        "pareto": "fastani-fast-pareto"
+      }
+    },
+    {
+      "id": "infernal-fast",
+      "title": "infernal-fast",
+      "track": "RNA structure and annotation",
+      "path": "tools/infernal-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "1.3–10.0×",
+          "note": "6.83× --rfam · 6.00× minifam · 2.29× cmscan (16t, v0.3.0: 0.11→0.06s --rfam, −20–29% RSS vs v0.2.0)",
+          "time": "0.41s → 0.06s (--rfam) · 0.72s → 0.12s (minifam)",
+          "memory": "264M → 82M RAM (−69%, 0 VRAM)",
+          "parity": "100% sig · tRNA 39.9b --rfam OK · 1t=16t"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/infernal-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "infernal-fast-exact",
+        "pareto": "infernal-fast-pareto"
+      }
+    },
+    {
+      "id": "viennarna-fast",
+      "title": "viennarna-fast",
+      "track": "RNA structure and annotation",
+      "path": "tools/viennarna-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "4.0–61.5×",
+          "note": "61.5× MFE · 32.4× -p · +1.30× long MFE 16t (v0.2)",
+          "time": "24.0s → 0.39s (500 MFE) · 6.21s → 1.51s (2k, 16t)",
+          "memory": "10M → 65M RAM (836 KB bin, 0 VRAM)",
+          "parity": "100% 0.00 kcal/mol (2,000 MFE + 1,400 eval)"
+        },
+        {
+          "device": "GPU",
+          "speed": "4.3–40.6×",
+          "note": "40.6× vs 1t (500 MFE) · 4.34× vs 16t (2k, L40; verified on 5 GPU archs)",
+          "time": "24.0s → 0.59s (L40) · 6.21s → 1.43s (2k L40)",
+          "memory": "≤0.75G VRAM (--device gpu CUDA 13/12)",
+          "parity": "CPU=CU13=CU12 exact across 5 GPU archs"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/viennarna-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "viennarna-fast-exact",
+        "pareto": "viennarna-fast-pareto"
+      }
+    },
+    {
+      "id": "trnascan-fast",
+      "title": "trnascan-fast",
+      "track": "RNA structure and annotation",
+      "path": "tools/trnascan-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "121.3–528.0×",
+          "note": "528.0× E. coli · +2.82× -E / +2.77× -G · −48% RSS (v0.2)",
+          "time": "26.4s → 0.05s (E. coli) · 10.4s → 0.02s (Aquifex)",
+          "memory": "9M → 5M RAM (zero Perl, 0 VRAM)",
+          "parity": "99.61% recall (100% non-Undet) · 61/61 introns · 0 bp med"
+        },
+        {
+          "device": "GPU",
+          "speed": "18.5–24.1×",
+          "note": "24.1× L40 · 18.5× A5000 (94.1 Mbp metagenome; 21.9 ms Stage-1 GPU scan)",
+          "time": "~237s → 9.85s (L40) · 12.8s (A5000)",
+          "memory": "254–256M RSS (--device gpu CUDA 13/12)",
+          "parity": "100% byte-exact CPU=L40=A5000 CU13=CU12"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/trnascan-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "trnascan-fast-exact",
+        "pareto": "trnascan-fast-pareto"
+      }
+    },
+    {
+      "id": "seqkit-fast",
+      "title": "seqkit-fast",
+      "track": "Sequence files and genome analysis",
+      "path": "tools/seqkit-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "4.8–37.8×",
+          "note": "157× translate · 45.7× rmdup · 43.0× grep (v0.3.0: 2.90× sort, 2.67× stats 16t vs v0.2.0)",
+          "time": "15.8s → 0.42s (translate) · 3.71s → 0.24s (grep -s)",
+          "memory": "114M → 6.0M (grep -s, −19×) · 50M → 6M (1t, 0 VRAM)",
+          "parity": "100% byte-exact cmp (64/67 verified, 1t=16t)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/seqkit-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "seqkit-fast-exact",
+        "pareto": "seqkit-fast-pareto"
+      }
+    },
+    {
+      "id": "seqtk-fast",
+      "title": "seqtk-fast",
+      "track": "Sequence files and genome analysis",
+      "path": "tools/seqtk-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "10.3–63.0×",
+          "note": "63× comp (+1.33× v0.2) · 17.7× fqchk · 15.3× seq -r",
+          "time": "3.03s → 0.048s (1M comp) · 0.78s → 0.051s (seq -r)",
+          "memory": "2M → 5–34M RAM (0 VRAM)",
+          "parity": "48/48 exact MD5 across all 17 subcommands (1t=16t)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/seqtk-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "seqtk-fast-exact",
+        "pareto": "seqtk-fast-pareto"
+      }
+    },
+    {
+      "id": "ufasta-fast",
+      "title": "ufasta-fast",
+      "track": "Sequence files and genome analysis",
+      "path": "tools/ufasta-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "1.5–6.2×",
+          "note": "6.22× rc · 5.41× n50 -a (16t) · 2.06× sort · 1.67× hsort · v0.2.0: 5.59× format · 3.11× sizes · 2.60× one (16t) vs v0.1.0",
+          "time": "0.25s → 0.04s (rc) · 0.09s → 0.02s (n50)",
+          "memory": "102M → 102M RAM (0 VRAM)",
+          "parity": "107/107 + 7/7 98 MiB byte-exact SHA-256"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/ufasta-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "ufasta-fast-exact",
+        "pareto": "ufasta-fast-pareto"
+      }
+    },
+    {
+      "id": "bedtools-fast",
+      "title": "bedtools-fast",
+      "track": "Sequence files and genome analysis",
+      "path": "tools/bedtools-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "7.4–97.8×",
+          "note": "246× genomecov · 36.9× merge · 36.0× coverage (v0.3.0: 1.50× cov/sub 1t · 1.47× sort 8t vs v0.2.0)",
+          "time": "2.00s → 0.051s (coverage) · 1.58s → 0.041s (merge)",
+          "memory": "183M → 83M coverage · 88M intersect (0 VRAM)",
+          "parity": "10/10 480k + 69/69 exact MD5 (1t=16t)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/bedtools-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "bedtools-fast-exact",
+        "pareto": "bedtools-fast-pareto"
+      }
+    },
+    {
+      "id": "gcta-fast",
+      "title": "gcta-fast",
+      "track": "Sequence files and genome analysis",
+      "path": "tools/gcta-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "1.2–35.0×",
+          "note": "35.0× GRM c2k · 18.7× c1k · 9.2×/5.3× --pca · 2.56× --mlma",
+          "time": "112.51s → 3.21s (c2k) · 0.48s → 0.09s (PCA)",
+          "memory": "101M RAM (0 VRAM)",
+          "parity": "GRM diff=0.0 · PCA diff=0.0 · MLMA r=1.0000"
+        },
+        {
+          "device": "GPU",
+          "speed": "16.7–23.1×",
+          "note": "23.1× CU12 · 19.4× CU13 (A5000 FP64 c2k)",
+          "time": "112.51s → 4.88s (CU12) · 5.79s (CU13)",
+          "memory": "CUDA 13/12 (--device gpu)",
+          "parity": "100% SHA-256==CPU"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/gcta-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "gcta-fast-exact",
+        "pareto": "gcta-fast-pareto"
+      }
+    },
+    {
+      "id": "catpred-fast",
+      "title": "catpred-fast",
+      "track": "Python · Enzyme kinetics and function",
+      "path": "tools/catpred-fast/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": "1.6–7.2×",
+          "note": "L4",
+          "time": "18.96s warm (L4, 250–300p)",
+          "memory": "1.82G VRAM (100p)",
+          "parity": "Exact length-grouped"
+        },
+        {
+          "device": "CPU",
+          "speed": "~31× slower vs L4",
+          "note": "28–34× vs L4 warm · 16t AVX2 (no L40 receipt)",
+          "time": "42.89s (20p, 2.14s/seq · 1.56× faster than prior CPU)",
+          "memory": "3.7G RAM (0 VRAM)",
+          "parity": "Exact FP32 (≤2.4e-6)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/catpred-fast/README.md",
+      "device": "GPU / CPU",
+      "targets": {
+        "exact": "catpred-fast-exact",
+        "pareto": "catpred-fast-pareto"
+      }
+    },
+    {
+      "id": "proteinfertorch-fast",
+      "title": "proteinfertorch-fast",
+      "track": "Python · Enzyme kinetics and function",
+      "path": "tools/proteinfertorch-fast/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": "3–5×",
+          "note": "16× startup (24.3→1.5s) · L40 / L4",
+          "time": "5.30s (L40, 250p) · 5.13s (L4)",
+          "memory": "0.76G VRAM",
+          "parity": "Bit-exact (0.00e+00)"
+        },
+        {
+          "device": "CPU",
+          "speed": "5.0× slower vs L40",
+          "note": "8.3× inf vs L40 · 16t AVX2 (9.42 seq/s)",
+          "time": "10.62s (100p, 106ms/seq)",
+          "memory": "2.0G RAM (0 VRAM)",
+          "parity": "Exact FP32 (≤3.3e-6, 100% EC)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/proteinfertorch-fast/README.md",
+      "device": "GPU / CPU",
+      "targets": {
+        "exact": "proteinfertorch-fast-exact",
+        "pareto": "proteinfertorch-fast-pareto"
+      }
+    },
+    {
+      "id": "unizyme-fast",
+      "title": "unizyme-fast",
+      "track": "Python · Enzyme kinetics and function",
+      "path": "tools/unizyme-fast/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": "2.13×",
+          "note": "vs Flex · GPU DSSP 2.0.4 (L4)",
+          "time": "32.39s → 15.18s (12.4s cached, 25 PDB, L4)",
+          "memory": "4.24G → 3.16G head VRAM",
+          "parity": "r ≥ 0.99999977 · tm 0.013°C"
+        },
+        {
+          "device": "CPU",
+          "speed": "~4–12× slower vs L4",
+          "note": "4.0× on 177aa PDBs (~8–12× at 440aa) · 16t",
+          "time": "21.79s (9 PDB, 177aa mean)",
+          "memory": "~8G RAM (0 VRAM)",
+          "parity": "pH ≤6.8e-5, Tm ≤1.3e-4"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/unizyme-fast/README.md",
+      "device": "GPU / CPU",
+      "targets": {
+        "exact": "unizyme-fast-exact",
+        "pareto": "unizyme-fast-pareto"
+      }
+    },
+    {
+      "id": "netsolp-fast",
+      "title": "netsolp-fast",
+      "track": "Python · Protein properties and expression",
+      "path": "tools/netsolp-fast/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": ">300×",
+          "note": "vs ONNX CPU-fallback (L4)",
+          "time": "10.55s warm · 18.9s cold (300p, L4)",
+          "memory": "2.4G VRAM",
+          "parity": "Exact distilled ESM-1b"
+        },
+        {
+          "device": "CPU",
+          "speed": "67.9× slower vs L4",
+          "note": "37.9× vs L4 cold · 16t AVX2 (no L40 receipt)",
+          "time": "47.76s (20p, 2.39s/seq · 2.14× faster than prior CPU)",
+          "memory": "4.2G RAM (0 VRAM)",
+          "parity": "6.3e-3 sol vs ORT INT8"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/netsolp-fast/README.md",
+      "device": "GPU / CPU",
+      "targets": {
+        "exact": "netsolp-fast-exact",
+        "pareto": "netsolp-fast-pareto"
+      }
+    },
+    {
+      "id": "ephod-fast",
+      "title": "ephod-fast",
+      "track": "Python · Protein properties and expression",
+      "path": "tools/ephod-fast/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": "2.5–3.5×",
+          "note": "5.1–10× mmap load · L40 / L4",
+          "time": "10.8s (L40, 250p) · 12.75s (L4, 300p)",
+          "memory": "3.89G VRAM",
+          "parity": "Exact ESM-1v + RLAT"
+        },
+        {
+          "device": "CPU",
+          "speed": "34.6× slower vs L40",
+          "note": "57× inf vs L40 · 16t AVX2 (0.67 seq/s)",
+          "time": "29.88s (20p, 1.49s/seq · 1.87× faster than prior CPU)",
+          "memory": "4.3G RAM (0 VRAM)",
+          "parity": "Exact FP32 (max 2.2e-4 vs GPU)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/ephod-fast/README.md",
+      "device": "GPU / CPU",
+      "targets": {
+        "exact": "ephod-fast-exact",
+        "pareto": "ephod-fast-pareto"
+      }
+    },
+    {
+      "id": "monoyield-fast",
+      "title": "monoyield-fast",
+      "track": "Python · Protein properties and expression",
+      "path": "tools/monoyield-fast/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": "2.72×",
+          "note": "RTX 5090 · 1.22× L4",
+          "time": "101.85s → 37.41s (5090) · 65.16s (L4, 100p)",
+          "memory": "13.64G → 13.63G VRAM",
+          "parity": "Exact 0.000000 (2,400 rows)"
+        },
+        {
+          "device": "CPU",
+          "speed": "103× slower vs L4",
+          "note": "179× vs 5090 · 16t AVX2 (6B×5f BW-bound)",
+          "time": "267.6s (4p, 66.9s/seq)",
+          "memory": "27.3G RAM (0 VRAM)",
+          "parity": "Exact FP32 (4/4 finite)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/monoyield-fast/README.md",
+      "device": "GPU / CPU",
+      "targets": {
+        "exact": "monoyield-fast-exact",
+        "pareto": "monoyield-fast-pareto"
+      }
+    },
+    {
+      "id": "seq2topt-fast",
+      "title": "seq2topt-fast",
+      "track": "Python · Protein properties and expression",
+      "path": "tools/seq2topt-fast/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": "1.5–2.6×",
+          "note": "L4",
+          "time": "5.5–6.0s (300p, 2.0s inf, L4)",
+          "memory": "0.43G VRAM",
+          "parity": "Exact masked parity"
+        },
+        {
+          "device": "CPU",
+          "speed": "3.0× slower vs L4",
+          "note": "4.2× inf vs L4 · 16t AVX2 (17.5 seq/s)",
+          "time": "5.71s (100p, 57.1ms/seq)",
+          "memory": "0.76G RAM (0 VRAM)",
+          "parity": "Exact FP32 (≤1.4e-5)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/seq2topt-fast/README.md",
+      "device": "GPU / CPU",
+      "targets": {
+        "exact": "seq2topt-fast-exact",
+        "pareto": "seq2topt-fast-pareto"
+      }
+    },
+    {
+      "id": "canya-fast",
+      "title": "canya-fast",
+      "track": "Python · Protein properties and expression",
+      "path": "tools/canya-fast/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": "N/A (CPU TF 2.6)",
+          "note": "",
+          "time": "",
+          "memory": "",
+          "parity": ""
+        },
+        {
+          "device": "CPU",
+          "speed": "3.1×",
+          "note": "vs upstream CPU (4c) · 19.4 seq/s (16t)",
+          "time": "28s → 9s (250p, 4c) · 5.15s (100p, 16t)",
+          "memory": "436–449M RSS (0 VRAM)",
+          "parity": "Bit-exact (0.00e+00)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/canya-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "canya-fast-exact",
+        "pareto": "canya-fast-pareto"
+      }
+    },
+    {
+      "id": "tmbed-fast",
+      "title": "tmbed-fast",
+      "track": "Python · Membrane proteins and localization",
+      "path": "tools/tmbed-fast/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": "3.0×",
+          "note": "native ProtT5 · 1.49× Flex (L4)",
+          "time": "74.21s → ~24.5s (13.4s cached, 250p, L4)",
+          "memory": "9.24G → 3.67G VRAM",
+          "parity": "250/250 exact"
+        },
+        {
+          "device": "CPU",
+          "speed": "19.8× slower vs L4",
+          "note": "3.0× faster than PyTorch CPU · 16t AVX2",
+          "time": "38.85s (20p via native ProtT5; head 0.16s)",
+          "memory": "8.3G RAM (0 VRAM)",
+          "parity": "4/4 class & seg exact vs GPU"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/tmbed-fast/README.md",
+      "device": "GPU / CPU",
+      "targets": {
+        "exact": "tmbed-fast-exact",
+        "pareto": "tmbed-fast-pareto"
+      }
+    },
+    {
+      "id": "light-attention-fast",
+      "title": "light-attention-fast",
+      "track": "Python · Membrane proteins and localization",
+      "path": "tools/light-attention-fast/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": "2.9×",
+          "note": "9× cached · 1.55× Flex (L4)",
+          "time": "48.58s → ~16.5s (5.37s cached, 250p, L4)",
+          "memory": "11.12G → 3.67G VRAM",
+          "parity": "250/250 class · r=0.99999995"
+        },
+        {
+          "device": "CPU",
+          "speed": "27.9× slower vs L4",
+          "note": "uncached native ProtT5 · 16t AVX2",
+          "time": "36.89s (20p, 1.84s/seq)",
+          "memory": "8.3G RAM (0 VRAM)",
+          "parity": "4/4 class exact (≤6.0e-5 vs GPU)"
+        }
+      ],
+      "extra": false,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/light-attention-fast/README.md",
+      "device": "GPU / CPU",
+      "targets": {
+        "exact": "light-attention-fast-exact",
+        "pareto": "light-attention-fast-pareto"
+      }
+    },
+    {
+      "id": "jet2-fast",
+      "title": "jet2-fast",
+      "track": "Protein interfaces and surfaces",
+      "path": "tools/jet2-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "2738–5166×",
+          "note": "vs Java JET2+MUSCLE v3 (8 thr) · v0.2.0: 1.96× 2k / 1.90× 10k (1t) · 1.86× (8t) vs v0.1.0",
+          "time": "124–155s → 0.03–0.05s",
+          "memory": "858–963M → 8–11M RAM",
+          "parity": "GEMME Sp 0.995–0.998 (OXDA 0.958, DMS+)"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/jet2-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "jet2-fast-exact",
+        "pareto": "jet2-fast-pareto"
+      }
+    },
+    {
+      "id": "grasp-fast",
+      "title": "grasp-fast",
+      "track": "Protein interfaces and surfaces",
+      "path": "tools/grasp-fast/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": "140× e2e",
+          "note": "392× GNN",
+          "time": "88.1s → 0.63s (5 PDB)",
+          "memory": "n/r → 0.11G VRAM (108M)",
+          "parity": "r = 1.0000, 5/5"
+        },
+        {
+          "device": "CPU",
+          "speed": "80.7×",
+          "note": "4 thr · 72.3× (1 thr) · v0.2.0: 1.72× (8t, −60% RSS) · 1.68× (16t, −72% RSS) vs v0.1.0",
+          "time": "88.1s → 1.09s (4 thr)",
+          "memory": "n/r → <256M RAM (0 VRAM)",
+          "parity": "r = 1.0000, 5/5"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/grasp-fast/README.md",
+      "device": "GPU / CPU",
+      "targets": {
+        "exact": "grasp-fast-exact",
+        "pareto": "grasp-fast-pareto"
+      }
+    },
+    {
+      "id": "msms-fast",
+      "title": "msms-fast",
+      "track": "Protein interfaces and surfaces",
+      "path": "tools/msms-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "6.8–8.9×",
+          "note": "8.9× 7ua3A · +4.5× dense 3.5k 1t · +1.6× 32.7k ases (v0.2)",
+          "time": "5.98s → 0.67s (d=1.0) · 7.86s → 1.16s (d=3.0)",
+          "memory": "157M RAM (0 VRAM; fixes 1tim +4πR² bug)",
+          "parity": "SAS 0.000% · SES +0.03% (1crn) · 0.023 Å dist"
+        },
+        {
+          "device": "GPU",
+          "speed": "3.4–3.9×",
+          "note": "3.9× A5000 · 3.4× L40 (7ua3A 35.6k atoms, CUDA 13/12)",
+          "time": "5.98s → 1.54s (A5000) · 1.74s (L40)",
+          "memory": "43–74M VRAM (--device gpu CUDA 13/12)",
+          "parity": "24/24 CPU=L40=A5000 CU13=CU12 exact"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/msms-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "msms-fast-exact",
+        "pareto": "msms-fast-pareto"
+      }
+    },
+    {
+      "id": "trimal-fast",
+      "title": "trimal-fast",
+      "track": "Alignments, clustering and trees",
+      "path": "tools/trimal-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "17–411×",
+          "note": "105–170× -automated1 · +2.59× vs v0.1 (colsim 4.3×)",
+          "time": "16.1s → 0.11s (hemo4188) · 6.52s → 0.038s (long1000)",
+          "memory": "138M → 67M RAM (0 VRAM)",
+          "parity": "100% MD5 byte-identical (12 fmts, 1t=16t)"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/trimal-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "trimal-fast-exact",
+        "pareto": "trimal-fast-pareto"
+      }
+    },
+    {
+      "id": "mcl-fast",
+      "title": "mcl-fast",
+      "track": "Alignments, clustering and trees",
+      "path": "tools/mcl-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "8.7–16.3×",
+          "note": "16.3× 100k/3M · +1.50× 5k 1t · +1.14× 50k 16t (v0.2)",
+          "time": "20.4s → 1.25s (100k/3M) · 11.2s → 0.81s (50k/1.5M)",
+          "memory": "466M → 573M RAM (0 VRAM)",
+          "parity": "16/16 + 50k exact (ARI 1.000) · 100k ARI 0.99996"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/mcl-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "mcl-fast-exact",
+        "pareto": "mcl-fast-pareto"
+      }
+    },
+    {
+      "id": "newick-utils-fast",
+      "title": "newick-utils-fast",
+      "track": "Alignments, clustering and trees",
+      "path": "tools/newick-utils-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "21.6–2156×",
+          "note": "2,156× nw_distance -mm (1k; >4,700× 2k) · 22–28× bootstrap (16t) · v0.2.0: 2.39× 2k -mm (1t, −52% RSS) · 1.92× 1k×2k -mrn vs v0.1.0",
+          "time": "75.1s → 0.035s (1k -mm) · 5.19s → 0.195s (1k×2k reroot)",
+          "memory": "94M → 15M (100k, −6.2×) · 39M → 4M (stats, 0 VRAM)",
+          "parity": "60/60 100% byte-exact cmp (1t=16t)"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/newick-utils-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "newick-utils-fast-exact",
+        "pareto": "newick-utils-fast-pareto"
+      }
+    },
+    {
+      "id": "phylip-fast",
+      "title": "phylip-fast",
+      "track": "Alignments, clustering and trees",
+      "path": "tools/phylip-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "13.2–1590×",
+          "note": "1,590× protdist · +1.46× / −14.6× RSS seqboot (v0.2)",
+          "time": "421.5s → 0.265s (protdist) · 46.8s → 0.072s (dnadist)",
+          "memory": "30M → 7M (dnadist, −4.3×) · 4–158M (0 VRAM)",
+          "parity": "67/67 verified (RF=0 · ≤2e-6 · 1t=16t)"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/phylip-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "phylip-fast-exact",
+        "pareto": "phylip-fast-pareto"
+      }
+    },
+    {
+      "id": "fastme-fast",
+      "title": "fastme-fast",
+      "track": "Alignments, clustering and trees",
+      "path": "tools/fastme-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "15.4–>652×",
+          "note": ">652× DNA boot · +3.34× NNI · +1.76× 2k BioNJ (v0.2)",
+          "time": ">360s → 0.55s (100× boot) · 32.3s → 0.61s (2k BioNJ)",
+          "memory": "49M → 4.7M (−10.4× prot) · 373M → 126M (2k, 0 VRAM)",
+          "parity": "RF=0 · 13/13 DNA 0.00e+00 · 1t=16t"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/fastme-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "fastme-fast-exact",
+        "pareto": "fastme-fast-pareto"
+      }
+    },
+    {
+      "id": "iqtree-fast",
+      "title": "iqtree-fast",
+      "track": "Alignments, clustering and trees",
+      "path": "tools/iqtree-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "6.5–23.2×",
+          "note": "23.2× vs 1t / 6.5× vs 16t · +1.26–2.08× vs v0.1",
+          "time": "198.4s → 8.55s (1t) · 42.5s → 6.56s (16t)",
+          "memory": "54M → 50M (0 VRAM)",
+          "parity": "11/11 DNA+AA exact lnL · RF=0"
+        },
+        {
+          "device": "GPU",
+          "speed": "13.7–112.8×",
+          "note": "112.8× vs 1t / 24.1× vs 16t A5000 (64×/13.7× L40) · 16.2× 200×5000 -te",
+          "time": "198.4s → 1.76s (A5000 ML) · 21.7s → 1.34s (L40)",
+          "memory": "539M → 182M + 0.23–0.70G VRAM",
+          "parity": "CU13=CU12=L40=A5000 (0.00e+00 ΔlnL)"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/iqtree-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "iqtree-fast-exact",
+        "pareto": "iqtree-fast-pareto"
+      }
+    },
+    {
+      "id": "raxml-fast",
+      "title": "raxml-fast",
+      "track": "Alignments, clustering and trees",
+      "path": "tools/raxml-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "14.8–27.1×",
+          "note": "25.5–27.1× -f a AA · 23.4× DNA · +1.20× DNA 16t (v0.2)",
+          "time": "242.0s → 9.50s (AA -f a) · 86.4s → 5.84s (-f d)",
+          "memory": "Pure CPU (0 VRAM)",
+          "parity": "8/8 -f e models |ΔlnL|≤0.0014 · RF=0 · r≥0.99995"
+        },
+        {
+          "device": "GPU",
+          "speed": "39.6–64.0×",
+          "note": "64.0× H100 -f a AA N=100 · 39.6× H100 -f d AA (L40/A5000/A40/RTX 5090 verified)",
+          "time": "242.0s → 3.78s (H100 -f a) · 86.4s → 2.18s (-f d)",
+          "memory": "0.28–1.54G VRAM (--device gpu CUDA 13/12)",
+          "parity": "12-way CPU=CU13=CU12 byte-exact"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/raxml-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "raxml-fast-exact",
+        "pareto": "raxml-fast-pareto"
+      }
+    },
+    {
+      "id": "dialignt-fast",
+      "title": "dialignt-fast",
+      "track": "Alignments, clustering and trees",
+      "path": "tools/dialignt-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "71.7–107.5×",
+          "note": "107.5× dna_50 · 86.9× dna_100 · 79.8× dhfr_50 · 71.7× dhfr_200 (16t, default CPU) · v0.2.0: 1.50× prot S1 (1t–16t) · 1.51× prot_200 (8t) vs v0.1.0",
+          "time": "11.82s → 0.11s (dna_50) · 51.98s → 0.73s (dhfr_200)",
+          "memory": "11M → 8M RAM (0 VRAM)",
+          "parity": "SP 0.97–1.02× (beats stock 7/9) · 96–98% F1"
+        },
+        {
+          "device": "GPU",
+          "speed": "24.9–34.0×",
+          "note": "34.0× A5000 · 27.5× L40 (dna_100) · 24.9× A5000 (dhfr_200)",
+          "time": "33.28s → 0.98s (A5000) · 51.98s → 2.09s (dhfr_200)",
+          "memory": "0.30–0.53G VRAM (--device gpu CUDA 13/12)",
+          "parity": "36/36 GPU=CPU 100% bit-exact"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/dialignt-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "dialignt-fast-exact",
+        "pareto": "dialignt-fast-pareto"
+      }
+    },
+    {
+      "id": "cutadapt-fast",
+      "title": "cutadapt-fast",
+      "track": "Read quality and merging",
+      "path": "tools/cutadapt-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "7.0–90.2×",
+          "note": "10.3× PE 16t · 7.49× SE 1t · 1.50× PE .gz · v0.3.0: 4.09× IUPAC-N 1t / 3.90× 8t · 1.11× PE .gz (−20–25% RSS) vs v0.2.0",
+          "time": "1.50s → 0.119s (PE 16t) · 4.40s → 2.05s (PE .gz)",
+          "memory": "78M → 44M (−44% <57M stk, 0 VRAM)",
+          "parity": "100% exact MD5 · N-wildcard + --info-file"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/cutadapt-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "cutadapt-fast-exact",
+        "pareto": "cutadapt-fast-pareto"
+      }
+    },
+    {
+      "id": "trimmomatic-fast",
+      "title": "trimmomatic-fast",
+      "track": "Read quality and merging",
+      "path": "tools/trimmomatic-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "11.0–86.9×",
+          "note": "22.5× SE .gz · 18.9× PE .gz · 18.2× PE 8t (v0.3.0: 1.15–1.16× plain 8t, −20% RSS vs v0.2.0)",
+          "time": "14.43s → 1.29s (SE .gz) · 13.95s → 2.66s (PE .gz)",
+          "memory": "2.43G → 30M SE .gz (−53% vs v0.1, 0 VRAM)",
+          "parity": "8/8 exact SHA-256 · no MT deadlock (rc=1)"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/trimmomatic-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "trimmomatic-fast-exact",
+        "pareto": "trimmomatic-fast-pareto"
+      }
+    },
+    {
+      "id": "fastqc-fast",
+      "title": "fastqc-fast",
+      "track": "Read quality and merging",
+      "path": "tools/fastqc-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "6.8–33.4×",
+          "note": "72.3× SAM · 64.8× varlen · 62.9× 500k FQ (v0.3.0: 3.64× SAM, 1.50× SE 1t vs v0.2.0)",
+          "time": "4.27s → 0.059s (SAM, 16t) · 5.35s → 0.085s (500k)",
+          "memory": "369M → 31M (−12×, 0 VRAM)",
+          "parity": "9/9 bit-exact · L→L−2 Q=10 varlen OK"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/fastqc-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "fastqc-fast-exact",
+        "pareto": "fastqc-fast-pareto"
+      }
+    },
+    {
+      "id": "bbmerge-fast",
+      "title": "bbmerge-fast",
+      "track": "Read quality and merging",
+      "path": "tools/bbmerge-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "3.2–13.1×",
+          "note": "3.6× 500k .fq.gz (10–13× CPU; 23–41× on 10k) · v0.2.0: 2.07× plain / 1.61× gz (1t) · −2.6× RSS (8t) vs v0.1.0",
+          "time": "3.22s → 0.89s (500k .fq.gz, 16t) · 15.2s → 4.74s (1t)",
+          "memory": "515M → 5.0M (−103× 1t) · 311M → 70M (16t, 0 VRAM)",
+          "parity": "100% seq/qual exact (18/18 verified, 99% agree, 1t=16t)"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/bbmerge-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "bbmerge-fast-exact",
+        "pareto": "bbmerge-fast-pareto"
+      }
+    },
+    {
+      "id": "pear-fast",
+      "title": "pear-fast",
+      "track": "Read quality and merging",
+      "path": "tools/pear-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "9.2–30.3×",
+          "note": "30.3× 1t (+2.02× .fq.gz / +2.01× plain v0.2) · +1.40× 16t",
+          "time": "5.42s → 0.37s (100k 16t) · 77.0s → 2.54s (1t)",
+          "memory": "114M → 19M RAM 1t (0 VRAM)",
+          "parity": "100.00% byte-exact SHA256 vs PEAR 0.9.2 (100k PE250)"
+        },
+        {
+          "device": "GPU",
+          "speed": "33.3–51.0×",
+          "note": "51.0× A5000 · 50.3× L40 vs 1t (100k PE 250bp) · 33.5× A5000 (200k PE 150bp)",
+          "time": "77.0s → 1.51s (A5000) · 1.53s (L40)",
+          "memory": "0.26–0.48G VRAM (--device gpu CUDA 13/12)",
+          "parity": "10-way CPU=CU13=CU12 byte-exact"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/pear-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "pear-fast-exact",
+        "pareto": "pear-fast-pareto"
+      }
+    },
+    {
+      "id": "mummer-fast",
+      "title": "mummer-fast",
+      "track": "Genome comparison and assembly",
+      "path": "tools/mummer-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "14.4–18.7×",
+          "note": "18.7× nucmer (+1.29× v0.2) · +1.83× show-snps · +1.32× mummer",
+          "time": "10.3s → 0.55s (5 Mb nucmer) · 8.94s → 0.62s (mummer)",
+          "memory": "82M → 106–111M (16t parallel SA, 0 VRAM)",
+          "parity": "38/38 byte-exact · 100% SNPs · bidir .delta"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/mummer-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "mummer-fast-exact",
+        "pareto": "mummer-fast-pareto"
+      }
+    },
+    {
+      "id": "vsearch-fast",
+      "title": "vsearch-fast",
+      "track": "Genome comparison and assembly",
+      "path": "tools/vsearch-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "6.0–62.8×",
+          "note": "12.2× usearch_global 1t · 2.52× derep 16t · v0.3.0: 1.54× usearch_global (1t) / 1.36× (16t) · 1.30× derep (8t) · 1.14× cluster_fast vs v0.2.0",
+          "time": "15.6s → 9.09s (1t) · 2.97s → 1.32s (16t)",
+          "memory": "34–154M RAM (zero libz, 0 VRAM)",
+          "parity": "8/8 SHA-256 bit-exact vs v0.1.0 (1t=16t)"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/vsearch-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "vsearch-fast-exact",
+        "pareto": "vsearch-fast-pareto"
+      }
+    },
+    {
+      "id": "jellyfish-fast",
+      "title": "jellyfish-fast",
+      "track": "Genome comparison and assembly",
+      "path": "tools/jellyfish-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "6.5–10.9×",
+          "note": "10.9× 1t / 6.5× 16t FASTQ · +3.25× dump · +2.58× query (v0.2)",
+          "time": "83.9s → 8.28s (1t) · 8.94s → 1.37s (16t)",
+          "memory": "681 KB bin (0 VRAM)",
+          "parity": "100.00% exact vs Jellyfish 2.3.0 (diff=0)"
+        },
+        {
+          "device": "GPU",
+          "speed": "18.4–22.7×",
+          "note": "22.7× A5000 · 20.4× L40 vs 1t (450 Mbp FASTQ k=21 -C)",
+          "time": "83.9s → 3.69s (A5000) · 3.98s (L40)",
+          "memory": "1.8–2.0G VRAM (--device gpu CUDA 13/12)",
+          "parity": "100% bit-exact .jf SHA256 (CPU=CU13=CU12)"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/jellyfish-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "jellyfish-fast-exact",
+        "pareto": "jellyfish-fast-pareto"
+      }
+    },
+    {
+      "id": "kmc-fast",
+      "title": "kmc-fast",
+      "track": "Genome comparison and assembly",
+      "path": "tools/kmc-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "4.9–42.6×",
+          "note": "42.6× Aquifex · +3.50× kmc_dump 16t · −58% RSS (v0.2)",
+          "time": "2.13s → 0.05s (Aquifex) · 4.15s → 0.85s (450M)",
+          "memory": "728 KB bin (zero disk spill, 0 VRAM)",
+          "parity": "100.00% exact (diff=0) across 30 cases + 5 subtools"
+        },
+        {
+          "device": "GPU",
+          "speed": "7.8–9.1×",
+          "note": "9.1× A5000 · 7.8× L40 vs 1t (450 Mbp FASTQ k=25)",
+          "time": "22.36s → 2.47s (A5000) · 2.85s (L40)",
+          "memory": "1.8–2.3G VRAM (--device gpu CUDA 13/12)",
+          "parity": "100% bit-exact .kmc_pre/.kmc_suf CPU=GPU"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/kmc-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "kmc-fast-exact",
+        "pareto": "kmc-fast-pareto"
+      }
+    },
+    {
+      "id": "velvet-fast",
+      "title": "velvet-fast",
+      "track": "Genome comparison and assembly",
+      "path": "tools/velvet-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "2.2–2.8×",
+          "note": "2.78× shovill · 2.62× E. coli PE 500k · 2.24× SE 1M (16t, default CPU)",
+          "time": "36.57s → 13.96s (PE) · 22.53s → 8.11s (shovill)",
+          "memory": "0 VRAM (AVX-512 / AVX2)",
+          "parity": "N50 11.8k vs 13.4k · max 44.3k · rec 99.1%"
+        },
+        {
+          "device": "GPU",
+          "speed": "2.1–2.4×",
+          "note": "2.43× A5000 CU12 · 2.12× L40 CU13 (E. coli PE 500k)",
+          "time": "36.57s → 15.03s (A5000) · 17.26s (L40)",
+          "memory": "0.89G RAM (--device gpu CUDA 13/12)",
+          "parity": "7/7 SHA-256 CPU=L40 CU13=A5000 CU12"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/velvet-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "velvet-fast-exact",
+        "pareto": "velvet-fast-pareto"
+      }
+    },
+    {
+      "id": "idba-fast",
+      "title": "idba-fast",
+      "track": "Genome comparison and assembly",
+      "path": "tools/idba-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "2.9–12.0×",
+          "note": "12.0× fq2fa (2M RSS) · 2.85× idba_ud 16t (+34% vs v0.1, v0.2.0)",
+          "time": "0.24s → 0.02s (fq2fa) · 7.97s → 2.80s (idba_ud)",
+          "memory": "20M → 2M (fq2fa) · 314M RAM (0 VRAM)",
+          "parity": "KMER31 J=99.81% · 100% prec · bit-exact vs v0.1"
+        },
+        {
+          "device": "GPU",
+          "speed": "3.0–3.4×",
+          "note": "3.40× L40 CU12 · 3.09× A5000 CU12 (shovill idba_ud)",
+          "time": "27.5s → 8.09s (L40) · 8.91s (A5000)",
+          "memory": "0.64G RAM (--device gpu CUDA 13/12)",
+          "parity": "100% SHA-256 CPU=L40=A5000 CU13=CU12"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/idba-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "idba-fast-exact",
+        "pareto": "idba-fast-pareto"
+      }
+    },
+    {
+      "id": "soapdenovo2-fast",
+      "title": "soapdenovo2-fast",
+      "track": "Genome comparison and assembly",
+      "path": "tools/soapdenovo2-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "4.4–10.4×",
+          "note": "10.42× 16t / 10.05× 8t (250k PE100) · 10.38× shovill · v0.2.0",
+          "time": "4.81s → 0.48s (8t) · 0.46s (16t)",
+          "memory": "825M → 75M RAM (−11×, 0 VRAM)",
+          "parity": "J-31=0.9941 · RC anchor fixed · bit-exact"
+        },
+        {
+          "device": "GPU",
+          "speed": "3.2–4.2×",
+          "note": "4.15× L40 CU13 (E. coli 500k) · 3.67× A5000 · 3.23× shovill",
+          "time": "110.60s → 26.65s (L40) · 12.53s → 3.88s (L40)",
+          "memory": "CUDA 13/12 (--device gpu)",
+          "parity": "100% SHA-256 CPU=L40=A5000 CU13=CU12"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/soapdenovo2-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "soapdenovo2-fast-exact",
+        "pareto": "soapdenovo2-fast-pareto"
+      }
+    },
+    {
+      "id": "minimap2-fast",
+      "title": "minimap2-fast",
+      "track": "Mapping and transcript assembly",
+      "path": "tools/minimap2-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "1.1–2.0×",
+          "note": "1.86× asm5 · 1.76× ont PAF · 1.31× ont -c · 1.02× sr PE · v0.3.0: 1.40× hifi / 1.37× ont -c & sr PE (16t, −21–24% RSS) vs v0.2.0",
+          "time": "0.81s → 0.46s (ONT PAF) · 2.24s → 1.73s (sr)",
+          "memory": "620M → 259M ONT -c (−58%, 0 VRAM)",
+          "parity": "97.5–98.5% / 100% strand · bit-exact vs v0.1"
+        },
+        {
+          "device": "GPU",
+          "speed": "4.8–8.8×",
+          "note": "8.79× map-hifi · 6.43× map-ont (A5000; 7.98×/6.15× L4) · 2.17× sr PE SAM",
+          "time": "9.67s → 1.10s (HiFi) · 10.7s → 1.66s (ONT)",
+          "memory": "0.40–1.01G VRAM (--device gpu CUDA 13/12)",
+          "parity": "CPU=CU13=CU12 exact across L4/A5000/L40"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/minimap2-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "minimap2-fast-exact",
+        "pareto": "minimap2-fast-pareto"
+      }
+    },
+    {
+      "id": "star-fast",
+      "title": "star-fast",
+      "track": "Mapping and transcript assembly",
+      "path": "tools/star-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "13.4–34.2×",
+          "note": "v0.3.0: 3.05× SE 16t (50.8× stk) · 2.57× PE 16t (~205× stk) · 2.36× .fq.gz · 1.97× BAM vs v0.2.0",
+          "time": "59.9s → 0.89s (PE) · 8.90s → 0.46s (idx)",
+          "memory": "2.76G → 193M RAM (−14.3×, 0 VRAM)",
+          "parity": "SJ rec 0.9997 · Gene r=0.9972 · bit-exact"
+        },
+        {
+          "device": "GPU",
+          "speed": "16.1–19.9×",
+          "note": "19.9× H100 · 16.4× A5000 · 16.1× L40 (PE 100k pairs; 1.37× over 1t CPU on L40)",
+          "time": "34.6s → 1.74s (H100) · 2.11s (A5000) · 2.15s (L40)",
+          "memory": "2.91G → 474–501M RAM (--device gpu CUDA 13/12)",
+          "parity": "CPU=CU13=CU12 exact (L40/A5000/H100)"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/star-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "star-fast-exact",
+        "pareto": "star-fast-pareto"
+      }
+    },
+    {
+      "id": "bowtie1-fast",
+      "title": "bowtie1-fast",
+      "track": "Mapping and transcript assembly",
+      "path": "tools/bowtie1-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "2.3–5.2×",
+          "note": "5.19× -v 0 16t / -v 2 1t · 4.96× bowtie-build · 3.53× -n 2 16t · v0.2.0: 2.55× PE -v 2 (1t) · 1.46× (8t) · 1.27× SE -v 0 (16t) vs v0.1.0",
+          "time": "3.53s → 0.68s (1M -v 0) · 3.37s → 0.68s (build)",
+          "memory": "9M → 56M RAM (0 VRAM, AVX-512 / AVX2)",
+          "parity": "100.00% mapped · bidir .ebwt diff=0"
+        },
+        {
+          "device": "GPU",
+          "speed": "13.3–21.0×",
+          "note": "21.0× A5000 / 18.8× L40 (-v 2 vs 1t) · 15.2× A5000 (-n 2 vs 1t)",
+          "time": "29.82s → 1.42s (A5000) · 22.16s → 1.46s (A5000)",
+          "memory": "0.25–0.63G VRAM (--device gpu CUDA 13/12)",
+          "parity": "100.000% SHA-256 CPU=L40=A5000 CU13=CU12"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/bowtie1-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "bowtie1-fast-exact",
+        "pareto": "bowtie1-fast-pareto"
+      }
+    },
+    {
+      "id": "gmap-fast",
+      "title": "gmap-fast",
+      "track": "Mapping and transcript assembly",
+      "path": "tools/gmap-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "1.2–19.8×",
+          "note": "41.6× 1t / 16.4× 16t gmap · v0.3.0: 3.25× gmap 16t / 1.77× gsnap SE vs v0.2.0",
+          "time": "14.99s → 0.36s (1t) · 1.31s → 0.08s (16t)",
+          "memory": "448M → 226M RAM (0 VRAM)",
+          "parity": "gmap jF1=99.74% · gsnap jF1=97.83% (1 FP)"
+        },
+        {
+          "device": "GPU",
+          "speed": "0.3–1.3×",
+          "note": "1.32× CU12 / 1.22× CU13 SE · 0.51× PE (H2D/D2H, CPU default)",
+          "time": "2.37s → 1.79s (A40 SE)",
+          "memory": "CUDA 13/12 (--device cuda)",
+          "parity": "100% SHA-256 CPU=CU13=CU12"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/gmap-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "gmap-fast-exact",
+        "pareto": "gmap-fast-pareto"
+      }
+    },
+    {
+      "id": "cufflinks-fast",
+      "title": "cufflinks-fast",
+      "track": "Mapping and transcript assembly",
+      "path": "tools/cufflinks-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "12.1–19.8×",
+          "note": "19.8× SAM / 17.7× BAM (-G) · 12.8× SAM / 12.1× BAM (de novo) · v0.2.0",
+          "time": "3.36s → 0.17s (SAM) · 2.55s → 0.20s (de novo)",
+          "memory": "39.4M → 19.0M RAM (0 VRAM)",
+          "parity": "r=0.999107 · -u rescue EM · bit-exact vs v0.1.0"
+        },
+        {
+          "device": "GPU",
+          "speed": "2.1×",
+          "note": "2.1× L40 CU13 (200k spliced PE BAM -G)",
+          "time": "1.84s → 0.88s (L40)",
+          "memory": "CUDA 13/12 (--device gpu)",
+          "parity": "100% SHA-256==CPU"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/cufflinks-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "cufflinks-fast-exact",
+        "pareto": "cufflinks-fast-pareto"
+      }
+    },
+    {
+      "id": "aragorn-fast",
+      "title": "aragorn-fast",
+      "track": "Sequence features and annotation",
+      "path": "tools/aragorn-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "16.9–69.9×",
+          "note": "69.9× introns · +1.33× bact / +1.28× -mt (v0.2)",
+          "time": "22.2s → 0.55s (63M meta) · 5.59s → 0.08s (archaea -i)",
+          "memory": "2M → 7–73M RAM (0 VRAM)",
+          "parity": "36/36 exact 0B diff (Prokka -w, -q, -mt, 1t=16t)"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/aragorn-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "aragorn-fast-exact",
+        "pareto": "aragorn-fast-pareto"
+      }
+    },
+    {
+      "id": "barrnap-fast",
+      "title": "barrnap-fast",
+      "track": "Sequence features and annotation",
+      "path": "tools/barrnap-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "5.7–58.1×",
+          "note": "9.6× bac (+1.50× v0.2, −40% RSS) · +1.40× arc · +1.37× euk",
+          "time": "1.39s → 0.15s (E. coli, 16t) · 51.1s → 0.88s (56M)",
+          "memory": "3.16G → 251M RAM (−12.6×, 0 VRAM)",
+          "parity": "100% hits across 4 kingdoms (264/264 0bp diff, 1t=16t)"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/barrnap-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "barrnap-fast-exact",
+        "pareto": "barrnap-fast-pareto"
+      }
+    },
+    {
+      "id": "glimmer3-fast",
+      "title": "glimmer3-fast",
+      "track": "Sequence features and annotation",
+      "path": "tools/glimmer3-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "14.4–92.5×",
+          "note": "92.5× build-icm · +1.94× 20m glimmer3 -l · +1.85× 5m (v0.2)",
+          "time": "104.3s → 1.13s (build-icm) · 35.4s → 0.78s (5 Mbp)",
+          "memory": "11–337M RAM (zero libstdc++, 0 VRAM)",
+          "parity": "bidir .icm · 98.8–99.5% stop · 1t=16t"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/glimmer3-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "glimmer3-fast-exact",
+        "pareto": "glimmer3-fast-pareto"
+      }
+    },
+    {
+      "id": "fimo-fast",
+      "title": "fimo-fast",
+      "track": "Sequence features and annotation",
+      "path": "tools/fimo-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "22.4–445×",
+          "note": "445× fimo DNA (+1.77× v0.2) · +1.78× mast · −33% RSS",
+          "time": "467s → 1.05s (50 motifs × 37.9M) · 38.0s → 0.31s",
+          "memory": "4–294M → 98–142M RAM (0 VRAM)",
+          "parity": "99.1–99.9% recall · r=0.99998 · 1t=16t"
+        },
+        {
+          "device": "GPU",
+          "speed": "46–299×",
+          "note": "299× fimo E2E (3,797× GPU scan) · 49× prot · 46× mast (L40/L4/A5000)",
+          "time": "467s → 1.56s (0.12s scan L40) · 58.9s → 1.15s",
+          "memory": "0.24–0.48G VRAM (--device gpu CUDA 13/12)",
+          "parity": "CPU=CU13=CU12 exact (14/14 configs)"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/fimo-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "fimo-fast-exact",
+        "pareto": "fimo-fast-pareto"
+      }
+    },
+    {
+      "id": "minced-fast",
+      "title": "minced-fast",
+      "track": "Sequence features and annotation",
+      "path": "tools/minced-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "19.9–38.5×",
+          "note": "38.5× 111M (+1.53× 1t / +1.17× 16t v0.2) · 22.1× 2.9M",
+          "time": "7.02s → 0.18s (111M 16t) · 0.62s → 0.028s (2.9M)",
+          "memory": "1.41G → 108M RAM (−13×, 0 VRAM)",
+          "parity": "100% byte-exact vs Java MinCED (7 genomes + 111M)"
+        },
+        {
+          "device": "GPU",
+          "speed": "9.7–10.8×",
+          "note": "10.8× A5000 · 9.7× L40 (111.3 Mbp metagenome incl. CUDA init)",
+          "time": "7.02s → 0.65s (A5000) · 0.72s (L40)",
+          "memory": "0.32–0.54G VRAM (--device gpu CUDA 13/12)",
+          "parity": "10-way CPU=CU13=CU12 byte-exact"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/minced-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "minced-fast-exact",
+        "pareto": "minced-fast-pareto"
+      }
+    },
+    {
+      "id": "pilercr-fast",
+      "title": "pilercr-fast",
+      "track": "Sequence features and annotation",
+      "path": "tools/pilercr-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "21.2–64.4×",
+          "note": "64.4× meta (+2.57× 1t / +4.42× scan v0.2) · −32.5% .gz RSS",
+          "time": "18.68s → 0.29s (99.5M 16t) · 1.04s → 0.049s (2.9M)",
+          "memory": "142M → 99M RAM (0 VRAM)",
+          "parity": "49/49 (100%) recall & exact consensus · 0/80 FPs"
+        },
+        {
+          "device": "GPU",
+          "speed": "13.8–16.7×",
+          "note": "16.7× L40 · 15.1× A5000 · 13.8× A40 (99.5 Mbp metagenome)",
+          "time": "18.68s → 1.12s (L40) · 1.24s (A5000)",
+          "memory": "257–278M RSS (--device gpu CUDA 13/12)",
+          "parity": "CPU=CU13=CU12 byte-exact (L40/A5000/A40)"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/pilercr-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "pilercr-fast-exact",
+        "pareto": "pilercr-fast-pareto"
+      }
+    },
+    {
+      "id": "gffread-fast",
+      "title": "gffread-fast",
+      "track": "Sequence features and annotation",
+      "path": "tools/gffread-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "5.0–16.4×",
+          "note": "16.39× cuffcompare 50k · 5.42× 100k -w/-x/-y · 5.06× 50k (v0.2.0)",
+          "time": "3.85s → 0.71s (100k) · 11.64s → 0.71s (cc)",
+          "memory": "304M → 154M RAM (−49%, 0 VRAM)",
+          "parity": "50k/50k exact · bit-exact vs v0.1.0"
+        },
+        {
+          "device": "GPU",
+          "speed": "1.9–2.0×",
+          "note": "2.01× A5000 CU12 · 1.89× L40 CU13 (100k -w/-x/-y)",
+          "time": "3.03s → 1.51s (A5000) · 1.60s (L40)",
+          "memory": "CUDA 13/12 (--device gpu)",
+          "parity": "100% SHA-256 CPU=L40 CU13=A5000 CU12"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/gffread-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "gffread-fast-exact",
+        "pareto": "gffread-fast-pareto"
+      }
+    },
+    {
+      "id": "picard-fast",
+      "title": "picard-fast",
+      "track": "Files, intervals and variants",
+      "path": "tools/picard-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "8.9–33.3×",
+          "note": "10.3× MarkDuplicates · 9.5× SortSam · 33.3× metrics (16t) · v0.2.0: 1.35× RG (8t) · 1.12× SortSam (16t) · −22% RG RSS vs v0.1.0",
+          "time": "11.9s → 1.16s (MarkDup) · 3.93s → 0.118s (AlignMetrics)",
+          "memory": "3.82G → 32–74M (−51–118×, 0 VRAM)",
+          "parity": "100% exact (20/20 verified · bidir .bai)"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/picard-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "picard-fast-exact",
+        "pareto": "picard-fast-pareto"
+      }
+    },
+    {
+      "id": "bedops-fast",
+      "title": "bedops-fast",
+      "track": "Files, intervals and variants",
+      "path": "tools/bedops-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "16.4–36.7×",
+          "note": "40.3× bedmap · 31.6× -u · 24.5× -i (v0.3.0: 1.36–1.47× 16t vs v0.2.0)",
+          "time": "1.19s → 0.027s (bedmap 500K) · 0.63s → 0.036s (sort-bed)",
+          "memory": "35M → 29M -i · 39–53M RAM (0 VRAM)",
+          "parity": "EXACT · --kth 0.0 fixed · #11B exact"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/bedops-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "bedops-fast-exact",
+        "pareto": "bedops-fast-pareto"
+      }
+    },
+    {
+      "id": "bcftools-fast",
+      "title": "bcftools-fast",
+      "track": "Files, intervals and variants",
+      "path": "tools/bcftools-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "6.7–18.3×",
+          "note": "9.40× view gz · 9.29× index · 8.23× filter · 7.27× stats (8t) · v0.3.0: 2.04× bcf→vcf (1t) / 1.50× (8t) · 1.40× view flt (8t) · 1.24× view gz (16t) vs v0.2.0",
+          "time": "0.94s → 0.10s (view) · 0.65s → 0.07s (csi)",
+          "memory": "26M → 19M bcf→vcf (−27%, 0 VRAM)",
+          "parity": "100% EXACT (AF bin drift fixed) · bidir CSI"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/bcftools-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "bcftools-fast-exact",
+        "pareto": "bcftools-fast-pareto"
+      }
+    },
+    {
+      "id": "cdbfasta-fast",
+      "title": "cdbfasta-fast",
+      "track": "Files, intervals and variants",
+      "path": "tools/cdbfasta-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "6.7–40.6×",
+          "note": "40.6× SwissProt -m (3M keys) · 12.0× 575k · 6.7× 2M FASTQ · 3.5× cdbyank (16t) · v0.2.0: 1.85× FASTQ / 1.78× FASTA CPU · 1.94× -i (8t) vs v0.1.0",
+          "time": "21.13s → 0.52s (-m) · 1.68s → 0.14s (575k)",
+          "memory": "0 VRAM (AVX-512 / AVX2)",
+          "parity": "100.00% BIT-EXACT .cidx & cdbyank + bidir stock"
+        },
+        {
+          "device": "GPU",
+          "speed": "3.0–3.6×",
+          "note": "3.6× L40 / 3.3× A5000 2M FASTQ · 3.0× A5000 575k",
+          "time": "3.36s → 0.94s (L40) · 1.68s → 0.56s (A5000)",
+          "memory": "0.34G VRAM (--device gpu CUDA 13/12)",
+          "parity": "100.00% BIT-EXACT Stock=CPU=CU13=CU12"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/cdbfasta-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "cdbfasta-fast-exact",
+        "pareto": "cdbfasta-fast-pareto"
+      }
+    },
+    {
+      "id": "varscan-fast",
+      "title": "varscan-fast",
+      "track": "Files, intervals and variants",
+      "path": "tools/varscan-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "44–549×",
+          "note": "549.3× indel · 440.8× cns · 434.5× snp · 386.7× somatic (16t, v0.2.0)",
+          "time": "16.48s → 0.03s (indel) · 17.38s → 0.04s (snp)",
+          "memory": "1.56G → 70M RAM (−22×, 0 VRAM)",
+          "parity": "100% SHA-256 == Java 2.3.7 (US locale)"
+        },
+        {
+          "device": "GPU",
+          "speed": "14.2–32.9×",
+          "note": "32.9× A5000 / 25.9× L40 (500k×4s) · 28.0× A5000 (2M)",
+          "time": "34.72s → 1.06s (A5000) · 42.76s → 1.53s (A5000)",
+          "memory": "0.28–0.51G RAM (--device gpu CUDA 13/12)",
+          "parity": "100% SHA-256 Stock=CPU=L40=A5000"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/varscan-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "varscan-fast-exact",
+        "pareto": "varscan-fast-pareto"
+      }
+    },
+    {
+      "id": "fastp-fast",
+      "title": "fastp-fast",
+      "track": "Read processing and mapping",
+      "path": "tools/fastp-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "3.8–18.4×",
+          "note": "8.88× PE 1t · 6.87× PE 16t · 2.21× PE .gz · v0.3.0: −8–32% RSS, 1.07–1.09× user CPU vs v0.2.0",
+          "time": "7.01s → 1.02s (1t) · 1.86s → 0.32s (16t)",
+          "memory": "1.65G → 6.3M (1t) · 291M → 184M .gz (−37%)",
+          "parity": "100% exact SHA-256 · both-failed --failed_out"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/fastp-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "fastp-fast-exact",
+        "pareto": "fastp-fast-pareto"
+      }
+    },
+    {
+      "id": "bbduk-fast",
+      "title": "bbduk-fast",
+      "track": "Read processing and mapping",
+      "path": "tools/bbduk-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "3.6–5.2×",
+          "note": "5.2× 1M PE adapt+qtrim (16t; 8–22× on 30k) · 4.7× PhiX · v0.2.0: −13.5% PhiX / −7.3% PE CPU (8t) · −22% qtrim RSS vs v0.1.0",
+          "time": "3.43s → 0.66s (1M PE, 16t) · 11.2s → 2.39s (PhiX, 1t)",
+          "memory": "711M → 115M (−6.2×) · 367M → 5M (1t, −73×)",
+          "parity": "100% byte-exact cmp (23/23 verified, 1t=16t)"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/bbduk-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "bbduk-fast-exact",
+        "pareto": "bbduk-fast-pareto"
+      }
+    },
+    {
+      "id": "bwamem-fast",
+      "title": "bwamem-fast",
+      "track": "Read processing and mapping",
+      "path": "tools/bwamem-fast/README.md",
+      "modes": [
+        {
+          "device": "GPU",
+          "speed": "2.2–2.3×",
+          "note": "vs bwa mem 16 thr · GPU seeding (A5000)",
+          "time": "44.7s → 19.8s (500k PE pairs, GRCh38, A5000)",
+          "memory": "6.30G → 6.99G RAM + 8.0G VRAM",
+          "parity": "999,958/999,958 SAM records identical"
+        },
+        {
+          "device": "CPU",
+          "speed": "2.5–2.7×",
+          "note": "5.95× SE · 4.66× PE (16t, 10Mb) · 1.94× index · CPU default · v0.3.0: 1.18× PE (1t/8t/16t) · 1.17× SE vs v0.2.0",
+          "time": "5.24s → 0.88s (SE) · 7.87s → 1.69s (PE)",
+          "memory": "153M → 148M SE · 187M → 179M PE (0 VRAM)",
+          "parity": "100% byte-identical SAM + 5/5 index files"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/bwamem-fast/README.md",
+      "device": "GPU / CPU",
+      "targets": {
+        "exact": "bwamem-fast-exact",
+        "pareto": "bwamem-fast-pareto"
+      }
+    },
+    {
+      "id": "bowtie2-fast",
+      "title": "bowtie2-fast",
+      "track": "Read processing and mapping",
+      "path": "tools/bowtie2-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "5.4–11.3×",
+          "note": "6.53× build (2.43× v0.1) · 6.09× PE 1t · 4.05× SE 1t · v0.3.0: 1.17× local / 1.10× PE (8t) · −24% PE RSS vs v0.2.0",
+          "time": "2.18s → 0.33s (build 16t) · 45.9s → 7.53s (PE 1t)",
+          "memory": "143M → 57M PE (0 VRAM)",
+          "parity": "99.97–100% map% · bit-exact vs v0.1.0"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/bowtie2-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "bowtie2-fast-exact",
+        "pareto": "bowtie2-fast-pareto"
+      }
+    },
+    {
+      "id": "snap-fast",
+      "title": "snap-fast",
+      "track": "Read processing and mapping",
+      "path": "tools/snap-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "2.0–2.7×",
+          "note": "2.65× SE 16t (1.98× 1t) · 2.41× PE 1t · 2.31× PE 16t",
+          "time": "0.28s → 0.10s (SE) · 0.38s → 0.17s (PE)",
+          "memory": "192M → 88M RAM (0 VRAM)",
+          "parity": "100.00% SE/PE mapped · acc@5bp=100.00%"
+        },
+        {
+          "device": "GPU",
+          "speed": "1.1×",
+          "note": "1.05× vs CPU 16t (A5000, 100k SE)",
+          "time": "1.75s → 1.67s (A5000)",
+          "memory": "CUDA 13/12 (--device gpu)",
+          "parity": "100% SHA-256==CPU"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/snap-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "snap-fast-exact",
+        "pareto": "snap-fast-pareto"
+      }
+    },
+    {
+      "id": "samtools-fast",
+      "title": "samtools-fast",
+      "track": "Read processing and mapping",
+      "path": "tools/samtools-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "5.2–15.9×",
+          "note": "55.0× faidx · 15.8× depth · 1.71× index · 1.46× fastq · v0.3.0: 1.45× depth (8t) / 1.42× (16t) · 1.20× index (16t) vs v0.2.0",
+          "time": "0.55s → 0.01s (faidx) · 4.43s → 0.28s (depth)",
+          "memory": "166M → 37M view -b (−4.5×) · 6M faidx (0 VRAM)",
+          "parity": "100% byte-exact · quickcheck + --simd"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/samtools-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "samtools-fast-exact",
+        "pareto": "samtools-fast-pareto"
+      }
+    },
+    {
+      "id": "bamtools-fast",
+      "title": "bamtools-fast",
+      "track": "Read processing and mapping",
+      "path": "tools/bamtools-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "1.3–67.3×",
+          "note": "67.3× cov · 17.7× sort · 16.9× filter · 6.6× stats (1.3× 1t)",
+          "time": "11.44s → 0.17s · 0.66s → 0.10s",
+          "memory": "4M → 2M (1t) / 8M (16t, 0 VRAM)",
+          "parity": "100% BYTE-EXACT (stats/count/fa/fq/sam/filter)"
+        },
+        {
+          "device": "GPU",
+          "speed": "0.5–0.8×",
+          "note": "0.54× stats · 0.81× filter vs CPU (A5000, CPU default)",
+          "time": "0.91s → 1.70s · 1.78s → 2.20s",
+          "memory": "CUDA 13/12 (--device gpu)",
+          "parity": "100% BYTE-EXACT==CPU"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/bamtools-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "bamtools-fast-exact",
+        "pareto": "bamtools-fast-pareto"
+      }
+    },
+    {
+      "id": "abyss-fast",
+      "title": "abyss-fast",
+      "track": "Assembly and RNA-seq",
+      "path": "tools/abyss-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "7.4–8.3×",
+          "note": "8.34× ecoli_pe500k · 7.71× ecoli_se1m · 8.12× shovill_pe50k",
+          "time": "79.53s → 9.53s · 33.73s → 4.16s",
+          "memory": "642M → 387M RAM (-40% vs stk, 0 VRAM)",
+          "parity": "J=0.9769 P=0.9974 · N50 19005==stock"
+        },
+        {
+          "device": "GPU",
+          "speed": "2.8–3.2×",
+          "note": "3.16× L40 CU13 · 3.11× A5000 CU12 (ecoli_pe500k)",
+          "time": "103.72s → 32.82s (L40) · 33.32s (A5000)",
+          "memory": "CUDA 13/12 (--device gpu)",
+          "parity": "100% SHA-256 CPU=L40 CU13=A5000 CU12"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/abyss-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "abyss-fast-exact",
+        "pareto": "abyss-fast-pareto"
+      }
+    },
+    {
+      "id": "canu-fast",
+      "title": "canu-fast",
+      "track": "Assembly and RNA-seq",
+      "path": "tools/canu-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "15.1–23.2×",
+          "note": "23.2× 16t / 15.1× 8t (pb500k, 0.001% est. err)",
+          "time": "283.17s → 12.22s (16t) · 18.79s (8t)",
+          "memory": "2.01G → 457M RAM (0 VRAM)",
+          "parity": "5 ctgs 510k · k21 J=0.9975 · corr 0.943"
+        },
+        {
+          "device": "GPU",
+          "speed": "5.0×",
+          "note": "5.0× vs stock (A5000, overlap 1.33×; slower than EPYC CPU)",
+          "time": "283.17s → 56.23s (ovl 2.39s)",
+          "memory": "207M VRAM (--device cuda)",
+          "parity": "Identical metrics vs CPU"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/canu-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "canu-fast-exact",
+        "pareto": "canu-fast-pareto"
+      }
+    },
+    {
+      "id": "sga-fast",
+      "title": "sga-fast",
+      "track": "Assembly and RNA-seq",
+      "path": "tools/sga-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "1.3–13.4×",
+          "note": "13.36× overlap · 2.40× assemble -t 16 · 5.19× e2e 16t (3.51× 1t)",
+          "time": "10.42s → 2.01s (16t) · 32.94s → 9.37s (1t)",
+          "memory": "220M → 94M RAM (0 VRAM)",
+          "parity": "1 contig 199.8k vs 199.9k · k31 J=0.9993"
+        },
+        {
+          "device": "GPU",
+          "speed": "0.8–1.0×",
+          "note": "0.87× vs 16t (200k overlap; IO/gzip bound)",
+          "time": "1.61s → 1.84s (CU12) · 1.95s (CU13)",
+          "memory": "CUDA 13/12 (--device gpu)",
+          "parity": "100% SHA-256 edges==CPU"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/sga-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "sga-fast-exact",
+        "pareto": "sga-fast-pareto"
+      }
+    },
+    {
+      "id": "kallisto-fast",
+      "title": "kallisto-fast",
+      "track": "Assembly and RNA-seq",
+      "path": "tools/kallisto-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "5.5–9.9×",
+          "note": "9.9× SE · 6.7× PE · +1.44× SE / +1.32× PE 16t (v0.2)",
+          "time": "1.73s → 0.26s (500k PE) · 25.7s → 3.89s (index)",
+          "memory": "548M → 269M RAM (−51%, 0 VRAM)",
+          "parity": "100% pseudoaligned (r=0.9999998, 1t=16t)"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/kallisto-fast/README.md",
+      "device": "CPU",
+      "targets": {
+        "exact": "kallisto-fast-exact",
+        "pareto": "kallisto-fast-pareto"
+      }
+    },
+    {
+      "id": "cuffdiff-fast",
+      "title": "cuffdiff-fast",
+      "track": "Assembly and RNA-seq",
+      "path": "tools/cuffdiff-fast/README.md",
+      "modes": [
+        {
+          "device": "CPU",
+          "speed": "174–2182×",
+          "note": "295.8× 16t / 58.3× 1t (2M PE) · 124.9× -b · 2182× .cxb · v0.2.0",
+          "time": "117.43s → 0.40s (16t) · 141.96s → 1.14s (-b)",
+          "memory": "227.5M → 211.4M RAM (0 VRAM)",
+          "parity": "Gene AUC=1.0000 · Iso 0.9716>0.9669 · bit-exact"
+        },
+        {
+          "device": "GPU",
+          "speed": "16.8–65.3×",
+          "note": "65.3× CU13 · 16.8× CU12 (A5000, ctx-init bound)",
+          "time": "109.11s → 1.67s (CU13) · 6.49s (CU12)",
+          "memory": "CUDA 13/12 (--device gpu)",
+          "parity": "100% SHA-256==CPU"
+        }
+      ],
+      "extra": true,
+      "kind": "tool",
+      "source": "https://github.com/jsaldk/fastbio/blob/262b2dca8e17850554d390925573c661264e8fc5/tools/cuffdiff-fast/README.md",
+      "device": "CPU / GPU",
+      "targets": {
+        "exact": "cuffdiff-fast-exact",
+        "pareto": "cuffdiff-fast-pareto"
+      }
+    }
+  ],
+  "verified": [],
+  "rules": {
+    "exact": {
+      "name": "Identical output",
+      "minimum": 1.1,
+      "maxError": 0,
+      "goal": "At least 1.10× as fast as pinned FastBio. Match every output byte and exit status."
+    },
+    "pareto": {
+      "name": "Pareto front",
+      "minimum": 1.5,
+      "maxError": 1e-06,
+      "goal": "At least 1.50× as fast as pinned FastBio. Only one preapproved continuous field may vary, by at most 1 ppm of its fixed scale. Keep decisions and all other fields exact. If no eligible field exists, submit byte-identical work to Exact."
+    }
+  }
+}

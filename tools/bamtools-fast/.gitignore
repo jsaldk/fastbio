@@ -1,7 +1,0 @@
-/target/
-*.o
-*.a
-*.so
-*.fatbin
-*.ptx
-*.log

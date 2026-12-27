@@ -1,6 +1,0 @@
-/target/
-*.o
-*.a
-*.so
-*.log
-.DS_Store

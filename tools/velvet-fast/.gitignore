@@ -1,6 +1,0 @@
-/target/
-*.so
-*.o
-*.a
-*.fatbin
-cuda/velvet_fast_fatbin.h

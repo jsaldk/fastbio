@@ -1,8 +1,0 @@
-/target/
-/dist/
-/lib/
-*.so
-*.o
-*.a
-*.out
-*.seq

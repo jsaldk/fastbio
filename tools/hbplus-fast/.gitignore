@@ -1,9 +1,0 @@
-/target
-Cargo.lock
-*.hb2
-*.nb2
-/*.h
-*.o
-*.a
-*.so
-

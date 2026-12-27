@@ -1,8 +1,0 @@
-/target
-*.so
-*.o
-*.cubin
-*.fatbin
-*.h3[mfpi]
-*.hfp
-/dist

@@ -1,5 +1,0 @@
-/target
-*.so
-*.o
-dist/
-logs/

@@ -1,7 +1,0 @@
-/target
-*.so
-*.o
-*.ptx
-*.cubin
-*.fatbin
-/dist
