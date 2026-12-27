@@ -83,3 +83,18 @@ jobs:
             ls -l "$tool/bin"
           done
           python3 -B "$root/four.py" "$RUNNER_TEMP"
+      - name: Replay a second independent 50000-record input
+        working-directory: experiments/blood-catalog
+        run: |
+          root="$PWD"
+          cd "$RUNNER_TEMP"
+          curl --retry 3 -fsSL "https://raw.githubusercontent.com/nf-core/test-datasets/9dd6d014f560e182047992834a8d267214fbccd1/testdata/GSE110004/SRR6357070_1.fastq.gz" -o sample.fq.gz
+          mkdir -p bigger/corpus
+          gzip -dc sample.fq.gz > bigger/corpus/in.fq
+          test "$(wc -l < bigger/corpus/in.fq)" = 200000
+          wc -c bigger/corpus/in.fq
+          sha256sum sample.fq.gz bigger/corpus/in.fq
+          for item in seqtk-fast seqkit-fast convert convert-rust convert-asm; do
+            ln -s "$RUNNER_TEMP/$item" "bigger/$item"
+          done
+          python3 -B "$root/four.py" "$RUNNER_TEMP/bigger"
