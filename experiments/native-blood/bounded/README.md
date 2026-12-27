@@ -79,3 +79,35 @@ git -C "$top" worktree remove "$d/packed"
 
 Qualification on production-scale files and cold storage remains open.
 These measurements do not separate the language from the algorithm.
+
+## Additional control against standalone x86-64
+
+[Matched trial](asm.json) · [Assembly source](https://github.com/jsaldk/fastbio/tree/8c12c6693099531ad39d0b19b247ff2de7705fe5/experiments/x86_64)
+
+The existing #63 assembly command won all eight comparisons. The median of
+assembly time divided by Blood time for tiny, medium, wrapped and long files
+was 0.735×, 0.853×, 0.856× and 0.745× for the basic index. With header words
+the ratios were 0.807×, 0.905×, 0.921× and 0.778×. Keep the existing paths.
+
+This separate CPU run used the same Blood binary, input digests and complete
+output digests as both Rust comparisons. Each command passed 128 edge cases
+per mode. Each cell has 20 alternating pairs. All 320 timed invocations
+matched the byte oracle, exited successfully and produced empty stderr.
+The two benchmark series are independent. Compare commands within one series.
+
+Run from the same directory after building the Blood command above, with
+GNU binutils (2.44 here) and the #63 Git object available locally.
+
+```bash
+top="$(git rev-parse --show-toplevel)"
+git -C "$top" worktree add --detach "$d/asm-src" 8c12c6693099531ad39d0b19b247ff2de7705fe5
+(
+  cd "$d/asm-src/experiments/x86_64"
+  as --64 common/io.S -o "$d/io.o"
+  as --64 ufasta/sizes.S -o "$d/sizes.o"
+  as --64 decimal/decimal.S -o "$d/decimal.o"
+  ld -z noexecstack -o "$d/sizes" "$d/io.o" "$d/sizes.o" "$d/decimal.o"
+)
+python3 assembly_control.py --asm "$d/sizes" --blood "$d/bounded" --out "$d/asm.json"
+git -C "$top" worktree remove "$d/asm-src"
+```
