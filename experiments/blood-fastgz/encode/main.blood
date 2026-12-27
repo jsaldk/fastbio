@@ -87,7 +87,10 @@ priv fn stream(fd: i32, level: u8, bg: bool, block: u64, native: bool)
             Sys.encode(handle, src[0..n], mut out[h..])
         }
         let end = h + size
-        if size == 0 || end + 8 > out.len() || (bg && end + 8 > 65536) { fail Bad {} }
+        if size == 0 || end + 8 > out.len() || (bg && end + 8 > 65536) {
+            std.sys.Stdio.eprintln("invalid DEFLATE payload length $size for $n bytes")
+            fail Bad {}
+        }
         if bg {
             out[16] = ((end + 7) & 255).to_u8()
             out[17] = ((end + 7) >> 8).to_u8()

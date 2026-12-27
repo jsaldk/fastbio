@@ -43,5 +43,5 @@ jobs:
           lscpu | grep 'Model name'
           source ci-deps.sh
           bash build.sh
-          python3 -B qualify.py --full
           python3 -B compression.py --full
+          python3 -B qualify.py --full

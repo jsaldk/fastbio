@@ -25,8 +25,18 @@ pub unsafe extern "C" fn raw_encode(p: *mut Compress, input: *const u8, n: usize
     c.reset();
     let src = slice::from_raw_parts(input, n);
     let dst = slice::from_raw_parts_mut(output, cap);
-    match c.compress(src, dst, FlushCompress::Finish) {
-        Ok(Status::StreamEnd) if c.total_in() == n as u64 => c.total_out() as usize,
-        _ => 0,
+    loop {
+        let i = c.total_in() as usize;
+        let j = c.total_out() as usize;
+        if j == cap { return 0; }
+        match c.compress(&src[i..], &mut dst[j..], FlushCompress::Finish) {
+            Ok(Status::StreamEnd) if c.total_in() == n as u64 => return c.total_out() as usize,
+            Ok(Status::Ok | Status::BufError)
+                if c.total_in() as usize > i || c.total_out() as usize > j => continue,
+            other => {
+                eprintln!("deflate: {other:?}, input {i}/{n}, output {j}/{cap}");
+                return 0;
+            }
+        }
     }
 }
