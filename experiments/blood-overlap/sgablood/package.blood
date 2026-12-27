@@ -1,0 +1,5 @@
+Package {
+    name: "sgablood"
+    version: "0.1.0"
+    entry: "sgablood.main"
+}
