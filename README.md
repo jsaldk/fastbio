@@ -1083,6 +1083,10 @@ Drop-in compatibility wrappers matching the exact upstream flags live in [`wrapp
 3. **Strict Numerical Parity First:** Verified head-to-head against unmodified upstream references on public datasets.
 4. **No Redistributed Weights:** Export checkpoints locally from upstream sources via each tool's `tools/export_weights.py` or `--build-pack`. See [NOTICE.md](NOTICE.md).
 
+## Implementation trials
+
+Try [native Blood](experiments/native-blood/README.md) alongside Rust, C and CUDA for CPU work that can stay in a single program or process a full buffer per call. Compare with the current release command on identical inputs. Report standalone Blood, mixed builds and Rust ports separately. Blood is optional and stays outside the installer and release builds.
+
 ## Verification & License
 
 ```bash

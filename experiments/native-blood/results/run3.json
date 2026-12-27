@@ -1,0 +1,1622 @@
+{
+  "run": "https://github.com/jsaldk/fastbio/actions/runs/52097052299",
+  "commit": "8b2160b073c8e48a8a02fea39d8753283be6613a",
+  "jobs": {
+    "standalone": {
+      "id": 161089035936,
+      "cpu": "AMD EPYC 9V74 80-Core Processor",
+      "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "blood": "blood 0.0.24 (store vintage #e480e909)",
+      "clang": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+      "sizes_edges": 128,
+      "sizes": [
+        {
+          "case": "short",
+          "input_sha256": "3e7082880f89c81859363121b33ea300ad59f7e3951133023aafd7ea2f9fcf13",
+          "output_sha256": "979d63179c87a33006455794cd4efd9428ac14d737b2a8e73fb74925816f4a8b",
+          "speedup": 1.4533,
+          "wins": 12,
+          "median_ms": {
+            "rust": 20.6187,
+            "blood": 14.2029
+          },
+          "pairs_ns": [
+            {"blood": 18267105, "rust": 23039859, "packed": 15761859},
+            {"blood": 14236461, "packed": 15763821, "rust": 20693435},
+            {"rust": 20582923, "blood": 14144616, "packed": 15808968},
+            {"rust": 20595962, "packed": 16112524, "blood": 14101232},
+            {"packed": 15616816, "blood": 14246906, "rust": 20700536},
+            {"packed": 15833274, "rust": 20503947, "blood": 14206587},
+            {"blood": 14237652, "rust": 20801845, "packed": 15758294},
+            {"blood": 14125077, "packed": 15746507, "rust": 20856936},
+            {"rust": 20607639, "blood": 14135432, "packed": 15571170},
+            {"rust": 20542323, "packed": 15762089, "blood": 14156002},
+            {"packed": 15937297, "blood": 14294596, "rust": 20532379},
+            {"packed": 15732866, "rust": 20629782, "blood": 14199216}
+          ],
+          "vs_packed": 1.1107
+        },
+        {
+          "case": "medium",
+          "input_sha256": "832e478743c54b049e81a7f68182cda6c7d84d1e29a0b9501ec8236d129ad883",
+          "output_sha256": "0b9f4b7bb3e44d7ef85ace35efc57c5831613ae6fd448cb65593180a01a1f658",
+          "speedup": 1.2101,
+          "wins": 12,
+          "median_ms": {
+            "rust": 9.06,
+            "blood": 7.4383
+          },
+          "pairs_ns": [
+            {"blood": 7598981, "rust": 9176015, "packed": 8466905},
+            {"blood": 7597128, "packed": 8204449, "rust": 9066624},
+            {"rust": 8927040, "blood": 7407099, "packed": 8273110},
+            {"rust": 8919889, "packed": 8144952, "blood": 7407279},
+            {"packed": 8252039, "blood": 7505213, "rust": 9176285},
+            {"packed": 8312407, "rust": 9106633, "blood": 7452185},
+            {"blood": 7337618, "rust": 9053405, "packed": 8181906},
+            {"blood": 7360151, "packed": 8412624, "rust": 9167442},
+            {"rust": 8933379, "blood": 7523409, "packed": 8356823},
+            {"rust": 8934761, "packed": 8222666, "blood": 7415852},
+            {"packed": 8182016, "blood": 7424364, "rust": 9003102},
+            {"packed": 8291778, "rust": 9126332, "blood": 7504052}
+          ],
+          "vs_packed": 1.1098
+        },
+        {
+          "case": "wrapped",
+          "input_sha256": "e77725929ec71143094a452ab42ea783b970226061546a5b27dc6de2b1c49303",
+          "output_sha256": "54f82efb01ba3be240bc50d7e8fb92d7c79633d0d20bf1767c0bca7e27e53996",
+          "speedup": 1.0873,
+          "wins": 12,
+          "median_ms": {
+            "rust": 9.3331,
+            "blood": 8.6022
+          },
+          "pairs_ns": [
+            {"blood": 8729149, "rust": 9456677, "packed": 8562865},
+            {"blood": 8768647, "packed": 8806573, "rust": 9310181},
+            {"rust": 9269181, "blood": 8518550, "packed": 8545349},
+            {"rust": 9473231, "packed": 8633319, "blood": 8575414},
+            {"packed": 8588182, "blood": 8600981, "rust": 9300588},
+            {"packed": 8690071, "rust": 9257144, "blood": 8455958},
+            {"blood": 8645777, "rust": 9485769, "packed": 8668520},
+            {"blood": 8591126, "packed": 8718754, "rust": 9333306},
+            {"rust": 9332805, "blood": 8547202, "packed": 8594882},
+            {"rust": 9381236, "packed": 8602082, "blood": 8683956},
+            {"packed": 8624109, "blood": 8689585, "rust": 9456693},
+            {"packed": 8514227, "rust": 9270209, "blood": 8603398}
+          ],
+          "vs_packed": 1.0029
+        },
+        {
+          "case": "long",
+          "input_sha256": "0f0cff467931636900326c36d207641c7a3d8cea08b7f3b9f5566d5366e8c98b",
+          "output_sha256": "739894e29b5673ddd1b830a962d72ebbf1c94a3bd699289f8ac072632960ae6f",
+          "speedup": 1.0942,
+          "wins": 12,
+          "median_ms": {
+            "rust": 5.4369,
+            "blood": 4.9579
+          },
+          "pairs_ns": [
+            {"blood": 5006115, "rust": 5435097, "packed": 5242793},
+            {"blood": 4885057, "packed": 5380547, "rust": 5335179},
+            {"rust": 5464339, "blood": 4891888, "packed": 5286728},
+            {"rust": 5341649, "packed": 5299818, "blood": 4870686},
+            {"packed": 5278846, "blood": 5071391, "rust": 5503627},
+            {"packed": 5442347, "rust": 5484950, "blood": 5003061},
+            {"blood": 4935672, "rust": 5604626, "packed": 5450699},
+            {"blood": 4976041, "packed": 5450179, "rust": 5382059},
+            {"rust": 5438642, "blood": 4880641, "packed": 5232659},
+            {"rust": 5346987, "packed": 5190757, "blood": 5016340},
+            {"packed": 5315531, "blood": 4965776, "rust": 5456619},
+            {"packed": 5271977, "rust": 5378102, "blood": 4950093}
+          ],
+          "vs_packed": 1.0764
+        }
+      ],
+      "batches": [
+        {
+          "name": "bowtie2",
+          "case": "small",
+          "input_sha256": "734debbe58f6a44c04d69e2fb863f116d33a68bc00460ddc1a39e4ba6906cd5f",
+          "output_sha256": "211549f0724b76837d94eb9c343ec890b7aff18344054cd20410fc97cc0b9da4",
+          "inner": {
+            "speedup": 0.9654,
+            "wins": 1,
+            "median_ms": {
+              "rust": 1.1671,
+              "blood": 1.2148
+            },
+            "pairs_ns": [
+              {"blood": 1203834, "rust": 1163073},
+              {"rust": 1231775, "blood": 1193769},
+              {"blood": 1245035, "rust": 1169974},
+              {"rust": 1162844, "blood": 1200549},
+              {"blood": 1214750, "rust": 1179207},
+              {"rust": 1166239, "blood": 1199257},
+              {"blood": 1220939, "rust": 1177826},
+              {"rust": 1184004, "blood": 1241691},
+              {"blood": 1234219, "rust": 1166439},
+              {"rust": 1167811, "blood": 1214880},
+              {"blood": 1201741, "rust": 1164446},
+              {"rust": 1162834, "blood": 1225987}
+            ]
+          },
+          "wall": {
+            "speedup": 1.0073,
+            "wins": 8,
+            "median_ms": {
+              "rust": 8.0788,
+              "blood": 8.01
+            },
+            "pairs_ns": [
+              {"blood": 7951464, "rust": 7917323},
+              {"rust": 8056008, "blood": 7947748},
+              {"blood": 8296104, "rust": 8177177},
+              {"rust": 8182155, "blood": 7897704},
+              {"blood": 7925916, "rust": 8017461},
+              {"rust": 8101545, "blood": 8092713},
+              {"blood": 8081646, "rust": 8236686},
+              {"rust": 8374160, "blood": 8183627},
+              {"blood": 8176056, "rust": 7986545},
+              {"rust": 8171400, "blood": 7943462},
+              {"blood": 8015408, "rust": 8039654},
+              {"rust": 7929932, "blood": 8004612}
+            ]
+          }
+        },
+        {
+          "name": "bowtie2",
+          "case": "mixed",
+          "input_sha256": "f8e85e4113686b8ea15d91f38234d7b30234ccf5960b6d3dcfefb8844a587436",
+          "output_sha256": "9836985a376a3d3039c386c0ffe9f3b669445e40dbd0d35d3e16c781d23f8b4a",
+          "inner": {
+            "speedup": 1.6484,
+            "wins": 12,
+            "median_ms": {
+              "rust": 6.2829,
+              "blood": 3.81
+            },
+            "pairs_ns": [
+              {"blood": 3767714, "rust": 6300026},
+              {"rust": 6284252, "blood": 3841122},
+              {"blood": 3814532, "rust": 6289300},
+              {"rust": 6548494, "blood": 3795284},
+              {"blood": 3820972, "rust": 6272976},
+              {"rust": 6271644, "blood": 3805499},
+              {"blood": 3775895, "rust": 6276669},
+              {"rust": 6282909, "blood": 3819799},
+              {"blood": 3823374, "rust": 6279264},
+              {"rust": 6282809, "blood": 3759320},
+              {"blood": 4865408, "rust": 6302227},
+              {"rust": 6266174, "blood": 3798638}
+            ]
+          },
+          "wall": {
+            "speedup": 1.2136,
+            "wins": 12,
+            "median_ms": {
+              "rust": 14.7778,
+              "blood": 12.1918
+            },
+            "pairs_ns": [
+              {"blood": 12176004, "rust": 14804749},
+              {"rust": 15017955, "blood": 12301850},
+              {"blood": 12248311, "rust": 15112035},
+              {"rust": 15061560, "blood": 12155733},
+              {"blood": 12260829, "rust": 14793893},
+              {"rust": 14835926, "blood": 12006603},
+              {"blood": 12080561, "rust": 14633601},
+              {"rust": 14649435, "blood": 12121679},
+              {"blood": 12207516, "rust": 14657166},
+              {"rust": 14746578, "blood": 12271862},
+              {"blood": 13512520, "rust": 14761610},
+              {"rust": 14759558, "blood": 12001011}
+            ]
+          }
+        },
+        {
+          "name": "bowtie2",
+          "case": "wide",
+          "input_sha256": "0f17df21aa844e945e4f810b0486b96825ccb7b54ce28ebdda5087acb329938a",
+          "output_sha256": "fda6bcae5a4cd4c007d3d0c52529e330e818481d2b63df905843777f70ccf3ab",
+          "inner": {
+            "speedup": 2.5718,
+            "wins": 12,
+            "median_ms": {
+              "rust": 10.1828,
+              "blood": 3.9866
+            },
+            "pairs_ns": [
+              {"blood": 4123139, "rust": 10023481},
+              {"rust": 10247914, "blood": 3906338},
+              {"blood": 4106194, "rust": 10011153},
+              {"rust": 10439237, "blood": 3923363},
+              {"blood": 4078674, "rust": 10005265},
+              {"rust": 11088760, "blood": 3916493},
+              {"blood": 4044462, "rust": 10058814},
+              {"rust": 10249025, "blood": 9045912},
+              {"blood": 4020518, "rust": 18370178},
+              {"rust": 10197609, "blood": 3899408},
+              {"blood": 3952756, "rust": 9993988},
+              {"rust": 10167945, "blood": 3861572}
+            ]
+          },
+          "wall": {
+            "speedup": 1.488,
+            "wins": 11,
+            "median_ms": {
+              "rust": 20.3405,
+              "blood": 13.7864
+            },
+            "pairs_ns": [
+              {"blood": 14055856, "rust": 20521556},
+              {"rust": 20524400, "blood": 13980845},
+              {"blood": 13975587, "rust": 20159489},
+              {"rust": 20785897, "blood": 13738505},
+              {"blood": 13819085, "rust": 19849801},
+              {"rust": 21322262, "blood": 13753728},
+              {"blood": 13598438, "rust": 20054144},
+              {"rust": 20067593, "blood": 25296491},
+              {"blood": 17351048, "rust": 32847438},
+              {"rust": 23352761, "blood": 13417179},
+              {"blood": 13100330, "rust": 19667771},
+              {"rust": 19922628, "blood": 13000833}
+            ]
+          }
+        },
+        {
+          "name": "blastmask",
+          "case": "small",
+          "input_sha256": "cf132443f99c3ee7e6d998804807bbd18c8bad9899f4bdd0da41e06c1f61650a",
+          "output_sha256": "43446bfd4f5116d9a57708f5e62c54b2f6ed00403ad9d3184686e2f884148338",
+          "inner": {
+            "speedup": 0.9793,
+            "wins": 2,
+            "median_ms": {
+              "rust": 1.2145,
+              "blood": 1.2399
+            },
+            "pairs_ns": [
+              {"blood": 1229241, "rust": 1234238},
+              {"rust": 1235681, "blood": 1245445},
+              {"blood": 1241760, "rust": 1204204},
+              {"rust": 1243312, "blood": 1236522},
+              {"blood": 1260918, "rust": 1197404},
+              {"rust": 1218005, "blood": 1238776},
+              {"blood": 1283432, "rust": 1212156},
+              {"rust": 1220749, "blood": 1238074},
+              {"blood": 1257774, "rust": 1203683},
+              {"rust": 1216913, "blood": 1238685},
+              {"blood": 1241079, "rust": 1185927},
+              {"rust": 1205947, "blood": 1235331}
+            ]
+          },
+          "wall": {
+            "speedup": 1.013,
+            "wins": 10,
+            "median_ms": {
+              "rust": 8.8264,
+              "blood": 8.6941
+            },
+            "pairs_ns": [
+              {"blood": 8619672, "rust": 8809243},
+              {"rust": 8806037, "blood": 8718157},
+              {"blood": 8723185, "rust": 8676626},
+              {"rust": 8762022, "blood": 8785357},
+              {"blood": 8838966, "rust": 8903412},
+              {"rust": 8945624, "blood": 8725639},
+              {"blood": 8638369, "rust": 8658870},
+              {"rust": 8892606, "blood": 8683566},
+              {"blood": 8555276, "rust": 8956009},
+              {"rust": 8951964, "blood": 8531330},
+              {"blood": 8527444, "rust": 8566863},
+              {"rust": 8843553, "blood": 8704537}
+            ]
+          }
+        },
+        {
+          "name": "blastmask",
+          "case": "mixed",
+          "input_sha256": "6f70cd2c69dfddd3eb1d9930999ad32b56b712b164d7884fe244ef44003a426f",
+          "output_sha256": "f0633881b684c89455302afbfa10014ce44cb8e287061f1b49dcc2437654a53a",
+          "inner": {
+            "speedup": 1.4778,
+            "wins": 11,
+            "median_ms": {
+              "rust": 3.6487,
+              "blood": 2.4767
+            },
+            "pairs_ns": [
+              {"blood": 2456560, "rust": 3649798},
+              {"rust": 3661955, "blood": 2467286},
+              {"blood": 2441056, "rust": 3637019},
+              {"rust": 3638290, "blood": 3669717},
+              {"blood": 2504301, "rust": 3684980},
+              {"rust": 3654325, "blood": 2481177},
+              {"blood": 2478081, "rust": 3684399},
+              {"rust": 3633284, "blood": 2452223},
+              {"blood": 2466975, "rust": 3647625},
+              {"rust": 3630559, "blood": 2484201},
+              {"blood": 2476789, "rust": 3658180},
+              {"rust": 3642197, "blood": 2476529}
+            ]
+          },
+          "wall": {
+            "speedup": 1.1245,
+            "wins": 11,
+            "median_ms": {
+              "rust": 11.0677,
+              "blood": 9.8411
+            },
+            "pairs_ns": [
+              {"blood": 9839088, "rust": 11025516},
+              {"rust": 11061509, "blood": 9581437},
+              {"blood": 9623769, "rust": 11015501},
+              {"rust": 11153976, "blood": 12933423},
+              {"blood": 9847120, "rust": 11304289},
+              {"rust": 11315806, "blood": 10068447},
+              {"blood": 9878686, "rust": 11252903},
+              {"rust": 11159585, "blood": 9839879},
+              {"blood": 9762494, "rust": 10945237},
+              {"rust": 10982392, "blood": 9794683},
+              {"blood": 9842322, "rust": 11073947},
+              {"rust": 11027919, "blood": 9908521}
+            ]
+          }
+        },
+        {
+          "name": "blastmask",
+          "case": "wide",
+          "input_sha256": "870c9fb960b4506404feea74c3c96d93eea78448f8c2dce1a799ff1ea6a95cc6",
+          "output_sha256": "281b24908ea77cef360f661cb9dd6afe94bd9c566eb8024c891119e38bac55ed",
+          "inner": {
+            "speedup": 1.4132,
+            "wins": 12,
+            "median_ms": {
+              "rust": 4.5829,
+              "blood": 3.268
+            },
+            "pairs_ns": [
+              {"blood": 3343584, "rust": 4616640},
+              {"rust": 4665733, "blood": 3297796},
+              {"blood": 3304276, "rust": 4666024},
+              {"rust": 4554569, "blood": 3214683},
+              {"blood": 3187783, "rust": 4527708},
+              {"rust": 4528900, "blood": 3202044},
+              {"blood": 3471203, "rust": 4514750},
+              {"rust": 4581338, "blood": 3238959},
+              {"blood": 3299990, "rust": 4584363},
+              {"rust": 4599014, "blood": 3256875},
+              {"blood": 3279169, "rust": 4568529},
+              {"rust": 4626475, "blood": 3254963}
+            ]
+          },
+          "wall": {
+            "speedup": 1.1317,
+            "wins": 12,
+            "median_ms": {
+              "rust": 12.8313,
+              "blood": 11.4259
+            },
+            "pairs_ns": [
+              {"blood": 11881685, "rust": 13622434},
+              {"rust": 13500783, "blood": 11810459},
+              {"blood": 11665735, "rust": 12942306},
+              {"rust": 12877841, "blood": 11078945},
+              {"blood": 11000559, "rust": 12474202},
+              {"rust": 12488564, "blood": 10974911},
+              {"blood": 11086727, "rust": 12521763},
+              {"rust": 12423277, "blood": 11287835},
+              {"blood": 11460841, "rust": 13005600},
+              {"rust": 12784662, "blood": 11432960},
+              {"blood": 11418858, "rust": 12722000},
+              {"rust": 12912452, "blood": 11609291}
+            ]
+          }
+        },
+        {
+          "name": "trimmomatic",
+          "case": "small",
+          "input_sha256": "734debbe58f6a44c04d69e2fb863f116d33a68bc00460ddc1a39e4ba6906cd5f",
+          "output_sha256": "211549f0724b76837d94eb9c343ec890b7aff18344054cd20410fc97cc0b9da4",
+          "inner": {
+            "speedup": 1.0314,
+            "wins": 12,
+            "median_ms": {
+              "rust": 1.2432,
+              "blood": 1.2048
+            },
+            "pairs_ns": [
+              {"blood": 1203683, "rust": 1247148},
+              {"rust": 1249061, "blood": 1192227},
+              {"blood": 1205906, "rust": 1362930},
+              {"rust": 1238114, "blood": 1202431},
+              {"blood": 1204094, "rust": 1243913},
+              {"rust": 1242481, "blood": 1205446},
+              {"blood": 1194760, "rust": 1232797},
+              {"rust": 1231985, "blood": 1214309},
+              {"blood": 1210733, "rust": 1253327},
+              {"rust": 1237714, "blood": 1213288},
+              {"blood": 1231214, "rust": 1254940},
+              {"rust": 1235731, "blood": 1198526}
+            ]
+          },
+          "wall": {
+            "speedup": 1.0162,
+            "wins": 9,
+            "median_ms": {
+              "rust": 8.1485,
+              "blood": 7.9991
+            },
+            "pairs_ns": [
+              {"blood": 8141533, "rust": 8273989},
+              {"rust": 8196434, "blood": 8132209},
+              {"blood": 7879425, "rust": 8174061},
+              {"rust": 8381068, "blood": 7942187},
+              {"blood": 7921086, "rust": 8179439},
+              {"rust": 7939494, "blood": 7814098},
+              {"blood": 8085991, "rust": 7943299},
+              {"rust": 8177736, "blood": 8090638},
+              {"blood": 8137897, "rust": 7924392},
+              {"rust": 7894737, "blood": 8007514},
+              {"blood": 7990609, "rust": 8123036},
+              {"rust": 8119130, "blood": 7815009}
+            ]
+          }
+        },
+        {
+          "name": "trimmomatic",
+          "case": "mixed",
+          "input_sha256": "f8e85e4113686b8ea15d91f38234d7b30234ccf5960b6d3dcfefb8844a587436",
+          "output_sha256": "9836985a376a3d3039c386c0ffe9f3b669445e40dbd0d35d3e16c781d23f8b4a",
+          "inner": {
+            "speedup": 1.6441,
+            "wins": 12,
+            "median_ms": {
+              "rust": 6.244,
+              "blood": 3.7865
+            },
+            "pairs_ns": [
+              {"blood": 3789915, "rust": 6209200},
+              {"rust": 6220677, "blood": 3783106},
+              {"blood": 3777668, "rust": 6200136},
+              {"rust": 6158796, "blood": 3756986},
+              {"blood": 3790376, "rust": 6254166},
+              {"rust": 6266034, "blood": 3770827},
+              {"blood": 3812810, "rust": 6537145},
+              {"rust": 6256960, "blood": 3845307},
+              {"blood": 3810475, "rust": 6233886},
+              {"rust": 6269179, "blood": 3800491},
+              {"blood": 3782444, "rust": 6217983},
+              {"rust": 6286905, "blood": 3768633}
+            ]
+          },
+          "wall": {
+            "speedup": 1.2096,
+            "wins": 12,
+            "median_ms": {
+              "rust": 14.683,
+              "blood": 12.0993
+            },
+            "pairs_ns": [
+              {"blood": 11953391, "rust": 14461056},
+              {"rust": 14553453, "blood": 11858330},
+              {"blood": 12083644, "rust": 14526093},
+              {"rust": 14188933, "blood": 11732593},
+              {"blood": 11802447, "rust": 14776233},
+              {"rust": 14576718, "blood": 12115000},
+              {"blood": 12186657, "rust": 15483792},
+              {"rust": 14834951, "blood": 12476686},
+              {"blood": 12259554, "rust": 14826588},
+              {"rust": 15024581, "blood": 12225905},
+              {"blood": 12196050, "rust": 14590077},
+              {"rust": 14775933, "blood": 11980090}
+            ]
+          }
+        },
+        {
+          "name": "trimmomatic",
+          "case": "wide",
+          "input_sha256": "0f17df21aa844e945e4f810b0486b96825ccb7b54ce28ebdda5087acb329938a",
+          "output_sha256": "fda6bcae5a4cd4c007d3d0c52529e330e818481d2b63df905843777f70ccf3ab",
+          "inner": {
+            "speedup": 2.3966,
+            "wins": 12,
+            "median_ms": {
+              "rust": 9.4587,
+              "blood": 3.9727
+            },
+            "pairs_ns": [
+              {"blood": 3926348, "rust": 9535088},
+              {"rust": 9445425, "blood": 4066365},
+              {"blood": 3964394, "rust": 12398029},
+              {"rust": 9471964, "blood": 4047638},
+              {"blood": 3978825, "rust": 9563710},
+              {"rust": 9435200, "blood": 4062619},
+              {"blood": 3976231, "rust": 9520906},
+              {"rust": 9439255, "blood": 4083450},
+              {"blood": 3960458, "rust": 9557641},
+              {"rust": 9421600, "blood": 3927860},
+              {"blood": 3839359, "rust": 9433597},
+              {"rust": 9390423, "blood": 3969151}
+            ]
+          },
+          "wall": {
+            "speedup": 1.4234,
+            "wins": 12,
+            "median_ms": {
+              "rust": 19.59,
+              "blood": 13.7419
+            },
+            "pairs_ns": [
+              {"blood": 13795650, "rust": 19579901},
+              {"rust": 19511940, "blood": 13718686},
+              {"blood": 13647841, "rust": 22864517},
+              {"rust": 19873937, "blood": 13765205},
+              {"blood": 13946013, "rust": 19602023},
+              {"rust": 19874327, "blood": 13906605},
+              {"blood": 13657015, "rust": 19454826},
+              {"rust": 19600151, "blood": 14223524},
+              {"blood": 14130787, "rust": 19730183},
+              {"rust": 19253597, "blood": 12939251},
+              {"blood": 13247718, "rust": 19035554},
+              {"rust": 19170594, "blood": 13663244}
+            ]
+          }
+        },
+        {
+          "name": "windowmasker",
+          "case": "small",
+          "input_sha256": "cf132443f99c3ee7e6d998804807bbd18c8bad9899f4bdd0da41e06c1f61650a",
+          "output_sha256": "43446bfd4f5116d9a57708f5e62c54b2f6ed00403ad9d3184686e2f884148338",
+          "inner": {
+            "speedup": 0.9643,
+            "wins": 1,
+            "median_ms": {
+              "rust": 1.1631,
+              "blood": 1.2091
+            },
+            "pairs_ns": [
+              {"blood": 1197064, "rust": 1158427},
+              {"rust": 1154901, "blood": 1203753},
+              {"blood": 1198015, "rust": 1167600},
+              {"rust": 1161301, "blood": 1206577},
+              {"blood": 1234419, "rust": 1181671},
+              {"rust": 1159418, "blood": 1218045},
+              {"blood": 1211655, "rust": 1170494},
+              {"rust": 1156083, "blood": 1218085},
+              {"blood": 1202021, "rust": 1164976},
+              {"rust": 1226617, "blood": 1217664},
+              {"blood": 1197283, "rust": 1158426},
+              {"rust": 1166388, "blood": 1223072}
+            ]
+          },
+          "wall": {
+            "speedup": 1.0109,
+            "wins": 10,
+            "median_ms": {
+              "rust": 8.0236,
+              "blood": 7.9699
+            },
+            "pairs_ns": [
+              {"blood": 8170066, "rust": 7989698},
+              {"rust": 8071099, "blood": 7999403},
+              {"blood": 7989848, "rust": 8143736},
+              {"rust": 8010349, "blood": 7838444},
+              {"blood": 8240710, "rust": 8270784},
+              {"rust": 7880727, "blood": 7953124},
+              {"blood": 7969889, "rust": 8036808},
+              {"rust": 7926334, "blood": 7844853},
+              {"blood": 7824203, "rust": 8007174},
+              {"rust": 8060643, "blood": 7969979},
+              {"blood": 7803492, "rust": 7954906},
+              {"rust": 8134071, "blood": 7977841}
+            ]
+          }
+        },
+        {
+          "name": "windowmasker",
+          "case": "mixed",
+          "input_sha256": "6f70cd2c69dfddd3eb1d9930999ad32b56b712b164d7884fe244ef44003a426f",
+          "output_sha256": "f0633881b684c89455302afbfa10014ce44cb8e287061f1b49dcc2437654a53a",
+          "inner": {
+            "speedup": 1.4789,
+            "wins": 12,
+            "median_ms": {
+              "rust": 3.6458,
+              "blood": 2.4694
+            },
+            "pairs_ns": [
+              {"blood": 2456160, "rust": 3662246},
+              {"rust": 3635867, "blood": 2453255},
+              {"blood": 2458212, "rust": 3631791},
+              {"rust": 3685521, "blood": 2454907},
+              {"blood": 2489288, "rust": 3637529},
+              {"rust": 3666592, "blood": 2491621},
+              {"blood": 2475198, "rust": 3631220},
+              {"rust": 3715675, "blood": 2463520},
+              {"blood": 2442980, "rust": 3652852},
+              {"rust": 3669718, "blood": 2478772},
+              {"blood": 2483810, "rust": 3628316},
+              {"rust": 3638772, "blood": 2480965}
+            ]
+          },
+          "wall": {
+            "speedup": 1.1397,
+            "wins": 12,
+            "median_ms": {
+              "rust": 11.0368,
+              "blood": 9.6986
+            },
+            "pairs_ns": [
+              {"blood": 9755434, "rust": 10986378},
+              {"rust": 11029682, "blood": 9635727},
+              {"blood": 9726811, "rust": 11062992},
+              {"rust": 11070102, "blood": 9837756},
+              {"blood": 9610439, "rust": 10985176},
+              {"rust": 11124062, "blood": 9746561},
+              {"blood": 9768293, "rust": 10880011},
+              {"rust": 11190721, "blood": 9670439},
+              {"blood": 9639632, "rust": 11021550},
+              {"rust": 10907472, "blood": 9617270},
+              {"blood": 9750466, "rust": 11096552},
+              {"rust": 11043893, "blood": 9663748}
+            ]
+          }
+        },
+        {
+          "name": "windowmasker",
+          "case": "wide",
+          "input_sha256": "870c9fb960b4506404feea74c3c96d93eea78448f8c2dce1a799ff1ea6a95cc6",
+          "output_sha256": "281b24908ea77cef360f661cb9dd6afe94bd9c566eb8024c891119e38bac55ed",
+          "inner": {
+            "speedup": 1.3979,
+            "wins": 12,
+            "median_ms": {
+              "rust": 4.5519,
+              "blood": 3.2432
+            },
+            "pairs_ns": [
+              {"blood": 3289023, "rust": 4540287},
+              {"rust": 4581609, "blood": 3237928},
+              {"blood": 3267632, "rust": 4555740},
+              {"rust": 4558103, "blood": 3249235},
+              {"blood": 3257947, "rust": 4516181},
+              {"rust": 4548639, "blood": 3219631},
+              {"blood": 3343904, "rust": 4564103},
+              {"rust": 4559976, "blood": 3218859},
+              {"blood": 3248413, "rust": 4523923},
+              {"rust": 4555199, "blood": 3218078},
+              {"blood": 3227622, "rust": 4498334},
+              {"rust": 4520838, "blood": 3225589}
+            ]
+          },
+          "wall": {
+            "speedup": 1.1261,
+            "wins": 12,
+            "median_ms": {
+              "rust": 12.6462,
+              "blood": 11.1014
+            },
+            "pairs_ns": [
+              {"blood": 11498086, "rust": 12743441},
+              {"rust": 12658175, "blood": 11218382},
+              {"blood": 11346502, "rust": 12567541},
+              {"rust": 12789609, "blood": 11122290},
+              {"blood": 11132154, "rust": 12751082},
+              {"rust": 12548513, "blood": 11080548},
+              {"blood": 11937367, "rust": 12776279},
+              {"rust": 12634270, "blood": 10939619},
+              {"blood": 11077243, "rust": 12677263},
+              {"rust": 12271442, "blood": 11059166},
+              {"blood": 11019827, "rust": 12264812},
+              {"rust": 12192215, "blood": 10849455}
+            ]
+          }
+        },
+        {
+          "name": "gffread",
+          "case": "small",
+          "input_sha256": "cf132443f99c3ee7e6d998804807bbd18c8bad9899f4bdd0da41e06c1f61650a",
+          "output_sha256": "43446bfd4f5116d9a57708f5e62c54b2f6ed00403ad9d3184686e2f884148338",
+          "inner": {
+            "speedup": 0.9677,
+            "wins": 0,
+            "median_ms": {
+              "rust": 1.1704,
+              "blood": 1.2093
+            },
+            "pairs_ns": [
+              {"blood": 1206507, "rust": 1167740},
+              {"rust": 1172777, "blood": 1209141},
+              {"blood": 1209492, "rust": 1174690},
+              {"rust": 1654181, "blood": 1715853},
+              {"blood": 1224515, "rust": 1148792},
+              {"rust": 1194090, "blood": 1206368},
+              {"blood": 1209341, "rust": 1152998},
+              {"rust": 1166849, "blood": 1206067},
+              {"blood": 1209332, "rust": 1169703},
+              {"rust": 1158677, "blood": 1217104},
+              {"blood": 1209012, "rust": 1171185},
+              {"rust": 1195822, "blood": 1210924}
+            ]
+          },
+          "wall": {
+            "speedup": 1.0084,
+            "wins": 8,
+            "median_ms": {
+              "rust": 8.0287,
+              "blood": 7.8775
+            },
+            "pairs_ns": [
+              {"blood": 8115885, "rust": 8067273},
+              {"rust": 7900416, "blood": 7901257},
+              {"blood": 8021455, "rust": 8035706},
+              {"rust": 8914428, "blood": 9901461},
+              {"blood": 7831423, "rust": 7895308},
+              {"rust": 8023668, "blood": 7853677},
+              {"blood": 7829811, "rust": 8166440},
+              {"rust": 7986172, "blood": 7834468},
+              {"blood": 8001415, "rust": 8147011},
+              {"rust": 7992382, "blood": 8077217},
+              {"blood": 7632368, "rust": 8033653},
+              {"rust": 7918402, "blood": 7850892}
+            ]
+          }
+        },
+        {
+          "name": "gffread",
+          "case": "mixed",
+          "input_sha256": "6f70cd2c69dfddd3eb1d9930999ad32b56b712b164d7884fe244ef44003a426f",
+          "output_sha256": "f0633881b684c89455302afbfa10014ce44cb8e287061f1b49dcc2437654a53a",
+          "inner": {
+            "speedup": 1.4762,
+            "wins": 12,
+            "median_ms": {
+              "rust": 3.6712,
+              "blood": 2.4812
+            },
+            "pairs_ns": [
+              {"blood": 2458433, "rust": 3635026},
+              {"rust": 3649608, "blood": 2443491},
+              {"blood": 2512342, "rust": 3752631},
+              {"rust": 3648476, "blood": 2489298},
+              {"blood": 2464201, "rust": 3625972},
+              {"rust": 3693483, "blood": 2474145},
+              {"blood": 2459244, "rust": 3710498},
+              {"rust": 3672321, "blood": 2502557},
+              {"blood": 2504411, "rust": 3690268},
+              {"rust": 3670088, "blood": 2498261},
+              {"blood": 2486805, "rust": 3665260},
+              {"rust": 3672882, "blood": 2475568}
+            ]
+          },
+          "wall": {
+            "speedup": 1.1259,
+            "wins": 12,
+            "median_ms": {
+              "rust": 10.9885,
+              "blood": 9.7101
+            },
+            "pairs_ns": [
+              {"blood": 9665681, "rust": 11076291},
+              {"rust": 10773403, "blood": 9637479},
+              {"blood": 9751829, "rust": 10971707},
+              {"rust": 11013278, "blood": 9806851},
+              {"blood": 9666803, "rust": 10892078},
+              {"rust": 11005226, "blood": 9729596},
+              {"blood": 9863424, "rust": 11016072},
+              {"rust": 10968952, "blood": 9653943},
+              {"blood": 9728585, "rust": 11046888},
+              {"rust": 11028340, "blood": 9676507},
+              {"blood": 9857986, "rust": 10826581},
+              {"rust": 10885188, "blood": 9691610}
+            ]
+          }
+        },
+        {
+          "name": "gffread",
+          "case": "wide",
+          "input_sha256": "870c9fb960b4506404feea74c3c96d93eea78448f8c2dce1a799ff1ea6a95cc6",
+          "output_sha256": "281b24908ea77cef360f661cb9dd6afe94bd9c566eb8024c891119e38bac55ed",
+          "inner": {
+            "speedup": 1.41,
+            "wins": 12,
+            "median_ms": {
+              "rust": 4.5941,
+              "blood": 3.2622
+            },
+            "pairs_ns": [
+              {"blood": 3245939, "rust": 4590992},
+              {"rust": 4671021, "blood": 3311146},
+              {"blood": 3266730, "rust": 4632924},
+              {"rust": 4637781, "blood": 3324746},
+              {"blood": 3274863, "rust": 4591583},
+              {"rust": 4578794, "blood": 3249114},
+              {"blood": 3239020, "rust": 4588404},
+              {"rust": 4583046, "blood": 3272227},
+              {"blood": 3246130, "rust": 4594692},
+              {"rust": 4593510, "blood": 3259799},
+              {"blood": 3235836, "rust": 4643900},
+              {"rust": 4594733, "blood": 3264596}
+            ]
+          },
+          "wall": {
+            "speedup": 1.1373,
+            "wins": 12,
+            "median_ms": {
+              "rust": 12.6715,
+              "blood": 11.1794
+            },
+            "pairs_ns": [
+              {"blood": 10855223, "rust": 12568101},
+              {"rust": 13147119, "blood": 11586778},
+              {"blood": 11296227, "rust": 12749270},
+              {"rust": 13244043, "blood": 11326392},
+              {"blood": 10906320, "rust": 12391159},
+              {"rust": 12807887, "blood": 11115659},
+              {"blood": 11216641, "rust": 12401296},
+              {"rust": 12588597, "blood": 11207120},
+              {"blood": 11151722, "rust": 12696067},
+              {"rust": 12487747, "blood": 11246315},
+              {"blood": 11128129, "rust": 12687025},
+              {"rust": 12656022, "blood": 10989577}
+            ]
+          }
+        },
+        {
+          "name": "ufasta",
+          "case": "small",
+          "input_sha256": "734debbe58f6a44c04d69e2fb863f116d33a68bc00460ddc1a39e4ba6906cd5f",
+          "output_sha256": "211549f0724b76837d94eb9c343ec890b7aff18344054cd20410fc97cc0b9da4",
+          "inner": {
+            "speedup": 1.4955,
+            "wins": 12,
+            "median_ms": {
+              "rust": 1.8011,
+              "blood": 1.2093
+            },
+            "pairs_ns": [
+              {"blood": 1198723, "rust": 4300621},
+              {"rust": 1797499, "blood": 1199874},
+              {"blood": 1217179, "rust": 1801444},
+              {"rust": 2184699, "blood": 1219782},
+              {"blood": 1218020, "rust": 1800743},
+              {"rust": 1793463, "blood": 1198022},
+              {"blood": 1214445, "rust": 1783800},
+              {"rust": 1801595, "blood": 1215747},
+              {"blood": 1212632, "rust": 1803247},
+              {"rust": 1801765, "blood": 1205953},
+              {"blood": 1192594, "rust": 1789727},
+              {"rust": 1793673, "blood": 1196971}
+            ]
+          },
+          "wall": {
+            "speedup": 1.0912,
+            "wins": 12,
+            "median_ms": {
+              "rust": 8.6948,
+              "blood": 8.0049
+            },
+            "pairs_ns": [
+              {"blood": 7971745, "rust": 11378499},
+              {"rust": 8884118, "blood": 8103058},
+              {"blood": 7934683, "rust": 8592762},
+              {"rust": 9186340, "blood": 8177882},
+              {"blood": 8141371, "rust": 8692391},
+              {"rust": 8682367, "blood": 7850235},
+              {"blood": 7853870, "rust": 8675937},
+              {"rust": 8638025, "blood": 7980026},
+              {"blood": 8000565, "rust": 8766604},
+              {"rust": 8710066, "blood": 8015065},
+              {"blood": 8131648, "rust": 8697177},
+              {"rust": 8613340, "blood": 8009187}
+            ]
+          }
+        },
+        {
+          "name": "ufasta",
+          "case": "mixed",
+          "input_sha256": "f8e85e4113686b8ea15d91f38234d7b30234ccf5960b6d3dcfefb8844a587436",
+          "output_sha256": "9836985a376a3d3039c386c0ffe9f3b669445e40dbd0d35d3e16c781d23f8b4a",
+          "inner": {
+            "speedup": 1.5288,
+            "wins": 12,
+            "median_ms": {
+              "rust": 5.7488,
+              "blood": 3.7567
+            },
+            "pairs_ns": [
+              {"blood": 3763953, "rust": 5774519},
+              {"rust": 5731588, "blood": 3740149},
+              {"blood": 3729345, "rust": 5823737},
+              {"rust": 5705342, "blood": 3741932},
+              {"blood": 3783009, "rust": 5734353},
+              {"rust": 5810799, "blood": 3748952},
+              {"blood": 3850785, "rust": 5792652},
+              {"rust": 5761055, "blood": 3754953},
+              {"blood": 3800922, "rust": 5736630},
+              {"rust": 5731913, "blood": 3758358},
+              {"blood": 3723407, "rust": 5903727},
+              {"rust": 5701708, "blood": 3794352}
+            ]
+          },
+          "wall": {
+            "speedup": 1.187,
+            "wins": 12,
+            "median_ms": {
+              "rust": 13.9272,
+              "blood": 11.8
+            },
+            "pairs_ns": [
+              {"blood": 11667703, "rust": 13934857},
+              {"rust": 13741587, "blood": 12434984},
+              {"blood": 11631221, "rust": 13856758},
+              {"rust": 13563909, "blood": 11892706},
+              {"blood": 11646022, "rust": 13817342},
+              {"rust": 13890585, "blood": 11811954},
+              {"blood": 11838857, "rust": 14075694},
+              {"rust": 14150275, "blood": 11716028},
+              {"blood": 11788115, "rust": 14000122},
+              {"rust": 13977740, "blood": 11900552},
+              {"blood": 11641067, "rust": 13919463},
+              {"rust": 14001314, "blood": 11865260}
+            ]
+          }
+        },
+        {
+          "name": "ufasta",
+          "case": "wide",
+          "input_sha256": "0f17df21aa844e945e4f810b0486b96825ccb7b54ce28ebdda5087acb329938a",
+          "output_sha256": "fda6bcae5a4cd4c007d3d0c52529e330e818481d2b63df905843777f70ccf3ab",
+          "inner": {
+            "speedup": 2.0449,
+            "wins": 12,
+            "median_ms": {
+              "rust": 8.1543,
+              "blood": 3.9721
+            },
+            "pairs_ns": [
+              {"blood": 4016802, "rust": 8117316},
+              {"rust": 8157436, "blood": 3921590},
+              {"blood": 4017342, "rust": 8104297},
+              {"rust": 8303552, "blood": 3899938},
+              {"blood": 4061237, "rust": 8128373},
+              {"rust": 8204355, "blood": 3893499},
+              {"blood": 4007738, "rust": 8089055},
+              {"rust": 8196213, "blood": 3934309},
+              {"blood": 4004593, "rust": 8068645},
+              {"rust": 8151197, "blood": 3939606},
+              {"blood": 4087906, "rust": 8215692},
+              {"rust": 8229773, "blood": 3919266}
+            ]
+          },
+          "wall": {
+            "speedup": 1.3303,
+            "wins": 12,
+            "median_ms": {
+              "rust": 17.9083,
+              "blood": 13.5269
+            },
+            "pairs_ns": [
+              {"blood": 13553049, "rust": 18053848},
+              {"rust": 17869575, "blood": 13500692},
+              {"blood": 13666618, "rust": 17705301},
+              {"rust": 18277049, "blood": 13390809},
+              {"blood": 13468174, "rust": 17893510},
+              {"rust": 17977594, "blood": 13452881},
+              {"blood": 13320065, "rust": 17813732},
+              {"rust": 17923144, "blood": 14262931},
+              {"blood": 13819534, "rust": 17718561},
+              {"rust": 17636189, "blood": 13388886},
+              {"blood": 13627900, "rust": 18180846},
+              {"rust": 18186514, "blood": 13618256}
+            ]
+          }
+        },
+        {
+          "name": "sga",
+          "case": "small",
+          "input_sha256": "734debbe58f6a44c04d69e2fb863f116d33a68bc00460ddc1a39e4ba6906cd5f",
+          "output_sha256": "211549f0724b76837d94eb9c343ec890b7aff18344054cd20410fc97cc0b9da4",
+          "inner": {
+            "speedup": 1.4828,
+            "wins": 12,
+            "median_ms": {
+              "rust": 1.8054,
+              "blood": 1.2199
+            },
+            "pairs_ns": [
+              {"blood": 1228570, "rust": 1804093},
+              {"rust": 1804424, "blood": 1267959},
+              {"blood": 1209081, "rust": 1806346},
+              {"rust": 1799736, "blood": 1220358},
+              {"blood": 1218085, "rust": 1828108},
+              {"rust": 1818023, "blood": 1204204},
+              {"blood": 1195431, "rust": 1802260},
+              {"rust": 1817893, "blood": 1219346},
+              {"blood": 1252486, "rust": 1831072},
+              {"rust": 1811994, "blood": 1206838},
+              {"blood": 1233438, "rust": 1792286},
+              {"rust": 1801219, "blood": 1230764}
+            ]
+          },
+          "wall": {
+            "speedup": 1.1085,
+            "wins": 12,
+            "median_ms": {
+              "rust": 8.86,
+              "blood": 8.0504
+            },
+            "pairs_ns": [
+              {"blood": 7977238, "rust": 8650256},
+              {"rust": 9243104, "blood": 8206658},
+              {"blood": 8072310, "rust": 8758877},
+              {"rust": 8868098, "blood": 7967604},
+              {"blood": 7925282, "rust": 8782913},
+              {"rust": 8989328, "blood": 7987294},
+              {"blood": 8051699, "rust": 8926905},
+              {"rust": 8763394, "blood": 8172878},
+              {"blood": 8238156, "rust": 8752948},
+              {"rust": 8851964, "blood": 8162413},
+              {"blood": 8049065, "rust": 8960546},
+              {"rust": 8966033, "blood": 8023237}
+            ]
+          }
+        },
+        {
+          "name": "sga",
+          "case": "mixed",
+          "input_sha256": "f8e85e4113686b8ea15d91f38234d7b30234ccf5960b6d3dcfefb8844a587436",
+          "output_sha256": "9836985a376a3d3039c386c0ffe9f3b669445e40dbd0d35d3e16c781d23f8b4a",
+          "inner": {
+            "speedup": 1.5369,
+            "wins": 12,
+            "median_ms": {
+              "rust": 5.7933,
+              "blood": 3.7751
+            },
+            "pairs_ns": [
+              {"blood": 3743967, "rust": 5796878},
+              {"rust": 5818651, "blood": 3777646},
+              {"blood": 3825768, "rust": 6000420},
+              {"rust": 5812312, "blood": 3731088},
+              {"blood": 3746471, "rust": 5730450},
+              {"rust": 5789668, "blood": 3855662},
+              {"blood": 3819719, "rust": 5832261},
+              {"rust": 5754295, "blood": 3750878},
+              {"blood": 3776846, "rust": 5746774},
+              {"rust": 5764861, "blood": 3744307},
+              {"blood": 3773441, "rust": 5782317},
+              {"rust": 5948282, "blood": 3801562}
+            ]
+          },
+          "wall": {
+            "speedup": 1.1862,
+            "wins": 12,
+            "median_ms": {
+              "rust": 14.0481,
+              "blood": 11.7611
+            },
+            "pairs_ns": [
+              {"blood": 11881413, "rust": 14096475},
+              {"rust": 14216963, "blood": 11911768},
+              {"blood": 12007670, "rust": 14425563},
+              {"rust": 14040993, "blood": 11713624},
+              {"blood": 11717910, "rust": 13828828},
+              {"rust": 13872943, "blood": 11798300},
+              {"blood": 12339912, "rust": 14193078},
+              {"rust": 14074522, "blood": 11723809},
+              {"blood": 11709288, "rust": 13502996},
+              {"rust": 13860635, "blood": 11687115},
+              {"blood": 11851839, "rust": 13903459},
+              {"rust": 14055193, "blood": 11712733}
+            ]
+          }
+        },
+        {
+          "name": "sga",
+          "case": "wide",
+          "input_sha256": "0f17df21aa844e945e4f810b0486b96825ccb7b54ce28ebdda5087acb329938a",
+          "output_sha256": "fda6bcae5a4cd4c007d3d0c52529e330e818481d2b63df905843777f70ccf3ab",
+          "inner": {
+            "speedup": 2.0496,
+            "wins": 12,
+            "median_ms": {
+              "rust": 8.2343,
+              "blood": 4.0105
+            },
+            "pairs_ns": [
+              {"blood": 3940368, "rust": 8365243},
+              {"rust": 8243473, "blood": 4008349},
+              {"blood": 4012715, "rust": 8166649},
+              {"rust": 8326756, "blood": 4014417},
+              {"blood": 4054918, "rust": 8284253},
+              {"rust": 8263973, "blood": 4051262},
+              {"blood": 4003841, "rust": 8220409},
+              {"rust": 8196264, "blood": 3981319},
+              {"blood": 4008288, "rust": 8153259},
+              {"rust": 8221170, "blood": 3974689},
+              {"blood": 4076930, "rust": 8236953},
+              {"rust": 8231686, "blood": 4023220}
+            ]
+          },
+          "wall": {
+            "speedup": 1.3285,
+            "wins": 12,
+            "median_ms": {
+              "rust": 18.2868,
+              "blood": 13.7373
+            },
+            "pairs_ns": [
+              {"blood": 13452520, "rust": 18492728},
+              {"rust": 18582972, "blood": 13836009},
+              {"blood": 13488474, "rust": 18114027},
+              {"rust": 18390937, "blood": 13864320},
+              {"blood": 14003547, "rust": 18525036},
+              {"rust": 18400321, "blood": 13714249},
+              {"blood": 13760306, "rust": 17902794},
+              {"rust": 18195498, "blood": 13698054},
+              {"blood": 13797632, "rust": 17898237},
+              {"rust": 18142169, "blood": 13766416},
+              {"blood": 13709221, "rust": 18378018},
+              {"rust": 17949474, "blood": 13508814}
+            ]
+          }
+        },
+        {
+          "name": "mummer",
+          "case": "small",
+          "input_sha256": "734debbe58f6a44c04d69e2fb863f116d33a68bc00460ddc1a39e4ba6906cd5f",
+          "output_sha256": "211549f0724b76837d94eb9c343ec890b7aff18344054cd20410fc97cc0b9da4",
+          "inner": {
+            "speedup": 1.4841,
+            "wins": 12,
+            "median_ms": {
+              "rust": 1.8043,
+              "blood": 1.2137
+            },
+            "pairs_ns": [
+              {"blood": 1224024, "rust": 1813046},
+              {"rust": 1853236, "blood": 1213558},
+              {"blood": 1213819, "rust": 1804553},
+              {"rust": 1795820, "blood": 1216242},
+              {"blood": 1206757, "rust": 1814708},
+              {"rust": 1799135, "blood": 1217614},
+              {"blood": 1250953, "rust": 1794819},
+              {"rust": 1811674, "blood": 1197184},
+              {"blood": 1205886, "rust": 1818965},
+              {"rust": 1792646, "blood": 1209622},
+              {"blood": 1209932, "rust": 1798214},
+              {"rust": 1804103, "blood": 1233207}
+            ]
+          },
+          "wall": {
+            "speedup": 1.0782,
+            "wins": 12,
+            "median_ms": {
+              "rust": 8.6732,
+              "blood": 8.0351
+            },
+            "pairs_ns": [
+              {"blood": 8180950, "rust": 8623476},
+              {"rust": 8906355, "blood": 7981475},
+              {"blood": 8152318, "rust": 8816963},
+              {"rust": 8771255, "blood": 8192768},
+              {"blood": 7912683, "rust": 8631739},
+              {"rust": 8796653, "blood": 7943929},
+              {"blood": 8068183, "rust": 8557919},
+              {"rust": 8704606, "blood": 8156394},
+              {"blood": 8144627, "rust": 8782883},
+              {"rust": 8626981, "blood": 8002046},
+              {"blood": 7980784, "rust": 8641783},
+              {"rust": 8540253, "blood": 7960685}
+            ]
+          }
+        },
+        {
+          "name": "mummer",
+          "case": "mixed",
+          "input_sha256": "f8e85e4113686b8ea15d91f38234d7b30234ccf5960b6d3dcfefb8844a587436",
+          "output_sha256": "9836985a376a3d3039c386c0ffe9f3b669445e40dbd0d35d3e16c781d23f8b4a",
+          "inner": {
+            "speedup": 1.5344,
+            "wins": 12,
+            "median_ms": {
+              "rust": 5.7921,
+              "blood": 3.7744
+            },
+            "pairs_ns": [
+              {"blood": 3756635, "rust": 5715297},
+              {"rust": 5802957, "blood": 3780702},
+              {"blood": 3772860, "rust": 5773264},
+              {"rust": 5775607, "blood": 3780030},
+              {"blood": 4395081, "rust": 5838260},
+              {"rust": 5763128, "blood": 3709515},
+              {"blood": 3776014, "rust": 5791971},
+              {"rust": 5775928, "blood": 3759981},
+              {"blood": 3753942, "rust": 5853633},
+              {"rust": 5862776, "blood": 3776615},
+              {"blood": 3754873, "rust": 5792212},
+              {"rust": 5805692, "blood": 3792098}
+            ]
+          },
+          "wall": {
+            "speedup": 1.1815,
+            "wins": 12,
+            "median_ms": {
+              "rust": 14.1159,
+              "blood": 11.8838
+            },
+            "pairs_ns": [
+              {"blood": 11812611, "rust": 13896038},
+              {"rust": 13951280, "blood": 11756638},
+              {"blood": 11682318, "rust": 13927415},
+              {"rust": 13869068, "blood": 11901653},
+              {"blood": 12662941, "rust": 14228971},
+              {"rust": 14119358, "blood": 12027229},
+              {"blood": 11825159, "rust": 14112538},
+              {"rust": 14216202, "blood": 11971987},
+              {"blood": 11814013, "rust": 14125939},
+              {"rust": 14242881, "blood": 11865860},
+              {"blood": 12058636, "rust": 14182763},
+              {"rust": 14055795, "blood": 11999868}
+            ]
+          }
+        },
+        {
+          "name": "mummer",
+          "case": "wide",
+          "input_sha256": "0f17df21aa844e945e4f810b0486b96825ccb7b54ce28ebdda5087acb329938a",
+          "output_sha256": "fda6bcae5a4cd4c007d3d0c52529e330e818481d2b63df905843777f70ccf3ab",
+          "inner": {
+            "speedup": 2.081,
+            "wins": 12,
+            "median_ms": {
+              "rust": 8.1596,
+              "blood": 3.9436
+            },
+            "pairs_ns": [
+              {"blood": 3935981, "rust": 8259917},
+              {"rust": 8185387, "blood": 3913297},
+              {"blood": 3954048, "rust": 8176293},
+              {"rust": 8242752, "blood": 3933908},
+              {"blood": 3966847, "rust": 8079500},
+              {"rust": 8169584, "blood": 3904895},
+              {"blood": 3977122, "rust": 8071728},
+              {"rust": 8149523, "blood": 3885817},
+              {"blood": 4032615, "rust": 8037478},
+              {"rust": 8111748, "blood": 3888461},
+              {"blood": 4074687, "rust": 8140270},
+              {"rust": 8202382, "blood": 3951164}
+            ]
+          },
+          "wall": {
+            "speedup": 1.3379,
+            "wins": 12,
+            "median_ms": {
+              "rust": 17.9283,
+              "blood": 13.5497
+            },
+            "pairs_ns": [
+              {"blood": 13218053, "rust": 17845820},
+              {"rust": 17960930, "blood": 13313895},
+              {"blood": 13663163, "rust": 18266984},
+              {"rust": 18284440, "blood": 13617935},
+              {"blood": 13686186, "rust": 17922603},
+              {"rust": 17764389, "blood": 13492230},
+              {"blood": 13686637, "rust": 17964245},
+              {"rust": 17948021, "blood": 13270891},
+              {"blood": 13607100, "rust": 17933990},
+              {"rust": 17721976, "blood": 13236691},
+              {"blood": 13053580, "rust": 17667265},
+              {"rust": 17822936, "blood": 13686227}
+            ]
+          }
+        },
+        {
+          "name": "kaiju",
+          "case": "small",
+          "input_sha256": "734debbe58f6a44c04d69e2fb863f116d33a68bc00460ddc1a39e4ba6906cd5f",
+          "output_sha256": "211549f0724b76837d94eb9c343ec890b7aff18344054cd20410fc97cc0b9da4",
+          "inner": {
+            "speedup": 1.4854,
+            "wins": 12,
+            "median_ms": {
+              "rust": 1.7966,
+              "blood": 1.2078
+            },
+            "pairs_ns": [
+              {"blood": 1218095, "rust": 1799266},
+              {"rust": 1798184, "blood": 1703484},
+              {"blood": 1213598, "rust": 1796622},
+              {"rust": 1780568, "blood": 1215030},
+              {"blood": 1199316, "rust": 1796671},
+              {"rust": 1794679, "blood": 1206458},
+              {"blood": 1202001, "rust": 1796842},
+              {"rust": 1792336, "blood": 1208440},
+              {"blood": 1207159, "rust": 1806076},
+              {"rust": 1785545, "blood": 1225005},
+              {"blood": 1196893, "rust": 1789791},
+              {"rust": 1802380, "blood": 1194510}
+            ]
+          },
+          "wall": {
+            "speedup": 1.0764,
+            "wins": 11,
+            "median_ms": {
+              "rust": 8.6434,
+              "blood": 8.016
+            },
+            "pairs_ns": [
+              {"blood": 7993352, "rust": 8648473},
+              {"rust": 8695072, "blood": 8717696},
+              {"blood": 8231355, "rust": 8597978},
+              {"rust": 8510639, "blood": 7947154},
+              {"blood": 7889248, "rust": 8677777},
+              {"rust": 8759808, "blood": 7997068},
+              {"blood": 8034904, "rust": 8744576},
+              {"rust": 8608033, "blood": 7893205},
+              {"blood": 7894256, "rust": 8765186},
+              {"rust": 8638228, "blood": 8136054},
+              {"blood": 8121843, "rust": 8532080},
+              {"rust": 8561976, "blood": 8088534}
+            ]
+          }
+        },
+        {
+          "name": "kaiju",
+          "case": "mixed",
+          "input_sha256": "f8e85e4113686b8ea15d91f38234d7b30234ccf5960b6d3dcfefb8844a587436",
+          "output_sha256": "9836985a376a3d3039c386c0ffe9f3b669445e40dbd0d35d3e16c781d23f8b4a",
+          "inner": {
+            "speedup": 1.5383,
+            "wins": 12,
+            "median_ms": {
+              "rust": 5.7631,
+              "blood": 3.7545
+            },
+            "pairs_ns": [
+              {"blood": 3830365, "rust": 5777449},
+              {"rust": 5725203, "blood": 3717448},
+              {"blood": 3787361, "rust": 6049342},
+              {"rust": 5694036, "blood": 3776134},
+              {"blood": 3726651, "rust": 5751702},
+              {"rust": 5774445, "blood": 3790055},
+              {"blood": 3782013, "rust": 5825551},
+              {"rust": 5778080, "blood": 3760341},
+              {"blood": 3739580, "rust": 5833322},
+              {"rust": 5741106, "blood": 3748714},
+              {"blood": 3746501, "rust": 5723149},
+              {"rust": 5743950, "blood": 3721543}
+            ]
+          },
+          "wall": {
+            "speedup": 1.1807,
+            "wins": 12,
+            "median_ms": {
+              "rust": 13.8416,
+              "blood": 11.7571
+            },
+            "pairs_ns": [
+              {"blood": 11877327, "rust": 14005009},
+              {"rust": 13790001, "blood": 11795525},
+              {"blood": 11821074, "rust": 14242732},
+              {"rust": 13601591, "blood": 11607697},
+              {"blood": 11597693, "rust": 13718304},
+              {"rust": 13865653, "blood": 11894372},
+              {"blood": 11967009, "rust": 14143244},
+              {"rust": 14140320, "blood": 11755556},
+              {"blood": 11686084, "rust": 14079749},
+              {"rust": 13754729, "blood": 11758621},
+              {"blood": 11714826, "rust": 13817462},
+              {"rust": 13668781, "blood": 11421502}
+            ]
+          }
+        },
+        {
+          "name": "kaiju",
+          "case": "wide",
+          "input_sha256": "0f17df21aa844e945e4f810b0486b96825ccb7b54ce28ebdda5087acb329938a",
+          "output_sha256": "fda6bcae5a4cd4c007d3d0c52529e330e818481d2b63df905843777f70ccf3ab",
+          "inner": {
+            "speedup": 2.083,
+            "wins": 12,
+            "median_ms": {
+              "rust": 8.1242,
+              "blood": 3.9217
+            },
+            "pairs_ns": [
+              {"blood": 3994117, "rust": 8086731},
+              {"rust": 8173810, "blood": 3884215},
+              {"blood": 3919156, "rust": 8071498},
+              {"rust": 8109525, "blood": 3873689},
+              {"blood": 3925235, "rust": 8138838},
+              {"rust": 8224364, "blood": 3927719},
+              {"blood": 3991063, "rust": 8062185},
+              {"rust": 8231716, "blood": 3913308},
+              {"blood": 3927479, "rust": 8063176},
+              {"rust": 8205747, "blood": 3892728},
+              {"blood": 3924185, "rust": 8068644},
+              {"rust": 8160810, "blood": 3900058}
+            ]
+          },
+          "wall": {
+            "speedup": 1.3399,
+            "wins": 12,
+            "median_ms": {
+              "rust": 17.7863,
+              "blood": 13.2495
+            },
+            "pairs_ns": [
+              {"blood": 13348797, "rust": 17630711},
+              {"rust": 17929994, "blood": 13279484},
+              {"blood": 13183131, "rust": 17181735},
+              {"rust": 17557923, "blood": 13125366},
+              {"blood": 12989995, "rust": 17845719},
+              {"rust": 18068270, "blood": 13219555},
+              {"blood": 13558407, "rust": 17851118},
+              {"rust": 17986127, "blood": 13401365},
+              {"blood": 13185285, "rust": 17726964},
+              {"rust": 17851769, "blood": 13301237},
+              {"blood": 13249610, "rust": 17601667},
+              {"rust": 17669358, "blood": 13249319}
+            ]
+          }
+        },
+        {
+          "name": "snap",
+          "case": "small",
+          "input_sha256": "734debbe58f6a44c04d69e2fb863f116d33a68bc00460ddc1a39e4ba6906cd5f",
+          "output_sha256": "211549f0724b76837d94eb9c343ec890b7aff18344054cd20410fc97cc0b9da4",
+          "inner": {
+            "speedup": 1.4979,
+            "wins": 12,
+            "median_ms": {
+              "rust": 1.8025,
+              "blood": 1.2037
+            },
+            "pairs_ns": [
+              {"blood": 1207118, "rust": 1797593},
+              {"rust": 1804384, "blood": 1205195},
+              {"blood": 1201469, "rust": 1849350},
+              {"rust": 1808960, "blood": 1207939},
+              {"blood": 1202172, "rust": 1801138},
+              {"rust": 1785606, "blood": 1214369},
+              {"blood": 1225846, "rust": 1806456},
+              {"rust": 1804143, "blood": 1196143},
+              {"blood": 1195521, "rust": 1803882},
+              {"rust": 1799226, "blood": 1195030},
+              {"blood": 1221680, "rust": 1794509},
+              {"rust": 1799907, "blood": 1198957}
+            ]
+          },
+          "wall": {
+            "speedup": 1.0905,
+            "wins": 12,
+            "median_ms": {
+              "rust": 8.7128,
+              "blood": 7.9893
+            },
+            "pairs_ns": [
+              {"blood": 7826906, "rust": 8708142},
+              {"rust": 8717526, "blood": 8097817},
+              {"blood": 7987934, "rust": 8724275},
+              {"rust": 8256512, "blood": 7972031},
+              {"blood": 8038890, "rust": 8752888},
+              {"rust": 8617066, "blood": 8027393},
+              {"blood": 7981375, "rust": 8841729},
+              {"rust": 8846456, "blood": 8068133},
+              {"blood": 7990759, "rust": 8735632},
+              {"rust": 8582105, "blood": 7793036},
+              {"blood": 8066601, "rust": 8632419},
+              {"rust": 8671157, "blood": 7984419}
+            ]
+          }
+        },
+        {
+          "name": "snap",
+          "case": "mixed",
+          "input_sha256": "f8e85e4113686b8ea15d91f38234d7b30234ccf5960b6d3dcfefb8844a587436",
+          "output_sha256": "9836985a376a3d3039c386c0ffe9f3b669445e40dbd0d35d3e16c781d23f8b4a",
+          "inner": {
+            "speedup": 1.5341,
+            "wins": 12,
+            "median_ms": {
+              "rust": 5.7889,
+              "blood": 3.7699
+            },
+            "pairs_ns": [
+              {"blood": 3809545, "rust": 5815526},
+              {"rust": 5846713, "blood": 3818797},
+              {"blood": 3897494, "rust": 5793623},
+              {"rust": 5779293, "blood": 3746761},
+              {"blood": 3763165, "rust": 5778631},
+              {"rust": 6221808, "blood": 3755313},
+              {"blood": 3792839, "rust": 5764450},
+              {"rust": 5870387, "blood": 3775284},
+              {"blood": 3783766, "rust": 5732253},
+              {"rust": 5726284, "blood": 3736486},
+              {"blood": 3749796, "rust": 5788977},
+              {"rust": 5788886, "blood": 3764477}
+            ]
+          },
+          "wall": {
+            "speedup": 1.1786,
+            "wins": 12,
+            "median_ms": {
+              "rust": 14.0341,
+              "blood": 11.7785
+            },
+            "pairs_ns": [
+              {"blood": 12141678, "rust": 14231945},
+              {"rust": 14248460, "blood": 12049803},
+              {"blood": 12182199, "rust": 14231525},
+              {"rust": 14100230, "blood": 11777339},
+              {"blood": 11660135, "rust": 13967985},
+              {"rust": 14720188, "blood": 11699153},
+              {"blood": 11840513, "rust": 13965420},
+              {"rust": 14126289, "blood": 11779703},
+              {"blood": 11770008, "rust": 13861587},
+              {"rust": 13566079, "blood": 11561669},
+              {"blood": 11690010, "rust": 13729541},
+              {"rust": 13894225, "blood": 11812330}
+            ]
+          }
+        },
+        {
+          "name": "snap",
+          "case": "wide",
+          "input_sha256": "0f17df21aa844e945e4f810b0486b96825ccb7b54ce28ebdda5087acb329938a",
+          "output_sha256": "fda6bcae5a4cd4c007d3d0c52529e330e818481d2b63df905843777f70ccf3ab",
+          "inner": {
+            "speedup": 2.0636,
+            "wins": 12,
+            "median_ms": {
+              "rust": 8.1634,
+              "blood": 3.955
+            },
+            "pairs_ns": [
+              {"blood": 4029970, "rust": 8177746},
+              {"rust": 8231996, "blood": 3944945},
+              {"blood": 4023231, "rust": 8064298},
+              {"rust": 8212157, "blood": 3910043},
+              {"blood": 4091091, "rust": 8171376},
+              {"rust": 8151807, "blood": 3924985},
+              {"blood": 3991043, "rust": 8121272},
+              {"rust": 8303122, "blood": 3868091},
+              {"blood": 3961159, "rust": 8121442},
+              {"rust": 8221490, "blood": 3948921},
+              {"blood": 3971183, "rust": 8094923},
+              {"rust": 8155432, "blood": 3894029}
+            ]
+          },
+          "wall": {
+            "speedup": 1.3254,
+            "wins": 12,
+            "median_ms": {
+              "rust": 17.8479,
+              "blood": 13.4493
+            },
+            "pairs_ns": [
+              {"blood": 13393553, "rust": 17703989},
+              {"rust": 18130692, "blood": 13670524},
+              {"blood": 13991299, "rust": 17871297},
+              {"rust": 17770698, "blood": 13332523},
+              {"blood": 13502445, "rust": 17884276},
+              {"rust": 17919970, "blood": 13448424},
+              {"blood": 13592178, "rust": 17900411},
+              {"rust": 17946488, "blood": 13158355},
+              {"blood": 13297761, "rust": 17780783},
+              {"rust": 17824478, "blood": 13549905},
+              {"blood": 13450157, "rust": 17371256},
+              {"rust": 17719773, "blood": 13073940}
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

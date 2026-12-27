@@ -7,9 +7,6 @@ on:
         type: choice
         default: all
         options: [all, standalone]
-  push:
-    branches: [bench/native-blood-ten]
-    paths: ['experiments/native-blood/**/*.blood', 'experiments/native-blood/*.py', 'experiments/native-blood/*.rs', 'experiments/native-blood/top10.json', '.github/workflows/native-blood.yml']
 permissions:
   contents: read
 jobs:
