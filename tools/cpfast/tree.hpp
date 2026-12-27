@@ -5,7 +5,7 @@
 #include <unordered_set>
 
 constexpr u64 stripe = 8ULL << 20;
-enum Flag : unsigned { Recursive = 1, Move = 2, Force = 4, Verify = 8, Sync = 16 };
+enum Flag : unsigned { Recursive = 1, Move = 2, Force = 4, Verify = 8, Sync = 16, Buffered = 32 };
 
 struct Entry {
     string name; // Empty for the root. Children follow their parents.
@@ -169,9 +169,10 @@ struct Stage {
     const Tree &tree;
     unsigned flags;
     Path dest, parent, temp, root;
-    Stage(const Tree &entries, unsigned options, Path dst)
+    u64 extent;
+    Stage(const Tree &entries, unsigned options, Path dst, u64 chunk = stripe)
         : tree(entries), flags(options), dest(std::move(dst)),
-          parent(fs::canonical(dest.has_parent_path() ? dest.parent_path() : ".")) {
+          parent(fs::canonical(dest.has_parent_path() ? dest.parent_path() : ".")), extent(chunk) {
         dest = parent / dest.filename();
         check_destination(tree.front(), dest, flags);
         string pattern = parent / ".cpfast-XXXXXX";
@@ -202,7 +203,7 @@ struct Stage {
             if (e.dir()) check(mkdir(p.c_str(), 0700), p);
             // Workers create small files exclusively. Only striped files
             // need to exist before other workers can write at an offset.
-            if (e.file() && u64(e.st.st_size) > stripe) {
+            if (e.file() && u64(e.st.st_size) > extent) {
                 File f;
                 f.open_at(p, O_RDWR | O_CREAT | O_EXCL);
                 f.finish(p);
@@ -224,7 +225,7 @@ struct Stage {
                 check(lstat(p.c_str(), &st), p);
                 require(S_ISREG(st.st_mode) && st.st_size == it->st.st_size,
                         "incomplete file: " + p.string());
-                if (u64(st.st_size) <= stripe) continue;
+                if (u64(st.st_size) <= extent) continue;
             }
             File f;
             f.open_at(p, it->dir() ? O_RDONLY | O_DIRECTORY : O_RDONLY);

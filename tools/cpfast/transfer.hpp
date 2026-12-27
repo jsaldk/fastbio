@@ -5,6 +5,7 @@
 #include <openssl/sha.h>
 #include <algorithm>
 #include <future>
+#include <atomic>
 #include <fstream>
 
 struct Part {
@@ -12,7 +13,7 @@ struct Part {
     u64 offset, size;
     u64 dev, ino, total, mode;
     timespec modified;
-    bool striped() const { return total > stripe; }
+    bool striped() const { return size < total; }
 };
 using Lane = vector<Part>;
 
@@ -34,6 +35,42 @@ vector<Lane> split(const Tree &tree, size_t jobs) {
     while (lanes.size() > 1 && lanes.back().empty()) lanes.pop_back();
     return lanes;
 }
+
+// Mounted paths use dynamic range claiming. Keep the plan proportional to
+// the number of files, even for a single multi-terabyte image. SSH uses its
+// separate static wire plan because the peer needs it before streaming.
+class LocalWork {
+    struct Span { u64 first; const Entry *entry; };
+    vector<Span> spans;
+    u64 count = 0, extent;
+    std::atomic<u64> cursor{0};
+public:
+    std::atomic<bool> failed{false};
+    LocalWork(const Tree &tree, u64 chunk) : extent(chunk) {
+        for (const auto &e : tree) {
+            if (!e.file()) continue;
+            u64 n = e.st.st_size ? 1 + (u64(e.st.st_size) - 1) / extent : 1;
+            require(n < UINT64_MAX - count - 64, "range count too large");
+            spans.push_back({count, &e});
+            count += n;
+        }
+    }
+    size_t workers(size_t jobs) const { return std::min<u64>(jobs, count); }
+    bool take(Part &p) {
+        if (failed.load(std::memory_order_relaxed)) return false;
+        u64 index = cursor.fetch_add(1, std::memory_order_relaxed);
+        if (index >= count) return false;
+        auto it = std::upper_bound(spans.begin(), spans.end(), index,
+            [](u64 item, const Span &s) { return item < s.first; });
+        const Span &span = *--it;
+        const Entry &e = *span.entry;
+        u64 off = (index - span.first) * extent;
+        u64 total = e.st.st_size;
+        p = {e.name, off, std::min(extent, total - off), e.st.st_dev, e.st.st_ino,
+             total, e.st.st_mode, e.st.st_mtim};
+        return true;
+    }
+};
 
 void write_lane(Wire &w, const Lane &lane) {
     w.number(lane.size());
@@ -77,13 +114,21 @@ Digest digest(const unsigned char *data, size_t n) {
 // stream. Each lane sends its complete plan before any bytes, with no round
 // trip per file. One fixed-size buffer per worker, even for large checkpoints.
 void transfer(const Lane &lane, const Path &src, const Path &dst, unsigned flags,
-              Wire *input = nullptr, Wire *output = nullptr) {
+              Wire *input = nullptr, Wire *output = nullptr, LocalWork *work = nullptr) {
     constexpr size_t block = 1 << 20;
-    auto buffer = std::make_unique<unsigned char[]>(block);
-    bool kernel = !input && !output && !(flags & Verify);
+    std::unique_ptr<unsigned char[]> buffer;
+    bool kernel = !input && !output && !(flags & (Verify | Buffered));
     File reader, writer;
-    for (size_t i = 0; i < lane.size(); ++i) {
-        const auto &part = lane[i];
+    size_t i = 0;
+    auto next = [&](Part &p) {
+        if (work) return work->take(p);
+        if (i == lane.size()) return false;
+        p = lane[i++];
+        return true;
+    };
+    Part part;
+    bool more = next(part);
+    while (more) {
         Path from = part.name.empty() ? src : src / part.name;
         Path to = part.name.empty() ? dst : dst / part.name;
         if (!input && reader.fd < 0) {
@@ -110,6 +155,7 @@ void transfer(const Lane &lane, const Path &src, const Path &dst, unsigned flags
                 kernel = false; // Also fall back on zero progress.
             }
             size_t n = std::min<u64>(left, block);
+            if (!buffer) buffer.reset(new unsigned char[block]);
             auto p = buffer.get();
             if (input) input->get(p, n);
             else reader.io(false, p, n, off, from);
@@ -128,7 +174,12 @@ void transfer(const Lane &lane, const Path &src, const Path &dst, unsigned flags
             off += n;
             left -= n;
         }
-        if (i + 1 < lane.size() && lane[i + 1].name == part.name) continue;
+        Part following;
+        more = next(following);
+        if (more && following.name == part.name) {
+            part = std::move(following);
+            continue;
+        }
         if (!input) reader.finish(from);
         if (!output) {
             // Sync the descriptor that did the writing, so writeback errors
@@ -138,7 +189,29 @@ void transfer(const Lane &lane, const Path &src, const Path &dst, unsigned flags
             if (flags & Sync) check(fsync(writer.fd), to);
             writer.finish(to);
         }
+        if (more) part = std::move(following);
     }
+}
+
+size_t run_local(const Tree &tree, const Path &src, const Path &dst,
+                 unsigned flags, unsigned jobs, u64 extent) {
+    LocalWork work(tree, extent);
+    size_t count = work.workers(jobs);
+    if (!count) return 0;
+    auto run = [&] {
+        try {
+            transfer({}, src, dst, flags, nullptr, nullptr, &work);
+        } catch (...) {
+            work.failed.store(true, std::memory_order_relaxed);
+            throw;
+        }
+    };
+    vector<std::future<void>> workers;
+    for (size_t i = 1; i < count; ++i)
+        workers.push_back(std::async(std::launch::async, run));
+    run();
+    for (auto &worker : workers) worker.get();
+    return count;
 }
 
 enum Message : u64 {
@@ -226,10 +299,6 @@ struct Endpoint {
 void run_lanes(const vector<Lane> &lanes, const Endpoint &src, const Endpoint &dst,
                unsigned flags, Remote *control, const string &node) {
     auto run = [&](size_t i) {
-        if (!control) {
-            transfer(lanes[i], src.path, dst.path, flags);
-            return;
-        }
         bool pull = !src.host.empty();
         const auto &peer = pull ? src : dst;
         std::unique_ptr<Remote> extra;

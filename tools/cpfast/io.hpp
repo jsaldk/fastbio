@@ -85,7 +85,7 @@ struct Wire {
         return s;
     }
     void send(u64 token) { number(token); flush(); }
-    void expect(u64 token) { require(number() == token, "unexpected cpfast protocol message"); }
+    void expect(u64 token) { require(number() == token, "unexpected scpfast protocol message"); }
 };
 
 class Remote {
@@ -120,7 +120,7 @@ public:
         const char *args[] = {"ssh", "-T", "-oBatchMode=yes", "-oControlPath=none",
             "-oClearAllForwardings=yes", "-oForwardAgent=no", "-oConnectTimeout=20",
             "-oServerAliveInterval=15", "-oServerAliveCountMax=3", "--",
-            host.c_str(), "cpfast", "--serve", nullptr};
+            host.c_str(), "scpfast", "--serve", nullptr};
         if (!rc) rc = posix_spawnp(&pid, "ssh", &actions, nullptr,
                                    const_cast<char **>(args), environ);
         posix_spawn_file_actions_destroy(&actions);

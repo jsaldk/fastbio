@@ -10,10 +10,10 @@ SELECTED=()
 for arg in "$@"; do
   case "$arg" in
     --cpu-only) CPU_ONLY=1 ;;
-    cpfast|mvfast) TRANSFER_TOOLS=1 ;;
+    cpfast|mvfast|scpfast) TRANSFER_TOOLS=1 ;;
     -h|--help)
       echo "Usage: scripts/build_all.sh [--cpu-only] [TOOL ...]"
-      echo "By default, build the scientific suite. Specify cpfast or mvfast to build both"
+      echo "By default, build the scientific suite. Specify cpfast, mvfast or scpfast to build all three"
       echo "Linux transfer utilities with make, g++ 9+, OpenSSL headers and static libcrypto.a."
       exit 0 ;;
     *) SELECTED+=("$arg") ;;
@@ -22,7 +22,7 @@ done
 
 mkdir -p "$DIST_BIN"
 if [ "$TRANSFER_TOOLS" -eq 1 ]; then
-  [ "$(uname -s)" = Linux ] || { echo "cpfast and mvfast require Linux" >&2; exit 1; }
+  [ "$(uname -s)" = Linux ] || { echo "cpfast, mvfast and scpfast require Linux" >&2; exit 1; }
   make -C "$ROOT/tools/cpfast" install BINDIR="$DIST_BIN"
   if [ "${#SELECTED[@]}" -eq 0 ]; then exit 0; fi
 fi

@@ -1,5 +1,4 @@
-// cpfast and mvfast share one Linux executable. Only the name mvfast
-// selects source removal. Remote helpers always run as cpfast.
+// Local cpfast and mvfast never start SSH. Only scpfast speaks the wire protocol.
 #include "transfer.hpp"
 
 #include <charconv>
@@ -22,7 +21,7 @@ Endpoint parse(const string &arg) {
     return {host, arg.size() == split + 1 ? "." : arg.substr(split + 1)};
 }
 
-void run(Endpoint src, Endpoint dst, unsigned flags, unsigned jobs, bool stats) {
+void run(Endpoint src, Endpoint dst, unsigned flags, unsigned jobs, bool stats, u64 extent) {
     auto begin = std::chrono::steady_clock::now();
     bool pull = !src.host.empty(), push = !dst.host.empty();
     require(!pull || !push, "one endpoint must be local");
@@ -70,7 +69,7 @@ void run(Endpoint src, Endpoint dst, unsigned flags, unsigned jobs, bool stats) 
         node = peer->wire.text();
         dst.path = peer->wire.text();
     } else {
-        local = std::make_unique<Stage>(tree, flags, dst.path);
+        local = std::make_unique<Stage>(tree, flags, dst.path, extent);
         local->prepare();
         dst.path = local->root;
     }
@@ -83,8 +82,12 @@ void run(Endpoint src, Endpoint dst, unsigned flags, unsigned jobs, bool stats) 
         bool many_syncs = (flags & Sync) && tree.size() >= 128;
         if (peer && (node.empty() || (bytes < 32 * 1024 * 1024 && !many_syncs))) jobs = 1;
     }
-    auto lanes = split(tree, jobs);
-    run_lanes(lanes, src, dst, flags, peer.get(), node);
+    size_t count;
+    if (peer) {
+        auto lanes = split(tree, jobs);
+        count = lanes.size();
+        run_lanes(lanes, src, dst, flags, peer.get(), node);
+    } else count = run_local(tree, src.path, dst.path, flags, jobs, extent);
     if (pull) {
         peer->wire.send(Validate);
         peer->wire.expect(Done);
@@ -113,7 +116,7 @@ void run(Endpoint src, Endpoint dst, unsigned flags, unsigned jobs, bool stats) 
         const char *worker = peer ? "SSH stream" : "thread";
         fprintf(stderr, "%zu %s, %zu %s%s, %.3f s, %.1f MiB/s%s\n",
                 tree.size(), tree.size() == 1 ? "entry" : "entries",
-                lanes.size(), worker, lanes.size() == 1 ? "" : "s", seconds, mib / seconds,
+                count, worker, count == 1 ? "" : "s", seconds, mib / seconds,
                 flags & Verify ? ", SHA-256 verified" : "");
     }
 }
@@ -122,7 +125,9 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     string name = Path(argv[0]).filename();
     try {
-        if (argc == 2 && string(argv[1]) == "--serve") { serve(); return 0; }
+        bool ssh = name == "scpfast";
+        if (ssh && argc == 2 && string(argv[1]) == "--serve") { serve(); return 0; }
+        u64 extent = stripe;
         unsigned flags = name == "mvfast" ? Move | Verify | Sync : 0;
         unsigned jobs = 0;
         bool stats = false, options = true;
@@ -133,7 +138,7 @@ int main(int argc, char **argv) {
             else if (arg == "--") options = false;
             else if (arg == "-h" || arg == "--help") {
                 printf("Usage: %s [OPTIONS] SOURCE DEST\n"
-                       "One endpoint may be [user@]host:path. Requires cpfast on both nodes.\n"
+                       "%s"
                        "  -r, -R, --recursive   copy a directory (implicit for mvfast)\n"
                        "  -j, --jobs N          threads or SSH streams (1-64, default up to 4)\n"
                        "  -f, --force           replace a regular file (default no clobber)\n"
@@ -141,13 +146,29 @@ int main(int argc, char **argv) {
                        "      --sync            sync staged data and destination directory\n"
                        "      --stats           report elapsed time and throughput\n"
                        "mvfast uses rename locally, otherwise --verify and --sync are mandatory.\n",
-                       name.c_str());
+                       name.c_str(), ssh ?
+                       "Exactly one endpoint is [user@]host:path. Install scpfast on both nodes.\n"
+                       "      --move            delete source only after verified, synced transfer\n" :
+                       "Use local paths, including mounted storage. For SSH use scpfast.\n"
+                       "      --stripe-mib N    range size in MiB (1-256, default 8)\n"
+                       "      --buffered        skip copy_file_range, use positional I/O\n");
                 return 0;
             } else if (arg == "-r" || arg == "-R" || arg == "--recursive") flags |= Recursive;
             else if (arg == "-f" || arg == "--force") flags |= Force;
             else if (arg == "--verify") flags |= Verify;
             else if (arg == "--sync") flags |= Sync;
             else if (arg == "--stats") stats = true;
+            else if (ssh && arg == "--move") flags |= Move | Verify | Sync;
+            else if (!ssh && arg == "--buffered") flags |= Buffered;
+            else if (!ssh && arg == "--stripe-mib") {
+                require(++i < argc, "missing stripe size");
+                string v = argv[i];
+                auto end = v.data() + v.size();
+                auto result = std::from_chars(v.data(), end, extent);
+                require(result.ec == std::errc() && result.ptr == end && extent >= 1 && extent <= 256,
+                        "stripe size must be 1-256 MiB");
+                extent <<= 20;
+            }
             else if (arg.rfind("-j", 0) == 0 || arg == "--jobs" || arg == "--threads") {
                 string v;
                 if (arg.rfind("-j", 0) == 0 && arg.size() > 2) v = arg.substr(2);
@@ -162,7 +183,10 @@ int main(int argc, char **argv) {
             } else throw std::runtime_error("unknown option: " + arg);
         }
         require(args.size() == 2, "expected SOURCE DEST (see --help)");
-        run(parse(args[0]), parse(args[1]), flags, jobs, stats);
+        Endpoint src = parse(args[0]), dst = parse(args[1]);
+        if (ssh) require(src.host.empty() != dst.host.empty(), "scpfast needs exactly one SSH endpoint");
+        else require(src.host.empty() && dst.host.empty(), "use scpfast for SSH or ./ for a local colon");
+        run(src, dst, flags, jobs, stats, extent);
         return 0;
     } catch (const std::exception &e) {
         fprintf(stderr, "%s: %s\n", name.c_str(), e.what());

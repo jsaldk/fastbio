@@ -132,7 +132,7 @@ Tools (short alias or full name, ordered by popularity):
   all                          Install every scientific tool, including additional tools
 
 Optional Linux file transfers (source only, excluded from all and tool listings):
-  cpfast | mvfast    Either name installs both commands. Requires git, make,
+  cpfast | mvfast | scpfast    Any name installs all three commands. Requires git, make,
                      g++ 9+, OpenSSL headers and the static libcrypto.a archive.
 
 Options:
@@ -298,7 +298,7 @@ while [[ $# -gt 0 ]]; do
     --list)       list_tools; exit 0 ;;
     --list-all)   printf '%s\n' "${ALL_TOOLS[@]}"; exit 0 ;;
     -h|--help)    usage; exit 0 ;;
-    cpfast|mvfast) TRANSFER_TOOLS=1; shift ;;
+    cpfast|mvfast|scpfast) TRANSFER_TOOLS=1; shift ;;
     all)          TOOLS+=("${ALL_TOOLS[@]}"); shift ;;
     -*)           echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
     *)            TOOLS+=("$1"); shift ;;
@@ -390,7 +390,7 @@ install_from_source() {
   command -v git >/dev/null || { echo "Error: git is required for --source builds" >&2; exit 1; }
   local clone_args=(--depth=1 --filter=blob:none --sparse --quiet)
   if [[ "$tool" == cpfast ]]; then
-    [[ "$OS" == linux ]] || { echo "cpfast and mvfast require Linux" >&2; exit 1; }
+    [[ "$OS" == linux ]] || { echo "cpfast, mvfast and scpfast require Linux" >&2; exit 1; }
     if [[ "$VERSION" != latest ]]; then clone_args+=(--branch "$VERSION"); fi
   else
     command -v cargo >/dev/null || { echo "Error: cargo (Rust >= 1.75) is required for --source builds" >&2; exit 1; }

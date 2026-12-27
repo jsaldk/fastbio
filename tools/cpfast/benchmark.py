@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Warm-cache copy and move timings. SSH mode requires Python 3 and cpfast on the peer."""
+"""Warm-cache copy and move timings. Mounted paths by default. SSH is explicit."""
 
 import argparse
 import hashlib
 import inspect
+import json
 import os
 import random
 import re
@@ -85,10 +86,19 @@ def trial(args, src, expected, tool, j):
     if fingerprint(src) != expected:
         raise RuntimeError(f"invalid input before {tool}")
     original = src.stat()
-    cmd = [str(args.bin_dir / tool), "-j", str(j)] if j else [tool]
+    if tool == "fastcp.sh":
+        cmd = ["bash", str(args.fastcp)]
+    elif j:
+        cmd = [str(args.bin_dir / tool), "-j", str(j)]
+        if not args.host:
+            cmd += ["--stripe-mib", str(args.stripe_mib)]
+            if args.buffered:
+                cmd.append("--buffered")
+    else:
+        cmd = [tool]
     if tool == "scp":
         cmd += ["-B", "-q"]
-    if src.is_dir() and not moving:
+    if src.is_dir() and not moving and tool != "fastcp.sh":
         cmd += ["-r"]
     with destination(args.host, args.dest_parent) as root:
         dst = root / "result"
@@ -116,7 +126,10 @@ def benchmark(args, tree, count):
     size = count * 4096 / MIB if tree else count
     name = f"{count} × 4 KiB" if tree else f"{count} MiB file"
     jobs = [("scp", None)] if args.host else [("cp", None), ("mv", None)]
-    jobs += [(tool, j) for tool in ("cpfast", "mvfast") for j in args.jobs]
+    if args.fastcp is not None and (not tree or args.fastcp_tree):
+        jobs.append(("fastcp.sh", None))
+    tools = ("scpfast",) if args.host else ("cpfast", "mvfast")
+    jobs += [(tool, j) for tool in tools for j in args.jobs]
     times = defaultdict(list)
     rng = random.Random(42)
     with tempfile.TemporaryDirectory(dir=args.source_parent) as tmp:
@@ -132,11 +145,23 @@ def benchmark(args, tree, count):
                 elapsed, renamed = trial(args, src, expected, tool, j)
                 times[tool, j, renamed].append(elapsed)
     print(name, flush=True)
+    rows = []
     for (tool, j, renamed), samples in sorted(times.items()):
+        if len(samples) != args.repeat:
+            raise RuntimeError(f"inconsistent rename/copy outcome for {tool}")
         seconds = statistics.median(samples)
         label = f"{tool} -j {j}" if j else tool
         rate = "rename" if renamed else f"{size / seconds:,.1f} MiB/s"
-        print(f"  {label:<14} {seconds:8.4f} s   {rate}", flush=True)
+        baseline = "scp" if args.host else "mv" if tool in ("mv", "mvfast") else "cp"
+        ref = times.get((baseline, None, renamed))
+        if not ref:
+            raise RuntimeError(f"{label} transfer mode differs from {baseline}")
+        relative = statistics.median(ref) / seconds
+        print(f"  {label:<14} {seconds:8.4f} s   {rate:>16}   {relative:.3f}x vs {baseline}", flush=True)
+        rows.append(dict(workload=name, bytes=int(size*MIB), command=label, renamed=renamed,
+                         samples_s=samples, median_s=seconds, reference=baseline,
+                         ratio=relative, checked=True))
+    return rows
 
 
 def main():
@@ -149,19 +174,46 @@ def main():
     parser.add_argument("--files", type=int, default=1024, help="4 KiB files (0 skips)")
     parser.add_argument("--jobs", nargs="+", type=int, default=[1, 4, 8])
     parser.add_argument("--repeat", type=int, default=3)
+    parser.add_argument("--stripe-mib", type=int, default=8, help="local range size in MiB")
+    parser.add_argument("--buffered", action="store_true", help="force positional reads and writes")
+    parser.add_argument("--fastcp", type=Path, help="also time a trusted Bash script with SOURCE DEST")
+    parser.add_argument("--fastcp-tree", action="store_true", help="also send trees to --fastcp")
+    parser.add_argument("--json", type=Path, help="write raw timings to a new file")
     args = parser.parse_args()
     args.bin_dir = args.bin_dir.resolve()
     if min(args.repeat, *args.jobs) < 1 or min(args.mib, args.files) < 0 or not (args.files or args.mib):
         parser.error("use positive repeats and jobs, and at least one nonzero case")
+    if max(args.jobs) > 64 or not 1 <= args.stripe_mib <= 256:
+        parser.error("use up to 64 workers and 1-256 MiB stripes")
+    if len(set(args.jobs)) != len(args.jobs):
+        parser.error("worker counts must be unique")
+    if args.fastcp_tree and args.fastcp is None:
+        parser.error("--fastcp-tree requires --fastcp")
+    if args.fastcp is not None:
+        args.fastcp = args.fastcp.expanduser().resolve()
+        if not args.fastcp.is_file():
+            parser.error("requested copy script missing")
+        if not args.mib and not args.fastcp_tree:
+            parser.error("enable the large file or --fastcp-tree to benchmark the script")
     if args.host is not None:
+        if args.fastcp or args.buffered or args.stripe_mib != 8:
+            parser.error("use mounted paths for local flags or script comparison")
         if not re.fullmatch(r"(?:[\w.][\w.-]*@)?[\w.][\w.-]*", args.host, re.ASCII):
             parser.error("use a simple SSH alias, optionally prefixed by user@")
         if not re.fullmatch(r"/[\w./-]*", str(args.dest_parent), re.ASCII):
             parser.error("use an absolute, shell-safe remote destination parent")
-    print(f"Median of {args.repeat} runs, warm cache, setup and verification excluded.")
+    print(f"Median of {args.repeat} runs, warm cache. Setup and independent checks excluded.")
+    print("SSH copy" if args.host else "Mounted paths. Cross-device mvfast includes verification and sync.")
+    rows = []
     for tree, count in [(False, args.mib), (True, args.files)]:
         if count:
-            benchmark(args, tree, count)
+            rows.extend(benchmark(args, tree, count))
+    if args.json:
+        with args.json.open("x") as out:
+            json.dump(dict(mode="ssh" if args.host else "mounted", stripe_mib=args.stripe_mib,
+                           buffered=args.buffered, repeats=args.repeat, seed=42, results=rows),
+                      out, indent=2)
+            out.write("\n")
 
 
 if __name__ == "__main__":

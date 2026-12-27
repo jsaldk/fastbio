@@ -1,5 +1,7 @@
 """Integration tests with real local I/O and a process-only SSH stand-in."""
 import hashlib
+import json
+import sys
 import os
 from pathlib import Path
 import resource
@@ -30,14 +32,14 @@ case "$*" in *"$TEST_ROOT"*) exit 90;; esac
 while [ "$#" -gt 0 ] && [ "$1" != peer.invalid ]; do shift; done
 [ "$#" -gt 0 ] || exit 91
 shift
-[ "$*" = "cpfast --serve" ] || exit 92
+[ "$*" = "scpfast --serve" ] || exit 92
 [ -z "$FAIL_SSH" ] || exit 93
 case "$SCENARIO" in
     late_failure)
-        cpfast --serve || exit $?
+        scpfast --serve || exit $?
         exit 97;;
     corrupt)
-        cpfast --serve | python3 -u -c '
+        scpfast --serve | python3 -u -c '
 import os
 changed = False
 while True:
@@ -61,7 +63,7 @@ while True:
     change)
         mkdir "$TEST_ROOT/first" 2>/dev/null || printf '!' >> "$TEST_ROOT/source" || exit 95;;
 esac
-exec cpfast --serve
+exec scpfast --serve
 """)
         ssh.chmod(0o700)
 
@@ -80,9 +82,9 @@ exec cpfast --serve
         self.src.mkdir()
         for i in range(10):
             (self.src / str(i)).write_text(str(i))
-        output = self.transfer("cpfast", "-r", "--stats", self.src, f"peer.invalid:{self.dst}")
+        output = self.transfer("scpfast", "-r", "--stats", self.src, f"peer.invalid:{self.dst}")
         self.assertIn(b"1 SSH stream", output)
-        output = self.transfer("cpfast", "-r", "-j4", "--stats", f"peer.invalid:{self.dst}",
+        output = self.transfer("scpfast", "-r", "-j4", "--stats", f"peer.invalid:{self.dst}",
                                self.root / "return")
         self.assertIn(b"4 SSH streams", output)
 
@@ -110,7 +112,7 @@ exec cpfast --serve
         (self.src / "b").write_bytes(b"b")
         self.src.chmod(0o500)
         self.addCleanup(self.src.chmod, 0o700)
-        self.transfer("cpfast", "-r", "-j", "2", self.src, f"peer.invalid:{self.dst}",
+        self.transfer("scpfast", "-r", "-j", "2", self.src, f"peer.invalid:{self.dst}",
                       scenario="compete", fail=True)
         self.assertEqual(list(self.dst.iterdir()), [])
         self.assertFalse(list(self.root.glob(".cpfast-*")))
@@ -187,9 +189,9 @@ exec cpfast --serve
         big = self.src / "a'b ; $(exit 4)\n"
         big.write_bytes(hashlib.shake_128(b"ssh").digest(17 * MIB + 37))
         remote = self.root / "host file ' $HOME ; $(exit 1)"
-        self.transfer("cpfast", "-r", "-j", "4", self.src, f"peer.invalid:{remote}")
+        self.transfer("scpfast", "-r", "-j", "4", self.src, f"peer.invalid:{remote}")
         self.assertTrue(remote.is_dir())
-        self.transfer("mvfast", "-j", "4", f"peer.invalid:{remote}", self.dst)
+        self.transfer("scpfast", "--move", "-j", "4", f"peer.invalid:{remote}", self.dst)
         self.assertFalse(remote.exists())
         self.assertTrue((self.dst / "empty").is_dir())
         self.assertEqual(os.readlink(self.dst / "link"), "../missing")
@@ -204,7 +206,7 @@ exec cpfast --serve
         self.dst.write_bytes(b"old")
         for fault in ({"offline": True}, {"limit": True}):
             with self.subTest(fault=fault):
-                self.transfer("mvfast", "-f", self.src, f"peer.invalid:{self.dst}",
+                self.transfer("scpfast", "--move", "-f", self.src, f"peer.invalid:{self.dst}",
                               fail=True, **fault)
                 self.assertEqual(self.src.read_bytes(), data)
                 self.assertEqual(self.dst.read_bytes(), b"old")
@@ -213,7 +215,7 @@ exec cpfast --serve
     def test_corrupt_pull_never_retires_source(self):
         data = b"corrupt-me" * 10000
         self.src.write_bytes(data)
-        output = self.transfer("mvfast", f"peer.invalid:{self.src}", self.dst,
+        output = self.transfer("scpfast", "--move", f"peer.invalid:{self.src}", self.dst,
                                scenario="corrupt", fail=True)
         self.assertIn(b"SHA-256 mismatch", output)
         self.assertEqual(self.src.read_bytes(), data)
@@ -222,7 +224,7 @@ exec cpfast --serve
 
     def test_lost_confirmation_keeps_both_copies(self):
         self.src.write_bytes(b"keep")
-        self.transfer("mvfast", self.src, f"peer.invalid:{self.dst}",
+        self.transfer("scpfast", "--move", self.src, f"peer.invalid:{self.dst}",
                       scenario="late_failure", fail=True)
         self.assertEqual(self.src.read_bytes(), b"keep")
         self.assertEqual(self.dst.read_bytes(), b"keep")
@@ -232,7 +234,7 @@ exec cpfast --serve
         for node, byte in (("one", b"A"), ("two", b"B")):
             (self.root / node).mkdir()
             (self.root / node / "input").write_bytes(byte * (8 * MIB + 1))
-        self.transfer("mvfast", "-j", "2", "peer.invalid:input", self.dst,
+        self.transfer("scpfast", "--move", "-j", "2", "peer.invalid:input", self.dst,
                       scenario="split", fail=True)
         self.assertTrue((self.root / "one" / "input").is_file())
         self.assertTrue((self.root / "two" / "input").is_file())
@@ -242,7 +244,7 @@ exec cpfast --serve
         # The second SSH process appends a byte after the first stages the target.
         data = b"x" * (8 * MIB + 1)
         self.src.write_bytes(data)
-        self.transfer("mvfast", "-j", "2", self.src, f"peer.invalid:{self.dst}",
+        self.transfer("scpfast", "--move", "-j", "2", self.src, f"peer.invalid:{self.dst}",
                       scenario="change", fail=True)
         self.assertTrue(self.src.read_bytes() == data + b"!")
         self.assertFalse(self.dst.exists())
@@ -264,6 +266,100 @@ exec cpfast --serve
             self.transfer("mvfast", "-f", self.src, dst)
             self.assertFalse(self.src.exists())
             self.assertTrue(dst.read_bytes() == data)
+
+
+    def test_modes_reject_wrong_transport(self):
+        self.src.write_bytes(b"retain")
+        for tool in ("cpfast", "mvfast"):
+            message = self.transfer(tool, self.src, f"peer.invalid:{self.dst}", fail=True)
+            self.assertIn(b"use scpfast", message)
+            self.transfer(tool, "--serve", fail=True)
+            self.transfer(tool, "--move", self.src, self.dst, fail=True)
+        self.transfer("scpfast", self.src, self.dst, fail=True)
+        self.transfer("scpfast", "peer.invalid:a", "peer.invalid:b", fail=True)
+        self.transfer("scpfast", "--stripe-mib", "1", self.src, "peer.invalid:b", fail=True)
+        self.assertEqual(self.src.read_bytes(), b"retain")
+        self.assertFalse(self.dst.exists())
+
+    def test_chunk_tuning_and_workers(self):
+        data = hashlib.shake_128(b"striped").digest(5 * MIB + 9)
+        self.src.write_bytes(data)
+        for size in ("0", "257", "-1", "", "2x"):
+            self.transfer("cpfast", "--stripe-mib", size, self.src, self.dst, fail=True)
+        for size, workers in [(1, 4), (2, 3), (6, 1), (256, 1)]:
+            for extras in ((), ("--verify", "--sync"), ("--buffered",)):
+                with self.subTest(chunk=size, extras=extras):
+                    msg = self.transfer("cpfast", "-f", "-j4", "--stats",
+                                        "--stripe-mib", str(size), *extras, self.src, self.dst)
+                    self.assertIn(f"{workers} thread".encode(), msg)
+                    self.assertEqual(self.dst.read_bytes(), data)
+        self.assertEqual(self.src.read_bytes(), data)
+
+    def test_mixed_dynamic_tree(self):
+        self.src.mkdir()
+        (self.src / "empty").mkdir()
+        for i, size in enumerate([0, 1, MIB-1, MIB, MIB+1, 4*MIB+5, 2*MIB, 0, 1, 7*MIB]):
+            (self.src / str(i)).write_bytes(hashlib.shake_128(str(i).encode()).digest(size))
+        self.transfer("cpfast", "--verify", "--sync", "--stripe-mib", "1",
+                      "-j8", "-r", self.src, self.dst)
+        self.assertTrue((self.dst / "empty").is_dir())
+        for item in self.src.iterdir():
+            if item.is_file():
+                out = self.dst / item.name
+                self.assertEqual(item.read_bytes(), out.read_bytes())
+                self.assertEqual(item.stat().st_mtime_ns, out.stat().st_mtime_ns)
+
+    def test_multithreaded_errors_do_not_publish(self):
+        self.src.write_bytes(b"x" * (9*MIB+1))
+        self.dst.write_bytes(b"original")
+        for extras in (("--buffered",), ("--verify",)):
+            self.transfer("cpfast", "-f", "--stripe-mib", "1", "-j8", *extras,
+                          self.src, self.dst, fail=True, limit=True)
+            self.assertEqual(self.dst.read_bytes(), b"original")
+            self.assertFalse(list(self.root.glob(".cpfast-*")))
+            self.assertEqual(self.src.stat().st_size, 9*MIB+1)
+
+    def test_verified_striped_cross_device_move(self):
+        shm = Path("/dev/shm")
+        if not os.access(shm, os.W_OK) or shm.stat().st_dev == self.root.stat().st_dev:
+            self.skipTest("requires writable /dev/shm on a separate filesystem")
+        with tempfile.TemporaryDirectory(dir=shm) as other:
+            dst = Path(other) / "result"
+            data = hashlib.shake_128(b"move").digest(9*MIB+1)
+            self.src.write_bytes(data)
+            msg = self.transfer("mvfast", "-j4", "--stripe-mib", "1", "--stats",
+                                self.src, dst)
+            self.assertIn(b"4 threads", msg)
+            self.assertIn(b"SHA-256 verified", msg)
+            self.assertEqual(dst.read_bytes(), data)
+            self.assertFalse(self.src.exists())
+
+
+    def test_mounted_benchmark_runs_and_checks_the_requested_script(self):
+        helper = self.root / "local comparison.sh"
+        report = self.root / "results.json"
+        helper.write_text('exec cp -r -- "$1" "$2"\n')
+        cmd = [sys.executable, "-B", BIN / "benchmark.py", "--source-parent", self.root,
+               "--dest-parent", self.root, "--mib", "1", "--files", "3", "--repeat", "1",
+               "--jobs", "2", "--fastcp", helper, "--fastcp-tree", "--json", report]
+        subprocess.run(cmd, check=True, capture_output=True, timeout=30)
+        rows = json.loads(report.read_text())["results"]
+        self.assertEqual(len(rows), 10)
+        self.assertEqual({r["command"] for r in rows},
+                         {"cp", "mv", "cpfast -j 2", "mvfast -j 2", "fastcp.sh"})
+        self.assertTrue(all(r["checked"] and r["renamed"] == r["command"].startswith("mv")
+                            for r in rows))
+        report.unlink()
+        helper.write_text('printf wrong > "$2"\n')
+        error = subprocess.run(cmd, capture_output=True, timeout=30)
+        self.assertNotEqual(error.returncode, 0)
+        self.assertIn(b"fastcp.sh destination mismatch", error.stderr)
+        self.assertFalse(report.exists())
+        helper.unlink()
+        error = subprocess.run(cmd, capture_output=True, timeout=30)
+        self.assertNotEqual(error.returncode, 0)
+        self.assertIn(b"requested copy script missing", error.stderr)
+        self.assertFalse(report.exists())
 
 
 if __name__ == "__main__":
