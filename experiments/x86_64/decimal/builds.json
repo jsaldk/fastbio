@@ -1,0 +1,79 @@
+[
+  {
+    "tool": "blastmask-fast",
+    "tests": 2,
+    "cli_matches": 3,
+    "original_bytes": 534592,
+    "integrated_bytes": 530592
+  },
+  {
+    "tool": "bowtie1-fast",
+    "tests": 2,
+    "cli_matches": 3,
+    "original_bytes": 707648,
+    "integrated_bytes": 695456
+  },
+  {
+    "tool": "bowtie2-fast",
+    "tests": 2,
+    "cli_matches": 3,
+    "original_bytes": 932368,
+    "integrated_bytes": 920912
+  },
+  {
+    "tool": "gffread-fast",
+    "tests": 2,
+    "cli_matches": 3,
+    "original_bytes": 741648,
+    "integrated_bytes": 734064
+  },
+  {
+    "tool": "kaiju-fast",
+    "tests": 2,
+    "cli_matches": 3,
+    "original_bytes": 1240920,
+    "integrated_bytes": 1240248
+  },
+  {
+    "tool": "makeblastdb-fast",
+    "tests": 2,
+    "cli_matches": 3,
+    "original_bytes": 682440,
+    "integrated_bytes": 682152
+  },
+  {
+    "tool": "mummer-fast",
+    "tests": 2,
+    "cli_matches": 3,
+    "original_bytes": 942200,
+    "integrated_bytes": 947480
+  },
+  {
+    "tool": "sga-fast",
+    "tests": 2,
+    "cli_matches": 3,
+    "original_bytes": 601256,
+    "integrated_bytes": 593800
+  },
+  {
+    "tool": "snap-fast",
+    "tests": 2,
+    "cli_matches": 3,
+    "original_bytes": 692408,
+    "integrated_bytes": 692944
+  },
+  {
+    "tool": "trimmomatic-fast",
+    "tests": 2,
+    "cli_matches": 3,
+    "original_bytes": 741616,
+    "integrated_bytes": 741944
+  },
+  {
+    "tool": "windowmasker-fast",
+    "tests": 4,
+    "cli_matches": 3,
+    "original_bytes": 593048,
+    "integrated_bytes": 591288
+  }
+]

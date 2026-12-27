@@ -1,0 +1,17 @@
+{
+  "ordinary": 160,
+  "strategies": 72,
+  "optional_header": 1,
+  "concatenated": 1,
+  "sync_flush": 1,
+  "truncated": 122,
+  "header_or_trailer": 13,
+  "late_failure": 1,
+  "trailing_bytes": 1,
+  "bad_deflate": 6,
+  "mutated_reject": 512,
+  "io_or_usage": 4,
+  "block_limit": 2,
+  "input_limit": 2,
+  "output_limit": 2
+}
