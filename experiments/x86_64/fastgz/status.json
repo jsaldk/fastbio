@@ -1,0 +1,102 @@
+{
+  "inflate": {
+    "status": 0,
+    "stdout_bytes": 1048593,
+    "stderr_bytes": 0
+  },
+  "concatenated": {
+    "status": 0,
+    "stdout_bytes": 2097186,
+    "stderr_bytes": 0
+  },
+  "multi1": {
+    "status": 0,
+    "stdout_bytes": 1048956,
+    "stderr_bytes": 0
+  },
+  "multi_decode1": {
+    "status": 0,
+    "stdout_bytes": 1048593,
+    "stderr_bytes": 0
+  },
+  "bgzf1": {
+    "status": 0,
+    "stdout_bytes": 1049388,
+    "stderr_bytes": 0
+  },
+  "bgzf_decode1": {
+    "status": 0,
+    "stdout_bytes": 1048593,
+    "stderr_bytes": 0
+  },
+  "multi4": {
+    "status": 0,
+    "stdout_bytes": 1048956,
+    "stderr_bytes": 0
+  },
+  "multi_decode4": {
+    "status": 0,
+    "stdout_bytes": 1048593,
+    "stderr_bytes": 0
+  },
+  "bgzf4": {
+    "status": 0,
+    "stdout_bytes": 1049388,
+    "stderr_bytes": 0
+  },
+  "bgzf_decode4": {
+    "status": 0,
+    "stdout_bytes": 1048593,
+    "stderr_bytes": 0
+  },
+  "bad_option": {
+    "status": 2,
+    "stdout_bytes": 0,
+    "stderr_bytes": 41
+  },
+  "missing": {
+    "status": 1,
+    "stdout_bytes": 0,
+    "stderr_bytes": 64
+  },
+  "directory": {
+    "status": 1,
+    "stdout_bytes": 0,
+    "stderr_bytes": 40
+  },
+  "partial_EAGAIN": {
+    "status": 1,
+    "stdout_bytes": 0,
+    "stderr_bytes": 58
+  },
+  "invalid": {
+    "status": 1,
+    "stdout_bytes": 0,
+    "stderr_bytes": 30
+  },
+  "short_header": {
+    "status": 1,
+    "stdout_bytes": 0,
+    "stderr_bytes": 33
+  },
+  "truncated": {
+    "status": 1,
+    "stdout_bytes": 1048593,
+    "stderr_bytes": 39
+  },
+  "bad_crc": {
+    "status": 1,
+    "stdout_bytes": 1048593,
+    "stderr_bytes": 41
+  },
+  "test_bad_crc": {
+    "status": 1,
+    "stdout_bytes": 0,
+    "stderr_bytes": 41
+  },
+  "no_space": {
+    "status": 1,
+    "stdout_bytes": 0,
+    "stderr_bytes": 49
+  }
+}
