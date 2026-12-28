@@ -1,5 +1,6 @@
 """Verify the optional FAST_WRAP assembly path against its unchanged build."""
 from pathlib import Path
+import argparse
 import hashlib
 import json
 import os
@@ -82,9 +83,18 @@ def timed(q, t, k, command, pairs):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--fixtures-only", action="store_true", help="skip pinned input benchmark")
+    opts = parser.parse_args()
+    for name in ("baseline", "fast", "small"):
+        for tool in ("mmseqs-align", "foldseek-align"):
+            if not os.access(BUILD / name / tool, os.X_OK):
+                parser.error(f"Missing executable {name}/{tool}. Build and test with bash verify_wrap.sh")
     with tempfile.TemporaryDirectory() as d:
         wd = Path(d)
         checks(wd)
+        if opts.fixtures_only:
+            raise SystemExit(0)
         q, t = wd/"first8.fa", ROOT/"build"/"stock"/"DB.fasta"
         queries = (t.parent/"QUERY.fasta").read_bytes().split(b">")[1:9]
         if len(queries) != 8:
