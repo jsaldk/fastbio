@@ -27,6 +27,10 @@ jobs:
         run: make audit window-check
       - name: Test all five scoring routines under guard pages
         run: python3 -B check_fastscore.py
+      - name: Guard pages and paired target batch microbenchmarks
+        run: |
+          python3 -B check_many.py fastscore.s --bench
+          python3 -B check_fastscore512.py
       - name: Check gapped programs when present
         run: |
           if [ -f align.inc ]; then make align-check; fi
@@ -53,5 +57,11 @@ jobs:
           cd "$here"
           rustc --edition 2021 -O -C panic=abort --cfg fold --extern foldseek_fast=build/fs/release/libfoldseek_fast.rlib -L dependency=build/fs/release/deps oracle.rs -o build/ref-ss
           python3 -B verify.py build
+          rustc --edition 2021 -O -C panic=abort --extern mmseqs_fast=build/libmmseqs_fast.rlib -L build -l static=score "$root/tools/mmseqs-fast/src/main.rs" -o build/mmseqs-fast
+          rustc --edition 2021 -O -C panic=abort --extern foldseek_fast=build/fs/release/libfoldseek_fast.rlib -L dependency=build/fs/release/deps "$root/tools/foldseek-fast/src/main.rs" -o build/foldseek-fast
+      - name: Compare ordered alignment bytes against both easy-search commands
+        run: |
+          make align OUT="$PWD/build/tiny-align" ALIGN_FLAGS='--defsym WINDOW=1024 --defsym READ_SIZE=37 --defsym BATCH=3'
+          python3 -B check_align.py build
       - name: Twenty paired trials per alphabet on deterministic synthetic inputs
         run: python3 -B ci20.py
