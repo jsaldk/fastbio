@@ -22,8 +22,8 @@
 .equ BROW, 120             # directions for current target row
 .equ BMAX, 128             # highest score in current step
 .equ BBEST, 132
-.equ BX, 136               # consecutive X-drop count
-.equ BY, 140               # steps since last improvement
+.equ BXCOUNT, 136               # consecutive X-drop count
+.equ BYCOUNT, 140               # steps since last improvement
 .equ BMOVE, 144            # 0 grow, 1 right, 2 down
 .equ BDIV, 148             # orientation for DP ties
 .equ BCORNER, 152
@@ -87,7 +87,7 @@
     mov [rbp+BQ0],rax
     mov [rbp+BT0],rax
     mov [rbp+BBEST],eax
-    mov [rbp+BX],rax
+    mov [rbp+BXCOUNT],rax
     mov [rbp+BMOVE],eax
     mov dword ptr [rbp+BCORNER],BNEG
     mov dword ptr [rbp+BMAX],BNEG
@@ -100,7 +100,7 @@
     call .Lbrect
     call .Lbsave
 .Lbcheck:
-    inc dword ptr [rbp+BY]
+    inc dword ptr [rbp+BYCOUNT]
     mov eax,[rbp+BMAX]
     cmp eax,[rbp+BGOAL]
     je .Lbwin
@@ -108,7 +108,7 @@
     cmp eax,[rbp+BBEST]
     jle .Lbdrop
     mov [rbp+BBEST],eax
-    mov dword ptr [rbp+BY],0
+    mov dword ptr [rbp+BYCOUNT],0
     call .Lbsave
 .Lbdrop:
     mov eax,[rbp+BMIN]
@@ -117,12 +117,12 @@
     add eax,[rbp+BMAX]
     cmp eax,[rbp+BBEST]
     jge .Lbxok
-    inc dword ptr [rbp+BX]
-    cmp dword ptr [rbp+BX],2
+    inc dword ptr [rbp+BXCOUNT]
+    cmp dword ptr [rbp+BXCOUNT],2
     jae .Lbmiss
     jmp .Lbedges
 .Lbxok:
-    mov dword ptr [rbp+BX],0
+    mov dword ptr [rbp+BXCOUNT],0
 .Lbedges:
     mov rcx,[rbp+BS]
     mov rax,[rbp+BQ]
@@ -139,7 +139,7 @@
     ja .Lbright
     cmp ecx,4096
     jae .Lbshrink
-    mov edi,[rbp+BY]
+    mov edi,[rbp+BYCOUNT]
     shl edi,3
     cmp edi,ecx
     jae .Lbgrow
@@ -150,7 +150,7 @@
 .Lbshrink:
     cmp rcx,[rbp+BMIN]
     jbe .Lbchoose
-    cmp dword ptr [rbp+BY],0
+    cmp dword ptr [rbp+BYCOUNT],0
     jne .Lbchoose
     mov edi,[rbp+BMAX]
     cmp [r14+rax*8-8],edi
@@ -262,7 +262,7 @@
     lea rdi,[r15+rdx*8]
     mov rcx,[rbp+BS]
     rep movsq
-    mov dword ptr [rbp+BY],0
+    mov dword ptr [rbp+BYCOUNT],0
     mov dword ptr [rbp+BMOVE],0
     mov dword ptr [rbp+BCORNER],BNEG
     mov dword ptr [rbp+BMAX],BNEG

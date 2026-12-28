@@ -23,6 +23,8 @@ jobs:
             /experiments/asm-search/
             /tools/mmseqs-fast/
             /tools/foldseek-fast/
+      - name: Check stock trace assembly before fetching data
+        run: as --64 --fatal-warnings --defsym VECTOR_TRACE=1 --defsym STOCK_MM=1 -I . -o "$RUNNER_TEMP/trace.o" trace.s
       - name: Fetch pinned upstream GitHub examples and CPU reference releases
         if: success()
         run: |
