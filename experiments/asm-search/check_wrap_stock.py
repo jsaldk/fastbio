@@ -50,6 +50,22 @@ def test(kind, name, query, target):
                     raise AssertionError((name, key, i, "output differs from first stock run"))
                 if i >= 2:
                     times[key].append(elapsed)
+    # Keep instrumentation outside all of the paired times. Counters are
+    # monotonic wall time for disjoint main-thread regions, in nanoseconds.
+    if kind == "aa":
+        exe = ROOT / "contract" / "profile" / assembly
+        for rep in range(3):
+            run = sp.run([exe, q, t, "1", "300", "15", "1"], capture_output=True, check=True)
+            if run.stdout != expected:
+                raise ValueError("profile output differs from stock")
+            elapsed, screen, reduce, align, report = map(int, run.stderr.split())
+            rest = elapsed - screen - reduce - align - report
+            if elapsed <= 0 or min(screen, reduce, align, report, rest) < 0:
+                raise ValueError("invalid phase counters")
+            print("WRAP PROFILE", json.dumps(dict(repeat=rep, total_ns=elapsed,
+                  prefilter_ns=screen, reduce_ns=reduce, gapped_ns=align,
+                  output_ns=report, other_ns=rest)), flush=True)
+
     def ratio(key):
         return statistics.median(a/b for a,b in zip(times[key],times["wrap"]))
     print("WRAP STOCK", json.dumps(dict(name=name, rows=expected.count(b"\n"),

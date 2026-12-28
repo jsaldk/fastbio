@@ -33,12 +33,13 @@ jobs:
       - name: Compare both assembly builds with stock on one core
         run: |
           set -eu
-          for variant in base wrap; do
+          for variant in base wrap profile; do
             dst="$PWD/build/contract/$variant"
             mkdir -p "$dst/data"
             cp build/stock-asm/data/evalue_nn.kerasify "$dst/data/"
             flags=""
             if [ "$variant" = wrap ]; then flags="--defsym FAST_WRAP=1"; fi
+            if [ "$variant" = profile ]; then flags="--defsym FAST_WRAP=1 --defsym PHASES=1"; fi
             make stock-align STOCK_OUT="$dst" ALIGN_FLAGS="$flags"
           done
           python3 -B check_wrap_stock.py
