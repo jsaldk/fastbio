@@ -2,6 +2,12 @@
 # list restricted to retained pairs in the current decoded window.
 .extern asm_sw_trace
 .extern asm_hit_stats
+.ifndef ENDPOINT
+.equ ENDPOINT,0
+.endif
+.if ENDPOINT
+.include "end.inc"
+.endif
 .ifdef STOCK_FOLD
 .include "stock_profile.inc"
 .section .text
@@ -289,7 +295,9 @@ align_output:
     jz .Lskip_pool
     mov [rip+ntasks], r11
     sub rsp, 8
+    mark 3,sub
     call run_pool
+    mark 3,add
     add rsp, 8
 .Lskip_pool:
     mov rax, [rip+tdb+DB_N]
@@ -309,7 +317,9 @@ align_output:
     mov rsi, [r12+24]
     call release
     mov rdi, rbx
+    mark 4,sub
     call report_query
+    mark 4,add
 .Lno_profile:
     add r12, 32
     inc rbx
@@ -472,8 +482,12 @@ align_worker:
     mov rdx, [rsp]
     mov rcx, [rsp+8]
     mov r8, [rip+db_residues]
+.ifdef EARLY
+    call asm_screen_stats
+.else
     lea r9, [rbp+EVTXT]
     call asm_hit_stats
+.endif
     mov rdx, 0x8000000000000000
     cmp rax, rdx
     je failure
@@ -494,7 +508,25 @@ align_worker:
     add r12, [rip+tdb+NAME_BASE]
     mov rdi, rsp
     mov rsi, rbp
+.ifdef STOCK_FOLD
+    .if ENDPOINT
+    xor edx, edx
+    call asm_sw_end
+    .else
     call asm_sw_trace
+    .endif
+.else
+    .ifdef DUAL
+    call asm_sw_trace
+    .else
+    .if ENDPOINT == 2
+    xor edx, edx
+    call asm_sw_end
+    .else
+    call asm_sw_trace
+    .endif
+    .endif
+.endif
     test eax, eax
     jnz failure
     mov rsi, [rbp]

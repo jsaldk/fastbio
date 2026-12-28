@@ -77,7 +77,10 @@ class Trace(unittest.TestCase):
         screen = Path(tmp.name) / "screen.o"
         sp.run(["as", "--64", "--fatal-warnings", "-o", screen,
                 Path(__file__).with_name("screen.inc")], check=True)
-        sp.run(["ld", "-shared", "-z", "noexecstack", "-o", lib, obj, screen], check=True)
+        endpoint = Path(tmp.name) / "endpoint.o"
+        sp.run(["as", "--64", "--fatal-warnings", "-o", endpoint,
+                Path(__file__).with_name("end.inc")], check=True)
+        sp.run(["ld", "-shared", "-Bsymbolic", "-z", "noexecstack", "-o", lib, obj, screen, endpoint], check=True)
         cls.lib = CDLL(str(lib))
         cls.call = cls.lib.asm_sw_trace
         cls.call.argtypes = [POINTER(c_uint64), POINTER(c_uint64)]
@@ -85,6 +88,9 @@ class Trace(unittest.TestCase):
         cls.banded = cls.lib.asm_sw_trace_band
         cls.banded.argtypes = [*cls.call.argtypes, c_uint64]
         cls.banded.restype = c_int
+        cls.end = cls.lib.asm_sw_end
+        cls.end.argtypes = cls.banded.argtypes
+        cls.end.restype = c_int
         cls.pack = cls.lib.screen_profile
         cls.pack.argtypes = [c_uint64, c_uint64, c_uint64]
         cls.pack.restype = None
@@ -119,6 +125,12 @@ class Trace(unittest.TestCase):
             args[11] = saved
             self.assertEqual(peak, min(expected[0],255-bias))
             self.assertEqual(rows.raw[:16] + rows.raw[16+2*stride:32+2*stride], b"\xa5"*32)
+        if n and m and not band:
+            for stop in (0,expected[0]):
+                result = (c_uint64 * 11)(*[123]*11)
+                self.assertEqual(self.end(args, result, stop), 0)
+                self.assertEqual([result[i] for i in (0,2,4)],
+                                 [expected[i] for i in (0,2,4)])
         output = (c_uint64 * 11)(*[123]*11)
         status = self.banded(args, output, band) if band else self.call(args, output)
         self.assertEqual(status, 0)
@@ -189,6 +201,16 @@ class Trace(unittest.TestCase):
         narrow = self.check(p,t,q,t,opening=11,band=1)
         wide = self.check(p,t,q,t,opening=11,band=8)
         self.assertNotEqual(narrow,wide)
+
+    def test_endpoint_lanes(self):
+        rng = random.Random(1903)
+        for n in (32,33,47,63,64,65,191,321,384,385,519):
+            q = rng.choices(range(8), k=n)
+            t = q[8:] + [1]*80 + q[:55]
+            p = [16 if x == r else 6 for r in range(21) for x in q]
+            self.check(p,t,q,t,opening=11)
+            self.check(p,t,q,t,p,t,bias=20,opening=10)
+        self.check([255]*21*140,[0]*140,[0]*140,[0]*140,bias=0)
 
     def test_bounds(self):
         data = (c_uint8 * 21)(*[2]*21)

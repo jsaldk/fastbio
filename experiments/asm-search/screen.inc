@@ -55,6 +55,10 @@ screen_peak:
     vpbroadcastb ymm10, byte ptr [rdi+64]
     vpbroadcastb ymm11, byte ptr [rdi+72]
     vpbroadcastb ymm12, byte ptr [rdi+80]
+.ifdef EARLY
+    vpcmpeqb ymm13, ymm13, ymm13
+    vpsubb ymm13, ymm13, ymm10
+.endif
     vpxor ymm8, ymm8, ymm8
     vpxor ymm9, ymm9, ymm9
     xor eax, eax
@@ -94,6 +98,12 @@ screen_peak:
     add rax, 32
     cmp rax, r9
     jb .Lscreen_step
+.ifdef EARLY
+    # The full trace is mandatory from the first saturated score.
+    vpcmpeqb ymm6, ymm8, ymm13
+    vptest ymm6, ymm6
+    jnz .Lscreen_reduce
+.endif
     vptest ymm1, ymm1
     jz .Lscreen_next
 .Lscreen_carry:
@@ -125,6 +135,7 @@ screen_peak:
     inc rdx
     cmp rdx, rcx
     jb .Lscreen_row
+.Lscreen_reduce:
     vextracti128 xmm0, ymm8, 1
     vpmaxub xmm8, xmm8, xmm0
     .irp delta,8,4,2,1

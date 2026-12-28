@@ -1,7 +1,7 @@
 name: Compare mode 1 assembly with pinned stock releases
 on:
   push:
-    branches: [perf/stock-search-parity-261228]
+    branches: [perf/stock-search-parity-261228, perf/asm-paired-20-261228]
     paths:
       - 'experiments/asm-search/**'
       - '.github/workflows/stock-search.yml'
@@ -23,6 +23,8 @@ jobs:
             /experiments/asm-search/
             /tools/mmseqs-fast/
             /tools/foldseek-fast/
+      - name: Check striped endpoints, tied scores and saturation fallback
+        run: python3 -B test_trace.py
       - name: Check stock trace assembly before fetching data
         run: as --64 --fatal-warnings --defsym VECTOR_TRACE=1 --defsym STOCK_MM=1 -I . -o "$RUNNER_TEMP/trace.o" trace.s
       - name: Check adaptive blocks, tied peaks and score misses
@@ -91,8 +93,23 @@ jobs:
           curl --retry 4 --retry-all-errors -fsSL 'https://raw.githubusercontent.com/steineggerlab/foldseek/b853a934220a12e4a1815dbc7640b88dc9f17c75/data/evalue_nn.kerasify' -o ../stock-asm/data/evalue_nn.kerasify
       - name: Build control and stock compatibility programs
         run: |
-          make align
-          make stock-align
+          make align ALIGN_FLAGS='--defsym ENDPOINT=2 --defsym EARLY=1'
+          make stock-align ALIGN_FLAGS='--defsym ENDPOINT=2 --defsym EARLY=1'
+      - name: Record phase costs separately from command timings
+        run: |
+          set -eu
+          for variant in original optimized; do
+            flags="--defsym PHASES=1"
+            if [ "$variant" = optimized ]; then flags="$flags --defsym ENDPOINT=2 --defsym EARLY=1"; fi
+            dir="$PWD/build/$variant"
+            make align OUT="$dir" ALIGN_FLAGS="$flags" >/dev/null
+            echo "PHASES $variant (ns) total prefilter rank gapped report"
+            "$dir/mmseqs-align" build/stock/confirm.fa build/stock/DB.fasta 4 300 15 1 > "$dir/aa.tsv" 2> "$dir/aa.ns"
+            "$dir/foldseek-pdb" 4 300 30 1 build/stock/panel0.pdb build/stock/panel1.pdb > "$dir/ss.tsv" 2> "$dir/ss.ns"
+            cat "$dir/aa.ns" "$dir/ss.ns"
+          done
+          cmp build/original/aa.tsv build/optimized/aa.tsv
+          cmp build/original/ss.tsv build/optimized/ss.tsv
       - name: Compare original bytes on both workloads
         run: python3 -B check_stock.py build --strict
       - name: Verify the stock model maths independently

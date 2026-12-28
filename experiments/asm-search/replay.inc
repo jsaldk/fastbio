@@ -101,7 +101,18 @@ replay_start:
 .endif
     mov rdi,rsp
     lea rsi,[rsp+128]
+.if ENDPOINT
+.ifdef STOCK_MM
+    cmp dword ptr [rsp+120],0x53544b32
+    je .Lpath_needed
+.endif
+    mov edx,[rbp]
+    call asm_sw_end
+    jmp .Lreverse_end
+.Lpath_needed:
+.endif
     call asm_sw_trace
+.Lreverse_end:
 .ifdef STOCK_MM
     cmp eax,-11
     jne .Lreverse_status
@@ -154,6 +165,11 @@ replay_start:
     cmovns rax,rdx
     inc rax
     mov [rsp+216],rax
+.if ENDPOINT == 2
+    # Forward score mode supplied the endpoint alone. Reconstruct the
+    # full path over the selected span, even when both starts agree.
+    jmp .Lcrop
+.endif
 .ifdef STOCK_MM
     cmp byte ptr [rsp+224],0
     jne .Lcrop

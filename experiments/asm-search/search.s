@@ -837,6 +837,9 @@ error:
     mov edi, 2
     jmp quit
 success:
+.ifdef PHASES
+    call report_phases
+.endif
     xor edi, edi
 quit:
     mov eax, 231

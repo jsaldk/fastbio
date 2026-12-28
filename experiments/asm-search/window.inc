@@ -43,7 +43,63 @@ topZ: .fill 32,1,25
 low15: .fill 32,1,15
 .section .text
 
+# Optional monotonic wall-time counters for the main thread. The timed
+# regions do not overlap. These hooks are absent from measured builds.
+.ifdef PHASES
+.section .bss
+phase_ns: .skip 40
+.section .text
+.macro mark index, sign
+    push rax
+    push rdi
+    push rsi
+    push rdx
+    push rcx
+    push r11
+    sub rsp,16
+    mov eax,228
+    mov edi,1
+    mov rsi,rsp
+    syscall
+    test eax,eax
+    jnz failure
+    imul rax,[rsp],1000000000
+    add rax,[rsp+8]
+    \sign [rip+phase_ns+\index*8],rax
+    add rsp,16
+    pop r11
+    pop rcx
+    pop rdx
+    pop rsi
+    pop rdi
+    pop rax
+.endm
+report_phases:
+    mark 0,add
+    lea rdi,[rip+outbuf]
+    .irp slot,0,1,2,3,4
+        mov rax,[rip+phase_ns+\slot*8]
+        call decimal
+        mov al,32
+        stosb
+    .endr
+    mov byte ptr [rdi-1],10
+    lea rsi,[rip+outbuf]
+    mov rdx,rdi
+    sub rdx,rsi
+    mov eax,1
+    mov edi,2
+    syscall
+    cmp rax,rdx
+    jne failure
+    ret
+.else
+.macro mark index, sign
+.endm
+.endif
+
 stream_start:
+    mark 0,sub
     mov rdi, [rsp+16]
     lea rbp, [rip+qdb]
     mov esi, BATCH
@@ -136,12 +192,16 @@ stream_start:
     cmp qword ptr [rip+limit], 0
     jz .Lwindow_next
     sub rsp, 8
+    mark 1,sub
     call score_window
+    mark 1,add
     add rsp, 8
     xor r12d, r12d
 .Lwindow_reduce:
     mov rdi, r12
+    mark 2,sub
     call reduce
+    mark 2,add
     inc r12
     cmp r12, [rip+batch_len]
     jb .Lwindow_reduce

@@ -65,7 +65,12 @@ stock_compare:
     mov qword ptr [rsp+112],0
     mov rdi,rsp
     lea rsi,[rsp+128]
+.if ENDPOINT
+    xor edx,edx
+    call asm_sw_end
+.else
     call asm_sw_trace
+.endif
     test eax,eax
     jnz failure
     mov rdi,[r12+136]
