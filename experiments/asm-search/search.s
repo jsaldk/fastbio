@@ -592,6 +592,33 @@ worker:
     mov rdx, r13
     call profile
     mov ebx, eax
+.ifdef MANY
+    cmp r13, 384
+    ja .Ltarget
+    mov rcx, r14
+    shl rcx, 4
+    add rcx, [rip+tdb+DB_ROWS]
+    mov r8, r15
+    sub r8, r14
+    lea r9, [rbp+r14]
+    mov rdi, r12
+    mov rsi, r13
+    mov edx, ebx
+    call fs_asm_many
+    test eax, eax
+    jnz failure
+.ifdef THREE_DI
+    cmp qword ptr [rip+self_mode], 0
+    je .Lwork
+    mov rax, [rsp]
+    cmp rax, r14
+    jb .Lwork
+    cmp rax, r15
+    jae .Lwork
+    mov byte ptr [rbp+rax], 255
+.endif
+    jmp .Lwork
+.endif
 .Ltarget:
     mov rax, r14
     shl rax, 4

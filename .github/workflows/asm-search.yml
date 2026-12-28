@@ -57,6 +57,7 @@ jobs:
           cd "$here"
           rustc --edition 2021 -O -C panic=abort --cfg fold --extern foldseek_fast=build/fs/release/libfoldseek_fast.rlib -L dependency=build/fs/release/deps oracle.rs -o build/ref-ss
           python3 -B verify.py build
+          export CARGO_PKG_VERSION=0.3.0
           rustc --edition 2021 -O -C panic=abort --extern mmseqs_fast=build/libmmseqs_fast.rlib -L build -l static=score "$root/tools/mmseqs-fast/src/main.rs" -o build/mmseqs-fast
           rustc --edition 2021 -O -C panic=abort --extern foldseek_fast=build/fs/release/libfoldseek_fast.rlib -L dependency=build/fs/release/deps "$root/tools/foldseek-fast/src/main.rs" -o build/foldseek-fast
       - name: Compare ordered alignment bytes against both easy-search commands
