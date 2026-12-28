@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare FastBio stdout byte for byte with fixed examples or live originals."""
+"""Check FastBio against saved FASTA outputs or live originals."""
 import argparse
 import filecmp
 import hashlib
@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "tests" / "parity"
@@ -40,9 +41,37 @@ SOURCES = {
 FASTA_SUFFIXES = {".fa", ".faa", ".fasta", ".fas", ".fna", ".ffn", ".frn"}
 
 
+# Live checks are opt-in. Command templates are also used by --list.
+# A missing artifact list means that stdout carries the result.
+class Native(NamedTuple):
+    stock: str
+    candidate: str
+    args: str
+    outputs: tuple = ()
+    extra: tuple = ("--device", "cpu")
+    mode: str = "exact"
+
+
+NATIVE = {
+    "blastp.subject": Native("blastp", "blastp-fast",
+                             "-query FILE -subject FILE -num_threads 1 -outfmt 6"),
+    "blastp.db": Native("blastp", "blastp-fast",
+                        "-query FILE -db DB -num_threads 1 -outfmt 6 -out hits.tsv", ("hits.tsv",)),
+    "diamond.blastp": Native("diamond", "diamond-fast",
+                             "blastp -q FILE -d DB -p 1 -f 6 -o hits.tsv", ("hits.tsv",)),
+    "famsa.align": Native("famsa", "famsa-fast", "-t 1 FILE aligned.fa", ("aligned.fa",)),
+    "famsa.sl": Native("famsa", "famsa-fast", "-t 1 -gt sl -gt_export FILE tree.nwk", ("tree.nwk",)),
+    "famsa.slink": Native("famsa", "famsa-fast", "-t 1 -gt slink -gt_export FILE tree.nwk", ("tree.nwk",)),
+    "cdhit.nr90": Native("cd-hit", "cdhit-fast", "-i FILE -o reps.fa -c 0.9 -n 5 -T 1 -d 0",
+                         ("reps.fa", "reps.fa.clstr")),
+    "fastgz.decompress": Native("gzip", "fastgz", "-d -c GZ", extra=("-p", "1")),
+    "fastgz.compress": Native("gzip", "fastgz", "-6 -c FILE", extra=("-p", "1"), mode="lossless"),
+}
+
+
 def options():
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    p.add_argument("tests", nargs="*", help="tools or checks, e.g. seqtk ufasta.index (default: all)")
+    p.add_argument("tests", nargs="*", help="tools or checks (default/all: original six, extended: live additions)")
     p.add_argument("--list", action="store_true", help="show checks and exact arguments")
     p.add_argument("--stock-dir", type=Path, help="run the originals from this directory")
     inputs = p.add_mutually_exclusive_group()
@@ -56,10 +85,14 @@ def options():
     group.add_argument("--build", action="store_true", help="build the selected CPU tools first")
     p.add_argument("--json", action="store_true", help="write one machine-readable report to stdout")
     args = p.parse_intermixed_args()
-    available = ASM if args.asm_dir else CHECKS
+    available = ASM if args.asm_dir else {**CHECKS, **NATIVE}
     if args.list:
-        for name in available:
+        for name in (ASM if args.asm_dir else CHECKS):
             print(f"{name:16} {name.split('.')[0]} {' '.join(CHECKS[name])} FILE")
+        if not args.asm_dir:
+            print("extended (live originals required, DB/GZ prepared automatically)")
+            for name, spec in NATIVE.items():
+                print(f"{name:18} {spec.stock} {spec.args} [{spec.mode}]")
         p.exit()
     if args.rounds is not None and (not args.bench or args.rounds < 2 or args.rounds % 2):
         p.error("--rounds needs --bench and an even count of at least two")
@@ -67,7 +100,14 @@ def options():
     args.live = bool(args.stock_dir or args.here or args.input or args.bench)
     selected = {}
     for key in args.tests or ["all"]:
-        names = [name for name in available if key in ("all", name, name.split(".")[0])]
+        if key == "all":
+            names = list(ASM if args.asm_dir else CHECKS)
+        elif key == "extended" and not args.asm_dir:
+            names = list(NATIVE)
+        else:
+            if key == "cd-hit":
+                key = "cdhit"
+            names = [name for name in available if key in (name, name.split(".")[0])]
         if not names:
             p.error(f"unknown or unsupported test {key!r}, see --list")
         selected.update(dict.fromkeys(names))
@@ -116,8 +156,8 @@ def check_original(original, fast):
     # install.sh can put upstream-name aliases next to *-fast.
     with original.open("rb") as f:
         header = f.read(8192).lower()
-    if (original.name.endswith("-fast") or original.name == "fastbio"
-            or (header.startswith(b"#!") and (b"-fast" in header or b"fastbio" in header))):
+    if (original.name.endswith("-fast") or original.name in ("fastbio", "fastgz")
+            or (header.startswith(b"#!") and (b"-fast" in header or b"fastbio" in header or b"fastgz" in header))):
         raise ValueError(f"refusing FastBio alias as original: {original}")
     if original.samefile(fast) or filecmp.cmp(original, fast, shallow=False):
         raise ValueError(f"same executable on both sides: {original}")
@@ -140,10 +180,10 @@ def original_binary(tool, directory, fast):
     raise ValueError(f"independent {tool} missing from PATH (try --stock-dir /path/to/originals)")
 
 
-def run(argv, output):
+def run(argv, output, cwd=None):
     with tempfile.TemporaryFile() as err:
         start = time.perf_counter_ns()
-        proc = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=output, stderr=err)
+        proc = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=output, stderr=err, cwd=cwd)
         elapsed = (time.perf_counter_ns() - start) / 1e6
         if proc.returncode:
             err.seek(0)
@@ -177,19 +217,126 @@ def paired_run(stock_cmd, fast_cmd, fast_first):
         else:
             stock_ms = run(stock_cmd, stock)
             fast_ms = run(fast_cmd, fast)
-        return compare(stock, fast), stock_ms, fast_ms
+        return {"stdout": compare(stock, fast)}, (stock_ms, fast_ms)
+
+
+def require_file(path):
+    if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+        raise ValueError(f"missing or empty artifact: {path.name}")
+
+
+def prepare(name, source, root, stock, fast, builder):
+    """Build per-input prerequisites once, outside the measured pairs."""
+    db = root / "targets"
+    gz = root / "input.gz"
+    databases = [db, db]
+    with tempfile.TemporaryFile() as log:
+        if name == "blastp.db":
+            run([builder, "-in", source, "-dbtype", "prot", "-blastdb_version", "4",
+                 "-out", db], log, root)
+            for ext in (".pin", ".phr", ".psq"):
+                require_file(db.with_suffix(ext))
+        elif name == "diamond.blastp":
+            # The two .dmnd formats are incompatible. Match the query results.
+            databases = [root / side / "targets.dmnd" for side in ("stock", "fast")]
+            for exe, target in zip((stock, fast), databases):
+                target.parent.mkdir()
+                run([exe, "makedb", "--in", source, "-d", target, "-p", "1"], log, target.parent)
+                require_file(target)
+        elif name == "fastgz.decompress":
+            with gz.open("wb") as stream:
+                run([stock, "-n", "-6", "-c", source], stream, root)
+            require_file(gz)
+    spec = NATIVE[name]
+    commands = []
+    for exe, extra, target in zip((stock, fast), ((), spec.extra), databases):
+        fields = {"FILE": source, "DB": target, "GZ": gz}
+        prefix = ("cd-hit",) if exe == fast and spec.stock == "cd-hit" else ()
+        commands.append([exe, *prefix, *(fields.get(s, s) for s in spec.args.split()), *extra])
+    return commands
+
+
+def compare_files(label, left, right):
+    try:
+        for path in (left, right):
+            require_file(path)
+        with left.open("rb") as a, right.open("rb") as b:
+            return compare(a, b)
+    except (OSError, ValueError) as error:
+        raise ValueError(f"{label}: {error}") from error
+
+
+def native_pair(spec, source, commands, root, fast_first):
+    # Fresh directories prevent stale files from satisfying later rounds.
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        dirs = [Path(tmp) / side for side in ("stock", "fast")]
+        times = [0.0, 0.0]
+        for i in ((1, 0) if fast_first else (0, 1)):
+            dirs[i].mkdir()
+            with (dirs[i] / "stdout").open("wb") as stream:
+                times[i] = run(commands[i], stream, dirs[i])
+        if spec.mode == "lossless":
+            # A different valid DEFLATE representation is allowed. Independently
+            # decode BOTH streams with stock gzip, checking CRC and process exit.
+            for folder in dirs:
+                compressed = folder / "stdout"
+                require_file(compressed)
+                with (folder / "decoded").open("wb") as stream:
+                    run([commands[0][0], "-d", "-c", compressed], stream, folder)
+                count = compare_files(folder.name + " decoded", source, folder / "decoded")
+            return {"decoded": count}, times
+        sizes = {key: compare_files(key, dirs[0] / key, dirs[1] / key)
+                 for key in spec.outputs or ("stdout",)}
+        if spec.stock == "gzip":
+            compare_files("decoded", source, dirs[0] / "stdout")
+        return sizes, times
+
+
+def measure(pair, stock_times, fast_times):
+    sizes, _ = pair(False)
+    for i in range(len(stock_times)):
+        counts, times = pair(bool(i % 2))
+        if counts != sizes:
+            raise ValueError("artifact sizes changed between runs")
+        stock_times[i] += times[0]
+        fast_times[i] += times[1]
+    return sizes
+
+
+def selected_files(name, args, files):
+    spec = NATIVE.get(name)
+    if spec and spec.stock != "gzip" and not (args.here or args.input):
+        files = [(p, saved) for p, saved in files if p.name == "mmseqs.fa"]
+        if not files:
+            raise ValueError("missing protein fixture mmseqs.fa")
+    return files
 
 
 def check(name, args, files):
+    spec = NATIVE.get(name)
     tool, field = name.split(".")
-    command = ASM[name] if args.asm_dir else (tool + "-fast", *CHECKS[name])
-    row = dict(test=name, passed=0, bytes=0, failures={})
+    if spec:
+        command = (spec.candidate,)
+    elif args.asm_dir:
+        command = ASM[name]
+    else:
+        command = (tool + "-fast", *CHECKS[name])
+    row = dict(test=name, mode=spec.mode if spec else "exact", total=len(files),
+               passed=0, bytes=0, failures={})
+    count_key = "bytes"
+    if row["mode"] == "lossless":
+        count_key = "decoded_bytes"
+        row[count_key] = 0
+    builder = None
     try:
         fast = executable(command[0], args.asm_dir or args.bin_dir)
         row["candidate"] = str(fast)
-        if args.live:
-            original = original_binary(tool, args.stock_dir, fast)
+        if spec or args.live:
+            original = original_binary(spec.stock if spec else tool, args.stock_dir, fast)
             row["reference"] = str(original)
+            if name == "blastp.db":
+                builder = original_binary("makeblastdb", args.stock_dir, fast)
+                row["builder"] = str(builder)
         else:
             row["reference"] = SOURCES[tool]
     except (OSError, ValueError) as error:
@@ -199,7 +346,7 @@ def check(name, args, files):
     # Match the single-worker seqtk and ufasta originals. The standalone
     # scanners already run single-threaded and take no thread flags.
     fast_flags = stock_flags = ()
-    if args.bench:
+    if args.bench and not spec:
         if tool == "seqkit":
             stock_flags = ("-j", "1")
         if not args.asm_dir:
@@ -208,21 +355,25 @@ def check(name, args, files):
     fast_times = [0.0] * args.rounds
     for path, saved in files:
         try:
-            fast_cmd = [fast, *fast_flags, *command[1:], path]
-            if args.live:
+            if spec:
+                with tempfile.TemporaryDirectory(prefix="parity-") as tmp:
+                    root = Path(tmp).resolve()
+                    commands = prepare(name, path, root, original, fast, builder)
+                    sizes = measure(lambda first: native_pair(spec, path, commands, root, first),
+                                    stock_times, fast_times)
+                row.setdefault("artifacts", []).append(dict(input=str(path), sizes=sizes))
+                size = sum(sizes.values())
+            elif args.live:
+                fast_cmd = [fast, *fast_flags, *command[1:], path]
                 stock_cmd = [original, *stock_flags, *CHECKS[name], path]
-                size, _, _ = paired_run(stock_cmd, fast_cmd, False)
-                for i in range(args.rounds):
-                    count, stock_ms, fast_ms = paired_run(stock_cmd, fast_cmd, i % 2)
-                    if count != size:
-                        raise ValueError("output size changed between runs")
-                    stock_times[i] += stock_ms
-                    fast_times[i] += fast_ms
+                sizes = measure(lambda first: paired_run(stock_cmd, fast_cmd, first),
+                                stock_times, fast_times)
+                size = sizes["stdout"]
             else:
                 with tempfile.TemporaryFile() as actual:
-                    run(fast_cmd, actual)
+                    run([fast, *command[1:], path], actual)
                     size = compare(io.BytesIO(saved[field].encode("ascii")), actual)
-            row["bytes"] += size
+            row[count_key] += size
             row["passed"] += 1
         except (OSError, ValueError) as error:
             row["failures"][str(path)] = str(error)
@@ -237,22 +388,35 @@ def main():
     args = options()
     files = inputs(args)
     if args.build:
-        tools = sorted({name.split(".")[0] + "-fast" for name in args.tests})
+        tools = sorted({NATIVE[name].candidate if name in NATIVE else name.split(".")[0] + "-fast"
+                        for name in args.tests})
         subprocess.run(["bash", ROOT / "scripts/build_all.sh", "--cpu-only", *tools],
                        cwd=ROOT, stdout=sys.stderr, check=True)
         args.bin_dir = ROOT / "dist/bin"
     start = time.monotonic()
-    rows = [check(name, args, files) for name in args.tests]
+    batches = {name: selected_files(name, args, files) for name in args.tests}
+    rows = [check(name, args, batch) for name, batch in batches.items()]
+    # The protein-only selection uses just one of the seven verified inputs.
+    used = {path for batch in batches.values() for path, _ in batch}
+    files = [(path, saved) for path, saved in files if path in used]
     passed = sum(r["passed"] for r in rows)
-    total = len(rows) * len(files)
+    total = sum(r["total"] for r in rows)
+    exact = [r for r in rows if r["mode"] == "exact"]
+    lossless = [r for r in rows if r["mode"] == "lossless"]
+    counts = dict(exact_passed=sum(r["passed"] for r in exact), exact_total=sum(r["total"] for r in exact),
+                  lossless_passed=sum(r["passed"] for r in lossless), lossless_total=sum(r["total"] for r in lossless),
+                  decoded_bytes=sum(r.get("decoded_bytes", 0) for r in lossless))
     size = sum(r["bytes"] for r in rows)
     elapsed = round(1000 * (time.monotonic() - start), 1)
     if args.json:
-        print(json.dumps(dict(passed=passed, total=total, matched_bytes=size, ms=elapsed,
+        print(json.dumps(dict(passed=passed, total=total, matched_bytes=size, ms=elapsed, **counts,
                               files=[str(path) for path, _ in files], checks=rows)))
     else:
-        print("FastBio · exact stdout" + (" · standalone ASM" if args.asm_dir else ""))
-        reference = "live originals" if args.live else "saved outputs"
+        extended = any(name in NATIVE for name in args.tests)
+        title = "FastBio · output verification" if extended else "FastBio · exact stdout"
+        print(title + (" · standalone ASM" if args.asm_dir else ""))
+        reference = "live originals" if args.live or all(n in NATIVE for n in args.tests) else (
+            "saved outputs + live originals" if extended else "saved outputs")
         print(f"Checks {len(rows)} · Files {len(files)} · {reference}")
         if args.bench:
             print(f"1 thread · 1 warm-up + {args.rounds} timed pairs · median per check")
@@ -267,7 +431,12 @@ def main():
                     print(f"  vs {row['reference']}")
                 previous = candidate
             status = "FAIL" if row["failures"] else "PASS"
-            print(f"  {status}  {row['test']:16} {row['passed']}/{len(files)}  {row['bytes']:,} B matched")
+            detail = f"{row['bytes']:,} B matched"
+            if row["mode"] == "lossless":
+                detail = f"{row['decoded_bytes']:,} B decoded · lossless"
+            elif extended:
+                detail += " · exact"
+            print(f"  {status}  {row['test']:16} {row['passed']}/{row['total']}  {detail}")
             if "benchmark" in row:
                 b = row["benchmark"]
                 print(f"        Original {b['original_ms']:.3f} ms → FastBio {b['fastbio_ms']:.3f} ms"
@@ -275,7 +444,12 @@ def main():
             for key, error in row["failures"].items():
                 print(f"        {key}: {error}")
         status = "PASS" if passed == total else "FAIL"
-        print(f"\n{status}  {passed}/{total} byte-identical · {size:,} bytes matched · {elapsed} ms")
+        summary = []
+        if exact:
+            summary.append(f"{counts['exact_passed']}/{counts['exact_total']} byte-identical · {size:,} bytes matched")
+        if lossless:
+            summary.append(f"{counts['lossless_passed']}/{counts['lossless_total']} lossless · {counts['decoded_bytes']:,} bytes decoded")
+        print(f"\n{status}  " + " · ".join(summary) + f" · {elapsed} ms")
     return int(passed != total)
 
 
