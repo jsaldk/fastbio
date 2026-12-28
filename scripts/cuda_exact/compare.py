@@ -1,0 +1,92 @@
+"""Build the opt-in probe and compare fresh encoder processes on local inputs."""
+import argparse
+import filecmp
+import json
+import math
+import os
+from pathlib import Path
+import re
+import statistics
+import subprocess
+import time
+
+ROOT = Path(__file__).resolve().parents[2]
+MARK = re.compile(r"^fastbio_lt tuned=(\d) graph=(\d) checked=(\d+) ms=(\S+)$", re.M)
+
+
+def decode(log, tuned, graph):
+    rows = MARK.findall(log)
+    if not rows or "encoder byte mismatch" in log:
+        raise ValueError("missing encoder receipt or failed audit")
+    if tuned and len(re.findall(r"^exact_tune tag=\S+ winner=", log, re.M)) < 4:
+        raise ValueError("missing algorithm selections")
+    samples, checked = [], []
+    for arm, captured, size, ms in rows:
+        if (int(arm), int(captured)) != (tuned, graph) or int(size) <= 0:
+            raise ValueError("unexpected backend or empty audit")
+        if not math.isfinite(float(ms)) or float(ms) <= 0:
+            raise ValueError("invalid event timing")
+        samples.append(float(ms))
+        checked.append(int(size))
+    return dict(checked=checked, samples_ms=samples, sum_ms=sum(samples))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("tool", choices=("catapro", "squidly"))
+    for name in ("cli", "input", "weights", "tune-dir", "out"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--arch", required=True, help="native architecture, e.g. sm_90")
+    parser.add_argument("--precision", default="fp16", choices=("fp16", "bf16", "tf32", "fp32"))
+    parser.add_argument("--no-graphs", action="store_true")
+    parser.add_argument("--algos", choices=("8", "16"), default="16")
+    args = parser.parse_args()
+    out = args.out.resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    cat = args.tool == "catapro"
+    name = args.tool.upper()
+    src = ROOT / "tools" / (args.tool + "-fast") / "csrc"
+    src /= "catapro_cuda.cu" if cat else "esm2_cuda.cu"
+    library = out / "probe.so"
+    compiler = os.environ.get("NVCC", "nvcc")
+    subprocess.run([compiler, "-O3", "-std=c++17", "-shared", "-Xcompiler", "-fPIC",
+                    "-arch=" + args.arch, "-DFASTBIO_EXACT_TUNE", "-I", args.tune_dir,
+                    "-I", Path(__file__).resolve().parent, src, "-lcublasLt", "-lcudart",
+                    "-o", library], check=True)
+
+    env = dict(os.environ, CUDA_EXACT_ALGOS=args.algos)
+    env[name + "_CUDA_LIB"] = str(library)
+    env.pop(name + "_DISABLE_GRAPHS", None)
+    if args.no_graphs:
+        env[name + "_DISABLE_GRAPHS"] = "1"
+    entry = ["embed", "--prott5-weights"] if cat else ["--embed-only", "--esm2-weights"]
+    cmd = [args.cli.resolve(), *entry, args.weights, "--device", "cuda",
+           "--precision", args.precision, "-i", args.input]
+    rows = []
+    for i, tuned in enumerate((0, 1, 1, 0)):
+        result = out / (str(i) + (".npy" if cat else ".bin"))
+        log = out / f"{i}.log"
+        env["CUDA_EXACT_TUNE"] = str(tuned)
+        with log.open("x") as stream:
+            start = time.monotonic()
+            subprocess.run([*cmd, "-o", result], env=env, stderr=stream, check=True)
+            elapsed = time.monotonic() - start
+        row = decode(log.read_text(), tuned, int(not args.no_graphs))
+        if not result.stat().st_size:
+            raise ValueError("empty encoder output")
+        if i and (row["checked"] != rows[0]["checked"] or
+                  not filecmp.cmp(gold, result, shallow=False)):
+            raise ValueError(f"batch or output mismatch on run {i}")
+        rows.append(dict(row, tuned=tuned, audit_process_s=elapsed))
+        if i == 0:
+            gold = result
+    paired = [rows[a]["sum_ms"] / rows[b]["sum_ms"] for a, b in ((0, 1), (3, 2))]
+    report = dict(tool=args.tool, precision=args.precision, graph=not args.no_graphs,
+                  arch=args.arch, job=os.getenv("SLURM_JOB_ID"), exact=True, runs=rows,
+                  encoder_paired_speedup=statistics.median(paired))
+    (out / "result.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+    print(json.dumps(report))
+
+
+if __name__ == "__main__":
+    main()

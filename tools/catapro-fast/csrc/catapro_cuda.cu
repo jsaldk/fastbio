@@ -5,6 +5,9 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <mma.h>
+#ifdef FASTBIO_EXACT_TUNE
+#include <fastbio_probe.cuh>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -705,6 +708,9 @@ struct GemmPlan {
     cublasLtMatrixLayout_t c_layout = nullptr;
     cublasLtMatmulAlgo_t algo{};
     bool has_algo = false;
+#ifdef FASTBIO_EXACT_TUNE
+    mutable fb_probe::Plan probe;
+#endif
     bool epilogue_relu = false;
 
     void destroy() {
@@ -823,6 +829,11 @@ struct GemmPlan {
         void *workspace,
         cudaStream_t stream
     ) const {
+#ifdef FASTBIO_EXACT_TUNE
+        if (probe.pending && !probe.select(*this, handle, B_nk, A_mk, C_mn,
+                                            workspace, CUBLAS_WS_BYTES, stream))
+            return CUBLAS_STATUS_EXECUTION_FAILED;
+#endif
         float alpha = 1.0f, beta = 0.0f;
         return cublasLtMatmul(
             handle, desc, &alpha,
@@ -831,6 +842,9 @@ struct GemmPlan {
             &beta,
             C_mn, c_layout,
             C_mn, c_layout,
+#ifdef FASTBIO_EXACT_TUNE
+            probe.use_winner ? &probe.winner :
+#endif
             has_algo ? &algo : nullptr,
             workspace, CUBLAS_WS_BYTES,
             stream
@@ -1287,6 +1301,16 @@ CataproT5CudaEngine *catapro_t5_cuda_create(
     return eng;
 }
 
+#ifdef FASTBIO_EXACT_TUNE
+static cublasStatus_t probe_body(CataproT5CudaEngine *eng, const BucketPlan &bp) {
+    if (eng->precision == CATAPRO_PREC_FP16)
+        return record_t5_body<__half>(eng, bp, eng->stream);
+    if (eng->precision == CATAPRO_PREC_BF16)
+        return record_t5_body<__nv_bfloat16>(eng, bp, eng->stream);
+    return record_t5_body<float>(eng, bp, eng->stream);
+}
+#endif
+
 static int ensure_bucket_initialized(CataproT5CudaEngine *eng, BucketPlan &bp) {
     if (bp.initialized) return 0;
     const int T_b = bp.T_bucket;
@@ -1314,6 +1338,19 @@ static int ensure_bucket_initialized(CataproT5CudaEngine *eng, BucketPlan &bp) {
     s = bp.wo.init(eng->lt, ct, dt, T_b, eng->d_model, eng->d_ff, false,
                    eng->layers[0].d_wo, wo_in, eng->d_delta, ws, eng->stream);
     if (s != CUBLAS_STATUS_SUCCESS) return (int)s;
+
+#ifdef FASTBIO_EXACT_TUNE
+    // Metadata and real inputs have already been submitted on this stream.
+    // The first layer tunes each plan once, before any graph is captured.
+    if (fb_probe::flag("CUDA_EXACT_TUNE")) {
+        bp.qkv.probe.arm("catapro_qkv", T_b, int(3 * hd), eng->d_model, dt, false);
+        bp.o_proj.probe.arm("catapro_o", T_b, eng->d_model, int(hd), dt, false);
+        bp.wi.probe.arm("catapro_wi", T_b, int(wi_rows), eng->d_model, dt, bp.wi.epilogue_relu);
+        bp.wo.probe.arm("catapro_wo", T_b, eng->d_model, eng->d_ff, dt, false);
+        if (probe_body(eng, bp) != CUBLAS_STATUS_SUCCESS ||
+            cudaStreamSynchronize(eng->stream) != cudaSuccess) return -71;
+    }
+#endif
 
     if (eng->use_graphs) {
         cudaStreamSynchronize(eng->stream);
@@ -1432,8 +1469,10 @@ int catapro_t5_cuda_encode_varlen(
         }
     }
     if (!chosen) return -2;
+#ifndef FASTBIO_EXACT_TUNE
     int init_rc = ensure_bucket_initialized(eng, *chosen);
     if (init_rc != 0) return init_rc;
+#endif
 
     eng->h_meta[0] = total_tokens;
     eng->h_meta[1] = total_q_tiles;
@@ -1448,6 +1487,21 @@ int catapro_t5_cuda_encode_varlen(
     CUDA_RET_INT(cudaMemcpyAsync(eng->d_q_tile_seq, eng->h_q_tile_seq, (size_t)total_q_tiles * sizeof(int32_t), cudaMemcpyHostToDevice, eng->stream));
     CUDA_RET_INT(cudaMemcpyAsync(eng->d_q_tile_pos, eng->h_q_tile_pos, (size_t)total_q_tiles * sizeof(int32_t), cudaMemcpyHostToDevice, eng->stream));
 
+#ifdef FASTBIO_EXACT_TUNE
+    int init_rc = ensure_bucket_initialized(eng, *chosen);
+    if (init_rc != 0) return init_rc;
+    const bool audit = fb_probe::flag("CUDA_EXACT_TUNE");
+    fb_probe::Audit verification;
+    if (eng->use_graphs && !chosen->graph_exec) return -72;
+    if (!verification.reference(
+            {&chosen->qkv.probe, &chosen->o_proj.probe,
+             &chosen->wi.probe, &chosen->wo.probe}, audit,
+            [&]() { return probe_body(eng, *chosen); }, eng->stream,
+            eng->d_final_f32, size_t(total_tokens) * eng->d_model,
+            eng->d_mean_out, size_t(n_seqs) * eng->d_model)) return -73;
+    if (!verification.begin(eng->stream)) return -75;
+#endif
+
     if (chosen->graph_exec) {
         CUDA_RET_INT(cudaGraphLaunch(chosen->graph_exec, eng->stream));
     } else {
@@ -1457,6 +1511,12 @@ int catapro_t5_cuda_encode_varlen(
         else rs = record_t5_body<float>(eng, *chosen, eng->stream);
         if (rs != CUBLAS_STATUS_SUCCESS) return (int)rs;
     }
+
+#ifdef FASTBIO_EXACT_TUNE
+    if (!verification.check(eng->stream, chosen->graph_exec != nullptr, audit,
+            eng->d_final_f32, size_t(total_tokens) * eng->d_model,
+            eng->d_mean_out, size_t(n_seqs) * eng->d_model)) return -74;
+#endif
 
     if (mean_out) {
         CUDA_RET_INT(cudaMemcpyAsync(eng->h_mean_out, eng->d_mean_out, (size_t)n_seqs * eng->d_model * sizeof(float), cudaMemcpyDeviceToHost, eng->stream));
