@@ -60,7 +60,7 @@ class Controls(unittest.TestCase):
     def test_machine_code_and_all_pairings(self):
         a = ("Function : abc\n/*0000*/ MOV; /* 0x0123456789abcdef */\n"
              "/* 0x0000000000000001 */")
-        b = a.replace("abc", "cutlass_abc")
+        b = a.replace("Function : abc\n", "Function : cutlass_abc\n", 1)
         self.assertEqual(code_hash(a, "abc"), code_hash(b, "cutlass_abc"))
         self.assertNotEqual(code_hash(a, "abc"), code_hash(a.replace("01 */", "02 */"), "abc"))
         with self.assertRaises(ValueError):
