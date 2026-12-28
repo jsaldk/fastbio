@@ -11,12 +11,20 @@
 # One anonymous allocation per batch: 21*roundup(n,32) profile bytes
 # plus 32*max_target_length reusable carry bytes. Private stack 96 bytes.
 .intel_syntax noprefix
+.ifdef PEAK8
+.include "peak.inc"
+.endif
 .text
 
 .macro CELL dst,prev,off,best
+.ifdef PEAK8
+    vpaddsb \dst,\prev,YMMWORD PTR [r8+\off]
+    vpmaxsb \best,\best,\dst
+.else
     vpaddusb \dst,\prev,YMMWORD PTR [r8+\off]
     vpsubusb \dst,\dst,ymm0
     vpmaxub \best,\best,\dst
+.endif
 .endm
 
 # kind 0 starts the chain, 1 consumes and replaces the carries,
@@ -28,7 +36,11 @@
     mov rdx,rbx
     .irp v,4,5,6,7,8,9,10,11,12,13,14,15
         .if \v < 4+\s
+.ifdef PEAK8
+            vmovdqa ymm\v,ymm0
+.else
             vpxor ymm\v,ymm\v,ymm\v
+.endif
         .endif
     .endr
 .p2align 5
@@ -41,7 +53,11 @@
     imul eax,eax,32*\s
     lea r8,[rdi+rax]
     .if \kind == 0
-        vperm2i128 ymm1,\last,\last,0x08
+    .ifdef PEAK8
+    vperm2i128 ymm1,ymm0,\last,0x20
+.else
+    vperm2i128 ymm1,\last,\last,0x08
+.endif
     .else
         # Low half is the saved high half. High half is current low.
         vperm2i128 ymm1,\last,YMMWORD PTR [rdx],0x03
@@ -107,6 +123,9 @@ fs_asm_long_many:
     xor eax,eax
     test r8,r8
     jz .Lret
+.ifdef PEAK8
+    PEAK_CHECK fs_asm_many
+.endif
     push rbp
     push rbx
     push r12
@@ -181,6 +200,9 @@ fs_asm_long_many:
     xor ecx,ecx
 .Lcopy:
     mov dl,[rdi+rax]
+.ifdef PEAK8
+    sub dl,byte ptr [rsp+8]
+.endif
     mov [r9+rcx],dl
     inc ecx
     add rax,r8
@@ -197,11 +219,20 @@ fs_asm_long_many:
     test rsi,rsi
     jnz .Lpack
 
+.ifdef PEAK8
+    PEAK_INIT r11d,"byte ptr [rsp+8]",ymm0
+.else
     vpbroadcastb ymm0,BYTE PTR [rsp+8]
+.endif
 .Ltarget:
     mov rdi,r15
+.ifdef PEAK8
+    vmovdqa ymm2,ymm0
+    vmovdqa ymm3,ymm0
+.else
     vpxor ymm2,ymm2,ymm2
     vpxor ymm3,ymm3,ymm3
+.endif
     mov r9,[r12+8]
     test r9,r9
     jz .Lreduce
@@ -229,14 +260,23 @@ fs_asm_long_many:
     BLOCK 12,12,ymm15,2
 
 .Lreduce:
+.ifdef PEAK8
+    vpmaxsb ymm2,ymm2,ymm3
+    vpxor ymm2,ymm2,ymm0
+.else
     vpmaxub ymm2,ymm2,ymm3
+.endif
     vextracti128 xmm1,ymm2,1
     vpmaxub xmm2,xmm2,xmm1
     .irp d,8,4,2,1
         vpsrldq xmm1,xmm2,\d
         vpmaxub xmm2,xmm2,xmm1
     .endr
+.ifdef PEAK8
+    PEAK_STORE xmm2,r11d,0
+.else
     vpextrb BYTE PTR [r13],xmm2,0
+.endif
     inc r13
     add r12,16
     dec r14

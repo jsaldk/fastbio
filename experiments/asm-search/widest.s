@@ -2,12 +2,20 @@
 # Linux x86-64. The fs_asm_many ABI. Keep 1..24 stripes of 64 query
 # columns in registers. Larger inputs and AVX2-only hosts use longmany.s.
 .intel_syntax noprefix
+.ifdef PEAK8
+.include "peak.inc"
+.endif
 .text
 
 .macro WCELL dst, prev, off, peak
+.ifdef PEAK8
+    vpaddsb \dst, \prev, [r8+\off]
+    vpmaxsb \peak, \peak, \dst
+.else
     vpaddusb \dst, \prev, [r8+\off]
     vpsubusb \dst, \dst, zmm0
     vpmaxub \peak, \peak, \dst
+.endif
 .endm
 
 .macro WBLOCK s,last
@@ -15,16 +23,27 @@
 .Lwide\s:
     mov rcx,[r12]
     mov rdx,[r12+8]
+.ifdef PEAK8
+    vmovdqa64 zmm2,zmm6
+    vmovdqa64 zmm3,zmm6
+    vmovdqa64 zmm4,zmm6
+    vmovdqa64 zmm5,zmm6
+.else
     vpxord zmm2,zmm2,zmm2
     vpxord zmm3,zmm3,zmm3
     vpxord zmm4,zmm4,zmm4
     vpxord zmm5,zmm5,zmm5
+.endif
     test rdx,rdx
     jz .Lwide_reduce\s
     add rdx,rcx
     .irp v,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
         .if \v < 8+\s
+.ifdef PEAK8
+            vmovdqa64 zmm\v,zmm6
+.else
             vpxord zmm\v,zmm\v,zmm\v
+.endif
         .endif
     .endr
 .p2align 5
@@ -112,9 +131,16 @@
     cmp rcx,rdx
     jb .Lwide_row\s
 .Lwide_reduce\s:
+.ifdef PEAK8
+    vpmaxsb zmm2,zmm2,zmm3
+    vpmaxsb zmm4,zmm4,zmm5
+    vpmaxsb zmm2,zmm2,zmm4
+    vpxord zmm2,zmm2,zmm6
+.else
     vpmaxub zmm2,zmm2,zmm3
     vpmaxub zmm4,zmm4,zmm5
     vpmaxub zmm2,zmm2,zmm4
+.endif
     vextracti64x4 ymm1,zmm2,1
     vpmaxub ymm2,ymm2,ymm1
     vextracti128 xmm1,ymm2,1
@@ -123,7 +149,11 @@
         vpsrldq xmm1,xmm2,\d
         vpmaxub xmm2,xmm2,xmm1
     .endr
+.ifdef PEAK8
+    PEAK_STORE xmm2,r11d,0
+.else
     vpextrb byte ptr [r13],xmm2,0
+.endif
     inc r13
     add r12,16
     dec r14
@@ -140,6 +170,9 @@ fs_asm_wide_many:
     jz .Lwide_fallback
     cmp rsi,1536
     ja .Lwide_fallback
+.ifdef PEAK8
+    PEAK_CHECK .Lwide_fallback
+.endif
     push rbx
     push rcx
     push rdx
@@ -194,6 +227,9 @@ fs_asm_wide_many:
     xor edx,edx
 .Lwide_pack:
     mov al,[rsi+rcx]
+.ifdef PEAK8
+    sub al,byte ptr [rsp+8]
+.endif
     mov [rdi+rdx],al
     inc edx
     add rcx,rbx
@@ -207,8 +243,12 @@ fs_asm_wide_many:
     add rsi,rbp
     dec r8d
     jnz .Lwide_symbol
+.ifdef PEAK8
+    PEAK_INIT r11d,"byte ptr [rsp+8]",zmm6
+.else
     vpbroadcastb zmm0,byte ptr [rsp+8]
     vpxord zmm6,zmm6,zmm6
+.endif
     .irp w,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23
         cmp ebx,\w
         je .Lwide\w

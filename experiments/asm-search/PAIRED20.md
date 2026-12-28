@@ -56,6 +56,12 @@ and E-values. Keep files immutable and use fresh node-local scratch.
   an AVX-512BW prefilter on compatible CPUs for the long striped kernels.
   For up to 1,536 positions it holds 1–24 stripes in ZMM registers.
   Use homogeneous CPU allocations for direct assembly builds with WIDE.
+- Use `--peak` for the experimental MMseqs score-only path. It subtracts
+  the bias once at profile construction. Signed saturating addition then
+  updates a stripe in one operation. The first score above 255 minus the
+  bias fixes the maximum, so the kernel can cap just the final peak.
+  Unsuitable deltas fall back to the unsigned scorer. Test with
+  `python3 -B check_many.py --wide --peak --knob 4 fastscore.s`.
 - `manifest.json` records fingerprints and placement. `runs.jsonl` contains
   commands, timings, peak RSS and output digests. `iterations.jsonl`
   records selection evidence. Increase `--samples` for short commands.

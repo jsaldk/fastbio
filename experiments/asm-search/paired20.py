@@ -86,6 +86,7 @@ def main():
     p.add_argument("--timeout", type=int, default=3600)
     p.add_argument("--samples", type=int, default=1)
     p.add_argument("--pairs", type=int, default=4)
+    p.add_argument("--peak", action="store_true", help="use signed saturating peaks in the AA prefilter")
     p.add_argument("--enhanced", action="store_true", help="use inline hit storage, shared scratch and guarded wide prefilter")
     p.add_argument("--fixed", type=int, nargs=2, metavar=("KERNEL","PLAN"),
                    help="confirm one frozen configuration instead of tuning")
@@ -94,6 +95,8 @@ def main():
     if not (1 <= a.threads <= 256 and a.samples >= 1 and a.timeout >= 1
             and a.pairs >= 2 and a.pairs%2 == 0):
         p.error("invalid CPU, timeout or repeat count")
+    if a.peak and a.kind != "aa":
+        p.error("--peak requires aa")
     if os.getenv("EXCLUDE_HOST"):
         allocation(a.threads)
     os.environ["EXCLUDE_HOST"] = "puma"
@@ -131,6 +134,8 @@ def main():
         make = ["make","-C",HERE,"stock-align",f"STOCK_OUT={base}",f"OUT={root}/helper"]
     elif stock:
         make.append("AS=as --defsym STOCK_MM=1")
+    if a.peak:
+        make.append("STRIPE_FLAGS=--defsym PEAK8=1")
     with (root/"make.log").open("xb") as log:
         sp.run(make,stdout=log,stderr=sp.STDOUT,check=True)
     fixed = root/"anchor.tsv"
@@ -194,6 +199,8 @@ def main():
         dst = root/f"trial-{i:02}"
         dst.mkdir()
         knob,splits,features = flags(a.kind,stock,k)
+        if a.peak:
+            features += ("PEAK8=1",)
         if a.enhanced:
             features += ("ARENA=1",)
             if knob and wide:
@@ -227,7 +234,7 @@ def main():
     def save():
         (root/"summary.json").write_text(json.dumps(report,indent=2))
         print("SUMMARY",json.dumps(report),flush=True)
-    report.update(enhanced=a.enhanced, fixed=a.fixed, wide_enabled=info.get("wide_enabled",False))
+    report.update(peak=a.peak,enhanced=a.enhanced, fixed=a.fixed, wide_enabled=info.get("wide_enabled",False))
     if report["completed"]!=attempts or not valid:
         save()
         raise SystemExit(2)

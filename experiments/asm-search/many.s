@@ -15,12 +15,20 @@
 # Padding occurs strictly after the last query cell. A zero profile byte
 # there can never increase the maximum or feed back into a real cell.
 .intel_syntax noprefix
+.ifdef PEAK8
+.include "peak.inc"
+.endif
 .text
 
 .macro CELL dst, prev, row, offset, best
+.ifdef PEAK8
+    vpaddsb \dst, \prev, YMMWORD PTR [\row+\offset]
+    vpmaxsb \best, \best, \dst
+.else
     vpaddusb \dst, \prev, YMMWORD PTR [\row+\offset]
     vpsubusb \dst, \dst, ymm0
     vpmaxub \best, \best, \dst
+.endif
 .endm
 
 # Take the wrap predecessor first, then overwrite in descending order.
@@ -88,7 +96,11 @@
 .endm
 
 .macro WRAP last
+.ifdef PEAK8
+    vperm2i128 ymm1,ymm0,\last,0x20
+.else
     vperm2i128 ymm1,\last,\last,0x08
+.endif
     vpalignr ymm1,\last,ymm1,15
 .endm
 
@@ -109,13 +121,20 @@
 .endm
 
 .macro REDUCE best, offset
+.ifdef PEAK8
+    vpxor ymm\best,ymm\best,ymm0
+.endif
     vextracti128 xmm1,ymm\best,1
     vpmaxub xmm\best,xmm\best,xmm1
     .irp dist,8,4,2,1
         vpsrldq xmm1,xmm\best,\dist
         vpmaxub xmm\best,xmm\best,xmm1
     .endr
+.ifdef PEAK8
+    PEAK_STORE xmm\best,r15d,\offset
+.else
     vpextrb BYTE PTR [r13+\offset],xmm\best,0
+.endif
 .endm
 
 .macro GROUP s
@@ -123,11 +142,20 @@
 .Lgroup\s:
     mov r10,[r12]
     mov rdx,[r12+8]
+.ifdef PEAK8
+    vmovdqa ymm2,ymm0
+    vmovdqa ymm3,ymm0
+.else
     vpxor ymm2,ymm2,ymm2
     vpxor ymm3,ymm3,ymm3
+.endif
     .irp v,4,5,6,7,8,9,10,11,12,13,14,15
         .if (\v < 4+\s) || ((\s <= 6) && (\v >= 10) && (\v < 10+\s))
+.ifdef PEAK8
+            vmovdqa ymm\v,ymm0
+.else
             vpxor ymm\v,ymm\v,ymm\v
+.endif
         .endif
     .endr
     .if \s <= 6
@@ -170,7 +198,11 @@
     jnz .Lremaining\s
 .Lstore\s:
     .if \s > 6
+.ifdef PEAK8
+        vpmaxsb ymm2,ymm2,ymm3
+.else
         vpmaxub ymm2,ymm2,ymm3
+.endif
     .endif
     REDUCE 2,0
     .if \s <= 6
@@ -218,8 +250,14 @@ fs_asm_many:
     and rsp,-32
     cmp rsi,384
     ja .Llarge
+.ifdef PEAK8
+    PEAK_CHECK .Llarge
+    movzx ebx,dl
+    PEAK_INIT r15d,dl,ymm0
+.else
     vmovd xmm0,edx
     vpbroadcastb ymm0,xmm0
+.endif
     lea r8,[rsi+31]
     shr r8,5
     # Allocate only the active stripes (maximum 8064 bytes). Touch
@@ -241,6 +279,9 @@ fs_asm_many:
     xor ecx,ecx
 .Lcopy:
     mov dl,[rdi+rax]
+.ifdef PEAK8
+    sub dl,bl
+.endif
     mov [r9+rcx],dl
     inc ecx
     add rax,r8
