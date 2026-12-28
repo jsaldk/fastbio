@@ -9,6 +9,9 @@
 # Bits 2 and 3 say to stay in the I or D state on the next traceback step.
 # Even if H came from the diagonal, the gap flags are needed for a traceback
 # that arrives here in a gap state. Extension wins a tie with opening.
+.ifdef STOCK_MM
+    .equ REV_MODE,0x53544b32
+.endif
 .macro SW_ROW dual, fold, band=0
     xor ebx, ebx
     xor edx, edx
@@ -151,8 +154,17 @@ asm_sw_trace_band:
     ja .Linvalid
     cmp QWORD PTR [rdi+64], 510
     ja .Linvalid
+.ifdef STOCK_MM
+    cmp DWORD PTR [rdi+120], REV_MODE
+    jne .Lcheck_mode
+    cmp DWORD PTR [rdi+124], 0
+    jle .Linvalid
+    jmp .Lmode_ok
+.Lcheck_mode:
+.endif
     cmp QWORD PTR [rdi+120], 1
     ja .Linvalid
+.Lmode_ok:
     mov rax, [rdi+72]
     cmp rax, 0x3fffffff
     ja .Linvalid
@@ -251,6 +263,16 @@ asm_sw_trace_band:
     add rax, r14
     mov [rsp+16], rax
     xor ebp, ebp
+.ifdef STOCK_MM
+    cmp DWORD PTR [rdi+120], REV_MODE
+    jne .Lstandard_dp
+    call .Lblock_trace
+    test eax,eax
+    jz .Lafter_forward
+    mov ebx,eax
+    jmp .Lfree
+.Lstandard_dp:
+.endif
 .ifdef VECTOR_TRACE
     cmp QWORD PTR [rsp+64], 0
     jne .Lrow
@@ -374,6 +396,25 @@ asm_sw_trace_band:
     test r9, r9
     jz .Lok
 
+.ifdef STOCK_MM
+    # Reverse-prefix hits require the operations in original input order.
+    # Reverse individual operations before encoding, preserving I and D.
+    cmp DWORD PTR [rdi+120], REV_MODE
+    jne .Lordered
+    mov rcx, r8
+    lea rdx, [r13-1]
+.Lreverse_ops:
+    cmp rcx, rdx
+    jae .Lordered
+    mov al, [rcx]
+    mov bl, [rdx]
+    mov [rcx], bl
+    mov [rdx], al
+    inc rcx
+    dec rdx
+    jmp .Lreverse_ops
+.Lordered:
+.endif
     # The uncompressed operations already run forward in [r8, r13).
     # Run-length encoding uses at most two bytes per input operation.
     mov r12d, 10
@@ -456,4 +497,7 @@ asm_sw_trace_band:
 .size asm_sw_trace_band, .-asm_sw_trace_band
 .size asm_sw_trace, .-asm_sw_trace
 .purgem SW_ROW
+.ifdef STOCK_MM
+    .include "stock_block.inc"
+.endif
 .section .note.GNU-stack,"",@progbits

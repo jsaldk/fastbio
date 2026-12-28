@@ -2,6 +2,11 @@
 # local recurrence on reversed prefixes through the winning endpoint.
 # An equally scoring path can start later than a forward trace suggests.
 # Keep the already corrected profile columns, including asymmetric edges.
+#
+# Optional: pass --defsym STOCK_MM=1 to both search.s and trace.s.
+# Stock MMseqs2 20-ae60e wide hits walk a reverse, origin-anchored
+# sequence of blocks. Carry the forward score in the upper half of the
+# private mode field. On a miss, replay with the ordinary banded SW.
 replay_start:
     push rbp
     push rbx
@@ -10,12 +15,20 @@ replay_start:
     push r14
     push r15
     sub rsp,232
+.ifdef STOCK_MM
+    mov byte ptr [rsp+224],0
+.endif
     mov r12,rdi
     mov rbp,rsi
     mov r14,[rbp+16]
     mov r15,[rbp+32]
     imul r13,r14,21
     add r13,r15
+.ifdef STOCK_MM
+    # Reserve one query identity byte per reverse column. The target
+    # identity aliases the already reversed AA target. No extra DP map.
+    add r13,r14
+.endif
     mov rsi,r13
     call alloc
     mov rbx,rax
@@ -26,8 +39,8 @@ replay_start:
     mov [rsp],r14
     mov [rsp+8],r15
     mov [rsp+16],rbx
-    # Reverse traceback is discarded. Identity arrays have at least
-    # the prefix lengths, and the score pass needs no CIGAR.
+    # Ordinary replay discards its reverse CIGAR. The opt-in wide
+    # path sets up identity arrays and CIGAR storage below.
     mov qword ptr [rsp+104],0
     mov qword ptr [rsp+112],0
     mov r8,[r12+16]
@@ -55,9 +68,54 @@ replay_start:
     stosb
     dec rcx
     jnz .Lreverse_t
+.ifdef STOCK_MM
+    # Stock 20-ae60e switches from byte SW to wide scoring when its
+    # biased byte score saturates. Only this branch uses its reverse
+    # alignment for CIGAR selection. Preserve the byte path below.
+    mov rax,[rbp]
+    add rax,[r12+64]
+    cmp rax,255
+    jb .Lreverse_call
+    mov dword ptr [rsp+120],0x53544b32
+    mov eax,[rbp]
+    mov [rsp+124],eax
+    mov rax,[rsp+24]
+    mov [rsp+40],rax
+    mov [rsp+32],rdi
+    mov rsi,[r12+32]
+    add rsi,r14
+    mov rcx,r14
+.Lreverse_aa:
+    dec rsi
+    mov al,[rsi]
+    stosb
+    dec rcx
+    jnz .Lreverse_aa
+    # Reuse the caller's CIGAR only after a wide hit is selected.
+    # Its capacity and the worker scratch both cover these prefixes.
+    mov rax,[r12+104]
+    mov [rsp+104],rax
+    mov rax,[r12+112]
+    mov [rsp+112],rax
+.Lreverse_call:
+.endif
     mov rdi,rsp
     lea rsi,[rsp+128]
     call asm_sw_trace
+.ifdef STOCK_MM
+    cmp eax,-11
+    jne .Lreverse_status
+    cmp dword ptr [rsp+120],0x53544b32
+    jne failure
+    # The wide trace call cleared the shared CIGAR. Force the cropped
+    # forward pass even when its endpoints will stay unchanged.
+    mov byte ptr [rsp+224],1
+    mov qword ptr [rsp+120],0
+    mov qword ptr [rsp+104],0
+    mov qword ptr [rsp+112],0
+    jmp .Lreverse_call
+.Lreverse_status:
+.endif
     test eax,eax
     jnz failure
     mov rax,[rsp+128]
@@ -65,6 +123,28 @@ replay_start:
     jne failure
     sub r14,[rsp+128+16]
     sub r15,[rsp+128+32]
+.ifdef STOCK_MM
+    cmp dword ptr [rsp+120],0x53544b32
+    jne .Lnormal_start
+    # The first maximum in the forward pass makes both ends fixed.
+    # The reverse optimum must reach the first residue on both axes.
+    cmp qword ptr [rsp+128+8],1
+    jne failure
+    cmp qword ptr [rsp+128+24],1
+    jne failure
+    lea rax,[r14+1]
+    mov [rbp+8],rax
+    lea rax,[r15+1]
+    mov [rbp+24],rax
+    # Copy length, nident, mismatch, gaps, CIGAR bytes and gap residues.
+    # trace.s emits reverse-mode operations in original input order.
+    lea rsi,[rsp+128+40]
+    lea rdi,[rbp+40]
+    mov ecx,6
+    rep movsq
+    jmp .Lreplayed
+.Lnormal_start:
+.endif
     # The reference starts with a half-width of |spanQ-spanT|+1
     # and doubles until the optimal score is reached.
     mov rax,[rsp+128+16]
@@ -74,6 +154,10 @@ replay_start:
     cmovns rax,rdx
     inc rax
     mov [rsp+216],rax
+.ifdef STOCK_MM
+    cmp byte ptr [rsp+224],0
+    jne .Lcrop
+.endif
     lea rax,[r14+1]
     cmp rax,[rbp+8]
     jne .Lcrop
