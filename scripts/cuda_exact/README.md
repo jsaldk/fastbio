@@ -98,6 +98,19 @@ Each WMMA specialization must contain MMA and lower to HMMA. The checker
 rejects misplaced or missing directives and unrelated SASS changes within
 a level. The ptxas level applies to the whole module.
 
+Start with a small real FASTA, for example four sequences of at most 180
+residues each. Keep the packed count including special tokens at or below
+768. Check `tokens` and `bucket` in the logs. Both encoders start a timed
+Lt search at bucket 1024, which can pick different incumbents across
+processes. Test larger inputs separately and retain any rejections.
+
+Use the native SM spelling, including `sm_90a` where appropriate. Each
+build targets one cubin and checks its retained PTX target. Each batch
+must issue one WMMA attention launch per encoder layer, counted on the
+host during graph capture or eager dispatch. A graph receipt requires
+successful replay. The eager reference is counted separately. The node
+exclusion argument can add another exclusion to the built-in policy.
+
 Use a new private directory per run. It retains 16 fresh process outputs
 and full pre-trimming token and pooled bytes. Each level runs forward then
 backward with the Lt selector disabled. `comparison.json` compares every

@@ -842,6 +842,9 @@ struct Esm2BucketPlan {
     Esm2GemmPlan fc1;
     Esm2GemmPlan fc2;
     cudaGraphExec_t graph_exec = nullptr;
+#if defined(FASTBIO_EXACT_TUNE) && defined(FASTBIO_MMA_EXPERIMENT)
+    mutable fb_probe::Dispatch dispatch;
+#endif
 
     void destroy() {
         qkv.destroy();
@@ -914,6 +917,9 @@ struct Esm2CudaEngine {
 
 template <typename T>
 static cublasStatus_t record_esm2_body(Esm2CudaEngine *eng, const Esm2BucketPlan &bp, cudaStream_t stream) {
+#if defined(FASTBIO_EXACT_TUNE) && defined(FASTBIO_MMA_EXPERIMENT)
+    bp.dispatch.issued = 0;
+#endif
     const int T_b = bp.T_bucket;
     const int D = eng->d_model;
     const int H = eng->num_heads;
@@ -951,6 +957,9 @@ static cublasStatus_t record_esm2_body(Esm2CudaEngine *eng, const Esm2BucketPlan
                 eng->d_meta, eng->d_cu_seqlens, eng->d_q_tile_seq, eng->d_q_tile_pos,
                 (const T *)eng->d_qkv, (T *)eng->d_attn_out, H
             );
+#if defined(FASTBIO_EXACT_TUNE) && defined(FASTBIO_MMA_EXPERIMENT)
+            ++bp.dispatch.issued;
+#endif
         }
 
         s = bp.o_proj.run(eng->lt, lw.d_o_w, eng->d_attn_out, eng->d_delta, eng->d_cublas_ws, stream);
@@ -1312,6 +1321,9 @@ static int ensure_esm2_bucket(Esm2CudaEngine *eng, Esm2BucketPlan &bp) {
             else rs = record_esm2_body<float>(eng, bp, eng->stream);
 
             if (cudaStreamEndCapture(eng->stream, &graph) == cudaSuccess && rs == CUBLAS_STATUS_SUCCESS && graph) {
+#if defined(FASTBIO_EXACT_TUNE) && defined(FASTBIO_MMA_EXPERIMENT)
+                bp.dispatch.captured = bp.dispatch.issued;
+#endif
                 if (cudaGraphInstantiate(&bp.graph_exec, graph, nullptr, nullptr, 0) != cudaSuccess) {
                     bp.graph_exec = nullptr;
                 }
@@ -1463,6 +1475,10 @@ int esm2_cuda_encode_varlen(
              &chosen->fc1.probe, &chosen->fc2.probe}, audit,
             [&]() { return probe_body(eng, *chosen); }, eng->stream,
             eng->d_final_f32, size_t(total_tokens) * eng->d_model)) return -73;
+#ifdef FASTBIO_MMA_EXPERIMENT
+    if (chosen->dispatch.issued != eng->num_layers) return -76;
+    chosen->dispatch.issued = 0;
+#endif
     if (!verification.begin(eng->stream)) return -75;
 #endif
 
@@ -1479,6 +1495,10 @@ int esm2_cuda_encode_varlen(
 #ifdef FASTBIO_EXACT_TUNE
     if (!verification.check(eng->stream, chosen->graph_exec != nullptr, audit,
             eng->d_final_f32, size_t(total_tokens) * eng->d_model)) return -74;
+#ifdef FASTBIO_MMA_EXPERIMENT
+    if (!chosen->dispatch.report(chosen->graph_exec != nullptr, eng->num_layers,
+                                 eng->head_dim, total_tokens, chosen->T_bucket)) return -76;
+#endif
 #endif
 
     ESM2_CUDA_RET_INT(cudaMemcpyAsync(per_tok_out, eng->d_final_f32, (size_t)total_tokens * eng->d_model * sizeof(float), cudaMemcpyDeviceToHost, eng->stream));

@@ -19,12 +19,26 @@ TARGETS = {"catapro": ("catapro_cuda.cu", "k_t5_flash_attn_wmma", 4),
 PRAGMA = re.compile(r'\.pragma\s+"mma_throughput"\s*;')
 
 
-def verify_ptx(ptx, target, count, arm):
+def allowed_node(excluded, host, env):
+    names = " ".join((host, env.get("SLURM_CLUSTER_NAME", ""), env.get("SLURM_PARTITION", "")))
+    return eligible("puma", names, env) and eligible(excluded, names, env)
+
+
+def native_code(arch):
+    match = re.fullmatch(r"sm_([1-9]\d{1,2})(a?)", arch)
+    if not match or int(match[1]) < 80:
+        raise ValueError("use one native SM80+ target, e.g. sm_90 or sm_90a")
+    return f"-gencode=arch=compute_{arch[3:]},code={arch}"
+
+
+def verify_ptx(ptx, target, count, arm, arch):
     """Match complete entry bodies, including nested scopes and vector operands."""
     ptx = re.sub(r"//[^\n]*|/\*.*?\*/", "", ptx, flags=re.S)
     version = re.search(r"\.version\s+(\d+)\.(\d+)", ptx)
     if not version or tuple(map(int, version.groups())) < (9, 3):
         raise ValueError("PTX 9.3 or later required")
+    if re.findall(r"(?m)^\s*\.target\s+(\w+)", ptx) != [arch]:
+        raise ValueError(f"expected a single retained PTX target {arch}")
     entries = {}
     expected = ("cutlass_" if arm & 1 else "") + target
     for match in re.finditer(r"\.entry\s+([\w$]+)[^{;]*\{", ptx):
@@ -87,7 +101,7 @@ def build(args, compiler, root, level, arm):
     if arm & 2:
         flags.append("-DFASTBIO_MMA_PRAGMA")
     cmd = [compiler, "-O3", "-std=c++17", "-shared", "-Xcompiler", "-fPIC",
-           "-arch=" + args.arch, f"-Xptxas=-O{level},-v", "--keep", "--keep-dir", str(root),
+           native_code(args.arch), f"-Xptxas=-O{level},-v", "--keep", "--keep-dir", str(root),
            "-DFASTBIO_EXACT_TUNE", *flags, "-I", str(Path(__file__).resolve().parent),
            "-I", str(args.tune_dir.resolve()), str(src), "-lcublasLt", "-lcudart",
            "-o", str(library)]
@@ -95,7 +109,7 @@ def build(args, compiler, root, level, arm):
     with (root / "build.log").open("x") as log:
         subprocess.run(cmd, check=True, stdout=log, stderr=subprocess.STDOUT)
     (ptx,) = root.glob("*.ptx")
-    entries = verify_ptx(ptx.read_text(), target, count, arm)
+    entries = verify_ptx(ptx.read_text(), target, count, arm, args.arch)
 
     def dump(option):
         data = subprocess.check_output(["cuobjdump", "--dump-" + option, library], text=True)
@@ -118,7 +132,17 @@ def receipt(log, args, identity):
     if (len(plans) != len(extra) or len(plans) < 4 or len(plans) % 4 or len(plans) != len(natural) or
             any(not p.endswith(f"fixed={int(args.fixed_first)}") for p in plans)):
         raise ValueError("missing Lt incumbent diagnostics")
-    return dict(rows, plans=list(zip(plans, extra)), natural=natural)
+    dispatch = re.findall(r"^fastbio_mma launches=(\d+) layers=(\d+) width=(\d+) "
+                          r"tokens=(\d+) bucket=(\d+) graph=(\d)$", log, re.M)
+    if len(dispatch) != len(rows["checked"]):
+        raise ValueError("missing or duplicate WMMA dispatch receipt")
+    widths = (64, 128) if args.tool == "catapro" else (64,)
+    for data in dispatch:
+        launches, layers, width, tokens, bucket, graph = map(int, data)
+        if (not launches or launches != layers or width not in widths or
+                not 0 < tokens <= bucket or graph != int(not args.no_graphs)):
+            raise ValueError("WMMA dispatch does not match the requested encoder")
+    return dict(rows, plans=list(zip(plans, extra)), natural=natural, dispatch=dispatch)
 
 
 def run(args, root, identity, index):
@@ -147,7 +171,7 @@ def run(args, root, identity, index):
 
 
 def compare_rows(anchor, row):
-    mismatches = {key: True for key in ("device", "checked", "plans") if anchor[key] != row[key]}
+    mismatches = {key: True for key in ("device", "checked", "plans", "dispatch") if anchor[key] != row[key]}
     for key in ("raw", "output"):
         diff = difference(Path(anchor[key]), Path(row[key]))
         if diff is not None:
@@ -166,8 +190,9 @@ def main():
     parser.add_argument("--fixed-first", action="store_true", help="diagnostic only")
     parser.add_argument("--exclude-node", required=True)
     args = parser.parse_args()
-    if not eligible(args.exclude_node, socket.gethostname(), os.environ):
+    if not allowed_node(args.exclude_node, socket.gethostname(), os.environ):
         parser.error("excluded host or partition")
+    native_code(args.arch)
     if any(os.getenv(k) for k in ("NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS",
                                   "CUDA_FORCE_PTX_JIT", "CUDA_FORCE_JIT")):
         parser.error("remove injected compiler flags and forced JIT settings")

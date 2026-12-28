@@ -885,6 +885,9 @@ struct BucketPlan {
     GemmPlan wi;
     GemmPlan wo;
     cudaGraphExec_t graph_exec = nullptr;
+#if defined(FASTBIO_EXACT_TUNE) && defined(FASTBIO_MMA_EXPERIMENT)
+    mutable fb_probe::Dispatch dispatch;
+#endif
 
     void destroy() {
         qkv.destroy();
@@ -957,6 +960,9 @@ struct CataproT5CudaEngine {
 
 template <typename T>
 static cublasStatus_t record_t5_body(CataproT5CudaEngine *eng, const BucketPlan &bp, cudaStream_t stream) {
+#if defined(FASTBIO_EXACT_TUNE) && defined(FASTBIO_MMA_EXPERIMENT)
+    bp.dispatch.issued = 0;
+#endif
     const int T_b = bp.T_bucket;
     const int D = eng->d_model;
     const int H = eng->num_heads;
@@ -1005,6 +1011,9 @@ static cublasStatus_t record_t5_body(CataproT5CudaEngine *eng, const BucketPlan 
                     (const T *)eng->d_qkv, eng->d_rel_bias, (T *)eng->d_attn_out, H
                 );
             }
+#if defined(FASTBIO_EXACT_TUNE) && defined(FASTBIO_MMA_EXPERIMENT)
+            ++bp.dispatch.issued;
+#endif
         }
 
         /* 4. O projection */
@@ -1386,6 +1395,9 @@ static int ensure_bucket_initialized(CataproT5CudaEngine *eng, BucketPlan &bp) {
             else rs = record_t5_body<float>(eng, bp, eng->stream);
 
             if (cudaStreamEndCapture(eng->stream, &graph) == cudaSuccess && rs == CUBLAS_STATUS_SUCCESS && graph) {
+#if defined(FASTBIO_EXACT_TUNE) && defined(FASTBIO_MMA_EXPERIMENT)
+                bp.dispatch.captured = bp.dispatch.issued;
+#endif
                 if (cudaGraphInstantiate(&bp.graph_exec, graph, nullptr, nullptr, 0) != cudaSuccess) {
                     bp.graph_exec = nullptr;
                 }
@@ -1523,6 +1535,10 @@ int catapro_t5_cuda_encode_varlen(
             [&]() { return probe_body(eng, *chosen); }, eng->stream,
             eng->d_final_f32, size_t(total_tokens) * eng->d_model,
             eng->d_mean_out, size_t(n_seqs) * eng->d_model)) return -73;
+#ifdef FASTBIO_MMA_EXPERIMENT
+    if (chosen->dispatch.issued != eng->num_layers) return -76;
+    chosen->dispatch.issued = 0;
+#endif
     if (!verification.begin(eng->stream)) return -75;
 #endif
 
@@ -1540,6 +1556,10 @@ int catapro_t5_cuda_encode_varlen(
     if (!verification.check(eng->stream, chosen->graph_exec != nullptr, audit,
             eng->d_final_f32, size_t(total_tokens) * eng->d_model,
             eng->d_mean_out, size_t(n_seqs) * eng->d_model)) return -74;
+#ifdef FASTBIO_MMA_EXPERIMENT
+    if (!chosen->dispatch.report(chosen->graph_exec != nullptr, eng->num_layers,
+                                 eng->d_kv, total_tokens, chosen->T_bucket)) return -76;
+#endif
 #endif
 
     if (mean_out) {

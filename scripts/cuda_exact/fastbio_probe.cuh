@@ -90,6 +90,24 @@ struct Plan {
     }
 };
 
+#ifdef FASTBIO_MMA_EXPERIMENT
+// Host-side accounting next to the actual WMMA launches. Keep the captured
+// count separate from the eager reference, which runs before every replay.
+struct Dispatch {
+    int issued = 0;
+    int captured = 0;
+
+    bool report(bool graph, int layers, int width, int tokens, int bucket) const {
+        const int launches = graph ? captured : issued;
+        if (layers <= 0 || launches != layers) return false;
+        std::fprintf(stderr,
+                     "fastbio_mma launches=%d layers=%d width=%d tokens=%d bucket=%d graph=%d\n",
+                     launches, layers, width, tokens, bucket, int(graph));
+        return true;
+    }
+};
+#endif
+
 // Check the complete encoder against the immutable incumbent plans. Compare
 // raw FP32 bytes before any token trimming, output conversion or file writing.
 struct Audit {
