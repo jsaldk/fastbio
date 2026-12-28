@@ -474,7 +474,6 @@ align_worker:
     mov r8, [rip+db_residues]
     lea r9, [rbp+EVTXT]
     call asm_hit_stats
-.endif
     mov rdx, 0x8000000000000000
     cmp rax, rdx
     je failure
@@ -517,6 +516,7 @@ align_worker:
     mov r8, [rip+db_residues]
 .endif
     call asm_hit_stats
+.endif
     mov rdx, 0x8000000000000000
     cmp rax, rdx
     je failure
