@@ -41,3 +41,24 @@ oracles: | $(OUT)
 
 check: audit oracles
 	python3 -B $(HERE)/verify.py $(OUT)
+
+# Force boundary conditions in isolation. Keep the #78 binaries as controls.
+.PHONY: window-check windows
+windows: all
+	@set -e; for kind in aa ss; do \
+	  opt=""; exe=mmseqs-ungapped; \
+	  if [ "$$kind" = ss ]; then opt="--defsym THREE_DI=1"; exe=foldseek-ungapped; fi; \
+	  for mode in tiny normal; do \
+	    dir="$(OUT)/$$mode"; mkdir -p "$$dir"; \
+	    sizes=""; if [ "$$mode" = tiny ]; then sizes="--defsym READ_SIZE=37 --defsym WINDOW=1024 --defsym BATCH=3"; fi; \
+	    $(AS) --fatal-warnings --64 -I $(HERE) --defsym STREAM=1 $$sizes $$opt -o "$$dir/$$kind.o" $(HERE)/search.s; \
+	    $(LD) -static -z noexecstack -o "$$dir/$$exe" "$$dir/$$kind.o" $(OUT)/score.o; \
+	  done; \
+	done
+
+window-check: windows
+	@set -e; for mode in tiny normal; do \
+	  ln -sfn ../mmseqs-ungapped $(OUT)/$$mode/ref-aa; \
+	  ln -sfn ../foldseek-ungapped $(OUT)/$$mode/ref-ss; \
+	  python3 -B $(HERE)/verify.py $(OUT)/$$mode; \
+	done

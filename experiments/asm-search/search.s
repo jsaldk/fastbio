@@ -5,7 +5,9 @@
 .extern fs_asm_score
 .equ NWORK, 256
 .equ STACK, 16384
+.ifndef BATCH
 .equ BATCH, 32
+.endif
 .equ DB_ROWS, 0
 .equ DB_N, 8
 .equ DB_MAX, 16
@@ -27,8 +29,8 @@ scale3: .float 0.15
 
 .section .bss
 .balign 64
-qdb: .skip 24
-tdb: .skip 24
+qdb: .skip 96
+tdb: .skip 96
 nthreads: .skip 8
 limit: .skip 8
 floor_score: .skip 8
@@ -54,7 +56,11 @@ digits: .skip 32
 
 .section .text
 _start:
+.ifdef DUAL
+    cmp qword ptr [rsp], 9
+.else
     cmp qword ptr [rsp], 7
+.endif
     jne syntax
     mov eax, 1
     cpuid
@@ -91,6 +97,9 @@ _start:
     cmp eax, 1
     ja syntax
     mov [rip+correction], rax
+.ifdef STREAM
+    jmp stream_start
+.else
     mov rdi, [rsp+16]
     lea rsi, [rip+qdb]
     call read_fasta
@@ -134,6 +143,8 @@ _start:
     cmp rax, rcx
     cmova rax, rcx
     mov [rip+batch_len], rax
+.endif
+score_window:
     # Enough target partitions to fill one host even for a single query.
     mov rcx, rax
     mov rax, [rip+nthreads]
@@ -208,6 +219,9 @@ _start:
     inc r12
     jmp .Ljoin
 .Ljoined:
+.ifdef STREAM
+    ret
+.else
     xor r12d, r12d
 .Lemit:
     mov rdi, r12
@@ -217,6 +231,8 @@ _start:
     jb .Lemit
     add [rip+first_q], r12
     jmp .Lbatch
+
+.endif
 
 # Decimal argument in [0, 2^31-1]. No signs or suffixes.
 number:
@@ -250,6 +266,9 @@ alloc:
     js failure
     ret
 
+.ifdef STREAM
+.include "window.inc"
+.else
 # Private mapping: the source is never altered. Compact residues in place.
 # DB descriptor = array of (sequence pointer, length), count, longest length.
 read_fasta:
@@ -394,6 +413,7 @@ read_fasta:
 .Ldone_record:
     ret
 
+.endif
 # rdi = workspace, rsi = query symbols, rdx = query length.
 # The correction row is reused as DP scratch after profile construction.
 profile:
@@ -549,7 +569,12 @@ worker:
     imul rbp, [rip+tdb+DB_N]
     add rbp, [rip+scores]
     add rax, [rip+first_q]
-    mov [rsp], rax
+    mov rcx, rax
+.ifdef STREAM
+    add rcx, [rip+query_start]
+    sub rcx, [rip+target_start]
+.endif
+    mov [rsp], rcx
     shl rax, 4
     add rax, [rip+qdb+DB_ROWS]
     mov r13, [rax+8]
@@ -595,6 +620,9 @@ worker:
     pop rbp
     ret
 
+.ifdef STREAM
+.include "select.inc"
+.else
 # Two stable counting passes over one row. Score desc, then target key asc.
 # Output zero-based query key, target key, score and diagonal as TSV.
 emit:
@@ -696,6 +724,8 @@ emit:
     pop rbx
     pop rbp
     ret
+
+.endif
 
 decimal:
     lea rsi, [rip+digits+32]

@@ -1,0 +1,377 @@
+# Two independent read cursors and one complete-record buffer per file.
+# Raw bytes may split anywhere, even between CR and LF or inside the ID.
+.ifndef WINDOW
+.equ WINDOW, 4194304
+.endif
+.ifndef READ_SIZE
+.equ READ_SIZE, 131072
+.endif
+.if WINDOW < 1024
+.error "WINDOW must be at least 1 KiB"
+.endif
+.if READ_SIZE < 1
+.error "READ_SIZE must be positive"
+.endif
+.equ ROWS, WINDOW/32+32
+.equ FD,24
+.equ BUF,32
+.equ CUR,40
+.equ END_POS,48
+.equ BASE,56
+.equ CAP,64
+.equ NROWS,72
+.equ LETTER_MAP,80
+.equ DONE,88
+
+.section .bss
+query_start: .skip 8
+target_start: .skip 8
+scratch_len: .skip 8
+counts: .skip BATCH*8
+winners: .skip 8
+merge_buf: .skip 8
+.section .rodata
+.balign 32
+subA: .fill 32,1,65
+topZ: .fill 32,1,25
+low15: .fill 32,1,15
+.section .text
+
+stream_start:
+    mov rdi, [rsp+16]
+    lea rbp, [rip+qdb]
+    mov esi, BATCH
+    call open_stream
+    mov rdi, [rsp+24]
+    cmp word ptr [rdi], 61
+    jne .Lwindow_cross
+    mov qword ptr [rip+self_mode], 1
+    mov rdi, [rsp+16]
+.Lwindow_cross:
+    lea rbp, [rip+tdb]
+    mov esi, ROWS
+    call open_stream
+.ifndef THREE_DI
+    lea rax, [rip+masked_letters]
+    mov [rbp+LETTER_MAP], rax
+.endif
+.ifdef GAPPED
+    call align_setup
+.endif
+    mov esi, BATCH*ROWS
+    call alloc
+    mov [rip+scores], rax
+    # Hold a single window's top K, the running K per query, and a merge.
+    mov rsi, [rip+limit]
+    imul rsi, rsi, 8*(BATCH+2)
+    add rsi, 64
+    call alloc
+    mov [rip+winners], rax
+    imul rdx, [rip+limit], 8*BATCH
+    add rax, rdx
+    mov [rip+ranking], rax
+    mov rdx, [rip+limit]
+    lea rax, [rax+rdx*8]
+    mov [rip+merge_buf], rax
+.Lwindow_queries:
+    lea rbp, [rip+qdb]
+    call read_window
+    test rax, rax
+    jnz .Lwindow_ready
+    cmp qword ptr [rip+query_start], 0
+    jz failure
+    jmp success
+.Lwindow_ready:
+    mov [rip+batch_len], rax
+    lea rdi, [rip+counts]
+    mov ecx, BATCH
+    xor eax, eax
+    rep stosq
+    imul rsi, [rip+qdb+DB_MAX], 23
+    add rsi, 64
+    and rsi, -64
+    mov [rip+stride], rsi
+    imul rsi, [rip+nthreads]
+    cmp rsi, [rip+scratch_len]
+    jbe .Lwindow_reuse
+    mov rbx, rsi
+    mov rsi, [rip+scratch_len]
+    test rsi, rsi
+    jz .Lwindow_fresh
+    mov rdi, [rip+scratch]
+    mov eax, 11
+    syscall
+    test rax, rax
+    jnz failure
+.Lwindow_fresh:
+    mov rsi, rbx
+    call alloc
+    mov [rip+scratch], rax
+    mov [rip+scratch_len], rbx
+.Lwindow_reuse:
+.ifdef GAPPED
+    call align_queries
+.endif
+    mov qword ptr [rip+target_start], 0
+    lea rbp, [rip+tdb]
+    call rewind_stream
+.Lwindow_targets:
+    lea rbp, [rip+tdb]
+    call read_window
+    test rax, rax
+    jz .Lwindow_print
+    add rax, [rip+target_start]
+    cmp rax, 0x7fffffff
+    ja failure
+    cmp qword ptr [rip+limit], 0
+    jz .Lwindow_next
+    sub rsp, 8
+    call score_window
+    add rsp, 8
+    xor r12d, r12d
+.Lwindow_reduce:
+    mov rdi, r12
+    call reduce
+    inc r12
+    cmp r12, [rip+batch_len]
+    jb .Lwindow_reduce
+.Lwindow_next:
+    mov rax, [rip+tdb+DB_N]
+    add [rip+target_start], rax
+    jmp .Lwindow_targets
+.Lwindow_print:
+    cmp qword ptr [rip+target_start], 0
+    jz failure
+.ifdef GAPPED
+    call align_output
+.else
+    xor r12d, r12d
+.Lwindow_emit:
+    mov rdi, r12
+    call emit
+    inc r12
+    cmp r12, [rip+batch_len]
+    jb .Lwindow_emit
+.endif
+    mov rax, [rip+batch_len]
+    add [rip+query_start], rax
+    jmp .Lwindow_queries
+
+# rbp points to the descriptor. rdi is a path, rsi the record bound.
+open_stream:
+    mov [rbp+NROWS], rsi
+    lea rax, [rip+letters]
+    mov [rbp+LETTER_MAP], rax
+    xor esi, esi
+    xor edx, edx
+    mov eax, 2
+    syscall
+    test rax, rax
+    js failure
+    mov [rbp+FD], rax
+    mov rsi, [rbp+NROWS]
+    shl rsi, 4
+    call alloc
+    mov [rbp+DB_ROWS], rax
+    mov esi, READ_SIZE
+    call alloc
+    mov [rbp+BUF], rax
+    mov esi, WINDOW
+    call alloc
+    mov [rbp+BASE], rax
+    mov qword ptr [rbp+CAP], WINDOW
+    ret
+
+rewind_stream:
+    mov rdi, [rbp+FD]
+    xor esi, esi
+    xor edx, edx
+    mov eax, 8
+    syscall
+    test rax, rax
+    jne failure
+    mov [rbp+CUR], rax
+    mov [rbp+END_POS], rax
+    mov [rbp+DONE], rax
+    ret
+
+# r8 state 0 in sequence, 1 beginning of line, 2 header, 3 first ID byte.
+# Pointers are stored as offsets until a record crossing the window has grown.
+read_window:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    xor ebx, ebx
+    xor r14d, r14d
+    mov [rbp+DB_MAX], rbx
+    mov r8d, 1
+    mov r9, [rbp+LETTER_MAP]
+    mov r12, [rbp+CUR]
+    mov r13, [rbp+END_POS]
+    mov r15, [rbp+BASE]
+    cmp qword ptr [rbp+DONE], 0
+    jne .Lwindow_end
+    vbroadcasti128 ymm4, xmmword ptr [rip+letters+65]
+    vbroadcasti128 ymm5, xmmword ptr [rip+letters+81]
+.Lnext_byte:
+    cmp r12, r13
+    jb .Lbyte_ready
+    mov rdi, [rbp+FD]
+    mov rsi, [rbp+BUF]
+    mov edx, READ_SIZE
+    xor eax, eax
+    syscall
+    cmp rax, -4
+    je .Lnext_byte
+    test rax, rax
+    js failure
+    jz .Lwindow_eof
+    mov r12, rsi
+    lea r13, [rsi+rax]
+.Lbyte_ready:
+    cmp r8d, 2
+    jae .Lwindow_header
+    test rbx, rbx
+    jz .Lscalar
+    lea rax, [r12+32]
+    cmp rax, r13
+    ja .Lscalar
+    lea rax, [r14+32]
+    cmp rax, [rbp+CAP]
+    ja .Lscalar
+    vmovdqu ymm0, [r12]
+    vpsubb ymm0, ymm0, [rip+subA]
+    vpsubusb ymm1, ymm0, [rip+topZ]
+    vptest ymm1, ymm1
+    jnz .Lscalar
+    vpcmpgtb ymm1, ymm0, [rip+low15]
+    vpshufb ymm2, ymm4, ymm0
+    vpshufb ymm3, ymm5, ymm0
+    vpblendvb ymm2, ymm2, ymm3, ymm1
+    vmovdqu [r15+r14], ymm2
+    add r12, 32
+    add r14, 32
+    xor r8d, r8d
+    jmp .Lnext_byte
+.Lwindow_header:
+    movzx eax, byte ptr [r12]
+    inc r12
+    cmp r8d, 3
+    jne .Lid_ok
+    cmp al, 32
+    jbe failure
+    mov r8d, 2
+.Lid_ok:
+    test al, al
+    jz failure
+    cmp al, 13
+    je .Lstart_of_line
+    cmp al, 10
+    jne .Lnext_byte
+.Lstart_of_line:
+    mov r8d, 1
+    jmp .Lnext_byte
+.Lscalar:
+    movzx eax, byte ptr [r12]
+    inc r12
+    cmp al, 13
+    je .Lstart_of_line
+    cmp al, 10
+    je .Lstart_of_line
+    cmp al, '>'
+    je .Lwindow_new
+    test rbx, rbx
+    jz failure
+    xor r8d, r8d
+    cmp al, ' '
+    je .Lnext_byte
+    cmp al, 9
+    je .Lnext_byte
+    cmp r14, [rbp+CAP]
+    jb .Lappend
+    # mremap only when the last record straddles the decoded limit.
+    mov rdi, r15
+    mov rsi, [rbp+CAP]
+    lea rdx, [rsi+rsi]
+    mov r10d, 1
+    mov eax, 25
+    syscall
+    test rax, rax
+    js failure
+    mov r15, rax
+    mov [rbp+BASE], rax
+    mov [rbp+CAP], rdx
+    movzx eax, byte ptr [r12-1]
+.Lappend:
+    movzx eax, byte ptr [r9+rax]
+    cmp eax, 21
+    jae failure
+    mov [r15+r14], al
+    inc r14
+    jmp .Lnext_byte
+.Lwindow_new:
+    cmp r8d, 1
+    jne failure
+    test rbx, rbx
+    jz .Lwindow_mark
+    call .Lmeasure
+    cmp rbx, [rbp+NROWS]
+    jae .Lwindow_pause
+    cmp r14, WINDOW
+    jae .Lwindow_pause
+.Lwindow_mark:
+    mov rax, rbx
+    shl rax, 4
+    add rax, [rbp+DB_ROWS]
+    mov [rax], r14
+    inc rbx
+    mov r8d, 3
+    jmp .Lnext_byte
+.Lwindow_pause:
+    dec r12
+    jmp .Lwindow_end
+.Lwindow_eof:
+    mov qword ptr [rbp+DONE], 1
+    cmp r8d, 2
+    jae failure
+    test rbx, rbx
+    jz .Lwindow_end
+    call .Lmeasure
+.Lwindow_end:
+    vzeroupper
+    mov [rbp+CUR], r12
+    mov [rbp+END_POS], r13
+    mov [rbp+DB_N], rbx
+    mov rdi, [rbp+DB_ROWS]
+    mov rcx, rbx
+    jrcxz .Lfixed
+.Lfix:
+    add [rdi], r15
+    add rdi, 16
+    dec rcx
+    jnz .Lfix
+.Lfixed:
+    mov rax, rbx
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.Lmeasure:
+    mov rdx, rbx
+    shl rdx, 4
+    add rdx, [rbp+DB_ROWS]
+    mov rax, r14
+    sub rax, [rdx-16]
+    jz failure
+    cmp rax, 0x7fffffff
+    ja failure
+    mov [rdx-8], rax
+    cmp rax, [rbp+DB_MAX]
+    jbe .Lmeasured
+    mov [rbp+DB_MAX], rax
+.Lmeasured:
+    ret
