@@ -4,6 +4,8 @@
 Run python3 -B check_many.py from experiments/asm-search. Pass fastscore.s
 as an optional positional argument to test that fallback instead of the
 original ungapped.S. --bench reports kernel-only paired synthetic timings.
+Test the 384-cell carry blocks against a selected fused scorer with
+python3 -B check_many.py --long --knob 4 --bench fastscore.s
 """
 import argparse
 import ctypes as c
@@ -100,19 +102,23 @@ end_control:
 """
 
 
-def build(tmp, scorer):
+def build(tmp, scorer, long_mode, knob):
     control = tmp/"control.s"
     control.write_text(CONTROL)
     objects = []
-    for i, src in enumerate((HERE/"many.s", scorer, control)):
+    sources = [HERE/"many.s", scorer, control]
+    if long_mode:
+        sources.append(HERE/"longmany.s")
+    for i, src in enumerate(sources):
         obj = tmp/f"part{i}.o"
-        sp.run(["as", "--64", "--fatal-warnings", src, "-o", obj], check=True)
+        options = ["--defsym", f"KNOB={knob}"] if src == scorer else []
+        sp.run(["as", "--64", "--fatal-warnings", *options, src, "-o", obj], check=True)
         objects.append(obj)
     lib = tmp/"scores.so"
     sp.run(["ld", "-shared", "-Bsymbolic", "-z", "noexecstack", *objects,
             "-o", lib], check=True)
     obj = c.CDLL(str(lib))
-    pair = obj.many_control, obj.fs_asm_many
+    pair = obj.many_control, (obj.fs_asm_long_many if long_mode else obj.fs_asm_many)
     for func in pair:
         func.argtypes = [PTR, SIZE, BYTE, PTR, SIZE, PTR]
         func.restype = c.c_int
@@ -145,7 +151,7 @@ def batch(profile, bias, targets, right):
     return args, (p, data, d, out)  # hold the mappings through all calls
 
 
-def cases():
+def cases(long_mode):
     rng = random.Random(261228)
 
     def random_bytes(limit, n):
@@ -183,9 +189,32 @@ def cases():
         yield p, 10, [t, t[::-1], t[1:], t[:-1], t]
 
 
-def check(pair):
+    if long_mode:
+        yield bytes(21*385), 20, []
+        for width in range(1, 13):
+            for delta in (-31, 0):
+                n = 768 + 32*width + delta
+                # Peaks exist only when two distinct target positions
+                # preserve a diagonal across the selected block boundary.
+                for boundary in (384, 768):
+                    p = bytearray(21*n)
+                    p[boundary-1] = 15
+                    p[n+boundary] = 21
+                    yield p, 10, [b"\0\x01", b"\x01\0", b"", b"\x01", b"\0\0\x01"]
+                p = random_bytes(31, 21*n)
+                yield p, 19, [random_bytes(21, k) for k in (3, 5, 33)]
+        n = 1153
+        t = bytes(i % 21 for i in range(n))
+        p = bytearray(21*n)
+        for i, symbol in enumerate(t):
+            p[symbol*n+i] = 10 + (i % 7 == 0)
+        yield p, 10, [t, t[:4], t[1:], b""]
+        yield b"\xff" * (21*n), 0, [t, t + b"\x15"]
+
+
+def check(pair, long_mode):
     total = 0
-    for p, bias, targets in cases():
+    for p, bias, targets in cases(long_mode):
         n = len(p)//21
         values = [scalar(p, n, bias, t) for t in targets]
         invalid = -1 in values
@@ -202,9 +231,12 @@ def check(pair):
     print("PASS", total, "guarded batch calls against scalar reference")
 
 
-def benchmark(pair):
+def benchmark(pair, long_mode):
     rng = random.Random(561)
-    for n in (63, 128, 159, 192, 255, 320, 321, 384, 473, 710):
+    sizes = [63, 128, 159, 192, 255, 320, 321, 384, 473, 710]
+    if long_mode:
+        sizes = [385, 416, 473, 512, 710, 768, 769, 1024, 1152, 1537, 2048, 4097]
+    for n in sizes:
         p = bytes(rng.choices(range(23), k=21*n))
         targets = [bytes(rng.choices(range(21), k=rng.randrange(32, 620)))
                    for _ in range(256)]
@@ -229,9 +261,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scorer", type=Path, default=STOCK, nargs="?")
     parser.add_argument("--bench", action="store_true")
+    parser.add_argument("--long", action="store_true", help="use fs_asm_long_many")
+    parser.add_argument("--knob", type=int, choices=range(5), default=0)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as work:
-        functions = build(Path(work), args.scorer)
-        check(functions)
+        functions = build(Path(work), args.scorer, args.long, args.knob)
+        check(functions, args.long)
         if args.bench:
-            benchmark(functions)
+            benchmark(functions, args.long)
