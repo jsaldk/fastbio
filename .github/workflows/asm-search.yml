@@ -23,10 +23,33 @@ jobs:
             /experiments/asm-search/
             /tools/mmseqs-fast/
             /tools/foldseek-fast/
+      - name: Check out an independent FastBio main for command and scorer references
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 262b2dca8e17850554d390925573c661264e8fc5
+          path: control
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /tools/mmseqs-fast/
+            /tools/foldseek-fast/
+      - name: Check out the frozen assembly baseline
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 77be07f4ef6ab4c4ae1708b1058f076e211e15e8
+          path: previous
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /experiments/asm-search/
       - name: Assemble, audit and check forced window boundaries
         run: make audit window-check
       - name: Test all five scoring routines under guard pages
         run: python3 -B check_fastscore.py
+      - name: Guard pages and paired target batch microbenchmarks
+        run: |
+          python3 -B check_many.py --long --knob 4 fastscore.s --bench
+          python3 -B check_fastscore512.py
       - name: Check gapped programs when present
         run: |
           if [ -f align.inc ]; then make align-check; fi
@@ -34,7 +57,7 @@ jobs:
         run: |
           set -eu
           here="$PWD"
-          root="$PWD/../.."
+          root="$GITHUB_WORKSPACE/control"
           cd "$root/tools/mmseqs-fast"
           for src in csrc/*.c; do
             flags=""
@@ -53,5 +76,120 @@ jobs:
           cd "$here"
           rustc --edition 2021 -O -C panic=abort --cfg fold --extern foldseek_fast=build/fs/release/libfoldseek_fast.rlib -L dependency=build/fs/release/deps oracle.rs -o build/ref-ss
           python3 -B verify.py build
-      - name: Twenty paired trials per alphabet on deterministic synthetic inputs
-        run: python3 -B ci20.py
+          export CARGO_PKG_VERSION=0.3.0
+          rustc --edition 2021 -O -C panic=abort --extern mmseqs_fast=build/libmmseqs_fast.rlib -L build -l static=score "$root/tools/mmseqs-fast/src/main.rs" -o build/mmseqs-fast
+          rustc --edition 2021 -O -C panic=abort --extern foldseek_fast=build/fs/release/libfoldseek_fast.rlib -L dependency=build/fs/release/deps "$root/tools/foldseek-fast/src/main.rs" -o build/foldseek-fast
+      - name: Compare ordered alignment bytes against both easy-search commands
+        run: |
+          make align OUT="$PWD/build/tiny-align" ALIGN_FLAGS='--defsym WINDOW=1024 --defsym READ_SIZE=37 --defsym BATCH=3 --defsym REUSE_LIMIT=8192'
+          python3 -B check_align.py build
+          make -C "$GITHUB_WORKSPACE/previous/experiments/asm-search" align OUT="$PWD/build/baseline"
+          python3 -B check_buffers.py build
+      - name: Fetch pinned upstream GitHub examples and CPU reference releases
+        if: success()
+        run: |
+          set -eu
+          mkdir -p build/stock
+          cd build/stock
+          curl --retry 5 -fsSL 'https://github.com/soedinglab/MMseqs2/releases/download/20-ae60e/mmseqs-linux-avx2.tar.gz' -o mmseqs-linux-avx2.tar.gz
+          echo '170e3e73e73449c43619ef9ee3de1401bc653df9ec3fe1761d00ee042846cc9d  mmseqs-linux-avx2.tar.gz' | sha256sum -c -
+          tar xzf mmseqs-linux-avx2.tar.gz 'mmseqs/bin/mmseqs'
+          curl --retry 5 -fsSL 'https://raw.githubusercontent.com/soedinglab/MMseqs2/ae60ef6964f3de689139bcfe290d9fad18f70b06/examples/DB.fasta' -o DB.fasta
+          test "$(git hash-object DB.fasta)" = 1689f24943ff3df1f949a232b17757d398205028
+          curl --retry 5 -fsSL 'https://raw.githubusercontent.com/soedinglab/MMseqs2/ae60ef6964f3de689139bcfe290d9fad18f70b06/examples/QUERY.fasta' -o QUERY.fasta
+          test "$(git hash-object QUERY.fasta)" = 2d0eec3d6a7db4810d5394e7262b55adbf231ee6
+          curl --retry 5 -fsSL 'https://github.com/steineggerlab/foldseek/releases/download/11-b853a93/foldseek-linux-avx2.tar.gz' -o foldseek-linux-avx2.tar.gz
+          echo '322a33e62ac13b63b5f467b825c3c295b129deb4e0f0a445122478fee07859cf  foldseek-linux-avx2.tar.gz' | sha256sum -c -
+          tar xzf foldseek-linux-avx2.tar.gz 'foldseek/bin/foldseek'
+          curl --retry 5 -fsSL 'https://raw.githubusercontent.com/steineggerlab/foldseek/b853a934220a12e4a1815dbc7640b88dc9f17c75/example/1tim.pdb.gz' -o 1tim.pdb.gz
+          test "$(git hash-object 1tim.pdb.gz)" = cbc71f16c2120e850358e2fcd697c038c2e00bcd
+          gzip -d 1tim.pdb.gz
+          curl --retry 5 -fsSL 'https://raw.githubusercontent.com/steineggerlab/foldseek/b853a934220a12e4a1815dbc7640b88dc9f17c75/example/8tim.pdb.gz' -o 8tim.pdb.gz
+          test "$(git hash-object 8tim.pdb.gz)" = 88f2445a5745d4fe046eebeded1258e960aad392
+          gzip -d 8tim.pdb.gz
+          grep -c '^>' DB.fasta
+          awk '/^>/{n++} n<=8' QUERY.fasta > queries.fa
+          awk '/^>/{n++} n>8 && n<=73' QUERY.fasta > confirm.fa
+          test "$(grep -c '^>' confirm.fa)" = 65
+      - name: Measure both complete commands with all fields and no row sorting
+        if: success()
+        run: |
+          set -eu
+          d=build/stock
+          failed=0
+          for n in 1 4; do
+            for kind in aa ss; do
+              if [ "$kind" = aa ]; then
+                q="$d/queries.fa"; t="$d/DB.fasta"; name=mmseqs; binary=mmseqs-align
+              else
+                q="$d/1tim.pdb"; t="$d/8tim.pdb"; name=foldseek; binary=foldseek-pdb
+              fi
+              rc=0
+              SHOW_PUBLIC_EXAMPLE=1 python3 -B bench_align.py "$kind" "$q" "$t" "build/$kind-$n" "$d/$name/bin/$name" "build/$name-fast" "build/$binary" --threads "$n" --baseline "build/baseline/$binary" || rc=$?
+              if [ -f "build/$kind-$n/summary.json" ]; then
+                python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["stats"]; sys.exit(0 if s["fastbio"]["ordered_bytes_match"] and s["asm"]["ordered_bytes_match"] else 1)' "build/$kind-$n/summary.json"
+              fi
+              if [ "$rc" = 3 ]; then
+                echo "::warning::Ordered CLI parity unresolved for $kind at $n threads. No qualified speedup."
+                for label in asm stock fastbio; do head -c 310 "build/$kind-$n/$label-0.tsv"; echo; done
+              elif [ "$rc" != 0 ]; then
+                failed=1
+              fi
+            done
+          done
+          exit "$failed"
+      - name: Confirm the frozen commands on 65 other queries and reversed PDB inputs
+        if: success()
+        run: |
+          set -eu
+          d=build/stock
+          for kind in ss aa; do
+            if [ "$kind" = aa ]; then
+              q="$d/confirm.fa"; t="$d/DB.fasta"; name=mmseqs; binary=mmseqs-align
+            else
+              q="$d/8tim.pdb"; t="$d/1tim.pdb"; name=foldseek; binary=foldseek-pdb
+            fi
+            rc=0
+            python3 -B bench_align.py "$kind" "$q" "$t" "build/confirmation-$kind" "$d/$name/bin/$name" "build/$name-fast" "build/$binary" --threads 4 --baseline "build/baseline/$binary" || rc=$?
+            if [ "$rc" = 4 ] && [ "$kind" = aa ]; then
+              # 77be07f4 has three different paths on these 65 queries.
+              # Accept only the frozen old digest and the independently
+              # recorded FastBio digest, with all candidate bytes exact.
+              python3 - "build/confirmation-$kind/summary.json" <<'PY'
+          import json, sys
+          s = json.load(open(sys.argv[1]))["stats"]
+          if not (s["baseline"]["stable"] and
+                  s["baseline"]["sha256"] == "86d08dc80e782564dc56ffe38fb557bd5b4a8921e3045e1d56a9acc8ed623e90" and
+                  s["fastbio"]["sha256"] == "8febc0b64e5a76dc8a51cb450fdbbc9d4bfbf81e4f83ff2d98631da9e8847973" and
+                  s["fastbio"]["ordered_bytes_match"] and s["asm"]["ordered_bytes_match"]):
+              sys.exit("unexpected assembly difference on the 65-query set")
+          print("PASS repaired paths against frozen FastBio output, old ASM timing excluded")
+          PY
+            elif [ "$rc" = 3 ]; then
+              echo "::warning::Reference mismatch on confirmation for $kind. Inspect CLI_REPORT."
+            elif [ "$rc" != 0 ]; then
+              exit "$rc"
+            fi
+            python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["stats"]; sys.exit(0 if s["fastbio"]["ordered_bytes_match"] and s["asm"]["ordered_bytes_match"] else 1)' "build/confirmation-$kind/summary.json"
+          done
+      - name: Screen both full commands with twenty compiled configurations each
+        if: success() && contains(github.event.head_commit.message, '[tune-commands]')
+        run: |
+          set -eu
+          d=build/stock
+          failed=0
+          for kind in ss aa; do
+            if [ "$kind" = aa ]; then
+              q="$d/queries.fa"; t="$d/DB.fasta"; name=mmseqs
+            else
+              q="$d/1tim.pdb"; t="$d/8tim.pdb"; name=foldseek
+            fi
+            rc=0
+            python3 -B tune_commands.py "$kind" "$q" "$t" "build/full-$kind" "$d/$name/bin/$name" "build/$name-fast" --threads 4 || rc=$?
+            if [ "$rc" = 3 ]; then
+              echo "::warning::No full command passed both references for $kind. Keep all candidates experimental."
+            elif [ "$rc" != 0 ]; then
+              failed=1
+            fi
+          done
+          exit "$failed"

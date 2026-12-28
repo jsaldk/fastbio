@@ -54,6 +54,17 @@ reduce:
     jz .Lreduce_done
     xor ebx, ebx
     mov r10, [rip+ranking]
+.ifdef SHUFFLE_DB
+    # Visit target ordinals in createdb order, including ties at the
+    # selection boundary. A rotation encodes this order in 32 bits.
+    xor r11d, r11d
+.Lbucket:
+    mov rbx, r11
+    sub rbx, [rip+target_start]
+    and ebx, 31
+    cmp rbx, r9
+    jae .Lnext_bucket
+.endif
 .Lrank:
     movzx eax, byte ptr [r13+rbx]
     cmp rax, r8
@@ -68,13 +79,27 @@ reduce:
     # Ascending packed key (255 - score, global ordinal).
     xor eax, 255
     shl rax, 32
-    add rax, [rip+target_start]
-    add rax, rbx
+    mov edi, [rip+target_start]
+    add edi, ebx
+.ifdef SHUFFLE_DB
+    ror edi, 5
+.endif
+    or rax, rdi
     mov [r10+rcx*8], rax
 .Lnext_rank:
+.ifdef SHUFFLE_DB
+    add rbx, 32
+    cmp rbx, r9
+    jb .Lrank
+.Lnext_bucket:
+    inc r11
+    cmp r11, 32
+    jb .Lbucket
+.else
     inc rbx
     cmp rbx, r9
     jb .Lrank
+.endif
     lea rax, [rip+counts]
     mov r8, [rax+r12*8]
     mov r14, r12

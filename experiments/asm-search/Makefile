@@ -62,3 +62,30 @@ window-check: windows
 	  ln -sfn ../foldseek-ungapped $(OUT)/$$mode/ref-ss; \
 	  python3 -B $(HERE)/verify.py $(OUT)/$$mode; \
 	done
+
+# Standalone aligners. The structure frontend runs two sibling assembly
+# programs and passes sealed memfds to the dual alphabet aligner.
+.PHONY: align align-check
+ALIGN_KNOB ?= 4
+ALIGN_FLAGS ?=
+align: | $(OUT)
+	@set -e; for src in trace stats many longmany; do \
+	  $(AS) --64 --fatal-warnings --defsym VECTOR_TRACE=1 -I $(HERE) -o $(OUT)/$$src.o $(HERE)/$$src.s; \
+	done
+	$(AS) --64 --fatal-warnings --defsym KNOB=$(ALIGN_KNOB) -o $(OUT)/gscore.o $(HERE)/fastscore.s
+	@set -e; for exe in mmseqs-align foldseek-align; do \
+	  opt=""; if [ "$$exe" = foldseek-align ]; then opt="--defsym THREE_DI=1 --defsym DUAL=1"; fi; \
+	  $(AS) --64 --fatal-warnings -I $(HERE) --defsym STREAM=1 --defsym GAPPED=1 --defsym MANY=1 --defsym LONG_MANY=1 --defsym SPLITS=4 $(ALIGN_FLAGS) $$opt -o $(OUT)/$$exe.o $(HERE)/search.s; \
+	  $(LD) -static -z noexecstack -o $(OUT)/$$exe $(OUT)/$$exe.o $(OUT)/gscore.o $(OUT)/many.o $(OUT)/longmany.o $(OUT)/trace.o $(OUT)/stats.o; \
+	  readelf -lW $(OUT)/$$exe > $(OUT)/$$exe.headers; \
+	  if grep -Eq 'INTERP|DYNAMIC' $(OUT)/$$exe.headers; then exit 1; fi; \
+	  nm -u $(OUT)/$$exe > $(OUT)/$$exe.undefined; test ! -s $(OUT)/$$exe.undefined; \
+	  sha256sum $(OUT)/$$exe; \
+	done
+	$(MAKE) -C $(HERE)/structure OUT=$(abspath $(OUT)) audit
+
+align-check: align
+	python3 -B $(HERE)/test_trace.py
+	python3 -B $(HERE)/test_stats.py
+	$(MAKE) -C $(HERE)/structure OUT=$(abspath $(OUT)) check
+	python3 -B $(HERE)/structure/pipeline.py $(OUT) $(OUT)/foldseek-align

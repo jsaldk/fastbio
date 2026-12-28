@@ -11,10 +11,19 @@
 .equ DB_ROWS, 0
 .equ DB_N, 8
 .equ DB_MAX, 16
+.ifdef GAPPED
+.ifndef DUAL
+.equ SHUFFLE_DB,1
+.endif
+.endif
 
 .section .rodata
 usage:
+.ifdef DUAL
+.ascii "usage: program QUERY.3di.fa TARGET.3di.fa THREADS TOP_K SCORE_FLOOR BIAS_0_OR_1 QUERY.aa.fa TARGET.aa.fa\n"
+.else
 .ascii "usage: program QUERY.fa TARGET.fa|= THREADS TOP_K SCORE_FLOOR BIAS_0_OR_1\n"
+.endif
 .equ nusage, .-usage
 bad:
 .ascii "input, memory or output error (expected nonempty protein/token FASTA)\n"
@@ -29,8 +38,8 @@ scale3: .float 0.15
 
 .section .bss
 .balign 64
-qdb: .skip 96
-tdb: .skip 96
+qdb: .skip 144
+tdb: .skip 144
 nthreads: .skip 8
 limit: .skip 8
 floor_score: .skip 8
@@ -148,6 +157,9 @@ score_window:
     # Enough target partitions to fill one host even for a single query.
     mov rcx, [rip+batch_len]
     mov rax, [rip+nthreads]
+.ifdef SPLITS
+    imul rax, rax, SPLITS
+.endif
     lea rax, [rax+rcx-1]
     xor edx, edx
     div rcx
@@ -162,11 +174,15 @@ score_window:
     xor edx, edx
     div rcx
     mov [rip+block_size], rax
+run_pool:
     mov qword ptr [rip+ticket], 0
     # clone with CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM and
     # PARENT_SETTID|CHILD_CLEARTID. Thread zero runs on the initial stack.
     mov r12d, 1
 .Lspawn:
+    # A short last window can have fewer tickets than requested threads.
+    cmp r12, [rip+ntasks]
+    jae .Lmain_thread
     cmp r12, [rip+nthreads]
     jae .Lmain_thread
     lea rsi, [rip+stacks]
@@ -196,6 +212,8 @@ score_window:
     call worker
     mov r12d, 1
 .Ljoin:
+    cmp r12, [rip+ntasks]
+    jae .Ljoined
     cmp r12, [rip+nthreads]
     jae .Ljoined
     lea rdi, [rip+tids]
@@ -539,6 +557,10 @@ profile:
 
 # Only this task writes scores[query][begin:end]. One atomic per task.
 worker:
+.ifdef GAPPED
+    cmp qword ptr [rip+gapped_stage], 0
+    jne align_worker
+.endif
     push rbp
     push rbx
     push r12
@@ -583,6 +605,39 @@ worker:
     mov rdx, r13
     call profile
     mov ebx, eax
+.ifdef MANY
+.ifndef LONG_MANY
+    cmp r13, 384
+    ja .Ltarget
+.endif
+    mov rcx, r14
+    shl rcx, 4
+    add rcx, [rip+tdb+DB_ROWS]
+    mov r8, r15
+    sub r8, r14
+    lea r9, [rbp+r14]
+    mov rdi, r12
+    mov rsi, r13
+    mov edx, ebx
+.ifdef LONG_MANY
+    call fs_asm_long_many
+.else
+    call fs_asm_many
+.endif
+    test eax, eax
+    jnz failure
+.ifdef THREE_DI
+    cmp qword ptr [rip+self_mode], 0
+    je .Lwork
+    mov rax, [rsp]
+    cmp rax, r14
+    jb .Lwork
+    cmp rax, r15
+    jae .Lwork
+    mov byte ptr [rbp+rax], 255
+.endif
+    jmp .Lwork
+.endif
 .Ltarget:
     mov rax, r14
     shl rax, 4
