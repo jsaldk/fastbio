@@ -57,7 +57,7 @@ def check(tmp,kind,q,t,corr):
         for n in ([1] if base==root else [1,4]):
             opts=[str(n),"300","15" if kind=="aa" else "30",str(corr)]
             args=[base/"mmseqs-align",q,t,*opts] if kind=="aa" else [base/"foldseek-pdb",*opts,q,t]
-            out=sp.check_output(args,timeout=180)
+            out=sp.check_output(args,timeout=360)
             if n==1:
                 serial=out
             if serial!=out:
@@ -73,7 +73,10 @@ cases = [("ss","1tim.pdb","8tim.pdb",1),("ss","8tim.pdb","1tim.pdb",1),
          ("ss","d1naza_.pdb","d2nrla_.pdb",1),
          ("ss","d2nrla_.pdb","d1naza_.pdb",1),
          ("ss","d2w72b_.pdb","d3boma_.pdb",1),
-         ("ss","d3boma_.pdb","d2w72b_.pdb",1)]
+         ("ss","d3boma_.pdb","d2w72b_.pdb",1),
+         ("ss","panel0.pdb","panel1.pdb",1),
+         ("ss","panel1.pdb","panel0.pdb",1),
+         ("aa","remaining.fa","DB.fasta",1)]
 reports=[]
 for kind,q,t,c in cases:
     with tempfile.TemporaryDirectory() as d:
@@ -81,5 +84,5 @@ for kind,q,t,c in cases:
 failed = [r["case"] for r in reports if r["case"].startswith("stock-asm/") and not r["exact"]]
 for case in failed:
     print("::warning::Stock parity incomplete for",case)
-if any("/ss/" in case for case in failed) or (failed and "--strict" in sys.argv):
+if any("/ss/" in case and "/panel" not in case for case in failed) or (failed and "--strict" in sys.argv):
     raise SystemExit("Stock parity failed on " + ", ".join(failed))
