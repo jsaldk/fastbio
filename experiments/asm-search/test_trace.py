@@ -194,6 +194,9 @@ class Trace(unittest.TestCase):
             t = rng.choices(range(5), k=m)
             p = [16 if x == r else 6 for r in range(21) for x in q]
             self.check(p,t,q,t,opening=3+i%9,extension=1,band=width)
+            second = [12 if x == r else 8 for r in range(21) for x in q]
+            self.check(p,t,q,t,second,t,bias=20,opening=3+i%9,extension=1,
+                       fold=True,band=width)
         # A narrow band excludes a run of insertions and deletions.
         q = [0]*8 + [1]*6 + [2]*10 + [3]*8
         t = [0]*8 + [2]*10 + [4]*6 + [3]*8

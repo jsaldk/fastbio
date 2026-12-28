@@ -1,3 +1,4 @@
+.ifdef STOCK_FOLD
 # Build profiles for the reverse-query background comparison only once
 # per query. In particular, do not reverse the target or reuse a clipped
 # prefix from traceback. The correction window is asymmetric.
@@ -88,10 +89,12 @@ stock_compare:
     pop r12
     ret
 
-# The background correction above reverses the query alone. Traceback
+.endif
+
+# The stock background correction reverses the query alone. Traceback
 # instead reverses BOTH prefixes up to the forward endpoint. Preserve
 # the per-position corrections computed on the complete input query.
-stock_fold_replay:
+fold_replay:
     push rbp
     push rbx
     push r12
@@ -141,6 +144,7 @@ stock_fold_replay:
     mov rsi,[r12+32]
     mov rcx,r14
     call .Lstock_copy_back
+.ifdef STOCK_FOLD
     mov dword ptr [rsp+120],0x53544b32
     mov eax,[rbp]
     mov [rsp+124],eax
@@ -156,8 +160,119 @@ stock_fold_replay:
     jne failure
     cmp qword ptr [rsp+128+24],1
     jne failure
+.else
+    # FastBio selects starts by the first reverse peak. It then traces
+    # forward in an expanding band over exactly those two subsequences.
+    mov qword ptr [rsp+104],0
+    mov qword ptr [rsp+112],0
+    mov edx,[rbp]
+    mov rdi,rsp
+    lea rsi,[rsp+128]
+    call asm_sw_end
+    test eax,eax
+    jnz failure
+    mov eax,[rsp+128]
+    cmp eax,[rbp]
+    jne failure
+    mov rax,[rsp+128+16]
+    mov rcx,[rsp+128+32]
+    sub r14,rax
+    jb failure
+    sub r15,rcx
+    jb failure
+    mov [rsp],rax
+    mov [rsp+8],rcx
+    sub rax,rcx
+    mov rdx,rax
+    neg rdx
+    cmovns rax,rdx
+    mov edx,8
+    cmp rax,rdx
+    cmovb rax,rdx
+    add rax,8
+    mov [rsp+216],rax
+
+    # A selected path with the same endpoints cannot change if it fits
+    # inside the first band. Total gap residues bound every excursion.
+    cmp [rbp+80],rax
+    ja .Lfold_clip
+    lea rcx,[r14+1]
+    cmp [rbp+8],rcx
+    jne .Lfold_clip
+    lea rcx,[r15+1]
+    cmp [rbp+24],rcx
+    je .Lfold_done
+
+.Lfold_clip:
+    # Reuse the reverse buffer. Keep full-query composition correction.
+    mov rdi,rbx
+    .irp slot,16,48
+        mov [rsp+\slot],rdi
+        mov r8,[r12+\slot]
+        add r8,r14
+        mov edx,21
+.Lclip_rows\slot:
+        mov rsi,r8
+        mov rcx,[rsp]
+        rep movsb
+        add r8,[r12]
+        dec edx
+        jnz .Lclip_rows\slot
+        mov rax,[r12+\slot+8]
+        add rax,r15
+        mov [rsp+\slot+8],rax
+    .endr
+    mov rax,[r12+32]
+    add rax,r14
+    mov [rsp+32],rax
+    mov rax,[rsp+56]
+    mov [rsp+40],rax
+    mov rax,[r12+104]
+    mov [rsp+104],rax
+    mov rax,[r12+112]
+    mov [rsp+112],rax
+.Lfold_band:
+    mov rdi,rsp
+    lea rsi,[rsp+128]
+    mov rdx,[rsp+216]
+    call asm_sw_trace_band
+    test eax,eax
+    jnz failure
+    mov rax,[rsp+128]
+    cmp rax,[rbp]
+    je .Lfold_verify
+    ja failure
+    mov rax,[rsp]
+    cmp rax,[rsp+8]
+    cmovb rax,[rsp+8]
+    mov rcx,[rsp+216]
+    cmp rcx,rax
+    jae failure
+    add rcx,rcx
+    cmp rcx,rax
+    cmova rcx,rax
+    mov [rsp+216],rcx
+    jmp .Lfold_band
+
+.Lfold_verify:
+    # Because both endpoints were the earliest equal peaks in their
+    # respective scans, a local path reaching this peak must span the
+    # entire clipped window. Verify this before publishing its CIGAR.
+    cmp qword ptr [rsp+128+8],1
+    jne failure
+    cmp qword ptr [rsp+128+24],1
+    jne failure
+    mov rax,[rsp+128+16]
+    cmp rax,[rsp]
+    jne failure
+    mov rax,[rsp+128+32]
+    cmp rax,[rsp+8]
+    jne failure
+.endif
+.ifdef STOCK_FOLD
     sub r14,[rsp+128+16]
     sub r15,[rsp+128+32]
+.endif
     inc r14
     inc r15
     mov [rbp+8],r14
@@ -166,6 +281,7 @@ stock_fold_replay:
     lea rdi,[rbp+40]
     mov ecx,6
     rep movsq
+.Lfold_done:
 .ifndef ARENA
     mov rdi,rbx
     mov rsi,r13

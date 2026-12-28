@@ -5,7 +5,9 @@
 .ifndef ENDPOINT
 .equ ENDPOINT,0
 .endif
-.if ENDPOINT
+.ifdef DUAL
+.include "end.inc"
+.elseif ENDPOINT
 .include "end.inc"
 .endif
 .ifdef STOCK_FOLD
@@ -446,17 +448,15 @@ align_worker:
     # Reserve private reverse storage after the worst-case forward
     # CIGAR. Never alias it with directions or the current path.
     mov [rsp+144], r14
-.ifdef STOCK_FOLD
+.ifdef DUAL
     imul rax, [rsp], 43
     add r14, rax
     mov rax, [rsp+8]
     lea r14, [r14+rax*2]
 .else
-.ifndef DUAL
     imul rax, [rsp], 22
     add r14, rax
     add r14, [rsp+8]
-.endif
 .endif
 .endif
     cmp r14, [rsp+128]
@@ -587,11 +587,13 @@ align_worker:
     call replay_start
     .equ ROUND_ID,1
 .endif
-.ifdef STOCK_FOLD
+.ifdef DUAL
     mov rdi,rsp
     mov rsi,rbp
-    call stock_fold_replay
+    call fold_replay
+.ifdef STOCK_FOLD
     .equ ROUND_ID,1
+.endif
 .endif
 .ifdef ROUND_ID
     # Match the MMseqs alignment database round trip. It truncates
@@ -830,6 +832,6 @@ print_text:
 .include "replay.inc"
 .endif
 
-.ifdef STOCK_FOLD
+.ifdef DUAL
 .include "stock_reverse.inc"
 .endif

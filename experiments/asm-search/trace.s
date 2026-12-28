@@ -120,8 +120,8 @@
 .p2align 5
 asm_sw_trace:
     xor edx, edx
-# Private replay entry. A positive width in RDX restricts single
-# alphabet MMseqs traceback to the main diagonal +/- that width.
+# Private replay entry. A positive width in RDX restricts traceback
+# to the main diagonal +/- that width for one or two alphabets.
 .globl asm_sw_trace_band
 .type asm_sw_trace_band, @function
 asm_sw_trace_band:
@@ -177,9 +177,10 @@ asm_sw_trace_band:
     jz .Lband_ok
     cmp rcx, 0x7fffffff
     ja .Linvalid
+    xor eax,eax
     cmp QWORD PTR [rdi+48], 0
-    jne .Linvalid
-    cmp QWORD PTR [rdi+120], 0
+    setne al
+    cmp QWORD PTR [rdi+120], rax
     jne .Linvalid
     mov rax, r12
     sub rax, r13
@@ -299,7 +300,11 @@ asm_sw_trace_band:
     imul r11, r12
     add r11, [rdi+48]
     mov [rsp+40], r11
+    cmp QWORD PTR [rsp+64], 0
+    jne .Ldual_band
     SW_ROW 1, 1
+.Ldual_band:
+    SW_ROW 1, 1, 1
 .Lsingle_row:
     cmp QWORD PTR [rdi+120], 0
     jne .Lfold_row
