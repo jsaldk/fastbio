@@ -200,7 +200,7 @@ align_output:
 .ifdef DUAL
 .ifdef STOCK_FOLD
     imul rsi,r14,89
-    add rsi,8
+    add rsi,24                     # bias, two binary64 E-value coefficients
 .else
     imul rsi, r14, 44
 .endif
@@ -388,10 +388,6 @@ align_worker:
     shl r15, 4
     mov rax, [rip+qdb+DB_ROWS]
     mov rdx, [rax+r14+8]
-.ifdef STOCK_FOLD
-    mov rcx,[rax+r14]
-    mov [rsp+136],rcx
-.endif
     mov [rsp], rdx
     mov rax, [rip+tdb+DB_ROWS]
     mov rsi, [rax+r15+8]
@@ -440,6 +436,13 @@ align_worker:
     lea rax, [rax+rdx*8+8]
     add rsi, rdx
     add rax, rsi
+.ifdef STOCK_FOLD
+    # Keep both block-frontier arrays after the path and before CIGAR
+    # storage. The reverse dimensions never exceed the forward ones.
+    lea rcx,[rsi+16]
+    shl rcx,4
+    add rax,rcx
+.endif
     mov [rsp+96], rax
     lea rsi, [rsi*2+1]
     mov [rsp+112], rsi

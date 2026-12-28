@@ -105,6 +105,18 @@ asm_stock_eval:
     mov [rsp+1032],rcx
     mov [rsp+1040],edx
 
+    call .Lfit
+    ucomisd xmm0,xmm0
+    jp .Lbad
+    jmp .Lapply
+
+# Internal assembly interface for a decoded and validated query.
+# Fit once per profile. XMM0 holds [lambda, mu] as two doubles.
+.globl asm_stock_fit
+.type asm_stock_fit,@function
+asm_stock_fit:
+.Lfit:
+    sub rsp,1032
     # 21 floating point 3Di counts in ACDEFGHIKLMNPQRSTVWYX order
     # followed by the unnormalized query length.
     vxorps ymm0,ymm0,ymm0
@@ -118,7 +130,7 @@ asm_stock_eval:
 .Lhist:
     movzx edx,BYTE PTR [rdi+rax]
     cmp edx,20
-    ja .Lbad
+    ja .Lfit_invalid
     vaddss xmm1,xmm2,DWORD PTR [rsp+rdx*4]
     vmovss DWORD PTR [rsp+rdx*4],xmm1
     inc rax
@@ -151,6 +163,26 @@ asm_stock_eval:
     vmulpd xmm0,xmm0,[rip+.Lscale]
     vaddpd xmm0,xmm0,[rip+.Lcenter]
     vzeroupper
+    add rsp,1032
+    ret
+.Lfit_invalid:
+    vzeroupper
+    movsd xmm0,[rip+.Lnan]
+    add rsp,1032
+    ret
+.size asm_stock_fit,.-asm_stock_fit
+
+# RDI points to a frozen coefficient pair. The remaining arguments
+# (score, database residues, output buffer) match asm_stock_eval.
+.globl asm_stock_apply
+.type asm_stock_apply,@function
+asm_stock_apply:
+    sub rsp,1080
+    mov [rsp+1024],r8
+    mov [rsp+1032],rcx
+    mov [rsp+1040],edx
+    movupd xmm0,[rdi]
+.Lapply:
     movhlps xmm1,xmm0
     cvtsi2sd xmm2,DWORD PTR [rsp+1040]
     subsd xmm2,xmm1
@@ -219,6 +251,7 @@ asm_stock_eval:
     movsd xmm0,[rip+.Lnan]
     add rsp,1080
     ret
+.size asm_stock_apply,.-asm_stock_apply
 .size asm_stock_eval,.-asm_stock_eval
 
 # XMM0 = exp(XMM0). The input is at most 7 for the nested exponential

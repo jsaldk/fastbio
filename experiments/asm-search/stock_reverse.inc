@@ -29,6 +29,14 @@ stock_prepare:
     mov rdx,r14
     call gapped_aa_profile
     add [r15],eax
+    # The per-query reverse scratch is dead. Freeze lambda and mu
+    # before dispatch so workers share the exact same two doubles.
+    mov rdi,[r13]
+    mov rsi,r14
+    call asm_stock_fit
+    ucomisd xmm0,xmm0
+    jp failure
+    movupd [r15+8],xmm0
     add rsp,8
     pop r15
     pop rbp
@@ -74,15 +82,16 @@ stock_compare:
 .endif
     test eax,eax
     jnz failure
-    mov rdi,[r12+136]
-    mov rsi,[r12]
+    imul rdi,[r12],88
+    add rdi,[r12+16]
+    add rdi,8
     mov edx,[r13]
     sub edx,[rsp+128]
     movsxd rax,edx
     mov [r13+BITS],rax
     mov rcx,[rip+db_residues]
     lea r8,[r13+EVTXT]
-    call asm_stock_eval
+    call asm_stock_apply
     mov rax,[r13+BITS]
     add rsp,232
     pop r13
@@ -192,9 +201,19 @@ fold_replay:
     add rax,8
     mov [rsp+216],rax
 
-    # A selected path with the same endpoints cannot change if it fits
-    # inside the first band. Total gap residues bound every excursion.
-    cmp [rbp+80],rax
+    # The maximum excursion is bounded by max(I,D) over the whole
+    # path. 2*max(I,D) = gap residues + abs(query span - target span).
+    # If both endpoints agree, a path inside the first band stays best.
+    mov rcx,[rbp+16]
+    sub rcx,[rbp+8]
+    sub rcx,[rbp+32]
+    add rcx,[rbp+24]
+    mov rdx,rcx
+    neg rdx
+    cmovns rcx,rdx
+    add rcx,[rbp+80]
+    add rax,rax
+    cmp rcx,rax
     ja .Lfold_clip
     lea rcx,[r14+1]
     cmp [rbp+8],rcx
@@ -296,9 +315,29 @@ fold_replay:
     pop rbp
     ret
 
+.section .rodata
+.balign 16
+.Lreverse16: .byte 15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0
+.text
 .Lstock_copy_back:
+    cmp rcx,16
+    jb .Lreverse_tail
+    vmovdqa xmm1,[rip+.Lreverse16]
+.Lreverse_chunk:
+    sub rcx,16
+    vmovdqu xmm0,[rsi+rcx]
+    vpshufb xmm0,xmm0,xmm1
+    vmovdqu [rdi],xmm0
+    add rdi,16
+    cmp rcx,16
+    jae .Lreverse_chunk
+    test rcx,rcx
+    jz .Lreverse_done
+.Lreverse_tail:
     mov al,[rsi+rcx-1]
-    stosb
+    mov [rdi],al
+    inc rdi
     dec rcx
-    jnz .Lstock_copy_back
+    jnz .Lreverse_tail
+.Lreverse_done:
     ret
