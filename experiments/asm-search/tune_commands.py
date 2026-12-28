@@ -10,10 +10,15 @@ from bench_align import compare
 from tune20 import HERE, PLANS, order, record
 
 
-def build(kind, dst, knob, plan, binaries):
+def build(kind, dst, knob, plan, binaries, *, stock=False, features=(), splits=None):
     size, refill, batch = PLANS[plan]
     flags = ["STREAM=1", "GAPPED=1", "MANY=1", f"WINDOW={size<<20}",
-             f"READ_SIZE={refill<<10}", f"BATCH={batch}", f"SPLITS={(1,1,4,8,16)[knob]}"]
+             f"READ_SIZE={refill<<10}", f"BATCH={batch}", f"SPLITS={splits or (1,1,4,8,16)[knob]}", *features]
+    objects = ["trace","stats","gscore","many","longmany"]
+    if stock:
+        flags.append("STOCK_MM=1" if kind == "aa" else "STOCK_FOLD=1")
+        if kind == "ss":
+            objects.append("stock_eval")
     if knob:
         flags.append("LONG_MANY=1")
     if kind == "ss":
@@ -24,7 +29,7 @@ def build(kind, dst, knob, plan, binaries):
                  *(x for flag in flags for x in ("--defsym",flag)),
                  HERE/"search.s", "-o", obj],
                 ["ld", "-static", "-z", "noexecstack", "-o", exe, obj,
-                 *(binaries/(u+".o") for u in ("trace","stats","gscore","many","longmany"))]]
+                 *(binaries/(u+".o") for u in objects)]]
     with (dst/"build.log").open("xb") as log:
         for cmd in commands:
             log.write((" ".join(map(str,cmd))+"\n").encode())
