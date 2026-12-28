@@ -413,6 +413,9 @@ align_worker:
     mov [rbp+BITS], rax
     movsd qword ptr [rbp+EVAL], xmm0
 .ifndef DUAL
+    mov rdi,rsp
+    mov rsi,rbp
+    call replay_start
     # Match the MMseqs alignment database round trip. It truncates
     # seq_id to three decimal places, then convertalis recovers nident.
     mov rax, [rbp+48]
@@ -611,3 +614,7 @@ print_text:
     jmp .Ltext_loop
 .Lend_text:
     ret
+
+.ifndef DUAL
+.include "replay.inc"
+.endif
