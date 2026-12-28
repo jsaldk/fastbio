@@ -23,6 +23,16 @@ jobs:
             /experiments/asm-search/
             /tools/mmseqs-fast/
             /tools/foldseek-fast/
+      - name: Check out an independent FastBio main for command and scorer references
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 262b2dca8e17850554d390925573c661264e8fc5
+          path: control
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /tools/mmseqs-fast/
+            /tools/foldseek-fast/
       - name: Assemble, audit and check forced window boundaries
         run: make audit window-check
       - name: Test all five scoring routines under guard pages
@@ -38,7 +48,7 @@ jobs:
         run: |
           set -eu
           here="$PWD"
-          root="$PWD/../.."
+          root="$GITHUB_WORKSPACE/control"
           cd "$root/tools/mmseqs-fast"
           for src in csrc/*.c; do
             flags=""
