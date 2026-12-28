@@ -8,7 +8,7 @@
 # uses the existing full matrix with gap-first and opening-first ties.
 # The upstream X-drop search visits growing blocks. Its equal endpoints
 # favor larger target/query positions only within the first winning block.
-# Here the last reverse maximum wins over the entire prefix and D precedes
+# Here the last reverse maximum wins in the first 8x8 tile and D precedes
 # I throughout. Block traversal, orientation and score fallback remain
 # differences to test. No input ID or fixture-specific rules are applied.
 replay_start:

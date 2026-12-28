@@ -94,12 +94,28 @@
 .Lpositive\@:
     mov BYTE PTR [r15], cl
     inc r15
-    # Keep the first endpoint normally and the last on wide reverse replay.
+    # Keep the first endpoint normally and resolve wide reverse ties within a strip.
     cmp edx, DWORD PTR [rsi]
 .if \reverse
     jl .Lkeep\@
+    jg .Ltake\@
     test edx, edx
     jz .Lkeep\@
+    # STEP=8, with one-based DP coordinates. Keep the first winning
+    # tile and prefer later target/query endpoints inside it.
+    lea rax,[rbx+1]
+    mov rcx,[rsi+16]
+    inc rcx
+    xor rax,rcx
+    lea rcx,[rbp+1]
+    cmp rax,8
+    jae .Lkeep\@
+    mov rax,[rsi+32]
+    inc rax
+    xor rax,rcx
+    cmp rax,8
+    jae .Lkeep\@
+.Ltake\@:
 .else
     jle .Lkeep\@
 .endif

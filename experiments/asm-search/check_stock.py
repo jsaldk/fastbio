@@ -33,6 +33,12 @@ def compare(label, baseline, test):
     m = dict(case=label,stock_rows=len(ref),rows=len(out),identical=identical,
              exact=baseline==test,differing={k:v for k,v in changes.items() if v})
     print("PARITY",json.dumps(m),flush=True)
+    if label.startswith("stock-asm/aa/") and label.endswith("/t1"):
+        for i,(r,a) in enumerate(zip(ref,out)):
+            if r==a:
+                continue
+            u,v=r.split(b"\t"),a.split(b"\t")
+            print("DELTA",i,*(int(u[k+1])-int(t[k])+1 for t in (u,v) for k in (6,8)),u[11].decode(),u[5].decode(),v[5].decode())
     if first:
         print("first difference",first[0],first[1][:195],first[2][:195],flush=True)
     return m
@@ -68,6 +74,8 @@ reports=[]
 for kind,q,t,c in cases:
     with tempfile.TemporaryDirectory() as d:
         reports.extend(check(Path(d),kind,data/q,data/t,c))
-for r in reports:
-    if r["case"].startswith("stock-asm/") and not r["exact"]:
-        print("::warning::Stock parity incomplete for",r["case"])
+failed = [r["case"] for r in reports if r["case"].startswith("stock-asm/") and not r["exact"]]
+for case in failed:
+    print("::warning::Stock parity incomplete for",case)
+if any("/ss/" in case for case in failed) or (failed and "--strict" in sys.argv):
+    raise SystemExit("Stock parity failed on " + ", ".join(failed))

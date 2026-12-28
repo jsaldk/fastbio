@@ -190,6 +190,7 @@
     vpextrw eax,xmm7,0
     cmp eax,32767
     je .Lvrestart
+    mov edx,[rsi]
     mov [rsi],eax
     vpbroadcastw ymm14,xmm7
     vpcmpeqw ymm8,ymm14,ymm6
@@ -197,7 +198,24 @@
 .ifdef STOCK_MM
     cmp QWORD PTR [rdi+120],REV_MODE
     jne .Lfirst_peak
-    # Prefer the last positive maximum only on reverse replay.
+    # Only update equal peaks within the first winning 8x8 tile.
+    cmp edx,[rsi]
+    jne .Lvalid_peak
+    lea rcx,[rbp+1]
+    mov rdx,[rsi+32]
+    inc rdx
+    xor rcx,rdx
+    cmp rcx,8
+    jae .Lvnext
+    bsf ecx,eax
+    shr ecx,1
+    lea rcx,[rcx+rbx+1]
+    mov rdx,[rsi+16]
+    inc rdx
+    xor rcx,rdx
+    cmp rcx,8
+    jae .Lvnext
+.Lvalid_peak:
     # A padded column can tie but must never become the endpoint.
     mov rcx,r12
     sub rcx,rbx
@@ -210,6 +228,19 @@
     and eax,edx
     jz .Lvnext
 .Llast_peak:
+    # Select the largest one-based query index in the first strip.
+    bsf ecx,eax
+    shr ecx,1
+    inc ecx
+    or ecx,7
+    cmp ecx,16
+    jae .Lselect_peak
+    add ecx,ecx
+    mov edx,1
+    shl edx,cl
+    dec edx
+    and eax,edx
+.Lselect_peak:
     bsr eax,eax
     jmp .Lhave_peak
 .Lfirst_peak:
