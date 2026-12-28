@@ -69,7 +69,11 @@ def check(tmp,kind,q,t,corr):
 
 cases = [("ss","1tim.pdb","8tim.pdb",1),("ss","8tim.pdb","1tim.pdb",1),
          ("ss","1tim.pdb","8tim.pdb",0),("aa","queries.fa","DB.fasta",1),
-         ("aa","confirm.fa","DB.fasta",1)]
+         ("aa","confirm.fa","DB.fasta",1),
+         ("ss","d1naza_.pdb","d2nrla_.pdb",1),
+         ("ss","d2nrla_.pdb","d1naza_.pdb",1),
+         ("ss","d2w72b_.pdb","d3boma_.pdb",1),
+         ("ss","d3boma_.pdb","d2w72b_.pdb",1)]
 reports=[]
 for kind,q,t,c in cases:
     with tempfile.TemporaryDirectory() as d:

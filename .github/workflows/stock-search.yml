@@ -45,6 +45,15 @@ jobs:
           curl --retry 4 --retry-all-errors -fsSL 'https://raw.githubusercontent.com/steineggerlab/foldseek/b853a934220a12e4a1815dbc7640b88dc9f17c75/example/8tim.pdb.gz' -o 8tim.pdb.gz
           test "$(git hash-object 8tim.pdb.gz)" = 88f2445a5745d4fe046eebeded1258e960aad392
           gzip -d 8tim.pdb.gz
+          while read -r name sha; do
+            curl --retry 4 --retry-all-errors -fsSL "https://raw.githubusercontent.com/steineggerlab/foldseek/b853a934220a12e4a1815dbc7640b88dc9f17c75/example/$name" -o "$name.pdb"
+            test "$(git hash-object "$name.pdb")" = "$sha"
+          done <<'PAIRS'
+          d1naza_ 72d37daa1a8b0f6de6f06bc37a3a6eb083d48754
+          d2nrla_ a7c4729e83e6ad40182335cf7213ed801223f099
+          d2w72b_ f854cab36a0dacac2973caf0067a8a54a82a12d5
+          d3boma_ 8f8ec1a4a211b504e357e4a49b6875c5d69e2794
+          PAIRS
           grep -c '^>' DB.fasta
           awk '/^>/{n++} n<=8' QUERY.fasta > queries.fa
           awk '/^>/{n++} n>8 && n<=73' QUERY.fasta > confirm.fa
