@@ -10,10 +10,9 @@
 # Even if H came from the diagonal, the gap flags are needed for a traceback
 # that arrives here in a gap state. Extension wins a tie with opening.
 .ifdef STOCK_MM
-    # Private marker only used for replay_start on wide AA hits.
     .equ REV_MODE,0x53544b32
 .endif
-.macro SW_ROW dual, fold, reverse=0, band=0
+.macro SW_ROW dual, fold, band=0
     xor ebx, ebx
     xor edx, edx
     xor r8d, r8d
@@ -41,11 +40,7 @@
     sub r9d, DWORD PTR [rdi+80]
     cmp r9d, r8d
     cmovl r9d, r8d
-.if \reverse
-    setg cl                         # opening wins an exact tie
-.else
     setge cl
-.endif
     shl ecx, 2
 
     # D(q,t) = max(H(q,t-1) - open, D(q,t-1) - extend)
@@ -55,11 +50,7 @@
     sub r8d, DWORD PTR [rdi+80]
     cmp r8d, eax
     cmovl r8d, eax
-.if \reverse
-    jle .Ldopen\@
-.else
     jl .Ldopen\@
-.endif
     or ecx, 8
 .Ldopen\@:
     mov DWORD PTR [r14+rbx*8+12], r8d
@@ -81,21 +72,13 @@
     jle .Ldel\@
 .endif
     cmp r9d, edx
-.if \reverse
-    jl .Ldiag\@                     # tied gaps beat the diagonal
-.else
     jle .Ldiag\@
-.endif
     mov edx, r9d
     or ecx, 2
     jmp .Lclip\@
 .Ldel\@:
     cmp r8d, edx
-.if \reverse
-    jl .Ldiag\@                     # tied gaps beat the diagonal
-.else
     jle .Ldiag\@
-.endif
     mov edx, r8d
     or ecx, 3
     jmp .Lclip\@
@@ -109,31 +92,9 @@
 .Lpositive\@:
     mov BYTE PTR [r15], cl
     inc r15
-    # Keep the first endpoint normally and resolve wide reverse ties within a strip.
+    # Keep the first endpoint in target-major, query-minor order.
     cmp edx, DWORD PTR [rsi]
-.if \reverse
-    jl .Lkeep\@
-    jg .Ltake\@
-    test edx, edx
-    jz .Lkeep\@
-    # STEP=8, with one-based DP coordinates. Keep the first winning
-    # tile and prefer later target/query endpoints inside it.
-    lea rax,[rbx+1]
-    mov rcx,[rsi+16]
-    inc rcx
-    xor rax,rcx
-    lea rcx,[rbp+1]
-    cmp rax,8
-    jae .Lkeep\@
-    mov rax,[rsi+32]
-    inc rax
-    xor rax,rcx
-    cmp rax,8
-    jae .Lkeep\@
-.Ltake\@:
-.else
     jle .Lkeep\@
-.endif
     mov DWORD PTR [rsi], edx
     mov QWORD PTR [rsi+16], rbx
     mov QWORD PTR [rsi+32], rbp
@@ -194,8 +155,10 @@ asm_sw_trace_band:
     cmp QWORD PTR [rdi+64], 510
     ja .Linvalid
 .ifdef STOCK_MM
-    cmp QWORD PTR [rdi+120], REV_MODE
+    cmp DWORD PTR [rdi+120], REV_MODE
     jne .Lcheck_mode
+    cmp DWORD PTR [rdi+124], 0
+    jle .Linvalid
     cmp QWORD PTR [rdi+48], 0
     jne .Linvalid
     jmp .Lmode_ok
@@ -302,6 +265,16 @@ asm_sw_trace_band:
     add rax, r14
     mov [rsp+16], rax
     xor ebp, ebp
+.ifdef STOCK_MM
+    cmp DWORD PTR [rdi+120], REV_MODE
+    jne .Lstandard_dp
+    call .Lblock_trace
+    test eax,eax
+    jz .Lafter_forward
+    mov ebx,eax
+    jmp .Lfree
+.Lstandard_dp:
+.endif
 .ifdef VECTOR_TRACE
     cmp QWORD PTR [rsp+64], 0
     jne .Lrow
@@ -330,19 +303,13 @@ asm_sw_trace_band:
     mov [rsp+40], r11
     SW_ROW 1, 1
 .Lsingle_row:
-.ifdef STOCK_MM
-    cmp QWORD PTR [rdi+120], REV_MODE
-    jne .Lnormal_row
-    SW_ROW 0, 0, 1
-.Lnormal_row:
-.endif
     cmp QWORD PTR [rdi+120], 0
     jne .Lfold_row
     cmp QWORD PTR [rsp+64], 0
     jne .Lband_row
     SW_ROW 0, 0
 .Lband_row:
-    SW_ROW 0, 0, 0, 1
+    SW_ROW 0, 0, 1
 .Lfold_row:
     SW_ROW 0, 1
 .Lrow_done:
@@ -434,7 +401,7 @@ asm_sw_trace_band:
 .ifdef STOCK_MM
     # Reverse-prefix hits require the operations in original input order.
     # Reverse individual operations before encoding, preserving I and D.
-    cmp QWORD PTR [rdi+120], REV_MODE
+    cmp DWORD PTR [rdi+120], REV_MODE
     jne .Lordered
     mov rcx, r8
     lea rdx, [r13-1]
@@ -450,7 +417,7 @@ asm_sw_trace_band:
     jmp .Lreverse_ops
 .Lordered:
 .endif
-    # The uncompressed operations now run forward in [r8, r13).
+    # The uncompressed operations already run forward in [r8, r13).
     # Run-length encoding uses at most two bytes per input operation.
     mov r12d, 10
 .Lrun:
@@ -532,4 +499,7 @@ asm_sw_trace_band:
 .size asm_sw_trace_band, .-asm_sw_trace_band
 .size asm_sw_trace, .-asm_sw_trace
 .purgem SW_ROW
+.ifdef STOCK_MM
+    .include "stock_block.inc"
+.endif
 .section .note.GNU-stack,"",@progbits
