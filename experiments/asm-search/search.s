@@ -146,7 +146,7 @@ _start:
 .endif
 score_window:
     # Enough target partitions to fill one host even for a single query.
-    mov rcx, rax
+    mov rcx, [rip+batch_len]
     mov rax, [rip+nthreads]
     lea rax, [rax+rcx-1]
     xor edx, edx
