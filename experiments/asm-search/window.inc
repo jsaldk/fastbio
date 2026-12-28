@@ -1,5 +1,11 @@
 # Two independent read cursors and one complete-record buffer per file.
 # Raw bytes may split anywhere, even between CR and LF or inside the ID.
+.ifndef FAST_WRAP
+.equ FAST_WRAP, 0
+.endif
+.if (FAST_WRAP != 0) && (FAST_WRAP != 1)
+.error "FAST_WRAP must be 0 or 1"
+.endif
 .ifndef WINDOW
 .equ WINDOW, 4194304
 .endif
@@ -41,7 +47,7 @@ merge_buf: .skip 8
 subA: .fill 32,1,65
 topZ: .fill 32,1,25
 low15: .fill 32,1,15
-.ifdef FAST_WRAP
+.if FAST_WRAP
 .Lcr32: .fill 32,1,13
 .Llf32: .fill 32,1,10
 .endif
@@ -360,7 +366,7 @@ read_window:
     vpsubb ymm0, ymm0, [rip+subA]
     vpsubusb ymm1, ymm0, [rip+topZ]
     vptest ymm1, ymm1
-.ifdef FAST_WRAP
+.if FAST_WRAP
     jnz .Lwrap_short
 .else
     jnz .Lscalar
@@ -374,7 +380,7 @@ read_window:
     add r14, 32
     xor r8d, r8d
     jmp .Lnext_byte
-.ifdef FAST_WRAP
+.if FAST_WRAP
 # A vector may stop at a newline, whitespace, masked letter or bad byte.
 # r12+32 and r14+32 have already passed both bounds checks. Copy only
 # the *logical* uppercase prefix. Bytes at and past r14 stay uncommitted.
@@ -398,7 +404,7 @@ read_window:
     jmp .Lscalar
 .endif
 .Lwindow_header:
-.ifdef FAST_WRAP
+.if FAST_WRAP
     cmp r8d, 3
     je .Lheader_byte
 .ifdef GAPPED
