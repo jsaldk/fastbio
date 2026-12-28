@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""Compare FastBio stdout byte for byte with fixed examples or live originals."""
+import argparse
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parent
+DATA = ROOT / "tests" / "parity"
+# Suffixes name fields in expected.json. Both uppercase commands have
+# the same output on these inputs. Live checks use the named original.
+CHECKS = {
+    "seqtk.clean": ("seq", "-C", "-l", "0"),
+    "seqtk.upper": ("seq", "-U", "-l", "60"),
+    "seqkit.lengths": ("fx2tab", "-n", "-i", "-l"),
+    "seqkit.upper": ("seq", "-u", "-w", "60"),
+    "ufasta.index": ("sizes", "-H", "-i"),
+    "ufasta.one": ("one",),
+}
+# Optional standalone scanners have a narrower CLI than distribution builds.
+ASM = {
+    "seqtk.clean": ("seq-window-seq",),
+    "seqkit.lengths": ("fx2tab-window-seq",),
+    "ufasta.index": ("ufasta-sizes", "-H", "-i"),
+}
+SOURCES = {
+    "seqtk": "saved seqtk 1.1",
+    "seqkit": "saved seqtk 1.1 equivalents",
+    "ufasta": "saved ufasta 0.0.3 routines",
+}
+
+
+def options():
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    p.add_argument("tests", nargs="*", help="tools or checks, e.g. seqtk ufasta.index (default: all)")
+    p.add_argument("--list", action="store_true", help="show checks and exact arguments")
+    p.add_argument("--stock-dir", type=Path, help="run originals from this directory instead of saved outputs")
+    p.add_argument("--input", type=Path, action="append", help="own FASTA instead of examples (repeatable, requires --stock-dir)")
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("--bin-dir", type=Path, help="only use *-fast executables from this directory")
+    group.add_argument("--asm-dir", type=Path, help="check the three standalone window scanners")
+    group.add_argument("--build", action="store_true", help="build the selected CPU tools first")
+    p.add_argument("--json", action="store_true", help="write one machine-readable report to stdout")
+    args = p.parse_args()
+    available = ASM if args.asm_dir else CHECKS
+    if args.list:
+        for name in available:
+            print(f"{name:16} {name.split('.')[0]} {' '.join(CHECKS[name])} FILE")
+        p.exit()
+    if args.input and not args.stock_dir:
+        p.error("--input needs --stock-dir to run the originals on your file")
+    selected = {}
+    for key in args.tests or ["all"]:
+        names = [name for name in available if key in ("all", name, name.split(".")[0])]
+        if not names:
+            p.error(f"unknown or unsupported test {key!r}, see --list")
+        selected.update(dict.fromkeys(names))
+    args.tests = list(selected)
+    return args
+
+
+def inputs(args):
+    if args.input:
+        for path in args.input:
+            if not path.is_file() or not path.stat().st_size:
+                raise ValueError(f"missing or empty input: {path}")
+        return [(p.resolve(), None) for p in args.input]
+    saved = json.loads((DATA / "expected.json").read_text(encoding="ascii"))
+    files = sorted((DATA / "fasta").glob("*.fa"))
+    if not files or {p.name for p in files} != set(saved):
+        raise ValueError("fixture list differs from expected.json")
+    for path in files:
+        if hashlib.sha256(path.read_bytes()).hexdigest() != saved[path.name]["sha256"]:
+            raise ValueError(f"fixture changed: {path.name}")
+    return [(path, saved[path.name]) for path in files]
+
+
+def executable(name, directory):
+    if directory:
+        candidates = [directory / name]
+    else:
+        candidates = [ROOT / "dist/bin" / name, ROOT / "tools" / name / "target/release" / name]
+        on_path = shutil.which(name)
+        if on_path:
+            candidates.append(Path(on_path))
+    for path in candidates:
+        if path.is_file() and os.access(path, os.X_OK):
+            return path.resolve()
+    hint = f" in {directory}" if directory else " (try ./parity --build)"
+    raise ValueError(f"missing executable {name}{hint}")
+
+
+def check_original(original, fast):
+    # install.sh can put upstream-name aliases next to *-fast.
+    with original.open("rb") as f:
+        header = f.read(8192).lower()
+    if (original.name.endswith("-fast") or original.name == "fastbio"
+            or (header.startswith(b"#!") and (b"-fast" in header or b"fastbio" in header))):
+        raise ValueError(f"refusing FastBio alias as original: {original}")
+    if original.samefile(fast) or (original.stat().st_size == fast.stat().st_size
+                                  and original.read_bytes() == fast.read_bytes()):
+        raise ValueError(f"same executable on both sides: {original}")
+
+
+def run(argv, output):
+    with tempfile.TemporaryFile() as err:
+        proc = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=output, stderr=err)
+        if proc.returncode:
+            err.seek(0)
+            detail = err.read(240).decode(errors="replace").strip()
+            raise ValueError(f"{argv[0]} exited {proc.returncode} {detail}".strip())
+    output.seek(0)
+
+
+def compare(expected, actual):
+    total = 0
+    while True:
+        a, b = expected.read(65536), actual.read(65536)
+        if a != b:
+            i = next((i for i, pair in enumerate(zip(a, b)) if pair[0] != pair[1]), min(len(a), len(b)))
+            want = a[i:i+1].hex() or "EOF"
+            got = b[i:i+1].hex() or "EOF"
+            raise ValueError(f"byte {total+i+1} differs (hex): expected {want}, got {got}")
+        if not a:
+            if not total:
+                raise ValueError("both outputs empty")
+            return total
+        total += len(a)
+
+
+def check(name, args, files):
+    tool, field = name.split(".")
+    command = ASM[name] if args.asm_dir else (tool + "-fast", *CHECKS[name])
+    row = dict(test=name, passed=0, bytes=0, failures={})
+    try:
+        fast = executable(command[0], args.asm_dir or args.bin_dir)
+        row["candidate"] = str(fast)
+        if args.stock_dir:
+            original = executable(tool, args.stock_dir)
+            check_original(original, fast)
+            row["reference"] = str(original)
+        else:
+            row["reference"] = SOURCES[tool]
+    except (OSError, ValueError) as error:
+        row["failures"]["setup"] = str(error)
+        return row
+
+    for path, saved in files:
+        try:
+            # Keep memory bounded even for a user's large live comparison.
+            with tempfile.TemporaryFile() as actual, tempfile.TemporaryFile() as stock:
+                if args.stock_dir:
+                    run([original, *CHECKS[name], path], stock)
+                    expected = stock
+                else:
+                    expected = io.BytesIO(saved[field].encode("ascii"))
+                run([fast, *command[1:], path], actual)
+                row["bytes"] += compare(expected, actual)
+                row["passed"] += 1
+        except (OSError, ValueError) as error:
+            row["failures"][str(path)] = str(error)
+    return row
+
+
+def main():
+    args = options()
+    files = inputs(args)
+    if args.build:
+        tools = sorted({name.split(".")[0] + "-fast" for name in args.tests})
+        subprocess.run(["bash", ROOT / "scripts/build_all.sh", "--cpu-only", *tools],
+                       cwd=ROOT, stdout=sys.stderr, check=True)
+        args.bin_dir = ROOT / "dist/bin"
+    start = time.monotonic()
+    rows = [check(name, args, files) for name in args.tests]
+    passed = sum(r["passed"] for r in rows)
+    total = len(rows) * len(files)
+    size = sum(r["bytes"] for r in rows)
+    elapsed = round(1000 * (time.monotonic() - start), 1)
+    if args.json:
+        print(json.dumps(dict(passed=passed, total=total, matched_bytes=size, ms=elapsed,
+                              files=[str(path) for path, _ in files], checks=rows)))
+    else:
+        print("FastBio · exact stdout" + (" · standalone ASM" if args.asm_dir else ""))
+        previous = None
+        for row in rows:
+            candidate = row.get("candidate")
+            if candidate and candidate != previous:
+                print(f"\n{candidate}")
+                if "reference" in row:
+                    print(f"  vs {row['reference']}")
+                previous = candidate
+            status = "FAIL" if row["failures"] else "PASS"
+            print(f"  {status}  {row['test']:16} {row['passed']}/{len(files)}  {row['bytes']:,} B matched")
+            for key, error in row["failures"].items():
+                print(f"        {key}: {error}")
+        print(f"\n{passed}/{total} byte-identical · {size:,} bytes matched · {elapsed} ms")
+    return int(passed != total)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+        print(f"parity: {error}", file=sys.stderr)
+        sys.exit(2)

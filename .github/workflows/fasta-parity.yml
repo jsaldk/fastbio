@@ -1,0 +1,50 @@
+name: FASTA output parity
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/public-fasta-parity-261228]
+    paths:
+      - 'parity'
+      - 'tests/parity/**'
+      - '.github/workflows/fasta-parity.yml'
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Test the runner and compare the release builds to saved outputs
+        run: |
+          python3 tests/parity/test_runner.py
+          ./parity --build
+      - name: Build original tools at pinned revisions
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir originals
+          source_tree() {
+            mkdir "$1"
+            curl --fail --silent --show-error --location --retry 3 "https://github.com/$2/archive/$3.tar.gz" |
+              tar -xz --strip-components=1 -C "$1"
+          }
+          source_tree seqtk lh3/seqtk 2ac30555a8501e43f42d607cff829bc48f28c8e7
+          make -C seqtk
+          cp seqtk/seqtk originals/
+          source_tree seqkit shenwei356/seqkit 9f6b0884db8a8acc4d463e2a3faaf20a6c8fd92d
+          (cd seqkit && go build -mod=readonly -o ../originals/seqkit ./seqkit)
+          source_tree yaggo gmarcais/yaggo d82dfb31049c67cb6ba2f1e8716f5987d275a46f
+          source_tree ufasta gmarcais/ufasta e99f8aa71475aa30212c5fb3b0d9746f1add00b2
+          cd ufasta
+          export RUBYLIB="$RUNNER_TEMP/yaggo/lib"
+          autoreconf -fi
+          ./configure YAGGO="$RUNNER_TEMP/yaggo/bin/yaggo"
+          make -j2
+          cp ufasta ../originals/
+      - name: Compare all stdout bytes to live upstream and reproduce saved outputs
+        run: |
+          ./parity --stock-dir "$RUNNER_TEMP/originals"
+          python3 tests/parity/capture.py "$RUNNER_TEMP/originals" | cmp tests/parity/expected.json -
