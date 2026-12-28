@@ -1,6 +1,6 @@
 """Build the opt-in probe and compare fresh encoder processes on local inputs."""
 import argparse
-import filecmp
+from diagnose import inspect
 import json
 import math
 import os
@@ -59,6 +59,7 @@ def main():
     parser.add_argument("--no-graphs", action="store_true")
     parser.add_argument("--algos", choices=("8", "16"), default="16")
     parser.add_argument("--exclude-node", required=True, help="excluded host or partition substring")
+    parser.add_argument("--fixed-first", action="store_true", help="diagnostic only: force heuristic zero in every arm")
     args = parser.parse_args()
     if not eligible(args.exclude_node, socket.gethostname(), os.environ):
         parser.error("excluded host or partition")
@@ -76,6 +77,7 @@ def main():
                     "-o", library], check=True)
 
     env = dict(os.environ, CUDA_EXACT_ALGOS=args.algos, CUDA_EXACT_TUNE="1")
+    env["FASTBIO_EXACT_FIXED_FIRST"] = str(int(args.fixed_first))
     env[name + "_CUDA_LIB"] = str(library)
     env.pop(name + "_DISABLE_GRAPHS", None)
     if args.no_graphs:
@@ -97,12 +99,25 @@ def main():
         row["device"] = device(raw, args.arch)
         if not result.stat().st_size:
             raise ValueError("empty encoder output")
-        if i and (row["device"] != rows[0]["device"] or row["checked"] != rows[0]["checked"] or
-                  not filecmp.cmp(gold, result, shallow=False)):
-            raise ValueError(f"batch or output mismatch on run {i}")
         rows.append(dict(row, tuned=tuned, audit_process_s=elapsed))
-        if i == 0:
-            gold = result
+    # Retain both stock repeats even if an earlier file differs.
+    evidence = inspect(out)
+    (out / "comparison.json").write_text(json.dumps(evidence, indent=2) + "\n")
+    if len(evidence["evidence"]) != 4 or not evidence["control_repeat_available"]:
+        raise ValueError("missing replay output")
+    for record in evidence["evidence"].values():
+        plans = record["incumbent"]
+        if (len(plans) < 4 or len(plans) != len(record["natural"]) or
+                any(not p.endswith(f"fixed={int(args.fixed_first)}") for p in plans)):
+            raise ValueError("missing plan diagnostics or unexpected fixed mode")
+    for item in evidence["comparisons"]:
+        if not item["same_device"] or not item["same_batches"] or item["file_diff"] is not None:
+            raise ValueError(f"replay rejected: {item}")
+    if args.fixed_first:
+        if any(not c["same_incumbents"] for c in evidence["comparisons"]):
+            raise ValueError("heuristic zero varies across processes")
+        print("Heuristic-zero diagnostic only. See comparison.json")
+        return
     paired = [rows[a]["sum_ms"] / rows[b]["sum_ms"] for a, b in ((0, 1), (3, 2))]
     report = dict(tool=args.tool, precision=args.precision, graph=not args.no_graphs,
                   arch=args.arch, job=os.getenv("SLURM_JOB_ID"), exact=True, runs=rows,

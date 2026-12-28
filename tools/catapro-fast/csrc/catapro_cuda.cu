@@ -774,6 +774,9 @@ struct GemmPlan {
                 return (s == CUBLAS_STATUS_SUCCESS) ? CUBLAS_STATUS_NOT_SUPPORTED : s;
             }
             algo = results[0].algo;
+#ifdef FASTBIO_EXACT_TUNE
+            int natural = 0;
+#endif
             has_algo = true;
             epilogue_relu = with_relu;
 
@@ -806,11 +809,20 @@ struct GemmPlan {
                     if (ms < best_ms) {
                         best_ms = ms;
                         algo = results[i].algo;
+#ifdef FASTBIO_EXACT_TUNE
+                        natural = i;
+#endif
                     }
                 }
                 cudaEventDestroy(ev0);
                 cudaEventDestroy(ev1);
             }
+#ifdef FASTBIO_EXACT_TUNE
+            const bool fixed = fb_probe::flag("FASTBIO_EXACT_FIXED_FIRST");
+            if (fixed) algo = results[0].algo;
+            if (!fb_probe::report_incumbent(algo, natural, M, N, K, fixed))
+                return CUBLAS_STATUS_INTERNAL_ERROR;
+#endif
             return CUBLAS_STATUS_SUCCESS;
         };
 

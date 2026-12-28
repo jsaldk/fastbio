@@ -31,6 +31,24 @@ inline bool report_device(const cudaDeviceProp& prop, int device) {
     return true;
 }
 
+// Log portable fields rather than opaque algorithm bytes or process pointers.
+inline bool report_incumbent(const cublasLtMatmulAlgo_t& algo, int natural,
+                             int m, int n, int k, bool fixed) {
+    auto field = [&](auto attr, int& value) {
+        size_t written = 0;
+        return cublasLtMatmulAlgoConfigGetAttribute(&algo, attr, &value,
+            sizeof(value), &written) == CUBLAS_STATUS_SUCCESS && written == sizeof(value);
+    };
+    int id, tile, split, reduction;
+    if (!field(CUBLASLT_ALGO_CONFIG_ID, id) || !field(CUBLASLT_ALGO_CONFIG_TILE_ID, tile) ||
+        !field(CUBLASLT_ALGO_CONFIG_SPLITK_NUM, split) ||
+        !field(CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, reduction)) return false;
+    std::fprintf(stderr, "fastbio_lt incumbent=%dx%dx%d index=%d id=%d tile=%d split=%d reduction=%d fixed=%d\n",
+                 m, n, k, fixed ? 0 : natural, id, tile, split, reduction, int(fixed));
+    std::fprintf(stderr, "fastbio_lt natural=%d\n", natural);
+    return true;
+}
+
 struct Plan {
     bool pending = false;
     bool use_winner = false;

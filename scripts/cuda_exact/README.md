@@ -50,3 +50,25 @@ checks fresh control, tuned, tuned and control processes. It requires identical
 output files and per-batch byte counts across runs. CUDA events measure encoder
 execution only. Process wall times include model loading, calibration and
 verification. Keep them separate from any production performance claim.
+
+### Diagnose a rejection
+
+Inspect an existing output directory without a GPU or a rerun.
+
+```bash
+python3 scripts/cuda_exact/diagnose.py "$OUT/squidly"
+```
+
+Pair 0/3 compares stock repeats and 1/2 compares tuned repeats. Missing old
+plan logs are reported as unknown. Every differing file fails, including
+metadata and signed zero. FP32 coordinates are zero-based. New runs finish
+all four processes before rejecting file differences so stock variability
+can be separated from tuned variability. See `comparison.json` for the
+device, batch and plan comparisons and the first differing byte.
+
+For a separate diagnostic add `--fixed-first` in a fresh directory. Each
+process still runs the original selection, records its natural index and
+uses heuristic zero as the incumbent for both arms. Reject unstable
+heuristic zero or any output difference. This mode produces no speedup or
+qualification result. A stable fixed diagnostic does not clear a normal
+replay failure or establish its cause.
