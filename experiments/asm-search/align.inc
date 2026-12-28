@@ -532,6 +532,9 @@ align_worker:
     .equ ROUND_ID,1
 .endif
 .ifdef STOCK_FOLD
+    mov rdi,rsp
+    mov rsi,rbp
+    call stock_fold_replay
     .equ ROUND_ID,1
 .endif
 .ifdef ROUND_ID

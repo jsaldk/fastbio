@@ -159,8 +159,6 @@ asm_sw_trace_band:
     jne .Lcheck_mode
     cmp DWORD PTR [rdi+124], 0
     jle .Linvalid
-    cmp QWORD PTR [rdi+48], 0
-    jne .Linvalid
     jmp .Lmode_ok
 .Lcheck_mode:
 .endif

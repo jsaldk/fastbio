@@ -35,6 +35,7 @@
 .equ BGOAL, 176
 .equ BPEAKQ, 184
 .equ BPEAKT, 192
+.equ BALT, 200               # secondary AA row in a 3Di + AA trace
 .equ BNEG, -1073741824
 
 .Lblock_trace:
@@ -44,7 +45,7 @@
     push r13
     push r14
     push r15
-    sub rsp,200
+    sub rsp,216
     mov rbp,rsp
     mov [rbp+BREQ],rdi
     mov [rbp+BRES],rsi
@@ -330,7 +331,7 @@
 .Lbexit:
     mov rdi,[rbp+BREQ]
     mov rsi,[rbp+BRES]
-    add rsp,200
+    add rsp,216
     pop r15
     pop r14
     pop r13
@@ -374,6 +375,17 @@
     ja .Lbbad_symbol
     imul rbx,r12
     add rbx,[rax+16]
+    mov rcx,[rax+48]
+    test rcx,rcx
+    jz .Lbalternate
+    mov rsi,[rax+56]
+    movzx esi,byte ptr [rsi+r11-1]
+    cmp esi,20
+    ja .Lbbad_symbol
+    imul rsi,r12
+    add rcx,rsi
+.Lbalternate:
+    mov [rbp+BALT],rcx
     lea rax,[r11-1]
     imul rax,r12
     add rax,[rbp+BDIR]
@@ -413,6 +425,12 @@
     or edi,ecx
     mov [r14+r10*8+4],esi
     movzx r9d,byte ptr [rbx+r10-1]
+    mov rcx,[rbp+BALT]
+    test rcx,rcx
+    jz .Lbcombined
+    movzx eax,byte ptr [rcx+r10-1]
+    add r9d,eax
+.Lbcombined:
     sub r9d,[rbp+BBIAS]
     add r9d,edx
     mov edx,[r14+r10*8]
