@@ -64,5 +64,54 @@ jobs:
         run: |
           make align OUT="$PWD/build/tiny-align" ALIGN_FLAGS='--defsym WINDOW=1024 --defsym READ_SIZE=37 --defsym BATCH=3'
           python3 -B check_align.py build
+      - name: Fetch pinned upstream GitHub examples and CPU reference releases
+        if: always() && !cancelled()
+        run: |
+          set -eu
+          mkdir -p build/stock
+          cd build/stock
+          curl --retry 3 -fsSL 'https://github.com/soedinglab/MMseqs2/releases/download/20-ae60e/mmseqs-linux-avx2.tar.gz' -o mmseqs-linux-avx2.tar.gz
+          echo '170e3e73e73449c43619ef9ee3de1401bc653df9ec3fe1761d00ee042846cc9d  mmseqs-linux-avx2.tar.gz' | sha256sum -c -
+          tar xzf mmseqs-linux-avx2.tar.gz 'mmseqs/bin/mmseqs'
+          curl --retry 3 -fsSL 'https://raw.githubusercontent.com/soedinglab/MMseqs2/ae60ef6964f3de689139bcfe290d9fad18f70b06/examples/DB.fasta' -o DB.fasta
+          test "$(git hash-object DB.fasta)" = 1689f24943ff3df1f949a232b17757d398205028
+          curl --retry 3 -fsSL 'https://raw.githubusercontent.com/soedinglab/MMseqs2/ae60ef6964f3de689139bcfe290d9fad18f70b06/examples/QUERY.fasta' -o QUERY.fasta
+          test "$(git hash-object QUERY.fasta)" = 2d0eec3d6a7db4810d5394e7262b55adbf231ee6
+          curl --retry 3 -fsSL 'https://github.com/steineggerlab/foldseek/releases/download/11-b853a93/foldseek-linux-avx2.tar.gz' -o foldseek-linux-avx2.tar.gz
+          echo '322a33e62ac13b63b5f467b825c3c295b129deb4e0f0a445122478fee07859cf  foldseek-linux-avx2.tar.gz' | sha256sum -c -
+          tar xzf foldseek-linux-avx2.tar.gz 'foldseek/bin/foldseek'
+          curl --retry 3 -fsSL 'https://raw.githubusercontent.com/steineggerlab/foldseek/b853a934220a12e4a1815dbc7640b88dc9f17c75/example/1tim.pdb.gz' -o 1tim.pdb.gz
+          test "$(git hash-object 1tim.pdb.gz)" = cbc71f16c2120e850358e2fcd697c038c2e00bcd
+          gzip -d 1tim.pdb.gz
+          curl --retry 3 -fsSL 'https://raw.githubusercontent.com/steineggerlab/foldseek/b853a934220a12e4a1815dbc7640b88dc9f17c75/example/8tim.pdb.gz' -o 8tim.pdb.gz
+          test "$(git hash-object 8tim.pdb.gz)" = 88f2445a5745d4fe046eebeded1258e960aad392
+          gzip -d 8tim.pdb.gz
+          grep -c '^>' DB.fasta
+          awk '/^>/{n++} n<=8' QUERY.fasta > queries.fa
+          awk '/^>/{n++} n>8 && n<=16' QUERY.fasta > confirm.fa
+      - name: Measure both complete commands with all fields and no row sorting
+        if: always() && !cancelled()
+        run: |
+          set -eu
+          d=build/stock
+          failed=0
+          for n in 1 4; do
+            for kind in aa ss; do
+              if [ "$kind" = aa ]; then
+                q="$d/queries.fa"; t="$d/DB.fasta"; name=mmseqs; binary=mmseqs-align
+              else
+                q="$d/1tim.pdb"; t="$d/8tim.pdb"; name=foldseek; binary=foldseek-pdb
+              fi
+              rc=0
+              python3 -B bench_align.py "$kind" "$q" "$t" "build/$kind-$n" "$d/$name/bin/$name" "build/$name-fast" "build/$binary" --threads "$n" || rc=$?
+              if [ "$rc" = 3 ]; then
+                echo "::warning::Ordered CLI parity unresolved for $kind at $n threads. No qualified speedup."
+                for label in asm stock fastbio; do head -c 310 "build/$kind-$n/$label-0.tsv"; echo; done
+              elif [ "$rc" != 0 ]; then
+                failed=1
+              fi
+            done
+          done
+          exit "$failed"
       - name: Twenty paired trials per alphabet on deterministic synthetic inputs
         run: python3 -B ci20.py

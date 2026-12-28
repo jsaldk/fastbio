@@ -11,6 +11,11 @@
 .equ DB_ROWS, 0
 .equ DB_N, 8
 .equ DB_MAX, 16
+.ifdef GAPPED
+.ifndef DUAL
+.equ SHUFFLE_DB,1
+.endif
+.endif
 
 .section .rodata
 usage:

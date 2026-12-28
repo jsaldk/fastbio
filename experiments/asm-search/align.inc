@@ -227,6 +227,9 @@ align_output:
     jae .Lnext_task_q
     lea rax, [rdx+rcx]
     mov esi, [r9+rax*8]
+.ifdef SHUFFLE_DB
+    rol esi, 5
+.endif
     sub rsi, [rip+target_start]
     cmp rsi, [rip+tdb+DB_N]
     jae .Lskip_task
@@ -305,6 +308,9 @@ align_worker:
     add rbp, [rip+hit_table]
     mov rax, [rip+winners]
     mov r13d, [rax+rbx*8]
+.ifdef SHUFFLE_DB
+    rol r13d, 5
+.endif
     sub r13, [rip+target_start]
     mov r14, r12
     shl r14, 4
