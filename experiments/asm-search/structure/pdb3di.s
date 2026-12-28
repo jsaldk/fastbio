@@ -11,6 +11,8 @@ bad: .ascii "pdb3di: invalid/unsupported PDB or I/O error; discard partial outpu
 .equ nbad,.-bad
 isa: .ascii "pdb3di: AVX2, FMA and OS vector support required\n"
 .equ nisa,.-isa
+.Lfd3: .asciz "--fd=3"
+.Lfd4: .asciz "--fd=4"
 alphabet: .ascii "ACDEFGHIKLMNPQRSTVWYX"
 .balign 8
 pinf: .quad 0x7ff0000000000000
@@ -79,12 +81,33 @@ _start:
     cpuid
     test ebx,32
     jz .Lcpu
+    # Private launcher mode. Both inherited outputs must be empty and
+    # sealable. Keep exclusive creation for ordinary path arguments.
+    mov rdi,[rsp+16]
+    lea rsi,[.Lfd3]
+    call match_fd_arg
+    test eax,eax
+    jz .Lnormal
+    mov rdi,[rsp+24]
+    lea rsi,[.Lfd4]
+    call match_fd_arg
+    test eax,eax
+    jz failure
+    mov edi,3
+    call check_memfd
+    mov edi,4
+    call check_memfd
+    mov DWORD PTR [fd_aa],3
+    mov DWORD PTR [fd_ss],4
+    jmp .Linputs
+.Lnormal:
     mov rdi,[rsp+16]
     call create
     mov [fd_aa],eax
     mov rdi,[rsp+24]
     call create
     mov [fd_ss],eax
+.Linputs:
     lea r15,[rsp+32]
 .Lfile:
     mov rdi,[r15]
@@ -199,6 +222,34 @@ _start:
     call close_fd
     xor edi,edi
     jmp quit
+
+match_fd_arg:
+    mov al,[rdi]
+    cmp al,[rsi]
+    jne .Lplain_arg
+    inc rsi
+    inc rdi
+    test al,al
+    jnz match_fd_arg
+    mov eax,1
+    ret
+.Lplain_arg:
+    xor eax,eax
+    ret
+check_memfd:
+    mov eax,72                      # fcntl(F_GET_SEALS)
+    mov esi,1034
+    xor edx,edx
+    syscall
+    and rax,-33                     # allow F_SEAL_EXEC on noexec systems
+    jne failure
+    mov eax,8                       # lseek(fd,0,SEEK_END)
+    xor esi,esi
+    mov edx,2
+    syscall
+    test rax,rax
+    jne failure
+    ret
 
 # Create fresh regular files only. Do not truncate caller data.
 create:

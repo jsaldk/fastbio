@@ -27,3 +27,20 @@ python3 -B check.py build query.pdb target1.pdb target2.pdb
 ```
 
 The check target builds a separate reference executable against the repository's existing Foldseek library using Cargo in offline mode. It never links the reference into pdb3di. The generated inputs exercise residue numbers, insertion codes, missing atoms, glycine, odd tails, multiple chains, CRLF, a window split inside a record and unsupported records. The optional second command compares real user-selected structures. Both compare complete names and residue bytes in both files and fail on any discrepancy. Numerical differences around nearest-neighbor and centroid ties remain possible until checked against the selected native reference. A successful encoder comparison alone does not establish full search equivalence.
+
+## Optional PDB search launcher
+
+The same build produces a second static executable, `foldseek-pdb`. Install the separate dual-input assembly `foldseek-align` binary in the same directory as `foldseek-pdb` and `pdb3di`. The launcher takes a thread count, K, score floor, correction flag, one query path and one or more target paths.
+
+```bash
+build/foldseek-pdb 8 10 1 0 query.pdb target1.pdb target2.pdb > hits.tsv
+```
+
+The launcher resolves siblings via Linux procfs. It first runs pdb3di on the query and then on all targets in order. The private output pair `--fd=3 --fd=4` is reserved for empty, sealable inherited files. Four anonymous memory-backed files hold the complete AA and 3Di FASTA pairs. Plan for those files in the job's memory limit in addition to the per-chain workspace and aligner's own allocations. Each pair is sealed against writes before reuse. No named intermediate files or shell are involved. A failed encoder, missing executable or failed seal returns status 2. Success replaces the launcher with the aligner, forwarding its stdout, stderr and exit status. Only use results from a successful run. This mode requires Linux memfd_create, sealing, procfs and open standard streams. The thread count controls the aligner. The two encoding passes run serially.
+
+```bash
+python3 -B pipeline.py build
+python3 -B pipeline.py build /path/to/foldseek-align
+```
+
+The first command also runs during `make check`. It tests the real native encoder and launcher with a test-only aligner that validates the exact four file payloads, seals, options, status propagation and failure handling. The second command additionally checks both correction settings against a direct invocation of the supplied aligner with named FASTA files. These are integration checks. Independent comparisons against stock and FastBio are required to establish hit parity.
