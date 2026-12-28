@@ -19,7 +19,11 @@
 .endif
 
 # Result layout. First 88 bytes per entry are owned by asm_sw_trace.
+.ifdef ARENA
+.equ HIT, 320
+.else
 .equ HIT, 192
+.endif
 .equ BITS, 88
 .equ EVAL, 96
 .equ EVTXT,104
@@ -438,6 +442,23 @@ align_worker:
     lea rsi, [rsi*2+1]
     mov [rsp+112], rsi
     lea r14, [rax+rsi]
+.ifdef ARENA
+    # Reserve private reverse storage after the worst-case forward
+    # CIGAR. Never alias it with directions or the current path.
+    mov [rsp+144], r14
+.ifdef STOCK_FOLD
+    imul rax, [rsp], 43
+    add r14, rax
+    mov rax, [rsp+8]
+    lea r14, [r14+rax*2]
+.else
+.ifndef DUAL
+    imul rax, [rsp], 22
+    add r14, rax
+    add r14, [rsp+8]
+.endif
+.endif
+.endif
     cmp r14, [rsp+128]
     jbe .Ltrace_space
     mov rsi, [rsp+128]
@@ -460,6 +481,9 @@ align_worker:
     mov [rsp+88], rax
 .Ltrace_space:
     mov rax, [rsp+88]
+.ifdef ARENA
+    add [rsp+144], rax
+.endif
     add rax, [rsp+96]
     mov [rsp+104], rax
 .ifndef DUAL
@@ -600,8 +624,18 @@ align_worker:
     mov rsi, r14
     add rsi, r15
     jc failure
+.ifdef ARENA
+    # Most short CIGARs and IDs fit directly in the retained hit.
+    cmp rsi, HIT-192
+    ja .Llarge_hit
+    mov qword ptr [rbp+SIZE], 0
+    lea rax, [rbp+192]
+    jmp .Lhit_ready
+.Llarge_hit:
+.endif
     mov [rbp+SIZE], rsi
     call alloc
+.Lhit_ready:
     mov [rbp+STORAGE], rax
     mov rdi, rax
     mov rsi, [rsp+104]
@@ -753,7 +787,12 @@ report_query:
     mov r14, rdi
     mov rdi, [rbp+STORAGE]
     mov rsi, [rbp+SIZE]
+.ifdef ARENA
+    test rsi, rsi
+    jz .Lhit_released
+.endif
     call release
+.Lhit_released:
     mov rdi, r14
     inc r13
     jmp .Lreport_row

@@ -86,6 +86,9 @@ def main():
     p.add_argument("--timeout", type=int, default=3600)
     p.add_argument("--samples", type=int, default=1)
     p.add_argument("--pairs", type=int, default=4)
+    p.add_argument("--enhanced", action="store_true", help="use inline hit storage, shared scratch and guarded wide prefilter")
+    p.add_argument("--fixed", type=int, nargs=2, metavar=("KERNEL","PLAN"),
+                   help="confirm one frozen configuration instead of tuning")
     p.add_argument("--weights", type=Path, default=HERE/"build/stock-asm/data/evalue_nn.kerasify")
     a = p.parse_args()
     if not (1 <= a.threads <= 256 and a.samples >= 1 and a.timeout >= 1
@@ -170,13 +173,22 @@ def main():
     baseline = measure(ref,"reference-warm",a.threads,True)
     anchor = sha(fixed)
     todo = {(k,b) for k in range(5) for b in range(4)}
+    if a.fixed is not None:
+        if tuple(a.fixed) not in todo:
+            p.error("invalid fixed kernel and plan")
+        todo = {tuple(a.fixed)}
+    attempts = len(todo)
     results, candidates, digests = [], {}, set()
-    for i in range(1,21):
+    for i in range(1,attempts+1):
         k,b = order(todo,[dict(x,ratio=x.get("trial_rate",0)) for x in results])
         todo.remove((k,b))
         dst = root/f"trial-{i:02}"
         dst.mkdir()
         knob,splits,features = flags(a.kind,stock,k)
+        if a.enhanced:
+            features += ("ARENA=1",)
+            if knob:
+                features += ("WIDE=1",)
         item = dict(iteration=i,kernel=k,plan=b,sizes=PLANS[b],splits=splits,
                     features=features,valid=False,completed=False)
         try:
@@ -206,7 +218,8 @@ def main():
     def save():
         (root/"summary.json").write_text(json.dumps(report,indent=2))
         print("SUMMARY",json.dumps(report),flush=True)
-    if report["completed"]!=20 or not valid:
+    report.update(enhanced=a.enhanced, fixed=a.fixed)
+    if report["completed"]!=attempts or not valid:
         save()
         raise SystemExit(2)
     best = min(valid,key=lambda x:x["median_s"])

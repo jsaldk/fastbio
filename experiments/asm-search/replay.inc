@@ -29,9 +29,13 @@ replay_start:
     # identity aliases the already reversed AA target. No extra DP map.
     add r13,r14
 .endif
+.ifdef ARENA
+    mov rbx,[r12+144]
+.else
     mov rsi,r13
     call alloc
     mov rbx,rax
+.endif
     mov rdi,rsp
     mov rsi,r12
     mov ecx,16
@@ -278,9 +282,11 @@ replay_start:
     add [rbp+24],r15
     add [rbp+32],r15
 .Lreplayed:
+.ifndef ARENA
     mov rdi,rbx
     mov rsi,r13
     call release
+.endif
     add rsp,232
     pop r15
     pop r14

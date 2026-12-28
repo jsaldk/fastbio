@@ -620,7 +620,11 @@ worker:
     mov rsi, r13
     mov edx, ebx
 .ifdef LONG_MANY
+.ifdef WIDE
+    call fs_asm_wide_many
+.else
     call fs_asm_long_many
+.endif
 .else
     call fs_asm_many
 .endif
@@ -846,3 +850,7 @@ quit:
     syscall
     ud2
 .section .note.GNU-stack,"",@progbits
+
+.ifdef WIDE
+.include "widest.s"
+.endif

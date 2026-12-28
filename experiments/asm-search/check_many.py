@@ -102,13 +102,15 @@ end_control:
 """
 
 
-def build(tmp, scorer, long_mode, knob):
+def build(tmp, scorer, long_mode, knob, wide=False):
     control = tmp/"control.s"
     control.write_text(CONTROL)
     objects = []
     sources = [HERE/"many.s", scorer, control]
     if long_mode:
         sources.append(HERE/"longmany.s")
+    if wide:
+        sources.append(HERE/"widest.s")
     for i, src in enumerate(sources):
         obj = tmp/f"part{i}.o"
         options = ["--defsym", f"KNOB={knob}"] if src == scorer else []
@@ -119,6 +121,8 @@ def build(tmp, scorer, long_mode, knob):
             "-o", lib], check=True)
     obj = c.CDLL(str(lib))
     pair = obj.many_control, (obj.fs_asm_long_many if long_mode else obj.fs_asm_many)
+    if wide:
+        pair = obj.many_control, obj.fs_asm_wide_many
     for func in pair:
         func.argtypes = [PTR, SIZE, BYTE, PTR, SIZE, PTR]
         func.restype = c.c_int
@@ -191,6 +195,18 @@ def cases(long_mode):
 
     if long_mode:
         yield bytes(21*385), 20, []
+        for width in range(1,25):
+            for delta in (-63,0,1):
+                n = width*64+delta
+                p = random_bytes(31,21*n)
+                yield p, 16, [random_bytes(21,k) for k in (3,19,68)]
+                yield p, 5, [b"\x00"*120+b"\x15"]
+        for n in (449,768,1291,1536):
+            p = bytearray(21*n)
+            # Unique peak crosses all four 128-bit lanes.
+            for j in range(182):
+                p[(j%21)*n+n-182+j] = 11
+            yield p,10,[bytes(j%21 for j in range(182))]
         for width in range(1, 13):
             for delta in (-31, 0):
                 n = 768 + 32*width + delta
@@ -263,9 +279,14 @@ if __name__ == "__main__":
     parser.add_argument("--bench", action="store_true")
     parser.add_argument("--long", action="store_true", help="use fs_asm_long_many")
     parser.add_argument("--knob", type=int, choices=range(5), default=0)
+    parser.add_argument("--wide", action="store_true", help="dispatch AVX-512BW when available")
     args = parser.parse_args()
+    if args.wide:
+        args.long = True
+        from check_fastscore512 import supported
+        print("AVX-512BW enabled on all CPUs", supported(), flush=True)
     with tempfile.TemporaryDirectory() as work:
-        functions = build(Path(work), args.scorer, args.long, args.knob)
+        functions = build(Path(work), args.scorer, args.long, args.knob, args.wide)
         check(functions, args.long)
         if args.bench:
             benchmark(functions, args.long)

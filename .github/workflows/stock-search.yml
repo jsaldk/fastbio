@@ -11,7 +11,7 @@ jobs:
   native:
     if: "!contains(github.event.head_commit.message, '[paired20]')"
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 40
     defaults:
       run:
         working-directory: experiments/asm-search
@@ -26,6 +26,8 @@ jobs:
             /tools/foldseek-fast/
       - name: Check striped endpoints, tied scores and saturation fallback
         run: python3 -B test_trace.py
+      - name: Guard pages for striped AVX-512BW and AVX2 fallback
+        run: python3 -B check_many.py --wide --knob 4 fastscore.s --bench
       - name: Check stock trace assembly before fetching data
         run: as --64 --fatal-warnings --defsym VECTOR_TRACE=1 --defsym STOCK_MM=1 -I . -o "$RUNNER_TEMP/trace.o" trace.s
       - name: Check adaptive blocks, tied peaks and score misses
@@ -36,14 +38,14 @@ jobs:
           bash fetch_examples.sh
       - name: Build control and stock compatibility programs
         run: |
-          make align ALIGN_FLAGS='--defsym ENDPOINT=2 --defsym EARLY=1'
-          make stock-align ALIGN_FLAGS='--defsym ENDPOINT=2 --defsym EARLY=1'
+          make align ALIGN_FLAGS='--defsym ENDPOINT=2 --defsym EARLY=1 --defsym ARENA=1 --defsym WIDE=1'
+          make stock-align ALIGN_FLAGS='--defsym ENDPOINT=2 --defsym EARLY=1 --defsym ARENA=1 --defsym WIDE=1'
       - name: Record phase costs separately from command timings
         run: |
           set -eu
           for variant in original optimized; do
             flags="--defsym PHASES=1"
-            if [ "$variant" = optimized ]; then flags="$flags --defsym ENDPOINT=2 --defsym EARLY=1"; fi
+            if [ "$variant" = optimized ]; then flags="$flags --defsym ENDPOINT=2 --defsym EARLY=1 --defsym ARENA=1 --defsym WIDE=1"; fi
             dir="$PWD/build/$variant"
             make align OUT="$dir" ALIGN_FLAGS="$flags" >/dev/null
             echo "PHASES $variant (ns) total prefilter rank gapped report"
@@ -53,8 +55,57 @@ jobs:
           done
           cmp build/original/aa.tsv build/optimized/aa.tsv
           cmp build/original/ss.tsv build/optimized/ss.tsv
+      - name: Check out an independent FastBio main for command and scorer references
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 262b2dca8e17850554d390925573c661264e8fc5
+          path: control
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /tools/mmseqs-fast/
+            /tools/foldseek-fast/
+      - name: Build the pinned FastBio reference offline
+        run: |
+          set -eu
+          here="$PWD"
+          root="$GITHUB_WORKSPACE/control"
+          cd "$root/tools/mmseqs-fast"
+          for src in csrc/*.c; do
+            flags=""
+            case "$src" in
+              *_avx512.c) flags="-mavx512f -mavx512bw -mavx512vl -mavx512dq -mavx2 -mfma -mbmi2 -mpopcnt" ;;
+              *_avx2.c) flags="-mavx2 -mfma -mbmi2 -mpopcnt" ;;
+            esac
+            cc -O3 -Icsrc -fno-math-errno -fPIC $flags -c "$src" -o "$here/build/$(basename "$src").o"
+          done
+          ar rcs "$here/build/libscore.a" "$here"/build/*.c.o
+          CARGO_PKG_VERSION=0.3.0 CARGO_MANIFEST_DIR="$PWD" rustc --edition 2021 -O -C panic=abort --crate-type=lib --crate-name mmseqs_fast src/lib.rs -o "$here/build/libmmseqs_fast.rlib"
+          cd "$here"
+          cd "$root/tools/foldseek-fast"
+          cargo build --locked --offline --release --lib --target-dir "$here/build/fs"
+          cd "$here"
+          export CARGO_PKG_VERSION=0.3.0
+          rustc --edition 2021 -O -C panic=abort --extern mmseqs_fast=build/libmmseqs_fast.rlib -L build -l static=score "$root/tools/mmseqs-fast/src/main.rs" -o build/mmseqs-fast
+          rustc --edition 2021 -O -C panic=abort --extern foldseek_fast=build/fs/release/libfoldseek_fast.rlib -L dependency=build/fs/release/deps "$root/tools/foldseek-fast/src/main.rs" -o build/foldseek-fast
+      - name: Boundary tests and one-thread stock controls
+        run: |
+          set -eu
+          make align OUT="$PWD/build/baseline"
+          make align OUT="$PWD/build/tiny-align" ALIGN_FLAGS='--defsym ENDPOINT=2 --defsym EARLY=1 --defsym ARENA=1 --defsym WIDE=1 --defsym REUSE_LIMIT=8192 --defsym BATCH=3 --defsym READ_SIZE=37 --defsym WINDOW=1024'
+          python3 -B check_buffers.py build
+          python3 -B check_align.py build
+          d=build/stock
+          python3 -B paired20.py ss stock "$d/panel0.pdb" "$d/panel1.pdb" "$d/foldseek/bin/foldseek" build/ss-stock --threads 1 --samples 5 --enhanced
+          python3 -B paired20.py ss fastbio "$d/panel0.pdb" "$d/panel1.pdb" build/foldseek-fast build/ss-fastbio --threads 4 --samples 5 --enhanced
       - name: Compare original bytes on both workloads
         run: python3 -B check_stock.py build --strict
       - name: Verify the stock model maths independently
         if: always()
         run: python3 -B test_stock_eval.py
+      - name: Matched confirmation on 65 queries for the new prefilter
+        run: |
+          set -eu
+          d=build/stock
+          python3 -B paired20.py aa fastbio "$d/confirm.fa" "$d/DB.fasta" build/mmseqs-fast build/aa-fastbio --threads 4 --fixed 3 1 --enhanced
+          python3 -B paired20.py aa stock "$d/confirm.fa" "$d/DB.fasta" "$d/mmseqs/bin/mmseqs" build/aa-stock --threads 1 --fixed 3 1 --enhanced

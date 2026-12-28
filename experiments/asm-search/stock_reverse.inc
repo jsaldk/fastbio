@@ -105,9 +105,13 @@ stock_fold_replay:
     mov r15,[rbp+32]
     imul r13,r14,43
     lea r13,[r13+r15*2]
+.ifdef ARENA
+    mov rbx,[r12+144]
+.else
     mov rsi,r13
     call alloc
     mov rbx,rax
+.endif
     mov rdi,rsp
     mov rsi,r12
     mov ecx,16
@@ -162,9 +166,11 @@ stock_fold_replay:
     lea rdi,[rbp+40]
     mov ecx,6
     rep movsq
+.ifndef ARENA
     mov rdi,rbx
     mov rsi,r13
     call release
+.endif
     add rsp,232
     pop r15
     pop r14
