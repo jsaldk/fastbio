@@ -33,6 +33,18 @@ impl Mmap {
         if len == 0 {
             return Ok(Mmap { ptr: std::ptr::null(), len: 0 });
         }
+        // Only the residue volume is scanned sequentially. Metadata and
+        // header files are revisited by OID during traceback and formatting.
+        #[cfg(all(feature = "stream-sequential", target_os = "linux", target_pointer_width = "64"))]
+        if path.extension().and_then(|s| s.to_str()) == Some("psq") {
+            extern "C" {
+                fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) -> c_int;
+            }
+            const POSIX_FADV_SEQUENTIAL: c_int = 2;
+            // SAFETY: this live descriptor belongs only to this mapping.
+            // Advice is optional. Do not evict pages shared with other jobs.
+            unsafe { posix_fadvise(file.as_raw_fd(), 0, 0, POSIX_FADV_SEQUENTIAL); }
+        }
         // SAFETY: fd is valid for the duration of the call; the mapping outlives the fd by POSIX rules.
         let p = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, file.as_raw_fd(), 0) };
         if p as isize == -1 {

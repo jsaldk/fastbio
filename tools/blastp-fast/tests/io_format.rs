@@ -457,3 +457,29 @@ fn inline_subject_run() {
     assert_same(&pairwise(&queries, &results, &subjects, 500, 250), INLINE_O0.as_bytes(), "inline -outfmt 0");
     assert_same(&tabular(&format!("7 {}", ALL_FIELDS), &queries, &results, &subjects), INLINE_O7.as_bytes(), "inline -outfmt 7");
 }
+
+
+/// Exercise the CPU writer through the CLI against recorded BLAST+ HSPs,
+/// including a no-hit query, real gaps, a multi-byte delimiter and a fallback.
+#[cfg(feature = "stream-tabular")]
+#[test]
+fn streamed_reports_match_inline_hsps() {
+    let queries = parse_fasta(INLINE_QUERY.as_bytes(), "Query_").unwrap().queries;
+    let subjects = SubjectSet::new("s.fa", parse_fasta(INLINE_SUBJECTS.as_bytes(), "Subject_").unwrap().queries);
+    let results = parse_hsps(INLINE_HSPS, queries.len());
+    let dir = std::env::temp_dir().join(format!("blastp-rows-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("q.fa"), INLINE_QUERY).unwrap();
+    std::fs::write(dir.join("s.fa"), INLINE_SUBJECTS).unwrap();
+    for fmt in ["6", "7", "10", "6 delim=:: std", "6 qseqid sseqid btop"] {
+        let run = std::process::Command::new(env!("CARGO_BIN_EXE_blastp-fast"))
+            .args(["--device", "cpu", "-query", "q.fa", "-subject", "s.fa", "-outfmt", fmt])
+            .env_remove("BATCH_SIZE")
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "format {fmt}: {:?}", run.stderr);
+        assert_same(&run.stdout, &tabular(fmt, &queries, &results, &subjects), fmt);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

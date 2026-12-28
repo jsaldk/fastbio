@@ -232,12 +232,17 @@ pub fn run(args: &Args) -> Result<(), String> {
     };
     let output = if pairwise { Output::Pairwise } else { Output::Tabular(Tabular::new(&outfmt)?) };
 
+    #[cfg(feature = "stream-tabular")]
+    let stream_rows = gpu_engine.is_none() && matches!(&output, Output::Tabular(t) if t.can_stream());
+    #[cfg(not(feature = "stream-tabular"))]
+    let stream_rows = false;
+    let capacity = if stream_rows { 128 << 10 } else { 1 << 20 };
     let mut out: Box<dyn Write> = match &args.out {
         Some(p) if p != "-" => Box::new(std::io::BufWriter::with_capacity(
-            1 << 20,
+            capacity,
             std::fs::File::create(p).map_err(|e| format!("cannot create {p}: {e}"))?,
         )),
-        _ => Box::new(std::io::BufWriter::with_capacity(1 << 20, std::io::stdout())),
+        _ => Box::new(std::io::BufWriter::with_capacity(capacity, std::io::stdout())),
     };
     let mut gumbel: Option<Gumbel> = None;
 
@@ -252,7 +257,8 @@ pub fn run(args: &Args) -> Result<(), String> {
                   setups: Vec<QuerySetup>,
                   prelim: Vec<Vec<HspList>>,
                   prolog: bool,
-                  gumbel: Option<Gumbel>|
+                  gumbel: Option<Gumbel>,
+                  _sink: Option<&mut dyn Write>|
      -> Result<Vec<u8>, String> {
         let batch: &[Query] = &queries[range];
         let tt = Instant::now();
@@ -267,7 +273,7 @@ pub fn run(args: &Args) -> Result<(), String> {
             crate::tb_engine::traceback_parallel(&pairs, &subj, prelim, &opts, threads)?
         };
         *t_tb.lock().unwrap() += tt.elapsed().as_secs_f64();
-        let mut buf: Vec<u8> = Vec::with_capacity(1 << 20);
+        let mut buf: Vec<u8> = Vec::with_capacity(if stream_rows { 512 } else { 1 << 20 });
         match &output {
             Output::Tabular(tab) => {
                 let ctx = TabularContext {
@@ -276,6 +282,14 @@ pub fn run(args: &Args) -> Result<(), String> {
                     matrix: &display_matrix,
                     hitlist_size: opts.max_target_seqs,
                 };
+                #[cfg(feature = "stream-tabular")]
+                if stream_rows {
+                    let sink = _sink.expect("CPU formatter needs the ordered output writer");
+                    for (q, r) in batch.iter().zip(&results) {
+                        tab.stream_query(sink, &mut buf, &ctx, q, r)?;
+                    }
+                    return Ok(Vec::new());
+                }
                 for (q, r) in batch.iter().zip(&results) {
                     tab.write_query(&mut buf, &ctx, q, r)?;
                 }
@@ -344,9 +358,9 @@ pub fn run(args: &Args) -> Result<(), String> {
             let g = gumbel;
             let finish = &finish;
             if overlap {
-                pending = Some(sc.spawn(move || finish(range, setups, prelim, prolog, g)));
+                pending = Some(sc.spawn(move || finish(range, setups, prelim, prolog, g, None)));
             } else {
-                let b = finish(range, setups, prelim, prolog, g)?;
+                let b = finish(range, setups, prelim, prolog, g, Some(out.as_mut()))?;
                 out.write_all(&b).map_err(|e| format!("write: {e}"))?;
             }
         }

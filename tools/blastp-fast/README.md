@@ -75,6 +75,10 @@ On CPU, runtime-dispatched C11 AVX-512/AVX2 SIMD plus `O(N)` interval-tree and c
 indexing cut 500-query wall time by 2.4x over unmodified NCBI `blastp` 2.9.0 while keeping
 byte-for-byte identical output.
 
+## Experimental CPU output path
+
+[Streaming tabular reports and optional sequence read-ahead](docs/STREAM.md) are available behind Cargo features. The default executable is unchanged.
+
 ## Drop-in usage
 
 ```bash
