@@ -89,3 +89,18 @@ align-check: align
 	python3 -B $(HERE)/test_stats.py
 	$(MAKE) -C $(HERE)/structure OUT=$(abspath $(OUT)) check
 	python3 -B $(HERE)/structure/pipeline.py $(OUT) $(OUT)/foldseek-align
+
+# Supply the original evalue_nn.kerasify from the pinned Foldseek tree.
+STOCK_OUT ?= $(OUT)/stock-asm
+.PHONY: stock-align
+stock-align: | $(OUT)
+	@test "$$(git hash-object "$(STOCK_OUT)/data/evalue_nn.kerasify")" = 8463f6d19d9cb4ed6e11dcd69e3950129abec369
+	$(MAKE) align OUT=$(abspath $(STOCK_OUT)) AS='$(AS) --defsym STOCK_MM=1'
+	$(AS) --64 --fatal-warnings -I $(STOCK_OUT) $(EVAL_FLAGS) -o $(STOCK_OUT)/stock_eval.o $(HERE)/stock_eval.s
+	$(AS) --64 --fatal-warnings -I $(HERE) --defsym STREAM=1 --defsym GAPPED=1 --defsym MANY=1 --defsym LONG_MANY=1 --defsym SPLITS=4 --defsym DUAL=1 --defsym THREE_DI=1 --defsym STOCK_FOLD=1 $(ALIGN_FLAGS) -o $(STOCK_OUT)/stock-fold.o $(HERE)/search.s
+	$(LD) -static -z noexecstack -o $(STOCK_OUT)/foldseek-align $(STOCK_OUT)/stock-fold.o $(STOCK_OUT)/gscore.o $(STOCK_OUT)/many.o $(STOCK_OUT)/longmany.o $(STOCK_OUT)/trace.o $(STOCK_OUT)/stats.o $(STOCK_OUT)/stock_eval.o
+	@readelf -lW $(STOCK_OUT)/foldseek-align > $(STOCK_OUT)/foldseek-align.headers
+	@! grep -Eq 'INTERP|DYNAMIC' $(STOCK_OUT)/foldseek-align.headers
+	@nm -u $(STOCK_OUT)/foldseek-align > $(STOCK_OUT)/foldseek-align.undefined
+	@test ! -s $(STOCK_OUT)/foldseek-align.undefined
+	sha256sum $(STOCK_OUT)/foldseek-align

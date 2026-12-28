@@ -1,0 +1,62 @@
+name: Compare mode 1 assembly with pinned stock releases
+on:
+  push:
+    branches: [perf/stock-search-parity-261228]
+    paths:
+      - 'experiments/asm-search/**'
+      - '.github/workflows/stock-search.yml'
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: experiments/asm-search
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /experiments/asm-search/
+            /tools/mmseqs-fast/
+            /tools/foldseek-fast/
+      - name: Fetch pinned upstream GitHub examples and CPU reference releases
+        if: success()
+        run: |
+          set -eu
+          mkdir -p build/stock
+          cd build/stock
+          curl --retry 4 --retry-all-errors -fsSL 'https://github.com/soedinglab/MMseqs2/releases/download/20-ae60e/mmseqs-linux-avx2.tar.gz' -o mmseqs-linux-avx2.tar.gz
+          echo '170e3e73e73449c43619ef9ee3de1401bc653df9ec3fe1761d00ee042846cc9d  mmseqs-linux-avx2.tar.gz' | sha256sum -c -
+          tar xzf mmseqs-linux-avx2.tar.gz 'mmseqs/bin/mmseqs'
+          curl --retry 4 --retry-all-errors -fsSL 'https://raw.githubusercontent.com/soedinglab/MMseqs2/ae60ef6964f3de689139bcfe290d9fad18f70b06/examples/DB.fasta' -o DB.fasta
+          test "$(git hash-object DB.fasta)" = 1689f24943ff3df1f949a232b17757d398205028
+          curl --retry 4 --retry-all-errors -fsSL 'https://raw.githubusercontent.com/soedinglab/MMseqs2/ae60ef6964f3de689139bcfe290d9fad18f70b06/examples/QUERY.fasta' -o QUERY.fasta
+          test "$(git hash-object QUERY.fasta)" = 2d0eec3d6a7db4810d5394e7262b55adbf231ee6
+          curl --retry 4 --retry-all-errors -fsSL 'https://github.com/steineggerlab/foldseek/releases/download/11-b853a93/foldseek-linux-avx2.tar.gz' -o foldseek-linux-avx2.tar.gz
+          echo '322a33e62ac13b63b5f467b825c3c295b129deb4e0f0a445122478fee07859cf  foldseek-linux-avx2.tar.gz' | sha256sum -c -
+          tar xzf foldseek-linux-avx2.tar.gz 'foldseek/bin/foldseek'
+          curl --retry 4 --retry-all-errors -fsSL 'https://raw.githubusercontent.com/steineggerlab/foldseek/b853a934220a12e4a1815dbc7640b88dc9f17c75/example/1tim.pdb.gz' -o 1tim.pdb.gz
+          test "$(git hash-object 1tim.pdb.gz)" = cbc71f16c2120e850358e2fcd697c038c2e00bcd
+          gzip -d 1tim.pdb.gz
+          curl --retry 4 --retry-all-errors -fsSL 'https://raw.githubusercontent.com/steineggerlab/foldseek/b853a934220a12e4a1815dbc7640b88dc9f17c75/example/8tim.pdb.gz' -o 8tim.pdb.gz
+          test "$(git hash-object 8tim.pdb.gz)" = 88f2445a5745d4fe046eebeded1258e960aad392
+          gzip -d 8tim.pdb.gz
+          grep -c '^>' DB.fasta
+          awk '/^>/{n++} n<=8' QUERY.fasta > queries.fa
+          awk '/^>/{n++} n>8 && n<=73' QUERY.fasta > confirm.fa
+          test "$(grep -c '^>' confirm.fa)" = 65
+          mkdir -p ../stock-asm/data
+          curl --retry 4 --retry-all-errors -fsSL 'https://raw.githubusercontent.com/steineggerlab/foldseek/b853a934220a12e4a1815dbc7640b88dc9f17c75/data/evalue_nn.kerasify' -o ../stock-asm/data/evalue_nn.kerasify
+      - name: Build control and stock compatibility programs
+        run: |
+          make align
+          make stock-align
+      - name: Compare original bytes on both workloads
+        run: python3 -B check_stock.py build
+      - name: Verify the stock model maths independently
+        if: always()
+        run: python3 -B test_stock_eval.py

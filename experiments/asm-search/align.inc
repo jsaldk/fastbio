@@ -2,7 +2,12 @@
 # list restricted to retained pairs in the current decoded window.
 .extern asm_sw_trace
 .extern asm_hit_stats
+.ifdef STOCK_FOLD
+.include "stock_profile.inc"
+.section .text
+.else
 .include "align_profile.inc"
+.endif
 .ifndef DUAL
 .include "screen.inc"
 .endif
@@ -31,9 +36,9 @@ sorted_pairs: .skip 8
 eval_limit: .double 10.0
 .else
 eval_limit: .double 0.001
+.endif
 thousand: .float 1000.0
 dhalf: .double 0.5
-.endif
 .section .text
 
 # Preserve AL and the cursor registers. Only the first FASTA header
@@ -181,7 +186,12 @@ align_output:
     je .Lbuilt
     mov r14, [r13+8]
 .ifdef DUAL
+.ifdef STOCK_FOLD
+    imul rsi,r14,89
+    add rsi,8
+.else
     imul rsi, r14, 44
+.endif
 .else
     imul rsi, r14, 22
     cmp r14, 32
@@ -215,6 +225,9 @@ align_output:
     call gapped_aa_profile
 .endif
     mov [r12+16], rax
+.ifdef STOCK_FOLD
+    call stock_prepare
+.endif
 .ifndef DUAL
     cmp r14, 32
     jb .Lbuilt
@@ -325,7 +338,7 @@ align_worker:
     push r13
     push r14
     push r15
-    sub rsp, 136
+    sub rsp, 152
     mov qword ptr [rsp+88], 0
     mov qword ptr [rsp+128], 0
 .Ltake_pair:
@@ -359,6 +372,10 @@ align_worker:
     shl r15, 4
     mov rax, [rip+qdb+DB_ROWS]
     mov rdx, [rax+r14+8]
+.ifdef STOCK_FOLD
+    mov rcx,[rax+r14]
+    mov [rsp+136],rcx
+.endif
     mov [rsp], rdx
     mov rax, [rip+tdb+DB_ROWS]
     mov rsi, [rax+r15+8]
@@ -380,8 +397,13 @@ align_worker:
     mov rdi, [rax+r15]
     mov [rsp+56], rdi
     mov rax, [rip+qaa+DB_ROWS]
+.ifdef STOCK_FOLD
+    mov qword ptr [rsp+72],10
+    mov qword ptr [rsp+80],1
+.else
     mov qword ptr [rsp+72], 20
     mov qword ptr [rsp+80], 2
+.endif
     mov qword ptr [rsp+120], 1
 .else
     mov qword ptr [rsp+48], 0
@@ -452,6 +474,7 @@ align_worker:
     mov r8, [rip+db_residues]
     lea r9, [rbp+EVTXT]
     call asm_hit_stats
+.endif
     mov rdx, 0x8000000000000000
     cmp rax, rdx
     je failure
@@ -478,6 +501,11 @@ align_worker:
     mov rsi, [rbp]
     test rsi, rsi
     jz .Ldrop
+.ifdef STOCK_FOLD
+    mov rdi,rsp
+    mov rsi,rbp
+    call stock_compare
+.else
     mov rdx, [rsp]
     mov rcx, [rsp+8]
     lea r9, [rbp+EVTXT]
@@ -497,10 +525,16 @@ align_worker:
     ja .Ldrop
     mov [rbp+BITS], rax
     movsd qword ptr [rbp+EVAL], xmm0
-.ifndef DUAL
+.ifdef SHUFFLE_DB
     mov rdi,rsp
     mov rsi,rbp
     call replay_start
+    .equ ROUND_ID,1
+.endif
+.ifdef STOCK_FOLD
+    .equ ROUND_ID,1
+.endif
+.ifdef ROUND_ID
     # Match the MMseqs alignment database round trip. It truncates
     # seq_id to three decimal places, then convertalis recovers nident.
     mov rax, [rbp+48]
@@ -552,7 +586,7 @@ align_worker:
     mov rdi, [rsp+88]
     call release
 .Lexit_worker:
-    add rsp, 136
+    add rsp, 152
     pop r15
     pop r14
     pop r13
@@ -603,7 +637,7 @@ report_query:
     cmp rax, [rdi+BITS]
     jg .Lshift_pair
     jl .Lplace_pair
-.ifndef DUAL
+.ifdef ROUND_ID
     mov rax, [rdx+TLEN]
     cmp rax, [rdi+TLEN]
     jb .Lshift_pair
@@ -720,4 +754,8 @@ print_text:
 
 .ifndef DUAL
 .include "replay.inc"
+.endif
+
+.ifdef STOCK_FOLD
+.include "stock_reverse.inc"
 .endif
