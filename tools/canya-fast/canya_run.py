@@ -21,6 +21,11 @@ STRETCH = re.compile(f"[ACDEFGHIKLMNPQRSTVWY]{{{WINDOW},}}")
 
 
 def read_fasta(path: Path) -> list[tuple[str, str]]:
+    if os.environ.get("NEXTLIB_FASTA") == "1":
+        from nextlib.fasta import records as stream_records
+        with path.open() as source:
+            return [(name, seq.upper())
+                    for name, seq in stream_records(source, header="id", splitlines=True)]
     records, key, chunks = [], None, []
     for line in path.read_text().splitlines():
         if line.startswith(">"):

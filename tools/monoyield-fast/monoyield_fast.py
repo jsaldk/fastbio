@@ -91,6 +91,11 @@ _TRITON_ROTARY_FUNC = None
 
 
 def read_fasta(path: Path) -> list[tuple[str, str]]:
+    if os.environ.get("NEXTLIB_FASTA") == "1":
+        from nextlib.fasta import records as stream_records
+        with path.open() as source:
+            return [(name, seq.upper())
+                    for name, seq in stream_records(source, header="id", splitlines=True)]
     records: list[tuple[str, str]] = []
     key: str | None = None
     chunks: list[str] = []

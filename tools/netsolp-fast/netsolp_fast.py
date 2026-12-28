@@ -408,6 +408,12 @@ def read_fasta(path: Path) -> tuple[list[str], list[str]]:
     sid: str | None = None
     parts: list[str] = []
     with path.open("r", encoding="utf-8") as handle:
+        if os.environ.get("NEXTLIB_FASTA") == "1":
+            from nextlib.fasta import records
+            for name, sequence in records(handle, indented=True):
+                sids.append(name)
+                seqs.append(sequence[:MAX_LEN])
+            return sids, seqs
         for line in handle:
             line = line.strip()
             if not line:

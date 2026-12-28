@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import csv
+import os
 import sys
 import time
 from pathlib import Path
@@ -22,6 +23,11 @@ EMB_DIM, WINDOW, N_HEAD, N_RD = 320, 3, 4, 4
 
 
 def read_fasta(path: Path) -> list[tuple[str, str]]:
+    if os.environ.get("NEXTLIB_FASTA") == "1":
+        from nextlib.fasta import records as stream_records
+        with path.open() as source:
+            return [(name, seq.upper().replace("*", ""))
+                    for name, seq in stream_records(source, header="id", splitlines=True)]
     records, key, chunks = [], None, []
     for line in path.read_text().splitlines():
         if line.startswith(">"):
