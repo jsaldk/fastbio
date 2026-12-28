@@ -68,10 +68,19 @@ jobs:
           export CARGO_PKG_VERSION=0.3.0
           rustc --edition 2021 -O -C panic=abort --extern mmseqs_fast=build/libmmseqs_fast.rlib -L build -l static=score "$root/tools/mmseqs-fast/src/main.rs" -o build/mmseqs-fast
           rustc --edition 2021 -O -C panic=abort --extern foldseek_fast=build/fs/release/libfoldseek_fast.rlib -L dependency=build/fs/release/deps "$root/tools/foldseek-fast/src/main.rs" -o build/foldseek-fast
+      - name: Validate line and refill boundaries, both encoder exit paths and real panels
+        if: matrix.kind == 'ss'
+        run: |
+          set -eu
+          make align ALIGN_FLAGS='--defsym ARENA=1 --defsym EARLY=1 --defsym ENDPOINT=2' >/dev/null
+          make -C structure check OUT="$PWD/build"
+          python3 -B structure/pipeline.py build build/foldseek-align
+          python3 -B structure/check.py build build/stock/panel0.pdb build/stock/panel1.pdb
       - name: Tune one compatibility mode on complete inputs
         env:
           KIND: ${{ matrix.kind }}
           MODE: ${{ matrix.mode }}
+          CONFIRM: ${{ contains(github.event.head_commit.message, '[confirm]') }}
         run: |
           set -eu
           d=build/stock
@@ -87,10 +96,20 @@ jobs:
           ref="$d/$name/bin/$name"
           if [ "$MODE" = fastbio ]; then ref="build/$name-fast"; fi
           status=0
-          python3 -B paired20.py "$KIND" "$MODE" "$q" "$t" "$ref" build/measure --threads 4 --samples "$samples" || status=$?
+          threads=4
+          flags=()
+          if [ "$CONFIRM" = true ]; then
+            flags=(--enhanced)
+            if [ "$MODE" = stock ]; then threads=1; fi
+            if [ "$KIND" = aa ]; then flags+=(--fixed 4 3); fi
+          fi
+          python3 -B paired20.py "$KIND" "$MODE" "$q" "$t" "$ref" build/measure --threads "$threads" --samples "$samples" "${flags[@]}" || status=$?
           if [ "$status" = 3 ]; then
             echo "::warning::Ordered result changed on confirmation. No eligible speedup."
           elif [ "$status" != 0 ]; then
             find build/measure -name "*.log" -size +0 -print -exec tail -c 400 {} \; | tail -c 3000
             exit "$status"
+          fi
+          if [ "$KIND" = ss ] && [ "$CONFIRM" = true ]; then
+            python3 -B paired20.py ss "$MODE" "$t" "$q" "$ref" build/reverse --threads "$threads" --enhanced --fixed 0 0 --pairs 8
           fi

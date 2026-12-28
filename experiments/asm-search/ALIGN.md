@@ -35,7 +35,9 @@ The PDB command encodes a query file and one or more targets into four
 sealed Linux memory files, then runs the sibling assembly aligner. Include
 the memory files when sizing a run. Reuse paired FASTAs for large searches
 to avoid repeated conversion. Paired files must have matching IDs, lengths
-and ordering. The encoder processes files serially. See
+and ordering. With two or more threads the launcher encodes the query and target
+in parallel and waits for both workers before sealing the files. Each
+encoder processes its own list serially. See
 [structure/README.md](structure/README.md) for accepted single-model input.
 The search reuses a single-node worker pool design across the two score
 stages. Per worker, the traceback matrix takes one byte per cell plus row

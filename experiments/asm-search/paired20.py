@@ -227,7 +227,7 @@ def main():
     def save():
         (root/"summary.json").write_text(json.dumps(report,indent=2))
         print("SUMMARY",json.dumps(report),flush=True)
-    report.update(enhanced=a.enhanced, fixed=a.fixed)
+    report.update(enhanced=a.enhanced, fixed=a.fixed, wide_enabled=info.get("wide_enabled",False))
     if report["completed"]!=attempts or not valid:
         save()
         raise SystemExit(2)

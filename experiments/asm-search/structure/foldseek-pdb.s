@@ -72,29 +72,65 @@ _start:
     cmp ebx,4
     jb .Lallocate
 
+    # When the CPU budget permits, run the two encoders concurrently.
+    # They write disjoint memfds. Wait for both before sealing any data.
+    mov rsi,[r14+16]
+    xor ecx,ecx
+.Lcount_cpu:
+    movzx eax,byte ptr [rsi]
+    test eax,eax
+    jz .Lcpu_decoded
+    sub eax,48
+    cmp eax,9
+    ja .Lusage
+    imul ecx,ecx,10
+    add ecx,eax
+    cmp ecx,256
+    ja .Lusage
+    inc rsi
+    jmp .Lcount_cpu
+.Lcpu_decoded:
+    test ecx,ecx
+    jz .Lusage
+    mov ebp,ecx
     xor ebx,ebx
-.Lrun_encoder:
-    mov eax,57                      # fork
+    mov eax,57
     syscall
     test eax,eax
     js .Lbad
     jz .Lchild
-    mov edi,eax
-.Lwait:
-    mov eax,61                      # wait4, specific pid
-    lea rsi,[status]
-    xor edx,edx
-    xor r10d,r10d
+    mov r15d,eax
+    cmp ebp,1
+    jne .Lstart_target
+    mov edi,r15d
+    call wait_encoder
+    test eax,eax
+    jnz .Lencoder_failed
+    xor r15d,r15d
+.Lstart_target:
+    mov ebx,2
+    mov eax,57
     syscall
-    cmp eax,-4
-    je .Lwait
-    cmp eax,edi
-    jne .Lencoder_failed
-    cmp DWORD PTR [status],0
-    jne .Lencoder_failed
-    # Seal before processing the next input. Require nonempty FASTA and
-    # rewind the inherited open-file descriptions for direct FD consumers.
-    mov ebp,2
+    test eax,eax
+    js .Lsecond_fork_failed
+    jz .Lchild
+    mov edi,eax
+    call wait_encoder
+    mov ebp,eax
+    jmp .Ljoin_query
+.Lsecond_fork_failed:
+    mov ebp,1
+.Ljoin_query:
+    test r15d,r15d
+    jz .Lcheck_encoders
+    mov edi,r15d
+    call wait_encoder
+    or ebp,eax
+.Lcheck_encoders:
+    test ebp,ebp
+    jnz .Lencoder_failed
+    xor ebx,ebx
+    mov ebp,4
 .Lseal:
     mov edi,[fds+rbx*4]
     mov eax,72                      # fcntl(F_ADD_SEALS)
@@ -123,8 +159,6 @@ _start:
     inc ebx
     dec ebp
     jnz .Lseal
-    cmp ebx,2
-    je .Lrun_encoder
 
     mov rdi,r12
     lea rsi,[aligner]
@@ -156,6 +190,22 @@ _start:
     lea rsi,[bad_align]
     mov edx,nbad_align
     jmp .Lerror
+
+wait_encoder:
+    mov eax,61                      # wait4, specific pid
+    lea rsi,[status]
+    xor edx,edx
+    xor r10d,r10d
+    syscall
+    cmp eax,-4
+    je wait_encoder
+    cmp eax,edi
+    jne .Lwait_error
+    mov eax,[status]
+    ret
+.Lwait_error:
+    mov eax,1
+    ret
 
 .Lchild:
     # Descriptors increase in allocation order. Replacing 3 before 4

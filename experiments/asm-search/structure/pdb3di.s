@@ -5,6 +5,12 @@
 .equ WINDOW,65536
 .equ MAXRES,65536
 .section .rodata
+.balign 32
+.Lindices: .byte 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+           .byte 16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+.Lcr: .byte 13
+.Llf: .byte 10
+.Lblank: .byte 32
 help: .ascii "usage: pdb3di NEW_AA.fa NEW_SS.fa INPUT.pdb [INPUT2.pdb ...]\n"
 .equ nhelp,.-help
 bad: .ascii "pdb3di: invalid/unsupported PDB or I/O error; discard partial outputs\n"
@@ -307,10 +313,13 @@ stem:
 # 64 KiB windows. Consume the entire line, retaining just its first
 # 120 bytes, padded with blanks so a short record cannot leak old data.
 read_line:
-    lea rdi,[line]
-    mov ecx,16
-    movabs rax,0x2020202020202020
-    rep stosq
+    vpbroadcastb ymm0,byte ptr [.Lblank]
+    vpbroadcastb ymm1,byte ptr [.Lcr]
+    vpbroadcastb ymm2,byte ptr [.Llf]
+    vmovdqa [line],ymm0
+    vmovdqa [line+32],ymm0
+    vmovdqa [line+64],ymm0
+    vmovdqa [line+96],ymm0
     xor r8d,r8d
     mov esi,[pos]
 .Lread:
@@ -330,6 +339,35 @@ read_line:
     mov [nr],eax
     xor esi,esi
 .Lbyte:
+    # Only read complete vectors within the current refill. For a
+    # delimiter, copy the exact prefix and blank all subsequent lanes.
+    # Preserve the scalar CR stripping and 120-byte truncation rules.
+    lea eax,[rsi+32]
+    cmp eax,[nr]
+    ja .Lscalar_byte
+    cmp r8d,88
+    ja .Lscalar_byte
+    vmovdqu ymm3,[buffer+rsi]
+    vpcmpeqb ymm4,ymm3,ymm1
+    vpcmpeqb ymm5,ymm3,ymm2
+    vpor ymm4,ymm4,ymm5
+    vpmovmskb eax,ymm4
+    test eax,eax
+    jnz .Ldelimited
+    vmovdqu [line+r8],ymm3
+    add esi,32
+    add r8d,32
+    jmp .Lread
+.Ldelimited:
+    bsf ecx,eax
+    vmovd xmm4,ecx
+    vpbroadcastb ymm4,xmm4
+    vpcmpgtb ymm4,ymm4,[.Lindices]
+    vpblendvb ymm3,ymm0,ymm3,ymm4
+    vmovdqu [line+r8],ymm3
+    add esi,ecx
+    add r8d,ecx
+.Lscalar_byte:
     mov al,[buffer+rsi]
     inc esi
     cmp al,10
