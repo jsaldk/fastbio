@@ -165,7 +165,7 @@ pub fn cmd_one(args: &[String], threads: usize) -> Result<(), String> {
         if path != "-" && path != "/dev/stdin" {
             let data = fasta::InputBuf::open(path).map_err(|e| format!("{path}: {e}"))?;
             let slice: &[u8] = &data;
-            let ranges = fasta::split_chunk_boundaries(slice, threads.max(1));
+            let ranges = fasta::split_chunk_boundaries(slice, fasta::workers_for_file(threads, slice.len()));
             if ranges.is_empty() {
                 continue;
             }
@@ -339,7 +339,7 @@ pub fn cmd_sizes(args: &[String], threads: usize) -> Result<(), String> {
         if path != "-" && path != "/dev/stdin" {
             let data = fasta::InputBuf::open(path).map_err(|e| format!("{path}: {e}"))?;
             let slice: &[u8] = &data;
-            let ranges = fasta::split_chunk_boundaries(slice, threads.max(1));
+            let ranges = fasta::split_chunk_boundaries(slice, fasta::workers_for_file(threads, slice.len()));
             if ranges.is_empty() {
                 continue;
             }
@@ -664,7 +664,7 @@ pub fn cmd_rc(args: &[String], threads: usize) -> Result<(), String> {
             // Zero-copy mmap + direct-into-output-buffer revcomp preserving exact record order
             let data = fasta::InputBuf::open(path).map_err(|e| format!("{path}: {e}"))?;
             let slice: &[u8] = &data;
-            let ranges = fasta::split_chunk_boundaries(slice, threads.max(1));
+            let ranges = fasta::split_chunk_boundaries(slice, fasta::workers_for_file(threads, slice.len()));
             if ranges.is_empty() {
                 continue;
             }
@@ -883,7 +883,7 @@ pub fn cmd_n50(args: &[String], threads: usize) -> Result<(), String> {
         } else {
             let data = fasta::InputBuf::open(path).map_err(|e| format!("{path}: {e}"))?;
             let slice: &[u8] = &data;
-            let ranges = fasta::split_chunk_boundaries(slice, threads.max(1));
+            let ranges = fasta::split_chunk_boundaries(slice, fasta::workers_for_file(threads, slice.len()));
             if !ranges.is_empty() {
                 if ranges.len() == 1 {
                     let (lo, hi) = ranges[0];
@@ -1231,7 +1231,7 @@ pub fn cmd_format(args: &[String], threads: usize) -> Result<(), String> {
         if path != "-" && path != "/dev/stdin" {
             let data = fasta::InputBuf::open(path).map_err(|e| format!("{path}: {e}"))?;
             let slice: &[u8] = &data;
-            let ranges = fasta::split_chunk_boundaries(slice, threads.max(1));
+            let ranges = fasta::split_chunk_boundaries(slice, fasta::workers_for_file(threads, slice.len()));
             if ranges.is_empty() {
                 continue;
             }

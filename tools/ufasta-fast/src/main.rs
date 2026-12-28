@@ -10,9 +10,17 @@ const MAIN_HELP: &str = "\
 Usage: ufasta <cmd> [options] arg...
 Where <cmd> is one of: one, sizes, head, tail, rc, n50, stats, extract, format, hsort, sort, dsort, rsort, split.
 Options:
+  --threads N|auto CPU workers for record-parallel commands (default 1, max 23)\n\
   --version        Display version
   --help           Display this message
 ";
+
+fn worker_request(value: &str) -> Option<usize> {
+    match value {
+        "auto" => Some(0),
+        _ => value.parse::<usize>().ok().filter(|&n| n > 0).map(|n| n.min(23)),
+    }
+}
 
 fn main() {
     let raw_args: Vec<String> = env::args().skip(1).collect();
@@ -69,8 +77,8 @@ fn main() {
                 eprintln!("ufasta-fast: missing value for {a}");
                 std::process::exit(1);
             };
-            match v.parse::<usize>() {
-                Ok(t) if t >= 1 => threads = t,
+            match worker_request(v) {
+                Some(t) => threads = t,
                 _ => {
                     eprintln!("ufasta-fast: invalid thread count '{v}'");
                     std::process::exit(1);
@@ -80,8 +88,8 @@ fn main() {
             continue;
         }
         if let Some(v) = a.strip_prefix("--threads=") {
-            match v.parse::<usize>() {
-                Ok(t) if t >= 1 => threads = t,
+            match worker_request(v) {
+                Some(t) => threads = t,
                 _ => {
                     eprintln!("ufasta-fast: invalid thread count '{v}'");
                     std::process::exit(1);
@@ -154,5 +162,19 @@ fn main() {
     if let Err(e) = res {
         eprintln!("Error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn worker_count_has_a_bounded_auto_sentinel() {
+        use super::worker_request;
+        assert_eq!(worker_request("auto"), Some(0));
+        assert_eq!(worker_request("0"), None);
+        assert_eq!(worker_request(""), None);
+        assert_eq!(worker_request("-1"), None);
+        assert_eq!(worker_request("1"), Some(1));
+        assert_eq!(worker_request(&usize::MAX.to_string()), Some(23));
     }
 }

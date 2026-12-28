@@ -9,7 +9,8 @@ Clean-room MIT-licensed pure-`std` Rust (zero external crates) + C11 runtime-dis
 ## Extra flags
 
 - `--simd {auto,avx512,avx2,scalar}`: select runtime SIMD backend (default: `auto`, CPUID + OSXSAVE checked).
-- `--threads N` / `-j N`: deterministic multi-threaded execution for `sizes`, `n50`/`stats`, `one`, `rc`, and `format` (`1t == Nt` byte-exact).
+- `--threads N` or `-j N` sets the worker count for `sizes`, `n50`/`stats`, `one`, `rc` and `format`. The default is one. Numeric requests are limited to 23 workers plus the caller.
+- `--threads auto` or `-j auto` chooses a worker count per regular file. It allows one worker per 8 MiB (rounded up), observes available parallelism and a positive `SLURM_CPUS_PER_TASK`, and reserves one slot for the caller. A single worker runs inline. Long individual records can reduce the number of partitions further. Stdin keeps the streaming implementation.
 - `--device cpu`: pure CPU execution (default; 0 MiB VRAM, no `libcuda` dependency).
 
 ## AVX-512 safety

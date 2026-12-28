@@ -97,6 +97,9 @@ pub fn resolve_threads(requested: usize, data_len_hint: Option<u64>) -> usize {
     } else {
         requested
     };
+    // Keep room for the ordering thread and, on streams, the input reader.
+    // Bound a user request before it sizes work queues or thread vectors.
+    let target = target.min(if data_len_hint.is_some() { 23 } else { 22 });
     if let Some(len) = data_len_hint {
         let max_useful = ((len / (256 * 1024)) as usize).max(1);
         target.min(max_useful).max(1)
@@ -487,4 +490,17 @@ where
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::resolve_threads;
+
+    #[test]
+    fn oversized_requests_cannot_size_unbounded_queues() {
+        assert_eq!(resolve_threads(usize::MAX, None), 22);
+        assert_eq!(resolve_threads(usize::MAX, Some(1 << 30)), 23);
+        assert_eq!(resolve_threads(usize::MAX, Some(12)), 1);
+        assert_eq!(resolve_threads(1, None), 1);
+    }
 }

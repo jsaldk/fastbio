@@ -394,6 +394,17 @@ fn write_manifest(
     writer.flush().map_err(|e| format!("flush error: {e}"))
 }
 
+fn unicode_unit(bytes: &[u8], pos: &mut usize) -> Result<u16, String> {
+    let end = *pos + 4;
+    let digits = bytes.get(*pos..end).ok_or("short Unicode escape")?;
+    if !digits.iter().all(u8::is_ascii_hexdigit) {
+        return Err("invalid Unicode escape".into());
+    }
+    let hex = std::str::from_utf8(digits).map_err(|_| "invalid Unicode escape")?;
+    *pos = end;
+    u16::from_str_radix(hex, 16).map_err(|_| "invalid Unicode escape".into())
+}
+
 fn parse_json_str(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
     if bytes.get(*pos) != Some(&b'"') {
         return Err(format!("expected '\"' at byte {pos}"));
@@ -419,21 +430,29 @@ fn parse_json_str(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
                 b'r' => out.push('\r'),
                 b't' => out.push('\t'),
                 b'u' => {
-                    let end = *pos + 4;
-                    let hex = std::str::from_utf8(
-                        bytes.get(*pos..end).ok_or("short \\u escape")?,
-                    )
-                    .map_err(|_| "invalid \\u escape")?;
-                    let code =
-                        u32::from_str_radix(hex, 16).map_err(|_| "invalid \\u hex")?;
-                    *pos = end;
-                    let ch = char::from_u32(code).ok_or("invalid Unicode scalar")?;
-                    out.push(ch);
+                    let high = unicode_unit(bytes, pos)?;
+                    let code = if (0xd800..=0xdbff).contains(&high) {
+                        if !bytes[*pos..].starts_with(b"\\u") {
+                            return Err("missing low surrogate".into());
+                        }
+                        *pos += 2;
+                        let low = unicode_unit(bytes, pos)?;
+                        if !(0xdc00..=0xdfff).contains(&low) {
+                            return Err("invalid low surrogate".into());
+                        }
+                        0x10000 + ((u32::from(high) - 0xd800) << 10) + u32::from(low) - 0xdc00
+                    } else {
+                        u32::from(high)
+                    };
+                    out.push(char::from_u32(code).ok_or("invalid Unicode scalar")?);
                 }
                 _ => return Err(format!("invalid JSON escape \\{}", esc as char)),
             }
         } else {
             let start = *pos - 1;
+            if b < 0x20 {
+                return Err("unescaped control character in JSON string".into());
+            }
             if b < 0x80 {
                 out.push(b as char);
             } else {
@@ -471,6 +490,7 @@ fn parse_json_manifest(content: &str) -> Result<BTreeMap<String, Entry>, String>
     let bytes = content.as_bytes();
     let mut pos = 0usize;
     let mut entries = BTreeMap::new();
+    let mut fields = HashSet::new();
 
     skip_ws(bytes, &mut pos);
     if bytes.get(pos) != Some(&b'{') {
@@ -481,7 +501,10 @@ fn parse_json_manifest(content: &str) -> Result<BTreeMap<String, Entry>, String>
     loop {
         skip_ws(bytes, &mut pos);
         match bytes.get(pos) {
-            Some(&b'}') => break,
+            Some(&b'}') => {
+                pos += 1;
+                break;
+            }
             Some(&b',') => {
                 pos += 1;
                 continue;
@@ -490,6 +513,9 @@ fn parse_json_manifest(content: &str) -> Result<BTreeMap<String, Entry>, String>
             _ => return Err(format!("unexpected token in JSON manifest at byte {pos}")),
         }
         let key = parse_json_str(bytes, &mut pos)?;
+        if !fields.insert(key.clone()) {
+            return Err(format!("duplicate JSON field: {key}"));
+        }
         skip_ws(bytes, &mut pos);
         if bytes.get(pos) != Some(&b':') {
             return Err("expected ':' after JSON key".to_string());
@@ -516,7 +542,7 @@ fn parse_json_manifest(content: &str) -> Result<BTreeMap<String, Entry>, String>
                         pos += 1;
                         let mut relpath = None;
                         let mut size = None;
-                        let mut mtime_ns = 0i128;
+                        let mut mtime_ns = None;
                         let mut sha256 = None;
                         loop {
                             skip_ws(bytes, &mut pos);
@@ -540,26 +566,36 @@ fn parse_json_manifest(content: &str) -> Result<BTreeMap<String, Entry>, String>
                             pos += 1;
                             skip_ws(bytes, &mut pos);
                             match fk.as_str() {
-                                "relpath" => relpath = Some(parse_json_str(bytes, &mut pos)?),
-                                "sha256" => sha256 = Some(parse_json_str(bytes, &mut pos)?),
-                                "size" => {
-                                    let v = parse_json_int(bytes, &mut pos)?;
-                                    if v < 0 {
-                                        return Err("negative size in manifest".to_string());
-                                    }
-                                    size = Some(v as u64);
+                                "relpath" if relpath.is_none() => {
+                                    relpath = Some(parse_json_str(bytes, &mut pos)?);
                                 }
-                                "mtime_ns" => mtime_ns = parse_json_int(bytes, &mut pos)?,
+                                "sha256" if sha256.is_none() => {
+                                    sha256 = Some(parse_json_str(bytes, &mut pos)?);
+                                }
+                                "size" if size.is_none() => {
+                                    let v = parse_json_int(bytes, &mut pos)?;
+                                    let n = u64::try_from(v)
+                                        .map_err(|_| "size outside u64 range in manifest")?;
+                                    size = Some(n);
+                                }
+                                "mtime_ns" if mtime_ns.is_none() => {
+                                    mtime_ns = Some(parse_json_int(bytes, &mut pos)?);
+                                }
+                                "relpath" | "sha256" | "size" | "mtime_ns" => {
+                                    return Err(format!("duplicate JSON field: {fk}"));
+                                }
                                 _ => return Err(format!("unknown JSON field: {fk}")),
                             }
                         }
                         let entry = Entry {
                             relpath: relpath.ok_or("missing relpath in JSON entry")?,
                             size: size.ok_or("missing size in JSON entry")?,
-                            mtime_ns,
+                            mtime_ns: mtime_ns.unwrap_or_default(),
                             sha256: sha256.ok_or("missing sha256 in JSON entry")?,
                         };
-                        entries.insert(entry.relpath.clone(), entry);
+                        if entries.insert(entry.relpath.clone(), entry).is_some() {
+                            return Err("duplicate path in JSON manifest".into());
+                        }
                     }
                     _ => return Err("unexpected token in files array".to_string()),
                 }
@@ -573,6 +609,10 @@ fn parse_json_manifest(content: &str) -> Result<BTreeMap<String, Entry>, String>
         }
     }
 
+    skip_ws(bytes, &mut pos);
+    if pos != bytes.len() || !fields.contains("files") {
+        return Err("trailing data or missing files array in JSON manifest".into());
+    }
     Ok(entries)
 }
 
@@ -629,7 +669,7 @@ fn load_manifest(path: &Path) -> Result<BTreeMap<String, Entry>, String> {
             let relpath = unescape_tsv(rel_raw)
                 .map_err(|e| format!("{}:{line_no}: {e}", path.display()))?;
 
-            entries.insert(
+            if entries.insert(
                 relpath.clone(),
                 Entry {
                     relpath,
@@ -637,7 +677,9 @@ fn load_manifest(path: &Path) -> Result<BTreeMap<String, Entry>, String> {
                     mtime_ns,
                     sha256,
                 },
-            );
+            ).is_some() {
+                return Err(format!("{}:{line_no}: duplicate path", path.display()));
+            }
         }
 
         line.clear();
