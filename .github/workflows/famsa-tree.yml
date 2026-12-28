@@ -1,0 +1,35 @@
+name: FAMSA CPU guide parity
+on:
+  pull_request:
+    paths:
+      - 'tools/famsa-fast/**'
+      - '.github/workflows/famsa-tree.yml'
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    defaults:
+      run:
+        working-directory: tools/famsa-fast
+    env:
+      FAMSA_SKIP_CUDA: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Run CPU parity checks, including 64 and 256 leaves
+        run: cargo test --locked --test parity_smoke
+      - name: Compare both ordered trees against FAMSA 2.5.2
+        run: |
+          set -eu
+          d=$(mktemp -d)
+          base=https://raw.githubusercontent.com/refresh-bio/FAMSA/259841074f86361b50367bed396b4e270dfe343a/test/adeno_fiber
+          for name in adeno_fiber sl.dnd slink.dnd; do
+            curl -fsSL --retry 3 "$base/$name" -o "$d/$name"
+          done
+          echo "e2741c96469e58ca814fc1386d799d171338c7d00155c0fdbb9311ce86b735b7  $d/adeno_fiber" | sha256sum -c -
+          echo "80591b7a0ea903a6155b3d7ea61286ba2c3c9e16e7a9de26884af75bf38c57ca  $d/sl.dnd" | sha256sum -c -
+          echo "4bdb16da4590725508ce5778124b452ed8d547a300485c161bb8e8777f2b2d7d  $d/slink.dnd" | sha256sum -c -
+          FAMSA_252_TEST_DIR="$d" cargo test --locked --test parity_smoke upstream_ordered_trees -- --ignored
