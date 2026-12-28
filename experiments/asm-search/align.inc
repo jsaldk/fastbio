@@ -293,8 +293,12 @@ release:
     jne failure
     ret
 
-# One thread exclusively owns each retained pair. The variable area is
-# [CIGAR capacity][target ID including NUL]. Query IDs stay in the window.
+# One thread exclusively owns each retained pair. Reuse its direction
+# matrix, row scratch and CIGAR until this window ends. Larger pairs
+# still work but release their mapping before taking the next ticket.
+.ifndef REUSE_LIMIT
+.equ REUSE_LIMIT, 4194304
+.endif
 align_worker:
     push rbp
     push rbx
@@ -303,7 +307,17 @@ align_worker:
     push r14
     push r15
     sub rsp, 136
+    mov qword ptr [rsp+88], 0
+    mov qword ptr [rsp+128], 0
 .Ltake_pair:
+    cmp qword ptr [rsp+128], REUSE_LIMIT
+    jbe .Lready_pair
+    mov rdi, [rsp+88]
+    mov rsi, [rsp+128]
+    call release
+    mov qword ptr [rsp+88], 0
+    mov qword ptr [rsp+128], 0
+.Lready_pair:
     mov eax, 1
     lock xadd [rip+ticket], rax
     cmp rax, [rip+ntasks]
@@ -361,11 +375,42 @@ align_worker:
     mov rcx, [rax+r14]
     mov [rsp+32], rcx
     mov [rsp+40], rdi
-    mov qword ptr [rsp+88], 0
-    mov qword ptr [rsp+96], 0
+    # Lengths are validated positive int32 values by read_window.
+    # trace.s needs q*t + 8*(q+1) + q+t bytes. The last q+t bytes
+    # are used to unroll the path. Keep the output CIGAR beyond them.
+    mov rax, rsi
+    imul rax, rdx
+    lea rax, [rax+rdx*8+8]
     add rsi, rdx
-    lea r14, [rsi*2+1]
-    mov [rsp+112], r14
+    add rax, rsi
+    mov [rsp+96], rax
+    lea rsi, [rsi*2+1]
+    mov [rsp+112], rsi
+    lea r14, [rax+rsi]
+    cmp r14, [rsp+128]
+    jbe .Ltrace_space
+    mov rsi, [rsp+128]
+    test rsi, rsi
+    jz .Ltrace_new
+    mov rdi, [rsp+88]
+    call release
+.Ltrace_new:
+    # Round up to a power of two for reuse, exact size above the cap.
+    mov rsi, r14
+    cmp r14, REUSE_LIMIT
+    ja .Ltrace_map
+    lea rax, [r14-1]
+    bsr rcx, rax
+    mov esi, 2
+    shl rsi, cl
+.Ltrace_map:
+    mov [rsp+128], rsi
+    call alloc
+    mov [rsp+88], rax
+.Ltrace_space:
+    mov rax, [rsp+88]
+    add rax, [rsp+96]
+    mov [rsp+104], rax
     mov rax, [rip+tdb+NAME_TABLE]
     mov r12, [rax+r13*8]
     mov r15, [rip+tdb+NAME_USED]
@@ -376,15 +421,6 @@ align_worker:
 .Llast_name:
     sub r15, r12
     add r12, [rip+tdb+NAME_BASE]
-    lea rsi, [r14+r15]
-    mov [rbp+SIZE], rsi
-    call alloc
-    mov [rbp+STORAGE], rax
-    mov [rsp+104], rax
-    lea rdi, [rax+r14]
-    mov rsi, r12
-    mov rcx, r15
-    rep movsb
     mov rdi, rsp
     mov rsi, rbp
     call asm_sw_trace
@@ -421,7 +457,7 @@ align_worker:
     mov rax, [rbp+48]
     mov rcx, [rbp+40]
     cmp rax, rcx
-    je .Ltake_pair
+    je .Lsave_hit
     cvtsi2ss xmm1, rax
     cvtsi2ss xmm2, rcx
     divss xmm1, xmm2
@@ -437,14 +473,36 @@ align_worker:
     sub rax, rdx
     add [rbp+56], rax
 .endif
+.Lsave_hit:
+    # Only accepted rows survive the worker. Store [CIGAR NUL][ID NUL].
+    mov r14, [rbp+72]
+    inc r14
+    cmp r14, [rsp+112]
+    ja failure
+    mov rsi, r14
+    add rsi, r15
+    jc failure
+    mov [rbp+SIZE], rsi
+    call alloc
+    mov [rbp+STORAGE], rax
+    mov rdi, rax
+    mov rsi, [rsp+104]
+    mov rcx, r14
+    rep movsb
+    mov rsi, r12
+    mov rcx, r15
+    rep movsb
     jmp .Ltake_pair
 .Ldrop:
-    mov rdi, [rbp+STORAGE]
-    mov rsi, [rbp+SIZE]
-    call release
     mov qword ptr [rbp+STORAGE], 0
     jmp .Ltake_pair
 .Lpairs_done:
+    mov rsi, [rsp+128]
+    test rsi, rsi
+    jz .Lexit_worker
+    mov rdi, [rsp+88]
+    call release
+.Lexit_worker:
     add rsp, 136
     pop r15
     pop r14
@@ -516,10 +574,6 @@ report_query:
     inc r13
     jmp .Lsort_pair
 .Lsorted:
-    mov rax, r12
-    shl rax, 4
-    add rax, [rip+qdb+DB_ROWS]
-    mov r14, [rax+8]
     mov rax, [rip+qdb+NAME_TABLE]
     mov r12, [rax+r12*8]
     add r12, [rip+qdb+NAME_BASE]
@@ -539,9 +593,8 @@ report_query:
     call print_text
     mov al, 9
     stosb
-    mov rsi, [rbp+TLEN]
-    add rsi, r14
-    lea rsi, [rsi*2+1]
+    mov rsi, [rbp+72]
+    inc rsi
     add rsi, [rbp+STORAGE]
 .ifdef SHUFFLE_DB
     call parse_tag
@@ -579,14 +632,15 @@ report_query:
     call print_text
     mov al, 10
     stosb
-    call flush
+    mov r14, rdi
     mov rdi, [rbp+STORAGE]
     mov rsi, [rbp+SIZE]
     call release
-    lea rdi, [rip+outbuf]
+    mov rdi, r14
     inc r13
     jmp .Lreport_row
 .Lreported:
+    call flush
     add rsp, 8
     pop r15
     pop r14

@@ -43,6 +43,13 @@ scratch. Memory also includes query profiles, per-window metadata, K hit
 slots per query and retained CIGARs. Very long alignments can exceed a
 node's memory budget. No fixed RSS limit is claimed.
 
+The default decoded window is 4 MiB. A record can grow past this size.
+Worker counts are capped by the number of tasks in each window. Each
+alignment worker reuses up to 4 MiB of traceback and CIGAR space until
+the window finishes. Larger pairs use a temporary mapping. Only passing
+rows keep a copy of the final CIGAR and ID. Output is flushed on filling
+the 64 KiB buffer and after the last row of each query.
+
 The AVX2 affine forward pass updates 16 columns at a time with a prefix
 maximum for horizontal gaps. A saturated 16-bit score retries with the
 32-bit scalar recurrence. MMseqs performs a reverse replay on accepted
@@ -115,3 +122,24 @@ python3 -B bench_align.py aa "$HELD" "$FULL_SP" "$CONFIRM" "$MMSEQS" "$MMSEQS_FA
 For SS, use a distinct PDB pair and the candidate's foldseek-pdb. For the
 separate prefilter-only sweep, run the commands in [WINDOWS.md](WINDOWS.md)
 with the optional `--striped` flag for the new batch variants.
+
+## Frozen assembly comparison
+
+Use an independent checkout of 77be07f4ef6ab4c4ae1708b1058f076e211e15e8
+at PREVIOUS. Both build directories must be new. For Foldseek, retain
+the sibling programs in their respective directories.
+
+```bash
+make align
+make -C "$PREVIOUS/experiments/asm-search" align OUT="$PWD/build/baseline"
+make align OUT="$PWD/build/tiny-align" ALIGN_FLAGS='--defsym WINDOW=1024 --defsym READ_SIZE=37 --defsym BATCH=3 --defsym REUSE_LIMIT=8192'
+python3 -B check_buffers.py build
+python3 -B bench_align.py aa "$Q" "$FULL_SP" "$OUT_AA" "$MMSEQS" "$MMSEQS_FAST" build/mmseqs-align --baseline build/baseline/mmseqs-align --threads 16 --pairs 4
+python3 -B bench_align.py ss "$Q_PDB" "$T_PDB" "$OUT_SS" "$FOLDSEEK" "$FOLDSEEK_FAST" build/foldseek-pdb --baseline build/baseline/foldseek-pdb --threads 16 --pairs 4
+```
+
+These are warm comparisons. Input hashing precedes timing. The baseline
+ratio is the median of paired old/new command times. The RSS field is
+the Linux wait4 high water mark, not a simultaneous process-tree sum.
+Exit 4 flags unequal or empty assembly output in this comparison. Exit 3
+flags a reference mismatch. Inspect both summaries even on a mismatch.

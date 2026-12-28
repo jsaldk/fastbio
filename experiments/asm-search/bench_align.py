@@ -1,6 +1,7 @@
 """Paired CPU easy-search runs. Check original bytes before qualifying any timing."""
 import argparse
 import json
+from itertools import zip_longest
 import os
 from pathlib import Path
 import statistics
@@ -15,7 +16,8 @@ def compare(kind, query, target, out, programs, n, k, correction, repeats):
     info = allocation(n)
     files = [query, target, *programs.values()]
     if kind == "ss":
-        files += [programs["asm"].with_name(p) for p in ("pdb3di", "foldseek-align")]
+        files += [programs[label].with_name(p) for label in ("asm", "baseline")
+                  if label in programs for p in ("pdb3di", "foldseek-align")]
     def fingerprints():
         return {str(p):sha(p) for p in files}
     before = fingerprints()
@@ -27,13 +29,14 @@ def compare(kind, query, target, out, programs, n, k, correction, repeats):
         prefix = out/f"{label}-{i}"
         path = prefix.with_suffix(".tsv")
         opt = [str(n), str(k), "15" if kind == "aa" else "30", str(correction)]
-        if label == "asm":
+        assembly = label in ("asm", "baseline")
+        if assembly:
             args = [query,target,*opt] if kind == "aa" else [*opt,query,target]
         else:
             args = ["easy-search", query, target, path, prefix.with_suffix(".tmp"),
                     *arguments(kind, n, k, correction)]
         with prefix.with_suffix(".log").open("xb") as log:
-            stream = path.open("xb") if label == "asm" else prefix.with_suffix(".stdout").open("xb")
+            stream = path.open("xb") if assembly else prefix.with_suffix(".stdout").open("xb")
             with stream:
                 start = time.perf_counter_ns()
                 with sp.Popen([exe,*args], stdout=stream, stderr=log, env=env) as p:
@@ -44,19 +47,27 @@ def compare(kind, query, target, out, programs, n, k, correction, repeats):
             raise RuntimeError(f"{label} exited {p.returncode} " +
                                prefix.with_suffix(".log").read_text(errors="replace")[-500:] +
                                prefix.with_suffix(".stdout").read_text(errors="replace")[-500:]
-                               if label != "asm" else f"assembly failed, see {prefix}")
+                               if not assembly else f"{label} exited {p.returncode}, see {prefix}")
         record = dict(label=label, iteration=i, seconds=sec, peak_rss_kib=usage.ru_maxrss,
                       size=path.stat().st_size, sha256=sha(path), command=list(map(str,[exe,*args])))
         with (out/"runs.jsonl").open("a") as log:
             print(json.dumps(record), file=log)
         return record
     order = ["stock", "fastbio", "asm"]
+    if "baseline" in programs:
+        order.append("baseline")
     results = []
     old = os.sched_getaffinity(0)
     try:
         os.sched_setaffinity(0, info["cpus"][:n])
         for i in range(repeats+1):
-            results.append({label:run(label,i) for label in (order if i%2 else order[::-1])})
+            # Reverse adjacent pairs. Rotate each new pair to balance
+            # launch positions for both assembly builds over four rounds.
+            shift = 0 if i == 0 else ((i-1)//2) % len(order)
+            sequence = order[shift:] + order[:shift]
+            if i % 2 == 0:
+                sequence.reverse()
+            results.append({label:run(label,i) for label in sequence})
     finally:
         os.sched_setaffinity(0, old)
     if fingerprints() != before:
@@ -64,26 +75,38 @@ def compare(kind, query, target, out, programs, n, k, correction, repeats):
     result = dict(kind=kind, threads=n, pairs=repeats, stats={})
     for label in order:
         records = [r[label] for r in results]
-        data = (out/f"{label}-0.tsv").read_bytes()
-        same = bool(data) and all(sp.run(["cmp","-s",out/"asm-0.tsv",out/f"{label}-{i}.tsv"]).returncode == 0
+        data = out/f"{label}-0.tsv"
+        with data.open("rb") as f:
+            rows = sum(1 for _ in f)
+        same = bool(rows) and all(sp.run(["cmp","-s",out/"asm-0.tsv",out/f"{label}-{i}.tsv"]).returncode == 0
                                   for i in range(repeats+1))
         ratios = [r[label]["seconds"]/r["asm"]["seconds"] for r in results[1:]]
-        entry = dict(ordered_bytes_match=same, rows=data.count(b"\n"),
+        entry = dict(ordered_bytes_match=same, rows=rows,
                      stable=len({r["sha256"] for r in records})==1,
                      median_s=statistics.median(r["seconds"] for r in records[1:]),
                      peak_rss_kib=max(r["peak_rss_kib"] for r in records),
                      ratio=statistics.median(ratios), sha256=records[0]["sha256"])
         if not same:
-            entry["first_different_record"] = next((i for i,(x,y) in enumerate(zip(
-                data.splitlines(),(out/"asm-0.tsv").read_bytes().splitlines())) if x!=y),None)
-            expected = data.splitlines()
-            actual = (out/"asm-0.tsv").read_bytes().splitlines()
-            entry["field_differences_by_position"] = {
-                name: sum(x.split(b"\t")[j] != y.split(b"\t")[j] for x,y in zip(expected,actual))
-                for j,name in enumerate(FIELDS.split(","))}
-            idx = entry["first_different_record"]
-            if idx is not None and os.getenv("SHOW_PUBLIC_EXAMPLE") == "1":
-                print("FIRST_DIFF",label,expected[idx][:200],actual[idx][:200],flush=True)
+            # Keep memory proportional to one output record per side.
+            fields = FIELDS.split(",")
+            diffs = dict.fromkeys(fields, 0)
+            first = None
+            unmatched = 0
+            with data.open("rb") as left, (out/"asm-0.tsv").open("rb") as right:
+                for idx, (x, y) in enumerate(zip_longest(left, right)):
+                    if x == y:
+                        continue
+                    if first is None:
+                        first = idx
+                        if os.getenv("SHOW_PUBLIC_EXAMPLE") == "1":
+                            print("FIRST_DIFF",label,(x or b"")[:200],(y or b"")[:200],flush=True)
+                    if x is None or y is None:
+                        unmatched += 1
+                        continue
+                    for name, a, b in zip(fields, x.split(b"\t"), y.split(b"\t"), strict=True):
+                        diffs[name] += a != b
+            entry.update(first_different_record=first, unmatched_rows=unmatched,
+                         field_differences_by_position=diffs)
         result["stats"][label] = entry
     result["exact"] = all(x["ordered_bytes_match"] for x in result["stats"].values())
     result["qualified_2x"] = result["exact"] and min(result["stats"][l]["ratio"]
@@ -98,6 +121,7 @@ if __name__ == "__main__":
     p.add_argument("kind", choices=("aa","ss"))
     for name in ("query","target","output","stock","fastbio","asm"):
         p.add_argument(name, type=Path)
+    p.add_argument("--baseline", type=Path, help="frozen assembly command in a separate build directory")
     p.add_argument("--threads", type=int, default=16)
     p.add_argument("--top", type=int, default=300)
     p.add_argument("--correction", type=int, choices=(0,1), default=1)
@@ -108,7 +132,13 @@ if __name__ == "__main__":
     programs = {key:getattr(a,key).resolve(strict=True) for key in ("stock","fastbio","asm")}
     if len({sha(x) for x in programs.values()})!=3:
         p.error("require three distinct binaries")
+    if a.baseline:
+        programs["baseline"] = a.baseline.resolve(strict=True)
+        if programs["baseline"].samefile(programs["asm"]):
+            p.error("baseline and candidate must be separate builds")
     r = compare(a.kind,a.query.resolve(),a.target.resolve(),a.output.resolve(),programs,
                 a.threads,a.top,a.correction,a.pairs)
+    if a.baseline and not all(r["stats"][l]["ordered_bytes_match"] for l in ("asm","baseline")):
+        raise SystemExit(4)
     if not r["exact"]:
         raise SystemExit(3)

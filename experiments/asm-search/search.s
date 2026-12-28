@@ -180,6 +180,9 @@ run_pool:
     # PARENT_SETTID|CHILD_CLEARTID. Thread zero runs on the initial stack.
     mov r12d, 1
 .Lspawn:
+    # A short last window can have fewer tickets than requested threads.
+    cmp r12, [rip+ntasks]
+    jae .Lmain_thread
     cmp r12, [rip+nthreads]
     jae .Lmain_thread
     lea rsi, [rip+stacks]
@@ -209,6 +212,8 @@ run_pool:
     call worker
     mov r12d, 1
 .Ljoin:
+    cmp r12, [rip+ntasks]
+    jae .Ljoined
     cmp r12, [rip+nthreads]
     jae .Ljoined
     lea rdi, [rip+tids]

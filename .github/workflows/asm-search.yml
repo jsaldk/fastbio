@@ -33,6 +33,15 @@ jobs:
           sparse-checkout: |
             /tools/mmseqs-fast/
             /tools/foldseek-fast/
+      - name: Check out the frozen assembly baseline
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 77be07f4ef6ab4c4ae1708b1058f076e211e15e8
+          path: previous
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /experiments/asm-search/
       - name: Assemble, audit and check forced window boundaries
         run: make audit window-check
       - name: Test all five scoring routines under guard pages
@@ -72,8 +81,10 @@ jobs:
           rustc --edition 2021 -O -C panic=abort --extern foldseek_fast=build/fs/release/libfoldseek_fast.rlib -L dependency=build/fs/release/deps "$root/tools/foldseek-fast/src/main.rs" -o build/foldseek-fast
       - name: Compare ordered alignment bytes against both easy-search commands
         run: |
-          make align OUT="$PWD/build/tiny-align" ALIGN_FLAGS='--defsym WINDOW=1024 --defsym READ_SIZE=37 --defsym BATCH=3'
+          make align OUT="$PWD/build/tiny-align" ALIGN_FLAGS='--defsym WINDOW=1024 --defsym READ_SIZE=37 --defsym BATCH=3 --defsym REUSE_LIMIT=8192'
           python3 -B check_align.py build
+          make -C "$GITHUB_WORKSPACE/previous/experiments/asm-search" align OUT="$PWD/build/baseline"
+          python3 -B check_buffers.py build
       - name: Fetch pinned upstream GitHub examples and CPU reference releases
         if: success()
         run: |
@@ -113,7 +124,10 @@ jobs:
                 q="$d/1tim.pdb"; t="$d/8tim.pdb"; name=foldseek; binary=foldseek-pdb
               fi
               rc=0
-              SHOW_PUBLIC_EXAMPLE=1 python3 -B bench_align.py "$kind" "$q" "$t" "build/$kind-$n" "$d/$name/bin/$name" "build/$name-fast" "build/$binary" --threads "$n" || rc=$?
+              SHOW_PUBLIC_EXAMPLE=1 python3 -B bench_align.py "$kind" "$q" "$t" "build/$kind-$n" "$d/$name/bin/$name" "build/$name-fast" "build/$binary" --threads "$n" --baseline "build/baseline/$binary" || rc=$?
+              if [ -f "build/$kind-$n/summary.json" ]; then
+                python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["stats"]; sys.exit(0 if s["fastbio"]["ordered_bytes_match"] and s["asm"]["ordered_bytes_match"] else 1)' "build/$kind-$n/summary.json"
+              fi
               if [ "$rc" = 3 ]; then
                 echo "::warning::Ordered CLI parity unresolved for $kind at $n threads. No qualified speedup."
                 for label in asm stock fastbio; do head -c 310 "build/$kind-$n/$label-0.tsv"; echo; done
