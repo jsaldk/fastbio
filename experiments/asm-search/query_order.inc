@@ -7,6 +7,7 @@ q_total: .skip 8
 q_next: .skip 8
 q_used: .skip 8
 q_left: .skip 8
+q_header: .skip 8
 .section .text
 index_queries:
     mov esi, 65536
@@ -93,6 +94,7 @@ index_queries:
     mov rdx, [rax+rcx*8+8]
     sub rdx, rsi
     mov [rip+q_left], rdx
+    mov qword ptr [rip+q_header], 0
     add rcx, 32
     cmp rcx, [rip+q_total]
     jb .Lix_same
@@ -112,6 +114,8 @@ index_queries:
     jmp .Lnext_byte
 
 .Lix_finish:
+    cmp qword ptr [rip+q_header], 1
+    jne failure
     cmp r8d, 2
     jae failure
     call .Lmeasure

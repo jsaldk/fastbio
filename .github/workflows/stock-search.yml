@@ -9,7 +9,7 @@ permissions:
   contents: read
 jobs:
   native:
-    if: "!contains(github.event.head_commit.message, '[paired20]')"
+    if: "!contains(github.event.head_commit.message, '[paired20]') && !contains(github.event.head_commit.message, '[quick-check]')"
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     defaults:
@@ -109,3 +109,29 @@ jobs:
           d=build/stock
           python3 -B paired20.py aa fastbio "$d/confirm.fa" "$d/DB.fasta" build/mmseqs-fast build/aa-fastbio --threads 4 --fixed 3 1 --enhanced
           python3 -B paired20.py aa stock "$d/confirm.fa" "$d/DB.fasta" "$d/mmseqs/bin/mmseqs" build/aa-stock --threads 1 --fixed 3 1 --enhanced
+  boundary:
+    if: contains(github.event.head_commit.message, '[quick-check]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: experiments/asm-search
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            experiments/asm-search
+      - name: Validate scheduler syntax, endpoints, bounds and output buffering
+        run: |
+          set -eu
+          bash -n paired20.slurm
+          bash -n fetch_examples.sh
+          python3 -B test_trace.py
+          python3 -B check_many.py --wide --knob 4 fastscore.s
+          python3 -B paired20.py --help
+          make align OUT="$PWD/build/baseline"
+          flags='--defsym ENDPOINT=2 --defsym EARLY=1 --defsym ARENA=1 --defsym WIDE=1'
+          make align ALIGN_FLAGS="$flags"
+          make align OUT="$PWD/build/tiny-align" ALIGN_FLAGS="$flags --defsym REUSE_LIMIT=8192 --defsym BATCH=3 --defsym READ_SIZE=37 --defsym WINDOW=1024"
+          python3 -B check_buffers.py build

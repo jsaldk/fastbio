@@ -7,6 +7,8 @@
 .globl asm_sw_end
 .type asm_sw_end, @function
 asm_sw_end:
+    cmp qword ptr [rdi+8],0
+    je .Lend_fallback
     cmp qword ptr [rdi],32
     jb .Lend_fallback
     cmp qword ptr [rdi+88],0

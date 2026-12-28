@@ -95,6 +95,13 @@ default aligners. The CI job reports baseline disagreements separately
 from internal test failures. An overall successful job does not qualify a
 candidate. Inspect each CLI_REPORT and END_TO_END record.
 
+## Paired tuning against divergent references
+
+For separate stock and FastBio builds, use [PAIRED20.md](PAIRED20.md).
+That runner supports the stock-specific traceback and scoring flags, the
+wide prefilter and an immutable single-thread output for each reference.
+The older sweep below expects one output to match both references.
+
 ## Twenty complete command trials
 
 Use the same node, input paths and thread budget for all three binaries.

@@ -94,8 +94,17 @@ def main():
     if not (1 <= a.threads <= 256 and a.samples >= 1 and a.timeout >= 1
             and a.pairs >= 2 and a.pairs%2 == 0):
         p.error("invalid CPU, timeout or repeat count")
+    if os.getenv("EXCLUDE_HOST"):
+        allocation(a.threads)
     os.environ["EXCLUDE_HOST"] = "puma"
     info = allocation(a.threads)
+    if a.enhanced:
+        from check_fastscore512 import supported
+        try:
+            wide = supported()
+        except OSError:
+            wide = False
+        info["wide_enabled"] = wide
     q,t,ref = [x.resolve(strict=True) for x in (a.query,a.target,a.reference)]
     if not all(x.is_file() for x in (q,t,ref)):
         p.error("provide regular input files and a reference executable")
@@ -187,7 +196,7 @@ def main():
         knob,splits,features = flags(a.kind,stock,k)
         if a.enhanced:
             features += ("ARENA=1",)
-            if knob:
+            if knob and wide:
                 features += ("WIDE=1",)
         item = dict(iteration=i,kernel=k,plan=b,sizes=PLANS[b],splits=splits,
                     features=features,valid=False,completed=False)

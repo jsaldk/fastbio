@@ -125,7 +125,7 @@ class Trace(unittest.TestCase):
             args[11] = saved
             self.assertEqual(peak, min(expected[0],255-bias))
             self.assertEqual(rows.raw[:16] + rows.raw[16+2*stride:32+2*stride], b"\xa5"*32)
-        if n and m and not band:
+        if not band:
             for stop in (0,expected[0]):
                 result = (c_uint64 * 11)(*[123]*11)
                 self.assertEqual(self.end(args, result, stop), 0)
@@ -211,6 +211,13 @@ class Trace(unittest.TestCase):
             self.check(p,t,q,t,opening=11)
             self.check(p,t,q,t,p,t,bias=20,opening=10)
         self.check([255]*21*140,[0]*140,[0]*140,[0]*140,bias=0)
+        data = (c_uint8 * 4)(1,2,3,4)
+        buf = create_string_buffer(8192)
+        args = (c_uint64 * 16)(64,0,addressof(data),0,addressof(data),0,0,0,
+                               1,11,1,addressof(buf),8192,0,0,0)
+        result = (c_uint64 * 11)(*[123]*11)
+        self.assertEqual(self.end(args,result,0),0)
+        self.assertEqual(list(result),[0]*11)
 
     def test_bounds(self):
         data = (c_uint8 * 21)(*[2]*21)

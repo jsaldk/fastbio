@@ -431,19 +431,28 @@ read_window:
 .Lwindow_new:
     cmp r8d, 1
     jne failure
-    test rbx, rbx
-    jz .Lwindow_mark
 .ifdef SHUFFLE_DB
+    # A query range was indexed with exactly one FASTA header.
+    # Reject a changed file before adding any unexpected row.
     lea rax, [rip+qdb]
     cmp rbp, rax
-    je .Lwindow_mark
+    jne .Lwindow_nonindexed
+    inc qword ptr [rip+q_header]
+    cmp qword ptr [rip+q_header], 1
+    jne failure
+    jmp .Lwindow_mark
+.Lwindow_nonindexed:
 .endif
+    test rbx, rbx
+    jz .Lwindow_mark
     call .Lmeasure
     cmp rbx, [rbp+NROWS]
     jae .Lwindow_pause
     cmp r14, WINDOW
     jae .Lwindow_pause
 .Lwindow_mark:
+    cmp rbx, [rbp+NROWS]
+    jae failure
     mov rax, rbx
     shl rax, 4
     add rax, [rbp+DB_ROWS]

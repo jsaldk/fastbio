@@ -284,7 +284,8 @@ if __name__ == "__main__":
     if args.wide:
         args.long = True
         from check_fastscore512 import supported
-        print("AVX-512BW enabled on all CPUs", supported(), flush=True)
+        args.wide = supported()
+        print("AVX-512BW enabled on all CPUs", args.wide, flush=True)
     with tempfile.TemporaryDirectory() as work:
         functions = build(Path(work), args.scorer, args.long, args.knob, args.wide)
         check(functions, args.long)
