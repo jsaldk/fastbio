@@ -45,6 +45,20 @@ launcher receives the same paths in order. Oversized argument lists
 fail instead of splitting the database, which would change selection
 and E-values. Keep files immutable and use fresh node-local scratch.
 
+## Foldseek checks
+
+The FastBio build recovers the first reverse peak on the two prefixes.
+If the forward traceback already starts there and lies inside the first
+band, its path is unchanged. Otherwise it retries the clipped alignment
+with FastBio's expanding band. The stock build uses its own reverse
+block traversal and fits the E-value model once per query.
+
+After fetching the examples, `build/stock/panel2.pdb` and
+`build/stock/targets.tsv` exercise all 26 chains against all 26 original
+files, including self matches. The disjoint `panel0.pdb` and `panel1.pdb`
+inputs exercise a smaller search in either direction. Keep their timings
+separate. Converting PDB and launching a process are part of each timing.
+
 ## Reading the results
 
 - The four plans use window MiB / refill KiB / query count of 1/64/16,
@@ -83,6 +97,8 @@ Use one task on one non-reserved host with 16 CPUs. Each submission runs
 both references sequentially, including the second if the first fails a
 byte gate. Export RESERVED_HOST and absolute paths in the variables above.
 Submit once per tool from this directory. Use an existing OUT directory.
+Set `AA_PEAK=1` in the exported environment for the signed MMseqs sweep.
+Otherwise the scheduler uses the unsigned kernel. Foldseek is unaffected.
 
 ```bash
 sbatch --parsable --exclude="$RESERVED_HOST" paired20.slurm aa

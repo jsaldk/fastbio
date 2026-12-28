@@ -19,6 +19,11 @@ python3 -B -c 'from bench import allocation; import sys; print(allocation(int(sy
 dest="$OUT/$SLURM_JOB_ID-$1"
 mkdir "$dest"
 common=(--threads "$threads" --enhanced --pairs 4 --timeout "${COMMAND_TIMEOUT:-3600}")
+case "${AA_PEAK:-0}" in
+  0) ;;
+  1) if [ "$1" = aa ]; then common+=(--peak); fi ;;
+  *) echo "AA_PEAK must be 0 or 1" >&2; exit 2 ;;
+esac
 git rev-parse HEAD
 status=0
 python3 -B paired20.py "$1" stock "$q" "$t" "$stock" "$dest/stock" "${common[@]}" "${extra[@]}" || status=$?
