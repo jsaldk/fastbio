@@ -7,7 +7,7 @@ import statistics
 import subprocess as sp
 import time
 from bench import allocation, sha
-from check_align import arguments
+from check_align import arguments, FIELDS
 
 
 def compare(kind, query, target, out, programs, n, k, correction, repeats):
@@ -76,6 +76,14 @@ def compare(kind, query, target, out, programs, n, k, correction, repeats):
         if not same:
             entry["first_different_record"] = next((i for i,(x,y) in enumerate(zip(
                 data.splitlines(),(out/"asm-0.tsv").read_bytes().splitlines())) if x!=y),None)
+            expected = data.splitlines()
+            actual = (out/"asm-0.tsv").read_bytes().splitlines()
+            entry["field_differences_by_position"] = {
+                name: sum(x.split(b"\t")[j] != y.split(b"\t")[j] for x,y in zip(expected,actual))
+                for j,name in enumerate(FIELDS.split(","))}
+            idx = entry["first_different_record"]
+            if idx is not None and os.getenv("SHOW_PUBLIC_EXAMPLE") == "1":
+                print("FIRST_DIFF",label,expected[idx][:200],actual[idx][:200],flush=True)
         result["stats"][label] = entry
     result["exact"] = all(x["ordered_bytes_match"] for x in result["stats"].values())
     result["qualified_2x"] = result["exact"] and min(result["stats"][l]["ratio"]
