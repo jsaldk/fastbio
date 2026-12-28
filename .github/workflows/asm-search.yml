@@ -1,0 +1,57 @@
+name: Assembly search qualification
+on:
+  push:
+    branches: [perf/asm-stream20-261228, perf/asm-e2e-261228]
+    paths:
+      - 'experiments/asm-search/**'
+      - '.github/workflows/asm-search.yml'
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: experiments/asm-search
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /experiments/asm-search/
+            /tools/mmseqs-fast/
+            /tools/foldseek-fast/
+      - name: Assemble, audit and check forced window boundaries
+        run: make audit window-check
+      - name: Test all five scoring routines under guard pages
+        run: python3 -B check_fastscore.py
+      - name: Check gapped programs when present
+        run: |
+          if [ -f align.inc ]; then make align-check; fi
+      - name: Build test-only Rust scoring oracles offline
+        run: |
+          set -eu
+          here="$PWD"
+          root="$PWD/../.."
+          cd "$root/tools/mmseqs-fast"
+          for src in csrc/*.c; do
+            flags=""
+            case "$src" in
+              *_avx512.c) flags="-mavx512f -mavx512bw -mavx512vl -mavx512dq -mavx2 -mfma -mbmi2 -mpopcnt" ;;
+              *_avx2.c) flags="-mavx2 -mfma -mbmi2 -mpopcnt" ;;
+            esac
+            cc -O3 -Icsrc -fno-math-errno -fPIC $flags -c "$src" -o "$here/build/$(basename "$src").o"
+          done
+          ar rcs "$here/build/libscore.a" "$here"/build/*.c.o
+          CARGO_PKG_VERSION=0.3.0 CARGO_MANIFEST_DIR="$PWD" rustc --edition 2021 -O -C panic=abort --crate-type=lib --crate-name mmseqs_fast src/lib.rs -o "$here/build/libmmseqs_fast.rlib"
+          cd "$here"
+          rustc --edition 2021 -O -C panic=abort --extern mmseqs_fast=build/libmmseqs_fast.rlib -L build -l static=score oracle.rs -o build/ref-aa
+          cd "$root/tools/foldseek-fast"
+          cargo build --locked --offline --release --lib --target-dir "$here/build/fs"
+          cd "$here"
+          rustc --edition 2021 -O -C panic=abort --cfg fold --extern foldseek_fast=build/fs/release/libfoldseek_fast.rlib -L dependency=build/fs/release/deps oracle.rs -o build/ref-ss
+          python3 -B verify.py build
+      - name: Twenty paired trials per alphabet on deterministic synthetic inputs
+        run: python3 -B ci20.py
