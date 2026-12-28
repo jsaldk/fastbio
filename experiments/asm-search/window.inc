@@ -1,5 +1,11 @@
 # Two independent read cursors and one complete-record buffer per file.
 # Raw bytes may split anywhere, even between CR and LF or inside the ID.
+.ifndef FAST_WRAP
+.equ FAST_WRAP, 0
+.endif
+.if (FAST_WRAP != 0) && (FAST_WRAP != 1)
+.error "FAST_WRAP must be 0 or 1"
+.endif
 .ifndef WINDOW
 .equ WINDOW, 4194304
 .endif
@@ -41,6 +47,10 @@ merge_buf: .skip 8
 subA: .fill 32,1,65
 topZ: .fill 32,1,25
 low15: .fill 32,1,15
+.if FAST_WRAP
+.Lcr32: .fill 32,1,13
+.Llf32: .fill 32,1,10
+.endif
 .section .text
 
 # Optional monotonic wall-time counters for the main thread. The timed
@@ -356,7 +366,11 @@ read_window:
     vpsubb ymm0, ymm0, [rip+subA]
     vpsubusb ymm1, ymm0, [rip+topZ]
     vptest ymm1, ymm1
+.if FAST_WRAP
+    jnz .Lwrap_short
+.else
     jnz .Lscalar
+.endif
     vpcmpgtb ymm1, ymm0, [rip+low15]
     vpshufb ymm2, ymm4, ymm0
     vpshufb ymm3, ymm5, ymm0
@@ -366,7 +380,61 @@ read_window:
     add r14, 32
     xor r8d, r8d
     jmp .Lnext_byte
+.if FAST_WRAP
+# A vector may stop at a newline, whitespace, masked letter or bad byte.
+# r12+32 and r14+32 have already passed both bounds checks. Copy only
+# the *logical* uppercase prefix. Bytes at and past r14 stay uncommitted.
+# The original state machine always consumes the first non-uppercase byte.
+.Lwrap_short:
+    vpxor ymm2, ymm2, ymm2
+    vpcmpeqb ymm1, ymm1, ymm2
+    vpmovmskb ecx, ymm1
+    not ecx
+    bsf ecx, ecx                     # nonzero by vptest above
+    test ecx, ecx
+    jz .Lscalar
+    vpcmpgtb ymm1, ymm0, [rip+low15]
+    vpshufb ymm2, ymm4, ymm0
+    vpshufb ymm3, ymm5, ymm0
+    vpblendvb ymm2, ymm2, ymm3, ymm1
+    vmovdqu [r15+r14], ymm2
+    add r12, rcx
+    add r14, rcx
+    xor r8d, r8d
+    jmp .Lscalar
+.endif
 .Lwindow_header:
+.if FAST_WRAP
+    cmp r8d, 3
+    je .Lheader_byte
+.ifdef GAPPED
+    cmp qword ptr [rbp+IN_NAME], 0
+    jne .Lheader_byte
+.endif
+# Only discard description text. Keep NUL rejection and both line endings.
+    vpxor ymm3, ymm3, ymm3
+.Ldescription:
+    lea rax, [r12+32]
+    cmp rax, r13
+    ja .Lheader_byte
+    vmovdqu ymm0, [r12]
+    vpcmpeqb ymm1, ymm0, [rip+.Lcr32]
+    vpcmpeqb ymm2, ymm0, [rip+.Llf32]
+    vpcmpeqb ymm0, ymm0, ymm3
+    vpor ymm1, ymm1, ymm2
+    vpor ymm0, ymm0, ymm1
+    vpmovmskb eax, ymm0
+    test eax, eax
+    jnz .Lstop_description
+    add r12, 32
+    cmp r12, r13
+    jb .Ldescription
+    jmp .Lnext_byte
+.Lstop_description:
+    bsf eax, eax
+    add r12, rax
+.Lheader_byte:
+.endif
     movzx eax, byte ptr [r12]
     inc r12
     cmp r8d, 3

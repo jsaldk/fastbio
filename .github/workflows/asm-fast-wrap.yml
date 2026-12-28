@@ -1,0 +1,41 @@
+name: AVX2 window parity
+on:
+  push:
+    branches: [perf/asm-fast-wrap-261228]
+    paths:
+      - 'experiments/asm-search/**'
+      - '.github/workflows/asm-fast-wrap.yml'
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: experiments/asm-search
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /experiments/asm-search/
+      - name: Build all controls and verify code sections and fixtures offline
+        run: bash verify_wrap.sh
+      - name: Verify pinned sequences, structures and stock commands
+        run: bash fetch_examples.sh
+      - name: Compare bytes, error codes, isolated scan and full search
+        run: python3 -B check_fast_wrap.py
+      - name: Compare both assembly builds with stock on one core
+        run: |
+          set -eu
+          for variant in base wrap profile; do
+            dst="$PWD/build/contract/$variant"
+            mkdir -p "$dst/data"
+            cp build/stock-asm/data/evalue_nn.kerasify "$dst/data/"
+            flags=""
+            if [ "$variant" = wrap ]; then flags="--defsym FAST_WRAP=1"; fi
+            if [ "$variant" = profile ]; then flags="--defsym FAST_WRAP=1 --defsym PHASES=1"; fi
+            make stock-align STOCK_OUT="$dst" ALIGN_FLAGS="$flags"
+          done
+          python3 -B check_wrap_stock.py
