@@ -1141,6 +1141,9 @@ CataproT5CudaEngine *catapro_t5_cuda_create(
     CUDA_RET_NULL(cudaSetDevice(device_id));
     cudaDeviceProp prop{};
     CUDA_RET_NULL(cudaGetDeviceProperties(&prop, device_id));
+#ifdef FASTBIO_EXACT_TUNE
+    if (!fb_probe::report_device(prop, device_id)) return nullptr;
+#endif
 
     int sm_num = prop.major * 10 + prop.minor;
     if (precision == CATAPRO_PREC_BF16 && sm_num < 80) {
@@ -1342,7 +1345,7 @@ static int ensure_bucket_initialized(CataproT5CudaEngine *eng, BucketPlan &bp) {
 #ifdef FASTBIO_EXACT_TUNE
     // Metadata and real inputs have already been submitted on this stream.
     // The first layer tunes each plan once, before any graph is captured.
-    if (fb_probe::flag("CUDA_EXACT_TUNE")) {
+    if (!fb_probe::flag("FASTBIO_EXACT_CONTROL")) {
         bp.qkv.probe.arm("catapro_qkv", T_b, int(3 * hd), eng->d_model, dt, false);
         bp.o_proj.probe.arm("catapro_o", T_b, eng->d_model, int(hd), dt, false);
         bp.wi.probe.arm("catapro_wi", T_b, int(wi_rows), eng->d_model, dt, bp.wi.epilogue_relu);
@@ -1490,7 +1493,7 @@ int catapro_t5_cuda_encode_varlen(
 #ifdef FASTBIO_EXACT_TUNE
     int init_rc = ensure_bucket_initialized(eng, *chosen);
     if (init_rc != 0) return init_rc;
-    const bool audit = fb_probe::flag("CUDA_EXACT_TUNE");
+    const bool audit = !fb_probe::flag("FASTBIO_EXACT_CONTROL");
     fb_probe::Audit verification;
     if (eng->use_graphs && !chosen->graph_exec) return -72;
     if (!verification.reference(

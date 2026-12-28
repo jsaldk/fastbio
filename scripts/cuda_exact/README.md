@@ -6,6 +6,7 @@ Use a trusted local header implementing the following interface.
 
 ```cpp
 namespace exact_tune {
+bool enabled();
 bool select_lt(cublasLtHandle_t, cublasLtMatmulDesc_t,
                cublasLtMatrixLayout_t, cublasLtMatrixLayout_t,
                cublasLtMatrixLayout_t, const void *, const void *, void *,
@@ -14,13 +15,16 @@ bool select_lt(cublasLtHandle_t, cublasLtMatmulDesc_t,
 }
 ```
 
+The runner requires an excluded host or partition substring before building.
+Both arms also require the local header’s execution policy to accept the node.
 The selector must benchmark 8 or 16 heuristics on scratch output and preserve
 the incumbent unless a faster algorithm passes repeated byte checks. Return
 false on a failed reference or device error. Emit one
 `exact_tune tag=<tag> winner=<index>` line on stderr for each successful selection.
 
 For each new bucket the normal algorithm is chosen first, including its existing
-search on large buckets. With `CUDA_EXACT_TUNE=1`, one eager pass uses the live
+search on large buckets. Both arms use `CUDA_EXACT_TUNE=1`.
+The control sets `FASTBIO_EXACT_CONTROL=1`. In the tuned arm one eager pass uses the live
 first-layer inputs to calibrate each of the four plans before graph capture.
 Only the bucket holds the selected algorithms. A second, independent check on
 **every batch** compares the complete FP32 token output and any pooled output
@@ -34,10 +38,10 @@ toolkit. Use fresh output directories and the GPU's native architecture.
 python3 -B -m unittest discover -s scripts/cuda_exact
 python3 scripts/cuda_exact/compare.py catapro --cli "$CATAPRO_BIN" \
   --input "$FASTA" --weights "$T5_WEIGHTS" --tune-dir "$CUDA_TUNE_DIR" \
-  --arch sm_90 --out "$OUT/catapro"
+  --arch sm_90 --exclude-node "${EXCLUDED_NODE:?}" --out "$OUT/catapro"
 python3 scripts/cuda_exact/compare.py squidly --cli "$SQUIDLY_BIN" \
   --input "$FASTA" --weights "$ESM2_WEIGHTS" --tune-dir "$CUDA_TUNE_DIR" \
-  --arch sm_90 --out "$OUT/squidly"
+  --arch sm_90 --exclude-node "${EXCLUDED_NODE:?}" --out "$OUT/squidly"
 ```
 
 Repeat with `--no-graphs` in different directories. Include enough sequences

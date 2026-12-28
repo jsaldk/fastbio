@@ -1064,6 +1064,9 @@ Esm2CudaEngine *esm2_cuda_create(
     ESM2_CUDA_RET_NULL(cudaSetDevice(device_id));
     cudaDeviceProp prop{};
     ESM2_CUDA_RET_NULL(cudaGetDeviceProperties(&prop, device_id));
+#ifdef FASTBIO_EXACT_TUNE
+    if (!fb_probe::report_device(prop, device_id)) return nullptr;
+#endif
 
     int sm_num = prop.major * 10 + prop.minor;
     if (precision == ESM2_PREC_BF16 && sm_num < 80) {
@@ -1268,7 +1271,7 @@ static int ensure_esm2_bucket(Esm2CudaEngine *eng, Esm2BucketPlan &bp) {
 #ifdef FASTBIO_EXACT_TUNE
     // Metadata and real inputs have already been submitted on this stream.
     // The first layer tunes each plan once, before any graph is captured.
-    if (fb_probe::flag("CUDA_EXACT_TUNE")) {
+    if (!fb_probe::flag("FASTBIO_EXACT_CONTROL")) {
         bp.qkv.probe.arm("squidly_qkv", T_b, 3 * eng->d_model, eng->d_model, dt, false);
         bp.o_proj.probe.arm("squidly_o", T_b, eng->d_model, eng->d_model, dt, false);
         bp.fc1.probe.arm("squidly_fc1", T_b, eng->d_ff, eng->d_model, dt, false);
@@ -1431,7 +1434,7 @@ int esm2_cuda_encode_varlen(
 #ifdef FASTBIO_EXACT_TUNE
     int rc = ensure_esm2_bucket(eng, *chosen);
     if (rc != 0) return rc;
-    const bool audit = fb_probe::flag("CUDA_EXACT_TUNE");
+    const bool audit = !fb_probe::flag("FASTBIO_EXACT_CONTROL");
     fb_probe::Audit verification;
     if (eng->use_graphs && !chosen->graph_exec) return -72;
     if (!verification.reference(

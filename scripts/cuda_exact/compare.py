@@ -6,12 +6,30 @@ import math
 import os
 from pathlib import Path
 import re
+import socket
 import statistics
 import subprocess
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
 MARK = re.compile(r"^fastbio_lt tuned=(\d) graph=(\d) checked=(\d+) ms=(\S+)$", re.M)
+
+
+def eligible(excluded, host, env):
+    names = [host] + [env.get(k, "") for k in ("SLURM_JOB_PARTITION", "SLURMD_NODENAME",
+                                               "SLURM_JOB_NODELIST", "SLURM_NODELIST")]
+    return bool(excluded.strip()) and not any(excluded.strip().lower() in n.lower() for n in names)
+
+
+def device(log, arch):
+    seen = set(re.findall(r"^fastbio_lt sm=(\d+) (pci=\S+ uuid=[a-f0-9]{32} runtime=\d+ driver=\d+ gpu=.+)$",
+                          log, re.M))
+    if len(seen) != 1:
+        raise ValueError("missing or ambiguous device identity")
+    sm, identity = seen.pop()
+    if arch not in ("sm_" + sm, "sm_" + sm + "a"):
+        raise ValueError("architecture mismatch")
+    return identity
 
 
 def decode(log, tuned, graph):
@@ -40,7 +58,10 @@ def main():
     parser.add_argument("--precision", default="fp16", choices=("fp16", "bf16", "tf32", "fp32"))
     parser.add_argument("--no-graphs", action="store_true")
     parser.add_argument("--algos", choices=("8", "16"), default="16")
+    parser.add_argument("--exclude-node", required=True, help="excluded host or partition substring")
     args = parser.parse_args()
+    if not eligible(args.exclude_node, socket.gethostname(), os.environ):
+        parser.error("excluded host or partition")
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
     cat = args.tool == "catapro"
@@ -54,7 +75,7 @@ def main():
                     "-I", Path(__file__).resolve().parent, src, "-lcublasLt", "-lcudart",
                     "-o", library], check=True)
 
-    env = dict(os.environ, CUDA_EXACT_ALGOS=args.algos)
+    env = dict(os.environ, CUDA_EXACT_ALGOS=args.algos, CUDA_EXACT_TUNE="1")
     env[name + "_CUDA_LIB"] = str(library)
     env.pop(name + "_DISABLE_GRAPHS", None)
     if args.no_graphs:
@@ -66,15 +87,17 @@ def main():
     for i, tuned in enumerate((0, 1, 1, 0)):
         result = out / (str(i) + (".npy" if cat else ".bin"))
         log = out / f"{i}.log"
-        env["CUDA_EXACT_TUNE"] = str(tuned)
+        env["FASTBIO_EXACT_CONTROL"] = str(1 - tuned)
         with log.open("x") as stream:
             start = time.monotonic()
             subprocess.run([*cmd, "-o", result], env=env, stderr=stream, check=True)
             elapsed = time.monotonic() - start
-        row = decode(log.read_text(), tuned, int(not args.no_graphs))
+        raw = log.read_text()
+        row = decode(raw, tuned, int(not args.no_graphs))
+        row["device"] = device(raw, args.arch)
         if not result.stat().st_size:
             raise ValueError("empty encoder output")
-        if i and (row["checked"] != rows[0]["checked"] or
+        if i and (row["device"] != rows[0]["device"] or row["checked"] != rows[0]["checked"] or
                   not filecmp.cmp(gold, result, shallow=False)):
             raise ValueError(f"batch or output mismatch on run {i}")
         rows.append(dict(row, tuned=tuned, audit_process_s=elapsed))

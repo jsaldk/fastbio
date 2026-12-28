@@ -16,6 +16,21 @@ inline bool flag(const char *key) {
     return value && std::strcmp(value, "1") == 0;
 }
 
+// Both arms require the same native-device and execution-policy checks.
+inline bool report_device(const cudaDeviceProp& prop, int device) {
+    char pci[32]{}, uuid[33]{};
+    int runtime = 0, driver = 0;
+    if (!exact_tune::enabled() ||
+        cudaDeviceGetPCIBusId(pci, sizeof(pci), device) != cudaSuccess ||
+        cudaRuntimeGetVersion(&runtime) != cudaSuccess ||
+        cudaDriverGetVersion(&driver) != cudaSuccess) return false;
+    for (int i = 0; i < 16; ++i)
+        std::snprintf(uuid + 2*i, 3, "%02x", unsigned((unsigned char)prop.uuid.bytes[i]));
+    std::fprintf(stderr, "fastbio_lt sm=%d pci=%s uuid=%s runtime=%d driver=%d gpu=%s\n",
+                 10 * prop.major + prop.minor, pci, uuid, runtime, driver, prop.name);
+    return true;
+}
+
 struct Plan {
     bool pending = false;
     bool use_winner = false;
