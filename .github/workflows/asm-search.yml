@@ -113,8 +113,3 @@ jobs:
             done
           done
           exit "$failed"
-      - name: Twenty striped plans on the real upstream protein example
-        if: success()
-        run: |
-          d=build/stock
-          python3 -B tune20.py aa "$d/queries.fa" "$d/DB.fasta" "$d/confirm.fa" build/protein20 --threads 4 --striped

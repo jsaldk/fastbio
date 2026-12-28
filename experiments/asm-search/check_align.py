@@ -63,6 +63,20 @@ def compare(folder):
                         failures += 1
                     else:
                         print("PASS CLI", label, len(e), "ordered rows", len(expected), "bytes", flush=True)
+    # Pair validation must reject extra/missing records, swapped IDs,
+    # different lengths and a mismatch beyond a complete query batch.
+    ss, aa = folder/"tokens.fa", folder/"amino.fa"
+    ss.write_text("".join(f">chain{i}\n" + "W"*44 + "\n" for i in range(37)))
+    for bad in [ss.read_text().replace("chain36","chain18"),
+                ss.read_text().replace("W"*44, "W"*43, 1),
+                ss.read_text()+">end\nAA\n", ss.read_text().rsplit(">",1)[0]]:
+        aa.write_text(bad)
+        for qaa, taa in ((aa,ss),(ss,aa)):
+            r = sp.run([BIN/"tiny-align"/"foldseek-align",ss,ss,"2","1","30","0",qaa,taa],
+                       capture_output=True, timeout=15)
+            if r.returncode != 2:
+                raise RuntimeError(f"unmatched pair returned {r.returncode}")
+    print("PASS 8 paired alphabet rejection checks",flush=True)
     if failures:
         raise AssertionError(f"{failures} full-command mismatches")
 

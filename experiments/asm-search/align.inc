@@ -28,6 +28,8 @@ sorted_pairs: .skip 8
 eval_limit: .double 10.0
 .else
 eval_limit: .double 0.001
+thousand: .float 1000.0
+dhalf: .double 0.5
 .endif
 .section .text
 
@@ -410,6 +412,28 @@ align_worker:
     ja .Ldrop
     mov [rbp+BITS], rax
     movsd qword ptr [rbp+EVAL], xmm0
+.ifndef DUAL
+    # Match the MMseqs alignment database round trip. It truncates
+    # seq_id to three decimal places, then convertalis recovers nident.
+    mov rax, [rbp+48]
+    mov rcx, [rbp+40]
+    cmp rax, rcx
+    je .Ltake_pair
+    cvtsi2ss xmm1, rax
+    cvtsi2ss xmm2, rcx
+    divss xmm1, xmm2
+    mulss xmm1, dword ptr [rip+thousand]
+    cvttss2si edx, xmm1
+    cvtsi2ss xmm1, edx
+    divss xmm1, dword ptr [rip+thousand]
+    mulss xmm1, xmm2
+    cvtss2sd xmm1, xmm1
+    addsd xmm1, qword ptr [rip+dhalf]
+    cvttsd2si rdx, xmm1
+    mov [rbp+48], rdx
+    sub rax, rdx
+    add [rbp+56], rax
+.endif
     jmp .Ltake_pair
 .Ldrop:
     mov rdi, [rbp+STORAGE]
