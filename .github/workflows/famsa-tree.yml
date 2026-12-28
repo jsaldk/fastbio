@@ -33,3 +33,27 @@ jobs:
           echo "80591b7a0ea903a6155b3d7ea61286ba2c3c9e16e7a9de26884af75bf38c57ca  $d/sl.dnd" | sha256sum -c -
           echo "4bdb16da4590725508ce5778124b452ed8d547a300485c161bb8e8777f2b2d7d  $d/slink.dnd" | sha256sum -c -
           FAMSA_252_TEST_DIR="$d" cargo test --locked --test parity_smoke upstream_ordered_trees -- --ignored
+      - name: Compare complete 64 and 256 sequence alignments
+        run: |
+          set -eu
+          d=$(mktemp -d)
+          base=https://raw.githubusercontent.com/refresh-bio/FAMSA/259841074f86361b50367bed396b4e270dfe343a/test
+          curl -fsSL --retry 3 "$base/hemopexin/hemopexin" -o "$d/input"
+          test "$(git hash-object "$d/input")" = 79729e8adaff741cc9fe19f6f2cc0b56a1bdb326
+          curl -fsSL --retry 3 https://github.com/refresh-bio/FAMSA/releases/download/v2.5.2/famsa-v2.5.2-x64_linux.tar.gz -o "$d/stock.tgz"
+          echo "ce5fbee7705567cdf6500445b3b93bee66f027d71bc550a35f8be24853df9bda  $d/stock.tgz" | sha256sum -c -
+          tar -xzf "$d/stock.tgz" -C "$d"
+          stock=$(find "$d" -type f -name famsa -print -quit)
+          test -x "$stock"
+          for n in 64 256; do
+            awk -v n="$n" '/^>/{ if (++i>n) exit; print ">s" i; next } { print toupper($0) }' "$d/input" > "$d/panel"
+            test "$(grep -c '^>' "$d/panel")" = "$n"
+            for mode in tree alignment; do
+              flags=()
+              if [[ "$mode" == tree ]]; then flags=(-gt_export); fi
+              "$stock" -t 1 -keep_duplicates "${flags[@]}" "$d/panel" "$d/ref$n.$mode"
+              target/debug/famsa-fast --device cpu -t 1 -keep_duplicates "${flags[@]}" "$d/panel" "$d/fast$n.$mode"
+              cmp "$d/ref$n.$mode" "$d/fast$n.$mode"
+              echo "Exact $mode for $n records"
+            done
+          done
