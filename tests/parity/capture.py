@@ -13,14 +13,14 @@ def capture(directory, path):
             raise ValueError(f"Empty output for {argv} on {path}")
         return data.decode("ascii")
 
-    # Project ID and length from seqtk's tabular output. No FastBio input.
-    rows = run("seqtk", "comp").splitlines()
-    lengths = "".join("\t".join(row.split("\t")[:2]) + "\n" for row in rows)
+    upper = run("seqtk", "seq", "-U", "-l", "60")
+    if run("seqkit", "seq", "-u", "-w", "60") != upper:
+        raise ValueError(f"Original tools disagree on uppercase output for {path}")
     return {
         "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
         "clean": run("seqtk", "seq", "-C", "-l", "0"),
-        "upper": run("seqtk", "seq", "-U", "-l", "60"),
-        "lengths": lengths,
+        "upper": upper,
+        "lengths": run("seqkit", "fx2tab", "-n", "-i", "-l"),
         "index": run("ufasta", "sizes", "-H", "-i"),
         "one": run("ufasta", "one"),
     }

@@ -5,6 +5,20 @@
 
 **AI-accelerated native Rust, C, and CUDA rewrites of widely used bioinformatics and protein ML tools** — inspired by [**colabfold-cuda**](https://github.com/sokrypton/colabfold-cuda) by [Sergey Ovchinnikov](https://github.com/sokrypton), which sparked this effort by showing how far standalone, zero-bloat native ports can push scientific bioinformatics software.
 
+## Check output parity
+
+Compare **every output byte** on seven small [public FASTA samples](tests/parity/README.md) (15,489 bytes total). From a checkout, use Python 3 and installed FastBio tools, or add `--build` for the first run with Cargo and a C compiler.
+
+```bash
+./parity --build                  # Build the three CPU tools and run all 42 comparisons
+./parity seqtk.clean              # One check on seven files
+./parity seqkit ufasta.index      # Two SeqKit checks and one ufasta check
+./parity                          # Repeat all checks offline
+./parity seqtk --stock-dir /usr/bin --input reads.fa  # Compare your file with original seqtk
+```
+
+The report shows the executables, reference, matches, byte counts and elapsed time. The default uses [saved outputs](tests/parity/README.md#references). For direct comparisons use `./parity --stock-dir /path/to/originals` with independent upstream binaries. A difference reports the file and first mismatching byte. Missing tools and failed commands also return a nonzero exit code. Results cover the selected commands and inputs only.
+
 ## Speedups
 
 [Peak speedup chart](#peak-speedups) · [Install a tool](#install-a-single-tool) · [Additional tools](ADDITIONAL.md) · [Licenses](NOTICE.md)

@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
       - name: Test the runner and compare the release builds to saved outputs
@@ -48,3 +48,14 @@ jobs:
         run: |
           ./parity --stock-dir "$RUNNER_TEMP/originals"
           python3 tests/parity/capture.py "$RUNNER_TEMP/originals" | cmp tests/parity/expected.json -
+      - name: Test user-supplied inputs on the complete MMseqs2 examples
+        run: |
+          set -euo pipefail
+          base=https://raw.githubusercontent.com/soedinglab/MMseqs2/7a7ac874432c0cfead8e46ed43b76ce36347c3a5/examples
+          for name in QUERY DB; do
+            curl -fsSL --retry 3 "$base/$name.fasta" -o "$RUNNER_TEMP/$name.fasta"
+          done
+          test "$(git hash-object "$RUNNER_TEMP/QUERY.fasta")" = 2d0eec3d6a7db4810d5394e7262b55adbf231ee6
+          test "$(git hash-object "$RUNNER_TEMP/DB.fasta")" = 1689f24943ff3df1f949a232b17757d398205028
+          ./parity --stock-dir "$RUNNER_TEMP/originals" \
+            --input "$RUNNER_TEMP/QUERY.fasta" --input "$RUNNER_TEMP/DB.fasta"
