@@ -2,6 +2,7 @@
 import ast
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -43,7 +44,11 @@ def load_reader(path, name):
 
 
 def observe(reader, path, enabled):
-    with patch.dict(os.environ, NEXTLIB_FASTA=str(int(enabled))):
+    with patch.dict(os.environ):
+        if enabled is None:
+            os.environ.pop("NEXTLIB_FASTA", None)
+        else:
+            os.environ["NEXTLIB_FASTA"] = str(int(enabled))
         try:
             result = reader(path)
             if hasattr(result, "__next__"):
@@ -53,8 +58,41 @@ def observe(reader, path, enabled):
             return type(error), str(error)
 
 
+class ReaderSelection(unittest.TestCase):
+    def test_missing_package(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ):
+            os.environ.pop("NEXTLIB_FASTA", None)
+            path = Path(tmp) / "sample.fa"
+            path.write_text(">a\nAC\n")
+            for script, name in ADAPTERS:
+                reader = load_reader(ROOT / script, name)
+                expected = observe(reader, path, False)
+                with self.subTest(script=script, name=name), patch.dict(
+                        sys.modules, {"nextlib": None, "nextlib.fasta": None}):
+                    self.assertEqual(expected, observe(reader, path, None))
+                    with self.assertRaises(ImportError):
+                        observe(reader, path, True)
+
+
 @unittest.skipIf(fasta is None, "optional nextlib package unavailable")
 class FastaParity(unittest.TestCase):
+    def test_auto_and_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sample.fa"
+            path.write_text(">a\nAC\n")
+            for script, name in ADAPTERS:
+                reader = load_reader(ROOT / script, name)
+                target = "records"
+                with self.subTest(script=script, name=name), patch.object(
+                        fasta, target, wraps=getattr(fasta, target)) as call:
+                    expected = observe(reader, path, False)
+                    call.assert_not_called()
+                    self.assertEqual(expected, observe(reader, path, None))
+                    self.assertEqual(call.call_count, int(fasta.BACKEND == "native"))
+                    call.reset_mock()
+                    self.assertEqual(expected, observe(reader, path, True))
+                    call.assert_called_once()
+
     def test_existing_contract(self):
         fixtures = (
             ">one description\r\nAc\r\nDE\r\n>two\nFG",
@@ -74,6 +112,7 @@ class FastaParity(unittest.TestCase):
                         if i == 0:
                             self.assertEqual(expected[0], "ok")
                         self.assertEqual(expected, observe(reader, path, True))
+                        self.assertEqual(expected, observe(reader, path, None))
 
 
 if __name__ == "__main__":

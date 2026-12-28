@@ -21,7 +21,13 @@ STRETCH = re.compile(f"[ACDEFGHIKLMNPQRSTVWY]{{{WINDOW},}}")
 
 
 def read_fasta(path: Path) -> list[tuple[str, str]]:
-    if os.environ.get("NEXTLIB_FASTA") == "1":
+    mode = os.environ.get("NEXTLIB_FASTA", "auto")
+    if mode == "auto":
+        try:
+            from nextlib.fasta import BACKEND as mode
+        except ImportError:
+            mode = None
+    if mode in ("native", "1"):
         from nextlib.fasta import records as stream_records
         with path.open() as source:
             return [(name, seq.upper())

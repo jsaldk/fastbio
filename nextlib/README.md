@@ -9,10 +9,17 @@ From a FastBio checkout with Python 3.10+ and setuptools 77+ installed, run the 
 ```bash
 python3 -m pip install --no-build-isolation --no-index --no-deps ./nextlib
 python3 -c 'from nextlib.fasta import BACKEND; print(BACKEND)'
-export NEXTLIB_FASTA=1
 ```
 
-Check for `native` to benchmark the compiled extension. For source-only use, add `$PWD/nextlib/src` to `PYTHONPATH` instead. Set the environment variable only in programs that opt in. Without it the ten [tested FastBio Python entry points](tests/test_consumers.py) keep their current readers. Requesting the new path with the package absent raises an import error.
+If the command prints `native`, the ten [tested FastBio Python entry points](tests/test_consumers.py) now use the compiled reader automatically. No shell setup is required. If it prints `python`, check your C compiler and Python development headers to enable acceleration.
+
+| NEXTLIB_FASTA | Behavior |
+| --- | --- |
+| unset or `auto` | Select NextLib when the compiled scanner is available. Otherwise keep the original reader. |
+| `0` | Use the original reader, even with NextLib installed. |
+| `1` | Require NextLib. Accept its portable reader if the extension is missing. |
+
+These settings affect the integrated runners. Direct calls to `nextlib.fasta` always use NextLib. For source-only testing, add `$PWD/nextlib/src` to `PYTHONPATH`. Input errors propagate without retries.
 
 ## Use from Python
 

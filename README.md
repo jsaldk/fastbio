@@ -1024,7 +1024,7 @@
 
 ## Python runner notes
 
-**Faster FASTA input.** Ten Python entry points can use [NextLib](nextlib/README.md) to stream records. After installing it, set `NEXTLIB_FASTA=1` for the process. Leave it unset to keep the current reader. Run `python3 nextlib/bench.py input.fa` to check output and time the reader on your file. This measures file loading only.
+**Faster FASTA input.** Install [NextLib](nextlib/README.md) once in your Python environment. Ten entry points automatically use its compiled reader when available. They keep the existing reader if the extension is missing. Set `NEXTLIB_FASTA=0` for a single run to switch back. Run `python3 nextlib/bench.py input.fa` to check output and time file loading only.
 
 <sub>Pure-Python/PyTorch drop-in accelerators that reuse existing upstream model checkpoints without modifying upstream installs. All 10 tools now support hardened multithreaded <code>--cpu --threads N</code> fallback (zero CUDA errors, mixed-length CPU token-budget tuning, safe FP32/AMX-BF16 dispatch, 30/30 unit tests).</sub>
 
