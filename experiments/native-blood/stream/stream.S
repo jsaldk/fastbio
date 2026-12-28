@@ -5,7 +5,17 @@
 .ifndef BLOCK
 .set BLOCK, 262144
 .endif
+.ifndef OUT
 .set OUT, 131072
+.endif
+.if (OUT < 8256)
+.error "output must hold an 8 KiB fragment and suffix"
+.endif
+.ifdef TALLY
+.ifndef LONG128
+.error "TALLY needs LONG128"
+.endif
+.endif
 .set PIECE, 8192
 .section .bss
 .ifdef WINDOW
@@ -28,6 +38,11 @@ statbuf: .skip 144
 word_at: .skip 8
 fd: .skip 4
 headers: .skip 1
+.ifdef CARRY
+.balign 64
+saved_word: .skip 64
+saved_at: .skip 8
+.endif
 
 .section .rodata
 .balign 8
@@ -81,6 +96,17 @@ _start:
     and eax, 0xf000
     cmp eax, 0x8000
     jne .Lusage
+.ifdef SEQUENTIAL
+    # fadvise64(fd, 0, 0, POSIX_FADV_SEQUENTIAL) on this open handle only.
+    mov eax, 221
+    mov edi, [rip+fd]
+    xor esi, esi
+    xor edx, edx
+    mov r10d, 2
+    syscall
+    test rax, rax
+    jnz .Lerror
+.endif
     lea r15, [rip+output]
     vpbroadcastb ymm7, byte ptr [rip+lf]
     vpbroadcastb ymm8, byte ptr [rip+lf+1]
@@ -149,11 +175,21 @@ _start:
     # A span without LF cannot close the record. For wrapped bodies, count
     # four LF masks together unless a possible next header needs resolving.
     # Keep rbp biased by -cursor until the original .Lhit path unbiases it.
+.ifdef TALLY
+.Lreset_count:
+    # Each byte lane sees at most four LF hits per 128 bytes.
+    vpxor ymm15, ymm15, ymm15
+    mov r8d, 63
+.endif
 .p2align 5
 .Lbulk:
     lea rax, [r14+128]
     cmp rax, r13
+.ifdef TALLY
+    jae .Ldrain
+.else
     jae .Lspan
+.endif
     vpcmpeqb ymm0, ymm7, [r14]
     vpcmpeqb ymm1, ymm7, [r14+32]
     vpcmpeqb ymm2, ymm7, [r14+64]
@@ -174,6 +210,35 @@ _start:
     # Equal lane numbers in different vectors may give false positives.
     # Recheck both halves in order on the original 64-byte path.
     vptest ymm11, ymm4
+.ifdef TALLY
+    jnz .Ldrain
+    # A true compare contributes -1 modulo 256. At most 252 per lane
+    # before widening, even for an all-newline body.
+    vpaddb ymm0, ymm0, ymm1
+    vpaddb ymm2, ymm2, ymm3
+    vpaddb ymm0, ymm0, ymm2
+    vpsubb ymm15, ymm15, ymm0
+    dec r8d
+    jnz .Ladvance128
+    add r14, 128
+    call .Lreduce
+    jmp .Lreset_count
+.Ldrain:
+    cmp r8d, 63
+    je .Lspan
+    call .Lreduce
+    jmp .Lspan
+.Lreduce:
+    vpxor ymm4, ymm4, ymm4
+    vpsadbw ymm15, ymm15, ymm4
+    vextracti128 xmm4, ymm15, 1
+    vpaddq xmm4, xmm4, xmm15
+    vpsrldq xmm5, xmm4, 8
+    vpaddq xmm4, xmm4, xmm5
+    vmovq rax, xmm4
+    sub rbp, rax
+    ret
+.else
     jnz .Lspan
     vpmovmskb eax, ymm0
     vpmovmskb edx, ymm1
@@ -187,6 +252,7 @@ _start:
     add ecx, edi
     add eax, ecx
     sub rbp, rax
+.endif
 .Ladvance128:
     add r14, 128
     jmp .Lbulk
@@ -202,7 +268,11 @@ _start:
 .Lnext:
     add r14, 64
 .ifdef LONG128
+.ifdef TALLY
+    jmp .Lreset_count
+.else
     jmp .Lbulk
+.endif
 .else
     jmp .Lspan
 .endif
@@ -301,6 +371,18 @@ _start:
     call .Lword
     jmp .Lsep
 .Lold:
+.ifdef CARRY
+    # Use only a complete cached prefix belonging to this exact record.
+    cmp r10, [rip+saved_at]
+    jne .Lrefill
+    lea rsi, [rip+saved_word]
+    mov edx, 64
+    add r10, rdx
+    call .Lword
+    test r9d, r9d
+    jnz .Lsep
+.Lrefill:
+.endif
     # Missing header bytes are revisited only for cross-block records.
     # pread64 leaves the sequential cursor intact. r10 survives flush.
     mov rdx, rbx
@@ -322,7 +404,11 @@ _start:
     add r10, rax
     call .Lword
     test r9d, r9d
+.ifdef CARRY
+    jz .Lrefill
+.else
     jz .Lold
+.endif
 .Lsep:
     mov byte ptr [r15], ' '
     inc r15
@@ -369,6 +455,32 @@ _start:
 
 # Return ZF on EOF, with the offset of the exhausted block still valid.
 .Lread:
+.ifdef CARRY
+    # Before replacing this block, save 64 real bytes starting at the
+    # current word, if available. A shorter suffix uses the old pread path.
+    # Absolute offsets keep the prefix valid through multiple refills.
+    test r13, r13
+    jz .Lreplace
+    cmp byte ptr [rip+headers], 0
+    je .Lreplace
+    mov rax, [rip+word_at]
+    mov rcx, rax
+    sub rcx, r12
+    lea rdx, [rip+input]
+    cmp rcx, rdx
+    jb .Lreplace
+    cmp rcx, r13                   # reject wrapped offsets before adding 64
+    jae .Lreplace
+    lea rdx, [rcx+64]
+    cmp rdx, r13
+    ja .Lreplace
+    vmovdqu ymm0, [rcx]
+    vmovdqu ymm1, [rcx+32]
+    vmovdqa [rip+saved_word], ymm0
+    vmovdqa [rip+saved_word+32], ymm1
+    mov [rip+saved_at], rax
+.Lreplace:
+.endif
     add r12, r13
     lea r14, [rip+input]
     sub r12, r14

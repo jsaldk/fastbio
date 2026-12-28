@@ -33,6 +33,54 @@ bash "$s/replay.sh" --asm smoke.json --window --long128 --sample-rss \
     --cycles 1 --file "$SWISS_PROT"
 ```
 
+## Optional assembly sweep
+
+Append `sweep` after the FASTA path to include the following builds. This
+retains every control in the base run. Submit on a non-Puma CPU allocation.
+Chain the two states to avoid overlapping their file traffic.
+
+```bash
+set -euo pipefail
+s=experiments/native-blood/stream
+warm=$(sbatch --parsable --partition="${CPU_PARTITION:?}" \
+    "$s/swiss.sbatch" warm "${SWISS_PROT:?}" sweep)
+printf 'warm %s\n' "$warm"
+sbatch --parsable --dependency="afterany:${warm%%;*}" \
+    --partition="$CPU_PARTITION" "$s/swiss.sbatch" cold "$SWISS_PROT" sweep
+```
+
+For the smaller assembly-only comparison add `--stream-sweep` after
+`--window --long128` in the smoke command. GNU as and ld build each
+executable directly. The Python harness drives the trials and is outside
+the timed command. The new executables use no C library.
+
+| Program | Control | Change |
+| --- | --- | --- |
+| read512 | stream-asm | Double read requests to 512 KiB |
+| read512-seq | read512 | Give the kernel a sequential access hint |
+| window-seq | window | Use the same hint on the mapped file handle |
+| window-out | window | Stage 192 KiB of output instead of 128 KiB |
+| window-carry | window | Cache the first 64 header bytes on refill |
+| window-tally | long128 | Reduce AVX2 line counts in batches |
+| window-fused | window-tally | Combine the hint, output buffer and header cache |
+
+`CARRY` checks the absolute offset before using a cached prefix. A partial
+prefix is left to pread. A longer word continues from the first unread
+byte. This affects the header mode. `TALLY` uses byte lanes for up to
+63 spans with LF. At most 4 × 63 = 252 increments can reach any one
+lane. The scanner widens counts before the next span, a possible marker
+or the window tail. The original ordered path resolves the boundary.
+The sequential hint is per open file description. Its kernel effect
+depends on the filesystem. Unsupported hints fail that run.
+
+The full sweep takes 34 rounds for -i and 32 for -H -i per cycle.
+Each extra executable is subject to the same cap, exact comparison and
+peak memory rules as the original bounded builds. See `control`,
+`speed_vs_control` and `wins_vs_control` for direct paired comparisons.
+The fused build is an interaction test. Compare each isolated change
+before attributing any gain. Results from this expanded matrix must be
+compared within the same run.
+
 ## Interpretation
 
 * File 1 is the original release. File 2 preserves the original record
@@ -40,7 +88,7 @@ bash "$s/replay.sh" --asm smoke.json --window --long128 --sample-rss \
   at 60. If the third digest equals the first, report it as a repeat.
 * Compare stock Rust, packed #56, Blood #65 (index only), #68, #73 stream,
   new stream, #63 assembly, buffered #73, 512 KiB window #73 and long128.
-  One cycle uses 20 balanced rounds for -i and 18 for -H -i. Every run
+  One base cycle uses 20 balanced rounds for -i and 18 for -H -i. Every run
   must return zero, keep stderr empty and match stock through EOF.
 * Before each timed command and each separate memory probe, pre-read or
   request eviction of the private copy and require all or zero input pages
@@ -51,7 +99,7 @@ bash "$s/replay.sh" --asm smoke.json --window --long128 --sample-rss \
 * Timing spans fork through wait4, including output. Residency work, cmp,
   setup and three extra RSS observations are outside that interval. Peak RSS
   is the maximum observed across wait4, VmHWM and smaps_rollup. Polling can
-  miss peaks. All three bounded assembly arms must also pass a separate
+  miss peaks. All bounded assembly arms must also pass a separate
   999,424-byte address-space limit and stay below 1,000,000 bytes observed
   RSS. Missing peak readings fail the cache trial. Controls are uncapped.
 * Use speed_vs_63 and speed_vs_window, the median paired ratios of reference

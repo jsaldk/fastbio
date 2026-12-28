@@ -38,6 +38,21 @@ class HarnessTests(unittest.TestCase):
                         cache_state.condition(p, mode)
             self.assertEqual(cache_state.condition(p, 'warm'), (2, 2))
 
+    def test_sweep_ratios(self):
+        names = ['asm', 'stream-asm', 'window', 'long128', *qualify.ARMS]
+        rows = [{key: [10, 4] for key in names} for _ in range(3)]
+        for row, control, test in zip(rows, (9, 2, 10), (3, 8, 2)):
+            row['read512'][0] = control
+            row['read512-seq'][0] = test
+        result = qualify.summary(rows, 1048576)
+        self.assertEqual(result['read512-seq']['speed_vs_control'], 3)
+        self.assertEqual(result['read512-seq']['wins_vs_control'], 2)
+        for key, (control, flags) in qualify.ARMS.items():
+            self.assertEqual(result[key]['control'], control)
+            self.assertEqual(result[key]['defines'], flags)
+            self.assertNotEqual(control, key)
+            self.assertIn(control, names)
+
     def test_orders(self):
         for header in (True, False):
             programs = compare.commands(Path('.'), header)

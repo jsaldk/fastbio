@@ -68,6 +68,9 @@ if [[ $mode == asm ]]; then
         ld -z noexecstack -o "$bin/long128" "$tmp/long128.o" "$tmp/decimal.o"
         python3 -B "$here/fuzz.py" "$bin/long128"
     fi
+    if [[ " $* " == *" --stream-sweep "* ]]; then
+        python3 -B "$here/stream_arms.py" "$bin" "$tmp/decimal.o"
+    fi
     if [[ ${1:-} != --all ]]; then
         python3 -B "$here/qualify.py" "$bin" "$dst" "$@"
         exit 0

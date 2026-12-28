@@ -17,12 +17,18 @@ source_file=$(realpath -e -- "${2:?plain full Swiss-Prot FASTA}")
 export TMPDIR="${SLURM_TMPDIR:-/var/tmp}"
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
+extra=()
+case "${3:-base}" in
+    base) ;;
+    sweep) extra=(--stream-sweep) ;;
+    *) echo "third argument must be base or sweep" >&2; exit 2 ;;
+esac
 base="ufasta-${SLURM_JOB_ID:?}-$mode"
 s=experiments/native-blood/stream
 (cd "$s" && python3 -B -m unittest -v test_compare)
 python3 -B "$s/swiss.py" "$source_file" "$tmp/views" > "$base-input.json"
 bash "$s/replay.sh" --asm "$base.json" --all --window --long128 --sample-rss \
-    --cache "$mode" --cycles "${CYCLES:-1}" --file "$source_file" \
+    "${extra[@]}" --cache "$mode" --cycles "${CYCLES:-1}" --file "$source_file" \
     --file "$tmp/views/long.fa" --file "$tmp/views/wrapped.fa"
 python3 -B - "$base" <<'PY'
 import json

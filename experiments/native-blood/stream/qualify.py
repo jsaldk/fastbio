@@ -11,6 +11,7 @@ import resource
 import shutil
 
 from cache_state import condition
+from stream_arms import ARMS
 from statistics import median
 import subprocess as sp
 import tempfile
@@ -124,6 +125,12 @@ def summary(rows, size):
                           median_peak_KiB=median(peak), max_peak_KiB=max(peak),
                           speed_vs_63=median(r['asm'][0]/r[key][0] for r in rows),
                           speedup=median(ratios), candidate_wins=sum(x > 1 for x in ratios))
+        if key in ARMS:
+            baseline, defines = ARMS[key]
+            pairs = [r[baseline][0]/r[key][0] for r in rows]
+            stats[key].update(control=baseline, defines=defines,
+                              speed_vs_control=median(pairs),
+                              wins_vs_control=sum(x > 1 for x in pairs))
     return stats
 
 
@@ -140,6 +147,9 @@ def cell(args, path, tag, header, root):
         cmds['long128'] = [bins/'long128', *flags]
         if args.all:
             cmds['stream73'] = [bins/'stream73', '-Hi' if header else '-i']
+    if args.stream_sweep:
+        for key in ARMS:
+            cmds[key] = [bins/key, *flags]
     reference, out = root/'stock.out', root/'actual.out'
     run([bins/'stock', 'sizes', *flags], path, reference)
     if not args.file:
@@ -206,6 +216,8 @@ def main():
     parser.add_argument('--cycles', type=int, default=3)
     parser.add_argument('--all', action='store_true', help='include Rust and native Blood in timings')
     parser.add_argument('--startup', action='store_true', help='only empty and single-record inputs')
+    parser.add_argument('--stream-sweep', action='store_true',
+                        help='compare read sizes, readahead, output, header carry and LF tally')
     parser.add_argument('--long128', action='store_true', help='add long-record window and retain #73')
     parser.add_argument('--cache', choices=['cold', 'warm'], help='verify private input residency')
     parser.add_argument('--window', action='store_true', help='also time the 512 KiB mapping')
@@ -217,6 +229,10 @@ def main():
         if not args.window:
             parser.error('--long128 requires --window')
         args.candidates.append('long128')
+    if args.stream_sweep:
+        if not args.long128:
+            parser.error('--stream-sweep requires --window --long128')
+        args.candidates.extend(ARMS)
     if args.cache and not args.file:
         parser.error('--cache requires --file')
     args.observer = min(os.sched_getaffinity(0)-{args.cpu}, default=args.cpu)
