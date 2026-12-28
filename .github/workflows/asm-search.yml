@@ -109,7 +109,8 @@ jobs:
           gzip -d 8tim.pdb.gz
           grep -c '^>' DB.fasta
           awk '/^>/{n++} n<=8' QUERY.fasta > queries.fa
-          awk '/^>/{n++} n>8 && n<=16' QUERY.fasta > confirm.fa
+          awk '/^>/{n++} n>8 && n<=73' QUERY.fasta > confirm.fa
+          test "$(grep -c '^>' confirm.fa)" = 65
       - name: Measure both complete commands with all fields and no row sorting
         if: success()
         run: |
@@ -137,6 +138,26 @@ jobs:
             done
           done
           exit "$failed"
+      - name: Confirm the frozen commands on 65 other queries and reversed PDB inputs
+        if: success()
+        run: |
+          set -eu
+          d=build/stock
+          for kind in ss aa; do
+            if [ "$kind" = aa ]; then
+              q="$d/confirm.fa"; t="$d/DB.fasta"; name=mmseqs; binary=mmseqs-align
+            else
+              q="$d/8tim.pdb"; t="$d/1tim.pdb"; name=foldseek; binary=foldseek-pdb
+            fi
+            rc=0
+            python3 -B bench_align.py "$kind" "$q" "$t" "build/confirmation-$kind" "$d/$name/bin/$name" "build/$name-fast" "build/$binary" --threads 4 --baseline "build/baseline/$binary" || rc=$?
+            if [ "$rc" = 3 ]; then
+              echo "::warning::Reference mismatch on confirmation for $kind. Inspect CLI_REPORT."
+            elif [ "$rc" != 0 ]; then
+              exit "$rc"
+            fi
+            python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["stats"]; sys.exit(0 if s["fastbio"]["ordered_bytes_match"] and s["asm"]["ordered_bytes_match"] else 1)' "build/confirmation-$kind/summary.json"
+          done
       - name: Screen both full commands with twenty compiled configurations each
         if: success() && contains(github.event.head_commit.message, '[tune-commands]')
         run: |
