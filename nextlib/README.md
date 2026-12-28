@@ -35,9 +35,33 @@ for path, content in zip(paths, read_pdb_many(paths, workers=4)):
 
 - A `.gz` suffix selects gzip on paths. Paths use UTF-8 for FASTA and binary mode for PDB. With open streams, callers handle compression and keep ownership.
 - `read_fasta` takes the same options as `records`. `write_fasta` consumes ordered pairs of strings, retaining duplicates, case and empty records. Width 0 writes each sequence on one line. Embedded line breaks, outer header whitespace and wrapping that would turn a sequence fragment into a header or strip spaces raise an error. Rewriting FASTA normalizes line endings and wrapping.
-- PDB I/O keeps the original uncompressed bytes, including comments, ATOM, HETATM, MODEL, CONECT, padding, alternate locations and mixed line endings. There is no structure parser or coordinate transformation. Gzip output uses a fixed timestamp and empty filename. The compressed container can differ from the input.
+- PDB I/O keeps the original uncompressed bytes, including comments, ATOM, HETATM, MODEL, CONECT, padding, alternate locations and mixed line endings. Gzip output uses a fixed timestamp and empty filename. The compressed container can differ from the input.
 - `read_pdb_many` reads up to `workers` files at a time (default 1). A zero-byte file yields `b""`. Permission and gzip decoding errors propagate. `iter_pdb` and `write_pdb` also support streaming a single large file in chunks.
 - Writes to paths stage a private file alongside the destination. By default publication uses a hard link and fails if the destination exists. Set `overwrite=True` to replace the destination atomically on success. A failed write to an open stream can leave a partial record.
+
+## Inspect PDB atoms and retain the whole file
+
+```python
+from nextlib import PDBAtom, iter_pdb_atoms, iter_pdb_records, write_pdb
+
+for atom in iter_pdb_atoms("input.pdb.gz"):
+    if atom.kind == "HETATM":
+        print(atom.model, atom.chain, atom.resseq, atom.icode, atom.element, atom.xyz)
+
+def edited(source, coordinates):
+    for row in iter_pdb_records(source):
+        if isinstance(row, PDBAtom):
+            key = row.model, row.serial, row.altloc
+            if key in coordinates:
+                row = row.with_xyz(*coordinates[key])
+        yield row
+
+write_pdb("output.pdb", edited("input.pdb.gz", {("1", "2", ""): (1.0, 2.0, 3.0)}))
+```
+
+Use a coordinate map only where its keys identify unique input atoms. The record iterator yields original bytes for other lines and atom objects for ATOM and HETATM. Writing the stream unchanged preserves every byte. The atom-only iterator skips headers, connectivity and all other lines. Model, serial and residue IDs are strings. An absent model is None. Missing elements remain blank and alternate locations stay separate.
+
+The record API assumes fixed columns with LF or CRLF line endings. A short coordinate record raises on iteration. Numeric fields are decoded on access. Replacing coordinates rounds to three decimals and rejects nonfinite values or field overflow. No related records are recomputed. For opaque storage or nonstandard formats, use the byte API above.
 
 ## Stream FASTA records and lengths
 
