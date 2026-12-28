@@ -1,0 +1,39 @@
+name: AVX2 window parity
+on:
+  push:
+    branches: [perf/asm-fast-wrap-261228]
+    paths:
+      - 'experiments/asm-search/**'
+      - '.github/workflows/asm-fast-wrap.yml'
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: experiments/asm-search
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /experiments/asm-search/
+      - name: Assemble control and two bounded-window readers
+        run: |
+          set -eu
+          make align OUT="$PWD/build/wrap/baseline"
+          make align OUT="$PWD/build/wrap/fast" ALIGN_FLAGS="--defsym FAST_WRAP=1"
+          make align OUT="$PWD/build/wrap/small" ALIGN_FLAGS="--defsym FAST_WRAP=1 --defsym READ_SIZE=37 --defsym WINDOW=1024 --defsym BATCH=3"
+      - name: Verify the two pinned example inputs
+        run: |
+          set -eu
+          mkdir -p build/stock
+          cd build/stock
+          curl --retry 4 --retry-all-errors -fsSL 'https://raw.githubusercontent.com/soedinglab/MMseqs2/ae60ef6964f3de689139bcfe290d9fad18f70b06/examples/DB.fasta' -o DB.fasta
+          test "$(git hash-object DB.fasta)" = 1689f24943ff3df1f949a232b17757d398205028
+          curl --retry 4 --retry-all-errors -fsSL 'https://raw.githubusercontent.com/soedinglab/MMseqs2/ae60ef6964f3de689139bcfe290d9fad18f70b06/examples/QUERY.fasta' -o QUERY.fasta
+          test "$(git hash-object QUERY.fasta)" = 2d0eec3d6a7db4810d5394e7262b55adbf231ee6
+      - name: Compare bytes, error codes, isolated scan and full search
+        run: python3 -B check_fast_wrap.py
