@@ -14,7 +14,7 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        kind: ${{ fromJSON(contains(github.event.head_commit.message, '[signed]') && '["aa"]' || '["aa","ss"]') }}
+        kind: ${{ fromJSON(contains(github.event.head_commit.message, '[signed]') && '["aa"]' || contains(github.event.head_commit.message, '[panels]') && '["ss"]' || '["aa","ss"]') }}
         mode: [stock, fastbio]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -85,6 +85,7 @@ jobs:
         env:
           KIND: ${{ matrix.kind }}
           MODE: ${{ matrix.mode }}
+          PANELS: ${{ contains(github.event.head_commit.message, '[panels]') }}
           SIGNED: ${{ contains(github.event.head_commit.message, '[signed]') }}
           CONFIRM: ${{ contains(github.event.head_commit.message, '[confirm]') }}
         run: |
@@ -98,6 +99,7 @@ jobs:
           else
             q="$d/panel0.pdb"; t="$d/panel1.pdb"; name=foldseek
             samples=5
+            if [ "$PANELS" = true ]; then q="$d/panel2.pdb"; t="$d/targets.tsv"; fi
           fi
           ref="$d/$name/bin/$name"
           if [ "$MODE" = fastbio ]; then ref="build/$name-fast"; fi
@@ -114,9 +116,12 @@ jobs:
           if [ "$status" = 3 ]; then
             echo "::warning::Ordered result changed on confirmation. No eligible speedup."
           elif [ "$status" != 0 ]; then
+            if [ -f build/measure/first-mismatch.tsv ]; then
+              diff -u build/measure/{anchor,first-mismatch}.tsv | head -c 1500 || true
+            fi
             find build/measure -name "*.log" -size +0 -print -exec tail -c 400 {} \; | tail -c 3000
             exit "$status"
           fi
-          if [ "$KIND" = ss ] && [ "$CONFIRM" = true ]; then
+          if [ "$KIND" = ss ] && [ "$CONFIRM" = true ] && [ "$PANELS" != true ]; then
             python3 -B paired20.py ss "$MODE" "$t" "$q" "$ref" build/reverse --threads "$threads" --enhanced --fixed 0 0 --pairs 8
           fi
