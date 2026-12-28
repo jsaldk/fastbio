@@ -22,6 +22,12 @@
 .equ NROWS,72
 .equ LETTER_MAP,80
 .equ DONE,88
+.equ NAME_TABLE,96
+.equ NAME_BASE,104
+.equ NAME_USED,112
+.equ NAME_CAP,120
+.equ IN_NAME,128
+.equ RESIDUES,136
 
 .section .bss
 query_start: .skip 8
@@ -80,7 +86,11 @@ stream_start:
     jnz .Lwindow_ready
     cmp qword ptr [rip+query_start], 0
     jz failure
+.ifdef GAPPED
+    jmp finish_queries
+.else
     jmp success
+.endif
 .Lwindow_ready:
     mov [rip+batch_len], rax
     lea rdi, [rip+counts]
@@ -136,6 +146,11 @@ stream_start:
     cmp r12, [rip+batch_len]
     jb .Lwindow_reduce
 .Lwindow_next:
+.ifdef GAPPED
+    mov rax, [rip+tdb+RESIDUES]
+    add [rip+db_residues], rax
+    jc failure
+.endif
     mov rax, [rip+tdb+DB_N]
     add [rip+target_start], rax
     jmp .Lwindow_targets
@@ -173,6 +188,16 @@ open_stream:
     shl rsi, 4
     call alloc
     mov [rbp+DB_ROWS], rax
+.ifdef GAPPED
+    mov rsi, [rbp+NROWS]
+    shl rsi, 3
+    call alloc
+    mov [rbp+NAME_TABLE], rax
+    mov esi, 65536
+    call alloc
+    mov [rbp+NAME_BASE], rax
+    mov [rbp+NAME_CAP], rsi
+.endif
     mov esi, READ_SIZE
     call alloc
     mov [rbp+BUF], rax
@@ -206,6 +231,9 @@ read_window:
     xor ebx, ebx
     xor r14d, r14d
     mov [rbp+DB_MAX], rbx
+.ifdef GAPPED
+    mov [rbp+NAME_USED], rbx
+.endif
     mov r8d, 1
     mov r9, [rbp+LETTER_MAP]
     mov r12, [rbp+CUR]
@@ -264,6 +292,12 @@ read_window:
     jbe failure
     mov r8d, 2
 .Lid_ok:
+.ifdef GAPPED
+    cmp qword ptr [rbp+IN_NAME], 0
+    je .Lid_finished
+    call save_id_byte
+.Lid_finished:
+.endif
     test al, al
     jz failure
     cmp al, 13
@@ -326,6 +360,12 @@ read_window:
     shl rax, 4
     add rax, [rbp+DB_ROWS]
     mov [rax], r14
+.ifdef GAPPED
+    mov rax, [rbp+NAME_TABLE]
+    mov rcx, [rbp+NAME_USED]
+    mov [rax+rbx*8], rcx
+    mov qword ptr [rbp+IN_NAME], 1
+.endif
     inc rbx
     mov r8d, 3
     jmp .Lnext_byte
@@ -344,6 +384,9 @@ read_window:
     mov [rbp+CUR], r12
     mov [rbp+END_POS], r13
     mov [rbp+DB_N], rbx
+.ifdef GAPPED
+    mov [rbp+RESIDUES], r14
+.endif
     mov rdi, [rbp+DB_ROWS]
     mov rcx, rbx
     jrcxz .Lfixed

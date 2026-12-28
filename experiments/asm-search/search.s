@@ -14,7 +14,11 @@
 
 .section .rodata
 usage:
+.ifdef DUAL
+.ascii "usage: program QUERY.3di.fa TARGET.3di.fa THREADS TOP_K SCORE_FLOOR BIAS_0_OR_1 QUERY.aa.fa TARGET.aa.fa\n"
+.else
 .ascii "usage: program QUERY.fa TARGET.fa|= THREADS TOP_K SCORE_FLOOR BIAS_0_OR_1\n"
+.endif
 .equ nusage, .-usage
 bad:
 .ascii "input, memory or output error (expected nonempty protein/token FASTA)\n"
@@ -29,8 +33,8 @@ scale3: .float 0.15
 
 .section .bss
 .balign 64
-qdb: .skip 96
-tdb: .skip 96
+qdb: .skip 144
+tdb: .skip 144
 nthreads: .skip 8
 limit: .skip 8
 floor_score: .skip 8
@@ -162,6 +166,7 @@ score_window:
     xor edx, edx
     div rcx
     mov [rip+block_size], rax
+run_pool:
     mov qword ptr [rip+ticket], 0
     # clone with CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM and
     # PARENT_SETTID|CHILD_CLEARTID. Thread zero runs on the initial stack.
@@ -539,6 +544,10 @@ profile:
 
 # Only this task writes scores[query][begin:end]. One atomic per task.
 worker:
+.ifdef GAPPED
+    cmp qword ptr [rip+gapped_stage], 0
+    jne align_worker
+.endif
     push rbp
     push rbx
     push r12
