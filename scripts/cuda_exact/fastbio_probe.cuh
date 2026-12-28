@@ -34,7 +34,7 @@ inline bool report_device(const cudaDeviceProp& prop, int device) {
 // Log portable fields rather than opaque algorithm bytes or process pointers.
 inline bool report_incumbent(const cublasLtMatmulAlgo_t& algo, int natural,
                              int m, int n, int k, bool fixed) {
-    auto field = [&](auto attr, int& value) {
+    auto field = [&](auto attr, auto& value) {
         size_t written = 0;
         return cublasLtMatmulAlgoConfigGetAttribute(&algo, attr, &value,
             sizeof(value), &written) == CUBLAS_STATUS_SUCCESS && written == sizeof(value);
@@ -43,6 +43,17 @@ inline bool report_incumbent(const cublasLtMatmulAlgo_t& algo, int natural,
     if (!field(CUBLASLT_ALGO_CONFIG_ID, id) || !field(CUBLASLT_ALGO_CONFIG_TILE_ID, tile) ||
         !field(CUBLASLT_ALGO_CONFIG_SPLITK_NUM, split) ||
         !field(CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, reduction)) return false;
+#ifdef FASTBIO_MMA_EXPERIMENT
+    unsigned int stages, swizzle, custom;
+    unsigned short inner, cluster;
+    if (!field(CUBLASLT_ALGO_CONFIG_STAGES_ID, stages) ||
+        !field(CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING, swizzle) ||
+        !field(CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, custom) ||
+        !field(CUBLASLT_ALGO_CONFIG_INNER_SHAPE_ID, inner) ||
+        !field(CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID, cluster)) return false;
+    std::fprintf(stderr, "fastbio_mma stages=%u swizzle=%u custom=%u inner=%u cluster=%u\n",
+                 stages, swizzle, custom, unsigned(inner), unsigned(cluster));
+#endif
     std::fprintf(stderr, "fastbio_lt incumbent=%dx%dx%d index=%d id=%d tile=%d split=%d reduction=%d fixed=%d\n",
                  m, n, k, fixed ? 0 : natural, id, tile, split, reduction, int(fixed));
     std::fprintf(stderr, "fastbio_lt natural=%d\n", natural);
@@ -78,6 +89,24 @@ struct Plan {
         return true;
     }
 };
+
+#ifdef FASTBIO_MMA_EXPERIMENT
+// Host-side accounting next to the actual WMMA launches. Keep the captured
+// count separate from the eager reference, which runs before every replay.
+struct Dispatch {
+    int issued = 0;
+    int captured = 0;
+
+    bool report(bool graph, int layers, int width, int tokens, int bucket) const {
+        const int launches = graph ? captured : issued;
+        if (layers <= 0 || launches != layers) return false;
+        std::fprintf(stderr,
+                     "fastbio_mma launches=%d layers=%d width=%d tokens=%d bucket=%d graph=%d\n",
+                     launches, layers, width, tokens, bucket, int(graph));
+        return true;
+    }
+};
+#endif
 
 // Check the complete encoder against the immutable incumbent plans. Compare
 // raw FP32 bytes before any token trimming, output conversion or file writing.
@@ -136,6 +165,15 @@ struct Audit {
             std::fprintf(stderr, "fastbio_lt: encoder byte mismatch or read failure\n");
             return false;
         }
+#ifdef FASTBIO_MMA_EXPERIMENT
+        // Preserve the full pre-trimming token and pool bytes across processes.
+        // File I/O is outside the CUDA event interval.
+        const char *path = std::getenv("FASTBIO_MMA_RAW");
+        std::FILE *out = path ? std::fopen(path, "ab") : nullptr;
+        if (!out) return false;
+        const size_t written = std::fwrite(result.data(), 1, result.size(), out);
+        if (std::fclose(out) != 0 || written != result.size()) return false;
+#endif
         std::fprintf(stderr, "fastbio_lt tuned=%d graph=%d checked=%zu ms=%.9g\n",
                      int(tuned), int(graph), result.size(), ms);
         return true;
