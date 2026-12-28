@@ -620,7 +620,11 @@ worker:
     mov rsi, r13
     mov edx, ebx
 .ifdef LONG_MANY
+.ifdef WIDE
+    call fs_asm_wide_many
+.else
     call fs_asm_long_many
+.endif
 .else
     call fs_asm_many
 .endif
@@ -837,9 +841,16 @@ error:
     mov edi, 2
     jmp quit
 success:
+.ifdef PHASES
+    call report_phases
+.endif
     xor edi, edi
 quit:
     mov eax, 231
     syscall
     ud2
 .section .note.GNU-stack,"",@progbits
+
+.ifdef WIDE
+.include "widest.s"
+.endif

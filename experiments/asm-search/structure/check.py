@@ -51,6 +51,11 @@ with tempfile.TemporaryDirectory() as d:
         p = root/"split.pdb"
         p.write_text("REMARK " + "x"*65512 + "\n" + chain(43, " ") + "END")
         fixtures.append(p)
+        # Move LF and CRLF across SIMD and refill boundaries.
+        for n in (30,31,32,33,62,63,64,65,88,89,120,121,65534,65535,65536):
+            p = root/f"boundary{n}.pdb"
+            p.write_bytes(b"REMARK".ljust(n,b"x")+b"\r\n"+chain(8,"A").encode()+b"END")
+            fixtures.append(p)
         compare(fixtures, root/"test")
         for i, data in enumerate(("", "ATOM\n", "ATOM  " + " "*60, chain(3, "X"),
                                   "MODEL        1\n" + chain(4, "A") + "ENDMDL\nMODEL        2\n")):
@@ -59,4 +64,4 @@ with tempfile.TemporaryDirectory() as d:
             rc = sp.run([binary, root/f"a{i}", root/f"s{i}", p], capture_output=True).returncode
             if rc != 2:
                 raise ValueError(f"unexpected status {rc} for {p.name}")
-        print("PASS 13 encoded chains, paired AA/3Di, 5 rejected inputs, no clobber")
+        print("PASS 28 encoded chains, paired AA/3Di, 5 rejected inputs, no clobber")

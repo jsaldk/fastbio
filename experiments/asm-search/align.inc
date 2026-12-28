@@ -2,6 +2,14 @@
 # list restricted to retained pairs in the current decoded window.
 .extern asm_sw_trace
 .extern asm_hit_stats
+.ifndef ENDPOINT
+.equ ENDPOINT,0
+.endif
+.ifdef DUAL
+.include "end.inc"
+.elseif ENDPOINT
+.include "end.inc"
+.endif
 .ifdef STOCK_FOLD
 .include "stock_profile.inc"
 .section .text
@@ -13,7 +21,11 @@
 .endif
 
 # Result layout. First 88 bytes per entry are owned by asm_sw_trace.
+.ifdef ARENA
+.equ HIT, 320
+.else
 .equ HIT, 192
+.endif
 .equ BITS, 88
 .equ EVAL, 96
 .equ EVTXT,104
@@ -188,7 +200,7 @@ align_output:
 .ifdef DUAL
 .ifdef STOCK_FOLD
     imul rsi,r14,89
-    add rsi,8
+    add rsi,24                     # bias, two binary64 E-value coefficients
 .else
     imul rsi, r14, 44
 .endif
@@ -289,7 +301,9 @@ align_output:
     jz .Lskip_pool
     mov [rip+ntasks], r11
     sub rsp, 8
+    mark 3,sub
     call run_pool
+    mark 3,add
     add rsp, 8
 .Lskip_pool:
     mov rax, [rip+tdb+DB_N]
@@ -309,7 +323,9 @@ align_output:
     mov rsi, [r12+24]
     call release
     mov rdi, rbx
+    mark 4,sub
     call report_query
+    mark 4,add
 .Lno_profile:
     add r12, 32
     inc rbx
@@ -372,10 +388,6 @@ align_worker:
     shl r15, 4
     mov rax, [rip+qdb+DB_ROWS]
     mov rdx, [rax+r14+8]
-.ifdef STOCK_FOLD
-    mov rcx,[rax+r14]
-    mov [rsp+136],rcx
-.endif
     mov [rsp], rdx
     mov rax, [rip+tdb+DB_ROWS]
     mov rsi, [rax+r15+8]
@@ -424,10 +436,32 @@ align_worker:
     lea rax, [rax+rdx*8+8]
     add rsi, rdx
     add rax, rsi
+.ifdef STOCK_FOLD
+    # Keep both block-frontier arrays after the path and before CIGAR
+    # storage. The reverse dimensions never exceed the forward ones.
+    lea rcx,[rsi+16]
+    shl rcx,4
+    add rax,rcx
+.endif
     mov [rsp+96], rax
     lea rsi, [rsi*2+1]
     mov [rsp+112], rsi
     lea r14, [rax+rsi]
+.ifdef ARENA
+    # Reserve private reverse storage after the worst-case forward
+    # CIGAR. Never alias it with directions or the current path.
+    mov [rsp+144], r14
+.ifdef DUAL
+    imul rax, [rsp], 43
+    add r14, rax
+    mov rax, [rsp+8]
+    lea r14, [r14+rax*2]
+.else
+    imul rax, [rsp], 22
+    add r14, rax
+    add r14, [rsp+8]
+.endif
+.endif
     cmp r14, [rsp+128]
     jbe .Ltrace_space
     mov rsi, [rsp+128]
@@ -450,6 +484,9 @@ align_worker:
     mov [rsp+88], rax
 .Ltrace_space:
     mov rax, [rsp+88]
+.ifdef ARENA
+    add [rsp+144], rax
+.endif
     add rax, [rsp+96]
     mov [rsp+104], rax
 .ifndef DUAL
@@ -472,8 +509,12 @@ align_worker:
     mov rdx, [rsp]
     mov rcx, [rsp+8]
     mov r8, [rip+db_residues]
+.ifdef EARLY
+    call asm_screen_stats
+.else
     lea r9, [rbp+EVTXT]
     call asm_hit_stats
+.endif
     mov rdx, 0x8000000000000000
     cmp rax, rdx
     je failure
@@ -494,7 +535,25 @@ align_worker:
     add r12, [rip+tdb+NAME_BASE]
     mov rdi, rsp
     mov rsi, rbp
+.ifdef STOCK_FOLD
+    .if ENDPOINT
+    xor edx, edx
+    call asm_sw_end
+    .else
     call asm_sw_trace
+    .endif
+.else
+    .ifdef DUAL
+    call asm_sw_trace
+    .else
+    .if ENDPOINT == 2
+    xor edx, edx
+    call asm_sw_end
+    .else
+    call asm_sw_trace
+    .endif
+    .endif
+.endif
     test eax, eax
     jnz failure
     mov rsi, [rbp]
@@ -531,11 +590,13 @@ align_worker:
     call replay_start
     .equ ROUND_ID,1
 .endif
-.ifdef STOCK_FOLD
+.ifdef DUAL
     mov rdi,rsp
     mov rsi,rbp
-    call stock_fold_replay
+    call fold_replay
+.ifdef STOCK_FOLD
     .equ ROUND_ID,1
+.endif
 .endif
 .ifdef ROUND_ID
     # Match the MMseqs alignment database round trip. It truncates
@@ -568,8 +629,18 @@ align_worker:
     mov rsi, r14
     add rsi, r15
     jc failure
+.ifdef ARENA
+    # Most short CIGARs and IDs fit directly in the retained hit.
+    cmp rsi, HIT-192
+    ja .Llarge_hit
+    mov qword ptr [rbp+SIZE], 0
+    lea rax, [rbp+192]
+    jmp .Lhit_ready
+.Llarge_hit:
+.endif
     mov [rbp+SIZE], rsi
     call alloc
+.Lhit_ready:
     mov [rbp+STORAGE], rax
     mov rdi, rax
     mov rsi, [rsp+104]
@@ -721,7 +792,12 @@ report_query:
     mov r14, rdi
     mov rdi, [rbp+STORAGE]
     mov rsi, [rbp+SIZE]
+.ifdef ARENA
+    test rsi, rsi
+    jz .Lhit_released
+.endif
     call release
+.Lhit_released:
     mov rdi, r14
     inc r13
     jmp .Lreport_row
@@ -759,6 +835,6 @@ print_text:
 .include "replay.inc"
 .endif
 
-.ifdef STOCK_FOLD
+.ifdef DUAL
 .include "stock_reverse.inc"
 .endif

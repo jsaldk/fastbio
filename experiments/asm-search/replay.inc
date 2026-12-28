@@ -29,9 +29,13 @@ replay_start:
     # identity aliases the already reversed AA target. No extra DP map.
     add r13,r14
 .endif
+.ifdef ARENA
+    mov rbx,[r12+144]
+.else
     mov rsi,r13
     call alloc
     mov rbx,rax
+.endif
     mov rdi,rsp
     mov rsi,r12
     mov ecx,16
@@ -101,7 +105,18 @@ replay_start:
 .endif
     mov rdi,rsp
     lea rsi,[rsp+128]
+.if ENDPOINT
+.ifdef STOCK_MM
+    cmp dword ptr [rsp+120],0x53544b32
+    je .Lpath_needed
+.endif
+    mov edx,[rbp]
+    call asm_sw_end
+    jmp .Lreverse_end
+.Lpath_needed:
+.endif
     call asm_sw_trace
+.Lreverse_end:
 .ifdef STOCK_MM
     cmp eax,-11
     jne .Lreverse_status
@@ -154,6 +169,11 @@ replay_start:
     cmovns rax,rdx
     inc rax
     mov [rsp+216],rax
+.if ENDPOINT == 2
+    # Forward score mode supplied the endpoint alone. Reconstruct the
+    # full path over the selected span, even when both starts agree.
+    jmp .Lcrop
+.endif
 .ifdef STOCK_MM
     cmp byte ptr [rsp+224],0
     jne .Lcrop
@@ -262,9 +282,11 @@ replay_start:
     add [rbp+24],r15
     add [rbp+32],r15
 .Lreplayed:
+.ifndef ARENA
     mov rdi,rbx
     mov rsi,r13
     call release
+.endif
     add rsp,232
     pop r15
     pop r14

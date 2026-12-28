@@ -102,16 +102,20 @@ end_control:
 """
 
 
-def build(tmp, scorer, long_mode, knob):
+def build(tmp, scorer, long_mode, knob, wide=False, peak=False):
     control = tmp/"control.s"
     control.write_text(CONTROL)
     objects = []
     sources = [HERE/"many.s", scorer, control]
     if long_mode:
         sources.append(HERE/"longmany.s")
+    if wide:
+        sources.append(HERE/"widest.s")
     for i, src in enumerate(sources):
         obj = tmp/f"part{i}.o"
         options = ["--defsym", f"KNOB={knob}"] if src == scorer else []
+        if peak and src.name in ("many.s", "longmany.s", "widest.s"):
+            options += ["-I", HERE, "--defsym", "PEAK8=1"]
         sp.run(["as", "--64", "--fatal-warnings", *options, src, "-o", obj], check=True)
         objects.append(obj)
     lib = tmp/"scores.so"
@@ -119,6 +123,8 @@ def build(tmp, scorer, long_mode, knob):
             "-o", lib], check=True)
     obj = c.CDLL(str(lib))
     pair = obj.many_control, (obj.fs_asm_long_many if long_mode else obj.fs_asm_many)
+    if wide:
+        pair = obj.many_control, obj.fs_asm_wide_many
     for func in pair:
         func.argtypes = [PTR, SIZE, BYTE, PTR, SIZE, PTR]
         func.restype = c.c_int
@@ -174,6 +180,18 @@ def cases(long_mode):
         p[n-1] = 127
         p[20*n] = 101
         yield p, 2, [b"\0\x14", b"\x14\0", b"\0", b"\x14"]
+    # Reach and then leave the unsigned cap. Check exact signed limits,
+    # large-bias fallback and an outlier in the very last profile byte.
+    for n in (3, 64, 193, 384, 385, 768, 1536, 1537):
+        for bias in (0, 7, 126, 128, 129, 250):
+            p = bytearray([min(255, bias+127)]) * (21*n)
+            p[n:2*n] = bytes(n)
+            p[n*20:] = bytes([min(255, bias+1)]) * n
+            t = [b"\x00\x00\x01\x14", b"\x14\x00\x00", b"\x01"*3, b"\x00"*4, b""]
+            yield p, bias, t
+            p[-1] = 255
+            yield p, bias, t + [b"\x14", b"\x14\x15"]
+            yield p, bias, [b"\x14", b"\x00\x14"]
     for n in (1, 33, 128, 192, 193, 320, 384, 385):
         for bias in (0, 1, 126, 254, 255):
             p = b"\xff" * (21*n)
@@ -191,6 +209,18 @@ def cases(long_mode):
 
     if long_mode:
         yield bytes(21*385), 20, []
+        for width in range(1,25):
+            for delta in (-63,0,1):
+                n = width*64+delta
+                p = random_bytes(31,21*n)
+                yield p, 16, [random_bytes(21,k) for k in (3,19,68)]
+                yield p, 5, [b"\x00"*120+b"\x15"]
+        for n in (449,768,1291,1536):
+            p = bytearray(21*n)
+            # Unique peak crosses all four 128-bit lanes.
+            for j in range(182):
+                p[(j%21)*n+n-182+j] = 11
+            yield p,10,[bytes(j%21 for j in range(182))]
         for width in range(1, 13):
             for delta in (-31, 0):
                 n = 768 + 32*width + delta
@@ -263,9 +293,16 @@ if __name__ == "__main__":
     parser.add_argument("--bench", action="store_true")
     parser.add_argument("--long", action="store_true", help="use fs_asm_long_many")
     parser.add_argument("--knob", type=int, choices=range(5), default=0)
+    parser.add_argument("--wide", action="store_true", help="dispatch AVX-512BW when available")
+    parser.add_argument("--peak", action="store_true", help="signed saturating peak kernels")
     args = parser.parse_args()
+    if args.wide:
+        args.long = True
+        from check_fastscore512 import supported
+        args.wide = supported()
+        print("AVX-512BW enabled on all CPUs", args.wide, flush=True)
     with tempfile.TemporaryDirectory() as work:
-        functions = build(Path(work), args.scorer, args.long, args.knob)
+        functions = build(Path(work), args.scorer, args.long, args.knob, args.wide, args.peak)
         check(functions, args.long)
         if args.bench:
             benchmark(functions, args.long)

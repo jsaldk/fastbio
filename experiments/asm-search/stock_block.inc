@@ -64,6 +64,24 @@
     # scores. Extra lanes at the end allow a full prefix scan.
     lea rsi,[r12+r13+16]
     shl rsi,4
+    # Use caller-owned space only when the direction matrix AND
+    # unrolled path fit below both arrays. Other callers still map.
+    cmp qword ptr [rdi+88],0
+    je .Lbmap
+    mov rax,[rdi+96]
+    sub rax,rsi
+    jb .Lbmap
+    add rax,[rdi+88]
+    mov rdx,r12
+    imul rdx,r13
+    add rdx,r15
+    add rdx,r12
+    add rdx,r13
+    cmp rax,rdx
+    jb .Lbmap
+    mov qword ptr [rbp+BMEM],0
+    jmp .Lbspace
+.Lbmap:
     mov [rbp+BMEM],rsi
     xor edi,edi
     mov edx,3
@@ -74,6 +92,7 @@
     syscall
     test rax,rax
     js .Lbexit
+.Lbspace:
     mov r14,rax
     lea r15,[rax+r12*8+64]
     lea rax,[r15+r13*8+64]
@@ -323,10 +342,13 @@
 .Lbfree:
     mov rdi,r14
     mov rsi,[rbp+BMEM]
+    test rsi,rsi
+    jz .Lbnomap
     mov eax,11
     syscall
     test eax,eax
     js .Lbexit
+.Lbnomap:
     mov eax,ebx
 .Lbexit:
     mov rdi,[rbp+BREQ]
@@ -434,25 +456,21 @@
     sub r9d,[rbp+BBIAS]
     add r9d,edx
     mov edx,[r14+r10*8]
+    # Gap choices I=2 and D=3. On equal gap scores use the
+    # incoming frontier (BDIV=1 selects D, BDIV=2 selects I).
+    mov eax,4
+    sub eax,[rbp+BDIV]
+    mov ecx,2
     cmp r8d,esi
-    jg .LbI
-    jl .LbD
-    cmp dword ptr [rbp+BDIV],2
-    je .LbI
-.LbD:
+    cmovg eax,ecx
+    cmovg esi,r8d
+    mov ecx,3
+    cmovl eax,ecx
+    mov ecx,1
     cmp esi,r9d
-    jl .LbM
-    or edi,3
-    mov r9d,esi
-    jmp .Lbput
-.LbI:
-    cmp r8d,r9d
-    jl .LbM
-    or edi,2
-    mov r9d,r8d
-    jmp .Lbput
-.LbM:
-    or edi,1
+    cmovl eax,ecx
+    cmovg r9d,esi
+    or edi,eax
 .Lbput:
     mov [r14+r10*8],r9d
     mov rax,[rbp+BROW]

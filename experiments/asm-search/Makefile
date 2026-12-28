@@ -68,9 +68,11 @@ window-check: windows
 .PHONY: align align-check
 ALIGN_KNOB ?= 4
 ALIGN_FLAGS ?=
+STRIPE_FLAGS ?=
 align: | $(OUT)
 	@set -e; for src in trace stats many longmany; do \
-	  $(AS) --64 --fatal-warnings --defsym VECTOR_TRACE=1 -I $(HERE) -o $(OUT)/$$src.o $(HERE)/$$src.s; \
+	  case "$$src" in many|longmany) flags="$(STRIPE_FLAGS)" ;; *) flags="" ;; esac; \
+	  $(AS) --64 --fatal-warnings --defsym VECTOR_TRACE=1 $$flags -I $(HERE) -o $(OUT)/$$src.o $(HERE)/$$src.s; \
 	done
 	$(AS) --64 --fatal-warnings --defsym KNOB=$(ALIGN_KNOB) -o $(OUT)/gscore.o $(HERE)/fastscore.s
 	@set -e; for exe in mmseqs-align foldseek-align; do \

@@ -4,6 +4,13 @@
 .intel_syntax noprefix
 .text
 
+# Same unrounded AA statistic, without serializing an unused string.
+.globl asm_screen_stats
+.type asm_screen_stats, @function
+asm_screen_stats:
+    xor r9d, r9d
+    jmp .Lstats_values
+.size asm_screen_stats, .-asm_screen_stats
 .globl asm_hit_stats
 .type asm_hit_stats, @function
 .p2align 5
@@ -14,6 +21,7 @@ asm_hit_stats:
     test r9, r9
     jz .Lstats_error
     mov BYTE PTR [r9], 0
+.Lstats_values:
     cmp edi, 1
     ja .Lstats_error
     test esi, esi
@@ -120,9 +128,12 @@ asm_hit_stats:
     movsd QWORD PTR [rsp], xmm0
     mov edi, [rsp+8]
     mov rsi, [rsp+16]
+    test rsi, rsi
+    jz .Lstats_done
     call .Lformat
     test eax, eax
     js .Lformat_failed
+.Lstats_done:
     movsd xmm0, QWORD PTR [rsp]
     mov rax, [rsp+24]
     add rsp, 40

@@ -35,7 +35,9 @@ The PDB command encodes a query file and one or more targets into four
 sealed Linux memory files, then runs the sibling assembly aligner. Include
 the memory files when sizing a run. Reuse paired FASTAs for large searches
 to avoid repeated conversion. Paired files must have matching IDs, lengths
-and ordering. The encoder processes files serially. See
+and ordering. With two or more threads the launcher encodes the query and target
+in parallel and waits for both workers before sealing the files. Each
+encoder processes its own list serially. See
 [structure/README.md](structure/README.md) for accepted single-model input.
 The search reuses a single-node worker pool design across the two score
 stages. Per worker, the traceback matrix takes one byte per cell plus row
@@ -94,6 +96,13 @@ when the host lacks AVX-512F/BW. No AVX-512 routine is required by the
 default aligners. The CI job reports baseline disagreements separately
 from internal test failures. An overall successful job does not qualify a
 candidate. Inspect each CLI_REPORT and END_TO_END record.
+
+## Paired tuning against divergent references
+
+For separate stock and FastBio builds, use [PAIRED20.md](PAIRED20.md).
+That runner supports the stock-specific traceback and scoring flags, the
+wide prefilter and an immutable single-thread output for each reference.
+The older sweep below expects one output to match both references.
 
 ## Twenty complete command trials
 

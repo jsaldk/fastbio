@@ -1,0 +1,132 @@
+name: Paired assembly 20-build search
+on:
+  push:
+    branches: [perf/asm-paired-20-261228]
+    paths:
+      - 'experiments/asm-search/**'
+      - '.github/workflows/paired-search.yml'
+permissions:
+  contents: read
+jobs:
+  native:
+    if: contains(github.event.head_commit.message, '[paired20]')
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        kind: ${{ fromJSON(contains(github.event.head_commit.message, '[signed]') && '["aa"]' || contains(github.event.head_commit.message, '[panels]') && '["ss"]' || '["aa","ss"]') }}
+        mode: [stock, fastbio]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: experiments/asm-search
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /experiments/asm-search/
+            /tools/mmseqs-fast/
+            /tools/foldseek-fast/
+      - name: Guard pages for signed peaks and unsigned fallback
+        if: matrix.kind == 'aa'
+        run: |
+          python3 -B check_many.py --long --peak --knob 4 fastscore.s
+          python3 -B check_many.py --wide --peak --knob 4 fastscore.s
+      - name: Check striped endpoints, tied scores and saturation fallback
+        run: python3 -B test_trace.py
+      - name: Check out an independent FastBio main for command and scorer references
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 262b2dca8e17850554d390925573c661264e8fc5
+          path: control
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /tools/mmseqs-fast/
+            /tools/foldseek-fast/
+      - name: Verify the upstream examples and binaries
+        run: bash fetch_examples.sh
+      - name: Build the pinned FastBio reference offline
+        if: matrix.mode == 'fastbio'
+        run: |
+          set -eu
+          here="$PWD"
+          root="$GITHUB_WORKSPACE/control"
+          cd "$root/tools/mmseqs-fast"
+          for src in csrc/*.c; do
+            flags=""
+            case "$src" in
+              *_avx512.c) flags="-mavx512f -mavx512bw -mavx512vl -mavx512dq -mavx2 -mfma -mbmi2 -mpopcnt" ;;
+              *_avx2.c) flags="-mavx2 -mfma -mbmi2 -mpopcnt" ;;
+            esac
+            cc -O3 -Icsrc -fno-math-errno -fPIC $flags -c "$src" -o "$here/build/$(basename "$src").o"
+          done
+          ar rcs "$here/build/libscore.a" "$here"/build/*.c.o
+          CARGO_PKG_VERSION=0.3.0 CARGO_MANIFEST_DIR="$PWD" rustc --edition 2021 -O -C panic=abort --crate-type=lib --crate-name mmseqs_fast src/lib.rs -o "$here/build/libmmseqs_fast.rlib"
+          cd "$here"
+          cd "$root/tools/foldseek-fast"
+          cargo build --locked --offline --release --lib --target-dir "$here/build/fs"
+          cd "$here"
+          export CARGO_PKG_VERSION=0.3.0
+          rustc --edition 2021 -O -C panic=abort --extern mmseqs_fast=build/libmmseqs_fast.rlib -L build -l static=score "$root/tools/mmseqs-fast/src/main.rs" -o build/mmseqs-fast
+          rustc --edition 2021 -O -C panic=abort --extern foldseek_fast=build/fs/release/libfoldseek_fast.rlib -L dependency=build/fs/release/deps "$root/tools/foldseek-fast/src/main.rs" -o build/foldseek-fast
+      - name: Validate line and refill boundaries, both encoder exit paths and real panels
+        if: matrix.kind == 'ss'
+        run: |
+          set -eu
+          python3 -B test_stock_block.py
+          python3 -B test_stock_eval.py
+          make align ALIGN_FLAGS='--defsym ARENA=1 --defsym EARLY=1 --defsym ENDPOINT=2' >/dev/null
+          make -C structure check OUT="$PWD/build"
+          python3 -B structure/pipeline.py build build/foldseek-align
+          python3 -B structure/check.py build build/stock/panel0.pdb build/stock/panel1.pdb
+      - name: Tune one compatibility mode on complete inputs
+        env:
+          KIND: ${{ matrix.kind }}
+          MODE: ${{ matrix.mode }}
+          PANELS: ${{ contains(github.event.head_commit.message, '[panels]') }}
+          SIGNED: ${{ contains(github.event.head_commit.message, '[signed]') }}
+          CONFIRM: ${{ contains(github.event.head_commit.message, '[confirm]') }}
+        run: |
+          set -eu
+          d=build/stock
+          if [ "$KIND" = aa ]; then
+            q="$d/QUERY.fasta"; t="$d/DB.fasta"; name=mmseqs
+            samples=1
+            test "$(grep -c '^>' "$q")" = 500
+            test "$(grep -c '^>' "$t")" = 20000
+          else
+            q="$d/panel0.pdb"; t="$d/panel1.pdb"; name=foldseek
+            samples=5
+            if [ "$PANELS" = true ]; then q="$d/panel2.pdb"; t="$d/targets.tsv"; fi
+          fi
+          ref="$d/$name/bin/$name"
+          if [ "$MODE" = fastbio ]; then ref="build/$name-fast"; fi
+          status=0
+          threads=4
+          flags=()
+          if [ "$CONFIRM" = true ]; then
+            flags=(--enhanced)
+            if [ "$MODE" = stock ]; then threads=1; fi
+            if [ "$KIND" = aa ]; then flags+=(--fixed 4 3); fi
+          fi
+          if [ "$SIGNED" = true ]; then flags+=(--peak); fi
+          python3 -B paired20.py "$KIND" "$MODE" "$q" "$t" "$ref" build/measure --threads "$threads" --samples "$samples" "${flags[@]}" || status=$?
+          if [ "$status" = 3 ]; then
+            echo "::warning::Ordered result changed on confirmation. No eligible speedup."
+          elif [ "$status" != 0 ]; then
+            if [ -f build/measure/first-mismatch.tsv ]; then
+              diff -u build/measure/{anchor,first-mismatch}.tsv | head -c 1500 || true
+            fi
+            find build/measure -name "*.log" -size +0 -print -exec tail -c 400 {} \; | tail -c 3000
+            exit "$status"
+          fi
+          if [ "$PANELS" = true ]; then
+            python3 -B paired20.py ss "$MODE" "$d/panel0.pdb" "$d/panel1.pdb" "$ref" build/disjoint --threads "$threads" --enhanced --fixed 0 0 --pairs 8
+            python3 -B paired20.py ss "$MODE" "$d/panel1.pdb" "$d/panel0.pdb" "$ref" build/disjoint-reverse --threads "$threads" --enhanced --fixed 0 0 --pairs 8
+          elif [ "$KIND" = ss ] && [ "$CONFIRM" = true ]; then
+            python3 -B paired20.py ss "$MODE" "$t" "$q" "$ref" build/reverse --threads "$threads" --enhanced --fixed 0 0 --pairs 8
+          fi

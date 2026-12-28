@@ -6,11 +6,18 @@ import tempfile
 
 
 def replay(call, q, t, goal, expected, last_zero=False):
+    # Exercise the allocation path, the exact workspace and one byte short.
+    extra = 16 * (len(q) + len(t) + 16)
+    for reserve in (0, extra, extra-1):
+        checked_replay(call, q, t, goal, expected, last_zero, reserve)
+
+
+def checked_replay(call, q, t, goal, expected, last_zero, reserve):
     n,m=len(q),len(t)
     profile=bytes(8+(0 if last_zero and i==n-1 else 6 if x==s else -8)
                   for s in range(21) for i,x in enumerate(q))
     arrays=[c.create_string_buffer(buf) for buf in (profile,t,q,t)]
-    size=8*(n+1)+n*m+n+m
+    size=8*(n+1)+n*m+n+m+reserve
     space=c.create_string_buffer(b"\xa5"*(size+32))
     cap=2*(n+m)+1
     cigar=c.create_string_buffer(b"\xa5"*(cap+32))
@@ -48,4 +55,4 @@ with tempfile.TemporaryDirectory() as d:
         for a,b,op in ((q,t,"I"),(t,q,"D")):
             replay(fn,a,b,6*84-10-k,(len(a),1,len(b),f"50M{k}{op}34M"))
     replay(fn,bytes(67),bytes(67),403,None)
-    print("PASS 41 reverse DP checks including long gaps, tied peaks and score miss")
+    print("PASS 123 reverse DP checks including long gaps, tied peaks and score miss")
