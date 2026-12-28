@@ -25,6 +25,8 @@ jobs:
             /tools/foldseek-fast/
       - name: Check stock trace assembly before fetching data
         run: as --64 --fatal-warnings --defsym VECTOR_TRACE=1 --defsym STOCK_MM=1 -I . -o "$RUNNER_TEMP/trace.o" trace.s
+      - name: Check adaptive blocks, tied peaks and score misses
+        run: python3 -B test_stock_block.py
       - name: Fetch pinned upstream GitHub examples and CPU reference releases
         if: success()
         run: |

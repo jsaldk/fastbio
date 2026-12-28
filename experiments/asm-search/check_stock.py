@@ -1,4 +1,5 @@
 """Check both builds against unmodified stock in native row order."""
+from collections import Counter
 import json
 from pathlib import Path
 import subprocess as sp
@@ -30,15 +31,12 @@ def compare(label, baseline, test):
             raise ValueError("bad output width")
         for j,key in enumerate(FIELDS):
             changes[key]+=int(r[j]!=a[j])
-    m = dict(case=label,stock_rows=len(ref),rows=len(out),identical=identical,
+    def hits(lines):
+        return Counter(tuple(r.split(b"\t",2)[:2]) for r in lines)
+    left,right=hits(ref),hits(out)
+    m = dict(missing=sum((left-right).values()),extra=sum((right-left).values()),case=label,stock_rows=len(ref),rows=len(out),identical=identical,
              exact=baseline==test,differing={k:v for k,v in changes.items() if v})
     print("PARITY",json.dumps(m),flush=True)
-    if label.startswith("stock-asm/aa/") and label.endswith("/t1"):
-        for i,(r,a) in enumerate(zip(ref,out)):
-            if r==a:
-                continue
-            u,v=r.split(b"\t"),a.split(b"\t")
-            print("DELTA",i,*(int(u[k+1])-int(t[k])+1 for t in (u,v) for k in (6,8)),u[11].decode(),u[5].decode(),v[5].decode())
     if first:
         print("first difference",first[0],first[1][:195],first[2][:195],flush=True)
     return m
