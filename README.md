@@ -7,7 +7,7 @@
 
 ## Check output parity and speed
 
-**Does FastBio give me the same result?** The parity check compares every byte of output, including headers, record order, spaces and final newlines. A `PASS` means the selected command matched on every file it tested.
+**Does FastBio give me the same result?** The default parity check compares every byte of output, including headers, record order, spaces and final newlines. A `PASS` means the selected command matched on every file it tested.
 
 ### Try it on seven tiny FASTA files
 
@@ -21,6 +21,10 @@ From your FastBio checkout, run `./parity --build` once if you need the CPU tool
 ```
 
 A complete pass reads **42/42 byte-identical · 61,670 bytes matched**. If a byte differs, the report names the file and shows the first difference.
+
+### Check BLASTP, DIAMOND, FAMSA, CD-HIT and FastGZ
+
+With independent originals on PATH, run `./parity extended --build` once, then `./parity extended`. Select a subset with `./parity blastp diamond cdhit`. The [nine additional checks](tests/parity/README.md#qualify-the-five-additional-tools) reuse the public inputs. They report **14 exact comparisons** separately from **7 lossless gzip round trips**. The default suite stays offline.
 
 ### Benchmark the FASTA files in your current folder
 

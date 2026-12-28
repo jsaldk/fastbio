@@ -23,9 +23,54 @@ The runner looks for each `*-fast` binary in `dist/bin`, its tool's `target/rele
 | `ufasta.index` | `sizes -H -i` |
 | `ufasta.one` | `one` |
 
-A full pass covers **42 comparisons and 61,670 stdout bytes**. Each row reports matches across files. The first different byte is numbered from 1. Bytes are shown in hex, with `EOF` for a shorter output. Tests continue after a mismatch. The exit code is 0 for a complete match, 1 for any failed check (including a missing executable) and 2 for invalid usage, fixtures or build failure.
+A full default pass covers **42 comparisons and 61,670 stdout bytes**. Each row reports matches across files. The first different byte is numbered from 1. Bytes are shown in hex, with `EOF` for a shorter output. Tests continue after a mismatch. The exit code is 0 for a complete match, 1 for any failed check (including a missing executable) and 2 for invalid usage, fixtures or build failure.
 
-## Run the originals on your files
+## Qualify the five additional tools
+
+`./parity` and `./parity all` still use the six original checks. Select `extended` or name a new check to run live CPU comparisons. These use installed binaries and the same checksum-verified public files. No downloads occur during comparison.
+
+Use an independent directory containing `blastp` and `makeblastdb` (NCBI BLAST+ 2.9.0), `diamond` (2.1.24), `famsa` (2.5.2), `cd-hit` (4.8.1) and GNU `gzip`. These are reference targets. The runner reports resolved paths, so record the actual versions with the results. Omit `--stock-dir` to search PATH. Keep FastBio aliases out of the reference directory.
+
+```sh
+# From the repository root, with the original tools in this directory
+STOCK=/opt/originals/bin
+python3 tests/parity/test_runner.py
+./parity --build
+./parity extended --build --stock-dir "$STOCK" --json > extended.json
+
+# Recheck an installed build, together or one tool at a time
+./parity extended --bin-dir dist/bin --stock-dir "$STOCK"
+./parity blastp.subject blastp.db diamond.blastp --stock-dir "$STOCK"
+./parity famsa.align famsa.sl famsa.slink --stock-dir "$STOCK"
+./parity cdhit.nr90 --stock-dir "$STOCK"
+./parity fastgz --stock-dir "$STOCK"
+```
+
+With cached Rust dependencies, set `CARGO_NET_OFFLINE=true` before building to prohibit Cargo network access. The build targets are `blastp-fast`, `diamond-fast`, `famsa-fast`, `cdhit-fast` and `fastgz`. Use `--bin-dir` to select an experimental build, for example FAMSA with a guide-tree change. The tests in `test_runner.py` exercise command wiring and failure handling with stand-ins. Only runs with independent native tools qualify those builds.
+
+### What gets compared
+
+A complete extended run attempts **14 exact comparisons and 7 lossless comparisons**. Each command and input contributes one result. These are counts of checks, not measured success rates. `./parity --list` shows the stock command templates.
+
+- **BLASTP** uses the three proteins in `mmseqs.fa` as both queries and targets. `blastp.subject` compares ordered outfmt 6 stdout. `blastp.db` uses one stock `makeblastdb -dbtype prot -blastdb_version 4` build and requires nonempty `.pin`, `.phr` and `.psq` files. Both searches read the same database and write `hits.tsv`.
+- **DIAMOND** runs `makedb --in FILE -d DB -p 1` separately for each implementation. Each search opens its own nonempty `.dmnd` and writes outfmt 6 to `hits.tsv`. Only the ordered search results are compared. The two database formats differ.
+- **FAMSA** compares the complete alignment file. The SL and SLINK checks separately compare exported Newick bytes, including child order, branch lengths and the final newline.
+- **CD-HIT** compares both `reps.fa` and `reps.fa.clstr` at 90% identity. Either artifact can fail the entire comparison. The three bundled proteins give three singletons with stock 4.8.1. Include related sequences in your own input to exercise cluster assignments.
+- **FastGZ** uses all seven files. For decompression, stock gzip produces a common stream with `-n -6 -c`. Both decoded outputs must match each other and the source exactly. For compression, both sides write level-6 gzip streams. Stock `gzip -d -c` must decode each stream successfully and reproduce every input byte. This establishes lossless equivalence only. Compressed headers, block boundaries and encoded sizes may differ.
+
+For named outputs, progress messages on stdout and stderr are excluded. Each side and round uses a fresh temporary working directory. Missing, empty or symlinked result files fail. No sorting or numeric tolerances are applied. Database construction and preparation of compressed inputs happen once per file, outside timing. Only the paired commands are timed. Round-trip verification is also excluded. A mismatch in any timed pair suppresses that check's speedup.
+
+`--json` separates `exact_passed` / `exact_total` and `lossless_passed` / `lossless_total`. Only exact results contribute to `matched_bytes`. Lossless checks count source bytes once in `decoded_bytes`. Per-check `mode`, `total`, failures, and successful extended `artifacts` with sizes identify what was verified. The combined `passed` count includes both modes.
+
+### Qualify a larger protein file
+
+```sh
+./parity extended --input proteins.faa --bench --rounds 4 --stock-dir "$STOCK" --json > measured.json
+```
+
+With `--input` or `--here`, each selected check gets every supplied file. Choose a directory of plain protein FASTA files for the protein tools. Each file is searched against itself. Start small since self-search and multiple alignment can be expensive. A tiny self-search cannot establish sensitivity on remote hits. Use `all extended` to combine both suites. With `--stock-dir`, `--input`, `--here` or `--bench`, the original six also require live originals.
+
+## Run the original six checks on your files
 
 Use an independent installation of each selected original. The short names installed by FastBio can be aliases. The runner checks for the same file, copies and known FastBio wrappers. Check the printed paths to confirm your builds.
 
