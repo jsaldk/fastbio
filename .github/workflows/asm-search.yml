@@ -113,3 +113,24 @@ jobs:
             done
           done
           exit "$failed"
+      - name: Screen both full commands with twenty compiled configurations each
+        if: success() && contains(github.event.head_commit.message, '[tune-commands]')
+        run: |
+          set -eu
+          d=build/stock
+          failed=0
+          for kind in ss aa; do
+            if [ "$kind" = aa ]; then
+              q="$d/queries.fa"; t="$d/DB.fasta"; name=mmseqs
+            else
+              q="$d/1tim.pdb"; t="$d/8tim.pdb"; name=foldseek
+            fi
+            rc=0
+            python3 -B tune_commands.py "$kind" "$q" "$t" "build/full-$kind" "$d/$name/bin/$name" "build/$name-fast" --threads 4 || rc=$?
+            if [ "$rc" = 3 ]; then
+              echo "::warning::No full command passed both references for $kind. Keep all candidates experimental."
+            elif [ "$rc" != 0 ]; then
+              failed=1
+            fi
+          done
+          exit "$failed"
