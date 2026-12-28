@@ -9,7 +9,11 @@
 # Bits 2 and 3 say to stay in the I or D state on the next traceback step.
 # Even if H came from the diagonal, the gap flags are needed for a traceback
 # that arrives here in a gap state. Extension wins a tie with opening.
-.macro SW_ROW dual, fold
+.ifdef STOCK_MM
+    # Private marker only used for replay_start on wide AA hits.
+    .equ REV_MODE,0x53544b32
+.endif
+.macro SW_ROW dual, fold, reverse=0
     xor ebx, ebx
     xor edx, edx
     xor r8d, r8d
@@ -22,7 +26,11 @@
     sub r9d, DWORD PTR [rdi+80]
     cmp r9d, r8d
     cmovl r9d, r8d
+.if \reverse
+    setg cl                         # opening wins an exact tie
+.else
     setge cl
+.endif
     shl ecx, 2
 
     # D(q,t) = max(H(q,t-1) - open, D(q,t-1) - extend)
@@ -32,7 +40,11 @@
     sub r8d, DWORD PTR [rdi+80]
     cmp r8d, eax
     cmovl r8d, eax
+.if \reverse
+    jle .Ldopen\@
+.else
     jl .Ldopen\@
+.endif
     or ecx, 8
 .Ldopen\@:
     mov DWORD PTR [r14+rbx*8+12], r8d
@@ -54,13 +66,21 @@
     jle .Ldel\@
 .endif
     cmp r9d, edx
+.if \reverse
+    jl .Ldiag\@                     # tied gaps beat the diagonal
+.else
     jle .Ldiag\@
+.endif
     mov edx, r9d
     or ecx, 2
     jmp .Lclip\@
 .Ldel\@:
     cmp r8d, edx
+.if \reverse
+    jl .Ldiag\@                     # tied gaps beat the diagonal
+.else
     jle .Ldiag\@
+.endif
     mov edx, r8d
     or ecx, 3
     jmp .Lclip\@
@@ -74,9 +94,15 @@
 .Lpositive\@:
     mov BYTE PTR [r15], cl
     inc r15
-    # Keep the first endpoint in target-major, query-minor order.
+    # Keep the first endpoint normally and the last on wide reverse replay.
     cmp edx, DWORD PTR [rsi]
+.if \reverse
+    jl .Lkeep\@
+    test edx, edx
+    jz .Lkeep\@
+.else
     jle .Lkeep\@
+.endif
     mov DWORD PTR [rsi], edx
     mov QWORD PTR [rsi+16], rbx
     mov QWORD PTR [rsi+32], rbp
@@ -122,8 +148,17 @@ asm_sw_trace:
     ja .Linvalid
     cmp QWORD PTR [rdi+64], 510
     ja .Linvalid
+.ifdef STOCK_MM
+    cmp QWORD PTR [rdi+120], REV_MODE
+    jne .Lcheck_mode
+    cmp QWORD PTR [rdi+48], 0
+    jne .Linvalid
+    jmp .Lmode_ok
+.Lcheck_mode:
+.endif
     cmp QWORD PTR [rdi+120], 1
     ja .Linvalid
+.Lmode_ok:
     mov rax, [rdi+72]
     cmp rax, 0x3fffffff
     ja .Linvalid
@@ -231,6 +266,12 @@ asm_sw_trace:
     mov [rsp+40], r11
     SW_ROW 1, 1
 .Lsingle_row:
+.ifdef STOCK_MM
+    cmp QWORD PTR [rdi+120], REV_MODE
+    jne .Lnormal_row
+    SW_ROW 0, 0, 1
+.Lnormal_row:
+.endif
     cmp QWORD PTR [rdi+120], 0
     jne .Lfold_row
     SW_ROW 0, 0
@@ -322,7 +363,26 @@ asm_sw_trace:
     test r9, r9
     jz .Lok
 
-    # The uncompressed operations already run forward in [r8, r13).
+.ifdef STOCK_MM
+    # Reverse-prefix hits require the operations in original input order.
+    # Reverse individual operations before encoding, preserving I and D.
+    cmp QWORD PTR [rdi+120], REV_MODE
+    jne .Lordered
+    mov rcx, r8
+    lea rdx, [r13-1]
+.Lreverse_ops:
+    cmp rcx, rdx
+    jae .Lordered
+    mov al, [rcx]
+    mov bl, [rdx]
+    mov [rcx], bl
+    mov [rdx], al
+    inc rcx
+    dec rdx
+    jmp .Lreverse_ops
+.Lordered:
+.endif
+    # The uncompressed operations now run forward in [r8, r13).
     # Run-length encoding uses at most two bytes per input operation.
     mov r12d, 10
 .Lrun:

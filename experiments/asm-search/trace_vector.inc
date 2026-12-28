@@ -72,7 +72,15 @@
     vpsubusw ymm3,ymm3,ymm12
     vpmaxsw ymm1,ymm3,ymm2
     vmovdqu [r8+rbx*2],ymm1
+.ifdef STOCK_MM
+    cmp QWORD PTR [rdi+120],REV_MODE
+    jne .Lnormal_dflag
+    vpcmpgtw ymm2,ymm1,ymm3
+    jmp .Lhave_dflag
+.Lnormal_dflag:
+.endif
     vpcmpeqw ymm2,ymm2,ymm1
+.Lhave_dflag:
     vpand ymm2,ymm2,[rip+.Leights]
 
     # Horizontal I is the prefix max of earlier non-I states after
@@ -96,15 +104,36 @@
     vpsubusw ymm7,ymm7,ymm8
     vpmaxsw ymm4,ymm4,ymm7
     vpmaxsw ymm6,ymm6,ymm4
+.ifdef STOCK_MM
+    cmp QWORD PTR [rdi+120],REV_MODE
+    jne .Lnormal_iflag
+    LEFT ymm5,ymm6,ymm10
+    vpsubusw ymm5,ymm5,ymm12
+    vpcmpgtw ymm5,ymm4,ymm5
+    jmp .Lhave_iflag
+.Lnormal_iflag:
+.endif
     LEFT ymm5,ymm4,ymm11
     vpsubusw ymm5,ymm5,ymm13
     vpcmpeqw ymm5,ymm5,ymm4
+.Lhave_iflag:
     vpand ymm5,ymm5,[rip+.Lfours]
     vpor ymm2,ymm2,ymm5
     vmovdqa ymm11,ymm4
     vmovdqa ymm10,ymm6
     vmovdqu [r14+rbx*2],ymm6
 
+.ifdef STOCK_MM
+    # In a reverse block a gap wins an equal diagonal. D precedes I
+    # for the rightward orientation, used here for every block.
+    cmp QWORD PTR [rdi+120],REV_MODE
+    jne .Lnormal_diag
+    vpcmpeqw ymm3,ymm6,ymm1
+    vpcmpeqw ymm7,ymm6,ymm4
+    vpor ymm7,ymm7,ymm3
+    jmp .Lvselect
+.Lnormal_diag:
+.endif
     # A diagonal wins ties. For remaining cells assign I=2 or D=3.
     vpcmpgtw ymm7,ymm6,ymm0
     vpcmpeqw ymm3,ymm6,ymm1
@@ -131,6 +160,15 @@
     vpcmpgtw ymm7,ymm6,ymm14
     vptest ymm7,ymm7
     jnz .Lvmax
+.ifdef STOCK_MM
+    cmp QWORD PTR [rdi+120],REV_MODE
+    jne .Lvnext
+    vptest ymm14,ymm14
+    jz .Lvnext
+    vpcmpeqw ymm7,ymm6,ymm14
+    vptest ymm7,ymm7
+    jnz .Lvmax
+.endif
 .Lvnext:
     add rbx,16
     cmp rbx,r12
@@ -156,7 +194,28 @@
     vpbroadcastw ymm14,xmm7
     vpcmpeqw ymm8,ymm14,ymm6
     vpmovmskb eax,ymm8
+.ifdef STOCK_MM
+    cmp QWORD PTR [rdi+120],REV_MODE
+    jne .Lfirst_peak
+    # Prefer the last positive maximum only on reverse replay.
+    # A padded column can tie but must never become the endpoint.
+    mov rcx,r12
+    sub rcx,rbx
+    cmp rcx,16
+    jae .Llast_peak
+    add ecx,ecx
+    mov edx,1
+    shl edx,cl
+    dec edx
+    and eax,edx
+    jz .Lvnext
+.Llast_peak:
+    bsr eax,eax
+    jmp .Lhave_peak
+.Lfirst_peak:
+.endif
     bsf eax,eax
+.Lhave_peak:
     shr eax,1
     add rax,rbx
     mov [rsi+16],rax
