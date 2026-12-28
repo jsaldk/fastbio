@@ -26,14 +26,19 @@ jobs:
           make align OUT="$PWD/build/wrap/baseline"
           make align OUT="$PWD/build/wrap/fast" ALIGN_FLAGS="--defsym FAST_WRAP=1"
           make align OUT="$PWD/build/wrap/small" ALIGN_FLAGS="--defsym FAST_WRAP=1 --defsym READ_SIZE=37 --defsym WINDOW=1024 --defsym BATCH=3"
-      - name: Verify the two pinned example inputs
-        run: |
-          set -eu
-          mkdir -p build/stock
-          cd build/stock
-          curl --retry 4 --retry-all-errors -fsSL 'https://raw.githubusercontent.com/soedinglab/MMseqs2/ae60ef6964f3de689139bcfe290d9fad18f70b06/examples/DB.fasta' -o DB.fasta
-          test "$(git hash-object DB.fasta)" = 1689f24943ff3df1f949a232b17757d398205028
-          curl --retry 4 --retry-all-errors -fsSL 'https://raw.githubusercontent.com/soedinglab/MMseqs2/ae60ef6964f3de689139bcfe290d9fad18f70b06/examples/QUERY.fasta' -o QUERY.fasta
-          test "$(git hash-object QUERY.fasta)" = 2d0eec3d6a7db4810d5394e7262b55adbf231ee6
+      - name: Verify pinned sequences, structures and stock commands
+        run: bash fetch_examples.sh
       - name: Compare bytes, error codes, isolated scan and full search
         run: python3 -B check_fast_wrap.py
+      - name: Compare both assembly builds with stock on one core
+        run: |
+          set -eu
+          for variant in base wrap; do
+            dst="$PWD/build/contract/$variant"
+            mkdir -p "$dst/data"
+            cp build/stock-asm/data/evalue_nn.kerasify "$dst/data/"
+            flags=""
+            if [ "$variant" = wrap ]; then flags="--defsym FAST_WRAP=1"; fi
+            make stock-align STOCK_OUT="$dst" ALIGN_FLAGS="$flags"
+          done
+          python3 -B check_wrap_stock.py
