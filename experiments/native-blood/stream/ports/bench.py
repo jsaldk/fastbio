@@ -17,7 +17,10 @@ from swiss import derive
 
 def oracle(raw, tool):
     out = bytearray()
-    for record in raw.split(b'>')[1:]:
+    # A '>' in a description is data. Only column one starts a record.
+    if not raw.startswith(b'>'):
+        raise ValueError('expected FASTA header')
+    for record in raw[1:].split(b'\n>'):
         header, *lines = record.splitlines()
         name = header.split()[0]
         seq = b''.join(lines)
@@ -29,7 +32,11 @@ def oracle(raw, tool):
 
 
 def checks(bins, root):
-    cases = [PROTEINS.read_bytes(), b'>a\r\nAb\r\nCD\r\n>B\ttext\nZ',
+    embedded = b'>first a > b\r\nAb\r\nCD\r\n>next\t>comment\nZ'
+    if (oracle(embedded, 'fx2tab') != b'first\t4\nnext\t1\n'
+            or oracle(embedded, 'seq') != b'>first\nAbCD\n>next\nZ\n'):
+        raise RuntimeError('header comment regression in test oracle')
+    cases = [PROTEINS.read_bytes(), embedded, b'>a\r\nAb\r\nCD\r\n>B\ttext\nZ',
              b'>x\nA\n'*30000, b'>x\n' + b'Aa'*524289,
              b'>' + b'x'*131080 + b'\nA\n']
     for n in (-1, 0, 1):
@@ -44,8 +51,12 @@ def checks(bins, root):
             expected = oracle(raw, tool)
             for program in programs:
                 run([program], src, out, capped=True)
-                if out.read_bytes() != expected:
-                    raise RuntimeError((program.name, i, 'edge parity'))
+                actual = out.read_bytes()
+                if actual != expected:
+                    first = next((j for j, (a, b) in enumerate(zip(actual, expected))
+                                  if a != b), min(len(actual), len(expected)))
+                    raise RuntimeError((program.name, i, 'edge parity', 'offset', first,
+                                        'actual bytes', len(actual), 'expected bytes', len(expected)))
         for raw in (b'', b'@id\nA', b'>\nA', b'>x\n', b'>x\n>y\nA', b'>x\nA\r',
                     b'>x\nA>y\n', b'>x\n' + b'a'*60 + b'*'):
             src.write_bytes(raw)
