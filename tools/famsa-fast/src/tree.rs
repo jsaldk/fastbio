@@ -25,7 +25,9 @@ pub struct MstEdge {
 fn pack_pair_key(u: u32, v: u32) -> u64 {
     let a = u.min(v);
     let b = u.max(v);
-    ((a as u64) << 32) | (b as u64)
+    // FAMSA 2.5.2 prefers the larger canonical pair at equal distance.
+    // Invert the packed ID so every CPU and GPU minimum uses the same order.
+    !(((a as u64) << 32) | (b as u64))
 }
 
 #[inline]
@@ -73,7 +75,43 @@ impl Dsu {
 }
 
 /// Convert N-1 MST edges into exact Kruskal single-linkage binary guide tree of length 2N-1.
-pub fn mst_edges_to_tree(n_seqs: usize, mut edges: Vec<MstEdge>) -> TreeStructure {
+pub fn mst_edges_to_tree(n_seqs: usize, edges: Vec<MstEdge>) -> TreeStructure {
+    linkage_tree(n_seqs, edges, false)
+}
+
+// Root the unoriented MST at Prim's starting leaf (0). This works for
+// unordered GPU edges too. Peel non-root leaves in O(n) time and space:
+// the XOR of a leaf's remaining neighbours is its single parent.
+fn rooted_parents(n: usize, edges: &[MstEdge]) -> Vec<u32> {
+    let mut degree = vec![0u32; n];
+    let mut neighbour = vec![0u32; n];
+    for e in edges {
+        degree[e.u as usize] += 1;
+        degree[e.v as usize] += 1;
+        neighbour[e.u as usize] ^= e.v;
+        neighbour[e.v as usize] ^= e.u;
+    }
+    let mut leaves: Vec<_> = (1..n).filter(|&i| degree[i] == 1).collect();
+    while let Some(i) = leaves.pop() {
+        let p = neighbour[i] as usize;
+        neighbour[p] ^= i as u32;
+        degree[p] -= 1;
+        if p != 0 && degree[p] == 1 {
+            leaves.push(p);
+        }
+    }
+    neighbour
+}
+
+fn linkage_tree(n_seqs: usize, mut edges: Vec<MstEdge>, slink: bool) -> TreeStructure {
+    // The undirected hierarchy agrees, but progressive DP can distinguish
+    // left from right. Prim enters a component through its root-facing edge.
+    // SLINK retains the largest sorted leaf ID as the surviving pointer.
+    let mut order = if slink {
+        (0..n_seqs as u32).collect::<Vec<_>>()
+    } else {
+        rooted_parents(n_seqs, &edges)
+    };
     edges.sort_by(|a, b| {
         a.dist
             .total_cmp(&b.dist)
@@ -94,9 +132,17 @@ pub fn mst_edges_to_tree(n_seqs: usize, mut edges: Vec<MstEdge>) -> TreeStructur
         let na = comp_node[ra as usize];
         let nb = comp_node[rb as usize];
         let new_id = tree.len() as i32;
-        tree.push((na, nb));
+        let reverse = if slink {
+            order[ra as usize] > order[rb as usize]
+        } else {
+            order[e.u as usize] == e.v
+        };
+        tree.push(if reverse { (nb, na) } else { (na, nb) });
         dsu.unite(ra, rb);
         let new_r = dsu.find(ra);
+        if slink {
+            order[new_r as usize] = order[ra as usize].max(order[rb as usize]);
+        }
         comp_node[new_r as usize] = new_id;
     }
     tree
@@ -892,7 +938,8 @@ fn build_partial_tree(
             } else {
                 cpu_boruvka_mst(sub, measure)
             };
-            mst_edges_to_tree(n, edges)
+            // FAMSA uses SLINK as the partial generator even for -gt sl.
+            linkage_tree(n, edges, true)
         }
         GuideTreeMethod::Upgma => {
             let d = compute_dist_matrix_f32(sub, measure, false, false, cuda);
@@ -1286,7 +1333,7 @@ pub fn build_guide_tree(
                 cpu_boruvka_mst(unique_seqs, measure)
             };
             let total_w: f64 = edges.iter().map(|e| e.dist).sum();
-            (mst_edges_to_tree(n, edges), Some(total_w))
+            (linkage_tree(n, edges, method == GuideTreeMethod::Slink), Some(total_w))
         }
         GuideTreeMethod::Upgma => {
             let d = compute_dist_matrix_f32(unique_seqs, measure, false, false, cuda);
