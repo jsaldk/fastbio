@@ -205,6 +205,14 @@ asm_sw_trace:
     add rax, r14
     mov [rsp+16], rax
     xor ebp, ebp
+.ifdef VECTOR_TRACE
+    cmp r12, 32
+    jb .Lrow
+    cmp QWORD PTR [rdi+72], 4095
+    ja .Lrow
+    jmp .Lvector
+    .include "trace_vector.inc"
+.endif
 .Lrow:
     mov rax, [rdi+24]
     movzx r10d, BYTE PTR [rax+rbp]
@@ -233,6 +241,7 @@ asm_sw_trace:
     cmp rbp, r13
     jb .Lrow
 
+.Lafter_forward:
     # Walk back from the highest-scoring cell. Query-only consumes a query
     # position (I), target-only consumes a target position (D).
     cmp DWORD PTR [rsi], 0

@@ -67,7 +67,7 @@ class Trace(unittest.TestCase):
         cls.addClassCleanup(tmp.cleanup)
         obj = Path(tmp.name) / "trace.o"
         lib = Path(tmp.name) / "trace.so"
-        sp.run(["as", "--64", "--fatal-warnings", "-o", obj,
+        sp.run(["as", "--64", "--fatal-warnings", "--defsym", "VECTOR_TRACE=1", "-I", str(Path(__file__).parent), "-o", obj,
                 Path(__file__).with_name("trace.s")], check=True)
         if sp.check_output(["nm", "-u", obj]).strip():
             raise AssertionError("unexpected external reference")
@@ -121,8 +121,8 @@ class Trace(unittest.TestCase):
 
     def test_random(self):
         rng = random.Random(261228)
-        for idx in range(480):
-            n, m = rng.randrange(1, 38), rng.randrange(1, 39)
+        for idx in range(820):
+            n, m = rng.randrange(1, 115), rng.randrange(1, 67)
             def seq(k):
                 return [rng.randrange(21) for _ in range(k)]
             p, t, qids, tids = seq(n*21), seq(m), seq(n), seq(m)
