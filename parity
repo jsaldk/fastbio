@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+from statistics import median
 import subprocess
 import sys
 import tempfile
@@ -36,14 +37,19 @@ SOURCES = {
     "seqkit": "saved SeqKit 2.8.0",
     "ufasta": "saved ufasta 0.0.3",
 }
+FASTA_SUFFIXES = {".fa", ".faa", ".fasta", ".fas", ".fna", ".ffn", ".frn"}
 
 
 def options():
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument("tests", nargs="*", help="tools or checks, e.g. seqtk ufasta.index (default: all)")
     p.add_argument("--list", action="store_true", help="show checks and exact arguments")
-    p.add_argument("--stock-dir", type=Path, help="run originals from this directory instead of saved outputs")
-    p.add_argument("--input", type=Path, action="append", help="own FASTA instead of examples (repeatable, requires --stock-dir)")
+    p.add_argument("--stock-dir", type=Path, help="run the originals from this directory")
+    inputs = p.add_mutually_exclusive_group()
+    inputs.add_argument("--input", type=Path, action="append", help="use your FASTA instead of examples (repeatable)")
+    inputs.add_argument("--here", action="store_true", help="check the FASTA files in your current directory")
+    p.add_argument("--bench", action="store_true", help="time original and FastBio side by side (originals on PATH or in --stock-dir)")
+    p.add_argument("--rounds", type=int, help="even number of timed pairs per input with --bench (default: 4)")
     group = p.add_mutually_exclusive_group()
     group.add_argument("--bin-dir", type=Path, help="only use *-fast executables from this directory")
     group.add_argument("--asm-dir", type=Path, help="check the three standalone window scanners")
@@ -55,8 +61,10 @@ def options():
         for name in available:
             print(f"{name:16} {name.split('.')[0]} {' '.join(CHECKS[name])} FILE")
         p.exit()
-    if args.input and not args.stock_dir:
-        p.error("--input needs --stock-dir to run the originals on your file")
+    if args.rounds is not None and (not args.bench or args.rounds < 2 or args.rounds % 2):
+        p.error("--rounds needs --bench and an even count of at least two")
+    args.rounds = (args.rounds or 4) if args.bench else 0
+    args.live = bool(args.stock_dir or args.here or args.input or args.bench)
     selected = {}
     for key in args.tests or ["all"]:
         names = [name for name in available if key in ("all", name, name.split(".")[0])]
@@ -68,11 +76,17 @@ def options():
 
 
 def inputs(args):
-    if args.input:
-        for path in args.input:
+    if args.here or args.input:
+        paths = args.input
+        if args.here:
+            paths = sorted(p for p in Path.cwd().iterdir() if p.suffix.lower() in FASTA_SUFFIXES
+                           and not p.name.startswith(".") and p.is_file())
+            if not paths:
+                raise ValueError(f"no FASTA files in {Path.cwd()}")
+        for path in paths:
             if not path.is_file() or not path.stat().st_size:
                 raise ValueError(f"missing or empty input: {path}")
-        return [(p.resolve(), None) for p in args.input]
+        return [(p.resolve(), None) for p in paths]
     saved = json.loads((DATA / "expected.json").read_text(encoding="ascii"))
     files = sorted((DATA / "fasta").glob("*.fa"))
     if not files or {p.name for p in files} != set(saved):
@@ -109,14 +123,34 @@ def check_original(original, fast):
         raise ValueError(f"same executable on both sides: {original}")
 
 
+def original_binary(tool, directory, fast):
+    if directory:
+        path = executable(tool, directory)
+        check_original(path, fast)
+        return path
+    # A FastBio wrapper can shadow the stock tool earlier in PATH.
+    for folder in os.get_exec_path():
+        path = Path(folder) / tool
+        if path.is_file() and os.access(path, os.X_OK):
+            try:
+                check_original(path.resolve(), fast)
+            except ValueError:
+                continue
+            return path.resolve()
+    raise ValueError(f"independent {tool} missing from PATH (try --stock-dir /path/to/originals)")
+
+
 def run(argv, output):
     with tempfile.TemporaryFile() as err:
+        start = time.perf_counter_ns()
         proc = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=output, stderr=err)
+        elapsed = (time.perf_counter_ns() - start) / 1e6
         if proc.returncode:
             err.seek(0)
             detail = err.read(240).decode(errors="replace").strip()
             raise ValueError(f"{argv[0]} exited {proc.returncode} {detail}".strip())
     output.seek(0)
+    return elapsed
 
 
 def compare(expected, actual):
@@ -135,6 +169,17 @@ def compare(expected, actual):
         total += len(a)
 
 
+def paired_run(stock_cmd, fast_cmd, fast_first):
+    with tempfile.TemporaryFile() as stock, tempfile.TemporaryFile() as fast:
+        if fast_first:
+            fast_ms = run(fast_cmd, fast)
+            stock_ms = run(stock_cmd, stock)
+        else:
+            stock_ms = run(stock_cmd, stock)
+            fast_ms = run(fast_cmd, fast)
+        return compare(stock, fast), stock_ms, fast_ms
+
+
 def check(name, args, files):
     tool, field = name.split(".")
     command = ASM[name] if args.asm_dir else (tool + "-fast", *CHECKS[name])
@@ -142,9 +187,8 @@ def check(name, args, files):
     try:
         fast = executable(command[0], args.asm_dir or args.bin_dir)
         row["candidate"] = str(fast)
-        if args.stock_dir:
-            original = executable(tool, args.stock_dir)
-            check_original(original, fast)
+        if args.live:
+            original = original_binary(tool, args.stock_dir, fast)
             row["reference"] = str(original)
         else:
             row["reference"] = SOURCES[tool]
@@ -152,20 +196,40 @@ def check(name, args, files):
         row["failures"]["setup"] = str(error)
         return row
 
+    # Match the single-worker seqtk and ufasta originals. The standalone
+    # scanners already run single-threaded and take no thread flags.
+    fast_flags = stock_flags = ()
+    if args.bench:
+        if tool == "seqkit":
+            stock_flags = ("-j", "1")
+        if not args.asm_dir:
+            fast_flags = ("-@", "1") if tool == "seqtk" else ("-j", "1")
+    stock_times = [0.0] * args.rounds
+    fast_times = [0.0] * args.rounds
     for path, saved in files:
         try:
-            # Keep memory bounded even for a user's large live comparison.
-            with tempfile.TemporaryFile() as actual, tempfile.TemporaryFile() as stock:
-                if args.stock_dir:
-                    run([original, *CHECKS[name], path], stock)
-                    expected = stock
-                else:
-                    expected = io.BytesIO(saved[field].encode("ascii"))
-                run([fast, *command[1:], path], actual)
-                row["bytes"] += compare(expected, actual)
-                row["passed"] += 1
+            fast_cmd = [fast, *fast_flags, *command[1:], path]
+            if args.live:
+                stock_cmd = [original, *stock_flags, *CHECKS[name], path]
+                size, _, _ = paired_run(stock_cmd, fast_cmd, False)
+                for i in range(args.rounds):
+                    count, stock_ms, fast_ms = paired_run(stock_cmd, fast_cmd, i % 2)
+                    if count != size:
+                        raise ValueError("output size changed between runs")
+                    stock_times[i] += stock_ms
+                    fast_times[i] += fast_ms
+            else:
+                with tempfile.TemporaryFile() as actual:
+                    run(fast_cmd, actual)
+                    size = compare(io.BytesIO(saved[field].encode("ascii")), actual)
+            row["bytes"] += size
+            row["passed"] += 1
         except (OSError, ValueError) as error:
             row["failures"][str(path)] = str(error)
+    if args.bench and not row["failures"]:
+        row["benchmark"] = dict(original_ms=median(stock_times), fastbio_ms=median(fast_times),
+                                speedup=median(stock_times) / median(fast_times),
+                                original_rounds_ms=stock_times, fastbio_rounds_ms=fast_times)
     return row
 
 
@@ -188,8 +252,12 @@ def main():
                               files=[str(path) for path, _ in files], checks=rows)))
     else:
         print("FastBio · exact stdout" + (" · standalone ASM" if args.asm_dir else ""))
-        reference = "live originals" if args.stock_dir else "saved outputs"
+        reference = "live originals" if args.live else "saved outputs"
         print(f"Checks {len(rows)} · Files {len(files)} · {reference}")
+        if args.bench:
+            print(f"1 thread · 1 warm-up + {args.rounds} timed pairs · median per check")
+            if not (args.here or args.input):
+                print("Tiny examples include startup overhead. Use --here for your own workload.")
         previous = None
         for row in rows:
             candidate = row.get("candidate")
@@ -200,6 +268,10 @@ def main():
                 previous = candidate
             status = "FAIL" if row["failures"] else "PASS"
             print(f"  {status}  {row['test']:16} {row['passed']}/{len(files)}  {row['bytes']:,} B matched")
+            if "benchmark" in row:
+                b = row["benchmark"]
+                print(f"        Original {b['original_ms']:.3f} ms → FastBio {b['fastbio_ms']:.3f} ms"
+                      f" · {b['speedup']:.2f}×")
             for key, error in row["failures"].items():
                 print(f"        {key}: {error}")
         status = "PASS" if passed == total else "FAIL"

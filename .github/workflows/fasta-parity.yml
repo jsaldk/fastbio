@@ -59,3 +59,9 @@ jobs:
           test "$(git hash-object "$RUNNER_TEMP/DB.fasta")" = 1689f24943ff3df1f949a232b17757d398205028
           ./parity --stock-dir "$RUNNER_TEMP/originals" \
             --input "$RUNNER_TEMP/QUERY.fasta" --input "$RUNNER_TEMP/DB.fasta"
+      - name: Time both tools from the folder containing the public FASTA files
+        run: |
+          mkdir "$RUNNER_TEMP/samples"
+          mv "$RUNNER_TEMP/QUERY.fasta" "$RUNNER_TEMP/DB.fasta" "$RUNNER_TEMP/samples/"
+          cd "$RUNNER_TEMP/samples"
+          PATH="$RUNNER_TEMP/originals:$PATH" "$GITHUB_WORKSPACE/parity" --here --bench

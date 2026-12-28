@@ -1,10 +1,13 @@
 """Exercise the public entry point in a temporary checkout without compilers."""
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 
@@ -84,8 +87,51 @@ class ParityTests(unittest.TestCase):
     def test_missing_and_invalid_selections_fail(self):
         self.assertIn("missing executable", self.cli_run("--bin-dir", self.root, "seqtk", code=1))
         self.assertIn("unknown", self.cli_run("typo", code=2))
-        self.assertIn("needs --stock-dir", self.cli_run("--input", self.input, code=2))
+        self.assertIn("no FASTA files", self.cli_run("--here", code=2))
+        self.assertIn("--rounds needs", self.cli_run("--bench", "--rounds", "3", code=2))
+        self.assertIn("--rounds needs", self.cli_run("--rounds", "4", code=2))
         self.assertIn("seqkit.lengths", self.cli_run("--list"))
+
+    def test_here_runs_in_callers_directory_and_times_every_pair(self):
+        cwd = self.root.parent
+        (cwd / "reads.FASTA").write_bytes(b">A\nACGT\n")
+        (cwd / "name with spaces.faa").write_bytes(b">B\nMP\n")
+        (cwd / ".hidden.fa").write_bytes(b"x")
+        (cwd / "folder.fa").mkdir()
+        self.script(self.stock, 'printf S >> order; cat "$5"')
+        self.script(self.fast, 'test "$1 $2" = "-@ 1"; printf F >> order; cat "$7"')
+        alias = self.fast.with_name("seqtk")
+        alias.symlink_to(self.fast)
+        path = os.pathsep.join([str(alias.parent), str(self.stock.parent), os.environ["PATH"]])
+        with patch.dict(os.environ, PATH=path):
+            output = self.cli_run("seqtk.clean", "--here", "--bench", "--json")
+        result = json.loads(output)
+        self.assertEqual((result["passed"], result["total"]), (2, 2))
+        self.assertEqual(result["matched_bytes"], 14)
+        self.assertEqual((cwd / "order").read_text(), "SFSFFSSFFS" * 2)
+        bench = result["checks"][0]["benchmark"]
+        self.assertEqual(len(bench["original_rounds_ms"]), 4)
+        self.assertEqual(len(bench["fastbio_rounds_ms"]), 4)
+        self.assertEqual(bench["speedup"], bench["original_ms"] / bench["fastbio_ms"])
+
+    def test_no_speed_on_timed_mismatch(self):
+        self.script(self.stock, 'cat "$5"')
+        self.script(self.fast, 'if test -f ran; then echo oops; else touch ran; cat "$7"; fi')
+        text = self.cli_run("seqtk.clean", "--input", self.input, "--bench",
+                            "--stock-dir", self.stock.parent, "--json", code=1)
+        row = json.loads(text)["checks"][0]
+        self.assertNotIn("benchmark", row)
+        self.assertEqual(row["passed"], 0)
+        self.assertIn("byte 1 differs", str(row["failures"]))
+
+    def test_benchmark_requires_original(self):
+        self.script(self.fast, "exit 1")
+        with patch.dict(os.environ, PATH=str(self.root)):
+            result = subprocess.run([sys.executable, self.cli,
+                                     "seqtk", "--bench"], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("independent seqtk missing", result.stdout)
+        self.assertNotIn("×", result.stdout)
 
     def test_missing_and_modified_fixtures(self):
         path = self.data / "fasta/game-1.fa"
