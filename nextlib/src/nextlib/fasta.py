@@ -1,8 +1,11 @@
 """FASTA text streams. No input guessing, normalization of residues or deduplication."""
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
+import re
 from typing import TextIO
+
+from ._files import PathLike, input_stream, output_stream
 
 try:
     from ._fasta import scan as _scan
@@ -85,3 +88,38 @@ def lengths(source: TextIO, *, indented: bool = False, splitlines: bool = False,
     """Yield sequence lengths in file order, including empty records."""
     for _, size in _records(source, indented, splitlines, True, None, block_size):
         yield size
+
+
+def read_fasta(source: PathLike | TextIO, **options) -> Iterator[tuple[str, str]]:
+    """Read a plain file, .gz path or open text stream with the options of records()."""
+    with input_stream(source, text=True) as stream:
+        yield from records(stream, **options)
+
+
+_BREAK = re.compile(r"[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
+
+
+def write_fasta(destination: PathLike | TextIO, rows: Iterable[tuple[str, str]], *,
+                width: int = 0, overwrite: bool = False) -> int:
+    """Write ordered header/sequence pairs, returning the record count. Zero disables wrapping."""
+    if type(width) is not int or width < 0:
+        raise ValueError("width must be a non-negative integer")
+    count = 0
+    with output_stream(destination, text=True, overwrite=overwrite) as stream:
+        for record in rows:
+            if isinstance(record, str):
+                raise TypeError("expected a header/sequence pair")
+            header, sequence = record
+            if not isinstance(header, str) or not isinstance(sequence, str):
+                raise TypeError("expected header and sequence strings")
+            if header != header.strip() or _BREAK.search(header) or _BREAK.search(sequence):
+                raise ValueError("invalid FASTA line break or outer header whitespace")
+            stream.write(">" + header + "\n")
+            stride = width or len(sequence) or 1
+            for offset in range(0, len(sequence), stride):
+                line = sequence[offset:offset + stride]
+                if line.startswith(">") or line.strip() != line:
+                    raise ValueError("sequence line would change when read back")
+                stream.write(line + "\n")
+            count += 1
+    return count

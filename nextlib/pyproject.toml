@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "fastbio-nextlib"
 version = "0.1.0"
-description = "Local streaming FASTA I/O with an optional native block scanner"
+description = "Local FASTA and PDB I/O with an optional native block scanner"
 requires-python = ">=3.10"
 license = "MIT"
 
