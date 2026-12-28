@@ -323,6 +323,9 @@ __global__ void k_esm2_bias_gelu_inplace(
 /* Fused VarLen FlashAttention-2 (WMMA Tensor Core FP16/BF16 + Exact FP32)    */
 /* -------------------------------------------------------------------------- */
 
+#if defined(FASTBIO_MMA_EXPERIMENT) && defined(FASTBIO_MMA_PRAGMA)
+#pragma nv_mma_throughput
+#endif
 template <typename T, int HEAD_DIM>
 __global__ void k_esm2_flash_attn_wmma(
     const int *__restrict__ d_meta,
@@ -1091,6 +1094,12 @@ Esm2CudaEngine *esm2_cuda_create(
         precision = ESM2_PREC_FP32;
     }
 
+#ifdef FASTBIO_MMA_EXPERIMENT
+    if (sm_num < 80 || (precision != ESM2_PREC_FP16 && precision != ESM2_PREC_BF16))
+        return nullptr;
+    std::fprintf(stderr, "fastbio_mma arm=%d precision=%s\n", FASTBIO_MMA_EXPERIMENT,
+                 precision == ESM2_PREC_FP16 ? "fp16" : "bf16");
+#endif
     if (max_tokens < 256) max_tokens = 256;
     if (max_tokens > 8192) max_tokens = 8192;
 

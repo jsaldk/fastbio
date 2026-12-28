@@ -72,3 +72,38 @@ uses heuristic zero as the incumbent for both arms. Reject unstable
 heuristic zero or any output difference. This mode produces no speedup or
 qualification result. A stable fixed diagnostic does not clear a normal
 replay failure or establish its cause.
+
+### Isolate WMMA entry naming and throughput hints
+
+Use the same local `exact_tune.cuh`, input, weights and CUDA-enabled CLIs as
+above, with CUDA 13.3+, PTX 9.3+, cuobjdump and a native SM80+ device.
+A missing or old NVCC writes `unavailable.json` and exits nonzero before any
+of the eight builds. The original Lt-only runner remains independent.
+
+```bash
+python3 -B scripts/cuda_exact/mma.py catapro --cli "$CATAPRO_BIN" \
+  --input "$FASTA" --weights "$T5_WEIGHTS" --tune-dir "$CUDA_TUNE_DIR" \
+  --arch sm_90 --exclude-node "${EXCLUDED_NODE:?}" --out "$OUT/catapro-mma"
+python3 -B scripts/cuda_exact/mma.py squidly --cli "$SQUIDLY_BIN" \
+  --input "$FASTA" --weights "$ESM2_WEIGHTS" --tune-dir "$CUDA_TUNE_DIR" \
+  --arch sm_90 --exclude-node "${EXCLUDED_NODE:?}" --out "$OUT/squidly-mma"
+```
+
+For each ptxas level (O3 and O2), compare the original WMMA attention entry,
+a `cutlass_` prefix only, [the experimental CUDA pragma](https://docs.nvidia.com/cuda/archive/13.3.0/cuda-programming-guide/05-appendices/cpp-language-extensions.html#mma-throughput-pragma)
+only, and both together. The prefix tests a compiler heuristic. No CUTLASS
+implementation is linked. NVCC stays at O3. Inspect the retained PTX, native
+instruction hashes, resource dumps and ptxas logs before interpreting times.
+Each WMMA specialization must contain MMA and lower to HMMA. The checker
+rejects misplaced or missing directives and unrelated SASS changes within
+a level. The ptxas level applies to the whole module.
+
+Use a new private directory per run. It retains 16 fresh process outputs
+and full pre-trimming token and pooled bytes. Each level runs forward then
+backward with the Lt selector disabled. `comparison.json` compares every
+run to the first O3 control. Changes to device identity, batch byte counts,
+Lt configurations, raw FP32 bytes or output files reject the matrix. Timings
+are whole-encoder CUDA events with just two repeats per build. They do not
+establish an isolated kernel speedup. Run `--fixed-first` separately to
+diagnose natural Lt variability. It cannot qualify a result. Repeat with
+`--no-graphs` or `--precision bf16` in fresh directories as appropriate.

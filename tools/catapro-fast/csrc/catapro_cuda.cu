@@ -319,6 +319,9 @@ __global__ void k_varlen_mean_pool(
 /* WMMA Tensor-Core path for __half (sm_75+) and __nv_bfloat16 (sm_80+).
  * Block = 128 threads (4 warps), tile BR=32 queries x BC=32 keys, HEAD_DIM in {64, 128}.
  * Static shared memory <= 42 KB (fits all sm_75..sm_120 without dynamic smem carveout). */
+#if defined(FASTBIO_MMA_EXPERIMENT) && defined(FASTBIO_MMA_PRAGMA)
+#pragma nv_mma_throughput
+#endif
 template <typename T, int HEAD_DIM>
 __global__ void k_t5_flash_attn_wmma(
     const int *__restrict__ d_meta,         /* [1] = total_q_tiles */
@@ -1169,6 +1172,12 @@ CataproT5CudaEngine *catapro_t5_cuda_create(
         precision = CATAPRO_PREC_FP32;
     }
 
+#ifdef FASTBIO_MMA_EXPERIMENT
+    if (sm_num < 80 || (precision != CATAPRO_PREC_FP16 && precision != CATAPRO_PREC_BF16))
+        return nullptr;
+    std::fprintf(stderr, "fastbio_mma arm=%d precision=%s\n", FASTBIO_MMA_EXPERIMENT,
+                 precision == CATAPRO_PREC_FP16 ? "fp16" : "bf16");
+#endif
     if (max_tokens < 256) max_tokens = 256;
     if (max_tokens > 16384) max_tokens = 16384;
     if (const char *env_mt = getenv("CATAPRO_CUDA_MAX_TOKENS")) {
