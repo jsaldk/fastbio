@@ -3,6 +3,7 @@ from pathlib import Path
 import subprocess as sp
 import sys
 
+PRIMARY = 'window-seq'  # standalone ufasta-sizes, see ports/build.py
 BLOCK = 512 * 1024
 OUT = 192 * 1024
 READ = dict(BLOCK=BLOCK)

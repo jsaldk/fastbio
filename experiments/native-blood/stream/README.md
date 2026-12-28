@@ -1,5 +1,15 @@
 # Bounded-memory ufasta index
 
+## Preferred standalone build
+
+[Build and check ufasta-sizes](ports/README.md) with **window-seq**.
+This uses a reusable 512 KiB mapping, sequential file advice and 128 KiB
+output staging for `-i` and `-H -i` on stable regular files. The installed
+CLI and the historical comparison builds are unchanged. The same directory
+contains isolated SeqKit and Seqtk experiments.
+
+## Historical read control
+
 The [assembly trial](stream.S) links the exact decimal formatter from
 [#63](https://github.com/jsaldk/fastbio/tree/8c12c6693099531ad39d0b19b247ff2de7705fe5/experiments/x86_64).
 It replaces the whole-file mapping with a 256 KiB read buffer, a 128 KiB
