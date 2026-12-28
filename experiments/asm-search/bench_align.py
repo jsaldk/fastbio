@@ -63,7 +63,7 @@ def compare(kind, query, target, out, programs, n, k, correction, repeats):
         for i in range(repeats+1):
             # Reverse adjacent pairs. Rotate each new pair to balance
             # launch positions for both assembly builds over four rounds.
-            shift = 0 if i == 0 else ((i-1)//2) % len(order)
+            shift = 0 if i == 0 else (((i-1)//2) * (len(order)//2)) % len(order)
             sequence = order[shift:] + order[:shift]
             if i % 2 == 0:
                 sequence.reverse()
@@ -78,20 +78,28 @@ def compare(kind, query, target, out, programs, n, k, correction, repeats):
         data = out/f"{label}-0.tsv"
         with data.open("rb") as f:
             rows = sum(1 for _ in f)
-        same = bool(rows) and all(sp.run(["cmp","-s",out/"asm-0.tsv",out/f"{label}-{i}.tsv"]).returncode == 0
-                                  for i in range(repeats+1))
+        different = []
+        for i in range(repeats+1):
+            code = sp.run(["cmp","-s",out/"asm-0.tsv",out/f"{label}-{i}.tsv"]).returncode
+            if code == 1:
+                different.append(i)
+            elif code:
+                raise RuntimeError(f"cmp failed on {label} iteration {i}")
+        same = bool(rows) and not different
         ratios = [r[label]["seconds"]/r["asm"]["seconds"] for r in results[1:]]
         entry = dict(ordered_bytes_match=same, rows=rows,
                      stable=len({r["sha256"] for r in records})==1,
                      median_s=statistics.median(r["seconds"] for r in records[1:]),
                      peak_rss_kib=max(r["peak_rss_kib"] for r in records),
                      ratio=statistics.median(ratios), sha256=records[0]["sha256"])
-        if not same:
+        if different:
+            entry["different_iterations"] = different
+            data = out/f"{label}-{different[0]}.tsv"
             # Keep memory proportional to one output record per side.
             fields = FIELDS.split(",")
             diffs = dict.fromkeys(fields, 0)
             first = None
-            unmatched = 0
+            unmatched = malformed = 0
             with data.open("rb") as left, (out/"asm-0.tsv").open("rb") as right:
                 for idx, (x, y) in enumerate(zip_longest(left, right)):
                     if x == y:
@@ -103,9 +111,13 @@ def compare(kind, query, target, out, programs, n, k, correction, repeats):
                     if x is None or y is None:
                         unmatched += 1
                         continue
-                    for name, a, b in zip(fields, x.split(b"\t"), y.split(b"\t"), strict=True):
-                        diffs[name] += a != b
-            entry.update(first_different_record=first, unmatched_rows=unmatched,
+                    a, b = x.split(b"\t"), y.split(b"\t")
+                    if len(a) != len(fields) or len(b) != len(fields):
+                        malformed += 1
+                        continue
+                    for name, lhs, rhs in zip(fields, a, b):
+                        diffs[name] += lhs != rhs
+            entry.update(first_different_record=first, unmatched_rows=unmatched, malformed_rows=malformed,
                          field_differences_by_position=diffs)
         result["stats"][label] = entry
     result["exact"] = all(x["ordered_bytes_match"] for x in result["stats"].values())
@@ -134,8 +146,11 @@ if __name__ == "__main__":
         p.error("require three distinct binaries")
     if a.baseline:
         programs["baseline"] = a.baseline.resolve(strict=True)
-        if programs["baseline"].samefile(programs["asm"]):
-            p.error("baseline and candidate must be separate builds")
+        def build_id(exe):
+            siblings = ("pdb3di", "foldseek-align") if a.kind == "ss" else ()
+            return (sha(exe), *(sha(exe.with_name(name)) for name in siblings))
+        if build_id(programs["baseline"]) == build_id(programs["asm"]):
+            p.error("baseline and candidate must be distinct builds")
     r = compare(a.kind,a.query.resolve(),a.target.resolve(),a.output.resolve(),programs,
                 a.threads,a.top,a.correction,a.pairs)
     if a.baseline and not all(r["stats"][l]["ordered_bytes_match"] for l in ("asm","baseline")):

@@ -3,6 +3,9 @@
 .extern asm_sw_trace
 .extern asm_hit_stats
 .include "align_profile.inc"
+.ifndef DUAL
+.include "screen.inc"
+.endif
 
 # Result layout. First 88 bytes per entry are owned by asm_sw_trace.
 .equ HIT, 192
@@ -181,6 +184,13 @@ align_output:
     imul rsi, r14, 44
 .else
     imul rsi, r14, 22
+    cmp r14, 32
+    jb .Lprofile_size
+    lea rax, [r14+31]
+    and rax, -32
+    imul rax, rax, 21
+    add rsi, rax
+.Lprofile_size:
 .endif
     mov [r12+24], rsi
     call alloc
@@ -205,6 +215,15 @@ align_output:
     call gapped_aa_profile
 .endif
     mov [r12+16], rax
+.ifndef DUAL
+    cmp r14, 32
+    jb .Lbuilt
+    imul rdi, r14, 22
+    mov rsi, [r12]
+    add rdi, rsi
+    mov rdx, r14
+    call screen_profile
+.endif
 .Lbuilt:
     add r12, 32
     add r13, 16
@@ -411,6 +430,36 @@ align_worker:
     mov rax, [rsp+88]
     add rax, [rsp+96]
     mov [rsp+104], rax
+.ifndef DUAL
+    # The trace mapping always includes 8*(q+1) row bytes, enough for
+    # two padded q-byte vectors for q >= 32. Reuse it for score-only DP.
+    mov rsi, [rsp]
+    cmp rsi, 32
+    jb .Lneed_trace
+    imul rsi, rsi, 22
+    add rsi, [rsp+16]
+    mov rdi, rsp
+    call screen_peak
+    add eax, [rsp+64]
+    cmp eax, 255
+    jae .Lneed_trace
+    sub eax, [rsp+64]
+    jz .Ldrop
+    mov esi, eax
+    xor edi, edi
+    mov rdx, [rsp]
+    mov rcx, [rsp+8]
+    mov r8, [rip+db_residues]
+    lea r9, [rbp+EVTXT]
+    call asm_hit_stats
+    mov rdx, 0x8000000000000000
+    cmp rax, rdx
+    je failure
+    comisd xmm0, qword ptr [rip+eval_limit]
+    jp failure
+    ja .Ldrop
+.Lneed_trace:
+.endif
     mov rax, [rip+tdb+NAME_TABLE]
     mov r12, [rax+r13*8]
     mov r15, [rip+tdb+NAME_USED]

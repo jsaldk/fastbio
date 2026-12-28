@@ -72,11 +72,20 @@ class Trace(unittest.TestCase):
         if sp.check_output(["nm", "-u", obj]).strip():
             raise AssertionError("unexpected external reference")
         # Only the test loader uses a DSO. The production object has no imports.
-        sp.run(["ld", "-shared", "-z", "noexecstack", "-o", lib, obj], check=True)
+        screen = Path(tmp.name) / "screen.o"
+        sp.run(["as", "--64", "--fatal-warnings", "-o", screen,
+                Path(__file__).with_name("screen.inc")], check=True)
+        sp.run(["ld", "-shared", "-z", "noexecstack", "-o", lib, obj, screen], check=True)
         cls.lib = CDLL(str(lib))
         cls.call = cls.lib.asm_sw_trace
         cls.call.argtypes = [POINTER(c_uint64), POINTER(c_uint64)]
         cls.call.restype = c_int
+        cls.pack = cls.lib.screen_profile
+        cls.pack.argtypes = [c_uint64, c_uint64, c_uint64]
+        cls.pack.restype = None
+        cls.peak = cls.lib.screen_peak
+        cls.peak.argtypes = [POINTER(c_uint64), c_uint64]
+        cls.peak.restype = c_int
 
     def check(self, profile, target, q, t, second=None, t2=None, bias=10,
               opening=5, extension=1, fold=False, internal=False, no_cigar=False):
@@ -94,6 +103,17 @@ class Trace(unittest.TestCase):
                                0 if internal else addressof(space)+16, 0 if internal else size,
                                0 if no_cigar else addressof(cigar)+16, 0 if no_cigar else cap,
                                int(fold))
+        if n >= 32 and m and second is None:
+            stride = (n+31) & -32
+            packed = create_string_buffer(21*stride)
+            rows = create_string_buffer(b"\xa5" * (2*stride+32))
+            self.pack(addressof(packed), args[2], n)
+            saved = args[11]
+            args[11] = addressof(rows)+16
+            peak = self.peak(args, addressof(packed))
+            args[11] = saved
+            self.assertEqual(peak, min(expected[0],255-bias))
+            self.assertEqual(rows.raw[:16] + rows.raw[16+2*stride:32+2*stride], b"\xa5"*32)
         output = (c_uint64 * 11)(*[123]*11)
         self.assertEqual(self.call(args, output), 0)
         if no_cigar:
@@ -130,6 +150,21 @@ class Trace(unittest.TestCase):
             opening = rng.randrange(1, 10)
             self.check(p, t, qids, tids, p2, t2, bias, opening,
                        rng.randrange(1, opening+1), idx % 3 == 1, idx % 7 == 0, idx % 5 == 0)
+
+    def test_stripe_gaps(self):
+        for size in (32,33,63,64,65,191,385,511):
+            q = [0]*20 + [1]*(size-40 if size>40 else 1) + [2]*20
+            if size < 41:
+                q = [0]*12 + [1]*(size-24) + [2]*12
+            t = [0]*20 + [2]*20
+            for opening, extension in ((11,1),(3,3),(1,1)):
+                for value in (15, 23):
+                    p = [value if x == r else 0 for r in range(21) for x in q]
+                    self.check(p,t,q,t,bias=10,opening=opening,extension=extension)
+        # Multiple lane boundaries with a non-saturating carried gap.
+        q = [0]*12 + [1]*60 + [2]*12
+        self.check([19 if x == r else 0 for r in range(21) for x in q],
+                   [0]*12+[2]*12, q, [0]*12+[2]*12, bias=10, opening=11, extension=1)
 
     def test_bounds(self):
         data = (c_uint8 * 21)(*[2]*21)

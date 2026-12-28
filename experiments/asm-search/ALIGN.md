@@ -50,6 +50,15 @@ the window finishes. Larger pairs use a temporary mapping. Only passing
 rows keep a copy of the final CIGAR and ID. Output is flushed on filling
 the 64 KiB buffer and after the last row of each query.
 
+For MMseqs queries of at least 32 residues a striped AVX2 screen runs the
+same affine recurrence in 32 byte lanes using two rolling rows. It reuses
+the worker mapping and stores no path. Gap carries cross lane boundaries.
+If a byte might have saturated, run full traceback unconditionally. Otherwise
+skip traceback only for zero scores and scores rejected by the same E-value
+routine and cutoff. No threshold or ranking changes. The extra striped
+profile uses 21 times the query length rounded up to 32 bytes per row.
+The Foldseek dual alphabet path goes directly to full traceback.
+
 The AVX2 affine forward pass updates 16 columns at a time with a prefix
 maximum for horizontal gaps. A saturated 16-bit score retries with the
 32-bit scalar recurrence. MMseqs performs a reverse replay on accepted
