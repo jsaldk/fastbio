@@ -15,10 +15,14 @@ PLANS = ((1, 64, 16), (4, 128, 32), (16, 512, 32), (32, 1024, 64))
 TOOLS = {"aa": "mmseqs-ungapped", "ss": "foldseek-ungapped"}
 
 
-def assemble(kind, knob, plan, dst):
+def assemble(kind, knob, plan, dst, striped=False):
     size, refill, batch = PLANS[plan]
     opts = ["as", "--64", "--fatal-warnings", "-I", str(HERE)]
     flags = ["STREAM=1", f"WINDOW={size<<20}", f"READ_SIZE={refill<<10}", f"BATCH={batch}"]
+    if striped:
+        flags.extend(["MANY=1", f"SPLITS={(1, 1, 4, 8, 16)[knob]}"])
+        if knob:
+            flags.append("LONG_MANY=1")
     if kind == "ss":
         flags.append("THREE_DI=1")
     if (HERE / "fastscore.s").is_file():
@@ -30,9 +34,14 @@ def assemble(kind, knob, plan, dst):
     cmds = [
         [*opts, *(x for flag in flags for x in ("--defsym", flag)),
          HERE/"search.s", "-o", code],
-        [*opts, "--defsym", f"KNOB={knob}", source, "-o", score],
+        [*opts, "--defsym", f"KNOB={4 if striped else knob}", source, "-o", score],
         ["ld", "-static", "-z", "noexecstack", "-o", path, code, score],
     ]
+    if striped:
+        for unit in ["many", "longmany"]:
+            obj = dst/(unit+".o")
+            cmds.insert(-1, [*opts,HERE/(unit+".s"),"-o",obj])
+            cmds[-1].append(obj)
     with (dst/"build.log").open("xb") as log:
         for cmd in cmds:
             log.write((" ".join(map(str, cmd)) + "\n").encode())
@@ -121,6 +130,7 @@ def main():
     parser.add_argument("kind", choices=("aa", "ss"))
     for name in ("queries", "target", "holdout", "out"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--striped", action="store_true", help="test striped, long-query and task split alternatives")
     parser.add_argument("--threads", type=int, default=16)
     parser.add_argument("--bin", type=Path, default=HERE/"build")
     a = parser.parse_args()
@@ -139,10 +149,10 @@ def main():
     def fingerprints():
         return {str(p.resolve()):sha(p) for p in (ref, mapped, a.target, a.queries, a.holdout,
                 HERE/"search.s", HERE/"window.inc", HERE/"select.inc", HERE/"fastscore.s",
-                HERE/"matrices.inc", HERE/"tune20.py")}
+                HERE/"matrices.inc", HERE/"tune20.py", HERE/"many.s", HERE/"longmany.s")}
     before = fingerprints()
     (out/"manifest.json").write_text(json.dumps(dict(**info, files=before,
-        kind=a.kind, threads=a.threads, plans=PLANS), indent=2))
+        kind=a.kind, threads=a.threads, plans=PLANS, striped=a.striped), indent=2))
     def args(q, n):
         return [str(q.resolve()), str(a.target.resolve()), str(n), "300",
                 "15" if a.kind == "aa" else "30", "1"]
@@ -160,7 +170,7 @@ def main():
         dst.mkdir()
         result = dict(iteration=i, kernel=k, plan=b, valid=False)
         try:
-            exe = assemble(a.kind, k, b, dst)
+            exe = assemble(a.kind, k, b, dst, a.striped)
             digest = sha(exe)
             if digest in hashes:
                 raise RuntimeError("duplicate candidate binary")

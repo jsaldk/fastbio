@@ -243,12 +243,28 @@ read_window:
     jne .Lwindow_end
     vbroadcasti128 ymm4, xmmword ptr [rip+letters+65]
     vbroadcasti128 ymm5, xmmword ptr [rip+letters+81]
+.ifdef SHUFFLE_DB
+    lea rax, [rip+qdb]
+    cmp rbp, rax
+    je .Lquery_range
+.endif
 .Lnext_byte:
     cmp r12, r13
     jb .Lbyte_ready
     mov rdi, [rbp+FD]
     mov rsi, [rbp+BUF]
     mov edx, READ_SIZE
+.ifdef SHUFFLE_DB
+    lea rax, [rip+qdb]
+    cmp rbp, rax
+    jne .Lread_now
+    mov rcx, [rip+q_left]
+    test rcx, rcx
+    jz .Lix_finish
+    cmp rdx, rcx
+    cmova rdx, rcx
+.Lread_now:
+.endif
     xor eax, eax
     syscall
     cmp rax, -4
@@ -256,6 +272,13 @@ read_window:
     test rax, rax
     js failure
     jz .Lwindow_eof
+.ifdef SHUFFLE_DB
+    lea rcx, [rip+qdb]
+    cmp rbp, rcx
+    jne .Lread_raw
+    sub [rip+q_left], rax
+.Lread_raw:
+.endif
     mov r12, rsi
     lea r13, [rsi+rax]
 .Lbyte_ready:
@@ -350,6 +373,11 @@ read_window:
     jne failure
     test rbx, rbx
     jz .Lwindow_mark
+.ifdef SHUFFLE_DB
+    lea rax, [rip+qdb]
+    cmp rbp, rax
+    je .Lwindow_mark
+.endif
     call .Lmeasure
     cmp rbx, [rbp+NROWS]
     jae .Lwindow_pause
@@ -373,6 +401,11 @@ read_window:
     dec r12
     jmp .Lwindow_end
 .Lwindow_eof:
+.ifdef SHUFFLE_DB
+    lea rax, [rip+qdb]
+    cmp rbp, rax
+    je failure
+.endif
     mov qword ptr [rbp+DONE], 1
     cmp r8d, 2
     jae failure

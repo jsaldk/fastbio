@@ -157,6 +157,9 @@ score_window:
     # Enough target partitions to fill one host even for a single query.
     mov rcx, [rip+batch_len]
     mov rax, [rip+nthreads]
+.ifdef SPLITS
+    imul rax, rax, SPLITS
+.endif
     lea rax, [rax+rcx-1]
     xor edx, edx
     div rcx
@@ -598,8 +601,10 @@ worker:
     call profile
     mov ebx, eax
 .ifdef MANY
+.ifndef LONG_MANY
     cmp r13, 384
     ja .Ltarget
+.endif
     mov rcx, r14
     shl rcx, 4
     add rcx, [rip+tdb+DB_ROWS]
@@ -609,7 +614,11 @@ worker:
     mov rdi, r12
     mov rsi, r13
     mov edx, ebx
+.ifdef LONG_MANY
+    call fs_asm_long_many
+.else
     call fs_asm_many
+.endif
     test eax, eax
     jnz failure
 .ifdef THREE_DI

@@ -63,7 +63,13 @@ save_id_byte:
     pop rax
     ret
 
+.ifdef SHUFFLE_DB
+.include "query_order.inc"
+.endif
 align_setup:
+.ifdef SHUFFLE_DB
+    call index_queries
+.endif
     cmp qword ptr [rip+self_mode], 0
     jne syntax
 .ifdef DUAL
@@ -490,6 +496,11 @@ report_query:
     mov rax, [rip+qdb+NAME_TABLE]
     mov r12, [rax+r12*8]
     add r12, [rip+qdb+NAME_BASE]
+.ifdef SHUFFLE_DB
+    mov rsi, r12
+    call parse_tag
+    mov r12, rsi
+.endif
     xor r13d, r13d
     lea rdi, [rip+outbuf]
 .Lreport_row:
@@ -505,6 +516,9 @@ report_query:
     add rsi, r14
     lea rsi, [rsi*2+1]
     add rsi, [rbp+STORAGE]
+.ifdef SHUFFLE_DB
+    call parse_tag
+.endif
     call print_text
     lea rax, [rip+outbuf+65280]
     cmp rdi, rax

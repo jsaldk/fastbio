@@ -24,10 +24,10 @@ def inputs(root):
     letters = "ACDEFGHIKLMNPQRSTVWY"
     records = ["".join(rng.choices(letters, k=n)) for n in (33, 75, 120, 157, 256, 321, 515)]
     def emit(file, seqs):
-        file.write_text("".join(f">{file.stem}{i} test\r\n" + "\r\n".join(
+        file.write_text("".join(f">sp|{file.stem}{i}|SYNTHETIC test\r\n" + "\r\n".join(
             seq[j:j+61] for j in range(0, len(seq), 61)) + "\r\n" for i, seq in enumerate(seqs)))
         return file
-    q = emit(root/"q.fa", records)
+    q = emit(root/"q.fa", records + records[:1]*27)
     t = emit(root/"t.fa", [variant for s in records[::-1]
              for variant in (s, s[:14] + "FWVRC" + s[14:], s[3:-3], s[:16] + s[21:], s)])
     u, v = root/"query.pdb", root/"target.pdb"
