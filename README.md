@@ -3,7 +3,11 @@
 > **All credit belongs to the original authors 🙏**
 > `fastbio` is provided purely for **convenience and runtime speed**. Every algorithm, model architecture, trained checkpoint, database, and scientific breakthrough accelerated here was created by the amazing original authors and research groups credited below — **thank you** for building and sharing these open-science tools with the community! Please cite the original papers and follow each upstream project's license whenever you use these tools.
 
-**AI-accelerated native Rust, C, and CUDA rewrites of widely used bioinformatics and protein ML tools** — inspired by [**colabfold-cuda**](https://github.com/sokrypton/colabfold-cuda) by [Sergey Ovchinnikov](https://github.com/sokrypton), which sparked this effort by showing how far standalone, zero-bloat native ports can push scientific bioinformatics software.
+**AI-accelerated native CPU and GPU implementations of widely used bioinformatics and protein ML tools** — inspired by [**colabfold-cuda**](https://github.com/sokrypton/colabfold-cuda) by [Sergey Ovchinnikov](https://github.com/sokrypton), which sparked this effort by showing how far standalone, zero-bloat native ports can push scientific bioinformatics software.
+
+We focus new performance work on **handwritten x86-64 assembly for CPUs** and **CUDA for NVIDIA GPUs**. The published tools also use Rust, C and Python.
+
+The [standalone MMseqs2 and Foldseek experiments](experiments/asm-search/ALIGN.md) run mode 1 search entirely in assembly, from protein FASTA or single-model PDB input to ranked alignments. They use buffered reads and process complete records in windows. These opt-in commands support a subset of upstream options and can produce different results from upstream. The benchmarks below cover the published commands.
 
 ## Speedups
 

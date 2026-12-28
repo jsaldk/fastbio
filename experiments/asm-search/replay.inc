@@ -130,14 +130,58 @@ replay_start:
     jmp .Lreplayed
 .Lnormal_start:
 .endif
+    # The reference starts with a half-width of |spanQ-spanT|+1
+    # and doubles until the optimal score is reached.
+    mov rax,[rsp+128+16]
+    sub rax,[rsp+128+32]
+    mov rdx,rax
+    neg rdx
+    cmovns rax,rdx
+    inc rax
+    mov [rsp+216],rax
     lea rax,[r14+1]
     cmp rax,[rbp+8]
     jne .Lcrop
     lea rax,[r15+1]
     cmp rax,[rbp+24]
-    je .Lreplayed
+    jne .Lcrop
+    # If our full path lies in the initial band it is also the
+    # tie-preferred optimum there. Only gaps change diagonal offset.
+    mov rax,[rsp+216]
+    inc rax
+    cmp [rbp+80],rax
+    jbe .Lreplayed
+    mov rsi,[r12+104]
+    xor r8d,r8d
+.Lrun_length:
+    xor edx,edx
+.Lrun_digits:
+    movzx eax,byte ptr [rsi]
+    inc rsi
+    test al,al
+    jz .Lreplayed
+    sub eax,48
+    cmp eax,9
+    ja .Lrun_op
+    imul rdx,rdx,10
+    add rdx,rax
+    jmp .Lrun_digits
+.Lrun_op:
+    cmp eax,'M'-48
+    je .Lrun_length
+    cmp eax,'I'-48
+    je .Lrun_insert
+    neg rdx
+.Lrun_insert:
+    add r8,rdx
+    mov rax,r8
+    neg rax
+    cmovs rax,r8
+    cmp rax,[rsp+216]
+    jbe .Lrun_length
 .Lcrop:
-    # Only ambiguous starts require a forward replay on a cropped pair.
+    # An ambiguous start or a path leaving the reference band needs
+    # a forward replay. Use the original corrected profile columns.
     mov rax,[rsp+128+16]
     mov [rsp],rax
     mov rax,[rsp+128+32]
@@ -162,13 +206,37 @@ replay_start:
     add r8,[r12]
     dec edx
     jnz .Lcrop_row
+.Lretry_band:
+    mov rdx,[rsp+216]
+    cmp rdx,[rsp]
+    jb .Luse_band
+    cmp rdx,[rsp+8]
+    jb .Luse_band
+    xor edx,edx
+    mov [rsp+216],rdx
+.Luse_band:
     mov rdi,rsp
     mov rsi,rbp
-    call asm_sw_trace
+    call asm_sw_trace_band
     test eax,eax
     jnz failure
     mov rax,[rsp+128]
     cmp rax,[rbp]
+    je .Lscore_recovered
+    jb failure
+    shl qword ptr [rsp+216],1
+    jz failure
+    jmp .Lretry_band
+.Lscore_recovered:
+    cmp qword ptr [rbp+8],1
+    jne failure
+    cmp qword ptr [rbp+24],1
+    jne failure
+    mov rax,[rsp]
+    cmp [rbp+16],rax
+    jne failure
+    mov rax,[rsp+8]
+    cmp [rbp+32],rax
     jne failure
     add [rbp+8],r14
     add [rbp+16],r14

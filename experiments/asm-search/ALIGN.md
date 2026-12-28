@@ -62,7 +62,10 @@ The Foldseek dual alphabet path goes directly to full traceback.
 The AVX2 affine forward pass updates 16 columns at a time with a prefix
 maximum for horizontal gaps. A saturated 16-bit score retries with the
 32-bit scalar recurrence. MMseqs performs a reverse replay on accepted
-hits to select the start and recomputes a cropped path for ambiguous starts.
+hits to select the start. If the start changes or the chosen path leaves
+the initial FastBio traceback band, replay the cropped path with half-width
+`abs(query_span-target_span)+1`. Double the width until the original optimum
+is recovered. This resolves ties without changing the raw score or endpoints.
 Traceback, selection and output use a fixed tie
 order across threads. MMseqs identity counts reproduce the text database
 round trip. See [TRACE.md](TRACE.md) and [STATS.md](STATS.md). Printed
