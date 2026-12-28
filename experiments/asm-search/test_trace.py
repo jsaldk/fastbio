@@ -11,7 +11,7 @@ import unittest
 
 
 def reference(profile, target, query_ids, target_ids, second, target2, bias,
-              opening, extension, fold):
+              opening, extension, fold, band=0):
     n, m = len(query_ids), len(target)
     h, ins, dele = ([[0] * (n + 1) for _ in range(m + 1)] for _ in range(3))
     best = iend = jend = 0
@@ -24,6 +24,8 @@ def reference(profile, target, query_ids, target_ids, second, target2, bias,
 
     for j in range(1, m + 1):
         for i in range(1, n + 1):
+            if band and abs(i-j) > band:
+                continue
             ins[j][i] = max(h[j][i-1]-opening, ins[j][i-1]-extension)
             dele[j][i] = max(h[j-1][i]-opening, dele[j-1][i]-extension)
             v = max(0, ins[j][i], dele[j][i], h[j-1][i-1] + score(i,j))
@@ -80,6 +82,9 @@ class Trace(unittest.TestCase):
         cls.call = cls.lib.asm_sw_trace
         cls.call.argtypes = [POINTER(c_uint64), POINTER(c_uint64)]
         cls.call.restype = c_int
+        cls.banded = cls.lib.asm_sw_trace_band
+        cls.banded.argtypes = [*cls.call.argtypes, c_uint64]
+        cls.banded.restype = c_int
         cls.pack = cls.lib.screen_profile
         cls.pack.argtypes = [c_uint64, c_uint64, c_uint64]
         cls.pack.restype = None
@@ -88,9 +93,9 @@ class Trace(unittest.TestCase):
         cls.peak.restype = c_int
 
     def check(self, profile, target, q, t, second=None, t2=None, bias=10,
-              opening=5, extension=1, fold=False, internal=False, no_cigar=False):
+              opening=5, extension=1, fold=False, internal=False, no_cigar=False, band=0):
         expected, text = reference(profile, target, q, t, second, t2, bias,
-                                   opening, extension, fold)
+                                   opening, extension, fold, band)
         n, m = len(q), len(t)
         size = 8*(n+1) + n*m + n+m
         space = create_string_buffer(b"\xa5" * (size + 32))
@@ -103,7 +108,7 @@ class Trace(unittest.TestCase):
                                0 if internal else addressof(space)+16, 0 if internal else size,
                                0 if no_cigar else addressof(cigar)+16, 0 if no_cigar else cap,
                                int(fold))
-        if n >= 32 and m and second is None:
+        if n >= 32 and m and second is None and not band:
             stride = (n+31) & -32
             packed = create_string_buffer(21*stride)
             rows = create_string_buffer(b"\xa5" * (2*stride+32))
@@ -115,7 +120,8 @@ class Trace(unittest.TestCase):
             self.assertEqual(peak, min(expected[0],255-bias))
             self.assertEqual(rows.raw[:16] + rows.raw[16+2*stride:32+2*stride], b"\xa5"*32)
         output = (c_uint64 * 11)(*[123]*11)
-        self.assertEqual(self.call(args, output), 0)
+        status = self.banded(args, output, band) if band else self.call(args, output)
+        self.assertEqual(status, 0)
         if no_cigar:
             expected[9] = 0
         else:
@@ -165,6 +171,24 @@ class Trace(unittest.TestCase):
         q = [0]*12 + [1]*60 + [2]*12
         self.check([19 if x == r else 0 for r in range(21) for x in q],
                    [0]*12+[2]*12, q, [0]*12+[2]*12, bias=10, opening=11, extension=1)
+
+    def test_band(self):
+        rng = random.Random(20261228)
+        for i in range(240):
+            n = rng.randint(2, 100)
+            m = max(1,n+rng.randint(-6,6))
+            width = max(1,abs(n-m)) + i%5
+            q = rng.choices(range(5), k=n)
+            t = rng.choices(range(5), k=m)
+            p = [16 if x == r else 6 for r in range(21) for x in q]
+            self.check(p,t,q,t,opening=3+i%9,extension=1,band=width)
+        # A narrow band excludes a run of insertions and deletions.
+        q = [0]*8 + [1]*6 + [2]*10 + [3]*8
+        t = [0]*8 + [2]*10 + [4]*6 + [3]*8
+        p = [17 if x == r else 3 for r in range(21) for x in q]
+        narrow = self.check(p,t,q,t,opening=11,band=1)
+        wide = self.check(p,t,q,t,opening=11,band=8)
+        self.assertNotEqual(narrow,wide)
 
     def test_bounds(self):
         data = (c_uint8 * 21)(*[2]*21)

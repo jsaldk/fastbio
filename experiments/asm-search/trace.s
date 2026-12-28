@@ -9,11 +9,26 @@
 # Bits 2 and 3 say to stay in the I or D state on the next traceback step.
 # Even if H came from the diagonal, the gap flags are needed for a traceback
 # that arrives here in a gap state. Extension wins a tie with opening.
-.macro SW_ROW dual, fold
+.macro SW_ROW dual, fold, band=0
     xor ebx, ebx
     xor edx, edx
     xor r8d, r8d
     xor r9d, r9d
+.if \band
+    # Active query columns [max(0,t-w), min(q,t+w+1)). The
+    # leftmost diagonal is in the preceding row. The right edge
+    # advances by one into the initially cleared H and D vectors.
+    mov rbx, rbp
+    sub rbx, [rsp+64]
+    cmovb rbx, rdx
+    add r15, rbx
+    mov edx, [r14+rbx*8]
+    mov rax, [rsp+64]
+    lea rax, [rax+rbp+1]
+    cmp rax, r12
+    cmova rax, r12
+    mov [rsp+48], rax
+.endif
 .p2align 4
 .Lcell\@:
     # I(q,t) = max(H(q-1,t) - open, I(q-1,t) - extend)
@@ -85,8 +100,15 @@
     mov edx, DWORD PTR [r14+rbx*8+8]
     mov DWORD PTR [r14+rbx*8+8], r8d
     inc rbx
+.if \band
+    cmp rbx, [rsp+48]
+    jb .Lcell\@
+    sub r15, rbx
+    add r15, r12
+.else
     cmp rbx, r12
     jb .Lcell\@
+.endif
     jmp .Lrow_done
 .endm
 
@@ -94,6 +116,12 @@
 .type asm_sw_trace, @function
 .p2align 5
 asm_sw_trace:
+    xor edx, edx
+# Private replay entry. A positive width in RDX restricts single
+# alphabet MMseqs traceback to the main diagonal +/- that width.
+.globl asm_sw_trace_band
+.type asm_sw_trace_band, @function
+asm_sw_trace_band:
     test rdi, rdi
     jz .Lbadarg
     test rsi, rsi
@@ -105,6 +133,7 @@ asm_sw_trace:
     push r14
     push r15
     sub rsp, 72
+    mov [rsp+64], rdx
     # Locals: size, direction base, end of op buffer, two argument pointers,
     # secondary profile row and a decimal scratch area.
     mov [rsp+24], rdi
@@ -131,6 +160,23 @@ asm_sw_trace:
     jb .Linvalid
     cmp QWORD PTR [rdi+80], 0
     je .Linvalid
+    mov rcx, [rsp+64]
+    test rcx, rcx
+    jz .Lband_ok
+    cmp rcx, 0x7fffffff
+    ja .Linvalid
+    cmp QWORD PTR [rdi+48], 0
+    jne .Linvalid
+    cmp QWORD PTR [rdi+120], 0
+    jne .Linvalid
+    mov rax, r12
+    sub rax, r13
+    mov rdx, rax
+    neg rdx
+    cmovns rax, rdx
+    cmp rcx, rax
+    jb .Linvalid
+.Lband_ok:
     mov r9, [rdi+104]
     test r9, r9
     jnz .Lcheck_cigar
@@ -206,6 +252,8 @@ asm_sw_trace:
     mov [rsp+16], rax
     xor ebp, ebp
 .ifdef VECTOR_TRACE
+    cmp QWORD PTR [rsp+64], 0
+    jne .Lrow
     cmp r12, 32
     jb .Lrow
     cmp QWORD PTR [rdi+72], 4095
@@ -233,7 +281,11 @@ asm_sw_trace:
 .Lsingle_row:
     cmp QWORD PTR [rdi+120], 0
     jne .Lfold_row
+    cmp QWORD PTR [rsp+64], 0
+    jne .Lband_row
     SW_ROW 0, 0
+.Lband_row:
+    SW_ROW 0, 0, 1
 .Lfold_row:
     SW_ROW 0, 1
 .Lrow_done:
@@ -401,6 +453,7 @@ asm_sw_trace:
 .Lbadarg:
     mov eax, -22
     ret
+.size asm_sw_trace_band, .-asm_sw_trace_band
 .size asm_sw_trace, .-asm_sw_trace
 .purgem SW_ROW
 .section .note.GNU-stack,"",@progbits
