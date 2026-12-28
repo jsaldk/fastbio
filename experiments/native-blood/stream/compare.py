@@ -44,6 +44,14 @@ def oracle(raw, header):
 
 
 def boundaries():
+    # Finish a partial, full or overflowing batch after crossing a read.
+    row = b'>id\n' + b'A'*260 + b'\n'
+    for n in (1023, 1024, 1025):
+        yield row*(n-1) + b'>last'
+    for k in (63, 64, 65, 127, 128, 129, 255, 256, 257):
+        yield b'>a\n' + b'A'*(k-1) + b'\n>b\nX'
+        yield b'>a\n' + b'A'*k + b'>inline\n\n>b\n'
+        yield b'>a\n' + (b'B'*59 + b'\n')*k + b'>c'
     for delta in (-2, -1, 0, 1, 2):
         k = BLOCK + delta
         yield b'>a\n' + b'A'*(k-4) + b'\n>b\n>c\n'

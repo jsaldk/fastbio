@@ -5,9 +5,54 @@ import unittest
 
 import compare
 import qualify
+import cache_state
+import swiss
+from unittest.mock import patch
 
 
 class HarnessTests(unittest.TestCase):
+    def test_views(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp)/'release.fa'
+            dst = Path(tmp)/'views'
+            big = b'>sp|long|1\r\n' + b'A'*500 + b'\r\n' + b'K'*500
+            src.write_bytes(b'>sp|small|1\n' + b'X'*999 + b'\n' + big)
+            meta = swiss.derive(src, dst)
+            self.assertEqual((meta['records'], meta['long_records']), (2, 1))
+            self.assertEqual(meta['input_sha256'], qualify.sha(src))
+            self.assertEqual((dst/'long.fa').read_bytes(), big)
+            lines = (dst/'wrapped.fa').read_bytes().splitlines()
+            self.assertEqual(max(map(len, lines)), 60)
+            self.assertEqual(b''.join(x for x in lines if not x.startswith(b'>')),
+                             b'X'*999 + b'A'*500 + b'K'*500)
+
+    def test_cache_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)/'probe'
+            p.write_bytes(b'x'*8192)
+            with patch.object(cache_state, 'resident', return_value=(1, 2)), \
+                    patch.object(cache_state.os, 'posix_fadvise'), \
+                    patch.object(cache_state.time, 'sleep'):
+                for mode in ('warm', 'cold'):
+                    with self.assertRaises(RuntimeError):
+                        cache_state.condition(p, mode)
+            self.assertEqual(cache_state.condition(p, 'warm'), (2, 2))
+
+    def test_sweep_ratios(self):
+        names = ['asm', 'stream-asm', 'window', 'long128', *qualify.ARMS]
+        rows = [{key: [10, 4] for key in names} for _ in range(3)]
+        for row, control, test in zip(rows, (9, 2, 10), (3, 8, 2)):
+            row['read512'][0] = control
+            row['read512-seq'][0] = test
+        result = qualify.summary(rows, 1048576)
+        self.assertEqual(result['read512-seq']['speed_vs_control'], 3)
+        self.assertEqual(result['read512-seq']['wins_vs_control'], 2)
+        for key, (control, flags) in qualify.ARMS.items():
+            self.assertEqual(result[key]['control'], control)
+            self.assertEqual(result[key]['defines'], flags)
+            self.assertNotEqual(control, key)
+            self.assertIn(control, names)
+
     def test_orders(self):
         for header in (True, False):
             programs = compare.commands(Path('.'), header)

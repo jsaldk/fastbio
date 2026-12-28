@@ -8,6 +8,10 @@ from pathlib import Path
 import platform
 import re
 import resource
+import shutil
+
+from cache_state import condition
+from stream_arms import ARMS
 from statistics import median
 import subprocess as sp
 import tempfile
@@ -121,6 +125,12 @@ def summary(rows, size):
                           median_peak_KiB=median(peak), max_peak_KiB=max(peak),
                           speed_vs_63=median(r['asm'][0]/r[key][0] for r in rows),
                           speedup=median(ratios), candidate_wins=sum(x > 1 for x in ratios))
+        if key in ARMS:
+            baseline, defines = ARMS[key]
+            pairs = [r[baseline][0]/r[key][0] for r in rows]
+            stats[key].update(control=baseline, defines=defines,
+                              speed_vs_control=median(pairs),
+                              wins_vs_control=sum(x > 1 for x in pairs))
     return stats
 
 
@@ -133,6 +143,13 @@ def cell(args, path, tag, header, root):
         cmds = {k: cmds[k] for k in ('asm', CANDIDATE)}
     if args.window:
         cmds['window'] = [bins/'window', *flags]
+    if args.long128:
+        cmds['long128'] = [bins/'long128', *flags]
+        if args.all:
+            cmds['stream73'] = [bins/'stream73', '-Hi' if header else '-i']
+    if args.stream_sweep:
+        for key in ARMS:
+            cmds[key] = [bins/key, *flags]
     reference, out = root/'stock.out', root/'actual.out'
     run([bins/'stock', 'sizes', *flags], path, reference)
     if not args.file:
@@ -146,9 +163,17 @@ def cell(args, path, tag, header, root):
         run(cmd, path, out)
         verify(out, reference)
     rows = []
+    checks = []
+
+    def prepare(key):
+        if args.cache:
+            present, pages = condition(path, args.cache)
+            checks.append([key, present, pages])
+
     for order in orders(cmds, args.cycles, tag+str(header)):
         row = {}
         for key in order:
+            prepare(key)
             row[key] = run(cmds[key], path, out, bins/'measure')
             verify(out, reference)
         rows.append(row)
@@ -159,7 +184,10 @@ def cell(args, path, tag, header, root):
         os.sched_setaffinity(0, {args.observer})
         try:
             for key, cmd in cmds.items():
-                probes[key] = [sample_rss(cmd, path, out, reference, args.cpu) for _ in range(3)]
+                probes[key] = []
+                for _ in range(3):
+                    prepare(key)
+                    probes[key].append(sample_rss(cmd, path, out, reference, args.cpu))
         finally:
             os.sched_setaffinity(0, {args.cpu})
     for key, metric in stats.items():
@@ -167,11 +195,15 @@ def cell(args, path, tag, header, root):
         for sample in probes.get(key, []):
             seen.extend([sample['smaps_peak_KiB'] or 0, sample['VmHWM_KiB'] or 0])
         metric['observed_peak_KiB'] = max(seen) or None
+        if args.window:
+            metric['speed_vs_window'] = median(r['window'][0]/r[key][0] for r in rows)
+        metric['wins_vs_63'] = sum(r[key][0] < r['asm'][0] for r in rows)
     for key in args.candidates:
         print(tag, '-Hi' if header else '-i', len(rows), 'rounds', key,
               round(stats[key]['speed_vs_63'], 3), 'x #63, max KiB',
               stats[key]['observed_peak_KiB'], flush=True)
-    return dict(case=tag, header=header, input_bytes=size, output_bytes=reference.stat().st_size,
+    return dict(case=tag, header=header, cache=args.cache, cache_checks=checks,
+                input_bytes=size, output_bytes=reference.stat().st_size,
                 output_sha256=sha(reference), capped_parity=True, summary=stats,
                 trials_ns_peak_KiB=rows, memory_probes=probes)
 
@@ -184,11 +216,25 @@ def main():
     parser.add_argument('--cycles', type=int, default=3)
     parser.add_argument('--all', action='store_true', help='include Rust and native Blood in timings')
     parser.add_argument('--startup', action='store_true', help='only empty and single-record inputs')
+    parser.add_argument('--stream-sweep', action='store_true',
+                        help='compare read sizes, readahead, output, header carry and LF tally')
+    parser.add_argument('--long128', action='store_true', help='add long-record window and retain #73')
+    parser.add_argument('--cache', choices=['cold', 'warm'], help='verify private input residency')
     parser.add_argument('--window', action='store_true', help='also time the 512 KiB mapping')
     parser.add_argument('--sample-rss', action='store_true', help='three extra untimed /proc runs')
     parser.add_argument('--cpu', type=int, default=min(os.sched_getaffinity(0)))
     args = parser.parse_args()
     args.candidates = [CANDIDATE] + (['window'] if args.window else [])
+    if args.long128:
+        if not args.window:
+            parser.error('--long128 requires --window')
+        args.candidates.append('long128')
+    if args.stream_sweep:
+        if not args.long128:
+            parser.error('--stream-sweep requires --window --long128')
+        args.candidates.extend(ARMS)
+    if args.cache and not args.file:
+        parser.error('--cache requires --file')
     args.observer = min(os.sched_getaffinity(0)-{args.cpu}, default=args.cpu)
     if args.startup and args.file:
         parser.error('choose startup or real files')
@@ -203,6 +249,8 @@ def main():
     keys = ['stock', 'asm', *args.candidates, 'split37', 'measure']
     if args.all:
         keys.extend(['packed', 'stream', 'bounded', 'sizes'])
+        if args.long128:
+            keys.append('stream73')
     hashes = {k: sha(args.bin/k) for k in keys}
     if len(set(hashes.values())) != len(keys):
         raise ValueError('expected distinct binaries')
@@ -229,17 +277,30 @@ def main():
             else:
                 tag, path = item, root/'sizes.fa'
                 workload(path, tag)
-            before = sha(path)
+            original = path
+            before = sha(original)
+            if args.cache:
+                # Never evict a shared dataset. Write a new inode on local storage.
+                path = root/'private.fa'
+                with original.open('rb') as src, path.open('wb') as dst:
+                    shutil.copyfileobj(src, dst, 1048576)
+                    dst.flush()
+                    os.fsync(dst.fileno())
+                if sha(path) != before:
+                    raise RuntimeError('private copy mismatch')
             for header in (False, True):
                 result = cell(args, path, tag, header, root)
                 result['input_sha256'] = before
                 report['results'].append(result)
-            if sha(path) != before:
+            if sha(path) != before or (args.cache and sha(original) != before):
                 raise RuntimeError('input changed')
     with args.output.open('x') as out:
         json.dump(report, out, indent=1, allow_nan=False)
         out.write('\n')
-    if any((c['summary'][k]['observed_peak_KiB'] or 0) * 1024 > 1000000
+    if args.cache and any(not c['summary'][k]['observed_peak_KiB']
+                          for c in report['results'] for k in args.candidates):
+        raise SystemExit('peak RSS not observed')
+    if any((c['summary'][k]['observed_peak_KiB'] or 0) * 1024 >= 1000000
            for c in report['results'] for k in args.candidates):
         raise SystemExit('peak RSS exceeded 1 MB')
 
