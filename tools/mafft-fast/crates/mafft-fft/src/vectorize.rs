@@ -150,6 +150,35 @@ pub fn soukan_c_compat(
     soukan
 }
 
+/// Single-channel in-place `soukan` (`Falign.c:1200-1248`), avoiding channel
+/// cloning and running only 3 FFTs (`fb`, `fa`, `ifft`) instead of 5.
+/// Used for both protein `seq_vec_5` `(polarity, volume)` complex signals and
+/// 1-channel DNA (`a`) signals.
+pub fn soukan_c_compat_single(fa: &mut [Complex64], fb: &mut [Complex64]) -> Vec<f64> {
+    let n = fa.len();
+    debug_assert_eq!(n, fb.len());
+    if n == 0 {
+        return Vec::new();
+    }
+    use crate::fft_c_compat::fft_inplace;
+    fft_inplace(fb, false);
+    fft_inplace(fa, false);
+    for l in 0..n {
+        fa[l] = calc_naiseki(fa[l], fb[l]);
+    }
+    fft_inplace(fa, true);
+
+    let nlen2 = n / 2;
+    let mut soukan = vec![0.0f64; n];
+    for m in 0..=nlen2.min(n - 1) {
+        soukan[m] = fa[nlen2 - m].re;
+    }
+    for m in (nlen2 + 1)..n {
+        soukan[m] = fa[n + nlen2 - m].re;
+    }
+    soukan
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

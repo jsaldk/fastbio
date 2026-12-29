@@ -425,6 +425,54 @@ fn finalize_dist(score: i64, ssi: f64, ssj: f64) -> f64 {
     d
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn stream_colpath_row_avx2(
+    row_ptr: *mut f64,
+    row_len: usize,
+    i: usize,
+    ssi: f64,
+    penal: i32,
+    acc: &mut [i32],
+    ne_buf: &[i32],
+    self_scores: &[f64],
+) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let mut off = 0usize;
+        while off < row_len && ((row_ptr.add(off) as usize) & 31) != 0 {
+            let j = i + 1 + off;
+            let total = (*acc.get_unchecked(j) as i64)
+                + (penal as i64) * (*ne_buf.get_unchecked(j) as i64);
+            *acc.get_unchecked_mut(j) = 0;
+            *row_ptr.add(off) = finalize_dist(total, ssi, *self_scores.get_unchecked(j));
+            off += 1;
+        }
+        let mut tmp = [0.0f64; 4];
+        while off + 4 <= row_len {
+            for k in 0..4 {
+                let j = i + 1 + off + k;
+                let total = (*acc.get_unchecked(j) as i64)
+                    + (penal as i64) * (*ne_buf.get_unchecked(j) as i64);
+                *acc.get_unchecked_mut(j) = 0;
+                tmp[k] = finalize_dist(total, ssi, *self_scores.get_unchecked(j));
+            }
+            let v = _mm256_loadu_pd(tmp.as_ptr());
+            _mm256_stream_pd(row_ptr.add(off), v);
+            off += 4;
+        }
+        while off < row_len {
+            let j = i + 1 + off;
+            let total = (*acc.get_unchecked(j) as i64)
+                + (penal as i64) * (*ne_buf.get_unchecked(j) as i64);
+            *acc.get_unchecked_mut(j) = 0;
+            *row_ptr.add(off) = finalize_dist(total, ssi, *self_scores.get_unchecked(j));
+            off += 1;
+        }
+    }
+}
+
 #[inline(always)]
 fn runword(a: u64, b: u64, ca: &mut u64, cb: &mut u64) -> u64 {
     let (ta, o1) = a.overflowing_add(a & !b);
@@ -1311,34 +1359,51 @@ fn run_generic_or_col_path(
                     }
 
                     let ssi = self_scores[i];
-                    let row_out = unsafe {
-                        std::slice::from_raw_parts_mut(base_ptr.add(offsets[i]), nseq - i - 1)
-                    };
+                    let row_ptr = unsafe { base_ptr.add(offsets[i]) };
+                    let row_len = nseq - i - 1;
                     let ai_slice = ract.as_deref().map(|ra| &ra[i * nmw..(i + 1) * nmw]);
-                    for (off, slot) in row_out.iter_mut().enumerate() {
-                        let j = i + 1 + off;
-                        let res_sum = acc[j] as i64;
-                        acc[j] = 0;
-                        let ne_val = if g4.is_some() {
-                            ne_buf[j] as i64
-                        } else {
-                            let mj = &masks[j * 2 * w_words..(j + 1) * 2 * w_words];
-                            let act = ai_slice.and_then(|ai| {
-                                ract.as_deref().map(|ra| (ai, &ra[j * nmw..(j + 1) * nmw]))
-                            });
-                            if kern >= 1 {
-                                #[cfg(target_arch = "x86_64")]
-                                unsafe { gapruns_popcnt(&mi[..w_words], &mj[..w_words], w_words, act) }
-                                #[cfg(not(target_arch = "x86_64"))]
-                                { gapruns_scalar_body(&mi[..w_words], &mj[..w_words], w_words, act) }
+                    #[cfg(target_arch = "x86_64")]
+                    let use_nt = kern >= 2 && nseq >= 4096 && g4.is_some();
+                    #[cfg(not(target_arch = "x86_64"))]
+                    let use_nt = false;
+                    if use_nt {
+                        #[cfg(target_arch = "x86_64")]
+                        unsafe {
+                            stream_colpath_row_avx2(
+                                row_ptr, row_len, i, ssi, penal, &mut acc, &ne_buf, &self_scores,
+                            );
+                        }
+                    } else {
+                        let row_out = unsafe { std::slice::from_raw_parts_mut(row_ptr, row_len) };
+                        for (off, slot) in row_out.iter_mut().enumerate() {
+                            let j = i + 1 + off;
+                            let res_sum = acc[j] as i64;
+                            acc[j] = 0;
+                            let ne_val = if g4.is_some() {
+                                ne_buf[j] as i64
                             } else {
-                                gapruns_scalar_body(&mi[..w_words], &mj[..w_words], w_words, act)
-                            }
-                        };
-                        let total = res_sum + (penal as i64) * ne_val;
-                        *slot = finalize_dist(total, ssi, self_scores[j]);
+                                let mj = &masks[j * 2 * w_words..(j + 1) * 2 * w_words];
+                                let act = ai_slice.and_then(|ai| {
+                                    ract.as_deref().map(|ra| (ai, &ra[j * nmw..(j + 1) * nmw]))
+                                });
+                                if kern >= 1 {
+                                    #[cfg(target_arch = "x86_64")]
+                                    unsafe { gapruns_popcnt(&mi[..w_words], &mj[..w_words], w_words, act) }
+                                    #[cfg(not(target_arch = "x86_64"))]
+                                    { gapruns_scalar_body(&mi[..w_words], &mj[..w_words], w_words, act) }
+                                } else {
+                                    gapruns_scalar_body(&mi[..w_words], &mj[..w_words], w_words, act)
+                                }
+                            };
+                            let total = res_sum + (penal as i64) * ne_val;
+                            *slot = finalize_dist(total, ssi, self_scores[j]);
+                        }
                     }
                 }
+            }
+            #[cfg(target_arch = "x86_64")]
+            if kern >= 2 && nseq >= 4096 && g4.is_some() {
+                unsafe { std::arch::x86_64::_mm_sfence(); }
             }
         };
 

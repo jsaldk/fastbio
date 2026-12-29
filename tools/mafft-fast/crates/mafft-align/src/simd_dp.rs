@@ -52,6 +52,18 @@ pub fn simd_dp_check() -> bool {
     })
 }
 
+/// Whether fused `<= 4`-letter AVX2 DP (`adp_row_avx2_fused4`) is enabled.
+#[inline]
+pub fn fused4_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("FASTBIO_MAFFT_FUSED4").as_deref(),
+            Ok("0") | Ok("false") | Ok("off")
+        )
+    })
+}
+
 /// Transposed profile-2 layout for block-vectorized AVX2 match scoring
 /// (`mrowblk_body.h`): `data[u * m_pad + j] = prof2.freqs[j][u]` (padded to a
 /// multiple of 16 columns with `0.0`), plus per-4-column non-zero letter
@@ -420,7 +432,195 @@ pub unsafe fn adp_row_avx2<const STRICT: bool>(
     *mpi = mpi_v;
 }
 
-/// Block-vectorized AVX2 match row scoring over column sub-range `j0..jm`.
+/// Fused 4-lane AVX2 match + Hillis-Steele DP row for rows with `1..=4`
+/// active letters (`rowmask != 0 && rowmask.count_ones() <= 4`), avoiding the
+/// separate `mrowblk_avx2` store/reload pass over `cur_s[1..m]`.
+///
+/// Exact zero-FMA arithmetic in ascending letter order; padding slots have
+/// `s = 0.0` (exact no-op when added to `+0.0`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn adp_row_avx2_fused4<const STRICT: bool>(
+    c2: &DenseCpmx2,
+    scarr: &[f64],
+    rowmask: u32,
+    m: usize,
+    i: usize,
+    ijp_row: &mut [i32],
+    cur_s: &mut [f64],
+    prev_s: &[f64],
+    ogcp2_s: &[f64],
+    fgcp2_s: &[f64],
+    mj_s: &mut [f64],
+    mpj_s: &mut [i32],
+    ngf2_s: &[f64],
+    gf1_i: f64,
+    gf1_im1: f64,
+    fgcp1_im1: f64,
+    ogcp1_i: f64,
+    mi: &mut f64,
+    mpi: &mut i32,
+) {
+    use std::arch::x86_64::*;
+
+    let data = c2.data.as_ptr();
+    let m_pad = c2.m_pad;
+    let mut s_val = [0.0f64; 4];
+    let mut c_ptr = [data; 4];
+    let mut nsel = 0usize;
+    let mut mask = rowmask;
+    while mask != 0 && nsel < 4 {
+        let u = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        s_val[nsel] = unsafe { *scarr.get_unchecked(u) };
+        c_ptr[nsel] = unsafe { data.add(u * m_pad) };
+        nsel += 1;
+    }
+
+    let mut mi_v = *mi;
+    let mut mpi_v = *mpi;
+    let mut j = 1usize;
+
+    unsafe {
+        if m >= 5 {
+            let vzero = _mm256_setzero_pd();
+            let vone = _mm256_set1_pd(1.0);
+            let vfour = _mm256_set1_pd(4.0);
+            let vfg1 = _mm256_set1_pd(fgcp1_im1);
+            let vog1 = _mm256_set1_pd(ogcp1_i);
+            let vgf1 = _mm256_set1_pd(gf1_i);
+            let vgf1p = _mm256_set1_pd(gf1_im1);
+            let vi = _mm256_set1_pd(i as f64);
+            let vim1 = _mm256_set1_pd((i - 1) as f64);
+
+            let vs0 = _mm256_set1_pd(s_val[0]);
+            let vs1 = _mm256_set1_pd(s_val[1]);
+            let vs2 = _mm256_set1_pd(s_val[2]);
+            let vs3 = _mm256_set1_pd(s_val[3]);
+            let p0 = c_ptr[0];
+            let p1 = c_ptr[1];
+            let p2 = c_ptr[2];
+            let p3 = c_ptr[3];
+
+            let mut cv = _mm256_set1_pd(mi_v);
+            let mut cx = _mm256_set1_pd(mpi_v as f64);
+            let mut jv = _mm256_setr_pd(1.0, 2.0, 3.0, 4.0);
+
+            let prev_p = prev_s.as_ptr();
+            let cur_p = cur_s.as_mut_ptr();
+            let og2_p = ogcp2_s.as_ptr();
+            let fg2_p = fgcp2_s.as_ptr();
+            let ngf2_p = ngf2_s.as_ptr();
+            let mj_p = mj_s.as_mut_ptr();
+            let mpj_p = mpj_s.as_mut_ptr();
+            let ijp_p = ijp_row.as_mut_ptr();
+
+            macro_rules! cmp_upd {
+                ($a:expr, $b:expr) => {
+                    if STRICT {
+                        _mm256_cmp_pd::<_CMP_GT_OQ>($a, $b)
+                    } else {
+                        _mm256_cmp_pd::<_CMP_GE_OQ>($a, $b)
+                    }
+                };
+            }
+
+            // Strictly `< m` so `p0..p3.add(j)` stays inside `0..m` (col `m` has match=0.0).
+            while j + 4 <= m {
+                let mut base = _mm256_add_pd(vzero, _mm256_mul_pd(vs0, _mm256_loadu_pd(p0.add(j))));
+                if nsel > 1 {
+                    base = _mm256_add_pd(base, _mm256_mul_pd(vs1, _mm256_loadu_pd(p1.add(j))));
+                }
+                if nsel > 2 {
+                    base = _mm256_add_pd(base, _mm256_mul_pd(vs2, _mm256_loadu_pd(p2.add(j))));
+                }
+                if nsel > 3 {
+                    base = _mm256_add_pd(base, _mm256_mul_pd(vs3, _mm256_loadu_pd(p3.add(j))));
+                }
+
+                let mj = _mm256_loadu_pd(mj_p.add(j));
+                let pw = _mm256_loadu_pd(prev_p.add(j - 1));
+                let mpj = _mm256_cvtepi32_pd(_mm_loadu_si128(mpj_p.add(j) as *const __m128i));
+                let gf2_j = _mm256_loadu_pd(ngf2_p.add(j));
+                let gf2_jm1 = _mm256_loadu_pd(ngf2_p.add(j - 1));
+
+                let g3 = _mm256_add_pd(_mm256_mul_pd(vfg1, gf2_j), mj);
+                let g4 = _mm256_add_pd(_mm256_mul_pd(vog1, gf2_jm1), pw);
+                let t_mj = cmp_upd!(g4, mj);
+                let mj_new = _mm256_add_pd(_mm256_blendv_pd(mj, g4, t_mj), vzero);
+                let mpj_new = _mm256_blendv_pd(mpj, vim1, t_mj);
+                _mm256_storeu_pd(mj_p.add(j), mj_new);
+                _mm_storeu_si128(mpj_p.add(j) as *mut __m128i, _mm256_cvttpd_epi32(mpj_new));
+
+                let g2 = _mm256_add_pd(_mm256_mul_pd(_mm256_loadu_pd(og2_p.add(j)), vgf1p), pw);
+                let g2c = _mm256_add_pd(g2, vzero);
+                let ix = _mm256_sub_pd(jv, vone);
+
+                let av1 = _mm256_permute4x64_pd::<0x90>(g2c);
+                let ax1 = _mm256_permute4x64_pd::<0x90>(ix);
+                let t1 = cmp_upd!(g2c, av1);
+                let sv1 = _mm256_blendv_pd(av1, g2c, t1);
+                let sx1 = _mm256_blendv_pd(ax1, ix, t1);
+
+                let av2 = _mm256_permute4x64_pd::<0x44>(sv1);
+                let ax2 = _mm256_permute4x64_pd::<0x44>(sx1);
+                let t2 = cmp_upd!(sv1, av2);
+                let sv = _mm256_blendv_pd(av2, sv1, t2);
+                let sx = _mm256_blendv_pd(ax2, sx1, t2);
+
+                let pv = _mm256_blend_pd::<0b0001>(_mm256_permute4x64_pd::<0x90>(sv), cv);
+                let px = _mm256_blend_pd::<0b0001>(_mm256_permute4x64_pd::<0x90>(sx), cx);
+                let te = cmp_upd!(pv, cv);
+                let ev = _mm256_blendv_pd(cv, pv, te);
+                let ex = _mm256_blendv_pd(cx, px, te);
+
+                let bv = _mm256_permute4x64_pd::<0xFF>(sv);
+                let bx = _mm256_permute4x64_pd::<0xFF>(sx);
+                let tc = cmp_upd!(bv, cv);
+                cv = _mm256_add_pd(_mm256_blendv_pd(cv, bv, tc), vzero);
+                cx = _mm256_blendv_pd(cx, bx, tc);
+
+                let gg = _mm256_add_pd(_mm256_mul_pd(_mm256_loadu_pd(fg2_p.add(j - 1)), vgf1), ev);
+                let tg = _mm256_cmp_pd::<_CMP_GT_OQ>(gg, pw);
+                let wv = _mm256_blendv_pd(pw, gg, tg);
+                let ijvv = _mm256_blendv_pd(vzero, _mm256_sub_pd(ex, jv), tg);
+                let t3 = _mm256_cmp_pd::<_CMP_GT_OQ>(g3, wv);
+                let wv = _mm256_blendv_pd(wv, g3, t3);
+                let ijvv = _mm256_blendv_pd(ijvv, _mm256_sub_pd(vi, mpj), t3);
+
+                _mm256_storeu_pd(cur_p.add(j), _mm256_add_pd(base, wv));
+                _mm_storeu_si128(ijp_p.add(j) as *mut __m128i, _mm256_cvttpd_epi32(ijvv));
+
+                jv = _mm256_add_pd(jv, vfour);
+                j += 4;
+            }
+            mi_v = _mm256_cvtsd_f64(cv);
+            mpi_v = _mm256_cvtsd_f64(cx) as i32;
+        }
+
+        // Scalar tail for remaining columns up to m (inclusive; col m has match=0.0)
+        while j <= m {
+            let mut base = 0.0f64;
+            if j < m {
+                for k in 0..nsel {
+                    base += s_val[k] * *c_ptr[k].add(j);
+                }
+            }
+            *cur_s.get_unchecked_mut(j) = base;
+            let pw = *prev_s.get_unchecked(j - 1);
+            adp_cell_scalar::<STRICT>(
+                i, j, 0, pw, ijp_row.as_mut_ptr(), cur_s.as_mut_ptr(),
+                ogcp2_s.as_ptr(), fgcp2_s.as_ptr(), mj_s.as_mut_ptr(), mpj_s.as_mut_ptr(),
+                ngf2_s.as_ptr(), gf1_i, gf1_im1, fgcp1_im1, ogcp1_i, &mut mi_v, &mut mpi_v,
+            );
+            j += 1;
+        }
+    }
+
+    *mi = mi_v;
+    *mpi = mpi_v;
+}
 /// Bit-identical to [`mrowblk_avx2`] restricted to `out[j0..jm]`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
@@ -1593,6 +1793,67 @@ mod tests {
                         assert_eq!(mj_a[j].to_bits(), mj_b[j].to_bits(), "mj m={m} j={j} strict={strict}");
                         assert_eq!(mpj_a[j], mpj_b[j], "mpj m={m} j={j} strict={strict}");
                         assert_eq!(ijp_a[j], ijp_b[j], "ijp m={m} j={j} strict={strict}");
+                    }
+
+                    // Verify adp_row_avx2_fused4 for 1..=4 active letters bitwise vs scalar
+                    for nsel in 1usize..=4 {
+                        let mut f1_s = vec![0.0f64; nalpha];
+                        let mut sc_s = vec![0.0f64; nalpha];
+                        let mut mask_s = 0u32;
+                        for k in 0..nsel {
+                            let u = (k * 3 + 1) % nalpha;
+                            f1_s[u] = 0.25;
+                            sc_s[u] = ((next_u32() % 9) as i32 - 4) as f64 * 5.0;
+                            if sc_s[u] == 0.0 { sc_s[u] = 5.0; }
+                            mask_s |= 1u32 << u;
+                        }
+                        let mut row_ref = vec![0.0f64; m + 1];
+                        unsafe { mrowblk_avx2(&dense, &sc_s, mask_s, &mut row_ref[..m]); }
+                        let mut cur_r = row_ref.clone();
+                        let mut cur_f = vec![0.0f64; m + 1];
+                        let mut mj_r = mj_a.clone();
+                        let mut mj_f = mj_a.clone();
+                        let mut mpj_r = mpj_a.clone();
+                        let mut mpj_f = mpj_a.clone();
+                        let mut ijp_r = vec![0i32; m + 1];
+                        let mut ijp_f = vec![0i32; m + 1];
+                        let mut mi_r = og2[1] * gf1_im1 + prev[0];
+                        let mut mpi_r = 0i32;
+                        let mut mi_f = mi_r;
+                        let mut mpi_f = 0i32;
+                        unsafe {
+                            if strict {
+                                adp_row_avx2::<true>(
+                                    m, i, &mut ijp_r, &mut cur_r, &prev, &og2, &fg2,
+                                    &mut mj_r, &mut mpj_r, &ngf2, gf1_i, gf1_im1,
+                                    fgcp1_im1, ogcp1_i, &mut mi_r, &mut mpi_r,
+                                );
+                                adp_row_avx2_fused4::<true>(
+                                    &dense, &sc_s, mask_s, m, i, &mut ijp_f, &mut cur_f,
+                                    &prev, &og2, &fg2, &mut mj_f, &mut mpj_f, &ngf2,
+                                    gf1_i, gf1_im1, fgcp1_im1, ogcp1_i, &mut mi_f, &mut mpi_f,
+                                );
+                            } else {
+                                adp_row_avx2::<false>(
+                                    m, i, &mut ijp_r, &mut cur_r, &prev, &og2, &fg2,
+                                    &mut mj_r, &mut mpj_r, &ngf2, gf1_i, gf1_im1,
+                                    fgcp1_im1, ogcp1_i, &mut mi_r, &mut mpi_r,
+                                );
+                                adp_row_avx2_fused4::<false>(
+                                    &dense, &sc_s, mask_s, m, i, &mut ijp_f, &mut cur_f,
+                                    &prev, &og2, &fg2, &mut mj_f, &mut mpj_f, &ngf2,
+                                    gf1_i, gf1_im1, fgcp1_im1, ogcp1_i, &mut mi_f, &mut mpi_f,
+                                );
+                            }
+                        }
+                        assert_eq!(mi_r.to_bits(), mi_f.to_bits(), "fused4 mi m={m} nsel={nsel} strict={strict}");
+                        assert_eq!(mpi_r, mpi_f, "fused4 mpi m={m} nsel={nsel} strict={strict}");
+                        for j in 1..=m {
+                            assert_eq!(cur_r[j].to_bits(), cur_f[j].to_bits(), "fused4 cur m={m} j={j} nsel={nsel} strict={strict}");
+                            assert_eq!(mj_r[j].to_bits(), mj_f[j].to_bits(), "fused4 mj m={m} j={j} nsel={nsel} strict={strict}");
+                            assert_eq!(mpj_r[j], mpj_f[j], "fused4 mpj m={m} j={j} nsel={nsel} strict={strict}");
+                            assert_eq!(ijp_r[j], ijp_f[j], "fused4 ijp m={m} j={j} nsel={nsel} strict={strict}");
+                        }
                     }
                 }
             }

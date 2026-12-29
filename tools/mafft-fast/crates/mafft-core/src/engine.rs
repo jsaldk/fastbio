@@ -1082,6 +1082,12 @@ impl MafftEngine {
                         &scoring.amino_map, penalty_dist,
                     );
                     stage_timer.lap(&format!("msa_dist_pass{pass}"));
+                    // Release pass-0 alignment rows, guide tree, and main-thread
+                    // DP pools before pass-1 UPGMA + progressive start so peak RSS
+                    // never overlaps both passes.
+                    msa.sequences = Vec::new();
+                    final_compact_tree = None;
+                    mafft_align::reset_dp_pools();
                 }
                 continue;
             }

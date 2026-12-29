@@ -17,7 +17,10 @@ use mafft_types::SeqName;
 use std::cell::UnsafeCell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use mafft_align::{profile_align, pairwise_align11_ex, fft_profile_align, Profile, GapModel, AlignOp, FftAlignParams};
+use mafft_align::{
+    fft_pairwise_align11, fft_profile_align, fft_profile_align_ref, pairwise_align11_ex,
+    profile_align, AlignOp, FftAlignParams, GapModel, Profile,
+};
 use mafft_tree::{CompactTree, Topology, TreeChild, sequence_weights, sequence_weights_compact, compute_distfromtip};
 use mafft_types::ScoringContext;
 
@@ -1653,10 +1656,11 @@ pub fn progressive_align_full_c_compat_ex(
                 };
                 // `force_fft || (use_fft && ffttry)` (`disttbfast.c:2859`).
                 let fft_step = use_fft && step_fft[step_idx];
+                let step_fft_ctx = FftPassCtx::new(step_scoring);
                 // SAFETY: all steps in `wave` operate on disjoint leaf subsets.
                 let (score, merged_prof) = unsafe {
                     merge_step_sync(
-                        &step.left, &step.right, &sync_rows, &weights, step_scoring, &gap, fft_step,
+                        &step.left, &step.right, &sync_rows, &weights, step_scoring, &step_fft_ctx, &gap, fft_step,
                         c1, c2, constraints, penalize_term_gaps, memsave_dp,
                         use_cache, b'-', switched && !fft_step, switched && fft_step,
                     )
@@ -2139,6 +2143,59 @@ fn sched_wave_fallback() -> bool {
     matches!(std::env::var("FASTBIO_MAFFT_SCHED").as_deref(), Ok("wave"))
 }
 
+fn fft11_enabled() -> bool {
+    !matches!(
+        std::env::var("FASTBIO_MAFFT_FFT11").as_deref(),
+        Ok("0") | Ok("false") | Ok("off")
+    )
+}
+
+/// Precomputed per-pass FFT scoring constants hoisted out of the per-merge
+/// loop (eliminating 29 `Vec` allocations per merge step across 90k+ merges).
+struct FftPassCtx {
+    site_matrix: Vec<Vec<f64>>,
+    property_channels: Option<(Vec<f64>, Vec<f64>)>,
+    segment_params: mafft_fft::SegmentParams,
+    fft11: bool,
+}
+
+impl FftPassCtx {
+    fn new(scoring: &ScoringContext) -> Self {
+        let property_channels = if scoring.seq_type.is_nucleotide() {
+            None
+        } else {
+            let nscored = scoring.nscoredalphabets;
+            let mut polarity_by_idx = vec![0.0f64; nscored];
+            let mut volume_by_idx = vec![0.0f64; nscored];
+            for ch in 0u16..256 {
+                let idx = scoring.amino_map[ch as usize] as usize;
+                if idx < nscored {
+                    polarity_by_idx[idx] = scoring.polarity[ch as usize];
+                    volume_by_idx[idx] = scoring.volume[ch as usize];
+                }
+            }
+            Some((polarity_by_idx, volume_by_idx))
+        };
+        Self {
+            site_matrix: mafft_align::matrix_i32_to_f64(&scoring.fft_matrix),
+            property_channels,
+            segment_params: if scoring.seq_type.is_nucleotide() {
+                mafft_fft::SegmentParams::dna()
+            } else {
+                mafft_fft::SegmentParams::protein()
+            },
+            fft11: fft11_enabled(),
+        }
+    }
+
+    #[inline]
+    fn prop_refs(&self) -> Option<(&[f64], &[f64])> {
+        self.property_channels
+            .as_ref()
+            .map(|(p, v)| (p.as_slice(), v.as_slice()))
+    }
+}
+
 /// Compute `fast-mafft` v10 critical-path priorities (`size * lmax + 3 * l0 * l1`,
 /// summed bottom-up to root) for every step of a [`CompactTree`].
 fn compute_step_priorities(
@@ -2230,6 +2287,7 @@ pub fn progressive_align_compact(
     let seeded = long_alg_m.as_deref().is_some_and(|&f| f);
     let lz_on = lazygap_enabled();
     let lz_chk = lz_on && lazygap_check();
+    let fft_ctx = FftPassCtx::new(scoring);
 
     // Critical-path ready-queue scheduler + unified DpHelpPool + lazygap.
     // Falls back to the exact serial loop below if any step triggers >30,000-col
@@ -2311,7 +2369,7 @@ pub fn progressive_align_compact(
                     merge_step_sync_lazy(
                         step_idx, step, g1, g2, len1, len2,
                         tree, &sync_rows, &lz, lz_on,
-                        &weights, scoring, &gap, fft_step,
+                        &weights, scoring, &fft_ctx, &gap, fft_step,
                         c1, c2, None, penalize_term_gaps,
                         memsave_dp || msalign_even_pairs,
                         use_cache, b'-', msalign_even_pairs, udpari_long,
@@ -2450,7 +2508,7 @@ pub fn progressive_align_compact(
                 // SAFETY: every ready step operates on a strictly disjoint leaf range.
                 let (score, merged_prof) = unsafe {
                     merge_step_sync(
-                        g1, g2, &sync_rows, &weights, scoring, &gap, fft_step,
+                        g1, g2, &sync_rows, &weights, scoring, &fft_ctx, &gap, fft_step,
                         c1, c2, None, penalize_term_gaps, memsave_dp || msalign_even_pairs,
                         use_cache, b'-', msalign_even_pairs, udpari_long,
                     )
@@ -2546,7 +2604,7 @@ pub fn progressive_align_compact(
             merge_step_sync_lazy(
                 step_idx, step, g1, g2, len1, len2,
                 tree, &sync_rows, &lz, lz_on,
-                &weights, scoring, &gap, fft_step,
+                &weights, scoring, &fft_ctx, &gap, fft_step,
                 c1, c2, None, penalize_term_gaps,
                 memsave_dp || msalign_even_pairs,
                 use_cache, b'-', msalign_even_pairs, udpari_long,
@@ -2599,6 +2657,7 @@ unsafe fn merge_step_sync_lazy(
     lz_on: bool,
     weights: &[f64],
     scoring: &ScoringContext,
+    fft_ctx: &FftPassCtx,
     gap: &GapModel,
     use_fft: bool,
     cached1: Option<Profile>,
@@ -2611,6 +2670,60 @@ unsafe fn merge_step_sync_lazy(
     msalign_even_pairs: bool,
     udpari_long: bool,
 ) -> (f64, Option<Profile>, usize) {
+    // Ultra-fast 1-vs-1 path: mirrors C `Falign.c:1690` (`clus1 == 1 && clus2 == 1`
+    // -> `G__align11`) and skips `Profile::from_aligned` / `DenseCpmx2` completely!
+    if group1.len() == 1
+        && group2.len() == 1
+        && !msalign_even_pairs
+        && !udpari_long
+        && constraints.is_none()
+        && (!use_fft || fft_ctx.fft11)
+    {
+        let i1 = group1[0];
+        let i2 = group2[0];
+        let s1 = unsafe { rows.row(i1) };
+        let s2 = unsafe { rows.row(i2) };
+        let aln = if use_fft && weights[i1].is_finite() && weights[i2].is_finite() {
+            fft_pairwise_align11(
+                s1, s2,
+                &scoring.consweight_matrix,
+                &fft_ctx.site_matrix,
+                &scoring.amino_map,
+                scoring.nalphabets,
+                fft_ctx.prop_refs(),
+                &fft_ctx.segment_params,
+                gap,
+                penalize_term_gaps,
+                penalize_term_gaps,
+            )
+        } else {
+            pairwise_align11_ex(
+                s1, s2,
+                &scoring.consweight_matrix, &scoring.amino_map,
+                scoring.gap.open as f64, scoring.gap.extend as f64,
+                penalize_term_gaps, penalize_term_gaps,
+            )
+        };
+        let new_width = aln.operations.len();
+        unsafe {
+            lz.update_shadow_side(group1, &aln.operations, true, new_width, new_gap_char);
+            lz.update_shadow_side(group2, &aln.operations, false, new_width, new_gap_char);
+            lz.set_len(step_idx, new_width);
+            lz.set_stale(step_idx, false);
+        }
+        if new_width != len1 {
+            let runs1 = merge_copy_runs(&aln.operations, true);
+            let r1 = rebuild_row(s1, &runs1, new_width, new_gap_char);
+            unsafe { rows.set_row(i1, r1); }
+        }
+        if new_width != len2 {
+            let runs2 = merge_copy_runs(&aln.operations, false);
+            let r2 = rebuild_row(s2, &runs2, new_width, new_gap_char);
+            unsafe { rows.set_row(i2, r2); }
+        }
+        return (aln.score, None, new_width);
+    }
+
     let try_cache = use_cache && !use_fft;
     let from_cache1 = try_cache && cached1.is_some();
     let from_cache2 = try_cache && cached2.is_some();
@@ -2690,47 +2803,29 @@ unsafe fn merge_step_sync_lazy(
             penalize_term_gaps, penalize_term_gaps,
         )
     } else if use_fft {
-        let property_channels = if scoring.seq_type.is_nucleotide() {
-            None
-        } else {
-            let nscored = scoring.nscoredalphabets;
-            let mut polarity_by_idx = vec![0.0f64; nscored];
-            let mut volume_by_idx = vec![0.0f64; nscored];
-            for ch in 0u16..256 {
-                let idx = scoring.amino_map[ch as usize] as usize;
-                if idx < nscored {
-                    polarity_by_idx[idx] = scoring.polarity[ch as usize];
-                    volume_by_idx[idx] = scoring.volume[ch as usize];
-                }
-            }
-            Some((polarity_by_idx, volume_by_idx))
-        };
-        let fft_params = FftAlignParams {
-            num_candidates: 20,
+        let total_eff = mafft_align::fft_total_eff(
+            &normalized_group_weights(group1, weights),
+            &normalized_group_weights(group2, weights),
+        );
+        let nuc_rows = (udpari_long && scoring.seq_type.is_nucleotide()).then(|| mafft_align::NucRows {
+            rows1: group1.iter().map(|&i| unsafe { rows.row(i) }.to_vec()).collect(),
+            eff1: normalized_group_weights(group1, weights),
+            rows2: group2.iter().map(|&i| unsafe { rows.row(i) }.to_vec()).collect(),
+            eff2: normalized_group_weights(group2, weights),
+        });
+        fft_profile_align_ref(
+            &prof1, &prof2,
+            &scoring.consweight_matrix,
+            &fft_ctx.site_matrix,
+            fft_ctx.prop_refs(),
+            &fft_ctx.segment_params,
+            gap,
+            penalize_term_gaps,
+            penalize_term_gaps,
+            total_eff,
             udpari_long,
-            segment_params: if scoring.seq_type.is_nucleotide() {
-                mafft_fft::SegmentParams::dna()
-            } else {
-                mafft_fft::SegmentParams::protein()
-            },
-            gap: gap.clone(),
-            head_gap: penalize_term_gaps,
-            tail_gap: penalize_term_gaps,
-            num_channels: if scoring.seq_type.is_nucleotide() { 1 } else { scoring.nscoredalphabets },
-            property_channels,
-            total_eff: mafft_align::fft_total_eff(
-                &normalized_group_weights(group1, weights),
-                &normalized_group_weights(group2, weights),
-            ),
-            nuc_rows: (udpari_long && scoring.seq_type.is_nucleotide()).then(|| mafft_align::NucRows {
-                rows1: group1.iter().map(|&i| unsafe { rows.row(i) }.to_vec()).collect(),
-                eff1: normalized_group_weights(group1, weights),
-                rows2: group2.iter().map(|&i| unsafe { rows.row(i) }.to_vec()).collect(),
-                eff2: normalized_group_weights(group2, weights),
-            }),
-            site_matrix: Some(mafft_align::matrix_i32_to_f64(&scoring.fft_matrix)),
-        };
-        fft_profile_align(&prof1, &prof2, &scoring.consweight_matrix, &fft_params)
+            nuc_rows.as_ref(),
+        )
     } else if let Some(table) = constraints {
         let g1_seq_refs: Vec<&[u8]> = group1.iter().map(|&i| unsafe { rows.row(i) }).collect();
         let g2_seq_refs: Vec<&[u8]> = group2.iter().map(|&i| unsafe { rows.row(i) }).collect();
@@ -2899,6 +2994,7 @@ unsafe fn merge_step_sync(
     rows: &SyncRows,
     weights: &[f64],
     scoring: &ScoringContext,
+    fft_ctx: &FftPassCtx,
     gap: &GapModel,
     use_fft: bool,
     cached1: Option<Profile>,
@@ -2957,47 +3053,29 @@ unsafe fn merge_step_sync(
             penalize_term_gaps, penalize_term_gaps,
         )
     } else if use_fft {
-        let property_channels = if scoring.seq_type.is_nucleotide() {
-            None
-        } else {
-            let nscored = scoring.nscoredalphabets;
-            let mut polarity_by_idx = vec![0.0f64; nscored];
-            let mut volume_by_idx = vec![0.0f64; nscored];
-            for ch in 0u16..256 {
-                let idx = scoring.amino_map[ch as usize] as usize;
-                if idx < nscored {
-                    polarity_by_idx[idx] = scoring.polarity[ch as usize];
-                    volume_by_idx[idx] = scoring.volume[ch as usize];
-                }
-            }
-            Some((polarity_by_idx, volume_by_idx))
-        };
-        let fft_params = FftAlignParams {
-            num_candidates: 20,
+        let total_eff = mafft_align::fft_total_eff(
+            &normalized_group_weights(group1, weights),
+            &normalized_group_weights(group2, weights),
+        );
+        let nuc_rows = (udpari_long && scoring.seq_type.is_nucleotide()).then(|| mafft_align::NucRows {
+            rows1: group1.iter().map(|&i| unsafe { rows.row(i) }.to_vec()).collect(),
+            eff1: normalized_group_weights(group1, weights),
+            rows2: group2.iter().map(|&i| unsafe { rows.row(i) }.to_vec()).collect(),
+            eff2: normalized_group_weights(group2, weights),
+        });
+        fft_profile_align_ref(
+            &prof1, &prof2,
+            &scoring.consweight_matrix,
+            &fft_ctx.site_matrix,
+            fft_ctx.prop_refs(),
+            &fft_ctx.segment_params,
+            gap,
+            penalize_term_gaps,
+            penalize_term_gaps,
+            total_eff,
             udpari_long,
-            segment_params: if scoring.seq_type.is_nucleotide() {
-                mafft_fft::SegmentParams::dna()
-            } else {
-                mafft_fft::SegmentParams::protein()
-            },
-            gap: gap.clone(),
-            head_gap: penalize_term_gaps,
-            tail_gap: penalize_term_gaps,
-            num_channels: if scoring.seq_type.is_nucleotide() { 1 } else { scoring.nscoredalphabets },
-            property_channels,
-            total_eff: mafft_align::fft_total_eff(
-                &normalized_group_weights(group1, weights),
-                &normalized_group_weights(group2, weights),
-            ),
-            nuc_rows: (udpari_long && scoring.seq_type.is_nucleotide()).then(|| mafft_align::NucRows {
-                rows1: group1.iter().map(|&i| unsafe { rows.row(i) }.to_vec()).collect(),
-                eff1: normalized_group_weights(group1, weights),
-                rows2: group2.iter().map(|&i| unsafe { rows.row(i) }.to_vec()).collect(),
-                eff2: normalized_group_weights(group2, weights),
-            }),
-            site_matrix: Some(mafft_align::matrix_i32_to_f64(&scoring.fft_matrix)),
-        };
-        fft_profile_align(&prof1, &prof2, &scoring.consweight_matrix, &fft_params)
+            nuc_rows.as_ref(),
+        )
     } else if let Some(table) = constraints {
         let g1_seq_refs: Vec<&[u8]> = group1.iter().map(|&i| unsafe { rows.row(i) }).collect();
         let g2_seq_refs: Vec<&[u8]> = group2.iter().map(|&i| unsafe { rows.row(i) }).collect();
