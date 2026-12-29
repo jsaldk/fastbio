@@ -1,0 +1,47 @@
+name: Blood and assembly nearest-neighbour scans
+on:
+  pull_request:
+    paths:
+      - "experiments/homfam-blood/**"
+      - "experiments/homfam-asm/**"
+      - ".github/workflows/homfam-blood.yml"
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Install verified Blood v0.0.24
+        run: |
+          cd "$RUNNER_TEMP"
+          clang-18 --version
+          f=blood-0.0.24-linux-x86_64.tar.gz
+          curl --retry 4 -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.24/$f" -o "$f"
+          echo "e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94  $f" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          curl --retry 4 -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v0.0.24/tools/install/install.sh" -o install.sh
+          echo '274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3  install.sh' | sha256sum -c -
+          sh install.sh --version 0.0.24 --archive "$PWD/$f" --checksums "$PWD/SHA256SUMS" --root "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood/bin" >> "$GITHUB_PATH"
+      - name: Run native tests and compare both oracles
+        run: |
+          set -euo pipefail
+          export BLOOD_TOOLCHAIN=local BLOOD_CLANG=clang-18 BLOOD_CPU=x86-64-v3
+          blood --version
+          cd experiments/homfam-blood
+          blood lint
+          blood test
+          bin="$RUNNER_TEMP/nearest-blood"
+          blood build --release -o "$bin"
+          python3 check.py "$bin"
+          cd ../homfam-asm
+          make audit
+          python3 ../homfam-blood/check.py ./nearest
+          python3 ../homfam-blood/check.py ./full
+          python3 verify.py ./full ./nearest "$bin"
+          cpu=$(python3 -c 'import os;print(min(os.sched_getaffinity(0)))')
+          taskset -c "$cpu" python3 verify.py --bench ./full ./nearest "$bin"
