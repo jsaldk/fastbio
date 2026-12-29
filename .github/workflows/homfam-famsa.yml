@@ -1,0 +1,66 @@
+name: FAMSA CPU merge order
+on:
+  pull_request:
+    paths:
+      - "tools/famsa-fast/**"
+      - ".github/workflows/homfam-famsa.yml"
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Compile and test both schedulers
+        run: |
+          cd tools/famsa-fast
+          export FAMSA_SKIP_CUDA=1
+          cargo test --locked --release profile::batches
+          cargo build --locked --release --bin famsa-fast
+      - name: Verify the HomFam input and FAMSA 2.5.2
+        run: |
+          set -euo pipefail
+          url=https://github.com/yih0nk/fast-mafft/releases/download/data-v1/fast-mafft-bench-data-v1.tar.gz
+          curl -fsSL --retry 3 "$url" -o homfam.tgz
+          echo "e25921153ef32e0d9a2b0764a8d429e23594618db372d30d99c6411d5a065811  homfam.tgz" | sha256sum -c -
+          tar -xzOf homfam.tgz --wildcards '*/homfam_sdr_sub3k.fa' > sdr.fa
+          echo "b9b6f59972d0c4bdc34e0232e1bf4bde  sdr.fa" | md5sum -c -
+          test "$(grep -c '^>' sdr.fa)" -eq 3000
+          curl -fsSL --retry 3 https://github.com/refresh-bio/FAMSA/releases/download/v2.5.2/famsa-v2.5.2-x64_linux.tar.gz -o ref.tgz
+          echo 'ce5fbee7705567cdf6500445b3b93bee66f027d71bc550a35f8be24853df9bda  ref.tgz' | sha256sum -c -
+          mkdir ref
+          tar -xzf ref.tgz -C ref
+      - name: Compare final FASTA and guide tree
+        run: |
+          set -euo pipefail
+          ref=$(find ref -type f -name famsa -print -quit)
+          test -x "$ref"
+          exe=tools/famsa-fast/target/release/famsa-fast
+          failed=0
+          for mode in guide alignment; do
+            args=(-t 2 -keep_duplicates)
+            if [[ "$mode" == guide ]]; then args+=(-gt_export); fi
+            for run in 0 1 2 3; do
+              mkdir "$mode-$run"
+              cd "$mode-$run"
+              order=(stock default critical)
+              if ((run % 2 == 0)); then order=(critical default stock); fi
+              for kind in "${order[@]}"; do
+                unset FAMSA_CRITICAL_BATCH
+                cmd=("../$exe" --device cpu)
+                if [[ "$kind" == stock ]]; then cmd=("../$ref"); fi
+                if [[ "$kind" == critical ]]; then export FAMSA_CRITICAL_BATCH=1; fi
+                /usr/bin/time -f "$mode run=$run $kind wall=%e peak_KiB=%M" "${cmd[@]}" "${args[@]}" ../sdr.fa "$kind.fa"
+                test -s "$kind.fa"
+                sha256sum "$kind.fa"
+              done
+              cmp default.fa critical.fa || failed=1
+              cmp stock.fa critical.fa || failed=1
+              cmp "../$mode-0/stock.fa" stock.fa || failed=1
+              cd ..
+            done
+          done
+          exit "$failed"
