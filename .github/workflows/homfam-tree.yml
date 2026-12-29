@@ -1,0 +1,40 @@
+name: Assembly guide trees
+on:
+  pull_request:
+    paths:
+      - "experiments/homfam-asm/**"
+      - ".github/workflows/homfam-tree.yml"
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Verify SDR 3000
+        run: |
+          set -euo pipefail
+          url=https://github.com/yih0nk/fast-mafft/releases/download/data-v1/fast-mafft-bench-data-v1.tar.gz
+          curl -fsSL --retry 3 "$url" -o homfam.tgz
+          echo "e25921153ef32e0d9a2b0764a8d429e23594618db372d30d99c6411d5a065811  homfam.tgz" | sha256sum -c -
+          tar -xzOf homfam.tgz --wildcards '*/homfam_sdr_sub3k.fa' > sdr.fa
+          echo "b9b6f59972d0c4bdc34e0232e1bf4bde  sdr.fa" | md5sum -c -
+          test "$(grep -c '^>' sdr.fa)" -eq 3000
+      - name: Compare ordered joins and lengths
+        run: |
+          set -euo pipefail
+          tool=tools/mafft-fast
+          mkdir -p "$tool/crates/mafft-tree/examples"
+          cp experiments/homfam-asm/tree_ref.rs "$tool/crates/mafft-tree/examples/"
+          cargo build --manifest-path "$tool/Cargo.toml" --locked --release -p mafft-tree --example tree_ref
+          ref="$PWD/$tool/target/release/examples/tree_ref"
+          "$ref" prepare <sdr.fa >sdr.bin
+          test "$(stat -c %s sdr.bin)" -eq 35988008
+          sha256sum sdr.bin
+          cd experiments/homfam-asm
+          make check
+          cpu=$(python3 -c 'import os;print(min(os.sched_getaffinity(0)))')
+          taskset -c "$cpu" python3 run_tree.py ../../sdr.bin "$ref" ./tree

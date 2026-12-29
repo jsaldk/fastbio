@@ -1,0 +1,5 @@
+Package {
+    name: "mixedtree"
+    version: "0.1.0"
+    entry: "mixedtree.main"
+}
