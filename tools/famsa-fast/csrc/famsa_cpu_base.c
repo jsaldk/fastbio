@@ -63,6 +63,28 @@ void famsa_cpu_build_bitmasks_u64(
     }
 }
 
+void famsa_cpu_build_pair_masks_u128(
+    const uint64_t* U,
+    uint32_t W,
+    uint64_t* out_pair_u)
+{
+    if (W <= 4 && famsa_cpu_detect_isa() >= FAMSA_ISA_AVX2) {
+        famsa_cpu_build_pair_masks_u128_avx2(U, W, out_pair_u);
+        return;
+    }
+    for (uint32_t c0 = 0; c0 < 24; ++c0) {
+        const uint64_t* u0 = U + (size_t)c0 * W;
+        for (uint32_t c1 = 0; c1 < 24; ++c1) {
+            const uint64_t* u1 = U + (size_t)c1 * W;
+            uint64_t* dst = out_pair_u + ((size_t)(c0 * 24 + c1) * W) * 2;
+            for (uint32_t w = 0; w < W; ++w) {
+                dst[2 * w]     = u0[w];
+                dst[2 * w + 1] = u1[w];
+            }
+        }
+    }
+}
+
 void famsa_cpu_lcs_scalar(
     const uint64_t* U,
     uint32_t W,
@@ -121,6 +143,29 @@ void famsa_cpu_lcs_one_vs_many(
         famsa_cpu_lcs_avx512(U, W, target_seqs, target_lens, n_targets, out_lcs);
     } else if (isa == FAMSA_ISA_AVX2) {
         famsa_cpu_lcs_avx2(U, W, target_seqs, target_lens, n_targets, out_lcs);
+    } else {
+        famsa_cpu_lcs_scalar(U, W, target_seqs, target_lens, n_targets, out_lcs);
+    }
+}
+
+void famsa_cpu_lcs_one_vs_many_pm(
+    const uint64_t* U,
+    const uint64_t* pair_u,
+    uint32_t W,
+    const uint8_t* const* target_seqs,
+    const uint32_t* target_lens,
+    uint32_t n_targets,
+    uint32_t* out_lcs)
+{
+    int isa = famsa_cpu_detect_isa();
+    if (isa == FAMSA_ISA_AVX512) {
+        famsa_cpu_lcs_avx512(U, W, target_seqs, target_lens, n_targets, out_lcs);
+    } else if (isa == FAMSA_ISA_AVX2) {
+        if (pair_u != NULL) {
+            famsa_cpu_lcs_avx2_pm(U, pair_u, W, target_seqs, target_lens, n_targets, out_lcs);
+        } else {
+            famsa_cpu_lcs_avx2(U, W, target_seqs, target_lens, n_targets, out_lcs);
+        }
     } else {
         famsa_cpu_lcs_scalar(U, W, target_seqs, target_lens, n_targets, out_lcs);
     }

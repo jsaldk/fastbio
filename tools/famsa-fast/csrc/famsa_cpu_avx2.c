@@ -5,9 +5,8 @@
 static inline __m256i avx2_step_word0(__m256i v, __m256i u, __m256i* out_carry) {
     __m256i t = _mm256_and_si256(v, u);
     __m256i v2 = _mm256_add_epi64(v, t);
-    __m256i vt_and = _mm256_and_si256(v, t);
-    __m256i vt_or  = _mm256_or_si256(v, t);
-    __m256i cbits  = _mm256_or_si256(vt_and, _mm256_andnot_si256(v2, vt_or));
+    // Since t = v & u <= v bit-by-bit, carry_out(v + t) = MSB(t | (v & ~v2)).
+    __m256i cbits = _mm256_or_si256(t, _mm256_andnot_si256(v2, v));
     *out_carry = _mm256_srli_epi64(cbits, 63);
     return _mm256_or_si256(v2, _mm256_andnot_si256(u, v));
 }
@@ -16,9 +15,7 @@ static inline __m256i avx2_step_word(__m256i v, __m256i u, __m256i carry, __m256
     __m256i t = _mm256_and_si256(v, u);
     __m256i s1 = _mm256_add_epi64(v, t);
     __m256i v2 = _mm256_add_epi64(s1, carry);
-    __m256i vt_and = _mm256_and_si256(v, t);
-    __m256i vt_or  = _mm256_or_si256(v, t);
-    __m256i cbits  = _mm256_or_si256(vt_and, _mm256_andnot_si256(v2, vt_or));
+    __m256i cbits = _mm256_or_si256(t, _mm256_andnot_si256(v2, v));
     *out_carry = _mm256_srli_epi64(cbits, 63);
     return _mm256_or_si256(v2, _mm256_andnot_si256(u, v));
 }
@@ -30,14 +27,23 @@ static inline __m256i avx2_step_last(__m256i v, __m256i u, __m256i carry) {
     return _mm256_or_si256(v2, _mm256_andnot_si256(u, v));
 }
 
-static inline __m256i avx2_load_u4(const uint64_t* U, uint32_t W, uint32_t w,
-                                   uint8_t c0, uint8_t c1, uint8_t c2, uint8_t c3) {
-    return _mm256_set_epi64x(
-        (long long)U[(size_t)c3 * W + w],
-        (long long)U[(size_t)c2 * W + w],
-        (long long)U[(size_t)c1 * W + w],
-        (long long)U[(size_t)c0 * W + w]
-    );
+static inline __m256i avx2_load_pm(const __m128i* p01, const __m128i* p23, uint32_t w) {
+    __m128i lo = _mm_loadu_si128(p01 + w);
+    __m128i hi = _mm_loadu_si128(p23 + w);
+    return _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+}
+
+static inline __m256i avx2_load_u4_ptrs(
+    const uint64_t* u0, const uint64_t* u1,
+    const uint64_t* u2, const uint64_t* u3, uint32_t w)
+{
+    __m128i lo = _mm_unpacklo_epi64(
+        _mm_loadl_epi64((const __m128i*)(u0 + w)),
+        _mm_loadl_epi64((const __m128i*)(u1 + w)));
+    __m128i hi = _mm_unpacklo_epi64(
+        _mm_loadl_epi64((const __m128i*)(u2 + w)),
+        _mm_loadl_epi64((const __m128i*)(u3 + w)));
+    return _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
 }
 
 static inline void avx2_popcnt_add(__m256i v, __m256i all_ones, uint32_t acc[4]) {
@@ -49,83 +55,234 @@ static inline void avx2_popcnt_add(__m256i v, __m256i all_ones, uint32_t acc[4])
     acc[3] += (uint32_t)__builtin_popcountll(tmp[3]);
 }
 
-#define AVX2_STEP_CHAR_W1(c0,c1,c2,c3) do { \
-    __m256i _u0 = avx2_load_u4(U, 1, 0, c0, c1, c2, c3); \
-    __m256i _v2 = _mm256_add_epi64(V0, _mm256_and_si256(V0, _u0)); \
-    V0 = _mm256_or_si256(_v2, _mm256_andnot_si256(_u0, V0)); \
+#define U4_PTRS(W_CONST, c0, c1, c2, c3) \
+    const uint64_t* _u0 = U + (size_t)(c0) * (W_CONST); \
+    const uint64_t* _u1 = U + (size_t)(c1) * (W_CONST); \
+    const uint64_t* _u2 = U + (size_t)(c2) * (W_CONST); \
+    const uint64_t* _u3 = U + (size_t)(c3) * (W_CONST)
+
+#define AVX2_STEP_W1(V, c0, c1, c2, c3) do { \
+    U4_PTRS(1u, c0, c1, c2, c3); \
+    __m256i _m0 = avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 0); \
+    __m256i _v2 = _mm256_add_epi64(V##0, _mm256_and_si256(V##0, _m0)); \
+    V##0 = _mm256_or_si256(_v2, _mm256_andnot_si256(_m0, V##0)); \
 } while (0)
 
-#define AVX2_STEP_CHAR_W2(c0,c1,c2,c3) do { \
+#define AVX2_STEP_W2(V, c0, c1, c2, c3) do { \
+    U4_PTRS(2u, c0, c1, c2, c3); \
     __m256i _c; \
-    V0 = avx2_step_word0(V0, avx2_load_u4(U, 2, 0, c0, c1, c2, c3), &_c); \
-    V1 = avx2_step_last (V1, avx2_load_u4(U, 2, 1, c0, c1, c2, c3), _c); \
+    V##0 = avx2_step_word0(V##0, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 0), &_c); \
+    V##1 = avx2_step_last (V##1, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 1), _c); \
 } while (0)
 
-#define AVX2_STEP_CHAR_W3(c0,c1,c2,c3) do { \
+#define AVX2_STEP_W3(V, c0, c1, c2, c3) do { \
+    U4_PTRS(3u, c0, c1, c2, c3); \
     __m256i _c; \
-    V0 = avx2_step_word0(V0, avx2_load_u4(U, 3, 0, c0, c1, c2, c3), &_c); \
-    V1 = avx2_step_word (V1, avx2_load_u4(U, 3, 1, c0, c1, c2, c3), _c, &_c); \
-    V2 = avx2_step_last (V2, avx2_load_u4(U, 3, 2, c0, c1, c2, c3), _c); \
+    V##0 = avx2_step_word0(V##0, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 0), &_c); \
+    V##1 = avx2_step_word (V##1, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 1), _c, &_c); \
+    V##2 = avx2_step_last (V##2, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 2), _c); \
 } while (0)
 
-#define AVX2_STEP_CHAR_W4(c0,c1,c2,c3) do { \
+#define AVX2_STEP_W4(V, c0, c1, c2, c3) do { \
+    U4_PTRS(4u, c0, c1, c2, c3); \
     __m256i _c; \
-    V0 = avx2_step_word0(V0, avx2_load_u4(U, 4, 0, c0, c1, c2, c3), &_c); \
-    V1 = avx2_step_word (V1, avx2_load_u4(U, 4, 1, c0, c1, c2, c3), _c, &_c); \
-    V2 = avx2_step_word (V2, avx2_load_u4(U, 4, 2, c0, c1, c2, c3), _c, &_c); \
-    V3 = avx2_step_last (V3, avx2_load_u4(U, 4, 3, c0, c1, c2, c3), _c); \
+    V##0 = avx2_step_word0(V##0, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 0), &_c); \
+    V##1 = avx2_step_word (V##1, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 1), _c, &_c); \
+    V##2 = avx2_step_word (V##2, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 2), _c, &_c); \
+    V##3 = avx2_step_last (V##3, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 3), _c); \
 } while (0)
 
-#define AVX2_STEP_CHAR_W5(c0,c1,c2,c3) do { \
+#define AVX2_STEP_W5(V, c0, c1, c2, c3) do { \
+    U4_PTRS(5u, c0, c1, c2, c3); \
     __m256i _c; \
-    V0 = avx2_step_word0(V0, avx2_load_u4(U, 5, 0, c0, c1, c2, c3), &_c); \
-    V1 = avx2_step_word (V1, avx2_load_u4(U, 5, 1, c0, c1, c2, c3), _c, &_c); \
-    V2 = avx2_step_word (V2, avx2_load_u4(U, 5, 2, c0, c1, c2, c3), _c, &_c); \
-    V3 = avx2_step_word (V3, avx2_load_u4(U, 5, 3, c0, c1, c2, c3), _c, &_c); \
-    V4 = avx2_step_last (V4, avx2_load_u4(U, 5, 4, c0, c1, c2, c3), _c); \
+    V##0 = avx2_step_word0(V##0, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 0), &_c); \
+    V##1 = avx2_step_word (V##1, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 1), _c, &_c); \
+    V##2 = avx2_step_word (V##2, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 2), _c, &_c); \
+    V##3 = avx2_step_word (V##3, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 3), _c, &_c); \
+    V##4 = avx2_step_last (V##4, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 4), _c); \
 } while (0)
 
-#define AVX2_STEP_CHAR_W6(c0,c1,c2,c3) do { \
+#define AVX2_STEP_W6(V, c0, c1, c2, c3) do { \
+    U4_PTRS(6u, c0, c1, c2, c3); \
     __m256i _c; \
-    V0 = avx2_step_word0(V0, avx2_load_u4(U, 6, 0, c0, c1, c2, c3), &_c); \
-    V1 = avx2_step_word (V1, avx2_load_u4(U, 6, 1, c0, c1, c2, c3), _c, &_c); \
-    V2 = avx2_step_word (V2, avx2_load_u4(U, 6, 2, c0, c1, c2, c3), _c, &_c); \
-    V3 = avx2_step_word (V3, avx2_load_u4(U, 6, 3, c0, c1, c2, c3), _c, &_c); \
-    V4 = avx2_step_word (V4, avx2_load_u4(U, 6, 4, c0, c1, c2, c3), _c, &_c); \
-    V5 = avx2_step_last (V5, avx2_load_u4(U, 6, 5, c0, c1, c2, c3), _c); \
+    V##0 = avx2_step_word0(V##0, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 0), &_c); \
+    V##1 = avx2_step_word (V##1, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 1), _c, &_c); \
+    V##2 = avx2_step_word (V##2, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 2), _c, &_c); \
+    V##3 = avx2_step_word (V##3, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 3), _c, &_c); \
+    V##4 = avx2_step_word (V##4, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 4), _c, &_c); \
+    V##5 = avx2_step_last (V##5, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 5), _c); \
 } while (0)
 
-#define AVX2_STEP_CHAR_W7(c0,c1,c2,c3) do { \
+#define AVX2_STEP_W7(V, c0, c1, c2, c3) do { \
+    U4_PTRS(7u, c0, c1, c2, c3); \
     __m256i _c; \
-    V0 = avx2_step_word0(V0, avx2_load_u4(U, 7, 0, c0, c1, c2, c3), &_c); \
-    V1 = avx2_step_word (V1, avx2_load_u4(U, 7, 1, c0, c1, c2, c3), _c, &_c); \
-    V2 = avx2_step_word (V2, avx2_load_u4(U, 7, 2, c0, c1, c2, c3), _c, &_c); \
-    V3 = avx2_step_word (V3, avx2_load_u4(U, 7, 3, c0, c1, c2, c3), _c, &_c); \
-    V4 = avx2_step_word (V4, avx2_load_u4(U, 7, 4, c0, c1, c2, c3), _c, &_c); \
-    V5 = avx2_step_word (V5, avx2_load_u4(U, 7, 5, c0, c1, c2, c3), _c, &_c); \
-    V6 = avx2_step_last (V6, avx2_load_u4(U, 7, 6, c0, c1, c2, c3), _c); \
+    V##0 = avx2_step_word0(V##0, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 0), &_c); \
+    V##1 = avx2_step_word (V##1, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 1), _c, &_c); \
+    V##2 = avx2_step_word (V##2, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 2), _c, &_c); \
+    V##3 = avx2_step_word (V##3, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 3), _c, &_c); \
+    V##4 = avx2_step_word (V##4, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 4), _c, &_c); \
+    V##5 = avx2_step_word (V##5, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 5), _c, &_c); \
+    V##6 = avx2_step_last (V##6, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 6), _c); \
 } while (0)
 
-#define AVX2_STEP_CHAR_W8(c0,c1,c2,c3) do { \
+#define AVX2_STEP_W8(V, c0, c1, c2, c3) do { \
+    U4_PTRS(8u, c0, c1, c2, c3); \
     __m256i _c; \
-    V0 = avx2_step_word0(V0, avx2_load_u4(U, 8, 0, c0, c1, c2, c3), &_c); \
-    V1 = avx2_step_word (V1, avx2_load_u4(U, 8, 1, c0, c1, c2, c3), _c, &_c); \
-    V2 = avx2_step_word (V2, avx2_load_u4(U, 8, 2, c0, c1, c2, c3), _c, &_c); \
-    V3 = avx2_step_word (V3, avx2_load_u4(U, 8, 3, c0, c1, c2, c3), _c, &_c); \
-    V4 = avx2_step_word (V4, avx2_load_u4(U, 8, 4, c0, c1, c2, c3), _c, &_c); \
-    V5 = avx2_step_word (V5, avx2_load_u4(U, 8, 5, c0, c1, c2, c3), _c, &_c); \
-    V6 = avx2_step_word (V6, avx2_load_u4(U, 8, 6, c0, c1, c2, c3), _c, &_c); \
-    V7 = avx2_step_last (V7, avx2_load_u4(U, 8, 7, c0, c1, c2, c3), _c); \
+    V##0 = avx2_step_word0(V##0, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 0), &_c); \
+    V##1 = avx2_step_word (V##1, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 1), _c, &_c); \
+    V##2 = avx2_step_word (V##2, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 2), _c, &_c); \
+    V##3 = avx2_step_word (V##3, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 3), _c, &_c); \
+    V##4 = avx2_step_word (V##4, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 4), _c, &_c); \
+    V##5 = avx2_step_word (V##5, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 5), _c, &_c); \
+    V##6 = avx2_step_word (V##6, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 6), _c, &_c); \
+    V##7 = avx2_step_last (V##7, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 7), _c); \
 } while (0)
 
-#define AVX2_LOOP(STEP_MACRO) do { \
+#define AVX2_STEP_W9(V, c0, c1, c2, c3) do { \
+    U4_PTRS(9u, c0, c1, c2, c3); \
+    __m256i _c; \
+    V##0 = avx2_step_word0(V##0, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 0), &_c); \
+    V##1 = avx2_step_word (V##1, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 1), _c, &_c); \
+    V##2 = avx2_step_word (V##2, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 2), _c, &_c); \
+    V##3 = avx2_step_word (V##3, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 3), _c, &_c); \
+    V##4 = avx2_step_word (V##4, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 4), _c, &_c); \
+    V##5 = avx2_step_word (V##5, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 5), _c, &_c); \
+    V##6 = avx2_step_word (V##6, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 6), _c, &_c); \
+    V##7 = avx2_step_word (V##7, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 7), _c, &_c); \
+    V##8 = avx2_step_last (V##8, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 8), _c); \
+} while (0)
+
+#define AVX2_STEP_W10(V, c0, c1, c2, c3) do { \
+    U4_PTRS(10u, c0, c1, c2, c3); \
+    __m256i _c; \
+    V##0 = avx2_step_word0(V##0, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 0), &_c); \
+    V##1 = avx2_step_word (V##1, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 1), _c, &_c); \
+    V##2 = avx2_step_word (V##2, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 2), _c, &_c); \
+    V##3 = avx2_step_word (V##3, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 3), _c, &_c); \
+    V##4 = avx2_step_word (V##4, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 4), _c, &_c); \
+    V##5 = avx2_step_word (V##5, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 5), _c, &_c); \
+    V##6 = avx2_step_word (V##6, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 6), _c, &_c); \
+    V##7 = avx2_step_word (V##7, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 7), _c, &_c); \
+    V##8 = avx2_step_word (V##8, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 8), _c, &_c); \
+    V##9 = avx2_step_last (V##9, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 9), _c); \
+} while (0)
+
+#define AVX2_STEP_W11(V, c0, c1, c2, c3) do { \
+    U4_PTRS(11u, c0, c1, c2, c3); \
+    __m256i _c; \
+    V##0  = avx2_step_word0(V##0,  avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 0), &_c); \
+    V##1  = avx2_step_word (V##1,  avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 1), _c, &_c); \
+    V##2  = avx2_step_word (V##2,  avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 2), _c, &_c); \
+    V##3  = avx2_step_word (V##3,  avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 3), _c, &_c); \
+    V##4  = avx2_step_word (V##4,  avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 4), _c, &_c); \
+    V##5  = avx2_step_word (V##5,  avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 5), _c, &_c); \
+    V##6  = avx2_step_word (V##6,  avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 6), _c, &_c); \
+    V##7  = avx2_step_word (V##7,  avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 7), _c, &_c); \
+    V##8  = avx2_step_word (V##8,  avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 8), _c, &_c); \
+    V##9  = avx2_step_word (V##9,  avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 9), _c, &_c); \
+    V##10 = avx2_step_last (V##10, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 10), _c); \
+} while (0)
+
+#define AVX2_STEP_W12(V, c0, c1, c2, c3) do { \
+    U4_PTRS(12u, c0, c1, c2, c3); \
+    __m256i _c; \
+    V##0  = avx2_step_word0(V##0,  avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 0), &_c); \
+    V##1  = avx2_step_word (V##1,  avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 1), _c, &_c); \
+    V##2  = avx2_step_word (V##2,  avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 2), _c, &_c); \
+    V##3  = avx2_step_word (V##3,  avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 3), _c, &_c); \
+    V##4  = avx2_step_word (V##4,  avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 4), _c, &_c); \
+    V##5  = avx2_step_word (V##5,  avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 5), _c, &_c); \
+    V##6  = avx2_step_word (V##6,  avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 6), _c, &_c); \
+    V##7  = avx2_step_word (V##7,  avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 7), _c, &_c); \
+    V##8  = avx2_step_word (V##8,  avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 8), _c, &_c); \
+    V##9  = avx2_step_word (V##9,  avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 9), _c, &_c); \
+    V##10 = avx2_step_word (V##10, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 10), _c, &_c); \
+    V##11 = avx2_step_last (V##11, avx2_load_u4_ptrs(_u0, _u1, _u2, _u3, 11), _c); \
+} while (0)
+
+#define AVX2_LOOP4(STEP_MACRO) do { \
     for (uint32_t p = 0; p < min_len; ++p) { \
-        STEP_MACRO(s0[p], s1[p], s2[p], s3[p]); \
+        STEP_MACRO(V, s0[p], s1[p], s2[p], s3[p]); \
     } \
     for (uint32_t p = min_len; p < max_len; ++p) { \
-        STEP_MACRO(p < l0 ? s0[p] : 22, p < l1 ? s1[p] : 22, p < l2 ? s2[p] : 22, p < l3 ? s3[p] : 22); \
+        STEP_MACRO(V, p < l0 ? s0[p] : 22, p < l1 ? s1[p] : 22, p < l2 ? s2[p] : 22, p < l3 ? s3[p] : 22); \
     } \
 } while (0)
+
+#define AVX2_LOOP8(STEP_MACRO) do { \
+    for (uint32_t p = 0; p < min_len; ++p) { \
+        STEP_MACRO(A, s0[p], s1[p], s2[p], s3[p]); \
+        STEP_MACRO(B, s4[p], s5[p], s6[p], s7[p]); \
+    } \
+    for (uint32_t p = min_len; p < max_len; ++p) { \
+        STEP_MACRO(A, p < l0 ? s0[p] : 22, p < l1 ? s1[p] : 22, p < l2 ? s2[p] : 22, p < l3 ? s3[p] : 22); \
+        STEP_MACRO(B, p < l4 ? s4[p] : 22, p < l5 ? s5[p] : 22, p < l6 ? s6[p] : 22, p < l7 ? s7[p] : 22); \
+    } \
+} while (0)
+
+static void lcs_avx2_block8(
+    const uint64_t* U, uint32_t W,
+    const uint8_t* const* seqs,
+    const uint32_t* lens,
+    uint32_t* out8)
+{
+    const uint8_t* s0 = seqs[0]; uint32_t l0 = lens[0];
+    const uint8_t* s1 = seqs[1]; uint32_t l1 = lens[1];
+    const uint8_t* s2 = seqs[2]; uint32_t l2 = lens[2];
+    const uint8_t* s3 = seqs[3]; uint32_t l3 = lens[3];
+    const uint8_t* s4 = seqs[4]; uint32_t l4 = lens[4];
+    const uint8_t* s5 = seqs[5]; uint32_t l5 = lens[5];
+    const uint8_t* s6 = seqs[6]; uint32_t l6 = lens[6];
+    const uint8_t* s7 = seqs[7]; uint32_t l7 = lens[7];
+
+    uint32_t min_len = l0, max_len = l0;
+    for (int k = 1; k < 8; ++k) {
+        if (lens[k] < min_len) min_len = lens[k];
+        if (lens[k] > max_len) max_len = lens[k];
+    }
+
+    __m256i all_ones = _mm256_set1_epi64x(-1LL);
+    uint32_t accA[4] = {0, 0, 0, 0};
+    uint32_t accB[4] = {0, 0, 0, 0};
+
+    switch (W) {
+    case 1: {
+        __m256i A0 = all_ones, B0 = all_ones;
+        AVX2_LOOP8(AVX2_STEP_W1);
+        avx2_popcnt_add(A0, all_ones, accA); avx2_popcnt_add(B0, all_ones, accB);
+        break;
+    }
+    case 2: {
+        __m256i A0 = all_ones, A1 = all_ones, B0 = all_ones, B1 = all_ones;
+        AVX2_LOOP8(AVX2_STEP_W2);
+        avx2_popcnt_add(A0, all_ones, accA); avx2_popcnt_add(A1, all_ones, accA);
+        avx2_popcnt_add(B0, all_ones, accB); avx2_popcnt_add(B1, all_ones, accB);
+        break;
+    }
+    case 3: {
+        __m256i A0 = all_ones, A1 = all_ones, A2 = all_ones;
+        __m256i B0 = all_ones, B1 = all_ones, B2 = all_ones;
+        AVX2_LOOP8(AVX2_STEP_W3);
+        avx2_popcnt_add(A0, all_ones, accA); avx2_popcnt_add(A1, all_ones, accA); avx2_popcnt_add(A2, all_ones, accA);
+        avx2_popcnt_add(B0, all_ones, accB); avx2_popcnt_add(B1, all_ones, accB); avx2_popcnt_add(B2, all_ones, accB);
+        break;
+    }
+    default: { // W == 4
+        __m256i A0 = all_ones, A1 = all_ones, A2 = all_ones, A3 = all_ones;
+        __m256i B0 = all_ones, B1 = all_ones, B2 = all_ones, B3 = all_ones;
+        AVX2_LOOP8(AVX2_STEP_W4);
+        avx2_popcnt_add(A0, all_ones, accA); avx2_popcnt_add(A1, all_ones, accA);
+        avx2_popcnt_add(A2, all_ones, accA); avx2_popcnt_add(A3, all_ones, accA);
+        avx2_popcnt_add(B0, all_ones, accB); avx2_popcnt_add(B1, all_ones, accB);
+        avx2_popcnt_add(B2, all_ones, accB); avx2_popcnt_add(B3, all_ones, accB);
+        break;
+    }
+    }
+    for (int k = 0; k < 4; ++k) {
+        out8[k]     = accA[k];
+        out8[k + 4] = accB[k];
+    }
+}
 
 static void lcs_avx2_block4(
     const uint64_t* U, uint32_t W,
@@ -149,33 +306,33 @@ static void lcs_avx2_block4(
     switch (W) {
     case 1: {
         __m256i V0 = all_ones;
-        AVX2_LOOP(AVX2_STEP_CHAR_W1);
+        AVX2_LOOP4(AVX2_STEP_W1);
         avx2_popcnt_add(V0, all_ones, acc);
         break;
     }
     case 2: {
         __m256i V0 = all_ones, V1 = all_ones;
-        AVX2_LOOP(AVX2_STEP_CHAR_W2);
+        AVX2_LOOP4(AVX2_STEP_W2);
         avx2_popcnt_add(V0, all_ones, acc); avx2_popcnt_add(V1, all_ones, acc);
         break;
     }
     case 3: {
         __m256i V0 = all_ones, V1 = all_ones, V2 = all_ones;
-        AVX2_LOOP(AVX2_STEP_CHAR_W3);
+        AVX2_LOOP4(AVX2_STEP_W3);
         avx2_popcnt_add(V0, all_ones, acc); avx2_popcnt_add(V1, all_ones, acc);
         avx2_popcnt_add(V2, all_ones, acc);
         break;
     }
     case 4: {
         __m256i V0 = all_ones, V1 = all_ones, V2 = all_ones, V3 = all_ones;
-        AVX2_LOOP(AVX2_STEP_CHAR_W4);
+        AVX2_LOOP4(AVX2_STEP_W4);
         avx2_popcnt_add(V0, all_ones, acc); avx2_popcnt_add(V1, all_ones, acc);
         avx2_popcnt_add(V2, all_ones, acc); avx2_popcnt_add(V3, all_ones, acc);
         break;
     }
     case 5: {
         __m256i V0 = all_ones, V1 = all_ones, V2 = all_ones, V3 = all_ones, V4 = all_ones;
-        AVX2_LOOP(AVX2_STEP_CHAR_W5);
+        AVX2_LOOP4(AVX2_STEP_W5);
         avx2_popcnt_add(V0, all_ones, acc); avx2_popcnt_add(V1, all_ones, acc);
         avx2_popcnt_add(V2, all_ones, acc); avx2_popcnt_add(V3, all_ones, acc);
         avx2_popcnt_add(V4, all_ones, acc);
@@ -183,7 +340,7 @@ static void lcs_avx2_block4(
     }
     case 6: {
         __m256i V0 = all_ones, V1 = all_ones, V2 = all_ones, V3 = all_ones, V4 = all_ones, V5 = all_ones;
-        AVX2_LOOP(AVX2_STEP_CHAR_W6);
+        AVX2_LOOP4(AVX2_STEP_W6);
         avx2_popcnt_add(V0, all_ones, acc); avx2_popcnt_add(V1, all_ones, acc);
         avx2_popcnt_add(V2, all_ones, acc); avx2_popcnt_add(V3, all_ones, acc);
         avx2_popcnt_add(V4, all_ones, acc); avx2_popcnt_add(V5, all_ones, acc);
@@ -191,7 +348,7 @@ static void lcs_avx2_block4(
     }
     case 7: {
         __m256i V0 = all_ones, V1 = all_ones, V2 = all_ones, V3 = all_ones, V4 = all_ones, V5 = all_ones, V6 = all_ones;
-        AVX2_LOOP(AVX2_STEP_CHAR_W7);
+        AVX2_LOOP4(AVX2_STEP_W7);
         avx2_popcnt_add(V0, all_ones, acc); avx2_popcnt_add(V1, all_ones, acc);
         avx2_popcnt_add(V2, all_ones, acc); avx2_popcnt_add(V3, all_ones, acc);
         avx2_popcnt_add(V4, all_ones, acc); avx2_popcnt_add(V5, all_ones, acc);
@@ -200,26 +357,81 @@ static void lcs_avx2_block4(
     }
     case 8: {
         __m256i V0 = all_ones, V1 = all_ones, V2 = all_ones, V3 = all_ones, V4 = all_ones, V5 = all_ones, V6 = all_ones, V7 = all_ones;
-        AVX2_LOOP(AVX2_STEP_CHAR_W8);
+        AVX2_LOOP4(AVX2_STEP_W8);
         avx2_popcnt_add(V0, all_ones, acc); avx2_popcnt_add(V1, all_ones, acc);
         avx2_popcnt_add(V2, all_ones, acc); avx2_popcnt_add(V3, all_ones, acc);
         avx2_popcnt_add(V4, all_ones, acc); avx2_popcnt_add(V5, all_ones, acc);
         avx2_popcnt_add(V6, all_ones, acc); avx2_popcnt_add(V7, all_ones, acc);
         break;
     }
+    case 9: {
+        __m256i V0 = all_ones, V1 = all_ones, V2 = all_ones, V3 = all_ones, V4 = all_ones;
+        __m256i V5 = all_ones, V6 = all_ones, V7 = all_ones, V8 = all_ones;
+        AVX2_LOOP4(AVX2_STEP_W9);
+        avx2_popcnt_add(V0, all_ones, acc); avx2_popcnt_add(V1, all_ones, acc); avx2_popcnt_add(V2, all_ones, acc);
+        avx2_popcnt_add(V3, all_ones, acc); avx2_popcnt_add(V4, all_ones, acc); avx2_popcnt_add(V5, all_ones, acc);
+        avx2_popcnt_add(V6, all_ones, acc); avx2_popcnt_add(V7, all_ones, acc); avx2_popcnt_add(V8, all_ones, acc);
+        break;
+    }
+    case 10: {
+        __m256i V0 = all_ones, V1 = all_ones, V2 = all_ones, V3 = all_ones, V4 = all_ones;
+        __m256i V5 = all_ones, V6 = all_ones, V7 = all_ones, V8 = all_ones, V9 = all_ones;
+        AVX2_LOOP4(AVX2_STEP_W10);
+        avx2_popcnt_add(V0, all_ones, acc); avx2_popcnt_add(V1, all_ones, acc); avx2_popcnt_add(V2, all_ones, acc);
+        avx2_popcnt_add(V3, all_ones, acc); avx2_popcnt_add(V4, all_ones, acc); avx2_popcnt_add(V5, all_ones, acc);
+        avx2_popcnt_add(V6, all_ones, acc); avx2_popcnt_add(V7, all_ones, acc); avx2_popcnt_add(V8, all_ones, acc);
+        avx2_popcnt_add(V9, all_ones, acc);
+        break;
+    }
+    case 11: {
+        __m256i V0 = all_ones, V1 = all_ones, V2 = all_ones, V3 = all_ones, V4 = all_ones, V5 = all_ones;
+        __m256i V6 = all_ones, V7 = all_ones, V8 = all_ones, V9 = all_ones, V10 = all_ones;
+        AVX2_LOOP4(AVX2_STEP_W11);
+        avx2_popcnt_add(V0, all_ones, acc); avx2_popcnt_add(V1, all_ones, acc); avx2_popcnt_add(V2, all_ones, acc);
+        avx2_popcnt_add(V3, all_ones, acc); avx2_popcnt_add(V4, all_ones, acc); avx2_popcnt_add(V5, all_ones, acc);
+        avx2_popcnt_add(V6, all_ones, acc); avx2_popcnt_add(V7, all_ones, acc); avx2_popcnt_add(V8, all_ones, acc);
+        avx2_popcnt_add(V9, all_ones, acc); avx2_popcnt_add(V10, all_ones, acc);
+        break;
+    }
+    case 12: {
+        __m256i V0 = all_ones, V1 = all_ones, V2 = all_ones, V3 = all_ones, V4 = all_ones, V5 = all_ones;
+        __m256i V6 = all_ones, V7 = all_ones, V8 = all_ones, V9 = all_ones, V10 = all_ones, V11 = all_ones;
+        AVX2_LOOP4(AVX2_STEP_W12);
+        avx2_popcnt_add(V0, all_ones, acc); avx2_popcnt_add(V1, all_ones, acc); avx2_popcnt_add(V2, all_ones, acc);
+        avx2_popcnt_add(V3, all_ones, acc); avx2_popcnt_add(V4, all_ones, acc); avx2_popcnt_add(V5, all_ones, acc);
+        avx2_popcnt_add(V6, all_ones, acc); avx2_popcnt_add(V7, all_ones, acc); avx2_popcnt_add(V8, all_ones, acc);
+        avx2_popcnt_add(V9, all_ones, acc); avx2_popcnt_add(V10, all_ones, acc); avx2_popcnt_add(V11, all_ones, acc);
+        break;
+    }
     default: {
         __m256i V_stack[32];
         __m256i* V = (W <= 32) ? V_stack : (__m256i*)__builtin_alloca(W * sizeof(__m256i));
         for (uint32_t w = 0; w < W; ++w) V[w] = all_ones;
-        for (uint32_t p = 0; p < max_len; ++p) {
+        for (uint32_t p = 0; p < min_len; ++p) {
+            const uint64_t* u0 = U + (size_t)s0[p] * W;
+            const uint64_t* u1 = U + (size_t)s1[p] * W;
+            const uint64_t* u2 = U + (size_t)s2[p] * W;
+            const uint64_t* u3 = U + (size_t)s3[p] * W;
+            __m256i carry;
+            V[0] = avx2_step_word0(V[0], avx2_load_u4_ptrs(u0, u1, u2, u3, 0), &carry);
+            for (uint32_t w = 1; w + 1 < W; ++w) {
+                V[w] = avx2_step_word(V[w], avx2_load_u4_ptrs(u0, u1, u2, u3, w), carry, &carry);
+            }
+            V[W - 1] = avx2_step_last(V[W - 1], avx2_load_u4_ptrs(u0, u1, u2, u3, W - 1), carry);
+        }
+        for (uint32_t p = min_len; p < max_len; ++p) {
             uint8_t c0 = p < l0 ? s0[p] : 22, c1 = p < l1 ? s1[p] : 22;
             uint8_t c2 = p < l2 ? s2[p] : 22, c3 = p < l3 ? s3[p] : 22;
+            const uint64_t* u0 = U + (size_t)c0 * W;
+            const uint64_t* u1 = U + (size_t)c1 * W;
+            const uint64_t* u2 = U + (size_t)c2 * W;
+            const uint64_t* u3 = U + (size_t)c3 * W;
             __m256i carry;
-            V[0] = avx2_step_word0(V[0], avx2_load_u4(U, W, 0, c0, c1, c2, c3), &carry);
+            V[0] = avx2_step_word0(V[0], avx2_load_u4_ptrs(u0, u1, u2, u3, 0), &carry);
             for (uint32_t w = 1; w + 1 < W; ++w) {
-                V[w] = avx2_step_word(V[w], avx2_load_u4(U, W, w, c0, c1, c2, c3), carry, &carry);
+                V[w] = avx2_step_word(V[w], avx2_load_u4_ptrs(u0, u1, u2, u3, w), carry, &carry);
             }
-            V[W - 1] = avx2_step_last(V[W - 1], avx2_load_u4(U, W, W - 1, c0, c1, c2, c3), carry);
+            V[W - 1] = avx2_step_last(V[W - 1], avx2_load_u4_ptrs(u0, u1, u2, u3, W - 1), carry);
         }
         for (uint32_t w = 0; w < W; ++w) avx2_popcnt_add(V[w], all_ones, acc);
         break;
@@ -241,9 +453,323 @@ void famsa_cpu_lcs_avx2(
         return;
     }
     uint32_t i = 0;
+    if (W <= 4) {
+        for (; i + 8 <= n_targets; i += 8) {
+            lcs_avx2_block8(U, W, target_seqs + i, target_lens + i, out_lcs + i);
+        }
+    }
     for (; i + 4 <= n_targets; i += 4) {
         lcs_avx2_block4(
             U, W,
+            target_seqs[i + 0], target_lens[i + 0],
+            target_seqs[i + 1], target_lens[i + 1],
+            target_seqs[i + 2], target_lens[i + 2],
+            target_seqs[i + 3], target_lens[i + 3],
+            out_lcs + i);
+    }
+    if (i < n_targets) {
+        famsa_cpu_lcs_scalar(U, W, target_seqs + i, target_lens + i, n_targets - i, out_lcs + i);
+    }
+}
+
+void famsa_cpu_build_pair_masks_u128_avx2(
+    const uint64_t* U,
+    uint32_t W,
+    uint64_t* out_pair_u)
+{
+    __m128i* P = (__m128i*)out_pair_u;
+    switch (W) {
+    case 1:
+        for (uint32_t c0 = 0; c0 < 24; ++c0) {
+            __m128i v0 = _mm_loadl_epi64((const __m128i*)(U + c0));
+            __m128i* dst = P + (size_t)c0 * 24;
+            for (uint32_t c1 = 0; c1 < 24; ++c1) {
+                __m128i v1 = _mm_loadl_epi64((const __m128i*)(U + c1));
+                _mm_storeu_si128(dst + c1, _mm_unpacklo_epi64(v0, v1));
+            }
+        }
+        break;
+    case 2:
+        for (uint32_t c0 = 0; c0 < 24; ++c0) {
+            __m128i v0 = _mm_loadu_si128((const __m128i*)(U + (size_t)c0 * 2));
+            __m128i* dst = P + (size_t)c0 * 24 * 2;
+            for (uint32_t c1 = 0; c1 < 24; ++c1) {
+                __m128i v1 = _mm_loadu_si128((const __m128i*)(U + (size_t)c1 * 2));
+                _mm_storeu_si128(dst + (size_t)c1 * 2 + 0, _mm_unpacklo_epi64(v0, v1));
+                _mm_storeu_si128(dst + (size_t)c1 * 2 + 1, _mm_unpackhi_epi64(v0, v1));
+            }
+        }
+        break;
+    case 3:
+        for (uint32_t c0 = 0; c0 < 24; ++c0) {
+            const uint64_t* u0 = U + (size_t)c0 * 3;
+            __m128i v0a = _mm_loadu_si128((const __m128i*)u0);
+            __m128i v0b = _mm_loadl_epi64((const __m128i*)(u0 + 2));
+            __m128i* dst = P + (size_t)c0 * 24 * 3;
+            for (uint32_t c1 = 0; c1 < 24; ++c1) {
+                const uint64_t* u1 = U + (size_t)c1 * 3;
+                __m128i v1a = _mm_loadu_si128((const __m128i*)u1);
+                __m128i v1b = _mm_loadl_epi64((const __m128i*)(u1 + 2));
+                _mm_storeu_si128(dst + (size_t)c1 * 3 + 0, _mm_unpacklo_epi64(v0a, v1a));
+                _mm_storeu_si128(dst + (size_t)c1 * 3 + 1, _mm_unpackhi_epi64(v0a, v1a));
+                _mm_storeu_si128(dst + (size_t)c1 * 3 + 2, _mm_unpacklo_epi64(v0b, v1b));
+            }
+        }
+        break;
+    case 4:
+        for (uint32_t c0 = 0; c0 < 24; ++c0) {
+            const uint64_t* u0 = U + (size_t)c0 * 4;
+            __m128i v0a = _mm_loadu_si128((const __m128i*)u0);
+            __m128i v0b = _mm_loadu_si128((const __m128i*)(u0 + 2));
+            __m128i* dst = P + (size_t)c0 * 24 * 4;
+            for (uint32_t c1 = 0; c1 < 24; ++c1) {
+                const uint64_t* u1 = U + (size_t)c1 * 4;
+                __m128i v1a = _mm_loadu_si128((const __m128i*)u1);
+                __m128i v1b = _mm_loadu_si128((const __m128i*)(u1 + 2));
+                _mm_storeu_si128(dst + (size_t)c1 * 4 + 0, _mm_unpacklo_epi64(v0a, v1a));
+                _mm_storeu_si128(dst + (size_t)c1 * 4 + 1, _mm_unpackhi_epi64(v0a, v1a));
+                _mm_storeu_si128(dst + (size_t)c1 * 4 + 2, _mm_unpacklo_epi64(v0b, v1b));
+                _mm_storeu_si128(dst + (size_t)c1 * 4 + 3, _mm_unpackhi_epi64(v0b, v1b));
+            }
+        }
+        break;
+    default:
+        for (uint32_t c0 = 0; c0 < 24; ++c0) {
+            const uint64_t* u0 = U + (size_t)c0 * W;
+            for (uint32_t c1 = 0; c1 < 24; ++c1) {
+                const uint64_t* u1 = U + (size_t)c1 * W;
+                uint64_t* dst = out_pair_u + ((size_t)(c0 * 24 + c1) * W) * 2;
+                for (uint32_t w = 0; w < W; ++w) {
+                    dst[2 * w]     = u0[w];
+                    dst[2 * w + 1] = u1[w];
+                }
+            }
+        }
+        break;
+    }
+}
+
+#define PM_PTRS(W_CONST, c0, c1, c2, c3) \
+    const __m128i* _p01 = P + (size_t)((uint32_t)(c0) * 24u + (uint32_t)(c1)) * (W_CONST); \
+    const __m128i* _p23 = P + (size_t)((uint32_t)(c2) * 24u + (uint32_t)(c3)) * (W_CONST)
+
+#define PM_STEP_W1(V, c0, c1, c2, c3) do { \
+    PM_PTRS(1u, c0, c1, c2, c3); \
+    __m256i _u0 = avx2_load_pm(_p01, _p23, 0); \
+    __m256i _v2 = _mm256_add_epi64(V##0, _mm256_and_si256(V##0, _u0)); \
+    V##0 = _mm256_or_si256(_v2, _mm256_andnot_si256(_u0, V##0)); \
+} while (0)
+
+#define PM_STEP_W2(V, c0, c1, c2, c3) do { \
+    PM_PTRS(2u, c0, c1, c2, c3); \
+    __m256i _c; \
+    V##0 = avx2_step_word0(V##0, avx2_load_pm(_p01, _p23, 0), &_c); \
+    V##1 = avx2_step_last (V##1, avx2_load_pm(_p01, _p23, 1), _c); \
+} while (0)
+
+#define PM_STEP_W3(V, c0, c1, c2, c3) do { \
+    PM_PTRS(3u, c0, c1, c2, c3); \
+    __m256i _c; \
+    V##0 = avx2_step_word0(V##0, avx2_load_pm(_p01, _p23, 0), &_c); \
+    V##1 = avx2_step_word (V##1, avx2_load_pm(_p01, _p23, 1), _c, &_c); \
+    V##2 = avx2_step_last (V##2, avx2_load_pm(_p01, _p23, 2), _c); \
+} while (0)
+
+#define PM_STEP_W4(V, c0, c1, c2, c3) do { \
+    PM_PTRS(4u, c0, c1, c2, c3); \
+    __m256i _c; \
+    V##0 = avx2_step_word0(V##0, avx2_load_pm(_p01, _p23, 0), &_c); \
+    V##1 = avx2_step_word (V##1, avx2_load_pm(_p01, _p23, 1), _c, &_c); \
+    V##2 = avx2_step_word (V##2, avx2_load_pm(_p01, _p23, 2), _c, &_c); \
+    V##3 = avx2_step_last (V##3, avx2_load_pm(_p01, _p23, 3), _c); \
+} while (0)
+
+#define PM_LOOP4(STEP_MACRO) do { \
+    for (uint32_t p = 0; p < min_len; ++p) { \
+        STEP_MACRO(V, s0[p], s1[p], s2[p], s3[p]); \
+    } \
+    for (uint32_t p = min_len; p < max_len; ++p) { \
+        STEP_MACRO(V, p < l0 ? s0[p] : 22, p < l1 ? s1[p] : 22, p < l2 ? s2[p] : 22, p < l3 ? s3[p] : 22); \
+    } \
+} while (0)
+
+#define PM_LOOP8(STEP_MACRO) do { \
+    for (uint32_t p = 0; p < min_len; ++p) { \
+        STEP_MACRO(A, s0[p], s1[p], s2[p], s3[p]); \
+        STEP_MACRO(B, s4[p], s5[p], s6[p], s7[p]); \
+    } \
+    for (uint32_t p = min_len; p < max_len; ++p) { \
+        STEP_MACRO(A, p < l0 ? s0[p] : 22, p < l1 ? s1[p] : 22, p < l2 ? s2[p] : 22, p < l3 ? s3[p] : 22); \
+        STEP_MACRO(B, p < l4 ? s4[p] : 22, p < l5 ? s5[p] : 22, p < l6 ? s6[p] : 22, p < l7 ? s7[p] : 22); \
+    } \
+} while (0)
+
+static void lcs_avx2_pm_block8(
+    const __m128i* P, uint32_t W,
+    const uint8_t* const* seqs,
+    const uint32_t* lens,
+    uint32_t* out8)
+{
+    const uint8_t* s0 = seqs[0]; uint32_t l0 = lens[0];
+    const uint8_t* s1 = seqs[1]; uint32_t l1 = lens[1];
+    const uint8_t* s2 = seqs[2]; uint32_t l2 = lens[2];
+    const uint8_t* s3 = seqs[3]; uint32_t l3 = lens[3];
+    const uint8_t* s4 = seqs[4]; uint32_t l4 = lens[4];
+    const uint8_t* s5 = seqs[5]; uint32_t l5 = lens[5];
+    const uint8_t* s6 = seqs[6]; uint32_t l6 = lens[6];
+    const uint8_t* s7 = seqs[7]; uint32_t l7 = lens[7];
+
+    uint32_t min_len = l0, max_len = l0;
+    for (int k = 1; k < 8; ++k) {
+        if (lens[k] < min_len) min_len = lens[k];
+        if (lens[k] > max_len) max_len = lens[k];
+    }
+
+    __m256i all_ones = _mm256_set1_epi64x(-1LL);
+    uint32_t accA[4] = {0, 0, 0, 0};
+    uint32_t accB[4] = {0, 0, 0, 0};
+
+    switch (W) {
+    case 1: {
+        __m256i A0 = all_ones, B0 = all_ones;
+        PM_LOOP8(PM_STEP_W1);
+        avx2_popcnt_add(A0, all_ones, accA); avx2_popcnt_add(B0, all_ones, accB);
+        break;
+    }
+    case 2: {
+        __m256i A0 = all_ones, A1 = all_ones, B0 = all_ones, B1 = all_ones;
+        PM_LOOP8(PM_STEP_W2);
+        avx2_popcnt_add(A0, all_ones, accA); avx2_popcnt_add(A1, all_ones, accA);
+        avx2_popcnt_add(B0, all_ones, accB); avx2_popcnt_add(B1, all_ones, accB);
+        break;
+    }
+    case 3: {
+        __m256i A0 = all_ones, A1 = all_ones, A2 = all_ones;
+        __m256i B0 = all_ones, B1 = all_ones, B2 = all_ones;
+        PM_LOOP8(PM_STEP_W3);
+        avx2_popcnt_add(A0, all_ones, accA); avx2_popcnt_add(A1, all_ones, accA); avx2_popcnt_add(A2, all_ones, accA);
+        avx2_popcnt_add(B0, all_ones, accB); avx2_popcnt_add(B1, all_ones, accB); avx2_popcnt_add(B2, all_ones, accB);
+        break;
+    }
+    default: { // W == 4
+        __m256i A0 = all_ones, A1 = all_ones, A2 = all_ones, A3 = all_ones;
+        __m256i B0 = all_ones, B1 = all_ones, B2 = all_ones, B3 = all_ones;
+        PM_LOOP8(PM_STEP_W4);
+        avx2_popcnt_add(A0, all_ones, accA); avx2_popcnt_add(A1, all_ones, accA);
+        avx2_popcnt_add(A2, all_ones, accA); avx2_popcnt_add(A3, all_ones, accA);
+        avx2_popcnt_add(B0, all_ones, accB); avx2_popcnt_add(B1, all_ones, accB);
+        avx2_popcnt_add(B2, all_ones, accB); avx2_popcnt_add(B3, all_ones, accB);
+        break;
+    }
+    }
+    for (int k = 0; k < 4; ++k) {
+        out8[k]     = accA[k];
+        out8[k + 4] = accB[k];
+    }
+}
+
+static void lcs_avx2_pm_block4(
+    const __m128i* P, uint32_t W,
+    const uint8_t* s0, uint32_t l0,
+    const uint8_t* s1, uint32_t l1,
+    const uint8_t* s2, uint32_t l2,
+    const uint8_t* s3, uint32_t l3,
+    uint32_t* out4)
+{
+    uint32_t min_len = l0, max_len = l0;
+    if (l1 < min_len) min_len = l1;
+    if (l2 < min_len) min_len = l2;
+    if (l3 < min_len) min_len = l3;
+    if (l1 > max_len) max_len = l1;
+    if (l2 > max_len) max_len = l2;
+    if (l3 > max_len) max_len = l3;
+
+    __m256i all_ones = _mm256_set1_epi64x(-1LL);
+    uint32_t acc[4] = {0, 0, 0, 0};
+
+    switch (W) {
+    case 1: {
+        __m256i V0 = all_ones;
+        PM_LOOP4(PM_STEP_W1);
+        avx2_popcnt_add(V0, all_ones, acc);
+        break;
+    }
+    case 2: {
+        __m256i V0 = all_ones, V1 = all_ones;
+        PM_LOOP4(PM_STEP_W2);
+        avx2_popcnt_add(V0, all_ones, acc); avx2_popcnt_add(V1, all_ones, acc);
+        break;
+    }
+    case 3: {
+        __m256i V0 = all_ones, V1 = all_ones, V2 = all_ones;
+        PM_LOOP4(PM_STEP_W3);
+        avx2_popcnt_add(V0, all_ones, acc); avx2_popcnt_add(V1, all_ones, acc);
+        avx2_popcnt_add(V2, all_ones, acc);
+        break;
+    }
+    case 4: {
+        __m256i V0 = all_ones, V1 = all_ones, V2 = all_ones, V3 = all_ones;
+        PM_LOOP4(PM_STEP_W4);
+        avx2_popcnt_add(V0, all_ones, acc); avx2_popcnt_add(V1, all_ones, acc);
+        avx2_popcnt_add(V2, all_ones, acc); avx2_popcnt_add(V3, all_ones, acc);
+        break;
+    }
+    default: {
+        __m256i V_stack[32];
+        __m256i* V = (W <= 32) ? V_stack : (__m256i*)__builtin_alloca(W * sizeof(__m256i));
+        for (uint32_t w = 0; w < W; ++w) V[w] = all_ones;
+        for (uint32_t p = 0; p < min_len; ++p) {
+            const __m128i* p01 = P + (size_t)((uint32_t)s0[p] * 24u + (uint32_t)s1[p]) * W;
+            const __m128i* p23 = P + (size_t)((uint32_t)s2[p] * 24u + (uint32_t)s3[p]) * W;
+            __m256i carry;
+            V[0] = avx2_step_word0(V[0], avx2_load_pm(p01, p23, 0), &carry);
+            for (uint32_t w = 1; w + 1 < W; ++w) {
+                V[w] = avx2_step_word(V[w], avx2_load_pm(p01, p23, w), carry, &carry);
+            }
+            V[W - 1] = avx2_step_last(V[W - 1], avx2_load_pm(p01, p23, W - 1), carry);
+        }
+        for (uint32_t p = min_len; p < max_len; ++p) {
+            uint8_t c0 = p < l0 ? s0[p] : 22, c1 = p < l1 ? s1[p] : 22;
+            uint8_t c2 = p < l2 ? s2[p] : 22, c3 = p < l3 ? s3[p] : 22;
+            const __m128i* p01 = P + (size_t)((uint32_t)c0 * 24u + (uint32_t)c1) * W;
+            const __m128i* p23 = P + (size_t)((uint32_t)c2 * 24u + (uint32_t)c3) * W;
+            __m256i carry;
+            V[0] = avx2_step_word0(V[0], avx2_load_pm(p01, p23, 0), &carry);
+            for (uint32_t w = 1; w + 1 < W; ++w) {
+                V[w] = avx2_step_word(V[w], avx2_load_pm(p01, p23, w), carry, &carry);
+            }
+            V[W - 1] = avx2_step_last(V[W - 1], avx2_load_pm(p01, p23, W - 1), carry);
+        }
+        for (uint32_t w = 0; w < W; ++w) avx2_popcnt_add(V[w], all_ones, acc);
+        break;
+    }
+    }
+    for (int k = 0; k < 4; ++k) out4[k] = acc[k];
+}
+
+void famsa_cpu_lcs_avx2_pm(
+    const uint64_t* U,
+    const uint64_t* pair_u,
+    uint32_t W,
+    const uint8_t* const* target_seqs,
+    const uint32_t* target_lens,
+    uint32_t n_targets,
+    uint32_t* out_lcs)
+{
+    if (W == 0) {
+        for (uint32_t i = 0; i < n_targets; ++i) out_lcs[i] = 0;
+        return;
+    }
+    const __m128i* P = (const __m128i*)pair_u;
+    uint32_t i = 0;
+    if (W <= 4) {
+        for (; i + 8 <= n_targets; i += 8) {
+            lcs_avx2_pm_block8(P, W, target_seqs + i, target_lens + i, out_lcs + i);
+        }
+    }
+    for (; i + 4 <= n_targets; i += 4) {
+        lcs_avx2_pm_block4(
+            P, W,
             target_seqs[i + 0], target_lens[i + 0],
             target_seqs[i + 1], target_lens[i + 1],
             target_seqs[i + 2], target_lens[i + 2],

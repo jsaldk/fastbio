@@ -192,86 +192,187 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
         }
     }
 
-    let mut rem_u: Vec<u32> = (1..n as u32).collect();
-    let mut rem_d: Vec<f64> = vec![f64::MAX; n - 1];
-    let mut rem_k: Vec<u64> = vec![u64::MAX; n - 1];
-    let mut rem_p: Vec<u32> = vec![0u32; n - 1];
+    // Group adjacent identical sequences (seqs is sorted by length desc, then lexicographically).
+    // Duplicate-skip theorem: if x > cur has identical data and was already relaxed, then for
+    // every remaining u, dist(x, u) == dist(cur, u) and pack_pair_key(x, u) < pack_pair_key(cur, u),
+    // so relaxing cur cannot update any distance or tie-break key.
+    let mut dup_group = vec![0u32; n];
+    let mut n_groups = 1usize;
+    for i in 1..n {
+        if seqs[i].data != seqs[i - 1].data {
+            n_groups += 1;
+        }
+        dup_group[i] = (n_groups - 1) as u32;
+    }
+    let mut group_max_visited = vec![-1i32; n_groups];
+
     let mut edges: Vec<MstEdge> = Vec::with_capacity(n - 1);
 
     let avail_cpus = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(1);
     let n_threads = rayon::current_num_threads().min(avail_cpus).max(1);
     let max_w = max_len.div_ceil(64).max(1);
     let work_est = (n as u64) * (n as u64) * (max_w as u64);
+    // 128-bit pair masks fit in L1/L2 for W<=4 and amortize over large remaining target sets.
+    let use_pm_isa = unsafe { crate::lcs::famsa_cpu_detect_isa() == 1 };
+    let pm_max_w: usize = if use_pm_isa { 4 } else { 0 };
+
+    #[inline(always)]
+    fn compact_partition(
+        my_u: &mut Vec<u32>,
+        my_len: &mut Vec<u32>,
+        my_ptr: &mut Vec<*const u8>,
+        my_d: &mut Vec<f64>,
+        my_k: &mut Vec<u64>,
+        my_p: &mut Vec<u32>,
+        removed: &mut usize,
+    ) {
+        if *removed * 4 < my_len.len() || *removed < 32 {
+            return;
+        }
+        let mut dst = 0usize;
+        for src in 0..my_len.len() {
+            if my_len[src] != u32::MAX {
+                my_u[dst] = my_u[src];
+                my_len[dst] = my_len[src];
+                my_ptr[dst] = my_ptr[src];
+                my_d[dst] = my_d[src];
+                my_k[dst] = my_k[src];
+                my_p[dst] = my_p[src];
+                dst += 1;
+            }
+        }
+        my_u.truncate(dst);
+        my_len.truncate(dst);
+        my_ptr.truncate(dst);
+        my_d.truncate(dst);
+        my_k.truncate(dst);
+        my_p.truncate(dst);
+        *removed = 0;
+    }
+
+    #[inline(always)]
+    fn rescan_best(
+        my_u: &[u32],
+        my_d: &[f64],
+        my_k: &[u64],
+        my_p: &[u32],
+    ) -> (f64, u64, usize, u32, u32) {
+        let mut best_d = f64::MAX;
+        let mut best_k = u64::MAX;
+        let mut best_pos = 0usize;
+        let mut found = false;
+        for (pos, &du) in my_d.iter().enumerate() {
+            if du <= best_d && (du < best_d || my_k[pos] < best_k) {
+                best_d = du;
+                best_k = my_k[pos];
+                best_pos = pos;
+                found = true;
+            }
+        }
+        if found {
+            (best_d, best_k, best_pos, my_u[best_pos], my_p[best_pos])
+        } else {
+            (f64::MAX, u64::MAX, 0, 0, 0)
+        }
+    }
 
     // Single-threaded fast path (skip thread-spawn overhead on tiny work)
     if n_threads == 1 || n < 256 || work_est < 4_000_000 {
+        let mut rem_u: Vec<u32> = (1..n as u32).collect();
+        let mut rem_len: Vec<u32> = (1..n).map(|i| lens[i]).collect();
+        let mut rem_ptr: Vec<*const u8> = (1..n).map(|i| seqs[i].data.as_ptr()).collect();
+        let mut rem_d: Vec<f64> = vec![f64::MAX; n - 1];
+        let mut rem_k: Vec<u64> = vec![u64::MAX; n - 1];
+        let mut rem_p: Vec<u32> = vec![0u32; n - 1];
+        let mut removed = 0usize;
+
         let mut cur: usize = 0;
         let mut u_buf = Vec::<u64>::new();
+        let mut pair_buf = Vec::<u64>::new();
         let mut ptrs_buf = Vec::<*const u8>::new();
         let mut lens_buf = Vec::<u32>::new();
         let mut lcs_buf = Vec::<u32>::new();
         let mut idx_buf = Vec::<usize>::new();
 
         for _step in 0..(n - 1) {
-            let q_seq = seqs[cur].data.as_slice();
-            let q_len = lens[cur];
-            let w = q_len.div_ceil(64).max(1);
-            u_buf.resize(25 * w as usize, 0);
-            unsafe {
-                crate::lcs::famsa_cpu_build_bitmasks_u64(q_seq.as_ptr(), q_len, u_buf.as_mut_ptr(), w);
-            }
-
-            ptrs_buf.clear();
-            lens_buf.clear();
-            idx_buf.clear();
-            for (pos, (&u32_id, &cur_best)) in rem_u.iter().zip(rem_d.iter()).enumerate() {
-                let u = u32_id as usize;
-                if min_dist_lut(q_len, lens[u], measure, &pow075_lut) <= cur_best {
-                    idx_buf.push(pos);
-                    ptrs_buf.push(seqs[u].data.as_ptr());
-                    lens_buf.push(lens[u]);
-                }
-            }
-            if !idx_buf.is_empty() {
-                lcs_buf.resize(idx_buf.len(), 0);
+            let gid = dup_group[cur] as usize;
+            let is_noop = group_max_visited[gid] > cur as i32;
+            if !is_noop {
+                group_max_visited[gid] = cur as i32;
+                let q_seq = seqs[cur].data.as_slice();
+                let q_len = lens[cur];
+                let w = q_len.div_ceil(64).max(1);
+                u_buf.resize(25 * w as usize, 0);
                 unsafe {
-                    crate::lcs::famsa_cpu_lcs_one_vs_many(
-                        u_buf.as_ptr(),
-                        w,
-                        ptrs_buf.as_ptr(),
-                        lens_buf.as_ptr(),
-                        idx_buf.len() as u32,
-                        lcs_buf.as_mut_ptr(),
-                    );
+                    crate::lcs::famsa_cpu_build_bitmasks_u64(q_seq.as_ptr(), q_len, u_buf.as_mut_ptr(), w);
                 }
-                for k in 0..idx_buf.len() {
-                    let pos = idx_buf[k];
-                    let u = rem_u[pos];
-                    let d = dist_lut(lcs_buf[k], q_len, lens_buf[k], measure, &pow075_lut);
-                    let key = pack_pair_key(cur as u32, u);
-                    if d < rem_d[pos] || (d == rem_d[pos] && key < rem_k[pos]) {
-                        rem_d[pos] = d;
-                        rem_k[pos] = key;
-                        rem_p[pos] = cur as u32;
+
+                ptrs_buf.clear();
+                lens_buf.clear();
+                idx_buf.clear();
+                // rem_len is monotonically non-increasing: cache min_dist_lut across equal-length runs.
+                let mut prev_l = u32::MAX;
+                let mut lb = 0.0f64;
+                for pos in 0..rem_len.len() {
+                    let l_u = rem_len[pos];
+                    if l_u == u32::MAX {
+                        continue;
+                    }
+                    if l_u != prev_l {
+                        prev_l = l_u;
+                        lb = min_dist_lut(q_len, l_u, measure, &pow075_lut);
+                    }
+                    if lb <= rem_d[pos] {
+                        idx_buf.push(pos);
+                        ptrs_buf.push(rem_ptr[pos]);
+                        lens_buf.push(l_u);
+                    }
+                }
+                if !idx_buf.is_empty() {
+                    let pm_ptr = if (w as usize) <= pm_max_w && idx_buf.len() >= 512 {
+                        pair_buf.resize(24 * 24 * (w as usize) * 2, 0);
+                        unsafe {
+                            crate::lcs::famsa_cpu_build_pair_masks_u128(
+                                u_buf.as_ptr(),
+                                w,
+                                pair_buf.as_mut_ptr(),
+                            );
+                        }
+                        pair_buf.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    };
+                    lcs_buf.resize(idx_buf.len(), 0);
+                    unsafe {
+                        crate::lcs::famsa_cpu_lcs_one_vs_many_pm(
+                            u_buf.as_ptr(),
+                            pm_ptr,
+                            w,
+                            ptrs_buf.as_ptr(),
+                            lens_buf.as_ptr(),
+                            idx_buf.len() as u32,
+                            lcs_buf.as_mut_ptr(),
+                        );
+                    }
+                    for k in 0..idx_buf.len() {
+                        let pos = idx_buf[k];
+                        let u = rem_u[pos];
+                        let d = dist_lut(lcs_buf[k], q_len, lens_buf[k], measure, &pow075_lut);
+                        let key = pack_pair_key(cur as u32, u);
+                        if d < rem_d[pos] || (d == rem_d[pos] && key < rem_k[pos]) {
+                            rem_d[pos] = d;
+                            rem_k[pos] = key;
+                            rem_p[pos] = cur as u32;
+                        }
                     }
                 }
             }
 
-            let mut best_d = f64::MAX;
-            let mut best_k = u64::MAX;
-            let mut best_pos = 0usize;
-            for (pos, (&du, &ku)) in rem_d.iter().zip(rem_k.iter()).enumerate() {
-                if du < best_d || (du == best_d && ku < best_k) {
-                    best_d = du;
-                    best_k = ku;
-                    best_pos = pos;
-                }
-            }
-
-            let next_u = rem_u.swap_remove(best_pos);
-            let d_edge = rem_d.swap_remove(best_pos);
-            let _ = rem_k.swap_remove(best_pos);
-            let par = rem_p.swap_remove(best_pos);
+            let (d_edge, _, best_pos, next_u, par) = rescan_best(&rem_u, &rem_d, &rem_k, &rem_p);
+            rem_len[best_pos] = u32::MAX;
+            rem_d[best_pos] = f64::INFINITY;
+            removed += 1;
+            compact_partition(&mut rem_u, &mut rem_len, &mut rem_ptr, &mut rem_d, &mut rem_k, &mut rem_p, &mut removed);
             edges.push(MstEdge { u: par.min(next_u), v: par.max(next_u), dist: d_edge });
             cur = next_u as usize;
         }
@@ -281,27 +382,33 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
     // Hybrid spin-yield persistent parallel Prim MST:
     // Main thread owns partition 0 and (n_workers - 1) helper threads own partitions 1..n_workers,
     // so total active threads <= n_workers <= available_parallelism (never oversubscribed).
-    // Hybrid 256-spin + yield_now() backoff keeps zero-futex latency on dedicated CPUs while
-    // preventing livelock under cgroup limits or shared-node contention.
+    // Preserves descending length order via tombstone compaction so SIMD blocks have uniform lengths
+    // and length-pruning lower bounds can be cached across equal-length runs with zero serial work.
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let n_workers = n_threads.min(n / 64).max(1);
     let n_helpers = n_workers - 1;
     let mut part_u: Vec<Vec<u32>> = vec![Vec::new(); n_workers];
+    let mut part_len: Vec<Vec<u32>> = vec![Vec::new(); n_workers];
     let mut part_d: Vec<Vec<f64>> = vec![Vec::new(); n_workers];
     let mut part_k: Vec<Vec<u64>> = vec![Vec::new(); n_workers];
     let mut part_p: Vec<Vec<u32>> = vec![Vec::new(); n_workers];
     for i in 1..n {
         let w_id = (i - 1) % n_workers;
         part_u[w_id].push(i as u32);
+        part_len[w_id].push(lens[i]);
         part_d[w_id].push(f64::MAX);
         part_k[w_id].push(u64::MAX);
         part_p[w_id].push(0u32);
     }
 
     let shared_u_buf = vec![0u64; 25 * max_w];
+    let pm_words = max_w.min(pm_max_w);
+    let shared_pm_buf = vec![0u64; 24 * 24 * pm_words * 2];
     let shared_cur = AtomicUsize::new(0);
     let shared_w = AtomicUsize::new(1);
+    let shared_has_pm = AtomicBool::new(false);
+    let shared_noop = AtomicBool::new(false);
     let shared_epoch = AtomicUsize::new(0);
     let shared_done_cnt = AtomicUsize::new(0);
     let shared_stop = AtomicBool::new(false);
@@ -322,23 +429,30 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
         .collect();
 
     let u_buf_ptr = shared_u_buf.as_ptr() as usize;
+    let pm_buf_ptr = shared_pm_buf.as_ptr() as usize;
     let bests_ptr = worker_bests.as_mut_ptr() as usize;
     let lut_ref = pow075_lut.as_slice();
     let lens_ref = lens.as_slice();
 
     let mut main_u = std::mem::take(&mut part_u[0]);
+    let mut main_len = std::mem::take(&mut part_len[0]);
+    let mut main_ptr: Vec<*const u8> = main_u.iter().map(|&u| seqs[u as usize].data.as_ptr()).collect();
     let mut main_d = std::mem::take(&mut part_d[0]);
     let mut main_k = std::mem::take(&mut part_k[0]);
     let mut main_p = std::mem::take(&mut part_p[0]);
+    let mut main_removed = 0usize;
 
     std::thread::scope(|s| {
         for wid in 1..n_workers {
             let mut my_u = std::mem::take(&mut part_u[wid]);
+            let mut my_len = std::mem::take(&mut part_len[wid]);
             let mut my_d = std::mem::take(&mut part_d[wid]);
             let mut my_k = std::mem::take(&mut part_k[wid]);
             let mut my_p = std::mem::take(&mut part_p[wid]);
             let shared_cur = &shared_cur;
             let shared_w = &shared_w;
+            let shared_has_pm = &shared_has_pm;
+            let shared_noop = &shared_noop;
             let shared_epoch = &shared_epoch;
             let shared_done_cnt = &shared_done_cnt;
             let shared_stop = &shared_stop;
@@ -346,11 +460,14 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
             let shared_remove_pos = &shared_remove_pos;
 
             s.spawn(move || {
+                let mut my_ptr: Vec<*const u8> = my_u.iter().map(|&u| seqs[u as usize].data.as_ptr()).collect();
+                let mut removed = 0usize;
                 let mut ptrs_buf = Vec::<*const u8>::with_capacity(my_u.len());
                 let mut lens_buf = Vec::<u32>::with_capacity(my_u.len());
                 let mut lcs_buf = Vec::<u32>::with_capacity(my_u.len());
                 let mut idx_buf = Vec::<usize>::with_capacity(my_u.len());
                 let mut local_epoch = 0usize;
+                let mut cached_best = (f64::MAX, u64::MAX, 0usize, 0u32, 0u32);
 
                 loop {
                     let mut spins = 0u32;
@@ -367,36 +484,69 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                     }
                     local_epoch += 1;
 
-                    if shared_remove_worker.load(Ordering::Relaxed) == wid {
+                    let is_remove_me = shared_remove_worker.load(Ordering::Relaxed) == wid;
+                    if is_remove_me {
                         let rpos = shared_remove_pos.load(Ordering::Relaxed);
-                        my_u.swap_remove(rpos);
-                        my_d.swap_remove(rpos);
-                        my_k.swap_remove(rpos);
-                        my_p.swap_remove(rpos);
+                        my_len[rpos] = u32::MAX;
+                        my_d[rpos] = f64::INFINITY;
+                        removed += 1;
+                        compact_partition(&mut my_u, &mut my_len, &mut my_ptr, &mut my_d, &mut my_k, &mut my_p, &mut removed);
+                    }
+
+                    if shared_noop.load(Ordering::Relaxed) {
+                        if is_remove_me {
+                            cached_best = rescan_best(&my_u, &my_d, &my_k, &my_p);
+                            unsafe {
+                                let slot = (bests_ptr as *mut WorkerBest).add(wid);
+                                (*slot).d = cached_best.0;
+                                (*slot).k = cached_best.1;
+                                (*slot).pos = cached_best.2;
+                                (*slot).u = cached_best.3;
+                                (*slot).par = cached_best.4;
+                            }
+                        }
+                        shared_done_cnt.fetch_add(1, Ordering::Release);
+                        continue;
                     }
 
                     let cur = shared_cur.load(Ordering::Relaxed);
                     let w = shared_w.load(Ordering::Relaxed) as u32;
                     let q_len = lens_ref[cur];
                     let u_ptr = u_buf_ptr as *const u64;
+                    let pm_ptr = if shared_has_pm.load(Ordering::Relaxed) {
+                        pm_buf_ptr as *const u64
+                    } else {
+                        std::ptr::null()
+                    };
 
                     ptrs_buf.clear();
                     lens_buf.clear();
                     idx_buf.clear();
-                    for (pos, (&u32_id, &cur_best)) in my_u.iter().zip(my_d.iter()).enumerate() {
-                        let u = u32_id as usize;
-                        if min_dist_lut(q_len, lens_ref[u], measure, lut_ref) <= cur_best {
+                    let mut prev_l = u32::MAX;
+                    let mut lb = 0.0f64;
+                    for pos in 0..my_len.len() {
+                        let l_u = my_len[pos];
+                        if l_u == u32::MAX {
+                            continue;
+                        }
+                        if l_u != prev_l {
+                            prev_l = l_u;
+                            lb = min_dist_lut(q_len, l_u, measure, lut_ref);
+                        }
+                        if lb <= my_d[pos] {
                             idx_buf.push(pos);
-                            ptrs_buf.push(seqs[u].data.as_ptr());
-                            lens_buf.push(lens_ref[u]);
+                            ptrs_buf.push(my_ptr[pos]);
+                            lens_buf.push(l_u);
                         }
                     }
 
+                    let mut best_dirty = false;
                     if !idx_buf.is_empty() {
                         lcs_buf.resize(idx_buf.len(), 0);
                         unsafe {
-                            crate::lcs::famsa_cpu_lcs_one_vs_many(
+                            crate::lcs::famsa_cpu_lcs_one_vs_many_pm(
                                 u_ptr,
+                                pm_ptr,
                                 w,
                                 ptrs_buf.as_ptr(),
                                 lens_buf.as_ptr(),
@@ -404,41 +554,50 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                                 lcs_buf.as_mut_ptr(),
                             );
                         }
-                        for k in 0..idx_buf.len() {
-                            let pos = idx_buf[k];
-                            let u = my_u[pos];
-                            let d = dist_lut(lcs_buf[k], q_len, lens_buf[k], measure, lut_ref);
-                            let key = pack_pair_key(cur as u32, u);
-                            if d < my_d[pos] || (d == my_d[pos] && key < my_k[pos]) {
-                                my_d[pos] = d;
-                                my_k[pos] = key;
-                                my_p[pos] = cur as u32;
+                        if !is_remove_me {
+                            for k in 0..idx_buf.len() {
+                                let pos = idx_buf[k];
+                                let u = my_u[pos];
+                                let d = dist_lut(lcs_buf[k], q_len, lens_buf[k], measure, lut_ref);
+                                let key = pack_pair_key(cur as u32, u);
+                                if d < my_d[pos] || (d == my_d[pos] && key < my_k[pos]) {
+                                    my_d[pos] = d;
+                                    my_k[pos] = key;
+                                    my_p[pos] = cur as u32;
+                                    if d < cached_best.0 || (d == cached_best.0 && key < cached_best.1) {
+                                        cached_best = (d, key, pos, u, cur as u32);
+                                        best_dirty = true;
+                                    }
+                                }
+                            }
+                        } else {
+                            for k in 0..idx_buf.len() {
+                                let pos = idx_buf[k];
+                                let u = my_u[pos];
+                                let d = dist_lut(lcs_buf[k], q_len, lens_buf[k], measure, lut_ref);
+                                let key = pack_pair_key(cur as u32, u);
+                                if d < my_d[pos] || (d == my_d[pos] && key < my_k[pos]) {
+                                    my_d[pos] = d;
+                                    my_k[pos] = key;
+                                    my_p[pos] = cur as u32;
+                                }
                             }
                         }
                     }
 
-                    let mut best_d = f64::MAX;
-                    let mut best_k = u64::MAX;
-                    let mut best_pos = 0usize;
-                    let mut best_u = 0u32;
-                    let mut best_par = 0u32;
-                    for (pos, (&du, &ku)) in my_d.iter().zip(my_k.iter()).enumerate() {
-                        if du < best_d || (du == best_d && ku < best_k) {
-                            best_d = du;
-                            best_k = ku;
-                            best_pos = pos;
-                            best_u = my_u[pos];
-                            best_par = my_p[pos];
-                        }
+                    if is_remove_me {
+                        cached_best = rescan_best(&my_u, &my_d, &my_k, &my_p);
+                        best_dirty = true;
                     }
-
-                    unsafe {
-                        let slot = (bests_ptr as *mut WorkerBest).add(wid);
-                        (*slot).d = best_d;
-                        (*slot).k = best_k;
-                        (*slot).pos = best_pos;
-                        (*slot).u = best_u;
-                        (*slot).par = best_par;
+                    if best_dirty {
+                        unsafe {
+                            let slot = (bests_ptr as *mut WorkerBest).add(wid);
+                            (*slot).d = cached_best.0;
+                            (*slot).k = cached_best.1;
+                            (*slot).pos = cached_best.2;
+                            (*slot).u = cached_best.3;
+                            (*slot).par = cached_best.4;
+                        }
                     }
 
                     shared_done_cnt.fetch_add(1, Ordering::Release);
@@ -451,98 +610,191 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
         let mut lens_buf = Vec::<u32>::with_capacity(main_u.len());
         let mut lcs_buf = Vec::<u32>::with_capacity(main_u.len());
         let mut idx_buf = Vec::<usize>::with_capacity(main_u.len());
+        let mut main_cached_best = (f64::MAX, u64::MAX, 0usize, 0u32, 0u32);
 
         let mut cur: usize = 0;
-        for step in 0..(n - 1) {
-            let q_seq = seqs[cur].data.as_slice();
-            let q_len = lens_ref[cur];
-            let w = q_len.div_ceil(64).max(1);
-            unsafe {
-                crate::lcs::famsa_cpu_build_bitmasks_u64(
-                    q_seq.as_ptr(),
-                    q_len,
-                    u_buf_ptr as *mut u64,
-                    w,
-                );
-            }
-            shared_cur.store(cur, Ordering::Relaxed);
-            shared_w.store(w as usize, Ordering::Relaxed);
-            shared_done_cnt.store(0, Ordering::Relaxed);
-            shared_epoch.store(step + 1, Ordering::Release);
+        let mut epoch: usize = 0;
+        let mut prev_best_w: usize = usize::MAX;
+        let mut prev_best_pos: usize = 0;
 
-            // Process partition 0 on the main thread while helpers process 1..n_workers
-            if shared_remove_worker.load(Ordering::Relaxed) == 0 {
-                let rpos = shared_remove_pos.load(Ordering::Relaxed);
-                main_u.swap_remove(rpos);
-                main_d.swap_remove(rpos);
-                main_k.swap_remove(rpos);
-                main_p.swap_remove(rpos);
-            }
-            ptrs_buf.clear();
-            lens_buf.clear();
-            idx_buf.clear();
-            for (pos, (&u32_id, &cur_best)) in main_u.iter().zip(main_d.iter()).enumerate() {
-                let u = u32_id as usize;
-                if min_dist_lut(q_len, lens_ref[u], measure, lut_ref) <= cur_best {
-                    idx_buf.push(pos);
-                    ptrs_buf.push(seqs[u].data.as_ptr());
-                    lens_buf.push(lens_ref[u]);
-                }
-            }
-            if !idx_buf.is_empty() {
-                lcs_buf.resize(idx_buf.len(), 0);
-                unsafe {
-                    crate::lcs::famsa_cpu_lcs_one_vs_many(
-                        u_buf_ptr as *const u64,
-                        w,
-                        ptrs_buf.as_ptr(),
-                        lens_buf.as_ptr(),
-                        idx_buf.len() as u32,
-                        lcs_buf.as_mut_ptr(),
+        for step in 0..(n - 1) {
+            let gid = dup_group[cur] as usize;
+            let is_noop = group_max_visited[gid] > cur as i32;
+
+            if is_noop {
+                if prev_best_w == 0 {
+                    main_len[prev_best_pos] = u32::MAX;
+                    main_d[prev_best_pos] = f64::INFINITY;
+                    main_removed += 1;
+                    compact_partition(
+                        &mut main_u, &mut main_len, &mut main_ptr,
+                        &mut main_d, &mut main_k, &mut main_p, &mut main_removed,
                     );
-                }
-                for k in 0..idx_buf.len() {
-                    let pos = idx_buf[k];
-                    let u = main_u[pos];
-                    let d = dist_lut(lcs_buf[k], q_len, lens_buf[k], measure, lut_ref);
-                    let key = pack_pair_key(cur as u32, u);
-                    if d < main_d[pos] || (d == main_d[pos] && key < main_k[pos]) {
-                        main_d[pos] = d;
-                        main_k[pos] = key;
-                        main_p[pos] = cur as u32;
+                    main_cached_best = rescan_best(&main_u, &main_d, &main_k, &main_p);
+                    unsafe {
+                        let slot = bests_ptr as *mut WorkerBest;
+                        (*slot).d = main_cached_best.0;
+                        (*slot).k = main_cached_best.1;
+                        (*slot).pos = main_cached_best.2;
+                        (*slot).u = main_cached_best.3;
+                        (*slot).par = main_cached_best.4;
+                    }
+                } else {
+                    shared_remove_worker.store(prev_best_w, Ordering::Relaxed);
+                    shared_remove_pos.store(prev_best_pos, Ordering::Relaxed);
+                    shared_noop.store(true, Ordering::Relaxed);
+                    shared_done_cnt.store(0, Ordering::Relaxed);
+                    epoch += 1;
+                    shared_epoch.store(epoch, Ordering::Release);
+
+                    let mut spins = 0u32;
+                    while shared_done_cnt.load(Ordering::Acquire) < n_helpers {
+                        spins = spins.wrapping_add(1);
+                        if (spins & 255) == 0 {
+                            std::thread::yield_now();
+                        } else {
+                            std::hint::spin_loop();
+                        }
                     }
                 }
-            }
-            let mut m_best_d = f64::MAX;
-            let mut m_best_k = u64::MAX;
-            let mut m_best_pos = 0usize;
-            let mut m_best_u = 0u32;
-            let mut m_best_par = 0u32;
-            for (pos, (&du, &ku)) in main_d.iter().zip(main_k.iter()).enumerate() {
-                if du < m_best_d || (du == m_best_d && ku < m_best_k) {
-                    m_best_d = du;
-                    m_best_k = ku;
-                    m_best_pos = pos;
-                    m_best_u = main_u[pos];
-                    m_best_par = main_p[pos];
+            } else {
+                group_max_visited[gid] = cur as i32;
+                let q_seq = seqs[cur].data.as_slice();
+                let q_len = lens_ref[cur];
+                let w = q_len.div_ceil(64).max(1);
+                unsafe {
+                    crate::lcs::famsa_cpu_build_bitmasks_u64(
+                        q_seq.as_ptr(),
+                        q_len,
+                        u_buf_ptr as *mut u64,
+                        w,
+                    );
                 }
-            }
-            unsafe {
-                let slot = bests_ptr as *mut WorkerBest;
-                (*slot).d = m_best_d;
-                (*slot).k = m_best_k;
-                (*slot).pos = m_best_pos;
-                (*slot).u = m_best_u;
-                (*slot).par = m_best_par;
-            }
+                let rem_active = (n - 1).saturating_sub(step);
+                let has_pm = (w as usize) <= pm_words && rem_active >= 8192;
+                if has_pm {
+                    unsafe {
+                        crate::lcs::famsa_cpu_build_pair_masks_u128(
+                            u_buf_ptr as *const u64,
+                            w,
+                            pm_buf_ptr as *mut u64,
+                        );
+                    }
+                }
 
-            let mut spins = 0u32;
-            while shared_done_cnt.load(Ordering::Acquire) < n_helpers {
-                spins = spins.wrapping_add(1);
-                if (spins & 255) == 0 {
-                    std::thread::yield_now();
-                } else {
-                    std::hint::spin_loop();
+                shared_remove_worker.store(prev_best_w, Ordering::Relaxed);
+                shared_remove_pos.store(prev_best_pos, Ordering::Relaxed);
+                shared_noop.store(false, Ordering::Relaxed);
+                shared_cur.store(cur, Ordering::Relaxed);
+                shared_w.store(w as usize, Ordering::Relaxed);
+                shared_has_pm.store(has_pm, Ordering::Relaxed);
+                shared_done_cnt.store(0, Ordering::Relaxed);
+                epoch += 1;
+                shared_epoch.store(epoch, Ordering::Release);
+
+                // Process partition 0 on the main thread while helpers process 1..n_workers
+                let is_remove_me = prev_best_w == 0;
+                if is_remove_me {
+                    main_len[prev_best_pos] = u32::MAX;
+                    main_d[prev_best_pos] = f64::INFINITY;
+                    main_removed += 1;
+                    compact_partition(
+                        &mut main_u, &mut main_len, &mut main_ptr,
+                        &mut main_d, &mut main_k, &mut main_p, &mut main_removed,
+                    );
+                }
+                ptrs_buf.clear();
+                lens_buf.clear();
+                idx_buf.clear();
+                let mut prev_l = u32::MAX;
+                let mut lb = 0.0f64;
+                for pos in 0..main_len.len() {
+                    let l_u = main_len[pos];
+                    if l_u == u32::MAX {
+                        continue;
+                    }
+                    if l_u != prev_l {
+                        prev_l = l_u;
+                        lb = min_dist_lut(q_len, l_u, measure, lut_ref);
+                    }
+                    if lb <= main_d[pos] {
+                        idx_buf.push(pos);
+                        ptrs_buf.push(main_ptr[pos]);
+                        lens_buf.push(l_u);
+                    }
+                }
+                let mut main_dirty = false;
+                if !idx_buf.is_empty() {
+                    let pm_ptr = if has_pm {
+                        pm_buf_ptr as *const u64
+                    } else {
+                        std::ptr::null()
+                    };
+                    lcs_buf.resize(idx_buf.len(), 0);
+                    unsafe {
+                        crate::lcs::famsa_cpu_lcs_one_vs_many_pm(
+                            u_buf_ptr as *const u64,
+                            pm_ptr,
+                            w,
+                            ptrs_buf.as_ptr(),
+                            lens_buf.as_ptr(),
+                            idx_buf.len() as u32,
+                            lcs_buf.as_mut_ptr(),
+                        );
+                    }
+                    if !is_remove_me {
+                        for k in 0..idx_buf.len() {
+                            let pos = idx_buf[k];
+                            let u = main_u[pos];
+                            let d = dist_lut(lcs_buf[k], q_len, lens_buf[k], measure, lut_ref);
+                            let key = pack_pair_key(cur as u32, u);
+                            if d < main_d[pos] || (d == main_d[pos] && key < main_k[pos]) {
+                                main_d[pos] = d;
+                                main_k[pos] = key;
+                                main_p[pos] = cur as u32;
+                                if d < main_cached_best.0 || (d == main_cached_best.0 && key < main_cached_best.1) {
+                                    main_cached_best = (d, key, pos, u, cur as u32);
+                                    main_dirty = true;
+                                }
+                            }
+                        }
+                    } else {
+                        for k in 0..idx_buf.len() {
+                            let pos = idx_buf[k];
+                            let u = main_u[pos];
+                            let d = dist_lut(lcs_buf[k], q_len, lens_buf[k], measure, lut_ref);
+                            let key = pack_pair_key(cur as u32, u);
+                            if d < main_d[pos] || (d == main_d[pos] && key < main_k[pos]) {
+                                main_d[pos] = d;
+                                main_k[pos] = key;
+                                main_p[pos] = cur as u32;
+                            }
+                        }
+                    }
+                }
+                if is_remove_me {
+                    main_cached_best = rescan_best(&main_u, &main_d, &main_k, &main_p);
+                    main_dirty = true;
+                }
+                if main_dirty {
+                    unsafe {
+                        let slot = bests_ptr as *mut WorkerBest;
+                        (*slot).d = main_cached_best.0;
+                        (*slot).k = main_cached_best.1;
+                        (*slot).pos = main_cached_best.2;
+                        (*slot).u = main_cached_best.3;
+                        (*slot).par = main_cached_best.4;
+                    }
+                }
+
+                let mut spins = 0u32;
+                while shared_done_cnt.load(Ordering::Acquire) < n_helpers {
+                    spins = spins.wrapping_add(1);
+                    if (spins & 255) == 0 {
+                        std::thread::yield_now();
+                    } else {
+                        std::hint::spin_loop();
+                    }
                 }
             }
 
@@ -569,8 +821,8 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                 v: best_par.max(best_u),
                 dist: best_d,
             });
-            shared_remove_worker.store(best_w, Ordering::Relaxed);
-            shared_remove_pos.store(best_pos, Ordering::Relaxed);
+            prev_best_w = best_w;
+            prev_best_pos = best_pos;
             cur = best_u as usize;
         }
 

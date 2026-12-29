@@ -1,8 +1,8 @@
 use famsa_fast::lcs::{
-    calc_dist_f64, calc_pid_f32, famsa_cpu_build_bitmasks_u64, famsa_cpu_dp_row_profprof,
-    famsa_cpu_dp_row_profprof_scalar, famsa_cpu_dp_row_seqprof, famsa_cpu_dp_row_seqprof_scalar,
-    famsa_cpu_dp_row_seqseq, famsa_cpu_dp_row_seqseq_scalar, famsa_cpu_lcs_one_vs_many,
-    famsa_cpu_lcs_scalar,
+    calc_dist_f64, calc_pid_f32, famsa_cpu_build_bitmasks_u64, famsa_cpu_build_pair_masks_u128,
+    famsa_cpu_dp_row_profprof, famsa_cpu_dp_row_profprof_scalar, famsa_cpu_dp_row_seqprof,
+    famsa_cpu_dp_row_seqprof_scalar, famsa_cpu_dp_row_seqseq, famsa_cpu_dp_row_seqseq_scalar,
+    famsa_cpu_lcs_one_vs_many, famsa_cpu_lcs_one_vs_many_pm, famsa_cpu_lcs_scalar,
 };
 use famsa_fast::params::{DistanceMeasure, GuideTreeHeuristic, GuideTreeMethod, MedoidParams, Params};
 use famsa_fast::profile::run_progressive_alignment;
@@ -74,6 +74,52 @@ fn lcs_simd_matches_scalar_multiword() {
     }
     assert_eq!(out_scalar, out_simd);
     assert_eq!(out_simd[0], q.data.len() as u32);
+}
+
+#[test]
+fn lcs_pair_mask_matches_scalar_across_widths() {
+    let alphabet = b"ARNDCQEGHILKMFPSTWYVBZX*";
+    for w_target in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15] {
+        let q_len = (w_target - 1) * 64 + 17;
+        let q_raw: Vec<u8> = (0..q_len).map(|i| alphabet[(i * 7 + w_target) % alphabet.len()]).collect();
+        let q = make_seq("q", &q_raw, 0);
+        let mut targets = Vec::new();
+        for k in 0..19usize {
+            let t_len = (q_len / 2 + k * 7).max(5);
+            let t_raw: Vec<u8> = (0..t_len)
+                .map(|i| alphabet[(i * 5 + k * 3 + w_target) % alphabet.len()])
+                .collect();
+            targets.push(make_seq(&format!("t{k}"), &t_raw, k + 1));
+        }
+        let w = (q.data.len() as u32).div_ceil(64).max(1);
+        let mut u_buf = vec![0u64; 25 * w as usize];
+        let mut pair_buf = vec![0u64; 24 * 24 * (w as usize) * 2];
+        unsafe {
+            famsa_cpu_build_bitmasks_u64(q.data.as_ptr(), q.data.len() as u32, u_buf.as_mut_ptr(), w);
+            famsa_cpu_build_pair_masks_u128(u_buf.as_ptr(), w, pair_buf.as_mut_ptr());
+        }
+        let ptrs: Vec<*const u8> = targets.iter().map(|t| t.data.as_ptr()).collect();
+        let lens: Vec<u32> = targets.iter().map(|t| t.data.len() as u32).collect();
+        let mut out_scalar = vec![0u32; targets.len()];
+        let mut out_direct = vec![0u32; targets.len()];
+        let mut out_pm = vec![0u32; targets.len()];
+        unsafe {
+            famsa_cpu_lcs_scalar(
+                u_buf.as_ptr(), w, ptrs.as_ptr(), lens.as_ptr(),
+                targets.len() as u32, out_scalar.as_mut_ptr(),
+            );
+            famsa_cpu_lcs_one_vs_many(
+                u_buf.as_ptr(), w, ptrs.as_ptr(), lens.as_ptr(),
+                targets.len() as u32, out_direct.as_mut_ptr(),
+            );
+            famsa_cpu_lcs_one_vs_many_pm(
+                u_buf.as_ptr(), pair_buf.as_ptr(), w, ptrs.as_ptr(), lens.as_ptr(),
+                targets.len() as u32, out_pm.as_mut_ptr(),
+            );
+        }
+        assert_eq!(out_scalar, out_direct, "direct SIMD LCS mismatch at W={w}");
+        assert_eq!(out_scalar, out_pm, "pair-mask LCS mismatch at W={w}");
+    }
 }
 
 #[test]
@@ -297,6 +343,110 @@ fn unordered_mst_edges_follow_prim_root() {
     ];
     let tree = mst_edges_to_tree(4, edges);
     assert_eq!(&tree[4..], &[(2, 1), (3, 4), (0, 5)]);
+}
+
+#[test]
+fn cpu_mst_duplicates_and_multithread_match_exact_prim() {
+    use famsa_fast::sequence::sort_sequences;
+    use famsa_fast::tree::{cpu_boruvka_mst, mst_edges_to_tree};
+
+    // Build ~900 sequences with max_w >= 6 so n >= 256 and work_est >= 4_000_000
+    // (guaranteed to exercise the parallel MST path) with heavy duplicate runs
+    // at index 0, middle, and tail.
+    let alphabet = b"ARNDCQEGHILKMFPSTWYV";
+    let mut seqs: Vec<Sequence> = Vec::new();
+    let mut st = 0xfeed_beef_1234_5678u64;
+    let mut next_u64 = || -> u64 {
+        st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        st
+    };
+    let mut idx = 0usize;
+    for grp in 0..260usize {
+        let len = 30 + ((grp * 23) % 340);
+        let raw: Vec<u8> = (0..len)
+            .map(|_| alphabet[(next_u64() >> 33) as usize % alphabet.len()])
+            .collect();
+        let copies = if grp == 0 || grp == 17 || grp == 259 { 7 } else if grp % 5 == 0 { 5 } else { 3 };
+        for _ in 0..copies {
+            seqs.push(make_seq(&format!("s{idx}"), &raw, idx));
+            idx += 1;
+        }
+    }
+    sort_sequences(&mut seqs);
+    for (i, s) in seqs.iter_mut().enumerate() {
+        s.sequence_no = i;
+    }
+    let refs: Vec<&Sequence> = seqs.iter().collect();
+    let n = refs.len();
+    let max_w = refs.iter().map(|s| s.data.len().div_ceil(64)).max().unwrap_or(1);
+    assert!(n >= 256 && (n as u64) * (n as u64) * (max_w as u64) >= 4_000_000);
+
+    // Reference exact single-threaded Prim using scalar LCS directly (no pruning, no dup-skip).
+    let measure = DistanceMeasure::Indel075DivLcs;
+    let mut in_tree = vec![false; n];
+    let mut best_d = vec![f64::MAX; n];
+    let mut best_k = vec![u64::MAX; n];
+    let mut best_p = vec![0u32; n];
+    in_tree[0] = true;
+    let mut cur = 0usize;
+    let mut ref_edges = Vec::with_capacity(n - 1);
+    let mut u_buf = Vec::<u64>::new();
+    let mut out_lcs = vec![0u32; n];
+    let ptrs: Vec<*const u8> = refs.iter().map(|s| s.data.as_ptr()).collect();
+    let lens: Vec<u32> = refs.iter().map(|s| s.data.len() as u32).collect();
+    for _ in 0..(n - 1) {
+        let q_len = lens[cur];
+        let w = q_len.div_ceil(64).max(1);
+        u_buf.resize(25 * w as usize, 0);
+        unsafe {
+            famsa_cpu_build_bitmasks_u64(refs[cur].data.as_ptr(), q_len, u_buf.as_mut_ptr(), w);
+            famsa_cpu_lcs_scalar(
+                u_buf.as_ptr(), w, ptrs.as_ptr(), lens.as_ptr(), n as u32, out_lcs.as_mut_ptr(),
+            );
+        }
+        let mut min_d = f64::MAX;
+        let mut min_k = u64::MAX;
+        let mut next_u = 0usize;
+        for u in 1..n {
+            if in_tree[u] {
+                continue;
+            }
+            let d = calc_dist_f64(out_lcs[u], q_len, lens[u], measure);
+            let a = (cur as u32).min(u as u32);
+            let b = (cur as u32).max(u as u32);
+            let key = !(((a as u64) << 32) | (b as u64));
+            if d < best_d[u] || (d == best_d[u] && key < best_k[u]) {
+                best_d[u] = d;
+                best_k[u] = key;
+                best_p[u] = cur as u32;
+            }
+            if best_d[u] < min_d || (best_d[u] == min_d && best_k[u] < min_k) {
+                min_d = best_d[u];
+                min_k = best_k[u];
+                next_u = u;
+            }
+        }
+        in_tree[next_u] = true;
+        let p = best_p[next_u];
+        ref_edges.push(famsa_fast::tree::MstEdge {
+            u: p.min(next_u as u32),
+            v: p.max(next_u as u32),
+            dist: min_d,
+        });
+        cur = next_u;
+    }
+    let ref_tree = mst_edges_to_tree(n, ref_edges);
+
+    let edges_mt = cpu_boruvka_mst(&refs, measure);
+    let tree_mt = mst_edges_to_tree(n, edges_mt);
+    assert_eq!(tree_mt, ref_tree, "parallel cpu_boruvka_mst diverged from exact Prim reference");
+
+    let pool1 = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    let tree_1t = pool1.install(|| {
+        let edges_1t = cpu_boruvka_mst(&refs, measure);
+        mst_edges_to_tree(n, edges_1t)
+    });
+    assert_eq!(tree_1t, ref_tree, "1t cpu_boruvka_mst diverged from exact Prim reference");
 }
 
 // Point FAMSA_252_TEST_DIR at FAMSA v2.5.2's test/adeno_fiber directory.

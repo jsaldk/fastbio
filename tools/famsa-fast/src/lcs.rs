@@ -9,8 +9,22 @@ extern "C" {
         out_u: *mut u64,
         w: u32,
     );
+    pub fn famsa_cpu_build_pair_masks_u128(
+        u: *const u64,
+        w: u32,
+        out_pair_u: *mut u64,
+    );
     pub fn famsa_cpu_lcs_one_vs_many(
         u: *const u64,
+        w: u32,
+        target_seqs: *const *const u8,
+        target_lens: *const u32,
+        n_targets: u32,
+        out_lcs: *mut u32,
+    );
+    pub fn famsa_cpu_lcs_one_vs_many_pm(
+        u: *const u64,
+        pair_u: *const u64,
         w: u32,
         target_seqs: *const *const u8,
         target_lens: *const u32,

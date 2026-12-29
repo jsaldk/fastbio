@@ -22,11 +22,43 @@ void famsa_cpu_build_bitmasks_u64(
     uint64_t* out_u,
     uint32_t W);
 
+// Build 24*24*W 128-bit pair masks from U[25 * W]:
+// out_pair_u[((c0 * 24 + c1) * W + w) * 2 + 0] = U[c0 * W + w]
+// out_pair_u[((c0 * 24 + c1) * W + w) * 2 + 1] = U[c1 * W + w]
+void famsa_cpu_build_pair_masks_u128(
+    const uint64_t* U,
+    uint32_t W,
+    uint64_t* out_pair_u);
+
+void famsa_cpu_build_pair_masks_u128_avx2(
+    const uint64_t* U,
+    uint32_t W,
+    uint64_t* out_pair_u);
+
 // Compute LCS between 1 query (bitmasks U[25 * W]) and n_targets target sequences.
 // Target sequences are given by pointers target_seqs[0..n_targets-1] and target_lens[0..n_targets-1].
 // Writes LCS lengths into out_lcs[0..n_targets-1].
 void famsa_cpu_lcs_one_vs_many(
     const uint64_t* U,
+    uint32_t W,
+    const uint8_t* const* target_seqs,
+    const uint32_t* target_lens,
+    uint32_t n_targets,
+    uint32_t* out_lcs);
+
+// Same as famsa_cpu_lcs_one_vs_many, using precomputed pair_u (when non-NULL) on AVX2.
+void famsa_cpu_lcs_one_vs_many_pm(
+    const uint64_t* U,
+    const uint64_t* pair_u,
+    uint32_t W,
+    const uint8_t* const* target_seqs,
+    const uint32_t* target_lens,
+    uint32_t n_targets,
+    uint32_t* out_lcs);
+
+void famsa_cpu_lcs_avx2_pm(
+    const uint64_t* U,
+    const uint64_t* pair_u,
     uint32_t W,
     const uint8_t* const* target_seqs,
     const uint32_t* target_lens,
