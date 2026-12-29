@@ -52,7 +52,8 @@ uint32_t mf_pair_post(const mf_hmm_t *h, const uint8_t *x, uint32_t lx,
                       uint32_t *offsets, mf_entry_t *entries, float *ea);
 
 /* Batched variant for SIMD lanes: computes `count` pairs. Same outputs as
- * repeated mf_pair_post. ent_cap per pair is lx*ly. */
+ * repeated mf_pair_post. ent_cap per pair is lx*ly. Each lane initializes
+ * both fields of entries[0..nnz) and never reads the unused capacity. */
 typedef struct mf_pair_task {
     const uint8_t *x;
     const uint8_t *y;
@@ -68,7 +69,7 @@ uint64_t mf_pair_batch_work_floats(const mf_pair_task_t *tasks, uint32_t count);
 
 /* One consistency iteration for pair (X,Y): writes updated probabilities in
  * the same order as the pair's existing entries (upstream ConsPair +
- * UpdateFromPost). acc scratch: max row nnz floats. */
+ * UpdateFromPost). acc scratch: seq_len[X] * seq_len[Y] floats. */
 void mf_cons_pair(const mf_sparse_store_t *s, uint32_t X, uint32_t Y,
                   float inv_n, float *out, float *acc);
 

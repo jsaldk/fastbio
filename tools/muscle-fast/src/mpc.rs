@@ -248,9 +248,10 @@ pub fn calc_posteriors_cpu(
                     if tmp_offs.len() < total_off_need {
                         tmp_offs.resize(total_off_need, 0);
                     }
-                    if tmp_ents.len() < total_ent_need {
-                        tmp_ents.resize(total_ent_need, MfEntry { p: 0.0, col: 0 });
-                    }
+                    // Each lane needs capacity for a dense result, but only
+                    // nnz entries are written. Leave the holes uninitialized.
+                    // len stays zero across batches, even when capacity grows.
+                    tmp_ents.reserve(total_ent_need);
 
                     tasks.clear();
                     let offs_base = tmp_offs.as_mut_ptr();
@@ -294,9 +295,14 @@ pub fn calc_posteriors_cpu(
                         let pidx = pair_index(n, i, j);
                         let nnz = tasks[k].nnz as usize;
                         let os = off_starts[k];
-                        let es = ent_starts[k];
                         let off_v = tmp_offs[os..os + off_stride].to_vec();
-                        let ent_v = tmp_ents[es..es + nnz].to_vec();
+                        assert!(nnz <= lx_usize * seq_len[j] as usize);
+                        // SAFETY: both scalar and SIMD extraction initialize p
+                        // and col for every entry in this lane's [0, nnz).
+                        // The allocation is unchanged until the copy completes.
+                        let ent_v = unsafe {
+                            std::slice::from_raw_parts(tasks[k].entries, nnz).to_vec()
+                        };
                         unsafe {
                             *(po_ptr as *mut Vec<u32>).add(pidx) = off_v;
                             *(pe_ptr as *mut Vec<MfEntry>).add(pidx) = ent_v;
@@ -308,6 +314,8 @@ pub fn calc_posteriors_cpu(
             });
         }
     });
+
+    drop(row_groups);
 
     // Concatenate into flat CSR arrays
     let mut row_off = vec![0u64; npairs];
@@ -329,6 +337,8 @@ pub fn calc_posteriors_cpu(
         pair_entries[p] = Vec::new();
     }
 
+    drop(pair_offsets);
+    drop(pair_entries);
     let mut sm = SparseMatrices {
         nseq: n,
         seq_len,
@@ -358,7 +368,6 @@ pub fn run_consistency_cpu(sm: &mut SparseMatrices, iters: u32, threads: usize) 
             pairs.push((i as u32, j as u32));
         }
     }
-    let max_len = *sm.seq_len.iter().max().unwrap_or(&0) as usize;
     let inv_n = 1.0f32 / (n as f32);
     let total_ent = sm.entries.len();
     let mut new_probs = vec![0.0f32; total_ent];
@@ -368,10 +377,17 @@ pub fn run_consistency_cpu(sm: &mut SparseMatrices, iters: u32, threads: usize) 
         let out_ptr = new_probs.as_mut_ptr() as usize;
         let ent_off_ref = &sm.ent_off;
         let pairs_ref = &pairs;
+        let lengths = &sm.seq_len;
         let store_ptr = &store as *const MfSparseStore as usize;
 
         parallel_for_chunks(npairs, 8, threads, |lo, hi| {
-            let mut acc = vec![0.0f32; (max_len * max_len).max(64)];
+            // The C kernel clears exactly LX * LY cells before reading.
+            // A single long outlier should not inflate every worker's scratch.
+            let cells = pairs_ref[lo..hi].iter()
+                .map(|&(x, y)| lengths[x as usize] as usize * lengths[y as usize] as usize)
+                .max()
+                .unwrap_or(0);
+            let mut acc = vec![0.0f32; cells.max(64)];
             let st = unsafe { &*(store_ptr as *const MfSparseStore) };
             for pidx in lo..hi {
                 let (x, y) = pairs_ref[pidx];
@@ -715,6 +731,7 @@ pub fn run_mpc_align(
     // 2. Guide tree (UPGMA5 biased + permutation)
     let t0 = Instant::now();
     let mut guide_tree = build_upgma5_biased(&labels, &ea_mat);
+    drop(ea_mat);
     guide_tree.perm(cfg.tree_perm);
     let (join1, join2) = guide_tree.join_order(&label_to_idx);
     timings.tree_s = t0.elapsed().as_secs_f64();
@@ -735,6 +752,11 @@ pub fn run_mpc_align(
         }
     } else {
         run_consistency_cpu(&mut sm, cfg.cons_iters, cfg.threads);
+        // Profile alignment reads only CSR in both sequence orientations.
+        sm.trow_off = Vec::new();
+        sm.toffsets = Vec::new();
+        sm.tentries = Vec::new();
+        sm.csr_to_csc = Vec::new();
     }
     timings.consistency_s = t0.elapsed().as_secs_f64();
 
