@@ -922,7 +922,12 @@ where
     preflight(&args)?;
     let pool = thread_pool(&args);
     let input = read_input(&args)?;
-    let (msa, seq_type) = align_prepared(&args, Cow::Owned(input), pool.as_ref(), progress)?;
+    // Plain text output, --treeout and --scoreout need only the tree
+    // and aligned rows. Node densities and .hat2 need the distances too.
+    let keep_distances = args.distout || args.nodeout;
+    let (msa, seq_type) = align_prepared(
+        &args, Cow::Owned(input), pool.as_ref(), progress, keep_distances,
+    )?;
 
     // Build the output SequenceSet (with gaps). `msa` is not needed after
     // this point, so its rows are moved rather than copied.
@@ -1043,7 +1048,8 @@ where
     preflight(&args)?;
     let pool = thread_pool(&args);
     let input = prepare_in_memory(seqs, &args)?;
-    let (msa, seq_type) = align_prepared(&args, input, pool.as_ref(), progress)?;
+    // The in-memory API promises the final distance matrix.
+    let (msa, seq_type) = align_prepared(&args, input, pool.as_ref(), progress, true)?;
 
     // `--output FILE` is the one output flag that still has somewhere to
     // go. The rows are returned too, so this path has to copy them.
@@ -1242,6 +1248,7 @@ fn align_prepared<'a>(
     mut input: Cow<'a, SequenceSet>,
     pool: Option<&rayon::ThreadPool>,
     progress: &(dyn Progress + Sync),
+    keep_distances: bool,
 ) -> Result<(MultipleAlignment, SeqType), MafftError> {
 
     // C `seqcheck` (`mltaln9.c:60-85`) runs in every aligner driver
@@ -1897,7 +1904,7 @@ fn align_prepared<'a>(
             *input = Cow::Owned(adjust_direction_mode(input, mode));
         }
         engine
-            .try_align(input)
+            .try_align_with_distance_output(input, keep_distances)
             .map(|msa| (msa, None))
             .map_err(|e| MafftError::new(1, e.to_string()))
     }
@@ -3372,6 +3379,33 @@ atggcaagcttagacctttgcaggtacgcatggaactagggcctttaggcattgacctag
         assert!(text.contains("ATGGCtagcTTGG"), "original case must survive: {text}");
         assert!(text.contains("atggcaagctta"), "original case must survive: {text}");
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn fft_ns2_output_modes_keep_only_requested_distances() {
+        let path = write_tmp_fasta("fft-ns2-distance-output", DNA_FASTA);
+        let align = |flags: &[&str]| {
+            let mut args = vec!["mafft-rs", "--quiet", "--retree", "2", "--maxiterate", "0"];
+            args.extend_from_slice(flags);
+            args.push(path.to_str().unwrap());
+            let mut out = Vec::new();
+            run_from(args, &mut out).unwrap();
+            out
+        };
+        let plain = align(&[]);
+        assert!(!plain.is_empty());
+        assert_eq!(align(&["--distout"]), plain);
+        let hat2 = path.with_extension("fa.hat2");
+        assert!(std::fs::metadata(&hat2).unwrap().len() > 0);
+        assert_eq!(align(&["--nodeout"]), plain);
+        let tree = path.with_extension("fa.tree");
+        assert!(std::fs::read_to_string(&tree).unwrap().contains("Density:"));
+        let input = read_fasta_from_reader(DNA_FASTA.as_bytes()).unwrap();
+        let msa = run_from_seqs(["mafft-rs", "--quiet"], &input, &SilentProgress).unwrap();
+        assert_eq!(msa.distance_matrix.unwrap().nseq, input.nseq());
+        for file in [hat2, tree, path] {
+            std::fs::remove_file(file).unwrap();
+        }
     }
 
     #[test]

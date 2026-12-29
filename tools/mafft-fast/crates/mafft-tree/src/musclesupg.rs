@@ -60,6 +60,13 @@ impl Default for ClusterMethod {
 /// because it caches each cluster's nearest neighbor and only recomputes
 /// when necessary.
 pub fn musclesupg(dist: &DistanceMatrix, method: ClusterMethod) -> Topology {
+    musclesupg_owned(dist.clone(), method)
+}
+
+/// Build the same topology while consuming the matrix. Each merged-away
+/// row can be freed immediately. The distance arithmetic and visit order
+/// are shared with the borrowing entry point.
+pub fn musclesupg_owned(dist: DistanceMatrix, method: ClusterMethod) -> Topology {
     let n = dist.nseq;
     if n <= 1 {
         return Topology::new(n);
@@ -76,14 +83,7 @@ pub fn musclesupg(dist: &DistanceMatrix, method: ClusterMethod) -> Topology {
         return topo;
     }
 
-    // Working copy: half-matrix stored as Vec<Vec<f64>>
-    // eff[i] has entries for j > i: eff[i][j-i-1] (same as DistanceMatrix)
-    let mut eff: Vec<Option<Vec<f64>>> = (0..n)
-        .map(|i| {
-            let row: Vec<f64> = (0..n - i - 1).map(|j| dist.get(i, i + j + 1)).collect();
-            Some(row)
-        })
-        .collect();
+    let mut eff = dist.into_working_rows();
 
     // Active cluster chain (simulates Bchain doubly-linked list)
     let mut active: Vec<bool> = vec![true; n];
