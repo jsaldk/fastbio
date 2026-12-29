@@ -2098,6 +2098,14 @@ pub(crate) fn compute_distance_matrix_from_seqs(
     sequences: &[Vec<u8>],
     is_nucleotide: bool,
 ) -> DistanceMatrix {
+    // Fast exact 6-mer distance matrix (DNA Kind 1 AVX2 vpsadbw + overflow,
+    // Protein Kind 4 element bitmasks + CSR / Kind 3 flat CSR / Kind 2 dense
+    // u16, all with fused lenfac lookup). Disable via FASTBIO_MAFFT_SEXTET=ref
+    // for A/B testing or fallback when a single 6-mer exceeds u16::MAX count.
+    if let Some(dm) = mafft_tree::sextet_distance_matrix(sequences, is_nucleotide) {
+        return dm;
+    }
+
     // `ktuple_distance_typed(&seqs[i], &seqs[j], 6, is_nucleotide)` for
     // every i < j, with the per-sequence work (groups, 6-tuple codes) done
     // once per sequence and the composition table once per row, as C does;

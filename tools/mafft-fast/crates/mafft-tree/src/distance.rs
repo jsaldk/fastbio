@@ -515,6 +515,7 @@ fn naive_pair_score(
 
 mod bits;
 pub mod postings;
+pub mod sextet;
 
 /// One aligned row prepared for [`MsaDistance::distance`]: its self-score
 /// and the columns that hold a residue, computed once per row.

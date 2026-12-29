@@ -20,6 +20,7 @@ pub mod treein;
 pub mod memsavetree;
 
 pub use distance::postings::ProteinPostings;
+pub use distance::sextet::{sextet_distance_matrix, sextet_distance_matrix_with_mode, SextetMode};
 pub use distance::{
     DistanceMatrix, pairwise_identity_distance, ktuple_distance, ktuple_distance_typed,
     scoring_matrix_distance, KtupleSeq, KtupleScratch, ktuple_distances_from, ktuple_fill_row,
