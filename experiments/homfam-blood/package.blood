@@ -1,0 +1,5 @@
+Package {
+    name: "nearest"
+    version: "0.1.0"
+    entry: "nearest.main"
+}

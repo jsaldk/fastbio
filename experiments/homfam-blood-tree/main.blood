@@ -1,0 +1,212 @@
+namespace mixedtree
+
+// Linux/x86-64, binary64, no FP contraction. Matches the default Mix
+// branch of tools/mafft-fast/crates/mafft-tree/src/musclesupg.rs.
+@derive(Copy)
+struct Hit { node: u64, score: f64 }
+
+priv fn empty_hit() -> Hit {
+    Hit { node: 0, score: 999.9 }
+}
+
+priv fn mixed(a: f64, b: f64) -> f64 {
+    let smaller = if b < a { b } else { a }
+    let p = (a+b) * 0.05
+    let q = smaller * 0.9
+    q + p
+}
+
+// Packed byte offsets. start[i] addresses pair (i,i+1).
+priv fn address(start: [u64], i: u64, j: u64) -> u64 {
+    if i < j { start[i] + (j-i-1)*8 } else { start[j] + (i-j-1)*8 }
+}
+
+priv fn get_distance(raw: [u8], at: u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_le(raw, at))
+}
+
+// In row-major input order, columns below the diagonal arrive first.
+// Override an equal lower-column winner exactly once, on seeing the
+// first equally close larger column. This reproduces the cyclic scan.
+priv fn initialize(raw: [u8], n: u64, mut cache: Vec<Hit>) -> bool {
+    let at = 0u64
+    for i in 0u64..n {
+        for j in (i+1)..n {
+            let bits = std.bytes.load_u64_le(raw, at)
+            at += 8
+            // The interval [0,10] includes both signs of zero.
+            if bits > 0x4024000000000000u64 && bits != 0x8000000000000000u64 {
+                return false
+            }
+            let d = std.f64.from_bits(bits)
+            let old = cache[i]
+            if d < old.score || (d == old.score && old.node < i) {
+                cache[i] = Hit { node: j, score: d }
+            }
+            if d < cache[j].score { cache[j] = Hit { node: i, score: d } }
+        }
+    }
+    true
+}
+
+priv fn rescan(raw: [u8], start: [u64], links: [u64], row: u64) -> Hit {
+    let best = empty_hit()
+    let j = links[row]
+    while j < links.len() {
+        let d = get_distance(raw, start[row] + (j-row-1)*8)
+        if d < best.score { best = Hit { node: j, score: d } }
+        j = links[j]
+    }
+    j = 0
+    while j < row {
+        let d = get_distance(raw, start[j] + (row-j-1)*8)
+        if d < best.score { best = Hit { node: j, score: d } }
+        j = links[j]
+    }
+    best
+}
+
+// Representative 0 stays live. The upper endpoint of each join is
+// unlinked, so the active chain remains in ascending representative order.
+priv fn build_tree(n: u64, mut raw: std.bytes.Bytes, mut out: std.bytes.Bytes) -> bool {
+    let cache = Vec.filled(n, empty_hit())
+    if !initialize(raw.view_of(), n, mut cache) { return false }
+    let links = Vec.new<u64>()
+    let start = Vec.new<u64>()
+    for i in 0u64..n {
+        links.push(i+1)
+        start.push(4*i*(2*n-i-1))
+    }
+    let zero: f64 = 0.0
+    let height = Vec.filled(n, zero)
+    let stale = Vec.new<u64>()
+    for _ in 1u64..n {
+        // Match the reference loop, which skips the last live row.
+        let winner = 0u64
+        let row = links[0]
+        while row < n && links[row] < n {
+            if cache[row].score < cache[winner].score { winner = row }
+            row = links[row]
+        }
+        let other = cache[winner].node
+        let im = if winner < other { winner } else { other }
+        let jm = if winner < other { other } else { winner }
+        let h = cache[winner].score * 0.5
+        let left = h - height[im]
+        let right = h - height[jm]
+        out.push_u64_le(im)
+        out.push_u64_le(jm)
+        out.push_u64_le(left.to_bits())
+        out.push_u64_le(right.to_bits())
+        height[im] = h
+        cache[im] = empty_hit()
+        stale.clear()
+        let before = 0u64
+        let i = 0u64
+        while i < n {
+            if i < jm { before = i }
+            if i != im && i != jm {
+                let x = address(start.view_of(), i, im)
+                let y = address(start.view_of(), i, jm)
+                let a = get_distance(raw.view_of(), x)
+                let b = get_distance(raw.view_of(), y)
+                let d = mixed(a, b)
+                raw.put_u64_le(x, d.to_bits())
+                let prev = cache[i]
+                if d < prev.score {
+                    cache[i] = Hit { node: im, score: d }
+                } else if prev.node == jm || prev.node == im {
+                    // Preserve the saved distance on equality, even for
+                    // opposite signed zeros. Rescan only on an increase.
+                    cache[i] = Hit { node: im, score: prev.score }
+                    if d > prev.score { stale.push(i) }
+                }
+                if d < cache[im].score { cache[im] = Hit { node: i, score: d } }
+            }
+            i = links[i]
+        }
+        let after = links[jm]
+        links[before] = after
+        for r in stale {
+            cache[r] = rescan(raw.view_of(), start.view_of(), links.view_of(), r)
+        }
+    }
+    true
+}
+
+priv fn read_exact(n: u64, mut data: std.bytes.Bytes)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    data.clear()
+    while data.len() < n {
+        let want = n - data.len()
+        let count = std.sys.Stdio.read_in_max(mut data, if want > 1048576 { 1048576 } else { want })?
+        if count == 0 { fail std.sys.IoError { kind: std.sys.IoKind.UnexpectedEof, path: "" } }
+    }
+}
+
+priv fn process() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let header = std.bytes.Bytes.with_capacity(8)
+    read_exact(8, mut header)?
+    let n = std.bytes.load_u64_le(header.view_of(), 0)
+    if n < 2 || n > 100000 {
+        fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "" }
+    }
+    let size = n * (n-1) * 4
+    let raw = std.bytes.Bytes.with_capacity(size)
+    read_exact(size, mut raw)?
+    header.clear()
+    let extra = std.sys.Stdio.read_in_max(mut header, 1)?
+    if extra != 0 { fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "" } }
+    let out = std.bytes.Bytes.with_capacity((n-1)*32)
+    if !build_tree(n, mut raw, mut out) {
+        fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "" }
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        process()?
+        0
+    } catch {
+        std.sys.IoError { .. } => 2,
+    }
+}
+
+test "both multiplications round before addition" {
+    let a = std.f64.from_bits(0x3fb999999999999au64)
+    let b = std.f64.from_bits(0x3ff6666666666666u64)
+    assert mixed(a, b).to_bits() == 0x3fc51eb851eb8520u64
+}
+
+test "three equal distances preserve first active pair" {
+    let raw = std.bytes.Bytes.new()
+    for _ in 0u64..3u64 { raw.push_u64_le(0x3ff0000000000000u64) }
+    let out = std.bytes.Bytes.new()
+    assert build_tree(3, mut raw, mut out)
+    assert out.len() == 64
+    assert std.bytes.load_u64_le(out.view_of(), 0) == 0
+    assert std.bytes.load_u64_le(out.view_of(), 8) == 1
+    assert std.bytes.load_u64_le(out.view_of(), 16) == 0x3fe0000000000000u64
+    assert std.bytes.load_u64_le(out.view_of(), 24) == 0x3fe0000000000000u64
+    assert std.bytes.load_u64_le(out.view_of(), 32) == 0
+    assert std.bytes.load_u64_le(out.view_of(), 40) == 2
+    assert std.bytes.load_u64_le(out.view_of(), 48) == 0
+    assert std.bytes.load_u64_le(out.view_of(), 56) == 0x3fe0000000000000u64
+}
+
+test "a stale nearest neighbor is recomputed after unlinking" {
+    let raw = std.bytes.Bytes.new()
+    // 0+1 first. Row 2 then moves from 1 to 3 because the new
+    // distance to 0 is 1.45 and distance to 3 is 1.25.
+    raw.push_u64_le(0)
+    raw.push_u64_le(0x4024000000000000u64)
+    raw.push_u64_le(0x4024000000000000u64)
+    raw.push_u64_le(0x3ff0000000000000u64)
+    raw.push_u64_le(0x4024000000000000u64)
+    raw.push_u64_le(0x3ff4000000000000u64)
+    let out = std.bytes.Bytes.new()
+    assert build_tree(4, mut raw, mut out)
+    assert std.bytes.load_u64_le(out.view_of(), 32) == 2
+    assert std.bytes.load_u64_le(out.view_of(), 40) == 3
+}

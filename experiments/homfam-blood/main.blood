@@ -1,0 +1,190 @@
+namespace nearest
+
+// Immutable upper triangle and independently changing active sets.
+// Keep original binary64 bits for output, including the sign of a tied zero.
+priv const WIDTH: u64 = 16
+priv const SIGN: u64 = 0x8000000000000000u64
+priv const MAX_FINITE: u64 = 0x7fefffffffffffffu64
+priv const LAST: u64 = 0xffefffffffffffffu64
+
+@derive(Copy)
+struct Hit { node: u64, bits: u64, key: u64 }
+
+priv fn missing() -> Hit {
+    Hit { node: 0, bits: MAX_FINITE, key: LAST }
+}
+
+// Unsigned keys reproduce strict binary64 comparisons against f64::MAX.
+// Ignore both signs of NaN and positive infinity. Negative infinity wins.
+// Both zeros have key SIGN. The earlier position wins equal keys.
+priv fn ordered(bits: u64) -> u64 {
+    let magnitude = bits & 0x7fffffffffffffffu64
+    if magnitude > 0x7ff0000000000000u64 { return LAST }
+    if bits >= SIGN { return SIGN - magnitude }
+    SIGN + magnitude
+}
+
+// For one row, FastBio visits columns larger than row in ascending
+// order first, then smaller columns in ascending order. The triangle's
+// streaming order is different, so include this priority in each tie.
+priv fn earlier(row: u64, a: Hit, b: Hit) -> bool {
+    if a.key != b.key { return a.key < b.key }
+    if a.node > row && b.node <= row { return true }
+    if b.node > row && a.node <= row { return false }
+    a.node < b.node
+}
+
+priv fn insert(row: u64, item: Hit, mut cache: Vec<Hit>) {
+    let first = row * WIDTH
+    let at = first + WIDTH - 1
+    if !earlier(row, item, cache[at]) { return }
+    while at > first {
+        let prior = cache[at-1]
+        if !earlier(row, item, prior) { break }
+        cache[at] = prior
+        at -= 1
+    }
+    cache[at] = item
+}
+
+priv fn prepare(matrix: [u8], n: u64, mut cache: Vec<Hit>) {
+    let offset = 0u64
+    for i in 0u64..n {
+        for j in (i+1)..n {
+            let bits = std.bytes.load_u64_le(matrix, offset)
+            offset += 8
+            let key = ordered(bits)
+            if key >= LAST { continue }
+            insert(i, Hit { node: j, bits, key }, mut cache)
+            insert(j, Hit { node: i, bits, key }, mut cache)
+        }
+    }
+}
+
+// Input stores (0,1), (0,2), ... (n-2,n-1). This is only used on a
+// complete cache miss. i < j, and n is checked before offset arithmetic.
+priv fn distance(matrix: [u8], n: u64, i: u64, j: u64) -> u64 {
+    let pos = i * (2*n - i - 1) / 2 + (j - i - 1)
+    std.bytes.load_u64_le(matrix, pos*8)
+}
+
+priv fn nearest_live(matrix: [u8], active: [u8], row: u64, cache: [Hit]) -> Hit {
+    if active[row] == 0 { return missing() }
+    let first = row * WIDTH
+    for k in first..(first+WIDTH) {
+        let hit = cache[k]
+        if hit.key == LAST { return missing() }
+        if active[hit.node] == 1 { return hit }
+    }
+    // Every cached neighbor is inactive. The 17th or later may be live.
+    let best = missing()
+    let n = active.len()
+    for j in (row+1)..n {
+        if active[j] == 1 {
+            let bits = distance(matrix, n, row, j)
+            let key = ordered(bits)
+            if key < best.key { best = Hit { node: j, bits, key } }
+        }
+    }
+    for j in 0u64..row {
+        if active[j] == 1 {
+            let bits = distance(matrix, n, j, row)
+            let key = ordered(bits)
+            if key < best.key { best = Hit { node: j, bits, key } }
+        }
+    }
+    best
+}
+
+priv fn read_exact(n: u64, mut data: std.bytes.Bytes)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    data.clear()
+    while data.len() < n {
+        let want = n - data.len()
+        let count = std.sys.Stdio.read_in_max(mut data, if want > 1048576 { 1048576 } else { want })?
+        if count == 0 { fail std.sys.IoError { kind: std.sys.IoKind.UnexpectedEof, path: "" } }
+    }
+}
+
+priv fn process() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let header = std.bytes.Bytes.with_capacity(16)
+    read_exact(16, mut header)?
+    let n = std.bytes.load_u64_le(header.view_of(), 0)
+    let rounds = std.bytes.load_u64_le(header.view_of(), 8)
+    if n == 0 || n > 100000 || rounds == 0 || rounds > 1000000 {
+        fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "" }
+    }
+    let size = n * (n-1) * 4
+    let raw = std.bytes.Bytes.with_capacity(size)
+    read_exact(size, mut raw)?
+    let matrix = raw.view_of()
+    let cache = Vec.filled(n*WIDTH, missing())
+    prepare(matrix, n, mut cache)
+    let active = std.bytes.Bytes.with_capacity(n)
+    let out = std.bytes.Bytes.with_capacity(n * 16)
+    for _ in 0u64..rounds {
+        read_exact(n, mut active)?
+        let mask = active.view_of()
+        for b in mask {
+            if b > 1 { fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "" } }
+        }
+        out.clear()
+        for i in 0u64..n {
+            let hit = nearest_live(matrix, mask, i, cache.view_of())
+            out.push_u64_le(hit.node)
+            out.push_u64_le(hit.bits)
+        }
+        std.sys.Stdio.write_out(out)?
+    }
+    header.clear()
+    let extra = std.sys.Stdio.read_in_max(mut header, 1)?
+    if extra != 0 { fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "" } }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        process()?
+        0
+    } catch {
+        std.sys.IoError { .. } => 2,
+    }
+}
+
+test "strict IEEE ordering and tied signed zeros" {
+    assert ordered(0) == ordered(SIGN)
+    assert ordered(0xfff0000000000000u64) < ordered(0xbff0000000000000u64)
+    assert ordered(0x7ff8000000000001u64) == LAST
+    assert ordered(0xfff8000000000001u64) == LAST
+    assert ordered(0x7ff0000000000000u64) > LAST
+    assert ordered(MAX_FINITE) == LAST
+}
+
+test "forward wins over lower column even when upper triangle visits lower first" {
+    let matrix = std.bytes.Bytes.new()
+    matrix.push_u64_le(0)
+    matrix.push_u64_le(MAX_FINITE)
+    matrix.push_u64_le(SIGN)
+    let cache = Vec.filled(3*WIDTH, missing())
+    prepare(matrix.view_of(), 3, mut cache)
+    let hit = nearest_live(matrix.view_of(), b"\x01\x01\x01", 1, cache.view_of())
+    assert hit.node == 2 && hit.bits == SIGN
+}
+
+test "fall back past sixteen inactive neighbors and allow reactivation" {
+    let matrix = std.bytes.Bytes.new()
+    for i in 0u64..153u64 { matrix.push_u64_le(i+1) }
+    let cache = Vec.filled(18*WIDTH, missing())
+    prepare(matrix.view_of(), 18, mut cache)
+    let mask = std.bytes.Bytes.new()
+    mask.push_byte(1)
+    for _ in 0u64..16u64 { mask.push_byte(0) }
+    mask.push_byte(1)
+    let hit = nearest_live(matrix.view_of(), mask.view_of(), 0, cache.view_of())
+    assert hit.node == 17 && hit.bits == 17
+    let back = nearest_live(matrix.view_of(), mask.view_of(), 17, cache.view_of())
+    assert back.node == 0 && back.bits == 17
+    mask.clear()
+    for _ in 0u64..18u64 { mask.push_byte(1) }
+    let live = nearest_live(matrix.view_of(), mask.view_of(), 0, cache.view_of())
+    assert live.node == 1 && live.bits == 1
+}
