@@ -163,38 +163,14 @@ fn mbed(ctx: &DistCtx, n: usize, cluster_size: usize) -> Tree {
         }
     }
     let mal = ctx.mal_of(&all_idx(n));
-    let mut pairs = Vec::with_capacity(nseeds * n);
-    for r in 0..nseeds {
-        for c in (r + 1)..n {
-            pairs.push((perm[r] as u32, perm[c] as u32));
-        }
-    }
     let tp = std::time::Instant::now();
-    let d = ctx.block(&pairs, mal);
-    crate::prof("mbed seed distances", tp);
-    let mut rowstart = vec![0usize; nseeds];
-    let mut acc = 0;
-    for r in 0..nseeds {
-        rowstart[r] = acc;
-        acc += n - r - 1;
-    }
-    let get = |a: usize, b: usize| -> f64 {
-        // symmetric value at positions (a, b) with min(a,b) < nseeds
-        if a == b {
-            0.0
-        } else {
-            let (r, c) = if a < b { (a, b) } else { (b, a) };
-            d[rowstart[r] + (c - r - 1)]
-        }
-    };
     let dim = nseeds;
-    let mut vecs = vec![0.0f64; n * dim];
-    for pos in 0..n {
-        let orig = perm[pos];
-        for s in 0..dim {
-            vecs[orig * dim + s] = get(pos, s);
-        }
-    }
+    let vecs = if ctx.gpu.is_none() {
+        seed_vectors_cpu(ctx, &perm, dim, mal)
+    } else {
+        seed_vectors_batched(ctx, &perm, dim, mal)
+    };
+    crate::prof("mbed seed distances", tp);
 
     // bisecting k-means
     let tp = std::time::Instant::now();
@@ -277,6 +253,7 @@ fn mbed(ctx: &DistCtx, n: usize, cluster_size: usize) -> Tree {
             }
         }
     }
+    drop(vecs);
     crate::prof("mbed bisecting k-means", tp);
     let tp = std::time::Instant::now();
     let nc = centers.len();
@@ -338,4 +315,112 @@ fn mbed(ctx: &DistCtx, n: usize, cluster_size: usize) -> Tree {
 
 fn all_idx(n: usize) -> Vec<usize> {
     (0..n).collect()
+}
+
+// Each worker owns whole rows in original sequence order. Only seeds need a
+// cutoff: score each pair once, with the earlier seed as sequence 1, just
+// like the packed upper triangle. Diagonals stay +0.0.
+fn seed_vectors_cpu(ctx: &DistCtx, perm: &[usize], dim: usize, mal: usize) -> Vec<f64> {
+    let seeds = &perm[..dim];
+    let mut cutoff = vec![dim; perm.len()];
+    for (s, &orig) in seeds.iter().enumerate() {
+        cutoff[orig] = s;
+    }
+    let mut vecs = vec![0.0; perm.len() * dim];
+    if dim == 0 {
+        return vecs;
+    }
+    vecs.par_chunks_mut(dim)
+        .enumerate()
+        .for_each_init(KWork::new, |w, (orig, row)| {
+            for s in 0..cutoff[orig] {
+                row[s] = ktuple_dist(
+                    &ctx.seqs[seeds[s]],
+                    &ctx.seqs[orig],
+                    &ctx.param,
+                    mal,
+                    w,
+                );
+            }
+        });
+    // Mirror only the seed-by-seed block after the parallel writes finish.
+    for (r, &a) in seeds.iter().enumerate() {
+        for (s, &b) in seeds[..r].iter().enumerate() {
+            vecs[b * dim + r] = vecs[a * dim + s];
+        }
+    }
+    vecs
+}
+
+// Keep one batch for CUDA and its automatic work threshold.
+fn seed_vectors_batched(ctx: &DistCtx, perm: &[usize], nseeds: usize, mal: usize) -> Vec<f64> {
+    let n = perm.len();
+    let mut pairs = Vec::with_capacity(nseeds * n);
+    for r in 0..nseeds {
+        for c in (r + 1)..n {
+            pairs.push((perm[r] as u32, perm[c] as u32));
+        }
+    }
+    let d = ctx.block(&pairs, mal);
+    drop(pairs);
+    let mut rowstart = vec![0usize; nseeds];
+    let mut acc = 0;
+    for r in 0..nseeds {
+        rowstart[r] = acc;
+        acc += n - r - 1;
+    }
+    let get = |a: usize, b: usize| -> f64 {
+        // symmetric value at positions (a, b) with min(a,b) < nseeds
+        if a == b {
+            0.0
+        } else {
+            let (r, c) = if a < b { (a, b) } else { (b, a) };
+            d[rowstart[r] + (c - r - 1)]
+        }
+    };
+    let dim = nseeds;
+    let mut vecs = vec![0.0f64; n * dim];
+    for pos in 0..n {
+        let orig = perm[pos];
+        for s in 0..dim {
+            vecs[orig * dim + s] = get(pos, s);
+        }
+    }
+    vecs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ktuple::PROTEIN_PARAM;
+
+    #[test]
+    fn cpu_seed_vectors_match_packed_pairs_bitwise() {
+        let param = PROTEIN_PARAM;
+        let seqs: Vec<_> = (0usize..67)
+            .map(|i| {
+                let seq: Vec<_> = (0..(12 + i % 23))
+                    .map(|j| b"ACDEFGHIKLMNPQRSTVWY"[(i * 3 + j * 7 + j * i) % 20])
+                    .collect();
+                KSeq::new(&seq, false, &param)
+            })
+            .collect();
+        let ctx = DistCtx {
+            seqs: &seqs,
+            param,
+            gpu: None,
+        };
+        let n = seqs.len();
+        // Nontrivial seed positions, unequal lengths, and multiple packed chunks.
+        let perm: Vec<_> = (0..n).map(|i| (17 * i + 13) % n).collect();
+        let mal = ctx.mal_of(&perm);
+        for dim in [1, num_seeds(n), n - 1] {
+            let expected = seed_vectors_batched(&ctx, &perm, dim, mal);
+            let actual = seed_vectors_cpu(&ctx, &perm, dim, mal);
+            assert_eq!(actual.len(), expected.len());
+            for (i, (x, y)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(x.to_bits(), y.to_bits(), "dim={dim}, offset={i}");
+            }
+        }
+    }
 }

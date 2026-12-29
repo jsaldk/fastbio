@@ -1,0 +1,77 @@
+name: Clustal Omega mBed memory and parity
+on:
+  pull_request:
+    paths:
+      - "tools/clustalo-fast/**"
+      - ".github/workflows/homfam-clustalo.yml"
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Test and build CPU binaries against the frozen baseline
+        run: |
+          set -euo pipefail
+          git fetch -q --no-tags --depth=1 https://github.com/jsaldk/fastbio.git 262b2dca8e17850554d390925573c661264e8fc5
+          mkdir baseline
+          git archive FETCH_HEAD tools/clustalo-fast | tar -xf - -C baseline
+          (cd tools/clustalo-fast && cargo test --locked --release --lib)
+          for root in baseline .; do
+            (cd "$root/tools/clustalo-fast" && cargo build --locked --release --bin clustalo-fast)
+          done
+          cp baseline/tools/clustalo-fast/target/release/clustalo-fast current
+          cp tools/clustalo-fast/target/release/clustalo-fast candidate
+      - name: Build Clustal Omega 1.2.4 with static argtable2
+        run: |
+          set -euo pipefail
+          git init -q args
+          git -C args fetch -q --depth=1 https://github.com/deepin-community/argtable2.git 9bbd4b9f497e0ef23939596b62559d6a38192b9b
+          git -C args checkout -q --detach FETCH_HEAD
+          prefix="$PWD/arglib"
+          (cd args && bash configure --disable-shared --prefix="$prefix" > configure.log && make -s -j2 -C src install)
+          git init -q upstream
+          git -C upstream fetch -q --depth=1 https://github.com/GSLBiotech/clustal-omega.git d21fab82d380638c568c9427ed39cb42dd87d93b
+          git -C upstream checkout -q --detach FETCH_HEAD
+          (cd upstream && CPPFLAGS="-I$prefix/include" LDFLAGS="-L$prefix/lib" CFLAGS="-O3 -fcommon" bash configure --disable-shared > configure.log && make -s -j2)
+          cp upstream/src/clustalo stock
+      - name: Verify HomFam SDR and select unaligned records
+        run: |
+          set -euo pipefail
+          url=https://github.com/yih0nk/fast-mafft/releases/download/data-v1/fast-mafft-bench-data-v1.tar.gz
+          curl -fsSL --retry 3 "$url" -o homfam.tgz
+          echo "e25921153ef32e0d9a2b0764a8d429e23594618db372d30d99c6411d5a065811  homfam.tgz" | sha256sum -c -
+          tar -xzOf homfam.tgz --wildcards '*/homfam_sdr_sub3k.fa' > sdr.fa
+          echo "b9b6f59972d0c4bdc34e0232e1bf4bde  sdr.fa" | md5sum -c -
+          test "$(grep -c '^>' sdr.fa)" -eq 3000
+          awk '/^>/ { if (++n>256) exit; print ">s" n; next } { print }' sdr.fa > panel
+          test "$(grep -c ^\> panel)" -eq 256
+      - name: Compare wall time, peak RSS and complete output bytes
+        run: |
+          set -euo pipefail
+          failed=0
+          for run in 0 1 2 3; do
+            order=(stock current candidate)
+            if ((run % 2 == 0)); then order=(candidate current stock); fi
+            for kind in "${order[@]}"; do
+              out="$kind.$run"
+              flags=(-i panel -o "$out.fa" --outfmt fa --guidetree-out="$out.nwk" --threads 1 --force)
+              if [[ "$kind" != stock ]]; then flags+=(--device cpu); fi
+              /usr/bin/time -o perf -f "run=$run $kind wall=%e peak_KiB=%M" "./$kind" "${flags[@]}" >stdout.log 2>stderr.log || { tail stdout.log stderr.log; exit 1; }
+              cat perf
+              test -s "$out.fa"
+              sha256sum "$out.fa"
+            done
+            cmp current.0.fa "current.$run.fa" || failed=1
+            cmp "current.$run.fa" "candidate.$run.fa" || failed=1
+            cmp "stock.$run.fa" "candidate.$run.fa" || failed=1
+            test -s "candidate.$run.nwk"
+            cmp current.0.nwk "candidate.$run.nwk" || failed=1
+            cmp "current.$run.nwk" "candidate.$run.nwk" || failed=1
+            cmp "stock.$run.nwk" "candidate.$run.nwk" || failed=1
+          done
+          exit "$failed"
