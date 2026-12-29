@@ -235,7 +235,9 @@ fn parse_search(args: &[String], easy: bool) -> Result<Command, String> {
         sort_by_structure_bits: true,
         need_cigar: false,
         need_trace: true,
-        need_struct_metrics: false,
+        need_tm: false,
+        need_lddt: false,
+        need_tm_full: false,
         max_accept: usize::MAX,
         max_rejected: usize::MAX,
         threads: 0,
@@ -376,7 +378,9 @@ fn parse_search(args: &[String], easy: bool) -> Result<Command, String> {
 
     let format_cols = parse_format_output(&format_spec)?;
     align.need_cigar = add_backtrace || format_cols.iter().any(|c| c.needs_cigar());
-    align.need_struct_metrics = format_cols.iter().any(|c| c.needs_struct_metrics());
+    align.need_tm = format_cols.iter().any(|c| c.needs_tm());
+    align.need_lddt = format_cols.iter().any(|c| c.needs_lddt());
+    align.need_tm_full = format_cols.iter().any(|c| c.needs_tm_full());
 
     let cfg = SearchCfg {
         query_inputs,
@@ -475,7 +479,9 @@ fn parse_cluster(args: &[String], easy: bool) -> Result<Command, String> {
         sort_by_structure_bits: false,
         need_cigar: false,
         need_trace: false,
-        need_struct_metrics: false,
+        need_tm: false,
+        need_lddt: false,
+        need_tm_full: false,
         max_accept: usize::MAX,
         max_rejected: usize::MAX,
         threads: 0,

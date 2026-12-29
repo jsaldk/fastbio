@@ -5,7 +5,9 @@
 use crate::fsdb::StructDb;
 use crate::matrix::{SubMatrix, ALPH};
 use crate::prefilter::PrefHit;
-use crate::tmscore::{compute_lddt_indexed, compute_tm_metrics_ws, tm_align_pair, QueryLddtIndex, StructMetricWs};
+use crate::tmscore::{
+    compute_lddt_indexed, compute_tm_metrics_opts, tm_align_pair, QueryLddtIndex, StructMetricWs, TmEvalOpts,
+};
 use crate::util::{detect_isa, effective_threads, par_map, Isa};
 use std::sync::Mutex;
 
@@ -66,7 +68,9 @@ pub struct AlignParams {
     pub sort_by_structure_bits: bool,
     pub need_cigar: bool,
     pub need_trace: bool,
-    pub need_struct_metrics: bool,
+    pub need_tm: bool,
+    pub need_lddt: bool,
+    pub need_tm_full: bool,
     pub max_accept: usize,
     pub max_rejected: usize,
     pub threads: usize,
@@ -360,11 +364,93 @@ pub struct TraceWs {
     ops: Vec<u8>,
 }
 
-/// Exact affine-gap traceback over sub-window `q[qs..=qe]` vs `t[ts..=te]` using expanding band.
-/// Returns sequence of operations (`b'M'`, `b'I'` [gap in target / advance query], `b'D'` [gap in query / advance target]).
+const TB_NEG_INF: i32 = -500_000_000;
+
 #[allow(clippy::too_many_arguments)]
-pub fn banded_traceback(
-    ws: &mut TraceWs,
+#[inline(always)]
+unsafe fn banded_row_step<const DUAL: bool>(
+    j_lo: usize,
+    j_hi: usize,
+    u_start: usize,
+    row_off: usize,
+    go: i32,
+    ge: i32,
+    cb: i32,
+    rss: &[i16; ALPH],
+    raa: &[i16; ALPH],
+    tss_p: *const u8,
+    taa_p: *const u8,
+    hp: *const i32,
+    hc: *mut i32,
+    ec: *mut i32,
+    dp: *mut u8,
+) {
+    // Peel j = j_lo (f_val = TB_NEG_INF, f_ext = 0)
+    let mut u = u_start;
+    let mut f_val: i32;
+    {
+        let mut sub = *rss.get_unchecked(*tss_p.add(j_lo) as usize) as i32 + cb;
+        if DUAL {
+            sub += *raa.get_unchecked(*taa_p.add(j_lo) as usize) as i32;
+        }
+        let diag = if j_lo == 0 { TB_NEG_INF } else { *hp.add(u) + sub };
+        let up_u = u + 1;
+        let open_e = *hp.add(up_u) - go;
+        let ext_e = *ec.add(up_u) - ge;
+        let (e_val, e_ext) = if ext_e >= open_e { (ext_e, 1u8) } else { (open_e, 0u8) };
+        f_val = TB_NEG_INF;
+        let (h_val, h_src) = if diag >= e_val && diag >= f_val {
+            (diag, 0u8)
+        } else if e_val >= f_val {
+            (e_val, 1u8)
+        } else {
+            (f_val, 2u8)
+        };
+        *hc.add(u) = h_val;
+        *ec.add(u) = e_val;
+        *dp.add(row_off + u) = h_src | (e_ext << 2);
+        u += 1;
+    }
+
+    // Interior j in (j_lo + 1)..=j_hi: i > 0, j > 0, j > j_lo, and u + 1 <= stride (sentinel = TB_NEG_INF)
+    let mut h_left = *hc.add(u - 1);
+    for j in (j_lo + 1)..=j_hi {
+        let mut sub = *rss.get_unchecked(*tss_p.add(j) as usize) as i32 + cb;
+        if DUAL {
+            sub += *raa.get_unchecked(*taa_p.add(j) as usize) as i32;
+        }
+        let diag = *hp.add(u) + sub;
+
+        let up_u = u + 1;
+        let open_e = *hp.add(up_u) - go;
+        let ext_e = *ec.add(up_u) - ge;
+        let (e_val, e_ext) = if ext_e >= open_e { (ext_e, 1u8) } else { (open_e, 0u8) };
+
+        let open_f = h_left - go;
+        let ext_f = f_val - ge;
+        let (f_next, f_ext) = if ext_f >= open_f { (ext_f, 1u8) } else { (open_f, 0u8) };
+        f_val = f_next;
+
+        let (h_val, h_src) = if diag >= e_val && diag >= f_val {
+            (diag, 0u8)
+        } else if e_val >= f_val {
+            (e_val, 1u8)
+        } else {
+            (f_val, 2u8)
+        };
+        *hc.add(u) = h_val;
+        *ec.add(u) = e_val;
+        *dp.add(row_off + u) = h_src | (e_ext << 2) | (f_ext << 3);
+        h_left = h_val;
+        u += 1;
+    }
+}
+
+/// Exact affine-gap traceback over sub-window `q[qs..=qe]` vs `t[ts..=te]` using expanding band.
+/// Populates `ws.ops` in reverse order (end-to-start, ending with `(0,0)` `b'M'`).
+#[allow(clippy::too_many_arguments)]
+pub fn banded_traceback_ops<'a>(
+    ws: &'a mut TraceWs,
     q_ss: &[u8],
     q_aa: &[u8],
     q_cb: &[i16],
@@ -376,15 +462,15 @@ pub fn banded_traceback(
     target_score: i32,
     go: i32,
     ge: i32,
-) -> Vec<(u32, u8)> {
+) -> &'a [u8] {
+    ws.ops.clear();
     let ql = q_ss.len();
     let tl = t_ss.len();
     if ql == 0 || tl == 0 {
-        return Vec::new();
+        return &ws.ops;
     }
     let mut bw = (ql as i32 - tl as i32).abs().max(8) + 8;
     let max_bw = (ql.max(tl) as i32) + 2;
-    const NEG_INF: i32 = -500_000_000;
 
     loop {
         let stride = (2 * bw + 1) as usize;
@@ -393,90 +479,119 @@ pub fn banded_traceback(
             ws.dir.resize(total, 0);
         }
         ws.h_prev.clear();
-        ws.h_prev.resize(stride + 2, NEG_INF);
+        ws.h_prev.resize(stride + 2, TB_NEG_INF);
         ws.h_cur.clear();
-        ws.h_cur.resize(stride + 2, NEG_INF);
+        ws.h_cur.resize(stride + 2, TB_NEG_INF);
         ws.e_cur.clear();
-        ws.e_cur.resize(stride + 2, NEG_INF);
+        ws.e_cur.resize(stride + 2, TB_NEG_INF);
 
-        let mut end_score = NEG_INF;
-        for i in 0..ql {
-            let j_lo = (i as i32 - bw).max(0) as usize;
-            let j_hi = (i as i32 + bw).min(tl as i32 - 1) as usize;
-            ws.h_cur[..stride].fill(NEG_INF);
-            let mut f_val = NEG_INF;
-            let qs = q_ss[i] as usize;
-            let qa = q_aa[i] as usize;
-            let cb = q_cb[i] as i32;
-            let rss = &mat_ss[qs];
-            let raa = &mat_aa[qa];
-            let row_off = i * stride;
-            let hp = ws.h_prev.as_ptr();
+        let tss_p = t_ss.as_ptr();
+        let taa_p = t_aa.as_ptr();
+        let dp = ws.dir.as_mut_ptr();
+
+        // Row i == 0 (hoisted out of the main DP loop)
+        {
+            let j_hi = (bw).min(tl as i32 - 1) as usize;
+            let rss = &mat_ss[q_ss[0] as usize];
+            let raa = &mat_aa[q_aa[0] as usize];
+            let cb = q_cb[0] as i32;
             let hc = ws.h_cur.as_mut_ptr();
             let ec = ws.e_cur.as_mut_ptr();
-            let dp = ws.dir.as_mut_ptr();
-            let tss_p = t_ss.as_ptr();
-            let taa_p = t_aa.as_ptr();
-            let mut u = (j_lo as i32 - i as i32 + bw) as usize;
-            for j in j_lo..=j_hi {
-                let mut sub = unsafe { rss[*tss_p.add(j) as usize] as i32 + cb };
-                if dual {
-                    sub += unsafe { raa[*taa_p.add(j) as usize] as i32 };
-                }
-                let diag = if i == 0 && j == 0 {
-                    sub
-                } else if i == 0 || j == 0 {
-                    NEG_INF
-                } else {
-                    unsafe { *hp.add(u) + sub }
-                };
-
-                let (e_val, e_ext) = if i == 0 {
-                    (NEG_INF, 0u8)
-                } else {
-                    let up_u = u + 1;
-                    let (h_up, e_up) = if up_u < stride {
-                        unsafe { (*hp.add(up_u), *ec.add(up_u)) }
-                    } else {
-                        (NEG_INF, NEG_INF)
-                    };
-                    let open = h_up - go;
-                    let ext = e_up - ge;
-                    if ext >= open { (ext, 1u8) } else { (open, 0u8) }
-                };
-
-                let (f_next, f_ext) = if j == 0 || j == j_lo {
-                    (NEG_INF, 0u8)
-                } else {
-                    let h_left = unsafe { *hc.add(u - 1) };
-                    let open = h_left - go;
-                    let ext = f_val - ge;
-                    if ext >= open { (ext, 1u8) } else { (open, 0u8) }
-                };
+            let mut u = bw as usize;
+            let mut f_val = TB_NEG_INF;
+            // j == 0
+            let mut sub0 = unsafe { *rss.get_unchecked(*tss_p as usize) as i32 + cb };
+            if dual {
+                sub0 += unsafe { *raa.get_unchecked(*taa_p as usize) as i32 };
+            }
+            let (h0, s0) = if sub0 >= TB_NEG_INF { (sub0, 0u8) } else { (TB_NEG_INF, 1u8) };
+            unsafe {
+                *hc.add(u) = h0;
+                *ec.add(u) = TB_NEG_INF;
+                *dp.add(u) = s0;
+            }
+            let mut h_left = h0;
+            u += 1;
+            for _j in 1..=j_hi {
+                let open_f = h_left - go;
+                let ext_f = f_val - ge;
+                let (f_next, f_ext) = if ext_f >= open_f { (ext_f, 1u8) } else { (open_f, 0u8) };
                 f_val = f_next;
-
-                let (h_val, h_src) = if diag >= e_val && diag >= f_val {
-                    (diag, 0u8)
-                } else if e_val >= f_val {
-                    (e_val, 1u8)
-                } else {
-                    (f_val, 2u8)
-                };
+                let (h_val, h_src) = if TB_NEG_INF >= f_val { (TB_NEG_INF, 0u8) } else { (f_val, 2u8) };
                 unsafe {
                     *hc.add(u) = h_val;
-                    *ec.add(u) = e_val;
-                    *dp.add(row_off + u) = h_src | (e_ext << 2) | (f_ext << 3);
+                    *ec.add(u) = TB_NEG_INF;
+                    *dp.add(u) = h_src | (f_ext << 3);
                 }
+                h_left = h_val;
                 u += 1;
-            }
-            if i + 1 == ql {
-                let u_end = (tl as i32 - 1 - i as i32 + bw) as usize;
-                if u_end < stride {
-                    end_score = ws.h_cur[u_end];
-                }
             }
             std::mem::swap(&mut ws.h_prev, &mut ws.h_cur);
         }
+
+        // Rows i in 1..ql
+        if dual {
+            for i in 1..ql {
+                let j_lo = (i as i32 - bw).max(0) as usize;
+                let j_hi = (i as i32 + bw).min(tl as i32 - 1) as usize;
+                let u_start = (j_lo as i32 - i as i32 + bw) as usize;
+                let rss = &mat_ss[q_ss[i] as usize];
+                let raa = &mat_aa[q_aa[i] as usize];
+                let cb = q_cb[i] as i32;
+                unsafe {
+                    banded_row_step::<true>(
+                        j_lo,
+                        j_hi,
+                        u_start,
+                        i * stride,
+                        go,
+                        ge,
+                        cb,
+                        rss,
+                        raa,
+                        tss_p,
+                        taa_p,
+                        ws.h_prev.as_ptr(),
+                        ws.h_cur.as_mut_ptr(),
+                        ws.e_cur.as_mut_ptr(),
+                        dp,
+                    );
+                }
+                std::mem::swap(&mut ws.h_prev, &mut ws.h_cur);
+            }
+        } else {
+            for i in 1..ql {
+                let j_lo = (i as i32 - bw).max(0) as usize;
+                let j_hi = (i as i32 + bw).min(tl as i32 - 1) as usize;
+                let u_start = (j_lo as i32 - i as i32 + bw) as usize;
+                let rss = &mat_ss[q_ss[i] as usize];
+                let raa = &mat_aa[q_aa[i] as usize];
+                let cb = q_cb[i] as i32;
+                unsafe {
+                    banded_row_step::<false>(
+                        j_lo,
+                        j_hi,
+                        u_start,
+                        i * stride,
+                        go,
+                        ge,
+                        cb,
+                        rss,
+                        raa,
+                        tss_p,
+                        taa_p,
+                        ws.h_prev.as_ptr(),
+                        ws.h_cur.as_mut_ptr(),
+                        ws.e_cur.as_mut_ptr(),
+                        dp,
+                    );
+                }
+                std::mem::swap(&mut ws.h_prev, &mut ws.h_cur);
+            }
+        }
+
+        let u_end = (tl as i32 - 1 - (ql as i32 - 1) + bw) as usize;
+        let end_score = if u_end < stride { ws.h_prev[u_end] } else { TB_NEG_INF };
 
         if end_score >= target_score || bw >= max_bw {
             // Backtrack from (ql - 1, tl - 1) to (0, 0)
@@ -525,21 +640,58 @@ pub fn banded_traceback(
                 }
             }
             ws.ops.push(b'M');
-            ws.ops.reverse();
-            let mut runs: Vec<(u32, u8)> = Vec::new();
-            for &op in &ws.ops {
-                if let Some(last) = runs.last_mut() {
-                    if last.1 == op {
-                        last.0 += 1;
-                        continue;
-                    }
-                }
-                runs.push((1, op));
-            }
-            return runs;
+            return &ws.ops;
         }
         bw = (bw * 2).min(max_bw);
     }
+}
+
+/// Exact affine-gap traceback over sub-window `q[qs..=qe]` vs `t[ts..=te]` using expanding band.
+/// Returns sequence of operations (`b'M'`, `b'I'` [gap in target / advance query], `b'D'` [gap in query / advance target]).
+#[allow(clippy::too_many_arguments)]
+pub fn banded_traceback(
+    ws: &mut TraceWs,
+    q_ss: &[u8],
+    q_aa: &[u8],
+    q_cb: &[i16],
+    t_ss: &[u8],
+    t_aa: &[u8],
+    mat_ss: &[[i16; ALPH]; ALPH],
+    mat_aa: &[[i16; ALPH]; ALPH],
+    dual: bool,
+    target_score: i32,
+    go: i32,
+    ge: i32,
+) -> Vec<(u32, u8)> {
+    let ops_rev = banded_traceback_ops(ws, q_ss, q_aa, q_cb, t_ss, t_aa, mat_ss, mat_aa, dual, target_score, go, ge);
+    let mut runs: Vec<(u32, u8)> = Vec::new();
+    for &op in ops_rev.iter().rev() {
+        if let Some(last) = runs.last_mut() {
+            if last.1 == op {
+                last.0 += 1;
+                continue;
+            }
+        }
+        runs.push((1, op));
+    }
+    runs
+}
+
+pub fn format_cigar_from_ops_rev(ops_rev: &[u8]) -> String {
+    let mut s = String::with_capacity(32);
+    use std::fmt::Write as _;
+    let mut i = ops_rev.len();
+    while i > 0 {
+        let op = ops_rev[i - 1];
+        let mut cnt = 1usize;
+        i -= 1;
+        while i > 0 && ops_rev[i - 1] == op {
+            cnt += 1;
+            i -= 1;
+        }
+        let _ = write!(s, "{cnt}{}", op as char);
+    }
+    s
 }
 
 pub fn format_cigar(runs: &[(u32, u8)]) -> String {
@@ -624,12 +776,25 @@ pub fn align_hits(q: &StructDb, t: &StructDb, pref: &[Vec<PrefHit>], p: &AlignPa
         compute_query_cb(q.ss(qi), q.aa(qi), &mat_ss, &mat_aa, dual, p.comp_bias_corr, p.comp_bias_corr_scale)
     });
 
-    let need_metrics = p.need_struct_metrics
-        || p.sort_by_structure_bits
-        || p.tmscore_thr > 0.0
-        || p.lddt_thr > 0.0
-        || p.alignment_type == 1;
+    let need_tm = p.need_tm || p.sort_by_structure_bits || p.tmscore_thr > 0.0 || p.alignment_type == 1;
+    let need_lddt = p.need_lddt || p.sort_by_structure_bits || p.lddt_thr > 0.0;
+    let need_metrics = need_tm || need_lddt;
     let need_trace = p.need_trace || p.need_cigar || need_metrics || p.min_seq_id > 0.0 || p.min_aln_len > 0;
+    let tm_opts = TmEvalOpts {
+        need_rmsd: p.need_tm_full,
+        need_qtm: p.need_tm_full || p.alignment_type == 1 || (p.tmscore_thr > 0.0 && p.tmscore_thr_mode == 1),
+        need_ttm: p.need_tm_full || p.alignment_type == 1 || (p.tmscore_thr > 0.0 && p.tmscore_thr_mode == 2),
+        early_accept_alntm: if !p.need_tm
+            && !p.sort_by_structure_bits
+            && p.alignment_type != 1
+            && p.tmscore_thr > 0.0
+            && p.tmscore_thr_mode == 0
+        {
+            p.tmscore_thr
+        } else {
+            0.0
+        },
+    };
 
     // Optional full GPU Stage 2 (Fwd SW + Rev SW + Banded Traceback + LDDT + Kabsch TM)
     let total_pairs: usize = pref.iter().map(|v| v.len()).sum();
@@ -673,6 +838,45 @@ pub fn align_hits(q: &StructDb, t: &StructDb, pref: &[Vec<PrefHit>], p: &AlignPa
         q_pair_off.push(q_pair_off.last().unwrap() + hits.len());
     }
 
+    // Pre-decode C-alpha coordinates once in parallel for small/medium DBs (<= 64 MiB)
+    // to eliminate repeated per-hit diff decoding in TM-score / LDDT loops.
+    const PREDECODE_CA_MAX_BYTES: usize = 64 * 1024 * 1024;
+    let pre_t_ca: Option<Vec<[f32; 3]>> = if gpu_batch.is_none()
+        && need_metrics
+        && t.has_ca
+        && !t.has_eager_ca()
+        && total_pairs.saturating_mul(2) >= nt
+        && t.total_residues().saturating_mul(12) <= PREDECODE_CA_MAX_BYTES
+    {
+        Some(t.decode_all_ca(threads))
+    } else {
+        None
+    };
+    let pre_q_ca: Option<Vec<[f32; 3]>> = if gpu_batch.is_none()
+        && need_metrics
+        && !p.same_db
+        && q.has_ca
+        && !q.has_eager_ca()
+        && nq >= 4
+        && q.total_residues().saturating_mul(12) <= PREDECODE_CA_MAX_BYTES
+    {
+        Some(q.decode_all_ca(threads))
+    } else {
+        None
+    };
+    let t_ca_flat: Option<&[[f32; 3]]> = if t.has_eager_ca() {
+        Some(&t.ca)
+    } else {
+        pre_t_ca.as_deref()
+    };
+    let q_ca_flat: Option<&[[f32; 3]]> = if q.has_eager_ca() {
+        Some(&q.ca)
+    } else if p.same_db {
+        t_ca_flat
+    } else {
+        pre_q_ca.as_deref()
+    };
+
     let isa = detect_isa();
     let lanes = match isa {
         Isa::Avx512 => 32,
@@ -715,7 +919,8 @@ pub fn align_hits(q: &StructDb, t: &StructDb, pref: &[Vec<PrefHit>], p: &AlignPa
         if hits.is_empty() {
             return Vec::new();
         }
-        let mut w = workers[th].lock().unwrap();
+        let mut w_guard = workers[th].lock().unwrap();
+        let w = &mut *w_guard;
         let q_ss = q.ss(qi);
         let q_aa = q.aa(qi);
         let q_cb = &q_cbs[qi];
@@ -977,7 +1182,7 @@ pub fn align_hits(q: &StructDb, t: &StructDb, pref: &[Vec<PrefHit>], p: &AlignPa
                     && (!need_metrics
                         || !q.has_ca
                         || !t.has_ca
-                        || (!(p.need_struct_metrics || p.tmscore_thr > 0.0 || p.lddt_thr > 0.0 || bits > 0))
+                        || (!(p.need_tm || p.need_lddt || p.tmscore_thr > 0.0 || p.lddt_thr > 0.0 || bits > 0))
                         || (g.has_tm && g.has_lddt))
             }) {
                 let alnlen = gr.alnlen;
@@ -1058,7 +1263,8 @@ pub fn align_hits(q: &StructDb, t: &StructDb, pref: &[Vec<PrefHit>], p: &AlignPa
 
             // CPU traceback / TM-align / fallback path
             let tt0 = if prof_on { Some(std::time::Instant::now()) } else { None };
-            let (final_qs, final_qe, final_ts, final_te, runs) = if p.alignment_type == 1 && q.has_ca && t.has_ca {
+            let mut tm_runs: Option<Vec<(u32, u8)>> = None;
+            let (final_qs, final_qe, final_ts, final_te) = if p.alignment_type == 1 && q.has_ca && t.has_ca {
                 let seed_runs = banded_traceback(
                     &mut w.tr_ws,
                     &q_ss[q_start..=q_end],
@@ -1073,14 +1279,30 @@ pub fn align_hits(q: &StructDb, t: &StructDb, pref: &[Vec<PrefHit>], p: &AlignPa
                     go,
                     ge,
                 );
-                if !q_ca_loaded {
-                    q.decode_ca_into(qi, &mut w.q_ca_buf);
-                    q_ca_loaded = true;
-                }
-                t.decode_ca_into(ti, &mut w.t_ca_buf);
-                tm_align_pair(&w.q_ca_buf, &w.t_ca_buf, q_start, t_start, &seed_runs)
-            } else if need_trace {
-                let runs = banded_traceback(
+                let (qs1, qe1, ts1, te1, r1) = {
+                    let q_ca_slice: &[[f32; 3]] = if let Some(qf) = q_ca_flat {
+                        let o = q.off[qi];
+                        &qf[o..o + qlen]
+                    } else {
+                        if !q_ca_loaded {
+                            q.decode_ca_into(qi, &mut w.q_ca_buf);
+                            q_ca_loaded = true;
+                        }
+                        &w.q_ca_buf
+                    };
+                    let t_ca_slice: &[[f32; 3]] = if let Some(tf) = t_ca_flat {
+                        let o = t.off[ti];
+                        &tf[o..o + tlen]
+                    } else {
+                        t.decode_ca_into(ti, &mut w.t_ca_buf);
+                        &w.t_ca_buf
+                    };
+                    tm_align_pair(q_ca_slice, t_ca_slice, q_start, t_start, &seed_runs)
+                };
+                tm_runs = Some(r1);
+                (qs1, qe1, ts1, te1)
+            } else {
+                banded_traceback_ops(
                     &mut w.tr_ws,
                     &q_ss[q_start..=q_end],
                     &q_aa[q_start..=q_end],
@@ -1094,9 +1316,7 @@ pub fn align_hits(q: &StructDb, t: &StructDb, pref: &[Vec<PrefHit>], p: &AlignPa
                     go,
                     ge,
                 );
-                (q_start, q_end, t_start, t_end, runs)
-            } else {
-                (q_start, q_end, t_start, t_end, vec![((q_end - q_start + 1) as u32, b'M')])
+                (q_start, q_end, t_start, t_end)
             };
             if let Some(t_) = tt0 {
                 ns_trace.fetch_add(t_.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1120,11 +1340,44 @@ pub fn align_hits(q: &StructDb, t: &StructDb, pref: &[Vec<PrefHit>], p: &AlignPa
             let mut qp = final_qs;
             let mut tp = final_ts;
             w.aligned_pairs.clear();
-            for &(len, op) in &runs {
-                alnlen += len;
-                match op {
-                    b'M' => {
-                        for _ in 0..len {
+            if let Some(ref runs) = tm_runs {
+                for &(len, op) in runs {
+                    alnlen += len;
+                    match op {
+                        b'M' => {
+                            for _ in 0..len {
+                                if qp < qlen && tp < tlen {
+                                    if q_aa[qp] == t_aa[tp] && q_aa[qp] < 20 {
+                                        nident += 1;
+                                    } else {
+                                        mismatch += 1;
+                                    }
+                                    if need_metrics {
+                                        w.aligned_pairs.push((qp, tp));
+                                    }
+                                }
+                                qp += 1;
+                                tp += 1;
+                            }
+                        }
+                        b'I' => {
+                            gapopen += 1;
+                            qp += len as usize;
+                        }
+                        _ => {
+                            gapopen += 1;
+                            tp += len as usize;
+                        }
+                    }
+                }
+            } else {
+                let ops_slice = &w.tr_ws.ops;
+                let aligned_pairs = &mut w.aligned_pairs;
+                alnlen = ops_slice.len() as u32;
+                let mut prev_op = 0u8;
+                for &op in ops_slice.iter().rev() {
+                    match op {
+                        b'M' => {
                             if qp < qlen && tp < tlen {
                                 if q_aa[qp] == t_aa[tp] && q_aa[qp] < 20 {
                                     nident += 1;
@@ -1132,20 +1385,27 @@ pub fn align_hits(q: &StructDb, t: &StructDb, pref: &[Vec<PrefHit>], p: &AlignPa
                                     mismatch += 1;
                                 }
                                 if need_metrics {
-                                    w.aligned_pairs.push((qp, tp));
+                                    aligned_pairs.push((qp, tp));
                                 }
                             }
                             qp += 1;
                             tp += 1;
+                            prev_op = b'M';
                         }
-                    }
-                    b'I' => {
-                        gapopen += 1;
-                        qp += len as usize;
-                    }
-                    _ => {
-                        gapopen += 1;
-                        tp += len as usize;
+                        b'I' => {
+                            if prev_op != b'I' {
+                                gapopen += 1;
+                            }
+                            qp += 1;
+                            prev_op = b'I';
+                        }
+                        _ => {
+                            if prev_op != b'D' {
+                                gapopen += 1;
+                            }
+                            tp += 1;
+                            prev_op = b'D';
+                        }
                     }
                 }
             }
@@ -1170,43 +1430,117 @@ pub fn align_hits(q: &StructDb, t: &StructDb, pref: &[Vec<PrefHit>], p: &AlignPa
                 continue;
             }
 
-            let compute_metrics_here = need_metrics
-                && q.has_ca
-                && t.has_ca
-                && w.aligned_pairs.len() >= 3
-                && (p.need_struct_metrics || p.tmscore_thr > 0.0 || p.lddt_thr > 0.0 || p.alignment_type == 1 || bits > 0);
-            let (alntm, qtm, ttm, rmsd, lddt) = if compute_metrics_here {
-                if !q_ca_loaded {
-                    q.decode_ca_into(qi, &mut w.q_ca_buf);
-                    q_ca_loaded = true;
+            // Exact upper-bound reject for TM-score threshold modes 1 (query) and 2 (target)
+            // before decoding C-alpha or running Kabsch.
+            if p.tmscore_thr > 0.0 && (p.tmscore_thr_mode == 1 || p.tmscore_thr_mode == 2) {
+                let np = w.aligned_pairs.len();
+                let upper = if np < 3 || !q.has_ca || !t.has_ca {
+                    0.0f32
+                } else {
+                    let norm = if p.tmscore_thr_mode == 1 { qlen.max(1) } else { tlen.max(1) };
+                    (np as f64 / norm as f64).min(1.0) as f32
+                };
+                if upper < p.tmscore_thr {
+                    rejected += 1;
+                    if rejected >= p.max_rejected {
+                        break;
+                    }
+                    continue;
                 }
-                if q_lddt_idx.is_none() {
-                    q_lddt_idx = Some(QueryLddtIndex::build(&w.q_ca_buf));
-                }
-                let qli = q_lddt_idx.as_ref().unwrap();
-                t.decode_ca_into(ti, &mut w.t_ca_buf);
-                let WorkerWs { ref mut sm_ws, ref aligned_pairs, ref q_ca_buf, ref t_ca_buf, .. } = *w;
+            }
+
+            let can_metrics = q.has_ca && t.has_ca && w.aligned_pairs.len() >= 3;
+            let compute_tm_here = need_tm
+                && can_metrics
+                && (p.need_tm || p.tmscore_thr > 0.0 || p.alignment_type == 1 || bits > 0);
+            let compute_lddt_here = need_lddt
+                && can_metrics
+                && (p.need_lddt || p.lddt_thr > 0.0 || bits > 0);
+
+            let mut alntm = 0.0f32;
+            let mut qtm = 0.0f32;
+            let mut ttm = 0.0f32;
+            let mut rmsd = 0.0f32;
+            let mut lddt = 0.0f32;
+            let mut t_ca_decoded = false;
+
+            if compute_tm_here {
+                let WorkerWs { ref mut sm_ws, ref aligned_pairs, ref mut q_ca_buf, ref mut t_ca_buf, .. } = *w;
+                let q_ca: &[[f32; 3]] = if let Some(qf) = q_ca_flat {
+                    let o = q.off[qi];
+                    &qf[o..o + qlen]
+                } else {
+                    if !q_ca_loaded {
+                        q.decode_ca_into(qi, q_ca_buf);
+                        q_ca_loaded = true;
+                    }
+                    q_ca_buf
+                };
+                let t_ca: &[[f32; 3]] = if let Some(tf) = t_ca_flat {
+                    let o = t.off[ti];
+                    &tf[o..o + tlen]
+                } else {
+                    t.decode_ca_into(ti, t_ca_buf);
+                    t_ca_decoded = true;
+                    t_ca_buf
+                };
                 let tm0 = if prof_on { Some(std::time::Instant::now()) } else { None };
-                let tm = compute_tm_metrics_ws(sm_ws, q_ca_buf, t_ca_buf, aligned_pairs);
+                let tm = compute_tm_metrics_opts(sm_ws, q_ca, t_ca, aligned_pairs, tm_opts);
                 if let Some(t_) = tm0 {
                     ns_tm.fetch_add(t_.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
-                let ld0 = if prof_on { Some(std::time::Instant::now()) } else { None };
-                let ld = compute_lddt_indexed(sm_ws, qli, t_ca_buf, aligned_pairs);
-                if let Some(t_) = ld0 {
-                    ns_lddt.fetch_add(t_.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-                }
-                (tm.alntmscore, tm.qtmscore, tm.ttmscore, tm.rmsd, ld)
-            } else {
-                (0.0, 0.0, 0.0, 0.0, 0.0)
-            };
+                alntm = tm.alntmscore;
+                qtm = tm.qtmscore;
+                ttm = tm.ttmscore;
+                rmsd = tm.rmsd;
+            }
 
             let tm_check = match p.tmscore_thr_mode {
                 1 => qtm,
                 2 => ttm,
                 _ => alntm,
             };
-            if tm_check < p.tmscore_thr || lddt < p.lddt_thr {
+            if tm_check < p.tmscore_thr {
+                rejected += 1;
+                if rejected >= p.max_rejected {
+                    break;
+                }
+                continue;
+            }
+
+            if compute_lddt_here {
+                let WorkerWs { ref mut sm_ws, ref aligned_pairs, ref mut q_ca_buf, ref mut t_ca_buf, .. } = *w;
+                if q_lddt_idx.is_none() {
+                    let q_ca: &[[f32; 3]] = if let Some(qf) = q_ca_flat {
+                        let o = q.off[qi];
+                        &qf[o..o + qlen]
+                    } else {
+                        if !q_ca_loaded {
+                            q.decode_ca_into(qi, q_ca_buf);
+                            q_ca_loaded = true;
+                        }
+                        q_ca_buf
+                    };
+                    q_lddt_idx = Some(QueryLddtIndex::build(q_ca));
+                }
+                let qli = q_lddt_idx.as_ref().unwrap();
+                let t_ca: &[[f32; 3]] = if let Some(tf) = t_ca_flat {
+                    let o = t.off[ti];
+                    &tf[o..o + tlen]
+                } else {
+                    if !t_ca_decoded {
+                        t.decode_ca_into(ti, t_ca_buf);
+                    }
+                    t_ca_buf
+                };
+                let ld0 = if prof_on { Some(std::time::Instant::now()) } else { None };
+                lddt = compute_lddt_indexed(sm_ws, qli, t_ca, aligned_pairs);
+                if let Some(t_) = ld0 {
+                    ns_lddt.fetch_add(t_.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+
+            if lddt < p.lddt_thr {
                 rejected += 1;
                 if rejected >= p.max_rejected {
                     break;
@@ -1221,6 +1555,16 @@ pub fn align_hits(q: &StructDb, t: &StructDb, pref: &[Vec<PrefHit>], p: &AlignPa
                 (b, ev, qtm.max(ttm) as f64)
             } else {
                 (bits, evalue, prob)
+            };
+
+            let cigar = if p.need_cigar {
+                if let Some(ref runs) = tm_runs {
+                    format_cigar(runs)
+                } else {
+                    format_cigar_from_ops_rev(&w.tr_ws.ops)
+                }
+            } else {
+                String::new()
             };
 
             out.push(AlnHit {
@@ -1246,7 +1590,7 @@ pub fn align_hits(q: &StructDb, t: &StructDb, pref: &[Vec<PrefHit>], p: &AlignPa
                 ttmscore: ttm,
                 lddt,
                 rmsd,
-                cigar: if p.need_cigar { format_cigar(&runs) } else { String::new() },
+                cigar,
             });
             if out.len() >= p.max_accept {
                 break;
@@ -1298,4 +1642,54 @@ pub fn align_hits(q: &StructDb, t: &StructDb, pref: &[Vec<PrefHit>], p: &AlignPa
     }
 
     Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn banded_traceback_ops_matches_exact_score_and_cigar() {
+        let mat_ss = SubMatrix::mat3di(2.1);
+        let mat_aa = SubMatrix::blosum62(1.4);
+        let mut st = 0x1234_5678_9abc_def0u64;
+        let mut next_seq = |len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|_| {
+                    st ^= st << 13;
+                    st ^= st >> 7;
+                    st ^= st << 17;
+                    (st % 20) as u8
+                })
+                .collect()
+        };
+        let mut ws = TraceWs::default();
+        for &(ql, tl) in &[(1usize, 1usize), (1, 15), (15, 1), (12, 12), (25, 40), (45, 22)] {
+            let qss = next_seq(ql);
+            let qaa = next_seq(ql);
+            let tss = next_seq(tl);
+            let taa = next_seq(tl);
+            let cb = vec![0i16; ql];
+            for dual in [true, false] {
+                let go = if dual { 20 } else { 10 };
+                let ge = if dual { 2 } else { 1 };
+                let runs = banded_traceback(&mut ws, &qss, &qaa, &cb, &tss, &taa, &mat_ss.sub, &mat_aa.sub, dual, -1_000_000, go, ge);
+                let cig_runs = format_cigar(&runs);
+                let cig_rev = format_cigar_from_ops_rev(&ws.ops);
+                assert_eq!(cig_runs, cig_rev, "ql={ql} tl={tl} dual={dual}");
+                let (mut qp, mut tp) = (0usize, 0usize);
+                for &(l, op) in &runs {
+                    match op {
+                        b'M' => {
+                            qp += l as usize;
+                            tp += l as usize;
+                        }
+                        b'I' => qp += l as usize,
+                        _ => tp += l as usize,
+                    }
+                }
+                assert_eq!((qp, tp), (ql, tl), "alignment must span full window ql={ql} tl={tl}");
+            }
+        }
+    }
 }

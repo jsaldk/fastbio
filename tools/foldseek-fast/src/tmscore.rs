@@ -1,6 +1,118 @@
 //! Exact Kabsch 3D superposition, fast Zhang-Skolnick TM-score (alntmscore / qtmscore / ttmscore),
 //! RMSD, precomputed-neighbor C-alpha LDDT, and iterative TM-align (--alignment-type 1).
 
+use crate::util::{detect_isa, Isa};
+
+extern "C" {
+    fn fs_tm_score_sub_avx2(
+        n: i32,
+        px: *const f64,
+        py: *const f64,
+        pz: *const f64,
+        qx: *const f64,
+        qy: *const f64,
+        qz: *const f64,
+        rot: *const f64,
+        trans: *const f64,
+        inv_d02: f64,
+        cut2: f64,
+        need_ss: i32,
+        out_ss: *mut f64,
+        sub_px: *mut f64,
+        sub_py: *mut f64,
+        sub_pz: *mut f64,
+        sub_qx: *mut f64,
+        sub_qy: *mut f64,
+        sub_qz: *mut f64,
+        out_sub_n: *mut i32,
+    ) -> f64;
+
+    fn fs_tm_score_only_avx2(
+        n: i32,
+        px: *const f64,
+        py: *const f64,
+        pz: *const f64,
+        qx: *const f64,
+        qy: *const f64,
+        qz: *const f64,
+        rot: *const f64,
+        trans: *const f64,
+        inv_d02: f64,
+    ) -> f64;
+
+    fn fs_tm_score_qt_avx2(
+        n: i32,
+        px: *const f64,
+        py: *const f64,
+        pz: *const f64,
+        qx: *const f64,
+        qy: *const f64,
+        qz: *const f64,
+        rot: *const f64,
+        trans: *const f64,
+        inv_d0_q2: f64,
+        inv_d0_t2: f64,
+        need_q: i32,
+        need_t: i32,
+        out_qsum: *mut f64,
+        out_tsum: *mut f64,
+    );
+
+    fn fs_tm_score_sub_avx512(
+        n: i32,
+        px: *const f64,
+        py: *const f64,
+        pz: *const f64,
+        qx: *const f64,
+        qy: *const f64,
+        qz: *const f64,
+        rot: *const f64,
+        trans: *const f64,
+        inv_d02: f64,
+        cut2: f64,
+        need_ss: i32,
+        out_ss: *mut f64,
+        sub_px: *mut f64,
+        sub_py: *mut f64,
+        sub_pz: *mut f64,
+        sub_qx: *mut f64,
+        sub_qy: *mut f64,
+        sub_qz: *mut f64,
+        out_sub_n: *mut i32,
+    ) -> f64;
+
+    fn fs_tm_score_only_avx512(
+        n: i32,
+        px: *const f64,
+        py: *const f64,
+        pz: *const f64,
+        qx: *const f64,
+        qy: *const f64,
+        qz: *const f64,
+        rot: *const f64,
+        trans: *const f64,
+        inv_d02: f64,
+    ) -> f64;
+
+    fn fs_tm_score_qt_avx512(
+        n: i32,
+        px: *const f64,
+        py: *const f64,
+        pz: *const f64,
+        qx: *const f64,
+        qy: *const f64,
+        qz: *const f64,
+        rot: *const f64,
+        trans: *const f64,
+        inv_d0_q2: f64,
+        inv_d0_t2: f64,
+        need_q: i32,
+        need_t: i32,
+        out_qsum: *mut f64,
+        out_tsum: *mut f64,
+    );
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TmMetrics {
     pub alntmscore: f32,
@@ -11,14 +123,63 @@ pub struct TmMetrics {
     pub trans: [f64; 3],
 }
 
-/// Reusable workspace for zero-allocation TM-score and LDDT evaluation.
-#[derive(Default)]
+/// Controls which TM-score outputs are needed and whether exact monotonic early-accept applies.
+#[derive(Clone, Copy, Debug)]
+pub struct TmEvalOpts {
+    pub need_rmsd: bool,
+    pub need_qtm: bool,
+    pub need_ttm: bool,
+    pub early_accept_alntm: f32,
+}
+
+impl TmEvalOpts {
+    pub const fn all() -> TmEvalOpts {
+        TmEvalOpts {
+            need_rmsd: true,
+            need_qtm: true,
+            need_ttm: true,
+            early_accept_alntm: 0.0,
+        }
+    }
+}
+
+/// Reusable SoA workspace for zero-allocation TM-score and LDDT evaluation.
 pub struct StructMetricWs {
-    p: Vec<[f64; 3]>,
-    q: Vec<[f64; 3]>,
-    sub_p: Vec<[f64; 3]>,
-    sub_q: Vec<[f64; 3]>,
+    isa: Isa,
+    px: Vec<f64>,
+    py: Vec<f64>,
+    pz: Vec<f64>,
+    qx: Vec<f64>,
+    qy: Vec<f64>,
+    qz: Vec<f64>,
+    sub_px: Vec<f64>,
+    sub_py: Vec<f64>,
+    sub_pz: Vec<f64>,
+    sub_qx: Vec<f64>,
+    sub_qy: Vec<f64>,
+    sub_qz: Vec<f64>,
     q2t: Vec<u32>,
+}
+
+impl Default for StructMetricWs {
+    fn default() -> StructMetricWs {
+        StructMetricWs {
+            isa: detect_isa(),
+            px: Vec::new(),
+            py: Vec::new(),
+            pz: Vec::new(),
+            qx: Vec::new(),
+            qy: Vec::new(),
+            qz: Vec::new(),
+            sub_px: Vec::new(),
+            sub_py: Vec::new(),
+            sub_pz: Vec::new(),
+            sub_qx: Vec::new(),
+            sub_qy: Vec::new(),
+            sub_qz: Vec::new(),
+            q2t: Vec::new(),
+        }
+    }
 }
 
 /// Precomputed 15 A C-alpha neighbor list for one query structure (built once per query, reused across all hits).
@@ -171,41 +332,7 @@ fn norm3(a: [f64; 3]) -> [f64; 3] {
     }
 }
 
-/// Optimal Kabsch rigid superposition mapping `p` onto `q`: `q_i ≈ R * p_i + t` (proper rotation, det(R) = +1).
-pub fn kabsch(p: &[[f64; 3]], q: &[[f64; 3]]) -> ([[f64; 3]; 3], [f64; 3]) {
-    let n = p.len().min(q.len());
-    if n < 3 {
-        return ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0; 3]);
-    }
-    let inv_n = 1.0 / n as f64;
-    let mut cp = [0.0; 3];
-    let mut cq = [0.0; 3];
-    for i in 0..n {
-        cp[0] += p[i][0];
-        cp[1] += p[i][1];
-        cp[2] += p[i][2];
-        cq[0] += q[i][0];
-        cq[1] += q[i][1];
-        cq[2] += q[i][2];
-    }
-    for a in 0..3 {
-        cp[a] *= inv_n;
-        cq[a] *= inv_n;
-    }
-
-    let mut h = [[0.0; 3]; 3];
-    for i in 0..n {
-        let dp0 = p[i][0] - cp[0];
-        let dp1 = p[i][1] - cp[1];
-        let dp2 = p[i][2] - cp[2];
-        let dq0 = q[i][0] - cq[0];
-        let dq1 = q[i][1] - cq[1];
-        let dq2 = q[i][2] - cq[2];
-        h[0][0] += dq0 * dp0; h[0][1] += dq0 * dp1; h[0][2] += dq0 * dp2;
-        h[1][0] += dq1 * dp0; h[1][1] += dq1 * dp1; h[1][2] += dq1 * dp2;
-        h[2][0] += dq2 * dp0; h[2][1] += dq2 * dp1; h[2][2] += dq2 * dp2;
-    }
-
+fn kabsch_from_cov(h: [[f64; 3]; 3], cp: [f64; 3], cq: [f64; 3]) -> ([[f64; 3]; 3], [f64; 3]) {
     let mut hth = [[0.0; 3]; 3];
     for a in 0..3 {
         for b in 0..3 {
@@ -257,6 +384,78 @@ pub fn kabsch(p: &[[f64; 3]], q: &[[f64; 3]]) -> ([[f64; 3]; 3], [f64; 3]) {
     (rot, trans)
 }
 
+/// Optimal Kabsch rigid superposition over SoA coordinates: `q_i ≈ R * p_i + t` (det(R) = +1).
+fn kabsch_soa(px: &[f64], py: &[f64], pz: &[f64], qx: &[f64], qy: &[f64], qz: &[f64]) -> ([[f64; 3]; 3], [f64; 3]) {
+    let n = px.len();
+    if n < 3 {
+        return ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0; 3]);
+    }
+    let inv_n = 1.0 / n as f64;
+    let (mut cp0, mut cp1, mut cp2) = (0.0, 0.0, 0.0);
+    let (mut cq0, mut cq1, mut cq2) = (0.0, 0.0, 0.0);
+    for i in 0..n {
+        cp0 += px[i];
+        cp1 += py[i];
+        cp2 += pz[i];
+        cq0 += qx[i];
+        cq1 += qy[i];
+        cq2 += qz[i];
+    }
+    let cp = [cp0 * inv_n, cp1 * inv_n, cp2 * inv_n];
+    let cq = [cq0 * inv_n, cq1 * inv_n, cq2 * inv_n];
+
+    let mut h = [[0.0; 3]; 3];
+    for i in 0..n {
+        let dp0 = px[i] - cp[0];
+        let dp1 = py[i] - cp[1];
+        let dp2 = pz[i] - cp[2];
+        let dq0 = qx[i] - cq[0];
+        let dq1 = qy[i] - cq[1];
+        let dq2 = qz[i] - cq[2];
+        h[0][0] += dq0 * dp0; h[0][1] += dq0 * dp1; h[0][2] += dq0 * dp2;
+        h[1][0] += dq1 * dp0; h[1][1] += dq1 * dp1; h[1][2] += dq1 * dp2;
+        h[2][0] += dq2 * dp0; h[2][1] += dq2 * dp1; h[2][2] += dq2 * dp2;
+    }
+    kabsch_from_cov(h, cp, cq)
+}
+
+/// Optimal Kabsch rigid superposition mapping `p` onto `q`: `q_i ≈ R * p_i + t` (proper rotation, det(R) = +1).
+pub fn kabsch(p: &[[f64; 3]], q: &[[f64; 3]]) -> ([[f64; 3]; 3], [f64; 3]) {
+    let n = p.len().min(q.len());
+    if n < 3 {
+        return ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0; 3]);
+    }
+    let inv_n = 1.0 / n as f64;
+    let mut cp = [0.0; 3];
+    let mut cq = [0.0; 3];
+    for i in 0..n {
+        cp[0] += p[i][0];
+        cp[1] += p[i][1];
+        cp[2] += p[i][2];
+        cq[0] += q[i][0];
+        cq[1] += q[i][1];
+        cq[2] += q[i][2];
+    }
+    for a in 0..3 {
+        cp[a] *= inv_n;
+        cq[a] *= inv_n;
+    }
+
+    let mut h = [[0.0; 3]; 3];
+    for i in 0..n {
+        let dp0 = p[i][0] - cp[0];
+        let dp1 = p[i][1] - cp[1];
+        let dp2 = p[i][2] - cp[2];
+        let dq0 = q[i][0] - cq[0];
+        let dq1 = q[i][1] - cq[1];
+        let dq2 = q[i][2] - cq[2];
+        h[0][0] += dq0 * dp0; h[0][1] += dq0 * dp1; h[0][2] += dq0 * dp2;
+        h[1][0] += dq1 * dp0; h[1][1] += dq1 * dp1; h[1][2] += dq1 * dp2;
+        h[2][0] += dq2 * dp0; h[2][1] += dq2 * dp1; h[2][2] += dq2 * dp2;
+    }
+    kabsch_from_cov(h, cp, cq)
+}
+
 #[inline]
 fn apply_rt(rot: &[[f64; 3]; 3], t: &[f64; 3], p: [f64; 3]) -> [f64; 3] {
     [
@@ -274,46 +473,295 @@ fn dist2(a: [f64; 3], b: [f64; 3]) -> f64 {
     dx * dx + dy * dy + dz * dz
 }
 
-/// Fast approximate Zhang-Skolnick TM-score with reusable workspace (zero heap allocations).
-pub fn compute_tm_metrics_ws(
+fn score_and_sub_scalar(
+    ws: &mut StructMetricWs,
+    n: usize,
+    rot: &[[f64; 3]; 3],
+    trans: &[f64; 3],
+    inv_d02: f64,
+    cut2: f64,
+    need_ss: bool,
+) -> (f64, f64, usize) {
+    let mut tm_sum = 0.0;
+    let mut ss = 0.0;
+    let mut sub_n = 0usize;
+    for i in 0..n {
+        let p = [ws.px[i], ws.py[i], ws.pz[i]];
+        let q = [ws.qx[i], ws.qy[i], ws.qz[i]];
+        let d2 = dist2(apply_rt(rot, trans, p), q);
+        tm_sum += 1.0 / (1.0 + d2 * inv_d02);
+        if need_ss {
+            ss += d2;
+        }
+        if d2 <= cut2 {
+            ws.sub_px[sub_n] = p[0];
+            ws.sub_py[sub_n] = p[1];
+            ws.sub_pz[sub_n] = p[2];
+            ws.sub_qx[sub_n] = q[0];
+            ws.sub_qy[sub_n] = q[1];
+            ws.sub_qz[sub_n] = q[2];
+            sub_n += 1;
+        }
+    }
+    (tm_sum, ss, sub_n)
+}
+
+fn score_only_scalar(
+    ws: &StructMetricWs,
+    n: usize,
+    rot: &[[f64; 3]; 3],
+    trans: &[f64; 3],
+    inv_d02: f64,
+) -> f64 {
+    let mut tm_sum = 0.0;
+    for i in 0..n {
+        let p = [ws.px[i], ws.py[i], ws.pz[i]];
+        let q = [ws.qx[i], ws.qy[i], ws.qz[i]];
+        let d2 = dist2(apply_rt(rot, trans, p), q);
+        tm_sum += 1.0 / (1.0 + d2 * inv_d02);
+    }
+    tm_sum
+}
+
+#[inline]
+fn eval_score_and_sub(
+    ws: &mut StructMetricWs,
+    n: usize,
+    rot: &[[f64; 3]; 3],
+    trans: &[f64; 3],
+    inv_d02: f64,
+    cut2: f64,
+    need_ss: bool,
+) -> (f64, f64, usize) {
+    match ws.isa {
+        Isa::Avx512 => {
+            let mut ss = 0.0;
+            let mut sub_n = 0i32;
+            let tm_sum = unsafe {
+                fs_tm_score_sub_avx512(
+                    n as i32,
+                    ws.px.as_ptr(),
+                    ws.py.as_ptr(),
+                    ws.pz.as_ptr(),
+                    ws.qx.as_ptr(),
+                    ws.qy.as_ptr(),
+                    ws.qz.as_ptr(),
+                    rot.as_flattened().as_ptr(),
+                    trans.as_ptr(),
+                    inv_d02,
+                    cut2,
+                    need_ss as i32,
+                    &mut ss,
+                    ws.sub_px.as_mut_ptr(),
+                    ws.sub_py.as_mut_ptr(),
+                    ws.sub_pz.as_mut_ptr(),
+                    ws.sub_qx.as_mut_ptr(),
+                    ws.sub_qy.as_mut_ptr(),
+                    ws.sub_qz.as_mut_ptr(),
+                    &mut sub_n,
+                )
+            };
+            (tm_sum, ss, sub_n as usize)
+        }
+        Isa::Avx2 => {
+            let mut ss = 0.0;
+            let mut sub_n = 0i32;
+            let tm_sum = unsafe {
+                fs_tm_score_sub_avx2(
+                    n as i32,
+                    ws.px.as_ptr(),
+                    ws.py.as_ptr(),
+                    ws.pz.as_ptr(),
+                    ws.qx.as_ptr(),
+                    ws.qy.as_ptr(),
+                    ws.qz.as_ptr(),
+                    rot.as_flattened().as_ptr(),
+                    trans.as_ptr(),
+                    inv_d02,
+                    cut2,
+                    need_ss as i32,
+                    &mut ss,
+                    ws.sub_px.as_mut_ptr(),
+                    ws.sub_py.as_mut_ptr(),
+                    ws.sub_pz.as_mut_ptr(),
+                    ws.sub_qx.as_mut_ptr(),
+                    ws.sub_qy.as_mut_ptr(),
+                    ws.sub_qz.as_mut_ptr(),
+                    &mut sub_n,
+                )
+            };
+            (tm_sum, ss, sub_n as usize)
+        }
+        Isa::Scalar => score_and_sub_scalar(ws, n, rot, trans, inv_d02, cut2, need_ss),
+    }
+}
+
+#[inline]
+fn eval_score_only(
+    ws: &StructMetricWs,
+    n: usize,
+    rot: &[[f64; 3]; 3],
+    trans: &[f64; 3],
+    inv_d02: f64,
+) -> f64 {
+    match ws.isa {
+        Isa::Avx512 => unsafe {
+            fs_tm_score_only_avx512(
+                n as i32,
+                ws.px.as_ptr(),
+                ws.py.as_ptr(),
+                ws.pz.as_ptr(),
+                ws.qx.as_ptr(),
+                ws.qy.as_ptr(),
+                ws.qz.as_ptr(),
+                rot.as_flattened().as_ptr(),
+                trans.as_ptr(),
+                inv_d02,
+            )
+        },
+        Isa::Avx2 => unsafe {
+            fs_tm_score_only_avx2(
+                n as i32,
+                ws.px.as_ptr(),
+                ws.py.as_ptr(),
+                ws.pz.as_ptr(),
+                ws.qx.as_ptr(),
+                ws.qy.as_ptr(),
+                ws.qz.as_ptr(),
+                rot.as_flattened().as_ptr(),
+                trans.as_ptr(),
+                inv_d02,
+            )
+        },
+        Isa::Scalar => score_only_scalar(ws, n, rot, trans, inv_d02),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn eval_score_qt(
+    ws: &StructMetricWs,
+    n: usize,
+    rot: &[[f64; 3]; 3],
+    trans: &[f64; 3],
+    inv_d0_q2: f64,
+    inv_d0_t2: f64,
+    need_q: bool,
+    need_t: bool,
+) -> (f64, f64) {
+    let mut q_sum = 0.0;
+    let mut t_sum = 0.0;
+    match ws.isa {
+        Isa::Avx512 => unsafe {
+            fs_tm_score_qt_avx512(
+                n as i32,
+                ws.px.as_ptr(),
+                ws.py.as_ptr(),
+                ws.pz.as_ptr(),
+                ws.qx.as_ptr(),
+                ws.qy.as_ptr(),
+                ws.qz.as_ptr(),
+                rot.as_flattened().as_ptr(),
+                trans.as_ptr(),
+                inv_d0_q2,
+                inv_d0_t2,
+                need_q as i32,
+                need_t as i32,
+                &mut q_sum,
+                &mut t_sum,
+            );
+        },
+        Isa::Avx2 => unsafe {
+            fs_tm_score_qt_avx2(
+                n as i32,
+                ws.px.as_ptr(),
+                ws.py.as_ptr(),
+                ws.pz.as_ptr(),
+                ws.qx.as_ptr(),
+                ws.qy.as_ptr(),
+                ws.qz.as_ptr(),
+                rot.as_flattened().as_ptr(),
+                trans.as_ptr(),
+                inv_d0_q2,
+                inv_d0_t2,
+                need_q as i32,
+                need_t as i32,
+                &mut q_sum,
+                &mut t_sum,
+            );
+        },
+        Isa::Scalar => {
+            for i in 0..n {
+                let p = [ws.px[i], ws.py[i], ws.pz[i]];
+                let q = [ws.qx[i], ws.qy[i], ws.qz[i]];
+                let d2 = dist2(apply_rt(rot, trans, p), q);
+                if need_q {
+                    q_sum += 1.0 / (1.0 + d2 * inv_d0_q2);
+                }
+                if need_t {
+                    t_sum += 1.0 / (1.0 + d2 * inv_d0_t2);
+                }
+            }
+        }
+    }
+    (q_sum, t_sum)
+}
+
+/// Fast approximate Zhang-Skolnick TM-score with reusable SoA workspace, selective metrics,
+/// and exact monotonic early-accept for mode-0 threshold-only callers.
+pub fn compute_tm_metrics_opts(
     ws: &mut StructMetricWs,
     q_ca: &[[f32; 3]],
     t_ca: &[[f32; 3]],
     pairs: &[(usize, usize)],
+    opts: TmEvalOpts,
 ) -> TmMetrics {
-    ws.p.clear();
-    ws.q.clear();
+    ws.px.clear();
+    ws.py.clear();
+    ws.pz.clear();
+    ws.qx.clear();
+    ws.qy.clear();
+    ws.qz.clear();
+    let ql_ca = q_ca.len();
+    let tl_ca = t_ca.len();
     for &(qi, ti) in pairs {
-        if qi < q_ca.len() && ti < t_ca.len() {
+        if qi < ql_ca && ti < tl_ca {
             let a = q_ca[qi];
             let b = t_ca[ti];
             if a[0].is_finite() && b[0].is_finite() {
-                ws.p.push([a[0] as f64, a[1] as f64, a[2] as f64]);
-                ws.q.push([b[0] as f64, b[1] as f64, b[2] as f64]);
+                ws.px.push(a[0] as f64);
+                ws.py.push(a[1] as f64);
+                ws.pz.push(a[2] as f64);
+                ws.qx.push(b[0] as f64);
+                ws.qy.push(b[1] as f64);
+                ws.qz.push(b[2] as f64);
             }
         }
     }
-    let n = ws.p.len();
+    let n = ws.px.len();
     if n < 3 {
         return TmMetrics::default();
     }
+    if ws.sub_px.len() < n {
+        ws.sub_px.resize(n, 0.0);
+        ws.sub_py.resize(n, 0.0);
+        ws.sub_pz.resize(n, 0.0);
+        ws.sub_qx.resize(n, 0.0);
+        ws.sub_qy.resize(n, 0.0);
+        ws.sub_qz.resize(n, 0.0);
+    }
+
     let l_aln = n;
-    let l_q = q_ca.len().max(1);
-    let l_t = t_ca.len().max(1);
+    let l_q = ql_ca.max(1);
+    let l_t = tl_ca.max(1);
 
     let d0_aln = tm_d0(l_aln);
-    let d0_q = tm_d0(l_q);
-    let d0_t = tm_d0(l_t);
     let d0_search = d0_aln.clamp(4.5, 8.0);
     let inv_d0_aln2 = 1.0 / (d0_aln * d0_aln);
+    let cut2 = (d0_search + 0.5) * (d0_search + 0.5);
 
-    let (full_rot, full_trans) = kabsch(&ws.p, &ws.q);
-    let mut full_ss = 0.0;
-    for i in 0..n {
-        full_ss += dist2(apply_rt(&full_rot, &full_trans, ws.p[i]), ws.q[i]);
-    }
-    let rmsd = (full_ss / n as f64).sqrt() as f32;
-
+    let (full_rot, full_trans) = kabsch_soa(&ws.px, &ws.py, &ws.pz, &ws.qx, &ws.qy, &ws.qz);
+    let mut rmsd = 0.0f32;
     let mut best_sum = 0.0f64;
     let mut best_rot = full_rot;
     let mut best_trans = full_trans;
@@ -336,41 +784,73 @@ pub fn compute_tm_metrics_ws(
         let step = (f_len / 2).max(8);
         let mut s = 0usize;
         while s + f_len <= n {
-            let (mut rot, mut trans) = if s == 0 && f_len == n {
+            let is_full = s == 0 && f_len == n;
+            let (mut rot, mut trans) = if is_full {
                 (full_rot, full_trans)
             } else {
-                kabsch(&ws.p[s..s + f_len], &ws.q[s..s + f_len])
+                let e = s + f_len;
+                kabsch_soa(&ws.px[s..e], &ws.py[s..e], &ws.pz[s..e], &ws.qx[s..e], &ws.qy[s..e], &ws.qz[s..e])
             };
-            for iter in 0..2 {
-                let mut tm_sum = 0.0;
-                for i in 0..n {
-                    let d2 = dist2(apply_rt(&rot, &trans, ws.p[i]), ws.q[i]);
-                    tm_sum += 1.0 / (1.0 + d2 * inv_d0_aln2);
-                }
-                if tm_sum > best_sum {
-                    best_sum = tm_sum;
-                    best_rot = rot;
-                    best_trans = trans;
-                }
-                if iter == 1 {
-                    break;
-                }
-                let cut2 = (d0_search + 0.5) * (d0_search + 0.5);
-                ws.sub_p.clear();
-                ws.sub_q.clear();
-                for i in 0..n {
-                    if dist2(apply_rt(&rot, &trans, ws.p[i]), ws.q[i]) <= cut2 {
-                        ws.sub_p.push(ws.p[i]);
-                        ws.sub_q.push(ws.q[i]);
+
+            // Iter 0: fused tm_sum + optional full_ss (seed 0) + sub-point collection
+            let need_ss = is_full && opts.need_rmsd;
+            let (tm_sum0, ss0, sub_n) = eval_score_and_sub(ws, n, &rot, &trans, inv_d0_aln2, cut2, need_ss);
+            if need_ss {
+                rmsd = (ss0 / n as f64).sqrt() as f32;
+            }
+            if tm_sum0 > best_sum {
+                best_sum = tm_sum0;
+                best_rot = rot;
+                best_trans = trans;
+                if opts.early_accept_alntm > 0.0 {
+                    let cur_tm = (best_sum / l_aln as f64).min(1.0) as f32;
+                    if cur_tm >= opts.early_accept_alntm {
+                        return TmMetrics {
+                            alntmscore: cur_tm,
+                            qtmscore: 0.0,
+                            ttmscore: 0.0,
+                            rmsd,
+                            rot: best_rot,
+                            trans: best_trans,
+                        };
                     }
                 }
-                if ws.sub_p.len() < 3 || ws.sub_p.len() == n {
-                    break;
-                }
-                let (nr, nt) = kabsch(&ws.sub_p, &ws.sub_q);
+            }
+
+            if sub_n >= 3 && sub_n != n {
+                let (nr, nt) = kabsch_soa(
+                    &ws.sub_px[..sub_n],
+                    &ws.sub_py[..sub_n],
+                    &ws.sub_pz[..sub_n],
+                    &ws.sub_qx[..sub_n],
+                    &ws.sub_qy[..sub_n],
+                    &ws.sub_qz[..sub_n],
+                );
                 rot = nr;
                 trans = nt;
+
+                // Iter 1: score-only pass
+                let tm_sum1 = eval_score_only(ws, n, &rot, &trans, inv_d0_aln2);
+                if tm_sum1 > best_sum {
+                    best_sum = tm_sum1;
+                    best_rot = rot;
+                    best_trans = trans;
+                    if opts.early_accept_alntm > 0.0 {
+                        let cur_tm = (best_sum / l_aln as f64).min(1.0) as f32;
+                        if cur_tm >= opts.early_accept_alntm {
+                            return TmMetrics {
+                                alntmscore: cur_tm,
+                                qtmscore: 0.0,
+                                ttmscore: 0.0,
+                                rmsd,
+                                rot: best_rot,
+                                trans: best_trans,
+                            };
+                        }
+                    }
+                }
             }
+
             if s + f_len == n {
                 break;
             }
@@ -378,24 +858,38 @@ pub fn compute_tm_metrics_ws(
         }
     }
 
-    let inv_d0_q2 = 1.0 / (d0_q * d0_q);
-    let inv_d0_t2 = 1.0 / (d0_t * d0_t);
-    let mut q_sum = 0.0;
-    let mut t_sum = 0.0;
-    for i in 0..n {
-        let d2 = dist2(apply_rt(&best_rot, &best_trans, ws.p[i]), ws.q[i]);
-        q_sum += 1.0 / (1.0 + d2 * inv_d0_q2);
-        t_sum += 1.0 / (1.0 + d2 * inv_d0_t2);
-    }
+    let (qtmscore, ttmscore) = if opts.need_qtm || opts.need_ttm {
+        let d0_q = tm_d0(l_q);
+        let d0_t = tm_d0(l_t);
+        let inv_d0_q2 = 1.0 / (d0_q * d0_q);
+        let inv_d0_t2 = 1.0 / (d0_t * d0_t);
+        let (q_sum, t_sum) = eval_score_qt(ws, n, &best_rot, &best_trans, inv_d0_q2, inv_d0_t2, opts.need_qtm, opts.need_ttm);
+        (
+            if opts.need_qtm { (q_sum / l_q as f64).min(1.0) as f32 } else { 0.0 },
+            if opts.need_ttm { (t_sum / l_t as f64).min(1.0) as f32 } else { 0.0 },
+        )
+    } else {
+        (0.0, 0.0)
+    };
 
     TmMetrics {
         alntmscore: (best_sum / l_aln as f64).min(1.0) as f32,
-        qtmscore: (q_sum / l_q as f64).min(1.0) as f32,
-        ttmscore: (t_sum / l_t as f64).min(1.0) as f32,
+        qtmscore,
+        ttmscore,
         rmsd,
         rot: best_rot,
         trans: best_trans,
     }
+}
+
+/// Fast approximate Zhang-Skolnick TM-score with reusable workspace (zero heap allocations).
+pub fn compute_tm_metrics_ws(
+    ws: &mut StructMetricWs,
+    q_ca: &[[f32; 3]],
+    t_ca: &[[f32; 3]],
+    pairs: &[(usize, usize)],
+) -> TmMetrics {
+    compute_tm_metrics_opts(ws, q_ca, t_ca, pairs, TmEvalOpts::all())
 }
 
 pub fn compute_tm_metrics(q_ca: &[[f32; 3]], t_ca: &[[f32; 3]], pairs: &[(usize, usize)]) -> TmMetrics {
@@ -666,6 +1160,61 @@ mod tests {
         for i in 0..p.len() {
             let mapped = apply_rt(&r, &t, p[i]);
             assert!(dist2(mapped, q[i]) < 1e-10);
+        }
+    }
+
+    #[test]
+    fn tm_simd_is_zero_ulp_exact_and_early_accept_matches() {
+        let mut st = 0x517cc1b727220a95u64;
+        let mut next_f = || -> f32 {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            ((st & 0xFFFF) as f32 / 65535.0) * 40.0 - 20.0
+        };
+        let mut ws_simd = StructMetricWs::default();
+        let mut ws_scalar = StructMetricWs { isa: Isa::Scalar, ..StructMetricWs::default() };
+
+        for &n in &[3usize, 4, 5, 7, 8, 9, 15, 16, 17, 37, 100, 193] {
+            let q_ca: Vec<[f32; 3]> = (0..n)
+                .map(|i| {
+                    let t = i as f32 * 0.25;
+                    [t.cos() * 8.0 + next_f() * 0.15, t.sin() * 8.0 + next_f() * 0.15, i as f32 * 1.4]
+                })
+                .collect();
+            let t_ca: Vec<[f32; 3]> = q_ca
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let noise = if i % 3 == 0 { 4.5 } else { 0.8 };
+                    [-p[1] + 7.0 + next_f() * noise * 0.1, p[0] - 3.0 + next_f() * noise * 0.1, p[2] + 2.0]
+                })
+                .collect();
+            let pairs: Vec<(usize, usize)> = (0..n).map(|i| (i, i)).collect();
+
+            let m_simd = compute_tm_metrics_ws(&mut ws_simd, &q_ca, &t_ca, &pairs);
+            let m_scalar = compute_tm_metrics_ws(&mut ws_scalar, &q_ca, &t_ca, &pairs);
+            assert_eq!(m_simd.alntmscore.to_bits(), m_scalar.alntmscore.to_bits(), "n={n} alntm");
+            assert_eq!(m_simd.qtmscore.to_bits(), m_scalar.qtmscore.to_bits(), "n={n} qtm");
+            assert_eq!(m_simd.ttmscore.to_bits(), m_scalar.ttmscore.to_bits(), "n={n} ttm");
+            assert_eq!(m_simd.rmsd.to_bits(), m_scalar.rmsd.to_bits(), "n={n} rmsd");
+
+            for thr in [0.3f32, 0.5, 0.7, 0.9] {
+                let m_ea = compute_tm_metrics_opts(
+                    &mut ws_simd,
+                    &q_ca,
+                    &t_ca,
+                    &pairs,
+                    TmEvalOpts { need_rmsd: false, need_qtm: false, need_ttm: false, early_accept_alntm: thr },
+                );
+                assert_eq!(
+                    m_ea.alntmscore >= thr,
+                    m_scalar.alntmscore >= thr,
+                    "n={n} thr={thr} ea={} full={}",
+                    m_ea.alntmscore,
+                    m_scalar.alntmscore
+                );
+            }
         }
     }
 }
