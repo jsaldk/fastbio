@@ -64,6 +64,31 @@ fn configure_threads(threads: Option<usize>) -> Result<(), String> {
     Ok(())
 }
 
+/// Only native NJ-family trees can discard the initial distances immediately.
+fn infer_consuming_matrix(
+    dm: DistanceMatrix,
+    opts: &Options,
+    user_tree: Option<&Tree>,
+) -> (Tree, String) {
+    use crate::builders::{build_nj_family, NjKind};
+    use crate::cli::{BranchMode, NniMode, TreeMethod};
+
+    if user_tree.is_none() && opts.nni == NniMode::None && !opts.spr
+        && opts.branch_mode == BranchMode::None
+    {
+        let kind = match opts.method {
+            TreeMethod::BioNj => NjKind::BioNj,
+            TreeMethod::Nj => NjKind::Nj,
+            TreeMethod::Unj => NjKind::Unj,
+            TreeMethod::TaxAddBalMe | TreeMethod::TaxAddOlsMe => {
+                return infer_tree_from_matrix(&dm, opts, user_tree);
+            }
+        };
+        return (build_nj_family(dm, kind), String::new());
+    }
+    infer_tree_from_matrix(&dm, opts, user_tree)
+}
+
 fn run(opts: Options) -> Result<(), String> {
     let t_start = Instant::now();
     configure_threads(opts.threads)?;
@@ -96,10 +121,11 @@ fn run(opts: Options) -> Result<(), String> {
     match opts.data_type {
         DataType::Matrix => {
             let matrices = parse_distance_matrices(&input_content, opts.datasets)?;
+            drop(input_content);
             // Parallelize across multiple datasets when datasets > 1 and no inner parallelism needed
             if matrices.len() > 1 && matrices[0].n() < 256 {
                 let results: Result<Vec<(String, String)>, String> = matrices
-                    .par_iter()
+                    .into_par_iter()
                     .enumerate()
                     .map(|(idx, dm)| {
                         let ut = match &user_newicks {
@@ -109,7 +135,7 @@ fn run(opts: Options) -> Result<(), String> {
                             }
                             None => None,
                         };
-                        let (tree, log) = infer_tree_from_matrix(dm, &opts, ut.as_ref());
+                        let (tree, log) = infer_consuming_matrix(dm, &opts, ut.as_ref());
                         Ok((tree.to_newick(opts.precision, false), log))
                     })
                     .collect();
@@ -118,7 +144,7 @@ fn run(opts: Options) -> Result<(), String> {
                     dataset_logs.push(log);
                 }
             } else {
-                for (idx, dm) in matrices.iter().enumerate() {
+                for (idx, dm) in matrices.into_iter().enumerate() {
                     let ut = match &user_newicks {
                         Some(uts) => {
                             let nwk = &uts[idx.min(uts.len() - 1)];
@@ -126,25 +152,27 @@ fn run(opts: Options) -> Result<(), String> {
                         }
                         None => None,
                     };
-                    let (tree, log) = infer_tree_from_matrix(dm, &opts, ut.as_ref());
+                    let (tree, log) = infer_consuming_matrix(dm, &opts, ut.as_ref());
                     out_trees.push(tree.to_newick(opts.precision, false));
                     dataset_logs.push(log);
                 }
             }
         }
-        DataType::Dna(model) => {
+        DataType::Dna(_) | DataType::Protein(_) => {
             let alns = parse_alignments(&input_content, opts.datasets)?;
+            drop(input_content);
             for (idx, aln) in alns.iter().enumerate() {
-                let dm = compute_dna_distance_matrix(
-                    aln,
-                    model,
-                    opts.gamma_alpha,
-                    opts.remove_gap,
-                );
-                if opts.output_matrix.is_some() {
-                    out_matrices.push(dm.clone());
-                }
+                let dm = match opts.data_type {
+                    DataType::Dna(model) => compute_dna_distance_matrix(
+                        aln, model, opts.gamma_alpha, opts.remove_gap,
+                    ),
+                    DataType::Protein(model) => compute_protein_distance_matrix(
+                        aln, model, opts.gamma_alpha, opts.remove_gap, opts.empirical_freqs,
+                    ),
+                    DataType::Matrix => unreachable!(),
+                };
                 if opts.matrix_only {
+                    out_matrices.push(dm);
                     dataset_logs.push(String::new());
                     continue;
                 }
@@ -155,42 +183,13 @@ fn run(opts: Options) -> Result<(), String> {
                     }
                     None => None,
                 };
-                let (mut tree, log) = infer_tree_from_matrix(&dm, &opts, ut.as_ref());
-                if opts.bootstrap > 0 {
-                    let boots = run_bootstrap(aln, &mut tree, &opts, ut.as_ref());
-                    out_boot_trees.extend(boots);
-                    out_trees.push(tree.to_newick(opts.precision, true));
+                let (mut tree, log) = if opts.output_matrix.is_some() {
+                    let result = infer_tree_from_matrix(&dm, &opts, ut.as_ref());
+                    out_matrices.push(dm);
+                    result
                 } else {
-                    out_trees.push(tree.to_newick(opts.precision, false));
-                }
-                dataset_logs.push(log);
-            }
-        }
-        DataType::Protein(model) => {
-            let alns = parse_alignments(&input_content, opts.datasets)?;
-            for (idx, aln) in alns.iter().enumerate() {
-                let dm = compute_protein_distance_matrix(
-                    aln,
-                    model,
-                    opts.gamma_alpha,
-                    opts.remove_gap,
-                    opts.empirical_freqs,
-                );
-                if opts.output_matrix.is_some() {
-                    out_matrices.push(dm.clone());
-                }
-                if opts.matrix_only {
-                    dataset_logs.push(String::new());
-                    continue;
-                }
-                let ut = match &user_newicks {
-                    Some(uts) => {
-                        let nwk = &uts[idx.min(uts.len() - 1)];
-                        Some(Tree::from_newick(nwk, &dm.names)?)
-                    }
-                    None => None,
+                    infer_consuming_matrix(dm, &opts, ut.as_ref())
                 };
-                let (mut tree, log) = infer_tree_from_matrix(&dm, &opts, ut.as_ref());
                 if opts.bootstrap > 0 {
                     let boots = run_bootstrap(aln, &mut tree, &opts, ut.as_ref());
                     out_boot_trees.extend(boots);
@@ -275,6 +274,44 @@ TaxD  0.4 0.35 0.2 0.0 0.3
 TaxE  0.5 0.45 0.4 0.3 0.0
 ";
         parse_distance_matrices(text, 1).unwrap().pop().unwrap()
+    }
+
+    #[test]
+    fn consuming_matrix_matches_borrowed_inference() {
+        let dm = sample_dist_matrix();
+        let pair = parse_distance_matrices("2\nA 0 0.125\nB 0.125 0\n", 1)
+            .unwrap().pop().unwrap();
+        let start = build_nj(&dm);
+        let CliAction::Run(mut opts) = parse_args(
+            ["fastme-fast", "-i", "test.phy"].map(String::from),
+        ).unwrap() else { panic!("expected options") };
+        let check = |dm: &DistanceMatrix, opts: &Options, ut: Option<&Tree>| {
+            let (expected, log) = infer_tree_from_matrix(dm, opts, ut);
+            let (actual, actual_log) = infer_consuming_matrix(dm.clone(), opts, ut);
+            assert_eq!(actual_log, log);
+            assert_eq!(actual.names, expected.names);
+            assert_eq!(actual.edges.len(), expected.edges.len());
+            for (a, b) in actual.edges.iter().zip(&expected.edges) {
+                assert_eq!(
+                    (a.u, a.v, a.length.to_bits(), a.support),
+                    (b.u, b.v, b.length.to_bits(), b.support),
+                );
+            }
+        };
+        for method in [cli::TreeMethod::BioNj, cli::TreeMethod::Nj, cli::TreeMethod::Unj] {
+            opts.method = method;
+            check(&pair, &opts, None);
+            check(&dm, &opts, None);
+            check(&dm, &opts, Some(&start));
+        }
+        opts.branch_mode = cli::BranchMode::Ols;
+        check(&dm, &opts, None);
+        opts.branch_mode = cli::BranchMode::None;
+        opts.nni = cli::NniMode::BalMe;
+        check(&dm, &opts, None);
+        opts.nni = cli::NniMode::None;
+        opts.spr = true;
+        check(&dm, &opts, None);
     }
 
     /// Direct Pauplin (2000) BME tree length `sum_{i<j} 2^{1 - p_ij} d_ij` via BFS on tree.

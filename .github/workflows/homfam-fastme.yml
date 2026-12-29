@@ -1,0 +1,100 @@
+name: FastME BioNJ memory and parity
+on:
+  pull_request:
+    paths:
+      - "tools/fastme-fast/**"
+      - ".github/workflows/homfam-fastme.yml"
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Test and build CPU binaries against the frozen baseline
+        run: |
+          set -euo pipefail
+          git fetch -q --no-tags --depth=1 https://github.com/jsaldk/fastbio.git 262b2dca8e17850554d390925573c661264e8fc5
+          mkdir baseline
+          git archive FETCH_HEAD tools/fastme-fast | tar -xf - -C baseline
+          (cd tools/fastme-fast && cargo test --locked --release --bin fastme-fast)
+          for root in baseline .; do
+            (cd "$root/tools/fastme-fast" && cargo build --locked --release --bin fastme-fast)
+          done
+          cp baseline/tools/fastme-fast/target/release/fastme-fast current
+          cp tools/fastme-fast/target/release/fastme-fast candidate
+      - name: Build FastME 2.1.6.4 as an additional independent comparator
+        run: |
+          git init -q upstream
+          git -C upstream fetch -q --depth=1 https://github.com/BV-BRC-dependencies/FastME.git 08e2150495640a45b89fb816edd894bec8219186
+          git -C upstream checkout -q --detach FETCH_HEAD
+          (cd upstream && CFLAGS="-O3 -fcommon -ffp-contract=off" bash configure > configure.log && make -s -C src -j2)
+          cp upstream/src/fastme stock
+      - name: Verify HomFam SDR and freeze the alignment
+        run: |
+          set -euo pipefail
+          url=https://github.com/yih0nk/fast-mafft/releases/download/data-v1/fast-mafft-bench-data-v1.tar.gz
+          curl -fsSL --retry 3 "$url" -o homfam.tgz
+          echo "e25921153ef32e0d9a2b0764a8d429e23594618db372d30d99c6411d5a065811  homfam.tgz" | sha256sum -c -
+          tar -xzOf homfam.tgz --wildcards '*/homfam_sdr_sub3k.fa' > sdr.fa
+          echo "b9b6f59972d0c4bdc34e0232e1bf4bde  sdr.fa" | md5sum -c -
+          test "$(grep -c '^>' sdr.fa)" -eq 3000
+          git init -q ref
+          git -C ref fetch --quiet --depth=1 https://github.com/yih0nk/fast-mafft.git 3d962cfc472dea20911c4125571985431954e4e4
+          git -C ref checkout --quiet --detach FETCH_HEAD
+          args=(-C ref/fast-mafft-src/core CC=gcc CFLAGS="-O3 -march=native -ffp-contract=off -std=c99" PREFIX="$PWD/msa")
+          make -s -j4 "${args[@]}" >build.log 2>&1 || { tail -60 build.log; exit 1; }
+          make -s "${args[@]}" install >>build.log 2>&1 || { tail -60 build.log; exit 1; }
+          awk '/^>/ { if (++n>1024) exit; print ">s" n; next } { print }' sdr.fa > panel
+          msa/bin/mafft --quiet --thread 1 panel > fixed.fa
+          test "$(grep -c '^>' fixed.fa)" -eq 1024
+          sha256sum fixed.fa
+          python3 - <<'PY' > fixed.phy
+          rows = []
+          for row in open("fixed.fa"):
+              if row.startswith(">"):
+                  rows.append([row[1:].strip(), ""])
+              else:
+                  rows[-1][1] += row.strip()
+          assert len(rows) == 1024 and len({len(s) for _,s in rows}) == 1
+          print(len(rows), len(rows[0][1]))
+          for name, seq in rows:
+              print(f"{name:<10} {seq}")
+          PY
+      - name: Compare matrix output and alternate NJ methods
+        run: |
+          for kind in current candidate; do
+            "./$kind" -i fixed.phy -pp -c -O "$kind.phy" -T 1 -I "$kind.info"
+            for mode in N U; do
+              "./$kind" -i "$kind.phy" -m "$mode" -T 1 -I "$kind.$mode.info" -o "$kind.$mode.nwk"
+            done
+          done
+          test -s candidate.phy
+          cmp current.phy candidate.phy
+          for mode in N U; do
+            test -s "candidate.$mode.nwk"
+            cmp "current.$mode.nwk" "candidate.$mode.nwk"
+          done
+      - name: Compare wall time, peak RSS and complete output bytes
+        run: |
+          set -euo pipefail
+          failed=0
+          for run in 0 1 2 3; do
+            order=(stock current candidate)
+            if ((run % 2 == 0)); then order=(candidate current stock); fi
+            for kind in "${order[@]}"; do
+              out="$kind.$run"
+              flags=(-i fixed.phy -pp -m I -T 1 -o "$out.nwk" -I "$out.info")
+              /usr/bin/time -o perf -f "run=$run $kind wall=%e peak_KiB=%M" "./$kind" "${flags[@]}" >stdout.log 2>stderr.log || { tail stdout.log stderr.log; exit 1; }
+              cat perf
+              test -s "$out.nwk"
+              sha256sum "$out.nwk"
+            done
+            cmp current.0.nwk "current.$run.nwk" || failed=1
+            cmp "current.$run.nwk" "candidate.$run.nwk" || failed=1
+            cmp "stock.$run.nwk" "candidate.$run.nwk" || failed=1
+          done
+          exit "$failed"
