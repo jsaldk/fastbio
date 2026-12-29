@@ -19,6 +19,7 @@ pub mod newick;
 pub mod treein;
 pub mod memsavetree;
 
+pub use distance::postings::ProteinPostings;
 pub use distance::{
     DistanceMatrix, pairwise_identity_distance, ktuple_distance, ktuple_distance_typed,
     scoring_matrix_distance, KtupleSeq, KtupleScratch, ktuple_distances_from, MsaDistance,

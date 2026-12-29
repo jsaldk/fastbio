@@ -2022,6 +2022,14 @@ pub(crate) fn compute_distance_matrix_from_seqs(
         .iter()
         .map(|s| KtupleSeq::new(s, 6, is_nucleotide))
         .collect();
+    if !is_nucleotide && matches!(std::env::var("FASTBIO_MAFFT_POSTINGS").as_deref(), Ok("1")) {
+        if let Some(index) = mafft_tree::ProteinPostings::new(&prepared) {
+            let rows = (0..nseq).into_par_iter()
+                .map_init(Vec::new, |scratch, i| index.distances_from(i, scratch))
+                .collect();
+            return DistanceMatrix::from_upper_rows(rows);
+        }
+    }
     let rows: Vec<Vec<f64>> = (0..nseq)
         .into_par_iter()
         .map_init(KtupleScratch::default, |scratch, i| {
