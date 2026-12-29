@@ -75,6 +75,7 @@ impl DenseTable {
     }
 
     /// Keep rows with remap[l] != u32::MAX (monotone renumbering).
+    #[allow(dead_code)]
     pub fn remap(&mut self, remap: &[u32]) {
         let st = self.stride;
         let mut w = 0usize;
@@ -98,7 +99,7 @@ impl DenseTable {
     /// `codes`/`counts` describe the query words (codes may be reverse-complement words);
     /// `min` is the required shared word count, ids >= `limit` and rows with cls == 0 are skipped.
     #[allow(clippy::too_many_arguments)]
-    pub fn cands(&self, level: i32, dq: &mut DenseQuery, codes: &[i32], counts: &[u32], min: i32, limit: u32, cls: &[u8], out: &mut Vec<(u32, u32)>) {
+    pub fn cands(&self, level: i32, dq: &mut DenseQuery, codes: &[i32], counts: &[u32], min: i32, limit: u32, cls: Option<&[u8]>, out: &mut Vec<(u32, u32)>) {
         out.clear();
         let st = self.stride;
         dq.row.clear();
@@ -119,7 +120,8 @@ impl DenseTable {
         let thr = min.max(1) as u32;
         let kmax = codes.len() as i64 + 1 - min as i64;
         dq.ids.resize(n, 0);
-        let k = unsafe { cdf_dense_scan(level, dq.row.as_ptr(), self.rows.as_ptr(), st, n, thr, cls.as_ptr(), dq.ids.as_mut_ptr()) };
+        let cls_ptr = cls.map_or(std::ptr::null(), |c| c.as_ptr());
+        let k = unsafe { cdf_dense_scan(level, dq.row.as_ptr(), self.rows.as_ptr(), st, n, thr, cls_ptr, dq.ids.as_mut_ptr()) };
         dq.ids.truncate(k);
         if dq.big && !self.big.is_empty() {
             dq.exact.clear();
@@ -132,7 +134,7 @@ impl DenseTable {
             }
             let mut extra = Vec::new();
             for (l, ex) in &self.big {
-                if (*l as usize) < n && cls[*l as usize] != 0 {
+                if (*l as usize) < n && cls.is_none_or(|c| c[*l as usize] != 0) {
                     let s: u64 = dq.exact.iter().zip(ex.iter()).map(|(&a, &b)| a.min(b) as u64).sum();
                     if s >= thr as u64 {
                         extra.push(*l);

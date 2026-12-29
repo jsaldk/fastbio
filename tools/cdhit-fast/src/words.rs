@@ -44,6 +44,7 @@ impl WordList {
 
 /// Flat contiguous batch of encoded word lists allocated and freed on the calling thread,
 /// avoiding per-sequence cross-thread heap churn across worker arenas.
+#[derive(Default)]
 pub struct WordBatch {
     pub offs: Vec<usize>,
     pub codes: Vec<i32>,
@@ -272,7 +273,7 @@ impl MmapU32 {
     pub fn extend_zeroed(&mut self, new_len: usize) {
         debug_assert!(new_len >= self.len);
         if new_len > self.cap {
-            let want_cap = (self.cap + self.cap / 2).max(new_len).max(4096);
+            let want_cap = (self.cap * 2).max(new_len).max(16384);
             let new_bytes = (want_cap * 4 + 4095) & !4095;
             let p = if self.map_bytes == 0 {
                 unsafe { mmap(std::ptr::null_mut(), new_bytes, 3, 0x22, -1, 0) }
@@ -437,6 +438,7 @@ impl Default for ScatterBuf {
 pub struct Arena {
     data: MmapU32,
     touched: Vec<u32>,
+    fresh_postings: usize,
     /// frozen CSR part: word range [lo, hi), offsets (postings) and packed u32 postings
     lo: usize,
     hi: usize,
@@ -553,38 +555,112 @@ impl WordTable {
     }
 
     /// Move all chained postings into the contiguous per-arena CSR, optionally dropping /
-    /// renumbering local ids through `remap` (u32::MAX = drop). Uses a 2-pass exact count
-    /// into mmap-backed storage with bounded arena concurrency to avoid double-buffering
-    /// spikes and glibc per-thread arena retention.
+    /// renumbering local ids through `remap` (u32::MAX = drop).
+    /// When `remap.is_none()`, uses `ar.fresh_postings` to size `staging` upfront and merges
+    /// frozen + fresh postings in a single pass updating `ar.foff` in place.
     pub fn freeze(&mut self, remap: Option<&[u32]>, threads: usize) {
         let frozen_id = match remap {
             None => true,
             Some(m) => (0..self.frozen_max_rep).all(|r| r < m.len() && m[r] == r as u32),
         };
-        // Drop reusable scatter buffers before large freezes so peak RSS stays bounded.
         if self.size >= 80_000_000 && !self.scatter.is_empty() {
             self.scatter.clear();
             self.scatter.shrink_to_fit();
         }
+        let mut arena_order: [usize; NARENA] = std::array::from_fn(|a| a);
+        let arena_work: [usize; NARENA] = std::array::from_fn(|a| {
+            let ar = &self.arenas[a];
+            ar.fdata.len() + ar.fresh_postings
+        });
+        arena_order.sort_unstable_by(|&a, &b| arena_work[b].cmp(&arena_work[a]));
+
         let ht = SendPtr(&self.ht as *const HugeArr as *mut HugeArr);
         let next = std::sync::atomic::AtomicUsize::new(0);
         let arenas = SendPtr(self.arenas.as_mut_ptr());
         let kept = std::sync::atomic::AtomicUsize::new(0);
-        // With NARENA = 256 (~2 MiB/arena at peak), all 16 threads hold only ~32 MiB transient
-        // staging total while saturating full memory bandwidth.
         let ft = threads.clamp(1, 16).min(NARENA);
         crate::par::par_threads(ft, &|_tid: usize| {
             let mut nfoff: Vec<u32> = Vec::new();
-            // Recycled mmap staging buffer swapped with each arena's `fdata` and grown via
-            // `mremap` -> keeps already-faulted pages across all arenas handled by this thread.
             let mut staging = MmapU32::default();
             loop {
-                let a = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if a >= NARENA {
+                let ord_i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if ord_i >= NARENA {
                     break;
                 }
+                let a = arena_order[ord_i];
                 let ar = unsafe { &mut *arenas.get().add(a) };
                 let htm = unsafe { &mut *ht.get() };
+                if remap.is_none() {
+                    if ar.fresh_postings == 0 {
+                        kept.fetch_add(ar.fdata.len(), std::sync::atomic::Ordering::Relaxed);
+                        continue;
+                    }
+                    let range = ar.hi - ar.lo;
+                    let has_frozen = !ar.foff.is_empty();
+                    let old_fdata = ar.fdata.as_slice();
+                    let old_data = ar.data.as_slice();
+                    let total = old_fdata.len() + ar.fresh_postings;
+                    staging.reset_for_write(total);
+                    let dst = staging.as_mut_slice();
+                    if !has_frozen {
+                        ar.foff = MmapU32::new_zeroed(range + 1);
+                    }
+                    let foff = ar.foff.as_mut_slice();
+                    foff[0] = 0;
+                    let mut prev_old_s = 0usize;
+                    let mut out_pos = 0usize;
+                    for w in ar.lo..ar.hi {
+                        let wi = w - ar.lo;
+                        if has_frozen {
+                            let old_e = unsafe { *foff.get_unchecked(wi + 1) } as usize;
+                            let n = old_e - prev_old_s;
+                            if n > 0 {
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        old_fdata.as_ptr().add(prev_old_s),
+                                        dst.as_mut_ptr().add(out_pos),
+                                        n,
+                                    );
+                                }
+                                out_pos += n;
+                            }
+                            prev_old_s = old_e;
+                        }
+                        let v = htm.get(w);
+                        if v != EMPTY {
+                            let cnt = (v >> HT_CNT_SHIFT) as u32;
+                            if cnt == 1 {
+                                unsafe { *dst.get_unchecked_mut(out_pos) = v as u32 };
+                                out_pos += 1;
+                            } else {
+                                let mut b = Self::bref(a, (((v >> HT_HEAD_SHIFT) & HT_OFF_MASK) as usize) * 4);
+                                while b != NIL {
+                                    let off = (b & OFF_MASK) as usize * 4;
+                                    let len = (old_data[off + 1] & 0xffff) as usize;
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            old_data.as_ptr().add(off + 2),
+                                            dst.as_mut_ptr().add(out_pos),
+                                            len,
+                                        );
+                                    }
+                                    out_pos += len;
+                                    b = old_data[off];
+                                }
+                            }
+                            htm.set(w, EMPTY);
+                        }
+                        unsafe { *foff.get_unchecked_mut(wi + 1) = out_pos as u32 };
+                    }
+                    debug_assert_eq!(out_pos, total);
+                    std::mem::swap(&mut ar.fdata, &mut staging);
+                    ar.fdata.trim_tail_pages();
+                    ar.data.release();
+                    ar.touched = Vec::new();
+                    ar.fresh_postings = 0;
+                    kept.fetch_add(total, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
                 if ar.touched.is_empty() && frozen_id {
                     kept.fetch_add(ar.fdata.len(), std::sync::atomic::Ordering::Relaxed);
                     continue;
@@ -654,6 +730,7 @@ impl WordTable {
                     ar.foff.release();
                     ar.data.release();
                     ar.touched = Vec::new();
+                    ar.fresh_postings = 0;
                     ar.big.clear();
                     ar.big.shrink_to_fit();
                     continue;
@@ -745,6 +822,7 @@ impl WordTable {
                 ar.fdata.trim_tail_pages();
                 ar.data.release();
                 ar.touched = Vec::new();
+                ar.fresh_postings = 0;
                 kept.fetch_add(total, std::sync::atomic::Ordering::Relaxed);
             }
             staging.release();
@@ -779,6 +857,7 @@ impl WordTable {
                     self.ht.set(w as usize, EMPTY);
                 }
                 ar.touched = Vec::new();
+                ar.fresh_postings = 0;
                 ar.data.release();
                 ar.foff.release();
                 ar.fdata.release();
@@ -799,6 +878,7 @@ impl WordTable {
                     unsafe { (*ht.get()).set(w as usize, EMPTY) };
                 }
                 ar.touched = Vec::new();
+                ar.fresh_postings = 0;
                 ar.data.release();
                 ar.foff.release();
                 ar.fdata.release();
@@ -823,6 +903,7 @@ impl WordTable {
 
     #[inline]
     fn push_packed(ht: &HugeArr, ar: &mut Arena, a: usize, w: usize, packed: u32) {
+        ar.fresh_postings += 1;
         let ht = ht as *const HugeArr as *mut HugeArr;
         let cur = unsafe { (*ht).get(w) };
         if cur == EMPTY {
@@ -904,39 +985,53 @@ impl WordTable {
         self.add_slice(rep, wl.as_slice());
     }
 
-    /// Insert a flat `WordBatch` (`k` gets local id `first + k`) in parallel, bounded to
-    /// <= 1M words per scatter pass and dropping buckets on their allocating threads so
-    /// early ultra-long-sequence windows do not inflate worker glibc arenas.
+    /// Insert a flat `WordBatch` (`k` gets local id `first + k`) in parallel.
+    #[allow(dead_code)]
     pub fn add_batch(&mut self, first: u32, batch: &WordBatch, threads: usize) {
         let n = batch.len();
+        if n == 0 {
+            return;
+        }
+        let subset: Vec<usize> = (0..n).collect();
+        self.add_batch_subset(first, batch, &subset, threads);
+    }
+
+    /// Insert a selected subset of `WordBatch` entries (`subset[k]` gets local id `first + k`)
+    /// in parallel, sorting arenas by descending work to prevent straggler tails.
+    pub fn add_batch_subset(&mut self, first: u32, batch: &WordBatch, subset: &[usize], threads: usize) {
+        let n = subset.len();
         if n == 0 {
             return;
         }
         self.max_rep_seen = self.max_rep_seen.max(first as usize + n);
         let threads = threads.max(1);
         if threads == 1 || n < 8 {
-            for k in 0..n {
-                self.add_slice(first + k as u32, batch.get(k));
+            for (k, &bi) in subset.iter().enumerate() {
+                self.add_slice(first + k as u32, batch.get(bi));
             }
             return;
         }
         const MAX_SUB_WORDS: usize = 1_000_000;
         let mut sub_lo = 0usize;
         while sub_lo < n {
-            let base_off = batch.offs[sub_lo];
+            let mut sub_words = batch.get(subset[sub_lo]).codes.len();
             let mut sub_hi = sub_lo + 1;
-            while sub_hi < n && batch.offs[sub_hi + 1] - base_off <= MAX_SUB_WORDS {
+            while sub_hi < n {
+                let wlen = batch.get(subset[sub_hi]).codes.len();
+                if sub_words + wlen > MAX_SUB_WORDS {
+                    break;
+                }
+                sub_words += wlen;
                 sub_hi += 1;
             }
             let sub_n = sub_hi - sub_lo;
             if sub_n < 8 {
-                for k in sub_lo..sub_hi {
-                    self.add_slice(first + k as u32, batch.get(k));
+                for (k, &bi) in subset[sub_lo..sub_hi].iter().enumerate() {
+                    self.add_slice(first + (sub_lo + k) as u32, batch.get(bi));
                 }
                 sub_lo = sub_hi;
                 continue;
             }
-            // 1. 2-pass flat counting scatter by arena into reusable per-thread buffers (keeps rep order)
             let nchunk = threads.min(crate::par::pool().threads()).max(1).min(sub_n);
             if self.scatter.len() < nchunk {
                 self.scatter.resize_with(nchunk, ScatterBuf::default);
@@ -958,8 +1053,8 @@ impl WordTable {
                 let lo = (sub_lo + c * per).min(sub_hi);
                 let hi = (sub_lo + (c + 1) * per).min(sub_hi);
                 let mut cnt = [0u32; NARENA];
-                for k in lo..hi {
-                    let wl = batch.get(k);
+                for &bi in &subset[lo..hi] {
+                    let wl = batch.get(bi);
                     for (&cn, &w) in wl.counts.iter().zip(wl.codes.iter()) {
                         if cn != 0 && w >= 0 {
                             cnt[arena_of(w as usize)] += 1;
@@ -979,9 +1074,9 @@ impl WordTable {
                 let mut cur = [0u32; NARENA];
                 cur.copy_from_slice(&sb.offs[..NARENA]);
                 let bptr = sb.buf.as_mut_ptr();
-                for k in lo..hi {
-                    let wl = batch.get(k);
-                    let rep = first + k as u32;
+                for (off_k, &bi) in subset[lo..hi].iter().enumerate() {
+                    let wl = batch.get(bi);
+                    let rep = first + (lo + off_k) as u32;
                     for (&cn, &w) in wl.counts.iter().zip(wl.codes.iter()) {
                         if cn != 0 && w >= 0 {
                             let wu = w as u32;
@@ -998,23 +1093,32 @@ impl WordTable {
                 }
             });
             let mut total = 0usize;
-            for c in 0..nchunk {
-                total += self.scatter[c].offs[NARENA] as usize;
-                if !self.scatter[c].bigs.is_empty() {
-                    for &(w, rep, cn) in &self.scatter[c].bigs {
+            let mut arena_work = [0u32; NARENA];
+            for sb in &self.scatter[..nchunk] {
+                total += sb.offs[NARENA] as usize;
+                for (a, slot) in arena_work.iter_mut().enumerate() {
+                    *slot += sb.offs[a + 1] - sb.offs[a];
+                }
+                if !sb.bigs.is_empty() {
+                    for &(w, rep, cn) in &sb.bigs {
                         let a = arena_of(w as usize);
                         self.arenas[a].big.insert((w, rep), cn);
                     }
                 }
             }
-            // 2. each L2-resident arena inserted by one thread with 16-ahead ht prefetch
+            let mut arena_order: [usize; NARENA] = std::array::from_fn(|a| a);
+            arena_order.sort_unstable_by(|&a, &b| arena_work[b].cmp(&arena_work[a]));
             let next = std::sync::atomic::AtomicUsize::new(0);
             let arenas = SendPtr(self.arenas.as_mut_ptr());
             let ht = &self.ht;
             let scatter = &self.scatter[..nchunk];
             crate::par::par_threads(threads.min(NARENA), &|_tid: usize| loop {
-                let a = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if a >= NARENA {
+                let ord_i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if ord_i >= NARENA {
+                    break;
+                }
+                let a = arena_order[ord_i];
+                if arena_work[a] == 0 {
                     break;
                 }
                 let ar = unsafe { &mut *arenas.get().add(a) };
@@ -1041,6 +1145,7 @@ impl WordTable {
         }
     }
 
+    #[allow(dead_code)]
     pub fn compact(&mut self, remap: &[u32], threads: usize) {
         self.freeze(Some(remap), threads);
     }
@@ -1250,6 +1355,214 @@ impl Index for WordTable {
     }
 }
 
+/// Compact L2/L3-resident CSR inverted index for a small window subset (`U` or `R_win`),
+/// using a split open-addressing table (`slot_word` + `slot_span`) cleared in O(distinct words).
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct MiniSlot {
+    word: u32,
+    off: u32,
+    len: u32,
+    cur: u32,
+}
+
+impl Default for MiniSlot {
+    #[inline(always)]
+    fn default() -> Self {
+        MiniSlot { word: u32::MAX, off: 0, len: 0, cur: 0 }
+    }
+}
+
+#[derive(Default)]
+pub struct MiniIndex {
+    slots: Vec<MiniSlot>,
+    used: Vec<u32>,
+    data: Vec<u32>,
+    tmp_slots: Vec<u32>,
+    tmp_postings: Vec<u32>,
+    big: HashMap<(u32, u32), u32>,
+    cur_cap: usize,
+    mask: usize,
+    shift: u32,
+}
+
+impl MiniIndex {
+    #[inline(always)]
+    fn hash(&self, w: u32) -> usize {
+        ((w.wrapping_mul(0x9e37_79b1)) >> self.shift) as usize & self.mask
+    }
+
+    pub fn clear(&mut self) {
+        let sp = self.slots.as_mut_ptr();
+        for &h in &self.used {
+            unsafe { (*sp.add(h as usize)).word = u32::MAX };
+        }
+        self.used.clear();
+        self.data.clear();
+        self.big.clear();
+        self.cur_cap = 0;
+        self.mask = 0;
+        self.shift = 0;
+    }
+
+    pub fn shrink_oversized(&mut self) {
+        if self.slots.capacity() > 524_288 {
+            *self = MiniIndex::default();
+        }
+    }
+
+    /// Build CSR index for `subset` of `batch`, assigning local rep ids `0..subset.len()`.
+    pub fn build_subset(&mut self, naan: usize, batch: &WordBatch, subset: &[usize]) {
+        self.clear();
+        if subset.is_empty() {
+            return;
+        }
+        let mut upper_words = 0usize;
+        for &bi in subset {
+            upper_words += batch.get(bi).codes.len();
+        }
+        if upper_words == 0 {
+            return;
+        }
+        let est_distinct = upper_words.min(naan.max(1));
+        let cur_cap = (est_distinct.saturating_mul(2) + 1).next_power_of_two().clamp(1024, 1 << 25);
+        if self.slots.len() < cur_cap {
+            self.slots.resize(cur_cap, MiniSlot::default());
+        }
+        let bits = cur_cap.trailing_zeros();
+        self.cur_cap = cur_cap;
+        self.mask = cur_cap - 1;
+        self.shift = 32 - bits;
+        self.tmp_slots.clear();
+        self.tmp_postings.clear();
+
+        let sp = self.slots.as_mut_ptr();
+        let mask = self.mask;
+        let shift = self.shift;
+
+        for (r, &bi) in subset.iter().enumerate() {
+            let wl = batch.get(bi);
+            let rep = r as u32;
+            for (&cn, &w) in wl.counts.iter().zip(wl.codes.iter()) {
+                if cn == 0 || w < 0 {
+                    continue;
+                }
+                let wu = w as u32;
+                let mut h = ((wu.wrapping_mul(0x9e37_79b1)) >> shift) as usize & mask;
+                loop {
+                    let s = unsafe { &mut *sp.add(h) };
+                    if s.word == wu {
+                        s.len += 1;
+                        break;
+                    }
+                    if s.word == u32::MAX {
+                        s.word = wu;
+                        s.len = 1;
+                        self.used.push(h as u32);
+                        break;
+                    }
+                    h = (h + 1) & mask;
+                }
+                if cn >= CNT_OVERFLOW {
+                    self.big.insert((wu, rep), cn);
+                }
+                self.tmp_slots.push(h as u32);
+                self.tmp_postings.push(pack_posting(rep, cn));
+            }
+        }
+
+        let mut off = 0u32;
+        for &h in &self.used {
+            let s = unsafe { &mut *sp.add(h as usize) };
+            s.off = off;
+            s.cur = off;
+            off += s.len;
+        }
+        self.data.resize(off as usize, 0);
+        let dptr = self.data.as_mut_ptr();
+        for (&h, &p) in self.tmp_slots.iter().zip(self.tmp_postings.iter()) {
+            let s = unsafe { &mut *sp.add(h as usize) };
+            let pos = s.cur as usize;
+            s.cur += 1;
+            unsafe { *dptr.add(pos) = p };
+        }
+    }
+
+    #[inline(always)]
+    fn find_slot(&self, w: u32) -> Option<MiniSlot> {
+        if self.cur_cap == 0 {
+            return None;
+        }
+        let sp = self.slots.as_ptr();
+        let mask = self.mask;
+        let mut h = self.hash(w);
+        loop {
+            let s = unsafe { *sp.add(h) };
+            if s.word == w {
+                return Some(s);
+            }
+            if s.word == u32::MAX {
+                return None;
+            }
+            h = (h + 1) & mask;
+        }
+    }
+}
+
+impl Index for MiniIndex {
+    #[inline(always)]
+    fn prefetch_head(&self, w: usize) {
+        if self.cur_cap != 0 {
+            prefetch(unsafe { self.slots.as_ptr().add(self.hash(w as u32)) });
+        }
+    }
+    #[inline(always)]
+    fn head(&self, w: usize) -> u64 {
+        match self.find_slot(w as u32) {
+            Some(s) => (s.off as u64) | ((s.len as u64) << 32),
+            None => u64::MAX,
+        }
+    }
+    #[inline(always)]
+    fn prefetch_body(&self, h: u64) {
+        if h != u64::MAX {
+            let start = h as u32 as usize;
+            prefetch(unsafe { self.data.as_ptr().add(start) });
+        }
+    }
+    #[inline(always)]
+    fn chain<F: FnMut(&[u32]) -> bool>(&self, h: u64, mut f: F) {
+        if h != u64::MAX {
+            let start = h as u32 as usize;
+            let len = (h >> 32) as usize;
+            let _ = f(&self.data[start..start + len]);
+        }
+    }
+    #[inline]
+    fn big_count(&self, w: u32, rep: u32) -> u32 {
+        self.big.get(&(w, rep)).copied().unwrap_or(CNT_OVERFLOW)
+    }
+    #[inline(always)]
+    fn word_meta(&self, w: usize) -> Option<WordMeta> {
+        let s = self.find_slot(w as u32)?;
+        Some(WordMeta {
+            fptr: unsafe { self.data.as_ptr().add(s.off as usize) },
+            flen: s.len,
+            head: u32::MAX,
+            inline_p: 0,
+            est_len: s.len,
+        })
+    }
+    #[inline(always)]
+    fn prefetch_meta(&self, m: WordMeta) {
+        if m.flen > 0 {
+            prefetch(m.fptr);
+        }
+    }
+    #[inline(always)]
+    fn chain_blocks<F: FnMut(&[u32]) -> bool>(&self, _head: u32, _f: F) {}
+}
+
 /// Reverse-complement word index (make_comp_short_word_index).
 pub fn comp_word(code: i32, naa: usize) -> i32 {
     let mut k = code;
@@ -1394,5 +1707,70 @@ mod tests {
         assert_eq!(m.as_slice()[19_999], 0);
         m.release();
         assert!(m.is_empty());
+    }
+
+    #[test]
+    fn single_pass_freeze_none_and_mini_index_match() {
+        crate::par::init(4);
+        let mut wt = WordTable::new(4096);
+        let mut offs = vec![0usize];
+        let mut codes = Vec::new();
+        let mut counts = Vec::new();
+        let mut skips = Vec::new();
+        for r in 0..40usize {
+            codes.push(7);
+            counts.push(if r == 3 { 310 } else { 1 });
+            codes.push((20 + r % 15) as i32);
+            counts.push(2);
+            if r % 4 == 0 {
+                codes.push(3000);
+                counts.push(1);
+            }
+            offs.push(codes.len());
+            skips.push(0);
+        }
+        let batch = WordBatch { offs, codes, counts, skips };
+        let first_half: Vec<usize> = (0..20).collect();
+        let second_half: Vec<usize> = (20..40).collect();
+        wt.add_batch_subset(0, &batch, &first_half, 4);
+        wt.freeze(None, 4);
+        assert_eq!(wt.fresh_size(), 0);
+        wt.add_batch_subset(20, &batch, &second_half, 4);
+        wt.freeze(None, 4);
+        assert_eq!(wt.fresh_size(), 0);
+        assert_eq!(wt.big_count(7, 3), 310);
+
+        let all_sub: Vec<usize> = (0..40).collect();
+        let mut mini = MiniIndex::default();
+        mini.build_subset(4096, &batch, &all_sub);
+        assert_eq!(mini.big_count(7, 3), 310);
+
+        for w in [7usize, 20, 25, 34, 3000, 999] {
+            let mut a = Vec::new();
+            let ha = Index::head(&wt, w);
+            if ha != u64::MAX {
+                Index::chain(&wt, ha, |seg| {
+                    a.extend_from_slice(seg);
+                    true
+                });
+            }
+            let mut b = Vec::new();
+            let hb = Index::head(&mini, w);
+            if hb != u64::MAX {
+                Index::chain(&mini, hb, |seg| {
+                    b.extend_from_slice(seg);
+                    true
+                });
+            }
+            assert_eq!(a, b, "word {w} postings mismatch");
+            let ma = wt.word_meta(w).map(|m| m.est_len);
+            let mb = mini.word_meta(w).map(|m| m.est_len);
+            assert_eq!(ma, mb, "word {w} meta mismatch");
+        }
+
+        // Verify MiniIndex reuse on smaller subset clears prior words cleanly.
+        mini.build_subset(4096, &batch, &[0, 5]);
+        assert_eq!(mini.word_meta(7).unwrap().est_len, 2);
+        assert!(mini.word_meta(34).is_none());
     }
 }

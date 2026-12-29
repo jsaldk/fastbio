@@ -1343,13 +1343,37 @@ pub fn scan_table<'s, F, I: Index>(w: &mut Worker, ctx: &Ctx, q: &Query, table: 
 where
     F: Fn(u32) -> (&'s [u8], u32, u8),
 {
+    scan_table_bounded(w, ctx, q, table, nreps, limit, u32::MAX, reps)
+}
+
+/// Like [`scan_table`], but in `-g 0` single-strand mode stops scanning as soon as candidate
+/// `pos >= max_pos` (used by Phase-2b cluster-steal recheck when Phase 1 already matched at
+/// `max_pos`).
+#[allow(clippy::too_many_arguments)]
+pub fn scan_table_bounded<'s, F, I: Index>(
+    w: &mut Worker,
+    ctx: &Ctx,
+    q: &Query,
+    table: &I,
+    nreps: usize,
+    limit: u32,
+    max_pos: u32,
+    reps: F,
+) -> TableRes
+where
+    F: Fn(u32) -> (&'s [u8], u32, u8),
+{
     let mut res = TableRes::default();
     let g1 = ctx.cluster_best;
     let defer_pend = !g1 && !ctx.option_r && w.pre_diag[0].is_empty();
+    let stop_pos = if !g1 && !ctx.option_r { max_pos } else { u32::MAX };
     w.count(table, nreps, q.wl.codes, q.wl.counts, q.req.aan, limit);
     let cands = std::mem::take(&mut w.cands);
     let mut best_eval_ord = u32::MAX;
     for (ci, &(r, pos)) in cands.iter().enumerate() {
+        if pos >= stop_pos {
+            break;
+        }
         let (rs, ord, class) = reps(r);
         if class == DEAD {
             continue;

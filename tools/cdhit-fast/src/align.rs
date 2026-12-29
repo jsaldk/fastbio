@@ -224,8 +224,6 @@ pub struct DiagOut {
 }
 
 pub struct Scratch {
-    pub diag: Vec<i32>,
-    pub diag2: Vec<i32>,
     /// packed accumulator: low 32 bits diag, high 32 bits diag2 (one RMW per hit)
     pub dpk: Vec<u64>,
     /// compact 16+16 packed accumulator when window sum cannot overflow u16
@@ -237,7 +235,7 @@ pub struct Scratch {
 
 impl Scratch {
     pub fn new() -> Scratch {
-        Scratch { diag: Vec::new(), diag2: Vec::new(), dpk: Vec::new(), dpk32: Vec::new(), score: Vec::new(), back: Vec::new(), seqbuf: Vec::new() }
+        Scratch { dpk: Vec::new(), dpk32: Vec::new(), score: Vec::new(), back: Vec::new(), seqbuf: Vec::new() }
     }
 
     pub fn shrink_oversized(&mut self, max_score_cap: usize) {
@@ -246,8 +244,6 @@ impl Scratch {
             self.back = Vec::new();
             self.dpk = Vec::new();
             self.dpk32 = Vec::new();
-            self.diag = Vec::new();
-            self.diag2 = Vec::new();
             self.seqbuf = Vec::new();
         }
     }
@@ -376,10 +372,6 @@ pub fn diag_test(
     let max_cpx = if est { 4u64 } else { 2u64 };
     if (band_width.max(0) as u64) * max_cpx * (len1.min(len2).max(0) as u64) < u16::MAX as u64 {
         return diag_test_u32(est, rep, len1, q, sc, band_width, required_aa1, cluster_thd, min_aas);
-    }
-    if sc.diag.len() < nall + 1 {
-        sc.diag.resize(nall + 1, 0);
-        sc.diag2.resize(nall + 1, 0);
     }
     if sc.dpk.len() < nall + 1 {
         sc.dpk.resize(nall + 1, 0);
