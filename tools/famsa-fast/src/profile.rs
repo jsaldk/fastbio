@@ -8,6 +8,8 @@ use crate::sequence::{GappedSeq, Sequence};
 use crate::tree::TreeStructure;
 use rayon::prelude::*;
 
+mod batches;
+
 pub const DIR_D: u8 = 0;
 pub const DIR_H: u8 = 1;
 pub const DIR_V: u8 = 2;
@@ -924,6 +926,22 @@ pub fn run_progressive_alignment(
     params: &Params,
     cuda: Option<&CudaBackend>,
 ) -> (usize, Vec<Vec<u32>>, Profile) {
+    // Experimental CPU scheduling. CUDA keeps its original batch shapes.
+    let width = if cuda.is_none() && std::env::var("FAMSA_CRITICAL_BATCH").as_deref() == Ok("1") {
+        Some(4 * rayon::current_num_threads())
+    } else {
+        None
+    };
+    run_progressive_impl(unique_seqs, tree, params, cuda, width)
+}
+
+fn run_progressive_impl(
+    unique_seqs: &[&Sequence],
+    tree: &TreeStructure,
+    params: &Params,
+    cuda: Option<&CudaBackend>,
+    batch_width: Option<usize>,
+) -> (usize, Vec<Vec<u32>>, Profile) {
     let n = unique_seqs.len();
     if n == 1 {
         let p = Profile::from_single_seq(unique_seqs[0], params);
@@ -956,9 +974,15 @@ pub fn run_progressive_alignment(
     let mut profiles: Vec<Option<Profile>> = (0..n_nodes).map(|_| None).collect();
     let mut node_ops: Vec<(Vec<u8>, bool)> = vec![(Vec::new(), false); n_nodes];
 
-    // Wave-by-wave bottom-up parallel progressive alignment
-    while !ready.is_empty() {
-        // Take inputs for all ready nodes so they can be processed completely in parallel
+    let mut batches = batch_width.map(|width| batches::CriticalBatches::new(tree, n, width));
+    loop {
+        if let Some(queue) = &mut batches {
+            queue.select(&mut ready);
+        }
+        if ready.is_empty() {
+            break;
+        }
+        // Materialize the selected inputs only after scheduling.
         let tasks: Vec<(usize, Profile, Profile)> = ready
             .iter()
             .map(|&u| {
