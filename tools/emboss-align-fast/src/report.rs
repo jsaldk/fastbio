@@ -2,7 +2,7 @@
 //! plus the statistics of `alignConsStats` and `embAlignCalcSimilarity`.
 
 use crate::align::Aln;
-use crate::cfmt::{emboss_real, fmt_f};
+use crate::cfmt::{push_emboss_real, push_fmt_4_1, push_fmt_5_2};
 use crate::matrix::Matrix;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +85,31 @@ struct Stats {
     ident: usize,
     sim: usize,
     gaps: usize,
+    dash_id: u32,
+    dash_sim: u32,
+    dash_gaps: i32,
+}
+
+#[inline]
+fn push_usize_w(out: &mut Vec<u8>, n: usize, width: usize) {
+    let mut tmp = [0u8; 20];
+    let mut k = 20usize;
+    let mut v = n;
+    if v == 0 {
+        k -= 1;
+        tmp[k] = b'0';
+    } else {
+        while v > 0 {
+            k -= 1;
+            tmp[k] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+    }
+    let digits = 20 - k;
+    for _ in digits..width {
+        out.push(b' ');
+    }
+    out.extend_from_slice(&tmp[k..]);
 }
 
 /// Reusable buffers for `write_alignment_into` to avoid per-alignment allocations.
@@ -97,12 +122,14 @@ pub struct ReportScratch {
 }
 
 /// `alignConsStats` specialised to two sequences of weight 1, followed by
-/// `alignSim`. Writes the markup line into `mark`.
-fn cons_stats_into(sa: &[u8], sb: &[u8], mat: &Matrix, format: Format, mark: &mut Vec<u8>) -> Stats {
+/// `alignSim` (and optionally fused `embAlignCalcSimilarity` counts when `!brief`).
+/// Writes the markup line into `mark`.
+fn cons_stats_into(sa: &[u8], sb: &[u8], mat: &Matrix, format: Format, need_dash: bool, mark: &mut Vec<u8>) -> Stats {
     let n = sa.len().min(sb.len());
     mark.clear();
     mark.reserve(n);
     let (mut ident, mut sim, mut gaps) = (0usize, 0usize, 0usize);
+    let (mut dash_id, mut dash_sim, mut dash_gaps) = (0u32, 0u32, 0i32);
     let (idch, simch, misch, gapch) = match format {
         Format::MarkX0 => (b':', b'.', b' ', b' '),
         _ => (b'|', b':', b'.', b' '),
@@ -111,10 +138,12 @@ fn cons_stats_into(sa: &[u8], sb: &[u8], mat: &Matrix, format: Format, mark: &mu
         let (ch_a, ch_b) = (sa[k], sb[k]);
         let ca = mat.code(ch_a);
         let cb = mat.code(ch_b);
+        let sc_ab = if ca != 0 && cb != 0 { mat.score_codes(ca, cb) } else { 0.0 };
+        let pos_ab = (sc_ab > 0.0) as u32;
         let ma = if ca == 0 {
             0
         } else {
-            (mat.score_codes(ca, ca) > 0.0) as u32 + if cb != 0 { (mat.score_codes(ca, cb) > 0.0) as u32 } else { 0 }
+            (mat.score_codes(ca, ca) > 0.0) as u32 + pos_ab
         };
         let mb = if cb == 0 {
             0
@@ -148,45 +177,38 @@ fn cons_stats_into(sa: &[u8], sb: &[u8], mat: &Matrix, format: Format, mark: &mu
             gapch
         };
         mark.push(m);
+        if need_dash {
+            let p = ch_a.to_ascii_uppercase();
+            let q = ch_b.to_ascii_uppercase();
+            if p == b'-' || q == b'-' || p == b'.' || q == b'.' {
+                dash_gaps += 1;
+            } else if p == q {
+                dash_id += 1;
+                dash_sim += 1;
+            } else if mat.score_codes(ca, cb) > 0.0 {
+                dash_sim += 1;
+            }
+        }
     }
-    Stats { len: n, ident, sim, gaps }
+    Stats { len: n, ident, sim, gaps, dash_id, dash_sim, dash_gaps }
 }
 
 fn cons_stats(sa: &[u8], sb: &[u8], mat: &Matrix, format: Format) -> (Stats, Vec<u8>) {
     let mut mark = Vec::with_capacity(sa.len().min(sb.len()));
-    let st = cons_stats_into(sa, sb, mat, format, &mut mark);
+    let st = cons_stats_into(sa, sb, mat, format, false, &mut mark);
     (st, mark)
 }
 
-/// `embAlignCalcSimilarity` on the walk strings (accepting '-' or '.' gaps).
-fn calc_similarity_dash(m: &[u8], n: &[u8], mat: &Matrix, lenm: usize, lenn: usize) -> (f32, f32, f32, f32) {
-    let olen = m.len();
-    let mut gaps = 0i32;
-    let mut id: f32 = 0.0;
-    let mut sim: f32 = 0.0;
-    for i in 0..olen {
-        let p = m[i].to_ascii_uppercase();
-        let q = n[i].to_ascii_uppercase();
-        if p == b'-' || q == b'-' || p == b'.' || q == b'.' {
-            gaps += 1;
-            continue;
-        }
-        let mt = mat.score_codes(mat.code(p), mat.code(q));
-        if p == q {
-            id += 1.0;
-            sim += 1.0;
-            continue;
-        }
-        if mt > 0.0 {
-            sim += 1.0;
-        }
-    }
+#[inline]
+fn finish_similarity_dash(st: &Stats, lenm: usize, lenn: usize) -> (f32, f32, f32, f32) {
+    let id_c = st.dash_id as f32;
+    let sim_c = st.dash_sim as f32;
     let max = lenm.max(lenn) as i32;
-    let idx = id / (max as f32) * 100f32;
-    let simx = sim / (max as f32) * 100f32;
-    let d = (olen as i32 - gaps) as f32;
-    let id = id * (100f32 / d);
-    let sim = sim * (100f32 / d);
+    let idx = id_c / (max as f32) * 100f32;
+    let simx = sim_c / (max as f32) * 100f32;
+    let d = (st.len as i32 - st.dash_gaps) as f32;
+    let id = id_c * (100f32 / d);
+    let sim = sim_c * (100f32 / d);
     (id, sim, idx, simx)
 }
 
@@ -263,14 +285,32 @@ pub fn write_alignment_into(
     aln: &Aln,
     sc: &mut ReportScratch,
 ) {
-    use std::io::Write;
+    write_alignment_parts_into(out, ctx, name_a, name_b, a, b, aln.score, aln.start1, aln.start2, &aln.ops, sc);
+}
+
+/// Writes one alignment block from unpacked alignment fields so streaming callers
+/// can reuse their traceback `ops` buffer without cloning `Aln`.
+#[allow(clippy::too_many_arguments)]
+pub fn write_alignment_parts_into(
+    out: &mut Vec<u8>,
+    ctx: &ReportCtx,
+    name_a: &str,
+    name_b: &str,
+    a: &[u8],
+    b: &[u8],
+    score: f32,
+    start1: usize,
+    start2: usize,
+    ops: &[crate::align::Op],
+    sc: &mut ReportScratch,
+) {
     sc.sa.clear();
     sc.sb.clear();
-    sc.sa.reserve(aln.ops.len());
-    sc.sb.reserve(aln.ops.len());
-    let mut i = aln.start1;
-    let mut j = aln.start2;
-    for op in &aln.ops {
+    sc.sa.reserve(ops.len());
+    sc.sb.reserve(ops.len());
+    let mut i = start1;
+    let mut j = start2;
+    for op in ops {
         match op {
             crate::align::Op::Match => {
                 sc.sa.push(a[i]);
@@ -292,34 +332,62 @@ pub fn write_alignment_into(
     }
     let sa = &sc.sa;
     let sb = &sc.sb;
-    let begin_a = aln.start1 as i64 + 1;
-    let begin_b = aln.start2 as i64 + 1;
+    let begin_a = start1 as i64 + 1;
+    let begin_b = start2 as i64 + 1;
 
-    let st = cons_stats_into(sa, sb, ctx.matrix, ctx.format, &mut sc.mark);
+    let st = cons_stats_into(sa, sb, ctx.matrix, ctx.format, !ctx.brief, &mut sc.mark);
     let mark = &sc.mark;
 
-    out.extend_from_slice(b"\n#=======================================\n#\n");
-    out.extend_from_slice(b"# Aligned_sequences: 2\n");
-    let _ = writeln!(out, "# 1: {}", name_a);
-    let _ = writeln!(out, "# 2: {}", name_b);
-    let _ = writeln!(out, "# Matrix: {}", ctx.matrix.name);
-    let _ = writeln!(out, "# Gap_penalty: {}", ctx.gap_penalty);
-    let _ = writeln!(out, "# Extend_penalty: {}", ctx.extend_penalty);
-    out.extend_from_slice(b"#\n");
-    let _ = writeln!(out, "# Length: {}", st.len);
+    out.extend_from_slice(b"\n#=======================================\n#\n# Aligned_sequences: 2\n# 1: ");
+    out.extend_from_slice(name_a.as_bytes());
+    out.extend_from_slice(b"\n# 2: ");
+    out.extend_from_slice(name_b.as_bytes());
+    out.extend_from_slice(b"\n# Matrix: ");
+    out.extend_from_slice(ctx.matrix.name.as_bytes());
+    out.extend_from_slice(b"\n# Gap_penalty: ");
+    out.extend_from_slice(ctx.gap_penalty.as_bytes());
+    out.extend_from_slice(b"\n# Extend_penalty: ");
+    out.extend_from_slice(ctx.extend_penalty.as_bytes());
+    out.extend_from_slice(b"\n#\n# Length: ");
+    push_usize_w(out, st.len, 0);
+    out.push(b'\n');
     if st.len > 0 {
-        let _ = writeln!(out, "# Identity:   {:>5}/{} ({}%)", st.ident, st.len, fmt_f("%4.1f", pct(st.ident, st.len)));
-        let _ = writeln!(out, "# Similarity: {:>5}/{} ({}%)", st.sim, st.len, fmt_f("%4.1f", pct(st.sim, st.len)));
-        let _ = writeln!(out, "# Gaps:       {:>5}/{} ({}%)", st.gaps, st.len, fmt_f("%4.1f", pct(st.gaps, st.len)));
+        out.extend_from_slice(b"# Identity:   ");
+        push_usize_w(out, st.ident, 5);
+        out.push(b'/');
+        push_usize_w(out, st.len, 0);
+        out.extend_from_slice(b" (");
+        push_fmt_4_1(out, pct(st.ident, st.len));
+        out.extend_from_slice(b"%)\n# Similarity: ");
+        push_usize_w(out, st.sim, 5);
+        out.push(b'/');
+        push_usize_w(out, st.len, 0);
+        out.extend_from_slice(b" (");
+        push_fmt_4_1(out, pct(st.sim, st.len));
+        out.extend_from_slice(b"%)\n# Gaps:       ");
+        push_usize_w(out, st.gaps, 5);
+        out.push(b'/');
+        push_usize_w(out, st.len, 0);
+        out.extend_from_slice(b" (");
+        push_fmt_4_1(out, pct(st.gaps, st.len));
+        out.extend_from_slice(b"%)\n");
     }
-    let _ = writeln!(out, "# Score: {}", emboss_real(aln.score));
-    if !ctx.brief {
-        // calc_similarity treats '.' and '-' identically as gaps; pass sa/sb directly after checking '-'
-        let (id, sim, idx, simx) = calc_similarity_dash(sa, sb, ctx.matrix, a.len(), b.len());
-        let _ = writeln!(out, "# Longest_Identity = {}%", fmt_f("%5.2f", id as f64));
-        let _ = writeln!(out, "# Longest_Similarity = {}%", fmt_f("%5.2f", sim as f64));
-        let _ = writeln!(out, "# Shortest_Identity = {}%", fmt_f("%5.2f", idx as f64));
-        let _ = writeln!(out, "# Shortest_Similarity = {}%", fmt_f("%5.2f", simx as f64));
+    out.extend_from_slice(b"# Score: ");
+    push_emboss_real(out, score);
+    out.push(b'\n');
+    if ctx.brief {
+        out.extend_from_slice(b"# \n");
+    } else {
+        let (id, sim, idx, simx) = finish_similarity_dash(&st, a.len(), b.len());
+        out.extend_from_slice(b"# Longest_Identity = ");
+        push_fmt_5_2(out, id as f64);
+        out.extend_from_slice(b"%\n# Longest_Similarity = ");
+        push_fmt_5_2(out, sim as f64);
+        out.extend_from_slice(b"%\n# Shortest_Identity = ");
+        push_fmt_5_2(out, idx as f64);
+        out.extend_from_slice(b"%\n# Shortest_Similarity = ");
+        push_fmt_5_2(out, simx as f64);
+        out.extend_from_slice(b"%\n");
     }
     out.extend_from_slice(b"#\n#=======================================\n\n");
 

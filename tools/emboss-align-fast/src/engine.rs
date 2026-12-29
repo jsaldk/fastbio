@@ -3,15 +3,17 @@
 //! with blocking (never spinning) synchronisation and returns results in
 //! input order.
 
+use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 
-use crate::align::Aln;
+use crate::align::{Aln, Op};
 use crate::gpu::Gpu;
 use crate::kernels::{self, IntParams, NeedleBorders, Query, WaterBorders};
 use crate::matrix::{is_multiple, Matrix};
 use crate::reference;
-use crate::report::Program;
+use crate::report::{self, Program, ReportCtx, ReportScratch};
+use crate::seqio::{self, FastaReader, Seq, SeqType};
 use crate::simd::{self, Isa};
 
 #[derive(Clone, Copy, Debug)]
@@ -52,6 +54,89 @@ pub struct Engine<'m> {
 const EXACT_LIMIT: i64 = 1 << 24;
 /// Above this much trace per batch we fall back to single-lane batches.
 const MAX_BATCH_TRACE: usize = 256 << 20;
+/// Release oversized per-thread trace allocations after outlier long batches.
+const TRACE_KEEP_CAP: usize = 4 << 20;
+/// Release oversized recycled formatting buffers after outlier windows.
+const OUT_BUF_KEEP_CAP: usize = 8 << 20;
+
+/// Reusable window of target sequences and their flat encoded matrix codes.
+#[derive(Default)]
+pub struct WindowBuf {
+    pub seqs: Vec<Seq>,
+    pub count: usize,
+    pub code_arena: Vec<u8>,
+    pub code_ranges: Vec<(usize, usize)>,
+}
+
+impl WindowBuf {
+    pub fn clear(&mut self) {
+        self.count = 0;
+        self.code_arena.clear();
+        self.code_ranges.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    #[inline]
+    pub fn codes_of(&self, k: usize) -> &[u8] {
+        let (s, e) = self.code_ranges[k];
+        &self.code_arena[s..e]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_from_reader(
+        &mut self,
+        reader: &mut FastaReader,
+        bpath: &str,
+        btype: SeqType,
+        mat: &Matrix,
+        counter: &mut u32,
+        max_seqs: usize,
+        max_bytes: usize,
+    ) -> Result<usize, String> {
+        self.clear();
+        let mut total_bytes = 0usize;
+        while self.count < max_seqs && (self.count == 0 || total_bytes < max_bytes) {
+            if self.count == self.seqs.len() {
+                self.seqs.push(Seq { name: String::new(), seq: Vec::new() });
+            }
+            let slot = &mut self.seqs[self.count];
+            if !reader.read_next_into(slot, counter)? {
+                break;
+            }
+            seqio::check_type(slot, btype)
+                .map_err(|e| format!("Error: {}\nError: Unable to read sequence '{}'", e, bpath))?;
+            if slot.seq.is_empty() {
+                return Err(format!("Error: Sequence '{}' is empty", slot.name));
+            }
+            let start = self.code_arena.len();
+            self.code_arena.reserve(slot.seq.len());
+            for &c in &slot.seq {
+                self.code_arena.push(mat.code(c));
+            }
+            let end = self.code_arena.len();
+            self.code_ranges.push((start, end));
+            total_bytes += end - start;
+            if slot.seq.capacity() > 262_144 && slot.seq.len() * 4 < slot.seq.capacity() {
+                slot.seq.shrink_to_fit();
+            }
+            self.count += 1;
+        }
+        Ok(self.count)
+    }
+}
+
+#[inline]
+pub fn prof_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("EAF_PROFILE").is_some())
+}
 
 impl<'m> Engine<'m> {
     pub fn new(matrix: &'m Matrix, params: AlignParams, threads: usize, device: Device) -> Result<Engine<'m>, String> {
@@ -94,6 +179,11 @@ impl<'m> Engine<'m> {
 
     pub fn gpu_describe(&self) -> Option<String> {
         self.gpu.get().and_then(|g| g.as_ref()).map(|g| g.describe())
+    }
+
+    /// Whether the device policy selects a GPU for an estimated cell count.
+    pub fn has_gpu_for(&self, est_cells: u64) -> bool {
+        self.gpu_for(est_cells).is_some()
     }
 
     fn sub_f(&self) -> impl Fn(u8, u8) -> f32 + '_ {
@@ -167,37 +257,7 @@ impl<'m> Engine<'m> {
             }
         }
 
-        // Build CPU work units: lane batches of similar length; 16-bit lanes
-        // (twice the pairs per vector) when the batch provably fits.
-        exact.sort_by(|&x, &y| bs[y].len().cmp(&bs[x].len()).then(x.cmp(&y)));
-        let lanes = self.isa.lanes();
-        let lanes16 = if self.allow_i16 { self.isa.lanes16() } else { None };
-        let lena = a.len();
-        let range = if lanes16.is_some() { Some(Range16::new(&q, &p, self.params.program)) } else { None };
-        let mut units: Vec<Unit> = Vec::new();
-        let mut i = 0;
-        while i < exact.len() {
-            let maxlenb = bs[exact[i]].len();
-            if lena * maxlenb * lanes > MAX_BATCH_TRACE {
-                units.push(Unit { isa: Isa::Scalar, wide: false, idx: vec![exact[i]] });
-                i += 1;
-                continue;
-            }
-            if let (Some(l16), Some(r)) = (lanes16, &range) {
-                let j = (i + l16).min(exact.len());
-                if j - i > lanes && lena * maxlenb * l16 <= MAX_BATCH_TRACE && r.fits(&q, bs, &exact[i..j]) {
-                    units.push(Unit { isa: self.isa, wide: true, idx: exact[i..j].to_vec() });
-                    i = j;
-                    continue;
-                }
-            }
-            let j = (i + lanes).min(exact.len());
-            units.push(Unit { isa: self.isa, wide: false, idx: exact[i..j].to_vec() });
-            i = j;
-        }
-        for &k in &slow {
-            units.push(Unit { isa: Isa::Scalar, wide: false, idx: vec![usize::MAX, k] });
-        }
+        let units = self.build_units(&q, bs, &mut exact, &slow);
 
         let next = AtomicUsize::new(0);
         let out: Mutex<Vec<(usize, Aln)>> = Mutex::new(Vec::with_capacity(n));
@@ -226,9 +286,11 @@ impl<'m> Engine<'m> {
                             } else {
                                 isa.lanes()
                             };
-                            let need = lena * bs[idx[0]].len() * l;
+                            let need = q.codes.len() * bs[idx[0]].len() * l;
                             let _g = mem.acquire(need);
-                            self.run_batch(isa, wide, l, &q, bs, idx, &p, &mut scratch, &mut local);
+                            self.run_batch_cb(isa, wide, l, &q, bs, idx, &p, &mut scratch, |k, score, s1, s2, ops| {
+                                local.push((k, Aln { score, start1: s1, start2: s2, ops: ops.to_vec() }));
+                            });
                         }
                         out.lock().unwrap().extend(local.drain(..));
                     }
@@ -241,12 +303,371 @@ impl<'m> Engine<'m> {
         results.into_iter().map(|r| r.expect("missing result")).collect()
     }
 
+    fn build_units(&self, q: &Query, bs: &[&[u8]], exact: &mut [usize], slow: &[usize]) -> Vec<Unit> {
+        let lanes16 = if self.allow_i16 { self.isa.lanes16() } else { None };
+        let p = match self.int {
+            Some(p) => p,
+            None => IntParams { scale: 1, go: 0, ge: 0, ego: 0, ege: 0, thr: 0 },
+        };
+        let range = if lanes16.is_some() { Some(Range16::new(q, &p, self.params.program)) } else { None };
+        self.build_units_with_range(q, range.as_ref(), bs, exact, slow)
+    }
+
+    fn build_units_with_range(
+        &self, q: &Query, range: Option<&Range16>, bs: &[&[u8]], exact: &mut [usize], slow: &[usize],
+    ) -> Vec<Unit> {
+        exact.sort_by(|&x, &y| bs[y].len().cmp(&bs[x].len()).then(x.cmp(&y)));
+        let lanes = self.isa.lanes();
+        let lanes16 = if self.allow_i16 { self.isa.lanes16() } else { None };
+        let lena = q.codes.len();
+        let mut units: Vec<Unit> = Vec::new();
+        let mut i = 0;
+        while i < exact.len() {
+            let maxlenb = bs[exact[i]].len();
+            if lena * maxlenb * lanes > MAX_BATCH_TRACE {
+                units.push(Unit { isa: Isa::Scalar, wide: false, idx: vec![exact[i]] });
+                i += 1;
+                continue;
+            }
+            if let (Some(l16), Some(r)) = (lanes16, range) {
+                let j = (i + l16).min(exact.len());
+                if j - i > lanes && lena * maxlenb * l16 <= MAX_BATCH_TRACE && r.fits(q, bs, &exact[i..j]) {
+                    units.push(Unit { isa: self.isa, wide: true, idx: exact[i..j].to_vec() });
+                    i = j;
+                    continue;
+                }
+            }
+            let j = (i + lanes).min(exact.len());
+            units.push(Unit { isa: self.isa, wide: false, idx: exact[i..j].to_vec() });
+            i = j;
+        }
+        for &k in slow {
+            units.push(Unit { isa: Isa::Scalar, wide: false, idx: vec![usize::MAX, k] });
+        }
+        units
+    }
+
+    /// Streaming ordered CPU pipeline: fuses align + traceback + formatting in a
+    /// persistent worker pool per window and overlaps ordered writes on a bounded
+    /// background writer thread (`sync_channel(2)`).
     #[allow(clippy::too_many_arguments)]
-    fn run_batch(
+    pub fn stream_format_cpu<F>(
+        &self,
+        a: &Seq,
+        acodes: &[u8],
+        ctx: &ReportCtx,
+        header: &str,
+        mut out: Box<dyn Write + Send>,
+        first_window: WindowBuf,
+        mut fill_next: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&mut WindowBuf) -> Result<usize, String>,
+    {
+        let p = match self.int {
+            Some(p) => p,
+            None => IntParams { scale: 1, go: 0, ge: 0, ego: 0, ege: 0, thr: 0 },
+        };
+        let s = p.scale;
+        let mat = self.matrix;
+        let q = Query::new(acodes, &|x, y| (mat.score_codes(x, y) * s as f32) as i32, mat.size);
+        let range = if self.allow_i16 && self.isa.lanes16().is_some() {
+            Some(Range16::new(&q, &p, self.params.program))
+        } else {
+            None
+        };
+        let nthreads = self.threads.max(1);
+        let mem = MemGate::new(self.mem_budget);
+        let prof_on = prof_enabled();
+
+        #[derive(Clone, Copy)]
+        struct Span {
+            wid: usize,
+            off: usize,
+            len: usize,
+        }
+        enum WriteMsg {
+            Batch { bufs: Vec<Vec<u8>>, spans: Vec<Span> },
+            Finish,
+        }
+        struct WorkerOut {
+            bytes: Vec<u8>,
+            spans: Vec<(usize, usize, usize)>,
+        }
+        struct WindowJob {
+            window: WindowBuf,
+            units: Vec<Unit>,
+            next_unit: AtomicUsize,
+            outs: Vec<Mutex<WorkerOut>>,
+        }
+        struct PoolShared {
+            epoch: u64,
+            job: Option<Arc<WindowJob>>,
+            active: usize,
+            shutdown: bool,
+        }
+
+        let (write_tx, write_rx) = mpsc::sync_channel::<WriteMsg>(2);
+        let (recycle_tx, recycle_rx) = mpsc::channel::<Vec<Vec<u8>>>();
+        for _ in 0..3 {
+            let _ = recycle_tx.send((0..nthreads).map(|_| Vec::new()).collect());
+        }
+
+        let pool_mu = Mutex::new(PoolShared { epoch: 0, job: None, active: 0, shutdown: false });
+        let cv_work = Condvar::new();
+        let cv_done = Condvar::new();
+
+        let run_worker_on_job = |job: &WindowJob, tid: usize, scratch: &mut BatchScratch, rsc: &mut ReportScratch| {
+            let w = &job.window;
+            let mut brefs: Vec<&[u8]> = Vec::with_capacity(w.len());
+            for k in 0..w.len() {
+                brefs.push(w.codes_of(k));
+            }
+            let mut wout = job.outs[tid].lock().unwrap();
+            let lena = q.codes.len();
+            loop {
+                let u = job.next_unit.fetch_add(1, Ordering::Relaxed);
+                if u >= job.units.len() {
+                    break;
+                }
+                let Unit { isa, wide, ref idx } = job.units[u];
+                if idx[0] == usize::MAX {
+                    let k = idx[1];
+                    let t0 = if prof_on { Some(std::time::Instant::now()) } else { None };
+                    let aln = self.reference_one(acodes, brefs[k]);
+                    let t1 = if prof_on {
+                        let now = std::time::Instant::now();
+                        prof_add(0, (now - t0.unwrap()).as_nanos() as u64);
+                        Some(now)
+                    } else {
+                        None
+                    };
+                    let start = wout.bytes.len();
+                    report::write_alignment_parts_into(
+                        &mut wout.bytes, ctx, &a.name, &w.seqs[k].name, &a.seq, &w.seqs[k].seq,
+                        aln.score, aln.start1, aln.start2, &aln.ops, rsc,
+                    );
+                    if let Some(t1) = t1 {
+                        prof_add(3, t1.elapsed().as_nanos() as u64);
+                    }
+                    let len = wout.bytes.len() - start;
+                    wout.spans.push((k, start, len));
+                } else {
+                    let l = if wide {
+                        isa.lanes16().unwrap()
+                    } else if idx.len() == 1 && isa == Isa::Scalar {
+                        1
+                    } else {
+                        isa.lanes()
+                    };
+                    let need = lena * brefs[idx[0]].len() * l;
+                    let _g = mem.acquire(need);
+                    self.run_batch_cb(isa, wide, l, &q, &brefs, idx, &p, scratch, |k, score, s1, s2, ops| {
+                        let tf = if prof_on { Some(std::time::Instant::now()) } else { None };
+                        let start = wout.bytes.len();
+                        report::write_alignment_parts_into(
+                            &mut wout.bytes, ctx, &a.name, &w.seqs[k].name, &a.seq, &w.seqs[k].seq,
+                            score, s1, s2, ops, rsc,
+                        );
+                        if let Some(tf) = tf {
+                            prof_add(3, tf.elapsed().as_nanos() as u64);
+                        }
+                        let len = wout.bytes.len() - start;
+                        wout.spans.push((k, start, len));
+                    });
+                }
+            }
+        };
+
+        std::thread::scope(|sc| {
+            let writer = sc.spawn(move || -> Result<(), String> {
+                let werr = |e: std::io::Error| format!("Error: write failed: {}", e);
+                let mut wrote_header = false;
+                while let Ok(msg) = write_rx.recv() {
+                    match msg {
+                        WriteMsg::Batch { mut bufs, spans } => {
+                            if !wrote_header && !spans.is_empty() {
+                                out.write_all(header.as_bytes()).map_err(werr)?;
+                                wrote_header = true;
+                            }
+                            for sp in &spans {
+                                let b = &bufs[sp.wid];
+                                out.write_all(&b[sp.off..sp.off + sp.len]).map_err(werr)?;
+                            }
+                            for b in &mut bufs {
+                                b.clear();
+                                if b.capacity() > OUT_BUF_KEEP_CAP {
+                                    *b = Vec::new();
+                                }
+                            }
+                            let _ = recycle_tx.send(bufs);
+                        }
+                        WriteMsg::Finish => {
+                            out.write_all(report::global_tail().as_bytes()).map_err(werr)?;
+                            out.flush().map_err(werr)?;
+                            return Ok(());
+                        }
+                    }
+                }
+                Ok(())
+            });
+
+            for tid in 1..nthreads {
+                let pool_mu = &pool_mu;
+                let cv_work = &cv_work;
+                let cv_done = &cv_done;
+                let run_worker = &run_worker_on_job;
+                sc.spawn(move || {
+                    let mut scratch = BatchScratch::default();
+                    let mut rsc = ReportScratch::default();
+                    let mut my_epoch = 0u64;
+                    loop {
+                        let job = {
+                            let mut st = pool_mu.lock().unwrap();
+                            while st.epoch == my_epoch && !st.shutdown {
+                                st = cv_work.wait(st).unwrap();
+                            }
+                            if st.shutdown {
+                                break;
+                            }
+                            my_epoch = st.epoch;
+                            Arc::clone(st.job.as_ref().unwrap())
+                        };
+                        run_worker(&job, tid, &mut scratch, &mut rsc);
+                        drop(job);
+                        let mut st = pool_mu.lock().unwrap();
+                        st.active -= 1;
+                        if st.active == 0 {
+                            cv_done.notify_one();
+                        }
+                    }
+                });
+            }
+
+            let mut main_scratch = BatchScratch::default();
+            let mut main_rsc = ReportScratch::default();
+            let mut exact = Vec::new();
+            let mut slow = Vec::new();
+            let mut win = first_window;
+            let mut stream_err: Option<String> = None;
+
+            loop {
+                if win.is_empty() {
+                    break;
+                }
+                let t_win = if prof_on { Some(std::time::Instant::now()) } else { None };
+                let n = win.len();
+                exact.clear();
+                slow.clear();
+                let mut brefs: Vec<&[u8]> = Vec::with_capacity(n);
+                for k in 0..n {
+                    let bc = win.codes_of(k);
+                    brefs.push(bc);
+                    if self.exact_ok(acodes.len(), bc.len()) {
+                        exact.push(k);
+                    } else {
+                        slow.push(k);
+                    }
+                }
+                let units = self.build_units_with_range(&q, range.as_ref(), &brefs, &mut exact, &slow);
+                drop(brefs);
+
+                let bufs = match recycle_rx.recv() {
+                    Ok(b) => b,
+                    Err(_) => break,
+                };
+                let outs: Vec<Mutex<WorkerOut>> = bufs
+                    .into_iter()
+                    .map(|bytes| Mutex::new(WorkerOut { bytes, spans: Vec::with_capacity(n / nthreads + 16) }))
+                    .collect();
+
+                let job = Arc::new(WindowJob {
+                    window: win,
+                    units,
+                    next_unit: AtomicUsize::new(0),
+                    outs,
+                });
+
+                if nthreads > 1 {
+                    let mut st = pool_mu.lock().unwrap();
+                    st.job = Some(Arc::clone(&job));
+                    st.active = nthreads - 1;
+                    st.epoch += 1;
+                    cv_work.notify_all();
+                }
+
+                run_worker_on_job(&job, 0, &mut main_scratch, &mut main_rsc);
+
+                if nthreads > 1 {
+                    let mut st = pool_mu.lock().unwrap();
+                    while st.active > 0 {
+                        st = cv_done.wait(st).unwrap();
+                    }
+                    st.job = None;
+                }
+
+                let job = Arc::try_unwrap(job).ok().expect("all workers released window job");
+                win = job.window;
+
+                let mut out_bufs = Vec::with_capacity(nthreads);
+                let mut ordered: Vec<Span> = vec![Span { wid: 0, off: 0, len: 0 }; n];
+                for (wid, m) in job.outs.into_iter().enumerate() {
+                    let wo = m.into_inner().unwrap();
+                    for (k, off, len) in wo.spans {
+                        ordered[k] = Span { wid, off, len };
+                    }
+                    out_bufs.push(wo.bytes);
+                }
+
+                if let Some(t_win) = t_win {
+                    prof_add(2, t_win.elapsed().as_nanos() as u64);
+                }
+
+                if write_tx.send(WriteMsg::Batch { bufs: out_bufs, spans: ordered }).is_err() {
+                    break;
+                }
+
+                match fill_next(&mut win) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) => {
+                        stream_err = Some(e);
+                        break;
+                    }
+                }
+            }
+
+            {
+                let mut st = pool_mu.lock().unwrap();
+                st.shutdown = true;
+                cv_work.notify_all();
+            }
+
+            if stream_err.is_none() {
+                let _ = write_tx.send(WriteMsg::Finish);
+            }
+            drop(write_tx);
+
+            let write_res = writer.join().expect("writer thread panicked");
+            if let Some(e) = stream_err {
+                Err(e)
+            } else {
+                write_res
+            }
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_batch_cb<F>(
         &self, isa: Isa, wide: bool, lanes: usize, q: &Query, bs: &[&[u8]], idx: &[usize],
-        p: &IntParams, sc: &mut BatchScratch, out: &mut Vec<(usize, Aln)>,
-    ) {
-        let pad: &[u8] = &[0u8];
+        p: &IntParams, sc: &mut BatchScratch, mut on_aln: F,
+    ) where
+        F: FnMut(usize, f32, usize, usize, &[Op]),
+    {
+        // Pad partial batches with the shortest real sequence in the batch (not a
+        // dummy length-1 slice) so `x_mid = min(lenb) - 1` keeps tail batches in
+        // the fast interior SIMD loop without violating `Range16`.
+        let pad: &[u8] = bs[idx[idx.len() - 1]];
         let mut lane_b: Vec<&[u8]> = Vec::with_capacity(lanes);
         for &k in idx {
             lane_b.push(bs[k]);
@@ -259,10 +680,17 @@ impl<'m> Engine<'m> {
         for b in &lane_b {
             sc.lenb.push(b.len() as i32);
         }
-        let t0 = std::time::Instant::now();
+        let prof_on = prof_enabled();
+        let t0 = if prof_on { Some(std::time::Instant::now()) } else { None };
         if wide {
+            if !sc.prof.is_empty() {
+                sc.prof = Vec::new();
+            }
             kernels::build_profile16_into(q, &lane_b, lanes, maxlenb, &mut sc.prof16);
         } else {
+            if !sc.prof16.is_empty() {
+                sc.prof16 = Vec::new();
+            }
             kernels::build_profile_into(q, &lane_b, lanes, maxlenb, &mut sc.prof);
         }
         let lena = q.codes.len();
@@ -293,9 +721,11 @@ impl<'m> Engine<'m> {
                         &mut sc.fin, &mut sc.dp_work,
                     );
                 }
-                let t1 = std::time::Instant::now();
-                prof_add(0, (t1 - t0).as_nanos() as u64);
+                if let Some(t0) = t0 {
+                    prof_add(0, t0.elapsed().as_nanos() as u64);
+                }
                 for (l, &k) in idx.iter().enumerate() {
+                    let t_tb = if prof_on { Some(std::time::Instant::now()) } else { None };
                     let lb = bs[k].len();
                     let f = if lena == 1 {
                         let x = lb - 1;
@@ -306,10 +736,13 @@ impl<'m> Engine<'m> {
                     } else {
                         [sc.fin[l * 3], sc.fin[l * 3 + 1], sc.fin[l * 3 + 2]]
                     };
-                    let ops = kernels::needle_traceback(trace, lanes, l, maxlenb, lena, lb);
-                    out.push((k, kernels::finish_needle(kernels::needle_score(f), p, ops)));
+                    kernels::needle_traceback_into(trace, lanes, l, maxlenb, lena, lb, &mut sc.ops);
+                    if let Some(t_tb) = t_tb {
+                        prof_add(1, t_tb.elapsed().as_nanos() as u64);
+                    }
+                    let score = kernels::needle_score(f) as f32 / p.scale as f32;
+                    on_aln(k, score, 0, 0, &sc.ops);
                 }
-                prof_add(1, t1.elapsed().as_nanos() as u64);
             }
             Program::Water => {
                 kernels::water_borders_into(q, &lane_b, lanes, maxlenb, p, &mut sc.wb, &mut sc.border_i32, &mut sc.border_u8);
@@ -328,14 +761,23 @@ impl<'m> Engine<'m> {
                         &mut sc.ret, &mut sc.dp_work,
                     );
                 }
-                let t1 = std::time::Instant::now();
-                prof_add(0, (t1 - t0).as_nanos() as u64);
-                for (l, &k) in idx.iter().enumerate() {
-                    let (s1, s2, ops) = kernels::water_traceback(trace, lanes, l, maxlenb, lena, &sc.wb, p);
-                    out.push((k, kernels::finish_water(sc.ret[l], p, s1, s2, ops)));
+                if let Some(t0) = t0 {
+                    prof_add(0, t0.elapsed().as_nanos() as u64);
                 }
-                prof_add(1, t1.elapsed().as_nanos() as u64);
+                for (l, &k) in idx.iter().enumerate() {
+                    let t_tb = if prof_on { Some(std::time::Instant::now()) } else { None };
+                    let (s1, s2) = kernels::water_traceback_into(trace, lanes, l, maxlenb, lena, &sc.wb, p, &mut sc.ops);
+                    if let Some(t_tb) = t_tb {
+                        prof_add(1, t_tb.elapsed().as_nanos() as u64);
+                    }
+                    let ret_l = sc.ret[l];
+                    let score = if ret_l == kernels::NEG_INF { -f32::MAX } else { ret_l as f32 / p.scale as f32 };
+                    on_aln(k, score, s1, s2, &sc.ops);
+                }
             }
+        }
+        if sc.trace.capacity() > TRACE_KEEP_CAP {
+            sc.trace = Vec::new();
         }
     }
 }
@@ -345,6 +787,7 @@ struct BatchScratch {
     prof: Vec<i32>,
     prof16: Vec<i16>,
     trace: Vec<u8>,
+    ops: Vec<Op>,
     lenb: Vec<i32>,
     nb: NeedleBorders,
     wb: WaterBorders,

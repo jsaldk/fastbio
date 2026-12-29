@@ -328,13 +328,19 @@ pub fn needle_score(fin: [i32; 3]) -> i32 {
     }
 }
 
-pub fn needle_traceback(trace: &[u8], lanes: usize, lane: usize, maxlenb: usize, lena: usize, lenb: usize) -> Vec<Op> {
+pub fn needle_traceback_into(
+    trace: &[u8], lanes: usize, lane: usize, maxlenb: usize, lena: usize, lenb: usize, ops: &mut Vec<Op>,
+) {
     let tr = |y: i64, x: i64| trace[((y as usize) * maxlenb + x as usize) * lanes + lane];
     let mut x = lenb as i64 - 1;
     let mut y = lena as i64 - 1;
     let mut prev = Op::Match;
     let mut have_prev = false;
-    let mut ops = Vec::with_capacity(lena + lenb);
+    ops.clear();
+    let need = lena + lenb;
+    if ops.capacity() < need {
+        ops.reserve(need - ops.len());
+    }
     while x >= 0 && y >= 0 {
         let t = tr(y, x);
         let dir = if have_prev && prev == Op::GapA && tr(y, x + 1) & N_L != 0 {
@@ -375,6 +381,11 @@ pub fn needle_traceback(trace: &[u8], lanes: usize, lane: usize, maxlenb: usize,
         y -= 1;
     }
     ops.reverse();
+}
+
+pub fn needle_traceback(trace: &[u8], lanes: usize, lane: usize, maxlenb: usize, lena: usize, lenb: usize) -> Vec<Op> {
+    let mut ops = Vec::with_capacity(lena + lenb);
+    needle_traceback_into(trace, lanes, lane, maxlenb, lena, lenb, &mut ops);
     ops
 }
 
@@ -563,8 +574,9 @@ pub fn water_inner_scalar(
     ret
 }
 
-/// `embAlignWalkSWMatrix` replayed from the decision bits.
-pub fn water_traceback(
+/// `embAlignWalkSWMatrix` replayed from the decision bits into reusable `ops`.
+#[allow(clippy::too_many_arguments)]
+pub fn water_traceback_into(
     trace: &[u8],
     lanes: usize,
     lane: usize,
@@ -572,7 +584,8 @@ pub fn water_traceback(
     lena: usize,
     wb: &WaterBorders,
     p: &IntParams,
-) -> (usize, usize, Vec<Op>) {
+    ops: &mut Vec<Op>,
+) -> (usize, usize) {
     let _ = lena;
     let tr = |y: i64, x: i64| trace[((y as usize) * maxlenb + x as usize) * lanes + lane];
     let row_h = |x: i64| wb.row_h[x as usize * lanes + lane];
@@ -597,7 +610,7 @@ pub fn water_traceback(
     };
     let mut y = wb.best_y[lane] as i64;
     let mut x = wb.best_x[lane] as i64;
-    let mut ops = Vec::new();
+    ops.clear();
     while x >= 0 && y >= 0 {
         let c = compass(y, x);
         if c == 0 {
@@ -704,7 +717,22 @@ pub fn water_traceback(
         y = origin;
     }
     ops.reverse();
-    ((y + 1) as usize, (x + 1) as usize, ops)
+    ((y + 1) as usize, (x + 1) as usize)
+}
+
+/// `embAlignWalkSWMatrix` replayed from the decision bits.
+pub fn water_traceback(
+    trace: &[u8],
+    lanes: usize,
+    lane: usize,
+    maxlenb: usize,
+    lena: usize,
+    wb: &WaterBorders,
+    p: &IntParams,
+) -> (usize, usize, Vec<Op>) {
+    let mut ops = Vec::new();
+    let (s1, s2) = water_traceback_into(trace, lanes, lane, maxlenb, lena, wb, p, &mut ops);
+    (s1, s2, ops)
 }
 
 pub fn finish_needle(score_scaled: i32, p: &IntParams, ops: Vec<Op>) -> Aln {
