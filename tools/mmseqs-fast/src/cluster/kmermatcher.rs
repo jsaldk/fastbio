@@ -5,8 +5,9 @@
 //! - O(1)-per-residue backwards rolling polynomial k-mer encoding for contiguous k-mers
 //! - Zero-256KB-memset max-heap exact top-`m` k-mer selection
 //! - Compact 16-byte `KmerPos16` (for `max_len <= 65535`) and 12-byte `Edge`
-//! - Parallel MSD-bucketed extraction -> L2-resident LSD radix sort + fused `assign_group`
-//!   -> parallel `rep`-bucketed counting sort & diagonal-mode reduction (no global `sort2`).
+//! - Direct super-bucketed extraction (eliminating full-size `thread_bufs` + `a` overlap)
+//!   -> per-super-bucket L2-resident LSD radix sort + in-place fused `assign_group`
+//!   -> parallel `rep`-bucketed counting sort & exact-capacity diagonal-mode reduction.
 
 use super::cov::can_be_covered;
 use super::hash::{seq_hash, xxh64_u64};
@@ -16,6 +17,7 @@ use crate::prefilter::PrefHit;
 use crate::seqdb::SeqDb;
 use crate::util::{effective_threads, par_for, SendPtr};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 extern "C" {
     fn mmsf_aa2num_avx2(src: *const u8, dst: *mut u8, n: usize, lut27: *const u8, lut256: *const u8);
@@ -492,6 +494,26 @@ fn radix_sort_kmer16(a: &mut [KmerPos16], tmp: &mut Vec<KmerPos16>, bits: u32) {
     }
 }
 
+#[inline]
+fn mix_kmer(kmer: u64) -> u64 {
+    (kmer ^ (kmer >> 33)).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+#[inline]
+fn fine_bucket(kmer: u64) -> usize {
+    ((mix_kmer(kmer) >> 50) & 63) as usize
+}
+
+#[inline]
+fn pack_edge(rep: u32, id: u32, diag: i32) -> KmerPos16 {
+    KmerPos16 { kmer: ((rep as u64) << 32) | (id as u64), id: diag as u32, seq_len: 0, pos: 0 }
+}
+
+#[inline]
+fn unpack_edge(p: KmerPos16) -> Edge {
+    Edge { rep: (p.kmer >> 32) as u32, id: p.kmer as u32, diag: p.id as i32 }
+}
+
 /// Run the k-mer matcher over `db` (keys = indices). `threads` parallelises all phases.
 pub fn kmermatcher(db: &SeqDb, kp: &KmerParams, threads: usize) -> Vec<Vec<PrefHit>> {
     kmermatcher_device(db, kp, threads, "cpu")
@@ -514,6 +536,7 @@ pub fn kmermatcher_device(db: &SeqDb, kp: &KmerParams, threads: usize, device: &
     let red = ReducedAlphabet::blosum62(kp.alph_size);
     let lut27 = build_lut27(&red.aa2num, red.x_code);
     let pat = spaced_pattern(kp.kmer_size, kp.spaced);
+    let span = *pat.last().unwrap();
     let contiguous = !kp.spaced;
     let base = (red.size - 1) as u64;
     let pow_km1 = base.wrapping_pow((kp.kmer_size.saturating_sub(1)) as u32);
@@ -522,15 +545,25 @@ pub fn kmermatcher_device(db: &SeqDb, kp: &KmerParams, threads: usize, device: &
         *mt = (c as u64).wrapping_mul(pow_km1);
     }
 
-    // Choose 8-bit MSD bucket shift matching the active bit width of regular k-mers.
-    let msd_shift: u32 = match base.checked_pow(kp.kmer_size as u32) {
-        Some(max_v) if max_v > 256 => (64 - (max_v - 1).leading_zeros()).saturating_sub(8),
-        _ => 56,
-    };
-    let kmer_bucket = |kmer: u64| -> usize { ((kmer >> msd_shift).min(255)) as usize };
-
     let threads = effective_threads(threads);
-    const NB: usize = 256;
+    const NS: usize = 16;
+    const NF: usize = 64;
+    const LOCAL_CAP: usize = 1024;
+    const RB: usize = 256;
+    let rep_shift: u32 = n.next_power_of_two().trailing_zeros().saturating_sub(8);
+    let rep_bucket = |rep: u32| -> usize { ((rep as usize) >> rep_shift).min(RB - 1) };
+
+    // Keep 64-bit full-sequence hashes in super-bucket `NS - 1` when regular k-mers fit in fewer
+    // bits, so regular super-buckets need fewer LSD radix passes while staying uniformly balanced.
+    let reg_limit: Option<u64> = base.checked_pow(kp.kmer_size as u32).filter(|&v| v > 1);
+    let reg_bits: u32 = reg_limit.map_or(64, |v| 64 - (v - 1).leading_zeros());
+    let super_bucket = |kmer: u64| -> usize {
+        match reg_limit {
+            Some(lim) if kmer < lim => (((mix_kmer(kmer) >> 56) as usize) * (NS - 1)) >> 8,
+            Some(_) => NS - 1,
+            None => (mix_kmer(kmer) >> 60) as usize,
+        }
+    };
 
     // GPU kmer extraction is available when explicitly requested on huge inputs; CPU AVX2/AVX-512
     // rolling extraction avoids 192 MB unpinned PCIe download and is faster on <= 600k seqs.
@@ -550,10 +583,9 @@ pub fn kmermatcher_device(db: &SeqDb, kp: &KmerParams, threads: usize, device: &
         None
     };
 
-    let (t1, total, bucket_bounds, mut a) = if let Some((gpu_kmers, gpu_cnt, stride)) = gpu_extracted {
+    let (t1, total, mut super_bufs): (f64, usize, Vec<Vec<KmerPos16>>) = if let Some((gpu_kmers, gpu_cnt, stride)) = gpu_extracted {
         let t1 = t0.elapsed().as_secs_f64();
-        // Parallel 256-bucket histogram over GPU-extracted k-mers, then parallel MSD scatter.
-        let mut thread_hists: Vec<[usize; NB]> = vec![[0usize; NB]; threads];
+        let mut thread_hists: Vec<[usize; NS]> = vec![[0usize; NS]; threads];
         let per = n.div_ceil(threads);
         std::thread::scope(|s| {
             for (t, hist) in thread_hists.iter_mut().enumerate() {
@@ -566,77 +598,104 @@ pub fn kmermatcher_device(db: &SeqDb, kp: &KmerParams, threads: usize, device: &
                         let c = gc[id] as usize;
                         let base_idx = id * stride;
                         for j in 0..c {
-                            hist[kmer_bucket(gk[base_idx + j].kmer)] += 1;
+                            hist[super_bucket(gk[base_idx + j].kmer)] += 1;
                         }
                     }
                 });
             }
         });
-        let mut bucket_bounds = [0usize; NB + 1];
-        let mut thread_offs: Vec<[usize; NB]> = vec![[0usize; NB]; threads];
+        let mut sb_totals = [0usize; NS];
+        let mut thread_offs: Vec<[usize; NS]> = vec![[0usize; NS]; threads];
         let mut total = 0usize;
-        for b in 0..NB {
-            bucket_bounds[b] = total;
+        for sb in 0..NS {
+            let mut off = 0usize;
             for t in 0..threads {
-                thread_offs[t][b] = total;
-                total += thread_hists[t][b];
+                thread_offs[t][sb] = off;
+                off += thread_hists[t][sb];
             }
+            sb_totals[sb] = off;
+            total += off;
         }
-        bucket_bounds[NB] = total;
-        let mut a: Vec<KmerPos16> = Vec::with_capacity(total);
-        // SAFETY: every slot 0..total is written once by scatter below.
-        unsafe { a.set_len(total) };
-        {
-            let a_ptr = SendPtr(a.as_mut_ptr());
-            std::thread::scope(|s| {
-                for t in 0..threads {
-                    let lo = (t * per).min(n);
-                    let hi = ((t + 1) * per).min(n);
-                    let mut offs = thread_offs[t];
-                    let a_ptr = &a_ptr;
-                    let gk = &gpu_kmers;
-                    let gc = &gpu_cnt;
-                    s.spawn(move || {
-                        for id in lo..hi {
-                            let c = gc[id] as usize;
-                            let base_idx = id * stride;
-                            for j in 0..c {
-                                let e = gk[base_idx + j];
-                                let b = kmer_bucket(e.kmer);
-                                let dst_idx = offs[b];
-                                offs[b] = dst_idx + 1;
-                                unsafe { *a_ptr.0.add(dst_idx) = e };
-                            }
-                        }
-                    });
-                }
-            });
-        }
-        (t1, total, bucket_bounds, a)
-    } else {
-        // Phase 1: Parallel CPU extraction into per-thread buffers + 256-bucket MSD histograms.
-        let mut thread_bufs: Vec<Vec<KmerPos16>> = (0..threads)
-            .map(|_| Vec::with_capacity((n / threads + 64) * (kp.kmers_per_seq + 1)))
+        let mut super_bufs: Vec<Vec<KmerPos16>> = sb_totals
+            .iter()
+            .map(|&cnt| {
+                let mut v = Vec::with_capacity(cnt);
+                // SAFETY: every slot 0..cnt is written once by the scatter below.
+                unsafe { v.set_len(cnt) };
+                v
+            })
             .collect();
-        let mut thread_hists: Vec<[usize; NB]> = vec![[0usize; NB]; threads];
+        let sb_ptrs: [SendPtr<KmerPos16>; NS] = std::array::from_fn(|sb| SendPtr(super_bufs[sb].as_mut_ptr()));
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                let lo = (t * per).min(n);
+                let hi = ((t + 1) * per).min(n);
+                let mut offs = thread_offs[t];
+                let sb_ptrs = &sb_ptrs;
+                let gk = &gpu_kmers;
+                let gc = &gpu_cnt;
+                s.spawn(move || {
+                    for id in lo..hi {
+                        let c = gc[id] as usize;
+                        let base_idx = id * stride;
+                        for j in 0..c {
+                            let e = gk[base_idx + j];
+                            let sb = super_bucket(e.kmer);
+                            let dst_idx = offs[sb];
+                            offs[sb] = dst_idx + 1;
+                            // SAFETY: disjoint per-thread ranges within each super-bucket.
+                            unsafe { *sb_ptrs[sb].0.add(dst_idx) = e };
+                        }
+                    }
+                });
+            }
+        });
+        drop(gpu_kmers);
+        drop(gpu_cnt);
+        (t1, total, super_bufs)
+    } else {
+        // Phase 1: Extract directly into `NS` pre-sized super-buckets via tiny L2-resident
+        // per-thread staging buffers, avoiding the 2-copy `thread_bufs` + `a` peak.
+        let total_est: usize = (0..n)
+            .map(|id| {
+                let l = db.len[id] as usize;
+                if l < span {
+                    1
+                } else {
+                    let considered = ((kp.kmers_per_seq as i64 - 1) as f32 + kp.kmers_per_seq_scale * l as f32) as usize;
+                    1 + considered.min(l - span + 1)
+                }
+            })
+            .sum();
+        let super_bufs: Vec<Mutex<Vec<KmerPos16>>> = (0..NS)
+            .map(|sb| {
+                let cap = if reg_limit.is_some() {
+                    if sb + 1 < NS {
+                        let reg_est = total_est.saturating_sub(n);
+                        (reg_est / (NS - 1)) + (reg_est / ((NS - 1) * 8)).max(64)
+                    } else {
+                        n + (n / 8).max(64)
+                    }
+                } else {
+                    (total_est / NS) + (total_est / (NS * 8)).max(64)
+                };
+                Mutex::new(Vec::with_capacity(cap))
+            })
+            .collect();
 
         let next_seq = AtomicUsize::new(0);
         let chunk = 512usize;
         std::thread::scope(|s| {
-            let mut rem_bufs = thread_bufs.as_mut_slice();
-            let mut rem_hists = thread_hists.as_mut_slice();
             for _ in 0..threads {
-                let (buf, rest_b) = rem_bufs.split_first_mut().unwrap();
-                rem_bufs = rest_b;
-                let (hist, rest_h) = rem_hists.split_first_mut().unwrap();
-                rem_hists = rest_h;
                 let next_seq = &next_seq;
+                let super_bufs = &super_bufs;
                 let red = &red;
                 let lut27 = &lut27;
                 let pat = &pat;
                 let mul_top = &mul_top;
                 s.spawn(move || {
                     let mut scratch = ExtractScratch::new();
+                    let mut local: Vec<Vec<KmerPos16>> = (0..NS).map(|_| Vec::with_capacity(LOCAL_CAP)).collect();
                     loop {
                         let start = next_seq.fetch_add(chunk, Ordering::Relaxed);
                         if start >= n {
@@ -647,172 +706,276 @@ pub fn kmermatcher_device(db: &SeqDb, kp: &KmerParams, threads: usize, device: &
                             let raw = db.raw_seq(id);
                             let seq_len = raw.len() as u16;
                             sequence_kmers_fast(raw, red, lut27, pat, contiguous, base, mul_top, kp, &mut scratch, |kmer, pos| {
-                                hist[kmer_bucket(kmer)] += 1;
-                                buf.push(KmerPos16 { kmer, id: id as u32, seq_len, pos: pos as u16 });
+                                let sb = super_bucket(kmer);
+                                let lb = &mut local[sb];
+                                lb.push(KmerPos16 { kmer, id: id as u32, seq_len, pos: pos as u16 });
+                                if lb.len() == LOCAL_CAP {
+                                    super_bufs[sb].lock().unwrap().extend_from_slice(lb);
+                                    lb.clear();
+                                }
                             });
+                        }
+                    }
+                    for (sb, lb) in local.iter_mut().enumerate() {
+                        if !lb.is_empty() {
+                            super_bufs[sb].lock().unwrap().extend_from_slice(lb);
+                            lb.clear();
                         }
                     }
                 });
             }
         });
+        let super_bufs: Vec<Vec<KmerPos16>> = super_bufs.into_iter().map(|m| m.into_inner().unwrap()).collect();
+        let total: usize = super_bufs.iter().map(Vec::len).sum();
         let t1 = t0.elapsed().as_secs_f64();
+        (t1, total, super_bufs)
+    };
+    let t2 = t0.elapsed().as_secs_f64();
 
-        let mut bucket_bounds = [0usize; NB + 1];
-        let mut thread_offs: Vec<[usize; NB]> = vec![[0usize; NB]; threads];
-        let mut total = 0usize;
-        for b in 0..NB {
-            bucket_bounds[b] = total;
-            for t in 0..threads {
-                thread_offs[t][b] = total;
-                total += thread_hists[t][b];
-            }
+    // Phase 2: Consume super-buckets one at a time, dropping each `src` before sorting/grouping.
+    // Compacted edges overwrite processed `sub` slots in place (invariant: edges emitted <= kmers),
+    // eliminating the simultaneous `a` + `edge_bufs` peak and per-thread arena bloat.
+    let max_sb_len = super_bufs.iter().map(Vec::len).max().unwrap_or(0);
+    let mut sub: Vec<KmerPos16> = Vec::with_capacity(max_sb_len);
+    let mut edge_chunks: Vec<(Vec<Edge>, [usize; RB])> = Vec::with_capacity(NS);
+
+    for sb in 0..NS {
+        let src = std::mem::take(&mut super_bufs[sb]);
+        let slen = src.len();
+        if slen <= 1 {
+            continue;
         }
-        bucket_bounds[NB] = total;
+        let use_threads = if slen < 4096 { 1 } else { threads };
 
-        let mut a: Vec<KmerPos16> = Vec::with_capacity(total);
-        // SAFETY: every slot 0..total is written by exactly one thread in the scatter below.
-        unsafe { a.set_len(total) };
-        {
-            let a_ptr = SendPtr(a.as_mut_ptr());
+        let mut fine_bounds = [0usize; NF + 1];
+        // SAFETY: `sub` has capacity >= `max_sb_len >= slen`; every slot 0..slen is written below.
+        unsafe { sub.set_len(slen) };
+        if use_threads == 1 {
+            let mut counts = [0usize; NF];
+            for &e in &src {
+                counts[fine_bucket(e.kmer)] += 1;
+            }
+            let mut sum = 0usize;
+            for fb in 0..NF {
+                fine_bounds[fb] = sum;
+                sum += counts[fb];
+                counts[fb] = fine_bounds[fb];
+            }
+            fine_bounds[NF] = sum;
+            for &e in &src {
+                let fb = fine_bucket(e.kmer);
+                let idx = counts[fb];
+                counts[fb] = idx + 1;
+                sub[idx] = e;
+            }
+        } else {
+            let mut fine_hists: Vec<[usize; NF]> = vec![[0usize; NF]; use_threads];
+            let per = slen.div_ceil(use_threads);
             std::thread::scope(|s| {
-                for t in 0..threads {
-                    let src = &thread_bufs[t];
-                    let mut offs = thread_offs[t];
-                    let a_ptr = &a_ptr;
+                for (t, hist) in fine_hists.iter_mut().enumerate() {
+                    let lo = (t * per).min(slen);
+                    let hi = ((t + 1) * per).min(slen);
+                    let slice = &src[lo..hi];
                     s.spawn(move || {
-                        for &e in src {
-                            let b = kmer_bucket(e.kmer);
-                            let dst_idx = offs[b];
-                            offs[b] = dst_idx + 1;
-                            // SAFETY: disjoint ranges by prefix sum.
-                            unsafe { *a_ptr.0.add(dst_idx) = e };
+                        for &e in slice {
+                            hist[fine_bucket(e.kmer)] += 1;
+                        }
+                    });
+                }
+            });
+            let mut fine_offs: Vec<[usize; NF]> = vec![[0usize; NF]; use_threads];
+            let mut sum = 0usize;
+            for fb in 0..NF {
+                fine_bounds[fb] = sum;
+                for t in 0..use_threads {
+                    fine_offs[t][fb] = sum;
+                    sum += fine_hists[t][fb];
+                }
+            }
+            fine_bounds[NF] = sum;
+            let sub_ptr = SendPtr(sub.as_mut_ptr());
+            std::thread::scope(|s| {
+                for t in 0..use_threads {
+                    let lo = (t * per).min(slen);
+                    let hi = ((t + 1) * per).min(slen);
+                    let slice = &src[lo..hi];
+                    let mut offs = fine_offs[t];
+                    let sub_ptr = &sub_ptr;
+                    s.spawn(move || {
+                        for &e in slice {
+                            let fb = fine_bucket(e.kmer);
+                            let idx = offs[fb];
+                            offs[fb] = idx + 1;
+                            // SAFETY: disjoint per-thread ranges within each fine bucket.
+                            unsafe { *sub_ptr.0.add(idx) = e };
                         }
                     });
                 }
             });
         }
-        drop(thread_bufs);
-        (t1, total, bucket_bounds, a)
-    };
-    let t2 = t0.elapsed().as_secs_f64();
+        drop(src);
 
-    // Phase 2: Parallel per-bucket LSD radix sort + fused `assign_group` -> per-thread Edge buffers
-    // with 256-bucket `rep` histograms.
-    const RB: usize = 256;
-    let rep_shift: u32 = n.next_power_of_two().trailing_zeros().saturating_sub(8);
-    let rep_bucket = |rep: u32| -> usize { ((rep as usize) >> rep_shift).min(RB - 1) };
-
-    let mut edge_bufs: Vec<Vec<Edge>> = (0..threads).map(|_| Vec::with_capacity(total / (threads * 2) + 1024)).collect();
-    let mut edge_hists: Vec<[usize; RB]> = vec![[0usize; RB]; threads];
-    let next_b = AtomicUsize::new(0);
-    let a_ptr = SendPtr(a.as_mut_ptr());
-    std::thread::scope(|s| {
-        let mut rem_eb = edge_bufs.as_mut_slice();
-        let mut rem_eh = edge_hists.as_mut_slice();
-        for _ in 0..threads {
-            let (ebuf, rest_eb) = rem_eb.split_first_mut().unwrap();
-            rem_eb = rest_eb;
-            let (ehist, rest_eh) = rem_eh.split_first_mut().unwrap();
-            rem_eh = rest_eh;
-            let next_b = &next_b;
-            let a_ptr = &a_ptr;
-            let bounds = &bucket_bounds;
-            s.spawn(move || {
-                let mut tmp: Vec<KmerPos16> = Vec::new();
-                loop {
-                    let b = next_b.fetch_add(1, Ordering::Relaxed);
-                    if b >= NB {
-                        break;
-                    }
-                    let lo = bounds[b];
-                    let hi = bounds[b + 1];
-                    if hi <= lo + 1 {
-                        continue;
-                    }
-                    // SAFETY: disjoint bucket slices.
-                    let slice = unsafe { std::slice::from_raw_parts_mut(a_ptr.0.add(lo), hi - lo) };
-                    let sort_bits = if b < 255 { msd_shift } else { 64 };
-                    radix_sort_kmer16(slice, &mut tmp, sort_bits);
-
-                    // Fused assign_group on this bucket.
-                    let mut i = 0usize;
-                    let m = slice.len();
-                    while i < m {
-                        let k = slice[i].kmer;
-                        let mut j = i + 1;
-                        while j < m && slice[j].kmer == k {
-                            j += 1;
+        let sort_bits = if reg_limit.is_some() && sb + 1 < NS { reg_bits } else { 64 };
+        let mut fb_edge_counts = [0usize; NF];
+        let mut chunk_rb_hist = [0usize; RB];
+        let mut thread_rb_hists: Vec<[usize; RB]> = vec![[0usize; RB]; use_threads];
+        let next_fb = AtomicUsize::new(0);
+        let sub_ptr = SendPtr(sub.as_mut_ptr());
+        let cnt_ptr = SendPtr(fb_edge_counts.as_mut_ptr());
+        std::thread::scope(|s| {
+            for rhist in thread_rb_hists.iter_mut() {
+                let next_fb = &next_fb;
+                let sub_ptr = &sub_ptr;
+                let cnt_ptr = &cnt_ptr;
+                let bounds = &fine_bounds;
+                s.spawn(move || {
+                    let mut tmp: Vec<KmerPos16> = Vec::new();
+                    loop {
+                        let fb = next_fb.fetch_add(1, Ordering::Relaxed);
+                        if fb >= NF {
+                            break;
                         }
-                        if j - i > 1 {
-                            // Find representative: max seq_len, tie-break min id, tie-break min pos.
-                            let mut rep = slice[i];
-                            for &e in &slice[i + 1..j] {
-                                if e.seq_len > rep.seq_len
-                                    || (e.seq_len == rep.seq_len && (e.id < rep.id || (e.id == rep.id && e.pos < rep.pos)))
-                                {
-                                    rep = e;
+                        let lo = bounds[fb];
+                        let hi = bounds[fb + 1];
+                        if hi <= lo + 1 {
+                            continue;
+                        }
+                        // SAFETY: disjoint fine-bucket slices in `sub`.
+                        let slice = unsafe { std::slice::from_raw_parts_mut(sub_ptr.0.add(lo), hi - lo) };
+                        radix_sort_kmer16(slice, &mut tmp, sort_bits);
+
+                        let mut w = 0usize;
+                        let mut i = 0usize;
+                        let m = slice.len();
+                        while i < m {
+                            let k = slice[i].kmer;
+                            let mut j = i + 1;
+                            while j < m && slice[j].kmer == k {
+                                j += 1;
+                            }
+                            if j - i > 1 {
+                                let mut rep = slice[i];
+                                for &e in &slice[i + 1..j] {
+                                    if e.seq_len > rep.seq_len
+                                        || (e.seq_len == rep.seq_len && (e.id < rep.id || (e.id == rep.id && e.pos < rep.pos)))
+                                    {
+                                        rep = e;
+                                    }
+                                }
+                                let rep_id = rep.id;
+                                let rep_len = rep.seq_len as i32;
+                                let rep_pos = rep.pos as i32;
+                                let rb = rep_bucket(rep_id);
+                                for idx in i..j {
+                                    let e = slice[idx];
+                                    let tlen = e.seq_len as i32;
+                                    let diag = rep_pos - e.pos as i32;
+                                    let can_extend = diag < 0 || diag > (rep_len - tlen);
+                                    let covered = can_be_covered(kp.cov, kp.cov_mode, rep_len as f32, tlen as f32);
+                                    if (!kp.include_only_extendable && covered) || (can_extend && kp.include_only_extendable) {
+                                        rhist[rb] += 1;
+                                        debug_assert!(w <= idx);
+                                        slice[w] = pack_edge(rep_id, e.id, diag);
+                                        w += 1;
+                                    }
                                 }
                             }
-                            let rep_id = rep.id;
-                            let rep_len = rep.seq_len as i32;
-                            let rep_pos = rep.pos as i32;
-                            let rb = rep_bucket(rep_id);
-                            for &e in &slice[i..j] {
-                                let tlen = e.seq_len as i32;
-                                let diag = rep_pos - e.pos as i32;
-                                let can_extend = diag < 0 || diag > (rep_len - tlen);
-                                let covered = can_be_covered(kp.cov, kp.cov_mode, rep_len as f32, tlen as f32);
-                                if (!kp.include_only_extendable && covered) || (can_extend && kp.include_only_extendable) {
-                                    ehist[rb] += 1;
-                                    ebuf.push(Edge { rep: rep_id, id: e.id, diag });
-                                }
-                            }
+                            i = j;
                         }
-                        i = j;
+                        // SAFETY: disjoint index `fb`.
+                        unsafe { *cnt_ptr.0.add(fb) = w };
+                    }
+                });
+            }
+        });
+
+        let mut fb_dst = [0usize; NF];
+        let mut sb_edges = 0usize;
+        for fb in 0..NF {
+            fb_dst[fb] = sb_edges;
+            sb_edges += fb_edge_counts[fb];
+        }
+        if sb_edges > 0 {
+            for rhist in &thread_rb_hists {
+                for rb in 0..RB {
+                    chunk_rb_hist[rb] += rhist[rb];
+                }
+            }
+            let mut chunk: Vec<Edge> = Vec::with_capacity(sb_edges);
+            // SAFETY: every slot 0..sb_edges is written once by disjoint fine-bucket ranges below.
+            unsafe { chunk.set_len(sb_edges) };
+            if use_threads == 1 || sb_edges < 4096 {
+                for fb in 0..NF {
+                    let cnt = fb_edge_counts[fb];
+                    if cnt > 0 {
+                        let lo = fine_bounds[fb];
+                        let dst = fb_dst[fb];
+                        for j in 0..cnt {
+                            chunk[dst + j] = unpack_edge(sub[lo + j]);
+                        }
                     }
                 }
-            });
+            } else {
+                let sub_ref = &sub;
+                let c_ptr = SendPtr(chunk.as_mut_ptr());
+                let fbounds = &fine_bounds;
+                let fcnts = &fb_edge_counts;
+                let fdst = &fb_dst;
+                par_for(NF, use_threads, 1, |_, fb| {
+                    let cnt = fcnts[fb];
+                    if cnt == 0 {
+                        return;
+                    }
+                    let lo = fbounds[fb];
+                    let dst = fdst[fb];
+                    let cp = &c_ptr;
+                    for j in 0..cnt {
+                        // SAFETY: disjoint destination range [dst..dst+cnt].
+                        unsafe { *cp.0.add(dst + j) = unpack_edge(sub_ref[lo + j]) };
+                    }
+                });
+            }
+            edge_chunks.push((chunk, chunk_rb_hist));
         }
-    });
-    drop(a);
+    }
+    drop(super_bufs);
+    drop(sub);
     let t3 = t0.elapsed().as_secs_f64();
 
     // Phase 3: Parallel scatter of Edges into `RB` rep-range buckets (replaces global `sort2`!).
+    let n_chunks = edge_chunks.len();
     let mut rb_bounds = [0usize; RB + 1];
-    let mut e_offs: Vec<[usize; RB]> = vec![[0usize; RB]; threads];
+    let mut chunk_offs: Vec<[usize; RB]> = vec![[0usize; RB]; n_chunks];
     let mut total_edges = 0usize;
     for rb in 0..RB {
         rb_bounds[rb] = total_edges;
-        for t in 0..threads {
-            e_offs[t][rb] = total_edges;
-            total_edges += edge_hists[t][rb];
+        for ci in 0..n_chunks {
+            chunk_offs[ci][rb] = total_edges;
+            total_edges += edge_chunks[ci].1[rb];
         }
     }
     rb_bounds[RB] = total_edges;
 
     let mut edges: Vec<Edge> = Vec::with_capacity(total_edges);
-    // SAFETY: every slot 0..total_edges is written by exactly one thread below.
+    // SAFETY: every slot 0..total_edges is written by exactly one worker below.
     unsafe { edges.set_len(total_edges) };
-    {
+    if total_edges > 0 {
         let e_ptr = SendPtr(edges.as_mut_ptr());
-        std::thread::scope(|s| {
-            for t in 0..threads {
-                let src = &edge_bufs[t];
-                let mut offs = e_offs[t];
-                let e_ptr = &e_ptr;
-                s.spawn(move || {
-                    for &e in src {
-                        let rb = rep_bucket(e.rep);
-                        let idx = offs[rb];
-                        offs[rb] = idx + 1;
-                        // SAFETY: disjoint prefix-sum ranges.
-                        unsafe { *e_ptr.0.add(idx) = e };
-                    }
-                });
+        let ec_ref = &edge_chunks;
+        let co_ref = &chunk_offs;
+        par_for(n_chunks, threads, 1, |_, ci| {
+            let mut offs = co_ref[ci];
+            let e_ptr = &e_ptr;
+            for &e in &ec_ref[ci].0 {
+                let rb = rep_bucket(e.rep);
+                let idx = offs[rb];
+                offs[rb] = idx + 1;
+                // SAFETY: disjoint prefix-sum ranges.
+                unsafe { *e_ptr.0.add(idx) = e };
             }
         });
     }
-    drop(edge_bufs);
+    drop(edge_chunks);
     let t4 = t0.elapsed().as_secs_f64();
 
     // Phase 4a: Parallel per-rep-bucket counting sort + per-rep (id, diag) sort into one
@@ -881,7 +1044,17 @@ pub fn kmermatcher_device(db: &SeqDb, kp: &KmerParams, threads: usize, device: &
         let (s0, s1) = rr_ref[r];
         let s0 = s0 as usize;
         let s1 = s1 as usize;
-        let mut cur = Vec::with_capacity(1 + (s1 - s0).min(16));
+        let mut cap = 1usize;
+        if s1 > s0 {
+            let mut last = u32::MAX;
+            for &(target, _) in &sorted_ref[s0..s1] {
+                if target != r as u32 && target != last {
+                    cap += 1;
+                }
+                last = target;
+            }
+        }
+        let mut cur = Vec::with_capacity(cap);
         cur.push(PrefHit { target: r as u32, score: 0, diag: 0 });
         if s1 > s0 {
             let mut last_target = u32::MAX;
@@ -1045,6 +1218,87 @@ mod tests {
         translate_aa_simd(&all, &mut dst, &lut27, &red.aa2num);
         for (b, &d) in dst.iter().enumerate() {
             assert_eq!(d, red.aa2num[b], "mismatch at byte {b:#x} ({:?})", b as u8 as char);
+        }
+    }
+
+    #[test]
+    fn pack_edge_roundtrips_extremes() {
+        for (rep, id, diag) in [
+            (0u32, 0u32, 0i32),
+            (u32::MAX, 123456, -65535),
+            (42, u32::MAX, 65535),
+            (7, 9, i32::MIN),
+            (9, 7, i32::MAX),
+        ] {
+            let e = unpack_edge(pack_edge(rep, id, diag));
+            assert_eq!((e.rep, e.id, e.diag), (rep, id, diag));
+        }
+    }
+
+    #[test]
+    fn kmermatcher_matches_wide_reference_and_exact_capacities() {
+        let m = crate::matrix::SubMatrix::blosum62(2.0, 0.0);
+        let alph = b"ACDEFGHIKLMNPQRSTVWY";
+        let mut seed = 0x1234_5678u64;
+        let mut next_u64 = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+        let mut fasta = Vec::new();
+        let mut base_seqs: Vec<Vec<u8>> = Vec::new();
+        for g in 0..24usize {
+            let len = 45 + (g % 5) * 20;
+            let seq: Vec<u8> = (0..len).map(|_| alph[(next_u64() >> 32) as usize % alph.len()]).collect();
+            base_seqs.push(seq);
+        }
+        for i in 0..420usize {
+            let mut seq = base_seqs[i % base_seqs.len()].clone();
+            if i >= 24 && i % 3 != 0 {
+                let mut_pos = (next_u64() >> 32) as usize % seq.len();
+                seq[mut_pos] = alph[(next_u64() >> 32) as usize % alph.len()];
+            }
+            if i % 11 == 0 {
+                let trim = (next_u64() >> 32) as usize % 6;
+                seq.truncate(seq.len().saturating_sub(trim));
+            }
+            if i % 19 == 0 {
+                seq.insert(0, b'X');
+            }
+            fasta.extend_from_slice(format!(">seq_{i}\n").as_bytes());
+            fasta.extend_from_slice(&seq);
+            fasta.push(b'\n');
+        }
+        // Include a short sequence (< k) and a skewed identical-sequence block.
+        fasta.extend_from_slice(b">tiny\nACDE\n");
+        for i in 0..40usize {
+            fasta.extend_from_slice(format!(">dup_{i}\n").as_bytes());
+            fasta.extend_from_slice(&base_seqs[0]);
+            fasta.push(b'\n');
+        }
+        let db = SeqDb::parse_fasta(&fasta, &m).unwrap();
+        for &(kmer_size, alph_size, spaced, extendable) in &[
+            (10, 13, false, false),
+            (10, 13, true, false),
+            (10, 13, false, true),
+            (14, 21, false, false),
+        ] {
+            let kp = KmerParams {
+                kmer_size,
+                alph_size,
+                spaced,
+                kmers_per_seq: 20,
+                kmers_per_seq_scale: 0.0,
+                hash_shift: 67,
+                cov: 0.8,
+                cov_mode: 0,
+                include_only_extendable: extendable,
+            };
+            let ref_out = kmermatcher_wide(&db, &kp, 1);
+            for &threads in &[1usize, 4, 8] {
+                let got = kmermatcher(&db, &kp, threads);
+                assert_eq!(got, ref_out, "mismatch for k={kmer_size} a={alph_size} spaced={spaced} extendable={extendable} threads={threads}");
+                assert!(got.iter().all(|v| v.capacity() == v.len()), "over-allocated output vec");
+            }
         }
     }
 }

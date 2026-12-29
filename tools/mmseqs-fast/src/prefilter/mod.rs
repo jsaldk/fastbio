@@ -125,12 +125,26 @@ impl PrefilterIndex {
         let prof = crate::util::prof_enabled();
         let t0 = std::time::Instant::now();
         let threads = p.threads.max(1);
+        let n = t.n();
+        let total_residues = t.total_residues();
+        assert!(p.prefilter_mode == 0, "only the k-mer prefilter (--prefilter-mode 0) is implemented");
+        assert!(n > 0, "prefilter: empty target database");
+        assert!(n < u32::MAX as usize, "prefilter: too many target sequences");
         let kmer_mat = SubMatrix::vtml80(8.0, -0.2);
         let lr = tantan::likelihood_ratios(&kmer_mat, VTML80_OUT);
         let mopts = index::MaskOpts { tantan: p.mask, lower_case: p.mask_lower_case, min_prob: p.mask_prob, lr: &lr };
-        let (lookup, masked_residues) = index::build_lookup(t, &mopts, threads);
-        let t_mask = t0.elapsed().as_secs_f64();
-        Self::build_from_lookup(lookup, masked_residues, t.n(), t.total_residues(), p, o, kmer_mat, prof, t0, t_mask)
+        let k = if p.kmer_size == 0 { auto_kmer_size(total_residues) } else { p.kmer_size };
+        let (pat, span) = kmer::pattern(k, p.spaced_kmer);
+        let kmer_thr = kmer_threshold(p.sensitivity, k);
+        let mut diag = [0i8; ALPH];
+        for (a, d) in diag.iter_mut().enumerate() {
+            *d = kmer_mat.sub[a][a] as i8;
+        }
+        let local_thr = if p.exact_kmer_matching { 0 } else { kmer_thr };
+        let (lookup, masked_residues, table, t_mask) =
+            index::build_lookup_and_table(t, &mopts, k, &pat, span, local_thr, &diag, threads);
+        let t_tab = t0.elapsed().as_secs_f64();
+        Self::finish_build(lookup, masked_residues, table, n, k, span, pat, kmer_thr, p, o, kmer_mat, prof, t0, t_mask, t_tab)
     }
 
     /// Build a prefilter index reusing an already-masked `Lookup` (avoids redundant tantan passes
@@ -139,22 +153,6 @@ impl PrefilterIndex {
         let prof = crate::util::prof_enabled();
         let t0 = std::time::Instant::now();
         let kmer_mat = SubMatrix::vtml80(8.0, -0.2);
-        Self::build_from_lookup(lookup, 0, n, total_residues, p, o, kmer_mat, prof, t0, 0.0)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn build_from_lookup(
-        lookup: index::Lookup,
-        masked_residues: usize,
-        n: usize,
-        total_residues: usize,
-        p: &Params,
-        o: &PrefOpts,
-        kmer_mat: SubMatrix,
-        prof: bool,
-        t0: std::time::Instant,
-        t_mask: f64,
-    ) -> PrefilterIndex {
         assert!(p.prefilter_mode == 0, "only the k-mer prefilter (--prefilter-mode 0) is implemented");
         let threads = p.threads.max(1);
         assert!(n > 0, "prefilter: empty target database");
@@ -162,7 +160,6 @@ impl PrefilterIndex {
         let k = if p.kmer_size == 0 { auto_kmer_size(total_residues) } else { p.kmer_size };
         let (pat, span) = kmer::pattern(k, p.spaced_kmer);
         let kmer_thr = kmer_threshold(p.sensitivity, k);
-        let ungapped_mat = SubMatrix::blosum62(2.0, -0.2);
         let mut diag = [0i8; ALPH];
         for (a, d) in diag.iter_mut().enumerate() {
             *d = kmer_mat.sub[a][a] as i8;
@@ -170,11 +167,34 @@ impl PrefilterIndex {
         let local_thr = if p.exact_kmer_matching { 0 } else { kmer_thr };
         let table = index::build_table(&lookup, n, k, &pat, span, local_thr, &diag, threads);
         let t_tab = t0.elapsed().as_secs_f64();
+        Self::finish_build(lookup, 0, table, n, k, span, pat, kmer_thr, p, o, kmer_mat, prof, t0, 0.0, t_tab)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_build(
+        lookup: index::Lookup,
+        masked_residues: usize,
+        table: index::KmerTable,
+        n: usize,
+        k: usize,
+        span: usize,
+        pat: Vec<usize>,
+        kmer_thr: i32,
+        p: &Params,
+        o: &PrefOpts,
+        kmer_mat: SubMatrix,
+        prof: bool,
+        t0: std::time::Instant,
+        t_mask: f64,
+        t_tab: f64,
+    ) -> PrefilterIndex {
+        let threads = p.threads.max(1);
+        let ungapped_mat = SubMatrix::blosum62(2.0, -0.2);
         let (three, two) = kmer::cached_vtml80_ext(&kmer_mat, threads);
         let t_ext = t0.elapsed().as_secs_f64();
         if prof {
             eprintln!(
-                "  [prof pref_build] n={n} k={k} mask={:.3}s table={:.3}s (entries={}) ext={:.3}s total={:.3}s",
+                "  [prof pref_build] n={n} k={k} mask+p1={:.3}s p2={:.3}s (entries={}) ext={:.3}s total={:.3}s",
                 t_mask,
                 t_tab - t_mask,
                 table.entries.len(),
