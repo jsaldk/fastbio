@@ -137,6 +137,12 @@ fn candidate_so_paths() -> Vec<String> {
 
 impl CudaBackend {
     pub fn try_load(gpu_id: i32) -> Option<Self> {
+        if let Ok(vis) = std::env::var("CUDA_VISIBLE_DEVICES") {
+            let v = vis.trim();
+            if v.is_empty() || v == "-1" || v.eq_ignore_ascii_case("nodevfiles") {
+                return None;
+            }
+        }
         for cand in candidate_so_paths() {
             let c_path = match CString::new(cand.as_str()) {
                 Ok(c) => c,

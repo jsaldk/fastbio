@@ -303,10 +303,11 @@ pub fn run_pipeline(mut params: Params) -> Result<RunStats, String> {
         });
     }
 
-    // Stage 2: Progressive Alignment (GPU Wave-Batched / CPU SIMD + Lazy Tree-Op Gap Materialization)
+    // Stage 2: Progressive Alignment (GPU Wave-Batched / CPU Critical-Path + Wavefront + Lazy Gaps)
     let t_aln = Instant::now();
-    let (mut aln_width, leaf_col_maps, _root_prof) =
+    let (mut aln_width, leaf_col_maps, root_prof) =
         run_progressive_alignment(&unique_refs, &tree, &params, cuda.as_ref());
+    drop(root_prof);
     let time_alignment = t_aln.elapsed().as_secs_f64();
 
     // Stage 3: Iterative Refinement (only materialize GappedSeqs when refinement actually runs!)

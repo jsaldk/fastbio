@@ -4,7 +4,7 @@ use flate2::Compression;
 use memchr::memchr;
 use rayon::prelude::*;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::os::unix::io::AsRawFd;
 
 pub const MAPPING_TABLE: &[u8; 24] = b"ARNDCQEGHILKMFPSTWYVBZX*";
@@ -424,7 +424,7 @@ pub fn deduplicate_sorted(seqs: &[Sequence], keep_duplicates: bool) -> (Vec<usiz
     (unique_indices, sorted_to_unique)
 }
 
-/// Write aligned sequences directly in parallel into contiguous buffer(s), 60-char wrapped, optional gzip & column trimming.
+/// Write aligned sequences in bounded parallel streaming batches, 60-char wrapped, optional gzip & column trimming.
 #[allow(clippy::too_many_arguments)]
 pub fn write_fasta_from_col_maps(
     output_path: &str,
@@ -455,49 +455,89 @@ pub fn write_fasta_from_col_maps(
         counts.into_iter().map(|c| c >= min_sym).collect()
     });
 
-    // Format each sequence in parallel in original input order
-    let chunks: Vec<Vec<u8>> = (0..n_total)
-        .into_par_iter()
-        .map(|orig_i| {
-            let si = orig_to_sorted[orig_i];
-            let s = &sorted_seqs[si];
-            let u_idx = sorted_to_unique[si];
-            let cmap = &unique_col_maps[u_idx];
+    let mut sink = OutputSink::create(output_path, gzip, gzip_level)?;
+    if n_total == 0 {
+        return sink.finish();
+    }
 
-            let mut row = vec![b'-'; width];
-            let mut extra_cur = 0usize;
-            for (pos, &col) in cmap.iter().enumerate() {
-                row[col as usize] = s.decode_residue(pos, &mut extra_cur);
+    let out_width = accepted
+        .as_ref()
+        .map(|acc| acc.iter().filter(|&&b| b).count())
+        .unwrap_or(width);
+    let est_seq_bytes = out_width + out_width.div_ceil(60) + 64;
+    let batch_seqs = (16 * 1024 * 1024 / est_seq_bytes.max(1)).clamp(64, 4096);
+    let max_workers = rayon::current_num_threads().clamp(1, 32);
+
+    let mut batch_start = 0usize;
+    while batch_start < n_total {
+        let batch_end = (batch_start + batch_seqs).min(n_total);
+        let batch_len = batch_end - batch_start;
+        let n_chunks = max_workers.min(batch_len);
+        let chunk_sz = batch_len.div_ceil(n_chunks);
+
+        let buffers: Vec<Vec<u8>> = (0..n_chunks)
+            .into_par_iter()
+            .map(|c| {
+                let lo = batch_start + c * chunk_sz;
+                let hi = (lo + chunk_sz).min(batch_end);
+                if lo >= hi {
+                    return Vec::new();
+                }
+                let mut row = vec![b'-'; width];
+                let mut trimmed_row = Vec::with_capacity(if accepted.is_some() { out_width } else { 0 });
+                let mut out = Vec::with_capacity((hi - lo) * est_seq_bytes);
+
+                for orig_i in lo..hi {
+                    let si = orig_to_sorted[orig_i];
+                    let s = &sorted_seqs[si];
+                    let u_idx = sorted_to_unique[si];
+                    let cmap = &unique_col_maps[u_idx];
+
+                    let mut extra_cur = 0usize;
+                    for (pos, &col) in cmap.iter().enumerate() {
+                        row[col as usize] = s.decode_residue(pos, &mut extra_cur);
+                    }
+
+                    let final_row: &[u8] = if let Some(ref acc) = accepted {
+                        trimmed_row.clear();
+                        for (col_idx, &ch) in row.iter().enumerate() {
+                            if acc[col_idx] {
+                                trimmed_row.push(ch);
+                            }
+                        }
+                        &trimmed_row
+                    } else {
+                        &row
+                    };
+
+                    out.extend_from_slice(s.id.as_bytes());
+                    out.push(b'\n');
+                    for line in final_row.chunks(60) {
+                        out.extend_from_slice(line);
+                        out.push(b'\n');
+                    }
+
+                    // Reset only placed residues back to '-' (O(len) instead of O(width)).
+                    for &col in cmap {
+                        row[col as usize] = b'-';
+                    }
+                }
+                out
+            })
+            .collect();
+
+        for buf in &buffers {
+            if !buf.is_empty() {
+                sink.write_all(buf)?;
             }
+        }
+        batch_start = batch_end;
+    }
 
-            let trimmed_row: Vec<u8>;
-            let final_row: &[u8] = if let Some(ref acc) = accepted {
-                trimmed_row = row
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(c, &ch)| if acc[c] { Some(ch) } else { None })
-                    .collect();
-                &trimmed_row
-            } else {
-                &row
-            };
-
-            let n_lines = final_row.len().div_ceil(60);
-            let mut out = Vec::with_capacity(s.id.len() + 1 + final_row.len() + n_lines);
-            out.extend_from_slice(s.id.as_bytes());
-            out.push(b'\n');
-            for chunk in final_row.chunks(60) {
-                out.extend_from_slice(chunk);
-                out.push(b'\n');
-            }
-            out
-        })
-        .collect();
-
-    write_chunks(output_path, &chunks, gzip, gzip_level)
+    sink.finish()
 }
 
-/// Write materialized GappedSeqs (already in original order) to FASTA or gzip.
+/// Write materialized GappedSeqs (already in original order) to FASTA or gzip in streaming batches.
 pub fn write_fasta_gapped(
     output_path: &str,
     seqs: &[&GappedSeq],
@@ -505,8 +545,9 @@ pub fn write_fasta_gapped(
     gzip_level: u32,
     rare_col_threshold: Option<f32>,
 ) -> io::Result<()> {
+    let mut sink = OutputSink::create(output_path, gzip, gzip_level)?;
     if seqs.is_empty() {
-        return write_chunks(output_path, &[], gzip, gzip_level);
+        return sink.finish();
     }
     let width = seqs[0].gapped_size;
     let n_total = seqs.len();
@@ -524,65 +565,116 @@ pub fn write_fasta_gapped(
         counts.into_iter().map(|c| c >= min_sym).collect()
     });
 
-    let chunks: Vec<Vec<u8>> = seqs
-        .par_iter()
-        .map(|s| {
-            let mut row = Vec::with_capacity(width);
-            s.decode_to_bytes(&mut row);
-            let trimmed: Vec<u8>;
-            let final_row: &[u8] = if let Some(ref acc) = accepted {
-                trimmed = row
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(c, &ch)| if acc[c] { Some(ch) } else { None })
-                    .collect();
-                &trimmed
-            } else {
-                &row
-            };
-            let n_lines = final_row.len().div_ceil(60);
-            let mut out = Vec::with_capacity(s.id.len() + 1 + final_row.len() + n_lines);
-            out.extend_from_slice(s.id.as_bytes());
-            out.push(b'\n');
-            for chunk in final_row.chunks(60) {
-                out.extend_from_slice(chunk);
-                out.push(b'\n');
-            }
-            out
-        })
-        .collect();
+    let out_width = accepted
+        .as_ref()
+        .map(|acc| acc.iter().filter(|&&b| b).count())
+        .unwrap_or(width);
+    let est_seq_bytes = out_width + out_width.div_ceil(60) + 64;
+    let batch_seqs = (16 * 1024 * 1024 / est_seq_bytes.max(1)).clamp(64, 4096);
+    let max_workers = rayon::current_num_threads().clamp(1, 32);
 
-    write_chunks(output_path, &chunks, gzip, gzip_level)
+    let mut batch_start = 0usize;
+    while batch_start < n_total {
+        let batch_end = (batch_start + batch_seqs).min(n_total);
+        let batch_len = batch_end - batch_start;
+        let n_chunks = max_workers.min(batch_len);
+        let chunk_sz = batch_len.div_ceil(n_chunks);
+
+        let buffers: Vec<Vec<u8>> = (0..n_chunks)
+            .into_par_iter()
+            .map(|c| {
+                let lo = batch_start + c * chunk_sz;
+                let hi = (lo + chunk_sz).min(batch_end);
+                if lo >= hi {
+                    return Vec::new();
+                }
+                let mut row = Vec::with_capacity(width);
+                let mut trimmed = Vec::with_capacity(if accepted.is_some() { out_width } else { 0 });
+                let mut out = Vec::with_capacity((hi - lo) * est_seq_bytes);
+
+                for s in &seqs[lo..hi] {
+                    s.decode_to_bytes(&mut row);
+                    let final_row: &[u8] = if let Some(ref acc) = accepted {
+                        trimmed.clear();
+                        for (col_idx, &ch) in row.iter().enumerate() {
+                            if acc[col_idx] {
+                                trimmed.push(ch);
+                            }
+                        }
+                        &trimmed
+                    } else {
+                        &row
+                    };
+                    out.extend_from_slice(s.id.as_bytes());
+                    out.push(b'\n');
+                    for line in final_row.chunks(60) {
+                        out.extend_from_slice(line);
+                        out.push(b'\n');
+                    }
+                }
+                out
+            })
+            .collect();
+
+        for buf in &buffers {
+            if !buf.is_empty() {
+                sink.write_all(buf)?;
+            }
+        }
+        batch_start = batch_end;
+    }
+
+    sink.finish()
 }
 
-fn write_chunks(output_path: &str, chunks: &[Vec<u8>], gzip: bool, gzip_level: u32) -> io::Result<()> {
-    let total_bytes: usize = chunks.iter().map(|c| c.len()).sum();
-    let mut flat = Vec::with_capacity(total_bytes);
-    for c in chunks {
-        flat.extend_from_slice(c);
+enum OutputSink {
+    File(BufWriter<File>),
+    FileGz(GzEncoder<BufWriter<File>>),
+    Stdout(BufWriter<io::Stdout>),
+    StdoutGz(GzEncoder<BufWriter<io::Stdout>>),
+}
+
+impl OutputSink {
+    fn create(output_path: &str, gzip: bool, gzip_level: u32) -> io::Result<Self> {
+        const WRITE_BUF_CAP: usize = 4 * 1024 * 1024;
+        if output_path == "STDOUT" {
+            let bw = BufWriter::with_capacity(WRITE_BUF_CAP, io::stdout());
+            if gzip {
+                Ok(Self::StdoutGz(GzEncoder::new(bw, Compression::new(gzip_level.min(9)))))
+            } else {
+                Ok(Self::Stdout(bw))
+            }
+        } else {
+            let bw = BufWriter::with_capacity(WRITE_BUF_CAP, File::create(output_path)?);
+            if gzip {
+                Ok(Self::FileGz(GzEncoder::new(bw, Compression::new(gzip_level.min(9)))))
+            } else {
+                Ok(Self::File(bw))
+            }
+        }
     }
 
-    if output_path == "STDOUT" {
-        let stdout = io::stdout();
-        let mut lock = stdout.lock();
-        if gzip {
-            let mut enc = GzEncoder::new(lock, Compression::new(gzip_level.min(9)));
-            enc.write_all(&flat)?;
-            let _ = enc.finish()?;
-        } else {
-            lock.write_all(&flat)?;
-            lock.flush()?;
-        }
-    } else {
-        let file = File::create(output_path)?;
-        if gzip {
-            let mut enc = GzEncoder::new(file, Compression::new(gzip_level.min(9)));
-            enc.write_all(&flat)?;
-            let _ = enc.finish()?;
-        } else {
-            let mut f = file;
-            f.write_all(&flat)?;
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        match self {
+            Self::File(w) => w.write_all(buf),
+            Self::FileGz(w) => w.write_all(buf),
+            Self::Stdout(w) => w.write_all(buf),
+            Self::StdoutGz(w) => w.write_all(buf),
         }
     }
-    Ok(())
+
+    fn finish(self) -> io::Result<()> {
+        match self {
+            Self::File(mut w) => w.flush(),
+            Self::FileGz(w) => {
+                let mut bw = w.finish()?;
+                bw.flush()
+            }
+            Self::Stdout(mut w) => w.flush(),
+            Self::StdoutGz(w) => {
+                let mut bw = w.finish()?;
+                bw.flush()
+            }
+        }
+    }
 }

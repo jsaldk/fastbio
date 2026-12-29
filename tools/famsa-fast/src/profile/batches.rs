@@ -12,26 +12,30 @@ pub(super) struct CriticalBatches {
     width: usize,
 }
 
+/// Number of dependent merges above each internal node, independent of node IDs.
+/// Traverses iteratively for long, unbalanced single-linkage trees.
+pub(super) fn compute_node_depths(tree: &TreeStructure, leaves: usize) -> Vec<usize> {
+    let root = tree.len() - 1;
+    let mut depth = vec![usize::MAX; tree.len()];
+    depth[root] = 0;
+    let mut stack = vec![root];
+    while let Some(u) = stack.pop() {
+        for child in [tree[u].0 as usize, tree[u].1 as usize] {
+            if child >= leaves {
+                assert_eq!(depth[child], usize::MAX, "repeated internal guide node");
+                depth[child] = depth[u] + 1;
+                stack.push(child);
+            }
+        }
+    }
+    depth
+}
+
 impl CriticalBatches {
     pub(super) fn new(tree: &TreeStructure, leaves: usize, width: usize) -> Self {
         assert!(width > 0);
-        // Number of dependent merges above each node, independent of node IDs.
-        // Traverse iteratively for long, unbalanced single-linkage trees.
-        let root = tree.len() - 1;
-        let mut depth = vec![usize::MAX; tree.len()];
-        depth[root] = 0;
-        let mut stack = vec![root];
-        while let Some(u) = stack.pop() {
-            for child in [tree[u].0 as usize, tree[u].1 as usize] {
-                if child >= leaves {
-                    assert_eq!(depth[child], usize::MAX, "repeated internal guide node");
-                    depth[child] = depth[u] + 1;
-                    stack.push(child);
-                }
-            }
-        }
         Self {
-            depth,
+            depth: compute_node_depths(tree, leaves),
             pending: BinaryHeap::new(),
             width,
         }

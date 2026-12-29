@@ -450,25 +450,26 @@ pub fn calculate_total_score(
             scratch.gap_ranges[r2 + i] = g1 + g2;
         }
     }
-    // gap_ranges[3..=width]
+    // gap_ranges[3..=width]: disjoint slice split enables LLVM AVX2 auto-vectorization.
     for len in 3..=width {
         let r_dst = row_offsets[len];
         let r_m1 = row_offsets[len - 1];
         let r_m2 = row_offsets[len - 2];
         let active = scratch.gap_len_active[len];
         let limit = width - len + 1;
+        let (prev, rest) = scratch.gap_ranges.split_at_mut(r_dst);
+        let dst = &mut rest[1..=limit];
+        let m1_a = &prev[r_m1 + 1..r_m1 + 1 + limit];
+        let m1_b = &prev[r_m1 + 2..r_m1 + 2 + limit];
+        let m2_b = &prev[r_m2 + 2..r_m2 + 2 + limit];
         if active {
-            for i in 1..=limit {
-                scratch.gap_ranges[r_dst + i] = scratch.gap_ranges[r_m1 + i]
-                    + scratch.gap_ranges[r_m1 + i + 1]
-                    - scratch.gap_ranges[r_m2 + i + 1]
-                    + scratch.gap_matrix[r_dst + i];
+            let mat = &scratch.gap_matrix[r_dst + 1..r_dst + 1 + limit];
+            for i in 0..limit {
+                dst[i] = m1_a[i] + m1_b[i] - m2_b[i] + mat[i];
             }
         } else {
-            for i in 1..=limit {
-                scratch.gap_ranges[r_dst + i] = scratch.gap_ranges[r_m1 + i]
-                    + scratch.gap_ranges[r_m1 + i + 1]
-                    - scratch.gap_ranges[r_m2 + i + 1];
+            for i in 0..limit {
+                dst[i] = m1_a[i] + m1_b[i] - m2_b[i];
             }
         }
     }
