@@ -339,35 +339,50 @@ pub fn full_pairwise_align(aln: &AlignmentData, params: &UserParams) -> Result<S
     }
 
     let lanes = if fits_i16 { simd_lanes() } else { 1 };
-    let mut batches: Vec<(usize, Vec<usize>)> = Vec::new();
-    for si in 0..num_seqs {
-        if si + 1 >= num_seqs {
-            continue;
-        }
-        let mut targets: Vec<usize> = (si + 1..num_seqs).collect();
-        if lanes > 1 && targets.len() > lanes {
-            targets.sort_unstable_by_key(|&sj| seq_n[sj]);
-        }
-        for chunk in targets.chunks(lanes) {
-            batches.push((si, chunk.to_vec()));
-        }
+    let mut sorted_by_len: Vec<usize> = (0..num_seqs).collect();
+    if lanes > 1 {
+        sorted_by_len.sort_unstable_by_key(|&sj| (seq_n[sj], sj));
     }
 
-    let n_batches = batches.len();
-    let num_threads = params.threads.max(1).min(n_batches.max(1));
-    let next_batch = AtomicUsize::new(0);
+    // Order rows by descending LPT work (seq_n[si] * remaining targets) in O(N) memory.
+    let mut row_order: Vec<usize> = (0..num_seqs.saturating_sub(1)).collect();
+    row_order.sort_unstable_by(|&a, &b| {
+        let wa = (seq_n[a] as u64) * ((num_seqs - 1 - a) as u64);
+        let wb = (seq_n[b] as u64) * ((num_seqs - 1 - b) as u64);
+        wb.cmp(&wa).then_with(|| a.cmp(&b))
+    });
 
-    let per_thread_results: Vec<Vec<(usize, usize, f64)>> = std::thread::scope(|scope| {
+    let mut batch_prefix: Vec<usize> = Vec::with_capacity(row_order.len() + 1);
+    batch_prefix.push(0);
+    let mut total_batches = 0usize;
+    for &si in &row_order {
+        let rem = num_seqs - 1 - si;
+        total_batches += rem.div_ceil(lanes);
+        batch_prefix.push(total_batches);
+    }
+
+    let num_threads = params.threads.max(1).min(total_batches.max(1));
+    let batch_stride = if total_batches < 512 {
+        1
+    } else {
+        (total_batches / (num_threads * 64)).clamp(1, 16)
+    };
+    let next_batch = AtomicUsize::new(0);
+    let writer = dist_mat.writer();
+
+    std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(num_threads);
         for _ in 0..num_threads {
-            let batches_ref = &batches;
+            let sorted_ref = &sorted_by_len;
+            let row_order_ref = &row_order;
+            let prefix_ref = &batch_prefix;
             let next_ref = &next_batch;
             let seq_n_ref = &seq_n;
             let seq_real_ref = &seq_real_len;
             let mat_i32_ref = &mat_i32;
             let mat_i16_ref = &mat_i16;
+            let writer_ref = &writer;
             handles.push(scope.spawn(move || {
-                let mut local_out: Vec<(usize, usize, f64)> = Vec::new();
                 let mut hh_buf: Vec<i32> = Vec::new();
                 let mut dd_buf: Vec<i32> = Vec::new();
                 let mut rr_buf: Vec<i32> = Vec::new();
@@ -398,39 +413,64 @@ pub fn full_pairwise_align(aln: &AlignmentData, params: &UserParams) -> Result<S
                 let mut queue: Vec<DiffSubprob> = Vec::with_capacity(256);
                 let mut next_queue: Vec<DiffSubprob> = Vec::with_capacity(256);
 
+                let mut cached_row: Option<usize> = None;
+                let mut cached_targets: Vec<usize> = Vec::with_capacity(num_seqs);
+
                 loop {
-                    let b_idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                    if b_idx >= batches_ref.len() {
+                    let b_start = next_ref.fetch_add(batch_stride, Ordering::Relaxed);
+                    if b_start >= total_batches {
                         break;
                     }
-                    let (si, ref targets) = batches_ref[b_idx];
-                    let n = seq_n_ref[si];
-                    let len1 = seq_real_ref[si];
-                    let seq1 = &aln.seqs[si].encoded;
+                    let b_end = (b_start + batch_stride).min(total_batches);
 
-                    if n == 0 {
+                    for b_idx in b_start..b_end {
+                        let r = prefix_ref.partition_point(|&p| p <= b_idx) - 1;
+                        let si = row_order_ref[r];
+                        let local_b = b_idx - prefix_ref[r];
+                        if cached_row != Some(si) {
+                            cached_targets.clear();
+                            for &sj in sorted_ref {
+                                if sj > si {
+                                    cached_targets.push(sj);
+                                }
+                            }
+                            cached_row = Some(si);
+                        }
+                        let t_start = local_b * lanes;
+                        let t_end = (t_start + lanes).min(cached_targets.len());
+                        let targets = &cached_targets[t_start..t_end];
+
+                        let n = seq_n_ref[si];
+                        let len1 = seq_real_ref[si];
+                        let seq1 = &aln.seqs[si].encoded;
+
+                        if n == 0 {
+                            for &sj in targets {
+                                unsafe {
+                                    writer_ref.set_disjoint(si + 1, sj + 1, 1.0);
+                                }
+                            }
+                            continue;
+                        }
+
+                        let mut active: [usize; 16] = [0; 16];
+                        let mut n_active = 0usize;
+                        let mut max_m = 0usize;
                         for &sj in targets {
-                            local_out.push((si + 1, sj + 1, 1.0));
+                            let m = seq_n_ref[sj];
+                            if m == 0 {
+                                unsafe {
+                                    writer_ref.set_disjoint(si + 1, sj + 1, 1.0);
+                                }
+                            } else {
+                                active[n_active] = sj;
+                                n_active += 1;
+                                max_m = max_m.max(m);
+                            }
                         }
-                        continue;
-                    }
-
-                    let mut active: [usize; 16] = [0; 16];
-                    let mut n_active = 0usize;
-                    let mut max_m = 0usize;
-                    for &sj in targets {
-                        let m = seq_n_ref[sj];
-                        if m == 0 {
-                            local_out.push((si + 1, sj + 1, 1.0));
-                        } else {
-                            active[n_active] = sj;
-                            n_active += 1;
-                            max_m = max_m.max(m);
+                        if n_active == 0 {
+                            continue;
                         }
-                    }
-                    if n_active == 0 {
-                        continue;
-                    }
 
                     if fits_i16 && lanes > 1 {
                         // --- PASS 1: 8-way AVX2 / 16-way AVX-512 Forward Smith-Waterman ---
@@ -490,11 +530,13 @@ pub fn full_pairwise_align(aln: &AlignmentData, params: &UserParams) -> Result<S
                         }
                         if max_se1 == 0 || max_se2 == 0 {
                             for &sj in active.iter().take(n_active) {
-                                local_out.push((
-                                    si + 1,
-                                    sj + 1,
-                                    count_to_dist(0, len1, seq_real_ref[sj]),
-                                ));
+                                unsafe {
+                                    writer_ref.set_disjoint(
+                                        si + 1,
+                                        sj + 1,
+                                        count_to_dist(0, len1, seq_real_ref[sj]),
+                                    );
+                                }
                             }
                             continue;
                         }
@@ -780,11 +822,13 @@ pub fn full_pairwise_align(aln: &AlignmentData, params: &UserParams) -> Result<S
 
                         for k in 0..n_active {
                             let sj = active[k];
-                            local_out.push((
-                                si + 1,
-                                sj + 1,
-                                count_to_dist(counts[k], len1, seq_real_ref[sj]),
-                            ));
+                            unsafe {
+                                writer_ref.set_disjoint(
+                                    si + 1,
+                                    sj + 1,
+                                    count_to_dist(counts[k], len1, seq_real_ref[sj]),
+                                );
+                            }
                         }
                     } else {
                         for &sj in active.iter().take(n_active) {
@@ -838,25 +882,23 @@ pub fn full_pairwise_align(aln: &AlignmentData, params: &UserParams) -> Result<S
                                     0
                                 }
                             };
-                            local_out.push((
-                                si + 1,
-                                sj + 1,
-                                count_to_dist(count, len1, seq_real_ref[sj]),
-                            ));
+                            unsafe {
+                                writer_ref.set_disjoint(
+                                    si + 1,
+                                    sj + 1,
+                                    count_to_dist(count, len1, seq_real_ref[sj]),
+                                );
+                            }
                         }
                     }
+                    }
                 }
-                local_out
             }));
         }
-        handles.into_iter().map(|h| h.join().expect("worker panicked")).collect()
-    });
-
-    for chunk in per_thread_results {
-        for (i, j, d) in chunk {
-            dist_mat.set(i, j, d);
+        for h in handles {
+            h.join().expect("worker panicked");
         }
-    }
+    });
 
     Ok(dist_mat)
 }

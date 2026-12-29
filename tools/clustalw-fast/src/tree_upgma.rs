@@ -3,6 +3,7 @@ use std::fmt::Write as FmtWrite;
 use crate::dist_matrix::SymMatrix;
 use crate::io::AlignmentData;
 use crate::params::INT_SCALE_FACTOR;
+use crate::tree_nj::{AlignmentSteps, StepChild, TreeStep};
 
 const BLANKDIST: f64 = -1.0;
 const COMPARE_REL_EPSILON: f64 = 1e-14;
@@ -15,7 +16,7 @@ struct UpgmaNode {
     seq_num: i32,
     height: f64,
     order: i32,
-    all_elements: Vec<usize>,
+    step_ref: StepChild,
     row_offset: usize,
     num_dists: usize,
     min_dist: f64,
@@ -50,7 +51,7 @@ impl UpgmaNode {
 pub struct UpgmaResult {
     pub newick: String,
     pub seq_weights: Vec<i32>,
-    pub steps: Vec<Vec<i32>>,
+    pub steps: AlignmentSteps,
 }
 
 fn fmt_cpp_double(v: f64) -> String {
@@ -133,16 +134,19 @@ pub fn run_upgma(
     distance_tree: bool,
 ) -> UpgmaResult {
     let n = aln.num_seqs();
-    let mut steps: Vec<Vec<i32>> = Vec::new();
+    let mut steps = AlignmentSteps {
+        steps: Vec::with_capacity(n.saturating_sub(1)),
+        multi_leaves: Vec::new(),
+    };
 
     if n == 2 {
         let d = (dist_mat.get(1, 2) / 2.0) as f32;
         let ds = fmt_cpp_double(d as f64);
         let newick = format!("({}:{},{}:{});\n", aln.seqs[0].name, ds, aln.seqs[1].name, ds);
-        let mut step = vec![0i32; 3];
-        step[1] = 1;
-        step[2] = 2;
-        steps.push(step);
+        steps.steps.push(TreeStep {
+            left: StepChild::Leaf(1),
+            right: StepChild::Leaf(2),
+        });
         let w = INT_SCALE_FACTOR / 2;
         return UpgmaResult {
             newick,
@@ -163,7 +167,7 @@ pub fn run_upgma(
         seq_num: 1,
         height: 0.0,
         order: 0,
-        all_elements: vec![1],
+        step_ref: StepChild::Leaf(1),
         row_offset: 0,
         num_dists: 0,
         min_dist: f64::MAX,
@@ -179,7 +183,7 @@ pub fn run_upgma(
             seq_num: (idx + 1) as i32,
             height: 0.0,
             order: 0,
-            all_elements: vec![idx + 1],
+            step_ref: StepChild::Leaf(idx + 1),
             row_offset: offset,
             num_dists: idx,
             min_dist: f64::MAX,
@@ -299,19 +303,14 @@ pub fn run_upgma(
             cur_opt = next_active[cur];
         }
 
-        // Step 4: record alignment step
-        let mut group = vec![0i32; n + 1];
-        for &e in &nodes[idx1].as_ref().unwrap().all_elements {
-            if e <= n {
-                group[e] = 1;
-            }
-        }
-        for &e in &nodes[idx2].as_ref().unwrap().all_elements {
-            if e <= n {
-                group[e] = 2;
-            }
-        }
-        steps.push(group);
+        // Step 4: record compact binary alignment step
+        let step_idx = steps.steps.len();
+        let left_ref = nodes[idx1].as_ref().unwrap().step_ref;
+        let right_ref = nodes[idx2].as_ref().unwrap().step_ref;
+        steps.steps.push(TreeStep {
+            left: left_ref,
+            right: right_ref,
+        });
 
         // Step 5: merge idx2 into idx1
         let height = min_distance / 2.0;
@@ -321,9 +320,6 @@ pub fn run_upgma(
         next_active[idx2] = None;
 
         let mut left_node = nodes[idx1].take().unwrap();
-        let mut merged_elems = left_node.all_elements.clone();
-        merged_elems.extend_from_slice(&right_node.all_elements);
-        right_node.all_elements.clear();
 
         let new_size = left_node.size + right_node.size;
         let saved_row_off = left_node.row_offset;
@@ -341,7 +337,7 @@ pub fn run_upgma(
             seq_num: -1,
             height,
             order: 0,
-            all_elements: merged_elems,
+            step_ref: StepChild::Node(step_idx),
             row_offset: saved_row_off,
             num_dists: saved_num_dists,
             min_dist: saved_min_dist,

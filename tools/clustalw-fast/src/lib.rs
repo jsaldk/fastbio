@@ -50,7 +50,7 @@ pub fn run(mut params: UserParams) -> Result<(), String> {
                         .to_string(),
                 );
             }
-            let dist_mat = if params.quick_pair_align {
+            let mut dist_mat = if params.quick_pair_align {
                 fast_pairwise_align(&aln, &params)
             } else {
                 full_pairwise_align(&aln, &params)?
@@ -62,9 +62,8 @@ pub fn run(mut params: UserParams) -> Result<(), String> {
             };
             let newick = match params.cluster_alg {
                 ClusterAlg::Nj => {
-                    let mut dm_work = dist_mat.clone();
-                    let mut tree = generate_nj_tree(&mut dm_work, 1, nseqs);
-                    format_phylip_tree_nj(&mut tree, &aln, &dist_mat, 1, nseqs, None, &[], true)
+                    let tree = generate_nj_tree(&mut dist_mat, 1, nseqs);
+                    format_phylip_tree_nj(&tree, &aln, &dist_mat, 1, nseqs, None, &[], true)
                 }
                 ClusterAlg::Upgma => {
                     run_upgma(&dist_mat, &aln, params.no_weights, params.distance_tree).newick
@@ -116,10 +115,9 @@ pub fn run(mut params: UserParams) -> Result<(), String> {
 
             let (mut seq_weights, steps) = match params.cluster_alg {
                 ClusterAlg::Nj => {
-                    let mut dm_work = dist_mat.clone();
-                    let mut tree = generate_nj_tree(&mut dm_work, 1, nseqs);
+                    let tree = generate_nj_tree(&mut dist_mat, 1, nseqs);
                     let newick = format_phylip_tree_nj(
-                        &mut tree,
+                        &tree,
                         &aln,
                         &dist_mat,
                         1,

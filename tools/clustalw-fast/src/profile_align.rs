@@ -10,6 +10,7 @@ use crate::params::{
     NUMRES,
 };
 use crate::simd::prf_score_matrix_i16;
+use crate::tree_nj::{AlignmentSteps, StepChild};
 
 const PASCARELLA_RES: &[u8] = b"ACDEFGHKILMNPQRSTVYW";
 const PASCARELLA_PROB: [i32; 20] = [
@@ -1257,6 +1258,23 @@ fn align_two_profiles_with_scratch(
     }
 }
 
+fn merge_sorted_ids(a: &[usize], b: &[usize]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        if a[i] <= b[j] {
+            out.push(a[i]);
+            i += 1;
+        } else {
+            out.push(b[j]);
+            j += 1;
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    out
+}
+
 /// Exact ClustalW 2.1 progressive multiple sequence alignment (MSA::multiSeqAlign),
 /// executing independent guide-tree subtrees in parallel when `threads > 1` for
 /// 100% bit-identical output with multi-core speedup.
@@ -1264,7 +1282,7 @@ pub fn multi_seq_align(
     aln: &mut AlignmentData,
     dist_mat: &SymMatrix,
     seq_weight: &mut [i32],
-    steps: &[Vec<i32>],
+    steps: &AlignmentSteps,
     params: &UserParams,
 ) -> Result<(), String> {
     let nseqs = aln.num_seqs();
@@ -1285,68 +1303,135 @@ pub fn multi_seq_align(
         maxid[i] = best;
     }
 
-    // Pass 1: determine exact active sets, aligned flags, and deterministic newOutputIndex
+    // Pass 1: determine exact active DAG, aligned flags, and deterministic newOutputIndex
+    // in O(N) time and O(N) memory using compact tree steps.
     let mut new_output_index = vec![0usize; nseqs];
     let mut aligned = vec![false; nseqs + 1];
     let mut ix = 0usize;
 
+    #[derive(Clone, Copy)]
+    enum ActiveChild {
+        Leaf(usize),
+        Step(usize),
+        Multi(usize),
+    }
+
     struct ActiveStep {
-        group1: Vec<usize>, // 1-indexed seq IDs
-        group2: Vec<usize>,
-        deps: Vec<usize>, // indices into active_steps
+        left: ActiveChild,
+        right: ActiveChild,
+        deps: [Option<usize>; 2],
+        has_parent: bool,
     }
 
-    let mut active_steps: Vec<ActiveStep> = Vec::new();
-    let mut last_owner: Vec<Option<usize>> = vec![None; nseqs + 1];
+    let mut active_steps: Vec<ActiveStep> = Vec::with_capacity(steps.steps.len());
+    let mut step_node: Vec<Option<ActiveChild>> = vec![None; steps.steps.len()];
+    let mut direct_leaves: Vec<usize> = Vec::with_capacity(4);
 
-    for step in steps {
-        let mut entries = 0usize;
-        for i in 1..=nseqs {
-            if step[i] != 0 && maxid[i] > params.divergence_cutoff {
-                entries += 1;
-                if !aligned[i] {
-                    if params.output_order == OutputOrder::Input {
-                        ix += 1;
-                        new_output_index[i - 1] = i;
+    for (k, step) in steps.steps.iter().enumerate() {
+        // Only direct leaf children can be newly marked aligned at step k (Node children
+        // were already processed at earlier post-order indices < k). Collect and sort them
+        // in ascending ID order to match ClustalW's `for i in 1..=nseqs` loop exactly.
+        direct_leaves.clear();
+        for child in [step.left, step.right] {
+            match child {
+                StepChild::Leaf(id) => direct_leaves.push(id),
+                StepChild::Multi(mi) => direct_leaves.extend_from_slice(&steps.multi_leaves[mi]),
+                StepChild::Empty | StepChild::Node(_) => {}
+            }
+        }
+        if direct_leaves.len() > 1 {
+            direct_leaves.sort_unstable();
+        }
+        for &id in &direct_leaves {
+            if maxid[id] > params.divergence_cutoff && !aligned[id] {
+                if params.output_order == OutputOrder::Input {
+                    ix += 1;
+                    new_output_index[id - 1] = id;
+                } else {
+                    new_output_index[ix] = id;
+                    ix += 1;
+                }
+                aligned[id] = true;
+            }
+        }
+
+        let resolve = |child: StepChild,
+                       step_node: &[Option<ActiveChild>],
+                       aligned: &[bool]|
+         -> Option<ActiveChild> {
+            match child {
+                StepChild::Empty => None,
+                StepChild::Leaf(id) => {
+                    if aligned[id] {
+                        Some(ActiveChild::Leaf(id))
                     } else {
-                        new_output_index[ix] = i;
-                        ix += 1;
+                        None
                     }
-                    aligned[i] = true;
                 }
-            }
-        }
-        if entries > 0 {
-            let mut g1 = Vec::new();
-            let mut g2 = Vec::new();
-            for i in 1..=nseqs {
-                if aligned[i] {
-                    if step[i] == 1 {
-                        g1.push(i);
-                    } else if step[i] == 2 {
-                        g2.push(i);
+                StepChild::Node(c) => step_node[c],
+                StepChild::Multi(mi) => {
+                    if steps.multi_leaves[mi].iter().any(|&id| aligned[id]) {
+                        Some(ActiveChild::Multi(mi))
+                    } else {
+                        None
                     }
                 }
             }
-            if !g1.is_empty() && !g2.is_empty() {
-                let mut deps = Vec::new();
-                let step_idx = active_steps.len();
-                for &s in g1.iter().chain(g2.iter()) {
-                    if let Some(prev) = last_owner[s] {
-                        if !deps.contains(&prev) {
-                            deps.push(prev);
-                        }
-                    }
-                    last_owner[s] = Some(step_idx);
+        };
+
+        let left_node = resolve(step.left, &step_node, &aligned);
+        let right_node = resolve(step.right, &step_node, &aligned);
+
+        match (left_node, right_node) {
+            (Some(l), Some(r)) => {
+                let mut deps = [None; 2];
+                let mut n_deps = 0usize;
+                if let ActiveChild::Step(s) = l {
+                    deps[n_deps] = Some(s);
+                    n_deps += 1;
+                    active_steps[s].has_parent = true;
                 }
+                if let ActiveChild::Step(s) = r {
+                    if n_deps == 0 || deps[0] != Some(s) {
+                        deps[n_deps] = Some(s);
+                    }
+                    active_steps[s].has_parent = true;
+                }
+                let idx = active_steps.len();
                 active_steps.push(ActiveStep {
-                    group1: g1,
-                    group2: g2,
+                    left: l,
+                    right: r,
                     deps,
+                    has_parent: false,
                 });
+                step_node[k] = Some(ActiveChild::Step(idx));
+            }
+            (Some(only), None) | (None, Some(only)) => {
+                step_node[k] = Some(only);
+            }
+            (None, None) => {
+                step_node[k] = None;
             }
         }
     }
+
+    // Active frontier leaf lists: each completed step's sorted leaf list is consumed once
+    // by its parent and dropped immediately, bounding total frontier memory to <= N usizes.
+    let mut frontier: Vec<Option<Vec<usize>>> = vec![None; active_steps.len()];
+    let take_group = |child: ActiveChild,
+                      frontier: &mut [Option<Vec<usize>>],
+                      aligned: &[bool]|
+     -> Vec<usize> {
+        match child {
+            ActiveChild::Leaf(id) => vec![id],
+            ActiveChild::Step(s) => frontier[s].take().expect("frontier child already consumed"),
+            ActiveChild::Multi(mi) => steps.multi_leaves[mi]
+                .iter()
+                .copied()
+                .filter(|&id| aligned[id])
+                .collect(),
+        }
+    };
 
     // Execute Pass 1 DAG!
     // When threads == 1 or iteration == TREE, run sequentially; otherwise run independent
@@ -1358,14 +1443,14 @@ pub fn multi_seq_align(
     let mut seq_scratch = ProfileScratch::new();
 
     if !run_parallel {
-        for st in &active_steps {
-            let s1: Vec<(usize, Vec<u8>, i32)> = st
-                .group1
+        for (idx, st) in active_steps.iter().enumerate() {
+            let g1 = take_group(st.left, &mut frontier, &aligned);
+            let g2 = take_group(st.right, &mut frontier, &aligned);
+            let s1: Vec<(usize, Vec<u8>, i32)> = g1
                 .iter()
                 .map(|&id| (id, aln.seqs[id - 1].encoded.clone(), seq_weight[id - 1]))
                 .collect();
-            let s2: Vec<(usize, Vec<u8>, i32)> = st
-                .group2
+            let s2: Vec<(usize, Vec<u8>, i32)> = g2
                 .iter()
                 .map(|&id| (id, aln.seqs[id - 1].encoded.clone(), seq_weight[id - 1]))
                 .collect();
@@ -1377,6 +1462,9 @@ pub fn multi_seq_align(
             for (id, enc) in out1.into_iter().chain(out2.into_iter()) {
                 aln.seqs[id - 1].encoded = enc;
             }
+            if st.has_parent {
+                frontier[idx] = Some(merge_sorted_ids(&g1, &g2));
+            }
         }
     } else {
         // Compute topological depth (wave) for each step
@@ -1384,7 +1472,13 @@ pub fn multi_seq_align(
         let mut depth = vec![0usize; m];
         let mut max_depth = 0usize;
         for (idx, st) in active_steps.iter().enumerate() {
-            let d = st.deps.iter().map(|&p| depth[p] + 1).max().unwrap_or(0);
+            let d = st
+                .deps
+                .iter()
+                .flatten()
+                .map(|&p| depth[p] + 1)
+                .max()
+                .unwrap_or(0);
             depth[idx] = d;
             max_depth = max_depth.max(d);
         }
@@ -1396,14 +1490,15 @@ pub fn multi_seq_align(
         // Execute each wave in parallel! Every step in a wave operates on strictly disjoint sequences.
         for wave in waves {
             if wave.len() == 1 {
-                let st = &active_steps[wave[0]];
-                let s1: Vec<(usize, Vec<u8>, i32)> = st
-                    .group1
+                let idx = wave[0];
+                let st = &active_steps[idx];
+                let g1 = take_group(st.left, &mut frontier, &aligned);
+                let g2 = take_group(st.right, &mut frontier, &aligned);
+                let s1: Vec<(usize, Vec<u8>, i32)> = g1
                     .iter()
                     .map(|&id| (id, aln.seqs[id - 1].encoded.clone(), seq_weight[id - 1]))
                     .collect();
-                let s2: Vec<(usize, Vec<u8>, i32)> = st
-                    .group2
+                let s2: Vec<(usize, Vec<u8>, i32)> = g2
                     .iter()
                     .map(|&id| (id, aln.seqs[id - 1].encoded.clone(), seq_weight[id - 1]))
                     .collect();
@@ -1412,24 +1507,29 @@ pub fn multi_seq_align(
                 for (id, enc) in out1.into_iter().chain(out2.into_iter()) {
                     aln.seqs[id - 1].encoded = enc;
                 }
+                if st.has_parent {
+                    frontier[idx] = Some(merge_sorted_ids(&g1, &g2));
+                }
             } else {
-                let jobs: Vec<(Vec<(usize, Vec<u8>, i32)>, Vec<(usize, Vec<u8>, i32)>)> = wave
-                    .iter()
-                    .map(|&idx| {
-                        let st = &active_steps[idx];
-                        let s1 = st
-                            .group1
-                            .iter()
-                            .map(|&id| (id, aln.seqs[id - 1].encoded.clone(), seq_weight[id - 1]))
-                            .collect();
-                        let s2 = st
-                            .group2
-                            .iter()
-                            .map(|&id| (id, aln.seqs[id - 1].encoded.clone(), seq_weight[id - 1]))
-                            .collect();
-                        (s1, s2)
-                    })
-                    .collect();
+                let mut jobs: Vec<(Vec<(usize, Vec<u8>, i32)>, Vec<(usize, Vec<u8>, i32)>)> =
+                    Vec::with_capacity(wave.len());
+                for &idx in &wave {
+                    let st = &active_steps[idx];
+                    let g1 = take_group(st.left, &mut frontier, &aligned);
+                    let g2 = take_group(st.right, &mut frontier, &aligned);
+                    let s1 = g1
+                        .iter()
+                        .map(|&id| (id, aln.seqs[id - 1].encoded.clone(), seq_weight[id - 1]))
+                        .collect();
+                    let s2 = g2
+                        .iter()
+                        .map(|&id| (id, aln.seqs[id - 1].encoded.clone(), seq_weight[id - 1]))
+                        .collect();
+                    if st.has_parent {
+                        frontier[idx] = Some(merge_sorted_ids(&g1, &g2));
+                    }
+                    jobs.push((s1, s2));
+                }
 
                 let n_jobs = jobs.len();
                 let n_workers = params.threads.min(n_jobs);

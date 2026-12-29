@@ -372,15 +372,16 @@ pub fn fast_pairwise_align(aln: &AlignmentData, params: &UserParams) -> SymMatri
 
     let next_i = AtomicUsize::new(0);
     let num_threads = params.threads.max(1).min(num_seqs.max(1));
+    let writer = dist_mat.writer();
 
-    let per_thread: Vec<Vec<(usize, usize, f64)>> = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(num_threads);
         for _ in 0..num_threads {
             let next_ref = &next_i;
             let idx_ref = &indices;
+            let writer_ref = &writer;
             handles.push(scope.spawn(move || {
                 let mut scratch = FastScratch::new(max_aln_len);
-                let mut out = Vec::new();
                 loop {
                     let i = next_ref.fetch_add(1, Ordering::Relaxed);
                     if i >= num_seqs {
@@ -410,20 +411,19 @@ pub fn fast_pairwise_align(aln: &AlignmentData, params: &UserParams) -> SymMatri
                             s
                         };
                         let dist = (100.0 - calc_score) / 100.0;
-                        out.push((i + 1, j + 1, dist));
+                        // SAFETY: each worker claims a unique row `i` and iterates `j > i`,
+                        // so every unordered pair `{i + 1, j + 1}` is written once.
+                        unsafe {
+                            writer_ref.set_disjoint(i + 1, j + 1, dist);
+                        }
                     }
                 }
-                out
             }));
         }
-        handles.into_iter().map(|h| h.join().expect("worker panicked")).collect()
-    });
-
-    for chunk in per_thread {
-        for (i, j, d) in chunk {
-            dist_mat.set(i, j, d);
+        for h in handles {
+            h.join().expect("worker panicked");
         }
-    }
+    });
 
     dist_mat
 }

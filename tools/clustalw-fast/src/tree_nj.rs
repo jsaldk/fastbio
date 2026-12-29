@@ -9,6 +9,7 @@
     clippy::manual_clamp
 )]
 
+use std::collections::HashMap;
 use std::fmt::Write as FmtWrite;
 use std::fs;
 
@@ -20,19 +21,51 @@ use crate::params::{
     MAXNAMES, MAX_AA,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NjChild {
+    Leaf(usize),     // 1..=n
+    Internal(usize), // 1..=(n - 3)
+}
+
 #[derive(Clone, Debug)]
 pub struct PhyloTree {
-    pub tree_desc: Vec<Vec<i32>>,
+    pub n: usize,
+    pub left_child: Vec<NjChild>,  // 1..=(n - 3)
+    pub right_child: Vec<NjChild>, // 1..=(n - 3)
+    pub root_children: [NjChild; 3],
     pub left_branch: Vec<f64>,
     pub right_branch: Vec<f64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepChild {
+    Empty,
+    Leaf(usize),  // 1-indexed sequence ID
+    Node(usize),  // 0-indexed earlier TreeStep index
+    Multi(usize), // index into AlignmentSteps::multi_leaves
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TreeStep {
+    pub left: StepChild,
+    pub right: StepChild,
+}
+
+#[derive(Clone, Debug)]
+pub struct AlignmentSteps {
+    pub steps: Vec<TreeStep>,
+    pub multi_leaves: Vec<Vec<usize>>,
+}
+
 /// Exact ClustalW 2.1 Neighbor-Joining (NJTree::generateTree).
-/// Note: mutates `dist_mat` in-place identically to upstream NJTree.
+/// Note: mutates `dist_mat` in-place identically to upstream NJTree (untouched for `n <= 2`).
 pub fn generate_nj_tree(dist_mat: &mut SymMatrix, first_seq: usize, last_seq: usize) -> PhyloTree {
     let n = last_seq - first_seq + 1;
     let mut tree = PhyloTree {
-        tree_desc: vec![vec![0i32; n + 1]; n + 1],
+        n,
+        left_child: vec![NjChild::Leaf(0); n.saturating_sub(2)],
+        right_child: vec![NjChild::Leaf(0); n.saturating_sub(2)],
+        root_children: [NjChild::Leaf(0); 3],
         left_branch: vec![0.0; n + 2],
         right_branch: vec![0.0; n + 2],
     };
@@ -42,6 +75,7 @@ pub fn generate_nj_tree(dist_mat: &mut SymMatrix, first_seq: usize, last_seq: us
     }
 
     let mut av = vec![0.0f64; n + 1];
+    let mut last_node = vec![0usize; n + 1];
     let mut sum_cols = vec![0.0f64; n + 1];
     let mut sum_rows = vec![0.0f64; n + 1];
     let mut join = vec![0.0f64; n + 1];
@@ -122,9 +156,6 @@ pub fn generate_nj_tree(dist_mat: &mut SymMatrix, first_seq: usize, last_seq: us
         bi -= av[mini];
         bj -= av[minj];
 
-        let typei = if av[mini] > 0.0 { 0 } else { 1 };
-        let typej = if av[minj] > 0.0 { 0 } else { 1 };
-
         if bi.abs() < 0.0001 {
             bi = 0.0;
         }
@@ -135,39 +166,17 @@ pub fn generate_nj_tree(dist_mat: &mut SymMatrix, first_seq: usize, last_seq: us
         tree.left_branch[nc] = bi;
         tree.right_branch[nc] = bj;
 
-        for v in &mut tree.tree_desc[nc][1..=n] {
-            *v = 0;
-        }
-
-        if typei == 0 {
-            for i in (1..nc).rev() {
-                if tree.tree_desc[i][mini] == 1 {
-                    for j in 1..=n {
-                        if tree.tree_desc[i][j] == 1 {
-                            tree.tree_desc[nc][j] = 1;
-                        }
-                    }
-                    break;
-                }
-            }
+        tree.left_child[nc] = if last_node[mini] != 0 {
+            NjChild::Internal(last_node[mini])
         } else {
-            tree.tree_desc[nc][mini] = 1;
-        }
-
-        if typej == 0 {
-            for i in (1..nc).rev() {
-                if tree.tree_desc[i][minj] == 1 {
-                    for j in 1..=n {
-                        if tree.tree_desc[i][j] == 1 {
-                            tree.tree_desc[nc][j] = 1;
-                        }
-                    }
-                    break;
-                }
-            }
+            NjChild::Leaf(mini)
+        };
+        tree.right_child[nc] = if last_node[minj] != 0 {
+            NjChild::Internal(last_node[minj])
         } else {
-            tree.tree_desc[nc][minj] = 1;
-        }
+            NjChild::Leaf(minj)
+        };
+        last_node[mini] = nc;
 
         if dmin <= 0.0 {
             dmin = 0.000001;
@@ -274,25 +283,13 @@ pub fn generate_nj_tree(dist_mat: &mut SymMatrix, first_seq: usize, last_seq: us
     tree.left_branch[n - 1] = branch[2];
     tree.left_branch[n] = branch[3];
 
-    for v in &mut tree.tree_desc[n - 2][1..=n] {
-        *v = 0;
-    }
-
-    for i in 1..=3 {
-        if av[l[i]] > 0.0 {
-            for k in (1..=(n - 3)).rev() {
-                if tree.tree_desc[k][l[i]] == 1 {
-                    for j in 1..=n {
-                        if tree.tree_desc[k][j] == 1 {
-                            tree.tree_desc[n - 2][j] = i as i32;
-                        }
-                    }
-                    break;
-                }
-            }
+    for i in 0..3 {
+        let li = l[i + 1];
+        tree.root_children[i] = if last_node[li] != 0 {
+            NjChild::Internal(last_node[li])
         } else {
-            tree.tree_desc[n - 2][l[i]] = i as i32;
-        }
+            NjChild::Leaf(li)
+        };
     }
 
     tree
@@ -330,7 +327,7 @@ fn fmt_cpp_default_precision5(v: f32) -> String {
 }
 
 pub fn format_phylip_tree_nj(
-    tree: &mut PhyloTree,
+    tree: &PhyloTree,
     aln: &AlignmentData,
     dist_mat: &SymMatrix,
     first_seq: usize,
@@ -368,63 +365,26 @@ pub fn format_phylip_tree_nj(
     }
 
     out.push_str("(\n");
-    let old_row = two_way_split(
-        tree,
-        &mut out,
-        n - 2,
-        1,
-        n,
-        first_seq,
-        aln,
-        bootstrap_mode,
-        boot_totals,
-    );
-    let _ = write!(out, ":{:.5}", tree.left_branch[n - 2]);
-    if bootstrap_mode == Some(BootstrapLabels::Branch)
-        && old_row > 0
-        && boot_totals.get(old_row).copied().unwrap_or(0) > 0
-    {
-        let _ = write!(out, "[{}]", boot_totals[old_row]);
-    }
-    out.push_str(",\n");
-
-    let old_row = two_way_split(
-        tree,
-        &mut out,
-        n - 2,
-        2,
-        n,
-        first_seq,
-        aln,
-        bootstrap_mode,
-        boot_totals,
-    );
-    let _ = write!(out, ":{:.5}", tree.left_branch[n - 1]);
-    if bootstrap_mode == Some(BootstrapLabels::Branch)
-        && old_row > 0
-        && boot_totals.get(old_row).copied().unwrap_or(0) > 0
-    {
-        let _ = write!(out, "[{}]", boot_totals[old_row]);
-    }
-    out.push_str(",\n");
-
-    let old_row = two_way_split(
-        tree,
-        &mut out,
-        n - 2,
-        3,
-        n,
-        first_seq,
-        aln,
-        bootstrap_mode,
-        boot_totals,
-    );
-    let _ = write!(out, ":{:.5}", tree.left_branch[n]);
-    if bootstrap_mode == Some(BootstrapLabels::Branch)
-        && old_row > 0
-        && boot_totals.get(old_row).copied().unwrap_or(0) > 0
-    {
-        let _ = write!(out, "[{}]", boot_totals[old_row]);
+    for b in 0..3 {
+        let old_row = format_nj_child(
+            tree,
+            &mut out,
+            tree.root_children[b],
+            first_seq,
+            aln,
+            bootstrap_mode,
+            boot_totals,
+        );
+        let _ = write!(out, ":{:.5}", tree.left_branch[n - 2 + b]);
+        if bootstrap_mode == Some(BootstrapLabels::Branch)
+            && old_row > 0
+            && boot_totals.get(old_row).copied().unwrap_or(0) > 0
+        {
+            let _ = write!(out, "[{}]", boot_totals[old_row]);
+        }
+        if b < 2 {
+            out.push_str(",\n");
+        }
     }
     out.push(')');
     if bootstrap_mode == Some(BootstrapLabels::Node) {
@@ -434,130 +394,138 @@ pub fn format_phylip_tree_nj(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn two_way_split(
-    tree: &mut PhyloTree,
+fn format_nj_child(
+    tree: &PhyloTree,
     out: &mut String,
-    start_row: usize,
-    flag: i32,
-    n: usize,
+    child: NjChild,
     first_seq: usize,
     aln: &AlignmentData,
     bootstrap_mode: Option<BootstrapLabels>,
     boot_totals: &[i32],
 ) -> usize {
-    if start_row != n - 2 {
-        out.push_str("(\n");
-    }
-
-    let mut test_col = 0usize;
-    for col in 1..=n {
-        if tree.tree_desc[start_row][col] == flag {
-            test_col = col;
-            break;
+    match child {
+        NjChild::Leaf(col) => {
+            out.push_str(&aln.seqs[col + first_seq - 2].name);
+            0
+        }
+        NjChild::Internal(start_row) => {
+            // Iterative DFS avoids call-stack overflow on skewed trees.
+            let mut stack: Vec<(usize, u8)> = Vec::with_capacity(64);
+            stack.push((start_row, 0));
+            while let Some((row, state)) = stack.pop() {
+                match state {
+                    0 => {
+                        out.push_str("(\n");
+                        match tree.left_child[row] {
+                            NjChild::Leaf(col) => {
+                                out.push_str(&aln.seqs[col + first_seq - 2].name);
+                                let _ = write!(out, ":{:.5},\n", tree.left_branch[row]);
+                                stack.push((row, 2));
+                            }
+                            NjChild::Internal(child_row) => {
+                                stack.push((row, 1));
+                                stack.push((child_row, 0));
+                            }
+                        }
+                    }
+                    1 => {
+                        let NjChild::Internal(old_row) = tree.left_child[row] else {
+                            unreachable!()
+                        };
+                        let _ = write!(out, ":{:.5}", tree.left_branch[row]);
+                        if bootstrap_mode == Some(BootstrapLabels::Branch)
+                            && boot_totals.get(old_row).copied().unwrap_or(0) > 0
+                        {
+                            let _ = write!(out, "[{}]", boot_totals[old_row]);
+                        }
+                        out.push_str(",\n");
+                        stack.push((row, 2));
+                    }
+                    2 => match tree.right_child[row] {
+                        NjChild::Leaf(col) => {
+                            out.push_str(&aln.seqs[col + first_seq - 2].name);
+                            let _ = write!(out, ":{:.5})\n", tree.right_branch[row]);
+                            if bootstrap_mode == Some(BootstrapLabels::Node)
+                                && boot_totals.get(row).copied().unwrap_or(0) > 0
+                            {
+                                let _ = write!(out, "{}", boot_totals[row]);
+                            }
+                        }
+                        NjChild::Internal(child_row) => {
+                            stack.push((row, 3));
+                            stack.push((child_row, 0));
+                        }
+                    },
+                    _ => {
+                        let NjChild::Internal(old_row) = tree.right_child[row] else {
+                            unreachable!()
+                        };
+                        let _ = write!(out, ":{:.5}", tree.right_branch[row]);
+                        if bootstrap_mode == Some(BootstrapLabels::Branch)
+                            && boot_totals.get(old_row).copied().unwrap_or(0) > 0
+                        {
+                            let _ = write!(out, "[{}]", boot_totals[old_row]);
+                        }
+                        out.push_str(")\n");
+                        if bootstrap_mode == Some(BootstrapLabels::Node)
+                            && boot_totals.get(row).copied().unwrap_or(0) > 0
+                        {
+                            let _ = write!(out, "{}", boot_totals[row]);
+                        }
+                    }
+                }
+            }
+            start_row
         }
     }
+}
 
-    let mut single_seq = true;
-    let mut new_row = 0usize;
-    for row in (1..start_row).rev() {
-        if tree.tree_desc[row][test_col] == 1 {
-            single_seq = false;
-            new_row = row;
-            break;
-        }
-    }
+/// Compact canonical bipartition bitsets for `1..=(n - 3)`, used only by `run_bootstrap_tree`.
+/// Each split is canonicalized so leaf 1 (bit 0) is always 0, making split/complement equality exact.
+fn build_canonical_bipartitions(tree: &PhyloTree) -> Vec<Vec<u64>> {
+    let n = tree.n;
+    let m = n.saturating_sub(3);
+    let words = n.div_ceil(64);
+    let mut splits: Vec<Vec<u64>> = vec![vec![0u64; words]; m + 1];
 
-    if single_seq {
-        tree.tree_desc[start_row][test_col] = 0;
-        out.push_str(&aln.seqs[test_col + first_seq - 2].name);
-        if start_row == n - 2 {
-            return 0;
-        }
-        let _ = write!(out, ":{:.5},\n", tree.left_branch[start_row]);
-    } else {
-        for col in 1..=n {
-            if tree.tree_desc[start_row][col] == 1 && tree.tree_desc[new_row][col] == 1 {
-                tree.tree_desc[start_row][col] = 0;
+    for nc in 1..=m {
+        let mut bits = vec![0u64; words];
+        match tree.left_child[nc] {
+            NjChild::Leaf(col) => {
+                let b = col - 1;
+                bits[b / 64] |= 1u64 << (b % 64);
+            }
+            NjChild::Internal(c) => {
+                for w in 0..words {
+                    bits[w] |= splits[c][w];
+                }
             }
         }
-        let old_row = two_way_split(
-            tree,
-            out,
-            new_row,
-            1,
-            n,
-            first_seq,
-            aln,
-            bootstrap_mode,
-            boot_totals,
-        );
-        if start_row == n - 2 {
-            return new_row;
-        }
-        let _ = write!(out, ":{:.5}", tree.left_branch[start_row]);
-        if bootstrap_mode == Some(BootstrapLabels::Branch)
-            && boot_totals.get(old_row).copied().unwrap_or(0) > 0
-        {
-            let _ = write!(out, "[{}]", boot_totals[old_row]);
-        }
-        out.push_str(",\n");
-    }
-
-    for col in 1..=n {
-        if tree.tree_desc[start_row][col] == flag {
-            test_col = col;
-            break;
-        }
-    }
-
-    single_seq = true;
-    new_row = 0;
-    for row in (1..start_row).rev() {
-        if tree.tree_desc[row][test_col] == 1 {
-            single_seq = false;
-            new_row = row;
-            break;
-        }
-    }
-
-    if single_seq {
-        tree.tree_desc[start_row][test_col] = 0;
-        out.push_str(&aln.seqs[test_col + first_seq - 2].name);
-        let _ = write!(out, ":{:.5})\n", tree.right_branch[start_row]);
-    } else {
-        for col in 1..=n {
-            if tree.tree_desc[start_row][col] == 1 && tree.tree_desc[new_row][col] == 1 {
-                tree.tree_desc[start_row][col] = 0;
+        match tree.right_child[nc] {
+            NjChild::Leaf(col) => {
+                let b = col - 1;
+                bits[b / 64] |= 1u64 << (b % 64);
+            }
+            NjChild::Internal(c) => {
+                for w in 0..words {
+                    bits[w] |= splits[c][w];
+                }
             }
         }
-        let old_row = two_way_split(
-            tree,
-            out,
-            new_row,
-            1,
-            n,
-            first_seq,
-            aln,
-            bootstrap_mode,
-            boot_totals,
-        );
-        let _ = write!(out, ":{:.5}", tree.right_branch[start_row]);
-        if bootstrap_mode == Some(BootstrapLabels::Branch)
-            && boot_totals.get(old_row).copied().unwrap_or(0) > 0
-        {
-            let _ = write!(out, "[{}]", boot_totals[old_row]);
+        splits[nc] = bits;
+    }
+
+    let rem = n % 64;
+    let last_mask = if rem == 0 { u64::MAX } else { (1u64 << rem) - 1 };
+    for nc in 1..=m {
+        if (splits[nc][0] & 1) != 0 {
+            for w in 0..words {
+                splits[nc][w] = !splits[nc][w];
+            }
+            splits[nc][words - 1] &= last_mask;
         }
-        out.push_str(")\n");
     }
-
-    if bootstrap_mode == Some(BootstrapLabels::Node)
-        && boot_totals.get(start_row).copied().unwrap_or(0) > 0
-    {
-        let _ = write!(out, "{}", boot_totals[start_row]);
-    }
-
-    start_row
+    splits
 }
 
 // ---------------------------------------------------------------------------
@@ -800,17 +768,50 @@ impl GuideTree {
             gt.root = seq_tree;
         }
 
-        // Order nodes
-        for &leaf in &gt.lptr {
-            let mut cur = Some(leaf);
-            while let Some(id) = cur {
-                gt.nodes[id].order += 1;
-                cur = gt.nodes[id].parent;
+        // Order nodes in O(N) iterative post-order
+        {
+            let mut stack: Vec<(usize, bool)> = Vec::with_capacity(gt.nodes.len());
+            stack.push((gt.root, false));
+            while let Some((u, done)) = stack.pop() {
+                if done {
+                    let mut ord = if gt.nodes[u].is_leaf { 1 } else { 0 };
+                    if let Some(l) = gt.nodes[u].left {
+                        ord += gt.nodes[l].order;
+                    }
+                    if let Some(r) = gt.nodes[u].right {
+                        ord += gt.nodes[r].order;
+                    }
+                    gt.nodes[u].order = ord;
+                } else {
+                    stack.push((u, true));
+                    if let Some(r) = gt.nodes[u].right {
+                        stack.push((r, false));
+                    }
+                    if let Some(l) = gt.nodes[u].left {
+                        stack.push((l, false));
+                    }
+                }
             }
         }
 
-        // Map sequence index -> leaf node
+        // Map sequence index -> leaf node in O(N) via HashMap (retaining last match for duplicates)
         if nseqs >= 2 {
+            let mut leaf_map: HashMap<String, usize> = HashMap::with_capacity(gt.lptr.len());
+            for &leaf_id in &gt.lptr {
+                let name1: String = gt.nodes[leaf_id]
+                    .name
+                    .bytes()
+                    .take(MAXNAMES)
+                    .map(|mut c| {
+                        if c > 0x40 && c < 0x5b {
+                            c |= 0x20;
+                        }
+                        c as char
+                    })
+                    .collect();
+                leaf_map.insert(name1, leaf_id);
+            }
+
             for i in 0..nseqs {
                 let name_seq = &aln.seqs[i].name;
                 let name2: String = name_seq
@@ -827,25 +828,9 @@ impl GuideTree {
                     })
                     .collect();
 
-                let mut found = false;
-                for &leaf_id in &gt.lptr {
-                    let name1: String = gt.nodes[leaf_id]
-                        .name
-                        .bytes()
-                        .take(MAXNAMES)
-                        .map(|mut c| {
-                            if c > 0x40 && c < 0x5b {
-                                c |= 0x20;
-                            }
-                            c as char
-                        })
-                        .collect();
-                    if name1 == name2 {
-                        gt.olptr[i] = leaf_id;
-                        found = true;
-                    }
-                }
-                if !found {
+                if let Some(&leaf_id) = leaf_map.get(&name2) {
+                    gt.olptr[i] = leaf_id;
+                } else {
                     return Err(format!(
                         "Tree not compatible with alignment: {name2} not found"
                     ));
@@ -856,69 +841,250 @@ impl GuideTree {
         Ok(gt)
     }
 
-    fn calc_mean(&self, target: usize, nseqs: usize) -> (f32, f32) {
-        let mut path_to_root = Vec::with_capacity(nseqs);
-        let mut dist_to_node = Vec::with_capacity(nseqs);
-        let mut dist = 0.0f32;
-        let mut cur = Some(target);
-        while let Some(id) = cur {
-            path_to_root.push(id);
-            dist += self.nodes[id].dist;
-            dist_to_node.push(dist);
-            cur = self.nodes[id].parent;
+    /// Exact O(N^2) heavy-path reroot preserving bit-identical f32 bottom-up addition order,
+    /// `self.lptr` leaf accumulation order, and `self.ptrs` tie-break order.
+    fn re_root(&mut self, ptree: usize, _nseqs: usize) -> usize {
+        let mut true_root = ptree;
+        while let Some(par) = self.nodes[true_root].parent {
+            true_root = par;
         }
 
-        let mut max_dist = 0.0f32;
-        let mut left_sum = 0.0f32;
-        let mut right_sum = 0.0f32;
-        let mut num_left = 0i32;
-        let mut num_right = 0i32;
+        let num_nodes = self.nodes.len();
+        let n_leaves = self.lptr.len();
 
-        for &leaf in &self.lptr {
-            let mut direction_right = false;
-            let mut d = 0.0f32;
-            let mut n_idx = 0usize;
-            if leaf == target {
-                direction_right = true;
-            } else {
-                let mut p = leaf;
-                let mut found = false;
-                while !found {
-                    let Some(par) = self.nodes[p].parent else {
-                        break;
-                    };
-                    for (j, &anc) in path_to_root.iter().enumerate() {
-                        if par == anc {
-                            found = true;
-                            n_idx = j;
+        let mut leaf_idx_of_node = vec![usize::MAX; num_nodes];
+        for (li, &nid) in self.lptr.iter().enumerate() {
+            leaf_idx_of_node[nid] = li;
+        }
+
+        let mut depth = vec![0usize; num_nodes];
+        let mut euler_leaves = Vec::with_capacity(n_leaves);
+        let mut leaf_start = vec![0usize; num_nodes];
+        let mut leaf_end = vec![0usize; num_nodes];
+        let mut leaf_euler_pos = vec![0usize; n_leaves];
+        let mut heavy_child: Vec<Option<usize>> = vec![None; num_nodes];
+        let mut light_child: Vec<Option<usize>> = vec![None; num_nodes];
+
+        {
+            let mut stack: Vec<(usize, bool)> = Vec::with_capacity(num_nodes);
+            stack.push((true_root, false));
+            while let Some((u, done)) = stack.pop() {
+                if !done {
+                    leaf_start[u] = euler_leaves.len();
+                    let li = leaf_idx_of_node[u];
+                    if li != usize::MAX {
+                        leaf_euler_pos[li] = euler_leaves.len();
+                        euler_leaves.push(li);
+                    }
+                    stack.push((u, true));
+                    if let Some(r) = self.nodes[u].right {
+                        depth[r] = depth[u] + 1;
+                        stack.push((r, false));
+                    }
+                    if let Some(l) = self.nodes[u].left {
+                        depth[l] = depth[u] + 1;
+                        stack.push((l, false));
+                    }
+                } else {
+                    leaf_end[u] = euler_leaves.len();
+                    let l_opt = self.nodes[u]
+                        .left
+                        .filter(|&c| leaf_end[c] > leaf_start[c]);
+                    let r_opt = self.nodes[u]
+                        .right
+                        .filter(|&c| leaf_end[c] > leaf_start[c]);
+                    match (l_opt, r_opt) {
+                        (Some(l), Some(r)) => {
+                            let sl = leaf_end[l] - leaf_start[l];
+                            let sr = leaf_end[r] - leaf_start[r];
+                            if sl >= sr {
+                                heavy_child[u] = Some(l);
+                                light_child[u] = Some(r);
+                            } else {
+                                heavy_child[u] = Some(r);
+                                light_child[u] = Some(l);
+                            }
+                        }
+                        (Some(c), None) | (None, Some(c)) => {
+                            heavy_child[u] = Some(c);
+                        }
+                        (None, None) => {}
+                    }
+                }
+            }
+        }
+
+        struct RerootCtx<'a> {
+            nodes: &'a [GuideNode],
+            leaf_idx_of_node: &'a [usize],
+            depth: &'a [usize],
+            euler_leaves: &'a [usize],
+            leaf_start: &'a [usize],
+            leaf_end: &'a [usize],
+            leaf_euler_pos: &'a [usize],
+            heavy_child: &'a [Option<usize>],
+            light_child: &'a [Option<usize>],
+            d_up: Vec<f32>,
+            anc_depth: Vec<usize>,
+            dist_to_node: Vec<f32>,
+            fill_stack: Vec<(usize, bool)>,
+            results: Vec<(f32, f32)>,
+        }
+
+        impl<'a> RerootCtx<'a> {
+            fn fill_subtree_bottom_up(&mut self, root_sub: usize) {
+                self.fill_stack.clear();
+                self.fill_stack.push((root_sub, false));
+                while let Some((u, done)) = self.fill_stack.pop() {
+                    if !done {
+                        let li = self.leaf_idx_of_node[u];
+                        if li != usize::MAX {
+                            self.d_up[li] = 0.0f32 + self.nodes[u].dist;
+                        } else {
+                            self.fill_stack.push((u, true));
+                            if let Some(r) = self.nodes[u].right {
+                                self.fill_stack.push((r, false));
+                            }
+                            if let Some(l) = self.nodes[u].left {
+                                self.fill_stack.push((l, false));
+                            }
+                        }
+                    } else {
+                        let du = self.nodes[u].dist;
+                        let s = self.leaf_start[u];
+                        let e = self.leaf_end[u];
+                        for &li in &self.euler_leaves[s..e] {
+                            self.d_up[li] += du;
                         }
                     }
-                    d += self.nodes[p].dist;
-                    p = par;
-                }
-                if p == target {
-                    direction_right = true;
                 }
             }
-            if !direction_right {
-                left_sum += d;
-                left_sum += dist_to_node[n_idx - 1];
-                num_left += 1;
-            } else {
-                right_sum += d;
-                num_right += 1;
+
+            fn eval_node(&mut self, target: usize) -> (f32, f32) {
+                self.dist_to_node.clear();
+                let mut acc = 0.0f32;
+                let mut cur = Some(target);
+                while let Some(id) = cur {
+                    acc += self.nodes[id].dist;
+                    self.dist_to_node.push(acc);
+                    cur = self.nodes[id].parent;
+                }
+
+                let l_start = self.leaf_start[target];
+                let l_end = self.leaf_end[target];
+                let depth_u = self.depth[target];
+                let n_leaves = self.d_up.len();
+
+                let mut max_dist = 0.0f32;
+                let mut left_sum = 0.0f32;
+                let mut right_sum = 0.0f32;
+                let mut num_left = 0i32;
+                let mut num_right = 0i32;
+
+                for li in 0..n_leaves {
+                    let d = self.d_up[li];
+                    let ep = self.leaf_euler_pos[li];
+                    if ep >= l_start && ep < l_end {
+                        right_sum += d;
+                        num_right += 1;
+                    } else {
+                        let n_idx = depth_u - self.anc_depth[li];
+                        left_sum += d;
+                        left_sum += self.dist_to_node[n_idx - 1];
+                        num_left += 1;
+                    }
+                    if d > max_dist {
+                        max_dist = d;
+                    }
+                }
+
+                let left_mean = left_sum / (num_left as f32);
+                let right_mean = right_sum / (num_right as f32);
+                (left_mean - right_mean, max_dist)
             }
-            if d > max_dist {
-                max_dist = d;
+
+            fn solve_heavy_path(&mut self, start: usize) {
+                let mut path = Vec::new();
+                let mut cur = start;
+                loop {
+                    path.push(cur);
+                    if let Some(h) = self.heavy_child[cur] {
+                        cur = h;
+                    } else {
+                        break;
+                    }
+                }
+
+                // Walk down: prepare exact d_up and anc_depth for all light side subtrees.
+                for &u in &path {
+                    if let Some(light) = self.light_child[u] {
+                        self.fill_subtree_bottom_up(light);
+                        let du = self.depth[u];
+                        let s = self.leaf_start[light];
+                        let e = self.leaf_end[light];
+                        for &li in &self.euler_leaves[s..e] {
+                            self.anc_depth[li] = du;
+                        }
+                    }
+                }
+
+                // Walk up: evaluate every node on the heavy path and recurse into light children.
+                for idx in (0..path.len()).rev() {
+                    let u = path[idx];
+                    if idx == path.len() - 1 {
+                        let li = self.leaf_idx_of_node[u];
+                        if li != usize::MAX {
+                            self.d_up[li] = 0.0f32;
+                        }
+                        if self.nodes[u].parent.is_some() {
+                            self.results[u] = self.eval_node(u);
+                        }
+                        if li != usize::MAX {
+                            self.d_up[li] = 0.0f32 + self.nodes[u].dist;
+                        }
+                    } else {
+                        let heavy = path[idx + 1];
+                        if self.nodes[u].parent.is_some() {
+                            self.results[u] = self.eval_node(u);
+                        }
+                        if let Some(light) = self.light_child[u] {
+                            let du = self.depth[u];
+                            let hs = self.leaf_start[heavy];
+                            let he = self.leaf_end[heavy];
+                            for &li in &self.euler_leaves[hs..he] {
+                                self.anc_depth[li] = du;
+                            }
+                            self.solve_heavy_path(light);
+                        }
+                        let du = self.nodes[u].dist;
+                        let s = self.leaf_start[u];
+                        let e = self.leaf_end[u];
+                        for &li in &self.euler_leaves[s..e] {
+                            self.d_up[li] += du;
+                        }
+                    }
+                }
             }
         }
 
-        let left_mean = left_sum / (num_left as f32);
-        let right_mean = right_sum / (num_right as f32);
-        (left_mean - right_mean, max_dist)
-    }
+        let mut ctx = RerootCtx {
+            nodes: &self.nodes,
+            leaf_idx_of_node: &leaf_idx_of_node,
+            depth: &depth,
+            euler_leaves: &euler_leaves,
+            leaf_start: &leaf_start,
+            leaf_end: &leaf_end,
+            leaf_euler_pos: &leaf_euler_pos,
+            heavy_child: &heavy_child,
+            light_child: &light_child,
+            d_up: vec![0.0f32; n_leaves],
+            anc_depth: vec![0usize; n_leaves],
+            dist_to_node: Vec::with_capacity(n_leaves + 2),
+            fill_stack: Vec::with_capacity(64),
+            results: vec![(0.0f32, 0.0f32); num_nodes],
+        };
+        ctx.solve_heavy_path(true_root);
 
-    fn re_root(&mut self, ptree: usize, nseqs: usize) -> usize {
         let mut root_ptr = ptree;
         let mut min_diff = 0.0f32;
         let mut min_depth = 1.0f32;
@@ -928,7 +1094,7 @@ impl GuideTree {
             if self.nodes[p].parent.is_none() {
                 continue;
             }
-            let (diff, max_dist) = self.calc_mean(p, nseqs);
+            let (diff, max_dist) = ctx.results[p];
             if diff == 0.0 || (diff > 0.0 && diff < 2.0 * self.nodes[p].dist) {
                 if max_dist < min_depth || first {
                     first = false;
@@ -1072,110 +1238,180 @@ impl GuideTree {
     }
 
     pub fn calc_similarities(&self, nseqs: usize, dist_mat: &mut SymMatrix) {
-        let mut dmat = vec![vec![0.0f64; nseqs]; nseqs];
-        if nseqs >= 2 {
-            let mut path_to_root = Vec::with_capacity(nseqs);
-            let mut dist_to_node = Vec::with_capacity(nseqs);
-            for i in 0..nseqs {
-                path_to_root.clear();
-                dist_to_node.clear();
-                let mut d = 0.0f32;
-                let mut cur = Some(self.olptr[i]);
-                while let Some(id) = cur {
-                    path_to_root.push(id);
-                    d += self.nodes[id].dist;
-                    dist_to_node.push(d);
-                    cur = self.nodes[id].parent;
+        for i in 1..=nseqs {
+            dist_mat.set(i, i, 0.0);
+        }
+        if nseqs < 2 {
+            return;
+        }
+
+        let num_nodes = self.nodes.len();
+        let mut leaf_seq: Vec<i32> = vec![-1; num_nodes];
+        let mut dup_leaves: HashMap<usize, Vec<usize>> = HashMap::new();
+        for s in 0..nseqs {
+            let lid = self.olptr[s];
+            if leaf_seq[lid] == -1 {
+                leaf_seq[lid] = s as i32;
+            } else {
+                dup_leaves.entry(lid).or_default().push(s);
+            }
+        }
+
+        // Exact O(N^2) bottom-up post-order DFS in O(N) auxiliary memory, writing directly
+        // into `dist_mat` with bit-identical left-associative f32 bottom-up path sums.
+        let mut call_stack: Vec<(usize, bool)> = Vec::with_capacity(num_nodes);
+        let mut val_stack: Vec<Vec<(usize, f32)>> = Vec::with_capacity(64);
+        call_stack.push((self.root, false));
+
+        while let Some((u, done)) = call_stack.pop() {
+            if !done {
+                if self.nodes[u].is_leaf {
+                    let d0 = 0.0f32 + self.nodes[u].dist;
+                    let mut list = Vec::new();
+                    if leaf_seq[u] >= 0 {
+                        list.push((leaf_seq[u] as usize, d0));
+                    }
+                    if let Some(extras) = dup_leaves.get(&u) {
+                        for &s in extras {
+                            for &(prev_s, prev_d) in &list {
+                                let mut d = (d0 + prev_d) as f64;
+                                if d < 0.01 {
+                                    d = 0.01;
+                                }
+                                if d > 1.0 {
+                                    d = 1.0;
+                                }
+                                dist_mat.set(s + 1, prev_s + 1, 100.0 - d * 100.0);
+                            }
+                            list.push((s, d0));
+                        }
+                    }
+                    val_stack.push(list);
+                } else {
+                    call_stack.push((u, true));
+                    if let Some(r) = self.nodes[u].right {
+                        call_stack.push((r, false));
+                    }
+                    if let Some(l) = self.nodes[u].left {
+                        call_stack.push((l, false));
+                    }
                 }
-                for j in 0..i {
-                    let mut p = self.olptr[j];
-                    let mut dj = 0.0f32;
-                    let mut found = false;
-                    let mut n_idx = 0usize;
-                    while !found {
-                        let Some(par) = self.nodes[p].parent else {
-                            break;
-                        };
-                        for (k, &anc) in path_to_root.iter().enumerate() {
-                            if par == anc {
-                                found = true;
-                                n_idx = k;
+            } else {
+                let has_l = self.nodes[u].left.is_some();
+                let has_r = self.nodes[u].right.is_some();
+                let mut merged = match (has_l, has_r) {
+                    (true, true) => {
+                        let mut right_list = val_stack.pop().unwrap();
+                        let mut left_list = val_stack.pop().unwrap();
+                        for &(s, ds) in &left_list {
+                            for &(t, dt) in &right_list {
+                                let mut d = (ds + dt) as f64;
+                                if d < 0.01 {
+                                    d = 0.01;
+                                }
+                                if d > 1.0 {
+                                    d = 1.0;
+                                }
+                                dist_mat.set(s + 1, t + 1, 100.0 - d * 100.0);
                             }
                         }
-                        dj += self.nodes[p].dist;
-                        p = par;
+                        if left_list.len() < right_list.len() {
+                            std::mem::swap(&mut left_list, &mut right_list);
+                        }
+                        left_list.extend(right_list);
+                        left_list
                     }
-                    dmat[i][j] = (dj + dist_to_node[n_idx - 1]) as f64;
+                    (true, false) | (false, true) => val_stack.pop().unwrap(),
+                    (false, false) => Vec::new(),
+                };
+                let du = self.nodes[u].dist;
+                for &mut (_, ref mut d) in &mut merged {
+                    *d += du;
                 }
-            }
-            for i in 0..nseqs {
-                dmat[i][i] = 0.0;
-                for j in 0..i {
-                    if dmat[i][j] < 0.01 {
-                        dmat[i][j] = 0.01;
-                    }
-                    if dmat[i][j] > 1.0 {
-                        dmat[i][j] = 1.0;
-                    }
-                }
+                val_stack.push(merged);
             }
         }
+    }
+
+    pub fn create_steps(&self, nseqs: usize) -> AlignmentSteps {
+        let mut steps = Vec::with_capacity(nseqs.saturating_sub(1));
+        let mut multi_leaves: Vec<Vec<usize>> = Vec::new();
+        if nseqs < 2 {
+            return AlignmentSteps {
+                steps,
+                multi_leaves,
+            };
+        }
+
+        let num_nodes = self.nodes.len();
+        let mut leaf_child = vec![StepChild::Empty; num_nodes];
         for i in 0..nseqs {
-            dist_mat.set(i + 1, i + 1, 0.0);
-            for j in 0..i {
-                let v = 100.0 - dmat[i][j] * 100.0;
-                dist_mat.set(i + 1, j + 1, v);
-            }
+            let lid = self.olptr[i];
+            let seq_id = i + 1;
+            leaf_child[lid] = match leaf_child[lid] {
+                StepChild::Empty => StepChild::Leaf(seq_id),
+                StepChild::Leaf(first) => {
+                    let idx = multi_leaves.len();
+                    multi_leaves.push(vec![first, seq_id]);
+                    StepChild::Multi(idx)
+                }
+                StepChild::Multi(idx) => {
+                    multi_leaves[idx].push(seq_id);
+                    StepChild::Multi(idx)
+                }
+                StepChild::Node(_) => unreachable!(),
+            };
         }
-    }
 
-    pub fn create_steps(&self, nseqs: usize) -> Vec<Vec<i32>> {
-        let mut steps = Vec::new();
-        if nseqs >= 2 {
-            let mut groups = vec![0i32; nseqs];
-            self.group_seqs(self.root, &mut groups, nseqs, &mut steps);
-        }
-        steps
-    }
-
-    fn group_seqs(&self, p: usize, next_groups: &mut [i32], nseqs: usize, steps: &mut Vec<Vec<i32>>) {
-        let mut tmp_groups = vec![0i32; nseqs];
-        if let Some(left) = self.nodes[p].left {
-            if !self.nodes[left].is_leaf {
-                self.group_seqs(left, next_groups, nseqs, steps);
-                for i in 0..nseqs {
-                    if next_groups[i] != 0 {
-                        tmp_groups[i] = 1;
+        let mut node_step = vec![StepChild::Empty; num_nodes];
+        let mut stack: Vec<(usize, bool)> = Vec::with_capacity(num_nodes);
+        stack.push((self.root, false));
+        while let Some((p, done)) = stack.pop() {
+            if !done {
+                stack.push((p, true));
+                if let Some(right) = self.nodes[p].right {
+                    if !self.nodes[right].is_leaf {
+                        stack.push((right, false));
+                    }
+                }
+                if let Some(left) = self.nodes[p].left {
+                    if !self.nodes[left].is_leaf {
+                        stack.push((left, false));
                     }
                 }
             } else {
-                for i in 0..nseqs {
-                    tmp_groups[i] = if self.olptr[i] == left { 1 } else { 0 };
+                let left_ref = match self.nodes[p].left {
+                    Some(left) => {
+                        if self.nodes[left].is_leaf {
+                            leaf_child[left]
+                        } else {
+                            node_step[left]
+                        }
+                    }
+                    None => StepChild::Empty,
+                };
+                if let Some(right) = self.nodes[p].right {
+                    let right_ref = if self.nodes[right].is_leaf {
+                        leaf_child[right]
+                    } else {
+                        node_step[right]
+                    };
+                    let step_idx = steps.len();
+                    steps.push(TreeStep {
+                        left: left_ref,
+                        right: right_ref,
+                    });
+                    node_step[p] = StepChild::Node(step_idx);
+                } else {
+                    node_step[p] = left_ref;
                 }
             }
         }
-        if let Some(right) = self.nodes[p].right {
-            if !self.nodes[right].is_leaf {
-                self.group_seqs(right, next_groups, nseqs, steps);
-                for i in 0..nseqs {
-                    if next_groups[i] != 0 {
-                        tmp_groups[i] = 2;
-                    }
-                }
-            } else {
-                for i in 0..nseqs {
-                    if self.olptr[i] == right {
-                        tmp_groups[i] = 2;
-                    } else if tmp_groups[i] != 0 {
-                        tmp_groups[i] = 1;
-                    }
-                }
-            }
-            let mut step = vec![0i32; nseqs + 1];
-            step[1..=nseqs].copy_from_slice(&tmp_groups[..nseqs]);
-            steps.push(step);
+
+        AlignmentSteps {
+            steps,
+            multi_leaves,
         }
-        next_groups[..nseqs].copy_from_slice(&tmp_groups[..nseqs]);
     }
 }
 
@@ -1365,7 +1601,7 @@ pub fn run_tree_from_alignment(aln: &AlignmentData, params: &UserParams) -> Resu
     }
     let len1 = aln.seq_len(1);
     let boot_positions: Vec<usize> = (0..=len1).collect();
-    let dm = quick_dist_matrix_from_aln(aln, params, &boot_positions);
+    let mut dm = quick_dist_matrix_from_aln(aln, params, &boot_positions);
     let prefix = get_path_prefix(&params.infile);
 
     if params.output_pim {
@@ -1421,9 +1657,8 @@ pub fn run_tree_from_alignment(aln: &AlignmentData, params: &UserParams) -> Resu
     }
 
     if params.output_tree_phylip {
-        let mut dm_copy = dm.clone();
-        let mut tree = generate_nj_tree(&mut dm_copy, 1, n);
-        let text = format_phylip_tree_nj(&mut tree, aln, &dm, 1, n, None, &[], false);
+        let tree = generate_nj_tree(&mut dm, 1, n);
+        let text = format_phylip_tree_nj(&tree, aln, &dm, 1, n, None, &[], false);
         let out_path = if !params.outfile.is_empty() {
             params.outfile.clone()
         } else {
@@ -1443,13 +1678,14 @@ pub fn run_bootstrap_tree(aln: &AlignmentData, params: &UserParams) -> Result<()
     }
     let len1 = aln.seq_len(1);
     let base_pos: Vec<usize> = (0..=len1).collect();
-    let dm_base = quick_dist_matrix_from_aln(aln, params, &base_pos);
-    let mut dm_work = dm_base.clone();
-    let mut base_tree = generate_nj_tree(&mut dm_work, 1, n);
+    let mut dm_base = quick_dist_matrix_from_aln(aln, params, &base_pos);
+    let base_tree = generate_nj_tree(&mut dm_base, 1, n);
+    let base_splits = build_canonical_bipartitions(&base_tree);
 
     let mut rng = ClustalRng::new(params.boot_ran_seed);
     let mut boot_totals = vec![0i32; n + 1];
     let mut boot_pos = vec![0usize; len1 + 1];
+    let mut sample_counts: HashMap<Vec<u64>, i32> = HashMap::with_capacity(n);
 
     for _ in 0..params.boot_num_trials {
         for slot in &mut boot_pos[1..=len1] {
@@ -1457,20 +1693,14 @@ pub fn run_bootstrap_tree(aln: &AlignmentData, params: &UserParams) -> Result<()
         }
         let mut dm_s = quick_dist_matrix_from_aln(aln, params, &boot_pos);
         let sample_tree = generate_nj_tree(&mut dm_s, 1, n);
+        let sample_splits = build_canonical_bipartitions(&sample_tree);
+        sample_counts.clear();
+        for split in sample_splits.into_iter().skip(1) {
+            *sample_counts.entry(split).or_insert(0) += 1;
+        }
         for i in 1..=(n - 3) {
-            for j in 1..=(n - 3) {
-                let mut h1 = 0usize;
-                let mut h2 = 0usize;
-                for k in 1..=n {
-                    if base_tree.tree_desc[i][k] == sample_tree.tree_desc[j][k] {
-                        h1 += 1;
-                    } else {
-                        h2 += 1;
-                    }
-                }
-                if h1 == n || h2 == n {
-                    boot_totals[i] += 1;
-                }
+            if let Some(&cnt) = sample_counts.get(&base_splits[i]) {
+                boot_totals[i] += cnt;
             }
         }
     }
@@ -1482,7 +1712,7 @@ pub fn run_bootstrap_tree(aln: &AlignmentData, params: &UserParams) -> Result<()
         format!("{prefix}phb")
     };
     let text = format_phylip_tree_nj(
-        &mut base_tree,
+        &base_tree,
         aln,
         &dm_base,
         1,
@@ -1494,4 +1724,253 @@ pub fn run_bootstrap_tree(aln: &AlignmentData, params: &UserParams) -> Result<()
     fs::write(&out_path, text)
         .map_err(|e| format!("Cannot write bootstrap tree file [{out_path}]: {e}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::{AlignmentData, SeqRecord};
+
+    fn naive_calc_mean(gt: &GuideTree, target: usize) -> (f32, f32) {
+        let mut path_to_root = Vec::new();
+        let mut dist_to_node = Vec::new();
+        let mut dist = 0.0f32;
+        let mut cur = Some(target);
+        while let Some(id) = cur {
+            path_to_root.push(id);
+            dist += gt.nodes[id].dist;
+            dist_to_node.push(dist);
+            cur = gt.nodes[id].parent;
+        }
+
+        let mut max_dist = 0.0f32;
+        let mut left_sum = 0.0f32;
+        let mut right_sum = 0.0f32;
+        let mut num_left = 0i32;
+        let mut num_right = 0i32;
+
+        for &leaf in &gt.lptr {
+            let mut direction_right = false;
+            let mut d = 0.0f32;
+            let mut n_idx = 0usize;
+            if leaf == target {
+                direction_right = true;
+            } else {
+                let mut p = leaf;
+                let mut found = false;
+                while !found {
+                    let Some(par) = gt.nodes[p].parent else {
+                        break;
+                    };
+                    for (j, &anc) in path_to_root.iter().enumerate() {
+                        if par == anc {
+                            found = true;
+                            n_idx = j;
+                        }
+                    }
+                    d += gt.nodes[p].dist;
+                    p = par;
+                }
+                if p == target {
+                    direction_right = true;
+                }
+            }
+            if !direction_right {
+                left_sum += d;
+                left_sum += dist_to_node[n_idx - 1];
+                num_left += 1;
+            } else {
+                right_sum += d;
+                num_right += 1;
+            }
+            if d > max_dist {
+                max_dist = d;
+            }
+        }
+        (
+            (left_sum / (num_left as f32)) - (right_sum / (num_right as f32)),
+            max_dist,
+        )
+    }
+
+    fn naive_calc_similarities(gt: &GuideTree, nseqs: usize) -> SymMatrix {
+        let mut dm = SymMatrix::new(nseqs);
+        let mut path_to_root = Vec::with_capacity(nseqs);
+        let mut dist_to_node = Vec::with_capacity(nseqs);
+        for i in 0..nseqs {
+            path_to_root.clear();
+            dist_to_node.clear();
+            let mut d = 0.0f32;
+            let mut cur = Some(gt.olptr[i]);
+            while let Some(id) = cur {
+                path_to_root.push(id);
+                d += gt.nodes[id].dist;
+                dist_to_node.push(d);
+                cur = gt.nodes[id].parent;
+            }
+            for j in 0..i {
+                let mut p = gt.olptr[j];
+                let mut dj = 0.0f32;
+                let mut found = false;
+                let mut n_idx = 0usize;
+                while !found {
+                    let Some(par) = gt.nodes[p].parent else {
+                        break;
+                    };
+                    for (k, &anc) in path_to_root.iter().enumerate() {
+                        if par == anc {
+                            found = true;
+                            n_idx = k;
+                        }
+                    }
+                    dj += gt.nodes[p].dist;
+                    p = par;
+                }
+                let mut val = (dj + dist_to_node[n_idx - 1]) as f64;
+                if val < 0.01 {
+                    val = 0.01;
+                }
+                if val > 1.0 {
+                    val = 1.0;
+                }
+                dm.set(i + 1, j + 1, 100.0 - val * 100.0);
+            }
+        }
+        dm
+    }
+
+    fn dummy_aln(n: usize) -> AlignmentData {
+        let seqs = (0..n)
+            .map(|i| SeqRecord {
+                name: format!("s{i:04}"),
+                title: String::new(),
+                encoded: vec![0, 0, 1, 2],
+                raw_chars: Vec::new(),
+                unique_id: i + 1,
+            })
+            .collect();
+        AlignmentData {
+            seqs,
+            seq_weights: vec![1; n + 1],
+            output_index: (1..=n).collect(),
+            max_names: 10,
+            max_aln_len: 10,
+        }
+    }
+
+    fn make_caterpillar_newick(n: usize) -> String {
+        // Unrooted trichotomy with a deep caterpillar branch
+        let mut s = format!("s0000:0.01234");
+        for i in 1..(n - 2) {
+            let d1 = 0.005 + ((i * 37) % 97) as f32 * 0.0013;
+            let d2 = 0.002 + ((i * 53) % 89) as f32 * 0.0007;
+            s = format!("({s},s{i:04}:{d1:.5}):{d2:.5}");
+        }
+        format!(
+            "({s},s{:04}:0.04321,s{:04}:0.08765);\n",
+            n - 2,
+            n - 1
+        )
+    }
+
+    #[test]
+    fn test_fast_reroot_and_similarities_bit_exact() {
+        for n in [6usize, 25, 80] {
+            let aln = dummy_aln(n);
+            let mut dm_in = SymMatrix::new(n);
+            let mut st = 123456789u64 ^ (n as u64);
+            for i in 1..=n {
+                for j in (i + 1)..=n {
+                    st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let d = (((st >> 33) % 1000) as f64) / 1000.0;
+                    dm_in.set(i, j, d);
+                }
+            }
+            let tree = generate_nj_tree(&mut dm_in, 1, n);
+            let nj_newick = format_phylip_tree_nj(&tree, &aln, &dm_in, 1, n, None, &[], true);
+
+            for newick in [nj_newick, make_caterpillar_newick(n)] {
+                // Parse without rerooting to compare re_root selection directly against naive_calc_mean
+                let mut r = StrReader::new(&newick);
+                r.skip_space();
+                let mut raw_gt = GuideTree {
+                    nodes: Vec::with_capacity(3 * (n + 1)),
+                    ptrs: Vec::with_capacity(3 * (n + 1)),
+                    lptr: Vec::with_capacity(n + 1),
+                    olptr: vec![0; n],
+                    root: 0,
+                    rooted_tree: true,
+                    distance_tree: true,
+                };
+                let seq_tree = raw_gt.alloc();
+                raw_gt.create_tree(seq_tree, None, &mut r);
+                assert!(!raw_gt.rooted_tree);
+
+                // Compute naive selection
+                let mut naive_root_ptr = seq_tree;
+                let mut naive_min_diff = 0.0f32;
+                let mut naive_min_depth = 1.0f32;
+                let mut first = true;
+                for &p in &raw_gt.ptrs {
+                    if raw_gt.nodes[p].parent.is_none() {
+                        continue;
+                    }
+                    let (diff, max_dist) = naive_calc_mean(&raw_gt, p);
+                    if diff == 0.0 || (diff > 0.0 && diff < 2.0 * raw_gt.nodes[p].dist) {
+                        if max_dist < naive_min_depth || first {
+                            first = false;
+                            naive_root_ptr = p;
+                            naive_min_depth = max_dist;
+                            naive_min_diff = diff;
+                        }
+                    }
+                }
+                if naive_root_ptr == seq_tree {
+                    let l = raw_gt.nodes[naive_root_ptr].left.unwrap();
+                    let r_c = raw_gt.nodes[naive_root_ptr].right.unwrap();
+                    naive_min_diff = raw_gt.nodes[l].dist + raw_gt.nodes[r_c].dist;
+                    naive_root_ptr = r_c;
+                }
+                let mut naive_gt = GuideTree {
+                    nodes: raw_gt.nodes.clone(),
+                    ptrs: raw_gt.ptrs.clone(),
+                    lptr: raw_gt.lptr.clone(),
+                    olptr: raw_gt.olptr.clone(),
+                    root: 0,
+                    rooted_tree: raw_gt.rooted_tree,
+                    distance_tree: raw_gt.distance_tree,
+                };
+                naive_gt.root = naive_gt.insert_root(naive_root_ptr, naive_min_diff);
+
+                // Compare with fast GuideTree::from_newick
+                let fast_gt = GuideTree::from_newick(&newick, &aln).expect("from_newick");
+                assert_eq!(fast_gt.root, naive_gt.root);
+                assert_eq!(fast_gt.nodes.len(), naive_gt.nodes.len());
+                for idx in 0..fast_gt.nodes.len() {
+                    assert_eq!(
+                        fast_gt.nodes[idx].dist.to_bits(),
+                        naive_gt.nodes[idx].dist.to_bits(),
+                        "reroot dist mismatch at node {idx} (n={n})"
+                    );
+                    assert_eq!(fast_gt.nodes[idx].left, naive_gt.nodes[idx].left);
+                    assert_eq!(fast_gt.nodes[idx].right, naive_gt.nodes[idx].right);
+                    assert_eq!(fast_gt.nodes[idx].parent, naive_gt.nodes[idx].parent);
+                }
+
+                // Compare calc_similarities bit-for-bit
+                let mut fast_sim = SymMatrix::new(n);
+                fast_gt.calc_similarities(n, &mut fast_sim);
+                let naive_sim = naive_calc_similarities(&fast_gt, n);
+                for i in 1..=n {
+                    for j in 1..=n {
+                        assert_eq!(
+                            fast_sim.get(i, j).to_bits(),
+                            naive_sim.get(i, j).to_bits(),
+                            "calc_similarities mismatch at ({i},{j}) n={n}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
