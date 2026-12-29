@@ -1,4 +1,4 @@
-name: MAFFT HomFam FFT-NS-2
+name: MAFFT HomFam distance comparison
 on:
   pull_request:
     paths:
@@ -20,7 +20,8 @@ jobs:
           cd tools/mafft-fast
           cargo test --locked -p mafft-tree -p mafft-core -p mafft-rs --lib fft_ns2_
           cargo test --locked -p mafft-tree --lib guide_tree_takes_the_original_row_allocations
-          cargo test --locked -p mafft-tree --lib top16
+          cargo test --locked -p mafft-tree --lib postings_compare_every_distance_bit
+          FASTBIO_MAFFT_BITS=1 cargo test --locked -p mafft-tree --lib distance::
       - name: Pin the public SDR 3k input
         run: |
           set -euo pipefail
@@ -58,10 +59,19 @@ jobs:
           done
       - name: Measure time and RSS and compare every output
         run: |
-          printf '%s\n' '#!/bin/sh' 'export FASTBIO_MAFFT_TOP16=1' "exec \"$PWD/tools/mafft-fast/target/release/mafft-fast\" \"\$@\"" > shortlist
-          chmod +x shortlist
+          for spec in postings:POSTINGS masks:BITS combined:POSTINGS,BITS all:POSTINGS,BITS,TOP16; do
+            dest=${spec%:*}
+            flags=${spec#*:}
+            {
+              echo '#!/bin/sh'
+              for f in ${flags//,/ }; do echo "export FASTBIO_MAFFT_$f=1"; done
+              echo "exec \"$PWD/tools/mafft-fast/target/release/mafft-fast\" \"\$@\""
+            } > "$dest"
+            chmod +x "$dest"
+          done
           lscpu | head -25
           python3 experiments/homfam/compare.py mafft sdr.fa --threads 2 \
             stock=stock/bin/mafft v10=v10/bin/mafft \
             current=base/tools/mafft-fast/target/release/mafft-fast \
-            candidate=tools/mafft-fast/target/release/mafft-fast top16="$PWD/shortlist"
+            candidate=tools/mafft-fast/target/release/mafft-fast \
+            postings=postings masks=masks combined=combined all=all

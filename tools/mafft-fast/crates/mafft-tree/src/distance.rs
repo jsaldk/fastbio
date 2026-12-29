@@ -261,6 +261,9 @@ fn naive_pair_score(
     score
 }
 
+mod bits;
+pub mod postings;
+
 /// One aligned row prepared for [`MsaDistance::distance`]: its self-score
 /// and the columns that hold a residue, computed once per row.
 ///
@@ -279,15 +282,16 @@ pub struct ScoredRow {
     pos: Vec<u32>,
     /// `amino_map` of the residue in each of those columns.
     code: Vec<u8>,
+    /// Optional residue masks. Empty on the default and sparse paths.
+    presence: Box<[u64]>,
 }
 
 /// [`scoring_matrix_distance`] for many pairs of rows of one alignment.
 ///
-/// Returns bit-identical values: the pair score adds the same terms in the
-/// same column order (a match score per column where both rows have a
-/// residue, `penalty` once per run of columns where exactly one row has a
-/// gap, columns where both have a gap skipped), and the self-scores come
-/// from the same function, called once per row instead of once per pair.
+/// The default pair score walks the residue lists in column order. The
+/// opt-in mask path combines exact integer terms only when every possible
+/// partial sum fits the exact range of f64. Both paths use the same
+/// per-row self scores, normalization, and clamping.
 pub struct MsaDistance<'m> {
     matrix: &'m [Vec<i32>],
     amino_map: &'m [u8; 256],
@@ -295,6 +299,7 @@ pub struct MsaDistance<'m> {
     nalpha: usize,
     /// `matrix` flattened row-major (`nalpha * nalpha`).
     flat: Vec<i32>,
+    use_bits: bool,
 }
 
 impl<'m> MsaDistance<'m> {
@@ -306,7 +311,8 @@ impl<'m> MsaDistance<'m> {
             return None;
         }
         let flat = matrix.iter().flat_map(|row| row.iter().copied()).collect();
-        Some(Self { matrix, amino_map, penalty, nalpha, flat })
+        let use_bits = matches!(std::env::var("FASTBIO_MAFFT_BITS").as_deref(), Ok("1"));
+        Some(Self { matrix, amino_map, penalty, nalpha, flat, use_bits })
     }
 
     /// Prepare one aligned row.
@@ -320,8 +326,14 @@ impl<'m> MsaDistance<'m> {
                 code.push(self.amino_map[c as usize]);
             }
         }
+        let presence = if self.use_bits {
+            bits::prepare(seq.len(), &pos)
+        } else {
+            Box::default()
+        };
         ScoredRow {
             len: seq.len(),
+            presence,
             self_score: self_score(seq, self.matrix, self.amino_map, self.penalty),
             pos,
             code,
@@ -336,7 +348,13 @@ impl<'m> MsaDistance<'m> {
         if bunbo == 0.0 {
             return 2.0;
         }
-        let score = self.pair_score(a, b);
+        let score = if self.use_bits && a.len == b.len
+            && !a.presence.is_empty() && !b.presence.is_empty()
+        {
+            bits::score(self, a, b)
+        } else {
+            self.pair_score(a, b)
+        };
         let mut d = (1.0 - score / bunbo) * 2.0;
         if d > 10.0 { d = 10.0; }
         if d < 0.0 { d = 0.0; }
