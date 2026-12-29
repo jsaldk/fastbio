@@ -4,7 +4,7 @@ An isolated CPU experiment for the search order of `find_nearest` in
 [FastBio's MAFFT tree builder](../../tools/mafft-fast/crates/mafft-tree/src/musclesupg.rs).
 It tests the candidate list idea from
 [fast-mafft](https://github.com/yih0nk/fast-mafft/blob/main/CHANGES.md).
-All three binaries use only GNU as, ld, SSE2 and Linux syscalls. Python
+All four binaries use only GNU as, ld, SSE2 and Linux syscalls. Python
 generates fixtures, runs a separate oracle and records measurements.
 
 ```sh
@@ -24,13 +24,13 @@ rescans the entire row. At equal distance, the forward interval wins over
 the lower interval, then the smaller index wins. No floating-point sums
 are reordered.
 
-**Scope.** The triangle is immutable within one invocation. Changing
+**Scan kernel scope.** The triangle is immutable within one invocation. Changing
 distances during a tree merge requires maintaining or invalidating the
 cache. Reusing these lists blindly across such updates would be incorrect.
 This measures one scan kernel on synthetic data. Full guide trees, HomFam
 alignments and default tool behaviour remain separate.
 
-## Binary protocol
+## Binary protocol for the scan binaries
 
 All fields are little-endian. Stdin starts with two unsigned 64-bit counts,
 `n` in 1..100000 and `rounds` in 1..1000000. The next n(n−1)/2 binary64
@@ -55,3 +55,41 @@ gets a warm-up then seven runs in alternating order. The report gives median
 elapsed milliseconds and maximum peak RSS in KiB. Dense fixtures use 95%
 to about 46% active rows. Sparse fixtures use 5%. An initial cache build
 can cost more than it saves on sparse masks.
+
+## Mixed-linkage guide tree
+
+`make tree` builds a separate dynamic guide-tree executable. Feed it a
+little-endian u64 leaf count (2 through 100000) and one strict upper
+triangle of binary64 distances in row order, then EOF. Distances must
+be finite and within [0, 10]. Malformed input exits 2 before any output.
+Each of the n−1 little-endian `<QQdd` output records gives the retained
+and retired representative indices (smaller first) and their respective
+branch lengths. Replaying these merges on singleton leaves recovers the
+ordered guide tree.
+
+`tree.s` uses one mutable triangle and O(n) auxiliary space. A single
+sequential pass builds both forward and lower minima, preferring forward
+on ties. After each merge only one distance changes for each other
+surviving row. Removing the retired representative before the update
+allows immediate exact repair of stale entries. The changing matrix uses
+one cached neighbour per row, independent of the static top-16 experiment.
+This code targets FastBio's default MAFFT mix (0.1) with separate SSE2
+multiplications and addition. Worst-case repeated rescans remain cubic.
+
+`make check` compares the complete merge stream against a two-phase Python
+oracle including ties and signed zeros. `python3 verify_tree.py ./tree`
+runs this part alone. Distance computation from FASTA and progressive
+alignment are outside this executable.
+
+## Replaying a HomFam distance matrix
+
+[The CI recipe](../../.github/workflows/homfam-tree.yml) copies the reference
+adapter into the mafft-tree examples and builds it against the current Rust
+implementation. It freezes the first-pass protein six-mer distances once,
+outside the measured region. The same bytes reach every program by stdin.
+One ordered output record captures both surviving and removed representative
+IDs and the exact binary64 branch lengths. A single disagreement fails the
+run. The baseline uses the existing borrowing API and stores membership
+vectors. Both costs are part of its reported RSS. Compare a consuming Rust
+build separately when testing the ownership change in #98. All paths include
+process launch and binary I/O. None of these tree timings includes alignment.
