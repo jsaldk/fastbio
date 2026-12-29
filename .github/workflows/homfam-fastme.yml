@@ -81,11 +81,14 @@ jobs:
       - name: Compare wall time, peak RSS and complete output bytes
         run: |
           set -euo pipefail
+          cp candidate ordered
           failed=0
           for run in 0 1 2 3; do
-            order=(stock current candidate)
-            if ((run % 2 == 0)); then order=(candidate current stock); fi
+            order=(stock current candidate ordered)
+            if ((run % 2 == 0)); then order=(ordered candidate current stock); fi
             for kind in "${order[@]}"; do
+              export FASTBIO_FASTME_BIONJ_ORDER=0
+              if [[ "$kind" == ordered ]]; then export FASTBIO_FASTME_BIONJ_ORDER=1; fi
               out="$kind.$run"
               flags=(-i fixed.phy -pp -m I -f 12 -T 1 -o "$out.nwk" -I "$out.info")
               /usr/bin/time -o perf -f "run=$run $kind wall=%e peak_KiB=%M" "./$kind" "${flags[@]}" >stdout.log 2>stderr.log || { tail stdout.log stderr.log; exit 1; }
@@ -95,13 +98,17 @@ jobs:
             done
             cmp current.0.nwk "current.$run.nwk" || failed=1
             cmp "current.$run.nwk" "candidate.$run.nwk" || failed=1
-            cmp "stock.$run.nwk" "candidate.$run.nwk" || failed=1
+            cmp "stock.$run.nwk" "ordered.$run.nwk" || failed=1
           done
           if (( failed )); then
             # Keep raw output differences visible. Diagnose tree construction
             # separately by handing the same saved matrix to both programs.
-            for kind in stock current candidate; do
+            for kind in stock current candidate ordered; do
+              export FASTBIO_FASTME_BIONJ_ORDER=0
+              if [[ "$kind" == ordered ]]; then export FASTBIO_FASTME_BIONJ_ORDER=1; fi
+              cmp "stock.0.nwk" "$kind.0.nwk" || echo "diagnosing $kind"
               head -c 160 "$kind.0.nwk"
+              tail -c 160 "$kind.0.nwk"
               echo
               "./$kind" -i current.phy -m I -f 12 -T 1 -o "$kind.common" -I "$kind.common.info"
               head -c 160 "$kind.common"
@@ -138,7 +145,7 @@ jobs:
               return edges
 
           for suffix in ['.1.nwk', '.common']:
-              a, b = [read_tree(k + suffix) for k in ['stock', 'candidate']]
+              a, b = [read_tree(k + suffix) for k in ['stock', 'ordered']]
               common = a.keys() & b.keys()
               print(suffix, 'stock_edges', len(a), 'candidate_edges', len(b),
                     'RF', len(a.keys() ^ b.keys()), 'common', len(common),

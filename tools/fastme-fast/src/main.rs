@@ -89,6 +89,19 @@ fn infer_consuming_matrix(
     infer_tree_from_matrix(&dm, opts, user_tree)
 }
 
+fn format_inferred_tree(tree: Tree, opts: &Options) -> String {
+    use crate::cli::{BranchMode, NniMode, TreeMethod};
+    if opts.method == TreeMethod::BioNj && opts.user_tree.is_none()
+        && opts.nni == NniMode::None && !opts.spr && opts.bootstrap == 0
+        && opts.branch_mode == BranchMode::None
+        && std::env::var("FASTBIO_FASTME_BIONJ_ORDER").as_deref() == Ok("1")
+    {
+        tree.into_bionj_newick(opts.precision)
+    } else {
+        tree.to_newick(opts.precision, false)
+    }
+}
+
 fn run(opts: Options) -> Result<(), String> {
     let t_start = Instant::now();
     configure_threads(opts.threads)?;
@@ -136,7 +149,7 @@ fn run(opts: Options) -> Result<(), String> {
                             None => None,
                         };
                         let (tree, log) = infer_consuming_matrix(dm, &opts, ut.as_ref());
-                        Ok((tree.to_newick(opts.precision, false), log))
+                        Ok((format_inferred_tree(tree, &opts), log))
                     })
                     .collect();
                 for (nwk, log) in results? {
@@ -153,7 +166,7 @@ fn run(opts: Options) -> Result<(), String> {
                         None => None,
                     };
                     let (tree, log) = infer_consuming_matrix(dm, &opts, ut.as_ref());
-                    out_trees.push(tree.to_newick(opts.precision, false));
+                    out_trees.push(format_inferred_tree(tree, &opts));
                     dataset_logs.push(log);
                 }
             }
@@ -195,7 +208,7 @@ fn run(opts: Options) -> Result<(), String> {
                     out_boot_trees.extend(boots);
                     out_trees.push(tree.to_newick(opts.precision, true));
                 } else {
-                    out_trees.push(tree.to_newick(opts.precision, false));
+                    out_trees.push(format_inferred_tree(tree, &opts));
                 }
                 dataset_logs.push(log);
             }
@@ -274,6 +287,15 @@ TaxD  0.4 0.35 0.2 0.0 0.3
 TaxE  0.5 0.45 0.4 0.3 0.0
 ";
         parse_distance_matrices(text, 1).unwrap().pop().unwrap()
+    }
+
+    #[test]
+    fn stock_order_recovers_surviving_slots_and_final_root() {
+        let mut tree = Tree::with_leaves(["A", "B", "C", "D", "E"].map(String::from).to_vec());
+        for (u, v) in [(5, 0), (5, 2), (6, 3), (6, 4), (7, 6), (7, 5), (7, 1)] {
+            tree.add_edge(u, v, 1.0);
+        }
+        assert_eq!(tree.into_bionj_newick(1), "((B:1.0,(C:1.0,A:1.0):1.0):1.0,D:1.0,E:1.0);");
     }
 
     #[test]
