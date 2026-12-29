@@ -25,36 +25,51 @@ pub struct Candidate {
 pub fn get_top_candidates(correlation: &[f64], n: usize) -> Vec<Candidate> {
     let nlen2 = correlation.len();
     let nlen4 = nlen2 / 2;
-
-    let mut scores = correlation.to_vec();
-    let mut candidates = Vec::with_capacity(n);
-
-    for _ in 0..n {
-        // C's `getKouho` (fftFunctions.c:104-114) uses a strict `>` comparison
-        // when scanning the correlation array — so among tied peaks, the
-        // FIRST (smallest-index) wins. `Iterator::max_by` returns the LAST
-        // among equals, which inverts the tie-break and shifts FFT anchors
-        // by one column on inputs whose normalized matrix lands two
-        // correlation peaks within FP rounding distance (e.g. `--bl 50` step
-        // 33, `--jtt 100` FFT, `--tm * (FFT)`).
-        let mut best_idx = 0usize;
-        let mut best_score = f64::NEG_INFINITY;
-        for (i, &s) in scores.iter().enumerate() {
-            if s > best_score {
-                best_idx = i;
-                best_score = s;
-            }
-        }
-
-        // Suppress this peak
-        scores[best_idx] = f64::NEG_INFINITY;
-
-        candidates.push(Candidate {
-            lag: best_idx as i32 - nlen4 as i32,
-            score: best_score,
-        });
+    if n == 0 {
+        return Vec::new();
     }
 
+    // Single-pass bounded top-n selection (descending score, smallest index on
+    // ties, matching C's strict `>` scans in `getKouho` bit-for-bit without
+    // cloning `correlation` or running `n` full linear scans).
+    let mut top: Vec<(usize, f64)> = Vec::with_capacity(n + 1);
+    let mut min_score = f64::NEG_INFINITY;
+    for (i, &s) in correlation.iter().enumerate() {
+        if !(s > f64::NEG_INFINITY) {
+            continue;
+        }
+        if top.len() == n && !(s > min_score) {
+            continue;
+        }
+        // Insert keeping descending score, ascending index on equal score.
+        let pos = top
+            .iter()
+            .position(|&(idx, sc)| s > sc || (s == sc && i < idx))
+            .unwrap_or(top.len());
+        if pos < n {
+            if top.len() == n {
+                top.pop();
+            }
+            top.insert(pos, (i, s));
+            if top.len() == n {
+                min_score = top[n - 1].1;
+            }
+        }
+    }
+
+    let mut candidates = Vec::with_capacity(n);
+    for (idx, score) in top {
+        candidates.push(Candidate {
+            lag: idx as i32 - nlen4 as i32,
+            score,
+        });
+    }
+    while candidates.len() < n {
+        candidates.push(Candidate {
+            lag: -(nlen4 as i32),
+            score: f64::NEG_INFINITY,
+        });
+    }
     candidates
 }
 

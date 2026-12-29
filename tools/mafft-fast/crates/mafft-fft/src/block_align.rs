@@ -59,14 +59,25 @@ pub fn block_align(
             // not `maxi` — see fftFunctions.c:470.
             let mut pointi: usize = 0;
             let mut maxi: f64 = 0.0;
-            let klim_j = (j as i32 - 2).max(0) as usize;
-            for k in 0..klim_j {
-                // permit() == 0 in production C → skip iff (k != 0 AND
-                // k < ncut-1 AND j < ncut-1).
-                if k != 0 && k < ncut - 1 && j < ncut - 1 { continue; }
-                if dp[i - 1][k] > maxj_state {
-                    pointi = k;
-                    maxi = dp[i - 1][k];
+            let klim_j = j.saturating_sub(2);
+            if klim_j > 0 {
+                // permit() == 0 skips all 0 < k < ncut - 1 when j < ncut - 1,
+                // so only k == 0 runs unless j == ncut - 1 (O(ncut^2) total).
+                if j < ncut - 1 {
+                    let v0 = dp[i - 1][0];
+                    if v0 > maxj_state {
+                        pointi = 0;
+                        maxi = v0;
+                    }
+                } else {
+                    let row = &dp[i - 1];
+                    for k in 0..klim_j {
+                        let v = row[k];
+                        if v > maxj_state {
+                            pointi = k;
+                            maxi = v;
+                        }
+                    }
                 }
             }
 
@@ -76,12 +87,22 @@ pub fn block_align(
             // NEXT (i, j) iteration's first loop.
             let mut pointj: usize = 0;
             let mut maxj: f64 = 0.0;
-            let klim_i = (i as i32 - 2).max(0) as usize;
-            for k in 0..klim_i {
-                if k != 0 && k < ncut - 1 && i < ncut - 1 { continue; }
-                if dp[k][j - 1] > maxj {
-                    pointj = k;
-                    maxj = dp[k][j - 1];
+            let klim_i = i.saturating_sub(2);
+            if klim_i > 0 {
+                if i < ncut - 1 {
+                    let v0 = dp[0][j - 1];
+                    if v0 > maxj {
+                        pointj = 0;
+                        maxj = v0;
+                    }
+                } else {
+                    for k in 0..klim_i {
+                        let v = dp[k][j - 1];
+                        if v > maxj {
+                            pointj = k;
+                            maxj = v;
+                        }
+                    }
                 }
             }
 

@@ -232,15 +232,28 @@ pub fn global_align(
         let fpenalty_ex_i = if i < n { f_ext } else { 0.0 };
 
         if !try_warp {
-            // The same cell body as the general loop below with the warp
-            // branches removed and every buffer re-sliced to `last_j` cells
-            // so the indexing is bounds-check free. Comparisons, operands
-            // and their order are unchanged.
             let ijp_row = &mut ijp[i][..last_j];
             let prev = &previousw[..last_j];
             let cur = &mut currentw[..last_j];
             let m_s = &mut m_arr[..last_j];
             let mp_s = &mut mp_arr[..last_j];
+            #[cfg(target_arch = "x86_64")]
+            if f_ext == 0.0
+                && fpenalty_ex_i == 0.0
+                && crate::simd_dp::simd_dp_enabled()
+                && last_j >= 5
+                && n < (1 << 28)
+                && m < (1 << 28)
+                && f_open.is_finite()
+                && mi.is_finite()
+            {
+                unsafe {
+                    crate::simd_dp::gdp_row_avx2(
+                        last_j, i, f_open, ijp_row, cur, prev, m_s, mp_s, &mut mi, &mut mpi,
+                    );
+                }
+                continue;
+            }
             for j in 1..last_j {
                 let prev_diag = prev[j - 1];
                 wm = prev_diag;

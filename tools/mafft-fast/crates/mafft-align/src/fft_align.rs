@@ -203,33 +203,65 @@ pub fn find_fft_anchors(
     // (`Falign.c:1310`) and break on first empty `tmpint == 0`
     // (`Falign.c:1330`). `Falign_udpari_long` leaves that break commented
     // out (`Falign.c:2999`) and walks every candidate.
+    // Pre-extract sparse non-zero profile columns once across all candidate lags.
+    let nalpha = prof1.nalphabets.min(prof2.nalphabets).min(site_matrix.len());
+    let (sp1_off, sp1_ent) = build_sparse_site_profile(&prof1.freqs, n, nalpha);
+    let (sp2_off, sp2_ent) = build_sparse_site_profile(&prof2.freqs, m, nalpha);
+
     struct PairSeg { center1: usize, center2: usize, score: f64 }
     let mut all: Vec<PairSeg> = Vec::new();
-    for cand in &candidates {
-        let lag = cand.lag;
-        if lag <= -(n as i32) || lag >= m as i32 { continue; }
-        let shifted_scores = shift_and_score(prof1, prof2, site_matrix, lag, params.total_eff);
-        let segments = alignable_segments(&shifted_scores, &params.segment_params);
-        if segments.is_empty() {
-            if params.udpari_long {
-                continue;
-            }
-            break; // C Falign: `if(tmpint == 0) break;`
+    if params.udpari_long && candidates.len() >= 16 && crate::parallel_enabled() {
+        use rayon::prelude::*;
+        let per_cand: Vec<Vec<PairSeg>> = candidates
+            .par_iter()
+            .map(|cand| {
+                let lag = cand.lag;
+                if lag <= -(n as i32) || lag >= m as i32 {
+                    return Vec::new();
+                }
+                let shifted_scores = shift_and_score_sparse(
+                    n, m, &sp1_off, &sp1_ent, &sp2_off, &sp2_ent, site_matrix, lag, params.total_eff,
+                );
+                let segments = alignable_segments(&shifted_scores, &params.segment_params);
+                let mut out = Vec::with_capacity(segments.len());
+                for seg in segments {
+                    let (c1, c2_signed): (usize, i32) = if lag >= 0 {
+                        (seg.center, seg.center as i32 + lag)
+                    } else {
+                        ((seg.center as i32 - lag) as usize, seg.center as i32)
+                    };
+                    if c1 >= n || c2_signed < 0 || (c2_signed as usize) >= m { continue; }
+                    out.push(PairSeg { center1: c1, center2: c2_signed as usize, score: seg.score });
+                }
+                out
+            })
+            .collect();
+        for chunk in per_cand {
+            all.extend(chunk);
         }
-        for seg in segments {
-            // shift_and_score's `seg.center` is in the shifted-frame:
-            //   lag >= 0: index in prof1 → seq1_idx = center, seq2_idx = center + lag
-            //   lag <  0: index in prof2 → seq2_idx = center, seq1_idx = center - lag
-            // Either way `seq2_idx - seq1_idx == lag`. Mirrors C's segment1/2
-            // mapping in Falign.c:540-563 and the same mapping in
-            // `Falign_udpari_long` (`Falign.c:3009-3031`).
-            let (c1, c2_signed): (usize, i32) = if lag >= 0 {
-                (seg.center, seg.center as i32 + lag)
-            } else {
-                ((seg.center as i32 - lag) as usize, seg.center as i32)
-            };
-            if c1 >= n || c2_signed < 0 || (c2_signed as usize) >= m { continue; }
-            all.push(PairSeg { center1: c1, center2: c2_signed as usize, score: seg.score });
+    } else {
+        for cand in &candidates {
+            let lag = cand.lag;
+            if lag <= -(n as i32) || lag >= m as i32 { continue; }
+            let shifted_scores = shift_and_score_sparse(
+                n, m, &sp1_off, &sp1_ent, &sp2_off, &sp2_ent, site_matrix, lag, params.total_eff,
+            );
+            let segments = alignable_segments(&shifted_scores, &params.segment_params);
+            if segments.is_empty() {
+                if params.udpari_long {
+                    continue;
+                }
+                break; // C Falign: `if(tmpint == 0) break;`
+            }
+            for seg in segments {
+                let (c1, c2_signed): (usize, i32) = if lag >= 0 {
+                    (seg.center, seg.center as i32 + lag)
+                } else {
+                    ((seg.center as i32 - lag) as usize, seg.center as i32)
+                };
+                if c1 >= n || c2_signed < 0 || (c2_signed as usize) >= m { continue; }
+                all.push(PairSeg { center1: c1, center2: c2_signed as usize, score: seg.score });
+            }
         }
     }
 
@@ -423,6 +455,70 @@ fn profile_to_property_channels(
 ///   `lag <  0`: `min(prof1.length + lag, prof2.length)`
 /// scores beyond that range are absent — segment detection sees only valid
 /// overlap, not zero-padding.
+fn build_sparse_site_profile(
+    freqs: &[Vec<f64>],
+    len: usize,
+    nalpha: usize,
+) -> (Vec<usize>, Vec<(usize, f64)>) {
+    let mut off = Vec::with_capacity(len + 1);
+    let mut ent = Vec::with_capacity(len * 2);
+    for col in &freqs[..len] {
+        off.push(ent.len());
+        for (k, &v) in col[..nalpha].iter().enumerate() {
+            if v != 0.0 {
+                ent.push((k, v));
+            }
+        }
+    }
+    off.push(ent.len());
+    (off, ent)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shift_and_score_sparse(
+    n: usize,
+    m: usize,
+    sp1_off: &[usize],
+    sp1_ent: &[(usize, f64)],
+    sp2_off: &[usize],
+    sp2_ent: &[(usize, f64)],
+    matrix: &[Vec<f64>],
+    lag: i32,
+    total_eff: f64,
+) -> Vec<f64> {
+    let n_i = n as i32;
+    let m_i = m as i32;
+    let valid_len = if lag >= 0 {
+        n_i.min(m_i - lag).max(0)
+    } else {
+        (n_i + lag).min(m_i).max(0)
+    } as usize;
+    let mut scores = vec![0.0f64; valid_len];
+    let (off1, off2) = if lag >= 0 {
+        (0usize, lag as usize)
+    } else {
+        ((-lag) as usize, 0usize)
+    };
+    for idx in 0..valid_len {
+        let i = idx + off1;
+        let j = idx + off2;
+        let e1 = &sp1_ent[sp1_off[i]..sp1_off[i + 1]];
+        let e2 = &sp2_ent[sp2_off[j]..sp2_off[j + 1]];
+        let mut s = 0.0f64;
+        for &(k, p1) in e1 {
+            let row = &matrix[k];
+            let rlen = row.len();
+            for &(l, p2) in e2 {
+                if l < rlen {
+                    s = fmadd(row[l] * p1, p2, s);
+                }
+            }
+        }
+        scores[idx] = s / total_eff;
+    }
+    scores
+}
+
 fn shift_and_score(
     prof1: &Profile,
     prof2: &Profile,

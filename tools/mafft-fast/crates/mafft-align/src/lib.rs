@@ -11,6 +11,7 @@ mod global;
 mod local;
 mod genaffine;
 mod profile;
+pub mod simd_dp;
 mod multimtx;
 mod fft_align;
 mod constraints;
