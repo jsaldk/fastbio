@@ -6,6 +6,8 @@
 /// nearest-neighbor cache for O(n²) performance, a doubly-linked list
 /// for efficient cluster removal, and configurable distance update functions.
 
+mod candidates;
+use candidates::Candidates;
 use mafft_types::fp::fmadd;
 use crate::distance::DistanceMatrix;
 use crate::topology::{JoinStep, Topology};
@@ -67,6 +69,15 @@ pub fn musclesupg(dist: &DistanceMatrix, method: ClusterMethod) -> Topology {
 /// row can be freed immediately. The distance arithmetic and visit order
 /// are shared with the borrowing entry point.
 pub fn musclesupg_owned(dist: DistanceMatrix, method: ClusterMethod) -> Topology {
+    // Separate specializations keep the default merge loop free of cache work.
+    if matches!(std::env::var("FASTBIO_MAFFT_TOP16").as_deref(), Ok("1")) {
+        build::<true>(dist, method)
+    } else {
+        build::<false>(dist, method)
+    }
+}
+
+fn build<const CACHE: bool>(dist: DistanceMatrix, method: ClusterMethod) -> Topology {
     let n = dist.nseq;
     if n <= 1 {
         return Topology::new(n);
@@ -95,9 +106,10 @@ pub fn musclesupg_owned(dist: DistanceMatrix, method: ClusterMethod) -> Topology
     let mut mindisfrom = vec![f64::MAX; n];
     let mut nearest = vec![0usize; n];
 
+    let mut candidates = if CACHE { vec![Candidates::default(); n] } else { Vec::new() };
     // Initialize nearest neighbors
     for i in 0..n {
-        find_nearest(i, &eff, &active, n, &mut mindisfrom[i], &mut nearest[i]);
+        rescan::<CACHE>(i, &eff, &active, &mut candidates, &mut mindisfrom[i], &mut nearest[i]);
     }
 
     // Cluster tracking
@@ -130,7 +142,7 @@ pub fn musclesupg_owned(dist: DistanceMatrix, method: ClusterMethod) -> Topology
         let jm = nearest[im];
         if !active[jm] {
             // Nearest was invalidated, recompute and retry (don't count as a step)
-            find_nearest(im, &eff, &active, n, &mut mindisfrom[im], &mut nearest[im]);
+            rescan::<CACHE>(im, &eff, &active, &mut candidates, &mut mindisfrom[im], &mut nearest[im]);
             continue;
         }
 
@@ -156,6 +168,10 @@ pub fn musclesupg_owned(dist: DistanceMatrix, method: ClusterMethod) -> Topology
             right_length: right_len,
         });
 
+        // All of im's edges change. Its next rescan must rebuild the bound.
+        if CACHE {
+            candidates[im].invalidate();
+        }
         // Update distances: merge jm into im  (C lines 8248-8298)
         mindisfrom[im] = 999.9; // C uses 999.9 (mltaln9.c:8249)
 
@@ -171,6 +187,9 @@ pub fn musclesupg_owned(dist: DistanceMatrix, method: ClusterMethod) -> Topology
             let new_dist = method.compute(d_im, d_jm);
 
             set_half(&mut eff, i, im, new_dist);
+            if CACHE {
+                candidates[i].changed(i, im, jm, new_dist, &active);
+            }
 
             // C lines 8283-8296: update nearest cache
             if new_dist < mindisfrom[i] {
@@ -206,7 +225,7 @@ pub fn musclesupg_owned(dist: DistanceMatrix, method: ClusterMethod) -> Topology
             if active[i] && nearest[i] == im {
                 let d = get_half(&eff, i, im);
                 if d > mindisfrom[i] {
-                    find_nearest(i, &eff, &active, n, &mut mindisfrom[i], &mut nearest[i]);
+                    rescan::<CACHE>(i, &eff, &active, &mut candidates, &mut mindisfrom[i], &mut nearest[i]);
                 }
             }
             idx = next[i];
@@ -240,6 +259,22 @@ fn set_half(eff: &mut [Option<Vec<f64>>], i: usize, j: usize, val: f64) {
         if hi - lo - 1 < row.len() {
             row[hi - lo - 1] = val;
         }
+    }
+}
+
+#[inline]
+fn rescan<const CACHE: bool>(
+    pos: usize,
+    eff: &[Option<Vec<f64>>],
+    active: &[bool],
+    candidates: &mut [Candidates],
+    distance: &mut f64,
+    nearest: &mut usize,
+) {
+    if CACHE {
+        (*distance, *nearest) = candidates[pos].nearest(pos, eff, active);
+    } else {
+        find_nearest(pos, eff, active, active.len(), distance, nearest);
     }
 }
 
@@ -287,6 +322,57 @@ fn find_nearest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compare_top16(dm: &DistanceMatrix) {
+        for method in [ClusterMethod::Minimum, ClusterMethod::Average, ClusterMethod::default()] {
+            let plain = build::<false>(dm.clone(), method);
+            let cached = build::<true>(dm.clone(), method);
+            assert_eq!(plain.nseq, cached.nseq);
+            assert_eq!(plain.steps.len(), cached.steps.len());
+            for (p, c) in plain.steps.iter().zip(&cached.steps) {
+                assert_eq!(p.left, c.left);
+                assert_eq!(p.right, c.right);
+                assert_eq!(p.left_length.to_bits(), c.left_length.to_bits());
+                assert_eq!(p.right_length.to_bits(), c.right_length.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn top16_exhaustive_small_trees() {
+        for n in 0usize..=5 {
+            let pairs = n * n.saturating_sub(1) / 2;
+            for mut bits in 0..(1usize << pairs) {
+                let mut dm = DistanceMatrix::new(n);
+                for i in 0..n {
+                    for j in i + 1..n {
+                        dm.set(i, j, if bits & 1 == 0 { 0.125 } else { 0.75 });
+                        bits >>= 1;
+                    }
+                }
+                compare_top16(&dm);
+            }
+        }
+    }
+
+    #[test]
+    fn top16_over_capacity_tree_bits() {
+        let mut state = 0xcef80d621b2a9087u64;
+        for n in [16, 17, 18, 19, 32, 63, 96] {
+            for levels in [1, 2, 5, 37, 1 << 20] {
+                let mut dm = DistanceMatrix::new(n);
+                for i in 0..n {
+                    for j in i + 1..n {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        dm.set(i, j, (state % levels) as f64 / levels as f64);
+                    }
+                }
+                compare_top16(&dm);
+            }
+        }
+    }
 
     #[test]
     fn musclesupg_two_sequences() {
