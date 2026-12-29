@@ -4,3 +4,6 @@
 /*.o
 /__pycache__/
 /tree
+/tree_top16
+/mafft_asm
+/mafft_asm_compact
