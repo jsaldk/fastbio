@@ -539,6 +539,81 @@ fn cpu_mst_duplicates_and_multithread_match_exact_prim() {
     assert_eq!(tree_1t, ref_tree, "1t cpu_boruvka_mst diverged from exact Prim reference");
 }
 
+#[test]
+fn streaming_fasta_writer_preserves_order_wrapping_and_trimming() {
+    use famsa_fast::sequence::write_fasta_from_col_maps;
+    use std::fs;
+
+    // 140 sequences across multiple batches/chunks, width 135 (3 wrapped lines: 60 + 60 + 15),
+    // shuffled original_no vs sorted index.
+    let width = 135usize;
+    let n = 140usize;
+    let mut sorted_seqs = Vec::with_capacity(n);
+    let mut col_maps = Vec::with_capacity(n);
+    for si in 0..n {
+        let orig = n - 1 - si;
+        let raw = b"ARNDCQEGHILKMFPSTWYV";
+        let mut s = make_seq(&format!("seq_{orig}"), raw, orig);
+        s.sequence_no = si;
+        sorted_seqs.push(s);
+        let base = si % 5;
+        let cmap: Vec<u32> = (0..raw.len()).map(|k| (base + k * 6) as u32).collect();
+        col_maps.push(cmap);
+    }
+    let s2u: Vec<usize> = (0..n).collect();
+    let tmp_dir = std::env::temp_dir();
+    let out_path = tmp_dir.join(format!("famsa_stream_test_{}.fa", std::process::id()));
+    let trim_path = tmp_dir.join(format!("famsa_stream_trim_{}.fa", std::process::id()));
+
+    write_fasta_from_col_maps(
+        out_path.to_str().unwrap(),
+        &sorted_seqs,
+        &s2u,
+        &col_maps,
+        width,
+        false,
+        0,
+        None,
+    )
+    .unwrap();
+    let written = fs::read_to_string(&out_path).unwrap();
+    let _ = fs::remove_file(&out_path);
+
+    let mut expected = String::new();
+    for orig in 0..n {
+        let si = n - 1 - orig;
+        let mut row = vec![b'-'; width];
+        let mut extra = 0usize;
+        for (pos, &col) in col_maps[si].iter().enumerate() {
+            row[col as usize] = sorted_seqs[si].decode_residue(pos, &mut extra);
+        }
+        expected.push_str(&sorted_seqs[si].id);
+        expected.push('\n');
+        for line in row.chunks(60) {
+            expected.push_str(std::str::from_utf8(line).unwrap());
+            expected.push('\n');
+        }
+    }
+    assert_eq!(written, expected);
+
+    write_fasta_from_col_maps(
+        trim_path.to_str().unwrap(),
+        &sorted_seqs,
+        &s2u,
+        &col_maps,
+        width,
+        false,
+        0,
+        Some(0.25),
+    )
+    .unwrap();
+    let trimmed = fs::read_to_string(&trim_path).unwrap();
+    let _ = fs::remove_file(&trim_path);
+    // Every column has at most 28/140 = 0.20 < 0.25 occupancy, so trimmed lines are empty after header.
+    let expected_trim: String = (0..n).map(|orig| format!(">seq_{orig}\n")).collect();
+    assert_eq!(trimmed, expected_trim);
+}
+
 // Point FAMSA_252_TEST_DIR at FAMSA v2.5.2's test/adeno_fiber directory.
 // Compare complete Newick bytes, not just the undirected MST weight.
 #[test]

@@ -5,8 +5,9 @@
 
 use super::batches::compute_node_depths;
 use super::{
-    align_prof_prof_ordered, construct_merged_profile, detect_single_ungapped, dp_cell_edge,
-    dp_gap_cont, dp_gap_start, should_swap_profiles, DpScratch, Profile, DIR_D, DIR_H, DIR_V,
+    align_prof_prof_owned, construct_merged_profile, construct_merged_profile_in_place,
+    detect_single_ungapped, dp_cell_edge, dp_gap_cont, dp_gap_start, should_swap_profiles,
+    DpScratch, Profile, DIR_D, DIR_H, DIR_V,
 };
 use crate::lcs::{
     famsa_cpu_dp_dot_row, famsa_cpu_dp_row_profprof, famsa_cpu_dp_row_seqprof,
@@ -23,8 +24,8 @@ use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
-const BLOCK_ROWS: usize = 16;
 const SCRATCH_DP_CAP_BYTES: usize = 32 * 1024 * 1024;
+const WF_POOL_DP_CAP_BYTES: usize = 64 * 1024 * 1024;
 
 #[repr(align(64))]
 struct BandProgress {
@@ -67,6 +68,7 @@ pub(super) struct WavefrontJob {
     gap_term_open: i64,
     gap_term_ext: i64,
     stride: usize,
+    block_rows: usize,
     bands: Vec<(usize, usize)>,
     row0_h: Vec<i64>,
     mode: WavefrontMode,
@@ -85,8 +87,8 @@ pub(super) struct WavefrontJob {
 //   and read only by band `b + 1` after `progress[b].done_row.load(Acquire) >= row_end`.
 unsafe impl Sync for WavefrontJob {}
 
-fn compute_bands(w2: usize, max_k: usize) -> Vec<(usize, usize)> {
-    let k = max_k.min(w2 / 128).max(1);
+fn compute_bands(w1: usize, w2: usize, max_k: usize) -> Vec<(usize, usize)> {
+    let k = max_k.min(w2 / 128).min(w1 / 4).max(1);
     let mut bands = Vec::with_capacity(k);
     let mut lo = 1usize;
     for b in 1..k {
@@ -106,16 +108,23 @@ fn compute_bands(w2: usize, max_k: usize) -> Vec<(usize, usize)> {
 }
 
 impl WavefrontJob {
-    pub(super) fn new(a: Profile, b: Profile, params: &Params, max_k: usize) -> Result<Self, (Profile, Profile)> {
+    pub(super) fn new(
+        a: Profile,
+        b: Profile,
+        params: &Params,
+        max_k: usize,
+        mut dp_mat: Vec<u8>,
+    ) -> Result<Self, (Profile, Profile, Vec<u8>)> {
         let w1 = a.width;
         let w2 = b.width;
         if w1 < 16 || w2 < 256 || max_k < 2 || (a.n_seqs == 1 && b.n_seqs == 1) {
-            return Err((a, b));
+            return Err((a, b, dp_mat));
         }
-        let bands = compute_bands(w2, max_k);
+        let bands = compute_bands(w1, w2, max_k);
         if bands.len() < 2 {
-            return Err((a, b));
+            return Err((a, b, dp_mat));
         }
+        let block_rows = (w1 / (4 * bands.len())).clamp(4, 16);
 
         let mut seq1_syms = Vec::new();
         let is_seq_prof = detect_single_ungapped(&a, &mut seq1_syms);
@@ -186,7 +195,10 @@ impl WavefrontJob {
 
         // Pad row stride to 64-byte alignment so band boundaries never share cache lines.
         let stride = (w2 + 1 + 63) & !63;
-        let mut dp_mat = vec![0u8; (w1 + 1) * stride];
+        let needed = (w1 + 1) * stride;
+        if dp_mat.len() < needed {
+            dp_mat.resize(needed, 0);
+        }
         let card1 = a.n_seqs as i64;
         let mut row0_h = vec![-SCORE_INF; w2 + 1];
         dp_mat[0] = 0;
@@ -227,6 +239,7 @@ impl WavefrontJob {
             gap_term_open: params.gap_term_open,
             gap_term_ext: params.gap_term_ext,
             stride,
+            block_rows,
             bands,
             row0_h,
             mode,
@@ -264,7 +277,6 @@ impl WavefrontJob {
         let gap_term_ext = self.gap_term_ext;
 
         // Band-local precomputation (hot in this core's L1/L2 cache).
-        let mut p2_n_sym = vec![0i64; local_stride];
         let mut v_gap_start = vec![0i64; local_stride];
         let mut v_gap_cont = vec![0i64; local_stride];
         let mut gaps_p2_change = vec![0i64; local_stride];
@@ -272,11 +284,6 @@ impl WavefrontJob {
         for lj in 1..=local_w {
             let gj = col_lo + lj - 1;
             let c2 = &self.b.counters[gj];
-            let mut n_sym = 0i64;
-            for &v in c2.iter().take(NO_AMINOACIDS) {
-                n_sym += v as i64;
-            }
-            p2_n_sym[lj] = n_sym;
             let (so, se, sto, ste) = dp_gap_start(gj, w2, self.b.n_seqs, &self.b);
             let (ce, cte) = dp_gap_cont(gj, w2, self.b.n_seqs, &self.b);
             v_gap_start[lj] =
@@ -341,10 +348,11 @@ impl WavefrontJob {
 
                 let p1_gto_card2 = gap_term_open * card2;
                 let p1_gte_card2 = gap_term_ext * card2;
+                let block_rows = self.block_rows;
 
                 let mut row_start = 1usize;
                 while row_start <= w1 {
-                    let row_end = (row_start + BLOCK_ROWS - 1).min(w1);
+                    let row_end = (row_start + block_rows - 1).min(w1);
                     if band_idx > 0 {
                         let mut spins = 0u32;
                         while self.progress[band_idx - 1].done_row.load(Ordering::Acquire) < row_end
@@ -452,18 +460,27 @@ impl WavefrontJob {
                 }
             }
             WavefrontMode::ProfProf { rows } => {
+                let mut p2_n_sym = vec![0i64; local_stride];
                 let mut s2_soa = vec![0i64; NO_AMINOACIDS_AND_GAPS * local_stride];
                 let mut t_row = vec![0i64; local_stride];
                 for lj in 1..=local_w {
-                    let s2j = &self.b.scores[col_lo + lj - 1];
+                    let gj = col_lo + lj - 1;
+                    let c2 = &self.b.counters[gj];
+                    let mut n_sym = 0i64;
+                    for &v in c2.iter().take(NO_AMINOACIDS) {
+                        n_sym += v as i64;
+                    }
+                    p2_n_sym[lj] = n_sym;
+                    let s2j = &self.b.scores[gj];
                     for (k, &val) in s2j.iter().enumerate().take(NO_AMINOACIDS_AND_GAPS) {
                         s2_soa[k * local_stride + lj] = val;
                     }
                 }
 
+                let block_rows = self.block_rows;
                 let mut row_start = 1usize;
                 while row_start <= w1 {
-                    let row_end = (row_start + BLOCK_ROWS - 1).min(w1);
+                    let row_end = (row_start + block_rows - 1).min(w1);
                     if band_idx > 0 {
                         let mut spins = 0u32;
                         while self.progress[band_idx - 1].done_row.load(Ordering::Acquire) < row_end
@@ -590,7 +607,7 @@ impl WavefrontJob {
         self.bands_done.fetch_add(1, Ordering::Release);
     }
 
-    pub(super) fn finish(&self, params: &Params) -> (Profile, Vec<u8>) {
+    fn traceback(&self) -> (Vec<u8>, i64) {
         let w1 = self.a.width;
         let w2 = self.b.width;
         let stride = self.stride;
@@ -628,8 +645,20 @@ impl WavefrontJob {
             }
         }
         rev_path.reverse();
-        let merged = construct_merged_profile(&self.a, &self.b, &rev_path, total_score, params);
-        (merged, rev_path)
+        (rev_path, total_score)
+    }
+
+    pub(super) fn finish(&self, params: &Params) -> (Profile, Vec<u8>) {
+        let (path, total_score) = self.traceback();
+        let merged = construct_merged_profile(&self.a, &self.b, &path, total_score, params);
+        (merged, path)
+    }
+
+    pub(super) fn finish_owned(self, params: &Params) -> (Profile, Vec<u8>, Vec<u8>) {
+        let (path, total_score) = self.traceback();
+        let dp_mat = self.dp_mat.into_inner();
+        let merged = construct_merged_profile_in_place(&self.a, self.b, &path, total_score, params);
+        (merged, path, dp_mat)
     }
 }
 
@@ -657,6 +686,7 @@ struct SchedState {
     in_flight: usize,
     done: bool,
     active_wf: Vec<Arc<WavefrontJob>>,
+    free_dp_mats: Vec<Vec<u8>>,
 }
 
 #[inline]
@@ -669,7 +699,7 @@ fn cap_scratch(scratch: &mut DpScratch) {
 pub(super) fn build_leaf_col_maps(
     n: usize,
     tree: &TreeStructure,
-    node_ops: &[(Vec<u8>, bool)],
+    node_ops: &mut [(Vec<u8>, bool)],
     node_widths: &[u32],
     root: usize,
     root_width: usize,
@@ -684,7 +714,7 @@ pub(super) fn build_leaf_col_maps(
             continue;
         }
         let (c1, c2) = (tree[u].0 as usize, tree[u].1 as usize);
-        let (ref path, swapped) = node_ops[u];
+        let (path, swapped) = std::mem::take(&mut node_ops[u]);
         let (wa, wb) = if swapped {
             (node_widths[c2] as usize, node_widths[c1] as usize)
         } else {
@@ -703,6 +733,7 @@ pub(super) fn build_leaf_col_maps(
                 _ => unreachable!(),
             }
         }
+        drop(path);
         let (map_c1, map_c2) = if swapped {
             (map_b, map_a)
         } else {
@@ -775,9 +806,7 @@ pub(super) fn run_progressive_cpu_dynamic(
             };
             let swap_order = should_swap_profiles(&p1, &p2);
             let (a, b) = if swap_order { (p2, p1) } else { (p1, p2) };
-            let (merged, path) = align_prof_prof_ordered(&a, &b, params, None, None, &mut scratch);
-            drop(a);
-            drop(b);
+            let (merged, path) = align_prof_prof_owned(a, b, params, &mut scratch);
             cap_scratch(&mut scratch);
 
             node_widths[u] = merged.width as u32;
@@ -796,7 +825,7 @@ pub(super) fn run_progressive_cpu_dynamic(
         let root_profile = profiles[root].take().expect("root profile missing");
         let root_width = root_profile.width;
         drop(profiles);
-        let leaf_col_maps = build_leaf_col_maps(n, tree, &node_ops, &node_widths, root, root_width);
+        let leaf_col_maps = build_leaf_col_maps(n, tree, &mut node_ops, &node_widths, root, root_width);
         return (root_width, leaf_col_maps, root_profile);
     }
 
@@ -809,6 +838,7 @@ pub(super) fn run_progressive_cpu_dynamic(
         in_flight: 0,
         done: false,
         active_wf: Vec::new(),
+        free_dp_mats: Vec::with_capacity(2),
     });
     let cv = Condvar::new();
 
@@ -926,7 +956,11 @@ pub(super) fn run_progressive_cpu_dynamic(
                             };
 
                             let (merged, path) = if want_bands >= 2 {
-                                match WavefrontJob::new(a, b, params, want_bands) {
+                                let recycled_dp = {
+                                    let mut st = sched_ref.lock().unwrap();
+                                    st.free_dp_mats.pop().unwrap_or_default()
+                                };
+                                match WavefrontJob::new(a, b, params, want_bands, recycled_dp) {
                                     Ok(wf) => {
                                         let wf = Arc::new(wf);
                                         let n_bands = wf.bands.len();
@@ -952,34 +986,44 @@ pub(super) fn run_progressive_cpu_dynamic(
                                             let mut st = sched_ref.lock().unwrap();
                                             st.active_wf.retain(|x| !Arc::ptr_eq(x, &wf));
                                         }
-                                        wf.finish(params)
+                                        let mut wf_state = Arc::try_unwrap(wf);
+                                        for _ in 0..64 {
+                                            match wf_state {
+                                                Ok(_) => break,
+                                                Err(a) => {
+                                                    std::hint::spin_loop();
+                                                    wf_state = Arc::try_unwrap(a);
+                                                }
+                                            }
+                                        }
+                                        match wf_state {
+                                            Ok(job) => {
+                                                let (m, p, dp_buf) = job.finish_owned(params);
+                                                if dp_buf.capacity() <= WF_POOL_DP_CAP_BYTES {
+                                                    let mut st = sched_ref.lock().unwrap();
+                                                    if st.free_dp_mats.len() < 2 {
+                                                        st.free_dp_mats.push(dp_buf);
+                                                    }
+                                                }
+                                                (m, p)
+                                            }
+                                            Err(wf_ref) => wf_ref.finish(params),
+                                        }
                                     }
-                                    Err((a, b)) => {
-                                        let res = align_prof_prof_ordered(
-                                            &a,
-                                            &b,
-                                            params,
-                                            None,
-                                            None,
-                                            &mut scratch,
-                                        );
-                                        drop(a);
-                                        drop(b);
+                                    Err((a, b, dp_buf)) => {
+                                        if !dp_buf.is_empty() && dp_buf.capacity() <= WF_POOL_DP_CAP_BYTES {
+                                            let mut st = sched_ref.lock().unwrap();
+                                            if st.free_dp_mats.len() < 2 {
+                                                st.free_dp_mats.push(dp_buf);
+                                            }
+                                        }
+                                        let res = align_prof_prof_owned(a, b, params, &mut scratch);
                                         cap_scratch(&mut scratch);
                                         res
                                     }
                                 }
                             } else {
-                                let res = align_prof_prof_ordered(
-                                    &a,
-                                    &b,
-                                    params,
-                                    None,
-                                    None,
-                                    &mut scratch,
-                                );
-                                drop(a);
-                                drop(b);
+                                let res = align_prof_prof_owned(a, b, params, &mut scratch);
                                 cap_scratch(&mut scratch);
                                 res
                             };
@@ -1013,7 +1057,9 @@ pub(super) fn run_progressive_cpu_dynamic(
     let root_profile = st.profiles[root].take().expect("root profile missing");
     let root_width = root_profile.width;
     st.profiles.clear();
-    let leaf_col_maps = build_leaf_col_maps(n, tree, &st.node_ops, &st.node_widths, root, root_width);
+    st.free_dp_mats.clear();
+    let leaf_col_maps =
+        build_leaf_col_maps(n, tree, &mut st.node_ops, &st.node_widths, root, root_width);
     (root_width, leaf_col_maps, root_profile)
 }
 
@@ -1074,7 +1120,7 @@ mod tests {
                 align_two_profiles(&p1, &p2, &params, None, None, &mut scratch);
             let (a, b) = if swapped { (p2, p1) } else { (p1, p2) };
             for max_k in [2usize, 3, 4] {
-                let wf = WavefrontJob::new(a.clone(), b.clone(), &params, max_k)
+                let wf = WavefrontJob::new(a.clone(), b.clone(), &params, max_k, Vec::new())
                     .ok()
                     .unwrap();
                 let n_bands = wf.bands.len();
@@ -1089,12 +1135,38 @@ mod tests {
                         });
                     }
                 });
-                let (wf_prof, wf_path) = wf.finish(&params);
+                let job = Arc::try_unwrap(wf).ok().unwrap();
+                let (wf_prof, wf_path, _) = job.finish_owned(&params);
                 assert_eq!(wf_path, ref_path);
                 assert_eq!(wf_prof.total_score, ref_prof.total_score);
                 assert_eq!(wf_prof.counters, ref_prof.counters);
                 assert_eq!(wf_prof.scores, ref_prof.scores);
             }
         }
+    }
+
+    #[test]
+    fn in_place_merge_matches_out_of_place_exact() {
+        let mut params = Params::default();
+        params.adjust_for_n_seqs(16);
+        let p2 = synth_profile(6, 30, 77, &params);
+        let p1 = synth_profile(1, 12, 88, &params);
+        // Zero-DIR_V path of length p2.width (12 DIR_D + 18 DIR_H across runs)
+        let mut path = Vec::with_capacity(30);
+        path.extend_from_slice(&[DIR_H; 3]);
+        path.extend_from_slice(&[DIR_D; 4]);
+        path.extend_from_slice(&[DIR_H; 5]);
+        path.extend_from_slice(&[DIR_D; 5]);
+        path.extend_from_slice(&[DIR_H; 6]);
+        path.extend_from_slice(&[DIR_D; 3]);
+        path.extend_from_slice(&[DIR_H; 4]);
+        assert_eq!(path.len(), p2.width);
+        let ref_m = construct_merged_profile(&p1, &p2, &path, 12345, &params);
+        let inp_m = construct_merged_profile_in_place(&p1, p2.clone(), &path, 12345, &params);
+        assert_eq!(inp_m.width, ref_m.width);
+        assert_eq!(inp_m.n_seqs, ref_m.n_seqs);
+        assert_eq!(inp_m.total_score, ref_m.total_score);
+        assert_eq!(inp_m.counters, ref_m.counters);
+        assert_eq!(inp_m.scores, ref_m.scores);
     }
 }

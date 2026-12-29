@@ -387,7 +387,6 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let n_workers = n_threads.min(n / 64).max(1);
-    let n_helpers = n_workers - 1;
     let mut part_u: Vec<Vec<u32>> = vec![Vec::new(); n_workers];
     let mut part_len: Vec<Vec<u32>> = vec![Vec::new(); n_workers];
     let mut part_d: Vec<Vec<f64>> = vec![Vec::new(); n_workers];
@@ -410,14 +409,15 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
     let shared_has_pm = AtomicBool::new(false);
     let shared_noop = AtomicBool::new(false);
     let shared_epoch = AtomicUsize::new(0);
-    let shared_done_cnt = AtomicUsize::new(0);
     let shared_stop = AtomicBool::new(false);
     let shared_remove_worker = AtomicUsize::new(usize::MAX);
     let shared_remove_pos = AtomicUsize::new(0);
 
-    // Per-worker best candidate slot (64-byte padded to prevent false sharing)
+    // Per-worker completion flag + best candidate in one private 64-byte cache line
+    // (eliminates multi-socket atomic fetch_add contention on every Prim iteration).
     #[repr(align(64))]
     struct WorkerBest {
+        done_epoch: AtomicUsize,
         d: f64,
         k: u64,
         pos: usize,
@@ -425,7 +425,14 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
         par: u32,
     }
     let mut worker_bests: Vec<WorkerBest> = (0..n_workers)
-        .map(|_| WorkerBest { d: f64::MAX, k: u64::MAX, pos: 0, u: 0, par: 0 })
+        .map(|_| WorkerBest {
+            done_epoch: AtomicUsize::new(0),
+            d: f64::MAX,
+            k: u64::MAX,
+            pos: 0,
+            u: 0,
+            par: 0,
+        })
         .collect();
 
     let u_buf_ptr = shared_u_buf.as_ptr() as usize;
@@ -454,7 +461,6 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
             let shared_has_pm = &shared_has_pm;
             let shared_noop = &shared_noop;
             let shared_epoch = &shared_epoch;
-            let shared_done_cnt = &shared_done_cnt;
             let shared_stop = &shared_stop;
             let shared_remove_worker = &shared_remove_worker;
             let shared_remove_pos = &shared_remove_pos;
@@ -505,7 +511,10 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                                 (*slot).par = cached_best.4;
                             }
                         }
-                        shared_done_cnt.fetch_add(1, Ordering::Release);
+                        unsafe {
+                            let slot = (bests_ptr as *const WorkerBest).add(wid);
+                            (*slot).done_epoch.store(local_epoch, Ordering::Release);
+                        }
                         continue;
                     }
 
@@ -589,18 +598,17 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                         cached_best = rescan_best(&my_u, &my_d, &my_k, &my_p);
                         best_dirty = true;
                     }
-                    if best_dirty {
-                        unsafe {
-                            let slot = (bests_ptr as *mut WorkerBest).add(wid);
+                    unsafe {
+                        let slot = (bests_ptr as *mut WorkerBest).add(wid);
+                        if best_dirty {
                             (*slot).d = cached_best.0;
                             (*slot).k = cached_best.1;
                             (*slot).pos = cached_best.2;
                             (*slot).u = cached_best.3;
                             (*slot).par = cached_best.4;
                         }
+                        (*slot).done_epoch.store(local_epoch, Ordering::Release);
                     }
-
-                    shared_done_cnt.fetch_add(1, Ordering::Release);
                 }
             });
         }
@@ -643,17 +651,19 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                     shared_remove_worker.store(prev_best_w, Ordering::Relaxed);
                     shared_remove_pos.store(prev_best_pos, Ordering::Relaxed);
                     shared_noop.store(true, Ordering::Relaxed);
-                    shared_done_cnt.store(0, Ordering::Relaxed);
                     epoch += 1;
                     shared_epoch.store(epoch, Ordering::Release);
 
-                    let mut spins = 0u32;
-                    while shared_done_cnt.load(Ordering::Acquire) < n_helpers {
-                        spins = spins.wrapping_add(1);
-                        if (spins & 255) == 0 {
-                            std::thread::yield_now();
-                        } else {
-                            std::hint::spin_loop();
+                    for wid in 1..n_workers {
+                        let wb = unsafe { &*(bests_ptr as *const WorkerBest).add(wid) };
+                        let mut spins = 0u32;
+                        while wb.done_epoch.load(Ordering::Acquire) != epoch {
+                            spins = spins.wrapping_add(1);
+                            if (spins & 255) == 0 {
+                                std::thread::yield_now();
+                            } else {
+                                std::hint::spin_loop();
+                            }
                         }
                     }
                 }
@@ -688,7 +698,6 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                 shared_cur.store(cur, Ordering::Relaxed);
                 shared_w.store(w as usize, Ordering::Relaxed);
                 shared_has_pm.store(has_pm, Ordering::Relaxed);
-                shared_done_cnt.store(0, Ordering::Relaxed);
                 epoch += 1;
                 shared_epoch.store(epoch, Ordering::Release);
 
@@ -787,13 +796,16 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                     }
                 }
 
-                let mut spins = 0u32;
-                while shared_done_cnt.load(Ordering::Acquire) < n_helpers {
-                    spins = spins.wrapping_add(1);
-                    if (spins & 255) == 0 {
-                        std::thread::yield_now();
-                    } else {
-                        std::hint::spin_loop();
+                for wid in 1..n_workers {
+                    let wb = unsafe { &*(bests_ptr as *const WorkerBest).add(wid) };
+                    let mut spins = 0u32;
+                    while wb.done_epoch.load(Ordering::Acquire) != epoch {
+                        spins = spins.wrapping_add(1);
+                        if (spins & 255) == 0 {
+                            std::thread::yield_now();
+                        } else {
+                            std::hint::spin_loop();
+                        }
                     }
                 }
             }

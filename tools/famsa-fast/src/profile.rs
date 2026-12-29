@@ -428,6 +428,30 @@ fn align_prof_prof_ordered(
     col_map2: Option<&[i32]>,
     scratch: &mut DpScratch,
 ) -> (Profile, Vec<u8>) {
+    let (path, total_score) = align_prof_prof_path(p1, p2, params, col_map1, col_map2, scratch);
+    let merged = construct_merged_profile(p1, p2, &path, total_score, params);
+    (merged, path)
+}
+
+fn align_prof_prof_owned(
+    p1: Profile,
+    p2: Profile,
+    params: &Params,
+    scratch: &mut DpScratch,
+) -> (Profile, Vec<u8>) {
+    let (path, total_score) = align_prof_prof_path(&p1, &p2, params, None, None, scratch);
+    let merged = construct_merged_profile_in_place(&p1, p2, &path, total_score, params);
+    (merged, path)
+}
+
+fn align_prof_prof_path(
+    p1: &Profile,
+    p2: &Profile,
+    params: &Params,
+    col_map1: Option<&[i32]>,
+    col_map2: Option<&[i32]>,
+    scratch: &mut DpScratch,
+) -> (Vec<u8>, i64) {
     let w1 = p1.width;
     let w2 = p2.width;
     let card1 = p1.n_seqs as i64;
@@ -590,8 +614,7 @@ fn align_prof_prof_ordered(
             }
         }
         rev_path.reverse();
-        let merged = construct_merged_profile(p1, p2, &rev_path, total_score, params);
-        return (merged, rev_path);
+        return (rev_path, total_score);
     }
 
     // Precompute factorized column-2 gap costs once for the whole DP
@@ -950,11 +973,7 @@ fn align_prof_prof_ordered(
         }
     }
     rev_path.reverse();
-    let path = rev_path;
-
-    // Construct merged profile counters & scores cleanly without mutating p1 or p2
-    let merged = construct_merged_profile(p1, p2, &path, total_score, params);
-    (merged, path)
+    (rev_path, total_score)
 }
 
 fn solve_gaps_starting(
@@ -1155,6 +1174,113 @@ fn construct_merged_profile(
         scores,
         total_score,
     }
+}
+
+/// Fast zero-allocation merge when `path` inserts no new columns into `p2` (`path.len() == p2.width`,
+/// i.e., zero `DIR_V` steps); mutates owned `p2` in place with bit-identical counters and scores.
+fn construct_merged_profile_in_place(
+    p1: &Profile,
+    mut p2: Profile,
+    path: &[u8],
+    total_score: i64,
+    params: &Params,
+) -> Profile {
+    if path.len() != p2.width {
+        return construct_merged_profile(p1, &p2, path, total_score, params);
+    }
+
+    let n_seqs = p1.n_seqs + p2.n_seqs;
+    let gap_open = params.gap_open;
+    let gap_ext = params.gap_ext;
+    let gap_term_open = params.gap_term_open;
+    let gap_term_ext = params.gap_term_ext;
+    let d_gap = gap_ext - gap_open;
+    let d_term = gap_term_ext - gap_term_open;
+
+    p2.n_seqs = n_seqs;
+    p2.total_score = total_score;
+    p2.scores[0][GAP_OPEN] = gap_open * n_seqs as i64;
+    p2.scores[0][GAP_EXT] = gap_ext * n_seqs as i64;
+    p2.scores[0][GAP_TERM_OPEN] = gap_term_open * n_seqs as i64;
+    p2.scores[0][GAP_TERM_EXT] = gap_term_ext * n_seqs as i64;
+
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut prev_dir = DIR_D;
+    let mut t_gap1 = 0i32;
+    let mut t_term1 = 0i32;
+    let mut left1 = (0i32, 0i32, 0i32, 0i32);
+
+    for &dir in path {
+        match dir {
+            DIR_D => {
+                i += 1;
+                j += 1;
+                let p1c = &p1.counters[i];
+                let p1s = &p1.scores[i];
+                let c = &mut p2.counters[j];
+                let s = &mut p2.scores[j];
+                for k in 0..NO_SYMBOLS {
+                    c[k] += p1c[k];
+                    s[k] += p1s[k];
+                }
+                if (t_gap1 | t_term1) != 0 {
+                    c[GAP_EXT] += t_gap1;
+                    c[GAP_OPEN] -= t_gap1;
+                    c[GAP_TERM_EXT] += t_term1;
+                    c[GAP_TERM_OPEN] -= t_term1;
+                    let gc = t_gap1 as i64 * d_gap + t_term1 as i64 * d_term;
+                    for v in s.iter_mut().take(NO_AMINOACIDS) {
+                        *v += gc;
+                    }
+                }
+                t_gap1 = 0;
+                t_term1 = 0;
+                left1 = (0, 0, 0, 0);
+            }
+            DIR_H => {
+                let (no, ne, nto, nte) = if prev_dir == DIR_H {
+                    solve_gaps_continuing(
+                        i,
+                        p1.width,
+                        p1.n_seqs as i32,
+                        left1.0,
+                        left1.1,
+                        left1.2,
+                        left1.3,
+                    )
+                } else {
+                    let (tg, tt, no, ne, nto, nte) =
+                        solve_gaps_starting(i, p1.width, p1.n_seqs as i32, p1);
+                    t_gap1 += tg;
+                    t_term1 = tt;
+                    (no, ne, nto, nte)
+                };
+                left1 = (no, ne, nto, nte);
+                j += 1;
+                let c = &mut p2.counters[j];
+                let s = &mut p2.scores[j];
+                c[GAP_OPEN] += no;
+                c[GAP_EXT] += ne;
+                c[GAP_TERM_OPEN] += nto;
+                c[GAP_TERM_EXT] += nte;
+                c[GAP_SYM as usize] += p1.n_seqs as i32;
+                let gc = no as i64 * gap_open
+                    + ne as i64 * gap_ext
+                    + nto as i64 * gap_term_open
+                    + nte as i64 * gap_term_ext;
+                if gc != 0 {
+                    for v in s.iter_mut().take(NO_AMINOACIDS) {
+                        *v += gc;
+                    }
+                }
+            }
+            _ => unreachable!("path.len() == p2.width forbids DIR_V"),
+        }
+        prev_dir = dir;
+    }
+
+    p2
 }
 
 /// Apply a traceback path to materialize gapped sequences from two child GappedSeq slices (used in refinement & 2-profile mode).
