@@ -13,6 +13,9 @@ path = "src/lib.rs"
 name = "mmseqs-fast"
 path = "src/main.rs"
 
+[features]
+fixed-seeds = []
+
 [dependencies]
 
 [build-dependencies]
