@@ -37,10 +37,14 @@ impl<'a> ProteinPostings<'a> {
         Some(Self { seqs, words, lists })
     }
 
-    pub fn distances_from(&self, i: usize, scratch: &mut Vec<u32>) -> Vec<f64> {
+    pub fn fill_row(&self, i: usize, out: &mut [f64], scratch: &mut Vec<u32>) {
         let a = &self.seqs[i];
-        let tail = &self.seqs[i+1..];
-        let Some(p1) = &a.points else { return vec![2.0; tail.len()] };
+        let tail = &self.seqs[i + 1..];
+        debug_assert_eq!(out.len(), tail.len());
+        let Some(p1) = &a.points else {
+            out.fill(2.0);
+            return;
+        };
         scratch.clear();
         scratch.resize(tail.len(), 0);
         for &(w, multiplicity) in &self.words[i] {
@@ -51,13 +55,25 @@ impl<'a> ProteinPostings<'a> {
                 scratch[j as usize - i - 1] += multiplicity.min(count);
             }
         }
-        tail.iter().zip(scratch.iter()).map(|(b, &common)| {
-            let Some(p2) = &b.points else { return 2.0 };
+        for ((slot, b), &common) in out.iter_mut().zip(tail.iter()).zip(scratch.iter()) {
+            let Some(p2) = &b.points else {
+                *slot = 2.0;
+                continue;
+            };
             let denom = p1.len().min(p2.len());
-            if denom == 0 { return 2.0; }
+            if denom == 0 {
+                *slot = 2.0;
+                continue;
+            }
             let factor = compute_lenfac(a.nogap as f64, b.nogap as f64, 0.01, 10000.0, 10000.0, 0.1);
-            (1.0 - common as f64 / denom as f64) * factor * 2.0
-        }).collect()
+            *slot = (1.0 - common as f64 / denom as f64) * factor * 2.0;
+        }
+    }
+
+    pub fn distances_from(&self, i: usize, scratch: &mut Vec<u32>) -> Vec<f64> {
+        let mut out = vec![0.0f64; self.seqs.len() - i - 1];
+        self.fill_row(i, &mut out, scratch);
+        out
     }
 }
 

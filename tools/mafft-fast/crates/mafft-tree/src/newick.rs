@@ -19,8 +19,9 @@
 //! WITHOUT inserting a synthetic leading `_`.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
-use crate::topology::Topology;
+use crate::topology::{CompactTree, Topology, TreeChild};
 
 /// Sanitize a FASTA name char-by-char, matching C's
 /// `fixed_musclesupg_double_realloc_nobk_halfmtx_treeout_memsave`
@@ -83,6 +84,55 @@ pub fn topology_to_newick<N: AsRef<[u8]>>(topology: &Topology, names: &[N]) -> S
     format!("{};\n", root)
 }
 
+/// Serialize a [`CompactTree`] to MAFFT's `--treeout` Newick format in O(N)
+/// time and memory without recursion, byte-identical to [`topology_to_newick`].
+pub fn compact_tree_to_newick<N: AsRef<[u8]>>(tree: &CompactTree, names: &[N]) -> String {
+    assert_eq!(names.len(), tree.nseq, "names length must equal nseq");
+    if tree.nseq == 0 {
+        return ";\n".to_string();
+    }
+    if tree.nseq == 1 {
+        let leaf = format!("\n1_{}\n", sanitize_name(names[0].as_ref()));
+        return format!("{leaf};\n");
+    }
+
+    enum Emit {
+        Child(TreeChild),
+        Lit(&'static str),
+        Len(f64),
+    }
+
+    let mut out = String::with_capacity(tree.nseq * 32);
+    let mut stack: Vec<Emit> = Vec::with_capacity(128);
+    stack.push(Emit::Lit(";\n"));
+    stack.push(Emit::Child(TreeChild::Node((tree.steps.len() - 1) as u32)));
+    while let Some(item) = stack.pop() {
+        match item {
+            Emit::Lit(s) => out.push_str(s),
+            Emit::Len(v) => {
+                let _ = write!(out, "{v:7.5}");
+            }
+            Emit::Child(TreeChild::Leaf(i)) => {
+                let idx = i as usize;
+                let _ = write!(out, "\n{}_{}\n", idx + 1, sanitize_name(names[idx].as_ref()));
+            }
+            Emit::Child(TreeChild::Node(s)) => {
+                let step = &tree.steps[s as usize];
+                stack.push(Emit::Lit(")"));
+                stack.push(Emit::Len(step.right_length));
+                stack.push(Emit::Lit(":"));
+                stack.push(Emit::Child(step.right_child));
+                stack.push(Emit::Lit(","));
+                stack.push(Emit::Len(step.left_length));
+                stack.push(Emit::Lit(":"));
+                stack.push(Emit::Child(step.left_child));
+                stack.push(Emit::Lit("("));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,5 +180,18 @@ mod tests {
         assert!(nw.contains("(\n3_c\n:0.10000,\n4_d\n:0.10000)"));
         assert!(nw.contains(":0.20000,"));
         assert!(nw.contains(":0.15000)"));
+
+        let mut dm = crate::distance::DistanceMatrix::new(5);
+        for i in 0..5 {
+            for j in (i + 1)..5 {
+                dm.set(i, j, (i * 3 + j + 1) as f64 * 0.07);
+            }
+        }
+        let ct = crate::musclesupg::musclesupg_compact(&dm, crate::musclesupg::ClusterMethod::default());
+        let names5: Vec<String> = (0..5).map(|i| format!("seq_{i}/x")).collect();
+        assert_eq!(
+            compact_tree_to_newick(&ct, &names5),
+            topology_to_newick(&ct.to_topology(), &names5)
+        );
     }
 }

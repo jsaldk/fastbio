@@ -1301,6 +1301,7 @@ fn align_prepared<'a>(
                 score: 0.0,
                 step_trace: Vec::new(),
                 guide_tree: None,
+                compact_guide_tree: None,
                 first_pass_sequences: None,
                 distance_matrix: None,
             },
@@ -1904,7 +1905,7 @@ fn align_prepared<'a>(
             *input = Cow::Owned(adjust_direction_mode(input, mode));
         }
         engine
-            .try_align_with_distance_output(input, keep_distances)
+            .try_align_with_outputs(input, keep_distances, args.nodeout)
             .map(|msa| (msa, None))
             .map_err(|e| MafftError::new(1, e.to_string()))
     }
@@ -2114,6 +2115,8 @@ fn align_prepared<'a>(
                         scoring.gap.open as f64,
                     ))
                 }
+            } else if let Some(ct) = msa.compact_guide_tree.as_ref() {
+                Some(mafft_tree::compact_tree_to_newick(ct, &msa.names))
             } else {
                 msa.guide_tree.as_ref().map(|t|
                     mafft_tree::topology_to_newick(t, &msa.names))
@@ -2939,6 +2942,7 @@ mod tests {
             score: 0.0,
             step_trace: Vec::new(),
             guide_tree: None,
+            compact_guide_tree: None,
             first_pass_sequences: None,
             distance_matrix: None,
         };

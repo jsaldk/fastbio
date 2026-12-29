@@ -12,6 +12,8 @@ description = "Distance computation and guide tree construction for MAFFT alignm
 readme = "README.md"
 
 [dependencies]
+libc = "0.2"
+rayon = "1"
 mafft-types = { path = "../mafft-types", version = "0.2.0" }
 mafft-scoring = { path = "../mafft-scoring", version = "0.2.0" }
 

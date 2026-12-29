@@ -1,21 +1,163 @@
 /// Pairwise distance computation between sequences.
 
-/// A symmetric distance matrix stored as upper triangle.
+use std::sync::atomic::{AtomicUsize, Ordering};
+use rayon::prelude::*;
+
+/// Backing buffer for the upper-triangle distance matrix.
 ///
-/// `data[i]` has `nseq - i - 1` elements, storing distances from
-/// sequence `i` to sequences `i+1, i+2, ..., nseq-1`.
+/// Matrices >= 4 MiB on Linux use `mmap(MAP_PRIVATE | MAP_ANONYMOUS)` with
+/// `MADV_HUGEPAGE` so pages fault lazily on first touch by the owning thread
+/// (eliminating serial zeroing and TLB thrashing) and return immediately to the
+/// OS on drop via `munmap`. Smaller matrices use a plain `Vec<f64>`.
+enum SlabBuf {
+    Heap(Vec<f64>),
+    #[cfg(target_os = "linux")]
+    Mmap {
+        ptr: *mut f64,
+        len: usize,
+        map_bytes: usize,
+    },
+}
+
+// SAFETY: `SlabBuf` uniquely owns its allocation, identical to `Vec<f64>`.
+unsafe impl Send for SlabBuf {}
+unsafe impl Sync for SlabBuf {}
+
+impl SlabBuf {
+    #[cfg(target_os = "linux")]
+    const MMAP_THRESHOLD_BYTES: usize = 4 * 1024 * 1024;
+
+    fn zeroed(len: usize) -> Self {
+        if len == 0 {
+            return Self::Heap(Vec::new());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let bytes = len.checked_mul(std::mem::size_of::<f64>()).expect("distance matrix size overflow");
+            if bytes >= Self::MMAP_THRESHOLD_BYTES {
+                let page = 4096usize;
+                let map_bytes = bytes.div_ceil(page) * page;
+                // SAFETY: anonymous private zero-initialized mapping; checked against MAP_FAILED.
+                let raw = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        map_bytes,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    )
+                };
+                if raw != libc::MAP_FAILED {
+                    // Best-effort transparent huge pages to cut TLB misses during UPGMA.
+                    unsafe {
+                        let _ = libc::madvise(raw, map_bytes, libc::MADV_HUGEPAGE);
+                    }
+                    return Self::Mmap {
+                        ptr: raw as *mut f64,
+                        len,
+                        map_bytes,
+                    };
+                }
+            }
+        }
+        Self::Heap(vec![0.0f64; len])
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[f64] {
+        match self {
+            Self::Heap(v) => v.as_slice(),
+            #[cfg(target_os = "linux")]
+            Self::Mmap { ptr, len, .. } => unsafe { std::slice::from_raw_parts(*ptr, *len) },
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [f64] {
+        match self {
+            Self::Heap(v) => v.as_mut_slice(),
+            #[cfg(target_os = "linux")]
+            Self::Mmap { ptr, len, .. } => unsafe { std::slice::from_raw_parts_mut(*ptr, *len) },
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn as_ptr(&self) -> *const f64 {
+        match self {
+            Self::Heap(v) => v.as_ptr(),
+            #[cfg(target_os = "linux")]
+            Self::Mmap { ptr, .. } => *ptr as *const f64,
+        }
+    }
+
+    #[inline]
+    fn as_mut_ptr(&mut self) -> *mut f64 {
+        match self {
+            Self::Heap(v) => v.as_mut_ptr(),
+            #[cfg(target_os = "linux")]
+            Self::Mmap { ptr, .. } => *ptr,
+        }
+    }
+}
+
+impl Clone for SlabBuf {
+    fn clone(&self) -> Self {
+        let src = self.as_slice();
+        let mut dst = Self::zeroed(src.len());
+        dst.as_mut_slice().copy_from_slice(src);
+        dst
+    }
+}
+
+impl std::fmt::Debug for SlabBuf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlabBuf").field("len", &self.as_slice().len()).finish()
+    }
+}
+
+impl Drop for SlabBuf {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Self::Mmap { ptr, map_bytes, .. } = *self {
+            // SAFETY: `ptr` and `map_bytes` came directly from `libc::mmap` in `zeroed`.
+            unsafe {
+                let _ = libc::munmap(ptr as *mut libc::c_void, map_bytes);
+            }
+        }
+    }
+}
+
+/// A symmetric distance matrix stored as a single contiguous upper-triangle slab.
+///
+/// Row `i` (`0 <= i < nseq`) occupies `data[row_offsets[i] .. row_offsets[i] + (nseq - i - 1)]`,
+/// storing distances from sequence `i` to sequences `i+1, i+2, ..., nseq-1`.
 #[derive(Debug, Clone)]
 pub struct DistanceMatrix {
     pub nseq: usize,
-    data: Vec<Vec<f64>>,
+    data: SlabBuf,
+    row_offsets: Vec<usize>,
+}
+
+fn build_row_offsets(nseq: usize) -> (Vec<usize>, usize) {
+    let mut offsets = Vec::with_capacity(nseq);
+    let mut acc = 0usize;
+    for i in 0..nseq {
+        offsets.push(acc);
+        acc += nseq - i - 1;
+    }
+    (offsets, acc)
 }
 
 impl DistanceMatrix {
     pub fn new(nseq: usize) -> Self {
-        let data = (0..nseq)
-            .map(|i| vec![0.0; nseq - i - 1])
-            .collect();
-        Self { nseq, data }
+        let (row_offsets, total) = build_row_offsets(nseq);
+        Self {
+            nseq,
+            data: SlabBuf::zeroed(total),
+            row_offsets,
+        }
     }
 
     /// Create from a full symmetric matrix.
@@ -23,36 +165,143 @@ impl DistanceMatrix {
         let nseq = matrix.len();
         let mut dm = Self::new(nseq);
         for i in 0..nseq {
-            for j in (i + 1)..nseq {
-                dm.set(i, j, matrix[i][j]);
-            }
+            let row = dm.row_mut(i);
+            row.copy_from_slice(&matrix[i][(i + 1)..nseq]);
         }
         dm
     }
 
     /// Get distance between sequences i and j.
+    #[inline]
     pub fn get(&self, i: usize, j: usize) -> f64 {
         if i == j {
             0.0
         } else if i < j {
-            self.data[i][j - i - 1]
+            self.data.as_slice()[self.row_offsets[i] + (j - i - 1)]
         } else {
-            self.data[j][i - j - 1]
+            self.data.as_slice()[self.row_offsets[j] + (i - j - 1)]
         }
     }
 
     /// Set distance between sequences i and j (symmetric).
+    #[inline]
     pub fn set(&mut self, i: usize, j: usize, val: f64) {
         if i < j {
-            self.data[i][j - i - 1] = val;
+            let off = self.row_offsets[i] + (j - i - 1);
+            self.data.as_mut_slice()[off] = val;
         } else if j < i {
-            self.data[j][i - j - 1] = val;
+            let off = self.row_offsets[j] + (i - j - 1);
+            self.data.as_mut_slice()[off] = val;
         }
     }
 
-    /// Transfer the row allocations to the destructive guide-tree builder.
-    pub(crate) fn into_working_rows(self) -> Vec<Option<Vec<f64>>> {
-        self.data.into_iter().map(Some).collect()
+    /// Immutable slice for upper-triangle row `i` (`j = i+1..nseq`).
+    #[inline]
+    pub fn row(&self, i: usize) -> &[f64] {
+        let off = self.row_offsets[i];
+        let len = self.nseq - i - 1;
+        &self.data.as_slice()[off..off + len]
+    }
+
+    /// Mutable slice for upper-triangle row `i` (`j = i+1..nseq`).
+    #[inline]
+    pub fn row_mut(&mut self, i: usize) -> &mut [f64] {
+        let off = self.row_offsets[i];
+        let len = self.nseq - i - 1;
+        &mut self.data.as_mut_slice()[off..off + len]
+    }
+
+    /// Contiguous upper-triangle slice.
+    #[inline]
+    pub fn as_slice(&self) -> &[f64] {
+        self.data.as_slice()
+    }
+
+    /// Mutable contiguous upper-triangle slice.
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [f64] {
+        self.data.as_mut_slice()
+    }
+
+    #[inline]
+    pub(crate) fn row_offsets(&self) -> &[usize] {
+        &self.row_offsets
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn as_ptr(&self) -> *const f64 {
+        self.data.as_ptr()
+    }
+
+    #[inline]
+    pub(crate) fn as_mut_ptr(&mut self) -> *mut f64 {
+        self.data.as_mut_ptr()
+    }
+
+    /// Fill every upper-triangle row in parallel directly into the slab using
+    /// dynamic atomic row claiming so triangular row lengths balance evenly.
+    pub fn par_fill_upper_with_init<S, FInit, FRow>(
+        nseq: usize,
+        init: FInit,
+        fill_row: FRow,
+    ) -> Self
+    where
+        FInit: Fn() -> S + Sync + Send,
+        FRow: Fn(usize, &mut [f64], &mut S) + Sync + Send,
+    {
+        let mut dm = Self::new(nseq);
+        if nseq <= 1 {
+            return dm;
+        }
+        let nthreads = rayon::current_num_threads();
+        if nthreads <= 1 || nseq < 32 {
+            let mut scratch = init();
+            for i in 0..(nseq - 1) {
+                fill_row(i, dm.row_mut(i), &mut scratch);
+            }
+            return dm;
+        }
+
+        #[derive(Clone, Copy)]
+        struct SendMutPtr(*mut f64);
+        impl SendMutPtr {
+            #[inline]
+            fn ptr(&self) -> *mut f64 {
+                self.0
+            }
+        }
+        // SAFETY: each worker exclusively claims disjoint row ranges via `next_row`.
+        unsafe impl Send for SendMutPtr {}
+        unsafe impl Sync for SendMutPtr {}
+
+        let base = SendMutPtr(dm.as_mut_ptr());
+        let offsets = &dm.row_offsets;
+        let next_row = AtomicUsize::new(0);
+        let nrows = nseq - 1;
+        let chunk = if nseq >= 2048 { 4usize } else { 1usize };
+
+        (0..nthreads).into_par_iter().for_each(|_| {
+            let mut scratch = init();
+            let base_ptr = base.ptr();
+            loop {
+                let start = next_row.fetch_add(chunk, Ordering::Relaxed);
+                if start >= nrows {
+                    break;
+                }
+                let end = (start + chunk).min(nrows);
+                for i in start..end {
+                    let len = nseq - i - 1;
+                    // SAFETY: row `i` was uniquely claimed by this thread; its slice
+                    // `[offsets[i] .. offsets[i] + len]` is disjoint from all other rows.
+                    let slice = unsafe {
+                        std::slice::from_raw_parts_mut(base_ptr.add(offsets[i]), len)
+                    };
+                    fill_row(i, slice, &mut scratch);
+                }
+            }
+        });
+        dm
     }
 
     /// Build from the upper triangle given row by row: `rows[i][j - i - 1]`
@@ -62,9 +311,12 @@ impl DistanceMatrix {
         for (i, r) in rows.iter().enumerate() {
             assert_eq!(r.len(), nseq - i - 1, "row {i} of the upper triangle has the wrong length");
         }
-        Self { nseq, data: rows }
+        let mut dm = Self::new(nseq);
+        for (i, r) in rows.into_iter().enumerate() {
+            dm.row_mut(i).copy_from_slice(&r);
+        }
+        dm
     }
-
 }
 
 /// Compute identity-based distance between two aligned sequences.
@@ -522,38 +774,52 @@ impl KtupleScratch {
 }
 
 /// `ktuple_distance_typed(seqs[i], seqs[j], k, is_nucleotide)` for every
-/// `j > i`, bit-identical, from sequences prepared with the same `k` and
-/// alphabet.
-pub fn ktuple_distances_from(prepared: &[KtupleSeq], i: usize, scratch: &mut KtupleScratch) -> Vec<f64> {
+/// `j > i`, bit-identical, writing directly into upper-triangle slice `out`.
+pub fn ktuple_fill_row(
+    prepared: &[KtupleSeq],
+    i: usize,
+    out: &mut [f64],
+    scratch: &mut KtupleScratch,
+) {
     let a = &prepared[i];
     let k = a.k;
     let dna = a.dna;
-    prepared[i + 1..]
-        .iter()
-        .map(|b| {
-            debug_assert_eq!(k, b.k);
-            debug_assert_eq!(dna, b.dna);
-            if a.too_short || b.too_short {
-                return 2.0;
-            }
-            let (Some(p1), Some(p2)) = (a.points.as_deref(), b.points.as_deref()) else {
-                return 2.0;
-            };
-            let ss1 = p1.len() as u64;
-            let ss2 = p2.len() as u64;
-            if ss1 == 0 || ss2 == 0 {
-                return 2.0;
-            }
-            let common = scratch.common(i, dna, k, p1, p2);
-            let (len1, len2) = (a.nogap as f64, b.nogap as f64);
-            let lenfac = if dna {
-                compute_lenfac(len1, len2, 0.01, 2500.0, 2500.0, 0.1)
-            } else {
-                compute_lenfac(len1, len2, 0.01, 10000.0, 10000.0, 0.1)
-            };
-            (1.0 - common as f64 / ss1.min(ss2) as f64) * lenfac * 2.0
-        })
-        .collect()
+    debug_assert_eq!(out.len(), prepared.len() - i - 1);
+    for (slot, b) in out.iter_mut().zip(&prepared[i + 1..]) {
+        debug_assert_eq!(k, b.k);
+        debug_assert_eq!(dna, b.dna);
+        if a.too_short || b.too_short {
+            *slot = 2.0;
+            continue;
+        }
+        let (Some(p1), Some(p2)) = (a.points.as_deref(), b.points.as_deref()) else {
+            *slot = 2.0;
+            continue;
+        };
+        let ss1 = p1.len() as u64;
+        let ss2 = p2.len() as u64;
+        if ss1 == 0 || ss2 == 0 {
+            *slot = 2.0;
+            continue;
+        }
+        let common = scratch.common(i, dna, k, p1, p2);
+        let (len1, len2) = (a.nogap as f64, b.nogap as f64);
+        let lenfac = if dna {
+            compute_lenfac(len1, len2, 0.01, 2500.0, 2500.0, 0.1)
+        } else {
+            compute_lenfac(len1, len2, 0.01, 10000.0, 10000.0, 0.1)
+        };
+        *slot = (1.0 - common as f64 / ss1.min(ss2) as f64) * lenfac * 2.0;
+    }
+}
+
+/// `ktuple_distance_typed(seqs[i], seqs[j], k, is_nucleotide)` for every
+/// `j > i`, bit-identical, from sequences prepared with the same `k` and
+/// alphabet.
+pub fn ktuple_distances_from(prepared: &[KtupleSeq], i: usize, scratch: &mut KtupleScratch) -> Vec<f64> {
+    let mut out = vec![0.0f64; prepared.len() - i - 1];
+    ktuple_fill_row(prepared, i, &mut out, scratch);
+    out
 }
 
 /// Self-score: naivepairscore11(seq, seq) = sum of diagonal matrix values.
@@ -754,11 +1020,36 @@ mod tests {
     #[test]
     fn guide_tree_takes_the_original_row_allocations() {
         let dm = DistanceMatrix::new(8);
-        let pointers: Vec<_> = dm.data.iter().map(|r| r.as_ptr()).collect();
-        let working = dm.into_working_rows();
-        assert_eq!(working.len(), pointers.len());
-        for (row, ptr) in working.iter().zip(pointers) {
-            assert_eq!(row.as_ref().unwrap().as_ptr(), ptr);
+        let slab_ptr = dm.as_ptr();
+        let row_ptrs: Vec<_> = (0..7).map(|i| dm.row(i).as_ptr()).collect();
+        // Moving `dm` by value preserves the contiguous slab allocation without copying.
+        let moved = dm;
+        assert_eq!(moved.as_ptr(), slab_ptr);
+        for (i, ptr) in row_ptrs.into_iter().enumerate() {
+            assert_eq!(moved.row(i).as_ptr(), ptr);
+        }
+    }
+
+    #[test]
+    fn par_fill_upper_matches_serial_set() {
+        let n = 64;
+        let dm = DistanceMatrix::par_fill_upper_with_init(
+            n,
+            || 0usize,
+            |i, row, _| {
+                for (off, slot) in row.iter_mut().enumerate() {
+                    let j = i + 1 + off;
+                    *slot = (i * 1000 + j) as f64 * 0.25;
+                }
+            },
+        );
+        for i in 0..n {
+            assert_eq!(dm.get(i, i), 0.0);
+            for j in (i + 1)..n {
+                let want = (i * 1000 + j) as f64 * 0.25;
+                assert_eq!(dm.get(i, j).to_bits(), want.to_bits());
+                assert_eq!(dm.get(j, i).to_bits(), want.to_bits());
+            }
         }
     }
 

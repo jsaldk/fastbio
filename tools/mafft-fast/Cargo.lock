@@ -424,9 +424,11 @@ dependencies = [
 name = "mafft-tree"
 version = "0.2.0"
 dependencies = [
+ "libc",
  "mafft-io",
  "mafft-scoring",
  "mafft-types",
+ "rayon",
 ]
 
 [[package]]

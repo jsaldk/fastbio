@@ -4,8 +4,11 @@ use rayon::prelude::*;
 
 use mafft_io::read_fasta;
 use mafft_scoring::{build_context, build_context_with_kimura};
-use mafft_tree::{DistanceMatrix, musclesupg, scoring_matrix_distance};
-use mafft_tree::{KtupleSeq, KtupleScratch, ktuple_distances_from, MsaDistance, ScoredRow};
+use mafft_tree::{
+    DistanceMatrix, musclesupg, musclesupg_compact, musclesupg_compact_owned,
+    scoring_matrix_distance,
+};
+use mafft_tree::{KtupleSeq, KtupleScratch, ktuple_fill_row, MsaDistance, ScoredRow};
 use mafft_tree::parttree_pivot::PtSeqKind;
 use mafft_align::{build_local_homology_table, GapModel};
 use mafft_types::{ScoringModel, SequenceSet, LocalHomologyTable};
@@ -509,6 +512,22 @@ impl MafftEngine {
         input: &SequenceSet,
         keep_distances: bool,
     ) -> Result<MultipleAlignment, EngineError> {
+        self.try_align_with_outputs(input, keep_distances, true)
+    }
+
+    /// Control whether the final `DistanceMatrix` and/or full O(N²) `Topology`
+    /// need to be materialized on the returned `MultipleAlignment`.
+    ///
+    /// On standard FFT-NS-2 runs where `keep_topology` is false (e.g. CLI
+    /// without `--nodeout`), the engine keeps only the O(N) `CompactTree`
+    /// (`compact_guide_tree`), which supports `--treeout` and `--reorder` in
+    /// linear memory.
+    pub fn try_align_with_outputs(
+        &self,
+        input: &SequenceSet,
+        keep_distances: bool,
+        keep_topology: bool,
+    ) -> Result<MultipleAlignment, EngineError> {
         let seq_type = input.seq_type;
         let scoring_model = if seq_type.is_nucleotide() {
             ScoringModel::Dna
@@ -945,7 +964,7 @@ impl MafftEngine {
             sequences: sequences.clone(),
             names: names.clone(),
             score: 0.0,
-            step_trace: Vec::new(), guide_tree: None, first_pass_sequences: None, distance_matrix: None,
+            step_trace: Vec::new(), guide_tree: None, compact_guide_tree: None, first_pass_sequences: None, distance_matrix: None,
         };
         let mut accumulated_trace = Vec::new();
         let penalty_dist = scoring.gap.open;
@@ -953,6 +972,7 @@ impl MafftEngine {
         // (mirrors C `tbfast.c:2928` writing the order file from the
         // post-UPGMA topology, BEFORE any iterative refinement).
         let mut final_progressive_topo: Option<mafft_tree::Topology> = None;
+        let mut final_compact_tree: Option<mafft_tree::CompactTree> = None;
         // Intermediate alignment after pass 0 of the retree loop. C's
         // `--parttree` script runs `splittbfast` TWICE: CALL 1 produces
         // `pre_1` (this is what we want to capture here) and CALL 2 reads
@@ -1005,8 +1025,67 @@ impl MafftEngine {
         // array is not reset between guide-tree passes.
         let mut disttbfast_nlen: Vec<i32> =
             input.sequences.iter().map(|s| s.data.len() as i32).collect();
+        let use_compact_fast_path = fft_ns2
+            && !use_parttree
+            && !self.memsavetree
+            && !self.youngestlinkage
+            && !self.pileup
+            && user_topo.is_none()
+            && !self.oneiteration
+            && self.unalign_level == 0.0
+            && !self.c_compat
+            && pairwise_for_constraints.is_none();
+
         for pass in 0..retree {
             disttbfast_alg_m = self.memsave_dp;
+            if use_compact_fast_path {
+                let compact_tree = if !keep_distances || pass + 1 < retree {
+                    let owned = std::mem::replace(&mut dm, DistanceMatrix::new(0));
+                    musclesupg_compact_owned(owned, self.cluster_method)
+                } else {
+                    musclesupg_compact(&dm, self.cluster_method)
+                };
+                stage_timer.lap(&format!("tree_pass{pass}"));
+
+                let shift = if self.allowshift {
+                    let spfactor = self.shift_penalty_factor.unwrap_or(2.0);
+                    Some(spfactor * scoring.gap.open as f64)
+                } else {
+                    None
+                };
+                let long_alg_m = if !self.never_memsave {
+                    Some(&mut disttbfast_alg_m)
+                } else {
+                    None
+                };
+                msa = crate::progressive::progressive_align_compact(
+                    &sequences,
+                    &names,
+                    &compact_tree,
+                    &scoring,
+                    use_fft,
+                    shift,
+                    false,
+                    None,
+                    self.legacy_gap_cost,
+                    self.memsave_dp,
+                    true,
+                    long_alg_m,
+                    Some(&mut disttbfast_nlen),
+                );
+                stage_timer.lap(&format!("prog_pass{pass}"));
+                accumulated_trace.extend(msa.step_trace.iter().copied());
+                final_compact_tree = Some(compact_tree);
+                if pass + 1 < retree && !skip_distances {
+                    dm = compute_distance_matrix_scoring(
+                        &msa.sequences, &scoring.substitution_matrix,
+                        &scoring.amino_map, penalty_dist,
+                    );
+                    stage_timer.lap(&format!("msa_dist_pass{pass}"));
+                }
+                continue;
+            }
+
             let topo = if let Some(ref t) = user_topo {
                 t.clone()
             } else if self.pileup {
@@ -1190,7 +1269,7 @@ impl MafftEngine {
             );
             accumulated_trace.extend(msa.step_trace.iter().copied());
             final_progressive_topo = Some(topo.clone());
-            if pass == 0 && first_pass_msa.is_none() {
+            if use_parttree && pass == 0 && first_pass_msa.is_none() {
                 first_pass_msa = Some(msa.sequences.clone());
             }
 
@@ -1589,6 +1668,8 @@ impl MafftEngine {
         if self.reorder_output {
             let order: Option<Vec<usize>> = if use_parttree {
                 Some(parttree_perm.clone())
+            } else if let Some(ct) = final_compact_tree.as_ref() {
+                Some(ct.dfs_order())
             } else {
                 final_progressive_topo.as_ref().map(|t| t.dfs_order())
             };
@@ -1602,7 +1683,11 @@ impl MafftEngine {
 
         // Expose the final progressive guide tree to callers (used for
         // `--treeout` Newick serialization by the CLI binary).
+        if final_progressive_topo.is_none() && keep_topology {
+            final_progressive_topo = final_compact_tree.as_ref().map(|t| t.to_topology());
+        }
         msa.guide_tree = final_progressive_topo;
+        msa.compact_guide_tree = final_compact_tree;
         // Expose the first-pass alignment too — `--parttree --treeout`
         // and `--parttree --reorder` both need C MAFFT's `pre_1` to
         // reproduce CALL 2's tree / order generation.
@@ -1700,7 +1785,7 @@ impl MafftEngine {
             sequences: existing_input.sequences.iter().map(|s| s.data.clone()).collect(),
             names: existing_input.sequences.iter().map(|s| s.name.clone()).collect(),
             score: 0.0,
-            step_trace: Vec::new(), guide_tree: None, first_pass_sequences: None, distance_matrix: None,
+            step_trace: Vec::new(), guide_tree: None, compact_guide_tree: None, first_pass_sequences: None, distance_matrix: None,
         };
 
         let new_sequences: Vec<Vec<u8>> = new_input.sequences.iter().map(|s| s.data.clone()).collect();
@@ -1915,7 +2000,7 @@ impl MafftEngine {
             sequences: existing_input.sequences.iter().map(|s| s.data.clone()).collect(),
             names: existing_input.sequences.iter().map(|s| s.name.clone()).collect(),
             score: 0.0,
-            step_trace: Vec::new(), guide_tree: None, first_pass_sequences: None, distance_matrix: None,
+            step_trace: Vec::new(), guide_tree: None, compact_guide_tree: None, first_pass_sequences: None, distance_matrix: None,
         };
         let new_sequences: Vec<Vec<u8>> = new_input.sequences.iter().map(|s| s.data.clone()).collect();
         let new_names: Vec<mafft_types::SeqName> = new_input.sequences.iter().map(|s| s.name.clone()).collect();
@@ -2018,25 +2103,31 @@ pub(crate) fn compute_distance_matrix_from_seqs(
     // once per sequence and the composition table once per row, as C does;
     // see `KtupleSeq`.
     let nseq = sequences.len();
-    let prepared: Vec<KtupleSeq> = sequences
-        .iter()
-        .map(|s| KtupleSeq::new(s, 6, is_nucleotide))
-        .collect();
+    let prepared: Vec<KtupleSeq> = if nseq >= 256 && mafft_align::parallel_enabled() {
+        sequences
+            .par_iter()
+            .map(|s| KtupleSeq::new(s, 6, is_nucleotide))
+            .collect()
+    } else {
+        sequences
+            .iter()
+            .map(|s| KtupleSeq::new(s, 6, is_nucleotide))
+            .collect()
+    };
     if !is_nucleotide && matches!(std::env::var("FASTBIO_MAFFT_POSTINGS").as_deref(), Ok("1")) {
         if let Some(index) = mafft_tree::ProteinPostings::new(&prepared) {
-            let rows = (0..nseq).into_par_iter()
-                .map_init(Vec::new, |scratch, i| index.distances_from(i, scratch))
-                .collect();
-            return DistanceMatrix::from_upper_rows(rows);
+            return DistanceMatrix::par_fill_upper_with_init(
+                nseq,
+                Vec::new,
+                |i, row, scratch| index.fill_row(i, row, scratch),
+            );
         }
     }
-    let rows: Vec<Vec<f64>> = (0..nseq)
-        .into_par_iter()
-        .map_init(KtupleScratch::default, |scratch, i| {
-            ktuple_distances_from(&prepared, i, scratch)
-        })
-        .collect();
-    DistanceMatrix::from_upper_rows(rows)
+    DistanceMatrix::par_fill_upper_with_init(
+        nseq,
+        KtupleScratch::default,
+        |i, row, scratch| ktuple_fill_row(&prepared, i, row, scratch),
+    )
 }
 
 /// Compute pairwise distances from aligned sequences using scoring matrix.
@@ -2056,11 +2147,16 @@ pub(crate) fn compute_distance_matrix_scoring(
     // `scoring_matrix_distance` below (see `MsaDistance`).
     if let Some(ctx) = MsaDistance::new(matrix, amino_map, penalty_dist) {
         let rows: Vec<ScoredRow> = sequences.par_iter().map(|s| ctx.row(s)).collect();
-        let upper: Vec<Vec<f64>> = (0..nseq)
-            .into_par_iter()
-            .map(|i| ((i + 1)..nseq).map(|j| ctx.distance(&rows[i], &rows[j])).collect())
-            .collect();
-        return DistanceMatrix::from_upper_rows(upper);
+        return DistanceMatrix::par_fill_upper_with_init(
+            nseq,
+            || (),
+            |i, out, _| {
+                let ri = &rows[i];
+                for (slot, rj) in out.iter_mut().zip(&rows[(i + 1)..]) {
+                    *slot = ctx.distance(ri, rj);
+                }
+            },
+        );
     }
     let pairs: Vec<(usize, usize, f64)> = (0..nseq)
         .into_par_iter()

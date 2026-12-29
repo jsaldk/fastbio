@@ -10,7 +10,7 @@ mod candidates;
 use candidates::Candidates;
 use mafft_types::fp::fmadd;
 use crate::distance::DistanceMatrix;
-use crate::topology::{JoinStep, Topology};
+use crate::topology::{CompactStep, CompactTree, Topology, TreeChild};
 
 /// Cluster distance update strategy.
 #[derive(Debug, Clone, Copy)]
@@ -62,39 +62,49 @@ impl Default for ClusterMethod {
 /// because it caches each cluster's nearest neighbor and only recomputes
 /// when necessary.
 pub fn musclesupg(dist: &DistanceMatrix, method: ClusterMethod) -> Topology {
-    musclesupg_owned(dist.clone(), method)
+    musclesupg_compact_owned(dist.clone(), method).to_topology()
 }
 
-/// Build the same topology while consuming the matrix. Each merged-away
-/// row can be freed immediately. The distance arithmetic and visit order
-/// are shared with the borrowing entry point.
+/// Build the same topology while consuming the matrix in-place.
 pub fn musclesupg_owned(dist: DistanceMatrix, method: ClusterMethod) -> Topology {
+    musclesupg_compact_owned(dist, method).to_topology()
+}
+
+/// Build an O(N)-space [`CompactTree`] without cloning per-step member lists.
+pub fn musclesupg_compact(dist: &DistanceMatrix, method: ClusterMethod) -> CompactTree {
+    musclesupg_compact_owned(dist.clone(), method)
+}
+
+/// Build an O(N)-space [`CompactTree`] while mutating `dist` in-place.
+pub fn musclesupg_compact_owned(dist: DistanceMatrix, method: ClusterMethod) -> CompactTree {
     // Separate specializations keep the default merge loop free of cache work.
     if matches!(std::env::var("FASTBIO_MAFFT_TOP16").as_deref(), Ok("1")) {
-        build::<true>(dist, method)
+        build_compact::<true>(dist, method)
     } else {
-        build::<false>(dist, method)
+        build_compact::<false>(dist, method)
     }
 }
 
-fn build<const CACHE: bool>(dist: DistanceMatrix, method: ClusterMethod) -> Topology {
+fn build_compact<const CACHE: bool>(mut dist: DistanceMatrix, method: ClusterMethod) -> CompactTree {
     let n = dist.nseq;
     if n <= 1 {
-        return Topology::new(n);
+        return CompactTree::new(n);
     }
     if n == 2 {
         let d = dist.get(0, 1);
-        let mut topo = Topology::new(2);
-        topo.steps.push(JoinStep {
-            left: vec![0],
-            right: vec![1],
+        let mut tree = CompactTree::new(2);
+        tree.steps.push(CompactStep {
+            left_child: TreeChild::Leaf(0),
+            right_child: TreeChild::Leaf(1),
+            left_rep: 0,
+            right_rep: 1,
+            left_size: 1,
+            right_size: 1,
             left_length: d * 0.5,
             right_length: d * 0.5,
         });
-        return topo;
+        return tree;
     }
-
-    let mut eff = dist.into_working_rows();
 
     // Active cluster chain (simulates Bchain doubly-linked list)
     let mut active: Vec<bool> = vec![true; n];
@@ -109,14 +119,16 @@ fn build<const CACHE: bool>(dist: DistanceMatrix, method: ClusterMethod) -> Topo
     let mut candidates = if CACHE { vec![Candidates::default(); n] } else { Vec::new() };
     // Initialize nearest neighbors
     for i in 0..n {
-        rescan::<CACHE>(i, &eff, &active, &mut candidates, &mut mindisfrom[i], &mut nearest[i]);
+        rescan::<CACHE>(i, &dist, &active, &mut candidates, &mut mindisfrom[i], &mut nearest[i]);
     }
 
-    // Cluster tracking
-    let mut members: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
+    // O(N) cluster tracking (no per-step member list copies)
+    let mut node: Vec<TreeChild> = (0..n).map(|i| TreeChild::Leaf(i as u32)).collect();
+    let rep: Vec<u32> = (0..n).map(|i| i as u32).collect();
+    let mut size: Vec<u32> = vec![1u32; n];
     let mut tmplen = vec![0.0f64; n];
 
-    let mut topo = Topology::new(n);
+    let mut tree = CompactTree::new(n);
 
     let mut steps_done = 0;
     while steps_done < n - 1 {
@@ -142,7 +154,7 @@ fn build<const CACHE: bool>(dist: DistanceMatrix, method: ClusterMethod) -> Topo
         let jm = nearest[im];
         if !active[jm] {
             // Nearest was invalidated, recompute and retry (don't count as a step)
-            rescan::<CACHE>(im, &eff, &active, &mut candidates, &mut mindisfrom[im], &mut nearest[im]);
+            rescan::<CACHE>(im, &dist, &active, &mut candidates, &mut mindisfrom[im], &mut nearest[im]);
             continue;
         }
 
@@ -161,9 +173,13 @@ fn build<const CACHE: bool>(dist: DistanceMatrix, method: ClusterMethod) -> Topo
             }
         }
 
-        topo.steps.push(JoinStep {
-            left: members[im].clone(),
-            right: members[jm].clone(),
+        tree.steps.push(CompactStep {
+            left_child: node[im],
+            right_child: node[jm],
+            left_rep: rep[im],
+            right_rep: rep[jm],
+            left_size: size[im],
+            right_size: size[jm],
             left_length: left_len,
             right_length: right_len,
         });
@@ -182,11 +198,11 @@ fn build<const CACHE: bool>(dist: DistanceMatrix, method: ClusterMethod) -> Topo
                 continue;
             }
 
-            let d_im = get_half(&eff, i, im);
-            let d_jm = get_half(&eff, i, jm);
+            let d_im = dist.get(i, im);
+            let d_jm = dist.get(i, jm);
             let new_dist = method.compute(d_im, d_jm);
 
-            set_half(&mut eff, i, im, new_dist);
+            dist.set(i, im, new_dist);
             if CACHE {
                 candidates[i].changed(i, im, jm, new_dist, &active);
             }
@@ -223,58 +239,37 @@ fn build<const CACHE: bool>(dist: DistanceMatrix, method: ClusterMethod) -> Topo
         let mut idx = Some(first_active);
         while let Some(i) = idx {
             if active[i] && nearest[i] == im {
-                let d = get_half(&eff, i, im);
+                let d = dist.get(i, im);
                 if d > mindisfrom[i] {
-                    rescan::<CACHE>(i, &eff, &active, &mut candidates, &mut mindisfrom[i], &mut nearest[i]);
+                    rescan::<CACHE>(i, &dist, &active, &mut candidates, &mut mindisfrom[i], &mut nearest[i]);
                 }
             }
             idx = next[i];
         }
 
-        // Merge members
-        let jm_members = std::mem::take(&mut members[jm]);
-        members[im].extend(jm_members);
+        // Merge cluster metadata in O(1)
+        node[im] = TreeChild::Node(steps_done as u32);
+        size[im] += size[jm];
         tmplen[im] = node_height;
-        // Free jm's distance row
-        eff[jm] = None;
         steps_done += 1;
     }
 
-    topo
-}
-
-/// Get distance from half-matrix, handling i < j vs i > j.
-fn get_half(eff: &[Option<Vec<f64>>], i: usize, j: usize) -> f64 {
-    if i == j { return 0.0; }
-    let (lo, hi) = if i < j { (i, j) } else { (j, i) };
-    eff[lo].as_ref().map_or(f64::MAX, |row| {
-        row.get(hi - lo - 1).copied().unwrap_or(f64::MAX)
-    })
-}
-
-/// Set distance in half-matrix.
-fn set_half(eff: &mut [Option<Vec<f64>>], i: usize, j: usize, val: f64) {
-    let (lo, hi) = if i < j { (i, j) } else { (j, i) };
-    if let Some(row) = &mut eff[lo] {
-        if hi - lo - 1 < row.len() {
-            row[hi - lo - 1] = val;
-        }
-    }
+    tree
 }
 
 #[inline]
 fn rescan<const CACHE: bool>(
     pos: usize,
-    eff: &[Option<Vec<f64>>],
+    dist: &DistanceMatrix,
     active: &[bool],
     candidates: &mut [Candidates],
     distance: &mut f64,
     nearest: &mut usize,
 ) {
     if CACHE {
-        (*distance, *nearest) = candidates[pos].nearest(pos, eff, active);
+        (*distance, *nearest) = candidates[pos].nearest(pos, dist, active);
     } else {
-        find_nearest(pos, eff, active, active.len(), distance, nearest);
+        find_nearest(pos, dist, active, active.len(), distance, nearest);
     }
 }
 
@@ -286,7 +281,7 @@ fn rescan<const CACHE: bool>(
 /// encountered in forward direction wins, matching C's tie-breaking.
 fn find_nearest(
     pos: usize,
-    eff: &[Option<Vec<f64>>],
+    dist: &DistanceMatrix,
     active: &[bool],
     n: usize,
     out_mindis: &mut f64,
@@ -295,25 +290,30 @@ fn find_nearest(
     let mut best_dist = f64::MAX;
     let mut best_idx = 0;
 
-    // Forward: pos+1 .. n-1
-    for j in (pos + 1)..n {
-        if !active[j] { continue; }
-        let d = get_half(eff, pos, j);
-        if d < best_dist {
+    // Forward: pos+1 .. n-1 (contiguous slice read)
+    let row = dist.row(pos);
+    for (off, &d) in row.iter().enumerate() {
+        let j = pos + 1 + off;
+        if active[j] && d < best_dist {
             best_dist = d;
             best_idx = j;
         }
     }
 
     // Backward: 0 .. pos-1
+    let data = dist.as_slice();
+    let offsets = dist.row_offsets();
     for j in 0..pos {
-        if !active[j] { continue; }
-        let d = get_half(eff, pos, j);
+        if !active[j] {
+            continue;
+        }
+        let d = data[offsets[j] + (pos - j - 1)];
         if d < best_dist {
             best_dist = d;
             best_idx = j;
         }
     }
+    let _ = n;
 
     *out_mindis = best_dist;
     *out_nearest = best_idx;
@@ -325,8 +325,8 @@ mod tests {
 
     fn compare_top16(dm: &DistanceMatrix) {
         for method in [ClusterMethod::Minimum, ClusterMethod::Average, ClusterMethod::default()] {
-            let plain = build::<false>(dm.clone(), method);
-            let cached = build::<true>(dm.clone(), method);
+            let plain = build_compact::<false>(dm.clone(), method).to_topology();
+            let cached = build_compact::<true>(dm.clone(), method).to_topology();
             assert_eq!(plain.nseq, cached.nseq);
             assert_eq!(plain.steps.len(), cached.steps.len());
             for (p, c) in plain.steps.iter().zip(&cached.steps) {

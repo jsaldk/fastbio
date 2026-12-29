@@ -2819,6 +2819,7 @@ pub fn segmented_iterative_refine(
             score: 0.0,
             step_trace: Vec::new(),
             guide_tree: None,
+            compact_guide_tree: None,
             first_pass_sequences: None, distance_matrix: None,
         };
         let (iters, report) =
