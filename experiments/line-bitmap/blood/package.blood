@@ -1,0 +1,5 @@
+Package {
+    name: "linebits"
+    version: "0.1.0"
+    entry: "linebits.main"
+}
