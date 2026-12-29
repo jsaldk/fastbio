@@ -100,6 +100,9 @@ jobs:
             cmp "current.$run.nwk" "candidate.$run.nwk" || failed=1
             cmp "stock.$run.nwk" "ordered.$run.nwk" || failed=1
           done
+          "./stock" -i current.phy -m I -f 12 -T 1 -o stock.matrix.nwk -I stock.matrix.info
+          FASTBIO_FASTME_BIONJ_ORDER=1 ./candidate -i current.phy -m I -f 12 -T 1 -o ordered.matrix.nwk -I ordered.matrix.info
+          cmp stock.matrix.nwk ordered.matrix.nwk || failed=1
           if (( failed )); then
             # Keep raw output differences visible. Diagnose tree construction
             # separately by handing the same saved matrix to both programs.

@@ -96,7 +96,11 @@ fn format_inferred_tree(tree: Tree, opts: &Options) -> String {
         && opts.branch_mode == BranchMode::None
         && std::env::var("FASTBIO_FASTME_BIONJ_ORDER").as_deref() == Ok("1")
     {
-        tree.into_bionj_newick(opts.precision)
+        // Stock writes a blank line after each complete Newick record.
+        // The output writer supplies the second newline.
+        let mut record = tree.into_bionj_newick(opts.precision);
+        record.push('\n');
+        record
     } else {
         tree.to_newick(opts.precision, false)
     }
