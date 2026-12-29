@@ -346,3 +346,32 @@ void cw_prf_score_matrix_scalar_i16(
         }
     }
 }
+
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
+void cw_nj_scan_block_scalar_f64(
+    const double *row,
+    const double *rsum,
+    int32_t len,
+    double fnseqs2,
+    double two_sumd,
+    double djq,
+    double *out_min,
+    int32_t *out_idx)
+{
+    double best = __builtin_inf();
+    int32_t best_k = -1;
+    for (int32_t k = 0; k < len; k++) {
+        double p = fnseqs2 * row[k];
+        double s = p + two_sumd;
+        double d1 = s - rsum[k];
+        double total = d1 - djq;
+        if (total < best) {
+            best = total;
+            best_k = k;
+        }
+    }
+    *out_min = best;
+    *out_idx = best_k;
+}

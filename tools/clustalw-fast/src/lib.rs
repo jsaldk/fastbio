@@ -87,6 +87,9 @@ pub fn run(mut params: UserParams) -> Result<(), String> {
             let steps = gt.create_steps(nseqs);
 
             multi_seq_align(&mut aln, &dist_mat, &mut seq_weights, &steps, &params)?;
+            drop(dist_mat);
+            drop(steps);
+            drop(seq_weights);
 
             if params.iteration == IterationMode::Alignment {
                 remove_first_iterate(&mut aln, &params)?;
@@ -147,6 +150,9 @@ pub fn run(mut params: UserParams) -> Result<(), String> {
             };
 
             multi_seq_align(&mut aln, &dist_mat, &mut seq_weights, &steps, &params)?;
+            drop(dist_mat);
+            drop(steps);
+            drop(seq_weights);
 
             if params.iteration == IterationMode::Alignment {
                 remove_first_iterate(&mut aln, &params)?;

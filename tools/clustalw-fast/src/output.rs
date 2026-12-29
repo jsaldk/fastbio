@@ -25,6 +25,24 @@ const WEAK_GROUPS: [&[u8]; 11] = [
     b"HFY",
 ];
 
+const fn build_group_masks<const G: usize>(groups: [&[u8]; G]) -> [u16; 256] {
+    let mut lut = [0u16; 256];
+    let mut g = 0;
+    while g < G {
+        let grp = groups[g];
+        let mut i = 0;
+        while i < grp.len() {
+            lut[grp[i] as usize] |= 1u16 << g;
+            i += 1;
+        }
+        g += 1;
+    }
+    lut
+}
+
+const STRONG_MASK: [u16; 256] = build_group_masks(STRONG_GROUPS);
+const WEAK_MASK: [u16; 256] = build_group_masks(WEAK_GROUPS);
+
 fn nameonly(s: &str) -> &str {
     s.split('/').next().unwrap_or(s)
 }
@@ -132,51 +150,55 @@ pub fn format_clustal(aln: &AlignmentData, params: &UserParams) -> String {
             out.push('\n');
         }
 
-        // Conservation line
+        // Conservation line (bitmask LUT with early exit, 100% bit-identical to upstream).
         let mut cons = String::with_capacity(ptr - pos + 1);
         let first_enc = &aln.seqs[0].encoded;
         let first_len = first_enc.len().saturating_sub(1);
+        let dna_flag = params.dna_flag;
 
         for col in pos..=ptr {
             let mut sym = ' ';
-            let mut ident = 0usize;
-            let mut cat1 = [0usize; 9];
-            let mut cat2 = [0usize; 11];
-
-            for j in 1..=nseqs {
-                let enc_j = &aln.seqs[j - 1].encoded;
-                let len_j = enc_j.len().saturating_sub(1);
-                if col <= len_j && col <= first_len {
-                    let f_res = first_enc[col];
-                    if (f_res as usize) <= MAX_AA {
-                        let r_j = enc_j[col];
-                        if f_res == r_j {
-                            ident += 1;
+            if nseqs > 0 && col <= first_len {
+                let f_res = first_enc[col];
+                if (f_res as usize) <= MAX_AA {
+                    let mut all_ident = true;
+                    let mut strong_m = if dna_flag { 0u16 } else { (1u16 << 9) - 1 };
+                    let mut weak_m = if dna_flag { 0u16 } else { (1u16 << 11) - 1 };
+                    for j in 0..nseqs {
+                        let enc_j = &aln.seqs[j].encoded;
+                        if col + 1 > enc_j.len() {
+                            all_ident = false;
+                            strong_m = 0;
+                            weak_m = 0;
+                            break;
                         }
-                        if (r_j as usize) <= MAX_AA + 1 {
-                            let ch = aa_code(r_j);
-                            for (k, grp) in STRONG_GROUPS.iter().enumerate() {
-                                if grp.contains(&ch) {
-                                    cat1[k] += 1;
-                                }
+                        let r_j = enc_j[col];
+                        if r_j != f_res {
+                            all_ident = false;
+                        }
+                        if !dna_flag {
+                            if (r_j as usize) <= MAX_AA + 1 {
+                                let ch = aa_code(r_j) as usize;
+                                strong_m &= STRONG_MASK[ch];
+                                weak_m &= WEAK_MASK[ch];
+                            } else {
+                                strong_m = 0;
+                                weak_m = 0;
                             }
-                            for (k, grp) in WEAK_GROUPS.iter().enumerate() {
-                                if grp.contains(&ch) {
-                                    cat2[k] += 1;
-                                }
-                            }
+                        }
+                        if !all_ident && strong_m == 0 && weak_m == 0 {
+                            break;
                         }
                     }
-                }
-            }
-
-            if ident == nseqs {
-                sym = '*';
-            } else if !params.dna_flag {
-                if cat1.contains(&nseqs) {
-                    sym = ':';
-                } else if cat2.contains(&nseqs) {
-                    sym = '.';
+                    if all_ident {
+                        sym = '*';
+                    } else if !dna_flag {
+                        if strong_m != 0 {
+                            sym = ':';
+                        } else if weak_m != 0 {
+                            sym = '.';
+                        }
+                    }
                 }
             }
             cons.push(sym);

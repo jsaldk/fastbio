@@ -559,3 +559,63 @@ void cw_prf_score_matrix_avx512_i16(
         }
     }
 }
+
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
+void cw_nj_scan_block_avx512_f64(
+    const double *row,
+    const double *rsum,
+    int32_t len,
+    double fnseqs2,
+    double two_sumd,
+    double djq,
+    double *out_min,
+    int32_t *out_idx)
+{
+    __m512d v_fn2 = _mm512_set1_pd(fnseqs2);
+    __m512d v_2s  = _mm512_set1_pd(two_sumd);
+    __m512d v_djq = _mm512_set1_pd(djq);
+    __m512d v_min = _mm512_set1_pd(__builtin_inf());
+    __m512i v_idx = _mm512_set1_epi64(-1);
+    __m512i v_k   = _mm512_setr_epi64(0, 1, 2, 3, 4, 5, 6, 7);
+    __m512i v_8   = _mm512_set1_epi64(8);
+
+    int32_t k = 0;
+    for (; k + 8 <= len; k += 8) {
+        __m512d vd = _mm512_loadu_pd(row + k);
+        __m512d vr = _mm512_loadu_pd(rsum + k);
+        __m512d vp = _mm512_mul_pd(v_fn2, vd);
+        __m512d vs = _mm512_add_pd(vp, v_2s);
+        __m512d vt = _mm512_sub_pd(_mm512_sub_pd(vs, vr), v_djq);
+        __mmask8 m = _mm512_cmp_pd_mask(vt, v_min, _CMP_LT_OQ);
+        v_min = _mm512_mask_mov_pd(v_min, m, vt);
+        v_idx = _mm512_mask_mov_epi64(v_idx, m, v_k);
+        v_k = _mm512_add_epi64(v_k, v_8);
+    }
+
+    double mins[8];
+    int64_t idxs[8];
+    _mm512_storeu_pd(mins, v_min);
+    _mm512_storeu_si512((void *)idxs, v_idx);
+
+    double best = __builtin_inf();
+    int32_t best_k = -1;
+    for (int lane = 0; lane < 8; lane++) {
+        int32_t idx = (int32_t)idxs[lane];
+        if (idx >= 0 && (mins[lane] < best || (mins[lane] == best && idx < best_k))) {
+            best = mins[lane];
+            best_k = idx;
+        }
+    }
+
+    for (; k < len; k++) {
+        double total = ((fnseqs2 * row[k]) + two_sumd) - rsum[k] - djq;
+        if (total < best) {
+            best = total;
+            best_k = k;
+        }
+    }
+    *out_min = best;
+    *out_idx = best_k;
+}

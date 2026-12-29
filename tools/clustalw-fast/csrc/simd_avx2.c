@@ -120,10 +120,8 @@ void cw_pw_forward_batch_avx2_i16(
 
             __m256i sc = lookup_8_scores_avx2(seq2_packed + (size_t)j * 8,
                                               lut_lo0, lut_hi0, lut_lo1, lut_hi1);
-            hh = _mm256_add_epi32(p, sc);
-            hh = _mm256_max_epi32(hh, f);
-            hh = _mm256_max_epi32(hh, e);
-            hh = _mm256_max_epi32(hh, v_zero);
+            __m256i m = _mm256_max_epi32(_mm256_max_epi32(_mm256_add_epi32(p, sc), e), v_zero);
+            hh = _mm256_max_epi32(m, f);
 
             p = hj;
             _mm256_storeu_si256((__m256i *)(hh_buf + (size_t)j * 8), hh);
@@ -148,10 +146,8 @@ void cw_pw_forward_batch_avx2_i16(
 
             __m256i sc = lookup_8_scores_avx2(seq2_packed + (size_t)j * 8,
                                               lut_lo0, lut_hi0, lut_lo1, lut_hi1);
-            hh = _mm256_add_epi32(p, sc);
-            hh = _mm256_max_epi32(hh, f);
-            hh = _mm256_max_epi32(hh, e);
-            hh = _mm256_max_epi32(hh, v_zero);
+            __m256i m = _mm256_max_epi32(_mm256_max_epi32(_mm256_add_epi32(p, sc), e), v_zero);
+            hh = _mm256_max_epi32(m, f);
 
             p = hj;
             _mm256_storeu_si256((__m256i *)(hh_buf + (size_t)j * 8), hh);
@@ -667,4 +663,64 @@ void cw_prf_score_matrix_avx2_i16(
             out_row[j] = hsum_epi32_avx2(d) / 10;
         }
     }
+}
+
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
+void cw_nj_scan_block_avx2_f64(
+    const double *row,
+    const double *rsum,
+    int32_t len,
+    double fnseqs2,
+    double two_sumd,
+    double djq,
+    double *out_min,
+    int32_t *out_idx)
+{
+    __m256d v_fn2 = _mm256_set1_pd(fnseqs2);
+    __m256d v_2s  = _mm256_set1_pd(two_sumd);
+    __m256d v_djq = _mm256_set1_pd(djq);
+    __m256d v_min = _mm256_set1_pd(__builtin_inf());
+    __m256i v_idx = _mm256_set1_epi64x(-1);
+    __m256i v_k   = _mm256_setr_epi64x(0, 1, 2, 3);
+    __m256i v_4   = _mm256_set1_epi64x(4);
+
+    int32_t k = 0;
+    for (; k + 4 <= len; k += 4) {
+        __m256d vd = _mm256_loadu_pd(row + k);
+        __m256d vr = _mm256_loadu_pd(rsum + k);
+        __m256d vp = _mm256_mul_pd(v_fn2, vd);
+        __m256d vs = _mm256_add_pd(vp, v_2s);
+        __m256d vt = _mm256_sub_pd(_mm256_sub_pd(vs, vr), v_djq);
+        __m256d m  = _mm256_cmp_pd(vt, v_min, _CMP_LT_OQ);
+        v_min = _mm256_blendv_pd(v_min, vt, m);
+        v_idx = _mm256_blendv_epi8(v_idx, v_k, _mm256_castpd_si256(m));
+        v_k = _mm256_add_epi64(v_k, v_4);
+    }
+
+    double mins[4];
+    int64_t idxs[4];
+    _mm256_storeu_pd(mins, v_min);
+    _mm256_storeu_si256((__m256i *)idxs, v_idx);
+
+    double best = __builtin_inf();
+    int32_t best_k = -1;
+    for (int lane = 0; lane < 4; lane++) {
+        int32_t idx = (int32_t)idxs[lane];
+        if (idx >= 0 && (mins[lane] < best || (mins[lane] == best && idx < best_k))) {
+            best = mins[lane];
+            best_k = idx;
+        }
+    }
+
+    for (; k < len; k++) {
+        double total = ((fnseqs2 * row[k]) + two_sumd) - rsum[k] - djq;
+        if (total < best) {
+            best = total;
+            best_k = k;
+        }
+    }
+    *out_min = best;
+    *out_idx = best_k;
 }

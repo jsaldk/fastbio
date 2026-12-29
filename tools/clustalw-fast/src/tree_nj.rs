@@ -20,6 +20,7 @@ use crate::params::{
     aa_code, get_path_prefix, BootstrapLabels, UserParams, GAP_POS1, GAP_POS2, INT_SCALE_FACTOR,
     MAXNAMES, MAX_AA,
 };
+use crate::simd::nj_scan_block_f64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NjChild {
@@ -57,7 +58,134 @@ pub struct AlignmentSteps {
     pub multi_leaves: Vec<Vec<usize>>,
 }
 
+const NJ_BLK: usize = 64;
+
+#[inline]
+fn nj_row_off(a: usize) -> usize {
+    (a * (a + 1)) >> 1
+}
+
+#[inline]
+fn nj_rescan_block(
+    elems: &[f64],
+    alive: &[bool],
+    jj: usize,
+    b: usize,
+    blk_row_off: &[usize],
+    block_min_d: &mut [f64],
+) {
+    let roff = nj_row_off(jj);
+    let b_start = b << 6;
+    let b_end = (b_start + NJ_BLK).min(jj);
+    let mut mn = f64::INFINITY;
+    for ii in b_start..b_end {
+        if alive[ii] {
+            let v = elems[roff + ii];
+            if v < mn {
+                mn = v;
+            }
+        }
+    }
+    block_min_d[blk_row_off[jj] + b] = mn;
+}
+
+#[inline]
+fn nj_recompute_row_min(
+    elems: &[f64],
+    alive: &[bool],
+    jj: usize,
+    blk_row_off: &[usize],
+    block_min_d: &[f64],
+    row_min_d: &mut [f64],
+    row_argmin: &mut [u32],
+) {
+    let base = blk_row_off[jj];
+    let n_b = blk_row_off[jj + 1] - base;
+    let mut best_b_min = f64::INFINITY;
+    for b in 0..n_b {
+        let v = block_min_d[base + b];
+        if v < best_b_min {
+            best_b_min = v;
+        }
+    }
+    if best_b_min.is_infinite() {
+        row_min_d[jj] = f64::INFINITY;
+        row_argmin[jj] = u32::MAX;
+        return;
+    }
+    let roff = nj_row_off(jj);
+    for b in 0..n_b {
+        if block_min_d[base + b] == best_b_min {
+            let b_start = b << 6;
+            let b_end = (b_start + NJ_BLK).min(jj);
+            for ii in b_start..b_end {
+                if alive[ii] && elems[roff + ii] == best_b_min {
+                    row_min_d[jj] = best_b_min;
+                    row_argmin[jj] = ii as u32;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn nj_rebuild_blocks(
+    elems: &[f64],
+    alive: &[bool],
+    cap: usize,
+    blk_row_off: &mut Vec<usize>,
+    block_min_d: &mut Vec<f64>,
+    row_min_d: &mut [f64],
+    row_argmin: &mut [u32],
+) {
+    blk_row_off.clear();
+    blk_row_off.reserve(cap + 1);
+    let mut off = 0usize;
+    blk_row_off.push(0);
+    for jj in 0..cap {
+        off += jj.div_ceil(NJ_BLK);
+        blk_row_off.push(off);
+    }
+    block_min_d.resize(off, f64::INFINITY);
+    for jj in 0..cap {
+        if !alive[jj] || jj == 0 {
+            row_min_d[jj] = f64::INFINITY;
+            row_argmin[jj] = u32::MAX;
+            continue;
+        }
+        let roff = nj_row_off(jj);
+        let base = blk_row_off[jj];
+        let n_b = blk_row_off[jj + 1] - base;
+        let mut rmin = f64::INFINITY;
+        let mut rarg = u32::MAX;
+        for b in 0..n_b {
+            let b_start = b << 6;
+            let b_end = (b_start + NJ_BLK).min(jj);
+            let mut bmin = f64::INFINITY;
+            let mut barg = u32::MAX;
+            for ii in b_start..b_end {
+                if alive[ii] {
+                    let v = elems[roff + ii];
+                    if v < bmin {
+                        bmin = v;
+                        barg = ii as u32;
+                    }
+                }
+            }
+            block_min_d[base + b] = bmin;
+            if bmin < rmin {
+                rmin = bmin;
+                rarg = barg;
+            }
+        }
+        row_min_d[jj] = rmin;
+        row_argmin[jj] = rarg;
+    }
+}
+
 /// Exact ClustalW 2.1 Neighbor-Joining (NJTree::generateTree).
+/// Uses IEEE-754 exact Block-64 Branch-and-Bound, periodic in-place compaction,
+/// and contiguous non-FMA AVX2/AVX-512 row-block scans.
 /// Note: mutates `dist_mat` in-place identically to upstream NJTree (untouched for `n <= 2`).
 pub fn generate_nj_tree(dist_mat: &mut SymMatrix, first_seq: usize, last_seq: usize) -> PhyloTree {
     let n = last_seq - first_seq + 1;
@@ -76,85 +204,264 @@ pub fn generate_nj_tree(dist_mat: &mut SymMatrix, first_seq: usize, last_seq: us
 
     let mut av = vec![0.0f64; n + 1];
     let mut last_node = vec![0usize; n + 1];
-    let mut sum_cols = vec![0.0f64; n + 1];
-    let mut sum_rows = vec![0.0f64; n + 1];
-    let mut join = vec![0.0f64; n + 1];
 
-    // Doubly linked list of active node IDs 1..=n (head = 0)
-    let mut prev = vec![0usize; n + 1];
-    let mut next = vec![0usize; n + 1];
-    next[0] = 1;
-    for i in 1..=n {
-        dist_mat.set(i, i, 0.0);
-        prev[i] = i - 1;
-        next[i] = if i < n { i + 1 } else { 0 };
-    }
+    let mut cap = n;
+    let mut live_cnt = n;
+    let mut alive = vec![true; cap];
+    let mut orig_id: Vec<usize> = (1..=n).collect();
+    let mut sum_cols = vec![0.0f64; cap];
+    let mut sum_rows = vec![0.0f64; cap];
+    let mut r_sum = vec![0.0f64; cap];
+    let mut join = vec![0.0f64; cap];
 
-    // Initial row and col sums (upper triangle: i < j)
-    let mut j_cur = next[0];
-    while j_cur != 0 {
+    let elems = &mut dist_mat.elements;
+    let mut all_finite = true;
+
+    // Zero diagonal and compute initial row/col sums in exact ascending ID order.
+    for j in 0..cap {
+        let roff = nj_row_off(j);
+        elems[roff + j] = 0.0;
         let mut tmp = 0.0;
-        let mut i_cur = next[0];
-        while i_cur != 0 && i_cur < j_cur {
-            tmp += dist_mat.get(i_cur, j_cur);
-            i_cur = next[i_cur];
+        for i in 0..j {
+            let d = elems[roff + i];
+            all_finite &= d.is_finite();
+            tmp += d;
         }
-        sum_rows[j_cur] = tmp;
+        sum_rows[j] = tmp;
 
         let mut tmp_c = 0.0;
-        if i_cur == j_cur {
-            i_cur = next[i_cur];
+        for i in (j + 1)..cap {
+            tmp_c += elems[nj_row_off(i) + j];
         }
-        while i_cur != 0 {
-            tmp_c += dist_mat.get(j_cur, i_cur);
-            i_cur = next[i_cur];
-        }
-        sum_cols[j_cur] = tmp_c;
-        j_cur = next[j_cur];
+        sum_cols[j] = tmp_c;
+        r_sum[j] = tmp_c + tmp;
+    }
+
+    let mut blk_row_off: Vec<usize> = Vec::with_capacity(cap + 1);
+    let mut block_min_d: Vec<f64> = Vec::new();
+    let mut row_min_d = vec![f64::INFINITY; cap];
+    let mut row_argmin = vec![u32::MAX; cap];
+    let mut block_max_r = vec![f64::NEG_INFINITY; cap.div_ceil(NJ_BLK)];
+    let mut prefix_max_r = vec![f64::NEG_INFINITY; cap];
+    let mut alive_pos = Vec::with_capacity(cap);
+
+    if all_finite {
+        nj_rebuild_blocks(
+            elems,
+            &alive,
+            cap,
+            &mut blk_row_off,
+            &mut block_min_d,
+            &mut row_min_d,
+            &mut row_argmin,
+        );
     }
 
     let mut fnseqs = n as f64;
 
     for nc in 1..=(n - 3) {
+        // Periodic in-place compaction preserves strictly ascending original ID order
+        // while keeping contiguous lower-triangle rows dense and L2/L3-hot.
+        if cap >= 128 && live_cnt * 4 <= cap * 3 {
+            alive_pos.clear();
+            for p in 0..cap {
+                if alive[p] {
+                    alive_pos.push(p);
+                }
+            }
+            debug_assert_eq!(alive_pos.len(), live_cnt);
+            for new_j in 0..live_cnt {
+                let old_j = alive_pos[new_j];
+                let dst_off = nj_row_off(new_j);
+                let src_off = nj_row_off(old_j);
+                for new_i in 0..new_j {
+                    let old_i = alive_pos[new_i];
+                    elems[dst_off + new_i] = elems[src_off + old_i];
+                }
+                elems[dst_off + new_j] = 0.0;
+                orig_id[new_j] = orig_id[old_j];
+                sum_cols[new_j] = sum_cols[old_j];
+                sum_rows[new_j] = sum_rows[old_j];
+                r_sum[new_j] = r_sum[old_j];
+            }
+            cap = live_cnt;
+            alive.truncate(cap);
+            alive.fill(true);
+            orig_id.truncate(cap);
+            sum_cols.truncate(cap);
+            sum_rows.truncate(cap);
+            r_sum.truncate(cap);
+            join.truncate(cap);
+            row_min_d.truncate(cap);
+            row_argmin.truncate(cap);
+            prefix_max_r.truncate(cap);
+            block_max_r.truncate(cap.div_ceil(NJ_BLK));
+            if all_finite {
+                nj_rebuild_blocks(
+                    elems,
+                    &alive,
+                    cap,
+                    &mut blk_row_off,
+                    &mut block_min_d,
+                    &mut row_min_d,
+                    &mut row_argmin,
+                );
+            }
+        }
+
         let mut sumd = 0.0;
-        let mut p = next[0];
-        while p != 0 {
-            sumd += sum_cols[p];
-            p = next[p];
+        for p in 0..cap {
+            if alive[p] {
+                sumd += sum_cols[p];
+            }
         }
 
         let fnseqs2 = fnseqs - 2.0;
-        let mut tmin = 99999.0 * 2.0 * fnseqs2;
+        let two_sumd = 2.0 * sumd;
+        let tmin_init = 99999.0 * 2.0 * fnseqs2;
         let mut mini = 0usize;
         let mut minj = 0usize;
 
-        let mut jj = if next[0] == 1 { next[1] } else { next[0] };
-        while jj != 0 {
-            let djq = sum_cols[jj] + sum_rows[jj];
-            let mut ii = next[0];
-            while ii != 0 && ii < jj {
-                let diq = sum_cols[ii] + sum_rows[ii];
-                let dij = dist_mat.get(ii, jj);
-                let total = fnseqs2 * dij + 2.0 * sumd - diq - djq;
-                if total < tmin {
-                    tmin = total;
-                    mini = ii;
-                    minj = jj;
+        if all_finite && two_sumd.is_finite() {
+            // Compute block_max_r and prefix_max_r in O(cap).
+            let n_total_blks = cap.div_ceil(NJ_BLK);
+            for b in 0..n_total_blks {
+                let b_start = b << 6;
+                let b_end = (b_start + NJ_BLK).min(cap);
+                let mut mx = f64::NEG_INFINITY;
+                for ii in b_start..b_end {
+                    let r = r_sum[ii];
+                    if r > mx {
+                        mx = r;
+                    }
                 }
-                ii = next[ii];
+                block_max_r[b] = mx;
             }
-            jj = next[jj];
+            let mut pref_mx = f64::NEG_INFINITY;
+            for jj in 0..cap {
+                prefix_max_r[jj] = pref_mx;
+                let r = r_sum[jj];
+                if r > pref_mx {
+                    pref_mx = r;
+                }
+            }
+
+            // O(cap) warm-start from per-row minimum distance argmins.
+            let mut best_val = tmin_init;
+            let mut best_j = usize::MAX;
+            let mut best_i = usize::MAX;
+            for jj in 1..cap {
+                if !alive[jj] {
+                    continue;
+                }
+                let ii = row_argmin[jj] as usize;
+                if ii >= jj {
+                    continue;
+                }
+                let val = ((fnseqs2 * row_min_d[jj]) + two_sumd) - r_sum[ii] - r_sum[jj];
+                if val < best_val {
+                    best_val = val;
+                    best_j = jj;
+                    best_i = ii;
+                }
+            }
+
+            // Exact IEEE-754 monotone Block-64 B&B + contiguous non-FMA SIMD scan.
+            for jj in 1..cap {
+                if !alive[jj] || row_argmin[jj] == u32::MAX {
+                    continue;
+                }
+                let djq = r_sum[jj];
+                let row_lb = ((fnseqs2 * row_min_d[jj]) + two_sumd) - prefix_max_r[jj] - djq;
+                if best_j == usize::MAX || jj > best_j {
+                    if row_lb >= best_val {
+                        continue;
+                    }
+                } else if row_lb > best_val {
+                    continue;
+                }
+
+                let roff = nj_row_off(jj);
+                let base = blk_row_off[jj];
+                let n_b = blk_row_off[jj + 1] - base;
+                for b in 0..n_b {
+                    let b_min = block_min_d[base + b];
+                    if b_min.is_infinite() {
+                        continue;
+                    }
+                    let b_start = b << 6;
+                    let blk_lb = ((fnseqs2 * b_min) + two_sumd) - block_max_r[b] - djq;
+                    if best_j == usize::MAX || jj > best_j {
+                        if blk_lb >= best_val {
+                            continue;
+                        }
+                    } else if jj < best_j {
+                        if blk_lb > best_val {
+                            continue;
+                        }
+                    } else if blk_lb > best_val || (blk_lb == best_val && b_start > best_i) {
+                        continue;
+                    }
+
+                    let b_end = (b_start + NJ_BLK).min(jj);
+                    let (b_val, b_off) = nj_scan_block_f64(
+                        &elems[roff + b_start..roff + b_end],
+                        &r_sum[b_start..b_end],
+                        fnseqs2,
+                        two_sumd,
+                        djq,
+                    );
+                    if b_off >= 0 && b_val < tmin_init {
+                        let ii = b_start + (b_off as usize);
+                        if b_val < best_val
+                            || (b_val == best_val
+                                && (jj < best_j || (jj == best_j && ii < best_i)))
+                        {
+                            best_val = b_val;
+                            best_j = jj;
+                            best_i = ii;
+                        }
+                    }
+                }
+            }
+
+            if best_j != usize::MAX {
+                mini = best_i;
+                minj = best_j;
+            }
+        } else {
+            let mut tmin = tmin_init;
+            for jj in 1..cap {
+                if !alive[jj] {
+                    continue;
+                }
+                let djq = r_sum[jj];
+                let roff = nj_row_off(jj);
+                for ii in 0..jj {
+                    if !alive[ii] {
+                        continue;
+                    }
+                    let total = ((fnseqs2 * elems[roff + ii]) + two_sumd) - r_sum[ii] - djq;
+                    if total < tmin {
+                        tmin = total;
+                        mini = ii;
+                        minj = jj;
+                    }
+                }
+            }
         }
 
+        let oid_i = orig_id[mini];
+        let oid_j = orig_id[minj];
         let dio_sum = sum_cols[mini] + sum_rows[mini];
         let djo_sum = sum_cols[minj] + sum_rows[minj];
-        let mut dmin = dist_mat.get(mini, minj);
+        let mut dmin = elems[nj_row_off(minj) + mini];
         let dio = (dio_sum - dmin) / fnseqs2;
         let djo = (djo_sum - dmin) / fnseqs2;
         let mut bi = (dmin + dio - djo) * 0.5;
         let mut bj = dmin - bi;
-        bi -= av[mini];
-        bj -= av[minj];
+        bi -= av[oid_i];
+        bj -= av[oid_j];
 
         if bi.abs() < 0.0001 {
             bi = 0.0;
@@ -166,129 +473,220 @@ pub fn generate_nj_tree(dist_mat: &mut SymMatrix, first_seq: usize, last_seq: us
         tree.left_branch[nc] = bi;
         tree.right_branch[nc] = bj;
 
-        tree.left_child[nc] = if last_node[mini] != 0 {
-            NjChild::Internal(last_node[mini])
+        tree.left_child[nc] = if last_node[oid_i] != 0 {
+            NjChild::Internal(last_node[oid_i])
         } else {
-            NjChild::Leaf(mini)
+            NjChild::Leaf(oid_i)
         };
-        tree.right_child[nc] = if last_node[minj] != 0 {
-            NjChild::Internal(last_node[minj])
+        tree.right_child[nc] = if last_node[oid_j] != 0 {
+            NjChild::Internal(last_node[oid_j])
         } else {
-            NjChild::Leaf(minj)
+            NjChild::Leaf(oid_j)
         };
-        last_node[mini] = nc;
+        last_node[oid_i] = nc;
 
         if dmin <= 0.0 {
             dmin = 0.000001;
         }
-        av[mini] = dmin * 0.5;
+        av[oid_i] = dmin * 0.5;
 
         fnseqs -= 1.0;
 
-        // Remove minj from active list
-        let pj = prev[minj];
-        let nj = next[minj];
-        next[pj] = nj;
-        if nj != 0 {
-            prev[nj] = pj;
-        }
-        prev[minj] = 0;
-        next[minj] = 0;
-
-        // Update sums and join distances
-        let mut cur = next[0];
-        while cur != 0 {
-            let mut tmp_di = 0.0;
-            let mut tmp_dj = 0.0;
-            if cur < minj {
-                tmp_dj = dist_mat.get(cur, minj);
-                sum_cols[cur] -= tmp_dj;
-            } else if cur > minj {
-                tmp_dj = dist_mat.get(minj, cur);
-                sum_rows[cur] -= tmp_dj;
-            }
-            if cur < mini {
-                tmp_di = dist_mat.get(cur, mini);
-                sum_cols[cur] -= tmp_di;
-            } else if cur > mini {
-                tmp_di = dist_mat.get(mini, cur);
-                sum_rows[cur] -= tmp_di;
-            }
-            join[cur] = (tmp_dj + tmp_di) * 0.5;
-            cur = next[cur];
-        }
-
-        let mut cur = next[0];
-        while cur != 0 {
-            if cur < mini {
-                dist_mat.set(cur, mini, join[cur]);
-                sum_cols[cur] += join[cur];
-            } else if cur > mini {
-                dist_mat.set(mini, cur, join[cur]);
-                sum_rows[cur] += join[cur];
-            }
-            cur = next[cur];
-        }
-
-        let mut da = 0.0;
-        let mut cur = next[0];
-        while cur != 0 && cur < mini {
-            da += join[cur];
-            cur = next[cur];
-        }
-        sum_rows[mini] = da;
-        if cur == mini {
-            cur = next[cur];
-        }
-        let mut da_c = 0.0;
-        while cur != 0 {
-            da_c += join[cur];
-            cur = next[cur];
-        }
-        sum_cols[mini] = da_c;
-
+        // Deactivate minj. Setting r_sum[minj] = -inf guarantees dead columns evaluate
+        // to +inf inside branchless SIMD block scans without touching elements.
+        alive[minj] = false;
+        live_cnt -= 1;
         sum_cols[minj] = 0.0;
         sum_rows[minj] = 0.0;
-        for j in 1..=n {
-            dist_mat.set(minj, j, 0.0);
-            join[j] = 0.0;
+        r_sum[minj] = f64::NEG_INFINITY;
+        row_min_d[minj] = f64::INFINITY;
+        row_argmin[minj] = u32::MAX;
+
+        let b_mini = mini >> 6;
+        let b_minj = minj >> 6;
+        let roff_mini = nj_row_off(mini);
+        let roff_minj = nj_row_off(minj);
+
+        // Update sums, join distances, matrix entries, and block/row mins.
+        for cur in 0..cap {
+            if !alive[cur] || cur == mini {
+                continue;
+            }
+            let tmp_dj = if cur < minj {
+                let d = elems[roff_minj + cur];
+                sum_cols[cur] -= d;
+                d
+            } else {
+                let d = elems[nj_row_off(cur) + minj];
+                sum_rows[cur] -= d;
+                d
+            };
+            let tmp_di = if cur < mini {
+                let d = elems[roff_mini + cur];
+                sum_cols[cur] -= d;
+                d
+            } else {
+                let d = elems[nj_row_off(cur) + mini];
+                sum_rows[cur] -= d;
+                d
+            };
+            let jval = (tmp_dj + tmp_di) * 0.5;
+            join[cur] = jval;
+            all_finite &= jval.is_finite();
+
+            if cur < mini {
+                elems[roff_mini + cur] = jval;
+                sum_cols[cur] += jval;
+            } else {
+                let roff_cur = nj_row_off(cur);
+                elems[roff_cur + mini] = jval;
+                sum_rows[cur] += jval;
+
+                if all_finite {
+                    let base_cur = blk_row_off[cur];
+                    let mut need_row_min = false;
+                    // Column minj died in row cur (when cur > minj).
+                    if cur > minj {
+                        if tmp_dj <= block_min_d[base_cur + b_minj] {
+                            nj_rescan_block(
+                                elems,
+                                &alive,
+                                cur,
+                                b_minj,
+                                &blk_row_off,
+                                &mut block_min_d,
+                            );
+                        }
+                        if row_argmin[cur] == minj as u32 {
+                            need_row_min = true;
+                        }
+                    }
+                    // Column mini updated from tmp_di -> jval in row cur.
+                    if jval < block_min_d[base_cur + b_mini] {
+                        block_min_d[base_cur + b_mini] = jval;
+                    } else if tmp_di <= block_min_d[base_cur + b_mini] && jval > tmp_di {
+                        nj_rescan_block(
+                            elems,
+                            &alive,
+                            cur,
+                            b_mini,
+                            &blk_row_off,
+                            &mut block_min_d,
+                        );
+                    }
+                    if !need_row_min {
+                        if jval < row_min_d[cur]
+                            || (jval == row_min_d[cur] && (mini as u32) < row_argmin[cur])
+                        {
+                            row_min_d[cur] = jval;
+                            row_argmin[cur] = mini as u32;
+                        } else if row_argmin[cur] == mini as u32 && jval > tmp_di {
+                            need_row_min = true;
+                        }
+                    }
+                    if need_row_min {
+                        nj_recompute_row_min(
+                            elems,
+                            &alive,
+                            cur,
+                            &blk_row_off,
+                            &block_min_d,
+                            &mut row_min_d,
+                            &mut row_argmin,
+                        );
+                    }
+                }
+            }
+            r_sum[cur] = sum_cols[cur] + sum_rows[cur];
+        }
+
+        // Exact ascending sum_rows[mini] and sum_cols[mini].
+        let mut da = 0.0;
+        for cur in 0..mini {
+            if alive[cur] {
+                da += join[cur];
+            }
+        }
+        sum_rows[mini] = da;
+        let mut da_c = 0.0;
+        for cur in (mini + 1)..cap {
+            if alive[cur] {
+                da_c += join[cur];
+            }
+        }
+        sum_cols[mini] = da_c;
+        r_sum[mini] = da_c + da;
+
+        // Recompute block_min_d and row_min for updated row mini (O(mini)).
+        if all_finite && mini > 0 {
+            let base = blk_row_off[mini];
+            let n_b = blk_row_off[mini + 1] - base;
+            let mut rmin = f64::INFINITY;
+            let mut rarg = u32::MAX;
+            for b in 0..n_b {
+                let b_start = b << 6;
+                let b_end = (b_start + NJ_BLK).min(mini);
+                let mut bmin = f64::INFINITY;
+                let mut barg = u32::MAX;
+                for ii in b_start..b_end {
+                    if alive[ii] {
+                        let v = elems[roff_mini + ii];
+                        if v < bmin {
+                            bmin = v;
+                            barg = ii as u32;
+                        }
+                    }
+                }
+                block_min_d[base + b] = bmin;
+                if bmin < rmin {
+                    rmin = bmin;
+                    rarg = barg;
+                }
+            }
+            row_min_d[mini] = rmin;
+            row_argmin[mini] = rarg;
         }
     }
 
-    // Last cycle (3 sequences left)
-    let mut l = [0usize; 4];
-    let mut nude = 1usize;
-    let mut cur = next[0];
-    while cur != 0 {
-        l[nude] = cur;
-        nude += 1;
-        cur = next[cur];
+    // Last cycle (3 sequences left, in strictly ascending original ID order).
+    let mut l = [0usize; 3];
+    let mut nude = 0usize;
+    for p in 0..cap {
+        if alive[p] {
+            l[nude] = p;
+            nude += 1;
+        }
     }
+    debug_assert_eq!(nude, 3);
 
-    let b1 = (dist_mat.get(l[1], l[2]) + dist_mat.get(l[1], l[3]) - dist_mat.get(l[2], l[3])) * 0.5;
-    let b2 = dist_mat.get(l[1], l[2]) - b1;
-    let b3 = dist_mat.get(l[1], l[3]) - b1;
+    let d12 = elems[nj_row_off(l[1]) + l[0]];
+    let d13 = elems[nj_row_off(l[2]) + l[0]];
+    let d23 = elems[nj_row_off(l[2]) + l[1]];
+    let b1 = (d12 + d13 - d23) * 0.5;
+    let b2 = d12 - b1;
+    let b3 = d13 - b1;
 
-    let mut branch = [0.0f64; 4];
-    branch[1] = b1 - av[l[1]];
-    branch[2] = b2 - av[l[2]];
-    branch[3] = b3 - av[l[3]];
-    for b in &mut branch[1..=3] {
+    let mut branch = [
+        b1 - av[orig_id[l[0]]],
+        b2 - av[orig_id[l[1]]],
+        b3 - av[orig_id[l[2]]],
+    ];
+    for b in &mut branch {
         if b.abs() < 0.0001 {
             *b = 0.0;
         }
     }
 
-    tree.left_branch[n - 2] = branch[1];
-    tree.left_branch[n - 1] = branch[2];
-    tree.left_branch[n] = branch[3];
+    tree.left_branch[n - 2] = branch[0];
+    tree.left_branch[n - 1] = branch[1];
+    tree.left_branch[n] = branch[2];
 
     for i in 0..3 {
-        let li = l[i + 1];
-        tree.root_children[i] = if last_node[li] != 0 {
-            NjChild::Internal(last_node[li])
+        let oid = orig_id[l[i]];
+        tree.root_children[i] = if last_node[oid] != 0 {
+            NjChild::Internal(last_node[oid])
         } else {
-            NjChild::Leaf(li)
+            NjChild::Leaf(oid)
         };
     }
 
@@ -1970,6 +2368,253 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    fn naive_generate_nj_tree(dist_mat: &mut SymMatrix, n: usize) -> PhyloTree {
+        let mut tree = PhyloTree {
+            n,
+            left_child: vec![NjChild::Leaf(0); n.saturating_sub(2)],
+            right_child: vec![NjChild::Leaf(0); n.saturating_sub(2)],
+            root_children: [NjChild::Leaf(0); 3],
+            left_branch: vec![0.0; n + 2],
+            right_branch: vec![0.0; n + 2],
+        };
+        if n <= 2 {
+            return tree;
+        }
+        let mut av = vec![0.0f64; n + 1];
+        let mut last_node = vec![0usize; n + 1];
+        let mut sum_cols = vec![0.0f64; n + 1];
+        let mut sum_rows = vec![0.0f64; n + 1];
+        let mut join = vec![0.0f64; n + 1];
+        let mut prev = vec![0usize; n + 1];
+        let mut next = vec![0usize; n + 1];
+        next[0] = 1;
+        for i in 1..=n {
+            dist_mat.set(i, i, 0.0);
+            prev[i] = i - 1;
+            next[i] = if i < n { i + 1 } else { 0 };
+        }
+        let mut j_cur = next[0];
+        while j_cur != 0 {
+            let mut tmp = 0.0;
+            let mut i_cur = next[0];
+            while i_cur != 0 && i_cur < j_cur {
+                tmp += dist_mat.get(i_cur, j_cur);
+                i_cur = next[i_cur];
+            }
+            sum_rows[j_cur] = tmp;
+            let mut tmp_c = 0.0;
+            if i_cur == j_cur {
+                i_cur = next[i_cur];
+            }
+            while i_cur != 0 {
+                tmp_c += dist_mat.get(j_cur, i_cur);
+                i_cur = next[i_cur];
+            }
+            sum_cols[j_cur] = tmp_c;
+            j_cur = next[j_cur];
+        }
+        let mut fnseqs = n as f64;
+        for nc in 1..=(n - 3) {
+            let mut sumd = 0.0;
+            let mut p = next[0];
+            while p != 0 {
+                sumd += sum_cols[p];
+                p = next[p];
+            }
+            let fnseqs2 = fnseqs - 2.0;
+            let mut tmin = 99999.0 * 2.0 * fnseqs2;
+            let mut mini = 0usize;
+            let mut minj = 0usize;
+            let mut jj = if next[0] == 1 { next[1] } else { next[0] };
+            while jj != 0 {
+                let djq = sum_cols[jj] + sum_rows[jj];
+                let mut ii = next[0];
+                while ii != 0 && ii < jj {
+                    let diq = sum_cols[ii] + sum_rows[ii];
+                    let dij = dist_mat.get(ii, jj);
+                    let total = fnseqs2 * dij + 2.0 * sumd - diq - djq;
+                    if total < tmin {
+                        tmin = total;
+                        mini = ii;
+                        minj = jj;
+                    }
+                    ii = next[ii];
+                }
+                jj = next[jj];
+            }
+            let dio_sum = sum_cols[mini] + sum_rows[mini];
+            let djo_sum = sum_cols[minj] + sum_rows[minj];
+            let mut dmin = dist_mat.get(mini, minj);
+            let dio = (dio_sum - dmin) / fnseqs2;
+            let djo = (djo_sum - dmin) / fnseqs2;
+            let mut bi = (dmin + dio - djo) * 0.5;
+            let mut bj = dmin - bi;
+            bi -= av[mini];
+            bj -= av[minj];
+            if bi.abs() < 0.0001 {
+                bi = 0.0;
+            }
+            if bj.abs() < 0.0001 {
+                bj = 0.0;
+            }
+            tree.left_branch[nc] = bi;
+            tree.right_branch[nc] = bj;
+            tree.left_child[nc] = if last_node[mini] != 0 {
+                NjChild::Internal(last_node[mini])
+            } else {
+                NjChild::Leaf(mini)
+            };
+            tree.right_child[nc] = if last_node[minj] != 0 {
+                NjChild::Internal(last_node[minj])
+            } else {
+                NjChild::Leaf(minj)
+            };
+            last_node[mini] = nc;
+            if dmin <= 0.0 {
+                dmin = 0.000001;
+            }
+            av[mini] = dmin * 0.5;
+            fnseqs -= 1.0;
+            let pj = prev[minj];
+            let nj = next[minj];
+            next[pj] = nj;
+            if nj != 0 {
+                prev[nj] = pj;
+            }
+            prev[minj] = 0;
+            next[minj] = 0;
+            let mut cur = next[0];
+            while cur != 0 {
+                let mut tmp_di = 0.0;
+                let mut tmp_dj = 0.0;
+                if cur < minj {
+                    tmp_dj = dist_mat.get(cur, minj);
+                    sum_cols[cur] -= tmp_dj;
+                } else if cur > minj {
+                    tmp_dj = dist_mat.get(minj, cur);
+                    sum_rows[cur] -= tmp_dj;
+                }
+                if cur < mini {
+                    tmp_di = dist_mat.get(cur, mini);
+                    sum_cols[cur] -= tmp_di;
+                } else if cur > mini {
+                    tmp_di = dist_mat.get(mini, cur);
+                    sum_rows[cur] -= tmp_di;
+                }
+                join[cur] = (tmp_dj + tmp_di) * 0.5;
+                cur = next[cur];
+            }
+            let mut cur = next[0];
+            while cur != 0 {
+                if cur < mini {
+                    dist_mat.set(cur, mini, join[cur]);
+                    sum_cols[cur] += join[cur];
+                } else if cur > mini {
+                    dist_mat.set(mini, cur, join[cur]);
+                    sum_rows[cur] += join[cur];
+                }
+                cur = next[cur];
+            }
+            let mut da = 0.0;
+            let mut cur = next[0];
+            while cur != 0 && cur < mini {
+                da += join[cur];
+                cur = next[cur];
+            }
+            sum_rows[mini] = da;
+            if cur == mini {
+                cur = next[cur];
+            }
+            let mut da_c = 0.0;
+            while cur != 0 {
+                da_c += join[cur];
+                cur = next[cur];
+            }
+            sum_cols[mini] = da_c;
+            sum_cols[minj] = 0.0;
+            sum_rows[minj] = 0.0;
+            for j in 1..=n {
+                dist_mat.set(minj, j, 0.0);
+                join[j] = 0.0;
+            }
+        }
+        let mut l = [0usize; 4];
+        let mut nude = 1usize;
+        let mut cur = next[0];
+        while cur != 0 {
+            l[nude] = cur;
+            nude += 1;
+            cur = next[cur];
+        }
+        let b1 = (dist_mat.get(l[1], l[2]) + dist_mat.get(l[1], l[3]) - dist_mat.get(l[2], l[3])) * 0.5;
+        let b2 = dist_mat.get(l[1], l[2]) - b1;
+        let b3 = dist_mat.get(l[1], l[3]) - b1;
+        let mut branch = [0.0f64; 4];
+        branch[1] = b1 - av[l[1]];
+        branch[2] = b2 - av[l[2]];
+        branch[3] = b3 - av[l[3]];
+        for b in &mut branch[1..=3] {
+            if b.abs() < 0.0001 {
+                *b = 0.0;
+            }
+        }
+        tree.left_branch[n - 2] = branch[1];
+        tree.left_branch[n - 1] = branch[2];
+        tree.left_branch[n] = branch[3];
+        for i in 0..3 {
+            let li = l[i + 1];
+            tree.root_children[i] = if last_node[li] != 0 {
+                NjChild::Internal(last_node[li])
+            } else {
+                NjChild::Leaf(li)
+            };
+        }
+        tree
+    }
+
+    #[test]
+    fn test_nj_block64_bnb_matches_naive_bit_exact() {
+        for n in [3usize, 4, 17, 64, 65, 130, 200] {
+            let aln = dummy_aln(n);
+            for mode in 0..3 {
+                let mut dm1 = SymMatrix::new(n);
+                let mut st = 0x9e3779b97f4a7c15u64 ^ ((n as u64) << 8) ^ (mode as u64);
+                for i in 1..=n {
+                    for j in (i + 1)..=n {
+                        st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        let d = match mode {
+                            0 => (((st >> 33) % 10000) as f64) / 10000.0,
+                            1 => (((st >> 40) % 4) as f64) * 0.25, // heavy ties!
+                            _ => 0.5, // all identical!
+                        };
+                        dm1.set(i, j, d);
+                    }
+                }
+                let mut dm2 = dm1.clone();
+                let fast = generate_nj_tree(&mut dm1, 1, n);
+                let naive = naive_generate_nj_tree(&mut dm2, n);
+                assert_eq!(fast.left_child, naive.left_child, "n={n} mode={mode}");
+                assert_eq!(fast.right_child, naive.right_child, "n={n} mode={mode}");
+                assert_eq!(fast.root_children, naive.root_children, "n={n} mode={mode}");
+                for k in 0..fast.left_branch.len() {
+                    assert_eq!(
+                        fast.left_branch[k].to_bits(),
+                        naive.left_branch[k].to_bits(),
+                        "left_branch[{k}] n={n} mode={mode}"
+                    );
+                    assert_eq!(
+                        fast.right_branch[k].to_bits(),
+                        naive.right_branch[k].to_bits(),
+                        "right_branch[{k}] n={n} mode={mode}"
+                    );
+                }
+                let nw1 = format_phylip_tree_nj(&fast, &aln, &dm1, 1, n, None, &[], true);
+                let nw2 = format_phylip_tree_nj(&naive, &aln, &dm2, 1, n, None, &[], true);
+                assert_eq!(nw1, nw2, "newick n={n} mode={mode}");
             }
         }
     }
